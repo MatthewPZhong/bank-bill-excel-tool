@@ -74,9 +74,9 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
     const row = Array.isArray(cells) ? cells : [];
     const unverifiable = textInfo && textInfo.unverifiableColumns.length ? new Set(textInfo.unverifiableColumns) : null;
     if (colOffset < 0) {
-      // 还原出的首尾空白去掉后才与表头相等的格同样不认作表头：ExcelJS 写出、读回的字面「BizId_x000d_」不是「BizId」列，
-      //   认作表头会把其他列的值当作交易标识（Codex 第十八轮 P1 ⚠️ 资金口径）
-      const trimSensitive = textInfo && textInfo.trimSensitiveColumns.length ? new Set(textInfo.trimSensitiveColumns) : null;
+      // 还原了转义的格同样不认作表头：ExcelJS 写出、读回的字面「BizId_x000d_」不是「BizId」列，认作表头会把其他列的值当作
+      //   交易标识（Codex 第十八轮 P1 ⚠️ 资金口径）；字面「附加_x000A_编号」不是模板中含换行的「附加↵编号」列（第二十轮 P2）
+      const escaped = textInfo && textInfo.escapedColumns.length ? new Set(textInfo.escapedColumns) : null;
       // 流内定位表头行 + 起始列偏移（镜像 readLinkedRowsAsObjects：首个「连续位置全等」起点）。
       //   无法确认原值的格不与任何表头相等（与表头识别、模板预检同口径，Codex 第八轮 P1）
       //   这样的行去掉首尾空白后仍与表头相同时整批拒绝，不跳过它去找后面的表头：之前的交易会被当作表前说明漏导
@@ -90,7 +90,7 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
             matched = false;
             break;
           }
-          if ((unverifiable && unverifiable.has(cs + i)) || (trimSensitive && trimSensitive.has(cs + i))) marked = true;
+          if ((unverifiable && unverifiable.has(cs + i)) || (escaped && escaped.has(cs + i))) marked = true;
         }
         if (matched && marked) {
           throw new FileValidationError('FILE_READ',
@@ -108,6 +108,8 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
       for (let i = 0; i < expected.length; i += 1) {
         const headerName = normalizeCell(expected[i]);
         if (headerName !== '' && unverifiable.has(colOffset + i)) {
+          // 落库的格同时含空字符时先按空字符报出（更具体，Codex 第二十轮 P3）
+          if (storedSources.has(headerName)) assertLinkedCellStorable(row[colOffset + i], textInfo.rowNumber, headerName);
           throw new FileValidationError('FILE_READ',
             `源文件第 ${textInfo.rowNumber} 行「${headerName}」列的文本含无法确认原值的 Excel 文本转义（_xHHHH_）、`
               + '不完整的 Unicode 字符或非常规的文本结构，不同读取方式会得到不同的值；'

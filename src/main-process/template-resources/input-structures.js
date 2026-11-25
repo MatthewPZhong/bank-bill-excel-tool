@@ -142,6 +142,8 @@ function linkedTable(signature, required, extra = {}) {
     })]),
     fixedPeers: () => LINKED_FIXED_PEERS.map((peer) => ({ name: peer.label, headers: [...peer.expectedHeaders] })),
     runtimeHeaders: linkedRuntimeHeaders(extra.headerRow || 1, extra.streaming !== false),
+    // 与 linked-structure-signatures 的 streaming 一致（表类型识别据此选择读法，单测守卫）
+    streamingImport: extra.streaming !== false,
     ...(extra.keepExtra ? { keepExtra: true, values: 'stored' } : {}),
     ...(extra.allowBlank ? { allowBlank: true } : {})
   });

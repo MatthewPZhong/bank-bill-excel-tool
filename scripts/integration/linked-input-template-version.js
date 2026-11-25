@@ -21,7 +21,8 @@ const { AppDatabase } = require('../../src/backend/database');
 const linkedRepo = require('../../src/backend/database/linked-table-repository');
 const { readRowsWithMetadata } = require('../../src/backend/file-service/readers');
 const { normalizeCell } = require('../../src/backend/file-service/common');
-const { LINKED_IMPORT_SIGNATURES } = require('../../src/constants/table-signatures');
+const { ALL_TABLE_SIGNATURES, LINKED_IMPORT_SIGNATURES } = require('../../src/constants/table-signatures');
+const ExcelJS = require('exceljs');
 const { detectTableType } = require('../../src/main-process/table-type-detector');
 const { streamLinkedRowsToInsert } = require('../../src/main-process/linked-table-stream-source');
 const {
@@ -34,6 +35,8 @@ const { createTemplateResourceService } = require('../../src/main-process/templa
 const ROOT = path.resolve(__dirname, '..', '..');
 const GATEWAY = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'gateway-recon');
 const FX = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'fx-delivery');
+const DISPATCH = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'zhongtai-dispatch-order');
+const REFUND = ALL_TABLE_SIGNATURES.find((signature) => signature.tableKey === 'zhongtai-refund-order');
 // 网关 V2：remark1 按位置改名为「备注1」，删除 bookdate，末尾新增「新增列」；必用列不动。
 const GATEWAY_V2 = [
   ...GATEWAY.expectedHeaders.filter((header) => header !== 'bookdate').map((header) => (header === 'remark1' ? '备注1' : header)),
@@ -196,6 +199,55 @@ async function run() {
       database.upsertLinkedFx(rows, { sourceFileName: path.basename(dataFile) });
       const stored = linkedRepo.readLinkedTableRows(database.db, 'fx-settlement');
       assert.deepEqual(stored.map((row) => [row['交易编号'], row['操作员']]), [['926100001', '张三'], ['926100002', '']]);
+    }],
+    // v3.2.22 B113（Codex 第二十轮 P2）：导入经流式读取的表，表头格还原了转义时不认作表头：ExcelJS 写出的字面「附加_x000A_编号」
+    //   不是模板中含换行的「附加↵编号」列（还原后相同，认作该列会把另一列的值交给它）；含真实换行的表头照常识别
+    ['调拨订单（流式入库）新结构含换行列名：字面 _x000A_ 写出的列名不识别、流式导入拒绝；真实换行照常识别', async () => {
+      const headers = [...DISPATCH.expectedHeaders, '附加\n编号'];
+      await importVersion('transfer-order', writeWorkbook(path.join(files, '调拨订单-换行列.xlsx'), [{ name: 'Sheet1', aoa: [headers] }]));
+      const signatures = await resolveSignatures();
+      const signature = signatures.find((item) => item.tableKey === 'zhongtai-dispatch-order');
+      assert.equal(signature.structureExact, true);
+      const literal = path.join(files, '调拨订单-字面转义列名.xlsx');
+      const book = new ExcelJS.Workbook();
+      const sheet = book.addWorksheet('Sheet1');
+      sheet.addRow(headers.map((header) => (header === '附加\n编号' ? '附加_x000A_编号' : header)));
+      sheet.addRow(headers.map((_header, index) => `V${index}`));
+      await book.xlsx.writeFile(literal);
+      const detected = await detectTableType(literal, signatures);
+      assert.notEqual(detected.status, 'matched', '字面转义的列名不识别');
+      await assert.rejects(streamLinkedRowsToInsert(literal, signature, () => {}, (row) => projectLinkedRow(signature, row)),
+        /源文件第 1 行去掉首尾空白后与表头相同，但含无法确认原值的文本/);
+      const real = writeWorkbook(path.join(files, '调拨订单-真实换行列名.xlsx'), [{ name: 'Sheet1', aoa: [headers, headers.map((_header, index) => `V${index}`)] }]);
+      const realDetected = await detectTableType(real, signatures);
+      assert.deepEqual([realDetected.status, realDetected.tableKey, realDetected.streamingEligible], ['matched', 'zhongtai-dispatch-order', true]);
+      const inserted = [];
+      const { matched } = await streamLinkedRowsToInsert(real, signature, (row) => inserted.push(row), (row) => projectLinkedRow(signature, row));
+      assert.deepEqual([matched, inserted.length], [true, 1]);
+    }],
+    // v3.2.22 B113（Codex 第二十轮 P2）：退款订单导入按 SheetJS 读取、不经流式入库，单表 .xlsx 的类型识别按同一读法匹配表头：
+    //   ExcelJS 写出的含回车列名（原始回车）预检通过、启用后同一结构照常识别，并按数组路径读出
+    ['退款订单（数组读取）新结构含回车列名：预检通过，启用后同一结构照常识别并读出', async () => {
+      const headers = [...REFUND.expectedHeaders, '新增\r\n列'];
+      const writeExcelJs = async (name, rows) => {
+        const filePath = path.join(files, name);
+        const book = new ExcelJS.Workbook();
+        const sheet = book.addWorksheet('Sheet1');
+        rows.forEach((row) => sheet.addRow(row));
+        await book.xlsx.writeFile(filePath);
+        return filePath;
+      };
+      const prepared = await importVersion('refund-order', await writeExcelJs('退款订单-回车列.xlsx', [headers]));
+      assert.ok(prepared.diff.added.includes('新增\r\n列'), JSON.stringify(prepared.diff));
+      const dataFile = await writeExcelJs('退款订单-回车列导出.xlsx', [headers, headers.map((_header, index) => `R${index}`)]);
+      const signatures = await resolveLinkedSignatures(ALL_TABLE_SIGNATURES, (resourceId) => templates.currentInputStructure(resourceId));
+      const signature = signatures.find((item) => item.tableKey === 'zhongtai-refund-order');
+      assert.equal(signature.structureExact, true);
+      const detected = await detectTableType(dataFile, signatures);
+      assert.deepEqual([detected.status, detected.tableKey], ['matched', 'zhongtai-refund-order']);
+      const meta = readRowsAsObjectsWithMeta(dataFile, signature, detected.sheetName);
+      assert.equal(meta.objects.length, 1);
+      assert.equal(meta.objects[0]['新增\r\n列'], `R${headers.length - 1}`);
     }],
     ['重建服务（模拟重启）后启用状态保持；恢复默认后回到内置识别', async () => {
       templates = createTemplates();

@@ -1759,7 +1759,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
 //   maxColCount：流式解析每行的固定列宽上界（须 ≥ 任何候选表头可能的列数，避免宽表头被截断；detector 传足够大值）。
 //   返回 { rows, truncated }：rows 为前 N 个有意义行的 cell 数组；truncated 表示文件还有更多行（已达 maxRows 上限）。
 //   decodeTextEscapes：还原 OOXML 文本转义（与 SheetJS 读取同一口径；链接表的表头识别与预检传 true，与流式导入一致）；
-//     无法确认原值的格读成 UNVERIFIABLE_CELL_TEXT，不与任何表头相等（流式导入同样不认这类格为表头，Codex 第八轮 P1）
+//     无法确认原值的格与还原了转义的格读成 UNVERIFIABLE_CELL_TEXT，不与任何表头相等（流式导入同样不认这类格为表头，
+//     Codex 第八、十八、二十轮）。此时另返回 unmarkedRows：同一批行按还原后的值、不替换标记（无法确认原值的格按 SheetJS 的
+//     结果），供导入不经流式读取的表（退款订单、外汇交割表）在类型识别时按实际读取口径匹配表头（Codex 第二十轮 P2）
 // 含未配对的代理项：XLSX、CSV 读出的表头与保存的模板表头都不可能含有，不会与任何可配置的列名相等（Codex 第九轮 P3）
 const UNVERIFIABLE_CELL_TEXT = '\uD800（无法确认原值的文本）';
 
@@ -1771,12 +1773,18 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
   }
 
   const rows = [];
+  const unmarkedRows = [];
   // readXlsxStreamed 缺 sheet1.xml 时会 throw（如极罕见的非 sheet1 物理名/真损坏）；由调用方捕获回退/转 read-error。
   const { truncated } = await readXlsxStreamed(
     filePath,
     (cells, _rowIdx, textInfo) => {
-      // 还原出的首尾空白去掉后才与表头相等的格同样读成标记，不认作表头（与流式导入一致，Codex 第十八轮 P1）
-      if (textInfo) [...textInfo.unverifiableColumns, ...textInfo.trimSensitiveColumns].forEach((index) => { cells[index] = UNVERIFIABLE_CELL_TEXT; });
+      if (decodeTextEscapes) {
+        const plain = trimTrailingEmptyCells([...cells]);
+        if (isRowMeaningful(plain)) unmarkedRows.push(plain);
+      }
+      // 还原了转义的格同样读成标记，不认作表头（与流式导入一致）：ExcelJS 写出的字面「BizId_x000d_」不是「BizId」列
+      //   （Codex 第十八轮 P1），字面「附加_x000A_编号」不是模板中含换行的「附加↵编号」列（第二十轮 P2）
+      if (textInfo) [...textInfo.unverifiableColumns, ...textInfo.escapedColumns].forEach((index) => { cells[index] = UNVERIFIABLE_CELL_TEXT; });
       const trimmed = trimTrailingEmptyCells(cells);
       if (isRowMeaningful(trimmed)) {
         rows.push(trimmed);
@@ -1785,7 +1793,7 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
     { colCount: maxColCount, maxRows, decodeTextEscapes }
   );
 
-  return { rows, truncated: !!truncated };
+  return decodeTextEscapes ? { rows, truncated: !!truncated, unmarkedRows } : { rows, truncated: !!truncated };
 }
 
 // 轻量读取 .xlsx 的 sheet 元信息（仅解析 xl/workbook.xml 取 sheet 名顺序 + 数物理 worksheet entry）。

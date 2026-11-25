@@ -37,6 +37,7 @@ const { FileValidationError, normalizeCell } = require('../backend/file-service/
 const readers = require('../backend/file-service/readers');
 const { findHeaderMatchPosition } = readers;
 const { ALL_TABLE_SIGNATURES } = require('../constants/table-signatures');
+const { LINKED_STRUCTURE_RESOURCES } = require('./linked-structure-signatures');
 const path = require('node:path');
 
 // L2 扫描的最大行数（表头通常在前几行；交割表标题+表头也在前 2 行内，N=20 足够冗余）
@@ -201,7 +202,21 @@ function statusForMatchedKey(tableKey) {
   return UNSUPPORTED_TABLE_KEYS.has(tableKey) ? 'unsupported' : 'matched';
 }
 
+// v3.2.22 B113（Codex 第二十轮 P2）：导入不经流式读取的表（退款订单按 SheetJS 读取、外汇交割表强制走数组路径）在单表 .xlsx
+//   上按实际读取口径（还原转义、不替换标记，见 readMeaningfulRowsHead 的 unmarkedRows）匹配表头，与模板预检一致：含原始回车
+//   列名的用户版本预检通过、启用后同一结构照常识别；其余表按流式导入口径（无法确认原值或还原了转义的格不认作表头）
+function isArrayReadSignature(signature) {
+  const binding = signature && LINKED_STRUCTURE_RESOURCES[signature.tableKey];
+  return Boolean(binding && binding.streaming === false);
+}
+
+// 按签名的读取口径分组运行某一层，结果按签名顺序合并（非流式路径两组的行相同，结果与不分组一致）
+function splitByReadMode(signatures) {
+  return { streamed: signatures.filter((signature) => !isArrayReadSignature(signature)), arrayRead: signatures.filter(isArrayReadSignature) };
+}
+
 // 读取单个 sheet 的「有意义行」（用于短表列数守卫 + L1 + L2）；读不出（未匹配/空 sheet）返回 null。
+//   返回 { rows, arrayRows }：arrayRows 为导入不经流式读取的表匹配表头所用的行（流式读取时为 unmarkedRows，否则同 rows）
 //   useStreaming=true（单 sheet 的 .xlsx）：流式只读文件头部前若干行（readMeaningfulRowsHead），规避大文件 OOM。
 //     流式引擎缺 sheet1.xml（极罕见的非 sheet1 物理名 / 真损坏）会 throw → 回退到 SheetJS 全量读，
 //     避免因找不到 sheet1.xml 误报；回退失败再按「该 sheet 无内容」返回 null。
@@ -216,13 +231,13 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
         decodeTextEscapes: true
       });
       const rows = Array.isArray(result.rows) ? result.rows : [];
-      return rows.length > 0 ? rows : null;
+      return rows.length > 0 ? { rows, arrayRows: Array.isArray(result.unmarkedRows) ? result.unmarkedRows : rows } : null;
     } catch (streamError) {
       // 流式读失败（最常见：缺 sheet1.xml）→ 回退 SheetJS 全量读单 sheet（小/中文件可读；大文件理论上有
       //   sheet1.xml 不会走到这里）。回退仍读不出按「该 sheet 无内容」处理。
       try {
         const result = readers.readRowsWithMetadata(filePath, [], { sheetName });
-        return Array.isArray(result.rows) && result.rows.length > 0 ? result.rows : null;
+        return Array.isArray(result.rows) && result.rows.length > 0 ? { rows: result.rows, arrayRows: result.rows } : null;
       } catch (fallbackError) {
         if (isHeaderNotMatchedError(fallbackError)) {
           return null;
@@ -234,7 +249,8 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
 
   try {
     const result = readers.readRowsWithMetadata(filePath, [], { sheetName });
-    return Array.isArray(result.rows) ? result.rows : [];
+    const rows = Array.isArray(result.rows) ? result.rows : [];
+    return { rows, arrayRows: rows };
   } catch (error) {
     if (isHeaderNotMatchedError(error)) {
       // expectedHeaders=[] 不会触发「未匹配」，但 sheet 本身无有意义行会抛 FILE_READ；
@@ -249,14 +265,19 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
 
 // 在单个 sheet 上跑 L1，返回 { matchedKeys, meaningfulRows }；meaningfulRows=null 表示该 sheet 无内容。
 async function detectInSheet(filePath, signatures, sheetName, useStreaming) {
-  const meaningfulRows = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
-  if (meaningfulRows === null || meaningfulRows.length === 0) {
+  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
+  if (sheet === null || sheet.rows.length === 0) {
     return { matchedKeys: [], meaningfulRows: null };
   }
-  const firstRowColumnCount = getFirstRowColumnCount(meaningfulRows);
+  const { rows: meaningfulRows, arrayRows } = sheet;
   const hits = { version: new Set(), builtin: new Set() };
-  const matchedKeys = runExactLayer(meaningfulRows, signatures, firstRowColumnCount, hits);
-  return { matchedKeys, meaningfulRows, hits };
+  const { streamed, arrayRead } = splitByReadMode(signatures);
+  const matched = new Set([
+    ...runExactLayer(meaningfulRows, streamed, getFirstRowColumnCount(meaningfulRows), hits),
+    ...(arrayRead.length ? runExactLayer(arrayRows, arrayRead, getFirstRowColumnCount(arrayRows), hits) : [])
+  ]);
+  const matchedKeys = [...new Set(signatures.map((signature) => signature.tableKey).filter((key) => matched.has(key)))];
+  return { matchedKeys, meaningfulRows, arrayRows, hits };
 }
 
 // 主入口：识别单个文件的表类型（v2.1.16 F4：扫所有 sheet，任一命中即返回，短路余下 sheet）。
@@ -351,7 +372,7 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
     if (perSheet.meaningfulRows !== null) {
       anySheetReadable = true;
       // 缓存时保留 sheetName 关联，供 L2 命中后带回（CSV 时 sheetName=null，透传）。
-      sheetRowsCache.push({ sheetName, rows: perSheet.meaningfulRows });
+      sheetRowsCache.push({ sheetName, rows: perSheet.meaningfulRows, arrayRows: perSheet.arrayRows });
     }
 
     if (perSheet.matchedKeys.length === 1) {
@@ -378,8 +399,14 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
 
   // —— L2 模糊层（逐 sheet 取全局最佳）——
   let globalBest = { tableKey: null, score: 0, minScore: 1, sheetName: null };
-  for (const { sheetName, rows } of sheetRowsCache) {
-    const best = runFuzzyLayer(rows, signatures);
+  const { streamed, arrayRead } = splitByReadMode(signatures);
+  const signatureOrder = (tableKey) => signatures.findIndex((signature) => signature.tableKey === tableKey);
+  for (const { sheetName, rows, arrayRows } of sheetRowsCache) {
+    // 两组各取最佳，分数相同时取签名顺序靠前的（与不分组时一致）
+    const best = [runFuzzyLayer(rows, streamed), runFuzzyLayer(arrayRows, arrayRead)]
+      .filter((item) => item.tableKey)
+      .sort((left, right) => right.score - left.score || signatureOrder(left.tableKey) - signatureOrder(right.tableKey))[0]
+      || { tableKey: null, score: 0, minScore: 1 };
     if (best.tableKey && best.score > globalBest.score) {
       globalBest = { ...best, sheetName };
     }

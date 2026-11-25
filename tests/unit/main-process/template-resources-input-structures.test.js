@@ -291,3 +291,17 @@ test('链接表预检：不经流式入库的表与多工作表文件只按 Shee
   const [single] = await INPUT_STRUCTURES['gateway-recon'].runtimeHeaders(await write('gateway-single.xlsx', crlfHeaders));
   assert.ok(single.at(-1).includes(' / '), '对照：单表文件导入时走流式，含原始回车的列名标出两种读法');
 });
+
+// v3.2.22 B113（Codex 第二十轮 P2）：表类型识别按 linked-structure-signatures 的 streaming 选择匹配表头的读法，须与模板预检
+//   （input-structures 的 streamingImport）一致：退款订单、外汇交割表不经流式读取
+test('链接表的导入读法：识别签名与模板预检的 streaming 一致', () => {
+  const { LINKED_STRUCTURE_RESOURCES } = require('../../../src/main-process/linked-structure-signatures');
+  const pairs = Object.entries(LINKED_STRUCTURE_RESOURCES)
+    .map(([tableKey, binding]) => [tableKey, binding.streaming, INPUT_STRUCTURES[binding.resourceId].streamingImport]);
+  assert.deepEqual(pairs, [
+    ['gateway-recon', true, true],
+    ['zhongtai-dispatch-order', true, true],
+    ['zhongtai-refund-order', false, false],
+    ['fx-delivery', false, false]
+  ]);
+});

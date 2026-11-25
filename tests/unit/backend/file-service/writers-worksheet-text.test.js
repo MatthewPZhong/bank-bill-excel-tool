@@ -207,12 +207,14 @@ test('余额账单预检 assertBalanceRecordsWritable：不构造工作表，报
 test('writeWorkbookRows 写出后：流式读取还原字面 _xHHHH_ 与回车，与非流式读取一致；链接表流式导入落库列含转义时拒绝；默认不还原', async (t) => {
   const { streamLinkedRowsToInsert } = require('../../../../src/main-process/linked-table-stream-source');
   const { readXlsxStreamed } = require('../../../../src/backend/xlsx/legacy/streaming-xlsx-reader');
-  const { readMeaningfulRowsHead } = require('../../../../src/backend/file-service/readers');
+  const { readMeaningfulRowsHead, UNVERIFIABLE_CELL_TEXT } = require('../../../../src/backend/file-service/readers');
   const dir = createTempDir(t);
   const outputFilePath = path.join(dir, 'linked.xlsx');
   const rows = [['BizId', '备注'], ['TX_x0041_', 'REF_x0041\r\nB'], ['_x005F_', 'plain']];
   writeWorkbookRows({ rows, outputFilePath });
-  assert.deepEqual((await readMeaningfulRowsHead(outputFilePath, 10, { decodeTextEscapes: true })).rows.slice(1), rows.slice(1), '流式读取还原为原文');
+  const head = await readMeaningfulRowsHead(outputFilePath, 10, { decodeTextEscapes: true });
+  assert.deepEqual(head.unmarkedRows.slice(1), rows.slice(1), '流式读取还原为原文');
+  assert.deepEqual(head.rows[1], [UNVERIFIABLE_CELL_TEXT, UNVERIFIABLE_CELL_TEXT], '还原了转义的格在表头匹配中读成标记');
   assert.deepEqual(readRows(outputFilePath).slice(1), rows.slice(1), '非流式读取同样读回原文');
   await assert.rejects(streamLinkedRowsToInsert(outputFilePath, { expectedHeaders: ['BizId', '备注'] }, () => {}),
     /源文件第 2 行「BizId」列含 Excel 文本转义（_xHHHH_），不同软件对同一段原文的读法不同/, '链接表流式导入：落库列含转义拒绝');
@@ -308,9 +310,11 @@ test('链接表：表头识别与流式导入同样还原转义；无法确认�
   const headerFile = path.join(dir, 'header.xlsx');
   writeWorkbookRows({ rows: [['BizId', 'Note_x0041'], ['TX1', 'n']], outputFilePath: headerFile });
   const signature = { tableKey: 'bank-statement', structureExact: true, expectedHeaders: ['BizId', 'Note_x0041'] };
+  // 表头格还原了任何转义（含本应用写出的 _x005F_ 保护形式）都不认作表头：ExcelJS 写出的字面「Note_x005F_x0041」同样读成
+  //   「Note_x0041」（Codex 第二十轮 P2；与落库列一律拒绝转义同口径）。流式导入整批拒绝，不跳过该行去找后面的表头
   const detected = await detectTableType(headerFile, [signature]);
-  assert.deepEqual([detected.status, detected.tableKey, detected.streamingEligible], ['matched', 'bank-statement', true], '写出端转义后的表头仍能识别');
-  assert.deepEqual(await streamLinkedRowsToInsert(headerFile, signature, () => {}), { matched: true });
+  assert.notEqual(detected.status, 'matched', '表头格含转义不识别');
+  await assert.rejects(streamLinkedRowsToInsert(headerFile, signature, () => {}), /源文件第 1 行去掉首尾空白后与表头相同，但含无法确认原值的文本/);
 
   const build = async (name, rowXml, sharedStrings) => {
     const filePath = path.join(dir, `${name}.xlsx`);
@@ -357,7 +361,7 @@ test('链接表：表头识别与流式导入同样还原转义；无法确认�
   // Excel 写出的转义（字面下划线、控制字符，各在一个文本段内）流式读取照常还原，与非流式读取一致；链接表流式导入时落库列
   //   含转义整批拒绝（第十九轮，用户决定）
   const { readMeaningfulRowsHead, UNVERIFIABLE_CELL_TEXT } = require('../../../../src/backend/file-service/readers');
-  const decodedRows = async (filePath) => (await readMeaningfulRowsHead(filePath, 10, { decodeTextEscapes: true })).rows.slice(1);
+  const decodedRows = async (filePath) => (await readMeaningfulRowsHead(filePath, 10, { decodeTextEscapes: true })).unmarkedRows.slice(1);
   const rejectsStored = (filePath, rowNumber, column, message) => assert.rejects(streamLinkedRowsToInsert(filePath, linked, () => {}),
     (error) => error.code === 'FILE_READ' && error.message.startsWith(`源文件第 ${rowNumber} 行「${column}」列含 Excel 文本转义（_xHHHH_）`)
       && error.message.endsWith('请到源系统核对该行的原始值并重新导出，不要按打开后显示的值修改或另存该文件'), message);
@@ -400,6 +404,13 @@ test('链接表：表头识别与流式导入同样还原转义；无法确认�
   const middle = await build('middle-escape', '<row r="2"><c r="A2" t="s"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c></row>',
     '<si><t>J\nK</t></si><si><t>J_x000a_K</t></si>');
   await rejectsStored(middle, 3, 'BizId', '转义在中间');
+  // 同一格既有无法确认原值的转义、又还原出空字符（ExcelJS 写出的字面「J_x0041__x0000_K」）：落库时先报空字符（Codex 第二十轮 P3），
+  //   不落库时按无法确认原值报出
+  const mixedNul = await build('mixed-nul', '<row r="2"><c r="A2" t="s"><v>2</v></c></row>', '<si><t>J_x0041__x0000_K</t></si>');
+  await assert.rejects(streamLinkedRowsToInsert(mixedNul, linked, () => {}),
+    (error) => error.message.startsWith('源文件第 2 行「BizId」列的文本含空字符（U+0000）'), '落库：先报空字符');
+  await assert.rejects(streamLinkedRowsToInsert(mixedNul, linked, () => {}, (row) => ({ 备注: row['备注'] })),
+    (error) => error.message.startsWith('源文件第 2 行「BizId」列的文本含无法确认原值的 Excel 文本转义'), '不落库：按无法确认原值报出');
   const unstored = [];
   const keyFree = await build('key-free', '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>',
     '<si><t>J\nK</t></si><si><t>note_x000D_</t></si>');
