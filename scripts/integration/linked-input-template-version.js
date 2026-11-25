@@ -37,6 +37,15 @@ const GATEWAY = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey 
 const FX = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'fx-delivery');
 const DISPATCH = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'zhongtai-dispatch-order');
 const REFUND = ALL_TABLE_SIGNATURES.find((signature) => signature.tableKey === 'zhongtai-refund-order');
+const BANK_STATEMENT = ALL_TABLE_SIGNATURES.find((signature) => signature.tableKey === 'bank-statement');
+
+async function writeExcelJsWorkbook(filePath, rows, sheetName = 'Sheet1') {
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet(sheetName);
+  rows.forEach((row) => sheet.addRow(row));
+  await book.xlsx.writeFile(filePath);
+  return filePath;
+}
 // 网关 V2：remark1 按位置改名为「备注1」，删除 bookdate，末尾新增「新增列」；必用列不动。
 const GATEWAY_V2 = [
   ...GATEWAY.expectedHeaders.filter((header) => header !== 'bookdate').map((header) => (header === 'remark1' ? '备注1' : header)),
@@ -248,6 +257,44 @@ async function run() {
       const meta = readRowsAsObjectsWithMeta(dataFile, signature, detected.sheetName);
       assert.equal(meta.objects.length, 1);
       assert.equal(meta.objects[0]['新增\r\n列'], `R${headers.length - 1}`);
+    }],
+    // v3.2.22 B113（Codex 第二十一轮 P2、P3）：退款订单按 SheetJS 读取，表头含布尔值、超过流式头部读取列宽（256 列）时流式
+    //   读法与之不同；预检通过、启用后同一文件照常识别（指纹接近时按 SheetJS 复核表头）。只改一列的文件给出的差异明细只报该列，
+    //   不把按同一读法相同的含回车列名报成「无法确认原值的文本」
+    ['退款订单新结构含布尔列名与 257 列：启用后同一文件照常识别；只改一列时差异明细只报该列', async () => {
+      const extra = Array.from({ length: 257 - REFUND.expectedHeaders.length - 2 }, (_value, index) => `扩展${index + 1}`);
+      const headers = [...REFUND.expectedHeaders, '渠道\r\n编号', ...extra, true];
+      assert.equal(headers.length, 257);
+      const templateFile = await writeExcelJsWorkbook(path.join(files, '退款订单-布尔与宽表.xlsx'), [headers]);
+      await importVersion('refund-order', templateFile);
+      const resolveAll = () => resolveLinkedSignatures(ALL_TABLE_SIGNATURES, (resourceId) => templates.currentInputStructure(resourceId));
+      const dataFile = await writeExcelJsWorkbook(path.join(files, '退款订单-布尔与宽表导出.xlsx'),
+        [headers, headers.map((_header, index) => `W${index}`)]);
+      const detected = await detectTableType(dataFile, await resolveAll());
+      assert.deepEqual([detected.status, detected.tableKey], ['matched', 'zhongtai-refund-order']);
+      const renamed = await writeExcelJsWorkbook(path.join(files, '退款订单-改一列.xlsx'),
+        [headers.map((header) => (header === '附言' ? '附言2' : header)), headers.map((_header, index) => `W${index}`)]);
+      const signatures = await resolveAll();
+      const mismatch = await detectTableType(renamed, signatures);
+      assert.deepEqual([mismatch.status, mismatch.tableKey], ['structure-mismatch', 'zhongtai-refund-order']);
+      const lines = linkedStructureMismatchLines(mismatch, signatures);
+      assert.ok(lines.some((line) => line.includes('应为「附言」，实际为「附言2」')), lines.join('\n'));
+      assert.equal(lines.some((line) => line.includes('渠道') || line.includes('无法确认原值')), false, lines.join('\n'));
+    }],
+    // v3.2.22 B113（Codex 第二十一轮 P1 ⚠️ 资金红线）：银行对账单的 BizId 不在模糊识别的指纹列中。ExcelJS 写出的字面
+    //   「B_x0069_zId」在 SheetJS 读取时还原为「BizId」，精确匹配已排除该格，模糊识别不能再按指纹命中、把该列读作 BizId：
+    //   按结构不一致返回，差异明细标出该列；普通表头照常识别
+    ['银行对账单表头含还原后等于列名的转义：不按指纹识别，差异明细标出该列；普通表头照常识别', async () => {
+      const values = BANK_STATEMENT.expectedHeaders.map((_header, index) => `S${index}`);
+      const escapedHeaders = BANK_STATEMENT.expectedHeaders.map((header) => (header === 'BizId' ? 'B_x0069_zId' : header));
+      const escaped = await writeExcelJsWorkbook(path.join(files, '渠道对账单-字面转义列名.xlsx'), [escapedHeaders, values], '渠道对账单');
+      const detected = await detectTableType(escaped, ALL_TABLE_SIGNATURES);
+      assert.deepEqual([detected.status, detected.tableKey, detected.reason], ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+      const lines = linkedStructureMismatchLines(detected, ALL_TABLE_SIGNATURES);
+      assert.ok(lines.some((line) => line.includes('应为「BizId」，实际为「（无法确认原值的文本）」')), lines.join('\n'));
+      const plain = await writeExcelJsWorkbook(path.join(files, '渠道对账单-普通列名.xlsx'), [BANK_STATEMENT.expectedHeaders, values], '渠道对账单');
+      const plainDetected = await detectTableType(plain, ALL_TABLE_SIGNATURES);
+      assert.deepEqual([plainDetected.status, plainDetected.tableKey], ['matched', 'bank-statement']);
     }],
     ['重建服务（模拟重启）后启用状态保持；恢复默认后回到内置识别', async () => {
       templates = createTemplates();

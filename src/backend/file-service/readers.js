@@ -1634,8 +1634,9 @@ function findHeaderMatchPosition(rowsCells, normalizedExpectedHeaders) {
 
 // v2.1.16 PR#61 F4：可选第三参 { sheetName } 透传给 readWorkbookRows（缺省读第一个 sheet，行为不变）。
 function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
-  const { sheetName, readGuard, onWorkbookRows, includeFullRows = false, exactSourceText = false } = options;
-  const rawRows = readWorkbookRows(filePath, { blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, exactSourceText });
+  // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
+  const { sheetName, readGuard, onWorkbookRows, includeFullRows = false, exactSourceText = false, maxRows = 0 } = options;
+  const rawRows = readWorkbookRows(filePath, { blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, exactSourceText, maxRows });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;
   if (typeof onWorkbookRows === 'function') onWorkbookRows(rawRows);
