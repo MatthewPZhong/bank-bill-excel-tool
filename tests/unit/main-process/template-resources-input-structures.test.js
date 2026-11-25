@@ -261,3 +261,33 @@ test('链接表预检：单表 .xlsx 的工作表不在 sheet1.xml 时读表头�
   assert.deepEqual(await INPUT_STRUCTURES['transfer-order'].runtimeHeaders(await write('two-sheets.xlsx', true)), [headers],
     '多工作表文件：读法照旧');
 });
+
+// v3.2.22 B113（Codex 第十九轮 P2）：只在导入实际走流式读取时核对流式读法——退款订单导入按 SheetJS 读取，唯一的工作表不在
+//   sheet1.xml 时照常通过；多工作表文件导入时不走流式，含原始回车的列名不按流式读法否决
+test('链接表预检：不经流式入库的表与多工作表文件只按 SheetJS 读法核对', async (t) => {
+  const ExcelJS = require('exceljs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-runtime-route-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = async (name, headers, { extraSheet = false, moved = false } = {}) => {
+    const book = new ExcelJS.Workbook();
+    const first = book.addWorksheet('Sheet1');
+    first.addRow(headers);
+    if (extraSheet) book.addWorksheet('其他').addRow(['说明']);
+    if (moved) {
+      const target = book.addWorksheet('Sheet2');
+      target.addRow(headers);
+      book.removeWorksheet(first.id);
+    }
+    const filePath = path.join(dir, name);
+    await book.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const refundHeaders = INPUT_STRUCTURES['refund-order'].sheets[0].builtinHeaders();
+  assert.deepEqual(await INPUT_STRUCTURES['refund-order'].runtimeHeaders(await write('refund-moved.xlsx', refundHeaders, { moved: true })), [refundHeaders]);
+  const gatewayHeaders = INPUT_STRUCTURES['gateway-recon'].sheets[0].builtinHeaders();
+  const crlfHeaders = [...gatewayHeaders, '新增\r\n列'];
+  const [multi] = await INPUT_STRUCTURES['gateway-recon'].runtimeHeaders(await write('gateway-multi.xlsx', crlfHeaders, { extraSheet: true }));
+  assert.ok(!multi.some((header) => header.includes(' / ')), `多工作表文件只按 SheetJS 读法：${multi.slice(-1)}`);
+  const [single] = await INPUT_STRUCTURES['gateway-recon'].runtimeHeaders(await write('gateway-single.xlsx', crlfHeaders));
+  assert.ok(single.at(-1).includes(' / '), '对照：单表文件导入时走流式，含原始回车的列名标出两种读法');
+});

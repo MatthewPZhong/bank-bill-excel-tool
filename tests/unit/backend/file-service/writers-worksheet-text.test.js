@@ -202,20 +202,20 @@ test('余额账单预检 assertBalanceRecordsWritable：不构造工作表，报
   }
 });
 
-// v3.2.22 B113（Codex 第六轮）：本应用写出的明细交给链接表流式导入（BizId 幂等键）时，读回原文，与非流式读取一致
-test('writeWorkbookRows 写出后经链接表流式导入：字面 _xHHHH_ 与回车读回原文，与非流式读取一致；默认不还原（工具箱通道不变）', async (t) => {
+// v3.2.22 B113（Codex 第六轮）：本应用写出的明细按流式读取还原转义后读回原文，与非流式读取一致；链接表流式导入时落库列
+//   含转义整批拒绝（第十九轮，2026-11-24 用户决定：同一段原文在不同写出端表示不同的值）
+test('writeWorkbookRows 写出后：流式读取还原字面 _xHHHH_ 与回车，与非流式读取一致；链接表流式导入落库列含转义时拒绝；默认不还原', async (t) => {
   const { streamLinkedRowsToInsert } = require('../../../../src/main-process/linked-table-stream-source');
   const { readXlsxStreamed } = require('../../../../src/backend/xlsx/legacy/streaming-xlsx-reader');
+  const { readMeaningfulRowsHead } = require('../../../../src/backend/file-service/readers');
   const dir = createTempDir(t);
   const outputFilePath = path.join(dir, 'linked.xlsx');
   const rows = [['BizId', '备注'], ['TX_x0041_', 'REF_x0041\r\nB'], ['_x005F_', 'plain']];
   writeWorkbookRows({ rows, outputFilePath });
-  const streamed = [];
-  assert.deepEqual(await streamLinkedRowsToInsert(outputFilePath, { expectedHeaders: ['BizId', '备注'] }, (row) => streamed.push(row)),
-    { matched: true });
-  const values = streamed.map((row) => (Array.isArray(row) ? row : [row.BizId, row['备注']]));
-  assert.deepEqual(values, rows.slice(1), '流式导入读回原文');
+  assert.deepEqual((await readMeaningfulRowsHead(outputFilePath, 10, { decodeTextEscapes: true })).rows.slice(1), rows.slice(1), '流式读取还原为原文');
   assert.deepEqual(readRows(outputFilePath).slice(1), rows.slice(1), '非流式读取同样读回原文');
+  await assert.rejects(streamLinkedRowsToInsert(outputFilePath, { expectedHeaders: ['BizId', '备注'] }, () => {}),
+    /源文件第 2 行「BizId」列含 Excel 文本转义（_xHHHH_），不同软件对同一段原文的读法不同/, '链接表流式导入：落库列含转义拒绝');
   const raw = [];
   await readXlsxStreamed(outputFilePath, (cells) => raw.push(cells), { colCount: 2 });
   assert.equal(raw[1][0], 'TX_x005F_x0041_', '默认不还原（既有调用方行为不变）');
@@ -303,6 +303,7 @@ test('链接表：表头识别与流式导入同样还原转义；无法确认�
   const JSZip = require('jszip');
   const { streamLinkedRowsToInsert } = require('../../../../src/main-process/linked-table-stream-source');
   const { detectTableType } = require('../../../../src/main-process/table-type-detector');
+  const { readXlsxStreamed } = require('../../../../src/backend/xlsx/legacy/streaming-xlsx-reader');
   const dir = createTempDir(t);
   const headerFile = path.join(dir, 'header.xlsx');
   writeWorkbookRows({ rows: [['BizId', 'Note_x0041'], ['TX1', 'n']], outputFilePath: headerFile });
@@ -353,90 +354,72 @@ test('链接表：表头识别与流式导入同样还原转义；无法确认�
     ), label);
     assert.deepEqual(inserted, [], `${label}：不入库`);
   }
-  // Excel 写出的转义（字面下划线、控制字符，各在一个文本段内）照常还原，与非流式读取一致
+  // Excel 写出的转义（字面下划线、控制字符，各在一个文本段内）流式读取照常还原，与非流式读取一致；链接表流式导入时落库列
+  //   含转义整批拒绝（第十九轮，用户决定）
+  const { readMeaningfulRowsHead, UNVERIFIABLE_CELL_TEXT } = require('../../../../src/backend/file-service/readers');
+  const decodedRows = async (filePath) => (await readMeaningfulRowsHead(filePath, 10, { decodeTextEscapes: true })).rows.slice(1);
+  const rejectsStored = (filePath, rowNumber, column, message) => assert.rejects(streamLinkedRowsToInsert(filePath, linked, () => {}),
+    (error) => error.code === 'FILE_READ' && error.message.startsWith(`源文件第 ${rowNumber} 行「${column}」列含 Excel 文本转义（_xHHHH_）`)
+      && error.message.endsWith('请到源系统核对该行的原始值并重新导出，不要按打开后显示的值修改或另存该文件'), message);
   const accepted = await build('accepted', '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="str"><v>A_x000D_B</v></c></row>',
     '<si><r><t>TX_x005F_x0041_</t></r><r><t>-1</t></r></si>');
-  const inserted = [];
-  assert.deepEqual(await streamLinkedRowsToInsert(accepted, linked, (row) => inserted.push(row)), { matched: true });
-  assert.deepEqual(inserted.map((row) => [row.BizId, row['备注']]), [['TX_x0041_-1', 'A\rB']]);
+  assert.deepEqual(await decodedRows(accepted), [['TX_x0041_-1', 'A\rB']]);
   assert.deepEqual(readRows(accepted)[1], ['TX_x0041_-1', 'A\rB'], '与非流式读取一致');
-  // 被 _x005F_ 保护的字面「_X0041_」（本应用写出端的写法）照常导入，与非流式读取一致
+  await rejectsStored(accepted, 2, 'BizId', 'Excel 写出的转义');
+  // 被 _x005F_ 保护的字面「_X0041_」（本应用写出端的写法）还原，与非流式读取一致
   const protectedUpper = await build('protected-upper', '<row r="2"><c r="A2" t="s"><v>2</v></c></row>', '<si><t>TX_x005F_X0041_</t></si>');
-  const protectedRows = [];
-  assert.deepEqual(await streamLinkedRowsToInsert(protectedUpper, linked, (row) => protectedRows.push(row)), { matched: true });
-  assert.deepEqual(protectedRows.map((row) => row.BizId), ['TX_X0041_']);
+  assert.deepEqual((await decodedRows(protectedUpper))[0][0], 'TX_X0041_');
   assert.deepEqual(readRows(protectedUpper)[1][0], 'TX_X0041_');
   const writtenUpper = path.join(dir, 'written-upper.xlsx');
   writeWorkbookRows({ rows: [['BizId', '备注'], ['TX_X0041_', 'n'], ['TXA', 'm']], outputFilePath: writtenUpper });
-  const writtenRows = [];
-  await streamLinkedRowsToInsert(writtenUpper, linked, (row) => writtenRows.push(row));
-  assert.deepEqual(writtenRows.map((row) => row.BizId), ['TX_X0041_', 'TXA'], '本应用写出的字面大写转义读回原文，不与 TXA 合并');
+  assert.deepEqual((await decodedRows(writtenUpper)).map((row) => row[0]), ['TX_X0041_', 'TXA'], '本应用写出的字面大写转义读回原文，不与 TXA 合并');
+  await rejectsStored(writtenUpper, 2, 'BizId', '本应用写出的保护形式');
   // 本应用写出的字面「_x004a_」「_x005F_」与控制字符读回原文（Codex 第十五轮）
   const writtenLower = path.join(dir, 'written-lower.xlsx');
   writeWorkbookRows({ rows: [['BizId', '备注'], ['TX_x004a_', 'a_x005F_'], ['TXJ', 'b\u0001c'], ['TX\u007fA', 'd']], outputFilePath: writtenLower });
-  const lowerRows = [];
-  await streamLinkedRowsToInsert(writtenLower, linked, (row) => lowerRows.push(row));
-  assert.deepEqual(lowerRows.map((row) => [row.BizId, row['备注']]), [['TX_x004a_', 'a_x005F_'], ['TXJ', 'b\u0001c'], ['TX\u007fA', 'd']]);
+  assert.deepEqual(await decodedRows(writtenLower), [['TX_x004a_', 'a_x005F_'], ['TXJ', 'b\u0001c'], ['TX\u007fA', 'd']]);
   assert.deepEqual(readRows(writtenLower).slice(1, 4), [['TX_x004a_', 'a_x005F_'], ['TXJ', 'b\u0001c'], ['TX\u007fA', 'd']], '与非流式读取一致');
   // 仓库的 encodeExcelStXstring（工具箱、VCC 写出端）把 DEL 写成 _x007F_：按控制字符还原（Codex 第十六轮 P2）
   const { encodeExcelStXstring } = require('../../../../src/backend/xlsx/excel-text');
   const delFile = await build('del-escape', '<row r="2"><c r="A2" t="s"><v>2</v></c></row>', `<si><t>${encodeExcelStXstring('TX\u007fA')}</t></si>`);
-  const delRows = [];
-  await streamLinkedRowsToInsert(delFile, linked, (row) => delRows.push(row));
-  assert.deepEqual(delRows.map((row) => row.BizId), ['TX\u007fA']);
+  assert.deepEqual((await decodedRows(delFile))[0][0], 'TX\u007fA');
 
-  // 幂等键列含转义：拒绝整批并报行号与列名（首尾还原空白，Codex 第十七轮 P1；任何转义，第十八轮 P1）；
-  //   键列经落库投影改名时按源列核对；非键列与未指定键列时照常还原后去首尾空白
+  // 落库列含转义整批拒绝并报行号与列名、不带值（首尾还原空白，Codex 第十七轮；转义在中间、本应用写出的 _x005F_ 保护形式，
+  //   第十八轮；非键列，第十九轮）：ExcelJS 写出的「TX_x000D_」与「TX」、「J_x000a_K」与含换行的「J↵K」各自同键，参考号
+  //   「REF_x000D_」读成「REF」后自动回填另一笔订单。落库投影改名时按源列名报出；不落库的列照常还原
   const edgeFile = await build('edge-escape', '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
     + '<row r="3"><c r="A3" t="s"><v>4</v></c><c r="B3" t="s"><v>5</v></c></row>',
   '<si><t>TX_x000D_</t></si><si><t>note_x0009_</t></si><si><t xml:space="preserve"> TX_x0001_ </t></si><si><t>a_x000D_\nb</t></si>');
+  await rejectsStored(edgeFile, 2, 'BizId', '首尾还原空白');
   const edgeInserted = [];
-  for (const keyed of [
-    { keyField: 'BizId' },
-    { keyField: '交易号', transform: (row) => ({ 交易号: row.BizId }) }
-  ]) {
-    await assert.rejects(streamLinkedRowsToInsert(edgeFile, linked, (row) => edgeInserted.push(row), keyed.transform, { keyField: keyed.keyField }), (error) => (
-      error.code === 'FILE_READ'
-        && error.message.startsWith('源文件第 2 行「BizId」列（交易标识）含 Excel 文本转义（_xHHHH_），不同软件对同一段原文的读法不同')
-        && !error.message.includes('TX')
-        && error.message.endsWith('请到源系统核对该行的原始值并重新导出，不要按打开后显示的值修改或另存该文件')
-    ), keyed.keyField);
-  }
+  await assert.rejects(streamLinkedRowsToInsert(edgeFile, linked, (row) => edgeInserted.push(row), (row) => ({ 交易号: row.BizId })),
+    (error) => error.message.startsWith('源文件第 2 行「BizId」列含 Excel 文本转义') && !error.message.includes('TX'), '按源列名报出、不带值');
+  await assert.rejects(streamLinkedRowsToInsert(edgeFile, linked, () => {}, (row) => ({ 参考号: row['备注'] })),
+    (error) => error.message.startsWith('源文件第 2 行「备注」列含 Excel 文本转义'), '非键列同样拒绝');
   assert.deepEqual(edgeInserted, [], '拒绝前未写入任何行');
-  // 转义在中间、本应用写出的 _x005F_ 保护形式同样拒绝：ExcelJS 写出的「J_x000a_K」与含换行的「J↵K」、ExcelJS 写出的字面
-  //   「TX_x005F_x004a_」与本应用写出的「TX_x004a_」各自同键（第十八轮 P1）
-  await assert.rejects(streamLinkedRowsToInsert(writtenLower, linked, () => {}, undefined, { keyField: 'BizId' }),
-    (error) => error.message.startsWith('源文件第 2 行「BizId」列（交易标识）含 Excel 文本转义'), '本应用写出的保护形式');
   const middle = await build('middle-escape', '<row r="2"><c r="A2" t="s"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c></row>',
     '<si><t>J\nK</t></si><si><t>J_x000a_K</t></si>');
-  await assert.rejects(streamLinkedRowsToInsert(middle, linked, () => {}, undefined, { keyField: 'BizId' }),
-    (error) => error.message.startsWith('源文件第 3 行「BizId」列（交易标识）含 Excel 文本转义'), '转义在中间');
-  const plainKeys = [];
+  await rejectsStored(middle, 3, 'BizId', '转义在中间');
+  const unstored = [];
   const keyFree = await build('key-free', '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>',
     '<si><t>J\nK</t></si><si><t>note_x000D_</t></si>');
-  await streamLinkedRowsToInsert(keyFree, linked, (row) => plainKeys.push([row.BizId, row['备注']]), undefined, { keyField: 'BizId' });
-  assert.deepEqual(plainKeys, [['J\nK', 'note']], '键列不含转义时照常导入，其余列照常还原');
+  await rejectsStored(keyFree, 2, '备注', '落库的备注列含转义');
+  await streamLinkedRowsToInsert(keyFree, linked, (row) => unstored.push(row), (row) => ({ BizId: row.BizId }));
+  assert.deepEqual(unstored, [{ BizId: 'J\nK' }], '不落库的列含转义：照常导入');
+  // 读取层标出还原了转义的列与其中还原出首尾空白的列
+  const flags = [];
+  await readXlsxStreamed(edgeFile, (_cells, _rowIdx, info) => flags.push([info.rowNumber, info.escapedColumns, info.trimSensitiveColumns]),
+    { colCount: 2, decodeTextEscapes: true });
+  assert.deepEqual(flags, [[1, [], []], [2, [0, 1], [0, 1]], [3, [0, 1], []]]);
 
   // 表头格还原出的空白落在首尾：不认作表头（流式导入、表头识别一致），ExcelJS 写出的字面「BizId_x000d_」不是「BizId」列（第十八轮 P1）
-  const { readMeaningfulRowsHead, UNVERIFIABLE_CELL_TEXT } = require('../../../../src/backend/file-service/readers');
   const edgeHeader = await build('edge-header', '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>',
     '<si><t>ROW1</t></si><si><t>n</t></si>');
   const edgeHeaderZip = await JSZip.loadAsync(fs.readFileSync(edgeHeader));
   edgeHeaderZip.file('xl/sharedStrings.xml', (await edgeHeaderZip.file('xl/sharedStrings.xml').async('string')).replace('<si><t>BizId</t></si>', '<si><t>BizId_x000d_</t></si>'));
   fs.writeFileSync(edgeHeader, await edgeHeaderZip.generateAsync({ type: 'nodebuffer' }));
-  assert.deepEqual(await streamLinkedRowsToInsert(edgeHeader, linked, () => {}, undefined, { keyField: 'BizId' }), { matched: false });
+  await assert.rejects(streamLinkedRowsToInsert(edgeHeader, linked, () => {}), /源文件第 1 行去掉首尾空白后与表头相同，但含无法确认原值的文本/);
   assert.deepEqual((await readMeaningfulRowsHead(edgeHeader, 5, { decodeTextEscapes: true })).rows[0], [UNVERIFIABLE_CELL_TEXT, '备注']);
-  const unkeyed = [];
-  await streamLinkedRowsToInsert(edgeFile, linked, (row) => unkeyed.push(row));
-  assert.deepEqual(unkeyed.map((row) => [row.BizId, row['备注']]), [['TX', 'note'], ['TX\u0001', 'a\r\nb']]);
-  await assert.rejects(streamLinkedRowsToInsert(edgeFile, linked, () => {}, undefined, { keyField: '备注' }),
-    (error) => error.message.startsWith('源文件第 2 行「备注」列（交易标识）'), '按指定的键列核对');
-  // 链接表入库按键幂等写入的两张表传入落库键字段（与仓储 keyExtractor 的字段一致）
-  const mainSource = fs.readFileSync(path.join(__dirname, '../../../../src/main.js'), 'utf8');
-  assert.ok(mainSource.includes("const keyField = isGatewayBill ? 'ReconBillBizId' : (isBankDeposit ? 'BizId' : null);"));
-  assert.ok(mainSource.includes('streamLinkedRowsToInsert(filePath, signature, writeOne, transform, { keyField })'));
-  const repoSource = fs.readFileSync(path.join(__dirname, '../../../../src/backend/database/linked-table-repository.js'), 'utf8');
-  assert.ok(repoSource.includes('keyExtractor: (obj) => obj.ReconBillBizId') && repoSource.includes('keyExtractor: (obj) => obj.BizId'));
 });
 
 // v3.2.22 B113（Codex 第八轮）：注音不计入正文；CDATA、多段纯文本、带前缀的元素等非规范结构拒绝；表头格无法确认时不认作表头
@@ -497,10 +480,22 @@ test('链接表：注音不计入正文，非规范文本结构拒绝导入；�
     assert.deepEqual(inserted, [], `${label}：不入库`);
   }
 
-  // 表头格由富文本片段拼成 BizId：流式导入、表头识别都不认作表头
+  // 表头格由富文本片段拼成 BizId：流式导入、表头识别都不认作表头；去掉首尾空白后与表头相同，流式导入整批拒绝（第十九轮）
   const splitHeader = await build('split-header', '<row r="1"><c r="A1" t="s"><v>2</v></c><c r="B1" t="s"><v>1</v></c></row>'
     + '<row r="2"><c r="A2" t="str"><v>TX1</v></c></row>', '<si><r><t>Biz_x00</t></r><r><t>49_d</t></r></si>');
-  assert.deepEqual(await importRows(splitHeader), { result: { matched: false }, inserted: [] });
+  await assert.rejects(importRows(splitHeader), /源文件第 1 行去掉首尾空白后与表头相同，但含无法确认原值的文本/);
+
+  // 分段账单：第 1 行表头的 BizId 末尾有原始回车，其后是交易 B1，第 3 行是正常表头，第 4 行是交易 B2。不跳过第 1 行去从第 3 行
+  //   开始入库（B1 会被当作表前说明漏导），整批拒绝（Codex 第十九轮 P1 ⚠️ 资金口径）
+  const segmented = await build('segmented', header + '<row r="2"><c r="A2" t="str"><v>B1</v></c></row>'
+    + '<row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3" t="s"><v>1</v></c></row><row r="4"><c r="A4" t="str"><v>B2</v></c></row>',
+  '<si><t>BizId</t></si>');
+  const segmentedZip = await JSZip.loadAsync(fs.readFileSync(segmented));
+  segmentedZip.file('xl/sharedStrings.xml', (await segmentedZip.file('xl/sharedStrings.xml').async('string')).replace('<si><t>BizId</t></si>', '<si><t>BizId\r</t></si>'));
+  fs.writeFileSync(segmented, await segmentedZip.generateAsync({ type: 'nodebuffer' }));
+  const segmentedRows = [];
+  await assert.rejects(streamLinkedRowsToInsert(segmented, linked, (row) => segmentedRows.push(row.BizId)), /源文件第 1 行去掉首尾空白后与表头相同，但含无法确认原值的文本/);
+  assert.deepEqual(segmentedRows, [], '不入库');
   assert.deepEqual((await readMeaningfulRowsHead(splitHeader, 5, { decodeTextEscapes: true })).rows[0], [UNVERIFIABLE_CELL_TEXT, '备注']);
   const signature = { tableKey: 'bank-statement', structureExact: true, expectedHeaders: ['BizId', '备注'] };
   assert.notEqual((await detectTableType(splitHeader, [signature])).status, 'matched');
@@ -550,8 +545,9 @@ test('链接表：带前缀、注释、原始回车、非 ASCII 字符引用等�
     let rejection = null;
     const result = await streamLinkedRowsToInsert(filePath, linked, (row) => inserted.push(row.BizId)).catch((error) => { rejection = error; });
     if (label === '带前缀的共享字符串项') {
-      // 所有共享字符串（含表头）都无法确认：不认作表头，调用方按未匹配表头拒绝
-      assert.deepEqual([result, inserted], [{ matched: false }, []], label);
+      // 所有共享字符串（含表头）都无法确认：不认作表头；表头行去掉首尾空白后与表头相同，整批拒绝（Codex 第十九轮）
+      assert.ok(result === undefined && rejection && /^源文件第 1 行去掉首尾空白后与表头相同/.test(rejection.message), label);
+      assert.deepEqual(inserted, [], label);
       continue;
     }
     assert.ok(rejection && rejection.code === 'FILE_READ', `${label}：拒绝导入`);

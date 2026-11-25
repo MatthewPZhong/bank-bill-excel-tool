@@ -152,8 +152,8 @@ async function run() {
     //   7a 先按 BizId 建一条记录；7b 首行以同一 BizId 更新金额、次行落库列 ReconciliationId 含空字符 → 整批拒绝，
     //   报物理行与列，该 BizId 仍是旧金额、全部记录不变；7c 只有不落库的列（Transaction Description）含空字符时照常入库
     const importDepositFile = (filePath) => appDb.upsertLinkedBankDepositStreaming(async (writeOne) => {
-      // 与 main.js 一致：入金表按 BizId 幂等写入，传入落库键字段（Codex 第十七轮）；认不出表头时报错
-      const { matched } = await streamLinkedRowsToInsert(filePath, SIG, writeOne, linkedRepo.pickBankDepositFields, { keyField: 'BizId' });
+      // 与 main.js 一致：认不出表头时报错
+      const { matched } = await streamLinkedRowsToInsert(filePath, SIG, writeOne, linkedRepo.pickBankDepositFields);
       if (!matched) throw new Error('当前导入文件未匹配到该链接表的表头');
     }, { sourceFileName: path.basename(filePath) });
     const upsertDepositFile = (fileName, rows) => {
@@ -278,7 +278,7 @@ async function run() {
     } catch (error) {
       edgeError = error;
     }
-    assertEq(Boolean(edgeError) && edgeError.message.startsWith('源文件第 2 行「BizId」列（交易标识）含 Excel 文本转义'), true,
+    assertEq(Boolean(edgeError) && edgeError.message.startsWith('源文件第 2 行「BizId」列含 Excel 文本转义'), true,
       `Step11.键列首尾的还原空白拒绝并报物理行与列：${edgeError && edgeError.message}`);
     assertEq(depositAmount('TXK'), '9.9', 'Step11.TXK 金额未被覆盖');
     assertEq(linkedRepo.readLinkedTableRows(appDb.db, 'bank-deposit'), rowsBeforeEdge, 'Step11.全部记录与行数不变');
@@ -299,12 +299,12 @@ async function run() {
     } catch (error) {
       sameKeyError = error;
     }
-    assertEq(Boolean(sameKeyError) && sameKeyError.message.startsWith('源文件第 3 行「BizId」列（交易标识）含 Excel 文本转义'), true,
+    assertEq(Boolean(sameKeyError) && sameKeyError.message.startsWith('源文件第 3 行「BizId」列含 Excel 文本转义'), true,
       `Step12.键列含转义拒绝并报物理行与列：${sameKeyError && sameKeyError.message}`);
     assertEq(linkedRepo.readLinkedTableRows(appDb.db, 'bank-deposit'), rowsBeforeSameKey, 'Step12.两笔都不入库，全部记录不变');
 
-    // Step13（v3.2.22 B113，Codex 第十八轮 P1 ⚠️ 资金口径）：ExcelJS 写出的表头为字面「BizId_x000d_」，ExcelJS 读回该字面列名；
-    //   还原并去首尾空白后与「BizId」相同。表头格不认作表头，认不出表头时不入库，已有「ROW1」的金额不被覆盖
+    // Step13（v3.2.22 B113，Codex 第十八、十九轮 P1 ⚠️ 资金口径）：ExcelJS 写出的表头为字面「BizId_x000d_」，ExcelJS 读回该字面
+    //   列名；还原并去首尾空白后与「BizId」相同。表头格不认作表头，该行去掉首尾空白后与表头相同时整批拒绝，已有「ROW1」的金额不被覆盖
     await upsertDepositFile('header-base.xlsx', [{ ...DATA[0], BizId: 'ROW1', 'Credit Amount': '9.9' }]);
     const headerFile = path.join(tmpDir, 'exceljs-edge-header.xlsx');
     const headerBook = new ExcelJS.Workbook();
@@ -319,9 +319,30 @@ async function run() {
     } catch (error) {
       headerError = error;
     }
-    assertEq(headerError && headerError.message, '当前导入文件未匹配到该链接表的表头', 'Step13.表头格不认作表头');
+    assertEq(Boolean(headerError) && headerError.message.startsWith('源文件第 1 行去掉首尾空白后与表头相同'), true,
+      `Step13.表头格不认作表头，整批拒绝：${headerError && headerError.message}`);
     assertEq(depositAmount('ROW1'), '9.9', 'Step13.ROW1 金额未被覆盖');
     assertEq(linkedRepo.readLinkedTableRows(appDb.db, 'bank-deposit'), rowsBeforeHeader, 'Step13.全部记录与行数不变');
+
+    // Step14（v3.2.22 B113，Codex 第十九轮 P1 ⚠️ 资金红线；2026-11-24 用户决定落库列一律拒绝转义）：ExcelJS 写出的入金参考号
+    //   为字面「REF_x000D_」，还原并去首尾空白后读成「REF」，ADM 回填会把渠道流水号为「REF」的另一笔中台订单的调拨号与金额
+    //   回填到本笔。落库列 CustomerRef 含转义整批拒绝，参考号不入库；不落库的列含转义照常导入（见 Step7c）
+    const refFile = path.join(tmpDir, 'exceljs-customer-ref.xlsx');
+    const refBook = new ExcelJS.Workbook();
+    const refSheet = refBook.addWorksheet('Sheet1');
+    refSheet.addRow(HEADERS);
+    refSheet.addRow(rowAoa({ ...DATA[0], BizId: 'ADM-REF-1', CustomerRef: 'REF_x000D_', 'Credit Amount': '3.3' }));
+    await refBook.xlsx.writeFile(refFile);
+    const rowsBeforeRef = linkedRepo.readLinkedTableRows(appDb.db, 'bank-deposit');
+    let refError = null;
+    try {
+      await importDepositFile(refFile);
+    } catch (error) {
+      refError = error;
+    }
+    assertEq(Boolean(refError) && refError.message.startsWith('源文件第 2 行「CustomerRef」列含 Excel 文本转义'), true,
+      `Step14.非键的落库列含转义拒绝并报物理行与列：${refError && refError.message}`);
+    assertEq(linkedRepo.readLinkedTableRows(appDb.db, 'bank-deposit'), rowsBeforeRef, 'Step14.不入库，全部记录不变');
   } finally {
     try { if (appDb && appDb.close) appDb.close(); } catch (_e) { /* ignore */ }
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_e) { /* ignore */ }

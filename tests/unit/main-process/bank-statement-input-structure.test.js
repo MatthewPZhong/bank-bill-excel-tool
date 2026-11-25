@@ -169,7 +169,8 @@ test('模板预检：单表 .xlsx 的表头须与入金链接表的流式读法�
   const rejected = await prepare(crlf);
   assert.equal(rejected.verdict, 'fail');
   assert.match(check(rejected, '表头读取').detail, /第 46 列「新增\r\n列」导入时读作「新增\r\n列 \/ （无法确认原值的文本）」/);
-  assert.deepEqual(await streamLinkedRowsToInsert(crlf, { expectedHeaders: crlfHeaders }, () => {}), { matched: false }, '入金流式导入同样认不出表头');
+  await assert.rejects(streamLinkedRowsToInsert(crlf, { expectedHeaders: crlfHeaders }, () => {}), /源文件第 1 行去掉首尾空白后与表头相同/,
+    '入金流式导入同样不认作表头，整批拒绝');
 
   const plain = await writeExcelJs('plain.xlsx', BANK_V2);
   const accepted = await prepare(plain);
