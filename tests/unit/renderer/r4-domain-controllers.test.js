@@ -347,3 +347,22 @@ for (const domain of [domainOf('preFund'), domainOf('duplicateInbound')]) {
     assert.equal(h.views.length, 0);
   });
 }
+
+// v3.2.24（Codex 审查第 5 轮）：共享弹窗入口打开根弹窗前通知（网银账单页据此知道余额校验期间打开过全局【设置】等弹窗）；
+//   回调出错只报告，不影响打开
+test('弹窗桥 onOpenRoot：每次打开根弹窗前通知，回调出错不影响打开', () => {
+  const dom = createModalDom();
+  const host = createModalHost({ root: dom.root, document: dom.document });
+  const notified = [];
+  const reported = [];
+  let fail = false;
+  const bridge = createModalBridge({
+    host,
+    reportError: (error) => reported.push(error.message),
+    onOpenRoot: () => { notified.push('open'); if (fail) throw new Error('通知失败'); }
+  });
+  assert.equal(bridge.openModal(() => dom.createDialog()).status, 'opened');
+  fail = true;
+  assert.equal(bridge.openModal(() => dom.createDialog()).status, 'opened');
+  assert.deepEqual([notified, reported], [['open', 'open'], ['通知失败']]);
+});

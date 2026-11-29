@@ -37,6 +37,7 @@ const {
   normalizeRowFilterRules,
   normalizeCrossSheetBackfillRule
 } = require('../../../src/backend/file-service');
+const { TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
 const { normalizeMaintainedBigAccounts } = require('../../../src/main-process/big-account-recognition');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -264,8 +265,9 @@ test('生成配置读取模板的 币种 → 大账号，没有配置时拒绝',
 
 test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版本拒绝', (t) => {
   // v3.2.18：特征值包升为 v7；v3.2.19：用到拆分账单费用账单的包写 v8；v3.2.21：逻辑取值候补含特征值、用到费用账单字段映射
-  //   特殊处理写 v9；用到跨 Sheet 回填的包写 v10；只用到本模式的包仍写 v6
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 10);
+  //   特殊处理写 v9；用到跨 Sheet 回填的包写 v10；v3.2.24：含余额账单模板的包写 v11；只用到本模式的包仍写 v6
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 11);
+  assert.equal(CONSTANTS.TEMPLATE_TYPE_BUNDLE_VERSION, 11);
   assert.equal(CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION, 10);
   assert.equal(CONSTANTS.LOGIC_VALUE_BUNDLE_VERSION, 8);
   assert.equal(CONSTANTS.FEATURE_FILTER_BUNDLE_VERSION, 7);
@@ -296,6 +298,8 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
     LEGACY_FEATURE_FILTER_ID,
     normalizeBundleTemplateHeaders: (headers) => headers,
     normalizeBundleAccountMappings: () => [],
+    TEMPLATE_TYPES,
+    normalizeTemplateType,
     fs
   }).readTemplateBundleFile(filePath);
 
@@ -303,6 +307,12 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   assert.deepEqual(v6.templates[0].currencyBigAccounts, [{ currency: 'usd', merchantId: 'NET1' }]);
   assert.deepEqual(readBundle(write(5)).templates[0].currencyBigAccounts, []);
   assert.throws(() => readBundle(write(CONSTANTS.SUPPORTED_BUNDLE_VERSION + 1)), /请升级应用后再导入/);
+
+  // v3.2.24：模板类型只在 v≥11 且属于渠道的条目上认「余额账单」，其余一律按明细账单
+  assert.equal(readBundle(write(11, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'balance');
+  assert.equal(readBundle(write(11, { templateType: 'balance' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(11, { channelName: '招商银行' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(10, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'detail');
 });
 
 test('按文件名映射导入：识别本模式文件，用于跳过或阻断大账号选择', () => {

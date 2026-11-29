@@ -1,6 +1,6 @@
 'use strict';
 
-// v3.2.16 模板管理【余额管理】：按渠道 / 普通模板查看余额种子，修改余额或删除单条种子
+// v3.2.16【余额管理】（v3.2.24 起入口在「设置 → 余额管理」）：按渠道 / 普通模板查看余额种子，修改余额或删除单条种子
 //   （spec：changes/v3.2.16/feat/balance-seed-management/spec.md）。
 //   - 种子文件按名称的银行段存放（balance-seeds/<银行段>.json），生成账单时按“账号 + 币种”在整个文件里查找，
 //     与写入者无关。本模块只用记录上的 templateName 决定某个渠道 / 模板能看到、能改哪些记录，不改变生成时的读取口径。
@@ -16,6 +16,7 @@ const path = require('node:path');
 const { normalizeCell, parseNumericValue } = require('../backend/file-service');
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  formatBalanceSeedGenerationMethod,
   getBalanceSeedFilePath,
   readBalanceSeedRecords,
   splitTemplateName,
@@ -131,6 +132,8 @@ function toPublicRecord(record, owner) {
     billDate: record.billDate,
     endBalance: record.endBalance,
     generationMethod: record.generationMethod,
+    // v3.2.24：界面显示用的名称（「账单里的余额」显示为「明细账单里的余额」）；generationMethod 仍是文件原值，用于写入前核对
+    generationMethodLabel: formatBalanceSeedGenerationMethod(record.generationMethod),
     templateName: record.templateName,
     updatedAt: record.updatedAt,
     fileIdentity: owner.fileIdentity
@@ -295,14 +298,14 @@ function buildBalanceSeedActivityLog(action, result) {
       details: [
         ...keyLines,
         `余额：${previous.endBalance} → ${result.record.endBalance}`,
-        `生成方式：${previous.generationMethod} → ${result.record.generationMethod}`,
+        `生成方式：${formatBalanceSeedGenerationMethod(previous.generationMethod)} → ${formatBalanceSeedGenerationMethod(result.record.generationMethod)}`,
         writerLine
       ]
     };
   }
   return {
     message: '删除余额种子成功',
-    details: [...keyLines, `余额：${previous.endBalance}`, `生成方式：${previous.generationMethod}`, writerLine]
+    details: [...keyLines, `余额：${previous.endBalance}`, `生成方式：${formatBalanceSeedGenerationMethod(previous.generationMethod)}`, writerLine]
   };
 }
 

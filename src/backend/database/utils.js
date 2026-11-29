@@ -4,6 +4,17 @@ const { MERCHANT_ID_CURRENCY_ONLY_MARKER } = require('../file-service/common');
 const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
 
+// v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
+const TEMPLATE_TYPES = Object.freeze({ detail: 'detail', balance: 'balance' });
+const TEMPLATE_TYPE_LABELS = Object.freeze({ detail: '明细账单', balance: '余额账单' });
+const BALANCE_TEMPLATE_FIELDS = Object.freeze(['Balance', 'BillDate', 'MerchantId', 'Currency']);
+
+function normalizeTemplateType(value) {
+  return String(value === null || value === undefined ? '' : value).trim() === TEMPLATE_TYPES.balance
+    ? TEMPLATE_TYPES.balance
+    : TEMPLATE_TYPES.detail;
+}
+
 function normalizeText(value) {
   if (value === null || value === undefined) {
     return '';
@@ -125,6 +136,8 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.15：所属渠道（取代主/子模板标记）；不属于任何渠道时为 null
     channelId: row.channelId ? Number(row.channelId) : null,
     channelName: row.channelId ? normalizeText(row.channelName) : '',
+    // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
+    templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
     // v1.5.2 需求 3：按文件名映射模板的固定字段（默认空串）
     filenameFixedField: normalizeText(row.filenameFixedField),
     // v3.2.16：模板级「字段筛选特征值」规则；v3.2.18 起为特征值数组（未设置为 []）
@@ -137,7 +150,11 @@ function buildTemplateSummaryFromRow(row) {
 }
 
 module.exports = {
+  BALANCE_TEMPLATE_FIELDS,
   FIXED_FIELD_VALUE_PREFIX,
+  TEMPLATE_TYPES,
+  TEMPLATE_TYPE_LABELS,
+  normalizeTemplateType,
   MERCHANT_ID_MULTI_ACCOUNT_MARKER,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,

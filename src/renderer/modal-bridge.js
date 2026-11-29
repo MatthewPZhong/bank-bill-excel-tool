@@ -2,7 +2,9 @@
   'use strict';
 
   // 迁移期 DOM 工厂只在这里关联生命周期描述，不把业务状态挂到节点上。
-  function createModalBridge({ host, getOwner = () => 'application', reportError = (error) => console.warn('弹窗回调失败：', error) }) {
+  // onOpenRoot（可选）：每次打开根弹窗前通知（不影响打开；回调出错只报告）。网银账单页据此知道余额校验期间打开过弹窗
+  //   （全局【设置】等不经过页面控制器的弹窗同样算），见 controllers/statement.js 的 noteModalOpened。
+  function createModalBridge({ host, getOwner = () => 'application', reportError = (error) => console.warn('弹窗回调失败：', error), onOpenRoot = null }) {
     const descriptors = new WeakMap();
     const consumed = new WeakSet();
 
@@ -49,6 +51,9 @@
     }
 
     function openModal(source, options = {}) {
+      if (typeof onOpenRoot === 'function') {
+        try { onOpenRoot(); } catch (error) { reportError(error); }
+      }
       return host.openRoot(factoryFor(source), { owner: getOwner(), ...options });
     }
 

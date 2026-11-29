@@ -538,6 +538,12 @@ contextBridge.exposeInMainWorld('desktopApi', {
     assemble: (payload) => ipcRenderer.invoke('monthly-balance:assemble', payload),
     export: () => ipcRenderer.invoke('monthly-balance:export')
   },
+  // v3.2.24「余额校验」模式：导入余额账单 → 与余额管理比对并补缺失 → 导出结果
+  balanceCheck: {
+    importFile: () => ipcRenderer.invoke('balance-check:import'),
+    run: () => ipcRenderer.invoke('balance-check:run'),
+    exportResult: () => ipcRenderer.invoke('balance-check:export')
+  },
   newAccount: {
     generate: (payload) => ipcRenderer.invoke('new-account:generate', payload),
     exportFile: () => ipcRenderer.invoke('new-account:export')

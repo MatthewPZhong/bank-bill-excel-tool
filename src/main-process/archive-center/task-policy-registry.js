@@ -76,7 +76,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     kind: 'support-action',
     reason: 'bank-account-snapshot'
   }),
-  // v3.2.16 模板管理【余额管理】：修改、删除单条余额种子（只写 balance-seeds 文件，不产生导出文件）。
+  // v3.2.16【余额管理】（v3.2.24 起在「设置 → 余额管理」）：修改、删除单条余额种子（只写 balance-seeds 文件，不产生导出文件）。
   Object.freeze({
     channel: 'balance-seed:update',
     kind: 'support-action',
@@ -86,6 +86,17 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'balance-seed:delete',
     kind: 'support-action',
     reason: 'balance-seed'
+  }),
+  // v3.2.24「余额校验」模式：【开始运行】比对并补入缺失的余额种子（只写 balance-seeds 文件）；【导出结果】另存结果 Excel。
+  Object.freeze({
+    channel: 'balance-check:run',
+    kind: 'support-action',
+    reason: 'balance-seed'
+  }),
+  Object.freeze({
+    channel: 'balance-check:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   }),
   // v3.2.18 模板管理【更新】：只替换模板表头（仅主库写入，不产生文件）。
   Object.freeze({
@@ -358,6 +369,7 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:import:pick-files'
   ]),
   'staging-preflight-only': Object.freeze([
+    'balance-check:import',
     'bank-accounts:discard-import',
     'bank-accounts:prepare-import',
     'file:import-balance-seed-file',

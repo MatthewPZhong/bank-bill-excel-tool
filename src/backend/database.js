@@ -76,6 +76,7 @@ const {
   ensureTemplateFeatureFilterSupport,
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
+  ensureTemplateTypeSupport,
   ensureTemplateKeySupport,
   ensureTemplateMappingEnhancements,
   hasColumn
@@ -248,6 +249,7 @@ class AppDatabase {
     this.ensureTemplateFeatureFilterSupport();
     this.ensureTemplatePreprocessRowFilterSupport();
     this.ensureTemplateCrossSheetBackfillSupport();
+    this.ensureTemplateTypeSupport();
     this.ensureAccountMappingTemplateSupport();
     this.ensureTemplateBigAccountNatureSupport();
     this.ensureTemplateCurrencyBigAccountSupport();
@@ -633,6 +635,10 @@ class AppDatabase {
     return ensureTemplateCrossSheetBackfillSupport(this.db);
   }
 
+  ensureTemplateTypeSupport() {
+    return ensureTemplateTypeSupport(this.db);
+  }
+
   ensureAccountMappingTemplateSupport() {
     return ensureAccountMappingTemplateSupport(this.db);
   }
@@ -820,7 +826,9 @@ class AppDatabase {
   // 模板包导入：按包内容恢复渠道、归属与渠道账户映射（§5.3）。
   //   channels：[{ name, accountMappings, accountMappingConflicts }]；legacyChannelSources：[{ name, sources }]（v≤4 主/子转为渠道，合并并登记冲突）。
   //   assignments：[{ templateId, channelName | null }]。单个事务内完成。
-  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [] }) {
+  //   templateTypes（v3.2.24）：[{ templateId, templateType }]，归属还原后在同一事务内写入（最终不属于渠道的按明细账单），
+  //   中途失败时归属与类型一起回滚，不会出现已归入渠道、却仍是明细账单的余额账单模板。
+  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [], templateTypes = [] }) {
     const db = this.db;
     const now = new Date().toISOString();
     db.exec('BEGIN');
@@ -854,6 +862,9 @@ class AppDatabase {
         statementChannelRepository.setTemplateChannel(db, assignment.templateId, channelId);
         if (channelId) db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
       }
+      for (const { templateId, templateType } of templateTypes) {
+        templateRepository.setTemplateType(db, templateId, templateType);
+      }
       db.exec('COMMIT');
       return { channelCount: channelIdByName.size, conflictCount };
     } catch (error) {
@@ -870,8 +881,8 @@ class AppDatabase {
     return templateRepository.getTemplateByName(this.db, name);
   }
 
-  upsertTemplate({ templateKey = '', name, sourceFileName, headers }) {
-    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers });
+  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType }) {
+    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType });
   }
 
   renameTemplate(templateId, nextName) {
@@ -928,6 +939,11 @@ class AppDatabase {
 
   listTemplateBundleEntries() {
     return templateRepository.listTemplateBundleEntries(this.db);
+  }
+
+  // v3.2.24：模板包导入在渠道归属还原后写入模板类型；不属于渠道的模板按明细账单写入。
+  setTemplateType(templateId, templateType) {
+    return templateRepository.setTemplateType(this.db, templateId, templateType);
   }
 
   getBillSplitMappings(templateId) {
