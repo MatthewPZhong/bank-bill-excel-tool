@@ -34,10 +34,34 @@ test('xlsx：同表有按 Excel 口径解码不了的文本（_X0041_）时，�
   const result = readRowsWithMetadata(file, ['账号', '余额'], BALANCE_READ_OPTIONS);
   assert.deepEqual(result.rows.slice(1).map((row) => row[0]), ['REF-', 'AA']);
   // 修复前扫描在 _X0041_ 处中止，两格都没有标记，REF- 会被当作有效账号补入
+  // 第 3 轮起 REF_x4E2D_ 按含 Excel 不会写出的转义记为无法确认（同样不补入）
   assert.deepEqual(marksOf(result), [
-    [2, [[0, { unknownValue: '单元格文本与文件原文不一致（读取时解码有误）' }]]],
+    [2, [[0, { unknownValue: '单元格文本含 Excel 文本转义写法（_xHHHH_），原值无法确认' }]]],
     [3, [[0, { unknownValue: '单元格文本与文件原文不一致（读取时解码有误）' }]]]
   ]);
+});
+
+// release/v3.2.24（Codex 审查第 3 轮 P1 ⚠️ 资金口径）：写表程序把字面 AC_x0041_ 原样写入，Excel 与读取库都读作 ACA，与另一个
+//   账号 ACA 合成一条；表头 A_x0063_ct 读作 Acct 命中模板。Excel 自己写出的转义（控制字符、_x005F_）照常读取
+test('xlsx：文本含 Excel 不会写出的 _xHHHH_ 转义时记为无法确认；控制字符与 _x005F_ 转义照常读取', async (t) => {
+  const ExcelJS = require('exceljs');
+  const dir = tempDir(t);
+  const write = async (name, rows) => {
+    const file = path.join(dir, name);
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('S');
+    rows.forEach((row) => sheet.addRow(row));
+    await workbook.xlsx.writeFile(file);
+    return file;
+  };
+  const ESCAPE = '单元格文本含 Excel 文本转义写法（_xHHHH_），原值无法确认';
+  const data = readRowsWithMetadata(await write('data.xlsx', [['Acct', 'Bal'], ['AC_x0041_', 1], ['ACA', 1], ['L1_x000D_', 2], ['X_x005F_x0041_', 3]]),
+    ['Acct', 'Bal'], BALANCE_READ_OPTIONS);
+  assert.deepEqual(data.rows.slice(1).map((row) => row[0]), ['ACA', 'ACA', 'L1\r', 'X_x0041_']);
+  assert.deepEqual(marksOf(data), [[2, [[0, { unknownValue: ESCAPE }]]]]);
+  const header = readRowsWithMetadata(await write('header.xlsx', [['A_x0063_ct', 'Bal'], ['AC1', 1]]), ['Acct', 'Bal'], BALANCE_READ_OPTIONS);
+  assert.deepEqual(header.rows[0], ['Acct', 'Bal']);
+  assert.deepEqual(marksOf(header), [[1, [[0, { unknownValue: ESCAPE }]]]]);
 });
 
 test('网页表格 .xls：字符引用、未声明 UTF-8 编码时的非英文字符记为无法确认；声明 UTF-8 的照常读取', (t) => {
@@ -132,4 +156,80 @@ test('余额账单表头行有逐格标记：列出表头行号（含分段重�
   assert.deepEqual(map(write('escaped.xlsx', [['REF_x4E2D_', '币种', '日期', '余额'], data])).headerUnverifiedRowNumbers, [1]);
   assert.deepEqual(map(write('segmented.xlsx', [headers, data, ['REF_x4E2D_', '币种', '日期', '余额'], data])).headerUnverifiedRowNumbers, [3]);
   assert.deepEqual(map(write('plain.xlsx', [headers, data])).headerUnverifiedRowNumbers, []);
+});
+
+// release/v3.2.24（Codex 审查第 3 轮 P1 ⚠️ 资金口径）：账号是逻辑值 TRUE 时读出后成了小写文本 true，与文本账号「true」无法区分
+test('余额账单账号是逻辑值：记为无法确认；文本「true」照常读取', async (t) => {
+  const ExcelJS = require('exceljs');
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const file = path.join(tempDir(t), 'bool.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(['账号', '币种', '日期', '余额']);
+  sheet.addRow([true, 'USD', '2026-11-26', 12]);
+  sheet.addRow(['true', 'USD', '2026-11-26', 12]);
+  await workbook.xlsx.writeFile(file);
+  const mapped = buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: ['账号', '币种', '日期', '余额'],
+    balanceStatement: true
+  });
+  assert.deepEqual(mapped.rowMetas.map((meta) => (meta.unreadableFields || []).map((item) => [item.field, /逻辑值/.test(item.reason)])),
+    [[['MerchantId', true]], []]);
+});
+
+// release/v3.2.24（Codex 审查第 3 轮 P2）：表头核对只看读取错误类标记与和列名不同的原文；守卫：带 BOM 的 csv 里数字列名 2026
+//   与模板一致时照常读取（网页表格给数字列名的原文证据曾被当成无法确认，余额校验现已不收网页表格）
+test('余额账单表头：csv 的数字列名与模板一致时照常读取，表头不判为无法确认', (t) => {
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const file = path.join(tempDir(t), 'numeric-header.csv');
+  fs.writeFileSync(file, '﻿账号,币种,日期,2026\nAC1,USD,2026-11-26,12\n', 'utf8');
+  const mapped = buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '2026' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: ['账号', '币种', '日期', '2026'],
+    balanceStatement: true
+  });
+  assert.deepEqual(mapped.headerUnverifiedRowNumbers, []);
+  assert.deepEqual(mapped.rowMetas.map((meta) => meta.unreadableFields || []), [[]]);
+});
+
+// release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验只收 xlsx / xlsm 与带 UTF-8 BOM 的 .csv，按文件内容判断
+test('余额账单格式：只收 OOXML 工作簿与带 UTF-8 BOM 的 csv', (t) => {
+  const { classifyBalanceStatementSource } = require('../../../../src/backend/file-service/readers');
+  const dir = tempDir(t);
+  const aoa = [['账号', '余额'], ['AC1', 12]];
+  const book = (bookType, name) => {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(aoa), 'S');
+    const file = path.join(dir, name);
+    XLSX.writeFile(workbook, file, { bookType });
+    return file;
+  };
+  const text = (name, content) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, content, 'utf8');
+    return file;
+  };
+  const classify = (file) => classifyBalanceStatementSource(file);
+  assert.deepEqual(classify(book('xlsx', 'a.xlsx')), { supported: true, kind: 'xlsx' });
+  // 内容是 xlsx、扩展名为 .xls：按内容判断
+  assert.deepEqual(classify(book('xlsx', 'renamed.xls')), { supported: true, kind: 'xlsx' });
+  assert.deepEqual(classify(text('bom.csv', '﻿账号,余额\nAC1,12\n')), { supported: true, kind: 'csv' });
+  assert.deepEqual(classify(text('plain.csv', '账号,余额\nAC1,12\n')), { supported: false, reason: 'csv-no-bom' });
+  assert.deepEqual(classify(text('bom.txt', '﻿账号,余额\nAC1,12\n')), { supported: false, reason: 'format' });
+  assert.deepEqual(classify(text('page.csv', '﻿<html><body><table><tr><td>账号</td></tr></table></body></html>')),
+    { supported: false, reason: 'format' });
+  assert.deepEqual(classify(text('page.xls', '<html><body><table><tr><td>账号</td></tr></table></body></html>')),
+    { supported: false, reason: 'format' });
+  assert.deepEqual(classify(book('biff8', 'old.xls')), { supported: false, reason: 'format' });
+  assert.deepEqual(classify(book('ods', 'sheet.ods')), { supported: false, reason: 'format' });
+  assert.deepEqual(classify(book('xlsb', 'binary.xlsb')), { supported: false, reason: 'format' });
 });

@@ -23,6 +23,7 @@ const {
   buildDetailExportRows,
   buildLogicValueToken,
   buildMappedRows,
+  classifyBalanceStatementSource,
   extractHeaders,
   FileValidationError,
   loadCurrencyMappings,
@@ -492,6 +493,21 @@ async function run() {
       ['001234', '2026-11-30', null, '余额写法无法确认（原文「1e3」）'],
       ['001235', '2026-11-30', 1234.5, '']
     ], 'Step8.网页表格按单元格原文取账号与余额（保留前导 0，科学计数法不猜）');
+    // release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验导入只收 xlsx 与带 UTF-8 BOM 的 csv（主进程 matchBalanceCheckFiles 在识别
+    //   模板前按内容核对）；网页表格、二进制 xls、无 BOM 的 csv 提示另存为 xlsx。上面按读取层核对的网页表格在导入时整份拒绝
+    const formatOf = (filePath) => classifyBalanceStatementSource(filePath);
+    const bomCsv = path.join(dir, '中行余额账单-带BOM.csv');
+    fs.writeFileSync(bomCsv, '\uFEFF日期,账户,币别,日终余额\n2026-11-30,M050,USD,5\n', 'utf8');
+    const plainCsv = path.join(dir, '中行余额账单-无BOM.csv');
+    fs.writeFileSync(plainCsv, '日期,账户,币别,日终余额\n2026-11-30,M050,USD,5\n', 'utf8');
+    const biffFile = path.join(dir, '中行余额账单-二进制.xls');
+    const biffBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(biffBook, XLSX.utils.aoa_to_sheet([['日期', '账户', '币别', '日终余额']]), 'S');
+    XLSX.writeFile(biffBook, biffFile, { bookType: 'biff8' });
+    assertEq([htmlFile, biffFile, plainCsv, bomCsv].map((filePath) => formatOf(filePath)), [
+      { supported: false, reason: 'format' }, { supported: false, reason: 'format' },
+      { supported: false, reason: 'csv-no-bom' }, { supported: true, kind: 'csv' }
+    ], 'Step8.余额校验导入只收 xlsx 与带 UTF-8 BOM 的 csv：网页表格、二进制 xls、无 BOM 的 csv 不收');
 
     // 编码有损的 CSV：两个不同的账号都读成替换字符，不能按同一个账号合并
     const lossyFile = path.join(dir, '中行余额账单-编码有损.csv');

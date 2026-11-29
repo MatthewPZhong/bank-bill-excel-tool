@@ -27,7 +27,8 @@ const {
   getBalanceSeedFilePath,
   readBalanceSeedRecords,
   readBalanceSeedRecordsStrict,
-  upsertBalanceSeedRecord
+  upsertBalanceSeedRecord,
+  writeBalanceSeedRecords
 } = require('../../../src/backend/balance-seed-store');
 const {
   getBalanceAdjustmentFilePath,
@@ -322,7 +323,11 @@ test('币种大小写：已有 usd 记录时按同一键比对、不补入；usd
   assert.deepEqual(first.written, []);
   assert.equal(readBalanceSeedRecords(storageRoot, '中行').length, 1);
 
-  seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');
+  // 第 3 轮起同日写入按大写比较、覆盖原记录，不再生成并存的两条；旧版本可能留下的并存记录按文件直接写入模拟
+  writeBalanceSeedRecords(storageRoot, '中行', [
+    ...readBalanceSeedRecords(storageRoot, '中行'),
+    { merchantId: '6222', currency: 'USD', billDate: '2026-11-26', endBalance: 100, templateName: '中行-上海', generationMethod: '账单里的余额' }
+  ]);
   const second = runBalanceCheck({ items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 100)]), storageRoot });
   assert.deepEqual(second.results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid]);
   assert.deepEqual(second.written, []);

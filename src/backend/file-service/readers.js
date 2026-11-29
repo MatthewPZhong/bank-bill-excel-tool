@@ -2493,6 +2493,54 @@ function classifyTextWorkbook(latinText) {
   return /[\t,;|]/.test(firstLine) ? 'delimited' : 'unsupported';
 }
 
+// v3.2.24 余额校验只收能逐格核对原文的格式（release/v3.2.24 Codex 审查第 3 轮；用户 2026-11-29 选择收窄格式，B173）：
+//   OOXML 工作簿（xlsx / xlsm：ZIP 内有 xl/workbook.xml，不是 ODS）与带 UTF-8 BOM 的 .csv 分隔符文本。二进制 xls、网页表格、
+//   SpreadsheetML、ODS、xlsb、没有 UTF-8 BOM 的 csv 等读取库可能静默读错（编码、实体、单元格内排版、数值原文），一律不收。
+//   按文件内容判断，不看扩展名（csv 另须扩展名为 .csv）。返回 { supported: true, kind: 'xlsx' | 'csv' } 或
+//   { supported: false, reason: 'format' | 'csv-no-bom' }
+function classifyBalanceStatementSource(filePath) {
+  let container;
+  try {
+    container = detectWorkbookContainer(filePath);
+  } catch (_error) {
+    return { supported: false, reason: 'format' };
+  }
+  if (container === 'zip') {
+    let handle = null;
+    try {
+      handle = fs.openSync(filePath, 'r');
+      const fd = handle;
+      const size = fs.fstatSync(fd).size;
+      const names = zipEntryNames((offset, count) => {
+        const chunk = Buffer.alloc(Math.max(0, Math.min(count, size - offset)));
+        const read = fs.readSync(fd, chunk, 0, chunk.length, offset);
+        return chunk.subarray(0, read);
+      }, size);
+      const normalized = (names || []).map((name) => String(name).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
+      if (normalized.includes('xl/workbook.xml') && !(names || []).some(isOdsMarkerEntry)) return { supported: true, kind: 'xlsx' };
+    } catch (_error) {
+      // 读不了 ZIP 目录：按不支持处理
+    } finally {
+      if (handle !== null) fs.closeSync(handle);
+    }
+    return { supported: false, reason: 'format' };
+  }
+  if (container !== 'text' || path.extname(filePath).toLowerCase() !== '.csv') return { supported: false, reason: 'format' };
+  let head = '';
+  let handle = null;
+  try {
+    handle = fs.openSync(filePath, 'r');
+    const buffer = Buffer.alloc(65536);
+    head = buffer.subarray(0, fs.readSync(handle, buffer, 0, buffer.length, 0)).toString('latin1');
+  } catch (_error) {
+    return { supported: false, reason: 'format' };
+  } finally {
+    if (handle !== null) fs.closeSync(handle);
+  }
+  if (!head.startsWith('\xEF\xBB\xBF')) return { supported: false, reason: 'csv-no-bom' };
+  return classifyTextWorkbook(head) === 'delimited' ? { supported: true, kind: 'csv' } : { supported: false, reason: 'format' };
+}
+
 // HTML 表格：SheetJS 只读第一个表格，按 <tr> 切行，单元格文本会去掉标签与标签两侧的空白（REF <b>A</b> 与 REFA 都读成 REFA）。
 //   按与 SheetJS 相同的切分规则从原始字节（latin1，不丢字节）取每行的原始标记，附在该行指纹上：原始标记完全相同的行才可能判为重复。
 //   切出的行与读到的工作表对不上时返回 false（整张表不参与查重）。
@@ -3030,6 +3078,28 @@ function canonicalAttributes(attributeText) {
 // v3.2.22 R21：按 Excel 的口径解码 OOXML 文本（ST_Xstring）：XML 预定义实体与数字字符引用，再解开 _xHHHH_ 转义。大写 _XHHHH_
 //   （读取库不区分大小写解开、Excel 的口径不明确）或字符引用超出 Unicode 范围时返回 null。text 为已按 UTF-8 解码的文本
 const XML_PREDEFINED_ENTITIES = Object.freeze({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" });
+// v3.2.24 余额校验（release/v3.2.24 Codex 审查第 3 轮 P1 ⚠️ 资金口径）：文本含 Excel 自己不会写出的 _xHHHH_ 转义。Excel 只把控制
+//   字符、U+FFFE/U+FFFF 与「_x」前的下划线（_x005F_）写成转义；其余字符（如 _x0041_）是写表程序把字面文本原样写入，Excel 读作
+//   「A」、写表程序的本意是字面 _x0041_：两个不同的账号（AC_x0041_ / ACA）或表头（A_x0063_ct / Acct）读成同一个值。按 XML 实体
+//   还原后判断（&#95;x0041_ 同样算）
+function ooxmlTextHasAmbiguousEscape(text) {
+  let entityDecoded;
+  try {
+    entityDecoded = String(text).replace(/&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([\da-fA-F]+));/g, (_match, named, decimal, hex) => (named
+      ? XML_PREDEFINED_ENTITIES[named]
+      : String.fromCodePoint(decimal !== undefined ? Number(decimal) : parseInt(hex, 16))));
+  } catch (_error) {
+    return true;
+  }
+  const pattern = /_x([\da-fA-F]{4})_/g;
+  let match;
+  while ((match = pattern.exec(entityDecoded)) !== null) {
+    const code = parseInt(match[1], 16);
+    if (!(code < 0x20 || code === 0x7F || code === 0x5F || code >= 0xFFFE)) return true;
+  }
+  return false;
+}
+
 function decodeOoxmlText(text) {
   if (/_X[\da-fA-F]{4}_/.test(text)) return null;
   try {
@@ -3180,6 +3250,7 @@ function parseSharedStringsStrict(buffer) {
   if (latin1 === null) return null;
   const text = Buffer.from(latin1, 'latin1').toString('utf8').replace(/^\uFEFF/, '').replace(/^<\?xml\b(?:[^?]|\?(?!>))*\?>/, '');
   const strings = [];
+  const ambiguousEscapeIndexes = new Set();
   const stack = [];
   let item = null;
   let rawText = null;
@@ -3205,9 +3276,11 @@ function parseSharedStringsStrict(buffer) {
       if (closing[1] === 't' && rawText !== null) {
         const decoded = decodeOoxmlText(rawText);
         if (decoded === null) return null;
+        if (ooxmlTextHasAmbiguousEscape(rawText)) item.ambiguousEscape = true;
         item.text += decoded;
         rawText = null;
       } else if (closing[1] === 'si' && !opaque) {
+        if (item.ambiguousEscape) ambiguousEscapeIndexes.add(strings.length);
         strings.push(item.text);
         item = null;
       }
@@ -3245,7 +3318,10 @@ function parseSharedStringsStrict(buffer) {
     }
     if (!selfClosing) stack.push(name);
   }
-  return rootSeen && stack.length === 0 ? strings : null;
+  if (!rootSeen || stack.length !== 0) return null;
+  // 含 Excel 不会写出的转义的条目下标（见 ooxmlTextHasAmbiguousEscape；不可枚举，原有调用方按数组使用不受影响）
+  Object.defineProperty(strings, 'ambiguousEscapeIndexes', { value: ambiguousEscapeIndexes });
+  return strings;
 }
 
 // v3.2.22 R21：Excel 读取的共享字符串表条目：工作簿关系文件中类型为 sharedStrings 的关系（恰好一条；没有时返回空 Buffer，
@@ -3313,6 +3389,14 @@ function markXlsxTextCellFacts({ filePath, workbook, sheet, sheetName, specials 
   textCells.forEach(([r, c, expected]) => {
     const cell = denseRows ? (Array.isArray(denseRows[r]) ? denseRows[r][c] : undefined) : sheet[XLSX.utils.encode_cell({ r, c })];
     const text = expected.sharedStringIndex !== undefined ? (sharedStrings ? sharedStrings[expected.sharedStringIndex] : undefined) : expected.text;
+    const ambiguousEscape = expected.sharedStringIndex !== undefined
+      ? Boolean(sharedStrings && sharedStrings.ambiguousEscapeIndexes && sharedStrings.ambiguousEscapeIndexes.has(expected.sharedStringIndex))
+      : Boolean(expected.ambiguousEscape);
+    // 含 Excel 不会写出的转义（release/v3.2.24 Codex 审查第 3 轮 P1）：读取一致也无法确认原值
+    if (ambiguousEscape) {
+      specials.addCellFacts(r, c, { unknownValue: '单元格文本含 Excel 文本转义写法（_xHHHH_），原值无法确认' });
+      return;
+    }
     if (typeof text === 'string' && cell && cell.t === 's' && cell.v === text) return;
     specials.addCellFacts(r, c, { unknownValue: '单元格文本与文件原文不一致（读取时解码有误）' });
   });
@@ -3358,7 +3442,10 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
     // 按 Excel 口径解码不了的文本（如大写 X 的 _X0041_）交给 onTextCell 逐格处理（undecodable），不中止整张表的扫描：
     //   中止时已收集的逐格核对结果全部丢掉，同表其他读错的格不再标出（v3.2.24 release 审查第 1 轮 P1）
     if (expected === null) return onTextCell(cell.r, cell.c, { undecodable: true }) !== false;
-    return onTextCell(cell.r, cell.c, { text: expected }) !== false;
+    const ambiguousEscape = cell.t === 'str'
+      ? cell.v !== null && ooxmlTextHasAmbiguousEscape(Buffer.from(cell.v, 'latin1').toString('utf8'))
+      : Boolean(cell.inlineAmbiguousEscape);
+    return onTextCell(cell.r, cell.c, ambiguousEscape ? { text: expected, ambiguousEscape } : { text: expected }) !== false;
   };
   SHEET_DATA_TOKEN_PATTERN.lastIndex = 0;
   let match;
@@ -3383,6 +3470,7 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
         if (decoded === null && !onTextCell) return false;
         if (decoded === null) cell.inlineUndecodable = true;
         else cell.inline += decoded;
+        if (ooxmlTextHasAmbiguousEscape(Buffer.from(cell.tRaw, 'latin1').toString('utf8'))) cell.inlineAmbiguousEscape = true;
         cell.tRaw = null;
       }
       if (closing[1] === 'c') {
@@ -5179,6 +5267,7 @@ function listSheetNames(filePath) {
 
 module.exports = {
   xmlStartTagPattern,
+  classifyBalanceStatementSource,
   isHtmlWorkbookFile,
   normalizeOdsContentText,
   normalizeXlsxSharedStringsBuffer,

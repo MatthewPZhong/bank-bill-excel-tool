@@ -184,22 +184,42 @@ function writeBalanceSeedRecords(storageRoot, bankName, records) {
 
 // generationMethod 可选：只取指定生成方式的种子，可传一个值或数组（断档锚点只认银行原值口径的种子，
 //   见 ORIGINAL_VALUE_SEED_GENERATION_METHODS）。
+// 币种按大写比较（release/v3.2.24 Codex 审查第 3 轮 P1 ⚠️ 资金口径）：余额校验补入的币种统一为大写代码（USD），明细账单里只由
+//   字母组成的币种按原文（usd）；同一账号、同一天有只差大小写的多条余额时无法确定用哪一条，报错要求先在余额管理中删掉多余的一条
+function balanceSeedCurrencyKey(currency) {
+  return normalizeCell(currency).toUpperCase();
+}
+
+function currencyCaseConflictError(records) {
+  return new FileValidationError(
+    'BALANCE_SEED_CURRENCY_CASE_CONFLICT',
+    `余额文件里同一账号在 ${records[0].billDate} 有币种写法只差大小写的多条余额（${records.map((record) => record.currency).join(' / ')}），`
+      + '无法确定用哪一条。请到设置 → 余额管理中删除多余的一条后重试',
+    { context: { billDate: records[0].billDate, currencies: records.map((record) => record.currency) } }
+  );
+}
+
 function findPreviousBalanceSeed(storageRoot, { bankName, merchantId, currency, beforeBillDate, generationMethod = '' }) {
   const methods = (Array.isArray(generationMethod) ? generationMethod : [generationMethod])
     .map((value) => normalizeCell(value))
     .filter((value) => value !== '');
+  const currencyKey = balanceSeedCurrencyKey(currency);
   const records = readBalanceSeedRecords(storageRoot, bankName)
     .filter((record) => {
       return (
         record.merchantId === normalizeCell(merchantId) &&
-        record.currency === normalizeCell(currency) &&
+        balanceSeedCurrencyKey(record.currency) === currencyKey &&
         record.billDate < normalizeCell(beforeBillDate) &&
         (!methods.length || methods.includes(record.generationMethod))
       );
     })
     .sort((left, right) => left.billDate.localeCompare(right.billDate));
 
-  return records.length ? records[records.length - 1] : null;
+  if (!records.length) return null;
+  const latest = records[records.length - 1];
+  const sameDay = records.filter((record) => record.billDate === latest.billDate);
+  if (sameDay.some((record) => record.currency !== latest.currency)) throw currencyCaseConflictError(sameDay);
+  return latest;
 }
 
 function upsertBalanceSeedRecord(
@@ -225,13 +245,15 @@ function upsertBalanceSeedRecord(
     generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
     updatedAt: new Date().toISOString()
   };
-  const existingIndex = records.findIndex((record) => {
-    return (
-      record.merchantId === normalizedRecord.merchantId &&
-      record.currency === normalizedRecord.currency &&
-      record.billDate === normalizedRecord.billDate
-    );
-  });
+  // 币种按大写比较（见 balanceSeedCurrencyKey）：同一天已有只差大小写的记录时同样要求确认覆盖，不另写一条
+  const sameKeyIndexes = records.reduce((indexes, record, index) => (
+    record.merchantId === normalizedRecord.merchantId &&
+    balanceSeedCurrencyKey(record.currency) === balanceSeedCurrencyKey(normalizedRecord.currency) &&
+    record.billDate === normalizedRecord.billDate
+      ? [...indexes, index] : indexes
+  ), []);
+  if (sameKeyIndexes.length > 1) throw currencyCaseConflictError(sameKeyIndexes.map((index) => records[index]));
+  const existingIndex = sameKeyIndexes.length ? sameKeyIndexes[0] : -1;
 
   if (existingIndex >= 0 && !overwrite) {
     return {
@@ -436,6 +458,23 @@ function isSameFile(fd, filePath) {
   }
 }
 
+// 能确认路径已不存在，或已换成另一个文件（两边都有文件编号且不同）；读不到文件编号等无法确认的情况返回 false
+function pathGoneOrReplaced(fd, filePath) {
+  let current;
+  try {
+    current = fs.statSync(filePath, { bigint: true });
+  } catch (error) {
+    return Boolean(error && error.code === 'ENOENT');
+  }
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.ino || !current.ino) return false;
+    return opened.dev !== current.dev || opened.ino !== current.ino;
+  } catch (_error) {
+    return false;
+  }
+}
+
 // 只删除路径仍指向这个句柄所开文件时的路径（路径已被别的程序换成它们的文件时不删）
 function removeIfSameFile(fd, filePath) {
   if (!isSameFile(fd, filePath)) return false;
@@ -592,7 +631,9 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
           rewriteOpenFile(fd, content);
         } catch (error) {
           // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只删除路径仍指向本次创建的文件时）
-          if (!removeIfSameFile(fd, filePath) && isSameFile(fd, filePath)) {
+          // 删不掉，或无法确认路径上是不是本次的文件（读不到文件编号等，Codex 审查第 3 轮 P2）：保留标记。只有删掉了、或确认路径
+          //   已不存在 / 已换成别的文件时才照常清理标记
+          if (!removeIfSameFile(fd, filePath) && !pathGoneOrReplaced(fd, filePath)) {
             incompleteLeft = true;
             throw incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, error);
           }

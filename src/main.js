@@ -616,6 +616,7 @@ const {
   buildDetailExportRows,
   buildExpectedHeaderCandidates,
   buildMappedRows,
+  classifyBalanceStatementSource,
   hasDetailExportRow,
   buildCurrencyBigAccountUnmappedError,
   compileRegexLiteral,
@@ -15922,7 +15923,14 @@ function registerBigAccountHandlers() {
           detailLines: Array.isArray(error.detailLines) ? error.detailLines.slice() : []
         };
       }
-      return { status: 'success', adjustments: [] };
+      // 其余读取失败（目录权限、文件被占用等）同样报错，不按空列表打开：页面按空列表保存会清掉该渠道原有的附加值
+      //   （release/v3.2.24 Codex 审查第 3 轮 P1 ⚠️ 资金口径）。文件不存在时 readBalanceAdjustmentsStrict 返回空列表，不走这里
+      return {
+        status: 'error',
+        errorCode: 'BALANCE_ADJUSTMENT_READ_FAILED',
+        message: `读取余额附加值失败（${error && error.message ? error.message : String(error)}），请稍后重试`,
+        detailLines: []
+      };
     }
   });
 
@@ -16215,6 +16223,23 @@ function matchBalanceCheckFiles(inputFilePaths) {
   const matches = [];
   for (const filePath of inputFilePaths) {
     const basename = path.basename(filePath);
+    // 只收 xlsx 与带 UTF-8 BOM 的 csv（release/v3.2.24 Codex 审查第 3 轮，B173）：其他格式读取库可能静默读错账号、币种或余额，
+    //   补入的记录是之后制作网银账单的余额锚点。识别模板之前就拒绝，重读时同样核对
+    const format = classifyBalanceStatementSource(filePath);
+    if (!format.supported) {
+      return {
+        error: {
+          step: BALANCE_CHECK_IMPORT_STEP,
+          message: format.reason === 'csv-no-bom'
+            ? `文件「${basename}」是没有 UTF-8 BOM 的 csv，余额校验无法确认它的字符编码。请用 Excel 打开后另存为「Excel 工作簿 (*.xlsx)」`
+              + '或「CSV UTF-8 (逗号分隔)」，再重新导入。已取消本次导入。'
+            : `文件「${basename}」不是 xlsx 或带 UTF-8 BOM 的 csv。余额校验只读取这两种格式（其他格式可能读错账号或余额），`
+              + '请用 Excel 打开后另存为「Excel 工作簿 (*.xlsx)」再重新导入。已取消本次导入。',
+          errorCode: 'BALANCE_CHECK_FORMAT_UNSUPPORTED',
+          context: { fileName: basename, reason: format.reason }
+        }
+      };
+    }
     const { wanted: candidates, other: detailCandidates } = matchFileToTemplatesByType(
       filePath, allTemplates, TEMPLATE_TYPES.balance
     );
@@ -16431,6 +16456,10 @@ function buildBalanceCheckSession(inputFilePaths) {
       const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
       // 表头行（含分段重复的表头）有读取时解码有误等无法确认原值的格：表头按读错的文本匹配到模板，可能匹配到另一个渠道的
       //   余额模板，整份拒绝（release/v3.2.24 Codex 审查第 2 轮 P1 ⚠️ 资金口径）
+      // 本文件已读出的账号同样用于报错脱敏（文件名可能就是账号，release/v3.2.24 Codex 审查第 3 轮 P2）
+      const summaryAccountValues = () => failureAccountValues(extractBalanceStatementRows({
+        mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
+      }));
       const headerUnverified = Array.isArray(mappedRows.headerUnverifiedRowNumbers) ? mappedRows.headerUnverifiedRowNumbers : [];
       if (headerUnverified.length > 0) {
         return {
@@ -16441,15 +16470,12 @@ function buildBalanceCheckSession(inputFilePaths) {
               + '或用 Excel 打开该文件、另存为 xlsx 后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_HEADER_UNVERIFIED',
             context: { fileName: path.basename(filePath), headerRowNumbers: headerUnverified.slice(0, 10) },
-            accountValues: failureAccountValues()
+            accountValues: summaryAccountValues()
           }
         };
       }
       // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
       const summaryBreak = mappedRows.summaryBreak;
-      const summaryAccountValues = () => failureAccountValues(extractBalanceStatementRows({
-        mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
-      }));
       // 第一列只是带有汇总标签字样（如备注「本月总收入金额调整」）、不是单独的汇总标签：可能是一条余额，整份拒绝，不略过
       if (summaryBreak && !isStandaloneSummaryLabel(summaryBreak.labelText)) {
         return {
@@ -16620,7 +16646,8 @@ function registerBalanceCheckHandlers() {
     const choice = await showImportOpenDialog('statement-generator', {
       title: '选择余额账单',
       properties: ['openFile', 'multiSelections'],
-      filters: statementFileDialogFilters()
+      // 余额校验只收 xlsx 与带 UTF-8 BOM 的 csv（matchBalanceCheckFiles 按内容核对）
+      filters: [{ name: '余额账单（xlsx / csv）', extensions: ['xlsx', 'xlsm', 'csv'] }]
     });
     if (choice.canceled || !Array.isArray(choice.filePaths) || choice.filePaths.length === 0) {
       return { status: 'cancelled' };

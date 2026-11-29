@@ -51,11 +51,12 @@ function isManualBalanceAccountMismatch(payload = {}, pendingPrompt = {}) {
     normalizeCell(payload.templateName) !== normalizeCell(pendingPrompt.templateName);
 }
 
-// 无歧义的账户 + 日期键（release 审查：原样以 | 拼接时含 | 的不同账户会得到同一个键）
+// 无歧义的账户 + 日期键（release 审查：原样以 | 拼接时含 | 的不同账户会得到同一个键）。币种按大写（与 findPreviousBalanceSeed、
+//   upsertBalanceSeedRecord 同口径，release/v3.2.24 Codex 审查第 3 轮）
 function balanceSeedRecordKey(record = {}) {
   return JSON.stringify([
     normalizeCell(record.merchantId),
-    normalizeCell(record.currency),
+    normalizeCell(record.currency).toUpperCase(),
     normalizeCell(record.billDate)
   ]);
 }
@@ -91,10 +92,10 @@ function resolveManualBalanceSeedFilePlanInputPaths({
   return normalizeInputFilePaths(sessionEntries.map((entry) => entry && entry.filePath));
 }
 
-// 账号在 beforeBillDate 之前最近的余额种子日期（与重算取种子 findPreviousBalanceSeed 同口径）；没有时为空。
+// 账号在 beforeBillDate 之前最近的余额种子日期（与重算取种子 findPreviousBalanceSeed 同口径，币种按大写比较）；没有时为空。
 function latestBalanceSeedDateBefore(records, { merchantId, currency }, beforeBillDate) {
   return (Array.isArray(records) ? records : []).reduce((latest, candidate) => (
-    candidate.merchantId === merchantId && candidate.currency === currency
+    candidate.merchantId === merchantId && String(candidate.currency || '').toUpperCase() === String(currency || '').toUpperCase()
       && candidate.billDate < beforeBillDate && candidate.billDate > latest
       ? candidate.billDate
       : latest

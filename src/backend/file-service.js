@@ -41,6 +41,7 @@ const {
   scanDuplicateSourceRows
 } = require('./file-service/duplicate-source-rows');
 const {
+  classifyBalanceStatementSource,
   ensureSupportedFile,
   extractEnumValuesFromImportedFile,
   extractHeaders,
@@ -1832,6 +1833,11 @@ function buildMappedRows({
         return '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
       }
       if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
+      // 账号、币种、日期是逻辑值（TRUE / FALSE）：读出后转成小写文本 true，与文本「true」的另一个账号无法区分（release/v3.2.24 Codex
+      //   审查第 3 轮 P1 ⚠️ 资金口径）
+      if (typeof value === 'boolean' && ['MerchantId', 'Currency', 'BillDate'].includes(field)) {
+        return '单元格是逻辑值（TRUE / FALSE），无法确认原文（请把该列设为文本格式后重新导入）';
+      }
       // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
       // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
       //   标记只记在数值单元格上：按文件原文还原成文本的长数字账号同样核对（Codex 审查第 10 轮）
@@ -2402,9 +2408,16 @@ function buildMappedRows({
       .filter((rowNumber) => {
         const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(rowNumber) : null;
         if (!(rowMarks instanceof Map)) return false;
+        // 整行原文无法核对（文本型工作簿的 markRowUnknown），与数据行同一口径（release/v3.2.24 Codex 审查第 3 轮）
+        const rowUnknown = rowMarks.get(-1);
+        if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) return true;
         for (let index = 0; index < headerWidth; index += 1) {
           const mark = rowMarks.get(sourceColumnOffset + index);
-          if (mark && typeof mark === 'object') return true;
+          if (!mark || typeof mark !== 'object') continue;
+          // 读取错误类标记，或按原文取到的文本与模板列名不同；只有与列名一致的原文证据（如 csv 里的数字列名 2026）不算
+          //   （Codex 审查第 3 轮 P2）
+          if (mark.unknownValue !== undefined || mark.excelError !== undefined || mark.unknownFormula !== undefined) return true;
+          if (typeof mark.sourceText === 'string' && normalizeCell(mark.sourceText) !== normalizeCell(sourceHeaders[index])) return true;
         }
         return false;
       });
@@ -2787,6 +2800,7 @@ module.exports = {
   parseNumericValue,
   readRows,
   readRowsWithMetadata,
+  classifyBalanceStatementSource,
   roundAmountHighPrecision,
   sumAmounts,
   transformFileToWorkbook,

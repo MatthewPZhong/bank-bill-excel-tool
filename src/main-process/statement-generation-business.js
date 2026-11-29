@@ -245,9 +245,10 @@ function balanceSeedReplaceKey({ templateName, merchantId, currency, billDate, m
 }
 
 // 账户（无歧义的 balanceAccountKey）+ 账单日期；日期为 YYYY-MM-DD，不含 @（release 审查：原样拼接时含 @@ 的不同账户同日的
-//   人工补录会互相遮住，回写不触发替换确认）
+//   人工补录会互相遮住，回写不触发替换确认）。币种按大写（release/v3.2.24 Codex 审查第 3 轮 P1：余额校验补入的 USD 与明细里
+//   的 usd 是同一天的同一条余额，回写须触发替换确认，不另写一条）
 function balanceSeedRecordKey(record) {
-  return `${balanceAccountKey(normalizeCell(record.merchantId), normalizeCell(record.currency))}@@${normalizeCell(record.billDate)}`;
+  return `${balanceAccountKey(normalizeCell(record.merchantId), normalizeCell(record.currency).toUpperCase())}@@${normalizeCell(record.billDate)}`;
 }
 
 // 同一账单日的人工补录种子：按 账户 + 日期（balanceSeedRecordKey）索引（未写生成方式的旧记录按人工录入读取）。

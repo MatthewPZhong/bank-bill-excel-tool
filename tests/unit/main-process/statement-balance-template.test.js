@@ -133,6 +133,37 @@ test('main.js：两个导入入口都在全部模板中识别后按类型取用�
   assert.doesNotMatch(moduleSource, /upsertBalanceSeedRecord|writeBalanceSeedRecords|overwrite/);
 });
 
+// release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验只收 xlsx 与带 UTF-8 BOM 的 csv，识别模板之前就拒绝（重读同样经过这里）
+test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前整份拒绝，提示另存为 xlsx', (t) => {
+  const os = require('node:os');
+  const XLSX = require('xlsx');
+  const { classifyBalanceStatementSource } = require('../../../src/backend/file-service');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'balance-format-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const html = path.join(dir, '余额.xls');
+  fs.writeFileSync(html, '<html><body><table><tr><td>账号</td></tr></table></body></html>', 'utf8');
+  const plainCsv = path.join(dir, '余额.csv');
+  fs.writeFileSync(plainCsv, '账号,余额\nAC1,12\n', 'utf8');
+  const xlsx = path.join(dir, '余额.xlsx');
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['账号', '余额']]), 'S');
+  XLSX.writeFile(workbook, xlsx);
+  const matched = [];
+  const { matchBalanceCheckFiles } = loadMainFunctions(['matchBalanceCheckFiles'], {
+    ...CONSTANTS, TEMPLATE_TYPES, path, classifyBalanceStatementSource,
+    database: { listTemplates: () => [] },
+    matchFileToTemplatesByType: (filePath) => { matched.push(path.basename(filePath)); return { wanted: [{ id: 1, name: '余额模板' }], other: [] }; }
+  });
+  const rejected = matchBalanceCheckFiles([html]);
+  assert.equal(rejected.error.errorCode, 'BALANCE_CHECK_FORMAT_UNSUPPORTED');
+  assert.match(rejected.error.message, /不是 xlsx 或带 UTF-8 BOM 的 csv.*另存为「Excel 工作簿 \(\*\.xlsx\)」/);
+  const noBom = matchBalanceCheckFiles([xlsx, plainCsv]);
+  assert.equal(noBom.error.context.reason, 'csv-no-bom');
+  assert.match(noBom.error.message, /没有 UTF-8 BOM/);
+  assert.deepEqual(matched, ['余额.xlsx'], '只有支持的格式进入模板识别');
+  assert.deepEqual(matchBalanceCheckFiles([xlsx]).matches.map((item) => path.basename(item.filePath)), ['余额.xlsx']);
+});
+
 // Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；声明范围之后还有内容的文件整份拒绝
 test('余额校验导入：读取中途抛异常时带出已读到的账号；工作表声明范围之后还有内容时整份拒绝', () => {
   const pathModule = require('node:path');
