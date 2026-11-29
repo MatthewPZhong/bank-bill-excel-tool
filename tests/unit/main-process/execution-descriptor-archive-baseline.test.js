@@ -74,6 +74,7 @@ const newPreparationPolicies = [
   // v3.2.24「余额校验」模式【导入文件】：选余额账单并解析进内存的只读预检
   { batchPolicy: 'exclude', channel: 'balance-check:import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.16 模板管理【余额管理】：余额种子只读查询
+  { batchPolicy: 'exclude', channel: 'balance-seed:import-preview', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'balance-seed:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'bank-accounts:discard-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'bank-accounts:get-overview', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -120,6 +121,7 @@ const newSupportActions = [
   // v3.2.16 模板管理【余额管理】：修改、删除单条余额种子
   { channel: 'balance-seed:update', kind: 'support-action', reason: 'balance-seed' },
   { channel: 'balance-seed:delete', kind: 'support-action', reason: 'balance-seed' },
+  { channel: 'balance-seed:import-apply', kind: 'support-action', reason: 'balance-seed' },
   // v3.2.24「余额校验」模式：比对并补入缺失的余额种子、导出结果
   { channel: 'balance-check:run', kind: 'support-action', reason: 'balance-seed' },
   { channel: 'balance-check:export', kind: 'support-action', reason: 'user-document-export' },

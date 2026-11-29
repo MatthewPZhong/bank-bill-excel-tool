@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B178（P2 · 待核验）余额管理【导入余额】：真实「银行原始日终余额信息」的导入验收未做（资金口径 · 须人工复核）
+
+- **来源**：2026-11-29 `feat/billflow-automation`（v3.2.25 暂定），spec `changes/v3.2.25/feat/billflow-automation/spec.md` §10。自动测试用的是按随包模板表头造的文件
+- **影响**：真实导出文件的银行名 / 开户地写法、币种写法、账号单元格格式与夹具不同时，可能整份被拒或大量行落到「未导入」；替换已有余额、新账号纳入自动化结转等资金口径（spec §10.5）没有人工核对
+- **关闭条件**：用清结算系统导出的真实「银行原始日终余额信息」在「设置 → 余额管理」对一个渠道导入一次，核对确认框里的新增 / 替换 / 相同 / 未导入与预期一致，导入后余额管理的记录与文件一致；并由用户过目 spec §10.3 的 F1–F8 与 §10.5
+- **目标版本**：v3.2.25 发布前
+
 ### B177（P3 · 待核验）`feat/billflow-automation` 合入 release 时可能要补登架构策略历史
 
 - **来源**：2026-11-29 `feat/billflow-automation`。设置弹窗边界 `renderer-dialog-app-settings` 的 `allowedApiFields.ui` 新增 `mountAiSettings`（放宽），`architecture/boundaries.json` 的 policyChanges 以分支基线 `1b0d5309`（当时 `feat/balance-check` 的末端）登记了一条，本分支上 `npm run check:architecture` 通过

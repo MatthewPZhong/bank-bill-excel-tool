@@ -521,7 +521,9 @@ contextBridge.exposeInMainWorld('desktopApi', {
   balanceSeeds: {
     list: (owner) => ipcRenderer.invoke('balance-seed:list', owner),
     update: (payload) => ipcRenderer.invoke('balance-seed:update', payload),
-    delete: (payload) => ipcRenderer.invoke('balance-seed:delete', payload)
+    delete: (payload) => ipcRenderer.invoke('balance-seed:delete', payload),
+    importPreview: (owner) => ipcRenderer.invoke('balance-seed:import-preview', owner),
+    importApply: (payload) => ipcRenderer.invoke('balance-seed:import-apply', payload)
   },
   files: {
     importFile: (templateId) => ipcRenderer.invoke('file:import', templateId),

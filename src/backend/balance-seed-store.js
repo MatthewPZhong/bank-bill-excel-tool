@@ -764,6 +764,80 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
   return { filePath, written, existing, backupLeftPath };
 }
 
+// 整批导入（v3.2.25 余额管理【导入余额】）：整份文件无损读取一次、写一次，要么全部写入、要么一条不写。
+//   entries：[{ merchantId, currency, billDate, endBalance, templateName, expected }]
+//     expected 为 null：预检时文件里没有这个 账号 + 币种 + 日期（新增）；
+//     expected 为 { endBalance, generationMethod, templateName, updatedAt }：预检时看到的已有记录（替换）。
+//   写入前逐条核对：新增的键现在已有记录、替换的记录已不是预检时的那一条（或同键有多条）即冲突。有任何一条冲突时整批
+//   不写，返回 conflicts（用户确认的是预检时的内容，不在变化后的文件上部分写入）。
+//   返回 { filePath, added, replaced: [{ previous, record }], conflicts: [{ entry, record }], backupLeftPath }。
+//   落盘见 commitBalanceSeedRecords：先备份再原地改写，读取之后文件被改动时不写（按被改动报错）。
+function importBalanceSeedRecords(storageRoot, bankName, entries, { generationMethod, now = new Date() } = {}) {
+  const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
+  const filePath = getBalanceSeedFilePath(storageRoot, bankName);
+  const keyOf = (record) => JSON.stringify([record.merchantId, record.currency, record.billDate]);
+  const indexesByKey = new Map();
+  records.forEach((record, index) => {
+    const key = keyOf(record);
+    if (!indexesByKey.has(key)) indexesByKey.set(key, []);
+    indexesByKey.get(key).push(index);
+  });
+  const updatedAt = now.toISOString();
+  const method = normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual;
+  const nextRecords = records.slice();
+  const added = [];
+  const replaced = [];
+  const conflicts = [];
+  const seen = new Set();
+
+  (Array.isArray(entries) ? entries : []).forEach((entry) => {
+    const record = {
+      merchantId: normalizeCell(entry && entry.merchantId),
+      currency: normalizeCell(entry && entry.currency),
+      billDate: normalizeCell(entry && entry.billDate),
+      endBalance: parseNumericValue(entry && entry.endBalance),
+      templateName: normalizeCell(entry && entry.templateName),
+      generationMethod: method,
+      updatedAt
+    };
+    if (record.merchantId === '' || record.billDate === '' || !Number.isFinite(record.endBalance)) {
+      throw new TypeError('导入的余额记录缺账户号、日期，或余额不是有限数值');
+    }
+    const key = keyOf(record);
+    if (seen.has(key)) throw new TypeError('导入的余额记录里同一账户号、币种、日期出现多次');
+    seen.add(key);
+    const indexes = indexesByKey.get(key) || [];
+    const expected = entry.expected && typeof entry.expected === 'object' ? entry.expected : null;
+    if (!expected) {
+      if (indexes.length) {
+        conflicts.push({ entry, record: records[indexes[0]] });
+        return;
+      }
+      nextRecords.push(record);
+      added.push(record);
+      return;
+    }
+    const current = indexes.length === 1 ? records[indexes[0]] : null;
+    const unchanged = current
+      && current.endBalance === parseNumericValue(expected.endBalance)
+      && current.generationMethod === normalizeCell(expected.generationMethod)
+      && current.templateName === normalizeCell(expected.templateName)
+      && current.updatedAt === normalizeCell(expected.updatedAt);
+    if (!unchanged) {
+      conflicts.push({ entry, record: indexes.length ? records[indexes[0]] : null });
+      return;
+    }
+    nextRecords[indexes[0]] = record;
+    replaced.push({ previous: current, record });
+  });
+
+  if (conflicts.length || (!added.length && !replaced.length)) {
+    return { filePath, added: [], replaced: [], conflicts, backupLeftPath: '' };
+  }
+  const committed = commitBalanceSeedRecords(storageRoot, bankName, nextRecords, { expectedContent: content });
+  return { filePath: committed.filePath, added, replaced, conflicts, backupLeftPath: committed.backupLeftPath };
+}
+
 module.exports = {
   BALANCE_SEED_CARRY_FORWARD_LABEL,
   BALANCE_SEED_GENERATION_METHODS,
@@ -774,6 +848,7 @@ module.exports = {
   describeOriginalValueSeedSource,
   findPreviousBalanceSeed,
   formatBalanceSeedGenerationMethod,
+  importBalanceSeedRecords,
   isLosslessDecimalText,
   formatBalanceSeedRecordMethod,
   isCarryForwardSeedRecord,

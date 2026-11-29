@@ -17,8 +17,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const modulesSource = renderer.slice(modulesNode.declarations[0].init.start, modulesNode.declarations[0].init.end);
   const tick = () => js('new Promise((resolve) => setTimeout(resolve, 10))');
 
-  const SEED_HINT_TAIL = '。余额文件 balance-seeds/渠道.json 按名称的银行段存放，生成账单时按账户号与币种读取；修改后的余额按「人工录入」处理。';
-
   async function setup({ layoutOptions = null, open = true, initialTab = '' } = {}) {
     await reset('<div id="modalRoot"></div>', layoutOptions ? { layout: layoutOptions } : undefined);
     await js(escapeHtmlSource + '\n;void 0;');
@@ -40,6 +38,21 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       bm.seedRecords = [];
       bm.seedList = (owner) => ({ status: 'success', owner: { kind: owner.kind, id: owner.id, seedFileName: '渠道.json' },
         records: owner.kind === 'channel' ? bm.seedRecords : [] });
+      bm.importPreview = { status: 'success', token: 'tok-1', fileName: '银行原始日终余额信息.xlsx', bankName: '渠道', location: 'A',
+        rows: [
+          { id: 1, rowNumber: 3, billDate: '2026-09-03', merchantId: 'M001', currency: 'USD', endBalance: 1300, status: 'add' },
+          { id: 2, rowNumber: 4, billDate: '2026-09-02', merchantId: 'M001', currency: 'USD', endBalance: 1200, status: 'replace',
+            previous: { endBalance: 1010, originalBalance: 960, generationMethodLabel: '明细账单里的余额' } },
+          { id: 3, rowNumber: 5, billDate: '2026-09-01', merchantId: 'M001', currency: 'USD', endBalance: 1000, status: 'same',
+            previous: { endBalance: 1000, originalBalance: 1000, generationMethodLabel: '人工录入' } }
+        ],
+        blocked: [{ rowNumbers: [6, 7], billDate: '2026-09-03', merchantId: 'M009', currency: 'HKD', reason: '文件里这一天有 2 个不同的余额，请修正文件后重新导入' }],
+        addCount: 1, replaceCount: 1, sameCount: 1, foreignRowCount: 2, skippedRowCount: 1 };
+      bm.importCard = () => bm.top().querySelector('.balance-import-card');
+      bm.importRows = () => [...bm.importCard().querySelectorAll('tbody tr')].map((row) => { const box = row.cells[0].querySelector('input');
+        return [...[...row.cells].slice(1).map((cell) => cell.textContent.trim()), box ? box.checked : null]; });
+      bm.importSummary = () => bm.importCard().querySelector('[data-role="balance-import-summary"]').textContent;
+      bm.importFeedback = () => { const element = bm.importCard().querySelector('[data-role="balance-import-feedback"]'); return element.hidden ? '' : element.textContent; };
       bm.bigAccounts = { 3: [{ merchantId: 'M001', currencies: ['USD'] }], 4: [{ merchantId: 'M009', currencies: ['HKD', 'USD'] }] };
       bm.currencyBigAccounts = {};
       bm.api = {
@@ -49,7 +62,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         statementChannels: { list: () => bm.invoke('channels', [], bm.channels) },
         balanceSeeds: { list: (owner) => bm.invoke('seedList', [owner], bm.seedList(owner)),
           update: (payload) => bm.invoke('seedUpdate', [payload], { status: 'success', changed: true, message: '余额种子已修改' }),
-          delete: (payload) => bm.invoke('seedDelete', [payload], { status: 'success', message: '余额种子已删除' }) },
+          delete: (payload) => bm.invoke('seedDelete', [payload], { status: 'success', message: '余额种子已删除' }),
+          importPreview: (owner) => bm.invoke('importPreview', [owner], bm.importPreview),
+          importApply: (payload) => bm.invoke('importApply', [payload], { status: 'success', message: '已导入 2 条余额（新增 1 条，替换 1 条）', addedCount: 1, replacedCount: 1 }) },
         balanceAdjustment: { list: (name) => bm.invoke('addonList', [name], { adjustments: [{ merchantId: 'M001', currency: 'USD', effectiveDate: '2026-09-01', adjustmentValue: '10', remark: '原备注' }] }),
           save: (payload) => bm.invoke('addonSave', [payload], { status: 'success', message: '余额附加值保存成功' }) }
       };
@@ -71,7 +86,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       bm.q = (selector) => bm.pane().querySelector(selector) || bm.footer().querySelector(selector);
       bm.top = () => document.getElementById('modalRoot').lastElementChild;
       bm.rows = (columns = 5) => [...bm.pane().querySelectorAll('tbody tr')].map((row) => [...row.cells].slice(0, columns).map((cell) => cell.textContent.trim()));
-      bm.hint = () => bm.q('[data-role="balance-seed-hint"]').textContent;
+      bm.hintEl = () => bm.q('[data-role="balance-seed-hint"]');
+      bm.hint = () => (bm.hintEl().hidden ? '' : bm.hintEl().textContent);
       bm.feedback = () => { const element = bm.q('[data-role="balance-management-feedback"]'); return element.hidden ? '' : element.textContent; };
       bm.owner = () => bm.q('[data-role="balance-seed-owner"]');
       bm.account = () => bm.q('[data-role="balance-seed-account"]');
@@ -125,8 +141,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['2026-09-03', 'M001', 'USD', '1020', '余额账单'],
       ['2026-09-02', 'M001', 'USD', '1010', '明细账单里的余额'],
       ['2026-09-01', 'M001', 'USD', '1000', '人工录入']]);
-    assert.equal(await js('bm.hint()'), '共 3 条' + SEED_HINT_TAIL);
-    assert.deepEqual(await js(`[...bm.footer().querySelectorAll('button')].map((button) => button.textContent)`).then((labels) => labels[0]), '余额附加值');
+    // v3.2.25：余额读出来后标题下不再有「共 N 条。余额文件 …」备注行
+    assert.deepEqual(await js('[bm.hintEl().hidden, bm.hintEl().textContent, getComputedStyle(bm.hintEl()).display]'), [true, '', 'none']);
+    assert.doesNotMatch(await js('bm.pane().textContent'), /共 \d+ 条|按名称的银行段存放/);
+    // v3.2.25：底栏左侧依次是【导入余额】【余额附加值】
+    assert.deepEqual(await js(`[...bm.footer().querySelectorAll('button')].map((button) => button.textContent)`).then((labels) => labels.slice(0, 2)), ['导入余额', '余额附加值']);
     assert.deepEqual(await js('bm.errors'), []);
   });
 
@@ -165,10 +184,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`bm.search('zzz'); void 0;`);
     assert.deepEqual(await js(`[bm.options(), bm.panel().textContent.includes('无匹配账户号')]`), [['全部'], true]);
     await js(`bm.search('001'); bm.pick('M001'); void 0;`);
-    assert.deepEqual(await js(`[Boolean(bm.panel()), bm.account().textContent, bm.rows(3).map((row) => row.join(' ')), bm.hint().split('。')[0], bm.currency().disabled, [...bm.currency().options].map((option) => option.value)]`),
-      [false, 'M001', ['2026-09-02 M001 HKD', '2026-09-02 M001 USD', '2026-09-01 M001 USD'], '共 3 条', false, ['', 'HKD', 'USD']]);
+    assert.deepEqual(await js(`[Boolean(bm.panel()), bm.account().textContent, bm.rows(3).map((row) => row.join(' ')), bm.hint(), bm.currency().disabled, [...bm.currency().options].map((option) => option.value)]`),
+      [false, 'M001', ['2026-09-02 M001 HKD', '2026-09-02 M001 USD', '2026-09-01 M001 USD'], '', false, ['', 'HKD', 'USD']]);
     await js(`bm.change(bm.currency(), 'USD'); void 0;`);
-    assert.deepEqual(await js(`[bm.rows(3).map((row) => row.join(' ')), bm.hint().split('。')[0]]`), [['2026-09-02 M001 USD', '2026-09-01 M001 USD'], '共 2 条']);
+    assert.deepEqual(await js(`[bm.rows(3).map((row) => row.join(' ')), bm.hint()]`), [['2026-09-02 M001 USD', '2026-09-01 M001 USD'], '']);
     await js(`bm.pick('M002'); void 0;`);
     assert.deepEqual(await js(`[bm.account().textContent, bm.currency().value, [...bm.currency().options].map((option) => option.value), bm.rows(3).length]`),
       ['M002', '', ['', 'USD'], 1], '换账户号时币种清空');
@@ -275,8 +294,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`bm.q('[data-action="next-page"]').click(); void 0;`);
     assert.deepEqual(await js(`[bm.q('[data-role="balance-seed-page"]').textContent, bm.rows().length]`), ['第 2 / 2 页', 6]);
     await js(`bm.pick('SMALL'); void 0;`);
-    assert.deepEqual(await js(`[bm.q('[data-role="balance-seed-pager"]').hidden, bm.rows(4).map((row) => row.join(' ')), bm.hint().split('。')[0]]`),
-      [true, ['2026-07-01 SMALL CNY 1'], '共 1 条']);
+    assert.deepEqual(await js(`[bm.q('[data-role="balance-seed-pager"]').hidden, bm.rows(4).map((row) => row.join(' ')), bm.hint()]`),
+      [true, ['2026-07-01 SMALL CNY 1'], '']);
     assert.deepEqual(await js('bm.errors'), []);
   });
 
@@ -415,12 +434,149 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   // narrow：最小窗口放大到 150% 时本页可用宽度约 470px，六列单行放不下，表格在自己的区域内横向滚动（与账户管理一致），页面本身不溢出。
+  await test('【导入余额】在【余额附加值】左侧：带所选渠道预检，确认弹窗列出账期 / 账户号 / 币种 / 余额与状态；可逐行取消，确认只带 token 与行号，成功后提示并重读', async () => {
+    await setup({ open: false });
+    await js(`bm.seedRecords = [bm.seed('2026-09-02', 'M001', 'USD', 1010, '账单里的余额')]; bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.rows().length === 1');
+    assert.deepEqual(await js(`[...bm.footer().querySelectorAll('.balance-management-actions-main button')].map((button) => button.textContent.trim())`), ['导入余额', '余额附加值']);
+    // 取消选择文件：不弹窗、不提示
+    await js(`bm.next.importPreview = { status: 'cancelled' }; bm.q('[data-action="balance-import"]').click(); void 0;`); await tick(); await tick();
+    assert.deepEqual(await js('[bm.count("importPreview"), bm.handle.isTop(), bm.feedback()]'), [1, true, '']);
+    await js(`bm.q('[data-action="balance-import"]').click(); void 0;`);
+    await waitFor('bm.importCard()');
+    assert.deepEqual(await js('bm.argsOf("importPreview")'), [{ kind: 'channel', id: 7 }, { kind: 'channel', id: 7 }]);
+    assert.deepEqual(await js(`[bm.importCard().querySelector('.dialog-title').textContent, [...bm.importCard().querySelectorAll('thead th')].map((cell) => cell.textContent.trim())]`),
+      ['导入余额', ['', '账期', '账户号', '币种', '余额', '状态']]);
+    assert.deepEqual(await js('bm.importRows()'), [
+      ['2026-09-03', 'M001', 'USD', '1300', '新增', true],
+      ['2026-09-02', 'M001', 'USD', '1200', '替换：原余额 1010（银行原值 960），明细账单里的余额', true],
+      ['2026-09-01', 'M001', 'USD', '1000', '相同，不导入', null]
+    ]);
+    assert.match(await js('bm.importCard().querySelector(".balance-import-meta").textContent'), /渠道：渠道 A[\s\S]*文件：银行原始日终余额信息\.xlsx/);
+    assert.match(await js('bm.importSummary()'), /将导入 2 条：新增 1 条，替换 1 条（文件中可新增 1 条、可替换 1 条，相同 1 条不导入）。导入的余额按银行原值使用，生成方式为「人工录入」。/);
+    const blockedText = await js(`bm.importCard().querySelector('[data-role="balance-import-blocked"]').textContent.replace(/\\s+/g, ' ')`);
+    assert.match(blockedText, /未导入（1 项需处理）/);
+    assert.match(blockedText, /第 6、7 行 2026-09-03 M009 HKD：文件里这一天有 2 个不同的余额/);
+    assert.match(blockedText, /2 行的银行名 \/ 开户地不是「渠道 \/ A」，未导入/);
+    assert.match(blockedText, /1 行缺银行账户号、账单日期或期末余额，已跳过/);
+    // 逐行取消、全选
+    await js(`bm.boxes = [...bm.importCard().querySelectorAll('[data-role="balance-import-check"]')]; bm.all = bm.importCard().querySelector('[data-role="balance-import-check-all"]');
+      bm.confirm = bm.importCard().querySelector('[data-action="confirm-import"]'); bm.boxes[1].click(); void 0;`);
+    assert.deepEqual(await js('[bm.all.checked, bm.all.indeterminate, bm.confirm.disabled]'), [false, true, false]);
+    assert.match(await js('bm.importSummary()'), /将导入 1 条：新增 1 条，替换 0 条/);
+    await js(`bm.boxes[0].click(); void 0;`);
+    assert.deepEqual(await js('[bm.all.checked, bm.all.indeterminate, bm.confirm.disabled]'), [false, false, true]);
+    await js(`bm.all.click(); void 0;`);
+    assert.deepEqual(await js('[bm.boxes.map((box) => box.checked), bm.confirm.disabled]'), [[true, true], false]);
+    await js(`bm.boxes[0].click(); void 0;`);
+    // 写入中不能关闭确认弹窗与设置；重复点击只提交一次
+    await js(`bm.importHandle = bm.host.getHandle(bm.top()); bm.write = bm.defer(); bm.next.importApply = bm.write; bm.confirm.click(); bm.confirm.dispatchEvent(new Event('click')); void 0;`);
+    assert.equal(await js('bm.count("importApply")'), 1);
+    assert.deepEqual(await js('bm.argsOf("importApply")'), [{ token: 'tok-1', owner: { kind: 'channel', id: 7 }, rowIds: [2] }]);
+    assert.deepEqual(await js('[bm.importHandle.close().status, bm.handle.close().status]'), ['blocked', 'blocked']);
+    const listsBefore = await js('bm.count("seedList")');
+    await js(`bm.write.resolve({ status: 'success', message: '已导入 1 条余额（新增 0 条，替换 1 条）', addedCount: 0, replacedCount: 1 }); void 0;`);
+    await waitFor(`!bm.importHandle.isOpen() && bm.count("seedList") === ${listsBefore + 1}`);
+    assert.deepEqual(await js('[bm.handle.isTop(), bm.feedback()]'), [true, '已导入 1 条余额（新增 0 条，替换 1 条）']);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  await test('【导入余额】确认时记录已变化或失败：留在弹窗提示，预检作废后不能再确认；没有可导入的行时不能确认', async () => {
+    await setup();
+    await js(`bm.q('[data-action="balance-import"]').click(); void 0;`);
+    await waitFor('bm.importCard()');
+    await js(`bm.confirm = bm.importCard().querySelector('[data-action="confirm-import"]'); bm.importHandle = bm.host.getHandle(bm.top());
+      bm.next.importApply = { status: 'conflict', message: '余额管理里的记录在确认期间已变化，本次没有导入，请重新导入' }; bm.confirm.click(); void 0;`);
+    await waitFor('bm.importFeedback()');
+    assert.equal(await js('bm.importFeedback()'), '余额管理里的记录在确认期间已变化，本次没有导入，请重新导入');
+    assert.deepEqual(await js(`[bm.importHandle.isTop(), bm.confirm.disabled, [...bm.importCard().querySelectorAll('input[type="checkbox"]')].every((box) => box.disabled)]`), [true, true, true]);
+    await js(`bm.confirm.click(); void 0;`); await tick();
+    assert.equal(await js('bm.count("importApply")'), 1);
+    await js(`bm.importCard().querySelector('[data-action="cancel"]').click(); void 0;`); await tick();
+    assert.deepEqual(await js('[bm.importHandle.isOpen(), bm.handle.isTop()]'), [false, true]);
+    // 文件里没有可导入到本渠道的余额
+    await js(`bm.next.importPreview = { status: 'success', token: '', fileName: '空.xlsx', bankName: '渠道', location: 'A', rows: [], blocked: [],
+      addCount: 0, replaceCount: 0, sameCount: 0, foreignRowCount: 4, skippedRowCount: 0 }; bm.q('[data-action="balance-import"]').click(); void 0;`);
+    await waitFor('bm.importCard()');
+    assert.match(await js('bm.importCard().querySelector("tbody").textContent'), /文件里没有可导入到本渠道的余额/);
+    assert.deepEqual(await js(`[bm.importCard().querySelector('[data-action="confirm-import"]').disabled, bm.importCard().querySelector('[data-role="balance-import-check-all"]').disabled]`), [true, true]);
+    assert.match(await js(`bm.importCard().querySelector('[data-role="balance-import-blocked"]').textContent`), /4 行的银行名 \/ 开户地不是「渠道 \/ A」，未导入/);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  await test('【导入余额】读取失败在本页提示并弹窗说明；余额读取中不开放；选文件期间切到其他栏或换渠道，迟到的结果不弹出确认', async () => {
+    await setup();
+    await js(`bm.next.importPreview = { status: 'error', message: '余额文件须为 xlsx', detailLines: ['请在 Excel 中另存为 xlsx'] }; bm.q('[data-action="balance-import"]').click(); void 0;`);
+    await waitFor('bm.top() !== bm.overlay');
+    assert.equal(await js('bm.feedback()'), '余额文件须为 xlsx');
+    assert.match(await js('bm.top().textContent'), /余额文件须为 xlsx[\s\S]*请在 Excel 中另存为 xlsx/);
+    assert.equal(await js('Boolean(bm.importCard())'), false);
+    await js(`bm.host.closeTop(); void 0;`); await tick();
+    // 切换渠道后余额还在读取：不开放
+    await js(`bm.read = bm.defer(); bm.next.seedList = bm.read; bm.change(bm.owner(), 'template:1'); void 0;`); await tick();
+    assert.equal(await js(`bm.q('[data-action="balance-import"]').disabled`), true);
+    await js(`bm.read.resolve(bm.seedList({ kind: 'template', id: 1 })); void 0;`);
+    await waitFor(`!bm.q('[data-action="balance-import"]').disabled`);
+    // 选文件期间切到设置的其他栏
+    await js(`bm.pick1 = bm.defer(); bm.next.importPreview = bm.pick1; bm.q('[data-action="balance-import"]').click(); void 0;`); await tick();
+    assert.equal(await js(`bm.q('[data-action="balance-import"]').disabled`), true);
+    await js(`bm.overlay.querySelector('[data-tab="update"]').click(); bm.pick1.resolve(bm.importPreview); void 0;`); await tick(); await tick();
+    assert.deepEqual(await js('[Boolean(bm.importCard()), bm.handle.isTop()]'), [false, true]);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  for (const [name, options] of [
+    ['balance-import-confirm-light', { width: 1080, height: 760, theme: 'light' }],
+    ['balance-import-confirm-dark', { width: 1080, height: 760, theme: 'dark' }]
+  ]) {
+    await test(`生产样式 ${options.width}×${options.height} ${options.theme}：导入余额确认弹窗在窗口内，表格与未导入说明可见，【确认导入】【取消】在右下角`, async () => {
+      await reset();
+      await setup({ layoutOptions: options, open: false });
+      await js(`bm.seedRecords = [bm.seed('2026-09-02', '622202100112345678901', 'USD', 1010, '账单里的余额')];
+        bm.importPreview = { ...bm.importPreview, rows: bm.importPreview.rows.map((row) => ({ ...row, merchantId: '622202100112345678901' })) };
+        bm.open({ initialTab: 'balances' }); void 0;`);
+      await waitFor('bm.rows().length === 1');
+      await js(`bm.q('[data-action="balance-import"]').click(); void 0;`);
+      await waitFor('bm.importCard()');
+      await layout.settle();
+      const geometry = await js(`(() => {
+        const card = bm.importCard(), rect = card.getBoundingClientRect();
+        const inside = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0 && box.left >= rect.left - 1 && box.right <= rect.right + 1 && box.top >= rect.top - 1 && box.bottom <= rect.bottom + 1; };
+        const confirm = card.querySelector('[data-action="confirm-import"]').getBoundingClientRect(), cancel = card.querySelector('[data-action="cancel"]').getBoundingClientRect();
+        const wrap = card.querySelector('.balance-import-table-wrap');
+        return {
+          cardFits: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth + 1 && rect.bottom <= innerHeight + 1,
+          partsInside: ['.dialog-title', '.balance-import-meta', '[data-role="balance-import-summary"]', '.balance-import-table-wrap', '[data-role="balance-import-blocked"]', '[data-action="confirm-import"]']
+            .map((selector) => inside(card.querySelector(selector))),
+          tableOverflow: wrap.scrollWidth > wrap.clientWidth + 1,
+          // 各格内容不溢出到相邻列；账期、账户号、币种、余额单行显示；状态列留出足够宽度
+          cellsFit: [...card.querySelectorAll('tbody td')].every((cell) => cell.scrollWidth <= cell.clientWidth + 1),
+          keyColumnsSingleLine: [...card.querySelectorAll('tbody tr')].every((row) => [...row.cells].slice(1, 5).every((cell) => {
+            const range = document.createRange(); range.selectNodeContents(cell);
+            const tops = [...range.getClientRects()].map((item) => Math.round(item.top));
+            return tops.length === 0 || Math.max(...tops) - Math.min(...tops) <= 1; })),
+          statusColumnWidth: Math.round(card.querySelector('.balance-import-status-cell').getBoundingClientRect().width),
+          // 【确认导入】【取消】在弹窗右下角，确认在左
+          confirmLeftOfCancel: confirm.right <= cancel.left && Math.abs(cancel.top - confirm.top) <= 1,
+          actionsAtBottomRight: rect.right - cancel.right <= 40 && confirm.left > rect.left + rect.width / 2 && rect.bottom - cancel.bottom <= 40,
+          replaceHighlighted: getComputedStyle(card.querySelector('tr[data-status="replace"] .balance-import-status-cell')).color
+            !== getComputedStyle(card.querySelector('tr[data-status="add"] .balance-import-status-cell')).color
+        };
+      })()`);
+      await layout.evidence(name, geometry);
+      const { statusColumnWidth, ...rest } = geometry;
+      assert.deepEqual(rest, { cardFits: true, partsInside: [true, true, true, true, true, true], tableOverflow: false, cellsFit: true, keyColumnsSingleLine: true,
+        confirmLeftOfCancel: true, actionsAtBottomRight: true, replaceHighlighted: true });
+      assert.ok(statusColumnWidth >= 240, `状态列宽 ${statusColumnWidth}px`);
+    });
+  }
+
   for (const [name, options, narrow] of [
     ['balance-management-light', { width: 1080, height: 760, theme: 'light' }, false],
     ['balance-management-dark', { width: 1080, height: 760, theme: 'dark' }, false],
     ['balance-management-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }, true]
   ]) {
-    await test(`生产样式 ${options.width}×${options.height}${options.zoom ? ` @${options.zoom * 100}%` : ''} ${options.theme}：表格单行显示${narrow ? '、区域内横向滚动' : '且不横向滚动'}，余额附加值在底栏左侧并与【返回】同一行，编辑不改列宽`, async () => {
+    await test(`生产样式 ${options.width}×${options.height}${options.zoom ? ` @${options.zoom * 100}%` : ''} ${options.theme}：表格单行显示${narrow ? '、区域内横向滚动' : '且不横向滚动'}，导入余额、余额附加值在底栏左侧并与【返回】同一行，编辑不改列宽`, async () => {
       await reset();
       await setup({ layoutOptions: options, open: false });
       await js(`bm.seedRecords = [['2026-09-30', '622202100112345678901', 'USD', 1250000, '通过发生额计算'], ['2026-09-30', '622202100112345678901', 'HKD', 98765.43, '人工录入'],
@@ -439,6 +595,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         const middle = (rect) => (rect.top + rect.bottom) / 2;
         const inCard = (element) => { const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.left >= card.left - 1 && rect.right <= card.right + 1 && rect.top >= card.top - 1 && rect.bottom <= card.bottom + 1; };
         const addon = bm.q('[data-action="balance-addon"]').getBoundingClientRect();
+        const importer = bm.q('[data-action="balance-import"]').getBoundingClientRect();
         const back = bm.overlay.querySelector('[data-role="close-update-dialog"]').getBoundingClientRect();
         const input = table.querySelector('.balance-seed-balance-input');
         return {
@@ -446,10 +603,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           tableOverflow: wrap.scrollWidth > wrap.clientWidth + 1,
           tableScrollable: getComputedStyle(wrap).overflowX === 'auto',
           wrapped: [...table.querySelectorAll('th,td')].filter((cell) => !singleLine(cell)).map((cell) => cell.textContent.trim()),
-          controlsVisible: ['#balanceManagementHeading', '[data-role="balance-seed-owner"]', '[data-role="balance-seed-account"]', '[data-role="balance-seed-currency"]', '[data-action="balance-addon"]']
+          controlsVisible: ['#balanceManagementHeading', '[data-role="balance-seed-owner"]', '[data-role="balance-seed-account"]', '[data-role="balance-seed-currency"]', '[data-action="balance-import"]', '[data-action="balance-addon"]']
             .map((selector) => inCard(bm.q(selector))),
           addonSameRowAsBack: Math.abs(middle(addon) - middle(back)) <= 1,
-          addonAlignedWithTable: Math.abs(addon.left - wrap.getBoundingClientRect().left) <= 1,
+          importAlignedWithTable: Math.abs(importer.left - wrap.getBoundingClientRect().left) <= 1,
+          importLeftOfAddon: importer.right < addon.left && Math.abs(middle(importer) - middle(addon)) <= 1,
           addonLeftOfBack: addon.right < back.left,
           widths: [...table.rows[0].cells].map((cell) => Math.round(cell.getBoundingClientRect().width)),
           inputFits: !input || input.scrollWidth <= input.clientWidth + 1,
@@ -458,8 +616,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       })()`);
       const normal = await measure();
       const { widths, ...geometry } = normal;
-      assert.deepEqual(geometry, { paneOverflow: false, tableOverflow: narrow, tableScrollable: true, wrapped: [], controlsVisible: [true, true, true, true, true],
-        addonSameRowAsBack: true, addonAlignedWithTable: true, addonLeftOfBack: true, inputFits: true, cardFits: true });
+      assert.deepEqual(geometry, { paneOverflow: false, tableOverflow: narrow, tableScrollable: true, wrapped: [], controlsVisible: [true, true, true, true, true, true],
+        addonSameRowAsBack: true, importAlignedWithTable: true, importLeftOfAddon: true, addonLeftOfBack: true, inputFits: true, cardFits: true });
       await js(`bm.q('[data-action="edit-seed"]').click(); void 0;`); await layout.settle();
       const editing = await measure();
       assert.deepEqual([editing.tableOverflow, editing.wrapped, editing.inputFits], [narrow, [], true]);

@@ -4260,6 +4260,8 @@
           "balanceAdjustment.list",
           "balanceAdjustment.save",
           "balanceSeeds.delete",
+          "balanceSeeds.importApply",
+          "balanceSeeds.importPreview",
           "balanceSeeds.list",
           "balanceSeeds.update",
           "statementChannels.list",
@@ -26876,6 +26878,82 @@
         ]
       },
       "reason": "v3.2.25 设置新增「AI设置」栏（Billflow 自动化的启用开关、活动日志与银行对照）：设置弹窗按与账户管理、余额管理相同的方式挂载该页，新增 ui.mountAiSettings（放宽一个 ui 字段）；其余字段不变。页面自身的 API 由新边界 renderer-dialog-ai-settings 约束。",
+      "designDoc": "changes/v3.2.25/feat/billflow-automation/spec.md"
+    },
+    {
+      "sourceCommit": "1c7a348359b0d4e9502455dedd0b69eacbe727d5",
+      "sourcePolicyBlob": "ead32940657d464f563fbfc062e79acc70b69620",
+      "boundaryId": "renderer-dialog-balance-management",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "balanceAdjustment.list",
+          "balanceAdjustment.save",
+          "balanceSeeds.delete",
+          "balanceSeeds.list",
+          "balanceSeeds.update",
+          "statementChannels.list",
+          "templates.getMappings",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "balanceAdjustment.list",
+          "balanceAdjustment.save",
+          "balanceSeeds.delete",
+          "balanceSeeds.importApply",
+          "balanceSeeds.importPreview",
+          "balanceSeeds.list",
+          "balanceSeeds.update",
+          "statementChannels.list",
+          "templates.getMappings",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "reason": "v3.2.25 余额管理【导入余额】：余额管理页新增选余额文件预检（balanceSeeds.importPreview）与确认后整批写入（balanceSeeds.importApply），仍只通过窄 API 访问 Main。",
       "designDoc": "changes/v3.2.25/feat/billflow-automation/spec.md"
     }
   ]

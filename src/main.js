@@ -725,11 +725,19 @@ const {
 // v3.2.16：模板管理【余额管理】
 const {
   BalanceSeedManagementError,
+  IMPORT_CONFLICT_MESSAGE: BALANCE_SEED_IMPORT_CONFLICT_MESSAGE,
+  applyOwnerSeedImport,
   buildBalanceSeedActivityLog,
+  buildBalanceSeedImportActivityLog,
   deleteOwnerSeed,
   listOwnerSeeds,
+  previewOwnerSeedImport,
+  resolveSeedOwner: resolveBalanceSeedOwner,
   updateOwnerSeed
 } = require('./main-process/balance-seed-management');
+// v3.2.25 余额管理【导入余额】：最近一次预检的写入计划（一次性；确认、重新预检或失败后作废）。只留在主进程，
+//   界面确认时只带回 token 与要导入的行号，写入的值一律取自预检时读到的文件。
+let pendingBalanceSeedImport = null;
 // v3.2.24「余额校验」模式
 const {
   BALANCE_CHECK_SHEET_NAME,
@@ -16162,6 +16170,78 @@ function registerBigAccountHandlers() {
       return result;
     } catch (error) {
       return createBalanceSeedManagementErrorResult('删除余额种子', error, { key: payload.key, owner: payload.owner });
+    }
+  });
+
+  // v3.2.25【导入余额】：选择「银行原始日终余额信息」，按所选渠道 / 模板的银行名、开户地取出属于本渠道的行，与余额管理
+  //   比对后交界面确认（spec：changes/v3.2.25/feat/billflow-automation/spec.md §10）。只读预检：不写余额文件。
+  ipcMain.handle('balance-seed:import-preview', async (_event, owner) => {
+    pendingBalanceSeedImport = null;
+    try {
+      // 选文件前先确认渠道 / 模板有效，避免选完文件才报错
+      resolveBalanceSeedOwner(database, owner);
+    } catch (error) {
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner });
+    }
+    const choice = await showImportOpenDialog('balance-seed-file', {
+      title: '选择余额文件',
+      properties: ['openFile'],
+      filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }]
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'cancelled' };
+    const fileName = path.basename(filePath);
+    try {
+      const { rows, displayRows, date1904, rowNumbers, unreadableCells } = readBalanceSeedImportFile(filePath);
+      const { records, skippedRowCount } = parseBalanceSeedImportRows(rows, { displayRows, date1904, rowNumbers, unreadableCells });
+      const currencyCodes = getAvailableCurrencyCodes().map((item) => item.code);
+      if (!currencyCodes.length) {
+        throw new FileValidationError('FILE_READ', '未找到币种映射表，请确认文件已放入 assets 目录');
+      }
+      const { preview, plan } = previewOwnerSeedImport({
+        database, storageRoot: ensureStorageRoot(), owner, records, skippedRowCount, currencyCodes
+      });
+      const token = plan.rows.size ? randomUUID() : '';
+      pendingBalanceSeedImport = token ? { token, plan, fileName } : null;
+      return { status: 'success', token, fileName, ...preview };
+    } catch (error) {
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner });
+    }
+  });
+
+  supportIpcHandle('balance-seed:import-apply', '导入余额', (_event, rawPayload) => {
+    const payload = normalizeBalanceSeedPayload(rawPayload);
+    const pending = pendingBalanceSeedImport;
+    if (!pending || !payload.token || pending.token !== payload.token) {
+      return { status: 'conflict', message: BALANCE_SEED_IMPORT_CONFLICT_MESSAGE };
+    }
+    try {
+      const result = applyOwnerSeedImport({
+        database, storageRoot: ensureStorageRoot(), owner: payload.owner, plan: pending.plan, rowIds: payload.rowIds
+      });
+      pendingBalanceSeedImport = null;
+      if (result.status !== 'success') return result;
+      appendActivityLogEntry({
+        level: 'info',
+        ...buildBalanceSeedImportActivityLog(result, {
+          // 文件名可能含账号：按本次写入的账号与长数字脱敏
+          fileName: maskAccountLikeTextForLog(pending.fileName, result.accounts.map((account) => account.merchantId))
+        })
+      });
+      return {
+        status: 'success',
+        message: result.message,
+        owner: result.owner,
+        addedCount: result.addedCount,
+        replacedCount: result.replacedCount,
+        ...(result.backupLeftPath ? { backupLeft: true } : {})
+      };
+    } catch (error) {
+      // 选择无效时预检结果仍可用；其余失败（余额文件被改动、读不出等）作废本次预检
+      if (!(error instanceof BalanceSeedManagementError && error.code === 'BALANCE_SEED_IMPORT_SELECTION_INVALID')) {
+        pendingBalanceSeedImport = null;
+      }
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner: payload.owner });
     }
   });
 }

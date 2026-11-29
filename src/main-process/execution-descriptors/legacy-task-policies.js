@@ -153,6 +153,8 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('bank-accounts:prepare-import', 'staging-preflight-only'),
   // v3.2.17：补录余额「导入余额文件」只读预检，确认后仍走 file:save-balance-seed 写入
   createExcludePolicy('file:import-balance-seed-file', 'staging-preflight-only'),
+  // v3.2.25 余额管理【导入余额】：选余额文件并与余额管理比对（只读预检）；确认后走 support action balance-seed:import-apply
+  createExcludePolicy('balance-seed:import-preview', 'staging-preflight-only'),
   // v3.2.24「余额校验」模式【导入文件】：选余额账单并解析进内存（只读预检）；比对与补入走 support action balance-check:run
   createExcludePolicy('balance-check:import', 'staging-preflight-only'),
   // v3.2.18 模板管理【更新】：选择文件并预览字段变更，只读；确认后走 support action template:update-headers

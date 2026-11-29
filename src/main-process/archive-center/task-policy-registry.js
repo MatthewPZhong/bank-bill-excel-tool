@@ -87,6 +87,12 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     kind: 'support-action',
     reason: 'balance-seed'
   }),
+  // v3.2.25【导入余额】：确认后整批写入余额种子（只写 balance-seeds 文件）；选文件与预检见 staging-preflight-only。
+  Object.freeze({
+    channel: 'balance-seed:import-apply',
+    kind: 'support-action',
+    reason: 'balance-seed'
+  }),
   // v3.2.24「余额校验」模式：【开始运行】比对并补入缺失的余额种子（只写 balance-seeds 文件）；【导出结果】另存结果 Excel。
   Object.freeze({
     channel: 'balance-check:run',
@@ -378,6 +384,7 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
   ]),
   'staging-preflight-only': Object.freeze([
     'balance-check:import',
+    'balance-seed:import-preview',
     'bank-accounts:discard-import',
     'bank-accounts:prepare-import',
     'file:import-balance-seed-file',
