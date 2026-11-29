@@ -2876,9 +2876,21 @@ function markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName, range,
   try {
     const xml = openXlsxSheetXml(filePath, workbook, sheetName);
     if (!xml) {
-      markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true });
+      markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true, inheritedNumberFormat: true });
       return;
     }
+    // Codex 审查第 9 轮：单元格没有自身样式时，行（customFormat）、列样式或样式 0 的数字格式可能改变显示（整列设 000000 时
+    //   1234 显示为 001234），读取库的显示文本不反映继承的格式。按补录余额同一口径（xlsxDisplayFormatChecker）核对，无法确认
+    //   一定原样显示的记 { inheritedNumberFormat: true }；工作表写法或样式表无法核对时所有数值格都这样记
+    const sheetText = readerXmlText(xml);
+    const plainDisplayStyle = sheetText === null ? null : xlsxDisplayFormatChecker(workbook, sheetText);
+    const inheritedFormatCells = new Set();
+    const stylesVerified = Boolean(plainDisplayStyle) && isCanonicalSheetData(sheetText, null, (r, c, style, rowStyle) => {
+      if (style === null && !plainDisplayStyle(c, style, rowStyle)) inheritedFormatCells.add(`${r}:${c}`);
+    });
+    candidates.forEach(({ r, c }) => {
+      if (!stylesVerified || inheritedFormatCells.has(`${r}:${c}`)) specials.addCellFacts(r, c, { inheritedNumberFormat: true });
+    });
     const areas = conditionalNumberFormatAreas(workbook, xml.toString('utf8'));
     if (areas.length) {
       const inArea = (r, c) => areas.some((area) => !area || (area.s.r <= r && r <= area.e.r && area.s.c <= c && c <= area.e.c));
@@ -2898,7 +2910,7 @@ function markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName, range,
     });
   } catch (error) {
     if (isMemoryLimitError(error)) throw error;
-    markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true });
+    markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true, inheritedNumberFormat: true });
   }
 }
 
@@ -4106,9 +4118,14 @@ function readWorkbookRowsUnchecked(filePath, {
       markNumberDisplayTextCells(sheet, specialCells);
     }
     let mergedRanges = specialCells && markTextSource && sheetRange ? collectMergedRanges(sheet, sheetRange) : null;
+    // XLSX：工作表写法不规范时（如 <c 与 r="C2" 之间换行）读取库会漏掉整个单元格，读出来的空白无法确认是真的空白
+    //   （v3.2.24 余额校验，Codex 审查第 9 轮）；读不到工作表原文时同样按无法确认
+    let cellPresenceUnverified = false;
     // XLSX：读取库不认的合并写法（如单引号的 ref='B2:B3'）按工作表原文补上（Codex 审查第 8 轮）
     if (mergedRanges && container === 'zip') {
       const sheetXml = openXlsxSheetXml(filePath, workbook, targetSheetName);
+      const sheetText = sheetXml ? readerXmlText(sheetXml) : null;
+      cellPresenceUnverified = sheetText === null || !isCanonicalSheetData(sheetText);
       const rawMerges = sheetXml ? xlsxSheetMergeRanges(sheetXml.toString('utf8'), /^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/) : null;
       if (rawMerges && rawMerges.length) {
         const known = new Set(mergedRanges.map((merge) => XLSX.utils.encode_range(merge)));
@@ -4218,6 +4235,7 @@ function readWorkbookRowsUnchecked(filePath, {
       Object.defineProperty(result, 'unwritableRanges', { value: unwritableRanges || [], enumerable: false });
       if (mergedRanges) Object.defineProperty(result, 'mergedRanges', { value: mergedRanges, enumerable: false });
       if (arrayResultRanges && arrayResultRanges.length) Object.defineProperty(result, 'arrayResultRanges', { value: arrayResultRanges, enumerable: false });
+      if (cellPresenceUnverified) Object.defineProperty(result, 'cellPresenceUnverified', { value: true, enumerable: false });
     }
     if (sourceText) {
       Object.defineProperty(result, 'sourceText', { value: sourceText, enumerable: false });
@@ -4606,6 +4624,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       const marks = new Map();
       rowMarks.forEach((mark, columnIndex) => {
         if (columnIndex >= 0) marks.set(columnIndex + firstColumnIndex, mark);
+        // 整行原文无法核对（markRowUnknown，键 -1，不对应任何物理列）：余额校验据此把这一行记为无法确认（Codex 审查第 9 轮）；
+        //   按物理列取标记的调用方取不到它
+        else if (columnIndex === -1 && mark && typeof mark === 'object' && mark.unknownValue !== undefined) marks.set(-1, mark);
       });
       if (marks.size) cellMarks.set(rawIndex + firstRowNumber, marks);
     });
@@ -4644,6 +4665,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   // 合并区域（物理坐标，v3.2.24 余额校验，见 collectMergedRanges）
   const mergedRanges = includeCellMarks && errorCells && Array.isArray(rawRows.mergedRanges) ? rawRows.mergedRanges : null;
   const arrayResultRanges = includeCellMarks && errorCells && Array.isArray(rawRows.arrayResultRanges) ? rawRows.arrayResultRanges : null;
+  const cellPresenceUnverified = includeCellMarks && errorCells && rawRows.cellPresenceUnverified === true;
   // ISO 日期单元格：映射取值改成按原文换算的本工作簿日期系统序号；查重整行保持原值（见 isoTextToSerial）
   const isoDateCells = rawRows.isoDateCells instanceof Map ? rawRows.isoDateCells : null;
   // 读成无效数值的原生日期单元格的原文：行号 → Excel 物理列（A 列为 0）→ 原文，只供报错显示
@@ -4719,6 +4741,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       ...(unwritableRanges ? { unwritableRanges } : {}),
       ...(mergedRanges ? { mergedRanges } : {}),
       ...(arrayResultRanges ? { arrayResultRanges } : {}),
+      ...(cellPresenceUnverified ? { cellPresenceUnverified } : {}),
       ...(invalidDateTexts.size ? { invalidDateTexts } : {}),
       // 不按表头定位时整行即全部列：查重的整行同样带错误值 / 未缓存公式标记与物理列偏移
       ...(includeFullRows ? {
@@ -4750,6 +4773,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     if (unwritableRanges) matched.unwritableRanges = unwritableRanges;
     if (mergedRanges) matched.mergedRanges = mergedRanges;
     if (arrayResultRanges) matched.arrayResultRanges = arrayResultRanges;
+    if (cellPresenceUnverified) matched.cellPresenceUnverified = true;
     if (invalidDateTexts.size) matched.invalidDateTexts = invalidDateTexts;
     // 整行第 0 个单元格对应的 Excel 物理列下标（A 列为 0），查重按物理列对齐时使用
     if (includeFullRows) matched.fullColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;

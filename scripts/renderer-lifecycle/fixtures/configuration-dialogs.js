@@ -3953,6 +3953,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
+  // Codex 审查第 9 轮：余额校验读取账单日期同样按模板的日期格式，余额账单模板下「日期格式」行照常显示，分组标题等其余行隐藏
+  await test('日期格式：设为余额账单模板时「日期格式」行照常显示，可在保存前设置', async () => {
+    await openDateFormatMapping();
+    await js(`cfg.flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.flip('is-child',true);cfg.flip('balance-template',true);void 0;`);
+    assert.deepEqual(await js(`[cfg.dateRow().classList.contains('mapping-row-balance-hidden'),
+      [...cfg.overlay.querySelectorAll('tbody tr')].find(row=>row.textContent.trim()==='个性化映射设置').classList.contains('mapping-row-balance-hidden'),
+      cfg.overlay.querySelector('tr[data-template-field="Remark"]').classList.contains('mapping-row-balance-hidden')]`), [false, true, true]);
+    await js('cfg.host.closeAll?.();');
+  });
+
   await test('日期格式：「个性化映射设置」第一行勾选框；勾选即弹窗选日在前 / 月在前，首次【取消】恢复不勾选；随映射【保存】提交，不是映射行', async () => {
     await openDateFormatMapping();
     assert.deepEqual(await js(`(()=>{const rows=[...cfg.overlay.querySelectorAll('tbody tr')];const head=rows.findIndex(row=>row.textContent.trim()==='个性化映射设置');

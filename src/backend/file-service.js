@@ -288,6 +288,7 @@ function buildMappedRows({
     cellMarks: sourceCellMarks = null,
     mergedRanges: sourceMergedRanges = null,
     arrayResultRanges: sourceArrayResultRanges = null,
+    cellPresenceUnverified: sourceCellPresenceUnverified = false,
     unwritableRanges: sourceUnwritableRanges = null,
     // v3.2.21：读成无效数值的原生日期单元格原文（行号 → 物理列 → 原文），账单日期报错时显示原文
     invalidDateTexts: sourceInvalidDateTexts = null,
@@ -1804,6 +1805,16 @@ function buildMappedRows({
       }
       const arrayFrom = normalizeCell(value) === '' ? arrayAnchorOf(sourceRowNumber, sourceColumnOffset + index) : '';
       if (arrayFrom) return `单元格在 ${arrayFrom} 数组公式的结果区域里、没有缓存的计算结果，无法确认其值`;
+      // 工作表写法不规范、读取库可能漏掉单元格（Codex 审查第 9 轮）：读出来的空白无法确认是真的空白（币种会取兜底币种）
+      if (balanceStatement && sourceCellPresenceUnverified === true && !hasMark && normalizeCell(value) === '') {
+        return '工作表的写法无法核对，读出来是空白的单元格无法确认是否真的为空（请用 Excel 打开该文件另存后重新导入）';
+      }
+      // 文本型工作簿整行的原文无法核对（读取层 markRowUnknown，如首行是标题、分隔格式无法识别时整表都这样记）：逐格标记缺失，
+      //   不能当成已核对（Codex 审查第 9 轮：无 BOM 的中文账号读成乱码、="…" 写的日期余额照常通过）
+      const rowUnknown = textInferredValues && rowMarks ? rowMarks.get(-1) : null;
+      if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) {
+        return `这一行的单元格原文无法核对（${normalizeCell(rowUnknown.unknownValue)}），无法确认其值（请用 Excel 打开该文件另存为 xlsx 后重新导入）`;
+      }
       if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
         return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
       }
@@ -1821,6 +1832,10 @@ function buildMappedRows({
       }
       if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
       // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
+      // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
+      if (field === 'MerchantId' && typeof value === 'number' && hasMark && mark.inheritedNumberFormat === true) {
+        return '账号单元格是数值，所在行或列设置的数字格式可能改变账号的显示，无法确认账号原文（请把该列设为文本格式后重新导入）';
+      }
       if (field === 'MerchantId' && hasMark && mark.conditionalNumberFormat === true) {
         return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
       }
@@ -1831,6 +1846,16 @@ function buildMappedRows({
       if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
         && groupedAccount !== mark.numberValueText) {
         return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+      }
+      // 数值账号同样核对文件里的十进制原文（Codex 审查第 9 轮：123456789012345.01 读成 …5.02，按舍入后的账号查映射、建余额键）
+      if (field === 'MerchantId' && typeof value === 'number' && Number.isFinite(value)) {
+        if (hasMark && mark.numberLiteralUnverified === true) {
+          return '无法核对账号单元格的数值原文（工作表的写法无法解析），无法确认账号原文（请把该列设为文本格式后重新导入）';
+        }
+        if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
+          const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
+          return `账号单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认账号原文（请把该列设为文本格式后重新导入）`;
+        }
       }
       if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
         // 拿不到数值原文（工作表写法无法解析等）：读出的数值可能已被舍入，不当成原值
@@ -2665,6 +2690,7 @@ function transformFileToWorkbook({
 
 module.exports = {
   appendCurrencyBigAccountIssues,
+  isWorksheetWritableText,
   calculateEndingBalanceFromAmounts,
   buildCurrencyBigAccountUnmappedError,
   buildExpectedHeaderCandidates,

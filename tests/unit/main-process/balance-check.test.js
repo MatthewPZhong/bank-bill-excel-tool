@@ -900,3 +900,17 @@ test('合并：长数字账号无法核对原值时不挡同键的有效行；�
   const balanceUnknown = consolidateBalanceStatementRows(rowsWith(['Balance']));
   assert.deepEqual(balanceUnknown.map((item) => Boolean(item.invalidReason)), [true, true]);
 });
+
+// Codex 审查第 9 轮：账号含工作表写不进的字符时不补入（补入后含该账号的余额工作簿都导不出来）
+test('账号含 U+FFFF 等工作表写不进的字符：记为无法校验、不补入', (t) => {
+  const storageRoot = createStorage(t);
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', 'AC￿12', 'USD', 100), statementRow('2026-11-26', 'AC12', 'USD', 100)]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, /写不进的字符/.test(result.note || '')]), [
+    [BALANCE_CHECK_STATUS.invalid, true],
+    [BALANCE_CHECK_STATUS.added, false]
+  ]);
+  assert.deepEqual(written.map((record) => record.merchantId), ['AC12']);
+});

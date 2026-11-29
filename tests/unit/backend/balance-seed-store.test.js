@@ -638,6 +638,33 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
       (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /没有被改动/.test(error.message) && error.detailLines.some((line) => line.includes(pendingPath)));
   });
 
+  // 第 9 轮审查：新建余额文件与已有文件的补入使用同一把互斥，持有到写完落盘
+  test('新建余额文件同样持有互斥：另一次补入正在进行时不创建；创建期间「写入中」副本在，完成后删除', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(pendingPath, '对方', 'utf8');
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => /另一次补入|没有写完的备份/.test(error.message)
+    );
+    assert.equal(fs.existsSync(filePath), false);
+    assert.equal(fs.readFileSync(pendingPath, 'utf8'), '对方');
+    fs.rmSync(pendingPath);
+    const lockHeldWhileCreating = [];
+    const originalOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (target, flag, ...rest) => {
+      if (target === filePath && flag === 'wx') lockHeldWhileCreating.push(fs.existsSync(pendingPath));
+      return originalOpen(target, flag, ...rest);
+    });
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' });
+    t.mock.restoreAll();
+    assert.equal(outcome.written.length, 1);
+    assert.deepEqual(lockHeldWhileCreating, [true]);
+    assert.equal(fs.existsSync(pendingPath), false);
+    assert.equal(readBalanceSeedRecordsStrict(tmpRoot, '工商').length, 1);
+  });
+
   test('另一次补入已发布备份：不改写余额文件，保留对方的备份，本次的副本删除', (t) => {
     upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');

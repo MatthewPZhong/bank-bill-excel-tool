@@ -21,7 +21,7 @@ const {
   readBalanceAdjustmentsStrict,
   resolveBalanceAdjustment
 } = require('../../backend/balance-adjustment-store');
-const { FileValidationError, normalizeCell, parseDateValue } = require('../../backend/file-service');
+const { FileValidationError, isWorksheetWritableText, normalizeCell, parseDateValue } = require('../../backend/file-service');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -219,6 +219,10 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     }
     if (issueTypes.has('long-number-unverified')) {
       reasons.push('账号等长数字超出可精确读取的位数，无法确认原值（请把该列设为文本格式后重新导入）');
+    }
+    // 账号含 Excel 工作表写不进的字符（U+FFFF、未配对的代理项）：补入后这个账号出现在任何余额工作簿里都导不出来（Codex 审查第 9 轮）
+    if (merchantId && !isWorksheetWritableText(merchantId)) {
+      reasons.push('账号含 Excel 工作表写不进的字符（如 U+FFFF），补入后含该账号的余额账单无法导出，请改正账号后重新导入');
     }
     // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）。
     //   无法核对原值的长数字映射到这三个字段之一时（舍入后的账号），键同样无法确认（Codex 审查第 7 轮）

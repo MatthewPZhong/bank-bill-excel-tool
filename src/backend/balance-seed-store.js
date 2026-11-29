@@ -499,25 +499,40 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
     if (!unchanged) throw changedBalanceSeedFileError(filePath);
   }
   if (original === null) {
-    let fd;
+    // 新建文件同样先排他取得「写入中」副本作为互斥，持有到写完并落盘（或清理完）为止（Codex 审查第 9 轮）：否则另一次补入能在
+    //   本次落盘前读到完整内容、按已有文件原地追加并报告成功，本次落盘失败清理时会连同对方的记录一起删掉
+    let lockFd;
     try {
-      fd = fs.openSync(filePath, 'wx');
+      lockFd = fs.openSync(pendingBackupPath, 'wx');
     } catch (error) {
-      if (error && error.code === 'EEXIST') throw changedBalanceSeedFileError(filePath);
+      if (error && error.code === 'EEXIST') throw busyBalanceSeedFileError(filePath, pendingBackupPath);
       throw error;
     }
     try {
+      if (fs.existsSync(backupPath)) throw busyBalanceSeedFileError(filePath, backupPath);
+      let fd;
       try {
-        rewriteOpenFile(fd, content);
+        fd = fs.openSync(filePath, 'wx');
       } catch (error) {
-        // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只删除路径仍指向本次创建的文件时）
-        removeIfSameFile(fd, filePath);
+        if (error && error.code === 'EEXIST') throw changedBalanceSeedFileError(filePath);
         throw error;
       }
-      // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效
-      if (!isSameFile(fd, filePath)) throw changedBalanceSeedFileError(filePath);
+      try {
+        try {
+          rewriteOpenFile(fd, content);
+        } catch (error) {
+          // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只删除路径仍指向本次创建的文件时）
+          removeIfSameFile(fd, filePath);
+          throw error;
+        }
+        // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效
+        if (!isSameFile(fd, filePath)) throw changedBalanceSeedFileError(filePath);
+      } finally {
+        closeQuietly(fd);
+      }
     } finally {
-      closeQuietly(fd);
+      removeIfSameFile(lockFd, pendingBackupPath);
+      closeQuietly(lockFd);
     }
     return { filePath, backupLeftPath: '' };
   }

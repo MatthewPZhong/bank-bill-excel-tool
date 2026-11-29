@@ -5077,11 +5077,13 @@
       });
 
       const isBalanceTemplateSelected = () => isChildCheckbox.checked && balanceTemplateCheckbox.checked;
-      // 余额账单模板只显示四个字段的行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
+      // 余额账单模板只显示四个字段的行与「日期格式」行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
+      //   日期格式（模板 date_format）余额校验读取账单日期时同样使用：隐藏后 09/10/2026 按默认顺序读成另一个合法日期，
+      //   用户无法在保存前核对（Codex 审查第 9 轮）
       function syncBalanceTemplateRows() {
         const balanceOnly = isBalanceTemplateSelected();
         Array.from(tbody.children).forEach((row) => {
-          const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '');
+          const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '') || row.dataset.role === 'date-format';
           row.classList.toggle('mapping-row-balance-hidden', balanceOnly && !keep);
         });
         // 「拆分/合并明细账单」开启时 Currency 行被互斥清空并禁用；余额账单模板不用拆分（该行已隐藏），Currency 要能选。

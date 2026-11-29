@@ -101,10 +101,17 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
   let parsed;
   // 附加值原文：JSON 数字取文件里的写法（JSON.parse 的 context.source），与余额文件的无损读取相同
   const numberSources = new Map();
+  // 账号、币种、生效日期写成 JSON 数字、按原样转成文本会变（123456789012345678 读成 …680）的记录（Codex 审查第 9 轮）：
+  //   附加值会归到舍入后的账号，页面保存时还会把错误账号写回。页面与余额校验都报错
+  const unstableKeyRecords = new Set();
   try {
     parsed = JSON.parse(STRICT_UTF8_DECODER.decode(content), function collectAdjustmentSource(key, value, context) {
       if (key === 'adjustmentValue' && typeof value === 'number' && this && typeof this === 'object') {
         numberSources.set(this, context && typeof context.source === 'string' ? context.source : null);
+      }
+      if (['merchantId', 'currency', 'effectiveDate'].includes(key) && typeof value === 'number' && this && typeof this === 'object'
+        && !(context && typeof context.source === 'string' && context.source === String(value))) {
+        unstableKeyRecords.add(this);
       }
       return value;
     });
@@ -125,7 +132,21 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
   if (records.length !== parsed.length) {
     throw unsafe(unreadableMessage, `无法识别的记录：${parsed.length - records.length} 条（缺账号、生效日期，或附加值不是数字）`);
   }
+  const unstableKeys = parsed.filter((record) => unstableKeyRecords.has(record)).length;
+  if (unstableKeys) {
+    throw unsafe(unreadableMessage, `账号、币种或生效日期写成数字、按原样读出会改变写法的记录：${unstableKeys} 条（请把这些值改成带引号的文本）`);
+  }
   if (valueChecks) {
+    // 文件开头有 UTF-8 BOM：制作网银账单读取附加值（readBalanceAdjustments）时解析失败、按没有附加值处理，这里却能读出记录，
+    //   两边对同一份文件的附加值理解不同，扣回会把生成时没计入的附加值扣掉（Codex 审查第 9 轮）。余额校验不比对；页面照常
+    //   打开与保存（保存时不再写 BOM）
+    if (content.length >= 3 && content[0] === 0xEF && content[1] === 0xBB && content[2] === 0xBF) {
+      throw unsafe(
+        '本地余额附加值文件开头有 UTF-8 BOM，制作网银账单时这份文件按没有附加值读取，无法确定已生成的余额是否计入了附加值；'
+          + '请核对已生成的余额后在【余额附加值】中保存一次（保存后不再带 BOM），再重试',
+        '文件开头有 UTF-8 BOM'
+      );
+    }
     const invalid = records.filter((record) => (
       !Number.isFinite(record.adjustmentValue) || !isValidEffectiveDate(record.effectiveDate)
     )).length;

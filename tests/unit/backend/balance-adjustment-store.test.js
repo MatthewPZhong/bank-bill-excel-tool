@@ -205,3 +205,23 @@ test('无损读取：附加值原文的位数超出可精确保存的范围时�
     assert.equal(readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks: false }).length, 1);
   }
 });
+
+// v3.2.24（Codex 审查第 9 轮）：带 UTF-8 BOM 的文件制作网银账单时按没有附加值读取，余额校验不扣回；账号写成按原样读出会变的
+//   JSON 数字时页面与余额校验都报错
+test('无损读取：文件开头有 BOM 时余额校验报错（页面照常打开）；账号写成存不下的 JSON 数字时都报错', () => {
+  const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const body = '[{"merchantId":"6222","currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":10}]';
+  fs.writeFileSync(filePath, `﻿${body}`, 'utf8');
+  assert.deepEqual(readBalanceAdjustments(tmpRoot, '工商'), [], '制作网银账单的读取按没有附加值');
+  assert.throws(() => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
+    (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && /BOM/.test(error.message));
+  assert.equal(readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks: false }).length, 1);
+  fs.writeFileSync(filePath, '[{"merchantId":123456789012345678,"currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":10}]', 'utf8');
+  for (const valueChecks of [true, false]) {
+    assert.throws(() => readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks }),
+      (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('写成数字')));
+  }
+  fs.writeFileSync(filePath, '[{"merchantId":6222,"currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":10}]', 'utf8');
+  assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商').map((item) => item.merchantId), ['6222']);
+});

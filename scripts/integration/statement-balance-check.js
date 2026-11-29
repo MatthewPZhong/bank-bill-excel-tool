@@ -811,6 +811,44 @@ async function run() {
     assertEq(importBalanceStatement(database, balanceTemplate.id, formulaXls).map((row) => [row.rowNumber, /公式写法，无法确认其值/.test(row.invalidReason), row.invalidReason === '']), [
       [2, true, false], [3, false, true]
     ], 'Step14.分隔符 .xls 的账号公式无法确认，="…" 文本常量照常');
+
+    // ===== Step 15（Codex 审查第 9 轮）：<c 后换行时读取库漏读整格、整列数字格式的数值账号、首行是标题的无 BOM .xls、数值账号原文 =====
+    // C2 写成 <c\n r="C2">：读取库漏掉整格、读成空白，不能按 002-BBB 的兜底币种 HKD 当成有效币种
+    const newlineFile = path.join(dir, '中行余额账单-换行.xlsx');
+    writeXlsx(newlineFile, [BALANCE_HEADERS, ['2026-12-08', '002-BBB', 'EUR', 1], ['2026-12-08', 'M108', 'USD', 2]]);
+    await editSheetXml(newlineFile, (xml) => xml.replace('<c r="C2"', '<c\n r="C2"'));
+    const newlineRows = importBalanceStatement(database, balanceTemplate.id, newlineFile);
+    assertEq(newlineRows.map((row) => [row.rowNumber, row.currency, /工作表的写法无法核对，读出来是空白的单元格/.test(row.invalidReason)]), [
+      [2, 'HKD', true], [3, 'USD', false]
+    ], 'Step15.漏读的币种格不取兜底币种');
+    // 账号列整列设 000000、账号格自身没有样式：1234 显示为 001234，账号无法确认
+    const columnFormatFile = path.join(dir, '中行余额账单-整列格式.xlsx');
+    const columnSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-08', 1234, 'USD', 1], ['2026-12-08', 'M109', 'USD', 2]]);
+    columnSheet.B2.z = '000000';
+    const columnBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(columnBook, columnSheet, 'Sheet1');
+    XLSX.writeFile(columnBook, columnFormatFile);
+    await editSheetXml(columnFormatFile, (xml) => {
+      const style = /<c r="B2" s="(\d+)"/.exec(xml);
+      assertTrue(Boolean(style), 'Step15.样例账号格带数字格式样式');
+      return xml.replace(` s="${style[1]}"`, '').replace('<sheetData', `<cols><col min="2" max="2" style="${style[1]}"/></cols><sheetData`);
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, columnFormatFile).map((row) => [row.rowNumber, /所在行或列设置的数字格式可能改变账号的显示/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step15.整列数字格式下的数值账号无法确认');
+    // 无 BOM 的分隔符 .xls 首行是标题：分隔格式按首行无法识别，整份原文无法核对，每一行都无法确认（不按乱码账号补入）
+    const titledXls = path.join(dir, '中行余额账单-标题行.xls');
+    fs.writeFileSync(titledXls, 'Report\nDate\tAccount\tCurrency\tBalance\n="2026-12-08"\t商户甲\tUSD\t="1"\n="2026-12-08"\tM110\tUSD\t="2"\n', 'utf8');
+    assertEq(importBalanceStatement(database, asciiTemplate.id, titledXls).map((row) => [row.rowNumber, /这一行的单元格原文无法核对/.test(row.invalidReason)]), [
+      [3, true], [4, true]
+    ], 'Step15.首行是标题的无 BOM .xls 整份无法确认');
+    // 数值账号的十进制原文 123456789012345.01 读成 …5.02：账号无法确认，不按舍入后的账号查映射
+    const accountLiteralFile = path.join(dir, '中行余额账单-账号原文.xlsx');
+    writeXlsx(accountLiteralFile, [BALANCE_HEADERS, ['2026-12-08', 424242, 'USD', 1]]);
+    await editSheetXml(accountLiteralFile, (xml) => xml.replace('<v>424242</v>', '<v>123456789012345.01</v>'));
+    assertEq(importBalanceStatement(database, balanceTemplate.id, accountLiteralFile).map((row) => [row.rowNumber, /账号单元格的数值原文 123456789012345\.01 超出可精确保存的位数/.test(row.invalidReason)]), [
+      [2, true]
+    ], 'Step15.数值账号原文被舍入时无法确认');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });
