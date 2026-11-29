@@ -49,7 +49,12 @@ function outputBalanceOf(record, adjustments) {
 //   gaps       —— 断档的账号（上一条记录与缺失日之间还缺日期），有断档的账号不产生任何结转；
 //   unanchored —— 区间内某天之前没有任何记录的账号（当时还没有余额，不结转、不出余额）；
 //   foreign    —— 截至任务结束日最新的一条记录不在本渠道可见范围内的账号（该账号现在归同一文件里的另一个渠道），不结转。
-function planCarryForward({ records, chainRecords = null, adjustments = [], startDate, endDate, templateName = '' }) {
+// checkStartDate：任务首日已有记录时也核对它与上一条记录是否相连。首日的记录是生成的（账单里的余额 / 通过发生额计算，
+//   含结转）而上一条记录早于前一天时算断档——漏跑的那天不能靠后一天已有的生成记录遮住。银行原值口径的记录
+//   （人工录入 / 余额账单）是人确认过的，可作断档后的起点，不算。
+function planCarryForward({
+  records, chainRecords = null, adjustments = [], startDate, endDate, templateName = '', checkStartDate = false
+}) {
   const dates = listDateLabels(startDate, endDate);
   const usable = (record) => Boolean(record) && Boolean(record.merchantId) && Boolean(record.billDate)
     && record.endBalance !== null && record.endBalance !== undefined;
@@ -101,6 +106,22 @@ function planCarryForward({ records, chainRecords = null, adjustments = [], star
     let gap = null;
     let unanchoredFrom = '';
     let unanchoredTo = '';
+    const startRecord = checkStartDate ? account.byDate.get(startDate) : null;
+    if (startRecord && !isOriginalValueSeedMethod(startRecord.generationMethod)) {
+      const previous = previousOf(startDate);
+      const expectedPrevious = shiftDateLabel(startDate, -1);
+      if (previous && previous.billDate !== expectedPrevious) {
+        gaps.push({
+          merchantId: account.merchantId,
+          currency: account.currency,
+          anchorDate: previous.billDate,
+          missingFrom: shiftDateLabel(previous.billDate, 1),
+          missingTo: expectedPrevious,
+          targetDate: startDate
+        });
+        continue;
+      }
+    }
     for (const dateLabel of dates) {
       if (account.byDate.has(dateLabel)) continue;
       const previous = previousOf(dateLabel);

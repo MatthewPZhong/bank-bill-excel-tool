@@ -54,7 +54,12 @@ function createTaskLedger({ directory, now = () => new Date(), fsImpl = fs }) {
         || typeof parsed.tasks !== 'object' || Array.isArray(parsed.tasks)) {
       throw ledgerUnreadableError(filePath, new Error('账本格式或版本无法识别'));
     }
-    cache = new Map(Object.entries(parsed.tasks).filter(([, entry]) => entry && typeof entry === 'object'));
+    // 单条任务读不出来（不是对象、没有结论）同样算账本读不出来：当成“没处理过”会丢掉它的撤回标记
+    const entries = Object.entries(parsed.tasks);
+    if (entries.some(([, entry]) => !entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.status !== 'string')) {
+      throw ledgerUnreadableError(filePath, new Error('账本里有无法识别的任务条目'));
+    }
+    cache = new Map(entries);
     return cache;
   }
 
@@ -95,7 +100,12 @@ function createTaskLedger({ directory, now = () => new Date(), fsImpl = fs }) {
     }
   }
 
-  return Object.freeze({ filePath, get, set });
+  // 全部条目（request.json 读不出任务标识时按文件夹名查找用）。
+  function entries() {
+    return [...load()].map(([key, entry]) => [key, { ...entry }]);
+  }
+
+  return Object.freeze({ filePath, entries, get, set });
 }
 
 // 被任务覆盖的原余额记录（automation/restore/<任务键的哈希>.json）。一个任务一份，内容为

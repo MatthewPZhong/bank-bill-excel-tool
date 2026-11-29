@@ -64,17 +64,18 @@ function seedsOf(storageRoot, merchantId = null) {
 
 // transactions：[[billDate, merchantId, currency, credit]]；balances：[[merchantId, billDate, endBalance]]（生成流程写入的余额）；
 //   不给 balances 时按“上一日余额 + 当天收入”逐账号逐日计算（模拟「通过发生额计算」）。
-function setup(t, { balanceRows = null, noBalance = false } = {}) {
+function setup(t, { balanceRows = null, noBalance = false, balanceError = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-pipeline-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const storageRoot = path.join(base, 'storage');
   fs.mkdirSync(storageRoot, { recursive: true });
-  const state = { transactions: [], warnings: [], generated: 0, seenBeforeGenerate: null };
+  const state = { transactions: [], warnings: [], generated: 0, seenBeforeGenerate: null, scopeBlocking: '' };
   const runtime = {
     database: createDatabase(),
     getStorageRoot: () => storageRoot,
     getBalanceTemplatePath: () => path.join(ROOT, 'assets', '余额账单模版.xlsx'),
     getBlockingMessage: () => '',
+    getScopeBlockingMessage: () => state.scopeBlocking,
     getCurrencyCodes: () => CODES,
     sanitizeFileName: (value) => String(value),
     identifyInputFile: (filePath) => [{
@@ -122,6 +123,7 @@ function setup(t, { balanceRows = null, noBalance = false } = {}) {
       };
     },
     readBalanceStatementFiles: () => {
+      if (balanceError) return { error: balanceError };
       const mappedRows = [DETAIL_HEADER, ...(balanceRows || []).map(([billDate, merchantId, currency, balance]) => (
         [billDate, merchantId, currency, '', '', balance]
       ))];
@@ -145,6 +147,7 @@ function setup(t, { balanceRows = null, noBalance = false } = {}) {
       stagingDirectory,
       previousSeedMarks: previous ? previous.seedMarks : [],
       previousSeedRestores: previous ? previous.seedRestores : [],
+      previousSeedRestoreMarks: previous && previous.seedRestoreMarks ? previous.seedRestoreMarks : [],
       deliver: (outputs, deliverState) => {
         delivered.outputs = outputs;
         delivered.state = deliverState;
@@ -305,7 +308,11 @@ test('A 类：银行余额账单补入新账号首日的余额后，把区间内
     [A2, '2026-11-21', 70, '余额账单'], [A2, '2026-11-22', 70, '自动结转'], [A2, '2026-11-23', 70, '自动结转']
   ]);
   assert.equal(result.delivered.balance.length, 6);
-  assert.match(result.resultMessage, /银行余额账单有部分行未参与校验（无法校验 1 行，日期不在任务区间内 1 行），其余 2 行已核对/);
+  // 一致与补入分开写：补入的是新账号的首条余额，没有比对过
+  assert.match(
+    result.resultMessage,
+    /银行余额账单有部分行未参与校验（无法校验 1 行，日期不在任务区间内 1 行）；其余按账号、币种、日期归并后：与生成的余额一致 1 条，新账号首次补入 1 条（未比对）/
+  );
   assert.equal(result.delivered.state.resultMessage, result.resultMessage);
   assert.doesNotMatch(result.resultMessage, /6222/);
 });
@@ -318,4 +325,125 @@ test('D 类（没有文件）：只结转，余额账单逐日给出；回执说
   assert.deepEqual(seedsOf(context.storageRoot, A1).slice(1), [[A1, '2026-11-21', 100, '自动结转'], [A1, '2026-11-22', 100, '自动结转']]);
   assert.equal(result.resultMessage, '');
   assert.equal(result.seedMarks.length, 2);
+});
+
+// ===== Codex 审查第 2 轮 =====
+
+test('此前的无交易任务已把区间内的日期结转过、之后同一区间来了交易：交易日之后的旧结转按新余额重算，不把旧余额交付出去', async (t) => {
+  const context = setup(t);
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  seed(context.storageRoot, A2, '2026-11-20', 50);
+  await context.run({ billType: 'D', startDate: '2026-11-21', endDate: '2026-11-22' });
+  assert.deepEqual(seedsOf(context.storageRoot, A1).slice(1), [[A1, '2026-11-21', 100, '自动结转'], [A1, '2026-11-22', 100, '自动结转']]);
+  const untouchedBefore = readBalanceSeedRecordsStrict(context.storageRoot, BANK).filter((record) => record.merchantId === A2);
+  const result = await context.run({
+    startDate: '2026-11-21', endDate: '2026-11-22', transactions: [['2026-11-21', A1, 'CNY', 10]]
+  });
+  assert.deepEqual(seedsOf(context.storageRoot, A1), [
+    [A1, '2026-11-20', 100, '人工录入'], [A1, '2026-11-21', 110, '通过发生额计算'], [A1, '2026-11-22', 110, '自动结转']
+  ]);
+  // 余额账单（按账号、日期排序）：A1 的 21、22 日都是 110
+  assert.deepEqual(result.delivered.balance.filter((row) => row[3] === A1).map((row) => row[7]), [110, 110]);
+  // 没有交易的账号：原有的结转记录原样不动（不重写、不算作本次写入）
+  assert.deepEqual(readBalanceSeedRecordsStrict(context.storageRoot, BANK).filter((record) => record.merchantId === A2), untouchedBefore);
+  // 被重算的那条旧结转记进恢复记录：同一任务内容不同的重新投递撤回时放回去
+  assert.deepEqual(
+    result.seedRestores.map((item) => [item.record.merchantId, item.record.billDate, item.record.endBalance]).sort(),
+    [[A1, '2026-11-21', 100], [A1, '2026-11-22', 100]]
+  );
+});
+
+test('本次交易日之后、区间内原本就有的生成记录不重算：照常交付并提示人工核对', async (t) => {
+  const context = setup(t);
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  seed(context.storageRoot, A1, '2026-11-22', 130, '通过发生额计算');
+  const result = await context.run({
+    startDate: '2026-11-21', endDate: '2026-11-22', transactions: [['2026-11-21', A1, 'CNY', 10]]
+  });
+  assert.deepEqual(seedsOf(context.storageRoot, A1).slice(1), [
+    [A1, '2026-11-21', 110, '通过发生额计算'], [A1, '2026-11-22', 130, '通过发生额计算']
+  ]);
+  assert.ok(result.notes.includes('任务区间内有 1 个账号在本次交易日期之后已有余额记录，这些记录不会按本次结果重算，请人工核对'));
+});
+
+test('不出余额的模板、当天原本就有人工余额：不拿它冒充本次生成的余额，任务失败', async (t) => {
+  const context = setup(t, { noBalance: true });
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  seed(context.storageRoot, A1, '2026-11-21', 70);
+  const before = seedsOf(context.storageRoot);
+  await rejects(
+    context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10]] }),
+    'AUTOMATION_BALANCE_NOT_GENERATED'
+  );
+  assert.deepEqual(seedsOf(context.storageRoot), before);
+});
+
+test('任务首日已有生成的记录、前一天缺记录：报断档；首日是人工录入的余额（断档后的起点）时照常处理', async (t) => {
+  const generated = setup(t);
+  seed(generated.storageRoot, A1, '2026-11-19', 100);
+  seed(generated.storageRoot, A1, '2026-11-21', 110, '通过发生额计算');
+  const before = seedsOf(generated.storageRoot);
+  await rejects(
+    generated.run({ billType: 'D', startDate: '2026-11-21' }),
+    'AUTOMATION_BALANCE_GAP',
+    /余额断档（\*\*\*\*0001（CNY））/
+  );
+  assert.deepEqual(seedsOf(generated.storageRoot), before);
+
+  const manual = setup(t);
+  seed(manual.storageRoot, A1, '2026-11-19', 100);
+  seed(manual.storageRoot, A1, '2026-11-21', 110);
+  await manual.run({ billType: 'D', startDate: '2026-11-21', endDate: '2026-11-22' });
+  assert.deepEqual(seedsOf(manual.storageRoot, A1).slice(1), [[A1, '2026-11-21', 110, '人工录入'], [A1, '2026-11-22', 110, '自动结转']]);
+  // 有交易时生成会用同值的生成记录覆盖首日的人工余额：生成之后不再按首日核对，不误报断档
+  const overwritten = setup(t);
+  seed(overwritten.storageRoot, A1, '2026-11-19', 100);
+  seed(overwritten.storageRoot, A1, '2026-11-21', 110);
+  await overwritten.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10]] });
+  assert.deepEqual(seedsOf(overwritten.storageRoot, A1).slice(1), [[A1, '2026-11-21', 110, '通过发生额计算']]);
+});
+
+test('重新投递时被覆盖的原记录的备份缺失：不把生成的记录直接删掉，任务失败；在余额管理保存过这条余额后可以继续', async (t) => {
+  const context = setup(t);
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  seed(context.storageRoot, A1, '2026-11-21', 110);
+  const first = await context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10]] });
+  const lost = { seedMarks: first.seedMarks, seedRestores: [], seedRestoreMarks: first.seedRestores.map((item) => item.afterMark) };
+  const before = seedsOf(context.storageRoot);
+  await assert.rejects(
+    context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 20]], previous: lost }),
+    (error) => error.code === 'AUTOMATION_RESTORE_MISSING'
+      && /覆盖过 1 条原有的余额记录（\*\*\*\*0001（CNY））/.test(error.message) && !error.message.includes(A1)
+      && error.detailLines.join('\n').includes(A1)
+  );
+  assert.deepEqual(seedsOf(context.storageRoot), before);
+  // 人在余额管理核对并保存：记录的标记变了，不再属于上一次投递，重新投递按人工余额处理
+  seed(context.storageRoot, A1, '2026-11-21', 120);
+  await context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 20]], previous: lost });
+  assert.deepEqual(seedsOf(context.storageRoot, A1).slice(1), [[A1, '2026-11-21', 120, '通过发生额计算']]);
+});
+
+test('范围内的渠道账户映射有待处理的冲突：没有明细的任务同样判失败，不写余额', async (t) => {
+  const context = setup(t);
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  context.state.scopeBlocking = `渠道「${CHANNEL}」的账户映射还有待处理的冲突，请先在「账户映射」中为每个账户号选定一条设置后再投递`;
+  const before = seedsOf(context.storageRoot);
+  await rejects(context.run({ billType: 'D', startDate: '2026-11-21' }), 'CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING', /待处理的冲突/);
+  assert.deepEqual(seedsOf(context.storageRoot), before);
+});
+
+test('银行余额账单读不出来：报错里的新账号（还不在余额管理里）也脱敏', async (t) => {
+  const context = setup(t, {
+    balanceError: {
+      errorCode: 'BALANCE_CHECK_SHEET_UNVERIFIED',
+      message: '文件「NEWACCT9999.xlsx」的工作表写法无法核对',
+      accountValues: ['NEWACCT9999']
+    }
+  });
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  await assert.rejects(
+    context.run({ billType: 'A', startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10]], withBalanceFile: true }),
+    (error) => error.code === 'BALANCE_CHECK_SHEET_UNVERIFIED' && !error.message.includes('NEWACCT9999')
+      && error.detailLines.join('\n').includes('NEWACCT9999')
+  );
 });

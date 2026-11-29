@@ -16224,8 +16224,12 @@ function registerBigAccountHandlers() {
       appendActivityLogEntry({
         level: 'info',
         ...buildBalanceSeedImportActivityLog(result, {
-          // 文件名可能含账号：按本次写入的账号与长数字脱敏
-          fileName: maskAccountLikeTextForLog(pending.fileName, result.accounts.map((account) => account.merchantId))
+          fileName: pending.fileName,
+          // 文件名、所属名称可能含账号：按文件里读到的全部账号（含未导入、未勾选的行）与长数字脱敏
+          maskText: (text) => maskAccountLikeTextForLog(text, [
+            ...(Array.isArray(pending.plan.fileAccounts) ? pending.plan.fileAccounts : []),
+            ...result.accounts.map((account) => account.merchantId)
+          ])
         })
       });
       return {
@@ -16878,6 +16882,21 @@ function getAutomationBlockingMessage() {
   return getStatementChannelMigrationPendingMessage() || '';
 }
 
+// 任务范围内的渠道账户映射还有待处理的冲突（与界面导入明细时的阻断相同；没有明细的任务不经过导入，在这里核对）。
+function getAutomationScopeBlockingMessage(owners) {
+  const names = [];
+  const checked = new Set();
+  (Array.isArray(owners) ? owners : []).forEach((owner) => {
+    const channelId = owner && owner.kind === 'channel' ? Number(owner.id) : 0;
+    if (!channelId || checked.has(channelId)) return;
+    checked.add(channelId);
+    database.listStatementChannelAccountMappingConflicts(channelId).forEach((item) => names.push(item.channelName));
+  });
+  return names.length
+    ? `渠道「${[...new Set(names)].join('、')}」的账户映射还有待处理的冲突，请先在「账户映射」中为每个账户号选定一条设置后再投递`
+    : '';
+}
+
 // 按表头识别输入文件：明细、余额两类模板一起比较，返回最精确的命中及其归属（渠道 / 不属于渠道的普通模板）。
 function identifyAutomationInputFile(filePath) {
   return matchFileToTemplate(filePath, database.listTemplates()).map((template) => ({
@@ -16972,6 +16991,7 @@ const automationStatementRuntime = Object.freeze({
   getStorageRoot: () => ensureStorageRoot(),
   getBalanceTemplatePath: () => getBalanceTemplatePath(),
   getBlockingMessage: () => getAutomationBlockingMessage(),
+  getScopeBlockingMessage: (owners) => getAutomationScopeBlockingMessage(owners),
   identifyInputFile: (filePath) => identifyAutomationInputFile(filePath),
   previewDetailImport: (filePaths) => previewAutomationStatementImport(filePaths),
   generateDetail: (payload) => generateAutomationStatementFiles(payload),

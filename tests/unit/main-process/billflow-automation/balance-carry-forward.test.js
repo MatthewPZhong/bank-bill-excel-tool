@@ -198,3 +198,32 @@ test('余额账单的输出值：生成的记录原样输出；银行原值口�
   const carried = plan([seed('A001', 'USD', '2026-11-24', 1000, MANUAL)], { adjustments });
   assert.equal(outputBalanceOf(carried.additions[0], adjustments), 1010);
 });
+
+test('生成前核对任务首日（checkStartDate）：首日已有生成的记录、上一条记录早于前一天时算断档；银行原值口径的记录可作起点', () => {
+  const check = (records, options = {}) => planCarryForward({
+    records, adjustments: [], startDate: '2026-11-25', endDate: '2026-11-26', templateName: '中行-上海', checkStartDate: true, ...options
+  });
+  for (const method of [STATEMENT, CALCULATED]) {
+    const result = check([seed('A001', 'USD', '2026-11-23', 1000), seed('A001', 'USD', '2026-11-25', 1100, method)]);
+    assert.deepEqual(result.gaps, [{
+      merchantId: 'A001', currency: 'USD', anchorDate: '2026-11-23',
+      missingFrom: '2026-11-24', missingTo: '2026-11-24', targetDate: '2026-11-25'
+    }]);
+    assert.deepEqual(result.additions, []);
+  }
+  // 结转记录不是人确认过的余额，同样不能遮住断档
+  assert.equal(check([
+    seed('A001', 'USD', '2026-11-23', 1000), seed('A001', 'USD', '2026-11-25', 1000, CALCULATED, { carryForward: true })
+  ]).gaps.length, 1);
+  // 人工录入 / 余额账单：断档后的起点，照常往后结转
+  for (const method of [MANUAL, BALANCE_STATEMENT]) {
+    const result = check([seed('A001', 'USD', '2026-11-23', 1000), seed('A001', 'USD', '2026-11-25', 1100, method)]);
+    assert.deepEqual(result.gaps, []);
+    assert.deepEqual(rows(result.additions), [['A001', 'USD', '2026-11-26', 1100]]);
+  }
+  // 前一天有记录、或之前没有任何记录：不算断档
+  assert.deepEqual(check([seed('A001', 'USD', '2026-11-24', 1000), seed('A001', 'USD', '2026-11-25', 1100)]).gaps, []);
+  assert.deepEqual(check([seed('A001', 'USD', '2026-11-25', 1100)]).gaps, []);
+  // 不带 checkStartDate（生成之后的那一遍）：首日的记录是本次生成的，不核对
+  assert.deepEqual(plan([seed('A001', 'USD', '2026-11-23', 1000), seed('A001', 'USD', '2026-11-25', 1100)]).gaps, []);
+});

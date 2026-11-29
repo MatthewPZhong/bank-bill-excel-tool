@@ -75,14 +75,21 @@ function createBillflowAutomation({
     }
     if (outcome && outcome.fatal) {
       // 余额文件未能自动还原、任务账本读不出来或写不进去：停用自动化，避免在状态不明的余额或账本上继续处理后面的任务
-      database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
+      //   先停监听再保存设置：设置保存不了（磁盘满、数据库暂时写不进）时监听也已经停下，不会接着处理后面的任务
       watcher.stop();
+      let settingSaved = true;
+      try {
+        database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
+      } catch (_error) {
+        settingSaved = false;
+      }
       log.append({
         level: 'error',
         folder: folderName,
         event: '自动化已停用',
         details: [
           outcome.fatalDetail || '余额文件未能自动还原，请按上一条日志处理后重新勾选启用',
+          ...(settingSaved ? [] : ['「启用」的取消未能保存：本次运行内已停止监听，重启应用后会再次开始，请先在 AI设置 里取消勾选']),
           '重新启用：「设置 → AI设置 → 自动化」'
         ]
       });

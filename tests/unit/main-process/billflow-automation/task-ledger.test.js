@@ -39,7 +39,12 @@ test('账本不存在按空账本开始；损坏、版本不认识时报错且�
   const directory = tempDirectory(t);
   const filePath = path.join(directory, 'ledger.json');
   assert.equal(createTaskLedger({ directory }).get('task|folder'), null);
-  for (const content of ['{broken', JSON.stringify({ version: 99, tasks: {} }), JSON.stringify({ version: 1, tasks: [] })]) {
+  for (const content of [
+    '{broken', JSON.stringify({ version: 99, tasks: {} }), JSON.stringify({ version: 1, tasks: [] }),
+    // 单条任务读不出来（Codex 审查第 2 轮）：不当成这个任务没处理过
+    JSON.stringify({ version: 1, tasks: { 'a|folder': { status: 'ok' }, 'task|folder': null } }),
+    JSON.stringify({ version: 1, tasks: { 'task|folder': { readyMtimeMs: 1 } } })
+  ]) {
     fs.writeFileSync(filePath, content);
     const ledger = createTaskLedger({ directory });
     for (const action of [() => ledger.get('task|folder'), () => ledger.set('task|folder', { status: 'error' })]) {
@@ -95,4 +100,18 @@ test('超过保留期的条目在写入时清理', (t) => {
   ledger.set('new|folder', { status: 'ok', readyMtimeMs: 2 });
   assert.equal(ledger.get('old|folder'), null);
   assert.equal(ledger.get('new|folder').readyMtimeMs, 2);
+});
+
+test('全部条目可按键列出（request.json 读不出任务标识时按文件夹名查找）；返回的是副本', (t) => {
+  const directory = tempDirectory(t);
+  const ledger = createTaskLedger({ directory, now: () => new Date('2026-11-25T07:15:00.000Z') });
+  assert.deepEqual(ledger.entries(), []);
+  ledger.set('task-a|folder-1', { status: 'ok', readyMtimeMs: 1 });
+  ledger.set('|folder-2', { status: 'error', readyMtimeMs: 2 });
+  const entries = ledger.entries();
+  assert.deepEqual(entries.map(([key, entry]) => [key, entry.status, entry.readyMtimeMs]), [
+    ['task-a|folder-1', 'ok', 1], ['|folder-2', 'error', 2]
+  ]);
+  entries[0][1].status = 'changed';
+  assert.equal(ledger.get('task-a|folder-1').status, 'ok');
 });

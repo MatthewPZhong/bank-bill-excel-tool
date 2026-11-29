@@ -554,6 +554,16 @@ function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName =
   };
 }
 
+// 银行原值与余额管理里一条记录是否一致（v3.2.25 余额管理【导入余额】判断“相同 / 替换”用）：与 compareWithSeed 同一算法——
+//   生成的记录先扣回截至其日期的余额附加值，差额按十进制精确计算，|差额| < 0.005 为一致。
+function bankBalanceMatchesSeed(bankBalance, seed, balanceAdjustments) {
+  const { comparable, comparableParts } = comparableSeedBalance(seed, balanceAdjustments);
+  return addDecimals([
+    { value: bankBalance, sign: 1 },
+    ...(comparableParts || [{ value: comparable, sign: 1 }]).map((part) => ({ ...part, sign: -part.sign }))
+  ]).withinTolerance;
+}
+
 function exactDifferenceValue(text) {
   const value = Number(text);
   return isLosslessDecimalText(text, value) && significantDigitCount(value) <= 15 ? value : text;
@@ -796,6 +806,7 @@ module.exports = {
   BALANCE_CHECK_TOLERANCE,
   balanceSeedFileKeyOf,
   balanceSeedFileNameOf,
+  bankBalanceMatchesSeed,
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,

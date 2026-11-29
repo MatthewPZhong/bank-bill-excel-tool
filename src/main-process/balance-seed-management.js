@@ -14,7 +14,6 @@
 
 const path = require('node:path');
 const { normalizeCell, parseNumericValue } = require('../backend/file-service');
-const { roundAmount } = require('../backend/file-service/normalizers');
 const {
   BALANCE_SEED_GENERATION_METHODS,
   formatBalanceSeedGenerationMethod,
@@ -29,6 +28,7 @@ const {
 const { readBalanceAdjustmentsStrict } = require('../backend/balance-adjustment-store');
 const { BALANCE_IMPORT_COLUMNS } = require('../backend/balance-seed-import');
 const { originalBalanceOf } = require('./billflow-automation/balance-carry-forward');
+const { bankBalanceMatchesSeed } = require('./balance-check');
 
 const OWNER_KINDS = Object.freeze({ channel: 'channel', template: 'template' });
 const CONFLICT_MESSAGE = '余额种子已变化，请刷新后重试';
@@ -439,7 +439,8 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       merchantId: first.merchantId,
       currency: first.currency
     };
-    const amounts = new Set(sameKey.map((record) => roundAmount(record.endBalance)));
+    // 同一键的多行按文件里的原值比较（不先取整）：差一点也算不同余额，不替用户选，也不让结果取决于行的先后
+    const amounts = new Set(sameKey.map((record) => record.endBalance));
     if (amounts.size > 1) {
       blocked.push({ ...base, reason: `文件里这一天有 ${amounts.size} 个不同的余额，请修正文件后重新导入` });
       return;
@@ -463,7 +464,8 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       });
       return;
     }
-    // 文件的余额是银行原值：与已有记录的银行原值比较（生成的记录先扣回截至其日期的余额附加值，口径同余额校验）
+    // 文件的余额是银行原值：与已有记录的银行原值比较（生成的记录先扣回截至其日期的余额附加值）。是否相同用余额校验的
+    //   同一个函数判断（十进制精确差额，|差额| < 0.005），两处对同一组数字的结论一致
     const original = originalBalanceOf(record, adjustments);
     const previous = {
       endBalance: record.endBalance,
@@ -475,7 +477,7 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
     };
     rows.push({
       ...row,
-      status: roundAmount(original) === roundAmount(first.endBalance) ? IMPORT_ROW_STATUS.same : IMPORT_ROW_STATUS.replace,
+      status: bankBalanceMatchesSeed(first.endBalance, record, adjustments) ? IMPORT_ROW_STATUS.same : IMPORT_ROW_STATUS.replace,
       previous
     });
   });
@@ -512,6 +514,9 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
     skippedRowCount: Number(skippedRowCount) || 0
   };
   const plan = {
+    // 文件里读到的全部账号（含未导入、未勾选的行）：活动日志里的文件名、所属名称按它们脱敏
+    fileAccounts: [...new Set((Array.isArray(records) ? records : [])
+      .map((record) => normalizeCell(record && record.merchantId)).filter(Boolean))],
     ownerKey: resolved.key,
     outputName: resolved.outputName,
     fileIdentity: resolved.fileIdentity,
@@ -580,7 +585,8 @@ function applyOwnerSeedImport({ database, storageRoot, owner, plan, rowIds, now 
 }
 
 // 活动日志：不写完整账号与余额（账号只留末 4 位）；被替换记录的原生成方式按种类计数，便于事后核对。
-function buildBalanceSeedImportActivityLog(result, { fileName = '' } = {}) {
+//   maskText：按文件里读到的全部账号给文件名、所属名称脱敏（渠道或文件以账号命名时）。
+function buildBalanceSeedImportActivityLog(result, { fileName = '', maskText = (text) => text } = {}) {
   const methodCounts = new Map();
   result.replaced.forEach((item) => {
     methodCounts.set(item.previousMethodLabel, (methodCounts.get(item.previousMethodLabel) || 0) + 1);
@@ -590,8 +596,8 @@ function buildBalanceSeedImportActivityLog(result, { fileName = '' } = {}) {
   return {
     message: '导入余额成功',
     details: [
-      `所属：${result.ownerLabel}`,
-      ...(fileName ? [`文件：${fileName}`] : []),
+      `所属：${maskText(result.ownerLabel)}`,
+      ...(fileName ? [`文件：${maskText(fileName)}`] : []),
       `新增：${result.addedCount} 条`,
       `替换：${result.replacedCount} 条`,
       ...(methodCounts.size

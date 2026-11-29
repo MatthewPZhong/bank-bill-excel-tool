@@ -95,7 +95,6 @@ function createJobRunner({
       }
     }
     const resultWritten = writeFailure(root, folderName, message);
-    if (!resultWritten) message = `${message}（result.json 未能写入 outbox）`;
     let ledgerWritten = true;
     try {
       ledger.set(key, {
@@ -106,11 +105,16 @@ function createJobRunner({
         code: taskError ? taskError.code : 'AUTOMATION_SYSTEM_ERROR',
         outputs: [],
         // 失败的任务没有留下写入；此前成功投递写入的余额记录仍在，保留其标记供之后的重新投递撤回
-        seedMarks: entry && Array.isArray(entry.seedMarks) ? entry.seedMarks : []
+        seedMarks: entry && Array.isArray(entry.seedMarks) ? entry.seedMarks : [],
+        seedRestoreMarks: entry && Array.isArray(entry.seedRestoreMarks) ? entry.seedRestoreMarks : [],
+        // 失败回执没写进 outbox（文件被占用等）：outbox 里可能还留着上一次的 DONE 与成功回执，不能就此结束——
+        //   保持待补写，之后每一轮再清一次 outbox、写一次失败回执，写成为止
+        ...(resultWritten ? {} : { resultPending: true })
       });
     } catch (_error) {
       ledgerWritten = false;
     }
+    if (!resultWritten) message = `${message}（result.json 未能写入 outbox，稍后重试）`;
     log.append({
       ...context,
       level: 'error',
@@ -150,7 +154,60 @@ function createJobRunner({
     };
   }
 
-  // 处理一个任务文件夹；返回 { status: 'skipped' | 'ok' | 'reissued' | 'error', fatal? }。
+  // 补写成功回执：余额与产物都是上一次的，只写 result.json 与 DONE。回执写不成（文件被占用等）时保持待补写，下一轮再试，
+  //   不删除产物、不把已经成功的任务改记成失败。
+  function reissueResult({ root, folderName, key, entry, readyMtimeMs, context }) {
+    let reissued = true;
+    try {
+      exchangeIo.writeResult(root, folderName, buildOkResult({
+        ruleVersion: getRuleVersion(),
+        files: entry.outputs,
+        message: entry.resultMessage || ''
+      }), { done: true });
+    } catch (_error) {
+      reissued = false;
+    }
+    try {
+      // 写成了：记下这次投递已有结论；没写成：readyMtimeMs 不动、resultPending 置位，下一轮还会进到这里
+      ledger.set(key, reissued
+        ? { ...entry, readyMtimeMs, resultPending: false }
+        : { ...entry, resultPending: true });
+    } catch (_error) {
+      // 账本没记上：下一轮按原账本再补写一次回执，结果相同
+    }
+    const sameDelivery = Number(entry.readyMtimeMs) === Number(readyMtimeMs);
+    // 同一次投递的回执一直写不进去时每一轮都会到这里：只在写成时记日志，不逐轮重复
+    if (reissued || !sameDelivery) {
+      log.append({
+        ...context,
+        level: reissued ? 'info' : 'warning',
+        event: reissued ? (sameDelivery ? '回执已补写' : '重复投递') : '回执待补写',
+        details: [reissued
+          ? (sameDelivery
+            ? '上一轮没写成的 result.json 与 DONE 已补写，未重新生成'
+            : '内容与上次相同且产物仍在，已重写 result.json 与 DONE，未重新生成')
+          : '内容与上次相同且产物仍在，但 result.json 未能写入 outbox，下一轮再试；产物与余额没有改动']
+      });
+    }
+    return { status: reissued ? 'reissued' : 'pending' };
+  }
+
+  // 补写失败回执（见 recordFailure）：清掉 outbox 里的旧内容、写入失败回执；写成后才算这次投递结束。
+  function retryFailureResult({ root, folderName, key, entry }) {
+    if (!writeFailure(root, folderName, entry.message || '处理失败')) return { status: 'pending' };
+    try {
+      ledger.set(key, { ...entry, resultPending: false });
+    } catch (_error) {
+      // 账本没记上：下一轮再写一次相同的失败回执
+    }
+    log.append({ folder: folderName, level: 'info', event: '失败回执已补写', details: ['上一轮没写成的 result.json 已写入 outbox'] });
+    return { status: 'error' };
+  }
+
+  // 上一次的回执暂时删不掉的投递（同一次投递只记一次日志）。
+  const invalidateWaiting = new Set();
+
+  // 处理一个任务文件夹；返回 { status: 'skipped' | 'ok' | 'reissued' | 'pending' | 'error', fatal? }。
   async function processFolder(folderName, root) {
     const readyMtimeMs = exchangeIo.readReadyMtimeMs(root, folderName);
     if (readyMtimeMs === null) return { status: 'skipped' };
@@ -164,23 +221,52 @@ function createJobRunner({
     } catch (error) {
       requestError = error;
     }
-    const key = buildTaskKey(request ? request.taskId : '', folderName);
+    let key = buildTaskKey(request ? request.taskId : '', folderName);
     let entry;
     try {
       entry = ledger.get(key);
+      if (!request && !entry) {
+        // request.json 这一轮读不出来（被占用等）、取不到任务标识：按文件夹名找这次投递已有的账本条目，
+        //   不把已经有结论的投递当成新任务（否则会删掉它的回执、改记成失败）
+        const known = ledger.entries().find(([name, item]) => (
+          name.endsWith(`|${folderName}`) && Number(item.readyMtimeMs) === Number(readyMtimeMs)
+        ));
+        if (known) [key, entry] = known;
+      }
     } catch (error) {
       if (error && error.code === LEDGER_UNREADABLE_CODE) return ledgerUnreadable(folderName, error);
       throw error;
     }
     // 同一次投递已有结论：不重复处理，也不重复写日志
     if (decideDelivery({ entry, readyMtimeMs }) === 'skip') return { status: 'skipped' };
-    // 新的投递（READY 变了）：先让上一次的回执失效，再做耗时的复制与核对；补写回执的那一轮没有旧回执，不受影响
-    const newDelivery = !entry || Number(entry.readyMtimeMs) !== Number(readyMtimeMs);
-    if (newDelivery) {
+    const sameDelivery = Boolean(entry) && Number(entry.readyMtimeMs) === Number(readyMtimeMs);
+    if (sameDelivery && entry.resultPending) {
+      // 同一次投递、回执待补写：不需要重新读取输入
+      if (entry.status === 'error') return retryFailureResult({ root, folderName, key, entry });
+      if (entry.status === 'ok' && exchangeIo.outputsIntact(root, folderName, entry.outputs)) {
+        return reissueResult({ root, folderName, key, entry, readyMtimeMs, context: taskLogContext(folderName, request) });
+      }
+      // 产物不在了：要重新处理；request.json 读不出来时等下一轮
+      if (requestError) return { status: 'pending' };
+    }
+    // 新的投递（READY 变了）：先让上一次的回执失效，再做耗时的复制与核对。删不掉（对方正在读、文件被占用）时这一轮
+    //   不处理也不记结论，下一轮重试——记成已结束的话，旧的 DONE 与成功回执会一直留在 outbox 里被当成这次的结果
+    if (!sameDelivery) {
+      const waitingKey = `${folderName}|${readyMtimeMs}`;
       try {
         exchangeIo.invalidateResult(root, folderName);
-      } catch (error) {
-        return recordFailure({ root, folderName, key, readyMtimeMs, fingerprint: '', request, error, entry });
+        invalidateWaiting.delete(waitingKey);
+      } catch (_error) {
+        if (!invalidateWaiting.has(waitingKey)) {
+          invalidateWaiting.add(waitingKey);
+          log.append({
+            ...taskLogContext(folderName, request),
+            level: 'warning',
+            event: '上一次的回执暂时删不掉',
+            details: ['outbox 里上一次的 DONE / result.json 无法删除（可能被占用），本次投递暂不处理，之后每一轮重试']
+          });
+        }
+        return { status: 'pending' };
       }
     }
 
@@ -217,65 +303,46 @@ function createJobRunner({
         fingerprint,
         outputsIntact: Boolean(entry) && exchangeIo.outputsIntact(root, folderName, entry.outputs)
       });
-      if (decision === 'reissue') {
-        // 余额与产物都是上一次的：只补写回执。回执写不成（文件被占用等）时保持待补写，下一轮再试，
-        //   不删除产物、不把已经成功的任务改记成失败。
-        let reissued = true;
-        try {
-          exchangeIo.writeResult(root, folderName, buildOkResult({
-            ruleVersion: getRuleVersion(),
-            files: entry.outputs,
-            message: entry.resultMessage || ''
-          }), { done: true });
-        } catch (_error) {
-          reissued = false;
-        }
-        try {
-          // 写成了：记下这次投递已有结论；没写成：readyMtimeMs 不动、resultPending 置位，下一轮还会进到这里
-          ledger.set(key, reissued
-            ? { ...entry, readyMtimeMs, resultPending: false }
-            : { ...entry, resultPending: true });
-        } catch (_error) {
-          // 账本没记上：下一轮按原账本再补写一次回执，结果相同
-        }
-        log.append({
-          ...context,
-          level: reissued ? 'info' : 'warning',
-          event: reissued ? '重复投递' : '回执待补写',
-          details: [reissued
-            ? '内容与上次相同且产物仍在，已重写 result.json 与 DONE，未重新生成'
-            : '内容与上次相同且产物仍在，但 result.json 未能写入 outbox，下一轮再试；产物与余额没有改动']
-        });
-        return { status: reissued ? 'reissued' : 'pending' };
-      }
+      if (decision === 'reissue') return reissueResult({ root, folderName, key, entry, readyMtimeMs, context });
 
       // 重新处理前清掉 outbox 里上一次的 result.json、DONE 与产物
       exchangeIo.clearOutbox(root, folderName);
       let delivered = null;
-      const previousSeedRestores = restoreStore ? restoreStore.read(key) : [];
-      const okEntry = ({ seedMarks, resultMessage, resultPending }) => ({
+      // 恢复文件读不出来按没有处理：哪些记录需要原记录由账本里的 seedRestoreMarks 说明，缺了由管线报出
+      let previousSeedRestores = [];
+      try {
+        previousSeedRestores = restoreStore ? restoreStore.read(key) : [];
+      } catch (_error) {
+        previousSeedRestores = [];
+      }
+      const okEntry = ({ seedMarks, seedRestores, resultMessage, resultPending }) => ({
         status: 'ok',
         readyMtimeMs,
         fingerprint,
         outputs: delivered,
         seedMarks: Array.isArray(seedMarks) ? seedMarks : [],
+        // 覆盖过原记录的那些记录的标记（只有哈希）：撤回时据此确认原记录的备份齐全
+        seedRestoreMarks: (Array.isArray(seedRestores) ? seedRestores : []).map((item) => item.afterMark),
         resultMessage: resultMessage || '',
         resultPending
       });
-      const { notes, seedMarks, resultMessage } = await pipeline.runTask({
+      const { notes, seedMarks, seedRestores, resultMessage } = await pipeline.runTask({
         request,
         stagedFiles,
         stagingDirectory,
         // 同一任务上一次成功投递写入的余额记录的标记与被覆盖的原记录：内容不同的重新投递据此先撤回再重新生成
         previousSeedMarks: entry && Array.isArray(entry.seedMarks) ? entry.seedMarks : [],
         previousSeedRestores,
+        previousSeedRestoreMarks: entry && Array.isArray(entry.seedRestoreMarks) ? entry.seedRestoreMarks : [],
         // 在余额提交之前执行：产物写进 outbox，再把「已生成、回执待写」记进账本。任何一步失败都由管线整体还原余额
         //   （之后的 recordFailure 清掉 outbox 里写了一半的产物）。记完账本再提交，进程此时退出也能按账本补写回执。
         deliver: (outputs, state = {}) => {
           delivered = exchangeIo.writeOutputs(root, folderName, outputs);
           if (restoreStore) restoreStore.write(key, state.seedRestores);
           try {
-            ledger.set(key, okEntry({ seedMarks: state.seedMarks, resultMessage: state.resultMessage, resultPending: true }));
+            ledger.set(key, okEntry({
+              seedMarks: state.seedMarks, seedRestores: state.seedRestores, resultMessage: state.resultMessage, resultPending: true
+            }));
           } catch (error) {
             // 账本没记上：恢复记录退回上一次的内容，与账本里上一次的标记保持一致
             if (restoreStore) {
@@ -300,7 +367,7 @@ function createJobRunner({
       }
       if (!resultPending) {
         try {
-          ledger.set(key, okEntry({ seedMarks, resultMessage, resultPending: false }));
+          ledger.set(key, okEntry({ seedMarks, seedRestores, resultMessage, resultPending: false }));
         } catch (_error) {
           // 回执已写出、账本仍是「待写回执」：下一轮会再写一次相同的回执，不影响结论
         }

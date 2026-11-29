@@ -412,9 +412,11 @@ test('补写回执再次失败：保持待补写，不删除产物、不改成�
   assert.deepEqual(outbox(context.root), ['b.xlsx']);
   const pending = context.ledger.get(`${TASK_ID}|${FOLDER}`);
   assert.deepEqual([pending.status, pending.resultPending, pending.seedMarks], ['ok', true, ['mark-1']]);
-  assert.equal(logs.at(-1).event, '回执待补写');
+  // 同一次投递的回执一直写不进去：只在第一次记日志，不逐轮重复
+  assert.equal(logs.at(-1).event, '已生成，回执待补写');
   assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
   assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(logs.at(-1).event, '回执已补写');
   assert.equal(generated, 1);
 });
 
@@ -502,4 +504,170 @@ test('READY 已不在（Billflow 已验收或撤回）时不处理', async (t) =
   fs.rmSync(path.join(directory, 'READY'));
   assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'skipped' });
   assert.deepEqual(outbox(context.root), []);
+});
+
+// ===== Codex 审查第 2 轮 =====
+
+test('回执待补写时下一轮读不到输入文件：直接按账本里的产物补写回执，不清产物、不改记成失败', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let failResult = true;
+  let failStaging = false;
+  let staged = 0;
+  const io = {
+    ...context.exchangeIo,
+    writeResult: (...args) => {
+      if (failResult) { failResult = false; throw new Error('EBUSY'); }
+      return context.exchangeIo.writeResult(...args);
+    },
+    stageInputFiles: async (...args) => {
+      staged += 1;
+      if (failStaging) throw new AutomationTaskError('AUTOMATION_INPUT_MISSING', '输入文件读不到');
+      return context.exchangeIo.stageInputFiles(...args);
+    }
+  };
+  const { runner } = customRunner(context, { exchangeIo: io, runTask: balanceOnlyTask() });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.deepEqual(outbox(context.root), ['b.xlsx']);
+  failStaging = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.equal(staged, 1);
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  const entry = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  assert.deepEqual([entry.status, entry.resultPending, entry.seedMarks], ['ok', false, ['mark-1']]);
+});
+
+test('已有结论的投递，之后某一轮 request.json 读不出来：按文件夹名认出是同一次投递，不删回执、不改记成失败', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let failRequest = false;
+  let failResult = false;
+  const io = {
+    ...context.exchangeIo,
+    readRequestText: (...args) => {
+      if (failRequest) throw new AutomationTaskError('AUTOMATION_REQUEST_UNREADABLE', 'request.json 读不出');
+      return context.exchangeIo.readRequestText(...args);
+    },
+    writeResult: (...args) => {
+      if (failResult) { failResult = false; throw new Error('EBUSY'); }
+      return context.exchangeIo.writeResult(...args);
+    }
+  };
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: balanceOnlyTask() });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  const logCount = logs.length;
+  failRequest = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'skipped' });
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(readResult(context.root).status, 'ok');
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'ok');
+  assert.equal(context.ledger.get(`|${FOLDER}`), null);
+  assert.equal(logs.length, logCount);
+
+  // 回执待补写的投递同样认得出：request.json 读不出也能补写
+  failRequest = false;
+  failResult = true;
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root);
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).resultPending, true);
+  failRequest = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.equal(readResult(context.root).status, 'ok');
+});
+
+test('重新投递时上一次的 DONE / result.json 删不掉：这一轮不处理也不记结论，删得掉之后照常处理新投递', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let locked = false;
+  const io = { ...context.exchangeIo, invalidateResult: (...args) => {
+    if (locked) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return context.exchangeIo.invalidateResult(...args);
+  } };
+  let generated = 0;
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); } });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  const first = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root);
+  locked = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  // 账本仍是上一次投递的结论（没有把新投递记成已结束），日志只提示一次
+  assert.deepEqual(context.ledger.get(`${TASK_ID}|${FOLDER}`), first);
+  assert.equal(logs.filter((entry) => entry.event === '上一次的回执暂时删不掉').length, 1);
+  assert.equal(generated, 1);
+  locked = false;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.equal(generated, 2);
+  assert.notEqual(context.ledger.get(`${TASK_ID}|${FOLDER}`).fingerprint, first.fingerprint);
+});
+
+test('失败回执写不进 outbox：保持待补写，之后每一轮再试，写成才算这次投递结束（旧的 DONE 不会一直留着）', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let fail = false;
+  let locked = false;
+  const io = { ...context.exchangeIo, clearOutbox: (...args) => {
+    if (locked) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return context.exchangeIo.clearOutbox(...args);
+  } };
+  let calls = 0;
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: async (payload) => {
+    calls += 1;
+    if (fail) throw new AutomationTaskError('AUTOMATION_BALANCE_GAP', '余额断档（****5678（USD））');
+    return balanceOnlyTask()(payload);
+  } });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  // 重新投递（内容不同）且处理失败；清 outbox 时产物被占用，失败回执写不进去
+  fail = true;
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root);
+  // 第一次清理（重新处理前）就失败：算作任务失败
+  locked = true;
+  const outcome = await runner.processFolder(FOLDER, context.root);
+  assert.equal(outcome.status, 'error');
+  const pending = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  assert.deepEqual([pending.status, pending.resultPending, pending.seedMarks], ['error', true, ['mark-1']]);
+  assert.match(logs.at(-1).details[0], /result\.json 未能写入 outbox，稍后重试/);
+  // 仍被占用：不重新处理、不重复写日志
+  const logCount = logs.length;
+  const callCount = calls;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.equal(logs.length, logCount);
+  assert.equal(calls, callCount);
+  // 占用解除：失败回执写入，旧产物清掉
+  locked = false;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'error' });
+  assert.deepEqual(outbox(context.root), ['result.json']);
+  assert.equal(readResult(context.root).status, 'error');
+  assert.doesNotMatch(readResult(context.root).message, /未能写入/);
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).resultPending, false);
+  assert.equal(logs.at(-1).event, '失败回执已补写');
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'skipped' });
+});
+
+test('覆盖过原记录的标记记进账本并在重新投递时交给管线；恢复文件读不出来时按没有处理（由管线按标记报出缺失）', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  const restoreStore = createSeedRestoreStore({ directory: path.dirname(context.ledger.filePath) });
+  const key = `${TASK_ID}|${FOLDER}`;
+  const restores = [{ fileIdentity: 'citi.json', afterMark: 'mark-1', record: { merchantId: '6222', currency: 'USD', billDate: '2026-11-25', endBalance: 1 } }];
+  const received = [];
+  const { runner } = customRunner(context, { restoreStore, runTask: async (payload) => {
+    received.push([payload.previousSeedMarks, payload.previousSeedRestores, payload.previousSeedRestoreMarks]);
+    if (received.length > 1) throw new AutomationTaskError('AUTOMATION_RESTORE_MISSING', '原记录的备份读不出来');
+    return balanceOnlyTask({ seedRestores: restores })(payload);
+  } });
+  await runner.processFolder(FOLDER, context.root);
+  assert.deepEqual(context.ledger.get(key).seedRestoreMarks, ['mark-1']);
+  // 恢复文件被改坏
+  fs.writeFileSync(path.join(restoreStore.directory, fs.readdirSync(restoreStore.directory)[0]), '{broken');
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root);
+  assert.equal((await runner.processFolder(FOLDER, context.root)).status, 'error');
+  assert.deepEqual(received, [[[], [], []], [['mark-1'], [], ['mark-1']]]);
+  // 失败后标记仍在账本里：之后的重新投递还能据此核对
+  const failed = context.ledger.get(key);
+  assert.deepEqual([failed.status, failed.seedMarks, failed.seedRestoreMarks], ['error', ['mark-1'], ['mark-1']]);
 });
