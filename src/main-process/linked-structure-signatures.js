@@ -11,12 +11,14 @@ const {
   projectObjectToCanonical
 } = require('../backend/file-service/header-structure-diff');
 
-// detector tableKey → 模板资源 id；keepExtra：当前版本多出的列是否入库（网关对账单的新增列入库，C3 可用）。
+// detector tableKey → 模板资源 id；keepExtra：当前版本多出的列是否入库（网关对账单的新增列入库，C3 可用）；
+//   streaming：导入时是否经流式读取（退款订单按 SheetJS 读取、外汇交割表强制走数组路径，为 false；与 input-structures
+//   的预检口径一致，表类型识别据此选择匹配表头的读法，Codex 第二十轮 P2）
 const LINKED_STRUCTURE_RESOURCES = Object.freeze({
-  'gateway-recon': Object.freeze({ resourceId: 'gateway-recon', keepExtra: true }),
-  'zhongtai-dispatch-order': Object.freeze({ resourceId: 'transfer-order', keepExtra: false }),
-  'zhongtai-refund-order': Object.freeze({ resourceId: 'refund-order', keepExtra: false }),
-  'fx-delivery': Object.freeze({ resourceId: 'fx-delivery', keepExtra: false })
+  'gateway-recon': Object.freeze({ resourceId: 'gateway-recon', keepExtra: true, streaming: true }),
+  'zhongtai-dispatch-order': Object.freeze({ resourceId: 'transfer-order', keepExtra: false, streaming: true }),
+  'zhongtai-refund-order': Object.freeze({ resourceId: 'refund-order', keepExtra: false, streaming: false }),
+  'fx-delivery': Object.freeze({ resourceId: 'fx-delivery', keepExtra: false, streaming: false })
 });
 
 // 当前用户版本的签名：只认版本表头逐列一致，读出的行经 structureProjection 对应回内置列名。

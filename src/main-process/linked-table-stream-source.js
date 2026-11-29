@@ -49,43 +49,53 @@ function projectedSourceHeaders(expectedHeaders, projection) {
   return sources;
 }
 
+function storedSourceHeaders(expectedHeaders, projection) {
+  return [...new Set(projectedSourceHeaders(expectedHeaders, projection).values())];
+}
+
 function createStoredCellAssert(expectedHeaders, projection) {
-  const storedSources = [...new Set(projectedSourceHeaders(expectedHeaders, projection).values())];
+  const storedSources = storedSourceHeaders(expectedHeaders, projection);
   return (row, rowNumber) => {
     for (const name of storedSources) assertLinkedCellStorable(row[name], rowNumber, name);
   };
 }
 
-// keyField：按键幂等写入的表（入金表 BizId、网关表 ReconBillBizId）的落库键字段，核对键取自的源列（见下）
-async function streamLinkedRowsToInsert(filePath, signature, insertOne, transform, { keyField = null } = {}) {
+async function streamLinkedRowsToInsert(filePath, signature, insertOne, transform) {
   const expected = Array.isArray(signature.expectedHeaders) ? signature.expectedHeaders : [];
   if (expected.length === 0) {
     return { matched: false };
   }
   const xform = typeof transform === 'function' ? transform : (x) => x;
   const assertStoredCells = createStoredCellAssert(expected, xform);
-  const keySource = keyField ? projectedSourceHeaders(expected, xform).get(keyField) : undefined;
-  const keyIndex = keySource === undefined ? -1 : expected.findIndex((header) => normalizeCell(header) === keySource);
+  const storedSources = new Set(storedSourceHeaders(expected, xform));
   let colOffset = -1;
 
   await readXlsxStreamed(filePath, (cells, _rowIdx, textInfo) => {
     const row = Array.isArray(cells) ? cells : [];
     const unverifiable = textInfo && textInfo.unverifiableColumns.length ? new Set(textInfo.unverifiableColumns) : null;
     if (colOffset < 0) {
-      // 还原出的首尾空白去掉后才与表头相等的格同样不认作表头：ExcelJS 写出、读回的字面「BizId_x000d_」不是「BizId」列，
-      //   认作表头会把其他列的值当作交易标识（Codex 第十八轮 P1 ⚠️ 资金口径）
-      const trimSensitive = textInfo && textInfo.trimSensitiveColumns.length ? new Set(textInfo.trimSensitiveColumns) : null;
+      // 还原了转义的格同样不认作表头：ExcelJS 写出、读回的字面「BizId_x000d_」不是「BizId」列，认作表头会把其他列的值当作
+      //   交易标识（Codex 第十八轮 P1 ⚠️ 资金口径）；字面「附加_x000A_编号」不是模板中含换行的「附加↵编号」列（第二十轮 P2）
+      const escaped = textInfo && textInfo.escapedColumns.length ? new Set(textInfo.escapedColumns) : null;
       // 流内定位表头行 + 起始列偏移（镜像 readLinkedRowsAsObjects：首个「连续位置全等」起点）。
       //   无法确认原值的格不与任何表头相等（与表头识别、模板预检同口径，Codex 第八轮 P1）
+      //   这样的行去掉首尾空白后仍与表头相同时整批拒绝，不跳过它去找后面的表头：之前的交易会被当作表前说明漏导
+      //   （Codex 第十九轮 P1 ⚠️ 资金口径）
       const maxStart = row.length - expected.length;
       for (let cs = 0; cs <= maxStart; cs += 1) {
         let matched = true;
+        let marked = false;
         for (let i = 0; i < expected.length; i += 1) {
-          if ((unverifiable && unverifiable.has(cs + i)) || (trimSensitive && trimSensitive.has(cs + i))
-            || normalizeCell(expected[i]) !== normalizeCell(row[cs + i])) {
+          if (normalizeCell(expected[i]) !== normalizeCell(row[cs + i])) {
             matched = false;
             break;
           }
+          if ((unverifiable && unverifiable.has(cs + i)) || (escaped && escaped.has(cs + i))) marked = true;
+        }
+        if (matched && marked) {
+          throw new FileValidationError('FILE_READ',
+            `源文件第 ${textInfo.rowNumber} 行去掉首尾空白后与表头相同，但含无法确认原值的文本（Excel 文本转义、原始回车或非常规的`
+              + '文本结构），不能确认该行是否为表头，未导入；请到源系统核对后重新导出，不要按打开后显示的值修改或另存该文件');
         }
         if (matched) { colOffset = cs; break; }
       }
@@ -98,6 +108,8 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
       for (let i = 0; i < expected.length; i += 1) {
         const headerName = normalizeCell(expected[i]);
         if (headerName !== '' && unverifiable.has(colOffset + i)) {
+          // 落库的格同时含空字符时先按空字符报出（更具体，Codex 第二十轮 P3）
+          if (storedSources.has(headerName)) assertLinkedCellStorable(row[colOffset + i], textInfo.rowNumber, headerName);
           throw new FileValidationError('FILE_READ',
             `源文件第 ${textInfo.rowNumber} 行「${headerName}」列的文本含无法确认原值的 Excel 文本转义（_xHHHH_）、`
               + '不完整的 Unicode 字符或非常规的文本结构，不同读取方式会得到不同的值；'
@@ -106,14 +118,20 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
         }
       }
     }
-    // v3.2.22 B113（Codex 第十七、十八轮 P1 ⚠️ 资金口径）：幂等键列含 Excel 文本转义（_xHHHH_，含本应用写出的 _x005F_ 保护
-    //   形式）时整批拒绝：Excel、SheetJS 还原，ExcelJS 等按字面读写，同一段原文在不同写出端表示不同的交易标识——ExcelJS 写出的
-    //   字面「TX_x000D_」还原并去首尾空白后与「TX」同键，「J_x000a_K」与含换行的「J↵K」同键，入库时覆盖另一笔的金额。
-    //   只给行号与列名；其余列照常还原。先于全空行判断（同上）
-    if (keyIndex >= 0 && textInfo.escapedColumns.includes(colOffset + keyIndex)) {
-      throw new FileValidationError('FILE_READ',
-        `源文件第 ${textInfo.rowNumber} 行「${keySource}」列（交易标识）含 Excel 文本转义（_xHHHH_），不同软件对同一段原文的`
-          + '读法不同，不能确认交易标识；请到源系统核对该行的原始值并重新导出，不要按打开后显示的值修改或另存该文件');
+    // v3.2.22 B113（Codex 第十七至十九轮 P1 ⚠️ 资金口径；2026-11-24 用户决定落库列一律拒绝）：落库列含 Excel 文本转义
+    //   （_xHHHH_，含本应用写出的 _x005F_ 保护形式）时整批拒绝：Excel、SheetJS 还原，ExcelJS 等按字面读写，同一段原文在不同
+    //   写出端表示不同的值——ExcelJS 写出的字面「TX_x000D_」还原并去首尾空白后与「TX」同键、「J_x000a_K」与含换行的「J↵K」同键
+    //   而覆盖另一笔的金额，参考号「REF_x000D_」读成「REF」后自动回填另一笔订单的调拨号与金额。只给行号与列名；不落库的列
+    //   照常还原。含空字符的先按空字符报出（更具体）。先于全空行判断（同上）
+    if (textInfo.escapedColumns.length) {
+      for (let i = 0; i < expected.length; i += 1) {
+        const headerName = normalizeCell(expected[i]);
+        if (headerName === '' || !storedSources.has(headerName) || !textInfo.escapedColumns.includes(colOffset + i)) continue;
+        assertLinkedCellStorable(row[colOffset + i], textInfo.rowNumber, headerName);
+        throw new FileValidationError('FILE_READ',
+          `源文件第 ${textInfo.rowNumber} 行「${headerName}」列含 Excel 文本转义（_xHHHH_），不同软件对同一段原文的读法不同，`
+            + '不能确认原值；请到源系统核对该行的原始值并重新导出，不要按打开后显示的值修改或另存该文件');
+      }
     }
     // 🔴 全空行跳过：与数组路径 readRowsWithMetadata `.filter(isRowMeaningful)` 对齐（防空 key 垃圾行 + row_count 虚高）。
     if (!isRowMeaningful(row)) return;
