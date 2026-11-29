@@ -277,6 +277,7 @@ function buildMappedRows({
     rowsBelowHeader,
     headerBreaks = [],
     summaryBreak: sourceSummaryBreak = null,
+    beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
@@ -1785,6 +1786,10 @@ function buildMappedRows({
         return '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
       }
       if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
+      // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
+      if (field === 'MerchantId' && hasMark && mark.conditionalNumberFormat === true) {
+        return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
+      }
       // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
       if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
         && mark.numberFormatText.trim().replaceAll(',', '') !== mark.numberValueText) {
@@ -2328,6 +2333,10 @@ function buildMappedRows({
 
   Object.defineProperty(mappedRows, 'summaryBreak', {
     value: sourceSummaryBreak || null, enumerable: false, writable: true, configurable: true
+  });
+  // v3.2.24 余额校验：工作表声明范围之后仍有内容的行号（读不到），主进程据此整份拒绝
+  Object.defineProperty(mappedRows, 'beyondRangeRowNumbers', {
+    value: Array.isArray(sourceBeyondRangeRowNumbers) ? sourceBeyondRangeRowNumbers.slice() : [], enumerable: false, writable: true, configurable: true
   });
 
   const sourceRowCount = rows.length > 0 ? rows.length - 1 : 0;

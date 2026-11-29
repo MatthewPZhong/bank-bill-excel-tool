@@ -677,6 +677,58 @@ async function run() {
     assertEq(importBalanceStatement(database, noCurrencyTemplate.id, spacedFile).map((row) => [row.merchantId, row.sourceMerchantId, row.sourceMerchantIdText]), [
       ['M030', '002-BBB', '002 -BBB']
     ], 'Step11.映射前的源账号带原始写法');
+
+    // ===== Step 12（Codex 审查第 6 轮）：声明范围之外的行、SpreadsheetML 数值原文、扩展名为 .xls 的分隔符文本常量、条件格式账号 =====
+    const editSheetXml = async (filePath, edit, stylesEdit = null) => {
+      const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+      const sheetPath = Object.keys(zip.files).find((name) => /^xl\/worksheets\/sheet1\.xml$/.test(name));
+      zip.file(sheetPath, edit(await zip.file(sheetPath).async('string')));
+      if (stylesEdit) zip.file('xl/styles.xml', stylesEdit(await zip.file('xl/styles.xml').async('string')));
+      fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+    };
+    // 导出程序追加数据后没有更新声明范围（A1:D3）：第 4 行在汇总行之后、范围之外，读取不到，余额校验整份拒绝
+    const outsideFile = path.join(dir, '中行余额账单-范围外.xlsx');
+    writeXlsx(outsideFile, [BALANCE_HEADERS, ['2026-12-04', 'M090', 'USD', 1], ['总收入笔数', '', '', ''], ['2026-12-04', 'M090', 'USD', 2]]);
+    await editSheetXml(outsideFile, (xml) => {
+      assertEq(/<dimension ref="A1:D4"\/>/.test(xml), true, 'Step12.样例工作表的声明范围');
+      return xml.replace('<dimension ref="A1:D4"/>', '<dimension ref="A1:D3"/>');
+    });
+    const outsideRead = readBalanceStatement(database, balanceTemplate.id, outsideFile);
+    assertEq([outsideRead.rows.map((row) => row.balance), outsideRead.mappedRows.beyondRangeRowNumbers], [[1], [4]], 'Step12.声明范围之后的行号');
+    // SpreadsheetML 2003：数值原文按原文核对，舍入后变短的数值不当成原值
+    const xmlLiteralFile = path.join(dir, '中行余额账单-xml2003-原文.xls');
+    fs.writeFileSync(xmlLiteralFile, [
+      '<?xml version="1.0"?>',
+      '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
+      '<Worksheet ss:Name="Sheet1"><Table>',
+      `<Row>${BALANCE_HEADERS.map((header) => xmlCell('String', header)).join('')}</Row>`,
+      `<Row>${xmlCell('String', '2026-12-04')}${xmlCell('String', 'M091')}${xmlCell('String', 'USD')}${xmlCell('Number', '100000000000000.001')}</Row>`,
+      `<Row>${xmlCell('String', '2026-12-04')}${xmlCell('String', 'M092')}${xmlCell('String', 'USD')}${xmlCell('Number', '12.50')}</Row>`,
+      '</Table></Worksheet></Workbook>'
+    ].join('\n'), 'utf8');
+    assertEq(importBalanceStatement(database, balanceTemplate.id, xmlLiteralFile).map((row) => [row.merchantId, row.balance, row.invalidReason]), [
+      ['M091', 100000000000000, '余额无法确认：单元格的数值原文 100000000000000.001 超出可精确保存的位数（读出为 100000000000000），无法确认原值'],
+      ['M092', 12.5, '']
+    ], 'Step12.SpreadsheetML 的数值原文');
+    // 扩展名为 .xls 的分隔符文本：="-12.50" 与 .csv 一样按文本常量读取；真正的公式照常无法确认
+    const delimitedXls = path.join(dir, '中行余额账单-分隔符.xls');
+    // 带 UTF-8 BOM：没有 BOM 时读取库逐字节读，中文表头读不出来
+    fs.writeFileSync(delimitedXls, '\uFEFF日期\t账户\t币别\t日终余额\n2026-12-04\tM093\tUSD\t="-12.50"\n2026-12-04\tM094\tUSD\t=1+2\n', 'utf8');
+    assertEq(importBalanceStatement(database, balanceTemplate.id, delimitedXls).map((row) => [row.merchantId, row.balance, Boolean(row.invalidReason)]), [
+      ['M093', -12.5, false], ['M094', null, true]
+    ], 'Step12.分隔符 .xls 的文本常量');
+    // 条件格式可以改账号的数字格式（1234 显示成 001234），读取库拿不到条件格式的显示文本：账号无法确认
+    const conditionalFile = path.join(dir, '中行余额账单-条件格式.xlsx');
+    writeXlsx(conditionalFile, [BALANCE_HEADERS, ['2026-12-04', 1234, 'USD', 3], ['2026-12-04', 'M095', 'USD', 4]]);
+    await editSheetXml(conditionalFile,
+      (xml) => xml.replace('</sheetData>', '</sheetData><conditionalFormatting sqref="B2"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>'),
+      (styles) => (/<dxfs\b[^>]*\/>/.test(styles)
+        ? styles.replace(/<dxfs\b[^>]*\/>/, '<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="000000"/></dxf></dxfs>')
+        : styles.replace('</styleSheet>', '<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="000000"/></dxf></dxfs></styleSheet>')));
+    assertEq(importBalanceStatement(database, balanceTemplate.id, conditionalFile).map((row) => [row.rowNumber, row.invalidReason]), [
+      [2, '账号无法确认：账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）'],
+      [3, '']
+    ], 'Step12.条件格式覆盖的数值账号');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

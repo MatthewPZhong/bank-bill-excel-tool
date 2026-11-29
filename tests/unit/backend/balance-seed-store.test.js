@@ -642,6 +642,29 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.equal(fs.existsSync(getBalanceSeedPendingBackupPath(filePath)), false);
   });
 
+  // 第 6 轮审查：硬链接发布后「写入中」副本删不掉时不改写余额文件，提示与实际一致
+  test('发布备份后「写入中」副本删不掉：撤回正式备份、不改写余额文件，下次读取的提示与实际一致', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    const before = fs.readFileSync(filePath, 'utf8');
+    const originalRm = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (target, ...rest) => {
+      if (target === pendingPath) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      return originalRm(target, ...rest);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /没有改动余额种子文件/.test(error.message)
+        && error.detailLines.some((line) => line.includes(pendingPath))
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
+    assert.equal(fs.readFileSync(pendingPath, 'utf8'), before);
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'), (error) => /没有被改动/.test(error.message));
+  });
+
   test('写备份时磁盘满：余额文件不动，不留下没写完的备份', (t) => {
     upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');

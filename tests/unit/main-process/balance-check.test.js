@@ -823,3 +823,27 @@ test('合并后的条数超过结果工作表的行数上限：读取与补入�
   }), (error) => error.code === 'BALANCE_CHECK_TOO_MANY_ROWS' && /请分批导入/.test(error.message));
   assert.equal(touched, false);
 });
+
+// Codex 审查第 6 轮：币种（或账号、日期）本身无法确认的行，显示的可能是兜底币种，不知道属于哪一个键，不挡住同键的有效余额；
+//   只有余额读不出来、键已确认的行仍挡住同键的行
+test('合并：键无法确认的无法校验行不挡同账号同日的有效余额；余额读不出来的行照常挡住', () => {
+  const extract = (metas) => extractBalanceStatementRows({
+    mappedRows: mapped([
+      statementRow('2026-11-27', '6222', 'USD', 1),
+      statementRow('2026-11-27', '6222', 'USD', 2)
+    ], null, { metas }),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD']
+  });
+  const currencyUnknown = consolidateBalanceStatementRows(extract([
+    { unreadableFields: [{ field: 'Currency', reason: '单元格是 Excel 错误值（#N/A）' }] }, {}
+  ]));
+  assert.deepEqual(currencyUnknown.map((item) => [item.statementBalance, item.invalidReason || '']),
+    [[1, '币种无法确认：单元格是 Excel 错误值（#N/A）'], [2, '']]);
+  const balanceUnknown = consolidateBalanceStatementRows(extract([
+    { unreadableFields: [{ field: 'Balance', reason: '单元格是 Excel 错误值（#N/A）' }] }, {}
+  ]));
+  assert.equal(balanceUnknown.length, 2);
+  assert.match(balanceUnknown[1].invalidReason, /无法校验|无法确认/);
+});

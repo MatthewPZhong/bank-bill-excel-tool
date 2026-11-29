@@ -425,9 +425,18 @@ const configurationServices = window.ConfigurationServices.createConfigurationSe
   channelsApi: { list: window.desktopApi.statementChannels.list },
   reportError: error => console.warn('配置刷新失败：', error)
 });
+// v3.2.24（Codex 审查第 6 轮）：删除模板、渠道成功时主进程同时清除待补录余额任务（template:delete、channel:delete），
+//   通知网银账单页：余额校验期间删除过的，切回制作网银账单时不恢复旧的待补录入口
+const noteManualBalancePromptCleared = (result) => {
+  if (result && result.status === 'success') statementController?.noteManualBalancePromptCleared?.();
+  return result;
+};
 const configurationApi = Object.freeze({
-  templates: window.desktopApi.templates, accountMappings: window.desktopApi.accountMappings,
-  statementChannels: window.desktopApi.statementChannels,
+  templates: Object.freeze({ ...window.desktopApi.templates,
+    deleteTemplate: (templateId) => window.desktopApi.templates.deleteTemplate(templateId).then(noteManualBalancePromptCleared) }),
+  accountMappings: window.desktopApi.accountMappings,
+  statementChannels: Object.freeze({ ...window.desktopApi.statementChannels,
+    delete: (channelId) => window.desktopApi.statementChannels.delete(channelId).then(noteManualBalancePromptCleared) }),
   bigAccount: window.desktopApi.bigAccount,
   monthlyBalance: window.desktopApi.monthlyBalance, files: window.desktopApi.files,
   app: { getInfo: window.desktopApi.app.getInfo }

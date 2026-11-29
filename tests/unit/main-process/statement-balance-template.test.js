@@ -95,6 +95,8 @@ test('余额账单模板字段校验：Balance、BillDate、MerchantId 必填，
   assert.equal(rejectedCode(replace('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}MerchantId=NET001`)), 'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
   assert.equal(rejectedCode(replace('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}${CONSTANTS.MERCHANT_ID_MULTI_ACCOUNT_MARKER}`)),
     'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
+  // Codex 审查第 6 轮：不提供固定币种（会盖过账户映射的无币种兜底币种）
+  assert.equal(rejectedCode(replace('Currency', `${FIXED_FIELD_VALUE_PREFIX}Currency=USD`)), 'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED');
 });
 
 test('导入匹配：两类模板一起识别后按模式取用；最精确的命中属于另一类时不读入，提示切换模式', () => {
@@ -129,4 +131,38 @@ test('main.js：两个导入入口都在全部模板中识别后按类型取用�
   const moduleSource = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main-process', 'balance-check', 'index.js'), 'utf8');
   assert.match(moduleSource, /appendMissingBalanceSeedRecords/);
   assert.doesNotMatch(moduleSource, /upsertBalanceSeedRecord|writeBalanceSeedRecords|overwrite/);
+});
+
+// Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；声明范围之后还有内容的文件整份拒绝
+test('余额校验导入：读取中途抛异常时带出已读到的账号；工作表声明范围之后还有内容时整份拒绝', () => {
+  const pathModule = require('node:path');
+  const makeRows = (beyondRangeRowNumbers = []) => Object.assign([['MerchantId']], { beyondRangeRowNumbers, sourceDataRowCount: 1 });
+  let reads = [];
+  const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts'], {
+    ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
+    database: { listStatementChannelAccountMappingConflicts: () => [] },
+    matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
+    getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
+    buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: { 'AB12CD': { clearingAccountId: 'M001' } } }),
+    buildBalanceCheckMappedRows: ({ inputFilePath }) => reads.shift()(inputFilePath),
+    extractBalanceStatementRows: () => [{ merchantId: 'M001', sourceMerchantId: 'AB12CD', sourceMerchantIdText: 'AB12CD' }],
+    getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
+    fingerprintBalanceCheckSession: () => 'fp'
+  });
+  reads = [() => makeRows(), () => { throw new FileValidationError('TEMPLATE_COLUMN_MISSING', '模板映射引用了已删除的列'); }];
+  let thrown = null;
+  try {
+    session.buildBalanceCheckSession(['/a/AB12CD.xlsx', '/a/second.xlsx']);
+  } catch (error) {
+    thrown = error;
+  }
+  assert.equal(thrown && thrown.code, 'TEMPLATE_COLUMN_MISSING');
+  assert.deepEqual([...thrown.balanceCheckAccountValues].sort(), ['AB12CD', 'M001']);
+  assert.equal(Object.keys(thrown).includes('balanceCheckAccountValues'), false, '不改变异常的可枚举内容');
+
+  reads = [() => makeRows([5, 6])];
+  const outside = session.buildBalanceCheckSession(['/a/outside.xlsx']);
+  assert.equal(outside.error.errorCode, 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE');
+  assert.match(outside.error.message, /第 5、6 行（共 2 行）在工作表声明的数据范围以外/);
+  assert.deepEqual(outside.error.accountValues.sort(), ['AB12CD', 'M001']);
 });

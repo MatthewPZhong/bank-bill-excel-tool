@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B172（P2 · 已知问题）余额文件在多台电脑共用目录时：生成、补录、余额管理的写入不与余额校验补入互斥
+
+- **来源**：2026-11-29 `feat/balance-check`（v3.2.24 暂定）Codex 审查第 6 轮 P1，spec `changes/v3.2.24/feat/balance-check/spec.md` §8 第 20 条。余额校验补入（`commitBalanceSeedRecords`）用「写入中」副本与正式备份排他互斥、改写前按句柄核对内容；制作网银账单（`storeGeneratedBalanceSeeds` → `upsertBalanceSeedRecord`）、补录（`manual-balance-seed-preflight.js`）、余额管理修改（`balance-seed-management.js`）都经 `writeBalanceSeedRecords` 读改写、原地 `writeFileSync`，不加锁。
+- **影响**：只在余额文件目录被两台电脑同时使用（网络共享盘）时：一台补入的核对与截断之间另一台原地写入，后写的一方覆盖先写的，丢失的一方已提示成功。两台电脑同时补录或生成本来就有同样的问题（本分支之前即存在）。同一台电脑上应用单实例运行、写入同步执行，不受影响。
+- **关闭条件**：确认是否支持多台电脑共用余额目录；支持时为所有余额文件写入设计统一的排他锁（含锁残留的提示与清理、生成链写入失败时的结果口径），补跨进程并发回归测试。
+- **目标版本**：未定
+
 ### B171（P3 · 已知问题）制作网银账单：余额附加值文件与余额文件的银行段规整不一致；账号中间有空格时兜底币种取不到
 
 - **来源**：2026-11-29 `feat/balance-check`（v3.2.24 暂定）Codex 审查第 3 轮。余额文件按银行段规整空白后命名（`balance-seed-store.js` `getBalanceSeedFilePath`：「Bank - UK」「Bank-US」都写进 `Bank.json`），余额附加值文件不规整（`balance-adjustment-store.js` `sanitizeBankName`：分别是 `Bank-.json`、`Bank.json`）。制作网银账单读取上一日生成的余额时按当前渠道的附加值文件扣回（`statementSeedOriginalBalance`），记录若由另一渠道生成，扣回的附加值与写入时叠加的不同。另：`buildMappedRows` 没有币种列时，兜底币种按只去首尾空白的账号查账户映射，MerchantId 则去掉账号中间的空白再查，`001 234` 能换成 MerchantId 却取不到兜底币种。余额校验已按记录归属渠道扣回、按同一个键取兜底币种（spec §3.4 第 4 步、§8 第 14 条），制作网银账单未改。

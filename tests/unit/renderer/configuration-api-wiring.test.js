@@ -24,6 +24,41 @@ function desktopApiPath(node) {
   return parts.slice(1);
 }
 
+// 子树里第一个 window.desktopApi 链（包装方法里调用的 preload 方法）
+function firstDesktopApiPath(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === 'MemberExpression') {
+    const found = desktopApiPath(node);
+    if (found && found.length >= 2) return found;
+  }
+  for (const value of Object.values(node)) {
+    const children = Array.isArray(value) ? value : [value];
+    for (const child of children) {
+      if (child && typeof child.type === 'string') {
+        const found = firstDesktopApiPath(child);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+// v3.2.24：在 preload 同名命名空间上包一层——Object.freeze({ ...window.desktopApi.<命名空间>, 方法: (...) => window.desktopApi.<命名空间>.<同名方法>(...).then(...) })。
+//   展开的必须是同名命名空间，覆盖的每个方法都必须调用同名的 preload 方法；不是这种写法时返回 null
+function wrappedNamespaceBindings(name, value) {
+  if (value.type !== 'CallExpression' || value.callee.type !== 'MemberExpression'
+    || value.callee.object.name !== 'Object' || value.callee.property.name !== 'freeze') return null;
+  const [inner] = value.arguments;
+  if (!inner || inner.type !== 'ObjectExpression' || inner.properties[0]?.type !== 'SpreadElement') return null;
+  return [
+    { expected: [name], actual: desktopApiPath(inner.properties[0].argument) },
+    ...inner.properties.slice(1).map((override) => ({
+      expected: [name, override.type === 'Property' ? keyName(override) : '(spread)'],
+      actual: override.type === 'Property' ? firstDesktopApiPath(override.value) : null
+    }))
+  ];
+}
+
 // 返回 { 命名空间: 绑定到的 desktopApi 路径列表 }；嵌套对象（如 app: { getInfo }）逐个方法记录。
 function productionConfigurationApiBindings() {
   const ast = acorn.parse(readSource('src', 'renderer.js'), { ecmaVersion: 'latest', sourceType: 'script' });
@@ -35,6 +70,8 @@ function productionConfigurationApiBindings() {
     assert.equal(objectExpression && objectExpression.type, 'ObjectExpression', 'configurationApi 应为 Object.freeze({...})');
     return new Map(objectExpression.properties.map((property) => {
       const value = property.value;
+      const wrapped = wrappedNamespaceBindings(keyName(property), value);
+      if (wrapped) return [keyName(property), wrapped];
       const paths = value.type === 'ObjectExpression'
         ? value.properties.map((inner) => ({ expected: [keyName(property), keyName(inner)], actual: desktopApiPath(inner.value) }))
         : [{ expected: [keyName(property)], actual: desktopApiPath(value) }];

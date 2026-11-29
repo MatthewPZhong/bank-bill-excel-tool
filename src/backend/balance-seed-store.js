@@ -430,7 +430,9 @@ function busyBalanceSeedFileError(filePath, lockPath) {
 
 // 把写完的备份按排他方式发布到正式名称：硬链接在目标已存在时失败，不会覆盖另一次补入的备份。文件系统不支持硬链接时
 //   退回「确认目标不存在再改名」。返回 false 表示正式名称已被占用（另一次补入正在进行）。
-function publishBackupExclusively(pendingPath, backupPath) {
+//   硬链接发布后「写入中」副本删不掉（如被占用）时撤回本次发布的正式备份并报错，不改写余额文件：留着副本继续改写，本次虽然
+//   成功，下次读取却会因副本被拦住，并提示「余额种子文件没有被改动」（与实际不符）。撤回后副本还在，提示与实际一致。
+function publishBackupExclusively(pendingPath, backupPath, filePath) {
   try {
     fs.linkSync(pendingPath, backupPath);
   } catch (error) {
@@ -443,7 +445,13 @@ function publishBackupExclusively(pendingPath, backupPath) {
   try {
     fs.rmSync(pendingPath, { force: true });
   } catch (_error) {
-    // 正式备份已发布；写入中的副本删不掉时下次读取会提示，不影响本次
+    try {
+      fs.rmSync(backupPath, { force: true });
+    } catch (_cleanupError) {
+      // 正式备份也删不掉：两个文件都是原内容，下次读取按残留备份提示
+    }
+    throw unsafeBalanceSeedFileError(filePath, `没能删除的副本：${pendingPath}`,
+      '补入前备份的「写入中」副本删不掉（可能被其他程序占用），本次没有改动余额种子文件；请确认没有其他电脑正在补入同一银行后删除该副本，再重新点击【开始运行】');
   }
   return true;
 }
@@ -526,7 +534,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
   // 2. 发布为正式备份（排他）
   let published;
   try {
-    published = publishBackupExclusively(pendingBackupPath, backupPath);
+    published = publishBackupExclusively(pendingBackupPath, backupPath, filePath);
   } catch (error) {
     try {
       fs.rmSync(pendingBackupPath, { force: true });

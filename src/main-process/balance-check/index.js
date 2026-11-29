@@ -204,15 +204,21 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     if (issueTypes.has('long-number-unverified')) {
       reasons.push('账号等长数字超出可精确读取的位数，无法确认原值（请把该列设为文本格式后重新导入）');
     }
+    // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）
+    let keyConfirmed = !['MerchantId', 'Currency', 'BillDate'].some((field) => unreadableByField.has(field));
     if (!unreadableByField.has('Currency')) {
       if (!currency) {
         reasons.push('缺币种');
       } else if (issueTypes.has('currency-unmapped')) {
+        keyConfirmed = false;
         reasons.push(`币种「${quoteOriginal(currency)}」未在币种映射表中匹配到唯一币种`);
       } else if (currencyLookup) {
         const code = currencyLookup.get(currency.toUpperCase());
         if (code) currency = code;
-        else reasons.push(`币种「${quoteOriginal(currency)}」不是币种映射表里的币种代码`);
+        else {
+          keyConfirmed = false;
+          reasons.push(`币种「${quoteOriginal(currency)}」不是币种映射表里的币种代码`);
+        }
       }
     }
     if (!parsedDate && !unreadableByField.has('BillDate')) {
@@ -238,6 +244,8 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
       balanceText,
       invalidReason: reasons.join('、')
     });
+    // 不可枚举：只供合并时判断是否挡住同键的行，不进结果
+    Object.defineProperty(result[result.length - 1], 'keyConfirmed', { value: keyConfirmed && Boolean(parsedDate), enumerable: false });
   });
 
   return result;
@@ -320,7 +328,9 @@ function consolidateBalanceStatementRows(rows) {
   // 保持首次出现的顺序：无效行原位保留，同键的行归到首行的位置。
   const ordered = [];
   const groups = new Map();
-  // 无法校验的行里账号、币种、日期齐全的：同键的其他行也不能补入（这一行的余额没读出来，不知道与它们是否相同）
+  // 无法校验的行里账号、币种、日期齐全且都已确认的：同键的其他行也不能补入（这一行的余额没读出来，不知道与它们是否相同）。
+  //   币种、账号或日期本身无法确认的行（Excel 错误值、不是币种代码等，显示的可能是兜底币种）不挡：与缺币种的行一样，
+  //   它不知道属于哪一个键（extractBalanceStatementRows 的 keyConfirmed；直接传入、没有该标记的行按已确认处理）
   const invalidRowsByKey = new Map();
   const keyOf = (row) => JSON.stringify([balanceSeedFileKeyOf(row.ownerName), row.merchantId, row.currency, row.billDate]);
 
@@ -334,7 +344,7 @@ function consolidateBalanceStatementRows(rows) {
           invalidReason
         }
       });
-      if (row.merchantId && row.currency && row.billDate) {
+      if (row.merchantId && row.currency && row.billDate && row.keyConfirmed !== false) {
         if (!invalidRowsByKey.has(keyOf(row))) invalidRowsByKey.set(keyOf(row), []);
         invalidRowsByKey.get(keyOf(row)).push(row);
       }

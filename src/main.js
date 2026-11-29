@@ -10272,7 +10272,8 @@ function pickBalanceTemplateMappings(mappings) {
 }
 
 // 余额账单模板的四个字段都必须有取值：Balance 须取账单中的余额列；MerchantId 须取账单中的账号列或按币种取大账号
-//   （「自己输入」要在导入时选择本次使用的大账号，余额校验没有这一步）；Currency 须映射列或固定值。
+//   （「自己输入」要在导入时选择本次使用的大账号，余额校验没有这一步）；Currency 映射币种列或不映射，不支持固定币种（spec §3.1：
+//   固定值会盖过账户映射的无币种兜底币种，按另一个币种比对、补入）。
 function validateBalanceTemplateMappings(mappings) {
   const mappedByField = new Map((Array.isArray(mappings) ? mappings : [])
     .map((mapping) => [normalizeCell(mapping && mapping.templateField), normalizeCell(mapping && mapping.mappedField)]));
@@ -10296,6 +10297,12 @@ function validateBalanceTemplateMappings(mappings) {
   }
   // Currency 可以不映射：余额账单没有币种列时，币种取「账户映射」里该账户号设置的无币种兜底币种（与制作网银账单同一规则）；
   //   取不到币种的行在余额校验里记为无法校验。
+  if (mapped('Currency').startsWith(FIXED_FIELD_VALUE_PREFIX)) {
+    throw new FileValidationError(
+      'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED',
+      '余额账单模板的 Currency 不支持固定币种，请映射到账单中的币种列，或不映射（取账户映射的无币种兜底币种）'
+    );
+  }
 }
 
 // v3.2.15（§5.3）：v5 模板包——按名称取得或新建渠道，写入渠道映射与冲突，再按条目 channelName 归属。
@@ -16321,54 +16328,79 @@ function buildBalanceCheckSession(inputFilePaths) {
   const failureAccountValues = (extraRows = []) => Array.from(new Set([
     ...knownAccounts, ...balanceCheckSessionAccounts({ rows: [...rows, ...extraRows] })
   ])).filter(Boolean);
-  for (const { filePath, template } of matched.matches) {
-    const templateConfig = configByTemplateId.get(template.id);
-    const config = buildStatementGenerationConfig({
-      template: templateConfig.template,
-      mappings: templateConfig.exportMappings,
-      orderedTargetFields: templateConfig.exportTargetFields,
-      allowManagedMerchantWithoutSelection: true,
-      currencyMappingCache
-    });
-    noteMappingAccounts(config);
-    const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
-    // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
-    const summaryBreak = mappedRows.summaryBreak;
-    if (summaryBreak && Array.isArray(summaryBreak.trailingRowNumbers) && summaryBreak.trailingRowNumbers.length > 0) {
-      const trailing = summaryBreak.trailingRowNumbers;
-      return {
-        error: {
-          step: BALANCE_CHECK_IMPORT_STEP,
-          message: `文件「${path.basename(filePath)}」第 ${summaryBreak.rowNumber} 行是汇总行，读取到此为止，其后还有 ${trailing.length} 行有内容`
-            + `（第 ${trailing.slice(0, 10).join('、')}${trailing.length > 10 ? ' 等' : ''} 行），余额校验无法确认这些行是不是余额。`
-            + '请删除汇总行及其后的内容，或把后面的余额另存为单独的文件后重新导入。已取消本次导入。',
-          errorCode: 'BALANCE_CHECK_ROWS_AFTER_SUMMARY',
-          context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length },
-          // 文件名、渠道名里可能有本批（含这份文件）读到的账号：写日志与报错文件时遮盖，界面照常显示原文
-          accountValues: failureAccountValues(extractBalanceStatementRows({
-            mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
-          }))
-        }
-      };
+  // 读取中途抛出的异常（后一份文件的映射引用了已删除的列、读不了等）同样带上已读到的账号，供报错脱敏（不改异常本身与界面原文）
+  try {
+    for (const { filePath, template } of matched.matches) {
+      const templateConfig = configByTemplateId.get(template.id);
+      const config = buildStatementGenerationConfig({
+        template: templateConfig.template,
+        mappings: templateConfig.exportMappings,
+        orderedTargetFields: templateConfig.exportTargetFields,
+        allowManagedMerchantWithoutSelection: true,
+        currencyMappingCache
+      });
+      noteMappingAccounts(config);
+      const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
+      // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
+      const summaryBreak = mappedRows.summaryBreak;
+      if (summaryBreak && Array.isArray(summaryBreak.trailingRowNumbers) && summaryBreak.trailingRowNumbers.length > 0) {
+        const trailing = summaryBreak.trailingRowNumbers;
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」第 ${summaryBreak.rowNumber} 行是汇总行，读取到此为止，其后还有 ${trailing.length} 行有内容`
+              + `（第 ${trailing.slice(0, 10).join('、')}${trailing.length > 10 ? ' 等' : ''} 行），余额校验无法确认这些行是不是余额。`
+              + '请删除汇总行及其后的内容，或把后面的余额另存为单独的文件后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_ROWS_AFTER_SUMMARY',
+            context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length },
+            // 文件名、渠道名里可能有本批（含这份文件）读到的账号：写日志与报错文件时遮盖，界面照常显示原文
+            accountValues: failureAccountValues(extractBalanceStatementRows({
+              mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
+            }))
+          }
+        };
+      }
+      // 导出程序追加数据后没有更新工作表的声明范围：范围之后的行整行读不到（可能是余额，也可能是汇总行之后的内容），整份拒绝
+      const beyondRange = Array.isArray(mappedRows.beyondRangeRowNumbers) ? mappedRows.beyondRangeRowNumbers : [];
+      if (beyondRange.length > 0) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」第 ${beyondRange.slice(0, 10).join('、')}${beyondRange.length > 10 ? ' 等' : ''} 行`
+              + `（共 ${beyondRange.length} 行）在工作表声明的数据范围以外，读取不到，余额校验无法确认这些行。`
+              + '请用 Excel 打开该文件、另存后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE',
+            context: { fileName: path.basename(filePath), outsideRowCount: beyondRange.length },
+            accountValues: failureAccountValues(extractBalanceStatementRows({
+              mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
+            }))
+          }
+        };
+      }
+      const fileRows = extractBalanceStatementRows({
+        mappedRows,
+        ownerName: config.outputName,
+        fileName: path.basename(filePath),
+        // 币种须是币种映射表里的代码（只由字母组成的写法在行映射里不查表，见 balance-check extractBalanceStatementRows）
+        currencyCodes: readCurrencyCodes()
+      });
+      fileRows.forEach((row) => rows.push(row));
+      // 原表表头以下的非空行里没有读作余额行的行数（四个字段都为空的说明行、重复表头、表尾的汇总行），导入提示里写明，不静默丢弃。
+      const sourceRowCount = Number(mappedRows.sourceDataRowCount);
+      files.push({
+        filePath,
+        fileName: path.basename(filePath),
+        templateName: templateConfig.template.name,
+        ownerName: config.outputName,
+        rowCount: fileRows.length,
+        ignoredRowCount: Number.isFinite(sourceRowCount) ? Math.max(0, sourceRowCount - fileRows.length) : 0
+      });
     }
-    const fileRows = extractBalanceStatementRows({
-      mappedRows,
-      ownerName: config.outputName,
-      fileName: path.basename(filePath),
-      // 币种须是币种映射表里的代码（只由字母组成的写法在行映射里不查表，见 balance-check extractBalanceStatementRows）
-      currencyCodes: readCurrencyCodes()
-    });
-    fileRows.forEach((row) => rows.push(row));
-    // 原表表头以下的非空行里没有读作余额行的行数（四个字段都为空的说明行、重复表头、表尾的汇总行），导入提示里写明，不静默丢弃。
-    const sourceRowCount = Number(mappedRows.sourceDataRowCount);
-    files.push({
-      filePath,
-      fileName: path.basename(filePath),
-      templateName: templateConfig.template.name,
-      ownerName: config.outputName,
-      rowCount: fileRows.length,
-      ignoredRowCount: Number.isFinite(sourceRowCount) ? Math.max(0, sourceRowCount - fileRows.length) : 0
-    });
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      Object.defineProperty(error, 'balanceCheckAccountValues', { value: failureAccountValues(), enumerable: false, configurable: true });
+    }
+    throw error;
   }
 
   if (!rows.length) {
@@ -16493,7 +16525,7 @@ function registerBalanceCheckHandlers() {
     } catch (error) {
       return createBalanceCheckErrorResult(BALANCE_CHECK_IMPORT_STEP, error, {
         fileNames: inputFilePaths.map((filePath) => path.basename(filePath))
-      });
+      }, error && Array.isArray(error.balanceCheckAccountValues) ? error.balanceCheckAccountValues : []);
     }
   });
 

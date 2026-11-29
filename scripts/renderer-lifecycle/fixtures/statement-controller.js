@@ -245,6 +245,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     assert.deepEqual(await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`), before);
     assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).textContent.trim()+(document.getElementById(id).disabled?'·禁用':''))`), ['导出明细', '导出余额·禁用']);
+    // Codex 审查第 6 轮：余额校验期间删除了模板或渠道（主进程清除了待补录任务）：切回时不恢复待补录入口；只打开过弹窗时照常恢复
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteModalOpened();statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`), before);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
+    const cleared = await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`);
+    assert.equal(cleared.prompt, false);
+    assert.match(cleared.message, /待补录余额已失效/);
+    // 制作网银账单模式下的通知不影响下一次进出余额校验
+    await js(`statementFixture.controller.noteManualBalancePromptCleared();`);
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
   await test('余额校验期间出过错再切回：原报错文件可能已被替换，不恢复它的导出入口；没出错时照常恢复', async () => {

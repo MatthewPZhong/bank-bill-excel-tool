@@ -26,6 +26,8 @@
     // 余额校验期间打开过弹窗、【导入模板】或离开过本页面：这些操作（保存模板、改渠道等）会让主进程清掉报错文件，
     //   进入前那份可能已不存在，切回时同样不恢复它的导出入口
     let createModeErrorReportUncertain=false;
+    // v3.2.24（Codex 审查第 6 轮）：余额校验期间删除了模板或渠道（主进程随之清除待补录余额任务），切回时不恢复原待补录入口
+    let createModeManualBalancePromptCleared=false;
     const markCreateModeReportUncertain=()=>{if(state.mode===STATEMENT_MODES.balanceCheck)createModeErrorReportUncertain=true;};
     let feedback={message:initialInfo.ownAccountsMigrationError || (state.hasEnum ? '欢迎使用小助手' : '内置网银账单枚举表缺失，请检查安装包'),tone:initialInfo.ownAccountsMigrationError || !state.hasEnum ? 'error' : 'info',options:{}};
     const removers=[];
@@ -590,13 +592,17 @@ async function handleOpenAccountMappings() {
       if(state.mode===nextMode)return;
       // 进入余额校验前记下制作网银账单的状态框反馈（含待补录余额入口），从余额校验切回时恢复，不留余额校验的提示
       const previousMode=state.mode;
-      if(previousMode===STATEMENT_MODES.createStatement){createModeFeedback=nextMode===STATEMENT_MODES.balanceCheck?feedback:null;createModeErrorReportReplaced=false;createModeErrorReportUncertain=false;}
+      if(previousMode===STATEMENT_MODES.createStatement){createModeFeedback=nextMode===STATEMENT_MODES.balanceCheck?feedback:null;createModeErrorReportReplaced=false;createModeErrorReportUncertain=false;createModeManualBalancePromptCleared=false;}
       state.mode=nextMode;state.monthlyBalanceReady=false;state.monthlyBalancePreview=null;
       if(nextMode===STATEMENT_MODES.createStatement)state.selectedTemplateId=FILENAME_MAPPING_TEMPLATE_ID;
       updateTemplateSelect();
       if(nextMode===STATEMENT_MODES.exportMonthlyBalance)setStatus('点击"导出余额"选择模板和年月','info',{errorReportReady:false});
       if(nextMode===STATEMENT_MODES.createStatement&&previousMode===STATEMENT_MODES.balanceCheck&&createModeFeedback){
-        const restored=createModeFeedback;createModeFeedback=null;
+        const snapshot=createModeFeedback;createModeFeedback=null;
+        const promptCleared=createModeManualBalancePromptCleared&&Boolean(snapshot.options&&snapshot.options.manualBalancePromptReady);
+        const restored=promptCleared
+          ?{...snapshot,message:snapshot.message+'（余额校验期间删除了模板或渠道，待补录余额已失效，如需补录请重新生成余额）',options:{...snapshot.options,manualBalancePromptReady:false,manualBalancePrompt:null}}
+          :snapshot;
         const hadReport=Boolean(restored.options&&restored.options.errorReportReady);
         if(hadReport&&createModeErrorReportReplaced)setStatus(restored.message+'（这份报错文件已被余额校验期间的报错替换，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
         else if(hadReport&&createModeErrorReportUncertain)setStatus(restored.message+'（余额校验期间的操作可能已清除这份报错文件，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
@@ -628,6 +634,7 @@ async function handleOpenAccountMappings() {
       invalidate(){++generation;},
       // 共享弹窗入口打开根弹窗前调用（modal-bridge 的 onOpenRoot）：余额校验期间打开过的弹窗不经过本控制器时同样记下
       noteModalOpened(){if(!disposed)markCreateModeReportUncertain();},
+      noteManualBalancePromptCleared(){if(!disposed&&state.mode===STATEMENT_MODES.balanceCheck)createModeManualBalancePromptCleared=true;},
       dispose(){if(disposed)return;disposed=true;active=false;++generation;++actionSequence;removers.splice(0).forEach(remove=>remove());},
       createFeedbackScope(){const version=generation;return Object.freeze({
         setStatus:(...args)=>{if(live(version))setStatus(...args);},applyStatementResult:result=>{if(live(version))return applyStatementResult(result);},
