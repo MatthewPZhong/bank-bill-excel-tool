@@ -353,6 +353,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[bm.top().querySelector('[data-action="add-row"]').disabled, bm.top().querySelector('[data-action="done"]').disabled, bm.top().querySelectorAll('tbody tr').length]`), [true, true, 0]);
     await js(`bm.top().querySelector('[data-action="done"]').click(); void 0;`); await tick();
     assert.equal(await js('bm.count("addonSave")'), 0);
+    await js(`bm.host.getHandle(bm.top()).close(); void 0;`); await tick();
+
+    // 列表还没读到：【新增】【完成】不可用，点【完成】不会提交空列表清空该渠道的附加值（release/v3.2.24 审查第 1 轮 P1）；
+    //   读取被拒绝时保持不可用并提示
+    await js(`bm.addonRead = bm.defer(); bm.next.addonList = bm.addonRead; bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.top().querySelector(".balance-addon-card")');
+    await tick();
+    assert.deepEqual(await js(`[bm.top().querySelector('[data-action="add-row"]').disabled, bm.top().querySelector('[data-action="done"]').disabled, bm.top().querySelectorAll('tbody tr').length]`), [true, true, 0]);
+    await js(`bm.top().querySelector('[data-action="done"]').click(); void 0;`); await tick();
+    assert.equal(await js('bm.count("addonSave")'), 0);
+    await js(`bm.addonRead.resolve({ adjustments: [{ merchantId: 'M001', currency: 'USD', effectiveDate: '2026-09-01', adjustmentValue: '10', remark: '' }] }); void 0;`);
+    await waitFor(`!bm.top().querySelector('[data-action="done"]').disabled`);
+    assert.equal(await js(`bm.top().querySelectorAll('tbody tr').length`), 1);
+    await js(`bm.host.getHandle(bm.top()).close(); void 0;`); await tick();
+    await js(`bm.next.addonList = { promise: Promise.reject(new Error('IPC 断开')) }; bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.top().querySelector(".balance-addon-card")');
+    await waitFor(`/IPC 断开|读取余额附加值失败/.test(bm.top().textContent)`);
+    assert.deepEqual(await js(`[bm.top().querySelector('[data-action="add-row"]').disabled, bm.top().querySelector('[data-action="done"]').disabled, bm.top().querySelectorAll('tbody tr').length]`), [true, true, 0]);
     assert.deepEqual(await js('bm.errors'), []);
   });
 

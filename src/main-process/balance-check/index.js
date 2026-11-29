@@ -4,6 +4,7 @@
 // 余额账单逐行与「设置 → 余额管理」的记录（balance-seeds 文件）按 账号 + 币种 + 日期 比对；余额管理没有的记录补入，
 // 生成方式为「余额账单」；已有记录一律不改。本模块不读原始账单、不弹窗：行由 main.js 按余额账单模板映射后传入。
 
+const { createHash } = require('node:crypto');
 const path = require('node:path');
 const {
   BALANCE_SEED_GENERATION_METHODS,
@@ -41,6 +42,8 @@ const BALANCE_CHECK_RESULT_HEADERS = Object.freeze([
 
 // 结果表「行号」一格与说明里引用的行号最多写这么长（Excel 单元格上限 32767 字符）；超出时截断并注明总行数。
 const ROW_NUMBER_TEXT_LIMIT = 1000;
+// Excel 单元格文本上限（字符数按 UTF-16 码元计，与写出端 SheetJS 的检查一致）
+const EXCEL_CELL_TEXT_LIMIT = 32767;
 
 function pad(value) {
   return String(value).padStart(2, '0');
@@ -225,6 +228,10 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     // 账号含 Excel 工作表写不进的字符（U+FFFF、未配对的代理项）：补入后这个账号出现在任何余额工作簿里都导不出来（Codex 审查第 9 轮）
     if (merchantId && !isWorksheetWritableText(merchantId)) {
       reasons.push('账号含 Excel 工作表写不进的字符（如 U+FFFF），补入后含该账号的余额账单无法导出，请改正账号后重新导入');
+    }
+    // 账号超过 Excel 单元格上限（32767 个字符，如 CSV 里误映射的长描述列）：补入后余额工作表写不出来（release/v3.2.24 Codex 审查第 1 轮 P2）
+    if (merchantId && merchantId.length > EXCEL_CELL_TEXT_LIMIT) {
+      reasons.push(`账号超过 Excel 单元格上限（${EXCEL_CELL_TEXT_LIMIT} 个字符），补入后含该账号的余额账单无法导出，请检查账号列的映射后重新导入`);
     }
     // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）。
     //   无法核对原值的长数字映射到这三个字段之一时（舍入后的账号），键同样无法确认（Codex 审查第 7 轮）
@@ -788,6 +795,24 @@ function buildBalanceCheckSheetRows(results) {
   return rows;
 }
 
+// 读取在第一列含汇总标签（总收入笔数等，按包含判断）的行处停止。余额校验只认单独的汇总标签：标签后最多跟冒号与一个数字
+//   （「总收入笔数：3」「总支出金额 1,200.50」）；「本月总收入金额调整」这类备注里带标签的行可能是一条完整的余额，
+//   不按汇总行略过（release/v3.2.24 Codex 审查第 1 轮 P1：表尾的这类行被静默跳过、漏校验漏补）
+const STANDALONE_SUMMARY_LABEL_PATTERN = /^(?:总收入笔数|总收入金额|总支出笔数|总支出金额)\s*[:：]?\s*(?:[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)?$/;
+function isStandaloneSummaryLabel(text) {
+  return STANDALONE_SUMMARY_LABEL_PATTERN.test(normalizeCell(text));
+}
+
+// 导入内容的指纹：【开始运行】前按当前的模板、账户映射和文件重新读取一遍，与导入时不同即要求重新导入。
+//   行上不可枚举的 keyConfirmed（无法校验的行能否确定所属的键，决定它能否拦下同键其他行的补入）显式计入：只改了这一点的
+//   文件（如长数值账号改成同形的文本）指纹也不同（release/v3.2.24 Codex 审查第 1 轮 P1）
+function fingerprintBalanceCheckSession({ files, rows }) {
+  return createHash('sha256').update(JSON.stringify({
+    files: files.map((file) => [file.filePath, file.templateName, file.ownerName, file.rowCount, file.ignoredRowCount]),
+    rows: rows.map((row) => [row, row.keyConfirmed !== false])
+  })).digest('hex');
+}
+
 module.exports = {
   BALANCE_CHECK_RESULT_HEADERS,
   BALANCE_CHECK_SHEET_NAME,
@@ -799,7 +824,9 @@ module.exports = {
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,
+  fingerprintBalanceCheckSession,
   formatBalanceCheckSummary,
+  isStandaloneSummaryLabel,
   parseStatementBalance,
   runBalanceCheck,
   summarizeBalanceCheckResults

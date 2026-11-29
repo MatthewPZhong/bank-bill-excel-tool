@@ -19,7 +19,8 @@ const XLSX = require('xlsx');
 
 const { AppDatabase } = require('../../src/backend/database');
 const linkedRepo = require('../../src/backend/database/linked-table-repository');
-const { readRowsWithMetadata } = require('../../src/backend/file-service/readers');
+const readers = require('../../src/backend/file-service/readers');
+const { readRowsWithMetadata } = readers;
 const { normalizeCell } = require('../../src/backend/file-service/common');
 const { ALL_TABLE_SIGNATURES, LINKED_IMPORT_SIGNATURES } = require('../../src/constants/table-signatures');
 const ExcelJS = require('exceljs');
@@ -295,6 +296,40 @@ async function run() {
       const plain = await writeExcelJsWorkbook(path.join(files, '渠道对账单-普通列名.xlsx'), [BANK_STATEMENT.expectedHeaders, values], '渠道对账单');
       const plainDetected = await detectTableType(plain, ALL_TABLE_SIGNATURES);
       assert.deepEqual([plainDetected.status, plainDetected.tableKey], ['matched', 'bank-statement']);
+    }],
+    // release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：① 分段账单首段表头为字面「CustomerR_x0065_f」、后段为正常表头时，
+    //   银行对账单读取按首个命中行（还原后的首段）取列，后段的正常表头不能证明首段可信；② 唯一工作表是 sheet2.xml（ExcelJS
+    //   建两张表后删掉第一张）时按实际路径流式核对表头，不再回退 SheetJS 后放行
+    ['分段账单首段表头含转义、唯一工作表为 sheet2.xml：都按无法确认表头返回；正常表头照常识别', async () => {
+      const values = BANK_STATEMENT.expectedHeaders.map((_header, index) => `S${index}`);
+      const escapedHeaders = BANK_STATEMENT.expectedHeaders.map((header) => (header === 'CustomerRef' ? 'CustomerR_x0065_f' : header));
+      const segmented = await writeExcelJsWorkbook(path.join(files, '渠道对账单-分段首段转义.xlsx'),
+        [escapedHeaders, values, BANK_STATEMENT.expectedHeaders, values], '渠道对账单');
+      const segmentedDetected = await detectTableType(segmented, ALL_TABLE_SIGNATURES);
+      assert.deepEqual([segmentedDetected.status, segmentedDetected.tableKey, segmentedDetected.reason],
+        ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+      const twoPlainSegments = await writeExcelJsWorkbook(path.join(files, '渠道对账单-分段正常.xlsx'),
+        [BANK_STATEMENT.expectedHeaders, values, BANK_STATEMENT.expectedHeaders, values], '渠道对账单');
+      assert.deepEqual((await detectTableType(twoPlainSegments, ALL_TABLE_SIGNATURES)).status, 'matched');
+
+      const writeSecondSheetOnly = async (name, headers) => {
+        const book = new ExcelJS.Workbook();
+        book.addWorksheet('封面').addRow(['说明']);
+        const sheet = book.addWorksheet('渠道对账单');
+        [headers, values].forEach((row) => sheet.addRow(row));
+        book.removeWorksheet(book.getWorksheet('封面').id);
+        const filePath = path.join(files, name);
+        await book.xlsx.writeFile(filePath);
+        return filePath;
+      };
+      const onlySheet2 = await writeSecondSheetOnly('渠道对账单-sheet2-转义.xlsx', escapedHeaders);
+      const meta = await readers.readXlsxSheetMetaLite(onlySheet2);
+      assert.deepEqual(meta.worksheetEntryNames, ['xl/worksheets/sheet2.xml'], '前提：唯一工作表不叫 sheet1.xml');
+      const sheet2Detected = await detectTableType(onlySheet2, ALL_TABLE_SIGNATURES);
+      assert.deepEqual([sheet2Detected.status, sheet2Detected.tableKey, sheet2Detected.reason],
+        ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+      const plainSheet2 = await detectTableType(await writeSecondSheetOnly('渠道对账单-sheet2-正常.xlsx', BANK_STATEMENT.expectedHeaders), ALL_TABLE_SIGNATURES);
+      assert.deepEqual([plainSheet2.status, plainSheet2.tableKey], ['matched', 'bank-statement']);
     }],
     ['重建服务（模拟重启）后启用状态保持；恢复默认后回到内置识别', async () => {
       templates = createTemplates();

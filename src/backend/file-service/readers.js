@@ -2435,6 +2435,16 @@ function markNumberDisplayTextCells(sheet, specials) {
 // 文本型工作簿（扩展名为 .xls / .xlsx 的非 OLE2 / ZIP 文件）的实际格式。只核对能正向识别、能证明原文的两种：
 //   HTML 表格、分隔符文本（首行含制表符、逗号、分号或竖线，或以 sep= 声明分隔符）；其他（Excel 2003 XML、SYLK、DIF、
 //   SocialCalc、RTF、固定宽度文本、含 NUL 字节的二进制格式、UTF-16 等）整张表不参与查重。按 latin1 看字节，不丢失任何字节。
+// 网页表格的字符引用写法（&#20013;、&#x4e2d;、&nbsp; 等）：读取库读出来仍是这种写法时，原值无法确认
+const HTML_CHARACTER_REFERENCE_PATTERN = /&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/i;
+
+// 网页表格是否声明 UTF-8 编码（<meta charset="utf-8"> 或 http-equiv 的 content="…; charset=utf-8"；按开头一段判断）
+function htmlDeclaresUtf8(latinText) {
+  const head = latinText.slice(0, 8192);
+  const declared = /<meta\b[^>]*?charset\s*=\s*["']?\s*([\w.:-]+)/i.exec(head);
+  return Boolean(declared) && /^utf-?8$/i.test(declared[1]);
+}
+
 function classifyTextWorkbook(latinText) {
   if (/^(?:\xFF\xFE|\xFE\xFF)/.test(latinText)) return 'unsupported';
   const body = latinText.replace(/^\xEF\xBB\xBF/, '');
@@ -2586,6 +2596,10 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
   if (kind === 'delimited') {
     for (let r = range.s.r; r <= range.e.r; r += 1) specials.markRowSource(r, utf8Bom ? 'decode:utf-8-bom' : 'decode:bytes');
   }
+  // 网页表格（v3.2.24 余额校验，release 审查第 1 轮 P1）：读取库不按网页声明的编码解码（声明 GBK 的「茅」读成「é」），也不还原
+  //   十六进制等字符引用（<td>A&#x4e2d;B</td> 读成字面 A&#x4e2d;B），两次读取结果相同、核对不出来。没有 UTF-8 BOM、也没有
+  //   声明 UTF-8 编码的网页里含中文等非英文字符的格，以及读出来仍含字符引用写法的格，记为无法确认
+  const htmlUtf8 = kind === 'html' && (utf8Bom || htmlDeclaresUtf8(latinText));
   const isBlank = (cell) => !cell || cell.t === 'z' || cell.v === undefined || cell.v === null || String(cell.v) === '';
   const hasReplacement = (cell) => Boolean(cell) && typeof cell.v === 'string'
     && (cell.v.includes('\uFFFD') || (!utf8Bom && cell.v.includes('\u00EF\u00BF\u00BD')));
@@ -2606,6 +2620,16 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
         && [typed, raw].some((item) => item && typeof item.v === 'string' && /[^\x00-\x7F]/.test(item.v))) {
         specials.markCell(r, c, { unknownValue: '文件没有 UTF-8 BOM，含中文等非英文字符的单元格编码无法确认' });
         continue;
+      }
+      if (strictEncoding && kind === 'html') {
+        if ([typed, raw].some((item) => item && typeof item.v === 'string' && HTML_CHARACTER_REFERENCE_PATTERN.test(item.v))) {
+          specials.markCell(r, c, { unknownValue: '网页表格中的字符引用（&#…; 等）无法确认原值' });
+          continue;
+        }
+        if (!htmlUtf8 && [typed, raw].some((item) => item && typeof item.v === 'string' && /[^\x00-\x7F]/.test(item.v))) {
+          specials.markCell(r, c, { unknownValue: '网页表格没有声明 UTF-8 编码，含中文等非英文字符的单元格编码无法确认' });
+          continue;
+        }
       }
       // Excel 会按公式计算的文本（如 ="TX-"&ROW()、+ROW()），读取库当作文本：值无法证明，该行不参与查重
       if (raw && typeof raw.v === 'string' && looksLikeSpreadsheetFormula(raw.v)) {
@@ -3299,8 +3323,12 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
     if (!onTextCell || !['s', 'str', 'inlineStr'].includes(cell.t)) return true;
     // 共享字符串类型公式的空缓存（<v/>）没有下标，按没有缓存值的公式另行标记，不比对
     if (cell.t === 's') return cell.v === null || cell.v.trim() === '' || onTextCell(cell.r, cell.c, { sharedStringIndex: Number(cell.v.trim()) }) !== false;
-    const expected = cell.t === 'str' ? (cell.v === null ? '' : decodeOoxmlText(Buffer.from(cell.v, 'latin1').toString('utf8'))) : cell.inline;
-    return expected !== null && onTextCell(cell.r, cell.c, { text: expected }) !== false;
+    const expected = cell.t === 'str' ? (cell.v === null ? '' : decodeOoxmlText(Buffer.from(cell.v, 'latin1').toString('utf8')))
+      : (cell.inlineUndecodable ? null : cell.inline);
+    // 按 Excel 口径解码不了的文本（如大写 X 的 _X0041_）交给 onTextCell 逐格处理（undecodable），不中止整张表的扫描：
+    //   中止时已收集的逐格核对结果全部丢掉，同表其他读错的格不再标出（v3.2.24 release 审查第 1 轮 P1）
+    if (expected === null) return onTextCell(cell.r, cell.c, { undecodable: true }) !== false;
+    return onTextCell(cell.r, cell.c, { text: expected }) !== false;
   };
   SHEET_DATA_TOKEN_PATTERN.lastIndex = 0;
   let match;
@@ -3321,8 +3349,10 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
       if (closing[1] === 't' && cell.tRaw !== null) {
         // 内联文本按 <t> 逐个解码后拼接（_xHHHH_ 转义不跨 <t>）
         const decoded = decodeOoxmlText(Buffer.from(cell.tRaw, 'latin1').toString('utf8'));
-        if (decoded === null) return false;
-        cell.inline += decoded;
+        // 不逐格核对文本时按写法无法核对处理（原口径）；逐格核对时记为该格解码不了（见 finishCell）
+        if (decoded === null && !onTextCell) return false;
+        if (decoded === null) cell.inlineUndecodable = true;
+        else cell.inline += decoded;
         cell.tRaw = null;
       }
       if (closing[1] === 'c') {
@@ -4467,7 +4497,8 @@ function collectMatchedRows({
           return (isRowMeaningful(cells) || hasMarkedCellInRange(laterRow)) && !isSummaryLabelCell(cells[0]);
         })
         .map((laterRow) => laterRow.rowNumber);
-      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers };
+      // labelText：该行第一列的原文（余额校验核对是不是单独的汇总标签，见 balance-check isStandaloneSummaryLabel）
+      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers, labelText: normalizeCell(normalizedCells[0]) };
       break;
     }
 
@@ -4901,7 +4932,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
 // 含未配对的代理项：XLSX、CSV 读出的表头与保存的模板表头都不可能含有，不会与任何可配置的列名相等（Codex 第九轮 P3）
 const UNVERIFIABLE_CELL_TEXT = '\uD800（无法确认原值的文本）';
 
-async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false } = {}) {
+// sheetEntryName：要读取的 worksheet 包内路径（缺省 sheet1.xml，见 readXlsxStreamed）
+async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false, sheetEntryName } = {}) {
   ensureSupportedFile(filePath);
 
   if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
@@ -4926,7 +4958,7 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
         rows.push(trimmed);
       }
     },
-    { colCount: maxColCount, maxRows, decodeTextEscapes }
+    { colCount: maxColCount, maxRows, decodeTextEscapes, ...(sheetEntryName ? { sheetEntryName } : {}) }
   );
 
   return decodeTextEscapes ? { rows, truncated: !!truncated, unmarkedRows } : { rows, truncated: !!truncated };
@@ -4936,7 +4968,8 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
 //   ⚠️ 仅 .xlsx：用于 detector 在「不全量解压」前提下判定单/多 sheet（SheetJS listSheetNames 的
 //      bookSheets:true 对 65 万行大文件仍会全量解压 → 撞 ~4GB RSS；本函数 JSZip 只读 workbook.xml 小 entry，
 //      峰值与 readMeaningfulRowsHead 同量级，不 OOM）。
-//   返回 { sheetNames, worksheetEntryCount }：sheetNames 顺序与 SheetJS SheetNames 一致（同读 workbook.xml）。
+//   返回 { sheetNames, worksheetEntryCount, worksheetEntryNames }：sheetNames 顺序与 SheetJS SheetNames 一致（同读 workbook.xml）；
+//   worksheetEntryNames 为包内 worksheet 路径（物理单工作表时类型识别按它流式读取）。
 //   解析失败（非 zip / 缺 workbook.xml / 损坏）抛错，由调用方回退 SheetJS listSheetNames。
 async function readXlsxSheetMetaLite(filePath) {
   const buffer = await fs.promises.readFile(filePath);
@@ -4953,9 +4986,29 @@ async function readXlsxSheetMetaLite(filePath) {
   while ((m = re.exec(wbXml))) {
     sheetNames.push(xmlUnescapeName(m[1]));
   }
-  const worksheetEntryCount = Object.keys(zip.files)
-    .filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n)).length;
-  return { sheetNames, worksheetEntryCount };
+  const worksheetEntryNames = Object.keys(zip.files)
+    .filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n));
+  return { sheetNames, worksheetEntryCount: worksheetEntryNames.length, worksheetEntryNames };
+}
+
+// release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：类型识别的流式读取失败（唯一工作表不叫 sheet1.xml 等）、回退 SheetJS 全量读时，
+//   读出的表头已还原 Excel 文本转义（_xHHHH_），无法再区分字面写法与转义。这里只看工作表与共享字符串的原文里有没有转义写法，
+//   有则由调用方把按流式导入口径识别的表头当作无法确认。读不出原文同样按有转义处理（保守）
+const XLSX_TEXT_ESCAPE_PATTERN = /_x[0-9a-f]{4}_/i;
+
+async function xlsxContainsTextEscapes(filePath) {
+  try {
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(filePath));
+    const entries = Object.keys(zip.files).filter((name) => (
+      /^xl\/worksheets\/[^/]+\.xml$/i.test(name) || /^xl\/sharedStrings\.xml$/i.test(name)
+    ));
+    for (const name of entries) {
+      if (XLSX_TEXT_ESCAPE_PATTERN.test(await zip.file(name).async('string'))) return true;
+    }
+    return false;
+  } catch (_error) {
+    return true;
+  }
 }
 
 // workbook.xml 内 sheet name 的最小 XML 实体反转义（名字里可能含 & < > 等被转义字符）。
@@ -5130,6 +5183,7 @@ module.exports = {
   readRows,
   readRowsWithMetadata,
   readXlsxSheetMetaLite,
+  xlsxContainsTextEscapes,
   // 按需解压 ZIP 条目（导出供单测）
   openZipEntriesLazily,
   // v3.2.22：补录余额「导入余额文件」按部件原文核对结构白名单与公式的缓存值（含共享公式的从属单元格、数组公式的结果区域）

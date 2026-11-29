@@ -8,6 +8,7 @@ const {
   getBalanceAdjustmentFilePath,
   readBalanceAdjustments,
   readBalanceAdjustmentsStrict,
+  isStorableAdjustmentValue,
   writeBalanceAdjustments,
   resolveBalanceAdjustment
 } = require('../../../src/backend/balance-adjustment-store');
@@ -224,4 +225,25 @@ test('无损读取：文件开头有 BOM 时余额校验报错（页面照常打
   }
   fs.writeFileSync(filePath, '[{"merchantId":6222,"currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":10}]', 'utf8');
   assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商').map((item) => item.merchantId), ['6222']);
+});
+
+// release/v3.2.24（Codex 审查第 1 轮 P1）：【余额附加值】保存一个渠道时整份重写文件，其他渠道附加值的原文不能被改写
+test('保留原文读取：其他渠道附加值写回后原文不变（数字写法会变的改为原文文本）；保存的附加值须能被精确保存', () => {
+  const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const record = (templateName, adjustmentValue) => `{"merchantId":"6222","currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":${adjustmentValue},"templateName":"${templateName}"}`;
+  fs.writeFileSync(filePath, `[${record('工商-上海', '100.004999999999999999')},${record('工商-上海', '"1,000.50"')},${record('工商-上海', '20.00')},${record('工商-北京', '5')}]`, 'utf8');
+  const kept = readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks: false, keepSourceValues: true });
+  assert.deepEqual(kept.map((item) => item.adjustmentValue), ['100.004999999999999999', '1,000.50', 20, 5]);
+  // 模拟保存「工商-北京」：其他渠道按保留原文读出的记录写回
+  writeBalanceAdjustments(tmpRoot, '工商', [...kept.filter((item) => item.templateName !== '工商-北京'), { ...kept[3], adjustmentValue: 6 }]);
+  // 修复前读出的是 100.005，写回后余额校验不再报「位数超出」，按改写后的值扣回
+  assert.throws(() => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
+    (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && /位数超出/.test(error.message));
+  assert.deepEqual(readBalanceAdjustments(tmpRoot, '工商').map((item) => item.adjustmentValue), [100.005, 1000.5, 20, 6]);
+
+  for (const value of [10, '10', '-1,000.50', '0.1']) assert.equal(isStorableAdjustmentValue(value), true, String(value));
+  for (const value of ['100.004999999999999999', '', 'abc', null, undefined, Infinity, NaN]) {
+    assert.equal(isStorableAdjustmentValue(value), false, String(value));
+  }
 });

@@ -81,7 +81,9 @@ function isValidEffectiveDate(value) {
 //   差额，后者按字符串比较时会错误地参与或跳过扣回。这类记录页面读得出来，可以在页面上改正。
 // 只有明确的「文件不存在」（ENOENT）按没有附加值；目录不可访问、路径上有同名的普通文件（ENOTDIR）、权限不足等读不了的
 //   情况报错，不当成没有附加值。
-function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true } = {}) {
+// keepSourceValues（【余额附加值】保存时读取其他渠道的记录用）：返回的附加值取文件里的原文——文本原样，数字的原文不能被数值
+//   精确保存时（100.004999999999999999 读成 100.005）改为原文文本；不改写其他渠道附加值的原文（release/v3.2.24 Codex 审查第 1 轮 P1）
+function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true, keepSourceValues = false } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
   let content;
   try {
@@ -172,7 +174,22 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
       );
     }
   }
+  if (keepSourceValues) {
+    return records.map((record, index) => {
+      const raw = parsed[index].adjustmentValue;
+      if (typeof raw !== 'number') return { ...record, adjustmentValue: raw };
+      const sourceText = numberSources.has(parsed[index]) ? numberSources.get(parsed[index]) : null;
+      return { ...record, adjustmentValue: typeof sourceText === 'string' && !isLosslessDecimalText(sourceText, raw) ? sourceText : raw };
+    });
+  }
   return records;
+}
+
+// 【余额附加值】保存的附加值：须是有限数值，且原文能被数值精确保存（与余额校验读取时的核对同一口径），否则返回 false
+function isStorableAdjustmentValue(value) {
+  const sourceText = normalizeCell(value).replaceAll(',', '');
+  const number = parseNumericValue(sourceText);
+  return Number.isFinite(number) && isLosslessDecimalText(sourceText, number);
 }
 
 function writeBalanceAdjustments(storageRoot, bankName, records) {
@@ -207,6 +224,7 @@ module.exports = {
   getBalanceAdjustmentFilePath,
   readBalanceAdjustments,
   readBalanceAdjustmentsStrict,
+  isStorableAdjustmentValue,
   writeBalanceAdjustments,
   resolveBalanceAdjustment
 };

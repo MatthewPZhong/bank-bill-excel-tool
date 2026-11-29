@@ -141,6 +141,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'], {
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: { listStatementChannelAccountMappingConflicts: () => [] },
+    assertGenerationOutputNameUnique: () => {},
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
     getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
     buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: { 'AB12CD': { clearingAccountId: 'M001' } } }),
@@ -177,6 +178,7 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
       listStatementChannelAccountMappingConflicts: () => [],
       listEffectiveAccountMappings: () => [{ bankAccountId: 'AC-HK', clearingAccountId: 'M9' }]
     },
+    assertGenerationOutputNameUnique: () => {},
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
     getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
     buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: {} }),
@@ -200,6 +202,34 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
   }
   assert.equal(thrown && thrown.code, 'TEMPLATE_MAPPING_FIELD_MISSING');
   assert.deepEqual([...thrown.balanceCheckAccountValues].sort(), ['AC-HK', 'M9']);
+});
+
+// release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：输出名称与其他模板或渠道相同时，余额按输出名称读写同一份余额种子文件，
+//   导入（与运行前重读，同一函数）按制作网银账单的同一检查阻断，不读文件
+test('余额校验导入：输出名称与其他模板或渠道相同时阻断，按本批全部余额模板核对', () => {
+  const pathModule = require('node:path');
+  const checked = [];
+  let reads = 0;
+  const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'], {
+    ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
+    database: { listStatementChannelAccountMappingConflicts: () => [] },
+    assertGenerationOutputNameUnique: (templates) => {
+      checked.push(templates.map((template) => template.id));
+      throw new FileValidationError('STATEMENT_OUTPUT_NAME_CONFLICT', '有模板或渠道的输出名称相同', { detailLines: ['输出名称「Bank-HK」：渠道「Bank-HK」、模板「Bank-HK」'] });
+    },
+    matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath, index) => ({ filePath, template: { id: index + 1, name: `余额模板${index}` } })) }),
+    getTemplateMappingConfig: (id) => ({ template: { id, name: `余额模板${id}`, channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
+    buildStatementGenerationConfig: () => ({ outputName: 'Bank-HK', accountMappingByBankId: {} }),
+    buildBalanceCheckMappedRows: () => { reads += 1; return Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }); },
+    extractBalanceStatementRows: () => [],
+    getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
+    fingerprintBalanceCheckSession: () => 'fp'
+  });
+  const result = session.buildBalanceCheckSession(['/a/one.xlsx', '/a/two.xlsx']);
+  assert.equal(result.error.errorCode, 'STATEMENT_OUTPUT_NAME_CONFLICT');
+  assert.deepEqual(result.error.detailLines, ['输出名称「Bank-HK」：渠道「Bank-HK」、模板「Bank-HK」']);
+  assert.deepEqual(checked, [[1, 2]]);
+  assert.equal(reads, 0, '冲突时不读余额账单');
 });
 
 // Codex 审查第 8 轮：同批不同目录下的同名余额账单在结果里的来源可区分；只有文件名不同时照旧只写文件名

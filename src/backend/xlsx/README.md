@@ -6,7 +6,7 @@
 
 | 实际入口 | 能力与限制 | 调用责任 |
 | --- | --- | --- |
-| `legacy/streaming-xlsx-reader.js` | `readXlsxStreamed`、行/cell/XML helper；完整 ZIP Buffer、JSZip 和 SST 全量加载，sheet1 行扫描流式；正整数 maxRows 才截断，返回 `{rowCount,truncated}` | 业务保留 colCount、maxRows、手写投影；onRow 同步调用且忽略 Promise 返回值 |
+| `legacy/streaming-xlsx-reader.js` | `readXlsxStreamed`、行/cell/XML helper；完整 ZIP Buffer、JSZip 和 SST 全量加载，worksheet 行扫描流式（缺省 sheet1.xml，`sheetEntryName` 可指定实际路径）；正整数 maxRows 才截断，返回 `{rowCount,truncated}` | 业务保留 colCount、maxRows、手写投影；onRow 同步调用且忽略 Promise 返回值 |
 | `legacy/entry-size-preflight.js` | 对实际读取 worksheet 和 SST 做 2^31 字节预检；确定超限报 XLSX_ENTRY_TOO_LARGE，预检自身失败保持旧放行分支 | 调用方传入真实 sheetEntryNames；不扩大到未读取页 |
 | `xlsx-sheet-scanner.js` 的 `rowCallbackLimit` | 只把前 N 行交给 `onRow`；之后的行照常严格解析、解码、校验样式并计数，在无 `onCellLexical` 与行字节预算时不构造冻结行 / 单元格对象 | 只看前几行的调用方使用（写后复核只取表头）；需要逐行模型的调用方不得设置 |
 | `rich-workbook.js` | `openRichWorkbook` 支持声明页（含隐藏页），默认 maxSheets=4096；`openSingleSheetRichWorkbook` 在 styles/SST 前拒绝非单声明页 | 保留 date1904、styles 与 lexical；onRow/onCellLexical 必须同步，thenable 拒绝；禁止并发 scan 和关闭后 scan |

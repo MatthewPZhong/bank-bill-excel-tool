@@ -15,7 +15,9 @@ const {
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,
+  fingerprintBalanceCheckSession,
   formatBalanceCheckSummary,
+  isStandaloneSummaryLabel,
   parseStatementBalance,
   runBalanceCheck,
   summarizeBalanceCheckResults
@@ -915,6 +917,20 @@ test('账号含 U+FFFF 等工作表写不进的字符：记为无法校验、不
   assert.deepEqual(written.map((record) => record.merchantId), ['AC12']);
 });
 
+// release/v3.2.24（Codex 审查第 1 轮 P2）：账号超过 Excel 单元格上限时补入后余额工作表写不出来，记为无法校验、不补入
+test('账号超过 32767 个字符：记为无法校验、不补入；正好 32767 个字符照常补入', (t) => {
+  const storageRoot = createStorage(t);
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', 'A'.repeat(32768), 'USD', 100), statementRow('2026-11-26', 'B'.repeat(32767), 'USD', 100)]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, /单元格上限/.test(result.note || '')]), [
+    [BALANCE_CHECK_STATUS.invalid, true],
+    [BALANCE_CHECK_STATUS.added, false]
+  ]);
+  assert.deepEqual(written.map((record) => record.merchantId.length), [32767]);
+});
+
 // Codex 审查第 10 轮：Σ 转小写是 σ、ς 不变，不区分大小写的卷上 Σ.json 与 ς.json 是同一个文件，同批出现时同样按文件名冲突处理
 test('余额文件名冲突按大写形式归类：Σ 与 ς 同批出现时都无法校验、不写入', (t) => {
   const storageRoot = createStorage(t);
@@ -926,4 +942,27 @@ test('余额文件名冲突按大写形式归类：Σ 与 ς 同批出现时都�
   assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.invalid]);
   assert.match(results[0].note, /余额文件名只有大小写或字符写法不同/);
   assert.deepEqual(written, []);
+});
+
+test('导入指纹：行上不可枚举的 keyConfirmed 计入，只有它不同的两次读取指纹不同（重读时据此要求重新导入）', () => {
+  const files = [{ filePath: '/a/余额.xlsx', templateName: '中行余额', ownerName: '中行-上海', rowCount: 2, ignoredRowCount: 0 }];
+  const rowsWith = (keyConfirmed) => {
+    const row = { ownerName: '中行-上海', fileName: '余额.xlsx', rowNumber: 2, merchantId: '6222', currency: 'USD', billDate: '2026-11-27',
+      balance: null, balanceText: '', invalidReason: '余额无法确认' };
+    Object.defineProperty(row, 'keyConfirmed', { value: keyConfirmed, enumerable: false });
+    return [row];
+  };
+  // JSON 序列化看不到不可枚举属性：修复前两者指纹相同，运行时沿用导入时「键未确认」的旧行，补入了本应被同键拦下的余额
+  assert.equal(JSON.stringify(rowsWith(true)), JSON.stringify(rowsWith(false)));
+  assert.notEqual(fingerprintBalanceCheckSession({ files, rows: rowsWith(true) }), fingerprintBalanceCheckSession({ files, rows: rowsWith(false) }));
+  assert.equal(fingerprintBalanceCheckSession({ files, rows: rowsWith(true) }), fingerprintBalanceCheckSession({ files, rows: rowsWith(true) }));
+});
+
+test('汇总行：只认单独的汇总标签（可带冒号与一个数字）；备注里带标签字样的行不当汇总行略过', () => {
+  for (const text of ['总收入笔数', '总收入金额：1,200.50', ' 总支出笔数: 3 ', '总支出金额 -15.5']) {
+    assert.equal(isStandaloneSummaryLabel(text), true, text);
+  }
+  for (const text of ['本月总收入金额调整', '总收入金额调整', '总支出笔数 3 笔', '总收入金额 USD 100']) {
+    assert.equal(isStandaloneSummaryLabel(text), false, text);
+  }
 });

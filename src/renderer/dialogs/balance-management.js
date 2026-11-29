@@ -292,22 +292,27 @@
         showFeedback(result.message || '保存余额附加值失败');
       });
 
+      // 列表读到之前【新增】【完成】不可用：保存按「本渠道的全部记录」整体替换，列表未到时保存会提交空列表、清空该渠道
+      //   已有的附加值（release/v3.2.24 Codex 审查第 1 轮 P1）；读取失败时保持不可用
+      const editButtons = dialog.querySelectorAll('[data-action="add-row"], [data-action="done"]');
+      const setEditable = (editable) => editButtons.forEach((button) => { button.disabled = !editable; });
+      setEditable(false);
       modalBridge.registerModal(overlay, { onMount: (handle) => api.balanceAdjustment.list(templateName).then((result) => {
         if (!handle.isOpen()) return;
         // 附加值文件里有读不出来的内容：不显示、不允许保存（页面只显示读得出来的记录，保存会把其余内容覆盖掉）
-        if (result && result.status === 'error') {
-          showFeedback(result.message || '读取余额附加值失败');
-          dialog.querySelectorAll('[data-action="add-row"], [data-action="done"]').forEach((button) => { button.disabled = true; });
+        if (!result || result.status === 'error') {
+          showFeedback((result && result.message) || '读取余额附加值失败');
           return;
         }
-        const adjustments = (result && result.adjustments) || [];
+        const adjustments = result.adjustments || [];
         if (adjustments.length) {
           adjustments.forEach((record) => tbody.appendChild(createAddonRow(record)));
         } else {
           tbody.appendChild(createAddonRow());
         }
-      }).catch(() => {
-        if (handle.isOpen()) tbody.appendChild(createAddonRow());
+        setEditable(true);
+      }).catch((error) => {
+        if (handle.isOpen()) showFeedback(errorText(error, '读取余额附加值失败'));
       }) });
 
       overlay.appendChild(dialog);

@@ -222,13 +222,16 @@ function splitByReadMode(signatures) {
 //     避免因找不到 sheet1.xml 误报；回退失败再按「该 sheet 无内容」返回 null。
 //   useStreaming=false（多 sheet / CSV / xls）：维持 readRowsWithMetadata([]) 全量读（行为不变）。
 //   返回的 rows 两路径同构（trimTrailingEmptyCells + 过滤全空行），L1/L2/列宽守卫逻辑一致。
-async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
+// sheetEntryName：物理单工作表在包内的路径（release/v3.2.24：唯一工作表不叫 sheet1.xml 时按实际路径流式读取，不再回退
+//   SheetJS 后跳过表头核对，Codex 审查第 1 轮 P1）
+async function readSheetMeaningfulRows(filePath, sheetName, useStreaming, sheetEntryName) {
   if (useStreaming) {
     try {
       const result = await readers.readMeaningfulRowsHead(filePath, HEAD_STREAM_PHYSICAL_ROWS, {
         maxColCount: HEAD_STREAM_MAX_COL_COUNT,
         // v3.2.22 B113：与链接表流式导入同样还原 OOXML 文本转义（表头与入库按同一口径读取）
-        decodeTextEscapes: true
+        decodeTextEscapes: true,
+        ...(sheetEntryName ? { sheetEntryName } : {})
       });
       const rows = Array.isArray(result.rows) ? result.rows : [];
       return rows.length > 0 ? { rows, arrayRows: Array.isArray(result.unmarkedRows) ? result.unmarkedRows : rows } : null;
@@ -237,7 +240,11 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
       //   sheet1.xml 不会走到这里）。回退仍读不出按「该 sheet 无内容」处理。
       try {
         const result = readers.readRowsWithMetadata(filePath, [], { sheetName });
-        return Array.isArray(result.rows) && result.rows.length > 0 ? { rows: result.rows, arrayRows: result.rows } : null;
+        if (!Array.isArray(result.rows) || result.rows.length === 0) return null;
+        // release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：SheetJS 读出的表头已还原转义，原文含 _xHHHH_ 时无法按流式导入口径
+        //   核对（字面「CustomerR_x0065_f」会被当作 CustomerRef 列），按流式导入口径的签名命中一律视为无法确认（见 detectInSheet）
+        const unverifiedStreamedHeaders = await readers.xlsxContainsTextEscapes(filePath);
+        return { rows: result.rows, arrayRows: result.rows, unverifiedStreamedHeaders };
       } catch (fallbackError) {
         if (isHeaderNotMatchedError(fallbackError)) {
           return null;
@@ -264,8 +271,8 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
 }
 
 // 在单个 sheet 上跑 L1，返回 { matchedKeys, meaningfulRows }；meaningfulRows=null 表示该 sheet 无内容。
-async function detectInSheet(filePath, signatures, sheetName, useStreaming) {
-  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
+async function detectInSheet(filePath, signatures, sheetName, useStreaming, sheetEntryName) {
+  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming, sheetEntryName);
   if (sheet === null || sheet.rows.length === 0) {
     return { matchedKeys: [], meaningfulRows: null };
   }
@@ -276,12 +283,29 @@ async function detectInSheet(filePath, signatures, sheetName, useStreaming) {
     ...runExactLayer(meaningfulRows, streamed, getFirstRowColumnCount(meaningfulRows), hits),
     ...(arrayRead.length ? runExactLayer(arrayRows, arrayRead, getFirstRowColumnCount(arrayRows), hits) : [])
   ]);
-  const matchedKeys = [...new Set(signatures.map((signature) => signature.tableKey).filter((key) => matched.has(key)))];
   // 按流式导入口径识别的签名：还原后的行与表头相同、只因其中有无法确认原值或还原了转义的格才未命中——不再交给 L2 按指纹
-  //   命中（指纹不含该列时，读取时 SheetJS 还原的「B_x0069_zId」会被当作 BizId 列，Codex 第二十一轮 P1 ⚠️ 资金红线）
-  const ambiguousKeys = arrayRows === meaningfulRows ? []
-    : runExactLayer(arrayRows, streamed, getFirstRowColumnCount(arrayRows)).filter((key) => !matched.has(key));
-  return { matchedKeys, meaningfulRows, arrayRows, hits, ambiguousKeys };
+  //   命中（指纹不含该列时，读取时 SheetJS 还原的「B_x0069_zId」会被当作 BizId 列，Codex 第二十一轮 P1 ⚠️ 资金红线）。
+  //   release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：逐行计数——还原后与表头相同的行多于按流式口径核实的行时，同样无法确认：
+  //   分段账单首段表头为字面「CustomerR_x0065_f」、后段为正常表头时，银行对账单读取按首个命中行（还原后的首段）取列，后段的
+  //   正常表头不能证明首段可信。流式读取失败、回退 SheetJS 且原文含转义时，按流式口径的命中都无法确认（见 readSheetMeaningfulRows）
+  const ambiguousKeys = [];
+  if (sheet.unverifiedStreamedHeaders) {
+    ambiguousKeys.push(...runExactLayer(arrayRows, streamed, getFirstRowColumnCount(arrayRows)));
+  } else if (arrayRows !== meaningfulRows) {
+    const arrayWidth = getFirstRowColumnCount(arrayRows);
+    const meaningfulWidth = getFirstRowColumnCount(meaningfulRows);
+    const countRows = (rows, signature, width) => rows.filter((row) => runExactLayer([row], [signature], width).length > 0).length;
+    for (const signature of streamed) {
+      if (countRows(arrayRows, signature, arrayWidth) > countRows(meaningfulRows, signature, meaningfulWidth)) {
+        ambiguousKeys.push(signature.tableKey);
+      }
+    }
+  }
+  const ambiguous = new Set(ambiguousKeys);
+  // 已精确命中、因上述原因改为无法确认的表：与其他表同时命中时仍按「多表命中」报出（不因去掉它而只剩另一张表）
+  const demotedKeys = [...ambiguous].filter((key) => matched.has(key));
+  const matchedKeys = [...new Set(signatures.map((signature) => signature.tableKey).filter((key) => matched.has(key) && !ambiguous.has(key)))];
+  return { matchedKeys, meaningfulRows, arrayRows, hits, ambiguousKeys: [...ambiguous], demotedKeys };
 }
 
 // 主入口：识别单个文件的表类型（v2.1.16 F4：扫所有 sheet，任一命中即返回，短路余下 sheet）。
@@ -308,6 +332,8 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
   const ext = path.extname(filePath).toLowerCase();
   let sheetNames = null;
   let useStreaming = false;
+  // 物理单工作表在包内的路径（不叫 sheet1.xml 时按它流式读取表头，见 readSheetMeaningfulRows）
+  let streamSheetEntry = null;
 
   if (ext === '.xlsx') {
     try {
@@ -317,6 +343,7 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
         // 物理单 sheet → 流式头部识别（大文件核心路径）；sheetNames 取 lite 解析出的唯一名字。
         sheetNames = [meta.sheetNames[0]];
         useStreaming = true;
+        streamSheetEntry = Array.isArray(meta.worksheetEntryNames) ? meta.worksheetEntryNames[0] : null;
       } else {
         // 多 sheet（或 lite 名字解析异常）→ 走 SheetJS 全量逐 sheet（保持 F4 行为不变）。
         sheetNames = readers.listSheetNames(filePath);
@@ -368,7 +395,7 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
   for (const sheetName of sheetNames) {
     let perSheet;
     try {
-      perSheet = await detectInSheet(filePath, signatures, sheetName, useStreaming);
+      perSheet = await detectInSheet(filePath, signatures, sheetName, useStreaming, streamSheetEntry);
     } catch (error) {
       // L1 内部抛出的「真·读错」（非未匹配）→ 整个文件判 read-error。
       //   O-6：reason='read-failed'（读取阶段异常，非空文件），带回原始 message 供 handler 提示。
@@ -390,6 +417,9 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
       unverifiableHeader = { tableKey: perSheet.ambiguousKeys[0], sheetName, rows: perSheet.meaningfulRows };
     }
 
+    if (perSheet.demotedKeys && perSheet.demotedKeys.length && perSheet.matchedKeys.length) {
+      return { tableKey: null, score: 1, status: 'ambiguous', matchedKeys: [...perSheet.matchedKeys, ...perSheet.demotedKeys] };
+    }
     if (perSheet.matchedKeys.length === 1) {
       // 任一 sheet 单命中 → 立即返回（短路，不再扫后续 sheet）
       // 带回命中的 sheetName（CSV 时为 null，透传），供链接表导入据此从正确 sheet 读表头落库。

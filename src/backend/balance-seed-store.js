@@ -313,12 +313,22 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
     } catch (_error) {
       markerText = null;
     }
+    if (markerText === COMPLETED_NEW_BALANCE_SEED_FILE_MARKER) {
+      throw unsafeBalanceSeedFileError(
+        filePath,
+        `首次补入的标记：${pendingBackupPath}`,
+        '上一次首次补入这家银行的余额已完整写入，只是标记没能删除；余额种子文件是完整的（之后制作网银账单、补录的记录也在里面），'
+          + '请不要删除它，只删除这个标记，然后重试'
+      );
+    }
     if (markerText === NEW_BALANCE_SEED_FILE_MARKER) {
+      // 中断后余额种子文件可能已被制作网银账单、补录加了记录：先核对，不直接删除（Codex 审查第 1 轮 P1）
       throw unsafeBalanceSeedFileError(
         filePath,
         `首次补入的标记：${pendingBackupPath}`,
         '上一次首次补入这家银行的余额时中断（或另一台电脑正在首次补入），补入前没有余额种子文件，现在的余额种子文件可能不完整；'
-          + '确认没有其他电脑正在补入后，删除余额种子文件（如有）和这个标记，然后重试'
+          + '确认没有其他电脑正在补入后，先在「设置 → 余额管理」核对该银行的余额记录（必要时另存一份余额种子文件）：'
+          + '记录完整就只删除这个标记；不完整再删除余额种子文件（如有）和这个标记，然后重试'
       );
     }
     throw unsafeBalanceSeedFileError(
@@ -465,6 +475,9 @@ function identityUnavailableBalanceSeedFileError(filePath) {
 
 // 首次创建余额文件时「写入中」标记的内容（已有文件时标记里是原文件的完整备份）：中断后据此给出首次创建的恢复提示
 const NEW_BALANCE_SEED_FILE_MARKER = '首次补入：补入前没有余额种子文件';
+// 首次补入已写完、落盘，只是标记删不掉（如被占用）时改写成这段（release/v3.2.24 Codex 审查第 1 轮 P1）：之后的制作网银账单、
+//   人工补录可能已往余额种子文件里加了记录，恢复提示不能再让用户删除余额种子文件
+const COMPLETED_NEW_BALANCE_SEED_FILE_MARKER = '首次补入已完成：余额种子文件已完整写入，只是这个标记没有删掉';
 
 function busyBalanceSeedFileError(filePath, lockPath) {
   return new FileValidationError(
@@ -574,6 +587,13 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       }
       succeeded = true;
     } finally {
+      if (succeeded) {
+        try {
+          rewriteOpenFile(lockFd, Buffer.from(COMPLETED_NEW_BALANCE_SEED_FILE_MARKER, 'utf8'));
+        } catch (_error) {
+          // 改写不了时标记保持「写入中」：下次运行按中断提示，先核对余额种子文件
+        }
+      }
       markerRemoved = removeIfSameFile(lockFd, pendingBackupPath);
       closeQuietly(lockFd);
     }

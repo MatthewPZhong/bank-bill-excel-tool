@@ -604,6 +604,7 @@ const {
 } = require('./backend/balance-seed-import');
 const { writeOwnAccounts } = require('./backend/own-account-store');
 const {
+  isStorableAdjustmentValue,
   readBalanceAdjustments,
   readBalanceAdjustmentsStrict,
   writeBalanceAdjustments,
@@ -735,6 +736,8 @@ const {
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,
+  fingerprintBalanceCheckSession,
+  isStandaloneSummaryLabel,
   formatBalanceCheckSummary,
   runBalanceCheck,
   summarizeBalanceCheckResults
@@ -11317,16 +11320,14 @@ function registerTemplateHandlers() {
             validateBalanceTemplateMappings(validated.mappings);
           }
           // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态。
-          //   余额模板只在仍归属包里的同一个渠道时立即启用；要换到别的渠道（或原本不属于渠道）的先按明细账单，等第三轮
-          //   还原渠道归属与账户映射后再启用，中途失败或退出时不会用旧渠道的账户映射和余额文件校验新渠道的余额账单
-          const keepsBundleChannel = Boolean(existingTemplate && existingTemplate.channelName
-            && entry.channelName && existingTemplate.channelName === entry.channelName);
+          //   余额模板一律先按明细账单写入，等第三轮在同一事务内还原渠道归属、渠道账户映射后再启用：即使仍归属同一个渠道，
+          //   包里也可能更正了该渠道的账户映射，提前启用时中途失败或退出会按旧账户映射补入余额（release/v3.2.24 Codex 审查第 1 轮 P1）
           const template = database.upsertTemplate({
             templateKey: entry.templateKey,
             name: entry.name,
             sourceFileName: entry.sourceFileName,
             headers: entry.headers,
-            templateType: isBalanceEntry && keepsBundleChannel ? TEMPLATE_TYPES.balance : TEMPLATE_TYPES.detail
+            templateType: TEMPLATE_TYPES.detail
           });
 
           const normalizedAmountSplitRules = Array.isArray(entry.amountSplitRules)
@@ -15936,10 +15937,20 @@ function registerBigAccountHandlers() {
 
       const bankNameParts = splitTemplateName(templateName);
       const records = Array.isArray(payload.records) ? payload.records : [];
+      // 附加值须是有限数值、原文能被数值精确保存：位数过多的（100.004999999999999999）生成时按舍入后的值叠加，余额校验无法扣回
+      //   （release/v3.2.24 Codex 审查第 1 轮 P1）
+      const impreciseIndex = records.findIndex((record) => !isStorableAdjustmentValue(record && record.adjustmentValue));
+      if (impreciseIndex >= 0) {
+        return createErrorResult({
+          step: '保存余额附加值',
+          message: `第 ${impreciseIndex + 1} 行：余额附加值必须是有效数字，且位数不能超出可精确计算的范围（约 15 位有效数字）`,
+          errorCode: 'BALANCE_ADJUSTMENT_VALUE_INVALID'
+        });
+      }
       // v3.2.24：保存会整份重写文件，先确认原文件读得回来（见 balance-adjustment:list）
       let existingRecords;
       try {
-        existingRecords = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false });
+        existingRecords = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false, keepSourceValues: true });
       } catch (error) {
         if (!(error instanceof FileValidationError) || error.code !== 'BALANCE_ADJUSTMENT_FILE_UNSAFE') throw error;
         return createErrorResult({
@@ -16269,14 +16280,6 @@ function buildBalanceCheckMappedRows({ config, inputFilePath }) {
   });
 }
 
-// 导入内容的指纹：【开始运行】前按当前的模板、账户映射和文件重新读取一遍，与导入时不同即要求重新导入。
-function fingerprintBalanceCheckSession({ files, rows }) {
-  return createHash('sha256').update(JSON.stringify({
-    files: files.map((file) => [file.filePath, file.templateName, file.ownerName, file.rowCount, file.ignoredRowCount]),
-    rows
-  })).digest('hex');
-}
-
 // 余额账单在结果里的来源名：同一批里文件名都不同时用文件名；同名的（如 A/余额.xlsx 与 B/余额.xlsx）从末尾往上带目录，
 //   直到能区分为止（Codex 审查第 8 轮：只留文件名时两份文件的同一行合并成一个来源，异常结果无法定位原件）
 function balanceCheckSourceNames(filePaths) {
@@ -16332,6 +16335,23 @@ function buildBalanceCheckSession(inputFilePaths) {
       };
     }
     configByTemplateId.set(template.id, templateConfig);
+  }
+
+  // 输出名称与其他模板或渠道相同（历史数据、模板包可能留下）：余额按输出名称读写同一份余额种子文件，另一所有者的余额会被当作
+  //   本渠道已有记录、补入的记录也分不清归属。与制作网银账单同一检查（全库所有者），导入与运行前重读都阻断
+  //   （release/v3.2.24 Codex 审查第 1 轮 P1）
+  try {
+    assertGenerationOutputNameUnique(Array.from(configByTemplateId.values()).map((templateConfig) => templateConfig.template));
+  } catch (error) {
+    if (!(error instanceof FileValidationError)) throw error;
+    return {
+      error: {
+        step: BALANCE_CHECK_IMPORT_STEP,
+        message: error.message,
+        errorCode: error.code,
+        detailLines: Array.isArray(error.detailLines) ? error.detailLines : []
+      }
+    };
   }
 
   // 渠道还有未处理的账户映射冲突时，账号换不成确定的 MerchantId：与制作网银账单一样阻断。
@@ -16409,6 +16429,23 @@ function buildBalanceCheckSession(inputFilePaths) {
       const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
       // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
       const summaryBreak = mappedRows.summaryBreak;
+      const summaryAccountValues = () => failureAccountValues(extractBalanceStatementRows({
+        mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
+      }));
+      // 第一列只是带有汇总标签字样（如备注「本月总收入金额调整」）、不是单独的汇总标签：可能是一条余额，整份拒绝，不略过
+      if (summaryBreak && !isStandaloneSummaryLabel(summaryBreak.labelText)) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」第 ${summaryBreak.rowNumber} 行第一列含汇总标签字样，但不是单独的汇总行，`
+              + '余额校验无法确认这一行是不是余额（读取会在汇总行处停止）。请改写该单元格（不要含「总收入笔数」「总收入金额」「总支出笔数」'
+              + '「总支出金额」字样），或删除汇总行及其后的内容后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_SUMMARY_LABEL_AMBIGUOUS',
+            context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber },
+            accountValues: summaryAccountValues()
+          }
+        };
+      }
       if (summaryBreak && Array.isArray(summaryBreak.trailingRowNumbers) && summaryBreak.trailingRowNumbers.length > 0) {
         const trailing = summaryBreak.trailingRowNumbers;
         return {
@@ -16420,9 +16457,7 @@ function buildBalanceCheckSession(inputFilePaths) {
             errorCode: 'BALANCE_CHECK_ROWS_AFTER_SUMMARY',
             context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length },
             // 文件名、渠道名里可能有本批（含这份文件）读到的账号：写日志与报错文件时遮盖，界面照常显示原文
-            accountValues: failureAccountValues(extractBalanceStatementRows({
-              mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
-            }))
+            accountValues: summaryAccountValues()
           }
         };
       }
@@ -16623,6 +16658,8 @@ function registerBalanceCheckHandlers() {
     let staleReason = '';
     // 重读时读到的账号（新的账户映射、冲突账号等，旧会话里可能没有）同样用于日志脱敏（Codex 审查第 7 轮）
     let rereadAccounts = [];
+    // 比对用本次重读、核对通过的行（与导入时指纹相同）
+    let rereadRows = null;
     try {
       const rebuilt = buildBalanceCheckSession(session.files.map((file) => file.filePath));
       if (rebuilt.error) {
@@ -16630,6 +16667,8 @@ function registerBalanceCheckHandlers() {
         rereadAccounts = Array.isArray(rebuilt.error.accountValues) ? rebuilt.error.accountValues : [];
       } else if (rebuilt.session.fingerprint !== session.fingerprint) {
         staleReason = '读到的内容与导入时不同';
+      } else {
+        rereadRows = rebuilt.session.rows;
       }
     } catch (error) {
       staleReason = error instanceof FileValidationError ? error.message : '余额账单无法重新读取';
@@ -16647,7 +16686,7 @@ function registerBalanceCheckHandlers() {
     }
     try {
       const { results, written, backupLeftPaths } = runBalanceCheck({
-        items: consolidateBalanceStatementRows(session.rows),
+        items: consolidateBalanceStatementRows(rereadRows),
         storageRoot: ensureStorageRoot()
       });
       const summary = summarizeBalanceCheckResults(results);
@@ -21678,6 +21717,14 @@ function registerNewAccountHandlers() {
                 bocBankDerive: okResult.bocBankDerive
               };
             } catch (depositErr) {
+              // release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：入金表因文件内容被拒（落库列含 Excel 文本转义等，整批不落库）时，
+              //   库里仍是上次的入金记录；本文件的银行行若照常并入对账，R5 会按旧参考号回填退款。内容被拒的文件整份不并入对账
+              //   （由外层按 invalid 报出，会话不变），请用户按提示重新导出后再导入。其余落库失败仍按 v3.0.7 照常对账。
+              if (depositErr instanceof FileValidationError) {
+                throw new FileValidationError(depositErr.code,
+                  `该文件同时是银行入金表，入金表未能导入，为避免按库里旧的入金记录回填，本文件未并入对账：${depositErr.message}`,
+                  { detailLines: depositErr.detailLines, logDetailLines: depositErr.logDetailLines, context: depositErr.context });
+              }
               linkedSideEffect = {
                 error: depositErr && depositErr.message ? depositErr.message : String(depositErr)
               };

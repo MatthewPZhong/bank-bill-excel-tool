@@ -686,7 +686,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.throws(() => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }), /模拟中断/);
     t.mock.restoreAll();
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /首次补入/.test(error.message) && /删除余额种子文件（如有）和这个标记/.test(error.message));
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /首次补入/.test(error.message) && /记录完整就只删除这个标记/.test(error.message));
     fs.rmSync(pendingPath, { force: true });
     fs.rmSync(filePath, { force: true });
     t.mock.method(fs, 'rmSync', (target, ...rest) => {
@@ -697,6 +697,11 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     t.mock.restoreAll();
     assert.equal(outcome.written.length, 1);
     assert.deepEqual(outcome.backupLeftPaths || [outcome.backupLeftPath], [pendingPath]);
+    // release/v3.2.24（Codex 审查第 1 轮 P1）：写完后标记改为「已完成」，下次读取不再提示删除余额种子文件（之后可能已加了记录）
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /已完整写入/.test(error.message)
+        && /请不要删除它，只删除这个标记/.test(error.message) && !/删除余额种子文件（如有）/.test(error.message));
+    assert.equal(readBalanceSeedRecords(tmpRoot, '工商').length, 1, '余额种子文件完整');
   });
 
   test('文件系统不提供文件编号（ino 为 0）：不改动余额文件；带 BOM 的种子文件无损读取报错', (t) => {
