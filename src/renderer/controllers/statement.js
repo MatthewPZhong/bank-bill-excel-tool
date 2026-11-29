@@ -26,7 +26,8 @@
     // 余额校验期间打开过弹窗、【导入模板】或离开过本页面：这些操作（保存模板、改渠道等）会让主进程清掉报错文件，
     //   进入前那份可能已不存在，切回时同样不恢复它的导出入口
     let createModeErrorReportUncertain=false;
-    // v3.2.24（Codex 审查第 6 轮）：余额校验期间删除了模板或渠道（主进程随之清除待补录余额任务），切回时不恢复原待补录入口
+    // v3.2.24（Codex 审查第 6、7 轮）：余额校验期间删除了模板或渠道（主进程随之清除已生成的账单与待补录余额任务），
+    //   切回时不恢复原待补录入口与导出按钮
     let createModeManualBalancePromptCleared=false;
     const markCreateModeReportUncertain=()=>{if(state.mode===STATEMENT_MODES.balanceCheck)createModeErrorReportUncertain=true;};
     let feedback={message:initialInfo.ownAccountsMigrationError || (state.hasEnum ? '欢迎使用小助手' : '内置网银账单枚举表缺失，请检查安装包'),tone:initialInfo.ownAccountsMigrationError || !state.hasEnum ? 'error' : 'info',options:{}};
@@ -597,11 +598,18 @@ async function handleOpenAccountMappings() {
       if(nextMode===STATEMENT_MODES.createStatement)state.selectedTemplateId=FILENAME_MAPPING_TEMPLATE_ID;
       updateTemplateSelect();
       if(nextMode===STATEMENT_MODES.exportMonthlyBalance)setStatus('点击"导出余额"选择模板和年月','info',{errorReportReady:false});
+      // 从余额校验切回、却没有可恢复的反馈（由月度余额进入余额校验时，离开制作网银账单那一刻没有记下）：给制作网银账单的提示，
+      //   不留余额校验的「开始运行」「导出结果」（Codex 审查第 7 轮）
+      if(nextMode===STATEMENT_MODES.createStatement&&previousMode===STATEMENT_MODES.balanceCheck&&!createModeFeedback){
+        setStatus('请点击"导入文件"选择网银账单','info',{errorReportReady:false});
+      }
       if(nextMode===STATEMENT_MODES.createStatement&&previousMode===STATEMENT_MODES.balanceCheck&&createModeFeedback){
         const snapshot=createModeFeedback;createModeFeedback=null;
-        const promptCleared=createModeManualBalancePromptCleared&&Boolean(snapshot.options&&snapshot.options.manualBalancePromptReady);
-        const restored=promptCleared
-          ?{...snapshot,message:snapshot.message+'（余额校验期间删除了模板或渠道，待补录余额已失效，如需补录请重新生成余额）',options:{...snapshot.options,manualBalancePromptReady:false,manualBalancePrompt:null}}
+        const generatedCleared=createModeManualBalancePromptCleared
+          &&(Boolean(snapshot.options&&snapshot.options.manualBalancePromptReady)||state.canExportDetail||state.canExportBalance);
+        if(createModeManualBalancePromptCleared)setExportAvailability({detailEnabled:false,balanceEnabled:false});
+        const restored=generatedCleared
+          ?{...snapshot,message:snapshot.message+'（余额校验期间删除了模板或渠道，已生成的账单与待补录余额已失效，请重新导入生成）',options:{...snapshot.options,manualBalancePromptReady:false,manualBalancePrompt:null}}
           :snapshot;
         const hadReport=Boolean(restored.options&&restored.options.errorReportReady);
         if(hadReport&&createModeErrorReportReplaced)setStatus(restored.message+'（这份报错文件已被余额校验期间的报错替换，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});

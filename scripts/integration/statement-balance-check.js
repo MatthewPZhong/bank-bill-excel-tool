@@ -729,6 +729,53 @@ async function run() {
       [2, '账号无法确认：账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）'],
       [3, '']
     ], 'Step12.条件格式覆盖的数值账号');
+
+    // ===== Step 13（Codex 审查第 7 轮）：单元格没有 r 坐标、自定义格式的逗号、无 BOM 的分隔符 .xls、范围外的无缓存公式 =====
+    // 单元格省略 r 坐标（OOXML 允许）：按同一行前一格顺推后照常核对数值原文
+    const noRefFile = path.join(dir, '中行余额账单-无坐标.xlsx');
+    writeXlsx(noRefFile, [BALANCE_HEADERS, ['2026-12-05', 'M100', 'USD', 100000000000000], ['2026-12-05', 'M101', 'USD', 7]]);
+    await editSheetXml(noRefFile, (xml) => {
+      const edited = xml.replace('<c r="A1"', '<c').replace('<v>100000000000000</v>', '<v>100000000000000.001</v>');
+      assertEq([edited.includes('<c r="A1"'), edited.includes('100000000000000.001')], [false, true], 'Step13.样例省略了 A1 的坐标');
+      return edited;
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, noRefFile).map((row) => [row.merchantId, row.invalidReason]), [
+      ['M100', '余额无法确认：单元格的数值原文 100000000000000.001 超出可精确保存的位数（读出为 100000000000000），无法确认原值'],
+      ['M101', '']
+    ], 'Step13.省略坐标时数值原文照常核对');
+    // 工作表写法无法核对原文（注释里有单元格标签）：数值余额按无法确认处理，不当成原值
+    const commentFile = path.join(dir, '中行余额账单-注释.xlsx');
+    writeXlsx(commentFile, [BALANCE_HEADERS, ['2026-12-05', 'M104', 'USD', 8]]);
+    await editSheetXml(commentFile, (xml) => xml.replace('</sheetData>', '<!-- <c r="D2"><v>9</v></c> --></sheetData>'));
+    assertEq(importBalanceStatement(database, balanceTemplate.id, commentFile).map((row) => [row.merchantId, /无法核对单元格的数值原文/.test(row.invalidReason)]), [
+      ['M104', true]
+    ], 'Step13.原文无法核对时余额无法确认');
+    // 数值账号用自定义格式 00","00 显示成 12,34：不是千分位分组，账号无法确认；标准千分位 #,##0 显示的 1,234 不受影响
+    const commaFile = path.join(dir, '中行余额账单-自定义逗号.xlsx');
+    const commaSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-05', 1234, 'USD', 1], ['2026-12-05', 5678, 'USD', 2]]);
+    commaSheet.B2.z = '00","00';
+    commaSheet.B3.z = '#,##0';
+    const commaBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(commaBook, commaSheet, 'Sheet1');
+    XLSX.writeFile(commaBook, commaFile);
+    const commaRows = importBalanceStatement(database, balanceTemplate.id, commaFile);
+    assertEq(commaRows.map((row) => [row.rowNumber, /按数字格式显示为「12,34」/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step13.只忽略标准的千分位分组');
+    // 没有 UTF-8 BOM 的分隔符 .xls：读取库逐字节读，中文账号读成乱码，记为无法确认（英文表头的模板）
+    const asciiTemplate = define(`${CHANNEL_NAME}-余额账单英文表头`, ['Date', 'Account', 'Currency', 'Balance']);
+    database.saveMappings(asciiTemplate.id, [map('Balance', 'Balance'), map('BillDate', 'Date'), map('MerchantId', 'Account'), map('Currency', 'Currency')],
+      [], [], undefined, null, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
+    const noBomXls = path.join(dir, '中行余额账单-无BOM.xls');
+    fs.writeFileSync(noBomXls, 'Date\tAccount\tCurrency\tBalance\n2026-12-05\t账户甲\tUSD\t1\n2026-12-05\tM102\tUSD\t2\n', 'utf8');
+    assertEq(importBalanceStatement(database, asciiTemplate.id, noBomXls).map((row) => [row.rowNumber, /编码无法确认/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step13.无 BOM 的分隔符 .xls 里的中文账号');
+    // 声明范围之后只有一个没有缓存结果的公式：同样算范围外的内容
+    const formulaOutsideFile = path.join(dir, '中行余额账单-范围外公式.xlsx');
+    writeXlsx(formulaOutsideFile, [BALANCE_HEADERS, ['2026-12-05', 'M103', 'USD', 3]]);
+    await editSheetXml(formulaOutsideFile, (xml) => xml.replace('</sheetData>', '<row r="3"><c r="A3"><f>1+1</f></c></row></sheetData>'));
+    assertEq(readBalanceStatement(database, balanceTemplate.id, formulaOutsideFile).mappedRows.beyondRangeRowNumbers, [3], 'Step13.范围外的无缓存公式');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

@@ -847,3 +847,28 @@ test('合并：键无法确认的无法校验行不挡同账号同日的有效�
   assert.equal(balanceUnknown.length, 2);
   assert.match(balanceUnknown[1].invalidReason, /无法校验|无法确认/);
 });
+
+// Codex 审查第 7 轮：共用一个余额文件的两个渠道同批导入同一键时，归属与扣回的附加值都随渠道不同，结论不能取决于文件顺序
+test('合并：共用余额文件的不同渠道里出现同一键且余额相同：都记为无法校验，结论与文件顺序无关', () => {
+  const uk = extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 100)]), ownerName: 'Bank - UK', fileName: 'uk.xlsx' });
+  const us = extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 100)]), ownerName: 'Bank-US', fileName: 'us.xlsx' });
+  const reasonsOf = (rows) => consolidateBalanceStatementRows(rows).map((item) => [item.ownerName, item.invalidReason]);
+  const forward = reasonsOf([...uk, ...us]);
+  assert.equal(forward.length, 2);
+  forward.forEach(([, reason]) => assert.match(reason, /渠道「Bank - UK」「Bank-US」的余额账单里.*无法确定归属渠道/));
+  assert.deepEqual(reasonsOf([...us, ...uk]).map(([owner]) => owner), ['Bank-US', 'Bank - UK']);
+});
+
+// Codex 审查第 7 轮：无法核对原值的长数字是账号时，键无法确认，不挡同账号同日的有效文本行；是余额时照常挡住
+test('合并：长数字账号无法核对原值时不挡同键的有效行；长数字是余额时照常挡住', () => {
+  const rowsWith = (targetFields) => extractBalanceStatementRows({
+    mappedRows: mapped([statementRow('2026-11-27', '12345678901234568', 'USD', 1), statementRow('2026-11-27', '12345678901234568', 'USD', 2)], [2, 3], {
+      issues: [{ type: 'long-number-unverified', rowNumber: 2, cells: [{ sourceField: '账户', digitCount: 17, targetFields }] }]
+    }),
+    ownerName: '中行-上海', fileName: '余额.xls', currencyCodes: ['USD']
+  });
+  const accountUnknown = consolidateBalanceStatementRows(rowsWith(['MerchantId']));
+  assert.deepEqual(accountUnknown.map((item) => Boolean(item.invalidReason)), [true, false]);
+  const balanceUnknown = consolidateBalanceStatementRows(rowsWith(['Balance']));
+  assert.deepEqual(balanceUnknown.map((item) => Boolean(item.invalidReason)), [true, true]);
+});

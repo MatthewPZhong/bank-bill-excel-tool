@@ -251,7 +251,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
     const cleared = await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`);
     assert.equal(cleared.prompt, false);
-    assert.match(cleared.message, /待补录余额已失效/);
+    assert.match(cleared.message, /已生成的账单与待补录余额已失效/);
+    // 第 7 轮：主进程同时清除了已生成的账单，导出按钮不再恢复可用
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [true, true]);
+    // 第 7 轮：经月度余额进入余额校验再切回，没有可恢复的反馈时给制作网银账单的提示，不留余额校验的提示
+    await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.equal(await js('statementFixture.feedback.at(-1).message'), '请点击"导入文件"选择网银账单');
     // 制作网银账单模式下的通知不影响下一次进出余额校验
     await js(`statementFixture.controller.noteManualBalancePromptCleared();`);
     assert.deepEqual(await js('statementFixture.errors'), []);

@@ -144,6 +144,21 @@ function issuesByRowNumber(mappedRows) {
   return byRow;
 }
 
+// 长数字无法核对原值（long-number-unverified）时，各行无法核对的源列映射到的目标字段（rowNumber → Set）。
+//   没有目标字段的源列（映射前就读过的列等）不计入：不知道是哪个字段，不当成键无法确认
+function longNumberTargetFieldsByRow(mappedRows) {
+  const byRow = new Map();
+  (Array.isArray(mappedRows && mappedRows.issues) ? mappedRows.issues : []).forEach((issue) => {
+    if (!issue || issue.type !== 'long-number-unverified' || !Number.isInteger(Number(issue.rowNumber))) return;
+    const rowNumber = Number(issue.rowNumber);
+    if (!byRow.has(rowNumber)) byRow.set(rowNumber, new Set());
+    (Array.isArray(issue.cells) ? issue.cells : []).forEach((cell) => {
+      (cell && Array.isArray(cell.targetFields) ? cell.targetFields : []).forEach((field) => byRow.get(rowNumber).add(normalizeCell(field)));
+    });
+  });
+  return byRow;
+}
+
 const UNREADABLE_FIELD_LABELS = Object.freeze({ MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' });
 
 // 映射后的行（mappedRows[0] 为目标字段表头，其后每行与 rowMetas 同序）→ 余额账单行。
@@ -161,6 +176,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
   const balanceIndex = indexOf('Balance');
   const rowMetas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
   const rowIssues = issuesByRowNumber(rows);
+  const longNumberTargets = longNumberTargetFieldsByRow(rows);
   const currencyLookup = Array.isArray(currencyCodes) ? buildCurrencyCodeLookup(currencyCodes) : null;
   const cell = (row, index) => (index >= 0 ? row[index] : '');
   const result = [];
@@ -204,8 +220,10 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     if (issueTypes.has('long-number-unverified')) {
       reasons.push('账号等长数字超出可精确读取的位数，无法确认原值（请把该列设为文本格式后重新导入）');
     }
-    // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）
-    let keyConfirmed = !['MerchantId', 'Currency', 'BillDate'].some((field) => unreadableByField.has(field));
+    // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）。
+    //   无法核对原值的长数字映射到这三个字段之一时（舍入后的账号），键同样无法确认（Codex 审查第 7 轮）
+    const longNumberFields = longNumberTargets.get(rowNumber) || new Set();
+    let keyConfirmed = !['MerchantId', 'Currency', 'BillDate'].some((field) => unreadableByField.has(field) || longNumberFields.has(field));
     if (!unreadableByField.has('Currency')) {
       if (!currency) {
         reasons.push('缺币种');
@@ -374,6 +392,20 @@ function consolidateBalanceStatementRows(rows) {
         result.push({
           ...baseItem(row, [row]),
           invalidReason: `余额账单内同一账号、币种、日期另有无法确认的行（第 ${unconfirmed} 行），无法确定以哪个余额为准`
+        });
+      });
+      return;
+    }
+    // 同一余额文件的同一键出现在多个渠道的余额账单里（「Bank - UK」「Bank-US」写进同一个 Bank.json）：补入记录的归属渠道、
+    //   旧记录扣回哪个渠道的余额附加值都随渠道不同，合并成一条时结论会取决于文件顺序（Codex 审查第 7 轮），都记为无法校验
+    const ownerNames = Array.from(new Set(entry.rows.map((row) => row.ownerName)));
+    if (ownerNames.length > 1) {
+      const owners = ownerNames.map((name) => `「${quoteOriginal(name)}」`).join('');
+      entry.rows.forEach((row) => {
+        result.push({
+          ...baseItem(row, [row]),
+          invalidReason: `同一账号、币种、日期出现在渠道${owners}的余额账单里，这些渠道共用同一个余额文件，无法确定归属渠道`
+            + '（补入记录的归属与扣回的余额附加值都随渠道不同），请按渠道分开导入校验'
         });
       });
       return;
@@ -581,7 +613,7 @@ function runBalanceCheck({
     adjustmentsOf(item.bankName);
     const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
     if (existing.length > 1) {
-      results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing.length) });
+      results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing.length, item) });
       return;
     }
     if (existing.length === 1) {
@@ -630,7 +662,7 @@ function runBalanceCheck({
         const item = list[incoming.index];
         // 补入时重读到的文件里同键有多条（读取比对之后被换成了含重复记录的版本）：与初读时一样按重复记录处理
         if (Number(recordCount) > 1) {
-          results[incoming.index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(Number(recordCount)) });
+          results[incoming.index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(Number(recordCount), item) });
           return;
         }
         try {
@@ -657,8 +689,11 @@ function runBalanceCheck({
 // Excel 单个工作表最多 1048576 行，结果表首行为表头
 const BALANCE_CHECK_RESULT_ROW_LIMIT = 1048575;
 
-function duplicateSeedReason(count) {
-  return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；请在「设置 → 余额管理」中处理重复记录后重新运行`;
+// 「设置 → 余额管理」的修改、删除遇到同键多条记录会拒绝（BALANCE_SEED_DUPLICATE），不能在页面上处理：指向余额文件本身（Codex 审查第 7 轮）
+function duplicateSeedReason(count, item) {
+  const fileName = item && item.ownerName ? balanceSeedFileNameOf(item.ownerName) : '';
+  return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；「设置 → 余额管理」不能修改或删除重复的记录，`
+    + `请先备份数据目录 balance-seeds 文件夹里的余额文件${fileName ? `「${quoteOriginal(fileName)}」` : ''}，用文本编辑器删掉多余的一条后重新运行`;
 }
 
 function summarizeBalanceCheckResults(results) {

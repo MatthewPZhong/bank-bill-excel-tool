@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError, normalizeCell } = require('./file-service/common');
 const { sumAmounts } = require('./file-service/normalizers');
+const { isLosslessDecimalText } = require('./file-service/decimal-text');
 
 function sanitizeBankName(value) {
   return String(value || '')
@@ -98,8 +99,15 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
   }
   // 只读一次、按同一份内容校验与解析（不再按路径重读：两次之间文件被改动时，条数对得上不代表是同一份内容）
   let parsed;
+  // 附加值原文：JSON 数字取文件里的写法（JSON.parse 的 context.source），与余额文件的无损读取相同
+  const numberSources = new Map();
   try {
-    parsed = JSON.parse(STRICT_UTF8_DECODER.decode(content));
+    parsed = JSON.parse(STRICT_UTF8_DECODER.decode(content), function collectAdjustmentSource(key, value, context) {
+      if (key === 'adjustmentValue' && typeof value === 'number' && this && typeof this === 'object') {
+        numberSources.set(this, context && typeof context.source === 'string' ? context.source : null);
+      }
+      return value;
+    });
   } catch (_error) {
     parsed = null;
   }
@@ -125,6 +133,21 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
       throw unsafe(
         '本地余额附加值中有附加值不是有限数值或生效日期无效的记录，无法确定应扣回的附加值；请在「设置 → 余额管理」的【余额附加值】中改正后重试',
         `附加值不是有限数值或生效日期不是有效日期（YYYY-MM-DD）的记录：${invalid} 条`
+      );
+    }
+    // 附加值原文的位数超出数值能精确保存的范围（100.004999999999999999 读成 100.005）：按读出的数值扣回会改变比对结论
+    //   （Codex 审查第 7 轮），不比对
+    const imprecise = records.filter((record, index) => {
+      const raw = parsed[index].adjustmentValue;
+      const sourceText = typeof raw === 'number'
+        ? (numberSources.has(parsed[index]) ? numberSources.get(parsed[index]) : null)
+        : normalizeCell(raw).replaceAll(',', '');
+      return !isLosslessDecimalText(sourceText, record.adjustmentValue);
+    }).length;
+    if (imprecise) {
+      throw unsafe(
+        '本地余额附加值中有附加值的位数超出可精确计算的范围，无法确定应扣回的附加值；请在「设置 → 余额管理」的【余额附加值】中改正后重试',
+        `附加值位数超出可精确保存范围的记录：${imprecise} 条`
       );
     }
   }

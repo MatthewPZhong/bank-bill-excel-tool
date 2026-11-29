@@ -16539,14 +16539,24 @@ function registerBalanceCheckHandlers() {
     session.summary = null;
     // 导入之后可以改模板、改账户映射、换文件：按当前设置重读一遍，与导入时不同就不比对、不写入，要求重新导入。
     let staleReason = '';
+    // 重读时读到的账号（新的账户映射、冲突账号等，旧会话里可能没有）同样用于日志脱敏（Codex 审查第 7 轮）
+    let rereadAccounts = [];
     try {
       const rebuilt = buildBalanceCheckSession(session.files.map((file) => file.filePath));
-      if (rebuilt.error) staleReason = normalizeCell(rebuilt.error.message);
-      else if (rebuilt.session.fingerprint !== session.fingerprint) staleReason = '读到的内容与导入时不同';
+      if (rebuilt.error) {
+        staleReason = normalizeCell(rebuilt.error.message);
+        rereadAccounts = Array.isArray(rebuilt.error.accountValues) ? rebuilt.error.accountValues : [];
+      } else if (rebuilt.session.fingerprint !== session.fingerprint) {
+        staleReason = '读到的内容与导入时不同';
+      }
     } catch (error) {
       staleReason = error instanceof FileValidationError ? error.message : '余额账单无法重新读取';
+      rereadAccounts = error && Array.isArray(error.balanceCheckAccountValues) ? error.balanceCheckAccountValues : [];
     }
-    const maskForLog = createBalanceCheckLogMask(session);
+    const sessionMask = createBalanceCheckLogMask(session);
+    const maskForLog = rereadAccounts.length
+      ? (text) => maskAccountLikeTextForLog(text, Array.from(new Set([...balanceCheckSessionAccounts(session), ...rereadAccounts])))
+      : sessionMask;
     if (staleReason) {
       const message = '导入之后，余额账单文件、余额账单模板或账户映射有变化，本次没有比对、也没有写入余额；'
         + `请重新导入余额账单后再点击【开始运行】（${staleReason}）`;

@@ -1791,11 +1791,18 @@ function buildMappedRows({
         return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
       }
       // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
+      // 只忽略标准的千分位分组（1,234）：自定义格式 00","00 显示的 12,34 与数值 1234 不同（Codex 审查第 7 轮）
+      const displayedAccount = hasMark && typeof mark.numberFormatText === 'string' ? mark.numberFormatText.trim() : '';
+      const groupedAccount = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(displayedAccount) ? displayedAccount.replaceAll(',', '') : displayedAccount;
       if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
-        && mark.numberFormatText.trim().replaceAll(',', '') !== mark.numberValueText) {
+        && groupedAccount !== mark.numberValueText) {
         return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
       }
       if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
+        // 拿不到数值原文（工作表写法无法解析等）：读出的数值可能已被舍入，不当成原值
+        if (hasMark && mark.numberLiteralUnverified === true) {
+          return '无法核对单元格的数值原文（工作表的写法无法解析），无法确认原值（请用 Excel 打开该文件另存后重新导入）';
+        }
         // 文件里的十进制原文按数值保存时被舍入（100000000000000.001 读成 100000000000000）
         if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
           const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;

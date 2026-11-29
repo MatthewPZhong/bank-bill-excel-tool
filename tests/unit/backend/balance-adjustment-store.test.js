@@ -5,7 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
+  getBalanceAdjustmentFilePath,
   readBalanceAdjustments,
+  readBalanceAdjustmentsStrict,
   writeBalanceAdjustments,
   resolveBalanceAdjustment
 } = require('../../../src/backend/balance-adjustment-store');
@@ -186,4 +188,20 @@ test.describe('resolveBalanceAdjustment', () => {
       merchantId: 'M', currency: 'CNY', dateLabel: '2026-05-01'
     }), 0.3);
   });
+});
+
+// v3.2.24（Codex 审查第 7 轮）：余额校验读取附加值时核对原文，位数存不下的不按读出的数值扣回
+test('无损读取：附加值原文的位数超出可精确保存的范围时报错（文本与 JSON 数字都核对），普通写法照常读出', () => {
+  const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const record = (adjustmentValue) => `{"merchantId":"6222","currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":${adjustmentValue}}`;
+  fs.writeFileSync(filePath, `[${record('"1,000.50"')},${record('-20')},${record('20.00')}]`, 'utf8');
+  assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商').map((item) => item.adjustmentValue), [1000.5, -20, 20]);
+  for (const imprecise of ['"100.004999999999999999"', '100.004999999999999999']) {
+    fs.writeFileSync(filePath, `[${record(imprecise)}]`, 'utf8');
+    assert.throws(() => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && /位数超出/.test(error.message));
+    // 【余额附加值】页面的读取（valueChecks: false）不受影响，可以打开改正
+    assert.equal(readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks: false }).length, 1);
+  }
 });
