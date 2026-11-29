@@ -396,7 +396,13 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 
 未修、登记 backlog B180（特殊配置或极端数据才会碰到）：同一账号出现在同银行段的两个渠道时后一组余额覆盖前一组；余额文件同键多条记录时结转与合成取值不一致；【导入余额】与附加值换算在 16 位以上金额时丢精度（2 条）；outbox 本身是符号链接时写到交换目录以外；重新投递前改过银行对照时撤不回被移除渠道的余额；余额账单超过 Excel 单表行数上限。
 
-验证：`tests/unit/main-process/billflow-automation/statement-pipeline-run.test.js`（真实余额文件与写出记录跑完整管线，映射与生成用替身）、`job-runner` / `task-ledger` / `exchange-io` 的新增用例、`scripts/integration/billflow-automation.js`（新增不出余额的模板有交易、回执说明两个场景）。门禁结果见提交说明。
+验证：`tests/unit/main-process/billflow-automation/statement-pipeline-run.test.js`（真实余额文件与写出记录跑完整管线，映射与生成用替身）、`job-runner` / `task-ledger` / `exchange-io` 的新增用例、`scripts/integration/billflow-automation.js`（新增不出余额的模板有交易、回执说明两个场景）。
+
+完整门禁（`npm run release-check`，2026-11-29，运行前都临时腾出了空闲内存）：
+
+- 第 6 次，基线 `feat/balance-check` `31173141`（Codex 审查第 9 轮），内容为上述 13 项修复：**通过**。单测 9976/9980（失败 0，其余为跳过）；集成 96 个脚本全部通过。
+- 第 7 次，基线前进到 `f1b9d000`（第 10 轮）后变基的最终内容：**通过**。lint、架构检查、smoke 通过；单测 9980/9984（失败 0，其余为跳过）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37、`statement-balance-check` 83/83、`renderer-lifecycle` 568/568；运行中空闲内存最低约 554 MiB。`rules/integration-test-policy.md`「七」已回写（另行提交）。
+- 变基时基线新增了 backlog B173，本分支登记的条目顺延为 B174–B181；`architecture/boundaries.json` 两条策略变更的 `sourceCommit` 随基线更新。基线再前进时需重新变基、更新这两条并重跑门禁。
 
 ## 10. 余额管理【导入余额】（2026-11-29 追加）
 
