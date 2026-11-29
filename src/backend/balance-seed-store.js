@@ -455,6 +455,18 @@ function closeQuietly(fd) {
   }
 }
 
+function incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, cause) {
+  const reason = cause && cause.message ? cause.message : String(cause);
+  return new FileValidationError(
+    'BALANCE_SEED_FILE_UNSAFE',
+    `首次补入写入余额种子文件失败（${reason}），写了一半的余额种子文件没能删除，内容不完整；请先删除该文件与同目录的「写入中」标记，再重新点击【开始运行】`,
+    {
+      context: { balanceSeedFilePath: filePath, balanceSeedPendingBackupPath: pendingBackupPath },
+      detailLines: [`余额种子文件（不完整，请删除）：${filePath}`, `「写入中」标记：${pendingBackupPath}`]
+    }
+  );
+}
+
 function changedBalanceSeedFileError(filePath) {
   return new FileValidationError(
     'BALANCE_SEED_FILE_CHANGED',
@@ -561,6 +573,9 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
     }
     let succeeded = false;
     let markerRemoved = false;
+    // 写了一半的新文件没能删掉（release/v3.2.24 Codex 审查第 2 轮 P2 ⚠️ 资金口径）：保留「写入中」标记，否则下次严格读取会接受这份
+    //   不完整的文件，重跑时把里面的记录当成已有记录
+    let incompleteLeft = false;
     try {
       rewriteOpenFile(lockFd, Buffer.from(NEW_BALANCE_SEED_FILE_MARKER, 'utf8'));
       if (!fs.fstatSync(lockFd, { bigint: true }).ino) throw identityUnavailableBalanceSeedFileError(filePath);
@@ -577,7 +592,10 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
           rewriteOpenFile(fd, content);
         } catch (error) {
           // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只删除路径仍指向本次创建的文件时）
-          removeIfSameFile(fd, filePath);
+          if (!removeIfSameFile(fd, filePath) && isSameFile(fd, filePath)) {
+            incompleteLeft = true;
+            throw incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, error);
+          }
           throw error;
         }
         // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效
@@ -594,7 +612,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
           // 改写不了时标记保持「写入中」：下次运行按中断提示，先核对余额种子文件
         }
       }
-      markerRemoved = removeIfSameFile(lockFd, pendingBackupPath);
+      markerRemoved = incompleteLeft ? false : removeIfSameFile(lockFd, pendingBackupPath);
       closeQuietly(lockFd);
     }
     // 余额已写完、只是标记删不掉（如被占用）：照常算成功，标记路径随 backupLeftPath 带出提示用户（下次运行前须处理）
@@ -720,7 +738,8 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
 //   已写完但没能删除的备份（没有时为 ''）。
 function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod } = {}) {
   const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
-  const keyOf = (record) => JSON.stringify([record.merchantId, record.currency, record.billDate]);
+  // 币种按大写比较，与余额校验的比对同一口径（已有 usd 记录时不再补 USD，release/v3.2.24 Codex 审查第 2 轮 P1）；写入的记录保留原写法
+  const keyOf = (record) => JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
   const byKey = new Map(records.map((record) => [keyOf(record), record]));
   const countByKey = new Map();
   records.forEach((record) => countByKey.set(keyOf(record), (countByKey.get(keyOf(record)) || 0) + 1));

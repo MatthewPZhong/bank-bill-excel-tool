@@ -129,6 +129,7 @@ const {
 const {
   assertBalanceRecordsWritable,
   prepareWorkbookTextForWrite,
+  worksheetCellTextLength,
   writeBalanceWorkbook: writeBalanceWorkbookInternal,
   writeWorkbookRows: writeWorkbookRowsInternal
 } = require('./file-service/writers');
@@ -2392,6 +2393,23 @@ function buildMappedRows({
   mappedRows.issues = issues;
   mappedRows.rowMetas = rowMetas;
   mappedRows.headerBreaks = headerBreaks;
+  // release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：余额账单的表头行（含分段重复的表头）在模板列范围内有逐格标记（读取时解码
+  //   有误等）：表头按读错的文本匹配到了模板，可能是另一个渠道的模板（「REF_x4E2D_」读成「REF-」），由调用方整份拒绝。不可枚举
+  if (balanceStatement) {
+    const headerWidth = Array.isArray(sourceHeaders) ? sourceHeaders.length : 0;
+    const headerUnverifiedRowNumbers = [sourceRowNumbers && sourceRowNumbers[0], ...headerBreaks]
+      .filter((rowNumber) => Number.isInteger(rowNumber))
+      .filter((rowNumber) => {
+        const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(rowNumber) : null;
+        if (!(rowMarks instanceof Map)) return false;
+        for (let index = 0; index < headerWidth; index += 1) {
+          const mark = rowMarks.get(sourceColumnOffset + index);
+          if (mark && typeof mark === 'object') return true;
+        }
+        return false;
+      });
+    Object.defineProperty(mappedRows, 'headerUnverifiedRowNumbers', { value: headerUnverifiedRowNumbers, enumerable: false });
+  }
   // v3.2.22：原表表头以下的非空行数（读取器在截取模板列宽、遇汇总行截断之前统计，见 readers.js rowsBelowHeader；
   //   之后的预处理过滤、拆分 / 合并、合计行处理也都不影响它）。映射后没有行时据此区分「原表只有表头」与
   //   「原表有内容、处理后没有输出」（后者沿用原有的过滤规则 / 拆分零输出等提示）。不可枚举，只读不导出
@@ -2774,6 +2792,7 @@ module.exports = {
   transformFileToWorkbook,
   assertBalanceRecordsWritable,
   prepareWorkbookTextForWrite,
+  worksheetCellTextLength,
   writeBalanceWorkbook,
   writeWorkbookRows
 };

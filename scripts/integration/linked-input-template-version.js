@@ -328,8 +328,25 @@ async function run() {
       const sheet2Detected = await detectTableType(onlySheet2, ALL_TABLE_SIGNATURES);
       assert.deepEqual([sheet2Detected.status, sheet2Detected.tableKey, sheet2Detected.reason],
         ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
-      const plainSheet2 = await detectTableType(await writeSecondSheetOnly('渠道对账单-sheet2-正常.xlsx', BANK_STATEMENT.expectedHeaders), ALL_TABLE_SIGNATURES);
+      const plainSheet2File = await writeSecondSheetOnly('渠道对账单-sheet2-正常.xlsx', BANK_STATEMENT.expectedHeaders);
+      const plainSheet2 = await detectTableType(plainSheet2File, ALL_TABLE_SIGNATURES);
       assert.deepEqual([plainSheet2.status, plainSheet2.tableKey], ['matched', 'bank-statement']);
+      // Codex 审查第 2 轮 P1 ⚠️ 资金口径：同时落入金表的银行单，入金表流式入库读同一张 sheet2.xml——落库列含字面转义时整批拒绝
+      //   （FileValidationError，批量导入据此不并入对账），正常文件照常读出
+      const DEPOSIT = LINKED_IMPORT_SIGNATURES.find((signature) => signature.tableKey === 'bank-deposit');
+      const depositValues = DEPOSIT.expectedHeaders.map((header, index) => (header === 'CustomerRef' ? 'REF_x000D_' : `D${index}`));
+      const escapedDeposit = await writeSecondSheetOnly('入金表-sheet2-转义.xlsx', DEPOSIT.expectedHeaders);
+      const depositBook = new ExcelJS.Workbook();
+      await depositBook.xlsx.readFile(escapedDeposit);
+      depositBook.worksheets[0].getRow(2).values = depositValues;
+      await depositBook.xlsx.writeFile(escapedDeposit);
+      assert.deepEqual((await readers.readXlsxSheetMetaLite(escapedDeposit)).worksheetEntryNames, ['xl/worksheets/sheet2.xml']);
+      await assert.rejects(streamLinkedRowsToInsert(escapedDeposit, DEPOSIT, () => {}, (row) => row),
+        (error) => error.name === 'FileValidationError' && /「CustomerRef」列含 Excel 文本转义/.test(error.message));
+      const depositRows = [];
+      const plainDeposit = await writeSecondSheetOnly('入金表-sheet2-正常.xlsx', DEPOSIT.expectedHeaders);
+      const { matched: depositMatched } = await streamLinkedRowsToInsert(plainDeposit, DEPOSIT, (row) => depositRows.push(row), (row) => row);
+      assert.deepEqual([depositMatched, depositRows.length], [true, 1]);
     }],
     ['重建服务（模拟重启）后启用状态保持；恢复默认后回到内置识别', async () => {
       templates = createTemplates();

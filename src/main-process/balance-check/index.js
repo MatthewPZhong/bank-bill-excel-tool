@@ -22,7 +22,9 @@ const {
   readBalanceAdjustmentsStrict,
   resolveBalanceAdjustment
 } = require('../../backend/balance-adjustment-store');
-const { FileValidationError, isWorksheetWritableText, normalizeCell, parseDateValue } = require('../../backend/file-service');
+const {
+  FileValidationError, isWorksheetWritableText, normalizeCell, parseDateValue, worksheetCellTextLength
+} = require('../../backend/file-service');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -229,8 +231,9 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
     if (merchantId && !isWorksheetWritableText(merchantId)) {
       reasons.push('账号含 Excel 工作表写不进的字符（如 U+FFFF），补入后含该账号的余额账单无法导出，请改正账号后重新导入');
     }
-    // 账号超过 Excel 单元格上限（32767 个字符，如 CSV 里误映射的长描述列）：补入后余额工作表写不出来（release/v3.2.24 Codex 审查第 1 轮 P2）
-    if (merchantId && merchantId.length > EXCEL_CELL_TEXT_LIMIT) {
+    // 账号超过 Excel 单元格上限（32767 个字符，如 CSV 里误映射的长描述列）：补入后余额工作表写不出来（release/v3.2.24 Codex 审查第 1 轮 P2）。
+    //   按写出时的文本计算（字面 _xHHHH_ 写出时加保护字符，第 2 轮 P2）
+    if (merchantId && worksheetCellTextLength(merchantId) > EXCEL_CELL_TEXT_LIMIT) {
       reasons.push(`账号超过 Excel 单元格上限（${EXCEL_CELL_TEXT_LIMIT} 个字符），补入后含该账号的余额账单无法导出，请检查账号列的映射后重新导入`);
     }
     // 账号、币种、日期是否都已确认（无法校验的行只有这三项都确认时才挡住同键的其他行，见 consolidateBalanceStatementRows）。
@@ -440,8 +443,10 @@ function consolidateBalanceStatementRows(rows) {
 
 // 余额文件按 账号 + 币种 + 日期 建索引（每个文件只建一次）。同一键有多条记录时（余额管理按 BALANCE_SEED_DUPLICATE 处理的
 // 同一种数据）无法确定按哪一条比对：结果不该取决于文件里的先后顺序，记为无法校验。
+// 币种按大写比较（release/v3.2.24 Codex 审查第 2 轮 P1 ⚠️ 资金口径）：制作网银账单保留源币种的写法（如 usd），余额账单的币种
+//   已换成币种映射表的代码（USD）；按原样比较会把已有的 usd 记录当成缺失再补一条 USD、漏报差额。usd、USD 两条并存时按重复记录处理
 function seedKeyOf(record) {
-  return JSON.stringify([record.merchantId, record.currency, record.billDate]);
+  return JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
 }
 
 function indexSeedRecords(seedRecords) {

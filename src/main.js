@@ -15904,7 +15904,9 @@ function registerBigAccountHandlers() {
       const bankNameParts = splitTemplateName(normalizedName);
       // v3.2.24：无损读取（不校验数值，见 readBalanceAdjustmentsStrict）。文件里有读不出来的记录时不打开页面：
       //   页面只显示读得出来的记录，保存会把其余内容覆盖掉。
-      const allAdjustments = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false });
+      // 位数超出可精确保存范围的附加值按原文给页面（release/v3.2.24 Codex 审查第 2 轮 P1）：显示舍入后的值时，只改同渠道另一行
+      //   并保存也会把舍入值写回；按原文显示，保存时按「位数超出」拒绝，须先改正
+      const allAdjustments = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false, keepSourceValues: true });
       return {
         status: 'success',
         adjustments: allAdjustments.filter(
@@ -16427,6 +16429,22 @@ function buildBalanceCheckSession(inputFilePaths) {
       });
       noteMappingAccounts(config);
       const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
+      // 表头行（含分段重复的表头）有读取时解码有误等无法确认原值的格：表头按读错的文本匹配到模板，可能匹配到另一个渠道的
+      //   余额模板，整份拒绝（release/v3.2.24 Codex 审查第 2 轮 P1 ⚠️ 资金口径）
+      const headerUnverified = Array.isArray(mappedRows.headerUnverifiedRowNumbers) ? mappedRows.headerUnverifiedRowNumbers : [];
+      if (headerUnverified.length > 0) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」第 ${headerUnverified.slice(0, 10).join('、')}${headerUnverified.length > 10 ? ' 等' : ''} 行`
+              + '的表头含无法确认原值的文本（读取时可能解码有误），无法确定它对应哪个余额账单模板。请到源系统核对后重新导出，'
+              + '或用 Excel 打开该文件、另存为 xlsx 后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_HEADER_UNVERIFIED',
+            context: { fileName: path.basename(filePath), headerRowNumbers: headerUnverified.slice(0, 10) },
+            accountValues: failureAccountValues()
+          }
+        };
+      }
       // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
       const summaryBreak = mappedRows.summaryBreak;
       const summaryAccountValues = () => failureAccountValues(extractBalanceStatementRows({
@@ -16446,8 +16464,14 @@ function buildBalanceCheckSession(inputFilePaths) {
           }
         };
       }
-      if (summaryBreak && Array.isArray(summaryBreak.trailingRowNumbers) && summaryBreak.trailingRowNumbers.length > 0) {
-        const trailing = summaryBreak.trailingRowNumbers;
+      // 其后第一列只是带汇总标签字样、不是单独汇总标签的行同样算汇总行之后的内容（release/v3.2.24 Codex 审查第 2 轮 P1）
+      const trailingAfterSummary = summaryBreak ? [
+        ...(Array.isArray(summaryBreak.trailingRowNumbers) ? summaryBreak.trailingRowNumbers : []),
+        ...(Array.isArray(summaryBreak.trailingLabelRows) ? summaryBreak.trailingLabelRows : [])
+          .filter((item) => !isStandaloneSummaryLabel(item.labelText)).map((item) => item.rowNumber)
+      ].sort((left, right) => left - right) : [];
+      if (trailingAfterSummary.length > 0) {
+        const trailing = trailingAfterSummary;
         return {
           error: {
             step: BALANCE_CHECK_IMPORT_STEP,

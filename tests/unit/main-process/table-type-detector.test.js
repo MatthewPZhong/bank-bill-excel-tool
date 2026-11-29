@@ -511,3 +511,32 @@ test.describe('detectTableType — 流式读取失败回退时的转义核对', 
     assert.deepEqual([plainResult.status, plainResult.tableKey], ['matched', 'bank-statement']);
   });
 });
+
+// release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：表头不精确命中（如某列写成布尔值）、靠指纹识别为按流式口径读取的表时，
+//   扫描范围内有字面转义（读取时还原成列名）的格：实际读取可能把它当作 CustomerRef，按无法确认表头返回；没有这类格照常识别
+test.describe('detectTableType — 指纹识别时核对无法确认原值的格', () => {
+  const ExcelJS = require('exceljs');
+
+  async function writeExcelJs(name, rows) {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('渠道对账单');
+    rows.forEach((row) => sheet.addRow(row));
+    const filePath = path.join(tmpDir, name);
+    await book.xlsx.writeFile(filePath);
+    return filePath;
+  }
+
+  test('布尔列名 + 字面 CustomerR_x0065_f → 无法确认；只有布尔列名 → matched', async () => {
+    const headers = BANK_STATEMENT_SIGNATURE.expectedHeaders;
+    const values = headers.map((_header, index) => `S${index}`);
+    const lastIndex = headers.length - 1;
+    const withBoolean = (rename) => headers.map((header, index) => {
+      if (index === lastIndex) return true;
+      return rename && header === 'CustomerRef' ? 'CustomerR_x0065_f' : header;
+    });
+    const escaped = await detectTableType(await writeExcelJs('bool-escaped.xlsx', [withBoolean(true), values]), ALL_TABLE_SIGNATURES);
+    assert.deepEqual([escaped.status, escaped.tableKey, escaped.reason], ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+    const plain = await detectTableType(await writeExcelJs('bool-plain.xlsx', [withBoolean(false), values]), ALL_TABLE_SIGNATURES);
+    assert.deepEqual([plain.status, plain.tableKey], ['matched', 'bank-statement']);
+  });
+});

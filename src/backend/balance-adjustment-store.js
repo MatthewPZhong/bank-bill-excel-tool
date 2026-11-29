@@ -81,8 +81,9 @@ function isValidEffectiveDate(value) {
 //   差额，后者按字符串比较时会错误地参与或跳过扣回。这类记录页面读得出来，可以在页面上改正。
 // 只有明确的「文件不存在」（ENOENT）按没有附加值；目录不可访问、路径上有同名的普通文件（ENOTDIR）、权限不足等读不了的
 //   情况报错，不当成没有附加值。
-// keepSourceValues（【余额附加值】保存时读取其他渠道的记录用）：返回的附加值取文件里的原文——文本原样，数字的原文不能被数值
-//   精确保存时（100.004999999999999999 读成 100.005）改为原文文本；不改写其他渠道附加值的原文（release/v3.2.24 Codex 审查第 1 轮 P1）
+// keepSourceValues（【余额附加值】页面的读取与保存）：附加值原文不能被数值精确保存时（100.004999999999999999 读成 100.005）
+//   返回原文（文本原样，JSON 数字取文件里的写法），其余照常返回数值。保存时其他渠道的这类附加值原样写回（release/v3.2.24 Codex
+//   审查第 1 轮 P1）；页面显示原文，用户改正前保存会被拒绝，不会把舍入后的值写回（第 2 轮 P1）
 function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true, keepSourceValues = false } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
   let content;
@@ -177,9 +178,11 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
   if (keepSourceValues) {
     return records.map((record, index) => {
       const raw = parsed[index].adjustmentValue;
-      if (typeof raw !== 'number') return { ...record, adjustmentValue: raw };
-      const sourceText = numberSources.has(parsed[index]) ? numberSources.get(parsed[index]) : null;
-      return { ...record, adjustmentValue: typeof sourceText === 'string' && !isLosslessDecimalText(sourceText, raw) ? sourceText : raw };
+      const sourceText = typeof raw === 'number'
+        ? (numberSources.has(parsed[index]) ? numberSources.get(parsed[index]) : null)
+        : normalizeCell(raw).replaceAll(',', '');
+      if (typeof sourceText === 'string' && isLosslessDecimalText(sourceText, record.adjustmentValue)) return record;
+      return { ...record, adjustmentValue: typeof raw === 'number' && typeof sourceText === 'string' ? sourceText : raw };
     });
   }
   return records;

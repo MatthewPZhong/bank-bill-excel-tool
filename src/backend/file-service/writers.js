@@ -45,6 +45,12 @@ const WORKSHEET_LITERAL_ESCAPE_PATTERN = /_(?=[xX][0-9A-Fa-f]{4})/g;
 //   列出行号与列名（不写文件名：内部文件名可能含账号），不交付无法打开或被改写的文件（网银账单生成已在映射阶段按源行拒绝，
 //   这里兜底其他调用方）。
 
+// 文本按上面的规则写进工作表后的长度（读取库按这个长度核对单元格上限 32767；控制字符的 _xHHHH_ 编码不计入）。
+//   余额校验补入前据此核对账号能否写进之后的余额工作簿（release/v3.2.24 Codex 审查第 2 轮 P2）
+function worksheetCellTextLength(text) {
+  return String(text).replace(WORKSHEET_LITERAL_ESCAPE_PATTERN, '_x005F_').length;
+}
+
 // 收集工作簿里无法原样写入的文本，不改动工作簿。按工作表、行、列排序后只保留前 N 处（大批出错时不随错误数占用内存）。
 //   列名取表头原文（转义前），多张工作表时带上表名
 function collectUnwritableWorkbookText(workbook) {
@@ -425,6 +431,7 @@ module.exports = {
   applyExportFieldFormats,
   buildNumericCellValue,
   prepareWorkbookTextForWrite,
+  worksheetCellTextLength,
   writeBalanceWorkbook,
   writeWorkbookRows
 };

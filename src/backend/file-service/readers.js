@@ -2435,12 +2435,40 @@ function markNumberDisplayTextCells(sheet, specials) {
 // 文本型工作簿（扩展名为 .xls / .xlsx 的非 OLE2 / ZIP 文件）的实际格式。只核对能正向识别、能证明原文的两种：
 //   HTML 表格、分隔符文本（首行含制表符、逗号、分号或竖线，或以 sep= 声明分隔符）；其他（Excel 2003 XML、SYLK、DIF、
 //   SocialCalc、RTF、固定宽度文本、含 NUL 字节的二进制格式、UTF-16 等）整张表不参与查重。按 latin1 看字节，不丢失任何字节。
-// 网页表格的字符引用写法（&#20013;、&#x4e2d;、&nbsp; 等）：读取库读出来仍是这种写法时，原值无法确认
-const HTML_CHARACTER_REFERENCE_PATTERN = /&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/i;
+// 网页按旧写法还原的不带分号的实体名（HTML 规范的 legacy 列表，区分大小写；&copy1 在网页里是「©1」）
+const HTML_LEGACY_ENTITY_NAMES = Object.freeze([
+  'AElig', 'AMP', 'Aacute', 'Acirc', 'Agrave', 'Aring', 'Atilde', 'Auml', 'COPY', 'Ccedil', 'ETH', 'Eacute', 'Ecirc', 'Egrave',
+  'Euml', 'GT', 'Iacute', 'Icirc', 'Igrave', 'Iuml', 'LT', 'Ntilde', 'Oacute', 'Ocirc', 'Ograve', 'Oslash', 'Otilde', 'Ouml',
+  'QUOT', 'REG', 'THORN', 'Uacute', 'Ucirc', 'Ugrave', 'Uuml', 'Yacute', 'aacute', 'acirc', 'acute', 'aelig', 'agrave', 'amp',
+  'aring', 'atilde', 'auml', 'brvbar', 'ccedil', 'cedil', 'cent', 'copy', 'curren', 'deg', 'divide', 'eacute', 'ecirc', 'egrave',
+  'eth', 'euml', 'frac12', 'frac14', 'frac34', 'gt', 'iacute', 'icirc', 'iexcl', 'igrave', 'iquest', 'iuml', 'laquo', 'lt',
+  'macr', 'micro', 'middot', 'nbsp', 'not', 'ntilde', 'oacute', 'ocirc', 'ograve', 'ordf', 'ordm', 'oslash', 'otilde', 'ouml',
+  'para', 'plusmn', 'pound', 'quot', 'raquo', 'reg', 'sect', 'shy', 'sup1', 'sup2', 'sup3', 'szlig', 'thorn', 'times', 'uacute',
+  'ucirc', 'ugrave', 'uml', 'uuml', 'yacute', 'yen', 'yuml'
+]);
+// 网页表格的字符引用写法（&#20013;、&#x4e2d;、&copy;，数字引用与上面的实体名不带分号也算）：读取库读出来仍是这种写法时，原值
+//   无法确认（release/v3.2.24 Codex 审查第 2 轮：不带分号的写法同样核对；「A&B」这类不构成引用的写法照常读取）
+const HTML_CHARACTER_REFERENCE_PATTERN = new RegExp(`&(?:#|[A-Za-z][A-Za-z\\d]*;|${HTML_LEGACY_ENTITY_NAMES.join('|')})`);
+// 读取库不区分大小写还原的五个基本实体与 &nbsp;：网页按大小写区分，&Gt; 是「≫」、&Lt; 是「≪」，&Amp;、&APOS;、&NBSP; 不是实体
+//   （按原样显示），读取库却读成 >、<、&、'、空格（Codex 审查第 2 轮 P1 ⚠️ 资金口径）。原文里出现这类写法时，含对应字符的格
+//   无法确认原值。值为读取库还原出的字符
+const HTML_CASE_FOLDED_ENTITY_CHARS = Object.freeze({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' });
+const HTML_EXACT_ENTITY_NAMES = new Set(['amp', 'lt', 'gt', 'quot', 'apos', 'nbsp', 'AMP', 'LT', 'GT', 'QUOT']);
 
-// 网页表格是否声明 UTF-8 编码（<meta charset="utf-8"> 或 http-equiv 的 content="…; charset=utf-8"；按开头一段判断）
+function htmlMisdecodedEntityChars(latinText) {
+  const chars = new Set();
+  const pattern = /&(amp|lt|gt|quot|apos|nbsp);/gi;
+  let match;
+  while ((match = pattern.exec(latinText))) {
+    if (!HTML_EXACT_ENTITY_NAMES.has(match[1])) chars.add(HTML_CASE_FOLDED_ENTITY_CHARS[match[1].toLowerCase()]);
+  }
+  return chars;
+}
+
+// 网页表格是否声明 UTF-8 编码（<meta charset="utf-8"> 或 http-equiv 的 content="…; charset=utf-8"；按开头一段判断）。
+//   注释里的声明不算（release/v3.2.24 Codex 审查第 2 轮 P1：GBK 网页的注释里留着旧的 <meta charset="utf-8">）
 function htmlDeclaresUtf8(latinText) {
-  const head = latinText.slice(0, 8192);
+  const head = latinText.slice(0, 65536).replace(/<!--[\s\S]*?(?:-->|$)/g, '').slice(0, 8192);
   const declared = /<meta\b[^>]*?charset\s*=\s*["']?\s*([\w.:-]+)/i.exec(head);
   return Boolean(declared) && /^utf-?8$/i.test(declared[1]);
 }
@@ -2600,6 +2628,7 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
   //   十六进制等字符引用（<td>A&#x4e2d;B</td> 读成字面 A&#x4e2d;B），两次读取结果相同、核对不出来。没有 UTF-8 BOM、也没有
   //   声明 UTF-8 编码的网页里含中文等非英文字符的格，以及读出来仍含字符引用写法的格，记为无法确认
   const htmlUtf8 = kind === 'html' && (utf8Bom || htmlDeclaresUtf8(latinText));
+  const htmlMisdecoded = kind === 'html' ? htmlMisdecodedEntityChars(latinText) : new Set();
   const isBlank = (cell) => !cell || cell.t === 'z' || cell.v === undefined || cell.v === null || String(cell.v) === '';
   const hasReplacement = (cell) => Boolean(cell) && typeof cell.v === 'string'
     && (cell.v.includes('\uFFFD') || (!utf8Bom && cell.v.includes('\u00EF\u00BF\u00BD')));
@@ -2622,7 +2651,8 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
         continue;
       }
       if (strictEncoding && kind === 'html') {
-        if ([typed, raw].some((item) => item && typeof item.v === 'string' && HTML_CHARACTER_REFERENCE_PATTERN.test(item.v))) {
+        if ([typed, raw].some((item) => item && typeof item.v === 'string' && (HTML_CHARACTER_REFERENCE_PATTERN.test(item.v)
+          || [...htmlMisdecoded].some((char) => item.v.includes(char))))) {
           specials.markCell(r, c, { unknownValue: '网页表格中的字符引用（&#…; 等）无法确认原值' });
           continue;
         }
@@ -4491,14 +4521,18 @@ function collectMatchedRows({
     }
 
     if (index > 0 && isSummaryLabelCell(normalizedCells[0])) {
-      const trailingRowNumbers = tailRows.slice(index + 1)
-        .filter((laterRow) => {
-          const cells = laterRow.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
-          return (isRowMeaningful(cells) || hasMarkedCellInRange(laterRow)) && !isSummaryLabelCell(cells[0]);
-        })
-        .map((laterRow) => laterRow.rowNumber);
+      const trailingRowNumbers = [];
+      // 其后第一列带汇总标签字样的行另记原文（release/v3.2.24 Codex 审查第 2 轮 P1）：余额校验只把单独的汇总标签当汇总行，
+      //   备注里带这些字样的（「本月总收入金额调整」）可能是一条余额，同样算汇总行之后的内容
+      const trailingLabelRows = [];
+      tailRows.slice(index + 1).forEach((laterRow) => {
+        const cells = laterRow.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
+        if (!isRowMeaningful(cells) && !hasMarkedCellInRange(laterRow)) return;
+        if (isSummaryLabelCell(cells[0])) trailingLabelRows.push({ rowNumber: laterRow.rowNumber, labelText: normalizeCell(cells[0]) });
+        else trailingRowNumbers.push(laterRow.rowNumber);
+      });
       // labelText：该行第一列的原文（余额校验核对是不是单独的汇总标签，见 balance-check isStandaloneSummaryLabel）
-      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers, labelText: normalizeCell(normalizedCells[0]) };
+      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers, trailingLabelRows, labelText: normalizeCell(normalizedCells[0]) };
       break;
     }
 
@@ -4932,8 +4966,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
 // 含未配对的代理项：XLSX、CSV 读出的表头与保存的模板表头都不可能含有，不会与任何可配置的列名相等（Codex 第九轮 P3）
 const UNVERIFIABLE_CELL_TEXT = '\uD800（无法确认原值的文本）';
 
-// sheetEntryName：要读取的 worksheet 包内路径（缺省 sheet1.xml，见 readXlsxStreamed）
-async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false, sheetEntryName } = {}) {
+// singleSheetFallback：包内没有 sheet1.xml、只有一个 worksheet 时改读它（见 readXlsxStreamed）
+async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false, singleSheetFallback = false } = {}) {
   ensureSupportedFile(filePath);
 
   if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
@@ -4958,7 +4992,7 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
         rows.push(trimmed);
       }
     },
-    { colCount: maxColCount, maxRows, decodeTextEscapes, ...(sheetEntryName ? { sheetEntryName } : {}) }
+    { colCount: maxColCount, maxRows, decodeTextEscapes, singleSheetFallback }
   );
 
   return decodeTextEscapes ? { rows, truncated: !!truncated, unmarkedRows } : { rows, truncated: !!truncated };
@@ -4969,7 +5003,7 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
 //      bookSheets:true 对 65 万行大文件仍会全量解压 → 撞 ~4GB RSS；本函数 JSZip 只读 workbook.xml 小 entry，
 //      峰值与 readMeaningfulRowsHead 同量级，不 OOM）。
 //   返回 { sheetNames, worksheetEntryCount, worksheetEntryNames }：sheetNames 顺序与 SheetJS SheetNames 一致（同读 workbook.xml）；
-//   worksheetEntryNames 为包内 worksheet 路径（物理单工作表时类型识别按它流式读取）。
+//   worksheetEntryNames 为包内 worksheet 路径。
 //   解析失败（非 zip / 缺 workbook.xml / 损坏）抛错，由调用方回退 SheetJS listSheetNames。
 async function readXlsxSheetMetaLite(filePath) {
   const buffer = await fs.promises.readFile(filePath);

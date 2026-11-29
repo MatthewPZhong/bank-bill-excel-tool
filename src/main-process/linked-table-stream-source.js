@@ -70,6 +70,8 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
   const storedSources = new Set(storedSourceHeaders(expected, xform));
   let colOffset = -1;
 
+  // release/v3.2.24：唯一工作表不叫 sheet1.xml 时读它（与类型识别、模板预检同一张表），落库列含转义照常整批拒绝；否则读取报普通
+  //   错误，「导入文件」里同时落入金表的银行单会带着库里的旧入金记录并入对账（Codex 审查第 2 轮 P1 ⚠️ 资金口径）
   await readXlsxStreamed(filePath, (cells, _rowIdx, textInfo) => {
     const row = Array.isArray(cells) ? cells : [];
     const unverifiable = textInfo && textInfo.unverifiableColumns.length ? new Set(textInfo.unverifiableColumns) : null;
@@ -147,7 +149,7 @@ async function streamLinkedRowsToInsert(filePath, signature, insertOne, transfor
     insertOne(xform(obj));
     // v3.2.22 B113：与非流式读取（SheetJS）同样还原 OOXML 文本转义，同一笔交易两条路径导入得到同一个 BizId；
     //   表头识别（table-type-detector）与模板文件预检（input-structures）用同一选项
-  }, { colCount: expected.length, decodeTextEscapes: true });
+  }, { colCount: expected.length, decodeTextEscapes: true, singleSheetFallback: true });
 
   return { matched: colOffset >= 0 };
 }

@@ -312,6 +312,22 @@ test('比对：附加值有超过两位小数时「通过发生额计算」的�
   assert.deepEqual(written, []);
 });
 
+// release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：制作网银账单保留源币种写法（usd），余额账单的币种是映射后的代码（USD）：
+//   按大写比较，已有 usd 记录时比对差额、不再补一条 USD；usd、USD 两条并存时按重复记录无法校验
+test('币种大小写：已有 usd 记录时按同一键比对、不补入；usd 与 USD 并存时无法校验', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'usd', '2026-11-26', 100, '账单里的余额');
+  const first = runBalanceCheck({ items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 110)]), storageRoot });
+  assert.deepEqual(first.results.map((result) => [result.status, result.difference]), [[BALANCE_CHECK_STATUS.mismatched, 10]]);
+  assert.deepEqual(first.written, []);
+  assert.equal(readBalanceSeedRecords(storageRoot, '中行').length, 1);
+
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');
+  const second = runBalanceCheck({ items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 100)]), storageRoot });
+  assert.deepEqual(second.results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid]);
+  assert.deepEqual(second.written, []);
+});
+
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {
   const storageRoot = createStorage(t);
   seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');
@@ -929,6 +945,20 @@ test('账号超过 32767 个字符：记为无法校验、不补入；正好 327
     [BALANCE_CHECK_STATUS.added, false]
   ]);
   assert.deepEqual(written.map((record) => record.merchantId.length), [32767]);
+});
+
+// release/v3.2.24（Codex 审查第 2 轮 P2）：按写出时的文本计算长度——字面 _x0041_ 写出时下划线写成 _x005F_，原文 32767 个字符写出后超限
+test('账号含字面 _xHHHH_：按写出时加了保护字符的长度核对单元格上限', (t) => {
+  const storageRoot = createStorage(t);
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', `${'A'.repeat(32760)}_x0041_`, 'USD', 100), statementRow('2026-11-26', `${'B'.repeat(32754)}_x0041_`, 'USD', 100)]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, /单元格上限/.test(result.note || '')]), [
+    [BALANCE_CHECK_STATUS.invalid, true],
+    [BALANCE_CHECK_STATUS.added, false]
+  ]);
+  assert.deepEqual(written.map((record) => record.merchantId.length), [32761]);
 });
 
 // Codex 审查第 10 轮：Σ 转小写是 σ、ς 不变，不区分大小写的卷上 Σ.json 与 ς.json 是同一个文件，同批出现时同样按文件名冲突处理

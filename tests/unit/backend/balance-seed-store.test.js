@@ -383,6 +383,15 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
   } = require('../../../src/backend/balance-seed-store');
   const incoming = (merchantId, billDate, endBalance, currency = 'USD') => ({ templateName: '工商-上海', merchantId, currency, billDate, endBalance });
 
+  // release/v3.2.24（Codex 审查第 2 轮 P1）：写入前复查按大写比较币种，已有 usd 记录时不再追加 USD
+  test('写入前复查：币种按大写比较，已有 usd 记录时交回调用方、不追加', () => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100, 'usd'), generationMethod: '人工录入', overwrite: true });
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6222', '2026-11-26', 110, 'USD')], { generationMethod: '余额账单' });
+    assert.deepEqual(outcome.written, []);
+    assert.deepEqual(outcome.existing.map((item) => [item.record.currency, item.record.endBalance, item.recordCount]), [['usd', 100, 1]]);
+    assert.deepEqual(readBalanceSeedRecords(tmpRoot, '工商').map((record) => record.currency), ['usd']);
+  });
+
   test('只追加缺失的记录，已有记录与本批内重复的交回调用方；一次写入', () => {
     upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
     const before = readBalanceSeedRecords(tmpRoot, '工商')[0];
@@ -702,6 +711,44 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
       (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /已完整写入/.test(error.message)
         && /请不要删除它，只删除这个标记/.test(error.message) && !/删除余额种子文件（如有）/.test(error.message));
     assert.equal(readBalanceSeedRecords(tmpRoot, '工商').length, 1, '余额种子文件完整');
+  });
+
+  // release/v3.2.24（Codex 审查第 2 轮 P2 ⚠️ 资金口径）：首次创建写盘失败、写了一半的文件删不掉时保留「写入中」标记，
+  //   下次严格读取不接受这份不完整的文件
+  test('首次创建写盘失败且新文件删不掉：保留标记并带出两个路径，下次读取按中断提示', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    const originalFsync = fs.fsyncSync;
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      originalFsync(fd);
+      if (fs.existsSync(filePath) && fs.fstatSync(fd).ino === fs.statSync(filePath).ino) throw Object.assign(new Error('模拟写盘失败'), { code: 'EIO' });
+    });
+    const originalRm = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (target, ...rest) => {
+      if (target === filePath) throw Object.assign(new Error('被占用'), { code: 'EBUSY' });
+      return originalRm(target, ...rest);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /模拟写盘失败/.test(error.message) && /没能删除/.test(error.message)
+        && error.detailLines.some((line) => line.includes(filePath)) && error.detailLines.some((line) => line.includes(pendingPath))
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(filePath), true);
+    assert.equal(fs.existsSync(pendingPath), true);
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /首次补入/.test(error.message));
+    // 删得掉时照常清理：不留文件和标记
+    fs.rmSync(pendingPath);
+    fs.rmSync(filePath);
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      originalFsync(fd);
+      if (fs.existsSync(filePath) && fs.fstatSync(fd).ino === fs.statSync(filePath).ino) throw Object.assign(new Error('模拟写盘失败'), { code: 'EIO' });
+    });
+    assert.throws(() => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }), /模拟写盘失败/);
+    t.mock.restoreAll();
+    assert.equal(fs.existsSync(filePath), false);
+    assert.equal(fs.existsSync(pendingPath), false);
   });
 
   test('文件系统不提供文件编号（ino 为 0）：不改动余额文件；带 BOM 的种子文件无损读取报错', (t) => {

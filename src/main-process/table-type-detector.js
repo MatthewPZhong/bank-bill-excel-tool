@@ -222,16 +222,16 @@ function splitByReadMode(signatures) {
 //     避免因找不到 sheet1.xml 误报；回退失败再按「该 sheet 无内容」返回 null。
 //   useStreaming=false（多 sheet / CSV / xls）：维持 readRowsWithMetadata([]) 全量读（行为不变）。
 //   返回的 rows 两路径同构（trimTrailingEmptyCells + 过滤全空行），L1/L2/列宽守卫逻辑一致。
-// sheetEntryName：物理单工作表在包内的路径（release/v3.2.24：唯一工作表不叫 sheet1.xml 时按实际路径流式读取，不再回退
-//   SheetJS 后跳过表头核对，Codex 审查第 1 轮 P1）
-async function readSheetMeaningfulRows(filePath, sheetName, useStreaming, sheetEntryName) {
+async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
   if (useStreaming) {
     try {
       const result = await readers.readMeaningfulRowsHead(filePath, HEAD_STREAM_PHYSICAL_ROWS, {
         maxColCount: HEAD_STREAM_MAX_COL_COUNT,
         // v3.2.22 B113：与链接表流式导入同样还原 OOXML 文本转义（表头与入库按同一口径读取）
         decodeTextEscapes: true,
-        ...(sheetEntryName ? { sheetEntryName } : {})
+        // release/v3.2.24：唯一工作表不叫 sheet1.xml 时读它（与链接表流式入库、模板预检同一张表），不再回退 SheetJS 后跳过表头核对
+        //   （Codex 审查第 1 轮 P1）
+        singleSheetFallback: true
       });
       const rows = Array.isArray(result.rows) ? result.rows : [];
       return rows.length > 0 ? { rows, arrayRows: Array.isArray(result.unmarkedRows) ? result.unmarkedRows : rows } : null;
@@ -271,8 +271,8 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming, sheetE
 }
 
 // 在单个 sheet 上跑 L1，返回 { matchedKeys, meaningfulRows }；meaningfulRows=null 表示该 sheet 无内容。
-async function detectInSheet(filePath, signatures, sheetName, useStreaming, sheetEntryName) {
-  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming, sheetEntryName);
+async function detectInSheet(filePath, signatures, sheetName, useStreaming) {
+  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
   if (sheet === null || sheet.rows.length === 0) {
     return { matchedKeys: [], meaningfulRows: null };
   }
@@ -332,8 +332,6 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
   const ext = path.extname(filePath).toLowerCase();
   let sheetNames = null;
   let useStreaming = false;
-  // 物理单工作表在包内的路径（不叫 sheet1.xml 时按它流式读取表头，见 readSheetMeaningfulRows）
-  let streamSheetEntry = null;
 
   if (ext === '.xlsx') {
     try {
@@ -343,7 +341,6 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
         // 物理单 sheet → 流式头部识别（大文件核心路径）；sheetNames 取 lite 解析出的唯一名字。
         sheetNames = [meta.sheetNames[0]];
         useStreaming = true;
-        streamSheetEntry = Array.isArray(meta.worksheetEntryNames) ? meta.worksheetEntryNames[0] : null;
       } else {
         // 多 sheet（或 lite 名字解析异常）→ 走 SheetJS 全量逐 sheet（保持 F4 行为不变）。
         sheetNames = readers.listSheetNames(filePath);
@@ -395,7 +392,7 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
   for (const sheetName of sheetNames) {
     let perSheet;
     try {
-      perSheet = await detectInSheet(filePath, signatures, sheetName, useStreaming, streamSheetEntry);
+      perSheet = await detectInSheet(filePath, signatures, sheetName, useStreaming);
     } catch (error) {
       // L1 内部抛出的「真·读错」（非未匹配）→ 整个文件判 read-error。
       //   O-6：reason='read-failed'（读取阶段异常，非空文件），带回原始 message 供 handler 提示。
@@ -513,6 +510,23 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
     };
   }
   if (globalBest.tableKey && globalBest.score >= globalBest.minScore) {
+    // release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：按流式口径识别的表靠指纹命中时，实际读取（银行对账单按 SheetJS、链接表
+    //   按当前版本）选中的表头行无法在这里逐列核对：扫描范围内有无法确认原值或还原了转义的格（如布尔列名让整行不精确命中、另一列
+    //   为字面「CustomerR_x0065_f」）时，该格可能被读成某个列名，按无法确认表头返回
+    if (!isArrayReadSignature(fuzzySignature)) {
+      const entry = sheetRowsCache.find((item) => item.sheetName === globalBest.sheetName);
+      const scanned = entry ? entry.rows.slice(0, L2_HEADER_SCAN_ROWS) : [];
+      if (scanned.some((row) => Array.isArray(row) && row.includes(readers.UNVERIFIABLE_CELL_TEXT))) {
+        return {
+          tableKey: globalBest.tableKey,
+          score: globalBest.score,
+          status: 'structure-mismatch',
+          reason: 'unverifiable-header',
+          sheetName: globalBest.sheetName,
+          headerCandidates: buildHeaderCandidates((item) => item.rows)
+        };
+      }
+    }
     return {
       tableKey: globalBest.tableKey,
       score: globalBest.score,

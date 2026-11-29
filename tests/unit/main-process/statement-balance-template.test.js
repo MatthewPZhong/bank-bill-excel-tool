@@ -191,6 +191,30 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
   const names = ['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'];
   const unverified = loadMainFunctions(names, deps({})).buildBalanceCheckSession(['/a/sheet.xlsx']);
   assert.equal(unverified.error.errorCode, 'BALANCE_CHECK_SHEET_UNVERIFIED');
+  // release/v3.2.24（Codex 审查第 2 轮 P1）：表头行有无法确认原值的格时整份拒绝（可能匹配到另一个渠道的余额模板）
+  const headerUnverified = loadMainFunctions(names, deps({
+    buildBalanceCheckMappedRows: () => Object.defineProperty(
+      Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }),
+      'headerUnverifiedRowNumbers', { value: [1, 7], enumerable: false }
+    )
+  })).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  assert.equal(headerUnverified.error.errorCode, 'BALANCE_CHECK_HEADER_UNVERIFIED');
+  assert.match(headerUnverified.error.message, /第 1、7 行的表头含无法确认原值的文本/);
+  // release/v3.2.24（Codex 审查第 2 轮 P1）：首个汇总行之后，第一列只是带汇总标签字样的行算汇总行之后的内容，整份拒绝；
+  //   单独的汇总标签行照常略过
+  const { isStandaloneSummaryLabel } = require('../../../src/main-process/balance-check');
+  const withSummary = (trailingLabelRows) => loadMainFunctions(names, deps({
+    isStandaloneSummaryLabel,
+    buildBalanceCheckMappedRows: () => Object.defineProperty(
+      Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }),
+      'summaryBreak', { value: { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows, labelText: '总收入金额：12' }, enumerable: false }
+    )
+  })).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  const remarkAfter = withSummary([{ rowNumber: 4, labelText: '本月总收入金额调整' }]);
+  assert.equal(remarkAfter.error.errorCode, 'BALANCE_CHECK_ROWS_AFTER_SUMMARY');
+  assert.match(remarkAfter.error.message, /其后还有 1 行有内容（第 4 行）/);
+  const labelsOnly = withSummary([{ rowNumber: 4, labelText: '总支出金额' }]);
+  assert.notEqual(labelsOnly.error && labelsOnly.error.errorCode, 'BALANCE_CHECK_ROWS_AFTER_SUMMARY');
   assert.match(unverified.error.message, /工作表写法无法核对，读取时可能漏掉单元格或整行/);
   let thrown = null;
   try {

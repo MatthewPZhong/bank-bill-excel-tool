@@ -402,18 +402,26 @@ async function run() {
     ]);
     const summaryRead = readBalanceStatement(database, balanceTemplate.id, summaryFile);
     assertEq([summaryRead.rows.map((row) => row.merchantId), summaryRead.mappedRows.summaryBreak], [
-      ['M016'], { rowNumber: 3, trailingRowNumbers: [5], labelText: '总收入笔数' }
+      ['M016'], { rowNumber: 3, trailingRowNumbers: [5], trailingLabelRows: [{ rowNumber: 4, labelText: '总支出金额' }], labelText: '总收入笔数' }
     ], 'Step7.汇总行之后还有余额行：带出汇总行位置、第一列原文与未读取的行号');
     const tailSummaryFile = path.join(dir, '中行余额账单-表尾汇总.xlsx');
     writeXlsx(tailSummaryFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入笔数', '', '', 3], ['总支出金额', '', '', 4]]);
     assertEq(readBalanceStatement(database, balanceTemplate.id, tailSummaryFile).mappedRows.summaryBreak,
-      { rowNumber: 3, trailingRowNumbers: [], labelText: '总收入笔数' }, 'Step7.汇总行在表尾：其后没有未读取的内容');
+      { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [{ rowNumber: 4, labelText: '总支出金额' }], labelText: '总收入笔数' },
+      'Step7.汇总行在表尾：其后只有汇总标签行');
     // 表尾一条完整的余额，第一列（日期列）恰好写成带汇总标签字样的备注：读取同样在此停止，第一列原文带出，主进程据此整份拒绝
     //   （release/v3.2.24 Codex 审查第 1 轮 P1，见 balance-check isStandaloneSummaryLabel）
     const remarkFile = path.join(dir, '中行余额账单-备注带标签.xlsx');
     writeXlsx(remarkFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['本月总收入金额调整', 'M018', 'USD', 120]]);
     assertEq(readBalanceStatement(database, balanceTemplate.id, remarkFile).mappedRows.summaryBreak,
-      { rowNumber: 3, trailingRowNumbers: [], labelText: '本月总收入金额调整' }, 'Step7.备注带汇总标签字样：带出第一列原文');
+      { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [], labelText: '本月总收入金额调整' }, 'Step7.备注带汇总标签字样：带出第一列原文');
+    // 首个汇总行之后，第一列是带汇总标签字样的备注、其余列是完整余额的行：单独记出第一列原文，主进程按不是单独汇总标签的
+    //   行整份拒绝（release/v3.2.24 Codex 审查第 2 轮 P1）
+    const laterRemarkFile = path.join(dir, '中行余额账单-汇总后备注带标签.xlsx');
+    writeXlsx(laterRemarkFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入金额：12', '', '', ''], ['本月总收入金额调整', 'M019', 'USD', 99]]);
+    assertEq(readBalanceStatement(database, balanceTemplate.id, laterRemarkFile).mappedRows.summaryBreak,
+      { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [{ rowNumber: 4, labelText: '本月总收入金额调整' }], labelText: '总收入金额：12' },
+      'Step7.汇总行之后备注带标签字样的余额行：单独记出第一列原文');
     assertEq(strict.mappedRows.summaryBreak, null, 'Step7.没有汇总行');
 
     // 余额账单没有币种列：Currency 不映射，币种取账户映射里该账户号的无币种兜底币种；取不到的行缺币种

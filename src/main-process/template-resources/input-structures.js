@@ -115,9 +115,10 @@ function linkedRuntimeHeaders(headerRow, streaming) {
     };
     const sheetJs = pick(readRowsWithMetadata(filePath, []).rows);
     // 只在导入实际走流式读取时核对流式读法：该表经流式入库，且文件是物理单表的 .xlsx（多工作表文件导入时不走流式）。
-    //   走流式时读取失败（如唯一的工作表不在 sheet1.xml）导入同样失败，原样报错、预检不通过（Codex 第十八、十九轮 P2）
+    //   走流式时读取失败导入同样失败，原样报错、预检不通过（Codex 第十八、十九轮 P2）；唯一的工作表不在 sheet1.xml 时导入与
+    //   预检都改读它（release/v3.2.24）
     if (!streaming || !(await isStreamingImportXlsx(filePath))) return [sheetJs];
-    const streamed = pick((await readMeaningfulRowsHead(filePath, headerRow + 20, { decodeTextEscapes: true })).rows);
+    const streamed = pick((await readMeaningfulRowsHead(filePath, headerRow + 20, { decodeTextEscapes: true, singleSheetFallback: true })).rows);
     if (JSON.stringify(streamed) === JSON.stringify(sheetJs)) return [sheetJs];
     // 两种读法结果不同：导入文件格式不同时读出的列名不同，不一致的列标出两种结果（必与快照不同，预检不通过）。
     const width = Math.max(sheetJs.length, streamed.length);
@@ -194,8 +195,9 @@ async function bankDepositStreamHeaderRow(filePath) {
   const { readMeaningfulRowsHead } = require('../../backend/file-service/readers');
   const { normalizeCell } = require('../../backend/file-service/common');
   if (!(await isStreamingImportXlsx(filePath))) return null;
-  // 导入时按单表走流式读取：读取失败（如唯一的工作表不在 sheet1.xml）时导入同样失败，原样抛出、预检不通过（Codex 第十八轮 P2）
-  const { rows } = await readMeaningfulRowsHead(filePath, 21, { decodeTextEscapes: true });
+  // 导入时按单表走流式读取：读取失败时导入同样失败，原样抛出、预检不通过（Codex 第十八轮 P2）；唯一的工作表不在 sheet1.xml 时
+  //   导入与预检都改读它（release/v3.2.24）
+  const { rows } = await readMeaningfulRowsHead(filePath, 21, { decodeTextEscapes: true, singleSheetFallback: true });
   const row = (rows[0] || []).map((cell) => normalizeCell(cell));
   while (row.length && row[row.length - 1] === '') row.pop();
   return row;
