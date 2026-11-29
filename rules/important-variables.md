@@ -553,7 +553,7 @@
   - 持久化值：`账单里的余额`、`通过发生额计算`（生成结果，已含余额附加值，作上一日余额时先扣回）；`人工录入`、`余额账单`（银行原值，不扣回，可作断档锚点，同日生成结果与之不一致时须确认替换）。
   - `账单里的余额` 只在界面、提示、活动日志里显示为「明细账单里的余额」，**持久化值不得改**：主进程按该字符串精确比较决定是否扣回附加值，改值会让旧种子（及降级后旧版本读到的新种子）按银行原值处理，附加值重复叠加。
   - 新增生成方式时须同时决定它属于哪一类，并核对 `statementSeedOriginalBalance`、`indexManualBalanceSeeds`、断档锚点查找（`statement-generation-business.js`）与余额校验的 `comparableSeedBalance`（`main-process/balance-check/index.js`）四处。
-- `runBalanceCheck` — `main-process/balance-check/index.js`（v3.2.24「余额校验」）：余额账单与余额管理记录比对，缺失的记录以「余额账单」补入，只走 `upsertBalanceSeedRecord(..., { overwrite: false })`，不得覆盖已有记录。
+- `runBalanceCheck` — `main-process/balance-check/index.js`（v3.2.24「余额校验」）：余额账单与余额管理记录比对，缺失的记录以「余额账单」补入。读取一律无损（`readBalanceSeedRecordsStrict`、`readBalanceAdjustmentsStrict`：文件损坏或有读不出来的记录即报错），全部读完比对完才写；写入只走 `appendMissingBalanceSeedRecords`（每个余额文件读一次、写一次，只追加缺失记录，不覆盖），不调用 `upsertBalanceSeedRecord` / `writeBalanceSeedRecords`。余额按源值由 `parseStatementBalance` 解析（不用明细映射的清洗结果）；同批冲突按余额文件名（`balanceSeedFileKeyOf`）+ 账号 + 币种 + 日期判断，数值完全相同才合并。
 - 关联功能：由发生额倒推期末余额（CLAUDE.md Balance calculation）
 - 变更 review 要点：
   - 算法变化会让所有"通过发生额计算"模式的模板输出数值变化；校验口径变化会改变"账单里的余额"模式的补录 / 不一致确认提示

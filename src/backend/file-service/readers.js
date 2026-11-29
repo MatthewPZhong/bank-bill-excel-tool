@@ -4128,18 +4128,27 @@ function collectMatchedRows({
   // v3.2.21 B112：与 rows 同下标，换成长整数原文的数据单元格 → 读取库的值（Map<列下标, 值>，没有为 null）
   const longIntegerReadValues = [];
   const summaryLabels = ['总收入笔数', '总收入金额', '总支出笔数', '总支出金额'];
+  const isSummaryLabelCell = (value) => summaryLabels.some((label) => normalizeCell(value).includes(label));
+  // v3.2.24：遇汇总标签停止读取时记下位置，以及其后模板列范围内仍有内容、且不是汇总标签的行数（不可枚举，
+  //   不改变既有返回结构）。余额校验据此拒绝「汇总行之后还有内容」的文件，不把没读到的行当成空行。
+  let summaryBreak = null;
+  const tailRows = meaningfulRows.slice(matchedRowIndex);
 
-  for (const [index, row] of meaningfulRows.slice(matchedRowIndex).entries()) {
+  for (const [index, row] of tailRows.entries()) {
     const normalizedCells = row.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
 
     while (normalizedCells.length < expectedHeaderCount) {
       normalizedCells.push('');
     }
 
-    if (
-      index > 0 &&
-      summaryLabels.some((label) => normalizeCell(normalizedCells[0]).includes(label))
-    ) {
+    if (index > 0 && isSummaryLabelCell(normalizedCells[0])) {
+      const trailingRowNumbers = tailRows.slice(index + 1)
+        .filter((laterRow) => {
+          const cells = laterRow.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
+          return isRowMeaningful(cells) && !isSummaryLabelCell(cells[0]);
+        })
+        .map((laterRow) => laterRow.rowNumber);
+      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers };
       break;
     }
 
@@ -4181,7 +4190,7 @@ function collectMatchedRows({
     }
   }
 
-  return {
+  const collected = {
     rows,
     rowNumbers,
     headerBreaks,
@@ -4189,6 +4198,8 @@ function collectMatchedRows({
     ...(fullRows ? { fullRows, fullHeaders } : {}),
     ...(headerRows ? { headerRows } : {})
   };
+  Object.defineProperty(collected, 'summaryBreak', { value: summaryBreak, enumerable: false });
+  return collected;
 }
 
 // 在「有意义行」二维数组里定位表头：找首个「连续子序列全等 normalizedExpectedHeaders」的行 + 起始列偏移。

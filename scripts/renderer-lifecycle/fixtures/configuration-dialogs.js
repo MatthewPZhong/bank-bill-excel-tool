@@ -281,6 +281,39 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].templateType,call.args[0].channel||null]).at(-1)`), ['detail', { mode: 'none' }]);
     assert.deepEqual(await js('cfg.errors'), []);
   });
+  await test('已开启拆分/合并的明细模板改成余额账单模板：Currency 解除互斥禁用可以选择；切回明细账单按拆分设置重新禁用', async () => {
+    await setup();
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-明细',headers:['日期','账户','币别','日终余额'],channelId:7,channelName:'渠道 A'},
+        targetFields:['BillDate','MerchantId','Currency','Credit Amount','Balance','是否拆分/合并明细账单','复用模块字段的映射关系'],
+        billSplitGroupFields:['是否拆分/合并明细账单','复用模块字段的映射关系'],
+        mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']},{templateField:'MerchantId',mappedField:'账户',mappedFields:['账户']},
+          {templateField:'Balance',mappedField:'日终余额',mappedFields:['日终余额']},
+          {templateField:'是否拆分/合并明细账单',mappedField:'是',mappedFields:[]},{templateField:'复用模块字段的映射关系',mappedField:'否',mappedFields:[]}]})).handle;
+      cfg.overlay=cfg.top();cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');
+      cfg.fieldRow=name=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).find(row=>row.dataset.templateField===name);
+      cfg.currency=()=>cfg.fieldRow('Currency').querySelector('.mapping-select');
+      cfg.locked=name=>[cfg.fieldRow(name).querySelector('.mapping-select').disabled,cfg.fieldRow(name).classList.contains('bill-split-merge-disabled')];
+      cfg.set=(input,checked)=>{input.checked=checked;input.dispatchEvent(new Event('change'));};void 0;`);
+    // 明细账单且开启拆分：Currency、Credit Amount 被互斥禁用
+    assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.locked('Credit Amount')]`), [[true, true], [true, true]]);
+    await js(`cfg.set(cfg.balance,true);`);
+    assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.fieldRow('Currency').classList.contains('mapping-row-balance-hidden'),cfg.fieldRow('Currency').hasAttribute('title')]`), [[false, false], false, false]);
+    await js(`cfg.currency().value='币别';cfg.currency().dispatchEvent(new Event('change',{bubbles:true}));cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].templateType,
+      call.args[0].mappings.filter(item=>item.mappedField).map(item=>item.templateField+'='+item.mappedField).sort()])`),
+      [['balance', ['Balance=日终余额', 'BillDate=日期', 'Currency=币别', 'MerchantId=账户']]]);
+    // 重新打开后切回明细账单：拆分仍开启，Currency 重新被清空并禁用
+    await js('cfg.host.closeAll?.();');
+    await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-明细',headers:['日期','账户','币别','日终余额'],channelId:7,channelName:'渠道 A'},
+        targetFields:['BillDate','MerchantId','Currency','Credit Amount','Balance','是否拆分/合并明细账单','复用模块字段的映射关系'],
+        billSplitGroupFields:['是否拆分/合并明细账单','复用模块字段的映射关系'],
+        mappings:[{templateField:'是否拆分/合并明细账单',mappedField:'是',mappedFields:[]},{templateField:'复用模块字段的映射关系',mappedField:'否',mappedFields:[]}]})).handle;
+      cfg.overlay=cfg.top();cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');void 0;`);
+    await js(`cfg.set(cfg.balance,true);cfg.currency().value='币别';cfg.set(cfg.balance,false);`);
+    assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.currency().value]`), [[true, true], '']);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
   // v3.2.24：余额管理移到「设置 → 余额管理」（用例见 balance-management.js）；模板管理左下角【余额管理】保留为快捷入口。
   await test('模板管理【余额管理】：左下角入口保留，点击交给设置页的余额管理（以模板管理为父层），自身不读写余额', async () => {
     await setup();

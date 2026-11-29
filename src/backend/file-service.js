@@ -252,7 +252,14 @@ function buildMappedRows({
   // v3.2.21：原始账单预处理「跨 Sheet 回填」规则（main.js 只在勾选且规则有效时下发，否则为 null）
   crossSheetBackfillRule = null,
   // v3.2.21：按金额识别时认作币种的代码（main.js 按币种映射表下发）；未给出时取 currencyMappings 的代码
-  crossSheetBackfillCurrencyCodes = null
+  crossSheetBackfillCurrencyCodes = null,
+  // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
+  //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
+  //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
+  //     原文记在 rowMetas[i].invalidBillDateText，由余额校验把该行记为无法校验；
+  //   - 无法核对原文的长数字按行提示（long-number-unverified），不限于有发生额的行；
+  //   - 遇汇总标签停止读取的位置记在 mappedRows.summaryBreak。
+  balanceStatement = false
 }) {
   // 拿不到 币种 → 大账号 配置时直接拒绝，避免 MerchantId 整列留空静默输出。
   const merchantIdUsesCurrencyMapping = normalizeMappingTokens(mappingByField && mappingByField.MerchantId)[0]
@@ -265,6 +272,7 @@ function buildMappedRows({
     rowNumbers: sourceRowNumbers,
     rowsBelowHeader,
     headerBreaks = [],
+    summaryBreak: sourceSummaryBreak = null,
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
@@ -1731,8 +1739,9 @@ function buildMappedRows({
       return;
     }
 
+    const mainRowMeta = { sourceRowNumber, ...sourceRowKeyMeta };
     if (!rowUsesBillSplit) {
-      rowMetas.push({ sourceRowNumber, ...sourceRowKeyMeta });
+      rowMetas.push(mainRowMeta);
     }
 
     // P1 Fix A (PR #16 review): 提取单行映射计算为可复用 helper，以便 billSplit 的
@@ -1777,14 +1786,19 @@ function buildMappedRows({
 
         if (targetField === 'Balance') {
           // 余额可为负：保留符号（映射值已拼成字符串，不能依赖数值分支保号）。
+          if (balanceStatement) mainRowMeta.sourceBalance = rawValue;
           return sanitizeSignedAmountValue(rawValue);
         }
 
         if (targetField === 'BillDate' || targetField === 'ValueDate') {
           const rawDateValue = resolveDateRawValueByMapping(mappingValue, row);
-          const normalizedDateValue = normalizeDateExportValue(rawDateValue, { dateParseOrder, excelDateSystem }).value;
+          const normalizedDateValue = normalizeDateExportValue(rawDateValue, {
+            dateParseOrder, excelDateSystem, looseFallback: !balanceStatement
+          }).value;
           if (targetField === 'BillDate' && !normalizedDateValue && rawDateValue) {
-            invalidBillDateBySourceRow.set(sourceRowNumber, maskRestoredLongIntegers(displayInvalidDateValue(mappingValue, row, sourceRowNumber, rawDateValue)));
+            const invalidDateText = maskRestoredLongIntegers(displayInvalidDateValue(mappingValue, row, sourceRowNumber, rawDateValue));
+            if (balanceStatement) mainRowMeta.invalidBillDateText = invalidDateText;
+            else invalidBillDateBySourceRow.set(sourceRowNumber, invalidDateText);
           }
           return normalizedDateValue;
         }
@@ -2082,7 +2096,7 @@ function buildMappedRows({
           });
         });
       }
-      recordUnverifiedLongNumbers(isExportedDetailRow(mappedRow), targetFieldsBySource);
+      recordUnverifiedLongNumbers(balanceStatement || isExportedDetailRow(mappedRow), targetFieldsBySource);
       countAmountSplitHits();
       mappedRows.push(mappedRow);
     }
@@ -2129,6 +2143,10 @@ function buildMappedRows({
     enumerable: false,
     writable: true,
     configurable: true
+  });
+
+  Object.defineProperty(mappedRows, 'summaryBreak', {
+    value: sourceSummaryBreak || null, enumerable: false, writable: true, configurable: true
   });
 
   const sourceRowCount = rows.length > 0 ? rows.length - 1 : 0;

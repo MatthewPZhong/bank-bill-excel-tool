@@ -321,6 +321,7 @@
         loadError: '',
         editingKey: '',
         requestId: 0,
+        visitId: 0,
         ownerRequestId: 0,
         entering: null,
         active: false,
@@ -842,15 +843,23 @@
         if (!option || state.busy) return;
         const handle = paneWriteScope.begin();
         if (!handle) return;
+        const visitId = state.visitId;
         let bigAccountGroups = [];
         let failure = '';
         try {
           const payloads = await Promise.all(option.templateIds.map((templateId) => api.templates.getMappings(templateId)));
-          bigAccountGroups = payloads.flatMap((payload) => (payload && Array.isArray(payload.bigAccounts) ? payload.bigAccounts : []));
+          // 大账号有两处来源：【维护大账号】的大账号，以及 MerchantId「原始账单仅有币种无账户号」按币种维护的大账号
+          bigAccountGroups = payloads.flatMap((payload) => [
+            ...(payload && Array.isArray(payload.bigAccounts) ? payload.bigAccounts : []),
+            ...(payload && Array.isArray(payload.currencyBigAccounts)
+              ? payload.currencyBigAccounts.map((pair) => ({ merchantId: pair && pair.merchantId, currencies: [pair && pair.currency] }))
+              : [])
+          ]);
         } catch (error) {
           failure = errorText(error, '读取大账号失败');
         } finally { paneWriteScope.finish(handle); }
-        if (!paneWriteScope.isCurrent(handle) || state.key !== option.key) return;
+        // 读取期间切到了设置的其他栏（父弹窗仍在最上层）：不在别的栏上弹出本页的附加值弹窗
+        if (!paneWriteScope.isCurrent(handle) || !state.active || state.visitId !== visitId || state.key !== option.key) return;
         if (failure) {
           showFeedback(failure, 'error');
           return;
@@ -936,6 +945,7 @@
         },
         leave() {
           deactivate();
+          state.visitId += 1;
           state.editingKey = '';
         },
         destroy() {

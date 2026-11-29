@@ -367,3 +367,56 @@ test.describe('生成方式：余额账单与显示名', () => {
     assert.deepEqual(readBalanceSeedRecords(tmpRoot, '工商').map((record) => record.generationMethod), ['账单里的余额', '余额账单']);
   });
 });
+
+// ========================================================================
+// v3.2.24 余额校验：无损读取与批量补入
+// ========================================================================
+
+test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（v3.2.24）', () => {
+  const {
+    appendMissingBalanceSeedRecords,
+    readBalanceSeedRecordsStrict
+  } = require('../../../src/backend/balance-seed-store');
+  const incoming = (merchantId, billDate, endBalance, currency = 'USD') => ({ templateName: '工商-上海', merchantId, currency, billDate, endBalance });
+
+  test('只追加缺失的记录，已有记录与本批内重复的交回调用方；一次写入', () => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const before = readBalanceSeedRecords(tmpRoot, '工商')[0];
+    const records = [incoming('6222', '2026-11-26', 999), incoming('6222', '2026-11-27', 5), incoming(' 6222 ', '2026-11-27', 6), incoming('6223', '2026-11-27', 0)];
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', records, { generationMethod: '余额账单' });
+    assert.deepEqual(outcome.written.map(({ incoming: source, record }) => [records.indexOf(source), record.merchantId, record.endBalance, record.generationMethod, record.templateName]), [
+      [1, '6222', 5, '余额账单', '工商-上海'], [3, '6223', 0, '余额账单', '工商-上海']
+    ]);
+    assert.deepEqual(outcome.existing.map(({ incoming: source, record }) => [records.indexOf(source), record.endBalance, record.generationMethod]), [
+      [0, 100, '人工录入'], [2, 5, '余额账单']
+    ]);
+    const stored = readBalanceSeedRecordsStrict(tmpRoot, '工商');
+    assert.equal(stored.length, 3);
+    assert.deepEqual(stored.find((record) => record.billDate === '2026-11-26'), before);
+    assert.equal(outcome.filePath, getBalanceSeedFilePath(tmpRoot, '工商'));
+  });
+
+  test('没有可追加的记录时不写文件；文件不存在时无损读取为空', () => {
+    assert.deepEqual(readBalanceSeedRecordsStrict(tmpRoot, '工商'), []);
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [], { generationMethod: '余额账单' });
+    assert.deepEqual([outcome.written, outcome.existing], [[], []]);
+    assert.equal(fs.existsSync(getBalanceSeedFilePath(tmpRoot, '工商')), false);
+  });
+
+  test('文件里有读不出来的内容时报错且不改文件；缺字段的补入记录直接拒绝', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    for (const content of ['{ 损坏', '{"a":1}', '[null]', '[{"merchantId":"6222","billDate":"2026-11-26","endBalance":"待定"}]']) {
+      fs.writeFileSync(filePath, content, 'utf8');
+      assert.throws(
+        () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+        (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE',
+        content
+      );
+      assert.equal(fs.readFileSync(filePath, 'utf8'), content);
+    }
+    fs.rmSync(filePath);
+    assert.throws(() => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('', '2026-11-27', 1)], { generationMethod: '余额账单' }), TypeError);
+    assert.equal(fs.existsSync(filePath), false);
+  });
+});

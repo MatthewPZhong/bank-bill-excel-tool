@@ -10,14 +10,24 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 | `src/main.js` `registerBalanceCheckHandlers` | 三个 IPC：选文件并按余额账单模板映射、运行、另存结果；导入内容只在内存（`balanceCheckSession`），重新导入即替换，不跨重启 |
 | `src/renderer/controllers/statement.js` | 模式 `balance-check`：【导出明细】【导出余额】改作【开始运行】【导出结果】，可运行 / 可导出状态与制作网银账单分开保存 |
 
-余额账单的读取与明细账单走同一条行映射（`buildStatementGenerationConfig` → `buildMappedRowsForFile`）：账号经渠道账户映射换成 MerchantId，币种经币种映射表规范化；只取 Balance、BillDate、MerchantId、Currency 四个字段。文件按表头只在余额账单模板（`templates.template_type = 'balance'`，必须是渠道子模板）里识别；制作网银账单的导入只在明细账单模板里识别。
+余额账单的取值规则与明细账单相同（`buildStatementGenerationConfig` 取配置，`buildBalanceCheckMappedRows` 调 `buildMappedRows`）：账号经渠道账户映射换成 MerchantId，币种经币种映射表规范化（没有币种列时取账户映射的无币种兜底币种）；只取 Balance、BillDate、MerchantId、Currency 四个字段，模板上的发生额规则、拆分/合并、原始账单预处理不参与。读取时带 `balanceStatement: true`（见 `backend/file-service.js`）：
+
+- 余额的源值（清洗前）记在 `rowMetas[i].sourceBalance`，由 `parseStatementBalance` 按明确的金额写法解析；
+- 账单日期不回退到宽松解析，无法识别的日期原文记在 `rowMetas[i].invalidBillDateText`，该行记为无法校验（不整份拒绝）；
+- 无法核对原值的长数字逐行提示（`long-number-unverified`），币种未匹配提示（`currency-unmapped`）按行号消费；
+- 遇汇总标签停止读取的位置记在 `mappedRows.summaryBreak`，其后还有内容时主进程整份拒绝。
+
+模板识别：明细账单模板与余额账单模板（`templates.template_type = 'balance'`，必须是渠道子模板）放在一起按表头识别，取最精确的命中后按模式取用（`matchFileToTemplatesByType`）；最精确的命中属于另一类时不读入、提示切换模式。制作网银账单的导入同样处理。
+
+【开始运行】前按当前的模板、账户映射和文件重读一遍，指纹与导入时不同即返回 `BALANCE_CHECK_SESSION_STALE`，不比对、不写入。
 
 ## 比对与写入口径（资金相关）
 
-- 键：渠道名的银行段（决定读写哪个余额文件）+ 账号 + 币种 + 日期。同键多行余额相同合并，不同则都记为无法校验。
+- 键：余额文件（渠道名银行段对应的磁盘文件名，规整并忽略大小写，见 `balanceSeedFileKeyOf`）+ 账号 + 币种 + 日期。同键多行余额数值完全相同才合并，否则都记为无法校验。
 - 可比余额：记录的生成方式为「账单里的余额」「通过发生额计算」时先扣回截至该日的余额附加值（生成结果已含附加值）；「人工录入」「余额账单」按原值。与 `statement-generation-business.js` 的 `statementSeedOriginalBalance` 同口径。
-- 容差 0.005，与 `verifyStatementEndingBalance` 相同。差额 = 余额账单余额 − 可比余额。
-- 写入只补缺失：`upsertBalanceSeedRecord(..., { generationMethod: '余额账单', overwrite: false })`，归属名为渠道名。写入时发现记录已存在则按现有记录比对，不覆盖。重复运行幂等。
+- 差额 = 余额账单余额 − 可比余额，原样写进结果；绝对值小于 0.005 为一致，与 `verifyStatementEndingBalance` 相同。
+- 读取：余额文件用 `readBalanceSeedRecordsStrict`、余额附加值用 `readBalanceAdjustmentsStrict`，文件损坏或有读不出来的记录即报错；全部读取与比对完成后才开始写入。
+- 写入只补缺失：`appendMissingBalanceSeedRecords`，每个余额文件读一次、写一次，只追加文件里没有的记录，归属名为渠道名，生成方式「余额账单」。写入时发现记录已存在则按现有记录比对，不覆盖。重复运行幂等。本模块不调用会覆盖的写入。
 - 「余额账单」记录与「人工录入」同口径（银行原值，可作断档锚点，同日生成结果与之不一致时须确认替换），见 `backend/balance-seed-store.js` 的 `ORIGINAL_VALUE_SEED_GENERATION_METHODS`。
 
 ## IPC
@@ -28,7 +38,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 | `balance-check:run` | support-action · balance-seed |
 | `balance-check:export` | support-action · user-document-export |
 
-与余额管理、账户管理一致，不进冻结的任务清单，不登记存档中心：导入只读，运行只写余额文件，结果由用户另存。补入的每条记录写活动日志。
+与余额管理、账户管理一致，不进冻结的任务清单，不登记存档中心：导入只读，运行只写余额文件，结果由用户另存。补入的记录逐条写活动日志（最多 200 条），只写渠道、账号位数、币种和日期，不写完整账号与余额。
 
 ## 验证入口
 

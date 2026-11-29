@@ -235,9 +235,81 @@ function upsertBalanceSeedRecord(
   };
 }
 
+// 无损读取（v3.2.24 余额校验）：文件不是记录数组，或其中有读不出来的记录（缺账户号、日期，余额不是数字）时报错。
+//   readBalanceSeedRecords 会跳过这类记录；据此重写文件会把它们从磁盘上丢掉，批量补入前必须先确认整份文件读得回来。
+function readBalanceSeedRecordsStrict(storageRoot, bankName) {
+  const filePath = getBalanceSeedFilePath(storageRoot, bankName);
+  if (!fs.existsSync(filePath)) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (_error) {
+    parsed = null;
+  }
+  const records = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
+    ? readBalanceSeedRecords(storageRoot, bankName)
+    : null;
+  if (!records || records.length !== parsed.length) {
+    throw new FileValidationError(
+      'BALANCE_SEED_FILE_UNSAFE',
+      '本地余额种子文件中有无法识别的内容，为避免丢失已有余额，本次没有改动该文件；请检查或修复后重试',
+      {
+        context: { balanceSeedFilePath: filePath },
+        detailLines: [
+          `余额种子文件：${filePath}`,
+          records ? `无法识别的记录：${parsed.length - records.length} 条（缺账户号、日期，或余额不是数字）` : '文件内容不是余额记录列表'
+        ]
+      }
+    );
+  }
+  return records;
+}
+
+// 批量补入（v3.2.24 余额校验）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
+//   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing }：
+//   written 为实际追加的记录；existing 为 [{ incoming, record }]——写入时文件里已有同键记录（读取比对之后被别处写入，
+//   或本批内重复）的不覆盖，交回调用方按已有记录处理。没有可追加的记录时不写文件。
+function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod } = {}) {
+  const records = readBalanceSeedRecordsStrict(storageRoot, bankName);
+  const keyOf = (record) => JSON.stringify([record.merchantId, record.currency, record.billDate]);
+  const byKey = new Map(records.map((record) => [keyOf(record), record]));
+  const updatedAt = new Date().toISOString();
+  const written = [];
+  const existing = [];
+
+  (Array.isArray(incomingRecords) ? incomingRecords : []).forEach((incoming) => {
+    const normalizedRecord = {
+      merchantId: normalizeCell(incoming.merchantId),
+      currency: normalizeCell(incoming.currency),
+      billDate: normalizeCell(incoming.billDate),
+      endBalance: parseNumericValue(incoming.endBalance),
+      templateName: normalizeCell(incoming.templateName),
+      generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
+      updatedAt
+    };
+    if (normalizedRecord.merchantId === '' || normalizedRecord.billDate === '' || normalizedRecord.endBalance === null) {
+      throw new TypeError('补入的余额记录缺账户号、日期或余额');
+    }
+    const key = keyOf(normalizedRecord);
+    if (byKey.has(key)) {
+      existing.push({ incoming, record: byKey.get(key) });
+      return;
+    }
+    byKey.set(key, normalizedRecord);
+    records.push(normalizedRecord);
+    written.push({ incoming, record: normalizedRecord });
+  });
+
+  const filePath = written.length
+    ? writeBalanceSeedRecords(storageRoot, bankName, records)
+    : getBalanceSeedFilePath(storageRoot, bankName);
+  return { filePath, written, existing };
+}
+
 module.exports = {
   BALANCE_SEED_GENERATION_METHODS,
   ORIGINAL_VALUE_SEED_GENERATION_METHODS,
+  appendMissingBalanceSeedRecords,
   findPreviousBalanceSeed,
   formatBalanceSeedGenerationMethod,
   isOriginalValueSeedMethod,
@@ -247,6 +319,7 @@ module.exports = {
   listBalanceSeedBankNames,
   normalizeBalanceSeedRecords,
   readBalanceSeedRecords,
+  readBalanceSeedRecordsStrict,
   serializeBalanceSeedRecords,
   splitTemplateName,
   upsertBalanceSeedRecord,

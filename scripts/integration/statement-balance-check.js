@@ -4,6 +4,8 @@
 //         → 与真实余额文件（balance-seeds）逐条比对：一致 / 不一致 / 缺失补入 / 无法校验；生成的记录先扣回余额附加值
 //         → 只补缺失、不覆盖，重复运行不重复写入 → 结果 Excel 写出与回读
 //         → 再用明细账单生成：补入的「余额账单」记录作上一日余额与断档锚点，按银行原值、不扣回余额附加值。
+//         → 读入时的校验（真实 xlsx / xls）：余额按源值解析（括号负数、科学计数法）、不存在的日期、未匹配的币种、
+//           无法核对原值的长账号、汇总行之后还有内容、没有币种列时取账户映射的兜底币种。
 //   界面三步由 renderer-lifecycle（statement-controller、balance-management）覆盖；本脚本验证文件、金额与余额记录。
 //
 // 用法：node scripts/integration/statement-balance-check.js
@@ -19,6 +21,7 @@ const {
   buildMappedRows,
   extractHeaders,
   FileValidationError,
+  loadCurrencyMappings,
   normalizeCell,
   writeBalanceWorkbook,
   writeWorkbookRows
@@ -58,7 +61,9 @@ const {
 
 const ROOT = path.join(__dirname, '..', '..');
 const CHANNEL_NAME = '中行-上海';
+const CURRENCY_MAPPING_FILE_NAME = '币种映射表.xlsx';
 const TARGET_FIELDS = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
+const BALANCE_CHECK_TARGET_FIELDS = ['MerchantId', 'Currency', 'BillDate', 'Balance'];
 const BALANCE_HEADERS = ['日期', '账户', '币别', '日终余额'];
 const DETAIL_HEADERS = ['交易日期', '账号', '币种', '收入', '支出', '余额'];
 
@@ -135,11 +140,14 @@ function readBalanceSheet(filePath) {
   });
 }
 
-// 与主进程 buildBalanceCheckSession 同口径：模板映射 → 行映射（渠道账户映射）→ 余额账单行。
-function importBalanceStatement(database, templateId, filePath) {
+// 与主进程 buildBalanceCheckMappedRows / buildBalanceCheckSession 同口径：模板映射 → 按余额账单读法做行映射
+//   （渠道账户映射、币种映射表）→ 余额账单行。返回 { rows, mappedRows }。
+function readBalanceStatement(database, templateId, filePath) {
   const payload = database.getTemplateMappings(templateId);
   const template = payload.template;
-  const mappingByField = Object.fromEntries(payload.mappings.filter((item) => item.mappedField).map((item) => [item.templateField, item.mappedField]));
+  const mappingByField = Object.fromEntries(payload.mappings
+    .filter((item) => item.mappedField && BALANCE_CHECK_TARGET_FIELDS.includes(item.templateField))
+    .map((item) => [item.templateField, item.mappedField]));
   const accountMappingByBankId = database.listEffectiveAccountMappings(template).reduce((accumulator, mapping) => {
     accumulator[mapping.bankAccountId] = {
       clearingAccountId: mapping.clearingAccountId, noCurrency: Boolean(mapping.noCurrency), currency: mapping.currency || ''
@@ -148,12 +156,19 @@ function importBalanceStatement(database, templateId, filePath) {
   }, {});
   const mappedRows = buildMappedRows({
     inputFilePath: filePath,
-    orderedTargetFields: TARGET_FIELDS,
+    orderedTargetFields: BALANCE_CHECK_TARGET_FIELDS.slice(),
     mappingByField,
     accountMappingByBankId,
-    expectedSourceHeaders: template.headers
+    currencyMappings: mappingByField.Currency ? loadCurrencyMappings(path.join(ROOT, 'assets', CURRENCY_MAPPING_FILE_NAME)) : [],
+    expectedSourceHeaders: template.headers,
+    balanceStatement: true
   });
-  return extractBalanceStatementRows({ mappedRows, ownerName: resolveStatementOutputName(template), fileName: path.basename(filePath) });
+  const rows = extractBalanceStatementRows({ mappedRows, ownerName: resolveStatementOutputName(template), fileName: path.basename(filePath) });
+  return { rows, mappedRows };
+}
+
+function importBalanceStatement(database, templateId, filePath) {
+  return readBalanceStatement(database, templateId, filePath).rows;
 }
 
 async function run() {
@@ -240,7 +255,7 @@ async function run() {
       ['M001', '2026-11-24', '一致', 120500.25, '明细账单里的余额', 500, 0, '2'],
       ['M001', '2026-11-25', '不一致', 119000, '人工录入', null, 0.5, '3'],
       ['M001', '2026-11-26', '余额管理缺失，已补入', null, '', null, null, '4'],
-      ['M002', '2026-11-26', '一致', 8800, '通过发生额计算', 0, 0, '5、6'],
+      ['M002', '2026-11-26', '一致', 8800, '通过发生额计算', 0, 0, '5-6'],
       ['M002', '2026-11-27', '无法校验', null, '', null, null, '7'],
       ['M002', '2026-11-27', '无法校验', null, '', null, null, '8'],
       ['', '2026-11-27', '无法校验', null, '', null, null, '9'],
@@ -276,7 +291,7 @@ async function run() {
       '余额管理余额已含余额附加值 500，按扣回后的 120000.25 比对', '中行余额账单.xlsx', '2'], 'Step5.一致行（含附加值说明）');
     assertEq(resultRows[2].slice(4, 10), [119000.5, 119000, '人工录入', '', 0.5, '不一致'], 'Step5.不一致行的金额为数值');
     assertEq([resultRows[3][9], resultRows[5][9], resultRows[5][10], resultRows[7][10]], [
-      '余额管理缺失，已补入', '无法校验', '余额账单内不一致：同一账号、币种、日期有多个不同余额（第 7、8 行）', '缺账号'
+      '余额管理缺失，已补入', '无法校验', '余额账单内不一致：同一账号、币种、日期有多个不同余额（第 7-8 行）', '缺账号'
     ], 'Step5.补入与无法校验的说明');
     assertEq(resultRows.length, 9, 'Step5.结果行数 = 表头 + 8 条');
 
@@ -329,6 +344,74 @@ async function run() {
     assertEq(recheck.results.map((result) => [result.billDate, result.status, result.seedBalance, result.adjustment]), [
       ['2026-11-27', '一致', 121900.5, 500], ['2026-11-28', '一致', 121850.5, 500]
     ], 'Step6.生成的余额与银行余额账单按原值口径一致');
+
+    // ===== Step 7：读入时的校验——不能确认的余额、日期、币种、账号不补入 =====
+    const strictFile = path.join(dir, '中行余额账单-读入校验.xlsx');
+    writeXlsx(strictFile, [
+      BALANCE_HEADERS,
+      ['2026-11-29', 'M010', 'USD', '(1,200.50)'],   // 会计写法的负数：按负数读，不读成正数
+      ['2026-11-29', 'M011', 'USD', '1e3'],          // 科学计数法：不猜（明细清洗会读成 13）
+      ['02/30/2026', 'M012', 'USD', 5],              // 不存在的日期：不滚入 3 月 2 日
+      ['2026-11-29', 'M013', '未知币种', 5],          // 币种映射表里没有
+      ['2026-11-29', 'M014', '美元', 7]               // 经币种映射表规范化为 USD
+    ]);
+    const strict = readBalanceStatement(database, balanceTemplate.id, strictFile);
+    assertEq(strict.rows.map((row) => [row.rowNumber, row.merchantId, row.currency, row.billDate, row.balance, row.invalidReason]), [
+      [2, 'M010', 'USD', '2026-11-29', -1200.5, ''],
+      [3, 'M011', 'USD', '2026-11-29', null, '余额写法无法确认（原文「1e3」）'],
+      [4, 'M012', 'USD', '02/30/2026', 5, '日期无效（原文「02/30/2026」）'],
+      [5, 'M013', '未知币种', '2026-11-29', 5, '币种「未知币种」未在币种映射表中匹配到唯一币种'],
+      [6, 'M014', 'USD', '2026-11-29', 7, '']
+    ], 'Step7.余额按源值解析，不存在的日期、未匹配的币种记为无法校验');
+    const strictRun = runBalanceCheck({ items: consolidateBalanceStatementRows(strict.rows), storageRoot });
+    assertEq(strictRun.results.map((result) => [result.merchantId, result.status]), [
+      ['M010', '余额管理缺失，已补入'], ['M011', '无法校验'], ['M012', '无法校验'], ['M013', '无法校验'], ['M014', '余额管理缺失，已补入']
+    ], 'Step7.只有能确认的两行补入');
+    assertEq(seedRows(storageRoot).filter((row) => /^M01\d$/.test(row[0])).map((row) => [row[0], row[1], row[2], row[3]]), [
+      ['M010', 'USD', '2026-11-29', -1200.5], ['M014', 'USD', '2026-11-29', 7]
+    ], 'Step7.余额文件里没有 3 月 2 日、未知币种、13 这样的记录');
+
+    // 数值格式的长账号（.xls 里只有近似值）：无法核对原值，不补入
+    const longAccountFile = path.join(dir, '中行余额账单-长账号.xls');
+    const longBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(longBook, XLSX.utils.aoa_to_sheet([
+      BALANCE_HEADERS, ['2026-11-29', 6222000000000000123, 'USD', 5], ['2026-11-29', 'M015', 'USD', 6]
+    ]), 'Sheet1');
+    XLSX.writeFile(longBook, longAccountFile, { bookType: 'biff8' });
+    const longRows = importBalanceStatement(database, balanceTemplate.id, longAccountFile);
+    assertEq(longRows.map((row) => [row.rowNumber, /长数字超出可精确读取的位数/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step7.数值格式的长账号记为无法校验，其余行照常');
+
+    // 汇总标签之后还有内容：读取在汇总行停止，位置与其后的行号带出（主进程据此整份拒绝）；汇总行在表尾时不受影响
+    const summaryFile = path.join(dir, '中行余额账单-汇总行.xlsx');
+    writeXlsx(summaryFile, [
+      BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入笔数', '', '', 3], ['总支出金额', '', '', 4], ['2026-11-29', 'M017', 'USD', 2]
+    ]);
+    const summaryRead = readBalanceStatement(database, balanceTemplate.id, summaryFile);
+    assertEq([summaryRead.rows.map((row) => row.merchantId), summaryRead.mappedRows.summaryBreak], [
+      ['M016'], { rowNumber: 3, trailingRowNumbers: [5] }
+    ], 'Step7.汇总行之后还有余额行：带出汇总行位置与未读取的行号');
+    const tailSummaryFile = path.join(dir, '中行余额账单-表尾汇总.xlsx');
+    writeXlsx(tailSummaryFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入笔数', '', '', 3], ['总支出金额', '', '', 4]]);
+    assertEq(readBalanceStatement(database, balanceTemplate.id, tailSummaryFile).mappedRows.summaryBreak, { rowNumber: 3, trailingRowNumbers: [] },
+      'Step7.汇总行在表尾：其后没有未读取的内容');
+    assertEq(strict.mappedRows.summaryBreak, null, 'Step7.没有汇总行');
+
+    // 余额账单没有币种列：Currency 不映射，币种取账户映射里该账户号的无币种兜底币种；取不到的行缺币种
+    const noCurrencyTemplate = define(`${CHANNEL_NAME}-余额账单无币种`, ['记账日', '账号', '余额']);
+    database.saveMappings(noCurrencyTemplate.id, [
+      map('Balance', '余额'), map('BillDate', '记账日'), map('MerchantId', '账号')
+    ], [], [], undefined, null, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
+    database.saveAccountMappings({ channelId }, [
+      { bankAccountId: '001-AAA', clearingAccountId: 'M001', noCurrency: false, currency: '' },
+      { bankAccountId: '002-BBB', clearingAccountId: 'M030', noCurrency: true, currency: 'HKD' }
+    ]);
+    const noCurrencyFile = path.join(dir, '中行余额账单-无币种.xlsx');
+    writeXlsx(noCurrencyFile, [['记账日', '账号', '余额'], ['2026-11-29', '002-BBB', 55], ['2026-11-29', 'M031', 66]]);
+    assertEq(importBalanceStatement(database, noCurrencyTemplate.id, noCurrencyFile).map((row) => [row.merchantId, row.currency, row.balance, row.invalidReason]), [
+      ['M030', 'HKD', 55, ''], ['M031', '', 66, '缺币种']
+    ], 'Step7.没有币种列时取账户映射的兜底币种');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

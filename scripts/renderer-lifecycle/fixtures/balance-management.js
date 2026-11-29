@@ -41,9 +41,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       bm.seedList = (owner) => ({ status: 'success', owner: { kind: owner.kind, id: owner.id, seedFileName: '渠道.json' },
         records: owner.kind === 'channel' ? bm.seedRecords : [] });
       bm.bigAccounts = { 3: [{ merchantId: 'M001', currencies: ['USD'] }], 4: [{ merchantId: 'M009', currencies: ['HKD', 'USD'] }] };
+      bm.currencyBigAccounts = {};
       bm.api = {
         templates: { list: () => bm.invoke('templates', [], bm.templates),
-          getMappings: (id) => bm.invoke('getMappings', [id], { status: 'success', bigAccounts: bm.bigAccounts[id] || [] }) },
+          getMappings: (id) => bm.invoke('getMappings', [id], { status: 'success', bigAccounts: bm.bigAccounts[id] || [],
+            currencyBigAccounts: bm.currencyBigAccounts[id] || [] }) },
         statementChannels: { list: () => bm.invoke('channels', [], bm.channels) },
         balanceSeeds: { list: (owner) => bm.invoke('seedList', [owner], bm.seedList(owner)),
           update: (payload) => bm.invoke('seedUpdate', [payload], { status: 'success', changed: true, message: '余额种子已修改' }),
@@ -305,6 +307,40 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`bm.q('[data-action="balance-addon"]').click(); void 0;`); await tick(); await tick();
     assert.match(await js('bm.top().textContent'), /「模板 B」还没有大账号，也没有余额记录/);
     assert.equal(await js('Boolean(bm.top().querySelector(".balance-addon-card"))'), false);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  await test('【余额附加值】：按币种维护的大账号（原始账单仅有币种无账户号）也是候选，还没有余额记录时就能设置', async () => {
+    await setup({ open: false });
+    await js(`bm.bigAccounts = {}; bm.currencyBigAccounts = { 2: [{ currency: 'USD', merchantId: 'CUR-USD' }, { currency: 'HKD', merchantId: 'CUR-HKD' }, { currency: 'SGD', merchantId: 'CUR-USD' }] };
+      bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.count("seedList") > 0 && !/正在读取/.test(bm.hint())');
+    await js(`bm.change(bm.owner(), 'template:2'); void 0;`); await tick();
+    await waitFor('!/正在读取/.test(bm.hint())');
+    assert.equal(await js('bm.rows().length'), 1, '该模板还没有余额记录（只有空状态一行）');
+    await js(`bm.next.addonList = { adjustments: [] }; bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.top().querySelector(".balance-addon-card")');
+    assert.deepEqual(await js(`[...bm.top().querySelector('.balance-addon-merchant-select').options].map((option) => option.value).filter(Boolean)`), ['CUR-HKD', 'CUR-USD']);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  await test('【余额附加值】读取大账号期间切到设置的其他栏：迟到的结果不在别的栏上弹出附加值弹窗；切回后可重新打开', async () => {
+    await setup({ open: false });
+    await js(`bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.count("seedList") > 0 && !/正在读取/.test(bm.hint())');
+    await js(`bm.read = bm.defer(); bm.next.getMappings = bm.read; bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.count("getMappings") > 0');
+    // 页内控件已锁定，但设置导航仍可切换：父弹窗始终在最上层
+    await js(`bm.overlay.querySelector('[data-tab="appearance"]').click(); void 0;`); await tick();
+    assert.equal(await js(`bm.pane().hidden || getComputedStyle(bm.pane()).display === 'none'`), true);
+    await js(`bm.read.resolve({ status: 'success', bigAccounts: [{ merchantId: 'M001', currencies: ['USD'] }] }); void 0;`); await tick(); await tick();
+    assert.deepEqual(await js('[Boolean(document.querySelector(".balance-addon-card")), bm.handle.isTop(), bm.count("addonList")]'), [false, true, 0]);
+    // 即使读取期间离开后又回到本页，上一次点击也不再弹出
+    await js(`bm.overlay.querySelector('[data-tab="balances"]').click(); void 0;`); await tick();
+    await waitFor('!/正在读取/.test(bm.hint())');
+    assert.equal(await js('Boolean(document.querySelector(".balance-addon-card"))'), false);
+    await js(`bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.top().querySelector(".balance-addon-card")');
     assert.deepEqual(await js('bm.errors'), []);
   });
 

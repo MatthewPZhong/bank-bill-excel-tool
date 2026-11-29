@@ -5078,6 +5078,10 @@
           const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '');
           row.classList.toggle('mapping-row-balance-hidden', balanceOnly && !keep);
         });
+        // 「拆分/合并明细账单」开启时 Currency 行被互斥清空并禁用；余额账单模板不用拆分（该行已隐藏），Currency 要能选。
+        //   切回明细账单时按仍在的拆分设置重新互斥。
+        if (balanceOnly) applyBillSplitMergeMutualExclusion(false, { onlyFields: ['Currency'] });
+        else if (isBillSplitMainMappingMutexActive()) applyBillSplitMergeMutualExclusion(true);
       }
 
       isChildCheckbox.addEventListener('change', () => {
@@ -6044,14 +6048,15 @@
 
       // v1.4.9: 4 方互斥 UI 侧 — 开启「是否拆分/合并明细账单」时 disabled + 清空其它 5 行
       // Currency / Credit Amount / Debit Amount / 按正负号拆分的发生额 / 按字段区分发生额
-      function applyBillSplitMergeMutualExclusion(enabled) {
+      // onlyFields（v3.2.24）：只处理其中的字段——勾选余额账单模板时只解除 Currency 的禁用，其余隐藏行不动
+      function applyBillSplitMergeMutualExclusion(enabled, { onlyFields = null } = {}) {
         const mutexFields = [
           'Currency',
           'Credit Amount',
           'Debit Amount',
           '按正负号拆分的发生额',
           '按字段区分发生额'
-        ];
+        ].filter((targetField) => !onlyFields || onlyFields.includes(targetField));
         mutexFields.forEach((targetField) => {
           const targetRow = rowByField.get(targetField);
           if (!targetRow) return;
@@ -6094,7 +6099,7 @@
         });
         // 禁用时不重新调用 amount-split mutex（它会在 isBillSplitMergeEnabledInTable 返回 true 时 noop）；
         // 解除时重新评估 amount-split mutex，保证 Credit/Debit/按正负号的禁用状态与「按字段区分发生额」一致
-        if (!enabled) {
+        if (!enabled && !onlyFields) {
           applyAmountSplitMutualExclusion();
         }
       }

@@ -40,7 +40,7 @@ function loadMainFunctions(names, deps) {
 
 const CONSTANTS = readTopLevelLiteralConstants();
 const fns = loadMainFunctions(
-  ['resolveSavedTemplateType', 'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings', 'splitTemplatesByType'],
+  ['resolveSavedTemplateType', 'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings', 'pickTemplateMatchesByType'],
   { ...CONSTANTS, FIXED_FIELD_VALUE_PREFIX, BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType, normalizeCell, FileValidationError }
 );
 
@@ -79,12 +79,14 @@ test('余额账单模板只保存四个字段的映射', () => {
   assert.deepEqual(fns.pickBalanceTemplateMappings(null), []);
 });
 
-test('余额账单模板字段校验：四个字段必填，Balance 须取余额列，MerchantId 不支持自己输入', () => {
+test('余额账单模板字段校验：Balance、BillDate、MerchantId 必填，Currency 可不映射；Balance 须取余额列，MerchantId 不支持自己输入', () => {
   const replace = (field, value) => VALID.map((item) => (item.templateField === field ? mapping(field, value) : item));
   assert.equal(rejectedCode(VALID), null);
   assert.equal(rejectedCode(replace('MerchantId', MERCHANT_ID_CURRENCY_ONLY_MARKER)), null, '按币种取大账号可用');
-  assert.equal(rejectedCode(replace('Currency', `${FIXED_FIELD_VALUE_PREFIX}Currency=USD`)), null, '固定币种可用');
-  for (const field of ['Balance', 'BillDate', 'MerchantId', 'Currency']) {
+  // 余额账单没有币种列时 Currency 不映射，币种取账户映射里该账户号的无币种兜底币种
+  assert.equal(rejectedCode(replace('Currency', '')), null, 'Currency 可留空');
+  assert.equal(rejectedCode(VALID.filter((item) => item.templateField !== 'Currency')), null, 'Currency 可缺失');
+  for (const field of ['Balance', 'BillDate', 'MerchantId']) {
     assert.equal(rejectedCode(replace(field, '')), 'BALANCE_TEMPLATE_FIELD_REQUIRED', `${field} 留空`);
     assert.equal(rejectedCode(VALID.filter((item) => item.templateField !== field)), 'BALANCE_TEMPLATE_FIELD_REQUIRED', `${field} 缺失`);
   }
@@ -95,24 +97,36 @@ test('余额账单模板字段校验：四个字段必填，Balance 须取余额
     'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
 });
 
-test('导入匹配按模板类型分开：余额账单模板只供余额校验，其余（含未带类型的存量模板）用于制作网银账单', () => {
-  const templates = [{ id: 1, name: 'A' }, { id: 2, name: 'B', templateType: 'balance' }, { id: 3, name: 'C', templateType: 'detail' },
-    { id: 4, name: 'D', templateType: '未知' }];
-  const { detailTemplates, balanceTemplates } = fns.splitTemplatesByType(templates);
-  assert.deepEqual(detailTemplates.map((item) => item.id), [1, 3, 4]);
-  assert.deepEqual(balanceTemplates.map((item) => item.id), [2]);
-  assert.deepEqual(fns.splitTemplatesByType(null), { detailTemplates: [], balanceTemplates: [] });
+test('导入匹配：两类模板一起识别后按模式取用；最精确的命中属于另一类时不读入，提示切换模式', () => {
+  const detail = { id: 1, name: '明细', templateType: 'detail' };
+  const legacy = { id: 2, name: '存量' };
+  const balance = { id: 3, name: '余额', templateType: 'balance' };
+  const pick = (best, wantedType) => {
+    const { wanted, other } = fns.pickTemplateMatchesByType(best, wantedType);
+    return [wanted.map((item) => item.id), other.map((item) => item.id)];
+  };
+  // 最精确的命中就是所需类型
+  assert.deepEqual(pick([balance], 'balance'), [[3], []]);
+  assert.deepEqual(pick([detail, legacy], 'detail'), [[1, 2], []]);
+  // 余额账单模板的表头是明细账单开头的几列：最精确的命中是明细模板，余额校验不读入
+  assert.deepEqual(pick([detail], 'balance'), [[], [1]]);
+  // 反过来：制作网银账单时最精确的命中是余额账单模板
+  assert.deepEqual(pick([balance], 'detail'), [[], [3]]);
+  // 两类并列最精确：按所选模式读取
+  assert.deepEqual(pick([detail, balance], 'balance'), [[3], []]);
+  assert.deepEqual(pick([detail, balance], 'detail'), [[1], []]);
+  assert.deepEqual(pick([], 'balance'), [[], []]);
+  assert.deepEqual(pick(null, 'detail'), [[], []]);
 });
 
-// 余额校验的导入与制作网银账单的导入各自只在自己的模板类型里识别：两个入口都经 splitTemplatesByType 取候选
-test('main.js：两个导入入口都按模板类型取候选，余额校验三个 IPC 按登记方式注册', () => {
-  assert.match(MAIN_SOURCE, /const \{ detailTemplates: allTemplates, balanceTemplates \} = splitTemplatesByType\(database\.listTemplates\(\)\);/);
-  assert.match(MAIN_SOURCE, /const candidates = matchFileToTemplate\(filePath, balanceTemplates\);/);
+test('main.js：两个导入入口都在全部模板中识别后按类型取用，余额校验三个 IPC 按登记方式注册', () => {
+  assert.match(MAIN_SOURCE, /matchFileToTemplatesByType\(\s*filePath, allTemplates, TEMPLATE_TYPES\.detail\s*\)/);
+  assert.match(MAIN_SOURCE, /matchFileToTemplatesByType\(\s*filePath, allTemplates, TEMPLATE_TYPES\.balance\s*\)/);
   assert.match(MAIN_SOURCE, /ipcMain\.handle\('balance-check:import'/);
   assert.match(MAIN_SOURCE, /supportIpcHandle\('balance-check:run', '余额校验'/);
   assert.match(MAIN_SOURCE, /supportIpcHandle\('balance-check:export', '导出余额校验结果'/);
-  // 补入只走不覆盖的写入：余额校验模块里没有 overwrite: true
+  // 补入只走「只追加缺失记录」的写入：余额校验模块不调用会覆盖的 upsert
   const moduleSource = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main-process', 'balance-check', 'index.js'), 'utf8');
-  assert.match(moduleSource, /overwrite: false/);
-  assert.doesNotMatch(moduleSource, /overwrite: true/);
+  assert.match(moduleSource, /appendMissingBalanceSeedRecords/);
+  assert.doesNotMatch(moduleSource, /upsertBalanceSeedRecord|writeBalanceSeedRecords|overwrite/);
 });

@@ -4,15 +4,17 @@
 // 余额账单逐行与「设置 → 余额管理」的记录（balance-seeds 文件）按 账号 + 币种 + 日期 比对；余额管理没有的记录补入，
 // 生成方式为「余额账单」；已有记录一律不改。本模块不读原始账单、不弹窗：行由 main.js 按余额账单模板映射后传入。
 
+const path = require('node:path');
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  appendMissingBalanceSeedRecords,
   formatBalanceSeedGenerationMethod,
-  readBalanceSeedRecords,
-  splitTemplateName,
-  upsertBalanceSeedRecord
+  getBalanceSeedFilePath,
+  readBalanceSeedRecordsStrict,
+  splitTemplateName
 } = require('../../backend/balance-seed-store');
-const { readBalanceAdjustments, resolveBalanceAdjustment } = require('../../backend/balance-adjustment-store');
-const { normalizeCell, parseDateValue, parseNumericValue, sumAmounts } = require('../../backend/file-service');
+const { readBalanceAdjustmentsStrict, resolveBalanceAdjustment } = require('../../backend/balance-adjustment-store');
+const { normalizeCell, parseDateValue, sumAmounts } = require('../../backend/file-service');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -21,7 +23,7 @@ const BALANCE_CHECK_STATUS = Object.freeze({
   invalid: '无法校验'
 });
 
-// 与制作网银账单核对期末余额同一容差（normalizers.js verifyStatementEndingBalance）。
+// 与制作网银账单核对期末余额同一容差（normalizers.js verifyStatementEndingBalance）：差额的绝对值小于 0.005 为一致。
 const BALANCE_CHECK_TOLERANCE = 0.005;
 
 const BALANCE_CHECK_SHEET_NAME = '余额校验结果';
@@ -29,6 +31,9 @@ const BALANCE_CHECK_RESULT_HEADERS = Object.freeze([
   '渠道', '账号', '币种', '日期', '余额账单余额', '余额管理余额', '余额管理生成方式',
   '余额附加值', '差额', '校验结果', '说明', '来源文件', '行号'
 ]);
+
+// 结果表「行号」一格与说明里引用的行号最多写这么长（Excel 单元格上限 32767 字符）；超出时截断并注明总行数。
+const ROW_NUMBER_TEXT_LIMIT = 1000;
 
 function pad(value) {
   return String(value).padStart(2, '0');
@@ -38,12 +43,48 @@ function formatDateLabel(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
-function sameAmount(left, right) {
-  return Math.abs(sumAmounts([left, -right])) < BALANCE_CHECK_TOLERANCE;
+// 余额账单的余额只认明确的金额写法：可带正负号、千分位逗号、小数；整体用括号括起表示负数（会计写法）。
+// 其余写法（科学计数法 1e3、带币种符号或文字、多个小数点等）不猜，返回 null，由调用方记为无法校验：
+// 明细映射用的清洗（只留数字、小数点和符号）会把 (1,200.50) 读成正数、把 1e3 读成 13，不能用来确定银行原值。
+function parseStatementBalance(sourceValue) {
+  if (typeof sourceValue === 'number') return Number.isFinite(sourceValue) ? sourceValue : null;
+  let text = normalizeCell(sourceValue);
+  if (!text) return null;
+  let negative = false;
+  const bracketed = /^[(（]\s*(.*?)\s*[)）]$/.exec(text);
+  if (bracketed) {
+    negative = true;
+    text = bracketed[1];
+    if (/^[+-]/.test(text)) return null;
+  }
+  if (!/^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(text)) return null;
+  const value = Number(text.replaceAll(',', ''));
+  if (!Number.isFinite(value)) return null;
+  return negative ? -value : value;
+}
+
+// 余额文件在磁盘上的文件名（不含目录），Unicode 规整并转小写：渠道「A/B-HK」「A:B-London」都写进 A-B.json，
+// Windows、macOS 默认的文件系统又不区分大小写。同一批余额账单按它判断「是不是同一个余额文件里的同一条记录」。
+function balanceSeedFileKeyOf(ownerName) {
+  const bankName = splitTemplateName(ownerName).bankName;
+  if (!bankName) return '';
+  return path.basename(getBalanceSeedFilePath('', bankName)).normalize('NFC').toLowerCase();
+}
+
+function issuesByRowNumber(mappedRows) {
+  const byRow = new Map();
+  (Array.isArray(mappedRows && mappedRows.issues) ? mappedRows.issues : []).forEach((issue) => {
+    if (!issue || !Number.isInteger(Number(issue.rowNumber))) return;
+    const rowNumber = Number(issue.rowNumber);
+    if (!byRow.has(rowNumber)) byRow.set(rowNumber, new Set());
+    byRow.get(rowNumber).add(issue.type);
+  });
+  return byRow;
 }
 
 // 映射后的行（mappedRows[0] 为目标字段表头，其后每行与 rowMetas 同序）→ 余额账单行。
-// 四个字段全空的行（空白行、表尾说明等映射后无内容的行）不计入；其余缺字段的行保留并注明原因，不静默丢弃。
+// 四个字段全空的行（空白行、表尾说明等映射后无内容的行）不计入；其余有问题的行保留并注明原因，不静默丢弃：
+// 缺字段、日期无效、余额写法无法确认、币种没有匹配到唯一币种、账号等长数字无法核对原值。
 function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
   const rows = Array.isArray(mappedRows) ? mappedRows : [];
   const header = (rows[0] || []).map((value) => normalizeCell(value));
@@ -53,31 +94,42 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
   const dateIndex = indexOf('BillDate');
   const balanceIndex = indexOf('Balance');
   const rowMetas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
+  const rowIssues = issuesByRowNumber(rows);
   const cell = (row, index) => (index >= 0 ? row[index] : '');
   const result = [];
 
   rows.slice(1).forEach((row, index) => {
+    const meta = rowMetas[index] || null;
+    const rowNumber = meta && Number.isInteger(Number(meta.sourceRowNumber)) ? Number(meta.sourceRowNumber) : index + 2;
     const merchantId = normalizeCell(cell(row, merchantIndex));
     const currency = normalizeCell(cell(row, currencyIndex));
     const rawDate = cell(row, dateIndex);
-    const rawBalance = cell(row, balanceIndex);
-    const dateText = rawDate instanceof Date ? formatDateLabel(rawDate) : normalizeCell(rawDate);
-    const balanceText = normalizeCell(rawBalance);
+    const invalidDateText = meta ? normalizeCell(meta.invalidBillDateText) : '';
+    const dateText = invalidDateText || (rawDate instanceof Date ? formatDateLabel(rawDate) : normalizeCell(rawDate));
+    // 余额取源值（清洗前，见 buildMappedRows 的 balanceStatement）；没有源值时（直接传入映射结果）取映射后的值，同一规则解析。
+    const sourceBalance = meta && Object.prototype.hasOwnProperty.call(meta, 'sourceBalance')
+      ? meta.sourceBalance
+      : cell(row, balanceIndex);
+    const balanceText = normalizeCell(sourceBalance);
     if (!merchantId && !currency && !dateText && !balanceText) return;
 
-    const parsedDate = dateText ? parseDateValue(rawDate) : null;
-    const balance = balanceText ? parseNumericValue(rawBalance) : null;
+    const parsedDate = dateText && !invalidDateText ? parseDateValue(rawDate) : null;
+    const balance = balanceText ? parseStatementBalance(sourceBalance) : null;
+    const issueTypes = rowIssues.get(rowNumber) || new Set();
     const reasons = [];
     if (!merchantId) reasons.push('缺账号');
+    if (issueTypes.has('long-number-unverified')) {
+      reasons.push('账号等长数字超出可精确读取的位数，无法确认原值（请把该列设为文本格式后重新导入）');
+    }
     if (!currency) reasons.push('缺币种');
-    if (!parsedDate) reasons.push('日期缺失或无效');
-    if (balance === null) reasons.push(balanceText ? '余额不是有效数字' : '缺余额');
+    else if (issueTypes.has('currency-unmapped')) reasons.push(`币种「${currency}」未在币种映射表中匹配到唯一币种`);
+    if (!parsedDate) reasons.push(dateText ? `日期无效（原文「${dateText}」）` : '缺日期');
+    if (balance === null) reasons.push(balanceText ? `余额写法无法确认（原文「${balanceText}」）` : '缺余额');
 
-    const meta = rowMetas[index];
     result.push({
       ownerName: normalizeCell(ownerName),
       fileName: normalizeCell(fileName),
-      rowNumber: meta && Number.isInteger(Number(meta.sourceRowNumber)) ? Number(meta.sourceRowNumber) : index + 2,
+      rowNumber,
       merchantId,
       currency,
       billDate: parsedDate ? formatDateLabel(parsedDate) : dateText,
@@ -90,22 +142,50 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
   return result;
 }
 
+// 行号：连续的压成区间（5-7），多个文件时按文件分列；过长时截断并注明总行数，保证结果表总能写出。
+function formatRowNumbers(rows) {
+  const byFile = new Map();
+  rows.forEach((row) => {
+    if (!byFile.has(row.fileName)) byFile.set(row.fileName, []);
+    byFile.get(row.fileName).push(Number(row.rowNumber));
+  });
+  const rangesOf = (numbers) => {
+    const sorted = Array.from(new Set(numbers)).sort((left, right) => left - right);
+    const parts = [];
+    let start = null;
+    let previous = null;
+    sorted.forEach((value) => {
+      if (start !== null && value === previous + 1) {
+        previous = value;
+        return;
+      }
+      if (start !== null) parts.push(start === previous ? String(start) : `${start}-${previous}`);
+      start = value;
+      previous = value;
+    });
+    if (start !== null) parts.push(start === previous ? String(start) : `${start}-${previous}`);
+    return parts.join('、');
+  };
+  const text = byFile.size > 1
+    ? Array.from(byFile, ([fileName, numbers]) => `${fileName}:${rangesOf(numbers)}`).join('；')
+    : rangesOf(rows.map((row) => Number(row.rowNumber)));
+  if (text.length <= ROW_NUMBER_TEXT_LIMIT) return text;
+  return `${text.slice(0, ROW_NUMBER_TEXT_LIMIT)}…（共 ${rows.length} 行）`;
+}
+
 function sourceOf(rows) {
   const fileNames = [];
   rows.forEach((row) => {
     if (row.fileName && !fileNames.includes(row.fileName)) fileNames.push(row.fileName);
   });
-  // 多个文件时行号带文件名，避免「第 3 行」不知道是哪份文件的。
-  const rowNumbers = fileNames.length > 1
-    ? rows.map((row) => `${row.fileName}:${row.rowNumber}`)
-    : rows.map((row) => String(row.rowNumber));
-  return { fileName: fileNames.join('、'), rowNumber: rowNumbers.join('、') };
+  return { fileName: fileNames.join('、'), rowNumber: formatRowNumbers(rows) };
 }
 
 function baseItem(row, rows) {
   return {
     ownerName: row.ownerName,
     bankName: splitTemplateName(row.ownerName).bankName,
+    seedFileKey: balanceSeedFileKeyOf(row.ownerName),
     merchantId: row.merchantId,
     currency: row.currency,
     billDate: row.billDate,
@@ -114,7 +194,8 @@ function baseItem(row, rows) {
   };
 }
 
-// 同一渠道（银行段）+ 账号 + 币种 + 日期 的多行：余额相同合并为一条；不同则各行都记为无法校验，不比对、不写入。
+// 同一余额文件 + 账号 + 币种 + 日期 的多行：余额数值完全相同才合并为一条；有任何不同则各行都记为无法校验，不比对、不写入。
+// （这里不用校验容差：100 与 100.004 合并后补入哪一个取决于行的先后顺序。）
 function consolidateBalanceStatementRows(rows) {
   // 保持首次出现的顺序：无效行原位保留，同键的行归到首行的位置。
   const ordered = [];
@@ -131,8 +212,7 @@ function consolidateBalanceStatementRows(rows) {
       });
       return;
     }
-    const bankName = splitTemplateName(row.ownerName).bankName;
-    const key = JSON.stringify([bankName, row.merchantId, row.currency, row.billDate]);
+    const key = JSON.stringify([balanceSeedFileKeyOf(row.ownerName), row.merchantId, row.currency, row.billDate]);
     let group = groups.get(key);
     if (!group) {
       group = { rows: [] };
@@ -149,7 +229,7 @@ function consolidateBalanceStatementRows(rows) {
       return;
     }
     const [first] = entry.rows;
-    if (entry.rows.every((row) => sameAmount(row.balance, first.balance))) {
+    if (entry.rows.every((row) => row.balance === first.balance)) {
       result.push(baseItem(first, entry.rows));
       return;
     }
@@ -190,6 +270,7 @@ function comparableSeedBalance(seed, balanceAdjustments) {
   };
 }
 
+// 差额 = 余额账单余额 − 可比余额，原样写出（判为一致时也不改成 0，结果表里的数字对得上两列余额）。
 function compareWithSeed(item, seed, balanceAdjustments) {
   const { comparable, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
   const difference = sumAmounts([item.statementBalance, -comparable]);
@@ -200,7 +281,7 @@ function compareWithSeed(item, seed, balanceAdjustments) {
     seedBalance: seed.endBalance,
     seedGenerationMethod: formatBalanceSeedGenerationMethod(seed.generationMethod),
     adjustment,
-    difference: matched ? 0 : difference,
+    difference,
     note: adjustment
       ? `余额管理余额已含余额附加值 ${adjustment}，按扣回后的 ${comparable} 比对`
       : ''
@@ -219,69 +300,88 @@ function invalidResult(item) {
   };
 }
 
-// items：consolidateBalanceStatementRows 的结果。按银行段读一次余额文件与余额附加值；缺失的记录逐条补入（不覆盖）。
-// 返回 { results, written }：results 与 items 同序；written 为本次补入的记录（供活动日志）。
+// items：consolidateBalanceStatementRows 的结果。返回 { results, written }：results 与 items 同序；written 为本次补入的记录。
+// 分两步：先读（每个余额文件、每家银行的余额附加值各读一次，均为无损读取——文件损坏或有读不出来的记录即报错，此时还
+// 没有任何写入）并比对已有记录；再按余额文件把缺失的记录一次补入（不覆盖，整份文件读一次、写一次）。
 function runBalanceCheck({
   items,
   storageRoot,
-  readSeeds = readBalanceSeedRecords,
-  readAdjustments = readBalanceAdjustments,
-  upsertSeed = upsertBalanceSeedRecord
+  readSeeds = readBalanceSeedRecordsStrict,
+  readAdjustments = readBalanceAdjustmentsStrict,
+  appendMissingSeeds = appendMissingBalanceSeedRecords
 }) {
+  const list = Array.isArray(items) ? items : [];
   const seedCache = new Map();
   const adjustmentCache = new Map();
-  const seedsOf = (bankName) => {
-    if (!seedCache.has(bankName)) seedCache.set(bankName, readSeeds(storageRoot, bankName));
-    return seedCache.get(bankName);
+  const fileKeyOf = (item) => item.seedFileKey || balanceSeedFileKeyOf(item.ownerName);
+  const seedsOf = (item) => {
+    const key = fileKeyOf(item);
+    if (!seedCache.has(key)) seedCache.set(key, readSeeds(storageRoot, item.bankName));
+    return seedCache.get(key);
   };
   const adjustmentsOf = (bankName) => {
     if (!adjustmentCache.has(bankName)) adjustmentCache.set(bankName, readAdjustments(storageRoot, bankName));
     return adjustmentCache.get(bankName);
   };
+
+  const results = new Array(list.length);
+  const pendingByFile = new Map();
+  list.forEach((item, index) => {
+    if (item.invalidReason) {
+      results[index] = invalidResult(item);
+      return;
+    }
+    if (!item.bankName) {
+      results[index] = invalidResult({ ...item, invalidReason: '渠道名称为空，无法确定余额文件' });
+      return;
+    }
+    // 余额附加值在写入前读好：补入时若发现记录已存在要改按已有记录比对，不能到那时才发现附加值文件读不了。
+    const adjustments = adjustmentsOf(item.bankName);
+    const existing = findSeed(seedsOf(item), item);
+    if (existing) {
+      results[index] = compareWithSeed(item, existing, adjustments);
+      return;
+    }
+    const key = fileKeyOf(item);
+    if (!pendingByFile.has(key)) pendingByFile.set(key, { bankName: item.bankName, entries: [] });
+    pendingByFile.get(key).entries.push({ index, item });
+  });
+
+  // 某个余额文件写入失败时，此前已写完的文件不回滚（各文件独立、重跑幂等）：随错误带出，调用方照常写活动日志。
   const written = [];
-
-  const checkItem = (item) => {
-    if (item.invalidReason) return invalidResult(item);
-    if (!item.bankName) return invalidResult({ ...item, invalidReason: '渠道名称为空，无法确定余额文件' });
-
-    const existing = findSeed(seedsOf(item.bankName), item);
-    if (existing) return compareWithSeed(item, existing, adjustmentsOf(item.bankName));
-
-    const outcome = upsertSeed(storageRoot, {
-      templateName: item.ownerName,
-      merchantId: item.merchantId,
-      currency: item.currency,
-      billDate: item.billDate,
-      endBalance: item.statementBalance,
-      generationMethod: BALANCE_SEED_GENERATION_METHODS.balanceStatement,
-      overwrite: false
-    });
-    // 读取之后被别处写入了同一条：不覆盖，按现有记录比对。
-    if (outcome && outcome.status === 'confirm-overwrite' && outcome.existingRecord) {
-      seedCache.delete(item.bankName);
-      return compareWithSeed(item, outcome.existingRecord, adjustmentsOf(item.bankName));
-    }
-    if (!outcome || outcome.status !== 'success') {
-      throw new Error('余额写入失败：余额文件返回了无法识别的结果');
-    }
-    seedsOf(item.bankName).push(outcome.record);
-    written.push({ ...outcome.record, ownerName: item.ownerName });
-    return {
-      ...item,
-      status: BALANCE_CHECK_STATUS.added,
-      seedBalance: null,
-      seedGenerationMethod: '',
-      adjustment: null,
-      difference: null,
-      note: `已按余额账单补入余额管理，生成方式为「${BALANCE_SEED_GENERATION_METHODS.balanceStatement}」`
-    };
-  };
-
-  // 中途失败（如另一家银行的余额文件损坏）时，此前已补入的记录不回滚（逐条独立、重跑幂等）：
-  // 随错误带出，调用方照常写活动日志，补入不留无记录的写入。
-  let results;
   try {
-    results = (Array.isArray(items) ? items : []).map(checkItem);
+    pendingByFile.forEach(({ bankName, entries }) => {
+      const outcome = appendMissingSeeds(storageRoot, bankName, entries.map(({ index, item }) => ({
+        index,
+        templateName: item.ownerName,
+        merchantId: item.merchantId,
+        currency: item.currency,
+        billDate: item.billDate,
+        endBalance: item.statementBalance
+      })), { generationMethod: BALANCE_SEED_GENERATION_METHODS.balanceStatement });
+      if (!outcome || !Array.isArray(outcome.written) || !Array.isArray(outcome.existing)
+        || outcome.written.length + outcome.existing.length !== entries.length) {
+        throw new Error('余额写入失败：余额文件返回了无法识别的结果');
+      }
+      outcome.written.forEach(({ incoming, record }) => {
+        const item = list[incoming.index];
+        written.push({ ...record, ownerName: item.ownerName });
+        results[incoming.index] = {
+          ...item,
+          status: BALANCE_CHECK_STATUS.added,
+          seedBalance: null,
+          seedGenerationMethod: '',
+          adjustment: null,
+          difference: null,
+          note: `已按余额账单补入余额管理，生成方式为「${BALANCE_SEED_GENERATION_METHODS.balanceStatement}」`
+        };
+      });
+      // 读取比对之后被别处写入了同一条：不覆盖，按现有记录比对。
+      outcome.existing.forEach(({ incoming, record }) => {
+        const item = list[incoming.index];
+        results[incoming.index] = compareWithSeed(item, record, adjustmentsOf(item.bankName));
+      });
+    });
   } catch (error) {
     if (error && typeof error === 'object') error.balanceCheckWritten = written;
     throw error;
@@ -339,10 +439,12 @@ module.exports = {
   BALANCE_CHECK_SHEET_NAME,
   BALANCE_CHECK_STATUS,
   BALANCE_CHECK_TOLERANCE,
+  balanceSeedFileKeyOf,
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,
   formatBalanceCheckSummary,
+  parseStatementBalance,
   runBalanceCheck,
   summarizeBalanceCheckResults
 };

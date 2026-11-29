@@ -10281,9 +10281,8 @@ function validateBalanceTemplateMappings(mappings) {
       `余额账单模板的 MerchantId 不支持「${MERCHANT_ID_SELF_INPUT_OPTION}」，请映射到账单中的账号列`
     );
   }
-  if (!mapped('Currency')) {
-    throw new FileValidationError('BALANCE_TEMPLATE_FIELD_REQUIRED', '余额账单模板必须映射 Currency 字段（可选账单中的币种列或固定币种）');
-  }
+  // Currency 可以不映射：余额账单没有币种列时，币种取「账户映射」里该账户号设置的无币种兜底币种（与制作网银账单同一规则）；
+  //   取不到币种的行在余额校验里记为无法校验。
 }
 
 // v3.2.15（§5.3）：v5 模板包——按名称取得或新建渠道，写入渠道映射与冲突，再按条目 channelName 归属。
@@ -14705,15 +14704,20 @@ function extractStatementTemplateHeaders(filePath) {
   return extractHeaders(filePath, { exactIsoDates: true });
 }
 
-// v3.2.24：按模板类型分开——明细账单模板用于制作网银账单，余额账单模板用于余额校验。
-function splitTemplatesByType(templates) {
-  const detailTemplates = [];
-  const balanceTemplates = [];
-  (Array.isArray(templates) ? templates : []).forEach((template) => {
-    if (normalizeTemplateType(template && template.templateType) === TEMPLATE_TYPES.balance) balanceTemplates.push(template);
-    else detailTemplates.push(template);
-  });
-  return { detailTemplates, balanceTemplates };
+// v3.2.24：明细账单模板用于制作网银账单，余额账单模板用于余额校验。两类模板放在一起按表头识别
+//   （matchFileToTemplate 只留有效表头最多、即最精确的命中），再按当前模式所需的类型取用：
+//   wanted：最精确的命中里属于所需类型的；other：其中没有所需类型时，另一类型的命中（据此提示切换模式）。
+//   不能只在所需类型里识别：余额账单模板的表头恰好是某个明细账单开头的几列时，整份明细账单会被当成余额账单读入
+//   （反过来也一样）。两类并列最精确时按所需类型读取，由所选模式决定。
+function pickTemplateMatchesByType(bestMatches, wantedType) {
+  const isWanted = (template) => normalizeTemplateType(template && template.templateType) === wantedType;
+  const matches = Array.isArray(bestMatches) ? bestMatches : [];
+  const wanted = matches.filter(isWanted);
+  return { wanted, other: wanted.length ? [] : matches.filter((template) => !isWanted(template)) };
+}
+
+function matchFileToTemplatesByType(filePath, templates, wantedType) {
+  return pickTemplateMatchesByType(matchFileToTemplate(filePath, templates), wantedType);
 }
 
 function matchFileToTemplate(filePath, candidateTemplates) {
@@ -16086,13 +16090,19 @@ function createBalanceCheckErrorResult(step, error, context = {}) {
   });
 }
 
-// 余额账单按表头只在余额账单模板中识别；每个文件必须恰好命中一个，否则整批取消（与制作网银账单的导入同口径）。
+// matchBalanceCheckFiles / buildBalanceCheckSession 出错时返回错误描述（{ error: { step, message, errorCode, ... } }），
+//   不直接生成错误结果：【导入文件】据此生成报错（写活动日志、可导出报错文件）；【开始运行】前的重读只用来核对导入内容
+//   有没有变，不该多记一条「导入余额账单失败」、也不该替换掉当前的报错文件。
+// 余额账单按表头识别，只读取命中余额账单模板的文件；每个文件必须恰好命中一个，否则整批取消（与制作网银账单的导入同口径）。
+//   识别时两类模板一起比较（见 matchFileToTemplatesByType）：明细账单模板更精确时提示切换模式，不按余额账单读入。
 function matchBalanceCheckFiles(inputFilePaths) {
-  const { detailTemplates, balanceTemplates } = splitTemplatesByType(database.listTemplates());
+  const allTemplates = database.listTemplates();
   const matches = [];
   for (const filePath of inputFilePaths) {
     const basename = path.basename(filePath);
-    const candidates = matchFileToTemplate(filePath, balanceTemplates);
+    const { wanted: candidates, other: detailCandidates } = matchFileToTemplatesByType(
+      filePath, allTemplates, TEMPLATE_TYPES.balance
+    );
     if (candidates.length === 1) {
       matches.push({ filePath, template: candidates[0] });
       continue;
@@ -16100,40 +16110,71 @@ function matchBalanceCheckFiles(inputFilePaths) {
     if (candidates.length > 1) {
       const candidateNames = candidates.map((template) => template.name);
       return {
-        error: createDetailedErrorResult({
+        error: {
           step: BALANCE_CHECK_IMPORT_STEP,
           message: `文件「${basename}」的表头同时匹配到多个余额账单模板：${candidateNames.join('、')}。已取消本次导入。`,
           errorCode: 'BALANCE_CHECK_TEMPLATE_AMBIGUOUS',
           context: { fileName: basename, candidateNames }
-        })
+        }
       };
     }
-    const detailCandidates = detailTemplates.length ? matchFileToTemplate(filePath, detailTemplates) : [];
     if (detailCandidates.length > 0) {
       const candidateNames = detailCandidates.map((template) => template.name);
       return {
-        error: createDetailedErrorResult({
+        error: {
           step: BALANCE_CHECK_IMPORT_STEP,
           message: `文件「${basename}」匹配的是明细账单模板「${candidateNames.join('、')}」，余额校验只读取余额账单；`
             + '请导入余额账单，或把模式切换为「制作网银账单」。已取消本次导入。',
           errorCode: 'BALANCE_CHECK_DETAIL_TEMPLATE',
           context: { fileName: basename, candidateNames }
-        })
+        }
       };
     }
     return {
-      error: createDetailedErrorResult({
+      error: {
         step: BALANCE_CHECK_IMPORT_STEP,
         message: `文件「${basename}」无法通过表头匹配任何余额账单模板；请先在映射关系管理中把对应子模板设为余额账单模板。已取消本次导入。`,
         errorCode: 'BALANCE_CHECK_TEMPLATE_NO_MATCH',
         context: { fileName: basename }
-      })
+      }
     };
   }
   return { matches };
 }
 
-// 余额账单走与明细账单相同的行映射（账号经渠道账户映射换成 MerchantId，币种经币种映射表规范化），只取四个字段。
+const BALANCE_CHECK_TARGET_FIELDS = Object.freeze(['MerchantId', 'Currency', 'BillDate', 'Balance']);
+
+// 余额账单走与明细账单相同的取值规则（账号经渠道账户映射换成 MerchantId，币种经币种映射表规范化），只取四个字段，
+//   按余额账单的读法读取（file-service.js buildMappedRows 的 balanceStatement）。模板上为明细账单设置的发生额规则、
+//   拆分 / 合并、原始账单预处理（勾选余额账单模板后这些设置在界面上已隐藏）一律不参与：每个源行就是一条余额。
+function buildBalanceCheckMappedRows({ config, inputFilePath }) {
+  const mappingByField = {};
+  BALANCE_CHECK_TARGET_FIELDS.forEach((field) => {
+    if (config.mappingByTargetField[field] !== undefined) mappingByField[field] = config.mappingByTargetField[field];
+  });
+  return buildMappedRows({
+    inputFilePath,
+    orderedTargetFields: BALANCE_CHECK_TARGET_FIELDS.slice(),
+    mappingByField,
+    accountMappingByBankId: config.accountMappingByBankId,
+    currencyMappings: config.currencyMappings,
+    featureFilters: config.featureFilters || null,
+    expectedSourceHeaders: config.template.headers,
+    currencyBigAccountMapping: config.currencyBigAccountMapping || null,
+    dateParseOrder: config.dateParseOrder,
+    balanceStatement: true,
+    readOptions: { readGuard: createStatementWorkbookReadGuard(inputFilePath) }
+  });
+}
+
+// 导入内容的指纹：【开始运行】前按当前的模板、账户映射和文件重新读取一遍，与导入时不同即要求重新导入。
+function fingerprintBalanceCheckSession({ files, rows }) {
+  return createHash('sha256').update(JSON.stringify({
+    files: files.map((file) => [file.filePath, file.templateName, file.ownerName, file.rowCount, file.ignoredRowCount]),
+    rows
+  })).digest('hex');
+}
+
 function buildBalanceCheckSession(inputFilePaths) {
   const matched = matchBalanceCheckFiles(inputFilePaths);
   if (matched.error) return { error: matched.error };
@@ -16146,12 +16187,12 @@ function buildBalanceCheckSession(inputFilePaths) {
     const templateConfig = getTemplateMappingConfig(template.id, { enumCache });
     if (!templateConfig) {
       return {
-        error: createDetailedErrorResult({
+        error: {
           step: BALANCE_CHECK_IMPORT_STEP,
           message: `未找到余额账单模板「${template.name}」的配置`,
           errorCode: 'TEMPLATE_NOT_FOUND',
           context: { templateId: template.id }
-        })
+        }
       };
     }
     configByTemplateId.set(template.id, templateConfig);
@@ -16168,7 +16209,7 @@ function buildBalanceCheckSession(inputFilePaths) {
   }
   if (pendingConflictChannels.length > 0) {
     return {
-      error: createDetailedErrorResult({
+      error: {
         step: BALANCE_CHECK_IMPORT_STEP,
         message: `渠道「${pendingConflictChannels.map((item) => item.channelName).join('、')}」的账户映射还有待处理的冲突，请先在「账户映射」中为每个账户号选定一条设置后再导入`,
         errorCode: 'CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING',
@@ -16176,7 +16217,7 @@ function buildBalanceCheckSession(inputFilePaths) {
           `渠道「${item.channelName}」：账户号 ${item.conflicts.map((conflict) => conflict.bankAccountId).join('、')}`
         )),
         context: { channelIds: pendingConflictChannels.map((item) => item.channelId) }
-      })
+      }
     };
   }
 
@@ -16191,14 +16232,29 @@ function buildBalanceCheckSession(inputFilePaths) {
       allowManagedMerchantWithoutSelection: true,
       currencyMappingCache
     });
-    const mappedRows = buildMappedRowsForFile({ config, inputFilePath: filePath });
+    const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
+    // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
+    const summaryBreak = mappedRows.summaryBreak;
+    if (summaryBreak && Array.isArray(summaryBreak.trailingRowNumbers) && summaryBreak.trailingRowNumbers.length > 0) {
+      const trailing = summaryBreak.trailingRowNumbers;
+      return {
+        error: {
+          step: BALANCE_CHECK_IMPORT_STEP,
+          message: `文件「${path.basename(filePath)}」第 ${summaryBreak.rowNumber} 行是汇总行，读取到此为止，其后还有 ${trailing.length} 行有内容`
+            + `（第 ${trailing.slice(0, 10).join('、')}${trailing.length > 10 ? ' 等' : ''} 行），余额校验无法确认这些行是不是余额。`
+            + '请删除汇总行及其后的内容，或把后面的余额另存为单独的文件后重新导入。已取消本次导入。',
+          errorCode: 'BALANCE_CHECK_ROWS_AFTER_SUMMARY',
+          context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length }
+        }
+      };
+    }
     const fileRows = extractBalanceStatementRows({
       mappedRows,
       ownerName: config.outputName,
       fileName: path.basename(filePath)
     });
     fileRows.forEach((row) => rows.push(row));
-    // 原表表头以下的非空行里没有读作余额行的行数（四个字段都为空的说明行、重复表头等），导入提示里写明，不静默丢弃。
+    // 原表表头以下的非空行里没有读作余额行的行数（四个字段都为空的说明行、重复表头、表尾的汇总行），导入提示里写明，不静默丢弃。
     const sourceRowCount = Number(mappedRows.sourceDataRowCount);
     files.push({
       filePath,
@@ -16212,19 +16268,35 @@ function buildBalanceCheckSession(inputFilePaths) {
 
   if (!rows.length) {
     return {
-      error: createDetailedErrorResult({
+      error: {
         step: BALANCE_CHECK_IMPORT_STEP,
         message: '导入的余额账单中没有余额数据。已取消本次导入。',
         errorCode: 'BALANCE_CHECK_NO_DATA',
         context: { fileNames: files.map((file) => file.fileName) }
-      })
+      }
     };
   }
-  return { session: { files, rows, results: null, summary: null } };
+  return { session: { files, rows, fingerprint: fingerprintBalanceCheckSession({ files, rows }), results: null, summary: null } };
 }
 
-function describeBalanceCheckWrite(record) {
-  return `补入余额：${record.ownerName} / 账户号 ${record.merchantId} / ${record.currency} / ${record.billDate} / ${record.endBalance}`;
+// 活动日志不写完整账号与余额（AGENTS.md 敏感数据边界）：逐条留痕只写渠道、账号位数、币种和日期；
+//   准确的账号与余额在余额文件（生成方式「余额账单」）和用户导出的校验结果里。渠道名、文件名中的账号同样脱敏。
+const BALANCE_CHECK_LOG_WRITE_LIMIT = 200;
+
+function createBalanceCheckLogMask(session) {
+  const accounts = Array.from(new Set(session.rows.map((row) => row.merchantId).filter(Boolean)));
+  return (text) => maskAccountLikeTextForLog(text, accounts);
+}
+
+function describeBalanceCheckWrites(written, maskForLog) {
+  const lines = written.slice(0, BALANCE_CHECK_LOG_WRITE_LIMIT).map((record) => (
+    `补入余额：${maskForLog(record.ownerName)} / （${String(record.merchantId).length}位账号） / ${record.currency} / ${record.billDate}`
+  ));
+  if (written.length > BALANCE_CHECK_LOG_WRITE_LIMIT) {
+    lines.push(`另有 ${written.length - BALANCE_CHECK_LOG_WRITE_LIMIT} 条，共补入 ${written.length} 条`);
+  }
+  if (written.length) lines.push('账号与余额见「设置 → 余额管理」（生成方式「余额账单」）或导出的校验结果');
+  return lines;
 }
 
 function registerBalanceCheckHandlers() {
@@ -16265,22 +16337,23 @@ function registerBalanceCheckHandlers() {
 
     try {
       const built = buildBalanceCheckSession(inputFilePaths);
-      if (built.error) return built.error;
+      if (built.error) return createDetailedErrorResult(built.error);
       balanceCheckSession = built.session;
       const { files, rows } = built.session;
       const invalidRowCount = rows.filter((row) => row.invalidReason).length;
       const ignoredRowCount = files.reduce((total, file) => total + file.ignoredRowCount, 0);
       const ownerNames = Array.from(new Set(files.map((file) => file.ownerName)));
+      const maskForLog = createBalanceCheckLogMask(built.session);
       appendActivityLogEntry({
         level: 'info',
         message: '余额校验：导入余额账单成功',
         details: [
           `文件数：${files.length}`,
-          `渠道：${ownerNames.join('、')}`,
-          `余额账单模板：${Array.from(new Set(files.map((file) => file.templateName))).join('、')}`,
+          `渠道：${ownerNames.map(maskForLog).join('、')}`,
+          `余额账单模板：${Array.from(new Set(files.map((file) => file.templateName))).map(maskForLog).join('、')}`,
           `余额行数：${rows.length}`,
           ...(invalidRowCount ? [`其中无法校验：${invalidRowCount} 行`] : []),
-          ...(ignoredRowCount ? [`未读作余额的行（账号、币种、日期、余额都为空）：${ignoredRowCount} 行`] : [])
+          ...(ignoredRowCount ? [`未读作余额的行（账号、币种、日期、余额都为空，或是汇总行、重复表头）：${ignoredRowCount} 行`] : [])
         ]
       });
       return {
@@ -16292,8 +16365,8 @@ function registerBalanceCheckHandlers() {
         invalidRowCount,
         ignoredRowCount,
         message: `已导入 ${files.length} 个余额账单，共 ${rows.length} 行余额`
-          + `${invalidRowCount ? `（${invalidRowCount} 行缺账号、币种、日期或余额，将记为无法校验）` : ''}`
-          + `${ignoredRowCount ? `；原表另有 ${ignoredRowCount} 行这四项都为空，未读取` : ''}，请点击【开始运行】`
+          + `${invalidRowCount ? `（${invalidRowCount} 行的账号、币种、日期或余额缺失或无法确认，将记为无法校验）` : ''}`
+          + `${ignoredRowCount ? `；原表另有 ${ignoredRowCount} 行未读作余额（这四项都为空，或是汇总行、重复表头）` : ''}，请点击【开始运行】`
       };
     } catch (error) {
       return createBalanceCheckErrorResult(BALANCE_CHECK_IMPORT_STEP, error, {
@@ -16310,6 +16383,24 @@ function registerBalanceCheckHandlers() {
     }
     session.results = null;
     session.summary = null;
+    // 导入之后可以改模板、改账户映射、换文件：按当前设置重读一遍，与导入时不同就不比对、不写入，要求重新导入。
+    let staleReason = '';
+    try {
+      const rebuilt = buildBalanceCheckSession(session.files.map((file) => file.filePath));
+      if (rebuilt.error) staleReason = normalizeCell(rebuilt.error.message);
+      else if (rebuilt.session.fingerprint !== session.fingerprint) staleReason = '读到的内容与导入时不同';
+    } catch (error) {
+      staleReason = error instanceof FileValidationError ? error.message : '余额账单无法重新读取';
+    }
+    if (staleReason) {
+      return {
+        status: 'error',
+        errorCode: 'BALANCE_CHECK_SESSION_STALE',
+        message: '导入之后，余额账单文件、余额账单模板或账户映射有变化，本次没有比对、也没有写入余额；'
+          + `请重新导入余额账单后再点击【开始运行】（${staleReason}）`
+      };
+    }
+    const maskForLog = createBalanceCheckLogMask(session);
     try {
       const { results, written } = runBalanceCheck({
         items: consolidateBalanceStatementRows(session.rows),
@@ -16322,9 +16413,9 @@ function registerBalanceCheckHandlers() {
         level: 'info',
         message: '余额校验完成',
         details: [
-          `文件：${session.files.map((file) => file.fileName).join('、')}`,
+          `文件：${session.files.map((file) => maskForLog(file.fileName)).join('、')}`,
           formatBalanceCheckSummary(summary),
-          ...written.map(describeBalanceCheckWrite)
+          ...describeBalanceCheckWrites(written, maskForLog)
         ]
       });
       return {
@@ -16340,7 +16431,7 @@ function registerBalanceCheckHandlers() {
         appendActivityLogEntry({
           level: 'warning',
           message: '余额校验未完成，失败前已补入的余额',
-          details: written.map(describeBalanceCheckWrite)
+          details: describeBalanceCheckWrites(written, maskForLog)
         });
       }
       const result = createBalanceCheckErrorResult('余额校验', error, {
@@ -17092,16 +17183,18 @@ async function handleFilenameMappingImport(prepared) {
     // 0 命中 → FILENAME_MAPPING_NO_MATCH（整批截断）
     // ≥2 命中 → FILENAME_MAPPING_AMBIGUOUS（整批截断）
     // v3.2.24：余额账单模板只供「余额校验」模式读取，不参与制作网银账单的表头识别。
-    const { detailTemplates: allTemplates, balanceTemplates } = splitTemplatesByType(database.listTemplates());
+    //   识别时两类模板一起比较（见 matchFileToTemplatesByType）：余额账单模板更精确时提示切换模式，不按明细账单读入。
+    const allTemplates = database.listTemplates();
 
     const perFileMatch = []; // [{ filePath, matchedTemplate }]
     for (const filePath of inputFilePaths) {
       const basename = path.basename(filePath);
       // 复用 matchFileToTemplate：多命中时自动保留 headers 最多的（子集消歧）
-      const candidates = matchFileToTemplate(filePath, allTemplates);
+      const { wanted: candidates, other: balanceCandidates } = matchFileToTemplatesByType(
+        filePath, allTemplates, TEMPLATE_TYPES.detail
+      );
 
       if (candidates.length === 0) {
-        const balanceCandidates = balanceTemplates.length ? matchFileToTemplate(filePath, balanceTemplates) : [];
         if (balanceCandidates.length > 0) {
           return createErrorResult({
             step: '导入网银明细文件',

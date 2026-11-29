@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { normalizeCell } = require('./file-service/common');
+const { FileValidationError, normalizeCell } = require('./file-service/common');
 const { sumAmounts } = require('./file-service/normalizers');
 
 function sanitizeBankName(value) {
@@ -59,6 +59,33 @@ function readBalanceAdjustments(storageRoot, bankName) {
   }
 }
 
+// 无损读取（v3.2.24 余额校验）：readBalanceAdjustments 在文件损坏、内容不是记录数组时返回空数组，并跳过读不出来的记录，
+//   与「确实没有附加值」无法区分；比对余额时按零附加值算会给出错误的一致 / 不一致。这里遇到这些情况报错。
+function readBalanceAdjustmentsStrict(storageRoot, bankName) {
+  const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
+  if (!fs.existsSync(filePath)) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (_error) {
+    parsed = null;
+  }
+  const records = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
+    ? readBalanceAdjustments(storageRoot, bankName)
+    : null;
+  if (!records || records.length !== parsed.length) {
+    throw new FileValidationError(
+      'BALANCE_ADJUSTMENT_FILE_UNSAFE',
+      '本地余额附加值文件中有无法识别的内容，无法确定应扣回的附加值；请在「设置 → 余额管理」的【余额附加值】中检查后重试',
+      {
+        context: { balanceAdjustmentFilePath: filePath },
+        detailLines: [`余额附加值文件：${filePath}`]
+      }
+    );
+  }
+  return records;
+}
+
 function writeBalanceAdjustments(storageRoot, bankName, records) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -88,7 +115,9 @@ function resolveBalanceAdjustment(adjustments, { merchantId, currency, dateLabel
 }
 
 module.exports = {
+  getBalanceAdjustmentFilePath,
   readBalanceAdjustments,
+  readBalanceAdjustmentsStrict,
   writeBalanceAdjustments,
   resolveBalanceAdjustment
 };
