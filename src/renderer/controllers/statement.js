@@ -42,6 +42,9 @@ function isFilenameMappingMode(templateId) {
 
 function setStatus(message, tone = 'info', options = {}) {
   state.hasErrorReport = Boolean(options.errorReportReady);
+  // 余额校验期间任何操作（含【导入模板】）生成了新的报错文件：主进程只保留最近一份，制作网银账单的那份已被替换，
+  //   切回时不再恢复它的导出入口。按状态框实际拿到的报错判断，不按发起操作的按钮
+  if (state.mode === STATEMENT_MODES.balanceCheck && state.hasErrorReport) createModeErrorReportReplaced = true;
   state.manualBalancePromptReady = Boolean(options.manualBalancePromptReady);
   state.manualBalancePrompt = state.manualBalancePromptReady && options.manualBalancePrompt
     ? { ...options.manualBalancePrompt }
@@ -387,9 +390,8 @@ async function handleOpenAccountMappings() {
       const succeeded=result.status==='success';
       // 其他操作进行中被拒绝（未执行）：只提示，不改可运行、可导出状态
       if(result.status==='busy'){setStatus(result.message||'其他操作进行中，请稍后重试','error',{errorReportReady:false});return;}
-      // 只有主进程确实生成了新的报错文件（errorReportReady）才算替换掉了制作模式的那份；没有生成报告的失败
+      // 只有主进程确实生成了新的报错文件（errorReportReady）才算替换掉了制作模式的那份（见 setStatus）；没有生成报告的失败
       //（如【开始运行】前发现导入内容已变化）不影响原报错的导出入口
-      if(!succeeded&&result.status!=='cancelled'&&result.errorReportReady)createModeErrorReportReplaced=true;
       if(kind==='check-import'&&succeeded){state.balanceCheckImported=true;state.balanceCheckReady=false;}
       if(kind==='check-run'){
         state.balanceCheckReady=succeeded;

@@ -279,6 +279,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await last(), { message: '导入之后，余额账单文件有变化，请重新导入', tone: 'error', report: false });
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     assert.deepEqual(await last(), before);
+    // Codex 审查第 3 轮：余额校验模式下【导入模板】生成了新的报错文件（不经过余额校验三步）：同样算替换了原报错
+    await js(`statementFixture.controller.commands.changeMode('balance-check');
+      statementFixture.next.prepareImport={status:'error',message:'该文件的表头与已有模板「X」完全相同',errorReportReady:true};
+      statementFixture.controller.commands.importTemplate();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    const afterTemplateImport = await last();
+    assert.deepEqual([afterTemplateImport.tone, afterTemplateImport.report], ['error', false]);
+    assert.match(afterTemplateImport.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被余额校验期间的报错替换/);
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
   await test('导入分流真实大账号选择窗口，手工余额提示按原结果进入', async () => {

@@ -10419,10 +10419,10 @@ function restoreBundleFollowUpRounds({ importedTemplates, succeededEntries, impo
   const channelRestore = importedBundleVersion >= 5
     ? buildBundleV5ChannelRestore(importedChannels, importedTemplateRecords, importedTemplates)
     : buildLegacyBundleChannelRestore(importedTemplateRecords, importedTemplates);
-  const restoreResult = database.restoreTemplateBundleStatementChannels(channelRestore);
-  // v3.2.24：渠道归属还原后写入模板类型（覆盖导入以包为准）；最终不属于渠道的模板一律是明细账单。
-  importedTemplateRecords.forEach(({ entry, template }) => {
-    database.setTemplateType(template.id, entry.templateType);
+  // v3.2.24：渠道归属还原后在同一事务内写入模板类型（覆盖导入以包为准）；最终不属于渠道的模板一律是明细账单。
+  const restoreResult = database.restoreTemplateBundleStatementChannels({
+    ...channelRestore,
+    templateTypes: importedTemplateRecords.map(({ entry, template }) => ({ templateId: template.id, templateType: entry.templateType }))
   });
   return { importedTemplateRecords, channelRestore, restoreResult };
 }
@@ -16365,9 +16365,20 @@ function buildBalanceCheckSession(inputFilePaths) {
 //   准确的账号与余额在余额文件（生成方式「余额账单」）和用户导出的校验结果里。渠道名、文件名中的账号同样脱敏。
 const BALANCE_CHECK_LOG_WRITE_LIMIT = 200;
 
+function balanceCheckSessionAccounts(session) {
+  return Array.from(new Set((session && Array.isArray(session.rows) ? session.rows : []).map((row) => row.merchantId).filter(Boolean)));
+}
+
 function createBalanceCheckLogMask(session) {
-  const accounts = Array.from(new Set(session.rows.map((row) => row.merchantId).filter(Boolean)));
+  const accounts = balanceCheckSessionAccounts(session);
   return (text) => maskAccountLikeTextForLog(text, accounts);
+}
+
+// 余额已写完、补入前备份没能删除（如被占用）：补入照常算成功，提示用户确认后手动删除备份（不删的话下次运行会提示上一次中断）
+function describeBalanceCheckBackupsLeft(backupLeftPaths, mask = (text) => text) {
+  if (!Array.isArray(backupLeftPaths) || !backupLeftPaths.length) return '';
+  return `余额已写入，但补入前的备份没能删除：${backupLeftPaths.map(mask).join('、')}；`
+    + '请在「设置 → 余额管理」确认记录无误后手动删除该备份，否则下次运行会提示上一次补入中断';
 }
 
 function describeBalanceCheckWrites(written, maskForLog) {
@@ -16485,44 +16496,53 @@ function registerBalanceCheckHandlers() {
       return { status: 'error', errorCode: 'BALANCE_CHECK_SESSION_STALE', message, logMessage: maskForLog(message) };
     }
     try {
-      const { results, written } = runBalanceCheck({
+      const { results, written, backupLeftPaths } = runBalanceCheck({
         items: consolidateBalanceStatementRows(session.rows),
         storageRoot: ensureStorageRoot()
       });
       const summary = summarizeBalanceCheckResults(results);
       session.results = results;
       session.summary = summary;
+      const backupNote = describeBalanceCheckBackupsLeft(backupLeftPaths);
       appendActivityLogEntry({
-        level: 'info',
+        level: backupNote ? 'warning' : 'info',
         message: '余额校验完成',
         details: [
           `文件：${session.files.map((file) => maskForLog(file.fileName)).join('、')}`,
           formatBalanceCheckSummary(summary),
-          ...describeBalanceCheckWrites(written, maskForLog)
+          ...describeBalanceCheckWrites(written, maskForLog),
+          ...(backupNote ? [describeBalanceCheckBackupsLeft(backupLeftPaths, maskForLog)] : [])
         ]
       });
       return {
         status: 'success',
         summary,
         writtenCount: written.length,
-        message: `余额校验完成，${formatBalanceCheckSummary(summary)}`
+        message: `余额校验完成，${formatBalanceCheckSummary(summary)}${backupNote ? `；${backupNote}` : ''}`,
+        ...(backupNote ? { logMessage: maskForLog(`余额校验完成，${formatBalanceCheckSummary(summary)}；${backupNote}`) } : {})
       };
     } catch (error) {
       // 失败前已补入的记录不回滚（重新运行时按已有记录比对）：照常留痕
       const written = error && Array.isArray(error.balanceCheckWritten) ? error.balanceCheckWritten : [];
+      const backupLeftPaths = error && Array.isArray(error.balanceCheckBackupLeftPaths) ? error.balanceCheckBackupLeftPaths : [];
       if (written.length) {
         appendActivityLogEntry({
           level: 'warning',
           message: '余额校验未完成，失败前已补入的余额',
-          details: describeBalanceCheckWrites(written, maskForLog)
+          details: [
+            ...describeBalanceCheckWrites(written, maskForLog),
+            ...(backupLeftPaths.length ? [describeBalanceCheckBackupsLeft(backupLeftPaths, maskForLog)] : [])
+          ]
         });
       }
       const result = createBalanceCheckErrorResult('余额校验', error, {
         fileNames: session.files.map((file) => file.fileName)
-      }, Array.from(new Set(session.rows.map((row) => row.merchantId).filter(Boolean))));
-      return written.length
-        ? { ...result, message: `${result.message}；失败前已补入 ${written.length} 条余额（未回滚），处理后重新点击【开始运行】即可` }
-        : result;
+      }, balanceCheckSessionAccounts(session));
+      if (!written.length) return result;
+      const backupNote = describeBalanceCheckBackupsLeft(backupLeftPaths);
+      const message = `${result.message}；失败前已补入 ${written.length} 条余额（未回滚），处理后重新点击【开始运行】即可${backupNote ? `；${backupNote}` : ''}`;
+      // 界面状态框转写活动日志时用脱敏后的摘要（备份路径里的银行段可能带账号）
+      return { ...result, message, logMessage: maskForLog(message) };
     }
   });
 
@@ -16548,14 +16568,15 @@ function registerBalanceCheckHandlers() {
         outputFilePath: choice.filePath,
         sheetName: BALANCE_CHECK_SHEET_NAME
       });
+      // 导出路径可能带账号（文件名由用户另存时填写）：活动日志按本次导入的账号与连续数字脱敏
       appendActivityLogEntry({
         level: 'info',
         message: '余额校验结果导出成功',
-        details: [`结果条数：${results.length}`, `导出路径：${choice.filePath}`]
+        details: [`结果条数：${results.length}`, `导出路径：${createBalanceCheckLogMask(session)(choice.filePath)}`]
       });
       return { status: 'success', filePath: choice.filePath, message: '余额校验结果导出成功' };
     } catch (error) {
-      return createBalanceCheckErrorResult('导出余额校验结果', error);
+      return createBalanceCheckErrorResult('导出余额校验结果', error, {}, balanceCheckSessionAccounts(session));
     }
   });
 }

@@ -20,6 +20,7 @@ const XLSX = require('xlsx');
 const { AppDatabase } = require('../../src/backend/database');
 const {
   buildDetailExportRows,
+  buildLogicValueToken,
   buildMappedRows,
   extractHeaders,
   FileValidationError,
@@ -520,6 +521,82 @@ async function run() {
       detailBlocked = error.code;
     }
     assertEq(detailBlocked, 'CURRENCY_BIG_ACCOUNT_UNMAPPED', 'Step8.明细账单的整批阻断不变');
+
+    // ===== Step 9（Codex 审查第 3 轮）：单元格的数值与显示、只有错误值的行、逻辑取值、还原后的文本 =====
+    // 数值账号按数字格式显示的文本与数值不同（1234 按 000000 显示为 001234）：无法确认账号；只差千分位的照常。
+    // 数值余额超过 15 位有效数字（工作表里的 100000000000000.01 读出来已是 …00.02）：无法确认原值
+    const formatFile = path.join(dir, '中行余额账单-数字格式.xlsx');
+    const formatSheet = XLSX.utils.aoa_to_sheet([
+      BALANCE_HEADERS,
+      ['2026-12-01', 1234, 'USD', 1], ['2026-12-01', 1234567, 'USD', 2],
+      ['2026-12-01', 'M060', 'USD', 100000000000000.02], ['2026-12-01', 'M061', 'USD', 1234.5]
+    ]);
+    formatSheet.B2.z = '000000';
+    formatSheet.B3.z = '#,##0';
+    const formatBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(formatBook, formatSheet, 'Sheet1');
+    XLSX.writeFile(formatBook, formatFile);
+    assertEq(importBalanceStatement(database, balanceTemplate.id, formatFile).map((row) => [row.rowNumber, row.merchantId, row.invalidReason]), [
+      [2, '1234', '账号无法确认：账号单元格是数值 1234，按数字格式显示为「001234」，无法确认账号原文（请把该列设为文本格式后重新导入）'],
+      [3, '1234567', ''],
+      [4, 'M060', '余额无法确认：单元格的数值超过 Excel 可精确保存的 15 位有效数字，无法确认原值'],
+      [5, 'M061', '']
+    ], 'Step9.数值账号的显示格式、数值余额的有效位数');
+
+    // 只有 Excel 错误值的行：汇总行之前的记为无法校验，汇总行之后的算「还有内容」（整份拒绝），不当成空行略过
+    const errorRowFile = path.join(dir, '中行余额账单-错误值行.xlsx');
+    const errorRowSheet = XLSX.utils.aoa_to_sheet([
+      BALANCE_HEADERS, ['2026-12-01', 'M062', 'USD', 5], ['', '', '', ''], ['总收入笔数', '', '', ''], ['', '', '', '']
+    ]);
+    errorRowSheet.D3 = { t: 'e', v: 0x2A, w: '#N/A' };
+    errorRowSheet.D5 = { t: 'e', v: 0x2A, w: '#N/A' };
+    const errorRowBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(errorRowBook, errorRowSheet, 'Sheet1');
+    XLSX.writeFile(errorRowBook, errorRowFile);
+    const errorRowRead = readBalanceStatement(database, balanceTemplate.id, errorRowFile);
+    assertEq(errorRowRead.rows.map((row) => [row.rowNumber, /^余额无法确认：单元格是 Excel 错误值（#N\/A）/.test(row.invalidReason)]), [
+      [2, false], [3, true]
+    ], 'Step9.汇总行之前只有错误值的行记为无法校验');
+    assertEq(errorRowRead.mappedRows.summaryBreak && errorRowRead.mappedRows.summaryBreak.trailingRowNumbers, [5],
+      'Step9.汇总行之后只有错误值的行算还有内容');
+
+    // 逻辑取值：第一个候补取到值时，后面候补里的错误值不影响；第一个候补是错误值时无法确认
+    const logicFile = path.join(dir, '中行余额账单-逻辑取值.xlsx');
+    const logicSheet = XLSX.utils.aoa_to_sheet([
+      [...BALANCE_HEADERS, '备用日期'], ['2026-12-01', 'M063', 'USD', 6, ''], ['', 'M064', 'USD', 7, '2026-12-01']
+    ]);
+    logicSheet.E2 = { t: 'e', v: 0x2A, w: '#N/A' };
+    logicSheet.A3 = { t: 'e', v: 0x2A, w: '#N/A' };
+    const logicBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(logicBook, logicSheet, 'Sheet1');
+    XLSX.writeFile(logicBook, logicFile);
+    const logicMapped = buildMappedRows({
+      inputFilePath: logicFile,
+      orderedTargetFields: BALANCE_CHECK_TARGET_FIELDS.slice(),
+      mappingByField: { Balance: '日终余额', BillDate: buildLogicValueToken(['日期', '备用日期']), MerchantId: '账户', Currency: '币别' },
+      accountMappingByBankId: {},
+      currencyMappings: loadCurrencyMappings(path.join(ROOT, 'assets', CURRENCY_MAPPING_FILE_NAME)),
+      expectedSourceHeaders: [...BALANCE_HEADERS, '备用日期'],
+      balanceStatement: true
+    });
+    assertEq(extractBalanceStatementRows({ mappedRows: logicMapped, ownerName: CHANNEL_NAME, fileName: '逻辑取值.xlsx' })
+      .map((row) => [row.merchantId, row.billDate, row.invalidReason]), [
+      ['M063', '2026-12-01', ''], ['M064', '2026-12-01', '日期无法确认：单元格是 Excel 错误值（#N/A）']
+    ], 'Step9.逻辑取值只核对实际查看过的候补');
+
+    // 分隔符文本里 ="…" 还原后的账号同样核对编码有损；账号中间有空格时兜底币种与 MerchantId 取自同一条账户映射
+    const formulaCsv = path.join(dir, '中行余额账单-文本公式.csv');
+    fs.writeFileSync(formulaCsv, Buffer.concat([
+      Buffer.from('日期,账户,币别,日终余额\n2026-12-01,="AB', 'utf8'), Buffer.from([0xD5]), Buffer.from('CD",USD,8\n2026-12-01,="M065",USD,9\n', 'utf8')
+    ]));
+    assertEq(importBalanceStatement(database, balanceTemplate.id, formulaCsv).map((row) => [row.rowNumber, row.merchantId === 'M065', row.invalidReason]), [
+      [2, false, '账号无法确认：单元格含无法识别的字符（编码有损）'], [3, true, '']
+    ], 'Step9.文本公式还原后的编码有损');
+    const spacedFile = path.join(dir, '中行余额账单-账号空格.xlsx');
+    writeXlsx(spacedFile, [['记账日', '账号', '余额'], ['2026-12-01', '002 -BBB', 10]]);
+    assertEq(importBalanceStatement(database, noCurrencyTemplate.id, spacedFile).map((row) => [row.merchantId, row.currency, row.invalidReason]), [
+      ['M030', 'HKD', '']
+    ], 'Step9.账号中间有空格时兜底币种取自同一条账户映射');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

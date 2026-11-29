@@ -137,3 +137,43 @@ test('模板包条目：只有余额账单模板带 templateType', () => {
   appDb.setTemplateType(owner.id, 'balance');
   assert.equal(typeOf(owner.id)[0], 'balance');
 });
+
+// Codex 审查第 3 轮：模板包导入的模板类型与渠道归属在同一事务内写入，中途失败时一起回滚
+test('模板包还原：归属与模板类型同一事务生效；失败时一起回滚，不留已归入渠道却仍是明细账单的模板', () => {
+  const first = template('工商银行-余额甲');
+  const second = template('工商银行-余额乙');
+  const result = appDb.restoreTemplateBundleStatementChannels({
+    channels: [{ name: '工商银行', accountMappings: [], accountMappingConflicts: [] }],
+    assignments: [{ templateId: first.id, channelName: '工商银行' }, { templateId: second.id, channelName: '工商银行' }],
+    templateTypes: [{ templateId: first.id, templateType: 'balance' }, { templateId: second.id, templateType: 'balance' }]
+  });
+  assert.equal(result.channelCount, 1);
+  assert.deepEqual([typeOf(first.id)[0], typeOf(second.id)[0]], ['balance', 'balance']);
+
+  const third = template('建设银行-余额丙');
+  const fourth = template('建设银行-余额丁');
+  const original = appDb.db.prepare.bind(appDb.db);
+  let failed = false;
+  appDb.db.prepare = (sql) => {
+    // 第二条类型写入时失败（如磁盘满）
+    if (/UPDATE templates SET template_type/.test(sql) && failed === false) {
+      failed = 'armed';
+    } else if (/UPDATE templates SET template_type/.test(sql) && failed === 'armed') {
+      failed = true;
+      throw Object.assign(new Error('SQLITE_FULL: database or disk is full'), { code: 'ERR_SQLITE_ERROR' });
+    }
+    return original(sql);
+  };
+  try {
+    assert.throws(() => appDb.restoreTemplateBundleStatementChannels({
+      channels: [{ name: '建设银行', accountMappings: [], accountMappingConflicts: [] }],
+      assignments: [{ templateId: third.id, channelName: '建设银行' }, { templateId: fourth.id, channelName: '建设银行' }],
+      templateTypes: [{ templateId: third.id, templateType: 'balance' }, { templateId: fourth.id, templateType: 'balance' }]
+    }), /SQLITE_FULL/);
+  } finally {
+    appDb.db.prepare = original;
+  }
+  assert.equal(failed, true);
+  assert.deepEqual([typeOf(third.id)[0], typeOf(fourth.id)[0]], ['detail', 'detail']);
+  assert.deepEqual([appDb.getTemplate(third.id).channelId || null, appDb.getTemplate(fourth.id).channelId || null], [null, null]);
+});

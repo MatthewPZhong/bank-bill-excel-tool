@@ -8,13 +8,20 @@ const path = require('node:path');
 const {
   BALANCE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
+  canonicalDecimalText,
+  decimalTextOfNumber,
   formatBalanceSeedGenerationMethod,
   getBalanceSeedFilePath,
+  isLosslessDecimalText,
   readBalanceSeedRecordsStrict,
   splitTemplateName
 } = require('../../backend/balance-seed-store');
-const { readBalanceAdjustmentsStrict, resolveBalanceAdjustment } = require('../../backend/balance-adjustment-store');
-const { normalizeCell, parseDateValue, sumAmounts } = require('../../backend/file-service');
+const {
+  getBalanceAdjustmentFilePath,
+  readBalanceAdjustmentsStrict,
+  resolveBalanceAdjustment
+} = require('../../backend/balance-adjustment-store');
+const { normalizeCell, parseDateValue } = require('../../backend/file-service');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -48,16 +55,19 @@ function formatDateLabel(date) {
 // 明细映射用的清洗（只留数字、小数点和符号）会把 (1,200.50) 读成正数、把 1e3 读成 13，不能用来确定银行原值。
 // 余额按数值保存（余额文件的现有格式）：写法合法但数值存不下全部位数时（100000000000000.01 会存成 …00.02）同样不取，
 // 否则两个不同的余额会被当成同一个。返回 { value, reason }：reason 为 ''、'format'（写法无法确认）或 'precision'（位数存不下）。
-function canonicalDecimalText(unsignedText) {
-  const [integerPart, fractionPart = ''] = unsignedText.split('.');
-  const integer = integerPart.replace(/^0+(?=\d)/, '');
-  const fraction = fractionPart.replace(/0+$/, '');
-  return fraction ? `${integer}.${fraction}` : integer;
+// 直接给出的数值（单元格是数字）超过 15 位有效数字时同样按位数存不下处理：Excel 只保存 15 位，更多位数的数值是原文
+//   转换后的结果（工作表里写的 100000000000000.01 读出来已是 …00.02），无法确认原值。
+const EXACT_NUMERIC_SIGNIFICANT_DIGITS = 15;
+
+function significantDigitCount(value) {
+  return Math.abs(value).toExponential().split('e')[0].replace('.', '').length;
 }
 
 function resolveStatementBalance(sourceValue) {
   if (typeof sourceValue === 'number') {
-    return Number.isFinite(sourceValue) ? { value: sourceValue, reason: '' } : { value: null, reason: 'format' };
+    if (!Number.isFinite(sourceValue)) return { value: null, reason: 'format' };
+    if (significantDigitCount(sourceValue) > EXACT_NUMERIC_SIGNIFICANT_DIGITS) return { value: null, reason: 'precision' };
+    return { value: sourceValue, reason: '' };
   }
   let text = normalizeCell(sourceValue);
   if (!text) return { value: null, reason: 'format' };
@@ -69,12 +79,13 @@ function resolveStatementBalance(sourceValue) {
     if (/^[+-]/.test(text)) return { value: null, reason: 'format' };
   }
   if (!/^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(text)) return { value: null, reason: 'format' };
-  const plain = text.replaceAll(',', '');
+  const plain = text.replaceAll(',', '').replace(/^\+/, '');
   const value = Number(plain);
   if (!Number.isFinite(value)) return { value: null, reason: 'precision' };
-  // 数值转回十进制写法须与原文相同（去掉正负号、前导 0、小数末尾的 0 后比较）
-  if (canonicalDecimalText(plain.replace(/^[+-]/, '')) !== String(Math.abs(value))) return { value: null, reason: 'precision' };
-  return { value: negative ? -value : value, reason: '' };
+  // 数值的十进制写法须与原文相同（规整前导 0、小数末尾的 0 后比较；数值很小时不按指数写法比较）
+  if (!isLosslessDecimalText(plain, value)) return { value: null, reason: 'precision' };
+  const signed = negative ? -value : value;
+  return { value: Object.is(signed, -0) ? 0 : signed, reason: '' };
 }
 
 function parseStatementBalance(sourceValue) {
@@ -84,9 +95,17 @@ function parseStatementBalance(sourceValue) {
 // 写进结果表与说明的原文最多这么长（异常单元格可以有三万多个字符；Excel 单元格上限 32767，超出时整份结果写不出来）。
 const QUOTED_TEXT_LIMIT = 80;
 
+// 按字符截断：不把一个字符的两个 UTF-16 码元（emoji 等）拆开，拆开后的半个字符写不进 Excel、整份结果导不出来。
+function truncateText(value, limit) {
+  let end = Math.min(limit, value.length);
+  const code = value.charCodeAt(end - 1);
+  if (end < value.length && code >= 0xD800 && code <= 0xDBFF) end -= 1;
+  return value.slice(0, end);
+}
+
 function quoteOriginal(text) {
   const value = String(text === null || text === undefined ? '' : text);
-  return value.length <= QUOTED_TEXT_LIMIT ? value : `${value.slice(0, QUOTED_TEXT_LIMIT)}…（共 ${value.length} 个字符）`;
+  return value.length <= QUOTED_TEXT_LIMIT ? value : `${truncateText(value, QUOTED_TEXT_LIMIT)}…（共 ${value.length} 个字符）`;
 }
 
 // 币种映射表里的英文代码（规整为大写）→ 表里的写法。余额校验的币种必须是表里的代码：只由字母组成的写法（ZZZ、US Dollars、
@@ -249,7 +268,7 @@ function formatRowNumbers(rows) {
     ? Array.from(byFile, ([fileName, numbers]) => `${fileName}:${rangesOf(numbers)}`).join('；')
     : rangesOf(rows.map((row) => Number(row.rowNumber)));
   if (text.length <= ROW_NUMBER_TEXT_LIMIT) return text;
-  return `${text.slice(0, ROW_NUMBER_TEXT_LIMIT)}…（共 ${rows.length} 行）`;
+  return `${truncateText(text, ROW_NUMBER_TEXT_LIMIT)}…（共 ${rows.length} 行）`;
 }
 
 function sourceOf(rows) {
@@ -377,38 +396,83 @@ function indexSeedRecords(seedRecords) {
   return index;
 }
 
+// 十进制精确加减（可比余额与差额）：按各数值的十进制写法（decimalTextOfNumber）换成整数运算，不经二进制浮点——
+//   余额账单、余额文件里的余额都已确认按原值保存（见 resolveStatementBalance、readBalanceSeedRecordsStrict），差额按这些
+//   十进制数计算后再判断是否在容差内（浮点运算会把 1.0049999999999 − 1 算成 0.005）。返回规整的十进制写法。
+function scaledDecimalOf(value) {
+  const text = decimalTextOfNumber(value);
+  if (text === null) throw new TypeError('余额不是有限数值');
+  const negative = text.startsWith('-');
+  const [integer, fraction = ''] = (negative ? text.slice(1) : text).split('.');
+  const units = BigInt(`${integer}${fraction}`);
+  return { units: negative ? -units : units, scale: fraction.length };
+}
+
+function addDecimals(values) {
+  const parts = values.map(({ value, sign }) => ({ ...scaledDecimalOf(value), sign }));
+  const scale = Math.max(0, ...parts.map((part) => part.scale));
+  const units = parts.reduce((total, part) => {
+    const aligned = part.units * (10n ** BigInt(scale - part.scale));
+    return part.sign < 0 ? total - aligned : total + aligned;
+  }, 0n);
+  const negative = units < 0n;
+  const digits = (negative ? -units : units).toString().padStart(scale + 1, '0');
+  const text = scale ? `${digits.slice(0, digits.length - scale)}.${digits.slice(digits.length - scale)}` : digits;
+  return {
+    text: canonicalDecimalText(negative ? `-${text}` : text),
+    // |差额| < 0.005 ⇔ |units| × 1000 < 5 × 10^scale
+    withinTolerance: (negative ? -units : units) * 1000n < 5n * (10n ** BigInt(scale))
+  };
+}
+
+// 记录写入时所用的余额附加值文件按记录的归属名（templateName，生成时写入的渠道名 / 模板名）确定：余额文件按银行段规整
+//   空白后命名（「Bank - UK」「Bank-US」都写进 Bank.json），余额附加值文件不规整（分别是 Bank-.json、Bank.json），同一个余额文件
+//   里的记录可能来自附加值文件不同的渠道。没有归属名的旧记录按本次导入的渠道。
+function adjustmentBankNameOf(seed, item) {
+  const ownerName = normalizeCell(seed && seed.templateName);
+  return ownerName ? splitTemplateName(ownerName).bankName : item.bankName;
+}
+
+function includesBalanceAdjustment(seed) {
+  const method = normalizeCell(seed.generationMethod);
+  return method === BALANCE_SEED_GENERATION_METHODS.statement || method === BALANCE_SEED_GENERATION_METHODS.calculated;
+}
+
 // 生成的记录（账单里的余额 / 通过发生额计算）存的是输出值，已含截至该日的余额附加值：先扣回，按银行原值比对。
 // 人工录入、余额账单存的就是银行原值。与 statement-generation-business.js statementSeedOriginalBalance 同口径。
 function comparableSeedBalance(seed, balanceAdjustments) {
-  const method = normalizeCell(seed.generationMethod);
-  const includesAdjustment = method === BALANCE_SEED_GENERATION_METHODS.statement
-    || method === BALANCE_SEED_GENERATION_METHODS.calculated;
-  if (!includesAdjustment) return { comparable: seed.endBalance, adjustment: null };
+  if (!includesBalanceAdjustment(seed)) return { comparable: seed.endBalance, adjustment: null };
   const adjustment = resolveBalanceAdjustment(Array.isArray(balanceAdjustments) ? balanceAdjustments : [], {
     merchantId: seed.merchantId,
     currency: seed.currency,
     dateLabel: seed.billDate
   });
+  if (!adjustment) return { comparable: seed.endBalance, adjustment: 0 };
   return {
-    comparable: adjustment ? sumAmounts([seed.endBalance, -adjustment]) : seed.endBalance,
-    adjustment: adjustment || 0
+    comparable: Number(addDecimals([{ value: seed.endBalance, sign: 1 }, { value: adjustment, sign: -1 }]).text),
+    comparableParts: [{ value: seed.endBalance, sign: 1 }, { value: adjustment, sign: -1 }],
+    adjustment
   };
 }
 
 // 差额 = 余额账单余额 − 可比余额，原样写出（判为一致时也不改成 0，结果表里的数字对得上两列余额）。
-function compareWithSeed(item, seed, balanceAdjustments) {
-  const { comparable, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
-  const difference = sumAmounts([item.statementBalance, -comparable]);
-  const matched = Math.abs(difference) < BALANCE_CHECK_TOLERANCE;
+// adjustmentOwnerName：扣回所用的余额附加值来自另一个渠道（记录的归属）时写进说明。
+function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName = '' } = {}) {
+  const { comparable, comparableParts, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
+  const difference = addDecimals([
+    { value: item.statementBalance, sign: 1 },
+    ...(comparableParts || [{ value: comparable, sign: 1 }]).map((part) => ({ ...part, sign: -part.sign }))
+  ]);
+  const ownerNote = adjustment && adjustmentOwnerName ? `（按该记录归属「${quoteOriginal(adjustmentOwnerName)}」的余额附加值）` : '';
   return {
     ...item,
-    status: matched ? BALANCE_CHECK_STATUS.matched : BALANCE_CHECK_STATUS.mismatched,
+    status: difference.withinTolerance ? BALANCE_CHECK_STATUS.matched : BALANCE_CHECK_STATUS.mismatched,
     seedBalance: seed.endBalance,
     seedGenerationMethod: formatBalanceSeedGenerationMethod(seed.generationMethod),
     adjustment,
-    difference,
+    difference: Number(difference.text),
     note: adjustment
-      ? `余额管理余额已含余额附加值 ${adjustment}，按扣回后的 ${comparable} 比对`
+      ? `余额管理余额已含余额附加值 ${adjustment}${ownerNote}，按扣回后的 ${comparable} 比对`
       : ''
   };
 }
@@ -425,9 +489,11 @@ function invalidResult(item) {
   };
 }
 
-// items：consolidateBalanceStatementRows 的结果。返回 { results, written }：results 与 items 同序；written 为本次补入的记录。
+// items：consolidateBalanceStatementRows 的结果。返回 { results, written, backupLeftPaths }：results 与 items 同序；written 为
+// 本次补入的记录；backupLeftPaths 为余额已写完、补入前备份没能删除的路径（下次运行前须由用户处理）。
 // 分两步：先读（每个余额文件、每家银行的余额附加值各读一次，均为无损读取——文件损坏或有读不出来的记录即报错，此时还
 // 没有任何写入）并比对已有记录；再按余额文件把缺失的记录一次补入（不覆盖，整份文件读一次、写一次）。
+// 扣回的余额附加值按记录的归属渠道取（adjustmentBankNameOf）。
 function runBalanceCheck({
   items,
   storageRoot,
@@ -444,9 +510,19 @@ function runBalanceCheck({
     if (!seedCache.has(key)) seedCache.set(key, indexSeedRecords(readSeeds(storageRoot, item.bankName)));
     return seedCache.get(key);
   };
+  // 同一个余额附加值文件只读一次（不同写法的银行段可能是同一个文件）
   const adjustmentsOf = (bankName) => {
-    if (!adjustmentCache.has(bankName)) adjustmentCache.set(bankName, readAdjustments(storageRoot, bankName));
-    return adjustmentCache.get(bankName);
+    const key = getBalanceAdjustmentFilePath('', bankName);
+    if (!adjustmentCache.has(key)) adjustmentCache.set(key, readAdjustments(storageRoot, bankName));
+    return adjustmentCache.get(key);
+  };
+  const compareWithOwnedAdjustments = (item, seed) => {
+    if (!includesBalanceAdjustment(seed)) return compareWithSeed(item, seed, []);
+    const bankName = adjustmentBankNameOf(seed, item);
+    const otherOwner = getBalanceAdjustmentFilePath('', bankName) !== getBalanceAdjustmentFilePath('', item.bankName);
+    return compareWithSeed(item, seed, adjustmentsOf(bankName), {
+      adjustmentOwnerName: otherOwner ? normalizeCell(seed.templateName) : ''
+    });
   };
 
   const results = new Array(list.length);
@@ -472,7 +548,7 @@ function runBalanceCheck({
       return;
     }
     // 余额附加值在写入前读好：补入时若发现记录已存在要改按已有记录比对，不能到那时才发现附加值文件读不了。
-    const adjustments = adjustmentsOf(item.bankName);
+    adjustmentsOf(item.bankName);
     const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
     if (existing.length > 1) {
       results[index] = invalidResult({
@@ -482,7 +558,7 @@ function runBalanceCheck({
       return;
     }
     if (existing.length === 1) {
-      results[index] = compareWithSeed(item, existing[0], adjustments);
+      results[index] = compareWithOwnedAdjustments(item, existing[0]);
       return;
     }
     const key = fileKeyOf(item);
@@ -492,6 +568,7 @@ function runBalanceCheck({
 
   // 某个余额文件写入失败时，此前已写完的文件不回滚（各文件独立、重跑幂等）：随错误带出，调用方照常写活动日志。
   const written = [];
+  const backupLeftPaths = [];
   try {
     pendingByFile.forEach(({ bankName, entries }) => {
       const outcome = appendMissingSeeds(storageRoot, bankName, entries.map(({ index, item }) => ({
@@ -506,6 +583,7 @@ function runBalanceCheck({
         || outcome.written.length + outcome.existing.length !== entries.length) {
         throw new Error('余额写入失败：余额文件返回了无法识别的结果');
       }
+      if (outcome.backupLeftPath) backupLeftPaths.push(outcome.backupLeftPath);
       outcome.written.forEach(({ incoming, record }) => {
         const item = list[incoming.index];
         written.push({ ...record, ownerName: item.ownerName });
@@ -519,18 +597,29 @@ function runBalanceCheck({
           note: `已按余额账单补入余额管理，生成方式为「${BALANCE_SEED_GENERATION_METHODS.balanceStatement}」`
         };
       });
-      // 读取比对之后被别处写入了同一条：不覆盖，按现有记录比对。
+      // 读取比对之后被别处写入了同一条：不覆盖，按现有记录比对。此时可能已写过别的文件，记录归属的余额附加值读不了时
+      //   只把这一条记为无法校验，不中断（已写入的记录照常报告）。
       outcome.existing.forEach(({ incoming, record }) => {
         const item = list[incoming.index];
-        results[incoming.index] = compareWithSeed(item, record, adjustmentsOf(item.bankName));
+        try {
+          results[incoming.index] = compareWithOwnedAdjustments(item, record);
+        } catch (error) {
+          results[incoming.index] = invalidResult({
+            ...item,
+            invalidReason: `余额管理中已有该记录（运行期间写入），但其归属渠道的余额附加值无法读取，无法比对：${normalizeCell(error && error.message)}`
+          });
+        }
       });
     });
   } catch (error) {
-    if (error && typeof error === 'object') error.balanceCheckWritten = written;
+    if (error && typeof error === 'object') {
+      error.balanceCheckWritten = written;
+      error.balanceCheckBackupLeftPaths = backupLeftPaths;
+    }
     throw error;
   }
 
-  return { results, written };
+  return { results, written, backupLeftPaths };
 }
 
 function summarizeBalanceCheckResults(results) {
@@ -559,7 +648,7 @@ const RESULT_CELL_TEXT_LIMIT = 2000;
 
 function capCellText(value) {
   if (typeof value !== 'string' || value.length <= RESULT_CELL_TEXT_LIMIT) return value;
-  return `${value.slice(0, RESULT_CELL_TEXT_LIMIT)}…（已截断，共 ${value.length} 个字符）`;
+  return `${truncateText(value, RESULT_CELL_TEXT_LIMIT)}…（已截断，共 ${value.length} 个字符）`;
 }
 
 // 结果工作表：首行为表头。账号、币种、日期按文本写出；金额按数值写出。

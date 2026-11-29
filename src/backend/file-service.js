@@ -311,9 +311,10 @@ function buildMappedRows({
       exactSourceText: true,
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
       ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
-      // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）与文本型工作簿的单元格原文，
-      //   见下方 applyBalanceStatementCellFacts
-      ...(balanceStatement ? { includeCellMarks: true, includeTextSourceMarks: true } : {})
+      // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）、文本型工作簿的单元格原文与数值的显示文本，
+      //   见下方 collectBalanceStatementUnreadableFields；只有这类单元格的行不按空行略过（keepCellMarkedRows）。
+      //   余额账单只读第一个工作表，其余工作表不解析（onlyTargetSheet）
+      ...(balanceStatement ? { includeCellMarks: true, includeTextSourceMarks: true, keepCellMarkedRows: true, onlyTargetSheet: true } : {})
     }
   );
   const sourceHeaders = sourceRows[0] || [];
@@ -1679,80 +1680,124 @@ function buildMappedRows({
     return result.sort((a, b) => (a.seqNo || 0) - (b.seqNo || 0));
   }
 
-  // v3.2.24 余额账单：四个字段实际读取的源列（直接映射的列、逻辑取值的候补列、特征值的筛选源列）
-  function balanceStatementSourceIndexes(mappingValue) {
-    const indexes = new Set();
-    const addField = (field) => {
-      const index = sourceIndexByField.get(field);
-      if (index !== undefined) indexes.add(index);
-    };
-    const addFeatureFilter = (featureFilterId) => {
-      const featureFilter = activeFeatureFilterById.get(featureFilterId);
-      if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) indexes.add(featureFilter.sourceIndex);
-    };
+  // v3.2.24 余额账单：四个字段的取值来源，按映射顺序。直接映射的列、特征值的筛选源列每个都会被读取（{ index }）；
+  //   逻辑取值按候补顺序取第一个非空的（{ logic: [{ index } | { index, featureFilterId }] }），只有取值时实际查看过的候补
+  //   参与核对（第一个候补取到值时，后面候补里的错误值不影响这一行）。
+  function balanceStatementSourcePlan(mappingValue) {
+    const plan = [];
+    const fieldIndex = (field) => sourceIndexByField.get(field);
     normalizeMappingTokens(mappingValue).forEach((token) => {
       if (token.startsWith(FIXED_FIELD_VALUE_PREFIX)) return;
       const featureFilterId = parseFeatureFilterToken(token);
       if (featureFilterId !== null) {
-        addFeatureFilter(featureFilterId);
+        const featureFilter = activeFeatureFilterById.get(featureFilterId);
+        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) plan.push({ index: featureFilter.sourceIndex });
         return;
       }
       const logicValueFields = parseLogicValueToken(token);
       if (logicValueFields !== null) {
+        const candidates = [];
         logicValueFields.forEach((field) => {
           const featureFilterRef = parseLogicValueFeatureFilterRef(field);
-          if (featureFilterRef !== null) addFeatureFilter(featureFilterRef);
-          else addField(field);
+          if (featureFilterRef !== null) {
+            const featureFilter = activeFeatureFilterById.get(featureFilterRef);
+            if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) {
+              candidates.push({ index: featureFilter.sourceIndex, featureFilterId: featureFilterRef });
+            }
+          } else if (fieldIndex(field) !== undefined) {
+            candidates.push({ index: fieldIndex(field) });
+          }
         });
+        if (candidates.length) plan.push({ logic: candidates });
         return;
       }
-      addField(token);
+      if (fieldIndex(token) !== undefined) plan.push({ index: fieldIndex(token) });
     });
-    return Array.from(indexes);
+    return plan;
   }
-  const balanceStatementSourceColumns = balanceStatement
-    ? orderedTargetFields.map((field) => ({ field, indexes: balanceStatementSourceIndexes(mappingByField[field]) }))
+  const balanceStatementSourcePlans = balanceStatement
+    ? orderedTargetFields.map((field) => ({ field, plan: balanceStatementSourcePlan(mappingByField[field]) }))
     : [];
+  const balanceStatementPlanIndexes = (plan) => plan.flatMap((entry) => (entry.logic ? entry.logic.map((item) => item.index) : [entry.index]));
 
-  // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格（映射前调用，会改写 row）。
-  //   - 文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库从文本推断出的值（001234 → 1234、1e3 → 1000）换回单元格原文；
-  //     推断出的数值拿不到原文时该字段记为无法确认。
-  //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
-  //     （币种会落到账户映射的无币种兜底币种），该字段记为无法确认。
-  //   返回 [{ field, reason }]，由余额校验逐行记为无法校验。
-  function applyBalanceStatementCellFacts(row, sourceRowNumber) {
+  // v3.2.24 余额账单：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库从文本推断出的值（001234 → 1234、
+  //   1e3 → 1000）换回单元格原文（映射前调用，会改写 row）。
+  function restoreBalanceStatementSourceText(row, sourceRowNumber) {
+    if (!textInferredValues) return;
     const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(sourceRowNumber) : null;
-    const unreadable = [];
-    balanceStatementSourceColumns.forEach(({ field, indexes }) => {
-      indexes.forEach((index) => {
-        const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
-        const hasMark = Boolean(mark) && typeof mark === 'object';
-        if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
-          row[index] = mark.sourceText;
-          return;
-        }
-        let reason = '';
-        if (hasMark && mark.excelError !== undefined) reason = `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
-        else if (hasMark && mark.unknownFormula !== undefined && normalizeCell(row[index]) === '') reason = '单元格是没有计算结果的公式';
-        else if (hasMark && mark.unknownValue === '公式') {
-          // 分隔符文本里的 ="001234" 已按 Excel 显示值读取（见 readers.js parseCsvText）；仍是公式写法的才无法确认
-          if (/^[=@+-]/.test(normalizeCell(row[index]))) reason = '单元格是公式写法，无法确认其值';
-        } else if (hasMark && mark.unknownValue !== undefined) {
-          reason = mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
-        } else if (textInferredValues && typeof row[index] === 'number') {
-          reason = '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
-        }
-        if (reason && !unreadable.some((item) => item.field === field)) unreadable.push({ field, reason });
+    if (!rowMarks) return;
+    balanceStatementSourcePlans.forEach(({ plan }) => {
+      balanceStatementPlanIndexes(plan).forEach((index) => {
+        const mark = rowMarks.get(sourceColumnOffset + index);
+        if (mark && typeof mark === 'object' && typeof mark.sourceText === 'string') row[index] = mark.sourceText;
       });
+    });
+  }
+
+  // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格，返回 [{ field, reason }]，由余额校验逐行记为无法校验。
+  //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
+  //     （币种会落到账户映射的无币种兜底币种）；分隔符文本里 ="…" 还原后的文本同样核对替换字符。
+  //   - 文本型工作簿里拿不到原文的推断数值。
+  //   - 账号单元格是数值、按数字格式显示的文本与数值不同（如 1234 按 000000 显示为 001234）：账户映射按哪一个查都可能
+  //     落到另一个账号，无法确认。
+  //   - 余额单元格是数值、超过 15 位有效数字：Excel 只保存 15 位，更多位数是原文转换后的结果，无法确认原值。
+  function collectBalanceStatementUnreadableFields(row, sourceRowNumber, featureValues) {
+    const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(sourceRowNumber) : null;
+    const reasonOf = (field, index) => {
+      const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
+      const hasMark = Boolean(mark) && typeof mark === 'object';
+      const value = row[index];
+      if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
+        return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
+      }
+      if (hasMark && mark.excelError !== undefined) return `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
+      if (hasMark && mark.unknownFormula !== undefined && normalizeCell(value) === '') return '单元格是没有计算结果的公式';
+      if (hasMark && mark.unknownValue === '公式') {
+        // 分隔符文本里的 ="001234" 已按 Excel 显示值读取（见 readers.js parseCsvText）；仍是公式写法的才无法确认
+        if (/^[=@+-]/.test(normalizeCell(value))) return '单元格是公式写法，无法确认其值';
+      } else if (hasMark && mark.unknownValue !== undefined) {
+        return mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
+      } else if (textInferredValues && typeof value === 'number') {
+        return '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
+      }
+      if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
+      if (field === 'MerchantId' && typeof value === 'number' && hasMark && typeof mark.numberFormatText === 'string'
+        && mark.numberFormatText.replaceAll(',', '') !== String(value)) {
+        return `账号单元格是数值 ${value}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+      }
+      if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)
+        && Math.abs(value).toExponential().split('e')[0].replace('.', '').length > 15) {
+        return '单元格的数值超过 Excel 可精确保存的 15 位有效数字，无法确认原值';
+      }
+      return '';
+    };
+    const unreadable = [];
+    balanceStatementSourcePlans.forEach(({ field, plan }) => {
+      let reason = '';
+      for (const entry of plan) {
+        if (!entry.logic) {
+          reason = reasonOf(field, entry.index);
+        } else {
+          for (const candidate of entry.logic) {
+            reason = reasonOf(field, candidate.index);
+            if (reason) break;
+            const candidateValue = candidate.featureFilterId !== undefined
+              ? (featureValues ? featureValues.get(candidate.featureFilterId) ?? '' : '')
+              : row[candidate.index];
+            // 取到值的候补即被采用，其后的候补不再查看
+            if (normalizeCell(candidateValue) !== '') break;
+          }
+        }
+        if (reason) break;
+      }
+      if (reason) unreadable.push({ field, reason });
     });
     return unreadable;
   }
 
   rows.slice(1).forEach((row, rowIndex) => {
     currentRowFeeFormulaDivisionByZero = false;
-    const balanceStatementUnreadableFields = balanceStatement
-      ? applyBalanceStatementCellFacts(row, rowNumbers[rowIndex + 1] || rowIndex + 2)
-      : null;
+    if (balanceStatement) restoreBalanceStatementSourceText(row, rowNumbers[rowIndex + 1] || rowIndex + 2);
     // v3.2.21 B112：映射只从本行取值，行内没有无法核对原文的长数字时不跟踪来源（不为各目标列建记录，release 审查）
     const rowHasUnverifiedLongNumber = row.some(isUnverifiedLongNumber);
     currentRowUnverifiedCells = rowHasUnverifiedLongNumber ? new Map() : null;
@@ -1771,6 +1816,9 @@ function buildMappedRows({
       billSplitPathRowCount += 1;
     }
     currentRowFeatureValues = extractRowFeatureValues(row);
+    const balanceStatementUnreadableFields = balanceStatement
+      ? collectBalanceStatementUnreadableFields(row, rowNumbers[rowIndex + 1] || rowIndex + 2, currentRowFeatureValues)
+      : null;
     const {
       creditAmountValue,
       debitAmountValue,
@@ -1920,7 +1968,10 @@ function buildMappedRows({
 
           if (!currencyResult.value || currencyResult.value === '') {
             const merchantIdValue = resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row);
-            const merchantIdNormalized = normalizeCell(merchantIdValue);
+            // v3.2.24 余额账单：与 MerchantId 查账户映射同一个键（去掉账号中间的空白），兜底币种取自同一条账户映射
+            const merchantIdNormalized = balanceStatement
+              ? normalizeCell(merchantIdValue).replace(/\s+/g, '')
+              : normalizeCell(merchantIdValue);
             if (merchantIdNormalized && Object.prototype.hasOwnProperty.call(accountMappingByBankId, merchantIdNormalized)) {
               const accountMapping = accountMappingByBankId[merchantIdNormalized];
               if (typeof accountMapping === 'object' && accountMapping.noCurrency && accountMapping.currency) {

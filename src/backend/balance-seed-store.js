@@ -103,6 +103,22 @@ function listBalanceSeedBankNames(storageRoot) {
     .filter((bankName) => bankName !== '');
 }
 
+function toBalanceSeedRecord(record) {
+  return {
+    merchantId: normalizeCell(record.merchantId),
+    currency: normalizeCell(record.currency),
+    billDate: normalizeCell(record.billDate),
+    endBalance: parseNumericValue(record.endBalance),
+    templateName: normalizeCell(record.templateName),
+    generationMethod: normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
+    updatedAt: normalizeCell(record.updatedAt)
+  };
+}
+
+function isReadableBalanceSeedRecord(record) {
+  return record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null;
+}
+
 function readBalanceSeedRecords(storageRoot, bankName) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
 
@@ -119,16 +135,8 @@ function readBalanceSeedRecords(storageRoot, bankName) {
     }
 
     return parsed
-      .map((record) => ({
-        merchantId: normalizeCell(record.merchantId),
-        currency: normalizeCell(record.currency),
-        billDate: normalizeCell(record.billDate),
-        endBalance: parseNumericValue(record.endBalance),
-        templateName: normalizeCell(record.templateName),
-        generationMethod: normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-        updatedAt: normalizeCell(record.updatedAt)
-      }))
-      .filter((record) => record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null);
+      .map(toBalanceSeedRecord)
+      .filter(isReadableBalanceSeedRecord);
   } catch (error) {
     throw new FileValidationError('FILE_READ', '本地余额种子文件损坏，请检查或删除后重试', {
       context: {
@@ -257,10 +265,50 @@ function unsafeBalanceSeedFileError(filePath, detailLine, message = '本地余�
   });
 }
 
-// 无损读取（v3.2.24 余额校验）：文件不是记录数组，或其中有读不出来、写不回去的记录（缺账户号、日期，余额不是有限数值）时报错。
-//   readBalanceSeedRecords 会跳过这类记录；据此重写文件会把它们从磁盘上丢掉，批量补入前必须先确认整份文件读得回来、写得回去。
+// 十进制写法（v3.2.24 余额校验）：余额按数值保存，原文的位数超出数值能精确保存的范围时（100000000000000.01 存成 …00.02）
+//   原文与数值不是同一个数。canonicalDecimalText 把带正负号、小数、指数的写法规整成不带指数的十进制写法（去掉前导 0、
+//   小数末尾的 0）；写法无法识别时返回 null。decimalTextOfNumber 是数值的规整写法（String 对很大、很小的数用指数表示）。
+function canonicalDecimalText(text) {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d{1,4}))?$/.exec(String(text === null || text === undefined ? '' : text).trim());
+  if (!match || (match[2] === '' && !match[3])) return null;
+  const [, sign, integerDigits, fractionDigits = '', exponentText = '0'] = match;
+  let digits = `${integerDigits}${fractionDigits}`;
+  let pointIndex = integerDigits.length + Number(exponentText);
+  if (pointIndex < 0) {
+    digits = `${'0'.repeat(-pointIndex)}${digits}`;
+    pointIndex = 0;
+  }
+  if (pointIndex > digits.length) digits = `${digits}${'0'.repeat(pointIndex - digits.length)}`;
+  const integer = digits.slice(0, pointIndex).replace(/^0+/, '') || '0';
+  const fraction = digits.slice(pointIndex).replace(/0+$/, '');
+  const body = fraction ? `${integer}.${fraction}` : integer;
+  return body === '0' || sign !== '-' ? body : `-${body}`;
+}
+
+function decimalTextOfNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? canonicalDecimalText(String(value)) : null;
+}
+
+// 原文与数值是同一个十进制数（数值保存了原文的全部位数）
+function isLosslessDecimalText(text, value) {
+  const expected = canonicalDecimalText(text);
+  return expected !== null && expected === decimalTextOfNumber(value);
+}
+
+// 余额原文：JSON 数字取文件里的写法（JSON.parse 的 context.source），文本按 parseNumericValue 的读法去掉千分位逗号。
+//   取不到原文时返回 null（按无法确认处理）。
+function balanceSeedSourceText(rawRecord, numberSources) {
+  const value = rawRecord.endBalance;
+  if (typeof value === 'number') return numberSources.has(rawRecord) ? numberSources.get(rawRecord) : null;
+  return normalizeCell(value).replaceAll(',', '');
+}
+
+// 无损读取（v3.2.24 余额校验）：文件不是记录数组，或其中有读不出来、写不回去的记录时报错——缺账户号、日期，余额不是
+//   有限数值，或余额原文的位数超出数值能精确保存的范围（写回时会改成另一个数，补入一条记录就改动了历史余额）。
+//   readBalanceSeedRecords 会跳过前几类记录；据此重写文件会把它们从磁盘上丢掉，批量补入前必须先确认整份文件读得回来、写得回去。
 //   上一次批量补入中断后留下的备份还在时同样报错（余额文件可能只写了一半），由用户核对后处理。
-function readBalanceSeedRecordsStrict(storageRoot, bankName) {
+//   返回 { records, content }：content 为本次读到的文件原文（Buffer；文件不存在时为 null），批量补入据此确认写入时文件没有变。
+function readBalanceSeedFileStrict(storageRoot, bankName) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
   const backupPath = getBalanceSeedBackupPath(filePath);
   if (fs.existsSync(backupPath)) {
@@ -270,24 +318,49 @@ function readBalanceSeedRecordsStrict(storageRoot, bankName) {
       '上一次补入余额时中断，余额种子文件可能不完整，本次没有改动该文件；请核对余额种子文件，内容完整就删除备份，不完整就用备份覆盖它，然后重试'
     );
   }
-  if (!fs.existsSync(filePath)) return [];
+  let content;
+  try {
+    content = fs.readFileSync(filePath);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return { records: [], content: null };
+    throw new FileValidationError('FILE_READ', '本地余额种子文件损坏，请检查或删除后重试', {
+      context: { balanceSeedFilePath: filePath },
+      detailLines: [`余额种子文件：${filePath}`]
+    });
+  }
+  const numberSources = new Map();
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    parsed = JSON.parse(content.toString('utf8'), function collectEndBalanceSource(key, value, context) {
+      if (key === 'endBalance' && typeof value === 'number' && this && typeof this === 'object') {
+        numberSources.set(this, context && typeof context.source === 'string' ? context.source : null);
+      }
+      return value;
+    });
   } catch (_error) {
     parsed = null;
   }
-  const records = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
-    ? readBalanceSeedRecords(storageRoot, bankName)
-    : null;
-  if (!records) throw unsafeBalanceSeedFileError(filePath, '文件内容不是余额记录列表');
-  if (records.length !== parsed.length) {
-    throw unsafeBalanceSeedFileError(filePath, `无法识别的记录：${parsed.length - records.length} 条（缺账户号、日期，或余额不是数字）`);
+  if (!Array.isArray(parsed) || !parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))) {
+    throw unsafeBalanceSeedFileError(filePath, '文件内容不是余额记录列表');
   }
-  // 余额读成非有限数值（如位数极多的数字文本读成 Infinity）的记录写回时会变成空值、下次读取被跳过
-  const unwritable = records.filter((record) => !Number.isFinite(record.endBalance)).length;
-  if (unwritable) throw unsafeBalanceSeedFileError(filePath, `余额无法按数值保存的记录：${unwritable} 条`);
-  return records;
+  const records = parsed.map(toBalanceSeedRecord);
+  const unreadable = records.filter((record) => !isReadableBalanceSeedRecord(record)).length;
+  if (unreadable) {
+    throw unsafeBalanceSeedFileError(filePath, `无法识别的记录：${unreadable} 条（缺账户号、日期，或余额不是数字）`);
+  }
+  // 余额读成非有限数值（如位数极多的数字文本读成 Infinity）的记录写回时会变成空值、下次读取被跳过；
+  //   原文位数存不下的（100000000000000.01）写回时会变成另一个数
+  const unwritable = records.filter((record, index) => (
+    !Number.isFinite(record.endBalance) || !isLosslessDecimalText(balanceSeedSourceText(parsed[index], numberSources), record.endBalance)
+  )).length;
+  if (unwritable) {
+    throw unsafeBalanceSeedFileError(filePath, `余额无法按原值写回的记录：${unwritable} 条（不是有限数值，或位数超出可精确保存的范围）`);
+  }
+  return { records, content };
+}
+
+function readBalanceSeedRecordsStrict(storageRoot, bankName) {
+  return readBalanceSeedFileStrict(storageRoot, bankName).records;
 }
 
 function writeFileDurably(filePath, content) {
@@ -304,7 +377,10 @@ function writeFileDurably(filePath, content) {
 //   原地改写而不是「写临时文件再改名」：改名会换掉文件编号，生成链按文件身份记着的人工补录保护（getBalanceSeedFileIdentity）
 //   会失效。改写中途失败（磁盘满等）时把原内容写回、删除备份；写回也失败或进程中途退出时备份留在原处，
 //   readBalanceSeedRecordsStrict 下次读取时据此报错，不会在只写了一半的文件上继续。
-function commitBalanceSeedRecords(storageRoot, bankName, records) {
+// expectedContent：合并 records 时读到的文件原文（readBalanceSeedFileStrict 的 content，文件不存在为 null）。落盘前读到的
+//   与它不同（其间被别的程序写入）时不写：records 是按旧内容合并的，写下去会丢掉期间新增的记录。
+// 返回 { filePath, backupLeftPath }：余额已写完、只是备份没能删除（如被占用）时 backupLeftPath 为备份路径，补入照常算成功。
+function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedContent } = {}) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
   const backupPath = getBalanceSeedBackupPath(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -314,6 +390,18 @@ function commitBalanceSeedRecords(storageRoot, bankName, records) {
     original = fs.readFileSync(filePath);
   } catch (error) {
     if (!error || error.code !== 'ENOENT') throw error;
+  }
+  if (expectedContent !== undefined) {
+    const unchanged = original === null || expectedContent === null
+      ? original === expectedContent
+      : Buffer.isBuffer(expectedContent) && original.equals(expectedContent);
+    if (!unchanged) {
+      throw new FileValidationError(
+        'BALANCE_SEED_FILE_CHANGED',
+        '余额种子文件在本次补入期间被改动（如其他程序或同步盘写入），本次没有改动该文件；请重新点击【开始运行】',
+        { context: { balanceSeedFilePath: filePath }, detailLines: [`余额种子文件：${filePath}`] }
+      );
+    }
   }
   if (original === null) {
     try {
@@ -327,7 +415,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records) {
       }
       throw error;
     }
-    return filePath;
+    return { filePath, backupLeftPath: '' };
   }
   writeFileDurably(backupPath, original);
   try {
@@ -341,7 +429,11 @@ function commitBalanceSeedRecords(storageRoot, bankName, records) {
       restored = false;
     }
     if (restored) {
-      fs.rmSync(backupPath, { force: true });
+      try {
+        fs.rmSync(backupPath, { force: true });
+      } catch (_cleanupError) {
+        // 原内容已写回；备份留在原处时下次读取会提示核对，保留原错误
+      }
       throw error;
     }
     throw new FileValidationError(
@@ -353,17 +445,23 @@ function commitBalanceSeedRecords(storageRoot, bankName, records) {
       }
     );
   }
-  fs.rmSync(backupPath, { force: true });
-  return filePath;
+  // 新内容已写完并落盘：备份删不掉（Windows 上被占用等）不影响这次补入，交给调用方提示用户处理
+  try {
+    fs.rmSync(backupPath, { force: true });
+  } catch (_cleanupError) {
+    return { filePath, backupLeftPath: backupPath };
+  }
+  return { filePath, backupLeftPath: '' };
 }
 
 // 批量补入（v3.2.24 余额校验）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
-//   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing }：
+//   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing, backupLeftPath }：
 //   written 为实际追加的记录；existing 为 [{ incoming, record }]——写入时文件里已有同键记录（读取比对之后被别处写入，
 //   或本批内重复）的不覆盖，交回调用方按已有记录处理。没有可追加的记录时不写文件。
-//   落盘见 commitBalanceSeedRecords：写入中途失败时原有余额仍可恢复。
+//   落盘见 commitBalanceSeedRecords：写入中途失败时原有余额仍可恢复；落盘前文件被改动时不写；backupLeftPath 为
+//   已写完但没能删除的备份（没有时为 ''）。
 function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod } = {}) {
-  const records = readBalanceSeedRecordsStrict(storageRoot, bankName);
+  const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
   const keyOf = (record) => JSON.stringify([record.merchantId, record.currency, record.billDate]);
   const byKey = new Map(records.map((record) => [keyOf(record), record]));
   const updatedAt = new Date().toISOString();
@@ -393,19 +491,23 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
     written.push({ incoming, record: normalizedRecord });
   });
 
-  const filePath = written.length
-    ? commitBalanceSeedRecords(storageRoot, bankName, records)
-    : getBalanceSeedFilePath(storageRoot, bankName);
-  return { filePath, written, existing };
+  if (!written.length) {
+    return { filePath: getBalanceSeedFilePath(storageRoot, bankName), written, existing, backupLeftPath: '' };
+  }
+  const { filePath, backupLeftPath } = commitBalanceSeedRecords(storageRoot, bankName, records, { expectedContent: content });
+  return { filePath, written, existing, backupLeftPath };
 }
 
 module.exports = {
   BALANCE_SEED_GENERATION_METHODS,
   ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
+  canonicalDecimalText,
+  decimalTextOfNumber,
   describeOriginalValueSeedSource,
   findPreviousBalanceSeed,
   formatBalanceSeedGenerationMethod,
+  isLosslessDecimalText,
   isOriginalValueSeedMethod,
   getBalanceSeedBackupPath,
   getBalanceSeedFileIdentity,

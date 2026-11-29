@@ -826,7 +826,9 @@ class AppDatabase {
   // 模板包导入：按包内容恢复渠道、归属与渠道账户映射（§5.3）。
   //   channels：[{ name, accountMappings, accountMappingConflicts }]；legacyChannelSources：[{ name, sources }]（v≤4 主/子转为渠道，合并并登记冲突）。
   //   assignments：[{ templateId, channelName | null }]。单个事务内完成。
-  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [] }) {
+  //   templateTypes（v3.2.24）：[{ templateId, templateType }]，归属还原后在同一事务内写入（最终不属于渠道的按明细账单），
+  //   中途失败时归属与类型一起回滚，不会出现已归入渠道、却仍是明细账单的余额账单模板。
+  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [], templateTypes = [] }) {
     const db = this.db;
     const now = new Date().toISOString();
     db.exec('BEGIN');
@@ -859,6 +861,9 @@ class AppDatabase {
         const channelId = assignment.channelName ? resolveChannelId(assignment.channelName) : null;
         statementChannelRepository.setTemplateChannel(db, assignment.templateId, channelId);
         if (channelId) db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
+      }
+      for (const { templateId, templateType } of templateTypes) {
+        templateRepository.setTemplateType(db, templateId, templateType);
       }
       db.exec('COMMIT');
       return { channelCount: channelIdByName.size, conflictCount };

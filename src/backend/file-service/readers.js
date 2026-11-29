@@ -2347,6 +2347,21 @@ function markNumberFormatCells(sheet, specials, { includeGeneral = false } = {})
   });
 }
 
+// v3.2.24 余额校验：数值单元格按数字格式显示的文本与数值不同时（如 1234 按 000000 显示为 001234）记下显示文本
+//   （{ numberFormatText }），余额账单的账号据此核对。常规格式不记（常规格式下长数字显示成科学计数法，值本身没有歧义）。
+function markNumberDisplayTextCells(sheet, specials) {
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
+  if (!denseRows) return;
+  denseRows.forEach((row, r) => {
+    if (!Array.isArray(row)) return;
+    row.forEach((cell, c) => {
+      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || typeof cell.w !== 'string') return;
+      if (typeof cell.z !== 'string' || cell.z === 'General' || cell.w.trim() === String(cell.v)) return;
+      specials.markCell(r, c, { numberFormatText: cell.w });
+    });
+  });
+}
+
 // 文本型工作簿（扩展名为 .xls / .xlsx 的非 OLE2 / ZIP 文件）的实际格式。只核对能正向识别、能证明原文的两种：
 //   HTML 表格、分隔符文本（首行含制表符、逗号、分号或竖线，或以 sep= 声明分隔符）；其他（Excel 2003 XML、SYLK、DIF、
 //   SocialCalc、RTF、固定宽度文本、含 NUL 字节的二进制格式、UTF-16 等）整张表不参与查重。按 latin1 看字节，不丢失任何字节。
@@ -3805,7 +3820,7 @@ function readWorkbookRowsUnchecked(filePath, {
       // 只解析指定的 sheet（v3.2.21 跨 Sheet 回填：读主表时只解析主表，找到待回填行后再单独读来源表），SheetNames 仍为全部；
       //   未指定 sheetName 时解析第一个 sheet（与缺省读取的表一致）
       ...(onlyTargetSheet ? { sheets: sheetName != null && sheetName !== '' ? sheetName : 0 } : {}),
-      ...(markErrorCells ? { cellNF: true } : {}),
+      ...(markErrorCells || markTextSource ? { cellNF: true } : {}),
       ...(rowLimit > 0 ? { sheetRows: rowLimit } : {})
     }, container, odsContent);
     // 缺省读第一个 sheet（历史行为）；指定 sheetName 时读该 sheet（detector 多 sheet 扫描）。
@@ -3907,6 +3922,7 @@ function readWorkbookRowsUnchecked(filePath, {
       //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
       markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells);
     }
+    if (specialCells && markTextSource && container !== 'text') markNumberDisplayTextCells(sheet, specialCells);
     // 下标与 blankrows 读取的行、列一致（行从有效范围首行起、列从首列起），不保留空行时无法对应，不取原文。
     //   取不到原文时保持读取结果（生成时按无法核对原值提示）；容量类错误照常按文件过大处理
     let sourceText = null;
@@ -4137,6 +4153,9 @@ function collectMatchedRows({
   //   不改变既有返回结构）。余额校验据此拒绝「汇总行之后还有内容」的文件，不把没读到的行当成空行。
   let summaryBreak = null;
   const tailRows = meaningfulRows.slice(matchedRowIndex);
+  // v3.2.24：模板列范围内有读成空值的 Excel 错误值、没有结果的公式等（readRowsWithMetadata 的 keepCellMarkedRows）也算有内容
+  const hasMarkedCellInRange = (row) => Boolean(row.markedColumns) && Array.from(row.markedColumns)
+    .some((column) => column >= matchedColumnIndex && column < matchedColumnIndex + expectedHeaderCount);
 
   for (const [index, row] of tailRows.entries()) {
     const normalizedCells = row.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
@@ -4149,7 +4168,7 @@ function collectMatchedRows({
       const trailingRowNumbers = tailRows.slice(index + 1)
         .filter((laterRow) => {
           const cells = laterRow.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
-          return isRowMeaningful(cells) && !isSummaryLabelCell(cells[0]);
+          return (isRowMeaningful(cells) || hasMarkedCellInRange(laterRow)) && !isSummaryLabelCell(cells[0]);
         })
         .map((laterRow) => laterRow.rowNumber);
       summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers };
@@ -4181,7 +4200,7 @@ function collectMatchedRows({
       });
     }
 
-    if (index > 0 && !isRowMeaningful(dataCells)) {
+    if (index > 0 && !isRowMeaningful(dataCells) && !hasMarkedCellInRange(row)) {
       continue;
     }
 
@@ -4259,8 +4278,11 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // exactSourceText（v3.2.21 B112，网银账单生成）：数据行的长整数换成文件原文、CSV 取 Excel 显示值（见 readWorkbookRowsUnchecked）
     exactSourceText = false,
     // includeTextSourceMarks（v3.2.24 余额校验，须同时 includeCellMarks）：文本型工作簿的逐格标记另带单元格原文
-    //   （{ sourceText }，见 markTextSourceCells）；其他容器不受影响
-    includeTextSourceMarks = false
+    //   （{ sourceText }，见 markTextSourceCells）；其他容器的数值单元格另带按数字格式显示的文本（见 markNumberDisplayTextCells）
+    includeTextSourceMarks = false,
+    // keepCellMarkedRows（v3.2.24 余额校验，须同时 includeCellMarks）：只有读成空值的 Excel 错误值、没有结果的公式、编码有损
+    //   单元格的行不按空行略过，由调用方逐行记为无法校验；汇总行之后出现时同样算「还有内容」
+    keepCellMarkedRows = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
@@ -4357,6 +4379,26 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       if (!marks.has(c)) marks.set(c, { unknownFormula: '工作表原文含公式' });
     });
   }
+  // keepCellMarkedRows：行下标（与 rawRows 同）→ 有错误值、公式、编码有损标记的列（与 cells 同下标）
+  const markedColumnsByRow = keepCellMarkedRows && errorCells ? new Map() : null;
+  if (markedColumnsByRow) {
+    const addMarkedColumn = (rawIndex, columnIndex) => {
+      if (rawIndex < 0 || columnIndex < 0) return;
+      if (!markedColumnsByRow.has(rawIndex)) markedColumnsByRow.set(rawIndex, new Set());
+      markedColumnsByRow.get(rawIndex).add(columnIndex);
+    };
+    errorCells.forEach((rowMarks, rawIndex) => {
+      rowMarks.forEach((mark, columnIndex) => {
+        if (!mark || typeof mark !== 'object') return;
+        if (mark.excelError !== undefined || mark.unknownFormula !== undefined || mark.unknownValue !== undefined) {
+          addMarkedColumn(rawIndex, columnIndex);
+        }
+      });
+    });
+    if (Array.isArray(rawRows.formulaCells)) {
+      rawRows.formulaCells.forEach(({ r, c }) => addMarkedColumn(r + 1 - firstRowNumber, c - firstColumnIndex));
+    }
+  }
   // 不能单独填写的区域（合并单元格、数组公式；物理坐标）：跨 Sheet 回填按目标坐标判断
   const unwritableRanges = includeCellMarks && errorCells && Array.isArray(rawRows.unwritableRanges) ? rawRows.unwritableRanges : null;
   // ISO 日期单元格：映射取值改成按原文换算的本工作簿日期系统序号；查重整行保持原值（见 isoTextToSerial）
@@ -4397,16 +4439,18 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         : null;
       const displayCells = buildDisplayCells(cells, index);
       const longIntegerReadValues = buildLongIntegerReadValues(cells, index);
+      const markedColumns = markedColumnsByRow ? markedColumnsByRow.get(index) : null;
       return {
         rowNumber: index + firstRowNumber,
         cells,
         ...(legacyCells ? { legacyCells } : {}),
         ...(fullCells ? { fullCells } : {}),
         ...(displayCells ? { displayCells } : {}),
-        ...(longIntegerReadValues ? { longIntegerReadValues } : {})
+        ...(longIntegerReadValues ? { longIntegerReadValues } : {}),
+        ...(markedColumns ? { markedColumns } : {})
       };
     })
-    .filter((row) => isRowMeaningful(row.cells));
+    .filter((row) => isRowMeaningful(row.cells) || Boolean(row.markedColumns));
 
   if (!meaningfulRows.length) {
     if (allowEmpty && !headerCandidates.length) {

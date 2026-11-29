@@ -430,13 +430,76 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     fs.writeFileSync(filePath, content, 'utf8');
     assert.throws(
       () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('余额无法按数值保存的记录：1 条'))
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('余额无法按原值写回的记录：1 条'))
     );
     assert.equal(fs.readFileSync(filePath, 'utf8'), content);
     assert.throws(
       () => appendMissingBalanceSeedRecords(tmpRoot, '建设', [incoming('6223', '2026-11-27', Infinity)], { generationMethod: '余额账单' }),
       TypeError
     );
+  });
+
+  // 第 3 轮审查：旧记录的余额原文位数超出数值能精确保存的范围（100000000000000.01 读成 …00.02），只补另一天也会改动它
+  test('余额原文存不下全部位数的旧记录：无损读取报错，补入不改文件；可精确保存的写法照常读取', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    for (const literal of ['100000000000000.01', '"100000000000000.01"', '"100,000,000,000,000.01"']) {
+      const content = `[{"merchantId":"6222","currency":"USD","billDate":"2026-11-26","endBalance":${literal}}]`;
+      fs.writeFileSync(filePath, content, 'utf8');
+      assert.throws(
+        () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+        (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('余额无法按原值写回的记录：1 条')),
+        literal
+      );
+      assert.equal(fs.readFileSync(filePath, 'utf8'), content, literal);
+    }
+    // 末尾的 0、千分位、很小的数（String 用指数表示）、指数写法都是同一个数，照常读取与补入
+    for (const literal of ['1200.50', '"1,200.50"', '0.00000011920928955078125', '1.5e-7', '-0']) {
+      fs.writeFileSync(filePath, `[{"merchantId":"6222","currency":"USD","billDate":"2026-11-26","endBalance":${literal}}]`, 'utf8');
+      assert.equal(readBalanceSeedRecordsStrict(tmpRoot, '工商').length, 1, literal);
+    }
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' });
+    assert.equal(outcome.written.length, 1);
+    assert.deepEqual(readBalanceSeedRecordsStrict(tmpRoot, '工商').map((record) => record.endBalance), [0, 1]);
+  });
+
+  // 第 3 轮审查：合并用的内容与落盘前读到的不是同一版本（其间被其他程序写入）时不写，不丢掉期间新增的记录
+  test('补入期间余额文件被改动：不写入，文件保持被改动后的内容，不留备份', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const changed = `${fs.readFileSync(filePath, 'utf8').trimEnd().replace(/\]$/, '')},{"merchantId":"6224","currency":"USD","billDate":"2026-11-25","endBalance":7}]\n`;
+    const originalRead = fs.readFileSync;
+    let reads = 0;
+    t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+      const result = originalRead(target, ...rest);
+      if (target === filePath && (reads += 1) === 1) fs.writeFileSync(filePath, changed, 'utf8');
+      return result;
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), changed);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
+  });
+
+  // 第 3 轮审查：新内容已落盘、只是备份删不掉（Windows 上被占用）时照常报告写入的记录，并带出留下的备份
+  test('补入完成但备份没能删除：照常返回写入的记录与备份路径', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const backupPath = getBalanceSeedBackupPath(filePath);
+    const originalRm = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (target, ...rest) => {
+      if (target === backupPath) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      return originalRm(target, ...rest);
+    });
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' });
+    t.mock.restoreAll();
+    assert.equal(outcome.written.length, 1);
+    assert.equal(outcome.backupLeftPath, backupPath);
+    assert.equal(fs.existsSync(backupPath), true);
+    assert.equal(readBalanceSeedRecords(tmpRoot, '工商').length, 2);
   });
 
   // 落盘时在指定的第几次写入处失败（先写一半内容再抛错，模拟磁盘满）

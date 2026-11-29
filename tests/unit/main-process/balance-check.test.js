@@ -650,3 +650,96 @@ test('结果表：异常单元格的超长原文截断后写出，一条异常�
   assert.match(sheet[1][4], /…（已截断，共 32767 个字符）$/);
   assert.equal(sheet[3][9], BALANCE_CHECK_STATUS.added);
 });
+
+// ===== Codex 审查第 3 轮 =====
+
+test('余额精度按十进制写法核对：很小的数不按指数写法误判；单元格数值超过 15 位有效数字不取', () => {
+  assert.equal(parseStatementBalance('0.00000011920928955078125'), 0.00000011920928955078125);
+  assert.equal(parseStatementBalance('+12.50'), 12.5);
+  // 单元格是数字：Excel 只保存 15 位有效数字，更多位数（工作表里写的 100000000000000.01 读出来是 …00.02）无法确认原值
+  assert.equal(parseStatementBalance(100000000000000.02), null);
+  assert.equal(parseStatementBalance(123456789012345), 123456789012345);
+  assert.equal(parseStatementBalance(-1234.56), -1234.56);
+});
+
+test('差额按十进制精确计算后再判断容差：不受二进制浮点误差影响', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 1, '人工录入');
+  seed(storageRoot, '6222', 'USD', '2026-11-27', 100000000000000.02, '人工录入');
+  seed(storageRoot, '6222', 'USD', '2026-11-28', 1000.1, '账单里的余额');
+  writeBalanceAdjustments(storageRoot, '中行', [
+    { merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 0.2, remark: '', templateName: '中行-上海' }
+  ]);
+  const { results } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-26', '6222', 'USD', '1.0049999999999'),
+      statementRow('2026-11-27', '6222', 'USD', '100000000000000.03'),
+      statementRow('2026-11-28', '6222', 'USD', '999.9')
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, result.difference]), [
+    [BALANCE_CHECK_STATUS.matched, 0.0049999999999],
+    [BALANCE_CHECK_STATUS.mismatched, 0.01],
+    [BALANCE_CHECK_STATUS.matched, 0]
+  ]);
+  assert.match(results[2].note, /扣回后的 999\.9 比对$/);
+});
+
+test('生成的记录按其归属渠道的余额附加值扣回：余额文件相同、附加值文件不同的渠道不混用', (t) => {
+  const storageRoot = createStorage(t);
+  // 「Bank - UK」「Bank-US」写进同一个余额文件，余额附加值文件却不同（Bank-.json / Bank.json）
+  assert.equal(getBalanceSeedFilePath(storageRoot, 'Bank '), getBalanceSeedFilePath(storageRoot, 'Bank'));
+  assert.notEqual(getBalanceAdjustmentFilePath(storageRoot, 'Bank '), getBalanceAdjustmentFilePath(storageRoot, 'Bank'));
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 120, '账单里的余额', 'Bank - UK');
+  seed(storageRoot, '6222', 'USD', '2026-11-27', 130, '账单里的余额', 'Bank-US');
+  writeBalanceAdjustments(storageRoot, 'Bank ', [
+    { merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 20, remark: '', templateName: 'Bank - UK' }
+  ]);
+  writeBalanceAdjustments(storageRoot, 'Bank', [
+    { merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 30, remark: '', templateName: 'Bank-US' }
+  ]);
+  const { results } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-26', '6222', 'USD', 100),
+      statementRow('2026-11-27', '6222', 'USD', 100)
+    ], 'Bank-US'),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, result.adjustment, result.difference]), [
+    [BALANCE_CHECK_STATUS.matched, 20, 0],
+    [BALANCE_CHECK_STATUS.matched, 30, 0]
+  ]);
+  assert.match(results[0].note, /按该记录归属「Bank - UK」的余额附加值/);
+  assert.doesNotMatch(results[1].note, /归属/);
+});
+
+test('截断不拆开占两个 UTF-16 码元的字符（emoji 等），截断后的文本写得进 Excel', () => {
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const [item] = consolidateBalanceStatementRows(extractBalanceStatementRows({
+    mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', `${'X'.repeat(79)}😀${'Y'.repeat(10)}`)]),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx'
+  }));
+  assert.doesNotMatch(item.invalidReason, loneSurrogate);
+  assert.match(item.invalidReason, /X{79}…（共 91 个字符）/);
+  const sheet = buildBalanceCheckSheetRows([{ note: `${'a'.repeat(1999)}😀${'b'.repeat(100)}`, status: BALANCE_CHECK_STATUS.invalid }]);
+  assert.doesNotMatch(sheet[1][10], loneSurrogate);
+  assert.ok(sheet[1][10].startsWith(`${'a'.repeat(1999)}…（已截断`));
+});
+
+test('余额已写入、补入前备份没能删除：照常报告写入的记录，并带出留下的备份', () => {
+  const items = itemsOf([statementRow('2026-11-27', '6222', 'USD', 1)]);
+  const { results, written, backupLeftPaths } = runBalanceCheck({
+    items,
+    storageRoot: '/不会读写',
+    readSeeds: () => [],
+    readAdjustments: () => [],
+    appendMissingSeeds: (_root, _bank, incoming) => ({
+      written: incoming.map((item) => ({ incoming: item, record: { ...item } })), existing: [], backupLeftPath: '/余额/中行.json.补入前备份'
+    })
+  });
+  assert.equal(results[0].status, BALANCE_CHECK_STATUS.added);
+  assert.equal(written.length, 1);
+  assert.deepEqual(backupLeftPaths, ['/余额/中行.json.补入前备份']);
+});
