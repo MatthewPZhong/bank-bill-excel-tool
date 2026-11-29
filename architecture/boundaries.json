@@ -26748,7 +26748,7 @@
       "designDoc": "changes/v3.2.24/feat/balance-check/spec.md"
     },
     {
-      "sourceCommit": "1b0d5309e90e85996d470df1024fe7d889e2abb2",
+      "sourceCommit": "f1b9d0000430e583d3a1e00bf6188bede41627f0",
       "sourcePolicyBlob": "667a1a6808bd799b625a2c87c59d0b24494d1519",
       "boundaryId": "renderer-dialog-app-settings",
       "field": "allowedApiFields",
@@ -26881,7 +26881,7 @@
       "designDoc": "changes/v3.2.25/feat/billflow-automation/spec.md"
     },
     {
-      "sourceCommit": "1c7a348359b0d4e9502455dedd0b69eacbe727d5",
+      "sourceCommit": "ddd3f23260ab2a2c0baed468a07d4fa98495b756",
       "sourcePolicyBlob": "ead32940657d464f563fbfc062e79acc70b69620",
       "boundaryId": "renderer-dialog-balance-management",
       "field": "allowedApiFields",

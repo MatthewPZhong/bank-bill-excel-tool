@@ -6,7 +6,7 @@
 > updated: 2026-11-29
 > 目标版本：v3.2.25（暂定，发版时按 weekly-release 调整）
 > 适用分支：`feat/billflow-automation`
-> 分支基线：`feat/balance-check` `1b0d5309`（v3.2.24 余额校验，含 Codex 审查第 1–8 轮修复；开工时为 `33be35cb`，2026-11-29 先后跟到 `81e70685`、`dd94e5c9`、`1b0d5309`）
+> 分支基线：`feat/balance-check` `31173141`（v3.2.24 余额校验，含 Codex 审查第 1–9 轮修复；开工时为 `33be35cb`，2026-11-29 先后跟到 `81e70685`、`dd94e5c9`、`1b0d5309`、`31173141`）
 > 依据：2026-11-29 用户需求原文、《Billflow 转换工具对接说明》（AI 团队提供，摘要见附录）、对话中的决策
 > 格式来源：`changes/templates/spec.md`
 
@@ -374,7 +374,7 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 
 ## 11. Codex 审查第 1 轮（2026-11-29）
 
-`codex review --base 1b0d5309`（只读）报 11 个 P1、9 个 P2。按用户决定（2026-11-29）先修正常使用会碰到的 13 个，其余 7 个登记 backlog（B179）。
+`codex review --base 1b0d5309`（只读）报 11 个 P1、9 个 P2。按用户决定（2026-11-29）先修正常使用会碰到的 13 个，其余 7 个登记 backlog（B180）。
 
 已修（括号内为对应假设）：
 
@@ -394,7 +394,7 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 | P2 | 输入文件校验失败时文件名进回执、账本与日志 | 只写序号（A25） |
 | P2 | A 类部分校验时成功回执与全部校验通过无区别 | 回执 `message` 说明（A25） |
 
-未修、登记 backlog B179（特殊配置或极端数据才会碰到）：同一账号出现在同银行段的两个渠道时后一组余额覆盖前一组；余额文件同键多条记录时结转与合成取值不一致；【导入余额】与附加值换算在 16 位以上金额时丢精度（2 条）；outbox 本身是符号链接时写到交换目录以外；重新投递前改过银行对照时撤不回被移除渠道的余额；余额账单超过 Excel 单表行数上限。
+未修、登记 backlog B180（特殊配置或极端数据才会碰到）：同一账号出现在同银行段的两个渠道时后一组余额覆盖前一组；余额文件同键多条记录时结转与合成取值不一致；【导入余额】与附加值换算在 16 位以上金额时丢精度（2 条）；outbox 本身是符号链接时写到交换目录以外；重新投递前改过银行对照时撤不回被移除渠道的余额；余额账单超过 Excel 单表行数上限。
 
 验证：`tests/unit/main-process/billflow-automation/statement-pipeline-run.test.js`（真实余额文件与写出记录跑完整管线，映射与生成用替身）、`job-runner` / `task-ledger` / `exchange-io` 的新增用例、`scripts/integration/billflow-automation.js`（新增不出余额的模板有交易、回执说明两个场景）。门禁结果见提交说明。
 
@@ -447,8 +447,8 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 - 集成：`node scripts/integration/balance-seed-management-import.js`（真实应用：按钮 → 选文件 → 确认弹窗 → 取消勾选一行 → 确认 → 列表刷新；余额文件内容；再次导入全为相同；冲突与 token 一次性；活动日志脱敏）。
 - 界面：`node scripts/test-renderer-lifecycle.js balance-management`（含浅色 / 深色生产样式截图）。
 - 完整门禁（`npm run release-check`，2026-11-29，基线 `feat/balance-check` `1b0d5309`，内容为自动化对接 + 【导入余额】含界面调整）：**通过**。lint、架构检查（解析 682/682 文件）、smoke 通过；单测 9956/9960（失败 0，其余为跳过）；集成 96 个脚本全部通过，其中 `billflow-automation` 90/90、`balance-seed-management-import` 37/37、`renderer-lifecycle` 567/567、`toolbox-biff8-admission` 15/15；`rules/integration-test-policy.md`「七」已回写（另行提交）。这是第 5 次运行：前三次的情况见 §9，第 4 次因界面调整中途停止。本机内存仍然吃紧（运行中空闲内存最低约 56 MiB），运行前临时腾出了空闲内存。
-- 门禁之后 `feat/balance-check` 又前进到 `31173141`：本分支尚未跟进，合入前需再变基一次（同时更新 `architecture/boundaries.json` 两条策略变更的 `sourceCommit`）并重跑门禁。
-- 未做：用真实的「银行原始日终余额信息」在余额管理导入一次的人工验收（backlog B178）。
+- 门禁之后 `feat/balance-check` 又前进到 `31173141`：已在 Codex 审查第 1 轮修复时跟进（§11），`architecture/boundaries.json` 两条策略变更的 `sourceCommit` 随之更新。
+- 未做：用真实的「银行原始日终余额信息」在余额管理导入一次的人工验收（backlog B179）。
 
 ## 附录：《Billflow 转换工具对接说明》摘要
 
