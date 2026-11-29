@@ -200,7 +200,9 @@ function seedResolver(seeds) {
     const matches = seeds
       .filter((seed) => seed.merchantId === merchantId && seed.currency === currency
         && seed.billDate < targetBillDate
-        && (!generationMethod || (seed.generationMethod || '人工录入') === generationMethod))
+        // generationMethod 可为一个值或数组（断档锚点传银行原值口径的两种生成方式）
+        && (![].concat(generationMethod || []).length
+          || [].concat(generationMethod || []).includes(seed.generationMethod || '人工录入')))
       .sort((left, right) => left.billDate.localeCompare(right.billDate));
     return matches.length ? matches[matches.length - 1] : null;
   };
@@ -318,6 +320,28 @@ test('补录日期早于断档前一日时仍提示，锚点改为补录日期',
   assert.equal(gap.anchorSource, 'seed');
   assert.equal(gap.missingFrom, '2026-09-03');
   assert.equal(gap.missingTo, '2026-09-04');
+});
+
+// v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.3）：余额校验补入的「余额账单」种子可作断档后的锚点
+test('断档内的余额账单种子与人工补录同口径：作锚点、不扣回附加值；生成的种子仍不作锚点', () => {
+  const rows = [
+    ['2026-09-01', 'M001', 'USD', '100', ''],
+    ['2026-09-04', 'M001', 'USD', '10', '']
+  ];
+  const adjustments = [{ merchantId: 'M001', currency: 'USD', effectiveDate: '2026-09-01', adjustmentValue: 5 }];
+  const run = (generationMethod) => derive(rows, [
+    seed('M001', 'USD', '2026-08-31', 1000),
+    { ...seed('M001', 'USD', '2026-09-03', 500), generationMethod }
+  ], { balanceAdjustments: adjustments }).result;
+  const fromBalanceStatement = run('余额账单');
+  assert.deepEqual(balances(fromBalanceStatement), [
+    ['M001', 'USD', '2026-09-01', 1105],
+    ['M001', 'USD', '2026-09-04', 515]
+  ]);
+  assert.deepEqual(fromBalanceStatement.skippedBalanceGaps, []);
+  assert.deepEqual(balances(fromBalanceStatement), balances(run('人工录入')));
+  assert.equal(gapError(() => run('通过发生额计算')).code, 'BALANCE_GAP_CONFIRM_REQUIRED');
+  assert.equal(gapError(() => run('账单里的余额')).code, 'BALANCE_GAP_CONFIRM_REQUIRED');
 });
 
 test('断档内只有早于文件上一日期的种子时不改用种子', () => {

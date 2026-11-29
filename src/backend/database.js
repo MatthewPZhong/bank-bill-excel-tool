@@ -76,6 +76,7 @@ const {
   ensureTemplateFeatureFilterSupport,
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
+  ensureTemplateTypeSupport,
   ensureTemplateKeySupport,
   ensureTemplateMappingEnhancements,
   hasColumn
@@ -248,6 +249,7 @@ class AppDatabase {
     this.ensureTemplateFeatureFilterSupport();
     this.ensureTemplatePreprocessRowFilterSupport();
     this.ensureTemplateCrossSheetBackfillSupport();
+    this.ensureTemplateTypeSupport();
     this.ensureAccountMappingTemplateSupport();
     this.ensureTemplateBigAccountNatureSupport();
     this.ensureTemplateCurrencyBigAccountSupport();
@@ -633,6 +635,10 @@ class AppDatabase {
     return ensureTemplateCrossSheetBackfillSupport(this.db);
   }
 
+  ensureTemplateTypeSupport() {
+    return ensureTemplateTypeSupport(this.db);
+  }
+
   ensureAccountMappingTemplateSupport() {
     return ensureAccountMappingTemplateSupport(this.db);
   }
@@ -928,6 +934,11 @@ class AppDatabase {
 
   listTemplateBundleEntries() {
     return templateRepository.listTemplateBundleEntries(this.db);
+  }
+
+  // v3.2.24：模板包导入在渠道归属还原后写入模板类型；不属于渠道的模板按明细账单写入。
+  setTemplateType(templateId, templateType) {
+    return templateRepository.setTemplateType(this.db, templateId, templateType);
   }
 
   getBillSplitMappings(templateId) {

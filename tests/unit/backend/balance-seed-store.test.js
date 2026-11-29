@@ -6,7 +6,10 @@ const path = require('node:path');
 
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   findPreviousBalanceSeed,
+  formatBalanceSeedGenerationMethod,
+  isOriginalValueSeedMethod,
   getBalanceSeedFilePath,
   getBalanceSeedsDir,
   listBalanceSeedBankNames,
@@ -325,5 +328,42 @@ test.describe('findPreviousBalanceSeed', () => {
     assert.equal(findPreviousBalanceSeed(tmpRoot, query).endBalance, 200);
     assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: '人工录入' }).endBalance, 100);
     assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: '账单里的余额' }), null);
+  });
+
+  // v3.2.24：断档锚点按银行原值口径的多种生成方式查找
+  test('generationMethod 传数组时取其中任一生成方式的最新记录；空数组等同未指定', () => {
+    writeBalanceSeedRecords(tmpRoot, '工商', [
+      { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-01', endBalance: 100, generationMethod: '人工录入' },
+      { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-02', endBalance: 150, generationMethod: '余额账单' },
+      { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-03', endBalance: 200, generationMethod: '通过发生额计算' }
+    ]);
+    const query = { bankName: '工商', merchantId: 'M001', currency: 'CNY', beforeBillDate: '2026-05-01' };
+    assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: ORIGINAL_VALUE_SEED_GENERATION_METHODS }).endBalance, 150);
+    assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: ['人工录入'] }).endBalance, 100);
+    assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: [] }).endBalance, 200);
+  });
+});
+
+// v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.2、§3.3）
+test.describe('生成方式：余额账单与显示名', () => {
+  test('持久化值不变，新增「余额账单」；银行原值口径为人工录入与余额账单', () => {
+    assert.deepEqual({ ...BALANCE_SEED_GENERATION_METHODS }, {
+      statement: '账单里的余额', calculated: '通过发生额计算', manual: '人工录入', balanceStatement: '余额账单'
+    });
+    assert.deepEqual([...ORIGINAL_VALUE_SEED_GENERATION_METHODS], ['人工录入', '余额账单']);
+    assert.deepEqual(['人工录入', ' 余额账单 ', '账单里的余额', '通过发生额计算', '', null, '明细账单里的余额'].map(isOriginalValueSeedMethod),
+      [true, true, false, false, false, false, false]);
+  });
+
+  test('显示名：只把「账单里的余额」显示为「明细账单里的余额」，其余原样；种子文件里的值不随显示名改变', () => {
+    assert.deepEqual(['账单里的余额', '通过发生额计算', '人工录入', '余额账单', '未知方式', '', null].map(formatBalanceSeedGenerationMethod),
+      ['明细账单里的余额', '通过发生额计算', '人工录入', '余额账单', '未知方式', '', '']);
+    upsertBalanceSeedRecord(tmpRoot, { templateName: '工商-上海', merchantId: 'M001', currency: 'CNY', billDate: '2026-04-01', endBalance: 1,
+      generationMethod: BALANCE_SEED_GENERATION_METHODS.statement, overwrite: true });
+    upsertBalanceSeedRecord(tmpRoot, { templateName: '工商-上海', merchantId: 'M001', currency: 'CNY', billDate: '2026-04-02', endBalance: 2,
+      generationMethod: BALANCE_SEED_GENERATION_METHODS.balanceStatement, overwrite: true });
+    const raw = JSON.parse(fs.readFileSync(getBalanceSeedFilePath(tmpRoot, '工商'), 'utf8'));
+    assert.deepEqual(raw.map((record) => record['生成方式']), ['账单里的余额', '余额账单']);
+    assert.deepEqual(readBalanceSeedRecords(tmpRoot, '工商').map((record) => record.generationMethod), ['账单里的余额', '余额账单']);
   });
 });

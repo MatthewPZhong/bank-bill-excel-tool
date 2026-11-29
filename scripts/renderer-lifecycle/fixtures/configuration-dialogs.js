@@ -39,16 +39,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           distributeMigration:assignments=>cfg.invoke('migration',[assignments],{status:'success'})},
         statementChannels:{list:()=>cfg.invoke('channels',[],[]),rename:payload=>cfg.invoke('channelRename',[payload],{status:'success',message:'渠道名称修改成功'}),
           delete:id=>cfg.invoke('channelDelete',[id],{status:'success',message:'渠道已删除'})}};
-      cfg.api.balanceAdjustment={list:async()=>({adjustments:[{merchantId:'M001',currency:'USD',effectiveDate:'2026-09-01',adjustmentValue:'10',remark:'原备注'}]}),save:payload=>cfg.invoke('addon',[payload],{status:'success',message:'余额保存完成'})};
-      cfg.api.balanceSeeds={list:owner=>cfg.invoke('seedList',[owner],cfg.seedList?cfg.seedList(owner):{status:'success',records:[]}),
-        update:payload=>cfg.invoke('seedUpdate',[payload],{status:'success',changed:true,message:'余额种子已修改'}),
-        delete:payload=>cfg.invoke('seedDelete',[payload],{status:'success',message:'余额种子已删除'})};
       cfg.api.files={saveBalanceSeed:payload=>cfg.invoke('seed',[payload],{status:'success'}),completeBigAccountSelection:payload=>cfg.invoke('simpleSelection',[payload],{status:'success'}),
         importBalanceSeedFile:()=>cfg.invoke('balanceImport',[],{status:'cancelled'})};
       cfg.rules=[{targetField:'Credit Amount',conditionField:'Currency',conditionValue:'C',mappedField:'Amount',rowIndex:0},{targetField:'Debit Amount',conditionField:'Currency',conditionValue:'D',mappedField:'Amount',rowIndex:1}];
       cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates});
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
+      cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
         scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
         appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'自己输入',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
       cfg.openMapping=()=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A')})).handle;
@@ -240,109 +236,65 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='channelDelete').map(call=>call.args)`), [[7]]);
     assert.match(await js('cfg.top().textContent'), /模板管理/);
   });
-  await test('模板管理【余额管理】：左下角入口，下拉分渠道与普通模板，切换时丢弃迟到列表', async () => {
+  // v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）：模板管理「大账号」列改为「模板类型」，渠道行不显示类型。
+  await test('模板管理「模板类型」列：模板与子模板显示明细账单 / 余额账单，渠道行留空', async () => {
     await setup();
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'},{id:4,name:'渠道 A-子模板-1',channelId:7,channelName:'渠道 A'});
-      cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.seedRecords=[{merchantId:'M001',currency:'USD',billDate:'2026-09-02',endBalance:1010,generationMethod:'通过发生额计算',templateName:'渠道 A',updatedAt:'u2'},
-        {merchantId:'M001',currency:'USD',billDate:'2026-09-01',endBalance:1000,generationMethod:'人工录入',templateName:'渠道 A',updatedAt:'u1'}];
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:owner.kind==='channel'?cfg.seedRecords:[]});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.managerOverlay=cfg.top();void 0;`);
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A',bigAccountSummary:'来自账单',templateType:'detail'},
+        {id:4,name:'渠道 A-余额',channelId:7,channelName:'渠道 A',bigAccountSummary:'未设置',templateType:'balance'});
+      cfg.services.applyPreviewTemplates(cfg.templates);cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;void 0;`);
+    assert.deepEqual(await js(`Array.from(cfg.top().querySelectorAll('thead th')).map(cell=>cell.textContent.trim())`), ['模板名称', '模板类型', '执行操作']);
+    assert.deepEqual(await js(`Array.from(cfg.top().querySelectorAll('tbody tr')).map(row=>[row.className,row.cells[1].textContent.trim()])`),
+      [['template-channel-row', ''], ['template-child-row', '明细账单'], ['template-child-row', '余额账单'], ['', '明细账单'], ['', '明细账单']]);
+    assert.equal(await js(`cfg.top().textContent.includes('来自账单')||cfg.top().textContent.includes('未设置')`), false);
+  });
+  await test('设为余额账单模板：只在勾选「设为子模板」后出现，勾选后只留 Balance / BillDate / MerchantId / Currency 四行，保存只带这四个字段与模板类型', async () => {
+    const fields=['Channel','BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'];
+    const open = (templateExtra = '') => js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-余额',headers:['日期','账户','币别','日终余额']${templateExtra}},
+        targetFields:${JSON.stringify(fields)},mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']},{templateField:'Remark',mappedField:'币别',mappedFields:['币别']},
+          {templateField:'Balance',mappedField:'日终余额',mappedFields:['日终余额']},{templateField:'MerchantId',mappedField:'账户',mappedFields:['账户']},{templateField:'Currency',mappedField:'币别',mappedFields:['币别']}]})).handle;
+      cfg.overlay=cfg.top();cfg.child=cfg.overlay.querySelector('[data-role="is-child"]');cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');
+      cfg.shown=slot=>getComputedStyle(cfg.overlay.querySelector('[data-slot="'+slot+'"]')).display!=='none';
+      cfg.visibleRows=()=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(row=>row.cells[0].textContent.trim());
+      cfg.set=(input,checked)=>{input.checked=checked;input.dispatchEvent(new Event('change'));};void 0;`);
+    await setup();
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);`);
+    // 普通模板：未勾选「设为子模板」时原位置仍是「渠道存在多个子模板」
+    await open();
+    assert.deepEqual(await js(`[cfg.child.checked,cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.visibleRows().length]`), [false, true, false, fields.length]);
+    await js(`cfg.set(cfg.child,true);cfg.overlay.querySelector('[data-role="channel-select"]').value='7';`);
+    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.balance.checked,cfg.visibleRows().length]`), [false, true, false, fields.length]);
+    await js(`cfg.set(cfg.balance,true);`);
+    assert.deepEqual(await js('cfg.visibleRows().slice().sort()'), ['Balance', 'BillDate', 'Currency', 'MerchantId']);
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    const saved = await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>({type:call.args[0].templateType,channel:call.args[0].channel,
+      fields:call.args[0].mappings.filter(item=>item.mappedField).map(item=>item.templateField).sort()}))`);
+    assert.deepEqual(saved, [{ type: 'balance', channel: { mode: 'join', channelId: 7 }, fields: ['Balance', 'BillDate', 'Currency', 'MerchantId'] }]);
+    // 取消「设为子模板」时一并退出余额账单模板，全部字段恢复显示
+    await js('cfg.host.closeAll?.();');
+    await open(",channelId:7,channelName:'渠道 A',templateType:'balance'");
+    assert.deepEqual(await js(`[cfg.child.checked,cfg.balance.checked,cfg.shown('balance-template'),cfg.visibleRows().length]`), [true, true, true, 4]);
+    await js(`cfg.set(cfg.balance,false);`);
+    assert.equal(await js('cfg.visibleRows().length'), fields.length);
+    await js(`cfg.set(cfg.balance,true);cfg.set(cfg.child,false);`);
+    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.visibleRows().length]`), [true, false, fields.length]);
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].templateType,call.args[0].channel||null]).at(-1)`), ['detail', { mode: 'none' }]);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+  // v3.2.24：余额管理移到「设置 → 余额管理」（用例见 balance-management.js）；模板管理左下角【余额管理】保留为快捷入口。
+  await test('模板管理【余额管理】：左下角入口保留，点击交给设置页的余额管理（以模板管理为父层），自身不读写余额', async () => {
+    await setup();
+    await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.managerOverlay=cfg.top();void 0;`);
     assert.deepEqual(await js(`Array.from(cfg.managerOverlay.querySelector('.template-manager-bundle-actions').children).map(item=>item.dataset.action||item.className)`),
       ['balance-seed-management', 'template-manager-bundle-right']);
-    await js(`cfg.managerOverlay.querySelector('[data-action="balance-seed-management"]').click();cfg.overlay=cfg.top();cfg.select=cfg.overlay.querySelector('[data-role="balance-seed-owner"]');void 0;`); await tick();
-    assert.deepEqual(await js(`{const title=cfg.overlay.querySelector('.dialog-header .dialog-title');[title.firstChild.textContent,title.nextElementSibling.firstChild.textContent.trim(),title.nextElementSibling.lastElementChild===cfg.select];}`),
-      ['余额管理', '渠道', true]);
-    assert.deepEqual(await js(`Array.from(cfg.select.querySelectorAll('optgroup')).map(group=>[group.label,Array.from(group.children).map(option=>[option.value,option.textContent])])`),
-      [['渠道', [['channel:7', '渠道 A']]], ['普通模板', [['template:1', '模板 A'], ['template:2', '模板 B']]]]);
-    assert.equal(await js('cfg.select.value'), 'channel:7');
-    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='seedList').map(call=>call.args[0])`), [{kind:'channel',id:7}]);
-    assert.deepEqual(await js(`Array.from(cfg.overlay.querySelectorAll('tbody tr')).map(row=>Array.from(row.cells).slice(0,5).map(cell=>cell.textContent.trim()))`),
-      [['2026-09-02', 'M001', 'USD', '1010', '通过发生额计算'], ['2026-09-01', 'M001', 'USD', '1000', '人工录入']]);
-    assert.deepEqual(await js(`Array.from(cfg.overlay.querySelectorAll('thead th')).map(cell=>cell.textContent.trim())`),
-      ['日期', '账户号', '币种', '余额', '生成方式', '执行操作']);
-    assert.equal(await js(`cfg.overlay.querySelector('[data-role="balance-seed-hint"]').textContent`), '共 2 条');
-    assert.deepEqual(await js(`{const tips=cfg.overlay.querySelector('.dialog-title .title-tips');[tips.hidden,tips.querySelector('.title-tips-bubble').textContent];}`),
-      [false, '种子文件 balance-seeds/渠道.json 按名称的银行段存放，生成账单时按账户号与币种读取；修改后的余额按「人工录入」处理。']);
-    await js(`cfg.readA=cfg.defer();cfg.next.seedList=cfg.readA;cfg.select.value='template:1';cfg.select.dispatchEvent(new Event('change'));
-      cfg.readB=cfg.defer();cfg.next.seedList=cfg.readB;cfg.select.value='channel:7';cfg.select.dispatchEvent(new Event('change'));void 0;`);
-    assert.deepEqual(await js(`[cfg.overlay.querySelector('[data-role="balance-seed-hint"]').textContent,cfg.overlay.querySelector('.dialog-title .title-tips').hidden]`),
-      ['正在读取余额种子…', true]);
-    await js(`cfg.readB.resolve(cfg.seedList({kind:'channel',id:7}));`); await tick();
-    await js(`cfg.readA.resolve({status:'success',owner:{seedFileName:'模板.json'},records:[{merchantId:'T-STALE',currency:'USD',billDate:'2026-09-01',endBalance:1,generationMethod:'人工录入',templateName:'模板 A',updatedAt:''}]});`); await tick();
-    assert.doesNotMatch(await js(`cfg.overlay.querySelector('tbody').textContent`), /T-STALE/);
-    assert.match(await js(`cfg.overlay.querySelector('tbody').textContent`), /1010/);
-    assert.equal(await js(`cfg.overlay.querySelector('.dialog-actions [data-action="back"]').textContent`), '返回');
-    assert.equal(await js(`Boolean(cfg.overlay.querySelector('[data-action="done"]'))`), false);
-    await js(`cfg.overlay.querySelector('[data-action="back"]').click();`);
+    assert.equal(await js(`cfg.managerOverlay.querySelector('[data-action="balance-seed-management"]').textContent`), '余额管理');
+    await js(`cfg.managerOverlay.querySelector('[data-action="balance-seed-management"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='openBalances').map(call=>call.args[0]===cfg.managerOverlay)`), [true]);
     assert.equal(await js('cfg.manager.isTop()&&cfg.top()===cfg.managerOverlay'), true);
-  });
-  await test('余额管理表格：日期在首列，列名与数据单行；100%/150% 均无横向滚动，三列等宽且编辑态不改列宽', async () => {
-    await setup({ zoom: 1 });
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.seedRecords=[['2026-09-30','622202100112345678901','USD',1250000,'通过发生额计算'],['2026-09-30','622202100112345678901','HKD',98765.43,'人工录入'],
-        ['2026-09-29','6217000010012345','CNY',15320.8,'通过发生额计算'],['2026-09-28','NRA0123456789012345678','EUR',4500.25,'人工录入']]
-        .map(([billDate,merchantId,currency,endBalance,generationMethod])=>({billDate,merchantId,currency,endBalance,generationMethod,templateName:'渠道 A',updatedAt:'u'}));
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:cfg.seedRecords});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;
-      cfg.top().querySelector('[data-action="balance-seed-management"]').click();cfg.overlay=cfg.top();void 0;`); await tick();
-    // 单元格内各文本节点都在同一行；编辑输入框的值完整可见；表格不横向溢出。
-    const measure = () => js(`(() => {
-      const wrapper=cfg.overlay.querySelector('.table-wrapper'), table=wrapper.querySelector('table');
-      const singleLine=cell=>{const tops=[];const walker=document.createTreeWalker(cell,NodeFilter.SHOW_TEXT);
-        for(let node=walker.nextNode();node;node=walker.nextNode()){if(!node.textContent.trim())continue;const range=document.createRange();range.selectNodeContents(node);
-          for(const rect of range.getClientRects())tops.push(Math.round(rect.top));}
-        return tops.length===0||Math.max(...tops)-Math.min(...tops)<=1;};
-      const input=table.querySelector('.balance-seed-balance-input');
-      // v3.2.18 头部：渠道、账户号、币种不溢出卡片，× 留在右上角且不与其他控件重叠。
-      const card=cfg.overlay.querySelector('.balance-seed-card').getBoundingClientRect();
-      const header=cfg.overlay.querySelector('.dialog-header');
-      const rect=element=>element.getBoundingClientRect();
-      const close=rect(header.querySelector('.icon-close'));
-      const controls=['.dialog-title','.balance-seed-owner-wrapper','[data-role="balance-seed-account"]','.balance-seed-currency-wrapper'].map(selector=>rect(header.querySelector(selector)));
-      return { overflow: wrapper.scrollWidth>wrapper.clientWidth+1,
-        wrapped: [...table.querySelectorAll('th,td')].filter(cell=>!singleLine(cell)).map(cell=>cell.textContent.trim()),
-        widths: [...table.rows[0].cells].map(cell=>Math.round(cell.getBoundingClientRect().width)),
-        // 与 overflow 同样留 1px：Windows 150% 下输入框宽度为小数，scrollWidth 取整后会比 clientWidth 大 1（文字 50.6px、可用约 54px 时也是 75/74）
-        inputFits: !input||input.scrollWidth<=input.clientWidth+1,
-        // 失败时随断言输出，便于对照 Windows 与本机的实际宽度
-        inputMetrics: input&&(()=>{const cs=getComputedStyle(input);const ctx=document.createElement('canvas').getContext('2d');ctx.font=cs.font;
-          return {value:input.value,client:input.clientWidth,scroll:input.scrollWidth,padding:cs.paddingLeft,font:cs.font,
-            text:Math.round(ctx.measureText(input.value).width*10)/10,cell:Math.round(input.closest('td').getBoundingClientRect().width),
-            cols:[...table.rows[0].cells].map(cell=>Math.round(cell.getBoundingClientRect().width)),table:Math.round(table.getBoundingClientRect().width),
-            wrapper:wrapper.clientWidth,viewport:window.innerWidth,dpr:window.devicePixelRatio,narrow:matchMedia('(max-width: 1021px)').matches};})(),
-        headerFits: header.scrollWidth<=header.clientWidth+1&&controls.every(item=>item.right<=card.right+1),
-        closeTopRight: close.right<=card.right+1&&close.top-card.top<40&&controls.every(item=>item.right<=close.left||item.top>=close.bottom),
-        filtersOnFirstRow: Math.abs(controls[2].top-controls[1].top)<=2 };
-    })()`);
-    await layout.settle();
-    const normal = await measure();
-    assert.deepEqual([normal.overflow, normal.wrapped], [false, []]);
-    assert.deepEqual([normal.headerFits, normal.closeTopRight, normal.filtersOnFirstRow], [true, true, true], '100% 时头部一行放下');
-    const [, , , balanceWidth, methodWidth, actionWidth] = normal.widths;
-    assert.ok(Math.max(balanceWidth, methodWidth, actionWidth) - Math.min(balanceWidth, methodWidth, actionWidth) <= 1, JSON.stringify(normal.widths));
-    await js(`cfg.overlay.querySelectorAll('[data-action="edit-seed"]')[2].click();void 0;`); await layout.settle();
-    const editing = await measure();
-    assert.deepEqual([editing.overflow, editing.wrapped, editing.inputFits], [false, [], true], JSON.stringify(editing.inputMetrics));
-    assert.ok(editing.widths.every((width, index) => Math.abs(width - normal.widths[index]) <= 1), JSON.stringify([normal.widths, editing.widths]));
-    await layout.evidence('balance-seed-table-100', { normal, editing });
-    // v3.2.18：选账户号后打开浮层，浮层在卡片内可见、不超出窗口。
-    await js(`cfg.overlay.querySelector('[data-action="cancel-edit"]').click();const account=cfg.overlay.querySelector('[data-role="balance-seed-account"]');
-      account.click();cfg.overlay.querySelector('.balance-seed-account-option[data-value="622202100112345678901"]').click();account.click();void 0;`);
-    await layout.settle();
-    const panel = await js(`(()=>{const rect=cfg.overlay.querySelector('.balance-seed-account-panel').getBoundingClientRect();
-      return {visible:rect.height>0,inWindow:rect.left>=0&&rect.right<=window.innerWidth&&rect.bottom<=window.innerHeight,
-        options:cfg.overlay.querySelectorAll('.balance-seed-account-option').length,rows:cfg.overlay.querySelectorAll('tbody tr').length};})()`);
-    assert.deepEqual(panel, { visible: true, inWindow: true, options: 4, rows: 2 });
-    await layout.evidence('balance-seed-filter-panel-100', { panel });
-    await js(`cfg.overlay.querySelector('[data-role="balance-seed-account"]').click();cfg.overlay.querySelectorAll('[data-action="edit-seed"]')[0].click();void 0;`);
-    await layout.resize(1080, 760, 1.5);
-    const zoomed = await measure();
-    // 150% 时编辑 7 位金额 1250000（筛选后第一行）
-    assert.equal(await js(`cfg.overlay.querySelector('.balance-seed-balance-input').value`), '1250000');
-    assert.deepEqual([zoomed.overflow, zoomed.wrapped, zoomed.inputFits], [false, [], true], JSON.stringify(zoomed.inputMetrics));
-    assert.deepEqual([zoomed.headerFits, zoomed.closeTopRight], [true, true], '150% 时头部可换行但不溢出，× 仍在右上角');
-    await layout.evidence('balance-seed-table-150', { zoomed });
+    // 维护大账号里不再有【余额附加值】
+    await js(`cfg.bridge.openModal(()=>cfg.dialogs.createBigAccountManagerDialog({bigAccounts:[],templateId:1,templateName:'模板 A'}));void 0;`);
+    assert.equal(await js(`Boolean(cfg.top().querySelector('[data-action="balance-management"]'))`), false);
+    assert.deepEqual(await js('cfg.errors'), []);
   });
   // v3.2.18【导入模板】命名弹框版式：右下角【取消】【确认】，【确认】为蓝色主按钮；100%/150% 均不溢出。
   await test('导入模板命名弹框：右下角取消 / 确认，确认为蓝色主按钮，100% 与 150% 不溢出', async () => {
@@ -363,148 +315,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const zoomed = await measure();
     assert.deepEqual(zoomed, { labels: ['取消', '确认'], confirmBlue: true, rightmost: true, fits: true });
     await layout.evidence('template-import-name-150', { zoomed });
-  });
-  // v3.2.18（spec：changes/v3.2.18/feat/template-import-naming/spec.md §3.2）：账户号可搜索单选 + 币种联动单选，只在渲染层筛选。
-  await test('余额管理账户号 / 币种筛选：头部顺序与默认空白，部分搜索、选「全部」复位，币种联动与禁用，按收到顺序显示', async () => {
-    await setup();
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.seedRecords=[['2026-09-03','M002','USD'],['2026-09-02','M001','HKD'],['2026-09-02','M001','USD'],['2026-09-01','M001','USD'],['2026-09-01','X9','EUR']]
-        .map(([billDate,merchantId,currency],index)=>({billDate,merchantId,currency,endBalance:index+1,generationMethod:'人工录入',templateName:'渠道 A',updatedAt:'u'+index,fileIdentity:'渠道.json'}));
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:owner.kind==='channel'?cfg.seedRecords:[]});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="balance-seed-management"]').click();
-      cfg.overlay=cfg.top();cfg.handle=cfg.host.getHandle(cfg.overlay);cfg.account=cfg.overlay.querySelector('[data-role="balance-seed-account"]');
-      cfg.currency=cfg.overlay.querySelector('[data-role="balance-seed-currency"]');cfg.panel=cfg.overlay.querySelector('.balance-seed-account-panel');
-      cfg.rows=()=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).map(row=>Array.from(row.cells).slice(0,3).map(cell=>cell.textContent.trim()).join(' '));
-      cfg.options=()=>Array.from(cfg.panel.querySelectorAll('.balance-seed-account-option')).map(option=>option.textContent.trim());
-      cfg.search=value=>{const input=cfg.panel.querySelector('[data-role="balance-seed-account-search"]');input.value=value;input.dispatchEvent(new Event('input'));};
-      cfg.pick=value=>cfg.panel.querySelector('.balance-seed-account-option[data-value="'+value+'"]').click();
-      cfg.hint=()=>cfg.overlay.querySelector('[data-role="balance-seed-hint"]').textContent;void 0;`); await tick();
-    assert.deepEqual(await js(`{const header=cfg.overlay.querySelector('.dialog-header');
-      [Array.from(header.children).map(item=>item.className.split(' ').find(name=>['dialog-title','balance-seed-owner-wrapper','balance-seed-filters','icon-close'].includes(name))),
-       Array.from(header.querySelector('.balance-seed-filters').children).map(item=>item.firstChild.textContent.trim()||item.dataset.role),
-       cfg.account.textContent.trim(),cfg.currency.value,cfg.currency.disabled,Array.from(cfg.currency.options).map(option=>option.value),cfg.panel.hidden];}`),
-      [['dialog-title', 'balance-seed-owner-wrapper', 'balance-seed-filters', 'icon-close'], ['账户号', 'balance-seed-account', '币种'], '', '', true, [''], true]);
-    assert.deepEqual(await js('cfg.rows()'), ['2026-09-03 M002 USD', '2026-09-02 M001 HKD', '2026-09-02 M001 USD', '2026-09-01 M001 USD', '2026-09-01 X9 EUR']);
-
-    await js(`cfg.account.click();`);
-    assert.deepEqual(await js(`[cfg.panel.hidden,cfg.account.getAttribute('aria-expanded'),cfg.options(),document.activeElement?.dataset.role]`),
-      [false, 'true', ['全部', 'M001', 'M002', 'X9'], 'balance-seed-account-search']);
-    await js(`cfg.search('m00');`);
-    assert.deepEqual(await js('cfg.options()'), ['全部', 'M001', 'M002']);
-    await js(`cfg.search('zzz');`);
-    assert.deepEqual(await js(`[cfg.options(),cfg.panel.textContent.includes('无匹配账户号')]`), [['全部'], true]);
-    await js(`cfg.search('001');cfg.pick('M001');`);
-    assert.deepEqual(await js(`[cfg.panel.hidden,cfg.account.textContent,cfg.rows(),cfg.hint(),cfg.currency.disabled,Array.from(cfg.currency.options).map(option=>option.value)]`),
-      [true, 'M001', ['2026-09-02 M001 HKD', '2026-09-02 M001 USD', '2026-09-01 M001 USD'], '共 3 条', false, ['', 'HKD', 'USD']]);
-    await js(`cfg.currency.value='USD';cfg.currency.dispatchEvent(new Event('change'));`);
-    assert.deepEqual(await js(`[cfg.rows(),cfg.hint()]`), [['2026-09-02 M001 USD', '2026-09-01 M001 USD'], '共 2 条']);
-    await js(`cfg.account.click();cfg.pick('M002');`);
-    assert.deepEqual(await js(`[cfg.account.textContent,cfg.currency.value,Array.from(cfg.currency.options).map(option=>option.value),cfg.rows()]`),
-      ['M002', '', ['', 'USD'], ['2026-09-03 M002 USD']], '换账户号时币种清空');
-    await js(`cfg.account.click();cfg.pick('');`);
-    assert.deepEqual(await js(`[cfg.account.textContent.trim(),cfg.currency.disabled,cfg.rows().length,cfg.hint()]`), ['', true, 5, '共 5 条'], '选「全部」回到空白');
-
-    await js(`cfg.account.click();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));`);
-    assert.deepEqual(await js(`[cfg.panel.hidden,cfg.handle.isTop(),cfg.handle.isOpen()]`), [true, true, true], 'Esc 只关面板');
-    await js(`cfg.account.click();cfg.overlay.querySelector('tbody').dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));`);
-    assert.equal(await js('cfg.panel.hidden'), true, '点击面板外关闭');
-    await js(`cfg.account.click();cfg.search('x');cfg.panel.querySelector('[data-role="balance-seed-account-search"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));`);
-    assert.deepEqual(await js(`[cfg.panel.hidden,cfg.account.textContent]`), [true, 'X9'], 'Enter 选第一个匹配');
-
-    await js(`cfg.select=cfg.overlay.querySelector('[data-role="balance-seed-owner"]');cfg.account.click();cfg.select.value='template:1';cfg.select.dispatchEvent(new Event('change'));`); await tick();
-    assert.deepEqual(await js(`[cfg.panel.hidden,cfg.account.textContent.trim(),cfg.currency.disabled,cfg.rows()]`), [true, '', true, ['暂无余额种子']], '切换渠道清空筛选');
-    assert.deepEqual(await js('cfg.errors'), []);
-  });
-  await test('余额管理筛选与写入、分页：重读后账户号或币种仍在则保留、消失则复位；筛选后分页与条数按筛选结果', async () => {
-    await setup();
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
-      const seed=(billDate,merchantId,currency,endBalance)=>({billDate,merchantId,currency,endBalance,generationMethod:'通过发生额计算',templateName:'渠道 A',updatedAt:'u',fileIdentity:'渠道.json'});
-      cfg.seedRecords=[seed('2026-09-02','M001','USD',10),seed('2026-09-02','M002','HKD',20),seed('2026-09-01','M001','USD',30)];
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:cfg.seedRecords});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="balance-seed-management"]').click();
-      cfg.overlay=cfg.top();cfg.account=cfg.overlay.querySelector('[data-role="balance-seed-account"]');cfg.currency=cfg.overlay.querySelector('[data-role="balance-seed-currency"]');
-      cfg.panel=cfg.overlay.querySelector('.balance-seed-account-panel');
-      cfg.pick=value=>{cfg.account.click();cfg.panel.querySelector('.balance-seed-account-option[data-value="'+value+'"]').click();};
-      cfg.rows=()=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).map(row=>Array.from(row.cells).slice(0,4).map(cell=>cell.textContent.trim()).join(' '));void 0;`); await tick();
-    await js(`cfg.pick('M001');cfg.currency.value='USD';cfg.currency.dispatchEvent(new Event('change'));
-      cfg.overlay.querySelector('[data-action="edit-seed"]').click();cfg.overlay.querySelector('.balance-seed-balance-input').value='11';
-      cfg.seedRecords=[{...cfg.seedRecords[0],endBalance:11,generationMethod:'人工录入'},...cfg.seedRecords.slice(1)];
-      cfg.overlay.querySelector('[data-action="save-seed"]').click();`); await tick(); await tick();
-    assert.deepEqual(await js(`[cfg.account.textContent,cfg.currency.value,cfg.rows()]`),
-      ['M001', 'USD', ['2026-09-02 M001 USD 11', '2026-09-01 M001 USD 30']], '修改后筛选保留');
-    assert.equal(await js(`cfg.calls.find(call=>call.name==='seedUpdate').args[0].key.merchantId`), 'M001');
-    await js(`cfg.pick('M002');cfg.overlay.querySelector('[data-action="delete-seed"]').click();
-      cfg.seedRecords=cfg.seedRecords.filter(record=>record.merchantId!=='M002');
-      Array.from(cfg.top().querySelectorAll('button')).find(button=>button.textContent==='确认删除').click();`); await tick(); await tick();
-    assert.deepEqual(await js(`[cfg.account.textContent.trim(),cfg.currency.disabled,cfg.rows().length]`), ['', true, 2], '删除后账户号消失则复位');
-
-    await js(`cfg.seedRecords=Array.from({length:205},(_,index)=>({billDate:'2026-08-'+String(31-index%31).padStart(2,'0'),merchantId:'BIG'+String(index).padStart(3,'0'),currency:'USD',endBalance:index,
-        generationMethod:'通过发生额计算',templateName:'渠道 A',updatedAt:'u',fileIdentity:'渠道.json'})).concat([{billDate:'2026-07-01',merchantId:'SMALL',currency:'CNY',endBalance:1,generationMethod:'人工录入',templateName:'渠道 A',updatedAt:'u',fileIdentity:'渠道.json'}]);
-      cfg.select=cfg.overlay.querySelector('[data-role="balance-seed-owner"]');cfg.select.dispatchEvent(new Event('change'));`); await tick();
-    await js(`cfg.overlay.querySelector('[data-action="next-page"]').click();`);
-    assert.deepEqual(await js(`[cfg.overlay.querySelector('[data-role="balance-seed-pager"]').hidden,cfg.overlay.querySelector('[data-role="balance-seed-page"]').textContent,cfg.overlay.querySelectorAll('tbody tr').length]`),
-      [false, '第 2 / 2 页', 6]);
-    await js(`cfg.pick('SMALL');`);
-    assert.deepEqual(await js(`[cfg.overlay.querySelector('[data-role="balance-seed-pager"]').hidden,cfg.rows(),cfg.overlay.querySelector('[data-role="balance-seed-hint"]').textContent]`),
-      [true, ['2026-07-01 SMALL CNY 1'], '共 1 条'], '筛选后回到第 1 页、分页按筛选结果');
-    assert.deepEqual(await js('cfg.errors'), []);
-  });
-  await test('余额管理修改只改余额并带回原值，写入中禁止关闭；非法数字不提交；conflict 提示后重读', async () => {
-    await setup();
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.seedRecords=[{merchantId:'M001',currency:'USD',billDate:'2026-09-02',endBalance:1010,generationMethod:'通过发生额计算',templateName:'渠道 A',updatedAt:'u2',fileIdentity:'渠道.json'}];
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:cfg.seedRecords});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="balance-seed-management"]').click();
-      cfg.overlay=cfg.top();cfg.handle=cfg.host.getHandle(cfg.overlay);void 0;`); await tick();
-    const edit = (value) => js(`cfg.overlay.querySelector('[data-action="edit-seed"]').click();cfg.input=cfg.overlay.querySelector('.balance-seed-balance-input');cfg.input.value='${value}';void 0;`);
-    await edit('abc');
-    assert.equal(await js('cfg.overlay.querySelector(".balance-seed-balance-input").value'), 'abc');
-    await js(`cfg.overlay.querySelector('[data-action="save-seed"]').click();`); await tick();
-    assert.match(await js('cfg.top().textContent'), /余额必须是有效数字/);
-    assert.equal(await js(`cfg.calls.filter(call=>call.name==='seedUpdate').length`), 0);
-    await js('cfg.host.closeTop();');
-    await js(`cfg.input.value='1,005.5';cfg.write=cfg.defer();cfg.next.seedUpdate=cfg.write;cfg.save=cfg.overlay.querySelector('[data-action="save-seed"]');cfg.save.click();cfg.save.dispatchEvent(new Event('click'));`);
-    assert.equal(await js(`cfg.calls.filter(call=>call.name==='seedUpdate').length`), 1);
-    assert.equal(await js('cfg.handle.close().status'), 'blocked');
-    assert.deepEqual(await js(`cfg.calls.find(call=>call.name==='seedUpdate').args[0]`), {
-      owner: { kind: 'channel', id: 7 },
-      key: { merchantId: 'M001', currency: 'USD', billDate: '2026-09-02' },
-      expected: { merchantId: 'M001', currency: 'USD', billDate: '2026-09-02', endBalance: 1010, generationMethod: '通过发生额计算', templateName: '渠道 A', updatedAt: 'u2', fileIdentity: '渠道.json' },
-      endBalance: '1005.5'
-    });
-    await js(`cfg.seedRecords=[{...cfg.seedRecords[0],endBalance:1005.5,generationMethod:'人工录入',updatedAt:'u3'}];cfg.write.resolve({status:'success',changed:true,message:'余额种子已修改'});`); await tick(); await tick();
-    assert.equal(await js('cfg.handle.isTop()'), true);
-    assert.deepEqual(await js(`Array.from(cfg.overlay.querySelector('tbody tr').cells).slice(3,5).map(cell=>cell.textContent.trim())`), ['1005.5', '人工录入']);
-    assert.equal(await js(`cfg.calls.filter(call=>call.name==='seedList').length`), 2);
-    await edit('7');
-    await js(`cfg.next.seedUpdate={status:'conflict',message:'余额种子已变化，请刷新后重试'};cfg.overlay.querySelector('[data-action="save-seed"]').click();`); await tick(); await tick();
-    assert.match(await js('cfg.top().textContent'), /余额种子已变化，请刷新后重试/);
-    assert.equal(await js(`cfg.calls.filter(call=>call.name==='seedList').length`), 3);
-    await js('cfg.host.closeTop();');
-    assert.equal(await js('cfg.handle.isTop()&&!cfg.overlay.querySelector(".balance-seed-balance-input")'), true);
-  });
-  await test('余额管理删除先确认，取消不提交；确认按原值删除后重读；维护大账号入口改名为余额附加值', async () => {
-    await setup();
-    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);
-      cfg.seedRecords=[{merchantId:'M001',currency:'USD',billDate:'2026-09-02',endBalance:1010,generationMethod:'通过发生额计算',templateName:'渠道 A',updatedAt:'u2',fileIdentity:'渠道.json'}];
-      cfg.seedList=owner=>({status:'success',owner:{kind:owner.kind,id:owner.id,seedFileName:'渠道.json'},records:cfg.seedRecords});
-      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="balance-seed-management"]').click();
-      cfg.overlay=cfg.top();cfg.handle=cfg.host.getHandle(cfg.overlay);void 0;`); await tick();
-    await js(`cfg.overlay.querySelector('[data-action="delete-seed"]').click();`);
-    assert.match(await js('cfg.top().textContent'), /账户号：M001[\s\S]*日期：2026-09-02[\s\S]*余额：1010/);
-    await js(`cfg.top().querySelector('[data-action="cancel"]').click();`);
-    assert.equal(await js(`cfg.handle.isTop()&&cfg.calls.filter(call=>call.name==='seedDelete').length===0`), true);
-    await js(`cfg.overlay.querySelector('[data-action="delete-seed"]').click();cfg.seedRecords=[];cfg.top().querySelector('[data-action="confirm"]').click();`); await tick(); await tick();
-    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='seedDelete').map(call=>call.args[0])`), [{
-      owner: { kind: 'channel', id: 7 },
-      key: { merchantId: 'M001', currency: 'USD', billDate: '2026-09-02' },
-      expected: { merchantId: 'M001', currency: 'USD', billDate: '2026-09-02', endBalance: 1010, generationMethod: '通过发生额计算', templateName: '渠道 A', updatedAt: 'u2', fileIdentity: '渠道.json' }
-    }]);
-    assert.equal(await js('cfg.handle.isTop()'), true);
-    assert.match(await js(`cfg.overlay.querySelector('tbody').textContent`), /暂无余额种子/);
-    await js('cfg.host.closeTop();cfg.host.closeTop();');
-    await js(`cfg.bridge.openModal(()=>cfg.dialogs.createBigAccountManagerDialog({bigAccounts:[],templateId:1,templateName:'模板 A'}));void 0;`);
-    assert.equal(await js(`cfg.top().querySelector('[data-action="balance-management"]').textContent`), '余额附加值');
   });
   await test('账户映射下拉为渠道与普通模板，从子模板进入默认选中渠道，保存按渠道范围', async () => {
     await setup();
@@ -544,20 +354,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`cfg.calls.filter(call=>call.name==='delete').length`), 1);
   });
 
-  for (const operation of ['amount','splitMapping','addon']) await test('配置子窗 '+operation+' 保存失败可重试，busy 禁止返回，结束后的成功不调用旧父回调', async () => {
+  for (const operation of ['amount','splitMapping']) await test('配置子窗 '+operation+' 保存失败可重试，busy 禁止返回，结束后的成功不调用旧父回调', async () => {
     await setup();
     await js(`cfg.parentHandle=cfg.other();cfg.parentOverlay=cfg.top();cfg.callback=()=>{cfg.done++;cfg.bridge.returnToModal(cfg.parentOverlay);};void 0;`);
     if (operation==='amount') await js(`cfg.handle=cfg.bridge.pushModal(cfg.parentHandle,()=>cfg.dialogs.createAmountSplitRulesDialog({template:{id:1,headers:['Currency','Amount']},initialRules:cfg.rules,onDone:cfg.callback,onCancel:cfg.callback})).handle;void 0;`);
     if (operation==='splitMapping') await js(`cfg.handle=cfg.bridge.pushModal(cfg.parentHandle,()=>cfg.dialogs.createBillSplitMappingsDialog({template:{id:1},onDone:cfg.callback,onCancel:cfg.callback})).handle;void 0;`);
-    if (operation==='addon') await js(`cfg.handle=cfg.bridge.pushModal(cfg.parentHandle,()=>cfg.dialogs.createBalanceAddonManagerDialog({templateName:'模板 A',bigAccounts:[{merchantId:'M001',currencies:['USD']}],onClose:cfg.callback})).handle;void 0;`);
-    if (operation==='addon') assert.equal(await js(`cfg.top().querySelector('.dialog-title').textContent`), '余额附加值');
     await tick();
     await js(`cfg.overlay=cfg.top();cfg.action=cfg.overlay.querySelector('[data-action="done"]');cfg.write=cfg.defer();cfg.next.${operation}=cfg.write;cfg.action.click();cfg.action.dispatchEvent(new Event('click'));`);
     assert.equal(await js(`cfg.calls.filter(call=>call.name===${JSON.stringify(operation)}).length`), 1);
     assert.equal(await js('cfg.parentHandle.close().status'), 'blocked');
     assert.equal(await js('cfg.handle.close().status'), 'blocked');
     await js(`cfg.write.resolve({status:'error',message:'保存失败'});`); await tick();
-    if (operation!=='addon') await js('cfg.host.closeTop();');
+    await js('cfg.host.closeTop();');
     assert.equal(await js('cfg.handle.isTop()&&!cfg.action.disabled&&cfg.done===0'), true);
     await js(`cfg.write=cfg.defer();cfg.next.${operation}=cfg.write;cfg.action.click();cfg.handle.dispose();cfg.later=cfg.bridge.pushModal(cfg.parentHandle,()=>cfg.dialogs.createAlertDialog('新子窗')).handle;cfg.write.resolve({status:'success',message:'后台成功'});`); await tick();
     assert.equal(await js('cfg.later.isTop()&&cfg.done===0'), true);
@@ -3111,7 +2919,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const header=card.querySelector('.dialog-header'),wrapper=card.querySelector('.mapping-wrapper');
       const mainSelects=[...card.querySelectorAll('.mapping-field-editor > .mapping-select')].filter(element=>rect(element).width>0&&!element.closest('[data-template-field="Remark"]'));
       const merchant=cfg.row('MerchantId'),merchantSelect=rect(merchant.querySelector('.mapping-select')),merchantButton=rect(merchant.querySelector('.mapping-big-account-manage-btn'));
-      const headerItems=[card.querySelector('.dialog-title'),...card.querySelectorAll('.dialog-checkbox-label'),card.querySelector('[data-role=channel-select]'),card.querySelector('.icon-close')].map(rect);
+      const headerItems=[card.querySelector('.dialog-title'),...card.querySelectorAll('.dialog-checkbox-label'),card.querySelector('[data-role=channel-select]'),card.querySelector('.icon-close')].map(rect).filter(item=>item.width>0);
       const middle=item=>(item.top+item.bottom)/2;
       const gaps=${JSON.stringify(TOGGLE_FIELDS)}.map(field=>rect(cfg.toggle(field)).left-rect(cfg.row(field).querySelector('.mapping-toggle-text')).right);
       const save=rect(card.querySelector('[data-action=done]')),back=rect(card.querySelector('[data-action=back]'));

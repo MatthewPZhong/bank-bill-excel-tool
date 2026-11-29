@@ -420,7 +420,8 @@ test('多候选首日都对不上且已有种子：仍要求补录，但写明�
     [adjusted.context.seedMismatch.seedBalance, adjusted.context.seedMismatch.anchorBalance,
       adjusted.context.seedMismatch.seedGenerationMethod, adjusted.context.seedMismatch.expectedBalance,
       adjusted.context.seedMismatch.statementBalances],
-    [1010, 1000, '账单里的余额', 1100, [1050, 1300]]
+    // 提示里的生成方式用显示名（v3.2.24：「账单里的余额」显示为「明细账单里的余额」）
+    [1010, 1000, '明细账单里的余额', 1100, [1050, 1300]]
   );
 });
 
@@ -447,7 +448,7 @@ test('首日多个余额都对不上且种子日期与首日之间缺日期：�
   assert.deepEqual(detail, {
     seedDate: '2026-10-27',
     seedBalance: 2000000.11,
-    seedGenerationMethod: '账单里的余额',
+    seedGenerationMethod: '明细账单里的余额',
     anchorBalance: 2000000.11,
     billDate: '2026-11-02',
     creditAmount: 5126.1,
@@ -488,6 +489,26 @@ test('余额附加值：校验按账单原值链，生成种子先扣回附加�
   assert.equal(error.context.mismatches[0].anchorBalance, 1000);
   assert.equal(error.context.mismatches[0].expectedBalance, 1100);
   assert.equal(error.context.mismatches[0].statementBalance, 1110);
+});
+
+// v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.3）：余额校验补入的「余额账单」种子是银行原值，与人工录入同口径
+test('余额账单种子按银行原值：作上一日余额时不扣回附加值；输出仍叠加附加值', () => {
+  const adjustment = { merchantId: 'M001', currency: 'USD', effectiveDate: '2026-08-01', adjustmentValue: 10 };
+  const rows = [
+    ['2026-09-01', 'M001', 'USD', '100', '', '1100'],
+    ['2026-09-02', 'M001', 'USD', '', '50', '1050']
+  ];
+  const fromBalanceStatement = derive(rows, [seed('M001', 'USD', '2026-08-31', 1000, '余额账单')], { balanceAdjustments: [adjustment] }).result;
+  const fromManual = derive(rows, [seed('M001', 'USD', '2026-08-31', 1000, '人工录入')], { balanceAdjustments: [adjustment] }).result;
+  assert.deepEqual(balances(fromBalanceStatement).map((row) => row[3]), [1110, 1060]);
+  assert.deepEqual(balances(fromBalanceStatement), balances(fromManual));
+
+  // 若误按生成的种子扣回附加值，起点会变成 990，首日账单余额 1100 对不上
+  const error = deriveError(() => derive([['2026-09-01', 'M001', 'USD', '100', '', '1090']], [
+    seed('M001', 'USD', '2026-08-31', 1000, '余额账单')
+  ], { balanceAdjustments: [adjustment] }));
+  assert.equal(error.context.mismatches[0].anchorBalance, 1000);
+  assert.equal(error.context.mismatches[0].expectedBalance, 1100);
 });
 
 test('通过发生额计算：不读账单余额，输出与提示不变', () => {
@@ -1148,6 +1169,33 @@ test('红线-回写7：同一账单日人工补录与账单余额不一致时先
   assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3], row[4]]), [
     ['2026-08-31', 1000, '人工录入'], ['2026-09-01', 1100, '账单里的余额']
   ], '确认替换后按账单余额覆盖人工补录');
+});
+
+// v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.3）：余额校验补入的「余额账单」种子与人工补录一样，
+//   同日生成结果与它不一致时先提醒，确认前不覆盖；下一日以它为起点时不扣回余额附加值。
+test('红线-回写7b：同一账单日已有「余额账单」种子且与账单余额不一致时先提醒，确认替换后才覆盖；作上一日余额时按原值', (t) => {
+  const { root, storageRoot, acknowledgedKeys, generation } = writebackFixture(t);
+  const writeBalanceStatementSeed = (billDate, endBalance) => upsertBalanceSeedRecord(storageRoot, {
+    templateName: TEMPLATE_NAME, merchantId: 'M001', currency: 'USD', billDate, endBalance, generationMethod: '余额账单', overwrite: true
+  });
+  writeBalanceStatementSeed('2026-08-31', 1000);
+  writeBalanceStatementSeed('2026-09-01', 5000);
+  const rows = [['2026-09-01', 'M001', 'USD', '100', '', '1100']];
+
+  // 以 08-31 的余额账单种子 1000 为起点校验通过（1000 + 100 = 1100）；与 09-01 的余额账单种子 5000 不一致，先提醒。
+  const first = generateRows(generation, root, 'replace-balance-statement.xlsx', rows);
+  assert.equal(first.balance, null, '未确认替换时不出余额表');
+  assert.deepEqual(pendingReplacements(first).map((item) => [item.billDate, item.manualBalance, item.balance, item.difference]),
+    [['2026-09-01', 5000, 1100, -3900]]);
+  assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3], row[4]]),
+    [['2026-08-31', 1000, '余额账单'], ['2026-09-01', 5000, '余额账单']], '未确认时余额账单种子不被覆盖');
+
+  pendingReplacements(first).forEach((item) => acknowledgedKeys.add(item.key));
+  const replaced = generateRows(generation, root, 'replace-balance-statement.xlsx', rows);
+  assert.deepEqual(balanceSheetRows(replaced.balance.filePath), [['M001', 'USD', '2026-09-01', 1100]]);
+  assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3], row[4]]), [
+    ['2026-08-31', 1000, '余额账单'], ['2026-09-01', 1100, '账单里的余额']
+  ]);
 });
 
 test('红线-回写8：余额不一致与人工补录替换先后确认，两步都确认后才回写', (t) => {

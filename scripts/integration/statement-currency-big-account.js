@@ -126,6 +126,12 @@ function readTopLevelLiteralConstants() {
   });
   return constants;
 }
+// v3.2.24：模板类型（明细账单 / 余额账单）——模板包读写与保存校验用到的主库工具
+const TEMPLATE_TYPE_DEPS = (() => {
+  const { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType } = require('../../src/backend/database/utils');
+  return { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType };
+})();
+
 const MAIN_CONSTANTS = readTopLevelLiteralConstants();
 
 // 在同一作用域内求值 main.js 的若干顶层函数（可互相调用），其余依赖按名注入。
@@ -232,6 +238,7 @@ function createEnvironment(dir, label) {
 
   const mainDeps = {
     ...MAIN_CONSTANTS,
+    ...TEMPLATE_TYPE_DEPS,
     hasDetailExportRow: require('../../src/backend/file-service').hasDetailExportRow,
     // v3.2.18：生成配置的失效映射拦截
     templateHeaderUpdateTools: createTemplateHeaderUpdateTools(MAIN_CONSTANTS),

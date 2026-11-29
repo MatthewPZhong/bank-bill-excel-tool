@@ -175,6 +175,12 @@ function loadMainFunctions(names, deps = {}) {
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
 
+// v3.2.24：模板类型（明细账单 / 余额账单）——模板包读写与保存校验用到的主库工具
+const TEMPLATE_TYPE_DEPS = (() => {
+  const { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType } = require('../../src/backend/database/utils');
+  return { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType };
+})();
+
 const CONSTANTS = loadMainConstants([
   'BALANCE_DISABLED_OPTION', 'BALANCE_CALCULATED_OPTION', 'MERCHANT_ID_SELF_INPUT_OPTION', 'MERCHANT_ID_MULTI_ACCOUNT_MARKER',
   'MERCHANT_ID_CURRENCY_ONLY_OPTION',
@@ -187,7 +193,7 @@ const CONSTANTS = loadMainConstants([
   'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
   'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS', 'FILENAME_MAPPING_TEMPLATE_ID', 'MISSING_ENUM_MESSAGE',
   'LEGACY_ORIENTED_MAPPINGS_MESSAGE',
-  'SUPPORTED_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION',
+  'SUPPORTED_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION',
   'CROSS_SHEET_BACKFILL_PROTECTED_MAPPING_TARGETS', 'CROSS_SHEET_BACKFILL_PROTECTED_AREAS'
 ]);
 const TOGGLE = CONSTANTS.CROSS_SHEET_BACKFILL_MAPPING_FIELD;
@@ -211,6 +217,7 @@ function createMain(database) {
     'extractStatementTemplateHeaders', 'matchFileToTemplate', 'matchesTemplateHeaders'
   ], {
     ...CONSTANTS,
+    ...TEMPLATE_TYPE_DEPS,
     templateHeaderUpdateTools: createTemplateHeaderUpdateTools(CONSTANTS),
     diffTemplateHeaders,
     extractHeaders,
@@ -784,7 +791,8 @@ function verifyBundle(dir, database, main, sourcePath) {
     { mappings: [], crossSheetBackfillRule: RULE }
   ].map((item) => main.resolveTemplateBundleVersion([item])),
   [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 10, 10, 10], '⑥ 用到回填（勾选或有规则）时写 v10，未用到时版本不变');
-  assertEq(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 10, '⑥ 当前支持读取 v10');
+  // v3.2.24：含余额账单模板的模板包为 v11，可读版本随之升到 11；跨 Sheet 回填仍写 v10
+  assertEq([CONSTANTS.SUPPORTED_BUNDLE_VERSION, CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION], [11, 10], '⑥ 当前支持读取到 v11，跨 Sheet 回填写 v10');
 
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');

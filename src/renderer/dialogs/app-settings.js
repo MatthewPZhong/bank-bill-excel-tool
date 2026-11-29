@@ -2,7 +2,7 @@
   'use strict';
   function createAppSettingsDialogs({ api, modalBridge, modules: MODULES, ui }) {
     const { escapeHtml, createConfirmDialog, getDarkModeController, mountAppearanceSettings,
-      mountTemplateFiles, mountBankAccounts, mountLinkedTableRetention, applyAppUpdateActionResult, applyAppUpdateStatus, getAppUpdateStatus,
+      mountTemplateFiles, mountBankAccounts, mountBalanceManagement, mountLinkedTableRetention, applyAppUpdateActionResult, applyAppUpdateStatus, getAppUpdateStatus,
       refreshOpenAppUpdateDialog, restartAndInstallAppUpdate, openReleaseNotes } = ui;
 function archiveCenterBatchId(batch) {
   return String(batch?.internalId ?? batch?.batchId ?? batch?.id ?? '');
@@ -310,6 +310,8 @@ function createAppUpdateSettingsDialog(options = {}) {
   const linkedTablePreviewApi = options.linkedTablePreviewApi || null;
   const templateFilesEnabled = typeof mountTemplateFiles === 'function';
   const bankAccountsEnabled = typeof mountBankAccounts === 'function';
+  // v3.2.24：设置 → 余额管理（位于「账户管理」下方）
+  const balanceManagementEnabled = typeof mountBalanceManagement === 'function';
   const releaseNotesEnabled = typeof openReleaseNotes === 'function';
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
@@ -391,6 +393,10 @@ function createAppUpdateSettingsDialog(options = {}) {
         ${bankAccountsEnabled ? `<button class="app-settings-nav-item" type="button" data-tab="accounts" aria-controls="bankAccountsPane" aria-current="false">
           <span class="app-settings-nav-icon" aria-hidden="true">▣</span>
           <span>账户管理</span>
+        </button>` : ''}
+        ${balanceManagementEnabled ? `<button class="app-settings-nav-item" type="button" data-tab="balances" aria-controls="balanceManagementPane" aria-current="false">
+          <span class="app-settings-nav-icon" aria-hidden="true">▧</span>
+          <span>余额管理</span>
         </button>` : ''}
         <button class="app-settings-nav-item" type="button" data-tab="appearance" aria-controls="appearancePane" aria-current="false">
           <span class="app-settings-nav-icon" aria-hidden="true">☾</span>
@@ -540,9 +546,11 @@ function createAppUpdateSettingsDialog(options = {}) {
         </section>
         ${templateFilesEnabled ? '<section id="templateFilesPane" class="app-settings-pane template-center-pane" data-pane="templates" aria-labelledby="templateCenterHeading" hidden></section>' : ''}
         ${bankAccountsEnabled ? '<section id="bankAccountsPane" class="app-settings-pane bank-accounts-pane" data-pane="accounts" aria-labelledby="bankAccountsHeading" hidden></section>' : ''}
+        ${balanceManagementEnabled ? '<section id="balanceManagementPane" class="app-settings-pane balance-management-pane" data-pane="balances" aria-labelledby="balanceManagementHeading" hidden></section>' : ''}
 
         <footer class="dialog-actions right app-settings-footer">
           ${bankAccountsEnabled ? '<div class="app-settings-footer-group app-settings-footer-accounts" data-footer="accounts" hidden></div>' : ''}
+          ${balanceManagementEnabled ? '<div class="app-settings-footer-group app-settings-footer-balances" data-footer="balances" hidden></div>' : ''}
           <div class="app-settings-footer-group" data-footer="update">
             <button class="secondary-btn small" type="button" data-action="check-update">立即检查</button>
             <button class="primary-btn small" type="button" data-action="restart-update" hidden>立即重启升级</button>
@@ -568,10 +576,13 @@ function createAppUpdateSettingsDialog(options = {}) {
   let templateFilesView = null;
   const accountsPane = dialog.querySelector('[data-pane="accounts"]');
   let bankAccountsView = null;
+  const balancesPane = dialog.querySelector('[data-pane="balances"]');
+  let balanceManagementView = null;
   const archiveBrowser = dialog.querySelector('[data-archive-view="browser"]');
   const archiveSettingsView = dialog.querySelector('[data-archive-view="settings"]');
   const updateFooter = dialog.querySelector('[data-footer="update"]');
   const accountsFooter = dialog.querySelector('[data-footer="accounts"]');
+  const balancesFooter = dialog.querySelector('[data-footer="balances"]');
   const archiveFeedback = dialog.querySelector('[data-role="archive-feedback"]');
   const batchList = dialog.querySelector('[data-role="archive-batch-list"]');
   const batchCount = dialog.querySelector('[data-role="archive-batch-count"]');
@@ -1346,9 +1357,11 @@ function createAppUpdateSettingsDialog(options = {}) {
     const wasData = archiveState.activeTab === 'data';
     const wasTemplates = archiveState.activeTab === 'templates';
     const wasAccounts = archiveState.activeTab === 'accounts';
-    const unavailable = (requestedTab === 'templates' && !templatePane) || (requestedTab === 'accounts' && !accountsPane);
+    const wasBalances = archiveState.activeTab === 'balances';
+    const unavailable = (requestedTab === 'templates' && !templatePane) || (requestedTab === 'accounts' && !accountsPane)
+      || (requestedTab === 'balances' && !balancesPane);
     const tab = unavailable ? 'update' : requestedTab;
-    archiveState.activeTab = ['archive', 'data', 'templates', 'accounts', 'appearance'].includes(tab) ? tab : 'update';
+    archiveState.activeTab = ['archive', 'data', 'templates', 'accounts', 'balances', 'appearance'].includes(tab) ? tab : 'update';
     dialog.querySelectorAll('[data-tab]').forEach((button) => {
       const active = button.dataset.tab === archiveState.activeTab;
       button.classList.toggle('is-active', active);
@@ -1360,8 +1373,10 @@ function createAppUpdateSettingsDialog(options = {}) {
     dataPane.hidden = archiveState.activeTab !== 'data';
     if (templatePane) templatePane.hidden = archiveState.activeTab !== 'templates';
     if (accountsPane) accountsPane.hidden = archiveState.activeTab !== 'accounts';
+    if (balancesPane) balancesPane.hidden = archiveState.activeTab !== 'balances';
     updateFooter.hidden = archiveState.activeTab !== 'update';
     if (accountsFooter) accountsFooter.hidden = archiveState.activeTab !== 'accounts';
+    if (balancesFooter) balancesFooter.hidden = archiveState.activeTab !== 'balances';
     if (archiveState.activeTab === 'templates') {
       if (!wasTemplates) templateFilesView?.enter();
     } else if (wasTemplates) {
@@ -1371,6 +1386,11 @@ function createAppUpdateSettingsDialog(options = {}) {
       if (!wasAccounts) bankAccountsView?.enter();
     } else if (wasAccounts) {
       bankAccountsView?.leave();
+    }
+    if (archiveState.activeTab === 'balances') {
+      if (!wasBalances) balanceManagementView?.enter();
+    } else if (wasBalances) {
+      balanceManagementView?.leave();
     }
     if (archiveState.activeTab !== 'data' && wasData) leaveDataManagement();
     if (archiveState.activeTab !== 'archive') {
@@ -1761,6 +1781,11 @@ function createAppUpdateSettingsDialog(options = {}) {
         bankAccountsView = mountBankAccounts(accountsPane, { getParentHandle: () => settingsHandle, footer: accountsFooter });
         scope.onDispose(() => bankAccountsView?.destroy());
       }
+      if (balancesPane) {
+        // 余额管理的【余额附加值】与翻页放在设置底栏，与【返回】同一行；底栏槽只在余额管理页显示。
+        balanceManagementView = mountBalanceManagement(balancesPane, { getParentHandle: () => settingsHandle, footer: balancesFooter });
+        scope.onDispose(() => balanceManagementView?.destroy());
+      }
       if (typeof mountLinkedTableRetention === 'function') {
         linkedRetentionSection.hidden = false;
         linkedRetentionView = mountLinkedTableRetention(linkedRetentionSection, {
@@ -1799,6 +1824,8 @@ function createAppUpdateSettingsDialog(options = {}) {
       console.warn('archive entry maintenance failed:', result?.errorCode || 'unknown');
     });
   }
+      // v3.2.24：可指定打开时所在的栏（模板管理【余额管理】直接进入「余额管理」）；不可用的栏回到「版本管理」。
+      if (options.initialTab) setSettingsTab(options.initialTab);
       const focusFrame = requestAnimationFrame(() => {
         if (handle.isOpen()) refreshOpenAppUpdateDialog();
       });

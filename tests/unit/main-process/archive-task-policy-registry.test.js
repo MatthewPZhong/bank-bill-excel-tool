@@ -112,11 +112,12 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   assert.equal(new Set(expected).size, expected.length, 'policy/support 不应重复登记');
   assert.deepEqual(expected, actual);
   // v3.2.22：去掉「账号顺序固定」删除 big-account-mode/order 的 load/save（no-file 54 → 52、exclude 119 → 117）
-  assert.equal(actual.length, 231);
+  // v3.2.24「余额校验」模式：balance-check:import（exclude 117 → 118）、balance-check:run / export（support 16 → 18）
+  assert.equal(actual.length, 234);
   assert.equal(registry.channels('reserve').length, 46);
   assert.equal(registry.channels('no-file').length, 52);
-  assert.equal(registry.channels('exclude').length, 117);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 16);
+  assert.equal(registry.channels('exclude').length, 118);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 18);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));
   assert.ok(SUPPORT_ACTION_POLICIES.some((policy) => policy.channel === 'template:update-headers'));
@@ -234,15 +235,15 @@ test('46 file 与 52 no-file mutation 逐项显式分类且精确闭合', () => 
   const excludeChannels = new Set(excludeInventory);
   assert.equal(fileChannels.size, 46);
   assert.equal(noFileChannels.size, 52);
-  assert.equal(excludeInventory.length, 117);
-  assert.equal(excludeChannels.size, 117);
+  assert.equal(excludeInventory.length, 118);
+  assert.equal(excludeChannels.size, 118);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 117);
-  assert.equal(registry.list().length, 46 + 52 + 117);
+  assert.equal(registry.channels('exclude').length, 118);
+  assert.equal(registry.list().length, 46 + 52 + 118);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-lightness'));

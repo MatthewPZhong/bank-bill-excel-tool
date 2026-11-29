@@ -3,15 +3,24 @@
   function createStatementController({ api, panel, config, ui, initialInfo = {} }) {
     const owner = 'statement-generator';
     const FILENAME_MAPPING_TEMPLATE_ID = '__FILENAME_MAPPING__';
-    const STATEMENT_MODES = Object.freeze({ createStatement: 'create-statement', exportMonthlyBalance: 'export-monthly-balance' });
+    // balanceCheck（v3.2.24）：余额校验——导入余额账单，与「设置 → 余额管理」的余额比对并补入缺失的记录
+    const STATEMENT_MODES = Object.freeze({ createStatement: 'create-statement', exportMonthlyBalance: 'export-monthly-balance', balanceCheck: 'balance-check' });
+    // 余额校验模式下两个导出按钮改作【开始运行】【导出结果】
+    const EXPORT_BUTTON_LABELS = Object.freeze({
+      default: Object.freeze({ detail: '导出明细', balance: '导出余额' }),
+      balanceCheck: Object.freeze({ detail: '开始运行', balance: '导出结果' })
+    });
     const elements = Object.fromEntries(['statusBox','templateSelect','importTemplateBtn','manageTemplateBtn','accountMappingBtn','importFileBtn','exportDetailBtn','exportBalanceBtn'].map(id => [id,panel.querySelector('#'+id)]));
     const state = { selectedTemplateId: FILENAME_MAPPING_TEMPLATE_ID, mode: STATEMENT_MODES.createStatement,
       monthlyBalanceReady:false,monthlyBalancePreview:null,canExportDetail:false,canExportBalance:false,
+      // 余额校验：已导入余额账单（可运行）、已运行（可导出结果）；与制作网银账单的 canExport* 分开保存，切回时各自恢复
+      balanceCheckImported:false,balanceCheckReady:false,
       hasEnum:!!initialInfo.hasEnum,enumFileName:initialInfo.enumFileName||'',hasErrorReport:!!initialInfo.hasErrorReport,
       manualBalancePromptReady:false,manualBalancePrompt:null,detailAlertText:'' };
     // pendingInteractions：按操作类型（import / balance / …）分别保存待继续的选择 / 确认，导出选择不会覆盖待确认的导入
     let active=false, disposed=false, generation=0, actionSequence=0, busy=false, pending=null, deferSequence=0;
     const pendingInteractions=new Map();
+    let createModeFeedback=null;
     let feedback={message:initialInfo.ownAccountsMigrationError || (state.hasEnum ? '欢迎使用小助手' : '内置网银账单枚举表缺失，请检查安装包'),tone:initialInfo.ownAccountsMigrationError || !state.hasEnum ? 'error' : 'info',options:{}};
     const removers=[];
     const live=(version=generation)=>active&&!disposed&&version===generation;
@@ -156,8 +165,8 @@ function setExportAvailability({ detailEnabled = state.canExportDetail, balanceE
   state.canExportDetail = detailEnabled;
   state.canExportBalance = balanceEnabled;
   if (!active || disposed) return;
-  // v1.5.3 R1 (T1.6)：月度余额模式下由 applyStatementModeSideEffects 统一控制按钮；此处不覆盖
-  if (state.mode === STATEMENT_MODES.exportMonthlyBalance) {
+  // v1.5.3 R1 (T1.6)：月度余额、余额校验模式下由 applyStatementModeSideEffects 统一控制按钮；此处不覆盖
+  if (state.mode !== STATEMENT_MODES.createStatement) {
     return;
   }
   elements.exportDetailBtn.disabled = !detailEnabled;
@@ -181,9 +190,13 @@ function updateTemplateSelect() {
 function applyStatementModeSideEffects() {
   if (!active || disposed) return;
   const isMonthly = state.mode === STATEMENT_MODES.exportMonthlyBalance;
+  const isBalanceCheck = state.mode === STATEMENT_MODES.balanceCheck;
+  const labels = isBalanceCheck ? EXPORT_BUTTON_LABELS.balanceCheck : EXPORT_BUTTON_LABELS.default;
+  if (elements.exportDetailBtn) elements.exportDetailBtn.textContent = labels.detail;
+  if (elements.exportBalanceBtn) elements.exportBalanceBtn.textContent = labels.balance;
 
-  // 两模式都可用的按钮：importTemplateBtn / manageTemplateBtn（无需改动 disabled）
-  // 月度余额模式禁用：导入文件 / 导出明细 / 账户映射
+  // 各模式都可用的按钮：importTemplateBtn / manageTemplateBtn（无需改动 disabled）
+  // 月度余额模式禁用：导入文件 / 导出明细 / 账户映射；余额校验模式下导入文件、账户映射照常可用（余额账单同样经账户映射取账号）
   if (elements.importFileBtn) {
     elements.importFileBtn.disabled = isMonthly || busy;
   }
@@ -201,6 +214,14 @@ function applyStatementModeSideEffects() {
       elements.exportBalanceBtn.disabled = busy;
     }
     // 注：不清 state.canExportDetail / canExportBalance（PRD §1.7 P1-1：切回 statement 模式要恢复原状态）
+  } else if (isBalanceCheck) {
+    // 余额校验模式：导入余额账单后可【开始运行】，运行成功后可【导出结果】
+    if (elements.exportDetailBtn) {
+      elements.exportDetailBtn.disabled = busy || !state.balanceCheckImported;
+    }
+    if (elements.exportBalanceBtn) {
+      elements.exportBalanceBtn.disabled = busy || !state.balanceCheckReady;
+    }
   } else {
     // 制作网银账单模式：按 state.canExport* 恢复
     if (elements.exportDetailBtn) {
@@ -359,8 +380,29 @@ async function handleOpenAccountMappings() {
     setStatus(`渠道「${conflictChannels.map((item) => item.channelName).join('、')}」的账户映射有待处理的冲突，请在账户映射中选择该渠道后点击【处理冲突】`, 'info');
   }
 }
+    // 余额校验三步（导入余额账单 / 开始运行 / 导出结果）的结果：更新可运行、可导出状态并写状态框
+    function presentBalanceCheck(kind,result) {
+      const succeeded=result.status==='success';
+      // 其他操作进行中被拒绝（未执行）：只提示，不改可运行、可导出状态
+      if(result.status==='busy'){setStatus(result.message||'其他操作进行中，请稍后重试','error',{errorReportReady:false});return;}
+      if(kind==='check-import'&&succeeded){state.balanceCheckImported=true;state.balanceCheckReady=false;}
+      if(kind==='check-run'){
+        state.balanceCheckReady=succeeded;
+        if(result.errorCode==='BALANCE_CHECK_NO_IMPORT')state.balanceCheckImported=false;
+      }
+      if(kind==='check-export'&&result.errorCode==='BALANCE_CHECK_NO_RESULT')state.balanceCheckReady=false;
+      // 有不一致或无法校验的记录时不用“成功”色，提醒查看结果
+      const summary=kind==='check-run'&&succeeded?result.summary:null;
+      const needsAttention=Boolean(summary&&(summary.mismatched>0||summary.invalid>0));
+      setStatus(result.message||(succeeded?'操作成功':'操作失败'),succeeded?(needsAttention?'info':'success'):'error',{
+        errorReportReady:Boolean(result.errorReportReady),logMessage:result.logMessage
+      });
+      applyStatementModeSideEffects();
+      if(hasAlertableErrorDetails(result))ui.alertNative([result.message,...result.detailLines].join('\n'));
+    }
     function present(kind,result) {
       if (!result || result.status==='cancelled' || result.status==='empty') return;
+      if(kind.startsWith('check-')) { presentBalanceCheck(kind,result); return; }
       if(kind==='import') {
         if(result.status==='select-big-account') { openInteraction(kind,result,()=>createBigAccountSelectionDialog(result)); return; }
         // v3.2.19：重复账单过滤发现重复，确认后才生成（取消返回主页面）
@@ -491,13 +533,19 @@ async function handleOpenAccountMappings() {
     }
     function importFile() {
       if(!state.hasEnum){setStatus(getEnumStatusMessage(),'error');return;}
+      if(state.mode===STATEMENT_MODES.balanceCheck)return perform('check-import',()=>api.balanceCheck.importFile());
       if(!state.selectedTemplateId){setStatus('请先选择模板','error');return;}
       const id=isFilenameMappingMode(state.selectedTemplateId)?state.selectedTemplateId:Number(state.selectedTemplateId);
       return perform('import',()=>api.files.importFile(id));
     }
     // v3.2.18：导出明细只导出当前批次，直接弹出另存为框，不再弹范围选择。
-    const exportDetail=()=>perform('detail',()=>api.files.exportDetail('current'));
+    // 余额校验模式下本按钮是【开始运行】
+    const exportDetail=()=>state.mode===STATEMENT_MODES.balanceCheck
+      ?perform('check-run',()=>api.balanceCheck.run())
+      :perform('detail',()=>api.files.exportDetail('current'));
     function exportBalance() {
+      // 余额校验模式下本按钮是【导出结果】
+      if(state.mode===STATEMENT_MODES.balanceCheck)return perform('check-export',()=>api.balanceCheck.exportResult());
       if(state.mode!==STATEMENT_MODES.exportMonthlyBalance)return perform('balance',()=>api.files.exportBalance());
       if(!state.monthlyBalanceReady) {
         const version=generation;
@@ -519,12 +567,21 @@ async function handleOpenAccountMappings() {
     function exportError() {if(state.hasErrorReport)return perform('error',()=>api.errors.exportLast());}
     function changeMode(value) {
       if (busy) { updateTemplateSelect(); return; }
-      const nextMode=value===STATEMENT_MODES.exportMonthlyBalance?STATEMENT_MODES.exportMonthlyBalance:STATEMENT_MODES.createStatement;
+      const nextMode=Object.values(STATEMENT_MODES).includes(value)?value:STATEMENT_MODES.createStatement;
       if(state.mode===nextMode)return;
+      // 进入余额校验前记下制作网银账单的状态框反馈（含待补录余额入口），从余额校验切回时恢复，不留余额校验的提示
+      const previousMode=state.mode;
+      if(previousMode===STATEMENT_MODES.createStatement)createModeFeedback=nextMode===STATEMENT_MODES.balanceCheck?feedback:null;
       state.mode=nextMode;state.monthlyBalanceReady=false;state.monthlyBalancePreview=null;
       if(nextMode===STATEMENT_MODES.createStatement)state.selectedTemplateId=FILENAME_MAPPING_TEMPLATE_ID;
       updateTemplateSelect();
       if(nextMode===STATEMENT_MODES.exportMonthlyBalance)setStatus('点击"导出余额"选择模板和年月','info',{errorReportReady:false});
+      if(nextMode===STATEMENT_MODES.createStatement&&previousMode===STATEMENT_MODES.balanceCheck&&createModeFeedback){
+        const restored=createModeFeedback;createModeFeedback=null;
+        setStatus(restored.message,restored.tone,restored.options);
+      }
+      if(nextMode===STATEMENT_MODES.balanceCheck)setStatus(state.balanceCheckReady?'余额校验已完成，可点击"导出结果"；重新校验请点击"导入文件"'
+        :(state.balanceCheckImported?'余额账单已导入，请点击"开始运行"':'请点击"导入文件"选择余额账单'),'info',{errorReportReady:false});
     }
     function bind(id,event,action){const node=elements[id];if(!node)return;const listener=e=>{if(live())Promise.resolve(action(e)).catch(reportError);};node.addEventListener(event,listener);removers.push(()=>node.removeEventListener(event,listener));}
     bind('importTemplateBtn','click',handleImportTemplate);

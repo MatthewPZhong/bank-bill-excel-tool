@@ -1,0 +1,351 @@
+// 网银账单：「余额校验」模式 e2e 集成验证（v3.2.24，spec：changes/v3.2.24/feat/balance-check/spec.md）
+//   覆盖：真实主库（渠道、明细账单子模板、余额账单子模板、渠道账户映射、模板类型持久化与模板包条目）
+//         → 真实余额账单 xlsx 经与明细账单相同的行映射读取（账号经渠道账户映射换成 MerchantId）
+//         → 与真实余额文件（balance-seeds）逐条比对：一致 / 不一致 / 缺失补入 / 无法校验；生成的记录先扣回余额附加值
+//         → 只补缺失、不覆盖，重复运行不重复写入 → 结果 Excel 写出与回读
+//         → 再用明细账单生成：补入的「余额账单」记录作上一日余额与断档锚点，按银行原值、不扣回余额附加值。
+//   界面三步由 renderer-lifecycle（statement-controller、balance-management）覆盖；本脚本验证文件、金额与余额记录。
+//
+// 用法：node scripts/integration/statement-balance-check.js
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const XLSX = require('xlsx');
+
+const { AppDatabase } = require('../../src/backend/database');
+const {
+  buildDetailExportRows,
+  buildMappedRows,
+  extractHeaders,
+  FileValidationError,
+  normalizeCell,
+  writeBalanceWorkbook,
+  writeWorkbookRows
+} = require('../../src/backend/file-service');
+const {
+  findPreviousBalanceSeed,
+  readBalanceSeedRecords,
+  splitTemplateName,
+  upsertBalanceSeedRecord
+} = require('../../src/backend/balance-seed-store');
+const { readBalanceAdjustments, writeBalanceAdjustments } = require('../../src/backend/balance-adjustment-store');
+const { createStatementGenerationHelpers } = require('../../src/main-process/statement-generation');
+const {
+  buildDateRangeLabel,
+  buildFieldIndexMap,
+  deriveBalanceRecords,
+  parseRequiredBillDates,
+  scanBalanceSeedStatus
+} = require('../../src/main-process/statement-generation-business');
+const {
+  cloneRowsWithMetadata,
+  getStatementSessionEntries,
+  mergeMappedDetailRows,
+  normalizeInputFilePaths,
+  resolveSinglePreparedFieldValue
+} = require('../../src/main-process/statement-session');
+const { resolveStatementOutputName } = require('../../src/main-process/statement-channel-identity');
+const {
+  BALANCE_CHECK_RESULT_HEADERS,
+  BALANCE_CHECK_SHEET_NAME,
+  buildBalanceCheckSheetRows,
+  consolidateBalanceStatementRows,
+  extractBalanceStatementRows,
+  runBalanceCheck,
+  summarizeBalanceCheckResults
+} = require('../../src/main-process/balance-check');
+
+const ROOT = path.join(__dirname, '..', '..');
+const CHANNEL_NAME = '中行-上海';
+const TARGET_FIELDS = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
+const BALANCE_HEADERS = ['日期', '账户', '币别', '日终余额'];
+const DETAIL_HEADERS = ['交易日期', '账号', '币种', '收入', '支出', '余额'];
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function assertEq(actual, expected, label) {
+  if (JSON.stringify(actual) === JSON.stringify(expected)) { passed++; return; }
+  failed++; failures.push({ label, actual, expected });
+}
+function assertTrue(cond, label) {
+  if (cond) { passed++; return; }
+  failed++; failures.push({ label, actual: cond, expected: true });
+}
+
+function writeXlsx(filePath, rows) {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), 'Sheet1');
+  XLSX.writeFile(workbook, filePath);
+}
+
+function seedRows(storageRoot) {
+  return readBalanceSeedRecords(storageRoot, '中行')
+    .map((record) => [record.merchantId, record.currency, record.billDate, record.endBalance, record.generationMethod, record.templateName])
+    .sort((left, right) => `${left[0]}|${left[1]}|${left[2]}`.localeCompare(`${right[0]}|${right[1]}|${right[2]}`));
+}
+
+function createGeneration(storageRoot, outputDir) {
+  let sequence = 0;
+  return createStatementGenerationHelpers({
+    appendLog: (_root, error) => { throw error; },
+    buildDateRangeLabel,
+    buildDetailExportRows,
+    buildFieldIndexMap,
+    buildStatementOutputFilePath: ({ kind }) => {
+      sequence += 1;
+      const outputFileName = `${kind}-${sequence}.xlsx`;
+      return { outputFilePath: path.join(outputDir, outputFileName), outputFileName };
+    },
+    cloneRowsWithMetadata,
+    deriveBalanceRecords,
+    ensureStorageRoot: () => storageRoot,
+    extractHeaders,
+    FileValidationError,
+    findPreviousBalanceSeed,
+    getAcknowledgedBalanceGapKeys: () => new Set(),
+    getBalanceTemplatePath: () => path.join(ROOT, 'assets', '余额账单模版.xlsx'),
+    getStatementSessionEntries,
+    mergeMappedDetailRows,
+    normalizeCell,
+    normalizeInputFilePaths,
+    parseRequiredBillDates,
+    readBalanceAdjustments,
+    resolveSinglePreparedFieldValue,
+    scanBalanceSeedStatus: (input) => scanBalanceSeedStatus(input, storageRoot),
+    splitTemplateName,
+    storeGeneratedBalanceSeeds: ({ templateName, seedRecords }) => {
+      seedRecords.forEach((record) => upsertBalanceSeedRecord(storageRoot, { templateName, ...record, overwrite: true }));
+    },
+    writeBalanceWorkbook,
+    writeWorkbookRows
+  });
+}
+
+function readBalanceSheet(filePath) {
+  const workbook = XLSX.readFile(filePath, { raw: true });
+  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, raw: true });
+  const header = rows[0];
+  const index = (name) => header.indexOf(name);
+  return rows.slice(1).map((row) => {
+    const { y, m, d } = XLSX.SSF.parse_date_code(row[index('账单日期')]);
+    return [row[index('银行账号')], row[index('币种')], `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`, row[index('期末余额')]];
+  });
+}
+
+// 与主进程 buildBalanceCheckSession 同口径：模板映射 → 行映射（渠道账户映射）→ 余额账单行。
+function importBalanceStatement(database, templateId, filePath) {
+  const payload = database.getTemplateMappings(templateId);
+  const template = payload.template;
+  const mappingByField = Object.fromEntries(payload.mappings.filter((item) => item.mappedField).map((item) => [item.templateField, item.mappedField]));
+  const accountMappingByBankId = database.listEffectiveAccountMappings(template).reduce((accumulator, mapping) => {
+    accumulator[mapping.bankAccountId] = {
+      clearingAccountId: mapping.clearingAccountId, noCurrency: Boolean(mapping.noCurrency), currency: mapping.currency || ''
+    };
+    return accumulator;
+  }, {});
+  const mappedRows = buildMappedRows({
+    inputFilePath: filePath,
+    orderedTargetFields: TARGET_FIELDS,
+    mappingByField,
+    accountMappingByBankId,
+    expectedSourceHeaders: template.headers
+  });
+  return extractBalanceStatementRows({ mappedRows, ownerName: resolveStatementOutputName(template), fileName: path.basename(filePath) });
+}
+
+async function run() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-balance-check-'));
+  const storageRoot = path.join(dir, 'storage');
+  const outputDir = path.join(dir, 'exports');
+  fs.mkdirSync(storageRoot, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  let database = null;
+  try {
+    // ===== Step 1：主库——渠道、明细账单子模板、余额账单子模板、渠道账户映射 =====
+    database = new AppDatabase(path.join(dir, 'tool-data.sqlite'));
+    database.init();
+    const define = (name, headers) => database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers });
+    const map = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: [mappedField] });
+    const detailTemplate = define(CHANNEL_NAME, DETAIL_HEADERS);
+    const channelId = database.saveMappings(detailTemplate.id, [
+      map('BillDate', '交易日期'), map('MerchantId', '账号'), map('Currency', '币种'),
+      map('Credit Amount', '收入'), map('Debit Amount', '支出'), map('Balance', '余额')
+    ], [], [], undefined, null, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
+    const balanceTemplate = define(`${CHANNEL_NAME}-余额账单`, BALANCE_HEADERS);
+    database.saveMappings(balanceTemplate.id, [
+      map('Balance', '日终余额'), map('BillDate', '日期'), map('MerchantId', '账户'), map('Currency', '币别')
+    ], [], [], undefined, null, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
+    database.saveAccountMappings({ channelId }, [{ bankAccountId: '001-AAA', clearingAccountId: 'M001', noCurrency: false, currency: '' }]);
+
+    assertEq(database.listTemplates().map((item) => [item.name, item.templateType, item.channelName]).sort(([left], [right]) => left.localeCompare(right)), [
+      [CHANNEL_NAME, 'detail', CHANNEL_NAME], [`${CHANNEL_NAME}-余额账单`, 'balance', CHANNEL_NAME]
+    ], 'Step1.模板类型随渠道子模板保存');
+    assertEq(database.listTemplateBundleEntries().map((entry) => [entry.name, entry.templateType || null]).sort(([left], [right]) => left.localeCompare(right)), [
+      [CHANNEL_NAME, null], [`${CHANNEL_NAME}-余额账单`, 'balance']
+    ], 'Step1.模板包条目只有余额账单模板带类型');
+    // 重新打开主库：类型保留
+    const dbPath = database.dbPath;
+    database.close();
+    database = new AppDatabase(dbPath);
+    database.init();
+    assertEq(database.getTemplate(balanceTemplate.id).templateType, 'balance', 'Step1.重启后模板类型保留');
+    assertEq(resolveStatementOutputName(database.getTemplate(balanceTemplate.id)), CHANNEL_NAME, 'Step1.余额账单模板的输出身份为渠道名');
+
+    // ===== Step 2：余额管理已有记录与余额附加值 =====
+    const seed = (merchantId, currency, billDate, endBalance, generationMethod) => upsertBalanceSeedRecord(storageRoot, {
+      templateName: CHANNEL_NAME, merchantId, currency, billDate, endBalance, generationMethod, overwrite: true
+    });
+    seed('M001', 'USD', '2026-11-24', 120500.25, '账单里的余额');   // 含附加值 500，银行原值 120000.25
+    seed('M001', 'USD', '2026-11-25', 119000, '人工录入');
+    seed('M002', 'SGD', '2026-11-26', 8800, '通过发生额计算');       // 该账号没有附加值
+    writeBalanceAdjustments(storageRoot, '中行', [
+      { merchantId: 'M001', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 500, remark: '集成验证', templateName: CHANNEL_NAME }
+    ]);
+    const seedsBefore = seedRows(storageRoot);
+
+    // ===== Step 3：真实余额账单 xlsx → 行映射（账户映射）→ 合并 =====
+    const balanceFile = path.join(dir, '中行余额账单.xlsx');
+    writeXlsx(balanceFile, [
+      BALANCE_HEADERS,
+      ['2026-11-24', '001-AAA', 'USD', 120000.25],    // 经账户映射 → M001；与生成记录扣回附加值后一致
+      ['2026-11-25', 'M001', 'USD', '119,000.50'],    // 与人工录入 119000 不一致，差 0.5
+      ['2026-11-26', 'M001', 'USD', 121300.5],        // 余额管理缺失 → 补入
+      ['2026-11-26', 'M002', 'SGD', 8800],            // 一致（无附加值）
+      ['2026-11-26', 'M002', 'SGD', 8800],            // 同日相同余额 → 合并
+      ['2026-11-27', 'M002', 'SGD', 100],             // 同日不同余额 → 都无法校验
+      ['2026-11-27', 'M002', 'SGD', 200],
+      ['2026-11-27', '', 'USD', 5],                   // 缺账号
+      ['2026-11-28', 'M003', 'USD', 0]                // 余额为 0 也是有效余额 → 补入
+    ]);
+    const statementRows = importBalanceStatement(database, balanceTemplate.id, balanceFile);
+    assertEq(statementRows.map((row) => [row.rowNumber, row.merchantId, row.currency, row.billDate, row.balance, row.invalidReason]), [
+      [2, 'M001', 'USD', '2026-11-24', 120000.25, ''],
+      [3, 'M001', 'USD', '2026-11-25', 119000.5, ''],
+      [4, 'M001', 'USD', '2026-11-26', 121300.5, ''],
+      [5, 'M002', 'SGD', '2026-11-26', 8800, ''],
+      [6, 'M002', 'SGD', '2026-11-26', 8800, ''],
+      [7, 'M002', 'SGD', '2026-11-27', 100, ''],
+      [8, 'M002', 'SGD', '2026-11-27', 200, ''],
+      [9, '', 'USD', '2026-11-27', 5, '缺账号'],
+      [10, 'M003', 'USD', '2026-11-28', 0, '']
+    ], 'Step3.余额账单按模板映射读取，账号经渠道账户映射换成 MerchantId，行号为源文件行号');
+    assertTrue(statementRows.every((row) => row.ownerName === CHANNEL_NAME), 'Step3.归属为渠道名');
+
+    // ===== Step 4：比对并补缺失 =====
+    const first = runBalanceCheck({ items: consolidateBalanceStatementRows(statementRows), storageRoot });
+    assertEq(first.results.map((result) => [result.merchantId, result.billDate, result.status, result.seedBalance, result.seedGenerationMethod, result.adjustment, result.difference, result.rowNumber]), [
+      ['M001', '2026-11-24', '一致', 120500.25, '明细账单里的余额', 500, 0, '2'],
+      ['M001', '2026-11-25', '不一致', 119000, '人工录入', null, 0.5, '3'],
+      ['M001', '2026-11-26', '余额管理缺失，已补入', null, '', null, null, '4'],
+      ['M002', '2026-11-26', '一致', 8800, '通过发生额计算', 0, 0, '5、6'],
+      ['M002', '2026-11-27', '无法校验', null, '', null, null, '7'],
+      ['M002', '2026-11-27', '无法校验', null, '', null, null, '8'],
+      ['', '2026-11-27', '无法校验', null, '', null, null, '9'],
+      ['M003', '2026-11-28', '余额管理缺失，已补入', null, '', null, null, '10']
+    ], 'Step4.逐条比对结果');
+    assertEq(summarizeBalanceCheckResults(first.results), { total: 8, matched: 2, mismatched: 1, added: 2, invalid: 3 }, 'Step4.汇总');
+    assertEq(first.written.map((record) => [record.merchantId, record.currency, record.billDate, record.endBalance, record.generationMethod]), [
+      ['M001', 'USD', '2026-11-26', 121300.5, '余额账单'], ['M003', 'USD', '2026-11-28', 0, '余额账单']
+    ], 'Step4.只补入缺失的两条');
+    assertEq(seedRows(storageRoot), [
+      ...seedsBefore,
+      ['M001', 'USD', '2026-11-26', 121300.5, '余额账单', CHANNEL_NAME],
+      ['M003', 'USD', '2026-11-28', 0, '余额账单', CHANNEL_NAME]
+    ].sort((left, right) => `${left[0]}|${left[1]}|${left[2]}`.localeCompare(`${right[0]}|${right[1]}|${right[2]}`)),
+    'Step4.已有记录原样保留（不一致的也不改），补入的记录生成方式为余额账单、归属渠道名');
+    const rawSeedFile = JSON.parse(fs.readFileSync(path.join(storageRoot, 'balance-seeds', '中行.json'), 'utf8'));
+    assertEq(rawSeedFile.filter((record) => record['生成方式'] === '余额账单').length, 2, 'Step4.余额文件里的生成方式为持久化值「余额账单」');
+
+    // 重复运行：不重复写入、不覆盖，已补入的按一致处理
+    const seedsAfterFirst = seedRows(storageRoot);
+    const second = runBalanceCheck({ items: consolidateBalanceStatementRows(statementRows), storageRoot });
+    assertEq(summarizeBalanceCheckResults(second.results), { total: 8, matched: 4, mismatched: 1, added: 0, invalid: 3 }, 'Step4.重复运行幂等');
+    assertEq([second.written.length, seedRows(storageRoot)], [0, seedsAfterFirst], 'Step4.重复运行不写入');
+
+    // ===== Step 5：结果 Excel 写出与回读 =====
+    const resultPath = path.join(outputDir, '余额校验结果.xlsx');
+    writeWorkbookRows({ rows: buildBalanceCheckSheetRows(first.results), outputFilePath: resultPath, sheetName: BALANCE_CHECK_SHEET_NAME });
+    const resultWorkbook = XLSX.readFile(resultPath, { raw: true });
+    assertEq(resultWorkbook.SheetNames, [BALANCE_CHECK_SHEET_NAME], 'Step5.单个工作表');
+    const resultRows = XLSX.utils.sheet_to_json(resultWorkbook.Sheets[BALANCE_CHECK_SHEET_NAME], { header: 1, raw: true, defval: '' });
+    assertEq(resultRows[0], BALANCE_CHECK_RESULT_HEADERS, 'Step5.表头');
+    assertEq(resultRows[1], [CHANNEL_NAME, 'M001', 'USD', '2026-11-24', 120000.25, 120500.25, '明细账单里的余额', 500, 0, '一致',
+      '余额管理余额已含余额附加值 500，按扣回后的 120000.25 比对', '中行余额账单.xlsx', '2'], 'Step5.一致行（含附加值说明）');
+    assertEq(resultRows[2].slice(4, 10), [119000.5, 119000, '人工录入', '', 0.5, '不一致'], 'Step5.不一致行的金额为数值');
+    assertEq([resultRows[3][9], resultRows[5][9], resultRows[5][10], resultRows[7][10]], [
+      '余额管理缺失，已补入', '无法校验', '余额账单内不一致：同一账号、币种、日期有多个不同余额（第 7、8 行）', '缺账号'
+    ], 'Step5.补入与无法校验的说明');
+    assertEq(resultRows.length, 9, 'Step5.结果行数 = 表头 + 8 条');
+
+    // ===== Step 6：补入的「余额账单」记录作上一日余额与断档锚点，按银行原值、不扣回附加值 =====
+    //   M001：种子 11-24（生成）、11-25（人工）、11-26（余额账单 121300.5）。明细从 11-27 起：
+    //   起点取 11-26 的余额账单记录原值 121300.5（不扣回 500），11-27 账单余额 121400.5 = 121300.5 + 100 校验通过；
+    //   输出叠加附加值 500 → 121900.5。
+    const detailFile = path.join(dir, '中行明细.xlsx');
+    writeXlsx(detailFile, [
+      DETAIL_HEADERS,
+      ['2026-11-27', 'M001', 'USD', 100, '', 121400.5],
+      ['2026-11-28', 'M001', 'USD', '', 50, 121350.5]
+    ]);
+    const detailPayload = database.getTemplateMappings(detailTemplate.id);
+    const detailMappingByField = Object.fromEntries(detailPayload.mappings.filter((item) => item.mappedField).map((item) => [item.templateField, item.mappedField]));
+    const detailRows = buildMappedRows({
+      inputFilePath: detailFile,
+      orderedTargetFields: TARGET_FIELDS,
+      mappingByField: detailMappingByField,
+      expectedSourceHeaders: detailPayload.template.headers
+    });
+    const config = {
+      template: detailPayload.template,
+      outputName: resolveStatementOutputName(detailPayload.template),
+      mappingByTargetField: detailMappingByField,
+      balanceRequested: true,
+      balanceMode: 'statement'
+    };
+    const generation = createGeneration(storageRoot, outputDir);
+    const generated = generation.generateStatementFiles({
+      config,
+      preparedBatch: generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [{ filePath: detailFile, detailRows }] })
+    });
+    assertTrue(Boolean(generated.balance && generated.balance.filePath), `Step6.以余额账单记录为起点生成余额账单（warnings=${JSON.stringify((generated.warnings || []).map((item) => item.type))}）`);
+    if (generated.balance && generated.balance.filePath) {
+      assertEq(readBalanceSheet(generated.balance.filePath), [
+        ['M001', 'USD', '2026-11-27', 121900.5], ['M001', 'USD', '2026-11-28', 121850.5]
+      ], 'Step6.输出余额 = 余额账单原值起点 + 发生额 + 余额附加值（附加值只叠加一次）');
+    }
+    assertEq(seedRows(storageRoot).filter((row) => row[0] === 'M001' && row[2] >= '2026-11-26').map((row) => [row[2], row[3], row[4]]), [
+      ['2026-11-26', 121300.5, '余额账单'], ['2026-11-27', 121900.5, '账单里的余额'], ['2026-11-28', 121850.5, '账单里的余额']
+    ], 'Step6.生成后回写的种子含附加值，余额账单记录保持原值');
+
+    // 生成之后再做一次余额校验：11-27 的银行原值 121400.5 与生成记录（扣回附加值后）一致
+    const recheckFile = path.join(dir, '中行余额账单-复核.xlsx');
+    writeXlsx(recheckFile, [BALANCE_HEADERS, ['2026-11-27', 'M001', 'USD', 121400.5], ['2026-11-28', '001-AAA', 'USD', 121350.5]]);
+    const recheck = runBalanceCheck({
+      items: consolidateBalanceStatementRows(importBalanceStatement(database, balanceTemplate.id, recheckFile)), storageRoot
+    });
+    assertEq(recheck.results.map((result) => [result.billDate, result.status, result.seedBalance, result.adjustment]), [
+      ['2026-11-27', '一致', 121900.5, 500], ['2026-11-28', '一致', 121850.5, 500]
+    ], 'Step6.生成的余额与银行余额账单按原值口径一致');
+  } finally {
+    try { if (database) database.close(); } catch (_error) { /* ignore */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const total = passed + failed;
+  console.log(`\n==== ${passed}/${total} PASS ====`);
+  if (failed > 0) {
+    console.error('FAILURES:');
+    failures.forEach((f) => {
+      console.error(`  - ${f.label}: actual=${JSON.stringify(f.actual)} expected=${JSON.stringify(f.expected)}`);
+    });
+    process.exit(1);
+  }
+}
+
+run().catch((e) => {
+  console.error('FATAL', e);
+  process.exit(1);
+});

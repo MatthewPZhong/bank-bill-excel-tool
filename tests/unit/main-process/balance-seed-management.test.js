@@ -172,6 +172,7 @@ test('修改只改余额：生成方式转为人工录入、写入者改为渠�
     billDate: '2026-09-30',
     endBalance: 1234.56,
     generationMethod: '人工录入',
+    generationMethodLabel: '人工录入',
     templateName: '招商银行-上海',
     updatedAt: now.toISOString(),
     fileIdentity: '招商银行.json'
@@ -337,13 +338,13 @@ test('活动日志记录所属、种子文件、键、原值与新值、原生�
       '币种：（空）',
       '日期：2026-09-30',
       '余额：20.5 → 30',
-      '生成方式：账单里的余额 → 人工录入',
+      '生成方式：明细账单里的余额 → 人工录入',
       '原写入者：（空）'
     ]
   });
   assert.deepEqual(buildBalanceSeedActivityLog('delete', base).details.slice(-3), [
     '余额：20.5',
-    '生成方式：账单里的余额',
+    '生成方式：明细账单里的余额',
     '原写入者：（空）'
   ]);
   assert.equal(buildBalanceSeedActivityLog('delete', base).message, '删除余额种子成功');

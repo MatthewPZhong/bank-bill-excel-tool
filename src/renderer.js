@@ -426,8 +426,7 @@ const configurationServices = window.ConfigurationServices.createConfigurationSe
 const configurationApi = Object.freeze({
   templates: window.desktopApi.templates, accountMappings: window.desktopApi.accountMappings,
   statementChannels: window.desktopApi.statementChannels,
-  bigAccount: window.desktopApi.bigAccount, balanceAdjustment: window.desktopApi.balanceAdjustment,
-  balanceSeeds: window.desktopApi.balanceSeeds,
+  bigAccount: window.desktopApi.bigAccount,
   monthlyBalance: window.desktopApi.monthlyBalance, files: window.desktopApi.files,
   app: { getInfo: window.desktopApi.app.getInfo }
 });
@@ -465,7 +464,7 @@ function initializeDomainControllers(info) {
   });
   statementController = window.StatementController.createStatementController({
     panel: elements.statementModulePanel, initialInfo: info,
-    api: { files: window.desktopApi.files, monthlyBalance: window.desktopApi.monthlyBalance,
+    api: { files: window.desktopApi.files, monthlyBalance: window.desktopApi.monthlyBalance, balanceCheck: window.desktopApi.balanceCheck,
       templates: { prepareImport: window.desktopApi.templates.prepareImport, discardImport: window.desktopApi.templates.discardImport,
         importTemplate: window.desktopApi.templates.importTemplate }, accountMappings: window.desktopApi.accountMappings,
       errors: { exportLast: window.desktopApi.errors.exportLast } },
@@ -534,7 +533,6 @@ const {
   createAmountSplitRulesDialog,
   createBillSplitRowsDialog,
   createBillSplitMappingsDialog,
-  createBalanceAddonManagerDialog,
   // v2.0.0-beta.3：银行对账单处理模块场景管理
   applyScenarioPreviewDraft,
   createScenariosManagerDialog,
@@ -589,6 +587,8 @@ const {
   applyStatementResult,
   applyManualBalancePromptStatus,
   createFeedbackScope: () => statementController.createFeedbackScope(),
+  // v3.2.24：模板管理【余额管理】是快捷入口，在模板管理之上打开「设置 → 余额管理」
+  openBalanceManagement: (parent) => modalBridge.pushModal(parent, () => createAppUpdateSettingsDialog({ initialTab: 'balances' })),
   scenarioCommands,
   scenarioSubscriptions,
   // v2.1.14 C：占位 helper 透传给 dialogs 闭包（链接表管理弹窗「导入」按钮调用）
@@ -608,6 +608,18 @@ const bankAccountsDialogs = window.__bankAccountsDialogs.createBankAccountsDialo
   api: { bankAccounts: window.desktopApi?.bankAccounts },
   modalBridge,
   ui: { escapeHtml, createConfirmDialog }
+});
+
+// v3.2.24：设置 → 余额管理（余额记录与余额附加值；不依赖网银账单面板）。
+const balanceManagementDialogs = window.__balanceManagementDialogs.createBalanceManagementDialogs({
+  api: {
+    templates: { list: window.desktopApi.templates.list, getMappings: window.desktopApi.templates.getMappings },
+    statementChannels: { list: window.desktopApi.statementChannels.list },
+    balanceSeeds: window.desktopApi.balanceSeeds,
+    balanceAdjustment: window.desktopApi.balanceAdjustment
+  },
+  modalBridge,
+  ui: { escapeHtml, createConfirmDialog, createAlertDialog }
 });
 
 // v3.2.18：设置 → 数据管理 → 链接表保留期限。
@@ -637,6 +649,7 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
     mountAppearanceSettings: (panel, controller, options) => window.DarkModeUI.mountSettings(panel, controller, options),
     mountTemplateFiles: (pane, options) => templateFilesDialogs.mountTemplateFiles(pane, options),
     mountBankAccounts: (pane, options) => bankAccountsDialogs.mountBankAccounts(pane, options),
+    mountBalanceManagement: (pane, options) => balanceManagementDialogs.mountBalanceManagement(pane, options),
     mountLinkedTableRetention: (container, options) => linkedTableRetentionDialogs.mountLinkedTableRetention(container, options),
     applyAppUpdateActionResult, applyAppUpdateStatus,
     getAppUpdateStatus: () => state.appUpdateStatus,
@@ -691,7 +704,8 @@ const rendererPreviews = window.__rendererPreviews.createRendererPreviews({
   // v1.5.3 round 6：补全 preview 所需 factory
   createMonthlyBalanceExportDialog,
   createManualBalanceSeedDialog,
-  createBalanceAddonManagerDialog,
+  // v3.2.24：余额附加值弹窗在「设置 → 余额管理」模块中
+  createBalanceAddonManagerDialog: balanceManagementDialogs.createBalanceAddonManagerDialog,
   createExportScopeDialog,
   createAmountSplitRulesDialog,
   createBillSplitRowsDialog,

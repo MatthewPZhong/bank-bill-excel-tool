@@ -2,11 +2,36 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError, normalizeCell, parseNumericValue } = require('./file-service');
 
+// 持久化值（种子文件的「生成方式」）。statement 的持久化值保持「账单里的余额」不变，界面显示为「明细账单里的余额」
+//   （v3.2.24，见 formatBalanceSeedGenerationMethod）：主进程按持久化值精确比较决定是否扣回余额附加值，改值会让旧种子、
+//   以及降级后旧版本读到的新种子被当成人工录入，附加值重复叠加。
+// balanceStatement（v3.2.24，spec：changes/v3.2.24/feat/balance-check/spec.md §3.3）：「余额校验」从余额账单补入的银行原值。
 const BALANCE_SEED_GENERATION_METHODS = Object.freeze({
   statement: '账单里的余额',
   calculated: '通过发生额计算',
-  manual: '人工录入'
+  manual: '人工录入',
+  balanceStatement: '余额账单'
 });
+
+// 银行原值口径的生成方式：使用时不扣回余额附加值，可作断档后的锚点，与同日生成结果不一致时须确认替换。
+const ORIGINAL_VALUE_SEED_GENERATION_METHODS = Object.freeze([
+  BALANCE_SEED_GENERATION_METHODS.manual,
+  BALANCE_SEED_GENERATION_METHODS.balanceStatement
+]);
+
+function isOriginalValueSeedMethod(generationMethod) {
+  return ORIGINAL_VALUE_SEED_GENERATION_METHODS.includes(String(generationMethod === null || generationMethod === undefined ? '' : generationMethod).trim());
+}
+
+// 界面、提示与活动日志里显示的生成方式；未知值原样显示。
+const BALANCE_SEED_GENERATION_METHOD_LABELS = Object.freeze({
+  [BALANCE_SEED_GENERATION_METHODS.statement]: '明细账单里的余额'
+});
+
+function formatBalanceSeedGenerationMethod(generationMethod) {
+  const value = String(generationMethod === null || generationMethod === undefined ? '' : generationMethod).trim();
+  return BALANCE_SEED_GENERATION_METHOD_LABELS[value] || value;
+}
 
 function sanitizeFileName(value) {
   return String(value || '')
@@ -138,16 +163,19 @@ function writeBalanceSeedRecords(storageRoot, bankName, records) {
   return filePath;
 }
 
-// generationMethod 可选：只取指定生成方式的种子（断档锚点只认人工录入）。
+// generationMethod 可选：只取指定生成方式的种子，可传一个值或数组（断档锚点只认银行原值口径的种子，
+//   见 ORIGINAL_VALUE_SEED_GENERATION_METHODS）。
 function findPreviousBalanceSeed(storageRoot, { bankName, merchantId, currency, beforeBillDate, generationMethod = '' }) {
-  const method = normalizeCell(generationMethod);
+  const methods = (Array.isArray(generationMethod) ? generationMethod : [generationMethod])
+    .map((value) => normalizeCell(value))
+    .filter((value) => value !== '');
   const records = readBalanceSeedRecords(storageRoot, bankName)
     .filter((record) => {
       return (
         record.merchantId === normalizeCell(merchantId) &&
         record.currency === normalizeCell(currency) &&
         record.billDate < normalizeCell(beforeBillDate) &&
-        (!method || record.generationMethod === method)
+        (!methods.length || methods.includes(record.generationMethod))
       );
     })
     .sort((left, right) => left.billDate.localeCompare(right.billDate));
@@ -209,7 +237,10 @@ function upsertBalanceSeedRecord(
 
 module.exports = {
   BALANCE_SEED_GENERATION_METHODS,
+  ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   findPreviousBalanceSeed,
+  formatBalanceSeedGenerationMethod,
+  isOriginalValueSeedMethod,
   getBalanceSeedFileIdentity,
   getBalanceSeedFilePath,
   getBalanceSeedsDir,

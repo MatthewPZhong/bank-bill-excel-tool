@@ -30,7 +30,6 @@
 .account-card { width: min(100%, 920px); }
 .big-account-card { width: min(100%, 980px); }
 .balance-addon-card { width: min(100%, 1120px); }
-.balance-seed-card { width: min(100%, 1120px); }
 .alert-card { width: min(100%, 420px); }
 
 .big-account-unmaintained-alert {
@@ -229,6 +228,8 @@ td .muted { color: var(--muted); }
   letter-spacing: .06em; text-transform: uppercase;
   color: var(--primary);
 }
+/* v3.2.24：余额账单模板只显示四个字段的行 */
+.mapping-wrapper .data-table tbody tr.mapping-row-balance-hidden { display: none; }
 .mapping-wrapper .data-table tbody td {
   padding: 10px 16px;
 }
@@ -249,11 +250,10 @@ td .muted { color: var(--muted); }
 .dialog-actions.center { justify-content: center; }
 .dialog-actions.split { justify-content: space-between; }
 .big-account-footer-left { display: flex; gap: 8px; }
-/* v3.2.16 模板管理【余额管理】：底栏左侧入口，右侧导入/导出；弹窗提示行与分页 */
+/* 模板管理底栏：左侧【余额管理】（v3.2.24 起为「设置 → 余额管理」的快捷入口），右侧导入/导出；余额管理提示行与分页 */
 .template-manager-bundle-right { display: flex; gap: 10px; }
 .balance-seed-hint {
   flex: 0 0 auto;
-  padding: 10px 28px 0;
   color: var(--muted);
   font-size: 12px;
   overflow-wrap: anywhere;
@@ -265,18 +265,66 @@ td .muted { color: var(--muted); }
   white-space: nowrap;
 }
 .balance-seed-pager[hidden] { display: none; }
-/* v3.2.18 余额管理头部：渠道右侧依次为「账户号」（按钮 + 可搜索浮层）与短「币种」下拉，外观对齐渠道下拉。
-   窗口较窄（如 150% 缩放）时账户号 / 币种整体换到第二行，× 固定在右上角。 */
-.balance-seed-card .dialog-header {
-  position: relative;
+/* v3.2.24 余额管理移到「设置 → 余额管理」：工具栏为标题 + 渠道 / 账户号 / 币种，表格下边界延伸到底栏上方，
+   【余额附加值】与翻页放在设置底栏。窗口较窄（如 150% 缩放）时筛选项换到第二行。 */
+.balance-management-pane {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.balance-management-toolbar {
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 70px;
+  display: flex;
   flex-wrap: wrap;
-  row-gap: 10px;
-  padding-right: 76px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 24px;
+  box-sizing: border-box;
 }
-.balance-seed-card .dialog-header .icon-close {
-  position: absolute;
-  top: 22px; right: 28px;
+.balance-management-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
 }
+.balance-management-feedback { margin: 0 24px 10px; }
+.balance-management-pane .balance-seed-hint { padding: 0 24px 10px; }
+.balance-management-table-wrap {
+  flex: 1;
+  min-height: 0;
+  margin: 0 24px 16px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.balance-management-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-soft, #f7f9fb);
+}
+/* 设置底栏里的余额管理槽：左侧【余额附加值】，右侧翻页条紧挨【返回】 */
+.app-settings-footer-balances {
+  flex: 1;
+  min-width: 0;
+  justify-content: space-between;
+  gap: 12px;
+}
+.app-settings-footer-balances .balance-seed-pager { margin-right: 0; margin-left: auto; }
+.balance-management-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 12px 24px;
+}
+.balance-management-actions-main { display: inline-flex; align-items: center; gap: 10px; }
 .balance-seed-filters {
   display: inline-flex; align-items: center; gap: 10px;
   min-width: 0;
@@ -284,9 +332,9 @@ td .muted { color: var(--muted); }
 }
 .balance-seed-filter-label { white-space: nowrap; }
 /* 宽度容纳常见 20 余位账号；箭头与渠道 / 币种下拉同款 */
-.balance-seed-card .balance-seed-account-btn {
-  flex: 0 1 260px;
-  width: 260px; min-width: 140px; height: 36px;
+.balance-management-pane .balance-seed-account-btn {
+  flex: 0 1 240px;
+  width: 240px; min-width: 140px; height: 36px;
   padding: 0 36px 0 14px;
   border-radius: var(--pill);
   border: 1px solid var(--line);
@@ -294,9 +342,9 @@ td .muted { color: var(--muted); }
   font-size: 14px; color: var(--text);
   cursor: pointer;
 }
-.balance-seed-card .balance-seed-account-btn::after,
-.balance-seed-card .balance-seed-account-btn.is-open::after { content: none; }
-.balance-seed-card .balance-seed-account-btn:disabled,
+.balance-management-pane .balance-seed-account-btn::after,
+.balance-management-pane .balance-seed-account-btn.is-open::after { content: none; }
+.balance-management-pane .balance-seed-account-btn:disabled,
 .balance-seed-currency-wrapper select:disabled { opacity: 0.55; cursor: not-allowed; }
 .balance-seed-currency-wrapper select { width: 96px; }
 .balance-seed-account-panel {
@@ -311,29 +359,32 @@ td .muted { color: var(--muted); }
 }
 /* 余额管理表格：列为 日期/账户号/币种/余额/生成方式/执行操作，列名与数据单行；
    日期、币种按内容收窄，余额/生成方式/执行操作三列等宽，账户号占剩余宽度。
-   改用 auto 布局让单行内容不被截断；输入框不贡献最小宽度，编辑态切换时列宽不变。 */
-.balance-seed-card.manager-card .data-table { table-layout: auto; }
-.balance-seed-card.manager-card .data-table th,
-.balance-seed-card.manager-card .data-table td { white-space: nowrap; }
-.balance-seed-card.manager-card .data-table th:nth-child(1),
-.balance-seed-card.manager-card .data-table td:nth-child(1),
-.balance-seed-card.manager-card .data-table th:nth-child(3),
-.balance-seed-card.manager-card .data-table td:nth-child(3) { width: 1%; }
-.balance-seed-card.manager-card .data-table th:nth-child(2),
-.balance-seed-card.manager-card .data-table td:nth-child(2) { width: auto; }
-.balance-seed-card.manager-card .data-table th:nth-child(n+4),
-.balance-seed-card.manager-card .data-table td:nth-child(n+4) { width: 16%; }
-.balance-seed-card .balance-seed-balance-input {
+   用 auto 布局让单行内容不被截断；输入框不贡献最小宽度，编辑态切换时列宽不变。 */
+.balance-management-table { width: 100%; table-layout: auto; }
+.balance-management-table th,
+.balance-management-table td { white-space: nowrap; }
+.balance-management-table th:nth-child(1),
+.balance-management-table td:nth-child(1),
+.balance-management-table th:nth-child(3),
+.balance-management-table td:nth-child(3) { width: 1%; }
+.balance-management-table th:nth-child(2),
+.balance-management-table td:nth-child(2) { width: auto; }
+.balance-management-table th:nth-child(n+4),
+.balance-management-table td:nth-child(n+4) { width: 16%; }
+.balance-management-table .balance-seed-balance-input {
   width: 100%; min-width: 0; box-sizing: border-box;
   padding: 0 10px; font-size: inherit;
 }
-/* 窄窗口（如最小窗口放大到 125%/150%）收紧字号与内边距，六列仍可一屏单行显示，不出现横向滚动 */
+/* 窄窗口（如最小窗口放大到 125%/150%）收紧字号与内边距 */
 @media (max-width: 1021px) {
-  .balance-seed-card.manager-card .data-table { font-size: 13px; }
-  .balance-seed-card.manager-card .data-table th,
-  .balance-seed-card.manager-card .data-table td { padding-left: 10px; padding-right: 10px; }
-  .balance-seed-card.manager-card .data-table th:nth-child(n+4),
-  .balance-seed-card.manager-card .data-table td:nth-child(n+4) { width: 15%; }
+  .balance-management-table { font-size: 13px; }
+  .balance-management-table th,
+  .balance-management-table td { padding-left: 10px; padding-right: 10px; }
+  .balance-management-table th:nth-child(n+4),
+  .balance-management-table td:nth-child(n+4) { width: 15%; }
+  /* 本页可用宽度不足时各列按内容收到最窄（表格在区域内横向滚动）；输入框不撑开列，余额列留出编辑所需的最小宽度 */
+  .balance-management-table th:nth-child(4),
+  .balance-management-table td:nth-child(4) { min-width: 112px; }
 }
 
 /* =================== Card size presets for new dialogs =================== */

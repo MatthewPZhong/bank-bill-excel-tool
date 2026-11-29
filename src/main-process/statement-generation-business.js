@@ -5,7 +5,10 @@ const path = require('node:path');
 
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   findPreviousBalanceSeed,
+  formatBalanceSeedGenerationMethod,
+  isOriginalValueSeedMethod,
   readBalanceSeedRecords,
   splitTemplateName
 } = require('../backend/balance-seed-store');
@@ -136,7 +139,10 @@ function buildBalanceSeedMismatch({ seed, anchor, dateLabel, verification }) {
   return {
     seedDate: anchor.date,
     seedBalance: seed.endBalance,
-    seedGenerationMethod: normalizeCell(seed.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
+    // 只用于提示文案：按显示名称（「账单里的余额」显示为「明细账单里的余额」，v3.2.24）
+    seedGenerationMethod: formatBalanceSeedGenerationMethod(
+      normalizeCell(seed.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual
+    ),
     anchorBalance: anchor.balance,
     billDate: dateLabel,
     creditAmount: verification.creditAmountSum,
@@ -246,7 +252,8 @@ function balanceSeedRecordKey(record) {
 // 工具按同值回写把人工补录改成工具生成后，与该日余额不同的回写仍须确认替换（v3.2.16 Codex 审查 P1）。
 function indexManualBalanceSeeds(existingBalanceSeeds, seenManualBalanceSeeds = null) {
   const currentRecords = (Array.isArray(existingBalanceSeeds) ? existingBalanceSeeds : []).filter(Boolean);
-  const isManual = (record) => normalizeCell(record.generationMethod) === BALANCE_SEED_GENERATION_METHODS.manual &&
+  // v3.2.24：「余额账单」种子与人工录入同口径（银行原值），与同日生成结果不一致时同样须确认替换。
+  const isManual = (record) => isOriginalValueSeedMethod(record.generationMethod) &&
     record.endBalance !== null && record.endBalance !== undefined;
   const index = new Map();
   const generatedKeys = new Set();
@@ -448,10 +455,11 @@ function deriveBalanceRecords({
           anchor = { date: previousDate, endBalance: previousEndBalance, source: 'file' };
           // 断档中有人工录入的种子（用户补录的期末余额）时，改用该种子接着算。
           // 计算种子已含余额附加值，且可能来自另一条计算链，不作断档锚点。
+          // v3.2.24：「余额校验」从余额账单补入的种子同为银行原值，同样可作断档锚点。
           if (isBalanceDateGap(previousDate, dateLabel)) {
             const seed = resolveSeedRecord(resolvePreviousBalanceSeed, {
               ...prompt,
-              generationMethod: BALANCE_SEED_GENERATION_METHODS.manual
+              generationMethod: ORIGINAL_VALUE_SEED_GENERATION_METHODS
             });
             if (seed && normalizeCell(seed.billDate) > previousDate) {
               anchor = { date: normalizeCell(seed.billDate), endBalance: seed.endBalance, source: 'seed' };

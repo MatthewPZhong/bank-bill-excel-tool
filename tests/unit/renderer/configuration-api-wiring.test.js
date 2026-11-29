@@ -66,7 +66,9 @@ function configurationDialogApiCalls() {
 test('配置弹窗使用的 api 命名空间全部在生产 configurationApi 中装配，且绑定到 preload 同名命名空间', () => {
   const bindings = productionConfigurationApiBindings();
   const used = new Set(configurationDialogApiCalls().map(([namespace]) => namespace));
-  assert.ok(used.has('balanceSeeds'), '应能识别到【余额管理】使用的 balanceSeeds');
+  assert.ok(used.has('statementChannels'), '应能识别到模板管理使用的 statementChannels');
+  // v3.2.24：余额管理与余额附加值移到「设置 → 余额管理」，配置弹窗不再直接读写余额
+  assert.deepEqual([...used].filter((namespace) => ['balanceSeeds', 'balanceAdjustment'].includes(namespace)), []);
   assert.deepEqual([...used].filter((namespace) => !bindings.has(namespace)).sort(), []);
   for (const [namespace, paths] of bindings) {
     for (const { expected, actual } of paths) {
