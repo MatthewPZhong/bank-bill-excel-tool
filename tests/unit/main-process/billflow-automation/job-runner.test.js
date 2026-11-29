@@ -10,7 +10,7 @@ const { createHash } = require('node:crypto');
 const { createExchangeIo } = require('../../../../src/main-process/billflow-automation/exchange-io');
 const { AutomationTaskError } = require('../../../../src/main-process/billflow-automation/exchange-protocol');
 const { createJobRunner } = require('../../../../src/main-process/billflow-automation/job-runner');
-const { createTaskLedger } = require('../../../../src/main-process/billflow-automation/task-ledger');
+const { createSeedRestoreStore, createTaskLedger } = require('../../../../src/main-process/billflow-automation/task-ledger');
 
 const FOLDER = '2026-11-25_Citi_d55dd374_151500';
 const TASK_ID = 'd55dd374-37cb-49e1-bc66-6f3f94316aae';
@@ -317,6 +317,183 @@ test('余额已提交但回执写不成：记为待补写，下一轮产物仍�
   assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
   assert.equal(context.pipelineCalls.length, 1);
   assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).resultPending, false);
+});
+
+function customRunner(context, { exchangeIo = context.exchangeIo, ledger = context.ledger, restoreStore = null, runTask, logs = [] }) {
+  const runner = createJobRunner({
+    exchangeIo,
+    ledger,
+    restoreStore,
+    pipeline: { runTask },
+    log: { append: (entry) => logs.push(entry) },
+    getStagingRoot: () => context.stagingRoot,
+    getRuleVersion: () => '3.2.25'
+  });
+  return { runner, logs };
+}
+
+function balanceOnlyTask(extra = {}) {
+  return async ({ stagingDirectory, deliver: deliverOutputs }) => {
+    const output = path.join(stagingDirectory, 'b.xlsx');
+    fs.writeFileSync(output, 'balance');
+    const state = { seedMarks: ['mark-1'], seedRestores: [], resultMessage: '', ...extra };
+    return { outputs: deliverOutputs([{ sourcePath: output, name: 'b.xlsx', billType: 'BALANCE', rows: 1 }], state), notes: [], ...state };
+  };
+}
+
+test('账本在余额提交之前记下「已生成、回执待写」：写不进账本时管线收到异常（余额随之还原），任务记为失败并停用', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let failLedger = true;
+  const ledger = { ...context.ledger, set: (...args) => {
+    if (failLedger) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    return context.ledger.set(...args);
+  } };
+  let rolledBack = false;
+  const { runner, logs } = customRunner(context, {
+    ledger,
+    runTask: async (payload) => {
+      try {
+        return await balanceOnlyTask()(payload);
+      } catch (error) {
+        // 管线在这里整体还原余额后把异常抛给执行器
+        rolledBack = true;
+        throw error;
+      }
+    }
+  });
+  const outcome = await runner.processFolder(FOLDER, context.root);
+  assert.equal(rolledBack, true);
+  assert.equal(outcome.status, 'error');
+  assert.equal(outcome.fatal, true);
+  assert.match(outcome.fatalDetail, /任务账本写不进去/);
+  // 没有成功回执、没有留下产物
+  assert.deepEqual(outbox(context.root), ['result.json']);
+  assert.equal(readResult(context.root).status, 'error');
+  assert.equal(logs.at(-1).event, '任务失败');
+  // 账本恢复可写后重新投递：正常处理
+  failLedger = false;
+  redeliver(context.root);
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+});
+
+test('回执已写出、最后一次记账本失败：结论不变，下一轮只再写一次相同的回执', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let calls = 0;
+  const ledger = { ...context.ledger, set: (...args) => {
+    calls += 1;
+    if (calls === 2) throw new Error('EBUSY');
+    return context.ledger.set(...args);
+  } };
+  let generated = 0;
+  const { runner } = customRunner(context, { ledger, runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); } });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).resultPending, true);
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.equal(generated, 1);
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).resultPending, false);
+});
+
+test('补写回执再次失败：保持待补写，不删除产物、不改成失败；之后写成了才算完成', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let failures = 2;
+  const flakyIo = { ...context.exchangeIo, writeResult: (...args) => {
+    if (failures > 0) { failures -= 1; throw new Error('EBUSY'); }
+    return context.exchangeIo.writeResult(...args);
+  } };
+  let generated = 0;
+  const { runner, logs } = customRunner(context, { exchangeIo: flakyIo, runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); } });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(outbox(context.root), ['b.xlsx']);
+  const pending = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  assert.deepEqual([pending.status, pending.resultPending, pending.seedMarks], ['ok', true, ['mark-1']]);
+  assert.equal(logs.at(-1).event, '回执待补写');
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(generated, 1);
+});
+
+test('重新投递：复制与核对输入之前先让上一次的回执失效，产物留着供内容相同时复用', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let seenDuringStaging = null;
+  const watchingIo = { ...context.exchangeIo, stageInputFiles: async (...args) => {
+    seenDuringStaging = outbox(context.root);
+    return context.exchangeIo.stageInputFiles(...args);
+  } };
+  const { runner } = customRunner(context, { exchangeIo: watchingIo, runTask: balanceOnlyTask() });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.deepEqual(seenDuringStaging, []);
+  redeliver(context.root);
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.deepEqual(seenDuringStaging, ['b.xlsx']);
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+});
+
+test('账本读不出来：不处理任务、不动 outbox，停用并提示修复', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  const { runner } = customRunner(context, { runTask: balanceOnlyTask() });
+  await runner.processFolder(FOLDER, context.root);
+  const before = outbox(context.root);
+  fs.writeFileSync(context.ledger.filePath, '{broken');
+  redeliver(context.root);
+  let generated = 0;
+  const fresh = customRunner(context, {
+    ledger: createTaskLedger({ directory: path.dirname(context.ledger.filePath) }),
+    runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); }
+  });
+  const outcome = await fresh.runner.processFolder(FOLDER, context.root);
+  assert.deepEqual([outcome.status, outcome.fatal, generated], ['error', true, 0]);
+  assert.match(outcome.fatalDetail, /任务账本读不出来/);
+  assert.deepEqual(outbox(context.root), before);
+  assert.equal(fs.readFileSync(context.ledger.filePath, 'utf8'), '{broken');
+  assert.equal(fresh.logs.at(-1).event, '任务账本读不出来');
+});
+
+test('被覆盖的原余额记录：成功后另存，重新投递（内容不同）时交给管线；记账本失败时退回上一次的内容；回执带上管线给的说明', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  const restoreStore = createSeedRestoreStore({ directory: path.dirname(context.ledger.filePath) });
+  const key = `${TASK_ID}|${FOLDER}`;
+  const restore = (mark) => [{ fileIdentity: 'citi.json', afterMark: mark, record: { merchantId: '6222', currency: 'USD', billDate: '2026-11-25', endBalance: 1 } }];
+  const received = [];
+  let step = 0;
+  let failLedger = false;
+  const ledger = { ...context.ledger, set: (...args) => {
+    if (failLedger) throw new Error('ENOSPC');
+    return context.ledger.set(...args);
+  } };
+  const { runner } = customRunner(context, {
+    ledger,
+    restoreStore,
+    runTask: async (payload) => {
+      step += 1;
+      received.push(payload.previousSeedRestores);
+      return balanceOnlyTask({ seedMarks: [`mark-${step}`], seedRestores: restore(`mark-${step}`), resultMessage: step === 1 ? '银行余额账单有部分行未参与校验' : '' })(payload);
+    }
+  });
+  await runner.processFolder(FOLDER, context.root);
+  assert.deepEqual(restoreStore.read(key), restore('mark-1'));
+  assert.equal(readResult(context.root).message, '银行余额账单有部分行未参与校验');
+  assert.equal(context.ledger.get(key).resultMessage, '银行余额账单有部分行未参与校验');
+  // 内容不同的重新投递，但账本写不进去：恢复记录退回第一次的内容
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v2' } });
+  redeliver(context.root, 1);
+  failLedger = true;
+  assert.equal((await runner.processFolder(FOLDER, context.root)).status, 'error');
+  assert.deepEqual(restoreStore.read(key), restore('mark-1'));
+  failLedger = false;
+  deliver(context.root, { files: { '1-CITI.xls': 'statement-v3' } });
+  redeliver(context.root, 2);
+  assert.equal((await runner.processFolder(FOLDER, context.root)).status, 'ok');
+  assert.deepEqual(received, [[], restore('mark-1'), restore('mark-1')]);
+  assert.deepEqual(restoreStore.read(key), restore('mark-3'));
 });
 
 test('READY 已不在（Billflow 已验收或撤回）时不处理', async (t) => {

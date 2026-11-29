@@ -1,7 +1,8 @@
 'use strict';
 
 // v3.2.25 Billflow 自动化：单个任务的无界面生成管线（spec §4.4～§4.7）。
-//   顺序：定范围 → 识别文件 → 明细预检 → 生成明细与余额 → 无交易结转 → A 类余额校验 → 合成余额账单 → 自检 → 交付。
+//   顺序：定范围 → 识别文件 → 明细预检 → 生成前结转（断档在这里报出）→ 生成明细与余额 → 逐行自检 → 按生成后的余额
+//   重新结转 → A 类余额校验 → 合成余额账单 → 自检 → 交付。
 //   从生成开始到交付之间的全部写入（暂存目录里的明细、余额管理的余额文件）记在同一份写出记录里，任一步失败整体还原。
 //   映射、生成、余额口径复用界面同一套函数（由 main.js 经 runtime 注入）；本模块不读写界面的内存状态。
 
@@ -29,6 +30,7 @@ const {
   FileValidationError,
   extractHeaders,
   normalizeCell,
+  parseDateValue,
   readRows,
   writeBalanceWorkbook
 } = require('../../backend/file-service');
@@ -154,7 +156,8 @@ function formatMissingRange(from, to) {
 }
 
 // 界面上需要人工确认的余额环节（D6）：自动化一律判失败。返回第一类命中的失败；没有命中返回 null。
-function findBlockingBalanceWarning(warnings) {
+//   request（可选）：任务的 startDate / endDate，用来区分“任务区间内隔天有交易”与真正的漏跑。
+function findBlockingBalanceWarning(warnings, request = null) {
   const list = Array.isArray(warnings) ? warnings : [];
   const ofType = (type) => list.filter((warning) => warning && warning.type === type);
 
@@ -181,6 +184,27 @@ function findBlockingBalanceWarning(warnings) {
   }
 
   const gaps = ofType('balance-gap-confirm').flatMap((warning) => (Array.isArray(warning.gaps) ? warning.gaps : []));
+  // 上一条余额就是本次账单里前一个有交易的日子，缺的日期又都在任务区间内：不是漏跑，是同一个任务里隔天有交易。
+  //   「通过发生额计算」的账号要逐日接着算，中间无交易的日子须先有余额，目前一个任务里做不到，请按天投递。
+  const insideTask = Boolean(request) && gaps.length > 0 && gaps.every((gap) => (
+    gap.anchorSource === 'file' && gap.missingFrom >= request.startDate && gap.missingTo <= request.endDate
+  ));
+  if (insideTask) {
+    return new AutomationTaskError(
+      'AUTOMATION_BALANCE_GAP_IN_TASK',
+      `同一个任务里有账号隔天才有交易（${summarizeAccounts(gaps)}）：「通过发生额计算」的账号暂不支持，请把任务按天分别投递`,
+      {
+        detailLines: gaps.map((gap) => (
+          `隔天有交易：账号 ${gap.merchantId}${gap.currency ? `（${gap.currency}）` : ''}，${gap.anchorDate} 与 ${gap.targetBillDate} 有交易，`
+            + `${formatMissingRange(gap.missingFrom, gap.missingTo)} 没有交易`
+        )),
+        logLines: gaps.map((gap) => (
+          `隔天有交易：${describeAccount(gap.merchantId, gap.currency)}，${gap.anchorDate} 与 ${gap.targetBillDate} 有交易，`
+            + `${formatMissingRange(gap.missingFrom, gap.missingTo)} 没有交易`
+        ))
+      }
+    );
+  }
   if (gaps.length) {
     return new AutomationTaskError(
       'AUTOMATION_BALANCE_GAP',
@@ -306,9 +330,72 @@ function seedMarkOf(fileIdentity, record) {
   ])).digest('hex');
 }
 
-function countWorkbookDataRows(filePath) {
+function formatRowNumbers(rowNumbers) {
+  const rows = [...new Set(rowNumbers)].sort((left, right) => left - right);
+  const shown = rows.slice(0, 20).join('、');
+  return rows.length > 20 ? `${shown} 等 ${rows.length} 行` : shown;
+}
+
+function dateLabelOf(value) {
+  const parsed = parseDateValue(value);
+  if (!parsed) return '';
+  const pad = (part) => String(part).padStart(2, '0');
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`;
+}
+
+// 最终要交付的明细账单逐行读回：每笔交易的账单日期、账号、币种（rowNumber 为明细账单里的行号）。
+//   自检按交付的内容做，不按生成过程里的中间结果推断。
+function readDetailTransactions(filePath) {
   const rows = readRows(filePath);
-  return Math.max(0, rows.length - 1);
+  const header = (rows[0] || []).map((cell) => normalizeCell(cell));
+  const indexOf = (name) => header.indexOf(name);
+  const dateIndex = indexOf('BillDate');
+  const merchantIndex = indexOf('MerchantId');
+  const currencyIndex = indexOf('Currency');
+  if (dateIndex < 0) throw new AutomationTaskError('AUTOMATION_DETAIL_UNREADABLE', '明细账单里没有 BillDate 列，无法核对交易日期');
+  return rows.slice(1).map((row, index) => {
+    const cells = Array.isArray(row) ? row : [];
+    return {
+      rowNumber: index + 2,
+      billDate: normalizeCell(cells[dateIndex]) === '' ? '' : dateLabelOf(cells[dateIndex]),
+      merchantId: merchantIndex < 0 ? '' : normalizeCell(cells[merchantIndex]),
+      currency: currencyIndex < 0 ? '' : normalizeCell(cells[currencyIndex])
+    };
+  });
+}
+
+// 逐行自检（A7、A13）：每笔交易都要有任务区间内的账单日期；币种须是币种映射表里的英文代码。
+//   生成流程只把“映射时没匹配上”的币种记成提示，纯字母的写法（ZZZ、小写 usd）不查表、也没有提示；
+//   日期为空的行会进明细却不计入余额。两者在界面上有人过目，自动化里判失败。
+function assertDetailTransactions(transactions, { request, currencyCodes }) {
+  const undated = transactions.filter((row) => !row.billDate);
+  if (undated.length) {
+    throw new AutomationTaskError(
+      'AUTOMATION_DETAIL_DATE_MISSING',
+      `明细账单有 ${undated.length} 行交易没有可识别的账单日期（明细第 ${formatRowNumbers(undated.map((row) => row.rowNumber))} 行），`
+        + '这些交易不会计入余额，请核对账单后再投递'
+    );
+  }
+  const outOfRange = transactions.filter((row) => row.billDate < request.startDate || row.billDate > request.endDate);
+  if (outOfRange.length) {
+    throw new AutomationTaskError(
+      'AUTOMATION_DATE_OUT_OF_RANGE',
+      `明细账单的日期（${[...new Set(outOfRange.map((row) => row.billDate))].sort().join('、')}）不在任务区间 `
+        + `${formatMissingRange(request.startDate, request.endDate)} 内`
+    );
+  }
+  if (Array.isArray(currencyCodes)) {
+    const codes = new Set(currencyCodes.map((code) => normalizeCell(code)).filter(Boolean));
+    const invalid = transactions.filter((row) => row.currency !== '' && !codes.has(row.currency));
+    if (invalid.length) {
+      const shown = [...new Set(invalid.map((row) => row.currency))].slice(0, 5).map((currency) => `「${currency}」`).join('、');
+      throw new AutomationTaskError(
+        'AUTOMATION_CURRENCY_INVALID',
+        `明细账单有 ${invalid.length} 行的币种不是币种映射表里的英文代码（${shown}，明细第 ${formatRowNumbers(invalid.map((row) => row.rowNumber))} 行），`
+          + '请补充币种映射或修正模板后再投递'
+      );
+    }
+  }
 }
 
 function createStatementPipeline({ runtime, createJournal = createStatementOutputJournal, fsImpl = fs }) {
@@ -328,32 +415,108 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     return [...files.values()];
   }
 
-  function snapshotSeedMarks(scope) {
+  const seedKeyOf = (fileIdentity, record) => JSON.stringify([fileIdentity, record.merchantId, record.currency, record.billDate]);
+
+  // 范围内各余额文件的当前内容：marks 为各记录的标记，byKey 为 文件 + 账号 + 币种 + 日期 → 记录。
+  function snapshotSeeds(scope) {
     const marks = new Set();
+    const byKey = new Map();
     scopeSeedFiles(scope).forEach((file) => {
-      readBalanceSeedRecordsStrict(storageRoot(), file.bankName)
-        .forEach((record) => marks.add(seedMarkOf(file.fileIdentity, record)));
+      readBalanceSeedRecordsStrict(storageRoot(), file.bankName).forEach((record) => {
+        marks.add(seedMarkOf(file.fileIdentity, record));
+        const key = seedKeyOf(file.fileIdentity, record);
+        if (!byKey.has(key)) byKey.set(key, []);
+        byKey.get(key).push(record);
+      });
     });
-    return marks;
+    return { marks, byKey };
   }
 
   // 同一任务重新投递且内容不同：先撤回上一次投递写入、之后没有被改动过的余额记录，再按新内容重新生成与结转
   //   （否则上一次有交易、这一次没有交易的账号会留着上一次生成的余额）。被人工改过的记录标记不同，原样保留。
-  function revokePreviousSeeds({ scope, previousSeedMarks, journal }) {
+  //   上一次投递覆盖了原有记录的（previousSeedRestores，如人工录入的余额被同值的生成记录替换）：撤回时把原记录放回去，
+  //   不是删掉——否则这一次生成时看不到原来的人工余额，绕过了替换确认。
+  function revokePreviousSeeds({ scope, previousSeedMarks, previousSeedRestores, journal }) {
     const marks = new Set(Array.isArray(previousSeedMarks) ? previousSeedMarks : []);
-    if (!marks.size) return 0;
+    if (!marks.size) return { revoked: 0, restored: 0 };
+    const restores = new Map();
+    (Array.isArray(previousSeedRestores) ? previousSeedRestores : []).forEach((item) => {
+      if (item && item.afterMark && item.record) restores.set(`${item.fileIdentity}|${item.afterMark}`, item.record);
+    });
     let revoked = 0;
+    let restored = 0;
     scopeSeedFiles(scope).forEach((file) => {
       const records = readBalanceSeedRecordsStrict(storageRoot(), file.bankName);
-      const kept = records.filter((record) => !marks.has(seedMarkOf(file.fileIdentity, record)));
+      let changed = false;
+      const next = [];
+      records.forEach((record) => {
+        const mark = seedMarkOf(file.fileIdentity, record);
+        if (!marks.has(mark)) {
+          next.push(record);
+          return;
+        }
+        changed = true;
+        revoked += 1;
+        const original = restores.get(`${file.fileIdentity}|${mark}`);
+        if (original) {
+          restored += 1;
+          next.push(original);
+        }
+      });
+      if (!changed) return;
+      journal.write(
+        getBalanceSeedFilePath(storageRoot(), file.bankName),
+        () => writeBalanceSeedRecords(storageRoot(), file.bankName, next)
+      );
+    });
+    return { revoked, restored };
+  }
+
+  // 生成前先结转过一遍（见 runTask）：生成之后，把其中没有被生成覆盖的结转记录删掉，再按生成后的余额重新结转——
+  //   任务区间内前一天有交易时，后一天的结转要接着新算出的余额，不能留着生成前按更早的余额补的那条。
+  function removeTaskCarryForwards({ scope, request, marksBefore, journal }) {
+    scopeSeedFiles(scope).forEach((file) => {
+      const records = readBalanceSeedRecordsStrict(storageRoot(), file.bankName);
+      const kept = records.filter((record) => !(
+        record.carryForward === true
+        && record.billDate >= request.startDate && record.billDate <= request.endDate
+        && !marksBefore.has(seedMarkOf(file.fileIdentity, record))
+      ));
       if (kept.length === records.length) return;
-      revoked += records.length - kept.length;
       journal.write(
         getBalanceSeedFilePath(storageRoot(), file.bankName),
         () => writeBalanceSeedRecords(storageRoot(), file.bankName, kept)
       );
     });
-    return revoked;
+  }
+
+  // 有交易的 账号 + 币种 + 日期 必须有按交易生成的余额（D5：有交易的由交易生成，没交易的才结转）。
+  //   模板的 Balance 设为「无」等情况下生成流程只写明细、不写余额；这时结转会把上一日余额当成当天的余额交付。
+  function assertTransactionsHaveBalance({ scope, transactions }) {
+    const generated = new Set();
+    scopeSeedFiles(scope).forEach((file) => {
+      readBalanceSeedRecordsStrict(storageRoot(), file.bankName).forEach((record) => {
+        if (record.carryForward !== true) generated.add(JSON.stringify([record.merchantId, record.currency, record.billDate]));
+      });
+    });
+    const missing = new Map();
+    transactions.forEach((row) => {
+      const key = JSON.stringify([row.merchantId, row.currency, row.billDate]);
+      if (!generated.has(key) && !missing.has(key)) missing.set(key, row);
+    });
+    if (!missing.size) return;
+    const items = [...missing.values()];
+    throw new AutomationTaskError(
+      'AUTOMATION_BALANCE_NOT_GENERATED',
+      `有交易的账号没有生成当天的余额（${summarizeAccounts(items)}）：请确认对应模板已启用 Balance；`
+        + '不出余额的模板不能用于自动化',
+      {
+        detailLines: items.map((row) => (
+          `有交易但没有余额：账号 ${row.merchantId || '（空）'}${row.currency ? `（${row.currency}）` : ''}，${row.billDate}`
+        )),
+        logLines: items.map((row) => `有交易但没有余额：${describeAccount(row.merchantId, row.currency)}，${row.billDate}`)
+      }
+    );
   }
 
   // 无交易结转（§4.6）：范围内每个渠道 / 模板，余额管理里已有记录的账号在区间内缺的日期逐日补一条。
@@ -527,9 +690,13 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     writeBalanceWorkbook({ templateFilePath, records, templateFields, outputFilePath, reportTemplateReadFailure: true });
   }
 
-  // 执行一个任务。stagedFiles：已复制到暂存目录并核对过的输入文件；deliver(outputs)：把产物写进 outbox（在提交前调用，
-  //   失败则整体回滚）。返回 { outputs, notes }；失败抛 AutomationTaskError。
-  async function runTask({ request, stagedFiles, stagingDirectory, deliver, previousSeedMarks = [] }) {
+  // 执行一个任务。stagedFiles：已复制到暂存目录并核对过的输入文件。
+  //   deliver(outputs, { seedMarks, seedRestores, resultMessage })：把产物写进 outbox 并把可恢复的任务状态记下来
+  //   （在提交前调用，失败则整体回滚）。previousSeedMarks / previousSeedRestores：同一任务上一次成功投递留下的标记与
+  //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage }；失败抛 AutomationTaskError。
+  async function runTask({
+    request, stagedFiles, stagingDirectory, deliver, previousSeedMarks = [], previousSeedRestores = []
+  }) {
     const notes = [];
     const blocking = runtime.getBlockingMessage();
     if (blocking) throw new AutomationTaskError('AUTOMATION_BLOCKED', blocking);
@@ -582,15 +749,25 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     const journal = createJournal();
     let outputs;
     let seedMarks = [];
+    let seedRestores = [];
+    let resultMessage = '';
     try {
-      const revoked = revokePreviousSeeds({ scope, previousSeedMarks, journal });
-      if (revoked) notes.push(`重新投递：已撤回上一次投递写入的 ${revoked} 条余额记录，按新内容重新生成`);
-      const marksBefore = snapshotSeedMarks(scope);
+      const { revoked, restored } = revokePreviousSeeds({ scope, previousSeedMarks, previousSeedRestores, journal });
+      if (revoked) {
+        notes.push(`重新投递：已撤回上一次投递写入的 ${revoked} 条余额记录${restored ? `（其中 ${restored} 条恢复为被覆盖前的原记录）` : ''}，按新内容重新生成`);
+      }
+      const before = snapshotSeeds(scope);
+
+      // 生成前先结转：① 余额管理里各账号到任务日期之间缺日期（漏跑了某天）在这里报出，不靠本次生成的记录
+      //   证明余额链连续；② 任务区间内前几天没有交易时先补上，有交易的那天才能按上一日余额接着算。
+      let carried = carryForward({ scope, request, journal });
 
       let detail = null;
+      let transactions = null;
       if (prepared) {
         const generated = runtime.generateDetail({ prepared, outputJournal: journal, outputRoot });
-        const blockingWarning = findBlockingBalanceWarning(generated.warnings) || findBlockingImportWarning(generated.warnings);
+        const blockingWarning = findBlockingBalanceWarning(generated.warnings, request)
+          || findBlockingImportWarning(generated.warnings);
         if (blockingWarning) throw blockingWarning;
         if (generated.duplicate) {
           notes.push(`重复账单已自动去重：${generated.duplicate.groupCount} 组，去除 ${generated.duplicate.droppedRowCount} 行`);
@@ -601,29 +778,22 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
         if (!generated.detail || !fsImpl.existsSync(generated.detail.filePath)) {
           throw new AutomationTaskError('AUTOMATION_DETAIL_MISSING', '明细账单没有生成');
         }
-        // 自检（A7）：明细的账单日期须落在任务区间内
-        const outOfRange = (generated.detailBillDates || [])
-          .filter((dateLabel) => dateLabel < request.startDate || dateLabel > request.endDate);
-        if (outOfRange.length) {
-          throw new AutomationTaskError(
-            'AUTOMATION_DATE_OUT_OF_RANGE',
-            `明细账单的日期（${[...new Set(outOfRange)].sort().join('、')}）不在任务区间 `
-              + `${formatMissingRange(request.startDate, request.endDate)} 内`
-          );
-        }
         detail = generated.detail;
-      }
+        transactions = readDetailTransactions(detail.filePath);
+        // 输入有文件、明细却没有一行：不当作成功交付
+        if (!transactions.length) {
+          throw new AutomationTaskError('AUTOMATION_DETAIL_EMPTY', '明细账单里没有可输出的交易行（收支都为空或 0 的行不写入明细）');
+        }
+        const currencyCodes = typeof runtime.getCurrencyCodes === 'function' ? runtime.getCurrencyCodes() : null;
+        if (Array.isArray(currencyCodes) && !currencyCodes.length) {
+          throw new AutomationTaskError('AUTOMATION_CURRENCY_TABLE_MISSING', '未找到币种映射表，无法核对交易币种');
+        }
+        assertDetailTransactions(transactions, { request, currencyCodes });
 
-      const carried = carryForward({ scope, request, journal });
-      if (carried.addedCount) notes.push(`无交易结转：补入 ${carried.addedCount} 条余额`);
-      if (carried.unanchored.length) {
-        notes.push(`有 ${carried.unanchored.length} 个账号在任务日期之前没有余额记录，未结转`);
-      }
-      if (carried.foreign.length) {
-        notes.push(`有 ${carried.foreign.length} 个账号最新的余额记录属于同一余额文件里的其他渠道，未结转`);
-      }
-      if (carried.hasLaterRecords) {
-        notes.push('余额管理里已有晚于任务日期的余额记录，这些记录不会按本次结果重算，请人工核对');
+        // 按生成后的余额重新结转（生成覆盖了有交易那几天的记录）
+        removeTaskCarryForwards({ scope, request, marksBefore: before.marks, journal });
+        carried = carryForward({ scope, request, journal });
+        assertTransactionsHaveBalance({ scope, transactions });
       }
 
       if (classified.balanceFiles.length) {
@@ -631,6 +801,17 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
         notes.push(`余额校验：一致 ${checked.summary.matched}，缺失已补入 ${checked.summary.added}，无法校验 ${checked.summary.invalid}`
           + `${checked.outOfRangeCount ? `，日期不在任务区间内 ${checked.outOfRangeCount} 行（未校验）` : ''}`);
         checked.invalidLines.forEach((line) => notes.push(line));
+        // 回执里说明没有全部校验（不写账号与余额；逐行原因在本机自动化日志）
+        const unchecked = [
+          ...(checked.summary.invalid ? [`无法校验 ${checked.summary.invalid} 行`] : []),
+          ...(checked.outOfRangeCount ? [`日期不在任务区间内 ${checked.outOfRangeCount} 行`] : [])
+        ];
+        if (unchecked.length) {
+          resultMessage = `银行余额账单有部分行未参与校验（${unchecked.join('，')}），其余 `
+            + `${checked.summary.matched + checked.summary.added} 行已核对`;
+        }
+        // 银行余额账单补入了新账号的余额：从它有余额的那天起把区间内余下的日期结转上
+        if (checked.summary.added) carried = carryForward({ scope, request, journal });
       }
 
       const balance = composeBalanceRows({ scope, request });
@@ -640,6 +821,15 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           `范围内的渠道在 ${formatMissingRange(request.startDate, request.endDate)} 没有可出余额的账号：`
             + '请确认模板已启用 Balance，或先在「设置 → 余额管理」补录各账号的余额'
         );
+      }
+      if (carried.unanchored.length) {
+        notes.push(`有 ${carried.unanchored.length} 个账号在任务日期之前没有余额记录，未结转`);
+      }
+      if (carried.foreign.length) {
+        notes.push(`有 ${carried.foreign.length} 个账号最新的余额记录属于同一余额文件里的其他渠道，未结转`);
+      }
+      if (carried.hasLaterRecords) {
+        notes.push('余额管理里已有晚于任务日期的余额记录，这些记录不会按本次结果重算，请人工核对');
       }
       const dateRangeLabel = formatMissingRange(
         balance.rows.reduce((min, row) => (row.billDate < min ? row.billDate : min), balance.rows[0].billDate),
@@ -654,11 +844,7 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
 
       outputs = [];
       if (detail) {
-        const detailRows = countWorkbookDataRows(detail.filePath);
-        // 输入有文件、明细却没有一行：不当作成功交付
-        if (detailRows === 0) {
-          throw new AutomationTaskError('AUTOMATION_DETAIL_EMPTY', '明细账单里没有可输出的交易行（收支都为空或 0 的行不写入明细）');
-        }
+        const detailRows = transactions.length;
         const declaredRows = classified.detailFiles.reduce((total, file) => total + (Number.isInteger(file.rows) ? file.rows : 0), 0);
         if (declaredRows && declaredRows !== detailRows) {
           notes.push(`明细账单 ${detailRows} 行，request.json 声明的明细文件共 ${declaredRows} 行（零金额行、重复账单、拆分合并会使行数不同）`);
@@ -681,11 +867,27 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       if (outputs.length !== expectedCount) {
         throw new AutomationTaskError('AUTOMATION_OUTPUT_COUNT', `产物份数应为 ${expectedCount}，实际为 ${outputs.length}`);
       }
-      notes.push(`余额账单 ${balance.rows.length} 行（其中自动结转 ${balance.rows.filter((row) => row.carryForward).length} 行）`);
-      // 本次任务写入的余额记录（任务结束时仍在、任务开始时没有的）：记下标记，供同一任务重新投递时撤回
-      seedMarks = [...snapshotSeedMarks(scope)].filter((mark) => !marksBefore.has(mark));
+      const carriedRows = balance.rows.filter((row) => row.carryForward).length;
+      notes.push(`余额账单 ${balance.rows.length} 行（其中自动结转 ${carriedRows} 行）`);
+      // 本次任务写入的余额记录（任务结束时仍在、任务开始时没有的）：记下标记，供同一任务重新投递时撤回；
+      //   其中覆盖了任务开始时已有记录的，另记下原记录，撤回时放回去
+      const after = snapshotSeeds(scope);
+      seedMarks = [...after.marks].filter((mark) => !before.marks.has(mark));
+      const written = new Set(seedMarks);
+      let carriedCount = 0;
+      after.byKey.forEach((records, key) => {
+        const fileIdentity = JSON.parse(key)[0];
+        records.forEach((record) => {
+          if (record.carryForward === true && written.has(seedMarkOf(fileIdentity, record))) carriedCount += 1;
+        });
+        const originals = before.byKey.get(key);
+        if (!originals || originals.length !== 1 || records.length !== 1) return;
+        const afterMark = seedMarkOf(fileIdentity, records[0]);
+        if (written.has(afterMark)) seedRestores.push({ fileIdentity, afterMark, record: originals[0] });
+      });
+      if (carriedCount) notes.push(`无交易结转：补入 ${carriedCount} 条余额`);
 
-      outputs = deliver(outputs);
+      outputs = deliver(outputs, { seedMarks, seedRestores, resultMessage });
     } catch (error) {
       const { error: failure, outcome } = journal.failBatch(error);
       if (!outcome.restored) {
@@ -713,7 +915,7 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       // 余额文件已是最终内容；提交只清理批次备份，清理失败不影响结果
       notes.push('写出记录的临时备份未能清理');
     }
-    return { outputs, notes, seedMarks };
+    return { outputs, notes, seedMarks, seedRestores, resultMessage };
   }
 
   return Object.freeze({ runTask });

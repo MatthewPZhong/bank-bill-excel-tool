@@ -10,7 +10,7 @@ const { createExchangeIo } = require('./exchange-io');
 const { createExchangeWatcher } = require('./exchange-watcher');
 const { STAGING_DIR_NAME, createJobRunner } = require('./job-runner');
 const { createStatementPipeline } = require('./statement-pipeline');
-const { createTaskLedger } = require('./task-ledger');
+const { createSeedRestoreStore, createTaskLedger } = require('./task-ledger');
 
 const AUTOMATION_ENABLED_SETTING = 'automation_enabled';
 const DEFAULT_EXCHANGE_ROOT = 'C:\\BillFlow\\exchange';
@@ -48,6 +48,7 @@ function createBillflowAutomation({
       jobRunner = createJobRunner({
         exchangeIo,
         ledger,
+        restoreStore: createSeedRestoreStore({ directory: automationDirectory() }),
         pipeline: createStatementPipeline({ runtime }),
         log,
         getStagingRoot: () => path.join(automationDirectory(), STAGING_DIR_NAME),
@@ -73,14 +74,17 @@ function createBillflowAutomation({
       endBusinessOperation(operation.token);
     }
     if (outcome && outcome.fatal) {
-      // 余额文件未能自动还原：停用自动化，避免在状态不明的余额上继续处理后面的任务
+      // 余额文件未能自动还原、任务账本读不出来或写不进去：停用自动化，避免在状态不明的余额或账本上继续处理后面的任务
       database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
       watcher.stop();
       log.append({
         level: 'error',
         folder: folderName,
         event: '自动化已停用',
-        details: ['余额文件未能自动还原，请按上一条日志处理后，到「设置 → AI设置 → 自动化」重新勾选启用']
+        details: [
+          outcome.fatalDetail || '余额文件未能自动还原，请按上一条日志处理后重新勾选启用',
+          '重新启用：「设置 → AI设置 → 自动化」'
+        ]
       });
     }
   }

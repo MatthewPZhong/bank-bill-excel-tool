@@ -6,7 +6,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTaskLedger } = require('../../../../src/main-process/billflow-automation/task-ledger');
+const {
+  LEDGER_UNREADABLE_CODE,
+  createSeedRestoreStore,
+  createTaskLedger
+} = require('../../../../src/main-process/billflow-automation/task-ledger');
 
 function tempDirectory(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-ledger-'));
@@ -31,13 +35,55 @@ test('记下的条目跨实例读得回来（应用重启后仍知道任务已�
   assert.equal(fs.existsSync(path.join(directory, 'ledger.json.tmp')), false);
 });
 
-test('账本损坏时按空账本处理，下次写入恢复为有效文件', (t) => {
+test('账本不存在按空账本开始；损坏、版本不认识时报错且不覆盖原文件（按空账本继续会丢掉撤回余额所需的标记）', (t) => {
   const directory = tempDirectory(t);
-  fs.writeFileSync(path.join(directory, 'ledger.json'), '{broken');
+  const filePath = path.join(directory, 'ledger.json');
+  assert.equal(createTaskLedger({ directory }).get('task|folder'), null);
+  for (const content of ['{broken', JSON.stringify({ version: 99, tasks: {} }), JSON.stringify({ version: 1, tasks: [] })]) {
+    fs.writeFileSync(filePath, content);
+    const ledger = createTaskLedger({ directory });
+    for (const action of [() => ledger.get('task|folder'), () => ledger.set('task|folder', { status: 'error' })]) {
+      assert.throws(action, (error) => error.code === LEDGER_UNREADABLE_CODE && error.filePath === filePath);
+    }
+    assert.equal(fs.readFileSync(filePath, 'utf8'), content);
+  }
+  // 修复（或移走）后恢复正常
+  fs.rmSync(filePath);
   const ledger = createTaskLedger({ directory });
-  assert.equal(ledger.get('task|folder'), null);
   ledger.set('task|folder', { status: 'error', readyMtimeMs: 1 });
-  assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'ledger.json'), 'utf8')).tasks['task|folder'].status, 'error');
+  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).tasks['task|folder'].status, 'error');
+});
+
+test('写不进磁盘时内存里的账本退回原样', (t) => {
+  const directory = tempDirectory(t);
+  let failWrites = false;
+  const fsImpl = { ...fs, writeFileSync: (...args) => {
+    if (failWrites) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    return fs.writeFileSync(...args);
+  } };
+  const ledger = createTaskLedger({ directory, fsImpl });
+  ledger.set('a', { status: 'ok', seedMarks: ['m1'] });
+  failWrites = true;
+  assert.throws(() => ledger.set('a', { status: 'ok', seedMarks: ['m2'] }), /ENOSPC/);
+  assert.throws(() => ledger.set('b', { status: 'ok' }), /ENOSPC/);
+  assert.deepEqual(ledger.get('a').seedMarks, ['m1']);
+  assert.equal(ledger.get('b'), null);
+});
+
+test('被覆盖的原余额记录：按任务另存、读得回来；没有时不留文件；文件名不含任务标识', (t) => {
+  const directory = tempDirectory(t);
+  const store = createSeedRestoreStore({ directory });
+  const key = 'task-id|2026-11-25_Citi_d55dd374_151500';
+  assert.deepEqual(store.read(key), []);
+  const items = [{ fileIdentity: '工商.json', afterMark: 'm1', record: { merchantId: '6222', currency: 'USD', billDate: '2026-11-25', endBalance: 100 } }];
+  store.write(key, items);
+  assert.deepEqual(createSeedRestoreStore({ directory }).read(key), items);
+  const names = fs.readdirSync(store.directory);
+  assert.equal(names.length, 1);
+  assert.match(names[0], /^[0-9a-f]{64}\.json$/);
+  store.write(key, []);
+  assert.deepEqual(fs.readdirSync(store.directory), []);
+  assert.deepEqual(store.read(key), []);
 });
 
 test('超过保留期的条目在写入时清理', (t) => {

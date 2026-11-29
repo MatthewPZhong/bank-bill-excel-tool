@@ -110,10 +110,15 @@ function createExchangeIo({ fsImpl = fs } = {}) {
   async function stageInputFiles({ root, folderName, files, targetDirectory }) {
     fsImpl.mkdirSync(targetDirectory, { recursive: true });
     const staged = [];
-    for (const file of Array.isArray(files) ? files : []) {
+    const list = Array.isArray(files) ? files : [];
+    // 回执、账本与日志里只写文件在 request.json 里的序号：文件名可能含完整账号，原名只进本机的报错文件（detailLines）
+    for (const [index, file] of list.entries()) {
+      const label = `request.json 列出的第 ${index + 1} 个文件`;
       const sourcePath = path.join(inboxDirectory(root, folderName), file.name);
       if (!isRegularFile(fsImpl, sourcePath)) {
-        throw new AutomationTaskError('AUTOMATION_INPUT_MISSING', `任务文件夹里没有 request.json 列出的文件：${file.name}`);
+        throw new AutomationTaskError('AUTOMATION_INPUT_MISSING', `任务文件夹里没有${label}`, {
+          detailLines: [`文件名：${file.name}`]
+        });
       }
       const stagedPath = path.join(targetDirectory, file.name);
       await fsImpl.promises.copyFile(sourcePath, stagedPath);
@@ -121,7 +126,8 @@ function createExchangeIo({ fsImpl = fs } = {}) {
       if (actual.bytes !== file.bytes || actual.sha256 !== file.sha256) {
         throw new AutomationTaskError(
           'AUTOMATION_INPUT_MISMATCH',
-          `文件 ${file.name} 的大小或 SHA-256 与 request.json 不一致，可能投递不完整`
+          `${label}的大小或 SHA-256 与 request.json 不一致，可能投递不完整`,
+          { detailLines: [`文件名：${file.name}`] }
         );
       }
       staged.push({ ...file, filePath: stagedPath });
@@ -158,6 +164,26 @@ function createExchangeIo({ fsImpl = fs } = {}) {
       ...names.filter((name) => name !== DONE_FILE_NAME && name !== RESULT_FILE_NAME)
     ];
     for (const name of ordered) {
+      const target = path.join(directory, name);
+      const targetStat = lstatOrNull(fsImpl, target);
+      if (!targetStat) continue;
+      if (!targetStat.isFile()) {
+        throw new AutomationTaskError('AUTOMATION_OUTBOX_UNSAFE', 'outbox 任务文件夹里有文件夹或快捷方式，无法清理旧结果');
+      }
+      fsImpl.rmSync(target, { force: true });
+    }
+  }
+
+  // 发现新的投递时先让上一次的回执失效（删 DONE 与 result.json，产物留着供内容相同的重新投递复用）：输入的复制、
+  //   核对要一段时间，这期间 Billflow 不能把上一次的结果当成这一次的验收。
+  function invalidateResult(root, folderName) {
+    const directory = outboxDirectory(root, folderName);
+    const stat = lstatOrNull(fsImpl, directory);
+    if (!stat) return;
+    if (!stat.isDirectory()) {
+      throw new AutomationTaskError('AUTOMATION_OUTBOX_UNSAFE', 'outbox 中与任务同名的路径不是文件夹，无法写入结果');
+    }
+    for (const name of [DONE_FILE_NAME, RESULT_FILE_NAME]) {
       const target = path.join(directory, name);
       const targetStat = lstatOrNull(fsImpl, target);
       if (!targetStat) continue;
@@ -228,6 +254,7 @@ function createExchangeIo({ fsImpl = fs } = {}) {
   return Object.freeze({
     clearOutbox,
     inboxDirectory,
+    invalidateResult,
     listReadyFolders,
     listUnlistedInputNames,
     outboxDirectory,

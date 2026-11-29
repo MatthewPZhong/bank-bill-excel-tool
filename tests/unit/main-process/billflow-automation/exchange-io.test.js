@@ -110,6 +110,18 @@ test('输入文件缺失、大小或 SHA-256 与 request.json 不一致时拒绝
   await assert.rejects(stage({ name: 'missing.xls', bytes: 1, sha256: sha256(content) }), (error) => (
     error.code === 'AUTOMATION_INPUT_MISSING'
   ));
+  // 文件名可能含完整账号：回执、账本、日志用的 message 只写序号，原名只进报错文件的明细
+  const accountNamed = '6222020000000001-statement.xls';
+  deliver(root, FOLDER, { [accountNamed]: content });
+  for (const file of [
+    { name: '6222020000000009-missing.xls', bytes: 1, sha256: sha256(content) },
+    { name: accountNamed, bytes: content.length, sha256: 'f'.repeat(64) }
+  ]) {
+    await assert.rejects(stage(file), (error) => (
+      /request\.json 列出的第 1 个文件/.test(error.message) && !/6222/.test(error.message)
+        && error.detailLines.join('\n').includes(file.name)
+    ));
+  }
   await assert.rejects(stage({ name: '1-CITI.xls', bytes: content.length + 1, sha256: sha256(content) }), (error) => (
     error.code === 'AUTOMATION_INPUT_MISMATCH'
   ));
@@ -167,6 +179,18 @@ test('回执：result.json 写好后才出现，成功时最后写 DONE；重写
   io.writeResult(root, FOLDER, { status: 'error', message: '原因' }, { done: false });
   assert.deepEqual(fs.readdirSync(directory).sort(), ['result.json'], '失败回执没有 DONE，旧 DONE 已删除');
   assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'result.json'), 'utf8')).status, 'error');
+});
+
+test('让上一次的回执失效：只删 DONE 与 result.json，产物留着；文件夹不存在时无事；回执位置是文件夹时拒绝', (t) => {
+  const { root, io } = setup(t);
+  io.invalidateResult(root, FOLDER);
+  const directory = path.join(root, 'outbox', FOLDER);
+  fs.mkdirSync(directory, { recursive: true });
+  for (const name of ['DONE', 'result.json', 'b.xlsx']) fs.writeFileSync(path.join(directory, name), name);
+  io.invalidateResult(root, FOLDER);
+  assert.deepEqual(fs.readdirSync(directory), ['b.xlsx']);
+  fs.mkdirSync(path.join(directory, 'DONE'));
+  assert.throws(() => io.invalidateResult(root, FOLDER), (error) => error.code === 'AUTOMATION_OUTBOX_UNSAFE');
 });
 
 test('清理 outbox：删掉旧的回执与产物；文件夹不存在时无事；里面有文件夹时拒绝', (t) => {

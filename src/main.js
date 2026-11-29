@@ -16977,6 +16977,8 @@ const automationStatementRuntime = Object.freeze({
   generateDetail: (payload) => generateAutomationStatementFiles(payload),
   // 银行余额账单的读取与界面「余额校验」同一函数
   readBalanceStatementFiles: (filePaths) => buildBalanceCheckSession(filePaths),
+  // 币种映射表的英文代码：自动化逐行核对明细里的币种（生成流程不查表的写法在这里拦下）
+  getCurrencyCodes: () => getAvailableCurrencyCodes().map((item) => item.code),
   sanitizeFileName: (value) => sanitizeFileName(value)
 });
 

@@ -65,7 +65,7 @@
 | 导出 / 错误报告 | `exports/{date}/` / `error-reports/{date}/` |
 | 活动日志 | `app_activity_log.txt` |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
-| Billflow 自动化日志 / 任务账本 | `automation/automation_activity_log.txt` / `automation/ledger.json` |
+| Billflow 自动化日志 / 任务账本 / 被任务覆盖的原余额记录 | `automation/automation_activity_log.txt` / `automation/ledger.json` / `automation/restore/` |
 
 ## 约定与分支
 - 界面、用户输出、文档、错误及注释使用中文；代码、注释、文档、提交、PR 和生成产物不加 AI 署名或标识。

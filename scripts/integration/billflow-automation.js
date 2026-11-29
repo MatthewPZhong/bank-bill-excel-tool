@@ -56,7 +56,8 @@ const T = {
   b1126NoSeed: '2026-11-26_AUTO_aaaaaa12_100000',
   b1126WrongDate: '2026-11-26_AUTO_aaaaaa15_110000',
   d1128Gap: '2026-11-28_AUTO_aaaaaa13_090000',
-  lateAfterDisable: '2026-11-27_AUTO_aaaaaa14_090000'
+  lateAfterDisable: '2026-11-27_AUTO_aaaaaa14_090000',
+  noBalance: '2026-11-25_NOBAL_aaaaaa16_150000'
 };
 const PHASE_ONE = Object.values(T).filter((folder) => folder !== T.lateAfterDisable);
 
@@ -192,8 +193,8 @@ function parent() {
       map('Credit Amount', '贷方'), map('Debit Amount', '借方'), map('Balance', '通过发生额计算'),
       { templateField: '重复账单过滤', mappedField: '是', mappedFields: [] }
     ]);
-    // 渠道丙：不在 AUTO 的对照范围内，不出余额；用于界面导入与“范围外的文件”
-    createChannel(CH3, D3_HEADERS, [
+    // 渠道丙：不在 AUTO 的对照范围内，不出余额；用于界面导入、“范围外的文件”，以及“不出余额的模板有交易”（银行代码 NOBAL）
+    const channel3 = createChannel(CH3, D3_HEADERS, [
       map('BillDate', '发生日'), map('MerchantId', '户口'), map('Currency', '币'),
       map('Credit Amount', '入账'), map('Debit Amount', '出账')
     ]);
@@ -202,7 +203,8 @@ function parent() {
     equal(database.getSetting('automation_enabled'), null, '存量库升级后「启用」没有设置值（视为未勾选）');
     database.replaceAutomationInstitutionBindings([
       { institutionCode: 'AUTO', ownerKind: 'channel', ownerId: channel1 },
-      { institutionCode: 'auto', ownerKind: 'channel', ownerId: channel2 }
+      { institutionCode: 'auto', ownerKind: 'channel', ownerId: channel2 },
+      { institutionCode: 'NOBAL', ownerKind: 'channel', ownerId: channel3 }
     ]);
     database.close();
     database = null;
@@ -214,6 +216,11 @@ function parent() {
     seed(CH1, A1, 'USD', 1000);
     seed(CH1, A2, 'USD', 500);
     seed(CH2, B1, 'HKD', 2000);
+    // 渠道丙的账号在余额管理里有余额，但模板不出余额
+    upsertBalanceSeedRecord(storageRoot, {
+      templateName: CH3, merchantId: C1, currency: 'USD', billDate: '2026-11-24', endBalance: 300, generationMethod: '人工录入', overwrite: true
+    });
+    const ch3SeedsBefore = readBalanceSeedRecords(storageRoot, CH3.split('-')[0]);
     writeBalanceAdjustments(storageRoot, BANK, [
       { merchantId: A2, currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 10, remark: '集成验证', templateName: CH1 },
       // A3 是之后由银行余额账单补入的新账号：补入的是银行原值，余额账单按“原值 + 附加值”输出
@@ -267,6 +274,10 @@ function parent() {
       'ch1-wrong-date.xlsx': [D1_HEADERS, ['2026-11-30', A1, 'USD', 1, '', 1006]]
     } });
     stageTask(T.d1128Gap, { billType: 'D', startDate: '2026-11-28' });
+    // 不出余额的模板、账号当天有交易：不能把上一日余额当成当天的余额交付
+    stageTask(T.noBalance, { institutionCode: 'NOBAL', billType: 'B', startDate: '2026-11-25', files: {
+      'ch3-1125.xlsx': [D3_HEADERS, ['2026-11-25', C1, 'USD', 10, '']]
+    } });
     stageTask(T.lateAfterDisable, { billType: 'D', startDate: '2026-11-27', ready: false });
 
     // 内容不同的重新投递（11-26 的 B 类任务）：这次只有渠道甲的文件，渠道乙的账号没有交易
@@ -334,7 +345,7 @@ function parent() {
     equal(result.processedWhileDisabled, [], '未勾选期间投递的任务不被处理，outbox 不变');
     equal(result.enableResult, { status: 'success', enabled: true }, '勾选后返回已启用');
     equal(result.bindings.bindings.map((row) => [row.institutionCode, row.ownerKind, row.ownerName]), [
-      ['AUTO', 'channel', CH1], ['auto', 'channel', CH2]
+      ['AUTO', 'channel', CH1], ['auto', 'channel', CH2], ['NOBAL', 'channel', CH3]
     ], '银行对照经 IPC 读出');
     equal(result.disableResult, { status: 'success', enabled: false }, '取消后返回未启用');
     equal(result.lateProcessed, false, '取消勾选后新投递的任务不被处理');
@@ -371,6 +382,8 @@ function parent() {
 
     // ===== A 类：银行余额账单校验 =====
     const a1124 = readResult(T.a1124);
+    equal(a1124.message, '银行余额账单有部分行未参与校验（无法校验 1 行，日期不在任务区间内 1 行），其余 3 行已核对',
+      'A 类：有行未参与校验时成功回执里说明（不含账号与余额）');
     equal([a1124.status, a1124.files.map((file) => [file.billType, file.rows])], ['ok', [['TRANSACTION', 1], ['BALANCE', 4]]], 'A：校验一致，照常交付');
     equal(readBalanceRows(T.a1124, a1124.files[1].name).map((row) => [row[2], row[4], row[5]]), [
       [A1, '2026-11-24', 1000], [A2, '2026-11-24', 510], [A3, '2026-11-24', 784], [B1, '2026-11-24', 2050]
@@ -401,6 +414,8 @@ function parent() {
     expectError(T.b1126NoSeed, /缺上一日余额，无法生成余额/, '首次导入缺上一日余额');
     expectError(T.b1126WrongDate, /明细账单的日期（2026-11-30）不在任务区间 2026-11-26 内/, '明细日期超出任务区间');
     expectError(T.d1128Gap, /余额断档.*可能漏跑了某天的任务/, '断档');
+    expectError(T.noBalance, /有交易的账号没有生成当天的余额（\*\*\*\*0001（USD））.*不出余额的模板不能用于自动化/, '不出余额的模板有交易');
+    equal(readBalanceSeedRecords(storageRoot, CH3.split('-')[0]), ch3SeedsBefore, '不出余额的模板有交易：余额管理没有留下结转记录');
 
     // ===== 重复账单自动去重 =====
     const duplicate = JSON.parse(fs.readFileSync(path.join(firstRunSnapshot, 'result.json'), 'utf8'));
