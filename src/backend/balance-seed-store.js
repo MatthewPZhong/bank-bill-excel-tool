@@ -307,6 +307,20 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
     );
   }
   if (fs.existsSync(pendingBackupPath)) {
+    let markerText = null;
+    try {
+      markerText = fs.readFileSync(pendingBackupPath, 'utf8');
+    } catch (_error) {
+      markerText = null;
+    }
+    if (markerText === NEW_BALANCE_SEED_FILE_MARKER) {
+      throw unsafeBalanceSeedFileError(
+        filePath,
+        `首次补入的标记：${pendingBackupPath}`,
+        '上一次首次补入这家银行的余额时中断（或另一台电脑正在首次补入），补入前没有余额种子文件，现在的余额种子文件可能不完整；'
+          + '确认没有其他电脑正在补入后，删除余额种子文件（如有）和这个标记，然后重试'
+      );
+    }
     throw unsafeBalanceSeedFileError(
       filePath,
       `没有写完的备份：${pendingBackupPath}`,
@@ -323,6 +337,12 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
       context: { balanceSeedFilePath: filePath },
       detailLines: [`余额种子文件：${filePath}`]
     });
+  }
+  // 文件开头有 UTF-8 BOM：严格解码会去掉它、读得出记录，余额管理与制作网银账单的读取（readBalanceSeedRecords）却读不了，
+  //   两边对同一份文件的理解不同（Codex 审查第 10 轮）
+  if (content.length >= 3 && content[0] === 0xEF && content[1] === 0xBB && content[2] === 0xBF) {
+    throw unsafeBalanceSeedFileError(filePath, '文件开头有 UTF-8 BOM',
+      '本地余额种子文件开头有 UTF-8 BOM，「设置 → 余额管理」与制作网银账单读不了这份文件，本次没有改动该文件；请用文本编辑器去掉 BOM（另存为不带 BOM 的 UTF-8）后重试');
   }
   const text = decodeUtf8Strictly(content);
   if (text === null) {
@@ -394,10 +414,12 @@ function rewriteOpenFile(fd, content) {
 }
 
 // 句柄与路径是不是同一个文件：按 bigint 取 dev + ino（Windows 的 64 位文件编号超过 2^53 时按 Number 比较会舍入成同一个数）
+//   文件系统不提供文件编号（ino 为 0）时无法证明是同一个文件，按不同处理（Codex 审查第 10 轮：两个 0 编号会被当成相同）
 function isSameFile(fd, filePath) {
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
     const current = fs.statSync(filePath, { bigint: true });
+    if (!opened.ino || !current.ino) return false;
     return opened.dev === current.dev && opened.ino === current.ino;
   } catch (_error) {
     return false;
@@ -430,6 +452,19 @@ function changedBalanceSeedFileError(filePath) {
     { context: { balanceSeedFilePath: filePath }, detailLines: [`余额种子文件：${filePath}`] }
   );
 }
+
+// 补入依赖文件编号确认改写期间文件没有被替换、清理时只删本次所开的文件；文件系统不提供文件编号时不改动（Codex 审查第 10 轮）
+function identityUnavailableBalanceSeedFileError(filePath) {
+  return new FileValidationError(
+    'BALANCE_SEED_FILE_UNSAFE',
+    '余额种子文件所在的文件夹不提供文件编号（如部分网络盘、同步盘），无法确认补入期间余额文件没有被替换，本次没有改动该文件；'
+      + '请把数据目录放在本地磁盘后重新点击【开始运行】',
+    { context: { balanceSeedFilePath: filePath }, detailLines: [`余额种子文件：${filePath}`] }
+  );
+}
+
+// 首次创建余额文件时「写入中」标记的内容（已有文件时标记里是原文件的完整备份）：中断后据此给出首次创建的恢复提示
+const NEW_BALANCE_SEED_FILE_MARKER = '首次补入：补入前没有余额种子文件';
 
 function busyBalanceSeedFileError(filePath, lockPath) {
   return new FileValidationError(
@@ -485,6 +520,8 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
   const backupPath = getBalanceSeedBackupPath(filePath);
   const pendingBackupPath = getBalanceSeedPendingBackupPath(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  // 文件系统不提供文件编号时，任何一步都无法确认路径仍指向本次所开的文件：开始前就停止，不留下标记或备份
+  if (!fs.statSync(path.dirname(filePath), { bigint: true }).ino) throw identityUnavailableBalanceSeedFileError(filePath);
   const content = Buffer.from(serializeBalanceSeedRecords(records), 'utf8');
   let original = null;
   try {
@@ -500,7 +537,8 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
   }
   if (original === null) {
     // 新建文件同样先排他取得「写入中」副本作为互斥，持有到写完并落盘（或清理完）为止（Codex 审查第 9 轮）：否则另一次补入能在
-    //   本次落盘前读到完整内容、按已有文件原地追加并报告成功，本次落盘失败清理时会连同对方的记录一起删掉
+    //   本次落盘前读到完整内容、按已有文件原地追加并报告成功，本次落盘失败清理时会连同对方的记录一起删掉。
+    //   标记里写明是首次创建（中断后的恢复提示据此说明：没有原文件可恢复，删除不完整的余额文件与标记即可）
     let lockFd;
     try {
       lockFd = fs.openSync(pendingBackupPath, 'wx');
@@ -508,7 +546,11 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       if (error && error.code === 'EEXIST') throw busyBalanceSeedFileError(filePath, pendingBackupPath);
       throw error;
     }
+    let succeeded = false;
+    let markerRemoved = false;
     try {
+      rewriteOpenFile(lockFd, Buffer.from(NEW_BALANCE_SEED_FILE_MARKER, 'utf8'));
+      if (!fs.fstatSync(lockFd, { bigint: true }).ino) throw identityUnavailableBalanceSeedFileError(filePath);
       if (fs.existsSync(backupPath)) throw busyBalanceSeedFileError(filePath, backupPath);
       let fd;
       try {
@@ -530,11 +572,13 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       } finally {
         closeQuietly(fd);
       }
+      succeeded = true;
     } finally {
-      removeIfSameFile(lockFd, pendingBackupPath);
+      markerRemoved = removeIfSameFile(lockFd, pendingBackupPath);
       closeQuietly(lockFd);
     }
-    return { filePath, backupLeftPath: '' };
+    // 余额已写完、只是标记删不掉（如被占用）：照常算成功，标记路径随 backupLeftPath 带出提示用户（下次运行前须处理）
+    return { filePath, backupLeftPath: succeeded && !markerRemoved && fs.existsSync(pendingBackupPath) ? pendingBackupPath : '' };
   }
 
   // 1. 排他取得「写入中」副本并写入完整原内容
@@ -596,6 +640,10 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
     throw error;
   }
   try {
+    if (!fs.fstatSync(fd, { bigint: true }).ino) {
+      removeBackup();
+      throw identityUnavailableBalanceSeedFileError(filePath);
+    }
     let current;
     try {
       current = readOpenFile(fd);

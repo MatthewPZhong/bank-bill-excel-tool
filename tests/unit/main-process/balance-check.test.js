@@ -914,3 +914,16 @@ test('账号含 U+FFFF 等工作表写不进的字符：记为无法校验、不
   ]);
   assert.deepEqual(written.map((record) => record.merchantId), ['AC12']);
 });
+
+// Codex 审查第 10 轮：Σ 转小写是 σ、ς 不变，不区分大小写的卷上 Σ.json 与 ς.json 是同一个文件，同批出现时同样按文件名冲突处理
+test('余额文件名冲突按大写形式归类：Σ 与 ς 同批出现时都无法校验、不写入', (t) => {
+  const storageRoot = createStorage(t);
+  const rows = [
+    ...extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 1)]), ownerName: 'Σ-HK', fileName: 'a.xlsx' }),
+    ...extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 2)]), ownerName: 'ς-UK', fileName: 'b.xlsx' })
+  ];
+  const { results, written } = runBalanceCheck({ items: consolidateBalanceStatementRows(rows), storageRoot });
+  assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.invalid]);
+  assert.match(results[0].note, /余额文件名只有大小写或字符写法不同/);
+  assert.deepEqual(written, []);
+});

@@ -849,6 +849,64 @@ async function run() {
     assertEq(importBalanceStatement(database, balanceTemplate.id, accountLiteralFile).map((row) => [row.rowNumber, /账号单元格的数值原文 123456789012345\.01 超出可精确保存的位数/.test(row.invalidReason)]), [
       [2, true]
     ], 'Step15.数值账号原文被舍入时无法确认');
+
+    // ===== Step 16（Codex 审查第 10 轮）：整行漏读、命名样式的数字格式、带小数的账号、长数字账号的继承格式、文本字符引用、扩展命名空间的值 =====
+    // 第 3 行每个单元格都写成 <c\n r=…>：读取库漏掉整行，读出来只有一行；工作表写法无法核对，主进程整份拒绝
+    const rowMissFile = path.join(dir, '中行余额账单-整行漏读.xlsx');
+    writeXlsx(rowMissFile, [BALANCE_HEADERS, ['2026-12-09', 'M111', 'USD', 1], ['2026-12-09', 'M111', 'USD', 2]]);
+    await editSheetXml(rowMissFile, (xml) => xml.replace(/<c r="([A-D])3"/g, '<c\n r="$13"'));
+    const rowMiss = readBalanceStatement(database, balanceTemplate.id, rowMissFile);
+    assertEq([rowMiss.rows.length, rowMiss.mappedRows.cellPresenceUnverified], [1, true], 'Step16.整行漏读时工作表写法无法核对');
+    // 值写在扩展命名空间的元素里（<aux:v>）：Excel 忽略，读取库读成值；同样按写法无法核对整份拒绝
+    const auxFile = path.join(dir, '中行余额账单-扩展值.xlsx');
+    writeXlsx(auxFile, [BALANCE_HEADERS, ['2026-12-09', 'M112', 'USD', 456]]);
+    await editSheetXml(auxFile, (xml) => xml.replace('<v>456</v>', '<aux:v xmlns:aux="urn:x-aux">456</aux:v>'));
+    assertEq(readBalanceStatement(database, balanceTemplate.id, auxFile).mappedRows.cellPresenceUnverified, true, 'Step16.扩展命名空间的值按写法无法核对');
+    // 账号格自身格式是常规、所属命名样式是 000000（applyNumberFormat="0"）：Excel 显示 001234，账号无法确认
+    const namedStyleFile = path.join(dir, '中行余额账单-命名样式.xlsx');
+    const namedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-09', 1234, 'USD', 1], ['2026-12-09', 5678, 'USD', 2]]);
+    namedSheet.B2.z = '000000';
+    const namedBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(namedBook, namedSheet, 'Sheet1');
+    XLSX.writeFile(namedBook, namedStyleFile);
+    await editSheetXml(namedStyleFile, (xml) => xml, (styles) => {
+      const format = /<numFmt numFmtId="(\d+)" formatCode="000000"\/>/.exec(styles);
+      assertTrue(Boolean(format), 'Step16.样例有 000000 格式');
+      return styles
+        .replace(/<cellStyleXfs count="1">(<xf [^>]*\/>)<\/cellStyleXfs>/, `<cellStyleXfs count="2">$1<xf numFmtId="${format[1]}" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`)
+        .replace(`<xf numFmtId="${format[1]}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`, '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="1" applyNumberFormat="0"/>');
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, namedStyleFile).map((row) => [row.rowNumber, /所在行或列设置的数字格式可能改变账号的显示/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step16.命名样式的数字格式同样核对');
+    // 带小数的数值账号（整数格式 0 会显示成 1235）：账号无法确认
+    const decimalAccountFile = path.join(dir, '中行余额账单-小数账号.xlsx');
+    writeXlsx(decimalAccountFile, [BALANCE_HEADERS, ['2026-12-09', 1234.56, 'USD', 1]]);
+    assertEq(importBalanceStatement(database, balanceTemplate.id, decimalAccountFile).map((row) => /带小数的数值 1234\.56/.test(row.invalidReason)), [true], 'Step16.带小数的数值账号无法确认');
+    // 长数字账号（按原文还原成文本）在整列 20 位补零格式下：同样按继承格式无法确认
+    const longColumnFile = path.join(dir, '中行余额账单-长账号整列格式.xlsx');
+    const longColumnSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-09', 123456789012345000, 'USD', 1]]);
+    longColumnSheet.B2.z = '00000000000000000000';
+    const longColumnBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(longColumnBook, longColumnSheet, 'Sheet1');
+    XLSX.writeFile(longColumnBook, longColumnFile);
+    await editSheetXml(longColumnFile, (xml) => {
+      const style = /<c r="B2" s="(\d+)"/.exec(xml);
+      return xml.replace(` s="${style[1]}"`, '').replace('<sheetData', `<cols><col min="2" max="2" style="${style[1]}"/></cols><sheetData`);
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, longColumnFile).map((row) => /所在行或列设置的数字格式可能改变账号的显示/.test(row.invalidReason)), [true], 'Step16.还原成文本的长数字账号同样核对继承格式');
+    // t="str" 的文本 &#20013;ABC（「中ABC」）读取库读成别的文本：账号无法确认，不给读错的账号补余额
+    const charRefFile = path.join(dir, '中行余额账单-字符引用.xlsx');
+    writeXlsx(charRefFile, [BALANCE_HEADERS, ['2026-12-09', 'PLACEHOLDER', 'USD', 1], ['2026-12-09', 'M113', 'USD', 2]]);
+    await editSheetXml(charRefFile, (xml) => {
+      const edited = xml.replace('<v>PLACEHOLDER</v>', '<v>&#20013;ABC</v>');
+      assertEq(edited.includes('&#20013;ABC'), true, 'Step16.样例账号写成字符引用');
+      return edited;
+    });
+    const charRows = importBalanceStatement(database, balanceTemplate.id, charRefFile);
+    assertEq(charRows.map((row) => [row.rowNumber, /文本与文件原文不一致/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step16.文本字符引用读错时无法确认');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

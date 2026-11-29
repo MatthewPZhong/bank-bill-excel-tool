@@ -262,6 +262,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [false, false]);
     await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
     assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [true, true]);
+    // 第 10 轮：制作网银账单有待补录入口，经余额校验进入月度余额后删除模板或渠道，再经余额校验切回：不恢复已失效的入口
+    await js(`statementFixture.next.import={status:'success',message:'因首次导入余额，请导入上一个账单日余额',detailReady:true,balanceReady:false,manualBalancePromptReady:true,
+      manualBalancePrompt:{templateName:'测试模板',merchantId:'M001',currency:'USD',targetBillDate:'2026-09-01'}};document.getElementById('importFileBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.feedback.at(-1).options.manualBalancePromptReady'), true);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('export-monthly-balance');
+      statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`[statementFixture.feedback.at(-1).options.manualBalancePromptReady,/已生成的账单与待补录余额已失效/.test(statementFixture.feedback.at(-1).message)]`), [false, true]);
     // 制作网银账单模式下的通知不影响下一次进出余额校验
     await js(`statementFixture.controller.noteManualBalancePromptCleared();`);
     assert.deepEqual(await js('statementFixture.errors'), []);

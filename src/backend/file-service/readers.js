@@ -2882,11 +2882,20 @@ function markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName, range,
     // Codex 审查第 9 轮：单元格没有自身样式时，行（customFormat）、列样式或样式 0 的数字格式可能改变显示（整列设 000000 时
     //   1234 显示为 001234），读取库的显示文本不反映继承的格式。按补录余额同一口径（xlsxDisplayFormatChecker）核对，无法确认
     //   一定原样显示的记 { inheritedNumberFormat: true }；工作表写法或样式表无法核对时所有数值格都这样记
+    //   单元格有自身样式时，读取库只按自身格式给显示文本；所属命名样式（cellStyleXfs）的格式不同且不一定原样显示时同样记下
+    //   （applyNumberFormat="0" 时 Excel 按命名样式的 000000 显示，Codex 审查第 10 轮）
     const sheetText = readerXmlText(xml);
     const plainDisplayStyle = sheetText === null ? null : xlsxDisplayFormatChecker(workbook, sheetText);
+    const formatOf = readXlsxCellFormatResolver(workbook);
+    const parentFormatMayDiffer = (style) => {
+      const resolved = formatOf ? formatOf(style) : null;
+      if (resolved === null) return true;
+      const [own, parent] = JSON.parse(resolved);
+      return parent !== null && parent !== own && !PLAIN_DISPLAY_FORMAT_KEYS.has(parent);
+    };
     const inheritedFormatCells = new Set();
     const stylesVerified = Boolean(plainDisplayStyle) && isCanonicalSheetData(sheetText, null, (r, c, style, rowStyle) => {
-      if (style === null && !plainDisplayStyle(c, style, rowStyle)) inheritedFormatCells.add(`${r}:${c}`);
+      if (style === null ? !plainDisplayStyle(c, style, rowStyle) : parentFormatMayDiffer(style)) inheritedFormatCells.add(`${r}:${c}`);
     });
     candidates.forEach(({ r, c }) => {
       if (!stylesVerified || inheritedFormatCells.has(`${r}:${c}`)) specials.addCellFacts(r, c, { inheritedNumberFormat: true });
@@ -3229,6 +3238,30 @@ function verifyReaderTextCells(workbook, sheet, textCells) {
     return true;
   });
   return matched ? verified : null;
+}
+
+// v3.2.24 余额校验（Codex 审查第 10 轮）：逐格核对读取库读出的文本与按 Excel 口径解码的文本（与 verifyReaderTextCells 同一口径，
+//   但逐格记下不一致的格，不整表拒绝）：t="str" 的 &#20013;ABC 读取库读成 -ABC，不含替换字符，按替换字符核对不出来。
+//   不一致或共享字符串表无法核对的文本格记 { unknownValue }。工作表写法无法核对时不在这里处理（余额校验整份拒绝，见
+//   cellPresenceUnverified）
+function markXlsxTextCellFacts({ filePath, workbook, sheet, sheetName, specials }) {
+  const xml = openXlsxSheetXml(filePath, workbook, sheetName);
+  const sheetText = xml ? readerXmlText(xml) : null;
+  if (sheetText === null) return;
+  const textCells = [];
+  if (!isCanonicalSheetData(sheetText, (r, c, expected) => { textCells.push([r, c, expected]); }) || !textCells.length) return;
+  let sharedStrings = [];
+  if (textCells.some(([, , expected]) => expected.sharedStringIndex !== undefined)) {
+    const sharedStringsXml = findXlsxSharedStringsXml(workbook);
+    sharedStrings = sharedStringsXml === null ? null : (sharedStringsXml.length ? parseSharedStringsStrict(sharedStringsXml) : []);
+  }
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
+  textCells.forEach(([r, c, expected]) => {
+    const cell = denseRows ? (Array.isArray(denseRows[r]) ? denseRows[r][c] : undefined) : sheet[XLSX.utils.encode_cell({ r, c })];
+    const text = expected.sharedStringIndex !== undefined ? (sharedStrings ? sharedStrings[expected.sharedStringIndex] : undefined) : expected.text;
+    if (typeof text === 'string' && cell && cell.t === 's' && cell.v === text) return;
+    specials.addCellFacts(r, c, { unknownValue: '单元格文本与文件原文不一致（读取时解码有误）' });
+  });
 }
 
 function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
@@ -4168,6 +4201,11 @@ function readWorkbookRowsUnchecked(filePath, {
         markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName: targetSheetName, range: sheetRange, specials: specialCells });
       } catch (literalError) {
         if (isMemoryLimitError(literalError)) throw literalError;
+      }
+      try {
+        markXlsxTextCellFacts({ filePath, workbook, sheet, sheetName: targetSheetName, specials: specialCells });
+      } catch (textError) {
+        if (isMemoryLimitError(textError)) throw textError;
       }
     }
     // 下标与 blankrows 读取的行、列一致（行从有效范围首行起、列从首列起），不保留空行时无法对应，不取原文。

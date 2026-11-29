@@ -16388,6 +16388,16 @@ function buildBalanceCheckSession(inputFilePaths) {
   try {
     for (const { filePath, template } of matched.matches) {
       const templateConfig = configByTemplateId.get(template.id);
+      // 生成配置先读账户映射、再检查映射是否引用了已删除的表头：检查抛错时账号还没收集到，模板名里的账号写进日志不会被遮盖。
+      //   按同一来源先收集（Codex 审查第 10 轮）；读不到时照旧在生成配置后收集
+      try {
+        database.listEffectiveAccountMappings(templateConfig.template).forEach((mapping) => {
+          if (mapping && mapping.bankAccountId) knownAccounts.add(String(mapping.bankAccountId));
+          if (mapping && mapping.clearingAccountId) knownAccounts.add(String(mapping.clearingAccountId));
+        });
+      } catch (_error) {
+        // 保留原流程
+      }
       const config = buildStatementGenerationConfig({
         template: templateConfig.template,
         mappings: templateConfig.exportMappings,
@@ -16427,6 +16437,22 @@ function buildBalanceCheckSession(inputFilePaths) {
               + '请用 Excel 打开该文件、另存后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE',
             context: { fileName: path.basename(filePath), outsideRowCount: beyondRange.length },
+            accountValues: failureAccountValues(extractBalanceStatementRows({
+              mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
+            }))
+          }
+        };
+      }
+      // xlsx 工作表的写法无法核对（如 <c 与 r= 之间换行、单元格省略坐标、值写在扩展命名空间的元素里）：读取库可能漏掉整格乃至
+      //   整行，或把 Excel 忽略的扩展元素读成值，漏掉的行既不计数也不报错（Codex 审查第 10 轮），整份拒绝
+      if (mappedRows.cellPresenceUnverified === true) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」的工作表写法无法核对，读取时可能漏掉单元格或整行，余额校验无法确认读到的就是全部余额。`
+              + '请用 Excel 打开该文件、另存后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_SHEET_UNVERIFIED',
+            context: { fileName: path.basename(filePath) },
             accountValues: failureAccountValues(extractBalanceStatementRows({
               mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
             }))

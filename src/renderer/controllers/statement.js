@@ -648,7 +648,8 @@ async function handleOpenAccountMappings() {
       //   由月度余额进入余额校验时没有快照（Codex 审查第 8 轮）
       noteManualBalancePromptCleared(){
         if(disposed||state.mode===STATEMENT_MODES.createStatement)return;
-        if(state.mode===STATEMENT_MODES.balanceCheck)createModeManualBalancePromptCleared=true;
+        // 月度余额模式下删除同样作废：从制作网银账单经余额校验进入月度余额时快照仍在，之后经余额校验切回会恢复它（Codex 审查第 10 轮）
+        createModeManualBalancePromptCleared=true;
         if(state.canExportDetail||state.canExportBalance)createModeGeneratedCleared=true;
         setExportAvailability({detailEnabled:false,balanceEnabled:false});
       },

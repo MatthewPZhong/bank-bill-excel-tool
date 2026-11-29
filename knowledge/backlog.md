@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B173（P2 · 残留风险）余额校验读取银行文件：读取库对少见但合法的写法仍可能静默读错
+
+- **来源**：2026-11-29 `feat/balance-check`（v3.2.24 暂定）Codex 审查第 3–10 轮。共 32 个 P1 中约 18 个是读取库（SheetJS）对少见写法静默读错或漏读（合并单元格、数组公式、`<c` 后换行、继承的数字格式、字符引用、无 BOM 的分隔符 `.xls` 等），逐个拦截；第 10 轮起 xlsx 工作表写法无法核对时整份拒绝（`BALANCE_CHECK_SHEET_UNVERIFIED`）。用户 2026-11-29 选择保持现有支持的格式、继续逐个修补，未改为只收可完整核对原文的白名单格式。
+- **影响**：余额校验会把缺失的记录自动补入余额管理，补入记录是之后制作网银账单的余额锚点（B170）；读取库对尚未覆盖的写法读错账号、币种、日期或余额时，可能补入错误记录。xls（二进制）、网页表格、SpreadsheetML、ODS 等格式没有逐格核对原文的白名单检查，残留风险高于 xlsx。
+- **关闭条件**：二选一——改为白名单（只收能完整核对原文的 xlsx 与带 UTF-8 BOM 的 csv，其余提示另存为 xlsx），或把补入改为用户确认后才写入；任一方案落地并补回归后关闭。
+- **目标版本**：未定
+
 ### B172（P2 · 已知问题）余额文件在多台电脑共用目录时：生成、补录、余额管理的写入不与余额校验补入互斥
 
 - **来源**：2026-11-29 `feat/balance-check`（v3.2.24 暂定）Codex 审查第 6 轮 P1，spec `changes/v3.2.24/feat/balance-check/spec.md` §8 第 20 条。余额校验补入（`commitBalanceSeedRecords`）用「写入中」副本与正式备份排他互斥、改写前按句柄核对内容；制作网银账单（`storeGeneratedBalanceSeeds` → `upsertBalanceSeedRecord`）、补录（`manual-balance-seed-preflight.js`）、余额管理修改（`balance-seed-management.js`）都经 `writeBalanceSeedRecords` 读改写、原地 `writeFileSync`，不加锁。

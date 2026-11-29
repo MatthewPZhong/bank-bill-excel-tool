@@ -167,6 +167,41 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   assert.deepEqual(outside.error.accountValues.sort(), ['AB12CD', 'M001']);
 });
 
+// Codex 审查第 10 轮：xlsx 工作表写法无法核对时整份拒绝（读取库可能漏掉整行）；生成配置在检查映射时抛错，账户映射里的账号
+//   同样带出供脱敏
+test('余额校验导入：工作表写法无法核对时整份拒绝；生成配置抛错前已收集账户映射里的账号', () => {
+  const pathModule = require('node:path');
+  const deps = (overrides) => ({
+    ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
+    database: {
+      listStatementChannelAccountMappingConflicts: () => [],
+      listEffectiveAccountMappings: () => [{ bankAccountId: 'AC-HK', clearingAccountId: 'M9' }]
+    },
+    matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
+    getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
+    buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: {} }),
+    buildBalanceCheckMappedRows: () => Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], cellPresenceUnverified: true, sourceDataRowCount: 1 }),
+    extractBalanceStatementRows: () => [],
+    getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
+    fingerprintBalanceCheckSession: () => 'fp',
+    ...overrides
+  });
+  const names = ['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'];
+  const unverified = loadMainFunctions(names, deps({})).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  assert.equal(unverified.error.errorCode, 'BALANCE_CHECK_SHEET_UNVERIFIED');
+  assert.match(unverified.error.message, /工作表写法无法核对，读取时可能漏掉单元格或整行/);
+  let thrown = null;
+  try {
+    loadMainFunctions(names, deps({
+      buildStatementGenerationConfig: () => { throw new FileValidationError('TEMPLATE_MAPPING_FIELD_MISSING', '模板「余额-AC-HK」的映射引用了已删除的列'); }
+    })).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  } catch (error) {
+    thrown = error;
+  }
+  assert.equal(thrown && thrown.code, 'TEMPLATE_MAPPING_FIELD_MISSING');
+  assert.deepEqual([...thrown.balanceCheckAccountValues].sort(), ['AC-HK', 'M9']);
+});
+
 // Codex 审查第 8 轮：同批不同目录下的同名余额账单在结果里的来源可区分；只有文件名不同时照旧只写文件名
 test('余额校验来源名：同名文件从末尾往上带目录直到能区分，其余只写文件名', () => {
   const { balanceCheckSourceNames } = loadMainFunctions(['balanceCheckSourceNames'], { path: require('node:path') });

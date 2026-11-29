@@ -129,8 +129,10 @@ function balanceSeedFileNameOf(ownerName) {
 
 // 文件名按 Unicode 规整并转小写：Windows、macOS 默认的文件系统不区分大小写，只有大小写或字符写法不同的两个文件名在那里
 // 是同一个文件，在区分大小写的文件系统上却是两个。同一批里出现这种情况时无法确定，见 consolidateBalanceStatementRows。
+//   转小写不等于文件系统的大小写比较（Σ 转小写是 σ，ς 不变，不区分大小写的卷上 Σ.json 与 ς.json 是同一个文件，Codex 审查
+//   第 10 轮）：先转大写再转小写，把同一大写形式的写法归为一类；多归的（如 ß 与 ss）只会多记冲突、按无法校验处理
 function balanceSeedFileKeyOf(ownerName) {
-  return balanceSeedFileNameOf(ownerName).normalize('NFC').toLowerCase();
+  return balanceSeedFileNameOf(ownerName).normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
 }
 
 function issuesByRowNumber(mappedRows) {

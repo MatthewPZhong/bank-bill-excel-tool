@@ -1833,7 +1833,8 @@ function buildMappedRows({
       if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
       // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
       // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
-      if (field === 'MerchantId' && typeof value === 'number' && hasMark && mark.inheritedNumberFormat === true) {
+      //   标记只记在数值单元格上：按文件原文还原成文本的长数字账号同样核对（Codex 审查第 10 轮）
+      if (field === 'MerchantId' && hasMark && mark.inheritedNumberFormat === true) {
         return '账号单元格是数值，所在行或列设置的数字格式可能改变账号的显示，无法确认账号原文（请把该列设为文本格式后重新导入）';
       }
       if (field === 'MerchantId' && hasMark && mark.conditionalNumberFormat === true) {
@@ -1855,6 +1856,10 @@ function buildMappedRows({
         if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
           const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
           return `账号单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认账号原文（请把该列设为文本格式后重新导入）`;
+        }
+        // 带小数的数值账号：整数格式 0 会把 1234.56 显示为 1235，读取库按常规格式比较认不出来（Codex 审查第 10 轮）
+        if (!Number.isInteger(value)) {
+          return `账号单元格是带小数的数值 ${value}，按数字格式显示时可能被舍入，无法确认账号原文（请把该列设为文本格式后重新导入）`;
         }
       }
       if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
@@ -2403,6 +2408,10 @@ function buildMappedRows({
   // v3.2.24 余额校验：工作表声明范围之后仍有内容的行号（读不到），主进程据此整份拒绝
   Object.defineProperty(mappedRows, 'beyondRangeRowNumbers', {
     value: Array.isArray(sourceBeyondRangeRowNumbers) ? sourceBeyondRangeRowNumbers.slice() : [], enumerable: false, writable: true, configurable: true
+  });
+  // v3.2.24 余额校验：xlsx 工作表写法无法核对（读取库可能漏读整格、整行，或把扩展元素读成值），主进程据此整份拒绝
+  Object.defineProperty(mappedRows, 'cellPresenceUnverified', {
+    value: balanceStatement && sourceCellPresenceUnverified === true, enumerable: false, writable: true, configurable: true
   });
 
   const sourceRowCount = rows.length > 0 ? rows.length - 1 : 0;
