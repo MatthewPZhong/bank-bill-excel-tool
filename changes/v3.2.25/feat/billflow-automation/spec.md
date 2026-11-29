@@ -455,6 +455,8 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 
 完整门禁（`npm run release-check`，2026-11-29，第 8 次，基线 `feat/balance-check` `f1b9d000`，内容为上述 12 项修复）：**通过**。lint、架构检查、smoke 通过；单测 9998/10002（失败 0，其余为跳过）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37。集成脚本与用例数没有变化，`rules/integration-test-policy.md`「七」未改写。运行前临时腾出了空闲内存，运行中最低约 61 MiB（后台 Worker 的阈值是 64 MiB，这次没有触发）。
 
+A32 实现后再跑一次（第 9 次，同一基线，内容为上述修复 + A32）：**通过**。单测 9999/10003（失败 0，其余为跳过）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37；测试清单未改写。运行中空闲内存最低约 51 MiB。
+
 ## 10. 余额管理【导入余额】（2026-11-29 追加）
 
 ### 10.1 需求
