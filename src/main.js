@@ -573,6 +573,7 @@ const {
 const backupRetention = require('./backend/database/backup-retention');
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  describeOriginalValueSeedSource,
   findPreviousBalanceSeed,
   readBalanceSeedRecords,
   upsertBalanceSeedRecord,
@@ -604,6 +605,7 @@ const {
 const { writeOwnAccounts } = require('./backend/own-account-store');
 const {
   readBalanceAdjustments,
+  readBalanceAdjustmentsStrict,
   writeBalanceAdjustments,
   resolveBalanceAdjustment
 } = require('./backend/balance-adjustment-store');
@@ -2230,7 +2232,7 @@ function formatBalanceSeedReplaceLine(replacement) {
     ? `，另加余额附加值 ${formatBalanceAmount(adjustment)} 后写入 ${formatBalanceAmount(replacement.writtenBalance)}`
     : '';
   return `银行账号：${replacement.merchantId}，币种：${replacement.currency || '(空)'}，账单日期：${replacement.billDate}，`
-    + `人工补录余额：${formatBalanceAmount(replacement.manualBalance)}，${balanceLabel}：${formatBalanceAmount(replacement.balance)}，`
+    + `${describeOriginalValueSeedSource([replacement.generationMethod])}余额：${formatBalanceAmount(replacement.manualBalance)}，${balanceLabel}：${formatBalanceAmount(replacement.balance)}，`
     + `差额：${formatBalanceAmount(replacement.difference, { signed: true })}${written}`;
 }
 
@@ -2517,6 +2519,8 @@ function buildBalanceSeedReplaceConfirmResult(replacements, generatedFiles) {
     currency: replacement.currency,
     billDate: replacement.billDate,
     balanceSource: replacement.balanceSource,
+    // v3.2.24：被替换记录的生成方式（人工录入 / 余额账单），确认框与日志据此说明来源
+    generationMethod: replacement.generationMethod,
     manualBalance: replacement.manualBalance,
     balance: replacement.balance,
     difference: replacement.difference,
@@ -2524,6 +2528,7 @@ function buildBalanceSeedReplaceConfirmResult(replacements, generatedFiles) {
     writtenBalance: replacement.writtenBalance
   }));
   const [first] = promptReplacements;
+  const sourceLabel = describeOriginalValueSeedSource(promptReplacements.map((replacement) => replacement.generationMethod));
   const prompt = {
     reason: 'seed-replace',
     templateName: first.templateName,
@@ -2536,13 +2541,13 @@ function buildBalanceSeedReplaceConfirmResult(replacements, generatedFiles) {
   lastManualBalancePrompt = prompt;
   appendActivityLogEntry({
     level: 'info',
-    message: '人工补录的期末余额与本次余额不一致，等待核查或确认替换',
+    message: `${sourceLabel}的期末余额与本次余额不一致，等待核查或确认替换`,
     details: [`模板名：${first.templateName}`, ...promptReplacements.map(formatBalanceSeedReplaceLine)]
   });
 
   return {
     status: 'manual-balance-required',
-    message: `人工补录的期末余额与本次余额不一致（${promptReplacements.length} 处），请核查或确认替换`,
+    message: `${sourceLabel}的期末余额与本次余额不一致（${promptReplacements.length} 处），请核查或确认替换`,
     detailReady: Boolean(generatedFiles?.detail),
     balanceReady: false,
     errorReportReady: false,
@@ -4992,7 +4997,11 @@ function buildImportWarningMessage({ warnings, balanceReady, balanceRequested })
   }
 
   if (confirmedBalanceSeedReplaceCount > 0) {
-    warningParts.push(`${confirmedBalanceSeedReplaceCount}处人工补录余额已按本次余额替换`);
+    warningParts.push(`${confirmedBalanceSeedReplaceCount}处${describeOriginalValueSeedSource(
+      warnings.filter((warning) => warning.type === 'balance-seed-replace-confirmed')
+        .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []))
+        .map((replacement) => replacement && replacement.generationMethod)
+    )}余额已按本次余额替换`);
   }
 
   return warningParts.length
@@ -15690,7 +15699,11 @@ function withAcceptedBalanceRiskWarnings(exportResult, warnings, templateName, l
   const parts = [
     [countOf('balance-gap-skipped', 'gaps'), (count) => `${count}处账单日期不连续未补录，余额可能不准确`],
     [countOf('balance-mismatch-confirmed', 'mismatches'), (count) => `${count}处余额校验不一致，已按账单余额生成`],
-    [countOf('balance-seed-replace-confirmed', 'replacements'), (count) => `${count}处人工补录余额已按本次余额替换`]
+    [countOf('balance-seed-replace-confirmed', 'replacements'), (count) => `${count}处${describeOriginalValueSeedSource(
+      accepted.filter((warning) => warning.type === 'balance-seed-replace-confirmed')
+        .flatMap((warning) => (Array.isArray(warning.replacements) ? warning.replacements : []))
+        .map((replacement) => replacement && replacement.generationMethod)
+    )}余额已按本次余额替换`]
   ].filter(([count]) => count > 0).map(([count, text]) => text(count));
   const warningResult = createWarningResult({
     step: '导出余额账单',
@@ -15849,14 +15862,24 @@ function registerBigAccountHandlers() {
     try {
       const normalizedName = normalizeCell(templateName);
       const bankNameParts = splitTemplateName(normalizedName);
-      const allAdjustments = readBalanceAdjustments(ensureStorageRoot(), bankNameParts.bankName);
+      // v3.2.24：无损读取（不校验数值，见 readBalanceAdjustmentsStrict）。文件里有读不出来的记录时不打开页面：
+      //   页面只显示读得出来的记录，保存会把其余内容覆盖掉。
+      const allAdjustments = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false });
       return {
         status: 'success',
         adjustments: allAdjustments.filter(
           (record) => normalizeCell(record.templateName) === normalizedName
         )
       };
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof FileValidationError && error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE') {
+        return {
+          status: 'error',
+          errorCode: error.code,
+          message: error.message,
+          detailLines: Array.isArray(error.detailLines) ? error.detailLines.slice() : []
+        };
+      }
       return { status: 'success', adjustments: [] };
     }
   });
@@ -15874,7 +15897,20 @@ function registerBigAccountHandlers() {
 
       const bankNameParts = splitTemplateName(templateName);
       const records = Array.isArray(payload.records) ? payload.records : [];
-      const existingRecords = readBalanceAdjustments(ensureStorageRoot(), bankNameParts.bankName);
+      // v3.2.24：保存会整份重写文件，先确认原文件读得回来（见 balance-adjustment:list）
+      let existingRecords;
+      try {
+        existingRecords = readBalanceAdjustmentsStrict(ensureStorageRoot(), bankNameParts.bankName, { valueChecks: false });
+      } catch (error) {
+        if (!(error instanceof FileValidationError) || error.code !== 'BALANCE_ADJUSTMENT_FILE_UNSAFE') throw error;
+        return createErrorResult({
+          step: '保存余额附加值',
+          message: error.message,
+          errorCode: error.code,
+          detailLines: Array.isArray(error.detailLines) ? error.detailLines : [],
+          originalError: error
+        });
+      }
       const otherTemplateRecords = existingRecords.filter(
         (record) => normalizeCell(record.templateName) !== templateName
       );
@@ -16069,16 +16105,40 @@ let balanceCheckSession = null;
 
 const BALANCE_CHECK_IMPORT_STEP = '导入余额账单';
 
-function createBalanceCheckErrorResult(step, error, context = {}) {
+// 余额校验的报错：界面照常显示原文；写进活动日志与报错文件的摘要、明细、上下文不带完整账号——已知账号（accountValues）
+//   整体替换，其余连续 4 位以上的数字（文件名、渠道名里的账号等）只写位数（AGENTS.md 敏感数据边界）。
+//   成功路径另见 createBalanceCheckLogMask。
+function maskBalanceCheckContextForLog(context, accountValues) {
+  const mask = (value) => {
+    if (typeof value === 'string') return maskAccountLikeTextForLog(value, accountValues);
+    if (Array.isArray(value)) return value.map(mask);
+    return value;
+  };
+  return Object.fromEntries(Object.entries(context && typeof context === 'object' ? context : {})
+    .map(([key, value]) => [key, mask(value)]));
+}
+
+function createBalanceCheckFailureResult(options, accountValues = []) {
+  const detailLines = Array.isArray(options.detailLines) ? options.detailLines : [];
+  return createDetailedErrorResult({
+    ...options,
+    detailLines,
+    persistedDetailLines: detailLines.map((line) => maskAccountLikeTextForLog(line, accountValues)),
+    logMaskValues: accountValues,
+    context: maskBalanceCheckContextForLog(options.context, accountValues)
+  });
+}
+
+function createBalanceCheckErrorResult(step, error, context = {}, accountValues = []) {
   if (error instanceof FileValidationError) {
-    return createDetailedErrorResult({
+    return createBalanceCheckFailureResult({
       step,
       message: error.message,
       errorCode: error.code || 'BALANCE_CHECK_FAILED',
       detailLines: Array.isArray(error.detailLines) ? error.detailLines : [],
       context: { ...context, ...(error.context || {}) },
       originalError: error
-    });
+    }, accountValues);
   }
   return createErrorResult({
     step,
@@ -16086,7 +16146,10 @@ function createBalanceCheckErrorResult(step, error, context = {}) {
     errorCode: 'BALANCE_CHECK_RUNTIME',
     errorType: '系统错误',
     originalError: error,
-    context
+    // 带落盘明细时原始异常的文字同样脱敏（见 createErrorResult）
+    persistedDetailLines: [],
+    logMaskValues: accountValues,
+    context: maskBalanceCheckContextForLog(context, accountValues)
   });
 }
 
@@ -16216,10 +16279,23 @@ function buildBalanceCheckSession(inputFilePaths) {
         detailLines: pendingConflictChannels.map((item) => (
           `渠道「${item.channelName}」：账户号 ${item.conflicts.map((conflict) => conflict.bankAccountId).join('、')}`
         )),
-        context: { channelIds: pendingConflictChannels.map((item) => item.channelId) }
+        context: { channelIds: pendingConflictChannels.map((item) => item.channelId) },
+        // 冲突账户号在界面明细里照常显示，写日志与报错文件时只写位数
+        accountValues: pendingConflictChannels.flatMap((item) => item.conflicts.map((conflict) => conflict.bankAccountId))
       }
     };
   }
+
+  // 币种映射表的英文代码：模板没有映射 Currency（币种取账户映射的兜底币种）时生成配置不加载映射表，这里总是读取
+  const readCurrencyCodes = () => {
+    if (!Array.isArray(currencyMappingCache.mappings)) {
+      if (!fs.existsSync(getCurrencyMappingTablePath())) {
+        throw new FileValidationError('FILE_READ', '未找到币种映射表，请确认文件已放入 assets 目录');
+      }
+      currencyMappingCache.mappings = loadCurrencyMappings(getCurrencyMappingTablePath());
+    }
+    return currencyMappingCache.mappings.map((mapping) => mapping && mapping.englishCode);
+  };
 
   const rows = [];
   const files = [];
@@ -16251,7 +16327,9 @@ function buildBalanceCheckSession(inputFilePaths) {
     const fileRows = extractBalanceStatementRows({
       mappedRows,
       ownerName: config.outputName,
-      fileName: path.basename(filePath)
+      fileName: path.basename(filePath),
+      // 币种须是币种映射表里的代码（只由字母组成的写法在行映射里不查表，见 balance-check extractBalanceStatementRows）
+      currencyCodes: readCurrencyCodes()
     });
     fileRows.forEach((row) => rows.push(row));
     // 原表表头以下的非空行里没有读作余额行的行数（四个字段都为空的说明行、重复表头、表尾的汇总行），导入提示里写明，不静默丢弃。
@@ -16303,14 +16381,14 @@ function registerBalanceCheckHandlers() {
   // 【导入文件】：选择余额账单并解析进内存。只读预检：不写余额、不产生文件。
   ipcMain.handle('balance-check:import', async () => {
     if (!getEnumConfig()) {
-      return createDetailedErrorResult({
+      return createBalanceCheckFailureResult({
         step: BALANCE_CHECK_IMPORT_STEP,
         message: MISSING_ENUM_MESSAGE,
         errorCode: 'ENUM_MISSING'
       });
     }
     if (database.getSetting('account_mapping_migration_pending') === 'true') {
-      return createDetailedErrorResult({
+      return createBalanceCheckFailureResult({
         step: BALANCE_CHECK_IMPORT_STEP,
         message: '账户映射数据迁移尚未完成，请先打开「账户映射」页面完成数据分配',
         errorCode: 'ACCOUNT_MAPPING_MIGRATION_PENDING'
@@ -16318,7 +16396,7 @@ function registerBalanceCheckHandlers() {
     }
     const channelMigrationPendingMessage = getStatementChannelMigrationPendingMessage();
     if (channelMigrationPendingMessage) {
-      return createDetailedErrorResult({
+      return createBalanceCheckFailureResult({
         step: BALANCE_CHECK_IMPORT_STEP,
         message: channelMigrationPendingMessage,
         errorCode: 'STATEMENT_CHANNEL_MIGRATION_PENDING'
@@ -16337,7 +16415,10 @@ function registerBalanceCheckHandlers() {
 
     try {
       const built = buildBalanceCheckSession(inputFilePaths);
-      if (built.error) return createDetailedErrorResult(built.error);
+      if (built.error) {
+        const { accountValues = [], ...errorOptions } = built.error;
+        return createBalanceCheckFailureResult(errorOptions, accountValues);
+      }
       balanceCheckSession = built.session;
       const { files, rows } = built.session;
       const invalidRowCount = rows.filter((row) => row.invalidReason).length;
@@ -16392,15 +16473,13 @@ function registerBalanceCheckHandlers() {
     } catch (error) {
       staleReason = error instanceof FileValidationError ? error.message : '余额账单无法重新读取';
     }
-    if (staleReason) {
-      return {
-        status: 'error',
-        errorCode: 'BALANCE_CHECK_SESSION_STALE',
-        message: '导入之后，余额账单文件、余额账单模板或账户映射有变化，本次没有比对、也没有写入余额；'
-          + `请重新导入余额账单后再点击【开始运行】（${staleReason}）`
-      };
-    }
     const maskForLog = createBalanceCheckLogMask(session);
+    if (staleReason) {
+      const message = '导入之后，余额账单文件、余额账单模板或账户映射有变化，本次没有比对、也没有写入余额；'
+        + `请重新导入余额账单后再点击【开始运行】（${staleReason}）`;
+      // 原因里可能带文件名、渠道名：界面状态框转写活动日志时用脱敏后的摘要
+      return { status: 'error', errorCode: 'BALANCE_CHECK_SESSION_STALE', message, logMessage: maskForLog(message) };
+    }
     try {
       const { results, written } = runBalanceCheck({
         items: consolidateBalanceStatementRows(session.rows),
@@ -16436,7 +16515,7 @@ function registerBalanceCheckHandlers() {
       }
       const result = createBalanceCheckErrorResult('余额校验', error, {
         fileNames: session.files.map((file) => file.fileName)
-      });
+      }, Array.from(new Set(session.rows.map((row) => row.merchantId).filter(Boolean))));
       return written.length
         ? { ...result, message: `${result.message}；失败前已补入 ${written.length} 条余额（未回滚），处理后重新点击【开始运行】即可` }
         : result;
@@ -19058,7 +19137,9 @@ function registerFileHandlers() {
           }
           appendActivityLogEntry({
             level: 'warning',
-            message: '人工补录的期末余额与本次余额不一致，已确认替换',
+            message: `${describeOriginalValueSeedSource(
+              (prepared.confirmedBalanceSeedReplacements || []).map((replacement) => replacement.generationMethod)
+            )}的期末余额与本次余额不一致，已确认替换`,
             details: [
               `模板名：${pendingPrompt.templateName || 'N/A'}`,
               ...(prepared.confirmedBalanceSeedReplacements || []).map(formatBalanceSeedReplaceLine)

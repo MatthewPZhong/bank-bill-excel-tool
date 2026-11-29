@@ -59,9 +59,21 @@ function readBalanceAdjustments(storageRoot, bankName) {
   }
 }
 
+// 生效日期须是 YYYY-MM-DD 且是真实存在的日期：扣回附加值按字符串比较生效日期与账单日期（resolveBalanceAdjustment）。
+function isValidEffectiveDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 // 无损读取（v3.2.24 余额校验）：readBalanceAdjustments 在文件损坏、内容不是记录数组时返回空数组，并跳过读不出来的记录，
 //   与「确实没有附加值」无法区分；比对余额时按零附加值算会给出错误的一致 / 不一致。这里遇到这些情况报错。
-function readBalanceAdjustmentsStrict(storageRoot, bankName) {
+//   【余额附加值】页面的读取与保存也用它（valueChecks: false）：页面只显示读得出来的记录，保存会把其余内容覆盖掉。
+// valueChecks（余额校验用，默认开）：附加值不是有限数值、生效日期不是有效的 YYYY-MM-DD 的记录同样报错——前者算出非有限的
+//   差额，后者按字符串比较时会错误地参与或跳过扣回。这类记录页面读得出来，可以在页面上改正。
+function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
   if (!fs.existsSync(filePath)) return [];
   let parsed;
@@ -73,15 +85,26 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName) {
   const records = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
     ? readBalanceAdjustments(storageRoot, bankName)
     : null;
-  if (!records || records.length !== parsed.length) {
-    throw new FileValidationError(
-      'BALANCE_ADJUSTMENT_FILE_UNSAFE',
-      '本地余额附加值文件中有无法识别的内容，无法确定应扣回的附加值；请在「设置 → 余额管理」的【余额附加值】中检查后重试',
-      {
-        context: { balanceAdjustmentFilePath: filePath },
-        detailLines: [`余额附加值文件：${filePath}`]
-      }
-    );
+  const unsafe = (message, problem) => new FileValidationError('BALANCE_ADJUSTMENT_FILE_UNSAFE', message, {
+    context: { balanceAdjustmentFilePath: filePath },
+    detailLines: [`余额附加值文件：${filePath}`, problem]
+  });
+  const unreadableMessage = '本地余额附加值文件中有无法识别的内容，无法确定应扣回的附加值；请先修复该文件或用备份恢复后重试'
+    + '（修复前【余额附加值】页面不能打开和保存，以免覆盖掉无法识别的内容）';
+  if (!records) throw unsafe(unreadableMessage, '文件内容不是余额附加值记录列表');
+  if (records.length !== parsed.length) {
+    throw unsafe(unreadableMessage, `无法识别的记录：${parsed.length - records.length} 条（缺账号、生效日期，或附加值不是数字）`);
+  }
+  if (valueChecks) {
+    const invalid = records.filter((record) => (
+      !Number.isFinite(record.adjustmentValue) || !isValidEffectiveDate(record.effectiveDate)
+    )).length;
+    if (invalid) {
+      throw unsafe(
+        '本地余额附加值中有附加值不是有限数值或生效日期无效的记录，无法确定应扣回的附加值；请在「设置 → 余额管理」的【余额附加值】中改正后重试',
+        `附加值不是有限数值或生效日期不是有效日期（YYYY-MM-DD）的记录：${invalid} 条`
+      );
+    }
   }
   return records;
 }

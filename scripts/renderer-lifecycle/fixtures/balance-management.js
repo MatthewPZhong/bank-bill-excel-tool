@@ -324,6 +324,38 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('bm.errors'), []);
   });
 
+  await test('【余额附加值】：切换渠道后余额还在读取时不开放（账号候选不取上一个渠道的余额记录）；附加值文件读不出来时不能保存', async () => {
+    await setup({ open: false });
+    await js(`bm.seedRecords = [bm.seed('2026-09-02', 'OLD-CHANNEL-ONLY', 'JPY', 5)]; bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.count("seedList") > 0 && !/正在读取/.test(bm.hint())');
+    assert.equal(await js(`bm.q('[data-action="balance-addon"]').disabled`), false);
+    // 切到另一个模板：余额读取未返回前按钮不可用，点击也不读取大账号
+    await js(`bm.read = bm.defer(); bm.next.seedList = bm.read; bm.change(bm.owner(), 'template:2'); void 0;`); await tick();
+    const mappingReads = await js('bm.count("getMappings")');
+    assert.equal(await js(`bm.q('[data-action="balance-addon"]').disabled`), true);
+    await js(`bm.q('[data-action="balance-addon"]').click(); void 0;`); await tick();
+    assert.deepEqual(await js('[bm.count("getMappings"), Boolean(document.querySelector(".balance-addon-card"))]'), [mappingReads, false]);
+    await js(`bm.read.resolve({ status: 'success', owner: { kind: 'template', id: 2, seedFileName: '模板.json' }, records: [] }); void 0;`); await tick();
+    await waitFor(`!bm.q('[data-action="balance-addon"]').disabled`);
+    // 该模板没有大账号、也没有余额记录：只提示，不把上一个渠道的账号列为候选
+    await js(`bm.bigAccounts = {}; bm.q('[data-action="balance-addon"]').click(); void 0;`); await tick(); await tick();
+    assert.match(await js('bm.top().textContent'), /还没有大账号，也没有余额记录/);
+    assert.equal(await js('Boolean(document.querySelector(".balance-addon-card"))'), false);
+    await js(`bm.host.getHandle(bm.top()).close(); void 0;`); await tick();
+
+    // 附加值文件里有读不出来的内容：弹窗提示原因，不能新增与保存
+    await js(`bm.bigAccounts = { 2: [{ merchantId: 'M001', currencies: ['USD'] }] };
+      bm.next.addonList = { status: 'error', errorCode: 'BALANCE_ADJUSTMENT_FILE_UNSAFE', message: '本地余额附加值文件中有无法识别的内容，请先修复该文件或用备份恢复后重试' };
+      bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.top().querySelector(".balance-addon-card")');
+    await tick();
+    assert.match(await js('bm.top().textContent'), /本地余额附加值文件中有无法识别的内容/);
+    assert.deepEqual(await js(`[bm.top().querySelector('[data-action="add-row"]').disabled, bm.top().querySelector('[data-action="done"]').disabled, bm.top().querySelectorAll('tbody tr').length]`), [true, true, 0]);
+    await js(`bm.top().querySelector('[data-action="done"]').click(); void 0;`); await tick();
+    assert.equal(await js('bm.count("addonSave")'), 0);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
   await test('【余额附加值】读取大账号期间切到设置的其他栏：迟到的结果不在别的栏上弹出附加值弹窗；切回后可重新打开', async () => {
     await setup({ open: false });
     await js(`bm.open({ initialTab: 'balances' }); void 0;`);

@@ -44,31 +44,74 @@ function formatDateLabel(date) {
 }
 
 // 余额账单的余额只认明确的金额写法：可带正负号、千分位逗号、小数；整体用括号括起表示负数（会计写法）。
-// 其余写法（科学计数法 1e3、带币种符号或文字、多个小数点等）不猜，返回 null，由调用方记为无法校验：
+// 其余写法（科学计数法 1e3、带币种符号或文字、多个小数点等）不猜，由调用方记为无法校验：
 // 明细映射用的清洗（只留数字、小数点和符号）会把 (1,200.50) 读成正数、把 1e3 读成 13，不能用来确定银行原值。
-function parseStatementBalance(sourceValue) {
-  if (typeof sourceValue === 'number') return Number.isFinite(sourceValue) ? sourceValue : null;
+// 余额按数值保存（余额文件的现有格式）：写法合法但数值存不下全部位数时（100000000000000.01 会存成 …00.02）同样不取，
+// 否则两个不同的余额会被当成同一个。返回 { value, reason }：reason 为 ''、'format'（写法无法确认）或 'precision'（位数存不下）。
+function canonicalDecimalText(unsignedText) {
+  const [integerPart, fractionPart = ''] = unsignedText.split('.');
+  const integer = integerPart.replace(/^0+(?=\d)/, '');
+  const fraction = fractionPart.replace(/0+$/, '');
+  return fraction ? `${integer}.${fraction}` : integer;
+}
+
+function resolveStatementBalance(sourceValue) {
+  if (typeof sourceValue === 'number') {
+    return Number.isFinite(sourceValue) ? { value: sourceValue, reason: '' } : { value: null, reason: 'format' };
+  }
   let text = normalizeCell(sourceValue);
-  if (!text) return null;
+  if (!text) return { value: null, reason: 'format' };
   let negative = false;
   const bracketed = /^[(（]\s*(.*?)\s*[)）]$/.exec(text);
   if (bracketed) {
     negative = true;
     text = bracketed[1];
-    if (/^[+-]/.test(text)) return null;
+    if (/^[+-]/.test(text)) return { value: null, reason: 'format' };
   }
-  if (!/^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(text)) return null;
-  const value = Number(text.replaceAll(',', ''));
-  if (!Number.isFinite(value)) return null;
-  return negative ? -value : value;
+  if (!/^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(text)) return { value: null, reason: 'format' };
+  const plain = text.replaceAll(',', '');
+  const value = Number(plain);
+  if (!Number.isFinite(value)) return { value: null, reason: 'precision' };
+  // 数值转回十进制写法须与原文相同（去掉正负号、前导 0、小数末尾的 0 后比较）
+  if (canonicalDecimalText(plain.replace(/^[+-]/, '')) !== String(Math.abs(value))) return { value: null, reason: 'precision' };
+  return { value: negative ? -value : value, reason: '' };
 }
 
-// 余额文件在磁盘上的文件名（不含目录），Unicode 规整并转小写：渠道「A/B-HK」「A:B-London」都写进 A-B.json，
-// Windows、macOS 默认的文件系统又不区分大小写。同一批余额账单按它判断「是不是同一个余额文件里的同一条记录」。
-function balanceSeedFileKeyOf(ownerName) {
+function parseStatementBalance(sourceValue) {
+  return resolveStatementBalance(sourceValue).value;
+}
+
+// 写进结果表与说明的原文最多这么长（异常单元格可以有三万多个字符；Excel 单元格上限 32767，超出时整份结果写不出来）。
+const QUOTED_TEXT_LIMIT = 80;
+
+function quoteOriginal(text) {
+  const value = String(text === null || text === undefined ? '' : text);
+  return value.length <= QUOTED_TEXT_LIMIT ? value : `${value.slice(0, QUOTED_TEXT_LIMIT)}…（共 ${value.length} 个字符）`;
+}
+
+// 币种映射表里的英文代码（规整为大写）→ 表里的写法。余额校验的币种必须是表里的代码：只由字母组成的写法（ZZZ、US Dollars、
+// 小写 usd）在行映射里原样通过、不查表（见 file-service resolveCurrencyValue），直接使用会放行不存在的币种，
+// 小写 usd 还会绕过已有的 USD 记录另补一条。
+function buildCurrencyCodeLookup(currencyCodes) {
+  const lookup = new Map();
+  (Array.isArray(currencyCodes) ? currencyCodes : []).forEach((code) => {
+    const text = normalizeCell(code);
+    if (text && !lookup.has(text.toUpperCase())) lookup.set(text.toUpperCase(), text.toUpperCase());
+  });
+  return lookup;
+}
+
+// 余额文件在磁盘上的文件名（不含目录）：渠道「A/B-HK」「A:B-London」都写进 A-B.json，是同一个余额文件。
+function balanceSeedFileNameOf(ownerName) {
   const bankName = splitTemplateName(ownerName).bankName;
   if (!bankName) return '';
-  return path.basename(getBalanceSeedFilePath('', bankName)).normalize('NFC').toLowerCase();
+  return path.basename(getBalanceSeedFilePath('', bankName));
+}
+
+// 文件名按 Unicode 规整并转小写：Windows、macOS 默认的文件系统不区分大小写，只有大小写或字符写法不同的两个文件名在那里
+// 是同一个文件，在区分大小写的文件系统上却是两个。同一批里出现这种情况时无法确定，见 consolidateBalanceStatementRows。
+function balanceSeedFileKeyOf(ownerName) {
+  return balanceSeedFileNameOf(ownerName).normalize('NFC').toLowerCase();
 }
 
 function issuesByRowNumber(mappedRows) {
@@ -82,10 +125,14 @@ function issuesByRowNumber(mappedRows) {
   return byRow;
 }
 
+const UNREADABLE_FIELD_LABELS = Object.freeze({ MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' });
+
 // 映射后的行（mappedRows[0] 为目标字段表头，其后每行与 rowMetas 同序）→ 余额账单行。
 // 四个字段全空的行（空白行、表尾说明等映射后无内容的行）不计入；其余有问题的行保留并注明原因，不静默丢弃：
-// 缺字段、日期无效、余额写法无法确认、币种没有匹配到唯一币种、账号等长数字无法核对原值。
-function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
+// 缺字段、源单元格无法确认（Excel 错误值、没有结果的公式、编码有损、文本型工作簿里拿不到原文的数值）、日期无效、
+// 余额写法无法确认或位数存不下、币种不是币种映射表里的代码、按币种取大账号时币种没有维护大账号、长数字无法核对原值。
+// currencyCodes：币种映射表的英文代码；传入时币种须是其中之一（不区分大小写），并统一成大写代码。
+function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currencyCodes }) {
   const rows = Array.isArray(mappedRows) ? mappedRows : [];
   const header = (rows[0] || []).map((value) => normalizeCell(value));
   const indexOf = (field) => header.indexOf(field);
@@ -95,6 +142,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
   const balanceIndex = indexOf('Balance');
   const rowMetas = Array.isArray(rows.rowMetas) ? rows.rowMetas : [];
   const rowIssues = issuesByRowNumber(rows);
+  const currencyLookup = Array.isArray(currencyCodes) ? buildCurrencyCodeLookup(currencyCodes) : null;
   const cell = (row, index) => (index >= 0 ? row[index] : '');
   const result = [];
 
@@ -102,7 +150,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
     const meta = rowMetas[index] || null;
     const rowNumber = meta && Number.isInteger(Number(meta.sourceRowNumber)) ? Number(meta.sourceRowNumber) : index + 2;
     const merchantId = normalizeCell(cell(row, merchantIndex));
-    const currency = normalizeCell(cell(row, currencyIndex));
+    let currency = normalizeCell(cell(row, currencyIndex));
     const rawDate = cell(row, dateIndex);
     const invalidDateText = meta ? normalizeCell(meta.invalidBillDateText) : '';
     const dateText = invalidDateText || (rawDate instanceof Date ? formatDateLabel(rawDate) : normalizeCell(rawDate));
@@ -111,20 +159,51 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName }) {
       ? meta.sourceBalance
       : cell(row, balanceIndex);
     const balanceText = normalizeCell(sourceBalance);
-    if (!merchantId && !currency && !dateText && !balanceText) return;
+    const unreadableByField = new Map();
+    (meta && Array.isArray(meta.unreadableFields) ? meta.unreadableFields : []).forEach((item) => {
+      if (item && UNREADABLE_FIELD_LABELS[item.field] && !unreadableByField.has(item.field)) {
+        unreadableByField.set(item.field, normalizeCell(item.reason) || '单元格无法读取');
+      }
+    });
+    if (!merchantId && !currency && !dateText && !balanceText && !unreadableByField.size) return;
 
     const parsedDate = dateText && !invalidDateText ? parseDateValue(rawDate) : null;
-    const balance = balanceText ? parseStatementBalance(sourceBalance) : null;
+    const resolvedBalance = balanceText ? resolveStatementBalance(sourceBalance) : { value: null, reason: '' };
+    const balance = resolvedBalance.value;
     const issueTypes = rowIssues.get(rowNumber) || new Set();
     const reasons = [];
-    if (!merchantId) reasons.push('缺账号');
+    unreadableByField.forEach((reason, field) => reasons.push(`${UNREADABLE_FIELD_LABELS[field]}无法确认：${reason}`));
+    if (!merchantId && !unreadableByField.has('MerchantId')) {
+      if (issueTypes.has('currency-big-account-unmapped')) {
+        reasons.push(currency
+          ? `币种「${quoteOriginal(currency)}」未在模板【映射管理】中维护对应的大账号`
+          : '币种为空，无法按币种取大账号');
+      } else {
+        reasons.push('缺账号');
+      }
+    }
     if (issueTypes.has('long-number-unverified')) {
       reasons.push('账号等长数字超出可精确读取的位数，无法确认原值（请把该列设为文本格式后重新导入）');
     }
-    if (!currency) reasons.push('缺币种');
-    else if (issueTypes.has('currency-unmapped')) reasons.push(`币种「${currency}」未在币种映射表中匹配到唯一币种`);
-    if (!parsedDate) reasons.push(dateText ? `日期无效（原文「${dateText}」）` : '缺日期');
-    if (balance === null) reasons.push(balanceText ? `余额写法无法确认（原文「${balanceText}」）` : '缺余额');
+    if (!unreadableByField.has('Currency')) {
+      if (!currency) {
+        reasons.push('缺币种');
+      } else if (issueTypes.has('currency-unmapped')) {
+        reasons.push(`币种「${quoteOriginal(currency)}」未在币种映射表中匹配到唯一币种`);
+      } else if (currencyLookup) {
+        const code = currencyLookup.get(currency.toUpperCase());
+        if (code) currency = code;
+        else reasons.push(`币种「${quoteOriginal(currency)}」不是币种映射表里的币种代码`);
+      }
+    }
+    if (!parsedDate && !unreadableByField.has('BillDate')) {
+      reasons.push(dateText ? `日期无效（原文「${quoteOriginal(dateText)}」）` : '缺日期');
+    }
+    if (balance === null && !unreadableByField.has('Balance')) {
+      if (!balanceText) reasons.push('缺余额');
+      else if (resolvedBalance.reason === 'precision') reasons.push(`余额超出可精确保存的位数（原文「${quoteOriginal(balanceText)}」）`);
+      else reasons.push(`余额写法无法确认（原文「${quoteOriginal(balanceText)}」）`);
+    }
 
     result.push({
       ownerName: normalizeCell(ownerName),
@@ -196,23 +275,50 @@ function baseItem(row, rows) {
 
 // 同一余额文件 + 账号 + 币种 + 日期 的多行：余额数值完全相同才合并为一条；有任何不同则各行都记为无法校验，不比对、不写入。
 // （这里不用校验容差：100 与 100.004 合并后补入哪一个取决于行的先后顺序。）
+// 同一批里两个渠道的余额文件名只有大小写或字符写法不同（Bank.json / BANK.json）时，这些行都记为无法校验：在区分大小写的
+// 文件系统上它们是两个文件，按同一个文件读写会把余额写进另一家银行的文件；分开导入时各按自己的文件读写，两种文件系统上都对。
 function consolidateBalanceStatementRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const ownersByFileNameByKey = new Map();
+  list.forEach((row) => {
+    const key = balanceSeedFileKeyOf(row.ownerName);
+    if (!key) return;
+    if (!ownersByFileNameByKey.has(key)) ownersByFileNameByKey.set(key, new Map());
+    const ownersByFileName = ownersByFileNameByKey.get(key);
+    const seedFileName = balanceSeedFileNameOf(row.ownerName);
+    if (!ownersByFileName.has(seedFileName)) ownersByFileName.set(seedFileName, row.ownerName);
+  });
+  const fileNameConflictOf = (row) => {
+    const ownersByFileName = ownersByFileNameByKey.get(balanceSeedFileKeyOf(row.ownerName));
+    if (!ownersByFileName || ownersByFileName.size < 2) return '';
+    return `渠道${Array.from(ownersByFileName.values(), (name) => `「${quoteOriginal(name)}」`).join('')}的余额文件名只有大小写或字符写法不同`
+      + `（${Array.from(ownersByFileName.keys(), quoteOriginal).join('、')}），无法确定是不是同一份余额文件，请按渠道分开导入校验`;
+  };
+
   // 保持首次出现的顺序：无效行原位保留，同键的行归到首行的位置。
   const ordered = [];
   const groups = new Map();
+  // 无法校验的行里账号、币种、日期齐全的：同键的其他行也不能补入（这一行的余额没读出来，不知道与它们是否相同）
+  const invalidRowsByKey = new Map();
+  const keyOf = (row) => JSON.stringify([balanceSeedFileKeyOf(row.ownerName), row.merchantId, row.currency, row.billDate]);
 
-  (Array.isArray(rows) ? rows : []).forEach((row) => {
-    if (row.invalidReason) {
+  list.forEach((row) => {
+    const invalidReason = [row.invalidReason, fileNameConflictOf(row)].filter(Boolean).join('、');
+    if (invalidReason) {
       ordered.push({
         item: {
           ...baseItem(row, [row]),
           statementBalance: row.balance === null ? row.balanceText : row.balance,
-          invalidReason: row.invalidReason
+          invalidReason
         }
       });
+      if (row.merchantId && row.currency && row.billDate) {
+        if (!invalidRowsByKey.has(keyOf(row))) invalidRowsByKey.set(keyOf(row), []);
+        invalidRowsByKey.get(keyOf(row)).push(row);
+      }
       return;
     }
-    const key = JSON.stringify([balanceSeedFileKeyOf(row.ownerName), row.merchantId, row.currency, row.billDate]);
+    const key = keyOf(row);
     let group = groups.get(key);
     if (!group) {
       group = { rows: [] };
@@ -229,6 +335,17 @@ function consolidateBalanceStatementRows(rows) {
       return;
     }
     const [first] = entry.rows;
+    const unconfirmedRows = invalidRowsByKey.get(keyOf(first));
+    if (unconfirmedRows) {
+      const unconfirmed = sourceOf(unconfirmedRows).rowNumber;
+      entry.rows.forEach((row) => {
+        result.push({
+          ...baseItem(row, [row]),
+          invalidReason: `余额账单内同一账号、币种、日期另有无法确认的行（第 ${unconfirmed} 行），无法确定以哪个余额为准`
+        });
+      });
+      return;
+    }
     if (entry.rows.every((row) => row.balance === first.balance)) {
       result.push(baseItem(first, entry.rows));
       return;
@@ -244,12 +361,20 @@ function consolidateBalanceStatementRows(rows) {
   return result;
 }
 
-function findSeed(seedRecords, item) {
-  return (Array.isArray(seedRecords) ? seedRecords : []).find((record) => (
-    record.merchantId === item.merchantId
-    && record.currency === item.currency
-    && record.billDate === item.billDate
-  )) || null;
+// 余额文件按 账号 + 币种 + 日期 建索引（每个文件只建一次）。同一键有多条记录时（余额管理按 BALANCE_SEED_DUPLICATE 处理的
+// 同一种数据）无法确定按哪一条比对：结果不该取决于文件里的先后顺序，记为无法校验。
+function seedKeyOf(record) {
+  return JSON.stringify([record.merchantId, record.currency, record.billDate]);
+}
+
+function indexSeedRecords(seedRecords) {
+  const index = new Map();
+  (Array.isArray(seedRecords) ? seedRecords : []).forEach((record) => {
+    const key = seedKeyOf(record);
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(record);
+  });
+  return index;
 }
 
 // 生成的记录（账单里的余额 / 通过发生额计算）存的是输出值，已含截至该日的余额附加值：先扣回，按银行原值比对。
@@ -314,9 +439,9 @@ function runBalanceCheck({
   const seedCache = new Map();
   const adjustmentCache = new Map();
   const fileKeyOf = (item) => item.seedFileKey || balanceSeedFileKeyOf(item.ownerName);
-  const seedsOf = (item) => {
+  const seedIndexOf = (item) => {
     const key = fileKeyOf(item);
-    if (!seedCache.has(key)) seedCache.set(key, readSeeds(storageRoot, item.bankName));
+    if (!seedCache.has(key)) seedCache.set(key, indexSeedRecords(readSeeds(storageRoot, item.bankName)));
     return seedCache.get(key);
   };
   const adjustmentsOf = (bankName) => {
@@ -325,6 +450,7 @@ function runBalanceCheck({
   };
 
   const results = new Array(list.length);
+  const seedFileNameByKey = new Map();
   const pendingByFile = new Map();
   list.forEach((item, index) => {
     if (item.invalidReason) {
@@ -335,11 +461,28 @@ function runBalanceCheck({
       results[index] = invalidResult({ ...item, invalidReason: '渠道名称为空，无法确定余额文件' });
       return;
     }
+    // 同一文件键下只按一个文件名读写（consolidateBalanceStatementRows 已把文件名只有大小写不同的行记为无法校验；这里兜底）
+    const seedFileName = balanceSeedFileNameOf(item.ownerName);
+    if (!seedFileNameByKey.has(fileKeyOf(item))) seedFileNameByKey.set(fileKeyOf(item), seedFileName);
+    if (seedFileNameByKey.get(fileKeyOf(item)) !== seedFileName) {
+      results[index] = invalidResult({
+        ...item,
+        invalidReason: `余额文件名「${quoteOriginal(seedFileName)}」与本批另一个渠道的只有大小写或字符写法不同，无法确定是不是同一份余额文件，请按渠道分开导入校验`
+      });
+      return;
+    }
     // 余额附加值在写入前读好：补入时若发现记录已存在要改按已有记录比对，不能到那时才发现附加值文件读不了。
     const adjustments = adjustmentsOf(item.bankName);
-    const existing = findSeed(seedsOf(item), item);
-    if (existing) {
-      results[index] = compareWithSeed(item, existing, adjustments);
+    const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
+    if (existing.length > 1) {
+      results[index] = invalidResult({
+        ...item,
+        invalidReason: `余额管理中该账号、币种、日期有 ${existing.length} 条记录，无法确定按哪一条比对；请在「设置 → 余额管理」中处理重复记录后重新运行`
+      });
+      return;
+    }
+    if (existing.length === 1) {
+      results[index] = compareWithSeed(item, existing[0], adjustments);
       return;
     }
     const key = fileKeyOf(item);
@@ -411,6 +554,14 @@ function blankIfNull(value) {
   return value === null || value === undefined ? '' : value;
 }
 
+// 写进结果表的文本最多这么长（Excel 单元格上限 32767 个字符，超出时整份结果都写不出来）；超出时截断并注明。
+const RESULT_CELL_TEXT_LIMIT = 2000;
+
+function capCellText(value) {
+  if (typeof value !== 'string' || value.length <= RESULT_CELL_TEXT_LIMIT) return value;
+  return `${value.slice(0, RESULT_CELL_TEXT_LIMIT)}…（已截断，共 ${value.length} 个字符）`;
+}
+
 // 结果工作表：首行为表头。账号、币种、日期按文本写出；金额按数值写出。
 function buildBalanceCheckSheetRows(results) {
   const rows = [BALANCE_CHECK_RESULT_HEADERS.slice()];
@@ -429,7 +580,7 @@ function buildBalanceCheckSheetRows(results) {
       result.note || '',
       result.fileName || '',
       result.rowNumber || ''
-    ]);
+    ].map(capCellText));
   });
   return rows;
 }
@@ -440,6 +591,7 @@ module.exports = {
   BALANCE_CHECK_STATUS,
   BALANCE_CHECK_TOLERANCE,
   balanceSeedFileKeyOf,
+  balanceSeedFileNameOf,
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,

@@ -3708,7 +3708,7 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false
+  markErrorValueRows = false, markTextSource = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -3902,6 +3902,10 @@ function readWorkbookRowsUnchecked(filePath, {
       }
       if (container === 'zip') markXlsxSourceEvidence(workbook, targetSheetName, sheet, sheetRange, specialCells);
       else if (container === 'text') markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells);
+    } else if (specialCells && markTextSource && container === 'text') {
+      // v3.2.24 余额校验（markTextSource，须同时 markCells）：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库
+      //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
+      markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells);
     }
     // 下标与 blankrows 读取的行、列一致（行从有效范围首行起、列从首列起），不保留空行时无法对应，不取原文。
     //   取不到原文时保持读取结果（生成时按无法核对原值提示）；容量类错误照常按文件过大处理
@@ -4253,11 +4257,15 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // headerOnly（网银模板读取表头）：只读到第一个有值的行（见 rangeThroughFirstValueRow）
     headerOnly = false,
     // exactSourceText（v3.2.21 B112，网银账单生成）：数据行的长整数换成文件原文、CSV 取 Excel 显示值（见 readWorkbookRowsUnchecked）
-    exactSourceText = false
+    exactSourceText = false,
+    // includeTextSourceMarks（v3.2.24 余额校验，须同时 includeCellMarks）：文本型工作簿的逐格标记另带单元格原文
+    //   （{ sourceText }，见 markTextSourceCells）；其他容器不受影响
+    includeTextSourceMarks = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
-    blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true
+    blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true,
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks)
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;

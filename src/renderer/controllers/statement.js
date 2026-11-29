@@ -53,7 +53,7 @@ function setStatus(message, tone = 'info', options = {}) {
     errorReportReady: state.hasErrorReport,
     detailAlertReady: Boolean(state.detailAlertText),
     manualBalancePromptReady: state.manualBalancePromptReady,
-    manualBalancePromptTitle: ({ gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
+    manualBalancePromptTitle: ({ gap: '点击处理账单日期断档', mismatch: '点击处理余额校验不一致', 'seed-replace': (state.manualBalancePrompt?.replacements||[]).some((item)=>item&&item.generationMethod==='余额账单') ? '点击处理余额替换' : '点击处理人工补录余额替换' })[state.manualBalancePrompt?.reason]
       || (state.manualBalancePrompt?.seedMismatch ? '点击核对上一账单日余额' : ''),
     idleTitle: options.idleTitle ?? getStatusBoxTitle(config.getAccountMappingCount()),
     logMessage: options.logMessage
@@ -387,7 +387,9 @@ async function handleOpenAccountMappings() {
       const succeeded=result.status==='success';
       // 其他操作进行中被拒绝（未执行）：只提示，不改可运行、可导出状态
       if(result.status==='busy'){setStatus(result.message||'其他操作进行中，请稍后重试','error',{errorReportReady:false});return;}
-      if(!succeeded&&result.status!=='cancelled')createModeErrorReportReplaced=true;
+      // 只有主进程确实生成了新的报错文件（errorReportReady）才算替换掉了制作模式的那份；没有生成报告的失败
+      //（如【开始运行】前发现导入内容已变化）不影响原报错的导出入口
+      if(!succeeded&&result.status!=='cancelled'&&result.errorReportReady)createModeErrorReportReplaced=true;
       if(kind==='check-import'&&succeeded){state.balanceCheckImported=true;state.balanceCheckReady=false;}
       if(kind==='check-run'){
         state.balanceCheckReady=succeeded;

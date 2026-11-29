@@ -7,6 +7,7 @@ const {
   BALANCE_SEED_GENERATION_METHODS,
   ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   findPreviousBalanceSeed,
+  describeOriginalValueSeedSource,
   formatBalanceSeedGenerationMethod,
   isOriginalValueSeedMethod,
   readBalanceSeedRecords,
@@ -224,7 +225,10 @@ function balanceMismatchKey({
   ].map((value) => normalizeCell(value)).join('|');
 }
 
-const BALANCE_SEED_REPLACE_CONFIRM_MESSAGE = '人工补录的期末余额与本次余额不一致，请核查或确认替换';
+// 被替换的是余额账单补入的记录时写明来源（v3.2.24，见 describeOriginalValueSeedSource）
+const balanceSeedReplaceConfirmMessage = (replacements) => `${describeOriginalValueSeedSource(
+  replacements.map((replacement) => replacement.generationMethod)
+)}的期末余额与本次余额不一致，请核查或确认替换`;
 const BALANCE_SEED_REPLACE_KEY_PREFIX = 'seed-replace';
 
 // 人工补录替换确认键（按分）：人工补录值或本次余额（原值）变化需重新确认。与断档、不一致键共用确认集合，以前缀区分。
@@ -587,6 +591,8 @@ function deriveBalanceRecords({
             currency: group.currency,
             billDate: dateLabel,
             balanceSource: groupMode === 'calculated' ? 'calculated' : 'statement',
+            // v3.2.24：被替换记录的生成方式（人工录入 / 余额账单），确认提示据此说明来源；不进确认键
+            generationMethod: normalizeCell(manualSeed.generationMethod),
             manualBalance: manualSeed.endBalance,
             balance: originalBalance,
             difference,
@@ -631,7 +637,7 @@ function deriveBalanceRecords({
   }
   // 替换人工补录放在最后：余额本身已确认（或相符）后，才问是否覆盖人工补录。
   if (pendingBalanceSeedReplacements.length) {
-    throw new FileValidationError('BALANCE_SEED_REPLACE_CONFIRM_REQUIRED', BALANCE_SEED_REPLACE_CONFIRM_MESSAGE, {
+    throw new FileValidationError('BALANCE_SEED_REPLACE_CONFIRM_REQUIRED', balanceSeedReplaceConfirmMessage(pendingBalanceSeedReplacements), {
       context: { templateName, bankName: bank.bankName, replacements: pendingBalanceSeedReplacements }
     });
   }

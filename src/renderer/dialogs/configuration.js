@@ -689,21 +689,27 @@
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-seed-replace-card';
       const replacements = Array.isArray(prompt?.replacements) ? prompt.replacements : [];
       const balanceLabel = (item) => (item.balanceSource === 'calculated' ? '计算余额' : '账单余额');
+      // v3.2.24：被替换的记录可能是「余额校验」从余额账单补入的（生成方式「余额账单」），不是人工补录：按来源说明
+      const fromStatement = (item) => item.generationMethod === '余额账单';
+      const sourceLabel = (item) => (fromStatement(item) ? '余额账单补入' : '人工补录');
+      const allSources = replacements.every(fromStatement)
+        ? '余额账单补入'
+        : (replacements.some(fromStatement) ? '人工补录或余额账单补入' : '人工补录');
       const detail = (item) => {
         const adjustment = Number(item.adjustment) || 0;
         const written = adjustment
           ? `（另加余额附加值 ${formatBalanceAmount(adjustment)} 后写入 ${formatBalanceAmount(item.writtenBalance)}）`
           : '';
-        return `${item.billDate}：人工补录余额 ${formatBalanceAmount(item.manualBalance)}，`
+        return `${item.billDate}：${sourceLabel(item)}余额 ${formatBalanceAmount(item.manualBalance)}，`
           + `${balanceLabel(item)} ${formatBalanceAmount(item.balance)}${written}，差额 ${formatBalanceAmount(item.difference, true)}`;
       };
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">人工补录余额将被替换</div>
+          <div class="dialog-title">${allSources}余额将被替换</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="balance-gap-body">
-          <p class="balance-gap-intro">以下账单日已有人工补录的期末余额，与本次生成的余额不一致，共 ${replacements.length} 处：</p>
+          <p class="balance-gap-intro">以下账单日已有${allSources}的期末余额，与本次生成的余额不一致，共 ${replacements.length} 处：</p>
           <ul class="balance-gap-list">
             ${replacements.map((item) => `
               <li class="balance-gap-item">
@@ -713,7 +719,7 @@
             `).join('')}
           </ul>
           <p class="balance-gap-question">请先核查哪一个余额是对的。</p>
-          <p class="balance-gap-warning">确认替换的话，余额账单按本次余额生成，并用它覆盖人工补录的余额，之后导入从它接着计算；不替换请返回核查，余额账单不会生成。</p>
+          <p class="balance-gap-warning">确认替换的话，余额账单按本次余额生成，并用它覆盖${allSources}的余额，之后导入从它接着计算；不替换请返回核查，余额账单不会生成。</p>
         </div>
         <div class="dialog-actions right">
           <button class="secondary-btn small" type="button" data-action="review">返回核查</button>

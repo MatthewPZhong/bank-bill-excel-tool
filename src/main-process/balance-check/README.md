@@ -15,7 +15,11 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 余额的源值（清洗前）记在 `rowMetas[i].sourceBalance`，由 `parseStatementBalance` 按明确的金额写法解析；
 - 账单日期不回退到宽松解析，无法识别的日期原文记在 `rowMetas[i].invalidBillDateText`，该行记为无法校验（不整份拒绝）；
 - 无法核对原值的长数字逐行提示（`long-number-unverified`），币种未匹配提示（`currency-unmapped`）按行号消费；
-- 遇汇总标签停止读取的位置记在 `mappedRows.summaryBreak`，其后还有内容时主进程整份拒绝。
+- 遇汇总标签停止读取的位置记在 `mappedRows.summaryBreak`，其后还有内容时主进程整份拒绝；
+- 四个字段的源单元格是 Excel 错误值、没有结果的公式、编码有损时记在 `rowMetas[i].unreadableFields`，该行记为无法校验（不当成空值、不取兜底币种）；文本型工作簿（网页表格、扩展名为 `.xls` 的分隔符文本）按单元格原文取值（读取层 `includeTextSourceMarks`），拿不到原文的推断数值同样记入 `unreadableFields`；
+- MerchantId 按币种取大账号时，币种没有维护大账号的行逐行提示（`currency-big-account-unmapped`），不整批阻断。
+
+币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，主进程总是读取映射表）：只由字母组成的写法在行映射里不查表，这里不放行；命中的统一成大写代码后再查重、比对、写入。
 
 模板识别：明细账单模板与余额账单模板（`templates.template_type = 'balance'`，必须是渠道子模板）放在一起按表头识别，取最精确的命中后按模式取用（`matchFileToTemplatesByType`）；最精确的命中属于另一类时不读入、提示切换模式。制作网银账单的导入同样处理。
 
@@ -23,11 +27,14 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 
 ## 比对与写入口径（资金相关）
 
-- 键：余额文件（渠道名银行段对应的磁盘文件名，规整并忽略大小写，见 `balanceSeedFileKeyOf`）+ 账号 + 币种 + 日期。同键多行余额数值完全相同才合并，否则都记为无法校验。
+- 键：余额文件（渠道名银行段对应的磁盘文件名，见 `balanceSeedFileNameOf` / `balanceSeedFileKeyOf`）+ 账号 + 币种 + 日期。同键多行余额数值完全相同才合并，否则都记为无法校验；同键里有一行本身无法校验时其余行也不补入。同一批里两个渠道的文件名只有大小写或字符写法不同时都记为无法校验（区分大小写的文件系统上是两个文件，不按同一个读写）。
+- 余额按数值保存：`parseStatementBalance` 只取转回十进制写法后与原文相同的数值，存不下全部位数的记为无法校验。
+- 余额文件里同键有多条记录时该条记为无法校验，不取其中一条（与余额管理的 `BALANCE_SEED_DUPLICATE` 同一种数据）。
 - 可比余额：记录的生成方式为「账单里的余额」「通过发生额计算」时先扣回截至该日的余额附加值（生成结果已含附加值）；「人工录入」「余额账单」按原值。与 `statement-generation-business.js` 的 `statementSeedOriginalBalance` 同口径。
 - 差额 = 余额账单余额 − 可比余额，原样写进结果；绝对值小于 0.005 为一致，与 `verifyStatementEndingBalance` 相同。
-- 读取：余额文件用 `readBalanceSeedRecordsStrict`、余额附加值用 `readBalanceAdjustmentsStrict`，文件损坏或有读不出来的记录即报错；全部读取与比对完成后才开始写入。
+- 读取：余额文件用 `readBalanceSeedRecordsStrict`、余额附加值用 `readBalanceAdjustmentsStrict`，文件损坏、有读不出来或写不回去的记录（余额不是有限数值；附加值不是有限数值、生效日期不是有效的 `YYYY-MM-DD`）即报错；全部读取与比对完成后才开始写入。
 - 写入只补缺失：`appendMissingBalanceSeedRecords`，每个余额文件读一次、写一次，只追加文件里没有的记录，归属名为渠道名，生成方式「余额账单」。写入时发现记录已存在则按现有记录比对，不覆盖。重复运行幂等。本模块不调用会覆盖的写入。
+- 落盘（`commitBalanceSeedRecords`）：先把原文件写进 `<余额文件>.补入前备份` 并落盘，再原地改写，成功后删除备份；改写失败时写回原内容。不用「写临时文件再改名」：改名会换掉文件编号，生成链按 `getBalanceSeedFileIdentity` 记着的人工补录保护会失效。备份残留（写回也失败或进程中途退出）时无损读取报错，由用户核对后处理。
 - 「余额账单」记录与「人工录入」同口径（银行原值，可作断档锚点，同日生成结果与之不一致时须确认替换），见 `backend/balance-seed-store.js` 的 `ORIGINAL_VALUE_SEED_GENERATION_METHODS`。
 
 ## IPC
@@ -38,11 +45,11 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 | `balance-check:run` | support-action · balance-seed |
 | `balance-check:export` | support-action · user-document-export |
 
-与余额管理、账户管理一致，不进冻结的任务清单，不登记存档中心：导入只读，运行只写余额文件，结果由用户另存。补入的记录逐条写活动日志（最多 200 条），只写渠道、账号位数、币种和日期，不写完整账号与余额。
+与余额管理、账户管理一致，不进冻结的任务清单，不登记存档中心：导入只读，运行只写余额文件，结果由用户另存。补入的记录逐条写活动日志（最多 200 条），只写渠道、账号位数、币种和日期，不写完整账号与余额。失败路径经 `createBalanceCheckFailureResult` / `createBalanceCheckErrorResult`：界面显示原文，写进活动日志与报错文件的摘要、明细、上下文中已知账号整体替换、其余连续 4 位以上的数字只写位数。结果表里引用的原文与每个单元格都有长度上限（`buildBalanceCheckSheetRows`）。
 
 ## 验证入口
 
-- 单测：`tests/unit/main-process/balance-check.test.js`、`tests/unit/main-process/statement-balance-template.test.js`、`tests/unit/backend/database/template-type.test.js`
+- 单测：`tests/unit/main-process/balance-check.test.js`、`tests/unit/main-process/statement-balance-template.test.js`、`tests/unit/backend/database/template-type.test.js`、`tests/unit/backend/balance-seed-store.test.js`（无损读取、批量补入与落盘、余额附加值两级读取）
 - 生成层口径：`tests/unit/main-process/statement-balance-verify.test.js`（「余额账单种子按银行原值」「红线-回写7b」）、`tests/unit/main-process/statement-balance-gap.test.js`（「断档内的余额账单种子」）
 - 集成：`node scripts/integration/statement-balance-check.js`
 - 界面：`node scripts/test-renderer-lifecycle.js statement-controller balance-management configuration-dialogs`

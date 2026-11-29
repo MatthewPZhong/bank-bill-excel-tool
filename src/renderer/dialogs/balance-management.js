@@ -294,6 +294,12 @@
 
       modalBridge.registerModal(overlay, { onMount: (handle) => api.balanceAdjustment.list(templateName).then((result) => {
         if (!handle.isOpen()) return;
+        // 附加值文件里有读不出来的内容：不显示、不允许保存（页面只显示读得出来的记录，保存会把其余内容覆盖掉）
+        if (result && result.status === 'error') {
+          showFeedback(result.message || '读取余额附加值失败');
+          dialog.querySelectorAll('[data-action="add-row"], [data-action="done"]').forEach((button) => { button.disabled = true; });
+          return;
+        }
         const adjustments = (result && result.adjustments) || [];
         if (adjustments.length) {
           adjustments.forEach((record) => tbody.appendChild(createAddonRow(record)));
@@ -500,7 +506,8 @@
         }));
         currencySelect.value = state.currencyFilter;
         currencySelect.disabled = !state.accountFilter || state.busy;
-        addonButton.disabled = !state.key || state.busy;
+        // 余额读取期间不开放：账号候选要用本渠道的余额记录，此时 state.records 还是上一个渠道的
+        addonButton.disabled = !state.key || state.busy || state.loading;
       }
 
       function closeAccountPanel() {
@@ -840,10 +847,11 @@
       // 【余额附加值】：归属取当前所选渠道 / 模板；账号候选为其大账号与本页已有余额记录的账号。
       async function openBalanceAddon() {
         const option = state.optionByKey.get(state.key);
-        if (!option || state.busy) return;
+        if (!option || state.busy || state.loading) return;
         const handle = paneWriteScope.begin();
         if (!handle) return;
         const visitId = state.visitId;
+        const seedRequestId = state.requestId;
         let bigAccountGroups = [];
         let failure = '';
         try {
@@ -860,6 +868,8 @@
         } finally { paneWriteScope.finish(handle); }
         // 读取期间切到了设置的其他栏（父弹窗仍在最上层）：不在别的栏上弹出本页的附加值弹窗
         if (!paneWriteScope.isCurrent(handle) || !state.active || state.visitId !== visitId || state.key !== option.key) return;
+        // 读取期间余额列表重新加载过（或还在加载）：state.records 不一定是本次所选渠道的，不据此列账号候选
+        if (state.loading || state.requestId !== seedRequestId) return;
         if (failure) {
           showFeedback(failure, 'error');
           return;

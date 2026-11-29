@@ -476,3 +476,177 @@ test('汇总与结果表：列顺序固定，金额为数值，缺省值为空',
   assert.deepEqual(sheet[2].slice(4, 10), [7, '', '', '', '', '余额管理缺失，已补入']);
   assert.deepEqual([sheet[3][1], sheet[3][9], sheet[3][10]], ['', '无法校验', '缺账号']);
 });
+
+// ===== Codex 审查第 2 轮 =====
+
+test('币种须是币种映射表里的代码：只由字母组成的写法不放行，小写统一成表里的代码', () => {
+  const rows = extractBalanceStatementRows({
+    mappedRows: mapped([
+      statementRow('2026-11-27', '6222', 'ZZZ', 1),
+      statementRow('2026-11-27', '6223', 'US Dollars', 2),
+      statementRow('2026-11-27', '6224', 'usd', 3),
+      statementRow('2026-11-27', '6225', 'HKD', 4)
+    ]),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD', 'hkd', '']
+  });
+  assert.deepEqual(rows.map((row) => [row.currency, row.invalidReason]), [
+    ['ZZZ', '币种「ZZZ」不是币种映射表里的币种代码'],
+    ['US Dollars', '币种「US Dollars」不是币种映射表里的币种代码'],
+    ['USD', ''],
+    ['HKD', '']
+  ]);
+  // 币种映射表为空时一律不放行；不传币种代码（直接传入映射结果的调用）不做这项校验
+  assert.match(extractBalanceStatementRows({
+    mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 1)]), ownerName: '中行-上海', fileName: 'a.xlsx', currencyCodes: []
+  })[0].invalidReason, /不是币种映射表里的币种代码/);
+  assert.equal(itemsOf([statementRow('2026-11-27', '6222', 'usd', 1)])[0].currency, 'usd');
+});
+
+test('余额数值存不下全部位数时不取：不把两个不同的余额当成同一个', (t) => {
+  assert.equal(parseStatementBalance('100000000000000.01'), null);
+  assert.equal(parseStatementBalance('100000000000000.02'), 100000000000000.02);
+  assert.equal(parseStatementBalance('9007199254740993'), null);
+  assert.equal(parseStatementBalance('9'.repeat(400)), null);
+  assert.equal(parseStatementBalance('001,234.50'), 1234.5);
+  assert.equal(parseStatementBalance('-0.10'), -0.1);
+  assert.equal(parseStatementBalance('0.00'), 0);
+  const storageRoot = createStorage(t);
+  const items = itemsOf([
+    statementRow('2026-11-27', '6222', 'USD', '100000000000000.01'),
+    statementRow('2026-11-27', '6222', 'USD', '100000000000000.02')
+  ]);
+  assert.deepEqual(items.map((item) => item.invalidReason), [
+    '余额超出可精确保存的位数（原文「100000000000000.01」）',
+    '余额账单内同一账号、币种、日期另有无法确认的行（第 2 行），无法确定以哪个余额为准'
+  ]);
+  const { written } = runBalanceCheck({ items, storageRoot });
+  assert.equal(written.length, 0);
+});
+
+test('源单元格无法确认的字段记为无法校验：不当成没填，也不取兜底值', () => {
+  const rows = extractBalanceStatementRows({
+    // 币种列读成空、账户映射给了兜底币种 HKD；但读取层标明该单元格是 Excel 错误值
+    mappedRows: mapped([
+      statementRow('2026-11-27', '6222', 'HKD', 1),
+      statementRow('2026-11-27', '', 'USD', 2),
+      statementRow('', '', '', '')
+    ], null, {
+      metas: [
+        { unreadableFields: [{ field: 'Currency', reason: '单元格是 Excel 错误值（#N/A）' }] },
+        { unreadableFields: [{ field: 'MerchantId', reason: '单元格含无法识别的字符（编码有损）' }, { field: 'Other', reason: '忽略' }] },
+        { unreadableFields: [{ field: 'Balance', reason: '单元格是没有计算结果的公式' }] }
+      ]
+    }),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD', 'HKD']
+  });
+  assert.deepEqual(rows.map((row) => row.invalidReason), [
+    '币种无法确认：单元格是 Excel 错误值（#N/A）',
+    '账号无法确认：单元格含无法识别的字符（编码有损）',
+    // 四个字段读出来都为空、但有单元格无法确认的行不当成空行略过
+    '余额无法确认：单元格是没有计算结果的公式、缺账号、缺币种、缺日期'
+  ]);
+});
+
+test('按币种取大账号：币种没有维护大账号的行记为无法校验并说明原因', () => {
+  const rows = extractBalanceStatementRows({
+    mappedRows: mapped([statementRow('2026-11-27', 'M050', 'USD', 1), statementRow('2026-11-27', '', 'EUR', 2)], null, {
+      issues: [{ type: 'currency-big-account-unmapped', rowNumber: 3, rawValue: 'EUR' }]
+    }),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD', 'EUR']
+  });
+  assert.deepEqual(rows.map((row) => row.invalidReason), ['', '币种「EUR」未在模板【映射管理】中维护对应的大账号']);
+});
+
+test('余额文件名只有大小写不同的两个渠道在同一批里：都记为无法校验，不写进任何一个文件', (t) => {
+  const storageRoot = createStorage(t);
+  const rows = [
+    ...extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6222', 'USD', 1)]), ownerName: 'Bank-HK', fileName: 'a.xlsx' }),
+    ...extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6223', 'USD', 2)]), ownerName: 'BANK-London', fileName: 'b.xlsx' }),
+    ...extractBalanceStatementRows({ mappedRows: mapped([statementRow('2026-11-27', '6224', 'USD', 3)]), ownerName: '中行-上海', fileName: 'c.xlsx' })
+  ];
+  const calls = [];
+  const { results, written } = runBalanceCheck({
+    items: consolidateBalanceStatementRows(rows),
+    storageRoot,
+    appendMissingSeeds: (root, bankName, incoming, options) => {
+      calls.push(bankName);
+      return appendMissingBalanceSeedRecords(root, bankName, incoming, options);
+    }
+  });
+  assert.deepEqual(results.map((result) => result.status), [
+    BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.added
+  ]);
+  assert.match(results[0].note, /渠道「Bank-HK」「BANK-London」的余额文件名只有大小写或字符写法不同（Bank\.json、BANK\.json）.*请按渠道分开导入校验/);
+  assert.deepEqual([calls, written.length], [['中行'], 1]);
+  // 分开导入：各按自己的文件名读写
+  const separate = runBalanceCheck({ items: consolidateBalanceStatementRows(rows.slice(1, 2)), storageRoot, appendMissingSeeds: (root, bankName, incoming, options) => {
+    calls.push(bankName);
+    return appendMissingBalanceSeedRecords(root, bankName, incoming, options);
+  } });
+  assert.deepEqual([separate.results[0].status, calls], [BALANCE_CHECK_STATUS.added, ['中行', 'BANK']]);
+  // 直接传入未经合并的条目时同样不串写
+  const direct = runBalanceCheck({
+    items: [
+      { ownerName: 'Bank-HK', bankName: 'Bank', merchantId: '1', currency: 'USD', billDate: '2026-11-28', statementBalance: 1 },
+      { ownerName: 'BANK-London', bankName: 'BANK', merchantId: '2', currency: 'USD', billDate: '2026-11-28', statementBalance: 2 }
+    ],
+    storageRoot,
+    readSeeds: () => [],
+    readAdjustments: () => [],
+    appendMissingSeeds: (_root, bankName, incoming) => {
+      calls.push(`direct:${bankName}:${incoming.length}`);
+      return { written: incoming.map((item) => ({ incoming: item, record: { ...item } })), existing: [] };
+    }
+  });
+  assert.deepEqual(direct.results.map((result) => result.status), [BALANCE_CHECK_STATUS.added, BALANCE_CHECK_STATUS.invalid]);
+  assert.equal(calls.at(-1), 'direct:Bank:1');
+});
+
+test('余额文件里同一账号、币种、日期有多条记录：记为无法校验，结果不随文件里的先后顺序改变', (t) => {
+  for (const balances of [[100, 200], [200, 100]]) {
+    const storageRoot = createStorage(t);
+    const filePath = getBalanceSeedFilePath(storageRoot, '中行');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(balances.map((endBalance) => ({
+      merchantId: '6222', currency: 'USD', billDate: '2026-11-27', endBalance, templateName: '中行-上海', 生成方式: '人工录入'
+    }))), 'utf8');
+    const before = fs.readFileSync(filePath, 'utf8');
+    const { results, written } = runBalanceCheck({
+      items: itemsOf([statementRow('2026-11-27', '6222', 'USD', 100), statementRow('2026-11-28', '6222', 'USD', 5)]),
+      storageRoot
+    });
+    assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.added]);
+    assert.match(results[0].note, /余额管理中该账号、币种、日期有 2 条记录/);
+    assert.equal(written.length, 1);
+    assert.notEqual(fs.readFileSync(filePath, 'utf8'), before);
+    assert.equal(readBalanceSeedRecords(storageRoot, '中行').filter((record) => record.billDate === '2026-11-27').length, 2);
+  }
+});
+
+test('结果表：异常单元格的超长原文截断后写出，一条异常不让整份结果导不出来', () => {
+  const longText = `X${'9'.repeat(32766)}`;
+  const items = consolidateBalanceStatementRows(extractBalanceStatementRows({
+    mappedRows: mapped([
+      statementRow('2026-11-27', '6222', 'USD', longText),
+      statementRow(longText, '6223', longText, 1),
+      statementRow('2026-11-27', '6224', 'USD', 2)
+    ]),
+    ownerName: '中行-上海',
+    fileName: '余额.xlsx',
+    currencyCodes: ['USD']
+  }));
+  const results = runBalanceCheck({ items, storageRoot: '/不会读写', readSeeds: () => [], readAdjustments: () => [], appendMissingSeeds: (_root, _bank, incoming) => ({
+    written: incoming.map((item) => ({ incoming: item, record: { ...item } })), existing: []
+  }) }).results;
+  assert.match(results[0].note, /^余额写法无法确认（原文「X9{79}…（共 32767 个字符）」）$/);
+  const sheet = buildBalanceCheckSheetRows(results);
+  sheet.forEach((row) => row.forEach((value) => assert.ok(typeof value !== 'string' || value.length < 2100)));
+  assert.match(sheet[1][4], /…（已截断，共 32767 个字符）$/);
+  assert.equal(sheet[3][9], BALANCE_CHECK_STATUS.added);
+});

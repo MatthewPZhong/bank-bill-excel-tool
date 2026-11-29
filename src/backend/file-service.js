@@ -258,7 +258,10 @@ function buildMappedRows({
   //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
   //     原文记在 rowMetas[i].invalidBillDateText，由余额校验把该行记为无法校验；
   //   - 无法核对原文的长数字按行提示（long-number-unverified），不限于有发生额的行；
-  //   - 遇汇总标签停止读取的位置记在 mappedRows.summaryBreak。
+  //   - 遇汇总标签停止读取的位置记在 mappedRows.summaryBreak；
+  //   - 四个字段的源单元格是 Excel 错误值、没有结果的公式、编码有损，或文本型工作簿里拿不到原文的推断数值时，
+  //     记在 rowMetas[i].unreadableFields（[{ field, reason }]）；文本型工作簿拿得到原文的按原文取值；
+  //   - MerchantId 按币种取大账号时，币种没有维护大账号的行逐行提示（currency-big-account-unmapped），不整批阻断。
   balanceStatement = false
 }) {
   // 拿不到 币种 → 大账号 配置时直接拒绝，避免 MerchantId 整列留空静默输出。
@@ -307,7 +310,10 @@ function buildMappedRows({
       exactIsoDates: true,
       exactSourceText: true,
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
-      ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {})
+      ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
+      // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）与文本型工作簿的单元格原文，
+      //   见下方 applyBalanceStatementCellFacts
+      ...(balanceStatement ? { includeCellMarks: true, includeTextSourceMarks: true } : {})
     }
   );
   const sourceHeaders = sourceRows[0] || [];
@@ -1673,8 +1679,80 @@ function buildMappedRows({
     return result.sort((a, b) => (a.seqNo || 0) - (b.seqNo || 0));
   }
 
+  // v3.2.24 余额账单：四个字段实际读取的源列（直接映射的列、逻辑取值的候补列、特征值的筛选源列）
+  function balanceStatementSourceIndexes(mappingValue) {
+    const indexes = new Set();
+    const addField = (field) => {
+      const index = sourceIndexByField.get(field);
+      if (index !== undefined) indexes.add(index);
+    };
+    const addFeatureFilter = (featureFilterId) => {
+      const featureFilter = activeFeatureFilterById.get(featureFilterId);
+      if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) indexes.add(featureFilter.sourceIndex);
+    };
+    normalizeMappingTokens(mappingValue).forEach((token) => {
+      if (token.startsWith(FIXED_FIELD_VALUE_PREFIX)) return;
+      const featureFilterId = parseFeatureFilterToken(token);
+      if (featureFilterId !== null) {
+        addFeatureFilter(featureFilterId);
+        return;
+      }
+      const logicValueFields = parseLogicValueToken(token);
+      if (logicValueFields !== null) {
+        logicValueFields.forEach((field) => {
+          const featureFilterRef = parseLogicValueFeatureFilterRef(field);
+          if (featureFilterRef !== null) addFeatureFilter(featureFilterRef);
+          else addField(field);
+        });
+        return;
+      }
+      addField(token);
+    });
+    return Array.from(indexes);
+  }
+  const balanceStatementSourceColumns = balanceStatement
+    ? orderedTargetFields.map((field) => ({ field, indexes: balanceStatementSourceIndexes(mappingByField[field]) }))
+    : [];
+
+  // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格（映射前调用，会改写 row）。
+  //   - 文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库从文本推断出的值（001234 → 1234、1e3 → 1000）换回单元格原文；
+  //     推断出的数值拿不到原文时该字段记为无法确认。
+  //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
+  //     （币种会落到账户映射的无币种兜底币种），该字段记为无法确认。
+  //   返回 [{ field, reason }]，由余额校验逐行记为无法校验。
+  function applyBalanceStatementCellFacts(row, sourceRowNumber) {
+    const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(sourceRowNumber) : null;
+    const unreadable = [];
+    balanceStatementSourceColumns.forEach(({ field, indexes }) => {
+      indexes.forEach((index) => {
+        const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
+        const hasMark = Boolean(mark) && typeof mark === 'object';
+        if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
+          row[index] = mark.sourceText;
+          return;
+        }
+        let reason = '';
+        if (hasMark && mark.excelError !== undefined) reason = `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
+        else if (hasMark && mark.unknownFormula !== undefined && normalizeCell(row[index]) === '') reason = '单元格是没有计算结果的公式';
+        else if (hasMark && mark.unknownValue === '公式') {
+          // 分隔符文本里的 ="001234" 已按 Excel 显示值读取（见 readers.js parseCsvText）；仍是公式写法的才无法确认
+          if (/^[=@+-]/.test(normalizeCell(row[index]))) reason = '单元格是公式写法，无法确认其值';
+        } else if (hasMark && mark.unknownValue !== undefined) {
+          reason = mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
+        } else if (textInferredValues && typeof row[index] === 'number') {
+          reason = '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
+        }
+        if (reason && !unreadable.some((item) => item.field === field)) unreadable.push({ field, reason });
+      });
+    });
+    return unreadable;
+  }
+
   rows.slice(1).forEach((row, rowIndex) => {
     currentRowFeeFormulaDivisionByZero = false;
+    const balanceStatementUnreadableFields = balanceStatement
+      ? applyBalanceStatementCellFacts(row, rowNumbers[rowIndex + 1] || rowIndex + 2)
+      : null;
     // v3.2.21 B112：映射只从本行取值，行内没有无法核对原文的长数字时不跟踪来源（不为各目标列建记录，release 审查）
     const rowHasUnverifiedLongNumber = row.some(isUnverifiedLongNumber);
     currentRowUnverifiedCells = rowHasUnverifiedLongNumber ? new Map() : null;
@@ -1740,6 +1818,9 @@ function buildMappedRows({
     }
 
     const mainRowMeta = { sourceRowNumber, ...sourceRowKeyMeta };
+    if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
+      mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
+    }
     if (!rowUsesBillSplit) {
       rowMetas.push(mainRowMeta);
     }
@@ -2128,7 +2209,13 @@ function buildMappedRows({
       orderedTargetFields,
       mapping: currencyBigAccountMapping,
       inputFilePath,
-      maskDiagnosticValue: maskRestoredLongIntegers
+      maskDiagnosticValue: maskRestoredLongIntegers,
+      // v3.2.24 余额账单：币种没有维护大账号的行逐行提示（由余额校验记为无法校验），其余行照常；明细账单仍整批阻断
+      ...(balanceStatement ? {
+        onUnmappedRow: ({ rowNumber, currency }) => {
+          issues.push({ type: 'currency-big-account-unmapped', rowNumber, rawValue: maskRestoredLongIntegers(currency) });
+        }
+      } : {})
     });
   }
 

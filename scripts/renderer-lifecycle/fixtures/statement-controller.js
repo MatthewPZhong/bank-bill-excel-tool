@@ -272,6 +272,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(failImport); await tick();
     await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
     assert.deepEqual(await last(), before);
+    // 余额校验里的失败没有生成报错文件（【开始运行】前发现导入内容已变化）：主进程里仍是原来那份，切回后照常可导出
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_CHECK_SESSION_STALE',message:'导入之后，余额账单文件有变化，请重新导入'};
+      document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.deepEqual(await last(), { message: '导入之后，余额账单文件有变化，请重新导入', tone: 'error', report: false });
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await last(), before);
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
   await test('导入分流真实大账号选择窗口，手工余额提示按原结果进入', async () => {

@@ -1159,6 +1159,26 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.handle.isOpen()'), false);
     assert.equal(await js('cfg.applied'), 1);
   });
+  await test('替换确认：被替换的是余额校验从余额账单补入的记录时按来源说明，不说成人工补录', async () => {
+    await setup();
+    await js(REPLACE_PROMPT_JS.replace(`balanceSource:'statement',manualBalance:5000`, `balanceSource:'statement',generationMethod:'余额账单',manualBalance:5000`)
+      .replace(`balanceSource:'calculated',manualBalance:480`, `balanceSource:'calculated',generationMethod:'余额账单',manualBalance:480`));
+    let text = await js('cfg.top().textContent');
+    assert.match(text, /余额账单补入余额将被替换/);
+    assert.match(text, /以下账单日已有余额账单补入的期末余额/);
+    assert.match(text, /2026-09-01：余额账单补入余额 5,000\.00，账单余额 1,100\.00/);
+    assert.match(text, /并用它覆盖余额账单补入的余额/);
+    assert.doesNotMatch(text, /人工补录/);
+    await js(`cfg.top().querySelector('[data-action="review"]').click();`); await tick();
+    // 两种来源都有：逐条按各自的来源，标题与说明并列写明
+    await js(REPLACE_PROMPT_JS.replace(`balanceSource:'calculated',manualBalance:480`, `balanceSource:'calculated',generationMethod:'余额账单',manualBalance:480`));
+    text = await js('cfg.top().textContent');
+    assert.match(text, /人工补录或余额账单补入余额将被替换/);
+    assert.match(text, /2026-09-01：人工补录余额 5,000\.00/);
+    assert.match(text, /2026-09-03：余额账单补入余额 480\.00/);
+    await js(`cfg.top().querySelector('[data-action="review"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
   await test('余额不一致确认后转入人工补录替换：确认框换成替换确认', async () => {
     await setup();
     await js(`${MISMATCH_PROMPT_JS}${REPLACE_PROMPT_JS.replace(/cfg\.handle=[\s\S]*$/, '')}

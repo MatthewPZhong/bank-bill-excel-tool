@@ -1187,6 +1187,8 @@ test('红线-回写7b：同一账单日已有「余额账单」种子且与账�
   assert.equal(first.balance, null, '未确认替换时不出余额表');
   assert.deepEqual(pendingReplacements(first).map((item) => [item.billDate, item.manualBalance, item.balance, item.difference]),
     [['2026-09-01', 5000, 1100, -3900]]);
+  // 替换条目带被替换记录的生成方式：确认框与日志说「余额账单补入」，不说成人工补录
+  assert.deepEqual(pendingReplacements(first).map((item) => item.generationMethod), ['余额账单']);
   assert.deepEqual(seedRows(storageRoot).map((row) => [row[2], row[3], row[4]]),
     [['2026-08-31', 1000, '余额账单'], ['2026-09-01', 5000, '余额账单']], '未确认时余额账单种子不被覆盖');
 

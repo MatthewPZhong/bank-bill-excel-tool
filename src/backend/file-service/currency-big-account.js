@@ -58,7 +58,9 @@ function applyCurrencyBigAccountMapping({
   mapping,
   inputFilePath = '',
   // v3.2.21 B112：报错明细与上下文中的币种原值脱敏（按原文还原的长数字只写位数），匹配仍用原值
-  maskDiagnosticValue = (value) => value
+  maskDiagnosticValue = (value) => value,
+  // v3.2.24 余额账单：传入时未命中的行逐行交给调用方（{ rowNumber, currency }），不整批阻断
+  onUnmappedRow = null
 }) {
   if (!mapping) {
     throw createConfigMissingError('');
@@ -111,6 +113,10 @@ function applyCurrencyBigAccountMapping({
     const sourceRowNumber = rowMetas[index] && rowMetas[index].sourceRowNumber
       ? rowMetas[index].sourceRowNumber
       : index + 2;
+    if (typeof onUnmappedRow === 'function') {
+      onUnmappedRow({ rowNumber: sourceRowNumber, currency: rawCurrency });
+      return;
+    }
     if (!groups.has(currencyKey)) {
       groups.set(currencyKey, { currency: rawCurrency, rowNumbers: [], seenRowNumbers: new Set() });
     }
