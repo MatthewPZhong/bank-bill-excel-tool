@@ -177,3 +177,21 @@ test('模板包还原：归属与模板类型同一事务生效；失败时一�
   assert.deepEqual([typeOf(third.id)[0], typeOf(fourth.id)[0]], ['detail', 'detail']);
   assert.deepEqual([appDb.getTemplate(third.id).channelId || null, appDb.getTemplate(fourth.id).channelId || null], [null, null]);
 });
+
+// 第 4 轮审查：模板包覆盖已有模板时，模板类型与表头在同一事务内写入，不留「新映射、旧类型」的中间状态
+test('覆盖已有模板时随表头写入模板类型：余额模板被明细模板覆盖后即为明细账单；不传类型时不改', () => {
+  const owner = template('渠道主模板');
+  const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
+  const child = template('余额子模板', ['日期', '余额', '账号', '币种']);
+  save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
+  assert.deepEqual(typeOf(child.id), ['balance', 'balance', 'balance']);
+  // 不传类型：保持原类型（单个模板导入等其他调用方不受影响）
+  appDb.upsertTemplate({ name: '余额子模板', sourceFileName: 'x.xlsx', headers: ['日期', '余额', '账号', '币种'] });
+  assert.deepEqual(typeOf(child.id), ['balance', 'balance', 'balance']);
+  appDb.upsertTemplate({ name: '余额子模板', sourceFileName: 'y.xlsx', headers: ['日期', '摘要', '余额'], templateType: TEMPLATE_TYPES.detail });
+  assert.deepEqual(typeOf(child.id), ['detail', 'detail', 'detail']);
+  // 不属于渠道的模板写入余额类型时按明细账单
+  const standalone = template('独立模板');
+  appDb.upsertTemplate({ name: '独立模板', sourceFileName: 'z.xlsx', headers: ['日期', '余额'], templateType: TEMPLATE_TYPES.balance });
+  assert.deepEqual(typeOf(standalone.id), ['detail', 'detail', 'detail']);
+});

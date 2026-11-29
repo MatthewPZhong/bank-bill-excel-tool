@@ -11287,11 +11287,13 @@ function registerTemplateHandlers() {
           if (isBalanceEntry) {
             validateBalanceTemplateMappings(validated.mappings);
           }
+          // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态
           const template = database.upsertTemplate({
             templateKey: entry.templateKey,
             name: entry.name,
             sourceFileName: entry.sourceFileName,
-            headers: entry.headers
+            headers: entry.headers,
+            templateType: isBalanceEntry ? TEMPLATE_TYPES.balance : TEMPLATE_TYPES.detail
           });
 
           const normalizedAmountSplitRules = Array.isArray(entry.amountSplitRules)
@@ -16365,8 +16367,10 @@ function buildBalanceCheckSession(inputFilePaths) {
 //   准确的账号与余额在余额文件（生成方式「余额账单」）和用户导出的校验结果里。渠道名、文件名中的账号同样脱敏。
 const BALANCE_CHECK_LOG_WRITE_LIMIT = 200;
 
+// 本批用到的账号：映射后的账号与映射前的源账号都算（渠道名、文件名、路径里可能出现其中任意一个）
 function balanceCheckSessionAccounts(session) {
-  return Array.from(new Set((session && Array.isArray(session.rows) ? session.rows : []).map((row) => row.merchantId).filter(Boolean)));
+  return Array.from(new Set((session && Array.isArray(session.rows) ? session.rows : [])
+    .flatMap((row) => [row.merchantId, row.sourceMerchantId]).filter(Boolean)));
 }
 
 function createBalanceCheckLogMask(session) {

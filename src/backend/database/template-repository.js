@@ -163,7 +163,9 @@ function getTemplatesByBankName(db, bankName) {
     });
 }
 
-function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers }) {
+// templateType（v3.2.24 模板包导入）：覆盖已有模板时在同一事务内一并写入模板类型（不属于渠道时按明细账单），表头与映射
+//   被替换后不会留着旧类型（如明细模板覆盖余额模板后中途退出，留下新明细映射、旧余额类型）。不传时不改类型。
+function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType }) {
   const normalizedTemplateKey = normalizeText(templateKey) || randomUUID();
   const now = new Date().toISOString();
   const existingByKey = normalizeText(templateKey)
@@ -192,6 +194,7 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers })
       db.prepare('DELETE FROM template_big_accounts WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_currency_big_accounts WHERE template_id = ?').run(existing.id);
+      if (templateType !== undefined) writeTemplateType(db, existing.id, templateType, { strict: false });
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');

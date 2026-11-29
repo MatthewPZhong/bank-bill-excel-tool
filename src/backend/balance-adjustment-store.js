@@ -73,12 +73,27 @@ function isValidEffectiveDate(value) {
 //   【余额附加值】页面的读取与保存也用它（valueChecks: false）：页面只显示读得出来的记录，保存会把其余内容覆盖掉。
 // valueChecks（余额校验用，默认开）：附加值不是有限数值、生效日期不是有效的 YYYY-MM-DD 的记录同样报错——前者算出非有限的
 //   差额，后者按字符串比较时会错误地参与或跳过扣回。这类记录页面读得出来，可以在页面上改正。
+// 只有明确的「文件不存在」（ENOENT）按没有附加值；目录不可访问、路径上有同名的普通文件（ENOTDIR）、权限不足等读不了的
+//   情况报错，不当成没有附加值。
 function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
-  if (!fs.existsSync(filePath)) return [];
+  let text;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return [];
+    throw new FileValidationError(
+      'BALANCE_ADJUSTMENT_FILE_UNSAFE',
+      '本地余额附加值文件无法读取，无法确定应扣回的附加值；请检查文件和所在文件夹是否可以访问后重试',
+      {
+        context: { balanceAdjustmentFilePath: filePath },
+        detailLines: [`余额附加值文件：${filePath}`, `读取失败：${normalizeCell(error && (error.code || error.message)) || '未知错误'}`]
+      }
+    );
+  }
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    parsed = JSON.parse(text);
   } catch (_error) {
     parsed = null;
   }

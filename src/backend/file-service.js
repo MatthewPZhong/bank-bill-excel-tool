@@ -132,6 +132,7 @@ const {
   writeBalanceWorkbook: writeBalanceWorkbookInternal,
   writeWorkbookRows: writeWorkbookRowsInternal
 } = require('./file-service/writers');
+const { isLosslessDecimalText } = require('./file-service/decimal-text');
 
 function loadCurrencyMappings(filePath) {
   return loadCurrencyMappingsFromMappings(filePath, { readRows });
@@ -1747,27 +1748,38 @@ function buildMappedRows({
       const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
       const hasMark = Boolean(mark) && typeof mark === 'object';
       const value = row[index];
+      if (hasMark && typeof mark.mergedFrom === 'string') {
+        return `单元格在合并单元格里（值只存在合并区域的首格 ${mark.mergedFrom}），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）`;
+      }
       if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
         return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
       }
       if (hasMark && mark.excelError !== undefined) return `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
       if (hasMark && mark.unknownFormula !== undefined && normalizeCell(value) === '') return '单元格是没有计算结果的公式';
       if (hasMark && mark.unknownValue === '公式') {
-        // 分隔符文本里的 ="001234" 已按 Excel 显示值读取（见 readers.js parseCsvText）；仍是公式写法的才无法确认
-        if (/^[=@+-]/.test(normalizeCell(value))) return '单元格是公式写法，无法确认其值';
+        // 分隔符文本里的 ="001234"、="-12.50" 已按 Excel 显示值解包成文本常量（excelTextConstant，见 readers.js parseCsvText）；
+        //   没有解包、仍是公式写法的才无法确认
+        if (!mark.excelTextConstant && /^[=@+-]/.test(normalizeCell(value))) return '单元格是公式写法，无法确认其值';
       } else if (hasMark && mark.unknownValue !== undefined) {
         return mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
       } else if (textInferredValues && typeof value === 'number') {
         return '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
       }
       if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
-      if (field === 'MerchantId' && typeof value === 'number' && hasMark && typeof mark.numberFormatText === 'string'
-        && mark.numberFormatText.replaceAll(',', '') !== String(value)) {
-        return `账号单元格是数值 ${value}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+      // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
+      if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
+        && mark.numberFormatText.trim().replaceAll(',', '') !== mark.numberValueText) {
+        return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
       }
-      if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)
-        && Math.abs(value).toExponential().split('e')[0].replace('.', '').length > 15) {
-        return '单元格的数值超过 Excel 可精确保存的 15 位有效数字，无法确认原值';
+      if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
+        // 文件里的十进制原文按数值保存时被舍入（100000000000000.001 读成 100000000000000）
+        if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
+          const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
+          return `单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认原值`;
+        }
+        if (Math.abs(value).toExponential().split('e')[0].replace('.', '').length > 15) {
+          return '单元格的数值超过 Excel 可精确保存的 15 位有效数字，无法确认原值';
+        }
       }
       return '';
     };
@@ -1915,7 +1927,13 @@ function buildMappedRows({
 
         if (targetField === 'Balance') {
           // 余额可为负：保留符号（映射值已拼成字符串，不能依赖数值分支保号）。
-          if (balanceStatement) mainRowMeta.sourceBalance = rawValue;
+          // 余额账单：单列映射到数值单元格时保留原生数值（拼成字符串后 0.0000001 会变成科学计数法写法 1e-7，被当成文本拒绝）
+          if (balanceStatement) {
+            const balanceParts = textInferredValues
+              ? []
+              : resolveMappedPartsByTokens(mappingTokens, row, currentRowFeatureValues).filter((value) => normalizeCell(value) !== '');
+            mainRowMeta.sourceBalance = balanceParts.length === 1 && typeof balanceParts[0] === 'number' ? balanceParts[0] : rawValue;
+          }
           return sanitizeSignedAmountValue(rawValue);
         }
 
@@ -2012,6 +2030,8 @@ function buildMappedRows({
           if (!originalValue) {
             return '';
           }
+          // v3.2.24 余额账单：记下映射前的源账号（经账户映射换成别的账号后，日志脱敏仍要遮盖它）
+          if (balanceStatement) mainRowMeta.sourceMerchantId = originalValue;
 
           if (Object.prototype.hasOwnProperty.call(accountMappingByBankId, originalValue)) {
             const accountMapping = accountMappingByBankId[originalValue];

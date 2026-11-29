@@ -289,6 +289,31 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.match(afterTemplateImport.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被余额校验期间的报错替换/);
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
+  // Codex 审查第 4 轮：余额校验期间打开过弹窗（模板管理等保存会清掉主进程的报错文件）或离开过本页面，切回时原报错可能已不存在
+  await test('余额校验期间打开过弹窗或离开过页面再切回：不恢复原报错的导出入口；失败的处理明细直接弹窗显示', async () => {
+    await setup();
+    const last = () => js(`({message:statementFixture.feedback.at(-1).message,tone:statementFixture.feedback.at(-1).tone,report:statementFixture.feedback.at(-1).options.errorReportReady})`);
+    const failImport = `statementFixture.next.import={status:'error',message:'导入失败，请导出报错文件查看详情',errorReportReady:true};document.getElementById('importFileBtn').click();`;
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('manageTemplateBtn').click();`); await tick();
+    await js(`statementFixture.host.closeOwner && statementFixture.top() && statementFixture.top().querySelector('button') && statementFixture.top().querySelector('button').click();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    const afterModal = await last();
+    assert.deepEqual([afterModal.tone, afterModal.report], ['error', false]);
+    assert.match(afterModal.message, /^导入失败，请导出报错文件查看详情（余额校验期间的操作可能已清除这份报错文件/);
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.leave();`); await tick();
+    await js(`statementFixture.controller.enter();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.match((await last()).message, /（余额校验期间的操作可能已清除这份报错文件/);
+    // 余额校验失败的处理明细（含备份的完整路径）直接弹窗显示，不依赖报错文件
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_SEED_FILE_UNSAFE',message:'上一次补入余额时中断',
+      detailLines:['余额种子文件：/余额/Bank 6222.json','补入前的备份：/余额/Bank 6222.json.补入前备份'],errorReportReady:true};
+      document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.alerts.at(-1)'), '上一次补入余额时中断\n余额种子文件：/余额/Bank 6222.json\n补入前的备份：/余额/Bank 6222.json.补入前备份');
+    assert.deepEqual(await js('statementFixture.errors'), []);
+  });
   await test('导入分流真实大账号选择窗口，手工余额提示按原结果进入', async () => {
     await setup();
     await js(`statementFixture.next.import={status:'select-big-account',contextId:'fixture-selection',templateId:21,templateName:'测试模板',rows:[{index:0,fileIndex:0,fileName:'fixture.xlsx',sourceRowNumber:1}],expandedBigAccountOptions:[{merchantId:'FIXTURE',currency:'USD'}]};statementFixture.controller.commands.importFile()`); await tick();

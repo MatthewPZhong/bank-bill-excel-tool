@@ -229,6 +229,8 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
       fileName: normalizeCell(fileName),
       rowNumber,
       merchantId,
+      // 映射前的源账号（经账户映射换成别的账号时与 merchantId 不同），只用于日志脱敏
+      sourceMerchantId: meta ? normalizeCell(meta.sourceMerchantId) : '',
       currency,
       billDate: parsedDate ? formatDateLabel(parsedDate) : dateText,
       balance,
@@ -455,7 +457,9 @@ function comparableSeedBalance(seed, balanceAdjustments) {
   };
 }
 
-// 差额 = 余额账单余额 − 可比余额，原样写出（判为一致时也不改成 0，结果表里的数字对得上两列余额）。
+// 差额 = 余额账单余额 − 可比余额，原样写出（判为一致时也不改成 0，结果表里的数字对得上两列余额）。精确差额能无损写成
+//   Excel 数值（往返一致、不超过 15 位有效数字）时为数值，否则为精确的十进制文本（如 1000000000000000 − 0.01 写出
+//   999999999999999.99，不写成舍入后的 1000000000000000）。
 // adjustmentOwnerName：扣回所用的余额附加值来自另一个渠道（记录的归属）时写进说明。
 function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName = '' } = {}) {
   const { comparable, comparableParts, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
@@ -470,11 +474,16 @@ function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName =
     seedBalance: seed.endBalance,
     seedGenerationMethod: formatBalanceSeedGenerationMethod(seed.generationMethod),
     adjustment,
-    difference: Number(difference.text),
+    difference: exactDifferenceValue(difference.text),
     note: adjustment
       ? `余额管理余额已含余额附加值 ${adjustment}${ownerNote}，按扣回后的 ${comparable} 比对`
       : ''
   };
+}
+
+function exactDifferenceValue(text) {
+  const value = Number(text);
+  return isLosslessDecimalText(text, value) && significantDigitCount(value) <= 15 ? value : text;
 }
 
 function invalidResult(item) {
@@ -551,10 +560,7 @@ function runBalanceCheck({
     adjustmentsOf(item.bankName);
     const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
     if (existing.length > 1) {
-      results[index] = invalidResult({
-        ...item,
-        invalidReason: `余额管理中该账号、币种、日期有 ${existing.length} 条记录，无法确定按哪一条比对；请在「设置 → 余额管理」中处理重复记录后重新运行`
-      });
+      results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing.length) });
       return;
     }
     if (existing.length === 1) {
@@ -599,8 +605,13 @@ function runBalanceCheck({
       });
       // 读取比对之后被别处写入了同一条：不覆盖，按现有记录比对。此时可能已写过别的文件，记录归属的余额附加值读不了时
       //   只把这一条记为无法校验，不中断（已写入的记录照常报告）。
-      outcome.existing.forEach(({ incoming, record }) => {
+      outcome.existing.forEach(({ incoming, record, recordCount }) => {
         const item = list[incoming.index];
+        // 补入时重读到的文件里同键有多条（读取比对之后被换成了含重复记录的版本）：与初读时一样按重复记录处理
+        if (Number(recordCount) > 1) {
+          results[incoming.index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(Number(recordCount)) });
+          return;
+        }
         try {
           results[incoming.index] = compareWithOwnedAdjustments(item, record);
         } catch (error) {
@@ -620,6 +631,10 @@ function runBalanceCheck({
   }
 
   return { results, written, backupLeftPaths };
+}
+
+function duplicateSeedReason(count) {
+  return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；请在「设置 → 余额管理」中处理重复记录后重新运行`;
 }
 
 function summarizeBalanceCheckResults(results) {

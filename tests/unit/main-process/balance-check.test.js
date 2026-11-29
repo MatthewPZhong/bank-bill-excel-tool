@@ -743,3 +743,43 @@ test('余额已写入、补入前备份没能删除：照常报告写入的记�
   assert.equal(written.length, 1);
   assert.deepEqual(backupLeftPaths, ['/余额/中行.json.补入前备份']);
 });
+
+// 第 4 轮审查：补入前重读到的文件里同键有多条（读取比对之后被换成含重复记录的版本），与初读时一样按重复记录处理
+test('补入时重读到同键多条记录：记为无法校验，不按其中一条判为一致', () => {
+  const items = itemsOf([statementRow('2026-11-27', '6222', 'USD', 1)]);
+  const { results, written } = runBalanceCheck({
+    items,
+    storageRoot: '/不会读写',
+    readSeeds: () => [],
+    readAdjustments: () => [],
+    appendMissingSeeds: (_root, _bank, incoming) => ({
+      written: [],
+      existing: incoming.map((item) => ({
+        incoming: item, record: { ...item, endBalance: 1, generationMethod: '人工录入' }, recordCount: 2
+      })),
+      backupLeftPath: ''
+    })
+  });
+  assert.equal(written.length, 0);
+  assert.equal(results[0].status, BALANCE_CHECK_STATUS.invalid);
+  assert.match(results[0].note, /有 2 条记录，无法确定按哪一条比对/);
+});
+
+// 第 4 轮审查：精确差额不能无损写成 Excel 数值时按十进制文本写出，不写舍入后的数
+test('差额超出数值可精确保存的位数：结果与结果表里是精确的十进制文本', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'USD', '2026-11-27', 0.01, '人工录入');
+  seed(storageRoot, '6222', 'USD', '2026-11-28', 0.01, '人工录入');
+  const { results } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-27', '6222', 'USD', '1000000000000000'),
+      statementRow('2026-11-28', '6222', 'USD', '1.5')
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, result.difference]), [
+    [BALANCE_CHECK_STATUS.mismatched, '999999999999999.99'],
+    [BALANCE_CHECK_STATUS.mismatched, 1.49]
+  ]);
+  assert.equal(buildBalanceCheckSheetRows(results)[1][8], '999999999999999.99');
+});

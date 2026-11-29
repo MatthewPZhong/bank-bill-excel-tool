@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
+const JSZip = require('jszip');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -597,6 +598,64 @@ async function run() {
     assertEq(importBalanceStatement(database, noCurrencyTemplate.id, spacedFile).map((row) => [row.merchantId, row.currency, row.invalidReason]), [
       ['M030', 'HKD', '']
     ], 'Step9.账号中间有空格时兜底币种取自同一条账户映射');
+
+    // ===== Step 10（Codex 审查第 4 轮）：合并单元格、公式与长整数账号的数字格式、数值原文的位数、原生数值、="-12.50" =====
+    // 币种格纵向合并：第二行读成空白，不能按账户映射的无币种兜底币种（002-BBB 的兜底为 HKD）当成有效币种——与币种是
+    //   Excel 错误值时相同，该行记为无法校验（结果里的币种列照常显示兜底值，说明列写明原因）
+    const mergedFile = path.join(dir, '中行余额账单-合并币种.xlsx');
+    const mergedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', '002-BBB', 'EUR', 1], ['2026-12-03', '002-BBB', '', 2]]);
+    mergedSheet['!merges'] = [XLSX.utils.decode_range('C2:C3')];
+    const mergedBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(mergedBook, mergedSheet, 'Sheet1');
+    XLSX.writeFile(mergedBook, mergedFile);
+    assertEq(importBalanceStatement(database, balanceTemplate.id, mergedFile).map((row) => [row.rowNumber, row.currency, row.invalidReason]), [
+      [2, 'EUR', ''],
+      [3, 'HKD', '币种无法确认：单元格在合并单元格里（值只存在合并区域的首格 C2），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）']
+    ], 'Step10.合并区域覆盖的币种格不按兜底币种');
+
+    // 公式的缓存结果、按文件原文还原的长整数同样按数字格式核对账号
+    const formulaFormatFile = path.join(dir, '中行余额账单-公式账号.xlsx');
+    const formulaFormatSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', 0, 'USD', 3], ['2026-12-02', 0, 'USD', 4]]);
+    formulaFormatSheet.B2 = { t: 'n', v: 1234, f: '1233+1', z: '000000' };
+    formulaFormatSheet.B3 = { t: 'n', v: 12345678901234568, z: '000000000000000000' };
+    const formulaFormatBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(formulaFormatBook, formulaFormatSheet, 'Sheet1');
+    XLSX.writeFile(formulaFormatBook, formulaFormatFile);
+    assertEq(importBalanceStatement(database, balanceTemplate.id, formulaFormatFile).map((row) => [row.rowNumber, /^账号无法确认：账号单元格是数值 \d+，按数字格式显示为「0\d+」/.test(row.invalidReason)]), [
+      [2, true], [3, true]
+    ], 'Step10.公式缓存值与长整数账号按数字格式核对');
+
+    // 数值原文的位数超过数值能保存的（原文 100000000000000.001 读成 100000000000000）：按原文判定无法确认；
+    //   单列映射到数值单元格 0.0000001 按原生数值读取，不当成科学计数法文本
+    const literalFile = path.join(dir, '中行余额账单-数值原文.xlsx');
+    writeXlsx(literalFile, [BALANCE_HEADERS, ['2026-12-02', 'M070', 'USD', 100000000000000], ['2026-12-02', 'M071', 'USD', 0.0000001]]);
+    const literalZip = await JSZip.loadAsync(fs.readFileSync(literalFile));
+    const sheetXmlPath = Object.keys(literalZip.files).find((name) => /^xl\/worksheets\/sheet1\.xml$/.test(name));
+    const sheetXml = await literalZip.file(sheetXmlPath).async('string');
+    assertEq(sheetXml.includes('<v>100000000000000</v>'), true, 'Step10.样例工作表里有待改写的数值原文');
+    literalZip.file(sheetXmlPath, sheetXml.replace('<v>100000000000000</v>', '<v>100000000000000.001</v>'));
+    fs.writeFileSync(literalFile, await literalZip.generateAsync({ type: 'nodebuffer' }));
+    assertEq(importBalanceStatement(database, balanceTemplate.id, literalFile).map((row) => [row.merchantId, row.balance, row.invalidReason]), [
+      ['M070', 100000000000000, '余额无法确认：单元格的数值原文 100000000000000.001 超出可精确保存的位数（读出为 100000000000000），无法确认原值'],
+      ['M071', 0.0000001, '']
+    ], 'Step10.数值原文的位数与原生数值');
+
+    // 分隔符文本里的 ="-12.50" 已解包成文本常量，不再判为公式
+    const negativeCsv = path.join(dir, '中行余额账单-负数文本.csv');
+    fs.writeFileSync(negativeCsv, '日期,账户,币别,日终余额\n2026-12-02,M072,USD,="-12.50"\n', 'utf8');
+    assertEq(importBalanceStatement(database, balanceTemplate.id, negativeCsv).map((row) => [row.merchantId, row.balance, row.invalidReason]), [
+      ['M072', -12.5, '']
+    ], 'Step10.="-12.50" 按文本常量读取');
+
+    // 只有错误值、已保留为无法校验的行不再重复计入表头以下的行数
+    const errorOnlyFile = path.join(dir, '中行余额账单-错误值行计数.xlsx');
+    const errorOnlySheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', 'M073', 'USD', 5], ['', '', '', '']]);
+    errorOnlySheet.D3 = { t: 'e', v: 0x2A, w: '#N/A' };
+    const errorOnlyBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(errorOnlyBook, errorOnlySheet, 'Sheet1');
+    XLSX.writeFile(errorOnlyBook, errorOnlyFile);
+    const errorOnlyRead = readBalanceStatement(database, balanceTemplate.id, errorOnlyFile);
+    assertEq([errorOnlyRead.rows.length, errorOnlyRead.mappedRows.sourceDataRowCount], [2, 2], 'Step10.错误值行只计一次');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

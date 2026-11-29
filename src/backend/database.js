@@ -881,8 +881,8 @@ class AppDatabase {
     return templateRepository.getTemplateByName(this.db, name);
   }
 
-  upsertTemplate({ templateKey = '', name, sourceFileName, headers }) {
-    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers });
+  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType }) {
+    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType });
   }
 
   renameTemplate(templateId, nextName) {

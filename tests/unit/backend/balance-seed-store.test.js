@@ -502,20 +502,97 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.equal(readBalanceSeedRecords(tmpRoot, '工商').length, 2);
   });
 
-  // 落盘时在指定的第几次写入处失败（先写一半内容再抛错，模拟磁盘满）
+  // 落盘时在指定的第几次写入处失败（先写一半内容再抛错，模拟磁盘满）。落盘都经文件句柄按 fs.writeSync 写入
   function failWriteAt(t, failingCalls) {
-    const original = fs.writeFileSync;
+    const original = fs.writeSync;
     let call = 0;
-    t.mock.method(fs, 'writeFileSync', (target, data, ...rest) => {
-      if (typeof target !== 'number') return original(target, data, ...rest);
+    t.mock.method(fs, 'writeSync', (fd, buffer, offset, length, position) => {
       call += 1;
       if (failingCalls.includes(call)) {
-        original(target, String(data).slice(0, 5), ...rest);
+        original(fd, buffer, offset, Math.min(5, length), position);
         throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
       }
-      return original(target, data, ...rest);
+      return original(fd, buffer, offset, length, position);
     });
   }
+
+  // 第 4 轮审查：备份写完、截断前余额文件被改动（同步盘在备份落盘期间写入）时不截断，保留对方写入的内容
+  test('备份落盘期间余额文件被改动：不截断、不写入，保留被改动后的内容，不留备份', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const changed = `${fs.readFileSync(filePath, 'utf8').trimEnd().replace(/\]$/, '')},{"merchantId":"6224","currency":"USD","billDate":"2026-11-25","endBalance":7}]\n`;
+    const originalFsync = fs.fsyncSync;
+    let calls = 0;
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      const result = originalFsync(fd);
+      if ((calls += 1) === 1) fs.writeFileSync(filePath, changed, 'utf8');
+      return result;
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), changed);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
+  });
+
+  test('改写期间余额文件被整个替换：按被改动报错，路径上保留对方的文件，不留备份', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const replacement = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
+    const originalFsync = fs.fsyncSync;
+    let calls = 0;
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      const result = originalFsync(fd);
+      if ((calls += 1) === 2) {
+        fs.writeFileSync(`${filePath}.other`, replacement, 'utf8');
+        fs.renameSync(`${filePath}.other`, filePath);
+      }
+      return result;
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), replacement);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
+  });
+
+  test('首次补入时余额文件被别的程序抢先创建：排他创建失败，按被改动报错，不覆盖也不删除对方的文件', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const other = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
+    const originalOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (target, flag, ...rest) => {
+      if (target === filePath && flag === 'wx') {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, other, 'utf8');
+      }
+      return originalOpen(target, flag, ...rest);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), other);
+  });
+
+  test('补入时文件里同键有多条记录：交回已有记录并带出条数，不追加', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify([
+      { merchantId: '6223', currency: 'USD', billDate: '2026-11-27', endBalance: 5, generationMethod: '人工录入' },
+      { merchantId: '6223', currency: 'USD', billDate: '2026-11-27', endBalance: 1, generationMethod: '人工录入' }
+    ]), 'utf8');
+    const before = fs.readFileSync(filePath, 'utf8');
+    const outcome = appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' });
+    assert.equal(outcome.written.length, 0);
+    assert.equal(outcome.existing.length, 1);
+    assert.equal(outcome.existing[0].recordCount, 2);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+  });
 
   test('补入写到一半失败：原有余额原样恢复，文件身份不变，不留备份', (t) => {
     upsertBalanceSeedRecord(tmpRoot, {
@@ -599,6 +676,19 @@ test.describe('readBalanceAdjustmentsStrict（v3.2.24）', () => {
   };
   const record = (overrides = {}) => ({
     merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 5, templateName: '工商-北京', ...overrides
+  });
+
+  // 第 4 轮审查：只有文件不存在按没有附加值；附加值文件夹的位置是普通文件（ENOTDIR）等读不了的情况报错
+  test('附加值文件读不了（所在文件夹的位置是普通文件）：报错，不按没有附加值处理', () => {
+    const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(path.dirname(filePath)), { recursive: true });
+    fs.writeFileSync(path.dirname(filePath), 'not a directory', 'utf8');
+    assert.throws(
+      () => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('ENOTDIR'))
+    );
+    fs.rmSync(path.dirname(filePath));
+    assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商'), []);
   });
 
   test('读不出来的记录：两级读取都报错（页面读取与保存据此拒绝，不会把它们覆盖掉）', () => {
