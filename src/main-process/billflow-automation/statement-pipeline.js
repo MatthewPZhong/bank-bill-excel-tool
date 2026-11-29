@@ -617,7 +617,10 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
   }
 
   // A 类余额校验（§4.7）：银行余额账单逐行与余额管理（含本次生成、结转）比对；新账号按「余额账单」补入。
-  function checkAgainstBankBalance({ balanceFiles, request, journal, mask }) {
+  //   按日期从早到晚逐日核对：余额管理里没有记录的新账号只在它出现的第一天补入（建起点），补入后立即把区间内余下的
+  //   日期结转上，之后各天按结转出的余额核对——新账号在任务区间内余额有变动而没有对应的交易时判不一致，与按天分别
+  //   投递的结果相同（一次核对全部日期的话，每一天都会被当成首次补入）。
+  function checkAgainstBankBalance({ balanceFiles, scope, request, journal, mask }) {
     const built = runtime.readBalanceStatementFiles(balanceFiles.map((file) => file.filePath));
     if (built.error) {
       // 报错里可能带文件名、账号：除余额管理里已有的账号外，再按这份文件里读到的账号（新账号还不在余额管理里）脱敏
@@ -635,28 +638,55 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       row.invalidReason || (row.billDate >= request.startDate && row.billDate <= request.endDate)
     ));
     const outOfRangeCount = allRows.length - rows.length;
-    const { results } = runBalanceCheck({
-      items: consolidateBalanceStatementRows(rows),
-      storageRoot: storageRoot(),
-      appendMissingSeeds: (root, bankName, records, options) => journal.write(
-        getBalanceSeedFilePath(root, bankName),
-        () => appendMissingBalanceSeedRecords(root, bankName, records, options)
-      )
+    // 先整体归并（同键的重复行、同键里有读不出余额的行等按整份文件判断），再按日期分组；读不出日期的行归在最前
+    const itemsByDate = new Map();
+    consolidateBalanceStatementRows(rows).forEach((item) => {
+      const dateLabel = normalizeCell(item.billDate);
+      if (!itemsByDate.has(dateLabel)) itemsByDate.set(dateLabel, []);
+      itemsByDate.get(dateLabel).push(item);
+    });
+    const results = [];
+    // 本次首次补入的新账号（账号 + 币种）
+    const addedAccounts = new Set();
+    const accountKeyOf = (result) => JSON.stringify([result.merchantId, result.currency]);
+    [...itemsByDate.keys()].sort().forEach((dateLabel) => {
+      const { results: dayResults } = runBalanceCheck({
+        items: itemsByDate.get(dateLabel),
+        storageRoot: storageRoot(),
+        appendMissingSeeds: (root, bankName, records, options) => journal.write(
+          getBalanceSeedFilePath(root, bankName),
+          () => appendMissingBalanceSeedRecords(root, bankName, records, options)
+        )
+      });
+      results.push(...dayResults);
+      const dayAdded = dayResults.filter((result) => result.status === BALANCE_CHECK_STATUS.added);
+      if (!dayAdded.length) return;
+      dayAdded.forEach((result) => addedAccounts.add(accountKeyOf(result)));
+      carryForward({ scope, request, journal });
     });
     const summary = summarizeBalanceCheckResults(results);
     const mismatched = results.filter((result) => result.status === BALANCE_CHECK_STATUS.mismatched);
     if (mismatched.length) {
+      // 新账号首日补入后、之后日期的余额与结转不符：银行余额账单上它的余额变了，而明细里没有它的交易
+      const fromNewAccounts = mismatched.filter((result) => addedAccounts.has(accountKeyOf(result)));
+      const newAccountNote = (result) => (addedAccounts.has(accountKeyOf(result))
+        ? '；该账号是本次首次补入的新账号，余额管理的余额由它首日的银行余额结转而来，明细账单里没有它的交易'
+        : '');
       throw new AutomationTaskError(
         'AUTOMATION_BALANCE_CHECK_MISMATCH',
-        `银行余额账单与生成的余额不一致，共 ${mismatched.length} 条（${summarizeAccounts(mismatched)}），本次未交付、余额管理已还原`,
+        `银行余额账单与生成的余额不一致，共 ${mismatched.length} 条（${summarizeAccounts(mismatched)}），本次未交付、余额管理已还原`
+          + (fromNewAccounts.length
+            ? `；其中 ${fromNewAccounts.length} 条是新账号首日补入之后的余额变动，明细账单里没有对应的交易，请核对该账号的账单是否齐全`
+            : ''),
         {
           detailLines: mismatched.map((result) => (
             `不一致：${result.ownerName} / 账号 ${result.merchantId} / ${result.currency} / ${result.billDate}，`
               + `银行余额账单 ${result.statementBalance}，余额管理 ${result.seedBalance}（${result.seedGenerationMethod}），`
-              + `差额 ${result.difference}${result.note ? `；${result.note}` : ''}`
+              + `差额 ${result.difference}${result.note ? `；${result.note}` : ''}${newAccountNote(result)}`
           )),
           logLines: mismatched.map((result) => (
             `不一致：${describeAccount(result.merchantId, result.currency)}，${result.billDate}，差额 ${result.difference}`
+              + `${addedAccounts.has(accountKeyOf(result)) ? '（新账号首日补入之后）' : ''}`
           ))
         }
       );
@@ -854,7 +884,7 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       }
 
       if (classified.balanceFiles.length) {
-        const checked = checkAgainstBankBalance({ balanceFiles: classified.balanceFiles, request, journal, mask });
+        const checked = checkAgainstBankBalance({ balanceFiles: classified.balanceFiles, scope, request, journal, mask });
         notes.push(`余额校验：一致 ${checked.summary.matched}，缺失已补入 ${checked.summary.added}，无法校验 ${checked.summary.invalid}`
           + `${checked.outOfRangeCount ? `，日期不在任务区间内 ${checked.outOfRangeCount} 行（未校验）` : ''}`);
         checked.invalidLines.forEach((line) => notes.push(line));
@@ -868,7 +898,7 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           resultMessage = `银行余额账单有部分行未参与校验（${unchecked.join('，')}）；其余按账号、币种、日期归并后：`
             + `与生成的余额一致 ${checked.summary.matched} 条，新账号首次补入 ${checked.summary.added} 条（未比对）`;
         }
-        // 银行余额账单补入了新账号的余额：从它有余额的那天起把区间内余下的日期结转上
+        // 银行余额账单补入了新账号的余额：校验里已逐日把区间内余下的日期结转上，这里取最终的结转情况（不会再有新增）
         if (checked.summary.added) carried = carryForward({ scope, request, journal });
       }
 

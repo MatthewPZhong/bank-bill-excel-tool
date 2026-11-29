@@ -447,3 +447,44 @@ test('银行余额账单读不出来：报错里的新账号（还不在余额�
       && error.detailLines.join('\n').includes('NEWACCT9999')
   );
 });
+
+test('A 类多日任务的新账号：只在首日补入建起点，之后各天按结转核对——余额变了而没有交易时判不一致并整体还原', async (t) => {
+  const changed = setup(t, {
+    balanceRows: [
+      ['2026-11-21', A1, 'CNY', 110], ['2026-11-22', A1, 'CNY', 110],
+      // 新账号：两天余额不同，明细里没有它的交易（文件里后一天排在前面，核对顺序按日期不按行序）
+      ['2026-11-22', A2, 'CNY', 80], ['2026-11-21', A2, 'CNY', 50]
+    ]
+  });
+  seed(changed.storageRoot, A1, '2026-11-20', 100);
+  const before = seedsOf(changed.storageRoot);
+  await assert.rejects(
+    changed.run({
+      billType: 'A', startDate: '2026-11-21', endDate: '2026-11-22',
+      transactions: [['2026-11-21', A1, 'CNY', 10]], withBalanceFile: true
+    }),
+    (error) => error.code === 'AUTOMATION_BALANCE_CHECK_MISMATCH'
+      && /共 1 条（\*\*\*\*0002（CNY））/.test(error.message)
+      && /其中 1 条是新账号首日补入之后的余额变动，明细账单里没有对应的交易/.test(error.message)
+      && !error.message.includes(A2)
+      && error.detailLines.some((line) => line.includes(`账号 ${A2}`) && line.includes('2026-11-22')
+        && line.includes('银行余额账单 80') && line.includes('余额管理 50') && line.includes('差额 30'))
+  );
+  assert.deepEqual(seedsOf(changed.storageRoot), before);
+
+  // 两天余额相同：首日补入、次日结转并核对一致；新账号从中间某天才出现时，那一天是它的首日
+  const steady = setup(t, {
+    balanceRows: [
+      ['2026-11-21', A1, 'CNY', 110], ['2026-11-22', A1, 'CNY', 110], ['2026-11-23', A1, 'CNY', 110],
+      ['2026-11-22', A2, 'CNY', 50], ['2026-11-23', A2, 'CNY', 50]
+    ]
+  });
+  seed(steady.storageRoot, A1, '2026-11-20', 100);
+  const result = await steady.run({
+    billType: 'A', startDate: '2026-11-21', endDate: '2026-11-23',
+    transactions: [['2026-11-21', A1, 'CNY', 10]], withBalanceFile: true
+  });
+  assert.deepEqual(seedsOf(steady.storageRoot, A2), [[A2, '2026-11-22', 50, '余额账单'], [A2, '2026-11-23', 50, '自动结转']]);
+  assert.ok(result.notes.includes('余额校验：一致 4，缺失已补入 1，无法校验 0'));
+  assert.equal(result.resultMessage, '');
+});
