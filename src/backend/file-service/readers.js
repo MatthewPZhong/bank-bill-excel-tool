@@ -4105,7 +4105,21 @@ function readWorkbookRowsUnchecked(filePath, {
     if (specialCells && markTextSource && (container !== 'text' || !textContainerValuesInferred(filePath, odsContent))) {
       markNumberDisplayTextCells(sheet, specialCells);
     }
-    const mergedRanges = specialCells && markTextSource && sheetRange ? collectMergedRanges(sheet, sheetRange) : null;
+    let mergedRanges = specialCells && markTextSource && sheetRange ? collectMergedRanges(sheet, sheetRange) : null;
+    // XLSX：读取库不认的合并写法（如单引号的 ref='B2:B3'）按工作表原文补上（Codex 审查第 8 轮）
+    if (mergedRanges && container === 'zip') {
+      const sheetXml = openXlsxSheetXml(filePath, workbook, targetSheetName);
+      const rawMerges = sheetXml ? xlsxSheetMergeRanges(sheetXml.toString('utf8'), /^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/) : null;
+      if (rawMerges && rawMerges.length) {
+        const known = new Set(mergedRanges.map((merge) => XLSX.utils.encode_range(merge)));
+        const extra = rawMerges.filter((ref) => !known.has(ref)).map((ref) => XLSX.utils.decode_range(ref));
+        mergedRanges = mergedRanges.concat(collectMergedRanges({ '!merges': extra }, sheetRange));
+      }
+    }
+    // 数组公式的结果区域（v3.2.24 余额校验，物理坐标）
+    const arrayResultRanges = specialCells && markTextSource && sheetRange
+      ? collectMergedRanges({ '!merges': Array.isArray(scanned.arrayFormulaRanges) ? scanned.arrayFormulaRanges : [] }, sheetRange)
+      : null;
     // XLS：Excel 2007 起的条件格式记录（CF12 等，可以改数字格式）读取库不解析，有这类记录时所有数值单元格都按带条件格式处理
     if (specialCells && markTextSource && container === 'ole2' && sheetRange && hasBiffConditionalFormat12(filePath)) {
       const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet['!data']) ? sheet['!data'] : null);
@@ -4203,6 +4217,7 @@ function readWorkbookRowsUnchecked(filePath, {
       Object.defineProperty(result, 'excelErrorCells', { value: specialCells, enumerable: false });
       Object.defineProperty(result, 'unwritableRanges', { value: unwritableRanges || [], enumerable: false });
       if (mergedRanges) Object.defineProperty(result, 'mergedRanges', { value: mergedRanges, enumerable: false });
+      if (arrayResultRanges && arrayResultRanges.length) Object.defineProperty(result, 'arrayResultRanges', { value: arrayResultRanges, enumerable: false });
     }
     if (sourceText) {
       Object.defineProperty(result, 'sourceText', { value: sourceText, enumerable: false });
@@ -4628,6 +4643,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   const unwritableRanges = includeCellMarks && errorCells && Array.isArray(rawRows.unwritableRanges) ? rawRows.unwritableRanges : null;
   // 合并区域（物理坐标，v3.2.24 余额校验，见 collectMergedRanges）
   const mergedRanges = includeCellMarks && errorCells && Array.isArray(rawRows.mergedRanges) ? rawRows.mergedRanges : null;
+  const arrayResultRanges = includeCellMarks && errorCells && Array.isArray(rawRows.arrayResultRanges) ? rawRows.arrayResultRanges : null;
   // ISO 日期单元格：映射取值改成按原文换算的本工作簿日期系统序号；查重整行保持原值（见 isoTextToSerial）
   const isoDateCells = rawRows.isoDateCells instanceof Map ? rawRows.isoDateCells : null;
   // 读成无效数值的原生日期单元格的原文：行号 → Excel 物理列（A 列为 0）→ 原文，只供报错显示
@@ -4702,6 +4718,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       ...(cellMarks ? { cellMarks } : {}),
       ...(unwritableRanges ? { unwritableRanges } : {}),
       ...(mergedRanges ? { mergedRanges } : {}),
+      ...(arrayResultRanges ? { arrayResultRanges } : {}),
       ...(invalidDateTexts.size ? { invalidDateTexts } : {}),
       // 不按表头定位时整行即全部列：查重的整行同样带错误值 / 未缓存公式标记与物理列偏移
       ...(includeFullRows ? {
@@ -4732,6 +4749,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     if (cellMarks) matched.cellMarks = cellMarks;
     if (unwritableRanges) matched.unwritableRanges = unwritableRanges;
     if (mergedRanges) matched.mergedRanges = mergedRanges;
+    if (arrayResultRanges) matched.arrayResultRanges = arrayResultRanges;
     if (invalidDateTexts.size) matched.invalidDateTexts = invalidDateTexts;
     // 整行第 0 个单元格对应的 Excel 物理列下标（A 列为 0），查重按物理列对齐时使用
     if (includeFullRows) matched.fullColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;

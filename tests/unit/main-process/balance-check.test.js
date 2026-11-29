@@ -282,6 +282,34 @@ test('比对：生成的记录（账单里的余额 / 通过发生额计算）�
   assert.equal(results[2].note, '');
 });
 
+// Codex 审查第 8 轮：「通过发生额计算」生成时附加值按分取整逐日叠加，有超过两位小数的附加值时扣回的金额无法还原，不比对；
+//   「账单里的余额」按累计额原样叠加，照常扣回
+test('比对：附加值有超过两位小数时「通过发生额计算」的记录无法校验，「账单里的余额」照常扣回', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 100.01, '通过发生额计算');
+  seed(storageRoot, '6222', 'USD', '2026-11-25', 100.005, '账单里的余额');
+  seed(storageRoot, '6222', 'USD', '2026-11-20', 50, '通过发生额计算');
+  writeBalanceAdjustments(storageRoot, '中行', [
+    { merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-21', adjustmentValue: 0.005, remark: '', templateName: '中行-上海' }
+  ]);
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-26', '6222', 'USD', 100),
+      statementRow('2026-11-25', '6222', 'USD', 100),
+      statementRow('2026-11-20', '6222', 'USD', 50)
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, result.seedBalance, result.difference]), [
+    [BALANCE_CHECK_STATUS.invalid, 100.01, null],
+    [BALANCE_CHECK_STATUS.matched, 100.005, 0],
+    // 生效日期之前的记录不受影响
+    [BALANCE_CHECK_STATUS.matched, 50, 0]
+  ]);
+  assert.match(results[0].note, /按分取整逐日叠加.*无法还原实际叠加的金额，不比对/);
+  assert.deepEqual(written, []);
+});
+
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {
   const storageRoot = createStorage(t);
   seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');

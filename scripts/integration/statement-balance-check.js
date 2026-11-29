@@ -776,6 +776,41 @@ async function run() {
     writeXlsx(formulaOutsideFile, [BALANCE_HEADERS, ['2026-12-05', 'M103', 'USD', 3]]);
     await editSheetXml(formulaOutsideFile, (xml) => xml.replace('</sheetData>', '<row r="3"><c r="A3"><f>1+1</f></c></row></sheetData>'));
     assertEq(readBalanceStatement(database, balanceTemplate.id, formulaOutsideFile).mappedRows.beyondRangeRowNumbers, [3], 'Step13.范围外的无缓存公式');
+
+    // ===== Step 14（Codex 审查第 8 轮）：数组公式结果区域里没有缓存的格、单引号写法的合并区域、.xls 里的账号公式 =====
+    // C2 写数组公式、结果范围 C2:C3，C3 没有建单元格：读出空白，但不能按 002-BBB 的兜底币种 HKD 当成有效币种
+    const arrayFile = path.join(dir, '中行余额账单-数组公式.xlsx');
+    writeXlsx(arrayFile, [BALANCE_HEADERS, ['2026-12-06', '002-BBB', 'GBP', 1], ['2026-12-07', '002-BBB', 'X', 2]]);
+    await editSheetXml(arrayFile, (xml) => {
+      const edited = xml.replace(/<c r="C2"([^>]*)>/, '<c r="C2"$1><f t="array" ref="C2:C3">IF(1,"GBP")</f>').replace(/<c r="C3"[^>]*>[\s\S]*?<\/c>/, '');
+      assertEq([/<f t="array" ref="C2:C3">/.test(edited), /<c r="C3"/.test(edited)], [true, false], 'Step14.样例只在首格写数组公式');
+      return edited;
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, arrayFile).map((row) => [row.rowNumber, row.currency, row.invalidReason]), [
+      [2, 'GBP', ''],
+      [3, 'HKD', '币种无法确认：单元格在 C2 数组公式的结果区域里、没有缓存的计算结果，无法确认其值']
+    ], 'Step14.数组公式结果区域里没有缓存的币种不取兜底币种');
+    // 合并区域写成 ref='C2:C3'（单引号，读取库不认）：按工作表原文同样记为合并区域
+    const quotedMergeFile = path.join(dir, '中行余额账单-单引号合并.xlsx');
+    const quotedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-06', '002-BBB', 'EUR', 1], ['2026-12-07', '002-BBB', '', 2]]);
+    quotedSheet['!merges'] = [XLSX.utils.decode_range('C2:C3')];
+    const quotedBook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(quotedBook, quotedSheet, 'Sheet1');
+    XLSX.writeFile(quotedBook, quotedMergeFile);
+    await editSheetXml(quotedMergeFile, (xml) => {
+      const edited = xml.replace('<mergeCell ref="C2:C3"/>', "<mergeCell ref='C2:C3'/>");
+      assertEq(edited.includes("<mergeCell ref='C2:C3'/>"), true, 'Step14.样例的合并区域用单引号');
+      return edited;
+    });
+    assertEq(importBalanceStatement(database, balanceTemplate.id, quotedMergeFile).map((row) => [row.rowNumber, /合并单元格里（值只存在合并区域的首格 C2）/.test(row.invalidReason)]), [
+      [2, false], [3, true]
+    ], 'Step14.单引号写法的合并区域同样无法校验');
+    // 扩展名为 .xls 的分隔符文本里账号写成 ="M1"&"05"：读取库读出 M1"&"05（不以等号开头），按原文标记仍是公式
+    const formulaXls = path.join(dir, '中行余额账单-账号公式.xls');
+    fs.writeFileSync(formulaXls, `\uFEFF日期\t账户\t币别\t日终余额\n2026-12-06\t="M1"&"05"\tUSD\t1\n2026-12-06\t="M106"\tUSD\t2\n`, 'utf8');
+    assertEq(importBalanceStatement(database, balanceTemplate.id, formulaXls).map((row) => [row.rowNumber, /公式写法，无法确认其值/.test(row.invalidReason), row.invalidReason === '']), [
+      [2, true, false], [3, false, true]
+    ], 'Step14.分隔符 .xls 的账号公式无法确认，="…" 文本常量照常');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

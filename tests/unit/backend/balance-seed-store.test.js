@@ -440,6 +440,22 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     );
   });
 
+  // 第 8 轮审查：账号写成 JSON 数字、位数存不下（123456789012345678 读成 …680）：补入一条无关记录会改写已有记录的主键，报错不改文件；
+  //   能按原样写回的数字账号照常读取
+  test('账号写成存不下全部位数的 JSON 数字：无损读取报错，补入不改文件', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const content = '[{"merchantId":123456789012345678,"currency":"USD","billDate":"2026-11-26","endBalance":1}]';
+    fs.writeFileSync(filePath, content, 'utf8');
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('账户号、币种或日期写成数字') && line.includes('1 条'))
+    );
+    assert.equal(fs.readFileSync(filePath, 'utf8'), content);
+    fs.writeFileSync(filePath, '[{"merchantId":6222,"currency":"USD","billDate":"2026-11-26","endBalance":1}]', 'utf8');
+    assert.deepEqual(readBalanceSeedRecordsStrict(tmpRoot, '工商').map((record) => record.merchantId), ['6222']);
+  });
+
   // 第 3 轮审查：旧记录的余额原文位数超出数值能精确保存的范围（100000000000000.01 读成 …00.02），只补另一天也会改动它
   test('余额原文存不下全部位数的旧记录：无损读取报错，补入不改文件；可精确保存的写法照常读取', () => {
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');

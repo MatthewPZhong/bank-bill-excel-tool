@@ -138,7 +138,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   const pathModule = require('node:path');
   const makeRows = (beyondRangeRowNumbers = []) => Object.assign([['MerchantId']], { beyondRangeRowNumbers, sourceDataRowCount: 1 });
   let reads = [];
-  const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts'], {
+  const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'], {
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: { listStatementChannelAccountMappingConflicts: () => [] },
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
@@ -165,4 +165,35 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   assert.equal(outside.error.errorCode, 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE');
   assert.match(outside.error.message, /第 5、6 行（共 2 行）在工作表声明的数据范围以外/);
   assert.deepEqual(outside.error.accountValues.sort(), ['AB12CD', 'M001']);
+});
+
+// Codex 审查第 8 轮：同批不同目录下的同名余额账单在结果里的来源可区分；只有文件名不同时照旧只写文件名
+test('余额校验来源名：同名文件从末尾往上带目录直到能区分，其余只写文件名', () => {
+  const { balanceCheckSourceNames } = loadMainFunctions(['balanceCheckSourceNames'], { path: require('node:path') });
+  const names = balanceCheckSourceNames(['/x/A/余额.xlsx', '/x/B/余额.xlsx', '/x/其他.xlsx']);
+  assert.deepEqual(['/x/A/余额.xlsx', '/x/B/余额.xlsx', '/x/其他.xlsx'].map((filePath) => names.get(filePath)),
+    ['A/余额.xlsx', 'B/余额.xlsx', '其他.xlsx']);
+  const deep = balanceCheckSourceNames(['/p/月/余额.xlsx', '/q/月/余额.xlsx']);
+  assert.deepEqual([deep.get('/p/月/余额.xlsx'), deep.get('/q/月/余额.xlsx')], ['p/月/余额.xlsx', 'q/月/余额.xlsx']);
+});
+
+// Codex 审查第 8 轮：模板包归一化会清掉 Currency 的固定值，余额模板的固定币种须在归一化之前按原样拒绝
+test('余额模板包：归一化前按原样拒绝 MerchantId、Currency 的固定值', () => {
+  const { validateBalanceTemplateFixedFields } = loadMainFunctions(['validateBalanceTemplateFixedFields'], {
+    ...CONSTANTS, FIXED_FIELD_VALUE_PREFIX, normalizeCell, FileValidationError,
+    getPrimaryMappedField: (item) => (Array.isArray(item && item.mappedFields) && item.mappedFields[0]) || (item && item.mappedField) || ''
+  });
+  const codeOf = (mappings) => {
+    try {
+      validateBalanceTemplateFixedFields(mappings);
+    } catch (error) {
+      return error.code;
+    }
+    return null;
+  };
+  assert.equal(codeOf(VALID), null);
+  assert.equal(codeOf([...VALID.slice(0, 3), mapping('Currency', `${FIXED_FIELD_VALUE_PREFIX}Currency=USD`)]), 'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED');
+  assert.equal(codeOf([...VALID.slice(0, 2), mapping('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}MerchantId=M1`), mapping('Currency', `${FIXED_FIELD_VALUE_PREFIX}Currency=USD`)]),
+    'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
+  assert.equal(codeOf([...VALID.slice(0, 3), { templateField: 'Currency', mappedField: `${FIXED_FIELD_VALUE_PREFIX}Currency=USD` }]), 'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED');
 });

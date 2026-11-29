@@ -287,6 +287,7 @@ function buildMappedRows({
     excelDateSystem = '1900',
     cellMarks: sourceCellMarks = null,
     mergedRanges: sourceMergedRanges = null,
+    arrayResultRanges: sourceArrayResultRanges = null,
     unwritableRanges: sourceUnwritableRanges = null,
     // v3.2.21：读成无效数值的原生日期单元格原文（行号 → 物理列 → 原文），账单日期报错时显示原文
     invalidDateTexts: sourceInvalidDateTexts = null,
@@ -1737,22 +1738,52 @@ function buildMappedRows({
     });
   }
 
-  // v3.2.24 余额账单：被合并区域覆盖、不是首格的源单元格对应的首格地址（如 C2），否则 ''。按列缓存与该列相交的区域，
-  //   只对实际取值的源单元格查询（不为整片合并区域逐格建标记）
-  const mergedRangesByColumn = new Map();
-  function mergedAnchorOf(sourceRowNumber, physicalColumn) {
-    if (!balanceStatement || !Array.isArray(sourceMergedRanges) || !sourceMergedRanges.length) return '';
-    if (!mergedRangesByColumn.has(physicalColumn)) {
-      mergedRangesByColumn.set(physicalColumn, sourceMergedRanges.filter((merge) => merge.s.c <= physicalColumn && physicalColumn <= merge.e.c));
-    }
-    const r = sourceRowNumber - 1;
-    const hit = mergedRangesByColumn.get(physicalColumn).find((merge) => merge.s.r <= r && r <= merge.e.r
-      && !(merge.s.r === r && merge.s.c === physicalColumn));
-    if (!hit) return '';
-    let columnName = '';
-    for (let n = hit.s.c + 1; n > 0; n = Math.floor((n - 1) / 26)) columnName = String.fromCharCode(65 + ((n - 1) % 26)) + columnName;
-    return `${columnName}${hit.s.r + 1}`;
+  // v3.2.24 余额账单：被区域覆盖、不是首格的源单元格对应的首格地址（如 C2），否则 ''。合并区域与数组公式的结果区域共用。
+  //   按列缓存与该列相交的区域，按起始行排序后二分查找（Codex 审查第 8 轮：逐行线性查找在大量合并区域时是平方级）；
+  //   同一列的区域互相重叠（写法异常）时退回逐个查找。只对实际取值的源单元格查询（不为整片区域逐格建标记）
+  function createRangeAnchorLookup(ranges) {
+    const byColumn = new Map();
+    const columnEntry = (column) => {
+      if (byColumn.has(column)) return byColumn.get(column);
+      const spans = ranges.filter((range) => range.s.c <= column && column <= range.e.c).sort((left, right) => left.s.r - right.s.r);
+      const overlapping = spans.some((range, index) => index > 0 && range.s.r <= spans[index - 1].e.r);
+      const entry = { spans, overlapping };
+      byColumn.set(column, entry);
+      return entry;
+    };
+    return (sourceRowNumber, physicalColumn) => {
+      if (!balanceStatement || !Array.isArray(ranges) || !ranges.length) return '';
+      const { spans, overlapping } = columnEntry(physicalColumn);
+      if (!spans.length) return '';
+      const r = sourceRowNumber - 1;
+      const covers = (range) => range.s.r <= r && r <= range.e.r && !(range.s.r === r && range.s.c === physicalColumn);
+      let hit = null;
+      if (overlapping) {
+        hit = spans.find(covers) || null;
+      } else {
+        let low = 0;
+        let high = spans.length - 1;
+        while (low <= high) {
+          const middle = (low + high) >> 1;
+          if (spans[middle].s.r <= r) {
+            hit = spans[middle];
+            low = middle + 1;
+          } else {
+            high = middle - 1;
+          }
+        }
+        if (hit && !covers(hit)) hit = null;
+      }
+      if (!hit) return '';
+      let columnName = '';
+      for (let n = hit.s.c + 1; n > 0; n = Math.floor((n - 1) / 26)) columnName = String.fromCharCode(65 + ((n - 1) % 26)) + columnName;
+      return `${columnName}${hit.s.r + 1}`;
+    };
   }
+  const mergedAnchorOf = createRangeAnchorLookup(Array.isArray(sourceMergedRanges) ? sourceMergedRanges : []);
+  // 数组公式的结果区域（只有首格写公式）：区域内没有缓存结果的格读取库不建单元格，读出来是空白，不能当成「没填」
+  //   （币种会取账户映射的兜底币种，Codex 审查第 8 轮）
+  const arrayAnchorOf = createRangeAnchorLookup(Array.isArray(sourceArrayResultRanges) ? sourceArrayResultRanges : []);
 
   // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格，返回 [{ field, reason }]，由余额校验逐行记为无法校验。
   //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
@@ -1771,15 +1802,18 @@ function buildMappedRows({
       if (mergedFrom) {
         return `单元格在合并单元格里（值只存在合并区域的首格 ${mergedFrom}），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）`;
       }
+      const arrayFrom = normalizeCell(value) === '' ? arrayAnchorOf(sourceRowNumber, sourceColumnOffset + index) : '';
+      if (arrayFrom) return `单元格在 ${arrayFrom} 数组公式的结果区域里、没有缓存的计算结果，无法确认其值`;
       if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
         return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
       }
       if (hasMark && mark.excelError !== undefined) return `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
       if (hasMark && mark.unknownFormula !== undefined && normalizeCell(value) === '') return '单元格是没有计算结果的公式';
       if (hasMark && mark.unknownValue === '公式') {
-        // 分隔符文本里的 ="001234"、="-12.50" 已按 Excel 显示值解包成文本常量（excelTextConstant，见 readers.js parseCsvText）；
-        //   没有解包、仍是公式写法的才无法确认
-        if (!mark.excelTextConstant && /^[=@+-]/.test(normalizeCell(value))) return '单元格是公式写法，无法确认其值';
+        // 分隔符文本里的 ="001234"、="-12.50" 已按 Excel 显示值解包成文本常量（excelTextConstant，见 readers.js parseCsvText、
+        //   markTextSourceCells）；其余按原文标记为公式的都无法确认——不再看读出来的值是否以 = 开头：扩展名为 .xls 的分隔符文本里
+        //   ="AC"&"01" 被读取库读成 AC"&"01，不以等号开头（Codex 审查第 8 轮）
+        if (!mark.excelTextConstant) return '单元格是公式写法，无法确认其值';
       } else if (hasMark && mark.unknownValue !== undefined) {
         return mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
       } else if (textInferredValues && typeof value === 'number') {

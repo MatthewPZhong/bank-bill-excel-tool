@@ -257,6 +257,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     // 第 7 轮：经月度余额进入余额校验再切回，没有可恢复的反馈时给制作网银账单的提示，不留余额校验的提示
     await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
     assert.equal(await js('statementFixture.feedback.at(-1).message'), '请点击"导入文件"选择网银账单');
+    // 第 8 轮：先生成可导出的账单，再经月度余额进入余额校验、删除模板或渠道后切回：没有状态框快照，导出按钮同样不恢复
+    await js(`statementFixture.next.import={status:'success',message:'生成成功',detailReady:true,balanceReady:true};document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [false, false]);
+    await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [true, true]);
     // 制作网银账单模式下的通知不影响下一次进出余额校验
     await js(`statementFixture.controller.noteManualBalancePromptCleared();`);
     assert.deepEqual(await js('statementFixture.errors'), []);

@@ -329,11 +329,18 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
     throw unsafeBalanceSeedFileError(filePath, '文件不是有效的 UTF-8 编码（有无法识别的字节，写回会改掉其中的账号等原文）');
   }
   const numberSources = new Map();
+  // 写成 JSON 数字的账号、币种、日期（历史或手工维护的文件）：读成字符串时按数值的写法，123456789012345678 变成
+  //   123456789012345680，补入一条无关记录就会改写已有记录的主键（Codex 审查第 8 轮）。原文与数值写法不同的记下来，报错
+  const unstableKeyRecords = new Set();
   let parsed;
   try {
     parsed = JSON.parse(text, function collectEndBalanceSource(key, value, context) {
       if (key === 'endBalance' && typeof value === 'number' && this && typeof this === 'object') {
         numberSources.set(this, context && typeof context.source === 'string' ? context.source : null);
+      }
+      if (['merchantId', 'currency', 'billDate'].includes(key) && typeof value === 'number' && this && typeof this === 'object'
+        && !(context && typeof context.source === 'string' && context.source === String(value))) {
+        unstableKeyRecords.add(this);
       }
       return value;
     });
@@ -355,6 +362,10 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
   )).length;
   if (unwritable) {
     throw unsafeBalanceSeedFileError(filePath, `余额无法按原值写回的记录：${unwritable} 条（不是有限数值，或位数超出可精确保存的范围）`);
+  }
+  const unstableKeys = parsed.filter((record) => unstableKeyRecords.has(record)).length;
+  if (unstableKeys) {
+    throw unsafeBalanceSeedFileError(filePath, `账户号、币种或日期写成数字、按原样写回会改变写法的记录：${unstableKeys} 条（请把这些值改成带引号的文本）`);
   }
   return { records, content };
 }

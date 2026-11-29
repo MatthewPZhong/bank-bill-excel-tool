@@ -10305,6 +10305,25 @@ function validateBalanceTemplateMappings(mappings) {
   }
 }
 
+// 余额账单模板的 MerchantId、Currency 不支持固定值（validateBalanceTemplateMappings 同一规则、同一顺序）；按未归一化的映射原样检查
+function validateBalanceTemplateFixedFields(mappings) {
+  const fixedFields = new Set((Array.isArray(mappings) ? mappings : [])
+    .filter((mapping) => normalizeCell(getPrimaryMappedField(mapping) || (mapping && mapping.mappedField)).startsWith(FIXED_FIELD_VALUE_PREFIX))
+    .map((mapping) => normalizeCell(mapping.templateField)));
+  if (fixedFields.has('MerchantId')) {
+    throw new FileValidationError(
+      'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED',
+      `余额账单模板的 MerchantId 不支持「${MERCHANT_ID_SELF_INPUT_OPTION}」，请映射到账单中的账号列`
+    );
+  }
+  if (fixedFields.has('Currency')) {
+    throw new FileValidationError(
+      'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED',
+      '余额账单模板的 Currency 不支持固定币种，请映射到账单中的币种列，或不映射（取账户映射的无币种兜底币种）'
+    );
+  }
+}
+
 // v3.2.15（§5.3）：v5 模板包——按名称取得或新建渠道，写入渠道映射与冲突，再按条目 channelName 归属。
 //   包内有模板归入、但这些模板第一轮全部被跳过的渠道不还原：渠道层的映射与冲突整体替换，
 //   还原它会改写被跳过模板所在同名渠道的生效映射并清掉待处理冲突（release/v3.2.15 审查）。
@@ -11274,6 +11293,9 @@ function registerTemplateHandlers() {
           });
           // v3.2.24：余额账单模板只导入四个字段的映射，并按保存时的同一规则校验
           const isBalanceEntry = entry.templateType === TEMPLATE_TYPES.balance;
+          // 归一化会清掉 Currency 的固定值（明细账单没有固定币种）：固定币种在归一化之前按原样拒绝，不变成「未映射」后
+          //   改取账户映射的兜底币种（Codex 审查第 8 轮）
+          if (isBalanceEntry) validateBalanceTemplateFixedFields(pickBalanceTemplateMappings(entry.mappings));
           const validated = validateTemplateConfiguration({
             template: draftTemplate,
             mappings: normalizeMappingRows({
@@ -16255,9 +16277,43 @@ function fingerprintBalanceCheckSession({ files, rows }) {
   })).digest('hex');
 }
 
+// 余额账单在结果里的来源名：同一批里文件名都不同时用文件名；同名的（如 A/余额.xlsx 与 B/余额.xlsx）从末尾往上带目录，
+//   直到能区分为止（Codex 审查第 8 轮：只留文件名时两份文件的同一行合并成一个来源，异常结果无法定位原件）
+function balanceCheckSourceNames(filePaths) {
+  const names = new Map();
+  const groups = new Map();
+  filePaths.forEach((filePath) => {
+    const key = path.basename(filePath);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(filePath);
+  });
+  groups.forEach((group, baseName) => {
+    if (group.length === 1) {
+      names.set(group[0], baseName);
+      return;
+    }
+    const segmentsOf = (filePath) => path.resolve(filePath).split(/[\\/]+/).filter(Boolean);
+    const segmentLists = group.map(segmentsOf);
+    const maxDepth = Math.max(...segmentLists.map((segments) => segments.length));
+    let depth = 2;
+    const labelAt = (segments, take) => segments.slice(-take).join('/');
+    while (depth < maxDepth && new Set(segmentLists.map((segments) => labelAt(segments, depth))).size < group.length) depth += 1;
+    const used = new Map();
+    group.forEach((filePath, index) => {
+      let label = labelAt(segmentLists[index], depth);
+      const seen = used.get(label) || 0;
+      used.set(label, seen + 1);
+      if (seen) label = `${label}（第 ${seen + 1} 份）`;
+      names.set(filePath, label);
+    });
+  });
+  return names;
+}
+
 function buildBalanceCheckSession(inputFilePaths) {
   const matched = matchBalanceCheckFiles(inputFilePaths);
   if (matched.error) return { error: matched.error };
+  const sourceNames = balanceCheckSourceNames(matched.matches.map((match) => match.filePath));
 
   const configByTemplateId = new Map();
   const enumCache = {};
@@ -16355,7 +16411,7 @@ function buildBalanceCheckSession(inputFilePaths) {
             context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length },
             // 文件名、渠道名里可能有本批（含这份文件）读到的账号：写日志与报错文件时遮盖，界面照常显示原文
             accountValues: failureAccountValues(extractBalanceStatementRows({
-              mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
+              mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
             }))
           }
         };
@@ -16372,7 +16428,7 @@ function buildBalanceCheckSession(inputFilePaths) {
             errorCode: 'BALANCE_CHECK_ROWS_OUTSIDE_RANGE',
             context: { fileName: path.basename(filePath), outsideRowCount: beyondRange.length },
             accountValues: failureAccountValues(extractBalanceStatementRows({
-              mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
+              mappedRows, ownerName: config.outputName, fileName: sourceNames.get(filePath), currencyCodes: null
             }))
           }
         };
@@ -16380,7 +16436,7 @@ function buildBalanceCheckSession(inputFilePaths) {
       const fileRows = extractBalanceStatementRows({
         mappedRows,
         ownerName: config.outputName,
-        fileName: path.basename(filePath),
+        fileName: sourceNames.get(filePath),
         // 币种须是币种映射表里的代码（只由字母组成的写法在行映射里不查表，见 balance-check extractBalanceStatementRows）
         currencyCodes: readCurrencyCodes()
       });
@@ -16389,7 +16445,7 @@ function buildBalanceCheckSession(inputFilePaths) {
       const sourceRowCount = Number(mappedRows.sourceDataRowCount);
       files.push({
         filePath,
-        fileName: path.basename(filePath),
+        fileName: sourceNames.get(filePath),
         templateName: templateConfig.template.name,
         ownerName: config.outputName,
         rowCount: fileRows.length,
@@ -17372,7 +17428,10 @@ async function handleFilenameMappingImport(prepared) {
             step: '导入网银明细文件',
             message: `文件「${basename}」匹配的是余额账单模板「${balanceCandidates.map((t) => t.name).join('、')}」，请把模式切换为「余额校验」后再导入。已取消本次导入。`,
             errorCode: 'FILENAME_MAPPING_BALANCE_TEMPLATE',
-            context: { fileName: basename, candidateNames: balanceCandidates.map((t) => t.name) },
+            // 余额模板名由用户填写、可能以账号命名：活动日志、报错文件与状态框转写的摘要按落盘口径脱敏（persistedDetailLines），
+            //   界面照常显示原名（Codex 审查第 8 轮）
+            persistedDetailLines: [],
+            context: { fileName: basename, candidateNames: balanceCandidates.map((t) => t.name).join('、') },
             templateName: virtualTemplateName
           });
         }

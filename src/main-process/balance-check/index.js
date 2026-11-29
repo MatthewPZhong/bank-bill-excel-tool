@@ -507,7 +507,28 @@ function comparableSeedBalance(seed, balanceAdjustments) {
 //   Excel 数值（往返一致、不超过 15 位有效数字）时为数值，否则为精确的十进制文本（如 1000000000000000 − 0.01 写出
 //   999999999999999.99，不写成舍入后的 1000000000000000）。
 // adjustmentOwnerName：扣回所用的余额附加值来自另一个渠道（记录的归属）时写进说明。
+// 「通过发生额计算」的记录：生成时余额附加值按分取整、逐日叠加增量（statement-generation-business.js deriveBalanceRecords），
+//   截至该日的附加值里有超过两位小数的，实际叠加的金额与累计额不同、也无法从记录还原（Codex 审查第 7、8 轮）
+function hasSubCentAdjustment(seed, balanceAdjustments) {
+  return (Array.isArray(balanceAdjustments) ? balanceAdjustments : []).some((record) => {
+    if (record.merchantId !== seed.merchantId || record.currency !== seed.currency || record.effectiveDate > seed.billDate) return false;
+    const text = decimalTextOfNumber(Number(record.adjustmentValue));
+    return text === null || (text.split('.')[1] || '').length > 2;
+  });
+}
+
 function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName = '' } = {}) {
+  if (normalizeCell(seed.generationMethod) === BALANCE_SEED_GENERATION_METHODS.calculated && hasSubCentAdjustment(seed, balanceAdjustments)) {
+    return {
+      ...invalidResult({
+        ...item,
+        invalidReason: '余额管理里这条记录是「通过发生额计算」生成的，生成时余额附加值按分取整逐日叠加；截至该日的余额附加值有超过两位小数的，'
+          + '无法还原实际叠加的金额，不比对'
+      }),
+      seedBalance: seed.endBalance,
+      seedGenerationMethod: formatBalanceSeedGenerationMethod(seed.generationMethod)
+    };
+  }
   const { comparable, comparableText, comparableParts, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
   const difference = addDecimals([
     { value: item.statementBalance, sign: 1 },
