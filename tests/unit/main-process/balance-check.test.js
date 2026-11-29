@@ -10,6 +10,7 @@ const test = require('node:test');
 
 const {
   BALANCE_CHECK_RESULT_HEADERS,
+  BALANCE_CHECK_RESULT_ROW_LIMIT,
   BALANCE_CHECK_STATUS,
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
@@ -782,4 +783,43 @@ test('差额超出数值可精确保存的位数：结果与结果表里是精�
     [BALANCE_CHECK_STATUS.mismatched, 1.49]
   ]);
   assert.equal(buildBalanceCheckSheetRows(results)[1][8], '999999999999999.99');
+});
+
+// 第 5 轮审查：结果表与说明里的精度、写不进 Excel 的字符、单表行数上限
+test('结果表：超过 15 位有效数字的余额写精确文本；说明写精确的可比余额；写不进 Excel 的字符转成 [U+FFFF]', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'USD', '2026-11-27', 9007199254740990, '人工录入');
+  seed(storageRoot, '6222', 'USD', '2026-11-28', 1000000000000000, '账单里的余额');
+  writeBalanceAdjustments(storageRoot, '中行', [
+    { merchantId: '6222', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 0.01, remark: '', templateName: '中行-上海' }
+  ]);
+  const { results } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-27', '6222', 'USD', '9007199254740991'),
+      statementRow('2026-11-28', '6222', 'USD', '1000000000000000')
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => [result.status, result.difference]), [
+    [BALANCE_CHECK_STATUS.mismatched, 1],
+    [BALANCE_CHECK_STATUS.mismatched, 0.01]
+  ]);
+  assert.match(results[1].note, /按扣回后的 999999999999999\.99 比对$/);
+  const sheet = buildBalanceCheckSheetRows([...results, { merchantId: 'A\uFFFFB', note: '原文「X\uD800Y」', status: BALANCE_CHECK_STATUS.invalid }]);
+  // 9007199254740990 只有 15 位有效数字，Excel 能精确保存，照常写数值
+  assert.deepEqual([sheet[1][4], sheet[1][5]], ['9007199254740991', 9007199254740990]);
+  assert.deepEqual([sheet[3][1], sheet[3][10]], ['A[U+FFFF]B', '原文「X[U+D800]Y」']);
+});
+
+test('合并后的条数超过结果工作表的行数上限：读取与补入之前拒绝', () => {
+  const items = { length: BALANCE_CHECK_RESULT_ROW_LIMIT + 1 };
+  let touched = false;
+  assert.throws(() => runBalanceCheck({
+    items: Object.assign(new Array(BALANCE_CHECK_RESULT_ROW_LIMIT + 1), items),
+    storageRoot: '/不会读写',
+    readSeeds: () => { touched = true; return []; },
+    readAdjustments: () => { touched = true; return []; },
+    appendMissingSeeds: () => { touched = true; return { written: [], existing: [] }; }
+  }), (error) => error.code === 'BALANCE_CHECK_TOO_MANY_ROWS' && /请分批导入/.test(error.message));
+  assert.equal(touched, false);
 });

@@ -391,7 +391,9 @@ const modalHost = window.__modalHost.createModalHost({
 });
 const modalBridge = window.__modalBridge.createModalBridge({
   host: modalHost,
-  getOwner: () => state.currentModule || 'application'
+  getOwner: () => state.currentModule || 'application',
+  // v3.2.24：余额校验期间打开的任何弹窗（含全局【设置】）都可能让主进程清掉或替换报错文件，见 statement 控制器
+  onOpenRoot: () => statementController?.noteModalOpened?.()
 });
 function disposeApplication() {
   if (applicationDisposed) return;

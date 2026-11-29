@@ -377,6 +377,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     appendMissingBalanceSeedRecords,
     describeOriginalValueSeedSource,
     getBalanceSeedBackupPath,
+    getBalanceSeedPendingBackupPath,
     getBalanceSeedFileIdentity,
     readBalanceSeedRecordsStrict
   } = require('../../../src/backend/balance-seed-store');
@@ -579,6 +580,99 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.equal(fs.readFileSync(filePath, 'utf8'), other);
   });
 
+  // 第 5 轮审查：首次创建时写入期间路径被替换，不报补入成功
+  test('首次创建余额文件时路径被替换：按被改动报错，路径上保留对方的文件', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const other = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
+    const originalFsync = fs.fsyncSync;
+    t.mock.method(fs, 'fsyncSync', (fd) => {
+      const result = originalFsync(fd);
+      fs.writeFileSync(`${filePath}.other`, other, 'utf8');
+      fs.renameSync(`${filePath}.other`, filePath);
+      return result;
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), other);
+  });
+
+  // 第 5 轮审查：备份排他取得、写完才发布
+  test('另一次补入正在写备份：不改写余额文件，不删除对方的备份', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    const before = fs.readFileSync(filePath, 'utf8');
+    const originalOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (target, flag, ...rest) => {
+      if (target === pendingPath && flag === 'wx' && !fs.existsSync(pendingPath)) fs.writeFileSync(pendingPath, '对方', 'utf8');
+      return originalOpen(target, flag, ...rest);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED' && /另一次补入/.test(error.message)
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+    assert.equal(fs.readFileSync(pendingPath, 'utf8'), '对方');
+    // 留下的「写入中」副本让之后的无损读取报错（余额文件没有被改动）
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /没有被改动/.test(error.message) && error.detailLines.some((line) => line.includes(pendingPath)));
+  });
+
+  test('另一次补入已发布备份：不改写余额文件，保留对方的备份，本次的副本删除', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const backupPath = getBalanceSeedBackupPath(filePath);
+    const before = fs.readFileSync(filePath, 'utf8');
+    const originalLink = fs.linkSync;
+    t.mock.method(fs, 'linkSync', (from, to) => {
+      if (to === backupPath && !fs.existsSync(backupPath)) fs.writeFileSync(backupPath, '对方的备份', 'utf8');
+      return originalLink(from, to);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_CHANGED' && /另一次补入/.test(error.message)
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+    assert.equal(fs.readFileSync(backupPath, 'utf8'), '对方的备份');
+    assert.equal(fs.existsSync(getBalanceSeedPendingBackupPath(filePath)), false);
+  });
+
+  test('写备份时磁盘满：余额文件不动，不留下没写完的备份', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const before = fs.readFileSync(filePath, 'utf8');
+    failWriteAt(t, [1]);
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'ENOSPC'
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
+    assert.equal(fs.existsSync(getBalanceSeedPendingBackupPath(filePath)), false);
+    assert.equal(readBalanceSeedRecordsStrict(tmpRoot, '工商').length, 1);
+  });
+
+  // 第 5 轮审查：非法 UTF-8 字节不能被静默换成替换字符后写回
+  test('余额文件里有非法 UTF-8 字节：无损读取报错，补入不改写原文', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const content = Buffer.concat([
+      Buffer.from('[{"merchantId":"62', 'utf8'), Buffer.from([0xFF]), Buffer.from('22","currency":"USD","billDate":"2026-11-26","endBalance":1}]', 'utf8')
+    ]);
+    fs.writeFileSync(filePath, content);
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && error.detailLines.some((line) => /UTF-8/.test(line)));
+    assert.throws(() => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE');
+    assert.deepEqual(fs.readFileSync(filePath), content);
+  });
+
   test('补入时文件里同键有多条记录：交回已有记录并带出条数，不追加', () => {
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -689,6 +783,20 @@ test.describe('readBalanceAdjustmentsStrict（v3.2.24）', () => {
     );
     fs.rmSync(path.dirname(filePath));
     assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商'), []);
+  });
+
+  // 第 5 轮审查：非法 UTF-8 字节报错，不被换成替换字符后由页面保存写回
+  test('附加值文件里有非法 UTF-8 字节：两级读取都报错', () => {
+    const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, Buffer.concat([
+      Buffer.from('[{"merchantId":"62', 'utf8'), Buffer.from([0xFF]),
+      Buffer.from('22","currency":"USD","effectiveDate":"2026-11-01","adjustmentValue":1}]', 'utf8')
+    ]));
+    for (const valueChecks of [true, false]) {
+      assert.throws(() => readBalanceAdjustmentsStrict(tmpRoot, '工商', { valueChecks }),
+        (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && error.detailLines.some((line) => /UTF-8/.test(line)));
+    }
   });
 
   test('读不出来的记录：两级读取都报错（页面读取与保存据此拒绝，不会把它们覆盖掉）', () => {

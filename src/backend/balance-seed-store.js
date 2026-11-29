@@ -259,6 +259,21 @@ function getBalanceSeedBackupPath(filePath) {
   return `${filePath}.补入前备份`;
 }
 
+// 正在写入、尚未写完的备份：写完并落盘后才发布为 getBalanceSeedBackupPath；同时也是同一余额文件的补入互斥标记。
+function getBalanceSeedPendingBackupPath(filePath) {
+  return `${filePath}.补入前备份.写入中`;
+}
+
+// 严格解码 UTF-8：遇到非法字节即失败（Buffer#toString 会把它换成 U+FFFD，写回时永久改掉原文）
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+function decodeUtf8Strictly(buffer) {
+  try {
+    return STRICT_UTF8_DECODER.decode(buffer);
+  } catch (_error) {
+    return null;
+  }
+}
+
 function unsafeBalanceSeedFileError(filePath, detailLine, message = '本地余额种子文件中有无法识别的内容，为避免丢失已有余额，本次没有改动该文件；请检查或修复后重试') {
   return new FileValidationError('BALANCE_SEED_FILE_UNSAFE', message, {
     context: { balanceSeedFilePath: filePath },
@@ -282,11 +297,21 @@ function balanceSeedSourceText(rawRecord, numberSources) {
 function readBalanceSeedFileStrict(storageRoot, bankName) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
   const backupPath = getBalanceSeedBackupPath(filePath);
+  const pendingBackupPath = getBalanceSeedPendingBackupPath(filePath);
   if (fs.existsSync(backupPath)) {
     throw unsafeBalanceSeedFileError(
       filePath,
       `补入前的备份：${backupPath}`,
-      '上一次补入余额时中断，余额种子文件可能不完整，本次没有改动该文件；请核对余额种子文件，内容完整就删除备份，不完整就用备份覆盖它，然后重试'
+      '上一次补入余额时中断（或另一台电脑正在补入同一银行），余额种子文件可能不完整，本次没有改动该文件；'
+        + '确认没有其他电脑正在补入后，核对余额种子文件，内容完整就删除备份，不完整就用备份覆盖它，然后重试'
+    );
+  }
+  if (fs.existsSync(pendingBackupPath)) {
+    throw unsafeBalanceSeedFileError(
+      filePath,
+      `没有写完的备份：${pendingBackupPath}`,
+      '上一次补入余额时在写备份的过程中中断（或另一台电脑正在补入同一银行），余额种子文件没有被改动；'
+        + '确认没有其他电脑正在补入后删除这个没有写完的备份，然后重试'
     );
   }
   let content;
@@ -299,10 +324,14 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
       detailLines: [`余额种子文件：${filePath}`]
     });
   }
+  const text = decodeUtf8Strictly(content);
+  if (text === null) {
+    throw unsafeBalanceSeedFileError(filePath, '文件不是有效的 UTF-8 编码（有无法识别的字节，写回会改掉其中的账号等原文）');
+  }
   const numberSources = new Map();
   let parsed;
   try {
-    parsed = JSON.parse(content.toString('utf8'), function collectEndBalanceSource(key, value, context) {
+    parsed = JSON.parse(text, function collectEndBalanceSource(key, value, context) {
       if (key === 'endBalance' && typeof value === 'number' && this && typeof this === 'object') {
         numberSources.set(this, context && typeof context.source === 'string' ? context.source : null);
       }
@@ -334,15 +363,6 @@ function readBalanceSeedRecordsStrict(storageRoot, bankName) {
   return readBalanceSeedFileStrict(storageRoot, bankName).records;
 }
 
-function writeFileDurably(filePath, content) {
-  const fd = fs.openSync(filePath, 'w');
-  try {
-    rewriteOpenFile(fd, Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8'));
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 function readOpenFile(fd) {
   const size = fs.fstatSync(fd).size;
   const buffer = Buffer.alloc(size);
@@ -362,13 +382,33 @@ function rewriteOpenFile(fd, content) {
   fs.fsyncSync(fd);
 }
 
+// 句柄与路径是不是同一个文件：按 bigint 取 dev + ino（Windows 的 64 位文件编号超过 2^53 时按 Number 比较会舍入成同一个数）
 function isSameFile(fd, filePath) {
   try {
-    const opened = fs.fstatSync(fd);
-    const current = fs.statSync(filePath);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const current = fs.statSync(filePath, { bigint: true });
     return opened.dev === current.dev && opened.ino === current.ino;
   } catch (_error) {
     return false;
+  }
+}
+
+// 只删除路径仍指向这个句柄所开文件时的路径（路径已被别的程序换成它们的文件时不删）
+function removeIfSameFile(fd, filePath) {
+  if (!isSameFile(fd, filePath)) return false;
+  try {
+    fs.rmSync(filePath, { force: true });
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function closeQuietly(fd) {
+  try {
+    fs.closeSync(fd);
+  } catch (_error) {
+    // 内容已落盘（或已按其他错误处理）：关闭失败不改变结果
   }
 }
 
@@ -380,21 +420,53 @@ function changedBalanceSeedFileError(filePath) {
   );
 }
 
+function busyBalanceSeedFileError(filePath, lockPath) {
+  return new FileValidationError(
+    'BALANCE_SEED_FILE_CHANGED',
+    '余额种子文件正在被另一次补入改写（如另一台电脑同时在补入同一银行），本次没有改动该文件；请稍后重新点击【开始运行】',
+    { context: { balanceSeedFilePath: filePath }, detailLines: [`余额种子文件：${filePath}`, `正在使用的备份：${lockPath}`] }
+  );
+}
+
+// 把写完的备份按排他方式发布到正式名称：硬链接在目标已存在时失败，不会覆盖另一次补入的备份。文件系统不支持硬链接时
+//   退回「确认目标不存在再改名」。返回 false 表示正式名称已被占用（另一次补入正在进行）。
+function publishBackupExclusively(pendingPath, backupPath) {
+  try {
+    fs.linkSync(pendingPath, backupPath);
+  } catch (error) {
+    if (error && error.code === 'EEXIST') return false;
+    if (!error || !['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS', 'EINVAL'].includes(error.code)) throw error;
+    if (fs.existsSync(backupPath)) return false;
+    fs.renameSync(pendingPath, backupPath);
+    return true;
+  }
+  try {
+    fs.rmSync(pendingPath, { force: true });
+  } catch (_error) {
+    // 正式备份已发布；写入中的副本删不掉时下次读取会提示，不影响本次
+  }
+  return true;
+}
+
 // 批量补入的落盘（v3.2.24 余额校验）：原文件存在时先把原内容完整写进备份并落盘，再原地改写余额文件，成功后删除备份。
 //   原地改写而不是「写临时文件再改名」：改名会换掉文件编号，生成链按文件身份记着的人工补录保护（getBalanceSeedFileIdentity）
 //   会失效。改写中途失败（磁盘满等）时把原内容写回、删除备份；写回也失败或进程中途退出时备份留在原处，
 //   readBalanceSeedRecordsStrict 下次读取时据此报错，不会在只写了一半的文件上继续。
+// 备份先排他创建为「写入中」副本（getBalanceSeedPendingBackupPath，已存在即另一次补入正在写备份），写完并落盘后才按排他方式
+//   发布为正式备份（publishBackupExclusively，正式备份已存在即另一次补入正在改写）：正式备份一定是完整的原内容，未取得的
+//   一方不改写余额文件、不删除对方的备份。写备份中途失败时余额文件还没动过，删除本次的副本即可。
 // expectedContent：合并 records 时读到的文件原文（readBalanceSeedFileStrict 的 content，文件不存在为 null）。落盘前读到的
-//   与它不同（其间被别的程序写入）时不写：records 是按旧内容合并的，写下去会丢掉期间新增的记录。备份写完后、截断前用
-//   待写文件的句柄再核对一次内容（备份落盘期间也可能被写入）；改写完后核对路径仍指向这个文件（期间被别的程序
-//   整个替换时，写进去的是已被换下的旧文件，路径上是对方的内容，按被改动报错）。文件原本不存在时排他创建，
-//   其间被别的程序创建了就按被改动报错，不覆盖、不删除对方的文件。
+//   与它不同（其间被别的程序写入）时不写：records 是按旧内容合并的，写下去会丢掉期间新增的记录。备份发布后、截断前用
+//   待写文件的句柄再核对一次内容；改写完后核对路径仍指向这个文件（期间被别的程序整个替换时，写进去的是已被换下的旧文件，
+//   路径上是对方的内容，按被改动报错）。文件原本不存在时排他创建，其间被别的程序创建了就按被改动报错；写完同样核对路径
+//   仍指向本次创建的文件。清理只删除路径仍指向本次所开文件的，不删除对方的文件。
 // 返回 { filePath, backupLeftPath }：余额已写完、只是备份没能删除（如被占用）时 backupLeftPath 为备份路径，补入照常算成功。
 function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedContent } = {}) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
   const backupPath = getBalanceSeedBackupPath(filePath);
+  const pendingBackupPath = getBalanceSeedPendingBackupPath(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const content = serializeBalanceSeedRecords(records);
+  const content = Buffer.from(serializeBalanceSeedRecords(records), 'utf8');
   let original = null;
   try {
     original = fs.readFileSync(filePath);
@@ -408,35 +480,68 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
     if (!unchanged) throw changedBalanceSeedFileError(filePath);
   }
   if (original === null) {
-    let created = false;
-    let fd = null;
+    let fd;
     try {
       fd = fs.openSync(filePath, 'wx');
-      created = true;
-      rewriteOpenFile(fd, Buffer.from(content, 'utf8'));
     } catch (error) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch (_closeError) {
-          // 保留原错误
-        }
-        fd = null;
-      }
-      if (!created && error && error.code === 'EEXIST') throw changedBalanceSeedFileError(filePath);
-      // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只清理本次创建的）
-      if (created) {
-        try {
-          fs.rmSync(filePath, { force: true });
-        } catch (_cleanupError) {
-          // 清理失败时保留原错误
-        }
-      }
+      if (error && error.code === 'EEXIST') throw changedBalanceSeedFileError(filePath);
       throw error;
+    }
+    try {
+      try {
+        rewriteOpenFile(fd, content);
+      } catch (error) {
+        // 本次新建的文件没有可丢的旧余额：去掉写了一半的文件（只删除路径仍指向本次创建的文件时）
+        removeIfSameFile(fd, filePath);
+        throw error;
+      }
+      // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效
+      if (!isSameFile(fd, filePath)) throw changedBalanceSeedFileError(filePath);
     } finally {
-      if (fd !== null) fs.closeSync(fd);
+      closeQuietly(fd);
     }
     return { filePath, backupLeftPath: '' };
+  }
+
+  // 1. 排他取得「写入中」副本并写入完整原内容
+  let pendingFd;
+  try {
+    pendingFd = fs.openSync(pendingBackupPath, 'wx');
+  } catch (error) {
+    if (error && error.code === 'EEXIST') throw busyBalanceSeedFileError(filePath, pendingBackupPath);
+    throw error;
+  }
+  try {
+    rewriteOpenFile(pendingFd, original);
+  } catch (error) {
+    removeIfSameFile(pendingFd, pendingBackupPath);
+    closeQuietly(pendingFd);
+    throw error;
+  }
+  if (!isSameFile(pendingFd, pendingBackupPath)) {
+    closeQuietly(pendingFd);
+    throw busyBalanceSeedFileError(filePath, pendingBackupPath);
+  }
+  closeQuietly(pendingFd);
+  // 2. 发布为正式备份（排他）
+  let published;
+  try {
+    published = publishBackupExclusively(pendingBackupPath, backupPath);
+  } catch (error) {
+    try {
+      fs.rmSync(pendingBackupPath, { force: true });
+    } catch (_cleanupError) {
+      // 保留原错误
+    }
+    throw error;
+  }
+  if (!published) {
+    try {
+      fs.rmSync(pendingBackupPath, { force: true });
+    } catch (_cleanupError) {
+      // 保留原错误
+    }
+    throw busyBalanceSeedFileError(filePath, backupPath);
   }
   const removeBackup = () => {
     try {
@@ -446,7 +551,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       return false;
     }
   };
-  writeFileDurably(backupPath, original);
+  // 3. 用待写文件的句柄再核对一次内容，原地改写
   let fd;
   try {
     fd = fs.openSync(filePath, 'r+');
@@ -469,7 +574,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       throw changedBalanceSeedFileError(filePath);
     }
     try {
-      rewriteOpenFile(fd, Buffer.from(content, 'utf8'));
+      rewriteOpenFile(fd, content);
     } catch (error) {
       let restored = false;
       try {
@@ -498,11 +603,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       throw changedBalanceSeedFileError(filePath);
     }
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch (_closeError) {
-      // 内容已落盘（或已按上面的错误处理）：关闭失败不改变结果
-    }
+    closeQuietly(fd);
   }
   // 新内容已写完并落盘：备份删不掉（Windows 上被占用等）不影响这次补入，交给调用方提示用户处理
   return { filePath, backupLeftPath: removeBackup() ? '' : backupPath };
@@ -567,6 +668,7 @@ module.exports = {
   isLosslessDecimalText,
   isOriginalValueSeedMethod,
   getBalanceSeedBackupPath,
+  getBalanceSeedPendingBackupPath,
   getBalanceSeedFileIdentity,
   getBalanceSeedFilePath,
   getBalanceSeedsDir,

@@ -2742,18 +2742,14 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates, { de
   return (r, c) => literals.get(`${r}:${c}`);
 }
 
-// v3.2.24 余额校验：被合并区域覆盖、不是合并区域首格的单元格记下合并区域的首格（{ mergedFrom: 'B2' }）。这些格在读取库里
-//   读成空白，而 Excel 显示的是首格的值，不能当成「没填」（币种会落到账户映射的无币种兜底币种）。
-function markMergedCoverCells(sheet, specials, range) {
-  (Array.isArray(sheet['!merges']) ? sheet['!merges'] : []).forEach((merge) => {
-    if (!merge || !merge.s || !merge.e) return;
-    const mergedFrom = XLSX.utils.encode_cell(merge.s);
-    for (let r = Math.max(merge.s.r, range.s.r); r <= Math.min(merge.e.r, range.e.r); r += 1) {
-      for (let c = Math.max(merge.s.c, range.s.c); c <= Math.min(merge.e.c, range.e.c); c += 1) {
-        if (r !== merge.s.r || c !== merge.s.c) specials.addCellFacts(r, c, { mergedFrom });
-      }
-    }
-  });
+// v3.2.24 余额校验：与有效范围相交的合并区域（物理坐标）。只保留区域，不为区域内每一格建标记（未映射的大片合并区域
+//   不占内存）；被覆盖、不是首格的单元格在读取库里读成空白，Excel 显示的却是首格的值，余额账单只对实际取值的源单元格
+//   按区域判断（file-service.js 的 collectBalanceStatementUnreadableFields）。
+function collectMergedRanges(sheet, range) {
+  return (Array.isArray(sheet['!merges']) ? sheet['!merges'] : [])
+    .filter((merge) => merge && merge.s && merge.e && merge.e.r >= range.s.r && merge.s.r <= range.e.r
+      && merge.e.c >= range.s.c && merge.s.c <= range.e.c && (merge.e.r > merge.s.r || merge.e.c > merge.s.c))
+    .map((merge) => ({ s: { r: merge.s.r, c: merge.s.c }, e: { r: merge.e.r, c: merge.e.c } }));
 }
 
 // v3.2.24 余额校验：XLSX 数值单元格的十进制原文与读出的数值写法不同时记下原文（{ numberLiteral }），余额账单据此核对数值是否
@@ -3985,8 +3981,11 @@ function readWorkbookRowsUnchecked(filePath, {
       //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
       markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells);
     }
-    if (specialCells && markTextSource && container !== 'text') markNumberDisplayTextCells(sheet, specialCells);
-    if (specialCells && markTextSource && sheetRange) markMergedCoverCells(sheet, specialCells, sheetRange);
+    // 文本容器里只有 SpreadsheetML 2003 等数值为原生值的格式核对数字格式（网页表格、分隔符文本的数值由读取库从文本推断，按原文核对）
+    if (specialCells && markTextSource && (container !== 'text' || !textContainerValuesInferred(filePath, odsContent))) {
+      markNumberDisplayTextCells(sheet, specialCells);
+    }
+    const mergedRanges = specialCells && markTextSource && sheetRange ? collectMergedRanges(sheet, sheetRange) : null;
     if (specialCells && markTextSource && container === 'zip' && sheetRange) {
       try {
         markXlsxNumberLiteralCells({ filePath, workbook, sheet, sheetName: targetSheetName, range: sheetRange, specials: specialCells });
@@ -4057,6 +4056,7 @@ function readWorkbookRowsUnchecked(filePath, {
     if (specialCells) {
       Object.defineProperty(result, 'excelErrorCells', { value: specialCells, enumerable: false });
       Object.defineProperty(result, 'unwritableRanges', { value: unwritableRanges || [], enumerable: false });
+      if (mergedRanges) Object.defineProperty(result, 'mergedRanges', { value: mergedRanges, enumerable: false });
     }
     if (sourceText) {
       Object.defineProperty(result, 'sourceText', { value: sourceText, enumerable: false });
@@ -4472,6 +4472,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
   }
   // 不能单独填写的区域（合并单元格、数组公式；物理坐标）：跨 Sheet 回填按目标坐标判断
   const unwritableRanges = includeCellMarks && errorCells && Array.isArray(rawRows.unwritableRanges) ? rawRows.unwritableRanges : null;
+  // 合并区域（物理坐标，v3.2.24 余额校验，见 collectMergedRanges）
+  const mergedRanges = includeCellMarks && errorCells && Array.isArray(rawRows.mergedRanges) ? rawRows.mergedRanges : null;
   // ISO 日期单元格：映射取值改成按原文换算的本工作簿日期系统序号；查重整行保持原值（见 isoTextToSerial）
   const isoDateCells = rawRows.isoDateCells instanceof Map ? rawRows.isoDateCells : null;
   // 读成无效数值的原生日期单元格的原文：行号 → Excel 物理列（A 列为 0）→ 原文，只供报错显示
@@ -4545,6 +4547,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       ...odsSheetEntries,
       ...(cellMarks ? { cellMarks } : {}),
       ...(unwritableRanges ? { unwritableRanges } : {}),
+      ...(mergedRanges ? { mergedRanges } : {}),
       ...(invalidDateTexts.size ? { invalidDateTexts } : {}),
       // 不按表头定位时整行即全部列：查重的整行同样带错误值 / 未缓存公式标记与物理列偏移
       ...(includeFullRows ? {
@@ -4574,6 +4577,7 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     Object.assign(matched, odsSheetEntries);
     if (cellMarks) matched.cellMarks = cellMarks;
     if (unwritableRanges) matched.unwritableRanges = unwritableRanges;
+    if (mergedRanges) matched.mergedRanges = mergedRanges;
     if (invalidDateTexts.size) matched.invalidDateTexts = invalidDateTexts;
     // 整行第 0 个单元格对应的 Excel 物理列下标（A 列为 0），查重按物理列对齐时使用
     if (includeFullRows) matched.fullColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;

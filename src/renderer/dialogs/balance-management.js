@@ -794,6 +794,7 @@
           if (handle) paneWriteScope.finish(handle);
           return;
         }
+        const visitId = state.visitId;
         let result;
         try {
           result = await api.balanceSeeds.update({
@@ -805,7 +806,8 @@
         } catch (error) {
           result = { status: 'error', message: errorText(error, '修改余额失败') };
         } finally { paneWriteScope.finish(handle); }
-        if (!paneWriteScope.isCurrent(handle)) return;
+        // 保存期间切到了设置的其他栏（父弹窗仍在最上层）：写入照常生效，只是不在别的栏上弹出本页的提示；回到本栏时重新读取
+        if (!paneWriteScope.isCurrent(handle) || !state.active || state.visitId !== visitId) return;
         await finishSeedWrite(result);
       }
 
@@ -856,6 +858,9 @@
         let failure = '';
         try {
           const payloads = await Promise.all(option.templateIds.map((templateId) => api.templates.getMappings(templateId)));
+          // 模板不存在或配置读取失败时返回 { status: 'error' }：不当成没有大账号（账号候选会不完整，或误导去重新维护大账号）
+          const failed = payloads.find((payload) => !payload || typeof payload !== 'object' || payload.status === 'error');
+          if (failed) throw new Error((failed && failed.message) || '读取大账号失败');
           // 大账号有两处来源：【维护大账号】的大账号，以及 MerchantId「原始账单仅有币种无账户号」按币种维护的大账号
           bigAccountGroups = payloads.flatMap((payload) => [
             ...(payload && Array.isArray(payload.bigAccounts) ? payload.bigAccounts : []),

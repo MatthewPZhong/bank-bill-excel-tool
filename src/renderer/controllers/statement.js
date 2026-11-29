@@ -626,6 +626,8 @@ async function handleOpenAccountMappings() {
         return{status:'ready'};},
       leave({reason='navigation'}={}){if(ui.modalHost.closeOwner(owner,reason).status==='blocked')return{status:'blocked'};markCreateModeReportUncertain();active=false;++generation;return{status:'left'};},
       invalidate(){++generation;},
+      // 共享弹窗入口打开根弹窗前调用（modal-bridge 的 onOpenRoot）：余额校验期间打开过的弹窗不经过本控制器时同样记下
+      noteModalOpened(){if(!disposed)markCreateModeReportUncertain();},
       dispose(){if(disposed)return;disposed=true;active=false;++generation;++actionSequence;removers.splice(0).forEach(remove=>remove());},
       createFeedbackScope(){const version=generation;return Object.freeze({
         setStatus:(...args)=>{if(live(version))setStatus(...args);},applyStatementResult:result=>{if(live(version))return applyStatementResult(result);},

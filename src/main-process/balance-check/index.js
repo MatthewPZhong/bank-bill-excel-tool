@@ -21,7 +21,7 @@ const {
   readBalanceAdjustmentsStrict,
   resolveBalanceAdjustment
 } = require('../../backend/balance-adjustment-store');
-const { normalizeCell, parseDateValue } = require('../../backend/file-service');
+const { FileValidationError, normalizeCell, parseDateValue } = require('../../backend/file-service');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -231,6 +231,7 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
       merchantId,
       // 映射前的源账号（经账户映射换成别的账号时与 merchantId 不同），只用于日志脱敏
       sourceMerchantId: meta ? normalizeCell(meta.sourceMerchantId) : '',
+      sourceMerchantIdText: meta ? normalizeCell(meta.sourceMerchantIdText) : '',
       currency,
       billDate: parsedDate ? formatDateLabel(parsedDate) : dateText,
       balance,
@@ -450,8 +451,11 @@ function comparableSeedBalance(seed, balanceAdjustments) {
     dateLabel: seed.billDate
   });
   if (!adjustment) return { comparable: seed.endBalance, adjustment: 0 };
+  // comparableText：扣回后的精确十进制写法（说明里原样写出，不转回数值：1000000000000000 − 0.01 写 999999999999999.99）
+  const comparableText = addDecimals([{ value: seed.endBalance, sign: 1 }, { value: adjustment, sign: -1 }]).text;
   return {
-    comparable: Number(addDecimals([{ value: seed.endBalance, sign: 1 }, { value: adjustment, sign: -1 }]).text),
+    comparable: Number(comparableText),
+    comparableText,
     comparableParts: [{ value: seed.endBalance, sign: 1 }, { value: adjustment, sign: -1 }],
     adjustment
   };
@@ -462,7 +466,7 @@ function comparableSeedBalance(seed, balanceAdjustments) {
 //   999999999999999.99，不写成舍入后的 1000000000000000）。
 // adjustmentOwnerName：扣回所用的余额附加值来自另一个渠道（记录的归属）时写进说明。
 function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName = '' } = {}) {
-  const { comparable, comparableParts, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
+  const { comparable, comparableText, comparableParts, adjustment } = comparableSeedBalance(seed, balanceAdjustments);
   const difference = addDecimals([
     { value: item.statementBalance, sign: 1 },
     ...(comparableParts || [{ value: comparable, sign: 1 }]).map((part) => ({ ...part, sign: -part.sign }))
@@ -476,7 +480,7 @@ function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName =
     adjustment,
     difference: exactDifferenceValue(difference.text),
     note: adjustment
-      ? `余额管理余额已含余额附加值 ${adjustment}${ownerNote}，按扣回后的 ${comparable} 比对`
+      ? `余额管理余额已含余额附加值 ${adjustment}${ownerNote}，按扣回后的 ${comparableText || comparable} 比对`
       : ''
   };
 }
@@ -511,6 +515,13 @@ function runBalanceCheck({
   appendMissingSeeds = appendMissingBalanceSeedRecords
 }) {
   const list = Array.isArray(items) ? items : [];
+  // 结果只写一个工作表：条数超过单表能写出的行数（含表头）时在读取、补入之前拒绝，不出现「已补入、结果表却缺行」
+  if (list.length > BALANCE_CHECK_RESULT_ROW_LIMIT) {
+    throw new FileValidationError(
+      'BALANCE_CHECK_TOO_MANY_ROWS',
+      `本次余额账单合并后共 ${list.length} 条，超过结果工作表能写出的 ${BALANCE_CHECK_RESULT_ROW_LIMIT} 条，本次没有比对、也没有写入余额；请分批导入后再点击【开始运行】`
+    );
+  }
   const seedCache = new Map();
   const adjustmentCache = new Map();
   const fileKeyOf = (item) => item.seedFileKey || balanceSeedFileKeyOf(item.ownerName);
@@ -633,6 +644,9 @@ function runBalanceCheck({
   return { results, written, backupLeftPaths };
 }
 
+// Excel 单个工作表最多 1048576 行，结果表首行为表头
+const BALANCE_CHECK_RESULT_ROW_LIMIT = 1048575;
+
 function duplicateSeedReason(count) {
   return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；请在「设置 → 余额管理」中处理重复记录后重新运行`;
 }
@@ -661,9 +675,22 @@ function blankIfNull(value) {
 // 写进结果表的文本最多这么长（Excel 单元格上限 32767 个字符，超出时整份结果都写不出来）；超出时截断并注明。
 const RESULT_CELL_TEXT_LIMIT = 2000;
 
+// Excel 工作表写不进的字符（未配对的代理项、U+FFFE / U+FFFF，见 isWorksheetWritableText）：换成可识别的 [U+FFFF] 写法，
+//   一行里的异常字符不让整份结果写不出来（这些行本身已记为无法校验，原文的其余部分照常写出）
+const UNWRITABLE_RESULT_CHARACTER = /[\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
 function capCellText(value) {
-  if (typeof value !== 'string' || value.length <= RESULT_CELL_TEXT_LIMIT) return value;
-  return `${truncateText(value, RESULT_CELL_TEXT_LIMIT)}…（已截断，共 ${value.length} 个字符）`;
+  if (typeof value !== 'string') return value;
+  const capped = value.length <= RESULT_CELL_TEXT_LIMIT
+    ? value
+    : `${truncateText(value, RESULT_CELL_TEXT_LIMIT)}…（已截断，共 ${value.length} 个字符）`;
+  return capped.replace(UNWRITABLE_RESULT_CHARACTER, (character) => `[U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+}
+
+// 金额列：超过 Excel 可精确保存的 15 位有效数字时写精确的十进制文本（按数值写出时两列余额会显示成同一个数，差额无从复核）
+function excelAmountValue(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || significantDigitCount(value) <= 15) return value;
+  return decimalTextOfNumber(value) || String(value);
 }
 
 // 结果工作表：首行为表头。账号、币种、日期按文本写出；金额按数值写出。
@@ -675,11 +702,11 @@ function buildBalanceCheckSheetRows(results) {
       result.merchantId || '',
       result.currency || '',
       result.billDate || '',
-      blankIfNull(result.statementBalance),
-      blankIfNull(result.seedBalance),
+      blankIfNull(excelAmountValue(result.statementBalance)),
+      blankIfNull(excelAmountValue(result.seedBalance)),
       result.seedGenerationMethod || '',
-      blankIfNull(result.adjustment),
-      blankIfNull(result.difference),
+      blankIfNull(excelAmountValue(result.adjustment)),
+      blankIfNull(excelAmountValue(result.difference)),
       result.status || '',
       result.note || '',
       result.fileName || '',
@@ -693,6 +720,7 @@ module.exports = {
   BALANCE_CHECK_RESULT_HEADERS,
   BALANCE_CHECK_SHEET_NAME,
   BALANCE_CHECK_STATUS,
+  BALANCE_CHECK_RESULT_ROW_LIMIT,
   BALANCE_CHECK_TOLERANCE,
   balanceSeedFileKeyOf,
   balanceSeedFileNameOf,

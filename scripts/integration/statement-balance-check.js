@@ -656,6 +656,27 @@ async function run() {
     XLSX.writeFile(errorOnlyBook, errorOnlyFile);
     const errorOnlyRead = readBalanceStatement(database, balanceTemplate.id, errorOnlyFile);
     assertEq([errorOnlyRead.rows.length, errorOnlyRead.mappedRows.sourceDataRowCount], [2, 2], 'Step10.错误值行只计一次');
+
+    // ===== Step 11（Codex 审查第 5 轮）：SpreadsheetML 2003 的数值账号同样核对数字格式；日志脱敏带账号的原始写法 =====
+    const xmlFile = path.join(dir, '中行余额账单-xml2003.xls');
+    const xmlCell = (type, value, style = '') => `<Cell${style ? ` ss:StyleID="${style}"` : ''}><Data ss:Type="${type}">${value}</Data></Cell>`;
+    fs.writeFileSync(xmlFile, [
+      '<?xml version="1.0"?>',
+      '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
+      '<Styles><Style ss:ID="s1"><NumberFormat ss:Format="000000"/></Style></Styles>',
+      '<Worksheet ss:Name="Sheet1"><Table>',
+      `<Row>${BALANCE_HEADERS.map((header) => xmlCell('String', header)).join('')}</Row>`,
+      `<Row>${xmlCell('String', '2026-12-03')}${xmlCell('Number', '1234', 's1')}${xmlCell('String', 'USD')}${xmlCell('Number', '3')}</Row>`,
+      `<Row>${xmlCell('String', '2026-12-03')}${xmlCell('String', 'M080')}${xmlCell('String', 'USD')}${xmlCell('Number', '4')}</Row>`,
+      '</Table></Worksheet></Workbook>'
+    ].join('\n'), 'utf8');
+    assertEq(importBalanceStatement(database, balanceTemplate.id, xmlFile).map((row) => [row.rowNumber, row.invalidReason]), [
+      [2, '账号无法确认：账号单元格是数值 1234，按数字格式显示为「001234」，无法确认账号原文（请把该列设为文本格式后重新导入）'],
+      [3, '']
+    ], 'Step11.SpreadsheetML 的数值账号按数字格式核对');
+    assertEq(importBalanceStatement(database, noCurrencyTemplate.id, spacedFile).map((row) => [row.merchantId, row.sourceMerchantId, row.sourceMerchantIdText]), [
+      ['M030', '002-BBB', '002 -BBB']
+    ], 'Step11.映射前的源账号带原始写法');
   } finally {
     try { if (database) database.close(); } catch (_error) { /* ignore */ }
     fs.rmSync(dir, { recursive: true, force: true });

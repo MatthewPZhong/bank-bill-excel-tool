@@ -376,6 +376,32 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('bm.errors'), []);
   });
 
+  // Codex 审查第 5 轮：子模板的映射读取失败（返回 status: 'error'，不会让 Promise.all 拒绝）不当成没有大账号
+  await test('【余额附加值】某个子模板的映射读取失败：提示读取失败，不打开账号候选不完整的附加值弹窗', async () => {
+    await setup({ open: false });
+    await js(`bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.count("seedList") > 0 && !/正在读取/.test(bm.hint())');
+    await js(`bm.next.getMappings = { status: 'error', message: '模板配置读取失败' }; bm.q('[data-action="balance-addon"]').click(); void 0;`);
+    await waitFor('bm.count("getMappings") >= 2');
+    await tick(); await tick();
+    assert.deepEqual(await js('[Boolean(document.querySelector(".balance-addon-card")), bm.feedback(), bm.count("addonList")]'), [false, '模板配置读取失败', 0]);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
+  // Codex 审查第 5 轮：修改余额的结果返回前切到了设置的其他栏，冲突提示不压到无关页面上
+  await test('修改余额期间切到设置的其他栏：迟到的冲突不在别的栏上弹窗', async () => {
+    await setup({ open: false });
+    await js(`bm.seedRecords = [bm.seed('2026-09-02', 'M001', 'EUR', 1010)]; bm.open({ initialTab: 'balances' }); void 0;`);
+    await waitFor('bm.rows().length === 1');
+    await js(`bm.q('[data-action="edit-seed"]').click(); bm.q('.balance-seed-balance-input').value = '5';
+      bm.write = bm.defer(); bm.next.seedUpdate = bm.write; bm.q('[data-action="save-seed"]').click(); void 0;`);
+    await waitFor('bm.count("seedUpdate") === 1');
+    await js(`bm.overlay.querySelector('[data-tab="appearance"]').click(); void 0;`); await tick();
+    await js(`bm.write.resolve({ status: 'conflict', message: '余额种子已变化，请刷新后重试' }); void 0;`); await tick(); await tick();
+    assert.deepEqual(await js('[bm.handle.isTop(), /余额种子已变化/.test(bm.top().textContent)]'), [true, false]);
+    assert.deepEqual(await js('bm.errors'), []);
+  });
+
   await test('读取失败：渠道与模板读取失败、余额读取失败都在本页提示，不留旧数据', async () => {
     await setup({ open: false });
     await js(`bm.next.seedList = { status: 'error', message: '余额文件损坏' }; bm.open({ initialTab: 'balances' }); void 0;`);

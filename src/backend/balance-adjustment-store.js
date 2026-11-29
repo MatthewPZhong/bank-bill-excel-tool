@@ -39,25 +39,30 @@ function readBalanceAdjustments(storageRoot, bankName) {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!Array.isArray(parsed)) return [];
 
-    return parsed
-      .map((record) => ({
-        merchantId: normalizeCell(record.merchantId),
-        currency: normalizeCell(record.currency),
-        effectiveDate: normalizeCell(record.effectiveDate),
-        adjustmentValue: parseNumericValue(record.adjustmentValue),
-        remark: normalizeCell(record.remark),
-        templateName: normalizeCell(record.templateName),
-        updatedAt: normalizeCell(record.updatedAt)
-      }))
-      .filter((record) =>
-        record.merchantId !== '' &&
-        record.effectiveDate !== '' &&
-        record.adjustmentValue !== null
-      );
+    return parsed.map(toBalanceAdjustmentRecord).filter(isReadableBalanceAdjustmentRecord);
   } catch (_error) {
     return [];
   }
 }
+
+function toBalanceAdjustmentRecord(record) {
+  return {
+    merchantId: normalizeCell(record.merchantId),
+    currency: normalizeCell(record.currency),
+    effectiveDate: normalizeCell(record.effectiveDate),
+    adjustmentValue: parseNumericValue(record.adjustmentValue),
+    remark: normalizeCell(record.remark),
+    templateName: normalizeCell(record.templateName),
+    updatedAt: normalizeCell(record.updatedAt)
+  };
+}
+
+function isReadableBalanceAdjustmentRecord(record) {
+  return record.merchantId !== '' && record.effectiveDate !== '' && record.adjustmentValue !== null;
+}
+
+// 严格解码 UTF-8：遇到非法字节即失败（按 utf8 读取会把它换成 U+FFFD，页面保存时永久改掉原文）
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 // 生效日期须是 YYYY-MM-DD 且是真实存在的日期：扣回附加值按字符串比较生效日期与账单日期（resolveBalanceAdjustment）。
 function isValidEffectiveDate(value) {
@@ -77,9 +82,9 @@ function isValidEffectiveDate(value) {
 //   情况报错，不当成没有附加值。
 function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
-  let text;
+  let content;
   try {
-    text = fs.readFileSync(filePath, 'utf8');
+    content = fs.readFileSync(filePath);
   } catch (error) {
     if (error && error.code === 'ENOENT') return [];
     throw new FileValidationError(
@@ -91,22 +96,24 @@ function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = tru
       }
     );
   }
+  // 只读一次、按同一份内容校验与解析（不再按路径重读：两次之间文件被改动时，条数对得上不代表是同一份内容）
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(STRICT_UTF8_DECODER.decode(content));
   } catch (_error) {
     parsed = null;
   }
-  const records = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
-    ? readBalanceAdjustments(storageRoot, bankName)
+  const allRecords = Array.isArray(parsed) && parsed.every((record) => record && typeof record === 'object' && !Array.isArray(record))
+    ? parsed.map(toBalanceAdjustmentRecord)
     : null;
+  const records = allRecords ? allRecords.filter(isReadableBalanceAdjustmentRecord) : null;
   const unsafe = (message, problem) => new FileValidationError('BALANCE_ADJUSTMENT_FILE_UNSAFE', message, {
     context: { balanceAdjustmentFilePath: filePath },
     detailLines: [`余额附加值文件：${filePath}`, problem]
   });
   const unreadableMessage = '本地余额附加值文件中有无法识别的内容，无法确定应扣回的附加值；请先修复该文件或用备份恢复后重试'
     + '（修复前【余额附加值】页面不能打开和保存，以免覆盖掉无法识别的内容）';
-  if (!records) throw unsafe(unreadableMessage, '文件内容不是余额附加值记录列表');
+  if (!records) throw unsafe(unreadableMessage, '文件内容不是余额附加值记录列表（或不是有效的 UTF-8 编码）');
   if (records.length !== parsed.length) {
     throw unsafe(unreadableMessage, `无法识别的记录：${parsed.length - records.length} 条（缺账号、生效日期，或附加值不是数字）`);
   }

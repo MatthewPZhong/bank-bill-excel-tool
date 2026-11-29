@@ -306,6 +306,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.enter();`); await tick();
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     assert.match((await last()).message, /（余额校验期间的操作可能已清除这份报错文件/);
+    // Codex 审查第 5 轮：不经过本控制器的弹窗（全局【设置】，由共享弹窗入口 onOpenRoot 通知）同样算
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteModalOpened();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.match((await last()).message, /（余额校验期间的操作可能已清除这份报错文件/);
+    // 制作网银账单模式下打开弹窗不影响报错入口
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.noteModalOpened();statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.equal((await last()).report, true);
     // 余额校验失败的处理明细（含备份的完整路径）直接弹窗显示，不依赖报错文件
     await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
     await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_SEED_FILE_UNSAFE',message:'上一次补入余额时中断',

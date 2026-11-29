@@ -11287,13 +11287,17 @@ function registerTemplateHandlers() {
           if (isBalanceEntry) {
             validateBalanceTemplateMappings(validated.mappings);
           }
-          // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态
+          // v3.2.24：覆盖已有模板时模板类型与表头同一事务写入（第三轮按渠道归属最终确定），不留新映射、旧类型的中间状态。
+          //   余额模板只在仍归属包里的同一个渠道时立即启用；要换到别的渠道（或原本不属于渠道）的先按明细账单，等第三轮
+          //   还原渠道归属与账户映射后再启用，中途失败或退出时不会用旧渠道的账户映射和余额文件校验新渠道的余额账单
+          const keepsBundleChannel = Boolean(existingTemplate && existingTemplate.channelName
+            && entry.channelName && existingTemplate.channelName === entry.channelName);
           const template = database.upsertTemplate({
             templateKey: entry.templateKey,
             name: entry.name,
             sourceFileName: entry.sourceFileName,
             headers: entry.headers,
-            templateType: isBalanceEntry ? TEMPLATE_TYPES.balance : TEMPLATE_TYPES.detail
+            templateType: isBalanceEntry && keepsBundleChannel ? TEMPLATE_TYPES.balance : TEMPLATE_TYPES.detail
           });
 
           const normalizedAmountSplitRules = Array.isArray(entry.amountSplitRules)
@@ -16305,6 +16309,18 @@ function buildBalanceCheckSession(inputFilePaths) {
 
   const rows = [];
   const files = [];
+  // 失败时用于日志脱敏的账号：已读到的行（映射前后的账号）与已用到的账户映射（银行账号与映射后的账号）
+  const knownAccounts = new Set();
+  const noteMappingAccounts = (config) => {
+    Object.entries(config && config.accountMappingByBankId ? config.accountMappingByBankId : {}).forEach(([bankAccountId, mapping]) => {
+      knownAccounts.add(bankAccountId);
+      const clearingAccountId = mapping && typeof mapping === 'object' ? mapping.clearingAccountId : mapping;
+      if (clearingAccountId) knownAccounts.add(String(clearingAccountId));
+    });
+  };
+  const failureAccountValues = (extraRows = []) => Array.from(new Set([
+    ...knownAccounts, ...balanceCheckSessionAccounts({ rows: [...rows, ...extraRows] })
+  ])).filter(Boolean);
   for (const { filePath, template } of matched.matches) {
     const templateConfig = configByTemplateId.get(template.id);
     const config = buildStatementGenerationConfig({
@@ -16314,6 +16330,7 @@ function buildBalanceCheckSession(inputFilePaths) {
       allowManagedMerchantWithoutSelection: true,
       currencyMappingCache
     });
+    noteMappingAccounts(config);
     const mappedRows = buildBalanceCheckMappedRows({ config, inputFilePath: filePath });
     // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
     const summaryBreak = mappedRows.summaryBreak;
@@ -16326,7 +16343,11 @@ function buildBalanceCheckSession(inputFilePaths) {
             + `（第 ${trailing.slice(0, 10).join('、')}${trailing.length > 10 ? ' 等' : ''} 行），余额校验无法确认这些行是不是余额。`
             + '请删除汇总行及其后的内容，或把后面的余额另存为单独的文件后重新导入。已取消本次导入。',
           errorCode: 'BALANCE_CHECK_ROWS_AFTER_SUMMARY',
-          context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length }
+          context: { fileName: path.basename(filePath), summaryRowNumber: summaryBreak.rowNumber, trailingRowCount: trailing.length },
+          // 文件名、渠道名里可能有本批（含这份文件）读到的账号：写日志与报错文件时遮盖，界面照常显示原文
+          accountValues: failureAccountValues(extractBalanceStatementRows({
+            mappedRows, ownerName: config.outputName, fileName: path.basename(filePath), currencyCodes: null
+          }))
         }
       };
     }
@@ -16356,7 +16377,8 @@ function buildBalanceCheckSession(inputFilePaths) {
         step: BALANCE_CHECK_IMPORT_STEP,
         message: '导入的余额账单中没有余额数据。已取消本次导入。',
         errorCode: 'BALANCE_CHECK_NO_DATA',
-        context: { fileNames: files.map((file) => file.fileName) }
+        context: { fileNames: files.map((file) => file.fileName) },
+        accountValues: failureAccountValues()
       }
     };
   }
@@ -16370,7 +16392,7 @@ const BALANCE_CHECK_LOG_WRITE_LIMIT = 200;
 // 本批用到的账号：映射后的账号与映射前的源账号都算（渠道名、文件名、路径里可能出现其中任意一个）
 function balanceCheckSessionAccounts(session) {
   return Array.from(new Set((session && Array.isArray(session.rows) ? session.rows : [])
-    .flatMap((row) => [row.merchantId, row.sourceMerchantId]).filter(Boolean)));
+    .flatMap((row) => [row.merchantId, row.sourceMerchantId, row.sourceMerchantIdText]).filter(Boolean)));
 }
 
 function createBalanceCheckLogMask(session) {

@@ -285,6 +285,7 @@ function buildMappedRows({
     // v3.2.21：工作簿日期系统（1904 工作簿的日期序号加 1462 天换算）；CSV 等没有日期系统的按 1900（原行为）
     excelDateSystem = '1900',
     cellMarks: sourceCellMarks = null,
+    mergedRanges: sourceMergedRanges = null,
     unwritableRanges: sourceUnwritableRanges = null,
     // v3.2.21：读成无效数值的原生日期单元格原文（行号 → 物理列 → 原文），账单日期报错时显示原文
     invalidDateTexts: sourceInvalidDateTexts = null,
@@ -1735,6 +1736,23 @@ function buildMappedRows({
     });
   }
 
+  // v3.2.24 余额账单：被合并区域覆盖、不是首格的源单元格对应的首格地址（如 C2），否则 ''。按列缓存与该列相交的区域，
+  //   只对实际取值的源单元格查询（不为整片合并区域逐格建标记）
+  const mergedRangesByColumn = new Map();
+  function mergedAnchorOf(sourceRowNumber, physicalColumn) {
+    if (!balanceStatement || !Array.isArray(sourceMergedRanges) || !sourceMergedRanges.length) return '';
+    if (!mergedRangesByColumn.has(physicalColumn)) {
+      mergedRangesByColumn.set(physicalColumn, sourceMergedRanges.filter((merge) => merge.s.c <= physicalColumn && physicalColumn <= merge.e.c));
+    }
+    const r = sourceRowNumber - 1;
+    const hit = mergedRangesByColumn.get(physicalColumn).find((merge) => merge.s.r <= r && r <= merge.e.r
+      && !(merge.s.r === r && merge.s.c === physicalColumn));
+    if (!hit) return '';
+    let columnName = '';
+    for (let n = hit.s.c + 1; n > 0; n = Math.floor((n - 1) / 26)) columnName = String.fromCharCode(65 + ((n - 1) % 26)) + columnName;
+    return `${columnName}${hit.s.r + 1}`;
+  }
+
   // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格，返回 [{ field, reason }]，由余额校验逐行记为无法校验。
   //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
   //     （币种会落到账户映射的无币种兜底币种）；分隔符文本里 ="…" 还原后的文本同样核对替换字符。
@@ -1748,8 +1766,9 @@ function buildMappedRows({
       const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
       const hasMark = Boolean(mark) && typeof mark === 'object';
       const value = row[index];
-      if (hasMark && typeof mark.mergedFrom === 'string') {
-        return `单元格在合并单元格里（值只存在合并区域的首格 ${mark.mergedFrom}），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）`;
+      const mergedFrom = mergedAnchorOf(sourceRowNumber, sourceColumnOffset + index);
+      if (mergedFrom) {
+        return `单元格在合并单元格里（值只存在合并区域的首格 ${mergedFrom}），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）`;
       }
       if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
         return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
@@ -2030,8 +2049,12 @@ function buildMappedRows({
           if (!originalValue) {
             return '';
           }
-          // v3.2.24 余额账单：记下映射前的源账号（经账户映射换成别的账号后，日志脱敏仍要遮盖它）
-          if (balanceStatement) mainRowMeta.sourceMerchantId = originalValue;
+          // v3.2.24 余额账单：记下映射前的源账号（经账户映射换成别的账号后，日志脱敏仍要遮盖它）：查映射用的规整键与
+          //   单元格的原始写法（AB 12 CD 规整成 AB12CD，文件名里出现的可能是原始写法）
+          if (balanceStatement) {
+            mainRowMeta.sourceMerchantId = originalValue;
+            mainRowMeta.sourceMerchantIdText = normalizeCell(rawValue);
+          }
 
           if (Object.prototype.hasOwnProperty.call(accountMappingByBankId, originalValue)) {
             const accountMapping = accountMappingByBankId[originalValue];
