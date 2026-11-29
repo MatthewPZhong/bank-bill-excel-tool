@@ -4918,7 +4918,11 @@ function buildImportWarningDetailLines(warnings, { forLog = false } = {}) {
   }
 
   if (confirmedBalanceSeedReplacements.length) {
-    detailLines.push('以下账单日的人工补录期末余额与本次余额不一致，已确认按本次余额生成并替换人工补录：');
+    // 被替换的是余额账单补入的记录时写明来源（v3.2.24）
+    const replacedSource = describeOriginalValueSeedSource(
+      confirmedBalanceSeedReplacements.map((replacement) => replacement && replacement.generationMethod)
+    );
+    detailLines.push(`以下账单日的${replacedSource}期末余额与本次余额不一致，已确认按本次余额生成并替换${replacedSource}：`);
     confirmedBalanceSeedReplacements.forEach((replacement) => detailLines.push(formatBalanceSeedReplaceLine(replacement)));
   }
 

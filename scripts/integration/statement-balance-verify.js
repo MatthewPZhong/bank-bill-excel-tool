@@ -34,6 +34,7 @@ const {
   splitTemplateName,
   upsertBalanceSeedRecord
 } = require('../../src/backend/balance-seed-store');
+const { describeOriginalValueSeedSource } = require('../../src/backend/balance-seed-store');
 const { readBalanceAdjustments } = require('../../src/backend/balance-adjustment-store');
 const { createStatementGenerationHelpers } = require('../../src/main-process/statement-generation');
 const {
@@ -126,8 +127,10 @@ function createGeneration(storageRoot, outputDir, acknowledgedKeys) {
 function loadMainFunction(name, deps = {}) {
   const node = MAIN_AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === name);
   if (!node) throw new Error(`未找到 main.js 函数：${name}`);
-  const names = Object.keys(deps);
-  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...names.map((key) => deps[key]));
+  // 替换确认的来源说法（v3.2.24）是 balance-seed-store 的纯函数，默认按真实实现注入
+  const allDeps = { describeOriginalValueSeedSource, ...deps };
+  const names = Object.keys(allDeps);
+  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...names.map((key) => allDeps[key]));
 }
 
 // 本脚本的模板都不属于渠道，按模板各自成组。

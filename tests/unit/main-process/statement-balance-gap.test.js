@@ -24,6 +24,7 @@ const {
   upsertBalanceSeedRecord,
   writeBalanceSeedRecords
 } = require('../../../src/backend/balance-seed-store');
+const { describeOriginalValueSeedSource } = require('../../../src/backend/balance-seed-store');
 const { readBalanceAdjustments } = require('../../../src/backend/balance-adjustment-store');
 const { createStatementGenerationHelpers, selectBalanceAccountRows } = require('../../../src/main-process/statement-generation');
 const { isDetailExportAmountRow } = require('../../../src/backend/file-service/normalizers');
@@ -73,10 +74,13 @@ function loadMainFunction(name, dependencyNames = [], dependencyValues = []) {
     item.type === 'FunctionDeclaration' && item.id && item.id.name === name
   ));
   if (!node) throw new Error(`未找到production函数：${name}`);
+  // 替换确认的来源说法（v3.2.24）是 balance-seed-store 的纯函数，默认按真实实现注入
+  const defaults = dependencyNames.includes('describeOriginalValueSeedSource') ? {} : { describeOriginalValueSeedSource };
   return Function(
+    ...Object.keys(defaults),
     ...dependencyNames,
     `return (${MAIN_SOURCE.slice(node.start, node.end)});`
-  )(...dependencyValues);
+  )(...Object.values(defaults), ...dependencyValues);
 }
 
 // v3.2.15：生成分组改为按渠道 / 模板；这里的模板都不属于渠道，按模板各自成组。
@@ -842,11 +846,12 @@ function loadSaveBalanceSeedExecute(deps) {
     && node.arguments[0].value === 'file:save-balance-seed'
   ));
   const executeNode = call.arguments[2].properties.find((prop) => prop.key.name === 'execute');
-  const names = Object.keys(deps);
+  const allDeps = { describeOriginalValueSeedSource, ...deps };
+  const names = Object.keys(allDeps);
   return Function(
     ...names,
     `return ({ ${MAIN_SOURCE.slice(executeNode.start, executeNode.end)} }).execute;`
-  )(...names.map((name) => deps[name]));
+  )(...names.map((name) => allDeps[name]));
 }
 
 // 导出全部余额带出已接受风险：真实 withAcceptedBalanceRiskWarnings + 真实告警明细，createWarningResult 记下载荷。
