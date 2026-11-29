@@ -6401,3 +6401,28 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
 /* v3.2.19：币种框与同行大账号框（.mapping-text-input，40px）等高；补全层随外壳撑满 */
 .currency-big-account-card .big-account-currency-input-shell > .big-account-currency-input { height: 40px; }
 .currency-big-account-merchant-input { width: 100%; }
+
+/* =================== 设置 · AI设置（v3.2.25） =================== */
+.ai-settings-pane { height: 100%; }
+/* 页面左上角是小标题「自动化」，不另设页面大标题 */
+.ai-settings-section-heading { font-size: 16px; font-weight: 600; }
+.ai-settings-feedback { margin: 14px 0 0; }
+.automation-bindings-card { width: min(100%, 720px); }
+.automation-bindings-note {
+  margin: 0;
+  padding: 14px 28px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.automation-bindings-feedback { margin: 10px 28px 0; }
+.automation-bindings-table .automation-bindings-action-col {
+  width: 72px;
+  text-align: center;
+  white-space: nowrap;
+}
+.automation-bindings-actions-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}

@@ -185,6 +185,12 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('archive-center:set-retention-days', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:set-module-retention-days', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:start-entry-maintenance', 'archive-center-maintenance'),
+  // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照（只读）；启用开关、打开日志不产生业务文件。
+  //   保存银行对照走 support action automation:save-bindings
+  createExcludePolicy('automation:get-settings', 'read-only-query'),
+  createExcludePolicy('automation:list-bindings', 'read-only-query'),
+  createExcludePolicy('automation:open-log', 'ui-navigation'),
+  createExcludePolicy('automation:set-enabled', 'ui-navigation'),
   createExcludePolicy('app-update:check-now', 'ui-navigation'),
   createExcludePolicy('app-update:restart-and-install', 'ui-navigation'),
   createExcludePolicy('app-update:set-enabled', 'ui-navigation'),

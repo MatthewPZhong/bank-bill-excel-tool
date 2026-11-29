@@ -98,6 +98,12 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     kind: 'support-action',
     reason: 'user-document-export'
   }),
+  // v3.2.25「设置 → AI设置 → 自动化」：保存银行对照表（仅主库写入，不产生文件）。
+  Object.freeze({
+    channel: 'automation:save-bindings',
+    kind: 'support-action',
+    reason: 'automation-settings'
+  }),
   // v3.2.18 模板管理【更新】：只替换模板表头（仅主库写入，不产生文件）。
   Object.freeze({
     channel: 'template:update-headers',
@@ -310,6 +316,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'archive-center:list-batches',
     'archive-center:list-delete-cleanup-jobs',
     'archive-center:prepare-delete-batch',
+    'automation:get-settings',
+    'automation:list-bindings',
     'balance-adjustment:list',
     'balance-seed:list',
     'bank-accounts:get-overview',
@@ -415,6 +423,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'app-update:check-now',
     'app-update:restart-and-install',
     'app-update:set-enabled',
+    'automation:open-log',
+    'automation:set-enabled',
     'background:reset',
     'background:save',
     'linked-table:set-retention-days',

@@ -17,8 +17,10 @@ const { normalizeCell, parseNumericValue } = require('../backend/file-service');
 const {
   BALANCE_SEED_GENERATION_METHODS,
   formatBalanceSeedGenerationMethod,
+  formatBalanceSeedRecordMethod,
   getBalanceSeedFilePath,
   readBalanceSeedRecords,
+  readBalanceSeedRecordsStrict,
   splitTemplateName,
   writeBalanceSeedRecords
 } = require('../backend/balance-seed-store');
@@ -133,7 +135,8 @@ function toPublicRecord(record, owner) {
     endBalance: record.endBalance,
     generationMethod: record.generationMethod,
     // v3.2.24：界面显示用的名称（「账单里的余额」显示为「明细账单里的余额」）；generationMethod 仍是文件原值，用于写入前核对
-    generationMethodLabel: formatBalanceSeedGenerationMethod(record.generationMethod),
+    //   v3.2.25：自动化无交易结转的记录显示「自动结转」（持久化的生成方式仍是「通过发生额计算」）
+    generationMethodLabel: formatBalanceSeedRecordMethod(record),
     templateName: record.templateName,
     updatedAt: record.updatedAt,
     fileIdentity: owner.fileIdentity
@@ -155,6 +158,25 @@ function listOwnerSeeds({ database, storageRoot, owner }) {
     .sort(compareForDisplay)
     .map((record) => toPublicRecord(record, resolved));
   return { owner: describeOwner(resolved, storageRoot), records };
+}
+
+// v3.2.25 Billflow 自动化（无交易结转、余额账单合成）：按与余额管理页相同的归属口径（isVisibleToOwner）取出该渠道 / 模板
+//   的记录，返回文件里的原始记录（含 carryForward 标记）。无损读取：文件里有读不出来的记录时报错，不据残缺的记录结转。
+function readOwnerSeedRecords({ database, storageRoot, owner }) {
+  const resolved = resolveSeedOwner(database, owner);
+  const records = readBalanceSeedRecordsStrict(storageRoot, resolved.bankName)
+    .filter((record) => isVisibleToOwner(record, resolved));
+  return {
+    owner: {
+      kind: resolved.kind,
+      id: resolved.id,
+      key: resolved.key,
+      outputName: resolved.outputName,
+      bankName: resolved.bankName,
+      fileIdentity: resolved.fileIdentity
+    },
+    records
+  };
 }
 
 function normalizeKey(key) {
@@ -281,6 +303,11 @@ function deleteOwnerSeed({ database, storageRoot, payload }) {
   };
 }
 
+// 界面记录（toPublicRecord）的生成方式显示名（结转记录为「自动结转」）；没有显示名时按生成方式取。
+function publicMethodLabel(record) {
+  return (record && record.generationMethodLabel) || formatBalanceSeedGenerationMethod(record && record.generationMethod);
+}
+
 // 活动日志：修改记原值 → 新值与原生成方式、原写入者，删除记被删记录的全部内容，便于事后核对与恢复。
 function buildBalanceSeedActivityLog(action, result) {
   const previous = result.previous;
@@ -298,14 +325,14 @@ function buildBalanceSeedActivityLog(action, result) {
       details: [
         ...keyLines,
         `余额：${previous.endBalance} → ${result.record.endBalance}`,
-        `生成方式：${formatBalanceSeedGenerationMethod(previous.generationMethod)} → ${formatBalanceSeedGenerationMethod(result.record.generationMethod)}`,
+        `生成方式：${publicMethodLabel(previous)} → ${publicMethodLabel(result.record)}`,
         writerLine
       ]
     };
   }
   return {
     message: '删除余额种子成功',
-    details: [...keyLines, `余额：${previous.endBalance}`, `生成方式：${formatBalanceSeedGenerationMethod(previous.generationMethod)}`, writerLine]
+    details: [...keyLines, `余额：${previous.endBalance}`, `生成方式：${publicMethodLabel(previous)}`, writerLine]
   };
 }
 
@@ -315,6 +342,7 @@ module.exports = {
   buildBalanceSeedActivityLog,
   deleteOwnerSeed,
   listOwnerSeeds,
+  readOwnerSeedRecords,
   resolveSeedOwner,
   updateOwnerSeed
 };

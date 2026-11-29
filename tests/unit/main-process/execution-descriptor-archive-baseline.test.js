@@ -66,6 +66,11 @@ const activeAuthority = Object.freeze({
   legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isRetiredAction(actionKey))
 });
 const newPreparationPolicies = [
+  // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
+  { batchPolicy: 'exclude', channel: 'automation:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'automation:open-log', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'automation:set-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.24「余额校验」模式【导入文件】：选余额账单并解析进内存的只读预检
   { batchPolicy: 'exclude', channel: 'balance-check:import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.16 模板管理【余额管理】：余额种子只读查询
@@ -118,6 +123,8 @@ const newSupportActions = [
   // v3.2.24「余额校验」模式：比对并补入缺失的余额种子、导出结果
   { channel: 'balance-check:run', kind: 'support-action', reason: 'balance-seed' },
   { channel: 'balance-check:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.25「设置 → AI设置 → 自动化」：保存银行对照表
+  { channel: 'automation:save-bindings', kind: 'support-action', reason: 'automation-settings' },
   { channel: 'template:update-headers', kind: 'support-action', reason: 'statement-template' },
   // v3.2.18 映射关系管理【特征值管理】：保存 / 删除模板特征值
   { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' }

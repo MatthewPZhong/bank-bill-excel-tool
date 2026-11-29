@@ -544,6 +544,14 @@ contextBridge.exposeInMainWorld('desktopApi', {
     run: () => ipcRenderer.invoke('balance-check:run'),
     exportResult: () => ipcRenderer.invoke('balance-check:export')
   },
+  // v3.2.25「设置 → AI设置 → 自动化」：Billflow 对接的启用开关、活动日志与银行对照表
+  automation: {
+    getSettings: () => ipcRenderer.invoke('automation:get-settings'),
+    setEnabled: (enabled) => ipcRenderer.invoke('automation:set-enabled', enabled),
+    openLog: () => ipcRenderer.invoke('automation:open-log'),
+    listBindings: () => ipcRenderer.invoke('automation:list-bindings'),
+    saveBindings: (payload) => ipcRenderer.invoke('automation:save-bindings', payload)
+  },
   newAccount: {
     generate: (payload) => ipcRenderer.invoke('new-account:generate', payload),
     exportFile: () => ipcRenderer.invoke('new-account:export')

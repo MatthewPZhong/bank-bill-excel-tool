@@ -633,6 +633,17 @@ const balanceManagementDialogs = window.__balanceManagementDialogs.createBalance
   ui: { escapeHtml, createConfirmDialog, createAlertDialog }
 });
 
+// v3.2.25：设置 → AI设置（Billflow 自动化的启用开关、活动日志与银行对照；不依赖网银账单面板）。
+const aiSettingsDialogs = window.__aiSettingsDialogs.createAiSettingsDialogs({
+  api: {
+    automation: window.desktopApi.automation,
+    templates: { list: window.desktopApi.templates.list },
+    statementChannels: { list: window.desktopApi.statementChannels.list }
+  },
+  modalBridge,
+  ui: { escapeHtml }
+});
+
 // v3.2.18：设置 → 数据管理 → 链接表保留期限。
 const linkedTableRetentionDialogs = window.__linkedTableRetentionDialogs.createLinkedTableRetentionDialogs({
   api: {
@@ -661,6 +672,7 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
     mountTemplateFiles: (pane, options) => templateFilesDialogs.mountTemplateFiles(pane, options),
     mountBankAccounts: (pane, options) => bankAccountsDialogs.mountBankAccounts(pane, options),
     mountBalanceManagement: (pane, options) => balanceManagementDialogs.mountBalanceManagement(pane, options),
+    mountAiSettings: (pane, options) => aiSettingsDialogs.mountAiSettings(pane, options),
     mountLinkedTableRetention: (container, options) => linkedTableRetentionDialogs.mountLinkedTableRetention(container, options),
     applyAppUpdateActionResult, applyAppUpdateStatus,
     getAppUpdateStatus: () => state.appUpdateStatus,

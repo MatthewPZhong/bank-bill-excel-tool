@@ -44,6 +44,24 @@ function formatBalanceSeedGenerationMethod(generationMethod) {
   return BALANCE_SEED_GENERATION_METHOD_LABELS[value] || value;
 }
 
+// v3.2.25 Billflow 自动化的无交易结转（spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.6、A5）：
+//   结转记录的生成方式仍持久化为「通过发生额计算」（资金口径相同：含余额附加值、使用时扣回、不作断档锚点），另带
+//   carryForward 标记供界面显示「自动结转」。不新增持久化的生成方式取值：旧版本读到未知取值会当成人工录入，附加值重复叠加。
+//   标记只在为 true 时读出、写入；记录被生成、修改覆盖后不再带标记。
+const BALANCE_SEED_CARRY_FORWARD_LABEL = '自动结转';
+
+function isCarryForwardSeedRecord(record) {
+  return Boolean(record) && record.carryForward === true
+    && String(record.generationMethod === null || record.generationMethod === undefined ? '' : record.generationMethod).trim()
+      === BALANCE_SEED_GENERATION_METHODS.calculated;
+}
+
+// 余额管理界面显示的生成方式：结转记录显示「自动结转」，其余同 formatBalanceSeedGenerationMethod。
+function formatBalanceSeedRecordMethod(record) {
+  if (isCarryForwardSeedRecord(record)) return BALANCE_SEED_CARRY_FORWARD_LABEL;
+  return formatBalanceSeedGenerationMethod(record && record.generationMethod);
+}
+
 function sanitizeFileName(value) {
   return String(value || '')
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
@@ -112,7 +130,9 @@ function toBalanceSeedRecord(record) {
     endBalance: parseNumericValue(record.endBalance),
     templateName: normalizeCell(record.templateName),
     generationMethod: normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-    updatedAt: normalizeCell(record.updatedAt)
+    updatedAt: normalizeCell(record.updatedAt),
+    // v3.2.25：自动化无交易结转的标记（读取与无损读取共用；写回时只在生成方式为「通过发生额计算」时保留）
+    ...(record.carryForward === true ? { carryForward: true } : {})
   };
 }
 
@@ -160,7 +180,11 @@ function normalizeBalanceSeedRecords(records) {
       endBalance: parseNumericValue(record.endBalance),
       templateName: normalizeCell(record.templateName),
       '生成方式': normalizeCell(record.generationMethod || record['生成方式']) || BALANCE_SEED_GENERATION_METHODS.manual,
-      updatedAt: normalizeCell(record.updatedAt)
+      updatedAt: normalizeCell(record.updatedAt),
+      ...(record.carryForward === true
+        && (normalizeCell(record.generationMethod || record['生成方式']) === BALANCE_SEED_GENERATION_METHODS.calculated)
+        ? { carryForward: true }
+        : {})
     }))
     .filter((record) => record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null)
     .sort((left, right) => {
@@ -691,7 +715,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
   return { filePath, backupLeftPath: removeBackup() ? '' : backupPath };
 }
 
-// 批量补入（v3.2.24 余额校验）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
+// 批量补入（v3.2.24 余额校验；v3.2.25 自动化无交易结转）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
 //   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing, backupLeftPath }：
 //   written 为实际追加的记录；existing 为 [{ incoming, record, recordCount }]——写入时文件里已有同键记录（读取比对之后被
 //   别处写入，或本批内重复）的不覆盖，交回调用方按已有记录处理；recordCount 为文件里该键的记录条数（大于 1 时 record
@@ -716,7 +740,9 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
       endBalance: parseNumericValue(incoming.endBalance),
       templateName: normalizeCell(incoming.templateName),
       generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-      updatedAt
+      updatedAt,
+      // v3.2.25：自动化无交易结转补入的记录带 carryForward 标记（只在生成方式为「通过发生额计算」时写入文件）
+      ...(incoming.carryForward === true ? { carryForward: true } : {})
     };
     if (normalizedRecord.merchantId === '' || normalizedRecord.billDate === '' || !Number.isFinite(normalizedRecord.endBalance)) {
       throw new TypeError('补入的余额记录缺账户号、日期，或余额不是有限数值');
@@ -739,6 +765,7 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
 }
 
 module.exports = {
+  BALANCE_SEED_CARRY_FORWARD_LABEL,
   BALANCE_SEED_GENERATION_METHODS,
   ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
@@ -748,6 +775,8 @@ module.exports = {
   findPreviousBalanceSeed,
   formatBalanceSeedGenerationMethod,
   isLosslessDecimalText,
+  formatBalanceSeedRecordMethod,
+  isCarryForwardSeedRecord,
   isOriginalValueSeedMethod,
   getBalanceSeedBackupPath,
   getBalanceSeedPendingBackupPath,

@@ -248,6 +248,8 @@ function createStatementDuplicateReview({
 module.exports = {
   DUPLICATE_REVIEW_STATUS,
   DUPLICATE_ROWS_REVIEW_STALE,
+  // v3.2.25：自动化自动去重后把去除的行号写进自动化日志
+  buildDropPlanSummary,
   createStatementDuplicateReview,
   hasSourceRowKeys
 };
