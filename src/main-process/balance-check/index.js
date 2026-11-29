@@ -449,6 +449,18 @@ function seedKeyOf(record) {
   return JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
 }
 
+// 余额文件里每个账号 + 币种（按大写归类）已有的币种写法（release/v3.2.24 Codex 审查第 4 轮 ⚠️ 资金口径）：制作网银账单按明细里的
+//   币种原文分账户、取前序余额与写回（usd 与 USD 是两个账户），补入时沿用该账号已有记录的写法，生成才能用到补入的余额
+function indexCurrencySpellings(seedRecords) {
+  const spellings = new Map();
+  (Array.isArray(seedRecords) ? seedRecords : []).forEach((record) => {
+    const key = JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase()]);
+    if (!spellings.has(key)) spellings.set(key, new Set());
+    spellings.get(key).add(String(record.currency ?? ''));
+  });
+  return spellings;
+}
+
 function indexSeedRecords(seedRecords) {
   const index = new Map();
   (Array.isArray(seedRecords) ? seedRecords : []).forEach((record) => {
@@ -606,11 +618,18 @@ function runBalanceCheck({
   const seedCache = new Map();
   const adjustmentCache = new Map();
   const fileKeyOf = (item) => item.seedFileKey || balanceSeedFileKeyOf(item.ownerName);
-  const seedIndexOf = (item) => {
+  const seedFileOf = (item) => {
     const key = fileKeyOf(item);
-    if (!seedCache.has(key)) seedCache.set(key, indexSeedRecords(readSeeds(storageRoot, item.bankName)));
+    if (!seedCache.has(key)) {
+      const records = readSeeds(storageRoot, item.bankName);
+      seedCache.set(key, { index: indexSeedRecords(records), spellings: indexCurrencySpellings(records) });
+    }
     return seedCache.get(key);
   };
+  const seedIndexOf = (item) => seedFileOf(item).index;
+  const currencySpellingsOf = (item) => (
+    seedFileOf(item).spellings.get(JSON.stringify([item.merchantId, String(item.currency ?? '').toUpperCase()])) || new Set()
+  );
   // 同一个余额附加值文件只读一次（不同写法的银行段可能是同一个文件）
   const adjustmentsOf = (bankName) => {
     const key = getBalanceAdjustmentFilePath('', bankName);
@@ -659,9 +678,19 @@ function runBalanceCheck({
       results[index] = compareWithOwnedAdjustments(item, existing[0]);
       return;
     }
+    // 补入沿用该账号已有记录的币种写法（见 indexCurrencySpellings）；已有记录有多种大小写写法时无法确定，不补入
+    const spellings = currencySpellingsOf(item);
+    if (spellings.size > 1) {
+      results[index] = invalidResult({
+        ...item,
+        invalidReason: `余额管理中该账号的币种有多种大小写写法（${[...spellings].map(quoteOriginal).join(' / ')}），制作网银账单按写法区分账户，`
+          + '无法确定补入时用哪一种；请先在「设置 → 余额管理」中核对后重新运行'
+      });
+      return;
+    }
     const key = fileKeyOf(item);
     if (!pendingByFile.has(key)) pendingByFile.set(key, { bankName: item.bankName, entries: [] });
-    pendingByFile.get(key).entries.push({ index, item });
+    pendingByFile.get(key).entries.push({ index, item, currency: spellings.size === 1 ? [...spellings][0] : item.currency });
   });
 
   // 某个余额文件写入失败时，此前已写完的文件不回滚（各文件独立、重跑幂等）：随错误带出，调用方照常写活动日志。
@@ -669,11 +698,11 @@ function runBalanceCheck({
   const backupLeftPaths = [];
   try {
     pendingByFile.forEach(({ bankName, entries }) => {
-      const outcome = appendMissingSeeds(storageRoot, bankName, entries.map(({ index, item }) => ({
+      const outcome = appendMissingSeeds(storageRoot, bankName, entries.map(({ index, item, currency }) => ({
         index,
         templateName: item.ownerName,
         merchantId: item.merchantId,
-        currency: item.currency,
+        currency,
         billDate: item.billDate,
         endBalance: item.statementBalance
       })), { generationMethod: BALANCE_SEED_GENERATION_METHODS.balanceStatement });

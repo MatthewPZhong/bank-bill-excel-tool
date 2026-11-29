@@ -55,10 +55,11 @@ test('xlsx：文本含 Excel 不会写出的 _xHHHH_ 转义时记为无法确认
     return file;
   };
   const ESCAPE = '单元格文本含 Excel 文本转义写法（_xHHHH_），原值无法确认';
-  const data = readRowsWithMetadata(await write('data.xlsx', [['Acct', 'Bal'], ['AC_x0041_', 1], ['ACA', 1], ['L1_x000D_', 2], ['X_x005F_x0041_', 3]]),
-    ['Acct', 'Bal'], BALANCE_READ_OPTIONS);
-  assert.deepEqual(data.rows.slice(1).map((row) => row[0]), ['ACA', 'ACA', 'L1\r', 'X_x0041_']);
-  assert.deepEqual(marksOf(data), [[2, [[0, { unknownValue: ESCAPE }]]]]);
+  const data = readRowsWithMetadata(await write('data.xlsx', [['Acct', 'Bal'], ['AC_x0041_', 1], ['ACA', 1], ['L1_x000D_', 2], ['X_x005F_x0041_', 3],
+    ['A_x005F_B', 4]]), ['Acct', 'Bal'], BALANCE_READ_OPTIONS);
+  assert.deepEqual(data.rows.slice(1).map((row) => row[0]), ['ACA', 'ACA', 'L1\r', 'X_x0041_', 'A_B']);
+  // 第 4 轮：没有保护对象的 _x005F_（A_x005F_B 与 A_B 读成同一个值）同样无法确认
+  assert.deepEqual(marksOf(data), [[2, [[0, { unknownValue: ESCAPE }]]], [6, [[0, { unknownValue: ESCAPE }]]]]);
   const header = readRowsWithMetadata(await write('header.xlsx', [['A_x0063_ct', 'Bal'], ['AC1', 1]]), ['Acct', 'Bal'], BALANCE_READ_OPTIONS);
   assert.deepEqual(header.rows[0], ['Acct', 'Bal']);
   assert.deepEqual(marksOf(header), [[1, [[0, { unknownValue: ESCAPE }]]]]);
@@ -184,6 +185,29 @@ test('余额账单账号是逻辑值：记为无法确认；文本「true」照�
 
 // release/v3.2.24（Codex 审查第 3 轮 P2）：表头核对只看读取错误类标记与和列名不同的原文；守卫：带 BOM 的 csv 里数字列名 2026
 //   与模板一致时照常读取（网页表格给数字列名的原文证据曾被当成无法确认，余额校验现已不收网页表格）
+// release/v3.2.24（Codex 审查第 4 轮 P2）：表头格是有计算结果的公式、结果与列名一致时不判为无法确认，与数据格同一口径
+test('余额账单表头：有计算结果且与列名一致的公式表头照常读取', async (t) => {
+  const ExcelJS = require('exceljs');
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const file = path.join(tempDir(t), 'formula-header.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(['账号', '币种', '日期', { formula: '"余额"', result: '余额' }]);
+  sheet.addRow(['AC1', 'USD', '2026-11-26', 12]);
+  await workbook.xlsx.writeFile(file);
+  const mapped = buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: ['账号', '币种', '日期', '余额'],
+    balanceStatement: true
+  });
+  assert.deepEqual(mapped.headerUnverifiedRowNumbers, []);
+  assert.deepEqual(mapped.rowMetas.map((meta) => meta.unreadableFields || []), [[]]);
+});
+
 test('余额账单表头：csv 的数字列名与模板一致时照常读取，表头不判为无法确认', (t) => {
   const { buildMappedRows } = require('../../../../src/backend/file-service');
   const file = path.join(tempDir(t), 'numeric-header.csv');
@@ -201,7 +225,7 @@ test('余额账单表头：csv 的数字列名与模板一致时照常读取，�
   assert.deepEqual(mapped.rowMetas.map((meta) => meta.unreadableFields || []), [[]]);
 });
 
-// release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验只收 xlsx / xlsm 与带 UTF-8 BOM 的 .csv，按文件内容判断
+// release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验只收 xlsx 与带 UTF-8 BOM 的 .csv，按文件内容判断（第 4 轮：xlsm 不收）
 test('余额账单格式：只收 OOXML 工作簿与带 UTF-8 BOM 的 csv', (t) => {
   const { classifyBalanceStatementSource } = require('../../../../src/backend/file-service/readers');
   const dir = tempDir(t);
@@ -224,6 +248,12 @@ test('余额账单格式：只收 OOXML 工作簿与带 UTF-8 BOM 的 csv', (t) 
   assert.deepEqual(classify(book('xlsx', 'renamed.xls')), { supported: true, kind: 'xlsx' });
   assert.deepEqual(classify(text('bom.csv', '﻿账号,余额\nAC1,12\n')), { supported: true, kind: 'csv' });
   assert.deepEqual(classify(text('plain.csv', '账号,余额\nAC1,12\n')), { supported: false, reason: 'csv-no-bom' });
+  // 第 4 轮 P2：表头前有报表标题、空行时，前 50 行内有逗号即按 csv；sep= 声明其他分隔符的不收（读取按逗号拆列）
+  assert.deepEqual(classify(text('titled.csv', '\uFEFF余额报表\n\n账号,余额\nAC1,12\n')), { supported: true, kind: 'csv' });
+  assert.deepEqual(classify(text('sep-comma.csv', '\uFEFFsep=,\n账号,余额\nAC1,12\n')), { supported: true, kind: 'csv' });
+  assert.deepEqual(classify(text('sep-semicolon.csv', '\uFEFFsep=;\n账号;余额\nAC1;12\n')), { supported: false, reason: 'csv-delimiter' });
+  assert.deepEqual(classify(text('no-comma.csv', '\uFEFF余额报表\n账号\nAC1\n')), { supported: false, reason: 'format' });
+  assert.deepEqual(classify(text('sylk.csv', '\uFEFFID;PWXL\nC;Y1;X1;K"a,b"\n')), { supported: false, reason: 'format' });
   assert.deepEqual(classify(text('bom.txt', '﻿账号,余额\nAC1,12\n')), { supported: false, reason: 'format' });
   assert.deepEqual(classify(text('page.csv', '﻿<html><body><table><tr><td>账号</td></tr></table></body></html>')),
     { supported: false, reason: 'format' });
@@ -232,4 +262,5 @@ test('余额账单格式：只收 OOXML 工作簿与带 UTF-8 BOM 的 csv', (t) 
   assert.deepEqual(classify(book('biff8', 'old.xls')), { supported: false, reason: 'format' });
   assert.deepEqual(classify(book('ods', 'sheet.ods')), { supported: false, reason: 'format' });
   assert.deepEqual(classify(book('xlsb', 'binary.xlsb')), { supported: false, reason: 'format' });
+  assert.deepEqual(classify(book('xlsm', 'macro.xlsm')), { supported: false, reason: 'format' });
 });

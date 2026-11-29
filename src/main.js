@@ -16233,6 +16233,9 @@ function matchBalanceCheckFiles(inputFilePaths) {
           message: format.reason === 'csv-no-bom'
             ? `文件「${basename}」是没有 UTF-8 BOM 的 csv，余额校验无法确认它的字符编码。请用 Excel 打开后另存为「Excel 工作簿 (*.xlsx)」`
               + '或「CSV UTF-8 (逗号分隔)」，再重新导入。已取消本次导入。'
+            : format.reason === 'csv-delimiter'
+            ? `文件「${basename}」首行声明的分隔符不是逗号，余额校验只读取逗号分隔的 csv。请用 Excel 打开后另存为「Excel 工作簿 (*.xlsx)」`
+              + '或「CSV UTF-8 (逗号分隔)」，再重新导入。已取消本次导入。'
             : `文件「${basename}」不是 xlsx 或带 UTF-8 BOM 的 csv。余额校验只读取这两种格式（其他格式可能读错账号或余额），`
               + '请用 Excel 打开后另存为「Excel 工作簿 (*.xlsx)」再重新导入。已取消本次导入。',
           errorCode: 'BALANCE_CHECK_FORMAT_UNSUPPORTED',
@@ -16646,8 +16649,8 @@ function registerBalanceCheckHandlers() {
     const choice = await showImportOpenDialog('statement-generator', {
       title: '选择余额账单',
       properties: ['openFile', 'multiSelections'],
-      // 余额校验只收 xlsx 与带 UTF-8 BOM 的 csv（matchBalanceCheckFiles 按内容核对）
-      filters: [{ name: '余额账单（xlsx / csv）', extensions: ['xlsx', 'xlsm', 'csv'] }]
+      // 余额校验只收 xlsx 与带 UTF-8 BOM 的 csv（matchBalanceCheckFiles 按内容核对）；选择框照常列出 xls，选中后提示另存为 xlsx
+      filters: statementFileDialogFilters()
     });
     if (choice.canceled || !Array.isArray(choice.filePaths) || choice.filePaths.length === 0) {
       return { status: 'cancelled' };

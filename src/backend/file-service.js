@@ -2415,8 +2415,10 @@ function buildMappedRows({
           const mark = rowMarks.get(sourceColumnOffset + index);
           if (!mark || typeof mark !== 'object') continue;
           // 读取错误类标记，或按原文取到的文本与模板列名不同；只有与列名一致的原文证据（如 csv 里的数字列名 2026）不算
-          //   （Codex 审查第 3 轮 P2）
-          if (mark.unknownValue !== undefined || mark.excelError !== undefined || mark.unknownFormula !== undefined) return true;
+          //   （Codex 审查第 3 轮 P2）。公式与数据格同一口径：读到了计算结果（与列名一致，模板才匹配上）的不算，
+          //   没有计算结果（读成空白）的算（Codex 审查第 4 轮 P2）
+          if (mark.unknownValue !== undefined || mark.excelError !== undefined) return true;
+          if (mark.unknownFormula !== undefined && normalizeCell(sourceHeaders[index]) === '') return true;
           if (typeof mark.sourceText === 'string' && normalizeCell(mark.sourceText) !== normalizeCell(sourceHeaders[index])) return true;
         }
         return false;

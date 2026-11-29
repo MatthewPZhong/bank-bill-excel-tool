@@ -26,9 +26,9 @@ const {
   appendMissingBalanceSeedRecords,
   getBalanceSeedFilePath,
   readBalanceSeedRecords,
+  findPreviousBalanceSeed,
   readBalanceSeedRecordsStrict,
-  upsertBalanceSeedRecord,
-  writeBalanceSeedRecords
+  upsertBalanceSeedRecord
 } = require('../../../src/backend/balance-seed-store');
 const {
   getBalanceAdjustmentFilePath,
@@ -323,14 +323,32 @@ test('币种大小写：已有 usd 记录时按同一键比对、不补入；usd
   assert.deepEqual(first.written, []);
   assert.equal(readBalanceSeedRecords(storageRoot, '中行').length, 1);
 
-  // 第 3 轮起同日写入按大写比较、覆盖原记录，不再生成并存的两条；旧版本可能留下的并存记录按文件直接写入模拟
-  writeBalanceSeedRecords(storageRoot, '中行', [
-    ...readBalanceSeedRecords(storageRoot, '中行'),
-    { merchantId: '6222', currency: 'USD', billDate: '2026-11-26', endBalance: 100, templateName: '中行-上海', generationMethod: '账单里的余额' }
-  ]);
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');
   const second = runBalanceCheck({ items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 100)]), storageRoot });
   assert.deepEqual(second.results.map((result) => result.status), [BALANCE_CHECK_STATUS.invalid]);
   assert.deepEqual(second.written, []);
+});
+
+// release/v3.2.24（Codex 审查第 4 轮 ⚠️ 资金口径）：制作网银账单按明细里的币种原文分账户（usd 与 USD 是两个账户）。补入沿用该账号
+//   已有记录的写法，生成才能取到补入的余额；已有记录有多种大小写写法时不补入；没有已有记录时写币种代码
+test('补入沿用账号已有的币种写法：已有 usd 时补入 usd，生成按 usd 取得到；写法不一时不补入；新账号写币种代码', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'usd', '2026-11-25', 100, '账单里的余额');
+  seed(storageRoot, '6223', 'usd', '2026-11-25', 100, '账单里的余额');
+  seed(storageRoot, '6223', 'USD', '2026-11-24', 90, '人工录入');
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-26', '6222', 'USD', 110),
+      statementRow('2026-11-26', '6223', 'USD', 110),
+      statementRow('2026-11-26', '6224', 'USD', 120)
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.added, BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.added]);
+  assert.match(results[1].note || results[1].invalidReason, /多种大小写写法（(?:usd \/ USD|USD \/ usd)）/);
+  assert.deepEqual(written.map((record) => [record.merchantId, record.currency]), [['6222', 'usd'], ['6224', 'USD']]);
+  const previous = findPreviousBalanceSeed(storageRoot, { bankName: '中行', merchantId: '6222', currency: 'usd', beforeBillDate: '2026-11-27' });
+  assert.deepEqual([previous.billDate, previous.endBalance, previous.generationMethod], ['2026-11-26', 110, '余额账单']);
 });
 
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {

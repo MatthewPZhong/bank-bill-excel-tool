@@ -184,42 +184,22 @@ function writeBalanceSeedRecords(storageRoot, bankName, records) {
 
 // generationMethod 可选：只取指定生成方式的种子，可传一个值或数组（断档锚点只认银行原值口径的种子，
 //   见 ORIGINAL_VALUE_SEED_GENERATION_METHODS）。
-// 币种按大写比较（release/v3.2.24 Codex 审查第 3 轮 P1 ⚠️ 资金口径）：余额校验补入的币种统一为大写代码（USD），明细账单里只由
-//   字母组成的币种按原文（usd）；同一账号、同一天有只差大小写的多条余额时无法确定用哪一条，报错要求先在余额管理中删掉多余的一条
-function balanceSeedCurrencyKey(currency) {
-  return normalizeCell(currency).toUpperCase();
-}
-
-function currencyCaseConflictError(records) {
-  return new FileValidationError(
-    'BALANCE_SEED_CURRENCY_CASE_CONFLICT',
-    `余额文件里同一账号在 ${records[0].billDate} 有币种写法只差大小写的多条余额（${records.map((record) => record.currency).join(' / ')}），`
-      + '无法确定用哪一条。请到设置 → 余额管理中删除多余的一条后重试',
-    { context: { billDate: records[0].billDate, currencies: records.map((record) => record.currency) } }
-  );
-}
-
 function findPreviousBalanceSeed(storageRoot, { bankName, merchantId, currency, beforeBillDate, generationMethod = '' }) {
   const methods = (Array.isArray(generationMethod) ? generationMethod : [generationMethod])
     .map((value) => normalizeCell(value))
     .filter((value) => value !== '');
-  const currencyKey = balanceSeedCurrencyKey(currency);
   const records = readBalanceSeedRecords(storageRoot, bankName)
     .filter((record) => {
       return (
         record.merchantId === normalizeCell(merchantId) &&
-        balanceSeedCurrencyKey(record.currency) === currencyKey &&
+        record.currency === normalizeCell(currency) &&
         record.billDate < normalizeCell(beforeBillDate) &&
         (!methods.length || methods.includes(record.generationMethod))
       );
     })
     .sort((left, right) => left.billDate.localeCompare(right.billDate));
 
-  if (!records.length) return null;
-  const latest = records[records.length - 1];
-  const sameDay = records.filter((record) => record.billDate === latest.billDate);
-  if (sameDay.some((record) => record.currency !== latest.currency)) throw currencyCaseConflictError(sameDay);
-  return latest;
+  return records.length ? records[records.length - 1] : null;
 }
 
 function upsertBalanceSeedRecord(
@@ -245,15 +225,13 @@ function upsertBalanceSeedRecord(
     generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
     updatedAt: new Date().toISOString()
   };
-  // 币种按大写比较（见 balanceSeedCurrencyKey）：同一天已有只差大小写的记录时同样要求确认覆盖，不另写一条
-  const sameKeyIndexes = records.reduce((indexes, record, index) => (
-    record.merchantId === normalizedRecord.merchantId &&
-    balanceSeedCurrencyKey(record.currency) === balanceSeedCurrencyKey(normalizedRecord.currency) &&
-    record.billDate === normalizedRecord.billDate
-      ? [...indexes, index] : indexes
-  ), []);
-  if (sameKeyIndexes.length > 1) throw currencyCaseConflictError(sameKeyIndexes.map((index) => records[index]));
-  const existingIndex = sameKeyIndexes.length ? sameKeyIndexes[0] : -1;
+  const existingIndex = records.findIndex((record) => {
+    return (
+      record.merchantId === normalizedRecord.merchantId &&
+      record.currency === normalizedRecord.currency &&
+      record.billDate === normalizedRecord.billDate
+    );
+  });
 
   if (existingIndex >= 0 && !overwrite) {
     return {
@@ -494,14 +472,37 @@ function closeQuietly(fd) {
   }
 }
 
-function incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, cause) {
+// identityKnown：确认路径上仍是本次写了一半的文件（只是删不掉）。无法确认时（读不到文件信息，可能已被同步盘等换成别的完整文件）
+//   不断言文件不完整，提示先备份核对（release/v3.2.24 Codex 审查第 4 轮 P2）
+function incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, cause, { identityKnown = true } = {}) {
   const reason = cause && cause.message ? cause.message : String(cause);
   return new FileValidationError(
     'BALANCE_SEED_FILE_UNSAFE',
-    `首次补入写入余额种子文件失败（${reason}），写了一半的余额种子文件没能删除，内容不完整；请先删除该文件与同目录的「写入中」标记，再重新点击【开始运行】`,
+    identityKnown
+      ? `首次补入写入余额种子文件失败（${reason}），写了一半的余额种子文件没能删除，内容不完整；请先删除该文件与同目录的「写入中」标记，再重新点击【开始运行】`
+      : `首次补入写入余额种子文件失败（${reason}），且无法确认路径上的余额种子文件是不是本次写了一半的文件。请先备份并核对该文件：`
+        + '是本次写了一半的就删除它与同目录的「写入中」标记；里面是完整的余额记录就只删除标记。之后重新点击【开始运行】',
     {
       context: { balanceSeedFilePath: filePath, balanceSeedPendingBackupPath: pendingBackupPath },
-      detailLines: [`余额种子文件（不完整，请删除）：${filePath}`, `「写入中」标记：${pendingBackupPath}`]
+      detailLines: [identityKnown ? `余额种子文件（不完整，请删除）：${filePath}` : `余额种子文件（请先备份核对）：${filePath}`,
+        `「写入中」标记：${pendingBackupPath}`]
+    }
+  );
+}
+
+// 写完并落盘后读不到路径上的文件信息，无法确认路径上是不是本次写的文件（release/v3.2.24 Codex 审查第 4 轮 P2）：不报「没有改动」，
+//   保留「写入中」标记或补入前的备份，提示核对
+function writeUnconfirmedBalanceSeedFileError(filePath, keptPath, { firstCreate }) {
+  return new FileValidationError(
+    'BALANCE_SEED_FILE_UNSAFE',
+    firstCreate
+      ? '余额已写入，但写入后无法确认路径上的余额种子文件是本次写的（读不到文件信息），本次补入结果未确认。请核对该文件里的记录：'
+        + '记录完整就只删除同目录的「写入中」标记，否则连同余额种子文件一起删除，再重新点击【开始运行】'
+      : '余额已写入，但写入后无法确认路径上的余额种子文件是本次写的（读不到文件信息），本次补入结果未确认。补入前的余额保存在备份文件中，'
+        + '请核对余额种子文件：记录完整就删除备份，否则用备份覆盖余额种子文件，再重新点击【开始运行】',
+    {
+      context: { balanceSeedFilePath: filePath, [firstCreate ? 'balanceSeedPendingBackupPath' : 'balanceSeedBackupPath']: keptPath },
+      detailLines: [`余额种子文件：${filePath}`, firstCreate ? `「写入中」标记：${keptPath}` : `补入前的备份：${keptPath}`]
     }
   );
 }
@@ -635,12 +636,19 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
           //   已不存在 / 已换成别的文件时才照常清理标记
           if (!removeIfSameFile(fd, filePath) && !pathGoneOrReplaced(fd, filePath)) {
             incompleteLeft = true;
-            throw incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, error);
+            throw incompleteNewBalanceSeedFileError(filePath, pendingBackupPath, error, { identityKnown: isSameFile(fd, filePath) });
           }
           throw error;
         }
-        // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效
-        if (!isSameFile(fd, filePath)) throw changedBalanceSeedFileError(filePath);
+        // 写入期间路径被换成了别的文件：本次内容写进了被换下的文件，路径上是对方的内容，补入没有生效。读不到文件信息、无法确认时
+        //   保留标记，不报「没有改动」
+        if (!isSameFile(fd, filePath)) {
+          if (!pathGoneOrReplaced(fd, filePath)) {
+            incompleteLeft = true;
+            throw writeUnconfirmedBalanceSeedFileError(filePath, pendingBackupPath, { firstCreate: true });
+          }
+          throw changedBalanceSeedFileError(filePath);
+        }
       } finally {
         closeQuietly(fd);
       }
@@ -759,6 +767,8 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
       );
     }
     if (!isSameFile(fd, filePath)) {
+      // 读不到文件信息、无法确认路径上是不是本次改写的文件：保留备份，提示核对（Codex 审查第 4 轮 P2）
+      if (!pathGoneOrReplaced(fd, filePath)) throw writeUnconfirmedBalanceSeedFileError(filePath, backupPath, { firstCreate: false });
       // 改写期间路径被换成了别的文件：新内容写进了被换下的旧文件，路径上是对方的内容，本次补入没有生效
       removeBackup();
       throw changedBalanceSeedFileError(filePath);

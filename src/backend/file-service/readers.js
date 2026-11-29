@@ -2494,10 +2494,12 @@ function classifyTextWorkbook(latinText) {
 }
 
 // v3.2.24 余额校验只收能逐格核对原文的格式（release/v3.2.24 Codex 审查第 3 轮；用户 2026-11-29 选择收窄格式，B173）：
-//   OOXML 工作簿（xlsx / xlsm：ZIP 内有 xl/workbook.xml，不是 ODS）与带 UTF-8 BOM 的 .csv 分隔符文本。二进制 xls、网页表格、
-//   SpreadsheetML、ODS、xlsb、没有 UTF-8 BOM 的 csv 等读取库可能静默读错（编码、实体、单元格内排版、数值原文），一律不收。
-//   按文件内容判断，不看扩展名（csv 另须扩展名为 .csv）。返回 { supported: true, kind: 'xlsx' | 'csv' } 或
-//   { supported: false, reason: 'format' | 'csv-no-bom' }
+//   OOXML 工作簿（ZIP 内有 xl/workbook.xml，不是 ODS）与带 UTF-8 BOM 的 .csv 分隔符文本。二进制 xls、网页表格、SpreadsheetML、
+//   ODS、xlsb、xlsm、没有 UTF-8 BOM 的 csv 等一律不收：前几种读取库可能静默读错（编码、实体、单元格内排版、数值原文），xlsm 在
+//   通用读取的扩展名白名单之外（Codex 审查第 4 轮）。按文件内容判断：工作簿另须扩展名为 .xlsx 或 .xls（内容是 xlsx、扩展名为
+//   .xls 的照收），csv 另须扩展名为 .csv。csv 按逗号拆列：以 sep= 声明其他分隔符的不收；表头前有报表标题或空行时，
+//   前 50 行内有逗号即按 csv（Codex 审查第 4 轮 P2）。返回 { supported: true, kind: 'xlsx' | 'csv' } 或
+//   { supported: false, reason: 'format' | 'csv-no-bom' | 'csv-delimiter' }
 function classifyBalanceStatementSource(filePath) {
   let container;
   try {
@@ -2506,6 +2508,7 @@ function classifyBalanceStatementSource(filePath) {
     return { supported: false, reason: 'format' };
   }
   if (container === 'zip') {
+    if (!['.xlsx', '.xls'].includes(path.extname(filePath).toLowerCase())) return { supported: false, reason: 'format' };
     let handle = null;
     try {
       handle = fs.openSync(filePath, 'r');
@@ -2538,7 +2541,17 @@ function classifyBalanceStatementSource(filePath) {
     if (handle !== null) fs.closeSync(handle);
   }
   if (!head.startsWith('\xEF\xBB\xBF')) return { supported: false, reason: 'csv-no-bom' };
-  return classifyTextWorkbook(head) === 'delimited' ? { supported: true, kind: 'csv' } : { supported: false, reason: 'format' };
+  const body = head.slice(3);
+  const declared = /^sep=(.)/.exec(body);
+  if (declared) return declared[1] === ',' ? { supported: true, kind: 'csv' } : { supported: false, reason: 'csv-delimiter' };
+  if (classifyTextWorkbook(head) === 'delimited') return { supported: true, kind: 'csv' };
+  // 网页表格、SpreadsheetML、SYLK、RTF 等按内容排除；只有首行没有分隔符时，才在有界范围内找逗号
+  const trimmed = body.replace(/^\s+/, '');
+  if (body.slice(0, 4096).includes('\x00') || trimmed.startsWith('<')
+    || /^(?:ID;|TABLE\r?\n|\{\\rtf|socialcalc:version:)/i.test(trimmed)) return { supported: false, reason: 'format' };
+  return body.split(/\r\n|\n|\r/).slice(0, 50).some((line) => line.includes(','))
+    ? { supported: true, kind: 'csv' }
+    : { supported: false, reason: 'format' };
 }
 
 // HTML 表格：SheetJS 只读第一个表格，按 <tr> 切行，单元格文本会去掉标签与标签两侧的空白（REF <b>A</b> 与 REFA 都读成 REFA）。
@@ -3095,7 +3108,12 @@ function ooxmlTextHasAmbiguousEscape(text) {
   let match;
   while ((match = pattern.exec(entityDecoded)) !== null) {
     const code = parseInt(match[1], 16);
-    if (!(code < 0x20 || code === 0x7F || code === 0x5F || code >= 0xFFFE)) return true;
+    // _x005F_ 只在保护其后的「xHHHH_」字面串时才是 Excel 写出的（A_x005F_B 与 A_B 读成同一个值，Codex 审查第 4 轮）
+    if (code === 0x5F) {
+      if (!/^x[\da-fA-F]{4}_/.test(entityDecoded.slice(pattern.lastIndex))) return true;
+      continue;
+    }
+    if (!(code < 0x20 || code === 0x7F || code >= 0xFFFE)) return true;
   }
   return false;
 }
