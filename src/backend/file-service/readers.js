@@ -5014,6 +5014,27 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         .sort((left, right) => left - right).map((rawIndex) => rawIndex + firstRowNumber)
       : [];
     Object.defineProperty(matched, 'beyondRangeRowNumbers', { value: beyondRangeRowNumbers, enumerable: false });
+    // v3.2.24 余额校验（keepCellMarkedRows）：命中的表头之前、同一列位置上其余列名都吻合，不吻合的格都是错误值、没有结果的公式等
+    //   读不出原值的格：这一行很可能是首段表头（#REF!、公式没有缓存结果），读取从后一段表头开始会漏掉首段余额。余额校验据此
+    //   整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。不可枚举
+    const suspectHeaderRowNumbers = markedColumnsByRow
+      ? rowsForCollect.slice(0, matchedRowIndex).filter((row) => {
+        if (!row.markedColumns) return false;
+        let matchedCount = 0;
+        let mismatchCount = 0;
+        const mismatchesUnreadable = normalizedExpectedHeaders.every((expected, headerIndex) => {
+          const columnIndex = matchedColumnIndex + headerIndex;
+          if (normalizeCell(row.cells[columnIndex]) === expected) {
+            if (expected) matchedCount += 1;
+            return true;
+          }
+          mismatchCount += 1;
+          return row.markedColumns.has(columnIndex);
+        });
+        return mismatchesUnreadable && mismatchCount > 0 && matchedCount > 0;
+      }).map((row) => row.rowNumber)
+      : [];
+    Object.defineProperty(matched, 'suspectHeaderRowNumbers', { value: suspectHeaderRowNumbers, enumerable: false });
     notifyWorkbookRows([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
     return withReadFacts(matched);
   };

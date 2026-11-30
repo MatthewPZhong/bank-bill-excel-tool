@@ -185,6 +185,45 @@ test('余额账单账号是逻辑值：记为无法确认；文本「true」照�
 
 // release/v3.2.24（Codex 审查第 3 轮 P2）：表头核对只看读取错误类标记与和列名不同的原文；守卫：带 BOM 的 csv 里数字列名 2026
 //   与模板一致时照常读取（网页表格给数字列名的原文证据曾被当成无法确认，余额校验现已不收网页表格）
+// release/v3.2.24（Codex 审查第 5 轮 P1 ⚠️ 资金口径）：两列都叫「余额」时按列名只读到最左边一列，列出同名列的物理列号供整份拒绝；
+//   首段表头有一格是错误值或没有结果的公式时，读取从后一段表头开始，首段表头的行号列入无法确认的表头
+test('余额账单表头：取值列同名时列出物理列号；首段表头读不出时列入无法确认的表头', async (t) => {
+  const ExcelJS = require('exceljs');
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const dir = tempDir(t);
+  const headers = ['账号', '币种', '日期', '余额'];
+  const map = (file, expectedSourceHeaders = headers) => buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders,
+    balanceStatement: true
+  });
+  const duplicate = path.join(dir, 'duplicate.csv');
+  fs.writeFileSync(duplicate, '\uFEFF账号,币种,日期,余额,余额\nAC1,USD,2026-11-26,110,90\n', 'utf8');
+  assert.deepEqual(map(duplicate, [...headers, '余额']).duplicateHeaderColumns, [{ name: '余额', columns: [4, 5] }]);
+  const plain = path.join(dir, 'plain.csv');
+  fs.writeFileSync(plain, '\uFEFF账号,币种,日期,余额\nAC1,USD,2026-11-26,110\n', 'utf8');
+  assert.deepEqual(map(plain).duplicateHeaderColumns, []);
+
+  const segmented = async (name, firstCell) => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('S');
+    sheet.addRow([firstCell, '币种', '日期', '余额']);
+    sheet.addRow(['AC1', 'USD', '2026-11-26', 110]);
+    sheet.addRow(headers);
+    sheet.addRow(['AC2', 'USD', '2026-11-26', 90]);
+    const file = path.join(dir, name);
+    await workbook.xlsx.writeFile(file);
+    return file;
+  };
+  assert.deepEqual(map(await segmented('ref-error.xlsx', { error: '#REF!' })).headerUnverifiedRowNumbers, [1]);
+  assert.deepEqual(map(await segmented('no-cache.xlsx', { formula: 'Z99' })).headerUnverifiedRowNumbers, [1]);
+  assert.deepEqual(map(await segmented('normal.xlsx', '账号')).headerUnverifiedRowNumbers, []);
+});
+
 // release/v3.2.24（Codex 审查第 4 轮 P2）：表头格是有计算结果的公式、结果与列名一致时不判为无法确认，与数据格同一口径
 test('余额账单表头：有计算结果且与列名一致的公式表头照常读取', async (t) => {
   const ExcelJS = require('exceljs');

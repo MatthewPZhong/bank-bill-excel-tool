@@ -16469,10 +16469,28 @@ function buildBalanceCheckSession(inputFilePaths) {
           error: {
             step: BALANCE_CHECK_IMPORT_STEP,
             message: `文件「${path.basename(filePath)}」第 ${headerUnverified.slice(0, 10).join('、')}${headerUnverified.length > 10 ? ' 等' : ''} 行`
-              + '的表头含无法确认原值的文本（读取时可能解码有误），无法确定它对应哪个余额账单模板。请到源系统核对后重新导出，'
+              + '的表头含无法确认原值的单元格（读取时可能解码有误，或是错误值、没有计算结果的公式），无法确定它对应哪个余额账单模板，'
+              + '或会漏读这一段表头下的余额。请到源系统核对后重新导出，'
               + '或用 Excel 打开该文件、另存为 xlsx 后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_HEADER_UNVERIFIED',
             context: { fileName: path.basename(filePath), headerRowNumbers: headerUnverified.slice(0, 10) },
+            accountValues: summaryAccountValues()
+          }
+        };
+      }
+      // 取值引用的列名在表头里不止一列：按列名只读到最左边一列，可能不是模板里选的那一列（期初、期末余额都叫「余额」），
+      //   整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）
+      const duplicateHeaders = Array.isArray(mappedRows.duplicateHeaderColumns) ? mappedRows.duplicateHeaderColumns : [];
+      if (duplicateHeaders.length > 0) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」的表头有同名列：`
+              + `${duplicateHeaders.map(({ name, columns }) => `「${name}」在第 ${columns.join('、')} 列`).join('；')}。`
+              + '余额账单模板按列名取值，只能读到最左边的一列，无法确认是模板里选定的那一列。请把同名列改成不同的列名'
+              + '（或删除不用的列），并按新列名调整余额账单模板后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_HEADER_DUPLICATE',
+            context: { fileName: path.basename(filePath), duplicateHeaders },
             accountValues: summaryAccountValues()
           }
         };

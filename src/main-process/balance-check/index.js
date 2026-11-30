@@ -671,7 +671,7 @@ function runBalanceCheck({
     adjustmentsOf(item.bankName);
     const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
     if (existing.length > 1) {
-      results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing.length, item) });
+      results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing, item) });
       return;
     }
     if (existing.length === 1) {
@@ -681,11 +681,7 @@ function runBalanceCheck({
     // 补入沿用该账号已有记录的币种写法（见 indexCurrencySpellings）；已有记录有多种大小写写法时无法确定，不补入
     const spellings = currencySpellingsOf(item);
     if (spellings.size > 1) {
-      results[index] = invalidResult({
-        ...item,
-        invalidReason: `余额管理中该账号的币种有多种大小写写法（${[...spellings].map(quoteOriginal).join(' / ')}），制作网银账单按写法区分账户，`
-          + '无法确定补入时用哪一种；请先在「设置 → 余额管理」中核对后重新运行'
-      });
+      results[index] = invalidResult({ ...item, invalidReason: currencySpellingConflictReason([...spellings]) });
       return;
     }
     const key = fileKeyOf(item);
@@ -706,8 +702,9 @@ function runBalanceCheck({
         billDate: item.billDate,
         endBalance: item.statementBalance
       })), { generationMethod: BALANCE_SEED_GENERATION_METHODS.balanceStatement });
+      const spellingConflicts = outcome && Array.isArray(outcome.spellingConflicts) ? outcome.spellingConflicts : [];
       if (!outcome || !Array.isArray(outcome.written) || !Array.isArray(outcome.existing)
-        || outcome.written.length + outcome.existing.length !== entries.length) {
+        || outcome.written.length + outcome.existing.length + spellingConflicts.length !== entries.length) {
         throw new Error('余额写入失败：余额文件返回了无法识别的结果');
       }
       if (outcome.backupLeftPath) backupLeftPaths.push(outcome.backupLeftPath);
@@ -721,16 +718,26 @@ function runBalanceCheck({
           seedGenerationMethod: '',
           adjustment: null,
           difference: null,
+          // 写入的币种沿用了该账号已有的写法（与余额账单的币种代码只差大小写）：写明实际写入的写法，便于在余额管理中按原文查找
+          //   （release/v3.2.24 Codex 审查第 5 轮 P3）
           note: `已按余额账单补入余额管理，生成方式为「${BALANCE_SEED_GENERATION_METHODS.balanceStatement}」`
+            + (record && record.currency !== item.currency
+              ? `；币种按余额管理中该账号已有的写法「${quoteOriginal(record.currency)}」写入` : '')
         };
+      });
+      // 写入时重读到的文件里该账号已有多种币种写法（读取比对之后被别处写入）：与初读时一样不补入
+      spellingConflicts.forEach(({ incoming, spellings }) => {
+        results[incoming.index] = invalidResult({ ...list[incoming.index], invalidReason: currencySpellingConflictReason(spellings) });
       });
       // 读取比对之后被别处写入了同一条：不覆盖，按现有记录比对。此时可能已写过别的文件，记录归属的余额附加值读不了时
       //   只把这一条记为无法校验，不中断（已写入的记录照常报告）。
-      outcome.existing.forEach(({ incoming, record, recordCount }) => {
+      outcome.existing.forEach(({ incoming, record, recordCount, records }) => {
         const item = list[incoming.index];
         // 补入时重读到的文件里同键有多条（读取比对之后被换成了含重复记录的版本）：与初读时一样按重复记录处理
         if (Number(recordCount) > 1) {
-          results[incoming.index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(Number(recordCount), item) });
+          results[incoming.index] = invalidResult({
+            ...item, invalidReason: duplicateSeedReason(Array.isArray(records) ? records : Number(recordCount), item)
+          });
           return;
         }
         try {
@@ -757,11 +764,26 @@ function runBalanceCheck({
 // Excel 单个工作表最多 1048576 行，结果表首行为表头
 const BALANCE_CHECK_RESULT_ROW_LIMIT = 1048575;
 
-// 「设置 → 余额管理」的修改、删除遇到同键多条记录会拒绝（BALANCE_SEED_DUPLICATE），不能在页面上处理：指向余额文件本身（Codex 审查第 7 轮）
-function duplicateSeedReason(count, item) {
+// 「设置 → 余额管理」的修改、删除遇到同键多条记录会拒绝（BALANCE_SEED_DUPLICATE），不能在页面上处理：指向余额文件本身（Codex 审查第 7 轮）。
+//   recordsOrCount 为同键的记录（或条数）。币种写法只差大小写（usd 与 USD）的不是重复记录：制作网银账单按写法区分账户，两条可能
+//   分别是两个账户的有效余额，不提示删除（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）
+function duplicateSeedReason(recordsOrCount, item) {
+  const records = Array.isArray(recordsOrCount) ? recordsOrCount : null;
+  const count = records ? records.length : recordsOrCount;
+  const spellings = records ? [...new Set(records.map((record) => String(record && record.currency != null ? record.currency : '')))] : [];
+  if (spellings.length > 1) {
+    return `余额管理中该账号、日期有 ${count} 条币种写法不同的记录（${spellings.map(quoteOriginal).join(' / ')}）。制作网银账单按币种写法区分账户，`
+      + '这些记录可能分别是不同账户的余额，余额校验无法确定按哪一条比对，不补入、不比对；请在「设置 → 余额管理」中核对，不要为本次校验删除其中的记录';
+  }
   const fileName = item && item.ownerName ? balanceSeedFileNameOf(item.ownerName) : '';
   return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；「设置 → 余额管理」不能修改或删除重复的记录，`
     + `请先备份数据目录 balance-seeds 文件夹里的余额文件${fileName ? `「${quoteOriginal(fileName)}」` : ''}，用文本编辑器删掉多余的一条后重新运行`;
+}
+
+// 余额管理中该账号的币种已有多种大小写写法：制作网银账单按写法区分账户，无法确定补入时用哪一种（release/v3.2.24 Codex 审查第 4 轮）
+function currencySpellingConflictReason(spellings) {
+  return `余额管理中该账号的币种有多种大小写写法（${spellings.map(quoteOriginal).join(' / ')}），制作网银账单按写法区分账户，`
+    + '无法确定补入时用哪一种；请先在「设置 → 余额管理」中核对后重新运行';
 }
 
 function summarizeBalanceCheckResults(results) {

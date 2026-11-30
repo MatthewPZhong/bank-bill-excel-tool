@@ -230,7 +230,16 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
     )
   })).buildBalanceCheckSession(['/a/sheet.xlsx']);
   assert.equal(headerUnverified.error.errorCode, 'BALANCE_CHECK_HEADER_UNVERIFIED');
-  assert.match(headerUnverified.error.message, /第 1、7 行的表头含无法确认原值的文本/);
+  assert.match(headerUnverified.error.message, /第 1、7 行的表头含无法确认原值的单元格/);
+  // release/v3.2.24（Codex 审查第 5 轮 P1）：取值列在表头里同名（两列都叫「余额」）时整份拒绝，列出物理列号
+  const duplicateHeader = loadMainFunctions(names, deps({
+    buildBalanceCheckMappedRows: () => Object.defineProperty(
+      Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }),
+      'duplicateHeaderColumns', { value: [{ name: '余额', columns: [4, 5] }], enumerable: false }
+    )
+  })).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  assert.equal(duplicateHeader.error.errorCode, 'BALANCE_CHECK_HEADER_DUPLICATE');
+  assert.match(duplicateHeader.error.message, /「余额」在第 4、5 列/);
   // release/v3.2.24（Codex 审查第 2 轮 P1）：首个汇总行之后，第一列只是带汇总标签字样的行算汇总行之后的内容，整份拒绝；
   //   单独的汇总标签行照常略过
   const { isStandaloneSummaryLabel } = require('../../../src/main-process/balance-check');

@@ -280,6 +280,8 @@ function buildMappedRows({
     headerBreaks = [],
     summaryBreak: sourceSummaryBreak = null,
     beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
+    // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
+    suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
@@ -2423,7 +2425,32 @@ function buildMappedRows({
         }
         return false;
       });
+    // 命中的表头之前疑似表头、但有错误值或没有结果的公式的行：读取从后一段表头开始，前面的余额会被漏掉（Codex 审查第 5 轮 P1）
+    const suspectHeaderRows = Array.isArray(sourceSuspectHeaderRowNumbers)
+      ? sourceSuspectHeaderRowNumbers.filter((rowNumber) => Number.isInteger(rowNumber))
+      : [];
+    if (suspectHeaderRows.length) {
+      headerUnverifiedRowNumbers.unshift(...suspectHeaderRows.filter((rowNumber) => !headerUnverifiedRowNumbers.includes(rowNumber)));
+      headerUnverifiedRowNumbers.sort((left, right) => left - right);
+    }
     Object.defineProperty(mappedRows, 'headerUnverifiedRowNumbers', { value: headerUnverifiedRowNumbers, enumerable: false });
+    // 取值引用的列名在表头里不止一列（两列都叫「余额」）：按列名只取最左边一列，模板里选的可能是另一列（期初、期末余额），
+    //   由调用方整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。列号为物理列（从 1 起）。不可枚举
+    const duplicateHeaderColumns = [];
+    const checkedNames = new Set();
+    balanceStatementSourcePlans.forEach(({ plan }) => {
+      balanceStatementPlanIndexes(plan).forEach((index) => {
+        const name = normalizeCell(sourceHeaders[index]);
+        if (!name || checkedNames.has(name)) return;
+        checkedNames.add(name);
+        const columns = [];
+        sourceHeaders.forEach((header, headerIndex) => {
+          if (normalizeCell(header) === name) columns.push(sourceColumnOffset + headerIndex + 1);
+        });
+        if (columns.length > 1) duplicateHeaderColumns.push({ name, columns });
+      });
+    });
+    Object.defineProperty(mappedRows, 'duplicateHeaderColumns', { value: duplicateHeaderColumns, enumerable: false });
   }
   // v3.2.22：原表表头以下的非空行数（读取器在截取模板列宽、遇汇总行截断之前统计，见 readers.js rowsBelowHeader；
   //   之后的预处理过滤、拆分 / 合并、合计行处理也都不影响它）。映射后没有行时据此区分「原表只有表头」与

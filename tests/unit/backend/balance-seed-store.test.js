@@ -780,6 +780,48 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'), (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE');
   });
 
+  // release/v3.2.24（Codex 审查第 5 轮 P2）：「写入中」标记读不出来时，不断言余额种子文件没有被改动
+  test('「写入中」标记读不出来：提示先另存核对，不按没写完的备份处理', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(pendingPath, 'x', 'utf8');
+    const originalRead = fs.readFileSync;
+    t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+      if (target === pendingPath) throw Object.assign(new Error('被占用'), { code: 'EBUSY' });
+      return originalRead(target, ...rest);
+    });
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /读不出来/.test(error.message) && !/没有被改动/.test(error.message));
+  });
+
+  // release/v3.2.24（Codex 审查第 5 轮 P2）：改写与写回都失败、路径又已被替换时，不提示直接用备份覆盖
+  test('改写与写回都失败且路径已被替换：保留备份，提示先另存核对再决定是否覆盖', (t) => {
+    upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const replacement = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
+    const originalWrite = fs.writeSync;
+    let failing = false;
+    t.mock.method(fs, 'writeSync', (fd, buffer, ...rest) => {
+      const text = Buffer.isBuffer(buffer) ? buffer.toString('utf8') : String(buffer);
+      if (!failing && text.includes('"6223"')) {
+        failing = true;
+        fs.writeFileSync(`${filePath}.other`, replacement, 'utf8');
+        fs.renameSync(`${filePath}.other`, filePath);
+        throw Object.assign(new Error('模拟写盘失败'), { code: 'EIO' });
+      }
+      if (failing && text.includes('"6222"')) throw Object.assign(new Error('模拟写回失败'), { code: 'EIO' });
+      return originalWrite(fd, buffer, ...rest);
+    });
+    assert.throws(
+      () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
+      (error) => error.code === 'BALANCE_SEED_WRITE_INTERRUPTED' && /无法确认/.test(error.message) && /另存当前的余额种子文件/.test(error.message)
+    );
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(filePath, 'utf8'), replacement);
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), true);
+  });
+
   // release/v3.2.24（Codex 审查第 4 轮 P2）：余额已写完并落盘，写后核对时读不到路径的文件信息（权限瞬断等）：不报「没有改动」，
   //   首次创建保留「写入中」标记，改写已有文件保留补入前的备份
   test('写入成功后无法确认路径上的文件：首次创建保留标记，改写已有文件保留备份，均提示核对', (t) => {

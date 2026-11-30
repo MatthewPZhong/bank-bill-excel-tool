@@ -351,6 +351,48 @@ test('补入沿用账号已有的币种写法：已有 usd 时补入 usd，生�
   assert.deepEqual([previous.billDate, previous.endBalance, previous.generationMethod], ['2026-11-26', 110, '余额账单']);
 });
 
+// release/v3.2.24（Codex 审查第 5 轮 P1 ⚠️ 资金口径）：同账号同日 usd、USD 两条是制作网银账单的两个账户，不提示删除其中一条；
+//   真正的重复（写法相同）仍提示删掉多余的一条
+test('同账号同日币种写法不同的两条记录：记为无法校验，不提示删除；写法相同的重复记录照旧提示', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'usd', '2026-11-26', 100, '账单里的余额');
+  seed(storageRoot, '6222', 'USD', '2026-11-26', 120, '人工录入');
+  const { results, written } = runBalanceCheck({ items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 100)]), storageRoot });
+  assert.equal(results[0].status, BALANCE_CHECK_STATUS.invalid);
+  assert.match(results[0].invalidReason, /币种写法不同的记录（(?:usd \/ USD|USD \/ usd)）/);
+  assert.doesNotMatch(results[0].invalidReason, /删掉/);
+  assert.deepEqual(written, []);
+  const sameSpelling = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', '6223', 'USD', 1)]),
+    storageRoot,
+    readSeeds: () => [
+      { merchantId: '6223', currency: 'USD', billDate: '2026-11-26', endBalance: 1, generationMethod: '人工录入' },
+      { merchantId: '6223', currency: 'USD', billDate: '2026-11-26', endBalance: 2, generationMethod: '人工录入' }
+    ]
+  });
+  assert.match(sameSpelling.results[0].invalidReason, /删掉多余的一条/);
+});
+
+// release/v3.2.24（Codex 审查第 5 轮 P2/P3）：比对之后、写入之前别处写入了该账号的 usd 记录：写入按重读到的写法；结果说明写明实际写法；
+//   重读时该账号已有多种写法则不补入
+test('补入按写入前重读到的币种写法：比对后出现 usd 时写 usd 并在说明里写明；出现多种写法时不补入', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'usd', '2026-11-25', 100, '账单里的余额');
+  seed(storageRoot, '6223', 'usd', '2026-11-25', 100, '账单里的余额');
+  seed(storageRoot, '6223', 'USD', '2026-11-24', 90, '人工录入');
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 110), statementRow('2026-11-26', '6223', 'USD', 110)]),
+    storageRoot,
+    readSeeds: () => []
+  });
+  assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.added, BALANCE_CHECK_STATUS.invalid]);
+  assert.match(results[0].note, /币种按余额管理中该账号已有的写法「usd」写入/);
+  assert.match(results[1].invalidReason, /多种大小写写法/);
+  assert.deepEqual(written.map((record) => [record.merchantId, record.currency]), [['6222', 'usd']]);
+  const previous = findPreviousBalanceSeed(storageRoot, { bankName: '中行', merchantId: '6222', currency: 'usd', beforeBillDate: '2026-11-27' });
+  assert.deepEqual([previous.billDate, previous.endBalance], ['2026-11-26', 110]);
+});
+
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {
   const storageRoot = createStorage(t);
   seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');

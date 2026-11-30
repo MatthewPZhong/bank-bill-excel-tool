@@ -308,10 +308,23 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
   }
   if (fs.existsSync(pendingBackupPath)) {
     let markerText = null;
+    let markerReadError = null;
     try {
       markerText = fs.readFileSync(pendingBackupPath, 'utf8');
-    } catch (_error) {
+    } catch (error) {
       markerText = null;
+      markerReadError = error;
+    }
+    // 读不出来（权限、被占用等）：可能是首次补入的标记，也可能是没写完的备份，不能断言余额种子文件没有被改动
+    //   （release/v3.2.24 Codex 审查第 5 轮 P2）
+    if (markerReadError) {
+      throw unsafeBalanceSeedFileError(
+        filePath,
+        `「写入中」标记：${pendingBackupPath}`,
+        `上一次补入余额留下的「写入中」标记读不出来（${markerReadError.message || markerReadError}），无法确认上一次补入进行到哪一步，`
+          + '余额种子文件可能已被改动。确认没有其他电脑正在补入后，先另存一份余额种子文件（如有）并在「设置 → 余额管理」核对该银行的余额记录，'
+          + '确认无误后再删除这个标记，然后重试'
+      );
     }
     if (markerText === COMPLETED_NEW_BALANCE_SEED_FILE_MARKER) {
       throw unsafeBalanceSeedFileError(
@@ -757,9 +770,15 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
         removeBackup();
         throw error;
       }
+      // 写入与写回都失败时，路径上可能已被同步程序等换成了另一份完整文件：确认仍是本次改写的文件才提示用备份覆盖
+      //   （release/v3.2.24 Codex 审查第 5 轮 P2）
+      const stillSameFile = isSameFile(fd, filePath);
       throw new FileValidationError(
         'BALANCE_SEED_WRITE_INTERRUPTED',
-        '余额写入中断，余额种子文件可能不完整；补入前的余额已保存在备份文件中，请用备份覆盖余额种子文件后重试',
+        stillSameFile
+          ? '余额写入中断，余额种子文件可能不完整；补入前的余额已保存在备份文件中，请用备份覆盖余额种子文件后重试'
+          : '余额写入中断，且无法确认路径上的余额种子文件是不是本次改写的文件（可能已被其他程序替换）。补入前的余额已保存在备份文件中，'
+            + '请先另存当前的余额种子文件，与备份对比核对后再决定是否用备份覆盖，然后重试',
         {
           context: { balanceSeedFilePath: filePath, balanceSeedBackupPath: backupPath },
           detailLines: [`余额种子文件：${filePath}`, `补入前的备份：${backupPath}`]
@@ -781,22 +800,33 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
 }
 
 // 批量补入（v3.2.24 余额校验）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
-//   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing, backupLeftPath }：
-//   written 为实际追加的记录；existing 为 [{ incoming, record, recordCount }]——写入时文件里已有同键记录（读取比对之后被
+//   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing, spellingConflicts, backupLeftPath }：
+//   written 为实际追加的记录；existing 为 [{ incoming, record, recordCount, records }]——写入时文件里已有同键记录（读取比对之后被
 //   别处写入，或本批内重复）的不覆盖，交回调用方按已有记录处理；recordCount 为文件里该键的记录条数（大于 1 时 record
-//   只是其中一条，调用方按重复记录处理）。没有可追加的记录时不写文件。
+//   只是其中一条，调用方按重复记录处理），records 为这些记录。没有可追加的记录时不写文件。
+//   币种写法按本次重读到的文件确定（release/v3.2.24 Codex 审查第 5 轮 P2 ⚠️ 资金口径）：该账号（同一账号、大写后相同的币种）
+//   已有记录只有一种写法时沿用它（制作网银账单按币种原文分账户），没有已有记录时用传入的写法；有多种写法时不写，放进
+//   spellingConflicts（[{ incoming, spellings }]）交回调用方。
 //   落盘见 commitBalanceSeedRecords：写入中途失败时原有余额仍可恢复；落盘前文件被改动时不写；backupLeftPath 为
 //   已写完但没能删除的备份（没有时为 ''）。
 function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod } = {}) {
   const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
   // 币种按大写比较，与余额校验的比对同一口径（已有 usd 记录时不再补 USD，release/v3.2.24 Codex 审查第 2 轮 P1）；写入的记录保留原写法
   const keyOf = (record) => JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
-  const byKey = new Map(records.map((record) => [keyOf(record), record]));
-  const countByKey = new Map();
-  records.forEach((record) => countByKey.set(keyOf(record), (countByKey.get(keyOf(record)) || 0) + 1));
+  const recordsByKey = new Map();
+  const accountKeyOf = (record) => JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase()]);
+  const spellingsByAccount = new Map();
+  const noteRecord = (record) => {
+    if (!recordsByKey.has(keyOf(record))) recordsByKey.set(keyOf(record), []);
+    recordsByKey.get(keyOf(record)).push(record);
+    if (!spellingsByAccount.has(accountKeyOf(record))) spellingsByAccount.set(accountKeyOf(record), new Set());
+    spellingsByAccount.get(accountKeyOf(record)).add(String(record.currency ?? ''));
+  };
+  records.forEach(noteRecord);
   const updatedAt = new Date().toISOString();
   const written = [];
   const existing = [];
+  const spellingConflicts = [];
 
   (Array.isArray(incomingRecords) ? incomingRecords : []).forEach((incoming) => {
     const normalizedRecord = {
@@ -812,20 +842,27 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
       throw new TypeError('补入的余额记录缺账户号、日期，或余额不是有限数值');
     }
     const key = keyOf(normalizedRecord);
-    if (byKey.has(key)) {
-      existing.push({ incoming, record: byKey.get(key), recordCount: countByKey.get(key) || 1 });
+    if (recordsByKey.has(key)) {
+      const sameKey = recordsByKey.get(key);
+      existing.push({ incoming, record: sameKey[sameKey.length - 1], recordCount: sameKey.length, records: sameKey.slice() });
       return;
     }
-    byKey.set(key, normalizedRecord);
+    const spellings = spellingsByAccount.get(accountKeyOf(normalizedRecord));
+    if (spellings && spellings.size > 1) {
+      spellingConflicts.push({ incoming, spellings: [...spellings] });
+      return;
+    }
+    if (spellings && spellings.size === 1) normalizedRecord.currency = [...spellings][0];
+    noteRecord(normalizedRecord);
     records.push(normalizedRecord);
     written.push({ incoming, record: normalizedRecord });
   });
 
   if (!written.length) {
-    return { filePath: getBalanceSeedFilePath(storageRoot, bankName), written, existing, backupLeftPath: '' };
+    return { filePath: getBalanceSeedFilePath(storageRoot, bankName), written, existing, spellingConflicts, backupLeftPath: '' };
   }
   const { filePath, backupLeftPath } = commitBalanceSeedRecords(storageRoot, bankName, records, { expectedContent: content });
-  return { filePath, written, existing, backupLeftPath };
+  return { filePath, written, existing, spellingConflicts, backupLeftPath };
 }
 
 module.exports = {
