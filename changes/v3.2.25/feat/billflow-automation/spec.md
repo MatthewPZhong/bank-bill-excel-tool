@@ -494,6 +494,8 @@ A33 实现后（最终内容，同一基线）：第 10 次单测 `toolbox-row-s
 
 验证：`statement-pipeline-run.test.js`（新增 7 条）、`job-runner.test.js`（新增 4 条）、`exchange-io.test.js`、`index.test.js`、`balance-seed-management.test.js` 各补 1 条。14（超大单日结果）改动只有一行，没有单独的用例。
 
+完整门禁（`npm run release-check`，第 12 次，基线 `feat/balance-check` `f1b9d000`，内容为上述 15 个修复之后的最终内容）：**通过**。单测 10014/10018（失败 0，其余为跳过），集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37、`renderer-lifecycle` 568/568，测试清单未改写，运行中空闲内存最低约 466 MiB（运行前临时腾出了空闲内存）。
+
 ## 10. 余额管理【导入余额】（2026-11-29 追加）
 
 ### 10.1 需求
