@@ -84,13 +84,31 @@ function isValidEffectiveDate(value) {
 // keepSourceValues（【余额附加值】页面的读取与保存）：附加值原文不能被数值精确保存时（100.004999999999999999 读成 100.005）
 //   返回原文（文本原样，JSON 数字取文件里的写法），其余照常返回数值。保存时其他渠道的这类附加值原样写回（release/v3.2.24 Codex
 //   审查第 1 轮 P1）；页面显示原文，用户改正前保存会被拒绝，不会把舍入后的值写回（第 2 轮 P1）
+// Windows 上路径中某一级是普通文件时，读取报 ENOENT 而不是 ENOTDIR：向上找到第一个存在的上级，它不是文件夹时返回 true
+function pathBlockedByFile(filePath) {
+  let dir = path.dirname(filePath);
+  for (;;) {
+    try {
+      return !fs.statSync(dir).isDirectory();
+    } catch (error) {
+      const parent = path.dirname(dir);
+      if (!error || error.code !== 'ENOENT' || parent === dir) return false;
+      dir = parent;
+    }
+  }
+}
+
 function readBalanceAdjustmentsStrict(storageRoot, bankName, { valueChecks = true, keepSourceValues = false } = {}) {
   const filePath = getBalanceAdjustmentFilePath(storageRoot, bankName);
   let content;
   try {
     content = fs.readFileSync(filePath);
-  } catch (error) {
-    if (error && error.code === 'ENOENT') return [];
+  } catch (readError) {
+    let error = readError;
+    if (error && error.code === 'ENOENT') {
+      if (!pathBlockedByFile(filePath)) return [];
+      error = { code: 'ENOTDIR' };
+    }
     throw new FileValidationError(
       'BALANCE_ADJUSTMENT_FILE_UNSAFE',
       '本地余额附加值文件无法读取，无法确定应扣回的附加值；请检查文件和所在文件夹是否可以访问后重试',

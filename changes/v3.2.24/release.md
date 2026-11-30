@@ -78,7 +78,7 @@
   - 第二次合入 billflow 后（`6389a190`）`npm run release-check` 通过：lint、架构检查 682/682、smoke 通过；单测 10062（失败 0、跳过 4）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568；集成清单未回写。
   - 最终候选 `eff237f2`（升版与发布文档提交后）`npm run release-check` 通过：lint、架构检查 682/682、smoke 通过；单测 10062（失败 0、跳过 4）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568；集成清单未回写。
 - **本机 Windows 打包**（`64dab890`，版本号尚为 3.2.23）：`npm run dist:win` 产出安装版与免安装版，`check-dist-size` 通过（asar 68.42MB，上限 70MB）；未在 Windows 上安装验证。
-- **远端 CI**：见「合并、标签与发布」。
+- **远端 CI**：PR #263 在 `e6bc9830` 上的首次运行，Windows 单测第 2 片失败 3 个用例，另两片汇总检查随之失败：① 附加值文件所在文件夹的位置是普通文件时，Windows 读取报 `ENOENT`（不是 `ENOTDIR`），被当成没有附加值——代码改为向上核对，第一个存在的上级不是文件夹时按 `ENOTDIR` 报错，并补模拟 Windows 报错方式的用例；② 两个在补入改写期间用 `rename` 替换余额文件的用例：Windows 不允许替换已打开的文件（`EPERM`），别的程序也做不到，改为只在 POSIX 上运行。修复后的本地门禁与 CI 结果见「合并、标签与发布」。
 
 ## 合并、标签与发布（清单 E–F）
 

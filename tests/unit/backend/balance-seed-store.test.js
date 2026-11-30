@@ -563,7 +563,8 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.equal(fs.existsSync(getBalanceSeedBackupPath(filePath)), false);
   });
 
-  test('改写期间余额文件被整个替换：按被改动报错，路径上保留对方的文件，不留备份', (t) => {
+  // Windows 不允许在文件打开期间用 rename 替换它（EPERM），别的程序也做不到这种替换，只在 POSIX 上模拟
+  test('改写期间余额文件被整个替换：按被改动报错，路径上保留对方的文件，不留备份', { skip: process.platform === 'win32' }, (t) => {
     upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
     const replacement = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
@@ -827,7 +828,8 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
   });
 
   // release/v3.2.24（Codex 审查第 5 轮 P2）：改写与写回都失败、路径又已被替换时，不提示直接用备份覆盖
-  test('改写与写回都失败且路径已被替换：保留备份，提示先另存核对再决定是否覆盖', (t) => {
+  //   同上，Windows 上无法在文件打开期间替换，只在 POSIX 上模拟
+  test('改写与写回都失败且路径已被替换：保留备份，提示先另存核对再决定是否覆盖', { skip: process.platform === 'win32' }, (t) => {
     upsertBalanceSeedRecord(tmpRoot, { ...incoming('6222', '2026-11-26', 100), generationMethod: '人工录入', overwrite: true });
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
     const replacement = '[{"merchantId":"6229","currency":"USD","billDate":"2026-11-20","endBalance":9}]\n';
@@ -1091,6 +1093,24 @@ test.describe('readBalanceAdjustmentsStrict（v3.2.24）', () => {
     const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
     fs.mkdirSync(path.dirname(path.dirname(filePath)), { recursive: true });
     fs.writeFileSync(path.dirname(filePath), 'not a directory', 'utf8');
+    assert.throws(
+      () => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('ENOTDIR'))
+    );
+    fs.rmSync(path.dirname(filePath));
+    assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '工商'), []);
+  });
+
+  // Windows 上路径中某一级是普通文件时读取报 ENOENT（不是 ENOTDIR）：向上核对，第一个存在的上级不是文件夹时同样报错
+  test('附加值文件读取报「不存在」、所在文件夹的位置却是普通文件（Windows 的报错方式）：报错，真的不存在时仍按没有附加值', (t) => {
+    const filePath = getBalanceAdjustmentFilePath(tmpRoot, '工商');
+    fs.mkdirSync(path.dirname(path.dirname(filePath)), { recursive: true });
+    fs.writeFileSync(path.dirname(filePath), 'not a directory', 'utf8');
+    const originalRead = fs.readFileSync;
+    t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+      if (target === filePath) throw Object.assign(new Error('模拟 Windows 的报错'), { code: 'ENOENT' });
+      return originalRead(target, ...rest);
+    });
     assert.throws(
       () => readBalanceAdjustmentsStrict(tmpRoot, '工商'),
       (error) => error.code === 'BALANCE_ADJUSTMENT_FILE_UNSAFE' && error.detailLines.some((line) => line.includes('ENOTDIR'))
