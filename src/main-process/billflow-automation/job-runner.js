@@ -168,10 +168,9 @@ function createJobRunner({
       reissued = false;
     }
     try {
-      // 写成了：记下这次投递已有结论；没写成：readyMtimeMs 不动、resultPending 置位，下一轮还会进到这里
-      ledger.set(key, reissued
-        ? { ...entry, readyMtimeMs, resultPending: false }
-        : { ...entry, resultPending: true });
+      // 写成了：记下这次投递已有结论。没写成：同样记下这次投递（内容与产物都已核对过，可以复用）并置 resultPending，
+      //   下一轮直接按账本补写，不再重新读取输入——否则那一轮输入恰好读不到，会把已经成功的任务清掉、改记成失败
+      ledger.set(key, { ...entry, readyMtimeMs, resultPending: !reissued });
     } catch (_error) {
       // 账本没记上：下一轮按原账本再补写一次回执，结果相同
     }
@@ -204,8 +203,9 @@ function createJobRunner({
     return { status: 'error' };
   }
 
-  // 上一次的回执暂时删不掉的投递（同一次投递只记一次日志）。
+  // 上一次的回执暂时删不掉、request.json 暂时读不出来的投递（同一次投递只记一次日志）。
   const invalidateWaiting = new Set();
+  const requestWaiting = new Set();
 
   // 处理一个任务文件夹；返回 { status: 'skipped' | 'ok' | 'reissued' | 'pending' | 'error', fatal? }。
   async function processFolder(folderName, root) {
@@ -215,23 +215,34 @@ function createJobRunner({
     let requestText = '';
     let request = null;
     let requestError = null;
+    // request.json 在却读不出来（被占用、暂时没有权限等系统错误），区别于内容无效：前者等下一轮，后者才是任务失败
+    let requestUnreadable = false;
     try {
       requestText = exchangeIo.readRequestText(root, folderName);
-      request = parseRequest(requestText, { folderName });
     } catch (error) {
       requestError = error;
+      requestUnreadable = !(error instanceof AutomationTaskError);
+    }
+    if (!requestError) {
+      try {
+        request = parseRequest(requestText, { folderName });
+      } catch (error) {
+        requestError = error;
+      }
     }
     let key = buildTaskKey(request ? request.taskId : '', folderName);
     let entry;
     try {
-      entry = ledger.get(key);
-      if (!request && !entry) {
-        // request.json 这一轮读不出来（被占用等）、取不到任务标识：按文件夹名找这次投递已有的账本条目，
-        //   不把已经有结论的投递当成新任务（否则会删掉它的回执、改记成失败）
+      if (request) {
+        entry = ledger.get(key);
+      } else {
+        // 取不到任务标识：先按「文件夹名 + 这次的 READY」找这次投递已有的账本条目（可能记在带任务标识的键下），
+        //   找不到才用只有文件夹名的键——那个键下可能还留着更早一次无效投递的条目，不能让它遮住这次已有的结论
         const known = ledger.entries().find(([name, item]) => (
           name.endsWith(`|${folderName}`) && Number(item.readyMtimeMs) === Number(readyMtimeMs)
         ));
         if (known) [key, entry] = known;
+        else entry = ledger.get(key);
       }
     } catch (error) {
       if (error && error.code === LEDGER_UNREADABLE_CODE) return ledgerUnreadable(folderName, error);
@@ -249,6 +260,20 @@ function createJobRunner({
       // 产物不在了：要重新处理；request.json 读不出来时等下一轮
       if (requestError) return { status: 'pending' };
     }
+    if (requestUnreadable) {
+      // 这次投递还没有结论而 request.json 暂时读不出来：不处理、不记结论、不动 outbox，下一轮再读（同一次投递只记一次日志）
+      const waitingKey = `${folderName}|${readyMtimeMs}`;
+      if (!requestWaiting.has(waitingKey)) {
+        requestWaiting.add(waitingKey);
+        log.append({
+          folder: folderName,
+          level: 'warning',
+          event: 'request.json 暂时读不出来',
+          details: ['文件可能被占用，本次投递暂不处理，之后每一轮重试']
+        });
+      }
+      return { status: 'pending' };
+    }
     // 新的投递（READY 变了）：先让上一次的回执失效，再做耗时的复制与核对。删不掉（对方正在读、文件被占用）时这一轮
     //   不处理也不记结论，下一轮重试——记成已结束的话，旧的 DONE 与成功回执会一直留在 outbox 里被当成这次的结果
     if (!sameDelivery) {
@@ -256,7 +281,11 @@ function createJobRunner({
       try {
         exchangeIo.invalidateResult(root, folderName);
         invalidateWaiting.delete(waitingKey);
-      } catch (_error) {
+      } catch (error) {
+        // 路径本身不对（outbox 里与任务同名的不是文件夹、里面有文件夹等）不是等一等就能好的：按任务失败记下并写明原因
+        if (error instanceof AutomationTaskError) {
+          return recordFailure({ root, folderName, key, readyMtimeMs, fingerprint: '', request, error, entry });
+        }
         if (!invalidateWaiting.has(waitingKey)) {
           invalidateWaiting.add(waitingKey);
           log.append({

@@ -102,7 +102,13 @@ function createExchangeIo({ fsImpl = fs } = {}) {
     if (stat.size > REQUEST_MAX_BYTES) {
       throw new AutomationTaskError('AUTOMATION_REQUEST_INVALID', 'request.json 无效：文件过大');
     }
-    return fsImpl.readFileSync(filePath, 'utf8');
+    // 严格按 UTF-8 解码（开头的 BOM 去掉）：不合法的字节不替换成占位符后继续——那样内容不同的两份请求会被读成同一份
+    const buffer = fsImpl.readFileSync(filePath);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch (_error) {
+      throw new AutomationTaskError('AUTOMATION_REQUEST_INVALID', 'request.json 无效：不是 UTF-8 编码的文本');
+    }
   }
 
   // 把 inbox 的账单文件复制到任务暂存目录，并按暂存副本核对 bytes 与 sha256（之后只读暂存副本，

@@ -72,3 +72,11 @@ test('取消「启用」保存不了（磁盘满、数据库暂时写不进）�
   assert.equal(context.settings.get('automation_enabled'), 'true');
   assert.match(context.logText(), /「启用」的取消未能保存：本次运行内已停止监听，重启应用后会再次开始/);
 });
+
+test('手动取消「启用」时设置保存不了：监听照样停下（报错交给界面），不会接着处理任务', async (t) => {
+  const context = setup(t, { failDisable: true });
+  await context.automation.setEnabled(true);
+  assert.equal(context.automation.isWatching(), true);
+  await assert.rejects(context.automation.setEnabled(false), /SQLITE_FULL/);
+  assert.equal(context.automation.isWatching(), false);
+});

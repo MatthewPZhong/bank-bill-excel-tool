@@ -671,3 +671,103 @@ test('覆盖过原记录的标记记进账本并在重新投递时交给管线�
   const failed = context.ledger.get(key);
   assert.deepEqual([failed.status, failed.seedMarks, failed.seedRestoreMarks], ['error', ['mark-1'], ['mark-1']]);
 });
+
+// ===== Codex 审查第 3 轮 =====
+
+test('同一文件夹留着更早一次无效投递的条目：之后成功的投递在 request.json 一时读不出来时仍被认出，不删回执、不改记成失败', async (t) => {
+  const context = setup(t);
+  // 第一次投递：request.json 无效，记在只有文件夹名的键下
+  deliver(context.root, { requestText: '{bad' });
+  let unreadable = false;
+  const io = { ...context.exchangeIo, readRequestText: (...args) => {
+    if (unreadable) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return context.exchangeIo.readRequestText(...args);
+  } };
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: balanceOnlyTask() });
+  assert.equal((await runner.processFolder(FOLDER, context.root)).status, 'error');
+  assert.equal(context.ledger.get(`|${FOLDER}`).status, 'error');
+  // 第二次投递：合法且成功
+  deliver(context.root);
+  redeliver(context.root);
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  // 同一个 READY 下 request.json 暂时被占用
+  unreadable = true;
+  const logCount = logs.length;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'skipped' });
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(readResult(context.root).status, 'ok');
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'ok');
+  assert.equal(logs.length, logCount);
+});
+
+test('新投递的 request.json 暂时读不出来（系统错误）：不记失败、不动 outbox，读得出之后照常处理；内容无效才是任务失败', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let unreadable = true;
+  const io = { ...context.exchangeIo, readRequestText: (...args) => {
+    if (unreadable) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return context.exchangeIo.readRequestText(...args);
+  } };
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: balanceOnlyTask() });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(outbox(context.root), []);
+  assert.deepEqual(context.ledger.entries(), []);
+  assert.equal(logs.filter((entry) => entry.event === 'request.json 暂时读不出来').length, 1);
+  unreadable = false;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.equal(readResult(context.root).status, 'ok');
+});
+
+test('内容相同的重新投递、补写回执失败：记下这次投递，下一轮直接按账本补写，不再读取输入', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let failResult = false;
+  let failStaging = false;
+  let staged = 0;
+  const io = {
+    ...context.exchangeIo,
+    writeResult: (...args) => {
+      if (failResult) { failResult = false; throw new Error('EBUSY'); }
+      return context.exchangeIo.writeResult(...args);
+    },
+    stageInputFiles: async (...args) => {
+      staged += 1;
+      if (failStaging) throw new AutomationTaskError('AUTOMATION_INPUT_MISSING', '输入文件读不到');
+      return context.exchangeIo.stageInputFiles(...args);
+    }
+  };
+  let generated = 0;
+  const { runner } = customRunner(context, { exchangeIo: io, runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); } });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  const firstReady = context.ledger.get(`${TASK_ID}|${FOLDER}`).readyMtimeMs;
+  redeliver(context.root);
+  failResult = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  const pending = context.ledger.get(`${TASK_ID}|${FOLDER}`);
+  assert.deepEqual([pending.status, pending.resultPending, pending.readyMtimeMs !== firstReady], ['ok', true, true]);
+  assert.deepEqual(outbox(context.root), ['b.xlsx']);
+  // 下一轮输入读不到：不受影响
+  failStaging = true;
+  const stagedBefore = staged;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.equal(staged, stagedBefore);
+  assert.deepEqual(outbox(context.root), ['DONE', 'b.xlsx', 'result.json']);
+  assert.equal(generated, 1);
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'ok');
+});
+
+test('outbox 里与任务同名的路径不是文件夹：不是等一等就能好的，按任务失败记下并写明原因，不一直静默等待', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  fs.mkdirSync(path.join(context.root, 'outbox'), { recursive: true });
+  fs.writeFileSync(path.join(context.root, 'outbox', FOLDER), 'not a folder');
+  let generated = 0;
+  const { runner, logs } = customRunner(context, { runTask: async (payload) => { generated += 1; return balanceOnlyTask()(payload); } });
+  const outcome = await runner.processFolder(FOLDER, context.root);
+  assert.equal(outcome.status, 'error');
+  assert.equal(generated, 0);
+  const failure = logs.find((entry) => entry.event === '任务失败');
+  assert.match(failure.details[0], /outbox 中与任务同名的路径不是文件夹，无法写入结果/);
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'error');
+});

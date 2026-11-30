@@ -390,6 +390,7 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
   const blocked = [];
   let foreignRowCount = 0;
   const candidates = new Map();
+  const unreadableBalanceRowsByKey = new Map();
   (Array.isArray(records) ? records : []).forEach((record) => {
     if (!record) return;
     const unreadable = { ...(record.unreadableFields || {}) };
@@ -411,6 +412,13 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
     };
     const unreadableKeys = Object.keys(unreadable);
     if (unreadableKeys.length) {
+      // 只有余额读不出、账号 + 币种 + 账期都读得出的行：记下它的键。同一键的其他行也不能导入——这一行的余额没读出来，
+      //   不知道与它们是否相同（口径同余额校验 consolidateBalanceStatementRows）
+      if (unreadableKeys.every((name) => name === 'endBalance') && record.merchantId && record.currency && record.billDate) {
+        const key = seedKeyOf(record);
+        if (!unreadableBalanceRowsByKey.has(key)) unreadableBalanceRowsByKey.set(key, []);
+        unreadableBalanceRowsByKey.get(key).push(record.rowNumber);
+      }
       blocked.push({
         ...base,
         reason: unreadableKeys.map((key) => `${BALANCE_IMPORT_COLUMNS[key] || key}读不出（${unreadable[key]}）`).join('、')
@@ -439,6 +447,14 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       merchantId: first.merchantId,
       currency: first.currency
     };
+    const unreadableRows = unreadableBalanceRowsByKey.get(key);
+    if (unreadableRows) {
+      blocked.push({
+        ...base,
+        reason: `文件里这一天另有余额读不出的行（第 ${unreadableRows.join('、')} 行），无法确认与本行是否一致，请修正文件后重新导入`
+      });
+      return;
+    }
     // 同一键的多行按文件里的原值比较（不先取整）：差一点也算不同余额，不替用户选，也不让结果取决于行的先后
     const amounts = new Set(sameKey.map((record) => record.endBalance));
     if (amounts.size > 1) {

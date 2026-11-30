@@ -134,13 +134,16 @@ function createBillflowAutomation({
   // 勾选即开始、取消即停止；取消时正在处理的任务跑完（或回滚）后才返回。
   async function setEnabled(enabled) {
     const next = enabled === true;
-    database.setSetting(AUTOMATION_ENABLED_SETTING, next ? 'true' : 'false');
     if (next) {
+      // 启用：先保存再开始（保存不了就不开始）
+      database.setSetting(AUTOMATION_ENABLED_SETTING, 'true');
       if (startWatching()) log.append({ level: 'info', event: '启用自动化' });
     } else {
+      // 停用：先停监听再保存——设置保存不了（磁盘满、数据库暂时写不进）时监听也已经停下，不会接着处理任务
       const wasRunning = watcher.isRunning();
       await watcher.stop();
       if (wasRunning) log.append({ level: 'info', event: '停用自动化' });
+      database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
     }
     return { status: 'success', enabled: isEnabled() };
   }

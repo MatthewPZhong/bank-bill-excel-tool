@@ -582,6 +582,25 @@ test.describe('导入余额（v3.2.25）', () => {
     assert.deepEqual(checked, ['不一致', '一致']);
   });
 
+  test('同一天另有余额读不出的行：这一天能读出的行也不导入（不知道两行是否一致）；账号或账期读不出的行不挡别的行', (t) => {
+    const storageRoot = setupStorage(t, { 招商银行: [] });
+    const { preview: result, plan } = preview(storageRoot, [
+      fileRow(2, '1001', 'CNY', '2026-10-03', 100),
+      fileRow(3, '1001', 'CNY', '2026-10-03', null, { unreadableFields: { endBalance: '12,34' } }),
+      // 另一天不受影响
+      fileRow(4, '1001', 'CNY', '2026-10-04', 100),
+      // 这一行连账期也读不出：不知道属于哪一天，不挡 10-05 的行
+      fileRow(5, '1002', 'CNY', '', null, { unreadableFields: { endBalance: '为空', billDate: '为空' } }),
+      fileRow(6, '1002', 'CNY', '2026-10-05', 9)
+    ]);
+    assert.deepEqual(result.rows.map((row) => [row.merchantId, row.billDate, row.status]), [
+      ['1002', '2026-10-05', 'add'], ['1001', '2026-10-04', 'add']
+    ]);
+    assert.deepEqual(result.blocked.map((item) => [item.rowNumbers, item.merchantId]), [[[2], '1001'], [[3], '1001'], [[5], '1002']]);
+    assert.match(result.blocked[0].reason, /这一天另有余额读不出的行（第 3 行），无法确认与本行是否一致/);
+    assert.equal(plan.rows.size, 2);
+  });
+
   test('确认后只写勾选的行：新增与替换都记为人工录入、写入者为渠道名，其他记录不变；再次预检全部相同', (t) => {
     const carried = { ...seed('1001', 'CNY', '2026-10-05', 150, '招商银行-上海'), carryForward: true };
     const storageRoot = setupStorage(t, { 招商银行: [...CMB_SEEDS, carried] });
