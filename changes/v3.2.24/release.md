@@ -74,7 +74,7 @@
 
 - **本地门禁**：
   - 第二次合入 billflow 后（`6389a190`）`npm run release-check` 通过：lint、架构检查 682/682、smoke 通过；单测 10062（失败 0、跳过 4）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568；集成清单未回写。
-  - 最终候选（升版与发布文档提交后）：运行后补记。
+  - 最终候选 `eff237f2`（升版与发布文档提交后）`npm run release-check` 通过：lint、架构检查 682/682、smoke 通过；单测 10062（失败 0、跳过 4）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568；集成清单未回写。
 - **本机 Windows 打包**（`64dab890`，版本号尚为 3.2.23）：`npm run dist:win` 产出安装版与免安装版，`check-dist-size` 通过（asar 68.42MB，上限 70MB）；未在 Windows 上安装验证。
 - **远端 CI**：见「合并、标签与发布」。
 
