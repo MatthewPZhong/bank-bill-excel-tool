@@ -39,6 +39,13 @@ function outputBalanceOf(record, adjustments) {
   return adjustment ? sumAmounts([record.endBalance, adjustment]) : record.endBalance;
 }
 
+// 由上一日记录结转到 dateLabel 的余额（输出值）：上一日银行原值 + 截至 dateLabel 的余额附加值。
+function carriedBalanceFrom(previous, adjustments, dateLabel) {
+  const adjustment = adjustmentAt(adjustments, previous.merchantId, previous.currency, dateLabel);
+  const original = originalBalanceOf(previous, adjustments);
+  return adjustment ? sumAmounts([original, adjustment]) : original;
+}
+
 // records：该渠道 / 模板在余额管理里可见的全部记录（不限日期），决定要结转哪些账号。
 // chainRecords：同一份余额文件里的全部记录（缺省同 records）。余额文件按 账号 + 币种 + 日期 唯一，一个账号在一份文件里
 //   只有一条余额链；多个渠道共用一份文件时，“当天有没有记录”“上一日余额是哪条”按整份文件判断，不按某个渠道能看到的
@@ -142,13 +149,11 @@ function planCarryForward({
         };
         break;
       }
-      const adjustment = adjustmentAt(adjustments, account.merchantId, account.currency, dateLabel);
-      const original = originalBalanceOf(previous, adjustments);
       const record = {
         merchantId: account.merchantId,
         currency: account.currency,
         billDate: dateLabel,
-        endBalance: adjustment ? sumAmounts([original, adjustment]) : original,
+        endBalance: carriedBalanceFrom(previous, adjustments, dateLabel),
         generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated,
         carryForward: true,
         templateName
@@ -176,4 +181,4 @@ function planCarryForward({
   return { additions, gaps, unanchored, foreign };
 }
 
-module.exports = { originalBalanceOf, outputBalanceOf, planCarryForward };
+module.exports = { carriedBalanceFrom, originalBalanceOf, outputBalanceOf, planCarryForward };

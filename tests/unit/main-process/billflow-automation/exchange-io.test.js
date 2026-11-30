@@ -204,3 +204,17 @@ test('清理 outbox：删掉旧的回执与产物；文件夹不存在时无事�
   fs.mkdirSync(path.join(directory, 'nested'));
   assert.throws(() => io.clearOutbox(root, FOLDER), (error) => error.code === 'AUTOMATION_OUTBOX_UNSAFE');
 });
+
+test('request.json 严格按 UTF-8 读取：不合法的字节报错（不替换成占位符后继续），开头的 BOM 去掉', (t) => {
+  const { root, io } = setup(t);
+  const directory = deliver(root, FOLDER, {});
+  const requestPath = path.join(directory, 'request.json');
+  for (const badByte of [0xff, 0xc3]) {
+    fs.writeFileSync(requestPath, Buffer.concat([Buffer.from('{"taskId":"a'), Buffer.from([badByte]), Buffer.from('"}')]));
+    assert.throws(() => io.readRequestText(root, FOLDER), (error) => (
+      error instanceof AutomationTaskError && /不是 UTF-8 编码的文本/.test(error.message)
+    ));
+  }
+  fs.writeFileSync(requestPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"taskId":"中文"}')]));
+  assert.equal(io.readRequestText(root, FOLDER), '{"taskId":"中文"}');
+});

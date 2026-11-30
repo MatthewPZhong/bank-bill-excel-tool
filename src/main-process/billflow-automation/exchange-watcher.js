@@ -44,7 +44,8 @@ function createExchangeWatcher({
   }
 
   function schedule() {
-    if (!running) return;
+    // 已有等待中的定时器时不再排一个（停用后马上又启用，上一轮结束时会再走到这里）
+    if (!running || timer !== null) return;
     timer = setTimer(() => {
       timer = null;
       activeRound = runRound()

@@ -34,9 +34,9 @@ const {
   readRows,
   writeBalanceWorkbook
 } = require('../../backend/file-service');
-const { outputBalanceOf, planCarryForward } = require('./balance-carry-forward');
+const { carriedBalanceFrom, outputBalanceOf, planCarryForward } = require('./balance-carry-forward');
 const { describeAccount, maskSensitiveText } = require('./automation-log');
-const { AutomationTaskError, BILL_TYPES, OUTPUT_BILL_TYPES } = require('./exchange-protocol');
+const { AutomationTaskError, BILL_TYPES, OUTPUT_BILL_TYPES, shiftDateLabel } = require('./exchange-protocol');
 
 const TEMPLATE_TYPE_BALANCE = 'balance';
 // result.message 里最多点名的账号数；其余只写总数，完整清单在自动化日志与报错文件。
@@ -400,7 +400,12 @@ function assertDetailTransactions(transactions, { request, currencyCodes }) {
   }
 }
 
-function createStatementPipeline({ runtime, createJournal = createStatementOutputJournal, fsImpl = fs }) {
+// Excel 单表最多 1048576 行，去掉表头。
+const EXCEL_MAX_DATA_ROWS = 1048575;
+
+function createStatementPipeline({
+  runtime, createJournal = createStatementOutputJournal, fsImpl = fs, maxBalanceRows = EXCEL_MAX_DATA_ROWS
+}) {
   const storageRoot = () => runtime.getStorageRoot();
 
   function ownerSeeds(owner) {
@@ -465,11 +470,20 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
         }
         changed = true;
         revoked += 1;
-        const original = restores.get(`${file.fileIdentity}|${mark}`);
+        // 备份里的原记录要与被撤回的记录是同一个 账号 + 币种 + 日期、余额是有限数值才放回：读得出 JSON 不代表内容可用，
+        //   放回一条残缺或属于别的账号的记录比不放更糟。备份在而不可用，与备份缺失同样处理
+        const candidate = restores.get(`${file.fileIdentity}|${mark}`);
+        const original = candidate
+          && String(candidate.merchantId) === String(record.merchantId)
+          && String(candidate.currency == null ? '' : candidate.currency) === String(record.currency)
+          && String(candidate.billDate) === String(record.billDate)
+          && typeof candidate.endBalance === 'number' && Number.isFinite(candidate.endBalance)
+          ? candidate
+          : null;
         if (original) {
           restored += 1;
           next.push(original);
-        } else if (needRestore.has(mark)) {
+        } else if (candidate || needRestore.has(mark)) {
           missing.push(record);
         }
       });
@@ -479,7 +493,9 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       throw new AutomationTaskError(
         'AUTOMATION_RESTORE_MISSING',
         `上一次投递覆盖过 ${missing.length} 条原有的余额记录（${summarizeAccounts(missing)}），它们的备份读不出来，无法撤回上一次的余额：`
-          + '请在「设置 → 余额管理」核对这些账号在任务日期的余额并保存后，再重新投递',
+          + '请在「设置 → 余额管理」把这些账号在任务日期的余额改成核对过的银行原值并保存，再重新投递。'
+          + '在余额管理里保存的余额按银行原值使用，账号配置了余额附加值的请填不含附加值的金额（照着当前显示的数填会把附加值再加一遍）；'
+          + '要填的数与当前显示的相同时也要改动一次（先改成别的值保存，再改回来保存），否则仍会被当作上一次投递写入的余额',
         {
           detailLines: missing.map((record) => (
             `原记录的备份缺失：账号 ${record.merchantId}${record.currency ? `（${record.currency}）` : ''}，${record.billDate}`
@@ -518,19 +534,71 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       const first = firstTransactionDate.get(JSON.stringify([record.merchantId, record.currency]));
       return Boolean(first) && record.billDate > first && visible.has(seedKeyOf(file.fileIdentity, record));
     };
+    // 删掉的、任务开始前就有的结转记录：重新结转没有把它补回来时要放回去（见 restoreUnreplacedCarryForwards）
+    const removedExisting = [];
     scopeSeedFiles(scope).forEach((file) => {
       const records = readBalanceSeedRecordsStrict(storageRoot(), file.bankName);
-      const kept = records.filter((record) => !(
-        record.carryForward === true
-        && record.billDate >= request.startDate && record.billDate <= request.endDate
-        && (!marksBefore.has(seedMarkOf(file.fileIdentity, record)) || staleAfterTransaction(file, record))
-      ));
+      const kept = records.filter((record) => {
+        if (record.carryForward !== true || record.billDate < request.startDate || record.billDate > request.endDate) return true;
+        const existedBefore = marksBefore.has(seedMarkOf(file.fileIdentity, record));
+        if (existedBefore && !staleAfterTransaction(file, record)) return true;
+        if (existedBefore) removedExisting.push({ file, record });
+        return false;
+      });
       if (kept.length === records.length) return;
       journal.write(
         getBalanceSeedFilePath(storageRoot(), file.bankName),
         () => writeBalanceSeedRecords(storageRoot(), file.bankName, kept)
       );
     });
+    return removedExisting;
+  }
+
+  // 重新结转之后：为重算而删掉的旧结转记录里，有的没有被新的结转接上（如该账号截至任务结束日最新的余额属于同一余额文件里
+  //   的另一个渠道，本渠道不再结转它，A17）。这些日期不能就此没有余额、也不能在重新投递时撤不回：把原记录原样放回去
+  //   （标记不变，不算本次写入）。放回的记录是按重算前的上一日余额结转出来的：与现在的上一日余额对不上（上一日余额这次
+  //   变了）时不能交付出去——任务失败，请人核对该账号的归属与余额；对得上的原样保留，返回条数供日志提示。
+  function restoreUnreplacedCarryForwards({ removedExisting, journal }) {
+    const byFile = new Map();
+    removedExisting.forEach(({ file, record }) => {
+      if (!byFile.has(file.fileIdentity)) byFile.set(file.fileIdentity, { file, records: [] });
+      byFile.get(file.fileIdentity).records.push(record);
+    });
+    let restored = 0;
+    const stale = [];
+    byFile.forEach(({ file, records: originals }) => {
+      const current = readBalanceSeedRecordsStrict(storageRoot(), file.bankName);
+      const present = new Set(current.map((record) => seedKeyOf(file.fileIdentity, record)));
+      const missing = originals.filter((record) => !present.has(seedKeyOf(file.fileIdentity, record)));
+      if (!missing.length) return;
+      restored += missing.length;
+      const next = [...current, ...missing];
+      const byKey = new Map(next.map((record) => [seedKeyOf(file.fileIdentity, record), record]));
+      const adjustments = readBalanceAdjustmentsStrict(storageRoot(), file.bankName);
+      missing.forEach((record) => {
+        const previous = byKey.get(seedKeyOf(file.fileIdentity, { ...record, billDate: shiftDateLabel(record.billDate, -1) }));
+        const expected = previous ? carriedBalanceFrom(previous, adjustments, record.billDate) : null;
+        if (expected === null || Math.abs(expected - record.endBalance) >= 0.005) stale.push(record);
+      });
+      journal.write(
+        getBalanceSeedFilePath(storageRoot(), file.bankName),
+        () => writeBalanceSeedRecords(storageRoot(), file.bankName, next)
+      );
+    });
+    if (stale.length) {
+      throw new AutomationTaskError(
+        'AUTOMATION_CARRY_FORWARD_STALE',
+        `有 ${stale.length} 条此前结转的余额与本次重算后的上一日余额对不上（${summarizeAccounts(stale)}），又无法按本次结果重新结转：`
+          + '该账号最新的余额属于同一余额文件里的其他渠道。本次未交付、余额管理已还原，请在「设置 → 余额管理」核对该账号的归属与余额后再投递',
+        {
+          detailLines: stale.map((record) => (
+            `结转余额与上一日对不上：账号 ${record.merchantId}${record.currency ? `（${record.currency}）` : ''}，${record.billDate}`
+          )),
+          logLines: stale.map((record) => `结转余额与上一日对不上：${describeAccount(record.merchantId, record.currency)}，${record.billDate}`)
+        }
+      );
+    }
+    return restored;
   }
 
   // 有交易的 账号 + 币种 + 日期 必须有按交易生成的余额（D5：有交易的由交易生成，没交易的才结转）。
@@ -586,9 +654,10 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
         templateName: resolved.outputName,
         checkStartDate
       });
-      gaps.push(...plan.gaps);
-      unanchored.push(...plan.unanchored);
-      foreign.push(...plan.foreign);
+      // 逐项追加（账号很多时展开成函数实参会超过引擎的上限）
+      plan.gaps.forEach((item) => gaps.push(item));
+      plan.unanchored.forEach((item) => unanchored.push(item));
+      plan.foreign.forEach((item) => foreign.push(item));
       if (plan.gaps.length || !plan.additions.length) return;
       const seedFilePath = getBalanceSeedFilePath(storageRoot(), resolved.bankName);
       // 结转按币种原文逐账户补缺日（usd 与 USD 是两个账户）：不用余额校验的大写查重与沿用写法（合入 release/v3.2.24 时加）
@@ -623,19 +692,21 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
   //   按日期从早到晚逐日核对：余额管理里没有记录的新账号只在它出现的第一天补入（建起点），补入后立即把区间内余下的
   //   日期结转上，之后各天按结转出的余额核对——新账号在任务区间内余额有变动而没有对应的交易时判不一致，与按天分别
   //   投递的结果相同（一次核对全部日期的话，每一天都会被当成首次补入）。
-  function checkAgainstBankBalance({ balanceFiles, scope, request, journal, mask }) {
+  function checkAgainstBankBalance({ balanceFiles, scope, request, journal, mask, addKnownAccounts }) {
     const built = runtime.readBalanceStatementFiles(balanceFiles.map((file) => file.filePath));
     if (built.error) {
-      // 报错里可能带文件名、账号：除余额管理里已有的账号外，再按这份文件里读到的账号（新账号还不在余额管理里）脱敏
-      const fileAccounts = (Array.isArray(built.error.accountValues) ? built.error.accountValues : [])
-        .map((value) => normalizeCell(value)).filter(Boolean);
+      // 报错里可能带文件名、账号：这份文件里读到的账号（新账号还不在余额管理里）并入已知账号，一次完成脱敏——
+      //   分两次的话，第一遍的连续数字规则会先把新账号改掉一部分，第二遍就认不出整个账号了
+      addKnownAccounts(built.error.accountValues);
       throw new AutomationTaskError(
         normalizeCell(built.error.errorCode) || 'AUTOMATION_BALANCE_FILE_INVALID',
-        `银行余额账单无法读取：${maskSensitiveText(mask(built.error.message), fileAccounts)}`,
+        `银行余额账单无法读取：${mask(built.error.message)}`,
         { detailLines: [String(built.error.message || ''), ...(Array.isArray(built.error.detailLines) ? built.error.detailLines : [])] }
       );
     }
     const allRows = built.session.rows;
+    // 文件里的账号并入已知账号：之后的日志、回执（含无法校验行的文件名与原因）都按它们脱敏
+    addKnownAccounts(allRows.map((row) => row.merchantId));
     // 只校验任务区间内的行；读得出日期但不在区间内的行不比对、不补入。
     const rows = allRows.filter((row) => (
       row.invalidReason || (row.billDate >= request.startDate && row.billDate <= request.endDate)
@@ -651,7 +722,8 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     const results = [];
     // 本次首次补入的新账号（账号 + 币种）
     const addedAccounts = new Set();
-    const accountKeyOf = (result) => JSON.stringify([result.merchantId, result.currency]);
+    // 按余额文件认账号（银行段写法不同的两个渠道可能是同一份余额文件）
+    const accountKeyOf = (result) => JSON.stringify([result.seedFileKey || result.bankName, result.merchantId, result.currency]);
     [...itemsByDate.keys()].sort().forEach((dateLabel) => {
       const { results: dayResults } = runBalanceCheck({
         items: itemsByDate.get(dateLabel),
@@ -661,9 +733,24 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           () => appendMissingBalanceSeedRecords(root, bankName, records, options)
         )
       });
-      results.push(...dayResults);
+      // 逐项追加（一天的条数可能很多，展开成函数实参会超过引擎的上限）
+      dayResults.forEach((result) => results.push(result));
       const dayAdded = dayResults.filter((result) => result.status === BALANCE_CHECK_STATUS.added);
       if (!dayAdded.length) return;
+      // 首日已补入的新账号，之后的日期又被当成“缺失”补入：说明补入后没有结转上（如该账号最新的余额属于同一余额文件里的
+      //   其他渠道，本渠道不结转它）。不能把后面每一天都当成首次补入交付出去
+      const notCarried = dayAdded.filter((result) => addedAccounts.has(accountKeyOf(result)));
+      if (notCarried.length) {
+        throw new AutomationTaskError(
+          'AUTOMATION_BALANCE_CHECK_NOT_CARRIED',
+          `银行余额账单里的新账号首日补入后没能结转到之后的日期（${summarizeAccounts(notCarried)}），无法核对它之后各天的余额：`
+            + '该账号在余额管理里最新的余额可能属于其他渠道，请人工核对后再投递',
+          {
+            detailLines: notCarried.map((result) => `首日补入后未能结转：${result.ownerName} / 账号 ${result.merchantId} / ${result.currency} / ${result.billDate}`),
+            logLines: notCarried.map((result) => `首日补入后未能结转：${describeAccount(result.merchantId, result.currency)}，${result.billDate}`)
+          }
+        );
+      }
       dayAdded.forEach((result) => addedAccounts.add(accountKeyOf(result)));
       carryForward({ scope, request, journal });
     });
@@ -705,6 +792,10 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     return {
       summary,
       outOfRangeCount,
+      // 计为一致或首次补入的各条：交付前确认它们都在余额账单里（见 runTask）
+      accepted: results.filter((result) => (
+        result.status === BALANCE_CHECK_STATUS.matched || result.status === BALANCE_CHECK_STATUS.added
+      )),
       invalidLines: invalid.map((result) => (
         `无法校验：${mask(result.fileName)} 第 ${result.rowNumber} 行，${mask(result.note)}`
       ))
@@ -801,6 +892,10 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       }
     });
     const mask = (text) => maskSensitiveText(text, [...knownAccounts]);
+    const addKnownAccounts = (values) => (Array.isArray(values) ? values : []).forEach((value) => {
+      const account = normalizeCell(value);
+      if (account) knownAccounts.add(account);
+    });
 
     const classified = classifyInputFiles({
       files: stagedFiles,
@@ -838,6 +933,7 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
     let seedMarks = [];
     let seedRestores = [];
     let resultMessage = '';
+    let acceptedBalances = [];
     try {
       const { revoked, restored } = revokePreviousSeeds({
         scope, previousSeedMarks, previousSeedRestores, previousSeedRestoreMarks, journal
@@ -881,13 +977,20 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
         assertDetailTransactions(transactions, { request, currencyCodes });
 
         // 按生成后的余额重新结转（生成覆盖了有交易那几天的记录）
-        removeTaskCarryForwards({ scope, request, marksBefore: before.marks, journal, transactions });
+        const removedExisting = removeTaskCarryForwards({ scope, request, marksBefore: before.marks, journal, transactions });
         carried = carryForward({ scope, request, journal });
+        const keptStale = restoreUnreplacedCarryForwards({ removedExisting, journal });
+        if (keptStale) {
+          notes.push(`有 ${keptStale} 条此前的结转记录没有重新结转（该账号最新的余额属于同一余额文件里的其他渠道），与本次的上一日余额相符，已原样保留`);
+        }
         assertTransactionsHaveBalance({ scope, transactions, marksBefore: before.marks });
       }
 
       if (classified.balanceFiles.length) {
-        const checked = checkAgainstBankBalance({ balanceFiles: classified.balanceFiles, scope, request, journal, mask });
+        const checked = checkAgainstBankBalance({
+          balanceFiles: classified.balanceFiles, scope, request, journal, mask, addKnownAccounts
+        });
+        acceptedBalances = checked.accepted;
         notes.push(`余额校验：一致 ${checked.summary.matched}，缺失已补入 ${checked.summary.added}，无法校验 ${checked.summary.invalid}`
           + `${checked.outOfRangeCount ? `，日期不在任务区间内 ${checked.outOfRangeCount} 行（未校验）` : ''}`);
         checked.invalidLines.forEach((line) => notes.push(line));
@@ -896,10 +999,14 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           ...(checked.summary.invalid ? [`无法校验 ${checked.summary.invalid} 行`] : []),
           ...(checked.outOfRangeCount ? [`日期不在任务区间内 ${checked.outOfRangeCount} 行`] : [])
         ];
+        // 一致、补入按 账号 + 币种 + 日期 归并后计数（同值的重复行算一条）；补入的是新账号的首条余额，没有可比对的记录。
+        //   “一致”是与余额管理里当天的记录（本次生成、结转的，或此前已有的）比，差额小于 0.005 即算一致
+        const comparedText = `与余额管理的余额一致（差额小于 0.005）${checked.summary.matched} 条，新账号首次补入 ${checked.summary.added} 条（未比对）`;
         if (unchecked.length) {
-          // 一致、补入按 账号 + 币种 + 日期 归并后计数（同值的重复行算一条）；补入的是新账号的首条余额，没有可比对的记录
-          resultMessage = `银行余额账单有部分行未参与校验（${unchecked.join('，')}）；其余按账号、币种、日期归并后：`
-            + `与生成的余额一致 ${checked.summary.matched} 条，新账号首次补入 ${checked.summary.added} 条（未比对）`;
+          resultMessage = `银行余额账单有部分行未参与校验（${unchecked.join('，')}）；其余按账号、币种、日期归并后：${comparedText}`;
+        } else if (checked.summary.added) {
+          // 全部行都参与了校验，但其中有首次补入的：补入的余额没有和任何已有记录比对过，对方应当知道
+          resultMessage = `银行余额账单按账号、币种、日期归并后：${comparedText}`;
         }
         // 银行余额账单补入了新账号的余额：校验里已逐日把区间内余下的日期结转上，这里取最终的结转情况（不会再有新增）
         if (checked.summary.added) carried = carryForward({ scope, request, journal });
@@ -911,6 +1018,32 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           'AUTOMATION_BALANCE_EMPTY',
           `范围内的渠道在 ${formatMissingRange(request.startDate, request.endDate)} 没有可出余额的账号：`
             + '请确认模板已启用 Balance，或先在「设置 → 余额管理」补录各账号的余额'
+        );
+      }
+      // 银行余额账单里计为一致或首次补入的余额都要在交付的余额账单里：核对按整份余额文件找记录，交付按渠道归属取记录，
+      //   同一份余额文件里属于范围外渠道的记录会被核对到、却不会交付——不能回“已核对”而产物里没有这个账号
+      if (acceptedBalances.length) {
+        const delivered = new Set(balance.rows.map((row) => JSON.stringify([row.merchantId, row.currency, row.billDate])));
+        const undelivered = acceptedBalances.filter((result) => (
+          !delivered.has(JSON.stringify([result.merchantId, result.currency, result.billDate]))
+        ));
+        if (undelivered.length) {
+          throw new AutomationTaskError(
+            'AUTOMATION_BALANCE_CHECK_NOT_DELIVERED',
+            `银行余额账单里有 ${undelivered.length} 条余额在余额管理里的记录不属于本任务范围内的渠道（${summarizeAccounts(undelivered)}），`
+              + '交付的余额账单里不会有这些账号：请在「设置 → 余额管理」核对它们的归属后再投递',
+            {
+              detailLines: undelivered.map((result) => `记录不属于范围内的渠道：${result.ownerName} / 账号 ${result.merchantId} / ${result.currency} / ${result.billDate}`),
+              logLines: undelivered.map((result) => `记录不属于范围内的渠道：${describeAccount(result.merchantId, result.currency)}，${result.billDate}`)
+            }
+          );
+        }
+      }
+      // 一张工作表写不下时写出的文件会被截断而不报错
+      if (balance.rows.length > maxBalanceRows) {
+        throw new AutomationTaskError(
+          'AUTOMATION_BALANCE_TOO_MANY_ROWS',
+          `余额账单共 ${balance.rows.length} 行，超过一张工作表能写出的 ${maxBalanceRows} 行，请缩短任务的日期区间后再投递`
         );
       }
       // 余额账单里不能有币种为空的余额（A33）：余额管理里历史上留下的空币种记录会被逐日结转并交付出去
@@ -1028,6 +1161,8 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       }
       if (error instanceof AutomationTaskError) throw error;
       if (error instanceof FileValidationError) {
+        // 读取银行余额账单时抛出的错误带着从文件里读到的账号（新账号还不在余额管理里）：并入已知账号，一次完成脱敏
+        addKnownAccounts(error.balanceCheckAccountValues);
         throw new AutomationTaskError(normalizeCell(error.code) || 'AUTOMATION_GENERATE_FAILED', mask(error.message), {
           detailLines: [String(error.message || ''), ...(Array.isArray(error.detailLines) ? error.detailLines : [])]
         });
@@ -1035,7 +1170,10 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
       throw error;
     }
     try {
-      journal.commit();
+      const committed = journal.commit();
+      if (committed && committed.cleanupFailedDirectory) {
+        notes.push(`写出记录的临时备份未能清理，可手动删除：${committed.cleanupFailedDirectory}`);
+      }
     } catch (_error) {
       // 余额文件已是最终内容；提交只清理批次备份，清理失败不影响结果
       notes.push('写出记录的临时备份未能清理');
