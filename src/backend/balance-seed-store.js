@@ -274,6 +274,15 @@ function decodeUtf8Strictly(buffer) {
   }
 }
 
+// 补入中断后怎么核对余额种子文件（release/v3.2.24 Codex 审查第 7 轮 P2）：先把现有文件另存，不让后续操作丢掉之后写入的记录；
+//   「设置 → 余额管理」只能修改、删除记录，不能补回，缺的记录用文本编辑器复制回去。
+//   BACKUP_RECOVERY_STEPS：有补入前的备份时（补入只会增加记录）；FIRST_CREATE_RECOVERY_STEPS：首次补入（补入前没有余额种子文件）
+//   或无法确认进行到哪一步时
+const BACKUP_RECOVERY_STEPS = '先把当前的余额种子文件和备份各另存一份，再逐条对比：当前文件包含备份里的全部记录（补入只会增加记录），就只删除备份；'
+  + '缺了记录，就用文本编辑器把另存的当前文件里有、备份里没有的记录（之后制作网银账单、补录写入的）复制进备份，再用备份覆盖余额种子文件';
+const FIRST_CREATE_RECOVERY_STEPS = '先另存一份余额种子文件（如有），再在「设置 → 余额管理」核对该银行的余额记录：记录完整就只删除「写入中」标记；'
+  + '不完整再删除余额种子文件和标记后重试，另存的文件里有、重试后没有的记录（之后制作网银账单、补录写入的）用文本编辑器复制回余额种子文件';
+
 function unsafeBalanceSeedFileError(filePath, detailLine, message = '本地余额种子文件中有无法识别的内容，为避免丢失已有余额，本次没有改动该文件；请检查或修复后重试') {
   return new FileValidationError('BALANCE_SEED_FILE_UNSAFE', message, {
     context: { balanceSeedFilePath: filePath },
@@ -303,19 +312,24 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
       filePath,
       `补入前的备份：${backupPath}`,
       '上一次补入余额时中断（或另一台电脑正在补入同一银行），余额种子文件可能不完整，本次没有改动该文件；'
-        + '确认没有其他电脑正在补入后，先另存一份当前的余额种子文件，再与备份逐条对比：当前文件完整就删除备份；不完整再用备份覆盖它，'
-        + '并把当前文件里有、备份里没有的记录（之后生成、补录写入的）在「设置 → 余额管理」中补回，然后重试'
+        + `确认没有其他电脑正在补入后，${BACKUP_RECOVERY_STEPS}，然后重试`
     );
   }
   if (fs.existsSync(pendingBackupPath)) {
-    let markerText = null;
+    let markerBytes = null;
     let markerReadError = null;
     try {
-      markerText = fs.readFileSync(pendingBackupPath, 'utf8');
+      markerBytes = fs.readFileSync(pendingBackupPath);
     } catch (error) {
-      markerText = null;
+      markerBytes = null;
       markerReadError = error;
     }
+    const markerText = markerBytes ? markerBytes.toString('utf8') : null;
+    // 按字节比较前缀：截断在汉字的 UTF-8 字节中间时，按文本解码会多出替换字符、与标记的任何前缀都不同（Codex 审查第 7 轮 P3）
+    const isMarkerBytePrefixOf = (marker) => {
+      const whole = Buffer.from(marker, 'utf8');
+      return markerBytes.length < whole.length && whole.subarray(0, markerBytes.length).equals(markerBytes);
+    };
     // 读不出来（权限、被占用等）：可能是首次补入的标记，也可能是没写完的备份，不能断言余额种子文件没有被改动
     //   （release/v3.2.24 Codex 审查第 5 轮 P2）
     if (markerReadError) {
@@ -323,8 +337,7 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
         filePath,
         `「写入中」标记：${pendingBackupPath}`,
         `上一次补入余额留下的「写入中」标记读不出来（${markerReadError.message || markerReadError}），无法确认上一次补入进行到哪一步，`
-          + '余额种子文件可能已被改动。确认没有其他电脑正在补入后，先另存一份余额种子文件（如有）并在「设置 → 余额管理」核对该银行的余额记录，'
-          + '确认无误后再删除这个标记，然后重试'
+          + `余额种子文件可能已被改动。确认没有其他电脑正在补入后，${FIRST_CREATE_RECOVERY_STEPS}`
       );
     }
     if (markerText === COMPLETED_NEW_BALANCE_SEED_FILE_MARKER) {
@@ -338,13 +351,13 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
     // 标记是空的或只写了一部分（改写标记时中断）：可能是首次补入已写完余额、正在改写标记，也可能是备份刚开始写，无法确认
     //   上一次补入进行到哪一步（release/v3.2.24 Codex 审查第 6 轮 P3）
     if (markerText !== null && markerText !== NEW_BALANCE_SEED_FILE_MARKER && markerText !== COMPLETED_NEW_BALANCE_SEED_FILE_MARKER
-      && (markerText.trim() === '' || NEW_BALANCE_SEED_FILE_MARKER.startsWith(markerText)
-        || COMPLETED_NEW_BALANCE_SEED_FILE_MARKER.startsWith(markerText))) {
+      && (markerText.trim() === '' || isMarkerBytePrefixOf(NEW_BALANCE_SEED_FILE_MARKER)
+        || isMarkerBytePrefixOf(COMPLETED_NEW_BALANCE_SEED_FILE_MARKER))) {
       throw unsafeBalanceSeedFileError(
         filePath,
         `「写入中」标记：${pendingBackupPath}`,
         '上一次补入余额留下的「写入中」标记不完整，无法确认上一次补入进行到哪一步，余额种子文件可能已被改动。确认没有其他电脑正在补入后，'
-          + '先另存一份余额种子文件（如有）并在「设置 → 余额管理」核对该银行的余额记录，确认无误后再删除这个标记，然后重试'
+          + FIRST_CREATE_RECOVERY_STEPS
       );
     }
     if (markerText === NEW_BALANCE_SEED_FILE_MARKER) {
@@ -353,8 +366,7 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
         filePath,
         `首次补入的标记：${pendingBackupPath}`,
         '上一次首次补入这家银行的余额时中断（或另一台电脑正在首次补入），补入前没有余额种子文件，现在的余额种子文件可能不完整；'
-          + '确认没有其他电脑正在补入后，先在「设置 → 余额管理」核对该银行的余额记录（必要时另存一份余额种子文件）：'
-          + '记录完整就只删除这个标记；不完整再删除余额种子文件（如有）和这个标记，然后重试'
+          + `确认没有其他电脑正在补入后，${FIRST_CREATE_RECOVERY_STEPS}`
       );
     }
     throw unsafeBalanceSeedFileError(
@@ -528,10 +540,10 @@ function writeUnconfirmedBalanceSeedFileError(filePath, keptPath, { firstCreate 
   return new FileValidationError(
     'BALANCE_SEED_FILE_UNSAFE',
     firstCreate
-      ? '余额已写入，但写入后无法确认路径上的余额种子文件是本次写的（读不到文件信息），本次补入结果未确认。请核对该文件里的记录：'
-        + '记录完整就只删除同目录的「写入中」标记，否则连同余额种子文件一起删除，再重新点击【开始运行】'
+      ? '余额已写入，但写入后无法确认路径上的余额种子文件是本次写的（读不到文件信息），本次补入结果未确认。'
+        + `${FIRST_CREATE_RECOVERY_STEPS}；重试即重新点击【开始运行】`
       : '余额已写入，但写入后无法确认路径上的余额种子文件是本次写的（读不到文件信息），本次补入结果未确认。补入前的余额保存在备份文件中，'
-        + '请核对余额种子文件：记录完整就删除备份，否则用备份覆盖余额种子文件，再重新点击【开始运行】',
+        + `${BACKUP_RECOVERY_STEPS}，再重新点击【开始运行】`,
     {
       context: { balanceSeedFilePath: filePath, [firstCreate ? 'balanceSeedPendingBackupPath' : 'balanceSeedBackupPath']: keptPath },
       detailLines: [`余额种子文件：${filePath}`, firstCreate ? `「写入中」标记：${keptPath}` : `补入前的备份：${keptPath}`]
@@ -797,7 +809,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
         stillSameFile
           ? '余额写入中断，余额种子文件可能不完整；补入前的余额已保存在备份文件中，请用备份覆盖余额种子文件后重试'
           : '余额写入中断，且无法确认路径上的余额种子文件是不是本次改写的文件（可能已被其他程序替换）。补入前的余额已保存在备份文件中，'
-            + '请先另存当前的余额种子文件，与备份对比核对后再决定是否用备份覆盖，然后重试',
+            + `${BACKUP_RECOVERY_STEPS}，然后重试`,
         {
           context: { balanceSeedFilePath: filePath, balanceSeedBackupPath: backupPath },
           detailLines: [`余额种子文件：${filePath}`, `补入前的备份：${backupPath}`]

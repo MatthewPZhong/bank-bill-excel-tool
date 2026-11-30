@@ -23,9 +23,9 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 没有币种列时兜底币种与 MerchantId 按同一个键（去掉账号中间的空白）查账户映射；
 - MerchantId 按币种取大账号时，币种没有维护大账号的行逐行提示（`currency-big-account-unmapped`），不整批阻断。
 
-币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，主进程总是读取映射表）：只由字母组成的写法在行映射里不查表，这里不放行；命中的按大写代码查重、比对；补入沿用余额文件里该账号已有的币种写法（按写入前重读到的文件确定，制作网银账单按写法区分账户），没有已有记录时写大写代码，已有多种写法时不补入（release/v3.2.24 Codex 审查第 4、5 轮）。
+币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，主进程总是读取映射表）：只由字母组成的写法在行映射里不查表，这里不放行；中文名称只认精确名称，不做模糊匹配（`buildMappedRows` 的 `balanceStatement`，第 7 轮）；命中的按大写代码查重、比对；补入沿用余额文件里该账号已有的币种写法（按写入前重读到的文件确定，制作网银账单按写法区分账户），没有已有记录时写大写代码，已有多种写法时不补入（release/v3.2.24 Codex 审查第 4、5 轮；冲突同样只按写入前重读判定，第 7 轮）。余额文件里日期不是 `YYYY-MM-DD` 的记录（`irregularSeedDateOf`）：换算后是同一天的不比对也不再补一条，换算不了的不补入，提示改正（第 7 轮）。
 
-表头核对（release/v3.2.24 Codex 审查第 2–6 轮）：表头行有无法确认原值的格（`headerUnverifiedRowNumbers`，含疑似另一段表头、但有读不出原值的格的行，见读取层 `suspectHeaderRowNumbers`）、含两个以上模板列名但列序或位置不同的行（`headerLayoutRowNumbers`）、取值引用的列名在各段表头整行里不止一列（`duplicateHeaderColumns`）时整份拒绝；命中的表头之前的疑似表头只在与命中的表头之间还有内容时才算。csv 里恰好等于 Excel 标准错误值的格按错误值标记（读取层 `markTextSource`）。
+表头核对（release/v3.2.24 Codex 审查第 2–7 轮）：表头行有无法确认原值的格（`headerUnverifiedRowNumbers`，含疑似另一段表头、但有读不出原值的格的行，见读取层 `suspectHeaderRowNumbers`）、与模板表头不完全相同却含多个模板列名的行（`headerLayoutRowNumbers`：命中的表头之后含两个以上即算，含汇总行之后只在其他列出现的表头；之前的至少含 max(2, 模板列名数 − 1) 个，表头上方的账户摘要不算）、取值引用的列名在各段表头整行里不止一列（`duplicateHeaderColumns`，报错上下文只留列号）时整份拒绝；命中的表头之前的疑似表头只在与命中的表头之间还有内容时才算。csv 里恰好等于 Excel 标准错误值的格按错误值标记（读取层 `markTextSource`）。
 
 模板识别：明细账单模板与余额账单模板（`templates.template_type = 'balance'`，必须是渠道子模板）放在一起按表头识别，取最精确的命中后按模式取用（`matchFileToTemplatesByType`）；最精确的命中属于另一类时不读入、提示切换模式。制作网银账单的导入同样处理。
 

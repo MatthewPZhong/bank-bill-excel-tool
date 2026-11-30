@@ -16213,6 +16213,23 @@ function createBalanceCheckErrorResult(step, error, context = {}, accountValues 
   });
 }
 
+// 候选模板已维护的账号（账户映射的银行账号与映射后的账号）：模板名、文件名里可能就是账号（如字母数字账号 HKAB12CD，连续数字规则
+//   遮盖不到），匹配出错时写日志与报错文件前按已知账号遮盖（release/v3.2.24 Codex 审查第 7 轮 P2）
+function balanceCheckTemplateAccountValues(templates) {
+  const values = new Set();
+  (Array.isArray(templates) ? templates : []).forEach((template) => {
+    try {
+      database.listEffectiveAccountMappings(template).forEach((mapping) => {
+        if (mapping && mapping.bankAccountId) values.add(String(mapping.bankAccountId));
+        if (mapping && mapping.clearingAccountId) values.add(String(mapping.clearingAccountId));
+      });
+    } catch (_error) {
+      // 读不到账户映射时只按连续数字遮盖
+    }
+  });
+  return Array.from(values);
+}
+
 // matchBalanceCheckFiles / buildBalanceCheckSession 出错时返回错误描述（{ error: { step, message, errorCode, ... } }），
 //   不直接生成错误结果：【导入文件】据此生成报错（写活动日志、可导出报错文件）；【开始运行】前的重读只用来核对导入内容
 //   有没有变，不该多记一条「导入余额账单失败」、也不该替换掉当前的报错文件。
@@ -16257,7 +16274,8 @@ function matchBalanceCheckFiles(inputFilePaths) {
           step: BALANCE_CHECK_IMPORT_STEP,
           message: `文件「${basename}」的表头同时匹配到多个余额账单模板：${candidateNames.join('、')}。已取消本次导入。`,
           errorCode: 'BALANCE_CHECK_TEMPLATE_AMBIGUOUS',
-          context: { fileName: basename, candidateNames }
+          context: { fileName: basename, candidateNames },
+          accountValues: balanceCheckTemplateAccountValues(candidates)
         }
       };
     }
@@ -16269,7 +16287,8 @@ function matchBalanceCheckFiles(inputFilePaths) {
           message: `文件「${basename}」匹配的是明细账单模板「${candidateNames.join('、')}」，余额校验只读取余额账单；`
             + '请导入余额账单，或把模式切换为「制作网银账单」。已取消本次导入。',
           errorCode: 'BALANCE_CHECK_DETAIL_TEMPLATE',
-          context: { fileName: basename, candidateNames }
+          context: { fileName: basename, candidateNames },
+          accountValues: balanceCheckTemplateAccountValues(detailCandidates)
         }
       };
     }
@@ -16470,7 +16489,7 @@ function buildBalanceCheckSession(inputFilePaths) {
             step: BALANCE_CHECK_IMPORT_STEP,
             message: `文件「${path.basename(filePath)}」第 ${headerUnverified.slice(0, 10).join('、')}${headerUnverified.length > 10 ? ' 等' : ''} 行`
               + '的表头含无法确认原值的单元格（读取时可能解码有误，或是错误值、没有计算结果的公式），无法确定它对应哪个余额账单模板，'
-              + '或会漏读这一段表头下的余额。请到源系统核对后重新导出，'
+              + '或会漏读、错读这一段表头下的余额。请到源系统核对后重新导出，'
               + '或用 Excel 打开该文件、另存为 xlsx 后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_HEADER_UNVERIFIED',
             context: { fileName: path.basename(filePath), headerRowNumbers: headerUnverified.slice(0, 10) },
@@ -16490,21 +16509,23 @@ function buildBalanceCheckSession(inputFilePaths) {
               + '余额账单模板按列名取值，只能读到最左边的一列，无法确认是模板里选定的那一列。请把同名列改成不同的列名'
               + '（或删除不用的列），并按新列名调整余额账单模板后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_HEADER_DUPLICATE',
-            context: { fileName: path.basename(filePath), duplicateHeaders },
+            // 上下文只留列号：列名可能含账号（「余额（账号数字）」），对象里的字符串不经过日志脱敏（第 7 轮 P2）
+            context: { fileName: path.basename(filePath), duplicateHeaderColumns: duplicateHeaders.map(({ columns }) => columns) },
             accountValues: summaryAccountValues()
           }
         };
       }
-      // 另一段表头调换了列序或换了起始列（两段账单拼在一起）：按第一段的列位置会取错列或漏读一段，整份拒绝
-      //   （release/v3.2.24 Codex 审查第 6 轮 P1 ⚠️ 资金口径）
+      // 另一段表头改了列名、调换了列序或换了起始列（两段账单拼在一起）：按第一段的列位置会取错列或漏读一段，整份拒绝
+      //   （release/v3.2.24 Codex 审查第 6、7 轮 P1 ⚠️ 资金口径）
       const headerLayoutRows = Array.isArray(mappedRows.headerLayoutRowNumbers) ? mappedRows.headerLayoutRowNumbers : [];
       if (headerLayoutRows.length > 0) {
         return {
           error: {
             step: BALANCE_CHECK_IMPORT_STEP,
             message: `文件「${path.basename(filePath)}」第 ${headerLayoutRows.slice(0, 10).join('、')}${headerLayoutRows.length > 10 ? ' 等' : ''} 行`
-              + '看起来是另一段表头，但列的顺序或位置与余额账单模板不同（可能是几段账单拼在了一起），按模板的列位置读取会取错列或漏读一段。'
-              + '请把各段拆成单独的文件，或调整成与模板相同的列顺序后重新导入。已取消本次导入。',
+              + '含余额账单模板的列名，看起来是另一段表头，但列名、列的顺序或位置与模板的表头不同（可能是几段账单拼在了一起），'
+              + '按模板的列位置读取会取错列或漏读一段。请把各段拆成单独的文件，或把表头改成与模板相同后重新导入；'
+              + '不是表头的（如账户摘要「账号、币种」等写在单元格里），请删除这些行后重新导入。已取消本次导入。',
             errorCode: 'BALANCE_CHECK_HEADER_LAYOUT_CHANGED',
             context: { fileName: path.basename(filePath), headerRowNumbers: headerLayoutRows.slice(0, 10) },
             accountValues: summaryAccountValues()

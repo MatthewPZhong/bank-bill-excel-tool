@@ -278,6 +278,76 @@ test('余额账单表头：范围外同名列、列序不同的分段表头、cs
     [[['MerchantId', true]], []]);
 });
 
+// release/v3.2.24（Codex 审查第 7 轮 P1 ⚠️ 资金口径）：后一段把余额列改名（期初、期末余额）、后一段金额列标题是错误值时整份拒绝；
+//   离岸人民币写法不按模糊匹配认成 CNY。第 7 轮 P2：首段表头右移且末尾是错误格、汇总行之后另一组列里的表头照常拦下；
+//   表头上方列名与值交替的账户摘要不算前一段表头
+test('余额账单表头：后段改列名或读不出、首段右移读不出、汇总行后移列的表头整份拒绝；账户摘要照常读取；币种不模糊匹配', async (t) => {
+  const ExcelJS = require('exceljs');
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const dir = tempDir(t);
+  const csv = (name, lines) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, `﻿${lines.join('\n')}\n`, 'utf8');
+    return file;
+  };
+  const map = (file, headers = ['账号', '币种', '日期', '余额'], extra = {}) => buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: headers.includes('余额') ? '余额' : '期末余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: headers,
+    balanceStatement: true,
+    ...extra
+  });
+  // 后一段把「余额」拆成期初、期末余额，其余列名都在原位
+  const renamed = map(csv('renamed.csv', ['账号,币种,日期,余额', 'AC1,USD,2026-11-26,110', '账号,币种,日期,期初余额,期末余额', 'AC2,USD,2026-11-26,110,150']));
+  assert.deepEqual([renamed.headerLayoutRowNumbers, renamed.headerUnverifiedRowNumbers], [[3], []]);
+  // 后一段的两个金额列标题是错误值（实际列序与首段相反）
+  const brokenLater = map(csv('broken-later.csv', ['账号,币种,日期,期末余额,可用余额', 'AC1,USD,2026-11-26,100,60',
+    '账号,币种,日期,#REF!,#REF!', 'AC2,USD,2026-11-26,60,100']), ['账号', '币种', '日期', '期末余额', '可用余额']);
+  assert.deepEqual([brokenLater.headerUnverifiedRowNumbers, brokenLater.headerLayoutRowNumbers], [[3], []]);
+  // 汇总行之后，另一段余额表移到了 E:H
+  const afterSummary = map(csv('after-summary.csv', ['账号,币种,日期,余额', 'AC1,USD,2026-11-26,110', '总收入笔数,1,,',
+    ',,,,账号,币种,日期,余额', ',,,,AC2,USD,2026-11-26,90']));
+  assert.deepEqual(afterSummary.headerLayoutRowNumbers, [4]);
+  // 表头上方的账户摘要（列名与值交替）与账期说明：不是前一段表头
+  const summaryAbove = map(csv('summary-above.csv', ['账号,AC1,币种,USD', '账期 2026-11-01 至 2026-11-30', '账号,户名,币种,日期,余额',
+    'AC1,X,USD,2026-11-26,110']), ['账号', '户名', '币种', '日期', '余额']);
+  assert.deepEqual([summaryAbove.headerLayoutRowNumbers, summaryAbove.headerUnverifiedRowNumbers], [[], []]);
+  assert.deepEqual(summaryAbove.rowMetas.map((meta) => meta.unreadableFields || []), [[]]);
+
+  // 首段表头在 B 列开始、末尾两格是 #REF!（读出的行被截短），后一段从 A 列开始
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow([null, '账号', { error: '#REF!' }, { error: '#REF!' }]);
+  sheet.addRow([null, 'AC1', '2026-11-26', 100]);
+  sheet.addRow(['账号', '日期', '余额']);
+  sheet.addRow(['AC2', '2026-11-26', 90]);
+  const shiftedFile = path.join(dir, 'shifted-broken.xlsx');
+  await workbook.xlsx.writeFile(shiftedFile);
+  const shifted = buildMappedRows({
+    inputFilePath: shiftedFile,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '__FIXED__:USD', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: ['账号', '日期', '余额'],
+    balanceStatement: true
+  });
+  assert.deepEqual(shifted.headerUnverifiedRowNumbers, [1]);
+
+  // 「人民币（离岸）」不按模糊匹配认成 CNY；精确名称照常换成代码
+  const currencyMappings = [
+    { aliases: ['人民币'], englishCode: 'CNY' },
+    { aliases: ['离岸人民币'], englishCode: 'CNH' }
+  ];
+  const offshore = map(csv('offshore.csv', ['账号,币种,日期,余额', 'AC1,人民币（离岸）,2026-11-26,110', 'AC2,离岸人民币,2026-11-26,90']),
+    undefined, { currencyMappings });
+  assert.deepEqual(offshore.issues.filter((issue) => issue.type === 'currency-unmapped').map((issue) => issue.rowNumber), [2]);
+  assert.deepEqual(offshore.slice(1).map((row) => row[1]), ['人民币（离岸）', 'CNH']);
+});
+
 // release/v3.2.24（Codex 审查第 4 轮 P2）：表头格是有计算结果的公式、结果与列名一致时不判为无法确认，与数据格同一口径
 test('余额账单表头：有计算结果且与列名一致的公式表头照常读取', async (t) => {
   const ExcelJS = require('exceljs');

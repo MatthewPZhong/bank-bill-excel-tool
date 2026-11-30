@@ -5027,9 +5027,10 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     //   整份拒绝。不可枚举：
     //   - suspectHeaderRowNumbers：在某个起始列上其余列名都与模板吻合、不吻合的格都读不出原值（错误值、编码有损、没有结果的公式；
     //     有计算结果的公式按读到的值算）的行——首段表头读不出（#REF!、公式没有缓存结果）时读取从后一段表头开始，漏掉首段余额；
-    //   - headerLayoutRowNumbers：含两个以上不同的模板列名、但不是按模板列序排在同一位置的行——命中的表头之前的（首段列序、
-    //     起始列或空列写法不同）会漏读首段；之后的（后一段调换了列序或换了起始列）会按前一段的列位置取错列。
-    //   命中的表头之前的行只在它与命中的表头之间还有其他内容时才算：相邻的是多行表头，没有漏读。汇总行及其后的行另行处理
+    //   - headerLayoutRowNumbers：与模板表头不完全相同、却含多个模板列名的行——命中的表头之前的（首段列名、列序、起始列或
+    //     空列写法不同）会漏读首段；之后的（后一段改了列名、调换了列序或换了起始列）会按前一段的列位置取错列。
+    //   命中的表头之前的行只在它与命中的表头之间还有其他内容时才算：相邻的是多行表头，没有漏读。汇总行之后模板列范围内有内容的
+    //   行由「汇总行之后还有内容」整份拒绝，这里只补上在其他列出现的表头（第 7 轮）
     const suspectHeaderRowNumbers = [];
     const headerLayoutRowNumbers = [];
     if (markedColumnsByRow) {
@@ -5042,9 +5043,14 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         if (mark && typeof mark === 'object' && (mark.excelError !== undefined || mark.unknownValue !== undefined)) return true;
         return normalizeCell(row.cells[columnIndex]) === '';
       };
+      // 行尾读成空值的错误格不在 cells 里：扫描的右边界计入最右侧的标记列（表头右移、末尾是 #REF! 时，第 7 轮 P2）
+      const rowSpanOf = (row) => (row.markedColumns
+        ? Math.max(row.cells.length, ...Array.from(row.markedColumns, (column) => column + 1))
+        : row.cells.length);
       const brokenHeader = (row) => {
         if (!row.markedColumns) return false;
-        for (let start = 0; start + width <= Math.max(row.cells.length, width); start += 1) {
+        const span = Math.max(rowSpanOf(row), width);
+        for (let start = 0; start + width <= span; start += 1) {
           let matchedCount = 0;
           let mismatchCount = 0;
           const mismatchesUnreadable = normalizedExpectedHeaders.every((expected, headerIndex) => {
@@ -5059,29 +5065,34 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         }
         return false;
       };
-      const headerNameColumns = (row) => row.cells
-        .map((cell, columnIndex) => ({ name: normalizeCell(cell), columnIndex }))
-        .filter(({ name }) => expectedNames.has(name));
-      const namedHeaderLike = (row) => new Set(headerNameColumns(row).map(({ name }) => name)).size >= 2;
-      // 列名不在模板列序的位置上（调换了列序、换了起始列）
-      const misplacedNames = (row) => headerNameColumns(row).some(({ name, columnIndex }) => (
-        normalizedExpectedHeaders[columnIndex - matchedColumnIndex] !== name
-      ));
-      const headerKindOf = (row) => {
+      // 整行（含模板表头范围以外的列）里不同的模板列名个数
+      const headerNameCount = (row) => new Set(row.cells.map((cell) => normalizeCell(cell)).filter((name) => expectedNames.has(name))).size;
+      // 命中的表头之前：至少含 max(2, 模板列名数 − 1) 个模板列名才算前一段表头。表头上方的账户摘要（「账号,AC1,币种,USD」，
+      //   列名与值交替）只含少数列名，不算（第 7 轮 P2）
+      const previousHeaderKindOf = (row) => {
         if (brokenHeader(row)) return 'broken';
-        return namedHeaderLike(row) ? 'layout' : '';
+        return headerNameCount(row) >= Math.max(2, expectedNames.size - 1) ? 'layout' : '';
+      };
+      // 命中的表头之后：含两个以上模板列名、又不是与模板表头完全相同的表头，都按改过的表头处理——后一段把「余额」改成
+      //   「期初余额」「期末余额」时其余列名都在原位，按前一段的列位置会把期初余额当成余额（第 7 轮 P1 ⚠️ 资金口径）
+      const laterHeaderKindOf = (row) => {
+        if (brokenHeader(row)) return 'broken';
+        return headerNameCount(row) >= 2 ? 'layout' : '';
       };
       rowsForCollect.slice(0, matchedRowIndex).forEach((row, index) => {
-        const kind = headerKindOf(row);
-        if (!kind || !rowsForCollect.slice(index + 1, matchedRowIndex).some((between) => !headerKindOf(between))) return;
+        const kind = previousHeaderKindOf(row);
+        if (!kind || !rowsForCollect.slice(index + 1, matchedRowIndex).some((between) => !previousHeaderKindOf(between))) return;
         (kind === 'broken' ? suspectHeaderRowNumbers : headerLayoutRowNumbers).push(row.rowNumber);
       });
       const segmentHeaderRows = new Set([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
-      const summaryRowNumber = matched.summaryBreak ? matched.summaryBreak.rowNumber : Infinity;
+      const rowsAfterSummary = new Set(matched.summaryBreak ? matched.summaryBreak.trailingRowNumbers : []);
       rowsForCollect.slice(matchedRowIndex + 1).forEach((row) => {
-        if (segmentHeaderRows.has(row.rowNumber) || row.rowNumber >= summaryRowNumber) return;
-        if (namedHeaderLike(row) && misplacedNames(row)) headerLayoutRowNumbers.push(row.rowNumber);
+        if (segmentHeaderRows.has(row.rowNumber) || rowsAfterSummary.has(row.rowNumber)) return;
+        const kind = laterHeaderKindOf(row);
+        if (kind) (kind === 'broken' ? suspectHeaderRowNumbers : headerLayoutRowNumbers).push(row.rowNumber);
       });
+      suspectHeaderRowNumbers.sort((left, right) => left - right);
+      headerLayoutRowNumbers.sort((left, right) => left - right);
     }
     Object.defineProperty(matched, 'suspectHeaderRowNumbers', { value: suspectHeaderRowNumbers, enumerable: false });
     Object.defineProperty(matched, 'headerLayoutRowNumbers', { value: headerLayoutRowNumbers, enumerable: false });

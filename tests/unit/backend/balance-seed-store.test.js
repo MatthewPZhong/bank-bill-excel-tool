@@ -695,7 +695,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.throws(() => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }), /模拟中断/);
     t.mock.restoreAll();
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /首次补入/.test(error.message) && /记录完整就只删除这个标记/.test(error.message));
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /首次补入/.test(error.message) && /记录完整就只删除「写入中」标记/.test(error.message));
     fs.rmSync(pendingPath, { force: true });
     fs.rmSync(filePath, { force: true });
     t.mock.method(fs, 'rmSync', (target, ...rest) => {
@@ -789,10 +789,16 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     fs.writeFileSync(pendingPath, '', 'utf8');
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
       (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /标记不完整/.test(error.message) && !/没有被改动/.test(error.message));
+    // 第 7 轮 P3：标记截断在汉字的 UTF-8 字节中间（「首次」只留前 4 个字节）同样按阶段未知处理
+    fs.writeFileSync(pendingPath, Buffer.from('首次补入', 'utf8').subarray(0, 4));
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /标记不完整/.test(error.message) && !/没有被改动/.test(error.message));
     fs.rmSync(pendingPath);
     fs.writeFileSync(getBalanceSeedBackupPath(filePath), '[]', 'utf8');
+    // 第 7 轮 P2：先把当前文件和备份各另存一份；缺的记录用文本编辑器复制回去（余额管理不能补回）
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /先另存一份当前的余额种子文件/.test(error.message));
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /先把当前的余额种子文件和备份各另存一份/.test(error.message)
+        && /用文本编辑器/.test(error.message) && !/余额管理」中补回/.test(error.message));
     fs.rmSync(getBalanceSeedBackupPath(filePath));
     fs.writeFileSync(filePath, '[]', 'utf8');
     const originalRead = fs.readFileSync;
@@ -840,7 +846,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     });
     assert.throws(
       () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
-      (error) => error.code === 'BALANCE_SEED_WRITE_INTERRUPTED' && /无法确认/.test(error.message) && /另存当前的余额种子文件/.test(error.message)
+      (error) => error.code === 'BALANCE_SEED_WRITE_INTERRUPTED' && /无法确认/.test(error.message) && /先把当前的余额种子文件和备份各另存一份/.test(error.message)
     );
     t.mock.restoreAll();
     assert.equal(fs.readFileSync(filePath, 'utf8'), replacement);
@@ -870,7 +876,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     injectStatFailure();
     assert.throws(
       () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /无法确认/.test(error.message) && /只删除同目录的「写入中」标记/.test(error.message)
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /无法确认/.test(error.message) && /先另存一份余额种子文件/.test(error.message) && /记录完整就只删除「写入中」标记/.test(error.message)
     );
     t.mock.restoreAll();
     assert.equal(fs.existsSync(pendingPath), true);
@@ -881,7 +887,7 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     injectStatFailure();
     assert.throws(
       () => appendMissingBalanceSeedRecords(tmpRoot, '工商', [incoming('6223', '2026-11-27', 1)], { generationMethod: '余额账单' }),
-      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /备份/.test(error.message)
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /先把当前的余额种子文件和备份各另存一份/.test(error.message)
         && error.context.balanceSeedBackupPath === getBalanceSeedBackupPath(filePath)
     );
     t.mock.restoreAll();

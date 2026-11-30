@@ -31,7 +31,8 @@
     let createModeManualBalancePromptCleared=false;
     // 离开制作网银账单期间删除模板或渠道时，制作网银账单原本可导出（主进程已清除已生成的账单）
     let createModeGeneratedCleared=false;
-    const markCreateModeReportUncertain=()=>{if(state.mode===STATEMENT_MODES.balanceCheck)createModeErrorReportUncertain=true;};
+    // 离开制作网银账单期间（余额校验，以及经余额校验进入的月度余额，Codex 审查第 7 轮）的操作都算：切回时快照仍会恢复
+    const markCreateModeReportUncertain=()=>{if(state.mode!==STATEMENT_MODES.createStatement)createModeErrorReportUncertain=true;};
     let feedback={message:initialInfo.ownAccountsMigrationError || (state.hasEnum ? '欢迎使用小助手' : '内置网银账单枚举表缺失，请检查安装包'),tone:initialInfo.ownAccountsMigrationError || !state.hasEnum ? 'error' : 'info',options:{}};
     const removers=[];
     const live=(version=generation)=>active&&!disposed&&version===generation;
@@ -51,9 +52,9 @@ function isFilenameMappingMode(templateId) {
 
 function setStatus(message, tone = 'info', options = {}) {
   state.hasErrorReport = Boolean(options.errorReportReady);
-  // 余额校验期间任何操作（含【导入模板】）生成了新的报错文件：主进程只保留最近一份，制作网银账单的那份已被替换，
-  //   切回时不再恢复它的导出入口。按状态框实际拿到的报错判断，不按发起操作的按钮
-  if (state.mode === STATEMENT_MODES.balanceCheck && state.hasErrorReport) createModeErrorReportReplaced = true;
+  // 离开制作网银账单期间任何操作（含【导入模板】、经余额校验进入的月度余额，Codex 审查第 7 轮）生成了新的报错文件：主进程只保留
+  //   最近一份，制作网银账单的那份已被替换，切回时不再恢复它的导出入口。按状态框实际拿到的报错判断，不按发起操作的按钮
+  if (state.mode !== STATEMENT_MODES.createStatement && state.hasErrorReport) createModeErrorReportReplaced = true;
   state.manualBalancePromptReady = Boolean(options.manualBalancePromptReady);
   state.manualBalancePrompt = state.manualBalancePromptReady && options.manualBalancePrompt
     ? { ...options.manualBalancePrompt }
@@ -614,8 +615,8 @@ async function handleOpenAccountMappings() {
           ?{...snapshot,message:snapshot.message+'（余额校验期间删除了模板或渠道，已生成的账单与待补录余额已失效，请重新导入生成）',options:{...snapshot.options,manualBalancePromptReady:false,manualBalancePrompt:null}}
           :snapshot;
         const hadReport=Boolean(restored.options&&restored.options.errorReportReady);
-        if(hadReport&&createModeErrorReportReplaced)setStatus(restored.message+'（这份报错文件已被余额校验期间的报错替换，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
-        else if(hadReport&&createModeErrorReportUncertain)setStatus(restored.message+'（余额校验期间的操作可能已清除这份报错文件，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
+        if(hadReport&&createModeErrorReportReplaced)setStatus(restored.message+'（这份报错文件已被离开制作网银账单期间的报错替换，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
+        else if(hadReport&&createModeErrorReportUncertain)setStatus(restored.message+'（离开制作网银账单期间的操作可能已清除这份报错文件，如需导出请重新操作一次）',restored.tone,{...restored.options,errorReportReady:false});
         else setStatus(restored.message,restored.tone,restored.options);
       }
       if(nextMode===STATEMENT_MODES.balanceCheck)setStatus(state.balanceCheckReady?'余额校验已完成，可点击"导出结果"；重新校验请点击"导入文件"'

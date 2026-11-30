@@ -449,16 +449,30 @@ function seedKeyOf(record) {
   return JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
 }
 
-// 余额文件里每个账号 + 币种（按大写归类）已有的币种写法（release/v3.2.24 Codex 审查第 4 轮 ⚠️ 资金口径）：制作网银账单按明细里的
-//   币种原文分账户、取前序余额与写回（usd 与 USD 是两个账户），补入时沿用该账号已有记录的写法，生成才能用到补入的余额
-function indexCurrencySpellings(seedRecords) {
-  const spellings = new Map();
+// 余额文件里日期不是 YYYY-MM-DD 的记录（手改或旧版本留下，如 2026/11/28）：按原文建索引查不到同一天，比对时会当成缺失再补一条、
+//   漏报差额（release/v3.2.24 Codex 审查第 7 轮 P2 ⚠️ 资金口径）。能无歧义换算的记下换算后的日期，换算不了的日期记为空（无法确定
+//   是哪一天）。按 账号 + 币种（大写）归类
+const CANONICAL_SEED_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+function irregularSeedDateOf(billDate) {
+  const text = String(billDate ?? '').trim();
+  if (CANONICAL_SEED_DATE_PATTERN.test(text)) return null;
+  const match = text.match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/);
+  const [year, month, day] = match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [0, 0, 0];
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  const valid = match && parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+  return { text, date: valid ? `${match[1]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}` : '' };
+}
+
+function indexIrregularSeedDates(seedRecords) {
+  const byAccount = new Map();
   (Array.isArray(seedRecords) ? seedRecords : []).forEach((record) => {
+    const irregular = irregularSeedDateOf(record.billDate);
+    if (!irregular) return;
     const key = JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase()]);
-    if (!spellings.has(key)) spellings.set(key, new Set());
-    spellings.get(key).add(String(record.currency ?? ''));
+    if (!byAccount.has(key)) byAccount.set(key, []);
+    byAccount.get(key).push(irregular);
   });
-  return spellings;
+  return byAccount;
 }
 
 function indexSeedRecords(seedRecords) {
@@ -622,13 +636,13 @@ function runBalanceCheck({
     const key = fileKeyOf(item);
     if (!seedCache.has(key)) {
       const records = readSeeds(storageRoot, item.bankName);
-      seedCache.set(key, { index: indexSeedRecords(records), spellings: indexCurrencySpellings(records) });
+      seedCache.set(key, { index: indexSeedRecords(records), irregularDates: indexIrregularSeedDates(records) });
     }
     return seedCache.get(key);
   };
   const seedIndexOf = (item) => seedFileOf(item).index;
-  const currencySpellingsOf = (item) => (
-    seedFileOf(item).spellings.get(JSON.stringify([item.merchantId, String(item.currency ?? '').toUpperCase()])) || new Set()
+  const irregularDatesOf = (item) => (
+    seedFileOf(item).irregularDates.get(JSON.stringify([item.merchantId, String(item.currency ?? '').toUpperCase()])) || []
   );
   // 同一个余额附加值文件只读一次（不同写法的银行段可能是同一个文件）
   const adjustmentsOf = (bankName) => {
@@ -670,6 +684,13 @@ function runBalanceCheck({
     // 余额附加值在写入前读好：补入时若发现记录已存在要改按已有记录比对，不能到那时才发现附加值文件读不了。
     adjustmentsOf(item.bankName);
     const existing = seedIndexOf(item).get(seedKeyOf(item)) || [];
+    // 该账号有日期写法不规范的记录：换算后是同一天的，与按原文查到的记录一起算重复；换算不了的，无法确定是不是同一天，不补入
+    const irregularDates = irregularDatesOf(item)
+      .filter(({ date }) => date === item.billDate || (!date && existing.length === 0));
+    if (irregularDates.length) {
+      results[index] = invalidResult({ ...item, invalidReason: irregularSeedDateReason(irregularDates, existing.length, item) });
+      return;
+    }
     if (existing.length > 1) {
       results[index] = invalidResult({ ...item, invalidReason: duplicateSeedReason(existing, item) });
       return;
@@ -678,12 +699,8 @@ function runBalanceCheck({
       results[index] = compareWithOwnedAdjustments(item, existing[0]);
       return;
     }
-    // 补入沿用该账号已有记录的币种写法（见 indexCurrencySpellings）；已有记录有多种大小写写法时无法确定，不补入
-    const spellings = currencySpellingsOf(item);
-    if (spellings.size > 1) {
-      results[index] = invalidResult({ ...item, invalidReason: currencySpellingConflictReason([...spellings]) });
-      return;
-    }
+    // 补入沿用该账号已有记录的币种写法，有多种大小写写法时不补入：都由写入前重读到的文件确定（appendMissingBalanceSeedRecords
+    //   的 spellingConflicts）。初读看到多种写法就移出批次，会在读取比对之后别处已整理成一种写法时漏补（Codex 审查第 7 轮 P2）
     const key = fileKeyOf(item);
     if (!pendingByFile.has(key)) pendingByFile.set(key, { bankName: item.bankName, entries: [] });
     // 传余额账单的币种代码：写法由写入前重读到的文件确定（appendMissingBalanceSeedRecords），初读之后该账号的旧记录被删掉时
@@ -780,6 +797,24 @@ function duplicateSeedReason(recordsOrCount, item) {
   const fileName = item && item.ownerName ? balanceSeedFileNameOf(item.ownerName) : '';
   return `余额管理中该账号、币种、日期有 ${count} 条记录，无法确定按哪一条比对；「设置 → 余额管理」不能修改或删除重复的记录，`
     + `请先备份数据目录 balance-seeds 文件夹里的余额文件${fileName ? `「${quoteOriginal(fileName)}」` : ''}，用文本编辑器删掉多余的一条后重新运行`;
+}
+
+// 日期写法不规范的记录：制作网银账单按 YYYY-MM-DD 取余额，用不到这条记录；余额校验不按它比对、也不再补一条（会与它同一天重复），
+//   提示把余额文件里的日期改成标准写法
+function irregularSeedDateReason(irregularDates, exactCount, item) {
+  const texts = Array.from(new Set(irregularDates.map(({ text }) => text)));
+  const quoted = `${texts.slice(0, 3).map((text) => `「${quoteOriginal(text)}」`).join('、')}${texts.length > 3 ? ' 等' : ''}`;
+  const fileName = item && item.ownerName ? balanceSeedFileNameOf(item.ownerName) : '';
+  const fix = `请先备份数据目录 balance-seeds 文件夹里的余额文件${fileName ? `「${quoteOriginal(fileName)}」` : ''}，用文本编辑器`;
+  if (!irregularDates.some(({ date }) => date)) {
+    return `余额管理中该账号、币种有日期无法识别的记录（${quoted}），无法确认是不是这一天，没有补入；`
+      + `${fix}把这些记录的日期改成「2026-11-28」这样的写法后重新运行`;
+  }
+  return exactCount
+    ? `余额管理中该账号、币种这一天另有日期写成${quoted}的记录，与日期按标准写法的记录重复，无法确定按哪一条比对，没有比对也没有补入；`
+      + `${fix}删掉多余的一条后重新运行`
+    : `余额管理中该账号、币种这一天的记录日期写成了${quoted}，制作网银账单取不到这条记录；余额校验没有比对，也没有再补一条；`
+      + `${fix}把日期改成「${quoteOriginal(item && item.billDate)}」后重新运行`;
 }
 
 // 余额管理中该账号的币种已有多种大小写写法：制作网银账单按写法区分账户，无法确定补入时用哪一种（release/v3.2.24 Codex 审查第 4 轮）

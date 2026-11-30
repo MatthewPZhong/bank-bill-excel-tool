@@ -282,7 +282,7 @@ function buildMappedRows({
     beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
     // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
     suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
-    // v3.2.24 余额校验：含两个以上模板列名、但列序或位置与命中的表头不同的行（见 readers.js headerLayoutRowNumbers）
+    // v3.2.24 余额校验：与模板表头不完全相同、却含多个模板列名的行（见 readers.js headerLayoutRowNumbers）
     headerLayoutRowNumbers: sourceHeaderLayoutRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
@@ -2089,8 +2089,10 @@ function buildMappedRows({
           }
 
           // v3.2.16：按币种取大账号时币种直接决定账号，只认代码与精确名称，模糊命中按未维护阻断
+          // v3.2.24 余额账单同样只认代码与精确名称（release/v3.2.24 Codex 审查第 7 轮 P1 ⚠️ 资金口径）：模糊匹配把
+          //   「人民币（离岸）」认成 CNY，离岸余额会与 CNY 记录比对、补到 CNY 名下
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement
           });
 
           if (!currencyResult.value || currencyResult.value === '') {
@@ -2466,8 +2468,8 @@ function buildMappedRows({
       });
     });
     Object.defineProperty(mappedRows, 'duplicateHeaderColumns', { value: duplicateHeaderColumns, enumerable: false });
-    // 含两个以上模板列名、但列序或位置与命中的表头不同的行：另一段表头调换了列序、换了起始列，按命中表头的列位置会取错列或
-    //   漏读一段（Codex 审查第 6 轮 P1 ⚠️ 资金口径）。不可枚举
+    // 与模板表头不完全相同、却含多个模板列名的行：另一段表头改了列名、调换了列序或换了起始列，按命中表头的列位置会取错列或
+    //   漏读一段（Codex 审查第 6、7 轮 P1 ⚠️ 资金口径，判定见 readers.js headerLayoutRowNumbers）。不可枚举
     Object.defineProperty(mappedRows, 'headerLayoutRowNumbers', {
       value: Array.isArray(sourceHeaderLayoutRowNumbers) ? sourceHeaderLayoutRowNumbers.filter((rowNumber) => Number.isInteger(rowNumber)) : [],
       enumerable: false

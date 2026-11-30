@@ -290,7 +290,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     const restored = await last();
     assert.deepEqual([restored.tone, restored.report], ['error', false]);
-    assert.match(restored.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被余额校验期间的报错替换/);
+    assert.match(restored.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
     const exportsBefore = await js(`statementFixture.calls.filter(call=>call.name==='error').length`);
     await js(`document.getElementById('statusBox').click();`); await tick();
     assert.equal(await js(`statementFixture.calls.filter(call=>call.name==='error').length`), exportsBefore);
@@ -312,7 +312,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     const afterTemplateImport = await last();
     assert.deepEqual([afterTemplateImport.tone, afterTemplateImport.report], ['error', false]);
-    assert.match(afterTemplateImport.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被余额校验期间的报错替换/);
+    assert.match(afterTemplateImport.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
+    // Codex 审查第 7 轮：经余额校验进入月度余额、在月度余额生成了新的报错文件，再经余额校验切回：同样算替换了原报错
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('export-monthly-balance');
+      statementFixture.controller.createFeedbackScope().setStatus('导出失败，请导出报错文件查看详情','error',{errorReportReady:true});
+      statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`); await tick();
+    const afterMonthly = await last();
+    assert.deepEqual([afterMonthly.tone, afterMonthly.report], ['error', false]);
+    assert.match(afterMonthly.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
   // Codex 审查第 4 轮：余额校验期间打开过弹窗（模板管理等保存会清掉主进程的报错文件）或离开过本页面，切回时原报错可能已不存在
@@ -326,17 +334,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
     const afterModal = await last();
     assert.deepEqual([afterModal.tone, afterModal.report], ['error', false]);
-    assert.match(afterModal.message, /^导入失败，请导出报错文件查看详情（余额校验期间的操作可能已清除这份报错文件/);
+    assert.match(afterModal.message, /^导入失败，请导出报错文件查看详情（离开制作网银账单期间的操作可能已清除这份报错文件/);
     await js(failImport); await tick();
     await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.leave();`); await tick();
     await js(`statementFixture.controller.enter();`); await tick();
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
-    assert.match((await last()).message, /（余额校验期间的操作可能已清除这份报错文件/);
+    assert.match((await last()).message, /（离开制作网银账单期间的操作可能已清除这份报错文件/);
     // Codex 审查第 5 轮：不经过本控制器的弹窗（全局【设置】，由共享弹窗入口 onOpenRoot 通知）同样算
     await js(failImport); await tick();
     await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteModalOpened();`); await tick();
     await js(`statementFixture.controller.commands.changeMode('create-statement');`);
-    assert.match((await last()).message, /（余额校验期间的操作可能已清除这份报错文件/);
+    assert.match((await last()).message, /（离开制作网银账单期间的操作可能已清除这份报错文件/);
     // 制作网银账单模式下打开弹窗不影响报错入口
     await js(failImport); await tick();
     await js(`statementFixture.controller.noteModalOpened();statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);

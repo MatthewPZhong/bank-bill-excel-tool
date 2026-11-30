@@ -407,6 +407,49 @@ test('补入写法只按写入前重读：初读有 usd、写入前已删掉时�
   assert.doesNotMatch(results[0].note, /已有的写法/);
 });
 
+// release/v3.2.24（Codex 审查第 7 轮 P2 ⚠️ 资金口径）：初读时该账号有 usd、USD 两种写法，写入前已被整理成一种：按写入前重读的文件补入，
+//   不因初读的冲突漏补
+test('币种写法冲突按写入前重读判定：初读有 usd、USD，写入前只剩 usd 时补入 usd', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6223', 'usd', '2026-11-25', 100, '账单里的余额');
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', '6223', 'USD', 110)]),
+    storageRoot,
+    readSeeds: () => [
+      { merchantId: '6223', currency: 'usd', billDate: '2026-11-25', endBalance: 100, generationMethod: '账单里的余额' },
+      { merchantId: '6223', currency: 'USD', billDate: '2026-11-24', endBalance: 90, generationMethod: '人工录入' }
+    ]
+  });
+  assert.deepEqual(results.map((result) => result.status), [BALANCE_CHECK_STATUS.added]);
+  assert.deepEqual(written.map((record) => [record.merchantId, record.currency, record.billDate]), [['6223', 'usd', '2026-11-26']]);
+});
+
+// release/v3.2.24（Codex 审查第 7 轮 P2 ⚠️ 资金口径）：余额文件里日期写成 2026/11/28 的记录按原文查不到同一天：不按缺失再补一条，
+//   也不按它比对（制作网银账单取不到这条记录），提示改正日期；其他日期、能确定不是同一天的照常
+test('余额文件日期写法不规范：同一天的不再补入也不比对，提示改正；无法识别的不补入；其他日期照常', (t) => {
+  const storageRoot = createStorage(t);
+  seed(storageRoot, '6222', 'USD', '2026/11/28', 120, '人工录入');
+  seed(storageRoot, '6223', 'USD', '28/11/2026', 120, '人工录入');
+  seed(storageRoot, '6224', 'USD', '2026/11/28', 120, '人工录入');
+  seed(storageRoot, '6224', 'USD', '2026-11-28', 120, '人工录入');
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([
+      statementRow('2026-11-28', '6222', 'USD', 125),
+      statementRow('2026-11-29', '6222', 'USD', 130),
+      statementRow('2026-11-28', '6223', 'USD', 125),
+      statementRow('2026-11-28', '6224', 'USD', 120)
+    ]),
+    storageRoot
+  });
+  assert.deepEqual(results.map((result) => result.status), [
+    BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.added, BALANCE_CHECK_STATUS.invalid, BALANCE_CHECK_STATUS.invalid
+  ]);
+  assert.match(results[0].invalidReason, /日期写成了「2026\/11\/28」.*把日期改成「2026-11-28」/);
+  assert.match(results[2].invalidReason, /日期无法识别的记录（「28\/11\/2026」）/);
+  assert.match(results[3].invalidReason, /另有日期写成「2026\/11\/28」的记录，与日期按标准写法的记录重复/);
+  assert.deepEqual(written.map((record) => [record.merchantId, record.billDate]), [['6222', '2026-11-29']]);
+});
+
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {
   const storageRoot = createStorage(t);
   seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');

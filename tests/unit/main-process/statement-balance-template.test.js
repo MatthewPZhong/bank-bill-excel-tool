@@ -162,6 +162,24 @@ test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前�
   assert.match(noBom.error.message, /没有 UTF-8 BOM/);
   assert.deepEqual(matched, ['余额.xlsx'], '只有支持的格式进入模板识别');
   assert.deepEqual(matchBalanceCheckFiles([xlsx]).matches.map((item) => path.basename(item.filePath)), ['余额.xlsx']);
+
+  // release/v3.2.24（Codex 审查第 7 轮 P2）：匹配到多个余额模板、或匹配到明细模板时，带上候选模板已维护的账号供报错脱敏
+  //   （模板名里的字母数字账号连续数字规则遮盖不到）
+  const accountsByTemplate = { 1: [{ bankAccountId: 'HKAB12CD', clearingAccountId: 'M1' }], 2: [{ bankAccountId: 'HKAB34EF' }] };
+  const withCandidates = (result) => loadMainFunctions(['matchBalanceCheckFiles', 'balanceCheckTemplateAccountValues'], {
+    ...CONSTANTS, TEMPLATE_TYPES, path, classifyBalanceStatementSource,
+    database: {
+      listTemplates: () => [],
+      listEffectiveAccountMappings: (template) => accountsByTemplate[template.id] || []
+    },
+    matchFileToTemplatesByType: () => result
+  }).matchBalanceCheckFiles;
+  const ambiguous = withCandidates({ wanted: [{ id: 1, name: 'HKAB12CD' }, { id: 2, name: 'HKAB34EF' }], other: [] })([xlsx]);
+  assert.equal(ambiguous.error.errorCode, 'BALANCE_CHECK_TEMPLATE_AMBIGUOUS');
+  assert.deepEqual(ambiguous.error.accountValues, ['HKAB12CD', 'M1', 'HKAB34EF']);
+  const detail = withCandidates({ wanted: [], other: [{ id: 2, name: 'HKAB34EF' }] })([xlsx]);
+  assert.equal(detail.error.errorCode, 'BALANCE_CHECK_DETAIL_TEMPLATE');
+  assert.deepEqual(detail.error.accountValues, ['HKAB34EF']);
 });
 
 // Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；声明范围之后还有内容的文件整份拒绝
@@ -240,6 +258,9 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
   })).buildBalanceCheckSession(['/a/sheet.xlsx']);
   assert.equal(duplicateHeader.error.errorCode, 'BALANCE_CHECK_HEADER_DUPLICATE');
   assert.match(duplicateHeader.error.message, /「余额」在第 4、5 列/);
+  // 第 7 轮 P2：上下文只留列号，列名（可能含账号）不进日志与报错文件
+  assert.deepEqual(duplicateHeader.error.context.duplicateHeaderColumns, [[4, 5]]);
+  assert.ok(!JSON.stringify(duplicateHeader.error.context).includes('余额'));
   // release/v3.2.24（Codex 审查第 6 轮 P1）：另一段表头调换了列序或换了起始列时整份拒绝
   const layoutChanged = loadMainFunctions(names, deps({
     buildBalanceCheckMappedRows: () => Object.defineProperty(
@@ -248,7 +269,7 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
     )
   })).buildBalanceCheckSession(['/a/sheet.xlsx']);
   assert.equal(layoutChanged.error.errorCode, 'BALANCE_CHECK_HEADER_LAYOUT_CHANGED');
-  assert.match(layoutChanged.error.message, /第 3 行看起来是另一段表头/);
+  assert.match(layoutChanged.error.message, /第 3 行含余额账单模板的列名，看起来是另一段表头，但列名、列的顺序或位置与模板的表头不同/);
   // release/v3.2.24（Codex 审查第 2 轮 P1）：首个汇总行之后，第一列只是带汇总标签字样的行算汇总行之后的内容，整份拒绝；
   //   单独的汇总标签行照常略过
   const { isStandaloneSummaryLabel } = require('../../../src/main-process/balance-check');
