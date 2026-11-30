@@ -82,4 +82,22 @@
 
 ## 合并、标签与发布（清单 E–F）
 
+| 项目 | 结果 |
+| --- | --- |
+| 修复后本地门禁 | `da5802ce` 上 `npm run release-check` 第一次有 1 个单测失败：`toolbox-row-split.test.js` 报 `EXECUTION_SYSTEM_MEMORY_PRESSURE`（本机内存不足）。空闲内存恢复到 61% 后单独重跑 20/20 通过，完整重跑通过：lint、架构检查 682/682、smoke 通过；单测 10063（10059 通过、4 跳过、0 失败）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568；集成清单未回写 |
+| PR CI | `da5802ce`（run 46351990380，2026-11-29 20:14–20:31 PST）通过，11 项（静态、单测 6 片、集成 2 片、`smoke-test`、`build`） |
+| 评审对话 | CI 通过后 PR 仍为 `BLOCKED`：`main` 要求评审对话全部解决，Codex 自动审查在 `e6bc9830` 上留有 1 条 P2（[讨论](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/263#discussion_r4734789171)：Billflow A 类任务交付核对按币种原文比较）。对照代码核实机制成立；只会误拦、不会交付错误余额，Billflow 默认不启用、尚未联调。按用户 2026-11-29 的口径（P2 登记 backlog；Billflow 的问题不阻塞本版）登记为 B201，不改已通过 CI 的合并候选；对话标为已解决（未回复评论）后 PR 变为 `CLEAN` |
+| 合并 | PR #263 以 merge commit 合并（2026-11-29 20:34 PST），`M` = `b56847243eb2931da6ea0da3bba2ffd85dc71b1b`，父提交 `7f45481e`、`da5802ce`；合并时指定 PR 头为 `da5802ce`，合并前核对远端 main 仍为 `7f45481e`；合并后 `origin/main` = `M`，`M` 中版本号为 3.2.24 |
+| main CI | `b5684724`（main push，run 46354067673，2026-11-29 20:34–20:51 PST）通过，11 项 |
+| 正式标签 | 附注标签 `v3.2.24`（对象 `9fed531a2cf030ed73ad652f0d583982b1a3b542`）→ `b5684724`，2026-11-29 21:39 PST 推送；推送前核对远端 main 仍为 `M`、本地与远端均无该标签、GitHub 状态全部正常，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程 | run 46361109136，推送后 2 秒触发；`production-release` 由用户授权经 `gh` 审批（21:40 PST）；21 个步骤全部成功（21:40–22:34 PST）。Windows 上 `release-check`：lint、架构检查 682/682、smoke 通过；单测 10063 项（10053 通过、10 跳过、0 失败）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`renderer-lifecycle` 568/568 用时 143.9 秒 |
+| Release | [v3.2.24](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.24)，2026-11-29 22:34 PST 发布，非 draft、非 prerelease，为 Latest |
+| 产物 | `bank-bill-excel-tool-setup-3.2.24.exe`（107021570 字节）、`bank-bill-excel-tool-setup-3.2.24.exe.blockmap`（111869）、`bank-bill-excel-tool-portable-3.2.24.exe`（106524692）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.24`，`path` 与 `files[0].url` 均为安装包，`size` 与安装包附件一致；本机下载安装包重算 SHA512（base64）与 `latest.yml` 一致，sha256 与 GitHub 附件摘要一致（`83d740d6…e512dd`） |
+| 未做 | Windows 实机安装、升级、缩放与业务抽查未做（B169；顺延的 B105、B120）；Billflow 的 Windows 实机验证与联调（B190）、资金口径人工复核（B192）、【导入余额】真实文件验收（B194）在发布后进行 |
+
 ## 结论
+
+v3.2.24 已发布并完成自动核验：余额校验模式、余额账单模板、余额管理迁入设置、Billflow 自动化对接（默认不启用）、余额管理【导入余额】、链接表落库列转义拒绝随本版发出。发布后待补 B169、B190、B192、B194；合并前新登记 B201（Billflow 交付核对的币种大小写，目标「Billflow 联调前」）。
+
+`release/v3.2.24` 与本轮纳入的 `feat/balance-check`、`fix/statement-xlsx-io-boundary`、`feat/billflow-automation` 的本地末端，以及 `release/v3.2.24`、`feat/balance-check` 的远端末端，均已被 `v3.2.24` 标签包含（后两个模块分支没有远端分支；`fix/statement-xlsx-io-boundary` 在 v3.2.23 未包含的 3 个提交随本版发出），按 `AGENTS.md`「约定与分支」可在授权后删除。`docs/v3.2.23-release-record`（PR #262，只改 `changes/v3.2.23/release.md`）尚未合并，不受本版影响。
