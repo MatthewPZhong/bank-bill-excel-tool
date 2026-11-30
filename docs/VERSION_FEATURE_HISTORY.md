@@ -1,5 +1,22 @@
 # 版本功能变更清单
 
+## v3.2.24（2026-11-29）
+
+本轮包含 3 个模块分支：`feat/balance-check`（`f1b9d000`）、`fix/statement-xlsx-io-boundary`（`51169562`，第十九至二十一轮审查修复）、`feat/billflow-automation`（`c10ef836`）。`feat/billflow-automation` 包含 `feat/balance-check`，起初按「有包含关系的分支只纳入母分支」不纳入；第 7 轮审查期间用户决定一并纳入，分两次合入（`78b7775e` 取到 `ed136bc8`，`6389a190` 补合其第 3、4 轮审查修复）。该分支的提交、代码注释与 spec 目录仍标为 v3.2.25（开发时的暂定版本），功能随本版发布。
+
+- **余额校验模式**（[spec](../changes/v3.2.24/feat/balance-check/spec.md) D1–D3、D7、§3.4）：网银账单模式切换为「余额校验」后，【导出明细】→【开始运行】、【导出余额】→【导出结果】；`balance-check:import` / `balance-check:run` / `balance-check:export`（`src/main-process/balance-check/`）。余额账单只匹配余额账单模板，按账号 + 币种 + 日期与余额文件比对：已有记录只比对不覆盖，缺失的补入（`appendMissingBalanceSeedRecords`，每个余额文件读写一次，先写备份、排他发布、原地改写并核对文件身份），生成方式「余额账单」按银行原值参与后续生成（`ORIGINAL_VALUE_SEED_GENERATION_METHODS`）。只收 xlsx 与带 UTF-8 BOM 的 csv（`classifyBalanceStatementSource`）；读不准的格逐格标记为无法校验，表头无法核对、取值列同名、命中表头之外另有与模板不同的表头、汇总行或声明范围之后还有内容时整份拒绝。币种按大写比对、只认代码与币种映射表里的精确名称，补入沿用账号已有的写法；余额文件里日期写法不规范、与余额账单同一天的记录不比对、不补入。
+- **余额账单模板**（同上 D4、§3.1）：`templates.template_type`（`detail` / `balance`，启动补列，幂等），只能是渠道子模板，字段只留 Balance、BillDate、MerchantId、Currency；模板识别两类一起比较、按模式取用（`matchFileToTemplatesByType`）；模板包含余额账单模板时写 v11（v3.2.23 及更早整包拒绝），覆盖导入时余额模板在渠道与账户映射还原后才启用。
+- **余额管理迁入设置**（同上 D5、D6、§3.2）：设置新增「余额管理」栏，余额管理与【余额附加值】从网银账单模块移入，模板管理保留快捷入口；生成方式新增「余额账单」，「账单里的余额」显示为「明细账单里的余额」（持久化值不变）；附加值列表读取失败时报错、不能保存，保存一个渠道不改写其他渠道的原文。
+- **余额管理【导入余额】**（[spec](../changes/v3.2.25/feat/billflow-automation/spec.md) §10）：余额管理左下角【导入余额】读「银行原始日终余额信息」，`balance-seed:import-preview`（只读预检）→ 确认框（新增 / 替换 / 相同 / 未导入）→ `balance-seed:import-apply` 整批写入；同键另有读不出的行时整键不导入；余额管理标题下的备注行只在表格没有内容可显示时出现。
+- **Billflow 自动化对接**（同上 §3–§4、§11–§14；对接说明 `docs/BILLFLOW_INTEGRATION.md`）：设置新增「AI设置」，「自动化」默认不启用；启用后监听 `C:\BillFlow\exchange\inbox`（`src/main-process/billflow-automation/`），银行对照表存主库（`automation-binding-repository.js`，启动建表，幂等）。A / B / D 类任务无界面生成明细与余额账单，无交易的账号按「上一日银行原值 + 截至当日余额附加值」结转（`appendMissingBalanceSeedRecords` 的 `exactCurrency` 选项按币种原文查重），A 类用银行余额账单校验（与余额校验同一读取口径），不一致整体回滚；重新投递先撤回上一次写入的余额；回执 `result.json` 与 `automation/automation_activity_log.txt`。
+- **链接表与表头识别**（[spec](../changes/v3.2.22/fix/statement-xlsx-io-boundary/spec.md) D4b）：链接表流式入库落库列含 `_xHHHH_` 转义时整批拒绝，去掉首尾空白后与表头相同但含无法确认原值文本的行整批拒绝；「导入文件」里同时作为入金表落库的 ADM/BOC/JPM-US 银行单，入金表被拒时该文件不并入对账；还原转义后才等于表头的格不认作表头；退款订单与外汇交割表按实际读取口径复核表头；唯一工作表不叫 `sheet1.xml` 时识别、预检与流式导入都读这张表。
+
+合入处理：`readers.js` `readRowsWithMetadata` 冲突，把 `maxRows` 并入 release 侧参数并透传给 `readWorkbookRows`；`7a6e3c38` 补登架构策略历史。`feat/billflow-automation` 合入时 `balance-seed-store.js` 批量补入增加 `exactCurrency` 选项（无交易结转按币种原文口径，余额校验仍按大写查重并沿用已有写法），`architecture/boundaries.json` 三方合并后按头提交补登 3 条策略历史（`b9f57a2a`），backlog 中该分支的 B174–B185 顺延为 B189–B200。
+
+审查修复：合入后对本地 `release/v3.2.24` 做 Codex 审查共 7 轮（P1 依次为 12、7、14、7、4、3、3），全部 Finding 已修或登记；第 3 轮后按用户决定收窄余额校验的输入格式并放宽评级标准；第 7 轮修复后用户决定直接发版，未跑第 8 轮（`feat/billflow-automation` 在其分支上另做了 4 轮审查）。各轮条数与处置见 `changes/v3.2.24/release.md`。
+
+已知限制与顺延：B172、B174–B185、B187、B188（本轮登记；B173、B186 已在本轮关闭）；Billflow 的 B189–B191、B195–B197、B199、B200（B193、B198 已关闭），其中 B195、B197、B199、B200 含 14 个 P1，用户决定不阻塞本版；B169（Windows 实机与缩放验收）、B190（Billflow Windows 实机验证与联调）、B192（Billflow 资金口径人工复核）、B194（【导入余额】真实文件验收）在发布后进行；B170（真实余额账单人工复核）；v3.2.23 顺延的 15 项（B47、B48、B52–B56、B70、B75、B77、B79、B86、B92、B105、B120）顺延至 v3.2.25。
+
 ## v3.2.23（2026-11-25）
 
 本版只升版本号，代码与 `v3.2.22` 相同（`ba4e8fb9`，PR #260 合并提交）。`v3.2.22` 附注标签（对象 `ad96559a` → `ba4e8fb9`）于 2026-11-25 07:58 PST 推送时 GitHub 故障（Actions 部分中断、Webhooks 性能下降），`release-windows.yml` 没有启动；GitHub 恢复正常后仍没有该标签的运行，未生成 Release。该 workflow 只由推送 `v*.*.*` 标签触发，正式标签受「Immutable stable release tags」规则保护，不移动、不重建；用户 2026-11-25 决定改发 v3.2.23，v3.2.22 的功能随本版首次发出安装包。经过见 `changes/v3.2.22/release.md`「合并、标签与发布」与 `changes/v3.2.23/release.md`。
