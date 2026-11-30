@@ -526,6 +526,8 @@ A33 实现后（最终内容，同一基线）：第 10 次单测 `toolbox-row-s
 
 验证：`statement-pipeline-run.test.js`（改 4 条、新增 1 条）、`job-runner.test.js`（新增 1 条）、`index.test.js`（改 1 条、新增 1 条）。04、18、19 没有单独的用例（04 需要两个银行段写法不同的渠道，现有夹具只有一个银行段；18、19 是逐项追加与清理等待记录）。
 
+完整门禁（`npm run release-check`，基线 `feat/balance-check` `f1b9d000`，内容为上述 11 个修复之后的最终内容）：第 13 次单测 `toolbox-row-split.test.js` 1 项失败（10016/10021，报 `EXECUTION_SYSTEM_MEMORY_PRESSURE`，当时空闲内存最低约 71 MiB，与 §9、§12 记录的是同一类既有用例），未进入集成；腾出内存后第 14 次**通过**：单测 10017/10021（失败 0，其余为跳过），集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37、`renderer-lifecycle` 568/568，测试清单未改写，运行中空闲内存最低约 589 MiB。
+
 ## 10. 余额管理【导入余额】（2026-11-29 追加）
 
 ### 10.1 需求
