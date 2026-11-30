@@ -488,3 +488,28 @@ test('A 类多日任务的新账号：只在首日补入建起点，之后各天
   assert.ok(result.notes.includes('余额校验：一致 4，缺失已补入 1，无法校验 0'));
   assert.equal(result.resultMessage, '');
 });
+
+test('币种为空判失败：交易行没有币种、余额管理里留着币种为空的余额，都不交付', async (t) => {
+  const context = setup(t);
+  seed(context.storageRoot, A1, '2026-11-20', 100);
+  const before = seedsOf(context.storageRoot);
+  await rejects(
+    context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10], ['2026-11-21', A2, '', 5]] }),
+    'AUTOMATION_CURRENCY_INVALID',
+    /有 1 行的币种不是币种映射表里的英文代码（为空，明细第 3 行）.*币种为空时请为模板配置币种/
+  );
+  assert.deepEqual(seedsOf(context.storageRoot), before);
+
+  // 余额管理里历史上留下的空币种余额：会被逐日结转进余额账单，同样判失败并还原
+  const legacy = setup(t);
+  seed(legacy.storageRoot, A1, '2026-11-20', 100);
+  seed(legacy.storageRoot, A2, '2026-11-20', 50, '人工录入', '');
+  const legacyBefore = seedsOf(legacy.storageRoot);
+  await assert.rejects(
+    legacy.run({ billType: 'D', startDate: '2026-11-21' }),
+    (error) => error.code === 'AUTOMATION_BALANCE_CURRENCY_EMPTY'
+      && /余额账单里有 1 条余额的币种为空（\*\*\*\*0002）/.test(error.message) && !error.message.includes(A2)
+      && error.detailLines.join('\n').includes(`账号 ${A2}，2026-11-21`)
+  );
+  assert.deepEqual(seedsOf(legacy.storageRoot), legacyBefore);
+});

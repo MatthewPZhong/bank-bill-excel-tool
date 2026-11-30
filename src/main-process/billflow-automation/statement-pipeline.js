@@ -384,17 +384,19 @@ function assertDetailTransactions(transactions, { request, currencyCodes }) {
         + `${formatMissingRange(request.startDate, request.endDate)} 内`
     );
   }
-  if (Array.isArray(currencyCodes)) {
-    const codes = new Set(currencyCodes.map((code) => normalizeCell(code)).filter(Boolean));
-    const invalid = transactions.filter((row) => row.currency !== '' && !codes.has(row.currency));
-    if (invalid.length) {
-      const shown = [...new Set(invalid.map((row) => row.currency))].slice(0, 5).map((currency) => `「${currency}」`).join('、');
-      throw new AutomationTaskError(
-        'AUTOMATION_CURRENCY_INVALID',
-        `明细账单有 ${invalid.length} 行的币种不是币种映射表里的英文代码（${shown}，明细第 ${formatRowNumbers(invalid.map((row) => row.rowNumber))} 行），`
-          + '请补充币种映射或修正模板后再投递'
-      );
-    }
+  // 币种为空同样判失败（用户决定，A33）：没有币种的交易会生成没有币种的余额并交付出去
+  const codes = Array.isArray(currencyCodes)
+    ? new Set(currencyCodes.map((code) => normalizeCell(code)).filter(Boolean))
+    : null;
+  const invalid = transactions.filter((row) => row.currency === '' || (codes && !codes.has(row.currency)));
+  if (invalid.length) {
+    const shown = [...new Set(invalid.map((row) => row.currency))].slice(0, 5)
+      .map((currency) => (currency === '' ? '为空' : `「${currency}」`)).join('、');
+    throw new AutomationTaskError(
+      'AUTOMATION_CURRENCY_INVALID',
+      `明细账单有 ${invalid.length} 行的币种不是币种映射表里的英文代码（${shown}，明细第 ${formatRowNumbers(invalid.map((row) => row.rowNumber))} 行），`
+        + '请补充币种映射或修正模板（币种为空时请为模板配置币种）后再投递'
+    );
   }
 }
 
@@ -908,6 +910,19 @@ function createStatementPipeline({ runtime, createJournal = createStatementOutpu
           'AUTOMATION_BALANCE_EMPTY',
           `范围内的渠道在 ${formatMissingRange(request.startDate, request.endDate)} 没有可出余额的账号：`
             + '请确认模板已启用 Balance，或先在「设置 → 余额管理」补录各账号的余额'
+        );
+      }
+      // 余额账单里不能有币种为空的余额（A33）：余额管理里历史上留下的空币种记录会被逐日结转并交付出去
+      const emptyCurrencyRows = balance.rows.filter((row) => normalizeCell(row.currency) === '');
+      if (emptyCurrencyRows.length) {
+        throw new AutomationTaskError(
+          'AUTOMATION_BALANCE_CURRENCY_EMPTY',
+          `余额账单里有 ${emptyCurrencyRows.length} 条余额的币种为空（${summarizeAccounts(emptyCurrencyRows)}）：`
+            + '请在「设置 → 余额管理」把这些账号的余额改到正确的币种下或删除后再投递',
+          {
+            detailLines: emptyCurrencyRows.map((row) => `币种为空的余额：账号 ${row.merchantId}，${row.billDate}`),
+            logLines: emptyCurrencyRows.map((row) => `币种为空的余额：${describeAccount(row.merchantId, row.currency)}，${row.billDate}`)
+          }
         );
       }
       if (carried.unanchored.length) {
