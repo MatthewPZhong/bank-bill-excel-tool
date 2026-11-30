@@ -2390,6 +2390,12 @@ function markXlsxSourceEvidence(workbook, sheetName, sheet, range, specials) {
 
 // 文本单元格在 Excel 中会按公式计算：以 =、@ 开头，或以 +、- 开头但不是普通带符号数字（+ROW()、-A1 等）。
 //   普通带符号金额（+100、-1,234.56、-5%）与只有正负号的占位（-、--）照常比较。
+// Excel 的标准错误值（另存为 csv 时按显示文本写出）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
+const EXCEL_ERROR_LITERALS = new Set([
+  '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA', '#SPILL!', '#CALC!', '#FIELD!',
+  '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!', '#EXTERNAL!'
+]);
+
 function looksLikeSpreadsheetFormula(value) {
   const text = String(value == null ? '' : value).trim();
   if (!text) return false;
@@ -4161,6 +4167,9 @@ function readWorkbookRowsUnchecked(filePath, {
               }
               // 含替换字符（U+FFFD）的单元格不论本次解码是否有损都无法核对：文件里的替换字符可能是上游解码丢失后写入的
               else if (cell.includes('\uFFFD')) rowMarks.set(columnIndex, { unknownValue: '编码无法识别' });
+              // v3.2.24 余额校验（markTextSource）：Excel 把错误值另存为 csv 时写出显示文本（#N/A、#REF!），不能当成账号等取值
+              //   （release/v3.2.24 Codex 审查第 6 轮 P1 ⚠️ 资金口径）
+              else if (markTextSource && EXCEL_ERROR_LITERALS.has(cell.trim())) rowMarks.set(columnIndex, { excelError: cell.trim() });
             });
             if (rowMarks.size) specials.set(rowIndex, rowMarks);
           });
@@ -5014,27 +5023,68 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         .sort((left, right) => left - right).map((rawIndex) => rawIndex + firstRowNumber)
       : [];
     Object.defineProperty(matched, 'beyondRangeRowNumbers', { value: beyondRangeRowNumbers, enumerable: false });
-    // v3.2.24 余额校验（keepCellMarkedRows）：命中的表头之前、同一列位置上其余列名都吻合，不吻合的格都是错误值、没有结果的公式等
-    //   读不出原值的格：这一行很可能是首段表头（#REF!、公式没有缓存结果），读取从后一段表头开始会漏掉首段余额。余额校验据此
-    //   整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。不可枚举
-    const suspectHeaderRowNumbers = markedColumnsByRow
-      ? rowsForCollect.slice(0, matchedRowIndex).filter((row) => {
+    // v3.2.24 余额校验（keepCellMarkedRows）：表头以外像表头的行（release/v3.2.24 Codex 审查第 5、6 轮 P1 ⚠️ 资金口径），余额校验据此
+    //   整份拒绝。不可枚举：
+    //   - suspectHeaderRowNumbers：在某个起始列上其余列名都与模板吻合、不吻合的格都读不出原值（错误值、编码有损、没有结果的公式；
+    //     有计算结果的公式按读到的值算）的行——首段表头读不出（#REF!、公式没有缓存结果）时读取从后一段表头开始，漏掉首段余额；
+    //   - headerLayoutRowNumbers：含两个以上不同的模板列名、但不是按模板列序排在同一位置的行——命中的表头之前的（首段列序、
+    //     起始列或空列写法不同）会漏读首段；之后的（后一段调换了列序或换了起始列）会按前一段的列位置取错列。
+    //   命中的表头之前的行只在它与命中的表头之间还有其他内容时才算：相邻的是多行表头，没有漏读。汇总行及其后的行另行处理
+    const suspectHeaderRowNumbers = [];
+    const headerLayoutRowNumbers = [];
+    if (markedColumnsByRow) {
+      const width = normalizedExpectedHeaders.length;
+      const expectedNames = new Set(normalizedExpectedHeaders.filter(Boolean));
+      const unreadableAt = (row, columnIndex) => {
+        if (!row.markedColumns || !row.markedColumns.has(columnIndex)) return false;
+        const rowMarks = errorCells instanceof Map ? errorCells.get(row.rowNumber - firstRowNumber) : null;
+        const mark = rowMarks instanceof Map ? rowMarks.get(columnIndex) : null;
+        if (mark && typeof mark === 'object' && (mark.excelError !== undefined || mark.unknownValue !== undefined)) return true;
+        return normalizeCell(row.cells[columnIndex]) === '';
+      };
+      const brokenHeader = (row) => {
         if (!row.markedColumns) return false;
-        let matchedCount = 0;
-        let mismatchCount = 0;
-        const mismatchesUnreadable = normalizedExpectedHeaders.every((expected, headerIndex) => {
-          const columnIndex = matchedColumnIndex + headerIndex;
-          if (normalizeCell(row.cells[columnIndex]) === expected) {
-            if (expected) matchedCount += 1;
-            return true;
-          }
-          mismatchCount += 1;
-          return row.markedColumns.has(columnIndex);
-        });
-        return mismatchesUnreadable && mismatchCount > 0 && matchedCount > 0;
-      }).map((row) => row.rowNumber)
-      : [];
+        for (let start = 0; start + width <= Math.max(row.cells.length, width); start += 1) {
+          let matchedCount = 0;
+          let mismatchCount = 0;
+          const mismatchesUnreadable = normalizedExpectedHeaders.every((expected, headerIndex) => {
+            if (normalizeCell(row.cells[start + headerIndex]) === expected) {
+              if (expected) matchedCount += 1;
+              return true;
+            }
+            mismatchCount += 1;
+            return unreadableAt(row, start + headerIndex);
+          });
+          if (mismatchesUnreadable && mismatchCount > 0 && matchedCount > 0) return true;
+        }
+        return false;
+      };
+      const headerNameColumns = (row) => row.cells
+        .map((cell, columnIndex) => ({ name: normalizeCell(cell), columnIndex }))
+        .filter(({ name }) => expectedNames.has(name));
+      const namedHeaderLike = (row) => new Set(headerNameColumns(row).map(({ name }) => name)).size >= 2;
+      // 列名不在模板列序的位置上（调换了列序、换了起始列）
+      const misplacedNames = (row) => headerNameColumns(row).some(({ name, columnIndex }) => (
+        normalizedExpectedHeaders[columnIndex - matchedColumnIndex] !== name
+      ));
+      const headerKindOf = (row) => {
+        if (brokenHeader(row)) return 'broken';
+        return namedHeaderLike(row) ? 'layout' : '';
+      };
+      rowsForCollect.slice(0, matchedRowIndex).forEach((row, index) => {
+        const kind = headerKindOf(row);
+        if (!kind || !rowsForCollect.slice(index + 1, matchedRowIndex).some((between) => !headerKindOf(between))) return;
+        (kind === 'broken' ? suspectHeaderRowNumbers : headerLayoutRowNumbers).push(row.rowNumber);
+      });
+      const segmentHeaderRows = new Set([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
+      const summaryRowNumber = matched.summaryBreak ? matched.summaryBreak.rowNumber : Infinity;
+      rowsForCollect.slice(matchedRowIndex + 1).forEach((row) => {
+        if (segmentHeaderRows.has(row.rowNumber) || row.rowNumber >= summaryRowNumber) return;
+        if (namedHeaderLike(row) && misplacedNames(row)) headerLayoutRowNumbers.push(row.rowNumber);
+      });
+    }
     Object.defineProperty(matched, 'suspectHeaderRowNumbers', { value: suspectHeaderRowNumbers, enumerable: false });
+    Object.defineProperty(matched, 'headerLayoutRowNumbers', { value: headerLayoutRowNumbers, enumerable: false });
     notifyWorkbookRows([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
     return withReadFacts(matched);
   };

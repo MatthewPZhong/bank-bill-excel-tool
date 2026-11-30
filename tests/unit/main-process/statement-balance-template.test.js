@@ -240,6 +240,15 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
   })).buildBalanceCheckSession(['/a/sheet.xlsx']);
   assert.equal(duplicateHeader.error.errorCode, 'BALANCE_CHECK_HEADER_DUPLICATE');
   assert.match(duplicateHeader.error.message, /「余额」在第 4、5 列/);
+  // release/v3.2.24（Codex 审查第 6 轮 P1）：另一段表头调换了列序或换了起始列时整份拒绝
+  const layoutChanged = loadMainFunctions(names, deps({
+    buildBalanceCheckMappedRows: () => Object.defineProperty(
+      Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }),
+      'headerLayoutRowNumbers', { value: [3], enumerable: false }
+    )
+  })).buildBalanceCheckSession(['/a/sheet.xlsx']);
+  assert.equal(layoutChanged.error.errorCode, 'BALANCE_CHECK_HEADER_LAYOUT_CHANGED');
+  assert.match(layoutChanged.error.message, /第 3 行看起来是另一段表头/);
   // release/v3.2.24（Codex 审查第 2 轮 P1）：首个汇总行之后，第一列只是带汇总标签字样的行算汇总行之后的内容，整份拒绝；
   //   单独的汇总标签行照常略过
   const { isStandaloneSummaryLabel } = require('../../../src/main-process/balance-check');

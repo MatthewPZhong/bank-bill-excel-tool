@@ -282,6 +282,8 @@ function buildMappedRows({
     beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
     // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
     suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
+    // v3.2.24 余额校验：含两个以上模板列名、但列序或位置与命中的表头不同的行（见 readers.js headerLayoutRowNumbers）
+    headerLayoutRowNumbers: sourceHeaderLayoutRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
@@ -323,7 +325,10 @@ function buildMappedRows({
       // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）、文本型工作簿的单元格原文与数值的显示文本，
       //   见下方 collectBalanceStatementUnreadableFields；只有这类单元格的行不按空行略过（keepCellMarkedRows）。
       //   余额账单只读第一个工作表，其余工作表不解析（onlyTargetSheet）
-      ...(balanceStatement ? { includeCellMarks: true, includeTextSourceMarks: true, keepCellMarkedRows: true, onlyTargetSheet: true } : {})
+      //   各分段表头的整行（includeHeaderRows）：取值列在模板表头范围以外还有同名列时同样无法确定取哪一列（Codex 审查第 6 轮）
+      ...(balanceStatement ? {
+        includeCellMarks: true, includeTextSourceMarks: true, keepCellMarkedRows: true, onlyTargetSheet: true, includeHeaderRows: true
+      } : {})
     }
   );
   const sourceHeaders = sourceRows[0] || [];
@@ -2435,22 +2440,38 @@ function buildMappedRows({
     }
     Object.defineProperty(mappedRows, 'headerUnverifiedRowNumbers', { value: headerUnverifiedRowNumbers, enumerable: false });
     // 取值引用的列名在表头里不止一列（两列都叫「余额」）：按列名只取最左边一列，模板里选的可能是另一列（期初、期末余额），
-    //   由调用方整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。列号为物理列（从 1 起）。不可枚举
+    //   由调用方整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。按各分段表头的整行核对：模板表头范围以外的同名列
+    //   （银行在原余额列前插入同名的期初余额列）同样算（第 6 轮）。列号为物理列（从 1 起）。不可枚举
+    const fullHeaderRows = Array.isArray(sourceHeaderRows) && sourceHeaderRows.length ? sourceHeaderRows : [sourceHeaders];
+    const fullHeaderOffset = Array.isArray(sourceHeaderRows) && sourceHeaderRows.length ? sourceHeaderColumnOffset : sourceColumnOffset;
     const duplicateHeaderColumns = [];
+    const reportedDuplicates = new Set();
     const checkedNames = new Set();
     balanceStatementSourcePlans.forEach(({ plan }) => {
       balanceStatementPlanIndexes(plan).forEach((index) => {
         const name = normalizeCell(sourceHeaders[index]);
         if (!name || checkedNames.has(name)) return;
         checkedNames.add(name);
-        const columns = [];
-        sourceHeaders.forEach((header, headerIndex) => {
-          if (normalizeCell(header) === name) columns.push(sourceColumnOffset + headerIndex + 1);
+        fullHeaderRows.forEach((headerRow) => {
+          const columns = [];
+          (Array.isArray(headerRow) ? headerRow : []).forEach((header, headerIndex) => {
+            if (normalizeCell(header) === name) columns.push(fullHeaderOffset + headerIndex + 1);
+          });
+          const reportKey = JSON.stringify([name, columns]);
+          if (columns.length > 1 && !reportedDuplicates.has(reportKey)) {
+            reportedDuplicates.add(reportKey);
+            duplicateHeaderColumns.push({ name, columns });
+          }
         });
-        if (columns.length > 1) duplicateHeaderColumns.push({ name, columns });
       });
     });
     Object.defineProperty(mappedRows, 'duplicateHeaderColumns', { value: duplicateHeaderColumns, enumerable: false });
+    // 含两个以上模板列名、但列序或位置与命中的表头不同的行：另一段表头调换了列序、换了起始列，按命中表头的列位置会取错列或
+    //   漏读一段（Codex 审查第 6 轮 P1 ⚠️ 资金口径）。不可枚举
+    Object.defineProperty(mappedRows, 'headerLayoutRowNumbers', {
+      value: Array.isArray(sourceHeaderLayoutRowNumbers) ? sourceHeaderLayoutRowNumbers.filter((rowNumber) => Number.isInteger(rowNumber)) : [],
+      enumerable: false
+    });
   }
   // v3.2.22：原表表头以下的非空行数（读取器在截取模板列宽、遇汇总行截断之前统计，见 readers.js rowsBelowHeader；
   //   之后的预处理过滤、拆分 / 合并、合计行处理也都不影响它）。映射后没有行时据此区分「原表只有表头」与

@@ -16495,6 +16495,22 @@ function buildBalanceCheckSession(inputFilePaths) {
           }
         };
       }
+      // 另一段表头调换了列序或换了起始列（两段账单拼在一起）：按第一段的列位置会取错列或漏读一段，整份拒绝
+      //   （release/v3.2.24 Codex 审查第 6 轮 P1 ⚠️ 资金口径）
+      const headerLayoutRows = Array.isArray(mappedRows.headerLayoutRowNumbers) ? mappedRows.headerLayoutRowNumbers : [];
+      if (headerLayoutRows.length > 0) {
+        return {
+          error: {
+            step: BALANCE_CHECK_IMPORT_STEP,
+            message: `文件「${path.basename(filePath)}」第 ${headerLayoutRows.slice(0, 10).join('、')}${headerLayoutRows.length > 10 ? ' 等' : ''} 行`
+              + '看起来是另一段表头，但列的顺序或位置与余额账单模板不同（可能是几段账单拼在了一起），按模板的列位置读取会取错列或漏读一段。'
+              + '请把各段拆成单独的文件，或调整成与模板相同的列顺序后重新导入。已取消本次导入。',
+            errorCode: 'BALANCE_CHECK_HEADER_LAYOUT_CHANGED',
+            context: { fileName: path.basename(filePath), headerRowNumbers: headerLayoutRows.slice(0, 10) },
+            accountValues: summaryAccountValues()
+          }
+        };
+      }
       // 读取在汇总标签（总收入笔数等）处停止：其后模板列里还有内容时，无法确认是不是余额，整份拒绝，不当成空行略过。
       const summaryBreak = mappedRows.summaryBreak;
       // 第一列只是带有汇总标签字样（如备注「本月总收入金额调整」）、不是单独的汇总标签：可能是一条余额，整份拒绝，不略过

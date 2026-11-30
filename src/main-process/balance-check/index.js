@@ -686,7 +686,9 @@ function runBalanceCheck({
     }
     const key = fileKeyOf(item);
     if (!pendingByFile.has(key)) pendingByFile.set(key, { bankName: item.bankName, entries: [] });
-    pendingByFile.get(key).entries.push({ index, item, currency: spellings.size === 1 ? [...spellings][0] : item.currency });
+    // 传余额账单的币种代码：写法由写入前重读到的文件确定（appendMissingBalanceSeedRecords），初读之后该账号的旧记录被删掉时
+    //   写代码本身，不沿用初读时的写法（release/v3.2.24 Codex 审查第 6 轮 P2）
+    pendingByFile.get(key).entries.push({ index, item, currency: item.currency });
   });
 
   // 某个余额文件写入失败时，此前已写完的文件不回滚（各文件独立、重跑幂等）：随错误带出，调用方照常写活动日志。

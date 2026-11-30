@@ -303,7 +303,8 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
       filePath,
       `补入前的备份：${backupPath}`,
       '上一次补入余额时中断（或另一台电脑正在补入同一银行），余额种子文件可能不完整，本次没有改动该文件；'
-        + '确认没有其他电脑正在补入后，核对余额种子文件，内容完整就删除备份，不完整就用备份覆盖它，然后重试'
+        + '确认没有其他电脑正在补入后，先另存一份当前的余额种子文件，再与备份逐条对比：当前文件完整就删除备份；不完整再用备份覆盖它，'
+        + '并把当前文件里有、备份里没有的记录（之后生成、补录写入的）在「设置 → 余额管理」中补回，然后重试'
     );
   }
   if (fs.existsSync(pendingBackupPath)) {
@@ -334,6 +335,18 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
           + '请不要删除它，只删除这个标记，然后重试'
       );
     }
+    // 标记是空的或只写了一部分（改写标记时中断）：可能是首次补入已写完余额、正在改写标记，也可能是备份刚开始写，无法确认
+    //   上一次补入进行到哪一步（release/v3.2.24 Codex 审查第 6 轮 P3）
+    if (markerText !== null && markerText !== NEW_BALANCE_SEED_FILE_MARKER && markerText !== COMPLETED_NEW_BALANCE_SEED_FILE_MARKER
+      && (markerText.trim() === '' || NEW_BALANCE_SEED_FILE_MARKER.startsWith(markerText)
+        || COMPLETED_NEW_BALANCE_SEED_FILE_MARKER.startsWith(markerText))) {
+      throw unsafeBalanceSeedFileError(
+        filePath,
+        `「写入中」标记：${pendingBackupPath}`,
+        '上一次补入余额留下的「写入中」标记不完整，无法确认上一次补入进行到哪一步，余额种子文件可能已被改动。确认没有其他电脑正在补入后，'
+          + '先另存一份余额种子文件（如有）并在「设置 → 余额管理」核对该银行的余额记录，确认无误后再删除这个标记，然后重试'
+      );
+    }
     if (markerText === NEW_BALANCE_SEED_FILE_MARKER) {
       // 中断后余额种子文件可能已被制作网银账单、补录加了记录：先核对，不直接删除（Codex 审查第 1 轮 P1）
       throw unsafeBalanceSeedFileError(
@@ -356,10 +369,16 @@ function readBalanceSeedFileStrict(storageRoot, bankName) {
     content = fs.readFileSync(filePath);
   } catch (error) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return { records: [], content: null };
-    throw new FileValidationError('FILE_READ', '本地余额种子文件损坏，请检查或删除后重试', {
-      context: { balanceSeedFilePath: filePath },
-      detailLines: [`余额种子文件：${filePath}`]
-    });
+    // 读不到文件（被占用、没有权限等）不等于文件损坏：还没有读到内容，不提示删除（release/v3.2.24 Codex 审查第 6 轮 P2）
+    throw new FileValidationError(
+      'FILE_READ',
+      `读取余额种子文件失败（${error && error.message ? error.message : String(error)}），文件可能被其他程序占用或没有访问权限，`
+        + '本次没有改动该文件；请关闭占用它的程序、确认有访问权限后重试，不要删除该文件',
+      {
+        context: { balanceSeedFilePath: filePath },
+        detailLines: [`余额种子文件：${filePath}`]
+      }
+    );
   }
   // 文件开头有 UTF-8 BOM：严格解码会去掉它、读得出记录，余额管理与制作网银账单的读取（readBalanceSeedRecords）却读不了，
   //   两边对同一份文件的理解不同（Codex 审查第 10 轮）

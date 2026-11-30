@@ -224,6 +224,60 @@ test('余额账单表头：取值列同名时列出物理列号；首段表头�
   assert.deepEqual(map(await segmented('normal.xlsx', '账号')).headerUnverifiedRowNumbers, []);
 });
 
+// release/v3.2.24（Codex 审查第 6 轮 P1 ⚠️ 资金口径）：模板表头范围以外的同名取值列、另一段表头调换列序或换了起始列、首段表头在
+//   另一起始列上读不出、csv 里另存出的 Excel 错误值；相邻的多行表头不算漏读
+test('余额账单表头：范围外同名列、列序不同的分段表头、csv 错误值；相邻多行表头照常读取', (t) => {
+  const { buildMappedRows } = require('../../../../src/backend/file-service');
+  const dir = tempDir(t);
+  const headers = ['账号', '币种', '日期', '余额'];
+  const csv = (name, lines) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, `\uFEFF${lines.join('\n')}\n`, 'utf8');
+    return file;
+  };
+  const map = (file) => buildMappedRows({
+    inputFilePath: file,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: headers,
+    balanceStatement: true
+  });
+  // 银行在原余额列前插入同名的期初余额列：模板只取前 4 列，第 5 列同名
+  assert.deepEqual(map(csv('wider.csv', ['账号,币种,日期,余额,余额', 'AC1,USD,2026-11-26,110,90'])).duplicateHeaderColumns,
+    [{ name: '余额', columns: [4, 5] }]);
+  // 第二段调换了日期、余额的列序
+  const swapped = map(csv('swapped.csv', ['账号,币种,日期,余额', 'AC1,USD,2026-11-26,110', '账号,币种,余额,日期', 'AC1,USD,125,2026-11-27']));
+  assert.deepEqual([swapped.headerLayoutRowNumbers, swapped.headerUnverifiedRowNumbers], [[3], []]);
+  // 第二段从 B 列开始
+  assert.deepEqual(map(csv('shifted.csv', ['账号,币种,日期,余额', 'AC1,USD,2026-11-26,110', ',账号,币种,日期,余额', ',AC2,USD,2026-11-26,90']))
+    .headerLayoutRowNumbers, [3]);
+  // 首段在 A 列、表头第一格是另存出的 #REF!；第二段从 B 列开始
+  const broken = map(csv('broken.csv', ['#REF!,币种,日期,余额', 'AC1,USD,2026-11-26,110', ',账号,币种,日期,余额', ',AC2,USD,2026-11-26,90']));
+  assert.deepEqual([broken.headerUnverifiedRowNumbers, broken.headerLayoutRowNumbers], [[1], []]);
+  // 模板表头中间有空列：首段省略空列、第二段保留空列时读取从第二段开始，首段按列序不同的表头整份拒绝（B186）
+  const blankColumnFile = csv('blank-column.csv', ['账号,币种,日期,余额', 'AC1,USD,2026-11-26,110', '账号,,币种,日期,余额', 'AC2,,USD,2026-11-26,90']);
+  const blankColumn = buildMappedRows({
+    inputFilePath: blankColumnFile,
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Balance'],
+    mappingByField: { MerchantId: '账号', Currency: '币种', BillDate: '日期', Balance: '余额' },
+    accountMappingByBankId: {},
+    currencyMappings: [],
+    expectedSourceHeaders: ['账号', '', '币种', '日期', '余额'],
+    balanceStatement: true
+  });
+  assert.deepEqual(blankColumn.headerLayoutRowNumbers, [1]);
+  // 相邻的多行表头：没有漏读的行，照常读取
+  const twoRows = map(csv('two-rows.csv', ['账号,币种,日期,期初余额', '账号,币种,日期,余额', 'AC1,USD,2026-11-26,110']));
+  assert.deepEqual([twoRows.headerUnverifiedRowNumbers, twoRows.headerLayoutRowNumbers, twoRows.duplicateHeaderColumns], [[], [], []]);
+  assert.deepEqual(twoRows.rowMetas.map((meta) => meta.unreadableFields || []), [[]]);
+  // 账号格是另存出的 #N/A：记为无法确认，不当成账号
+  const errorAccount = map(csv('error-account.csv', ['账号,币种,日期,余额', '#N/A,USD,2026-11-26,110', 'AC2,USD,2026-11-26,90']));
+  assert.deepEqual(errorAccount.rowMetas.map((meta) => (meta.unreadableFields || []).map((item) => [item.field, /错误值/.test(item.reason)])),
+    [[['MerchantId', true]], []]);
+});
+
 // release/v3.2.24（Codex 审查第 4 轮 P2）：表头格是有计算结果的公式、结果与列名一致时不判为无法确认，与数据格同一口径
 test('余额账单表头：有计算结果且与列名一致的公式表头照常读取', async (t) => {
   const ExcelJS = require('exceljs');

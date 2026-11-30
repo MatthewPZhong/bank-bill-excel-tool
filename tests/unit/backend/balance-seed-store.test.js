@@ -780,6 +780,31 @@ test.describe('appendMissingBalanceSeedRecords / readBalanceSeedRecordsStrict（
     assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'), (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE');
   });
 
+  // release/v3.2.24（Codex 审查第 6 轮 P2/P3）：空的「写入中」标记按阶段未知处理；残留备份提示先另存当前文件；读不到余额文件时
+  //   不提示删除
+  test('恢复提示：空标记按阶段未知、残留备份先另存核对、读不到文件时不提示删除', (t) => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const pendingPath = getBalanceSeedPendingBackupPath(filePath);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(pendingPath, '', 'utf8');
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /标记不完整/.test(error.message) && !/没有被改动/.test(error.message));
+    fs.rmSync(pendingPath);
+    fs.writeFileSync(getBalanceSeedBackupPath(filePath), '[]', 'utf8');
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'BALANCE_SEED_FILE_UNSAFE' && /先另存一份当前的余额种子文件/.test(error.message));
+    fs.rmSync(getBalanceSeedBackupPath(filePath));
+    fs.writeFileSync(filePath, '[]', 'utf8');
+    const originalRead = fs.readFileSync;
+    t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+      if (target === filePath) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      return originalRead(target, ...rest);
+    });
+    assert.throws(() => readBalanceSeedRecordsStrict(tmpRoot, '工商'),
+      (error) => error.code === 'FILE_READ' && /permission denied/.test(error.message) && /不要删除/.test(error.message)
+        && !/损坏/.test(error.message));
+  });
+
   // release/v3.2.24（Codex 审查第 5 轮 P2）：「写入中」标记读不出来时，不断言余额种子文件没有被改动
   test('「写入中」标记读不出来：提示先另存核对，不按没写完的备份处理', (t) => {
     const filePath = getBalanceSeedFilePath(tmpRoot, '工商');

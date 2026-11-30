@@ -34,13 +34,6 @@
 - **关闭条件**：余额校验读 csv 时对裸日期序号按日期系统未知处理（与余额补录文件同一规则，提示改成明确的日历日期）；补 csv 日期序号的回归。
 - **目标版本**：未定
 
-### B186（P2 · 已知问题）余额校验：分段表头一段省略、一段保留模板里的空列时，首段被跳过
-
-- **来源**：2026-11-29 `release/v3.2.24` Codex 审查第 5 轮 P2（`src/backend/file-service/readers.js` 表头定位 `headerCandidates`）。
-- **影响**：模板表头中间有空列时，表头定位先在全表找保留空列的写法、再退回省略空列的写法。首段省略空列、次段保留空列时直接从次段开始，首段余额不读、也不计入忽略行数（资金口径：漏校验、漏补入）。需要同一文件里两段表头的空列写法不同。
-- **关闭条件**：按物理行同时匹配两种写法、逐段确定列位置，或遇到混排时整份拒绝；补混排分段表头的回归。
-- **目标版本**：未定
-
 ### B185（P2 · 已知问题）余额附加值删除或改小后，余额校验与制作网银账单仍按当前附加值扣回历史余额（资金口径 · 须人工复核）
 
 - **来源**：2026-11-29 `release/v3.2.24` Codex 审查第 5 轮 P1（`src/main-process/balance-check/index.js` 比对扣回、`statementSeedOriginalBalance`）。余额种子只保存叠加附加值后的余额，不保存实际计入的附加值；扣回按当前的附加值配置计算。v3.2.23 制作网银账单取上一日原值已是同一假设；spec 已登记反方向（事后补录附加值）的边界。
@@ -1142,13 +1135,21 @@
 
 ## 已完成
 
+### B186（P2 · 已知问题）余额校验：分段表头一段省略、一段保留模板里的空列时，首段被跳过
+
+- **来源**：2026-11-29 `release/v3.2.24` Codex 审查第 5 轮 P2（`src/backend/file-service/readers.js` 表头定位 `headerCandidates`）。
+- **影响**：模板表头中间有空列时，表头定位先在全表找保留空列的写法、再退回省略空列的写法。首段省略空列、次段保留空列时直接从次段开始，首段余额不读、也不计入忽略行数（资金口径：漏校验、漏补入）。需要同一文件里两段表头的空列写法不同。
+- **关闭条件**：按物理行同时匹配两种写法、逐段确定列位置，或遇到混排时整份拒绝；补混排分段表头的回归。
+- **目标版本**：未定
+- **关闭**：v3.2.24。`release/v3.2.24` Codex 审查第 6 轮：余额校验识别表头以外像表头的行（`readers.js` `headerLayoutRowNumbers`）——命中的表头之前含两个以上模板列名、且与命中的表头之间还有内容的行（首段列序、起始列或空列写法不同）整份拒绝（`BALANCE_CHECK_HEADER_LAYOUT_CHANGED`），不再静默跳过首段。回归：`tests/unit/backend/file-service/balance-statement-cell-marks.test.js`「范围外同名列、列序不同的分段表头」。
+
 ### B173（P2 · 残留风险）余额校验读取银行文件：读取库对少见但合法的写法仍可能静默读错
 
 - **来源**：2026-11-29 `feat/balance-check`（v3.2.24 暂定）Codex 审查第 3–10 轮。共 32 个 P1 中约 18 个是读取库（SheetJS）对少见写法静默读错或漏读（合并单元格、数组公式、`<c` 后换行、继承的数字格式、字符引用、无 BOM 的分隔符 `.xls` 等），逐个拦截；第 10 轮起 xlsx 工作表写法无法核对时整份拒绝（`BALANCE_CHECK_SHEET_UNVERIFIED`）。用户 2026-11-29 选择保持现有支持的格式、继续逐个修补，未改为只收可完整核对原文的白名单格式。
 - **影响**：余额校验会把缺失的记录自动补入余额管理，补入记录是之后制作网银账单的余额锚点（B170）；读取库对尚未覆盖的写法读错账号、币种、日期或余额时，可能补入错误记录。xls（二进制）、网页表格、SpreadsheetML、ODS 等格式没有逐格核对原文的白名单检查，残留风险高于 xlsx。
 - **关闭条件**：二选一——改为白名单（只收能完整核对原文的 xlsx 与带 UTF-8 BOM 的 csv，其余提示另存为 xlsx），或把补入改为用户确认后才写入；任一方案落地并补回归后关闭。
 - **目标版本**：未定
-- **关闭**：v3.2.24。`release/v3.2.24` Codex 审查第 3 轮 P1 不收敛（各轮 12 / 7 / 14 个，第 3 轮 14 个中 6 个来自网页表格 `.xls` 与 ODS），用户 2026-11-29 选择「收窄格式并放宽标准」：余额校验导入只收 OOXML 工作簿（xlsx / xlsm）与带 UTF-8 BOM 的 `.csv`，按文件内容判断，其余提示另存为 xlsx（`readers.js` `classifyBalanceStatementSource`、`main.js` `matchBalanceCheckFiles`，错误码 `BALANCE_CHECK_FORMAT_UNSUPPORTED`）。回归：`tests/unit/backend/file-service/balance-statement-cell-marks.test.js`「余额账单格式」、`tests/unit/main-process/statement-balance-template.test.js`「不是 xlsx 或带 BOM 的 csv」、`scripts/integration/statement-balance-check.js` Step8。xlsx 与 csv 内仍能复现的静默读错按具体问题另行登记或修复
+- **关闭**：v3.2.24。`release/v3.2.24` Codex 审查第 3 轮 P1 不收敛（各轮 12 / 7 / 14 个，第 3 轮 14 个中 6 个来自网页表格 `.xls` 与 ODS），用户 2026-11-29 选择「收窄格式并放宽标准」：余额校验导入只收 xlsx（OOXML 工作簿；第 4 轮起 xlsm 不收）与带 UTF-8 BOM 的 `.csv`，按文件内容判断，其余提示另存为 xlsx（`readers.js` `classifyBalanceStatementSource`、`main.js` `matchBalanceCheckFiles`，错误码 `BALANCE_CHECK_FORMAT_UNSUPPORTED`）。回归：`tests/unit/backend/file-service/balance-statement-cell-marks.test.js`「余额账单格式」、`tests/unit/main-process/statement-balance-template.test.js`「不是 xlsx 或带 BOM 的 csv」、`scripts/integration/statement-balance-check.js` Step8；提交 `5b1aa298`、`6e00168f`。xlsx 与 csv 内仍能复现的静默读错按具体问题另行登记或修复
 
 ### B166（P2 · 待核验）网银多模板写出回滚：Windows 实机「导出文件被占用后覆盖导入」复现未做（资金口径 · 须人工复核）
 

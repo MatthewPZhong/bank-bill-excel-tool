@@ -393,6 +393,20 @@ test('补入按写入前重读到的币种写法：比对后出现 usd 时写 us
   assert.deepEqual([previous.billDate, previous.endBalance], ['2026-11-26', 110]);
 });
 
+// release/v3.2.24（Codex 审查第 6 轮 P2 ⚠️ 资金口径）：初读时该账号只有 usd，写入前重读时这条已被删掉：写余额账单的代码 USD，
+//   不沿用初读时的写法
+test('补入写法只按写入前重读：初读有 usd、写入前已删掉时写 USD', (t) => {
+  const storageRoot = createStorage(t);
+  const { results, written } = runBalanceCheck({
+    items: itemsOf([statementRow('2026-11-26', '6222', 'USD', 110)]),
+    storageRoot,
+    readSeeds: () => [{ merchantId: '6222', currency: 'usd', billDate: '2026-11-25', endBalance: 100, generationMethod: '账单里的余额' }]
+  });
+  assert.equal(results[0].status, BALANCE_CHECK_STATUS.added);
+  assert.deepEqual(written.map((record) => record.currency), ['USD']);
+  assert.doesNotMatch(results[0].note, /已有的写法/);
+});
+
 test('只补缺失：余额管理没有的记录补入为「余额账单」，已有记录不改；重复运行不重复写入', (t) => {
   const storageRoot = createStorage(t);
   seed(storageRoot, '6222', 'USD', '2026-11-26', 100, '账单里的余额');

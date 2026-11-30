@@ -25,7 +25,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 
 币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，主进程总是读取映射表）：只由字母组成的写法在行映射里不查表，这里不放行；命中的按大写代码查重、比对；补入沿用余额文件里该账号已有的币种写法（按写入前重读到的文件确定，制作网银账单按写法区分账户），没有已有记录时写大写代码，已有多种写法时不补入（release/v3.2.24 Codex 审查第 4、5 轮）。
 
-表头核对（release/v3.2.24 Codex 审查第 2–5 轮）：表头行有无法确认原值的格（`headerUnverifiedRowNumbers`，含命中表头之前疑似首段表头、但有错误值或没有结果公式的行，见读取层 `suspectHeaderRowNumbers`）、取值引用的列名在表头里不止一列（`duplicateHeaderColumns`）时整份拒绝。
+表头核对（release/v3.2.24 Codex 审查第 2–6 轮）：表头行有无法确认原值的格（`headerUnverifiedRowNumbers`，含疑似另一段表头、但有读不出原值的格的行，见读取层 `suspectHeaderRowNumbers`）、含两个以上模板列名但列序或位置不同的行（`headerLayoutRowNumbers`）、取值引用的列名在各段表头整行里不止一列（`duplicateHeaderColumns`）时整份拒绝；命中的表头之前的疑似表头只在与命中的表头之间还有内容时才算。csv 里恰好等于 Excel 标准错误值的格按错误值标记（读取层 `markTextSource`）。
 
 模板识别：明细账单模板与余额账单模板（`templates.template_type = 'balance'`，必须是渠道子模板）放在一起按表头识别，取最精确的命中后按模式取用（`matchFileToTemplatesByType`）；最精确的命中属于另一类时不读入、提示切换模式。制作网银账单的导入同样处理。
 
