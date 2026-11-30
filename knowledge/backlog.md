@@ -63,13 +63,6 @@
 - **关闭条件**：用清结算系统导出的真实「银行原始日终余额信息」在「设置 → 余额管理」对一个渠道导入一次，核对确认框里的新增 / 替换 / 相同 / 未导入与预期一致，导入后余额管理的记录与文件一致；并由用户过目 spec §10.3 的 F1–F8 与 §10.5
 - **目标版本**：v3.2.25 发布前
 
-### B193（P3 · 待核验）`feat/billflow-automation` 合入 release 时可能要补登架构策略历史
-
-- **来源**：2026-11-29 `feat/billflow-automation`。设置弹窗边界 `renderer-dialog-app-settings` 的 `allowedApiFields.ui` 新增 `mountAiSettings`（放宽），`architecture/boundaries.json` 的 policyChanges 以分支基线 `31173141`（当时 `feat/balance-check` 的末端）登记了一条，本分支上 `npm run check:architecture` 通过
-- **影响**：`feat/balance-check` 在 `31173141` 之后还有提交、或 release 侧有其他提交持有旧集合时，合入后 ARCH-POLICY-HISTORY 会对这些提交报错
-- **关闭条件**：合入本轮 release 后跑 `npm run check:architecture`；有报错时按各组头提交补登 policyChanges（`from` 取该头提交里的旧值）
-- **目标版本**：合入 release 时
-
 ### B192（P2 · 待核验）Billflow 自动化的资金口径待人工复核（无交易结转、A 类校验回滚、自动去重等）
 
 - **来源**：2026-11-29 `feat/billflow-automation`（v3.2.25 暂定），spec `changes/v3.2.25/feat/billflow-automation/spec.md` §7 第 1–10 项、A13–A18。自动化无人逐笔过目：没有交易的账号按「上一日银行原值 + 截至当日余额附加值」结转（生成方式持久化为「通过发生额计算」并带结转标记）；账号范围取余额管理已有记录；断档一律失败；A 类校验不一致整体回滚、新账号按「余额账单」补入；重复账单按规则自动去重；内容不同的重新投递先撤回上一次写入的余额；余额账单里银行原值口径的记录按「原值 + 附加值」输出（月度余额导出仍是原值照出）；币种未匹配、账号长数字无法核对时比界面更严（判失败）
@@ -1212,6 +1205,14 @@
 - **触发实施**：下次新增场景算法（C4 / C5 等新场景类）时一并加
 
 ## 已完成
+
+### B193（P3 · 待核验）`feat/billflow-automation` 合入 release 时可能要补登架构策略历史
+
+- **来源**：2026-11-29 `feat/billflow-automation`。设置弹窗边界 `renderer-dialog-app-settings` 的 `allowedApiFields.ui` 新增 `mountAiSettings`（放宽），`architecture/boundaries.json` 的 policyChanges 以分支基线 `31173141`（当时 `feat/balance-check` 的末端）登记了一条，本分支上 `npm run check:architecture` 通过
+- **影响**：`feat/balance-check` 在 `31173141` 之后还有提交、或 release 侧有其他提交持有旧集合时，合入后 ARCH-POLICY-HISTORY 会对这些提交报错
+- **关闭条件**：合入本轮 release 后跑 `npm run check:architecture`；有报错时按各组头提交补登 policyChanges（`from` 取该头提交里的旧值）
+- **目标版本**：合入 release 时
+- **关闭**：v3.2.24。`release/v3.2.24` 合入 `feat/billflow-automation`（`78b7775e`）后 `npm run check:architecture` 报 25 条 ARCH-POLICY-HISTORY：`renderer-dialog-app-settings` 14 条（`ui.mountAiSettings`），`renderer-dialog-balance-management` 11 条（billflow 另一处放宽 `balanceSeeds.importPreview` / `importApply`，以 `ddd3f232` 登记）。按各组头提交补登 3 条 policyChanges：`51169562`（fix 分支侧）的 app-settings，`6e501e3c`（release 侧合入前）的 app-settings 与 balance-management，`from` 取该头提交里的旧值；复跑通过。
 
 ### B198（P1 · 待决策）Billflow 自动化：A 类多日任务的新账号、币种为空的口径待定（资金口径 · 须人工复核）
 
