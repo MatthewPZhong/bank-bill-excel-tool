@@ -2,6 +2,8 @@
 
 v3.2.25 起，本软件可以无人值守地为 Billflow（AI 团队的账单自动下载软件）制作网银明细、余额账单：Billflow 把任务投到交换目录的 `inbox`，本模块读取后生成账单，把成品与回执写到 `outbox`。需求、决策与资金口径见 [spec](../../../changes/v3.2.25/feat/billflow-automation/spec.md)；本文只说明现行结构与维护入口。
 
+给 Billflow 一方看的对接说明（取件、回执、投递要求与待确认问题）：[docs/BILLFLOW_INTEGRATION.md](../../../docs/BILLFLOW_INTEGRATION.md)。对外行为变化时一并更新。
+
 ## 开关与配置
 
 - 入口在「设置 → AI设置 → 自动化」：`启用` 勾选框（主库设置 `automation_enabled`，缺省关闭）、`活动日志`【打开日志】、`银行对照`【维护】。未勾选时不扫描交换目录。

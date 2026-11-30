@@ -455,6 +455,10 @@ D3 取代对话中最初选定的“表头匹配 + 名称兜底”：一个银�
 
 A32 实现后再跑一次（第 9 次，同一基线，内容为上述修复 + A32）：**通过**。单测 9999/10003（失败 0，其余为跳过）；集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37；测试清单未改写。运行中空闲内存最低约 51 MiB。
 
+A33 实现后（最终内容，同一基线）：第 10 次单测 `toolbox-row-split.test.js` 2 项失败（9998/10004，报 `EXECUTION_SYSTEM_MEMORY_PRESSURE`，当时空闲内存最低约 55 MiB，与 §9 记录的是同一类既有用例），未进入集成；腾出内存后第 11 次**通过**：单测 10000/10004（失败 0，其余为跳过），集成 96 个脚本全部通过，其中 `billflow-automation` 95/95、`balance-seed-management-import` 37/37，测试清单未改写，运行中空闲内存最低约 570 MiB。
+
+给 Billflow 的对接说明见 `docs/BILLFLOW_INTEGRATION.md`（按本分支的实现写；`release/v3.2.24` 尚未包含本功能）。
+
 ## 10. 余额管理【导入余额】（2026-11-29 追加）
 
 ### 10.1 需求
