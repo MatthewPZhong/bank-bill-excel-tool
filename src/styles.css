@@ -1601,16 +1601,8 @@ select {
   margin: 0 auto;
 }
 
-.manager-big-account-cell {
-  max-width: 250px;
-}
-
-.manager-big-account-summary {
-  display: block;
-  max-width: 250px;
+.manager-template-type-cell {
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .add-row td {

@@ -391,7 +391,9 @@ const modalHost = window.__modalHost.createModalHost({
 });
 const modalBridge = window.__modalBridge.createModalBridge({
   host: modalHost,
-  getOwner: () => state.currentModule || 'application'
+  getOwner: () => state.currentModule || 'application',
+  // v3.2.24：余额校验期间打开的任何弹窗（含全局【设置】）都可能让主进程清掉或替换报错文件，见 statement 控制器
+  onOpenRoot: () => statementController?.noteModalOpened?.()
 });
 function disposeApplication() {
   if (applicationDisposed) return;
@@ -423,11 +425,19 @@ const configurationServices = window.ConfigurationServices.createConfigurationSe
   channelsApi: { list: window.desktopApi.statementChannels.list },
   reportError: error => console.warn('配置刷新失败：', error)
 });
+// v3.2.24（Codex 审查第 6 轮）：删除模板、渠道成功时主进程同时清除待补录余额任务（template:delete、channel:delete），
+//   通知网银账单页：余额校验期间删除过的，切回制作网银账单时不恢复旧的待补录入口
+const noteManualBalancePromptCleared = (result) => {
+  if (result && result.status === 'success') statementController?.noteManualBalancePromptCleared?.();
+  return result;
+};
 const configurationApi = Object.freeze({
-  templates: window.desktopApi.templates, accountMappings: window.desktopApi.accountMappings,
-  statementChannels: window.desktopApi.statementChannels,
-  bigAccount: window.desktopApi.bigAccount, balanceAdjustment: window.desktopApi.balanceAdjustment,
-  balanceSeeds: window.desktopApi.balanceSeeds,
+  templates: Object.freeze({ ...window.desktopApi.templates,
+    deleteTemplate: (templateId) => window.desktopApi.templates.deleteTemplate(templateId).then(noteManualBalancePromptCleared) }),
+  accountMappings: window.desktopApi.accountMappings,
+  statementChannels: Object.freeze({ ...window.desktopApi.statementChannels,
+    delete: (channelId) => window.desktopApi.statementChannels.delete(channelId).then(noteManualBalancePromptCleared) }),
+  bigAccount: window.desktopApi.bigAccount,
   monthlyBalance: window.desktopApi.monthlyBalance, files: window.desktopApi.files,
   app: { getInfo: window.desktopApi.app.getInfo }
 });
@@ -465,7 +475,7 @@ function initializeDomainControllers(info) {
   });
   statementController = window.StatementController.createStatementController({
     panel: elements.statementModulePanel, initialInfo: info,
-    api: { files: window.desktopApi.files, monthlyBalance: window.desktopApi.monthlyBalance,
+    api: { files: window.desktopApi.files, monthlyBalance: window.desktopApi.monthlyBalance, balanceCheck: window.desktopApi.balanceCheck,
       templates: { prepareImport: window.desktopApi.templates.prepareImport, discardImport: window.desktopApi.templates.discardImport,
         importTemplate: window.desktopApi.templates.importTemplate }, accountMappings: window.desktopApi.accountMappings,
       errors: { exportLast: window.desktopApi.errors.exportLast } },
@@ -534,7 +544,6 @@ const {
   createAmountSplitRulesDialog,
   createBillSplitRowsDialog,
   createBillSplitMappingsDialog,
-  createBalanceAddonManagerDialog,
   // v2.0.0-beta.3：银行对账单处理模块场景管理
   applyScenarioPreviewDraft,
   createScenariosManagerDialog,
@@ -589,6 +598,8 @@ const {
   applyStatementResult,
   applyManualBalancePromptStatus,
   createFeedbackScope: () => statementController.createFeedbackScope(),
+  // v3.2.24：模板管理【余额管理】是快捷入口，在模板管理之上打开「设置 → 余额管理」
+  openBalanceManagement: (parent) => modalBridge.pushModal(parent, () => createAppUpdateSettingsDialog({ initialTab: 'balances' })),
   scenarioCommands,
   scenarioSubscriptions,
   // v2.1.14 C：占位 helper 透传给 dialogs 闭包（链接表管理弹窗「导入」按钮调用）
@@ -608,6 +619,29 @@ const bankAccountsDialogs = window.__bankAccountsDialogs.createBankAccountsDialo
   api: { bankAccounts: window.desktopApi?.bankAccounts },
   modalBridge,
   ui: { escapeHtml, createConfirmDialog }
+});
+
+// v3.2.24：设置 → 余额管理（余额记录与余额附加值；不依赖网银账单面板）。
+const balanceManagementDialogs = window.__balanceManagementDialogs.createBalanceManagementDialogs({
+  api: {
+    templates: { list: window.desktopApi.templates.list, getMappings: window.desktopApi.templates.getMappings },
+    statementChannels: { list: window.desktopApi.statementChannels.list },
+    balanceSeeds: window.desktopApi.balanceSeeds,
+    balanceAdjustment: window.desktopApi.balanceAdjustment
+  },
+  modalBridge,
+  ui: { escapeHtml, createConfirmDialog, createAlertDialog }
+});
+
+// v3.2.25：设置 → AI设置（Billflow 自动化的启用开关、活动日志与银行对照；不依赖网银账单面板）。
+const aiSettingsDialogs = window.__aiSettingsDialogs.createAiSettingsDialogs({
+  api: {
+    automation: window.desktopApi.automation,
+    templates: { list: window.desktopApi.templates.list },
+    statementChannels: { list: window.desktopApi.statementChannels.list }
+  },
+  modalBridge,
+  ui: { escapeHtml }
 });
 
 // v3.2.18：设置 → 数据管理 → 链接表保留期限。
@@ -637,6 +671,8 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
     mountAppearanceSettings: (panel, controller, options) => window.DarkModeUI.mountSettings(panel, controller, options),
     mountTemplateFiles: (pane, options) => templateFilesDialogs.mountTemplateFiles(pane, options),
     mountBankAccounts: (pane, options) => bankAccountsDialogs.mountBankAccounts(pane, options),
+    mountBalanceManagement: (pane, options) => balanceManagementDialogs.mountBalanceManagement(pane, options),
+    mountAiSettings: (pane, options) => aiSettingsDialogs.mountAiSettings(pane, options),
     mountLinkedTableRetention: (container, options) => linkedTableRetentionDialogs.mountLinkedTableRetention(container, options),
     applyAppUpdateActionResult, applyAppUpdateStatus,
     getAppUpdateStatus: () => state.appUpdateStatus,
@@ -691,7 +727,8 @@ const rendererPreviews = window.__rendererPreviews.createRendererPreviews({
   // v1.5.3 round 6：补全 preview 所需 factory
   createMonthlyBalanceExportDialog,
   createManualBalanceSeedDialog,
-  createBalanceAddonManagerDialog,
+  // v3.2.24：余额附加值弹窗在「设置 → 余额管理」模块中
+  createBalanceAddonManagerDialog: balanceManagementDialogs.createBalanceAddonManagerDialog,
   createExportScopeDialog,
   createAmountSplitRulesDialog,
   createBillSplitRowsDialog,

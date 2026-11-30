@@ -248,9 +248,10 @@ test('两份预检都通过后依次“导入并启用”：提交时复核同�
   assert.deepEqual(resource.versions.map((version) => version.id), ['v1'], '被拒的提交不留下版本文件与记录');
 });
 
-// v3.2.22 B113（Codex 第十八轮 P2）：单表 .xlsx 的链接表导入走流式读取。唯一的工作表不在 sheet1.xml（ExcelJS 新建两张表、
-//   删掉第一张后保存）时导入读不出，预检读表头同样报错、不通过；多工作表文件导入时不走流式，读法照旧
-test('链接表预检：单表 .xlsx 的工作表不在 sheet1.xml 时读表头报错，与流式导入一致', async (t) => {
+// v3.2.22 B113（Codex 第十八轮 P2）：单表 .xlsx 的链接表导入走流式读取；多工作表文件导入时不走流式，读法照旧。
+//   release/v3.2.24（Codex 审查第 2 轮）起唯一的工作表不在 sheet1.xml（ExcelJS 新建两张表、删掉第一张后保存）时，预检与流式导入
+//   都读这张唯一的工作表
+test('链接表预检：单表 .xlsx 的工作表不在 sheet1.xml 时读这张唯一的工作表，与流式导入一致', async (t) => {
   const ExcelJS = require('exceljs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-runtime-headers-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -265,7 +266,51 @@ test('链接表预检：单表 .xlsx 的工作表不在 sheet1.xml 时读表头�
     await book.xlsx.writeFile(filePath);
     return filePath;
   };
-  await assert.rejects(INPUT_STRUCTURES['transfer-order'].runtimeHeaders(await write('moved.xlsx', false)), /sheet1\.xml/);
+  assert.deepEqual(await INPUT_STRUCTURES['transfer-order'].runtimeHeaders(await write('moved.xlsx', false)), [headers]);
   assert.deepEqual(await INPUT_STRUCTURES['transfer-order'].runtimeHeaders(await write('two-sheets.xlsx', true)), [headers],
     '多工作表文件：读法照旧');
+});
+
+// v3.2.22 B113（Codex 第十九轮 P2）：只在导入实际走流式读取时核对流式读法——退款订单导入按 SheetJS 读取，唯一的工作表不在
+//   sheet1.xml 时照常通过；多工作表文件导入时不走流式，含原始回车的列名不按流式读法否决
+test('链接表预检：不经流式入库的表与多工作表文件只按 SheetJS 读法核对', async (t) => {
+  const ExcelJS = require('exceljs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-runtime-route-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = async (name, headers, { extraSheet = false, moved = false } = {}) => {
+    const book = new ExcelJS.Workbook();
+    const first = book.addWorksheet('Sheet1');
+    first.addRow(headers);
+    if (extraSheet) book.addWorksheet('其他').addRow(['说明']);
+    if (moved) {
+      const target = book.addWorksheet('Sheet2');
+      target.addRow(headers);
+      book.removeWorksheet(first.id);
+    }
+    const filePath = path.join(dir, name);
+    await book.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const refundHeaders = INPUT_STRUCTURES['refund-order'].sheets[0].builtinHeaders();
+  assert.deepEqual(await INPUT_STRUCTURES['refund-order'].runtimeHeaders(await write('refund-moved.xlsx', refundHeaders, { moved: true })), [refundHeaders]);
+  const gatewayHeaders = INPUT_STRUCTURES['gateway-recon'].sheets[0].builtinHeaders();
+  const crlfHeaders = [...gatewayHeaders, '新增\r\n列'];
+  const [multi] = await INPUT_STRUCTURES['gateway-recon'].runtimeHeaders(await write('gateway-multi.xlsx', crlfHeaders, { extraSheet: true }));
+  assert.ok(!multi.some((header) => header.includes(' / ')), `多工作表文件只按 SheetJS 读法：${multi.slice(-1)}`);
+  const [single] = await INPUT_STRUCTURES['gateway-recon'].runtimeHeaders(await write('gateway-single.xlsx', crlfHeaders));
+  assert.ok(single.at(-1).includes(' / '), '对照：单表文件导入时走流式，含原始回车的列名标出两种读法');
+});
+
+// v3.2.22 B113（Codex 第二十轮 P2）：表类型识别按 linked-structure-signatures 的 streaming 选择匹配表头的读法，须与模板预检
+//   （input-structures 的 streamingImport）一致：退款订单、外汇交割表不经流式读取
+test('链接表的导入读法：识别签名与模板预检的 streaming 一致', () => {
+  const { LINKED_STRUCTURE_RESOURCES } = require('../../../src/main-process/linked-structure-signatures');
+  const pairs = Object.entries(LINKED_STRUCTURE_RESOURCES)
+    .map(([tableKey, binding]) => [tableKey, binding.streaming, INPUT_STRUCTURES[binding.resourceId].streamingImport]);
+  assert.deepEqual(pairs, [
+    ['gateway-recon', true, true],
+    ['zhongtai-dispatch-order', true, true],
+    ['zhongtai-refund-order', false, false],
+    ['fx-delivery', false, false]
+  ]);
 });

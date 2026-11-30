@@ -244,6 +244,14 @@ function collectSpecialCells(sheet, range) {
     if (rowMarks && rowMarks.has(c - range.s.c)) return;
     setMark(r, c, mark);
   };
+  // 在已有标记上追加属性（没有标记时新建）：余额校验的单元格事实（数字格式显示文本、数值原文）不因该格已有公式等标记而丢失
+  specials.addCellFacts = (r, c, facts) => {
+    if (r < range.s.r || r > range.e.r || c < range.s.c || c > range.e.c) return;
+    const rowMarks = specials.get(r - range.s.r);
+    const existing = rowMarks ? rowMarks.get(c - range.s.c) : undefined;
+    if (existing && typeof existing === 'object') Object.assign(existing, facts);
+    else if (existing === undefined) setMark(r, c, { ...facts });
+  };
   // 删除 sheetStubs 产生的占位单元格，使 sheet_to_json 的结果与不开 sheetStubs 时一致
   if (denseRows) {
     denseRows.forEach((row) => {
@@ -606,6 +614,8 @@ function isoTextToSerial(text, date1904 = false) {
 //   返回 Map：sheet 名 → { formulaCells, isoDateCells }；sheetNames 为空时扫全部 sheet
 const XLML_UNCACHED_FORMULA_MARK = '\u0001__uncached_formula__\u0001';
 const XLML_DATETIME_MARK = '\u0001__datetime__\u0001';
+// v3.2.24 余额校验：SpreadsheetML 数值单元格的原文标记（标记后接序号，原文另存），见 scanXlmlNumberLiterals
+const XLML_NUMBER_LITERAL_MARK = '\u0001__xlml_number__\u0001';
 // ODS 公式错误（标记后接错误文本，如 #DIV/0!）：读取时与没有缓存结果的公式同样处理；转换写出留档时按错误值写出
 const ODS_FORMULA_ERROR_MARK = '\u0001__formula_error__\u0001';
 // ODS 自闭合单元格（只有 office:value 等属性、没有显示文本）的原值标记：值类型 + 分隔符 + 原值
@@ -830,6 +840,65 @@ function scanXlmlWorkbookCells(source, { sheetNames = null, formulas = false, is
     return found;
   }
   return collectMarkedWorkbookCells(workbook, sheetNames, date1904);
+}
+
+// v3.2.24 余额校验：SpreadsheetML 2003 数值单元格（<Data ss:Type="Number">）的十进制原文。读取库按 parseFloat 读成数值，
+//   100000000000000.001 舍入成 100000000000000 后位数变少，按读出的值核对不出来。把数值单元格临时改成带序号的标记文本后按同一
+//   读取库（与主读取同一改写）再解析一次取坐标，原文按 XML 字符数据取。返回 Map（"r:c" → 原文）；读不了、解析失败时返回 null
+//   （调用方按读出的值核对），容量类错误照常抛出
+function scanXlmlNumberLiterals(filePath, sheetName) {
+  let buffer;
+  try {
+    buffer = fs.readFileSync(filePath);
+  } catch (error) {
+    if (isMemoryLimitError(error)) throw error;
+    return null;
+  }
+  const decoded = decodeXmlWorkbookBuffer(buffer);
+  const text = normalizeXlmlMergedCellsText(decoded.text) || decoded.text;
+  const literals = [];
+  if (!/Number/.test(text)) return new Map();
+  const cellPattern = /<((?:[\w.-]+:)?)Cell\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/>|>([\s\S]*?)<\/\1Cell>)/g;
+  const dataPattern = /<((?:[\w.-]+:)?)Data\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/\1Data>)/;
+  const numberType = /((?:^|\s)(?:[\w.-]+:)?Type\s*=\s*)(["'])Number\2/;
+  const marked = replaceXmlElements(text, cellPattern, (whole, _prefix, _attributes, _end, body) => {
+    // 单元格自身的 Data：批注（Comment）中的 Data 与 XML 注释不算（与 scanXlmlWorkbookCells 相同）
+    const bodyText = String(body || '');
+    const hidden = maskXmlMarkup(bodyText)
+      .replace(/<((?:[\w.-]+:)?)Comment\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:\/>|>[\s\S]*?<\/\1Comment>)/g, (comment) => ' '.repeat(comment.length));
+    const located = dataPattern.exec(hidden);
+    const dataMatch = located ? dataPattern.exec(bodyText.slice(located.index, located.index + located[0].length)) : null;
+    if (!dataMatch || !numberType.test(dataMatch[2])) return whole;
+    const literal = xmlCharacterData(String(dataMatch[3] || '')).trim();
+    if (!literal) return whole;
+    const index = literals.push(literal) - 1;
+    const replaced = `<${dataMatch[1]}Data${dataMatch[2].replace(numberType, '$1$2String$2')}>${XLML_NUMBER_LITERAL_MARK}${index}</${dataMatch[1]}Data>`;
+    return whole.replace(dataMatch[0], () => replaced);
+  });
+  if (!literals.length) return new Map();
+  let workbook;
+  try {
+    const markedBuffer = decoded.utf16
+      ? Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(marked, 'utf16le')])
+      : Buffer.from(marked, 'latin1');
+    workbook = XLSX.read(markedBuffer, { type: 'buffer', cellDates: false, dense: false, sheets: [sheetName] });
+  } catch (error) {
+    if (isMemoryLimitError(error)) throw error;
+    return null;
+  }
+  const sheet = workbook.Sheets && workbook.Sheets[sheetName];
+  if (!sheet) return null;
+  const found = new Map();
+  Object.keys(sheet).forEach((address) => {
+    if (address[0] === '!') return;
+    const value = sheet[address] && sheet[address].v;
+    if (typeof value !== 'string' || !value.startsWith(XLML_NUMBER_LITERAL_MARK)) return;
+    const literal = literals[Number(value.slice(XLML_NUMBER_LITERAL_MARK.length))];
+    if (typeof literal !== 'string') return;
+    const { r, c } = XLSX.utils.decode_cell(address);
+    found.set(`${r}:${c}`, literal);
+  });
+  return found;
 }
 
 // ODS 自闭合单元格按值类型还原（与读取库读有显示文本的同类单元格一致）：数值类（float、percentage、currency）取 office:value，
@@ -2321,6 +2390,12 @@ function markXlsxSourceEvidence(workbook, sheetName, sheet, range, specials) {
 
 // 文本单元格在 Excel 中会按公式计算：以 =、@ 开头，或以 +、- 开头但不是普通带符号数字（+ROW()、-A1 等）。
 //   普通带符号金额（+100、-1,234.56、-5%）与只有正负号的占位（-、--）照常比较。
+// Excel 的标准错误值（另存为 csv 时按显示文本写出）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
+const EXCEL_ERROR_LITERALS = new Set([
+  '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA', '#SPILL!', '#CALC!', '#FIELD!',
+  '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!', '#EXTERNAL!'
+]);
+
 function looksLikeSpreadsheetFormula(value) {
   const text = String(value == null ? '' : value).trim();
   if (!text) return false;
@@ -2347,9 +2422,63 @@ function markNumberFormatCells(sheet, specials, { includeGeneral = false } = {})
   });
 }
 
+// v3.2.24 余额校验：数值单元格按数字格式显示的文本与数值不同时（如 1234 按 000000 显示为 001234）记下显示文本与数值
+//   （{ numberFormatText, numberValueText }），余额账单的账号据此核对。常规格式不记（常规格式下长数字显示成科学计数法，
+//   值本身没有歧义）。追加在已有标记上（公式的缓存结果、按原文还原的长整数同样核对）。
+function markNumberDisplayTextCells(sheet, specials) {
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
+  if (!denseRows) return;
+  denseRows.forEach((row, r) => {
+    if (!Array.isArray(row)) return;
+    row.forEach((cell, c) => {
+      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || typeof cell.w !== 'string') return;
+      if (typeof cell.z !== 'string' || cell.z === 'General' || cell.w.trim() === String(cell.v)) return;
+      specials.addCellFacts(r, c, { numberFormatText: cell.w, numberValueText: String(cell.v) });
+    });
+  });
+}
+
 // 文本型工作簿（扩展名为 .xls / .xlsx 的非 OLE2 / ZIP 文件）的实际格式。只核对能正向识别、能证明原文的两种：
 //   HTML 表格、分隔符文本（首行含制表符、逗号、分号或竖线，或以 sep= 声明分隔符）；其他（Excel 2003 XML、SYLK、DIF、
 //   SocialCalc、RTF、固定宽度文本、含 NUL 字节的二进制格式、UTF-16 等）整张表不参与查重。按 latin1 看字节，不丢失任何字节。
+// 网页按旧写法还原的不带分号的实体名（HTML 规范的 legacy 列表，区分大小写；&copy1 在网页里是「©1」）
+const HTML_LEGACY_ENTITY_NAMES = Object.freeze([
+  'AElig', 'AMP', 'Aacute', 'Acirc', 'Agrave', 'Aring', 'Atilde', 'Auml', 'COPY', 'Ccedil', 'ETH', 'Eacute', 'Ecirc', 'Egrave',
+  'Euml', 'GT', 'Iacute', 'Icirc', 'Igrave', 'Iuml', 'LT', 'Ntilde', 'Oacute', 'Ocirc', 'Ograve', 'Oslash', 'Otilde', 'Ouml',
+  'QUOT', 'REG', 'THORN', 'Uacute', 'Ucirc', 'Ugrave', 'Uuml', 'Yacute', 'aacute', 'acirc', 'acute', 'aelig', 'agrave', 'amp',
+  'aring', 'atilde', 'auml', 'brvbar', 'ccedil', 'cedil', 'cent', 'copy', 'curren', 'deg', 'divide', 'eacute', 'ecirc', 'egrave',
+  'eth', 'euml', 'frac12', 'frac14', 'frac34', 'gt', 'iacute', 'icirc', 'iexcl', 'igrave', 'iquest', 'iuml', 'laquo', 'lt',
+  'macr', 'micro', 'middot', 'nbsp', 'not', 'ntilde', 'oacute', 'ocirc', 'ograve', 'ordf', 'ordm', 'oslash', 'otilde', 'ouml',
+  'para', 'plusmn', 'pound', 'quot', 'raquo', 'reg', 'sect', 'shy', 'sup1', 'sup2', 'sup3', 'szlig', 'thorn', 'times', 'uacute',
+  'ucirc', 'ugrave', 'uml', 'uuml', 'yacute', 'yen', 'yuml'
+]);
+// 网页表格的字符引用写法（&#20013;、&#x4e2d;、&copy;，数字引用与上面的实体名不带分号也算）：读取库读出来仍是这种写法时，原值
+//   无法确认（release/v3.2.24 Codex 审查第 2 轮：不带分号的写法同样核对；「A&B」这类不构成引用的写法照常读取）
+const HTML_CHARACTER_REFERENCE_PATTERN = new RegExp(`&(?:#|[A-Za-z][A-Za-z\\d]*;|${HTML_LEGACY_ENTITY_NAMES.join('|')})`);
+// 读取库不区分大小写还原的五个基本实体与 &nbsp;：网页按大小写区分，&Gt; 是「≫」、&Lt; 是「≪」，&Amp;、&APOS;、&NBSP; 不是实体
+//   （按原样显示），读取库却读成 >、<、&、'、空格（Codex 审查第 2 轮 P1 ⚠️ 资金口径）。原文里出现这类写法时，含对应字符的格
+//   无法确认原值。值为读取库还原出的字符
+const HTML_CASE_FOLDED_ENTITY_CHARS = Object.freeze({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' });
+const HTML_EXACT_ENTITY_NAMES = new Set(['amp', 'lt', 'gt', 'quot', 'apos', 'nbsp', 'AMP', 'LT', 'GT', 'QUOT']);
+
+function htmlMisdecodedEntityChars(latinText) {
+  const chars = new Set();
+  const pattern = /&(amp|lt|gt|quot|apos|nbsp);/gi;
+  let match;
+  while ((match = pattern.exec(latinText))) {
+    if (!HTML_EXACT_ENTITY_NAMES.has(match[1])) chars.add(HTML_CASE_FOLDED_ENTITY_CHARS[match[1].toLowerCase()]);
+  }
+  return chars;
+}
+
+// 网页表格是否声明 UTF-8 编码（<meta charset="utf-8"> 或 http-equiv 的 content="…; charset=utf-8"；按开头一段判断）。
+//   注释里的声明不算（release/v3.2.24 Codex 审查第 2 轮 P1：GBK 网页的注释里留着旧的 <meta charset="utf-8">）
+function htmlDeclaresUtf8(latinText) {
+  const head = latinText.slice(0, 65536).replace(/<!--[\s\S]*?(?:-->|$)/g, '').slice(0, 8192);
+  const declared = /<meta\b[^>]*?charset\s*=\s*["']?\s*([\w.:-]+)/i.exec(head);
+  return Boolean(declared) && /^utf-?8$/i.test(declared[1]);
+}
+
 function classifyTextWorkbook(latinText) {
   if (/^(?:\xFF\xFE|\xFE\xFF)/.test(latinText)) return 'unsupported';
   const body = latinText.replace(/^\xEF\xBB\xBF/, '');
@@ -2368,6 +2497,67 @@ function classifyTextWorkbook(latinText) {
   if (/^sep=./.test(body)) return 'delimited';
   const firstLine = body.split(/\r\n|\n|\r/)[0];
   return /[\t,;|]/.test(firstLine) ? 'delimited' : 'unsupported';
+}
+
+// v3.2.24 余额校验只收能逐格核对原文的格式（release/v3.2.24 Codex 审查第 3 轮；用户 2026-11-29 选择收窄格式，B173）：
+//   OOXML 工作簿（ZIP 内有 xl/workbook.xml，不是 ODS）与带 UTF-8 BOM 的 .csv 分隔符文本。二进制 xls、网页表格、SpreadsheetML、
+//   ODS、xlsb、xlsm、没有 UTF-8 BOM 的 csv 等一律不收：前几种读取库可能静默读错（编码、实体、单元格内排版、数值原文），xlsm 在
+//   通用读取的扩展名白名单之外（Codex 审查第 4 轮）。按文件内容判断：工作簿另须扩展名为 .xlsx 或 .xls（内容是 xlsx、扩展名为
+//   .xls 的照收），csv 另须扩展名为 .csv。csv 按逗号拆列：以 sep= 声明其他分隔符的不收；表头前有报表标题或空行时，
+//   前 50 行内有逗号即按 csv（Codex 审查第 4 轮 P2）。返回 { supported: true, kind: 'xlsx' | 'csv' } 或
+//   { supported: false, reason: 'format' | 'csv-no-bom' | 'csv-delimiter' }
+function classifyBalanceStatementSource(filePath) {
+  let container;
+  try {
+    container = detectWorkbookContainer(filePath);
+  } catch (_error) {
+    return { supported: false, reason: 'format' };
+  }
+  if (container === 'zip') {
+    if (!['.xlsx', '.xls'].includes(path.extname(filePath).toLowerCase())) return { supported: false, reason: 'format' };
+    let handle = null;
+    try {
+      handle = fs.openSync(filePath, 'r');
+      const fd = handle;
+      const size = fs.fstatSync(fd).size;
+      const names = zipEntryNames((offset, count) => {
+        const chunk = Buffer.alloc(Math.max(0, Math.min(count, size - offset)));
+        const read = fs.readSync(fd, chunk, 0, chunk.length, offset);
+        return chunk.subarray(0, read);
+      }, size);
+      const normalized = (names || []).map((name) => String(name).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
+      if (normalized.includes('xl/workbook.xml') && !(names || []).some(isOdsMarkerEntry)) return { supported: true, kind: 'xlsx' };
+    } catch (_error) {
+      // 读不了 ZIP 目录：按不支持处理
+    } finally {
+      if (handle !== null) fs.closeSync(handle);
+    }
+    return { supported: false, reason: 'format' };
+  }
+  if (container !== 'text' || path.extname(filePath).toLowerCase() !== '.csv') return { supported: false, reason: 'format' };
+  let head = '';
+  let handle = null;
+  try {
+    handle = fs.openSync(filePath, 'r');
+    const buffer = Buffer.alloc(65536);
+    head = buffer.subarray(0, fs.readSync(handle, buffer, 0, buffer.length, 0)).toString('latin1');
+  } catch (_error) {
+    return { supported: false, reason: 'format' };
+  } finally {
+    if (handle !== null) fs.closeSync(handle);
+  }
+  if (!head.startsWith('\xEF\xBB\xBF')) return { supported: false, reason: 'csv-no-bom' };
+  const body = head.slice(3);
+  const declared = /^sep=(.)/.exec(body);
+  if (declared) return declared[1] === ',' ? { supported: true, kind: 'csv' } : { supported: false, reason: 'csv-delimiter' };
+  if (classifyTextWorkbook(head) === 'delimited') return { supported: true, kind: 'csv' };
+  // 网页表格、SpreadsheetML、SYLK、RTF 等按内容排除；只有首行没有分隔符时，才在有界范围内找逗号
+  const trimmed = body.replace(/^\s+/, '');
+  if (body.slice(0, 4096).includes('\x00') || trimmed.startsWith('<')
+    || /^(?:ID;|TABLE\r?\n|\{\\rtf|socialcalc:version:)/i.test(trimmed)) return { supported: false, reason: 'format' };
+  return body.split(/\r\n|\n|\r/).slice(0, 50).some((line) => line.includes(','))
+    ? { supported: true, kind: 'csv' }
+    : { supported: false, reason: 'format' };
 }
 
 // HTML 表格：SheetJS 只读第一个表格，按 <tr> 切行，单元格文本会去掉标签与标签两侧的空白（REF <b>A</b> 与 REFA 都读成 REFA）。
@@ -2453,7 +2643,10 @@ function markHtmlRowSources(latinText, sheet, range, specials) {
 //   按不推断类型（raw）再读一次取原文：读出的不是原样文本的单元格按原文比较；含替换字符（U+FFFD，解码有损）的单元格、
 //   分隔符文本中含换行的单元格（读取库会改写引号字段内的换行）值未知，该行不参与查重。HTML 另按每行的原始标记比较（见 markHtmlRowSources）。两次读取结构不一致、或格式无法核对原文时，
 //   整张表都不参与查重。普通映射仍用推断后的值。
-function markTextSourceCells(filePath, sheetName, sheet, range, specials) {
+// strictEncoding（v3.2.24 余额校验，Codex 审查第 7 轮）：没有 UTF-8 BOM 的分隔符文本由读取库逐字节读（latin1），UTF-8 写的
+//   「账户甲」读成乱码，再读一次原文也是同样的乱码，证明不了原文。含非 ASCII 字符的单元格记为编码无法确认（查重另按解码方式
+//   分组，不受影响）
+function markTextSourceCells(filePath, sheetName, sheet, range, specials, { strictEncoding = false } = {}) {
   const markAllRows = (reason) => {
     for (let r = range.s.r; r <= range.e.r; r += 1) specials.markRowUnknown(r, reason);
   };
@@ -2498,6 +2691,11 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials) {
   if (kind === 'delimited') {
     for (let r = range.s.r; r <= range.e.r; r += 1) specials.markRowSource(r, utf8Bom ? 'decode:utf-8-bom' : 'decode:bytes');
   }
+  // 网页表格（v3.2.24 余额校验，release 审查第 1 轮 P1）：读取库不按网页声明的编码解码（声明 GBK 的「茅」读成「é」），也不还原
+  //   十六进制等字符引用（<td>A&#x4e2d;B</td> 读成字面 A&#x4e2d;B），两次读取结果相同、核对不出来。没有 UTF-8 BOM、也没有
+  //   声明 UTF-8 编码的网页里含中文等非英文字符的格，以及读出来仍含字符引用写法的格，记为无法确认
+  const htmlUtf8 = kind === 'html' && (utf8Bom || htmlDeclaresUtf8(latinText));
+  const htmlMisdecoded = kind === 'html' ? htmlMisdecodedEntityChars(latinText) : new Set();
   const isBlank = (cell) => !cell || cell.t === 'z' || cell.v === undefined || cell.v === null || String(cell.v) === '';
   const hasReplacement = (cell) => Boolean(cell) && typeof cell.v === 'string'
     && (cell.v.includes('\uFFFD') || (!utf8Bom && cell.v.includes('\u00EF\u00BF\u00BD')));
@@ -2514,9 +2712,29 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials) {
         specials.markCell(r, c, { unknownValue: '编码无法识别' });
         continue;
       }
+      if (strictEncoding && kind === 'delimited' && !utf8Bom
+        && [typed, raw].some((item) => item && typeof item.v === 'string' && /[^\x00-\x7F]/.test(item.v))) {
+        specials.markCell(r, c, { unknownValue: '文件没有 UTF-8 BOM，含中文等非英文字符的单元格编码无法确认' });
+        continue;
+      }
+      if (strictEncoding && kind === 'html') {
+        if ([typed, raw].some((item) => item && typeof item.v === 'string' && (HTML_CHARACTER_REFERENCE_PATTERN.test(item.v)
+          || [...htmlMisdecoded].some((char) => item.v.includes(char))))) {
+          specials.markCell(r, c, { unknownValue: '网页表格中的字符引用（&#…; 等）无法确认原值' });
+          continue;
+        }
+        if (!htmlUtf8 && [typed, raw].some((item) => item && typeof item.v === 'string' && /[^\x00-\x7F]/.test(item.v))) {
+          specials.markCell(r, c, { unknownValue: '网页表格没有声明 UTF-8 编码，含中文等非英文字符的单元格编码无法确认' });
+          continue;
+        }
+      }
       // Excel 会按公式计算的文本（如 ="TX-"&ROW()、+ROW()），读取库当作文本：值无法证明，该行不参与查重
       if (raw && typeof raw.v === 'string' && looksLikeSpreadsheetFormula(raw.v)) {
-        specials.markCell(r, c, { unknownValue: '公式' });
+        // ="…" 文本常量且读取库已解包成其中的文本（="-12.50" 读成 -12.50）：与 CSV 路径（parseCsvText 的 displayText）同样标记
+        //   excelTextConstant，余额校验不把解包后的文本当成公式；查重照旧按公式处理（值无法证明）
+        const constant = CSV_EXCEL_TEXT_FORMULA.exec(raw.v.trim());
+        const unwrapped = constant && typed && typed.v !== undefined && String(typed.v) === constant[1].replace(/""/g, '"');
+        specials.markCell(r, c, unwrapped ? { unknownValue: '公式', excelTextConstant: true } : { unknownValue: '公式' });
         continue;
       }
       // 分隔符文本：读取库把引号字段内部的 CRLF 一律改成 LF（REF\r\nA 与 REF\nA 读成同一文本），含换行的单元格无法核对原文
@@ -2582,7 +2800,10 @@ function collectLongIntegerSourceText({ filePath, workbook, sheet, sheetName, ra
 //   压缩包结构不支持按需读取时退回整包解压。扫完整张表：同一位置出现多次（含乱序声明）、
 //   类型不是数值的不给原文；有单元格没有（或无法解析）位置属性时，读取库按前一格顺推位置、可能与其他单元格重叠，
 //   整张表都不给原文。容量类错误照常抛出（按文件过大处理），其余读不到时不给原文。
-function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates) {
+// decimals（v3.2.24 余额校验）：取数值单元格 <v> 的十进制原文（含小数、指数写法，公式的缓存结果同样取），不去前导 0，
+//   用于核对数值是否保存了原文的全部位数；其余规则相同。
+// 工作表 XML（读取时没有保留压缩包时只解开压缩包取 XML，见下方 readXlsxIntegerLiterals 的说明）；读不到时返回 null，容量类错误照常抛出
+function openXlsxSheetXml(filePath, workbook, sheetName) {
   let source = workbook;
   if (!workbook.files) {
     try {
@@ -2601,7 +2822,11 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates) {
       return null;
     }
   }
-  const xml = findXlsxSheetXml(source, sheetName);
+  return findXlsxSheetXml(source, sheetName) || null;
+}
+
+function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates, { decimals = false, xml: sheetXml = undefined } = {}) {
+  const xml = sheetXml === undefined ? openXlsxSheetXml(filePath, workbook, sheetName) : sheetXml;
   if (!xml) return null;
   const wanted = new Set(candidates.map(({ r, c }) => `${r}:${c}`));
   const literals = new Map();
@@ -2682,20 +2907,35 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates) {
   const valuePattern = /<(?:[\w.-]+:)?v\b[^>]*>([^<]*)<\/(?:[\w.-]+:)?v>/g;
   let match;
   let rowCursor = -1;
+  // v3.2.24（Codex 审查第 7 轮）：核对余额原文时，没有 r 属性的单元格与读取库相同，按同一行前一格的列号顺推（行首从 A 列起）
+  let columnRowCursor = -1;
+  let columnCursor = -1;
   while ((match = cellPattern.exec(text)) !== null) {
-    const ref = readXmlAttribute(match[1], 'r');
-    if (!ref) return null;
-    let position;
-    try {
-      position = XLSX.utils.decode_cell(ref);
-    } catch (_error) {
-      return null;
-    }
-    if (!(position.r >= 0 && position.c >= 0)) return null;
-    // 单元格引用的行须与所在 <row> 一致（release 审查）：两层坐标不同时这一格属于哪笔交易有歧义，
-    //   数值相同也不能证明原文属于该行（如两个舍入为同一数值的流水号互换了引用），整张表不给原文
     while (rowCursor + 1 < rowStarts.length && rowStarts[rowCursor + 1].index < match.index) rowCursor += 1;
-    if (rowCursor < 0 || rowStarts[rowCursor].row !== position.r) return null;
+    if (rowCursor < 0) return null;
+    if (columnRowCursor !== rowCursor) {
+      columnRowCursor = rowCursor;
+      columnCursor = -1;
+    }
+    const ref = readXmlAttribute(match[1], 'r');
+    let position;
+    if (ref) {
+      try {
+        position = XLSX.utils.decode_cell(ref);
+      } catch (_error) {
+        return null;
+      }
+      if (!(position.r >= 0 && position.c >= 0)) return null;
+      // 单元格引用的行须与所在 <row> 一致（release 审查）：两层坐标不同时这一格属于哪笔交易有歧义，
+      //   数值相同也不能证明原文属于该行（如两个舍入为同一数值的流水号互换了引用），整张表不给原文
+      if (rowStarts[rowCursor].row !== position.r) return null;
+    } else {
+      // 只在核对余额原文（decimals）时顺推：长整数还原沿用原来的口径（没有 r 属性时整张表不还原）。
+      //   读取库在整段单元格文本里找 r="…"（含单元格内容）：内容里出现这种写法时两边的列号可能不同，整张表不给原文
+      if (!decimals || /\br\s*=\s*["']/.test(match[2] || '')) return null;
+      position = { r: rowStarts[rowCursor].row, c: columnCursor + 1 };
+    }
+    columnCursor = position.c;
     const key = `${position.r}:${position.c}`;
     if (!wanted.has(key)) continue;
     if (literals.has(key) || duplicated.has(key)) {
@@ -2705,14 +2945,103 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates) {
     }
     const type = readXmlAttribute(match[1], 't') || 'n';
     // 公式（含共享、数组公式及其结果区域内的格）单元格的 <v> 是计算结果的缓存，不是录入的原文：不还原，按无法核对原值提示（release 审查）
-    const hasFormula = /<(?:[\w.-]+:)?f\b/.test(match[2] || '') || inFormulaRange(position.r, position.c);
+    const hasFormula = !decimals && (/<(?:[\w.-]+:)?f\b/.test(match[2] || '') || inFormulaRange(position.r, position.c));
     // 只认唯一的 <v>：有多个（自闭合的空 <v/> 也算一个）或写法异常（如 CDATA）时不还原，按无法核对原值提示
     const valueMatches = type === 'n' && !hasFormula ? Array.from((match[2] || '').matchAll(valuePattern)) : [];
     const valueElementCount = type === 'n' ? ((match[2] || '').match(/<(?:[\w.-]+:)?v\b[^>]*>/g) || []).length : 0;
     const literal = valueMatches.length === 1 && valueElementCount === 1 ? valueMatches[0][1].trim() : '';
-    literals.set(key, /^\d+$/.test(literal) ? literal.replace(/^0+(?=\d)/, '') : null);
+    if (decimals) literals.set(key, /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(literal) ? literal : null);
+    else literals.set(key, /^\d+$/.test(literal) ? literal.replace(/^0+(?=\d)/, '') : null);
   }
   return (r, c) => literals.get(`${r}:${c}`);
+}
+
+// v3.2.24 余额校验：与有效范围相交的合并区域（物理坐标）。只保留区域，不为区域内每一格建标记（未映射的大片合并区域
+//   不占内存）；被覆盖、不是首格的单元格在读取库里读成空白，Excel 显示的却是首格的值，余额账单只对实际取值的源单元格
+//   按区域判断（file-service.js 的 collectBalanceStatementUnreadableFields）。
+function collectMergedRanges(sheet, range) {
+  return (Array.isArray(sheet['!merges']) ? sheet['!merges'] : [])
+    .filter((merge) => merge && merge.s && merge.e && merge.e.r >= range.s.r && merge.s.r <= range.e.r
+      && merge.e.c >= range.s.c && merge.s.c <= range.e.c && (merge.e.r > merge.s.r || merge.e.c > merge.s.c))
+    .map((merge) => ({ s: { r: merge.s.r, c: merge.s.c }, e: { r: merge.e.r, c: merge.e.c } }));
+}
+
+// v3.2.24 余额校验：XLSX 数值单元格的事实。
+//   - 十进制原文与读出的数值写法不同时记下原文（{ numberLiteral }），余额账单据此核对数值是否保存了原文的全部位数（原文
+//     100000000000000.001 读成 100000000000000，舍入后位数变少，按读出的值核对不出来）。原文取不到（写法异常、读不到工作表 XML）
+//     时不记，按读出的值核对。
+//   - 在带数字格式的条件格式区域内（conditionalNumberFormatAreas，区域无法确认时按整张表）记 { conditionalNumberFormat: true }：
+//     读取库的显示文本不含条件格式，1234 可能显示成 001234，余额账单的账号据此记为无法确认。
+function markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName, range, specials }) {
+  const candidates = [];
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
+  const visit = (r, c, cell) => {
+    if (r < range.s.r || r > range.e.r || c < range.s.c || c > range.e.c) return;
+    if (cell && cell.t === 'n' && typeof cell.v === 'number' && Number.isFinite(cell.v)) candidates.push({ r, c, cell });
+  };
+  if (denseRows) {
+    denseRows.forEach((row, r) => {
+      if (Array.isArray(row)) row.forEach((cell, c) => visit(r, c, cell));
+    });
+  } else {
+    Object.keys(sheet).forEach((address) => {
+      if (address[0] === '!') return;
+      const { r, c } = XLSX.utils.decode_cell(address);
+      visit(r, c, sheet[address]);
+    });
+  }
+  if (!candidates.length) return;
+  // Codex 审查第 7 轮：拿不到原文（工作表 XML 读不到、写法无法解析、这一格的原文无法确认）时记 { numberLiteralUnverified }，
+  //   余额按无法确认处理，不把可能已被舍入的数值当成原值；条件格式也无法确认时一并按带条件格式处理
+  const markAll = (facts) => candidates.forEach(({ r, c }) => specials.addCellFacts(r, c, facts));
+  try {
+    const xml = openXlsxSheetXml(filePath, workbook, sheetName);
+    if (!xml) {
+      markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true, inheritedNumberFormat: true });
+      return;
+    }
+    // Codex 审查第 9 轮：单元格没有自身样式时，行（customFormat）、列样式或样式 0 的数字格式可能改变显示（整列设 000000 时
+    //   1234 显示为 001234），读取库的显示文本不反映继承的格式。按补录余额同一口径（xlsxDisplayFormatChecker）核对，无法确认
+    //   一定原样显示的记 { inheritedNumberFormat: true }；工作表写法或样式表无法核对时所有数值格都这样记
+    //   单元格有自身样式时，读取库只按自身格式给显示文本；所属命名样式（cellStyleXfs）的格式不同且不一定原样显示时同样记下
+    //   （applyNumberFormat="0" 时 Excel 按命名样式的 000000 显示，Codex 审查第 10 轮）
+    const sheetText = readerXmlText(xml);
+    const plainDisplayStyle = sheetText === null ? null : xlsxDisplayFormatChecker(workbook, sheetText);
+    const formatOf = readXlsxCellFormatResolver(workbook);
+    const parentFormatMayDiffer = (style) => {
+      const resolved = formatOf ? formatOf(style) : null;
+      if (resolved === null) return true;
+      const [own, parent] = JSON.parse(resolved);
+      return parent !== null && parent !== own && !PLAIN_DISPLAY_FORMAT_KEYS.has(parent);
+    };
+    const inheritedFormatCells = new Set();
+    const stylesVerified = Boolean(plainDisplayStyle) && isCanonicalSheetData(sheetText, null, (r, c, style, rowStyle) => {
+      if (style === null ? !plainDisplayStyle(c, style, rowStyle) : parentFormatMayDiffer(style)) inheritedFormatCells.add(`${r}:${c}`);
+    });
+    candidates.forEach(({ r, c }) => {
+      if (!stylesVerified || inheritedFormatCells.has(`${r}:${c}`)) specials.addCellFacts(r, c, { inheritedNumberFormat: true });
+    });
+    const areas = conditionalNumberFormatAreas(workbook, xml.toString('utf8'));
+    if (areas.length) {
+      const inArea = (r, c) => areas.some((area) => !area || (area.s.r <= r && r <= area.e.r && area.s.c <= c && c <= area.e.c));
+      candidates.forEach(({ r, c }) => {
+        if (inArea(r, c)) specials.addCellFacts(r, c, { conditionalNumberFormat: true });
+      });
+    }
+    const literalOf = readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates, { decimals: true, xml });
+    if (!literalOf) {
+      markAll({ numberLiteralUnverified: true });
+      return;
+    }
+    candidates.forEach(({ r, c, cell }) => {
+      const literal = literalOf(r, c);
+      if (typeof literal !== 'string') specials.addCellFacts(r, c, { numberLiteralUnverified: true });
+      else if (literal !== String(cell.v)) specials.addCellFacts(r, c, { numberLiteral: literal });
+    });
+  } catch (error) {
+    if (isMemoryLimitError(error)) throw error;
+    markAll({ numberLiteralUnverified: true, conditionalNumberFormat: true, inheritedNumberFormat: true });
+  }
 }
 
 // v3.2.22 R19：补录余额「导入余额文件」只核对规范写法的工作表数据（<sheetData>）。读取库按正则切分行与单元格，与 Excel 的
@@ -2768,6 +3097,33 @@ function canonicalAttributes(attributeText) {
 // v3.2.22 R21：按 Excel 的口径解码 OOXML 文本（ST_Xstring）：XML 预定义实体与数字字符引用，再解开 _xHHHH_ 转义。大写 _XHHHH_
 //   （读取库不区分大小写解开、Excel 的口径不明确）或字符引用超出 Unicode 范围时返回 null。text 为已按 UTF-8 解码的文本
 const XML_PREDEFINED_ENTITIES = Object.freeze({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" });
+// v3.2.24 余额校验（release/v3.2.24 Codex 审查第 3 轮 P1 ⚠️ 资金口径）：文本含 Excel 自己不会写出的 _xHHHH_ 转义。Excel 只把控制
+//   字符、U+FFFE/U+FFFF 与「_x」前的下划线（_x005F_）写成转义；其余字符（如 _x0041_）是写表程序把字面文本原样写入，Excel 读作
+//   「A」、写表程序的本意是字面 _x0041_：两个不同的账号（AC_x0041_ / ACA）或表头（A_x0063_ct / Acct）读成同一个值。按 XML 实体
+//   还原后判断（&#95;x0041_ 同样算）
+function ooxmlTextHasAmbiguousEscape(text) {
+  let entityDecoded;
+  try {
+    entityDecoded = String(text).replace(/&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([\da-fA-F]+));/g, (_match, named, decimal, hex) => (named
+      ? XML_PREDEFINED_ENTITIES[named]
+      : String.fromCodePoint(decimal !== undefined ? Number(decimal) : parseInt(hex, 16))));
+  } catch (_error) {
+    return true;
+  }
+  const pattern = /_x([\da-fA-F]{4})_/g;
+  let match;
+  while ((match = pattern.exec(entityDecoded)) !== null) {
+    const code = parseInt(match[1], 16);
+    // _x005F_ 只在保护其后的「xHHHH_」字面串时才是 Excel 写出的（A_x005F_B 与 A_B 读成同一个值，Codex 审查第 4 轮）
+    if (code === 0x5F) {
+      if (!/^x[\da-fA-F]{4}_/.test(entityDecoded.slice(pattern.lastIndex))) return true;
+      continue;
+    }
+    if (!(code < 0x20 || code === 0x7F || code >= 0xFFFE)) return true;
+  }
+  return false;
+}
+
 function decodeOoxmlText(text) {
   if (/_X[\da-fA-F]{4}_/.test(text)) return null;
   try {
@@ -2918,6 +3274,7 @@ function parseSharedStringsStrict(buffer) {
   if (latin1 === null) return null;
   const text = Buffer.from(latin1, 'latin1').toString('utf8').replace(/^\uFEFF/, '').replace(/^<\?xml\b(?:[^?]|\?(?!>))*\?>/, '');
   const strings = [];
+  const ambiguousEscapeIndexes = new Set();
   const stack = [];
   let item = null;
   let rawText = null;
@@ -2943,9 +3300,11 @@ function parseSharedStringsStrict(buffer) {
       if (closing[1] === 't' && rawText !== null) {
         const decoded = decodeOoxmlText(rawText);
         if (decoded === null) return null;
+        if (ooxmlTextHasAmbiguousEscape(rawText)) item.ambiguousEscape = true;
         item.text += decoded;
         rawText = null;
       } else if (closing[1] === 'si' && !opaque) {
+        if (item.ambiguousEscape) ambiguousEscapeIndexes.add(strings.length);
         strings.push(item.text);
         item = null;
       }
@@ -2983,7 +3342,10 @@ function parseSharedStringsStrict(buffer) {
     }
     if (!selfClosing) stack.push(name);
   }
-  return rootSeen && stack.length === 0 ? strings : null;
+  if (!rootSeen || stack.length !== 0) return null;
+  // 含 Excel 不会写出的转义的条目下标（见 ooxmlTextHasAmbiguousEscape；不可枚举，原有调用方按数组使用不受影响）
+  Object.defineProperty(strings, 'ambiguousEscapeIndexes', { value: ambiguousEscapeIndexes });
+  return strings;
 }
 
 // v3.2.22 R21：Excel 读取的共享字符串表条目：工作簿关系文件中类型为 sharedStrings 的关系（恰好一条；没有时返回空 Buffer，
@@ -3032,6 +3394,38 @@ function verifyReaderTextCells(workbook, sheet, textCells) {
   return matched ? verified : null;
 }
 
+// v3.2.24 余额校验（Codex 审查第 10 轮）：逐格核对读取库读出的文本与按 Excel 口径解码的文本（与 verifyReaderTextCells 同一口径，
+//   但逐格记下不一致的格，不整表拒绝）：t="str" 的 &#20013;ABC 读取库读成 -ABC，不含替换字符，按替换字符核对不出来。
+//   不一致或共享字符串表无法核对的文本格记 { unknownValue }。工作表写法无法核对时不在这里处理（余额校验整份拒绝，见
+//   cellPresenceUnverified）
+function markXlsxTextCellFacts({ filePath, workbook, sheet, sheetName, specials }) {
+  const xml = openXlsxSheetXml(filePath, workbook, sheetName);
+  const sheetText = xml ? readerXmlText(xml) : null;
+  if (sheetText === null) return;
+  const textCells = [];
+  if (!isCanonicalSheetData(sheetText, (r, c, expected) => { textCells.push([r, c, expected]); }) || !textCells.length) return;
+  let sharedStrings = [];
+  if (textCells.some(([, , expected]) => expected.sharedStringIndex !== undefined)) {
+    const sharedStringsXml = findXlsxSharedStringsXml(workbook);
+    sharedStrings = sharedStringsXml === null ? null : (sharedStringsXml.length ? parseSharedStringsStrict(sharedStringsXml) : []);
+  }
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
+  textCells.forEach(([r, c, expected]) => {
+    const cell = denseRows ? (Array.isArray(denseRows[r]) ? denseRows[r][c] : undefined) : sheet[XLSX.utils.encode_cell({ r, c })];
+    const text = expected.sharedStringIndex !== undefined ? (sharedStrings ? sharedStrings[expected.sharedStringIndex] : undefined) : expected.text;
+    const ambiguousEscape = expected.sharedStringIndex !== undefined
+      ? Boolean(sharedStrings && sharedStrings.ambiguousEscapeIndexes && sharedStrings.ambiguousEscapeIndexes.has(expected.sharedStringIndex))
+      : Boolean(expected.ambiguousEscape);
+    // 含 Excel 不会写出的转义（release/v3.2.24 Codex 审查第 3 轮 P1）：读取一致也无法确认原值
+    if (ambiguousEscape) {
+      specials.addCellFacts(r, c, { unknownValue: '单元格文本含 Excel 文本转义写法（_xHHHH_），原值无法确认' });
+      return;
+    }
+    if (typeof text === 'string' && cell && cell.t === 's' && cell.v === text) return;
+    specials.addCellFacts(r, c, { unknownValue: '单元格文本与文件原文不一致（读取时解码有误）' });
+  });
+}
+
 function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
   const sheetData = text.match(READER_SHEET_DATA_PATTERN);
   if (!sheetData) return !/<(?:\w+:)?(?:row|c)[\s/>]/.test(text);
@@ -3067,8 +3461,15 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
     if (!onTextCell || !['s', 'str', 'inlineStr'].includes(cell.t)) return true;
     // 共享字符串类型公式的空缓存（<v/>）没有下标，按没有缓存值的公式另行标记，不比对
     if (cell.t === 's') return cell.v === null || cell.v.trim() === '' || onTextCell(cell.r, cell.c, { sharedStringIndex: Number(cell.v.trim()) }) !== false;
-    const expected = cell.t === 'str' ? (cell.v === null ? '' : decodeOoxmlText(Buffer.from(cell.v, 'latin1').toString('utf8'))) : cell.inline;
-    return expected !== null && onTextCell(cell.r, cell.c, { text: expected }) !== false;
+    const expected = cell.t === 'str' ? (cell.v === null ? '' : decodeOoxmlText(Buffer.from(cell.v, 'latin1').toString('utf8')))
+      : (cell.inlineUndecodable ? null : cell.inline);
+    // 按 Excel 口径解码不了的文本（如大写 X 的 _X0041_）交给 onTextCell 逐格处理（undecodable），不中止整张表的扫描：
+    //   中止时已收集的逐格核对结果全部丢掉，同表其他读错的格不再标出（v3.2.24 release 审查第 1 轮 P1）
+    if (expected === null) return onTextCell(cell.r, cell.c, { undecodable: true }) !== false;
+    const ambiguousEscape = cell.t === 'str'
+      ? cell.v !== null && ooxmlTextHasAmbiguousEscape(Buffer.from(cell.v, 'latin1').toString('utf8'))
+      : Boolean(cell.inlineAmbiguousEscape);
+    return onTextCell(cell.r, cell.c, ambiguousEscape ? { text: expected, ambiguousEscape } : { text: expected }) !== false;
   };
   SHEET_DATA_TOKEN_PATTERN.lastIndex = 0;
   let match;
@@ -3089,8 +3490,11 @@ function isCanonicalSheetData(text, onTextCell = null, onCellStyle = null) {
       if (closing[1] === 't' && cell.tRaw !== null) {
         // 内联文本按 <t> 逐个解码后拼接（_xHHHH_ 转义不跨 <t>）
         const decoded = decodeOoxmlText(Buffer.from(cell.tRaw, 'latin1').toString('utf8'));
-        if (decoded === null) return false;
-        cell.inline += decoded;
+        // 不逐格核对文本时按写法无法核对处理（原口径）；逐格核对时记为该格解码不了（见 finishCell）
+        if (decoded === null && !onTextCell) return false;
+        if (decoded === null) cell.inlineUndecodable = true;
+        else cell.inline += decoded;
+        if (ooxmlTextHasAmbiguousEscape(Buffer.from(cell.tRaw, 'latin1').toString('utf8'))) cell.inlineAmbiguousEscape = true;
         cell.tRaw = null;
       }
       if (closing[1] === 'c') {
@@ -3708,7 +4112,7 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false
+  markErrorValueRows = false, markTextSource = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -3744,6 +4148,7 @@ function readWorkbookRowsUnchecked(filePath, {
         if (collectCellMarks) {
           const specials = new Map();
           const sources = Array.isArray(rows.sources) ? rows.sources : [];
+          const displays = Array.isArray(rows.displayText) ? rows.displayText : [];
           result.forEach((row, rowIndex) => {
             const rowMarks = new Map();
             if (markErrorCells) {
@@ -3753,9 +4158,18 @@ function readWorkbookRowsUnchecked(filePath, {
             (Array.isArray(row) ? row : []).forEach((cell, columnIndex) => {
               if (typeof cell !== 'string') return;
               // Excel 打开时按公式计算的文本（如 ="TX-"&ROW()、+ROW()）：值无法证明
-              if (looksLikeSpreadsheetFormula(cell)) rowMarks.set(columnIndex, { unknownValue: '公式' });
+              // excelTextConstant：="…" 写法已按 Excel 显示值解包成文本常量（parseCsvText 的 displayText），解包后的文本即使以
+              //   - 开头（="-12.50"）也不是公式
+              if (looksLikeSpreadsheetFormula(cell)) {
+                const display = displays[rowIndex] instanceof Map ? displays[rowIndex].get(columnIndex) : undefined;
+                const unwrapped = typeof display === 'string' && display !== cell.replace(/^\t+|\t+$/g, '');
+                rowMarks.set(columnIndex, unwrapped ? { unknownValue: '公式', excelTextConstant: true } : { unknownValue: '公式' });
+              }
               // 含替换字符（U+FFFD）的单元格不论本次解码是否有损都无法核对：文件里的替换字符可能是上游解码丢失后写入的
               else if (cell.includes('\uFFFD')) rowMarks.set(columnIndex, { unknownValue: '编码无法识别' });
+              // v3.2.24 余额校验（markTextSource）：Excel 把错误值另存为 csv 时写出显示文本（#N/A、#REF!），不能当成账号等取值
+              //   （release/v3.2.24 Codex 审查第 6 轮 P1 ⚠️ 资金口径）
+              else if (markTextSource && EXCEL_ERROR_LITERALS.has(cell.trim())) rowMarks.set(columnIndex, { excelError: cell.trim() });
             });
             if (rowMarks.size) specials.set(rowIndex, rowMarks);
           });
@@ -3805,7 +4219,7 @@ function readWorkbookRowsUnchecked(filePath, {
       // 只解析指定的 sheet（v3.2.21 跨 Sheet 回填：读主表时只解析主表，找到待回填行后再单独读来源表），SheetNames 仍为全部；
       //   未指定 sheetName 时解析第一个 sheet（与缺省读取的表一致）
       ...(onlyTargetSheet ? { sheets: sheetName != null && sheetName !== '' ? sheetName : 0 } : {}),
-      ...(markErrorCells ? { cellNF: true } : {}),
+      ...(markErrorCells || markTextSource ? { cellNF: true } : {}),
       ...(rowLimit > 0 ? { sheetRows: rowLimit } : {})
     }, container, odsContent);
     // 缺省读第一个 sheet（历史行为）；指定 sheetName 时读该 sheet（detector 多 sheet 扫描）。
@@ -3901,7 +4315,73 @@ function readWorkbookRowsUnchecked(filePath, {
         contentRowsWithin(sheet, sheetRange.s.r, sheetRange.e.r).forEach((r) => specialCells.markRowUnknown(r, '条件格式'));
       }
       if (container === 'zip') markXlsxSourceEvidence(workbook, targetSheetName, sheet, sheetRange, specialCells);
-      else if (container === 'text') markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells);
+      else if (container === 'text') markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells, { strictEncoding: Boolean(markTextSource) });
+    } else if (specialCells && markTextSource && container === 'text') {
+      // v3.2.24 余额校验（markTextSource，须同时 markCells）：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库
+      //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
+      markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells, { strictEncoding: true });
+    }
+    // 文本容器里只有 SpreadsheetML 2003 等数值为原生值的格式核对数字格式（网页表格、分隔符文本的数值由读取库从文本推断，按原文核对）
+    if (specialCells && markTextSource && (container !== 'text' || !textContainerValuesInferred(filePath, odsContent))) {
+      markNumberDisplayTextCells(sheet, specialCells);
+    }
+    let mergedRanges = specialCells && markTextSource && sheetRange ? collectMergedRanges(sheet, sheetRange) : null;
+    // XLSX：工作表写法不规范时（如 <c 与 r="C2" 之间换行）读取库会漏掉整个单元格，读出来的空白无法确认是真的空白
+    //   （v3.2.24 余额校验，Codex 审查第 9 轮）；读不到工作表原文时同样按无法确认
+    let cellPresenceUnverified = false;
+    // XLSX：读取库不认的合并写法（如单引号的 ref='B2:B3'）按工作表原文补上（Codex 审查第 8 轮）
+    if (mergedRanges && container === 'zip') {
+      const sheetXml = openXlsxSheetXml(filePath, workbook, targetSheetName);
+      const sheetText = sheetXml ? readerXmlText(sheetXml) : null;
+      cellPresenceUnverified = sheetText === null || !isCanonicalSheetData(sheetText);
+      const rawMerges = sheetXml ? xlsxSheetMergeRanges(sheetXml.toString('utf8'), /^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/) : null;
+      if (rawMerges && rawMerges.length) {
+        const known = new Set(mergedRanges.map((merge) => XLSX.utils.encode_range(merge)));
+        const extra = rawMerges.filter((ref) => !known.has(ref)).map((ref) => XLSX.utils.decode_range(ref));
+        mergedRanges = mergedRanges.concat(collectMergedRanges({ '!merges': extra }, sheetRange));
+      }
+    }
+    // 数组公式的结果区域（v3.2.24 余额校验，物理坐标）
+    const arrayResultRanges = specialCells && markTextSource && sheetRange
+      ? collectMergedRanges({ '!merges': Array.isArray(scanned.arrayFormulaRanges) ? scanned.arrayFormulaRanges : [] }, sheetRange)
+      : null;
+    // XLS：Excel 2007 起的条件格式记录（CF12 等，可以改数字格式）读取库不解析，有这类记录时所有数值单元格都按带条件格式处理
+    if (specialCells && markTextSource && container === 'ole2' && sheetRange && hasBiffConditionalFormat12(filePath)) {
+      const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet['!data']) ? sheet['!data'] : null);
+      (denseRows || []).forEach((row, r) => {
+        if (!Array.isArray(row)) return;
+        row.forEach((cell, c) => {
+          if (cell && cell.t === 'n') specialCells.addCellFacts(r, c, { conditionalNumberFormat: true });
+        });
+      });
+    }
+    // SpreadsheetML 2003：数值原文同样核对（读取库按 parseFloat 读，见 scanXlmlNumberLiterals）
+    if (specialCells && markTextSource && container === 'text' && sheetRange && !textContainerValuesInferred(filePath, odsContent)
+      && !(odsContent && odsContent.flat)) {
+      const literals = scanXlmlNumberLiterals(filePath, targetSheetName);
+      const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet['!data']) ? sheet['!data'] : null);
+      if (literals && literals.size && denseRows) {
+        denseRows.forEach((row, r) => {
+          if (!Array.isArray(row)) return;
+          row.forEach((cell, c) => {
+            if (!cell || cell.t !== 'n' || typeof cell.v !== 'number') return;
+            const literal = literals.get(`${r}:${c}`);
+            if (typeof literal === 'string' && literal !== String(cell.v)) specialCells.addCellFacts(r, c, { numberLiteral: literal });
+          });
+        });
+      }
+    }
+    if (specialCells && markTextSource && container === 'zip' && sheetRange) {
+      try {
+        markXlsxNumericCellFacts({ filePath, workbook, sheet, sheetName: targetSheetName, range: sheetRange, specials: specialCells });
+      } catch (literalError) {
+        if (isMemoryLimitError(literalError)) throw literalError;
+      }
+      try {
+        markXlsxTextCellFacts({ filePath, workbook, sheet, sheetName: targetSheetName, specials: specialCells });
+      } catch (textError) {
+        if (isMemoryLimitError(textError)) throw textError;
+      }
     }
     // 下标与 blankrows 读取的行、列一致（行从有效范围首行起、列从首列起），不保留空行时无法对应，不取原文。
     //   取不到原文时保持读取结果（生成时按无法核对原值提示）；容量类错误照常按文件过大处理
@@ -3966,6 +4446,9 @@ function readWorkbookRowsUnchecked(filePath, {
     if (specialCells) {
       Object.defineProperty(result, 'excelErrorCells', { value: specialCells, enumerable: false });
       Object.defineProperty(result, 'unwritableRanges', { value: unwritableRanges || [], enumerable: false });
+      if (mergedRanges) Object.defineProperty(result, 'mergedRanges', { value: mergedRanges, enumerable: false });
+      if (arrayResultRanges && arrayResultRanges.length) Object.defineProperty(result, 'arrayResultRanges', { value: arrayResultRanges, enumerable: false });
+      if (cellPresenceUnverified) Object.defineProperty(result, 'cellPresenceUnverified', { value: true, enumerable: false });
     }
     if (sourceText) {
       Object.defineProperty(result, 'sourceText', { value: sourceText, enumerable: false });
@@ -3981,6 +4464,14 @@ function readWorkbookRowsUnchecked(filePath, {
       if (errorValueRows.size) Object.defineProperty(result, 'errorValueRows', { value: errorValueRows, enumerable: false });
       const outOfRangeContentRows = collectOutOfRangeContentRows(sheet, sheetRange);
       if (outOfRangeContentRows.size) Object.defineProperty(result, 'outOfRangeContentRows', { value: outOfRangeContentRows, enumerable: false });
+      // v3.2.24 余额校验：声明范围最后一行之后仍有内容的行（导出程序追加数据后没有更新范围），这些行整行都读不到
+      //   没有缓存结果的公式在读取库里没有值（不在 outOfRangeContentRows 里），按原文扫描到的公式单元格补上（Codex 审查第 7 轮）
+      const beyondRangeRows = new Set([
+        ...Array.from(outOfRangeContentRows).filter((rawIndex) => rawIndex > sheetRange.e.r - sheetRange.s.r),
+        ...(Array.isArray(scanned.formulaCells) ? scanned.formulaCells : [])
+          .filter((cell) => cell && Number.isInteger(cell.r) && cell.r > sheetRange.e.r).map((cell) => cell.r - sheetRange.s.r)
+      ]);
+      if (beyondRangeRows.size) Object.defineProperty(result, 'beyondRangeContentRows', { value: beyondRangeRows, enumerable: false });
     }
     return result;
   } catch (error) {
@@ -4128,18 +4619,35 @@ function collectMatchedRows({
   // v3.2.21 B112：与 rows 同下标，换成长整数原文的数据单元格 → 读取库的值（Map<列下标, 值>，没有为 null）
   const longIntegerReadValues = [];
   const summaryLabels = ['总收入笔数', '总收入金额', '总支出笔数', '总支出金额'];
+  const isSummaryLabelCell = (value) => summaryLabels.some((label) => normalizeCell(value).includes(label));
+  // v3.2.24：遇汇总标签停止读取时记下位置，以及其后模板列范围内仍有内容、且不是汇总标签的行数（不可枚举，
+  //   不改变既有返回结构）。余额校验据此拒绝「汇总行之后还有内容」的文件，不把没读到的行当成空行。
+  let summaryBreak = null;
+  const tailRows = meaningfulRows.slice(matchedRowIndex);
+  // v3.2.24：模板列范围内有读成空值的 Excel 错误值、没有结果的公式等（readRowsWithMetadata 的 keepCellMarkedRows）也算有内容
+  const hasMarkedCellInRange = (row) => Boolean(row.markedColumns) && Array.from(row.markedColumns)
+    .some((column) => column >= matchedColumnIndex && column < matchedColumnIndex + expectedHeaderCount);
 
-  for (const [index, row] of meaningfulRows.slice(matchedRowIndex).entries()) {
+  for (const [index, row] of tailRows.entries()) {
     const normalizedCells = row.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
 
     while (normalizedCells.length < expectedHeaderCount) {
       normalizedCells.push('');
     }
 
-    if (
-      index > 0 &&
-      summaryLabels.some((label) => normalizeCell(normalizedCells[0]).includes(label))
-    ) {
+    if (index > 0 && isSummaryLabelCell(normalizedCells[0])) {
+      const trailingRowNumbers = [];
+      // 其后第一列带汇总标签字样的行另记原文（release/v3.2.24 Codex 审查第 2 轮 P1）：余额校验只把单独的汇总标签当汇总行，
+      //   备注里带这些字样的（「本月总收入金额调整」）可能是一条余额，同样算汇总行之后的内容
+      const trailingLabelRows = [];
+      tailRows.slice(index + 1).forEach((laterRow) => {
+        const cells = laterRow.cells.slice(matchedColumnIndex, matchedColumnIndex + expectedHeaderCount);
+        if (!isRowMeaningful(cells) && !hasMarkedCellInRange(laterRow)) return;
+        if (isSummaryLabelCell(cells[0])) trailingLabelRows.push({ rowNumber: laterRow.rowNumber, labelText: normalizeCell(cells[0]) });
+        else trailingRowNumbers.push(laterRow.rowNumber);
+      });
+      // labelText：该行第一列的原文（余额校验核对是不是单独的汇总标签，见 balance-check isStandaloneSummaryLabel）
+      summaryBreak = { rowNumber: row.rowNumber, trailingRowNumbers, trailingLabelRows, labelText: normalizeCell(normalizedCells[0]) };
       break;
     }
 
@@ -4168,7 +4676,7 @@ function collectMatchedRows({
       });
     }
 
-    if (index > 0 && !isRowMeaningful(dataCells)) {
+    if (index > 0 && !isRowMeaningful(dataCells) && !hasMarkedCellInRange(row)) {
       continue;
     }
 
@@ -4181,7 +4689,7 @@ function collectMatchedRows({
     }
   }
 
-  return {
+  const collected = {
     rows,
     rowNumbers,
     headerBreaks,
@@ -4189,6 +4697,8 @@ function collectMatchedRows({
     ...(fullRows ? { fullRows, fullHeaders } : {}),
     ...(headerRows ? { headerRows } : {})
   };
+  Object.defineProperty(collected, 'summaryBreak', { value: summaryBreak, enumerable: false });
+  return collected;
 }
 
 // 在「有意义行」二维数组里定位表头：找首个「连续子序列全等 normalizedExpectedHeaders」的行 + 起始列偏移。
@@ -4242,11 +4752,20 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     // headerOnly（网银模板读取表头）：只读到第一个有值的行（见 rangeThroughFirstValueRow）
     headerOnly = false,
     // exactSourceText（v3.2.21 B112，网银账单生成）：数据行的长整数换成文件原文、CSV 取 Excel 显示值（见 readWorkbookRowsUnchecked）
-    exactSourceText = false
+    exactSourceText = false,
+    // includeTextSourceMarks（v3.2.24 余额校验，须同时 includeCellMarks）：文本型工作簿的逐格标记另带单元格原文
+    //   （{ sourceText }，见 markTextSourceCells）；其他容器的数值单元格另带按数字格式显示的文本（见 markNumberDisplayTextCells）
+    includeTextSourceMarks = false,
+    // keepCellMarkedRows（v3.2.24 余额校验，须同时 includeCellMarks）：只有读成空值的 Excel 错误值、没有结果的公式、编码有损
+    //   单元格的行不按空行略过，由调用方逐行记为无法校验；汇总行之后出现时同样算「还有内容」
+    keepCellMarkedRows = false,
+    // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
+    maxRows = 0
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
-    blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true
+    blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true, maxRows,
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks)
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;
@@ -4325,6 +4844,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       const marks = new Map();
       rowMarks.forEach((mark, columnIndex) => {
         if (columnIndex >= 0) marks.set(columnIndex + firstColumnIndex, mark);
+        // 整行原文无法核对（markRowUnknown，键 -1，不对应任何物理列）：余额校验据此把这一行记为无法确认（Codex 审查第 9 轮）；
+        //   按物理列取标记的调用方取不到它
+        else if (columnIndex === -1 && mark && typeof mark === 'object' && mark.unknownValue !== undefined) marks.set(-1, mark);
       });
       if (marks.size) cellMarks.set(rawIndex + firstRowNumber, marks);
     });
@@ -4338,8 +4860,32 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       if (!marks.has(c)) marks.set(c, { unknownFormula: '工作表原文含公式' });
     });
   }
+  // keepCellMarkedRows：行下标（与 rawRows 同）→ 有错误值、公式、编码有损标记的列（与 cells 同下标）
+  const markedColumnsByRow = keepCellMarkedRows && errorCells ? new Map() : null;
+  if (markedColumnsByRow) {
+    const addMarkedColumn = (rawIndex, columnIndex) => {
+      if (rawIndex < 0 || columnIndex < 0) return;
+      if (!markedColumnsByRow.has(rawIndex)) markedColumnsByRow.set(rawIndex, new Set());
+      markedColumnsByRow.get(rawIndex).add(columnIndex);
+    };
+    errorCells.forEach((rowMarks, rawIndex) => {
+      rowMarks.forEach((mark, columnIndex) => {
+        if (!mark || typeof mark !== 'object') return;
+        if (mark.excelError !== undefined || mark.unknownFormula !== undefined || mark.unknownValue !== undefined) {
+          addMarkedColumn(rawIndex, columnIndex);
+        }
+      });
+    });
+    if (Array.isArray(rawRows.formulaCells)) {
+      rawRows.formulaCells.forEach(({ r, c }) => addMarkedColumn(r + 1 - firstRowNumber, c - firstColumnIndex));
+    }
+  }
   // 不能单独填写的区域（合并单元格、数组公式；物理坐标）：跨 Sheet 回填按目标坐标判断
   const unwritableRanges = includeCellMarks && errorCells && Array.isArray(rawRows.unwritableRanges) ? rawRows.unwritableRanges : null;
+  // 合并区域（物理坐标，v3.2.24 余额校验，见 collectMergedRanges）
+  const mergedRanges = includeCellMarks && errorCells && Array.isArray(rawRows.mergedRanges) ? rawRows.mergedRanges : null;
+  const arrayResultRanges = includeCellMarks && errorCells && Array.isArray(rawRows.arrayResultRanges) ? rawRows.arrayResultRanges : null;
+  const cellPresenceUnverified = includeCellMarks && errorCells && rawRows.cellPresenceUnverified === true;
   // ISO 日期单元格：映射取值改成按原文换算的本工作簿日期系统序号；查重整行保持原值（见 isoTextToSerial）
   const isoDateCells = rawRows.isoDateCells instanceof Map ? rawRows.isoDateCells : null;
   // 读成无效数值的原生日期单元格的原文：行号 → Excel 物理列（A 列为 0）→ 原文，只供报错显示
@@ -4378,16 +4924,18 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
         : null;
       const displayCells = buildDisplayCells(cells, index);
       const longIntegerReadValues = buildLongIntegerReadValues(cells, index);
+      const markedColumns = markedColumnsByRow ? markedColumnsByRow.get(index) : null;
       return {
         rowNumber: index + firstRowNumber,
         cells,
         ...(legacyCells ? { legacyCells } : {}),
         ...(fullCells ? { fullCells } : {}),
         ...(displayCells ? { displayCells } : {}),
-        ...(longIntegerReadValues ? { longIntegerReadValues } : {})
+        ...(longIntegerReadValues ? { longIntegerReadValues } : {}),
+        ...(markedColumns ? { markedColumns } : {})
       };
     })
-    .filter((row) => isRowMeaningful(row.cells));
+    .filter((row) => isRowMeaningful(row.cells) || Boolean(row.markedColumns));
 
   if (!meaningfulRows.length) {
     if (allowEmpty && !headerCandidates.length) {
@@ -4411,6 +4959,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       ...odsSheetEntries,
       ...(cellMarks ? { cellMarks } : {}),
       ...(unwritableRanges ? { unwritableRanges } : {}),
+      ...(mergedRanges ? { mergedRanges } : {}),
+      ...(arrayResultRanges ? { arrayResultRanges } : {}),
+      ...(cellPresenceUnverified ? { cellPresenceUnverified } : {}),
       ...(invalidDateTexts.size ? { invalidDateTexts } : {}),
       // 不按表头定位时整行即全部列：查重的整行同样带错误值 / 未缓存公式标记与物理列偏移
       ...(includeFullRows ? {
@@ -4440,6 +4991,9 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     Object.assign(matched, odsSheetEntries);
     if (cellMarks) matched.cellMarks = cellMarks;
     if (unwritableRanges) matched.unwritableRanges = unwritableRanges;
+    if (mergedRanges) matched.mergedRanges = mergedRanges;
+    if (arrayResultRanges) matched.arrayResultRanges = arrayResultRanges;
+    if (cellPresenceUnverified) matched.cellPresenceUnverified = true;
     if (invalidDateTexts.size) matched.invalidDateTexts = invalidDateTexts;
     // 整行第 0 个单元格对应的 Excel 物理列下标（A 列为 0），查重按物理列对齐时使用
     if (includeFullRows) matched.fullColumnOffset = Number(rawRows.firstColumnIndex) > 0 ? Number(rawRows.firstColumnIndex) : 0;
@@ -4453,6 +5007,8 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       ...(rawRows.outOfRangeContentRows instanceof Set ? rawRows.outOfRangeContentRows : [])
     ]);
     hiddenContentRows.forEach((rawIndex) => {
+      // keepCellMarkedRows 已保留下来的行（只有 Excel 错误值等标记）已在 rowsForCollect 里，不重复计入
+      if (markedColumnsByRow && markedColumnsByRow.has(rawIndex)) return;
       if (rawIndex > headerRawIndex && !isRowMeaningful(trimTrailingEmptyCells(Array.isArray(rawRows[rawIndex]) ? rawRows[rawIndex] : []))) {
         hiddenRowsBelowHeader += 1;
       }
@@ -4461,6 +5017,85 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
       value: rowsForCollect.length - matchedRowIndex - 1 + hiddenRowsBelowHeader,
       enumerable: false
     });
+    // v3.2.24 余额校验：表头以下、声明范围之后仍有内容的行号（读取结果里没有这些行），余额校验据此整份拒绝
+    const beyondRangeRowNumbers = rawRows.beyondRangeContentRows instanceof Set
+      ? Array.from(rawRows.beyondRangeContentRows).filter((rawIndex) => rawIndex > headerRawIndex)
+        .sort((left, right) => left - right).map((rawIndex) => rawIndex + firstRowNumber)
+      : [];
+    Object.defineProperty(matched, 'beyondRangeRowNumbers', { value: beyondRangeRowNumbers, enumerable: false });
+    // v3.2.24 余额校验（keepCellMarkedRows）：表头以外像表头的行（release/v3.2.24 Codex 审查第 5、6 轮 P1 ⚠️ 资金口径），余额校验据此
+    //   整份拒绝。不可枚举：
+    //   - suspectHeaderRowNumbers：在某个起始列上其余列名都与模板吻合、不吻合的格都读不出原值（错误值、编码有损、没有结果的公式；
+    //     有计算结果的公式按读到的值算）的行——首段表头读不出（#REF!、公式没有缓存结果）时读取从后一段表头开始，漏掉首段余额；
+    //   - headerLayoutRowNumbers：与模板表头不完全相同、却含多个模板列名的行——命中的表头之前的（首段列名、列序、起始列或
+    //     空列写法不同）会漏读首段；之后的（后一段改了列名、调换了列序或换了起始列）会按前一段的列位置取错列。
+    //   命中的表头之前的行只在它与命中的表头之间还有其他内容时才算：相邻的是多行表头，没有漏读。汇总行之后模板列范围内有内容的
+    //   行由「汇总行之后还有内容」整份拒绝，这里只补上在其他列出现的表头（第 7 轮）
+    const suspectHeaderRowNumbers = [];
+    const headerLayoutRowNumbers = [];
+    if (markedColumnsByRow) {
+      const width = normalizedExpectedHeaders.length;
+      const expectedNames = new Set(normalizedExpectedHeaders.filter(Boolean));
+      const unreadableAt = (row, columnIndex) => {
+        if (!row.markedColumns || !row.markedColumns.has(columnIndex)) return false;
+        const rowMarks = errorCells instanceof Map ? errorCells.get(row.rowNumber - firstRowNumber) : null;
+        const mark = rowMarks instanceof Map ? rowMarks.get(columnIndex) : null;
+        if (mark && typeof mark === 'object' && (mark.excelError !== undefined || mark.unknownValue !== undefined)) return true;
+        return normalizeCell(row.cells[columnIndex]) === '';
+      };
+      // 行尾读成空值的错误格不在 cells 里：扫描的右边界计入最右侧的标记列（表头右移、末尾是 #REF! 时，第 7 轮 P2）
+      const rowSpanOf = (row) => (row.markedColumns
+        ? Math.max(row.cells.length, ...Array.from(row.markedColumns, (column) => column + 1))
+        : row.cells.length);
+      const brokenHeader = (row) => {
+        if (!row.markedColumns) return false;
+        const span = Math.max(rowSpanOf(row), width);
+        for (let start = 0; start + width <= span; start += 1) {
+          let matchedCount = 0;
+          let mismatchCount = 0;
+          const mismatchesUnreadable = normalizedExpectedHeaders.every((expected, headerIndex) => {
+            if (normalizeCell(row.cells[start + headerIndex]) === expected) {
+              if (expected) matchedCount += 1;
+              return true;
+            }
+            mismatchCount += 1;
+            return unreadableAt(row, start + headerIndex);
+          });
+          if (mismatchesUnreadable && mismatchCount > 0 && matchedCount > 0) return true;
+        }
+        return false;
+      };
+      // 整行（含模板表头范围以外的列）里不同的模板列名个数
+      const headerNameCount = (row) => new Set(row.cells.map((cell) => normalizeCell(cell)).filter((name) => expectedNames.has(name))).size;
+      // 命中的表头之前：至少含 max(2, 模板列名数 − 1) 个模板列名才算前一段表头。表头上方的账户摘要（「账号,AC1,币种,USD」，
+      //   列名与值交替）只含少数列名，不算（第 7 轮 P2）
+      const previousHeaderKindOf = (row) => {
+        if (brokenHeader(row)) return 'broken';
+        return headerNameCount(row) >= Math.max(2, expectedNames.size - 1) ? 'layout' : '';
+      };
+      // 命中的表头之后：含两个以上模板列名、又不是与模板表头完全相同的表头，都按改过的表头处理——后一段把「余额」改成
+      //   「期初余额」「期末余额」时其余列名都在原位，按前一段的列位置会把期初余额当成余额（第 7 轮 P1 ⚠️ 资金口径）
+      const laterHeaderKindOf = (row) => {
+        if (brokenHeader(row)) return 'broken';
+        return headerNameCount(row) >= 2 ? 'layout' : '';
+      };
+      rowsForCollect.slice(0, matchedRowIndex).forEach((row, index) => {
+        const kind = previousHeaderKindOf(row);
+        if (!kind || !rowsForCollect.slice(index + 1, matchedRowIndex).some((between) => !previousHeaderKindOf(between))) return;
+        (kind === 'broken' ? suspectHeaderRowNumbers : headerLayoutRowNumbers).push(row.rowNumber);
+      });
+      const segmentHeaderRows = new Set([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
+      const rowsAfterSummary = new Set(matched.summaryBreak ? matched.summaryBreak.trailingRowNumbers : []);
+      rowsForCollect.slice(matchedRowIndex + 1).forEach((row) => {
+        if (segmentHeaderRows.has(row.rowNumber) || rowsAfterSummary.has(row.rowNumber)) return;
+        const kind = laterHeaderKindOf(row);
+        if (kind) (kind === 'broken' ? suspectHeaderRowNumbers : headerLayoutRowNumbers).push(row.rowNumber);
+      });
+      suspectHeaderRowNumbers.sort((left, right) => left - right);
+      headerLayoutRowNumbers.sort((left, right) => left - right);
+    }
+    Object.defineProperty(matched, 'suspectHeaderRowNumbers', { value: suspectHeaderRowNumbers, enumerable: false });
+    Object.defineProperty(matched, 'headerLayoutRowNumbers', { value: headerLayoutRowNumbers, enumerable: false });
     notifyWorkbookRows([rowsForCollect[matchedRowIndex].rowNumber, ...matched.headerBreaks]);
     return withReadFacts(matched);
   };
@@ -4513,11 +5148,14 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
 //   maxColCount：流式解析每行的固定列宽上界（须 ≥ 任何候选表头可能的列数，避免宽表头被截断；detector 传足够大值）。
 //   返回 { rows, truncated }：rows 为前 N 个有意义行的 cell 数组；truncated 表示文件还有更多行（已达 maxRows 上限）。
 //   decodeTextEscapes：还原 OOXML 文本转义（与 SheetJS 读取同一口径；链接表的表头识别与预检传 true，与流式导入一致）；
-//     无法确认原值的格读成 UNVERIFIABLE_CELL_TEXT，不与任何表头相等（流式导入同样不认这类格为表头，Codex 第八轮 P1）
+//     无法确认原值的格与还原了转义的格读成 UNVERIFIABLE_CELL_TEXT，不与任何表头相等（流式导入同样不认这类格为表头，
+//     Codex 第八、十八、二十轮）。此时另返回 unmarkedRows：同一批行按还原后的值、不替换标记（无法确认原值的格按 SheetJS 的
+//     结果），供导入不经流式读取的表（退款订单、外汇交割表）在类型识别时按实际读取口径匹配表头（Codex 第二十轮 P2）
 // 含未配对的代理项：XLSX、CSV 读出的表头与保存的模板表头都不可能含有，不会与任何可配置的列名相等（Codex 第九轮 P3）
 const UNVERIFIABLE_CELL_TEXT = '\uD800（无法确认原值的文本）';
 
-async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false } = {}) {
+// singleSheetFallback：包内没有 sheet1.xml、只有一个 worksheet 时改读它（见 readXlsxStreamed）
+async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, decodeTextEscapes = false, singleSheetFallback = false } = {}) {
   ensureSupportedFile(filePath);
 
   if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
@@ -4525,28 +5163,35 @@ async function readMeaningfulRowsHead(filePath, maxRows, { maxColCount = 256, de
   }
 
   const rows = [];
+  const unmarkedRows = [];
   // readXlsxStreamed 缺 sheet1.xml 时会 throw（如极罕见的非 sheet1 物理名/真损坏）；由调用方捕获回退/转 read-error。
   const { truncated } = await readXlsxStreamed(
     filePath,
     (cells, _rowIdx, textInfo) => {
-      // 还原出的首尾空白去掉后才与表头相等的格同样读成标记，不认作表头（与流式导入一致，Codex 第十八轮 P1）
-      if (textInfo) [...textInfo.unverifiableColumns, ...textInfo.trimSensitiveColumns].forEach((index) => { cells[index] = UNVERIFIABLE_CELL_TEXT; });
+      if (decodeTextEscapes) {
+        const plain = trimTrailingEmptyCells([...cells]);
+        if (isRowMeaningful(plain)) unmarkedRows.push(plain);
+      }
+      // 还原了转义的格同样读成标记，不认作表头（与流式导入一致）：ExcelJS 写出的字面「BizId_x000d_」不是「BizId」列
+      //   （Codex 第十八轮 P1），字面「附加_x000A_编号」不是模板中含换行的「附加↵编号」列（第二十轮 P2）
+      if (textInfo) [...textInfo.unverifiableColumns, ...textInfo.escapedColumns].forEach((index) => { cells[index] = UNVERIFIABLE_CELL_TEXT; });
       const trimmed = trimTrailingEmptyCells(cells);
       if (isRowMeaningful(trimmed)) {
         rows.push(trimmed);
       }
     },
-    { colCount: maxColCount, maxRows, decodeTextEscapes }
+    { colCount: maxColCount, maxRows, decodeTextEscapes, singleSheetFallback }
   );
 
-  return { rows, truncated: !!truncated };
+  return decodeTextEscapes ? { rows, truncated: !!truncated, unmarkedRows } : { rows, truncated: !!truncated };
 }
 
 // 轻量读取 .xlsx 的 sheet 元信息（仅解析 xl/workbook.xml 取 sheet 名顺序 + 数物理 worksheet entry）。
 //   ⚠️ 仅 .xlsx：用于 detector 在「不全量解压」前提下判定单/多 sheet（SheetJS listSheetNames 的
 //      bookSheets:true 对 65 万行大文件仍会全量解压 → 撞 ~4GB RSS；本函数 JSZip 只读 workbook.xml 小 entry，
 //      峰值与 readMeaningfulRowsHead 同量级，不 OOM）。
-//   返回 { sheetNames, worksheetEntryCount }：sheetNames 顺序与 SheetJS SheetNames 一致（同读 workbook.xml）。
+//   返回 { sheetNames, worksheetEntryCount, worksheetEntryNames }：sheetNames 顺序与 SheetJS SheetNames 一致（同读 workbook.xml）；
+//   worksheetEntryNames 为包内 worksheet 路径。
 //   解析失败（非 zip / 缺 workbook.xml / 损坏）抛错，由调用方回退 SheetJS listSheetNames。
 async function readXlsxSheetMetaLite(filePath) {
   const buffer = await fs.promises.readFile(filePath);
@@ -4563,9 +5208,29 @@ async function readXlsxSheetMetaLite(filePath) {
   while ((m = re.exec(wbXml))) {
     sheetNames.push(xmlUnescapeName(m[1]));
   }
-  const worksheetEntryCount = Object.keys(zip.files)
-    .filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n)).length;
-  return { sheetNames, worksheetEntryCount };
+  const worksheetEntryNames = Object.keys(zip.files)
+    .filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n));
+  return { sheetNames, worksheetEntryCount: worksheetEntryNames.length, worksheetEntryNames };
+}
+
+// release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：类型识别的流式读取失败（唯一工作表不叫 sheet1.xml 等）、回退 SheetJS 全量读时，
+//   读出的表头已还原 Excel 文本转义（_xHHHH_），无法再区分字面写法与转义。这里只看工作表与共享字符串的原文里有没有转义写法，
+//   有则由调用方把按流式导入口径识别的表头当作无法确认。读不出原文同样按有转义处理（保守）
+const XLSX_TEXT_ESCAPE_PATTERN = /_x[0-9a-f]{4}_/i;
+
+async function xlsxContainsTextEscapes(filePath) {
+  try {
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(filePath));
+    const entries = Object.keys(zip.files).filter((name) => (
+      /^xl\/worksheets\/[^/]+\.xml$/i.test(name) || /^xl\/sharedStrings\.xml$/i.test(name)
+    ));
+    for (const name of entries) {
+      if (XLSX_TEXT_ESCAPE_PATTERN.test(await zip.file(name).async('string'))) return true;
+    }
+    return false;
+  } catch (_error) {
+    return true;
+  }
 }
 
 // workbook.xml 内 sheet name 的最小 XML 实体反转义（名字里可能含 & < > 等被转义字符）。
@@ -4702,6 +5367,7 @@ function listSheetNames(filePath) {
 
 module.exports = {
   xmlStartTagPattern,
+  classifyBalanceStatementSource,
   isHtmlWorkbookFile,
   normalizeOdsContentText,
   normalizeXlsxSharedStringsBuffer,
@@ -4740,6 +5406,7 @@ module.exports = {
   readRows,
   readRowsWithMetadata,
   readXlsxSheetMetaLite,
+  xlsxContainsTextEscapes,
   // 按需解压 ZIP 条目（导出供单测）
   openZipEntriesLazily,
   // v3.2.22：补录余额「导入余额文件」按部件原文核对结构白名单与公式的缓存值（含共享公式的从属单元格、数组公式的结果区域）

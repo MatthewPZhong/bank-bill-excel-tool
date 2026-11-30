@@ -75,13 +75,14 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
     const { readMeaningfulRowsHead } = source('backend/file-service/readers');
     assert.deepEqual(await readMeaningfulRowsHead(filename, 1, { maxColCount: 2 }),
       { rows: [['列A', '列B']], truncated: true });
-    assert.deepEqual(calls.at(-1), { colCount: 2, maxRows: 1, decodeTextEscapes: false });
+    assert.deepEqual(calls.at(-1), { colCount: 2, maxRows: 1, decodeTextEscapes: false, singleSheetFallback: false });
     const { streamLinkedRowsToInsert } = source('main-process/linked-table-stream-source');
     const rows = [];
     assert.deepEqual(await streamLinkedRowsToInsert(filename, { expectedHeaders: ['列A', '列B'] }, (row) => rows.push(row)), { matched: true });
     assert.deepEqual(rows, [{ 列A: '0001', 列B: '1000.00' }]);
     // v3.2.22 B113：链接表流式导入还原 OOXML 文本转义（与非流式读取一致）；工具箱入口不还原
-    assert.deepEqual(calls.at(-1), { colCount: 2, decodeTextEscapes: true });
+    // release/v3.2.24（Codex 审查第 2 轮）：唯一的工作表不在 sheet1.xml 时读这张表，与表头识别、模板预检一致
+    assert.deepEqual(calls.at(-1), { colCount: 2, decodeTextEscapes: true, singleSheetFallback: true });
     const toolbox = source('main-process/toolbox-stream-io');
     const data = [];
     assert.equal((await toolbox.streamDataRows(filename, (row) => data.push(row))).dataRowCount, 1);

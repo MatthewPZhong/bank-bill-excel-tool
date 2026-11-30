@@ -521,7 +521,9 @@ contextBridge.exposeInMainWorld('desktopApi', {
   balanceSeeds: {
     list: (owner) => ipcRenderer.invoke('balance-seed:list', owner),
     update: (payload) => ipcRenderer.invoke('balance-seed:update', payload),
-    delete: (payload) => ipcRenderer.invoke('balance-seed:delete', payload)
+    delete: (payload) => ipcRenderer.invoke('balance-seed:delete', payload),
+    importPreview: (owner) => ipcRenderer.invoke('balance-seed:import-preview', owner),
+    importApply: (payload) => ipcRenderer.invoke('balance-seed:import-apply', payload)
   },
   files: {
     importFile: (templateId) => ipcRenderer.invoke('file:import', templateId),
@@ -537,6 +539,20 @@ contextBridge.exposeInMainWorld('desktopApi', {
   monthlyBalance: {
     assemble: (payload) => ipcRenderer.invoke('monthly-balance:assemble', payload),
     export: () => ipcRenderer.invoke('monthly-balance:export')
+  },
+  // v3.2.24「余额校验」模式：导入余额账单 → 与余额管理比对并补缺失 → 导出结果
+  balanceCheck: {
+    importFile: () => ipcRenderer.invoke('balance-check:import'),
+    run: () => ipcRenderer.invoke('balance-check:run'),
+    exportResult: () => ipcRenderer.invoke('balance-check:export')
+  },
+  // v3.2.25「设置 → AI设置 → 自动化」：Billflow 对接的启用开关、活动日志与银行对照表
+  automation: {
+    getSettings: () => ipcRenderer.invoke('automation:get-settings'),
+    setEnabled: (enabled) => ipcRenderer.invoke('automation:set-enabled', enabled),
+    openLog: () => ipcRenderer.invoke('automation:open-log'),
+    listBindings: () => ipcRenderer.invoke('automation:list-bindings'),
+    saveBindings: (payload) => ipcRenderer.invoke('automation:save-bindings', payload)
   },
   newAccount: {
     generate: (payload) => ipcRenderer.invoke('new-account:generate', payload),

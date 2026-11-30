@@ -30,6 +30,7 @@ const {
   normalizeCrossSheetBackfillRule,
   upgradeLegacyFeatureFilter
 } = require('../../../src/backend/file-service');
+const { TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
 const { matchMerchantIds, resolveRecognizedBigAccount } = require('../../../src/main-process/big-account-recognition');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
@@ -41,6 +42,10 @@ const MAIN_DEPS = {
   fs,
   FileValidationError,
   SUPPORTED_BUNDLE_VERSION: 5,
+  // v3.2.24：readTemplateBundleFile 只在 v≥11 的包里认余额账单模板类型
+  TEMPLATE_TYPE_BUNDLE_VERSION: 11,
+  TEMPLATE_TYPES,
+  normalizeTemplateType,
   normalizeBundleAccountMappings: () => [],
   // v3.2.18：readTemplateBundleFile 读 v≤6 包时升级「字段筛选特征值」的单套规则与引用
   FEATURE_FILTER_MAPPING_FIELD: '字段筛选特征值',

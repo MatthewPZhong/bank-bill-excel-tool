@@ -689,21 +689,27 @@
       dialog.className = 'modal-card manual-balance-card balance-gap-card balance-seed-replace-card';
       const replacements = Array.isArray(prompt?.replacements) ? prompt.replacements : [];
       const balanceLabel = (item) => (item.balanceSource === 'calculated' ? '计算余额' : '账单余额');
+      // v3.2.24：被替换的记录可能是「余额校验」从余额账单补入的（生成方式「余额账单」），不是人工补录：按来源说明
+      const fromStatement = (item) => item.generationMethod === '余额账单';
+      const sourceLabel = (item) => (fromStatement(item) ? '余额账单补入' : '人工补录');
+      const allSources = replacements.every(fromStatement)
+        ? '余额账单补入'
+        : (replacements.some(fromStatement) ? '人工补录或余额账单补入' : '人工补录');
       const detail = (item) => {
         const adjustment = Number(item.adjustment) || 0;
         const written = adjustment
           ? `（另加余额附加值 ${formatBalanceAmount(adjustment)} 后写入 ${formatBalanceAmount(item.writtenBalance)}）`
           : '';
-        return `${item.billDate}：人工补录余额 ${formatBalanceAmount(item.manualBalance)}，`
+        return `${item.billDate}：${sourceLabel(item)}余额 ${formatBalanceAmount(item.manualBalance)}，`
           + `${balanceLabel(item)} ${formatBalanceAmount(item.balance)}${written}，差额 ${formatBalanceAmount(item.difference, true)}`;
       };
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">人工补录余额将被替换</div>
+          <div class="dialog-title">${allSources}余额将被替换</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="balance-gap-body">
-          <p class="balance-gap-intro">以下账单日已有人工补录的期末余额，与本次生成的余额不一致，共 ${replacements.length} 处：</p>
+          <p class="balance-gap-intro">以下账单日已有${allSources}的期末余额，与本次生成的余额不一致，共 ${replacements.length} 处：</p>
           <ul class="balance-gap-list">
             ${replacements.map((item) => `
               <li class="balance-gap-item">
@@ -713,7 +719,7 @@
             `).join('')}
           </ul>
           <p class="balance-gap-question">请先核查哪一个余额是对的。</p>
-          <p class="balance-gap-warning">确认替换的话，余额账单按本次余额生成，并用它覆盖人工补录的余额，之后导入从它接着计算；不替换请返回核查，余额账单不会生成。</p>
+          <p class="balance-gap-warning">确认替换的话，余额账单按本次余额生成，并用它覆盖${allSources}的余额，之后导入从它接着计算；不替换请返回核查，余额账单不会生成。</p>
         </div>
         <div class="dialog-actions right">
           <button class="secondary-btn small" type="button" data-action="review">返回核查</button>
@@ -3762,7 +3768,6 @@
           <div class="big-account-footer-left">
             <button class="secondary-btn small" type="button" data-action="add">新增</button>
             <button class="secondary-btn small" type="button" data-action="import-bank-info">导入银行账号信息</button>
-            <button class="secondary-btn small" type="button" data-action="balance-management">余额附加值</button>
           </div>
           <button class="primary-btn small" type="button" data-action="done">完成</button>
         </div>
@@ -4215,31 +4220,6 @@
           setStatus(result.message, 'success');
         }
       });
-      dialog.querySelector('[data-action="balance-management"]').addEventListener('click', async () => {
-        cleanupFloatingDropdown();
-        if (!templateName || !templateId) {
-          setStatus('请先选择模板', 'error');
-          return;
-        }
-        let bigAccountSnapshot;
-        try {
-          const mappingResult = await api.templates.getMappings(templateId);
-          bigAccountSnapshot = Array.isArray(mappingResult?.bigAccounts) ? mappingResult.bigAccounts : [];
-        } catch (_error) {
-          bigAccountSnapshot = [];
-        }
-        if (!bigAccountSnapshot.length) {
-          setStatus('请先保存大账号配置后再使用余额附加值', 'error');
-          return;
-        }
-        pushModal(overlay, () => createBalanceAddonManagerDialog({
-          templateName,
-          bigAccounts: bigAccountSnapshot,
-          onClose: () => {
-            returnToModal(overlay);
-          }
-        }));
-      });
       dialog.querySelector('[data-action="done"]').addEventListener('click', () => {
         const rows = Array.from(tbody.querySelectorAll('tr[data-big-account-row]'));
 
@@ -4466,7 +4446,8 @@
 
       function createTemplateRow(template, options = {}) {
         const { isChild = false } = options;
-        const bigAccountSummary = template.bigAccountSummary || '未设置';
+        // v3.2.24：「大账号」列改为「模板类型」（明细账单 / 余额账单）；大账号在【修改】→【维护大账号】【映射管理】中查看
+        const templateTypeLabel = template.templateType === 'balance' ? '余额账单' : '明细账单';
         const row = document.createElement('tr');
         if (isChild) {
           row.className = 'template-child-row';
@@ -4474,9 +4455,7 @@
         const namePrefix = isChild ? '<span class="child-indent">\u00A0\u00A0└ </span>' : '';
         row.innerHTML = `
           <td>${namePrefix}${escapeHtml(template.name)}</td>
-          <td class="manager-big-account-cell">
-            <span class="manager-big-account-summary" title="${escapeHtml(bigAccountSummary)}">${escapeHtml(bigAccountSummary)}</span>
-          </td>
+          <td class="manager-template-type-cell" data-template-type="${template.templateType === 'balance' ? 'balance' : 'detail'}">${templateTypeLabel}</td>
           <td class="manager-action-cell">
             <div class="manager-row-actions template-manager-row-actions">
               <span class="manager-row-lead-actions">
@@ -4560,13 +4539,6 @@
       }
 
       // v3.2.15（§4.3）：渠道行沿用原主模板行的展开/折叠样式，子模板在折叠栏中；普通模板在后。
-      function summarizeChannelBigAccounts(children) {
-        const summaries = Array.from(new Set(children
-          .map((child) => child.bigAccountSummary || '未设置')
-          .filter((summary) => summary !== '未设置')));
-        return summaries.length ? summaries.join('、') : '未设置';
-      }
-
       async function runChannelWrite(manager, action) {
         let result;
         try {
@@ -4591,15 +4563,12 @@
       }
 
       function createChannelRow(channel, children) {
-        const bigAccountSummary = summarizeChannelBigAccounts(children);
         const row = document.createElement('tr');
         row.className = 'template-channel-row';
         row.dataset.channelId = String(channel.id);
         row.innerHTML = `
           <td>${escapeHtml(channel.name)}</td>
-          <td class="manager-big-account-cell">
-            <span class="manager-big-account-summary" title="${escapeHtml(bigAccountSummary)}">${escapeHtml(bigAccountSummary)}</span>
-          </td>
+          <td class="manager-template-type-cell"></td>
           <td class="manager-action-cell">
             <div class="manager-row-actions template-manager-row-actions">
               <span class="manager-row-lead-actions">
@@ -4733,7 +4702,7 @@
             <thead>
               <tr>
                 <th>模板名称</th>
-                <th>大账号</th>
+                <th>模板类型</th>
                 <th class="manager-action-header"><span class="manager-action-header-label">执行操作</span></th>
               </tr>
             </thead>
@@ -4751,8 +4720,9 @@
 
       const writeScope = createDialogWriteScope(overlay, dialog);
       dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      // v3.2.24：余额管理已移到设置页；这里保留为快捷入口，在模板管理之上打开「设置 → 余额管理」。
       dialog.querySelector('[data-action="balance-seed-management"]').addEventListener('click', () => {
-        pushModal(overlay, () => createBalanceSeedManagerDialog());
+        if (typeof ui.openBalanceManagement === 'function') ui.openBalanceManagement(overlay);
       });
       async function runBundleAction(kind) {
         const handle = writeScope.begin();
@@ -5032,12 +5002,17 @@
       dialog.className = 'modal-card mapping-card';
       // v3.2.15（§4.2）：【渠道存在多个子模板】新建同名渠道；【设为子模板】选择渠道；两者互斥。
       //   打开属于渠道的模板时，【设为子模板】为勾选状态并选中所属渠道。
+      // v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）：勾选【设为子模板】后，【渠道存在多个子模板】的位置
+      //   换成【设为余额账单模板】；勾选它时字段表只保留 Balance / BillDate / MerchantId / Currency，其余行不保存。
       const templateChannelId = Number(payload.template.channelId || 0) || null;
+      const BALANCE_TEMPLATE_FIELDS = ['Balance', 'BillDate', 'MerchantId', 'Currency'];
+      const initiallyBalanceTemplate = Boolean(templateChannelId) && payload.template.templateType === 'balance';
       dialog.innerHTML = `
         <div class="dialog-header">
           <div class="dialog-title">映射关系管理</div>
           <div class="dialog-header-checkboxes">
-            <label class="dialog-checkbox-label"><input type="checkbox" data-role="create-channel">渠道存在多个子模板</label>
+            <label class="dialog-checkbox-label" data-slot="create-channel" ${templateChannelId ? 'style="display:none"' : ''}><input type="checkbox" data-role="create-channel">渠道存在多个子模板</label>
+            <label class="dialog-checkbox-label" data-slot="balance-template" ${templateChannelId ? '' : 'style="display:none"'}><input type="checkbox" data-role="balance-template" ${initiallyBalanceTemplate ? 'checked' : ''}>设为余额账单模板</label>
             <label class="dialog-checkbox-label"><input type="checkbox" data-role="is-child" ${templateChannelId ? 'checked' : ''}>设为子模板</label>
             <span class="dialog-child-parent-select-wrapper" ${templateChannelId ? '' : 'style="display:none"'}>
               渠道 <select data-role="channel-select"></select>
@@ -5064,6 +5039,9 @@
 
       const createChannelCheckbox = dialog.querySelector('[data-role="create-channel"]');
       const isChildCheckbox = dialog.querySelector('[data-role="is-child"]');
+      const balanceTemplateCheckbox = dialog.querySelector('[data-role="balance-template"]');
+      const createChannelSlot = dialog.querySelector('[data-slot="create-channel"]');
+      const balanceTemplateSlot = dialog.querySelector('[data-slot="balance-template"]');
       const channelSelectWrapper = dialog.querySelector('.dialog-child-parent-select-wrapper');
       const channelSelect = dialog.querySelector('[data-role="channel-select"]');
       let mappingWriteEpoch = 0;
@@ -5098,14 +5076,35 @@
         }
       });
 
+      const isBalanceTemplateSelected = () => isChildCheckbox.checked && balanceTemplateCheckbox.checked;
+      // 余额账单模板只显示四个字段的行与「日期格式」行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
+      //   日期格式（模板 date_format）余额校验读取账单日期时同样使用：隐藏后 09/10/2026 按默认顺序读成另一个合法日期，
+      //   用户无法在保存前核对（Codex 审查第 9 轮）
+      function syncBalanceTemplateRows() {
+        const balanceOnly = isBalanceTemplateSelected();
+        Array.from(tbody.children).forEach((row) => {
+          const keep = BALANCE_TEMPLATE_FIELDS.includes(row.dataset.templateField || '') || row.dataset.role === 'date-format';
+          row.classList.toggle('mapping-row-balance-hidden', balanceOnly && !keep);
+        });
+        // 「拆分/合并明细账单」开启时 Currency 行被互斥清空并禁用；余额账单模板不用拆分（该行已隐藏），Currency 要能选。
+        //   切回明细账单时按仍在的拆分设置重新互斥。
+        if (balanceOnly) applyBillSplitMergeMutualExclusion(false, { onlyFields: ['Currency'] });
+        else if (isBillSplitMainMappingMutexActive()) applyBillSplitMergeMutualExclusion(true);
+      }
+
       isChildCheckbox.addEventListener('change', () => {
         if (isChildCheckbox.checked) {
           createChannelCheckbox.checked = false;
           channelSelectWrapper.style.display = '';
         } else {
           channelSelectWrapper.style.display = 'none';
+          balanceTemplateCheckbox.checked = false;
         }
+        createChannelSlot.style.display = isChildCheckbox.checked ? 'none' : '';
+        balanceTemplateSlot.style.display = isChildCheckbox.checked ? '' : 'none';
+        syncBalanceTemplateRows();
       });
+      balanceTemplateCheckbox.addEventListener('change', syncBalanceTemplateRows);
 
       // 保存时随映射提交的渠道归属；缺省（不改归属）返回 null。
       function buildChannelAssignment() {
@@ -6057,14 +6056,15 @@
 
       // v1.4.9: 4 方互斥 UI 侧 — 开启「是否拆分/合并明细账单」时 disabled + 清空其它 5 行
       // Currency / Credit Amount / Debit Amount / 按正负号拆分的发生额 / 按字段区分发生额
-      function applyBillSplitMergeMutualExclusion(enabled) {
+      // onlyFields（v3.2.24）：只处理其中的字段——勾选余额账单模板时只解除 Currency 的禁用，其余隐藏行不动
+      function applyBillSplitMergeMutualExclusion(enabled, { onlyFields = null } = {}) {
         const mutexFields = [
           'Currency',
           'Credit Amount',
           'Debit Amount',
           '按正负号拆分的发生额',
           '按字段区分发生额'
-        ];
+        ].filter((targetField) => !onlyFields || onlyFields.includes(targetField));
         mutexFields.forEach((targetField) => {
           const targetRow = rowByField.get(targetField);
           if (!targetRow) return;
@@ -6107,7 +6107,7 @@
         });
         // 禁用时不重新调用 amount-split mutex（它会在 isBillSplitMergeEnabledInTable 返回 true 时 noop）；
         // 解除时重新评估 amount-split mutex，保证 Credit/Debit/按正负号的禁用状态与「按字段区分发生额」一致
-        if (!enabled) {
+        if (!enabled && !onlyFields) {
           applyAmountSplitMutualExclusion();
         }
       }
@@ -6152,6 +6152,7 @@
       const merchantSelect = rowByField.get('MerchantId')?.querySelector('.mapping-select');
       merchantSelect?.addEventListener('change', syncMerchantIdDependentRows);
       syncMerchantIdDependentRows();
+      syncBalanceTemplateRows();
 
       // v3.2.19：【返回】与 × 一致，放弃未保存的编辑并回到模板管理
       const closeToTemplateManager = () => {
@@ -6169,7 +6170,15 @@
         }
         // v3.2.16：拆分/合并且不复用模块映射时主映射不生效，主映射里残留的该值不要求选特征值（拆分映射由后端校验）
         // v3.2.19：根据字段值过滤账单时未命中的行走主映射，主映射照常检查
-        const featureFilterDraft = collectMappingDraftFromTable(tbody);
+        // v3.2.24：余额账单模板只提交四个字段的映射
+        const balanceTemplateSelected = isBalanceTemplateSelected();
+        const collectDraft = () => {
+          const draft = collectMappingDraftFromTable(tbody);
+          return balanceTemplateSelected
+            ? draft.filter((mapping) => BALANCE_TEMPLATE_FIELDS.includes(mapping.templateField))
+            : draft;
+        };
+        const featureFilterDraft = collectDraft();
         const splitMappingsEffective = featureFilterDraft.some((m) => m.templateField === BILL_SPLIT_MERGE_FIELD && m.mappedField === '是')
           && featureFilterDraft.some((m) => m.templateField === REUSE_MODULE_FIELD && m.mappedField === '否');
         const featureFilterMissing = splitMappingsEffective && !isBillSplitRowFilterEnabledInTable()
@@ -6189,7 +6198,7 @@
         const handle = writeScope.begin();
         if (!handle) return;
         const draftBigAccounts = cloneBigAccountItems(currentBigAccounts);
-        const draftMappings = collectMappingDraftFromTable(tbody);
+        const draftMappings = collectDraft();
 
         const saveMappings = async (mappings) => {
           // v1.5.3 R2 round 3 (Codex Finding 5)：透传 preserveOwn
@@ -6208,6 +6217,7 @@
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
             crossSheetBackfillRule: cloneCrossSheetBackfillRule(currentCrossSheetBackfillRule) || {},
             preserveOwn: !bigAccountsLoadedWithOwn,
+            templateType: balanceTemplateSelected ? 'balance' : 'detail',
             ...(channelAssignment ? { channel: channelAssignment } : {})
           });
 
@@ -9010,734 +9020,7 @@
       return overlay;
     }
 
-    function createBalanceAddonManagerDialog({ templateName, bigAccounts, onClose }) {
-      const { setStatus, applyStatementResult, applyManualBalancePromptStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
-      const overlay = createOverlay();
-      const dialog = document.createElement('div');
-      dialog.className = 'modal-card manager-card balance-addon-card';
-      dialog.innerHTML = `
-        <div class="dialog-header">
-          <div class="dialog-title">余额附加值</div>
-          <button class="icon-close" type="button">×</button>
-        </div>
-        <div class="table-wrapper">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>大账号</th>
-                <th>币种</th>
-                <th>日期</th>
-                <th>余额附加值</th>
-                <th>备注</th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <div class="dialog-actions split">
-          <button class="secondary-btn small" type="button" data-action="add-row">新增</button>
-          <button class="primary-btn small" type="button" data-action="done">完成</button>
-        </div>
-      `;
-
-      const tbody = dialog.querySelector('tbody');
-      const groupedBigAccounts = bigAccounts || [];
-
-      function createAddonRow(record = {}) {
-        const row = document.createElement('tr');
-        row.innerHTML = `
-          <td>
-            <select class="mapping-select balance-addon-merchant-select">
-              <option value=""></option>
-              ${groupedBigAccounts.map((item) => `<option value="${escapeHtml(item.merchantId)}">${escapeHtml(item.merchantId)}</option>`).join('')}
-            </select>
-          </td>
-          <td>
-            <select class="mapping-select balance-addon-currency-select">
-              <option value=""></option>
-            </select>
-          </td>
-          <td><input class="mapping-text-input balance-addon-date-input" type="text" value="" /></td>
-          <td><input class="mapping-text-input balance-addon-value-input" type="text" spellcheck="false" value="" /></td>
-          <td>
-            <div class="balance-addon-remark-cell">
-              <input class="mapping-text-input balance-addon-remark-input" type="text" spellcheck="false" value="" />
-              <button class="text-action danger" type="button" data-action="delete-row">删除</button>
-            </div>
-          </td>
-        `;
-
-        const merchantSelect = row.querySelector('.balance-addon-merchant-select');
-        const currencySelect = row.querySelector('.balance-addon-currency-select');
-        const dateInput = row.querySelector('.balance-addon-date-input');
-        const valueInput = row.querySelector('.balance-addon-value-input');
-        const remarkInput = row.querySelector('.balance-addon-remark-input');
-
-        if (record.merchantId && !Array.from(merchantSelect.options).some((opt) => opt.value === record.merchantId)) {
-          const extraOpt = document.createElement('option');
-          extraOpt.value = record.merchantId;
-          extraOpt.textContent = record.merchantId;
-          merchantSelect.appendChild(extraOpt);
-        }
-
-        function syncCurrencyOptions() {
-          const selectedAccount = groupedBigAccounts.find((item) => item.merchantId === merchantSelect.value);
-          currencySelect.innerHTML = '<option value=""></option>';
-          if (selectedAccount) {
-            selectedAccount.currencies.forEach((currency) => {
-              const opt = document.createElement('option');
-              opt.value = currency;
-              opt.textContent = currency;
-              currencySelect.appendChild(opt);
-            });
-            if (!selectedAccount.isMultiCurrency && selectedAccount.currencies.length === 1) {
-              currencySelect.value = selectedAccount.currencies[0];
-              currencySelect.disabled = true;
-            } else {
-              currencySelect.disabled = false;
-            }
-          }
-        }
-
-        merchantSelect.addEventListener('change', syncCurrencyOptions);
-        dateInput.addEventListener('focus', () => {
-          if (dateInput.type !== 'date') dateInput.type = 'date';
-          dateInput.showPicker?.();
-        });
-        dateInput.addEventListener('blur', () => {
-          if (!dateInput.value) dateInput.type = 'text';
-        });
-        row.querySelector('[data-action="delete-row"]').addEventListener('click', () => {
-          row.remove();
-        });
-
-        if (record.merchantId) {
-          merchantSelect.value = record.merchantId;
-          syncCurrencyOptions();
-          if (record.currency) {
-            if (!Array.from(currencySelect.options).some((opt) => opt.value === record.currency)) {
-              const extraCurrOpt = document.createElement('option');
-              extraCurrOpt.value = record.currency;
-              extraCurrOpt.textContent = record.currency;
-              currencySelect.appendChild(extraCurrOpt);
-            }
-            currencySelect.value = record.currency;
-          }
-        }
-        if (record.effectiveDate) {
-          dateInput.value = record.effectiveDate;
-          dateInput.type = 'date';
-        }
-        if (record.adjustmentValue !== undefined && record.adjustmentValue !== null) {
-          valueInput.value = String(record.adjustmentValue);
-        }
-        if (record.remark) remarkInput.value = record.remark;
-
-        return row;
-      }
-
-      const writeScope = createDialogWriteScope(overlay, dialog);
-      dialog.querySelector('.icon-close').addEventListener('click', () => {
-        const closed = closeModal(overlay, { status: 'cancelled', reason: 'cancel' });
-        if (closed.status === 'closed' && onClose) onClose();
-      });
-      dialog.querySelector('[data-action="add-row"]').addEventListener('click', () => {
-        tbody.appendChild(createAddonRow());
-      });
-      dialog.querySelector('[data-action="done"]').addEventListener('click', async () => {
-        const records = Array.from(tbody.querySelectorAll('tr')).map((row) => ({
-          merchantId: row.querySelector('.balance-addon-merchant-select')?.value?.trim() || '',
-          currency: row.querySelector('.balance-addon-currency-select')?.value?.trim() || '',
-          effectiveDate: row.querySelector('.balance-addon-date-input')?.value?.trim() || '',
-          adjustmentValue: row.querySelector('.balance-addon-value-input')?.value?.trim() || '',
-          remark: row.querySelector('.balance-addon-remark-input')?.value?.trim() || ''
-        })).filter((r) => r.merchantId || r.effectiveDate || r.adjustmentValue);
-
-        for (let i = 0; i < records.length; i++) {
-          const r = records[i];
-          if (!r.merchantId) {
-            setStatus(`第 ${i + 1} 行：请选择大账号`, 'error');
-            return;
-          }
-          if (!r.currency) {
-            setStatus(`第 ${i + 1} 行：请选择币种`, 'error');
-            return;
-          }
-          if (!r.effectiveDate) {
-            setStatus(`第 ${i + 1} 行：请填写日期`, 'error');
-            return;
-          }
-          if (!r.adjustmentValue || isNaN(Number(r.adjustmentValue))) {
-            setStatus(`第 ${i + 1} 行：余额附加值必须是有效数字`, 'error');
-            return;
-          }
-        }
-
-        const handle = writeScope.begin();
-        if (!handle) return;
-        let result;
-        try {
-          result = await api.balanceAdjustment.save({ templateName, records });
-        } catch (error) {
-          result = { status: 'error', message: error.message || '保存余额附加值失败' };
-        } finally { writeScope.finish(handle); }
-        setStatus(result.message, result.status === 'success' ? 'success' : 'error');
-        if (!writeScope.isCurrent(handle)) return;
-        if (result.status === 'success') {
-          const closed = closeModal(overlay, { status: 'submitted', value: result });
-          if (closed.status === 'closed' && onClose) onClose();
-        }
-      });
-
-      // Load existing records
-      registerModal(overlay, { onMount: (handle) => api.balanceAdjustment.list(templateName).then((result) => {
-        if (!handle.isOpen()) return;
-        const adjustments = result.adjustments || [];
-        if (adjustments.length) {
-          adjustments.forEach((record) => tbody.appendChild(createAddonRow(record)));
-        } else {
-          tbody.appendChild(createAddonRow());
-        }
-      }).catch(() => {
-        if (handle.isOpen()) tbody.appendChild(createAddonRow());
-      }) });
-
-      overlay.appendChild(dialog);
-      return overlay;
-    }
-
-    // v3.2.16 模板管理【余额管理】：按渠道 / 普通模板查看余额种子，只能修改余额、删除单条种子
-    //   （spec：changes/v3.2.16/feat/balance-seed-management/spec.md）。
-    //   只把 { kind, id } 交给 Main，可见范围与写入核对都在 Main；切换选项时按请求代次丢弃迟到的列表，
-    //   写入期间锁定弹窗，结果为 conflict（期间被生成、补录或另一次修改改过）时提示并重新读取。
-    const BALANCE_SEED_PAGE_LIMIT = 200;
-
-    function buildBalanceSeedOwnerOptions() {
-      const templates = services.getTemplates() || [];
-      const channels = (services.getStatementChannels() || []).slice();
-      const knownChannelIds = new Set(channels.map((channel) => Number(channel.id)));
-      templates.forEach((template) => {
-        const channelId = Number(template.channelId || 0);
-        if (channelId && !knownChannelIds.has(channelId)) {
-          knownChannelIds.add(channelId);
-          channels.push({ id: channelId, name: template.channelName || '' });
-        }
-      });
-      return {
-        channels: channels.map((channel) => ({
-          key: `channel:${Number(channel.id)}`,
-          label: channel.name,
-          owner: { kind: 'channel', id: Number(channel.id) }
-        })),
-        templates: templates.filter((template) => !template.channelId).map((template) => ({
-          key: `template:${Number(template.id)}`,
-          label: template.name,
-          owner: { kind: 'template', id: Number(template.id) }
-        }))
-      };
-    }
-
-    function balanceSeedRowKey(record) {
-      return [record.merchantId, record.currency, record.billDate].join('\u0001');
-    }
-
-    function createBalanceSeedManagerDialog() {
-      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
-      const overlay = createOverlay();
-      const dialog = document.createElement('div');
-      dialog.className = 'modal-card manager-card balance-seed-card';
-      dialog.innerHTML = `
-        <div class="dialog-header">
-          <div class="dialog-title">余额管理${titleTipsHtml('', { hidden: true })}</div>
-          <label class="account-mapping-template-select-wrapper balance-seed-owner-wrapper">
-            渠道 <select data-role="balance-seed-owner" aria-label="渠道"></select>
-          </label>
-          <div class="balance-seed-filters">
-            <span class="balance-seed-filter-label">账户号</span>
-            <button class="new-account-currency-dropdown-btn balance-seed-account-btn" type="button" data-role="balance-seed-account" aria-label="账户号" aria-haspopup="listbox" aria-expanded="false">&nbsp;</button>
-            <label class="account-mapping-template-select-wrapper balance-seed-currency-wrapper">
-              币种 <select data-role="balance-seed-currency" aria-label="币种"></select>
-            </label>
-          </div>
-          <button class="icon-close" type="button">×</button>
-        </div>
-        <div class="balance-seed-hint" data-role="balance-seed-hint"></div>
-        <div class="table-wrapper">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>日期</th>
-                <th>账户号</th>
-                <th>币种</th>
-                <th>余额</th>
-                <th>生成方式</th>
-                <th class="manager-action-header"><span class="manager-action-header-label">执行操作</span></th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <div class="dialog-actions right">
-          <div class="balance-seed-pager" data-role="balance-seed-pager" hidden>
-            <button class="secondary-btn small" type="button" data-action="previous-page">上一页</button>
-            <span data-role="balance-seed-page"></span>
-            <button class="secondary-btn small" type="button" data-action="next-page">下一页</button>
-          </div>
-          <button class="secondary-btn small" type="button" data-action="back">返回</button>
-        </div>
-      `;
-
-      const ownerSelect = dialog.querySelector('[data-role="balance-seed-owner"]');
-      const hintEl = dialog.querySelector('[data-role="balance-seed-hint"]');
-      const tipsEl = dialog.querySelector('.dialog-title .title-tips');
-      const tipsBubbleEl = tipsEl.querySelector('.title-tips-bubble');
-      const tbody = dialog.querySelector('tbody');
-      const pagerEl = dialog.querySelector('[data-role="balance-seed-pager"]');
-      const pageEl = dialog.querySelector('[data-role="balance-seed-page"]');
-      const accountButton = dialog.querySelector('[data-role="balance-seed-account"]');
-      const currencySelect = dialog.querySelector('[data-role="balance-seed-currency"]');
-      const accountPanel = document.createElement('div');
-      accountPanel.className = 'new-account-currency-dropdown-panel balance-seed-account-panel';
-      accountPanel.setAttribute('role', 'listbox');
-      accountPanel.hidden = true;
-      const ownerOptions = buildBalanceSeedOwnerOptions();
-      const optionByKey = new Map([...ownerOptions.channels, ...ownerOptions.templates].map((option) => [option.key, option]));
-      const state = {
-        key: (ownerOptions.channels[0] || ownerOptions.templates[0] || {}).key || '',
-        owner: null,
-        records: [],
-        page: 0,
-        loading: false,
-        loadError: '',
-        editingKey: '',
-        requestId: 0,
-        // v3.2.18：账户号 / 币种筛选，空串表示不筛选；只在渲染层过滤已读取的记录，不改 Main 的可见范围与顺序。
-        accountFilter: '',
-        currencyFilter: '',
-        accountQuery: ''
-      };
-
-      [['渠道', ownerOptions.channels], ['普通模板', ownerOptions.templates]].forEach(([label, options]) => {
-        if (!options.length) return;
-        const group = document.createElement('optgroup');
-        group.label = label;
-        options.forEach((option) => {
-          const element = document.createElement('option');
-          element.value = option.key;
-          element.textContent = option.label;
-          group.appendChild(element);
-        });
-        ownerSelect.appendChild(group);
-      });
-      ownerSelect.value = state.key;
-      ownerSelect.disabled = !state.key;
-
-      const writeScope = createDialogWriteScope(overlay, dialog);
-
-      // v3.2.18（spec：changes/v3.2.18/feat/template-import-naming/spec.md §3.2）：账户号 / 币种筛选。
-      function visibleRecords() {
-        return state.records.filter((record) => (!state.accountFilter || record.merchantId === state.accountFilter)
-          && (!state.currencyFilter || record.currency === state.currencyFilter));
-      }
-
-      function uniqueSorted(values) {
-        return Array.from(new Set(values)).sort((left, right) => left.localeCompare(right));
-      }
-
-      function accountOptions() {
-        return uniqueSorted(state.records.map((record) => record.merchantId));
-      }
-
-      function currencyOptions() {
-        if (!state.accountFilter) return [];
-        return uniqueSorted(state.records.filter((record) => record.merchantId === state.accountFilter).map((record) => record.currency));
-      }
-
-      // 重新读取后所选账户号 / 币种已不存在时回到空白。
-      function reconcileFilters() {
-        if (state.accountFilter && !accountOptions().includes(state.accountFilter)) {
-          state.accountFilter = '';
-        }
-        if (state.currencyFilter && !currencyOptions().includes(state.currencyFilter)) {
-          state.currencyFilter = '';
-        }
-      }
-
-      function renderFilters() {
-        accountButton.textContent = state.accountFilter || '\u00A0';
-        accountButton.title = state.accountFilter;
-        accountButton.disabled = !state.key;
-        const currencies = currencyOptions();
-        currencySelect.replaceChildren(...['', ...currencies].map((currency) => {
-          const option = document.createElement('option');
-          option.value = currency;
-          option.textContent = currency;
-          return option;
-        }));
-        currencySelect.value = state.currencyFilter;
-        currencySelect.disabled = !state.accountFilter;
-      }
-
-      function closeAccountPanel() {
-        if (accountPanel.hidden) return;
-        accountPanel.hidden = true;
-        accountPanel.replaceChildren();
-        accountButton.classList.remove('is-open');
-        accountButton.setAttribute('aria-expanded', 'false');
-      }
-
-      function renderAccountOptions(listHost) {
-        const query = state.accountQuery.trim().toLowerCase();
-        const matches = accountOptions().filter((merchantId) => !query || merchantId.toLowerCase().includes(query));
-        const entries = [{ value: '', label: '全部' }, ...matches.map((merchantId) => ({ value: merchantId, label: merchantId }))];
-        listHost.replaceChildren(...entries.map((entry) => {
-          const option = document.createElement('div');
-          option.className = 'new-account-currency-option balance-seed-account-option';
-          option.setAttribute('role', 'option');
-          option.dataset.value = entry.value;
-          option.setAttribute('aria-selected', String(entry.value === state.accountFilter));
-          option.innerHTML = `<span class="new-account-currency-option-text">${escapeHtml(entry.label)}</span>`;
-          option.addEventListener('click', () => selectAccount(entry.value));
-          return option;
-        }));
-        if (!matches.length) {
-          const empty = document.createElement('div');
-          empty.className = 'balance-seed-account-empty';
-          empty.textContent = '无匹配账户号';
-          listHost.appendChild(empty);
-        }
-      }
-
-      function positionAccountPanel() {
-        const buttonRect = accountButton.getBoundingClientRect();
-        const margin = 12;
-        accountPanel.style.position = 'fixed';
-        accountPanel.style.minWidth = `${Math.max(buttonRect.width, 220)}px`;
-        accountPanel.style.maxWidth = `${Math.max(220, Math.min(360, window.innerWidth - margin * 2))}px`;
-        accountPanel.style.visibility = 'hidden';
-        accountPanel.hidden = false;
-        const panelWidth = accountPanel.offsetWidth || Math.max(buttonRect.width, 220);
-        const panelHeight = accountPanel.offsetHeight || 280;
-        const left = Math.min(Math.max(margin, buttonRect.left), Math.max(margin, window.innerWidth - panelWidth - margin));
-        const top = buttonRect.bottom + 6 + panelHeight > window.innerHeight - margin
-          ? Math.max(margin, buttonRect.top - panelHeight - 6)
-          : buttonRect.bottom + 6;
-        accountPanel.style.left = `${left}px`;
-        accountPanel.style.top = `${top}px`;
-        accountPanel.style.visibility = 'visible';
-      }
-
-      function openAccountPanel() {
-        state.accountQuery = '';
-        const searchRow = document.createElement('div');
-        searchRow.className = 'new-account-currency-search-row';
-        const searchInput = document.createElement('input');
-        searchInput.className = 'new-account-currency-search-input';
-        searchInput.type = 'text';
-        searchInput.placeholder = '搜索账户号';
-        searchInput.spellcheck = false;
-        searchInput.setAttribute('aria-label', '搜索账户号');
-        searchInput.dataset.role = 'balance-seed-account-search';
-        const listHost = document.createElement('div');
-        listHost.className = 'new-account-currency-options-list balance-seed-account-options';
-        searchInput.addEventListener('input', () => {
-          state.accountQuery = searchInput.value;
-          renderAccountOptions(listHost);
-        });
-        searchInput.addEventListener('keydown', (event) => {
-          if (event.key !== 'Enter' || event.isComposing) return;
-          const first = listHost.querySelector('.balance-seed-account-option:not([data-value=""])');
-          if (first) selectAccount(first.dataset.value);
-        });
-        searchRow.appendChild(searchInput);
-        accountPanel.replaceChildren(searchRow, listHost);
-        renderAccountOptions(listHost);
-        accountButton.classList.add('is-open');
-        accountButton.setAttribute('aria-expanded', 'true');
-        positionAccountPanel();
-        searchInput.focus();
-      }
-
-      function applyFilterChange() {
-        state.page = 0;
-        state.editingKey = '';
-        renderRows();
-      }
-
-      function selectAccount(merchantId) {
-        closeAccountPanel();
-        if (merchantId === state.accountFilter) return;
-        state.accountFilter = merchantId;
-        state.currencyFilter = '';
-        applyFilterChange();
-      }
-
-      function pageCount() {
-        return Math.max(1, Math.ceil(visibleRecords().length / BALANCE_SEED_PAGE_LIMIT));
-      }
-
-      function renderHint() {
-        tipsEl.hidden = true;
-        if (!state.key) {
-          hintEl.textContent = '暂无渠道或模板';
-          return;
-        }
-        if (state.loading) {
-          hintEl.textContent = '正在读取余额种子…';
-          return;
-        }
-        if (state.loadError) {
-          hintEl.textContent = state.loadError;
-          return;
-        }
-        const fileName = state.owner ? state.owner.seedFileName : '';
-        hintEl.textContent = `共 ${visibleRecords().length} 条`;
-        tipsBubbleEl.textContent = `种子文件 balance-seeds/${fileName} 按名称的银行段存放，生成账单时按账户号与币种读取；修改后的余额按「人工录入」处理。`;
-        tipsEl.hidden = false;
-      }
-
-      function createEmptyRow(text) {
-        const row = document.createElement('tr');
-        row.innerHTML = `<td class="empty-cell" colspan="6">${escapeHtml(text)}</td>`;
-        return row;
-      }
-
-      function createSeedRow(record) {
-        const rowKey = balanceSeedRowKey(record);
-        const editing = state.editingKey === rowKey;
-        const row = document.createElement('tr');
-        row.dataset.balanceSeedRow = rowKey;
-        row.innerHTML = `
-          <td>${escapeHtml(record.billDate)}</td>
-          <td>${escapeHtml(record.merchantId)}</td>
-          <td>${escapeHtml(record.currency)}</td>
-          <td class="balance-seed-balance-cell">${editing
-            ? `<input class="mapping-text-input balance-seed-balance-input" type="text" spellcheck="false" aria-label="余额" value="${escapeHtml(String(record.endBalance))}" />`
-            : escapeHtml(String(record.endBalance))}</td>
-          <td>${escapeHtml(record.generationMethod)}</td>
-          <td class="manager-action-cell">
-            <div class="manager-row-actions">
-              ${editing
-                ? '<button class="text-action" type="button" data-action="save-seed">保存</button><button class="text-action" type="button" data-action="cancel-edit">取消</button>'
-                : '<button class="text-action" type="button" data-action="edit-seed">修改</button><button class="text-action danger" type="button" data-action="delete-seed">删除</button>'}
-            </div>
-          </td>
-        `;
-        if (editing) {
-          const input = row.querySelector('.balance-seed-balance-input');
-          row.querySelector('[data-action="save-seed"]').addEventListener('click', () => saveSeed(record, input.value));
-          row.querySelector('[data-action="cancel-edit"]').addEventListener('click', () => {
-            state.editingKey = '';
-            renderRows();
-          });
-          input.addEventListener('keydown', (event) => {
-            if (event.key === 'Enter') saveSeed(record, input.value);
-          });
-        } else {
-          row.querySelector('[data-action="edit-seed"]').addEventListener('click', () => {
-            state.editingKey = rowKey;
-            renderRows();
-            const input = tbody.querySelector('.balance-seed-balance-input');
-            if (input) { input.focus(); input.select(); }
-          });
-          row.querySelector('[data-action="delete-seed"]').addEventListener('click', () => confirmDeleteSeed(record));
-        }
-        return row;
-      }
-
-      function renderRows() {
-        const records = visibleRecords();
-        renderFilters();
-        renderHint();
-        tbody.innerHTML = '';
-        const totalPages = pageCount();
-        state.page = Math.min(state.page, totalPages - 1);
-        pagerEl.hidden = records.length <= BALANCE_SEED_PAGE_LIMIT;
-        pageEl.textContent = `第 ${state.page + 1} / ${totalPages} 页`;
-        dialog.querySelector('[data-action="previous-page"]').disabled = state.page <= 0;
-        dialog.querySelector('[data-action="next-page"]').disabled = state.page >= totalPages - 1;
-        if (!state.key || state.loading || state.loadError) return;
-        if (!records.length) {
-          tbody.appendChild(createEmptyRow('暂无余额种子'));
-          return;
-        }
-        const start = state.page * BALANCE_SEED_PAGE_LIMIT;
-        records.slice(start, start + BALANCE_SEED_PAGE_LIMIT)
-          .forEach((record) => tbody.appendChild(createSeedRow(record)));
-      }
-
-      async function loadSeeds({ keepPage = false } = {}) {
-        const option = optionByKey.get(state.key);
-        if (!option) {
-          renderRows();
-          return;
-        }
-        const requestId = ++state.requestId;
-        state.loading = true;
-        state.loadError = '';
-        state.editingKey = '';
-        if (!keepPage) state.page = 0;
-        renderRows();
-        let result;
-        try {
-          result = await api.balanceSeeds.list(option.owner);
-        } catch (error) {
-          result = { status: 'error', message: error.message || '读取余额种子失败' };
-        }
-        if (requestId !== state.requestId || !overlay.isConnected) return;
-        state.loading = false;
-        if (result.status === 'success') {
-          state.owner = result.owner || null;
-          state.records = Array.isArray(result.records) ? result.records : [];
-          reconcileFilters();
-        } else {
-          state.owner = null;
-          state.records = [];
-          state.accountFilter = '';
-          state.currencyFilter = '';
-          state.loadError = result.message || '读取余额种子失败';
-          setStatus(state.loadError, 'error', { errorReportReady: Boolean(result.errorReportReady) });
-        }
-        renderRows();
-      }
-
-      // 写入结果的共同收尾：conflict 与失败都提示并弹窗说明；成功或 conflict 后重新读取列表（保留页码）。
-      async function finishSeedWrite(result, alertParent) {
-        const succeeded = result.status === 'success';
-        setStatus(result.message, succeeded ? 'success' : 'error', { errorReportReady: Boolean(result.errorReportReady) });
-        if (!succeeded) pushAlert(alertParent, () => createAlertDialog(escapeHtml(result.message || '操作失败')));
-        if (succeeded || result.status === 'conflict') await loadSeeds({ keepPage: true });
-      }
-
-      async function saveSeed(record, rawValue) {
-        const text = String(rawValue || '').trim().replace(/,/g, '');
-        if (!/^[+-]?\d+(\.\d+)?$/.test(text) || !Number.isFinite(Number(text))) {
-          setStatus('余额必须是有效数字', 'error');
-          pushAlert(overlay, () => createAlertDialog('余额必须是有效数字'));
-          return;
-        }
-        if (Number(text) === Number(record.endBalance)) {
-          state.editingKey = '';
-          renderRows();
-          return;
-        }
-        const option = optionByKey.get(state.key);
-        const handle = writeScope.begin();
-        if (!option || !handle) return;
-        let result;
-        try {
-          result = await api.balanceSeeds.update({
-            owner: option.owner,
-            key: { merchantId: record.merchantId, currency: record.currency, billDate: record.billDate },
-            expected: record,
-            endBalance: text
-          });
-        } catch (error) {
-          result = { status: 'error', message: error.message || '修改余额种子失败' };
-        } finally { writeScope.finish(handle); }
-        if (!writeScope.isCurrent(handle)) return;
-        await finishSeedWrite(result, overlay);
-      }
-
-      function confirmDeleteSeed(record) {
-        const option = optionByKey.get(state.key);
-        if (!option) return;
-        pushModal(overlay, () => {
-          let confirmScope;
-          const confirmation = createConfirmDialog({
-            message: `确认删除余额种子？<br>账户号：${escapeHtml(record.merchantId)}　币种：${escapeHtml(record.currency || '（空）')}　日期：${escapeHtml(record.billDate)}　余额：${escapeHtml(String(record.endBalance))}<br>删除后，下次生成账单若需要这一天的余额，会提示补录。`,
-            confirmText: '确认删除',
-            cancelText: '否',
-            onConfirm: async () => {
-              const handle = confirmScope.begin();
-              if (!handle) return;
-              let result;
-              try {
-                result = await api.balanceSeeds.delete({
-                  owner: option.owner,
-                  key: { merchantId: record.merchantId, currency: record.currency, billDate: record.billDate },
-                  expected: record
-                });
-              } catch (error) {
-                result = { status: 'error', message: error.message || '删除余额种子失败' };
-              } finally { confirmScope.finish(handle); }
-              if (!confirmScope.isCurrent(handle)) return;
-              if (result.status === 'success' || result.status === 'conflict') {
-                const closed = closeModal(handle, { status: 'submitted' });
-                if (closed.status !== 'closed') return;
-                await finishSeedWrite(result, overlay);
-                return;
-              }
-              await finishSeedWrite(result, confirmation);
-            }
-          });
-          confirmScope = createDialogWriteScope(confirmation, confirmation);
-          return confirmation;
-        });
-      }
-
-      ownerSelect.addEventListener('change', () => {
-        state.key = ownerSelect.value;
-        closeAccountPanel();
-        state.accountFilter = '';
-        state.currencyFilter = '';
-        loadSeeds();
-      });
-      accountButton.addEventListener('click', () => {
-        if (!accountPanel.hidden) {
-          closeAccountPanel();
-          return;
-        }
-        openAccountPanel();
-      });
-      currencySelect.addEventListener('change', () => {
-        state.currencyFilter = currencySelect.value;
-        applyFilterChange();
-      });
-      // 点击面板与按钮以外的位置关闭面板；Esc 只关面板，不关余额管理。
-      overlay.addEventListener('mousedown', (event) => {
-        if (!accountPanel.hidden && !accountPanel.contains(event.target) && !accountButton.contains(event.target)) {
-          closeAccountPanel();
-        }
-      });
-      const handleAccountPanelKeydown = (event) => {
-        if (event.key === 'Escape' && !accountPanel.hidden) {
-          event.stopPropagation();
-          closeAccountPanel();
-          accountButton.focus();
-        }
-      };
-      dialog.querySelector('.table-wrapper').addEventListener('scroll', closeAccountPanel);
-      dialog.querySelector('[data-action="previous-page"]').addEventListener('click', () => {
-        state.page = Math.max(0, state.page - 1);
-        state.editingKey = '';
-        renderRows();
-      });
-      dialog.querySelector('[data-action="next-page"]').addEventListener('click', () => {
-        state.page = Math.min(pageCount() - 1, state.page + 1);
-        state.editingKey = '';
-        renderRows();
-      });
-      const close = () => closeModal(overlay, { status: 'cancelled', reason: 'cancel' });
-      dialog.querySelector('.icon-close').addEventListener('click', close);
-      dialog.querySelector('[data-action="back"]').addEventListener('click', close);
-      registerModal(overlay, {
-        onMount: () => {
-          document.addEventListener('keydown', handleAccountPanelKeydown, true);
-          loadSeeds();
-        },
-        onDispose: () => {
-          state.requestId += 1;
-          document.removeEventListener('keydown', handleAccountPanelKeydown, true);
-          closeAccountPanel();
-        }
-      });
-
-      renderRows();
-      overlay.appendChild(dialog);
-      overlay.appendChild(accountPanel);
-      return overlay;
-    }
+    // v3.2.24：余额管理与余额附加值已移到「设置 → 余额管理」（src/renderer/dialogs/balance-management.js）。
 
     // v3.2.15：账户映射的“渠道 / 模板”选项。payload.channels 缺省时按模板上的渠道字段推导。
     function buildAccountMappingScopeOptions(payload) {
@@ -10345,7 +9628,7 @@
     //   带「库」读着别扭，且 gateway 既有文案为「网关对账单数据」（硬约束行为不变）→ 此处用不带「库」的表名。
     //   仅含三张可删表（与后端 LINKED_DELETE_ALLOWED_TABLES 同口径）；默认 gateway-bill。
 
-    return Object.freeze({ looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createBalanceAddonManagerDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog });
+    return Object.freeze({ looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog });
   }
   global.ConfigurationDialogs = Object.freeze({ createConfigurationDialogs, buildBalanceSeedConfirmationRequest });
 })(window);

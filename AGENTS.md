@@ -65,6 +65,7 @@
 | 导出 / 错误报告 | `exports/{date}/` / `error-reports/{date}/` |
 | 活动日志 | `app_activity_log.txt` |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
+| Billflow 自动化日志 / 任务账本 / 被任务覆盖的原余额记录 | `automation/automation_activity_log.txt` / `automation/ledger.json` / `automation/restore/` |
 
 ## 约定与分支
 - 界面、用户输出、文档、错误及注释使用中文；代码、注释、文档、提交、PR 和生成产物不加 AI 署名或标识。
@@ -81,6 +82,8 @@
 - [应用恢复与共享发布恢复](src/main-process/application-recovery/README.md)：应用阶段、平台扫描事实、participant/owner 接口、授权与调用边界。
 - [VCC 纯 hash 与映射血缘合同](src/backend/vcc-financial-op/README.md)：纯函数依赖、旧导出兼容与验证入口。
 - [设置 → 账户管理](src/main-process/bank-accounts/README.md)：清结算银行账户表的存放、导入/导出、对外只读接口与验证入口。
+- [网银账单「余额校验」模式](src/main-process/balance-check/README.md)：余额账单与余额管理记录的比对与补入口径、IPC 登记与验证入口。
+- [Billflow 自动化对接](src/main-process/billflow-automation/README.md)：设置 → AI设置的启用开关与银行对照、交换目录的任务处理、无交易结转与回滚口径、验证入口。
 
 - G7 执行与归档静态装配：[execution-descriptors/README.md](src/main-process/execution-descriptors/README.md)。
 

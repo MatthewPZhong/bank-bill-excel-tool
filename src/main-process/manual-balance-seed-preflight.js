@@ -8,6 +8,7 @@ const {
 } = require('../backend/file-service');
 const {
   BALANCE_SEED_GENERATION_METHODS,
+  describeOriginalValueSeedSource,
   readBalanceSeedRecords,
   splitTemplateName,
   writeBalanceSeedRecords
@@ -515,7 +516,10 @@ function prepareManualBalanceSeedSubmission({
         result: manualBalancePreflightError(
           pendingPrompt.reason === 'mismatch'
             ? '当前是余额校验不一致的确认，请核查账单或确认按账单余额生成'
-            : '当前是人工补录余额替换的确认，请核查或确认替换',
+            : `当前是${describeOriginalValueSeedSource(
+              (Array.isArray(pendingPrompt.replacements) ? pendingPrompt.replacements : [])
+                .map((replacement) => replacement && replacement.generationMethod)
+            )}余额替换的确认，请核查或确认替换`,
           kind.errorCode
         )
       }

@@ -3,8 +3,10 @@ const { applyTemplateChannelAssignment } = require('./statement-channel-reposito
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const {
+  TEMPLATE_TYPES,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,
+  normalizeTemplateType,
   normalizeText,
   parseJsonArray
 } = require('./utils');
@@ -33,6 +35,7 @@ function listTemplates(db) {
       t.date_format AS dateFormat,
       t.channel_id AS channelId,
       sc.name AS channelName,
+      t.template_type AS templateType,
       t.filename_fixed_field AS filenameFixedField,
       t.feature_filter_json AS featureFilterJson,
       t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
@@ -75,6 +78,7 @@ function getTemplate(db, templateId) {
         t.date_format AS dateFormat,
         t.channel_id AS channelId,
         (SELECT sc.name FROM statement_channels sc WHERE sc.id = t.channel_id) AS channelName,
+        t.template_type AS templateType,
         t.filename_fixed_field AS filenameFixedField,
         t.feature_filter_json AS featureFilterJson,
         t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
@@ -159,7 +163,9 @@ function getTemplatesByBankName(db, bankName) {
     });
 }
 
-function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers }) {
+// templateType（v3.2.24 模板包导入）：覆盖已有模板时在同一事务内一并写入模板类型（不属于渠道时按明细账单），表头与映射
+//   被替换后不会留着旧类型（如明细模板覆盖余额模板后中途退出，留下新明细映射、旧余额类型）。不传时不改类型。
+function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType }) {
   const normalizedTemplateKey = normalizeText(templateKey) || randomUUID();
   const now = new Date().toISOString();
   const existingByKey = normalizeText(templateKey)
@@ -188,6 +194,7 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers })
       db.prepare('DELETE FROM template_big_accounts WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_currency_big_accounts WHERE template_id = ?').run(existing.id);
+      if (templateType !== undefined) writeTemplateType(db, existing.id, templateType, { strict: false });
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -524,7 +531,8 @@ function saveMappings(
     currencyBigAccounts = null,
     billSplitRowFilterRules = null,
     preprocessRowFilterRules = null,
-    crossSheetBackfillRule = null
+    crossSheetBackfillRule = null,
+    templateType = undefined
   } = {}
 ) {
   const now = new Date().toISOString();
@@ -689,6 +697,12 @@ function saveMappings(
     // v3.2.15（T6）：渠道归属与映射同一事务写入；归属校验失败时映射也回滚。
     if (channelAssignment) {
       channelAssignmentResult = applyTemplateChannelAssignment(db, templateId, channelAssignment, now);
+    }
+
+    // v3.2.24：模板类型与映射、渠道归属同一事务写入；未传（undefined）时保持原值。
+    //   余额账单模板只能是渠道子模板：按归属变更后的结果判断，不属于渠道时拒绝（映射一并回滚）。
+    if (templateType !== undefined) {
+      writeTemplateType(db, templateId, templateType);
     }
 
     db.exec('COMMIT');
@@ -1205,6 +1219,29 @@ function restoreBillSplitEditableConfig(db, templateId, snapshot = {}) {
   }
 }
 
+// v3.2.24：写入模板类型。余额账单模板只能是渠道子模板：strict（映射【保存】）时不属于渠道即拒绝，
+//   否则（模板包导入）不属于渠道的按明细账单写入。
+function writeTemplateType(db, templateId, templateType, { strict = true } = {}) {
+  const row = db.prepare('SELECT name, channel_id AS channelId FROM templates WHERE id = ?').get(Number(templateId));
+  if (!row) return null;
+  let normalized = normalizeTemplateType(templateType);
+  if (normalized === TEMPLATE_TYPES.balance && !row.channelId) {
+    if (strict) {
+      const error = new Error('余额账单模板必须是渠道的子模板，请先勾选【设为子模板】并选择渠道');
+      error.code = 'TEMPLATE_TYPE_REQUIRES_CHANNEL';
+      error.context = { templateId: Number(templateId) };
+      throw error;
+    }
+    normalized = TEMPLATE_TYPES.detail;
+  }
+  db.prepare('UPDATE templates SET template_type = ? WHERE id = ?').run(normalized, Number(templateId));
+  return normalized;
+}
+
+function setTemplateType(db, templateId, templateType) {
+  return writeTemplateType(db, templateId, templateType, { strict: false });
+}
+
 function listTemplateBundleEntries(db) {
   return listTemplates(db).map((template) => {
     const payload = getTemplateMappings(db, template.id);
@@ -1222,6 +1259,8 @@ function listTemplateBundleEntries(db) {
       headers: template.headers,
       // v3.2.15（bundle v5）：所属渠道名，取代 isParent / parentTemplateKey。
       channelName: template.channelName || null,
+      // v3.2.24（bundle v11）：模板类型；明细账单不写，旧包缺省即明细账单
+      ...(template.templateType === TEMPLATE_TYPES.balance ? { templateType: TEMPLATE_TYPES.balance } : {}),
       // v1.5.2 需求 3：文件名固定字段随 bundle 透传
       filenameFixedField: template.filenameFixedField || '',
       mappings: payload ? payload.mappings.map((mapping) => ({ ...mapping })) : [],
@@ -1304,6 +1343,7 @@ module.exports = {
   getTemplateMappings,
   getTemplatesByBankName,
   listTemplateBundleEntries,
+  setTemplateType,
   listTemplateFeatureFilterReferences,
   listTemplates,
   renameTemplate,

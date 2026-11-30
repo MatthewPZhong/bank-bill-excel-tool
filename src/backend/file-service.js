@@ -41,6 +41,7 @@ const {
   scanDuplicateSourceRows
 } = require('./file-service/duplicate-source-rows');
 const {
+  classifyBalanceStatementSource,
   ensureSupportedFile,
   extractEnumValuesFromImportedFile,
   extractHeaders,
@@ -129,9 +130,11 @@ const {
 const {
   assertBalanceRecordsWritable,
   prepareWorkbookTextForWrite,
+  worksheetCellTextLength,
   writeBalanceWorkbook: writeBalanceWorkbookInternal,
   writeWorkbookRows: writeWorkbookRowsInternal
 } = require('./file-service/writers');
+const { isLosslessDecimalText } = require('./file-service/decimal-text');
 
 function loadCurrencyMappings(filePath) {
   return loadCurrencyMappingsFromMappings(filePath, { readRows });
@@ -252,7 +255,17 @@ function buildMappedRows({
   // v3.2.21：原始账单预处理「跨 Sheet 回填」规则（main.js 只在勾选且规则有效时下发，否则为 null）
   crossSheetBackfillRule = null,
   // v3.2.21：按金额识别时认作币种的代码（main.js 按币种映射表下发）；未给出时取 currencyMappings 的代码
-  crossSheetBackfillCurrencyCodes = null
+  crossSheetBackfillCurrencyCodes = null,
+  // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
+  //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
+  //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
+  //     原文记在 rowMetas[i].invalidBillDateText，由余额校验把该行记为无法校验；
+  //   - 无法核对原文的长数字按行提示（long-number-unverified），不限于有发生额的行；
+  //   - 遇汇总标签停止读取的位置记在 mappedRows.summaryBreak；
+  //   - 四个字段的源单元格是 Excel 错误值、没有结果的公式、编码有损，或文本型工作簿里拿不到原文的推断数值时，
+  //     记在 rowMetas[i].unreadableFields（[{ field, reason }]）；文本型工作簿拿得到原文的按原文取值；
+  //   - MerchantId 按币种取大账号时，币种没有维护大账号的行逐行提示（currency-big-account-unmapped），不整批阻断。
+  balanceStatement = false
 }) {
   // 拿不到 币种 → 大账号 配置时直接拒绝，避免 MerchantId 整列留空静默输出。
   const merchantIdUsesCurrencyMapping = normalizeMappingTokens(mappingByField && mappingByField.MerchantId)[0]
@@ -265,6 +278,12 @@ function buildMappedRows({
     rowNumbers: sourceRowNumbers,
     rowsBelowHeader,
     headerBreaks = [],
+    summaryBreak: sourceSummaryBreak = null,
+    beyondRangeRowNumbers: sourceBeyondRangeRowNumbers = [],
+    // v3.2.24 余额校验：命中的表头之前疑似表头、但有读不出原值的格的行（见 readers.js suspectHeaderRowNumbers）
+    suspectHeaderRowNumbers: sourceSuspectHeaderRowNumbers = [],
+    // v3.2.24 余额校验：与模板表头不完全相同、却含多个模板列名的行（见 readers.js headerLayoutRowNumbers）
+    headerLayoutRowNumbers: sourceHeaderLayoutRowNumbers = [],
     fullRows: sourceFullRows = null,
     fullHeaders: sourceFullHeaders = null,
     fullColumnOffset: sourceFullColumnOffset = 0,
@@ -273,6 +292,9 @@ function buildMappedRows({
     // v3.2.21：工作簿日期系统（1904 工作簿的日期序号加 1462 天换算）；CSV 等没有日期系统的按 1900（原行为）
     excelDateSystem = '1900',
     cellMarks: sourceCellMarks = null,
+    mergedRanges: sourceMergedRanges = null,
+    arrayResultRanges: sourceArrayResultRanges = null,
+    cellPresenceUnverified: sourceCellPresenceUnverified = false,
     unwritableRanges: sourceUnwritableRanges = null,
     // v3.2.21：读成无效数值的原生日期单元格原文（行号 → 物理列 → 原文），账单日期报错时显示原文
     invalidDateTexts: sourceInvalidDateTexts = null,
@@ -299,7 +321,14 @@ function buildMappedRows({
       exactIsoDates: true,
       exactSourceText: true,
       ...(duplicateRowKeys ? { includeFullRows: true } : {}),
-      ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {})
+      ...(crossSheetBackfillRule ? { includeCellMarks: true, onlyTargetSheet: true, includeHeaderRows: true } : {}),
+      // v3.2.24 余额账单：逐格标记（Excel 错误值、没有结果的公式、编码有损）、文本型工作簿的单元格原文与数值的显示文本，
+      //   见下方 collectBalanceStatementUnreadableFields；只有这类单元格的行不按空行略过（keepCellMarkedRows）。
+      //   余额账单只读第一个工作表，其余工作表不解析（onlyTargetSheet）
+      //   各分段表头的整行（includeHeaderRows）：取值列在模板表头范围以外还有同名列时同样无法确定取哪一列（Codex 审查第 6 轮）
+      ...(balanceStatement ? {
+        includeCellMarks: true, includeTextSourceMarks: true, keepCellMarkedRows: true, onlyTargetSheet: true, includeHeaderRows: true
+      } : {})
     }
   );
   const sourceHeaders = sourceRows[0] || [];
@@ -1665,8 +1694,231 @@ function buildMappedRows({
     return result.sort((a, b) => (a.seqNo || 0) - (b.seqNo || 0));
   }
 
+  // v3.2.24 余额账单：四个字段的取值来源，按映射顺序。直接映射的列、特征值的筛选源列每个都会被读取（{ index }）；
+  //   逻辑取值按候补顺序取第一个非空的（{ logic: [{ index } | { index, featureFilterId }] }），只有取值时实际查看过的候补
+  //   参与核对（第一个候补取到值时，后面候补里的错误值不影响这一行）。
+  function balanceStatementSourcePlan(mappingValue) {
+    const plan = [];
+    const fieldIndex = (field) => sourceIndexByField.get(field);
+    normalizeMappingTokens(mappingValue).forEach((token) => {
+      if (token.startsWith(FIXED_FIELD_VALUE_PREFIX)) return;
+      const featureFilterId = parseFeatureFilterToken(token);
+      if (featureFilterId !== null) {
+        const featureFilter = activeFeatureFilterById.get(featureFilterId);
+        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) plan.push({ index: featureFilter.sourceIndex });
+        return;
+      }
+      const logicValueFields = parseLogicValueToken(token);
+      if (logicValueFields !== null) {
+        const candidates = [];
+        logicValueFields.forEach((field) => {
+          const featureFilterRef = parseLogicValueFeatureFilterRef(field);
+          if (featureFilterRef !== null) {
+            const featureFilter = activeFeatureFilterById.get(featureFilterRef);
+            if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) {
+              candidates.push({ index: featureFilter.sourceIndex, featureFilterId: featureFilterRef });
+            }
+          } else if (fieldIndex(field) !== undefined) {
+            candidates.push({ index: fieldIndex(field) });
+          }
+        });
+        if (candidates.length) plan.push({ logic: candidates });
+        return;
+      }
+      if (fieldIndex(token) !== undefined) plan.push({ index: fieldIndex(token) });
+    });
+    return plan;
+  }
+  const balanceStatementSourcePlans = balanceStatement
+    ? orderedTargetFields.map((field) => ({ field, plan: balanceStatementSourcePlan(mappingByField[field]) }))
+    : [];
+  const balanceStatementPlanIndexes = (plan) => plan.flatMap((entry) => (entry.logic ? entry.logic.map((item) => item.index) : [entry.index]));
+
+  // v3.2.24 余额账单：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库从文本推断出的值（001234 → 1234、
+  //   1e3 → 1000）换回单元格原文（映射前调用，会改写 row）。
+  function restoreBalanceStatementSourceText(row, sourceRowNumber) {
+    if (!textInferredValues) return;
+    const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(sourceRowNumber) : null;
+    if (!rowMarks) return;
+    balanceStatementSourcePlans.forEach(({ plan }) => {
+      balanceStatementPlanIndexes(plan).forEach((index) => {
+        const mark = rowMarks.get(sourceColumnOffset + index);
+        if (mark && typeof mark === 'object' && typeof mark.sourceText === 'string') row[index] = mark.sourceText;
+      });
+    });
+  }
+
+  // v3.2.24 余额账单：被区域覆盖、不是首格的源单元格对应的首格地址（如 C2），否则 ''。合并区域与数组公式的结果区域共用。
+  //   按列缓存与该列相交的区域，按起始行排序后二分查找（Codex 审查第 8 轮：逐行线性查找在大量合并区域时是平方级）；
+  //   同一列的区域互相重叠（写法异常）时退回逐个查找。只对实际取值的源单元格查询（不为整片区域逐格建标记）
+  function createRangeAnchorLookup(ranges) {
+    const byColumn = new Map();
+    const columnEntry = (column) => {
+      if (byColumn.has(column)) return byColumn.get(column);
+      const spans = ranges.filter((range) => range.s.c <= column && column <= range.e.c).sort((left, right) => left.s.r - right.s.r);
+      const overlapping = spans.some((range, index) => index > 0 && range.s.r <= spans[index - 1].e.r);
+      const entry = { spans, overlapping };
+      byColumn.set(column, entry);
+      return entry;
+    };
+    return (sourceRowNumber, physicalColumn) => {
+      if (!balanceStatement || !Array.isArray(ranges) || !ranges.length) return '';
+      const { spans, overlapping } = columnEntry(physicalColumn);
+      if (!spans.length) return '';
+      const r = sourceRowNumber - 1;
+      const covers = (range) => range.s.r <= r && r <= range.e.r && !(range.s.r === r && range.s.c === physicalColumn);
+      let hit = null;
+      if (overlapping) {
+        hit = spans.find(covers) || null;
+      } else {
+        let low = 0;
+        let high = spans.length - 1;
+        while (low <= high) {
+          const middle = (low + high) >> 1;
+          if (spans[middle].s.r <= r) {
+            hit = spans[middle];
+            low = middle + 1;
+          } else {
+            high = middle - 1;
+          }
+        }
+        if (hit && !covers(hit)) hit = null;
+      }
+      if (!hit) return '';
+      let columnName = '';
+      for (let n = hit.s.c + 1; n > 0; n = Math.floor((n - 1) / 26)) columnName = String.fromCharCode(65 + ((n - 1) % 26)) + columnName;
+      return `${columnName}${hit.s.r + 1}`;
+    };
+  }
+  const mergedAnchorOf = createRangeAnchorLookup(Array.isArray(sourceMergedRanges) ? sourceMergedRanges : []);
+  // 数组公式的结果区域（只有首格写公式）：区域内没有缓存结果的格读取库不建单元格，读出来是空白，不能当成「没填」
+  //   （币种会取账户映射的兜底币种，Codex 审查第 8 轮）
+  const arrayAnchorOf = createRangeAnchorLookup(Array.isArray(sourceArrayResultRanges) ? sourceArrayResultRanges : []);
+
+  // v3.2.24 余额账单：按逐格标记核对四个字段的源单元格，返回 [{ field, reason }]，由余额校验逐行记为无法校验。
+  //   - Excel 错误值、没有计算结果的公式、编码有损或原文读不出的单元格：读出来是空值或替换字符，不能当成「没填」
+  //     （币种会落到账户映射的无币种兜底币种）；分隔符文本里 ="…" 还原后的文本同样核对替换字符。
+  //   - 文本型工作簿里拿不到原文的推断数值。
+  //   - 账号单元格是数值、按数字格式显示的文本与数值不同（如 1234 按 000000 显示为 001234）：账户映射按哪一个查都可能
+  //     落到另一个账号，无法确认。
+  //   - 余额单元格是数值、超过 15 位有效数字：Excel 只保存 15 位，更多位数是原文转换后的结果，无法确认原值。
+  function collectBalanceStatementUnreadableFields(row, sourceRowNumber, featureValues) {
+    const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(sourceRowNumber) : null;
+    const reasonOf = (field, index) => {
+      const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
+      const hasMark = Boolean(mark) && typeof mark === 'object';
+      const value = row[index];
+      const mergedFrom = mergedAnchorOf(sourceRowNumber, sourceColumnOffset + index);
+      if (mergedFrom) {
+        return `单元格在合并单元格里（值只存在合并区域的首格 ${mergedFrom}），无法确认这一行的值（请取消合并、在每一行填上值后重新导入）`;
+      }
+      const arrayFrom = normalizeCell(value) === '' ? arrayAnchorOf(sourceRowNumber, sourceColumnOffset + index) : '';
+      if (arrayFrom) return `单元格在 ${arrayFrom} 数组公式的结果区域里、没有缓存的计算结果，无法确认其值`;
+      // 工作表写法不规范、读取库可能漏掉单元格（Codex 审查第 9 轮）：读出来的空白无法确认是真的空白（币种会取兜底币种）
+      if (balanceStatement && sourceCellPresenceUnverified === true && !hasMark && normalizeCell(value) === '') {
+        return '工作表的写法无法核对，读出来是空白的单元格无法确认是否真的为空（请用 Excel 打开该文件另存后重新导入）';
+      }
+      // 文本型工作簿整行的原文无法核对（读取层 markRowUnknown，如首行是标题、分隔格式无法识别时整表都这样记）：逐格标记缺失，
+      //   不能当成已核对（Codex 审查第 9 轮：无 BOM 的中文账号读成乱码、="…" 写的日期余额照常通过）
+      const rowUnknown = textInferredValues && rowMarks ? rowMarks.get(-1) : null;
+      if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) {
+        return `这一行的单元格原文无法核对（${normalizeCell(rowUnknown.unknownValue)}），无法确认其值（请用 Excel 打开该文件另存为 xlsx 后重新导入）`;
+      }
+      if (textInferredValues && hasMark && typeof mark.sourceText === 'string') {
+        return String(value).includes('\uFFFD') ? '单元格含无法识别的字符（编码有损）' : '';
+      }
+      if (hasMark && mark.excelError !== undefined) return `单元格是 Excel 错误值（${normalizeCell(mark.excelError) || '#ERROR'}）`;
+      if (hasMark && mark.unknownFormula !== undefined && normalizeCell(value) === '') return '单元格是没有计算结果的公式';
+      if (hasMark && mark.unknownValue === '公式') {
+        // 分隔符文本里的 ="001234"、="-12.50" 已按 Excel 显示值解包成文本常量（excelTextConstant，见 readers.js parseCsvText、
+        //   markTextSourceCells）；其余按原文标记为公式的都无法确认——不再看读出来的值是否以 = 开头：扩展名为 .xls 的分隔符文本里
+        //   ="AC"&"01" 被读取库读成 AC"&"01，不以等号开头（Codex 审查第 8 轮）
+        if (!mark.excelTextConstant) return '单元格是公式写法，无法确认其值';
+      } else if (hasMark && mark.unknownValue !== undefined) {
+        return mark.unknownValue === '编码无法识别' ? '单元格含无法识别的字符（编码有损）' : `单元格原文无法确认（${normalizeCell(mark.unknownValue)}）`;
+      } else if (textInferredValues && typeof value === 'number') {
+        return '单元格的数值由读取时从文本推断，无法确认原文（请用 Excel 另存为 xlsx 后重新导入）';
+      }
+      if (typeof value === 'string' && value.includes('\uFFFD')) return '单元格含无法识别的字符（编码有损）';
+      // 账号、币种、日期是逻辑值（TRUE / FALSE）：读出后转成小写文本 true，与文本「true」的另一个账号无法区分（release/v3.2.24 Codex
+      //   审查第 3 轮 P1 ⚠️ 资金口径）
+      if (typeof value === 'boolean' && ['MerchantId', 'Currency', 'BillDate'].includes(field)) {
+        return '单元格是逻辑值（TRUE / FALSE），无法确认原文（请把该列设为文本格式后重新导入）';
+      }
+      // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
+      // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
+      //   标记只记在数值单元格上：按文件原文还原成文本的长数字账号同样核对（Codex 审查第 10 轮）
+      if (field === 'MerchantId' && hasMark && mark.inheritedNumberFormat === true) {
+        return '账号单元格是数值，所在行或列设置的数字格式可能改变账号的显示，无法确认账号原文（请把该列设为文本格式后重新导入）';
+      }
+      if (field === 'MerchantId' && hasMark && mark.conditionalNumberFormat === true) {
+        return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
+      }
+      // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
+      // 只忽略标准的千分位分组（1,234）：自定义格式 00","00 显示的 12,34 与数值 1234 不同（Codex 审查第 7 轮）
+      const displayedAccount = hasMark && typeof mark.numberFormatText === 'string' ? mark.numberFormatText.trim() : '';
+      const groupedAccount = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(displayedAccount) ? displayedAccount.replaceAll(',', '') : displayedAccount;
+      if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
+        && groupedAccount !== mark.numberValueText) {
+        return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+      }
+      // 数值账号同样核对文件里的十进制原文（Codex 审查第 9 轮：123456789012345.01 读成 …5.02，按舍入后的账号查映射、建余额键）
+      if (field === 'MerchantId' && typeof value === 'number' && Number.isFinite(value)) {
+        if (hasMark && mark.numberLiteralUnverified === true) {
+          return '无法核对账号单元格的数值原文（工作表的写法无法解析），无法确认账号原文（请把该列设为文本格式后重新导入）';
+        }
+        if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
+          const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
+          return `账号单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认账号原文（请把该列设为文本格式后重新导入）`;
+        }
+        // 带小数的数值账号：整数格式 0 会把 1234.56 显示为 1235，读取库按常规格式比较认不出来（Codex 审查第 10 轮）
+        if (!Number.isInteger(value)) {
+          return `账号单元格是带小数的数值 ${value}，按数字格式显示时可能被舍入，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+        }
+      }
+      if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
+        // 拿不到数值原文（工作表写法无法解析等）：读出的数值可能已被舍入，不当成原值
+        if (hasMark && mark.numberLiteralUnverified === true) {
+          return '无法核对单元格的数值原文（工作表的写法无法解析），无法确认原值（请用 Excel 打开该文件另存后重新导入）';
+        }
+        // 文件里的十进制原文按数值保存时被舍入（100000000000000.001 读成 100000000000000）
+        if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
+          const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
+          return `单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认原值`;
+        }
+        if (Math.abs(value).toExponential().split('e')[0].replace('.', '').length > 15) {
+          return '单元格的数值超过 Excel 可精确保存的 15 位有效数字，无法确认原值';
+        }
+      }
+      return '';
+    };
+    const unreadable = [];
+    balanceStatementSourcePlans.forEach(({ field, plan }) => {
+      let reason = '';
+      for (const entry of plan) {
+        if (!entry.logic) {
+          reason = reasonOf(field, entry.index);
+        } else {
+          for (const candidate of entry.logic) {
+            reason = reasonOf(field, candidate.index);
+            if (reason) break;
+            const candidateValue = candidate.featureFilterId !== undefined
+              ? (featureValues ? featureValues.get(candidate.featureFilterId) ?? '' : '')
+              : row[candidate.index];
+            // 取到值的候补即被采用，其后的候补不再查看
+            if (normalizeCell(candidateValue) !== '') break;
+          }
+        }
+        if (reason) break;
+      }
+      if (reason) unreadable.push({ field, reason });
+    });
+    return unreadable;
+  }
+
   rows.slice(1).forEach((row, rowIndex) => {
     currentRowFeeFormulaDivisionByZero = false;
+    if (balanceStatement) restoreBalanceStatementSourceText(row, rowNumbers[rowIndex + 1] || rowIndex + 2);
     // v3.2.21 B112：映射只从本行取值，行内没有无法核对原文的长数字时不跟踪来源（不为各目标列建记录，release 审查）
     const rowHasUnverifiedLongNumber = row.some(isUnverifiedLongNumber);
     currentRowUnverifiedCells = rowHasUnverifiedLongNumber ? new Map() : null;
@@ -1685,6 +1937,9 @@ function buildMappedRows({
       billSplitPathRowCount += 1;
     }
     currentRowFeatureValues = extractRowFeatureValues(row);
+    const balanceStatementUnreadableFields = balanceStatement
+      ? collectBalanceStatementUnreadableFields(row, rowNumbers[rowIndex + 1] || rowIndex + 2, currentRowFeatureValues)
+      : null;
     const {
       creditAmountValue,
       debitAmountValue,
@@ -1731,8 +1986,12 @@ function buildMappedRows({
       return;
     }
 
+    const mainRowMeta = { sourceRowNumber, ...sourceRowKeyMeta };
+    if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
+      mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
+    }
     if (!rowUsesBillSplit) {
-      rowMetas.push({ sourceRowNumber, ...sourceRowKeyMeta });
+      rowMetas.push(mainRowMeta);
     }
 
     // P1 Fix A (PR #16 review): 提取单行映射计算为可复用 helper，以便 billSplit 的
@@ -1777,14 +2036,25 @@ function buildMappedRows({
 
         if (targetField === 'Balance') {
           // 余额可为负：保留符号（映射值已拼成字符串，不能依赖数值分支保号）。
+          // 余额账单：单列映射到数值单元格时保留原生数值（拼成字符串后 0.0000001 会变成科学计数法写法 1e-7，被当成文本拒绝）
+          if (balanceStatement) {
+            const balanceParts = textInferredValues
+              ? []
+              : resolveMappedPartsByTokens(mappingTokens, row, currentRowFeatureValues).filter((value) => normalizeCell(value) !== '');
+            mainRowMeta.sourceBalance = balanceParts.length === 1 && typeof balanceParts[0] === 'number' ? balanceParts[0] : rawValue;
+          }
           return sanitizeSignedAmountValue(rawValue);
         }
 
         if (targetField === 'BillDate' || targetField === 'ValueDate') {
           const rawDateValue = resolveDateRawValueByMapping(mappingValue, row);
-          const normalizedDateValue = normalizeDateExportValue(rawDateValue, { dateParseOrder, excelDateSystem }).value;
+          const normalizedDateValue = normalizeDateExportValue(rawDateValue, {
+            dateParseOrder, excelDateSystem, looseFallback: !balanceStatement
+          }).value;
           if (targetField === 'BillDate' && !normalizedDateValue && rawDateValue) {
-            invalidBillDateBySourceRow.set(sourceRowNumber, maskRestoredLongIntegers(displayInvalidDateValue(mappingValue, row, sourceRowNumber, rawDateValue)));
+            const invalidDateText = maskRestoredLongIntegers(displayInvalidDateValue(mappingValue, row, sourceRowNumber, rawDateValue));
+            if (balanceStatement) mainRowMeta.invalidBillDateText = invalidDateText;
+            else invalidBillDateBySourceRow.set(sourceRowNumber, invalidDateText);
           }
           return normalizedDateValue;
         }
@@ -1819,13 +2089,18 @@ function buildMappedRows({
           }
 
           // v3.2.16：按币种取大账号时币种直接决定账号，只认代码与精确名称，模糊命中按未维护阻断
+          // v3.2.24 余额账单同样只认代码与精确名称（release/v3.2.24 Codex 审查第 7 轮 P1 ⚠️ 资金口径）：模糊匹配把
+          //   「人民币（离岸）」认成 CNY，离岸余额会与 CNY 记录比对、补到 CNY 名下
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement
           });
 
           if (!currencyResult.value || currencyResult.value === '') {
             const merchantIdValue = resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row);
-            const merchantIdNormalized = normalizeCell(merchantIdValue);
+            // v3.2.24 余额账单：与 MerchantId 查账户映射同一个键（去掉账号中间的空白），兜底币种取自同一条账户映射
+            const merchantIdNormalized = balanceStatement
+              ? normalizeCell(merchantIdValue).replace(/\s+/g, '')
+              : normalizeCell(merchantIdValue);
             if (merchantIdNormalized && Object.prototype.hasOwnProperty.call(accountMappingByBankId, merchantIdNormalized)) {
               const accountMapping = accountMappingByBankId[merchantIdNormalized];
               if (typeof accountMapping === 'object' && accountMapping.noCurrency && accountMapping.currency) {
@@ -1865,6 +2140,12 @@ function buildMappedRows({
 
           if (!originalValue) {
             return '';
+          }
+          // v3.2.24 余额账单：记下映射前的源账号（经账户映射换成别的账号后，日志脱敏仍要遮盖它）：查映射用的规整键与
+          //   单元格的原始写法（AB 12 CD 规整成 AB12CD，文件名里出现的可能是原始写法）
+          if (balanceStatement) {
+            mainRowMeta.sourceMerchantId = originalValue;
+            mainRowMeta.sourceMerchantIdText = normalizeCell(rawValue);
           }
 
           if (Object.prototype.hasOwnProperty.call(accountMappingByBankId, originalValue)) {
@@ -2082,7 +2363,7 @@ function buildMappedRows({
           });
         });
       }
-      recordUnverifiedLongNumbers(isExportedDetailRow(mappedRow), targetFieldsBySource);
+      recordUnverifiedLongNumbers(balanceStatement || isExportedDetailRow(mappedRow), targetFieldsBySource);
       countAmountSplitHits();
       mappedRows.push(mappedRow);
     }
@@ -2114,13 +2395,86 @@ function buildMappedRows({
       orderedTargetFields,
       mapping: currencyBigAccountMapping,
       inputFilePath,
-      maskDiagnosticValue: maskRestoredLongIntegers
+      maskDiagnosticValue: maskRestoredLongIntegers,
+      // v3.2.24 余额账单：币种没有维护大账号的行逐行提示（由余额校验记为无法校验），其余行照常；明细账单仍整批阻断
+      ...(balanceStatement ? {
+        onUnmappedRow: ({ rowNumber, currency }) => {
+          issues.push({ type: 'currency-big-account-unmapped', rowNumber, rawValue: maskRestoredLongIntegers(currency) });
+        }
+      } : {})
     });
   }
 
   mappedRows.issues = issues;
   mappedRows.rowMetas = rowMetas;
   mappedRows.headerBreaks = headerBreaks;
+  // release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：余额账单的表头行（含分段重复的表头）在模板列范围内有逐格标记（读取时解码
+  //   有误等）：表头按读错的文本匹配到了模板，可能是另一个渠道的模板（「REF_x4E2D_」读成「REF-」），由调用方整份拒绝。不可枚举
+  if (balanceStatement) {
+    const headerWidth = Array.isArray(sourceHeaders) ? sourceHeaders.length : 0;
+    const headerUnverifiedRowNumbers = [sourceRowNumbers && sourceRowNumbers[0], ...headerBreaks]
+      .filter((rowNumber) => Number.isInteger(rowNumber))
+      .filter((rowNumber) => {
+        const rowMarks = sourceCellMarks instanceof Map ? sourceCellMarks.get(rowNumber) : null;
+        if (!(rowMarks instanceof Map)) return false;
+        // 整行原文无法核对（文本型工作簿的 markRowUnknown），与数据行同一口径（release/v3.2.24 Codex 审查第 3 轮）
+        const rowUnknown = rowMarks.get(-1);
+        if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) return true;
+        for (let index = 0; index < headerWidth; index += 1) {
+          const mark = rowMarks.get(sourceColumnOffset + index);
+          if (!mark || typeof mark !== 'object') continue;
+          // 读取错误类标记，或按原文取到的文本与模板列名不同；只有与列名一致的原文证据（如 csv 里的数字列名 2026）不算
+          //   （Codex 审查第 3 轮 P2）。公式与数据格同一口径：读到了计算结果（与列名一致，模板才匹配上）的不算，
+          //   没有计算结果（读成空白）的算（Codex 审查第 4 轮 P2）
+          if (mark.unknownValue !== undefined || mark.excelError !== undefined) return true;
+          if (mark.unknownFormula !== undefined && normalizeCell(sourceHeaders[index]) === '') return true;
+          if (typeof mark.sourceText === 'string' && normalizeCell(mark.sourceText) !== normalizeCell(sourceHeaders[index])) return true;
+        }
+        return false;
+      });
+    // 命中的表头之前疑似表头、但有错误值或没有结果的公式的行：读取从后一段表头开始，前面的余额会被漏掉（Codex 审查第 5 轮 P1）
+    const suspectHeaderRows = Array.isArray(sourceSuspectHeaderRowNumbers)
+      ? sourceSuspectHeaderRowNumbers.filter((rowNumber) => Number.isInteger(rowNumber))
+      : [];
+    if (suspectHeaderRows.length) {
+      headerUnverifiedRowNumbers.unshift(...suspectHeaderRows.filter((rowNumber) => !headerUnverifiedRowNumbers.includes(rowNumber)));
+      headerUnverifiedRowNumbers.sort((left, right) => left - right);
+    }
+    Object.defineProperty(mappedRows, 'headerUnverifiedRowNumbers', { value: headerUnverifiedRowNumbers, enumerable: false });
+    // 取值引用的列名在表头里不止一列（两列都叫「余额」）：按列名只取最左边一列，模板里选的可能是另一列（期初、期末余额），
+    //   由调用方整份拒绝（release/v3.2.24 Codex 审查第 5 轮 P1 ⚠️ 资金口径）。按各分段表头的整行核对：模板表头范围以外的同名列
+    //   （银行在原余额列前插入同名的期初余额列）同样算（第 6 轮）。列号为物理列（从 1 起）。不可枚举
+    const fullHeaderRows = Array.isArray(sourceHeaderRows) && sourceHeaderRows.length ? sourceHeaderRows : [sourceHeaders];
+    const fullHeaderOffset = Array.isArray(sourceHeaderRows) && sourceHeaderRows.length ? sourceHeaderColumnOffset : sourceColumnOffset;
+    const duplicateHeaderColumns = [];
+    const reportedDuplicates = new Set();
+    const checkedNames = new Set();
+    balanceStatementSourcePlans.forEach(({ plan }) => {
+      balanceStatementPlanIndexes(plan).forEach((index) => {
+        const name = normalizeCell(sourceHeaders[index]);
+        if (!name || checkedNames.has(name)) return;
+        checkedNames.add(name);
+        fullHeaderRows.forEach((headerRow) => {
+          const columns = [];
+          (Array.isArray(headerRow) ? headerRow : []).forEach((header, headerIndex) => {
+            if (normalizeCell(header) === name) columns.push(fullHeaderOffset + headerIndex + 1);
+          });
+          const reportKey = JSON.stringify([name, columns]);
+          if (columns.length > 1 && !reportedDuplicates.has(reportKey)) {
+            reportedDuplicates.add(reportKey);
+            duplicateHeaderColumns.push({ name, columns });
+          }
+        });
+      });
+    });
+    Object.defineProperty(mappedRows, 'duplicateHeaderColumns', { value: duplicateHeaderColumns, enumerable: false });
+    // 与模板表头不完全相同、却含多个模板列名的行：另一段表头改了列名、调换了列序或换了起始列，按命中表头的列位置会取错列或
+    //   漏读一段（Codex 审查第 6、7 轮 P1 ⚠️ 资金口径，判定见 readers.js headerLayoutRowNumbers）。不可枚举
+    Object.defineProperty(mappedRows, 'headerLayoutRowNumbers', {
+      value: Array.isArray(sourceHeaderLayoutRowNumbers) ? sourceHeaderLayoutRowNumbers.filter((rowNumber) => Number.isInteger(rowNumber)) : [],
+      enumerable: false
+    });
+  }
   // v3.2.22：原表表头以下的非空行数（读取器在截取模板列宽、遇汇总行截断之前统计，见 readers.js rowsBelowHeader；
   //   之后的预处理过滤、拆分 / 合并、合计行处理也都不影响它）。映射后没有行时据此区分「原表只有表头」与
   //   「原表有内容、处理后没有输出」（后者沿用原有的过滤规则 / 拆分零输出等提示）。不可枚举，只读不导出
@@ -2129,6 +2483,18 @@ function buildMappedRows({
     enumerable: false,
     writable: true,
     configurable: true
+  });
+
+  Object.defineProperty(mappedRows, 'summaryBreak', {
+    value: sourceSummaryBreak || null, enumerable: false, writable: true, configurable: true
+  });
+  // v3.2.24 余额校验：工作表声明范围之后仍有内容的行号（读不到），主进程据此整份拒绝
+  Object.defineProperty(mappedRows, 'beyondRangeRowNumbers', {
+    value: Array.isArray(sourceBeyondRangeRowNumbers) ? sourceBeyondRangeRowNumbers.slice() : [], enumerable: false, writable: true, configurable: true
+  });
+  // v3.2.24 余额校验：xlsx 工作表写法无法核对（读取库可能漏读整格、整行，或把扩展元素读成值），主进程据此整份拒绝
+  Object.defineProperty(mappedRows, 'cellPresenceUnverified', {
+    value: balanceStatement && sourceCellPresenceUnverified === true, enumerable: false, writable: true, configurable: true
   });
 
   const sourceRowCount = rows.length > 0 ? rows.length - 1 : 0;
@@ -2416,6 +2782,7 @@ function transformFileToWorkbook({
 
 module.exports = {
   appendCurrencyBigAccountIssues,
+  isWorksheetWritableText,
   calculateEndingBalanceFromAmounts,
   buildCurrencyBigAccountUnmappedError,
   buildExpectedHeaderCandidates,
@@ -2485,11 +2852,13 @@ module.exports = {
   parseNumericValue,
   readRows,
   readRowsWithMetadata,
+  classifyBalanceStatementSource,
   roundAmountHighPrecision,
   sumAmounts,
   transformFileToWorkbook,
   assertBalanceRecordsWritable,
   prepareWorkbookTextForWrite,
+  worksheetCellTextLength,
   writeBalanceWorkbook,
   writeWorkbookRows
 };

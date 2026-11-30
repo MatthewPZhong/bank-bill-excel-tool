@@ -31,7 +31,9 @@ const denied = result => assert.ok(result.violations.length, '真实旁路必须
 test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和行为证据共同激活', () => {
   const config = JSON.parse(fs.readFileSync(path.join(root, 'architecture/boundaries.json')));
   const all = config.boundaries.filter(b => b.id.startsWith('renderer-'));
-  assert.equal(all.length, 24);
+  // v3.2.24：新增「设置 → 余额管理」的 renderer-dialog-balance-management（24 → 25）。
+  // v3.2.25：新增「设置 → AI设置」的 renderer-dialog-ai-settings（25 → 26）。
+  assert.equal(all.length, 26);
   // v3.2.20：四个对账模块下线，其 5 个 Renderer 子边界退役（保留登记，不再参与常规规则）。
   assert.deepEqual(all.filter(b => b.state === 'retired').map(b => b.id).sort(), ['renderer-acquiring', 'renderer-bank-bu',
     'renderer-biz-op-legacy', 'renderer-biz-op-v327', 'renderer-pending']);
@@ -40,7 +42,7 @@ test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和�
   config.boundaries = renderer;
   const result = evaluateRules(scan(root, config), config, JSON.parse(fs.readFileSync(path.join(root, 'architecture/legacy-allowlist.json'))), { root });
   clean(result);
-  assert.equal(result.activeBoundaries.length, 19);
+  assert.equal(result.activeBoundaries.length, 21);
   assert.deepEqual(result.partialBoundaries, []);
 });
 

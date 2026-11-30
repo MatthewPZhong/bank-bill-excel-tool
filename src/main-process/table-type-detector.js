@@ -37,6 +37,7 @@ const { FileValidationError, normalizeCell } = require('../backend/file-service/
 const readers = require('../backend/file-service/readers');
 const { findHeaderMatchPosition } = readers;
 const { ALL_TABLE_SIGNATURES } = require('../constants/table-signatures');
+const { LINKED_STRUCTURE_RESOURCES } = require('./linked-structure-signatures');
 const path = require('node:path');
 
 // L2 扫描的最大行数（表头通常在前几行；交割表标题+表头也在前 2 行内，N=20 足够冗余）
@@ -201,7 +202,21 @@ function statusForMatchedKey(tableKey) {
   return UNSUPPORTED_TABLE_KEYS.has(tableKey) ? 'unsupported' : 'matched';
 }
 
+// v3.2.22 B113（Codex 第二十轮 P2）：导入不经流式读取的表（退款订单按 SheetJS 读取、外汇交割表强制走数组路径）在单表 .xlsx
+//   上按实际读取口径（还原转义、不替换标记，见 readMeaningfulRowsHead 的 unmarkedRows）匹配表头，与模板预检一致：含原始回车
+//   列名的用户版本预检通过、启用后同一结构照常识别；其余表按流式导入口径（无法确认原值或还原了转义的格不认作表头）
+function isArrayReadSignature(signature) {
+  const binding = signature && LINKED_STRUCTURE_RESOURCES[signature.tableKey];
+  return Boolean(binding && binding.streaming === false);
+}
+
+// 按签名的读取口径分组运行某一层，结果按签名顺序合并（非流式路径两组的行相同，结果与不分组一致）
+function splitByReadMode(signatures) {
+  return { streamed: signatures.filter((signature) => !isArrayReadSignature(signature)), arrayRead: signatures.filter(isArrayReadSignature) };
+}
+
 // 读取单个 sheet 的「有意义行」（用于短表列数守卫 + L1 + L2）；读不出（未匹配/空 sheet）返回 null。
+//   返回 { rows, arrayRows }：arrayRows 为导入不经流式读取的表匹配表头所用的行（流式读取时为 unmarkedRows，否则同 rows）
 //   useStreaming=true（单 sheet 的 .xlsx）：流式只读文件头部前若干行（readMeaningfulRowsHead），规避大文件 OOM。
 //     流式引擎缺 sheet1.xml（极罕见的非 sheet1 物理名 / 真损坏）会 throw → 回退到 SheetJS 全量读，
 //     避免因找不到 sheet1.xml 误报；回退失败再按「该 sheet 无内容」返回 null。
@@ -213,16 +228,23 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
       const result = await readers.readMeaningfulRowsHead(filePath, HEAD_STREAM_PHYSICAL_ROWS, {
         maxColCount: HEAD_STREAM_MAX_COL_COUNT,
         // v3.2.22 B113：与链接表流式导入同样还原 OOXML 文本转义（表头与入库按同一口径读取）
-        decodeTextEscapes: true
+        decodeTextEscapes: true,
+        // release/v3.2.24：唯一工作表不叫 sheet1.xml 时读它（与链接表流式入库、模板预检同一张表），不再回退 SheetJS 后跳过表头核对
+        //   （Codex 审查第 1 轮 P1）
+        singleSheetFallback: true
       });
       const rows = Array.isArray(result.rows) ? result.rows : [];
-      return rows.length > 0 ? rows : null;
+      return rows.length > 0 ? { rows, arrayRows: Array.isArray(result.unmarkedRows) ? result.unmarkedRows : rows } : null;
     } catch (streamError) {
       // 流式读失败（最常见：缺 sheet1.xml）→ 回退 SheetJS 全量读单 sheet（小/中文件可读；大文件理论上有
       //   sheet1.xml 不会走到这里）。回退仍读不出按「该 sheet 无内容」处理。
       try {
         const result = readers.readRowsWithMetadata(filePath, [], { sheetName });
-        return Array.isArray(result.rows) && result.rows.length > 0 ? result.rows : null;
+        if (!Array.isArray(result.rows) || result.rows.length === 0) return null;
+        // release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：SheetJS 读出的表头已还原转义，原文含 _xHHHH_ 时无法按流式导入口径
+        //   核对（字面「CustomerR_x0065_f」会被当作 CustomerRef 列），按流式导入口径的签名命中一律视为无法确认（见 detectInSheet）
+        const unverifiedStreamedHeaders = await readers.xlsxContainsTextEscapes(filePath);
+        return { rows: result.rows, arrayRows: result.rows, unverifiedStreamedHeaders };
       } catch (fallbackError) {
         if (isHeaderNotMatchedError(fallbackError)) {
           return null;
@@ -234,7 +256,8 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
 
   try {
     const result = readers.readRowsWithMetadata(filePath, [], { sheetName });
-    return Array.isArray(result.rows) ? result.rows : [];
+    const rows = Array.isArray(result.rows) ? result.rows : [];
+    return { rows, arrayRows: rows };
   } catch (error) {
     if (isHeaderNotMatchedError(error)) {
       // expectedHeaders=[] 不会触发「未匹配」，但 sheet 本身无有意义行会抛 FILE_READ；
@@ -249,14 +272,40 @@ async function readSheetMeaningfulRows(filePath, sheetName, useStreaming) {
 
 // 在单个 sheet 上跑 L1，返回 { matchedKeys, meaningfulRows }；meaningfulRows=null 表示该 sheet 无内容。
 async function detectInSheet(filePath, signatures, sheetName, useStreaming) {
-  const meaningfulRows = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
-  if (meaningfulRows === null || meaningfulRows.length === 0) {
+  const sheet = await readSheetMeaningfulRows(filePath, sheetName, useStreaming);
+  if (sheet === null || sheet.rows.length === 0) {
     return { matchedKeys: [], meaningfulRows: null };
   }
-  const firstRowColumnCount = getFirstRowColumnCount(meaningfulRows);
+  const { rows: meaningfulRows, arrayRows } = sheet;
   const hits = { version: new Set(), builtin: new Set() };
-  const matchedKeys = runExactLayer(meaningfulRows, signatures, firstRowColumnCount, hits);
-  return { matchedKeys, meaningfulRows, hits };
+  const { streamed, arrayRead } = splitByReadMode(signatures);
+  const matched = new Set([
+    ...runExactLayer(meaningfulRows, streamed, getFirstRowColumnCount(meaningfulRows), hits),
+    ...(arrayRead.length ? runExactLayer(arrayRows, arrayRead, getFirstRowColumnCount(arrayRows), hits) : [])
+  ]);
+  // 按流式导入口径识别的签名：还原后的行与表头相同、只因其中有无法确认原值或还原了转义的格才未命中——不再交给 L2 按指纹
+  //   命中（指纹不含该列时，读取时 SheetJS 还原的「B_x0069_zId」会被当作 BizId 列，Codex 第二十一轮 P1 ⚠️ 资金红线）。
+  //   release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：逐行计数——还原后与表头相同的行多于按流式口径核实的行时，同样无法确认：
+  //   分段账单首段表头为字面「CustomerR_x0065_f」、后段为正常表头时，银行对账单读取按首个命中行（还原后的首段）取列，后段的
+  //   正常表头不能证明首段可信。流式读取失败、回退 SheetJS 且原文含转义时，按流式口径的命中都无法确认（见 readSheetMeaningfulRows）
+  const ambiguousKeys = [];
+  if (sheet.unverifiedStreamedHeaders) {
+    ambiguousKeys.push(...runExactLayer(arrayRows, streamed, getFirstRowColumnCount(arrayRows)));
+  } else if (arrayRows !== meaningfulRows) {
+    const arrayWidth = getFirstRowColumnCount(arrayRows);
+    const meaningfulWidth = getFirstRowColumnCount(meaningfulRows);
+    const countRows = (rows, signature, width) => rows.filter((row) => runExactLayer([row], [signature], width).length > 0).length;
+    for (const signature of streamed) {
+      if (countRows(arrayRows, signature, arrayWidth) > countRows(meaningfulRows, signature, meaningfulWidth)) {
+        ambiguousKeys.push(signature.tableKey);
+      }
+    }
+  }
+  const ambiguous = new Set(ambiguousKeys);
+  // 已精确命中、因上述原因改为无法确认的表：与其他表同时命中时仍按「多表命中」报出（不因去掉它而只剩另一张表）
+  const demotedKeys = [...ambiguous].filter((key) => matched.has(key));
+  const matchedKeys = [...new Set(signatures.map((signature) => signature.tableKey).filter((key) => matched.has(key) && !ambiguous.has(key)))];
+  return { matchedKeys, meaningfulRows, arrayRows, hits, ambiguousKeys: [...ambiguous], demotedKeys };
 }
 
 // 主入口：识别单个文件的表类型（v2.1.16 F4：扫所有 sheet，任一命中即返回，短路余下 sheet）。
@@ -332,6 +381,14 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
   // 收集每个 sheet 的 meaningfulRows 供 L1 全落空后的 L2 复用（避免二次读盘）。
   const sheetRowsCache = [];
   let anySheetReadable = false;
+  let unverifiableHeader = null;
+  const { streamed, arrayRead } = splitByReadMode(signatures);
+  // L1 命中的返回值；matchedVersion：只由当前用户版本签名命中（内置签名同时命中时按内置读取，两者表头相同）
+  const exactResult = (tableKey, hits, sheetName) => {
+    const matchedVersion = Boolean(hits && hits.version.has(tableKey) && !hits.builtin.has(tableKey));
+    return { tableKey, score: 1, status: statusForMatchedKey(tableKey), sheetName, streamingEligible: useStreaming,
+      ...(matchedVersion ? { matchedVersion: true } : {}) };
+  };
   for (const sheetName of sheetNames) {
     let perSheet;
     try {
@@ -351,18 +408,20 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
     if (perSheet.meaningfulRows !== null) {
       anySheetReadable = true;
       // 缓存时保留 sheetName 关联，供 L2 命中后带回（CSV 时 sheetName=null，透传）。
-      sheetRowsCache.push({ sheetName, rows: perSheet.meaningfulRows });
+      sheetRowsCache.push({ sheetName, rows: perSheet.meaningfulRows, arrayRows: perSheet.arrayRows });
+    }
+    if (!unverifiableHeader && perSheet.matchedKeys.length === 0 && perSheet.ambiguousKeys && perSheet.ambiguousKeys.length) {
+      unverifiableHeader = { tableKey: perSheet.ambiguousKeys[0], sheetName, rows: perSheet.meaningfulRows };
     }
 
+    if (perSheet.demotedKeys && perSheet.demotedKeys.length && perSheet.matchedKeys.length) {
+      return { tableKey: null, score: 1, status: 'ambiguous', matchedKeys: [...perSheet.matchedKeys, ...perSheet.demotedKeys] };
+    }
     if (perSheet.matchedKeys.length === 1) {
       // 任一 sheet 单命中 → 立即返回（短路，不再扫后续 sheet）
       // 带回命中的 sheetName（CSV 时为 null，透传），供链接表导入据此从正确 sheet 读表头落库。
       // v3.0.0 块 B / PR-2：带回 streamingEligible（落库是否可走流式整表覆盖；见顶部签名注释）。
-      const tableKey = perSheet.matchedKeys[0];
-      // matchedVersion：只由当前用户版本签名命中（内置签名同时命中时按内置读取，两者表头相同）。
-      const matchedVersion = Boolean(perSheet.hits && perSheet.hits.version.has(tableKey) && !perSheet.hits.builtin.has(tableKey));
-      return { tableKey, score: 1, status: statusForMatchedKey(tableKey), sheetName, streamingEligible: useStreaming,
-        ...(matchedVersion ? { matchedVersion: true } : {}) };
+      return exactResult(perSheet.matchedKeys[0], perSheet.hits, sheetName);
     }
     if (perSheet.matchedKeys.length > 1) {
       // 同一 sheet 多签名精确命中，无法唯一判定
@@ -376,28 +435,70 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
     return { tableKey: null, score: 0, status: 'read-error', reason: 'empty' };
   }
 
+  // 诊断用：各 sheet 前 3 个有意义行，供调用方给出与候选结构的差异明细（不参与识别判定）。
+  //   rowLabel 描述该行位置：单 sheet 的首个非空行不加前缀，其余为“[工作表「名」]第 N 个非空行”。
+  //   rowsOf 取该表匹配表头时所用的行（Codex 第二十一轮 P3）；无法确认原值的格显示为去掉标记字符的提示文字
+  const buildHeaderCandidates = (rowsOf) => sheetRowsCache.flatMap((entry) => rowsOf(entry).slice(0, 3).map((cells, index) => {
+    const where = sheetRowsCache.length > 1 ? `工作表「${entry.sheetName || ''}」` : '';
+    return {
+      name: entry.sheetName || '',
+      rowLabel: index === 0 && !where ? '' : `${where}第 ${index + 1} 个非空行`,
+      headers: (Array.isArray(cells) ? cells : []).map((cell) => normalizeCell(cell === readers.UNVERIFIABLE_CELL_TEXT ? cell.slice(1) : cell))
+    };
+  }));
+
+  if (unverifiableHeader) {
+    // 见 detectInSheet 的 ambiguousKeys：按结构不一致返回，差异明细标出无法确认原值的列
+    return {
+      tableKey: unverifiableHeader.tableKey,
+      score: 1,
+      status: 'structure-mismatch',
+      reason: 'unverifiable-header',
+      sheetName: unverifiableHeader.sheetName,
+      headerCandidates: buildHeaderCandidates((entry) => entry.rows)
+    };
+  }
+
+  // 导入不经流式读取的表（退款订单、外汇交割表）在流式头部读取下未命中、但指纹已接近时，按实际导入的 SheetJS 读法（同样的
+  //   取值与完整列宽）复核表头：布尔值、超过流式读取列宽等与 SheetJS 读出不同的表头照常识别，与模板预检一致（Codex 第二十一轮
+  //   P2）。只在指纹接近时读取，不让其他大文件多做一次 SheetJS 读取；复核读出的行供下面的 L2 与差异明细使用
+  if (useStreaming && arrayRead.length) {
+    for (const entry of sheetRowsCache) {
+      const near = runFuzzyLayer(entry.arrayRows, arrayRead);
+      if (!near.tableKey || near.score < near.minScore) continue;
+      let sheetRows = null;
+      try {
+        sheetRows = readers.readRowsWithMetadata(filePath, [], { sheetName: entry.sheetName, maxRows: HEAD_STREAM_PHYSICAL_ROWS }).rows;
+      } catch (_error) {
+        sheetRows = null;
+      }
+      if (!Array.isArray(sheetRows) || sheetRows.length === 0) continue;
+      entry.arrayRows = sheetRows;
+      const hits = { version: new Set(), builtin: new Set() };
+      const keys = runExactLayer(sheetRows, arrayRead, getFirstRowColumnCount(sheetRows), hits);
+      if (keys.length === 1) return exactResult(keys[0], hits, entry.sheetName);
+      if (keys.length > 1) return { tableKey: null, score: 1, status: 'ambiguous', matchedKeys: keys };
+    }
+  }
+
   // —— L2 模糊层（逐 sheet 取全局最佳）——
   let globalBest = { tableKey: null, score: 0, minScore: 1, sheetName: null };
-  for (const { sheetName, rows } of sheetRowsCache) {
-    const best = runFuzzyLayer(rows, signatures);
+  const signatureOrder = (tableKey) => signatures.findIndex((signature) => signature.tableKey === tableKey);
+  for (const { sheetName, rows, arrayRows } of sheetRowsCache) {
+    // 两组各取最佳，分数相同时取签名顺序靠前的（与不分组时一致）
+    const best = [runFuzzyLayer(rows, streamed), runFuzzyLayer(arrayRows, arrayRead)]
+      .filter((item) => item.tableKey)
+      .sort((left, right) => right.score - left.score || signatureOrder(left.tableKey) - signatureOrder(right.tableKey))[0]
+      || { tableKey: null, score: 0, minScore: 1 };
     if (best.tableKey && best.score > globalBest.score) {
       globalBest = { ...best, sheetName };
     }
   }
 
-  // 诊断用：各 sheet 前 3 个有意义行，供调用方给出与候选结构的差异明细（不参与识别判定）。
-  //   rowLabel 描述该行位置：单 sheet 的首个非空行不加前缀，其余为“[工作表「名」]第 N 个非空行”。
-  const headerCandidates = sheetRowsCache.flatMap(({ sheetName, rows }) => rows.slice(0, 3).map((cells, index) => {
-    const where = sheetRowsCache.length > 1 ? `工作表「${sheetName || ''}」` : '';
-    return {
-      name: sheetName || '',
-      rowLabel: index === 0 && !where ? '' : `${where}第 ${index + 1} 个非空行`,
-      headers: (Array.isArray(cells) ? cells : []).map((cell) => normalizeCell(cell))
-    };
-  }));
   const fuzzySignature = globalBest.tableKey
     ? signatures.find((signature) => signature.tableKey === globalBest.tableKey)
     : null;
+  const headerCandidates = buildHeaderCandidates((entry) => (isArrayReadSignature(fuzzySignature) ? entry.arrayRows : entry.rows));
   if (globalBest.tableKey && globalBest.score >= globalBest.minScore && fuzzySignature && fuzzySignature.structureExact) {
     // 指纹相近但不是当前版本的表头：按“结构不一致”返回，由调用方给出差异明细，不当作命中。
     return {
@@ -409,6 +510,23 @@ async function detectTableType(filePath, candidateSignatures = ALL_TABLE_SIGNATU
     };
   }
   if (globalBest.tableKey && globalBest.score >= globalBest.minScore) {
+    // release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：按流式口径识别的表靠指纹命中时，实际读取（银行对账单按 SheetJS、链接表
+    //   按当前版本）选中的表头行无法在这里逐列核对：扫描范围内有无法确认原值或还原了转义的格（如布尔列名让整行不精确命中、另一列
+    //   为字面「CustomerR_x0065_f」）时，该格可能被读成某个列名，按无法确认表头返回
+    if (!isArrayReadSignature(fuzzySignature)) {
+      const entry = sheetRowsCache.find((item) => item.sheetName === globalBest.sheetName);
+      const scanned = entry ? entry.rows.slice(0, L2_HEADER_SCAN_ROWS) : [];
+      if (scanned.some((row) => Array.isArray(row) && row.includes(readers.UNVERIFIABLE_CELL_TEXT))) {
+        return {
+          tableKey: globalBest.tableKey,
+          score: globalBest.score,
+          status: 'structure-mismatch',
+          reason: 'unverifiable-header',
+          sheetName: globalBest.sheetName,
+          headerCandidates: buildHeaderCandidates((item) => item.rows)
+        };
+      }
+    }
     return {
       tableKey: globalBest.tableKey,
       score: globalBest.score,

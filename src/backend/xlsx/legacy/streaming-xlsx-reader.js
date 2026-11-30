@@ -353,7 +353,15 @@ function siInnerToText(inner, decode = false) {
 //            unverifiableColumns 为还原后无法确认原值的列下标（见 decodeCellTextRuns；这些格按 SheetJS 的结果给出），
 //            escapedColumns 为还原了转义的列下标，trimSensitiveColumns 为其中还原出的空白落在首尾的列下标（见 DecodedCellText）。
 //            缺省不还原（既有调用方行为不变）。
-async function readXlsxStreamed(filePath, onRowCallback, { colCount = 31, maxRows = 0, decodeTextEscapes = false } = {}) {
+//   sheetEntryName 可选（release/v3.2.24）：要读取的 worksheet 在包内的路径，缺省 xl/worksheets/sheet1.xml（既有行为）。
+//   singleSheetFallback 可选（release/v3.2.24）：为 true 且包内没有 sheetEntryName、只有一个 worksheet（如 ExcelJS 建两张表后删掉
+//            第一张，剩下 sheet2.xml）时改读这一个。链接表流式入库、模板文件预检与类型识别都开启，三处读同一张表，含转义的
+//            落库列照常整批拒绝（Codex 审查第 1、2 轮 P1）；缺省关闭（工具箱等既有调用方行为不变）。
+const DEFAULT_SHEET_ENTRY_NAME = 'xl/worksheets/sheet1.xml';
+
+async function readXlsxStreamed(filePath, onRowCallback, {
+  colCount = 31, maxRows = 0, decodeTextEscapes = false, sheetEntryName = DEFAULT_SHEET_ENTRY_NAME, singleSheetFallback = false
+} = {}) {
   let lastRowNumber = 0;
   const parseRow = (rowXml, rowIdx) => {
     const cells = parseRowXml(rowXml, colCount, sharedStrings, decodeTextEscapes);
@@ -383,11 +391,18 @@ async function readXlsxStreamed(filePath, onRowCallback, { colCount = 31, maxRow
   //   PR#71 二轮 codex review（P2）：本 reader 硬编码只 inflate xl/worksheets/sheet1.xml（下方第一句）
   //   + xl/sharedStrings.xml（readSharedStrings），故只检这两者；其他未使用的 worksheet 即便超限也不会被
   //   inflate，不应误拒（sharedStrings 由预检恒检）。
-  await assertXlsxEntriesUnderLimit(filePath, { sheetEntryNames: ['xl/worksheets/sheet1.xml'] });
+  await assertXlsxEntriesUnderLimit(filePath, { sheetEntryNames: [sheetEntryName] });
   const buffer = await fs.promises.readFile(filePath);
   const zip = await JSZip.loadAsync(buffer);
-  const sheetEntry = zip.file('xl/worksheets/sheet1.xml');
-  if (!sheetEntry) throw new Error('xlsx 缺少 xl/worksheets/sheet1.xml');
+  let sheetEntry = zip.file(sheetEntryName);
+  if (!sheetEntry && singleSheetFallback) {
+    const worksheetNames = Object.keys(zip.files).filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name));
+    if (worksheetNames.length === 1) {
+      await assertXlsxEntriesUnderLimit(filePath, { sheetEntryNames: worksheetNames });
+      sheetEntry = zip.file(worksheetNames[0]);
+    }
+  }
+  if (!sheetEntry) throw new Error(`xlsx 缺少 ${sheetEntryName}`);
 
   // 先载入 sharedStrings（可能几 MB - 几百 MB；对 t="s" 类型 cell 必需）
   const sharedStrings = await readSharedStrings(zip, decodeTextEscapes);

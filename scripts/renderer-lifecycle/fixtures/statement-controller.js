@@ -33,6 +33,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           completeBigAccountSelection:payload=>f.invoke('completeAccount',[payload],{status:'success',message:'已确认大账号',detailReady:true,balanceReady:true}),
           cancelBigAccountSelection:id=>f.invoke('cancelAccount',[id],{status:'cancelled'})},
         monthlyBalance:{assemble:payload=>f.invoke('assemble',[payload],{status:'ready',summary:{count:6}}),export:()=>f.invoke('monthly',[],{status:'success',message:'月度导出成功'})},
+        balanceCheck:{importFile:()=>f.invoke('checkImport',[],{status:'success',message:'已导入 1 个余额账单，共 3 行余额，请点击【开始运行】',fileCount:1,rowCount:3}),
+          run:()=>f.invoke('checkRun',[],{status:'success',message:'余额校验完成，共 3 条：一致 3，不一致 0，缺失已补入 0，无法校验 0',summary:{total:3,matched:3,mismatched:0,added:0,invalid:0}}),
+          exportResult:()=>f.invoke('checkExport',[],{status:'success',message:'余额校验结果导出成功'})},
         errors:{exportLast:()=>f.invoke('error',[],{status:'success',message:'错误报告已导出'})},
         accountMappings:{checkMigrationPending:()=>f.invoke('migration',[],{pending:false}),list:id=>f.invoke('mappingList',[id],{status:'success',rows:[]}),
           listChannelConflicts:()=>f.invoke('conflicts',[],{status:'success',channels:[]})}};
@@ -187,6 +190,173 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       assert.deepEqual(await js(`statementFixture.calls.find(call=>call.name==='assemble').args[0]`), {templateScope:'all',templateName:'',year:new Date().getFullYear(),month:8});
     });
   }
+  // v3.2.24「余额校验」模式（spec：changes/v3.2.24/feat/balance-check/spec.md §3.4）
+  await test('余额校验模式：导出按钮改为开始运行 / 导出结果，导入后可运行、运行后可导出；账户映射可用；切回恢复文案、可用状态与原反馈', async () => {
+    await setup();
+    const buttons = () => js(`['importFileBtn','exportDetailBtn','exportBalanceBtn','accountMappingBtn','manageTemplateBtn','importTemplateBtn'].map(id=>{const b=document.getElementById(id);return b.textContent.trim()+(b.disabled?'·禁用':'');})`);
+    const count = (name) => js(`statementFixture.calls.filter(call=>call.name===${JSON.stringify(name)}).length`);
+    assert.deepEqual(await js(`Array.from(document.getElementById('templateSelect').options).map(option=>[option.value,option.textContent])`),
+      [['create-statement', '制作网银账单'], ['export-monthly-balance', '导出月度余额账单'], ['balance-check', '余额校验']]);
+    // 制作网银账单先导入一批：切到余额校验再切回后，导出按钮与状态框反馈恢复
+    await js(`document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual(await buttons(), ['导入文件', '导出明细', '导出余额', '账户映射', '模板管理', '导入模板']);
+    await js(`const select=document.getElementById('templateSelect');select.value='balance-check';select.dispatchEvent(new Event('change',{bubbles:true}));`);
+    assert.deepEqual(await buttons(), ['导入文件', '开始运行·禁用', '导出结果·禁用', '账户映射', '模板管理', '导入模板']);
+    assert.equal(await js('statementFixture.text()'), '请点击"导入文件"选择余额账单');
+    // 导入失败不放开【开始运行】
+    await js(`statementFixture.next.checkImport={status:'error',message:'文件无法匹配任何余额账单模板',errorReportReady:true};document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual([await js('statementFixture.text()'), (await buttons())[1], await js(`statementFixture.feedback.at(-1).options.errorReportReady`)], ['文件无法匹配任何余额账单模板', '开始运行·禁用', true]);
+    await js(`document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual(await buttons(), ['导入文件', '开始运行', '导出结果·禁用', '账户映射', '模板管理', '导入模板']);
+    assert.deepEqual([await count('checkImport'), await count('import')], [2, 1], '余额校验模式的导入不走制作网银账单的导入');
+    // 运行中锁定；有不一致时状态不用成功色
+    await js(`statementFixture.write=statementFixture.defer();statementFixture.next.checkRun=statementFixture.write;const run=document.getElementById('exportDetailBtn');run.click();run.click();`);
+    assert.deepEqual([await count('checkRun'), await count('detail'), await js(`document.getElementById('templateSelect').disabled`)], [1, 0, true]);
+    await js(`statementFixture.write.resolve({status:'success',message:'余额校验完成，共 3 条：一致 1，不一致 1，缺失已补入 1，无法校验 0',summary:{total:3,matched:1,mismatched:1,added:1,invalid:0}});`); await tick();
+    assert.deepEqual([await js('statementFixture.feedback.at(-1).tone'), await buttons()], ['info', ['导入文件', '开始运行', '导出结果', '账户映射', '模板管理', '导入模板']]);
+    await js(`document.getElementById('exportBalanceBtn').click();`); await tick();
+    assert.deepEqual([await count('checkExport'), await count('balance'), await js('statementFixture.text()'), await js('statementFixture.feedback.at(-1).tone')], [1, 0, '余额校验结果导出成功', 'success']);
+    // 全部一致时为成功色；重新导入后须重新运行才能导出
+    await js(`document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.feedback.at(-1).tone'), 'success');
+    await js(`document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual((await buttons()).slice(1, 3), ['开始运行', '导出结果·禁用']);
+    // 运行失败（如余额文件损坏）不放开导出；主进程已无导入内容时回到未导入
+    await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_CHECK_NO_IMPORT',message:'请先导入余额账单'};document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.deepEqual((await buttons()).slice(1, 3), ['开始运行·禁用', '导出结果·禁用']);
+    // 切到月度余额再回来、切回制作网银账单
+    await js(`document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');`);
+    assert.deepEqual(await buttons(), ['导入文件·禁用', '导出明细·禁用', '导出余额', '账户映射·禁用', '模板管理', '导入模板']);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');`);
+    assert.deepEqual([(await buttons()).slice(1, 3), await js('statementFixture.text()')], [['开始运行', '导出结果·禁用'], '余额账单已导入，请点击"开始运行"']);
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await buttons(), ['导入文件', '导出明细', '导出余额', '账户映射', '模板管理', '导入模板']);
+    assert.deepEqual(await js('statementFixture.errors'), []);
+  });
+  await test('余额校验模式直接切回制作网银账单：恢复进入前的状态框反馈（含待补录余额入口）', async () => {
+    await setup();
+    await js(`statementFixture.next.import={status:'success',message:'因首次导入余额，请导入上一个账单日余额',detailReady:true,balanceReady:false,manualBalancePromptReady:true,
+      manualBalancePrompt:{templateName:'测试模板',merchantId:'M001',currency:'USD',targetBillDate:'2026-09-01'}};document.getElementById('importFileBtn').click();`); await tick();
+    const before = await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`);
+    assert.equal(before.prompt, true);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.feedback.at(-1).options.manualBalancePromptReady'), false);
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`), before);
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).textContent.trim()+(document.getElementById(id).disabled?'·禁用':''))`), ['导出明细', '导出余额·禁用']);
+    // Codex 审查第 6 轮：余额校验期间删除了模板或渠道（主进程清除了待补录任务）：切回时不恢复待补录入口；只打开过弹窗时照常恢复
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteModalOpened();statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`), before);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
+    const cleared = await js(`({message:statementFixture.feedback.at(-1).message,prompt:statementFixture.feedback.at(-1).options.manualBalancePromptReady})`);
+    assert.equal(cleared.prompt, false);
+    assert.match(cleared.message, /已生成的账单与待补录余额已失效/);
+    // 第 7 轮：主进程同时清除了已生成的账单，导出按钮不再恢复可用
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [true, true]);
+    // 第 7 轮：经月度余额进入余额校验再切回，没有可恢复的反馈时给制作网银账单的提示，不留余额校验的提示
+    await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.equal(await js('statementFixture.feedback.at(-1).message'), '请点击"导入文件"选择网银账单');
+    // 第 8 轮：先生成可导出的账单，再经月度余额进入余额校验、删除模板或渠道后切回：没有状态框快照，导出按钮同样不恢复
+    await js(`statementFixture.next.import={status:'success',message:'生成成功',detailReady:true,balanceReady:true};document.getElementById('importFileBtn').click();`); await tick();
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [false, false]);
+    await js(`statementFixture.controller.commands.changeMode('export-monthly-balance');statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`['exportDetailBtn','exportBalanceBtn'].map(id=>document.getElementById(id).disabled)`), [true, true]);
+    // 第 10 轮：制作网银账单有待补录入口，经余额校验进入月度余额后删除模板或渠道，再经余额校验切回：不恢复已失效的入口
+    await js(`statementFixture.next.import={status:'success',message:'因首次导入余额，请导入上一个账单日余额',detailReady:true,balanceReady:false,manualBalancePromptReady:true,
+      manualBalancePrompt:{templateName:'测试模板',merchantId:'M001',currency:'USD',targetBillDate:'2026-09-01'}};document.getElementById('importFileBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.feedback.at(-1).options.manualBalancePromptReady'), true);
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('export-monthly-balance');
+      statementFixture.controller.noteManualBalancePromptCleared();statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await js(`[statementFixture.feedback.at(-1).options.manualBalancePromptReady,/已生成的账单与待补录余额已失效/.test(statementFixture.feedback.at(-1).message)]`), [false, true]);
+    // 制作网银账单模式下的通知不影响下一次进出余额校验
+    await js(`statementFixture.controller.noteManualBalancePromptCleared();`);
+    assert.deepEqual(await js('statementFixture.errors'), []);
+  });
+  await test('余额校验期间出过错再切回：原报错文件可能已被替换，不恢复它的导出入口；没出错时照常恢复', async () => {
+    await setup();
+    const last = () => js(`({message:statementFixture.feedback.at(-1).message,tone:statementFixture.feedback.at(-1).tone,report:statementFixture.feedback.at(-1).options.errorReportReady})`);
+    const failImport = `statementFixture.next.import={status:'error',message:'导入失败，请导出报错文件查看详情',errorReportReady:true};document.getElementById('importFileBtn').click();`;
+    await js(failImport); await tick();
+    const before = await last();
+    assert.deepEqual(before, { message: '导入失败，请导出报错文件查看详情', tone: 'error', report: true });
+    // 余额校验里没有出错：切回后原报错入口照常恢复
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await last(), before);
+    // 余额校验里出过错（主进程只保留最近一份报错文件）：切回后不再提供导出，点击状态框不会导出另一份报错
+    await js(`statementFixture.controller.commands.changeMode('balance-check');
+      statementFixture.next.checkImport={status:'error',message:'文件无法匹配任何余额账单模板',errorReportReady:true};document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    const restored = await last();
+    assert.deepEqual([restored.tone, restored.report], ['error', false]);
+    assert.match(restored.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
+    const exportsBefore = await js(`statementFixture.calls.filter(call=>call.name==='error').length`);
+    await js(`document.getElementById('statusBox').click();`); await tick();
+    assert.equal(await js(`statementFixture.calls.filter(call=>call.name==='error').length`), exportsBefore);
+    // 再次进入余额校验且没有出错：标记不沿用上一次
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await last(), before);
+    // 余额校验里的失败没有生成报错文件（【开始运行】前发现导入内容已变化）：主进程里仍是原来那份，切回后照常可导出
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_CHECK_SESSION_STALE',message:'导入之后，余额账单文件有变化，请重新导入'};
+      document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.deepEqual(await last(), { message: '导入之后，余额账单文件有变化，请重新导入', tone: 'error', report: false });
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.deepEqual(await last(), before);
+    // Codex 审查第 3 轮：余额校验模式下【导入模板】生成了新的报错文件（不经过余额校验三步）：同样算替换了原报错
+    await js(`statementFixture.controller.commands.changeMode('balance-check');
+      statementFixture.next.prepareImport={status:'error',message:'该文件的表头与已有模板「X」完全相同',errorReportReady:true};
+      statementFixture.controller.commands.importTemplate();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    const afterTemplateImport = await last();
+    assert.deepEqual([afterTemplateImport.tone, afterTemplateImport.report], ['error', false]);
+    assert.match(afterTemplateImport.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
+    // Codex 审查第 7 轮：经余额校验进入月度余额、在月度余额生成了新的报错文件，再经余额校验切回：同样算替换了原报错
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('export-monthly-balance');
+      statementFixture.controller.createFeedbackScope().setStatus('导出失败，请导出报错文件查看详情','error',{errorReportReady:true});
+      statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`); await tick();
+    const afterMonthly = await last();
+    assert.deepEqual([afterMonthly.tone, afterMonthly.report], ['error', false]);
+    assert.match(afterMonthly.message, /^导入失败，请导出报错文件查看详情（这份报错文件已被离开制作网银账单期间的报错替换/);
+    assert.deepEqual(await js('statementFixture.errors'), []);
+  });
+  // Codex 审查第 4 轮：余额校验期间打开过弹窗（模板管理等保存会清掉主进程的报错文件）或离开过本页面，切回时原报错可能已不存在
+  await test('余额校验期间打开过弹窗或离开过页面再切回：不恢复原报错的导出入口；失败的处理明细直接弹窗显示', async () => {
+    await setup();
+    const last = () => js(`({message:statementFixture.feedback.at(-1).message,tone:statementFixture.feedback.at(-1).tone,report:statementFixture.feedback.at(-1).options.errorReportReady})`);
+    const failImport = `statementFixture.next.import={status:'error',message:'导入失败，请导出报错文件查看详情',errorReportReady:true};document.getElementById('importFileBtn').click();`;
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('manageTemplateBtn').click();`); await tick();
+    await js(`statementFixture.host.closeOwner && statementFixture.top() && statementFixture.top().querySelector('button') && statementFixture.top().querySelector('button').click();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    const afterModal = await last();
+    assert.deepEqual([afterModal.tone, afterModal.report], ['error', false]);
+    assert.match(afterModal.message, /^导入失败，请导出报错文件查看详情（离开制作网银账单期间的操作可能已清除这份报错文件/);
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.leave();`); await tick();
+    await js(`statementFixture.controller.enter();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.match((await last()).message, /（离开制作网银账单期间的操作可能已清除这份报错文件/);
+    // Codex 审查第 5 轮：不经过本控制器的弹窗（全局【设置】，由共享弹窗入口 onOpenRoot 通知）同样算
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.noteModalOpened();`); await tick();
+    await js(`statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.match((await last()).message, /（离开制作网银账单期间的操作可能已清除这份报错文件/);
+    // 制作网银账单模式下打开弹窗不影响报错入口
+    await js(failImport); await tick();
+    await js(`statementFixture.controller.noteModalOpened();statementFixture.controller.commands.changeMode('balance-check');statementFixture.controller.commands.changeMode('create-statement');`);
+    assert.equal((await last()).report, true);
+    // 余额校验失败的处理明细（含备份的完整路径）直接弹窗显示，不依赖报错文件
+    await js(`statementFixture.controller.commands.changeMode('balance-check');document.getElementById('importFileBtn').click();`); await tick();
+    await js(`statementFixture.next.checkRun={status:'error',errorCode:'BALANCE_SEED_FILE_UNSAFE',message:'上一次补入余额时中断',
+      detailLines:['余额种子文件：/余额/Bank 6222.json','补入前的备份：/余额/Bank 6222.json.补入前备份'],errorReportReady:true};
+      document.getElementById('exportDetailBtn').click();`); await tick();
+    assert.equal(await js('statementFixture.alerts.at(-1)'), '上一次补入余额时中断\n余额种子文件：/余额/Bank 6222.json\n补入前的备份：/余额/Bank 6222.json.补入前备份');
+    assert.deepEqual(await js('statementFixture.errors'), []);
+  });
   await test('导入分流真实大账号选择窗口，手工余额提示按原结果进入', async () => {
     await setup();
     await js(`statementFixture.next.import={status:'select-big-account',contextId:'fixture-selection',templateId:21,templateName:'测试模板',rows:[{index:0,fileIndex:0,fileName:'fixture.xlsx',sourceRowNumber:1}],expandedBigAccountOptions:[{merchantId:'FIXTURE',currency:'USD'}]};statementFixture.controller.commands.importFile()`); await tick();

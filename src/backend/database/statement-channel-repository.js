@@ -552,7 +552,8 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
     }
     // A10：移出渠道时复制渠道映射，输出保持不变。
     writeTemplateAccountMappingRows(db, template.id, listChannelAccountMappings(db, previousChannelId), now);
-    db.prepare('UPDATE templates SET channel_id = NULL, updated_at = ? WHERE id = ?').run(now, template.id);
+    // v3.2.24：余额账单模板只能是渠道子模板，移出渠道即回落为明细账单。
+    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', updated_at = ? WHERE id = ?").run(now, template.id);
     return { changed: true, channelId: null, previousChannelId, createdChannel: null };
   }
 
@@ -660,7 +661,7 @@ function deleteChannel(db, channelId) {
       writeTemplateAccountMappingRows(db, template.id, channelMappings, now);
     }
     // 不单独依赖连接上的 foreign_keys 设置（§3.1）。
-    db.prepare('UPDATE templates SET channel_id = NULL, updated_at = ? WHERE channel_id = ?').run(now, channel.id);
+    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', updated_at = ? WHERE channel_id = ?").run(now, channel.id);
     db.prepare('DELETE FROM statement_channel_account_mapping_conflicts WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channel_account_mappings WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channels WHERE id = ?').run(channel.id);

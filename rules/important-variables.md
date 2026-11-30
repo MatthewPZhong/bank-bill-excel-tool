@@ -549,11 +549,23 @@
 - `calculateEndingBalanceFromAmounts` — `file-service/normalizers.js`
 - `verifyStatementEndingBalance` — `file-service/normalizers.js`（v3.2.16 起替代 `inferEndingBalance`：账单里的余额逐日校验）
 - `seenManualBalanceSeedsByFile` — `main-process/statement-generation.js` 闭包；`indexManualBalanceSeeds` — `main-process/statement-generation-business.js`（v3.2.16：本次运行里见过的人工补录，工具同值回写后仍按它做人工补录替换确认；按 `getBalanceSeedFileIdentity` 磁盘上的实际种子文件（dev + ino）分组，不能用原始银行名或字符串规整）
+- `BALANCE_SEED_GENERATION_METHODS` / `ORIGINAL_VALUE_SEED_GENERATION_METHODS` / `isOriginalValueSeedMethod` / `formatBalanceSeedGenerationMethod` — `backend/balance-seed-store.js`（v3.2.24）：种子文件「生成方式」的持久化值与口径分类。
+  - 持久化值：`账单里的余额`、`通过发生额计算`（生成结果，已含余额附加值，作上一日余额时先扣回）；`人工录入`、`余额账单`（银行原值，不扣回，可作断档锚点，同日生成结果与之不一致时须确认替换）。
+  - `账单里的余额` 只在界面、提示、活动日志里显示为「明细账单里的余额」，**持久化值不得改**：主进程按该字符串精确比较决定是否扣回附加值，改值会让旧种子（及降级后旧版本读到的新种子）按银行原值处理，附加值重复叠加。
+  - 新增生成方式时须同时决定它属于哪一类，并核对 `statementSeedOriginalBalance`、`indexManualBalanceSeeds`、断档锚点查找（`statement-generation-business.js`）与余额校验的 `comparableSeedBalance`（`main-process/balance-check/index.js`）四处。
+- `runBalanceCheck` — `main-process/balance-check/index.js`（v3.2.24「余额校验」）：余额账单与余额管理记录比对，缺失的记录以「余额账单」补入。读取一律无损（`readBalanceSeedRecordsStrict`、`readBalanceAdjustmentsStrict`：文件损坏或有读不出来的记录即报错），全部读完比对完才写；写入只走 `appendMissingBalanceSeedRecords`（每个余额文件读一次、写一次，只追加缺失记录，不覆盖），不调用 `upsertBalanceSeedRecord` / `writeBalanceSeedRecords`。余额按源值由 `parseStatementBalance` 解析（不用明细映射的清洗结果；数值存不下全部位数的不取）；币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，统一成大写），只由字母组成的写法在行映射里不查表；同批冲突按余额文件名（`balanceSeedFileKeyOf`）+ 账号 + 币种 + 日期判断，数值完全相同才合并，文件名只有大小写不同的两个渠道同批出现时都记为无法校验（不按同一个文件读写）。`appendMissingBalanceSeedRecords` 经 `commitBalanceSeedRecords` 落盘：先写 `<余额文件>.补入前备份` 再原地改写（不改名，保持 `getBalanceSeedFileIdentity` 不变），备份残留时 `readBalanceSeedRecordsStrict` 报错。`readBalanceAdjustmentsStrict` 的 `valueChecks: false` 供【余额附加值】页面的读取与保存使用（只查读不出来的记录）。
+- `carryForward`（余额种子记录的标记）/ `isCarryForwardSeedRecord` / `formatBalanceSeedRecordMethod` — `backend/balance-seed-store.js`；`planCarryForward` — `main-process/billflow-automation/balance-carry-forward.js`（v3.2.25 Billflow 自动化的无交易结转）：结转记录＝上一日银行原值＋截至该日的余额附加值，生成方式持久化为 `通过发生额计算` 并带 `carryForward: true`，界面显示「自动结转」。
+- `seedMarks` / `seedRestoreMarks` / `seedRestores` / `resultPending`（Billflow 自动化任务账本与 `automation/restore/`；`seedRestoreMarks` 是覆盖过原记录的那些记录的标记，撤回时据此确认备份齐全；`resultPending` 对成功、失败的条目都表示回执还没写进 outbox）— `main-process/billflow-automation/statement-pipeline.js`（`seedMarkOf`、`snapshotSeeds`、`revokePreviousSeeds`）、`job-runner.js`、`task-ledger.js`：任务写入的余额记录的哈希标记，与被它覆盖的原记录。⚠️ 标记含生成方式、修改时间、结转标记与所在文件，记录被改过即不再匹配（不撤回）；改 `seedMarkOf` 的取值会让已有账本里的标记全部失效。账本在余额提交之前写入（`deliver` 回调里），顺序不能调换：写不进账本时余额要能一并还原。结转在生成前、后各做一遍（`removeTaskCarryForwards` 删掉生成前补的、未被生成覆盖的结转记录），改生成流程对同日已有「通过发生额计算」记录的处理时要回归 `statement-pipeline-run.test.js`。
+- `pendingBalanceSeedImport` — `main.js`；`previewOwnerSeedImport` / `applyOwnerSeedImport` — `main-process/balance-seed-management.js`；`importBalanceSeedRecords` — `backend/balance-seed-store.js`（v3.2.25 余额管理【导入余额】）：预检得到的写入计划只留在主进程，一次性；界面确认时只带回 token 与行号，写入的值取自预检时读到的文件。⚠️ 重新预检、确认（无论成功或 conflict）、非“选择无效”的失败都会作废计划；写入前逐条核对要写的记录（新增的键不能已有记录、替换的记录须与预检时相同），任何一条不符整批不写。导入的余额按银行原值（「人工录入」）；「相同」按银行原值比较（生成的记录先扣回余额附加值），改这里的比较口径要同时核对余额校验的 `comparableSeedBalance` 与结转的 `originalBalanceOf`。
+  - **不得为结转新增持久化的生成方式取值**：旧版本读到未知取值会当成人工录入，附加值重复叠加。标记只在为 true 且生成方式为 `通过发生额计算` 时读出、写入；记录被生成或修改覆盖后不再带标记。
+  - 结转按生成的记录处理：作上一日余额时扣回附加值、不作断档锚点、余额校验比对前扣回附加值。上一日记录的银行原值由 `originalBalanceOf` 取（生成的扣回、人工录入 / 余额账单原样），须与 `statementSeedOriginalBalance`、`comparableSeedBalance` 同口径。
+  - 改动时回归 `tests/unit/main-process/billflow-automation/balance-carry-forward.test.js`、`balance-seed-store.test.js`「结转标记」与 `scripts/integration/billflow-automation.js`（余额管理逐条断言）。
 - 关联功能：由发生额倒推期末余额（CLAUDE.md Balance calculation）
 - 变更 review 要点：
   - 算法变化会让所有"通过发生额计算"模式的模板输出数值变化；校验口径变化会改变"账单里的余额"模式的补录 / 不一致确认提示
   - 改动种子读取、回写或“见过的人工补录”同步时，回归 `statement-balance-verify.test.js`「红线-回写10–14」：同批或分批、先导入后补录、改值后旧确认失效、删除与重启边界、银行名写法不同（探测文件系统后断言共享或隔离）、区分大小写的隔离（回写15）
   - 必跑：单币种 + 混币种余额表对比
+  - 改动生成方式口径或余额校验的比对、补入时，回归 `statement-balance-verify.test.js`「余额账单种子按银行原值」「红线-回写7b」、`statement-balance-gap.test.js`「断档内的余额账单种子」、`balance-check.test.js` 与 `scripts/integration/statement-balance-check.js`
   - **资金相关**，必须高亮
 
 ### 行过滤

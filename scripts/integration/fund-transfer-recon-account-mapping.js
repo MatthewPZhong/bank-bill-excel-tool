@@ -25,25 +25,29 @@
 //   Case J：在 Electron 自带运行时（node:sqlite 读 TEXT 遇 NUL 会截断）保存含 NUL 的映射目标账号，读回无损，网关对账ID
 //           只回填到完整账号的银行行，不串到截断前缀账号；经生产导出入口写出主文件后回读，含 NUL 的账号与 `AB` 仍可区分。
 //   release/v3.2.22 合入 fix/statement-xlsx-io-boundary（B113 D4b）后，单工作表流式导入按 SheetJS 同一口径还原 `_xHHHH_`，
-//   空字符与无法确认原值的转义整批拒绝；K–O 按这一口径验证，「旧记录」指 v3.2.22 之前按转义原文落库的数据（直接写库模拟）。
-//   Case K：含 NUL 的账号（Excel 写法 `A_x0000_B`）经生产流式导入入口整批拒绝、不落库；字面 `A_x0000_B`（Excel 写法
-//           `A_x005F_x0000_B`）按字面落库，映射非空时含 `_xHHHH_` 写法的账号无法确定真实账户号（可能是旧记录的转义原文），
+//   空字符与无法确认原值的转义整批拒绝；release/v3.2.24 合入该分支第十九轮起（2026-11-24 用户决定落库列一律拒绝转义），
+//   落库列含任何 Excel 文本转义（含 `_x005F_` 保护形式、写成 `_x000D_` 的回车）的文件同样整批拒绝。K–O 按这一口径验证：
+//   「已解码记录」指非流式读取（多工作表等，SheetJS）或 v3.2.22–v3.2.23 流式导入按已解码文本落库的数据，「旧记录」指
+//   v3.2.22 之前按转义原文落库的数据，两者都直接写库模拟。
+//   Case K：含 NUL 的账号（Excel 写法 `A_x0000_B`）与字面 `A_x0000_B`（Excel 写法 `A_x005F_x0000_B`）经生产流式导入入口
+//           整批拒绝、不落库；已解码记录的字面 `A_x0000_B` 在映射非空时无法确定真实账户号（可能是旧记录的转义原文），
 //           转义护栏不回填，逐条告警人工核对（告警里的转义片段按 ⟨U+HHHH⟩ 显示）。
 //   Case L：富文本账号的转义由相邻片段拼成（`MID_x00` + `41__x0042_`）→ 流式导入整批拒绝；旧记录的拼接串
 //           `MID_x0041__x0042_` 映射时原样映射与整串解码碰巧一致，也不回填，告警人工核对。
-//   Case M：源表字面对账ID `RID_x0041_` 经流式导入按字面落库，空映射下 R5s2 回填后经生产导出入口
+//   Case M：源表字面对账ID `RID_x0041_` 经流式导入整批拒绝；已解码记录的字面对账ID 在空映射下 R5s2 回填后经生产导出入口
 //           writeBankStatementMainOutput 写出，ExcelJS 与 SheetJS 读回源表字面值；旧记录的转义原文读回显示为转义写法。
-//   Case N：网关渠道 `BANK\rUS` 经流式导入还原为回车，映射命中的网关行只回填渠道相同的银行行（字面 `BANK_x000D_US` 是另一渠道）；
-//           旧记录渠道为 `BANK_x000D_US` 时无法确认真实渠道，回车版与字面版银行行都不回填，告警人工核对（不任选一行）。
+//   Case N：网关渠道 `BANK\rUS`（Excel 写成 `BANK_x000D_US`）经流式导入整批拒绝；已解码记录的回车渠道映射命中后只回填渠道
+//           相同的银行行（字面 `BANK_x000D_US` 是另一渠道）；旧记录渠道为 `BANK_x000D_US` 时无法确认真实渠道，回车版与字面版
+//           银行行都不回填，告警人工核对（不任选一行）。
 //   Case N2：银行批次只有 `CITI\rHK`，旧记录网关渠道为 `CITI_x000D_HK`、按渠道读池时在池外；账号、币种、金额相符时经真实
-//           读池暂存与按 id 回读的池外诊断告警渠道转义（不回填）。
-//   Case O：同一格既有 XML 字符引用（`&#13;`）又有 Excel 写法的字面 `_x0041_`（`_x005F_x0041_`）的网关对账ID，流式导入
-//           落库为 `RID\rX_x0041_`；回填后经生产导出入口写出，ExcelJS 与 SheetJS 读回源对账ID。
+//     读池暂存与按 id 回读的池外诊断告警渠道转义（不回填）。
+//   Case O：同一格既有 XML 字符引用（`&#13;`）又有 Excel 写法的字面 `_x0041_`（`_x005F_x0041_`）的网关对账ID 经流式导入
+//           整批拒绝；已解码记录 `RID\rX_x0041_` 回填后经生产导出入口写出，ExcelJS 与 SheetJS 读回源对账ID。
 //   Case P：网关账号按数值存放（`<v>9007199254740993</v>`）经流式导入落库为舍入值，按数值对得上映射键时不回填、告警。
 //   Case Q：银行对账单 MerchantId 按数值存放（`<v>9007199254740993</v>`）经生产读取入口读成舍入后的数值，按数值与映射
 //     目标账号相同时该银行行不参与网关调拨回填、告警；同批文本单元格的同形账号照常回填。
 //   Case R：银行对账单里的字面 `ID_x0041_`（Excel 存为 `ID_x005F_x0041_`）经生产读取入口读成字面值，C1 复制进对账ID、
-//     C3 自定义值写入字面 `NOTE_x0041_`、C3 按网关字段写入链接表落库值 `RAW_x0041_`（v3.2.22 起各导入路径落库已解码文本）；
+//     C3 自定义值写入字面 `NOTE_x0041_`、C3 按网关字段写入链接表落库值 `RAW_x0041_`（v3.2.22 起落库的都是已解码文本）；
 //     经生产导出后三者都读回字面值（一律按已解码文本编码）。
 //
 // 用法：node scripts/integration/fund-transfer-recon-account-mapping.js
@@ -476,7 +480,7 @@ async function run() {
       assertEq(electronResult.exportedUnmatched.slice().sort(), ['A', 'AB'], '🔴 J: 导出文件回读，未命中账号 A、AB 不被混同');
     }
 
-    // ===== Case K：含 NUL 的账号经流式导入整批拒绝；字面 `A_x0000_B` 按字面落库，映射非空时转义护栏不回填、告警 =====
+    // ===== Case K：含 NUL 的账号与字面 `A_x0000_B` 经流式导入整批拒绝；已解码记录映射非空时转义护栏不回填、告警 =====
     {
       const signature = LINKED_IMPORT_SIGNATURES.find((sig) => sig.tableKey === 'gateway-recon');
       const headers = signature.expectedHeaders;
@@ -495,7 +499,7 @@ async function run() {
         return file;
       };
       const importFile = (file) => appDb.upsertLinkedGatewayBillStreaming(async (writeOne) => {
-        const { matched } = await streamLinkedRowsToInsert(file, signature, writeOne, (row) => row, { keyField: 'ReconBillBizId' });
+        const { matched } = await streamLinkedRowsToInsert(file, signature, writeOne, (row) => row);
         assertTrue(matched, `K: ${path.basename(file)} 流内定位到网关表头`);
       }, { sourceFileName: path.basename(file), legacySource: true });
       const kRows = () => appDb.readGatewayBillRowPoolsByChannels(['JPM']).exactRows.filter((g) => /^GW-K-/.test(g.reconciliationid));
@@ -510,7 +514,20 @@ async function run() {
         '🔴 K: 含 NUL 的账号整批拒绝，报行号与列名');
       assertEq(kRows().length, 0, '🔴 K: 拒绝后同批已写入的有效行也回滚、不落库');
 
-      await importFile(await writeGatewayWorkbook('gateway-ooxml-literal.xlsx', [['A_x0000_B', 'GW-K-LIT', 'GB-K-LIT']]));
+      let literalError = null;
+      try {
+        await importFile(await writeGatewayWorkbook('gateway-ooxml-literal.xlsx', [['A_x0000_B', 'GW-K-LIT', 'GB-K-LIT']]));
+      } catch (error) {
+        literalError = error;
+      }
+      assertTrue(!!literalError && /第 2 行「merchantid」列含 Excel 文本转义（_xHHHH_）/.test(literalError.message),
+        '🔴 K: 字面 `A_x0000_B`（Excel 写法 `A_x005F_x0000_B`）落库列含转义，整批拒绝（B113 D4b 第十九轮）');
+      assertEq(kRows().length, 0, '🔴 K: 字面写法被拒后不落库');
+      // 已解码记录：非流式读取或 v3.2.22–v3.2.23 流式导入把字面 `A_x0000_B` 按已解码文本落库
+      appDb.upsertLinkedGatewayBill([{
+        Channel: 'JPM', TradeType: 'FundTransfer-out', merchantid: 'A_x0000_B', currency: 'USD', amount: '-777',
+        Billdate: '2026-05-04', reconciliationid: 'GW-K-LIT', ReconBillBizId: 'GB-K-LIT', orderid: 'O-GB-K-LIT'
+      }], { sourceFileName: 'gateway-ooxml-literal-decoded.xlsx', legacySource: true });
       appDb.saveFundTransferAccountMappings([{ midAccountId: 'A_x0000_B', clearingAccountId: 'CLR-K-LIT' }]);
       const bankRows = [
         { _rowId: 'BK-LIT', Channel: 'JPM', FundType: 'FundTransfer-out', MerchantId: 'CLR-K-LIT', Currency: 'USD',
@@ -518,7 +535,7 @@ async function run() {
       ];
       const gwRows = kRows();
       assertEq(gwRows.map((g) => [g.reconciliationid, g.merchantid]), [['GW-K-LIT', 'A_x0000_B']],
-        'K: 字面 `A_x0000_B` 经流式导入按字面落库（B113 D4b）');
+        'K: 已解码记录读回字面 `A_x0000_B`');
       const result = await runReconciliation({
         bankRows,
         gwRows,
@@ -545,7 +562,7 @@ async function run() {
       const sheet = workbook.addWorksheet('Sheet1');
       sheet.addRow(headers);
       for (const [index, spec] of rowsSpec.entries()) {
-        // 业务键（幂等键）与订单号按文件名与行序生成，不含转义写法：与生产入口一样按 ReconBillBizId 校验（见下）。
+        // 业务键（幂等键）与订单号按文件名与行序生成，不含转义写法：被拒时报出的是 spec 里给定的列。
         const businessKey = `${path.basename(fileName, '.xlsx')}-${index + 1}`;
         sheet.addRow(headers.map((header) => {
           const value = ({
@@ -569,10 +586,29 @@ async function run() {
         fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
       }
       await appDb.upsertLinkedGatewayBillStreaming(async (writeOne) => {
-        const { matched } = await streamLinkedRowsToInsert(file, signature, writeOne, (row) => row, { keyField: 'ReconBillBizId' });
+        const { matched } = await streamLinkedRowsToInsert(file, signature, writeOne, (row) => row);
         assertTrue(matched, `${fileName}: 流内定位到网关表头`);
       }, { sourceFileName: path.basename(file), legacySource: true });
     };
+    // 第十九轮起落库列含 Excel 文本转义的文件整批拒绝：断言报出行号与列名、不落库
+    const expectEscapeRejected = async (label, fileName, rowsSpec, column, options) => {
+      let error = null;
+      try {
+        await importGatewayWorkbook(fileName, rowsSpec, options);
+      } catch (caught) {
+        error = caught;
+      }
+      assertTrue(!!error && error.message.includes(`第 2 行「${column}」列含 Excel 文本转义（_xHHHH_）`),
+        `🔴 ${label}: 落库列「${column}」含转义，流式导入整批拒绝（B113 D4b 第十九轮）`);
+      const stored = appDb.readGatewayBillRowPoolsByChannels(rowsSpec.map((spec) => spec.Channel))
+        .exactRows.filter((g) => String(g.ReconBillBizId).startsWith(`GB-${path.basename(fileName, '.xlsx')}-`));
+      assertEq(stored.length, 0, `🔴 ${label}: 拒绝后不落库`);
+    };
+    // 已解码记录（非流式读取或 v3.2.22–v3.2.23 流式导入按已解码文本落库）直接写库模拟
+    const upsertDecodedGateway = (sourceFileName, row) => appDb.upsertLinkedGatewayBill([{
+      TradeType: 'FundTransfer-out', currency: 'USD', Billdate: '2026-05-04',
+      ReconBillBizId: `GB-${row.reconciliationid}`, orderid: `O-${row.reconciliationid}`, ...row
+    }], { sourceFileName, legacySource: true });
     const transferBank = (rowId, merchantId, channel, debit) => ({
       _rowId: rowId, Channel: channel, FundType: 'FundTransfer-out', MerchantId: merchantId, Currency: 'USD',
       'Credit Amount': 0, 'Debit Amount': debit, BillDate: '2026-05-04', ReconciliationId: ''
@@ -613,11 +649,13 @@ async function run() {
       appDb.saveFundTransferAccountMappings([]);
     }
 
-    // ===== Case M：源表字面对账ID 经流式导入按字面落库，回填与生产导出后读回源表字面值；旧记录读回转义写法 =====
+    // ===== Case M：源表字面对账ID 经流式导入整批拒绝；已解码记录回填与生产导出后读回源表字面值；旧记录读回转义写法 =====
     {
-      await importGatewayWorkbook('gateway-literal-recon-id.xlsx', [
+      await expectEscapeRejected('M', 'gateway-literal-recon-id.xlsx', [
         { reconciliationid: 'RID_x0041_', merchantid: 'GW-M', amount: '-999', Channel: 'JPM' }
-      ]);
+      ], 'reconciliationid');
+      upsertDecodedGateway('gateway-literal-recon-id-decoded.xlsx',
+        { reconciliationid: 'RID_x0041_', merchantid: 'GW-M', amount: '-999', Channel: 'JPM' });
       // v3.2.22 之前流式导入按转义原文落库的旧记录（源表字面 `RID_x0041_` 存为 `RID_x005F_x0041_`）
       appDb.upsertLinkedGatewayBill([{
         Channel: 'JPM', TradeType: 'FundTransfer-out', merchantid: 'GW-M2', currency: 'USD', amount: '-998',
@@ -626,7 +664,7 @@ async function run() {
       assertEq(appDb.getFundTransferAccountMappingMap().size, 0, 'M: 空映射');
       const gwRows = appDb.readGatewayBillRowPoolsByChannels(['JPM']).exactRows.filter((g) => /^GW-M2?$/.test(g.merchantid));
       assertEq(gwRows.filter((g) => g.merchantid === 'GW-M').map((g) => g.reconciliationid), ['RID_x0041_'],
-        'M: 流式导入按 SheetJS 同一口径还原，落库为源表字面值（B113 D4b）');
+        'M: 已解码记录读回源表字面对账ID');
       const bankRows = [transferBank('BM', 'GW-M', 'JPM', 999), transferBank('BM2', 'GW-M2', 'JPM', 998)];
       const result = await runReconciliation({
         bankRows,
@@ -650,16 +688,18 @@ async function run() {
       assertEq(sheetRows.slice(1).map((row) => [row[2], row[3]]).sort(), expected, '🔴 M: SheetJS 读回与 ExcelJS 一致');
     }
 
-    // ===== Case N：网关渠道含回车 → 流式导入还原，只回填渠道相同的银行行；旧记录渠道为转义写法时不回填、告警 =====
+    // ===== Case N：网关渠道含回车 → 流式导入整批拒绝；已解码记录只回填渠道相同的银行行；旧记录渠道为转义写法时不回填、告警 =====
     {
-      await importGatewayWorkbook('gateway-escaped-channel.xlsx', [
+      await expectEscapeRejected('N', 'gateway-escaped-channel.xlsx', [
         { reconciliationid: 'GW-N', merchantid: 'ALIAS-N', amount: '-777', Channel: 'BANK\rUS' }
-      ]);
+      ], 'Channel');
+      upsertDecodedGateway('gateway-escaped-channel-decoded.xlsx',
+        { reconciliationid: 'GW-N', merchantid: 'ALIAS-N', amount: '-777', Channel: 'BANK\rUS' });
       appDb.saveFundTransferAccountMappings([{ midAccountId: 'ALIAS-N', clearingAccountId: 'CLR-N' }]);
       const readN = (reconId) => appDb.readGatewayBillRowPoolsByChannels(['BANK\rUS', 'BANK_x000D_US']).exactRows
         .filter((g) => g.reconciliationid === reconId);
       const gwRows = readN('GW-N');
-      assertEq(gwRows.map((g) => g.Channel), ['BANK\rUS'], 'N: 流式导入还原渠道里的回车（B113 D4b）');
+      assertEq(gwRows.map((g) => g.Channel), ['BANK\rUS'], 'N: 已解码记录读回渠道里的回车');
       const bankRows = [transferBank('BN-CR', 'CLR-N', 'BANK\rUS', 777), transferBank('BN-LIT', 'CLR-N', 'BANK_x000D_US', 777)];
       const result = await runReconciliation({
         bankRows,
@@ -711,14 +751,16 @@ async function run() {
       appDb.saveFundTransferAccountMappings([]);
     }
 
-    // ===== Case O：同一格既有 XML 字符引用又有 Excel 写法的字面 `_x0041_` 的对账ID → 回填并导出后读回源对账ID =====
+    // ===== Case O：同一格既有 XML 字符引用又有 Excel 写法的字面 `_x0041_` 的对账ID → 流式导入整批拒绝；已解码记录回填并导出后读回源对账ID =====
     {
-      await importGatewayWorkbook('gateway-mixed-recon-id.xlsx', [
+      await expectEscapeRejected('O', 'gateway-mixed-recon-id.xlsx', [
         { reconciliationid: 'RIDCRMARKX_x0041_', merchantid: 'GW-O', amount: '-444', Channel: 'JPM' }
-      ], { patchSharedStrings: (xml) => xml.split('CRMARK').join('&#13;') });
+      ], 'reconciliationid', { patchSharedStrings: (xml) => xml.split('CRMARK').join('&#13;') });
+      upsertDecodedGateway('gateway-mixed-recon-id-decoded.xlsx',
+        { reconciliationid: 'RID\rX_x0041_', merchantid: 'GW-O', amount: '-444', Channel: 'JPM' });
       const gwRows = appDb.readGatewayBillRowPoolsByChannels(['JPM']).exactRows.filter((g) => g.merchantid === 'GW-O');
       assertEq(gwRows.map((g) => g.reconciliationid), ['RID\rX_x0041_'],
-        'O: 流式导入还原 XML 字符引用与 `_x005F_` 保护的字面 `_x0041_`，落库为源对账ID');
+        'O: 已解码记录读回源对账ID（XML 字符引用还原的回车与字面 `_x0041_`）');
       const bankRows = [transferBank('BO', 'GW-O', 'JPM', 444)];
       const result = await runReconciliation({
         bankRows,

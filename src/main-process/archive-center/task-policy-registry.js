@@ -76,7 +76,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     kind: 'support-action',
     reason: 'bank-account-snapshot'
   }),
-  // v3.2.16 模板管理【余额管理】：修改、删除单条余额种子（只写 balance-seeds 文件，不产生导出文件）。
+  // v3.2.16【余额管理】（v3.2.24 起在「设置 → 余额管理」）：修改、删除单条余额种子（只写 balance-seeds 文件，不产生导出文件）。
   Object.freeze({
     channel: 'balance-seed:update',
     kind: 'support-action',
@@ -86,6 +86,29 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'balance-seed:delete',
     kind: 'support-action',
     reason: 'balance-seed'
+  }),
+  // v3.2.25【导入余额】：确认后整批写入余额种子（只写 balance-seeds 文件）；选文件与预检见 staging-preflight-only。
+  Object.freeze({
+    channel: 'balance-seed:import-apply',
+    kind: 'support-action',
+    reason: 'balance-seed'
+  }),
+  // v3.2.24「余额校验」模式：【开始运行】比对并补入缺失的余额种子（只写 balance-seeds 文件）；【导出结果】另存结果 Excel。
+  Object.freeze({
+    channel: 'balance-check:run',
+    kind: 'support-action',
+    reason: 'balance-seed'
+  }),
+  Object.freeze({
+    channel: 'balance-check:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  // v3.2.25「设置 → AI设置 → 自动化」：保存银行对照表（仅主库写入，不产生文件）。
+  Object.freeze({
+    channel: 'automation:save-bindings',
+    kind: 'support-action',
+    reason: 'automation-settings'
   }),
   // v3.2.18 模板管理【更新】：只替换模板表头（仅主库写入，不产生文件）。
   Object.freeze({
@@ -299,6 +322,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'archive-center:list-batches',
     'archive-center:list-delete-cleanup-jobs',
     'archive-center:prepare-delete-batch',
+    'automation:get-settings',
+    'automation:list-bindings',
     'balance-adjustment:list',
     'balance-seed:list',
     'bank-accounts:get-overview',
@@ -358,6 +383,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:import:pick-files'
   ]),
   'staging-preflight-only': Object.freeze([
+    'balance-check:import',
+    'balance-seed:import-preview',
     'bank-accounts:discard-import',
     'bank-accounts:prepare-import',
     'file:import-balance-seed-file',
@@ -403,6 +430,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'app-update:check-now',
     'app-update:restart-and-install',
     'app-update:set-enabled',
+    'automation:open-log',
+    'automation:set-enabled',
     'background:reset',
     'background:save',
     'linked-table:set-retention-days',

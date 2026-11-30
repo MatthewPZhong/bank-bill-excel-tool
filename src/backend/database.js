@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
+  ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
   ensureAccountMappingTemplateSupport,
@@ -76,6 +77,7 @@ const {
   ensureTemplateFeatureFilterSupport,
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
+  ensureTemplateTypeSupport,
   ensureTemplateKeySupport,
   ensureTemplateMappingEnhancements,
   hasColumn
@@ -99,6 +101,7 @@ const preFundReconciliationRunRepository = require('./database/pre-fund-reconcil
 const duplicateInboundMatchRunRepository = require('./database/duplicate-inbound-match-run-repository');
 const templateResourceRepository = require('./database/template-resource-repository');
 const bankAccountRepository = require('./database/bank-account-repository');
+const automationBindingRepository = require('./database/automation-binding-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
@@ -248,6 +251,7 @@ class AppDatabase {
     this.ensureTemplateFeatureFilterSupport();
     this.ensureTemplatePreprocessRowFilterSupport();
     this.ensureTemplateCrossSheetBackfillSupport();
+    this.ensureTemplateTypeSupport();
     this.ensureAccountMappingTemplateSupport();
     this.ensureTemplateBigAccountNatureSupport();
     this.ensureTemplateCurrencyBigAccountSupport();
@@ -476,6 +480,8 @@ class AppDatabase {
       this.ensureTemplateResourceVersionSupport();
       // v3.2.15：设置 → 账户管理的清结算系统银行账户表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureBankAccountSnapshotSupport();
+      // v3.2.25：Billflow 自动化的银行对照表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureAutomationInstitutionBindingSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -631,6 +637,10 @@ class AppDatabase {
 
   ensureTemplateCrossSheetBackfillSupport() {
     return ensureTemplateCrossSheetBackfillSupport(this.db);
+  }
+
+  ensureTemplateTypeSupport() {
+    return ensureTemplateTypeSupport(this.db);
   }
 
   ensureAccountMappingTemplateSupport() {
@@ -820,7 +830,9 @@ class AppDatabase {
   // 模板包导入：按包内容恢复渠道、归属与渠道账户映射（§5.3）。
   //   channels：[{ name, accountMappings, accountMappingConflicts }]；legacyChannelSources：[{ name, sources }]（v≤4 主/子转为渠道，合并并登记冲突）。
   //   assignments：[{ templateId, channelName | null }]。单个事务内完成。
-  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [] }) {
+  //   templateTypes（v3.2.24）：[{ templateId, templateType }]，归属还原后在同一事务内写入（最终不属于渠道的按明细账单），
+  //   中途失败时归属与类型一起回滚，不会出现已归入渠道、却仍是明细账单的余额账单模板。
+  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [], templateTypes = [] }) {
     const db = this.db;
     const now = new Date().toISOString();
     db.exec('BEGIN');
@@ -854,6 +866,9 @@ class AppDatabase {
         statementChannelRepository.setTemplateChannel(db, assignment.templateId, channelId);
         if (channelId) db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
       }
+      for (const { templateId, templateType } of templateTypes) {
+        templateRepository.setTemplateType(db, templateId, templateType);
+      }
       db.exec('COMMIT');
       return { channelCount: channelIdByName.size, conflictCount };
     } catch (error) {
@@ -870,8 +885,8 @@ class AppDatabase {
     return templateRepository.getTemplateByName(this.db, name);
   }
 
-  upsertTemplate({ templateKey = '', name, sourceFileName, headers }) {
-    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers });
+  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType }) {
+    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType });
   }
 
   renameTemplate(templateId, nextName) {
@@ -928,6 +943,11 @@ class AppDatabase {
 
   listTemplateBundleEntries() {
     return templateRepository.listTemplateBundleEntries(this.db);
+  }
+
+  // v3.2.24：模板包导入在渠道归属还原后写入模板类型；不属于渠道的模板按明细账单写入。
+  setTemplateType(templateId, templateType) {
+    return templateRepository.setTemplateType(this.db, templateId, templateType);
   }
 
   getBillSplitMappings(templateId) {
@@ -1604,6 +1624,19 @@ class AppDatabase {
 
   ensureBankAccountSnapshotSupport() {
     return ensureBankAccountSnapshotSupport(this.db);
+  }
+
+  ensureAutomationInstitutionBindingSupport() {
+    return ensureAutomationInstitutionBindingSupport(this.db);
+  }
+
+  // v3.2.25：Billflow 自动化的银行对照表 facade（银行代码 → 网银账单渠道 / 普通模板）
+  listAutomationInstitutionBindings() {
+    return automationBindingRepository.listBindings(this.db);
+  }
+
+  replaceAutomationInstitutionBindings(rows) {
+    return automationBindingRepository.replaceBindings(this.db, rows);
   }
 
   // v3.2.15：设置 → 账户管理的清结算系统银行账户表 facade（原文件由账户管理服务管理）

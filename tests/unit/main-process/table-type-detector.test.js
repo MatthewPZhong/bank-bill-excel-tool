@@ -480,3 +480,63 @@ test.describe('detectTableType — 模板文件当前版本（structureExact）'
     assert.deepEqual([transfer.status, transfer.tableKey], ['matched', 'zhongtai-dispatch-order']);
   });
 });
+
+// release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：流式读取失败、回退 SheetJS 全量读时，读出的表头已还原 Excel 文本转义，
+//   原文含 _xHHHH_ 时按流式导入口径的命中都视为无法确认；原文没有转义的照常识别
+test.describe('detectTableType — 流式读取失败回退时的转义核对', () => {
+  const readers = require('../../../src/backend/file-service/readers');
+  const ExcelJS = require('exceljs');
+
+  async function writeExcelJs(name, rows) {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('渠道对账单');
+    rows.forEach((row) => sheet.addRow(row));
+    const filePath = path.join(tmpDir, name);
+    await book.xlsx.writeFile(filePath);
+    return filePath;
+  }
+
+  test('回退读取：表头原文含转义 → 无法确认；没有转义 → matched', async (t) => {
+    const original = readers.readMeaningfulRowsHead;
+    readers.readMeaningfulRowsHead = async () => { throw new Error('模拟流式读取失败'); };
+    t.after(() => { readers.readMeaningfulRowsHead = original; });
+    const headers = BANK_STATEMENT_SIGNATURE.expectedHeaders;
+    const values = headers.map((_header, index) => `S${index}`);
+    const escaped = await writeExcelJs('escaped.xlsx', [headers.map((h) => (h === 'CustomerRef' ? 'CustomerR_x0065_f' : h)), values]);
+    const escapedResult = await detectTableType(escaped, ALL_TABLE_SIGNATURES);
+    assert.deepEqual([escapedResult.status, escapedResult.tableKey, escapedResult.reason],
+      ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+    const plain = await writeExcelJs('plain.xlsx', [headers, values]);
+    const plainResult = await detectTableType(plain, ALL_TABLE_SIGNATURES);
+    assert.deepEqual([plainResult.status, plainResult.tableKey], ['matched', 'bank-statement']);
+  });
+});
+
+// release/v3.2.24（Codex 审查第 2 轮 P1 ⚠️ 资金口径）：表头不精确命中（如某列写成布尔值）、靠指纹识别为按流式口径读取的表时，
+//   扫描范围内有字面转义（读取时还原成列名）的格：实际读取可能把它当作 CustomerRef，按无法确认表头返回；没有这类格照常识别
+test.describe('detectTableType — 指纹识别时核对无法确认原值的格', () => {
+  const ExcelJS = require('exceljs');
+
+  async function writeExcelJs(name, rows) {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('渠道对账单');
+    rows.forEach((row) => sheet.addRow(row));
+    const filePath = path.join(tmpDir, name);
+    await book.xlsx.writeFile(filePath);
+    return filePath;
+  }
+
+  test('布尔列名 + 字面 CustomerR_x0065_f → 无法确认；只有布尔列名 → matched', async () => {
+    const headers = BANK_STATEMENT_SIGNATURE.expectedHeaders;
+    const values = headers.map((_header, index) => `S${index}`);
+    const lastIndex = headers.length - 1;
+    const withBoolean = (rename) => headers.map((header, index) => {
+      if (index === lastIndex) return true;
+      return rename && header === 'CustomerRef' ? 'CustomerR_x0065_f' : header;
+    });
+    const escaped = await detectTableType(await writeExcelJs('bool-escaped.xlsx', [withBoolean(true), values]), ALL_TABLE_SIGNATURES);
+    assert.deepEqual([escaped.status, escaped.tableKey, escaped.reason], ['structure-mismatch', 'bank-statement', 'unverifiable-header']);
+    const plain = await detectTableType(await writeExcelJs('bool-plain.xlsx', [withBoolean(false), values]), ALL_TABLE_SIGNATURES);
+    assert.deepEqual([plain.status, plain.tableKey], ['matched', 'bank-statement']);
+  });
+});

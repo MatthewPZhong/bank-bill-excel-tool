@@ -103,7 +103,8 @@ async function isStreamingImportXlsx(filePath) {
   }
 }
 
-function linkedRuntimeHeaders(headerRow) {
+// streaming：该表导入时是否经流式入库（退款订单按 SheetJS 读取、外汇交割表强制走数组路径，均为 false）
+function linkedRuntimeHeaders(headerRow, streaming) {
   return async (filePath) => {
     const { readRowsWithMetadata, readMeaningfulRowsHead, UNVERIFIABLE_CELL_TEXT } = require('../../backend/file-service/readers');
     const { normalizeCell } = require('../../backend/file-service/common');
@@ -113,14 +114,11 @@ function linkedRuntimeHeaders(headerRow) {
       return row;
     };
     const sheetJs = pick(readRowsWithMetadata(filePath, []).rows);
-    let streamed = sheetJs;
-    try {
-      streamed = pick((await readMeaningfulRowsHead(filePath, headerRow + 20, { decodeTextEscapes: true })).rows);
-    } catch (error) {
-      // 非单表 xlsx：导入时不走流式读取。单表 .xlsx 导入时走流式读取，读取失败（如唯一的工作表不在 sheet1.xml）时导入同样
-      //   失败，预检不通过（Codex 第十八轮 P2）
-      if (await isStreamingImportXlsx(filePath)) throw error;
-    }
+    // 只在导入实际走流式读取时核对流式读法：该表经流式入库，且文件是物理单表的 .xlsx（多工作表文件导入时不走流式）。
+    //   走流式时读取失败导入同样失败，原样报错、预检不通过（Codex 第十八、十九轮 P2）；唯一的工作表不在 sheet1.xml 时导入与
+    //   预检都改读它（release/v3.2.24）
+    if (!streaming || !(await isStreamingImportXlsx(filePath))) return [sheetJs];
+    const streamed = pick((await readMeaningfulRowsHead(filePath, headerRow + 20, { decodeTextEscapes: true, singleSheetFallback: true })).rows);
     if (JSON.stringify(streamed) === JSON.stringify(sheetJs)) return [sheetJs];
     // 两种读法结果不同：导入文件格式不同时读出的列名不同，不一致的列标出两种结果（必与快照不同，预检不通过）。
     const width = Math.max(sheetJs.length, streamed.length);
@@ -144,7 +142,9 @@ function linkedTable(signature, required, extra = {}) {
       referenceKey: extra.referenceKey || null
     })]),
     fixedPeers: () => LINKED_FIXED_PEERS.map((peer) => ({ name: peer.label, headers: [...peer.expectedHeaders] })),
-    runtimeHeaders: linkedRuntimeHeaders(extra.headerRow || 1),
+    runtimeHeaders: linkedRuntimeHeaders(extra.headerRow || 1, extra.streaming !== false),
+    // 与 linked-structure-signatures 的 streaming 一致（表类型识别据此选择读法，单测守卫）
+    streamingImport: extra.streaming !== false,
     ...(extra.keepExtra ? { keepExtra: true, values: 'stored' } : {}),
     ...(extra.allowBlank ? { allowBlank: true } : {})
   });
@@ -195,8 +195,9 @@ async function bankDepositStreamHeaderRow(filePath) {
   const { readMeaningfulRowsHead } = require('../../backend/file-service/readers');
   const { normalizeCell } = require('../../backend/file-service/common');
   if (!(await isStreamingImportXlsx(filePath))) return null;
-  // 导入时按单表走流式读取：读取失败（如唯一的工作表不在 sheet1.xml）时导入同样失败，原样抛出、预检不通过（Codex 第十八轮 P2）
-  const { rows } = await readMeaningfulRowsHead(filePath, 21, { decodeTextEscapes: true });
+  // 导入时按单表走流式读取：读取失败时导入同样失败，原样抛出、预检不通过（Codex 第十八轮 P2）；唯一的工作表不在 sheet1.xml 时
+  //   导入与预检都改读它（release/v3.2.24）
+  const { rows } = await readMeaningfulRowsHead(filePath, 21, { decodeTextEscapes: true, singleSheetFallback: true });
   const row = (rows[0] || []).map((cell) => normalizeCell(cell));
   while (row.length && row[row.length - 1] === '') row.pop();
   return row;
@@ -286,8 +287,9 @@ const FX_DELIVERY_REQUIRED = Object.freeze(['交易编号', '交易日期', '到
 const INPUT_STRUCTURES = Object.freeze({
   'gateway-recon': linkedTable(GATEWAY_RECON_SIGNATURE, GATEWAY_RECON_REQUIRED, { keepExtra: true, referenceKey: 'gatewayFields' }),
   'transfer-order': linkedTable(ZHONGTAI_DISPATCH_ORDER_SIGNATURE, Object.values(FT_RECON_FIELD_MAP.mid)),
-  'refund-order': linkedTable(ZHONGTAI_REFUND_ORDER_SIGNATURE, REFUND_ORDER_REQUIRED_COLUMNS),
-  'fx-delivery': linkedTable(FX_DELIVERY_SIGNATURE, FX_DELIVERY_REQUIRED, { headerRow: 2, allowBlank: true }),
+  // 退款订单导入按 SheetJS 读取（main.js readLinkedRowsAsObjects），外汇交割表强制走数组路径：都不经流式入库
+  'refund-order': linkedTable(ZHONGTAI_REFUND_ORDER_SIGNATURE, REFUND_ORDER_REQUIRED_COLUMNS, { streaming: false }),
+  'fx-delivery': linkedTable(FX_DELIVERY_SIGNATURE, FX_DELIVERY_REQUIRED, { headerRow: 2, allowBlank: true, streaming: false }),
   'position-payment-full': positionSource(SOURCE_TYPES.TEST_PAYMENT),
   'position-gateway-raw-in': positionSource(SOURCE_TYPES.GATEWAY_INBOUND),
   'position-gateway-raw-out': positionSource(SOURCE_TYPES.GATEWAY_OUTBOUND),
