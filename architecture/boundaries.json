@@ -4017,6 +4017,7 @@
           "escapeHtml",
           "getAppUpdateStatus",
           "getDarkModeController",
+          "mountAiSettings",
           "mountAppearanceSettings",
           "mountBalanceManagement",
           "mountBankAccounts",
@@ -4259,6 +4260,8 @@
           "balanceAdjustment.list",
           "balanceAdjustment.save",
           "balanceSeeds.delete",
+          "balanceSeeds.importApply",
+          "balanceSeeds.importPreview",
           "balanceSeeds.list",
           "balanceSeeds.update",
           "statementChannels.list",
@@ -4284,6 +4287,89 @@
         "ui": [
           "createAlertDialog",
           "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
+    },
+    {
+      "id": "renderer-dialog-ai-settings",
+      "governance": "G3",
+      "owner": "feat/billflow-automation",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer/dialogs/ai-settings.js"
+      ],
+      "allowedLocal": [
+        "src/renderer/dialogs/ai-settings.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer/dialogs/ai-settings.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__aiSettingsDialogs"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer/dialogs/ai-settings.js",
+          "exportsGlobal": [
+            "__aiSettingsDialogs"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer/dialogs/ai-settings.js",
+        "name": "createAiSettingsDialogs",
+        "parameters": [
+          "api",
+          "modalBridge",
+          "ui"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "automation.getSettings",
+          "automation.listBindings",
+          "automation.openLog",
+          "automation.saveBindings",
+          "automation.setEnabled",
+          "statementChannels.list",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
           "escapeHtml"
         ]
       },
@@ -27157,6 +27243,215 @@
       },
       "reason": "fix/statement-xlsx-io-boundary 的第十九至二十一轮审查提交（d8e90de7、05a555c5、51169562，2026-11-29 合入 release/v3.2.24）基于 v3.2.22 之前的提交，仍持有去掉「账号顺序固定」之前的 allowedApiFields 集合，且不是此前补登所用提交（7f45481e、4fb4c0d2）的祖先；按其头提交补登 v3.2.24 的同一变更：主面板控制器新增「余额校验」模式所用的 balanceCheck.importFile / run / exportResult（放宽三个 api 字段），连同已在 v3.2.22 移除的 ui.createRememberOrderMismatchDialog（收紧）。",
       "designDoc": "changes/v3.2.24/feat/balance-check/spec.md"
+    },
+    {
+      "sourceCommit": "f1b9d0000430e583d3a1e00bf6188bede41627f0",
+      "sourcePolicyBlob": "667a1a6808bd799b625a2c87c59d0b24494d1519",
+      "boundaryId": "renderer-dialog-app-settings",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "appUpdate.checkNow",
+          "appUpdate.getStatus",
+          "appUpdate.onStatusChanged",
+          "appUpdate.restartAndInstall",
+          "appUpdate.setEnabled",
+          "archiveCenter.changeStorageLocation",
+          "archiveCenter.deleteBatch",
+          "archiveCenter.getBatch",
+          "archiveCenter.getSettings",
+          "archiveCenter.getStats",
+          "archiveCenter.listBatches",
+          "archiveCenter.listDeleteCleanupJobs",
+          "archiveCenter.onEntryMaintenanceCompleted",
+          "archiveCenter.onEntryMaintenanceFailed",
+          "archiveCenter.onEntryMaintenanceProgress",
+          "archiveCenter.onStorageMigrationProgress",
+          "archiveCenter.openFile",
+          "archiveCenter.prepareDeleteBatch",
+          "archiveCenter.retryBatch",
+          "archiveCenter.retryDeleteCleanupJob",
+          "archiveCenter.saveAs",
+          "archiveCenter.selectRetrySources",
+          "archiveCenter.setLocked",
+          "archiveCenter.setModuleRetentionDays",
+          "archiveCenter.setRetentionDays",
+          "archiveCenter.startEntryMaintenance"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "applyAppUpdateActionResult",
+          "applyAppUpdateStatus",
+          "createConfirmDialog",
+          "escapeHtml",
+          "getAppUpdateStatus",
+          "getDarkModeController",
+          "mountAppearanceSettings",
+          "mountBalanceManagement",
+          "mountBankAccounts",
+          "mountLinkedTableRetention",
+          "mountTemplateFiles",
+          "openReleaseNotes",
+          "refreshOpenAppUpdateDialog",
+          "restartAndInstallAppUpdate"
+        ]
+      },
+      "to": {
+        "api": [
+          "appUpdate.checkNow",
+          "appUpdate.getStatus",
+          "appUpdate.onStatusChanged",
+          "appUpdate.restartAndInstall",
+          "appUpdate.setEnabled",
+          "archiveCenter.changeStorageLocation",
+          "archiveCenter.deleteBatch",
+          "archiveCenter.getBatch",
+          "archiveCenter.getSettings",
+          "archiveCenter.getStats",
+          "archiveCenter.listBatches",
+          "archiveCenter.listDeleteCleanupJobs",
+          "archiveCenter.onEntryMaintenanceCompleted",
+          "archiveCenter.onEntryMaintenanceFailed",
+          "archiveCenter.onEntryMaintenanceProgress",
+          "archiveCenter.onStorageMigrationProgress",
+          "archiveCenter.openFile",
+          "archiveCenter.prepareDeleteBatch",
+          "archiveCenter.retryBatch",
+          "archiveCenter.retryDeleteCleanupJob",
+          "archiveCenter.saveAs",
+          "archiveCenter.selectRetrySources",
+          "archiveCenter.setLocked",
+          "archiveCenter.setModuleRetentionDays",
+          "archiveCenter.setRetentionDays",
+          "archiveCenter.startEntryMaintenance"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "applyAppUpdateActionResult",
+          "applyAppUpdateStatus",
+          "createConfirmDialog",
+          "escapeHtml",
+          "getAppUpdateStatus",
+          "getDarkModeController",
+          "mountAiSettings",
+          "mountAppearanceSettings",
+          "mountBalanceManagement",
+          "mountBankAccounts",
+          "mountLinkedTableRetention",
+          "mountTemplateFiles",
+          "openReleaseNotes",
+          "refreshOpenAppUpdateDialog",
+          "restartAndInstallAppUpdate"
+        ]
+      },
+      "reason": "v3.2.25 设置新增「AI设置」栏（Billflow 自动化的启用开关、活动日志与银行对照）：设置弹窗按与账户管理、余额管理相同的方式挂载该页，新增 ui.mountAiSettings（放宽一个 ui 字段）；其余字段不变。页面自身的 API 由新边界 renderer-dialog-ai-settings 约束。",
+      "designDoc": "changes/v3.2.25/feat/billflow-automation/spec.md"
+    },
+    {
+      "sourceCommit": "ddd3f23260ab2a2c0baed468a07d4fa98495b756",
+      "sourcePolicyBlob": "ead32940657d464f563fbfc062e79acc70b69620",
+      "boundaryId": "renderer-dialog-balance-management",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "balanceAdjustment.list",
+          "balanceAdjustment.save",
+          "balanceSeeds.delete",
+          "balanceSeeds.list",
+          "balanceSeeds.update",
+          "statementChannels.list",
+          "templates.getMappings",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "balanceAdjustment.list",
+          "balanceAdjustment.save",
+          "balanceSeeds.delete",
+          "balanceSeeds.importApply",
+          "balanceSeeds.importPreview",
+          "balanceSeeds.list",
+          "balanceSeeds.update",
+          "statementChannels.list",
+          "templates.getMappings",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "reason": "v3.2.25 余额管理【导入余额】：余额管理页新增选余额文件预检（balanceSeeds.importPreview）与确认后整批写入（balanceSeeds.importApply），仍只通过窄 API 访问 Main。",
+      "designDoc": "changes/v3.2.25/feat/billflow-automation/spec.md"
     }
   ]
 }

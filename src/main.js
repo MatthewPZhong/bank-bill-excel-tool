@@ -702,6 +702,7 @@ const {
 const { createStatementOutputJournal, isStatementOutputsRestored } = require('./main-process/statement-output-rollback');
 const {
   DUPLICATE_REVIEW_STATUS,
+  buildDropPlanSummary: buildDuplicateDropPlanSummary,
   createStatementDuplicateReview,
   hasSourceRowKeys: hasDuplicateRowKeys
 } = require('./main-process/statement-duplicate-review');
@@ -726,11 +727,19 @@ const {
 // v3.2.16：模板管理【余额管理】
 const {
   BalanceSeedManagementError,
+  IMPORT_CONFLICT_MESSAGE: BALANCE_SEED_IMPORT_CONFLICT_MESSAGE,
+  applyOwnerSeedImport,
   buildBalanceSeedActivityLog,
+  buildBalanceSeedImportActivityLog,
   deleteOwnerSeed,
   listOwnerSeeds,
+  previewOwnerSeedImport,
+  resolveSeedOwner: resolveBalanceSeedOwner,
   updateOwnerSeed
 } = require('./main-process/balance-seed-management');
+// v3.2.25 余额管理【导入余额】：最近一次预检的写入计划（一次性；确认、重新预检或失败后作废）。只留在主进程，
+//   界面确认时只带回 token 与要导入的行号，写入的值一律取自预检时读到的文件。
+let pendingBalanceSeedImport = null;
 // v3.2.24「余额校验」模式
 const {
   BALANCE_CHECK_SHEET_NAME,
@@ -743,6 +752,11 @@ const {
   runBalanceCheck,
   summarizeBalanceCheckResults
 } = require('./main-process/balance-check');
+// v3.2.25 Billflow 自动化（设置 → AI设置；交换目录 inbox → outbox）
+const {
+  DEFAULT_EXCHANGE_ROOT: BILLFLOW_DEFAULT_EXCHANGE_ROOT,
+  createBillflowAutomation
+} = require('./main-process/billflow-automation');
 // v3.2.18【导入模板】命名
 const {
   createPendingTemplateImportStore,
@@ -5399,6 +5413,29 @@ function getTemplateMappingConfig(templateId, { enumCache = null } = {}) {
         }))
       : []
   };
+}
+
+// v3.2.25 Billflow 自动化的无界面生成（spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.5）：
+//   同步生成期间生效的运行上下文。生效时产物写到任务暂存目录（不写 exports/{date}/，不会覆盖界面刚生成、尚未导出的
+//   同名文件），断档等确认不沿用界面会话里用户点过的确认（见 statementGenerationHelpers 的注入处）。
+//   生成是同步的，期间界面的操作不会穿插进来；不可重入。
+let statementAutomationRunContext = null;
+
+function withStatementAutomationRunContext(context, run) {
+  if (statementAutomationRunContext) throw new Error('自动化生成上下文不可重入');
+  statementAutomationRunContext = context;
+  try {
+    return run();
+  } finally {
+    statementAutomationRunContext = null;
+  }
+}
+
+// 自动化生成时把各组明细 / 余额的输出位置改到任务暂存目录（文件名不变）；界面生成原样返回。
+function redirectAutomationStatementOutput(output, kind) {
+  if (!statementAutomationRunContext) return output;
+  const outputFolder = path.join(statementAutomationRunContext.outputRoot, kind);
+  return { ...output, outputFolder, outputFilePath: path.join(outputFolder, path.basename(output.outputFilePath)) };
 }
 
 function buildOutputFilePath({ kind, outputFileName }) {
@@ -13299,11 +13336,17 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
   buildBalanceGapConfirmResult,
   buildBalanceMismatchConfirmResult,
   buildBalanceSeedReplaceConfirmResult,
-  getAcknowledgedBalanceGapKeys,
+  // v3.2.25：自动化生成不沿用界面会话里的确认（断档「不补录」、余额不一致「确认继续」、替换人工补录），一律视为未确认
+  getAcknowledgedBalanceGapKeys: () => (
+    statementAutomationRunContext ? { has: () => false } : getAcknowledgedBalanceGapKeys()
+  ),
   buildDetailExportRows,
   buildMappedRowsForFile,
   buildStatementGenerationConfig,
-  buildStatementOutputFilePath,
+  // v3.2.25：自动化生成时各组的明细 / 余额写到任务暂存目录
+  buildStatementOutputFilePath: (options) => redirectAutomationStatementOutput(
+    buildStatementOutputFilePath(options), options.kind
+  ),
   cloneRowsWithMetadata,
   createErrorResult,
   createWarningResult,
@@ -14326,7 +14369,10 @@ function generateMultiTemplateGroupFiles({
   entriesResolved = false,
   session,
   replacePaths,
-  inputFilePaths
+  inputFilePaths,
+  // v3.2.25 Billflow 自动化：写出记录由调用方持有（失败回滚、成功提交都由调用方决定，以便把结转、余额校验的写入
+  //   纳入同一批）。传入时本函数不提交、不回滚、不改界面会话，直接返回本次生成的结果。
+  externalOutputJournal = null
 }) {
   // v3.2.15（T4）：按渠道 / 模板分组；渠道内各文件合为一份明细、一条余额链。
   const generationGroups = groupStatementEntriesForGeneration(fileEntries);
@@ -14347,6 +14393,8 @@ function generateMultiTemplateGroupFiles({
   let lastBatchId = null;
   let lastGenerationTemplateConfig = null;
   const allDetailPaths = [];
+  // v3.2.25：各组明细的对外文件名（账号只留末 4 位；内部路径用完整账号区分文件），自动化交付单组明细时使用
+  const allDetailPublicNames = [];
   const allBalancePaths = [];
   const allFileEntries = [];
   const allBillDates = [];
@@ -14501,7 +14549,7 @@ function generateMultiTemplateGroupFiles({
 
   // v3.2.22 B45：逐组写出与合并期间任一步失败（如文件被占用、合并失败）时，按写出记录还原本批已写的明细 / 余额 /
   //   合并文件与余额种子，再原样抛出；旧会话条目在全部组与合并成功后才替换。后组仍可读取前组刚写的种子（同批语义不变）。
-  const outputJournal = createStatementOutputJournal();
+  const outputJournal = externalOutputJournal || createStatementOutputJournal();
   // 批次临时备份（含账单原内容）重试后仍未能删除时留痕，只记目录位置（目录名不含业务信息，Codex 第八轮）
   const noteStatementBackupCleanupFailure = (directory) => {
     if (!directory) return;
@@ -14541,7 +14589,10 @@ function generateMultiTemplateGroupFiles({
         preparedBatch: groupPreparedBatch
       };
 
-      if (groupGeneratedFiles.detail) allDetailPaths.push(groupGeneratedFiles.detail.filePath);
+      if (groupGeneratedFiles.detail) {
+        allDetailPaths.push(groupGeneratedFiles.detail.filePath);
+        allDetailPublicNames.push(groupGeneratedFiles.detail.fileName);
+      }
       if (groupGeneratedFiles.balance) allBalancePaths.push(groupGeneratedFiles.balance.filePath);
       for (const date of (groupGeneratedFiles.balance && groupGeneratedFiles.balance.billDates) || []) allBalanceDates.push(date);
       // 逐条合并：告警可能每行一条（如 v3.2.21 长数字提示），展开传参会超过函数参数上限
@@ -14557,7 +14608,8 @@ function generateMultiTemplateGroupFiles({
     // 合并多组文件为汇总文件，命名：组数-COMMON/BALANCE-日期范围.xlsx（渠道按一组计）
     const dateRangeLabel = buildDateRangeLabel(allBillDates);
 
-    mergedDetail = allDetailPaths.length > 1
+    // v3.2.25：自动化（外部写出记录）不在这里合并、不写 exports/：各组明细的路径交回调用方，由它合并到任务暂存目录
+    mergedDetail = externalOutputJournal ? null : allDetailPaths.length > 1
       ? (() => {
           const mergedFileName = `${templateCount}-COMMON-${dateRangeLabel || getToday()}.xlsx`;
           const { outputFilePath: mergedPath } = buildOutputFilePath({ kind: 'detail', outputFileName: mergedFileName });
@@ -14574,7 +14626,7 @@ function generateMultiTemplateGroupFiles({
       (w) => w.type === 'balance-seed-required' || w.type === 'balance-gap-confirm'
         || w.type === 'balance-mismatch-confirm' || w.type === 'balance-seed-replace-confirm'
     );
-    const mergeableBalancePaths = balancePending ? [] : allBalancePaths;
+    const mergeableBalancePaths = balancePending || externalOutputJournal ? [] : allBalancePaths;
     mergedBalance = mergeableBalancePaths.length > 1
       ? (() => {
           const mergedFileName = `${templateCount}-BALANCE-${buildDateRangeLabel(allBalanceDates) || getToday()}.xlsx`;
@@ -14586,6 +14638,7 @@ function generateMultiTemplateGroupFiles({
         ? { filePath: mergeableBalancePaths[0], fileName: path.basename(mergeableBalancePaths[0]), templateName: '按文件名映射模板' }
         : null;
   } catch (error) {
+    if (externalOutputJournal) throw error;
     const { error: failure, outcome } = outputJournal.failBatch(error);
     if (!outcome.restored) {
       // 还原不完整：系统异常的堆栈照常写入日志；活动日志只记数量与恢复清单位置，不写含账号的文件路径
@@ -14611,6 +14664,15 @@ function generateMultiTemplateGroupFiles({
     }
     noteStatementBackupCleanupFailure(outcome.cleanupFailedDirectory);
     throw failure;
+  }
+  if (externalOutputJournal) {
+    return {
+      detailPaths: allDetailPaths.slice(),
+      detailPublicNames: allDetailPublicNames.slice(),
+      warnings: allWarnings,
+      detailBillDates: allBillDates.slice(),
+      groupCount: templateCount
+    };
   }
   noteStatementBackupCleanupFailure(outputJournal.commit().cleanupFailedDirectory);
 
@@ -16131,6 +16193,82 @@ function registerBigAccountHandlers() {
       return createBalanceSeedManagementErrorResult('删除余额种子', error, { key: payload.key, owner: payload.owner });
     }
   });
+
+  // v3.2.25【导入余额】：选择「银行原始日终余额信息」，按所选渠道 / 模板的银行名、开户地取出属于本渠道的行，与余额管理
+  //   比对后交界面确认（spec：changes/v3.2.25/feat/billflow-automation/spec.md §10）。只读预检：不写余额文件。
+  ipcMain.handle('balance-seed:import-preview', async (_event, owner) => {
+    pendingBalanceSeedImport = null;
+    try {
+      // 选文件前先确认渠道 / 模板有效，避免选完文件才报错
+      resolveBalanceSeedOwner(database, owner);
+    } catch (error) {
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner });
+    }
+    const choice = await showImportOpenDialog('balance-seed-file', {
+      title: '选择余额文件',
+      properties: ['openFile'],
+      filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }]
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'cancelled' };
+    const fileName = path.basename(filePath);
+    try {
+      const { rows, displayRows, date1904, rowNumbers, unreadableCells } = readBalanceSeedImportFile(filePath);
+      const { records, skippedRowCount } = parseBalanceSeedImportRows(rows, { displayRows, date1904, rowNumbers, unreadableCells });
+      const currencyCodes = getAvailableCurrencyCodes().map((item) => item.code);
+      if (!currencyCodes.length) {
+        throw new FileValidationError('FILE_READ', '未找到币种映射表，请确认文件已放入 assets 目录');
+      }
+      const { preview, plan } = previewOwnerSeedImport({
+        database, storageRoot: ensureStorageRoot(), owner, records, skippedRowCount, currencyCodes
+      });
+      const token = plan.rows.size ? randomUUID() : '';
+      pendingBalanceSeedImport = token ? { token, plan, fileName } : null;
+      return { status: 'success', token, fileName, ...preview };
+    } catch (error) {
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner });
+    }
+  });
+
+  supportIpcHandle('balance-seed:import-apply', '导入余额', (_event, rawPayload) => {
+    const payload = normalizeBalanceSeedPayload(rawPayload);
+    const pending = pendingBalanceSeedImport;
+    if (!pending || !payload.token || pending.token !== payload.token) {
+      return { status: 'conflict', message: BALANCE_SEED_IMPORT_CONFLICT_MESSAGE };
+    }
+    try {
+      const result = applyOwnerSeedImport({
+        database, storageRoot: ensureStorageRoot(), owner: payload.owner, plan: pending.plan, rowIds: payload.rowIds
+      });
+      pendingBalanceSeedImport = null;
+      if (result.status !== 'success') return result;
+      appendActivityLogEntry({
+        level: 'info',
+        ...buildBalanceSeedImportActivityLog(result, {
+          fileName: pending.fileName,
+          // 文件名、所属名称可能含账号：按文件里读到的全部账号（含未导入、未勾选的行）与长数字脱敏
+          maskText: (text) => maskAccountLikeTextForLog(text, [
+            ...(Array.isArray(pending.plan.fileAccounts) ? pending.plan.fileAccounts : []),
+            ...result.accounts.map((account) => account.merchantId)
+          ])
+        })
+      });
+      return {
+        status: 'success',
+        message: result.message,
+        owner: result.owner,
+        addedCount: result.addedCount,
+        replacedCount: result.replacedCount,
+        ...(result.backupLeftPath ? { backupLeft: true } : {})
+      };
+    } catch (error) {
+      // 选择无效时预检结果仍可用；其余失败（余额文件被改动、读不出等）作废本次预检
+      if (!(error instanceof BalanceSeedManagementError && error.code === 'BALANCE_SEED_IMPORT_SELECTION_INVALID')) {
+        pendingBalanceSeedImport = null;
+      }
+      return createBalanceSeedManagementErrorResult('导入余额', error, { owner: payload.owner });
+    }
+  });
 }
 
 // 非对象载荷（如 null）按空对象处理，由服务返回结构化的业务错误。
@@ -16877,6 +17015,230 @@ function registerBalanceCheckHandlers() {
       return createBalanceCheckErrorResult('导出余额校验结果', error, {}, balanceCheckSessionAccounts(session));
     }
   });
+}
+
+// ===== v3.2.25 Billflow 自动化（spec：changes/v3.2.25/feat/billflow-automation/spec.md）=====
+//   编排在 src/main-process/billflow-automation/；这里只提供无界面生成的接缝（复用界面同一套识别、映射、生成函数，
+//   不读写 statementImportSessions、lastGeneratedExports、lastFileImportContext 与各类待确认上下文）并注册 IPC。
+
+// 与界面导入相同的阻断：枚举表缺失、账户映射 / 渠道数据迁移未完成。
+function getAutomationBlockingMessage() {
+  if (!getEnumConfig()) return MISSING_ENUM_MESSAGE;
+  if (database.getSetting('account_mapping_migration_pending') === 'true') {
+    return '账户映射数据迁移尚未完成，请先打开「账户映射」页面完成数据分配';
+  }
+  return getStatementChannelMigrationPendingMessage() || '';
+}
+
+// 任务范围内的渠道账户映射还有待处理的冲突（与界面导入明细时的阻断相同；没有明细的任务不经过导入，在这里核对）。
+function getAutomationScopeBlockingMessage(owners) {
+  const names = [];
+  const checked = new Set();
+  (Array.isArray(owners) ? owners : []).forEach((owner) => {
+    const channelId = owner && owner.kind === 'channel' ? Number(owner.id) : 0;
+    if (!channelId || checked.has(channelId)) return;
+    checked.add(channelId);
+    database.listStatementChannelAccountMappingConflicts(channelId).forEach((item) => names.push(item.channelName));
+  });
+  return names.length
+    ? `渠道「${[...new Set(names)].join('、')}」的账户映射还有待处理的冲突，请先在「账户映射」中为每个账户号选定一条设置后再投递`
+    : '';
+}
+
+// 按表头识别输入文件：明细、余额两类模板一起比较，返回最精确的命中及其归属（渠道 / 不属于渠道的普通模板）。
+function identifyAutomationInputFile(filePath) {
+  return matchFileToTemplate(filePath, database.listTemplates()).map((template) => ({
+    id: Number(template.id),
+    name: template.name,
+    templateType: normalizeTemplateType(template.templateType),
+    ownerKey: resolveGenerationGroupKey(template),
+    ownerName: resolveStatementOutputName(template)
+  }));
+}
+
+// 明细账单预检：走「按文件名映射模板」的预检路径（表头识别、映射、渠道组校验、大账号识别、重复账单扫描）。
+//   预检路径不改界面状态；放在预检阶段的调用上下文里，失败只返回原因，不生成报错文件、不替换界面上的报错入口。
+async function previewAutomationStatementImport(inputFilePaths) {
+  const filePaths = inputFilePaths.map((filePath) => path.resolve(filePath));
+  const prepared = {
+    previewOnly: true,
+    inputFilePaths: filePaths,
+    selectionResult: { filePaths: filePaths.slice(), replacePaths: [] }
+  };
+  const result = await archiveOperationContext.run(
+    { dialogSelections: [], batchContext: null, phase: 'prepare' },
+    () => handleFilenameMappingImport(prepared)
+  );
+  const status = result && result.status;
+  if (prepared.statementImportPlan
+      && (status === STATEMENT_IMPORT_PREVIEW_READY || status === DUPLICATE_REVIEW_STATUS)) {
+    return { status: 'ready', prepared };
+  }
+  if (prepared.pendingBigAccountSelection) return { status: 'needs-big-account-selection' };
+  return {
+    status: 'error',
+    message: (result && result.message) || '明细账单导入失败',
+    errorCode: (result && result.errorCode) || 'FILE_IMPORT_RUNTIME',
+    detailLines: result && Array.isArray(result.detailLines) ? result.detailLines : []
+  };
+}
+
+// 按预检结果生成（同步）：明细、余额与余额种子的写出都经调用方的写出记录；产物写到 outputRoot。
+//   预检发现的重复账单按模板的「重复账单过滤」规则自动去重（等同界面上点【确认】，spec D6）。
+function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot }) {
+  const plan = prepared.statementImportPlan;
+  return archiveOperationContext.run(
+    { dialogSelections: [], batchContext: null, phase: 'prepare' },
+    () => withStatementAutomationRunContext({ outputRoot }, () => {
+      let entries = resolveFilenameMappingFinalEntries(plan);
+      let duplicate = null;
+      if (prepared.pendingDuplicateReview) {
+        const { scan } = prepared.pendingDuplicateReview;
+        prepared.duplicateReviewConfirmation = { digest: scan.digest };
+        const reviewed = applyConfirmedDuplicateRowFilter(entries, prepared, '按文件名映射模板');
+        if (reviewed.result) {
+          throw new FileValidationError('DUPLICATE_ROWS_REVIEW_STALE', '重复账单在预检后发生变化，请重新投递');
+        }
+        entries = reviewed.entries;
+        duplicate = {
+          groupCount: scan.groups.length,
+          droppedRowCount: scan.droppedRowCount,
+          // 日志不写文件名（可能含账号），只写文件序号与行号
+          dropPlanLines: buildDuplicateDropPlanSummary(scan, { includeFileName: false })
+        };
+      }
+      const generated = generateMultiTemplateGroupFiles({
+        fileEntries: entries,
+        fallbackTemplateConfig: plan.syntheticTemplateConfig,
+        selectedBigAccount: plan.selectedBigAccount,
+        reuseMappedRows: true,
+        entriesResolved: true,
+        session: null,
+        replacePaths: [],
+        inputFilePaths: plan.selectionResult.filePaths,
+        externalOutputJournal: outputJournal
+      });
+      // 一组：交付该组明细，文件名用对外文件名（账号只留末 4 位）；多组：合并为一份汇总（文件名不含账号）
+      let detail = null;
+      if (generated.detailPaths.length === 1) {
+        detail = { filePath: generated.detailPaths[0], fileName: generated.detailPublicNames[0] };
+      } else if (generated.detailPaths.length > 1) {
+        const fileName = `${generated.groupCount}-COMMON-${buildDateRangeLabel(generated.detailBillDates) || getToday()}.xlsx`;
+        const filePath = path.join(outputRoot, 'detail-merged', fileName);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        outputJournal.write(filePath, () => mergeGeneratedXlsxFiles(generated.detailPaths, filePath));
+        detail = { filePath, fileName };
+      }
+      return { detail, warnings: generated.warnings, detailBillDates: generated.detailBillDates, duplicate };
+    })
+  );
+}
+
+const automationStatementRuntime = Object.freeze({
+  get database() { return database; },
+  getStorageRoot: () => ensureStorageRoot(),
+  getBalanceTemplatePath: () => getBalanceTemplatePath(),
+  getBlockingMessage: () => getAutomationBlockingMessage(),
+  getScopeBlockingMessage: (owners) => getAutomationScopeBlockingMessage(owners),
+  identifyInputFile: (filePath) => identifyAutomationInputFile(filePath),
+  previewDetailImport: (filePaths) => previewAutomationStatementImport(filePaths),
+  generateDetail: (payload) => generateAutomationStatementFiles(payload),
+  // 银行余额账单的读取与界面「余额校验」同一函数
+  readBalanceStatementFiles: (filePaths) => buildBalanceCheckSession(filePaths),
+  // 币种映射表的英文代码：自动化逐行核对明细里的币种（生成流程不查表的写法在这里拦下）
+  getCurrencyCodes: () => getAvailableCurrencyCodes().map((item) => item.code),
+  sanitizeFileName: (value) => sanitizeFileName(value)
+});
+
+// 交换目录固定为 C:\BillFlow\exchange；只有开发 / 测试（未打包）时可用环境变量 BILLFLOW_EXCHANGE_ROOT 覆盖。
+function getBillflowExchangeRoot() {
+  const override = app.isPackaged ? '' : String(process.env.BILLFLOW_EXCHANGE_ROOT || '').trim();
+  return override ? path.resolve(override) : BILLFLOW_DEFAULT_EXCHANGE_ROOT;
+}
+
+const billflowAutomation = createBillflowAutomation({
+  database: Object.freeze({
+    getSetting: (key) => database.getSetting(key),
+    setSetting: (key, value) => database.setSetting(key, value),
+    listAutomationInstitutionBindings: () => database.listAutomationInstitutionBindings(),
+    replaceAutomationInstitutionBindings: (rows) => database.replaceAutomationInstitutionBindings(rows)
+  }),
+  getStorageRoot: () => ensureStorageRoot(),
+  getExchangeRoot: getBillflowExchangeRoot,
+  getAppVersion: () => app.getVersion(),
+  runtime: automationStatementRuntime,
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry),
+  openPath: (filePath) => shell.openPath(filePath),
+  // 界面正在导入网银账单、或正在准备安装升级时，本轮不处理任务
+  getBlockReason: () => (
+    fileImportInProgress ? 'statement-import'
+      : (businessOperationRegistry.isInstallTransitionActive() ? 'install-transition' : '')
+  ),
+  // 任务登记为一次业务操作：安装升级、退出的过渡闸门生效后不再接受新任务，进行中的任务由闸门等待结束，
+  //   因此退出流程不需要另外停止监听
+  beginBusinessOperation: (meta) => businessOperationRegistry.begin(meta),
+  endBusinessOperation: (token) => businessOperationRegistry.end(token),
+  // 报错文件写到 error-reports/，不替换界面上「导出报错文件」当前指向的那一份
+  writeErrorReport: (payload) => writeErrorReport(ensureStorageRoot(), payload),
+  reportSystemError: (error) => appendLog(ensureStorageRoot(), error)
+});
+
+function registerAutomationHandlers() {
+  ipcMain.handle('automation:get-settings', () => {
+    try {
+      return billflowAutomation.getSettings();
+    } catch (error) {
+      return createAutomationErrorResult('读取自动化设置', error);
+    }
+  });
+
+  ipcMain.handle('automation:set-enabled', async (_event, enabled) => {
+    try {
+      return await billflowAutomation.setEnabled(enabled === true);
+    } catch (error) {
+      return createAutomationErrorResult('保存自动化设置', error);
+    }
+  });
+
+  ipcMain.handle('automation:open-log', async () => {
+    try {
+      return await billflowAutomation.openLog();
+    } catch (error) {
+      return createAutomationErrorResult('打开自动化日志', error);
+    }
+  });
+
+  ipcMain.handle('automation:list-bindings', () => {
+    try {
+      return billflowAutomation.listBindings();
+    } catch (error) {
+      return createAutomationErrorResult('读取银行对照', error);
+    }
+  });
+
+  supportIpcHandle('automation:save-bindings', '保存银行对照', (_event, payload) => {
+    try {
+      return billflowAutomation.saveBindings(payload && payload.bindings);
+    } catch (error) {
+      return createAutomationErrorResult('保存银行对照', error);
+    }
+  });
+}
+
+// 设置页的自动化操作失败：系统异常写入日志文件，界面只显示操作名与日志位置。
+function createAutomationErrorResult(step, error) {
+  let logPath = '';
+  try {
+    logPath = appendLog(ensureStorageRoot(), error);
+  } catch (_logError) {
+    // 日志写不出时只返回失败
+  }
+  return {
+    status: 'error',
+    errorCode: 'AUTOMATION_RUNTIME',
+    message: `${step}失败${logPath ? '，系统异常已写入日志文件' : ''}`,
+    detailLines: logPath ? [`日志文件：${logPath}`] : []
+  };
 }
 
 function findBigAccountMatchInRows(
@@ -25453,6 +25815,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerTemplateHandlers();
   registerBigAccountHandlers();
   registerBalanceCheckHandlers();
+  registerAutomationHandlers();
   registerFileHandlers();
   registerNewAccountHandlers();
   registerPreFundReconciliationHandlers();
@@ -25846,6 +26209,18 @@ if (hasSingleInstanceLock) app.whenReady()
       await runActionTaskBindingStartup();
       await createWindow({ instrumentation: 'initial' });
       applicationStartupComplete = true;
+      // v3.2.25：Billflow 自动化上次已勾选「启用」时开始监听交换目录（非关键能力，失败只留痕）
+      try {
+        billflowAutomation.startIfEnabled();
+      } catch (automationError) {
+        appendActivityLogEntry({
+          level: 'warning',
+          source: 'main',
+          domain: 'automation',
+          message: '自动化未能启动',
+          details: [automationError && automationError.message ? automationError.message : String(automationError)]
+        });
+      }
       scheduleAppUpdaterStartupCheck();
       finishStartupTotal('success');
       reportStartupMetrics();

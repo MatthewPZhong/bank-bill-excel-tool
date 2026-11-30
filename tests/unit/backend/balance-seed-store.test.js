@@ -1140,3 +1140,135 @@ test.describe('readBalanceAdjustmentsStrict（v3.2.24）', () => {
     assert.deepEqual(readBalanceAdjustmentsStrict(tmpRoot, '没有文件的银行'), []);
   });
 });
+
+// v3.2.25 Billflow 自动化的无交易结转（spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.6、A5）
+test('结转标记：只在为 true 时写入与读出；持久化的生成方式仍是「通过发生额计算」，界面显示「自动结转」', () => {
+  const {
+    BALANCE_SEED_CARRY_FORWARD_LABEL,
+    appendMissingBalanceSeedRecords,
+    formatBalanceSeedRecordMethod,
+    isCarryForwardSeedRecord
+  } = require('../../../src/backend/balance-seed-store');
+  const outcome = appendMissingBalanceSeedRecords(tmpRoot, '中行', [
+    { templateName: '中行-上海', merchantId: 'A001', currency: 'USD', billDate: '2026-11-25', endBalance: 100, carryForward: true },
+    { templateName: '中行-上海', merchantId: 'A002', currency: 'USD', billDate: '2026-11-25', endBalance: 200 }
+  ], { generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated });
+  assert.equal(outcome.written.length, 2);
+
+  const persisted = JSON.parse(fs.readFileSync(getBalanceSeedFilePath(tmpRoot, '中行'), 'utf8'));
+  assert.deepEqual(persisted.map((record) => [record.merchantId, record['生成方式'], record.carryForward]), [
+    ['A001', '通过发生额计算', true],
+    ['A002', '通过发生额计算', undefined]
+  ]);
+
+  const records = readBalanceSeedRecords(tmpRoot, '中行');
+  assert.equal(records[0].carryForward, true);
+  assert.equal(Object.hasOwn(records[1], 'carryForward'), false, '没有标记的记录读出时不多出字段');
+  assert.equal(isCarryForwardSeedRecord(records[0]), true);
+  assert.equal(isCarryForwardSeedRecord(records[1]), false);
+  assert.equal(BALANCE_SEED_CARRY_FORWARD_LABEL, '自动结转');
+  assert.equal(formatBalanceSeedRecordMethod(records[0]), '自动结转');
+  assert.equal(formatBalanceSeedRecordMethod(records[1]), '通过发生额计算');
+  // 结转记录按生成的记录处理：不是银行原值口径，不作断档后的锚点
+  assert.equal(isOriginalValueSeedMethod(records[0].generationMethod), false);
+});
+
+test('结转标记：其他记录被写入时保留；本条被生成或修改覆盖后不再带标记', () => {
+  const { appendMissingBalanceSeedRecords, formatBalanceSeedRecordMethod } = require('../../../src/backend/balance-seed-store');
+  appendMissingBalanceSeedRecords(tmpRoot, '中行', [
+    { templateName: '中行-上海', merchantId: 'A001', currency: 'USD', billDate: '2026-11-25', endBalance: 100, carryForward: true }
+  ], { generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated });
+  // 另一条记录写入（整份文件重写）：结转标记仍在
+  upsertBalanceSeedRecord(tmpRoot, {
+    templateName: '中行-上海', merchantId: 'A002', currency: 'USD', billDate: '2026-11-25', endBalance: 5,
+    generationMethod: BALANCE_SEED_GENERATION_METHODS.statement, overwrite: true
+  });
+  let record = readBalanceSeedRecords(tmpRoot, '中行').find((item) => item.merchantId === 'A001');
+  assert.equal(record.carryForward, true);
+  // 本条被当天的交易重新生成覆盖：标记去掉
+  upsertBalanceSeedRecord(tmpRoot, {
+    templateName: '中行-上海', merchantId: 'A001', currency: 'USD', billDate: '2026-11-25', endBalance: 130,
+    generationMethod: BALANCE_SEED_GENERATION_METHODS.calculated, overwrite: true
+  });
+  record = readBalanceSeedRecords(tmpRoot, '中行').find((item) => item.merchantId === 'A001');
+  assert.equal(Object.hasOwn(record, 'carryForward'), false);
+  assert.equal(formatBalanceSeedRecordMethod(record), '通过发生额计算');
+  // 标记不能挂在其他生成方式上：人工录入带着标记写入时不持久化
+  writeBalanceSeedRecords(tmpRoot, '中行', [{
+    templateName: '中行-上海', merchantId: 'A003', currency: 'USD', billDate: '2026-11-25', endBalance: 1,
+    generationMethod: BALANCE_SEED_GENERATION_METHODS.manual, carryForward: true
+  }]);
+  const [manual] = readBalanceSeedRecords(tmpRoot, '中行');
+  assert.equal(Object.hasOwn(manual, 'carryForward'), false);
+  assert.equal(formatBalanceSeedRecordMethod(manual), '人工录入');
+});
+
+// ========================================================================
+// v3.2.25 余额管理【导入余额】：整批导入（新增 + 替换，要么全部写入要么一条不写）
+// ========================================================================
+
+test.describe('importBalanceSeedRecords（v3.2.25）', () => {
+  const {
+    getBalanceSeedBackupPath,
+    importBalanceSeedRecords,
+    readBalanceSeedRecordsStrict
+  } = require('../../../src/backend/balance-seed-store');
+  const entry = (merchantId, billDate, endBalance, expected = null) => ({
+    merchantId, currency: 'USD', billDate, endBalance, templateName: '工商-上海', expected
+  });
+  const expectedOf = (record) => ({
+    endBalance: record.endBalance, generationMethod: record.generationMethod, templateName: record.templateName, updatedAt: record.updatedAt
+  });
+  const now = new Date('2026-11-29T08:00:00.000Z');
+
+  test('新增与替换一次写入：记为指定的生成方式，其余记录原样，结转标记不保留', () => {
+    upsertBalanceSeedRecord(tmpRoot, { templateName: '工商-上海', merchantId: '6222', currency: 'USD', billDate: '2026-11-26', endBalance: 100, generationMethod: '通过发生额计算', overwrite: true });
+    upsertBalanceSeedRecord(tmpRoot, { templateName: '工商-上海', merchantId: '6223', currency: 'USD', billDate: '2026-11-26', endBalance: 7, generationMethod: '账单里的余额', overwrite: true });
+    const [first, untouched] = readBalanceSeedRecordsStrict(tmpRoot, '工商');
+    const outcome = importBalanceSeedRecords(tmpRoot, '工商', [
+      entry('6222', '2026-11-26', 120, expectedOf(first)),
+      entry(' 6222 ', '2026-11-27', 130)
+    ], { generationMethod: '人工录入', now });
+
+    assert.deepEqual(outcome.added.map((record) => [record.merchantId, record.billDate, record.endBalance]), [['6222', '2026-11-27', 130]]);
+    assert.deepEqual(outcome.replaced.map(({ previous, record }) => [previous.endBalance, record.endBalance]), [[100, 120]]);
+    assert.deepEqual(outcome.conflicts, []);
+    assert.equal(outcome.filePath, getBalanceSeedFilePath(tmpRoot, '工商'));
+    assert.equal(outcome.backupLeftPath, '');
+    assert.equal(fs.existsSync(getBalanceSeedBackupPath(outcome.filePath)), false);
+    const stored = readBalanceSeedRecordsStrict(tmpRoot, '工商');
+    assert.deepEqual(
+      stored.filter((record) => record.merchantId === '6222').map((record) => [record.billDate, record.endBalance, record.generationMethod, record.updatedAt]),
+      [['2026-11-26', 120, '人工录入', now.toISOString()], ['2026-11-27', 130, '人工录入', now.toISOString()]]
+    );
+    assert.deepEqual(stored.find((record) => record.merchantId === '6223'), untouched);
+  });
+
+  test('任何一条与预检时不同即整批不写：新增的键已有记录、替换的记录已变或已不存在', () => {
+    upsertBalanceSeedRecord(tmpRoot, { templateName: '工商-上海', merchantId: '6222', currency: 'USD', billDate: '2026-11-26', endBalance: 100, generationMethod: '人工录入', overwrite: true });
+    const [record] = readBalanceSeedRecordsStrict(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const before = fs.readFileSync(filePath, 'utf8');
+    const cases = [
+      [entry('6222', '2026-11-27', 1), entry('6222', '2026-11-26', 5)],
+      [entry('6222', '2026-11-27', 1), entry('6222', '2026-11-26', 5, { ...expectedOf(record), endBalance: 99 })],
+      [entry('6222', '2026-11-27', 1), entry('6222', '2026-11-28', 5, expectedOf(record))]
+    ];
+    cases.forEach((entries) => {
+      const outcome = importBalanceSeedRecords(tmpRoot, '工商', entries, { generationMethod: '人工录入', now });
+      assert.equal(outcome.conflicts.length, 1);
+      assert.deepEqual([outcome.added, outcome.replaced], [[], []]);
+      assert.equal(fs.readFileSync(filePath, 'utf8'), before);
+    });
+  });
+
+  test('没有要写的记录时不写文件；缺字段、余额不是有限数值或本批同键重复时报错', () => {
+    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    assert.deepEqual(importBalanceSeedRecords(tmpRoot, '工商', []).added, []);
+    assert.equal(fs.existsSync(filePath), false);
+    assert.throws(() => importBalanceSeedRecords(tmpRoot, '工商', [entry('', '2026-11-26', 1)]), /缺账户号、日期/);
+    assert.throws(() => importBalanceSeedRecords(tmpRoot, '工商', [entry('6222', '2026-11-26', Infinity)]), /不是有限数值/);
+    assert.throws(() => importBalanceSeedRecords(tmpRoot, '工商', [entry('6222', '2026-11-26', 1), entry('6222', '2026-11-26', 2)]), /出现多次/);
+    assert.equal(fs.existsSync(filePath), false);
+  });
+});

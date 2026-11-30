@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
+  ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
   ensureAccountMappingTemplateSupport,
@@ -100,6 +101,7 @@ const preFundReconciliationRunRepository = require('./database/pre-fund-reconcil
 const duplicateInboundMatchRunRepository = require('./database/duplicate-inbound-match-run-repository');
 const templateResourceRepository = require('./database/template-resource-repository');
 const bankAccountRepository = require('./database/bank-account-repository');
+const automationBindingRepository = require('./database/automation-binding-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
@@ -478,6 +480,8 @@ class AppDatabase {
       this.ensureTemplateResourceVersionSupport();
       // v3.2.15：设置 → 账户管理的清结算系统银行账户表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureBankAccountSnapshotSupport();
+      // v3.2.25：Billflow 自动化的银行对照表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureAutomationInstitutionBindingSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -1620,6 +1624,19 @@ class AppDatabase {
 
   ensureBankAccountSnapshotSupport() {
     return ensureBankAccountSnapshotSupport(this.db);
+  }
+
+  ensureAutomationInstitutionBindingSupport() {
+    return ensureAutomationInstitutionBindingSupport(this.db);
+  }
+
+  // v3.2.25：Billflow 自动化的银行对照表 facade（银行代码 → 网银账单渠道 / 普通模板）
+  listAutomationInstitutionBindings() {
+    return automationBindingRepository.listBindings(this.db);
+  }
+
+  replaceAutomationInstitutionBindings(rows) {
+    return automationBindingRepository.replaceBindings(this.db, rows);
   }
 
   // v3.2.15：设置 → 账户管理的清结算系统银行账户表 facade（原文件由账户管理服务管理）

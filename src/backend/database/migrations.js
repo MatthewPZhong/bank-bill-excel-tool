@@ -3632,7 +3632,27 @@ function ensureBankAccountSnapshotSupport(db) {
   `);
 }
 
+// v3.2.25 Billflow 自动化：银行对照表（银行代码 → 网银账单渠道 / 普通模板，一个银行代码可对多行）。
+//   owner_kind 为 channel / template，与余额管理的归属表示一致；不建外键（两类归属共用一列），
+//   渠道 / 模板被删除后该行在读取时判为失效。纯新增表，幂等。
+function ensureAutomationInstitutionBindingSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS automation_institution_bindings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      institution_code TEXT NOT NULL CHECK (length(trim(institution_code)) > 0),
+      owner_kind TEXT NOT NULL CHECK (owner_kind IN ('channel', 'template')),
+      owner_id INTEGER NOT NULL CHECK (owner_id > 0),
+      row_index INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_automation_institution_bindings_order
+      ON automation_institution_bindings(row_index, id);
+  `);
+}
+
 module.exports = {
+  ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
   ensureAccountMappingTemplateSupport,

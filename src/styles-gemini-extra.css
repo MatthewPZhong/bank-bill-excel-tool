@@ -294,6 +294,7 @@ td .muted { color: var(--muted); }
 }
 .balance-management-feedback { margin: 0 24px 10px; }
 .balance-management-pane .balance-seed-hint { padding: 0 24px 10px; }
+.balance-management-pane .balance-seed-hint[hidden] { display: none; }
 .balance-management-table-wrap {
   flex: 1;
   min-height: 0;
@@ -6401,3 +6402,88 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
 /* v3.2.19：币种框与同行大账号框（.mapping-text-input，40px）等高；补全层随外壳撑满 */
 .currency-big-account-card .big-account-currency-input-shell > .big-account-currency-input { height: 40px; }
 .currency-big-account-merchant-input { width: 100%; }
+
+/* =================== 设置 · AI设置（v3.2.25） =================== */
+.ai-settings-pane { height: 100%; }
+/* 页面左上角是小标题「自动化」，不另设页面大标题 */
+.ai-settings-section-heading { font-size: 16px; font-weight: 600; }
+.ai-settings-feedback { margin: 14px 0 0; }
+.automation-bindings-card { width: min(100%, 720px); }
+.automation-bindings-note {
+  margin: 0;
+  padding: 14px 28px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.automation-bindings-feedback { margin: 10px 28px 0; }
+.automation-bindings-table .automation-bindings-action-col {
+  width: 72px;
+  text-align: center;
+  white-space: nowrap;
+}
+.automation-bindings-actions-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* =================== 设置 · 余额管理【导入余额】确认弹窗（v3.2.25） =================== */
+.balance-import-card { width: min(100%, 980px); }
+.balance-import-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  padding: 14px 28px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.balance-import-summary {
+  padding: 8px 28px 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.balance-import-feedback { margin: 10px 28px 0; }
+.balance-import-table-wrap { max-height: 42vh; overflow: auto; }
+/* manager-card 的表格默认按固定布局、前两列 40% / 30%（见上方 .manager-card .data-table td:nth-child）；本表按内容分配列宽：
+   勾选、账期、币种、余额按内容收到最窄，账户号占余下宽度，都不换行；状态列固定比例、可换行。
+   选择器带 :nth-child 是为了不低于上面通用规则的优先级 */
+.balance-import-card .balance-import-table { width: 100%; table-layout: auto; }
+.balance-import-card .balance-import-table th:nth-child(n),
+.balance-import-card .balance-import-table td:nth-child(n) {
+  width: 1%;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.balance-import-card .balance-import-table th:nth-child(1),
+.balance-import-card .balance-import-table td:nth-child(1) { text-align: center; }
+.balance-import-card .balance-import-table th:nth-child(3),
+.balance-import-card .balance-import-table td:nth-child(3) { width: auto; }
+.balance-import-card .balance-import-table th:nth-child(6),
+.balance-import-card .balance-import-table td:nth-child(6) {
+  width: 42%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.balance-import-table tr[data-status="same"] td { color: var(--muted); }
+.balance-import-table tr[data-status="replace"] .balance-import-status-cell { color: var(--danger, #c0392b); }
+.balance-import-table .balance-import-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--muted);
+}
+.balance-import-blocked {
+  margin: 12px 28px 0;
+  max-height: 18vh;
+  overflow: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.balance-import-blocked-title { font-weight: 600; }
+/* 【确认导入】【取消】在弹窗右下角，确认在左 */
+.balance-import-card .balance-import-actions { justify-content: flex-end; }
+.balance-import-blocked ul { margin: 4px 0 0; padding-left: 18px; }
+.balance-import-blocked li { overflow-wrap: anywhere; }

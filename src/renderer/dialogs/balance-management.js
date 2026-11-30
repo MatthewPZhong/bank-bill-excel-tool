@@ -319,6 +319,153 @@
       return overlay;
     }
 
+    // v3.2.25【导入余额】确认弹窗：列出文件里属于所选渠道 / 模板的余额（账期、账户号、币种、余额）与导入后的变化，
+    //   用户确认后整批写入。「新增」「替换」行可逐行取消；「相同」行不导入。写入的值取自 Main 预检时读到的文件，
+    //   这里只带回 token 与勾选的行号。onImported：写入成功、弹窗关闭后由余额管理页刷新列表。
+    const IMPORT_BLOCKED_PREVIEW_LIMIT = 50;
+    function createBalanceImportConfirmDialog({ owner, ownerLabel, preview, onImported }) {
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card manager-card balance-import-card';
+      const rows = Array.isArray(preview.rows) ? preview.rows : [];
+      const blocked = Array.isArray(preview.blocked) ? preview.blocked : [];
+      const selectable = rows.filter((row) => row.status !== 'same');
+      const statusText = (row) => {
+        if (row.status === 'add') return '新增';
+        if (row.status === 'same') return '相同，不导入';
+        const previous = row.previous || {};
+        const original = previous.originalBalance !== undefined && previous.originalBalance !== previous.endBalance
+          ? `（银行原值 ${previous.originalBalance}）` : '';
+        return `替换：原余额 ${previous.endBalance}${original}，${previous.generationMethodLabel || ''}`;
+      };
+      const skippedNotes = [
+        ...(preview.foreignRowCount
+          ? [`${preview.foreignRowCount} 行的银行名 / 开户地不是「${preview.bankName || '(空)'} / ${preview.location || '(空)'}」，未导入`]
+          : []),
+        ...(preview.skippedRowCount ? [`${preview.skippedRowCount} 行缺银行账户号、账单日期或期末余额，已跳过`] : [])
+      ];
+      const blockedShown = blocked.slice(0, IMPORT_BLOCKED_PREVIEW_LIMIT);
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">导入余额</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="balance-import-meta">
+          <span>渠道：${escapeHtml(ownerLabel)}</span>
+          <span>文件：${escapeHtml(preview.fileName || '')}</span>
+        </div>
+        <div class="balance-import-summary" data-role="balance-import-summary"></div>
+        <div class="template-center-feedback balance-import-feedback" data-role="balance-import-feedback" role="alert" hidden></div>
+        <div class="table-wrapper balance-import-table-wrap">
+          <table class="data-table balance-import-table">
+            <thead>
+              <tr>
+                <th class="balance-import-check-cell"><input type="checkbox" data-role="balance-import-check-all" aria-label="全选" /></th>
+                <th>账期</th>
+                <th>账户号</th>
+                <th>币种</th>
+                <th>余额</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>${rows.map((row) => `
+              <tr data-status="${escapeHtml(row.status)}">
+                <td class="balance-import-check-cell">${row.status === 'same' ? ''
+                  : `<input type="checkbox" data-role="balance-import-check" value="${escapeHtml(String(row.id))}" aria-label="导入第 ${escapeHtml(String(row.rowNumber))} 行" checked />`}</td>
+                <td>${escapeHtml(row.billDate)}</td>
+                <td>${escapeHtml(row.merchantId)}</td>
+                <td>${escapeHtml(row.currency)}</td>
+                <td>${escapeHtml(String(row.endBalance))}</td>
+                <td class="balance-import-status-cell">${escapeHtml(statusText(row))}</td>
+              </tr>`).join('')}${rows.length ? '' : '<tr><td class="balance-import-empty" colspan="6">文件里没有可导入到本渠道的余额</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        ${blocked.length || skippedNotes.length ? `
+        <div class="balance-import-blocked" data-role="balance-import-blocked">
+          <div class="balance-import-blocked-title">未导入${blocked.length ? `（${blocked.length} 项需处理）` : ''}</div>
+          <ul>
+            ${blockedShown.map((item) => `<li>第 ${escapeHtml(item.rowNumbers.join('、'))} 行 ${escapeHtml([item.billDate, item.merchantId, item.currency].filter(Boolean).join(' '))}：${escapeHtml(item.reason)}</li>`).join('')}
+            ${blocked.length > blockedShown.length ? `<li>其余 ${blocked.length - blockedShown.length} 项未列出</li>` : ''}
+            ${skippedNotes.map((note) => `<li>${escapeHtml(note)}</li>`).join('')}
+          </ul>
+        </div>` : ''}
+        <div class="dialog-actions balance-import-actions">
+          <button class="primary-btn small" type="button" data-action="confirm-import">确认导入</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>`;
+
+      const feedbackEl = dialog.querySelector('[data-role="balance-import-feedback"]');
+      const summaryEl = dialog.querySelector('[data-role="balance-import-summary"]');
+      const confirmButton = dialog.querySelector('[data-action="confirm-import"]');
+      const checkAll = dialog.querySelector('[data-role="balance-import-check-all"]');
+      const checks = Array.from(dialog.querySelectorAll('[data-role="balance-import-check"]'));
+      const statusById = new Map(selectable.map((row) => [String(row.id), row.status]));
+      let voided = !preview.token || !selectable.length;
+
+      function showFeedback(message) {
+        const text = String(message || '').trim();
+        feedbackEl.hidden = !text;
+        feedbackEl.textContent = text;
+      }
+
+      function selectedIds() {
+        return checks.filter((check) => check.checked).map((check) => Number(check.value));
+      }
+
+      function refresh() {
+        const picked = checks.filter((check) => check.checked);
+        const addPicked = picked.filter((check) => statusById.get(check.value) === 'add').length;
+        const replacePicked = picked.length - addPicked;
+        summaryEl.textContent = `将导入 ${picked.length} 条：新增 ${addPicked} 条，替换 ${replacePicked} 条`
+          + `（文件中可新增 ${preview.addCount || 0} 条、可替换 ${preview.replaceCount || 0} 条，相同 ${preview.sameCount || 0} 条不导入）。`
+          + '导入的余额按银行原值使用，生成方式为「人工录入」。';
+        checkAll.checked = checks.length > 0 && picked.length === checks.length;
+        checkAll.indeterminate = picked.length > 0 && picked.length < checks.length;
+        checkAll.disabled = voided || !checks.length;
+        confirmButton.disabled = voided || !picked.length;
+      }
+
+      const writeScope = createDialogWriteScope(overlay, dialog);
+      const close = () => modalBridge.closeModal(overlay, { status: 'cancelled', reason: 'cancel' });
+      dialog.querySelector('.icon-close').addEventListener('click', close);
+      dialog.querySelector('[data-action="cancel"]').addEventListener('click', close);
+      checkAll.addEventListener('change', () => {
+        checks.forEach((check) => { check.checked = checkAll.checked; });
+        refresh();
+      });
+      checks.forEach((check) => check.addEventListener('change', refresh));
+      confirmButton.addEventListener('click', async () => {
+        const rowIds = selectedIds();
+        if (voided || !rowIds.length) return;
+        showFeedback('');
+        const handle = writeScope.begin();
+        if (!handle) return;
+        let result;
+        try {
+          result = await api.balanceSeeds.importApply({ token: preview.token, owner, rowIds });
+        } catch (error) {
+          result = { status: 'error', message: errorText(error, '导入余额失败') };
+        } finally { writeScope.finish(handle); }
+        if (!writeScope.isCurrent(handle)) return;
+        if (result && result.status === 'success') {
+          modalBridge.closeModal(overlay, { status: 'submitted', value: result });
+          if (typeof onImported === 'function') onImported(result);
+          return;
+        }
+        // 预检结果已作废（余额管理里的记录变了、余额文件读不出等）：不能再确认，重新导入
+        voided = true;
+        checks.forEach((check) => { check.disabled = true; });
+        showFeedback((result && result.message) || '导入余额失败');
+        refresh();
+      });
+
+      if (voided) checks.forEach((check) => { check.disabled = true; });
+      refresh();
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
     // footer：设置底栏里留给余额管理的槽（【余额附加值】与翻页放在这里，与【返回】同一行）；未提供时放在 pane 末尾。
     function mountBalanceManagement(pane, { getParentHandle, footer = null }) {
       const state = {
@@ -382,6 +529,7 @@
       if (!footer) actionsEl.className = 'balance-management-actions';
       actionsEl.innerHTML = `
         <div class="balance-management-actions-main">
+          <button class="secondary-btn small" type="button" data-action="balance-import">导入余额</button>
           <button class="secondary-btn small" type="button" data-action="balance-addon">余额附加值</button>
         </div>
         <div class="balance-seed-pager" data-role="balance-seed-pager" hidden>
@@ -397,6 +545,7 @@
       const tbody = pane.querySelector('tbody');
       const accountButton = pane.querySelector('[data-role="balance-seed-account"]');
       const currencySelect = pane.querySelector('[data-role="balance-seed-currency"]');
+      const importButton = actionsEl.querySelector('[data-action="balance-import"]');
       const addonButton = actionsEl.querySelector('[data-action="balance-addon"]');
       const pagerEl = actionsEl.querySelector('[data-role="balance-seed-pager"]');
       const pageEl = actionsEl.querySelector('[data-role="balance-seed-page"]');
@@ -513,6 +662,8 @@
         currencySelect.disabled = !state.accountFilter || state.busy;
         // 余额读取期间不开放：账号候选要用本渠道的余额记录，此时 state.records 还是上一个渠道的
         addonButton.disabled = !state.key || state.busy || state.loading;
+        // 【导入余额】同样等余额列表读完：导入后要刷新的是本渠道的列表
+        importButton.disabled = !state.key || state.busy || state.loading;
       }
 
       function closeAccountPanel() {
@@ -616,21 +767,15 @@
         return Math.max(1, Math.ceil(visibleRecords().length / PAGE_LIMIT));
       }
 
+      // 标题下的提示行只在表格没有内容可显示时出现（没有渠道 / 模板、读取中、读取失败）；
+      //   余额读出来后不显示（v3.2.25 去掉原来的「共 N 条。余额文件 …」备注）。
       function renderHint() {
-        if (!state.key) {
-          hintEl.textContent = '暂无渠道或模板';
-          return;
-        }
-        if (state.loading) {
-          hintEl.textContent = '正在读取余额…';
-          return;
-        }
-        if (state.loadError) {
-          hintEl.textContent = state.loadError;
-          return;
-        }
-        const fileName = state.owner ? state.owner.seedFileName : '';
-        hintEl.textContent = `共 ${visibleRecords().length} 条。余额文件 balance-seeds/${fileName} 按名称的银行段存放，生成账单时按账户号与币种读取；修改后的余额按「人工录入」处理。`;
+        let text = '';
+        if (!state.key) text = '暂无渠道或模板';
+        else if (state.loading) text = '正在读取余额…';
+        else if (state.loadError) text = state.loadError;
+        hintEl.textContent = text;
+        hintEl.hidden = !text;
       }
 
       function createEmptyRow(text) {
@@ -892,6 +1037,43 @@
         pushChild(() => createBalanceAddonManagerDialog({ templateName: option.label, bigAccounts: accounts }));
       }
 
+      // 【导入余额】：选「银行原始日终余额信息」→ Main 预检 → 确认弹窗 → 整批写入 → 刷新本页列表。
+      async function openBalanceImport() {
+        const option = state.optionByKey.get(state.key);
+        if (!option || state.busy || state.loading) return;
+        const handle = paneWriteScope.begin();
+        if (!handle) return;
+        const visitId = state.visitId;
+        let result;
+        try {
+          result = await api.balanceSeeds.importPreview(option.owner);
+        } catch (error) {
+          result = { status: 'error', message: errorText(error, '读取余额文件失败') };
+        } finally { paneWriteScope.finish(handle); }
+        // 选文件、读取期间切到了设置的其他栏或换了渠道：不在别处弹出本次导入的确认
+        if (!paneWriteScope.isCurrent(handle) || !state.active || state.visitId !== visitId || state.key !== option.key) return;
+        if (!result || result.status === 'cancelled') return;
+        if (result.status !== 'success') {
+          const message = result.message || '读取余额文件失败';
+          showFeedback(message, 'error');
+          const detail = Array.isArray(result.detailLines) ? result.detailLines.filter(Boolean) : [];
+          pushAlert([message, ...detail].map((line) => escapeHtml(line)).join('<br>'));
+          return;
+        }
+        pushChild(() => createBalanceImportConfirmDialog({
+          owner: option.owner,
+          ownerLabel: option.label,
+          preview: result,
+          onImported: (applied) => {
+            if (!alive() || !state.active || state.visitId !== visitId) return;
+            showFeedback(applied.backupLeft
+              ? `${applied.message}；导入前的备份未能删除，已保留在余额种子目录`
+              : applied.message, 'success');
+            if (state.key === option.key) loadSeeds({ keepFeedback: true });
+          }
+        }));
+      }
+
       ownerSelect.addEventListener('change', () => {
         state.key = ownerSelect.value;
         closeAccountPanel();
@@ -910,6 +1092,7 @@
         state.currencyFilter = currencySelect.value;
         applyFilterChange();
       });
+      importButton.addEventListener('click', () => { openBalanceImport(); });
       addonButton.addEventListener('click', () => { openBalanceAddon(); });
       previousButton.addEventListener('click', () => {
         state.page = Math.max(0, state.page - 1);

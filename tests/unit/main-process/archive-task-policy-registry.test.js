@@ -113,11 +113,14 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   assert.deepEqual(expected, actual);
   // v3.2.22：去掉「账号顺序固定」删除 big-account-mode/order 的 load/save（no-file 54 → 52、exclude 119 → 117）
   // v3.2.24「余额校验」模式：balance-check:import（exclude 117 → 118）、balance-check:run / export（support 16 → 18）
-  assert.equal(actual.length, 234);
+  // v3.2.25 Billflow 自动化：automation:get-settings / list-bindings / open-log / set-enabled（exclude 118 → 122）、
+  //   automation:save-bindings（support 18 → 19）
+  // v3.2.25 余额管理【导入余额】：balance-seed:import-preview（exclude 122 → 123）、balance-seed:import-apply（support 19 → 20）
+  assert.equal(actual.length, 241);
   assert.equal(registry.channels('reserve').length, 46);
   assert.equal(registry.channels('no-file').length, 52);
-  assert.equal(registry.channels('exclude').length, 118);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 18);
+  assert.equal(registry.channels('exclude').length, 123);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 20);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));
   assert.ok(SUPPORT_ACTION_POLICIES.some((policy) => policy.channel === 'template:update-headers'));
@@ -235,15 +238,15 @@ test('46 file 与 52 no-file mutation 逐项显式分类且精确闭合', () => 
   const excludeChannels = new Set(excludeInventory);
   assert.equal(fileChannels.size, 46);
   assert.equal(noFileChannels.size, 52);
-  assert.equal(excludeInventory.length, 118);
-  assert.equal(excludeChannels.size, 118);
+  assert.equal(excludeInventory.length, 123);
+  assert.equal(excludeChannels.size, 123);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 118);
-  assert.equal(registry.list().length, 46 + 52 + 118);
+  assert.equal(registry.channels('exclude').length, 123);
+  assert.equal(registry.list().length, 46 + 52 + 123);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-lightness'));

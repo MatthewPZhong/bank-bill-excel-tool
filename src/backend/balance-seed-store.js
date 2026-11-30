@@ -44,6 +44,24 @@ function formatBalanceSeedGenerationMethod(generationMethod) {
   return BALANCE_SEED_GENERATION_METHOD_LABELS[value] || value;
 }
 
+// v3.2.25 Billflow 自动化的无交易结转（spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.6、A5）：
+//   结转记录的生成方式仍持久化为「通过发生额计算」（资金口径相同：含余额附加值、使用时扣回、不作断档锚点），另带
+//   carryForward 标记供界面显示「自动结转」。不新增持久化的生成方式取值：旧版本读到未知取值会当成人工录入，附加值重复叠加。
+//   标记只在为 true 时读出、写入；记录被生成、修改覆盖后不再带标记。
+const BALANCE_SEED_CARRY_FORWARD_LABEL = '自动结转';
+
+function isCarryForwardSeedRecord(record) {
+  return Boolean(record) && record.carryForward === true
+    && String(record.generationMethod === null || record.generationMethod === undefined ? '' : record.generationMethod).trim()
+      === BALANCE_SEED_GENERATION_METHODS.calculated;
+}
+
+// 余额管理界面显示的生成方式：结转记录显示「自动结转」，其余同 formatBalanceSeedGenerationMethod。
+function formatBalanceSeedRecordMethod(record) {
+  if (isCarryForwardSeedRecord(record)) return BALANCE_SEED_CARRY_FORWARD_LABEL;
+  return formatBalanceSeedGenerationMethod(record && record.generationMethod);
+}
+
 function sanitizeFileName(value) {
   return String(value || '')
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
@@ -112,7 +130,9 @@ function toBalanceSeedRecord(record) {
     endBalance: parseNumericValue(record.endBalance),
     templateName: normalizeCell(record.templateName),
     generationMethod: normalizeCell(record['生成方式'] || record.generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-    updatedAt: normalizeCell(record.updatedAt)
+    updatedAt: normalizeCell(record.updatedAt),
+    // v3.2.25：自动化无交易结转的标记（读取与无损读取共用；写回时只在生成方式为「通过发生额计算」时保留）
+    ...(record.carryForward === true ? { carryForward: true } : {})
   };
 }
 
@@ -160,7 +180,11 @@ function normalizeBalanceSeedRecords(records) {
       endBalance: parseNumericValue(record.endBalance),
       templateName: normalizeCell(record.templateName),
       '生成方式': normalizeCell(record.generationMethod || record['生成方式']) || BALANCE_SEED_GENERATION_METHODS.manual,
-      updatedAt: normalizeCell(record.updatedAt)
+      updatedAt: normalizeCell(record.updatedAt),
+      ...(record.carryForward === true
+        && (normalizeCell(record.generationMethod || record['生成方式']) === BALANCE_SEED_GENERATION_METHODS.calculated)
+        ? { carryForward: true }
+        : {})
     }))
     .filter((record) => record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null)
     .sort((left, right) => {
@@ -830,7 +854,7 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
   return { filePath, backupLeftPath: removeBackup() ? '' : backupPath };
 }
 
-// 批量补入（v3.2.24 余额校验）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
+// 批量补入（v3.2.24 余额校验；v3.2.25 自动化无交易结转）：整份文件读一次、写一次。只追加文件里没有的 账号 + 币种 + 日期，已有记录原样保留；
 //   写入前按 readBalanceSeedRecordsStrict 确认文件读得回来。返回 { filePath, written, existing, spellingConflicts, backupLeftPath }：
 //   written 为实际追加的记录；existing 为 [{ incoming, record, recordCount, records }]——写入时文件里已有同键记录（读取比对之后被
 //   别处写入，或本批内重复）的不覆盖，交回调用方按已有记录处理；recordCount 为文件里该键的记录条数（大于 1 时 record
@@ -838,14 +862,17 @@ function commitBalanceSeedRecords(storageRoot, bankName, records, { expectedCont
 //   币种写法按本次重读到的文件确定（release/v3.2.24 Codex 审查第 5 轮 P2 ⚠️ 资金口径）：该账号（同一账号、大写后相同的币种）
 //   已有记录只有一种写法时沿用它（制作网银账单按币种原文分账户），没有已有记录时用传入的写法；有多种写法时不写，放进
 //   spellingConflicts（[{ incoming, spellings }]）交回调用方。
+//   exactCurrency（v3.2.25 自动化无交易结转，合入 release/v3.2.24 时加）：按币种原文查重、按传入的写法写入，不沿用、不判冲突——
+//   结转按制作网银账单的口径逐账户（币种原文）补缺日，usd 与 USD 是两个账户，各自的缺日都要补上。
 //   落盘见 commitBalanceSeedRecords：写入中途失败时原有余额仍可恢复；落盘前文件被改动时不写；backupLeftPath 为
 //   已写完但没能删除的备份（没有时为 ''）。
-function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod } = {}) {
+function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords, { generationMethod, exactCurrency = false } = {}) {
   const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
   // 币种按大写比较，与余额校验的比对同一口径（已有 usd 记录时不再补 USD，release/v3.2.24 Codex 审查第 2 轮 P1）；写入的记录保留原写法
-  const keyOf = (record) => JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase(), record.billDate]);
+  const currencyKeyOf = (record) => (exactCurrency ? String(record.currency ?? '') : String(record.currency ?? '').toUpperCase());
+  const keyOf = (record) => JSON.stringify([record.merchantId, currencyKeyOf(record), record.billDate]);
   const recordsByKey = new Map();
-  const accountKeyOf = (record) => JSON.stringify([record.merchantId, String(record.currency ?? '').toUpperCase()]);
+  const accountKeyOf = (record) => JSON.stringify([record.merchantId, currencyKeyOf(record)]);
   const spellingsByAccount = new Map();
   const noteRecord = (record) => {
     if (!recordsByKey.has(keyOf(record))) recordsByKey.set(keyOf(record), []);
@@ -867,7 +894,9 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
       endBalance: parseNumericValue(incoming.endBalance),
       templateName: normalizeCell(incoming.templateName),
       generationMethod: normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual,
-      updatedAt
+      updatedAt,
+      // v3.2.25：自动化无交易结转补入的记录带 carryForward 标记（只在生成方式为「通过发生额计算」时写入文件）
+      ...(incoming.carryForward === true ? { carryForward: true } : {})
     };
     if (normalizedRecord.merchantId === '' || normalizedRecord.billDate === '' || !Number.isFinite(normalizedRecord.endBalance)) {
       throw new TypeError('补入的余额记录缺账户号、日期，或余额不是有限数值');
@@ -896,7 +925,82 @@ function appendMissingBalanceSeedRecords(storageRoot, bankName, incomingRecords,
   return { filePath, written, existing, spellingConflicts, backupLeftPath };
 }
 
+// 整批导入（v3.2.25 余额管理【导入余额】）：整份文件无损读取一次、写一次，要么全部写入、要么一条不写。
+//   entries：[{ merchantId, currency, billDate, endBalance, templateName, expected }]
+//     expected 为 null：预检时文件里没有这个 账号 + 币种 + 日期（新增）；
+//     expected 为 { endBalance, generationMethod, templateName, updatedAt }：预检时看到的已有记录（替换）。
+//   写入前逐条核对：新增的键现在已有记录、替换的记录已不是预检时的那一条（或同键有多条）即冲突。有任何一条冲突时整批
+//   不写，返回 conflicts（用户确认的是预检时的内容，不在变化后的文件上部分写入）。
+//   返回 { filePath, added, replaced: [{ previous, record }], conflicts: [{ entry, record }], backupLeftPath }。
+//   落盘见 commitBalanceSeedRecords：先备份再原地改写，读取之后文件被改动时不写（按被改动报错）。
+function importBalanceSeedRecords(storageRoot, bankName, entries, { generationMethod, now = new Date() } = {}) {
+  const { records, content } = readBalanceSeedFileStrict(storageRoot, bankName);
+  const filePath = getBalanceSeedFilePath(storageRoot, bankName);
+  const keyOf = (record) => JSON.stringify([record.merchantId, record.currency, record.billDate]);
+  const indexesByKey = new Map();
+  records.forEach((record, index) => {
+    const key = keyOf(record);
+    if (!indexesByKey.has(key)) indexesByKey.set(key, []);
+    indexesByKey.get(key).push(index);
+  });
+  const updatedAt = now.toISOString();
+  const method = normalizeCell(generationMethod) || BALANCE_SEED_GENERATION_METHODS.manual;
+  const nextRecords = records.slice();
+  const added = [];
+  const replaced = [];
+  const conflicts = [];
+  const seen = new Set();
+
+  (Array.isArray(entries) ? entries : []).forEach((entry) => {
+    const record = {
+      merchantId: normalizeCell(entry && entry.merchantId),
+      currency: normalizeCell(entry && entry.currency),
+      billDate: normalizeCell(entry && entry.billDate),
+      endBalance: parseNumericValue(entry && entry.endBalance),
+      templateName: normalizeCell(entry && entry.templateName),
+      generationMethod: method,
+      updatedAt
+    };
+    if (record.merchantId === '' || record.billDate === '' || !Number.isFinite(record.endBalance)) {
+      throw new TypeError('导入的余额记录缺账户号、日期，或余额不是有限数值');
+    }
+    const key = keyOf(record);
+    if (seen.has(key)) throw new TypeError('导入的余额记录里同一账户号、币种、日期出现多次');
+    seen.add(key);
+    const indexes = indexesByKey.get(key) || [];
+    const expected = entry.expected && typeof entry.expected === 'object' ? entry.expected : null;
+    if (!expected) {
+      if (indexes.length) {
+        conflicts.push({ entry, record: records[indexes[0]] });
+        return;
+      }
+      nextRecords.push(record);
+      added.push(record);
+      return;
+    }
+    const current = indexes.length === 1 ? records[indexes[0]] : null;
+    const unchanged = current
+      && current.endBalance === parseNumericValue(expected.endBalance)
+      && current.generationMethod === normalizeCell(expected.generationMethod)
+      && current.templateName === normalizeCell(expected.templateName)
+      && current.updatedAt === normalizeCell(expected.updatedAt);
+    if (!unchanged) {
+      conflicts.push({ entry, record: indexes.length ? records[indexes[0]] : null });
+      return;
+    }
+    nextRecords[indexes[0]] = record;
+    replaced.push({ previous: current, record });
+  });
+
+  if (conflicts.length || (!added.length && !replaced.length)) {
+    return { filePath, added: [], replaced: [], conflicts, backupLeftPath: '' };
+  }
+  const committed = commitBalanceSeedRecords(storageRoot, bankName, nextRecords, { expectedContent: content });
+  return { filePath: committed.filePath, added, replaced, conflicts, backupLeftPath: committed.backupLeftPath };
+}
+
 module.exports = {
+  BALANCE_SEED_CARRY_FORWARD_LABEL,
   BALANCE_SEED_GENERATION_METHODS,
   ORIGINAL_VALUE_SEED_GENERATION_METHODS,
   appendMissingBalanceSeedRecords,
@@ -905,7 +1009,10 @@ module.exports = {
   describeOriginalValueSeedSource,
   findPreviousBalanceSeed,
   formatBalanceSeedGenerationMethod,
+  importBalanceSeedRecords,
   isLosslessDecimalText,
+  formatBalanceSeedRecordMethod,
+  isCarryForwardSeedRecord,
   isOriginalValueSeedMethod,
   getBalanceSeedBackupPath,
   getBalanceSeedPendingBackupPath,
