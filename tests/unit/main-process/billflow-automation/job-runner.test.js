@@ -719,6 +719,30 @@ test('新投递的 request.json 暂时读不出来（系统错误）：不记失
   assert.equal(readResult(context.root).status, 'ok');
 });
 
+test('新投递的 request.json 暂时读不出来：等待之前先让上一次的回执失效，不让旧的成功回执一直留在 outbox', async (t) => {
+  const context = setup(t);
+  deliver(context.root);
+  let unreadable = false;
+  const io = { ...context.exchangeIo, readRequestText: (...args) => {
+    if (unreadable) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return context.exchangeIo.readRequestText(...args);
+  } };
+  const { runner, logs } = customRunner(context, { exchangeIo: io, runTask: balanceOnlyTask() });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.ok(outbox(context.root).includes('DONE'));
+  redeliver(context.root);
+  unreadable = true;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'pending' });
+  assert.deepEqual(outbox(context.root).filter((name) => name === 'DONE' || name === 'result.json'), [], '上一次的回执已失效');
+  assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'ok', '上一次的结论与余额标记仍在账本里');
+  assert.equal(logs.filter((entry) => entry.event === 'request.json 暂时读不出来').length, 1);
+  // 读得出之后（内容没变、产物还在）补写回执；之后同一次投递再读不出来时重新记一次日志（等待记录已清掉）
+  unreadable = false;
+  assert.deepEqual(await runner.processFolder(FOLDER, context.root), { status: 'reissued' });
+  assert.equal(readResult(context.root).status, 'ok');
+});
+
 test('内容相同的重新投递、补写回执失败：记下这次投递，下一轮直接按账本补写，不再读取输入', async (t) => {
   const context = setup(t);
   deliver(context.root);

@@ -132,7 +132,15 @@ function createBillflowAutomation({
   }
 
   // 勾选即开始、取消即停止；取消时正在处理的任务跑完（或回滚）后才返回。
-  async function setEnabled(enabled) {
+  //   开关操作逐个执行：停用还在等当前任务结束时又来一次启用，交叉执行会留下“设置是停用、监听还在跑”。
+  let toggleQueue = Promise.resolve();
+  function setEnabled(enabled) {
+    const run = toggleQueue.then(() => applyEnabled(enabled));
+    toggleQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function applyEnabled(enabled) {
     const next = enabled === true;
     if (next) {
       // 启用：先保存再开始（保存不了就不开始）
@@ -143,7 +151,14 @@ function createBillflowAutomation({
       const wasRunning = watcher.isRunning();
       await watcher.stop();
       if (wasRunning) log.append({ level: 'info', event: '停用自动化' });
-      database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
+      try {
+        database.setSetting(AUTOMATION_ENABLED_SETTING, 'false');
+      } catch (_error) {
+        // 监听已经停了、设置还是“启用”：如实告诉界面，不让人以为仍在收件，或以为重启后也不会再开始
+        const message = '「启用」的取消未能保存：本次运行内已停止监听，重启应用后会再次开始。请稍后再取消勾选一次';
+        log.append({ level: 'error', event: '停用未能保存', details: [message] });
+        return { status: 'error', message, enabled: isEnabled(), running: watcher.isRunning() };
+      }
     }
     return { status: 'success', enabled: isEnabled() };
   }

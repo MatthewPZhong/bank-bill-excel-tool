@@ -203,9 +203,10 @@ function createJobRunner({
     return { status: 'error' };
   }
 
-  // 上一次的回执暂时删不掉、request.json 暂时读不出来的投递（同一次投递只记一次日志）。
-  const invalidateWaiting = new Set();
-  const requestWaiting = new Set();
+  // 上一次的回执暂时删不掉、request.json 暂时读不出来的投递（同一次投递只记一次日志）：文件夹名 → 正在等待的那次 READY。
+  //   每个文件夹只留一条，等到了（或换了新的投递）就清掉，长期运行不积累。
+  const invalidateWaiting = new Map();
+  const requestWaiting = new Map();
 
   // 处理一个任务文件夹；返回 { status: 'skipped' | 'ok' | 'reissued' | 'pending' | 'error', fatal? }。
   async function processFolder(folderName, root) {
@@ -223,6 +224,7 @@ function createJobRunner({
       requestError = error;
       requestUnreadable = !(error instanceof AutomationTaskError);
     }
+    if (!requestUnreadable) requestWaiting.delete(folderName);
     if (!requestError) {
       try {
         request = parseRequest(requestText, { folderName });
@@ -260,34 +262,20 @@ function createJobRunner({
       // 产物不在了：要重新处理；request.json 读不出来时等下一轮
       if (requestError) return { status: 'pending' };
     }
-    if (requestUnreadable) {
-      // 这次投递还没有结论而 request.json 暂时读不出来：不处理、不记结论、不动 outbox，下一轮再读（同一次投递只记一次日志）
-      const waitingKey = `${folderName}|${readyMtimeMs}`;
-      if (!requestWaiting.has(waitingKey)) {
-        requestWaiting.add(waitingKey);
-        log.append({
-          folder: folderName,
-          level: 'warning',
-          event: 'request.json 暂时读不出来',
-          details: ['文件可能被占用，本次投递暂不处理，之后每一轮重试']
-        });
-      }
-      return { status: 'pending' };
-    }
     // 新的投递（READY 变了）：先让上一次的回执失效，再做耗时的复制与核对。删不掉（对方正在读、文件被占用）时这一轮
-    //   不处理也不记结论，下一轮重试——记成已结束的话，旧的 DONE 与成功回执会一直留在 outbox 里被当成这次的结果
+    //   不处理也不记结论，下一轮重试——记成已结束的话，旧的 DONE 与成功回执会一直留在 outbox 里被当成这次的结果。
+    //   放在“request.json 暂时读不出来”的等待之前：等待可能持续很久，这期间不能让上一次的成功回执一直留着
     if (!sameDelivery) {
-      const waitingKey = `${folderName}|${readyMtimeMs}`;
       try {
         exchangeIo.invalidateResult(root, folderName);
-        invalidateWaiting.delete(waitingKey);
+        invalidateWaiting.delete(folderName);
       } catch (error) {
         // 路径本身不对（outbox 里与任务同名的不是文件夹、里面有文件夹等）不是等一等就能好的：按任务失败记下并写明原因
         if (error instanceof AutomationTaskError) {
           return recordFailure({ root, folderName, key, readyMtimeMs, fingerprint: '', request, error, entry });
         }
-        if (!invalidateWaiting.has(waitingKey)) {
-          invalidateWaiting.add(waitingKey);
+        if (invalidateWaiting.get(folderName) !== readyMtimeMs) {
+          invalidateWaiting.set(folderName, readyMtimeMs);
           log.append({
             ...taskLogContext(folderName, request),
             level: 'warning',
@@ -297,6 +285,19 @@ function createJobRunner({
         }
         return { status: 'pending' };
       }
+    }
+    if (requestUnreadable) {
+      // 这次投递还没有结论而 request.json 暂时读不出来：不处理、不记结论，下一轮再读（同一次投递只记一次日志）
+      if (requestWaiting.get(folderName) !== readyMtimeMs) {
+        requestWaiting.set(folderName, readyMtimeMs);
+        log.append({
+          folder: folderName,
+          level: 'warning',
+          event: 'request.json 暂时读不出来',
+          details: ['文件可能被占用，本次投递暂不处理，之后每一轮重试']
+        });
+      }
+      return { status: 'pending' };
     }
 
     if (requestError) {
