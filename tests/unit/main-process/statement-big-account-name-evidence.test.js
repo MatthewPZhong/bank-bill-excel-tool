@@ -43,10 +43,12 @@ const BIG_ACCOUNTS = [
 //   contentBridgeClearingIds：表头上方的内容经账户映射换出的全部清结算账号
 function createEntry(filePath, {
   contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
-  unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], contentBridgeClearingIds = []
+  unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], contentBridgeClearingIds = [],
+  issues = null
 } = {}) {
   const detailRows = [['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['', '', '', '100'], [...mappedAccount, '10', '']];
   detailRows.rowMetas = [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }];
+  if (issues) detailRows.issues = issues;
   Object.defineProperty(detailRows, 'bigAccountRecognitionBasis', {
     enumerable: false,
     value: Object.freeze({
@@ -74,7 +76,8 @@ function selectionRow(entry, index, fileBlockOrdinal = 0) {
   };
 }
 
-function loadEvidenceBuilder({ currencyCodes = ['USD', 'EUR', 'JPY'] } = {}) {
+// channelScopedBigAccounts：指定模板导入时所选模板所属渠道的候选（缺省即所选模板自身的大账号）
+function loadEvidenceBuilder({ currencyCodes = ['USD', 'EUR', 'JPY'], channelScopedBigAccounts = null } = {}) {
   const findMatch = loadFunction('findBigAccountMatchInRows', ['normalizeCell', 'matchMerchantIds'], [normalize, matchMerchantIds]);
   const identifyFromBasis = loadFunction('identifyAccountsFromRecognitionBasis', ['findBigAccountMatchInRows'], [findMatch]);
   const findBridge = loadFunction('findSelfInputBigAccountBridge', ['normalizeCell', 'matchMerchantIds'], [normalize, matchMerchantIds]);
@@ -82,12 +85,14 @@ function loadEvidenceBuilder({ currencyCodes = ['USD', 'EUR', 'JPY'] } = {}) {
     'buildBigAccountOrderEvidence',
     [
       'path', 'normalizeCell', 'expandBigAccountConfigurations', 'identifyAccountsFromRecognitionBasis',
-      'findSelfInputBigAccountBridge', 'matchMerchantIds', 'recognizeBigAccountFromNameSources', 'getAvailableCurrencyCodes'
+      'findSelfInputBigAccountBridge', 'matchMerchantIds', 'recognizeBigAccountFromNameSources', 'getAvailableCurrencyCodes',
+      'resolveChannelScopedBigAccounts'
     ],
     [
       path, normalize, normalizeMaintainedBigAccounts, identifyFromBasis,
       findBridge, matchMerchantIds, recognizeBigAccountFromNameSources,
-      () => currencyCodes.map((code) => ({ code }))
+      () => currencyCodes.map((code) => ({ code })),
+      (_template, ownBigAccounts) => channelScopedBigAccounts || ownBigAccounts
     ]
   );
 }
@@ -221,7 +226,7 @@ test('v3.2.25 顺序证据：表头上方有无法核对原值的长数字时不
   assert.equal(buildAssignments(context, evidence), null);
 });
 
-test('v3.2.25 顺序证据（Codex 第 2 轮）：内容里另有账号、行里已映射出账号或币种、长数字没有原文时不采用名称结果', () => {
+test('v3.2.25 顺序证据：内容里另有账号、行里已映射出账号或币种、长数字无法核对时不采用名称结果', () => {
   const buildEvidence = loadEvidenceBuilder();
   const clean = createEntry('/private/in/7654321_EUR.xlsx');
   const cases = [
@@ -234,7 +239,11 @@ test('v3.2.25 顺序证据（Codex 第 2 轮）：内容里另有账号、行里
     // 表头上方的内容经账户映射换出过另一个账号（定稿后的识别依据里已不是首选）
     ['内容经账户映射换出过另一个账号', createEntry('/private/c5/1234567_USD.xlsx', { contentBridgeClearingIds: ['1234567', '7654321'] })],
     // 没有原文的 16 位数字：仍是安全整数，但 Excel 可能已按 15 位精度存储
-    ['没有原文的 16 位数字', createEntry('/private/c6/1234567_USD.xlsx', { longNumberWindows: [0] })]
+    ['没有原文的 16 位数字', createEntry('/private/c6/1234567_USD.xlsx', { longNumberWindows: [0] })],
+    // 行里的账号取自存成数字的长账号列：读出的值碰巧与名称相同也不能算一致
+    ['行里有无法核对原值的长数字', createEntry('/private/c8/1234567_USD.xlsx', {
+      mappedAccount: ['1234567', ''], issues: [{ type: 'long-number-unverified', rowNumber: 3, fieldName: '账号' }]
+    })]
   ];
   for (const [label, conflicting] of cases) {
     const context = buildContext([clean, conflicting]);
@@ -246,6 +255,49 @@ test('v3.2.25 顺序证据（Codex 第 2 轮）：内容里另有账号、行里
   // 行里已映射出的正是名称里的账号与币种（大小写不同）：不算冲突
   const agreeing = buildContext([createEntry('/private/c7/1234567_USD.xlsx', { mappedAccount: ['1234567', 'usd'] })]);
   assert.deepEqual(buildAssignments(agreeing, buildEvidence(agreeing)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
+});
+
+test('v3.2.25 顺序证据：内容与名称写的是同一个较长的账号时照常识别，与维护顺序无关', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  for (const bigAccounts of [
+    [{ merchantId: '1234567-01', currencies: ['EUR'], isMultiCurrency: false }, BIG_ACCOUNTS[0]],
+    [BIG_ACCOUNTS[0], { merchantId: '1234567-01', currencies: ['EUR'], isMultiCurrency: false }]
+  ]) {
+    const context = { ...buildContext([createEntry('/private/in/1234567-01_EUR.xlsx', { contentWindows: [['查询账号：1234567-01']] })]), bigAccounts };
+    assert.deepEqual(buildAssignments(context, buildEvidence(context)).map((item) => [item.merchantId, item.currency]), [['1234567-01', 'EUR']]);
+  }
+});
+
+test('v3.2.25 顺序证据：指定模板导入时，名称里不写币种要按所属渠道判断该账号是否只有一个币种', () => {
+  // 所选模板只维护 1234567 / USD；同渠道的其他子模板还维护了 1234567 / EUR
+  const context = buildContext([createEntry('/private/in/1234567.xlsx')]);
+  const ownOnly = loadEvidenceBuilder();
+  assert.deepEqual(buildAssignments(context, ownOnly(context)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
+  const withSibling = loadEvidenceBuilder({
+    channelScopedBigAccounts: [{ merchantId: '1234567', currencies: ['USD', 'EUR'], isMultiCurrency: true }, BIG_ACCOUNTS[1]]
+  });
+  assert.equal(buildAssignments(context, withSibling(context)), null);
+  // 名称里写了币种时照常识别
+  const explicit = buildContext([createEntry('/private/in/1234567_USD.xlsx')]);
+  assert.deepEqual(buildAssignments(explicit, withSibling(explicit)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
+
+  // 渠道范围：所选模板自身的大账号，加上渠道其他子模板的；独立模板只有自身的
+  const merge = loadFunction('mergeBigAccountConfigurationsInto', ['normalizeCell'], [normalize]);
+  const siblingConfigs = new Map([
+    [2, { bigAccounts: [{ merchantId: '1234567', currencies: ['EUR'], isMultiCurrency: false }, { merchantId: '9999999', currencies: ['HKD'], isMultiCurrency: false }] }]
+  ]);
+  const resolveScope = loadFunction(
+    'resolveChannelScopedBigAccounts',
+    ['mergeBigAccountConfigurationsInto', 'database', 'getTemplateMappingConfig'],
+    [merge, { listStatementChannelTemplates: () => [{ id: 1 }, { id: 2 }] }, (id) => siblingConfigs.get(id) || null]
+  );
+  const own = [{ merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false }];
+  assert.deepEqual(resolveScope({ id: 1, channelId: 7 }, own), [
+    { merchantId: '1234567', currencies: ['USD', 'EUR'], isMultiCurrency: true },
+    { merchantId: '9999999', currencies: ['HKD'], isMultiCurrency: false }
+  ]);
+  assert.deepEqual(resolveScope({ id: 1, channelId: null }, own), own);
+  assert.deepEqual(own, [{ merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false }]);
 });
 
 test('v3.2.25 识别依据：表头上方没有原文的 16 位及以上整数给该段打标记，15 位及以下、带原文的不打', () => {

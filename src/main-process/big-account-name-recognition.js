@@ -169,14 +169,39 @@ function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccou
   return { status: 'ambiguous', reason: 'currency-missing' };
 }
 
+// text 中 needle 的全部出现位置（普通子串，不看两侧字符）
+function findSubstringSpans(text, needle) {
+  const spans = [];
+  if (!text || !needle) return spans;
+  let from = 0;
+  while (from <= text.length - needle.length) {
+    const start = text.indexOf(needle, from);
+    if (start === -1) break;
+    spans.push({ start, end: start + needle.length });
+    from = start + 1;
+  }
+  return spans;
+}
+
+// 一段内容文本里是否出现了名称识别结果以外的已维护账号。另一个账号的出现只有被名称识别出的账号的某次出现完整包住、
+//   且比它短时才不算（如内容写的是 1234567-01，名称识别出的也是 1234567-01，其中的 1234567 不另算）；部分重叠、
+//   一样长（去分隔符后同值的两个不同账号）都算出现了另一个账号。
+function mentionsOtherAccount(text, recognized, others) {
+  const recognizedSpans = findSubstringSpans(text, recognized);
+  return others.some((other) => findSubstringSpans(text, other).some((span) => !recognizedSpans.some((own) => (
+    own.start <= span.start && own.end >= span.end && (own.end - own.start) > (span.end - span.start)
+  ))));
+}
+
 // 名称识别出的账号 / 币种与账单内容是否一致。content 为账单内容里与账户归属有关的信息（都可缺省）：
-//   unverifiable       —— 表头上方有无法核对原值的长数字（可能正是另一个账号）
-//   merchantIds        —— 内容里识别 / 换出的账号（直接识别、账户映射，含未维护的）与各行已映射出的 MerchantId
+//   unverifiable       —— 内容里有无法核对原值的长数字（可能正是另一个账号）
+//   merchantIds        —— 内容里换出 / 读出的账号：经账户映射换出的清结算账号（含未维护的）、各行已映射出的 MerchantId
+//   extractedMerchantIds —— 按内容直接识别出的账号（与确认页【提取大账号顺序】同一口径，含模糊命中）
 //   currencies         —— 各行已映射出的 Currency
 //   headerCells        —— 表头上方各单元格的文本
 //   knownMerchantIds   —— 已维护的全部大账号（整批候选），用来在 headerCells 里找名称以外的账号
 // 返回冲突原因（content-unverifiable / content-account / content-currency / content-other-account），没有冲突返回 ''。
-//   只要内容里出现了与名称不同的账号或币种就算冲突，不取决于内容里各账号的先后顺序。
+//   只要内容里出现了与名称不同的账号或币种就算冲突，不取决于内容里各账号、维护列表里各账号的先后顺序。
 function findNameRecognitionContentConflict({ merchantId, currency } = {}, content = null) {
   if (!content) return '';
   if (content.unverifiable) return 'content-unverifiable';
@@ -185,19 +210,23 @@ function findNameRecognitionContentConflict({ merchantId, currency } = {}, conte
   const listOf = (values) => (Array.isArray(values) ? values : []).map(normalizeText).filter((value) => value !== '');
   if (listOf(content.merchantIds).some((id) => id !== recognizedId)) return 'content-account';
   if (listOf(content.currencies).some((code) => code.toUpperCase() !== recognizedCurrency)) return 'content-currency';
+
+  // 表头上方的文本：原文与去分隔符后（与按内容识别同一口径）各找一遍。账号是否相同按原文判断，去分隔符后同值的两个
+  //   维护账号（如 123-456 与 123456）仍是两个账号
   const strippedRecognized = stripSpecialCharsForMatch(recognizedId);
-  const otherIds = Array.from(new Set(listOf(content.knownMerchantIds)
-    .filter((id) => id !== recognizedId)
-    .map((id) => stripSpecialCharsForMatch(id))
-    .filter((id) => id !== '' && id !== strippedRecognized)));
-  const mentionsOther = listOf(content.headerCells).some((cell) => {
-    // 去掉分隔符后比较（与按内容识别同一口径）。名称识别出的账号本身出现在内容里时，它里面较短的账号不算另一个账号
-    //   （先拿掉它再找）；比它更长、包含它的账号仍按整段去找
-    const stripped = stripSpecialCharsForMatch(cell);
-    const remainder = strippedRecognized ? stripped.split(strippedRecognized).join('\u0000') : stripped;
-    return otherIds.some((id) => (strippedRecognized && id.includes(strippedRecognized) ? stripped : remainder).includes(id));
-  });
-  return mentionsOther ? 'content-other-account' : '';
+  const otherIds = Array.from(new Set(listOf(content.knownMerchantIds).filter((id) => id !== recognizedId)));
+  const strippedOtherIds = Array.from(new Set(otherIds.map((id) => stripSpecialCharsForMatch(id)).filter((id) => id !== '')));
+  const mentionsOther = listOf(content.headerCells).some((cell) => (
+    mentionsOtherAccount(cell, recognizedId, otherIds)
+      || mentionsOtherAccount(stripSpecialCharsForMatch(cell), strippedRecognized, strippedOtherIds)
+  ));
+  if (mentionsOther) return 'content-other-account';
+  // 按内容直接识别出的账号不是名称里的账号：冲突。它是名称里账号的一部分时（如库里同时有 1234567 与 1234567-01，
+  //   模糊识别按维护顺序可能给出较短的那个）不单独作数，是否另有账号已由上面按出现位置判断
+  const extractedConflict = listOf(content.extractedMerchantIds).some((id) => (
+    id !== recognizedId && !(strippedRecognized && strippedRecognized.includes(stripSpecialCharsForMatch(id)))
+  ));
+  return extractedConflict ? 'content-account' : '';
 }
 
 // 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源。

@@ -17510,6 +17510,40 @@ function findSelfInputBigAccountBridge(recognitionBasis, expandedOptions, blockO
   return null;
 }
 
+// 把 baList 的大账号并入 target：同一 MerchantId 合并币种，合并后多于一个币种即标记多币种
+function mergeBigAccountConfigurationsInto(target, baList) {
+  if (!Array.isArray(baList)) return;
+  for (const ba of baList) {
+    const mid = normalizeCell(ba && ba.merchantId);
+    if (!mid) continue;
+    const newCurrencies = (Array.isArray(ba.currencies) ? ba.currencies : [])
+      .map((c) => normalizeCell(c)).filter((c) => c !== '');
+    const existing = target.find((a) => normalizeCell(a.merchantId) === mid);
+    if (existing) {
+      existing.currencies = Array.from(new Set([...(Array.isArray(existing.currencies) ? existing.currencies : []), ...newCurrencies]));
+      existing.isMultiCurrency = existing.currencies.length > 1;
+    } else {
+      target.push({ ...ba });
+    }
+  }
+}
+
+// v3.2.25：按文件名 / Sheet 名识别大账号用的候选范围——模板自身的大账号，加上所属渠道其他子模板维护的大账号与币种
+//   （独立模板只有自身的）。只在指定模板导入、且有文件要按名称识别时读取
+function resolveChannelScopedBigAccounts(template, ownBigAccounts) {
+  const scoped = [];
+  mergeBigAccountConfigurationsInto(scoped, ownBigAccounts);
+  const channelId = Number((template && template.channelId) || 0);
+  if (channelId) {
+    for (const sibling of database.listStatementChannelTemplates(channelId)) {
+      if (sibling.id === template.id) continue;
+      const siblingConfig = getTemplateMappingConfig(sibling.id);
+      if (siblingConfig) mergeBigAccountConfigurationsInto(scoped, siblingConfig.bigAccounts);
+    }
+  }
+  return scoped;
+}
+
 function buildBigAccountOrderEvidence(pendingContext) {
   const fileEntries = Array.isArray(pendingContext.fileEntries) ? pendingContext.fileEntries : [];
   const allMerchantIds = (pendingContext.bigAccounts || [])
@@ -17526,6 +17560,13 @@ function buildBigAccountOrderEvidence(pendingContext) {
       nameRecognitionCurrencyCodes = getAvailableCurrencyCodes().map((item) => item.code);
     }
     return nameRecognitionCurrencyCodes;
+  };
+  let singleTemplateNameRecognitionBigAccounts = null;
+  const getSingleTemplateNameRecognitionBigAccounts = () => {
+    if (!singleTemplateNameRecognitionBigAccounts) {
+      singleTemplateNameRecognitionBigAccounts = resolveChannelScopedBigAccounts(pendingContext.template, pendingContext.bigAccounts);
+    }
+    return singleTemplateNameRecognitionBigAccounts;
   };
 
   const files = fileEntries.map((entry, fileOrdinal) => {
@@ -17569,9 +17610,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
     //   币种映射表读不到时不按名称识别（否则名称里带了别的币种也核对不出来，单币种账号会被直接采用）
     //   候选大账号只取该文件所属渠道（独立模板则为模板自身）维护的：按文件名映射模板跨渠道导入时，确认页的候选是整批
     //   各渠道的并集，不能据此把别的渠道的账号无人确认地记到本渠道名下
-    const nameRecognitionBigAccounts = pendingContext.bigAccountsByTemplateId instanceof Map
+    //   指定模板导入时没有按模板记下候选范围：同样按所选模板所属渠道取（确认页只列所选模板的大账号，但同一账号在渠道的
+    //   其他子模板还维护了别的币种时，名称里不写币种就不能当成只有一个币种）
+    const getNameRecognitionBigAccounts = () => (pendingContext.bigAccountsByTemplateId instanceof Map
       ? (pendingContext.bigAccountsByTemplateId.get(entry.matchedTemplateId) || [])
-      : (pendingContext.bigAccounts || []);
+      : getSingleTemplateNameRecognitionBigAccounts());
     // 账单内容与名称不一致（spec D5）时该文件不采用名称识别结果、沿用按内容识别，整批照常弹确认页。内容指：
     //   · 表头上方直接识别到的已维护账号、经账户映射换出的清结算账号（含未维护的，按原文比较，不用手动提取时的模糊匹配）；
     //   · 表头上方出现的任何其他已维护账号（不取决于各账号在表里的先后）；
@@ -17588,15 +17631,19 @@ function buildBigAccountOrderEvidence(pendingContext) {
           : detailRows.slice(1).map((row) => (Array.isArray(row) ? normalizeCell(row[columnIndex]) : ''));
       };
       return {
+        // 行里有无法核对原值的长数字（如拆分行的账号取自存成数字的长账号列）同样算：读出的值可能只是碰巧与名称相同
         unverifiable: recognition.hasUnverifiedLongNumber
-          || windows.some((window) => window && window.longNumberWithoutSourceText === true),
+          || windows.some((window) => window && window.longNumberWithoutSourceText === true)
+          || (Array.isArray(detailRows.issues) && detailRows.issues.some((issue) => issue && issue.type === 'long-number-unverified')),
         merchantIds: [
-          ...(entry.skipDirectMerchantLookup ? [] : recognition.matches.map((match) => (match ? match.merchantId : ''))),
           ...(entry.selfInputMerchant && Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
             ? recognitionBasis.bridgeClearingIdsByBlock
             : []),
           ...columnValues('MerchantId')
         ],
+        extractedMerchantIds: entry.skipDirectMerchantLookup
+          ? []
+          : recognition.matches.map((match) => (match ? match.merchantId : '')),
         currencies: columnValues('Currency'),
         headerCells: windows.flatMap((window) => (window && Array.isArray(window.candidateRows) ? window.candidateRows : []))
           .flatMap((row) => (Array.isArray(row) ? row : [])),
@@ -17604,11 +17651,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
       };
     };
     const nameRecognition = recognitionBasis && recognitionBasis.nameSources && fileRows.length === 1
-      && nameRecognitionBigAccounts.length > 0
+      && getNameRecognitionBigAccounts().length > 0
       && getNameRecognitionCurrencyCodes().length > 0
       ? recognizeBigAccountFromNameSources({
           nameSources: recognitionBasis.nameSources,
-          maintainedBigAccounts: nameRecognitionBigAccounts,
+          maintainedBigAccounts: getNameRecognitionBigAccounts(),
           currencyCodes: getNameRecognitionCurrencyCodes(),
           content: buildNameRecognitionContent()
         })
@@ -18404,33 +18451,14 @@ async function handleFilenameMappingImport(prepared) {
     // ===== 步骤 4：聚合大账号 =====
     // 每个命中的模板自身 bigAccounts；v3.2.15（A3）：命中渠道的任一子模板时，取该渠道全部子模板的 bigAccounts。
     const aggregatedBigAccounts = [];
-    const mergeBigAccountsInto = (target, baList) => {
-      if (!Array.isArray(baList)) return;
-      for (const ba of baList) {
-        const mid = normalizeCell(ba.merchantId);
-        if (!mid) continue;
-        const existing = target.find((a) => normalizeCell(a.merchantId) === mid);
-        if (existing) {
-          // 同 MerchantId 合并 currencies（避免丢弃不同模板的币种）
-          const newCurrencies = (Array.isArray(ba.currencies) ? ba.currencies : [])
-            .map((c) => normalizeCell(c)).filter((c) => c !== '');
-          const existingCurrencies = Array.isArray(existing.currencies) ? existing.currencies : [];
-          existing.currencies = Array.from(new Set([...existingCurrencies, ...newCurrencies]));
-          // 合并后币种 > 1 则标记多币种，确保提交时不被 coerce 回第一个
-          existing.isMultiCurrency = existing.currencies.length > 1;
-        } else {
-          target.push({ ...ba });
-        }
-      }
-    };
     // v3.2.25：按文件名 / Sheet 名识别大账号时，每个文件只认所属渠道（独立模板则为模板自身）维护的大账号与币种；
     //   aggregatedBigAccounts 是整批各渠道的并集，只供确认页由用户选择
     const scopedBigAccountsByKey = new Map();
     const bigAccountsByTemplateId = new Map();
     const addBigAccounts = (scopeKey, baList) => {
-      mergeBigAccountsInto(aggregatedBigAccounts, baList);
+      mergeBigAccountConfigurationsInto(aggregatedBigAccounts, baList);
       if (!scopedBigAccountsByKey.has(scopeKey)) scopedBigAccountsByKey.set(scopeKey, []);
-      mergeBigAccountsInto(scopedBigAccountsByKey.get(scopeKey), baList);
+      mergeBigAccountConfigurationsInto(scopedBigAccountsByKey.get(scopeKey), baList);
     };
 
     const channelIdsProcessed = new Set();

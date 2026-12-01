@@ -171,6 +171,30 @@ test('v3.2.25 名称识别：与账单内容不一致或无法核对时按冲突
     { headerCells: ['账号 1234567-01'], knownMerchantIds: known }), '');
 });
 
+test('v3.2.25 名称识别：表头上方的其他账号按出现位置判断，不取决于维护顺序', () => {
+  // 去分隔符后同值的两个维护账号仍是两个账号：内容写的是带横线的那个
+  for (const knownMerchantIds of [['123-456', '123456'], ['123456', '123-456']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '123456', currency: 'USD' },
+      { headerCells: ['账号：123-456'], knownMerchantIds }), 'content-other-account');
+  }
+  // 名称里的账号去空格后横跨「分行代码」与真实账号：只部分重叠，不能把另一个账号当成被它包住
+  for (const knownMerchantIds of [['234567', '0123'], ['0123', '234567']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '0123', currency: 'USD' },
+      { headerCells: ['分行代码01 234567'], knownMerchantIds }), 'content-other-account');
+  }
+  // 内容与名称写的是同一个较长的账号：其中较短的维护账号不另算，按内容模糊识别出的较短账号也不单独作数
+  for (const knownMerchantIds of [['1234567-01', '1234567'], ['1234567', '1234567-01']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567-01', currency: 'EUR' },
+      { headerCells: ['查询账号：1234567-01'], knownMerchantIds, extractedMerchantIds: ['1234567'] }), '');
+  }
+  // 内容里单独写着较短的账号、名称是较长的：是另一个账号
+  assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567-01', currency: 'EUR' },
+    { headerCells: ['查询账号：1234567'], knownMerchantIds: ['1234567', '1234567-01'], extractedMerchantIds: ['1234567'] }), 'content-other-account');
+  // 按内容直接识别出的是与名称无关的另一个账号（如只写了账号的一部分的模糊命中）：冲突
+  assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567', currency: 'USD' },
+    { headerCells: ['尾号 4321'], knownMerchantIds: ['1234567', '7654321'], extractedMerchantIds: ['7654321'] }), 'content-account');
+});
+
 test('v3.2.25 名称识别：给了账单内容时，名称唯一确定的结果还须与内容一致', () => {
   const nameSources = buildBigAccountNameSources({
     filePath: '/tmp/in/1234567_USD.xlsx', sheetNames: ['7654321 EUR'], contentBridgeClearingIds: ['', '7654321', '7654321']
