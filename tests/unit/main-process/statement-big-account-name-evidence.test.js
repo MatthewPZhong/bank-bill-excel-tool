@@ -39,12 +39,14 @@ const BIG_ACCOUNTS = [
 // 条目的识别依据：contentWindows 为表头上方各段的内容行；带 sheetNames（数组或 null）即模板勾选了按名称识别
 //   bridgeClearingIds：各段经账户映射换出的清结算账号；skipDirect：MerchantId 显示为「自己输入」的条目不按内容直接识别
 //   unverifiedWindows：表头上方有无法核对原值的长数字的段；matchedTemplateId：按文件名映射模板导入时命中的模板
+//   longNumberWindows：表头上方有没有原文的 16 位及以上数字的段；mappedAccount：[MerchantId, Currency]，行里已映射出的值
+//   contentBridgeClearingIds：表头上方的内容经账户映射换出的全部清结算账号
 function createEntry(filePath, {
   contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
-  unverifiedWindows = [], matchedTemplateId = null
+  unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], contentBridgeClearingIds = []
 } = {}) {
-  const detailRows = [['Credit Amount', 'Debit Amount'], ['', '100']];
-  detailRows.rowMetas = [{ sourceRowNumber: 2 }];
+  const detailRows = [['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['', '', '', '100'], [...mappedAccount, '10', '']];
+  detailRows.rowMetas = [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }];
   Object.defineProperty(detailRows, 'bigAccountRecognitionBasis', {
     enumerable: false,
     value: Object.freeze({
@@ -52,10 +54,11 @@ function createEntry(filePath, {
       headerWindows: Object.freeze(contentWindows.map((cells, index) => Object.freeze({
         headerRowNumber: 1 + index * 10,
         candidateRows: Object.freeze([Object.freeze(cells.slice())]),
-        ...(unverifiedWindows.includes(index) ? { unverifiedLongNumber: true } : {})
+        ...(unverifiedWindows.includes(index) ? { unverifiedLongNumber: true } : {}),
+        ...(longNumberWindows.includes(index) ? { longNumberWithoutSourceText: true } : {})
       }))),
       bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
-      ...(named ? { nameSources: buildBigAccountNameSources({ filePath, sheetNames }) } : {})
+      ...(named ? { nameSources: buildBigAccountNameSources({ filePath, sheetNames, contentBridgeClearingIds }) } : {})
     })
   });
   return { filePath: path.resolve(filePath), detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect, matchedTemplateId };
@@ -216,6 +219,80 @@ test('v3.2.25 顺序证据：表头上方有无法核对原值的长数字时不
   assert.deepEqual(evidence.files.map((file) => [file.nameRecognized === true, file.rows[0].accountKey]),
     [[true, '7654321\u0000EUR'], [false, '']]);
   assert.equal(buildAssignments(context, evidence), null);
+});
+
+test('v3.2.25 顺序证据（Codex 第 2 轮）：内容里另有账号、行里已映射出账号或币种、长数字没有原文时不采用名称结果', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const clean = createEntry('/private/in/7654321_EUR.xlsx');
+  const cases = [
+    // 表头上方同一行写着两个已维护的账号：与先后顺序无关
+    ['表头上方两个账号（名称里的在前）', createEntry('/private/c1/1234567_USD.xlsx', { contentWindows: [['1234567', '7654321']] })],
+    ['表头上方两个账号（名称里的在后）', createEntry('/private/c2/1234567_USD.xlsx', { contentWindows: [['7654321', '1234567']] })],
+    // 「拆分/合并明细账单」的拆分行从自己的源列取出了另一个账号 / 币种
+    ['行里已映射出另一个账号', createEntry('/private/c3/1234567_USD.xlsx', { mappedAccount: ['7654321', ''] })],
+    ['行里已映射出另一个币种', createEntry('/private/c4/1234567_USD.xlsx', { mappedAccount: ['', 'EUR'] })],
+    // 表头上方的内容经账户映射换出过另一个账号（定稿后的识别依据里已不是首选）
+    ['内容经账户映射换出过另一个账号', createEntry('/private/c5/1234567_USD.xlsx', { contentBridgeClearingIds: ['1234567', '7654321'] })],
+    // 没有原文的 16 位数字：仍是安全整数，但 Excel 可能已按 15 位精度存储
+    ['没有原文的 16 位数字', createEntry('/private/c6/1234567_USD.xlsx', { longNumberWindows: [0] })]
+  ];
+  for (const [label, conflicting] of cases) {
+    const context = buildContext([clean, conflicting]);
+    const evidence = buildEvidence(context);
+    assert.deepEqual(evidence.files.map((file) => file.nameRecognized === true), [true, false], label);
+    assert.equal(Object.hasOwn(evidence.files[1].rows[0], 'nameSource'), false, label);
+    assert.equal(buildAssignments(context, evidence), null, label);
+  }
+  // 行里已映射出的正是名称里的账号与币种（大小写不同）：不算冲突
+  const agreeing = buildContext([createEntry('/private/c7/1234567_USD.xlsx', { mappedAccount: ['1234567', 'usd'] })]);
+  assert.deepEqual(buildAssignments(agreeing, buildEvidence(agreeing)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
+});
+
+test('v3.2.25 识别依据：表头上方没有原文的 16 位及以上整数给该段打标记，15 位及以下、带原文的不打', () => {
+  const buildBasis = loadFunction(
+    'buildBigAccountRecognitionBasis',
+    ['normalizeCell', 'findHeaderRowNumbersInRawRows', 'matchMerchantIds'],
+    [normalize, () => [], matchMerchantIds]
+  );
+  const windowOf = (cell, sourceText = null) => {
+    const rawRows = [['账号', cell], ['交易日期', '收入']];
+    if (sourceText) rawRows.sourceText = new Map([[0, new Map([[1, sourceText]])]]);
+    return buildBasis({ rawRows, expectedSourceHeaders: ['交易日期', '收入'], matchedHeaderRowNumbers: [2] }).headerWindows[0];
+  };
+  // 4888888888888880 仍是安全整数（不触发 v3.2.22 的 unverifiedLongNumber），但可能是 Excel 按 15 位精度存下的账号
+  assert.deepEqual([windowOf(4888888888888880).longNumberWithoutSourceText, windowOf(4888888888888880).unverifiedLongNumber], [true, undefined]);
+  assert.equal(Object.hasOwn(windowOf(488888888888888), 'longNumberWithoutSourceText'), false);
+  assert.equal(Object.hasOwn(windowOf(4888888888888880, '4888888888888888'), 'longNumberWithoutSourceText'), false);
+  assert.equal(Object.hasOwn(windowOf('4888888888888888'), 'longNumberWithoutSourceText'), false);
+});
+
+test('v3.2.25 Billflow 自动制作：余额方式冲突的回执里，冲突涉及的账号只写位数', () => {
+  const maskAccountLikeTextForLog = loadFunction('maskAccountLikeTextForLog');
+  const resolveRecognized = loadFunction(
+    'resolveAutomationRecognizedBigAccounts',
+    [
+      'normalizePendingBigAccountSelection', 'buildRecognizedBigAccountSelectionPayload', 'applyBigAccountAssignmentsToFileEntries',
+      'findResolvedEntriesBalanceModeConflicts', 'listBalanceModeMixedEntryIndexes', 'groupStatementEntriesForGeneration',
+      'pickResolvedEntries', 'buildChannelBalanceModeMismatchError', 'maskAccountLikeTextForLog', 'hasDuplicateRowKeys', 'previewDuplicateRows'
+    ],
+    [
+      () => ({ normalizedAssignments: [] }), () => ({ assignments: [] }), () => [],
+      () => [{ channelName: 'NETABC123-上海', lines: [] }], () => [], () => [],
+      () => [], () => Object.assign(new Error('渠道「NETABC123-上海」下同一账户命中了余额方式不同的子模板'), {
+        code: 'CHANNEL_BALANCE_MODE_MISMATCH', detailLines: ['账户 NETABC123 / USD：子模板 A、子模板 B'], logMaskValues: ['NETABC123']
+      }),
+      maskAccountLikeTextForLog, () => false, () => {}
+    ]
+  );
+  const result = resolveRecognized({
+    pendingBigAccountSelection: { recognizedAssignments: [{ rowIndex: 0, merchantId: 'NETABC123', currency: 'USD' }], fileEntries: [], balanceModeMixedEntryIndexes: [] }
+  });
+  assert.deepEqual(result, {
+    status: 'error',
+    message: '渠道「（9位账号）-上海」下同一账户命中了余额方式不同的子模板',
+    errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH',
+    detailLines: ['账户 （9位账号） / USD：子模板 A、子模板 B']
+  });
 });
 
 test('v3.2.25 顺序证据：按文件名映射模板导入时，名称只认该文件所属渠道 / 模板维护的大账号与币种', () => {

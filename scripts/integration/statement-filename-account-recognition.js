@@ -321,6 +321,48 @@ function verifyNameSources(dir, database, main, template) {
   saveTemplate(database, main, '名称识别模板');
 }
 
+// 真实的内容识别依据（表头上方的识别窗口）：名称来源带上内容经账户映射换出的全部账号；二进制 xls 里没有原文的 16 位
+//   数字给识别窗口打标记（按名称识别时据此回到人工确认）
+function verifyContentBasis(dir, database, template) {
+  const { matchMerchantIds } = require('../../src/main-process/big-account-recognition');
+  const basisFns = loadMainFunctions(
+    ['buildBigAccountRecognitionBasis', 'finalizeBigAccountRecognitionBasis', 'identifyAccountBlocks', 'isHeaderOnlyDetailRows'],
+    // 表头行号由正式映射提供（matchedHeaderRowNumbers），不走按原值另找表头
+    { normalizeCell, matchMerchantIds, findHeaderRowNumbersInRawRows: () => [] }
+  );
+  const main = createMain(database, {
+    buildBigAccountRecognitionBasis: basisFns.buildBigAccountRecognitionBasis,
+    finalizeBigAccountRecognitionBasis: basisFns.finalizeBigAccountRecognitionBasis,
+    buildBigAccountNameSources
+  });
+  database.saveAccountMappings({ templateId: template.id }, [
+    { bankAccountId: 'RAW001', clearingAccountId: '7654321' },
+    { bankAccountId: 'RAW002', clearingAccountId: '1234567' }
+  ]);
+  const contentDir = path.join(dir, 'content');
+  fs.mkdirSync(contentDir, { recursive: true });
+  const write = (filePath, aboveHeader, bookType) => {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([...aboveHeader, HEADERS, ...DATA_ROWS]), 'Sheet1');
+    XLSX.writeFile(workbook, filePath, { bookType });
+  };
+  const basisOf = (filePath) => main.buildMappedRowsForFile({ config: generationConfigOf(main, template.id), inputFilePath: filePath })
+    .bigAccountRecognitionBasis;
+  const bridged = path.join(contentDir, '1234567_USD.xlsx');
+  write(bridged, [['账号', 'RAW002', '对方账号', 'RAW001']], 'xlsx');
+  const bridgedBasis = basisOf(bridged);
+  assertEq([bridgedBasis.headerWindows.length, bridgedBasis.nameSources.contentBridgeClearingIds.slice().sort()], [1, ['1234567', '7654321']],
+    '⑤ 表头上方的内容经账户映射换出的账号全部记入名称来源（不止定稿后每段留下的那一个）');
+  const longNumber = path.join(contentDir, '1234567_USD.xls');
+  write(longNumber, [['账号', 4888888888888880]], 'biff8');
+  const safeNumber = path.join(contentDir, '7654321_EUR.xls');
+  write(safeNumber, [['批次', 488888888888888]], 'biff8');
+  assertEq([basisOf(longNumber).headerWindows.map((window) => window.longNumberWithoutSourceText === true),
+    basisOf(safeNumber).headerWindows.map((window) => window.longNumberWithoutSourceText === true)], [[true], [false]],
+  '⑤ 二进制 xls 表头上方没有原文的 16 位数字给识别窗口打标记，15 位的不打');
+  database.saveAccountMappings({ templateId: template.id }, []);
+}
+
 function verifyBundleAndReferences(dir, database, main, template) {
   const entry = database.listTemplateBundleEntries().find((item) => item.name === template.name);
   assertEq([
@@ -409,6 +451,7 @@ async function run() {
     writeWorkbook(sourceColumnProbe, ['Sheet1']);
     const template = verifySave(database, main, sourceColumnProbe);
     verifyNameSources(dir, database, main, template);
+    verifyContentBasis(dir, database, template);
     verifyBundleAndReferences(dir, database, main, template);
     verifyRecognitionLog(dir);
     closeDatabase(database);

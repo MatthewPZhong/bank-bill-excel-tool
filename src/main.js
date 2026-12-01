@@ -3282,6 +3282,9 @@ function buildBigAccountRecognitionBasis({
     const startIndex = Math.max(previousBoundary, headerRowNumber - 10);
     const endIndex = headerRowNumber - 2;
     let unverifiedLongNumber = false;
+    // v3.2.25：没有原文的 16 位及以上整数（仍在 JS 安全整数范围内，但 Excel 按 15 位有效数字存数，可能已不是原账号）。
+    //   只供按文件名 / Sheet 名识别大账号时保守处理，不改变按内容识别的口径
+    let longNumberWithoutSourceText = false;
     const candidateRowsWithSource = rows
       .slice(startIndex, Math.max(startIndex, endIndex + 1))
       .map((row, candidateIndex) => {
@@ -3293,6 +3296,7 @@ function buildBigAccountRecognitionBasis({
           cells: (Array.isArray(row) ? row : [])
             .map((cell, columnIndex) => {
               if (rowText && rowText.has(columnIndex)) return normalizeCell(rowText.get(columnIndex));
+              if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) longNumberWithoutSourceText = true;
               if (!(typeof cell === 'number' && Number.isInteger(cell) && !Number.isSafeInteger(cell))) return normalizeCell(cell);
               unverifiedLongNumber = true;
               return '';
@@ -3328,6 +3332,7 @@ function buildBigAccountRecognitionBasis({
         (candidateRow) => Object.freeze(candidateRow.cells)
       )),
       ...(unverifiedLongNumber ? { unverifiedLongNumber: true } : {}),
+      ...(longNumberWithoutSourceText ? { longNumberWithoutSourceText: true } : {}),
       // v3.2.21：各候选行的物理行号（与 candidateRows 同序），定稿时按上一段被过滤 / 跳过的交易行收窄直接匹配窗口
       candidateSourceRows: Object.freeze(candidateRowsWithSource.map((candidateRow) => candidateRow.sourceRow))
     });
@@ -13288,7 +13293,12 @@ function buildMappedRowsForFile({
         nameSources: buildBigAccountNameSources({
           filePath: inputFilePath,
           sheetNames: workbookSheetNames,
-          accountMappingByBankId: config.accountMappingByBankId
+          accountMappingByBankId: config.accountMappingByBankId,
+          // 表头上方的内容经账户映射换出的全部清结算账号（定稿后的识别依据每段只留一个，核对冲突要看全部）
+          contentBridgeClearingIds: (provisionalRecognitionBasis && Array.isArray(provisionalRecognitionBasis.bridgeCandidatesByBlock)
+            ? provisionalRecognitionBasis.bridgeCandidatesByBlock
+            : []).flatMap((candidates) => (Array.isArray(candidates) ? candidates : [])
+            .map((candidate) => candidate && candidate.clearingAccountId))
         })
       })
     : contentRecognitionBasis;
@@ -17267,7 +17277,14 @@ function resolveAutomationRecognizedBigAccounts(prepared) {
   );
   if (balanceModeConflicts) {
     const error = buildChannelBalanceModeMismatchError(balanceModeConflicts);
-    return { status: 'error', message: error.message, errorCode: error.code, detailLines: error.detailLines };
+    // 渠道名、子模板名可能以账号命名：交给 Billflow 的结果与自动化日志里，冲突涉及的账号只写位数（与本机落盘同一口径）
+    const mask = (text) => maskAccountLikeTextForLog(text, error.logMaskValues);
+    return {
+      status: 'error',
+      message: mask(error.message),
+      errorCode: error.code,
+      detailLines: (Array.isArray(error.detailLines) ? error.detailLines : []).map(mask)
+    };
   }
   prepared.statementImportPlan = {
     kind: 'filename-mapping',
@@ -17550,44 +17567,53 @@ function buildBigAccountOrderEvidence(pendingContext) {
     //   Sheet 名识别；整份文件只有一个账号块时才用（名称分不出同一文件里的多段账户）。唯一确定账号与币种、且账单内容里
     //   没有识别出另一个账号时采用
     //   币种映射表读不到时不按名称识别（否则名称里带了别的币种也核对不出来，单币种账号会被直接采用）
-    //   表头上方有无法核对原值的长数字时不按名称识别：那个数字可能正是与名称不同的账号（v3.2.22 的长数字保护）
     //   候选大账号只取该文件所属渠道（独立模板则为模板自身）维护的：按文件名映射模板跨渠道导入时，确认页的候选是整批
     //   各渠道的并集，不能据此把别的渠道的账号无人确认地记到本渠道名下
     const nameRecognitionBigAccounts = pendingContext.bigAccountsByTemplateId instanceof Map
       ? (pendingContext.bigAccountsByTemplateId.get(entry.matchedTemplateId) || [])
       : (pendingContext.bigAccounts || []);
+    // 账单内容与名称不一致（spec D5）时该文件不采用名称识别结果、沿用按内容识别，整批照常弹确认页。内容指：
+    //   · 表头上方直接识别到的已维护账号、经账户映射换出的清结算账号（含未维护的，按原文比较，不用手动提取时的模糊匹配）；
+    //   · 表头上方出现的任何其他已维护账号（不取决于各账号在表里的先后）；
+    //   · 各行已映射出的 MerchantId / Currency（如「拆分/合并明细账单」的拆分行从自己的源列取账号、币种）；
+    //   · 表头上方有无法核对原值的长数字（v3.2.22 的长数字保护），或没有原文的 16 位及以上数字：可能正是另一个账号
+    const buildNameRecognitionContent = () => {
+      const windows = Array.isArray(recognitionBasis.headerWindows) ? recognitionBasis.headerWindows : [];
+      const detailRows = Array.isArray(entry.detailRows) ? entry.detailRows : [];
+      const headerRow = Array.isArray(detailRows[0]) ? detailRows[0] : [];
+      const columnValues = (fieldName) => {
+        const columnIndex = headerRow.findIndex((header) => normalizeCell(header) === fieldName);
+        return columnIndex < 0
+          ? []
+          : detailRows.slice(1).map((row) => (Array.isArray(row) ? normalizeCell(row[columnIndex]) : ''));
+      };
+      return {
+        unverifiable: recognition.hasUnverifiedLongNumber
+          || windows.some((window) => window && window.longNumberWithoutSourceText === true),
+        merchantIds: [
+          ...(entry.skipDirectMerchantLookup ? [] : recognition.matches.map((match) => (match ? match.merchantId : ''))),
+          ...(entry.selfInputMerchant && Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
+            ? recognitionBasis.bridgeClearingIdsByBlock
+            : []),
+          ...columnValues('MerchantId')
+        ],
+        currencies: columnValues('Currency'),
+        headerCells: windows.flatMap((window) => (window && Array.isArray(window.candidateRows) ? window.candidateRows : []))
+          .flatMap((row) => (Array.isArray(row) ? row : [])),
+        knownMerchantIds: allMerchantIds
+      };
+    };
     const nameRecognition = recognitionBasis && recognitionBasis.nameSources && fileRows.length === 1
-      && !recognition.hasUnverifiedLongNumber
       && nameRecognitionBigAccounts.length > 0
       && getNameRecognitionCurrencyCodes().length > 0
       ? recognizeBigAccountFromNameSources({
           nameSources: recognitionBasis.nameSources,
           maintainedBigAccounts: nameRecognitionBigAccounts,
-          currencyCodes: getNameRecognitionCurrencyCodes()
+          currencyCodes: getNameRecognitionCurrencyCodes(),
+          content: buildNameRecognitionContent()
         })
       : null;
-    // 账单内容里识别出的账号（直接识别，或经账户映射换出的清结算账号，含未维护的）与名称识别的不是同一个：按冲突处理，
-    //   该文件不采用名称识别结果、沿用按内容识别，整批照常弹确认页（spec D5）
-    let nameConflictsWithContent = false;
-    if (nameRecognition && nameRecognition.status === 'ok') {
-      const blockOrdinal = Number(fileRows[0].fileBlockOrdinal);
-      const directMatch = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
-        ? recognition.matches[blockOrdinal]
-        : null;
-      const bridgedClearingId = entry.selfInputMerchant && Number.isInteger(blockOrdinal)
-        ? normalizeCell((Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
-          ? recognitionBasis.bridgeClearingIdsByBlock
-          : [])[blockOrdinal])
-        : '';
-      // 经账户映射换出的清结算账号按原文比较：手动提取用的模糊匹配（findSelfInputBigAccountBridge）会把未维护的
-      //   `1234567-02` 对到已维护的 `1234567`，不能用来判断与名称是否一致
-      const contentMerchantIds = [
-        directMatch ? normalizeCell(directMatch.merchantId) : '',
-        bridgedClearingId
-      ].filter((merchantId) => merchantId !== '');
-      nameConflictsWithContent = contentMerchantIds.some((merchantId) => merchantId !== nameRecognition.merchantId);
-    }
-    const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok') && !nameConflictsWithContent;
+    const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok');
     const rows = fileRows.map((previewRow) => {
       const blockOrdinal = Number(previewRow.fileBlockOrdinal);
       const sourceRow = Number(previewRow.sourceRowNumber || 0);

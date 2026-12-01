@@ -1735,6 +1735,16 @@ async function verifyFileNameAccountRecognition(dir) {
   ['select-big-account', false, null, [true, false], false, []],
   'Step2k.同批有 MerchantId 取自源列的模板：该文件不带名称来源，整批不自动分配、不生成');
 
+  // ⑦ 账单内容与名称不一致：行里读出的币种不是名称里的币种（表头上方另有账号等情形由单测覆盖：本装置不构建表头上方的识别依据）
+  const contentDir = path.join(dir, 'step2k-content');
+  fs.mkdirSync(contentDir, { recursive: true });
+  const currencyColumn = path.join(contentDir, '1234567_USD.xlsx');
+  writeNamed(currencyColumn, ['Sheet1'], [['2026-09-01', '', 'EUR', '14', '']]);
+  const conflicting = await run('step2k-content-currency', [bySheetName, currencyColumn]);
+  assertEq([conflicting.preview && conflicting.preview.status, Object.hasOwn(conflicting.preview || {}, 'autoAssign'),
+    conflicting.pending.recognizedAssignments, conflicting.outcome.proceed, conflicting.env.exportFiles()],
+  ['select-big-account', false, null, false, []], 'Step2k.行里的币种与名称不同：不按名称识别，照常要求选择');
+
   // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
   const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });
   assertEq([disabled.preview && disabled.preview.status, Object.hasOwn(disabled.preview || {}, 'autoAssign'), disabled.pending.recognizedAssignments,

@@ -4,7 +4,7 @@
 //   纯函数，不读写文件与数据库。规则见 changes/v3.2.25/feat/statement-filename-account-recognition/spec.md §3。
 
 const path = require('node:path');
-const { normalizeMaintainedBigAccounts } = require('./big-account-recognition');
+const { normalizeMaintainedBigAccounts, stripSpecialCharsForMatch } = require('./big-account-recognition');
 
 const NAME_SOURCE_KINDS = Object.freeze({ fileName: 'file-name', sheetName: 'sheet-name' });
 const NAME_SOURCE_LABELS = Object.freeze({ 'file-name': '文件名', 'sheet-name': 'Sheet 名' });
@@ -93,7 +93,8 @@ function findBridgeHits(text, accountMappingByBankId = {}) {
 }
 
 // sheetNames：读取结果上的工作簿全部 Sheet 名（纯文本 csv 为 [null]）。恰好一个且有名字时才记 Sheet 名
-function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappingByBankId = {} } = {}) {
+// contentBridgeClearingIds：表头上方的内容经账户映射换出的全部清结算账号（各段、精确与模糊命中都算），供核对与名称是否一致
+function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappingByBankId = {}, contentBridgeClearingIds = [] } = {}) {
   const sources = [];
   const fileBaseName = path.basename(String(filePath || ''));
   const fileNameText = normalizeText(path.basename(fileBaseName, path.extname(fileBaseName)));
@@ -113,27 +114,37 @@ function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappin
       bridgeHits: Object.freeze(findBridgeHits(sheetNameText, accountMappingByBankId))
     }));
   }
-  return Object.freeze({ version: 1, sources: Object.freeze(sources) });
+  return Object.freeze({
+    version: 1,
+    sources: Object.freeze(sources),
+    contentBridgeClearingIds: Object.freeze(Array.from(new Set(
+      (Array.isArray(contentBridgeClearingIds) ? contentBridgeClearingIds : []).map(normalizeText).filter((id) => id !== '')
+    )))
+  });
 }
 
 // 在一段名称里识别大账号 / 币种。返回 status：
 //   ok        —— 唯一确定账号与币种
 //   none      —— 名称里没有已维护的账号
-//   ambiguous —— 有账号但不能唯一确定（reason：multiple-accounts / currency-missing / currency-mismatch / multiple-currencies）
+//   ambiguous —— 有账号但不能唯一确定（reason：multiple-accounts / unmaintained-account / currency-missing /
+//                currency-mismatch / multiple-currencies）
 function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccounts = [], currencyCodes = [] } = {}) {
   const options = normalizeMaintainedBigAccounts(maintainedBigAccounts);
   const maintainedIds = Array.from(new Set(options.map((option) => option.merchantId)));
   const maintainedIdSet = new Set(maintainedIds);
   const hits = findAccountIdHits(text, maintainedIds)
     .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id }))
+    // 账户映射换出的清结算账号没有维护（原文不在大账号库里）的命中也留下参与覆盖判断：映射表已说明这段名称是哪个账户，
+    //   不能当它不存在而退回到它里面较短的已维护账号（如 1234567-01 → 9999999 未维护，库里只有 1234567）
     .concat((Array.isArray(bridgeHits) ? bridgeHits : [])
-      // 账户映射换出的清结算账号须在大账号库里（原文一致）；没有维护的不算命中，由确认页的原有流程提示
-      .filter((hit) => hit && maintainedIdSet.has(normalizeText(hit.clearingAccountId)))
+      .filter((hit) => hit && normalizeText(hit.clearingAccountId) !== '')
       .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId) })));
   const keptHits = dropCoveredHits(hits);
   const merchantIds = Array.from(new Set(keptHits.map((hit) => hit.merchantId)));
   if (!merchantIds.length) return { status: 'none' };
   if (merchantIds.length > 1) return { status: 'ambiguous', reason: 'multiple-accounts' };
+  // 名称指向的账号没有维护：识别不出，由确认页的原有流程提示
+  if (!maintainedIdSet.has(merchantIds[0])) return { status: 'ambiguous', reason: 'unmaintained-account' };
 
   const merchantId = merchantIds[0];
   const accountCurrencies = Array.from(new Set(options
@@ -158,8 +169,40 @@ function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccou
   return { status: 'ambiguous', reason: 'currency-missing' };
 }
 
-// 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源
-function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts = [], currencyCodes = [] } = {}) {
+// 名称识别出的账号 / 币种与账单内容是否一致。content 为账单内容里与账户归属有关的信息（都可缺省）：
+//   unverifiable       —— 表头上方有无法核对原值的长数字（可能正是另一个账号）
+//   merchantIds        —— 内容里识别 / 换出的账号（直接识别、账户映射，含未维护的）与各行已映射出的 MerchantId
+//   currencies         —— 各行已映射出的 Currency
+//   headerCells        —— 表头上方各单元格的文本
+//   knownMerchantIds   —— 已维护的全部大账号（整批候选），用来在 headerCells 里找名称以外的账号
+// 返回冲突原因（content-unverifiable / content-account / content-currency / content-other-account），没有冲突返回 ''。
+//   只要内容里出现了与名称不同的账号或币种就算冲突，不取决于内容里各账号的先后顺序。
+function findNameRecognitionContentConflict({ merchantId, currency } = {}, content = null) {
+  if (!content) return '';
+  if (content.unverifiable) return 'content-unverifiable';
+  const recognizedId = normalizeText(merchantId);
+  const recognizedCurrency = normalizeText(currency).toUpperCase();
+  const listOf = (values) => (Array.isArray(values) ? values : []).map(normalizeText).filter((value) => value !== '');
+  if (listOf(content.merchantIds).some((id) => id !== recognizedId)) return 'content-account';
+  if (listOf(content.currencies).some((code) => code.toUpperCase() !== recognizedCurrency)) return 'content-currency';
+  const strippedRecognized = stripSpecialCharsForMatch(recognizedId);
+  const otherIds = Array.from(new Set(listOf(content.knownMerchantIds)
+    .filter((id) => id !== recognizedId)
+    .map((id) => stripSpecialCharsForMatch(id))
+    .filter((id) => id !== '' && id !== strippedRecognized)));
+  const mentionsOther = listOf(content.headerCells).some((cell) => {
+    // 去掉分隔符后比较（与按内容识别同一口径）。名称识别出的账号本身出现在内容里时，它里面较短的账号不算另一个账号
+    //   （先拿掉它再找）；比它更长、包含它的账号仍按整段去找
+    const stripped = stripSpecialCharsForMatch(cell);
+    const remainder = strippedRecognized ? stripped.split(strippedRecognized).join('\u0000') : stripped;
+    return otherIds.some((id) => (strippedRecognized && id.includes(strippedRecognized) ? stripped : remainder).includes(id));
+  });
+  return mentionsOther ? 'content-other-account' : '';
+}
+
+// 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源。
+//   给了 content 时，名称唯一确定的结果还须与账单内容一致，否则返回 status: 'conflict'（见 findNameRecognitionContentConflict）
+function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts = [], currencyCodes = [], content = null } = {}) {
   const sources = nameSources && Array.isArray(nameSources.sources) ? nameSources.sources : [];
   for (const source of sources) {
     const result = recognizeBigAccountFromText({
@@ -168,7 +211,16 @@ function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts
       maintainedBigAccounts,
       currencyCodes
     });
-    if (result.status !== 'none') return { ...result, source: source.kind };
+    if (result.status === 'none') continue;
+    if (result.status !== 'ok') return { ...result, source: source.kind };
+    const conflict = findNameRecognitionContentConflict(result, content ? {
+      ...content,
+      merchantIds: (Array.isArray(content.merchantIds) ? content.merchantIds : [])
+        .concat(nameSources && Array.isArray(nameSources.contentBridgeClearingIds) ? nameSources.contentBridgeClearingIds : [])
+    } : null);
+    return conflict
+      ? { status: 'conflict', reason: conflict, source: source.kind }
+      : { ...result, source: source.kind };
   }
   return { status: 'none' };
 }
@@ -179,5 +231,6 @@ module.exports = {
   findAccountIdHits,
   buildBigAccountNameSources,
   recognizeBigAccountFromText,
+  findNameRecognitionContentConflict,
   recognizeBigAccountFromNameSources
 };
