@@ -1,0 +1,300 @@
+'use strict';
+
+// v3.2.25：个性化映射设置「优先识读文件名/sheet名」在主进程的接线——大账号顺序证据优先采用名称识别结果、
+//   整批全有或全无的自动分配、完成选择时只用主进程保存的分配、识别日志（spec changes/v3.2.25/feat/
+//   statement-filename-account-recognition/spec.md）。纯函数见 big-account-name-recognition.test.js。
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const acorn = require('acorn');
+const { matchMerchantIds, normalizeMaintainedBigAccounts } = require('../../../src/main-process/big-account-recognition');
+const {
+  NAME_SOURCE_LABELS,
+  buildBigAccountNameSources,
+  recognizeBigAccountFromNameSources
+} = require('../../../src/main-process/big-account-name-recognition');
+
+const MAIN_PATH = path.join(__dirname, '..', '..', '..', 'src', 'main.js');
+const mainSource = fs.readFileSync(MAIN_PATH, 'utf8');
+const mainAst = acorn.parse(mainSource, { ecmaVersion: 'latest', sourceType: 'script' });
+
+function functionSource(name) {
+  const node = mainAst.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === name);
+  if (!node) throw new Error(`未找到函数：${name}`);
+  return mainSource.slice(node.start, node.end);
+}
+
+function loadFunction(name, names = [], values = []) {
+  return Function(...names, `return (${functionSource(name)});`)(...values);
+}
+
+const normalize = (value) => (value === null || value === undefined ? '' : String(value).trim());
+const BIG_ACCOUNTS = [
+  { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
+  { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
+];
+
+// 条目的识别依据：contentWindows 为表头上方各段的内容行；带 sheetNames（数组或 null）即模板勾选了按名称识别
+//   bridgeClearingIds：各段经账户映射换出的清结算账号；skipDirect：MerchantId 显示为「自己输入」的条目不按内容直接识别
+function createEntry(filePath, {
+  contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false
+} = {}) {
+  const detailRows = [['Credit Amount', 'Debit Amount'], ['', '100']];
+  detailRows.rowMetas = [{ sourceRowNumber: 2 }];
+  Object.defineProperty(detailRows, 'bigAccountRecognitionBasis', {
+    enumerable: false,
+    value: Object.freeze({
+      version: 1,
+      headerWindows: Object.freeze(contentWindows.map((cells, index) => Object.freeze({
+        headerRowNumber: 1 + index * 10,
+        candidateRows: Object.freeze([Object.freeze(cells.slice())])
+      }))),
+      bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
+      ...(named ? { nameSources: buildBigAccountNameSources({ filePath, sheetNames }) } : {})
+    })
+  });
+  return { filePath: path.resolve(filePath), detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect };
+}
+
+function selectionRow(entry, index, fileBlockOrdinal = 0) {
+  return {
+    index,
+    fileBlockOrdinal,
+    sourceRowNumber: 2,
+    fileName: path.basename(entry.filePath),
+    filePath: entry.filePath
+  };
+}
+
+function loadEvidenceBuilder({ currencyCodes = ['USD', 'EUR', 'JPY'] } = {}) {
+  const findMatch = loadFunction('findBigAccountMatchInRows', ['normalizeCell', 'matchMerchantIds'], [normalize, matchMerchantIds]);
+  const identifyFromBasis = loadFunction('identifyAccountsFromRecognitionBasis', ['findBigAccountMatchInRows'], [findMatch]);
+  const findBridge = loadFunction('findSelfInputBigAccountBridge', ['normalizeCell', 'matchMerchantIds'], [normalize, matchMerchantIds]);
+  return loadFunction(
+    'buildBigAccountOrderEvidence',
+    [
+      'path', 'normalizeCell', 'expandBigAccountConfigurations', 'identifyAccountsFromRecognitionBasis',
+      'findSelfInputBigAccountBridge', 'matchMerchantIds', 'recognizeBigAccountFromNameSources', 'getAvailableCurrencyCodes'
+    ],
+    [
+      path, normalize, normalizeMaintainedBigAccounts, identifyFromBasis,
+      findBridge, matchMerchantIds, recognizeBigAccountFromNameSources,
+      () => currencyCodes.map((code) => ({ code }))
+    ]
+  );
+}
+
+function buildContext(entries, rows = entries.map((entry, index) => selectionRow(entry, index))) {
+  return {
+    statementSelectionSessionId: 'name-evidence-session',
+    template: { name: 'Bank-HK' },
+    bigAccounts: BIG_ACCOUNTS,
+    fileEntries: entries,
+    rows,
+    rowsWithEmptyBlocks: rows
+  };
+}
+
+const buildAssignments = loadFunction('buildRecognizedBigAccountAssignments', ['path', 'normalizeCell'], [path, normalize]);
+
+test('v3.2.25 顺序证据：勾选的文件采用名称识别结果，未勾选的文件只按内容识别', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  // 内容里没有账号（需求场景）、内容里是同一个账号：勾选时按文件名；未勾选时只按内容
+  const named = createEntry('/private/in/1234567_USD.xlsx');
+  const sameInContent = createEntry('/private/in3/1234567_USD.xlsx', { contentWindows: [['1234567']] });
+  const unnamed = createEntry('/private/in2/1234567_USD.xlsx', { contentWindows: [['7654321']], named: false });
+  const evidence = buildEvidence(buildContext([named, sameInContent, unnamed]));
+  assert.equal(Object.isFrozen(evidence), true);
+  assert.deepEqual(evidence.files.map((file) => [file.nameRecognized === true, file.rows[0].accountKey, file.rows[0].nameSource || '']), [
+    [true, '1234567\u0000USD', 'file-name'],
+    [true, '1234567\u0000USD', 'file-name'],
+    [false, '7654321\u0000USD', '']
+  ]);
+  // 未勾选的文件证据形状不变（不带名称识别字段）
+  assert.deepEqual(Object.keys(evidence.files[2]).sort(), ['fileName', 'fileOrdinal', 'maintenanceChecks', 'orderedAccountKeys', 'resolvedPath', 'rows']);
+  assert.equal(Object.hasOwn(evidence.files[2].rows[0], 'nameSource'), false);
+});
+
+test('v3.2.25 顺序证据（D5）：内容里识别出的账号与名称不一致时不采用名称结果，整批不自动分配', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const clean = createEntry('/private/in/7654321_EUR.xlsx');
+  // ① 内容直接写着另一个已维护的账号
+  const direct = createEntry('/private/in/1234567_USD.xlsx', { contentWindows: [['7654321']] });
+  // ② 「自己输入」：内容里的网银账户号经账户映射换成另一个已维护的账号
+  const bridged = createEntry('/private/in2/1234567_USD.xlsx', { bridgeClearingIds: ['7654321'], skipDirect: true });
+  // ③ 「自己输入」：经账户映射换出的清结算账号没有维护
+  const unmaintained = createEntry('/private/in3/1234567_USD.xlsx', { bridgeClearingIds: ['NOT-MAINTAINED'], skipDirect: true });
+  for (const [label, conflicting, expectedKey] of [
+    ['直接识别', direct, '7654321\u0000USD'],
+    ['账户映射', bridged, '7654321\u0000USD'],
+    ['账户映射换出未维护的账号', unmaintained, '']
+  ]) {
+    const context = buildContext([clean, conflicting]);
+    const evidence = buildEvidence(context);
+    assert.deepEqual(evidence.files.map((file) => file.nameRecognized === true), [true, false], label);
+    // 冲突的文件沿用按内容识别的结果（确认页【提取大账号顺序】与原来一致），不带名称来源
+    assert.deepEqual([evidence.files[1].rows[0].accountKey, Object.hasOwn(evidence.files[1].rows[0], 'nameSource')], [expectedKey, false], label);
+    assert.equal(buildAssignments(context, evidence), null, label);
+  }
+  // 「自己输入」：经账户映射换出的正是名称里的账号 → 不算冲突
+  const agreeing = createEntry('/private/in4/1234567_USD.xlsx', { bridgeClearingIds: ['1234567'], skipDirect: true });
+  const agreed = buildContext([clean, agreeing]);
+  assert.deepEqual(buildAssignments(agreed, buildEvidence(agreed)).map((item) => [item.merchantId, item.currency]),
+    [['7654321', 'EUR'], ['1234567', 'USD']]);
+});
+
+test('v3.2.25 顺序证据：名称识别不出时沿用内容识别；Sheet 名可识别；一个文件多段账户时不按名称识别', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const byContent = createEntry('/private/in/11月流水.xlsx', { contentWindows: [['1234567']] });
+  const bySheet = createEntry('/private/in/12月流水.xlsx', { sheetNames: ['7654321 EUR'] });
+  const multiBlock = createEntry('/private/in/7654321_EUR.xlsx', { contentWindows: [['1234567'], ['7654321']] });
+  const rows = [
+    selectionRow(byContent, 0),
+    selectionRow(bySheet, 1),
+    selectionRow(multiBlock, 2, 0),
+    selectionRow(multiBlock, 3, 1)
+  ];
+  const evidence = buildEvidence(buildContext([byContent, bySheet, multiBlock], rows));
+  assert.deepEqual(evidence.files.map((file) => file.rows.map((row) => [row.accountKey, row.nameSource || ''])), [
+    [['1234567\u0000USD', '']],
+    [['7654321\u0000EUR', 'sheet-name']],
+    // 多段：仍按各段内容识别（多币种账号按原口径取首个币种并标记待核对）
+    [['1234567\u0000USD', ''], ['7654321\u0000USD', '']]
+  ]);
+  assert.deepEqual(evidence.files.map((file) => file.nameRecognized === true), [false, true, false]);
+});
+
+test('v3.2.25 自动分配：整批每个账号块都由名称唯一识别才给出分配，否则为 null', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const first = createEntry('/private/in/1234567_USD.xlsx');
+  const second = createEntry('/private/in/7654321-EUR.xlsx');
+  const allNamed = buildContext([first, second]);
+  assert.deepEqual(buildAssignments(allNamed, buildEvidence(allNamed)), [
+    { rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' },
+    { rowIndex: 1, merchantId: '7654321', currency: 'EUR', source: 'file-name', fileName: '7654321-EUR.xlsx' }
+  ]);
+
+  // 一个文件只能按内容识别（名称里没有账号）：整批不自动分配
+  const contentOnly = createEntry('/private/in/11月流水.xlsx', { contentWindows: [['7654321']] });
+  const mixed = buildContext([first, contentOnly]);
+  assert.equal(buildAssignments(mixed, buildEvidence(mixed)), null);
+
+  // 多币种账号的名称里没有币种（D3）：整批不自动分配
+  const noCurrency = createEntry('/private/in/7654321.xlsx');
+  const ambiguous = buildContext([first, noCurrency]);
+  assert.equal(buildAssignments(ambiguous, buildEvidence(ambiguous)), null);
+
+  // 同批有未勾选模板的文件：整批不自动分配
+  const unnamed = createEntry('/private/in/7654321_EUR.xlsx', { named: false });
+  const partlyEnabled = buildContext([first, unnamed]);
+  assert.equal(buildAssignments(partlyEnabled, buildEvidence(partlyEnabled)), null);
+
+  assert.equal(buildAssignments({ rows: [] }, { files: [] }), null);
+
+  // 多个文件识别为同一个账号（同一账号的多份账单）：各自分配该账号，经原有校验放行
+  const sameA = createEntry('/private/in/1234567_USD_1101.xlsx');
+  const sameB = createEntry('/private/in/1234567_USD_1102.xlsx');
+  const sameAccount = buildContext([sameA, sameB]);
+  assert.deepEqual(buildAssignments(sameAccount, buildEvidence(sameAccount)).map((item) => [item.rowIndex, item.merchantId, item.currency]),
+    [[0, '1234567', 'USD'], [1, '1234567', 'USD']]);
+});
+
+test('v3.2.25 顺序证据：币种映射表读不到时不按名称识别（核对不出名称里的其他币种）', () => {
+  const buildEvidence = loadEvidenceBuilder({ currencyCodes: [] });
+  // 文件名写的是 JPY，账号只维护了 USD：币种表可用时识别不出；币种表读不到时不能当成没写币种而直接采用
+  const context = buildContext([createEntry('/private/in/1234567_JPY.xlsx')]);
+  const evidence = buildEvidence(context);
+  assert.deepEqual([evidence.files[0].nameRecognized === true, evidence.files[0].rows[0].accountKey], [false, '']);
+  assert.equal(buildAssignments(context, evidence), null);
+});
+
+test('v3.2.25 待选择上下文：只有名称识别出结果时才带分配，保存后仍在且不可改', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const createContext = loadFunction(
+    'createPendingBigAccountSelectionContext',
+    ['normalizeCell', 'buildBigAccountOrderEvidence', 'buildRecognizedBigAccountAssignments'],
+    [normalize, buildEvidence, buildAssignments]
+  );
+  const named = buildContext([createEntry('/private/in/1234567_USD.xlsx')]);
+  const staged = createContext({ previewOnly: true, statementSelectionSessionId: 'name-evidence-session' }, named);
+  assert.deepEqual(staged.recognizedAssignments.map((item) => [item.rowIndex, item.merchantId, item.currency]), [[0, '1234567', 'USD']]);
+
+  const unnamed = buildContext([createEntry('/private/in/1234567_USD.xlsx', { named: false })]);
+  assert.equal(createContext({ previewOnly: true, statementSelectionSessionId: 'name-evidence-session' }, unnamed).recognizedAssignments, null);
+
+  const rememberAndRequire = Function(
+    'randomUUID', 'normalizeCell', 'normalizeInputFilePaths', 'cloneRowsWithMetadata', 'path',
+    `let lastPendingBigAccountSelection = null;
+     const remember = (${functionSource('rememberPendingBigAccountSelection')});
+     const requirePending = (${functionSource('requirePendingBigAccountSelection')});
+     return (context) => requirePending(remember(context));`
+  )(() => 'name-evidence-context', normalize, (values) => (Array.isArray(values) ? values.slice() : []), (rows) => rows, path);
+  const stored = rememberAndRequire(staged);
+  assert.deepEqual(stored.recognizedAssignments, staged.recognizedAssignments);
+  assert.equal(Object.isFrozen(stored.recognizedAssignments) && Object.isFrozen(stored.recognizedAssignments[0]), true);
+  assert.equal(rememberAndRequire(buildContext([createEntry('/private/in/x.xlsx', { named: false })])).recognizedAssignments, null);
+});
+
+test('v3.2.25 完成选择：useRecognizedAssignments 只用主进程保存的分配，没有时按选择无效拒绝', () => {
+  class FileValidationError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+  const buildPayload = loadFunction('buildRecognizedBigAccountSelectionPayload', ['FileValidationError'], [FileValidationError]);
+  assert.deepEqual(buildPayload({
+    recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: 'a.xlsx' }]
+  }), { assignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD' }] });
+  for (const context of [{ recognizedAssignments: null }, { recognizedAssignments: [] }, {}]) {
+    assert.throws(() => buildPayload(context), (error) => error.code === 'BIG_ACCOUNT_SELECTION_INVALID');
+  }
+
+  // 保存的分配经原有校验（normalizePendingBigAccountSelection）：行数、行号、账号与币种都须有效
+  const normalizeSelection = loadFunction('normalizePendingBigAccountSelection', ['normalizeCell', 'FileValidationError'], [normalize, FileValidationError]);
+  const pendingContext = { bigAccounts: BIG_ACCOUNTS, rows: [{ index: 0 }, { index: 1 }] };
+  assert.deepEqual(normalizeSelection(pendingContext, buildPayload({
+    recognizedAssignments: [
+      { rowIndex: 1, merchantId: '7654321', currency: 'EUR' },
+      { rowIndex: 0, merchantId: '1234567', currency: 'USD' }
+    ]
+  })).normalizedAssignments, [
+    { merchantId: '1234567', currency: 'USD', rowIndex: 0 },
+    { merchantId: '7654321', currency: 'EUR', rowIndex: 1 }
+  ]);
+});
+
+test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整账户号、币种与来源', () => {
+  const entries = [];
+  const logAssignments = loadFunction(
+    'logRecognizedBigAccountAssignments',
+    ['appendActivityLogEntry', 'normalizeCell', 'BIG_ACCOUNT_NAME_SOURCE_LABELS', 'isFilenameMappingMode'],
+    [(entry) => entries.push(entry), normalize, NAME_SOURCE_LABELS, (templateId) => templateId === '__FILENAME_MAPPING__']
+  );
+  logAssignments({
+    template: { name: 'Bank-HK' },
+    recognizedAssignments: [
+      { rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' },
+      { rowIndex: 1, merchantId: '7654321', currency: 'EUR', source: 'sheet-name', fileName: '12月流水.xlsx' }
+    ]
+  });
+  assert.deepEqual(entries, [{
+    level: 'info',
+    source: 'main',
+    domain: 'statement',
+    message: '按文件名 / Sheet 名识别大账号，未弹出确认页',
+    details: [
+      '模板名：Bank-HK',
+      '文件名：1234567_USD.xlsx；账户号：1234567；币种：USD；来源：文件名',
+      '文件名：12月流水.xlsx；账户号：7654321；币种：EUR；来源：Sheet 名'
+    ]
+  }]);
+  logAssignments({ template: { name: 'Bank-HK' }, recognizedAssignments: null });
+  assert.equal(entries.length, 1);
+  // 按文件名映射模板导入：各文件可能命中不同模板，日志用该入口的固定名称
+  logAssignments({
+    templateId: '__FILENAME_MAPPING__',
+    template: { name: 'Bank-HK' },
+    recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' }]
+  });
+  assert.equal(entries[1].details[0], '模板名：按文件名映射模板');
+});

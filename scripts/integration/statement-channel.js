@@ -346,13 +346,17 @@ function createEnvironment(dir, label, overrides = {}) {
     MERCHANT_ID_CURRENCY_ONLY_MARKER,
     MERCHANT_ID_CURRENCY_ONLY_OPTION: '原始账单仅有币种无账户号',
     mapEachCollectingCurrencyBigAccountIssues,
-    ADVANCED_MAPPING_FIELDS: [],
+    // v3.2.25：个性化映射设置「优先识读文件名/sheet名」是开关型映射行，与正式配置一样不作为导出字段（Step2k 使用）
+    buildBigAccountNameSources: require('../../src/main-process/big-account-name-recognition').buildBigAccountNameSources,
+    ADVANCED_MAPPING_FIELDS: ['优先识读文件名/sheet名'],
     // v3.2.19：原始账单预处理「过滤账单」（本脚本不使用，仅满足生成配置的依赖）
     PREPROCESS_ROW_FILTER_MAPPING_FIELD: '过滤账单',
     PREPROCESS_ROW_FILTER_ENABLED_OPTION: '是',
     // v3.2.19：重复账单过滤与逻辑取值（本脚本不使用，仅满足生成配置的依赖）
     DUPLICATE_ROW_FILTER_MAPPING_FIELD: '重复账单过滤',
     DUPLICATE_ROW_FILTER_ENABLED_OPTION: '是',
+    FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD: '优先识读文件名/sheet名',
+    FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION: '是',
     // v3.2.21：原始账单预处理「跨 Sheet 回填」（本脚本不使用，仅满足生成配置的依赖）
     CROSS_SHEET_BACKFILL_MAPPING_FIELD: '跨 Sheet 回填',
     CROSS_SHEET_BACKFILL_ENABLED_OPTION: '是',
@@ -366,6 +370,7 @@ function createEnvironment(dir, label, overrides = {}) {
     templateHeaderUpdateTools: createTemplateHeaderUpdateTools({
       BALANCE_DISABLED_OPTION: '无',
       BALANCE_CALCULATED_OPTION: '通过发生额计算',
+      FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD: '优先识读文件名/sheet名',
       CONCAT_FIELDS_MAPPING_FIELD: '__CONCAT__',
       FEATURE_FILTER_MAPPING_FIELD: '__FEATURE_FILTER_MAPPING__',
       SIGNED_AMOUNT_MAPPING_FIELD: '__SIGNED_AMOUNT__',
@@ -446,7 +451,7 @@ function createEnvironment(dir, label, overrides = {}) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'resolveStatementFeatureFilters',
     'buildCurrencyBigAccountMappingConfig',
     'buildMappedRowsForFile',
@@ -1511,6 +1516,171 @@ async function verifyAutoBigAccountUsesInjectedRows(dir) {
     ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）']
   ], 'Step2j.注入后仍是同一账户时按注入后的条目拒绝（只列一次）');
   assertEq(env.exportFiles(), [], 'Step2j.预检不产出文件');
+}
+
+// (k) v3.2.25 个性化映射设置「优先识读文件名/sheet名」（真实读取与映射、真实完成选择与生成）：
+//   勾选后整批都能按文件名 / 单一 Sheet 的 Sheet 名唯一识别出大账号与币种时，导入结果带 autoAssign，界面不弹确认页、以
+//   useRecognizedAssignments 完成选择（请求里不带账号），按识别结果生成并在日志逐文件记录；有一份识别不出时整批回到手动
+//   选择；未勾选时与原来一致。原表的账号、币种列不含可用信息（由大账号覆盖）。
+async function verifyFileNameAccountRecognition(dir) {
+  const SWITCH_FIELD = '优先识读文件名/sheet名';
+  const writeNamed = (filePath, sheetNames, rows) => {
+    const workbook = XLSX.utils.book_new();
+    sheetNames.forEach((sheetName, index) => {
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(index === 0 ? [LAYOUTS.A.headers, ...rows] : [['备注']]), sheetName);
+    });
+    XLSX.writeFile(workbook, filePath);
+  };
+  const sourceDir = path.join(dir, 'step2k-in');
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const byFileName = path.join(sourceDir, '1234567_USD.xlsx');
+  const bySheetName = path.join(sourceDir, '11月流水.xlsx');
+  const multiSheet = path.join(sourceDir, '12月流水.xlsx');
+  const noCurrency = path.join(sourceDir, '7654321.xlsx');
+  writeNamed(byFileName, ['Sheet1'], [['2026-09-01', '', '', '10', ''], ['2026-09-02', '', '', '', '3']]);
+  writeNamed(bySheetName, ['7654321 EUR'], [['2026-09-01', '', '', '5', '']]);
+  // 两个 Sheet：不看 Sheet 名；多币种账号的文件名没有币种：识别不出
+  writeNamed(multiSheet, ['7654321 EUR', '说明'], [['2026-09-01', '', '', '6', '']]);
+  writeNamed(noCurrency, ['Sheet1'], [['2026-09-01', '', '', '7', '']]);
+
+  // automation：走 Billflow 自动制作的无界面入口（预检 → 生成），不经完成选择通道
+  const run = async (label, filePaths, { enabled = true, manualAssignments = null, automation = false } = {}) => {
+    const env = createEnvironment(dir, label);
+    const template = env.defineTemplate('名称识别-上海', 'A', { balance: '无', merchant: `${FIXED}${MULTI}` });
+    if (enabled) env.exportMappingsByTemplateId.get(template.id).push({ templateField: SWITCH_FIELD, mappedField: '是', mappedFields: [] });
+    env.saveWithChannel(template, { mode: 'create' });
+    env.bigAccountsByTemplateId.set(template.id, [
+      { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
+      { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
+    ]);
+    const logEntries = [];
+    const scope = createMainScope({
+      ...env.mainDeps,
+      ...env.fns,
+      fileImportInProgress: false,
+      lastPendingBigAccountSelection: null,
+      lastFileImportContext: null,
+      statementImportSessions: new Map(),
+      getEnumConfig: () => ({}),
+      getStatementChannelMigrationPendingMessage: () => null,
+      clearPendingManualBalancePrompt: () => {},
+      clearGeneratedExports: () => {},
+      statementDuplicateReview: { clear: () => {}, cancel: () => {}, review: ({ entries }) => ({ status: 'ok', entries }) },
+      executeFilenameMappingImportPlan: () => {},
+      ensureStorageRoot: () => env.storageRoot,
+      createErrorResult: (payload) => ({ status: 'error', ...payload }),
+      appendActivityLogEntry: (entry) => { logEntries.push(entry); },
+      getAvailableCurrencyCodes: () => ['USD', 'EUR', 'JPY'].map((code) => ({ code })),
+      // 自动化入口的调用上下文（界面状态隔离由 billflow-automation.js 的真实应用用例覆盖）
+      archiveOperationContext: { run: (_context, fn) => fn(), getStore: () => null },
+      statementAutomationRunContext: null
+    });
+    if (automation) {
+      const { createStatementOutputJournal } = require('../../src/main-process/statement-output-rollback');
+      const preview = await scope.previewAutomationStatementImport(filePaths);
+      if (preview.status !== 'ready') return { env, preview, logEntries };
+      const outputJournal = createStatementOutputJournal({ stagingRoot: dir });
+      const generated = scope.generateAutomationStatementFiles({
+        prepared: preview.prepared, outputJournal, outputRoot: path.join(dir, `${label}-out`)
+      });
+      outputJournal.commit();
+      return { env, preview, generated, logEntries };
+    }
+    const prepared = { previewOnly: true, inputFilePaths: filePaths, selectionResult: { filePaths } };
+    const preview = await scope.handleFilenameMappingImport(prepared);
+    const pending = prepared.pendingBigAccountSelection || null;
+    if (!pending) return { env, preview, pending, logEntries };
+    const contextId = scope.rememberPendingBigAccountSelection(pending);
+    const handler = scope.nested('completeBigAccountSelectionHandler');
+    const payload = manualAssignments
+      ? { contextId, assignments: pending.rows.map((row, index) => ({ index: row.index, ...manualAssignments[index] })) }
+      // 与界面一样：只带 contextId 与 useRecognizedAssignments，另附一组错误的账号验证主进程不采用请求里的分配
+      : { contextId, useRecognizedAssignments: true, assignments: pending.rows.map((row) => ({ index: row.index, merchantId: '7654321', currency: 'USD' })) };
+    const outcome = scope.markContinuationPrepareRejection(await handler.prepare(null, payload), { keepErrorCodes: ['BIG_ACCOUNT_SELECTION_INVALID'] });
+    const generated = outcome.proceed
+      ? await handler.execute(null, outcome, { fileEvidence: { filePlan: outcome.filePlan } })
+      : null;
+    return { env, preview, pending, outcome, generated, logEntries, pendingAfter: scope.lastPendingBigAccountSelection };
+  };
+  const detailAccounts = (env) => env.exportFiles().filter((name) => name.startsWith('detail/')).sort()
+    .flatMap((name) => readDetailColumns(path.join(env.storageRoot, 'exports', TODAY, name), ['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'])
+      .map((row) => row.map((cell) => (cell === undefined ? '' : String(cell)))));
+  const recognitionLogs = (entries) => entries.filter((entry) => entry && entry.message === '按文件名 / Sheet 名识别大账号，未弹出确认页');
+
+  // ① 文件名、单一 Sheet 的 Sheet 名各识别一份：不经确认页直接生成
+  const auto = await run('step2k-auto', [byFileName, bySheetName]);
+  assertEq([auto.preview && auto.preview.status, auto.preview && auto.preview.autoAssign, (auto.preview && auto.preview.rows || []).length],
+    ['select-big-account', true, 2], 'Step2k.整批都按名称识别出大账号：导入结果带 autoAssign');
+  assertEq(JSON.stringify(auto.preview).includes('1234567_USD') ? Object.keys(auto.preview).includes('recognizedAssignments') : false, false,
+    'Step2k.返回界面的结果不带识别出的分配（账号由主进程保存）');
+  assertEq((auto.pending.recognizedAssignments || []).map((item) => [item.rowIndex, item.merchantId, item.currency, item.source, item.fileName]), [
+    [0, '1234567', 'USD', 'file-name', '1234567_USD.xlsx'],
+    [1, '7654321', 'EUR', 'sheet-name', '11月流水.xlsx']
+  ], 'Step2k.主进程保存的分配：文件名识别一份、Sheet 名识别一份');
+  assertEq([auto.outcome.proceed, auto.outcome.usesRecognizedAssignments, auto.outcome.normalizedAssignments], [true, true, [
+    { merchantId: '1234567', currency: 'USD', rowIndex: 0 },
+    { merchantId: '7654321', currency: 'EUR', rowIndex: 1 }
+  ]], 'Step2k.完成选择只用主进程保存的分配，请求里附带的账号不采用');
+  assertEq([auto.generated && auto.generated.status, auto.pendingAfter], ['captured', null], 'Step2k.按识别结果生成，选择上下文已取走');
+  assertEq(detailAccounts(auto.env).sort(), [
+    ['1234567', 'USD', '', '3'], ['1234567', 'USD', '10', ''], ['7654321', 'EUR', '5', '']
+  ].sort(), 'Step2k.明细的 MerchantId / Currency 为按名称识别出的大账号与币种');
+  assertEq(recognitionLogs(auto.logEntries).map((entry) => [entry.level, entry.details]), [['info', [
+    '模板名：按文件名映射模板',
+    '文件名：1234567_USD.xlsx；账户号：1234567；币种：USD；来源：文件名',
+    '文件名：11月流水.xlsx；账户号：7654321；币种：EUR；来源：Sheet 名'
+  ]]], 'Step2k.info 日志逐文件记录文件名、完整账户号、币种与来源（spec D4）');
+
+  // ② 有一份识别不出（两个 Sheet 不看 Sheet 名；多币种账号的文件名没有币种）：整批回到手动选择
+  for (const [label, extra] of [['多 Sheet 文件', multiSheet], ['多币种账号缺币种', noCurrency]]) {
+    const manual = await run(`step2k-manual-${label === '多 Sheet 文件' ? 'a' : 'b'}`, [byFileName, extra]);
+    assertEq([manual.preview && manual.preview.status, Object.hasOwn(manual.preview || {}, 'autoAssign'), manual.pending.recognizedAssignments,
+      manual.outcome.proceed, manual.outcome.result && manual.outcome.result.errorCode, manual.outcome.result && manual.outcome.result.preservesSession,
+      manual.pendingAfter !== null],
+    ['select-big-account', false, null, false, 'BIG_ACCOUNT_SELECTION_INVALID', undefined, true],
+    `Step2k.${label}识别不出：不带 autoAssign；强行按识别结果完成时按选择无效拒绝并保留选择上下文`);
+    assertEq([manual.env.exportFiles(), recognitionLogs(manual.logEntries)], [[], []], `Step2k.${label}：不生成、不写识别日志`);
+  }
+  // 手动选择照常可用，且不写识别日志
+  const picked = await run('step2k-picked', [byFileName, noCurrency], {
+    manualAssignments: [{ merchantId: '1234567', currency: 'USD' }, { merchantId: '7654321', currency: 'USD' }]
+  });
+  assertEq([picked.outcome.proceed, picked.generated && picked.generated.status, recognitionLogs(picked.logEntries)], [true, 'captured', []],
+    'Step2k.识别不出时手动选择照常生成，不写识别日志');
+  assertEq(detailAccounts(picked.env).sort(), [['1234567', 'USD', '', '3'], ['1234567', 'USD', '10', ''], ['7654321', 'USD', '7', '']].sort(),
+    'Step2k.手动选择按所选大账号生成');
+
+  // ④ Billflow 自动制作：整批都按名称识别出大账号时采用识别结果生成并记日志；识别不出、未勾选时仍按需要手动选择大账号失败
+  const automated = await run('step2k-automation', [byFileName, bySheetName], { automation: true });
+  assertEq([automated.preview.status, Boolean(automated.generated && automated.generated.detail), automated.preview.prepared.pendingBigAccountSelection],
+    ['ready', true, null], 'Step2k.自动化：整批按名称识别出大账号，预检可生成');
+  assertEq(readDetailColumns(automated.generated.detail.filePath, ['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'])
+    .map((row) => row.map((cell) => (cell === undefined ? '' : String(cell)))).sort(),
+  [['1234567', 'USD', '', '3'], ['1234567', 'USD', '10', ''], ['7654321', 'EUR', '5', '']].sort(),
+  'Step2k.自动化：明细的 MerchantId / Currency 为按名称识别出的大账号与币种');
+  assertEq(automated.logEntries.filter((entry) => /按文件名 \/ Sheet 名识别大账号/.test(String(entry && entry.message)))
+    .map((entry) => [entry.level, entry.message, entry.details]), [['info', '按文件名 / Sheet 名识别大账号（Billflow 自动制作，无人工确认）', [
+    '模板名：按文件名映射模板',
+    '文件名：1234567_USD.xlsx；账户号：1234567；币种：USD；来源：文件名',
+    '文件名：11月流水.xlsx；账户号：7654321；币种：EUR；来源：Sheet 名'
+  ]]], 'Step2k.自动化：同样在 info 日志逐文件记录识别结果');
+  for (const [label, files, options] of [
+    ['有文件识别不出', [byFileName, noCurrency], { automation: true }],
+    ['未勾选', [byFileName, bySheetName], { automation: true, enabled: false }]
+  ]) {
+    const blocked = await run(`step2k-automation-${options.enabled === false ? 'off' : 'manual'}`, files, options);
+    assertEq([blocked.preview.status, blocked.env.exportFiles(), blocked.logEntries.filter((entry) => /识别大账号/.test(String(entry && entry.message)))],
+      ['needs-big-account-selection', [], []], `Step2k.自动化（${label}）：仍按需要手动选择大账号处理，不生成、不写识别日志`);
+  }
+
+  // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
+  const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });
+  assertEq([disabled.preview && disabled.preview.status, Object.hasOwn(disabled.preview || {}, 'autoAssign'), disabled.pending.recognizedAssignments,
+    disabled.outcome.proceed, disabled.outcome.result && disabled.outcome.result.errorCode],
+  ['select-big-account', false, null, false, 'BIG_ACCOUNT_SELECTION_INVALID'], 'Step2k.未勾选：照常手动选择，不按名称识别');
+  assertEq(disabled.pending.fileEntries.map((entry) => Object.hasOwn(entry.detailRows.bigAccountRecognitionBasis || {}, 'nameSources')), [false, false],
+    'Step2k.未勾选：识别依据不带文件名 / Sheet 名');
+  assertEq(disabled.env.exportFiles(), [], 'Step2k.未勾选：未选择前不产出文件');
 }
 
 // 导入入口：渠道校验（余额方式、待处理冲突）位于大账号聚合与生成之前。
@@ -2759,6 +2929,7 @@ async function run() {
     await verifyFilenameMappingHeaderOnlyBatch(dir);
     await verifyBigAccountSelectionDefersProvisionalConflict(dir);
     await verifyAutoBigAccountUsesInjectedRows(dir);
+    await verifyFileNameAccountRecognition(dir);
     verifyMixedGroups(dir);
     verifyCalculatedSeedAndGap(dir);
     verifyLegacyMigration(dir);

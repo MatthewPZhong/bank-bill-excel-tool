@@ -777,6 +777,11 @@ const {
   resolveRecognizedBigAccount
 } = require('./main-process/big-account-recognition');
 const {
+  NAME_SOURCE_LABELS: BIG_ACCOUNT_NAME_SOURCE_LABELS,
+  buildBigAccountNameSources,
+  recognizeBigAccountFromNameSources
+} = require('./main-process/big-account-name-recognition');
+const {
   NEW_ACCOUNT_EXPORT_NAME,
   normalizeNewAccountAccounts,
   prepareNewAccountGeneration,
@@ -1656,6 +1661,11 @@ const AMOUNT_BASED_NAME_MAPPING_FIELD = '根据发生额做映射的户名';
 const AMOUNT_BASED_ACCOUNT_MAPPING_FIELD = '根据发生额做映射的账户号';
 const AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD = '按字段区分发生额';
 const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
+// v3.2.25：个性化映射设置「优先识读文件名/sheet名」——勾选时，导入需要确认大账号的账单先按文件名、
+//   再按单一 Sheet 的 Sheet 名识别账户与币种，整批都唯一识别出时不弹确认页（spec changes/v3.2.25/feat/
+//   statement-filename-account-recognition/spec.md）。开关存为映射行，没有规则。
+const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
+const FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1694,7 +1704,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   原映射的字段值）；两项同在 v3.2.21 首次出现，共用 v9。未用到时按上面的规则写 v5～v8。
 // v3.2.24：含「余额账单」模板（条目 templateType 为 balance）时写 v11，v3.2.23 及更早版本整包拒绝（旧版会忽略模板类型，
 //   把余额账单模板当成明细模板参与表头自动识别）；未用到时按上面的规则写 v5～v10。
-const SUPPORTED_BUNDLE_VERSION = 11;
+// v3.2.25：有模板勾选个性化映射设置「优先识读文件名/sheet名」时写 v12，v3.2.24 及更早版本整包拒绝（旧版不认识
+//   这一映射行，会把它当成导出字段）；未用到时按上面的规则写 v5～v11。
+const SUPPORTED_BUNDLE_VERSION = 12;
+const FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION = 12;
 const TEMPLATE_TYPE_BUNDLE_VERSION = 11;
 // v3.2.21 功能首次出现的包版本（固定；SUPPORTED_BUNDLE_VERSION 只表示能读取的最高版本）
 const LOGIC_VALUE_FEATURE_BUNDLE_VERSION = 9;
@@ -1721,7 +1734,8 @@ const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
   AMOUNT_BASED_NAME_MAPPING_FIELD,
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
-  AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD
+  AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
+  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1744,6 +1758,7 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   LOGIC_VALUE_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION,
+  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
   BILL_SPLIT_MERGE_ENABLED_OPTION,
   REUSE_MODULE_MAPPING_FIELD,
@@ -2366,6 +2381,10 @@ function rememberPendingBigAccountSelection(context = null) {
           ? context.assertSessionCurrent
           : null,
         bigAccountOrderEvidence: context.bigAccountOrderEvidence || null,
+        // v3.2.25：整批都按文件名 / Sheet 名唯一识别出大账号时的分配（见 buildRecognizedBigAccountAssignments），否则为 null
+        recognizedAssignments: Array.isArray(context.recognizedAssignments)
+          ? Object.freeze(context.recognizedAssignments.map((item) => Object.freeze({ ...item })))
+          : null,
         // v3.2.19：重复账单过滤——映射这些条目时的模板配置指纹（见 buildDuplicateReviewConfigStamp）
         ...(context.duplicateReviewConfig ? {
           duplicateReviewConfig: Object.freeze({
@@ -2424,8 +2443,40 @@ function createPendingBigAccountSelectionContext(prepared, context) {
   }
   return {
     ...pendingContext,
-    bigAccountOrderEvidence
+    bigAccountOrderEvidence,
+    // v3.2.25：有文件按文件名 / Sheet 名识别出大账号（模板勾选了「优先识读文件名/sheet名」）时才计算
+    recognizedAssignments: bigAccountOrderEvidence && Array.isArray(bigAccountOrderEvidence.files)
+      && bigAccountOrderEvidence.files.some((file) => file && file.nameRecognized === true)
+      ? buildRecognizedBigAccountAssignments(pendingContext, bigAccountOrderEvidence)
+      : null
   };
+}
+
+// v3.2.25：个性化映射设置「优先识读文件名/sheet名」——本批每个待分配的账号块都由文件名 / Sheet 名唯一识别出
+//   大账号与币种时，返回逐块的分配（rowIndex 与选择窗口的行一致，另带文件名与识别来源供日志使用）；有任何一块不是时返回
+//   null，照常弹出确认页。按内容识别出的账号不算（未勾选的模板没有名称识别结果）。
+function buildRecognizedBigAccountAssignments(pendingContext, evidence) {
+  const rows = Array.isArray(pendingContext && pendingContext.rows) ? pendingContext.rows : [];
+  const files = evidence && Array.isArray(evidence.files) ? evidence.files : [];
+  if (!rows.length) return null;
+  const assignments = [];
+  for (let position = 0; position < rows.length; position += 1) {
+    const row = rows[position];
+    const resolvedPath = path.resolve(row.filePath || '');
+    const fileEvidence = files.find((file) => file.resolvedPath === resolvedPath);
+    const rowEvidence = fileEvidence && fileEvidence.nameRecognized === true
+      ? fileEvidence.rows.find((item) => item.blockOrdinal === Number(row.fileBlockOrdinal))
+      : null;
+    if (!rowEvidence || !rowEvidence.nameSource || !rowEvidence.merchantId || !rowEvidence.currency) return null;
+    assignments.push({
+      rowIndex: Number.isInteger(row.index) ? row.index : position,
+      merchantId: rowEvidence.merchantId,
+      currency: rowEvidence.currency,
+      source: rowEvidence.nameSource,
+      fileName: normalizeCell(row.fileName) || fileEvidence.fileName
+    });
+  }
+  return assignments;
 }
 
 function stagePendingBigAccountSelection(prepared, context) {
@@ -2624,7 +2675,9 @@ function buildBalanceMismatchConfirmResult(mismatches, generatedFiles) {
   };
 }
 
-function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], fixedAssignments = [], templateId } = {}) {
+// autoAssign（v3.2.25）：整批都已按文件名 / Sheet 名唯一识别出大账号，界面不弹确认页，直接以 useRecognizedAssignments
+//   请求完成选择（账号分配由主进程保存，结果里不带）
+function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], fixedAssignments = [], templateId, autoAssign = false } = {}) {
   const mapRow = (row, index) => ({
     index: Number.isInteger(row.index) ? row.index : index,
     label: `${index + 1}.`,
@@ -2635,6 +2688,7 @@ function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], f
     status: 'select-big-account',
     message: '请选择本次使用的大账号 / 币种',
     selectionMode: 'multi-row',
+    ...(autoAssign ? { autoAssign: true } : {}),
     templateId,
     rows: rows.map(mapRow),
     bigAccounts: bigAccounts.map((item) => ({
@@ -2731,6 +2785,54 @@ function normalizePendingBigAccountSelection(pendingContext, payload = {}) {
     };
   }).sort((left, right) => left.rowIndex - right.rowIndex);
   return { normalizedAssignments };
+}
+
+// v3.2.25：把导入预检时按文件名 / Sheet 名识别并保存的分配（recognizedAssignments）转成完成选择的请求载荷
+function buildRecognizedBigAccountSelectionPayload(pendingContext) {
+  const recognized = pendingContext && Array.isArray(pendingContext.recognizedAssignments)
+    ? pendingContext.recognizedAssignments
+    : null;
+  if (!recognized || !recognized.length) {
+    throw new FileValidationError(
+      'BIG_ACCOUNT_SELECTION_INVALID',
+      '未能按文件名 / Sheet 名确定全部大账号，请手动选择大账号 / 币种'
+    );
+  }
+  return {
+    assignments: recognized.map((item) => ({
+      rowIndex: item.rowIndex,
+      merchantId: item.merchantId,
+      currency: item.currency
+    }))
+  };
+}
+
+// v3.2.25（spec D4，用户 2026-12-01 确认）：按文件名 / Sheet 名识别大账号、未弹确认页时，在 info 日志逐文件记录文件名、
+//   完整账户号、币种与识别来源，供事后核对账户归属。完整账户号写入日志是本条记录经用户确认的例外，其他日志仍不写完整账号
+//   automation：Billflow 自动制作采用识别结果时的同一条记录（只写本机 info 日志，不进自动化日志与交给 Billflow 的结果）
+function logRecognizedBigAccountAssignments(pendingContext, { automation = false } = {}) {
+  const recognized = pendingContext && Array.isArray(pendingContext.recognizedAssignments)
+    ? pendingContext.recognizedAssignments
+    : [];
+  if (!recognized.length) return;
+  appendActivityLogEntry({
+    level: 'info',
+    source: 'main',
+    domain: 'statement',
+    message: automation
+      ? '按文件名 / Sheet 名识别大账号（Billflow 自动制作，无人工确认）'
+      : '按文件名 / Sheet 名识别大账号，未弹出确认页',
+    details: [
+      // 按文件名映射模板导入时各文件可能命中不同模板，沿用该入口日志的固定名称（不取首个命中模板的名称）
+      `模板名：${isFilenameMappingMode(pendingContext.templateId)
+        ? '按文件名映射模板'
+        : (normalizeCell(pendingContext.template && pendingContext.template.name) || 'N/A')}`,
+      ...recognized.map((item) => (
+        `文件名：${normalizeCell(item.fileName) || 'N/A'}；账户号：${item.merchantId}；币种：${item.currency}；`
+          + `来源：${BIG_ACCOUNT_NAME_SOURCE_LABELS[item.source] || item.source}`
+      ))
+    ]
+  });
 }
 
 function selectPendingBigAccountRows(pendingContext, rowIndexes = []) {
@@ -4228,6 +4330,10 @@ function buildTemplateLibraryPayload() {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // 优先识读文件名/sheet名（v12，开关是映射行）
+  if (entries.some((entry) => isFileNameAccountRecognitionEnabled(entry && entry.mappings))) {
+    return FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION;
+  }
   // 余额账单模板（v11）
   if (entries.some((entry) => normalizeTemplateType(entry && entry.templateType) === TEMPLATE_TYPES.balance)) {
     return TEMPLATE_TYPE_BUNDLE_VERSION;
@@ -4726,6 +4832,14 @@ function isCrossSheetBackfillEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
     normalizeCell(mapping && mapping.templateField) === CROSS_SHEET_BACKFILL_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === CROSS_SHEET_BACKFILL_ENABLED_OPTION
+  ));
+}
+
+// v3.2.25：个性化映射设置「优先识读文件名/sheet名」是否勾选（开关是映射行）
+function isFileNameAccountRecognitionEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
   ));
 }
 
@@ -9542,6 +9656,17 @@ function validateTemplateConfiguration({
       return;
     }
 
+    if (targetField === FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+          ? FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
     if (targetField === BILL_SPLIT_MERGE_MAPPING_FIELD) {
       cleanedMappings.push({
         templateField: targetField,
@@ -12751,6 +12876,8 @@ function buildStatementGenerationConfig({
     crossSheetBackfillCurrencyCodes,
     // v3.2.19：原始账单预处理「重复账单过滤」——映射时为源行算指纹，导入时跨文件查重（spec §8.3）
     duplicateRowFilterEnabled: isDuplicateRowFilterEnabled(selectedMappings),
+    // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
+    fileNameAccountRecognitionEnabled: isFileNameAccountRecognitionEnabled(selectedMappings),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -13111,6 +13238,8 @@ function buildMappedRowsForFile({
   inputFilePath
 }) {
   let provisionalRecognitionBasis = null;
+  // v3.2.25：工作簿的全部 Sheet 名（读取结果自带，纯文本 csv 为 [null]），只在模板勾选按文件名 / Sheet 名识别时使用
+  let workbookSheetNames = null;
   const mappedRows = buildMappedRows({
     inputFilePath,
     orderedTargetFields: config.exportTargetFields,
@@ -13135,6 +13264,7 @@ function buildMappedRowsForFile({
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
       onWorkbookRows(rawRows, { headerRowNumbers = [] } = {}) {
+        workbookSheetNames = Array.isArray(rawRows && rawRows.sheetNames) ? rawRows.sheetNames.slice() : null;
         provisionalRecognitionBasis = buildBigAccountRecognitionBasis({
           rawRows,
           expectedSourceHeaders: config.template.headers,
@@ -13144,10 +13274,22 @@ function buildMappedRowsForFile({
       }
     }
   });
-  const recognitionBasis = finalizeBigAccountRecognitionBasis(
+  const contentRecognitionBasis = finalizeBigAccountRecognitionBasis(
     provisionalRecognitionBasis,
     mappedRows
   );
+  // v3.2.25：模板勾选「优先识读文件名/sheet名」时，识别依据另带文件名与单一 Sheet 的 Sheet 名（nameSources）；
+  //   未勾选时识别依据不变。账户映射在名称里的命中此时一并算好（识别时不再读账户映射）
+  const recognitionBasis = config.fileNameAccountRecognitionEnabled
+    ? Object.freeze({
+        ...contentRecognitionBasis,
+        nameSources: buildBigAccountNameSources({
+          filePath: inputFilePath,
+          sheetNames: workbookSheetNames,
+          accountMappingByBankId: config.accountMappingByBankId
+        })
+      })
+    : contentRecognitionBasis;
   Object.defineProperty(mappedRows, 'bigAccountRecognitionBasis', {
     value: recognitionBasis,
     enumerable: false,
@@ -17074,13 +17216,75 @@ async function previewAutomationStatementImport(inputFilePaths) {
       && (status === STATEMENT_IMPORT_PREVIEW_READY || status === DUPLICATE_REVIEW_STATUS)) {
     return { status: 'ready', prepared };
   }
-  if (prepared.pendingBigAccountSelection) return { status: 'needs-big-account-selection' };
+  if (prepared.pendingBigAccountSelection) {
+    try {
+      return archiveOperationContext.run(
+        { dialogSelections: [], batchContext: null, phase: 'prepare' },
+        () => resolveAutomationRecognizedBigAccounts(prepared)
+      );
+    } catch (error) {
+      // 识别出的分配没有通过校验等业务错误：只返回原因（与预检的其他失败一致）；其他异常照常抛出
+      if (!(error instanceof FileValidationError)) throw error;
+      return {
+        status: 'error',
+        message: error.message || '明细账单导入失败',
+        errorCode: error.code || 'FILE_IMPORT_RUNTIME',
+        detailLines: Array.isArray(error.detailLines) ? error.detailLines : []
+      };
+    }
+  }
   return {
     status: 'error',
     message: (result && result.message) || '明细账单导入失败',
     errorCode: (result && result.errorCode) || 'FILE_IMPORT_RUNTIME',
     detailLines: result && Array.isArray(result.detailLines) ? result.detailLines : []
   };
+}
+
+// v3.2.25（个性化映射设置「优先识读文件名/sheet名」）：预检进入了大账号选择。整批每个账号块都已按文件名 /
+//   Sheet 名唯一识别出大账号与币种（pendingBigAccountSelection.recognizedAssignments）时采用识别结果，等同界面不弹确认页
+//   直接完成选择：分配经同一套校验（normalizePendingBigAccountSelection），按分配后的条目核对渠道余额方式冲突、扫描重复
+//   账单，再交给生成。没有识别结果（未勾选、有文件识别不出、内容与名称冲突）时仍按需要手动选择大账号失败。
+function resolveAutomationRecognizedBigAccounts(prepared) {
+  const pending = prepared.pendingBigAccountSelection;
+  if (!Array.isArray(pending.recognizedAssignments) || !pending.recognizedAssignments.length) {
+    return { status: 'needs-big-account-selection' };
+  }
+  const { normalizedAssignments } = normalizePendingBigAccountSelection(
+    pending,
+    buildRecognizedBigAccountSelectionPayload(pending)
+  );
+  const assignedEntries = applyBigAccountAssignmentsToFileEntries(pending.fileEntries, normalizedAssignments);
+  // 与完成大账号选择的预检相同：按本次分配的大账号判断渠道组内同一账户是否命中不同余额方式
+  const balanceModeConflicts = findResolvedEntriesBalanceModeConflicts(
+    (Array.isArray(pending.balanceModeMixedEntryIndexes)
+      ? pending.balanceModeMixedEntryIndexes
+      : listBalanceModeMixedEntryIndexes(groupStatementEntriesForGeneration(pending.fileEntries), pending.fileEntries)
+    ).map((index) => pending.fileEntries[index]),
+    (mixedEntries) => pickResolvedEntries(pending.fileEntries, assignedEntries, mixedEntries)
+  );
+  if (balanceModeConflicts) {
+    const error = buildChannelBalanceModeMismatchError(balanceModeConflicts);
+    return { status: 'error', message: error.message, errorCode: error.code, detailLines: error.detailLines };
+  }
+  prepared.statementImportPlan = {
+    kind: 'filename-mapping',
+    // 条目已按识别结果分配大账号，生成时直接使用，不再按所选大账号重建
+    resolvedEntries: assignedEntries,
+    trimmedProvisionalEntries: pending.fileEntries,
+    syntheticTemplateConfig: {
+      template: pending.template,
+      exportMappings: pending.mappings,
+      exportTargetFields: pending.orderedTargetFields
+    },
+    selectedBigAccount: null,
+    selectionResult: prepared.selectionResult,
+    recognizedBigAccountSelection: pending
+  };
+  prepared.pendingBigAccountSelection = null;
+  // 重复账单：按分配大账号后的条目扫描，生成时按「重复账单过滤」规则自动去重（同预检直接可生成时）
+  if (hasDuplicateRowKeys(pending.fileEntries)) previewDuplicateRows(assignedEntries, prepared, '按文件名映射模板');
+  return { status: 'ready', prepared };
 }
 
 // 按预检结果生成（同步）：明细、余额与余额种子的写出都经调用方的写出记录；产物写到 outputRoot。
@@ -17090,7 +17294,11 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot 
   return archiveOperationContext.run(
     { dialogSelections: [], batchContext: null, phase: 'prepare' },
     () => withStatementAutomationRunContext({ outputRoot }, () => {
-      let entries = resolveFilenameMappingFinalEntries(plan);
+      // v3.2.25：按文件名 / Sheet 名识别出大账号的任务没有人工确认，开始生成时同样记入日志（spec D4）
+      if (plan.recognizedBigAccountSelection) {
+        logRecognizedBigAccountAssignments(plan.recognizedBigAccountSelection, { automation: true });
+      }
+      let entries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
       let duplicate = null;
       if (prepared.pendingDuplicateReview) {
         const { scan } = prepared.pendingDuplicateReview;
@@ -17292,6 +17500,14 @@ function buildBigAccountOrderEvidence(pendingContext) {
   const previewRows = Array.isArray(pendingContext.rowsWithEmptyBlocks)
     ? pendingContext.rowsWithEmptyBlocks
     : (pendingContext.rows || []);
+  // v3.2.25：名称里认作币种的代码取自币种映射表（另加大账号库里维护的币种），有文件要按名称识别时才读取
+  let nameRecognitionCurrencyCodes = null;
+  const getNameRecognitionCurrencyCodes = () => {
+    if (!nameRecognitionCurrencyCodes) {
+      nameRecognitionCurrencyCodes = getAvailableCurrencyCodes().map((item) => item.code);
+    }
+    return nameRecognitionCurrencyCodes;
+  };
 
   const files = fileEntries.map((entry, fileOrdinal) => {
     const resolvedPath = path.resolve(entry.filePath);
@@ -17328,9 +17544,56 @@ function buildBigAccountOrderEvidence(pendingContext) {
           }));
         });
     }
+    // v3.2.25：模板勾选「优先识读文件名/sheet名」的文件（识别依据带 nameSources）先按文件名、再按单一 Sheet 的
+    //   Sheet 名识别；整份文件只有一个账号块时才用（名称分不出同一文件里的多段账户）。唯一确定账号与币种、且账单内容里
+    //   没有识别出另一个账号时采用
+    //   币种映射表读不到时不按名称识别（否则名称里带了别的币种也核对不出来，单币种账号会被直接采用）
+    const nameRecognition = recognitionBasis && recognitionBasis.nameSources && fileRows.length === 1
+      && getNameRecognitionCurrencyCodes().length > 0
+      ? recognizeBigAccountFromNameSources({
+          nameSources: recognitionBasis.nameSources,
+          maintainedBigAccounts: pendingContext.bigAccounts || [],
+          currencyCodes: getNameRecognitionCurrencyCodes()
+        })
+      : null;
+    // 账单内容里识别出的账号（直接识别，或经账户映射换出的清结算账号，含未维护的）与名称识别的不是同一个：按冲突处理，
+    //   该文件不采用名称识别结果、沿用按内容识别，整批照常弹确认页（spec D5）
+    let nameConflictsWithContent = false;
+    if (nameRecognition && nameRecognition.status === 'ok') {
+      const blockOrdinal = Number(fileRows[0].fileBlockOrdinal);
+      const directMatch = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
+        ? recognition.matches[blockOrdinal]
+        : null;
+      const bridgedClearingId = entry.selfInputMerchant && Number.isInteger(blockOrdinal)
+        ? normalizeCell((Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
+          ? recognitionBasis.bridgeClearingIdsByBlock
+          : [])[blockOrdinal])
+        : '';
+      const bridgeMatch = bridgedClearingId
+        ? findSelfInputBigAccountBridge(recognitionBasis, expandedOptions, blockOrdinal)
+        : null;
+      const contentMerchantIds = [
+        directMatch ? normalizeCell(directMatch.merchantId) : '',
+        bridgeMatch ? normalizeCell(bridgeMatch.merchantId) : bridgedClearingId
+      ].filter((merchantId) => merchantId !== '');
+      nameConflictsWithContent = contentMerchantIds.some((merchantId) => merchantId !== nameRecognition.merchantId);
+    }
+    const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok') && !nameConflictsWithContent;
     const rows = fileRows.map((previewRow) => {
       const blockOrdinal = Number(previewRow.fileBlockOrdinal);
       const sourceRow = Number(previewRow.sourceRowNumber || 0);
+      if (nameRecognized) {
+        return Object.freeze({
+          blockOrdinal,
+          sourceRow,
+          merchantId: nameRecognition.merchantId,
+          currency: nameRecognition.currency,
+          matchKind: 'exact',
+          accountKey: `${nameRecognition.merchantId}\u0000${nameRecognition.currency}`,
+          ambiguityCode: null,
+          nameSource: nameRecognition.source
+        });
+      }
       let identified = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
         ? recognition.matches[blockOrdinal]
         : null;
@@ -17370,6 +17633,7 @@ function buildBigAccountOrderEvidence(pendingContext) {
       fileOrdinal,
       resolvedPath,
       fileName: path.basename(resolvedPath),
+      ...(nameRecognized ? { nameRecognized: true } : {}),
       rows: Object.freeze(rows),
       maintenanceChecks: Object.freeze(maintenanceChecks),
       orderedAccountKeys: Object.freeze(
@@ -18194,7 +18458,7 @@ async function handleFilenameMappingImport(prepared) {
       }
       const selectionRowsWithEmpty = buildBigAccountSelectionRows(trimmedProvisionalEntries, { includeEmptyBlocks: true });
 
-      stagePendingBigAccountSelection(prepared, {
+      const stagedSelection = stagePendingBigAccountSelection(prepared, {
         templateId: FILENAME_MAPPING_TEMPLATE_ID,
         template: syntheticTemplateConfig.template,
         mappings: syntheticTemplateConfig.exportMappings,
@@ -18208,6 +18472,7 @@ async function handleFilenameMappingImport(prepared) {
         rowsWithEmptyBlocks: selectionRowsWithEmpty
       });
       return buildBigAccountSelectionRequiredResult({
+        autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
         rows: selectionRows,
         bigAccounts: aggregatedBigAccounts,
         fixedAssignments: [],
@@ -18247,7 +18512,7 @@ async function handleFilenameMappingImport(prepared) {
         }
         const selectionRowsWithEmpty = buildBigAccountSelectionRows(trimmedProvisionalEntries, { includeEmptyBlocks: true });
 
-        stagePendingBigAccountSelection(prepared, {
+        const stagedSelection = stagePendingBigAccountSelection(prepared, {
           templateId: FILENAME_MAPPING_TEMPLATE_ID,
           template: syntheticTemplateConfig.template,
           mappings: syntheticTemplateConfig.exportMappings,
@@ -18261,6 +18526,7 @@ async function handleFilenameMappingImport(prepared) {
           rowsWithEmptyBlocks: selectionRowsWithEmpty
         });
         return buildBigAccountSelectionRequiredResult({
+          autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
           rows: selectionRows,
           bigAccounts: aggregatedBigAccounts,
           fixedAssignments: [],
@@ -18887,7 +19153,7 @@ function registerFileHandlers() {
 
         // v3.2.22：账号顺序固定（记住顺序、按记住的顺序自动分配）已去掉，多账号导入一律由用户手动选择。
         //   含空段的预览行仍随待选择上下文保存，供「提取大账号顺序」按块取识别证据。
-        stagePendingBigAccountSelection(prepared, {
+        const stagedSelection = stagePendingBigAccountSelection(prepared, {
           templateId,
           template: templateConfig.template,
           mappings: templateConfig.exportMappings,
@@ -18900,6 +19166,7 @@ function registerFileHandlers() {
           rowsWithEmptyBlocks: selectionRowsWithEmpty
         });
         return buildBigAccountSelectionRequiredResult({
+          autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
           rows: selectionRows,
           bigAccounts: effectiveBigAccounts,
           fixedAssignments: templateConfig.fixedAssignments,
@@ -18945,7 +19212,7 @@ function registerFileHandlers() {
           }
 
           const selectionRowsWithEmpty = buildBigAccountSelectionRows(provisionalFileEntries, { includeEmptyBlocks: true });
-          stagePendingBigAccountSelection(prepared, {
+          const stagedSelection = stagePendingBigAccountSelection(prepared, {
             templateId,
             template: templateConfig.template,
             mappings: templateConfig.exportMappings,
@@ -18958,6 +19225,7 @@ function registerFileHandlers() {
             rowsWithEmptyBlocks: selectionRowsWithEmpty
           });
           return buildBigAccountSelectionRequiredResult({
+            autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
             rows: selectionRows,
             bigAccounts: effectiveBigAccounts,
             fixedAssignments: templateConfig.fixedAssignments,
@@ -19011,7 +19279,7 @@ function registerFileHandlers() {
 
           const selectionRowsWithEmpty = buildBigAccountSelectionRows(recognitionFileEntries, { includeEmptyBlocks: true });
 
-          stagePendingBigAccountSelection(prepared, {
+          const stagedSelection = stagePendingBigAccountSelection(prepared, {
             templateId,
             template: templateConfig.template,
             mappings: templateConfig.exportMappings,
@@ -19024,6 +19292,7 @@ function registerFileHandlers() {
             rowsWithEmptyBlocks: selectionRowsWithEmpty
           });
           return buildBigAccountSelectionRequiredResult({
+            autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
             rows: selectionRows,
             bigAccounts: effectiveBigAccounts,
             fixedAssignments: templateConfig.fixedAssignments,
@@ -19286,7 +19555,13 @@ function registerFileHandlers() {
           };
         }
         try {
-          const normalized = normalizePendingBigAccountSelection(pendingContext, payload);
+          // v3.2.25：useRecognizedAssignments——界面未弹确认页，改用导入预检时按文件名 / Sheet 名识别并保存的分配
+          //   （账号只取主进程保存的，不取请求里的）；没有保存的分配时按选择无效拒绝，界面回到确认页
+          const usesRecognizedAssignments = payload.useRecognizedAssignments === true;
+          const normalized = normalizePendingBigAccountSelection(
+            pendingContext,
+            usesRecognizedAssignments ? buildRecognizedBigAccountSelectionPayload(pendingContext) : payload
+          );
           // v3.2.19：重复账单过滤——条目是导入时按当时的配置映射的；等待选择期间配置变化（如关闭查重、改金额映射）须重新导入
           const mappingConfig = pendingContext.duplicateReviewConfig || null;
           if (!confirmation && mappingConfig && !isImportConfigStampCurrent(mappingConfig)) {
@@ -19382,6 +19657,7 @@ function registerFileHandlers() {
             contextId,
             pendingContext,
             ...normalized,
+            ...(usesRecognizedAssignments ? { usesRecognizedAssignments: true } : {}),
             ...(confirmation ? { duplicateReviewConfirmation: confirmation } : {}),
             filePlan: {
               version: 1,
@@ -19483,6 +19759,10 @@ function registerFileHandlers() {
     clearPendingBigAccountSelection(prepared.contextId);
     statementDuplicateReview.clear();
     const { normalizedAssignments } = prepared;
+    // v3.2.25（spec D4）：未弹确认页、按文件名 / Sheet 名识别的分配在开始生成时记入日志（之后生成失败也留有记录）
+    if (prepared.usesRecognizedAssignments) {
+      logRecognizedBigAccountAssignments(storedPendingContext);
+    }
     // 按文件名映射的多模板分组生成：报错文件名、上下文与活动日志用固定名称（见下方错误处理）
     let multiTemplateGeneration = false;
     try {

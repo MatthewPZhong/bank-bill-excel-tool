@@ -4935,6 +4935,8 @@
       const DUPLICATE_ROW_FILTER_FIELD = '重复账单过滤';
       // v3.2.21：「跨 Sheet 回填」勾选后显示【规则设置】
       const CROSS_SHEET_BACKFILL_FIELD = '跨 Sheet 回填';
+      // v3.2.25：「个性化映射设置」末行「优先识读文件名/sheet名」只有勾选框（与 main.js 同名常量一致）
+      const FILE_NAME_ACCOUNT_RECOGNITION_FIELD = '优先识读文件名/sheet名';
       const preprocessFields = Array.isArray(payload.preprocessFields) && payload.preprocessFields.length
         ? payload.preprocessFields
         : [PREPROCESS_ROW_FILTER_FIELD, DUPLICATE_ROW_FILTER_FIELD, CROSS_SHEET_BACKFILL_FIELD];
@@ -5169,6 +5171,16 @@
         if (fieldName === AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD) {
           renderAmountSplitToggleRow(fieldName);
           renderFeatureFilterSettingRow();
+          return;
+        }
+
+        if (fieldName === FILE_NAME_ACCOUNT_RECOGNITION_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
           return;
         }
 

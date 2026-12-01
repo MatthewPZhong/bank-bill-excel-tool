@@ -1,0 +1,183 @@
+'use strict';
+
+// v3.2.25：按文件名 / 单一 Sheet 的 Sheet 名识别大账号与币种（个性化映射设置「优先识读文件名/sheet名」）。
+//   纯函数，不读写文件与数据库。规则见 changes/v3.2.25/feat/statement-filename-account-recognition/spec.md §3。
+
+const path = require('node:path');
+const { normalizeMaintainedBigAccounts } = require('./big-account-recognition');
+
+const NAME_SOURCE_KINDS = Object.freeze({ fileName: 'file-name', sheetName: 'sheet-name' });
+const NAME_SOURCE_LABELS = Object.freeze({ 'file-name': '文件名', 'sheet-name': 'Sheet 名' });
+
+function normalizeText(value) {
+  return value === null || value === undefined ? '' : String(value).trim();
+}
+
+function isAsciiDigit(char) {
+  return char >= '0' && char <= '9';
+}
+
+function isAsciiLetter(char) {
+  return (char >= 'A' && char <= 'Z') || (char >= 'a' && char <= 'z');
+}
+
+// 账号在名称中须是完整的一段：账号以数字开头（结尾）时，名称里紧挨着的前（后）一个字符不能是数字；以英文字母开头（结尾）
+//   时不能是英文字母。1234567 不命中 91234567、12345678，可命中 1234567USD、招行1234567。其余字符（下划线、空格、中文
+//   等）都算分隔。
+function isBoundary(edgeChar, neighborChar) {
+  if (!neighborChar) return true;
+  if (isAsciiDigit(edgeChar)) return !isAsciiDigit(neighborChar);
+  if (isAsciiLetter(edgeChar)) return !isAsciiLetter(neighborChar);
+  return true;
+}
+
+// 在 text 中找出 ids 的全部完整出现（原文精确一致，区分大小写，不做去分隔符的模糊匹配）
+function findAccountIdHits(text, ids = []) {
+  const source = normalizeText(text);
+  const hits = [];
+  if (!source) return hits;
+  Array.from(new Set((Array.isArray(ids) ? ids : []).map(normalizeText).filter((id) => id !== ''))).forEach((id) => {
+    let from = 0;
+    while (from <= source.length - id.length) {
+      const start = source.indexOf(id, from);
+      if (start === -1) break;
+      const end = start + id.length;
+      if (isBoundary(id[0], source[start - 1]) && isBoundary(id[id.length - 1], source[end])) {
+        hits.push({ start, end, id });
+      }
+      from = start + 1;
+    }
+  });
+  return hits;
+}
+
+// 一个命中被另一个更长的命中完整覆盖时只留更长的（如同时维护了 1234567 与 1234567-01，名称里是 1234567-01）
+function dropCoveredHits(hits) {
+  return hits.filter((hit) => !hits.some((other) => (
+    other !== hit
+      && other.start <= hit.start && other.end >= hit.end
+      && (other.end - other.start) > (hit.end - hit.start)
+  )));
+}
+
+// 名称里的币种：连续的英文字母整段（两侧不是英文字母）恰为已知币种代码，不分大小写；与账号命中重叠的不算
+function findCurrencyTokens(text, knownCodes, accountHits = []) {
+  const source = normalizeText(text);
+  const tokens = [];
+  const pattern = /[A-Za-z]+/g;
+  let match = pattern.exec(source);
+  while (match) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const code = match[0].toUpperCase();
+    const overlapsAccount = accountHits.some((hit) => start < hit.end && end > hit.start);
+    if (!overlapsAccount && knownCodes.has(code)) tokens.push(code);
+    match = pattern.exec(source);
+  }
+  return Array.from(new Set(tokens));
+}
+
+// 账户映射（网银账单账户号 → 清结算系统银行账号）在名称中的命中，映射时预先算好，识别时不再需要账户映射
+function findBridgeHits(text, accountMappingByBankId = {}) {
+  const clearingByBankId = new Map();
+  Object.entries(accountMappingByBankId || {}).forEach(([bankId, mapping]) => {
+    const normalizedBankId = normalizeText(bankId);
+    const clearingAccountId = normalizeText(mapping && mapping.clearingAccountId);
+    if (normalizedBankId && clearingAccountId) clearingByBankId.set(normalizedBankId, clearingAccountId);
+  });
+  return findAccountIdHits(text, Array.from(clearingByBankId.keys())).map((hit) => Object.freeze({
+    start: hit.start,
+    end: hit.end,
+    clearingAccountId: clearingByBankId.get(hit.id)
+  }));
+}
+
+// sheetNames：读取结果上的工作簿全部 Sheet 名（纯文本 csv 为 [null]）。恰好一个且有名字时才记 Sheet 名
+function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappingByBankId = {} } = {}) {
+  const sources = [];
+  const fileBaseName = path.basename(String(filePath || ''));
+  const fileNameText = normalizeText(path.basename(fileBaseName, path.extname(fileBaseName)));
+  if (fileNameText) {
+    sources.push(Object.freeze({
+      kind: NAME_SOURCE_KINDS.fileName,
+      text: fileNameText,
+      bridgeHits: Object.freeze(findBridgeHits(fileNameText, accountMappingByBankId))
+    }));
+  }
+  const names = Array.isArray(sheetNames) ? sheetNames : [];
+  const sheetNameText = names.length === 1 ? normalizeText(names[0]) : '';
+  if (sheetNameText) {
+    sources.push(Object.freeze({
+      kind: NAME_SOURCE_KINDS.sheetName,
+      text: sheetNameText,
+      bridgeHits: Object.freeze(findBridgeHits(sheetNameText, accountMappingByBankId))
+    }));
+  }
+  return Object.freeze({ version: 1, sources: Object.freeze(sources) });
+}
+
+// 在一段名称里识别大账号 / 币种。返回 status：
+//   ok        —— 唯一确定账号与币种
+//   none      —— 名称里没有已维护的账号
+//   ambiguous —— 有账号但不能唯一确定（reason：multiple-accounts / currency-missing / currency-mismatch / multiple-currencies）
+function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccounts = [], currencyCodes = [] } = {}) {
+  const options = normalizeMaintainedBigAccounts(maintainedBigAccounts);
+  const maintainedIds = Array.from(new Set(options.map((option) => option.merchantId)));
+  const maintainedIdSet = new Set(maintainedIds);
+  const hits = findAccountIdHits(text, maintainedIds)
+    .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id }))
+    .concat((Array.isArray(bridgeHits) ? bridgeHits : [])
+      // 账户映射换出的清结算账号须在大账号库里（原文一致）；没有维护的不算命中，由确认页的原有流程提示
+      .filter((hit) => hit && maintainedIdSet.has(normalizeText(hit.clearingAccountId)))
+      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId) })));
+  const keptHits = dropCoveredHits(hits);
+  const merchantIds = Array.from(new Set(keptHits.map((hit) => hit.merchantId)));
+  if (!merchantIds.length) return { status: 'none' };
+  if (merchantIds.length > 1) return { status: 'ambiguous', reason: 'multiple-accounts' };
+
+  const merchantId = merchantIds[0];
+  const accountCurrencies = Array.from(new Set(options
+    .filter((option) => option.merchantId === merchantId)
+    .map((option) => option.currency)
+    .filter((currency) => currency !== '')));
+  // 没有维护币种的账号在确认页也选不了，不自动识别
+  if (!accountCurrencies.length) return { status: 'ambiguous', reason: 'currency-missing' };
+
+  const knownCodes = new Set((Array.isArray(currencyCodes) ? currencyCodes : [])
+    .concat(options.map((option) => option.currency))
+    .map((code) => normalizeText(code).toUpperCase())
+    .filter((code) => code !== ''));
+  const tokens = findCurrencyTokens(text, knownCodes, keptHits);
+  if (tokens.length > 1) return { status: 'ambiguous', reason: 'multiple-currencies' };
+  if (tokens.length === 1) {
+    const currency = accountCurrencies.find((item) => item.toUpperCase() === tokens[0]);
+    if (!currency) return { status: 'ambiguous', reason: 'currency-mismatch' };
+    return { status: 'ok', merchantId, currency };
+  }
+  if (accountCurrencies.length === 1) return { status: 'ok', merchantId, currency: accountCurrencies[0] };
+  return { status: 'ambiguous', reason: 'currency-missing' };
+}
+
+// 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源
+function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts = [], currencyCodes = [] } = {}) {
+  const sources = nameSources && Array.isArray(nameSources.sources) ? nameSources.sources : [];
+  for (const source of sources) {
+    const result = recognizeBigAccountFromText({
+      text: source && source.text,
+      bridgeHits: source && source.bridgeHits,
+      maintainedBigAccounts,
+      currencyCodes
+    });
+    if (result.status !== 'none') return { ...result, source: source.kind };
+  }
+  return { status: 'none' };
+}
+
+module.exports = {
+  NAME_SOURCE_KINDS,
+  NAME_SOURCE_LABELS,
+  findAccountIdHits,
+  buildBigAccountNameSources,
+  recognizeBigAccountFromText,
+  recognizeBigAccountFromNameSources
+};
