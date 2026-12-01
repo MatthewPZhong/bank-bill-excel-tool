@@ -374,6 +374,22 @@ function verifyContentBasis(dir, database, template) {
     basisOf(safeNumber).nameSources.content.unverifiable, recognize(basisOf(safeNumber))],
   [true, 'conflict', false, { status: 'ok', merchantId: '7654321', currency: 'EUR', source: 'file-name' }],
   '⑤ 表头之前有没有原文的 16 位数字时按无法核对处理，不按名称识别；15 位的照常识别');
+  // Sheet 名按文件的真实格式采用：真实 xlsx 的表名可用；内容是二进制 xls / ODS 而扩展名写成 .xlsx 的不看 Sheet 名
+  const sheetSourceOf = (filePath) => basisOf(filePath).nameSources.sources.filter((source) => source.kind === 'sheet-name').map((source) => source.text);
+  const writeSheetNamed = (filePath, bookType) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([HEADERS, ...DATA_ROWS]), '7654321 EUR');
+    XLSX.writeFile(workbook, filePath, { bookType });
+  };
+  const realXlsx = path.join(contentDir, 'real', '流水.xlsx');
+  const biffAsXlsx = path.join(contentDir, 'biff', '流水.xlsx');
+  const odsAsXlsx = path.join(contentDir, 'ods', '流水.xlsx');
+  writeSheetNamed(realXlsx, 'xlsx');
+  writeSheetNamed(biffAsXlsx, 'biff8');
+  writeSheetNamed(odsAsXlsx, 'ods');
+  assertEq([sheetSourceOf(realXlsx), sheetSourceOf(biffAsXlsx), sheetSourceOf(odsAsXlsx)], [['7654321 EUR'], [], []],
+    '⑤ Sheet 名只在文件内容确实是 OOXML 工作簿时采用，扩展名写成 .xlsx 的二进制 xls / ODS 不采用');
   // 远离表头的内容（表头在第 13 行，另一个账号写在第 1 行）
   const farAbove = path.join(contentDir, 'far', '1234567_USD.xlsx');
   fs.mkdirSync(path.dirname(farAbove), { recursive: true });

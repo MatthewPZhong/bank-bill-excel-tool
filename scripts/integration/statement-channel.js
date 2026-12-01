@@ -1553,7 +1553,8 @@ async function verifyFileNameAccountRecognition(dir) {
     return { template, channelId: assigned && assigned.channelId };
   };
   // setup(env)：自行定义模板与渠道；缺省为一个渠道、一个「自己输入」模板
-  const run = async (label, filePaths, { enabled = true, manualAssignments = null, automation = false, setup = null } = {}) => {
+  // logFails：模拟识别记录写不进日志（appendActivityLogEntry 返回 false）
+  const run = async (label, filePaths, { enabled = true, manualAssignments = null, automation = false, setup = null, logFails = false } = {}) => {
     const env = createEnvironment(dir, label);
     if (setup) {
       setup(env);
@@ -1582,7 +1583,7 @@ async function verifyFileNameAccountRecognition(dir) {
       executeFilenameMappingImportPlan: () => {},
       ensureStorageRoot: () => env.storageRoot,
       createErrorResult: (payload) => ({ status: 'error', ...payload }),
-      appendActivityLogEntry: (entry) => { logEntries.push(entry); },
+      appendActivityLogEntry: (entry) => { logEntries.push(entry); return !logFails; },
       getAvailableCurrencyCodes: () => ['USD', 'EUR', 'JPY'].map((code) => ({ code })),
       // 自动化入口的调用上下文（界面状态隔离由 billflow-automation.js 的真实应用用例覆盖）
       archiveOperationContext: { run: (_context, fn) => fn(), getStore: () => null },
@@ -1593,9 +1594,15 @@ async function verifyFileNameAccountRecognition(dir) {
       const preview = await scope.previewAutomationStatementImport(filePaths);
       if (preview.status !== 'ready') return { env, preview, logEntries };
       const outputJournal = createStatementOutputJournal({ stagingRoot: dir });
-      const generated = scope.generateAutomationStatementFiles({
-        prepared: preview.prepared, outputJournal, outputRoot: path.join(dir, `${label}-out`)
-      });
+      let generated = null;
+      try {
+        generated = scope.generateAutomationStatementFiles({
+          prepared: preview.prepared, outputJournal, outputRoot: path.join(dir, `${label}-out`)
+        });
+      } catch (error) {
+        if (!logFails) throw error;
+        return { env, preview, generated, generationError: error, logEntries };
+      }
       outputJournal.commit();
       return { env, preview, generated, logEntries };
     }
@@ -1744,6 +1751,17 @@ async function verifyFileNameAccountRecognition(dir) {
   assertEq([conflicting.preview && conflicting.preview.status, Object.hasOwn(conflicting.preview || {}, 'autoAssign'),
     conflicting.pending.recognizedAssignments, conflicting.outcome.proceed, conflicting.env.exportFiles()],
   ['select-big-account', false, null, false, []], 'Step2k.行里的币种与名称不同：不按名称识别，照常要求选择');
+
+  // ⑧ 识别记录写不进日志：没有人工确认的分配必须留有逐文件的依据，界面与自动化都不生成
+  const unlogged = await run('step2k-log-fail', [byFileName, bySheetName], { logFails: true });
+  assertEq([unlogged.outcome.proceed, unlogged.generated && unlogged.generated.status, unlogged.generated && unlogged.generated.errorCode,
+    unlogged.env.exportFiles()], [true, 'error', 'BIG_ACCOUNT_RECOGNITION_LOG_FAILED', []],
+  'Step2k.识别记录写不进日志：界面按识别结果完成选择时报错，不生成');
+  const unloggedAutomation = await run('step2k-log-fail-automation', [byFileName, bySheetName], { logFails: true, automation: true });
+  assertEq([unloggedAutomation.preview.status, unloggedAutomation.generated, unloggedAutomation.generationError && unloggedAutomation.generationError.code,
+    fs.existsSync(path.join(dir, 'step2k-log-fail-automation-out')) ? fs.readdirSync(path.join(dir, 'step2k-log-fail-automation-out')) : []],
+  ['ready', null, 'BIG_ACCOUNT_RECOGNITION_LOG_FAILED', []],
+  'Step2k.识别记录写不进日志（自动化）：生成前失败，不写出产物');
 
   // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
   const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });

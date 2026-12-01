@@ -2092,6 +2092,7 @@ function appendActivityLogEntry({ level = 'info', message, details = [], source,
       ...(domain !== undefined ? { domain } : {}),
       ...(stack !== undefined ? { stack } : {})
     });
+    return true;
   } catch (error) {
     // 旧实现用 console.error；v2.1.9 SR-log-1 要求 src/main.js 0 console 调用
     //   兜底：写 stderr.write（绕开 console），避免无限递归（appendActivityLog → 写日志失败 → console.error → 再触发？）
@@ -2099,6 +2100,8 @@ function appendActivityLogEntry({ level = 'info', message, details = [], source,
     try {
       process.stderr.write(`[appendActivityLogEntry fallback] ${error && error.stack ? error.stack : String(error)}\n`);
     } catch (_e) {}
+    // 写入失败：一般的活动日志尽力写入，调用方不看返回值；必须留下记录的调用方据此处理
+    return false;
   }
 }
 
@@ -2814,8 +2817,9 @@ function logRecognizedBigAccountAssignments(pendingContext, { automation = false
   const recognized = pendingContext && Array.isArray(pendingContext.recognizedAssignments)
     ? pendingContext.recognizedAssignments
     : [];
-  if (!recognized.length) return;
-  appendActivityLogEntry({
+  if (!recognized.length) return true;
+  // 返回记录是否写入：这条记录是无人确认的账户分配唯一的逐文件依据，写不进去时调用方不生成
+  return appendActivityLogEntry({
     level: 'info',
     source: 'main',
     domain: 'statement',
@@ -2832,7 +2836,7 @@ function logRecognizedBigAccountAssignments(pendingContext, { automation = false
           + `来源：${BIG_ACCOUNT_NAME_SOURCE_LABELS[item.source] || item.source}`
       ))
     ]
-  });
+  }) !== false;
 }
 
 function selectPendingBigAccountRows(pendingContext, rowIndexes = []) {
@@ -13277,7 +13281,8 @@ function buildMappedRowsForFile({
             sheetNames: Array.isArray(rawRows && rawRows.sheetNames) ? rawRows.sheetNames : null,
             accountMappingByBankId: config.accountMappingByBankId,
             workbookRows: rawRows,
-            headerRowNumbers
+            headerRowNumbers,
+            ooxmlWorkbook: Boolean(rawRows && rawRows.ooxmlWorkbook === true)
           });
         }
         provisionalRecognitionBasis = buildBigAccountRecognitionBasis({
@@ -17310,8 +17315,12 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot 
     { dialogSelections: [], batchContext: null, phase: 'prepare' },
     () => withStatementAutomationRunContext({ outputRoot }, () => {
       // v3.2.25：按文件名 / Sheet 名识别出大账号的任务没有人工确认，开始生成时同样记入日志（spec D4）
-      if (plan.recognizedBigAccountSelection) {
-        logRecognizedBigAccountAssignments(plan.recognizedBigAccountSelection, { automation: true });
+      if (plan.recognizedBigAccountSelection
+        && !logRecognizedBigAccountAssignments(plan.recognizedBigAccountSelection, { automation: true })) {
+        throw new FileValidationError(
+          'BIG_ACCOUNT_RECOGNITION_LOG_FAILED',
+          '按文件名 / Sheet 名识别大账号的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
+        );
       }
       let entries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
       let duplicate = null;
@@ -19841,8 +19850,13 @@ function registerFileHandlers() {
     statementDuplicateReview.clear();
     const { normalizedAssignments } = prepared;
     // v3.2.25（spec D4）：未弹确认页、按文件名 / Sheet 名识别的分配在开始生成时记入日志（之后生成失败也留有记录）
-    if (prepared.usesRecognizedAssignments) {
-      logRecognizedBigAccountAssignments(storedPendingContext);
+    //   这条记录写不进日志时不生成：没有人工确认的分配必须留有逐文件的依据
+    if (prepared.usesRecognizedAssignments && !logRecognizedBigAccountAssignments(storedPendingContext)) {
+      return createErrorResult({
+        step: '选择大账号',
+        message: '按文件名 / Sheet 名识别大账号的记录无法写入日志，未生成账单；请检查「文档/网银账单生成小助手/logs」能否写入后重新导入',
+        errorCode: 'BIG_ACCOUNT_RECOGNITION_LOG_FAILED'
+      });
     }
     // 按文件名映射的多模板分组生成：报错文件名、上下文与活动日志用固定名称（见下方错误处理）
     let multiTemplateGeneration = false;

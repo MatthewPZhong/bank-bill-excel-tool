@@ -62,7 +62,7 @@ function createEntry(filePath, {
       bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
       ...(named ? {
         nameSources: buildBigAccountNameSources({
-          filePath, sheetNames, accountMappingByBankId,
+          filePath, sheetNames, accountMappingByBankId, ooxmlWorkbook: true,
           workbookRows: [...preHeaderRows, ['交易日期', '收入', '支出'], ['2026-11-01', '', '100']],
           headerRowNumbers: [preHeaderRows.length + 1]
         })
@@ -494,6 +494,27 @@ test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整�
   }]);
   logAssignments({ template: { name: 'Bank-HK' }, recognizedAssignments: null });
   assert.equal(entries.length, 1);
+  // 返回记录是否写入：没有要记的、日志函数未报告失败都算写入；日志函数报告失败（返回 false）时为 false
+  assert.equal(logAssignments({ template: { name: 'Bank-HK' }, recognizedAssignments: null }), true);
+  const failing = loadFunction(
+    'logRecognizedBigAccountAssignments',
+    ['appendActivityLogEntry', 'normalizeCell', 'BIG_ACCOUNT_NAME_SOURCE_LABELS', 'isFilenameMappingMode'],
+    [() => false, normalize, NAME_SOURCE_LABELS, () => false]
+  );
+  assert.equal(failing({ template: { name: 'Bank-HK' }, recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: 'a.xlsx' }] }), false);
+  // 活动日志写入失败时向调用方报告（一般调用方不看返回值）
+  const appendEntry = (appendActivityRecord) => Function(
+    'activityLogFilePath', 'initializeActivityLog', 'appendActivityRecord',
+    `return (${functionSource('appendActivityLogEntry')});`
+  )('/tmp/logs/info.log', () => '/tmp/logs/info.log', appendActivityRecord);
+  const originalWrite = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    assert.equal(appendEntry(() => {})({ message: 'ok' }), true);
+    assert.equal(appendEntry(() => { throw new Error('EACCES'); })({ message: 'fail' }), false);
+  } finally {
+    process.stderr.write = originalWrite;
+  }
   // 按文件名映射模板导入：各文件可能命中不同模板，日志用该入口的固定名称
   logAssignments({
     templateId: '__FILENAME_MAPPING__',

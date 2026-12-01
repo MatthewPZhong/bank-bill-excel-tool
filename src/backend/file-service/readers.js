@@ -4419,6 +4419,9 @@ function readWorkbookRowsUnchecked(filePath, {
     Object.defineProperty(result, 'firstColumnIndex', { value: sheetRange ? sheetRange.s.c : 0, enumerable: false });
     // v3.2.21：工作簿的全部 sheet 名（顺序同 listSheetNames），调用方据此核对来源 sheet，不再为表名重开工作簿
     Object.defineProperty(result, 'sheetNames', { value: workbook.SheetNames.slice(), enumerable: false });
+    // v3.2.25：是否 OOXML 工作簿（zip 容器且不是 ODS，按文件内容判断，不看扩展名）。按 Sheet 名识别大账号时据此确认
+    //   sheetNames 是用户看到的表名；用到时才判断（ODS 判断要读 zip 目录）
+    Object.defineProperty(result, 'ooxmlWorkbook', { get: () => isZipContainer && !isOdsFile(filePath), enumerable: false });
     // v3.2.21：工作簿的日期单元格是否按 1904 日期系统读成序号（换算日期时需要）。文本容器（如 SpreadsheetML 2003 的 .xls）
     //   的 DateTime 单元格以 ISO 文本存储，读取库一律换算成 1900 序号，同表的数值日期却是工作簿日期系统的序号：按原值换算
     //   日期（exactIsoDates）时 DateTime 单元格已按原文换算成工作簿日期系统的序号，整表按工作簿日期系统；否则沿用读取库的值、按 1900
