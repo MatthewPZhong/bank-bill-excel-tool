@@ -38,8 +38,10 @@ const BIG_ACCOUNTS = [
 
 // 条目的识别依据：contentWindows 为表头上方各段的内容行；带 sheetNames（数组或 null）即模板勾选了按名称识别
 //   bridgeClearingIds：各段经账户映射换出的清结算账号；skipDirect：MerchantId 显示为「自己输入」的条目不按内容直接识别
+//   unverifiedWindows：表头上方有无法核对原值的长数字的段；matchedTemplateId：按文件名映射模板导入时命中的模板
 function createEntry(filePath, {
-  contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false
+  contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
+  unverifiedWindows = [], matchedTemplateId = null
 } = {}) {
   const detailRows = [['Credit Amount', 'Debit Amount'], ['', '100']];
   detailRows.rowMetas = [{ sourceRowNumber: 2 }];
@@ -49,13 +51,14 @@ function createEntry(filePath, {
       version: 1,
       headerWindows: Object.freeze(contentWindows.map((cells, index) => Object.freeze({
         headerRowNumber: 1 + index * 10,
-        candidateRows: Object.freeze([Object.freeze(cells.slice())])
+        candidateRows: Object.freeze([Object.freeze(cells.slice())]),
+        ...(unverifiedWindows.includes(index) ? { unverifiedLongNumber: true } : {})
       }))),
       bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
       ...(named ? { nameSources: buildBigAccountNameSources({ filePath, sheetNames }) } : {})
     })
   });
-  return { filePath: path.resolve(filePath), detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect };
+  return { filePath: path.resolve(filePath), detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect, matchedTemplateId };
 }
 
 function selectionRow(entry, index, fileBlockOrdinal = 0) {
@@ -126,10 +129,13 @@ test('v3.2.25 顺序证据（D5）：内容里识别出的账号与名称不一�
   const bridged = createEntry('/private/in2/1234567_USD.xlsx', { bridgeClearingIds: ['7654321'], skipDirect: true });
   // ③ 「自己输入」：经账户映射换出的清结算账号没有维护
   const unmaintained = createEntry('/private/in3/1234567_USD.xlsx', { bridgeClearingIds: ['NOT-MAINTAINED'], skipDirect: true });
+  // ④ 换出的未维护账号包含名称里的账号（手动提取的模糊匹配会把它对到已维护的 1234567）：按原文比较，仍算冲突
+  const fuzzyBridge = createEntry('/private/in5/1234567_USD.xlsx', { bridgeClearingIds: ['1234567-02'], skipDirect: true });
   for (const [label, conflicting, expectedKey] of [
     ['直接识别', direct, '7654321\u0000USD'],
     ['账户映射', bridged, '7654321\u0000USD'],
-    ['账户映射换出未维护的账号', unmaintained, '']
+    ['账户映射换出未维护的账号', unmaintained, ''],
+    ['账户映射换出的未维护账号包含名称里的账号', fuzzyBridge, '1234567\u0000USD']
   ]) {
     const context = buildContext([clean, conflicting]);
     const evidence = buildEvidence(context);
@@ -199,6 +205,45 @@ test('v3.2.25 自动分配：整批每个账号块都由名称唯一识别才给
   const sameAccount = buildContext([sameA, sameB]);
   assert.deepEqual(buildAssignments(sameAccount, buildEvidence(sameAccount)).map((item) => [item.rowIndex, item.merchantId, item.currency]),
     [[0, '1234567', 'USD'], [1, '1234567', 'USD']]);
+});
+
+test('v3.2.25 顺序证据：表头上方有无法核对原值的长数字时不按名称识别（那个数字可能正是另一个账号）', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const clean = createEntry('/private/in/7654321_EUR.xlsx');
+  const unverified = createEntry('/private/in/1234567_USD.xlsx', { unverifiedWindows: [0] });
+  const context = buildContext([clean, unverified]);
+  const evidence = buildEvidence(context);
+  assert.deepEqual(evidence.files.map((file) => [file.nameRecognized === true, file.rows[0].accountKey]),
+    [[true, '7654321\u0000EUR'], [false, '']]);
+  assert.equal(buildAssignments(context, evidence), null);
+});
+
+test('v3.2.25 顺序证据：按文件名映射模板导入时，名称只认该文件所属渠道 / 模板维护的大账号与币种', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  // 整批候选（确认页用）是两个渠道的并集；7654321 在渠道 B 只维护 EUR
+  const bigAccountsByTemplateId = new Map([
+    ['template-a', [{ merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false }]],
+    ['template-b', [{ merchantId: '7654321', currencies: ['EUR'], isMultiCurrency: false }]]
+  ]);
+  const ownA = createEntry('/private/a/1234567_USD.xlsx', { matchedTemplateId: 'template-a' });
+  const foreignA = createEntry('/private/a/7654321_EUR.xlsx', { matchedTemplateId: 'template-a' });
+  const ownB = createEntry('/private/b/7654321.xlsx', { matchedTemplateId: 'template-b' });
+  const unknownTemplate = createEntry('/private/c/1234567_USD.xlsx', { matchedTemplateId: 'template-c' });
+  const context = { ...buildContext([ownA, foreignA, ownB, unknownTemplate]), bigAccountsByTemplateId };
+  const evidence = buildEvidence(context);
+  assert.deepEqual(evidence.files.map((file) => [file.nameRecognized === true, file.rows[0].accountKey]), [
+    [true, '1234567\u0000USD'],
+    // 渠道 A 的文件名写着渠道 B 的账号：不识别
+    [false, ''],
+    // 渠道 B 里该账号只有一个币种：名称不带币种也能确定（并集里它是多币种）
+    [true, '7654321\u0000EUR'],
+    // 没有记下候选范围的模板：不识别
+    [false, '']
+  ]);
+  assert.equal(buildAssignments(context, evidence), null);
+  // 没有按模板记下候选范围时（单模板导入）：沿用整批候选
+  const single = buildContext([createEntry('/private/a/7654321_EUR.xlsx', { matchedTemplateId: 'template-a' })]);
+  assert.deepEqual(buildAssignments(single, buildEvidence(single)).map((item) => [item.merchantId, item.currency]), [['7654321', 'EUR']]);
 });
 
 test('v3.2.25 顺序证据：币种映射表读不到时不按名称识别（核对不出名称里的其他币种）', () => {

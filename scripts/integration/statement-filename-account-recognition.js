@@ -215,16 +215,22 @@ function closeDatabase(database) {
 const { buildBigAccountNameSources, NAME_SOURCE_LABELS } = require('../../src/main-process/big-account-name-recognition');
 const { appendActivityRecord } = require('../../src/backend/logger');
 
-function draftMappings({ recognition = '是' } = {}) {
+// merchantId：默认「自己输入」（MerchantId 由大账号决定，按名称识别只对这种模板生效）；传源列名即 MerchantId 取自源列
+function draftMappings({ recognition = '是', merchantId = '自己输入' } = {}) {
   return [
     { templateField: 'BillDate', mappedField: '交易日期', mappedFields: [] },
-    { templateField: 'MerchantId', mappedField: '账号', mappedFields: [] },
+    { templateField: 'MerchantId', mappedField: merchantId, mappedFields: [] },
     { templateField: 'Currency', mappedField: '币种', mappedFields: [] },
     { templateField: 'Credit Amount', mappedField: '收入', mappedFields: [] },
     { templateField: 'Debit Amount', mappedField: '支出', mappedFields: [] },
     { templateField: TOGGLE, mappedField: recognition, mappedFields: [] }
   ];
 }
+
+const TEMPLATE_BIG_ACCOUNTS = [
+  { merchantId: '1234567', currencies: ['USD'] },
+  { merchantId: '7654321', currencies: ['USD', 'EUR'] }
+];
 
 // 按界面【保存】口径：先经 validateTemplateConfiguration 校验，再写库
 function saveTemplate(database, main, name, options = {}) {
@@ -233,9 +239,12 @@ function saveTemplate(database, main, name, options = {}) {
   const validated = main.validateTemplateConfiguration({
     template: database.getTemplate(template.id),
     mappings: draftMappings(options),
+    bigAccounts: TEMPLATE_BIG_ACCOUNTS,
     enumValues: ENUM_VALUES
   });
-  database.saveMappings(template.id, validated.mappings, [], [], 'auto', null, {});
+  // 装置里的 expandBigAccountConfigurations 是原样返回，入库用的逐币种行在这里展开
+  const bigAccountRows = TEMPLATE_BIG_ACCOUNTS.flatMap((item) => item.currencies.map((currency) => ({ merchantId: item.merchantId, currency })));
+  database.saveMappings(template.id, validated.mappings, bigAccountRows, [], 'auto', null, {});
   return { template: database.getTemplate(template.id), validated };
 }
 
@@ -244,7 +253,8 @@ function generationConfigOf(main, templateId) {
   return main.buildStatementGenerationConfig({
     template: config.template,
     mappings: config.exportMappings,
-    orderedTargetFields: ORDERED_FIELDS
+    orderedTargetFields: ORDERED_FIELDS,
+    allowManagedMerchantWithoutSelection: true
   });
 }
 
@@ -258,7 +268,7 @@ function writeWorkbook(filePath, sheetNames) {
   XLSX.writeFile(workbook, filePath);
 }
 
-function verifySave(database, main) {
+function verifySave(database, main, sourceColumnProbe) {
   const { template, validated } = saveTemplate(database, main, '名称识别模板');
   const stored = () => database.getTemplateMappings(template.id).mappings.find((mapping) => mapping.templateField === TOGGLE);
   const config = generationConfigOf(main, template.id);
@@ -270,6 +280,13 @@ function verifySave(database, main) {
   assertEq([unknownValue.mappings.find((mapping) => mapping.templateField === TOGGLE).mappedField,
     (stored() || {}).mappedField || '', generationConfigOf(main, template.id).fileNameAccountRecognitionEnabled],
   ['', '', false], '① 非「是」的值规范为未勾选，生成配置关闭');
+  // MerchantId 取自源列的模板：勾选可以保存，但不按名称识别（同批进入大账号确认时照常由用户确认，不覆盖已映射的账号）
+  saveTemplate(database, main, '名称识别模板', { merchantId: '账号' });
+  const sourceColumnConfig = generationConfigOf(main, template.id);
+  const sourceColumnRows = main.buildMappedRowsForFile({ config: sourceColumnConfig, inputFilePath: sourceColumnProbe });
+  assertEq([(stored() || {}).mappedField, sourceColumnConfig.fileNameAccountRecognitionEnabled,
+    Boolean(sourceColumnRows.bigAccountRecognitionBasis && sourceColumnRows.bigAccountRecognitionBasis.nameSources)],
+  ['是', false, false], '① MerchantId 取自源列的模板：勾选已保存，但生成配置不开启、识别依据不带名称来源');
   saveTemplate(database, main, '名称识别模板');
   return template;
 }
@@ -388,7 +405,9 @@ async function run() {
       finalizeBigAccountRecognitionBasis: () => Object.freeze({ version: 1, headerWindows: Object.freeze([]), bridgeClearingIdsByBlock: Object.freeze([]) }),
       buildBigAccountNameSources
     });
-    const template = verifySave(database, main);
+    const sourceColumnProbe = path.join(dir, '1234567_USD.xlsx');
+    writeWorkbook(sourceColumnProbe, ['Sheet1']);
+    const template = verifySave(database, main, sourceColumnProbe);
     verifyNameSources(dir, database, main, template);
     verifyBundleAndReferences(dir, database, main, template);
     verifyRecognitionLog(dir);

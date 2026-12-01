@@ -1524,10 +1524,10 @@ async function verifyAutoBigAccountUsesInjectedRows(dir) {
 //   选择；未勾选时与原来一致。原表的账号、币种列不含可用信息（由大账号覆盖）。
 async function verifyFileNameAccountRecognition(dir) {
   const SWITCH_FIELD = '优先识读文件名/sheet名';
-  const writeNamed = (filePath, sheetNames, rows) => {
+  const writeNamed = (filePath, sheetNames, rows, layout = 'A') => {
     const workbook = XLSX.utils.book_new();
     sheetNames.forEach((sheetName, index) => {
-      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(index === 0 ? [LAYOUTS.A.headers, ...rows] : [['备注']]), sheetName);
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(index === 0 ? [LAYOUTS[layout].headers, ...rows] : [['备注']]), sheetName);
     });
     XLSX.writeFile(workbook, filePath);
   };
@@ -1544,15 +1544,28 @@ async function verifyFileNameAccountRecognition(dir) {
   writeNamed(noCurrency, ['Sheet1'], [['2026-09-01', '', '', '7', '']]);
 
   // automation：走 Billflow 自动制作的无界面入口（预检 → 生成），不经完成选择通道
-  const run = async (label, filePaths, { enabled = true, manualAssignments = null, automation = false } = {}) => {
-    const env = createEnvironment(dir, label);
-    const template = env.defineTemplate('名称识别-上海', 'A', { balance: '无', merchant: `${FIXED}${MULTI}` });
+  // 定义一个勾选了开关的模板；merchant 缺省为多大账号标记（MerchantId 由大账号决定），传 null 即 MerchantId 取自源列
+  const defineNamedTemplate = (env, name, layout, { merchant = `${FIXED}${MULTI}`, channelAssignment = { mode: 'create' }, bigAccounts = [], enabled = true } = {}) => {
+    const template = env.defineTemplate(name, layout, { balance: '无', merchant });
     if (enabled) env.exportMappingsByTemplateId.get(template.id).push({ templateField: SWITCH_FIELD, mappedField: '是', mappedFields: [] });
-    env.saveWithChannel(template, { mode: 'create' });
-    env.bigAccountsByTemplateId.set(template.id, [
-      { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
-      { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
-    ]);
+    const assigned = env.saveWithChannel(template, channelAssignment);
+    env.bigAccountsByTemplateId.set(template.id, bigAccounts);
+    return { template, channelId: assigned && assigned.channelId };
+  };
+  // setup(env)：自行定义模板与渠道；缺省为一个渠道、一个「自己输入」模板
+  const run = async (label, filePaths, { enabled = true, manualAssignments = null, automation = false, setup = null } = {}) => {
+    const env = createEnvironment(dir, label);
+    if (setup) {
+      setup(env);
+    } else {
+      defineNamedTemplate(env, '名称识别-上海', 'A', {
+        enabled,
+        bigAccounts: [
+          { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
+          { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
+        ]
+      });
+    }
     const logEntries = [];
     const scope = createMainScope({
       ...env.mainDeps,
@@ -1672,6 +1685,55 @@ async function verifyFileNameAccountRecognition(dir) {
     assertEq([blocked.preview.status, blocked.env.exportFiles(), blocked.logEntries.filter((entry) => /识别大账号/.test(String(entry && entry.message)))],
       ['needs-big-account-selection', [], []], `Step2k.自动化（${label}）：仍按需要手动选择大账号处理，不生成、不写识别日志`);
   }
+
+  // ⑤ 跨渠道同批：每个文件只认所属渠道维护的大账号。确认页的候选是两个渠道的并集，但渠道 A 的文件名写着渠道 B 的
+  //   账号时不能按名称识别（否则 B 的账号会无人确认地记到 A 名下）；各自写着本渠道的账号时照常识别
+  const crossDir = path.join(dir, 'step2k-cross');
+  fs.mkdirSync(path.join(crossDir, 'a'), { recursive: true });
+  fs.mkdirSync(path.join(crossDir, 'b'), { recursive: true });
+  const ownA = path.join(crossDir, 'a', '1111111_USD.xlsx');
+  const foreignA = path.join(crossDir, 'a', '2222222_USD.xlsx');
+  const ownB = path.join(crossDir, 'b', '2222222_USD.xlsx');
+  writeNamed(ownA, ['Sheet1'], [['2026-09-01', '', '', '10', '']]);
+  writeNamed(foreignA, ['Sheet1'], [['2026-09-01', '', '', '11', '']]);
+  writeNamed(ownB, ['Sheet1'], [['2026-09-01', '', '', '12', '']], 'B');
+  const twoChannels = (env) => {
+    defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: [{ merchantId: '1111111', currencies: ['USD'], isMultiCurrency: false }] });
+    defineNamedTemplate(env, '名称识别-北京', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD'], isMultiCurrency: false }] });
+  };
+  const crossOwn = await run('step2k-cross-own', [ownA, ownB], { setup: twoChannels });
+  assertEq([crossOwn.preview && crossOwn.preview.autoAssign, (crossOwn.pending.recognizedAssignments || []).map((item) => [item.fileName, item.merchantId, item.currency])],
+    [true, [['1111111_USD.xlsx', '1111111', 'USD'], ['2222222_USD.xlsx', '2222222', 'USD']]],
+    'Step2k.跨渠道：文件名写着各自渠道的大账号时照常识别');
+  for (const automation of [false, true]) {
+    const crossForeign = await run(`step2k-cross-foreign-${automation ? 'auto' : 'ui'}`, [foreignA, ownB], { setup: twoChannels, automation });
+    assertEq(automation
+      ? [crossForeign.preview.status, crossForeign.env.exportFiles()]
+      : [Object.hasOwn(crossForeign.preview || {}, 'autoAssign'), crossForeign.pending.recognizedAssignments, crossForeign.outcome.proceed,
+        crossForeign.outcome.result && crossForeign.outcome.result.errorCode, crossForeign.env.exportFiles()],
+    automation ? ['needs-big-account-selection', []] : [false, null, false, 'BIG_ACCOUNT_SELECTION_INVALID', []],
+    `Step2k.跨渠道${automation ? '（自动化）' : ''}：文件名写着别的渠道的大账号时不按名称识别，照常要求选择`);
+  }
+
+  // ⑥ 同一渠道里 MerchantId 取自源列的子模板：即使勾选也不按名称识别（确认页会覆盖它已映射出的账号与币种，不能无人确认）
+  const mixedDir = path.join(dir, 'step2k-mixed');
+  fs.mkdirSync(mixedDir, { recursive: true });
+  const sourceColumnFile = path.join(mixedDir, '7654321_EUR.xlsx');
+  writeNamed(sourceColumnFile, ['Sheet1'], [['2026-09-01', '3333333', 'JPY', '13', '']], 'B');
+  const mixedMerchant = (env) => {
+    const accounts = [
+      { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
+      { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
+    ];
+    const { channelId } = defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: accounts });
+    defineNamedTemplate(env, '名称识别-上海源列', 'B', { merchant: null, channelAssignment: { mode: 'join', channelId }, bigAccounts: [] });
+  };
+  const mixed = await run('step2k-mixed', [byFileName, sourceColumnFile], { setup: mixedMerchant });
+  assertEq([mixed.preview && mixed.preview.status, Object.hasOwn(mixed.preview || {}, 'autoAssign'), mixed.pending.recognizedAssignments,
+    mixed.pending.fileEntries.map((entry) => Boolean(entry.detailRows.bigAccountRecognitionBasis && entry.detailRows.bigAccountRecognitionBasis.nameSources)),
+    mixed.outcome.proceed, mixed.env.exportFiles()],
+  ['select-big-account', false, null, [true, false], false, []],
+  'Step2k.同批有 MerchantId 取自源列的模板：该文件不带名称来源，整批不自动分配、不生成');
 
   // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
   const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });

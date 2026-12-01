@@ -12877,7 +12877,9 @@ function buildStatementGenerationConfig({
     // v3.2.19：原始账单预处理「重复账单过滤」——映射时为源行算指纹，导入时跨文件查重（spec §8.3）
     duplicateRowFilterEnabled: isDuplicateRowFilterEnabled(selectedMappings),
     // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
-    fileNameAccountRecognitionEnabled: isFileNameAccountRecognitionEnabled(selectedMappings),
+    //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
+    //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
+    fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate && isFileNameAccountRecognitionEnabled(selectedMappings),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -17548,11 +17550,19 @@ function buildBigAccountOrderEvidence(pendingContext) {
     //   Sheet 名识别；整份文件只有一个账号块时才用（名称分不出同一文件里的多段账户）。唯一确定账号与币种、且账单内容里
     //   没有识别出另一个账号时采用
     //   币种映射表读不到时不按名称识别（否则名称里带了别的币种也核对不出来，单币种账号会被直接采用）
+    //   表头上方有无法核对原值的长数字时不按名称识别：那个数字可能正是与名称不同的账号（v3.2.22 的长数字保护）
+    //   候选大账号只取该文件所属渠道（独立模板则为模板自身）维护的：按文件名映射模板跨渠道导入时，确认页的候选是整批
+    //   各渠道的并集，不能据此把别的渠道的账号无人确认地记到本渠道名下
+    const nameRecognitionBigAccounts = pendingContext.bigAccountsByTemplateId instanceof Map
+      ? (pendingContext.bigAccountsByTemplateId.get(entry.matchedTemplateId) || [])
+      : (pendingContext.bigAccounts || []);
     const nameRecognition = recognitionBasis && recognitionBasis.nameSources && fileRows.length === 1
+      && !recognition.hasUnverifiedLongNumber
+      && nameRecognitionBigAccounts.length > 0
       && getNameRecognitionCurrencyCodes().length > 0
       ? recognizeBigAccountFromNameSources({
           nameSources: recognitionBasis.nameSources,
-          maintainedBigAccounts: pendingContext.bigAccounts || [],
+          maintainedBigAccounts: nameRecognitionBigAccounts,
           currencyCodes: getNameRecognitionCurrencyCodes()
         })
       : null;
@@ -17569,12 +17579,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
           ? recognitionBasis.bridgeClearingIdsByBlock
           : [])[blockOrdinal])
         : '';
-      const bridgeMatch = bridgedClearingId
-        ? findSelfInputBigAccountBridge(recognitionBasis, expandedOptions, blockOrdinal)
-        : null;
+      // 经账户映射换出的清结算账号按原文比较：手动提取用的模糊匹配（findSelfInputBigAccountBridge）会把未维护的
+      //   `1234567-02` 对到已维护的 `1234567`，不能用来判断与名称是否一致
       const contentMerchantIds = [
         directMatch ? normalizeCell(directMatch.merchantId) : '',
-        bridgeMatch ? normalizeCell(bridgeMatch.merchantId) : bridgedClearingId
+        bridgedClearingId
       ].filter((merchantId) => merchantId !== '');
       nameConflictsWithContent = contentMerchantIds.some((merchantId) => merchantId !== nameRecognition.merchantId);
     }
@@ -18369,12 +18378,12 @@ async function handleFilenameMappingImport(prepared) {
     // ===== 步骤 4：聚合大账号 =====
     // 每个命中的模板自身 bigAccounts；v3.2.15（A3）：命中渠道的任一子模板时，取该渠道全部子模板的 bigAccounts。
     const aggregatedBigAccounts = [];
-    const addBigAccounts = (baList) => {
+    const mergeBigAccountsInto = (target, baList) => {
       if (!Array.isArray(baList)) return;
       for (const ba of baList) {
         const mid = normalizeCell(ba.merchantId);
         if (!mid) continue;
-        const existing = aggregatedBigAccounts.find((a) => normalizeCell(a.merchantId) === mid);
+        const existing = target.find((a) => normalizeCell(a.merchantId) === mid);
         if (existing) {
           // 同 MerchantId 合并 currencies（避免丢弃不同模板的币种）
           const newCurrencies = (Array.isArray(ba.currencies) ? ba.currencies : [])
@@ -18384,21 +18393,32 @@ async function handleFilenameMappingImport(prepared) {
           // 合并后币种 > 1 则标记多币种，确保提交时不被 coerce 回第一个
           existing.isMultiCurrency = existing.currencies.length > 1;
         } else {
-          aggregatedBigAccounts.push({ ...ba });
+          target.push({ ...ba });
         }
       }
     };
+    // v3.2.25：按文件名 / Sheet 名识别大账号时，每个文件只认所属渠道（独立模板则为模板自身）维护的大账号与币种；
+    //   aggregatedBigAccounts 是整批各渠道的并集，只供确认页由用户选择
+    const scopedBigAccountsByKey = new Map();
+    const bigAccountsByTemplateId = new Map();
+    const addBigAccounts = (scopeKey, baList) => {
+      mergeBigAccountsInto(aggregatedBigAccounts, baList);
+      if (!scopedBigAccountsByKey.has(scopeKey)) scopedBigAccountsByKey.set(scopeKey, []);
+      mergeBigAccountsInto(scopedBigAccountsByKey.get(scopeKey), baList);
+    };
 
     const channelIdsProcessed = new Set();
-    for (const [, matchedConfig] of perTemplateConfigCache) {
-      addBigAccounts(matchedConfig.bigAccounts);
+    for (const [matchedTemplateId, matchedConfig] of perTemplateConfigCache) {
       const channelId = Number(matchedConfig.template.channelId || 0);
+      const scopeKey = channelId ? `channel:${channelId}` : `template:${matchedTemplateId}`;
+      addBigAccounts(scopeKey, matchedConfig.bigAccounts);
+      bigAccountsByTemplateId.set(matchedTemplateId, scopedBigAccountsByKey.get(scopeKey));
       if (channelId && !channelIdsProcessed.has(channelId)) {
         channelIdsProcessed.add(channelId);
         for (const sibling of database.listStatementChannelTemplates(channelId)) {
           if (perTemplateConfigCache.has(sibling.id)) continue;
           const siblingConfig = getTemplateMappingConfig(sibling.id);
-          if (siblingConfig) addBigAccounts(siblingConfig.bigAccounts);
+          if (siblingConfig) addBigAccounts(scopeKey, siblingConfig.bigAccounts);
         }
       }
     }
@@ -18465,6 +18485,7 @@ async function handleFilenameMappingImport(prepared) {
         orderedTargetFields: syntheticTemplateConfig.exportTargetFields,
         inputFilePaths: selectionResult.filePaths,
         bigAccounts: aggregatedBigAccounts,
+        bigAccountsByTemplateId,
         fixedAssignments: [],
         fileEntries: trimmedProvisionalEntries,
         balanceModeMixedEntryIndexes,
@@ -18519,6 +18540,7 @@ async function handleFilenameMappingImport(prepared) {
           orderedTargetFields: syntheticTemplateConfig.exportTargetFields,
           inputFilePaths: selectionResult.filePaths,
           bigAccounts: aggregatedBigAccounts,
+          bigAccountsByTemplateId,
           fixedAssignments: [],
           fileEntries: trimmedProvisionalEntries,
           balanceModeMixedEntryIndexes,
