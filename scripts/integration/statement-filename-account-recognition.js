@@ -212,7 +212,7 @@ function closeDatabase(database) {
 }
 
 
-const { buildBigAccountNameSources, NAME_SOURCE_LABELS } = require('../../src/main-process/big-account-name-recognition');
+const { buildBigAccountNameSources, recognizeBigAccountFromNameSources, NAME_SOURCE_LABELS } = require('../../src/main-process/big-account-name-recognition');
 const { appendActivityRecord } = require('../../src/backend/logger');
 
 // merchantId：默认「自己输入」（MerchantId 由大账号决定，按名称识别只对这种模板生效）；传源列名即 MerchantId 取自源列
@@ -308,11 +308,11 @@ function verifyNameSources(dir, database, main, template) {
     return basis && basis.nameSources ? basis.nameSources.sources.map((source) => [source.kind, source.text]) : null;
   };
   assertEq([sourcesOf(single), sourcesOf(sheetNamed), sourcesOf(multi), sourcesOf(csv)], [
-    [['file-name', '1234567_USD'], ['sheet-name', 'Sheet1']],
+    [['file-name', '1234567_USD']],
     [['file-name', '11月流水'], ['sheet-name', '7654321 EUR']],
     [['file-name', '12月流水']],
     [['file-name', '7654321-EUR']]
-  ], '② 勾选：识别依据带文件名；恰好一个 Sheet 时带 Sheet 名，多个 Sheet 与 csv 只带文件名');
+  ], '② 勾选：识别依据带文件名；恰好一个 Sheet 且不是默认表名时带 Sheet 名，默认表名、多个 Sheet 与 csv 只带文件名');
   assertEq(Object.isFrozen(main.buildMappedRowsForFile({ config: generationConfigOf(main, template.id), inputFilePath: single })
     .bigAccountRecognitionBasis.nameSources), true, '② 名称来源随识别依据冻结');
 
@@ -351,8 +351,18 @@ function verifyContentBasis(dir, database, template) {
   const bridged = path.join(contentDir, '1234567_USD.xlsx');
   write(bridged, [['账号', 'RAW002', '对方账号', 'RAW001']], 'xlsx');
   const bridgedBasis = basisOf(bridged);
-  assertEq([bridgedBasis.headerWindows.length, bridgedBasis.nameSources.contentBridgeClearingIds.slice().sort()], [1, ['1234567', '7654321']],
-    '⑤ 表头上方的内容经账户映射换出的账号全部记入名称来源（不止定稿后每段留下的那一个）');
+  assertEq([bridgedBasis.headerWindows.length, bridgedBasis.nameSources.content.cells, bridgedBasis.nameSources.content.unverifiable,
+    bridgedBasis.nameSources.accountMappings.map((mapping) => [mapping.bankId, mapping.clearingAccountId]).sort()],
+  [1, ['账号', 'RAW002', '对方账号', 'RAW001'], false, [['RAW001', '7654321'], ['RAW002', '1234567']]],
+  '⑤ 首个表头之前的内容与账户映射记入名称来源（核对内容与名称是否一致用）');
+  const recognize = (basis) => recognizeBigAccountFromNameSources({
+    nameSources: basis.nameSources,
+    maintainedBigAccounts: [{ merchantId: '1234567', currencies: ['USD'] }, { merchantId: '7654321', currencies: ['USD', 'EUR'] }],
+    currencyCodes: ['USD', 'EUR'],
+    content: { knownMerchantIds: ['1234567', '7654321'] }
+  });
+  assertEq(recognize(bridgedBasis), { status: 'conflict', reason: 'content-other-account', source: 'file-name' },
+    '⑤ 内容里有映射到另一个账号的网银账单账户号：与名称冲突');
   const longNumber = path.join(contentDir, '1234567_USD.xls');
   write(longNumber, [['账号', 4888888888888880]], 'biff8');
   const safeNumber = path.join(contentDir, '7654321_EUR.xls');
@@ -360,6 +370,16 @@ function verifyContentBasis(dir, database, template) {
   assertEq([basisOf(longNumber).headerWindows.map((window) => window.longNumberWithoutSourceText === true),
     basisOf(safeNumber).headerWindows.map((window) => window.longNumberWithoutSourceText === true)], [[true], [false]],
   '⑤ 二进制 xls 表头上方没有原文的 16 位数字给识别窗口打标记，15 位的不打');
+  assertEq([basisOf(longNumber).nameSources.content.unverifiable, recognize(basisOf(longNumber)).status,
+    basisOf(safeNumber).nameSources.content.unverifiable, recognize(basisOf(safeNumber))],
+  [true, 'conflict', false, { status: 'ok', merchantId: '7654321', currency: 'EUR', source: 'file-name' }],
+  '⑤ 表头之前有没有原文的 16 位数字时按无法核对处理，不按名称识别；15 位的照常识别');
+  // 远离表头的内容（表头在第 13 行，另一个账号写在第 1 行）
+  const farAbove = path.join(contentDir, 'far', '1234567_USD.xlsx');
+  fs.mkdirSync(path.dirname(farAbove), { recursive: true });
+  write(farAbove, [['账号', '7654321'], ...Array.from({ length: 11 }, (_unused, index) => [`说明 ${index}`])], 'xlsx');
+  assertEq(recognize(basisOf(farAbove)), { status: 'conflict', reason: 'content-other-account', source: 'file-name' },
+    '⑤ 另一个已维护账号写在远离表头的第 1 行：仍与名称冲突');
   database.saveAccountMappings({ templateId: template.id }, []);
 }
 

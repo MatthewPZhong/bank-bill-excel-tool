@@ -92,9 +92,58 @@ function findBridgeHits(text, accountMappingByBankId = {}) {
   }));
 }
 
-// sheetNames：读取结果上的工作簿全部 Sheet 名（纯文本 csv 为 [null]）。恰好一个且有名字时才记 Sheet 名
-// contentBridgeClearingIds：表头上方的内容经账户映射换出的全部清结算账号（各段、精确与模糊命中都算），供核对与名称是否一致
-function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappingByBankId = {}, contentBridgeClearingIds = [] } = {}) {
+// 表头之前可检查的单元格数上限：超过即按内容无法核对处理（不按名称识别），避免在异常大的表头前区域上逐格比对
+const CONTENT_CELL_LIMIT = 5000;
+const SHEET_NAME_EXTENSIONS = new Set(['.xlsx', '.xlsm']);
+// Excel 等给新工作表起的默认名（Sheet1、工作表1 …；纯文本、网页表格被读取库读成工作簿时的合成表名也是 Sheet1）
+const DEFAULT_SHEET_NAME_PATTERN = /^(?:sheet|工作表)\s*\d+$/i;
+
+// Sheet 名只在能确定是用户看到的表名时使用：.xlsx / .xlsm 文件恰好一个工作表，表名不是默认名、不含 `&`
+//   （其他容器经读取库得到的表名键可能带 XML 转义，如 `&amp;`，与显示的表名不是同一段文字）
+function resolveRecognizableSheetName(filePath, sheetNames) {
+  if (!SHEET_NAME_EXTENSIONS.has(path.extname(String(filePath || '')).toLowerCase())) return '';
+  const names = Array.isArray(sheetNames) ? sheetNames : [];
+  const sheetName = names.length === 1 ? normalizeText(names[0]) : '';
+  if (!sheetName || sheetName.includes('&') || DEFAULT_SHEET_NAME_PATTERN.test(sheetName)) return '';
+  return sheetName;
+}
+
+// 首个表头之前的全部内容（不只是按内容识别用的紧邻表头的几行）：各单元格的文本，以及其中有没有无法核对原值的长数字
+//   （没有文件原文的 16 位及以上整数：超出安全整数范围的，或仍在范围内但 Excel 按 15 位有效数字存数、可能已不是原值的）。
+//   workbookRows 为读取到的整表（带 sourceText / firstRowNumber），headerRowNumbers 为各分段表头的物理行号。
+//   定位不到表头、或表头前的单元格超过上限时按无法核对处理。
+function collectPreHeaderContent(workbookRows, headerRowNumbers) {
+  const rows = Array.isArray(workbookRows) ? workbookRows : [];
+  const sourceText = rows.sourceText instanceof Map ? rows.sourceText : null;
+  const rowNumberOffset = Number(rows.firstRowNumber) > 1 ? Number(rows.firstRowNumber) - 1 : 0;
+  const headerIndexes = (Array.isArray(headerRowNumbers) ? headerRowNumbers : [])
+    .map((rowNumber) => Number(rowNumber) - rowNumberOffset - 1)
+    .filter((index) => Number.isInteger(index) && index >= 0);
+  if (!headerIndexes.length) return { cells: [], unverifiable: true };
+  const cells = new Set();
+  let unverifiable = false;
+  rows.slice(0, Math.min(...headerIndexes)).forEach((row, rowIndex) => {
+    const rowText = sourceText ? sourceText.get(rowIndex) : null;
+    (Array.isArray(row) ? row : []).forEach((cell, columnIndex) => {
+      if (rowText && rowText.has(columnIndex)) {
+        cells.add(normalizeText(rowText.get(columnIndex)));
+      } else if (typeof cell === 'number' && Number.isInteger(cell) && Math.abs(cell) >= 1e15) {
+        unverifiable = true;
+      } else {
+        cells.add(normalizeText(cell));
+      }
+    });
+  });
+  cells.delete('');
+  if (cells.size > CONTENT_CELL_LIMIT) return { cells: [], unverifiable: true };
+  return { cells: Array.from(cells), unverifiable };
+}
+
+// sheetNames：读取结果上的工作簿全部 Sheet 名（纯文本 csv 为 [null]），是否采用见 resolveRecognizableSheetName
+// workbookRows / headerRowNumbers：给了 workbookRows 时另记下首个表头之前的内容与账户映射，供核对内容与名称是否一致
+function buildBigAccountNameSources({
+  filePath, sheetNames = null, accountMappingByBankId = {}, workbookRows = null, headerRowNumbers = []
+} = {}) {
   const sources = [];
   const fileBaseName = path.basename(String(filePath || ''));
   const fileNameText = normalizeText(path.basename(fileBaseName, path.extname(fileBaseName)));
@@ -105,8 +154,7 @@ function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappin
       bridgeHits: Object.freeze(findBridgeHits(fileNameText, accountMappingByBankId))
     }));
   }
-  const names = Array.isArray(sheetNames) ? sheetNames : [];
-  const sheetNameText = names.length === 1 ? normalizeText(names[0]) : '';
+  const sheetNameText = resolveRecognizableSheetName(filePath, sheetNames);
   if (sheetNameText) {
     sources.push(Object.freeze({
       kind: NAME_SOURCE_KINDS.sheetName,
@@ -114,12 +162,20 @@ function buildBigAccountNameSources({ filePath, sheetNames = null, accountMappin
       bridgeHits: Object.freeze(findBridgeHits(sheetNameText, accountMappingByBankId))
     }));
   }
+  const content = workbookRows ? collectPreHeaderContent(workbookRows, headerRowNumbers) : null;
   return Object.freeze({
     version: 1,
     sources: Object.freeze(sources),
-    contentBridgeClearingIds: Object.freeze(Array.from(new Set(
-      (Array.isArray(contentBridgeClearingIds) ? contentBridgeClearingIds : []).map(normalizeText).filter((id) => id !== '')
-    )))
+    ...(content ? {
+      content: Object.freeze({ cells: Object.freeze(content.cells), unverifiable: content.unverifiable }),
+      // 账户映射（网银账单账户号 → 清结算账号）：内容里出现的网银账单账户号按它换成清结算账号后再与名称比较
+      accountMappings: Object.freeze(Object.entries(accountMappingByBankId || {})
+        .map(([bankId, mapping]) => Object.freeze({
+          bankId: normalizeText(bankId),
+          clearingAccountId: normalizeText(mapping && mapping.clearingAccountId)
+        }))
+        .filter((mapping) => mapping.bankId && mapping.clearingAccountId))
+    } : {})
   });
 }
 
@@ -183,46 +239,61 @@ function findSubstringSpans(text, needle) {
   return spans;
 }
 
-// 一段内容文本里是否出现了名称识别结果以外的已维护账号。另一个账号的出现只有被名称识别出的账号的某次出现完整包住、
-//   且比它短时才不算（如内容写的是 1234567-01，名称识别出的也是 1234567-01，其中的 1234567 不另算）；部分重叠、
-//   一样长（去分隔符后同值的两个不同账号）都算出现了另一个账号。
-function mentionsOtherAccount(text, recognized, others) {
-  const recognizedSpans = findSubstringSpans(text, recognized);
-  return others.some((other) => findSubstringSpans(text, other).some((span) => !recognizedSpans.some((own) => (
+// 一段内容文本里是否出现了名称识别结果以外的账号。owns：指向名称识别出的账号的写法（账号本身、映射到它的网银账单
+//   账户号）；others：指向其他账号的写法。另一个账号的出现只有被某个 own 的出现完整包住、且比它短时才不算（如内容写的是
+//   1234567-01，名称识别出的也是 1234567-01，其中的 1234567 不另算）；部分重叠、一样长（去分隔符后同值的两个不同账号）
+//   都算出现了另一个账号。
+function mentionsOtherAccount(text, owns, others) {
+  const ownSpans = owns.flatMap((own) => findSubstringSpans(text, own));
+  return others.some((other) => findSubstringSpans(text, other).some((span) => !ownSpans.some((own) => (
     own.start <= span.start && own.end >= span.end && (own.end - own.start) > (span.end - span.start)
   ))));
 }
 
 // 名称识别出的账号 / 币种与账单内容是否一致。content 为账单内容里与账户归属有关的信息（都可缺省）：
-//   unverifiable       —— 内容里有无法核对原值的长数字（可能正是另一个账号）
-//   merchantIds        —— 内容里换出 / 读出的账号：经账户映射换出的清结算账号（含未维护的）、各行已映射出的 MerchantId
+//   unverifiable         —— 内容里有无法核对原值的长数字（可能正是另一个账号）
+//   rowMerchantIds       —— 各行已映射出的 MerchantId（如「拆分/合并明细账单」的拆分行从自己的源列取账号）
+//   merchantIds          —— 按内容经账户映射换出的清结算账号（含未维护的）
 //   extractedMerchantIds —— 按内容直接识别出的账号（与确认页【提取大账号顺序】同一口径，含模糊命中）
-//   currencies         —— 各行已映射出的 Currency
-//   headerCells        —— 表头上方各单元格的文本
-//   knownMerchantIds   —— 已维护的全部大账号（整批候选），用来在 headerCells 里找名称以外的账号
-// 返回冲突原因（content-unverifiable / content-account / content-currency / content-other-account），没有冲突返回 ''。
-//   只要内容里出现了与名称不同的账号或币种就算冲突，不取决于内容里各账号、维护列表里各账号的先后顺序。
+//   currencies           —— 各行已映射出的 Currency
+//   cells                —— 表头之前各单元格的文本
+//   knownMerchantIds     —— 已维护的全部大账号（整批候选与名称识别的候选范围）
+//   accountMappings      —— 账户映射 [{ bankId, clearingAccountId }]
+// 返回冲突原因（content-unverifiable / content-row-account / content-account / content-currency /
+//   content-other-account），没有冲突返回 ''。行里已经读出账号的文件不按名称识别（不论是否与名称相同：本功能只用于
+//   账单里没有账户信息的文件）；其余只要内容里出现了与名称不同的账号或币种就算冲突，不取决于内容里各账号、维护列表里
+//   各账号的先后顺序。
 function findNameRecognitionContentConflict({ merchantId, currency } = {}, content = null) {
   if (!content) return '';
   if (content.unverifiable) return 'content-unverifiable';
   const recognizedId = normalizeText(merchantId);
   const recognizedCurrency = normalizeText(currency).toUpperCase();
   const listOf = (values) => (Array.isArray(values) ? values : []).map(normalizeText).filter((value) => value !== '');
+  if (listOf(content.rowMerchantIds).length) return 'content-row-account';
   if (listOf(content.merchantIds).some((id) => id !== recognizedId)) return 'content-account';
   if (listOf(content.currencies).some((code) => code.toUpperCase() !== recognizedCurrency)) return 'content-currency';
 
-  // 表头上方的文本：原文与去分隔符后（与按内容识别同一口径）各找一遍。账号是否相同按原文判断，去分隔符后同值的两个
-  //   维护账号（如 123-456 与 123456）仍是两个账号
-  const strippedRecognized = stripSpecialCharsForMatch(recognizedId);
-  const otherIds = Array.from(new Set(listOf(content.knownMerchantIds).filter((id) => id !== recognizedId)));
-  const strippedOtherIds = Array.from(new Set(otherIds.map((id) => stripSpecialCharsForMatch(id)).filter((id) => id !== '')));
-  const mentionsOther = listOf(content.headerCells).some((cell) => (
-    mentionsOtherAccount(cell, recognizedId, otherIds)
-      || mentionsOtherAccount(stripSpecialCharsForMatch(cell), strippedRecognized, strippedOtherIds)
+  // 表头之前的文本：原文与去分隔符后（与按内容识别同一口径）各找一遍。账号是否相同按原文判断，去分隔符后同值的两个
+  //   维护账号（如 123-456 与 123456）仍是两个账号。账户映射里的网银账单账户号按它映射到的清结算账号归属
+  const mappings = (Array.isArray(content.accountMappings) ? content.accountMappings : [])
+    .map((mapping) => ({ bankId: normalizeText(mapping && mapping.bankId), clearingAccountId: normalizeText(mapping && mapping.clearingAccountId) }))
+    .filter((mapping) => mapping.bankId && mapping.clearingAccountId);
+  const unique = (values) => Array.from(new Set(values.filter((value) => value !== '')));
+  const owns = unique([recognizedId, ...mappings.filter((mapping) => mapping.clearingAccountId === recognizedId).map((mapping) => mapping.bankId)]);
+  const others = unique([
+    ...listOf(content.knownMerchantIds),
+    ...mappings.filter((mapping) => mapping.clearingAccountId !== recognizedId).map((mapping) => mapping.bankId)
+  ]).filter((id) => !owns.includes(id));
+  const strippedOwns = unique(owns.map((id) => stripSpecialCharsForMatch(id)));
+  const strippedOthers = unique(others.map((id) => stripSpecialCharsForMatch(id)));
+  const mentionsOther = listOf(content.cells).some((cell) => (
+    mentionsOtherAccount(cell, owns, others)
+      || mentionsOtherAccount(stripSpecialCharsForMatch(cell), strippedOwns, strippedOthers)
   ));
   if (mentionsOther) return 'content-other-account';
   // 按内容直接识别出的账号不是名称里的账号：冲突。它是名称里账号的一部分时（如库里同时有 1234567 与 1234567-01，
   //   模糊识别按维护顺序可能给出较短的那个）不单独作数，是否另有账号已由上面按出现位置判断
+  const strippedRecognized = stripSpecialCharsForMatch(recognizedId);
   const extractedConflict = listOf(content.extractedMerchantIds).some((id) => (
     id !== recognizedId && !(strippedRecognized && strippedRecognized.includes(stripSpecialCharsForMatch(id)))
   ));
@@ -230,7 +301,8 @@ function findNameRecognitionContentConflict({ merchantId, currency } = {}, conte
 }
 
 // 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源。
-//   给了 content 时，名称唯一确定的结果还须与账单内容一致，否则返回 status: 'conflict'（见 findNameRecognitionContentConflict）
+//   给了 content 时，名称唯一确定的结果还须与账单内容一致，否则返回 status: 'conflict'（见 findNameRecognitionContentConflict）；
+//   名称来源里记下的表头之前的内容与账户映射一并参与核对
 function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts = [], currencyCodes = [], content = null } = {}) {
   const sources = nameSources && Array.isArray(nameSources.sources) ? nameSources.sources : [];
   for (const source of sources) {
@@ -242,10 +314,12 @@ function recognizeBigAccountFromNameSources({ nameSources, maintainedBigAccounts
     });
     if (result.status === 'none') continue;
     if (result.status !== 'ok') return { ...result, source: source.kind };
+    const recorded = nameSources.content || null;
     const conflict = findNameRecognitionContentConflict(result, content ? {
       ...content,
-      merchantIds: (Array.isArray(content.merchantIds) ? content.merchantIds : [])
-        .concat(nameSources && Array.isArray(nameSources.contentBridgeClearingIds) ? nameSources.contentBridgeClearingIds : [])
+      unverifiable: Boolean(content.unverifiable || (recorded && recorded.unverifiable)),
+      cells: (Array.isArray(content.cells) ? content.cells : []).concat(recorded && Array.isArray(recorded.cells) ? recorded.cells : []),
+      accountMappings: Array.isArray(nameSources.accountMappings) ? nameSources.accountMappings : []
     } : null);
     return conflict
       ? { status: 'conflict', reason: conflict, source: source.kind }

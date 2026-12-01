@@ -13245,8 +13245,8 @@ function buildMappedRowsForFile({
   inputFilePath
 }) {
   let provisionalRecognitionBasis = null;
-  // v3.2.25：工作簿的全部 Sheet 名（读取结果自带，纯文本 csv 为 [null]），只在模板勾选按文件名 / Sheet 名识别时使用
-  let workbookSheetNames = null;
+  // v3.2.25：模板勾选按文件名 / Sheet 名识别时的名称来源（文件名、Sheet 名、首个表头之前的内容与账户映射），读取时一并记下
+  let bigAccountNameSources = null;
   const mappedRows = buildMappedRows({
     inputFilePath,
     orderedTargetFields: config.exportTargetFields,
@@ -13271,7 +13271,15 @@ function buildMappedRowsForFile({
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
       onWorkbookRows(rawRows, { headerRowNumbers = [] } = {}) {
-        workbookSheetNames = Array.isArray(rawRows && rawRows.sheetNames) ? rawRows.sheetNames.slice() : null;
+        if (config.fileNameAccountRecognitionEnabled) {
+          bigAccountNameSources = buildBigAccountNameSources({
+            filePath: inputFilePath,
+            sheetNames: Array.isArray(rawRows && rawRows.sheetNames) ? rawRows.sheetNames : null,
+            accountMappingByBankId: config.accountMappingByBankId,
+            workbookRows: rawRows,
+            headerRowNumbers
+          });
+        }
         provisionalRecognitionBasis = buildBigAccountRecognitionBasis({
           rawRows,
           expectedSourceHeaders: config.template.headers,
@@ -13285,22 +13293,10 @@ function buildMappedRowsForFile({
     provisionalRecognitionBasis,
     mappedRows
   );
-  // v3.2.25：模板勾选「优先识读文件名/sheet名」时，识别依据另带文件名与单一 Sheet 的 Sheet 名（nameSources）；
-  //   未勾选时识别依据不变。账户映射在名称里的命中此时一并算好（识别时不再读账户映射）
-  const recognitionBasis = config.fileNameAccountRecognitionEnabled
-    ? Object.freeze({
-        ...contentRecognitionBasis,
-        nameSources: buildBigAccountNameSources({
-          filePath: inputFilePath,
-          sheetNames: workbookSheetNames,
-          accountMappingByBankId: config.accountMappingByBankId,
-          // 表头上方的内容经账户映射换出的全部清结算账号（定稿后的识别依据每段只留一个，核对冲突要看全部）
-          contentBridgeClearingIds: (provisionalRecognitionBasis && Array.isArray(provisionalRecognitionBasis.bridgeCandidatesByBlock)
-            ? provisionalRecognitionBasis.bridgeCandidatesByBlock
-            : []).flatMap((candidates) => (Array.isArray(candidates) ? candidates : [])
-            .map((candidate) => candidate && candidate.clearingAccountId))
-        })
-      })
+  // v3.2.25：模板勾选「优先识读文件名/sheet名」时，识别依据另带名称来源（nameSources）；未勾选、或没有读到工作簿
+  //   内容时识别依据不变（不按名称识别）
+  const recognitionBasis = bigAccountNameSources
+    ? Object.freeze({ ...contentRecognitionBasis, nameSources: bigAccountNameSources })
     : contentRecognitionBasis;
   Object.defineProperty(mappedRows, 'bigAccountRecognitionBasis', {
     value: recognitionBasis,
@@ -17616,10 +17612,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
       ? (pendingContext.bigAccountsByTemplateId.get(entry.matchedTemplateId) || [])
       : getSingleTemplateNameRecognitionBigAccounts());
     // 账单内容与名称不一致（spec D5）时该文件不采用名称识别结果、沿用按内容识别，整批照常弹确认页。内容指：
-    //   · 表头上方直接识别到的已维护账号、经账户映射换出的清结算账号（含未维护的，按原文比较，不用手动提取时的模糊匹配）；
-    //   · 表头上方出现的任何其他已维护账号（不取决于各账号在表里的先后）；
-    //   · 各行已映射出的 MerchantId / Currency（如「拆分/合并明细账单」的拆分行从自己的源列取账号、币种）；
-    //   · 表头上方有无法核对原值的长数字（v3.2.22 的长数字保护），或没有原文的 16 位及以上数字：可能正是另一个账号
+    //   · 首个表头之前出现的任何其他已维护账号、映射到其他账号的网银账单账户号（按出现位置判断，见名称识别模块）；
+    //   · 按内容直接识别 / 经账户映射换出的账号不是名称里的账号；
+    //   · 各行已映射出了 MerchantId（如「拆分/合并明细账单」的拆分行从自己的源列取账号：这类文件一律不按名称识别），
+    //     或已映射出的 Currency 与名称不同；
+    //   · 内容里有无法核对原值的长数字：可能正是另一个账号
     const buildNameRecognitionContent = () => {
       const windows = Array.isArray(recognitionBasis.headerWindows) ? recognitionBasis.headerWindows : [];
       const detailRows = Array.isArray(entry.detailRows) ? entry.detailRows : [];
@@ -17631,23 +17628,24 @@ function buildBigAccountOrderEvidence(pendingContext) {
           : detailRows.slice(1).map((row) => (Array.isArray(row) ? normalizeCell(row[columnIndex]) : ''));
       };
       return {
-        // 行里有无法核对原值的长数字（如拆分行的账号取自存成数字的长账号列）同样算：读出的值可能只是碰巧与名称相同
+        // 无法核对的情形：表头上方有无法核对原值的长数字；行里有长数字无法核对的提示；文件里不止一个表头
+        //   （名称分不出多段账户，各表头之间的内容也不在检查范围内）
         unverifiable: recognition.hasUnverifiedLongNumber
+          || windows.length > 1
           || windows.some((window) => window && window.longNumberWithoutSourceText === true)
           || (Array.isArray(detailRows.issues) && detailRows.issues.some((issue) => issue && issue.type === 'long-number-unverified')),
-        merchantIds: [
-          ...(entry.selfInputMerchant && Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
-            ? recognitionBasis.bridgeClearingIdsByBlock
-            : []),
-          ...columnValues('MerchantId')
-        ],
+        rowMerchantIds: columnValues('MerchantId'),
+        merchantIds: entry.selfInputMerchant && Array.isArray(recognitionBasis.bridgeClearingIdsByBlock)
+          ? recognitionBasis.bridgeClearingIdsByBlock
+          : [],
         extractedMerchantIds: entry.skipDirectMerchantLookup
           ? []
           : recognition.matches.map((match) => (match ? match.merchantId : '')),
         currencies: columnValues('Currency'),
-        headerCells: windows.flatMap((window) => (window && Array.isArray(window.candidateRows) ? window.candidateRows : []))
+        cells: windows.flatMap((window) => (window && Array.isArray(window.candidateRows) ? window.candidateRows : []))
           .flatMap((row) => (Array.isArray(row) ? row : [])),
-        knownMerchantIds: allMerchantIds
+        // 整批候选（确认页用）与名称识别的候选范围（所属渠道）都算已维护的账号
+        knownMerchantIds: allMerchantIds.concat(getNameRecognitionBigAccounts().map((account) => normalizeCell(account && account.merchantId)))
       };
     };
     const nameRecognition = recognitionBasis && recognitionBasis.nameSources && fileRows.length === 1
@@ -17660,7 +17658,14 @@ function buildBigAccountOrderEvidence(pendingContext) {
           content: buildNameRecognitionContent()
         })
       : null;
-    const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok');
+    // 识别出的账号与币种须原样在确认页的候选里（名称识别按所属渠道的候选范围，可能比确认页的候选多）：完成选择时对
+    //   单币种账号会改用它唯一的币种，不精确一致就不采用，避免生成用的币种与识别、日志记录的不同
+    const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok')
+      && (pendingContext.bigAccounts || []).some((account) => (
+        normalizeCell(account && account.merchantId) === nameRecognition.merchantId
+          && Array.isArray(account.currencies)
+          && account.currencies.some((currency) => normalizeCell(currency) === nameRecognition.currency)
+      ));
     const rows = fileRows.map((previewRow) => {
       const blockOrdinal = Number(previewRow.fileBlockOrdinal);
       const sourceRow = Number(previewRow.sourceRowNumber || 0);

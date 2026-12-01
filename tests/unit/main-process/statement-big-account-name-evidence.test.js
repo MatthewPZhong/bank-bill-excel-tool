@@ -40,11 +40,11 @@ const BIG_ACCOUNTS = [
 //   bridgeClearingIds：各段经账户映射换出的清结算账号；skipDirect：MerchantId 显示为「自己输入」的条目不按内容直接识别
 //   unverifiedWindows：表头上方有无法核对原值的长数字的段；matchedTemplateId：按文件名映射模板导入时命中的模板
 //   longNumberWindows：表头上方有没有原文的 16 位及以上数字的段；mappedAccount：[MerchantId, Currency]，行里已映射出的值
-//   contentBridgeClearingIds：表头上方的内容经账户映射换出的全部清结算账号
+//   preHeaderRows / accountMappingByBankId：首个表头之前的原表内容与账户映射（读取时记入名称来源）
 function createEntry(filePath, {
   contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
-  unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], contentBridgeClearingIds = [],
-  issues = null
+  unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], preHeaderRows = [],
+  accountMappingByBankId = {}, issues = null
 } = {}) {
   const detailRows = [['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['', '', '', '100'], [...mappedAccount, '10', '']];
   detailRows.rowMetas = [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }];
@@ -60,7 +60,13 @@ function createEntry(filePath, {
         ...(longNumberWindows.includes(index) ? { longNumberWithoutSourceText: true } : {})
       }))),
       bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
-      ...(named ? { nameSources: buildBigAccountNameSources({ filePath, sheetNames, contentBridgeClearingIds }) } : {})
+      ...(named ? {
+        nameSources: buildBigAccountNameSources({
+          filePath, sheetNames, accountMappingByBankId,
+          workbookRows: [...preHeaderRows, ['交易日期', '收入', '支出'], ['2026-11-01', '', '100']],
+          headerRowNumbers: [preHeaderRows.length + 1]
+        })
+      } : {})
     })
   });
   return { filePath: path.resolve(filePath), detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect, matchedTemplateId };
@@ -236,8 +242,19 @@ test('v3.2.25 顺序证据：内容里另有账号、行里已映射出账号或
     // 「拆分/合并明细账单」的拆分行从自己的源列取出了另一个账号 / 币种
     ['行里已映射出另一个账号', createEntry('/private/c3/1234567_USD.xlsx', { mappedAccount: ['7654321', ''] })],
     ['行里已映射出另一个币种', createEntry('/private/c4/1234567_USD.xlsx', { mappedAccount: ['', 'EUR'] })],
-    // 表头上方的内容经账户映射换出过另一个账号（定稿后的识别依据里已不是首选）
-    ['内容经账户映射换出过另一个账号', createEntry('/private/c5/1234567_USD.xlsx', { contentBridgeClearingIds: ['1234567', '7654321'] })],
+    // 行里已经读出了账号：即使与名称相同也不按名称识别（本功能只用于账单里没有账户信息的文件）
+    ['行里已映射出与名称相同的账号', createEntry('/private/c9/1234567_USD.xlsx', { mappedAccount: ['1234567', ''] })],
+    // 表头之前的内容里有映射到另一个账号的网银账单账户号
+    ['内容里有映射到另一个账号的网银账单账户号', createEntry('/private/c5/1234567_USD.xlsx', {
+      preHeaderRows: [['账号', 'RAW002', '对方账号', 'RAW001']],
+      accountMappingByBankId: { RAW001: { clearingAccountId: '7654321' }, RAW002: { clearingAccountId: '1234567' } }
+    })],
+    // 另一个已维护账号写在第 1 行，表头在第 13 行（不在按内容识别用的紧邻表头的几行里）
+    ['表头前较远处写着另一个账号', createEntry('/private/c10/1234567_USD.xlsx', {
+      preHeaderRows: [['账号', '7654321'], ...Array.from({ length: 11 }, (_unused, index) => [`说明 ${index}`])]
+    })],
+    // 文件里不止一个表头（其中一段没有交易）：名称分不出各段，各表头之间的内容也不在检查范围内
+    ['文件里有两个表头', createEntry('/private/c11/1234567_USD.xlsx', { contentWindows: [[], []] })],
     // 没有原文的 16 位数字：仍是安全整数，但 Excel 可能已按 15 位精度存储
     ['没有原文的 16 位数字', createEntry('/private/c6/1234567_USD.xlsx', { longNumberWindows: [0] })],
     // 行里的账号取自存成数字的长账号列：读出的值碰巧与名称相同也不能算一致
@@ -252,8 +269,8 @@ test('v3.2.25 顺序证据：内容里另有账号、行里已映射出账号或
     assert.equal(Object.hasOwn(evidence.files[1].rows[0], 'nameSource'), false, label);
     assert.equal(buildAssignments(context, evidence), null, label);
   }
-  // 行里已映射出的正是名称里的账号与币种（大小写不同）：不算冲突
-  const agreeing = buildContext([createEntry('/private/c7/1234567_USD.xlsx', { mappedAccount: ['1234567', 'usd'] })]);
+  // 行里读出的币种正是名称里的币种（大小写不同）：不算冲突
+  const agreeing = buildContext([createEntry('/private/c7/1234567_USD.xlsx', { mappedAccount: ['', 'usd'] })]);
   assert.deepEqual(buildAssignments(agreeing, buildEvidence(agreeing)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
 });
 
@@ -280,6 +297,19 @@ test('v3.2.25 顺序证据：指定模板导入时，名称里不写币种要按
   // 名称里写了币种时照常识别
   const explicit = buildContext([createEntry('/private/in/1234567_USD.xlsx')]);
   assert.deepEqual(buildAssignments(explicit, withSibling(explicit)).map((item) => [item.merchantId, item.currency]), [['1234567', 'USD']]);
+  // 名称写的是渠道其他子模板才维护的币种：按渠道能识别，但不在确认页的候选里，不自动分配
+  //   （完成选择时单币种账号会改用它唯一的币种，生成用的币种会与识别、日志记录的不同）
+  const siblingCurrency = buildContext([createEntry('/private/in/1234567_EUR.xlsx')]);
+  const siblingEvidence = withSibling(siblingCurrency);
+  assert.deepEqual([siblingEvidence.files[0].nameRecognized === true, siblingEvidence.files[0].rows[0].accountKey], [false, '']);
+  assert.equal(buildAssignments(siblingCurrency, siblingEvidence), null);
+  // 表头上方写着只在渠道其他子模板维护的账号：同样算内容里的另一个账号
+  const siblingOnly = loadEvidenceBuilder({
+    channelScopedBigAccounts: [...BIG_ACCOUNTS, { merchantId: '5550001', currencies: ['USD'], isMultiCurrency: false }]
+  });
+  const siblingInContent = buildContext([createEntry('/private/in2/1234567_USD.xlsx', { preHeaderRows: [['账号', '5550001']] })]);
+  assert.equal(buildAssignments(siblingInContent, siblingOnly(siblingInContent)), null);
+  assert.deepEqual(buildAssignments(siblingInContent, ownOnly(siblingInContent)).map((item) => item.merchantId), ['1234567']);
 
   // 渠道范围：所选模板自身的大账号，加上渠道其他子模板的；独立模板只有自身的
   const merge = loadFunction('mergeBigAccountConfigurationsInto', ['normalizeCell'], [normalize]);
