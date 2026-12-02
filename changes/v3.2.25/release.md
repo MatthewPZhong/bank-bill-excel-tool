@@ -62,3 +62,26 @@
 
 - B202：按名称识别的资金口径（投递方确认 `files[].name` 保留银行导出的原文件名；真实渠道命名规则核对）。上线初期对着 `info.log` 抽查在发布后进行，B202 保持未关闭。
 - B205：用同事的原 WPS 余额文件导入，逐行核对预览的账期、账户号、币种、期末余额，B205 关闭。
+
+## 合并、标签与发布（清单 E–F）
+
+时间均为 PST。
+
+| 项目 | 结果 |
+| --- | --- |
+| PR CI | `e379079f`（run 46788278313，2026-12-01 17:34–17:51）通过，11 项（静态、单测 6 片、集成 2 片、`smoke-test`、`build`） |
+| 评审对话 | 转为可合并后 PR 仍为 `BLOCKED`：`main` 要求评审对话全部解决，Codex 自动审查在 `e379079f` 上留有 1 条 P2（[讨论](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/265#discussion_r4763557353)：按名称识别的识别记录写不进日志时，界面清掉上一批的导出与补录入口）。对照代码核实机制成立；只在日志目录不可写时触发，不生成账单、不写余额。用户 2026-12-01 决定登记 backlog 后发版：登记为 B206，不改已通过 CI 的合并候选；回复说明后对话标为已解决，PR 变为 `CLEAN` |
+| 合并 | PR #265 以 merge commit 合并（2026-12-01 18:14），`M` = `35cba8c679ef675fa99889dd0db982e91e018cc6`，父提交 `772a2644`、`e379079f`；合并时指定 PR 头为 `e379079f`，合并前核对远端 main 仍为 `772a2644`、已在 release 历史中；合并后 `origin/main` = `M`，`M` 中版本号为 3.2.25，代码树与 `e379079f` 相同 |
+| main CI | `M`（main push，run 46793518788）第 1 次（18:14–18:24）失败：`release-check-unit (1/6)` 中 `vcc-review-performance-disk-baseline.test.js`「Windows PowerShell 采集器使用原始 CIM 枚举并完整遍历真实文件祖先」报 `spawnSync powershell.exe ETIMEDOUT`（25 秒），`smoke-test` 汇总随之失败、`build` 跳过。该用例在 PR 的 3 次 CI 中各用 4.8–6.1 秒通过，与本轮改动无关，判为 runner 偶发（B207）；不改源码，只重跑失败 job，第 2 次（18:28–18:42）11 项全部通过 |
+| 正式标签 | 附注标签 `v3.2.25`（对象 `0b18a13e466645911278d6a22202c0219f7b26d2`）→ `35cba8c6`，2026-12-01 18:43 推送；推送前核对远端 main 仍为 `M`、本地与远端均无该标签，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程 | run 46797222430，推送后触发；`production-release` 审批：第一次由 Claude Code 代为审批时被工具权限检查拦下，用户随后明确要求后经 `gh` 审批通过；21 个步骤全部成功（18:43–19:37，含审批等待）。Windows 上 `release-check`：架构检查 683/683；单测 10099 项（10089 通过、0 失败，其余跳过）；集成 97 个脚本全部通过 |
+| Release | [v3.2.25](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.25)，2026-12-01 19:37 发布，非 draft、非 prerelease，为 Latest |
+| 产物 | `bank-bill-excel-tool-setup-3.2.25.exe`（107033297 字节）、`bank-bill-excel-tool-setup-3.2.25.exe.blockmap`（111359）、`bank-bill-excel-tool-portable-3.2.25.exe`（106536432）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.25`，`path` 与 `files[0].url` 均为安装包，`size` 与安装包附件一致；本机下载安装包重算 SHA512（base64）与 `latest.yml` 一致，sha256 与 GitHub 附件摘要一致（`837eae65…e7d3ec`） |
+| 未做 | Windows 实机安装、升级与「优先识读文件名/sheet名」验收（B203）；B202 的上线初期 `info.log` 抽查；均在发布后进行 |
+
+## 结论
+
+v3.2.25 已发布并完成自动核验：网银账单按文件名 / Sheet 名识别大账号（「优先识读文件名/sheet名」，默认不勾选）、余额文件导入兼容 WPS 自动筛选随本版发出。发布后待补 B202（上线初期抽查）、B203；合并前新登记 B206（识别记录写入失败时的界面状态，目标 v3.2.26）；main CI 偶发超时登记为 B207。
+
+`release/v3.2.25`（本地与远端）、`feat/statement-filename-account-recognition`、`fix/balance-import-wps-autofilter`（后两个只有本地分支）均已被 `v3.2.25` 标签包含，按 `AGENTS.md`「约定与分支」可在授权后删除。`docs/v3.2.23-release-record`（PR #262）尚未合并，不受本版影响。
