@@ -1,5 +1,18 @@
 # 版本功能变更清单
 
+## v3.2.25（2026-12-01）
+
+本轮包含 2 个分支：`feat/statement-filename-account-recognition`（`731699f5`）、`fix/balance-import-wps-autofilter`（`dc3499ee`），均以 `v3.2.24` 标签（`b5684724`）为基线，`--no-ff` 合入（`9ad971e8`、`742498d6`）；之后合入 `origin/main`（`772a2644`，v3.2.24 发布记录与 B201）。
+
+- **按文件名 / Sheet 名识别大账号**（[spec](../changes/v3.2.25/feat/statement-filename-account-recognition/spec.md) D1–D6、§3）：映射行 `优先识读文件名/sheet名`（`ADVANCED_MAPPING_FIELDS` 末项，勾选存 `是`），只对 MerchantId 为「自己输入」的模板生效。纯函数 `src/main-process/big-account-name-recognition.js` 按文件名、再按单一 Sheet 名（读取结果的 `ooxmlWorkbook` 按文件内容确认是 OOXML 工作簿）识别：账号原文精确一致且为完整一段，候选限所属渠道，账户映射的「网银账单账户号」换成清结算账号后须在大账号库里；币种为三位代码，单币种账号可省略（D3）。`buildBigAccountOrderEvidence` 对带 `nameSources` 的单段文件优先采用名称结果，待选择上下文保存 `recognizedAssignments`（整批全有或全无），导入结果带 `autoAssign: true`，界面以 `useRecognizedAssignments: true` 走现有完成选择通道（余额方式冲突、重复账单、配置指纹与文件新鲜度检查照旧）。内容与名称冲突集中在 `findNameRecognitionContentConflict`（首个表头之前的全部内容、行里已映射的 MerchantId / Currency、无法核对的长数字、多表头），冲突时弹确认页（D5）。自动分配写一条 `info.log` 识别记录（完整账户号，D4 对日志脱敏约定的例外），写不进时按 `BIG_ACCOUNT_RECOGNITION_LOG_FAILED` 不生成。Billflow 自动制作经 `resolveAutomationRecognizedBigAccounts` 采用识别结果（D6）。有模板勾选时模板包写 v12，可读最高版本为 12。
+- **余额文件接受 WPS 自动筛选**（[spec](../changes/v3.2.25/fix/balance-import-wps-autofilter/spec.md) F1、F2）：`readers.js` `whitelistXmlPart` 对 `<ext>`、`mc:AlternateContent` 以外带命名空间声明的元素，经 `isRedundantNamespaceDeclaration` 只接受根元素直接子元素、非读取用到的元素上原样重复根元素绑定的带前缀声明；只放宽结构白名单这一层，其后的核对不变。影响「设置 → 余额管理」【导入余额】与补录 / 核对弹窗的【导入余额文件】。
+
+合入处理：两个分支都在 backlog 登记了 B202，`fix/balance-import-wps-autofilter` 的 B202 顺延为 B205，spec 同步改号；`readers.js` 两侧改动不相交，自动合并。合入 `origin/main` 时 backlog 仅新增条目位置冲突。`feat/statement-filename-account-recognition` 另带文档提交 `c8d668ec`（`AGENTS.md` 存储位置表的活动日志路径）。
+
+审查：`feat/statement-filename-account-recognition` 在其分支上做了 5 轮外部代码审查（P1 / P2 依次为 4/1、3/2、3/2、4/1、2/5），逐条修复并补回归测试；第 5 轮修复未再审，用户 2026-12-01 决定不收窄、不再复审，按现状收尾（B204 关闭）。本轮未对 release 另做审查。
+
+已知限制与顺延：B202（按名称识别不经确认直接生成，用户合并前确认资金口径复核通过，上线初期 `info.log` 抽查在发布后进行）、B203（Windows 实机验收，发布后进行）；B205（WPS 余额文件用原附件复核）合并前确认通过、已关闭；v3.2.24 顺延的 15 项（B47、B48、B52–B56、B70、B75、B77、B79、B86、B92、B105、B120）顺延至 v3.2.26。
+
 ## v3.2.24（2026-11-29）
 
 本轮包含 3 个模块分支：`feat/balance-check`（`f1b9d000`）、`fix/statement-xlsx-io-boundary`（`51169562`，第十九至二十一轮审查修复）、`feat/billflow-automation`（`c10ef836`）。`feat/billflow-automation` 包含 `feat/balance-check`，起初按「有包含关系的分支只纳入母分支」不纳入；第 7 轮审查期间用户决定一并纳入，分两次合入（`78b7775e` 取到 `ed136bc8`，`6389a190` 补合其第 3、4 轮审查修复）。该分支的提交、代码注释与 spec 目录仍标为 v3.2.25（开发时的暂定版本），功能随本版发布。

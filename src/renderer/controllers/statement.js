@@ -535,8 +535,12 @@ async function handleOpenAccountMappings() {
         } else if (previous && feedback && outcome.waitingFeedback && feedback.message === outcome.waitingFeedback.message) {
           setStatus(previous.message, previous.tone, previous.options);
         }
-        present(kind, outcome.result);
-        return outcome.result;
+        // v3.2.25：待继续的是已按文件名 / Sheet 名识别出大账号的导入（离页期间返回）：不弹确认页，按识别结果续跑
+        if (!isRecognizedBigAccountSelection(kind, outcome.result)) {
+          present(kind, outcome.result);
+          return outcome.result;
+        }
+        work = () => continueRecognizedImport(outcome.result);
       }
       const version=generation,sequence=++actionSequence;
       busy=true;
@@ -556,12 +560,60 @@ async function handleOpenAccountMappings() {
         if(live())applyStatementModeSideEffects();
       }
     }
+    // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——导入结果为待选择大账号且整批已由主进程按文件名 /
+    //   Sheet 名识别出大账号（autoAssign）时不弹确认页，直接请主进程按其保存的识别结果完成选择并生成（请求里不带账号）
+    function isRecognizedBigAccountSelection(kind, result) {
+      return kind==='import'&&Boolean(result)&&result.status==='select-big-account'&&result.autoAssign===true;
+    }
+    // 完成大账号选择的结果里没有开始生成的（任务未获准入、等待期间源文件或配置变化等），与确认页
+    //   （configuration.js isNotStartedImportResult / NOT_STARTED_ERROR_CODES）同口径
+    const NOT_STARTED_COMPLETION_ERROR_CODES=new Set(['DUPLICATE_REVIEW_MISSING','DUPLICATE_REVIEW_CONFIG_CHANGED','DUPLICATE_KEEPER_REPLACEMENT',
+      'BANK_STATEMENT_SOURCE_CHANGED_DURING_CONFIRMATION','BIG_ACCOUNT_SELECTION_MISSING','IMPORT_IN_PROGRESS']);
+    function isNotStartedCompletionResult(result) {
+      if(!result)return false;
+      if(result.status==='failed'||result.status==='busy')return true;
+      return result.status==='error'&&!result.manualBalancePromptReady
+        &&(Boolean(result.preservesSession)||NOT_STARTED_COMPLETION_ERROR_CODES.has(String(result.errorCode||result.code||'')));
+    }
+    // 返回按导入结果处理的结果（重复账单提醒、补录余额、报错等照常）；主进程未采用识别结果时返回去掉 autoAssign 的待选择结果，
+    //   照常弹确认页手动选择
+    async function continueRecognizedImport(selection) {
+      const contextId=selection.contextId;
+      const release=()=>Promise.resolve().then(()=>api.files.cancelBigAccountSelection(contextId)).catch(()=>null);
+      let result;
+      try {
+        result=await api.files.completeBigAccountSelection({contextId,useRecognizedAssignments:true});
+      } catch(error) {
+        // IPC 本身抛错：主进程只在开始执行时取走选择上下文，能释放即没有开始生成；释放不到时无法确认是否已生成（与确认页同口径）
+        const released=await release();
+        return released&&released.status==='success'
+          ?{status:'error',preservesSession:true,message:error?.message||'本次导入未开始，请重新导入文件'}
+          :{status:'error',message:(error?.message||'选择大账号失败')+'；无法确认本次是否已生成，请核对生成结果，必要时重新导入文件'};
+      }
+      if(result&&result.status==='duplicate-review')return result;
+      // 未开始生成：释放本次选择，只提示原因，保留上一批的导出与补录入口
+      if(isNotStartedCompletionResult(result)){
+        release();
+        return {...result,status:'error',preservesSession:true,message:result.message||'本次导入未开始，请重新导入文件'};
+      }
+      // 选择无效（主进程没有可用的识别结果，选择上下文仍在）：改由确认页手动选择
+      if(result&&result.status==='error'&&!result.manualBalancePromptReady&&result.errorCode==='BIG_ACCOUNT_SELECTION_INVALID'){
+        const {autoAssign:_autoAssign,...manualSelection}=selection;
+        return manualSelection;
+      }
+      return result;
+    }
     function importFile() {
       if(!state.hasEnum){setStatus(getEnumStatusMessage(),'error');return;}
       if(state.mode===STATEMENT_MODES.balanceCheck)return perform('check-import',()=>api.balanceCheck.importFile());
       if(!state.selectedTemplateId){setStatus('请先选择模板','error');return;}
       const id=isFilenameMappingMode(state.selectedTemplateId)?state.selectedTemplateId:Number(state.selectedTemplateId);
-      return perform('import',()=>api.files.importFile(id));
+      return perform('import',async()=>{
+        const version=generation;
+        const result=await api.files.importFile(id);
+        // 离页期间返回的结果先按原流程保存，回到本页点「导入文件」时再续跑（见 perform）
+        return live(version)&&isRecognizedBigAccountSelection('import',result)?continueRecognizedImport(result):result;
+      });
     }
     // v3.2.18：导出明细只导出当前批次，直接弹出另存为框，不再弹范围选择。
     // 余额校验模式下本按钮是【开始运行】

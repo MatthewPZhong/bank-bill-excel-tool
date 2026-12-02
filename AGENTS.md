@@ -63,7 +63,7 @@
 | 模板文件用户版本 | `{userData}/template-resources/<模板>/<版本>.xlsx`；元数据与变更记录在主 SQLite |
 | 账户管理原表 | `{userData}/bank-accounts/<sha256>.<扩展名>`；元数据与账户行在主 SQLite |
 | 导出 / 错误报告 | `exports/{date}/` / `error-reports/{date}/` |
-| 活动日志 | `app_activity_log.txt` |
+| 活动日志 | `logs/{YYYY-MM}/{MM-DD}/{error,warning,info}.log`（JSON Lines；`app_activity_log.txt` 自 v2.1.12 起不再写入） |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
 | Billflow 自动化日志 / 任务账本 / 被任务覆盖的原余额记录 | `automation/automation_activity_log.txt` / `automation/ledger.json` / `automation/restore/` |
 
