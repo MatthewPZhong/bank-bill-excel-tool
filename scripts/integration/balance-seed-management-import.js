@@ -6,6 +6,7 @@
 //   ③ 再次导入同一文件：已导入的行全部为「相同」；预检之后余额被改动时确认返回 conflict，文件不变；用过的 token 作废
 //   ④ 活动日志：记新增 / 替换条数与账期，不写完整账号与余额
 //   文件表头取随包模板 assets/银行原始日终余额信息.xlsx 第一行，模板与识别列名漂移时本脚本即失败。
+//   余额文件按 WPS 开着自动筛选保存的写法落盘（<autoFilter> 上重复声明 xmlns:etc），确认这类文件能走完预览与导入。
 //
 // 用法：node scripts/integration/balance-seed-management-import.js
 
@@ -112,7 +113,24 @@ function parent() {
     ]);
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, 'Sheet1');
-    XLSX.writeFile(book, importFile);
+    // 按 WPS 开着自动筛选保存的写法落盘（v3.2.25）：根元素声明 xmlns:etc，<autoFilter> 上原样再声明一次，另带筛选区域的定义名称
+    const ETC_NAMESPACE = 'http://www.wps.cn/officeDocument/2017/etCustomData';
+    const filterRef = `A2:${sheet['!ref'].split(':')[1]}`;
+    const patchEntry = (cfb, entryPath, patch) => {
+      const entry = cfb.FileIndex[cfb.FullPaths.findIndex((fullPath) => fullPath.endsWith(entryPath))];
+      const text = Buffer.from(entry.content).toString('utf8');
+      const patched = patch(text);
+      check(patched !== text, `余额文件按 WPS 筛选写法改写 ${entryPath}`);
+      entry.content = Buffer.from(patched, 'utf8');
+      entry.size = entry.content.length;
+    };
+    const cfb = XLSX.CFB.read(XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }), { type: 'buffer' });
+    patchEntry(cfb, 'xl/worksheets/sheet1.xml', (text) => text
+      .replace(/<worksheet /, `<worksheet xmlns:etc="${ETC_NAMESPACE}" `)
+      .replace('</sheetData>', `</sheetData><autoFilter ref="${filterRef}" xmlns:etc="${ETC_NAMESPACE}" etc:filterBottomFollowUsedRange="0"><extLst/></autoFilter>`));
+    patchEntry(cfb, 'xl/workbook.xml', (text) => text.replace('</sheets>',
+      `</sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Sheet1!${filterRef.replace(/([A-Z]+)(\d+)/g, '$$$1$$$2')}</definedName></definedNames>`));
+    fs.writeFileSync(importFile, XLSX.CFB.write(cfb, { type: 'buffer', fileType: 'zip' }));
 
     // ===== 真实应用 =====
     const child = spawnSync(require('electron'), [__filename], {

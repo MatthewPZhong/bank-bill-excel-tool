@@ -1834,6 +1834,58 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     });
   });
 
+  test('结构白名单（W2）：WPS 保存的自动筛选在 <autoFilter> 上原样重复根元素的 xmlns:etc 时照常导入；新前缀、改绑、默认命名空间、读取用到的元素或更深层元素上的声明仍不导入（v3.2.25）', (t) => {
+    const REJECTED_SHEET = (error) => error.code === 'FILE_READ' && error.message === '无法核对余额文件的工作表内容，请在 Excel 中打开并另存为 xlsx 后重新导入';
+    const rows = [
+      header,
+      ['2026-11-28', 'AFFIN', 'MY', 'MYR', 'A1', 100.5, '网银', '接口'],
+      ['2026-11-28', 'BNI', 'ID', 'IDR', 'B2', 2000, '网银', '接口'],
+      ['2026-11-28', 'BNI', 'ID', 'IDR', 'B3', 3000, '网银', '接口'],
+      ['2026-11-28', 'AFFIN', 'MY', 'MYR', 'A4', 400, '网银', '接口']
+    ];
+    // WPS 的写法（与 assets/单据对账导出不平-对平例子.xlsx 第 2 张表相同）：根元素声明 xmlns:etc，<autoFilter> 上再声明一次
+    const ETC = 'http://www.wps.cn/officeDocument/2017/etCustomData';
+    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const wpsRoot = (text) => text.replace(/<worksheet /, `<worksheet xmlns:etc="${ETC}" `);
+    const filterAttributes = 'etc:filterBottomFollowUsedRange="0"';
+    const sheet = (patch) => ({ 'xl/worksheets/sheet1.xml': (text) => {
+      const patched = patch(text);
+      assert.notEqual(patched, text);
+      return patched;
+    } });
+    const afterData = (xml, root = wpsRoot) => sheet((text) => root(text).replace('</sheetData>', `</sheetData>${xml}`));
+    const wpsFilter = {
+      ...afterData(`<autoFilter ref="A1:H5" xmlns:etc="${ETC}" ${filterAttributes}><extLst/></autoFilter>`),
+      'xl/workbook.xml': (text) => text.replace('</sheets>',
+        '</sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Balance!$A$1:$H$5</definedName></definedNames>')
+    };
+    const accepted = writePatchedWorkbook(t, [['Balance', rows]], wpsFilter);
+    assert.equal(passesWhitelist(accepted), true);
+    const { parsed } = parseFile(accepted);
+    assert.equal(parsed.skippedRowCount, 0);
+    assert.deepEqual(parsed.records.map((record) => [record.rowNumber, record.merchantId, record.currency, record.endBalance]),
+      [[2, 'A1', 'MYR', 100.5], [3, 'B2', 'IDR', 2000], [4, 'B3', 'IDR', 3000], [5, 'A4', 'MYR', 400]]);
+
+    const cases = {
+      // 根元素没有声明 xmlns:etc：<autoFilter> 上是新前缀
+      新前缀: afterData(`<autoFilter ref="A1:H5" xmlns:etc="${ETC}" ${filterAttributes}/>`, (text) => text),
+      改绑到别的命名空间: afterData(`<autoFilter ref="A1:H5" xmlns:etc="urn:other" ${filterAttributes}/>`),
+      改绑到主命名空间: afterData(`<autoFilter ref="A1:H5" xmlns:etc="${MAIN}" ${filterAttributes}/>`),
+      重复声明默认命名空间: afterData(`<autoFilter ref="A1:H5" xmlns="${MAIN}"/>`),
+      重复声明之外另带新前缀: afterData(`<autoFilter ref="A1:H5" xmlns:etc="${ETC}" xmlns:z="urn:z" ${filterAttributes}/>`),
+      '读取用到的元素上的重复声明（sheetData）': sheet((text) => wpsRoot(text).replace('<sheetData>', `<sheetData xmlns:etc="${ETC}">`)),
+      '读取用到的元素上的重复声明（mergeCells）': afterData(`<mergeCells count="1" xmlns:etc="${ETC}"><mergeCell ref="G2:H2"/></mergeCells>`),
+      '更深层元素上的重复声明（filterColumn）': afterData(
+        `<autoFilter ref="A1:H5"><filterColumn colId="1" xmlns:etc="${ETC}"><filters><filter val="AFFIN"/></filters></filterColumn></autoFilter>`),
+      '行上的重复声明': sheet((text) => wpsRoot(text).replace('<row r="2"', `<row xmlns:etc="${ETC}" r="2"`))
+    };
+    for (const [name, patches] of Object.entries(cases)) {
+      const filePath = writePatchedWorkbook(t, [['Balance', rows]], patches);
+      assert.equal(passesWhitelist(filePath), false, name);
+      assert.throws(() => parseFile(filePath), REJECTED_SHEET, name);
+    }
+  });
+
   test('表头在前 10 个非空行内查找：前面的空行不占名额', () => {
     const rows = [...Array.from({ length: 12 }, () => []), ...Array.from({ length: 9 }, (_, index) => [`标题 ${index}`]), header,
       ['2026-09-30', 'DBS', 'SG', 'USD', 'A1', 10, '', '']];

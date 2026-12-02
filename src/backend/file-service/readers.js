@@ -3648,6 +3648,7 @@ function xlsxSheetMergeRanges(text, rangePattern) {
 //   只接受两边读法一定相同的规范结构，其余一律不导入（提示在 Excel 中另存为 xlsx）。核对项：
 //   - UTF-8 编码、XML 1.0 字符；除开头的 XML 声明外没有 <? 与 <!（处理指令、注释、CDATA、DTD）；标签内只用空格与换行分隔；
 //   - 命名空间只在根元素、主命名空间 <extLst> 下的 <ext> 子树与 mc:AlternateContent 子树中声明，用到的前缀都已声明；
+//     例外（v3.2.25）：根元素的直接子元素原样重复根元素已有的前缀绑定（见 isRedundantNamespaceDeclaration）；
 //   - 实体只用五个预定义实体；字符引用（&#…;）只出现在 <t>、<v>、<f> 的文本中，属性里一律不允许；
 //   - 读取用到的元素（WHITELIST_PART_RULES 的 parents，按局部名称认，不论前缀）：在 <ext> 外须在主命名空间、父元素为规定的
 //     主命名空间元素，不在 mc:AlternateContent 内，个数符合 counts；在 <ext> 内只允许条件格式、差异格式等扩展会用到的几种
@@ -3737,6 +3738,20 @@ function whitelistSensitiveAttributes(local, attributes) {
   return true;
 }
 
+// v3.2.25：<ext>、mc:AlternateContent 以外的元素带命名空间声明时，只接受原样重复根元素已有绑定的写法（WPS 保存自动筛选时写成
+//   <autoFilter xmlns:etc="…" etc:filterBottomFollowUsedRange="0">，根元素已声明同一个 xmlns:etc）：元素是根元素的直接子元素、
+//   不是读取用到的元素，每个声明都带前缀且与根元素的绑定完全相同。这样的声明不改变任何前缀的绑定，其后的核对与不带这段声明时
+//   逐项相同；新前缀、改绑、默认命名空间（xmlns=）、读取用到的元素或更深层元素上的声明仍不接受
+function isRedundantNamespaceDeclaration(rule, stack, local, attributes) {
+  if (stack.length !== 1 || Object.hasOwn(rule.parents, local) || WHITELIST_EXT_NAMES.has(local)) return false;
+  const rootBindings = stack[0].bindings;
+  for (const [name, value] of attributes) {
+    const declared = /^xmlns(?::(.+))?$/.exec(name);
+    if (declared && (!declared[1] || rootBindings.get(declared[1]) !== value)) return false;
+  }
+  return true;
+}
+
 // 按白名单核对一个部件（Buffer）。onElement(局部名称, 属性 Map) 收到 <ext> 外按规定位置出现的读取用到的元素（按出现顺序）。
 //   不符合时返回 false
 function whitelistXmlPart(buffer, rule, onElement = null) {
@@ -3812,7 +3827,7 @@ function whitelistXmlPart(buffer, rule, onElement = null) {
       if (!isMain || local !== rule.root) return false;
       rootSeen = true;
     } else {
-      if (declares && !inExt && !inAlternate) return false;
+      if (declares && !inExt && !inAlternate && !isRedundantNamespaceDeclaration(rule, stack, local, attributes)) return false;
       if (local === rule.root) return false;
       const parents = Object.hasOwn(rule.parents, local) ? rule.parents[local] : null;
       if (parents || WHITELIST_EXT_NAMES.has(local)) {

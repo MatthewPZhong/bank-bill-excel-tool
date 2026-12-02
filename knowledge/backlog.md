@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B205（P3 · 待核验）导入余额文件接受 WPS 自动筛选的重复命名空间声明：待用同事的原附件复核；只在 `<autoFilter>` 上声明的新前缀仍不接受
+
+- **来源**：2026-12-01 `fix/balance-import-wps-autofilter`（v3.2.25 暂定），spec `changes/v3.2.25/fix/balance-import-wps-autofilter/spec.md`。同事用 WPS 开着自动筛选保存的余额文件被结构白名单拒绝，本分支放行「根元素的直接子元素原样重复根元素已有的前缀绑定」。本分支原登记为 B202，合入 `release/v3.2.25` 时与 `feat/statement-filename-account-recognition` 的 B202 撞号，顺延为 B205（分支提交说明里的「B202」即本条）
+- **影响**：修复按仓库内真实 WPS 文件的写法构造样本验证，没有拿到同事报错的原附件。另外，根元素没有声明、只在 `<autoFilter>` 上声明 `xmlns:etc` 的写法仍会被拒（提示「无法核对余额文件的工作表内容」，关掉筛选或用 Excel 另存可绕过）；目前没有真实样本表明 WPS 会这样写
+- **关闭条件**：用同事的原附件在「设置 → 余额管理」导入，预览读出全部 4 行、跳过 0 行，并逐行核对预览里的账期、账户号、币种、期末余额与原表一致（⚠️ 资金口径，须人工复核；记录核对结论，不抄录账号与余额原值）；出现只在 `<autoFilter>` 上声明新前缀的真实文件时另行评估是否放行
+- **目标版本**：v3.2.25（暂定）
+
 ### B203（P3 · 未做）v3.2.25「优先识读文件名/sheet名」的 Windows 实机验收
 
 - **来源**：2026-12-01 `feat/statement-filename-account-recognition`（v3.2.25 暂定），spec `changes/v3.2.25/feat/statement-filename-account-recognition/spec.md` §7。本机（macOS 开发版，临时数据目录）走通了映射弹窗勾选行（浅色 / 深色）、按文件名与 Sheet 名识别后不弹确认页直接生成、识别不出时弹确认页、重新导入覆盖、`info.log` 识别记录。
