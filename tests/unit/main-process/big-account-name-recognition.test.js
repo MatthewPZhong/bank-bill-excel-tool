@@ -1,0 +1,326 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const {
+  findAccountIdHits,
+  buildBigAccountNameSources: buildNameSources,
+  recognizeBigAccountFromText,
+  findNameRecognitionContentConflict,
+  recognizeBigAccountFromNameSources
+} = require('../../../src/main-process/big-account-name-recognition');
+
+// 本文件的名称来源默认按读取层已确认是 OOXML 工作簿（.xlsx 的真实格式）构建；个别用例另行指定
+const buildBigAccountNameSources = (options) => buildNameSources({ ooxmlWorkbook: true, ...options });
+
+const SINGLE = { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false };
+const MULTI = { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true };
+const CODES = ['USD', 'EUR', 'JPY', 'HKD'];
+
+function recognize(text, maintainedBigAccounts, extra = {}) {
+  return recognizeBigAccountFromText({ text, maintainedBigAccounts, currencyCodes: CODES, ...extra });
+}
+
+test('v3.2.25 名称识别：账号须是完整的一段，数字两侧不能再是数字', () => {
+  assert.deepEqual(findAccountIdHits('1234567_USD', ['1234567']).map((hit) => [hit.start, hit.end]), [[0, 7]]);
+  assert.deepEqual(findAccountIdHits('91234567_USD', ['1234567']), []);
+  assert.deepEqual(findAccountIdHits('12345678_USD', ['1234567']), []);
+  // 紧挨英文字母或中文不影响数字账号
+  assert.equal(findAccountIdHits('招行1234567美元', ['1234567']).length, 1);
+  assert.equal(findAccountIdHits('ACC1234567USD', ['1234567']).length, 1);
+  // 以字母开头的账号，前面不能再是字母
+  assert.deepEqual(findAccountIdHits('XNET001_USD', ['NET001']), []);
+  assert.equal(findAccountIdHits('2026_NET001_USD', ['NET001']).length, 1);
+  // 原文精确一致：区分大小写，不去分隔符
+  assert.deepEqual(findAccountIdHits('net001_USD', ['NET001']), []);
+  assert.deepEqual(findAccountIdHits('1234-567_USD', ['1234567']), []);
+});
+
+test('v3.2.25 名称识别：账号与币种都在名称里时唯一确定', () => {
+  assert.deepEqual(recognize('1234567_USD', [SINGLE, MULTI]), { status: 'ok', merchantId: '1234567', currency: 'USD' });
+  assert.deepEqual(recognize('7654321-eur-202611', [SINGLE, MULTI]), { status: 'ok', merchantId: '7654321', currency: 'EUR' });
+  assert.deepEqual(recognize('7654321EUR', [SINGLE, MULTI]), { status: 'ok', merchantId: '7654321', currency: 'EUR' });
+});
+
+test('v3.2.25 名称识别：只带账号时单币种账号直接用，多币种账号识别不出（D3）', () => {
+  assert.deepEqual(recognize('statement 1234567', [SINGLE, MULTI]), { status: 'ok', merchantId: '1234567', currency: 'USD' });
+  assert.deepEqual(recognize('statement 7654321', [SINGLE, MULTI]), { status: 'ambiguous', reason: 'currency-missing' });
+});
+
+test('v3.2.25 名称识别：名称里的币种不在该账号维护的币种里、或带了多个币种时识别不出', () => {
+  assert.deepEqual(recognize('1234567_JPY', [SINGLE]), { status: 'ambiguous', reason: 'currency-mismatch' });
+  assert.deepEqual(recognize('7654321_HKD', [MULTI]), { status: 'ambiguous', reason: 'currency-mismatch' });
+  assert.deepEqual(recognize('7654321_USD_EUR', [MULTI]), { status: 'ambiguous', reason: 'multiple-currencies' });
+  // 不是已知币种代码的英文词不算币种
+  assert.deepEqual(recognize('Statement_1234567_Nov', [SINGLE]), { status: 'ok', merchantId: '1234567', currency: 'USD' });
+  // 维护的币种本身也算已知代码（币种表里没有时）
+  assert.deepEqual(recognizeBigAccountFromText({
+    text: '555000_CNH',
+    maintainedBigAccounts: [{ merchantId: '555000', currencies: ['CNH', 'USD'], isMultiCurrency: true }],
+    currencyCodes: []
+  }), { status: 'ok', merchantId: '555000', currency: 'CNH' });
+});
+
+test('v3.2.25 名称识别：命中多个不同账号时识别不出，被更长账号覆盖的较短命中不算', () => {
+  assert.deepEqual(recognize('1234567_7654321_USD', [SINGLE, MULTI]), { status: 'ambiguous', reason: 'multiple-accounts' });
+  const sub = { merchantId: '1234567-01', currencies: ['EUR'], isMultiCurrency: false };
+  assert.deepEqual(recognize('1234567-01_EUR', [SINGLE, sub]), { status: 'ok', merchantId: '1234567-01', currency: 'EUR' });
+  assert.deepEqual(recognize('nothing here', [SINGLE, MULTI]), { status: 'none' });
+});
+
+test('v3.2.25 名称识别：账号里的字母不当成币种', () => {
+  const lettered = { merchantId: 'USD001', currencies: ['EUR'], isMultiCurrency: false };
+  assert.deepEqual(recognize('2026_USD001', [lettered]), { status: 'ok', merchantId: 'USD001', currency: 'EUR' });
+  assert.deepEqual(recognize('2026_USD001_EUR', [lettered]), { status: 'ok', merchantId: 'USD001', currency: 'EUR' });
+});
+
+test('v3.2.25 名称识别：经账户映射的网银账单账户号换成清结算账号，换出的账号没有维护时识别不出', () => {
+  const accountMappingByBankId = {
+    '6222000011112222': { clearingAccountId: '1234567' },
+    '6222000033334444': { clearingAccountId: 'NOT-MAINTAINED' }
+  };
+  const sources = buildBigAccountNameSources({
+    filePath: '/tmp/in/6222000011112222_USD.xlsx',
+    sheetNames: ['Sheet1'],
+    accountMappingByBankId
+  });
+  // 默认表名 Sheet1 不作为名称来源
+  assert.deepEqual(sources.sources.map((source) => [source.kind, source.text, source.bridgeHits.length]), [
+    ['file-name', '6222000011112222_USD', 1]
+  ]);
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: sources, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+
+  const unmaintained = buildBigAccountNameSources({
+    filePath: '/tmp/in/6222000033334444_USD.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId
+  });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: unmaintained, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ambiguous', reason: 'unmaintained-account', source: 'file-name' });
+
+  // 映射表说明 1234567-01 是另一个（未维护的）账户：不能退回到它里面较短的已维护账号 1234567
+  const longerMapped = buildBigAccountNameSources({
+    filePath: '/tmp/in/1234567-01_USD.xlsx', sheetNames: null,
+    accountMappingByBankId: { '1234567-01': { clearingAccountId: '9999999' } }
+  });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: longerMapped, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ambiguous', reason: 'unmaintained-account', source: 'file-name' });
+  // 没有这条映射时 1234567-01 里的 -01 只是分隔后的后缀，按 1234567 识别（原有口径）
+  assert.deepEqual(recognize('1234567-01_USD', [SINGLE, MULTI]), { status: 'ok', merchantId: '1234567', currency: 'USD' });
+
+  // 名称里直接写的账号与账户映射换出的账号不是同一个时识别不出
+  const conflict = buildBigAccountNameSources({
+    filePath: '/tmp/in/6222000011112222_7654321_USD.xlsx', sheetNames: null, accountMappingByBankId
+  });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: conflict, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' });
+});
+
+test('v3.2.25 名称识别：先文件名后 Sheet 名，只有一个 Sheet 时才用 Sheet 名，csv 没有 Sheet 名', () => {
+  const bySheet = buildBigAccountNameSources({ filePath: '/tmp/in/11月流水.xlsx', sheetNames: ['7654321 EUR'] });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: bySheet, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ok', merchantId: '7654321', currency: 'EUR', source: 'sheet-name' });
+
+  const multiSheet = buildBigAccountNameSources({ filePath: '/tmp/in/11月流水.xlsx', sheetNames: ['7654321 EUR', 'Sheet2'] });
+  assert.deepEqual(multiSheet.sources.map((source) => source.kind), ['file-name']);
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: multiSheet, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'none' });
+
+  const csv = buildBigAccountNameSources({ filePath: '/tmp/in/11月流水.csv', sheetNames: [null] });
+  assert.deepEqual(csv.sources.map((source) => source.kind), ['file-name']);
+
+  // Sheet 名只在能确定是用户看到的表名时使用：读取层确认是 OOXML 工作簿的 .xlsx、不是默认名、不含 &（其他容器的表名键
+  //   可能带 XML 转义，纯文本 / 网页表格被读成工作簿时表名是合成的 Sheet1）
+  const kindsOf = (filePath, sheetNames, ooxmlWorkbook = true) => buildNameSources({ filePath, sheetNames, ooxmlWorkbook })
+    .sources.map((source) => source.kind);
+  assert.deepEqual(kindsOf('/tmp/in/11月流水.XLSX', ['7654321 EUR']), ['file-name', 'sheet-name']);
+  // 扩展名是 .xlsx、内容不是 OOXML（ODS、二进制 xls 改了扩展名），或没有确认格式：不看 Sheet 名
+  assert.deepEqual(kindsOf('/tmp/in/11月流水.xlsx', ['7654321 EUR'], false), ['file-name']);
+  assert.deepEqual(buildNameSources({ filePath: '/tmp/in/11月流水.xlsx', sheetNames: ['7654321 EUR'] }).sources.map((source) => source.kind), ['file-name']);
+  for (const [filePath, sheetNames] of [
+    ['/tmp/in/11月流水.xls', ['7654321 EUR']],
+    ['/tmp/in/11月流水.xlsm', ['7654321 EUR']],
+    ['/tmp/in/11月流水.ods', ['7654321 EUR']],
+    ['/tmp/in/11月流水.xlsx', ['1234567&amp;01_USD']],
+    ['/tmp/in/11月流水.xlsx', ['1234567&01_USD']],
+    ['/tmp/in/11月流水.xlsx', ['Sheet1']],
+    ['/tmp/in/11月流水.xlsx', ['sheet 12']],
+    ['/tmp/in/11月流水.xlsx', ['工作表1']]
+  ]) {
+    assert.deepEqual(kindsOf(filePath, sheetNames), ['file-name'], `${filePath} ${sheetNames[0]}`);
+  }
+
+  // 文件名里有账号但不能唯一确定时不再看 Sheet 名
+  const fileAmbiguous = buildBigAccountNameSources({ filePath: '/tmp/in/7654321.xlsx', sheetNames: ['1234567_USD'] });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: fileAmbiguous, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ambiguous', reason: 'currency-missing', source: 'file-name' });
+
+  // 文件名优先于 Sheet 名
+  const both = buildBigAccountNameSources({ filePath: '/tmp/in/1234567_USD.xlsx', sheetNames: ['7654321 EUR'] });
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources: both, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
+  }), { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+});
+
+test('v3.2.25 名称识别：没有维护币种的账号不自动识别', () => {
+  assert.deepEqual(recognize('888000_USD', [{ merchantId: '888000', currencies: [], isMultiCurrency: false }]),
+    { status: 'ambiguous', reason: 'currency-missing' });
+});
+
+test('v3.2.25 名称识别：与账单内容不一致或无法核对时按冲突处理（spec D5）', () => {
+  const recognized = { merchantId: '1234567', currency: 'USD' };
+  const known = ['1234567', '7654321', '1234567-01'];
+  assert.equal(findNameRecognitionContentConflict(recognized, null), '');
+  assert.equal(findNameRecognitionContentConflict(recognized, {
+    merchantIds: ['1234567', ''], currencies: ['usd', ''], cells: ['账号：1234567', '2026-11-01', '1'], knownMerchantIds: known
+  }), '');
+  assert.equal(findNameRecognitionContentConflict(recognized, { unverifiable: true }), 'content-unverifiable');
+  // 内容经账户映射换出的账号不是同一个（含未维护的，按原文比较）
+  assert.equal(findNameRecognitionContentConflict(recognized, { merchantIds: ['1234567', '1234567-02'] }), 'content-account');
+  // 行里已经读出了账号：不论是否与名称相同都不按名称识别
+  for (const rowMerchantIds of [['7654321'], ['', '1234567']]) {
+    assert.equal(findNameRecognitionContentConflict(recognized, { rowMerchantIds }), 'content-row-account');
+  }
+  assert.equal(findNameRecognitionContentConflict(recognized, { rowMerchantIds: ['', ''] }), '');
+  // 行里已映射出的币种不是同一个
+  assert.equal(findNameRecognitionContentConflict(recognized, { currencies: ['USD', 'EUR'] }), 'content-currency');
+  // 表头上方出现了另一个已维护的账号：与它和名称里的账号谁先谁后无关，带分隔符的写法也算
+  for (const headerCells of [['1234567', '7654321'], ['7654321', '1234567'], ['户名 A', '账号 7654-321']]) {
+    assert.equal(findNameRecognitionContentConflict(recognized, { cells: headerCells, knownMerchantIds: known }), 'content-other-account');
+  }
+  // 更长的已维护账号出现在内容里：算另一个账号；反过来，名称识别出的是更长的账号时，它里面较短的账号不算
+  assert.equal(findNameRecognitionContentConflict(recognized, { cells: ['1234567-01'], knownMerchantIds: known }), 'content-other-account');
+  assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567-01', currency: 'EUR' },
+    { cells: ['账号 1234567-01'], knownMerchantIds: known }), '');
+});
+
+test('v3.2.25 名称识别：表头上方的其他账号按出现位置判断，不取决于维护顺序', () => {
+  // 去分隔符后同值的两个维护账号仍是两个账号：内容写的是带横线的那个
+  for (const knownMerchantIds of [['123-456', '123456'], ['123456', '123-456']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '123456', currency: 'USD' },
+      { cells: ['账号：123-456'], knownMerchantIds }), 'content-other-account');
+  }
+  // 名称里的账号去空格后横跨「分行代码」与真实账号：只部分重叠，不能把另一个账号当成被它包住
+  for (const knownMerchantIds of [['234567', '0123'], ['0123', '234567']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '0123', currency: 'USD' },
+      { cells: ['分行代码01 234567'], knownMerchantIds }), 'content-other-account');
+  }
+  // 内容与名称写的是同一个较长的账号：其中较短的维护账号不另算，按内容模糊识别出的较短账号也不单独作数
+  for (const knownMerchantIds of [['1234567-01', '1234567'], ['1234567', '1234567-01']]) {
+    assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567-01', currency: 'EUR' },
+      { cells: ['查询账号：1234567-01'], knownMerchantIds, extractedMerchantIds: ['1234567'] }), '');
+  }
+  // 内容里单独写着较短的账号、名称是较长的：是另一个账号
+  assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567-01', currency: 'EUR' },
+    { cells: ['查询账号：1234567'], knownMerchantIds: ['1234567', '1234567-01'], extractedMerchantIds: ['1234567'] }), 'content-other-account');
+  // 按内容直接识别出的是与名称无关的另一个账号（如只写了账号的一部分的模糊命中）：冲突
+  assert.equal(findNameRecognitionContentConflict({ merchantId: '1234567', currency: 'USD' },
+    { cells: ['尾号 4321'], knownMerchantIds: ['1234567', '7654321'], extractedMerchantIds: ['7654321'] }), 'content-account');
+});
+
+test('v3.2.25 名称识别：给了账单内容时，名称唯一确定的结果还须与内容一致', () => {
+  const args = { maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES };
+  const clean = buildBigAccountNameSources({ filePath: '/tmp/in/1234567_USD.xlsx', sheetNames: null });
+  // 不给内容：只按名称
+  assert.equal(recognizeBigAccountFromNameSources({ ...args, nameSources: clean }).status, 'ok');
+  assert.deepEqual(recognizeBigAccountFromNameSources({ ...args, nameSources: clean, content: { currencies: ['EUR'] } }),
+    { status: 'conflict', reason: 'content-currency', source: 'file-name' });
+  assert.deepEqual(recognizeBigAccountFromNameSources({ ...args, nameSources: clean, content: { currencies: ['USD'] } }),
+    { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+});
+
+test('v3.2.25 名称识别：首个表头之前的全部内容参与核对（不只是紧邻表头的几行），账户映射按出现位置归属', () => {
+  const args = { maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES };
+  const accountMappingByBankId = { RAW001: { clearingAccountId: '7654321' }, RAW002: { clearingAccountId: '1234567' } };
+  const header = ['交易日期', '收入'];
+  const sourcesOf = (preHeaderRows, { headerRowNumbers = [preHeaderRows.length + 1], sourceText = null, firstRowNumber } = {}) => {
+    const workbookRows = [...preHeaderRows, header, ['2026-11-01', '100']];
+    if (sourceText) workbookRows.sourceText = sourceText;
+    if (firstRowNumber) workbookRows.firstRowNumber = firstRowNumber;
+    return buildBigAccountNameSources({
+      filePath: '/tmp/in/1234567_USD.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId, workbookRows, headerRowNumbers
+    });
+  };
+  const statusOf = (nameSources) => {
+    const result = recognizeBigAccountFromNameSources({ ...args, nameSources, content: { knownMerchantIds: ['1234567', '7654321'] } });
+    return result.status === 'conflict' ? result.reason : result.status;
+  };
+  const filler = Array.from({ length: 11 }, (_unused, index) => [`说明 ${index}`]);
+  // 第 1 行写着另一个已维护账号，表头在第 13 行：不在紧邻表头的几行里，仍算冲突
+  const farAbove = sourcesOf([['账号', '7654321'], ...filler]);
+  assert.deepEqual([farAbove.content.cells.includes('7654321'), farAbove.content.unverifiable, statusOf(farAbove)], [true, false, 'content-other-account']);
+  // 内容里是名称里的账号、或映射到它的网银账单账户号：一致
+  assert.equal(statusOf(sourcesOf([['账号', '1234567'], ['账号', 'RAW002']])), 'ok');
+  assert.equal(statusOf(sourcesOf([])), 'ok');
+  // 内容里是映射到另一个账号的网银账单账户号：冲突
+  assert.equal(statusOf(sourcesOf([['账号', 'RAW002', '对方账号', 'RAW001']])), 'content-other-account');
+  // 表头之前有没有原文的 16 位及以上整数：无法核对；有原文、或 15 位以内的不算
+  assert.equal(statusOf(sourcesOf([['批次', 4888888888888880]])), 'content-unverifiable');
+  assert.equal(statusOf(sourcesOf([['批次', 488888888888888]])), 'ok');
+  assert.equal(statusOf(sourcesOf([['批次', 4888888888888880]], { sourceText: new Map([[0, new Map([[1, '4888888888888888']])]]) })), 'ok');
+  // 定位不到表头：按无法核对处理；有效范围不从第 1 行开始时按物理行号换算
+  assert.equal(statusOf(sourcesOf([['账号', '7654321']], { headerRowNumbers: [] })), 'content-unverifiable');
+  assert.equal(statusOf(sourcesOf([['账号', '7654321']], { headerRowNumbers: [4], firstRowNumber: 3 })), 'content-other-account');
+  // 表头之后的行（交易数据）不在检查范围内
+  assert.deepEqual(sourcesOf([['账号', '1234567']]).content.cells, ['账号', '1234567']);
+  // 上限按扫描过的非空单元格计数（重复的文本也算），超过即按无法核对处理
+  const repeated = (count) => sourcesOf(Array.from({ length: count }, () => ['说明']));
+  assert.deepEqual([repeated(5000).content.unverifiable, repeated(5001).content.unverifiable, repeated(5001).content.cells], [false, true, []]);
+  // 不给工作簿内容时不记录（只按调用方给的内容核对）
+  assert.equal(Object.hasOwn(buildBigAccountNameSources({ filePath: '/tmp/in/1234567_USD.xlsx' }), 'content'), false);
+});
+
+test('v3.2.25 名称识别：读成数字的单元格可能丢了前导零，同一写法指向两个账户时保留两种归属', () => {
+  const header = ['交易日期', '收入'];
+  const build = (preHeaderRows, accountMappingByBankId = {}) => buildBigAccountNameSources({
+    filePath: '/tmp/in/12345_USD.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId,
+    workbookRows: [...preHeaderRows, header], headerRowNumbers: [preHeaderRows.length + 1]
+  });
+  const statusOf = (nameSources, maintained, knownMerchantIds, extra = {}) => {
+    const result = recognizeBigAccountFromNameSources({
+      nameSources, maintainedBigAccounts: maintained, currencyCodes: CODES, content: { knownMerchantIds, ...extra }
+    });
+    return result.status === 'conflict' ? result.reason : result.status;
+  };
+  // 库里有 0012345 与 12345；内容里的 0012345 被读成数字 12345，文件名是 12345：不能当成一致
+  const zeroPadded = [
+    { merchantId: '0012345', currencies: ['USD'], isMultiCurrency: false },
+    { merchantId: '12345', currencies: ['USD'], isMultiCurrency: false }
+  ];
+  const known = ['0012345', '12345'];
+  assert.deepEqual(build([['账号', 12345]]).content.numericCells, ['12345']);
+  assert.equal(statusOf(build([['账号', 12345]]), zeroPadded, known), 'content-other-account');
+  // 文本单元格的 12345 是原样的写法：一致；没有带前导零的其他账号时数字单元格也一致
+  assert.equal(statusOf(build([['账号', '12345']]), zeroPadded, known), 'ok');
+  assert.equal(statusOf(build([['账号', 12345]]), [zeroPadded[1]], ['12345']), 'ok');
+
+  // 8888888 既是另一个已维护的大账号，又是映射到 7654321 的网银账单账户号：内容里出现它时两种归属都在
+  const dual = buildBigAccountNameSources({
+    filePath: '/tmp/in/7654321_EUR.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId: { 8888888: { clearingAccountId: '7654321' } },
+    workbookRows: [['账号', '8888888'], header], headerRowNumbers: [2]
+  });
+  const dualMaintained = [MULTI, { merchantId: '8888888', currencies: ['USD'], isMultiCurrency: false }];
+  assert.equal(statusOf(dual, dualMaintained, ['7654321', '8888888']), 'content-other-account');
+  // 它只是网银账单账户号（没有作为大账号维护）时指向名称里的账号：一致
+  assert.equal(statusOf(dual, [MULTI], ['7654321']), 'ok');
+
+  // 内容与名称写的都是同一个网银账单账户号（映射到 CLEAR001），库里另有较短的 765432 被它完整包住：
+  //   按内容模糊识别出的 765432 不单独算冲突；内容里单独写着 765432 时仍算
+  const alias = { 987654321: { clearingAccountId: 'CLEAR001' } };
+  const aliasMaintained = [
+    { merchantId: 'CLEAR001', currencies: ['USD'], isMultiCurrency: false },
+    { merchantId: '765432', currencies: ['USD'], isMultiCurrency: false }
+  ];
+  const aliasSources = (cell) => buildBigAccountNameSources({
+    filePath: '/tmp/in/987654321_USD.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId: alias,
+    workbookRows: [['账号', cell], header], headerRowNumbers: [2]
+  });
+  assert.equal(statusOf(aliasSources('987654321'), aliasMaintained, ['CLEAR001', '765432'], { extractedMerchantIds: ['765432'] }), 'ok');
+  assert.equal(statusOf(aliasSources('765432'), aliasMaintained, ['CLEAR001', '765432'], { extractedMerchantIds: ['765432'] }), 'content-other-account');
+});

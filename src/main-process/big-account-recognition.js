@@ -135,5 +135,6 @@ function resolveRecognizedBigAccount({
 module.exports = {
   normalizeMaintainedBigAccounts,
   matchMerchantIds,
+  stripSpecialCharsForMatch,
   resolveRecognizedBigAccount
 };
