@@ -42,6 +42,13 @@
 - **关闭条件**：上面两项完成，且业务用一家真实渠道的命名规则（脱敏）核对：识别结果与人工选择一致，命名里没有 R2、R4 的情形或可接受；必要时约定文件命名规范。
 - **目标版本**：v3.2.25 发布前
 
+### B201（P2 · 已知问题）Billflow 自动化：A 类任务交付核对按余额记录的币种原文比较，历史余额币种写成小写（如 `usd`）的账号会被误判为未交付
+
+- **来源**：v3.2.24 [PR #263](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/263#discussion_r4734789171) Codex 自动审查（审查提交 `e6bc9830`，P2），已对照代码核实机制成立。发布前未修：不改已通过 CI 的合并候选，按用户 2026-11-29 的口径（P2 登记 backlog；Billflow 的问题不阻塞本版）登记后解决该评审对话再合并
+- **影响**：`src/main-process/billflow-automation/statement-pipeline.js` 交付核对用 `账号 + 币种 + 日期` 原文比较：校验结果的币种取银行余额账单规整后的代码（`src/main-process/balance-check/index.js` `baseItem` 的 `row.currency`，如 `USD`），交付的余额行取余额记录的原文（`composeBalanceRows` 的 `record.currency`，如 `usd`）。A 类任务的银行余额账单里有一个当天无交易、余额管理里币种写成小写的账号时，即使余额一致、账号也在任务范围内，仍报 `AUTOMATION_BALANCE_CHECK_NOT_DELIVERED`，整个任务回滚。只会误拦、不会交付错误余额；Billflow 自动化默认不启用，尚未联调（B189、B190）
+- **关闭条件**：交付核对沿用余额校验的币种键口径（与余额记录比对时按大写归并），同时确认 `usd` 与 `USD` 两条记录并存时不会把确实未交付的一条放过；补小写历史币种账号当天无交易的回归用例
+- **目标版本**：Billflow 联调前
+
 ### B200（P2 · 已知问题）Billflow 自动化：Codex 审查第 4 轮未修的 6 个 Finding（多渠道零金额文件、逐文件提示与异常组合）
 
 - **来源**：2026-11-29 `feat/billflow-automation`（v3.2.25 暂定）Codex 审查第 4 轮，spec `changes/v3.2.25/feat/billflow-automation/spec.md` §14。用户决定修 11 个，这 6 个暂不修
