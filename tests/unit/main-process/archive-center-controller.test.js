@@ -3072,6 +3072,144 @@ test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时�
   assert.equal(discardLogs().length, 3, '重做时再记一次');
 });
 
+test('平盘遗留通知重放时抛出数据错误：逐条丢弃并继续下一条；存储故障与其他模块的抛错保持原有处理', async (t) => {
+  // file-batch owner、批次仍在：重放要读取 Task Run，仓储对通知里的字段做校验时会直接抛出（不是返回失败）。
+  const persistFileNotice = (harness, batchId, taskRunId, moduleId = POSITION_MODULE_ID) => {
+    harness.batches.push({ id: batchId, batchNumber: `2026-08-18-${batchId}`, moduleId });
+    harness.controller.persistTaskTerminalIntent({
+      owner: {
+        version: 1,
+        kind: 'file-batch',
+        batchContext: {
+          batchId,
+          batchNumber: `2026-08-18-${batchId}`,
+          taskRunId,
+          taskKey: moduleId === POSITION_MODULE_ID ? 'position-reconciliation:run:export' : 'pre-fund-reconciliation:export',
+          moduleId,
+          parentRunId: `${taskRunId}-parent`,
+          operationKey: `${moduleId}:${taskRunId}:export`
+        }
+      },
+      sourceOperation: moduleId === POSITION_MODULE_ID ? 'position-reconciliation:run:export' : 'pre-fund-reconciliation:export',
+      terminalOutcome: moduleId === POSITION_MODULE_ID
+        ? positionTerminalOutcome(taskRunId)
+        : { taskStatus: 'succeeded', metadata: {} }
+    });
+  };
+  const discardDetails = (warnings) => warnings
+    .filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
+
+  // ① 数据错误（字段非法、SQLite 约束）：每次重放都会同样抛出，丢弃后其余通知照常重放。
+  {
+    const thrown = {
+      'position-data-type': new TypeError('taskRunId 长度不能超过 256'),
+      'position-data-constraint': Object.assign(new Error('UNIQUE constraint failed'), { code: 'ERR_SQLITE_ERROR', errcode: 2067 })
+    };
+    const harness = positionOutboxHarness(t, {
+      getTaskRun: (taskRunId) => {
+        if (thrown[taskRunId]) throw thrown[taskRunId];
+        return null;
+      }
+    });
+    persistFileNotice(harness, 801, 'position-data-type');
+    persistFileNotice(harness, 802, 'position-data-constraint');
+    harness.controller.persistTaskTerminalIntent({
+      owner: positionOperationOwner('position-after-error'),
+      sourceOperation: 'position-reconciliation:mappings:save',
+      terminalOutcome: positionTerminalOutcome('position-after-error')
+    });
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 1, discarded: 2, remaining: 0 });
+    assert.deepEqual(harness.outboxStore.list(), []);
+    assert.deepEqual(harness.service.finishTaskRunCalls.map((call) => call.taskRunId), ['position-after-error'],
+      '抛错的通知之后，其余通知继续重放');
+    assert.equal(harness.service.finishFileTaskCalls.length, 0);
+    const details = discardDetails(harness.warnings);
+    assert.equal(details.length, 2);
+    assert.equal(details.every((detail) => /^outbox=[0-9a-f-]{36} .*reason=replay-error$/.test(detail)), true,
+      JSON.stringify(details));
+    // 第二次重放不再有可处理的记录。
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 0 });
+  }
+
+  // ② 存储故障（SQLite 忙、磁盘 IO、经 cause 包装）：暂时性问题，照旧抛出，通知留盘待下次启动。
+  for (const [label, fault] of [
+    ['SQLite 忙', Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })],
+    ['磁盘 IO', Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5, syscall: 'read' })],
+    ['包装后的存储故障', new Error('读取任务记录失败', {
+      cause: Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR', errcode: 10 })
+    })]
+  ]) {
+    const harness = positionOutboxHarness(t, { getTaskRun: () => { throw fault; } });
+    persistFileNotice(harness, 811, 'position-storage-fault');
+    await assert.rejects(harness.controller.flushOutbox(), (error) => error === fault, label);
+    assert.equal(harness.outboxStore.list().length, 1, label);
+    assert.deepEqual(discardDetails(harness.warnings), [], label);
+  }
+
+  // ③ 对照：其他模块的通知重放抛出数据错误时不丢弃，抛出行为不变。
+  {
+    const harness = positionOutboxHarness(t, {
+      getTaskRun: () => { throw new TypeError('taskRunId 长度不能超过 256'); }
+    });
+    persistFileNotice(harness, 821, 'pre-fund-data-error', 'pre-fund-reconciliation');
+    await assert.rejects(harness.controller.flushOutbox(), TypeError);
+    assert.equal(harness.outboxStore.list().length, 1);
+    assert.deepEqual(discardDetails(harness.warnings), []);
+  }
+});
+
+test('平盘遗留通知的处置日志未确认写入时不移除通知，也不阻断启动；日志恢复后再处置', async (t) => {
+  for (const [label, brokenLog] of [
+    ['日志入口返回写入失败', () => false],
+    ['日志入口抛错', () => { throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); }]
+  ]) {
+    let logAvailable = false;
+    const warnings = [];
+    const { controller, outboxStore } = positionOutboxHarness(t, {
+      finishTaskRun: (taskRunId) => ({
+        ok: false, code: 'ARCHIVE_TASK_STATUS_CONFLICT', message: '状态冲突', taskRun: { taskRunId, status: 'cancelled' }
+      }),
+      logWarning: (message, detail) => {
+        if (!logAvailable) return brokenLog();
+        warnings.push({ message, detail });
+        return true;
+      }
+    });
+    // 三条分别走到三种丢弃原因：owner 无效、终态意图无效、重放未完成。
+    outboxStore.enqueue({
+      version: 2, owner: 'corrupted', moduleId: POSITION_MODULE_ID,
+      sourceOperation: 'position-reconciliation:mappings:save', files: [],
+      terminalOutcome: positionTerminalOutcome('position-unlogged-owner')
+    });
+    outboxStore.enqueue({
+      version: 2, owner: positionOperationOwner('position-unlogged-intent'), moduleId: POSITION_MODULE_ID,
+      operationKey: 'position:position-unlogged-intent:mappings-save',
+      sourceOperation: 'position-reconciliation:mappings:save', files: [],
+      terminalOutcome: { taskStatus: 'succeeded', metadata: {}, afterTerminal: { route: 'position-anomaly-report', operationToken: 'x' } }
+    });
+    controller.persistTaskTerminalIntent({
+      owner: positionOperationOwner('position-unlogged-replay'),
+      sourceOperation: 'position-reconciliation:mappings:save',
+      terminalOutcome: positionTerminalOutcome('position-unlogged-replay')
+    });
+
+    assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 0 }, label);
+    assert.equal(outboxStore.list().length, 3, `${label}：没有审计记录就不移除`);
+    await controller.initialize(); // 留盘的通知不计入待重试数量，存档中心初始化不被阻断
+    assert.equal(outboxStore.list().length, 3, label);
+
+    logAvailable = true;
+    assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 3, remaining: 0 }, label);
+    assert.deepEqual(outboxStore.list(), [], label);
+    assert.deepEqual(
+      warnings.filter((item) => item.message.includes('平盘对账后端已清空'))
+        .map((item) => item.detail.replace(/^.* reason=/, '')).sort(),
+      ['owner-invalid', 'replay-incomplete', 'terminal-intent-invalid'],
+      label
+    );
+  }
+});
+
 test('平盘遗留通知的 owner 无法解析：归属可独立确认的丢弃，归属不明或冲突的仍交给通用路径', async (t) => {
   const record = (owner, moduleId) => ({
     version: 2,

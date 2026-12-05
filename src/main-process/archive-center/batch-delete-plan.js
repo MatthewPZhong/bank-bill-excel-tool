@@ -354,7 +354,8 @@ async function matchesRemovedHardlinks(service, plan, item, actual, jobId) {
 //   文件仍在则保持失败，不在没有归属核验的情况下删除任何文件。
 //   “不存在”必须是计划登记的那个位置不存在：只对完整路径 lstat 得到 ENOENT 不够——暂存根或其上级被换成
 //   指向别处的符号链接 / 联接点时，原文件可能还在原目录里。所以逐级核对：
-//   - 暂存根还在：须是真实目录，真实路径与 dev / ino 同计划登记一致；根以下各级须是真实目录，直到某一级不存在；
+//   - 暂存根还在：须是真实目录，真实路径与 dev / ino 同计划登记一致；根以下各级须是真实目录、
+//     且 dev / ino 与计划登记的上级目录身份（expectedIdentity.parents）一致，直到某一级不存在；
 //   - 暂存根不在：最近的现存上级须是目录，且沿原路径解析到的仍是计划登记的真实位置。
 //   任何一级是链接、非目录或身份不符都不算已缺失，删除项保持待处理。
 async function lstatIfPresent(fsImpl, target) {
@@ -396,13 +397,16 @@ async function ownedSourceConfirmedMissing(service, item) {
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
   if (await fsImpl.promises.realpath(root.rootDir) !== root.realPath) return false;
   if (!sameObject(root, await readIdentityStat(fsImpl, root.rootDir))) return false;
+  const plannedParents = Array.isArray(item.expectedIdentity && item.expectedIdentity.parents)
+    ? item.expectedIdentity.parents
+    : [];
   const parts = item.managedRelativePath.split('/');
   let current = root.rootDir;
   for (let index = 0; index < parts.length; index += 1) {
     current = path.join(current, parts[index]);
     let stat;
     try {
-      stat = await fsImpl.promises.lstat(current);
+      stat = await readIdentityStat(fsImpl, current);
     } catch (error) {
       if (error && error.code === 'ENOENT') return true;
       if (error && error.code === 'ENOTDIR') return false;
@@ -410,6 +414,12 @@ async function ownedSourceConfirmedMissing(service, item) {
     }
     // 走到最后一级仍存在：文件还在；中间某级是链接或非目录：无法确认原文件去向。
     if (index === parts.length - 1 || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    // 中间目录须是计划登记的那一个：原目录被移走、原位置另建同名目录时，原文件可能还在移走的目录里。
+    //   计划没有登记这一级身份（登记时该级尚不存在等）同样无法确认。
+    const relativePath = parts.slice(0, index + 1).join('/');
+    const planned = plannedParents.find((parent) => parent && parent.relativePath === relativePath);
+    if (!planned || typeof planned.dev !== 'string' || typeof planned.ino !== 'string'
+        || !sameObject(planned, stat)) return false;
   }
   return false;
 }

@@ -16,6 +16,11 @@ function identityOf(directory) {
   return { rootDir: directory, realPath: fs.realpathSync(directory), dev: String(stat.dev), ino: String(stat.ino) };
 }
 
+function directoryIdentity(directory) {
+  const stat = fs.statSync(directory, { bigint: true });
+  return { dev: String(stat.dev), ino: String(stat.ino) };
+}
+
 function createFixture(t, { resolveOwnedDeleteSources } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'archive-owned-source-missing-')));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -48,7 +53,11 @@ function createFixture(t, { resolveOwnedDeleteSources } = {}) {
     sourceArtifactId: 41,
     managedRootIdentity: identityOf(stagingRoot),
     managedRelativePath: 'job-1/平盘银行流水.xlsx',
-    expectedIdentity: { exists: true, dev: '1', ino: '1', sizeBytes: 4, mtimeMs: 1, parents: [] }
+    // 与真实删除计划一致：登记目标各级上级目录的身份。
+    expectedIdentity: {
+      exists: true, dev: '1', ino: '1', sizeBytes: 4, mtimeMs: 1,
+      parents: [{ relativePath: 'job-1', ...directoryIdentity(path.join(stagingRoot, 'job-1')) }]
+    }
   };
   const job = {
     id: 9,
@@ -149,6 +158,39 @@ test('暂存根、其上级或中间目录被换成指向别处的符号链接�
     assert.equal(fixture.item.state, 'failed', label);
     assert.equal(fixture.completedCount(), 0, label);
     assert.equal(fs.readFileSync(movedFile, 'utf8'), 'data', `${label}：原文件保留`);
+  }
+});
+
+test('暂存根以下的任务目录被移走、原位置另建同名空目录时不按已缺失处理，原文件保留', async (t) => {
+  const fixture = createFixture(t);
+  fs.writeFileSync(fixture.targetPath, 'data');
+  const jobDir = path.join(fixture.stagingRoot, 'job-1');
+  const moved = path.join(path.dirname(fixture.service.rootDir), 'job-1-moved');
+  fs.renameSync(jobDir, moved); // 原目录仍在别处，新目录不会复用它的 inode
+  fs.mkdirSync(jobDir);
+
+  const result = await executeDeletePlan(fixture.service, fixture.job);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.failures.map((failure) => failure.code), ['ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN']);
+  assert.equal(fixture.item.state, 'failed');
+  assert.equal(fixture.completedCount(), 0, '不得写出删除完成凭证');
+  assert.equal(fs.readFileSync(path.join(moved, '平盘银行流水.xlsx'), 'utf8'), 'data');
+
+  // 暂存根整体被启动清理删除后，同一任务可以收口。
+  fs.rmSync(fixture.stagingRoot, { recursive: true, force: true });
+  const retried = await executeDeletePlan(fixture.service, fixture.job);
+  assert.equal(retried.ok, true);
+  assert.equal(fixture.item.state, 'already-missing');
+});
+
+test('计划没有登记中间目录身份时，目录仍在就不按已缺失处理', async (t) => {
+  for (const parents of [[], undefined, [{ relativePath: 'job-1' }], [{ relativePath: 'other', dev: '1', ino: '1' }]]) {
+    const fixture = createFixture(t);
+    fixture.item.expectedIdentity = { ...fixture.item.expectedIdentity, parents };
+    const result = await executeDeletePlan(fixture.service, fixture.job);
+    assert.equal(result.ok, false, JSON.stringify(parents));
+    assert.equal(fixture.item.state, 'failed', JSON.stringify(parents));
+    assert.equal(fixture.completedCount(), 0, JSON.stringify(parents));
   }
 });
 

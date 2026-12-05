@@ -6451,15 +6451,14 @@ function initializeArchiveCenter() {
     },
     showOpenDialog: (options) => showImportOpenDialog('archive-center-retry-source', options),
     showSaveDialog: (options) => dialog.showSaveDialog(mainWindow, options),
-    logWarning: (message, detail) => {
-      appendActivityLogEntry({
-        level: 'warning',
-        source: 'main',
-        domain: 'archive-center',
-        message,
-        details: detail ? [String(detail)] : []
-      });
-    }
+    // 返回是否写入成功：存档中心在不可逆处置（丢弃遗留通知）前据此确认审计记录已落盘。
+    logWarning: (message, detail) => appendActivityLogEntry({
+      level: 'warning',
+      source: 'main',
+      domain: 'archive-center',
+      message,
+      details: detail ? [String(detail)] : []
+    })
   });
   archiveOperationTracker = createArchiveOperationTracker({ sink: archiveCenterService.sink });
   const flowResolver = createBusinessFlowResolver({ archiveService: runtimeService });
