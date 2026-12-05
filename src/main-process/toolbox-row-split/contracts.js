@@ -91,11 +91,12 @@ function assertDiskSpace(directory, reserve = 0) {
 }
 
 function assertSourceBudget(filePath) {
-  // 既有 CSV/BIFF reader 会物化原始表；XLSX 使用流式 reader。
+  // BIFF（XLS）reader 会把原始表整份读入；XLSX 与 CSV（v3.2.26 起分块读取，见 csv-pass.js）使用流式 reader。
   // 在 reader 分配前限制外部 Buffer，Worker 自身另有 V8 堆硬上限。
-  if (detectToolboxInputKind(filePath) !== 'xlsx') {
+  // CSV 不再受此上限约束；低内存档的 CSV 仍由 LOW_MEMORY_CSV_MAX_BYTES 在读取时拒绝。
+  if (detectToolboxInputKind(filePath) === 'xls') {
     assert(fs.statSync(filePath).size <= ROWS_BUDGETS.maxMaterializedSourceBytes,
-      'CSV/XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
+      'XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
       'TOOLBOX_ROWS_SOURCE_BUDGET');
   }
 }

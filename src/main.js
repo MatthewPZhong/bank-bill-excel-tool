@@ -33,8 +33,15 @@ const os = require('node:os'); // v2.1.12 β.1-T3：多 worker D33 OOM clamp（c
 const { AsyncLocalStorage } = require('node:async_hooks');
 const XLSX = require('xlsx');
 const { performance } = require('node:perf_hooks');
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, shell } = require('electron');
+const { app, BrowserWindow, crashReporter, dialog, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, shell } = require('electron');
 const { createDarkModeScheduler, resolveWindowBackgroundColor } = require('./main-process/dark-mode-scheduler');
+const {
+  beginSession: beginCrashSession,
+  installProcessGoneMonitors,
+  installProcessMonitors,
+  pruneCrashDumps,
+  startLocalCrashReporter
+} = require('./main-process/crash-observability');
 const {
   parsePackagedRuntimeRequest
 } = require('./main-process/background-execution/canary/packaged-runtime-request');
@@ -437,9 +444,7 @@ const {
   buildMergeFileName: toolboxBuildMergeFileName,
   buildSplitFileName: toolboxBuildSplitFileName
 } = require('./main-process/toolbox');
-const {
-  mergeToolboxFilesToXlsx: toolboxMergeFilesToXlsx
-} = require('./main-process/toolbox-merge-io');
+// 合并表格的生成不在主进程直接调用 mergeToolboxFilesToXlsx：经 dispatchLargeSplit 的 mergeFiles 作业交给隔离 worker。
 const {
   normalizeMultiSplitGroups: toolboxNormalizeMultiSplitGroups
 } = require('./main-process/toolbox-multi-split');
@@ -517,14 +522,14 @@ const {
   normalizeTargetAliasKey,
   pathsAlias
 } = require('./main-process/toolbox-target-identity');
+// 按字段值拆分 / 多文件拆分的导出不在主进程直接调用 exportToolboxFilter / exportToolboxMultiFilters：
+//   一律经 dispatchLargeSplit 交给隔离 worker（worker 内执行同一实现），主线程只做准入、核对与发布。
 const {
-  exportToolboxFilter,
-  exportToolboxMultiFilters,
   scanToolboxSplitFields
 } = require('./main-process/toolbox-format-operations');
 // v3.0.9 T6：工具箱「按字段值拆分」大文件隔离 worker 通道——路由判定 + 主侧 dispatch。
-//   两个 toolbox:split handler（read/export）在现有小文件分支「之前」加 if (await shouldUseLargeChannel(...)) {大通道}，
-//   现有小文件分支原样不动（🔴 小文件零回归）。回传契约逐字节一致（前端零改动）。
+//   两个 toolbox:split handler（read/export）在现有小文件分支「之前」加 if (await shouldUseLargeChannel(...)) {大通道}。
+//   路由只决定临时目录位置与发布 kind；普通文件分支的生成同样走 dispatchLargeSplit。回传契约逐字节一致（前端零改动）。
 const { shouldUseLargeChannel } = require('./main-process/toolbox-large-split-router');
 const { dispatchLargeSplit } = require('./main-process/toolbox-large-split-dispatch');
 const { createToolboxSplitReadOwner } = require('./main-process/toolbox-split-read-owner');
@@ -24459,6 +24464,98 @@ function toolboxFailureResult(error) {
     ...(error && typeof error.code === 'string' && error.code ? { code: error.code } : {}) };
 }
 
+// 工具箱操作留痕：开始时记一条，失败时记原因。程序闪退后，日志里「有开始、没有成功或失败」的那条就是出事的操作。
+//   开始记录只含规模与内存，不含路径、字段名与取值。本段被多份测试夹具按文本切片执行，
+//   只能依赖 process、path 与 appendActivityLogEntry。
+function toolboxMemoryFactLines() {
+  const lines = [];
+  try {
+    const toMb = (bytes) => Math.round(bytes / (1024 * 1024));
+    const memory = process.memoryUsage();
+    lines.push(`主进程内存：常驻 ${toMb(memory.rss)} MB，堆已用 ${toMb(memory.heapUsed)} MB`);
+    // 以下两项只有 Electron 主进程提供（单位 KB）。
+    if (typeof process.getHeapStatistics === 'function') {
+      lines.push(`主进程堆上限：${Math.round(process.getHeapStatistics().heapSizeLimit / 1024)} MB`);
+    }
+    if (typeof process.getSystemMemoryInfo === 'function') {
+      const system = process.getSystemMemoryInfo();
+      lines.push(`系统内存：共 ${Math.round(system.total / 1024)} MB，可用 ${Math.round(system.free / 1024)} MB`);
+    }
+  } catch (_error) { /* 取不到内存信息不影响操作 */ }
+  return lines;
+}
+
+function toolboxInputFactLines(inputFiles) {
+  const files = Array.isArray(inputFiles) ? inputFiles : [];
+  const kinds = new Map();
+  let totalBytes = 0;
+  for (const file of files) {
+    const kind = path.extname(String((file && file.filePath) || '')).toLowerCase().replace(/^\./, '') || '无扩展名';
+    kinds.set(kind, (kinds.get(kind) || 0) + 1);
+    const sizeBytes = Number(file && file.sourceSnapshot && file.sourceSnapshot.sizeBytes);
+    if (Number.isFinite(sizeBytes)) totalBytes += sizeBytes;
+  }
+  return [
+    `输入文件数：${files.length}`,
+    `输入类型：${[...kinds].map(([kind, count]) => `${kind}×${count}`).join('、') || '无'}`,
+    `输入总字节数：${totalBytes}`
+  ];
+}
+
+// 返回开始时间，交给 reportToolboxFailure 计算耗时。
+function logToolboxOperationStart(label, facts = []) {
+  try {
+    appendActivityLogEntry({
+      level: 'info',
+      source: 'main',
+      domain: 'toolbox',
+      message: `工具箱${label}开始`,
+      details: [...facts, ...toolboxMemoryFactLines()]
+    });
+  } catch (_error) { /* 日志失败不影响操作 */ }
+  return Date.now();
+}
+
+// 后台任务（worker）完成后记录其内存峰值与耗时，用于判断堆上限是否合适；只有数字，不含业务数据。
+function recordToolboxWorkerStats(label) {
+  return (stats) => {
+    try {
+      const toMb = (bytes) => (Number.isFinite(Number(bytes)) ? Math.round(Number(bytes) / (1024 * 1024)) : '未知');
+      appendActivityLogEntry({
+        level: 'info',
+        source: 'main',
+        domain: 'toolbox',
+        message: `工具箱${label}后台任务资源记录`,
+        details: [
+          `后台任务堆峰值：${toMb(stats.peakHeapUsedBytes)} MB（上限 ${toMb(stats.heapSizeLimitBytes)} MB）`,
+          `进程常驻内存峰值：${toMb(stats.peakRssBytes)} MB`,
+          `后台任务耗时：${Number.isFinite(Number(stats.elapsedMs)) ? Number(stats.elapsedMs) : '未知'} 毫秒`
+        ]
+      });
+    } catch (_error) { /* 日志失败不影响操作 */ }
+  };
+}
+
+// 记录失败并返回与 toolboxFailureResult 相同的失败结果。
+function reportToolboxFailure(label, error, startedAt, level = 'error') {
+  const result = toolboxFailureResult(error);
+  try {
+    appendActivityLogEntry({
+      level,
+      source: 'main',
+      domain: 'toolbox',
+      message: `工具箱${label}失败`,
+      details: [
+        `原因：${result.message}`,
+        ...(result.code ? [`错误代码：${result.code}`] : []),
+        ...(Number.isFinite(startedAt) ? [`耗时：${Date.now() - startedAt} 毫秒`] : []),
+        ...result.detailLines.slice(0, 10)
+      ]
+    });
+  } catch (_error) { /* 日志失败不覆盖原始失败结果 */ }
+  return result;
+}
+
 function shouldPreserveToolboxTemporaryFiles(error) {
   return Boolean(error && error.preserveTemporaryFiles === true);
 }
@@ -25010,11 +25107,13 @@ function registerToolboxHandlers() {
         };
         return prepared;
       } catch (error) {
-        return { proceed: false, result: toolboxFailureResult(error) };
+        return { proceed: false, result: reportToolboxFailure('合并表格', error, undefined, 'warning') };
       }
     },
     async execute(_event, prepared, taskContext) {
+      let startedAt;
       try {
+        startedAt = logToolboxOperationStart('合并表格', toolboxInputFactLines(taskContext.fileEvidence.inputFiles));
         const filePaths = taskContext.fileEvidence.inputFiles.map((file) => file.filePath);
         const outputPath = taskContext.fileEvidence.filePlan.outputs[0].filePath;
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-'));
@@ -25072,11 +25171,15 @@ function registerToolboxHandlers() {
             };
             publishResult = generated.publication;
           } else {
-            writeRes = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => toolboxMergeFilesToXlsx({
+            // 生成交给隔离 worker（worker 内执行同一个 mergeToolboxFilesToXlsx），主线程只做核对与发布。
+            writeRes = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+              op: 'mergeFiles',
               filePaths,
               savePath: tempPath,
-              sheetBaseName: 'COMMON'
-            }));
+              sheetBaseName: 'COMMON',
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('合并表格')
+            }).promise);
             publishResult = await publishMergeArtifacts([{
               sourcePath: tempPath,
               outputId: 'merge-1',
@@ -25125,7 +25228,7 @@ function registerToolboxHandlers() {
           }
         }
       } catch (error) {
-        return toolboxFailureResult(error);
+        return reportToolboxFailure('合并表格', error, startedAt);
       }
     }
   });
@@ -25348,10 +25451,11 @@ function registerToolboxHandlers() {
         };
         return prepared;
       } catch (error) {
-        return { proceed: false, result: toolboxFailureResult(error) };
+        return { proceed: false, result: reportToolboxFailure('拆分表格', error, undefined, 'warning') };
       }
     },
     async execute(_event, prepared, taskContext) {
+      let startedAt;
       try {
         const {
           payload,
@@ -25360,6 +25464,14 @@ function registerToolboxHandlers() {
           values,
           targetPlans
         } = prepared;
+        startedAt = logToolboxOperationStart('拆分表格', [
+          `拆分方式：${payload.mode === 'rows' ? '按行拆分' : payload.mode === 'multiple' ? '多文件拆分' : '按字段值拆分'}`,
+          ...toolboxInputFactLines(taskContext.fileEvidence.inputFiles),
+          `读取阶段数据行数：${Number(readContext && readContext.dataRowCount) || 0}`,
+          ...(payload.mode === 'rows' ? [`每份最多行数：${prepared.rows.counts.rowsPerFile}`, `预计文件数：${prepared.rows.counts.fileCount}`]
+            : payload.mode === 'multiple' ? [`分组数：${Array.isArray(targetPlans) ? targetPlans.length : 0}`]
+              : [`选中值数：${Array.isArray(values) ? values.length : 0}`])
+        ]);
         const sourceFilePath = taskContext.fileEvidence.inputFiles[0].filePath;
         const outputPaths = taskContext.fileEvidence.filePlan.outputs
           .map((item) => item.filePath);
@@ -25404,12 +25516,7 @@ function registerToolboxHandlers() {
               generated.warningSummary, publication.warnings || []);
           } catch (error) {
             preserveTempDir = shouldPreserveToolboxTemporaryFiles(error);
-            if (error && ['RESOURCE_BUDGET_UNAVAILABLE', 'ADMISSION_TIMEOUT'].includes(error.code)) {
-              try {
-                appendActivityLogEntry({ level: 'error', source: 'main', domain: 'toolbox',
-                  message: error.message, details: [`错误代码：${error.code}`, ...(error.detailLines || [])] });
-              } catch (_logError) { /* 日志失败不覆盖原始准入错误。 */ }
-            }
+            // 准入失败等所有失败统一由本 handler 末尾的 reportToolboxFailure 记录（含错误代码与明细）。
             throw error;
           } finally {
             if (!preserveTempDir) cleanupToolboxTemporaryDirectory(tempDir);
@@ -25440,7 +25547,8 @@ function registerToolboxHandlers() {
                 values: plan.values,
                 savePath: plan.temporaryPath
               })),
-              batchContext: taskContext.batchContext
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('拆分表格')
             }).promise);
           } else if (backgroundExecutionRuntimeManager.isProductionEnabled(
             TOOLBOX_GENERATION_ACTIONS.SPLIT_MULTI_OUTPUT
@@ -25489,7 +25597,10 @@ function registerToolboxHandlers() {
               inputDataRowCount: generated.summary.inputDataRowCount
             };
           } else {
-            generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => exportToolboxMultiFilters({
+            // 普通文件（csv / xls / 单 sheet xlsx）同样交给隔离 worker 生成，主线程不再执行读取与写出循环：
+            //   8 组全命中的 150MB csv 曾让主线程卡住数十秒。worker 内执行的是同一个 exportToolboxMultiFilters。
+            generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+              op: 'exportMultiFilters',
               filePath: sourceFilePath,
               groups: preparedPlans.map((plan) => ({
                 outputId: plan.outputId,
@@ -25497,8 +25608,10 @@ function registerToolboxHandlers() {
                 field: plan.field,
                 values: plan.values,
                 savePath: plan.temporaryPath
-              }))
-            }));
+              })),
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('拆分表格')
+            }).promise);
           }
 
           const generationFiles = generationResult && Array.isArray(generationResult.files)
@@ -25608,7 +25721,8 @@ function registerToolboxHandlers() {
             field,
             values,
             savePath: tempPath,
-            batchContext: taskContext.batchContext
+            batchContext: taskContext.batchContext,
+            onStats: recordToolboxWorkerStats('拆分表格')
           }).promise);
           const matchedCount = Number(generationResult && generationResult.matchedCount) || 0;
           const inputDataRowCount = Number(
@@ -25618,7 +25732,7 @@ function registerToolboxHandlers() {
             // 0 命中：不弹保存框、不产用户文件（保留现文案，与小文件分支逐字节一致）。临时目录由 finally 清理。
             //   先核对冻结的输入：生成期间源文件被替换时报源文件已变化，不把另一版本的结果当成本次筛选结果（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return { status: 'failed', message: '所选值在源文件中无匹配行，未生成文件', detailLines: [] };
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning');
           }
           const publishResult = await publishToolboxArtifacts(
             'split-single-large',
@@ -25738,23 +25852,23 @@ function registerToolboxHandlers() {
           inputDataRowCount = generated.summary.inputDataRowCount;
           publishResult = generated.publication;
         } else {
-          const generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => exportToolboxFilter({
+          // 普通文件同样交给隔离 worker 生成（worker 内执行同一个 exportToolboxFilter，outputId 默认即 split-1）；
+          //   临时目录位置、发布 kind（split-single）与下方 0 命中口径保持不变。
+          const generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+            op: 'exportFilter',
             filePath: sourceFilePath,
             field,
             values,
             savePath: tempPath,
-            outputId: 'split-1'
-          }));
+            batchContext: taskContext.batchContext,
+            onStats: recordToolboxWorkerStats('拆分表格')
+          }).promise);
           matchedCount = Number(generationResult.matchedCount) || 0;
           inputDataRowCount = Number(generationResult.inputDataRowCount) || 0;
           if (matchedCount === 0) {
             // 同大文件分支：先核对冻结的输入（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return {
-              status: 'failed',
-              message: '所选值在源文件中无匹配行，未生成文件',
-              detailLines: []
-            };
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning');
           }
           publishResult = await publishSplitArtifact([{
             sourcePath: tempPath,
@@ -25815,7 +25929,7 @@ function registerToolboxHandlers() {
       if (code === 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' || code === 'ARCHIVE_INPUT_CHANGED') {
         clearToolboxSplitReadContext(prepared && prepared.readContext);
       }
-      return toolboxFailureResult(error);
+      return reportToolboxFailure('拆分表格', error, startedAt);
     }
     }
   });
@@ -26525,6 +26639,25 @@ async function initializeApplication() {
     runStartupPostSetup();
 }
 
+// 崩溃留痕（main-process/crash-observability.js）：只追加旁听，不改变现有报错弹窗与退出行为。
+//   截图预览、启动耗时测量与打包 canary 是一次性运行，不安装，避免影响其输出与耗时。
+const crashObservabilityEnabled = hasSingleInstanceLock && !packagedRuntimeModeSelected
+  && !process.env.APP_CAPTURE_PATH && process.env.APP_STARTUP_MEASURE_AUTO_QUIT !== '1';
+let crashSession = null;
+// 不经 initializeActivityLog：启动早期出事时不能抢先写「应用启动」。
+function appendCrashRecord(payload) {
+  appendActivityRecord(activityLogFilePath || getActivityLogFallbackFilePath(), payload);
+}
+if (crashObservabilityEnabled) {
+  installProcessMonitors({ processRef: process, appendRecord: appendCrashRecord });
+  installProcessGoneMonitors({ app, appendRecord: appendCrashRecord, stderr: process.stderr });
+  startLocalCrashReporter({ crashReporter, appendRecord: appendCrashRecord, stderr: process.stderr });
+  // 正常退出（含 app.exit）清除会话标记；崩溃或被强制结束时标记留下，下次启动据此记录。
+  const clearCrashSession = () => { if (crashSession) crashSession.clear(); };
+  app.on('quit', clearCrashSession);
+  process.on('exit', clearCrashSession);
+}
+
 if (hasSingleInstanceLock) app.whenReady()
   .then(async () => {
     if (packagedRuntimeModeSelected) {
@@ -26557,6 +26690,24 @@ if (hasSingleInstanceLock) app.whenReady()
       finishStartupTotal = startStartupPhase('startup-total', recordStartupPhase);
       markStartupMetric(STARTUP_METRIC_MARKS.appReady);
       initializeActivityLog();
+      if (crashObservabilityEnabled) {
+        try {
+          const crashDumpsDirectory = app.getPath('crashDumps');
+          crashSession = beginCrashSession({
+            fsImpl: fs,
+            userDataDirectory: app.getPath('userData'),
+            crashDumpsDirectory,
+            pid: process.pid,
+            version: app.getVersion(),
+            appendRecord: appendCrashRecord,
+            stderr: process.stderr
+          });
+          // 转储含进程内存片段，只保留最近几个。
+          pruneCrashDumps(fs, crashDumpsDirectory);
+        } catch (error) {
+          try { process.stderr.write(`[crash-observability] ${error && error.stack ? error.stack : String(error)}\n`); } catch (_) {}
+        }
+      }
 
       // usage-stats 仍是非关键能力：统计初始化失败保留既有 default 降级，
       // 但整个尝试位于 startup-total 内，耗时和后续关键启动失败均不会漏记。

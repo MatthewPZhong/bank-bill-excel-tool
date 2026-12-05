@@ -200,16 +200,33 @@ test.describe('toolbox:split:export 多文件 IPC 接线', () => {
   });
 
   test('大文件、普通文件和production-false Route DB能力均保持格式保真与单次可恢复发布', () => {
+    // 大文件与普通文件两个分支都把生成交给隔离 worker，managed 分支夹在两者之间。
     const workerIndex = handlerSource.indexOf("op: 'exportMultiFilters'");
-    const ordinaryIndex = handlerSource.indexOf('exportToolboxMultiFilters({');
+    const ordinaryIndex = handlerSource.indexOf("op: 'exportMultiFilters'", workerIndex + 1);
     const managedIndex = handlerSource.indexOf('generateValidateAndPublishMultiOutput({');
     const legacyPublishGuardIndex = handlerSource.indexOf('if (!publishResult)', ordinaryIndex);
     const publishIndex = handlerSource.indexOf('publishToolboxArtifacts(', legacyPublishGuardIndex);
     assert.ok(workerIndex >= 0);
-    assert.ok(ordinaryIndex >= 0);
+    assert.ok(ordinaryIndex > workerIndex);
     assert.ok(managedIndex > workerIndex && managedIndex < ordinaryIndex);
     assert.ok(legacyPublishGuardIndex > ordinaryIndex);
     assert.ok(publishIndex > legacyPublishGuardIndex);
+  });
+
+  test('按字段值拆分与多文件拆分的生成不在 Electron 主线程执行：handler 只经 dispatchLargeSplit 派给 worker 并携带批次上下文', () => {
+    // 反向锁：主线程直接调用生成函数会让大 csv 的读取与写出循环占住主线程、内存不受 worker 堆上限约束。
+    assert.ok(!/exportToolbox(?:Multi)?Filters?\(\{/.test(handlerSource), 'handler 内不得直接调用导出函数');
+    assert.ok(!/^\s*exportToolbox(?:Multi)?Filters?,$/m.test(mainSource), 'main.js 不再导入导出函数');
+    const dispatches = [...handlerSource.matchAll(/dispatchLargeSplit\(\{([\s\S]*?)\}\)\.promise/g)].map((match) => match[1]);
+    assert.deepEqual(
+      dispatches.map((body) => body.match(/op: '([A-Za-z]+)'/)[1]),
+      ['exportMultiFilters', 'exportMultiFilters', 'exportFilter', 'exportFilter'],
+      '多文件拆分与按字段值拆分各有大文件、普通文件两处派发'
+    );
+    for (const body of dispatches) {
+      // worker 入口对导出类作业要求批次上下文（freezeWorkerBatchContext required），漏传会在 worker 内失败。
+      assert.ok(body.includes('batchContext: taskContext.batchContext'));
+    }
   });
 
   test('按 outputId 关联产物并返回 warning 契约，finally 清理本批临时目录', () => {

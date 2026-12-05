@@ -1,0 +1,127 @@
+'use strict';
+
+// 增量 CSV 解析与整文件解析（readers.js parseCsvText）的差分测试：同一文本无论怎么切分，逐行结果必须相同。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { parseCsvText } = require('../../../src/backend/file-service/readers');
+const { createCsvRowParser, lastAsciiBoundary } = require('../../../src/backend/file-service/csv-row-parser');
+
+function parseInPieces(pieces, options = {}) {
+  const rows = [];
+  const parser = createCsvRowParser({ ...options, onRow: (row) => rows.push(row) });
+  for (const piece of pieces) parser.push(piece);
+  parser.end();
+  return rows;
+}
+function splitAt(text, points) {
+  const pieces = [];
+  let from = 0;
+  for (const point of points) {
+    pieces.push(text.slice(from, point));
+    from = point;
+  }
+  pieces.push(text.slice(from));
+  return pieces;
+}
+
+const SAMPLES = [
+  '',
+  'a,b,c',
+  'a,b,c\n',
+  'a,b\r\n1,2\r\n',
+  'a,b\r1,2\r',
+  'a,b\n\n\n1,2\n',
+  'a,\n,\n',
+  'a,b\n1,',
+  '"a,1","b""q"\r\n"多行\r\n字段",x\n',
+  'a"b"c,d\n',
+  '"未闭合,引号\n下一行',
+  'x\n""',
+  '"",""\n" "," "\n',
+  '币种,金额\r\n人民币,"1,000.00"\r\n美元,2\r',
+  '﻿a,b\n1,2\n',
+  'a\r\rb\r\n\rc',
+  '"a"\r"b"\r\n"c""',
+  '=“x”,\t123\t\n'
+];
+
+test('小样本穷举一处与两处切分点，结果与 parseCsvText 相同（保留空行与不保留空行两种口径）', () => {
+  for (const sample of SAMPLES) {
+    for (const blankrows of [false, true]) {
+      const expected = Array.from(parseCsvText(sample, { blankrows }));
+      assert.deepEqual(parseInPieces([sample], { blankrows }), expected, JSON.stringify(sample));
+      for (let first = 0; first <= sample.length; first += 1) {
+        assert.deepEqual(parseInPieces(splitAt(sample, [first]), { blankrows }), expected, `${JSON.stringify(sample)} @${first}`);
+        for (let second = first; second <= sample.length; second += 1) {
+          assert.deepEqual(parseInPieces(splitAt(sample, [first, second]), { blankrows }), expected,
+            `${JSON.stringify(sample)} @${first},${second}`);
+        }
+      }
+    }
+  }
+});
+
+test('逐字符喂入与整段喂入结果相同', () => {
+  for (const sample of SAMPLES) {
+    assert.deepEqual(parseInPieces(Array.from(sample)), Array.from(parseCsvText(sample)), JSON.stringify(sample));
+  }
+});
+
+test('随机文本随机块长：结果与 parseCsvText 相同', () => {
+  // 固定种子的线性同余，失败时可复现
+  let seed = 20261203;
+  const random = (limit) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % limit; };
+  const alphabet = ['"', '"', ',', ',', '\r', '\n', '\r\n', 'a', '1', ' ', '中', '\t', ''];
+  for (let round = 0; round < 300; round += 1) {
+    let text = '';
+    const length = 1 + random(120);
+    for (let index = 0; index < length; index += 1) text += alphabet[random(alphabet.length)];
+    const pieces = [];
+    for (let from = 0; from < text.length;) {
+      const size = 1 + random(9);
+      pieces.push(text.slice(from, from + size));
+      from += size;
+    }
+    for (const blankrows of [false, true]) {
+      assert.deepEqual(parseInPieces(pieces, { blankrows }), Array.from(parseCsvText(text, { blankrows })),
+        `round ${round}: ${JSON.stringify(text)}`);
+    }
+  }
+});
+
+test('结束后不能继续写入；重复 end 不重复出行', () => {
+  const rows = [];
+  const parser = createCsvRowParser({ onRow: (row) => rows.push(row) });
+  parser.push('a,b');
+  parser.end();
+  parser.end();
+  assert.deepEqual(rows, [['a', 'b']]);
+  assert.throws(() => parser.push('c'), /已结束/);
+  assert.throws(() => createCsvRowParser({}), /onRow/);
+});
+
+test('在最后一个 ASCII 字节后切开分别解码，与整段解码相同（含 GBK 等无法按 UTF-8 解码的字节）', () => {
+  const buffers = [
+    Buffer.from('币种,金额\r\n人民币,1\r\n', 'utf8'),
+    Buffer.concat([Buffer.from('a,'), Buffer.from([0xB1, 0xD2, 0xD6, 0xD6]), Buffer.from(',b\n'), Buffer.from([0xE4, 0xB8]), Buffer.from('x')]),
+    Buffer.from([0xE4, 0xB8, 0xAD, 0xE6, 0x96]),
+    Buffer.from('纯多字节没有任何单字节字符', 'utf8')
+  ];
+  for (const buffer of buffers) {
+    const whole = buffer.toString('utf8');
+    for (let chunk = 1; chunk <= buffer.length; chunk += 1) {
+      let text = '';
+      let carry = Buffer.alloc(0);
+      for (let from = 0; from < buffer.length; from += chunk) {
+        const data = Buffer.concat([carry, buffer.subarray(from, from + chunk)]);
+        const cut = lastAsciiBoundary(data);
+        text += data.subarray(0, cut).toString('utf8');
+        carry = data.subarray(cut);
+      }
+      text += carry.toString('utf8');
+      assert.equal(text, whole, `块长 ${chunk}`);
+    }
+  }
+  assert.equal(lastAsciiBoundary(Buffer.from([0xE4, 0xB8, 0xAD])), 0);
+  assert.equal(lastAsciiBoundary(Buffer.from('ab')), 2);
+});

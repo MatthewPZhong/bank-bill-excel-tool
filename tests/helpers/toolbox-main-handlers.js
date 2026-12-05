@@ -15,6 +15,9 @@ const { assertFilePlanFresh, assertFilePlanInputsFreshAsync, normalizeFilePlanV1
 const { prepareIpcTaskInvocation } = require('../../src/main-process/archive-center/ipc-task-contract');
 const { mergeToolboxFilesToXlsx } = require('../../src/main-process/toolbox-merge-io');
 const { exportToolboxFilter, exportToolboxMultiFilters } = require('../../src/main-process/toolbox-format-operations');
+const { mergeFiles } = require('../../src/backend/toolbox-xlsx-stream/merge-files');
+const { freezeWorkerBatchContext } = require('../../src/main-process/archive-center/worker-batch-context');
+const { serializeError, deserializeError } = require('../../src/main-process/serialize-error');
 const { normalizeMultiSplitGroups } = require('../../src/main-process/toolbox-multi-split');
 const { buildMergeFileName, buildSplitFileName } = require('../../src/main-process/toolbox');
 const { normalizeTargetAliasKey, pathsAlias } = require('../../src/main-process/toolbox-target-identity');
@@ -82,6 +85,36 @@ function waitForReadStreamsClosed(root) {
   })));
 }
 
+// 拆分导出的同线程替身：生产里 Main 把生成交给隔离 worker（dispatchLargeSplit → large-split-worker），
+//   这里在当前线程执行同一组生成函数，并保留 worker 边界上会发生的三件事——批次上下文校验、
+//   结果结构化克隆、错误经 serializeError / deserializeError 往返（只保留 name / message / code / detailLines 等字段）。
+//   overrides.exportToolboxFilter / exportToolboxMultiFilters / toolboxMergeFilesToXlsx 用来替换 worker 内的生成函数。
+//   真实 worker 的往返见 scripts/integration/toolbox-split-export-worker.js 与 toolbox-merge-worker.js。
+function sameThreadSplitDispatch(overrides = {}) {
+  const exportFilter = overrides.exportToolboxFilter || exportToolboxFilter;
+  const exportMultiFilters = overrides.exportToolboxMultiFilters || exportToolboxMultiFilters;
+  return (input) => {
+    const promise = (async () => {
+      try {
+        freezeWorkerBatchContext(input.batchContext, { required: true });
+        const { filePath, field, values, savePath, groups } = input;
+        if (input.op === 'exportFilter') return structuredClone(await exportFilter({ filePath, field, values, savePath, cancelToken: { cancelled: false }, outputBackpressure: true }));
+        if (input.op === 'exportMultiFilters') return structuredClone(await exportMultiFilters({ filePath, groups, cancelToken: { cancelled: false }, outputBackpressure: true }));
+        if (input.op === 'mergeFiles') {
+          return structuredClone(await mergeFiles(
+            { filePaths: input.filePaths, savePath, sheetBaseName: input.sheetBaseName, cancelToken: { cancelled: false } },
+            { mergeToolboxFilesToXlsx: overrides.toolboxMergeFilesToXlsx }
+          ));
+        }
+        throw new Error(`夹具未提供拆分作业 op=${String(input.op)}`);
+      } catch (error) {
+        throw deserializeError(serializeError(error));
+      }
+    })();
+    return { promise, closed: promise.then(() => ({ spawned: false, exitCode: null }), () => ({ spawned: false, exitCode: null })), cancel() {} };
+  };
+}
+
 function loadHandlers(env, overrides = {}) {
   const contracts = new Map();
   const { dispatcher } = createTestPublicationHarness(env.userDataDir);
@@ -112,10 +145,7 @@ function loadHandlers(env, overrides = {}) {
     clearToolboxSplitReadContext: (context) => { calls.clearedReadContexts.push(context); },
     backgroundExecutionRuntimeManager: { isProductionEnabled: () => false, get: () => null },
     shouldUseLargeChannel: overrides.shouldUseLargeChannel || (async () => false),
-    dispatchLargeSplit: overrides.dispatchLargeSplit || (() => { throw new Error('夹具未提供大文件通道'); }),
-    toolboxMergeFilesToXlsx: overrides.toolboxMergeFilesToXlsx || mergeToolboxFilesToXlsx,
-    exportToolboxFilter: overrides.exportToolboxFilter || exportToolboxFilter,
-    exportToolboxMultiFilters: overrides.exportToolboxMultiFilters || exportToolboxMultiFilters,
+    dispatchLargeSplit: overrides.dispatchLargeSplit || sameThreadSplitDispatch(overrides),
     publishToolboxPublicationAsync: async (options) => {
       calls.publication += 1;
       calls.publicationOptions = options;
@@ -131,7 +161,7 @@ function loadHandlers(env, overrides = {}) {
         allowEmptyArchiveInputs: options && options.allowEmptyArchiveInputs === true
       });
     },
-    appendActivityLogEntry: () => {},
+    appendActivityLogEntry: overrides.appendActivityLogEntry || (() => {}),
     toolboxFinalOutputFiles: (files) => files
   };
   Function(...Object.keys(scope), mainFunctions)(...Object.values(scope));

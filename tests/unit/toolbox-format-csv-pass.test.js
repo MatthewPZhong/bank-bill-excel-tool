@@ -7,6 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const { FileValidationError } = require('../../src/backend/file-service/common');
 const { readRows } = require('../../src/backend/file-service/readers');
+const { CSV_STREAM_CHUNK_BYTES, setToolboxCsvStreamingEnabled } = require('../../src/backend/toolbox-format/csv-pass');
 const {
   CSV_SHEET_NAME,
   TOOLBOX_PROJECTION_PROFILES,
@@ -31,6 +32,28 @@ function createCsv(name, content) {
   const filePath = path.join(directory, name);
   fs.writeFileSync(filePath, content);
   return filePath;
+}
+
+async function scanValues(pass, options = {}) {
+  const rows = [];
+  const summary = await pass.scanSheet(0, {
+    ...options,
+    onRow: (row) => {
+      rows.push({ rowIndex: row.rowIndex, values: row.cells.map((cell) => cell.rawLexicalValue) });
+      if (options.onRow) options.onRow(row);
+    }
+  });
+  return { rows, rowCount: summary.rowCount, explicitCellCount: summary.explicitCellCount, maxColumnIndex: summary.maxColumnIndex };
+}
+
+// 关闭分块读取后打开的 pass 即 v3.2.25 及更早版本的整文件读取，用作对照。
+async function openMaterialized(filePath) {
+  setToolboxCsvStreamingEnabled(false);
+  try {
+    return await openToolboxCsvPass(filePath);
+  } finally {
+    setToolboxCsvStreamingEnabled(true);
+  }
 }
 
 test('CSV pass 用默认样式包装旧 reader 字符串矩阵，长编号与词法值不转型', async () => {
@@ -215,9 +238,12 @@ test('有界 CSV 保留旧解析语义和空表，边界之外在 parser 前拒�
   const { LOW_MEMORY_CSV_MAX_BYTES: limit } = require('../../src/backend/toolbox-format/csv-capacity');
   for (const content of ['', '\uFEFFa,b\r\n"a\nb","x""y"\n', ',,\n\n', 'a,b\n"未闭合,值', '\uFEFF']) {
     const file = createCsv('bounded.csv', content);
+    // 普通档现在分块读取、不持有整表；两档读出的行必须相同。
     const legacy = await openToolboxCsvPass(file);
     const bounded = await openToolboxCsvPass(file, { csvMaxSourceBytes: limit });
-    assert.deepEqual(bounded.rows, legacy.rows);
+    // 空文件没有内容可分块，仍按空表整读；其余普通档不持有整表。
+    assert.deepEqual(legacy.rows, content === '' ? [] : null);
+    assert.deepEqual(await scanValues(bounded), await scanValues(legacy));
     bounded.close(); legacy.close();
   }
   for (const size of [limit - 1, limit, limit + 1]) {
@@ -248,4 +274,124 @@ test('有界 CSV 不会因二进制伪装重新进入无界 Excel reader，预�
   await assert.rejects(openToolboxCsvPass(binary, { csvMaxSourceBytes: 32 }), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
   await assert.rejects(openToolboxCsvPass(binary, { csvMaxSourceBytes: 32, cancelToken: { cancelled: true } }),
     { code: 'TOOLBOX_CSV_CANCELLED' });
+});
+
+test('普通档分块读取：任意块长下读出的行、行号与汇总和整文件读取相同', async () => {
+  const gbk = Buffer.concat([Buffer.from('a,'), Buffer.from([0xB1, 0xD2, 0xD6, 0xD6, 0xC8, 0xCB]), Buffer.from(',b\r\n1,'),
+    Buffer.from([0xE4, 0xB8]), Buffer.from(',3\n')]);
+  const contents = [
+    '币种,金额,备注\r\n人民币,"1,000.00","多行\r\n备注"\r\n美元,2,"含""引号"""\r\n',
+    '\uFEFFa,b\r\n"a\nb","x""y"\n',
+    '\uFEFF\uFEFFa,b\n1,2',
+    '\uFEFF',
+    'a,b\n\n,,\n"  ", \r\n1,2\r3,4\r',
+    'a,b\n"未闭合,值\n下一行',
+    'H\n' + '中文没有任何单字节字符'.repeat(20) + '\n尾',
+    'x'.repeat(300) + ',' + '长'.repeat(300) + '\r\n',
+    gbk
+  ];
+  for (const content of contents) {
+    const filePath = createCsv('stream.csv', content);
+    const baselinePass = await openMaterialized(filePath);
+    assert.ok(Array.isArray(baselinePass.rows));
+    const expected = await scanValues(baselinePass);
+    baselinePass.close();
+    for (const chunk of [1, 2, 3, 5, 16, 64, CSV_STREAM_CHUNK_BYTES]) {
+      const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: chunk });
+      assert.equal(pass.rows, null, '普通档不持有整表');
+      assert.deepEqual(await scanValues(pass), expected, `块长 ${chunk}：${JSON.stringify(String(content).slice(0, 30))}`);
+      // 同一个 pass 可以再次扫描，结果不变
+      assert.deepEqual(await scanValues(pass), expected);
+      pass.close();
+    }
+  }
+});
+
+test('内容其实是 Excel 容器的 .csv 不分块读取，交回整文件读取处理', async () => {
+  const XLSX = require('xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['H1', 'H2'], ['a', 'b']]), 'S');
+  const filePath = createCsv('really-xlsx.csv', XLSX.write(book, { bookType: 'xlsx', type: 'buffer' }));
+  const pass = await openToolboxCsvPass(filePath);
+  assert.ok(Array.isArray(pass.rows));
+  assert.deepEqual((await scanValues(pass)).rows.map((row) => row.values), [['H1', 'H2'], ['a', 'b']]);
+  pass.close();
+});
+
+test('分块读取每块之后让出事件循环，回调中止后句柄已关闭且不再继续读', async (t) => {
+  const filePath = createCsv('yield.csv', 'H\n' + Array.from({ length: 200 }, (_, index) => `row-${index}`).join('\n') + '\n');
+  let turns = 0;
+  const timer = setInterval(() => { turns += 1; }, 0);
+  t.after(() => clearInterval(timer));
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 32 });
+  const full = await scanValues(pass);
+  assert.equal(full.rowCount, 201);
+  assert.ok(turns > 0, '扫描期间定时器应有机会执行');
+
+  let reads = 0;
+  let fdUsed;
+  const original = fs.readSync;
+  t.mock.method(fs, 'readSync', function (fd, ...args) { reads += 1; fdUsed = fd; return original.call(this, fd, ...args); });
+  const stop = new Error('调用方中止');
+  await assert.rejects(pass.scanSheet(0, { onRow: () => { throw stop; } }), (error) => error === stop);
+  assert.equal(reads, 1, '第一行回调中止后不再读取后续块');
+  assert.throws(() => fs.fstatSync(fdUsed), { code: 'EBADF' });
+  pass.close();
+});
+
+test('扫描期间文件被改写：报读取期间发生变化，不把两个版本拼成结果', async () => {
+  const filePath = createCsv('changing.csv', 'H\n' + 'a,1\n'.repeat(100));
+  for (const mutate of [
+    () => fs.appendFileSync(filePath, 'b,2\n'),
+    () => fs.truncateSync(filePath, 40)
+  ]) {
+    fs.writeFileSync(filePath, 'H\n' + 'a,1\n'.repeat(100));
+    const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });
+    let mutated = false;
+    await assert.rejects(pass.scanSheet(0, { onRow: () => { if (!mutated) { mutated = true; mutate(); } } }), (error) => {
+      assert.ok(error instanceof FileValidationError);
+      assert.deepEqual([error.code, error.message], ['FILE_READ', '文件在读取过程中发生变化，请重新选择文件后重试']);
+      return true;
+    });
+    pass.close();
+  }
+});
+
+test('打开后文件被删除：扫描时报与旧版相同的读取失败', async () => {
+  const filePath = createCsv('removed.csv', 'H\na\n');
+  const pass = await openToolboxCsvPass(filePath);
+  fs.rmSync(filePath);
+  await assert.rejects(pass.scanSheet(0), { name: 'FileValidationError', code: 'FILE_READ', message: '文件为空或不可读，请重新导入' });
+  pass.close();
+});
+
+test('分块读取的取消：扫描中置位后抛专用错误，之后可重新扫描', async () => {
+  const filePath = createCsv('cancel-stream.csv', 'H\n' + 'a,1\n'.repeat(500));
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 128 });
+  const cancelToken = { cancelled: false };
+  let seen = 0;
+  await assert.rejects(pass.scanSheet(0, { cancelToken, onRow: () => { seen += 1; if (seen === 3) cancelToken.cancelled = true; } }),
+    ToolboxCsvCancelledError);
+  assert.equal(seen, 3);
+  assert.equal((await scanValues(pass)).rowCount, 501);
+  pass.close();
+});
+
+test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {
+  const filePath = createCsv('after-batch.csv', 'H\n' + 'a,1\n'.repeat(100));
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });
+  const events = [];
+  let rows = 0;
+  const summary = await pass.scanSheet(0, {
+    onRow: () => { rows += 1; },
+    afterBatch: async () => {
+      const before = rows;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      events.push(rows - before);
+    }
+  });
+  assert.equal(summary.rowCount, 101);
+  assert.ok(events.length >= 5);
+  assert.ok(events.every((delta) => delta === 0), '钩子等待期间不应有新行回调');
+  pass.close();
 });

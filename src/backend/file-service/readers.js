@@ -5421,6 +5421,8 @@ module.exports = {
   readMeaningfulRowsHead,
   UNVERIFIABLE_CELL_TEXT,
   readCsvRowsWithinBudget,
+  // 只供 csv-row-parser 的差分测试比对；函数体未改动
+  parseCsvText,
   readRows,
   readRowsWithMetadata,
   readXlsxSheetMetaLite,

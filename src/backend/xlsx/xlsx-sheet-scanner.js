@@ -637,6 +637,8 @@ async function scanXlsxSheet(options = {}) {
   const onSheetMeta = typeof options.onSheetMeta === 'function' ? options.onSheetMeta : null;
   const onRow = typeof options.onRow === 'function' ? options.onRow : null;
   const onCellLexical = typeof options.onCellLexical === 'function' ? options.onCellLexical : null;
+  // 批边界钩子：每处理完一个解压块调用一次；返回 Promise 时暂停解压流，等它完成再继续。
+  const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
   const maxRowBytes = options.maxRowBytes === undefined ? Infinity : options.maxRowBytes;
   // 只需前若干行模型的调用方（如写后复核只看表头）可限定 onRow 次数；之后的行照常解析、解码、
   // 校验样式与计数，只是在没有逐 cell 审计与行字节预算时不再构造冻结的行 / 单元格对象。
@@ -1851,6 +1853,19 @@ async function scanXlsxSheet(options = {}) {
         }
       } catch (error) {
         failParser(error);
+        return;
+      }
+      if (!afterBatch || settled) return;
+      let waiting;
+      try {
+        waiting = afterBatch();
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (waiting && typeof waiting.then === 'function') {
+        stream.pause();
+        waiting.then(() => { if (!settled) stream.resume(); }, fail);
       }
     });
     stream.on('end', () => {

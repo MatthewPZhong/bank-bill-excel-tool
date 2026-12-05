@@ -5,6 +5,9 @@
 //     true  = 走大通道（多 sheet / 单 worksheet 解压 ≥1.5GB 的 .xlsx）
 //     false = 回普通通道（fail-closed：小文件 / .csv / .xls / 探针异常 一律 false，保小文件零回归）
 //
+// v3.2.26 起：导出阶段两条通道的生成都经 dispatchLargeSplit 在隔离 worker 内执行，本路由对导出只决定
+//   临时目录位置与发布 kind（split-single / split-single-large）；是否进 worker 不再取决于本路由。
+//
 // 探针选型（🔴 红线，TechDoc §五 / R-4）：
 //   真实文件用工具箱专用 relationship-aware 轻量探针：yauzl 只枚举中央目录，并只解压有
 //   16MB 上限的 workbook.xml / workbook.xml.rels。worksheet 必须按 workbook relationship 的

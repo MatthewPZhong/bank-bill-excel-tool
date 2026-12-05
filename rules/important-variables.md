@@ -1016,7 +1016,7 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
 - 定义：
   - `src/backend/big-table-import/zip-reader.js` / `toolbox-xlsx-stream/multi-sheet-reader.js`：按 workbook 显示序定位 sheet，解析 `visible/hidden/veryHidden`，严格模式逐可见 sheet 回调独立表头与数据行。
   - `src/main-process/toolbox-merge-io.js`：XLSX/XLS/CSV 与伪 CSV 路由、跨文件表头全等校验、首表头懒创建 writer、文件/sheet/行顺序编排、失败 abort，以及目标目录内暂存/备份/原子替换/回滚。
-  - `src/main.js` 的 `toolbox:merge`：系统文件选择、OS 临时目录、另存为发布、活动日志和全路径清理。
+  - `src/main.js` 的 `toolbox:merge`：系统文件选择、OS 临时目录、另存为发布、活动日志和全路径清理。v3.2.26 起生成经 `dispatchLargeSplit` 的 `mergeFiles` 作业（`toolbox-xlsx-stream/merge-files.js`）在 `large-split-worker` 内执行，`src/main.js` 不直接调用 `mergeToolboxFilesToXlsx`；回传为固定字段投影，派发必须带 `batchContext`。
 - 关联功能：工具箱「合并表格」单文件多 sheet、多文件多 sheet、单 sheet 兼容和超行上限分页。
 - 变更 review 要点：
   - **输入范围**：XLSX/XLS 只合并可见非空 sheet，CSV 视为单表；hidden/veryHidden/空白跳过，只有表头的 sheet 参与校验。每个选中文件至少一张有效 sheet，禁止静默跳过整文件。
@@ -1039,7 +1039,10 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
   - **一次数据遍历**：普通 XLSX、大文件/多 sheet worker、CSV/XLS 的数据行只能遍历一次并同时判断全部过滤器；输出保持源行顺序，不得为每组重新读取源数据。
   - **全批原子性**：目标冲突只确认一次；取消必须零写入。全部结果先写同目录临时批次，发布失败删除本批新文件并恢复旧文件；恢复失败时必须保留唯一备份路径并阻止上层 finally 删除恢复目录。
   - **资源清理**：writer 初始化、源读取或任一 commit 失败时须关闭全部句柄并清理已提交/未提交临时文件；Windows 文件锁使用有界重试，清理失败必须可见。
-  - 必跑：toolbox multi-split/stream/dispatch/renderer unit + `toolbox-multi-split-roundtrip.js` + 既有 large-file/multi-sheet/toolbox roundtrip 集成。
+  - **执行位置（v3.2.26 起）**：按字段值拆分与多文件拆分的生成一律经 `dispatchLargeSplit` 交给 `large-split-worker`，`src/main.js` 不得直接调用 `exportToolboxFilter` / `exportToolboxMultiFilters`（主线程执行会让大 csv 的读写循环占住界面数十秒）。`shouldUseLargeChannel` 只决定临时目录位置与发布 kind（`split-single` / `split-single-large`），不再决定是否进 worker；派发必须带 `batchContext`。普通文件因此也会出现 worker 内存超限提示与 `RESOURCE_MEMORY_ACTIVITY_BUSY`。worker 与主进程同属一个进程，`resourceLimits` 只限 JS 堆，不是进程级隔离。
+  - **写出反压（v3.2.26 起）**：worker 内的导出与合并以 `outputBackpressure: true` 调用——读取器每读完一批（CSV 一块、XLSX 一个解压块、XLS 每 2000 行）调用 `afterBatch`，某个输出尚未压缩落盘的数据超过 8 MiB 时等它回落到 2 MiB（`createOutputBackpressureHook`，`toolbox-output-writer.js`）。`resourceLimits` 管不到堆外的写缓冲，去掉反压后多文件拆分大 CSV 的进程内存会回到 GB 级。`onRow` / `emitRow` 仍是同步契约；输出流的只计量模式把逐行文本攒到 64 KiB 再交给压缩（不合并时每行往返压缩线程一次，导出慢约四成）。按行拆分的逐行等待模式（`boundedOutput`）是另一条路径，预算仍按单条拒绝。
+  - **CSV 分块读取（v3.2.26 起）**：普通档、扩展名 `.csv`、内容不是 Excel 容器时，`openToolboxCsvPass` 按 1 MiB 分块读取并用 `csv-row-parser.js` 增量解析，结果须与 `readers.js` 的 `parseCsvText`（网银账单等流程仍在用，函数体不得随工具箱改动）逐字符一致；读取期间文件长度或修改时间变化即报 `FILE_READ`。低内存档、空文件、伪装成 csv 的 Excel 文件仍整文件读取。按行拆分的 64 MiB 上限（`assertSourceBudget`，`TOOLBOX_ROWS_SOURCE_BUDGET`）因此只对 XLS 生效。
+  - 必跑：toolbox multi-split/stream/dispatch/renderer unit + `toolbox-output-backpressure.test.js` + `csv-row-parser.test.js` + `toolbox-multi-split-roundtrip.js` + `toolbox-split-export-worker.js` + `toolbox-csv-streaming.js` + 既有 large-file/multi-sheet/toolbox roundtrip 集成。
 
 ### `detectFundTransferManyToMany` / `manyToManyReviewRows`（v3.0.12 新增；v3.0.14 收紧为仅实际改值行检测/输出）
 - 定义：

@@ -43,7 +43,8 @@ function fixture(t, confirm = async () => true) {
     assertToolboxTargetsDoNotAliasSources: (inputs, outputs) => {
       assert.ok(outputs.every((output) => !inputs.includes(output)));
     },
-    toolboxFailureResult: (error) => ({ status: 'failed', code: error.code, message: error.message })
+    toolboxFailureResult: (error) => ({ status: 'failed', code: error.code, message: error.message }),
+    reportToolboxFailure: (_label, error) => ({ status: 'failed', code: error.code, message: error.message })
   };
   Function(...Object.keys(scope), handlerSource)(...Object.values(scope));
   return { directory, source, userDataDir, targets, payload, contract };

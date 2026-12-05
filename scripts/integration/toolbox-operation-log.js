@@ -1,0 +1,194 @@
+'use strict';
+// 工具箱操作留痕：合并、按字段值拆分、多文件拆分在开始时各记一条「开始」，失败与 0 命中各记一条「失败」。
+//   程序闪退后只能靠日志里「有开始、没有成功或失败」的那条定位出事的操作，所以开始记录必须先于生成写入；
+//   开始记录只含规模与内存，不含源路径、字段名与取值。
+//   执行 Main 原始 prepare / execute 与真实生成、发布（夹具见 tests/helpers/toolbox-main-handlers.js），只把日志函数换成收集器。
+// 用法：node scripts/integration/toolbox-operation-log.js
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { loadHandlers, setup, generators } = require('../../tests/helpers/toolbox-main-handlers');
+const { dispatchLargeSplit } = require('../../src/main-process/toolbox-large-split-dispatch');
+
+const FIELD = '敏感字段名';
+const VALUE_A = '敏感取值甲';
+const VALUE_B = '敏感取值乙';
+const SOURCE_TEXT = `${FIELD},Amount\n${VALUE_A},1\n${VALUE_B},2\n`;
+
+const cleanups = [];
+const checks = [];
+function check(name, fn) { checks.push({ name, fn }); }
+
+// 夹具的读取上下文在 loadHandlers 时取源文件快照，所以先改写源文件再加载。
+function prepare(kind, extra = {}) {
+  const env = setup((fn) => cleanups.push(fn));
+  fs.writeFileSync(env.source, SOURCE_TEXT);
+  const records = [];
+  const handlers = loadHandlers(env, {
+    showImportOpenDialog: async (scopeName) => ({ canceled: false,
+      filePaths: [kind === 'merge' && scopeName === 'toolbox' ? env.source : env.output] }),
+    appendActivityLogEntry: (entry) => { records.push(entry); },
+    ...extra
+  });
+  return { env, records, ...handlers };
+}
+const messages = (records) => records.map((record) => record.message);
+function startRecord(records, label) {
+  const starts = records.filter((record) => record.message === `工具箱${label}开始`);
+  assert.equal(starts.length, 1, `应恰有一条「${label}开始」：${JSON.stringify(messages(records))}`);
+  assert.deepEqual([starts[0].level, starts[0].source, starts[0].domain], ['info', 'main', 'toolbox']);
+  return starts[0];
+}
+function assertStartHasNoSourceFacts(record, env) {
+  const text = record.details.join('\n');
+  for (const secret of [env.root, path.basename(env.source), FIELD, VALUE_A, VALUE_B, 'Amount']) {
+    assert.equal(text.includes(secret), false, `开始记录不应包含「${secret}」：${text}`);
+  }
+  assert.match(text, /输入文件数：1/);
+  assert.match(text, /输入类型：csv×1/);
+  assert.match(text, new RegExp(`输入总字节数：${Buffer.byteLength(SOURCE_TEXT)}(\\n|$)`));
+  assert.match(text, /主进程内存：常驻 \d+ MB，堆已用 \d+ MB/);
+}
+function failureRecord(records, label, level) {
+  const failures = records.filter((record) => record.message === `工具箱${label}失败`);
+  assert.equal(failures.length, 1, `应恰有一条「${label}失败」：${JSON.stringify(messages(records))}`);
+  assert.deepEqual([failures[0].level, failures[0].domain], [level, 'toolbox']);
+  return failures[0];
+}
+const singlePayload = (env, field, values) => ({ sourceFilePath: env.source, splitReadToken: 't', field, values });
+
+check('合并表格：先记「开始」再记「成功」，开始记录不含源路径与表头', async () => {
+  const { env, records, run } = prepare('merge');
+  const { result } = await run('toolbox:merge');
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  assertStartHasNoSourceFacts(startRecord(records, '合并表格'), env);
+  assert.deepEqual(messages(records), ['工具箱合并表格开始', '工具箱合并表格成功']);
+});
+
+check('按字段值拆分：「开始」含拆分方式、读取行数与选中值数，不含字段名与取值', async () => {
+  const { env, records, run } = prepare('single');
+  const { result } = await run('toolbox:split:export', singlePayload(env, FIELD, [VALUE_A]));
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  const start = startRecord(records, '拆分表格');
+  assertStartHasNoSourceFacts(start, env);
+  const text = start.details.join('\n');
+  assert.match(text, /拆分方式：按字段值拆分/);
+  assert.match(text, /读取阶段数据行数：2/);
+  assert.match(text, /选中值数：1/);
+  assert.deepEqual(messages(records), ['工具箱拆分表格开始', '工具箱拆分表格成功']);
+});
+
+check('多文件拆分：「开始」含分组数，不含字段名、取值与分组文件名', async () => {
+  const { env, records, run } = prepare('multiple');
+  const { result } = await run('toolbox:split:export', { sourceFilePath: env.source, splitReadToken: 't', mode: 'multiple',
+    groups: [{ fileName: '分组文件甲.xlsx', field: FIELD, values: [VALUE_A] }, { fileName: '分组文件乙.xlsx', field: FIELD, values: [VALUE_B] }] });
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  const start = startRecord(records, '拆分表格');
+  assertStartHasNoSourceFacts(start, env);
+  const text = start.details.join('\n');
+  assert.match(text, /拆分方式：多文件拆分/);
+  assert.match(text, /分组数：2/);
+  assert.equal(text.includes('分组文件'), false);
+  assert.deepEqual(messages(records), ['工具箱拆分表格开始', '工具箱多文件拆分成功']);
+});
+
+check('「开始」先于生成写入：生成函数被调用时日志里已有开始记录', async () => {
+  let seenAtGeneration = null;
+  const { env, records, run } = prepare('single', {
+    exportToolboxFilter: async (...args) => {
+      seenAtGeneration = messages(records).slice();
+      return generators.exportToolboxFilter(...args);
+    }
+  });
+  const { result } = await run('toolbox:split:export', singlePayload(env, FIELD, [VALUE_A]));
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  assert.deepEqual(seenAtGeneration, ['工具箱拆分表格开始']);
+});
+
+check('经真实 worker 生成：开始与成功之间多一条「后台任务资源记录」，只含内存与耗时数字', async () => {
+  for (const [kind, label, channel, payload] of [
+    ['single', '拆分表格', 'toolbox:split:export', (env) => singlePayload(env, FIELD, [VALUE_A])],
+    ['merge', '合并表格', 'toolbox:merge', () => undefined]
+  ]) {
+    const { env, records, run } = prepare(kind, { dispatchLargeSplit });
+    // eslint-disable-next-line no-await-in-loop
+    const { result } = await run(channel, payload(env));
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.deepEqual(messages(records), [`工具箱${label}开始`, `工具箱${label}后台任务资源记录`, `工具箱${label}成功`]);
+    const record = records[1];
+    assert.deepEqual([record.level, record.source, record.domain], ['info', 'main', 'toolbox']);
+    assert.equal(record.details.length, 3);
+    assert.match(record.details[0], /^后台任务堆峰值：\d+ MB（上限 \d+ MB）$/);
+    assert.match(record.details[1], /^进程常驻内存峰值：\d+ MB$/);
+    assert.match(record.details[2], /^后台任务耗时：\d+ 毫秒$/);
+  }
+});
+
+check('资源记录日志自身抛错：不影响经真实 worker 的生成结果', async () => {
+  const throwing = (entry) => { if (/资源记录$/.test(entry.message)) throw new Error('日志盘已满'); };
+  const { env, run } = prepare('single', { dispatchLargeSplit, appendActivityLogEntry: throwing });
+  const { result } = await run('toolbox:split:export', singlePayload(env, FIELD, [VALUE_A]));
+  assert.equal(result.status, 'success', JSON.stringify(result));
+});
+
+check('字段不存在：记一条 error 级「失败」，含原因、耗时与界面上的明细行', async () => {
+  const { records, env, run } = prepare('single');
+  const { result } = await run('toolbox:split:export', singlePayload(env, '不存在的字段', ['x']));
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  startRecord(records, '拆分表格');
+  const failure = failureRecord(records, '拆分表格', 'error');
+  assert.equal(failure.details[0], `原因：${result.message}`);
+  // 该错误不带 code：日志里不出现空的「错误代码」行，界面上的明细行原样跟在后面。
+  assert.equal(result.code, undefined);
+  assert.equal(failure.details.some((line) => line.startsWith('错误代码：')), false);
+  assert.match(failure.details[1], /^耗时：\d+ 毫秒$/);
+  assert.deepEqual(failure.details.slice(2), result.detailLines.slice(0, 10));
+  assert.deepEqual(messages(records), ['工具箱拆分表格开始', '工具箱拆分表格失败']);
+  assert.deepEqual(fs.readdirSync(env.output), [], '失败后输出目录不留文件');
+});
+
+check('0 命中：记一条 warning 级「失败」，不生成文件', async () => {
+  const { records, env, run } = prepare('single');
+  const { result } = await run('toolbox:split:export', singlePayload(env, FIELD, ['源文件里没有的值']));
+  assert.deepEqual([result.status, result.message], ['failed', '所选值在源文件中无匹配行，未生成文件']);
+  const failure = failureRecord(records, '拆分表格', 'warning');
+  assert.equal(failure.details[0], '原因：所选值在源文件中无匹配行，未生成文件');
+  assert.deepEqual(messages(records), ['工具箱拆分表格开始', '工具箱拆分表格失败']);
+  assert.deepEqual(fs.readdirSync(env.output), []);
+});
+
+check('开始 / 失败日志自身抛错：不拦住生成，也不改写失败结果', async () => {
+  // 只让本次新增的两类记录抛错；成功日志在发布之后写入，属于既有行为，不在此改变。
+  const throwing = (entry) => { if (/开始$|失败$/.test(entry.message)) throw new Error('日志盘已满'); };
+  const ok = prepare('single', { appendActivityLogEntry: throwing });
+  const success = await ok.run('toolbox:split:export', singlePayload(ok.env, FIELD, [VALUE_A]));
+  assert.equal(success.result.status, 'success', JSON.stringify(success.result));
+  const failed = prepare('single', { appendActivityLogEntry: throwing });
+  const { result } = await failed.run('toolbox:split:export', singlePayload(failed.env, FIELD, ['源文件里没有的值']));
+  assert.deepEqual([result.status, result.message], ['failed', '所选值在源文件中无匹配行，未生成文件']);
+});
+
+(async () => {
+  console.log('==== 工具箱操作留痕 集成验证 ====');
+  let passed = 0;
+  const failures = [];
+  try {
+    for (const { name, fn } of checks) {
+      try {
+        await fn();
+        passed += 1;
+        console.log(`PASS ${name}`);
+      } catch (error) {
+        failures.push(name);
+        console.log(`FAIL ${name}\n  ${error && error.stack ? error.stack : error}`);
+      }
+    }
+  } finally {
+    for (const cleanup of cleanups.splice(0)) await cleanup();
+  }
+  console.log(`\n==== ${passed}/${checks.length} ${failures.length ? 'FAIL' : 'PASS'} ====`);
+  if (failures.length) {
+    console.error('FAILURES', failures);
+    process.exitCode = 1;
+  }
+})().catch((error) => { console.error('FAILURES', error); process.exitCode = 1; });

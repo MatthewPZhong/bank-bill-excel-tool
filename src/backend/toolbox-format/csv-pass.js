@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError } = require('../file-service/common');
 const { readRows, readCsvRowsWithinBudget } = require('../file-service/readers');
+const { createCsvRowParser, lastAsciiBoundary } = require('../file-service/csv-row-parser');
 const {
   createToolboxCell,
   createToolboxRow,
@@ -14,6 +15,20 @@ const { SourceStyleRegistry } = require('../xlsx/style-registry');
 
 const CSV_SHEET_NAME = 'CSV';
 const FILE_READ_MESSAGE = '文件为空或不可读，请重新导入';
+const FILE_CHANGED_MESSAGE = '文件在读取过程中发生变化，请重新选择文件后重试';
+
+// 普通档的 CSV 分块读取、增量解析：内存占用与文件大小无关，只与块长和单行大小有关。
+//   每块在最后一个 ASCII 字节之后切开再解码，结果与整文件一次 toString('utf-8') 相同（见 csv-row-parser.js）。
+//   低内存档（csvMaxSourceBytes）仍走有界整文件读取，不受此开关影响。
+const CSV_STREAM_CHUNK_BYTES = 1024 * 1024;
+// 整文件读取路径（低内存档、伪装成 csv 的文件等）每这么多行调用一次批边界钩子。
+const CSV_MATERIALIZED_BATCH_ROWS = 2000;
+let csvStreamingEnabled = true;
+
+// 排查用开关：关闭后普通档回到整文件读取（与 v3.2.25 及更早版本相同）。只影响之后新打开的 pass。
+function setToolboxCsvStreamingEnabled(enabled) {
+  csvStreamingEnabled = enabled !== false;
+}
 
 class ToolboxCsvCancelledError extends Error {
   constructor(message = '工具箱 CSV 读取已取消') {
@@ -76,12 +91,41 @@ function assertSynchronousCallback(result, callbackName) {
   }
 }
 
+// 打开时判断能否分块读取：返回 { bomBytes }，或 null（交回整文件读取，由它给出与旧版相同的结果或报错）。
+//   null 的情形：打不开、不是普通文件、空文件（旧路径按空表处理）、内容其实是 Excel 容器（旧路径交给读取库）。
+function probeStreamableCsv(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const head = Buffer.alloc(4);
+    const read = fs.readSync(fd, head, 0, 4, 0);
+    const magic = head.subarray(0, read);
+    if (hasExcelContainerMagic(magic)) return null;
+    return { bomBytes: read >= 3 && magic[0] === 0xEF && magic[1] === 0xBB && magic[2] === 0xBF ? 3 : 0 };
+  } catch (_error) {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_closeError) { /* 打开阶段的探测，关闭失败不影响后续读取 */ }
+    }
+  }
+}
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => { setImmediate(resolve); });
+}
+
 class ToolboxCsvPass {
-  constructor({ filePath, rows, sourceRegistry, maxRowBytes }) {
+  // rows 为数组：已整文件读入（低内存档、开关关闭或回退）；rows 为 null：扫描时分块读取。
+  constructor({ filePath, rows, sourceRegistry, maxRowBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES }) {
     this.filePath = filePath;
     this.sourceFile = path.basename(filePath);
     this.format = 'csv';
     this.rows = rows;
+    this.streaming = rows === null;
+    this.chunkBytes = chunkBytes;
     this.maxRowBytes = maxRowBytes;
     this.sourceRegistry = sourceRegistry;
     this.sourceRegistryId = sourceRegistry.sourceRegistryId;
@@ -140,9 +184,12 @@ class ToolboxCsvPass {
 
       let explicitCellCount = 0;
       let maxColumnIndex = -1;
-      for (let rowOffset = 0; rowOffset < this.rows.length; rowOffset += 1) {
+      let rowCount = 0;
+      const emitLegacyRow = (sourceRow) => {
+        const rowOffset = rowCount;
+        rowCount += 1;
         assertNotCancelled(options.cancelToken);
-        const legacyRow = Array.isArray(this.rows[rowOffset]) ? this.rows[rowOffset] : [];
+        const legacyRow = Array.isArray(sourceRow) ? sourceRow : [];
         if (this.maxRowBytes !== undefined) {
           // 在创建带样式的 cell 对象前计入结构及词法值，防止极宽单行击穿低档堆。
           const rowBytes = legacyRow.reduce((bytes, value) => bytes + 512 + String(value ?? '').length * 4, 64);
@@ -187,17 +234,112 @@ class ToolboxCsvPass {
           assertSynchronousCallback(result, 'onRow');
         }
         assertNotCancelled(options.cancelToken);
+      };
+
+      if (this.streaming) {
+        await this._streamRows(emitLegacyRow, options);
+      } else {
+        const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
+        for (let rowOffset = 0; rowOffset < this.rows.length; rowOffset += 1) {
+          emitLegacyRow(this.rows[rowOffset]);
+          if (afterBatch && (rowOffset + 1) % CSV_MATERIALIZED_BATCH_ROWS === 0) {
+            const waiting = afterBatch();
+            // eslint-disable-next-line no-await-in-loop
+            if (waiting) await waiting;
+          }
+        }
       }
 
       return {
         sheetMeta,
-        rowCount: this.rows.length,
+        rowCount,
         explicitCellCount,
         maxColumnIndex,
         cancelled: false
       };
     } finally {
       this.scanActive = false;
+    }
+  }
+
+  // 分块读取并逐行回调。读取范围固定为打开时的文件长度；结束时长度或修改时间与打开时不同即报错，
+  //   不把两个版本拼出来的内容当作结果。回调（含取消、调用方主动中止）抛出的错误原样向外传。
+  async _streamRows(emitRow, options) {
+    const readFailure = (cause) => Object.assign(new FileValidationError('FILE_READ', FILE_READ_MESSAGE), { cause });
+    let fd;
+    try {
+      fd = fs.openSync(this.filePath, 'r');
+    } catch (error) {
+      throw readFailure(error);
+    }
+    try {
+      let opened;
+      try {
+        opened = fs.fstatSync(fd);
+      } catch (error) {
+        throw readFailure(error);
+      }
+      const parser = createCsvRowParser({ onRow: emitRow });
+      let buffer = Buffer.allocUnsafe(this.chunkBytes);
+      let filled = 0;
+      let position = 0;
+      let remaining = opened.size;
+      let atStart = true;
+      while (remaining > 0) {
+        // 整个缓冲区里没有任何 ASCII 字节（没有逗号、换行）时扩容后继续读，直到出现可以切开的位置。
+        if (filled === buffer.length) {
+          const grown = Buffer.allocUnsafe(buffer.length * 2);
+          buffer.copy(grown, 0, 0, filled);
+          buffer = grown;
+        }
+        let read;
+        try {
+          read = fs.readSync(fd, buffer, filled, Math.min(buffer.length - filled, remaining), position);
+        } catch (error) {
+          throw readFailure(error);
+        }
+        if (read === 0) break;
+        position += read;
+        remaining -= read;
+        filled += read;
+        let from = 0;
+        if (atStart) {
+          // 文件开头的 UTF-8 BOM 只去一次；不足 3 字节时等读够再判断。
+          if (filled < 3 && remaining > 0) continue;
+          if (filled >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) from = 3;
+          atStart = false;
+        }
+        const cut = remaining === 0 ? filled : lastAsciiBoundary(buffer, filled);
+        if (cut > from) {
+          parser.push(buffer.toString('utf8', from, cut));
+          buffer.copyWithin(0, cut, filled);
+          filled -= cut;
+        } else if (from > 0) {
+          buffer.copyWithin(0, from, filled);
+          filled -= from;
+        }
+        assertNotCancelled(options.cancelToken);
+        // 每块之后让出事件循环：取消消息、内存监控的定时器与写出端的落盘才有机会执行。
+        // eslint-disable-next-line no-await-in-loop
+        await yieldToEventLoop();
+        // 调用方的批边界钩子：返回 Promise 时等它完成再读下一块。
+        // eslint-disable-next-line no-await-in-loop
+        if (typeof options.afterBatch === 'function') await options.afterBatch();
+        assertNotCancelled(options.cancelToken);
+      }
+      let closing;
+      try {
+        closing = fs.fstatSync(fd);
+      } catch (error) {
+        throw readFailure(error);
+      }
+      if (remaining > 0 || closing.size !== opened.size || closing.mtimeMs !== opened.mtimeMs) {
+        throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
+      }
+      if (filled > 0) parser.push(buffer.toString('utf8', 0, filled));
+      parser.end();
+    } finally {
+      try { fs.closeSync(fd); } catch (_closeError) { /* 只读句柄，关闭失败不覆盖扫描结果或原始错误 */ }
     }
   }
 
@@ -235,9 +377,13 @@ class ToolboxCsvPass {
 async function openToolboxCsvPass(filePath, options = {}) {
   const absolutePath = path.resolve(filePath);
   assertNotCancelled(options.cancelToken);
-  const rows = options.csvMaxSourceBytes === undefined
+  // 普通档且扩展名确为 .csv、内容不是 Excel 容器时分块读取；其余情形（低内存档、开关关闭、空文件、
+  //   打不开、伪装成 csv 的 Excel 文件）沿用整文件读取，结果与报错同旧版。
+  const streamable = options.csvMaxSourceBytes === undefined && csvStreamingEnabled &&
+    path.extname(absolutePath).toLowerCase() === '.csv' && probeStreamableCsv(absolutePath) !== null;
+  const rows = streamable ? null : (options.csvMaxSourceBytes === undefined
     ? readLegacyCsvRowsAllowEmpty(absolutePath)
-    : readCsvRowsWithinBudget(absolutePath, options.csvMaxSourceBytes);
+    : readCsvRowsWithinBudget(absolutePath, options.csvMaxSourceBytes));
   assertNotCancelled(options.cancelToken);
   const sourceRegistryId = options.sourceRegistryId ||
     `csv-${crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')}`;
@@ -246,12 +392,16 @@ async function openToolboxCsvPass(filePath, options = {}) {
     filePath: absolutePath,
     rows,
     sourceRegistry,
-    maxRowBytes: options.csvMaxSourceBytes === undefined ? undefined : options.maxRowBytes
+    maxRowBytes: options.csvMaxSourceBytes === undefined ? undefined : options.maxRowBytes,
+    ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
+      ? { chunkBytes: options.csvStreamChunkBytes } : {})
   });
 }
 
 module.exports = {
   CSV_SHEET_NAME,
+  CSV_STREAM_CHUNK_BYTES,
+  setToolboxCsvStreamingEnabled,
   ToolboxCsvCancelledError,
   ToolboxCsvPass,
   hasExcelContainerMagic,

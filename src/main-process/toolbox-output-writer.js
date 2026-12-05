@@ -1473,6 +1473,26 @@ async function validateGeneratedWorkbook(
   };
 }
 
+// 写出反压的水位（每个输出文件各算各的）：未被压缩与落盘取走的数据超过高水位时，读取在批边界暂停，
+//   等它回落到低水位再继续。留一段低水位是为了让压缩线程在读取恢复后仍有数据可做，不必交替空等。
+const OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES = 8 * 1024 ** 2;
+const OUTPUT_BACKPRESSURE_LOW_WATER_BYTES = 2 * 1024 ** 2;
+
+// 生成批边界钩子：没有输出超过高水位时返回 undefined（读取不等待），否则返回等待回落的 Promise。
+function createOutputBackpressureHook(getWriters, {
+  highWaterBytes = OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES,
+  lowWaterBytes = OUTPUT_BACKPRESSURE_LOW_WATER_BYTES
+} = {}) {
+  return () => {
+    let waiting = null;
+    for (const writer of getWriters()) {
+      if (!writer || typeof writer.waitOutputBelow !== 'function') continue;
+      if (writer.pendingOutputBytes > highWaterBytes) (waiting || (waiting = [])).push(writer.waitOutputBelow(lowWaterBytes));
+    }
+    return waiting ? Promise.all(waiting) : undefined;
+  };
+}
+
 function createToolboxOutputWriter({
   savePath,
   normalizedHeaders,
@@ -1487,10 +1507,12 @@ function createToolboxOutputWriter({
   outputId = null,
   memoryConfig = null,
   privateDirectory = null,
-  boundedOutput = false
+  boundedOutput = false,
+  // 只计量、不按预算拒绝：emitRow 仍是同步的，调用方在读取的批边界用 waitOutputBelow 等待落盘追上。
+  outputBackpressure = false
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
-  if (boundedOutput && require('exceljs/package.json').version !== '4.4.0') {
+  if ((boundedOutput || outputBackpressure) && require('exceljs/package.json').version !== '4.4.0') {
     throw new ToolboxOutputValidationError('ExcelJS 版本变化，需要重新验证流式输出');
   }
   if (!Array.isArray(normalizedHeaders) || normalizedHeaders.length === 0) {
@@ -1599,9 +1621,12 @@ function createToolboxOutputWriter({
     useSharedStrings: false
   });
   writer.lastModifiedBy = WATERMARK_AUTHOR;
-  let flow = boundedOutput ? installBoundedWorkbookStreams(writer, {
+  let flow = (boundedOutput || outputBackpressure) ? installBoundedWorkbookStreams(writer, {
     maxInFlightBytes: memoryConfig ? memoryConfig.maxInFlightBytes : 8 * 1024 ** 2,
-    maxSingleRecordBytes: memoryConfig ? memoryConfig.maxSingleRecordBytes : 4 * 1024 ** 2
+    maxSingleRecordBytes: memoryConfig ? memoryConfig.maxSingleRecordBytes : 4 * 1024 ** 2,
+    rejectOverBudget: !!boundedOutput,
+    // 逐行等待的有界模式保持逐条转交（预算按单条计）；只计量的模式把逐行文本攒成块再交给压缩。
+    coalesceChars: boundedOutput ? 0 : 64 * 1024
   }) : null;
   let flowStats = null;
 
@@ -1705,6 +1730,11 @@ function createToolboxOutputWriter({
       checkExecutionMemory(memoryConfig);
     },
     get bufferStats() { return flow ? flow.snapshot() : flowStats; },
+    // 已交给输出流、尚未被压缩与落盘取走的字节数；未启用计量时恒为 0。
+    get pendingOutputBytes() { return flow ? flow.snapshot().pendingBytes : 0; },
+    async waitOutputBelow(limitBytes) {
+      if (flow) await flow.waitBelow(limitBytes);
+    },
     get dataRowCount() {
       return dataRowCount;
     },
@@ -1828,6 +1858,8 @@ async function writeToolboxRows({
 module.exports = {
   DEFAULT_STYLE_BUDGETS,
   MAX_DATA_ROWS_PER_SHEET,
+  OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES,
+  OUTPUT_BACKPRESSURE_LOW_WATER_BYTES,
   WARNING_SAMPLE_LIMIT,
   ToolboxOutputValidationError,
   applyExcelJsStyle,
@@ -1835,6 +1867,7 @@ module.exports = {
   applySheetLayout,
   countStyleComponents,
   createFallbackOutputRegistry,
+  createOutputBackpressureHook,
   createToolboxOutputWriter,
   createToolboxWarningCollector,
   defaultProjectCell,

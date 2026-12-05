@@ -15,6 +15,9 @@ const {
   assertBiff8OverlayMatchesProjection
 } = require('./biff8-overlay');
 
+// 调用方提供批边界钩子时，每这么多行调用一次。
+const BIFF8_BATCH_ROWS = 2000;
+
 class ToolboxBiff8PassError extends Error {
   constructor(code, message, detailLines = []) {
     super(message);
@@ -277,6 +280,8 @@ class ToolboxBiff8Pass {
     }
 
     this.scanActive = true;
+    // 有批边界钩子时扫描转为异步，scanActive 要保持到异步部分结束。
+    let deferred = false;
     try {
       const { publicSheet, overlaySheet, sheetJs } = selected;
       const onSheetMeta = typeof options.onSheetMeta === 'function' ? options.onSheetMeta : null;
@@ -315,7 +320,7 @@ class ToolboxBiff8Pass {
       ])).sort((left, right) => left - right);
       let explicitCellCount = 0;
       let maxColumnIndex = -1;
-      for (const rowIndex of logicalRowIndexes) {
+      const emitRowAt = (rowIndex) => {
         const overlayRow = resolveBiff8RowForOutput(
           explicitRowsByIndex.get(rowIndex),
           overlaySheet.defaultRow,
@@ -375,16 +380,39 @@ class ToolboxBiff8Pass {
           sourceSheet: overlaySheet.name
         });
         if (onRow) onRow(row, sheetMeta);
-      }
-      return {
+      };
+      const summary = () => ({
         sheetMeta,
         rowCount: logicalRowIndexes.length,
         explicitCellCount,
         maxColumnIndex,
         cancelled: false
-      };
+      });
+      const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
+      if (afterBatch) {
+        deferred = true;
+        return (async () => {
+          try {
+            let emitted = 0;
+            for (const rowIndex of logicalRowIndexes) {
+              emitRowAt(rowIndex);
+              emitted += 1;
+              if (emitted % BIFF8_BATCH_ROWS === 0) {
+                const waiting = afterBatch();
+                // eslint-disable-next-line no-await-in-loop
+                if (waiting) await waiting;
+              }
+            }
+            return summary();
+          } finally {
+            this.scanActive = false;
+          }
+        })();
+      }
+      for (const rowIndex of logicalRowIndexes) emitRowAt(rowIndex);
+      return summary();
     } finally {
-      this.scanActive = false;
+      if (!deferred) this.scanActive = false;
     }
   }
 

@@ -35,19 +35,20 @@ const WORKER_MAX_OLD_GEN_MB = 4096;
 
 // V8 强杀（堆到达 resourceLimits）时 Node 只给英文 ERR_WORKER_OUT_OF_MEMORY；Worker 内监控来不及
 //   停下时在此归一为与 ToolboxWorkerMemoryLimitError 相同的中文提示。保留原 code 与 cause 供定位。
-function explainWorkerError(err, resourceLimits) {
+function explainWorkerError(err, resourceLimits, op) {
   if (!err || err.code !== 'ERR_WORKER_OUT_OF_MEMORY') return err;
   const limitMb = resourceLimits && resourceLimits.maxOldGenerationSizeMb;
   const explained = new Error('文件数据量过大，超出处理能力', { cause: err });
   explained.code = err.code;
   explained.detailLines = [
     `处理过程中超出后台任务${limitMb ? `约 ${limitMb} MB 的` : '的'}内存上限，任务已停止，源文件未被修改。`,
-    '请拆分文件后分批重试。'
+    op === 'mergeFiles' ? '请减少一次合并的文件数，或拆分文件后分批重试。' : '请拆分文件后分批重试。'
   ];
   return explained;
 }
 
-// dispatch 一次大文件拆分作业（scanFields / exportFilter / exportMultiFilters 通用）。
+// dispatch 一次工具箱 worker 作业（scanFields / exportFilter / exportMultiFilters / mergeFiles 通用）。
+//   名称沿用「大文件拆分」：v3.2.26 起普通文件的拆分导出与合并表格（mergeFiles）也经此派发。
 //   入参（对象）：
 //     op           string                            作业类型（worker 内分派到对应 T3 纯逻辑）
 //     filePath     string                           源 .xlsx 绝对路径
@@ -55,6 +56,8 @@ function explainWorkerError(err, resourceLimits) {
 //     values       string[]?                        exportFilter 的选中值集合
 //     savePath     string?                          exportFilter 的输出临时 .xlsx 路径
 //     groups       Object[]?                        exportMultiFilters 的 1-8 个输出分组
+//     filePaths    string[]?                        mergeFiles 的输入文件（按合并顺序）
+//     sheetBaseName string?                         mergeFiles 的输出 sheet 基名
 //     onProgress   ((payload) => void)?             进度回调（v1 无 UI，最终接 activity log；OPEN-3）
 //     onLog        ((entry) => void)?               日志条目透传（调用方决定落库 domain）
 //   返回：{ promise, closed, cancel }
@@ -71,6 +74,8 @@ function dispatchLargeSplit({
   values,
   savePath,
   groups,
+  filePaths,
+  sheetBaseName,
   privateDirectory,
   maxValues,
   maxValueBytes,
@@ -79,7 +84,9 @@ function dispatchLargeSplit({
   inputKind,
   batchContext,
   onProgress,
-  onLog
+  onLog,
+  // 作业成功时收到 worker 回传的资源统计（内存峰值、堆上限、耗时）；回调抛错不影响结果。
+  onStats
 }) {
   let worker = null;
   let settled = false;
@@ -143,6 +150,9 @@ function dispatchLargeSplit({
         return;
       }
       if (msg.type === 'done') {
+        if (typeof onStats === 'function' && msg.stats && typeof msg.stats === 'object') {
+          try { onStats(msg.stats); } catch (_e) { /* swallow */ }
+        }
         finish(resolve, msg.result);
         return;
       }
@@ -153,14 +163,14 @@ function dispatchLargeSplit({
       }
     });
 
-    worker.on('error', (err) => finish(reject, explainWorkerError(err, resourceLimits)));
+    worker.on('error', (err) => finish(reject, explainWorkerError(err, resourceLimits, op)));
     worker.on('exit', (code) => {
       resolveClosed(Object.freeze({ spawned: true, exitCode: code }));
       if (cancelTimer) clearTimeout(cancelTimer);
       if (settled) return;
       // 未 settled 的非零退出 → 失败（settle 后的 terminate 退出忽略）。
       settled = true;
-      reject(new Error(`工具箱大文件拆分 worker 异常退出（code=${code}）`));
+      reject(new Error(`工具箱${op === 'mergeFiles' ? '合并' : '大文件拆分'} worker 异常退出（code=${code}）`));
     });
 
     try {
@@ -173,6 +183,8 @@ function dispatchLargeSplit({
         values,
         savePath,
         groups,
+        filePaths,
+        sheetBaseName,
         privateDirectory,
         maxValues,
         maxValueBytes,
