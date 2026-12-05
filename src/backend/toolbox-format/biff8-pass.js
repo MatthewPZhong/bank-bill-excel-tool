@@ -403,6 +403,11 @@ class ToolboxBiff8Pass {
                 if (waiting) await waiting;
               }
             }
+            // 不足一批的尾批也要检查：由许多小工作表组成的工作簿否则一次都不会调用钩子。
+            if (emitted % BIFF8_BATCH_ROWS !== 0) {
+              const waiting = afterBatch();
+              if (waiting) await waiting;
+            }
             return summary();
           } finally {
             this.scanActive = false;

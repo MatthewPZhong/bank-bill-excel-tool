@@ -24536,20 +24536,38 @@ function recordToolboxWorkerStats(label) {
   };
 }
 
-// 记录失败并返回与 toolboxFailureResult 相同的失败结果。
+// 写入日志的失败原因：界面文案里引号内的内容（字段名、取值、文件与工作表名）替换为省略号。
+//   没有表头的文件会把第一行数据当作表头，字段名本身就可能是账号或金额。
+function toolboxLogSafeReason(message) {
+  return String(message || '')
+    .replace(/「[^」]*」/g, '「…」')
+    .replace(/“[^”]*”/g, '“…”')
+    .replace(/"[^"]*"/g, '"…"')
+    .replace(/'[^']*'/g, '\'…\'')
+    // 未加引号的绝对路径（含文件名）：从路径起到行尾整段省略，文件名里可能有空格，不按空白切。
+    .replace(/(^|[\s:：(（])(?:[A-Za-z]:[\\/]|\\\\|\/)[^\n]*/g, '$1〈路径〉')
+    .slice(0, 200);
+}
+
+// 记录失败并返回与 toolboxFailureResult 相同的失败结果。界面上的明细行（表头、字段名、取值）只回给界面，
+//   不写入日志；日志只留脱敏后的原因、错误类型与代码、耗时、明细行数，以及保留现场用的恢复路径。
 function reportToolboxFailure(label, error, startedAt, level = 'error') {
   const result = toolboxFailureResult(error);
   try {
+    const recoveryLines = result.detailLines.filter((line) => String(line).startsWith('恢复路径：'));
+    const hiddenLineCount = result.detailLines.length - recoveryLines.length;
     appendActivityLogEntry({
       level,
       source: 'main',
       domain: 'toolbox',
       message: `工具箱${label}失败`,
       details: [
-        `原因：${result.message}`,
+        `原因：${toolboxLogSafeReason(result.message)}`,
+        ...(error && typeof error.name === 'string' && error.name && error.name !== 'Error' ? [`错误类型：${error.name}`] : []),
         ...(result.code ? [`错误代码：${result.code}`] : []),
         ...(Number.isFinite(startedAt) ? [`耗时：${Date.now() - startedAt} 毫秒`] : []),
-        ...result.detailLines.slice(0, 10)
+        ...(hiddenLineCount > 0 ? [`界面明细 ${hiddenLineCount} 行未写入日志`] : []),
+        ...recoveryLines.slice(0, 10)
       ]
     });
   } catch (_error) { /* 日志失败不覆盖原始失败结果 */ }
@@ -26652,10 +26670,11 @@ if (crashObservabilityEnabled) {
   installProcessMonitors({ processRef: process, appendRecord: appendCrashRecord });
   installProcessGoneMonitors({ app, appendRecord: appendCrashRecord, stderr: process.stderr });
   startLocalCrashReporter({ crashReporter, appendRecord: appendCrashRecord, stderr: process.stderr });
-  // 正常退出（含 app.exit）清除会话标记；崩溃或被强制结束时标记留下，下次启动据此记录。
-  const clearCrashSession = () => { if (crashSession) crashSession.clear(); };
-  app.on('quit', clearCrashSession);
-  process.on('exit', clearCrashSession);
+  // 退出码为 0 的退出清除会话标记；崩溃、被强制结束或以非零退出码结束（如启动失败后 app.exit(1)）时
+  //   标记留下，下次启动据此记录。quit 与 exit 都会触发，以先到的退出码为准。
+  const finishCrashSession = (exitCode) => { if (crashSession) crashSession.finish(exitCode); };
+  app.on('quit', (_event, exitCode) => finishCrashSession(exitCode));
+  process.on('exit', (exitCode) => finishCrashSession(exitCode));
 }
 
 if (hasSingleInstanceLock) app.whenReady()

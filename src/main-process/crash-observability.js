@@ -175,7 +175,10 @@ function formatSize(bytes) {
 }
 
 // 启动时调用：上次的会话标记仍在则记录「上次运行未正常结束」，随后写入本次标记。
-// 返回 { previous, clear }；clear 只清除本进程写入的标记。
+// 返回 { previous, clear, finish, markerPath }：
+//   - finish(exitCode) 供退出事件调用，第一次调用即定结果：退出码为 0（或拿不到退出码）才清除标记；
+//     非零退出（如启动失败后 app.exit(1)）保留标记并把退出码写进去，下次启动照常记录。
+//   - clear() 无条件清除。两者都只动本进程写入的标记。
 function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, version, appendRecord, stderr, now = () => new Date() }) {
   const markerPath = path.join(userDataDirectory, SESSION_MARKER_FILE);
   const previous = readSessionMarker(fsImpl, markerPath);
@@ -193,7 +196,9 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
         ...(previous.startedAt ? [`上次启动时间：${String(previous.startedAt)}`] : []),
         ...(previous.version ? [`上次版本：${String(previous.version)}`] : []),
         ...(previous.pid ? [`上次进程号：${String(previous.pid)}`] : []),
-        '可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。',
+        ...(Number.isInteger(previous.exitCode)
+          ? [`上次退出码：${previous.exitCode}`, '可能原因：程序启动或运行失败后自行退出，请对照上次运行的 error 日志。']
+          : ['可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。']),
         '请对照同一天日志里最后一条「开始」而没有对应「成功 / 失败」的操作。',
         dumps.length > 0
           ? `期间新增崩溃转储 ${dumps.length} 个：${dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
@@ -203,9 +208,11 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
     });
   }
   let written = false;
+  let marker = null;
   try {
     fsImpl.mkdirSync(userDataDirectory, { recursive: true });
-    fsImpl.writeFileSync(markerPath, JSON.stringify({ pid, version, startedAt: now().toISOString() }));
+    marker = { pid, version, startedAt: now().toISOString() };
+    fsImpl.writeFileSync(markerPath, JSON.stringify(marker));
     written = true;
   } catch (error) {
     safeRecord(appendRecord, stderr, {
@@ -226,7 +233,19 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
       if (current && current.pid === pid) fsImpl.rmSync(markerPath, { force: true });
     } catch (_error) { /* 退出阶段不再处理 */ }
   };
-  return { previous, clear, markerPath };
+  const finish = (exitCode) => {
+    if (!written || cleared) return;
+    if (!Number.isInteger(exitCode) || exitCode === 0) {
+      clear();
+      return;
+    }
+    cleared = true;
+    try {
+      const current = readSessionMarker(fsImpl, markerPath);
+      if (current && current.pid === pid) fsImpl.writeFileSync(markerPath, JSON.stringify({ ...marker, exitCode }));
+    } catch (_error) { /* 写不进去也没关系：标记本身仍在 */ }
+  };
+  return { previous, clear, finish, markerPath };
 }
 
 module.exports = {

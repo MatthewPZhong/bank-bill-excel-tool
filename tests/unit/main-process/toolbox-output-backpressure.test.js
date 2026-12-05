@@ -254,7 +254,7 @@ async function scanXlsx(xml, chunkSize, extra = {}) {
   registry.bindXf(0, {});
   const rows = [];
   const summary = await scanXlsxSheet({
-    zip: { openReadStream(_entry, callback) { callback(null, Readable.from(chunks)); } },
+    zip: { openReadStream(_entry, callback) { callback(null, extra.makeStream ? extra.makeStream(chunks) : Readable.from(chunks)); } },
     sheetEntry: { fileName: 'xl/worksheets/sheet1.xml' },
     sheet: { name: 'S', sheetIndex: 0, state: 'visible' },
     sourceFile: 'fixture.xlsx',
@@ -298,6 +298,44 @@ test('XLSX 扫描：钩子同步抛错或 Promise 拒绝都使扫描以该错误
   assert.equal(calls, 3, '失败后不再读取后续块');
 });
 
+// 所有块与结束标记都已在缓冲里的流：读走最后一块时流即宣告结束，pause 挡不住随后的 end。
+function drainedStream(chunks) {
+  const stream = new Readable({ read() {} });
+  for (const chunk of chunks) stream.push(chunk);
+  stream.push(null);
+  return stream;
+}
+
+test('XLSX 扫描：最后一块的钩子还没完成时流已结束，扫描等钩子完成才结束，钩子拒绝则扫描失败', async () => {
+  const xml = sheetXml(200);
+  const baseline = await scanXlsx(xml, 256);
+  let calls = 0;
+  let lastHookDone = false;
+  const waited = await scanXlsx(xml, 256, {
+    makeStream: drainedStream,
+    afterBatch: () => {
+      calls += 1;
+      const mine = calls;
+      return sleep(5).then(() => { if (mine === baseline.chunkCount) lastHookDone = true; });
+    }
+  });
+  assert.equal(calls, baseline.chunkCount);
+  assert.equal(lastHookDone, true, '扫描结束时最后一块的钩子已经完成');
+  assert.deepEqual(waited.rows, baseline.rows);
+  assert.deepEqual(waited.summary, baseline.summary);
+
+  const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  let rejectCalls = 0;
+  await assert.rejects(scanXlsx(xml, 256, {
+    makeStream: drainedStream,
+    afterBatch: () => {
+      rejectCalls += 1;
+      return rejectCalls === baseline.chunkCount ? sleep(5).then(() => { throw boom; }) : undefined;
+    }
+  }), { code: 'ENOSPC' });
+  assert.equal(rejectCalls, baseline.chunkCount, '拒绝发生在最后一块的钩子里');
+});
+
 function createXls(dir, rowCount) {
   const filePath = path.join(dir, `rows-${rowCount}.xls`);
   const data = [['序号', '分组']];
@@ -307,6 +345,36 @@ function createXls(dir, rowCount) {
   XLSX.writeFile(workbook, filePath, { bookType: 'biff8' });
   return filePath;
 }
+
+test('XLS 扫描：每张表不足一批的尾批也调用钩子并等待（许多小工作表的工作簿）', async () => {
+  const filePath = path.join(tempDir(), 'small-sheets.xls');
+  const workbook = XLSX.utils.book_new();
+  for (let sheet = 1; sheet <= 3; sheet += 1) {
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['序号'], [sheet], [sheet + 10]]), `S${sheet}`);
+  }
+  XLSX.writeFile(workbook, filePath, { bookType: 'biff8' });
+  const pass = await openToolboxBiff8Pass(filePath);
+  try {
+    let rowsSeen = 0;
+    const seenAtCall = [];
+    let waitedRows = null;
+    for (let sheet = 0; sheet < 3; sheet += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await pass.scanSheet(sheet, {
+        onRow: () => { rowsSeen += 1; },
+        afterBatch: () => {
+          seenAtCall.push(rowsSeen);
+          if (seenAtCall.length !== 1) return undefined;
+          return sleep(1).then(() => { waitedRows = rowsSeen; });
+        }
+      });
+      if (sheet === 0) assert.equal(waitedRows, 3, '第一张表的扫描等到钩子完成才结束');
+    }
+    assert.deepEqual(seenAtCall, [3, 6, 9]);
+    const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    await assert.rejects(pass.scanSheet(0, { afterBatch: () => Promise.reject(boom) }), { code: 'ENOSPC' });
+  } finally { await pass.close(); }
+});
 
 test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调用一次并等待，结果相同', async () => {
   const filePath = createXls(tempDir(), 4500);
@@ -339,7 +407,7 @@ test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调�
   assert.equal(typeof scanning.then, 'function');
   assert.throws(() => pass.scanSheet(0, {}), /不允许并发扫描/, '异步扫描未结束前仍占用 pass');
   const summary = await scanning;
-  assert.deepEqual(seenAtCall, [2000, 4000]);
+  assert.deepEqual(seenAtCall, [2000, 4000, 4501], '满批各一次，尾批一次');
   assert.equal(summary.rowCount, 4501);
   assert.deepEqual(rows, baseline.rows);
   assert.doesNotThrow(() => pass.scanSheet(0, {}), '结束后可再次扫描');
@@ -350,7 +418,7 @@ test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调�
   await pass.close();
 });
 
-test('CSV 整文件读取路径：每 2000 行调用一次钩子并等待', async () => {
+test('CSV 整文件读取路径：每 2000 行调用一次钩子并等待，不足一批的尾批也调用', async () => {
   const filePath = path.join(tempDir(), 'materialized.csv');
   fs.writeFileSync(filePath, `H1,H2\n${'a,1\n'.repeat(4500)}`);
   // 低内存档上限内的 CSV 走整文件读取。
@@ -366,9 +434,21 @@ test('CSV 整文件读取路径：每 2000 行调用一次钩子并等待', asyn
       return undefined;
     }
   });
-  assert.deepEqual(seenAtCall, [2000, 4000]);
+  assert.deepEqual(seenAtCall, [2000, 4000, 4501]);
   assert.equal(summary.rowCount, 4501);
   pass.close();
+
+  // 不足一批的小文件：合并许多小文件时每个文件至少检查一次，并等钩子完成。
+  const small = path.join(tempDir(), 'small.csv');
+  fs.writeFileSync(small, 'H1,H2\na,1\nb,2\n');
+  const smallPass = await openToolboxCsvPass(small, { csvMaxSourceBytes: 1024 * 1024 });
+  let smallRows = 0;
+  let waitedAt = null;
+  await smallPass.scanSheet(0, { onRow: () => { smallRows += 1; }, afterBatch: () => sleep(1).then(() => { waitedAt = smallRows; }) });
+  assert.equal(waitedAt, 3);
+  const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  await assert.rejects(smallPass.scanSheet(0, { afterBatch: () => Promise.reject(boom) }), { code: 'ENOSPC' });
+  smallPass.close();
 });
 
 // ── 导出 / 合并：开启反压与读取选项后结果不变 ─────────────────────────────────────

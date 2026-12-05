@@ -25,9 +25,15 @@ const CSV_STREAM_CHUNK_BYTES = 1024 * 1024;
 const CSV_MATERIALIZED_BATCH_ROWS = 2000;
 let csvStreamingEnabled = true;
 
-// 排查用开关：关闭后普通档回到整文件读取（与 v3.2.25 及更早版本相同）。只影响之后新打开的 pass。
+// 代码级回退与测试用开关（生产代码不调用）：关闭后普通档回到整文件读取（与 v3.2.25 及更早版本相同）。
+//   只影响之后新打开的 pass；模块级状态每个线程各一份，回退时要在实际读取的线程（worker）里关闭。
+//   关闭后按行拆分对 CSV 恢复 64 MiB 上限（toolbox-row-split/contracts.js 的 assertSourceBudget）。
 function setToolboxCsvStreamingEnabled(enabled) {
   csvStreamingEnabled = enabled !== false;
+}
+
+function isToolboxCsvStreamingEnabled() {
+  return csvStreamingEnabled;
 }
 
 class ToolboxCsvCancelledError extends Error {
@@ -248,6 +254,11 @@ class ToolboxCsvPass {
             if (waiting) await waiting;
           }
         }
+        // 不足一批的尾批也要检查：合并许多小文件时否则一次都不会调用钩子。
+        if (afterBatch && this.rows.length % CSV_MATERIALIZED_BATCH_ROWS !== 0) {
+          const waiting = afterBatch();
+          if (waiting) await waiting;
+        }
       }
 
       return {
@@ -291,10 +302,16 @@ class ToolboxCsvPass {
           const grown = Buffer.allocUnsafe(buffer.length * 2);
           buffer.copy(grown, 0, 0, filled);
           buffer = grown;
+        } else if (buffer.length > this.chunkBytes && filled < this.chunkBytes) {
+          // 超长的无 ASCII 字段已经交出去：缩回标准大小，不让扩容后的缓冲一直留着。
+          const shrunk = Buffer.allocUnsafe(this.chunkBytes);
+          buffer.copy(shrunk, 0, 0, filled);
+          buffer = shrunk;
         }
         let read;
         try {
-          read = fs.readSync(fd, buffer, filled, Math.min(buffer.length - filled, remaining), position);
+          // 每次最多读一块：缓冲扩容过也不放大后续批次（批边界钩子按批检查写出水位）。
+          read = fs.readSync(fd, buffer, filled, Math.min(this.chunkBytes, buffer.length - filled, remaining), position);
         } catch (error) {
           throw readFailure(error);
         }
@@ -401,6 +418,7 @@ async function openToolboxCsvPass(filePath, options = {}) {
 module.exports = {
   CSV_SHEET_NAME,
   CSV_STREAM_CHUNK_BYTES,
+  isToolboxCsvStreamingEnabled,
   setToolboxCsvStreamingEnabled,
   ToolboxCsvCancelledError,
   ToolboxCsvPass,

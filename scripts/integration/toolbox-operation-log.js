@@ -1,7 +1,8 @@
 'use strict';
 // 工具箱操作留痕：合并、按字段值拆分、多文件拆分在开始时各记一条「开始」，失败与 0 命中各记一条「失败」。
 //   程序闪退后只能靠日志里「有开始、没有成功或失败」的那条定位出事的操作，所以开始记录必须先于生成写入；
-//   开始记录只含规模与内存，不含源路径、字段名与取值。
+//   开始记录只含规模与内存，不含源路径、字段名与取值；失败记录只含脱敏后的原因、错误类型与代码、耗时，
+//   界面上的明细行（表头、字段名、取值）不写入日志。
 //   执行 Main 原始 prepare / execute 与真实生成、发布（夹具见 tests/helpers/toolbox-main-handlers.js），只把日志函数换成收集器。
 // 用法：node scripts/integration/toolbox-operation-log.js
 const assert = require('node:assert/strict');
@@ -131,20 +132,48 @@ check('资源记录日志自身抛错：不影响经真实 worker 的生成结�
   assert.equal(result.status, 'success', JSON.stringify(result));
 });
 
-check('字段不存在：记一条 error 级「失败」，含原因、耗时与界面上的明细行', async () => {
+check('字段不存在：记一条 error 级「失败」，原因里的字段名被省略，界面文案不变', async () => {
   const { records, env, run } = prepare('single');
-  const { result } = await run('toolbox:split:export', singlePayload(env, '不存在的字段', ['x']));
+  const missingField = '不存在的敏感字段';
+  const { result } = await run('toolbox:split:export', singlePayload(env, missingField, ['x']));
   assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.ok(result.message.includes(missingField), '界面上的失败文案仍带字段名');
   startRecord(records, '拆分表格');
   const failure = failureRecord(records, '拆分表格', 'error');
-  assert.equal(failure.details[0], `原因：${result.message}`);
-  // 该错误不带 code：日志里不出现空的「错误代码」行，界面上的明细行原样跟在后面。
+  assert.equal(failure.details[0], '原因：源文件中找不到字段「…」');
+  assert.match(failure.details[1], /^错误类型：\w+Error$/);
+  // 该错误不带 code：日志里不出现空的「错误代码」行。
   assert.equal(result.code, undefined);
   assert.equal(failure.details.some((line) => line.startsWith('错误代码：')), false);
-  assert.match(failure.details[1], /^耗时：\d+ 毫秒$/);
-  assert.deepEqual(failure.details.slice(2), result.detailLines.slice(0, 10));
+  assert.match(failure.details[2], /^耗时：\d+ 毫秒$/);
+  assert.equal(failure.details.join('\n').includes(missingField), false);
   assert.deepEqual(messages(records), ['工具箱拆分表格开始', '工具箱拆分表格失败']);
   assert.deepEqual(fs.readdirSync(env.output), [], '失败后输出目录不留文件');
+});
+
+check('合并表头不一致：界面明细带两份表头，日志只记行数，不含表头、文件名与路径', async () => {
+  const env = setup((fn) => cleanups.push(fn));
+  // 没有表头的文件会把第一行数据当作表头：表头行本身就可能是账号与金额。
+  const other = path.join(path.dirname(env.source), '另一份敏感文件名.csv');
+  fs.writeFileSync(env.source, '6222020000000001,1888.66\n6222020000000002,2.00\n');
+  fs.writeFileSync(other, '6222020000000003,9777.55\n6222020000000004,4.00\n');
+  const records = [];
+  const { run } = loadHandlers(env, {
+    showImportOpenDialog: async (scopeName) => ({ canceled: false,
+      filePaths: scopeName === 'toolbox' ? [env.source, other] : [env.output] }),
+    appendActivityLogEntry: (entry) => { records.push(entry); }
+  });
+  const { result } = await run('toolbox:merge', undefined);
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.ok(result.detailLines.some((line) => line.includes('6222020000000003')), '界面明细仍带表头');
+  const failure = failureRecord(records, '合并表格', 'error');
+  const text = failure.details.join('\n');
+  for (const secret of ['6222020000000001', '6222020000000003', '1888.66', '9777.55',
+    path.basename(env.source), path.basename(other), env.root]) {
+    assert.equal(text.includes(secret), false, `失败记录不应包含「${secret}」：${text}`);
+  }
+  assert.equal(failure.details[0], '原因：文件「…」/ sheet「…」 的表头与 文件「…」/ sheet「…」 不一致，无法合并');
+  assert.ok(failure.details.includes(`界面明细 ${result.detailLines.length} 行未写入日志`), text);
 });
 
 check('0 命中：记一条 warning 级「失败」，不生成文件', async () => {

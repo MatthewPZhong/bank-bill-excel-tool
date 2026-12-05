@@ -6,6 +6,7 @@ const path = require('node:path');
 const { normalizeSourceSnapshot } = require('../archive-center/source-snapshot');
 const { normalizeSplitOutputFileName } = require('../toolbox-multi-split');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
+const { isToolboxCsvStreamingEnabled } = require('../../backend/toolbox-format/csv-pass');
 
 const ROWS_ACTION = 'toolbox:split-rows';
 const MAX_ROW_SPLIT_FILES = 1000;
@@ -94,9 +95,15 @@ function assertSourceBudget(filePath) {
   // BIFF（XLS）reader 会把原始表整份读入；XLSX 与 CSV（v3.2.26 起分块读取，见 csv-pass.js）使用流式 reader。
   // 在 reader 分配前限制外部 Buffer，Worker 自身另有 V8 堆硬上限。
   // CSV 不再受此上限约束；低内存档的 CSV 仍由 LOW_MEMORY_CSV_MAX_BYTES 在读取时拒绝。
-  if (detectToolboxInputKind(filePath) === 'xls') {
+  // 分块读取被开关关闭（代码级回退）时 CSV 又会整份读入，上限随之恢复。
+  const kind = detectToolboxInputKind(filePath);
+  if (kind === 'xls') {
     assert(fs.statSync(filePath).size <= ROWS_BUDGETS.maxMaterializedSourceBytes,
       'XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
+      'TOOLBOX_ROWS_SOURCE_BUDGET');
+  } else if (kind === 'csv' && !isToolboxCsvStreamingEnabled()) {
+    assert(fs.statSync(filePath).size <= ROWS_BUDGETS.maxMaterializedSourceBytes,
+      'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
       'TOOLBOX_ROWS_SOURCE_BUDGET');
   }
 }

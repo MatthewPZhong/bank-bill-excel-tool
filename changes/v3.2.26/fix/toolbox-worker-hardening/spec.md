@@ -3,7 +3,7 @@
 > status: apply（已实现并通过本机 `npm run release-check`；未合入 release，Windows 打包版未验证）
 > owner: pzhong1212
 > created: 2026-12-03
-> updated: 2026-12-03
+> updated: 2026-12-04
 > 目标版本：v3.2.26（暂定，发版时按 weekly-release 调整）
 > 适用分支：`fix/toolbox-worker-hardening`
 > 分支基线：正式标签 `v3.2.25`（`35cba8c6`）
@@ -47,9 +47,9 @@
 | 编号 | 决策 | 依据 |
 |---|---|---|
 | D1 | 主进程异常只用 `uncaughtExceptionMonitor` 旁听，不注册 `uncaughtException` | 注册后者会让 Electron 不再弹默认报错框，改变现有行为 |
-| D2 | 用会话标记（`{userData}/session-marker.json`）发现异常退出：启动写、正常退出删，下次启动发现残留即记 error | 主进程内存耗尽或原生崩溃时没有任何 JS 钩子可用 |
+| D2 | 用会话标记（`{userData}/session-marker.json`）发现异常退出：启动写、退出码为 0 的退出删（非零退出保留并记下退出码），下次启动发现残留即记 error | 主进程内存耗尽或原生崩溃时没有任何 JS 钩子可用 |
 | D3 | 启用本地崩溃转储（`crashReporter.start({ uploadToServer: false })`），不上传，启动时只保留最近 5 个 | 转储含进程内存片段，不出本机；数量受控 |
-| D4 | 合并、拆分 execute 开头各记一条「开始」（规模与内存，不含路径、字段名、取值），失败与 0 命中记「失败」 | 闪退后「有开始、没有成功或失败」的那条就是出事的操作；日志不记业务数据 |
+| D4 | 合并、拆分 execute 开头各记一条「开始」（规模与内存，不含路径、字段名、取值），失败与 0 命中记「失败」（脱敏后的原因、错误类型与代码、耗时；界面明细行不写入日志，只记行数） | 闪退后「有开始、没有成功或失败」的那条就是出事的操作；日志不记业务数据——合并表头不一致的明细是整行表头，没有表头的文件即交易数据 |
 | D5 | 普通文件的拆分导出与合并表格走现有 legacy worker 通道（`dispatchLargeSplit`），不启用 managed 入口 | managed 入口要改执行基线、生产门禁与策略自述，超出本次范围 |
 | D6 | 只换生成位置：`shouldUseLargeChannel` 三段结构、发布 kind、临时目录位置与清理、0 命中文案、IPC 返回契约都不变 | 把行为变化限制在「谁来执行生成」 |
 | D7 | 普通档 CSV 改为分块读取 + 增量解析；`readers.js` 的 `parseCsvText` 函数体不改，新增独立的增量解析器并用差分测试保证同一文本结果相同 | 网银账单等资金流程仍用整文件解析，零行为变化 |
@@ -74,7 +74,7 @@
 
 - 代码：`src/main.js`（崩溃留痕安装、工具箱开始 / 失败日志、三处生成改为派发）、`src/main-process/crash-observability.js`（新增）、`src/main-process/toolbox-large-split-dispatch.js`、`src/backend/toolbox-xlsx-stream/large-split-worker.js`、`src/backend/toolbox-xlsx-stream/merge-files.js`（新增）、`src/backend/file-service/csv-row-parser.js`（新增）、`src/backend/toolbox-format/csv-pass.js`、`src/main-process/toolbox-row-split/contracts.js`，以及导出内存有界涉及的读写模块（见 TechDoc）。
 - 数据：不改数据库结构与迁移；不改归档、发布与对账口径。输出文件内容与改动前逐格相同（集成脚本与同线程结果比对）。
-- 兼容：回滚即还原上述文件；`session-marker.json` 与转储目录残留无害。CSV 分块读取留有模块级开关 `setToolboxCsvStreamingEnabled(false)` 可切回整文件读取。
+- 兼容：回滚即还原上述文件；`session-marker.json` 与转储目录残留无害。CSV 分块读取留有模块级开关 `setToolboxCsvStreamingEnabled(false)` 可切回整文件读取（仅代码级回退与测试使用；关闭后按行拆分对 CSV 恢复 64 MiB 上限）。
 - 发布文档：`docs/USER_GUIDE.md` 按行模式上限说明、`rules/important-variables.md` 拆分 / 合并执行位置。
 
 ## 7. 验收

@@ -329,6 +329,22 @@ test('物化读取预算只约束 XLS：超过 64 MiB 时在启动 reader 和目
   assert.doesNotThrow(() => assertSourceBudget(source), '恰为 64 MiB 的 XLS 不拒绝');
 });
 
+test('分块读取被开关关闭（代码级回退）时 CSV 恢复 64 MiB 物化预算', (t) => {
+  const { setToolboxCsvStreamingEnabled } = require('../../../src/backend/toolbox-format/csv-pass');
+  const dir = fixture(t), source = path.join(dir, 'input.csv');
+  const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, 'a,b\n1,2\n');
+  fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
+  assert.doesNotThrow(() => assertSourceBudget(source), '默认分块读取：不拒绝');
+  setToolboxCsvStreamingEnabled(false);
+  try {
+    assert.throws(() => assertSourceBudget(source),
+      { code: 'TOOLBOX_ROWS_SOURCE_BUDGET', message: 'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试' });
+    fs.truncateSync(source, ROWS_BUDGETS.maxMaterializedSourceBytes);
+    assert.doesNotThrow(() => assertSourceBudget(source), '恰为 64 MiB 不拒绝');
+  } finally { setToolboxCsvStreamingEnabled(true); }
+});
+
 test('CSV 分块读取后不受 64 MiB 物化预算约束：超过上限的 CSV 进入目录选择', async (t) => {
   const dir = fixture(t), source = path.join(dir, 'input.csv');
   const fd = fs.openSync(source, 'w');

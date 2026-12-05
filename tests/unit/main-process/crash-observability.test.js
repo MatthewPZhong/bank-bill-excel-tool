@@ -203,6 +203,52 @@ test('会话标记：只清除本进程写入的标记；内容损坏也视为�
   assert.match(records[0].details.join('\n'), /期间没有新增崩溃转储/);
 });
 
+test('finish：退出码 0 或拿不到退出码时清除标记；非零退出保留并记下退出码，下次启动照常记录', (t) => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-session-finish-'));
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const records = [];
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: null,
+    appendRecord: (record) => records.push(record), stderr: { write() {} } };
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+
+  const clean = beginSession({ ...base, pid: 11, version: 'v' });
+  clean.finish(0);
+  assert.equal(fs.existsSync(markerPath), false, '退出码 0：标记被清除');
+
+  const unknown = beginSession({ ...base, pid: 12, version: 'v' });
+  unknown.finish(undefined);
+  assert.equal(fs.existsSync(markerPath), false, '拿不到退出码：按正常退出处理');
+  assert.equal(records.length, 0);
+
+  // 启动失败后 app.exit(1)：quit 与 exit 先后触发，以先到的退出码为准，后到的 0 不得把标记清掉。
+  const failed = beginSession({ ...base, pid: 13, version: 'v', now: () => new Date('2026-12-04T01:00:00.000Z') });
+  failed.finish(1);
+  failed.finish(0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerPath, 'utf8')),
+    { pid: 13, version: 'v', startedAt: '2026-12-04T01:00:00.000Z', exitCode: 1 });
+
+  const next = beginSession({ ...base, pid: 14, version: 'v' });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].message, '上次运行未正常结束');
+  assert.ok(records[0].details.includes('上次退出码：1'), records[0].details.join('\n'));
+  assert.equal(records[0].details.some((line) => line.includes('被强制结束')), false, '有退出码时不再猜测是崩溃');
+  next.finish(0);
+  assert.equal(fs.existsSync(markerPath), false);
+});
+
+test('finish 非零退出：标记已被其他实例改写时不覆盖', (t) => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-session-finish-other-'));
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: null,
+    appendRecord: () => {}, stderr: { write() {} } };
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+  const mine = beginSession({ ...base, pid: 21, version: 'v' });
+  const foreign = JSON.stringify({ pid: 22, version: 'v', startedAt: '2026-12-04T02:00:00.000Z' });
+  fs.writeFileSync(markerPath, foreign);
+  mine.finish(3);
+  assert.equal(fs.readFileSync(markerPath, 'utf8'), foreign);
+});
+
 test('会话标记写入失败只记 warning，clear 不抛错', (t) => {
   const userData = tempDir(t);
   const records = [];

@@ -377,6 +377,35 @@ test('分块读取的取消：扫描中置位后抛专用错误，之后可重�
   pass.close();
 });
 
+test('超过一块的无 ASCII 字段读完后，后续每批仍按标准块长交付，不随扩容后的缓冲放大', async () => {
+  const chunk = 64;
+  const giant = '长'.repeat(700); // 2100 字节、没有任何 ASCII 字节：缓冲要扩容到 4096 才切得开
+  const tailRows = 600;
+  const content = `H\n${giant}\n${'a,1\n'.repeat(tailRows)}`;
+  const filePath = createCsv('oversized-field.csv', content);
+  const baselinePass = await openMaterialized(filePath);
+  const expected = await scanValues(baselinePass);
+  baselinePass.close();
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: chunk });
+  assert.deepEqual(await scanValues(pass), expected, '读出的内容与整文件读取相同');
+  let rows = 0;
+  let giantAt = -1;
+  const deltas = [];
+  let previous = 0;
+  await pass.scanSheet(0, {
+    onRow: (row) => { rows += 1; if (row.cells[0].rawLexicalValue === giant) giantAt = rows; },
+    afterBatch: () => {
+      if (giantAt > 0 && previous >= giantAt) deltas.push(rows - previous);
+      previous = rows;
+    }
+  });
+  assert.equal(rows, tailRows + 2);
+  assert.ok(giantAt > 0 && deltas.length > 10);
+  // 每行 4 字节，一块 64 字节最多 16 行；扩容后的缓冲若不缩回，一批会有上千行。
+  assert.ok(Math.max(...deltas) <= chunk / 4 + 1, `超长字段之后单批最多 ${Math.max(...deltas)} 行`);
+  pass.close();
+});
+
 test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {
   const filePath = createCsv('after-batch.csv', 'H\n' + 'a,1\n'.repeat(100));
   const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });

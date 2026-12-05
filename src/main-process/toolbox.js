@@ -16,7 +16,7 @@
 //   - 去重值用 normalizeCell 归一后去重 + 保留首现序。
 //   - 时间戳 YYYYMMDDHHmm（12 位，24 小时制）。
 
-const { normalizeCell } = require('../backend/file-service/common');
+const { detachString, normalizeCell } = require('../backend/file-service/common');
 
 // 合表表头不一致专用错误——handler 据 name 判定后回 {status:'failed'}（前端 alert detailLines 停止，不产文件）。
 class ToolboxHeaderMismatchError extends Error {
@@ -225,8 +225,10 @@ function createValuesByFieldAccumulator(headers) {
         if (value === '') continue;
         const seen = fieldSeen[index];
         if (seen.has(value)) continue;
-        seen.add(value);
-        fieldValues[index].push(value);
+        // 换成独立副本再保留：不让一个短值留住它所在的整块读取文本。
+        const kept = detachString(value);
+        seen.add(kept);
+        fieldValues[index].push(kept);
       }
     },
     result() {

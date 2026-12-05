@@ -1836,6 +1836,16 @@ async function scanXlsxSheet(options = {}) {
         parserMessage: error && error.message ? error.message : String(error)
       }));
     };
+    let hookPending = false;
+    let endDeferred = false;
+    const complete = () => {
+      try {
+        parser.end();
+        finish();
+      } catch (error) {
+        failParser(error);
+      }
+    };
     stream.on('data', (chunk) => {
       if (settled) return;
       if (cancelToken && cancelToken.cancelled) {
@@ -1864,18 +1874,25 @@ async function scanXlsxSheet(options = {}) {
         return;
       }
       if (waiting && typeof waiting.then === 'function') {
+        // pause 挡得住后续的 data，挡不住已经读完的流发出 end：最后一块的钩子未完成时由它来收尾，
+        //   钩子拒绝也要作为扫描失败传出去。
+        hookPending = true;
         stream.pause();
-        waiting.then(() => { if (!settled) stream.resume(); }, fail);
+        waiting.then(() => {
+          hookPending = false;
+          if (settled) return;
+          if (endDeferred) complete();
+          else stream.resume();
+        }, fail);
       }
     });
     stream.on('end', () => {
       if (settled) return;
-      try {
-        parser.end();
-        finish();
-      } catch (error) {
-        failParser(error);
+      if (hookPending) {
+        endDeferred = true;
+        return;
       }
+      complete();
     });
     stream.on('error', fail);
   });

@@ -2,6 +2,8 @@
 //   1. 按行拆分：真实 Main / 生产策略 / Supervisor / Worker / SQLite 缓存 / Publisher，普通档 460 MB 堆上限内完成并回读核对；
 //   2. 按字段值拆分：在堆上限 160 MB 的子进程里执行同一导出函数。该用例的 CSV 行多格短（70 万行 × 10 列），
 //      整文件读入时逐格字符串对象远超这个堆上限（开发时关闭分块读取对照过：同一文件在 160 MB 下内存耗尽）。
+//   3. 扫描取值：字段只有几十个不同取值、但每个读取块里都有新值出现时，扫描结果不得留住读取块
+//      （取值是块字符串的子串视图，原样保留会让整份文件的文本留在内存里）。
 // 平台身份、可用内存、对话框与归档回执为夹具；不代表 Windows 实机验收。
 // 用法：node scripts/integration/toolbox-csv-streaming.js
 'use strict';
@@ -109,7 +111,7 @@ test('约 70 MiB、70 万行 CSV 按字段值拆分：堆上限 160 MB 的进程
           clearInterval(timer);
           process.stdout.write('RESULT=' + JSON.stringify({ matchedCount: result.matchedCount, inputDataRowCount: result.inputDataRowCount,
             peakHeapMb: Math.round(Math.max(peak, process.memoryUsage().heapUsed) / 1048576) }) + '\\n');
-        }, (error) => { process.stdout.write('ERROR=' + (error && error.stack) + '\\n'); process.exitCode = 1; });`;
+        }, (error) => { clearInterval(timer); process.stdout.write('ERROR=' + (error && error.stack) + '\\n'); process.exitCode = 1; });`;
     const child = spawnSync(process.execPath, ['--max-old-space-size=160', '-e', script], { encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024 });
     const line = String(child.stdout || '').split('\n').find((item) => item.startsWith('RESULT='));
     assert.ok(child.status === 0 && line, `子进程应正常结束：status=${child.status} signal=${child.signal}\n${String(child.stdout).slice(-600)}\n${String(child.stderr).slice(-600)}`);
@@ -121,6 +123,63 @@ test('约 70 MiB、70 万行 CSV 按字段值拆分：堆上限 160 MB 的进程
     assert.equal(rows.length, DENSE_ROW_COUNT / RARE_EVERY);
     assert.deepEqual(rows[0], denseRowValues(RARE_EVERY));
     assert.deepEqual(rows.at(-1), denseRowValues(DENSE_ROW_COUNT));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const SPARSE_ROW_COUNT = 160000;
+const SPARSE_GROUP_ROWS = 2500;
+// 取值要足够长：V8 对短于 13 个字符的子串直接复制，只有更长的才是指向读取块的视图。
+const sparseGroup = (index) => `结算批次编号-20261204-${index}`;
+function writeSparseValueCsv(filePath) {
+  const fd = fs.openSync(filePath, 'wx');
+  try {
+    fs.writeSync(fd, '序号,批次,摘要\r\n');
+    for (let seq = 1; seq <= SPARSE_ROW_COUNT;) {
+      const lines = [];
+      for (let n = 0; n < 5000 && seq <= SPARSE_ROW_COUNT; n += 1, seq += 1) {
+        lines.push(`${seq},${sparseGroup(Math.ceil(seq / SPARSE_GROUP_ROWS))},${'交易摘要说明文字'.repeat(7)}${seq}`);
+      }
+      fs.writeSync(fd, `${lines.join('\r\n')}\r\n`);
+    }
+  } finally { fs.closeSync(fd); }
+  return fs.statSync(filePath).size;
+}
+
+test('字段取值稀疏分布在各读取块：扫描结束后留下的内存与文件大小无关', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'csv-streaming-values-'));
+  try {
+    const source = path.join(root, 'input.csv');
+    const size = writeSparseValueCsv(source);
+    assert.ok(size > 24 * 1024 * 1024, `测试 CSV 应超过 24 MiB，实际 ${size}`);
+    const splitScan = path.resolve(__dirname, '../../src/main-process/toolbox-split-scan.js');
+    const script = `
+      const { scanSplitMetadata, scanSplitFieldValues } = require(${JSON.stringify(splitScan)});
+      const used = () => { global.gc(); global.gc(); const m = process.memoryUsage(); return m.heapUsed + m.external; };
+      const budget = { maxValues: 1000, maxValueBytes: 4 * 1024 * 1024 };
+      (async () => {
+        // 先各跑一次小规模的预热，排除模块加载带来的增量。
+        const before = used();
+        const metadata = await scanSplitMetadata(${JSON.stringify(source)}, budget);
+        const afterMetadata = used();
+        const values = await scanSplitFieldValues(${JSON.stringify(source)}, '批次', budget);
+        const afterValues = used();
+        const prefetched = new Map(metadata.prefetchedValues).get('批次');
+        process.stdout.write('RESULT=' + JSON.stringify({ dataRowCount: metadata.dataRowCount,
+          prefetchedCount: prefetched ? prefetched.length : -1, valueCount: values.values.length,
+          first: values.values[0], last: values.values.at(-1),
+          metadataRetainedMb: (afterMetadata - before) / 1048576, valuesRetainedMb: (afterValues - afterMetadata) / 1048576 }) + '\\n');
+      })().catch((error) => { process.stdout.write('ERROR=' + (error && error.stack) + '\\n'); process.exitCode = 1; });`;
+    const child = spawnSync(process.execPath, ['--expose-gc', '-e', script], { encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024 });
+    const line = String(child.stdout || '').split('\n').find((item) => item.startsWith('RESULT='));
+    assert.ok(child.status === 0 && line, `子进程应正常结束：status=${child.status} signal=${child.signal}\n${String(child.stdout).slice(-600)}\n${String(child.stderr).slice(-600)}`);
+    const result = JSON.parse(line.slice('RESULT='.length));
+    const groups = SPARSE_ROW_COUNT / SPARSE_GROUP_ROWS;
+    assert.deepEqual([result.dataRowCount, result.prefetchedCount, result.valueCount, result.first, result.last],
+      [SPARSE_ROW_COUNT, groups, groups, sparseGroup(1), sparseGroup(groups)]);
+    console.log(`  （文件 ${(size / 1048576).toFixed(1)} MiB；扫描后留下：元数据 ${result.metadataRetainedMb.toFixed(1)} MB、单字段取值 ${result.valuesRetainedMb.toFixed(1)} MB）`);
+    // 修复前每个读取块都被一个取值留住，两项各自接近或超过文件大小。
+    assert.ok(result.metadataRetainedMb < 6, `元数据扫描后留下 ${result.metadataRetainedMb.toFixed(1)} MB`);
+    assert.ok(result.valuesRetainedMb < 6, `单字段取值扫描后留下 ${result.valuesRetainedMb.toFixed(1)} MB`);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
