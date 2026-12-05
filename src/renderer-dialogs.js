@@ -97,6 +97,7 @@
       //   - try-catch graceful：desktopApi 不存在 → 不阻塞弹框渲染
       //   - 调用方可通过 options.logLevel / options.logDomain / options.logDetails 自定义
       //   - 调用方可 options.skipLogReport=true 显式跳过（如 info 类提示框）
+      //   - 调用方可 options.logMessage 指定写入日志的固定文案（界面文案带业务数据、不能进日志时用）
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card alert-card';
@@ -127,7 +128,7 @@
             level: options.logLevel || 'error',
             source: 'renderer',
             domain: options.logDomain || 'dialog',
-            message: String(message || ''),
+            message: typeof options.logMessage === 'string' ? options.logMessage : String(message || ''),
             details: Array.isArray(options.logDetails) ? options.logDetails : []
           });
         }

@@ -219,8 +219,26 @@ function listCrashDumps(fsImpl, directory, depth = CRASH_DUMP_SCAN_DEPTH) {
   return dumps.sort((left, right) => right.modifiedMs - left.modifiedMs);
 }
 
-// 只删除转储目录内最旧的 .dmp，保留最近 keep 个。
-function pruneCrashDumps(fsImpl, directory, keep = MAX_KEPT_CRASH_DUMPS) {
+// 转储目录是否确实是本应用数据目录里的普通目录：自身不是符号链接 / 目录联接，解析掉路径上的链接之后仍在
+//   ownerDirectory 之内。确认不了（缺少 ownerDirectory、目录不存在、取不到真实路径）一律按「不是」处理。
+//   子目录里的链接不必另查：listCrashDumps 用目录项类型判断，链接既不算目录也不算文件。
+function isOwnedCrashDumpDirectory(fsImpl, directory, ownerDirectory) {
+  if (!directory || !ownerDirectory) return false;
+  try {
+    const stat = fsImpl.lstatSync(directory);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    const realOwner = fsImpl.realpathSync(ownerDirectory);
+    const relative = path.relative(realOwner, fsImpl.realpathSync(directory));
+    return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  } catch (_error) {
+    return false;
+  }
+}
+
+// 只删除转储目录内最旧的 .dmp，保留最近 keep 个。只在能确认转储目录属于本应用（见 isOwnedCrashDumpDirectory）时清理：
+//   转储位置被指到别处（目录联接、平台把它放在共享位置）时，那里可能有其他程序的 .dmp，跳过不动。
+function pruneCrashDumps(fsImpl, directory, keep = MAX_KEPT_CRASH_DUMPS, { ownerDirectory } = {}) {
+  if (!isOwnedCrashDumpDirectory(fsImpl, directory, ownerDirectory)) return { kept: [], removed: [], skipped: true };
   const dumps = listCrashDumps(fsImpl, directory);
   const removed = [];
   for (const dump of dumps.slice(keep)) {
@@ -290,9 +308,10 @@ function sessionFacts(value) {
 // 首次发现一次异常退出时，把「它开始之后、到现在为止」新增的转储记到这次会话名下。
 //   之后补记时用这里保存的摘要，不再按时间重新筛选（否则后面会话产生的转储会被重复算到它头上）。
 //   起始时间无效（标记损坏）时不归属任何转储。
-function attachDumpSummary(fsImpl, crashDumpsDirectory, session) {
+function attachDumpSummary(fsImpl, crashDumpsDirectory, session, ownerDirectory) {
   const startedMs = Date.parse(session.startedAt);
-  if (!crashDumpsDirectory || !Number.isFinite(startedMs)) return session;
+  // 不属于本应用的转储位置里可能有其他程序的文件，不统计、不把它们的文件名写进日志。
+  if (!Number.isFinite(startedMs) || !isOwnedCrashDumpDirectory(fsImpl, crashDumpsDirectory, ownerDirectory)) return session;
   const dumps = listCrashDumps(fsImpl, crashDumpsDirectory).filter((dump) => dump.modifiedMs >= startedMs);
   return { ...session, dumpCount: dumps.length,
     dumps: dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => ({ fileName: dump.fileName, sizeBytes: dump.sizeBytes })) };
@@ -300,7 +319,7 @@ function attachDumpSummary(fsImpl, crashDumpsDirectory, session) {
 
 // 上次留下的标记里需要报告的会话：之前几次没能写进日志的（unreported，已带当时保存的转储摘要），
 //   加上上次那一次本身（cleanExit 表示上次已正常结束，文件只是为了保留尚未补记的记录）。
-function sessionsToReport(fsImpl, crashDumpsDirectory, previous) {
+function sessionsToReport(fsImpl, crashDumpsDirectory, previous, ownerDirectory) {
   const sessions = [];
   if (!previous) return sessions;
   for (const item of Array.isArray(previous.unreported) ? previous.unreported : []) {
@@ -309,7 +328,7 @@ function sessionsToReport(fsImpl, crashDumpsDirectory, previous) {
   }
   if (previous.cleanExit !== true) {
     const { dumpCount: _count, dumps: _dumps, ...latest } = sessionFacts(previous) || { corrupted: true };
-    sessions.push(attachDumpSummary(fsImpl, crashDumpsDirectory, latest));
+    sessions.push(attachDumpSummary(fsImpl, crashDumpsDirectory, latest, ownerDirectory));
   }
   return sessions.slice(-MAX_UNREPORTED_SESSIONS);
 }
@@ -331,7 +350,7 @@ function unfinishedSessionRecord(crashDumpsDirectory, session) {
         : ['可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。']),
       '请对照同一天日志里最后一条「开始」而没有对应「成功 / 失败」的操作。',
       !counted
-        ? '未统计崩溃转储（上次启动时间未知或转储目录不可用）。'
+        ? '未统计崩溃转储（上次启动时间未知，或转储目录不可用、不在本应用数据目录内）。'
         : (session.dumpCount > 0
           ? `期间新增崩溃转储 ${session.dumpCount} 个：${dumps.map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
           : '期间没有新增崩溃转储。'),
@@ -347,13 +366,26 @@ function unfinishedSessionRecord(crashDumpsDirectory, session) {
 //   - clear() 按正常结束处理。两者都只动本进程写入的标记。
 //   - 「上次运行未正常结束」没能写进日志时（如日志目录暂不可写），那次会话记在本次标记的 unreported 里，
 //     正常结束时文件改写为 { cleanExit, unreported } 而不删除，下次启动补记；最多保留最近 5 次。
+// 标记文件的写入一律先写同目录的临时文件再替换：直接改写会先把原文件截断，写入失败或中途被结束时，
+//   原来的内容（包括还没补记的 unreported）就丢了。替换失败时原文件保持不变。
+function replaceMarkerFile(fsImpl, markerPath, value) {
+  const temporaryPath = `${markerPath}.tmp`;
+  try {
+    fsImpl.writeFileSync(temporaryPath, JSON.stringify(value));
+    fsImpl.renameSync(temporaryPath, markerPath);
+  } catch (error) {
+    try { fsImpl.rmSync(temporaryPath, { force: true }); } catch (_error) { /* 临时文件留给下次覆盖 */ }
+    throw error;
+  }
+}
+
 function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, version, appendRecord, stderr, now = () => new Date() }) {
   const markerPath = path.join(userDataDirectory, SESSION_MARKER_FILE);
   const previous = readSessionMarker(fsImpl, markerPath);
   const unreported = [];
   let sessions;
   try {
-    sessions = sessionsToReport(fsImpl, crashDumpsDirectory, previous);
+    sessions = sessionsToReport(fsImpl, crashDumpsDirectory, previous, userDataDirectory);
   } catch (_error) {
     sessions = [];
   }
@@ -369,7 +401,7 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
   try {
     fsImpl.mkdirSync(userDataDirectory, { recursive: true });
     marker = { pid, version, startedAt: now().toISOString(), ...(unreported.length > 0 ? { unreported } : {}) };
-    fsImpl.writeFileSync(markerPath, JSON.stringify(marker));
+    replaceMarkerFile(fsImpl, markerPath, marker);
     written = true;
   } catch (error) {
     safeRecord(appendRecord, stderr, {
@@ -391,7 +423,7 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
     finished = true;
     try {
       if (!ownsMarker()) return;
-      if (unreported.length > 0) fsImpl.writeFileSync(markerPath, JSON.stringify({ cleanExit: true, unreported }));
+      if (unreported.length > 0) replaceMarkerFile(fsImpl, markerPath, { cleanExit: true, unreported });
       else fsImpl.rmSync(markerPath, { force: true });
     } catch (_error) { /* 退出阶段不再处理 */ }
   };
@@ -403,7 +435,7 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
     }
     finished = true;
     try {
-      if (ownsMarker()) fsImpl.writeFileSync(markerPath, JSON.stringify({ ...marker, exitCode }));
+      if (ownsMarker()) replaceMarkerFile(fsImpl, markerPath, { ...marker, exitCode });
     } catch (_error) { /* 写不进去也没关系：标记本身仍在 */ }
   };
   return { previous, clear, finish, markerPath };
@@ -416,6 +448,7 @@ module.exports = {
   beginSession,
   installProcessGoneMonitors,
   installProcessMonitors,
+  isOwnedCrashDumpDirectory,
   listCrashDumps,
   pruneCrashDumps,
   errorFrameLines,

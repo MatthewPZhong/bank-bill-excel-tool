@@ -482,6 +482,60 @@ test('整读预算在读取入口执行：没能分块读取的 CSV 超过调用
   } finally { setToolboxCsvStreamingEnabled(true); }
 });
 
+test('整读预算作用于实际读取的字节数：取大小之后文件变大也不会读过上限；上限内的结果与不带上限时相同', async () => {
+  const budget = { maxBytes: 256, code: 'TOOLBOX_ROWS_SOURCE_BUDGET', message: '超过读取预算' };
+  setToolboxCsvStreamingEnabled(false);
+  const originalFstat = fs.fstatSync;
+  const originalStat = fs.statSync;
+  try {
+    // 上限内：带 BOM、引号、空行、末行无换行的文件，带上限与不带上限读出的行相同。
+    const samples = {
+      'bom.csv': Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('H1,H2\r\n"a,1","b""2"\r\n\r\n尾,行')]),
+      'plain.csv': Buffer.from('H\n1\n2\n'),
+      'blank-only.csv': Buffer.from('\n\n,,\n'),
+      'empty.csv': Buffer.alloc(0)
+    };
+    for (const [name, content] of Object.entries(samples)) {
+      const filePath = createCsv(name, content);
+      const read = async (options) => {
+        const pass = await openToolboxCsvPass(filePath, options);
+        assert.equal(pass.streaming, false);
+        const rows = [];
+        await pass.scanSheet(0, { onRow: (row) => rows.push(row.cells.map((cell) => cell.rawLexicalValue)) });
+        pass.close();
+        return rows;
+      };
+      assert.deepEqual(await read({ csvMaterializedBudget: budget }), await read({}), name);
+    }
+    // 取大小时文件还小、随后变大（这里让取大小的调用报一个偏小的值）：按实际读到的字节数拒绝。
+    const grown = createCsv('grown.csv', 'a,b\n'.repeat(200));
+    const understate = (original) => function patched(target, ...rest) {
+      const stat = original.call(fs, target, ...rest);
+      if (stat && typeof stat.size === 'number' && stat.size === 800) {
+        return new Proxy(stat, { get: (object, key) => (key === 'size' ? 16 : (typeof object[key] === 'function' ? object[key].bind(object) : object[key])) });
+      }
+      return stat;
+    };
+    fs.fstatSync = understate(originalFstat);
+    fs.statSync = understate(originalStat);
+    await assert.rejects(openToolboxCsvPass(grown, { csvMaterializedBudget: budget }), { code: budget.code, message: budget.message });
+    fs.fstatSync = originalFstat;
+    fs.statSync = originalStat;
+    // 恰好等于上限的文件可读，多一个字节即拒绝。
+    const exact = createCsv('exact.csv', 'x'.repeat(255) + '\n');
+    (await openToolboxCsvPass(exact, { csvMaterializedBudget: budget })).close();
+    const over = createCsv('over.csv', 'x'.repeat(256) + '\n');
+    await assert.rejects(openToolboxCsvPass(over, { csvMaterializedBudget: budget }), { code: budget.code });
+    // 路径不存在：仍由旧读取按原样报告，不是预算错误。
+    await assert.rejects(openToolboxCsvPass(path.join(path.dirname(exact), 'missing.csv'), { csvMaterializedBudget: budget }),
+      (error) => error.code !== budget.code);
+  } finally {
+    fs.fstatSync = originalFstat;
+    fs.statSync = originalStat;
+    setToolboxCsvStreamingEnabled(true);
+  }
+});
+
 test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {
   const filePath = createCsv('after-batch.csv', 'H\n' + 'a,1\n'.repeat(100));
   const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });

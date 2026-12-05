@@ -1477,6 +1477,11 @@ async function validateGeneratedWorkbook(
 //   等它回落到低水位再继续。留一段低水位是为了让压缩线程在读取恢复后仍有数据可做，不必交替空等。
 const OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES = 8 * 1024 ** 2;
 const OUTPUT_BACKPRESSURE_LOW_WATER_BYTES = 2 * 1024 ** 2;
+// 写出反压下单行文本的字符数上限。一行是同步写出的最小单位，读取只能在行与行之间暂停，所以未写出量的上界是
+//   「高水位 + 一行的展开量」；而一行的展开量与输入长度不成比例（XLSX 的一个共享字符串引用只有几个字节，
+//   写出时展开成整段文本），必须单独设限。4 Mi 字符远高于正常表格的行（Excel 单格上限 32767 字符），
+//   只有刻意构造的文件才会达到。
+const OUTPUT_BACKPRESSURE_MAX_ROW_CHARS = 4 * 1024 ** 2;
 
 // 生成批边界钩子：没有输出超过高水位时返回 undefined（读取不等待），否则返回等待回落的 Promise。
 function createOutputBackpressureHook(getWriters, {
@@ -1509,7 +1514,9 @@ function createToolboxOutputWriter({
   privateDirectory = null,
   boundedOutput = false,
   // 只计量、不按预算拒绝：emitRow 仍是同步的，调用方在读取的批边界用 waitOutputBelow 等待落盘追上。
-  outputBackpressure = false
+  outputBackpressure = false,
+  // outputBackpressure 下单行文本的字符数上限（见 OUTPUT_BACKPRESSURE_MAX_ROW_CHARS）。
+  maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
   if ((boundedOutput || outputBackpressure) && require('exceljs/package.json').version !== '4.4.0') {
@@ -1518,6 +1525,10 @@ function createToolboxOutputWriter({
   if (!Array.isArray(normalizedHeaders) || normalizedHeaders.length === 0) {
     throw new ToolboxOutputValidationError('未提供工具箱输出表头');
   }
+  if (outputBackpressure && (!Number.isSafeInteger(maxRowChars) || maxRowChars < 1)) {
+    throw new TypeError('工具箱输出的单行字符数上限无效');
+  }
+  const rowCharLimit = outputBackpressure && !boundedOutput ? maxRowChars : Infinity;
   const headerCellsByColumn = new Map();
   rawHeaderCells.forEach((sourceCell, index) => {
     if (!sourceCell) return;
@@ -1680,15 +1691,32 @@ function createToolboxOutputWriter({
     const projectedColumns = [];
     const projectedCells = [];
     const projectedNumFmtOverrides = [];
+    let rowChars = 0;
     for (let index = 0; index < sourceCells.length; index += 1) {
       const cell = sourceCells[index];
       if (!cell) continue;
       const columnIndex = Number.isInteger(cell.columnIndex) ? cell.columnIndex : index;
       const projection = projectCell(cell, warningCollector);
-      values[columnIndex] = prepareOutputValue(
+      const outputValue = prepareOutputValue(
         projection ? projection.value : null,
         cell
       );
+      values[columnIndex] = outputValue;
+      if (typeof outputValue === 'string') {
+        rowChars += outputValue.length;
+        // 在交给 ExcelJS 拼出整行 XML 之前拒绝：超限的行不进入输出流。
+        if (rowChars > rowCharLimit) {
+          throw Object.assign(new ToolboxOutputValidationError(
+            '单行内容超过工具箱的写出上限，无法生成输出',
+            [
+              `单行文本上限：${rowCharLimit} 字符`,
+              `来源：${cell.sourceFile || '（未知）'}`,
+              `Sheet：${cell.sourceSheet || '（未知）'}`,
+              `单元格：${sourceCellRef(cell)}`
+            ]
+          ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
+        }
+      }
       projectedColumns.push(columnIndex);
       projectedCells.push(cell);
       projectedNumFmtOverrides.push(projection ? projection.numFmtOverride : undefined);
@@ -1860,6 +1888,7 @@ module.exports = {
   MAX_DATA_ROWS_PER_SHEET,
   OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES,
   OUTPUT_BACKPRESSURE_LOW_WATER_BYTES,
+  OUTPUT_BACKPRESSURE_MAX_ROW_CHARS,
   WARNING_SAMPLE_LIMIT,
   ToolboxOutputValidationError,
   applyExcelJsStyle,

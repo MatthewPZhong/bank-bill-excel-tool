@@ -177,6 +177,30 @@ check('合并表头不一致：界面明细带两份表头，日志只记错误�
   assert.equal(failure.details.some((line) => line.startsWith('原因：')), false, '没有固定原因时不写原因行');
 });
 
+check('开始记录的输入类型只有固定类别：扩展名里的任意文本（类型校验之前就会记开始日志）不写入日志', async () => {
+  const env = setup((fn) => cleanups.push(fn));
+  // 扩展名是文件名的一部分，可以写成任意内容（这里像一个账号）。
+  const odd = path.join(path.dirname(env.source), 'input.6222020000000009');
+  const bare = path.join(path.dirname(env.source), 'noextension');
+  const upper = path.join(path.dirname(env.source), 'UPPER.CSV');
+  for (const filePath of [odd, bare, upper]) fs.writeFileSync(filePath, SOURCE_TEXT);
+  const records = [];
+  const { run } = loadHandlers(env, {
+    showImportOpenDialog: async (scopeName) => ({ canceled: false,
+      filePaths: scopeName === 'toolbox' ? [env.source, odd, bare, upper] : [env.output] }),
+    appendActivityLogEntry: (entry) => { records.push(entry); }
+  });
+  const { result } = await run('toolbox:merge', undefined);
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  const text = startRecord(records, '合并表格').details.join('\n');
+  assert.match(text, /输入文件数：4/);
+  assert.match(text, /输入类型：csv×2、其他×1、无扩展名×1(\n|$)/);
+  const logged = JSON.stringify(records);
+  for (const secret of ['6222020000000009', 'noextension', 'UPPER', path.basename(env.source)]) {
+    assert.equal(logged.includes(secret), false, `日志不应包含「${secret}」：${logged}`);
+  }
+});
+
 check('失败文案里未加引号的金额、表名与路径：界面照常收到，日志一个字都不写', async () => {
   // 仿照样式预算超限（把来源单元格序列化进文案）与重复工作表名（直接拼接表名）这两类文案。
   const leaking = '工具箱输出样式预算超限：numFmt 预计 9，预算 8（来源：{"cachedValue":12345.67,"decodedSemanticValue":12345.67}）；工作表 敏感表名 重复；/Users/someone/账单 目录/源.xlsx';

@@ -257,6 +257,7 @@ async function runBrowserCase(caseIndex) {
       click(query(env.parent, '[data-action="split-import"]')); await tick();
       assert(!env.root.querySelector('.toolbox-split-picker-card'), '缺读取身份不打开不可提交的选择层');
       assert(env.root.lastElementChild.textContent.includes('缺少本次读取的来源或有效标识'), '缺身份明确显示读取失败');
+      equal(env.calls.alerts[0].options.logMessage, '工具箱失败提示：拆分读取结果缺少来源或标识', '界面自身的校验只上报固定原因');
       equal(env.calls.exports.length, 0, '缺身份不能导出');
       click(query(env.root.lastElementChild, '[data-action="confirm"]'));
       assert(env.handle.isTop() && !query(env.parent, '[data-action="split-import"]').disabled, '错误返回可重新读取的父层');
@@ -291,8 +292,30 @@ async function runBrowserCase(caseIndex) {
     const failed = setup({ merge: async () => ({ status: 'failed', message: '表头不一致', detailLines: ['<bad-column>'] }) });
     click(query(failed.parent, '[data-action="merge-import"]')); await tick();
     assert(failed.root.lastElementChild.textContent.includes('表头不一致') && failed.root.lastElementChild.textContent.includes('<bad-column>'), '失败展示message与明细且转义');
-    equal(failed.calls.alerts[0].options.skipLogReport, false, '失败保留error报告');
+    equal(failed.calls.alerts[0].options.skipLogReport, true, '合并失败由主进程按固定分类记录，弹窗不再上报文案与明细');
+    equal(failed.calls.alerts[0].options.logMessage, undefined, '合并失败弹窗不带日志文案');
     failed.dispose();
+    // 主进程没有记录的失败（读取失败、调用异常）：只上报固定原因与错误代码，文案、明细、异常消息都不进日志。
+    const logged = (options) => JSON.stringify([options.logMessage, options.logDetails, options.logDomain, options.skipLogReport]);
+    const readFailed = setup({ splitRead: async () => ({ status: 'failed', code: 'FILE_READ', message: '账户 6222020000000001 读取失败', detailLines: ['金额 1888.66', '表名 敏感表'] }) });
+    click(query(readFailed.parent, '[data-action="split-import"]')); await tick();
+    assert(readFailed.root.lastElementChild.textContent.includes('6222020000000001') && readFailed.root.lastElementChild.textContent.includes('1888.66'), '读取失败的文案与明细仍显示在界面上');
+    equal(logged(readFailed.calls.alerts[0].options), JSON.stringify(['工具箱失败提示：拆分读取失败', ['错误代码：FILE_READ', '界面提示的失败文案与 2 行明细未写入日志'], 'toolbox', undefined]), '读取失败只上报固定原因、错误代码与行数');
+    readFailed.dispose();
+    const oddCode = setup({ splitRead: async () => ({ status: 'failed', code: '账户 6222020000000001', message: 'x', detailLines: [] }) });
+    click(query(oddCode.parent, '[data-action="split-import"]')); await tick();
+    equal(logged(oddCode.calls.alerts[0].options), JSON.stringify(['工具箱失败提示：拆分读取失败', ['界面提示的失败文案与 0 行明细未写入日志'], 'toolbox', undefined]), '不是标识符形态的错误代码不上报');
+    oddCode.dispose();
+    for (const [action, override, reason] of [
+      ['merge-import', { merge: async () => { throw new Error('合并出错：/Users/someone/敏感路径.xlsx'); } }, '合并调用异常'],
+      ['split-import', { splitRead: async () => { throw new Error('读取出错：/Users/someone/敏感路径.csv'); } }, '拆分读取调用异常']
+    ]) {
+      const thrown = setup(override);
+      click(query(thrown.parent, `[data-action="${action}"]`)); await tick();
+      assert(thrown.root.lastElementChild.textContent.includes('敏感路径'), '调用异常的消息仍显示在界面上');
+      equal(logged(thrown.calls.alerts[0].options), JSON.stringify([`工具箱失败提示：${reason}`, ['界面提示的失败文案与 0 行明细未写入日志'], 'toolbox', undefined]), `${reason}只上报固定原因`);
+      thrown.dispose();
+    }
     const cancelled = setup();
     click(query(cancelled.parent, '[data-action="merge-import"]')); await tick();
     equal(cancelled.root.children.length, 1, '合并取消不弹告警');

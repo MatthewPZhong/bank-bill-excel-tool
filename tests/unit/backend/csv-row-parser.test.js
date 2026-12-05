@@ -89,7 +89,7 @@ test('随机文本随机块长：结果与 parseCsvText 相同', () => {
   }
 });
 
-test('记录长度上限：未结束的记录累积超过上限时在该次写入结束时回调，已结束的行不计入', () => {
+test('记录长度上限：未结束的记录累积超过上限时在该次写入结束时回调，已结束的行不计入下一行', () => {
   const run = (pieces, maxRecordChars) => {
     const rows = [];
     const overflow = [];
@@ -120,10 +120,51 @@ test('记录长度上限：未结束的记录累积超过上限时在该次写�
   assert.equal(carried.thrown, false);
   assert.deepEqual(carried.rows, [['abcd'], ['efgh'], ['ijkl']]);
   // 恰好等于上限不触发，超过一个字符触发。
-  assert.equal(run(['abcde', 'fgh\n'], 5).thrown, false);
+  assert.equal(run(['abcde', '\nfgh\n'], 5).thrown, false);
   assert.equal(run(['abcdef', 'gh\n'], 5).thrown, true);
   assert.throws(() => createCsvRowParser({ onRow() {}, maxRecordChars: 5 }), /onRecordTooLong/);
   assert.throws(() => createCsvRowParser({ onRow() {}, maxRecordChars: 0, onRecordTooLong() {} }), TypeError);
+});
+
+test('记录长度上限不随分块位置变化：同一份文本任意切分，超限的行都被拒绝、此前的行照常交付', () => {
+  const run = (text, cuts, maxRecordChars) => {
+    const rows = [];
+    let overflow = null;
+    const parser = createCsvRowParser({ onRow: (row) => rows.push(row), maxRecordChars,
+      onRecordTooLong: (chars) => { overflow = chars; throw new Error('too long'); } });
+    try {
+      let from = 0;
+      for (const cut of [...cuts, text.length]) { parser.push(text.slice(from, cut)); from = cut; }
+      parser.end();
+    } catch (error) {
+      assert.equal(error.message, 'too long');
+    }
+    return { rows, overflow };
+  };
+  const everySplit = (text, check) => {
+    check(run(text, [], 8), '不切分');
+    for (let first = 1; first < text.length; first += 1) {
+      check(run(text, [first], 8), `切在 ${first}`);
+      for (let second = first + 1; second < text.length; second += 4) check(run(text, [first, second], 8), `切在 ${first}、${second}`);
+    }
+  };
+  // 第二行 12 个字符，超过上限 8：超限的字符与换行落在同一块里时也要拒绝（此前这种切法会放行）。
+  for (const newline of ['\n', '\r\n', '\r']) {
+    everySplit(`ab,cd${newline}0123456789ab${newline}ef${newline}`, (outcome, label) => {
+      assert.deepEqual(outcome.rows, [['ab', 'cd']], `${JSON.stringify(newline)} ${label}：只交付超限之前的行`);
+      assert.ok(outcome.overflow > 8 && outcome.overflow <= 12, `${JSON.stringify(newline)} ${label}：回调的字符数 ${outcome.overflow}`);
+    });
+    // 恰好等于上限的行（含引号与逗号共 8 个字符）在任何切法下都通过，留到下一块的字符只计一次。
+    everySplit(`"ab",cde${newline}"a""b",c${newline}12345678`, (outcome, label) => {
+      assert.equal(outcome.overflow, null, `${JSON.stringify(newline)} ${label}`);
+      assert.deepEqual(outcome.rows, [['ab', 'cde'], ['a"b', 'c'], ['12345678']]);
+    });
+  }
+  // 文件末尾没有换行的最后一行同样核对。
+  everySplit('ab\n0123456789', (outcome, label) => {
+    assert.deepEqual(outcome.rows, [['ab']], label);
+    assert.ok(outcome.overflow > 8 && outcome.overflow <= 10, `${label}：${outcome.overflow}`);
+  });
 });
 
 test('结束后不能继续写入；重复 end 不重复出行', () => {

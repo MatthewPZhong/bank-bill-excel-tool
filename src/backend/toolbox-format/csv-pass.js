@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError } = require('../file-service/common');
-const { readRows, readCsvRowsWithinBudget } = require('../file-service/readers');
+const { parseCsvText, readRows, readCsvRowsWithinBudget } = require('../file-service/readers');
 const { createCsvRowParser, lastAsciiBoundary } = require('../file-service/csv-row-parser');
 const {
   createToolboxCell,
@@ -76,6 +76,56 @@ function readLegacyCsvRowsAllowEmpty(filePath) {
 
     // 既有 CSV parser 对可读纯文本没有格式拒绝分支；此处唯一差异是允许无有意义行的表进入统一策略层。
     return [];
+  }
+}
+
+// 普通档整读且带大小上限（按行拆分传入 csvMaterializedBudget）：从同一个句柄限额读取，多读一个字节判定超限。
+//   不先取大小再另行打开读取——取大小之后文件变大，也不会读过上限。
+//   - 纯文本：直接用读到的字节解析，结果与 readLegacyCsvRowsAllowEmpty 相同（同一个 parseCsvText；没有有效行时为空表）。
+//   - 内容是 Excel 容器（readers.js 把它交给读取库按路径另行读取）：沿用旧读取，读完核对文件在此期间没有变化。
+//   - 打不开、不是普通文件：交回旧读取按原样报告。
+function readMaterializedCsvRowsWithinBudget(filePath, budget) {
+  if (!budget || !Number.isSafeInteger(budget.maxBytes) || budget.maxBytes < 1) throw new TypeError('CSV 整读上限无效');
+  const overBudget = () => new FileValidationError(budget.code, budget.message);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+  } catch (_error) {
+    return readLegacyCsvRowsAllowEmpty(filePath);
+  }
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile()) return readLegacyCsvRowsAllowEmpty(filePath);
+    if (before.size > budget.maxBytes) throw overBudget();
+    let buffer = Buffer.allocUnsafe(Math.min(budget.maxBytes, before.size) + 1);
+    let size = 0;
+    for (;;) {
+      const read = fs.readSync(fd, buffer, size, buffer.length - size, size);
+      if (read === 0) break;
+      size += read;
+      if (size > budget.maxBytes) throw overBudget();
+      if (size === buffer.length) {
+        const grown = Buffer.allocUnsafe(Math.min(budget.maxBytes + 1, buffer.length * 2));
+        buffer.copy(grown, 0, 0, size);
+        buffer = grown;
+      }
+    }
+    const raw = buffer.subarray(0, size);
+    if (path.extname(filePath).toLowerCase() !== '.csv' || hasExcelContainerMagic(raw)) {
+      const rows = readLegacyCsvRowsAllowEmpty(filePath);
+      const after = fs.fstatSync(fd);
+      let current = null;
+      try { current = fs.statSync(filePath); } catch (_error) { /* 路径已不可用：按变化处理 */ }
+      const unchanged = current && [after, current].every((stat) => (
+        stat.size === before.size && stat.mtimeMs === before.mtimeMs && stat.ino === before.ino && stat.dev === before.dev
+      ));
+      if (!unchanged) throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
+      return rows;
+    }
+    const body = size >= 3 && raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
+    return parseCsvText(body.toString('utf-8'));
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -415,14 +465,12 @@ async function openToolboxCsvPass(filePath, options = {}) {
   const streamable = options.csvMaxSourceBytes === undefined && willStreamToolboxCsv(absolutePath);
   // 普通档没能分块读取、只能整份读入时的文件大小上限（按行拆分传入）：以这里实际选定的读取方式为准，
   //   不依赖调用方先前的探测结果（两次探测之间文件或读取结果可能不同）。
+  //   上限作用于实际读取的字节数（见 readMaterializedCsvRowsWithinBudget）。
   const materializedBudget = options.csvMaterializedBudget;
-  if (!streamable && options.csvMaxSourceBytes === undefined && materializedBudget) {
-    let size;
-    try { size = fs.statSync(absolutePath).size; } catch (_error) { size = 0; /* 读取失败由下面的 reader 按原样报告 */ }
-    if (size > materializedBudget.maxBytes) throw new FileValidationError(materializedBudget.code, materializedBudget.message);
-  }
   const rows = streamable ? null : (options.csvMaxSourceBytes === undefined
-    ? readLegacyCsvRowsAllowEmpty(absolutePath)
+    ? (materializedBudget
+      ? readMaterializedCsvRowsWithinBudget(absolutePath, materializedBudget)
+      : readLegacyCsvRowsAllowEmpty(absolutePath))
     : readCsvRowsWithinBudget(absolutePath, options.csvMaxSourceBytes));
   assertNotCancelled(options.cancelToken);
   const sourceRegistryId = options.sourceRegistryId ||

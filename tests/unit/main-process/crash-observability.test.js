@@ -11,6 +11,7 @@ const {
   SESSION_MARKER_FILE,
   beginSession,
   errorFrameLines,
+  isOwnedCrashDumpDirectory,
   installProcessGoneMonitors,
   installProcessMonitors,
   listCrashDumps,
@@ -195,9 +196,10 @@ test('本地转储：只以不上传的方式启用，启用失败只记 warning
 });
 
 test('转储清理只删转储目录内最旧的 .dmp，保留最近若干个，其他文件不动', (t) => {
-  const directory = tempDir(t);
+  const userData = tempDir(t);
+  const directory = path.join(userData, 'Crashpad');
   const reports = path.join(directory, 'reports');
-  fs.mkdirSync(reports);
+  fs.mkdirSync(reports, { recursive: true });
   const names = [];
   for (let index = 0; index < MAX_KEPT_CRASH_DUMPS + 3; index += 1) {
     const name = `dump-${index}.dmp`;
@@ -211,12 +213,110 @@ test('转储清理只删转储目录内最旧的 .dmp，保留最近若干个，
   fs.writeFileSync(path.join(directory, 'settings.dat'), 'keep');
 
   assert.equal(listCrashDumps(fs, directory).length, MAX_KEPT_CRASH_DUMPS + 3);
-  const result = pruneCrashDumps(fs, directory);
+  // 不说明数据目录时无法确认转储目录属于本应用：不清理。
+  assert.deepEqual(pruneCrashDumps(fs, directory), { kept: [], removed: [], skipped: true });
+  assert.equal(listCrashDumps(fs, directory).length, MAX_KEPT_CRASH_DUMPS + 3);
+  const result = pruneCrashDumps(fs, directory, undefined, { ownerDirectory: userData });
+  assert.equal(result.skipped, undefined);
   assert.deepEqual(result.removed.sort(), names.slice(0, 3).sort());
   assert.deepEqual(fs.readdirSync(reports).sort(), ['metadata', ...names.slice(3)].sort());
   assert.ok(fs.existsSync(path.join(directory, 'settings.dat')));
   // 目录不存在时不抛错
-  assert.deepEqual(pruneCrashDumps(fs, path.join(directory, 'missing')), { kept: [], removed: [] });
+  assert.deepEqual(pruneCrashDumps(fs, path.join(directory, 'missing'), undefined, { ownerDirectory: userData }), { kept: [], removed: [], skipped: true });
+});
+
+test('转储目录不在本应用数据目录内（链接到别处、位于别处）时不清理、不统计，那里的其他转储原样保留', (t) => {
+  const userData = tempDir(t);
+  const elsewhere = tempDir(t);
+  const foreign = [];
+  for (let index = 0; index < MAX_KEPT_CRASH_DUMPS + 4; index += 1) {
+    const filePath = path.join(elsewhere, `other-program-${index}.dmp`);
+    fs.writeFileSync(filePath, 'x');
+    fs.utimesSync(filePath, new Date(2026, 11, 1 + index), new Date(2026, 11, 1 + index));
+    foreign.push(path.basename(filePath));
+  }
+  const linked = path.join(userData, 'Crashpad');
+  fs.symlinkSync(elsewhere, linked, process.platform === 'win32' ? 'junction' : 'dir');
+
+  assert.equal(isOwnedCrashDumpDirectory(fs, linked, userData), false, '转储目录本身是链接');
+  assert.equal(isOwnedCrashDumpDirectory(fs, elsewhere, userData), false, '转储目录在数据目录之外');
+  assert.equal(isOwnedCrashDumpDirectory(fs, userData, userData), false, '数据目录本身不算');
+  assert.equal(isOwnedCrashDumpDirectory(fs, path.join(userData, 'missing'), userData), false);
+  // 上一级是链接、解析后落在数据目录之外。
+  const outerLink = path.join(userData, 'link-parent');
+  fs.mkdirSync(path.join(elsewhere, 'nested'));
+  fs.symlinkSync(elsewhere, outerLink, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(isOwnedCrashDumpDirectory(fs, path.join(outerLink, 'nested'), userData), false);
+  fs.rmSync(outerLink, { force: true });
+  // 数据目录自己经由链接访问（用户把数据目录迁到别的盘）时，里面的普通目录仍算本应用的。
+  const realData = tempDir(t);
+  fs.mkdirSync(path.join(realData, 'Crashpad'));
+  const dataLink = path.join(tempDir(t), 'data-link');
+  fs.symlinkSync(realData, dataLink, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(isOwnedCrashDumpDirectory(fs, path.join(dataLink, 'Crashpad'), dataLink), true);
+
+  for (const directory of [linked, elsewhere]) {
+    assert.deepEqual(pruneCrashDumps(fs, directory, undefined, { ownerDirectory: userData }), { kept: [], removed: [], skipped: true });
+  }
+  assert.deepEqual(fs.readdirSync(elsewhere).filter((name) => name.endsWith('.dmp')).sort(), foreign.sort());
+
+  // 上次异常退出的记录里也不把别处的转储文件名写进日志。
+  const records = [];
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: linked, version: 'v', stderr: { write() {} },
+    appendRecord: (record) => records.push(record) };
+  beginSession({ ...base, pid: 1, now: () => new Date('2026-11-01T00:00:00.000Z') });
+  beginSession({ ...base, pid: 2, now: () => new Date('2026-12-20T00:00:00.000Z') });
+  assert.equal(records.length, 1);
+  const text = records[0].details.join('\n');
+  assert.match(text, /未统计崩溃转储/);
+  assert.equal(text.includes('other-program'), false);
+});
+
+test('会话标记的每次写入都先写临时文件再替换：写入失败时原标记（含尚未补记的记录）保持不变', (t) => {
+  const userData = tempDir(t);
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+  const written = [];
+  let failWrites = false;
+  const fsImpl = {
+    ...fs,
+    writeFileSync(target, ...rest) {
+      written.push(target);
+      if (failWrites) {
+        // 模拟写到一半失败：目标文件已被截断成半截内容。
+        fs.writeFileSync(target, '{"pid":');
+        throw Object.assign(new Error('磁盘已满'), { code: 'ENOSPC' });
+      }
+      return fs.writeFileSync(target, ...rest);
+    }
+  };
+  let logWritable = false;
+  const base = { fsImpl, userDataDirectory: userData, crashDumpsDirectory: null, version: 'v', stderr: { write() {} },
+    appendRecord: () => { if (!logWritable) throw new Error('日志目录不可写'); } };
+  // 会话 1 异常退出；会话 2 发现它但日志写不进去，记在自己的标记里。
+  beginSession({ ...base, pid: 1, now: () => new Date('2026-12-01T00:00:00.000Z') });
+  const second = beginSession({ ...base, pid: 2, now: () => new Date('2026-12-02T00:00:00.000Z') });
+  const before = fs.readFileSync(markerPath, 'utf8');
+  assert.equal(JSON.parse(before).unreported.length, 1);
+  assert.ok(written.length >= 2 && written.every((target) => target !== markerPath), '不直接改写标记文件');
+
+  // 退出时改写标记失败：原内容一个字节都不变，临时文件不留下。
+  failWrites = true;
+  second.finish(3);
+  assert.equal(fs.readFileSync(markerPath, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(userData), [SESSION_MARKER_FILE]);
+
+  // 正常结束时的改写同样如此。
+  const third = beginSession({ ...base, pid: 2, now: () => new Date('2026-12-02T00:00:00.000Z') });
+  assert.equal(fs.readFileSync(markerPath, 'utf8'), before, '启动时写入失败不破坏上次的标记');
+  third.clear();
+  assert.equal(fs.readFileSync(markerPath, 'utf8'), before);
+
+  // 恢复后：下次启动照常补记两次异常退出。
+  failWrites = false;
+  logWritable = true;
+  const records = [];
+  beginSession({ ...base, pid: 4, appendRecord: (record) => records.push(record), now: () => new Date('2026-12-03T00:00:00.000Z') });
+  assert.deepEqual(records.map((record) => /上次进程号：(\d+)/.exec(record.details.join('\n'))[1]), ['1', '2']);
 });
 
 test('会话标记：首次启动不报；正常结束后清除；未清除时下次启动记录并列出期间新增的转储', (t) => {

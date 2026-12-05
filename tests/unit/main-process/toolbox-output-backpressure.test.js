@@ -16,6 +16,7 @@ const { installBoundedWorkbookStreams } = require('../../../src/main-process/bou
 const {
   OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES,
   OUTPUT_BACKPRESSURE_LOW_WATER_BYTES,
+  OUTPUT_BACKPRESSURE_MAX_ROW_CHARS,
   createOutputBackpressureHook,
   createToolboxOutputWriter
 } = require('../../../src/main-process/toolbox-output-writer');
@@ -387,6 +388,97 @@ test('XLSX 共享字符串密集的工作表：很短的引用展开成长文本
   const sliceBytes = 40 * 30000 * 3;
   assert.ok(peak > high, `夹具应当真的越过高水位：${peak}`);
   assert.ok(peak <= high + 2 * sliceBytes, `未写出量峰值 ${peak} 应不超过高水位加两段（${high + 2 * sliceBytes}）`);
+});
+
+test('写出反压下的单行上限：文本总量超过上限的行在写出前被拒绝；未开启反压时不限制', async () => {
+  const dir = tempDir();
+  const options = (name, extra) => ({
+    savePath: path.join(dir, name), normalizedHeaders: ['a', 'b', 'c'], rawHeaderCells: [], sourceRegistryResolver: new Map(), ...extra
+  });
+  const text = '长'.repeat(400);
+  const within = { cells: [plainCell(0, text), plainCell(1, text), plainCell(2, 12345)] };
+  const wide = { cells: [plainCell(0, text), plainCell(1, text), plainCell(2, text)] };
+
+  const limited = createToolboxOutputWriter(options('limited.xlsx', { outputBackpressure: true, maxRowChars: 1000 }));
+  limited.emitRow(within);
+  assert.throws(() => limited.emitRow(wide), (error) => {
+    assert.equal(error.code, 'TOOLBOX_OUTPUT_ROW_LIMIT');
+    assert.equal(error.name, 'ToolboxOutputValidationError');
+    assert.match(error.message, /单行内容超过工具箱的写出上限/);
+    assert.ok(error.detailLines.some((line) => line === '单行文本上限：1000 字符'));
+    assert.equal(JSON.stringify([error.message, error.detailLines]).includes('长长'), false, '错误里不带单元格内容');
+    return true;
+  });
+  assert.equal(limited.dataRowCount, 1, '超限的行没有进入输出');
+  await limited.abort();
+
+  const unlimited = createToolboxOutputWriter(options('unlimited.xlsx', { maxRowChars: 1000 }));
+  unlimited.emitRow(wide);
+  assert.equal((await unlimited.commitAndValidate()).dataRowCount, 1);
+
+  assert.equal(OUTPUT_BACKPRESSURE_MAX_ROW_CHARS, 4 * 1024 ** 2);
+  assert.throws(() => createToolboxOutputWriter(options('bad.xlsx', { outputBackpressure: true, maxRowChars: 0 })), TypeError);
+});
+
+test('XLSX 宽行：一行很多单元格引用同一段长文本时，上限内的行使未写出量不超过高水位加一行，超过上限的行被拒绝', async () => {
+  const long = '长'.repeat(30000);
+  const columnName = (index) => {
+    let value = index + 1;
+    let name = '';
+    while (value > 0) { name = String.fromCharCode(65 + ((value - 1) % 26)) + name; value = Math.floor((value - 1) / 26); }
+    return name;
+  };
+  // 每行的工作表 XML 只有几 KB（跨好几个 1024 字节的分段），写出时展开成几 MiB 到十几 MiB。
+  const sheet = (columns, rows) => {
+    let body = '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>';
+    for (let r = 2; r <= rows + 1; r += 1) {
+      body += `<row r="${r}">`;
+      for (let c = 0; c < columns; c += 1) body += `<c r="${columnName(c)}${r}" t="s"><v>0</v></c>`;
+      body += '</row>';
+    }
+    return `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="${NS}"><sheetData>${body}</sheetData></worksheet>`;
+  };
+  const run = async (columns, rows) => {
+    const xml = sheet(columns, rows);
+    let writer = null;
+    let peak = 0;
+    const hook = createOutputBackpressureHook(() => (writer ? [writer] : []), { highWaterBytes: 1024 * 1024, lowWaterBytes: 256 * 1024 });
+    try {
+      await scanXlsx(xml, Buffer.byteLength(xml, 'utf8'), {
+        sharedStrings: [long],
+        keepRows: false,
+        onRow: (row, registry) => {
+          if (!writer) {
+            writer = createToolboxOutputWriter({
+              savePath: path.join(tempDir(), 'wide-row.xlsx'), normalizedHeaders: Array.from({ length: columns }, (_, index) => `c${index + 1}`),
+              rawHeaderCells: [], sourceRegistryResolver: () => registry, outputBackpressure: true
+            });
+            return;
+          }
+          writer.emitRow(row);
+          peak = Math.max(peak, writer.pendingOutputBytes);
+        },
+        afterBatch: hook
+      });
+    } catch (error) {
+      await writer.abort();
+      return { error, peak, rows: writer.dataRowCount };
+    }
+    const result = await writer.commitAndValidate();
+    return { peak, rows: result.dataRowCount };
+  };
+  // 100 列 × 3 万字 = 300 万字符（约 9 MiB），在上限内：每行之后都检查，积压不超过高水位加一行。
+  const rowBytes = 100 * 30000 * 3;
+  const allowed = await run(100, 6);
+  assert.equal(allowed.error, undefined);
+  assert.equal(allowed.rows, 6);
+  assert.ok(allowed.peak > rowBytes, `夹具应当真的写出过一整行：${allowed.peak}`);
+  assert.ok(allowed.peak <= 1024 * 1024 + rowBytes + 512 * 1024, `未写出量峰值 ${allowed.peak} 应不超过高水位加一行`);
+  // 150 列 × 3 万字 = 450 万字符，超过 4 Mi 字符的上限：在拼出这一行之前拒绝。
+  const rejected = await run(150, 3);
+  assert.equal(rejected.error && rejected.error.code, 'TOOLBOX_OUTPUT_ROW_LIMIT');
+  assert.equal(rejected.rows, 0);
+  assert.equal(rejected.peak, 0);
 });
 
 // 所有块与结束标记都已在缓冲里的流：读走最后一块时流即宣告结束，pause 挡不住随后的 end。

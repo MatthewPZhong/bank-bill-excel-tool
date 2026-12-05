@@ -30,15 +30,17 @@
 | `src/main-process/bounded-workbook-streams.js`、`src/main-process/toolbox-output-writer.js` | 输出流只计量模式、等待回落、合并写入；写出器 `outputBackpressure` |
 | `src/main-process/toolbox-format-operations.js`、`src/main-process/toolbox-merge-io.js` | 导出与合并的可选 `outputBackpressure` |
 | `src/main-process/toolbox-row-split/contracts.js` | 64 MiB 上限只对 XLS |
+| `src/renderer/dialogs/toolbox.js`、`src/renderer-dialogs.js` | 工具箱失败弹窗不再把文案与明细自动上报日志；`createAlertDialog` 新增 `logMessage` 选项 |
 
 ## 二、崩溃留痕与操作日志
 
 - `installProcessMonitors`：`process.on('uncaughtExceptionMonitor')` 与 `process.on('warning')`。不注册 `uncaughtException`——Electron 自带的监听负责弹默认报错框，监听数保持为 1。未处理的 Promise 拒绝在 Electron 主进程是 warn 模式，Node 连发两条 `UnhandledPromiseRejectionWarning`：第二条是固定说明文字，按前缀跳过。旁听的是整个主进程，异常消息与拒绝原因可能带导入记录、账号等业务数据，**一律不写原文**：只记错误类型、错误代码（都只接受标识符形态的短文本）、消息长度，以及去掉消息的调用帧（`errorFrameLines`：先按 `error.message` 的原文把正文从 `stack` 开头切掉，再取紧随其后的连续调用帧——函数名 + 仓库内相对位置，去掉安装目录，最多 12 帧；在 `stack` 开头找不到消息原文时分不清正文与调用帧，一帧都不取）。未处理的 Promise 拒绝只能从告警里拿到拒绝原因转成的文本，同样分不清，只记长度、不记调用帧。回调整体在 try 内，抛出值没有原型或取属性会抛错时只记固定摘要，不打断 Node / Electron 对原异常的默认处理。
 - `installProcessGoneMonitors`：`render-process-gone`、`child-process-gone` 记 reason、exitCode、type。
-- `startLocalCrashReporter`：`uploadToServer: false`；启动时 `pruneCrashDumps` 只保留最近 5 个。
-- 会话标记 `{userData}/session-marker.json`：`whenReady` 内、活动日志初始化之前写入（只依赖 `userData`；存储根目录不可用导致启动失败时这次非零退出仍留有标记，转储目录取不到时单独降级），`app.on('quit')` 与 `process.on('exit')` 调 `finish(exitCode)`，以先到的退出码为准：退出码为 0（或拿不到退出码）才按正常结束删除；非零退出（如启动失败后 `app.exit(1)`）保留标记并写入 `exitCode`。下次启动发现残留即记 error「上次运行未正常结束」并列出新增转储，标记带退出码时明细改为「上次退出码」。这条记录没能写进日志时（如日志目录暂不可写），那次会话记入本次标记的 `unreported`，正常结束时文件改写为 `{ cleanExit, unreported }` 而不删除，之后的启动补记，最多保留最近 5 次；从标记读回的字段只取进程号、版本、启动时间、退出码与转储摘要。「期间新增的转储」在首次发现那次异常退出时统计并随会话保存，补记时用保存的摘要，不按时间重新筛选（否则后面会话产生的转储会重复算到前面的会话头上）；标记损坏、不知道上次启动时间时不归属任何转储。主进程内存耗尽或原生崩溃时没有 JS 钩子，这是唯一能留下的证据。
+- `startLocalCrashReporter`：`uploadToServer: false`；启动时 `pruneCrashDumps` 只保留最近 5 个。清理与「期间新增的转储」统计都只在能确认转储目录属于本应用时进行（`isOwnedCrashDumpDirectory`：目录自身不是符号链接 / 目录联接，解析掉路径上的链接后仍在 `userData` 之内）；转储位置被指到别处时那里可能有其他程序的 `.dmp`，不删除、不统计、文件名不进日志。
+- 会话标记 `{userData}/session-marker.json`：`whenReady` 内、活动日志初始化之前写入（只依赖 `userData`；存储根目录不可用导致启动失败时这次非零退出仍留有标记，转储目录取不到时单独降级），`app.on('quit')` 与 `process.on('exit')` 调 `finish(exitCode)`，以先到的退出码为准：退出码为 0（或拿不到退出码）才按正常结束删除；非零退出（如启动失败后 `app.exit(1)`）保留标记并写入 `exitCode`。下次启动发现残留即记 error「上次运行未正常结束」并列出新增转储，标记带退出码时明细改为「上次退出码」。这条记录没能写进日志时（如日志目录暂不可写），那次会话记入本次标记的 `unreported`，正常结束时文件改写为 `{ cleanExit, unreported }` 而不删除，之后的启动补记，最多保留最近 5 次；从标记读回的字段只取进程号、版本、启动时间、退出码与转储摘要。「期间新增的转储」在首次发现那次异常退出时统计并随会话保存，补记时用保存的摘要，不按时间重新筛选（否则后面会话产生的转储会重复算到前面的会话头上）；标记损坏、不知道上次启动时间时不归属任何转储。标记文件的每次写入（启动、正常结束时的改写、非零退出时补退出码）都先写同目录的 `session-marker.json.tmp` 再替换：直接改写会先截断原文件，写入失败或中途被结束时还没补记的 `unreported` 就丢了；替换失败时原文件保持不变。主进程内存耗尽或原生崩溃时没有 JS 钩子，这是唯一能留下的证据。
 - 截图预览、启动测量、打包 canary 模式下不安装。
-- 工具箱日志：`logToolboxOperationStart`（输入文件数、类型、总字节数、拆分方式、行数、分组数、主进程与系统内存）、`reportToolboxFailure`。开始记录不含路径、字段名、取值、分组文件名。失败记录只含固定分类：调用方给出的固定原因 `logReason`（只能是代码里的字面量，如「所选值无匹配行」）、错误类型与错误代码（只接受标识符形态的短文本）、后台任务退出码（`workerExitCode`）、耗时，以及未写入的明细行数；界面上的失败文案与明细行（可能带字段名、取值、表头、文件与工作表名，样式预算超限时还带来源单元格的内容）一律不写入日志，也不做「脱敏后再写」，界面收到的内容不变。准备阶段直接拒绝的情形（未选字段、未选取值、目标路径不是普通文件）同样记一条 warning 级失败。日志函数自身抛错不影响操作结果。
+- 工具箱日志：`logToolboxOperationStart`（输入文件数、类型、总字节数、拆分方式、行数、分组数、主进程与系统内存）、`reportToolboxFailure`。开始记录不含路径、字段名、取值、分组文件名；输入类型只记固定类别（`csv` / `xls` / `xlsx`，其余记「其他」或「无扩展名」）——扩展名是文件名的一部分，合并在类型校验之前就记开始日志。失败记录只含固定分类：调用方给出的固定原因 `logReason`（只能是代码里的字面量，如「所选值无匹配行」）、错误类型与错误代码（只接受标识符形态的短文本）、后台任务退出码（`workerExitCode`）、耗时，以及未写入的明细行数；界面上的失败文案与明细行（可能带字段名、取值、表头、文件与工作表名，样式预算超限时还带来源单元格的内容）一律不写入日志，也不做「脱敏后再写」，界面收到的内容不变。准备阶段直接拒绝的情形（未选字段、未选取值、目标路径不是普通文件）同样记一条 warning 级失败。日志函数自身抛错不影响操作结果。
+- 界面的失败弹窗（`src/renderer/dialogs/toolbox.js` 的 `showToolboxAlert`）此前把整段失败文案与明细经 `createAlertDialog` 的自动上报写进同一份 error 日志，现改为：合并与拆分导出的失败已由主进程记录，弹窗不再上报；主进程没有记录的失败（拆分读取失败、IPC 调用异常、界面自身的校验）经 `createAlertDialog` 新增的 `logMessage` 选项只上报固定原因、标识符形态的错误代码与明细行数。界面显示的内容不变。
 - 这几个函数所在的 `src/main.js` 片段被多份测试夹具按文本切片后执行，只能依赖 `process`、`path` 与 `appendActivityLogEntry`。
 
 ## 三、生成位置：全部进 worker
@@ -58,8 +60,8 @@
 - 读取范围固定为打开时的文件长度；结束时 `fstat` 的长度或修改时间与打开时不同、或读不满，即报 `FILE_READ`「文件在读取过程中发生变化，请重新选择文件后重试」。上层 `generateToolboxCheckingInputs` 的源文件快照核对仍在。
 - 每块之后让出事件循环：worker 内的取消消息、内存监控定时器、写出端的落盘因此能执行。
 - 解析出的字段是对块字符串的子串：V8 对 13 个字符及以上的子串只建视图，长期保留一个取值会连带留住它所在的整块（32 MiB、每块都有新取值的 CSV 扫描后实测留下约 27 MB）。长期保留取值的四处去重集合（`toolbox-split-scan.js` 的预取与单字段扫描、`bounded-values-accumulator.js`、`toolbox.js` 的 `createValuesByFieldAccumulator`）在取值首次进入时用 `detachString`（`file-service/common.js`）换成独立副本；不在解析器里逐格复制（逐格复制使读取慢约一成）。
-- 单行读取预算：调用方传了 `maxRowBytes`（按行拆分的缓存生成、拆分读取的元数据与取值扫描）时，分块读取在记录累积过程中核对——未结束的记录超过预算字符数（`createCsvRowParser` 的 `maxRecordChars`），或尚未切开的缓冲超过预算的 3 倍字节，即报 `EXECUTION_ROW_MEMORY_LIMIT`「当前 CSV 单行内容超过本次读取预算…」，不再把整条记录读完。未闭合的引号会把其后的全部内容并进一个字段，没有这道检查时文件的剩余部分都会累积在内存里。不传 `maxRowBytes` 的调用方（拆分导出、合并）不限制，与改动前相同。
-- 按行拆分：`assertSourceBudget` 对 `detectToolboxInputKind` 判为 `xls` 的文件生效，对 CSV 只在本次不会分块读取时生效（`willStreamToolboxCsv`，与 `openToolboxCsvPass` 共用同一个判定：开关关闭、探测失败、文件头前 4 字节像 Excel 容器的 `.csv` 都会整份读入）；分块读取的 CSV 仍受缓存容量、输出份数与内存准入约束。`assertSourceBudget` 只是提前拒绝：缓存生成时把同一上限作为 `csvMaterializedBudget` 交给 `openToolboxCsvPass`，由它在实际选定整读时再核对一次，不依赖先前的探测结果。
+- 单行读取预算：调用方传了 `maxRowBytes`（按行拆分的缓存生成、拆分读取的元数据与取值扫描）时，分块读取在记录累积过程中核对——未结束的记录超过预算字符数（`createCsvRowParser` 的 `maxRecordChars`），或尚未切开的缓冲超过预算的 3 倍字节，即报 `EXECUTION_ROW_MEMORY_LIMIT`「当前 CSV 单行内容超过本次读取预算…」，不再把整条记录读完。每行交付之前也按同一上限核对一次（记录原文的字符数，不含行尾换行），所以结果不随分块位置变化：超限的行与它的换行落在同一块里同样被拒绝。未闭合的引号会把其后的全部内容并进一个字段，没有这道检查时文件的剩余部分都会累积在内存里。不传 `maxRowBytes` 的调用方（拆分导出、合并）不限制，与改动前相同。
+- 按行拆分：`assertSourceBudget` 对 `detectToolboxInputKind` 判为 `xls` 的文件生效，对 CSV 只在本次不会分块读取时生效（`willStreamToolboxCsv`，与 `openToolboxCsvPass` 共用同一个判定：开关关闭、探测失败、文件头前 4 字节像 Excel 容器的 `.csv` 都会整份读入）；分块读取的 CSV 仍受缓存容量、输出份数与内存准入约束。`assertSourceBudget` 只是提前拒绝：缓存生成时把同一上限作为 `csvMaterializedBudget` 交给 `openToolboxCsvPass`，由它在实际选定整读时执行，不依赖先前的探测结果。这个上限作用于实际读取的字节数（`readMaterializedCsvRowsWithinBudget`）：从同一个句柄限额读取、多读一个字节判定超限，纯文本直接用读到的字节解析（同一个 `parseCsvText`，结果与旧读取相同），不再「先取大小、再另行打开无限制读取」；内容其实是 Excel 容器时仍交给旧读取按路径处理，读完核对文件在此期间没有变化。
 - 回退开关：`setToolboxCsvStreamingEnabled(false)`，仅供测试与代码级回退，生产代码不调用；模块级状态每个线程各一份。关闭后 `assertSourceBudget` 对 CSV 恢复 64 MiB 上限。
 
 ## 五、写出反压
@@ -74,6 +76,7 @@
 - 写出器 `outputBackpressure: true`：暴露 `pendingOutputBytes`、`waitOutputBelow`。
 - 批边界钩子 `afterBatch`：读取器每读完一批调用一次（CSV 一块；XLSX 每 1024 字节的工作表 XML——一个解压块分成小段喂给解析器，段间调用钩子并可在块内暂停，因为很短的共享字符串引用写出时会展开成整段文本，实测 60 万行导出耗时不变；XLS 与整文件读取的 CSV 每行之后——XLS 的行宽没有上界，很多单元格可以引用同一段长文本、写出时逐格展开，按固定行数成批会在第一次检查前积压任意多的输出；钩子不需要等待时返回空值，不让出事件循环）；返回 Promise 时读取器等它完成再读下一批，返回空值时不等待。XLSX 钩子未完成时解压流可能先发出 `end`，扫描等钩子完成才结束，钩子拒绝即扫描失败。`onRow` 的同步契约不变。XLS 没有钩子时仍同步返回。
 - `createOutputBackpressureHook`：某个输出的未写出量超过 8 MiB 时，等它回落到 2 MiB。水位按输出文件各自计算（多文件拆分最多 8 个输出）。
+- 单行上限：一行是同步写出的最小单位，读取只能在行与行之间暂停，所以未写出量的上界是「高水位 + 一行的展开量」。一行的展开量与输入长度不成比例（256 个单元格各引用一段 12000 字的共享字符串，工作表 XML 只有几 KB，写出约 9 MiB），因此开启反压的写出器对单行文本总量设 4 Mi 字符的上限（`OUTPUT_BACKPRESSURE_MAX_ROW_CHARS`，约为 12 MiB 的中文文本），超出时在交给 ExcelJS 拼出整行之前报 `TOOLBOX_OUTPUT_ROW_LIMIT`「单行内容超过工具箱的写出上限，无法生成输出」（明细给上限与来源单元格位置，不带内容）。正常表格的行远低于这个量（Excel 单格上限 32767 字符），只有刻意构造的文件会达到。同线程调用方与按行拆分的逐行等待模式不受影响。
 - worker 的导出与合并作业开启；同线程调用方默认关闭。
 
 实测（真实 Electron 开发版，macOS 16 GB，153 MB / 86 万行 CSV）：

@@ -24485,12 +24485,15 @@ function toolboxMemoryFactLines() {
   return lines;
 }
 
+// 输入类型只记固定的几类：扩展名是文件名的一部分，可以是任意文本（类型校验之前就会记开始日志）。
+const TOOLBOX_LOGGED_INPUT_KINDS = new Set(['csv', 'xls', 'xlsx']);
 function toolboxInputFactLines(inputFiles) {
   const files = Array.isArray(inputFiles) ? inputFiles : [];
   const kinds = new Map();
   let totalBytes = 0;
   for (const file of files) {
-    const kind = path.extname(String((file && file.filePath) || '')).toLowerCase().replace(/^\./, '') || '无扩展名';
+    const extension = path.extname(String((file && file.filePath) || '')).toLowerCase().replace(/^\./, '');
+    const kind = TOOLBOX_LOGGED_INPUT_KINDS.has(extension) ? extension : (extension ? '其他' : '无扩展名');
     kinds.set(kind, (kinds.get(kind) || 0) + 1);
     const sizeBytes = Number(file && file.sourceSnapshot && file.sourceSnapshot.sizeBytes);
     if (Number.isFinite(sizeBytes)) totalBytes += sizeBytes;
@@ -26728,7 +26731,8 @@ if (hasSingleInstanceLock) app.whenReady()
         }
         try {
           // 转储含进程内存片段，只保留最近几个。
-          if (crashDumpsDirectory) pruneCrashDumps(fs, crashDumpsDirectory);
+          //   只在转储目录确实位于本应用数据目录内时清理（否则那里可能有其他程序的转储）。
+          if (crashDumpsDirectory) pruneCrashDumps(fs, crashDumpsDirectory, undefined, { ownerDirectory: app.getPath('userData') });
         } catch (error) {
           reportCrashSetupFailure(error);
         }
