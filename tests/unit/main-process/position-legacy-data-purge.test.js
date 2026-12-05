@@ -107,6 +107,7 @@ test('第一段：文件被占用或设置写入失败时不抛出，记录失�
   const busy = new Map([['position-data.sqlite', 'EBUSY'], ['position-data.sqlite-wal', 'EPERM']]);
   const fsImpl = {
     lstatSync: fs.lstatSync,
+    realpathSync: fs.realpathSync,
     unlinkSync(target) {
       const code = busy.get(path.basename(target));
       if (code) throw Object.assign(new Error(`${code}: resource busy or locked`), { code });
@@ -152,6 +153,63 @@ test('第一段：侧库路径上是目录时不递归删除；是符号链接�
   assert.equal(fs.readFileSync(path.join(root, 'position-data.sqlite', 'inner.txt'), 'utf8'), 'keep');
   assert.equal(fs.existsSync(path.join(root, 'position-data.sqlite-wal')), false);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+});
+
+test('第一段：平盘运行数据目录或其上级是符号链接时不删除链接目标里的同名文件，设置键照常清空', (t) => {
+  const layouts = {
+    // run-data/position-reconciliation 本身是链接
+    direct(userDataDir, target) {
+      fs.mkdirSync(path.join(userDataDir, 'run-data'));
+      fs.symlinkSync(target, positionRunRoot(userDataDir), 'dir');
+      return target;
+    },
+    // 上级 run-data 是链接：lstat 最后一级看到的是真实目录，只有真实路径比对能发现
+    parent(userDataDir, target) {
+      fs.mkdirSync(path.join(target, 'position-reconciliation'));
+      fs.symlinkSync(target, path.join(userDataDir, 'run-data'), 'dir');
+      return path.join(target, 'position-reconciliation');
+    }
+  };
+  for (const [label, build] of Object.entries(layouts)) {
+    const userDataDir = temporary(t);
+    const outside = temporary(t);
+    const filesDir = build(userDataDir, outside);
+    for (const name of SIDE_DB_FILES) fs.writeFileSync(path.join(filesDir, name), name);
+    const settings = settingsStore({ position_reconciliation_side_db_checkpoint_v1: 'x' });
+    const logs = collectLogs();
+
+    const result = purgePositionLegacySideDatabase({ userDataDir, ...settings, log: logs.log });
+    assert.deepEqual(result, {
+      settingsCleared: 1, filesRemoved: 0, failures: ['dir=position-reconciliation code=not-a-plain-directory']
+    }, label);
+    assert.deepEqual(fs.readdirSync(filesDir).sort(), [...SIDE_DB_FILES].sort(), `${label}：链接目标里的文件保留`);
+    assert.deepEqual(logs.entries.map((entry) => entry.level), ['info', 'error'], label);
+    assert.equal(JSON.stringify(logs.entries).includes(outside), false, `${label}：日志不含路径`);
+  }
+});
+
+test('第一段：run-data 路径上是文件时视为没有平盘数据；真实路径无法读取时记失败且不删除', (t) => {
+  const blocked = temporary(t);
+  fs.writeFileSync(path.join(blocked, 'run-data'), 'not a directory');
+  assert.deepEqual(
+    purgePositionLegacySideDatabase({ userDataDir: blocked, ...settingsStore() }),
+    { settingsCleared: 0, filesRemoved: 0, failures: [] }
+  );
+
+  const userDataDir = temporary(t);
+  const root = positionRunRoot(userDataDir);
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'position-data.sqlite'), 'db');
+  const fsImpl = {
+    lstatSync: fs.lstatSync,
+    unlinkSync: fs.unlinkSync,
+    realpathSync() { throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); }
+  };
+  assert.deepEqual(
+    purgePositionLegacySideDatabase({ userDataDir, ...settingsStore(), fsImpl }),
+    { settingsCleared: 0, filesRemoved: 0, failures: ['dir=position-reconciliation code=EACCES'] }
+  );
+  assert.deepEqual(fs.readdirSync(root), ['position-data.sqlite']);
 });
 
 test('第二段：删除导入暂存目录，同级内容不动，重复执行无动作', (t) => {

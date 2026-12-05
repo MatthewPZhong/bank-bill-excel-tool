@@ -42,6 +42,23 @@ function lstatOrNull(fsImpl, target) {
   }
 }
 
+// 平盘运行数据目录（run-data/position-reconciliation）是否仍是数据目录内的真实目录。
+//   lstat 只看最后一级：上级（run-data）是符号链接或联接点时，要靠真实路径比对才能发现。
+//   返回 'absent'（目录不存在，没有可删内容）、'plain'（可以在其中删除）或 'foreign'（不是数据目录内的真实目录）。
+function inspectLegacyRunDataDir(fsImpl, userDataRoot) {
+  const runDataDir = path.join(userDataRoot, ...POSITION_LEGACY_RUN_DATA_PARTS);
+  let stat;
+  try {
+    stat = fsImpl.lstatSync(runDataDir);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return 'absent';
+    throw error;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return 'foreign';
+  const expected = path.join(fsImpl.realpathSync(userDataRoot), ...POSITION_LEGACY_RUN_DATA_PARTS);
+  return fsImpl.realpathSync(runDataDir) === expected ? 'plain' : 'foreign';
+}
+
 // 第一段（主库初始化之后、任何存档或恢复入口之前）：清空三个设置键，删除侧库及其附属文件。
 //   先清键后删文件：两步都可重复执行，中途退出时下次启动重做一遍即可。
 function purgePositionLegacySideDatabase({ userDataDir, readSetting, writeSetting, fsImpl = fs, log = null }) {
@@ -55,8 +72,20 @@ function purgePositionLegacySideDatabase({ userDataDir, readSetting, writeSettin
       result.failures.push(`setting=${key} code=${errorCode(error)}`);
     }
   }
-  const dbPath = path.join(path.resolve(String(userDataDir)), ...POSITION_LEGACY_RUN_DATA_PARTS, POSITION_LEGACY_SIDE_DB_NAME);
-  for (const suffix of POSITION_LEGACY_SIDE_DB_SUFFIXES) {
+  const userDataRoot = path.resolve(String(userDataDir));
+  const dbPath = path.join(userDataRoot, ...POSITION_LEGACY_RUN_DATA_PARTS, POSITION_LEGACY_SIDE_DB_NAME);
+  // 只在数据目录内的真实目录里删除：平盘运行数据目录或其上级是符号链接、联接点时，
+  //   同名文件属于链接目标，不是本应用的旧数据，保留并记日志。
+  let runDataDirState = 'foreign';
+  try {
+    runDataDirState = inspectLegacyRunDataDir(fsImpl, userDataRoot);
+    if (runDataDirState === 'foreign') {
+      result.failures.push('dir=position-reconciliation code=not-a-plain-directory');
+    }
+  } catch (error) {
+    result.failures.push(`dir=position-reconciliation code=${errorCode(error)}`);
+  }
+  for (const suffix of runDataDirState === 'plain' ? POSITION_LEGACY_SIDE_DB_SUFFIXES : []) {
     const name = `${POSITION_LEGACY_SIDE_DB_NAME}${suffix}`;
     try {
       const stat = lstatOrNull(fsImpl, `${dbPath}${suffix}`);

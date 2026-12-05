@@ -3021,20 +3021,108 @@ test('平盘遗留终态通知重放未完成时丢弃并记日志；同批其�
   assert.equal(kept[0].payload.owner.operationContext.moduleId, 'pre-fund-reconciliation');
   assert.equal(service.finishFileTaskCalls.length, 0, '批次不存在时不得调用 finishFileTask');
   assert.deepEqual(finalized, [], '平盘通知未走到业务收尾');
+  // 每条丢弃各记一条日志：通知已从 outbox 移除，日志须带上可追溯的 outbox 编号、通道、Task Run 与批次号。
   const discardLog = warnings.filter((item) => item.message.includes('平盘对账后端已清空'));
-  assert.equal(discardLog.length, 1);
-  assert.match(discardLog[0].detail, /^共 2 条：/);
-  assert.equal((discardLog[0].detail.match(/reason=replay-incomplete/g) || []).length, 2);
-  // 丢弃的通知已从 outbox 移除，日志须带上可追溯的通道、Task Run 与批次号。
-  assert.match(discardLog[0].detail,
-    /operation=position-reconciliation:mappings:save taskRun=position-legacy-conflict reason=replay-incomplete/);
-  assert.match(discardLog[0].detail,
-    /operation=position-reconciliation:run:export taskRun=position-legacy-file batch=2026-08-18-077 reason=replay-incomplete/);
-  assert.doesNotMatch(discardLog[0].detail, /pre-fund-kept/);
+  assert.equal(discardLog.length, 2);
+  const details = discardLog.map((item) => item.detail).sort();
+  assert.match(details.find((detail) => detail.includes('position-legacy-conflict')),
+    /^outbox=[0-9a-f-]{36} operation=position-reconciliation:mappings:save taskRun=position-legacy-conflict reason=replay-incomplete$/);
+  assert.match(details.find((detail) => detail.includes('position-legacy-file')),
+    /^outbox=[0-9a-f-]{36} operation=position-reconciliation:run:export taskRun=position-legacy-file batch=2026-08-18-077 reason=replay-incomplete$/);
+  assert.equal(details.some((detail) => detail.includes('pre-fund-kept')), false);
 
   // 再次重放：没有可丢弃的平盘通知，也不重复记日志。
   assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 1 });
-  assert.equal(warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length, 1);
+  assert.equal(warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length, 2);
+});
+
+test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时通知留盘、下次重做并再记一次', async (t) => {
+  const { controller, outboxStore, warnings } = positionOutboxHarness(t, {
+    finishTaskRun: (taskRunId) => ({
+      ok: false, code: 'ARCHIVE_TASK_STATUS_CONFLICT', message: '状态冲突', taskRun: { taskRunId, status: 'cancelled' }
+    })
+  });
+  for (const taskRunId of ['position-order-a', 'position-order-b']) {
+    controller.persistTaskTerminalIntent({
+      owner: positionOperationOwner(taskRunId),
+      sourceOperation: 'position-reconciliation:mappings:save',
+      terminalOutcome: positionTerminalOutcome(taskRunId)
+    });
+  }
+  const discardLogs = () => warnings.filter((item) => item.message.includes('平盘对账后端已清空'));
+  const originalRemove = outboxStore.remove.bind(outboxStore);
+  const loggedBeforeRemove = [];
+  let removeCalls = 0;
+  outboxStore.remove = (id) => {
+    removeCalls += 1;
+    loggedBeforeRemove.push(discardLogs().some((item) => item.detail.startsWith(`outbox=${id} `)));
+    // 第二条移除失败（例如文件被占用）：此前已移除的那一条必须已经有日志。
+    if (removeCalls === 2) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    originalRemove(id);
+  };
+
+  await assert.rejects(controller.flushOutbox(), /EBUSY/);
+  assert.deepEqual(loggedBeforeRemove, [true, true]);
+  assert.equal(outboxStore.list().length, 1, '移除失败的通知仍在 outbox');
+  assert.equal(discardLogs().length, 2);
+
+  outboxStore.remove = originalRemove;
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
+  assert.deepEqual(outboxStore.list(), []);
+  assert.equal(discardLogs().length, 3, '重做时再记一次');
+});
+
+test('平盘遗留通知的 owner 无法解析：归属可独立确认的丢弃，归属不明或冲突的仍交给通用路径', async (t) => {
+  const record = (owner, moduleId) => ({
+    version: 2,
+    owner,
+    ...(moduleId === undefined ? {} : { moduleId }),
+    sourceOperation: 'position-reconciliation:mappings:save',
+    files: [],
+    terminalOutcome: positionTerminalOutcome('position-owner-invalid')
+  });
+  const incompleteOperationOwner = (moduleId) => {
+    const owner = positionOperationOwner('position-owner-invalid');
+    delete owner.operationContext.parentRunId; // 缺一个必填字段
+    owner.operationContext.moduleId = moduleId;
+    return owner;
+  };
+
+  // ① 可独立确认：owner 与顶层的 moduleId 都是平盘；旧格式 owner（字段直接在 owner 上）；owner 不是对象但顶层声明平盘。
+  {
+    const { controller, service, outboxStore, warnings } = positionOutboxHarness(t);
+    outboxStore.enqueue(record(incompleteOperationOwner(POSITION_MODULE_ID), POSITION_MODULE_ID));
+    outboxStore.enqueue(record({ batchId: 'not-a-number', moduleId: POSITION_MODULE_ID, taskRunId: 'position-legacy-v0' }));
+    outboxStore.enqueue(record('corrupted', POSITION_MODULE_ID));
+    controller.persistTaskTerminalIntent({
+      owner: positionOperationOwner('position-legacy-valid'),
+      sourceOperation: 'position-reconciliation:mappings:save',
+      terminalOutcome: positionTerminalOutcome('position-legacy-valid')
+    });
+
+    assert.deepEqual(await controller.flushOutbox(), { flushed: 1, discarded: 3, remaining: 0 });
+    assert.deepEqual(outboxStore.list(), []);
+    assert.deepEqual(service.finishTaskRunCalls.map((call) => call.taskRunId), ['position-legacy-valid'],
+      'owner 无效的通知不写 Task Run');
+    const details = warnings.filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
+    assert.equal(details.length, 3);
+    assert.equal(details.every((detail) => /^outbox=[0-9a-f-]{36} .*reason=owner-invalid$/.test(detail)), true);
+    assert.equal(details.some((detail) => detail.includes('taskRun=position-owner-invalid')), true);
+    assert.equal(details.some((detail) => detail.includes('taskRun=position-legacy-v0')), true);
+  }
+
+  // ② 归属不明（没有任何 moduleId 声明）或声明冲突：不丢弃，通用路径照旧报错，通知留盘。
+  for (const [label, payload] of [
+    ['没有 moduleId 声明', record('corrupted')],
+    ['顶层是平盘、owner 声明其他模块', record(incompleteOperationOwner('pre-fund-reconciliation'), POSITION_MODULE_ID)],
+    ['owner 声明平盘、顶层是其他模块', record(incompleteOperationOwner(POSITION_MODULE_ID), 'pre-fund-reconciliation')]
+  ]) {
+    const { controller, outboxStore, warnings } = positionOutboxHarness(t);
+    outboxStore.enqueue(payload);
+    await assert.rejects(controller.flushOutbox(), TypeError, label);
+    assert.equal(outboxStore.list().length, 1, label);
+    assert.deepEqual(warnings.filter((item) => item.message.includes('平盘对账后端已清空')), [], label);
+  }
 });
 
 test('平盘遗留通知的终态意图无法解析时先丢弃，不写 Task Run、不阻断其余通知重放', async (t) => {
@@ -3061,8 +3149,8 @@ test('平盘遗留通知的终态意图无法解析时先丢弃，不写 Task Ru
   assert.deepEqual(service.finishTaskRunCalls.map((call) => call.taskRunId), ['position-legacy-valid']);
   assert.deepEqual(outboxStore.list(), []);
   const discardLog = warnings.filter((item) => item.message.includes('平盘对账后端已清空'));
-  assert.equal(discardLog.length, 1);
-  assert.equal((discardLog[0].detail.match(/reason=terminal-intent-invalid/g) || []).length, 2);
+  assert.equal(discardLog.length, 2);
+  assert.equal(discardLog.every((item) => /^outbox=[0-9a-f-]{36} .*reason=terminal-intent-invalid$/.test(item.detail)), true);
 });
 
 test('平盘遗留的建批次通知重放失败时丢弃，存档中心初始化不再被它阻断', async (t) => {

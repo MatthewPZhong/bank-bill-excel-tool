@@ -109,10 +109,103 @@ test('受管源适配不可用：文件仍在时保持失败，不删除、不�
   assert.equal(fixture.completedCount(), 1);
 });
 
-test('受管源路径非法或根目录不是绝对路径时不按已缺失处理', async (t) => {
+// “不存在”必须是计划登记的那个位置不存在：暂存根或其上下级被换成链接时，原文件可能还在原目录里。
+test('暂存根、其上级或中间目录被换成指向别处的符号链接时不按已缺失处理，原文件保留', async (t) => {
+  const layouts = {
+    // 原暂存根改名，原位置换成指向空目录的链接
+    '暂存根被替换'(fixture, emptyDir) {
+      const renamed = `${fixture.stagingRoot}-renamed`;
+      fs.renameSync(fixture.stagingRoot, renamed);
+      fs.symlinkSync(emptyDir, fixture.stagingRoot, 'dir');
+      return path.join(renamed, 'job-1', '平盘银行流水.xlsx');
+    },
+    // 上级目录改名，原位置换成指向空目录的链接：沿原路径看暂存根“不存在”
+    '上级目录被替换'(fixture, emptyDir) {
+      const parent = path.dirname(fixture.stagingRoot);
+      const renamed = `${parent}-renamed`;
+      fs.renameSync(parent, renamed);
+      fs.symlinkSync(emptyDir, parent, 'dir');
+      return path.join(renamed, 'import-staging', 'job-1', '平盘银行流水.xlsx');
+    },
+    // 暂存根身份不变，根以下的任务目录换成链接
+    '任务目录被替换'(fixture, emptyDir) {
+      const jobDir = path.join(fixture.stagingRoot, 'job-1');
+      const renamed = path.join(fixture.stagingRoot, 'job-1-renamed');
+      fs.renameSync(jobDir, renamed);
+      fs.symlinkSync(emptyDir, jobDir, 'dir');
+      return path.join(renamed, '平盘银行流水.xlsx');
+    }
+  };
+  for (const [label, rearrange] of Object.entries(layouts)) {
+    const fixture = createFixture(t);
+    fs.writeFileSync(fixture.targetPath, 'data');
+    const emptyDir = path.join(path.dirname(fixture.service.rootDir), 'empty-elsewhere');
+    fs.mkdirSync(emptyDir);
+    const movedFile = rearrange(fixture, emptyDir);
+
+    const result = await executeDeletePlan(fixture.service, fixture.job);
+    assert.equal(result.ok, false, label);
+    assert.deepEqual(result.failures.map((failure) => failure.code), ['ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN'], label);
+    assert.equal(fixture.item.state, 'failed', label);
+    assert.equal(fixture.completedCount(), 0, label);
+    assert.equal(fs.readFileSync(movedFile, 'utf8'), 'data', `${label}：原文件保留`);
+  }
+});
+
+test('暂存根被同名的另一个目录或文件占位时不按已缺失处理；占位清掉后可以收口', async (t) => {
+  for (const [label, occupy] of [
+    ['重建的同名目录', (root) => fs.mkdirSync(root)],
+    ['同名文件', (root) => fs.writeFileSync(root, 'not a directory')]
+  ]) {
+    const fixture = createFixture(t);
+    fs.rmSync(fixture.stagingRoot, { recursive: true, force: true });
+    // 先占住原 inode 编号再建占位，避免文件系统复用编号让身份碰巧相同。
+    fs.mkdirSync(`${fixture.stagingRoot}-inode-holder`);
+    occupy(fixture.stagingRoot);
+    const result = await executeDeletePlan(fixture.service, fixture.job);
+    assert.equal(result.ok, false, label);
+    assert.equal(fixture.item.state, 'failed', label);
+    assert.equal(fixture.completedCount(), 0, label);
+
+    fs.rmSync(fixture.stagingRoot, { recursive: true, force: true });
+    const retried = await executeDeletePlan(fixture.service, fixture.job);
+    assert.equal(retried.ok, true, label);
+    assert.equal(fixture.item.state, 'already-missing', label);
+  }
+});
+
+test('经由符号链接访问的数据目录：链接仍指向计划登记的真实位置时，暂存根删除后照常收口', async (t) => {
+  const fixture = createFixture(t);
+  const base = path.dirname(fixture.service.rootDir);
+  const alias = path.join(base, 'alias');
+  fs.symlinkSync(path.join(base, 'run-data'), alias, 'dir');
+  const aliasedRoot = path.join(alias, 'position-reconciliation', 'import-staging');
+  fixture.item.managedRootIdentity = { ...fixture.item.managedRootIdentity, rootDir: aliasedRoot };
+  fs.rmSync(fixture.stagingRoot, { recursive: true, force: true });
+
+  const result = await executeDeletePlan(fixture.service, fixture.job);
+  assert.equal(result.ok, true);
+  assert.equal(fixture.item.state, 'already-missing');
+
+  // 链接改指别处后，同一份计划不再能确认。
+  const other = createFixture(t);
+  const otherBase = path.dirname(other.service.rootDir);
+  const otherAlias = path.join(otherBase, 'alias');
+  fs.mkdirSync(path.join(otherBase, 'elsewhere', 'position-reconciliation'), { recursive: true });
+  fs.symlinkSync(path.join(otherBase, 'elsewhere'), otherAlias, 'dir');
+  other.item.managedRootIdentity = {
+    ...other.item.managedRootIdentity, rootDir: path.join(otherAlias, 'position-reconciliation', 'import-staging')
+  };
+  const rejected = await executeDeletePlan(other.service, other.job);
+  assert.equal(rejected.ok, false);
+  assert.equal(other.item.state, 'failed');
+});
+
+test('受管源路径非法、根目录不是绝对路径或计划缺少根的真实路径时不按已缺失处理', async (t) => {
   for (const mutate of [
     (item) => { item.managedRelativePath = '../outside.xlsx'; },
     (item) => { item.managedRootIdentity = { ...item.managedRootIdentity, rootDir: 'relative/root' }; },
+    (item) => { item.managedRootIdentity = { ...item.managedRootIdentity, realPath: '' }; },
     (item) => { item.managedRootIdentity = null; }
   ]) {
     const fixture = createFixture(t);

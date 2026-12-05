@@ -159,11 +159,31 @@ function isBackendResetOutboxRecord(payload, persistedOwner) {
   return !persistedOwner && isBackendResetModuleId(payload && payload.moduleId);
 }
 
+// owner 无法解析时的独立归属判断：通知顶层与 owner 里声明的 moduleId 至少有一处，且全部是后端已清空的模块。
+//   一处都没有声明（归属不明）或声明互相冲突的不算，仍交给通用路径按原有方式处理。
+function isBackendResetOutboxRecordWithInvalidOwner(payload) {
+  const declared = [];
+  const collect = (value) => {
+    if (value != null && String(value).trim()) declared.push(String(value).trim());
+  };
+  const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  collect(payload && payload.moduleId);
+  const owner = payload && payload.owner;
+  if (isObject(owner)) {
+    collect(owner.moduleId); // 无 version 的旧格式 owner：批次上下文字段直接在 owner 上
+    for (const key of ['operationContext', 'batchContext']) {
+      if (isObject(owner[key])) collect(owner[key].moduleId);
+    }
+  }
+  return declared.length > 0 && declared.every((moduleId) => isBackendResetModuleId(moduleId));
+}
+
 // 丢弃日志里的审计标识：只取通道名、Task Run 与批次号这类不含业务数据的标识，并限制字符集与长度；不写文件路径。
 function describeBackendResetOutboxRecord(record) {
   const payload = record && record.payload ? record.payload : {};
-  const owner = payload.owner && typeof payload.owner === 'object' ? payload.owner : {};
-  const context = owner.operationContext || owner.batchContext || {};
+  const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const owner = isObject(payload.owner) ? payload.owner : {};
+  const context = [owner.operationContext, owner.batchContext, owner].find(isObject) || {};
   const safe = (value) => String(value == null ? '' : value).replace(/[^A-Za-z0-9:_.-]/g, '').slice(0, 96);
   const parts = [`outbox=${safe(record && record.id)}`];
   const operation = safe(payload.sourceOperation || context.taskKey);
@@ -537,17 +557,32 @@ class ArchiveCenterController {
     let discarded = 0;
     const retainedRetiredIds = new Set();
     // v3.2.26（spec D6，🔴 资金红线）：后端已清空的模块（平盘）没有原任务恢复入口，其遗留通知不能无限期保留。
-    //   终态意图本身无法解析的先丢弃（否则下面的通用重放会抛错、阻断存档中心初始化）；其余照常重放。
+    //   owner 或终态意图本身无法解析的先丢弃（否则下面的通用重放会抛错、阻断存档中心初始化）；其余照常重放。
     const backendResetIds = new Set();
     const invalidBackendResetIds = new Set();
-    const discardedBackendReset = [];
+    // 丢弃一条平盘遗留通知：先逐条写处置日志、再从 outbox 移除。顺序不能反——通知移除后无处补记，
+    //   中途退出或后续通知出错时，已移除的必须已经有日志；移除失败则下次启动重做并再记一次。
+    const discardBackendResetRecord = (record, reason) => {
+      this._warn(
+        '平盘对账后端已清空，丢弃遗留的存档 outbox 通知',
+        `${describeBackendResetOutboxRecord(record)} reason=${reason}`
+      );
+      this.outboxStore.remove(record.id);
+      discarded += 1;
+    };
     for (const record of records) {
       const payload = record && record.payload ? record.payload : {};
       let persistedOwner;
       try {
         persistedOwner = payload.owner ? freezePersistedTaskOwner(payload.owner, { required: true }) : null;
       } catch (_error) {
-        continue; // owner 损坏时无法判断归属，交由下面的通用路径按原有方式处理。
+        // owner 损坏：能从通知自身的 moduleId 声明独立确认归属平盘的直接丢弃；
+        //   归属不明或声明冲突的交由下面的通用路径按原有方式处理。
+        if (isBackendResetOutboxRecordWithInvalidOwner(payload)) {
+          invalidBackendResetIds.add(record.id);
+          discardBackendResetRecord(record, 'owner-invalid');
+        }
+        continue;
       }
       if (!isBackendResetOutboxRecord(payload, persistedOwner)) continue;
       backendResetIds.add(record.id);
@@ -555,9 +590,8 @@ class ArchiveCenterController {
       try {
         normalizeTerminalOutcome(payload.terminalOutcome, this.terminalRouteRegistry);
       } catch (_error) {
-        this.outboxStore.remove(record.id);
         invalidBackendResetIds.add(record.id);
-        discardedBackendReset.push(`${describeBackendResetOutboxRecord(record)} reason=terminal-intent-invalid`);
+        discardBackendResetRecord(record, 'terminal-intent-invalid');
       }
     }
     for (const record of records) {
@@ -803,17 +837,8 @@ class ArchiveCenterController {
     //   对应批次 / Task Run 若仍在进行中，不再受这条通知保护，由启动扫尾标为中断。
     if (backendResetIds.size) {
       for (const item of this.outboxStore.list()) {
-        if (!backendResetIds.has(item.id)) continue;
-        this.outboxStore.remove(item.id);
-        discardedBackendReset.push(`${describeBackendResetOutboxRecord(item)} reason=replay-incomplete`);
+        if (backendResetIds.has(item.id)) discardBackendResetRecord(item, 'replay-incomplete');
       }
-    }
-    if (discardedBackendReset.length) {
-      discarded += discardedBackendReset.length;
-      this._warn(
-        '平盘对账后端已清空，遗留的存档 outbox 通知重放未完成，已丢弃',
-        `共 ${discardedBackendReset.length} 条：${discardedBackendReset.join('；')}`
-      );
     }
     const remaining = this.outboxStore.list().filter((item) => !retainedRetiredIds.has(item.id)).length;
     return { flushed, discarded, remaining };

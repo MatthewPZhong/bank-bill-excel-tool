@@ -4,6 +4,15 @@
     const { escapeHtml, createConfirmDialog, getDarkModeController, mountAppearanceSettings,
       mountTemplateFiles, mountBankAccounts, mountBalanceManagement, mountAiSettings, mountLinkedTableRetention, applyAppUpdateActionResult, applyAppUpdateStatus, getAppUpdateStatus,
       refreshOpenAppUpdateDialog, restartAndInstallAppUpdate, openReleaseNotes } = ui;
+// v3.2.26：存档中心不展示的主模块（后端已清空、等待重做的平盘）。这些模块仍在主菜单的 MODULES 里，
+//   所以存档的模块筛选与期限模块清单要单独排除。须与 src/backend/database/retired-modules.js 的
+//   BACKEND_RESET_MODULE_IDS 一致（tests/unit/archive-center-ui-contract.test.js 核对）。
+const ARCHIVE_HIDDEN_MODULE_IDS = Object.freeze(['position-reconciliation-process']);
+
+function listArchiveVisibleModules() {
+  return Object.values(MODULES).filter((module) => !ARCHIVE_HIDDEN_MODULE_IDS.includes(module.id));
+}
+
 function archiveCenterBatchId(batch) {
   return String(batch?.internalId ?? batch?.batchId ?? batch?.id ?? '');
 }
@@ -269,7 +278,7 @@ function createArchiveCenterPreviewApi() {
           retentionDays,
           retentionDaysByModule: { ...retentionDaysByModule },
           retentionModules: [
-            ...Object.values(MODULES).map(({ id, name }) => ({ id, name })),
+            ...listArchiveVisibleModules().map(({ id, name }) => ({ id, name })),
             { id: 'toolbox', name: '工具箱' }
           ],
           storageRoot: storagePath,
@@ -325,7 +334,7 @@ function createAppUpdateSettingsDialog(options = {}) {
 
   const archiveModules = new Map(
     [
-      ...Object.values(MODULES).map((module) => [module.id, module.name]),
+      ...listArchiveVisibleModules().map((module) => [module.id, module.name]),
       ['toolbox', '工具箱']
     ]
   );

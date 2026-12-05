@@ -251,6 +251,11 @@ async function parent() {
       check(result.openFileStatus === 'failed', `${label}：按附件编号打开平盘文件按不存在处理：${result.openFileStatus} ${result.openFileMessage}`);
       check(result.retentionModuleIds.length > 0 && !result.retentionModuleIds.includes(POSITION_MODULE_ID), `${label}：保留期设置不列出平盘`);
       check(result.setRetentionStatus === 'failed', `${label}：平盘保留期不可再改：${result.setRetentionStatus}`);
+      check(result.filterModuleIds.includes('new-account-generator') && result.filterModuleIds.includes('toolbox')
+        && !result.filterModuleIds.includes(POSITION_MODULE_ID),
+      `${label}：存档中心的模块筛选下拉框不列出平盘：${result.filterModuleIds.join(',')}`);
+      check(result.retentionOptionIds.includes('new-account-generator') && !result.retentionOptionIds.includes(POSITION_MODULE_ID),
+        `${label}：数据管理页的期限模块下拉框不列出平盘：${result.retentionOptionIds.join(',')}`);
       check(result.maintenance === 'completed', `${label}：进入存档中心的维护完成：${result.maintenance} ${result.maintenanceDetail || ''}`);
       check(result.cleanupJobsAfter === 0, `${label}：待完成删除任务已收口（暂存目录清理后目标已不存在）：${JSON.stringify(result.cleanupRetry)}`);
 
@@ -278,8 +283,8 @@ async function parent() {
         `${label}：遗留建批次通知的源文件已在清理前归档：${JSON.stringify(after.replayedArtifacts)}`);
       const logLines = listFiles(path.join(storageRoot, 'logs')).flatMap((file) => fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean)
         .map((line) => { try { return JSON.parse(line); } catch (_error) { return null; } }).filter(Boolean));
-      const discardLogs = logLines.filter((entry) => String(entry.message).includes('平盘对账后端已清空') && String(entry.message).includes('已丢弃'));
-      check(discardLogs.length === 1 && /^共 1 条：.*reason=replay-incomplete$/.test(String(discardLogs[0].details && discardLogs[0].details[0])),
+      const discardLogs = logLines.filter((entry) => String(entry.message).includes('平盘对账后端已清空') && String(entry.message).includes('丢弃遗留的存档 outbox 通知'));
+      check(discardLogs.length === 1 && /^outbox=[0-9a-f-]{36} .*reason=replay-incomplete$/.test(String(discardLogs[0].details && discardLogs[0].details[0])),
         `${label}：只有批次已不存在的那条通知被丢弃并记一次日志：${JSON.stringify(discardLogs.map((entry) => entry.details))}`);
       const purgeLogs = logLines.filter((entry) => entry.domain === 'position-legacy-purge');
       check(purgeLogs.length === 2 && purgeLogs.every((entry) => entry.level === 'info'),
@@ -348,6 +353,28 @@ function child() {
           const settings = await api.archiveCenter.getSettings();
           const retentionModules = (settings && settings.settings && settings.settings.retentionModules) || [];
           const setRetention = await api.archiveCenter.setModuleRetentionDays({ moduleId: ${JSON.stringify(POSITION_MODULE_ID)}, retentionDays: 365 });
+          // 真实界面：设置 → 存档中心的模块筛选、数据管理页的期限模块清单。先关掉启动时可能自动弹出的窗口。
+          const pause = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+          await pause(1000);
+          for (let attempt = 0; attempt < 10 && document.querySelector('.modal-overlay'); attempt += 1) { closeModal(); await pause(100); }
+          let settingsOverlay = null;
+          openModal(() => { settingsOverlay = createAppUpdateSettingsDialog(); return settingsOverlay; });
+          const optionValues = async (selector, minimum) => {
+            const waitUntil = performance.now() + 15000;
+            for (;;) {
+              const select = settingsOverlay.querySelector(selector);
+              const values = select ? Array.from(select.options, (option) => option.value) : [];
+              if (values.length >= minimum || performance.now() >= waitUntil) return values;
+              await pause(50);
+            }
+          };
+          settingsOverlay.querySelector('[data-tab="archive"]').click();
+          await pause(500);
+          const filterModuleIds = await optionValues('[data-filter="module"]', 2);
+          settingsOverlay.querySelector('[data-tab="data"]').click();
+          await pause(500);
+          const retentionOptionIds = await optionValues('[data-role="archive-retention-module"]', 2);
+          for (let attempt = 0; attempt < 10 && document.querySelector('.modal-overlay'); attempt += 1) { closeModal(); await pause(100); }
           return { currentModule: info.currentModule, routerModule: getModuleRouter().getCurrentModuleId(),
             enabledModules: Array.isArray(enabledModules) ? enabledModules : (enabledModules && enabledModules.enabledModules) || [],
             preloadNamespace: typeof api.positionReconciliation,
@@ -361,6 +388,7 @@ function child() {
             statsLatestBatchNumber: stats && stats.stats ? stats.stats.latestBatchNumber : null,
             openFileStatus: opened && opened.status, openFileMessage: opened && opened.message,
             retentionModuleIds: retentionModules.map((scope) => scope.id),
+            filterModuleIds, retentionOptionIds,
             setRetentionStatus: setRetention && setRetention.status,
             maintenance: maintenance.status, maintenanceDetail: maintenance.detail,
             cleanupRetry, cleanupJobsAfter: ((jobsAfter && jobsAfter.jobs) || []).length };

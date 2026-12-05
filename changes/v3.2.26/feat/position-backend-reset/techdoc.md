@@ -46,7 +46,7 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 1. 主库初始化之后：清空三个设置键，删除侧库文件及 `-wal`、`-shm`、`-journal`。先清键后删文件，中途退出时下次启动重做一遍即可。
 2. 存档中心初始化与应用恢复成功之后：删除 `import-staging` 目录（终态通知重放可能读取其中文件，顺序不能反）。
 
-不打开侧库、不判断结构版本：本版没有平盘后端，该路径下的文件都是旧数据。删除目录前确认是普通目录而非符号链接；任何异常只记日志，不抛出。
+不打开侧库、不判断结构版本：本版没有平盘后端，该路径下的文件都是旧数据。两段都只在数据目录内的真实目录里删除：删侧库前确认 `run-data/position-reconciliation` 是真实目录、真实路径仍在数据目录下（它或上级 `run-data` 是符号链接、联接点时不删，记 `dir=position-reconciliation code=not-a-plain-directory`，设置键照常清空）；删暂存目录前同样核对。任何异常只记日志，不抛出。
 
 **重做约束**：新后端接入前必须先删除本清理模块，或改用新的文件名与设置键，否则新数据会在启动时被删除。单测设有绊线：清理模块存在时 `src/main-process/position-reconciliation/` 不得存在。
 
@@ -78,12 +78,13 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 ### 7.2 遗留现场的处理（spec D6，🔴 需人工复核）
 
 - **进行中批次与 Task Run**：通用启动扫尾标为 `failed` / `ARCHIVE_TASK_INTERRUPTED`；待存档附件照常收口并计入清理闸门。原先平盘 owner 提供的“恢复批次保护”随 owner 删除，不再有批次被排除在扫尾之外。
-- **outbox 通知**：重放前先预检——终态意图无法按现有 route 登记规范化的（令牌为空、route 未登记）直接丢弃，不写 Task Run；其余按通用路径重放，业务收尾走 `legacy-position-terminal-route.js` 的空操作。一轮重放结束后仍留在 outbox 的平盘记录（Task Run 终态冲突、批次已不存在、建批次失败等）丢弃。每轮丢弃汇总成一条 `warning` 日志（“平盘对账后端已清空…已丢弃”，逐条带 `outbox=<id> operation=<通道> taskRun=<id> batch=<批次号> reason=<terminal-intent-invalid|replay-incomplete>`，不写文件路径）。其他模块的记录不受影响，仍按原有规则保留待重试。
+- **outbox 通知**：重放前先预检——owner 无法解析但能从通知自身独立确认归属平盘的（顶层与 owner 里声明的 `moduleId` 至少一处、且全部是平盘），以及终态意图无法按现有 route 登记规范化的（令牌为空、route 未登记），直接丢弃，不写 Task Run；owner 无法解析且归属不明或声明冲突的不丢弃，仍由通用路径按原有方式报错。其余按通用路径重放，业务收尾走 `legacy-position-terminal-route.js` 的空操作。一轮重放结束后仍留在 outbox 的平盘记录（Task Run 终态冲突、批次已不存在、建批次失败等）丢弃。每条丢弃**先**写一条 `warning` 日志（“平盘对账后端已清空，丢弃遗留的存档 outbox 通知”，带 `outbox=<id> operation=<通道> taskRun=<id> batch=<批次号> reason=<owner-invalid|terminal-intent-invalid|replay-incomplete>`，不写文件路径）**再**从 outbox 移除：通知移除后无处补记，中途退出或移除失败时已移除的都已有日志，未移除的下次启动重做并再记一次。其他模块的记录不受影响，仍按原有规则保留待重试。
 - **只追加、无终态意图的记录**（`metadata.positionOperationToken`）：`resolveOutboxTerminalIntent` 不再注入，追加完成即移除，对应批次由启动扫尾标中断。
 - **到期清理的收口凭证**：`_deleteOwnerInventory` 对平盘批次在其 Task Run 已终态（`succeeded` / `failed` / `cancelled` / `interrupted`）时不再要求原 owner 收口凭证；Task Run 仍在进行中的照旧拒绝；前半段“outbox 仍引用该批次则拒绝”的检查保留。
 - **到期候选**：`listExpiredBatches` 对平盘不排除进行中批次（与保留模块一致，区别于已下线模块），是否删除由上一条的删除准入把关。
-- **删除计划里的受管源**（旧版把平盘导入暂存文件登记为 `owned-temp`）：受管源适配已删。`batch-delete-plan.js` 在适配不可用时调用 `ownedSourceConfirmedMissing`——计划内路径合法、根目录为绝对路径且目标确认不存在（含整个暂存目录已被启动清理删除）才按 `already-missing` 收口；文件仍在则保持 `ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN`，不删除。适配可用时仍先走原归属核验。
+- **删除计划里的受管源**（旧版把平盘导入暂存文件登记为 `owned-temp`）：受管源适配已删。`batch-delete-plan.js` 在适配不可用时调用 `ownedSourceConfirmedMissing`——计划内路径合法、且**计划登记的那个位置**确认不存在才按 `already-missing` 收口：暂存根还在时须是真实目录、真实路径与 dev / ino 同计划登记一致，根以下逐级是真实目录直到某一级不存在；暂存根不在时（含整个暂存目录已被启动清理删除），最近的现存上级须是目录且沿原路径解析到的仍是计划登记的真实位置。文件仍在，或任何一级是符号链接 / 联接点、非目录、身份不符，都保持 `ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN`，不删除、不收口。适配可用时仍先走原归属核验。
 - **保留期**：批次的 `retention_until` 在建批时固化，到期清理按它执行；库里的平盘保留期覆盖值不再被读取，也不会被改写。spec §3 已按此修正措辞。
+- **存档界面的模块清单**：平盘仍在主菜单的 `MODULES` 里，`src/renderer/dialogs/app-settings.js` 的存档模块筛选与期限模块兜底清单改由 `listArchiveVisibleModules()` 构造，排除渲染端声明的 `ARCHIVE_HIDDEN_MODULE_IDS`（须与后端 `BACKEND_RESET_MODULE_IDS` 一致，`archive-center-ui-contract.test.js` 核对）。
 - **遗留发布记录**：`publication-recovery/archive-owner.js` 的两条平盘导出识别条目保留，`retired-recovery-actions.js` 把 `position:import`、`position:export-run` 加入只读过滤，避免遗留 journal / recovery hold 中止启动。
 
 已知残余（所有模块共有的既有行为，非本次引入）：outbox 主循环里服务调用若直接抛错而非返回失败，本轮重放在循环后丢弃之前中断，平盘记录留到下次启动再处理。
@@ -109,6 +110,6 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 
 ### 7.5 验证入口
 
-- 单测：`position-legacy-data-purge`、`position-backend-reset-registrations`、`template-resources-position-structures`、`archive-center-controller`（文末 6 个平盘用例）、`archive-delete-plan-owned-source-missing`、`backend/database/archive-repository-position-hidden`、`renderer-position-reconciliation`。
-- 集成：`scripts/integration/position-backend-reset-upgrade-compat.js`（v3.2.25 形态数据目录，真实 Main 启动两次）；`template-resources-versions.js`、`bank-statement-input-template-version.js`、`shared-xlsx-boundary.js`、`archive-center-module-retention.js`、`archive-center-permanent-delete.js`、`task-adapter-recovery.js` 去平盘后的回归。
+- 单测：`position-legacy-data-purge`、`position-backend-reset-registrations`、`template-resources-position-structures`、`archive-center-controller`（文末 8 个平盘用例）、`archive-delete-plan-owned-source-missing`、`backend/database/archive-repository-position-hidden`、`renderer-position-reconciliation`、`archive-center-ui-contract`（存档模块清单）；renderer lifecycle 的 `app-settings` 夹具核对两个下拉框不含平盘。
+- 集成：`scripts/integration/position-backend-reset-upgrade-compat.js`（v3.2.25 形态数据目录，真实 Main 启动两次，含真实设置弹窗里的模块下拉框；已列入集成 runner 的独占清单）；`template-resources-versions.js`、`bank-statement-input-template-version.js`、`shared-xlsx-boundary.js`、`archive-center-module-retention.js`、`archive-center-permanent-delete.js`、`task-adapter-recovery.js` 去平盘后的回归。
 - 遗留项：`knowledge/backlog.md` B210（重做时须处理的事项）、B211（共享代码里的平盘专属分支）、B212（Windows 实机验收）。

@@ -154,7 +154,9 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const archiveModulesStart = renderer.indexOf('const archiveModules = new Map(');
     const archiveModulesEnd = renderer.indexOf('const archiveState = {', archiveModulesStart);
     const archiveModulesSource = renderer.slice(archiveModulesStart, archiveModulesEnd);
-    assert.match(archiveModulesSource, /Object\.values\(MODULES\)/);
+    // v3.2.26：筛选项来自排除后端已清空模块后的主模块清单。
+    assert.match(archiveModulesSource, /listArchiveVisibleModules\(\)/);
+    assert.match(renderer, /function listArchiveVisibleModules\(\) \{\s*return Object\.values\(MODULES\)\.filter\(/);
     assert.match(archiveModulesSource, /\['toolbox', '工具箱'\]/);
     assert.doesNotMatch(archiveModulesSource, /module\.id !== MODULES\.vccFinancialOp\.id/);
     const mainModulesSource = renderer.slice(
@@ -247,6 +249,22 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.match(renderer, /batchNumber/);
     assert.match(renderer, /listBatches\(filters\)/);
     assert.match(renderer, /archiveCenterBatchNumber\(batch\)[\s\S]*?includes\(requestedBatchNumber\)/);
+  });
+
+  test('存档的模块筛选与期限模块清单排除后端已清空的模块，清单与后端一致', () => {
+    const { BACKEND_RESET_MODULE_IDS } = require('../../src/backend/database/retired-modules');
+    const { listVisibleArchiveScopes } = require('../../src/main-process/archive-center/module-scope-registry');
+    const declared = renderer.match(/const ARCHIVE_HIDDEN_MODULE_IDS = Object\.freeze\(\[([^\]]*)\]\);/);
+    assert.ok(declared, '渲染端应声明存档隐藏模块清单');
+    const rendererIds = declared[1].split(',').map((item) => item.trim().replace(/^'|'$/g, '')).filter(Boolean);
+    assert.deepEqual(rendererIds, [...BACKEND_RESET_MODULE_IDS]);
+    // 主进程的可见存档范围同样不含这些模块，两端口径一致。
+    const visibleScopeIds = listVisibleArchiveScopes().map((scope) => scope.id);
+    for (const moduleId of rendererIds) assert.equal(visibleScopeIds.includes(moduleId), false, moduleId);
+    // 筛选项与预览用的期限模块清单都经由排除后的清单构造，不再直接遍历主菜单模块。
+    const settingsDialog = read('src/renderer/dialogs/app-settings.js');
+    assert.equal((settingsDialog.match(/listArchiveVisibleModules\(\)\.map/g) || []).length, 2);
+    assert.equal((settingsDialog.match(/Object\.values\(MODULES\)\.map/g) || []).length, 0);
   });
 
   test('存档设置齿轮紧邻“存档中心”，文件总大小保持独立靠右', () => {
