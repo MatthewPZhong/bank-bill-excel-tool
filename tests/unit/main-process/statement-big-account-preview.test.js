@@ -1239,7 +1239,8 @@ test('非 bill-split 缓存行注入大账号且移除 selectedCurrency 已短�
       'buildStatementGenerationConfig',
       'buildMappedRowsForFile',
       'mapEachCollectingCurrencyBigAccountIssues',
-      'dropIssuesOverriddenBySelectedBigAccount'
+      'dropIssuesOverriddenBySelectedBigAccount',
+      'withoutOverriddenAccountFlags'
     ],
     [
       () => config,
@@ -1248,6 +1249,7 @@ test('非 bill-split 缓存行注入大账号且移除 selectedCurrency 已短�
       '__MULTI_BIG_ACCOUNT__',
       (rows) => {
         const cloned = rows.map((row) => row.slice());
+        if (Array.isArray(rows.rowMetas)) cloned.rowMetas = rows.rowMetas;
         if (Array.isArray(rows.issues)) {
           cloned.issues = rows.issues.map((issue) => ({ ...issue }));
         }
@@ -1258,7 +1260,8 @@ test('非 bill-split 缓存行注入大账号且移除 selectedCurrency 已短�
       () => ({ billSplitMerge: { enabled: false } }),
       () => { throw new Error('reuseMappedRows 不得重新解析文件'); },
       mapEachCollectingCurrencyBigAccountIssues,
-      loadFunction('dropIssuesOverriddenBySelectedBigAccount')
+      loadFunction('dropIssuesOverriddenBySelectedBigAccount'),
+      loadFunction('withoutOverriddenAccountFlags')
     ]
   );
   const sourceRows = [
@@ -1276,6 +1279,8 @@ test('非 bill-split 缓存行注入大账号且移除 selectedCurrency 已短�
       { sourceField: '金额', digitCount: 16 }
     ] }
   ];
+  // v3.2.26：账户、币种被大账号覆盖，读变样的标记不再适用
+  sourceRows.rowMetas = [{ sourceRowNumber: 2, accountTextChanged: ['MerchantId'] }, { sourceRowNumber: 3 }];
   const [entry] = rebuild({
     fileEntries: [{ filePath: '/private/A.xlsx', detailRows: sourceRows }],
     fallbackTemplateConfig: config,
@@ -1292,6 +1297,8 @@ test('非 bill-split 缓存行注入大账号且移除 selectedCurrency 已短�
     { type: 'date-invalid', rawValue: 'bad-date' },
     { type: 'long-number-unverified', rowNumber: 3, cells: [{ sourceField: '金额', digitCount: 16 }] }
   ]);
+  assert.deepEqual(entry.detailRows.rowMetas, [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }]);
+  assert.deepEqual(sourceRows.rowMetas[0].accountTextChanged, ['MerchantId'], '不得修改 prepare 缓存的行信息');
   assert.equal(sourceRows.issues.length, 4, '不得修改 prepare 缓存告警');
   assert.equal(sourceRows.issues[3].cells.length, 2, '不得修改 prepare 缓存告警的来源');
 });
@@ -1730,6 +1737,7 @@ test('大账号续跑沿用重复提示中确认覆盖的旧路径：跨目录�
       buildImportResultFromGeneratedFiles: () => ({ status: 'success' }),
       persistBigAccountOrderAfterGeneration: ({ result }) => result,
       clearGeneratedExports: () => {},
+      capturePendingManualBalance: () => () => {},
       clearPendingManualBalancePrompt: () => {},
       STATEMENT_SOURCE_FRESHNESS_FAILURE: { code: 'STATEMENT_SOURCE_FRESHNESS_FAILURE' },
       FileValidationError: class FileValidationError extends Error {},
@@ -1805,6 +1813,8 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     // v3.2.19：重复账单过滤——本测试的模板未勾选（条目没有源行指纹）
     hasDuplicateRowKeys: require('../../../src/main-process/statement-duplicate-review').hasSourceRowKeys,
     isDuplicateRowFilterEnabled: () => false,
+    // v3.2.26：单一日期文件过滤原始账单——本测试的模板未勾选
+    isSingleDateFilterActive: () => false,
     // v3.2.21：跨 Sheet 回填全部跳过时按没有交易数据返回（逐行原因按「行号:原因」简写）
     archiveOperationContext: { getStore: () => null },
     buildImportWarningDetailLines: (warnings) => warnings.map((warning) => `${warning.rowNumber}:${warning.reason}`),
@@ -2016,6 +2026,7 @@ test('v3.2.22 指定模板、多大账号映射但没有候选大账号（只维
       appendLog: (_root, error) => { throw error; },
       statementDuplicateReview: { clear: () => {} },
       clearGeneratedExports: () => {},
+      capturePendingManualBalance: () => () => {},
       clearPendingManualBalancePrompt: () => {},
       clearPendingBigAccountSelection: () => {},
       // 原路径：未选定大账号时按原口径拒绝
@@ -2803,4 +2814,49 @@ test('v3.2.21 跨 Sheet 回填：指定模板已记住固定大账号顺序时�
   assert.equal(result.status, 'error');
   assert.equal(result.errorCode, 'NO_TRANSACTION_DATA');
   assert.deepEqual(result.detailLines, ['3:no-source-row']);
+});
+
+// v3.2.26「单一日期文件过滤原始账单」：同组文件要核对账户原文，只看本批用到的模板与实际生效的开关
+test('本批同组是否用了单一日期过滤：不在本批、外层「过滤账单」没勾、其他组都不算', () => {
+  const sibling = { id: 2, channelId: 1, preprocessSingleDateFilter: true };
+  const run = ({ templates = [sibling], enabledOuter = [2], config = {}, batch = [1, 2] } = {}) => loadFunction(
+    'isSingleDateFilterUsedInGroup',
+    ['database', 'resolveGenerationGroupKey', 'isSingleDateFilterActive'],
+    [
+      { getTemplate: (id) => templates.find((item) => item.id === id) || null, getTemplateMappings: (id) => ({ mappings: { id } }) },
+      (template) => `channel:${template.channelId}`,
+      (template, mappings) => template.preprocessSingleDateFilter === true && enabledOuter.includes(mappings.id)
+    ]
+  )({ template: { id: 1, channelId: 1 }, ...config }, batch);
+  assert.equal(run(), true);
+  assert.equal(run({ batch: [1] }), false, '不在本批');
+  assert.equal(run({ enabledOuter: [] }), false, '外层没勾');
+  assert.equal(run({ templates: [{ ...sibling, channelId: 9 }] }), false, '其他组');
+  assert.equal(run({ templates: [], config: { singleDateFilterEnabled: true } }), true);
+});
+
+test('去除记录的模板编号：只列去掉了明细的模板，不重复；指定模板的条目用传入的模板', () => {
+  const ids = loadFunction('singleDateTemplateIds', ['statementGenerationHelpers'], [
+    { countSingleDateDroppedRows: ([entry]) => entry.dropped }
+  ]);
+  const entries = [{ matchedTemplateId: 5, dropped: 1 }, { matchedTemplateId: 6, dropped: 2 }, { matchedTemplateId: 7, dropped: 0 }, { matchedTemplateId: 5, dropped: 1 }];
+  assert.equal(ids(entries), '5、6');
+  assert.equal(ids([{ dropped: 1 }], { id: 9 }), '9');
+});
+
+test('指定模板补录余额后重新生成：银行在导入之后改过就要求重新导入，没变或没有去掉明细时照常', () => {
+  const check = (currentName, bankName) => loadFunction(
+    'assertSingleDateBankUnchanged',
+    ['database', 'splitTemplateName', 'resolveStatementOutputName', 'FileValidationError'],
+    [
+      { getTemplate: () => (currentName ? { id: 1, name: currentName } : null) },
+      (name) => ({ bankName: name.split('-')[0] }),
+      (template) => template.name,
+      Error
+    ]
+  )({ template: { id: 1 }, preparedDetailRows: Object.assign([], bankName ? { singleDateBankName: bankName } : {}) });
+  assert.doesNotThrow(() => check('甲银行-上海', '甲银行'));
+  assert.throws(() => check('乙银行-上海', '甲银行'));
+  assert.throws(() => check('', '甲银行'));
+  assert.doesNotThrow(() => check('乙银行-上海', ''));
 });

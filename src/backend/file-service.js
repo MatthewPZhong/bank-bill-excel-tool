@@ -41,6 +41,11 @@ const {
   scanDuplicateSourceRows
 } = require('./file-service/duplicate-source-rows');
 const {
+  dropSingleDateRows,
+  hasSingleDateFilter,
+  scanSingleDateRows
+} = require('./file-service/single-date-filter');
+const {
   classifyBalanceStatementSource,
   ensureSupportedFile,
   extractEnumValuesFromImportedFile,
@@ -256,6 +261,10 @@ function buildMappedRows({
   crossSheetBackfillRule = null,
   // v3.2.21：按金额识别时认作币种的代码（main.js 按币种映射表下发）；未给出时取 currencyMappings 的代码
   crossSheetBackfillCurrencyCodes = null,
+  // v3.2.26：「单一日期文件过滤原始账单」——文本型工作簿里账户、币种读出来与单元格原文不同（00123 读成 123）、或拿不到原文的行，
+  //   在 rowMetas[i].accountTextChanged 记下是哪些字段，这样的行不去掉，也不能证明某天已做过。不改映射结果。
+  //   返回是否核对的函数，只在读到文本型工作簿时调用（核对要再读一次文件）
+  singleDateFilter = null,
   // v3.2.24 余额校验读取余额账单（没有收入 / 支出列，每行是一条余额）：
   //   - 余额的源值（清洗前）记在 rowMetas[i].sourceBalance，由余额校验按明确支持的金额写法解析；
   //   - 账单日期不回退到 JavaScript Date（不把 02/30/2026 这类不存在的日期滚入下月），无法识别的日期不整份拒绝，
@@ -332,6 +341,13 @@ function buildMappedRows({
     }
   );
   const sourceHeaders = sourceRows[0] || [];
+  // 只取逐格原文标记，行与值仍用上面读到的
+  const accountSourceMarks = textInferredValues && typeof singleDateFilter === 'function' && singleDateFilter()
+    ? readRowsWithMetadata(inputFilePath, expectedSourceHeaders, {
+      ...readOptions, onWorkbookRows: undefined, exactIsoDates: true, exactSourceText: true,
+      includeCellMarks: true, includeTextSourceMarks: true, onlyTargetSheet: true
+    }).cellMarks || new Map()
+    : null;
   // v3.2.19 重复账单过滤：指纹按整行计算——源行与其所属分段的表头都含模板表头范围以外的列（模板没取的列如流水号
   //   不同、或分段表头不同都不算重复），Excel 错误值与空白不同。
   const fullSourceRowByNumber = new Map();
@@ -1528,7 +1544,9 @@ function buildMappedRows({
           amountCells,
           cellsByTarget,
           // v3.2.21 B112：币种取自拆分行（覆盖了底稿的币种）
-          currencyFromSplitRow: currencyTargetIndex >= 0 && Boolean(currencyValue)
+          currencyFromSplitRow: currencyTargetIndex >= 0 && Boolean(currencyValue),
+          // v3.2.26：覆盖底稿币种的源列，没有覆盖时为空
+          splitCurrencySourceField: currencyTargetIndex >= 0 && currencyValue ? normalizeCell(splitRow.currencySourceField) : ''
         };
       }))
       .filter((r) => r !== null);
@@ -1687,7 +1705,8 @@ function buildMappedRows({
             return byTarget;
           }, new Map(representative.cellsByTarget))
           : null,
-        currencyFromSplitRow: representative.currencyFromSplitRow
+        currencyFromSplitRow: representative.currencyFromSplitRow,
+        splitCurrencySourceField: representative.splitCurrencySourceField
       });
     });
 
@@ -1733,6 +1752,53 @@ function buildMappedRows({
     ? orderedTargetFields.map((field) => ({ field, plan: balanceStatementSourcePlan(mappingByField[field]) }))
     : [];
   const balanceStatementPlanIndexes = (plan) => plan.flatMap((entry) => (entry.logic ? entry.logic.map((item) => item.index) : [entry.index]));
+
+  // v3.2.26：一行输出的账户、币种里读出来与原文不同、或原文无法核对的字段，见 singleDateFilter。mapping 为这一行实际用的映射；
+  //   currencySourceField：拆分行自己的币种列（覆盖映射的币种）
+  function unreliableAccountFields(row, sourceRowNumber, mapping, currencySourceField = '') {
+    const marks = accountSourceMarks.get(sourceRowNumber) || new Map();
+    const rowMark = marks.get(-1);
+    const unreliable = (index) => {
+      // 整行原文核对不了（如网页表格的公式，读到的只是缓存结果）：两次读取相同也不能证明
+      if (rowMark && rowMark.unknownValue !== undefined) return true;
+      const value = row[index];
+      const mark = marks.get(sourceColumnOffset + index);
+      if (mark && typeof mark.sourceText === 'string') return normalizeCell(mark.sourceText) !== normalizeCell(value);
+      if (mark && (mark.excelError !== undefined || mark.unknownFormula !== undefined)) return true;
+      if (mark && mark.unknownValue !== undefined) return !mark.excelTextConstant;
+      return normalizeCell(value) !== '' && typeof value !== 'string';
+    };
+    const planUnreliable = (plan, isUnreliable = unreliable) => plan.some((entry) => {
+      if (!entry.logic) return isUnreliable(entry.index);
+      for (const candidate of entry.logic) {
+        if (isUnreliable(candidate.index)) return true;
+        const candidateValue = candidate.featureFilterId !== undefined
+          ? currentRowFeatureValues.get(candidate.featureFilterId)
+          : row[candidate.index];
+        // 取到值的候补即被采用，其后的候补不再查看
+        if (normalizeCell(candidateValue) !== '') return false;
+      }
+      return false;
+    });
+    const fields = [];
+    if (!selectedMerchantId && planUnreliable(balanceStatementSourcePlan(mapping.MerchantId))) fields.push('MerchantId');
+    const currencyMapping = currencySourceField || (selectedCurrency ? '' : mapping.Currency);
+    if (planUnreliable(balanceStatementSourcePlan(currencyMapping))) fields.push('Currency');
+    // 日期读成序号本来就与原文不同，不比较文本；只认公式（读到的是缓存结果）和整行原文核对不了（看不出是不是公式）。
+    //   账户由配置决定也证明不了日期
+    const unverifiedDate = (index) => {
+      if (rowMark && rowMark.unknownValue !== undefined) return true;
+      const mark = marks.get(sourceColumnOffset + index);
+      return Boolean(mark && mark.unknownValue === '公式' && !mark.excelTextConstant);
+    };
+    if (planUnreliable(balanceStatementSourcePlan(mapping.BillDate), unverifiedDate)) fields.push('BillDate');
+    return fields;
+  }
+
+  function accountTextMeta(row, sourceRowNumber, mapping, currencySourceField) {
+    const fields = accountSourceMarks ? unreliableAccountFields(row, sourceRowNumber, mapping, currencySourceField) : [];
+    return fields.length ? { accountTextChanged: fields } : {};
+  }
 
   // v3.2.24 余额账单：文本型工作簿（网页表格、扩展名为 .xls 的分隔符文本）里读取库从文本推断出的值（001234 → 1234、
   //   1e3 → 1000）换回单元格原文（映射前调用，会改写 row）。
@@ -1986,7 +2052,9 @@ function buildMappedRows({
       return;
     }
 
-    const mainRowMeta = { sourceRowNumber, ...sourceRowKeyMeta };
+    const mainRowMeta = {
+      sourceRowNumber, ...sourceRowKeyMeta, ...(rowUsesBillSplit ? {} : accountTextMeta(row, sourceRowNumber, mappingByField))
+    };
     if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
       mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
     }
@@ -2342,7 +2410,11 @@ function buildMappedRows({
         countAmountSplitHits();
       }
       merged.forEach((entry) => {
-        rowMetas.push({ sourceRowNumber: entry.sourceRowNumber, ...sourceRowKeyMeta });
+        rowMetas.push({
+          sourceRowNumber: entry.sourceRowNumber,
+          ...sourceRowKeyMeta,
+          ...accountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry.splitCurrencySourceField)
+        });
         mappedRows.push(entry.rowArray);
       });
       if (merged.length > 0) {
@@ -2834,6 +2906,9 @@ module.exports = {
   dropDuplicateSourceRows,
   findDuplicateKeeperReplacementConflicts,
   scanDuplicateSourceRows,
+  dropSingleDateRows,
+  hasSingleDateFilter,
+  scanSingleDateRows,
   buildFeatureFilterToken,
   buildLogicValueToken,
   getFeatureFilterRef,

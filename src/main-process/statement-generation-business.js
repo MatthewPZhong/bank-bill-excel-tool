@@ -109,13 +109,17 @@ function resolveSeedRecord(resolver, prompt) {
   return seed;
 }
 
+// 工具生成的余额（账单里的余额 / 通过发生额计算）是输出值，已含截至那天的余额附加值
+function seedIncludesAdjustment(seed) {
+  const generationMethod = normalizeCell(seed.generationMethod);
+  return generationMethod === BALANCE_SEED_GENERATION_METHODS.statement
+    || generationMethod === BALANCE_SEED_GENERATION_METHODS.calculated;
+}
+
 // 账单里的余额首日按种子推导多候选余额时取账单原值：生成的种子（账单里的余额 / 通过发生额计算）
 // 是输出值，已含截至种子日的余额附加值，先扣回；人工录入的种子按账单原值（与发生额计算以人工种子为起点、叠加全部附加值同口径）。
 function statementSeedOriginalBalance(seed, balanceAdjustments, { merchantId, currency }) {
-  const generationMethod = normalizeCell(seed.generationMethod);
-  const includesAdjustment = generationMethod === BALANCE_SEED_GENERATION_METHODS.statement
-    || generationMethod === BALANCE_SEED_GENERATION_METHODS.calculated;
-  if (!includesAdjustment) return seed.endBalance;
+  if (!seedIncludesAdjustment(seed)) return seed.endBalance;
   const seedAdjustment = resolveBalanceAdjustment(balanceAdjustments, {
     merchantId, currency, dateLabel: normalizeCell(seed.billDate)
   });
@@ -361,7 +365,10 @@ function deriveBalanceRecords({
   acknowledgedBalanceMismatchKeys = null,
   existingBalanceSeeds = [],
   seenManualBalanceSeeds = null,
-  acknowledgedBalanceSeedReplaceKeys = null
+  acknowledgedBalanceSeedReplaceKeys = null,
+  // v3.2.26：「单一日期文件过滤原始账单」去掉了明细的 账户 + 日期。这几天已经做过、余额在余额管理里，不是缺失的日期：
+  //   文件里前后两天之间夹着这样的一天时，从余额管理的余额接着算，不从文件里更早的那一天接着算。
+  filteredDays = null
 }) {
   const indexes = buildFieldIndexMap(detailRows[0] || []);
   const balanceIndex = indexes.get('Balance');
@@ -380,6 +387,30 @@ function deriveBalanceRecords({
   if (merchantIndex === undefined) {
     throw new FileValidationError('FILE_READ', '当前模板启用 Balance 时必须映射 MerchantId 字段');
   }
+  const filteredDatesByAccount = new Map();
+  (Array.isArray(filteredDays) ? filteredDays : []).forEach(({ merchantId, currency, billDate }) => {
+    const key = balanceAccountKey(merchantId, currency);
+    if (!filteredDatesByAccount.has(key)) filteredDatesByAccount.set(key, []);
+    filteredDatesByAccount.get(key).push(billDate);
+  });
+  // previousDate 与 dateLabel 之间最晚的一个“已经做过”的日期，取余额管理里那一天的余额；没有时返回 null。
+  //   这一天之后还有缺口时，可改用缺口里补录的银行原值；不取更晚的计算余额：那可能来自另一条计算链，会掩盖断档
+  const resolveFilteredDaySeed = (group, prompt, previousDate, dateLabel) => {
+    const filteredDate = (filteredDatesByAccount.get(balanceAccountKey(group.merchantId, group.currency)) || [])
+      .filter((date) => date > previousDate && date < dateLabel)
+      .sort()
+      .at(-1);
+    if (!filteredDate) return null;
+    const seed = resolveSeedRecord(resolvePreviousBalanceSeed, { ...prompt, targetBillDate: shiftDateLabel(filteredDate, 1) });
+    if (!seed || normalizeCell(seed.billDate) !== filteredDate) return null;
+    if (!isBalanceDateGap(filteredDate, dateLabel)) return seed;
+    const original = resolveSeedRecord(resolvePreviousBalanceSeed, { ...prompt, generationMethod: ORIGINAL_VALUE_SEED_GENERATION_METHODS });
+    return original && normalizeCell(original.billDate) > filteredDate ? original : seed;
+  };
+  // 首个保留日之前有去掉的日期，且余额管理的余额不早于它：等于接着“已经做过”的那一天算
+  const continuesFromFilteredDay = (group, seed, dateLabel) => (
+    filteredDatesByAccount.get(balanceAccountKey(group.merchantId, group.currency)) || []
+  ).some((date) => date < dateLabel && date <= normalizeCell(seed.billDate));
   const groups = new Map();
   const missingMerchantIdRows = [];
   detailRows.slice(1).forEach((row, rowIndex) => {
@@ -449,29 +480,42 @@ function deriveBalanceRecords({
     for (const dateLabel of [...group.dates.keys()].sort()) {
       const entries = group.dates.get(dateLabel);
       const prompt = balancePrompt(templateName, bank.bankName, group.merchantId, group.currency, dateLabel);
+      const filteredDaySeed = previousDate === null ? null : resolveFilteredDaySeed(group, prompt, previousDate, dateLabel);
       let endBalance;
       if (groupMode === 'calculated') {
         let anchor = null;
+        let continuedSeed = filteredDaySeed;
         if (previousDate === null) {
           const seed = requireSeedRecord(resolvePreviousBalanceSeed, prompt);
+          if (continuesFromFilteredDay(group, seed, dateLabel)) continuedSeed = seed;
           anchor = { date: normalizeCell(seed.billDate), endBalance: seed.endBalance, source: 'seed' };
         } else {
-          anchor = { date: previousDate, endBalance: previousEndBalance, source: 'file' };
+          anchor = filteredDaySeed
+            ? { date: normalizeCell(filteredDaySeed.billDate), endBalance: filteredDaySeed.endBalance, source: 'seed' }
+            : { date: previousDate, endBalance: previousEndBalance, source: 'file' };
           // 断档中有人工录入的种子（用户补录的期末余额）时，改用该种子接着算。
           // 计算种子已含余额附加值，且可能来自另一条计算链，不作断档锚点。
           // v3.2.24：「余额校验」从余额账单补入的种子同为银行原值，同样可作断档锚点。
-          if (isBalanceDateGap(previousDate, dateLabel)) {
+          if (isBalanceDateGap(anchor.date, dateLabel)) {
             const seed = resolveSeedRecord(resolvePreviousBalanceSeed, {
               ...prompt,
               generationMethod: ORIGINAL_VALUE_SEED_GENERATION_METHODS
             });
-            if (seed && normalizeCell(seed.billDate) > previousDate) {
+            if (seed && normalizeCell(seed.billDate) > anchor.date) {
+              continuedSeed = null;
               anchor = { date: normalizeCell(seed.billDate), endBalance: seed.endBalance, source: 'seed' };
             }
           }
         }
         // 种子锚点沿用首日口径：余额附加值从 0 起累计。
         if (anchor.source === 'seed') lastAdjustment = 0;
+        // 接着去掉的那一天算：工具生成的余额已含截至那天的附加值，从那里累计，不重复叠加（没有去掉明细时的口径见 backlog B32，未改）。
+        //   按现在的附加值设置推算那天含多少；那天之后才改过或删过附加值会差一个附加值（用户 2026-12-04 决定不检查，spec D6）
+        if (continuedSeed && seedIncludesAdjustment(continuedSeed)) {
+          lastAdjustment = resolveBalanceAdjustment(balanceAdjustments, {
+            merchantId: group.merchantId, currency: group.currency, dateLabel: normalizeCell(continuedSeed.billDate)
+          });
+        }
         if (isBalanceDateGap(anchor.date, dateLabel)) {
           const gap = {
             templateName,
@@ -504,8 +548,8 @@ function deriveBalanceRecords({
         }
         let anchor;
         let anchorSeed = null;
-        if (previousDate === null) {
-          anchorSeed = requireSeedRecord(resolvePreviousBalanceSeed, prompt);
+        if (previousDate === null || filteredDaySeed) {
+          anchorSeed = filteredDaySeed || requireSeedRecord(resolvePreviousBalanceSeed, prompt);
           anchor = {
             date: normalizeCell(anchorSeed.billDate),
             balance: statementSeedOriginalBalance(anchorSeed, balanceAdjustments, group),
@@ -782,6 +826,7 @@ function createGenerationHelpers(options) {
         acknowledgedBalanceMismatchKeys: acknowledgedBalanceKeys,
         acknowledgedBalanceSeedReplaceKeys: acknowledgedBalanceKeys,
         existingBalanceSeeds: readBalanceSeedRecords(storageRoot, templateBankName),
+        filteredDays: preparedBatch.detailRows.singleDateDroppedDays || null,
         resolvePreviousBalanceSeed: ({ bankName, merchantId, currency, targetBillDate, generationMethod }) => (
           findPreviousBalanceSeed(storageRoot, {
             bankName,

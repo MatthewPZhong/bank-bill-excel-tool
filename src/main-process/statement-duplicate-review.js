@@ -251,5 +251,9 @@ module.exports = {
   // v3.2.25：自动化自动去重后把去除的行号写进自动化日志
   buildDropPlanSummary,
   createStatementDuplicateReview,
+  // v3.2.26：「单一日期文件过滤原始账单」的提示与日志沿用同一口径
+  formatLoggedCurrency,
+  formatRowRanges,
+  maskAccountNumber,
   hasSourceRowKeys
 };

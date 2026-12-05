@@ -19,7 +19,7 @@ function sha256(content) {
   return createHash('sha256').update(content).digest('hex');
 }
 
-function setup(t, { runTask } = {}) {
+function setup(t, { runTask, appendLog = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-job-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'exchange');
@@ -50,7 +50,7 @@ function setup(t, { runTask } = {}) {
         return (runTask || defaultRunTask)(payload);
       }
     },
-    log: { append: (entry) => logs.push(entry) },
+    log: { append: (entry) => (appendLog ? appendLog(entry, logs) : logs.push(entry)) },
     getStagingRoot: () => stagingRoot,
     getRuleVersion: () => '3.2.25',
     writeErrorReport: (payload) => { reports.push(payload); return { fileName: 'report.txt' }; },
@@ -794,4 +794,46 @@ test('outbox 里与任务同名的路径不是文件夹：不是等一等就能�
   const failure = logs.find((entry) => entry.event === '任务失败');
   assert.match(failure.details[0], /outbox 中与任务同名的路径不是文件夹，无法写入结果/);
   assert.equal(context.ledger.get(`${TASK_ID}|${FOLDER}`).status, 'error');
+});
+
+// v3.2.26：交付之后程序退出，重启只补回执、不会再写说明，所以去掉了哪些明细要先写进任务记录
+test('去掉旧日期明细的说明在写产物之前就进任务记录，只写一次', async (t) => {
+  let eventsBeforeWrite = null;
+  const context = setup(t, {
+    runTask: async ({ stagingDirectory, deliver: handOver }) => {
+      const output = path.join(stagingDirectory, 'output', 'b.xlsx');
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.writeFileSync(output, 'balance');
+      const outputs = [{
+        get sourcePath() {
+          if (!eventsBeforeWrite) eventsBeforeWrite = context.logs.map((entry) => [entry.event, entry.details && entry.details[0]]);
+          return output;
+        },
+        name: 'b.xlsx', billType: 'BALANCE', rows: 1
+      }];
+      return { outputs: handOver(outputs, { auditNotes: ['去除旧日期明细 · 第 1 个明细文件 第 2 行'] }), notes: ['其他说明'] };
+    }
+  });
+  deliver(context.root);
+  assert.deepEqual(await context.runner.processFolder(FOLDER, context.root), { status: 'ok' });
+  assert.ok(eventsBeforeWrite.some(([event, detail]) => event === '处理说明' && detail === '去除旧日期明细 · 第 1 个明细文件 第 2 行'));
+  assert.equal(context.logs.filter((entry) => String(entry.details).includes('去除旧日期明细')).length, 1, '只写一次');
+});
+
+test('去掉旧日期明细的说明写不进任务记录：不交付，按失败处理', async (t) => {
+  const context = setup(t, {
+    appendLog: (entry, logs) => (String(entry.details).includes('去除旧日期明细') ? false : logs.push(entry)),
+    runTask: async ({ stagingDirectory, deliver: handOver }) => {
+      const output = path.join(stagingDirectory, 'b.xlsx');
+      fs.writeFileSync(output, 'balance');
+      return {
+        outputs: handOver([{ sourcePath: output, name: 'b.xlsx', billType: 'BALANCE', rows: 1 }], { auditNotes: ['去除旧日期明细 · 第 2 行'] }),
+        notes: []
+      };
+    }
+  });
+  deliver(context.root);
+  assert.equal((await context.runner.processFolder(FOLDER, context.root)).status, 'error');
+  assert.equal(outbox(context.root).includes('b.xlsx'), false);
+  assert.match(readResult(context.root).message, /没有交付/);
 });

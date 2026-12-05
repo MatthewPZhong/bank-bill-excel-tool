@@ -77,6 +77,7 @@ const {
   ensureTemplateFeatureFilterSupport,
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
+  ensureTemplateSingleDateFilterSupport,
   ensureTemplateTypeSupport,
   ensureTemplateKeySupport,
   ensureTemplateMappingEnhancements,
@@ -251,6 +252,7 @@ class AppDatabase {
     this.ensureTemplateFeatureFilterSupport();
     this.ensureTemplatePreprocessRowFilterSupport();
     this.ensureTemplateCrossSheetBackfillSupport();
+    this.ensureTemplateSingleDateFilterSupport();
     this.ensureTemplateTypeSupport();
     this.ensureAccountMappingTemplateSupport();
     this.ensureTemplateBigAccountNatureSupport();
@@ -637,6 +639,10 @@ class AppDatabase {
 
   ensureTemplateCrossSheetBackfillSupport() {
     return ensureTemplateCrossSheetBackfillSupport(this.db);
+  }
+
+  ensureTemplateSingleDateFilterSupport() {
+    return ensureTemplateSingleDateFilterSupport(this.db);
   }
 
   ensureTemplateTypeSupport() {

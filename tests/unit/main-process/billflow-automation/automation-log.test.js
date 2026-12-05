@@ -95,4 +95,5 @@ test('日志写入失败不抛错（不影响任务本身）', () => {
     }
   });
   assert.doesNotThrow(() => log.append({ event: '启用自动化' }));
+  assert.equal(log.append({ event: '启用自动化' }), false, '写不进自动化日志时告诉调用方');
 });

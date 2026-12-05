@@ -653,6 +653,9 @@ const {
   dropDuplicateSourceRows,
   findDuplicateKeeperReplacementConflicts,
   scanDuplicateSourceRows,
+  dropSingleDateRows,
+  hasSingleDateFilter,
+  scanSingleDateRows,
   getFeatureFilterRef,
   normalizeFeatureFilterList,
   normalizeLogicValueFields,
@@ -717,6 +720,8 @@ const {
   resolveAccountBalanceModes,
   scanBalanceSeedStatus: scanStatementBalanceSeedStatus
 } = require('./main-process/statement-generation-business');
+// v3.2.26：单一日期文件过滤原始账单
+const { buildSingleDateLogLines, createBalanceDayLookup } = require('./main-process/statement-single-date-filter');
 // v3.2.15：网银账单渠道的输出身份、生成分组与余额方式
 const {
   describeBalanceMode,
@@ -1706,7 +1711,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   把余额账单模板当成明细模板参与表头自动识别）；未用到时按上面的规则写 v5～v10。
 // v3.2.25：有模板勾选个性化映射设置「优先识读文件名/sheet名」时写 v12，v3.2.24 及更早版本整包拒绝（旧版不认识
 //   这一映射行，会把它当成导出字段）；未用到时按上面的规则写 v5～v11。
-const SUPPORTED_BUNDLE_VERSION = 12;
+// v3.2.26：有模板勾选「单一日期文件过滤原始账单」时写 v13，v3.2.25 及更早版本整包拒绝（旧版会忽略勾选，把旧日期明细
+//   再做一次账单）；未勾选时按上面的规则写 v5～v12。
+const SUPPORTED_BUNDLE_VERSION = 13;
+const SINGLE_DATE_FILTER_BUNDLE_VERSION = 13;
 const FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION = 12;
 const TEMPLATE_TYPE_BUNDLE_VERSION = 11;
 // v3.2.21 功能首次出现的包版本（固定；SUPPORTED_BUNDLE_VERSION 只表示能读取的最高版本）
@@ -2130,6 +2138,16 @@ function clearLastErrorReport() {
 function clearPendingManualBalancePrompt() {
   lastManualBalancePrompt = null;
   lastPendingBalanceSeedConfirmation = null;
+}
+
+// 记下当前的补录状态，返回放回去的函数（v3.2.26：导入在开始生成之前被拒绝时，上一批的补录入口要能继续用）
+function capturePendingManualBalance() {
+  const prompt = lastManualBalancePrompt;
+  const confirmation = lastPendingBalanceSeedConfirmation;
+  return () => {
+    lastManualBalancePrompt = prompt;
+    lastPendingBalanceSeedConfirmation = confirmation;
+  };
 }
 
 function statementSessionFreshnessEvidence(session) {
@@ -2987,6 +3005,14 @@ function dropIssuesOverriddenBySelectedBigAccount(issues, overriddenTargetFields
   }, []);
 }
 
+// 大账号覆盖了账户、币种列：原来“读出来与原文不同”的标记不再适用
+function withoutOverriddenAccountFlags(meta, overriddenTargetFields) {
+  if (!meta || !Array.isArray(meta.accountTextChanged)) return meta;
+  const { accountTextChanged, ...rest } = meta;
+  const kept = accountTextChanged.filter((field) => !overriddenTargetFields.has(field));
+  return kept.length ? { ...rest, accountTextChanged: kept } : rest;
+}
+
 function rebuildMatchedTemplateFileEntries({
   fileEntries = [],
   fallbackTemplateConfig,
@@ -3041,11 +3067,15 @@ function rebuildMatchedTemplateFileEntries({
           if (merchantIdIndex !== undefined) row[merchantIdIndex] = merchantId;
           if (currencyIndex !== undefined) row[currencyIndex] = currency;
         });
+        const overriddenTargetFields = new Set([
+          ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
+          ...(currencyIndex !== undefined ? ['Currency'] : [])
+        ]);
+        if (Array.isArray(detailRows.rowMetas)) {
+          detailRows.rowMetas = detailRows.rowMetas.map((meta) => withoutOverriddenAccountFlags(meta, overriddenTargetFields));
+        }
         if (Array.isArray(detailRows.issues)) {
-          detailRows.issues = dropIssuesOverriddenBySelectedBigAccount(detailRows.issues, new Set([
-            ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-            ...(currencyIndex !== undefined ? ['Currency'] : [])
-          ]));
+          detailRows.issues = dropIssuesOverriddenBySelectedBigAccount(detailRows.issues, overriddenTargetFields);
         }
       }
       const merchantLookupFlags = buildManagedMerchantLookupFlags(
@@ -3070,7 +3100,8 @@ function rebuildMatchedTemplateFileEntries({
       filePath: entry.filePath,
       detailRows: buildMappedRowsForFile({
         config,
-        inputFilePath: entry.filePath
+        inputFilePath: entry.filePath,
+        batchTemplateIds: fileEntries.map((item) => item && item.matchedTemplateId)
       }),
       matchedTemplateId: entry.matchedTemplateId || entryTemplateConfig.template.id || null,
       matchedHeaders: Array.isArray(entry.matchedHeaders)
@@ -3825,6 +3856,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     const dataRows = nextRows.slice(1);
 
     const keepIndices = new Set();
+    const assignedIndices = new Set();
     // v3.2.21 B112：各源行（rowMetas 的 sourceRowNumber）导出的明细行是否都被分配的大账号覆盖了 MerchantId / Currency
     const sourceRowNumberOf = (i) => (Array.isArray(nextRows.rowMetas) && nextRows.rowMetas[i]
       ? nextRows.rowMetas[i].sourceRowNumber
@@ -3840,6 +3872,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
         const sourceRowNumber = sourceRowNumberOf(i);
         if (sourceRowNumber !== undefined) (assignment ? assignedSourceRows : unassignedSourceRows).add(sourceRowNumber);
         if (assignment) {
+          assignedIndices.add(i);
           const row = dataRows[i];
           if (merchantIdIndex !== undefined) {
             row[merchantIdIndex] = assignment.merchantId;
@@ -3853,13 +3886,19 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
       globalBlockIndex += 1;
     });
 
+    const overriddenTargetFields = new Set([
+      ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
+      ...(currencyIndex !== undefined ? ['Currency'] : [])
+    ]);
     const filteredRows = [nextRows[0]];
     const filteredRowMetas = [];
     dataRows.forEach((row, i) => {
       if (keepIndices.has(i)) {
         filteredRows.push(row);
         if (Array.isArray(nextRows.rowMetas) && nextRows.rowMetas[i]) {
-          filteredRowMetas.push(nextRows.rowMetas[i]);
+          filteredRowMetas.push(assignedIndices.has(i)
+            ? withoutOverriddenAccountFlags(nextRows.rowMetas[i], overriddenTargetFields)
+            : nextRows.rowMetas[i]);
         }
       }
     });
@@ -3867,10 +3906,6 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (Array.isArray(nextRows.issues)) {
       // 与自动选定大账号复用明细同一口径（dropIssuesOverriddenBySelectedBigAccount）：长数字提示中只写进被分配的大账号
       //   覆盖的列的源字段不再提示；只处理导出行全部被覆盖的源行，其余提示不变
-      const overriddenTargetFields = new Set([
-        ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-        ...(currencyIndex !== undefined ? ['Currency'] : [])
-      ]);
       filteredRows.issues = nextRows.issues.reduce((kept, issue) => {
         if (issue && issue.type === 'long-number-unverified'
           && assignedSourceRows.has(issue.rowNumber) && !unassignedSourceRows.has(issue.rowNumber)) {
@@ -3888,6 +3923,8 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (nextRows.crossSheetBackfillStats) filteredRows.crossSheetBackfillStats = nextRows.crossSheetBackfillStats;
     if (Array.isArray(nextRows.crossSheetBackfillPatches)) filteredRows.crossSheetBackfillPatches = nextRows.crossSheetBackfillPatches;
     if (nextRows.crossSheetBackfillSource) filteredRows.crossSheetBackfillSource = nextRows.crossSheetBackfillSource;
+    // v3.2.26：「单一日期文件过滤原始账单」的开启标记，分配大账号之后才去掉旧日期明细
+    if (nextRows.singleDateFilter) filteredRows.singleDateFilter = nextRows.singleDateFilter;
 
     return {
       filePath: entry.filePath,
@@ -4339,6 +4376,10 @@ function buildTemplateLibraryPayload() {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // 单一日期文件过滤原始账单（v13）
+  if (entries.some((entry) => Boolean(entry && entry.preprocessSingleDateFilter === true))) {
+    return SINGLE_DATE_FILTER_BUNDLE_VERSION;
+  }
   // 优先识读文件名/sheet名（v12，开关是映射行）
   if (entries.some((entry) => isFileNameAccountRecognitionEnabled(entry && entry.mappings))) {
     return FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION;
@@ -4578,6 +4619,8 @@ function readTemplateBundleFile(filePath) {
     featureFilters: upgradeLegacyFeatureFilter(Array.isArray(item.featureFilters) ? item.featureFilters : item.featureFilter),
     // v3.2.19（v8）：原始账单预处理的过滤规则（只规范化；开关在 mappings 中，生成前再校验）
     preprocessRowFilterRules: normalizeRowFilterRules(item.preprocessRowFilterRules),
+    // v3.2.26（v13）：单一日期文件过滤原始账单
+    preprocessSingleDateFilter: item.preprocessSingleDateFilter === true,
     // 跨 Sheet 回填（v10）：原始账单预处理「跨 Sheet 回填」规则（只规范化；开关在 mappings 中，生成前再校验）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(item.crossSheetBackfillRule),
     // v3.2.15（v5）：所属渠道；v≤4 的主/子模板字段只用于导入时转为渠道。
@@ -4834,6 +4877,11 @@ function isPreprocessRowFilterEnabled(mappings) {
     normalizeCell(mapping && mapping.templateField) === PREPROCESS_ROW_FILTER_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === PREPROCESS_ROW_FILTER_ENABLED_OPTION
   ));
+}
+
+// v3.2.26：「单一日期文件过滤原始账单」是否生效：「过滤账单」与规则设置里的勾选都要有
+function isSingleDateFilterActive(template, mappings) {
+  return Boolean(template && template.preprocessSingleDateFilter === true) && isPreprocessRowFilterEnabled(mappings);
 }
 
 // v3.2.21：原始账单预处理「跨 Sheet 回填」是否勾选（开关是映射行）
@@ -5931,6 +5979,8 @@ function buildTemplateSummary(template) {
       : [],
     // v3.2.19：原始账单预处理「过滤账单」的过滤规则，供【规则设置】回显
     preprocessRowFilterRules: normalizeRowFilterRules(template.preprocessRowFilterRules),
+    // v3.2.26：单一日期文件过滤原始账单，供【规则设置】回显
+    preprocessSingleDateFilter: template.preprocessSingleDateFilter === true,
     // v3.2.21：原始账单预处理「跨 Sheet 回填」规则，供【规则设置】回显（未设置为 null）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)
   };
@@ -10984,12 +11034,21 @@ function registerTemplateHandlers() {
       }
       // v3.2.19：原始账单预处理「过滤账单」的过滤规则同口径：勾选时须至少一条有效规则且字段（含比较字段）在模板表头中。
       const preprocessRuleOptions = { missingMessage: PREPROCESS_ROW_FILTER_MISSING_MESSAGE };
+      // v3.2.26：勾选「单一日期文件过滤原始账单」时可以没有过滤规则；未传时按已存的勾选判断、保持原值
+      const preprocessSingleDateFilter = typeof payload.preprocessSingleDateFilter === 'boolean'
+        ? payload.preprocessSingleDateFilter
+        : null;
+      const singleDateFilterChecked = preprocessSingleDateFilter === null
+        ? template.preprocessSingleDateFilter === true
+        : preprocessSingleDateFilter;
+      const requiresPreprocessRules = (rules) => templateConfiguration.usesPreprocessRowFilter
+        && !(singleDateFilterChecked && !normalizeRowFilterRules(rules).length);
       let preprocessRowFilterRules = null;
       if (Array.isArray(payload.preprocessRowFilterRules)) {
-        preprocessRowFilterRules = templateConfiguration.usesPreprocessRowFilter
+        preprocessRowFilterRules = requiresPreprocessRules(payload.preprocessRowFilterRules)
           ? validateRowFilterRules(payload.preprocessRowFilterRules, template.headers, preprocessRuleOptions)
           : normalizeRowFilterRules(payload.preprocessRowFilterRules);
-      } else if (templateConfiguration.usesPreprocessRowFilter) {
+      } else if (requiresPreprocessRules(template.preprocessRowFilterRules)) {
         validateRowFilterRules(template.preprocessRowFilterRules, template.headers, preprocessRuleOptions);
       }
       // v3.2.21：原始账单预处理「跨 Sheet 回填」规则同口径：勾选时须设置完整、本表字段在模板表头中、回填字段不能是
@@ -11027,6 +11086,7 @@ function registerTemplateHandlers() {
           billSplitRowFilterRules,
           preprocessRowFilterRules,
           crossSheetBackfillRule,
+          preprocessSingleDateFilter,
           templateType: savedTemplateType
         }
       );
@@ -11529,6 +11589,8 @@ function registerTemplateHandlers() {
               featureFilters: bundleFeatureFilters,
               currencyBigAccounts: validated.currencyBigAccounts,
               preprocessRowFilterRules: Array.isArray(entry.preprocessRowFilterRules) ? entry.preprocessRowFilterRules : [],
+              // v3.2.26：覆盖导入以包为准，包内没有勾选时清掉
+              preprocessSingleDateFilter: entry.preprocessSingleDateFilter === true,
               // v3.2.21：包内没有回填规则时清空（覆盖导入以包为准）
               crossSheetBackfillRule: entry.crossSheetBackfillRule || {}
             }
@@ -12885,6 +12947,8 @@ function buildStatementGenerationConfig({
     crossSheetBackfillCurrencyCodes,
     // v3.2.19：原始账单预处理「重复账单过滤」——映射时为源行算指纹，导入时跨文件查重（spec §8.3）
     duplicateRowFilterEnabled: isDuplicateRowFilterEnabled(selectedMappings),
+    // v3.2.26：单一日期文件过滤原始账单——映射时标在结果上，大账号分配之后、查重之前去掉旧日期明细
+    singleDateFilterEnabled: isSingleDateFilterActive(template, selectedMappings),
     // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
     //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
@@ -12897,6 +12961,11 @@ function buildStatementGenerationConfig({
 // 勾选了却没有有效规则时拒绝生成。规则字段是否仍在模板表头由失效引用拦截负责，是否在源文件表头由 buildMappedRows 校验。
 function buildPreprocessRowFilterRules(template, selectedMappings) {
   if (!isPreprocessRowFilterEnabled(selectedMappings)) {
+    return null;
+  }
+  // v3.2.26：勾选「单一日期文件过滤原始账单」时可以没有过滤规则（保留全部行，只去掉旧日期明细）
+  if (isSingleDateFilterActive(template, selectedMappings)
+    && !normalizeRowFilterRules(template.preprocessRowFilterRules).length) {
     return null;
   }
   try {
@@ -13244,9 +13313,23 @@ function buildAmountSplitByFieldConfig(template, selectedMappings) {
   };
 }
 
+// 本模板、或本批里同渠道的其他模板用了「单一日期文件过滤原始账单」：同组的文件会被用来判断“那天已经做过”，账户也要核对原文
+function isSingleDateFilterUsedInGroup(config, batchTemplateIds = []) {
+  if (config.singleDateFilterEnabled) return true;
+  const groupKey = resolveGenerationGroupKey(config.template);
+  return Array.from(new Set(batchTemplateIds.map((id) => Number(id || 0)))).some((id) => {
+    const template = id > 0 ? database.getTemplate(id) : null;
+    if (!template || template.preprocessSingleDateFilter !== true || resolveGenerationGroupKey(template) !== groupKey) return false;
+    const payload = database.getTemplateMappings(id);
+    return isSingleDateFilterActive(template, payload && payload.mappings);
+  });
+}
+
+// batchTemplateIds：同一批文件用到的模板
 function buildMappedRowsForFile({
   config,
-  inputFilePath
+  inputFilePath,
+  batchTemplateIds = []
 }) {
   let provisionalRecognitionBasis = null;
   // v3.2.25：模板勾选按文件名 / Sheet 名识别时的名称来源（文件名、Sheet 名、首个表头之前的内容与账户映射），读取时一并记下
@@ -13271,6 +13354,7 @@ function buildMappedRowsForFile({
     crossSheetBackfillRule: config.crossSheetBackfillRule || null,
     crossSheetBackfillCurrencyCodes: config.crossSheetBackfillCurrencyCodes || null,
     duplicateRowKeys: Boolean(config.duplicateRowFilterEnabled),
+    singleDateFilter: () => isSingleDateFilterUsedInGroup(config, batchTemplateIds),
     dateParseOrder: config.dateParseOrder,
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
@@ -13294,6 +13378,13 @@ function buildMappedRowsForFile({
       }
     }
   });
+  // v3.2.26：开启「单一日期文件过滤原始账单」时标在映射结果上，带上余额管理按哪家银行查（与余额生成同一口径）
+  if (config.singleDateFilterEnabled) {
+    //   不出余额的模板不查余额管理，只看同批文件（spec §3.1）
+    mappedRows.singleDateFilter = {
+      bankName: splitTemplateName(config.outputName).bankName, usesBalance: Boolean(config.balanceRequested), droppedRows: []
+    };
+  }
   const contentRecognitionBasis = finalizeBigAccountRecognitionBasis(
     provisionalRecognitionBasis,
     mappedRows
@@ -13346,7 +13437,45 @@ function unscopeDuplicateEntries(entries) {
   });
 }
 
-function previewDuplicateRows(entries, prepared, templateName) {
+// v3.2.26：「单一日期文件过滤原始账单」——去掉旧日期且那天已经做过的明细。须在大账号分配之后、重复账单过滤之前（spec §3.2），
+//   预检与执行同一口径。没有开启的文件、没有要去掉的明细时原样返回。对已去掉过的条目再调用没有变化。
+function applySingleDateFilter(entries) {
+  if (!hasSingleDateFilter(entries)) return entries;
+  const scan = scanSingleDateRows(
+    scopeDuplicateEntries(entries).map((entry) => (entry ? { ...entry, scope: entry.duplicateScope } : entry)),
+    { hasBalance: createBalanceDayLookup(ensureStorageRoot()) }
+  );
+  if (!scan.droppedRowCount) return entries;
+  return dropSingleDateRows(entries, scan);
+}
+
+// 去掉了明细的模板编号（各文件用哪个模板写在逐行记录里）
+function singleDateTemplateIds(filteredEntries, template = null) {
+  return Array.from(new Set(filteredEntries
+    .filter((entry) => statementGenerationHelpers.countSingleDateDroppedRows([entry]) > 0)
+    .map((entry) => Number(entry.matchedTemplateId || (template && template.id) || 0))
+    .filter((id) => id > 0))).join('、') || 'N/A';
+}
+
+// 生成之前把去掉的明细逐条记进活动日志（之后生成失败或回滚时，是否做成以随后的导入记录为准）。没有人确认就去掉的交易必须留有记录：
+//   写不进日志时返回 false，调用方不生成。
+//   模板名可能就是账号，只记模板编号。
+function logSingleDateFilter(filteredEntries, { template = null, ...options } = {}) {
+  return appendActivityLogEntry({
+    level: 'info',
+    message: '生成账单前去除旧日期明细（单一日期文件过滤原始账单），是否生成以随后的导入记录为准',
+    details: [
+      `模板编号：${singleDateTemplateIds(filteredEntries, template)}`,
+      `去除行数：${statementGenerationHelpers.countSingleDateDroppedRows(filteredEntries)}`,
+      ...buildSingleDateLogLines(filteredEntries, { ...options, templateId: template && template.id })
+    ]
+  });
+}
+
+const SINGLE_DATE_LOG_FAILED_MESSAGE = '去除旧日期明细的记录无法写入日志，未生成账单；请检查「文档/网银账单生成小助手/logs」能否写入后重新导入';
+
+function previewDuplicateRows(sourceEntries, prepared, templateName) {
+  const entries = applySingleDateFilter(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'preview', templateName });
   if (outcome.status !== 'pause') return null;
   prepared.pendingDuplicateReview = {
@@ -13453,9 +13582,20 @@ const DUPLICATE_REVIEW_CONFIG_CHANGED_MESSAGE = '等待确认期间模板、渠�
 const IMPORT_CONFIG_CHANGED_MESSAGE = '导入期间模板、渠道或账户映射已修改，请重新导入文件';
 
 // 执行阶段：有重复账单时须已确认（摘要一致），返回删除后的条目；否则返回 { result } 拒绝生成。
-function applyConfirmedDuplicateRowFilter(entries, prepared, templateName) {
+//   v3.2.26：查重之前先去掉旧日期明细（与预检同一口径）。
+function applyConfirmedDuplicateRowFilter(sourceEntries, prepared, templateName, template = null) {
+  const entries = applySingleDateFilter(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'execute', templateName });
   if (outcome.status === 'stale') return { result: outcome.result };
+  if (entries !== sourceEntries && !logSingleDateFilter(entries, { template })) {
+    // 还没有开始生成：会话、导出与补录入口都没变，界面只提示。导入开始时清掉的上一批补录状态放回去
+    if (prepared && typeof prepared.restorePendingManualBalance === 'function') prepared.restorePendingManualBalance();
+    return {
+      result: Object.assign(createPreflightErrorResult({
+        message: SINGLE_DATE_LOG_FAILED_MESSAGE, errorCode: 'SINGLE_DATE_LOG_FAILED'
+      }), { preservesSession: true })
+    };
+  }
   return { entries: unscopeDuplicateEntries(outcome.entries) };
 }
 
@@ -14213,6 +14353,15 @@ function buildStatementOutputNameConflictError(detailLines) {
 //   等待期间模板或渠道可能被改名，生成时用的仍是之前记下的配置。身份取库里模板当前的归属（导入后移入渠道的模板
 //   不与自己的渠道冲突），名称取本次实际写盘用的配置。虚拟模板（按文件名映射）不是库里的所有者，跳过。
 //   可一次传入多个模板（多模板生成整批核对）。
+// v3.2.26：指定模板补录余额后用导入时记下的明细重新生成。去掉旧明细依据的是导入时那家银行的余额，银行改过就要重新导入（spec §3.8）
+function assertSingleDateBankUnchanged(context) {
+  const rows = context && context.preparedDetailRows;
+  if (!rows || rows.singleDateBankName === undefined) return;
+  const current = database.getTemplate(Number(context.template && context.template.id));
+  if (current && splitTemplateName(resolveStatementOutputName(current)).bankName === rows.singleDateBankName) return;
+  throw new FileValidationError('FILE_READ', '渠道或模板的银行在导入之后改过，去除旧日期明细的依据已不成立，请重新导入文件');
+}
+
 function assertGenerationOutputNameUnique(templates) {
   const owners = (Array.isArray(templates) ? templates : [templates]).map((template) => {
     const templateId = Number(template && template.id);
@@ -15222,6 +15371,7 @@ function createGenerationContext({
 
 function generateFilesFromRememberedContext(context) {
   assertGenerationOutputNameUnique(context && context.template);
+  assertSingleDateBankUnchanged(context);
   return statementGenerationHelpers.generateFilesFromRememberedContext(context);
 }
 
@@ -17309,7 +17459,8 @@ function resolveAutomationRecognizedBigAccounts(prepared) {
 
 // 按预检结果生成（同步）：明细、余额与余额种子的写出都经调用方的写出记录；产物写到 outputRoot。
 //   预检发现的重复账单按模板的「重复账单过滤」规则自动去重（等同界面上点【确认】，spec D6）。
-function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot }) {
+//   onSingleDateFiltered（v3.2.26）：去掉旧日期明细、还没有生成时调用，任务之后失败也能把去掉了什么写进任务记录。
+function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, onSingleDateFiltered = null }) {
   const plan = prepared.statementImportPlan;
   return archiveOperationContext.run(
     { dialogSelections: [], batchContext: null, phase: 'prepare' },
@@ -17322,7 +17473,29 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot 
           '按文件名 / Sheet 名识别大账号的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
         );
       }
-      let entries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
+      const sourceEntries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
+      // v3.2.26：开启「单一日期文件过滤原始账单」时，是否“做过”按撤回上次投递之后的余额判断（预检在撤回之前），
+      //   查重也按去掉旧日期明细后的条目重新扫描，不用预检的结果（spec §3.5）
+      const usesSingleDateFilter = hasSingleDateFilter(sourceEntries);
+      let entries = applySingleDateFilter(sourceEntries);
+      // 先交给任务记录，再写活动日志：活动日志写不进而失败时，任务记录里仍有去掉了什么
+      if (entries !== sourceEntries && typeof onSingleDateFiltered === 'function') {
+        onSingleDateFiltered({
+          droppedRowCount: statementGenerationHelpers.countSingleDateDroppedRows(entries),
+          templateIds: singleDateTemplateIds(entries),
+          lines: buildSingleDateLogLines(entries, { fileLabel: '明细文件' })
+        });
+      }
+      if (entries !== sourceEntries && !logSingleDateFilter(entries, { fileLabel: '明细文件' })) {
+        throw new FileValidationError(
+          'SINGLE_DATE_LOG_FAILED',
+          '去除旧日期明细的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
+        );
+      }
+      if (usesSingleDateFilter) {
+        prepared.pendingDuplicateReview = null;
+        if (hasDuplicateRowKeys(entries)) previewDuplicateRows(entries, prepared, '按文件名映射模板');
+      }
       let duplicate = null;
       if (prepared.pendingDuplicateReview) {
         const { scan } = prepared.pendingDuplicateReview;
@@ -18149,7 +18322,9 @@ function executeFilenameMappingImportPlan(plan, prepared = null) {
   // v3.2.19：重复账单过滤——在全部文件的最终条目上按确认结果去重（没有重复时原样返回）。
   //   未开启（条目没有指纹）且不是确认续跑时不预先重建，沿用原流程（多模板按组重建，避免整批多克隆一份）。
   let finalEntries = null;
-  if (hasDuplicateRowKeys(plan.trimmedProvisionalEntries) || (prepared && prepared.duplicateReviewConfirmation)) {
+  //   v3.2.26：开启「单一日期文件过滤原始账单」时同样先重建，在最终条目上去掉旧日期明细。
+  if (hasDuplicateRowKeys(plan.trimmedProvisionalEntries) || hasSingleDateFilter(plan.trimmedProvisionalEntries)
+    || (prepared && prepared.duplicateReviewConfirmation)) {
     const reviewed = applyConfirmedDuplicateRowFilter(
       resolveFilenameMappingFinalEntries(plan),
       prepared,
@@ -18290,6 +18465,7 @@ async function handleFilenameMappingImport(prepared) {
   fileImportInProgress = true;
   try {
     if (!prepared.previewOnly) {
+      prepared.restorePendingManualBalance = capturePendingManualBalance();
       clearPendingManualBalancePrompt();
       clearPendingBigAccountSelection();
       statementDuplicateReview.clear();
@@ -18387,7 +18563,9 @@ async function handleFilenameMappingImport(prepared) {
       const merchantLookupFlags = buildManagedMerchantLookupFlags(matchedConfig.exportMappings);
       let detailRows;
       try {
-        detailRows = buildMappedRowsForFile({ config, inputFilePath: filePath });
+        detailRows = buildMappedRowsForFile({
+          config, inputFilePath: filePath, batchTemplateIds: perFileMatch.map((item) => item.matchedTemplate.id)
+        });
       } catch (error) {
         if (!isCurrencyBigAccountUnmappedError(error)) {
           throw error;
@@ -19132,6 +19310,7 @@ function registerFileHandlers() {
 
     try {
       if (!prepared.previewOnly) {
+        prepared.restorePendingManualBalance = capturePendingManualBalance();
         clearPendingManualBalancePrompt();
         clearPendingBigAccountSelection();
         statementDuplicateReview.clear();
@@ -19397,7 +19576,9 @@ function registerFileHandlers() {
 
       // v3.2.19：重复账单过滤——需要在生成前跨文件查重，先映射全部文件（复用路径与多大账号相同），
       //   预检有重复先暂停，执行时按确认摘要去重。未勾选时不改变原路径。
-      if (isDuplicateRowFilterEnabled(templateConfig.exportMappings) && !selectionResult.parentProvisionalEntries) {
+      //   v3.2.26：「单一日期文件过滤原始账单」同样要先映射全部文件（判断同批其他文件的日期）。
+      if ((isDuplicateRowFilterEnabled(templateConfig.exportMappings)
+        || isSingleDateFilterActive(templateConfig.template, templateConfig.exportMappings)) && !selectionResult.parentProvisionalEntries) {
         try {
           // 预映射放宽了受管大账号的校验；正式生成前按原路径（prepareGeneratedFiles）同一口径校验：
           //   多大账号模板未选定大账号时照常拒绝，不能因勾选查重生成账户为空的明细。
@@ -19452,7 +19633,8 @@ function registerFileHandlers() {
             selectedBigAccount
           }),
           prepared,
-          templateConfig.template.name
+          templateConfig.template.name,
+          templateConfig.template
         );
         if (reviewedEntries.result) return reviewedEntries.result;
         const rebuiltFileEntries = reviewedEntries.entries;
@@ -19871,7 +20053,8 @@ function registerFileHandlers() {
       const reviewedEntries = applyConfirmedDuplicateRowFilter(
         applyBigAccountAssignmentsToFileEntries(pendingContext.fileEntries, normalizedAssignments),
         prepared,
-        pendingContext.template.name
+        pendingContext.template.name,
+        pendingContext.template
       );
       if (reviewedEntries.result) return reviewedEntries.result;
       const resolvedFileEntries = reviewedEntries.entries;
@@ -20154,6 +20337,7 @@ function registerFileHandlers() {
           assertVirtualTemplateBalanceOutputPaths(regenerationPlan);
         } else {
           assertGenerationOutputNameUnique(importContext.template);
+          assertSingleDateBankUnchanged(importContext);
         }
         if (skipBalanceGapKeys) {
           // 登记在真实会话（或原 importContext）上，execute 内的 importContext 只是副本。
@@ -20232,7 +20416,12 @@ function registerFileHandlers() {
         const duplicateUncheckedRowCount = session
           ? statementGenerationHelpers.countDuplicateUncheckedRows(getStatementSessionEntries(session, importContext.scope || 'current'))
           : 0;
-        const withDuplicateDropped = (result) => statementGenerationHelpers.attachDuplicateDropped(result, duplicateDroppedRowCount, duplicateUncheckedRowCount);
+        const singleDateDroppedRowCount = session
+          ? statementGenerationHelpers.countSingleDateDroppedRows(getStatementSessionEntries(session, importContext.scope || 'current'))
+          : 0;
+        const withDuplicateDropped = (result) => statementGenerationHelpers.attachDuplicateDropped(
+          result, duplicateDroppedRowCount, duplicateUncheckedRowCount, { count: singleDateDroppedRowCount, lines: [] }
+        );
         // v1.5.2：虚拟 ID 下走多模板重新生成（避免用单组 importContext 产出不完整余额）
         if (isFilenameMappingMode(importContext.templateId) && session) {
           const regenResult = regenerateVirtualTemplateBalanceFromSession(
@@ -20270,7 +20459,7 @@ function registerFileHandlers() {
             lastGeneratedExports.balance = generatedFiles.balance;
           }
           return buildImportResultFromGeneratedFiles({
-            generatedFiles: { ...generatedFiles, detail: lastGeneratedExports.detail, duplicateDroppedRowCount, duplicateUncheckedRowCount },
+            generatedFiles: { ...generatedFiles, detail: lastGeneratedExports.detail, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDateDroppedRowCount },
             templateId: FILENAME_MAPPING_TEMPLATE_ID,
             templateName: '按文件名映射模板',
             inputFilePaths: importContext.inputFilePaths
@@ -20289,7 +20478,7 @@ function registerFileHandlers() {
         }
 
         return buildImportResultFromGeneratedFiles({
-          generatedFiles: { ...generatedFiles, duplicateDroppedRowCount, duplicateUncheckedRowCount },
+          generatedFiles: { ...generatedFiles, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDateDroppedRowCount },
           templateId: importContext.templateId,
           templateName: importContext.template.name,
           inputFilePaths: importContext.inputFilePaths

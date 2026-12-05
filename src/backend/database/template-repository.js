@@ -40,6 +40,7 @@ function listTemplates(db) {
       t.feature_filter_json AS featureFilterJson,
       t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
       t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
+      t.preprocess_single_date_filter AS preprocessSingleDateFilter,
       COUNT(DISTINCT m.id) AS mappingCount,
       COUNT(DISTINCT ba.merchant_id) AS bigAccountCount,
       merchant_mapping.mapped_field AS merchantIdMappedField,
@@ -83,6 +84,7 @@ function getTemplate(db, templateId) {
         t.feature_filter_json AS featureFilterJson,
         t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
         t.cross_sheet_backfill_rule_json AS crossSheetBackfillRuleJson,
+        t.preprocess_single_date_filter AS preprocessSingleDateFilter,
         (
           SELECT COUNT(1)
           FROM template_mappings m
@@ -190,6 +192,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare("UPDATE templates SET preprocess_row_filter_rules_json = '' WHERE id = ?").run(existing.id);
       // v3.2.21：跨 Sheet 回填规则同样引用旧表头，一并清空
       db.prepare("UPDATE templates SET cross_sheet_backfill_rule_json = '' WHERE id = ?").run(existing.id);
+      // v3.2.26：「单一日期文件过滤原始账单」与过滤规则一起清掉（「过滤账单」开关随映射清空）
+      db.prepare('UPDATE templates SET preprocess_single_date_filter = 0 WHERE id = ?').run(existing.id);
       db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_big_accounts WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
@@ -467,6 +471,14 @@ function writeTemplateCrossSheetBackfillRule(db, templateId, rule) {
     .run(hasCrossSheetBackfillSettings(normalized) ? JSON.stringify(normalized) : '', templateId);
 }
 
+// v3.2.26：写入「单一日期文件过滤原始账单」是否勾选；调用方须在事务内调用。布尔值时写入，其他值不动。
+function writeTemplateSingleDateFilter(db, templateId, enabled) {
+  if (typeof enabled !== 'boolean') {
+    return;
+  }
+  db.prepare('UPDATE templates SET preprocess_single_date_filter = ? WHERE id = ?').run(enabled ? 1 : 0, templateId);
+}
+
 // v3.2.18：已保存的主映射与拆分映射中选「字段筛选特征值」的行及其所选特征值 id（ref 未选为 ''）。
 // v3.2.21：传入 logicValueMappingValue 与 parseCandidateRef 时，「逻辑取值」候补里的特征值也返回（role: 'logic-value'）；
 //   parseCandidateRef(候补) 返回特征值 id，不是特征值候补时返回 null。
@@ -532,6 +544,7 @@ function saveMappings(
     billSplitRowFilterRules = null,
     preprocessRowFilterRules = null,
     crossSheetBackfillRule = null,
+    preprocessSingleDateFilter = null,
     templateType = undefined
   } = {}
 ) {
@@ -687,6 +700,8 @@ function saveMappings(
     writeTemplatePreprocessRowFilterRules(db, templateId, preprocessRowFilterRules);
     // v3.2.21：「原始账单预处理 → 跨 Sheet 回填」规则同样随映射【保存】落库；未传（null）时保持原值。
     writeTemplateCrossSheetBackfillRule(db, templateId, crossSheetBackfillRule);
+    // v3.2.26：「单一日期文件过滤原始账单」同样随映射【保存】落库；未传（null）时保持原值。
+    writeTemplateSingleDateFilter(db, templateId, preprocessSingleDateFilter);
 
     if (dateFormat) {
       db.prepare('UPDATE templates SET updated_at = ?, date_format = ? WHERE id = ?').run(now, dateFormat, templateId);
@@ -1315,6 +1330,8 @@ function listTemplateBundleEntries(db) {
         : [],
       // v3.2.19（bundle v8）：原始账单预处理的过滤规则；「过滤账单」开关是映射行，已在 mappings 中
       preprocessRowFilterRules: normalizeRowFilterRules(template.preprocessRowFilterRules),
+      // v3.2.26（bundle v13）：「单一日期文件过滤原始账单」；未勾选时不带，包内容与旧版一致
+      ...(template.preprocessSingleDateFilter ? { preprocessSingleDateFilter: true } : {}),
       // 跨 Sheet 回填（bundle v10）：原始账单预处理「跨 Sheet 回填」规则；开关是映射行，已在 mappings 中
       crossSheetBackfillRule: hasCrossSheetBackfillSettings(template.crossSheetBackfillRule)
         ? normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)
