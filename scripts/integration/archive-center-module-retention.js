@@ -207,8 +207,8 @@ async function createCompletedFileTask(fixture, channel) {
   return { batch, artifact: artifacts[0], source };
 }
 
-scenario('旧全局设置兼容，10 个模块设置经 SQLite 关闭/重开保持一致', async (fixture) => {
-  assert.equal(SCOPES.length, 10, '完整模块清单包含 9 个主模块和工具箱（v3.2.20 下线 4 个对账模块）');
+scenario('旧全局设置兼容，9 个模块设置经 SQLite 关闭/重开保持一致', async (fixture) => {
+  assert.equal(SCOPES.length, 9, '完整模块清单包含 8 个主模块和工具箱（v3.2.20 下线 4 个对账模块；v3.2.26 平盘后端清空后其存档范围隐藏）');
   assert.equal(fixture.controller.getRetentionDays(), null);
   fixture.database.setSetting(ARCHIVE_RETENTION_SETTING_KEY, '180');
   assert.equal(fixture.controller.getRetentionDays('statement-generator'), 180);
@@ -233,11 +233,11 @@ scenario('模块别名规范化、继承恢复及永久默认不混淆', async (
   assert.equal(fixture.controller.setRetentionDays(90).status, 'success');
   setModule(fixture, 'LINKED', 30);
   setModule(fixture, 'PREFUNDTEMP', null);
-  setModule(fixture, 'POSITIONLINK', 365);
+  setModule(fixture, 'TOOLBOX', 365);
   assert.deepEqual(fixture.controller.getSettings().settings.retentionDaysByModule, {
     'bank-statement-process': 30,
     'pre-fund-reconciliation': null,
-    'position-reconciliation-process': 365
+    toolbox: 365
   });
   assert.equal(fixture.controller.getRetentionDays('LINKED'), 30);
   assert.equal(fixture.controller.getRetentionDays('PREFUNDTEMP'), null);
@@ -249,11 +249,11 @@ scenario('模块别名规范化、继承恢复及永久默认不混淆', async (
   ), false);
   assert.equal(fixture.controller.setRetentionDays(null).status, 'success');
   assert.equal(fixture.controller.getRetentionDays('bank-statement-process'), null);
-  assert.equal(fixture.controller.getRetentionDays('position-reconciliation-process'), 365);
+  assert.equal(fixture.controller.getRetentionDays('toolbox'), 365);
   await fixture.restart();
   assert.equal(fixture.controller.getRetentionDays(), null);
   assert.equal(fixture.controller.getRetentionDays('bank-statement-process'), null);
-  assert.equal(fixture.controller.getRetentionDays('position-reconciliation-process'), 365);
+  assert.equal(fixture.controller.getRetentionDays('toolbox'), 365);
 });
 
 scenario('未知模块和非法期限拒绝保存，已有设置不被覆盖', async (fixture) => {
@@ -262,6 +262,9 @@ scenario('未知模块和非法期限拒绝保存，已有设置不被覆盖', a
   for (const payload of [
     { moduleId: 'unknown-module', retentionDays: 30 },
     { moduleId: '', retentionDays: 60 },
+    // v3.2.26：平盘后端清空后其存档范围隐藏，保留期设置不可再改。
+    { moduleId: 'position-reconciliation-process', retentionDays: 365 },
+    { moduleId: 'POSITIONLINK', retentionDays: 365 },
     { moduleId: 'toolbox', retentionDays: 0 },
     { moduleId: 'toolbox', retentionDays: -30 },
     { moduleId: 'toolbox', retentionDays: 31 },

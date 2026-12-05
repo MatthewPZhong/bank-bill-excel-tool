@@ -5,7 +5,11 @@ const { assertTerminalRouteRegistry, createTerminalRouteRegistry } = require('./
 const EMPTY_TERMINAL_ROUTE_REGISTRY = createTerminalRouteRegistry([]);
 const path = require('node:path');
 const { stableSerialize } = require('../../backend/database/archive-terminal-completion');
-const { isRetiredModuleId } = require('../../backend/database/retired-modules');
+const {
+  isRetiredModuleId,
+  isBackendResetModuleId,
+  isArchiveHiddenModuleId
+} = require('../../backend/database/retired-modules');
 const { isPublicationOnlyFileTask } = require('../toolbox-archive-recovery');
 const {
   outboxBatchId,
@@ -145,6 +149,30 @@ function isRetiredOutboxRecord(payload, persistedOwner) {
   if (persistedOwner && persistedOwner.kind === 'file-batch') return isRetiredModuleId(persistedOwner.batchContext.moduleId);
   return !persistedOwner && isRetiredModuleId(payload && payload.moduleId)
     && !isRetiredPublicationAppendIntent(payload, persistedOwner);
+}
+
+// v3.2.26：outbox 通知所属模块的后端已清空（平盘）。判定口径与上面的已下线判断相同，但处理相反：
+//   这些通知不留给旧版，按通用路径重放；重放后仍未消费的丢弃（spec D6）。
+function isBackendResetOutboxRecord(payload, persistedOwner) {
+  if (persistedOwner && persistedOwner.kind === 'operation') return isBackendResetModuleId(persistedOwner.operationContext.moduleId);
+  if (persistedOwner && persistedOwner.kind === 'file-batch') return isBackendResetModuleId(persistedOwner.batchContext.moduleId);
+  return !persistedOwner && isBackendResetModuleId(payload && payload.moduleId);
+}
+
+// 丢弃日志里的审计标识：只取通道名、Task Run 与批次号这类不含业务数据的标识，并限制字符集与长度；不写文件路径。
+function describeBackendResetOutboxRecord(record) {
+  const payload = record && record.payload ? record.payload : {};
+  const owner = payload.owner && typeof payload.owner === 'object' ? payload.owner : {};
+  const context = owner.operationContext || owner.batchContext || {};
+  const safe = (value) => String(value == null ? '' : value).replace(/[^A-Za-z0-9:_.-]/g, '').slice(0, 96);
+  const parts = [`outbox=${safe(record && record.id)}`];
+  const operation = safe(payload.sourceOperation || context.taskKey);
+  if (operation) parts.push(`operation=${operation}`);
+  const taskRunId = safe(context.taskRunId);
+  if (taskRunId) parts.push(`taskRun=${taskRunId}`);
+  const batchNumber = safe(context.batchNumber);
+  if (batchNumber) parts.push(`batch=${batchNumber}`);
+  return parts.join(' ');
 }
 
 class ArchiveCenterController {
@@ -508,7 +536,32 @@ class ArchiveCenterController {
     let flushed = 0;
     let discarded = 0;
     const retainedRetiredIds = new Set();
+    // v3.2.26（spec D6，🔴 资金红线）：后端已清空的模块（平盘）没有原任务恢复入口，其遗留通知不能无限期保留。
+    //   终态意图本身无法解析的先丢弃（否则下面的通用重放会抛错、阻断存档中心初始化）；其余照常重放。
+    const backendResetIds = new Set();
+    const invalidBackendResetIds = new Set();
+    const discardedBackendReset = [];
     for (const record of records) {
+      const payload = record && record.payload ? record.payload : {};
+      let persistedOwner;
+      try {
+        persistedOwner = payload.owner ? freezePersistedTaskOwner(payload.owner, { required: true }) : null;
+      } catch (_error) {
+        continue; // owner 损坏时无法判断归属，交由下面的通用路径按原有方式处理。
+      }
+      if (!isBackendResetOutboxRecord(payload, persistedOwner)) continue;
+      backendResetIds.add(record.id);
+      if (!persistedOwner && !payload.terminalOutcome) continue;
+      try {
+        normalizeTerminalOutcome(payload.terminalOutcome, this.terminalRouteRegistry);
+      } catch (_error) {
+        this.outboxStore.remove(record.id);
+        invalidBackendResetIds.add(record.id);
+        discardedBackendReset.push(`${describeBackendResetOutboxRecord(record)} reason=terminal-intent-invalid`);
+      }
+    }
+    for (const record of records) {
+      if (invalidBackendResetIds.has(record.id)) continue;
       const payload = record && record.payload ? record.payload : {};
       const persistedOwner = payload.owner
         ? freezePersistedTaskOwner(payload.owner, { required: true })
@@ -745,6 +798,22 @@ class ArchiveCenterController {
     if (retainedRetiredIds.size && !this._retiredOutboxReported) {
       this._retiredOutboxReported = true;
       this._warn('已下线模块的存档 outbox 通知原样保留', `共 ${retainedRetiredIds.size} 条，留给回退旧版处理`);
+    }
+    // v3.2.26（spec D6）：平盘遗留通知经上面的通用路径重放后仍未消费的，丢弃并记日志。
+    //   对应批次 / Task Run 若仍在进行中，不再受这条通知保护，由启动扫尾标为中断。
+    if (backendResetIds.size) {
+      for (const item of this.outboxStore.list()) {
+        if (!backendResetIds.has(item.id)) continue;
+        this.outboxStore.remove(item.id);
+        discardedBackendReset.push(`${describeBackendResetOutboxRecord(item)} reason=replay-incomplete`);
+      }
+    }
+    if (discardedBackendReset.length) {
+      discarded += discardedBackendReset.length;
+      this._warn(
+        '平盘对账后端已清空，遗留的存档 outbox 通知重放未完成，已丢弃',
+        `共 ${discardedBackendReset.length} 条：${discardedBackendReset.join('；')}`
+      );
     }
     const remaining = this.outboxStore.list().filter((item) => !retainedRetiredIds.has(item.id)).length;
     return { flushed, discarded, remaining };
@@ -1561,7 +1630,12 @@ class ArchiveCenterController {
     }
     const repository = this.service.repository;
     const taskRun = batch.taskRunId && repository.getTaskRun(batch.taskRunId);
-    if (taskRun) {
+    // v3.2.26（spec D6，🔴 资金红线）：后端已清空的模块（平盘）没有原任务恢复入口，也没有业务后处理可等，
+    //   其已结束批次到期清理时不再要求收口凭证。只放宽这一项：上面的终态通知命中检查照常生效，
+    //   Task Run 仍在进行中的批次照常要求凭证（即不删除）。
+    const backendResetSettled = Boolean(taskRun) && isBackendResetModuleId(batch.moduleId)
+      && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(taskRun.status);
+    if (taskRun && !backendResetSettled) {
       const owner = freezePersistedTaskOwner({ version: 1, kind: 'file-batch', batchContext: {
         batchId: batch.id, batchNumber: batch.batchNumber,
         taskRunId: batch.taskRunId, taskKey: batch.taskKey, moduleId: batch.moduleId,
@@ -1860,6 +1934,7 @@ class ArchiveCenterController {
   }
 
   // v3.2.20：公共附件入口按附件编号访问，须与批次可见性一致：已下线模块的附件不可打开或另存（内部恢复、清理仍走原始查询）。
+  // v3.2.26：后端清空的平盘批次同样隐藏（存档隐藏 = 已下线 + 后端清空）。
   _retiredArtifactFailure(fileRefId) {
     let batch = null;
     try {
@@ -1868,7 +1943,7 @@ class ArchiveCenterController {
     } catch (_error) {
       return null; // 编号非法等情况交由原入口按既有方式报错。
     }
-    return batch && isRetiredModuleId(batch.moduleId) ? publicFailure(null, '存档文件不存在') : null;
+    return batch && isArchiveHiddenModuleId(batch.moduleId) ? publicFailure(null, '存档文件不存在') : null;
   }
 
   async openFile(fileRefId) {

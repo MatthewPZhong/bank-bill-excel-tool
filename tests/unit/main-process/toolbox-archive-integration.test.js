@@ -7,7 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
-const { createPositionTaskOwner } = require('../../../src/main-process/position-reconciliation/task-owner');
+const {
+  PRE_FUND_MODULE_ID, PRE_FUND_RUN_TASK_KEY, recoverPreFundRunReceipts
+} = require('../../../src/main-process/pre-fund-archive-lineage');
 
 const {
   createArchiveCenterController
@@ -135,7 +137,8 @@ function buildSplitReadContextHarness() {
 
 function buildToolboxRecoveryBatchIdsReader(fsImpl = fs) {
   const start = mainSource.indexOf('function readToolboxRecoveryBatchIds(userDataDir)');
-  const end = mainSource.indexOf('\nasync function recoverPositionPendingBeforeInterruptedSweep()', start);
+  // v3.2.26 平盘后端清空：紧随其后的函数由平盘 pending 恢复变为前置资金 run 恢复。
+  const end = mainSource.indexOf('\nfunction recoverPreFundRunsBeforeInterruptedSweep()', start);
   assert.ok(start >= 0 && end > start, '应定位 Toolbox recovery index 读取实现');
   const source = mainSource.slice(start, end);
   return Function(
@@ -147,24 +150,18 @@ function buildToolboxRecoveryBatchIdsReader(fsImpl = fs) {
   )(fsImpl, path, JOURNAL_INDEX_NAME, freezeWorkerBatchContext);
 }
 
-function buildPositionPendingRecoveryOwner({ database, getService, recoveryPromise }) {
-  const start = mainSource.indexOf('async function recoverPositionPendingBeforeInterruptedSweep()');
-  const end = mainSource.indexOf('\nfunction recoverPreFundRunsBeforeInterruptedSweep()', start);
-  assert.ok(start >= 0 && end > start, '应定位 Position pending owner recovery');
+// v3.2.26 平盘后端清空：Main 的平盘 pending 恢复 owner 已删除，改取仍在的前置资金 run 恢复 owner 原函数。
+function buildPreFundRunRecoveryOwner({ archiveCenter, getService }) {
+  const start = mainSource.indexOf('function recoverPreFundRunsBeforeInterruptedSweep()');
+  const end = mainSource.indexOf('\nfunction vccImportArchiveRecoveryOptions()', start);
+  assert.ok(start >= 0 && end > start, '应定位 Pre-fund run owner recovery');
   const source = mainSource.slice(start, end);
   return Function(
-    'positionTaskOwner',
-    'getPositionReconciliationService',
-    'positionPendingRecoveryPromise',
-    `${source}\nreturn recoverPositionPendingBeforeInterruptedSweep;`
-  )(
-    createPositionTaskOwner({
-      settingsAvailable: () => Boolean(database && database.db),
-      readSetting: (key) => database.getSetting(key)
-    }),
-    getService,
-    recoveryPromise
-  );
+    'archiveCenterService',
+    'recoverPreFundRunReceipts',
+    'getPreFundReconciliationService',
+    `${source}\nreturn recoverPreFundRunsBeforeInterruptedSweep;`
+  )(archiveCenter, recoverPreFundRunReceipts, getService);
 }
 
 test('split read 只走裸 preview IPC，merge/export 的全部 dialog 在 execute 前完成', () => {
@@ -240,13 +237,14 @@ test('committed 恢复输出携 exact7 回原批次，output descriptor 显式�
     platform: { scanAndRecover: async () => ({}), recoverSource: async () => ({}) },
     bizOpModule: { recovery: { bindPlatform() {}, run: async () => ({}) },
       activation: { needed: () => false } },
-    recoverPosition: async () => {}, recoverToolboxVccPublications: async () => {},
+    recoverToolboxVccPublications: async () => {},
     recoverPendingRuns: async () => {}, recoverLegacyBizOpRuns: async () => {},
     recoverPreFundRuns: async () => {}, recoverVccImportTerminal: async () => {},
     reconcileVccImportLineage: async () => {}
   });
   const ownerNames = composition.archiveOwnerHooks().map((hook) => hook.ownerName);
-  assert.ok(ownerNames.indexOf('Position') < ownerNames.indexOf('Toolbox/VCC output publications'));
+  // v3.2.26 平盘后端清空：平盘恢复 owner 移除，Toolbox/VCC publication 仍排在前置资金 run 之后。
+  assert.deepEqual(ownerNames, ['Pre-fund runs', 'Toolbox/VCC output publications', 'VCC import terminal']);
   assert.match(
     initSource,
     /archiveCenterService\.initialize\(\)\.catch\(\(error\) => \{[\s\S]*?throw error;/,
@@ -262,42 +260,47 @@ test('committed 恢复输出携 exact7 回原批次，output descriptor 显式�
   );
 });
 
-test('Position owner 等待实际异步恢复，失败时保留 pending 并阻止 generic sweep', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'position-owner-recovery-failure-'));
+// v3.2.26 平盘后端清空：原用例以平盘 pending 恢复 owner 为样例，改用 Main 中仍在的前置资金 run 恢复 owner。
+test('Pre-fund owner 等待实际异步恢复，失败时保留未确认回执并阻止 generic sweep', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pre-fund-owner-recovery-failure-'));
   const db = new DatabaseSync(path.join(root, 'tool-data.sqlite'));
   t.after(() => {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const pendingRaw = JSON.stringify({ operationToken: 'position-pending-recovery' });
-  const settings = new Map([
-    ['position_reconciliation_side_db_pending_v1', pendingRaw]
-  ]);
+  const settings = new Map();
+  const receipt = { id: 7, archiveTaskRunId: 'pre-fund-pending-recovery' };
+  const acknowledged = [];
   let rejectRecovery;
   const recoveryPromise = new Promise((_resolve, reject) => {
     rejectRecovery = reject;
   });
   let serviceCalls = 0;
+  let recoveryCalls = 0;
   let markOwnerEntered;
   const ownerEntered = new Promise((resolve) => {
     markOwnerEntered = resolve;
   });
-  const recover = buildPositionPendingRecoveryOwner({
-    database: {
-      db,
-      getSetting: (key) => settings.get(key) || ''
-    },
+  const recover = buildPreFundRunRecoveryOwner({
+    archiveCenter: { service: {
+      repository: { getTaskRun: (taskRunId) => ({ taskRunId, moduleId: PRE_FUND_MODULE_ID,
+        taskKey: PRE_FUND_RUN_TASK_KEY, status: 'interrupted' }) },
+      beginTaskRunRecovery(taskRunId) {
+        assert.equal(taskRunId, receipt.archiveTaskRunId);
+        recoveryCalls += 1;
+        markOwnerEntered();
+        return recoveryPromise;
+      }
+    } },
     getService: () => {
       serviceCalls += 1;
-      markOwnerEntered();
-      return {};
-    },
-    recoveryPromise
+      return {
+        runStore: { listUnacknowledgedArchiveRuns: () => [receipt] },
+        recoverRunMirror() { assert.fail('Archive TaskRun 未恢复前不得重建 run 镜像'); },
+        acknowledgeRunByTaskRun: (taskRunId) => acknowledged.push(taskRunId)
+      };
+    }
   });
-  assert.match(
-    mainSource,
-    /positionPendingRecoveryPromise = Promise\.resolve\(recoveryTask\)[\s\S]*?readPositionPendingOperation\(\)/
-  );
 
   const service = createArchiveService({
     database: db,
@@ -315,18 +318,21 @@ test('Position owner 等待实际异步恢复，失败时保留 pending 并阻�
       listTemplates: () => []
     },
     service,
-    recoverInterruptedTaskOwners: [{ ownerName: 'Position', recover }]
+    recoverInterruptedTaskOwners: [{ ownerName: 'Pre-fund runs', recover }]
   });
   const initializing = controller.initialize();
   await ownerEntered;
   assert.equal(serviceCalls, 1);
-  rejectRecovery(new Error('position recovery async failure'));
+  assert.equal(recoveryCalls, 1);
+  const original = new Error('pre-fund recovery async failure');
+  rejectRecovery(original);
   await assert.rejects(
     initializing,
     (error) => error && error.code === 'ARCHIVE_STARTUP_OWNER_RECOVERY_FAILED'
+      && error.owners.includes('Pre-fund runs') && error.errors[0] === original
   );
   assert.equal(sweepCalls, 0);
-  assert.equal(settings.get('position_reconciliation_side_db_pending_v1'), pendingRaw);
+  assert.deepEqual(acknowledged, []);
 });
 
 test('after-committed 崩溃首次完整启动即归档 ready + task succeeded，第二次启动幂等', async (t) => {
@@ -448,7 +454,8 @@ test('after-committed 崩溃首次完整启动即归档 ready + task succeeded�
   secondStartup.db.close();
 });
 
-test('Position owner 失败仍完成 Toolbox 同次恢复，但统一阻断启动且不丢旧 artifact', async (t) => {
+// v3.2.26 平盘后端清空：前序失败 owner 的样例由平盘改为前置资金 run（启动顺序中紧邻 Toolbox/VCC publication 之前）。
+test('前序 Pre-fund owner 失败仍完成 Toolbox 同次恢复，但统一阻断启动且不丢旧 artifact', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-owner-settle-recovery-'));
   const userDataDir = path.join(root, 'user-data');
   const outputDir = path.join(root, 'outputs');
@@ -535,10 +542,10 @@ test('Position owner 失败仍完成 Toolbox 同次恢复，但统一阻断启�
     outboxStore,
     recoverInterruptedTaskOwners: [
       {
-        ownerName: 'Position',
+        ownerName: 'Pre-fund runs',
         recover: async () => {
-          throw Object.assign(new Error('position owner recovery failed'), {
-            code: 'POSITION_RECOVERY_FAILED'
+          throw Object.assign(new Error('pre-fund owner recovery failed'), {
+            code: 'PRE_FUND_RECOVERY_FAILED'
           });
         }
       },
@@ -559,7 +566,7 @@ test('Position owner 失败仍完成 Toolbox 同次恢复，但统一阻断启�
   await assert.rejects(
     controller.initialize(),
     (error) => error.code === 'ARCHIVE_STARTUP_OWNER_RECOVERY_FAILED'
-      && error.owners.includes('Position')
+      && error.owners.includes('Pre-fund runs')
   );
 
   const repository = createArchiveRepository(db);
@@ -573,7 +580,7 @@ test('Position owner 失败仍完成 Toolbox 同次恢复，但统一阻断启�
     []
   );
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0][0], /Position/);
+  assert.match(warnings[0][0], /Pre-fund runs/);
   const oldBlobPath = path.join(
     archiveRoot,
     ...recoveredOld.artifacts[0].blob.relativePath.split('/')

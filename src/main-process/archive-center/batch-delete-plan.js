@@ -349,12 +349,31 @@ async function matchesRemovedHardlinks(service, plan, item, actual, jobId) {
   return missingLinks > 0 && actual.nlink === expected.nlink - missingLinks;
 }
 
+// v3.2.26：受管源适配（平盘导入暂存）随平盘后端清空移除。旧版留下的删除计划里仍可能有受管源删除项：
+//   目标确认已不存在时按“原文件已缺失”收口（启动清理会删除整个平盘暂存目录）；
+//   文件仍在则保持失败，不在没有归属核验的情况下删除任何文件。
+async function ownedSourceConfirmedMissing(service, item) {
+  const rootDir = item.managedRootIdentity && item.managedRootIdentity.rootDir;
+  if (typeof rootDir !== 'string' || !path.isAbsolute(rootDir)) return false;
+  const target = managedPath(serviceAtManagedRoot(service, item.managedRootIdentity), item.managedRelativePath);
+  try {
+    await service.fs.promises.lstat(target);
+    return false;
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return true;
+    throw error;
+  }
+}
+
 async function removeItem(service, plan, item, jobId) {
   await assertRoot(service, plan.rootIdentity);
   const scoped = serviceAtManagedRoot(service, item.managedRootIdentity);
   const sourceGuard = service.resolveOwnedDeleteSources?.assertDeletionTargetReady;
   if (item.sourceArtifactId) {
-    if (typeof sourceGuard !== 'function') fail('ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN', '受管源清理适配不可用');
+    if (typeof sourceGuard !== 'function') {
+      if (await ownedSourceConfirmedMissing(service, item)) return 'already-missing';
+      fail('ARCHIVE_DELETE_SOURCE_OWNER_UNKNOWN', '受管源清理适配不可用');
+    }
     await sourceGuard(item);
   }
   if (item.managedRootIdentity) await assertRoot(scoped, item.managedRootIdentity);

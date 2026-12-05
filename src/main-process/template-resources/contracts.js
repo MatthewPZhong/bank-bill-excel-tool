@@ -19,8 +19,11 @@ const {
   validateBankTemplateWorkbook,
   validateMailTemplateWorkbook
 } = require('../duplicate-inbound-match/excel-writer');
-const { validateResultTemplateWorkbook } = require('../position-reconciliation/excel-io');
-const { BANK_SHEET_NAME, POSITION_BANK_HEADERS } = require('../position-reconciliation/constants');
+const {
+  BANK_SHEET_NAME,
+  POSITION_BANK_HEADERS,
+  validateResultTemplateWorkbook
+} = require('./position-structures');
 const { BANK_STATEMENT_FIELDS } = require('../../constants/bank-statement-fields');
 const {
   canonicalHeaderMapping,
@@ -38,7 +41,11 @@ const { MAX_EXCEL_ROW_HEIGHT } = require('../vcc-financial-op-writer');
 const { probePendingTemplate } = require('../vcc-financial-op-result-workbook-writer');
 
 const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
-const MODULE_NAMES = new Map(PRIMARY_ARCHIVE_SCOPES.map((scope) => [scope.id, scope.name]));
+const MODULE_NAMES = new Map([
+  ...PRIMARY_ARCHIVE_SCOPES.map((scope) => [scope.id, scope.name]),
+  // v3.2.26：平盘后端清空后移出存档范围，但其模板资源保留，用途说明仍显示模块名。
+  ['position-reconciliation-process', '平盘对账数据处理']
+]);
 // 与 vcc-financial-op-writer buildPendingSheet 写入的表头一致（H、I 为间隔列）。
 const VCC_PENDING_HEADERS = Object.freeze([
   'channel', '是否错币', '流水_币种', '币种', '备注', '求和项:流水_对账金额', '求和项:金额', 'H 列', 'I 列', '币种', '差额'

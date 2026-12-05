@@ -406,7 +406,7 @@ test('operation owner 取消终态重放后执行 finalizer，失败时保留 ou
     outboxStore,
     onTerminalIntentFlushed: async (payload) => {
       finalized.push(payload.route);
-      if (failFinalizer) throw new Error('position pending unavailable');
+      if (failFinalizer) throw new Error('pre-fund receipt unavailable');
     }
   });
   controller.persistTaskTerminalIntent({
@@ -414,22 +414,22 @@ test('operation owner 取消终态重放后执行 finalizer，失败时保留 ou
       version: 1,
       kind: 'operation',
       operationContext: {
-        taskRunId: 'position-operation-cancelled',
-        taskKey: 'position-reconciliation:mappings:save',
-        moduleId: 'position-reconciliation-process',
-        parentRunId: 'position-parent-cancelled',
-        operationKey: 'position:operation-cancelled:mappings-save'
+        taskRunId: 'pre-fund-operation-cancelled',
+        taskKey: 'pre-fund-reconciliation:run',
+        moduleId: 'pre-fund-reconciliation',
+        parentRunId: 'pre-fund-parent-cancelled',
+        operationKey: 'pre-fund:operation-cancelled:run'
       }
     },
-    sourceOperation: 'position-reconciliation:mappings:save',
+    sourceOperation: 'pre-fund-reconciliation:run',
     terminalOutcome: {
       taskStatus: 'cancelled',
-      code: 'POSITION_OPERATION_CANCELLED',
-      message: '用户取消平盘任务',
+      code: 'PRE_FUND_OPERATION_CANCELLED',
+      message: '用户取消前置资金任务',
       metadata: {},
       afterTerminal: {
-        route: 'position-reconciliation',
-        operationToken: 'position-operation-cancelled'
+        route: 'pre-fund-run',
+        taskRunId: 'pre-fund-operation-cancelled'
       }
     }
   });
@@ -448,8 +448,8 @@ test('operation owner 取消终态重放后执行 finalizer，失败时保留 ou
   });
   assert.equal(service.finishTaskRunCalls.length, 2);
   assert.deepEqual(finalized, [
-    { route: 'position-reconciliation', operationToken: 'position-operation-cancelled' },
-    { route: 'position-reconciliation', operationToken: 'position-operation-cancelled' }
+    { route: 'pre-fund-run', taskRunId: 'pre-fund-operation-cancelled' },
+    { route: 'pre-fund-run', taskRunId: 'pre-fund-operation-cancelled' }
   ]);
 });
 
@@ -633,18 +633,18 @@ test('operation/file owner cancel-wins 时迟到 success 不 finalizer、不移�
         batchId: 77,
         batchNumber: '2026-08-18-077',
         taskRunId: 'owner-conflict-file',
-        taskKey: 'position-reconciliation:run:export',
-        moduleId: 'position-reconciliation-process',
+        taskKey: 'pre-fund-reconciliation:export',
+        moduleId: 'pre-fund-reconciliation',
         parentRunId: 'owner-conflict-parent',
         operationKey: 'owner-conflict:file'
       }
     },
-    sourceOperation: 'position-reconciliation:run:export',
+    sourceOperation: 'pre-fund-reconciliation:export',
     terminalOutcome: {
       ...terminalOutcome,
       afterTerminal: {
-        route: 'position-reconciliation',
-        operationToken: 'owner-conflict-file'
+        route: 'pre-fund-run',
+        taskRunId: 'owner-conflict-file'
       }
     }
   });
@@ -1279,10 +1279,10 @@ test('controller 使用真实 ArchiveService 拒绝错误副本并接受同字�
   fs.writeFileSync(originalPath, 'different-bytes!');
 
   const created = await controller.sink.createBatch({
-    moduleId: 'position-reconciliation-process',
-    moduleCode: 'POSITION',
-    moduleName: '平盘对账数据处理',
-    sourceOperation: 'position-reconciliation:bank:apply-import',
+    moduleId: 'pre-fund-reconciliation',
+    moduleCode: 'PREFUND',
+    moduleName: '前置资金对账',
+    sourceOperation: 'pre-fund-reconciliation:import-bank',
     files: [{
       filePath: originalPath,
       role: 'input',
@@ -1557,11 +1557,10 @@ test('outbox 重放在附件元数据登记前失败时保留任务和源文件'
 
   service.createBatch = async () => ({ ok: false, message: 'archive database busy' });
   const created = await controller.sink.createBatch({
-    moduleId: 'position-reconciliation-process',
-    moduleCode: 'POSITION',
-    moduleName: '平盘对账数据处理',
-    sourceOperation: 'position-reconciliation:bank:apply-import',
-    metadata: { positionOperationToken: 'operation-metadata' },
+    moduleId: 'pre-fund-reconciliation',
+    moduleCode: 'PREFUND',
+    moduleName: '前置资金对账',
+    sourceOperation: 'pre-fund-reconciliation:import-bank',
     files: [{ filePath: inputPath, role: 'input' }]
   });
   assert.match(created.batchId, /^outbox:/);
@@ -1570,7 +1569,7 @@ test('outbox 重放在附件元数据登记前失败时保留任务和源文件'
     ok: false,
     batch: {
       id: 1,
-      batchNumber: 'POSITION-20260720-001',
+      batchNumber: 'PREFUND-20260720-001',
       archiveStatus: 'failed',
       failedArtifactCount: 1
     },
@@ -1598,7 +1597,7 @@ test('outbox 重放在附件元数据登记前失败时保留任务和源文件'
     ok: true,
     batch: {
       id: 1,
-      batchNumber: 'POSITION-20260720-001',
+      batchNumber: 'PREFUND-20260720-001',
       archiveStatus: 'complete',
       failedArtifactCount: 0
     },
@@ -1692,10 +1691,10 @@ test('部分附件 ready 且后续登记失败时终态保持不完整，原附�
 });
 
 test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序重放且不建 ghost batch', async (t) => {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-position-original-batch-'));
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-pre-fund-original-batch-'));
   const archiveRoot = path.join(rootDir, 'archive');
-  const outputPath = path.join(rootDir, 'position-result.xlsx');
-  fs.writeFileSync(outputPath, 'position-output');
+  const outputPath = path.join(rootDir, 'pre-fund-result.xlsx');
+  fs.writeFileSync(outputPath, 'pre-fund-output');
   const outboxStore = createArchiveOutboxStore(path.join(rootDir, 'outbox'));
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
@@ -1728,7 +1727,7 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
     outboxStore,
     async onTerminalIntentFlushed({ route, record, created }) {
       replayOrder.push('finalizer');
-      assert.equal(route.route, 'position-reconciliation');
+      assert.equal(route.route, 'pre-fund-run');
       assert.equal(created.batch.id, Number(record.payload.targetBatchId));
     }
   });
@@ -1738,28 +1737,27 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
   });
   await service.initialize();
   const reserved = await service.reserveTaskBatch({
-    moduleId: 'position-reconciliation-process',
-    moduleCode: 'POSITION',
-    moduleName: '平盘对账数据处理',
-    taskKey: 'position-reconciliation:run:export',
-    taskRunId: 'position-recovery-token',
-    operationKey: 'position:position-recovery-token:run-export',
-    parentRunId: 'position-parent'
+    moduleId: 'pre-fund-reconciliation',
+    moduleCode: 'PREFUND',
+    moduleName: '前置资金对账',
+    taskKey: 'pre-fund-reconciliation:export',
+    taskRunId: 'pre-fund-recovery-token',
+    operationKey: 'pre-fund:pre-fund-recovery-token:export',
+    parentRunId: 'pre-fund-parent'
   });
   await service.markTaskStarted(reserved.batchId);
   const batchContext = {
     batchId: reserved.batchId,
     batchNumber: reserved.batchNumber,
-    taskRunId: 'position-recovery-token',
-    taskKey: 'position-reconciliation:run:export',
-    moduleId: 'position-reconciliation-process',
-    parentRunId: 'position-parent',
-    operationKey: 'position:position-recovery-token:run-export'
+    taskRunId: 'pre-fund-recovery-token',
+    taskKey: 'pre-fund-reconciliation:export',
+    moduleId: 'pre-fund-reconciliation',
+    parentRunId: 'pre-fund-parent',
+    operationKey: 'pre-fund:pre-fund-recovery-token:export'
   };
   const intent = controller.persistAppendIntent({
     batchContext,
-    sourceOperation: 'position-reconciliation:run:export',
-    metadata: { positionOperationToken: 'position-recovery-token' },
+    sourceOperation: 'pre-fund-reconciliation:export',
     files: [{ filePath: outputPath, role: 'output', beforeSnapshot: null }]
   });
   const getBatch = repository.getBatch.bind(repository);
@@ -1769,13 +1767,13 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
   try {
     controller.persistTaskTerminalIntent({
       batchContext,
-      sourceOperation: 'position-reconciliation:run:export',
+      sourceOperation: 'pre-fund-reconciliation:export',
       terminalOutcome: {
         taskStatus: 'succeeded',
-        metadata: { recoveredPositionOperation: true },
+        metadata: { recoveredOperation: true },
         afterTerminal: {
-          route: 'position-reconciliation',
-          operationToken: 'position-recovery-token'
+          route: 'pre-fund-run',
+          taskRunId: 'pre-fund-recovery-token'
         }
       }
     });
@@ -1786,10 +1784,9 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
   assert.equal(intent.batchId, reserved.batchId);
   const terminalRecord = outboxStore.list()[0];
   assert.equal(terminalRecord.payload.targetBatchId, reserved.batchId);
-  assert.equal(
-    terminalRecord.payload.metadata.positionOperationToken,
-    terminalRecord.payload.terminalOutcome.afterTerminal.operationToken
-  );
+  assert.deepEqual(terminalRecord.payload.terminalOutcome.afterTerminal, {
+    route: 'pre-fund-run', taskRunId: 'pre-fund-recovery-token'
+  });
 
   const replay = await controller.flushOutbox();
   assert.equal(replay.flushed, 1);
@@ -1804,7 +1801,7 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
   replayOrder.length = 0;
   controller.persistTaskTerminalIntent({
     batchContext,
-    sourceOperation: 'position-reconciliation:run:export',
+    sourceOperation: 'pre-fund-reconciliation:export',
     terminalOutcome: terminalRecord.payload.terminalOutcome
   });
   const sameTerminalReplay = await controller.flushOutbox();
@@ -1813,13 +1810,13 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
   assert.deepEqual(outboxStore.list(), [], '同终态 replay 幂等完成后应移除 intent');
 
   const cancelled = await service.reserveTaskBatch({
-    moduleId: 'position-reconciliation-process',
-    moduleCode: 'POSITION',
-    moduleName: '平盘对账数据处理',
-    taskKey: 'position-reconciliation:run:export',
-    taskRunId: 'position-cancelled-token',
-    operationKey: 'position:position-cancelled-token:run-export',
-    parentRunId: 'position-cancelled-parent'
+    moduleId: 'pre-fund-reconciliation',
+    moduleCode: 'PREFUND',
+    moduleName: '前置资金对账',
+    taskKey: 'pre-fund-reconciliation:export',
+    taskRunId: 'pre-fund-cancelled-token',
+    operationKey: 'pre-fund:pre-fund-cancelled-token:export',
+    parentRunId: 'pre-fund-cancelled-parent'
   });
   await service.markTaskStarted(cancelled.batchId);
   await service.cancelTaskBatch(cancelled.batchId, { reason: 'user cancelled' });
@@ -1827,19 +1824,19 @@ test('终态 outbox 按附件、原 task CAS、业务 finalizer、remove 顺序�
     batchContext: {
       batchId: cancelled.batchId,
       batchNumber: cancelled.batchNumber,
-      taskRunId: 'position-cancelled-token',
-      taskKey: 'position-reconciliation:run:export',
-      moduleId: 'position-reconciliation-process',
-      parentRunId: 'position-cancelled-parent',
-      operationKey: 'position:position-cancelled-token:run-export'
+      taskRunId: 'pre-fund-cancelled-token',
+      taskKey: 'pre-fund-reconciliation:export',
+      moduleId: 'pre-fund-reconciliation',
+      parentRunId: 'pre-fund-cancelled-parent',
+      operationKey: 'pre-fund:pre-fund-cancelled-token:export'
     },
-    sourceOperation: 'position-reconciliation:run:export',
+    sourceOperation: 'pre-fund-reconciliation:export',
     terminalOutcome: {
       taskStatus: 'succeeded',
-      metadata: { recoveredPositionOperation: true },
+      metadata: { recoveredOperation: true },
       afterTerminal: {
-        route: 'position-reconciliation',
-        operationToken: 'position-cancelled-token'
+        route: 'pre-fund-run',
+        taskRunId: 'pre-fund-cancelled-token'
       }
     }
   });
@@ -2910,4 +2907,245 @@ test('待完成删除独立于批次可见性列出并重试，保留任务身�
   const result = await controller.retryDeleteCleanupJob(91);
   assert.equal(result.fullyDeleted, true);
   assert.equal(result.deletionId, 'completed-91');
+});
+
+// ── v3.2.26 平盘对账后端清空（spec D3 / D6，🔴 资金红线）─────────────────────────────────────────────
+// 平盘不是已下线模块：遗留通知不留给旧版，按通用路径重放；重放后仍未消费的丢弃并记日志，不阻断存档中心初始化。
+const POSITION_MODULE_ID = 'position-reconciliation-process';
+
+function positionOperationOwner(taskRunId) {
+  return {
+    version: 1,
+    kind: 'operation',
+    operationContext: {
+      taskRunId,
+      taskKey: 'position-reconciliation:mappings:save',
+      moduleId: POSITION_MODULE_ID,
+      parentRunId: `${taskRunId}-parent`,
+      operationKey: `position:${taskRunId}:mappings-save`
+    }
+  };
+}
+
+function positionTerminalOutcome(operationToken, taskStatus = 'succeeded') {
+  return { taskStatus, metadata: {}, afterTerminal: { route: 'position-reconciliation', operationToken } };
+}
+
+function positionOutboxHarness(t, options = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-position-reset-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const outboxStore = createArchiveOutboxStore(directory);
+  const warnings = [];
+  const finalized = [];
+  const harness = createHarness({
+    outboxStore,
+    logWarning: (message, detail) => warnings.push({ message, detail }),
+    onTerminalIntentFlushed: async (payload) => { finalized.push(payload.route); },
+    ...options
+  });
+  return { ...harness, outboxStore, warnings, finalized };
+}
+
+test('平盘遗留 operation 终态通知按通用路径重放：写 Task Run 终态、执行遗留 route 收尾后移除', async (t) => {
+  const { controller, service, outboxStore, warnings, finalized } = positionOutboxHarness(t);
+  controller.persistTaskTerminalIntent({
+    owner: positionOperationOwner('position-legacy-ok'),
+    sourceOperation: 'position-reconciliation:mappings:save',
+    terminalOutcome: positionTerminalOutcome('position-legacy-ok', 'cancelled')
+  });
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 1, discarded: 0, remaining: 0 });
+  assert.deepEqual(service.finishTaskRunCalls.map((call) => [call.taskRunId, call.outcome.taskStatus]), [
+    ['position-legacy-ok', 'cancelled']
+  ]);
+  assert.deepEqual(finalized, [{ route: 'position-reconciliation', operationToken: 'position-legacy-ok' }]);
+  assert.deepEqual(outboxStore.list(), []);
+  assert.deepEqual(warnings, []);
+});
+
+test('平盘遗留终态通知重放未完成时丢弃并记日志；同批其他模块的通知照常保留', async (t) => {
+  const { controller, service, outboxStore, warnings, finalized } = positionOutboxHarness(t, {
+    finishTaskRun: (taskRunId, outcome) => (taskRunId.startsWith('position-')
+      ? { ok: false, code: 'ARCHIVE_TASK_STATUS_CONFLICT', message: '状态冲突', taskRun: { taskRunId, status: 'cancelled' } }
+      : { ok: true, taskRun: { taskRunId, status: outcome.taskStatus } }),
+    onTerminalIntentFlushed: async (payload) => {
+      if (payload.route.route === 'pre-fund-run') throw new Error('pre-fund receipt unavailable');
+    }
+  });
+  // ① operation owner：Task Run 终态写入冲突。
+  controller.persistTaskTerminalIntent({
+    owner: positionOperationOwner('position-legacy-conflict'),
+    sourceOperation: 'position-reconciliation:mappings:save',
+    terminalOutcome: positionTerminalOutcome('position-legacy-conflict')
+  });
+  // ② file-batch owner：批次已不存在且没有删除收口凭证。
+  controller.persistTaskTerminalIntent({
+    owner: {
+      version: 1,
+      kind: 'file-batch',
+      batchContext: {
+        batchId: 77,
+        batchNumber: '2026-08-18-077',
+        taskRunId: 'position-legacy-file',
+        taskKey: 'position-reconciliation:run:export',
+        moduleId: POSITION_MODULE_ID,
+        parentRunId: 'position-legacy-file-parent',
+        operationKey: 'position:position-legacy-file:run-export'
+      }
+    },
+    sourceOperation: 'position-reconciliation:run:export',
+    terminalOutcome: positionTerminalOutcome('position-legacy-file')
+  });
+  // ③ 对照：保留模块的通知，业务收尾失败 → 必须原样保留供下次重试。
+  controller.persistTaskTerminalIntent({
+    owner: {
+      version: 1,
+      kind: 'operation',
+      operationContext: {
+        taskRunId: 'pre-fund-kept',
+        taskKey: 'pre-fund-reconciliation:run',
+        moduleId: 'pre-fund-reconciliation',
+        parentRunId: 'pre-fund-kept-parent',
+        operationKey: 'pre-fund:kept:run'
+      }
+    },
+    sourceOperation: 'pre-fund-reconciliation:run',
+    terminalOutcome: {
+      taskStatus: 'succeeded', metadata: {}, afterTerminal: { route: 'pre-fund-run', taskRunId: 'pre-fund-kept' }
+    }
+  });
+  assert.equal(outboxStore.list().length, 3);
+
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 2, remaining: 1 });
+  const kept = outboxStore.list();
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].payload.owner.operationContext.moduleId, 'pre-fund-reconciliation');
+  assert.equal(service.finishFileTaskCalls.length, 0, '批次不存在时不得调用 finishFileTask');
+  assert.deepEqual(finalized, [], '平盘通知未走到业务收尾');
+  const discardLog = warnings.filter((item) => item.message.includes('平盘对账后端已清空'));
+  assert.equal(discardLog.length, 1);
+  assert.match(discardLog[0].detail, /^共 2 条：/);
+  assert.equal((discardLog[0].detail.match(/reason=replay-incomplete/g) || []).length, 2);
+  // 丢弃的通知已从 outbox 移除，日志须带上可追溯的通道、Task Run 与批次号。
+  assert.match(discardLog[0].detail,
+    /operation=position-reconciliation:mappings:save taskRun=position-legacy-conflict reason=replay-incomplete/);
+  assert.match(discardLog[0].detail,
+    /operation=position-reconciliation:run:export taskRun=position-legacy-file batch=2026-08-18-077 reason=replay-incomplete/);
+  assert.doesNotMatch(discardLog[0].detail, /pre-fund-kept/);
+
+  // 再次重放：没有可丢弃的平盘通知，也不重复记日志。
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 1 });
+  assert.equal(warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length, 1);
+});
+
+test('平盘遗留通知的终态意图无法解析时先丢弃，不写 Task Run、不阻断其余通知重放', async (t) => {
+  const { controller, service, outboxStore, warnings } = positionOutboxHarness(t);
+  const base = (taskRunId, afterTerminal) => ({
+    version: 2,
+    owner: positionOperationOwner(taskRunId),
+    moduleId: POSITION_MODULE_ID,
+    operationKey: `position:${taskRunId}:mappings-save`,
+    sourceOperation: 'position-reconciliation:mappings:save',
+    files: [],
+    terminalOutcome: { taskStatus: 'succeeded', metadata: {}, afterTerminal }
+  });
+  // 旧版写入、当前登记无法规范化的两种形态：令牌为空、route 未登记。
+  outboxStore.enqueue(base('position-empty-token', { route: 'position-reconciliation', operationToken: ' ' }));
+  outboxStore.enqueue(base('position-unknown-route', { route: 'position-anomaly-report', operationToken: 'x' }));
+  controller.persistTaskTerminalIntent({
+    owner: positionOperationOwner('position-legacy-valid'),
+    sourceOperation: 'position-reconciliation:mappings:save',
+    terminalOutcome: positionTerminalOutcome('position-legacy-valid')
+  });
+
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 1, discarded: 2, remaining: 0 });
+  assert.deepEqual(service.finishTaskRunCalls.map((call) => call.taskRunId), ['position-legacy-valid']);
+  assert.deepEqual(outboxStore.list(), []);
+  const discardLog = warnings.filter((item) => item.message.includes('平盘对账后端已清空'));
+  assert.equal(discardLog.length, 1);
+  assert.equal((discardLog[0].detail.match(/reason=terminal-intent-invalid/g) || []).length, 2);
+});
+
+test('平盘遗留的建批次通知重放失败时丢弃，存档中心初始化不再被它阻断', async (t) => {
+  const { controller, service, outboxStore, warnings } = positionOutboxHarness(t);
+  service.createBatch = async () => ({ ok: false, message: 'archive database busy' });
+  const created = await controller.sink.createBatch({
+    moduleId: POSITION_MODULE_ID,
+    moduleCode: 'POSITION',
+    moduleName: '平盘对账数据处理',
+    sourceOperation: 'position-reconciliation:bank:apply-import',
+    metadata: { positionOperationToken: 'position-legacy-create' },
+    files: [{ filePath: '/tmp/position-legacy-bank.xlsx', role: 'input' }]
+  });
+  assert.match(created.batchId, /^outbox:/);
+  assert.equal(outboxStore.list().length, 1);
+
+  await controller.initialize();
+  assert.deepEqual(outboxStore.list(), []);
+  assert.deepEqual(controller.listUnresolvedSourcePaths(), [], '丢弃后不再保护其源文件路径');
+  assert.equal(warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length, 1);
+});
+
+test('平盘批次的附件按编号打开或另存均按不存在处理（存档隐藏）', async () => {
+  const { controller, service } = createHarness();
+  const created = await controller.sink.createBatch({
+    moduleId: 'new-account', moduleCode: 'NEW', moduleName: '新开账户余额账单生成',
+    sourceOperation: 'new-account:generate', files: [{ filePath: '/tmp/result.xlsx', role: 'output' }]
+  });
+  const detail = await controller.getBatch(created.batchNumber);
+  const fileRefId = detail.batch.files[0].fileRefId;
+  service.repository.getBatch(created.batchId).moduleId = POSITION_MODULE_ID;
+  let touched = 0;
+  controller.showSaveDialog = async () => { touched += 1; return { canceled: false, filePath: '/tmp/copy.xlsx' }; };
+  service.openReadonlyCopy = async () => { touched += 1; return { ok: true }; };
+  service.saveAs = async () => { touched += 1; return { ok: true, filePath: '/tmp/copy.xlsx' }; };
+  for (const result of [await controller.openFile(fileRefId), await controller.saveAs(fileRefId)]) {
+    assert.equal(result.status, 'failed');
+    assert.equal(result.message, '存档文件不存在');
+  }
+  assert.equal(touched, 0);
+});
+
+test('到期清理的收口凭证：仅平盘且 Task Run 已终态时放宽；进行中或其他模块照常要求', (t) => {
+  const statuses = new Map();
+  const { controller, outboxStore } = positionOutboxHarness(t, {
+    getTaskRun: (taskRunId) => (statuses.has(taskRunId) ? { taskRunId, status: statuses.get(taskRunId) } : null)
+  });
+  const batch = (moduleId, taskRunId) => ({
+    id: 31, batchNumber: '2026-11-01-031', moduleId, taskRunId,
+    taskKey: `${moduleId}:run`, parentRunId: `${taskRunId}-parent`, operationKey: `${moduleId}:${taskRunId}`
+  });
+  const missingProof = { code: 'ARCHIVE_DELETE_OWNER_COMPLETION_REQUIRED' };
+
+  for (const status of ['succeeded', 'failed', 'cancelled', 'interrupted']) {
+    statuses.set('position-settled', status);
+    assert.match(controller._deleteOwnerInventory(batch(POSITION_MODULE_ID, 'position-settled')), /^[0-9a-f]{64}$/, status);
+  }
+  for (const status of ['reserved', 'running']) {
+    statuses.set('position-active', status);
+    assert.throws(() => controller._deleteOwnerInventory(batch(POSITION_MODULE_ID, 'position-active')), missingProof, status);
+  }
+  statuses.set('pre-fund-settled', 'succeeded');
+  assert.throws(() => controller._deleteOwnerInventory(batch('pre-fund-reconciliation', 'pre-fund-settled')), missingProof);
+  statuses.set('retired-settled', 'succeeded');
+  assert.throws(() => controller._deleteOwnerInventory(batch('biz-op-recon', 'retired-settled')), missingProof);
+
+  // 终态通知命中检查不放宽：同一批次仍有平盘通知未收口时拒绝。
+  statuses.set('position-settled', 'succeeded');
+  outboxStore.enqueue({
+    version: 2,
+    owner: { version: 1, kind: 'file-batch', batchContext: {
+      batchId: 31, batchNumber: '2026-11-01-031', taskRunId: 'position-settled',
+      taskKey: 'position-reconciliation:run:export', moduleId: POSITION_MODULE_ID,
+      parentRunId: 'position-settled-parent', operationKey: `${POSITION_MODULE_ID}:position-settled`
+    } },
+    moduleId: POSITION_MODULE_ID,
+    operationKey: `${POSITION_MODULE_ID}:position-settled`,
+    sourceOperation: 'position-reconciliation:run:export',
+    files: [],
+    targetBatchId: 31,
+    terminalOutcome: positionTerminalOutcome('position-settled')
+  });
+  assert.throws(() => controller._deleteOwnerInventory(batch(POSITION_MODULE_ID, 'position-settled')), {
+    code: 'ARCHIVE_DELETE_OWNER_PENDING'
+  });
 });

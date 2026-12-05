@@ -2,7 +2,9 @@
 
 const { createTerminalRouteRegistry } = require('../../src/main-process/archive-center/terminal-route-registry');
 const { createArchiveCenterController } = require('../../src/main-process/archive-center/controller');
-const { normalizePositionTerminalRoute } = require('../../src/main-process/position-reconciliation/task-owner');
+const {
+  createLegacyPositionTerminalRouteRegistration
+} = require('../../src/main-process/archive-center/legacy-position-terminal-route');
 const { normalizePreFundTerminalRoute } = require('../../src/main-process/pre-fund-archive-lineage');
 const { createRetiredTerminalRouteRegistrations } = require('../../src/main-process/archive-center/retired-terminal-routes');
 
@@ -12,8 +14,10 @@ function createTestTerminalRouteRegistry(finalize) {
   };
   // v3.2.20：pending-run / biz-op-run 为已下线模块的遗留 route，沿用生产退役登记的 normalizer。
   const retired = createRetiredTerminalRouteRegistrations();
+  // v3.2.26：平盘后端清空后 position-reconciliation 是遗留 route，沿用生产遗留登记的 normalizer。
+  const legacyPosition = createLegacyPositionTerminalRouteRegistration();
   return createTerminalRouteRegistry([
-    { route: 'position-reconciliation', normalize: normalizePositionTerminalRoute, finalize: finalizer },
+    { route: legacyPosition.route, normalize: legacyPosition.normalize, finalize: finalizer },
     ...retired.map(({ route, normalize }) => ({ route, normalize, finalize: finalizer })),
     { route: 'pre-fund-run', normalize: normalizePreFundTerminalRoute, finalize: finalizer }
   ]);

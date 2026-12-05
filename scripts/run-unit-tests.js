@@ -45,13 +45,11 @@ function findTestFiles(dir) {
 const UNIT_FILE_MINUTES = Object.freeze({
   'tests/unit/scripts/v3-2-4-release-evidence.test.js': 7.9,
   'tests/unit/main-process/archive-permanent-delete.test.js': 3.7,
-  'tests/unit/main-process/position-reconciliation-service.test.js': 2.9,
   'tests/unit/main-process/vcc-financial-op-result-workbook.test.js': 2.8,
   'tests/unit/scripts/v3-2-3-release-evidence.test.js': 2.7,
   'tests/unit/architecture/policy-history.test.js': 2.3,
   'tests/unit/backend/vcc-financial-op/result-write.test.js': 2.1,
   'tests/unit/main-process/template-resources-versions.test.js': 2.0,
-  'tests/unit/backend/position-reconciliation-import-preflight.test.js': 1.9,
   'tests/unit/backend/vcc-financial-op/destructive-write.test.js': 1.8,
   'tests/unit/main-process/duplicate-inbound-match/paired-parser-e07-c.test.js': 1.7,
   'tests/unit/main-process/vcc-financial-op-review-ipc.test.js': 1.5,
@@ -60,7 +58,6 @@ const UNIT_FILE_MINUTES = Object.freeze({
   'tests/unit/main-process/vcc-financial-op-review-export.test.js': 1.3,
   'tests/unit/backend/vcc-financial-op/storage-contract-v3.test.js': 1.1,
   'tests/unit/architecture/release-renderer-policy.test.js': 1.1,
-  'tests/unit/main-process/archive-position-fileplan-delete.test.js': 1.0
 });
 const DEFAULT_UNIT_FILE_MINUTES = 0.07;
 // Windows CreateProcess 命令行上限 32767 字符；超过时提示增加分片数，不截断文件清单。

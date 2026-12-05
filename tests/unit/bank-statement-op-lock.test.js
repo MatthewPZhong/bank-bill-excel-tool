@@ -45,16 +45,11 @@ const PRE_FUND_OPS = [
 const DUPLICATE_INBOUND_OPS = [
   'duplicate-inbound-import-files', 'duplicate-inbound-run', 'duplicate-inbound-export'
 ];
-const POSITION_RECONCILIATION_OPS = [
-  'bank-import', 'bank-import-apply', 'source-import', 'source-import-apply',
-  'mapping-save', 'bank-delete', 'source-delete', 'bank-export', 'linked-export',
-  'raw-export', 'run', 'result-export', 'result-import', 'result-confirm'
-].map((operation) => `position-reconciliation-${operation}`);
+// v3.2.26：平盘对账后端清空，原 14 个平盘动作及其统一锁包装（withPositionReconciliationLock）随 handler 移除。
 const ALL_LOCKED_OPS = [
   ...EXISTING_OPS,
   ...PRE_FUND_OPS,
-  ...DUPLICATE_INBOUND_OPS,
-  ...POSITION_RECONCILIATION_OPS
+  ...DUPLICATE_INBOUND_OPS
 ];
 
 describe('bank-statement op-lock — 源码接线 (v3.0.11 至 v3.1.0)', () => {
@@ -69,7 +64,7 @@ describe('bank-statement op-lock — 源码接线 (v3.0.11 至 v3.1.0)', () => {
       'releaseBankStatementOpLock 释放函数应存在');
   });
 
-  test('既有、前置资金、重复入金和平盘动作均 acquire 同一把锁', () => {
+  test('既有、前置资金、重复入金动作均 acquire 同一把锁', () => {
     assert.ok(source.includes("tryAcquireBankStatementOpLock('run')"), 'run handler 应 acquire');
     assert.ok(source.includes("tryAcquireBankStatementOpLock('export')"), 'export handler 应 acquire');
     assert.ok(source.includes("tryAcquireBankStatementOpLock('import')"), 'batch-import handler 应 acquire');
@@ -94,17 +89,9 @@ describe('bank-statement op-lock — 源码接线 (v3.0.11 至 v3.1.0)', () => {
         `${operation} handler 应 acquire`
       );
     }
-    assert.ok(
-      source.includes('tryAcquireBankStatementOpLock(`position-reconciliation-${operation}`)'),
-      '平盘动作统一由 withPositionReconciliationLock acquire 同一把锁'
-    );
-    for (const operation of POSITION_RECONCILIATION_OPS) {
-      const localOperation = operation.replace('position-reconciliation-', '');
-      assert.ok(
-        new RegExp(`withPositionReconciliationLock\\(\\s*'${localOperation}'`).test(source),
-        `${operation} handler 应走平盘统一锁包装`
-      );
-    }
+    // 平盘后端清空后 Main 不得残留平盘锁包装或平盘动作名（重做时按新 spec 重新接线）。
+    assert.equal(source.includes('withPositionReconciliationLock'), false);
+    assert.equal(/tryAcquireBankStatementOpLock\([`']position-reconciliation-/.test(source), false);
   });
 
   test('争用返回 { status:"failed", message:"正在处理中…" }', () => {
@@ -115,17 +102,17 @@ describe('bank-statement op-lock — 源码接线 (v3.0.11 至 v3.1.0)', () => {
     const preFundContention = source.match(/return \{ status: 'busy', message: lock\.message \};/g) || [];
     assert.strictEqual(
       preFundContention.length,
-      PRE_FUND_OPS.length + DUPLICATE_INBOUND_OPS.length + 1,
-      '前置资金9个、重复入金3个 handler及平盘统一包装各有 busy 短路'
+      PRE_FUND_OPS.length + DUPLICATE_INBOUND_OPS.length,
+      '前置资金9个、重复入金3个 handler 各有 busy 短路'
     );
   });
 
-  test('直接 handler 与平盘统一包装都在 finally 释放锁', () => {
+  test('直接 handler 都在 finally 释放锁', () => {
     const releases = source.match(/releaseBankStatementOpLock\(\);/g) || [];
     assert.strictEqual(
       releases.length,
-      EXISTING_OPS.length + PRE_FUND_OPS.length + DUPLICATE_INBOUND_OPS.length + 1,
-      '既有6个、前置资金9个、重复入金3个直接入口，加平盘统一包装各释放一次'
+      EXISTING_OPS.length + PRE_FUND_OPS.length + DUPLICATE_INBOUND_OPS.length,
+      '既有6个、前置资金9个、重复入金3个直接入口各释放一次'
     );
   });
 });

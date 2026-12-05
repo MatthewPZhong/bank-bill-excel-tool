@@ -203,19 +203,18 @@ test.describe('前置资金对账 UI / preload / IPC 接线', () => {
     const application = createApplicationRecoveryComposition({
       platform: { scanAndRecover: async () => ({ sourceCount: 0, activeHoldCount: 0 }), recoverSource() {} },
       recoverPreFundRuns: () => { ownerCalls.push('pre-fund'); },
-      recoverPosition: () => { ownerCalls.push('position'); },
       recoverToolboxVccPublications() {}, recoverVccImportTerminal() {}, reconcileVccImportLineage() {}
     });
     // v3.2.20：BizOP / Pending / 旧版 BizOP 三个 owner 随模块下线移除，平台扫描改由 platform-scan 预检参与者执行。
+    // v3.2.26：平盘后端清空，Position owner 随之移除。
     assert.deepEqual(application.archiveOwnerHooks().map((owner) => owner.ownerName), [
-      'Pre-fund runs', 'Position', 'Toolbox/VCC output publications', 'VCC import terminal'
+      'Pre-fund runs', 'Toolbox/VCC output publications', 'VCC import terminal'
     ]);
     for (const owner of application.archiveOwnerHooks()) await owner.recover();
     for (const owner of application.archiveOwnerHooks()) await owner.recover();
-    assert.deepEqual(ownerCalls, ['pre-fund', 'position']);
+    assert.deepEqual(ownerCalls, ['pre-fund']);
     for (const [participant, recovery] of [
-      ['recoverPreFundRuns', 'recoverPreFundRunsBeforeInterruptedSweep'],
-      ['recoverPosition', 'recoverPositionPendingBeforeInterruptedSweep']
+      ['recoverPreFundRuns', 'recoverPreFundRunsBeforeInterruptedSweep']
     ]) {
       assert.equal((main.match(new RegExp(`${participant}:\\s*${recovery}`, 'g')) || []).length, 1);
     }

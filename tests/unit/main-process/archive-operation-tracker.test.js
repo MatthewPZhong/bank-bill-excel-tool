@@ -128,13 +128,14 @@ test.describe('stateless archive operation tracker', () => {
 
   test('runtime input descriptor 的解析快照和 SHA 优先保留', async () => {
     const { calls, tracker } = createHarness();
-    const inputPath = path.resolve('/tmp/position-input.xlsx');
+    // v3.2.26 平盘后端清空：样例通道由平盘银行导入改为前置资金银行导入，断言不变。
+    const inputPath = path.resolve('/tmp/pre-fund-bank-input.xlsx');
     const parsedSnapshot = { sizeBytes: 10, mtimeMs: 20, ctimeMs: 30, ino: 40 };
     const laterSnapshot = { sizeBytes: 10, mtimeMs: 50, ctimeMs: 60, ino: 40 };
     const expectedSha256 = 'b'.repeat(64);
     await tracker.appendOperationFiles({
       batchContext: batchContext(41),
-      channel: 'position-reconciliation:bank:apply-import',
+      channel: 'pre-fund-reconciliation:import-bank',
       result: { status: 'ok' },
       runtime: {
         inputPaths: [inputPath],
@@ -234,12 +235,13 @@ test.describe('stateless archive operation tracker', () => {
     const { calls, tracker } = createHarness();
     await tracker.appendOperationFiles({
       batchContext: batchContext(51),
-      channel: 'position-reconciliation:source:prepare-import',
+      // v3.2.26 平盘后端清空：样例通道由平盘源数据导入改为前置资金银行导入，断言不变。
+      channel: 'pre-fund-reconciliation:import-bank',
       runtime: {
         inputPaths: ['/tmp/source.xlsx'],
         outputFiles: [{
           filePath: '/tmp/anomaly.xlsx',
-          artifactKey: 'source-import-anomaly-report'
+          artifactKey: 'import-anomaly-report'
         }]
       },
       result: { status: 'ok' }
@@ -250,6 +252,25 @@ test.describe('stateless archive operation tracker', () => {
       ['input', '/tmp/source.xlsx'],
       ['output', '/tmp/anomaly.xlsx']
     ]);
+  });
+
+  test('v3.2.26 平盘后端清空：平盘通道不再是存档文件通道，不登记任何文件', async () => {
+    const { calls, tracker } = createHarness();
+    for (const channel of [
+      'position-reconciliation:bank:apply-import',
+      'position-reconciliation:source:prepare-import',
+      'position-reconciliation:run:export'
+    ]) {
+      assert.equal(tracker.supportsChannel(channel), false, channel);
+      const result = await tracker.appendOperationFiles({
+        batchContext: batchContext(52),
+        channel,
+        runtime: { inputPaths: ['/tmp/source.xlsx'], outputPaths: ['/tmp/output.xlsx'] },
+        result: { status: 'ok', filePath: '/tmp/output.xlsx' }
+      });
+      assert.deepEqual(result, { ok: true, handled: false, batchId: 52, attempted: 0 }, channel);
+    }
+    assert.deepEqual(calls, []);
   });
 
   test('skipArchive 明确跳过本次文件登记但保留任务批次', async () => {

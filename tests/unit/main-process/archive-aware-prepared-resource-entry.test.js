@@ -6,6 +6,7 @@ const {
   createArchiveAwareOperationHarness,
   deferred
 } = require('../../helpers/archive-aware-operation-harness');
+const { createTaskAdapterRegistry } = require('../../../src/main-process/task-adapters/registry');
 
 const codedError = (code) => Object.assign(new Error(code), { code });
 
@@ -182,11 +183,27 @@ test('真实入口：lifecycle 提前返回 busy 时不接管资源，abandon �
   assertNotExecuted(harness);
 });
 
-test('真实入口：Position admission 拒绝尚未接管资源，也不做业务 settlement', async () => {
+// v3.2.26 平盘后端清空：生产中唯一带领域准入的平盘适配器已移除。公共入口“适配器未标记接管即返回时
+//   仍由 scope abandon”的合同不变，这里用夹具适配器守护，供重做时复用。
+test('真实入口：适配器准入拒绝尚未接管资源，也不执行业务', async () => {
   const busy = { status: 'busy' };
+  const channel = 'pre-fund-reconciliation:run';
+  let admission = 0;
   const harness = createArchiveAwareOperationHarness({
-    channel: 'position-reconciliation:run',
-    admitPosition() { return busy; },
+    channel,
+    adapterRegistry: createTaskAdapterRegistry({
+      adapters: [{
+        id: 'admission-fixture',
+        createInvocation: () => ({
+          identity: {},
+          afterTerminalIntent: null,
+          afterTerminal: null,
+          // 准入拒绝：既不调用 markExecuteStarted，也不调用 executeBusiness。
+          async execute() { admission += 1; return busy; }
+        })
+      }],
+      taskBindings: [{ taskKey: channel, adapterId: 'admission-fixture' }]
+    }),
     // 终态后置由 TaskLifecycle 决定；本例只运行真实入口的 execute 回调。
     async runLifecycle(input, { ownerContext, controls }) {
       await input.beforeStart(ownerContext);
@@ -196,12 +213,14 @@ test('真实入口：Position admission 拒绝尚未接管资源，也不做业�
   const resource = resourceContract();
   assert.equal(await harness.run(resource.handler), busy);
   assert.equal(harness.counts.business, 0);
-  assert.equal(harness.counts.admission, 1);
+  assert.equal(admission, 1);
   assert.equal(resource.counts.abandon, 1);
-  assert.equal(harness.calls.some((call) => call === 'settle' || call.name === 'position-outcome'), false);
+  assert.equal(harness.calls.includes('settle'), false);
 });
 
-for (const channel of ['template:rename', 'position-reconciliation:run']) {
+// v3.2.26 平盘后端清空：领域适配器样例由 position-reconciliation:run 改为前置资金 run（passthrough、no-file）
+//   与工具箱合并（toolbox 适配器、file）。
+for (const channel of ['template:rename', 'pre-fund-reconciliation:run', 'toolbox:merge']) {
   for (const fails of [false, true]) {
     test(`真实入口：${channel} 执行接管后${fails ? '抛错' : '成功'}不再 abandon`, async () => {
       const error = codedError('BUSINESS_FAILED');

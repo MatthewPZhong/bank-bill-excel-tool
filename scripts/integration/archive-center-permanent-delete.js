@@ -26,7 +26,6 @@ const { verifyMigrationDeleteOverlap, verifyMigrationTargetIdentity } = require(
 const { createMigrationCloseMetadataFs } = require('../../tests/fixtures/archive-migration-close-metadata');
 const { verifyOrdinaryOwnerRecovery } = require('../../tests/fixtures/archive-permanent-delete-owner-recovery');
 const { verifyHardlinkRepublishRemainder } = require('../../tests/fixtures/archive-permanent-delete-hardlink-republish');
-const { verifyPositionFilePlanDeletion } = require('../../tests/fixtures/archive-permanent-delete-position-fileplan');
 const { READONLY_OWNER_REPLACEMENTS, verifyReadonlyOwnerIdentity } = require('../../tests/fixtures/archive-permanent-delete-readonly-owner');
 
 const { verifyLargeArchiveIdentity } = require('../../tests/fixtures/archive-permanent-delete-high-identity');
@@ -41,7 +40,8 @@ let service;
 let controller;
 let outboxStore;
 let passed = 0;
-const total = 52;
+// v3.2.26：平盘对账后端清空移除 5 个 Position 场景；此前声明的 52 与实际执行数（46）不一致，一并按实际改为 41。
+const total = 41;
 
 const fsImpl = { ...fs, promises: fs.promises, unlinkSync(filePath) {
   if (state.blocked && (!state.target || state.target === filePath)) {
@@ -484,23 +484,8 @@ async function legacyBatchWithUnfingerprintedBlob(key) {
     await scenario('正常工具箱收尾在完成凭证前退出，原发布记录跨进程收口且不重发布', async () => {
       await recoverPublicationAfterRestart('crash-before-completion');
     });
-    await scenario('Position 流式导入及账户确认共享来源，先保留共享副本再由最后批次清理', async () => {
-      await verifyPositionFilePlanDeletion(directory, { engine: 'streaming' });
-    });
-    await scenario('Position 来源已正常回收，重启后逆序删除两个原批次不会互锁', async () => {
-      await verifyPositionFilePlanDeletion(directory, { engine: 'streaming', sourceMissing: true, reverse: true, restart: true });
-    });
-    await scenario('Position 默认导入路径持久保存来源证据，重启后完成受管删除并保留外部原件', async () => {
-      await verifyPositionFilePlanDeletion(directory, { restart: true });
-    });
-    await scenario('Position 过滤报告仍被业务使用时禁止删除，解除引用后清理原受管报告', async () => {
-      await verifyPositionFilePlanDeletion(directory, { engine: 'streaming', anomalyReport: true });
-    });
-    await scenario('Position 过滤报告经 Main 正常清理，重启后按原归属完成批次删除', async () => {
-      await verifyPositionFilePlanDeletion(directory, {
-        engine: 'streaming', anomalyReport: true, sourceMissing: true, restart: true
-      });
-    });
+    // v3.2.26：平盘对账后端清空，5 个 Position 受管源 / 过滤报告删除场景随平盘文件计划移除；
+    //   旧版遗留的受管源删除项由 tests/unit/main-process/archive-delete-plan-owned-source-missing.test.js 覆盖。
     await scenario('普通模板导入执行中退出，重启按原任务身份收口并允许预检和到期删除', async () => {
       await verifyOrdinaryOwnerRecovery(directory, 'running');
     });

@@ -172,11 +172,6 @@ const NO_FILE_ACTION_CHANNELS = Object.freeze([
   'pre-fund-reconciliation:temp:delete',
   'pre-fund-reconciliation:temp:delete-by-date-range',
   'duplicate-inbound-match:run',
-  'position-reconciliation:bank:delete',
-  'position-reconciliation:mappings:save',
-  'position-reconciliation:run',
-  'position-reconciliation:run:confirm',
-  'position-reconciliation:source:delete',
   'bank-statement:run',
   'template:save-mappings'
 ]);
@@ -282,25 +277,6 @@ const RESERVE_CHANNELS_BY_SCOPE = Object.freeze({
     'duplicate-inbound-match:import-files',
     'duplicate-inbound-match:run'
   ]),
-  POSITION: Object.freeze([
-    'position-reconciliation:bank:apply-import',
-    'position-reconciliation:bank:delete',
-    'position-reconciliation:bank:export',
-    'position-reconciliation:mappings:save',
-    'position-reconciliation:run',
-    'position-reconciliation:run:confirm',
-    'position-reconciliation:run:export',
-    'position-reconciliation:run:export-filtered',
-    'position-reconciliation:run:import-result'
-  ]),
-  POSITIONLINK: Object.freeze([
-    'position-reconciliation:linked:export',
-    'position-reconciliation:raw:export',
-    'position-reconciliation:source:apply-import',
-    'position-reconciliation:source:delete',
-    'position-reconciliation:source:export-anomaly',
-    'position-reconciliation:source:prepare-import'
-  ]),
   TOOLBOX: Object.freeze([
     'toolbox:merge',
     'toolbox:split:export'
@@ -339,10 +315,6 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'linked-table:get-retention-settings',
     'linked-table:list',
     'linked-table:row-count',
-    'position-reconciliation:data-manager',
-    'position-reconciliation:linked-manager',
-    'position-reconciliation:mappings:list',
-    'position-reconciliation:status',
     'pre-fund-reconciliation:session-status',
     'pre-fund-reconciliation:temp:count-by-date-range',
     'pre-fund-reconciliation:temp:list',
@@ -388,7 +360,6 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'bank-accounts:discard-import',
     'bank-accounts:prepare-import',
     'file:import-balance-seed-file',
-    'position-reconciliation:bank:prepare-import',
     'template-resources:discard-import',
     'template-resources:prepare-import',
     'template:discard-import',
@@ -408,9 +379,6 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
   'cancel-active-task': Object.freeze([
     'toolbox:split:cancel-read',
     'file:cancel-big-account-selection',
-    'position-reconciliation:bank:cancel-import',
-    'position-reconciliation:import:cancel',
-    'position-reconciliation:source:cancel-import',
     'vccFinancialOp:task:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([

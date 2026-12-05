@@ -131,7 +131,10 @@ const RETIRED_EVIDENCE_REFS = Object.freeze([
   'tests/unit/main-process/background-execution/pending-bizop-adapters-e13-d.test.js',
   'tests/unit/main-process/biz-op-read-only-export-e13-a.test.js',
   'tests/unit/main-process/pending-read-only-export-e13-a.test.js',
-  'tests/unit/main-process/read-only-export-main-settlement-e13-a.test.js'
+  'tests/unit/main-process/read-only-export-main-settlement-e13-a.test.js',
+  // v3.2.26：平盘对账后端清空，其 E13-B / E13-F 证据测试随后端删除。
+  'tests/unit/main-process/position-read-only-export-e13-b.test.js',
+  'tests/unit/main-process/background-execution/position-import-adapter-e13-f.test.js'
 ]);
 
 function readText(relativePath) {

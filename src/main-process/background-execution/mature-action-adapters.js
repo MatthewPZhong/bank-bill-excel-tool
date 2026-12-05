@@ -6,16 +6,10 @@ const {
 const {
   createToolboxPublicationMatureBinding
 } = require('../toolbox-output-publication-dispatch');
-const {
-  createPositionImportMatureBinding
-} = require('./adapters/position-import-adapter');
-const {
-  POSITION_IMPORT_ADAPTER_ACTION
-} = require('./position-import-adapter-policy');
 
 // v3.2.20：Pending / 业务OP / 收单的 mature action 随模块下线移除。
+// v3.2.26：平盘导入的 mature action 随平盘后端清空移除。
 const MATURE_ACTION_KEYS = Object.freeze({
-  positionImport: POSITION_IMPORT_ADAPTER_ACTION,
   toolboxSplitLarge: 'toolbox:split-large',
   toolboxPublish: 'toolbox:publish'
 });
@@ -28,9 +22,6 @@ const MATURE_ACTION_PRODUCTION = Object.freeze(Object.fromEntries(
 
 function createMatureActionAdapterBindings(options = {}) {
   return Object.freeze({
-    [MATURE_ACTION_KEYS.positionImport]: createPositionImportMatureBinding(
-      options.position || {}
-    ),
     [MATURE_ACTION_KEYS.toolboxSplitLarge]: createToolboxLargeSplitMatureBinding(options.toolboxSplit),
     [MATURE_ACTION_KEYS.toolboxPublish]: createToolboxPublicationMatureBinding(options.toolboxPublication)
   });

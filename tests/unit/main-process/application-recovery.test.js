@@ -111,10 +111,10 @@ test('非法/重复 participant 在任何恢复调用前拒绝，冻结调用表
   assert.equal(calls, 1);
 });
 
+// v3.2.26 平盘后端清空：平盘恢复参与者移除（参与者 6 → 5），不再有 recoverPosition。
 function recoveryOwners(order, { ownerFailure = null, onPreFund = async () => {}, onLineage = async () => {} } = {}) {
   return {
     recoverPreFundRuns: async () => { order.push('prefund'); await onPreFund(); if (ownerFailure) throw ownerFailure; },
-    recoverPosition: async () => { order.push('position'); },
     recoverToolboxVccPublications: async () => { order.push('publications'); },
     recoverVccImportTerminal: async () => { order.push('vcc-terminal'); },
     reconcileVccImportLineage: async () => { order.push('lineage'); await onLineage(); }
@@ -161,14 +161,14 @@ test('真实 Archive 组合保持启动相对顺序：预检完成平台扫描�
   const app = compositionFixture(order);
   const f = await archiveFixture(t, app, order);
   const preflight = await app.preflight();
-  assert.deepEqual(RECOVERY_PARTICIPANT_ORDER, ['platform-scan', 'pre-fund-runs', 'position',
+  assert.deepEqual(RECOVERY_PARTICIPANT_ORDER, ['platform-scan', 'pre-fund-runs',
     'toolbox-vcc-publications', 'vcc-import-terminal', 'vcc-import-lineage']);
   assert.deepEqual(preflight.participantResults.map((entry) => entry.id), ['platform-scan']);
   assert.deepEqual(preflight.participantResults[0].result, { ready: true, sourceCount: 2, activeHoldCount: 0 });
   assert.equal(app.snapshot().platformScanCompleted, true);
   app.completeArchiveInitialization(await f.controller.initialize());
   assert.equal(app.snapshot().phase, 'ready');
-  assert.deepEqual(order, ['platform', 'prefund', 'position', 'publications', 'vcc-terminal',
+  assert.deepEqual(order, ['platform', 'prefund', 'publications', 'vcc-terminal',
     'outbox', 'batch-flow', 'task-flow', 'sweep', 'safety', 'lineage']);
 });
 
@@ -198,8 +198,9 @@ test('owner 失败后真实 SQLite/outbox 仍收口耐久 terminal，后续 owne
   const order = [];
   const original = Object.assign(new Error('owner 保留保护'), { code: 'OWNER_PENDING' });
   let f;
-  const context = { taskRunId: 'recovered-task', taskKey: 'position-reconciliation:mappings:save',
-    moduleId: 'position-reconciliation-process', parentRunId: 'parent', operationKey: 'operation' };
+  // v3.2.26 平盘后端清空：样例任务由平盘账户映射保存改为前置资金临时表清空（同为 no-file 任务）。
+  const context = { taskRunId: 'recovered-task', taskKey: 'pre-fund-reconciliation:temp:clear',
+    moduleId: 'pre-fund-reconciliation', parentRunId: 'parent', operationKey: 'operation' };
   const app = compositionFixture(order, { ownerFailure: original, onPreFund: async () => {
     await f.service.beginTaskRun(context); await f.service.markTaskRunStarted(context.taskRunId);
     f.controller.persistTaskTerminalIntent({ owner: { version: 1, kind: 'operation', operationContext: context },
@@ -214,7 +215,7 @@ test('owner 失败后真实 SQLite/outbox 仍收口耐久 terminal，后续 owne
   });
   assert.equal(f.service.repository.getTaskRun(context.taskRunId).status, 'succeeded');
   assert.equal(f.outbox.list().length, 0);
-  assert.deepEqual(order, ['platform', 'prefund', 'position', 'publications', 'vcc-terminal', 'outbox']);
+  assert.deepEqual(order, ['platform', 'prefund', 'publications', 'vcc-terminal', 'outbox']);
   assert.deepEqual(app.snapshot(), { phase: 'failed', failureCode: 'ARCHIVE_STARTUP_OWNER_RECOVERY_FAILED', platformScanCompleted: true });
 });
 

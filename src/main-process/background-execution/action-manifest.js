@@ -7,6 +7,7 @@ const ACTION_MANIFEST_VERSION = 1;
 // 该 inventory 与生产 binding 是两份独立证据；coverage gate 必须双向比较，
 // 禁止从 bindingSnapshot() 反向生成自己的期望集合。
 // v3.2.20：业务OP数据核对（含 v327）/ 月度Pending / 收单 / 月度BU回填的 action 随模块下线移除。
+// v3.2.26：平盘对账后端清空，position:import / position:export-run 移除（重做时重新登记并更新批准基线）。
 const CANONICAL_ACTION_KEYS = Object.freeze([
   'background-execution:canary',
   'background-execution:pure-compute-canary',
@@ -18,8 +19,6 @@ const CANONICAL_ACTION_KEYS = Object.freeze([
   'fund-recon:run',
   'new-account:generate',
   'new-account:save-as',
-  'position:export-run',
-  'position:import',
   'pre-fund:bank-import',
   'pre-fund:export-audit',
   'pre-fund:export-channel',
@@ -59,12 +58,6 @@ const LEGACY_HANDLER_PAIRS = Object.freeze([
   Object.freeze(['fund-recon:run', 'bank-statement:run']),
   Object.freeze(['new-account:generate', 'new-account:generate']),
   Object.freeze(['new-account:save-as', 'new-account:export']),
-  Object.freeze(['position:export-run', 'position-reconciliation:run:export']),
-  Object.freeze(['position:export-run', 'position-reconciliation:run:export-filtered']),
-  Object.freeze(['position:import', 'position-reconciliation:bank:apply-import']),
-  Object.freeze(['position:import', 'position-reconciliation:run:import-result']),
-  Object.freeze(['position:import', 'position-reconciliation:source:apply-import']),
-  Object.freeze(['position:import', 'position-reconciliation:source:prepare-import']),
   Object.freeze(['pre-fund:bank-import', 'pre-fund-reconciliation:import-bank']),
   Object.freeze(['pre-fund:export-audit', 'pre-fund-reconciliation:export']),
   Object.freeze(['pre-fund:export-channel', 'pre-fund-reconciliation:export']),

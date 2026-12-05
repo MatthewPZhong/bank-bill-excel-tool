@@ -1,7 +1,7 @@
 'use strict';
 
 const { getArchiveScope, listVisibleArchiveScopes } = require('./module-scope-registry');
-const { RETIRED_MODULE_IDS } = require('../../backend/database/retired-modules');
+const { ARCHIVE_HIDDEN_MODULE_IDS } = require('../../backend/database/retired-modules');
 
 const ARCHIVE_RETENTION_SETTING_KEY = 'archive_center_retention_days';
 const ARCHIVE_MODULE_RETENTION_SETTING_KEY = 'archive_center_retention_days_by_module';
@@ -23,7 +23,8 @@ function readDefaultRetentionDays(database, fallback = DEFAULT_RETENTION_DAYS) {
 }
 
 // v3.2.20 下线的四个模块：其按模块保留期设置不再展示或生效，修改其他模块时原样保留，回退旧版后仍按原值生效。
-const RETIRED_SCOPE_IDS = RETIRED_MODULE_IDS;
+// v3.2.26：后端清空的平盘同样移出存档范围，已保存的保留期设置值原样保留在库中（存档隐藏清单 = 已下线 + 后端清空）。
+const RETIRED_SCOPE_IDS = ARCHIVE_HIDDEN_MODULE_IDS;
 
 function retainedRetiredOverrides(database) {
   let stored;

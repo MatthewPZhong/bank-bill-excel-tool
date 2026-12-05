@@ -75,23 +75,36 @@ function coordinatorFor(db, readRepository) {
   });
 }
 
-test('已下线 action 清单只含 BizOP v327，且全部不在当前 manifest 中', () => {
-  assert.equal(RETIRED_RECOVERY_ACTION_KEYS.length, 12);
-  assert.ok(RETIRED_RECOVERY_ACTION_KEYS.every((key) => key.startsWith('biz-op-v327:')));
+test('已下线 action 清单只含 BizOP v327 与已清空的平盘两条，且全部不在当前 manifest 中', () => {
+  // v3.2.26 平盘后端清空：12 条 BizOP v327 之外追加 position:import、position:export-run 两条兜底。
+  assert.equal(RETIRED_RECOVERY_ACTION_KEYS.length, 14);
+  const bizOpKeys = RETIRED_RECOVERY_ACTION_KEYS.filter((key) => key.startsWith('biz-op-v327:'));
+  assert.equal(bizOpKeys.length, 12);
+  assert.deepEqual(RETIRED_RECOVERY_ACTION_KEYS.filter((key) => !key.startsWith('biz-op-v327:')),
+    ['position:import', 'position:export-run']);
+  assert.equal(new Set(RETIRED_RECOVERY_ACTION_KEYS).size, RETIRED_RECOVERY_ACTION_KEYS.length);
   assert.deepEqual(RETIRED_RECOVERY_ACTION_KEYS.filter((key) => CANONICAL_ACTION_KEYS.includes(key)), []);
   assert.equal(isRetiredRecoveryAction('biz-op-v327:run-candidate'), true);
+  assert.equal(isRetiredRecoveryAction('position:import'), true);
+  assert.equal(isRetiredRecoveryAction('position:export-run'), true);
   assert.equal(isRetiredRecoveryAction('statement:generate-current'), false);
   assert.equal(isRetiredRecoveryAction(undefined), false);
   assert.throws(() => withoutRetiredRecoveryRecords({}), TypeError);
 });
 
-test('遗留 BizOP hold 原样阻断启动扫描；经包装只读跳过后扫描完成，记录不被改写', async () => {
+test('遗留 BizOP 与平盘 hold 原样阻断启动扫描；经包装只读跳过后扫描完成，记录不被改写', async () => {
   const db = openDb();
   try {
     createActiveHold(db, {
       holdId: 'hold:bizop-leftover', sourceKind: 'publisher-journal', sourceRef: 'publisher-journal:bizop-leftover',
       actionKey: 'biz-op-v327:run-candidate', operationKey: 'bizop-operation', taskRunId: 'bizop-task',
       conflictScopeKey: 'scope:biz-op-v327'
+    });
+    // v3.2.26 平盘后端清空：遗留的平盘 hold 与 BizOP 同样只读跳过。
+    createActiveHold(db, {
+      holdId: 'hold:position-leftover', sourceKind: 'publisher-journal', sourceRef: 'publisher-journal:position-leftover',
+      actionKey: 'position:import', operationKey: 'position-operation', taskRunId: 'position-task',
+      conflictScopeKey: 'scope:position'
     });
     createActiveHold(db, {
       holdId: 'hold:manual-retained', sourceKind: 'manual', sourceRef: 'manual:retained',
@@ -100,7 +113,7 @@ test('遗留 BizOP hold 原样阻断启动扫描；经包装只读跳过后扫�
     });
     const raw = createRecoveryControlReadRepository(db);
     const before = raw.listActiveRecoveryHolds().map((hold) => hold.holdId).sort();
-    assert.deepEqual(before, ['hold:bizop-leftover', 'hold:manual-retained']);
+    assert.deepEqual(before, ['hold:bizop-leftover', 'hold:manual-retained', 'hold:position-leftover']);
 
     await assert.rejects(coordinatorFor(db, raw).scanAndRecover(), { code: 'STARTUP_RECOVERY_HOLD_SOURCE_MISSING' });
 

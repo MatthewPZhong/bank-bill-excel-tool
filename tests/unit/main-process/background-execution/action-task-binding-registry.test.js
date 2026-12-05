@@ -51,7 +51,7 @@ function replacePolicyIdentity(policies, from, to) {
   policy.taskKey = to;
 }
 
-test('生产 authority 一次读取真实 TaskPolicy list 并冻结 39-action inventory digest', () => {
+test('生产 authority 一次读取真实 TaskPolicy list 并冻结 37-action inventory digest', () => {
   let listCalls = 0;
   const policies = mutableTaskPolicies();
   const registry = createActionTaskBindingRegistry({
@@ -59,11 +59,18 @@ test('生产 authority 一次读取真实 TaskPolicy list 并冻结 39-action in
   });
 
   assert.equal(listCalls, 1);
-  assert.equal(registry.summary.actionKeys.length, 39);
-  assert.equal(registry.summary.taskPolicyInventory.length, 98);
-  assert.equal(registry.summary.pairCount, 45);
-  assert.equal(registry.summary.boundTaskKeyCount, 38);
-  assert.equal(registry.summary.unboundTaskPolicyCount, 60);
+  // v3.2.26 平盘后端清空：删除 position:import / position:export-run 及其 15 个可恢复 TaskPolicy，
+  //   action 39 → 37、可恢复 TaskPolicy 98 → 83、pair 45 → 39、bound 38 → 32、unbound 60 → 51。
+  assert.equal(registry.summary.actionKeys.length, 37);
+  assert.equal(registry.summary.taskPolicyInventory.length, 83);
+  assert.equal(registry.summary.pairCount, 39);
+  assert.equal(registry.summary.boundTaskKeyCount, 32);
+  assert.equal(registry.summary.unboundTaskPolicyCount, 51);
+  assert.equal(registry.summary.actionKeys.some((actionKey) => actionKey.startsWith('position:')), false);
+  assert.equal(
+    registry.summary.taskPolicyInventory.some((taskKey) => taskKey.startsWith('position-reconciliation:')),
+    false
+  );
   assert.equal(
     registry.summary.taskPolicyInventory.filter(
       (taskKey) => !bindingSnapshotValues().has(taskKey)
@@ -72,7 +79,8 @@ test('生产 authority 一次读取真实 TaskPolicy list 并冻结 39-action in
   );
   assert.equal(
     registry.summary.taskPolicyInventorySha256,
-    'ccc8a7dc7218d7c6c26af0e0b3128352d00b71e2d2aff99a6f7f35477c92acb4'
+    // v3.2.26 平盘后端清空：按现有 83 个可恢复 TaskPolicy 重算。
+    '39c88ba2909464cf061791868bfb50cad96093dfdca1db4fca9ea24481a90c28'
   );
   assert.equal(registry.summary.sha256, ACTION_TASK_BINDING_CONTRACT.sha256);
   assert.equal(Object.isFrozen(registry.summary), true);
@@ -309,15 +317,26 @@ test('assertPair non-string hostile identity 不读取、不插值且返回稳�
 
 test('one-to-many authority 的全部真实 pair 接受且返回值不暴露内部 Set', () => {
   const registry = initializeActionTaskBindingRegistry(realTaskPolicyHost());
-  const expected = [
-    'position-reconciliation:bank:apply-import',
-    'position-reconciliation:run:import-result',
-    'position-reconciliation:source:apply-import',
-    'position-reconciliation:source:prepare-import'
-  ];
-  assert.deepEqual(registry.allowedTaskKeys('position:import'), expected);
-  for (const taskKey of expected) {
-    assert.equal(registry.assertPair('position:import', taskKey).expectedTaskKey, taskKey);
+  // v3.2.26 平盘后端清空：原样例 position:import（一对四）已删，改为逐条固定现存的全部一对多 action。
+  const expectedByAction = {
+    'fund-recon:import': ['bank-statement:batch-import', 'bank-statement:import'],
+    'statement:generate-all': ['monthly-balance:assemble', 'monthly-balance:export'],
+    'statement:generate-current': ['file:export-balance', 'file:export-detail'],
+    'vcc-financial-op:export-audit': ['vccFinancialOp:data-manager:export', 'vccFinancialOp:export:import-audit']
+  };
+  assert.deepEqual(
+    Object.entries(bindingSnapshot()).filter(([, taskKeys]) => taskKeys.length > 1).map(([actionKey]) => actionKey).sort(),
+    Object.keys(expectedByAction).sort()
+  );
+  for (const [actionKey, expected] of Object.entries(expectedByAction)) {
+    const allowed = registry.allowedTaskKeys(actionKey);
+    assert.deepEqual(allowed, expected);
+    for (const taskKey of expected) {
+      assert.equal(registry.assertPair(actionKey, taskKey).expectedTaskKey, taskKey);
+    }
+    // 返回值是每次新建的冻结副本，不暴露内部 Set。
+    assert.equal(Object.isFrozen(allowed), true);
+    assert.notEqual(registry.allowedTaskKeys(actionKey), allowed);
   }
 });
 
@@ -337,7 +356,7 @@ test('真实 inventory taskKey/channel mismatch 与 duplicate 均给稳定结构
   );
 });
 
-test('等数量 unbound substitution 由冻结98-key digest拒绝', () => {
+test('等数量 unbound substitution 由冻结83-key digest拒绝', () => {
   const policies = mutableTaskPolicies();
   replacePolicyIdentity(
     policies,
@@ -346,7 +365,7 @@ test('等数量 unbound substitution 由冻结98-key digest拒绝', () => {
   );
   assert.equal(
     policies.filter((policy) => ['reserve', 'no-file'].includes(policy.batchPolicy)).length,
-    98
+    83 // v3.2.26 平盘后端清空：可恢复 TaskPolicy 98 → 83
   );
   assert.throws(
     () => initializeActionTaskBindingRegistry(fakeTaskPolicyRegistry(policies)),

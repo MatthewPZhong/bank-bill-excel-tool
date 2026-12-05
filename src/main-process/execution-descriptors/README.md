@@ -8,7 +8,7 @@
 | `createBackgroundExecutionRuntime` / `createNonProductionBackgroundExecutionRuntime` | 先构造本代描述与 Main authority，再交给公共 runtime。非生产隔离 governor 仍使用原受限入口。 |
 | `createBackgroundExecutionRuntimeManager` | 每代重新读取 Main providers；生产策略查询使用纯 catalog，不隐式创建 generation；原 drain/exit 屏障保持。 |
 | `createTaskPolicyRegistry` | 显式汇总所有领域与 legacy Archive policies，再交给公共 `archive-center/task-policy-registry.js`。供 Main、operation-tracker 与测试读取。 |
-| `createExecutionTaskComposition` | 消费 G2 注册快照，在 descriptor 中汇总后交给原 task adapter / terminal route registries。100 个受控 task 必须双向闭合，exclude 不得绑定。 |
+| `createExecutionTaskComposition` | 消费 G2 注册快照，在 descriptor 中汇总后交给原 task adapter / terminal route registries。83 个受控 task 必须双向闭合，exclude 不得绑定。 |
 | `createApplicationRecoveryComposition` | 消费 G1 注册快照；按 G1 的固定顺序重排，传回原 G1 composition/coordinator。不会按 descriptor 枚举顺序执行恢复。 |
 | `validateProductionExecutionDescriptors` | 独立生产校验面，由正式 composition 无条件调用；非生产测试 action 即使自报 production=false 也不能进入生产 inventory。 |
 | [policy-catalog.js](policy-catalog.js) | 只读 `BACKGROUND_EXECUTION_POLICIES` 与 production 查询；只引用纯 policy 文件，不运行 descriptor 工厂。 |
@@ -16,7 +16,7 @@
 
 ## 领域归属与资源
 
-Toolbox（含 rows）、NewAccount、PreFund、FundRecon、Duplicate、ReconFix、VCC、Position 在各自 `execution-descriptor.js` 绑定本域已有 policy、entry、validator、topology、Main input binding。归档规则由同域 `archive-task-policies.js` 提供。
+Toolbox（含 rows）、NewAccount、PreFund、FundRecon、Duplicate、ReconFix、VCC 在各自 `execution-descriptor.js` 绑定本域已有 policy、entry、validator、topology、Main input binding。归档规则由同域 `archive-task-policies.js` 提供。
 
 [legacy-task-policies.js](legacy-task-policies.js) 保留 Statement、Linked、VCC OP 和 exclude inventory，不伪造 runtime policy；它还登记应用恢复的 platform-scan participant，以及已下线模块遗留终态 route `pending-run` / `biz-op-run`（只保留识别，遗留通知原样留给旧版，见 [retired-terminal-routes.js](../archive-center/retired-terminal-routes.js)）。
 

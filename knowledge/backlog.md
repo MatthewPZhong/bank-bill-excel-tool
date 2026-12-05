@@ -20,6 +20,27 @@
 
 ## 未实施
 
+### B212（P3 · 未做）v3.2.26 平盘后端清空的 Windows 实机验收（启动清理与升级）
+
+- **来源**：2026-12-03 `feat/position-backend-reset`（v3.2.26 暂定），spec `changes/v3.2.26/feat/position-backend-reset/spec.md`。本机（macOS）已用 v3.2.25 形态的数据目录真实启动 Main 两次走通（集成 `position-backend-reset-upgrade-compat.js`）
+- **影响**：Windows 打包版未验证。启动清理遇到侧库或暂存文件被占用（`EBUSY` / `EPERM`，如杀毒软件、同步盘、旧版进程未退尽）时按设计只记日志、下次启动重试，这一分支只有单测覆盖；从真实 v3.2.25 安装覆盖升级后的平盘面板、存档中心列表与到期清理未人工检查
+- **关闭条件**：Windows 安装包上从 v3.2.25（含真实平盘数据）覆盖升级：确认 `run-data/position-reconciliation/` 下的侧库与 `import-staging` 已删、`info.log` 有 `position-legacy-purge` 记录、平盘面板按钮提示“将在后续版本开放”、存档中心不再列出平盘批次且其他模块批次正常；人为占用侧库文件时启动不受阻、解除占用后再次启动完成清理
+- **目标版本**：v3.2.26 发布验收
+
+### B211（P3 · 改进）存档中心等共享代码里的平盘专属分支尚未清理
+
+- **来源**：2026-12-03 `feat/position-backend-reset`（v3.2.26 暂定），techdoc `changes/v3.2.26/feat/position-backend-reset/techdoc.md` §七
+- **影响**：平盘后端清空后以下代码已无生产调用方或只服务升级前遗留数据，本次为控制改动面未动：`archive-repository.js` 删除计划校验中的 `position-anomaly-report` 报告来源分支与 `src/backend/position-report-source-identity.js`；`archive-center/file-plan.js` 的平盘异常报告分支；`archive-center/controller.js` 的 `positionOperationToken` 元数据与 `resolveOutboxTerminalIntent` 入口；`archive-center/task-policy-common.js` 的 `invocationBusinessRunIdentity`（原只有平盘 `run:export` / `run:import-result` 使用，现仅单测守护）；`publication-recovery/archive-owner.js` 的两条平盘导出识别条目（保留是为了遗留发布记录不中止启动）；`tests/helpers/archive-aware-operation-harness.js` 的 `counts.admission` 恒为 0；`business-task-adapters.restrictedApis` 仍登记三个已删路径（保留可防同名文件复活绕过限制）
+- **推荐**：平盘重做方案确定后一并处理——重做沿用的保留，不沿用的删除并同步架构配置与单测；遗留数据兼容分支在确认线上不再有 v3.2.25 及更早版本留下的平盘 outbox、删除任务与发布记录后再删
+- **触发实施时机**：平盘重做 spec 定稿时
+
+### B210（P2 · 顺延）平盘对账数据处理重做：须替换启动清理、决定旧批次可见性，并逐条处理原平盘遗留问题
+
+- **来源**：2026-12-03 `feat/position-backend-reset`（v3.2.26 暂定），spec `changes/v3.2.26/feat/position-backend-reset/spec.md` D2 / D3 / D6
+- **影响**：v3.2.26 起每次启动都会无条件删除 `{userData}/run-data/position-reconciliation/position-data.sqlite`（含附属文件）、`import-staging` 目录并清空三个 `position_reconciliation_side_db_*_v1` 设置键（`src/main-process/position-legacy/data-purge.js`）；平盘历史存档批次按 `BACKEND_RESET_MODULE_IDS` 隐藏、存档范围与保留期设置不可见。**重做后的平盘若复用同一目录、文件名或设置键，新数据会在下次启动被删**（⚠️ 资金口径；单测 `position-legacy-data-purge.test.js` 的绊线用例在后端目录重新出现或其他代码用到这些名称时失败）；新批次若沿用 `position-reconciliation-process` 也会被隐藏。另：隐藏的旧批次只在到期时清理，保留期为「永久」（默认值）的平盘旧批次会一直留在存档目录里占用磁盘，界面上看不到也删不了
+- **关闭条件**：重做 spec 明确并实现：① 移除或替换启动清理（或改用新的目录与设置键），绊线单测同步调整；② 新批次的存档可见性与旧批次是否恢复展示（把模块移出 `BACKEND_RESET_MODULE_IDS`、恢复存档范围与保留期设置，或另立范围）；③ 重新登记任务适配、执行描述符、应用恢复参与者与后台执行基线（基线改动须再次取得授权）；④ 对已移入「已废弃」的原平盘条目逐条给出结论：**B53、B54（P1，资金口径）**，B36、B37、B56、B143–B147，以及 B41、B52、B55、B63、B140 中的平盘部分
+- **目标版本**：未定（平盘重做版本）
+
 ### B203（P3 · 未做）v3.2.25「优先识读文件名/sheet名」的 Windows 实机验收
 
 - **来源**：2026-12-01 `feat/statement-filename-account-recognition`（v3.2.25 暂定），spec `changes/v3.2.25/feat/statement-filename-account-recognition/spec.md` §7。本机（macOS 开发版，临时数据目录）走通了映射弹窗勾选行（浅色 / 深色）、按文件名与 Sheet 名识别后不弹确认页直接生成、识别不出时弹确认页、重新导入覆盖、`info.log` 识别记录。
@@ -392,42 +413,6 @@
 - **关闭条件**：保存框返回时即记下目标快照（或由本应用在系统保存框之后自行确认覆盖），首次冻结与之核对，不一致时报目标变化；补「冻结期间外部新建同名文件」的故障注入回归
 - **目标版本**：未定
 
-### B147（P2 · 未做）v3.2.22 平盘单遍导入未做 Windows 实机、真实大文件与人工点按验收，资金红线项待人工复核
-
-- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §6、§7）
-- **影响**：性能数据来自本机（macOS）100 万行合成样本（银行 173MB、链接原始表 146MB）；未在 Windows 实机、真实 1.2GB 银行对账单上验证耗时、内存与磁盘占用（100 万行链接原始表导入时侧库 + 临时文件峰值 2.67GB）。界面只做了脚本驱动的真实应用实测与截图，未人工点按。techdoc §6 列出的资金红线项（旧结构侧库启动即丢弃、覆盖替换实现路径、导出列变化、链接原始表判重范围收窄为必用列、整批一次提交等）尚未人工复核
-- **关闭条件**：Windows 实机用真实大文件各导入一次银行对账单与链接原始表并记录耗时 / 内存 / 磁盘；人工走一遍导入、覆盖确认、取消、账户表确认、导出；techdoc §6 逐项人工确认
-- **目标版本**：v3.2.23 发布后（2026-11-24 用户决定由「发版前」改为发布后；v3.2.22 因 GitHub 故障未发布，平盘单遍导入随 v3.2.23 首次发布）
-
-### B146（P3 · 改进）平盘导入的原始文件进入存档中心时仍要再复制，链接原始表还会按「原件 + 暂存副本」登记两条输入
-
-- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §2）
-- **影响**：只影响性能与存档条目数，最终存档内容按 SHA-256 寻址只留一份。① 银行对账单字节读 3 遍：暂存复制 + 哈希、解析、存档中心入库复制 + 哈希；② 链接原始表导入的文件计划（`interactive-task-preflight.js`）把用户所选原件与暂存副本都登记为输入，同一份文件在一个存档批次里出现两条输入、入库复制 + 哈希做两次（v3.2.21 起如此，本次未改）。1.2GB 文件每多一遍约数秒到十几秒，随磁盘而定
-- **已核实并修复（v3.2.22）**：导入结束后暂存副本一直留到 7 天后的启动清理——存档完成时的回收被尚未清除的「待完成操作」记录挡住，记录清除后又没有再触发回收。现在任务收尾清除记录后补一次回收，真实应用实测导入、账户确认、重导后暂存目录为空；待确认的账户表文件保留到确认或取消
-- **推荐**：存档服务对「带 SHA-256 凭证、位于模块暂存目录、同一卷」的输入改用硬链接接管，跨卷时回退复制；链接原始表的文件计划只登记暂存副本（被拒文件仍登记原件）。前者涉及共享的 `archive-center/archive-service.js`，后者改变存档批次里的输入条目，需单独评估
-- **触发实施时机**：真实 1.2GB 文件实测显示存档这一步占比明显时
-
-### B145（P2 · 已知问题）平盘运行阶段在主进程全量加载并逐行校验，百万行时界面卡顿
-
-- **来源**：v3.2.22 `feat/position-single-pass-import` 排查（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md)）
-- **影响**：`service.run()` 在主进程把范围内全部银行行与链接行读进内存后同步执行匹配；`store.getRun()`（`status()`、导出、确认都会调用）每次都读出该运行的全部结果行、解析 JSON 并逐行重算完整性摘要。导入变快后，百万行范围的运行、打开面板、导出仍会长时间无响应。v3.2.22 只把银行行改成列式存储并去掉一份结果 JSON，没有改这两处
-- **关闭条件**：运行搬到子进程或改为分批；`getRun` 的全量校验改为按需（运行创建 / 确认 / 回导时）或增量，面板状态查询不再全量读运行行；补百万行级的耗时记录
-- **目标版本**：未定
-
-### B144（P3 · 改进）平盘导入改用字节级扫描器并只解码需要的列
-
-- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §1）
-- **影响**：只影响性能。100 万行 × 46 列样本上，现用扫描器纯解析 10.5 秒，`big-table-import/row-scanner.js` 只取 15 列时 4.4 秒；文件用共享字符串且超出内存预算时差距更大（少查三分之二的字符串）
-- **推荐**：字节级扫描器不带单元格样式，数值日期（BillDate）无法判定；需补「类型 + 样式号」输出与行 / 列样式继承，并用现有等价性测试（`npm run test:position-import:parity`）证明日期、金额、长编号取值与现用读取器一致后再切换
-- **触发实施时机**：真实大文件导入耗时仍不可接受时
-
-### B143（P3 · 顺延）平盘进程内旧导入路径与停用命令常量仍在仓库
-
-- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §3）
-- **影响**：生产只走单遍导入（`BANK_IMPORT` / `SOURCE_IMPORT`），两段式导入、导入账本、预检、独立结构迁移进程已删除。仍保留、生产不调用的代码：进程内旧导入路径（`service.prepareLegacyBankImport` / `prepareLegacySourceImport` 等、`store.applySourceImport`、`store.replaceBankScopes`、`readers.readBankFiles` / `readSourceFiles`），约 4000 行服务测试靠它搭数据；`BANK_PREPARE` / `BANK_APPLY` / `SOURCE_PREPARE_AND_APPLY` / `ENSURE_LARGE_IMPORT_INDEXES` 四个命令常量（导入进程收到即拒绝），前三个只为未启用的后台 managed 适配器保留引用（见 B37）
-- **关闭条件**：服务测试改用单遍导入或测试辅助直接写库后删除进程内旧路径；managed 适配器改接单遍导入或删除后去掉四个常量
-- **目标版本**：未定
-
 ### B141（P2 · 已知问题）网银账单生成：无法核对原值的长数字仍按近似值参与账户映射与预处理过滤（资金口径 · 须人工复核）
 
 - **来源**：2026-11-23 `fix/statement-xlsx-io-boundary`（v3.2.22）Codex 第三轮审查 P1 ×2。B133 修复后，手工改写过 XML 的 XLSX（注释里带标签、标签内有制表符等）整张表不还原长数字；这类文件与二进制 .xls、伪装成 .xls 的文本 / HTML 等既有无法核对的来源一样，交易行里超出安全整数的数字只剩读取库的近似值（如 `9007199254740993` 读成 `9007199254740992`）
@@ -439,6 +424,7 @@
 
 ### B140（P3 · 已知问题）网银账单生成以外的 XLSX 写出路径同样可能把文本中的字面 `_xHHHH_` 改写
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘的 ExcelJS 写出路径与链接表读取已随后端清空删除，不再属于本条范围；平盘重做时的读写口径另见 B210。其余模块不变。
 - **来源**：2026-11-23 `fix/statement-xlsx-io-boundary`（v3.2.22）修复 B113 时核对。工具箱 / VCC 写出用的 `src/backend/xlsx/excel-text.js` `encodeExcelStXstring` 已转义完整的字面 `_xHHHH_`，但 `_xHHHH` 后紧跟控制字符时不转义：内存往返实测 `REF_x0041` 后接回车写出为 `REF_x0041_x000D_`、读回为 `REFAx000D_`。单据对账 `recon-id-fix-io.js`（xlsx-js-style）与 ExcelJS 写出的模块（资金对账、平盘、重复入金匹配、VCC 财务OP 等）未逐个核实
 - **影响**：这些模块输出的流水号、参考号等文本恰含 `_x` + 4 位十六进制（后接 `_` 或控制字符）时，Excel 打开或再读取看到的值与原值不同
 - **补充（读取端，2026-11-24 Codex 第七轮）**：链接表的非流式读取（SheetJS，多工作表等文件）对跨富文本片段拼成的转义先拼接再还原（Excel 原样显示 `ID_x0041_`，读成 `IDA`）、对公式字符串（`t="str"`）里的非 ASCII 转义还原后再按 UTF-8 解码（`ID_x00E9_` 读成 `ID�`），不同的原值可能读成同一个 BizId；v3.2.21 起既有。流式读取在这些情形下已拒绝导入（`fix/statement-xlsx-io-boundary` D4b）；Excel 写出的文件不含这类转义，只见于手工生成的文件
@@ -831,6 +817,7 @@
 
 ### B63（P3 · 顺延）维护大账号、平盘改为从「设置 → 账户管理」读取清结算银行账户表
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘后端已清空，本条的平盘部分并入重做 spec（B210）；维护大账号部分不变。
 - **来源**：v3.2.15 账户管理 spec D4（`changes/v3.2.15/feat/bank-account-management/spec.md`）
 - **影响**：v3.2.15 只建统一存放与只读接口（`getSnapshotMeta()`、`listAccounts()`），本期没有调用方；网银「维护大账号」与平盘链接原始表仍各自导入同一张账户表，口径各自维护
 - **关闭条件**：两个模块各自出 spec，定义筛选口径（如维护大账号的“正常 + 参与对账”、平盘的“正常”）与切换方式后接入，并补回归测试
@@ -852,37 +839,18 @@
 - **关闭条件**：读取组版本形成一致快照（或发现变更后整体重试），带调度屏障的服务级回归
 - **目标版本**：未定
 
-### B56（P2 · 已知问题）平盘混合导入在 Worker 异常恢复后返回空账户确认令牌
-
-- **来源**：深审平盘 R04；真实 Worker 提交后强制退出复现
-- **影响**：普通来源已提交、账户表待确认时 Worker 退出，`import-recovery.js` 重建结果未带顶层 `accountConfirmationDescriptor`，Service 返回 token 为空的 needs-confirmation，确认必然失败（`position-source-import-token-expired`），须重新导入账户表；未见错误覆盖或数据丢失
-- **关闭条件**：恢复结果携带完整账户确认上下文，或无法继续时明确转失败；真实 Worker 故障回归（混合导入 → 普通文件提交后 hard exit → 恢复 → 确认只提交一次、取消可清理）
-- **目标版本**：v3.2.26（暂定；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
-
 ### B55（P2 · 已知问题）共享日期规范化把不存在的月/日/年文本自动滚动为合法日期（平盘月份替换受影响）
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘后端已清空，“平盘月份替换受影响”不再有复现入口；共享 `normalizeDateExportValue` 的滚动口径及其他调用方的影响不变，本条继续保留。平盘重做时须自行确定日期校验口径（B210）。
 - **来源**：深审平盘 R03
 - **影响**：`file-service/normalizers.js` `normalizeDateExportValue` 两种日/月解析都失败后落到 `new Date(candidateValue)`，`02-29-2026` → `2026-03-01`、`02-31-2026` → `2026-03-03`，而 `2026-02-31` → 空，口径不一。平盘把它当有效业务日期，参与月份替换与匹配（确认后旧三月记录被替换）
 - **关闭条件**：日历校验失败即拒绝，不用自动滚动纠正；核对共享 normalizer 其他调用方的兼容影响后再改，或在平盘侧严格校验；回归用独立 BizId 覆盖闰日、非闰日、超出月份天数与不同分隔符
 - **目标版本**：v3.2.26（暂定；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
 - **Codex 审查补充（2026-11-23，`fix/backlog-low-risk-batch` 第一轮）**：曾在共享 `normalizeDateExportValue` 收紧兜底（结果须与原文三段数字对应），因影响面超出低风险批次由用户决定撤出。再实施时须一并处理：① VCC 已归档明细导出时按新 `mapDetailRow` 重读原件（`vcc-financial-op-dataset-writer.js` 约 835–846 行），升级前计入的滚动日期行会变为 `format_error` 并报 `archive-row-integrity-failure`，须按导入时口径复核历史行；② 文本 / HTML 内容的 `.xls`（`readers.js` `raw: false`）在 normalizer 之前已由 SheetJS 转成序列号，共享函数管不到；③ `2026/03/01(日)` 等带星期标注的有效日期走兜底分支，不能按纯数字三段拒绝；④ 平盘生产导入走 streaming 路径（`main.js` 约 21572 行），须在该路径用临时 side-DB 验证不会为滚动日期签发月份替换令牌
 
-### B54（P1 · 已知问题）平盘：已禁止改配的调拨出账仍可支持另一订单的入账自动命中（资金口径）
-
-- **来源**：深审平盘 R02；真实 streaming 导入 → 运行 → 导出 → 确认复现
-- **影响**：`position-reconciliation/service.js` 调用引擎时未传银行端已确认消费限制，`matching-engine.js` 构建调拨出账证据池时纳入未经消费冲突检查的当前 out 与历史 out；出账已确认属订单 A，重导指向 B 后，B 的入账仍精准命中并改为 `FundTransfer-in&FX`，历史月份入口无任何差异提示。违反 v3.1.0 spec 跨已确认运行的全局严格 1:1
-- **关闭条件**：out 成为 in 的证据前应用银行端已确认消费约束（当前与历史两个入口）；两种反例 in 转人工、不改 FundType、不消费 B 入腿；同 BizId 复核原订单 A 仍幂等通过。须人工复核业务口径
-- **目标版本**：v3.2.26（暂定；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
-
-### B53（P1 · 已知问题）平盘：合法 Excel 数字日期在上海时区落到前一天，1904 工作簿偏移约四年（资金口径 · 须定历史兼容）
-
-- **来源**：深审平盘 R01；真实流式 Worker 与 side-DB 复现
-- **影响**：`position-reconciliation-import/xlsx-reader.js` 以本地 1899-12-30 为纪元，时区补偿只精确到分钟，上海时区该日偏移 +08:05:43，`46204`（2026-07-01）读成 2026-06-30 23:59:17；`sheetJsSerialDate` 不接收 `date1904`。银行按 Channel + 月份替换时选中错误月份的旧数据（已复现六月旧行被替换）。2026-11-23 补充（v3.2.22 `feat/position-single-pass-import`）：导入解析口径未改，本条仍然成立；仅来源异常报告与运行过滤数据导出在写出日期时改为按来源日期序号还原（`excelSerialOfSheetJsDate`），报告里的日期不再带这 43 秒偏差，修本条时须一并核对该逆运算
-- **关闭条件**：以业务日历日期为准修正（UTC / 上海 × 1900 / 1904 × 月初 / 年初 / 午夜 / 带时间矩阵），断言 bill_date、month_key、预检 scope 与实际替换集合；修复前确定历史已存日期的兼容策略（修复后重导旧文件会落到不同月份，不能直接批量改写历史）。须人工核查真实数据是否使用数字日期单元格及受影响范围
-- **目标版本**：v3.2.26（暂定；须先定兼容策略；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
-
 ### B52（P2 · 已知问题）Excel 1904 日期系统各模块各自处理且口径不一
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘后端已清空，下文“平盘部分见 B53”由重做 spec 处理（B53 已移入「已废弃」，见 B210）；工具箱与资金对账两处不变。
 - **来源**：深审工具箱 T2、资金对账数据处理 F2；平盘部分见 B53；相关 B25、B15。2026-11-19 `feat/bill-split-fee-field-mapping`（v3.2.21）审查补充：网银账单生成的主映射 BillDate / ValueDate 同样不接收工作簿日期系统（1904 工作簿的数值日期序号偏移 1462 天），带时间的数值日期序号（如 `46328.5`）先转文本后解析为空；费用账单「字段映射特殊处理」的 ValueDate 沿用同一口径，未单独修正（修正须主映射与费用行一起改，保持同一行的交易与费用日期口径一致）。2026-11-20 补充：扩展名 .xls、实际是 CSV / 制表符文本 / HTML 的文件，`2026-11-01`、`2026/11/01` 这类日期文本被读取库按本地时区转成带小数的序号（`Asia/Shanghai` 下 `46327.3338…`，含 1900 年前的地方时偏移；`America/Los_Angeles` 下 `46326.7083…`），BillDate 整份拒绝；修正时不能简单取整（西半球时区会差一天），应以原文读取（见 B112）
 - **影响**：工具箱 `xlsx/model.js` 对 1904 来源一律加 1462，累计时长（`[h]:mm`）与混合分段格式（`[>=1]0.00;h:mm`）的数值被改变（0.5 → 1462.5）；资金对账 `bank-statement-io.js` 读取时丢弃工作簿日期系统，1904 账单的 BillDate 偏移 1462 天，R5 网关与中台调拨来源会漏配或把另一日期记录的 ReconciliationId 回填到银行行（B25 原判为纯显示问题，1904 下影响匹配正确性）
 - **关闭条件**：在能取得工作簿日期系统处统一转换，区分日历日期、时间长度与实际生效分段；工具箱 `XLSX / BIFF8 × 1900 / 1904 × 日期 / 时长 / 分段` 矩阵，资金对账“1900 / 1904 / 文本日期 → 两种 R5 来源 → 最终结果”回归；同步格式保真 spec 的 1904 条款
@@ -941,6 +909,7 @@
 
 ### B41（P3 · 顺延）重复入账匹配 Paired Parser 与平盘旧导入引擎未接入银行对账单导入识别结构
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘旧导入引擎已随后端清空删除，本条只剩重复入账匹配 Paired Parser 部分。
 - **来源**：v3.2.14 `feat/input-template-structures`（[spec](../changes/v3.2.14/feat/input-template-structures/spec.md) §15 D19）
 - **影响**：重复入账匹配的 Paired Parser（`paired-parser-dispatch` / `spool-writer`，测量门禁未批准，生产走主进程 `importFiles`）与平盘旧导入引擎（`readers.readBankFiles`，生产为流式引擎）仍只认内置 46 / 49 列；启用了用户版本时，这两条路径会拒绝按新结构导出的银行对账单。生产路径已接入。当前生产不受影响
 - **关闭条件**：启用 Paired Parser 前，把当前结构写入 spool descriptor（`normalizeSpoolDescriptor` 增加可选字段）并传给 `readBankStatement`；旧引擎如需继续保留，同样经 `bankSourceStructure` 识别；补对应回归测试
@@ -966,21 +935,6 @@
 - **影响**：`recon-id-fix-service/service.js` 的托管导入（生产未启用，单测断言 production 保持 false）仍按内置结构读取 4 张工作表；启用了用户结构版本时，该路径会把改名后的文件判为表头不符。传统 IPC 路径已接入。当前生产不受影响
 - **关闭条件**：启用托管路径前，在准备阶段（同步回调之前）读取当前结构并传入 `readReconIdFixFile`，补对应回归测试
 - **目标版本**：未定（随托管服务启用）
-
-### B37（P3 · 顺延）平盘后台 managed 导入未接入链接原始表当前结构，且全部文件失败时抛错
-
-- **来源**：v3.2.14 `feat/input-template-structures`（[spec](../changes/v3.2.14/feat/input-template-structures/spec.md) §6 K2）；编号接续 `release/v3.2.14` 的 B35
-- **影响**：`background-execution/adapters/position-import-adapter.js`（生产 `production.enabled: false`）启动来源导入时不传 `contractOptions.sourceStructures`，启用了用户结构版本时仍按内置结构识别；选中文件全部被拒时 `authorizeApply` 落到未配置的授权器并抛错，不返回逐文件原因。当前生产不受影响
-- **关闭条件**：启用该路径前，准备阶段按当前结构冻结并传入 Worker，全部失败时返回逐文件失败结果；补对应回归测试
-- **v3.2.22 补充**：银行对账单改为单遍导入（`BANK_IMPORT`）后，该适配器的 `bank-prepare` / `bank-apply` 两个 intents 指向的两段式命令已停用（导入进程收到即拒绝）；链接原始表改为单遍导入（`SOURCE_IMPORT`）后，`source-prepare-and-apply` intent 指向的 `SOURCE_PREPARE_AND_APPLY` 同样已停用。启用该路径前需改接单遍导入，或随 B143 删除
-- **目标版本**：未定（随 managed 导入启用）
-
-### B36（P2 · 已知问题）平盘启用后在已有数据上切换链接原始表结构，重导的重叠记录可能被再次自动匹配（资金口径）
-
-- **来源**：v3.2.14 `feat/input-template-structures`（[spec](../changes/v3.2.14/feat/input-template-structures/spec.md) §3 D5、§6 K1）
-- **影响**：原始行以表头为键保存，表头也参与 `row_hash`。改名或增删列后重导与旧数据重叠的记录，会生成同一业务单号的新记录；匹配时只要存在未消费候选就自动确认（`matching-engine.js` `candidateEvaluation`），已被确认运行消费的同单号旧记录只在没有其他候选时才转人工，存在重复消费风险。内容变化后重导也有同类风险。用户确认平盘尚未正式启用、没有旧数据，本轮不处理
-- **关闭条件**：平盘正式启用前评估并实现防重策略（如同单号已被消费的记录一律转人工），经人工复核后补回归测试
-- **目标版本**：平盘正式启用前
 
 ### B35（P2 · 已知问题）网银按文件名映射：同一账号跨模板时，断档补录的人工种子被另一模板的计算种子覆盖（资金口径）
 
@@ -1013,6 +967,7 @@
 
 ### B31（P3 · 顺延）managed 后台只读导出尚未接入模板版本
 
+- **v3.2.26 补充（2026-12-03，`feat/position-backend-reset`）**：平盘的 managed 只读导出（`read-only-exports/position/`）已随后端清空删除，本条只剩资金对账与 VCC 两处。
 - **来源**：v3.2.13 `feat/settings-template-versions`（`changes/v3.2.13/feat/settings-template-versions/techdoc.md` 第七节 L1、L2）
 - **影响**：设置 → 模板文件的用户版本只接入了生产在用的导出路径。资金对账、平盘的 managed 只读导出（`production.enabled: false`）仍按 `service.templatePath` 读内置模板，启用了用户版本时会在准备阶段拒绝（`assertManagedExportUsesBuiltinTemplate`）；VCC managed 导出（`writer-core / dispatch / artifact-evidence`）未接线，仍读 `assetsDir` 内置 Pending 模板。当前生产不受影响，但启用这些路径前若不处理，会出现拒绝导出或用户版本不生效
 - **关闭条件**：启用任一 managed 路径前，准备阶段按当前版本固定模板路径或字节并写入来源证据；VCC 还须让 `validateJoin` / `loadValidationContext` 使用同一版本；补对应回归测试
@@ -1683,6 +1638,88 @@
 - **关闭**：v3.2.15，2026-11-07 用户确认已在 Windows 实机完成「模板文件」页检查（含 v3.2.13 补充范围）；未提供明细。
 
 ## 已废弃
+
+### B147（P2 · 未做）v3.2.22 平盘单遍导入未做 Windows 实机、真实大文件与人工点按验收，资金红线项待人工复核
+
+- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §6、§7）
+- **影响**：性能数据来自本机（macOS）100 万行合成样本（银行 173MB、链接原始表 146MB）；未在 Windows 实机、真实 1.2GB 银行对账单上验证耗时、内存与磁盘占用（100 万行链接原始表导入时侧库 + 临时文件峰值 2.67GB）。界面只做了脚本驱动的真实应用实测与截图，未人工点按。techdoc §6 列出的资金红线项（旧结构侧库启动即丢弃、覆盖替换实现路径、导出列变化、链接原始表判重范围收窄为必用列、整批一次提交等）尚未人工复核
+- **关闭条件**：Windows 实机用真实大文件各导入一次银行对账单与链接原始表并记录耗时 / 内存 / 磁盘；人工走一遍导入、覆盖确认、取消、账户表确认、导出；techdoc §6 逐项人工确认
+- **目标版本**：v3.2.23 发布后（2026-11-24 用户决定由「发版前」改为发布后；v3.2.22 因 GitHub 故障未发布，平盘单遍导入随 v3.2.23 首次发布）
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B146（P3 · 改进）平盘导入的原始文件进入存档中心时仍要再复制，链接原始表还会按「原件 + 暂存副本」登记两条输入
+
+- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §2）
+- **影响**：只影响性能与存档条目数，最终存档内容按 SHA-256 寻址只留一份。① 银行对账单字节读 3 遍：暂存复制 + 哈希、解析、存档中心入库复制 + 哈希；② 链接原始表导入的文件计划（`interactive-task-preflight.js`）把用户所选原件与暂存副本都登记为输入，同一份文件在一个存档批次里出现两条输入、入库复制 + 哈希做两次（v3.2.21 起如此，本次未改）。1.2GB 文件每多一遍约数秒到十几秒，随磁盘而定
+- **已核实并修复（v3.2.22）**：导入结束后暂存副本一直留到 7 天后的启动清理——存档完成时的回收被尚未清除的「待完成操作」记录挡住，记录清除后又没有再触发回收。现在任务收尾清除记录后补一次回收，真实应用实测导入、账户确认、重导后暂存目录为空；待确认的账户表文件保留到确认或取消
+- **推荐**：存档服务对「带 SHA-256 凭证、位于模块暂存目录、同一卷」的输入改用硬链接接管，跨卷时回退复制；链接原始表的文件计划只登记暂存副本（被拒文件仍登记原件）。前者涉及共享的 `archive-center/archive-service.js`，后者改变存档批次里的输入条目，需单独评估
+- **触发实施时机**：真实 1.2GB 文件实测显示存档这一步占比明显时
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B145（P2 · 已知问题）平盘运行阶段在主进程全量加载并逐行校验，百万行时界面卡顿
+
+- **来源**：v3.2.22 `feat/position-single-pass-import` 排查（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md)）
+- **影响**：`service.run()` 在主进程把范围内全部银行行与链接行读进内存后同步执行匹配；`store.getRun()`（`status()`、导出、确认都会调用）每次都读出该运行的全部结果行、解析 JSON 并逐行重算完整性摘要。导入变快后，百万行范围的运行、打开面板、导出仍会长时间无响应。v3.2.22 只把银行行改成列式存储并去掉一份结果 JSON，没有改这两处
+- **关闭条件**：运行搬到子进程或改为分批；`getRun` 的全量校验改为按需（运行创建 / 确认 / 回导时）或增量，面板状态查询不再全量读运行行；补百万行级的耗时记录
+- **目标版本**：未定
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B144（P3 · 改进）平盘导入改用字节级扫描器并只解码需要的列
+
+- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §1）
+- **影响**：只影响性能。100 万行 × 46 列样本上，现用扫描器纯解析 10.5 秒，`big-table-import/row-scanner.js` 只取 15 列时 4.4 秒；文件用共享字符串且超出内存预算时差距更大（少查三分之二的字符串）
+- **推荐**：字节级扫描器不带单元格样式，数值日期（BillDate）无法判定；需补「类型 + 样式号」输出与行 / 列样式继承，并用现有等价性测试（`npm run test:position-import:parity`）证明日期、金额、长编号取值与现用读取器一致后再切换
+- **触发实施时机**：真实大文件导入耗时仍不可接受时
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B143（P3 · 顺延）平盘进程内旧导入路径与停用命令常量仍在仓库
+
+- **来源**：v3.2.22 `feat/position-single-pass-import`（[spec](../changes/v3.2.22/feat/position-single-pass-import/spec.md) / [techdoc](../changes/v3.2.22/feat/position-single-pass-import/techdoc.md) §3）
+- **影响**：生产只走单遍导入（`BANK_IMPORT` / `SOURCE_IMPORT`），两段式导入、导入账本、预检、独立结构迁移进程已删除。仍保留、生产不调用的代码：进程内旧导入路径（`service.prepareLegacyBankImport` / `prepareLegacySourceImport` 等、`store.applySourceImport`、`store.replaceBankScopes`、`readers.readBankFiles` / `readSourceFiles`），约 4000 行服务测试靠它搭数据；`BANK_PREPARE` / `BANK_APPLY` / `SOURCE_PREPARE_AND_APPLY` / `ENSURE_LARGE_IMPORT_INDEXES` 四个命令常量（导入进程收到即拒绝），前三个只为未启用的后台 managed 适配器保留引用（见 B37）
+- **关闭条件**：服务测试改用单遍导入或测试辅助直接写库后删除进程内旧路径；managed 适配器改接单遍导入或删除后去掉四个常量
+- **目标版本**：未定
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B56（P2 · 已知问题）平盘混合导入在 Worker 异常恢复后返回空账户确认令牌
+
+- **来源**：深审平盘 R04；真实 Worker 提交后强制退出复现
+- **影响**：普通来源已提交、账户表待确认时 Worker 退出，`import-recovery.js` 重建结果未带顶层 `accountConfirmationDescriptor`，Service 返回 token 为空的 needs-confirmation，确认必然失败（`position-source-import-token-expired`），须重新导入账户表；未见错误覆盖或数据丢失
+- **关闭条件**：恢复结果携带完整账户确认上下文，或无法继续时明确转失败；真实 Worker 故障回归（混合导入 → 普通文件提交后 hard exit → 恢复 → 确认只提交一次、取消可清理）
+- **目标版本**：v3.2.26（暂定；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B54（P1 · 已知问题）平盘：已禁止改配的调拨出账仍可支持另一订单的入账自动命中（资金口径）
+
+- **来源**：深审平盘 R02；真实 streaming 导入 → 运行 → 导出 → 确认复现
+- **影响**：`position-reconciliation/service.js` 调用引擎时未传银行端已确认消费限制，`matching-engine.js` 构建调拨出账证据池时纳入未经消费冲突检查的当前 out 与历史 out；出账已确认属订单 A，重导指向 B 后，B 的入账仍精准命中并改为 `FundTransfer-in&FX`，历史月份入口无任何差异提示。违反 v3.1.0 spec 跨已确认运行的全局严格 1:1
+- **关闭条件**：out 成为 in 的证据前应用银行端已确认消费约束（当前与历史两个入口）；两种反例 in 转人工、不改 FundType、不消费 B 入腿；同 BizId 复核原订单 A 仍幂等通过。须人工复核业务口径
+- **目标版本**：v3.2.26（暂定；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在。**本条为 P1 资金口径问题，重做 spec 必须把它作为显式输入给出处理结论（见 B210），不得因旧代码删除而视为已解决。**
+
+### B53（P1 · 已知问题）平盘：合法 Excel 数字日期在上海时区落到前一天，1904 工作簿偏移约四年（资金口径 · 须定历史兼容）
+
+- **来源**：深审平盘 R01；真实流式 Worker 与 side-DB 复现
+- **影响**：`position-reconciliation-import/xlsx-reader.js` 以本地 1899-12-30 为纪元，时区补偿只精确到分钟，上海时区该日偏移 +08:05:43，`46204`（2026-07-01）读成 2026-06-30 23:59:17；`sheetJsSerialDate` 不接收 `date1904`。银行按 Channel + 月份替换时选中错误月份的旧数据（已复现六月旧行被替换）。2026-11-23 补充（v3.2.22 `feat/position-single-pass-import`）：导入解析口径未改，本条仍然成立；仅来源异常报告与运行过滤数据导出在写出日期时改为按来源日期序号还原（`excelSerialOfSheetJsDate`），报告里的日期不再带这 43 秒偏差，修本条时须一并核对该逆运算
+- **关闭条件**：以业务日历日期为准修正（UTC / 上海 × 1900 / 1904 × 月初 / 年初 / 午夜 / 带时间矩阵），断言 bill_date、month_key、预检 scope 与实际替换集合；修复前确定历史已存日期的兼容策略（修复后重导旧文件会落到不同月份，不能直接批量改写历史）。须人工核查真实数据是否使用数字日期单元格及受影响范围
+- **目标版本**：v3.2.26（暂定；须先定兼容策略；v3.2.16、v3.2.17 均无修复纳入，2026-11-12 发版时顺延；v3.2.18 未纳入，2026-11-16 发版时顺延；v3.2.19 未纳入，2026-11-18 发版时顺延；v3.2.20 未纳入，2026-11-18 发版时顺延；v3.2.21 未纳入，2026-11-22 发版时顺延；v3.2.22 未纳入，2026-11-24 发版时顺延；v3.2.23 只补发 v3.2.22、未纳入修复，2026-11-25 发版时顺延；v3.2.24 未纳入，2026-11-29 发版时顺延；v3.2.25 未纳入，2026-12-01 发版时顺延）
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在。**本条为 P1 资金口径问题，重做 spec 必须把它作为显式输入给出处理结论（见 B210），不得因旧代码删除而视为已解决。**
+
+### B37（P3 · 顺延）平盘后台 managed 导入未接入链接原始表当前结构，且全部文件失败时抛错
+
+- **来源**：v3.2.14 `feat/input-template-structures`（[spec](../changes/v3.2.14/feat/input-template-structures/spec.md) §6 K2）；编号接续 `release/v3.2.14` 的 B35
+- **影响**：`background-execution/adapters/position-import-adapter.js`（生产 `production.enabled: false`）启动来源导入时不传 `contractOptions.sourceStructures`，启用了用户结构版本时仍按内置结构识别；选中文件全部被拒时 `authorizeApply` 落到未配置的授权器并抛错，不返回逐文件原因。当前生产不受影响
+- **关闭条件**：启用该路径前，准备阶段按当前结构冻结并传入 Worker，全部失败时返回逐文件失败结果；补对应回归测试
+- **v3.2.22 补充**：银行对账单改为单遍导入（`BANK_IMPORT`）后，该适配器的 `bank-prepare` / `bank-apply` 两个 intents 指向的两段式命令已停用（导入进程收到即拒绝）；链接原始表改为单遍导入（`SOURCE_IMPORT`）后，`source-prepare-and-apply` intent 指向的 `SOURCE_PREPARE_AND_APPLY` 同样已停用。启用该路径前需改接单遍导入，或随 B143 删除
+- **目标版本**：未定（随 managed 导入启用）
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
+
+### B36（P2 · 已知问题）平盘启用后在已有数据上切换链接原始表结构，重导的重叠记录可能被再次自动匹配（资金口径）
+
+- **来源**：v3.2.14 `feat/input-template-structures`（[spec](../changes/v3.2.14/feat/input-template-structures/spec.md) §3 D5、§6 K1）
+- **影响**：原始行以表头为键保存，表头也参与 `row_hash`。改名或增删列后重导与旧数据重叠的记录，会生成同一业务单号的新记录；匹配时只要存在未消费候选就自动确认（`matching-engine.js` `candidateEvaluation`），已被确认运行消费的同单号旧记录只在没有其他候选时才转人工，存在重复消费风险。内容变化后重导也有同类风险。用户确认平盘尚未正式启用、没有旧数据，本轮不处理
+- **关闭条件**：平盘正式启用前评估并实现防重策略（如同单号已被消费的记录一律转人工），经人工复核后补回归测试
+- **目标版本**：平盘正式启用前
+- **废弃**：v3.2.26（分支 `feat/position-backend-reset`，2026-12-03；用户 2026-12-04 确认移入）。平盘对账数据处理的后端已整体清空、准备重做，本条所指的代码已不存在；是否仍成立由重做 spec 重新评估（见 B210）。
 
 ### B93（P3 · 已知问题）集成脚本 `publication-legacy-concurrency` 在 Windows CI 偶发 `ADMISSION_TIMEOUT`，自动错误报告未保存
 

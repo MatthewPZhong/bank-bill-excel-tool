@@ -1389,12 +1389,18 @@ test('Recovery Hold gate 读取 Main control DB；真实 Archive 入口在 prepa
 });
 
 
-const positionFilePolicy = createTaskPolicyRegistry().require('position-reconciliation:bank:export');
+// v3.2.26 平盘后端清空：样例由平盘 bank:export / run 改为前置资金对账的 export（eager 文件任务）与 run（no-file）。
+//   平盘专属的领域准入（runPositionReconciliationOperation）已随后端删除，保留模块走 passthrough 适配器，
+//   放行时不再有领域准入计数，改为断言 Archive lifecycle 恰好进入一次。
+const preFundFilePolicy = createTaskPolicyRegistry().require('pre-fund-reconciliation:export');
+assert.equal(preFundFilePolicy.batchPolicy, 'reserve');
+assert.equal(preFundFilePolicy.allocation, 'eager');
+assert.equal(createTaskPolicyRegistry().require('pre-fund-reconciliation:run').batchPolicy, 'no-file');
 for (const shape of [
-  { name: 'eager', channel: positionFilePolicy.channel },
-  { name: 'deferred', channel: positionFilePolicy.channel, policy: { ...positionFilePolicy, allocation: 'deferred' } },
-  { name: 'legacy', channel: positionFilePolicy.channel, legacy: true },
-  { name: 'no-file', channel: 'position-reconciliation:run' }
+  { name: 'eager', channel: preFundFilePolicy.channel },
+  { name: 'deferred', channel: preFundFilePolicy.channel, policy: { ...preFundFilePolicy, allocation: 'deferred' } },
+  { name: 'legacy', channel: preFundFilePolicy.channel, legacy: true },
+  { name: 'no-file', channel: 'pre-fund-reconciliation:run' }
 ]) {
   for (const rejectionGate of [1, 2, 3, null]) {
     test(`真实公共入口 ${shape.name} ${rejectionGate ? `第 ${rejectionGate} 次 Hold gate 拒绝` : '三次 gate 通过'}保持领域与资源时序`, async () => {
@@ -1445,7 +1451,8 @@ for (const shape of [
           assert.equal((await operation).status, 'ok');
           assert.equal(harness.counts.gate, 3);
           assert.equal(harness.counts.business, 1);
-          assert.equal(harness.counts.admission, 1);
+          assert.equal(harness.counts.lifecycle, 1);
+          assert.equal(preparedCount, 1);
           assert.equal(preparedHookCount, 1);
           assert.equal(abandonCount, 0);
         }

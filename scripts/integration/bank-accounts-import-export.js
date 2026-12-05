@@ -18,7 +18,7 @@ const XLSX = require('xlsx');
 const { AppDatabase } = require('../../src/backend/database');
 const { createTemplateResourceService } = require('../../src/main-process/template-resources/service');
 const { STRUCTURE_RESOURCE_ID, createBankAccountService } = require('../../src/main-process/bank-accounts/service');
-const { SOURCE_DEFINITIONS, SOURCE_TYPES } = require('../../src/main-process/position-reconciliation/constants');
+const { SOURCE_DEFINITIONS, SOURCE_TYPES } = require('../../src/main-process/template-resources/position-structures');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const HEADERS = [...SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers];

@@ -14,11 +14,12 @@ const { createTemplateResourceService } = require('../../../src/main-process/tem
 const { TEMPLATE_SHEETS } = require('../../../src/main-process/pre-fund-reconciliation/excel-writer');
 const { MAIL_HEADERS } = require('../../../src/main-process/duplicate-inbound-match/excel-writer');
 const { BANK_STATEMENT_FIELDS } = require('../../../src/constants/bank-statement-fields');
-const { BANK_SHEET_NAME, POSITION_BANK_HEADERS } = require('../../../src/main-process/position-reconciliation/constants');
+const { BANK_SHEET_NAME, POSITION_BANK_HEADERS } = require('../../../src/main-process/template-resources/position-structures');
 const { GATEWAY_RECON_SIGNATURE } = require('../../../src/constants/table-signatures');
 const { RESULT_TEMPLATE_FILE_SHA256 } = require('../../../src/backend/vcc-financial-op/result-template-contract');
 const { loadFundTypeEnum } = require('../../../src/constants/fund-type-enum');
 const { PRIMARY_ARCHIVE_SCOPES } = require('../../../src/main-process/archive-center/module-scope-registry');
+const { BACKEND_RESET_MODULE_IDS } = require('../../../src/backend/database/retired-modules');
 
 const service = createTemplateResourceService({ appRoot: ROOT, appVersion: '9.9.9' });
 let listed = null;
@@ -57,7 +58,10 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
 });
 
 test('清单的类型、读取方式与使用模块均为已知取值', () => {
-  const moduleIds = new Set([...PRIMARY_ARCHIVE_SCOPES.map((scope) => scope.id), ...SETTINGS_CONSUMER_IDS]);
+  // v3.2.26：平盘后端清空后不在存档范围内，但仍是有效主模块，其模板资源保留（D5）。
+  const moduleIds = new Set([
+    ...PRIMARY_ARCHIVE_SCOPES.map((scope) => scope.id), ...BACKEND_RESET_MODULE_IDS, ...SETTINGS_CONSUMER_IDS
+  ]);
   const ids = new Set(TEMPLATE_RESOURCES.map((item) => item.id));
   for (const item of TEMPLATE_RESOURCES) {
     assert.ok(TYPE_ORDER.includes(item.type), item.id);

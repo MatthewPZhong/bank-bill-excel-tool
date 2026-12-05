@@ -7,18 +7,17 @@
 | 入口 | 职责与调用方 |
 | --- | --- |
 | [registry.js](registry.js) | `createTaskAdapterRegistry({ adapters, taskBindings })` 冻结注册表及注册项；只按显式 taskKey 查找。重复或缺失注册失败；未知受控任务返回 `TASK_ADAPTER_UNBOUND`，无默认 fallback。 |
-| [task-adapter-composition.js](../task-adapter-composition.js) | 提供 `createBusinessTaskAdapterRegistrations` 冻结快照，原 registry 工厂复用该入口。Main 经 [G7 composition](../execution-descriptors/composition.js) 聚合四种 adapter，并从既有 policy 清单生成全部受控 taskKey 的显式绑定；exclude 不绑定。领域依赖只允许在该装配层和领域模块。新增受控任务必须核对其 scope、适配行为和 binding 测试。 |
+| [task-adapter-composition.js](../task-adapter-composition.js) | 提供 `createBusinessTaskAdapterRegistrations` 冻结快照，原 registry 工厂复用该入口。Main 经 [G7 composition](../execution-descriptors/composition.js) 聚合三种 adapter（passthrough、Toolbox、VCC；v3.2.26 平盘后端清空后 Position adapter 移除），并从既有 policy 清单生成全部受控 taskKey 的显式绑定；exclude 不绑定。领域依赖只允许在该装配层和领域模块。新增受控任务必须核对其 scope、适配行为和 binding 测试。 |
 | [passthrough.js](passthrough.js) | 透传 prepared 身份、hook、intent；在真实业务闭包执行前标记接管。没有显式身份仍由 TaskLifecycle 生成。 |
 | [prepared-resources.js](prepared-resources.js) | prepare 返回 `proceed:true` 后立即建立唯一 scope；只调用 prepared 原有 `onAbandon`，不推测文件路径、不替代领域清理。 |
-| [Position owner](../position-reconciliation/task-owner.js) / [adapter](../position-reconciliation/task-adapter.js) | owner 持有 operation context/active state、pending/checkpoint、恢复意图和受管暂存清理；adapter 持有 invocation token 并组合 admission、业务、settlement、终态。设置与服务访问由 Main 注入，数据位置不变。 |
 | [Toolbox adapter](../toolbox-background/task-adapter.js) / [VCC adapter](../vcc-financial-op-output/task-adapter.js) | 仅选择原 publication-only receipt hook；继续调用 Main 注入的 G1 publication 确认能力。 |
 | [terminal-route-registry.js](../archive-center/terminal-route-registry.js) | 冻结成对的 normalize/finalize 注册，Controller 和 live operation hook 共用；不保存领域 SQL 或可变路由扩展入口。 |
 
-公共目录 `task-adapters/` 不依赖 Position、Toolbox、VCC 或业务数据库。Main 的公共执行函数不读取领域 pending、checkpoint、receipt 或根据 channel 前缀分派；领域 handler 通过 owner API 访问对应状态。Renderer 输入不能提供注册项或选择 adapter。
+公共目录 `task-adapters/` 不依赖 Toolbox、VCC 等领域模块或业务数据库。Main 的公共执行函数不读取领域 pending、checkpoint、receipt 或根据 channel 前缀分派；领域 handler 通过 owner API 访问对应状态。Renderer 输入不能提供注册项或选择 adapter。
 
 ## prepare 后的资源交接
 
-顺序固定为：首次 Hold gate → prepare → scope → scope.run 内第二次 gate、Archive 初始化、adapter 构造 → enterLifecycle → 既有生命周期 → beforeStart 第三次 gate → 原领域 beforeStart → domain admission → execute。
+顺序固定为：首次 Hold gate → prepare → scope → scope.run 内第二次 gate、Archive 初始化、adapter 构造 → enterLifecycle → 既有生命周期 → beforeStart 第三次 gate → 原领域 beforeStart → domain admission（现存三种 adapter 都没有领域准入步骤，协议位置保留）→ execute。
 
 - `scope.run(work)` 单飞，重复调用复用同一 Promise；其前置步骤、业务和清理一起计入 `archiveOperationTail`。
 - `enterLifecycle()` 仅划定旧异常优先级的边界，不转交资源。BOR、预留批次和 beforeStart 也不代表业务接管。
@@ -29,15 +28,13 @@
 
 ## 领域与兼容合同
 
-Position 仍按 prepared 显式 taskRunId/operationKey 优先，否则使用每次 invocation 生成的 operationToken；终态 route 保存原 token。历史显式身份冲突保留原 owner 校验，不隐式改写。当前 Position 生产者为 10 eager + 5 no-file；deferred/legacy 测试是兼容能力夹具。
-
-current file 先登记 frozen manifest intent，再记录业务结果或失败，单次 settlement 完整 manifest；durable 后才允许领域暂存清理，否则保留 pending / incomplete。legacy 沿用原 result/error settlement、sourceSnapshots 和持久意图。暂存清理限于受管 import-staging，并保护 pending/outbox/active 引用；不删除用户原始文件。
+v3.2.26 平盘后端清空：Position owner / adapter、领域准入与受管暂存清理随后端删除，平盘的 15 个受控任务（10 eager + 5 no-file）不再登记；受控任务现为 83 个（passthrough 71、Toolbox 2、VCC 10）。passthrough 不自造身份、不做领域 settlement，manifest 结算与终态由 TaskLifecycle 完成。重做平盘时如需领域 owner，按本目录协议重新登记 adapter 与 binding，不在公共执行函数里加分支。
 
 Toolbox/VCC receipt override 仅覆盖原 scope 下的五项：`toolbox:merge`、`toolbox:split:export`、`vccFinancialOp:data-manager:export`、`vccFinancialOp:export:import-audit`、`vccFinancialOp:export:result`。`toolboxPublicationTaskIds || vccOutputPublicationTaskIds || []` 保持原优先级，空 toolbox 数组仍优先。其他任务保留 prepared hook；no-file 不套用此规则。
 
-四个历史 route `position-reconciliation`、`pending-run`、`biz-op-run`、`pre-fund-run` 是保留的数据合同。各领域 normalizer 保留 trim、必填字段、丢弃额外字段的语义；未知 route 拒绝。Main 注册各领域工厂，Controller 仅消费冻结 registry。PreFund live hook 通过 `createAfterTerminal(route)` 从生命周期实际 context 构建 exact-5 operation owner，再进入同一领域 finalizer。v3.2.20 下线月度Pending数据核对与业务OP数据核对后，`pending-run` / `biz-op-run` 不再产生新记录，只由 [retired-terminal-routes.js](../archive-center/retired-terminal-routes.js) 识别升级前遗留的 outbox；这些通知由存档中心整条原样保留给回退旧版（不写 Task Run 终态、不执行业务收尾、不删除），旧数据保持原样。Position live/replay 在同一 owner 内保留原各自身份检查与恢复专用收口步骤。
+四个历史 route `position-reconciliation`、`pending-run`、`biz-op-run`、`pre-fund-run` 是保留的数据合同。各领域 normalizer 保留 trim、必填字段、丢弃额外字段的语义；未知 route 拒绝。Main 注册各领域工厂，Controller 仅消费冻结 registry。PreFund live hook 通过 `createAfterTerminal(route)` 从生命周期实际 context 构建 exact-5 operation owner，再进入同一领域 finalizer。v3.2.20 下线月度Pending数据核对与业务OP数据核对后，`pending-run` / `biz-op-run` 不再产生新记录，只由 [retired-terminal-routes.js](../archive-center/retired-terminal-routes.js) 识别升级前遗留的 outbox；这些通知由存档中心整条原样保留给回退旧版（不写 Task Run 终态、不执行业务收尾、不删除），旧数据保持原样。v3.2.26 起 `position-reconciliation` 同样只剩遗留登记：[legacy-position-terminal-route.js](../archive-center/legacy-position-terminal-route.js) 保留与旧版同形的 normalizer，`finalize` 为空操作；与已下线模块不同，升级前遗留的平盘通知按通用路径重放并写 Task Run 终态，重放不成则丢弃并记日志（见 [TechDoc](../../../changes/v3.2.26/feat/position-backend-reset/techdoc.md)）。
 
-旧 `runWithPreparedResourceCleanup` 已移除；`executeAfterPositionAdmission` 继续作为 Position 内部准入 helper，未成为通用执行器依赖。Controller 没有旧路由 fallback；未传 registry 的无路由调用方使用冻结空 registry，任何持久 route 都必须显式注册。
+旧 `runWithPreparedResourceCleanup` 已移除；Position 内部准入 helper `executeAfterPositionAdmission` 随平盘后端删除。Controller 没有旧路由 fallback；未传 registry 的无路由调用方使用冻结空 registry，任何持久 route 都必须显式注册。
 
 ## 恢复边界与验证入口
 
@@ -45,9 +42,9 @@ Toolbox/VCC receipt override 仅覆盖原 scope 下的五项：`toolbox:merge`�
 
 - 公共实际函数与故障注入：[archive-aware-prepared-resource-entry.test.js](../../../tests/unit/main-process/archive-aware-prepared-resource-entry.test.js)、[task-adapters.test.js](../../../tests/unit/main-process/task-adapters.test.js)。外围 lifecycle/领域服务为夹具；不等同 GUI。
 - scope、冻结注册和完整绑定：[prepared-resource-scope.test.js](../../../tests/unit/main-process/prepared-resource-scope.test.js)、[task-adapter-registry.test.js](../../../tests/unit/main-process/task-adapter-registry.test.js)、[task-adapter-composition.test.js](../../../tests/unit/main-process/task-adapter-composition.test.js)。后者同时校验当前公共入口边界。
-- 领域所有权与历史路由：[position-task-adapter.test.js](../../../tests/unit/main-process/position-task-adapter.test.js)、[archive-terminal-route-registry.test.js](../../../tests/unit/main-process/archive-terminal-route-registry.test.js)。
-- 已有 outbox 的真实临时 DB / archive 重放：[task-adapter-recovery.js](../../../scripts/integration/task-adapter-recovery.js)。其业务侧提交/checkpoint 与 G1 participant 为夹具，不能据此推断完整生产启动入口已运行。
-- 生产 Position 启动入口：[position-startup-task-recovery.js](../../../scripts/integration/position-startup-task-recovery.js) 通过 [Main 原函数测试装配](../../../tests/helpers/position-startup-recovery-harness.js)，运行真实 G1 composition、Position streaming 导入/side DB、owner 与 Archive Controller。覆盖已提交且 pending 存在但 outbox 尚未生成、恢复等待屏障、checkpoint token 错配阻断 sweep、durable 后 pending 写失败重放及二次重开；不等同真实 Electron 进程强杀或 Windows 文件锁验收。
+- 历史路由与平盘遗留登记：[archive-terminal-route-registry.test.js](../../../tests/unit/main-process/archive-terminal-route-registry.test.js)、[position-backend-reset-registrations.test.js](../../../tests/unit/main-process/position-backend-reset-registrations.test.js)。
+- 已有 outbox 的真实临时 DB / archive 重放：[task-adapter-recovery.js](../../../scripts/integration/task-adapter-recovery.js)。其业务侧与 G1 participant 为夹具，不能据此推断完整生产启动入口已运行。
+- 升级前遗留平盘现场的真实 Main 启动：[position-backend-reset-upgrade-compat.js](../../../scripts/integration/position-backend-reset-upgrade-compat.js)。原 `position-startup-task-recovery.js` 及其 harness 随平盘后端删除。
 
 设计依据：[Spec](../../../changes/v3.2.10/codex/v3.2.10-business-task-adapters/spec.md)、[TechDoc](../../../changes/v3.2.10/codex/v3.2.10-business-task-adapters/techdoc.md)。实际运行结果、平台限制和切片状态仅在[实施记录](../../../changes/v3.2.10/codex/v3.2.10-business-task-adapters/implementation-notes.md)维护。
 
