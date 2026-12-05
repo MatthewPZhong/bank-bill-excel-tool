@@ -42,20 +42,45 @@ function sanitizeFrameLocation(location) {
   return /^[\w@.:/-]{1,200}$/.test(relative) ? `${relative}:${match[2]}:${match[3]}` : null;
 }
 
-// 从 stack 里只取调用帧（"    at 函数 (位置)"），丢掉开头的错误消息；形态不符的行整行丢弃。
-function stackFrameLines(stack, limit = MAX_STACK_FRAMES) {
+// 把紧接在开头的连续调用帧行（"    at 函数 (位置)"）整理成可记录的形式；遇到第一行不是调用帧的内容即停止。
+//   传入的必须是已经去掉错误消息的部分（见 errorFrameLines），本函数不负责区分正文与调用帧。
+function stackFrameLines(framesText, limit = MAX_STACK_FRAMES) {
   const frames = [];
-  if (typeof stack !== 'string') return frames;
-  for (const line of stack.split('\n')) {
-    if (frames.length >= limit) break;
-    const body = /^\s+at (.+)$/.exec(line);
-    if (!body) continue;
+  if (typeof framesText !== 'string') return frames;
+  const lines = framesText.split('\n');
+  let index = 0;
+  while (index < lines.length && lines[index].trim() === '') index += 1;
+  for (; index < lines.length; index += 1) {
+    const body = /^\s+at (.+)$/.exec(lines[index]);
+    if (!body) break;
+    if (frames.length >= limit) continue;
     const named = /^((?:async )?(?:new )?[\w$.<>#]+(?: \[as [\w$]+\])?) \((.+)\)$/.exec(body[1]);
     const location = sanitizeFrameLocation(named ? named[2] : body[1]);
     if (!location) continue;
     frames.push(named ? `at ${named[1]} (${location})` : `at ${location}`);
   }
   return frames;
+}
+
+// 从异常对象里取调用帧：stack 的开头是「类型: 消息」，消息可以有很多行、也可以长得像调用帧，
+//   所以先按 error.message 的原文把它从 stack 里切掉，只把消息之后的部分交给 stackFrameLines。
+//   在 stack 开头找不到消息原文（stack 被改写过，或消息后来被改过）时分不清正文与调用帧，不取任何帧。
+function errorFrameLines(error) {
+  const stack = error.stack;
+  if (typeof stack !== 'string') return [];
+  const message = typeof error.message === 'string' ? error.message : null;
+  if (message === null) return [];
+  if (message.length === 0) {
+    // 没有消息：首行只有类型名（如 "Error"、"TypeError [ERR_X]"），其后才是调用帧。
+    const firstBreak = stack.indexOf('\n');
+    const head = firstBreak < 0 ? stack : stack.slice(0, firstBreak);
+    if (firstBreak < 0 || !/^[\w$.]{1,80}(?: \[[\w$.]{1,80}\])?:?\s*$/.test(head)) return [];
+    return stackFrameLines(stack.slice(firstBreak + 1));
+  }
+  const at = stack.indexOf(message);
+  // 消息之前只应有「类型: 」这样的短前缀。
+  if (at < 0 || at > 120 || stack.slice(0, at).includes('\n')) return [];
+  return stackFrameLines(stack.slice(at + message.length));
 }
 
 // 异常的可记录摘要：不含消息原文。传入值可以是任何东西（含没有原型的对象），调用方须在 try 内使用。
@@ -69,7 +94,7 @@ function errorSummary(error) {
   details.push(`错误类型：${name || '未知'}`);
   if (code) details.push(`错误代码：${code}`);
   if (typeof error.message === 'string') details.push(`错误消息 ${error.message.length} 字未写入日志`);
-  const frames = stackFrameLines(error.stack);
+  const frames = errorFrameLines(error);
   return { details, frames };
 }
 
@@ -124,10 +149,11 @@ function installProcessMonitors({ processRef, appendRecord }) {
       if (!warning || warning.name !== 'UnhandledPromiseRejectionWarning') return;
       // Node 对同一次拒绝连发两条告警：先是拒绝原因，再是固定的说明文字。只记前一条。
       if (typeof warning.message === 'string' && warning.message.startsWith(UNHANDLED_REJECTION_NOTICE_PREFIX)) return;
-      // 告警消息就是拒绝原因（Error 时是整段堆栈）：不写原文，只留长度与调用帧。
+      // 告警消息就是拒绝原因（Error 时是它的整段 stack，否则是它转成的文本），这里拿不到原始的拒绝对象，
+      //   分不清其中哪些行是消息正文、哪些是调用帧：原文与调用帧都不写，只留长度。
       record('主进程出现未处理的 Promise 拒绝', 'warning', () => ({
         details: typeof warning.message === 'string' ? [`拒绝原因 ${warning.message.length} 字未写入日志`] : [],
-        frames: stackFrameLines(typeof warning.message === 'string' ? `${warning.message}\n${warning.stack || ''}` : warning.stack)
+        frames: []
       }));
     } catch (_error) { /* 旁听不得抛错 */ }
   };
@@ -249,27 +275,48 @@ function sessionFacts(value) {
   if (typeof value.version === 'string' && value.version.length <= 40) facts.version = value.version;
   if (typeof value.startedAt === 'string' && Number.isFinite(Date.parse(value.startedAt))) facts.startedAt = value.startedAt;
   if (Number.isInteger(value.exitCode)) facts.exitCode = value.exitCode;
-  return Object.keys(facts).length > 0 ? facts : { corrupted: true };
+  if (Object.keys(facts).length === 0) return { corrupted: true };
+  // 首次发现这次异常退出时保存的转储摘要（见 attachDumpSummary）。
+  if (Number.isInteger(value.dumpCount) && value.dumpCount >= 0 && Array.isArray(value.dumps)) {
+    facts.dumpCount = value.dumpCount;
+    facts.dumps = value.dumps
+      .filter((dump) => dump && typeof dump.fileName === 'string' && /^[\w.-]{1,120}$/.test(dump.fileName) && Number.isFinite(dump.sizeBytes))
+      .slice(0, MAX_KEPT_CRASH_DUMPS)
+      .map((dump) => ({ fileName: dump.fileName, sizeBytes: dump.sizeBytes }));
+  }
+  return facts;
 }
 
-// 上次留下的标记里需要报告的会话：之前几次没能写进日志的（unreported），加上上次那一次本身
-//   （cleanExit 表示上次已正常结束，文件只是为了保留尚未补记的记录）。
-function sessionsToReport(previous) {
+// 首次发现一次异常退出时，把「它开始之后、到现在为止」新增的转储记到这次会话名下。
+//   之后补记时用这里保存的摘要，不再按时间重新筛选（否则后面会话产生的转储会被重复算到它头上）。
+//   起始时间无效（标记损坏）时不归属任何转储。
+function attachDumpSummary(fsImpl, crashDumpsDirectory, session) {
+  const startedMs = Date.parse(session.startedAt);
+  if (!crashDumpsDirectory || !Number.isFinite(startedMs)) return session;
+  const dumps = listCrashDumps(fsImpl, crashDumpsDirectory).filter((dump) => dump.modifiedMs >= startedMs);
+  return { ...session, dumpCount: dumps.length,
+    dumps: dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => ({ fileName: dump.fileName, sizeBytes: dump.sizeBytes })) };
+}
+
+// 上次留下的标记里需要报告的会话：之前几次没能写进日志的（unreported，已带当时保存的转储摘要），
+//   加上上次那一次本身（cleanExit 表示上次已正常结束，文件只是为了保留尚未补记的记录）。
+function sessionsToReport(fsImpl, crashDumpsDirectory, previous) {
   const sessions = [];
   if (!previous) return sessions;
   for (const item of Array.isArray(previous.unreported) ? previous.unreported : []) {
     const facts = sessionFacts(item);
     if (facts) sessions.push(facts);
   }
-  if (previous.cleanExit !== true) sessions.push(sessionFacts(previous) || { corrupted: true });
+  if (previous.cleanExit !== true) {
+    const { dumpCount: _count, dumps: _dumps, ...latest } = sessionFacts(previous) || { corrupted: true };
+    sessions.push(attachDumpSummary(fsImpl, crashDumpsDirectory, latest));
+  }
   return sessions.slice(-MAX_UNREPORTED_SESSIONS);
 }
 
-function unfinishedSessionRecord(fsImpl, crashDumpsDirectory, session) {
-  const startedMs = Date.parse(session.startedAt);
-  const dumps = crashDumpsDirectory
-    ? listCrashDumps(fsImpl, crashDumpsDirectory).filter((dump) => !Number.isFinite(startedMs) || dump.modifiedMs >= startedMs)
-    : [];
+function unfinishedSessionRecord(crashDumpsDirectory, session) {
+  const counted = Number.isInteger(session.dumpCount);
+  const dumps = counted ? session.dumps : [];
   return {
     level: 'error',
     source: 'main',
@@ -283,10 +330,12 @@ function unfinishedSessionRecord(fsImpl, crashDumpsDirectory, session) {
         ? [`上次退出码：${session.exitCode}`, '可能原因：程序启动或运行失败后自行退出，请对照上次运行的 error 日志。']
         : ['可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。']),
       '请对照同一天日志里最后一条「开始」而没有对应「成功 / 失败」的操作。',
-      dumps.length > 0
-        ? `期间新增崩溃转储 ${dumps.length} 个：${dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
-        : '期间没有新增崩溃转储。',
-      ...(dumps.length > 0 ? [`转储目录：${crashDumpsDirectory}`] : [])
+      !counted
+        ? '未统计崩溃转储（上次启动时间未知或转储目录不可用）。'
+        : (session.dumpCount > 0
+          ? `期间新增崩溃转储 ${session.dumpCount} 个：${dumps.map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
+          : '期间没有新增崩溃转储。'),
+      ...(counted && session.dumpCount > 0 && crashDumpsDirectory ? [`转储目录：${crashDumpsDirectory}`] : [])
     ]
   };
 }
@@ -302,10 +351,16 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
   const markerPath = path.join(userDataDirectory, SESSION_MARKER_FILE);
   const previous = readSessionMarker(fsImpl, markerPath);
   const unreported = [];
-  for (const session of sessionsToReport(previous)) {
+  let sessions;
+  try {
+    sessions = sessionsToReport(fsImpl, crashDumpsDirectory, previous);
+  } catch (_error) {
+    sessions = [];
+  }
+  for (const session of sessions) {
     let recorded = false;
     try {
-      recorded = safeRecord(appendRecord, stderr, unfinishedSessionRecord(fsImpl, crashDumpsDirectory, session));
+      recorded = safeRecord(appendRecord, stderr, unfinishedSessionRecord(crashDumpsDirectory, session));
     } catch (_error) { /* 组装记录失败同样留到下次 */ }
     if (!recorded) unreported.push(session);
   }
@@ -363,6 +418,7 @@ module.exports = {
   installProcessMonitors,
   listCrashDumps,
   pruneCrashDumps,
+  errorFrameLines,
   readSessionMarker,
   stackFrameLines,
   startLocalCrashReporter

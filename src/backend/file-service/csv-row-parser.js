@@ -16,8 +16,16 @@
 const { isRowMeaningful } = require('./common');
 
 // onRow(cells)：每行同步回调一次，cells 为字符串数组。blankrows 为 false 时不回调没有有效内容的行（与 parseCsvText 一致）。
-function createCsvRowParser({ onRow, blankrows = false } = {}) {
+// maxRecordChars / onRecordTooLong：一条尚未结束的记录累积到超过这么多字符时（每次 push 结束时检查）调用
+//   onRecordTooLong(已累积字符数)，由它抛错中止；不提供时不限制。未闭合的引号会把其后的全部内容并进一个字段，
+//   没有这个上限时整份文件的剩余部分都会累积在内存里。
+function createCsvRowParser({ onRow, blankrows = false, maxRecordChars = Infinity, onRecordTooLong } = {}) {
   if (typeof onRow !== 'function') throw new TypeError('createCsvRowParser 需要 onRow 回调');
+  if (maxRecordChars !== Infinity && (!Number.isSafeInteger(maxRecordChars) || maxRecordChars < 1 || typeof onRecordTooLong !== 'function')) {
+    throw new TypeError('createCsvRowParser 的记录长度上限需要正整数与 onRecordTooLong 回调');
+  }
+  // 当前未结束的记录在之前各次 push 里已经消耗的字符数。
+  let carriedChars = 0;
   let pending = '';
   let current = [];
   let parts = [];
@@ -31,6 +39,8 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
   function consume(content, final) {
     let i = 0;
     let start = 0;
+    // 本次内容里当前记录的起点；本次还没有结束过任何一行时为 -1（当前记录从之前的 push 延续而来）。
+    let recordStart = -1;
     const finishCell = () => {
       parts.push(content.slice(start, i));
       const value = parts.join('');
@@ -72,6 +82,7 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
         current = [];
         i += content[i + 1] === '\n' ? 2 : 1;
         start = i;
+        recordStart = i;
         emit(row);
       } else if (ch === '\n') {
         current.push(finishCell());
@@ -79,6 +90,7 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
         current = [];
         i++;
         start = i;
+        recordStart = i;
         emit(row);
       } else {
         i++;
@@ -97,6 +109,8 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
     // 未结束的字段：已扫过的部分先收进 parts，留到下一块的只有需要向后看一个字符的 " 或 \r（至多一个字符）。
     parts.push(content.slice(start, i));
     pending = content.slice(i);
+    carriedChars = recordStart < 0 ? carriedChars + i : i - recordStart;
+    if (carriedChars > maxRecordChars) onRecordTooLong(carriedChars);
   }
 
   return {
@@ -105,6 +119,8 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
       if (typeof text !== 'string') throw new TypeError('CSV 解析只接受字符串');
       if (text.length === 0) return;
       const content = pending.length > 0 ? pending + text : text;
+      // pending 已计入上一次的 carriedChars，这里扣回，避免重复计数。
+      carriedChars -= pending.length;
       pending = '';
       consume(content, false);
     },

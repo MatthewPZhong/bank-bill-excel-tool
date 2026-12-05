@@ -32,6 +32,10 @@ const {
   decodeExcelStXstring
 } = require('./excel-text');
 
+// 有批边界钩子（afterBatch）时每次喂给解析器的长度：钩子在这么长的工作表 XML 之后调用一次。
+//   一个共享字符串引用约 25 字节，这个长度内的引用展开后的写出量有界（与解压块大小无关）。
+const AFTER_BATCH_SLICE_LENGTH = 1024;
+
 const SPREADSHEETML_CANONICAL_ELEMENTS = Object.freeze([
   'worksheet',
   'sheetFormatPr',
@@ -1838,6 +1842,60 @@ async function scanXlsxSheet(options = {}) {
     };
     let hookPending = false;
     let endDeferred = false;
+    // 有批边界钩子时，一个解压块分成小段喂给解析器，段与段之间调用钩子：工作表 XML 里很短的共享字符串引用
+    //   写出时会展开成整段文本，按整块检查会在第一次检查前积压任意多的输出。没有钩子时整块一次写入。
+    const writePiece = (piece) => {
+      try {
+        if (onCellLexical) lexicalXml += piece;
+        parser.write(piece);
+        if (onCellLexical) {
+          const retainedStart = currentCell ? currentCell.xmlBodyStart : parser.position;
+          lexicalXml = lexicalXml.slice(retainedStart - lexicalOffset);
+          lexicalOffset = retainedStart;
+          assertLexicalCellLength(lexicalXml.length);
+        }
+        return true;
+      } catch (error) {
+        failParser(error);
+        return false;
+      }
+    };
+    // 从 offset 起处理 chunk 的余下部分。返回 true 表示这一块已处理完（或扫描已结束），false 表示在等钩子。
+    const feedChunk = (chunk, offset) => {
+      let position = offset;
+      while (position < chunk.length) {
+        if (settled) return true;
+        let end = Math.min(chunk.length, position + AFTER_BATCH_SLICE_LENGTH);
+        // 字符串块不在代理对中间切开。
+        if (typeof chunk === 'string' && end < chunk.length && (chunk.charCodeAt(end - 1) & 0xFC00) === 0xD800) end += 1;
+        const piece = typeof chunk === 'string' ? chunk.slice(position, end) : chunk.subarray(position, end);
+        if (!writePiece(piece)) return true;
+        position = end;
+        let waiting;
+        try {
+          waiting = afterBatch();
+        } catch (error) {
+          fail(error);
+          return true;
+        }
+        if (waiting && typeof waiting.then === 'function') {
+          // pause 挡得住后续的 data，挡不住已经读完的流发出 end：钩子未完成时由它来收尾，
+          //   钩子拒绝也要作为扫描失败传出去。
+          hookPending = true;
+          stream.pause();
+          const resumeAt = position;
+          waiting.then(() => {
+            hookPending = false;
+            if (settled) return;
+            if (!feedChunk(chunk, resumeAt) || settled) return;
+            if (endDeferred) complete();
+            else stream.resume();
+          }, fail);
+          return false;
+        }
+      }
+      return true;
+    };
     const complete = () => {
       try {
         parser.end();
@@ -1852,39 +1910,11 @@ async function scanXlsxSheet(options = {}) {
         fail(new ToolboxXlsxCancelledError());
         return;
       }
-      try {
-        if (onCellLexical) lexicalXml += chunk;
-        parser.write(chunk);
-        if (onCellLexical) {
-          const retainedStart = currentCell ? currentCell.xmlBodyStart : parser.position;
-          lexicalXml = lexicalXml.slice(retainedStart - lexicalOffset);
-          lexicalOffset = retainedStart;
-          assertLexicalCellLength(lexicalXml.length);
-        }
-      } catch (error) {
-        failParser(error);
+      if (!afterBatch) {
+        writePiece(chunk);
         return;
       }
-      if (!afterBatch || settled) return;
-      let waiting;
-      try {
-        waiting = afterBatch();
-      } catch (error) {
-        fail(error);
-        return;
-      }
-      if (waiting && typeof waiting.then === 'function') {
-        // pause 挡得住后续的 data，挡不住已经读完的流发出 end：最后一块的钩子未完成时由它来收尾，
-        //   钩子拒绝也要作为扫描失败传出去。
-        hookPending = true;
-        stream.pause();
-        waiting.then(() => {
-          hookPending = false;
-          if (settled) return;
-          if (endDeferred) complete();
-          else stream.resume();
-        }, fail);
-      }
+      feedChunk(chunk, 0);
     });
     stream.on('end', () => {
       if (settled) return;

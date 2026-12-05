@@ -89,6 +89,43 @@ test('随机文本随机块长：结果与 parseCsvText 相同', () => {
   }
 });
 
+test('记录长度上限：未结束的记录累积超过上限时在该次写入结束时回调，已结束的行不计入', () => {
+  const run = (pieces, maxRecordChars) => {
+    const rows = [];
+    const overflow = [];
+    const parser = createCsvRowParser({ onRow: (row) => rows.push(row), maxRecordChars,
+      onRecordTooLong: (chars) => { overflow.push(chars); throw new Error('too long'); } });
+    let thrown = false;
+    try {
+      for (const piece of pieces) parser.push(piece);
+      parser.end();
+    } catch (error) {
+      assert.equal(error.message, 'too long');
+      thrown = true;
+    }
+    return { rows, overflow, thrown };
+  };
+  // 很多短行、每行都结束：累积量随行结束清零，不触发。
+  const short = run(Array.from({ length: 50 }, () => 'a,b\r\nc,d\n'), 8);
+  assert.equal(short.thrown, false);
+  assert.equal(short.rows.length, 100);
+  // 未闭合的引号把后面的内容都并进一个字段：跨多次写入累积，超过上限即回调。
+  const open = run(['a,b\n', '1,"未闭合', '\n第二行,2\n', '第三行,3\n', '第四行,4\n'], 12);
+  assert.equal(open.thrown, true);
+  assert.deepEqual(open.rows, [['a', 'b']]);
+  assert.equal(open.overflow.length, 1);
+  assert.ok(open.overflow[0] > 12 && open.overflow[0] <= 12 + '第三行,3\n'.length, `在刚超过上限的那次写入结束时回调：${open.overflow[0]}`);
+  // 留到下一块的那一个字符（块尾的 \r 或引号内的 "）不重复计数。
+  const carried = run(['abcd\r', 'efgh\r', 'ijkl\r', '\n'], 5);
+  assert.equal(carried.thrown, false);
+  assert.deepEqual(carried.rows, [['abcd'], ['efgh'], ['ijkl']]);
+  // 恰好等于上限不触发，超过一个字符触发。
+  assert.equal(run(['abcde', 'fgh\n'], 5).thrown, false);
+  assert.equal(run(['abcdef', 'gh\n'], 5).thrown, true);
+  assert.throws(() => createCsvRowParser({ onRow() {}, maxRecordChars: 5 }), /onRecordTooLong/);
+  assert.throws(() => createCsvRowParser({ onRow() {}, maxRecordChars: 0, onRecordTooLong() {} }), TypeError);
+});
+
 test('结束后不能继续写入；重复 end 不重复出行', () => {
   const rows = [];
   const parser = createCsvRowParser({ onRow: (row) => rows.push(row) });

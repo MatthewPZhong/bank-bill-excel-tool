@@ -26701,10 +26701,19 @@ if (hasSingleInstanceLock) app.whenReady()
     try {
       finishStartupTotal = startStartupPhase('startup-total', recordStartupPhase);
       markStartupMetric(STARTUP_METRIC_MARKS.appReady);
-      initializeActivityLog();
       if (crashObservabilityEnabled) {
+        // 会话标记只依赖 userData，先于活动日志初始化建立：存储根目录不可用导致启动失败时，
+        //   这次非零退出仍留有标记；「上次运行未正常结束」此刻写不进日志的，留在标记里下次补记。
+        const reportCrashSetupFailure = (error) => {
+          try { process.stderr.write(`[crash-observability] ${error && error.stack ? error.stack : String(error)}\n`); } catch (_) {}
+        };
+        let crashDumpsDirectory = null;
         try {
-          const crashDumpsDirectory = app.getPath('crashDumps');
+          crashDumpsDirectory = app.getPath('crashDumps');
+        } catch (error) {
+          reportCrashSetupFailure(error);
+        }
+        try {
           crashSession = beginCrashSession({
             fsImpl: fs,
             userDataDirectory: app.getPath('userData'),
@@ -26714,12 +26723,17 @@ if (hasSingleInstanceLock) app.whenReady()
             appendRecord: appendCrashRecord,
             stderr: process.stderr
           });
-          // 转储含进程内存片段，只保留最近几个。
-          pruneCrashDumps(fs, crashDumpsDirectory);
         } catch (error) {
-          try { process.stderr.write(`[crash-observability] ${error && error.stack ? error.stack : String(error)}\n`); } catch (_) {}
+          reportCrashSetupFailure(error);
+        }
+        try {
+          // 转储含进程内存片段，只保留最近几个。
+          if (crashDumpsDirectory) pruneCrashDumps(fs, crashDumpsDirectory);
+        } catch (error) {
+          reportCrashSetupFailure(error);
         }
       }
+      initializeActivityLog();
 
       // usage-stats 仍是非关键能力：统计初始化失败保留既有 default 降级，
       // 但整个尝试位于 startup-total 内，耗时和后续关键启动失败均不会漏记。

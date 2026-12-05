@@ -10,6 +10,7 @@ const {
   MAX_KEPT_CRASH_DUMPS,
   SESSION_MARKER_FILE,
   beginSession,
+  errorFrameLines,
   installProcessGoneMonitors,
   installProcessMonitors,
   listCrashDumps,
@@ -80,31 +81,62 @@ test('warning 旁听只记未处理的 Promise 拒绝，其他告警不记', () 
   assert.equal(records.length, 1);
   assert.equal(records[0].message, '主进程出现未处理的 Promise 拒绝');
   assert.deepEqual(records[0].details, ['来源：warning', `拒绝原因 ${'Error: probe\n    at somewhere (file.js:1:1)'.length} 字未写入日志`]);
-  assert.match(records[0].stack, /^at somewhere \(file\.js:1:1\)$/m);
-  assert.equal(JSON.stringify(records).includes('probe'), false, '拒绝原因的原文不写入日志');
+  // 告警里拿不到原始的拒绝对象，分不清正文与调用帧：调用帧也不写。
+  assert.equal(records[0].stack, undefined);
+  assert.equal(JSON.stringify(records).includes('probe') || JSON.stringify(records).includes('somewhere'), false, '拒绝原因的原文不写入日志');
 });
 
-test('调用帧提取：去掉消息与安装目录，形态不符的行丢弃', () => {
-  const stack = [
-    'Error: 账号 6222020000000001',
-    '    at 伪造的帧 (/tmp/x.js:1:1)',
-    '    at 6222020000000001',
+test('调用帧整理：去掉安装目录，认不出的位置丢弃，遇到第一行不是调用帧的内容即停止', () => {
+  const frames = [
     '    at Object.foo [as bar] (C:\\Users\\Some User\\AppData\\Local\\Programs\\app\\resources\\app.asar\\src\\main.js:10:5)',
     '    at async Promise.all (index 0)',
     '    at node:internal/process/task_queues:95:5',
     '    at /Users/someone/project/src/backend/a.js:1:2',
     '    at new Foo (file:///Users/someone/project/node_modules/exceljs/lib/a.js:3:4)',
-    '    at run (/opt/tools/带空格 目录/script.js:7:7)'
+    '    at 伪造的帧 (/tmp/x.js:1:1)',
+    '    at run (/opt/tools/带空格 目录/script.js:7:7)',
+    '这一行不是调用帧',
+    '    at afterBreak (/Users/someone/project/src/b.js:9:9)'
   ].join('\n');
-  assert.deepEqual(stackFrameLines(stack), [
+  assert.deepEqual(stackFrameLines(`\n${frames}`), [
     'at Object.foo [as bar] (src/main.js:10:5)',
     'at node:internal/process/task_queues:95:5',
     'at src/backend/a.js:1:2',
     'at new Foo (node_modules/exceljs/lib/a.js:3:4)',
     'at run (script.js:7:7)'
   ]);
+  assert.deepEqual(stackFrameLines('正文\n    at f (src/a.js:1:1)'), [], '开头不是调用帧：一帧都不取');
   assert.deepEqual(stackFrameLines(undefined), []);
   assert.equal(stackFrameLines(Array.from({ length: 40 }, () => '    at f (src/a.js:1:1)').join('\n')).length, 12);
+});
+
+test('从异常里取调用帧：先按消息原文切掉正文，正文里形似调用帧的行不会被当成帧', () => {
+  // 多行消息里夹着形似调用帧的行（标识符与文件名都可能是业务数据）。
+  const message = '导入失败\n    at 6222020000000001 (/data/secret-account.js:1:1)\n    at customerName (/data/张三.js:2:2)';
+  const real = new Error(message);
+  const frames = errorFrameLines(real);
+  assert.ok(frames.length > 0, '真实调用帧仍然保留');
+  assert.match(frames[0], /crash-observability\.test\.js:\d+:\d+\)?$/);
+  const text = frames.join('\n');
+  for (const piece of ['6222020000000001', 'secret-account', 'customerName']) {
+    assert.equal(text.includes(piece), false, `调用帧不应包含正文里的「${piece}」`);
+  }
+
+  // 没有消息：首行只有类型名。
+  const bare = new TypeError('');
+  assert.match(errorFrameLines(bare)[0], /crash-observability\.test\.js/);
+  // stack 开头找不到消息原文（消息后来被改过，或 stack 被改写）：分不清正文与调用帧，一帧都不取。
+  const changed = new Error('原消息\n    at leaked (/data/secret.js:1:1)');
+  assert.ok(changed.stack.includes('leaked'), 'stack 在首次读取时生成，此后不随消息变化');
+  changed.message = '改过的消息';
+  assert.deepEqual(errorFrameLines(changed), []);
+  const emptied = new Error('原消息\n    at leaked (/data/secret.js:1:1)');
+  assert.ok(emptied.stack.includes('leaked'));
+  emptied.message = '';
+  assert.deepEqual(errorFrameLines(emptied), []);
+  assert.deepEqual(errorFrameLines({ message: 'x', stack: 'at leaked (/data/secret.js:1:1)\n    at f (src/a.js:1:1)' }), []);
+  assert.deepEqual(errorFrameLines({ message: 5, stack: 'Error\n    at f (src/a.js:1:1)' }), []);
+  assert.deepEqual(errorFrameLines({ message: 'x' }), []);
 });
 
 test('旁听回调自身不抛错：抛出值没有原型、取属性会抛错或不是对象时只记固定摘要', () => {
@@ -248,7 +280,42 @@ test('会话标记：只清除本进程写入的标记；内容损坏也视为�
   const next = beginSession({ ...base, pid: 3, version: 'v' });
   assert.deepEqual(next.previous, { corrupted: true });
   assert.equal(records[0].message, '上次运行未正常结束');
-  assert.match(records[0].details.join('\n'), /期间没有新增崩溃转储/);
+  // 标记损坏时不知道上次何时启动，不把任何转储算到它头上。
+  assert.match(records[0].details.join('\n'), /未统计崩溃转储/);
+});
+
+test('补记异常退出时用首次发现时保存的转储摘要：后面会话产生的转储不重复算到前面的会话头上', (t) => {
+  const userData = tempDir(t);
+  const dumps = path.join(userData, 'Crashpad');
+  fs.mkdirSync(dumps, { recursive: true });
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+  const records = [];
+  let logWritable = false;
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: dumps, stderr: { write() {} },
+    appendRecord: (record) => { if (!logWritable) throw new Error('日志目录不可写'); records.push(record); } };
+  const writeDump = (name, iso) => {
+    fs.writeFileSync(path.join(dumps, name), 'd'.repeat(2048));
+    fs.utimesSync(path.join(dumps, name), new Date(iso), new Date(iso));
+  };
+  // 会话 A：崩溃，期间产生 a.dmp。
+  beginSession({ ...base, pid: 1, version: 'v', now: () => new Date('2026-12-01T01:00:00.000Z') });
+  writeDump('a.dmp', '2026-12-01T02:00:00.000Z');
+  // 会话 B：启动时发现 A，但日志写不进去；B 自己也崩溃，期间产生 b.dmp。
+  beginSession({ ...base, pid: 2, version: 'v', now: () => new Date('2026-12-02T01:00:00.000Z') });
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerPath, 'utf8')).unreported,
+    [{ pid: 1, version: 'v', startedAt: '2026-12-01T01:00:00.000Z', dumpCount: 1, dumps: [{ fileName: 'a.dmp', sizeBytes: 2048 }] }]);
+  writeDump('b.dmp', '2026-12-02T02:00:00.000Z');
+  // 会话 C：日志恢复，补记 A 与 B。
+  logWritable = true;
+  beginSession({ ...base, pid: 3, version: 'v', now: () => new Date('2026-12-03T01:00:00.000Z') });
+  assert.equal(records.length, 2);
+  const [a, b] = records.map((record) => record.details.join('\n'));
+  assert.match(a, /上次进程号：1/);
+  assert.match(a, /期间新增崩溃转储 1 个：a\.dmp（2 KB）/);
+  assert.doesNotMatch(a, /b\.dmp/, '会话 B 期间的转储不算到会话 A 头上');
+  assert.match(b, /上次进程号：2/);
+  assert.match(b, /期间新增崩溃转储 1 个：b\.dmp（2 KB）/);
+  assert.doesNotMatch(b, /a\.dmp/);
 });
 
 test('finish：退出码 0 或拿不到退出码时清除标记；非零退出保留并记下退出码，下次启动照常记录', (t) => {

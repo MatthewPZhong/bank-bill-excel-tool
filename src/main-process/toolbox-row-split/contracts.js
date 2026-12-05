@@ -91,6 +91,12 @@ function assertDiskSpace(directory, reserve = 0) {
     '磁盘可用空间不足，未继续按行拆分', 'TOOLBOX_ROWS_DISK_BUDGET');
 }
 
+const CSV_MATERIALIZED_BUDGET = Object.freeze({
+  maxBytes: ROWS_BUDGETS.maxMaterializedSourceBytes,
+  code: 'TOOLBOX_ROWS_SOURCE_BUDGET',
+  message: 'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试'
+});
+
 function assertSourceBudget(filePath) {
   // BIFF（XLS）reader 会把原始表整份读入；XLSX 与 CSV（v3.2.26 起分块读取，见 csv-pass.js）使用流式 reader。
   // 在 reader 分配前限制外部 Buffer，Worker 自身另有 V8 堆硬上限。
@@ -102,9 +108,9 @@ function assertSourceBudget(filePath) {
       'XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
       'TOOLBOX_ROWS_SOURCE_BUDGET');
   } else if (kind === 'csv' && !willStreamToolboxCsv(filePath)) {
-    assert(fs.statSync(filePath).size <= ROWS_BUDGETS.maxMaterializedSourceBytes,
-      'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
-      'TOOLBOX_ROWS_SOURCE_BUDGET');
+    // 这里只是提前拒绝；实际读取时 openToolboxCsvPass 按 csvMaterializedBudget 再核对一次（见 cache.js）。
+    assert(fs.statSync(filePath).size <= CSV_MATERIALIZED_BUDGET.maxBytes,
+      CSV_MATERIALIZED_BUDGET.message, CSV_MATERIALIZED_BUDGET.code);
   }
 }
 
@@ -182,4 +188,4 @@ function validateRowsResult(result) {
 
 module.exports = { ROWS_ACTION, ROWS_BUDGETS, MAX_ROW_SPLIT_FILES, rowsError, assert, exactKeys,
   planRowCounts, partRange, buildRowTargets, sha256, jsonBytes, assertDiskSpace, publicResult,
-  assertResultBudget, assertSourceBudget, validatePlan, writePrivateJson, readPrivateJson, validateRowsResult };
+  assertResultBudget, assertSourceBudget, CSV_MATERIALIZED_BUDGET, validatePlan, writePrivateJson, readPrivateJson, validateRowsResult };

@@ -8,7 +8,7 @@ const { streamToolboxTables, TOOLBOX_SHEET_STRATEGIES } = require('../toolbox-fo
 const { assertUniqueSplitHeaders } = require('../toolbox-format-operations');
 const { assertSourcesFresh } = require('../toolbox-background/generation-core');
 const { encodePayload, decodeHeaderPayload, decodeRowPayload, decodeStylePayload, sha256FileSync } = require('../toolbox-background/route-db-contract');
-const { ROWS_BUDGETS, assert, rowsError, assertDiskSpace, assertSourceBudget, writePrivateJson, readPrivateJson } = require('./contracts');
+const { ROWS_BUDGETS, CSV_MATERIALIZED_BUDGET, assert, rowsError, assertDiskSpace, assertSourceBudget, writePrivateJson, readPrivateJson } = require('./contracts');
 const { toolboxReaderOptions, sqliteCacheKiB, checkExecutionMemory } = require('../background-execution/execution-memory-options');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
 
@@ -85,7 +85,8 @@ async function createSealedCache(plan, signal, resourceObserver = () => {}, poll
     assertSourcesFresh([plan.source]);
     const summary = await streamToolboxTables(plan.source.filePath, {
       strategy: TOOLBOX_SHEET_STRATEGIES.SPLIT,
-      readerOptions: { ...toolboxReaderOptions(memoryConfig, plan.privateDirectory), expectedInputKind: inputKind },
+      readerOptions: { ...toolboxReaderOptions(memoryConfig, plan.privateDirectory), expectedInputKind: inputKind,
+        csvMaterializedBudget: CSV_MATERIALIZED_BUDGET },
       sourceRegistryResolver: resolver,
       cancelToken: { get cancelled() { return Boolean(signal && signal.aborted); } },
       onHeader(info) {

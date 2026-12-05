@@ -119,7 +119,7 @@ function yieldToEventLoop() {
 
 class ToolboxCsvPass {
   // rows 为数组：已整文件读入（低内存档、开关关闭或回退）；rows 为 null：扫描时分块读取。
-  constructor({ filePath, rows, sourceRegistry, maxRowBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES }) {
+  constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES }) {
     this.filePath = filePath;
     this.sourceFile = path.basename(filePath);
     this.format = 'csv';
@@ -127,6 +127,8 @@ class ToolboxCsvPass {
     this.streaming = rows === null;
     this.chunkBytes = chunkBytes;
     this.maxRowBytes = maxRowBytes;
+    // 分块读取时单条记录的读取预算（调用方传了 maxRowBytes 才有，如按行拆分）；undefined 表示不限制。
+    this.streamRecordBudgetBytes = streamRecordBudgetBytes;
     this.sourceRegistry = sourceRegistry;
     this.sourceRegistryId = sourceRegistry.sourceRegistryId;
     this.closed = false;
@@ -280,7 +282,18 @@ class ToolboxCsvPass {
       } catch (error) {
         throw readFailure(error);
       }
-      const parser = createCsvRowParser({ onRow: emitRow });
+      // 单条记录的读取预算：记录还在累积时就拒绝，不等整条读完（未闭合的引号、没有换行的超长内容会让
+      //   一条记录吞掉文件的剩余部分）。按字符计的记录上限与按字节计的缓冲上限口径一致：
+      //   UTF-8 每个 UTF-16 码元至多 3 字节，缓冲超过 3 倍预算时字符数必然超过预算。
+      const recordBudget = this.streamRecordBudgetBytes;
+      const rejectRecord = () => {
+        throw Object.assign(new FileValidationError('EXECUTION_ROW_MEMORY_LIMIT',
+          '当前 CSV 单行内容超过本次读取预算，请检查文件中是否有未闭合的引号或缺失的换行后重试'), {
+          detailLines: [`单行读取预算约 ${Math.max(1, Math.round(recordBudget / (1024 * 1024)))} MiB。`]
+        });
+      };
+      const parser = createCsvRowParser({ onRow: emitRow,
+        ...(recordBudget !== undefined ? { maxRecordChars: recordBudget, onRecordTooLong: rejectRecord } : {}) });
       let buffer = Buffer.allocUnsafe(this.chunkBytes);
       let filled = 0;
       // 缓冲开头已确认不含 ASCII 字节的长度：切开后留下的余量必然不含 ASCII，找边界时不再重复扫描。
@@ -290,6 +303,8 @@ class ToolboxCsvPass {
       let atStart = true;
       while (remaining > 0) {
         // 整个缓冲区里没有任何 ASCII 字节（没有逗号、换行）时扩容后继续读，直到出现可以切开的位置。
+        //   有单条记录预算时先核对：还没切开的内容已经超过预算就不再扩容。
+        if (recordBudget !== undefined && filled > recordBudget * 3) rejectRecord();
         if (filled === buffer.length) {
           const grown = Buffer.allocUnsafe(buffer.length * 2);
           buffer.copy(grown, 0, 0, filled);
@@ -398,6 +413,14 @@ async function openToolboxCsvPass(filePath, options = {}) {
   // 普通档且扩展名确为 .csv、内容不是 Excel 容器时分块读取；其余情形（低内存档、开关关闭、空文件、
   //   打不开、伪装成 csv 的 Excel 文件）沿用整文件读取，结果与报错同旧版。
   const streamable = options.csvMaxSourceBytes === undefined && willStreamToolboxCsv(absolutePath);
+  // 普通档没能分块读取、只能整份读入时的文件大小上限（按行拆分传入）：以这里实际选定的读取方式为准，
+  //   不依赖调用方先前的探测结果（两次探测之间文件或读取结果可能不同）。
+  const materializedBudget = options.csvMaterializedBudget;
+  if (!streamable && options.csvMaxSourceBytes === undefined && materializedBudget) {
+    let size;
+    try { size = fs.statSync(absolutePath).size; } catch (_error) { size = 0; /* 读取失败由下面的 reader 按原样报告 */ }
+    if (size > materializedBudget.maxBytes) throw new FileValidationError(materializedBudget.code, materializedBudget.message);
+  }
   const rows = streamable ? null : (options.csvMaxSourceBytes === undefined
     ? readLegacyCsvRowsAllowEmpty(absolutePath)
     : readCsvRowsWithinBudget(absolutePath, options.csvMaxSourceBytes));
@@ -410,6 +433,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
     rows,
     sourceRegistry,
     maxRowBytes: options.csvMaxSourceBytes === undefined ? undefined : options.maxRowBytes,
+    ...(streamable && Number.isSafeInteger(options.maxRowBytes) && options.maxRowBytes > 0
+      ? { streamRecordBudgetBytes: options.maxRowBytes } : {}),
     ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
       ? { chunkBytes: options.csvStreamChunkBytes } : {})
   });

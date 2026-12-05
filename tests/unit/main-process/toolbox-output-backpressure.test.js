@@ -259,8 +259,12 @@ async function scanXlsx(xml, chunkSize, extra = {}) {
     sheet: { name: 'S', sheetIndex: 0, state: 'visible' },
     sourceFile: 'fixture.xlsx',
     sourceRegistry: registry,
-    sharedStrings: [],
-    onRow: (row) => { rows.push(row.cells.map((cell) => cell.rawLexicalValue)); if (extra.onRowSeen) extra.onRowSeen(rows.length); },
+    sharedStrings: extra.sharedStrings || [],
+    onRow: (row) => {
+      rows.push(extra.keepRows === false ? null : row.cells.map((cell) => cell.rawLexicalValue));
+      if (extra.onRowSeen) extra.onRowSeen(rows.length);
+      if (extra.onRow) extra.onRow(row, registry);
+    },
     ...(extra.afterBatch ? { afterBatch: extra.afterBatch } : {})
   });
   return { summary: { rowCount: summary.rowCount, explicitCellCount: summary.explicitCellCount }, rows, chunkCount: chunks.length };
@@ -296,6 +300,93 @@ test('XLSX 扫描：钩子同步抛错或 Promise 拒绝都使扫描以该错误
   let calls = 0;
   await assert.rejects(scanXlsx(xml, 256, { afterBatch: () => { calls += 1; return calls === 3 ? Promise.reject(boom) : undefined; } }), { code: 'ENOSPC' });
   assert.equal(calls, 3, '失败后不再读取后续块');
+});
+
+test('XLSX 扫描：一个解压块内部按小段调用钩子，块内也能暂停、失败，结果与整块处理相同', async () => {
+  const xml = sheetXml(400);
+  const bytes = Buffer.byteLength(xml, 'utf8');
+  const baseline = await scanXlsx(xml, bytes);
+  assert.equal(baseline.chunkCount, 1);
+  let seen = 0;
+  let calls = 0;
+  const seenAtCall = [];
+  const deltas = [];
+  const waited = await scanXlsx(xml, bytes, {
+    onRowSeen: (count) => { seen = count; },
+    afterBatch: () => {
+      calls += 1;
+      seenAtCall.push(seen);
+      if (calls % 3 !== 0) return undefined;
+      const before = seen;
+      return sleep(1).then(() => { deltas.push(seen - before); });
+    }
+  });
+  assert.equal(calls, Math.ceil(bytes / 1024), '每 1024 字节的工作表 XML 调用一次');
+  assert.ok(calls > 20);
+  // 两次调用之间交付的行数有界（每行约 80 字节），不再是整块 400 行。
+  const steps = seenAtCall.map((count, index) => count - (index ? seenAtCall[index - 1] : 0));
+  assert.ok(Math.max(...steps) <= 20, `两次钩子之间最多 ${Math.max(...steps)} 行`);
+  assert.ok(deltas.length >= 5 && deltas.every((delta) => delta === 0), '块内等待期间不应有新行回调');
+  assert.deepEqual(waited.rows, baseline.rows);
+  assert.deepEqual(waited.summary, baseline.summary);
+
+  // 流在块内等待期间已经结束：仍处理完余下的小段再收尾。
+  const drained = await scanXlsx(xml, bytes, { makeStream: drainedStream, afterBatch: () => sleep(1) });
+  assert.deepEqual(drained.rows, baseline.rows);
+
+  // 块内的钩子拒绝或同步抛错：扫描以该错误失败，不再处理余下的小段。
+  const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  for (const failing of [() => Promise.reject(boom), () => { throw boom; }]) {
+    let failCalls = 0;
+    let rowsAtFailure = 0;
+    let rowsSeen = 0;
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(scanXlsx(xml, bytes, {
+      onRowSeen: (count) => { rowsSeen = count; },
+      afterBatch: () => { failCalls += 1; if (failCalls === 5) { rowsAtFailure = rowsSeen; return failing(); } return undefined; }
+    }), { code: 'ENOSPC' });
+    assert.equal(failCalls, 5);
+    assert.equal(rowsSeen, rowsAtFailure, '失败后不再交付新行');
+    assert.ok(rowsSeen < 400);
+  }
+});
+
+test('XLSX 共享字符串密集的工作表：很短的引用展开成长文本，未写出量仍被水位限制', async () => {
+  // 300 行 × 6 格都引用同一段 3 万字的共享字符串：工作表 XML 只有约 50 KB，写出时展开成约 160 MiB 文本。
+  //   这里用 60 行（约 32 MiB）；按整个解压块检查时第一次检查前会全部积压。
+  const long = '长'.repeat(30000);
+  const ROWS = 60;
+  const COLUMNS = 6;
+  const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+  let body = '<row r="1">' + letters.map((letter, index) => `<c r="${letter}1" t="inlineStr"><is><t>c${index + 1}</t></is></c>`).join('') + '</row>';
+  for (let r = 2; r <= ROWS + 1; r += 1) body += `<row r="${r}">${letters.map((letter) => `<c r="${letter}${r}" t="s"><v>0</v></c>`).join('')}</row>`;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="${NS}"><sheetData>${body}</sheetData></worksheet>`;
+  const high = 2 * 1024 * 1024;
+  let writer = null;
+  let peak = 0;
+  const hook = createOutputBackpressureHook(() => (writer ? [writer] : []), { highWaterBytes: high, lowWaterBytes: 512 * 1024 });
+  await scanXlsx(xml, Buffer.byteLength(xml, 'utf8'), {
+    sharedStrings: [long],
+    keepRows: false,
+    onRow: (row, registry) => {
+      if (!writer) {
+        writer = createToolboxOutputWriter({
+          savePath: path.join(tempDir(), 'dense-out.xlsx'), normalizedHeaders: letters.map((_, index) => `c${index + 1}`), rawHeaderCells: [],
+          sourceRegistryResolver: () => registry, outputBackpressure: true
+        });
+        return;
+      }
+      writer.emitRow(row);
+      peak = Math.max(peak, writer.pendingOutputBytes);
+    },
+    afterBatch: hook
+  });
+  const result = await writer.commitAndValidate();
+  assert.equal(result.dataRowCount, ROWS);
+  // 1024 字节的工作表 XML 至多约 40 个引用，每个展开约 90 KB。
+  const sliceBytes = 40 * 30000 * 3;
+  assert.ok(peak > high, `夹具应当真的越过高水位：${peak}`);
+  assert.ok(peak <= high + 2 * sliceBytes, `未写出量峰值 ${peak} 应不超过高水位加两段（${high + 2 * sliceBytes}）`);
 });
 
 // 所有块与结束标记都已在缓冲里的流：读走最后一块时流即宣告结束，pause 挡不住随后的 end。

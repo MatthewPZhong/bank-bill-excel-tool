@@ -2,6 +2,7 @@
 // 合并表格经真实隔离 worker 生成：Main 原始 prepare / execute + 真实 dispatchLargeSplit（mergeFiles 作业）
 //   + large-split-worker + 真实发布器；csv / xls / 多 sheet xlsx 混合输入，正式 xlsx 回读后与同线程生成的结果逐格比对。
 //   覆盖表头不一致（错误跨 worker 往返）、缺批次上下文与回传字段。
+//   另与改动前的读写方式（CSV 整文件读取、不开启写出反压）直接生成的文件逐格比对，含单元格类型与数字格式。
 //   不覆盖：Electron 主进程内的内存与卡顿（见本机 GUI 实测）、Windows 实机。
 // 用法：node scripts/integration/toolbox-merge-worker.js
 const assert = require('node:assert/strict');
@@ -11,11 +12,44 @@ const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
 const { loadHandlers, setup } = require('../../tests/helpers/toolbox-main-handlers');
 const { dispatchLargeSplit } = require('../../src/main-process/toolbox-large-split-dispatch');
+const { mergeToolboxFilesToXlsx } = require('../../src/main-process/toolbox-merge-io');
+const { setToolboxCsvStreamingEnabled } = require('../../src/backend/toolbox-format/csv-pass');
 
 const HEADER = ['币种', '金额', '备注'];
 const rowsFor = (label, count) => Array.from({ length: count }, (_, index) => [['人民币', '美元'][index % 2], String(index + 1), `${label}-${index + 1}`]);
 const BATCH_CONTEXT = { batchId: 7, batchNumber: 'MERGE-WORKER-1', taskRunId: 'merge-worker-run', taskKey: 'toolbox:merge',
   moduleId: 'toolbox', parentRunId: 'merge-worker-parent', operationKey: 'merge-worker-operation' };
+
+
+// ── 与改动前的读写方式对照 ─────────────────────────────────────────────────────
+// 同线程替身与真实 worker 用的是同一套新读写路径（CSV 分块读取、写出反压），两者一致不能说明输出没有变。
+//   这里另用改动前的方式直接生成一份：CSV 整文件读取（关闭分块读取开关，只影响本线程，worker 线程不受影响）、
+//   不开启写出反压，再与真实 worker 发布的文件逐格比对，保留单元格类型与数字格式，不统一转成字符串。
+async function withLegacyReadWrite(generate) {
+  setToolboxCsvStreamingEnabled(false);
+  try {
+    return await generate();
+  } finally {
+    setToolboxCsvStreamingEnabled(true);
+  }
+}
+function typedCell(cell) {
+  const value = cell.value instanceof Date ? { date: cell.value.toISOString() } : cell.value;
+  return [cell.type, value, cell.numFmt || ''];
+}
+async function readTypedWorkbook(filePath) {
+  const book = new ExcelJS.Workbook();
+  await book.xlsx.readFile(filePath);
+  return book.worksheets.map((sheet) => {
+    const rows = [];
+    sheet.eachRow({ includeEmpty: true }, (row) => {
+      const cells = [];
+      row.eachCell({ includeEmpty: true }, (cell) => cells.push(typedCell(cell)));
+      rows.push(cells);
+    });
+    return { name: sheet.name, state: sheet.state, rows };
+  });
+}
 
 const cleanups = [];
 const checks = [];
@@ -84,6 +118,42 @@ check('csv + xls + 多 sheet xlsx：合并经真实 worker 生成，回读与同
   assert.equal(actual[0].rows.some((row) => String(row[2]).startsWith('hidden-')), false);
   assert.deepEqual(result.warningSummary, baseline.result.warningSummary);
   assert.equal(fs.existsSync(path.dirname(dispatched[0].input.savePath)), false, '发布后临时目录已清理');
+});
+
+check('真实 worker 的合并结果与改动前读写方式生成的文件逐格相同（含类型与数字格式）', async () => {
+  const env = setup((fn) => cleanups.push(fn));
+  const header = ['币种', '金额', '日期', '标记'];
+  const csv = path.join(env.root, 'typed-a.csv');
+  fs.writeFileSync(csv, `\uFEFF${[header, ...Array.from({ length: 30 }, (_, index) => ['人民币', `${index}.50`, '2026-01-02', index % 2 ? 'TRUE' : '00012'])]
+    .map((row) => row.map((cell) => `"${cell}"`).join(',')).join('\r\n')}\r\n`);
+  const xls = path.join(env.root, 'typed-b.xls');
+  const legacyBook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(legacyBook, XLSX.utils.aoa_to_sheet([header, ...Array.from({ length: 30 }, (_, index) => [
+    '美元', index * 1.25, new Date(Date.UTC(2026, 1, 1 + (index % 28))), index % 2 === 0])], { cellDates: true }), '数据');
+  XLSX.writeFile(legacyBook, xls, { bookType: 'biff8' });
+  const xlsx = path.join(env.root, 'typed-c.xlsx');
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('一');
+  sheet.addRow(header);
+  for (let index = 0; index < 30; index += 1) {
+    const row = sheet.addRow(['港币', index * 2.5, new Date(Date.UTC(2026, 2, 1 + (index % 28))), { formula: `B${index + 2}>10`, result: index * 2.5 > 10 }]);
+    row.getCell(2).numFmt = '#,##0.00';
+    row.getCell(3).numFmt = 'yyyy-mm-dd';
+  }
+  await book.xlsx.writeFile(xlsx);
+  const typedEnv = { ...env, inputs: [csv, xls, xlsx] };
+
+  const legacyPath = path.join(env.root, 'legacy-merged.xlsx');
+  await withLegacyReadWrite(() => mergeToolboxFilesToXlsx({ filePaths: typedEnv.inputs, savePath: legacyPath }));
+  const { run, dispatched } = load(typedEnv, { realWorker: true });
+  const { result } = await run('toolbox:merge');
+  assert.equal(result.status, 'success', JSON.stringify(result));
+  assert.equal((await dispatched[0].closed).spawned, true);
+  const typed = await readTypedWorkbook(result.filePath);
+  assert.deepEqual(typed, await readTypedWorkbook(legacyPath));
+  assert.equal(typed[0].rows.length, 1 + 90);
+  const kinds = new Set(typed[0].rows.slice(1).flatMap((row) => row.map((cell) => cell[0])));
+  assert.ok(kinds.size >= 3, `单元格类型种类：${[...kinds].join(',')}`);
 });
 
 check('表头不一致：worker 内的报错跨线程后，消息、明细行与错误代码与同线程一致，不发布', async () => {
