@@ -16,6 +16,11 @@ function identityOf(directory) {
   return { rootDir: directory, realPath: fs.realpathSync(directory), dev: String(stat.dev), ino: String(stat.ino) };
 }
 
+// 目录链接：Windows 普通账户没有创建符号链接的权限，改用联接点（不需要权限；被测逻辑对两者同样按链接处理）。
+function linkDirectory(target, linkPath) {
+  fs.symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
 function directoryIdentity(directory) {
   const stat = fs.statSync(directory, { bigint: true });
   return { dev: String(stat.dev), ino: String(stat.ino) };
@@ -125,7 +130,7 @@ test('暂存根、其上级或中间目录被换成指向别处的符号链接�
     '暂存根被替换'(fixture, emptyDir) {
       const renamed = `${fixture.stagingRoot}-renamed`;
       fs.renameSync(fixture.stagingRoot, renamed);
-      fs.symlinkSync(emptyDir, fixture.stagingRoot, 'dir');
+      linkDirectory(emptyDir, fixture.stagingRoot);
       return path.join(renamed, 'job-1', '平盘银行流水.xlsx');
     },
     // 上级目录改名，原位置换成指向空目录的链接：沿原路径看暂存根“不存在”
@@ -133,7 +138,7 @@ test('暂存根、其上级或中间目录被换成指向别处的符号链接�
       const parent = path.dirname(fixture.stagingRoot);
       const renamed = `${parent}-renamed`;
       fs.renameSync(parent, renamed);
-      fs.symlinkSync(emptyDir, parent, 'dir');
+      linkDirectory(emptyDir, parent);
       return path.join(renamed, 'import-staging', 'job-1', '平盘银行流水.xlsx');
     },
     // 暂存根身份不变，根以下的任务目录换成链接
@@ -141,7 +146,7 @@ test('暂存根、其上级或中间目录被换成指向别处的符号链接�
       const jobDir = path.join(fixture.stagingRoot, 'job-1');
       const renamed = path.join(fixture.stagingRoot, 'job-1-renamed');
       fs.renameSync(jobDir, renamed);
-      fs.symlinkSync(emptyDir, jobDir, 'dir');
+      linkDirectory(emptyDir, jobDir);
       return path.join(renamed, '平盘银行流水.xlsx');
     }
   };
@@ -220,7 +225,7 @@ test('经由符号链接访问的数据目录：链接仍指向计划登记的�
   const fixture = createFixture(t);
   const base = path.dirname(fixture.service.rootDir);
   const alias = path.join(base, 'alias');
-  fs.symlinkSync(path.join(base, 'run-data'), alias, 'dir');
+  linkDirectory(path.join(base, 'run-data'), alias);
   const aliasedRoot = path.join(alias, 'position-reconciliation', 'import-staging');
   fixture.item.managedRootIdentity = { ...fixture.item.managedRootIdentity, rootDir: aliasedRoot };
   fs.rmSync(fixture.stagingRoot, { recursive: true, force: true });
@@ -234,7 +239,7 @@ test('经由符号链接访问的数据目录：链接仍指向计划登记的�
   const otherBase = path.dirname(other.service.rootDir);
   const otherAlias = path.join(otherBase, 'alias');
   fs.mkdirSync(path.join(otherBase, 'elsewhere', 'position-reconciliation'), { recursive: true });
-  fs.symlinkSync(path.join(otherBase, 'elsewhere'), otherAlias, 'dir');
+  linkDirectory(path.join(otherBase, 'elsewhere'), otherAlias);
   other.item.managedRootIdentity = {
     ...other.item.managedRootIdentity, rootDir: path.join(otherAlias, 'position-reconciliation', 'import-staging')
   };

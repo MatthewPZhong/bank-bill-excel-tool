@@ -37,6 +37,22 @@ function collectLogs() {
   return { entries, log: (entry) => entries.push(entry) };
 }
 
+// 目录链接：Windows 普通账户没有创建符号链接的权限，改用联接点（不需要权限；被测逻辑对两者同样按链接处理）。
+function linkDirectory(target, linkPath) {
+  fs.symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+// 文件链接没有不需要权限的替代方式：Windows 上缺少权限时返回 false，调用方只跳过依赖它的断言。
+function tryLinkFile(target, linkPath) {
+  try {
+    fs.symlinkSync(target, linkPath, 'file');
+    return true;
+  } catch (error) {
+    if (process.platform === 'win32' && error && error.code === 'EPERM') return false;
+    throw error;
+  }
+}
+
 function positionRunRoot(userDataDir) {
   return path.join(userDataDir, 'run-data', 'position-reconciliation');
 }
@@ -145,11 +161,13 @@ test('第一段：侧库路径上是目录时不递归删除；是符号链接�
   fs.writeFileSync(path.join(root, 'position-data.sqlite', 'inner.txt'), 'keep');
   const outside = path.join(userDataDir, 'outside.sqlite');
   fs.writeFileSync(outside, 'outside');
-  fs.symlinkSync(outside, path.join(root, 'position-data.sqlite-wal'));
+  const linked = tryLinkFile(outside, path.join(root, 'position-data.sqlite-wal'));
   const logs = collectLogs();
 
   const result = purgePositionLegacySideDatabase({ userDataDir, ...settingsStore(), log: logs.log });
-  assert.deepEqual(result, { settingsCleared: 0, filesRemoved: 1, failures: ['file=position-data.sqlite code=not-a-file'] });
+  assert.deepEqual(result, {
+    settingsCleared: 0, filesRemoved: linked ? 1 : 0, failures: ['file=position-data.sqlite code=not-a-file']
+  });
   assert.equal(fs.readFileSync(path.join(root, 'position-data.sqlite', 'inner.txt'), 'utf8'), 'keep');
   assert.equal(fs.existsSync(path.join(root, 'position-data.sqlite-wal')), false);
   assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
@@ -160,13 +178,13 @@ test('第一段：平盘运行数据目录或其上级是符号链接时不删�
     // run-data/position-reconciliation 本身是链接
     direct(userDataDir, target) {
       fs.mkdirSync(path.join(userDataDir, 'run-data'));
-      fs.symlinkSync(target, positionRunRoot(userDataDir), 'dir');
+      linkDirectory(target, positionRunRoot(userDataDir));
       return target;
     },
     // 上级 run-data 是链接：lstat 最后一级看到的是真实目录，只有真实路径比对能发现
     parent(userDataDir, target) {
       fs.mkdirSync(path.join(target, 'position-reconciliation'));
-      fs.symlinkSync(target, path.join(userDataDir, 'run-data'), 'dir');
+      linkDirectory(target, path.join(userDataDir, 'run-data'));
       return path.join(target, 'position-reconciliation');
     }
   };
@@ -235,7 +253,7 @@ test('第二段：暂存目录或其上级是符号链接时拒绝删除，链�
   fs.mkdirSync(directTarget);
   fs.writeFileSync(path.join(directTarget, 'precious.txt'), 'keep');
   fs.mkdirSync(positionRunRoot(direct), { recursive: true });
-  fs.symlinkSync(directTarget, path.join(positionRunRoot(direct), 'import-staging'), 'dir');
+  linkDirectory(directTarget, path.join(positionRunRoot(direct), 'import-staging'));
   const directLogs = collectLogs();
   assert.deepEqual(
     purgePositionLegacyImportStaging({ userDataDir: direct, log: directLogs.log }),
@@ -250,7 +268,7 @@ test('第二段：暂存目录或其上级是符号链接时拒绝删除，链�
   fs.mkdirSync(path.join(parentTarget, 'import-staging'), { recursive: true });
   fs.writeFileSync(path.join(parentTarget, 'import-staging', 'precious.txt'), 'keep');
   fs.mkdirSync(path.join(parent, 'run-data'));
-  fs.symlinkSync(parentTarget, positionRunRoot(parent), 'dir');
+  linkDirectory(parentTarget, positionRunRoot(parent));
   assert.deepEqual(
     purgePositionLegacyImportStaging({ userDataDir: parent }),
     { removed: false, failures: ['dir=import-staging code=not-a-plain-directory'] }
