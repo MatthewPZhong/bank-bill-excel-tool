@@ -416,6 +416,21 @@ test('写出反压下的单行上限：文本总量超过上限的行在写出�
   unlimited.emitRow(wide);
   assert.equal((await unlimited.commitAndValidate()).dataRowCount, 1);
 
+  // 表头是每个 Sheet 都要同步写出的一整行：超限时在创建输出流之前拒绝，不留下半个文件。
+  const wideHeaders = [text, text, text];
+  const headerPath = path.join(dir, 'header.xlsx');
+  assert.throws(() => createToolboxOutputWriter(options('header.xlsx', {
+    normalizedHeaders: wideHeaders, rawHeaderCells: wideHeaders.map((value, index) => ({ ...plainCell(index, value), sourceFile: 'source.csv', sourceSheet: 'CSV' })),
+    outputBackpressure: true, maxRowChars: 1000
+  })), (error) => {
+    assert.equal(error.code, 'TOOLBOX_OUTPUT_ROW_LIMIT');
+    assert.deepEqual(error.detailLines, ['单行文本上限：1000 字符', '来源：source.csv', 'Sheet：CSV', '位置：表头第 3 列']);
+    return true;
+  });
+  assert.equal(fs.existsSync(headerPath), false, '超限的表头不创建输出文件');
+  const plainHeader = createToolboxOutputWriter(options('header-plain.xlsx', { normalizedHeaders: wideHeaders, maxRowChars: 1000 }));
+  assert.equal((await plainHeader.commitAndValidate()).dataRowCount, 0);
+
   assert.equal(OUTPUT_BACKPRESSURE_MAX_ROW_CHARS, 4 * 1024 ** 2);
   assert.throws(() => createToolboxOutputWriter(options('bad.xlsx', { outputBackpressure: true, maxRowChars: 0 })), TypeError);
 });
@@ -694,6 +709,38 @@ test('按字段值导出：输出超过高水位的分块读取 CSV，开启反�
   assert.deepEqual([bounded.matchedCount, bounded.inputDataRowCount], [plain.matchedCount, plain.inputDataRowCount]);
   assert.equal(bounded.matchedCount, 60000);
   assert.deepEqual(await readSheets(bounded.savePath), await readSheets(plain.savePath));
+});
+
+test('短行密集的 CSV：一块读取解析出几十万行，块内分段检查使未写出量不超过高水位太多', async () => {
+  const dir = tempDir();
+  const source = path.join(dir, 'dense.csv');
+  const ROWS = 200000;
+  fs.writeFileSync(source, 'H\n' + 'x\n'.repeat(ROWS)); // 约 400 KB，整个文件不到一块
+  const pass = await openToolboxCsvPass(source, {});
+  assert.equal(pass.streaming, true);
+  let writer = null;
+  let peak = 0;
+  const hook = createOutputBackpressureHook(() => (writer ? [writer] : []));
+  await pass.scanSheet(0, {
+    onRow: (row) => {
+      if (!writer) {
+        writer = createToolboxOutputWriter({
+          savePath: path.join(dir, 'dense.xlsx'), normalizedHeaders: ['H'], rawHeaderCells: [],
+          sourceRegistryResolver: () => pass.sourceRegistry, outputBackpressure: true
+        });
+        return;
+      }
+      writer.emitRow(row);
+      peak = Math.max(peak, writer.pendingOutputBytes);
+    },
+    afterBatch: hook
+  });
+  pass.close();
+  const result = await writer.commitAndValidate();
+  assert.equal(result.dataRowCount, ROWS);
+  assert.ok(peak > OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES, `夹具应当真的越过高水位：${peak}`);
+  // 一段 16 Ki 字符至多约 8000 行，每行展开约 90 字节。
+  assert.ok(peak <= OUTPUT_BACKPRESSURE_HIGH_WATER_BYTES + 2 * 1024 ** 2, `未写出量峰值 ${peak} 应不超过高水位加一段`);
 });
 
 test('多文件导出与合并：开启反压后各输出内容同未开启，字段不存在时仍整批失败并清理', async () => {

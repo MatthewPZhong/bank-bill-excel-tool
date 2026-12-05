@@ -239,9 +239,10 @@
       //   取代原生 window.alert（无前端页面、无法预览、样式不一致）。
       //   createAlertDialog 按 innerHTML 渲染 → message/明细经 escapeHtml + <br> 拼装防注入/正确换行；
       //   点「确认」后回到工具箱主弹框。
-      //   日志：界面上的失败文案与明细可能带字段名、取值、表头、文件与工作表名，只显示、不上报。合并与拆分导出的
-      //   失败由主进程按固定分类记录（main.js 的 reportToolboxFailure），这里不再上报；主进程没有记录的失败
-      //   （读取失败、调用异常、界面自身的校验）传 logReport，只上报固定原因与错误代码。成功提示不上报。
+      //   日志：界面上的失败文案与明细可能带字段名、取值、表头、文件与工作表名，只显示、不上报。失败提示传
+      //   logReport，只上报固定原因、错误代码与明细行数。合并与拆分导出的失败多数已由主进程按固定分类记录
+      //   （main.js 的 reportToolboxFailure），但执行前就被任务框架拒绝的失败（如冻结的源文件已变化）不经过它，
+      //   界面分不清这两类，所以这里一律补一条固定分类的记录。成功提示不上报。
       function toolboxFailureLog(reason, result = null) {
         const code = result && typeof result.code === 'string' && /^[A-Za-z0-9_.$:-]{1,80}$/.test(result.code) ? result.code : '';
         const lineCount = result && Array.isArray(result.detailLines) ? result.detailLines.length : 0;
@@ -319,7 +320,7 @@
             return;
           }
           setToolboxStatus('合并失败', 'error');
-          showToolboxAlert(result.message || '合并失败', { lines: result.detailLines });
+          showToolboxAlert(result.message || '合并失败', { lines: result.detailLines, logReport: toolboxFailureLog('合并失败', result) });
         } catch (error) {
           if (!live(generation)) return;
           setToolboxStatus('合并失败', 'error');
@@ -374,7 +375,7 @@
           }
           if (result.status !== 'success') {
             setToolboxStatus('拆分失败', 'error');
-            showToolboxAlert(result.message || '拆分失败', { lines: result.detailLines });
+            showToolboxAlert(result.message || '拆分失败', { lines: result.detailLines, logReport: toolboxFailureLog('拆分失败', result) });
             return;
           }
           setToolboxStatus('拆分完成', 'success');

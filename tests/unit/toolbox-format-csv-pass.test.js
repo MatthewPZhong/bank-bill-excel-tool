@@ -7,7 +7,9 @@ const path = require('node:path');
 const test = require('node:test');
 const { FileValidationError } = require('../../src/backend/file-service/common');
 const { readRows } = require('../../src/backend/file-service/readers');
-const { CSV_STREAM_CHUNK_BYTES, setToolboxCsvStreamingEnabled } = require('../../src/backend/toolbox-format/csv-pass');
+const {
+  CSV_AFTER_BATCH_SLICE_CHARS, CSV_STREAM_CHUNK_BYTES, CSV_STREAM_DEFAULT_RECORD_CHARS, setToolboxCsvStreamingEnabled
+} = require('../../src/backend/toolbox-format/csv-pass');
 const {
   CSV_SHEET_NAME,
   TOOLBOX_PROJECTION_PROFILES,
@@ -377,9 +379,9 @@ test('分块读取的取消：扫描中置位后抛专用错误，之后可重�
   pass.close();
 });
 
-test('超过一块的无 ASCII 字段读完后，后续每批仍按标准块长交付，不随扩容后的缓冲放大', async () => {
+test('超过一块的无 ASCII 字段读完后，后续每批仍按标准块长交付', async () => {
   const chunk = 64;
-  const giant = '长'.repeat(700); // 2100 字节、没有任何 ASCII 字节：缓冲要扩容到 4096 才切得开
+  const giant = '长'.repeat(700); // 2100 字节、没有任何 ASCII 字节，跨 30 多块
   const tailRows = 600;
   const content = `H\n${giant}\n${'a,1\n'.repeat(tailRows)}`;
   const filePath = createCsv('oversized-field.csv', content);
@@ -401,13 +403,12 @@ test('超过一块的无 ASCII 字段读完后，后续每批仍按标准块长�
   });
   assert.equal(rows, tailRows + 2);
   assert.ok(giantAt > 0 && deltas.length > 10);
-  // 每行 4 字节，一块 64 字节最多 16 行；扩容后的缓冲若不缩回，一批会有上千行。
+  // 每行 4 字节，一块 64 字节最多 16 行。
   assert.ok(Math.max(...deltas) <= chunk / 4 + 1, `超长字段之后单批最多 ${Math.max(...deltas)} 行`);
   pass.close();
 });
 
 test('跨很多块的无 ASCII 字段：读出内容与整文件读取相同', async () => {
-  // 找切分点时只扫描新读入的区间（lastAsciiBoundary 的 floor，见 csv-row-parser.test.js）；这里核对结果不变。
   const giant = '长'.repeat(40000); // 120000 字节，块长 64 时跨约 1900 块
   const filePath = createCsv('long-field.csv', `H\n${giant}\n尾,1\n`);
   const baselinePass = await openMaterialized(filePath);
@@ -445,7 +446,7 @@ test('分块读取的单行读取预算：未闭合的引号或没有换行的�
   assert.ok(noAsciiBatches <= Math.ceil((budget * 3) / chunk) + 3, `读了 ${noAsciiBatches} 块`);
   noAsciiPass.close();
 
-  // 预算内的文件不受影响；不传 maxRowBytes 时不限制（与改动前相同）。
+  // 预算内的文件不受影响；不传 maxRowBytes 时用默认上限（远高于这里的内容）。
   const normal = createCsv('normal.csv', `H1,H2\n${'值,"多行\n备注"\n'.repeat(500)}`);
   const baselinePass = await openMaterialized(normal);
   const expected = await scanValues(baselinePass);
@@ -455,7 +456,7 @@ test('分块读取的单行读取预算：未闭合的引号或没有换行的�
   bounded.close();
   const unbounded = await openToolboxCsvPass(unterminated, { csvStreamChunkBytes: chunk });
   const all = await scanValues(unbounded);
-  assert.equal(all.rows.length, 3, '不设预算时未闭合的引号仍按旧规则并成一个字段');
+  assert.equal(all.rows.length, 3, '默认上限内未闭合的引号仍按旧规则并成一个字段');
   unbounded.close();
 });
 
@@ -465,11 +466,25 @@ test('整读预算在读取入口执行：没能分块读取的 CSV 超过调用
   const partialOle = Buffer.concat([Buffer.from([0xD0, 0xCF, 0x11, 0xE0]), Buffer.from('a,b\n'.repeat(100))]);
   const big = createCsv('partial-ole-big.csv', partialOle);
   await assert.rejects(openToolboxCsvPass(big, { csvMaterializedBudget: budget }), { code: budget.code, message: budget.message });
-  // 上限内的同类文件仍交给旧 reader 按原样处理（读出内容或报它自己的错误，都不是预算错误）。
+  // 上限内的同类文件：带上限的读取不把它交给按路径、没有上限的旧读取，按内容与扩展名不一致拒绝。
   const small = createCsv('partial-ole-small.csv', partialOle.subarray(0, 32));
-  const smallOutcome = await openToolboxCsvPass(small, { csvMaterializedBudget: budget }).then((opened) => { const { streaming } = opened; opened.close(); return { streaming }; }, (error) => ({ code: error.code }));
-  assert.notEqual(smallOutcome.code, budget.code);
-  assert.notEqual(smallOutcome.streaming, true, '这类文件不分块读取');
+  const originalReadFile = fs.readFileSync;
+  const pathReads = [];
+  fs.readFileSync = function spied(target, ...rest) { pathReads.push(target); return originalReadFile.call(fs, target, ...rest); };
+  try {
+    await assert.rejects(openToolboxCsvPass(small, { csvMaterializedBudget: budget }),
+      { code: 'FILE_READ', message: '文件内容与扩展名不一致或文件已损坏，请重新导入' });
+    // 打不开的路径直接报读取失败，同样不按路径重读。
+    await assert.rejects(openToolboxCsvPass(path.join(path.dirname(small), 'missing.csv'), { csvMaterializedBudget: budget }),
+      { code: 'FILE_READ', message: '文件为空或不可读，请重新导入' });
+    await assert.rejects(openToolboxCsvPass(path.dirname(small) + path.sep + 'dir.csv', { csvMaterializedBudget: budget }), { code: 'FILE_READ' });
+  } finally {
+    fs.readFileSync = originalReadFile;
+  }
+  assert.deepEqual(pathReads, [], '带上限的整读不按路径读取文件');
+  // 不带上限的调用方不变：同一份文件仍交给旧读取。
+  const legacyOutcome = await openToolboxCsvPass(small, {}).then((opened) => { const { streaming } = opened; opened.close(); return { streaming }; }, (error) => ({ code: error.code }));
+  assert.notEqual(legacyOutcome.streaming, true, '这类文件不分块读取');
   // 能分块读取的文件不受这个上限约束；低内存档沿用自己的上限。
   const plain = createCsv('plain.csv', 'a,b\n'.repeat(100));
   const pass = await openToolboxCsvPass(plain, { csvMaterializedBudget: budget });
@@ -534,6 +549,82 @@ test('整读预算作用于实际读取的字节数：取大小之后文件变�
     fs.statSync = originalStat;
     setToolboxCsvStreamingEnabled(true);
   }
+});
+
+test('分块解码与整文件解码逐字符相同：随机字节（含截断与非法的 UTF-8 序列、GBK）在任意块长下读出的内容不变', async () => {
+  const pool = [0x0A, 0x0D, 0x22, 0x2C, 0x41, 0x80, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xE4, 0xB8, 0xAD, 0xED, 0xA0, 0xEF, 0xBB, 0xBF,
+    0xBD, 0xF0, 0x90, 0x8F, 0xF4, 0xF5, 0xFF, 0xD6, 0xD0];
+  let seed = 20261204;
+  const next = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  for (let round = 0; round < 60; round += 1) {
+    const bytes = Buffer.alloc(1 + Math.floor(next() * 90));
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = pool[Math.floor(next() * pool.length)];
+    // 开头不能像 Excel 容器（否则不分块读取）。
+    if (bytes[0] === 0xD0 || bytes[0] === 0x50) bytes[0] = 0x41;
+    const filePath = createCsv(`fuzz-${round}.csv`, bytes);
+    const baselinePass = await openMaterialized(filePath);
+    const expected = await scanValues(baselinePass);
+    baselinePass.close();
+    for (const chunk of [1, 2, 3, 4, 7, 64]) {
+      const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: chunk });
+      assert.equal(pass.streaming, true);
+      assert.deepEqual(await scanValues(pass), expected, `${bytes.toString('hex')} 块长 ${chunk}`);
+      pass.close();
+    }
+  }
+});
+
+test('没有给单行预算的调用方（拆分导出、合并）用默认上限：没有换行的超长内容在累积过程中被拒绝', async () => {
+  assert.equal(CSV_STREAM_DEFAULT_RECORD_CHARS, 16 * 1024 * 1024);
+  // 约 51 MiB、没有任何 ASCII 字节也没有换行的内容（1700 万个汉字）。
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-format-csv-'));
+  tempDirectories.push(directory);
+  const filePath = path.join(directory, 'endless.csv');
+  const piece = Buffer.from('长'.repeat(1024 * 1024));
+  const fd = fs.openSync(filePath, 'w');
+  try {
+    fs.writeSync(fd, 'H\n');
+    for (let index = 0; index < 17; index += 1) fs.writeSync(fd, piece);
+  } finally { fs.closeSync(fd); }
+  const pass = await openToolboxCsvPass(filePath, {});
+  assert.equal(pass.streaming, true);
+  let rows = 0;
+  const before = process.memoryUsage().arrayBuffers;
+  let peakBuffers = 0;
+  await assert.rejects(pass.scanSheet(0, {
+    onRow: () => { rows += 1; },
+    afterBatch: () => { peakBuffers = Math.max(peakBuffers, process.memoryUsage().arrayBuffers - before); }
+  }), (error) => {
+    assert.equal(error.code, 'EXECUTION_ROW_MEMORY_LIMIT');
+    assert.deepEqual(error.detailLines, ['单行读取预算约 16 MiB。']);
+    return true;
+  });
+  assert.equal(rows, 1, '超限之前的行照常交付');
+  // 读取缓冲固定为一块：此前没有 ASCII 字节可切时缓冲会倍增到装下整段内容（这里约 64 MiB）。
+  assert.ok(peakBuffers < 8 * 1024 * 1024, `读取缓冲增长 ${peakBuffers} 字节`);
+  pass.close();
+});
+
+test('afterBatch 在一块之内按小段调用：短行密集的文件不会整块解析完才检查', async () => {
+  const lines = 20000;
+  const filePath = createCsv('dense.csv', 'H\n' + 'x\n'.repeat(lines));
+  const pass = await openToolboxCsvPass(filePath, {});
+  let rows = 0;
+  let previous = 0;
+  const deltas = [];
+  const summary = await pass.scanSheet(0, {
+    onRow: () => { rows += 1; },
+    afterBatch: () => { deltas.push(rows - previous); previous = rows; }
+  });
+  assert.equal(summary.rowCount, lines + 1);
+  // 整个文件只有一块（40 KB）；每段 16 Ki 字符，每行 2 个字符。
+  assert.ok(deltas.length >= 3, `应分成多段：${deltas.length}`);
+  assert.ok(Math.max(...deltas) <= CSV_AFTER_BATCH_SLICE_CHARS / 2 + 1, `单段最多 ${Math.max(...deltas)} 行`);
+  // 没有钩子时结果相同。
+  const plain = await openToolboxCsvPass(filePath, {});
+  assert.equal((await plain.scanSheet(0, {})).rowCount, lines + 1);
+  plain.close();
+  pass.close();
 });
 
 test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {

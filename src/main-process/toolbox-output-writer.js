@@ -1626,6 +1626,27 @@ function createToolboxOutputWriter({
   if (layoutBaseline && layoutBaseline.defaultRowHidden === true) {
     installExcelJsZeroHeightSupport();
   }
+  // 表头每个 Sheet 写一次，同样是同步写出的一整行：在创建输出流之前按同一上限核对。
+  if (rowCharLimit !== Infinity) {
+    let headerChars = 0;
+    for (let columnIndex = 0; columnIndex < outputHeaders.length; columnIndex += 1) {
+      const header = outputHeaders[columnIndex];
+      if (typeof header !== 'string') continue;
+      headerChars += header.length;
+      if (headerChars > rowCharLimit) {
+        const sourceCell = headerCellsByColumn.get(columnIndex) || {};
+        throw Object.assign(new ToolboxOutputValidationError(
+          '单行内容超过工具箱的写出上限，无法生成输出',
+          [
+            `单行文本上限：${rowCharLimit} 字符`,
+            `来源：${sourceCell.sourceFile || (headerRow && headerRow.sourceFile) || '（未知）'}`,
+            `Sheet：${sourceCell.sourceSheet || (headerRow && headerRow.sourceSheet) || '（未知）'}`,
+            `位置：表头第 ${columnIndex + 1} 列`
+          ]
+        ), { code: 'TOOLBOX_OUTPUT_ROW_LIMIT' });
+      }
+    }
+  }
   let writer = new ExcelJS.stream.xlsx.WorkbookWriter({
     filename: savePath,
     useStyles: true,

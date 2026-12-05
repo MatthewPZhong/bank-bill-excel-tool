@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError } = require('../file-service/common');
 const { parseCsvText, readRows, readCsvRowsWithinBudget } = require('../file-service/readers');
-const { createCsvRowParser, lastAsciiBoundary } = require('../file-service/csv-row-parser');
+const { createCsvRowParser } = require('../file-service/csv-row-parser');
 const {
   createToolboxCell,
   createToolboxRow,
@@ -16,11 +16,20 @@ const { SourceStyleRegistry } = require('../xlsx/style-registry');
 const CSV_SHEET_NAME = 'CSV';
 const FILE_READ_MESSAGE = '文件为空或不可读，请重新导入';
 const FILE_CHANGED_MESSAGE = '文件在读取过程中发生变化，请重新选择文件后重试';
+const FILE_MISMATCH_MESSAGE = '文件内容与扩展名不一致或文件已损坏，请重新导入';
 
 // 普通档的 CSV 分块读取、增量解析：内存占用与文件大小无关，只与块长和单行大小有关。
-//   每块在最后一个 ASCII 字节之后切开再解码，结果与整文件一次 toString('utf-8') 相同（见 csv-row-parser.js）。
-//   低内存档（csvMaxSourceBytes）仍走有界整文件读取，不受此开关影响。
+//   每块交给流式 UTF-8 解码器（TextDecoder，stream 模式）：块尾不完整的字节序列（至多 3 字节）由解码器留到下一块，
+//   结果与整文件一次 toString('utf-8') 逐字符相同（含无法解码的字节被替换成 U+FFFD 的位置与个数）。
+//   读取缓冲固定为一块，不随字段长度增长。低内存档（csvMaxSourceBytes）仍走有界整文件读取，不受此开关影响。
 const CSV_STREAM_CHUNK_BYTES = 1024 * 1024;
+// 调用方没有给单行读取预算（拆分导出、合并）时的默认上限，按记录原文的字符数计。没有上限时，一段没有换行的
+//   超长内容或未闭合的引号会让一条记录吞掉文件的剩余部分。16 Mi 字符高于任何写得出去的行：开启反压的写出器
+//   单行文本上限是 4 Mi 字符，原文里的引号转义至多使它翻倍。
+const CSV_STREAM_DEFAULT_RECORD_CHARS = 16 * 1024 * 1024;
+// 有批边界钩子时，一块解码出的文本按这个长度分段喂给解析器，段间调用钩子：短行密集的文件一块（1 MiB）
+//   就能解析出几十万行，写出时每行展开成几十字节的 XML，整块交付后才检查会让未写出量越过高水位好几倍。
+const CSV_AFTER_BATCH_SLICE_CHARS = 16 * 1024;
 let csvStreamingEnabled = true;
 
 // 代码级回退与测试用开关（生产代码不调用）：关闭后普通档回到整文件读取（与 v3.2.25 及更早版本相同）。
@@ -80,49 +89,50 @@ function readLegacyCsvRowsAllowEmpty(filePath) {
 }
 
 // 普通档整读且带大小上限（按行拆分传入 csvMaterializedBudget）：从同一个句柄限额读取，多读一个字节判定超限。
-//   不先取大小再另行打开读取——取大小之后文件变大，也不会读过上限。
+//   不先取大小再另行打开读取——取大小之后文件变大，也不会读过上限。带上限的读取不回退到按路径的旧读取
+//   （那条路没有上限）：
 //   - 纯文本：直接用读到的字节解析，结果与 readLegacyCsvRowsAllowEmpty 相同（同一个 parseCsvText；没有有效行时为空表）。
-//   - 内容是 Excel 容器（readers.js 把它交给读取库按路径另行读取）：沿用旧读取，读完核对文件在此期间没有变化。
-//   - 打不开、不是普通文件：交回旧读取按原样报告。
+//   - 打不开、不是普通文件：报读取失败（与旧读取对这类路径的报错相同）。
+//   - 文件头是 Excel 容器的魔数：旧读取会把它交给读取库按路径另行读取，这里不这么做，按内容与扩展名不一致拒绝。
+//     真正的 Excel 文件在进入这里之前已按魔数路由到 XLS / XLSX 读取，走到这里的只有文件头残缺或中途被替换的文件。
 function readMaterializedCsvRowsWithinBudget(filePath, budget) {
   if (!budget || !Number.isSafeInteger(budget.maxBytes) || budget.maxBytes < 1) throw new TypeError('CSV 整读上限无效');
   const overBudget = () => new FileValidationError(budget.code, budget.message);
+  const unreadable = (cause) => Object.assign(new FileValidationError('FILE_READ', FILE_READ_MESSAGE), { cause });
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
-  } catch (_error) {
-    return readLegacyCsvRowsAllowEmpty(filePath);
+  } catch (error) {
+    throw unreadable(error);
   }
   try {
-    const before = fs.fstatSync(fd);
-    if (!before.isFile()) return readLegacyCsvRowsAllowEmpty(filePath);
-    if (before.size > budget.maxBytes) throw overBudget();
-    let buffer = Buffer.allocUnsafe(Math.min(budget.maxBytes, before.size) + 1);
-    let size = 0;
-    for (;;) {
-      const read = fs.readSync(fd, buffer, size, buffer.length - size, size);
-      if (read === 0) break;
-      size += read;
-      if (size > budget.maxBytes) throw overBudget();
-      if (size === buffer.length) {
-        const grown = Buffer.allocUnsafe(Math.min(budget.maxBytes + 1, buffer.length * 2));
-        buffer.copy(grown, 0, 0, size);
-        buffer = grown;
+    let raw;
+    try {
+      const before = fs.fstatSync(fd);
+      if (!before.isFile()) throw unreadable();
+      if (before.size > budget.maxBytes) throw overBudget();
+      let buffer = Buffer.allocUnsafe(Math.min(budget.maxBytes, before.size) + 1);
+      let size = 0;
+      for (;;) {
+        const read = fs.readSync(fd, buffer, size, buffer.length - size, size);
+        if (read === 0) break;
+        size += read;
+        if (size > budget.maxBytes) throw overBudget();
+        if (size === buffer.length) {
+          const grown = Buffer.allocUnsafe(Math.min(budget.maxBytes + 1, buffer.length * 2));
+          buffer.copy(grown, 0, 0, size);
+          buffer = grown;
+        }
       }
+      raw = buffer.subarray(0, size);
+    } catch (error) {
+      if (error instanceof FileValidationError) throw error;
+      throw unreadable(error);
     }
-    const raw = buffer.subarray(0, size);
     if (path.extname(filePath).toLowerCase() !== '.csv' || hasExcelContainerMagic(raw)) {
-      const rows = readLegacyCsvRowsAllowEmpty(filePath);
-      const after = fs.fstatSync(fd);
-      let current = null;
-      try { current = fs.statSync(filePath); } catch (_error) { /* 路径已不可用：按变化处理 */ }
-      const unchanged = current && [after, current].every((stat) => (
-        stat.size === before.size && stat.mtimeMs === before.mtimeMs && stat.ino === before.ino && stat.dev === before.dev
-      ));
-      if (!unchanged) throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
-      return rows;
+      throw new FileValidationError('FILE_READ', FILE_MISMATCH_MESSAGE);
     }
-    const body = size >= 3 && raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
+    const body = raw.length >= 3 && raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
     return parseCsvText(body.toString('utf-8'));
   } finally {
     fs.closeSync(fd);
@@ -332,9 +342,8 @@ class ToolboxCsvPass {
       } catch (error) {
         throw readFailure(error);
       }
-      // 单条记录的读取预算：记录还在累积时就拒绝，不等整条读完（未闭合的引号、没有换行的超长内容会让
-      //   一条记录吞掉文件的剩余部分）。按字符计的记录上限与按字节计的缓冲上限口径一致：
-      //   UTF-8 每个 UTF-16 码元至多 3 字节，缓冲超过 3 倍预算时字符数必然超过预算。
+      // 单条记录的读取预算（字符数）：记录还在累积时就拒绝，不等整条读完（未闭合的引号、没有换行的超长内容
+      //   会让一条记录吞掉文件的剩余部分）。调用方给了 maxRowBytes 用它，否则用默认上限。
       const recordBudget = this.streamRecordBudgetBytes;
       const rejectRecord = () => {
         throw Object.assign(new FileValidationError('EXECUTION_ROW_MEMORY_LIMIT',
@@ -344,62 +353,57 @@ class ToolboxCsvPass {
       };
       const parser = createCsvRowParser({ onRow: emitRow,
         ...(recordBudget !== undefined ? { maxRecordChars: recordBudget, onRecordTooLong: rejectRecord } : {}) });
-      let buffer = Buffer.allocUnsafe(this.chunkBytes);
-      let filled = 0;
-      // 缓冲开头已确认不含 ASCII 字节的长度：切开后留下的余量必然不含 ASCII，找边界时不再重复扫描。
-      let asciiFree = 0;
+      const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
+      const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+      // 把解码出的文本交给解析器。有批边界钩子时分小段交付，段间调用钩子，返回 Promise 时等它完成。
+      const feed = async (text) => {
+        if (text.length === 0) return;
+        if (!afterBatch) {
+          parser.push(text);
+          return;
+        }
+        for (let offset = 0; offset < text.length; offset += CSV_AFTER_BATCH_SLICE_CHARS) {
+          parser.push(text.slice(offset, offset + CSV_AFTER_BATCH_SLICE_CHARS));
+          const waiting = afterBatch();
+          // eslint-disable-next-line no-await-in-loop
+          if (waiting) await waiting;
+          assertNotCancelled(options.cancelToken);
+        }
+      };
+      const buffer = Buffer.allocUnsafe(this.chunkBytes);
+      // 文件开头不足 3 字节的内容先攒着，读够再判断 BOM。
+      let head = null;
       let position = 0;
       let remaining = opened.size;
       let atStart = true;
       while (remaining > 0) {
-        // 整个缓冲区里没有任何 ASCII 字节（没有逗号、换行）时扩容后继续读，直到出现可以切开的位置。
-        //   有单条记录预算时先核对：还没切开的内容已经超过预算就不再扩容。
-        if (recordBudget !== undefined && filled > recordBudget * 3) rejectRecord();
-        if (filled === buffer.length) {
-          const grown = Buffer.allocUnsafe(buffer.length * 2);
-          buffer.copy(grown, 0, 0, filled);
-          buffer = grown;
-        } else if (buffer.length > this.chunkBytes && filled < this.chunkBytes) {
-          // 超长的无 ASCII 字段已经交出去：缩回标准大小，不让扩容后的缓冲一直留着。
-          const shrunk = Buffer.allocUnsafe(this.chunkBytes);
-          buffer.copy(shrunk, 0, 0, filled);
-          buffer = shrunk;
-        }
         let read;
         try {
-          // 每次最多读一块：缓冲扩容过也不放大后续批次（批边界钩子按批检查写出水位）。
-          read = fs.readSync(fd, buffer, filled, Math.min(this.chunkBytes, buffer.length - filled, remaining), position);
+          read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, remaining), position);
         } catch (error) {
           throw readFailure(error);
         }
         if (read === 0) break;
         position += read;
         remaining -= read;
-        filled += read;
-        let from = 0;
+        let chunk = buffer.subarray(0, read);
         if (atStart) {
-          // 文件开头的 UTF-8 BOM 只去一次；不足 3 字节时等读够再判断。
-          if (filled < 3 && remaining > 0) continue;
-          if (filled >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) from = 3;
+          // 文件开头的 UTF-8 BOM 只去一次。
+          head = head ? Buffer.concat([head, chunk]) : chunk;
+          if (head.length < 3 && remaining > 0) {
+            head = Buffer.from(head);
+            continue;
+          }
+          chunk = head.length >= 3 && head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF ? head.subarray(3) : head;
+          head = null;
           atStart = false;
         }
-        const cut = remaining === 0 ? filled : lastAsciiBoundary(buffer, filled, Math.max(asciiFree, from));
-        if (cut > from) {
-          parser.push(buffer.toString('utf8', from, cut));
-          buffer.copyWithin(0, cut, filled);
-          filled -= cut;
-        } else if (from > 0) {
-          buffer.copyWithin(0, from, filled);
-          filled -= from;
-        }
-        asciiFree = filled;
+        // eslint-disable-next-line no-await-in-loop
+        await feed(decoder.decode(chunk, { stream: true }));
         assertNotCancelled(options.cancelToken);
         // 每块之后让出事件循环：取消消息、内存监控的定时器与写出端的落盘才有机会执行。
         // eslint-disable-next-line no-await-in-loop
         await yieldToEventLoop();
-        // 调用方的批边界钩子：返回 Promise 时等它完成再读下一块。
-        // eslint-disable-next-line no-await-in-loop
-        if (typeof options.afterBatch === 'function') await options.afterBatch();
         assertNotCancelled(options.cancelToken);
       }
       let closing;
@@ -411,7 +415,8 @@ class ToolboxCsvPass {
       if (remaining > 0 || closing.size !== opened.size || closing.mtimeMs !== opened.mtimeMs) {
         throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
       }
-      if (filled > 0) parser.push(buffer.toString('utf8', 0, filled));
+      // 文件末尾不完整的字节序列在这里解码成替换字符（与整段解码相同）。
+      await feed(decoder.decode());
       parser.end();
     } finally {
       try { fs.closeSync(fd); } catch (_closeError) { /* 只读句柄，关闭失败不覆盖扫描结果或原始错误 */ }
@@ -481,8 +486,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
     rows,
     sourceRegistry,
     maxRowBytes: options.csvMaxSourceBytes === undefined ? undefined : options.maxRowBytes,
-    ...(streamable && Number.isSafeInteger(options.maxRowBytes) && options.maxRowBytes > 0
-      ? { streamRecordBudgetBytes: options.maxRowBytes } : {}),
+    ...(streamable ? { streamRecordBudgetBytes: Number.isSafeInteger(options.maxRowBytes) && options.maxRowBytes > 0
+      ? options.maxRowBytes : CSV_STREAM_DEFAULT_RECORD_CHARS } : {}),
     ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
       ? { chunkBytes: options.csvStreamChunkBytes } : {})
   });
@@ -490,7 +495,9 @@ async function openToolboxCsvPass(filePath, options = {}) {
 
 module.exports = {
   CSV_SHEET_NAME,
+  CSV_AFTER_BATCH_SLICE_CHARS,
   CSV_STREAM_CHUNK_BYTES,
+  CSV_STREAM_DEFAULT_RECORD_CHARS,
   setToolboxCsvStreamingEnabled,
   willStreamToolboxCsv,
   ToolboxCsvCancelledError,

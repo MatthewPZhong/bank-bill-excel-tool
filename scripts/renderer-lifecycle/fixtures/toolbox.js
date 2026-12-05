@@ -292,9 +292,15 @@ async function runBrowserCase(caseIndex) {
     const failed = setup({ merge: async () => ({ status: 'failed', message: '表头不一致', detailLines: ['<bad-column>'] }) });
     click(query(failed.parent, '[data-action="merge-import"]')); await tick();
     assert(failed.root.lastElementChild.textContent.includes('表头不一致') && failed.root.lastElementChild.textContent.includes('<bad-column>'), '失败展示message与明细且转义');
-    equal(failed.calls.alerts[0].options.skipLogReport, true, '合并失败由主进程按固定分类记录，弹窗不再上报文案与明细');
-    equal(failed.calls.alerts[0].options.logMessage, undefined, '合并失败弹窗不带日志文案');
+    equal(JSON.stringify([failed.calls.alerts[0].options.logMessage, failed.calls.alerts[0].options.logDetails, failed.calls.alerts[0].options.skipLogReport]),
+      JSON.stringify(['工具箱失败提示：合并失败', ['界面提示的失败文案与 1 行明细未写入日志'], undefined]), '合并失败只上报固定原因与行数，不带文案与明细');
     failed.dispose();
+    // 执行前就被任务框架拒绝的失败不经过主进程的工具箱失败日志：界面这一条是唯一的线索，带上错误代码。
+    const rejected = setup({ merge: async () => ({ status: 'failed', code: 'ARCHIVE_INPUT_CHANGED', message: '源文件 /Users/someone/敏感路径.csv 已变化', detailLines: [] }) });
+    click(query(rejected.parent, '[data-action="merge-import"]')); await tick();
+    equal(JSON.stringify([rejected.calls.alerts[0].options.logMessage, rejected.calls.alerts[0].options.logDetails]),
+      JSON.stringify(['工具箱失败提示：合并失败', ['错误代码：ARCHIVE_INPUT_CHANGED', '界面提示的失败文案与 0 行明细未写入日志']]), '任务框架拒绝的失败留下固定原因与错误代码');
+    rejected.dispose();
     // 主进程没有记录的失败（读取失败、调用异常）：只上报固定原因与错误代码，文案、明细、异常消息都不进日志。
     const logged = (options) => JSON.stringify([options.logMessage, options.logDetails, options.logDomain, options.skipLogReport]);
     const readFailed = setup({ splitRead: async () => ({ status: 'failed', code: 'FILE_READ', message: '账户 6222020000000001 读取失败', detailLines: ['金额 1888.66', '表名 敏感表'] }) });

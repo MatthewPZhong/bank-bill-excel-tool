@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseCsvText } = require('../../../src/backend/file-service/readers');
-const { createCsvRowParser, lastAsciiBoundary } = require('../../../src/backend/file-service/csv-row-parser');
+const { createCsvRowParser } = require('../../../src/backend/file-service/csv-row-parser');
 
 function parseInPieces(pieces, options = {}) {
   const rows = [];
@@ -178,33 +178,3 @@ test('结束后不能继续写入；重复 end 不重复出行', () => {
   assert.throws(() => createCsvRowParser({}), /onRow/);
 });
 
-test('在最后一个 ASCII 字节后切开分别解码，与整段解码相同（含 GBK 等无法按 UTF-8 解码的字节）', () => {
-  const buffers = [
-    Buffer.from('币种,金额\r\n人民币,1\r\n', 'utf8'),
-    Buffer.concat([Buffer.from('a,'), Buffer.from([0xB1, 0xD2, 0xD6, 0xD6]), Buffer.from(',b\n'), Buffer.from([0xE4, 0xB8]), Buffer.from('x')]),
-    Buffer.from([0xE4, 0xB8, 0xAD, 0xE6, 0x96]),
-    Buffer.from('纯多字节没有任何单字节字符', 'utf8')
-  ];
-  for (const buffer of buffers) {
-    const whole = buffer.toString('utf8');
-    for (let chunk = 1; chunk <= buffer.length; chunk += 1) {
-      let text = '';
-      let carry = Buffer.alloc(0);
-      for (let from = 0; from < buffer.length; from += chunk) {
-        const data = Buffer.concat([carry, buffer.subarray(from, from + chunk)]);
-        const cut = lastAsciiBoundary(data);
-        text += data.subarray(0, cut).toString('utf8');
-        carry = data.subarray(cut);
-      }
-      text += carry.toString('utf8');
-      assert.equal(text, whole, `块长 ${chunk}`);
-    }
-  }
-  assert.equal(lastAsciiBoundary(Buffer.from([0xE4, 0xB8, 0xAD])), 0);
-  assert.equal(lastAsciiBoundary(Buffer.from('ab')), 2);
-  // floor 之前的字节已知不含 ASCII，不再扫描：只在 [floor, end) 里找。
-  const mixed = Buffer.from([0xE4, 0xB8, 0xAD, 0x2C, 0xE6, 0x96, 0x87]);
-  assert.equal(lastAsciiBoundary(mixed, mixed.length, 3), 4);
-  assert.equal(lastAsciiBoundary(mixed, mixed.length, 4), 0);
-  assert.equal(lastAsciiBoundary(mixed, 3, 0), 0);
-});
