@@ -21,19 +21,13 @@ const FILE_CHANGED_MESSAGE = '文件在读取过程中发生变化，请重新�
 //   每块在最后一个 ASCII 字节之后切开再解码，结果与整文件一次 toString('utf-8') 相同（见 csv-row-parser.js）。
 //   低内存档（csvMaxSourceBytes）仍走有界整文件读取，不受此开关影响。
 const CSV_STREAM_CHUNK_BYTES = 1024 * 1024;
-// 整文件读取路径（低内存档、伪装成 csv 的文件等）每这么多行调用一次批边界钩子。
-const CSV_MATERIALIZED_BATCH_ROWS = 2000;
 let csvStreamingEnabled = true;
 
 // 代码级回退与测试用开关（生产代码不调用）：关闭后普通档回到整文件读取（与 v3.2.25 及更早版本相同）。
 //   只影响之后新打开的 pass；模块级状态每个线程各一份，回退时要在实际读取的线程（worker）里关闭。
-//   关闭后按行拆分对 CSV 恢复 64 MiB 上限（toolbox-row-split/contracts.js 的 assertSourceBudget）。
+//   关闭后按行拆分对 CSV 恢复 64 MiB 上限（assertSourceBudget 经 willStreamToolboxCsv 判定）。
 function setToolboxCsvStreamingEnabled(enabled) {
   csvStreamingEnabled = enabled !== false;
-}
-
-function isToolboxCsvStreamingEnabled() {
-  return csvStreamingEnabled;
 }
 
 class ToolboxCsvCancelledError extends Error {
@@ -246,18 +240,14 @@ class ToolboxCsvPass {
         await this._streamRows(emitLegacyRow, options);
       } else {
         const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
+        // 整文件读取的行没有按字节成批的依据：每行之后都调用钩子，不需要等待时钩子返回空值。
         for (let rowOffset = 0; rowOffset < this.rows.length; rowOffset += 1) {
           emitLegacyRow(this.rows[rowOffset]);
-          if (afterBatch && (rowOffset + 1) % CSV_MATERIALIZED_BATCH_ROWS === 0) {
+          if (afterBatch) {
             const waiting = afterBatch();
             // eslint-disable-next-line no-await-in-loop
             if (waiting) await waiting;
           }
-        }
-        // 不足一批的尾批也要检查：合并许多小文件时否则一次都不会调用钩子。
-        if (afterBatch && this.rows.length % CSV_MATERIALIZED_BATCH_ROWS !== 0) {
-          const waiting = afterBatch();
-          if (waiting) await waiting;
         }
       }
 
@@ -293,6 +283,8 @@ class ToolboxCsvPass {
       const parser = createCsvRowParser({ onRow: emitRow });
       let buffer = Buffer.allocUnsafe(this.chunkBytes);
       let filled = 0;
+      // 缓冲开头已确认不含 ASCII 字节的长度：切开后留下的余量必然不含 ASCII，找边界时不再重复扫描。
+      let asciiFree = 0;
       let position = 0;
       let remaining = opened.size;
       let atStart = true;
@@ -326,7 +318,7 @@ class ToolboxCsvPass {
           if (filled >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) from = 3;
           atStart = false;
         }
-        const cut = remaining === 0 ? filled : lastAsciiBoundary(buffer, filled);
+        const cut = remaining === 0 ? filled : lastAsciiBoundary(buffer, filled, Math.max(asciiFree, from));
         if (cut > from) {
           parser.push(buffer.toString('utf8', from, cut));
           buffer.copyWithin(0, cut, filled);
@@ -335,6 +327,7 @@ class ToolboxCsvPass {
           buffer.copyWithin(0, from, filled);
           filled -= from;
         }
+        asciiFree = filled;
         assertNotCancelled(options.cancelToken);
         // 每块之后让出事件循环：取消消息、内存监控的定时器与写出端的落盘才有机会执行。
         // eslint-disable-next-line no-await-in-loop
@@ -391,13 +384,20 @@ class ToolboxCsvPass {
   }
 }
 
+// 普通档打开这个文件时是否分块读取（否则整文件读入）。openToolboxCsvPass 与按行拆分的读取预算
+//   （toolbox-row-split/contracts.js 的 assertSourceBudget）共用这一个判定，两边不得各写一套。
+function willStreamToolboxCsv(filePath) {
+  const absolutePath = path.resolve(filePath);
+  return csvStreamingEnabled && path.extname(absolutePath).toLowerCase() === '.csv' &&
+    probeStreamableCsv(absolutePath) !== null;
+}
+
 async function openToolboxCsvPass(filePath, options = {}) {
   const absolutePath = path.resolve(filePath);
   assertNotCancelled(options.cancelToken);
   // 普通档且扩展名确为 .csv、内容不是 Excel 容器时分块读取；其余情形（低内存档、开关关闭、空文件、
   //   打不开、伪装成 csv 的 Excel 文件）沿用整文件读取，结果与报错同旧版。
-  const streamable = options.csvMaxSourceBytes === undefined && csvStreamingEnabled &&
-    path.extname(absolutePath).toLowerCase() === '.csv' && probeStreamableCsv(absolutePath) !== null;
+  const streamable = options.csvMaxSourceBytes === undefined && willStreamToolboxCsv(absolutePath);
   const rows = streamable ? null : (options.csvMaxSourceBytes === undefined
     ? readLegacyCsvRowsAllowEmpty(absolutePath)
     : readCsvRowsWithinBudget(absolutePath, options.csvMaxSourceBytes));
@@ -418,8 +418,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
 module.exports = {
   CSV_SHEET_NAME,
   CSV_STREAM_CHUNK_BYTES,
-  isToolboxCsvStreamingEnabled,
   setToolboxCsvStreamingEnabled,
+  willStreamToolboxCsv,
   ToolboxCsvCancelledError,
   ToolboxCsvPass,
   hasExcelContainerMagic,

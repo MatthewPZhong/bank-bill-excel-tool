@@ -170,7 +170,9 @@ function dispatchLargeSplit({
       if (settled) return;
       // 未 settled 的非零退出 → 失败（settle 后的 terminate 退出忽略）。
       settled = true;
-      reject(new Error(`工具箱${op === 'mergeFiles' ? '合并' : '大文件拆分'} worker 异常退出（code=${code}）`));
+      // workerExitCode 供失败日志使用（日志不写文案）。
+      reject(Object.assign(new Error(`工具箱${op === 'mergeFiles' ? '合并' : '大文件拆分'} worker 异常退出（code=${code}）`),
+        { workerExitCode: code }));
     });
 
     try {

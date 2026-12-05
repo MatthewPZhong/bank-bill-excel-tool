@@ -7,6 +7,9 @@
 //     Electron 默认的报错弹窗）；未处理的 Promise 拒绝只旁听 warning 事件。
 //   - 主进程因内存耗尽或原生崩溃退出时没有任何 JS 钩子可用，只能靠会话标记在下次启动时发现。
 //   - 转储只落本地（不上传），含进程内存片段，只保留最近若干个。
+//   - 旁听的是整个主进程：异常消息与拒绝原因可能带导入记录、账号等业务数据，一律不写入日志。
+//     只记错误类型、错误代码、消息长度与去掉消息的调用帧（函数名 + 仓库内相对位置）。
+//   - 旁听回调自身不得抛错（否则会打断 Node / Electron 对原异常的默认处理）：取值与格式化全部在 try 内。
 //   - 全部依赖由调用方注入，本模块不直接 require electron，记录失败不得影响业务。
 
 const path = require('node:path');
@@ -16,14 +19,66 @@ const MAX_KEPT_CRASH_DUMPS = 5;
 const CRASH_DUMP_SCAN_DEPTH = 3;
 const DOMAIN = 'crash';
 const UNHANDLED_REJECTION_NOTICE_PREFIX = 'Unhandled promise rejection. This error originated';
+const MAX_STACK_FRAMES = 12;
+const MAX_UNREPORTED_SESSIONS = 5;
+
+// 错误类型、错误代码只接受标识符形态的短文本。
+function safeToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.$:-]{1,80}$/.test(value) ? value : null;
+}
+
+// 调用帧里的位置只留仓库内相对路径（去掉安装目录，其中含用户名）；认不出的位置整段省略。
+function sanitizeFrameLocation(location) {
+  const match = /^(.*):(\d+):(\d+)$/.exec(location);
+  if (!match) return /^(?:<anonymous>|native)$/.test(location) ? location : null;
+  const file = match[1].replace(/^file:\/\//, '').replace(/\\/g, '/');
+  let relative;
+  if (/^node:[\w/.-]+$/.test(file)) {
+    relative = file;
+  } else {
+    const anchor = Math.max(file.lastIndexOf('/app.asar/'), file.lastIndexOf('/src/'), file.lastIndexOf('/node_modules/'));
+    relative = anchor >= 0 ? file.slice(anchor + 1) : file.slice(file.lastIndexOf('/') + 1);
+  }
+  return /^[\w@.:/-]{1,200}$/.test(relative) ? `${relative}:${match[2]}:${match[3]}` : null;
+}
+
+// 从 stack 里只取调用帧（"    at 函数 (位置)"），丢掉开头的错误消息；形态不符的行整行丢弃。
+function stackFrameLines(stack, limit = MAX_STACK_FRAMES) {
+  const frames = [];
+  if (typeof stack !== 'string') return frames;
+  for (const line of stack.split('\n')) {
+    if (frames.length >= limit) break;
+    const body = /^\s+at (.+)$/.exec(line);
+    if (!body) continue;
+    const named = /^((?:async )?(?:new )?[\w$.<>#]+(?: \[as [\w$]+\])?) \((.+)\)$/.exec(body[1]);
+    const location = sanitizeFrameLocation(named ? named[2] : body[1]);
+    if (!location) continue;
+    frames.push(named ? `at ${named[1]} (${location})` : `at ${location}`);
+  }
+  return frames;
+}
+
+// 异常的可记录摘要：不含消息原文。传入值可以是任何东西（含没有原型的对象），调用方须在 try 内使用。
+function errorSummary(error) {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
+    return { details: [`抛出值类型：${error === null ? 'null' : typeof error}`], frames: [] };
+  }
+  const details = [];
+  const name = safeToken(error.name);
+  const code = safeToken(error.code);
+  details.push(`错误类型：${name || '未知'}`);
+  if (code) details.push(`错误代码：${code}`);
+  if (typeof error.message === 'string') details.push(`错误消息 ${error.message.length} 字未写入日志`);
+  const frames = stackFrameLines(error.stack);
+  return { details, frames };
+}
 
 function errorSummaryLines(error) {
-  if (!error || typeof error !== 'object') return [`错误：${String(error)}`];
-  const lines = [];
-  if (error.name) lines.push(`错误类型：${String(error.name)}`);
-  if (typeof error.code === 'string' && error.code) lines.push(`错误代码：${error.code}`);
-  lines.push(`错误消息：${error.message ? String(error.message) : String(error)}`);
-  return lines;
+  try {
+    return errorSummary(error).details;
+  } catch (_error) {
+    return ['异常信息无法读取'];
+  }
 }
 
 function safeRecord(appendRecord, stderr, payload) {
@@ -41,30 +96,40 @@ function safeRecord(appendRecord, stderr, payload) {
 // 主进程异常旁听。返回卸载函数（供单测与退出清理使用）。
 function installProcessMonitors({ processRef, appendRecord }) {
   const stderr = processRef.stderr;
-  const onException = (error, origin) => {
+  const record = (message, origin, read) => {
+    let summary;
+    try {
+      summary = read();
+    } catch (_error) {
+      summary = { details: ['异常信息无法读取'], frames: [] };
+    }
     safeRecord(appendRecord, stderr, {
       level: 'error',
       source: 'main',
       domain: DOMAIN,
-      message: origin === 'unhandledRejection' ? '主进程出现未处理的 Promise 拒绝' : '主进程出现未捕获的异常',
-      details: [`来源：${String(origin || 'uncaughtException')}`, ...errorSummaryLines(error)],
-      ...(error && error.stack ? { stack: String(error.stack) } : {})
+      message,
+      details: [`来源：${origin}`, ...summary.details],
+      ...(summary.frames.length > 0 ? { stack: summary.frames.join('\n') } : {})
     });
   };
+  const onException = (error, origin) => {
+    try {
+      const rejection = origin === 'unhandledRejection';
+      record(rejection ? '主进程出现未处理的 Promise 拒绝' : '主进程出现未捕获的异常',
+        rejection ? 'unhandledRejection' : 'uncaughtException', () => errorSummary(error));
+    } catch (_error) { /* 旁听不得抛错 */ }
+  };
   const onWarning = (warning) => {
-    if (!warning || warning.name !== 'UnhandledPromiseRejectionWarning') return;
-    const text = warning.message ? String(warning.message) : String(warning);
-    // Node 对同一次拒绝连发两条告警：先是拒绝原因，再是固定的说明文字。只记前一条。
-    if (text.startsWith(UNHANDLED_REJECTION_NOTICE_PREFIX)) return;
-    safeRecord(appendRecord, stderr, {
-      level: 'error',
-      source: 'main',
-      domain: DOMAIN,
-      message: '主进程出现未处理的 Promise 拒绝',
-      // 拒绝原因是 Error 时告警消息就是整段堆栈，明细只留首行，完整内容在 stack 字段。
-      details: ['来源：warning', `错误消息：${text.split('\n')[0]}`],
-      ...(warning.stack ? { stack: String(warning.stack) } : {})
-    });
+    try {
+      if (!warning || warning.name !== 'UnhandledPromiseRejectionWarning') return;
+      // Node 对同一次拒绝连发两条告警：先是拒绝原因，再是固定的说明文字。只记前一条。
+      if (typeof warning.message === 'string' && warning.message.startsWith(UNHANDLED_REJECTION_NOTICE_PREFIX)) return;
+      // 告警消息就是拒绝原因（Error 时是整段堆栈）：不写原文，只留长度与调用帧。
+      record('主进程出现未处理的 Promise 拒绝', 'warning', () => ({
+        details: typeof warning.message === 'string' ? [`拒绝原因 ${warning.message.length} 字未写入日志`] : [],
+        frames: stackFrameLines(typeof warning.message === 'string' ? `${warning.message}\n${warning.stack || ''}` : warning.stack)
+      }));
+    } catch (_error) { /* 旁听不得抛错 */ }
   };
   processRef.on('uncaughtExceptionMonitor', onException);
   processRef.on('warning', onWarning);
@@ -88,14 +153,16 @@ function goneDetailLines(details) {
 // 渲染进程与子进程异常退出旁听；正常退出（clean-exit）不记录。
 function installProcessGoneMonitors({ app, appendRecord, stderr }) {
   const record = (message, details) => {
-    if (!details || details.reason === 'clean-exit') return;
-    safeRecord(appendRecord, stderr, {
-      level: details.reason === 'killed' ? 'warning' : 'error',
-      source: 'main',
-      domain: DOMAIN,
-      message,
-      details: goneDetailLines(details)
-    });
+    try {
+      if (!details || details.reason === 'clean-exit') return;
+      safeRecord(appendRecord, stderr, {
+        level: details.reason === 'killed' ? 'warning' : 'error',
+        source: 'main',
+        domain: DOMAIN,
+        message,
+        details: goneDetailLines(details)
+      });
+    } catch (_error) { /* 旁听不得抛错 */ }
   };
   app.on('render-process-gone', (_event, _webContents, details) => record('界面进程异常退出', details));
   app.on('child-process-gone', (_event, details) => record('子进程异常退出', details));
@@ -174,44 +241,79 @@ function formatSize(bytes) {
   return value >= 1024 * 1024 ? `${(value / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(value / 1024))} KB`;
 }
 
+function sessionFacts(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (value.corrupted === true) return { corrupted: true };
+  const facts = {};
+  if (Number.isInteger(value.pid)) facts.pid = value.pid;
+  if (typeof value.version === 'string' && value.version.length <= 40) facts.version = value.version;
+  if (typeof value.startedAt === 'string' && Number.isFinite(Date.parse(value.startedAt))) facts.startedAt = value.startedAt;
+  if (Number.isInteger(value.exitCode)) facts.exitCode = value.exitCode;
+  return Object.keys(facts).length > 0 ? facts : { corrupted: true };
+}
+
+// 上次留下的标记里需要报告的会话：之前几次没能写进日志的（unreported），加上上次那一次本身
+//   （cleanExit 表示上次已正常结束，文件只是为了保留尚未补记的记录）。
+function sessionsToReport(previous) {
+  const sessions = [];
+  if (!previous) return sessions;
+  for (const item of Array.isArray(previous.unreported) ? previous.unreported : []) {
+    const facts = sessionFacts(item);
+    if (facts) sessions.push(facts);
+  }
+  if (previous.cleanExit !== true) sessions.push(sessionFacts(previous) || { corrupted: true });
+  return sessions.slice(-MAX_UNREPORTED_SESSIONS);
+}
+
+function unfinishedSessionRecord(fsImpl, crashDumpsDirectory, session) {
+  const startedMs = Date.parse(session.startedAt);
+  const dumps = crashDumpsDirectory
+    ? listCrashDumps(fsImpl, crashDumpsDirectory).filter((dump) => !Number.isFinite(startedMs) || dump.modifiedMs >= startedMs)
+    : [];
+  return {
+    level: 'error',
+    source: 'main',
+    domain: DOMAIN,
+    message: '上次运行未正常结束',
+    details: [
+      ...(session.startedAt ? [`上次启动时间：${session.startedAt}`] : []),
+      ...(session.version ? [`上次版本：${session.version}`] : []),
+      ...(session.pid ? [`上次进程号：${session.pid}`] : []),
+      ...(Number.isInteger(session.exitCode)
+        ? [`上次退出码：${session.exitCode}`, '可能原因：程序启动或运行失败后自行退出，请对照上次运行的 error 日志。']
+        : ['可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。']),
+      '请对照同一天日志里最后一条「开始」而没有对应「成功 / 失败」的操作。',
+      dumps.length > 0
+        ? `期间新增崩溃转储 ${dumps.length} 个：${dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
+        : '期间没有新增崩溃转储。',
+      ...(dumps.length > 0 ? [`转储目录：${crashDumpsDirectory}`] : [])
+    ]
+  };
+}
+
 // 启动时调用：上次的会话标记仍在则记录「上次运行未正常结束」，随后写入本次标记。
 // 返回 { previous, clear, finish, markerPath }：
-//   - finish(exitCode) 供退出事件调用，第一次调用即定结果：退出码为 0（或拿不到退出码）才清除标记；
+//   - finish(exitCode) 供退出事件调用，第一次调用即定结果：退出码为 0（或拿不到退出码）按正常结束处理；
 //     非零退出（如启动失败后 app.exit(1)）保留标记并把退出码写进去，下次启动照常记录。
-//   - clear() 无条件清除。两者都只动本进程写入的标记。
+//   - clear() 按正常结束处理。两者都只动本进程写入的标记。
+//   - 「上次运行未正常结束」没能写进日志时（如日志目录暂不可写），那次会话记在本次标记的 unreported 里，
+//     正常结束时文件改写为 { cleanExit, unreported } 而不删除，下次启动补记；最多保留最近 5 次。
 function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, version, appendRecord, stderr, now = () => new Date() }) {
   const markerPath = path.join(userDataDirectory, SESSION_MARKER_FILE);
   const previous = readSessionMarker(fsImpl, markerPath);
-  if (previous) {
-    const startedMs = Date.parse(previous.startedAt);
-    const dumps = crashDumpsDirectory
-      ? listCrashDumps(fsImpl, crashDumpsDirectory).filter((dump) => !Number.isFinite(startedMs) || dump.modifiedMs >= startedMs)
-      : [];
-    safeRecord(appendRecord, stderr, {
-      level: 'error',
-      source: 'main',
-      domain: DOMAIN,
-      message: '上次运行未正常结束',
-      details: [
-        ...(previous.startedAt ? [`上次启动时间：${String(previous.startedAt)}`] : []),
-        ...(previous.version ? [`上次版本：${String(previous.version)}`] : []),
-        ...(previous.pid ? [`上次进程号：${String(previous.pid)}`] : []),
-        ...(Number.isInteger(previous.exitCode)
-          ? [`上次退出码：${previous.exitCode}`, '可能原因：程序启动或运行失败后自行退出，请对照上次运行的 error 日志。']
-          : ['可能原因：程序崩溃、被强制结束，或系统关机 / 注销时未等程序退出。']),
-        '请对照同一天日志里最后一条「开始」而没有对应「成功 / 失败」的操作。',
-        dumps.length > 0
-          ? `期间新增崩溃转储 ${dumps.length} 个：${dumps.slice(0, MAX_KEPT_CRASH_DUMPS).map((dump) => `${dump.fileName}（${formatSize(dump.sizeBytes)}）`).join('、')}`
-          : '期间没有新增崩溃转储。',
-        ...(dumps.length > 0 ? [`转储目录：${crashDumpsDirectory}`] : [])
-      ]
-    });
+  const unreported = [];
+  for (const session of sessionsToReport(previous)) {
+    let recorded = false;
+    try {
+      recorded = safeRecord(appendRecord, stderr, unfinishedSessionRecord(fsImpl, crashDumpsDirectory, session));
+    } catch (_error) { /* 组装记录失败同样留到下次 */ }
+    if (!recorded) unreported.push(session);
   }
   let written = false;
   let marker = null;
   try {
     fsImpl.mkdirSync(userDataDirectory, { recursive: true });
-    marker = { pid, version, startedAt: now().toISOString() };
+    marker = { pid, version, startedAt: now().toISOString(), ...(unreported.length > 0 ? { unreported } : {}) };
     fsImpl.writeFileSync(markerPath, JSON.stringify(marker));
     written = true;
   } catch (error) {
@@ -223,26 +325,30 @@ function beginSession({ fsImpl, userDataDirectory, crashDumpsDirectory, pid, ver
       details: errorSummaryLines(error)
     });
   }
-  let cleared = false;
+  let finished = false;
+  const ownsMarker = () => {
+    const current = readSessionMarker(fsImpl, markerPath);
+    // 只动本进程写入的标记，不动其他实例的。
+    return Boolean(current && current.pid === pid);
+  };
   const clear = () => {
-    if (!written || cleared) return;
-    cleared = true;
+    if (!written || finished) return;
+    finished = true;
     try {
-      const current = readSessionMarker(fsImpl, markerPath);
-      // 只清除本进程写入的标记，不动其他实例的。
-      if (current && current.pid === pid) fsImpl.rmSync(markerPath, { force: true });
+      if (!ownsMarker()) return;
+      if (unreported.length > 0) fsImpl.writeFileSync(markerPath, JSON.stringify({ cleanExit: true, unreported }));
+      else fsImpl.rmSync(markerPath, { force: true });
     } catch (_error) { /* 退出阶段不再处理 */ }
   };
   const finish = (exitCode) => {
-    if (!written || cleared) return;
+    if (!written || finished) return;
     if (!Number.isInteger(exitCode) || exitCode === 0) {
       clear();
       return;
     }
-    cleared = true;
+    finished = true;
     try {
-      const current = readSessionMarker(fsImpl, markerPath);
-      if (current && current.pid === pid) fsImpl.writeFileSync(markerPath, JSON.stringify({ ...marker, exitCode }));
+      if (ownsMarker()) fsImpl.writeFileSync(markerPath, JSON.stringify({ ...marker, exitCode }));
     } catch (_error) { /* 写不进去也没关系：标记本身仍在 */ }
   };
   return { previous, clear, finish, markerPath };
@@ -258,5 +364,6 @@ module.exports = {
   listCrashDumps,
   pruneCrashDumps,
   readSessionMarker,
+  stackFrameLines,
   startLocalCrashReporter
 };

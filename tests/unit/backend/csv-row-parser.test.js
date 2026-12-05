@@ -124,4 +124,9 @@ test('在最后一个 ASCII 字节后切开分别解码，与整段解码相同�
   }
   assert.equal(lastAsciiBoundary(Buffer.from([0xE4, 0xB8, 0xAD])), 0);
   assert.equal(lastAsciiBoundary(Buffer.from('ab')), 2);
+  // floor 之前的字节已知不含 ASCII，不再扫描：只在 [floor, end) 里找。
+  const mixed = Buffer.from([0xE4, 0xB8, 0xAD, 0x2C, 0xE6, 0x96, 0x87]);
+  assert.equal(lastAsciiBoundary(mixed, mixed.length, 3), 4);
+  assert.equal(lastAsciiBoundary(mixed, mixed.length, 4), 0);
+  assert.equal(lastAsciiBoundary(mixed, 3, 0), 0);
 });

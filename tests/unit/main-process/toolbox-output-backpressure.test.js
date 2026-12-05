@@ -336,6 +336,46 @@ test('XLSX 扫描：最后一块的钩子还没完成时流已结束，扫描等
   assert.equal(rejectCalls, baseline.chunkCount, '拒绝发生在最后一块的钩子里');
 });
 
+test('XLS 宽行导出：很多单元格引用同一段长文本时，未写出量仍被水位限制，不随行数累积', async () => {
+  // 60 行 × 250 格、每格 255 字（SheetJS 写 BIFF8 时单格最多 255 字）：写出共约 11 MiB 文本；
+  //   按固定 2000 行成批时第一次检查前会全部积压。
+  const dir = tempDir();
+  const filePath = path.join(dir, 'wide.xls');
+  const long = '长'.repeat(255);
+  const COLUMNS = 250;
+  const ROWS = 60;
+  const data = [['序号', ...Array.from({ length: COLUMNS }, (_, column) => 'c' + (column + 1))]];
+  for (let seq = 1; seq <= ROWS; seq += 1) data.push([seq, ...Array.from({ length: COLUMNS }, () => long)]);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(data), 'Data');
+  XLSX.writeFile(workbook, filePath, { bookType: 'biff8' });
+
+  const pass = await openToolboxBiff8Pass(filePath);
+  const writer = createToolboxOutputWriter({
+    savePath: path.join(dir, 'wide-out.xlsx'), normalizedHeaders: data[0], rawHeaderCells: [],
+    sourceRegistryResolver: () => pass.sourceRegistry, outputBackpressure: true
+  });
+  const high = 2 * 1024 * 1024;
+  const hook = createOutputBackpressureHook(() => [writer], { highWaterBytes: high, lowWaterBytes: 512 * 1024 });
+  let peak = 0;
+  let header = true;
+  try {
+    await pass.scanSheet(0, {
+      onRow: (row) => {
+        if (header) { header = false; return; }
+        writer.emitRow(row);
+        peak = Math.max(peak, writer.pendingOutputBytes);
+      },
+      afterBatch: hook
+    });
+    const result = await writer.commitAndValidate();
+    assert.equal(result.dataRowCount, ROWS);
+  } finally { await pass.close(); }
+  const rowBytes = COLUMNS * 255 * 3;
+  assert.ok(peak > high, '夹具应当真的越过高水位：' + peak);
+  assert.ok(peak <= high + 2 * rowBytes, `未写出量峰值 ${peak} 应不超过高水位加两行（${high + 2 * rowBytes}）`);
+});
+
 function createXls(dir, rowCount) {
   const filePath = path.join(dir, `rows-${rowCount}.xls`);
   const data = [['序号', '分组']];
@@ -346,7 +386,7 @@ function createXls(dir, rowCount) {
   return filePath;
 }
 
-test('XLS 扫描：每张表不足一批的尾批也调用钩子并等待（许多小工作表的工作簿）', async () => {
+test('XLS 扫描：每张表的每一行之后都调用钩子并等待（许多小工作表的工作簿）', async () => {
   const filePath = path.join(tempDir(), 'small-sheets.xls');
   const workbook = XLSX.utils.book_new();
   for (let sheet = 1; sheet <= 3; sheet += 1) {
@@ -364,19 +404,19 @@ test('XLS 扫描：每张表不足一批的尾批也调用钩子并等待（许�
         onRow: () => { rowsSeen += 1; },
         afterBatch: () => {
           seenAtCall.push(rowsSeen);
-          if (seenAtCall.length !== 1) return undefined;
+          if (seenAtCall.length !== 3) return undefined;
           return sleep(1).then(() => { waitedRows = rowsSeen; });
         }
       });
-      if (sheet === 0) assert.equal(waitedRows, 3, '第一张表的扫描等到钩子完成才结束');
+      if (sheet === 0) assert.equal(waitedRows, 3, '第一张表的扫描等到最后一行的钩子完成才结束');
     }
-    assert.deepEqual(seenAtCall, [3, 6, 9]);
+    assert.deepEqual(seenAtCall, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
     await assert.rejects(pass.scanSheet(0, { afterBatch: () => Promise.reject(boom) }), { code: 'ENOSPC' });
   } finally { await pass.close(); }
 });
 
-test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调用一次并等待，结果相同', async () => {
+test('XLS 扫描：没有钩子时仍同步返回；有钩子时每行之后调用并等待，结果相同', async () => {
   const filePath = createXls(tempDir(), 4500);
   const collect = async (extra = {}) => {
     const pass = await openToolboxBiff8Pass(filePath);
@@ -400,14 +440,15 @@ test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调�
     onRow: (row) => { rowsSeen += 1; rows.push(row.cells.map((cell) => cell.rawLexicalValue)); },
     afterBatch: () => {
       seenAtCall.push(rowsSeen);
-      if (seenAtCall.length === 1) return sleep(1).then(() => { assert.equal(rowsSeen, 2000, '等待期间不应有新行回调'); });
+      if (seenAtCall.length === 2000) return sleep(1).then(() => { assert.equal(rowsSeen, 2000, '等待期间不应有新行回调'); });
       return undefined;
     }
   });
   assert.equal(typeof scanning.then, 'function');
   assert.throws(() => pass.scanSheet(0, {}), /不允许并发扫描/, '异步扫描未结束前仍占用 pass');
   const summary = await scanning;
-  assert.deepEqual(seenAtCall, [2000, 4000, 4501], '满批各一次，尾批一次');
+  // 行宽没有上界（很多单元格可引用同一段长文本），所以不按固定行数成批：每行之后检查一次。
+  assert.deepEqual(seenAtCall, Array.from({ length: 4501 }, (_, index) => index + 1));
   assert.equal(summary.rowCount, 4501);
   assert.deepEqual(rows, baseline.rows);
   assert.doesNotThrow(() => pass.scanSheet(0, {}), '结束后可再次扫描');
@@ -418,7 +459,7 @@ test('XLS 扫描：没有钩子时仍同步返回；有钩子时每 2000 行调�
   await pass.close();
 });
 
-test('CSV 整文件读取路径：每 2000 行调用一次钩子并等待，不足一批的尾批也调用', async () => {
+test('CSV 整文件读取路径：每行之后调用钩子并等待', async () => {
   const filePath = path.join(tempDir(), 'materialized.csv');
   fs.writeFileSync(filePath, `H1,H2\n${'a,1\n'.repeat(4500)}`);
   // 低内存档上限内的 CSV 走整文件读取。
@@ -430,21 +471,21 @@ test('CSV 整文件读取路径：每 2000 行调用一次钩子并等待，不�
     onRow: () => { rowsSeen += 1; },
     afterBatch: () => {
       seenAtCall.push(rowsSeen);
-      if (seenAtCall.length === 1) return sleep(1).then(() => { assert.equal(rowsSeen, 2000); });
+      if (seenAtCall.length === 2000) return sleep(1).then(() => { assert.equal(rowsSeen, 2000); });
       return undefined;
     }
   });
-  assert.deepEqual(seenAtCall, [2000, 4000, 4501]);
+  assert.deepEqual(seenAtCall, Array.from({ length: 4501 }, (_, index) => index + 1));
   assert.equal(summary.rowCount, 4501);
   pass.close();
 
-  // 不足一批的小文件：合并许多小文件时每个文件至少检查一次，并等钩子完成。
+  // 小文件：合并许多小文件时每个文件都检查，并等钩子完成。
   const small = path.join(tempDir(), 'small.csv');
   fs.writeFileSync(small, 'H1,H2\na,1\nb,2\n');
   const smallPass = await openToolboxCsvPass(small, { csvMaxSourceBytes: 1024 * 1024 });
   let smallRows = 0;
   let waitedAt = null;
-  await smallPass.scanSheet(0, { onRow: () => { smallRows += 1; }, afterBatch: () => sleep(1).then(() => { waitedAt = smallRows; }) });
+  await smallPass.scanSheet(0, { onRow: () => { smallRows += 1; }, afterBatch: () => (smallRows === 3 ? sleep(1).then(() => { waitedAt = smallRows; }) : undefined) });
   assert.equal(waitedAt, 3);
   const boom = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
   await assert.rejects(smallPass.scanSheet(0, { afterBatch: () => Promise.reject(boom) }), { code: 'ENOSPC' });

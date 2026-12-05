@@ -14,6 +14,7 @@ const {
   installProcessMonitors,
   listCrashDumps,
   pruneCrashDumps,
+  stackFrameLines,
   startLocalCrashReporter
 } = require('../../../src/main-process/crash-observability');
 
@@ -31,7 +32,7 @@ function tempDir(t) {
   return directory;
 }
 
-test('主进程异常只旁听：不注册 uncaughtException，记录来源、错误码与堆栈', () => {
+test('主进程异常只旁听：不注册 uncaughtException，记录来源、错误类型、错误码与调用帧，不写消息原文', () => {
   const processRef = fakeProcess();
   const records = [];
   const uninstall = installProcessMonitors({ processRef, appendRecord: (payload) => records.push(payload) });
@@ -41,16 +42,23 @@ test('主进程异常只旁听：不注册 uncaughtException，记录来源、�
   assert.equal(processRef.listenerCount('unhandledRejection'), 0);
   assert.equal(processRef.listenerCount('uncaughtExceptionMonitor'), 1);
 
-  const error = Object.assign(new RangeError('数组长度无效'), { code: 'E_PROBE' });
+  // 监听的是整个主进程：异常消息可能带账号、金额等业务数据，消息原文与 stack 首行都不得进日志。
+  const secret = '账号 6222020000000001 金额 12345.67';
+  const error = Object.assign(new RangeError(secret), { code: 'E_PROBE' });
   processRef.emit('uncaughtExceptionMonitor', error, 'uncaughtException');
-  processRef.emit('uncaughtExceptionMonitor', new Error('拒绝'), 'unhandledRejection');
+  processRef.emit('uncaughtExceptionMonitor', new Error(secret), 'unhandledRejection');
   assert.equal(records.length, 2);
   assert.equal(records[0].level, 'error');
   assert.equal(records[0].domain, 'crash');
   assert.equal(records[0].message, '主进程出现未捕获的异常');
-  assert.deepEqual(records[0].details, ['来源：uncaughtException', '错误类型：RangeError', '错误代码：E_PROBE', '错误消息：数组长度无效']);
-  assert.equal(records[0].stack, error.stack);
+  assert.deepEqual(records[0].details, ['来源：uncaughtException', '错误类型：RangeError', '错误代码：E_PROBE',
+    `错误消息 ${secret.length} 字未写入日志`]);
+  assert.match(records[0].stack, /^at .*crash-observability\.test\.js:\d+:\d+\)?$/m, '调用帧保留测试文件里的抛出位置');
   assert.equal(records[1].message, '主进程出现未处理的 Promise 拒绝');
+  const text = JSON.stringify(records);
+  for (const piece of ['6222020000000001', '12345.67', '账号', os.homedir()]) {
+    assert.equal(text.includes(piece), false, `日志不应包含「${piece}」`);
+  }
 
   uninstall();
   assert.equal(processRef.listenerCount('uncaughtExceptionMonitor'), 0);
@@ -71,8 +79,48 @@ test('warning 旁听只记未处理的 Promise 拒绝，其他告警不记', () 
   ));
   assert.equal(records.length, 1);
   assert.equal(records[0].message, '主进程出现未处理的 Promise 拒绝');
-  assert.deepEqual(records[0].details, ['来源：warning', '错误消息：Error: probe']);
-  assert.match(records[0].stack, /at somewhere/);
+  assert.deepEqual(records[0].details, ['来源：warning', `拒绝原因 ${'Error: probe\n    at somewhere (file.js:1:1)'.length} 字未写入日志`]);
+  assert.match(records[0].stack, /^at somewhere \(file\.js:1:1\)$/m);
+  assert.equal(JSON.stringify(records).includes('probe'), false, '拒绝原因的原文不写入日志');
+});
+
+test('调用帧提取：去掉消息与安装目录，形态不符的行丢弃', () => {
+  const stack = [
+    'Error: 账号 6222020000000001',
+    '    at 伪造的帧 (/tmp/x.js:1:1)',
+    '    at 6222020000000001',
+    '    at Object.foo [as bar] (C:\\Users\\Some User\\AppData\\Local\\Programs\\app\\resources\\app.asar\\src\\main.js:10:5)',
+    '    at async Promise.all (index 0)',
+    '    at node:internal/process/task_queues:95:5',
+    '    at /Users/someone/project/src/backend/a.js:1:2',
+    '    at new Foo (file:///Users/someone/project/node_modules/exceljs/lib/a.js:3:4)',
+    '    at run (/opt/tools/带空格 目录/script.js:7:7)'
+  ].join('\n');
+  assert.deepEqual(stackFrameLines(stack), [
+    'at Object.foo [as bar] (src/main.js:10:5)',
+    'at node:internal/process/task_queues:95:5',
+    'at src/backend/a.js:1:2',
+    'at new Foo (node_modules/exceljs/lib/a.js:3:4)',
+    'at run (script.js:7:7)'
+  ]);
+  assert.deepEqual(stackFrameLines(undefined), []);
+  assert.equal(stackFrameLines(Array.from({ length: 40 }, () => '    at f (src/a.js:1:1)').join('\n')).length, 12);
+});
+
+test('旁听回调自身不抛错：抛出值没有原型、取属性会抛错或不是对象时只记固定摘要', () => {
+  const processRef = fakeProcess();
+  const records = [];
+  installProcessMonitors({ processRef, appendRecord: (payload) => records.push(payload) });
+  const hostile = new Proxy({}, { get() { throw new Error('getter 抛错'); } });
+  for (const thrown of [Object.create(null), hostile, undefined, null, 42, '账号 6222020000000001', Symbol('s')]) {
+    assert.doesNotThrow(() => processRef.emit('uncaughtExceptionMonitor', thrown, 'uncaughtException'));
+    assert.doesNotThrow(() => processRef.emit('warning', thrown));
+  }
+  assert.equal(records.length, 7, '每个抛出值各记一条');
+  assert.deepEqual(records[0].details, ['来源：uncaughtException', '错误类型：未知']);
+  assert.deepEqual(records[1].details, ['来源：uncaughtException', '异常信息无法读取']);
+  assert.deepEqual(records[5].details, ['来源：uncaughtException', '抛出值类型：string']);
+  assert.equal(JSON.stringify(records).includes('6222020000000001'), false);
 });
 
 test('记录函数自身抛错时不外抛，只写 stderr', () => {
@@ -247,6 +295,60 @@ test('finish 非零退出：标记已被其他实例改写时不覆盖', (t) => 
   fs.writeFileSync(markerPath, foreign);
   mine.finish(3);
   assert.equal(fs.readFileSync(markerPath, 'utf8'), foreign);
+});
+
+test('「上次运行未正常结束」没写进日志：那次会话留在标记里，正常结束也不丢，日志恢复后补记一次', (t) => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-session-unreported-'));
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+  const records = [];
+  let logWritable = true;
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: null, stderr: { write() {} },
+    appendRecord: (record) => { if (!logWritable) throw new Error('日志目录不可写'); records.push(record); } };
+
+  // 第 1 次：以退出码 3 结束。
+  beginSession({ ...base, pid: 1, version: 'v1', now: () => new Date('2026-12-01T01:00:00.000Z') }).finish(3);
+  // 第 2 次：日志写不进去，正常结束。
+  logWritable = false;
+  const second = beginSession({ ...base, pid: 2, version: 'v2', now: () => new Date('2026-12-02T01:00:00.000Z') });
+  assert.equal(records.length, 0);
+  second.finish(0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerPath, 'utf8')), { cleanExit: true,
+    unreported: [{ pid: 1, version: 'v1', startedAt: '2026-12-01T01:00:00.000Z', exitCode: 3 }] }, '正常结束后仍保留待补记的会话');
+  // 第 3 次：日志仍写不进去，这次被强制结束（不调用 finish）。
+  beginSession({ ...base, pid: 3, version: 'v3', now: () => new Date('2026-12-03T01:00:00.000Z') });
+  // 第 4 次：日志恢复，补记第 1 次与第 3 次，第 2 次（正常结束）不记。
+  logWritable = true;
+  const fourth = beginSession({ ...base, pid: 4, version: 'v4', now: () => new Date('2026-12-04T01:00:00.000Z') });
+  assert.deepEqual(records.map((record) => record.message), ['上次运行未正常结束', '上次运行未正常结束']);
+  assert.ok(records[0].details.includes('上次进程号：1') && records[0].details.includes('上次退出码：3'), records[0].details.join('\n'));
+  assert.ok(records[1].details.includes('上次进程号：3'), records[1].details.join('\n'));
+  assert.equal(records[1].details.some((line) => line.startsWith('上次退出码')), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerPath, 'utf8')), { pid: 4, version: 'v4', startedAt: '2026-12-04T01:00:00.000Z' });
+  fourth.finish(0);
+  assert.equal(fs.existsSync(markerPath), false, '补记完成后正常结束：标记删除');
+  beginSession({ ...base, pid: 5, version: 'v5' }).clear();
+  assert.equal(records.length, 2, '不重复补记');
+});
+
+test('待补记的会话最多保留最近 5 次，标记里的非法内容不进日志', (t) => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-session-cap-'));
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const markerPath = path.join(userData, SESSION_MARKER_FILE);
+  const base = { fsImpl: fs, userDataDirectory: userData, crashDumpsDirectory: null, stderr: { write() {} } };
+  for (let pid = 1; pid <= 8; pid += 1) {
+    beginSession({ ...base, pid, version: 'v', appendRecord: () => { throw new Error('不可写'); } });
+  }
+  const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+  assert.deepEqual(marker.unreported.map((item) => item.pid), [3, 4, 5, 6, 7]);
+
+  fs.writeFileSync(markerPath, JSON.stringify({ pid: '账号 6222020000000001', version: { a: 1 }, startedAt: '不是时间',
+    unreported: ['文本', { pid: 9, version: 'v', startedAt: '2026-12-01T00:00:00.000Z', extra: '敏感内容' }] }));
+  const records = [];
+  beginSession({ ...base, pid: 10, version: 'v', appendRecord: (record) => records.push(record) });
+  assert.equal(records.length, 2);
+  const text = JSON.stringify(records);
+  assert.equal(text.includes('6222020000000001') || text.includes('敏感内容') || text.includes('不是时间'), false, text);
 });
 
 test('会话标记写入失败只记 warning，clear 不抛错', (t) => {

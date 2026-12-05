@@ -121,8 +121,9 @@ function createCsvRowParser({ onRow, blankrows = false } = {}) {
 // UTF-8 分块解码的切分点：返回 buffer 中最后一个 ASCII 字节之后的位置（没有 ASCII 字节时为 0）。
 //   ASCII 字节自身是完整字符，并且会终止它之前任何不完整的多字节序列，所以在其后切开、两段分别
 //   toString('utf8') 的结果拼起来，与整段一次解码完全相同（含无法解码的字节被替换成 U+FFFD 的位置与个数）。
-function lastAsciiBoundary(buffer, end = buffer.length) {
-  for (let index = end - 1; index >= 0; index -= 1) {
+// floor：缓冲开头已知不含 ASCII 字节的长度，不再重复扫描（超长的无 ASCII 字段跨很多块时避免平方级开销）。
+function lastAsciiBoundary(buffer, end = buffer.length, floor = 0) {
+  for (let index = end - 1; index >= floor; index -= 1) {
     if (buffer[index] < 0x80) return index + 1;
   }
   return 0;

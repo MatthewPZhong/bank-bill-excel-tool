@@ -24536,38 +24536,32 @@ function recordToolboxWorkerStats(label) {
   };
 }
 
-// 写入日志的失败原因：界面文案里引号内的内容（字段名、取值、文件与工作表名）替换为省略号。
-//   没有表头的文件会把第一行数据当作表头，字段名本身就可能是账号或金额。
-function toolboxLogSafeReason(message) {
-  return String(message || '')
-    .replace(/「[^」]*」/g, '「…」')
-    .replace(/“[^”]*”/g, '“…”')
-    .replace(/"[^"]*"/g, '"…"')
-    .replace(/'[^']*'/g, '\'…\'')
-    // 未加引号的绝对路径（含文件名）：从路径起到行尾整段省略，文件名里可能有空格，不按空白切。
-    .replace(/(^|[\s:：(（])(?:[A-Za-z]:[\\/]|\\\\|\/)[^\n]*/g, '$1〈路径〉')
-    .slice(0, 200);
+// 写进日志的错误类型与代码只接受标识符形态的短文本，其余一律不写。
+function toolboxLogToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.$:-]{1,80}$/.test(value) ? value : null;
 }
 
-// 记录失败并返回与 toolboxFailureResult 相同的失败结果。界面上的明细行（表头、字段名、取值）只回给界面，
-//   不写入日志；日志只留脱敏后的原因、错误类型与代码、耗时、明细行数，以及保留现场用的恢复路径。
-function reportToolboxFailure(label, error, startedAt, level = 'error') {
+// 记录失败并返回与 toolboxFailureResult 相同的失败结果。
+//   界面上的失败文案与明细行可能带字段名、取值、表头、文件与工作表名甚至来源单元格的内容，一律只回给界面、
+//   不写入日志（也不对文案做脱敏后再写）。日志只留固定分类：错误类型、错误代码、调用方给出的固定原因 logReason
+//   （只能是代码里的字面量）、后台任务退出码、耗时，以及没有写入的行数。
+function reportToolboxFailure(label, error, startedAt, level = 'error', logReason = '') {
   const result = toolboxFailureResult(error);
   try {
-    const recoveryLines = result.detailLines.filter((line) => String(line).startsWith('恢复路径：'));
-    const hiddenLineCount = result.detailLines.length - recoveryLines.length;
+    const name = toolboxLogToken(error && error.name);
+    const code = toolboxLogToken(result.code);
     appendActivityLogEntry({
       level,
       source: 'main',
       domain: 'toolbox',
       message: `工具箱${label}失败`,
       details: [
-        `原因：${toolboxLogSafeReason(result.message)}`,
-        ...(error && typeof error.name === 'string' && error.name && error.name !== 'Error' ? [`错误类型：${error.name}`] : []),
-        ...(result.code ? [`错误代码：${result.code}`] : []),
+        ...(logReason ? [`原因：${logReason}`] : []),
+        ...(name && name !== 'Error' ? [`错误类型：${name}`] : []),
+        ...(code ? [`错误代码：${code}`] : []),
+        ...(error && Number.isInteger(error.workerExitCode) ? [`后台任务退出码：${error.workerExitCode}`] : []),
         ...(Number.isFinite(startedAt) ? [`耗时：${Date.now() - startedAt} 毫秒`] : []),
-        ...(hiddenLineCount > 0 ? [`界面明细 ${hiddenLineCount} 行未写入日志`] : []),
-        ...recoveryLines.slice(0, 10)
+        `界面提示的失败文案与 ${result.detailLines.length} 行明细未写入日志`
       ]
     });
   } catch (_error) { /* 日志失败不覆盖原始失败结果 */ }
@@ -25329,13 +25323,13 @@ function registerToolboxHandlers() {
         if (payload.mode !== 'multiple' && payload.mode !== 'rows' && !field) {
           return {
             proceed: false,
-            result: { status: 'failed', message: '未选择拆分字段', detailLines: [] }
+            result: reportToolboxFailure('拆分表格', { message: '未选择拆分字段', detailLines: [] }, undefined, 'warning', '未选择拆分字段')
           };
         }
         if (payload.mode !== 'multiple' && payload.mode !== 'rows' && (!Array.isArray(values) || values.length === 0)) {
           return {
             proceed: false,
-            result: { status: 'failed', message: '请至少选择一个值', detailLines: [] }
+            result: reportToolboxFailure('拆分表格', { message: '请至少选择一个值', detailLines: [] }, undefined, 'warning', '未选择取值')
           };
         }
         let outputPaths;
@@ -25401,11 +25395,10 @@ function registerToolboxHandlers() {
           if (invalidTargets.length > 0) {
             return {
               proceed: false,
-              result: {
-                status: 'failed',
+              result: reportToolboxFailure('拆分表格', {
                 message: '以下目标路径不是可覆盖的普通文件，请修改文件名后重试',
                 detailLines: invalidTargets.map((plan) => plan.targetPath)
-              }
+              }, undefined, 'warning', '目标路径不是可覆盖的普通文件')
             };
           }
           outputPaths = targetPlans.map((plan) => plan.targetPath);
@@ -25750,7 +25743,7 @@ function registerToolboxHandlers() {
             // 0 命中：不弹保存框、不产用户文件（保留现文案，与小文件分支逐字节一致）。临时目录由 finally 清理。
             //   先核对冻结的输入：生成期间源文件被替换时报源文件已变化，不把另一版本的结果当成本次筛选结果（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning');
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning', '所选值无匹配行');
           }
           const publishResult = await publishToolboxArtifacts(
             'split-single-large',
@@ -25886,7 +25879,7 @@ function registerToolboxHandlers() {
           if (matchedCount === 0) {
             // 同大文件分支：先核对冻结的输入（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning');
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning', '所选值无匹配行');
           }
           publishResult = await publishSplitArtifact([{
             sourcePath: tempPath,

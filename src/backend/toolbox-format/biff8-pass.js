@@ -16,7 +16,6 @@ const {
 } = require('./biff8-overlay');
 
 // 调用方提供批边界钩子时，每这么多行调用一次。
-const BIFF8_BATCH_ROWS = 2000;
 
 class ToolboxBiff8PassError extends Error {
   constructor(code, message, detailLines = []) {
@@ -393,19 +392,12 @@ class ToolboxBiff8Pass {
         deferred = true;
         return (async () => {
           try {
-            let emitted = 0;
+            // 每行之后都调用钩子：XLS 的行宽没有上界（很多单元格可以引用同一段长文本，写出时逐格展开），
+            //   按固定行数成批会在第一次检查前积压任意多的输出。钩子不需要等待时返回空值，不让出事件循环。
             for (const rowIndex of logicalRowIndexes) {
               emitRowAt(rowIndex);
-              emitted += 1;
-              if (emitted % BIFF8_BATCH_ROWS === 0) {
-                const waiting = afterBatch();
-                // eslint-disable-next-line no-await-in-loop
-                if (waiting) await waiting;
-              }
-            }
-            // 不足一批的尾批也要检查：由许多小工作表组成的工作簿否则一次都不会调用钩子。
-            if (emitted % BIFF8_BATCH_ROWS !== 0) {
               const waiting = afterBatch();
+              // eslint-disable-next-line no-await-in-loop
               if (waiting) await waiting;
             }
             return summary();

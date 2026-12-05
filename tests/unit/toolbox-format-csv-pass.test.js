@@ -406,6 +406,18 @@ test('超过一块的无 ASCII 字段读完后，后续每批仍按标准块长�
   pass.close();
 });
 
+test('跨很多块的无 ASCII 字段：读出内容与整文件读取相同', async () => {
+  // 找切分点时只扫描新读入的区间（lastAsciiBoundary 的 floor，见 csv-row-parser.test.js）；这里核对结果不变。
+  const giant = '长'.repeat(40000); // 120000 字节，块长 64 时跨约 1900 块
+  const filePath = createCsv('long-field.csv', `H\n${giant}\n尾,1\n`);
+  const baselinePass = await openMaterialized(filePath);
+  const expected = await scanValues(baselinePass);
+  baselinePass.close();
+  const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });
+  assert.deepEqual(await scanValues(pass), expected);
+  pass.close();
+});
+
 test('afterBatch：每块之后等待调用方的异步钩子再读下一块', async () => {
   const filePath = createCsv('after-batch.csv', 'H\n' + 'a,1\n'.repeat(100));
   const pass = await openToolboxCsvPass(filePath, { csvStreamChunkBytes: 64 });

@@ -33,12 +33,12 @@
 
 ## 二、崩溃留痕与操作日志
 
-- `installProcessMonitors`：`process.on('uncaughtExceptionMonitor')` 与 `process.on('warning')`。不注册 `uncaughtException`——Electron 自带的监听负责弹默认报错框，监听数保持为 1。未处理的 Promise 拒绝在 Electron 主进程是 warn 模式，Node 连发两条 `UnhandledPromiseRejectionWarning`：第二条是固定说明文字，按前缀跳过；明细只留消息首行，完整内容在 stack。
+- `installProcessMonitors`：`process.on('uncaughtExceptionMonitor')` 与 `process.on('warning')`。不注册 `uncaughtException`——Electron 自带的监听负责弹默认报错框，监听数保持为 1。未处理的 Promise 拒绝在 Electron 主进程是 warn 模式，Node 连发两条 `UnhandledPromiseRejectionWarning`：第二条是固定说明文字，按前缀跳过。旁听的是整个主进程，异常消息与拒绝原因可能带导入记录、账号等业务数据，**一律不写原文**：只记错误类型、错误代码（都只接受标识符形态的短文本）、消息长度，以及去掉消息的调用帧（`stackFrameLines`：函数名 + 仓库内相对位置，去掉安装目录，形态不符的行丢弃，最多 12 帧）。回调整体在 try 内，抛出值没有原型或取属性会抛错时只记固定摘要，不打断 Node / Electron 对原异常的默认处理。
 - `installProcessGoneMonitors`：`render-process-gone`、`child-process-gone` 记 reason、exitCode、type。
 - `startLocalCrashReporter`：`uploadToServer: false`；启动时 `pruneCrashDumps` 只保留最近 5 个。
-- 会话标记 `{userData}/session-marker.json`：`whenReady` 内写入，`app.on('quit')` 与 `process.on('exit')` 调 `finish(exitCode)`，以先到的退出码为准：退出码为 0（或拿不到退出码）才删除；非零退出（如启动失败后 `app.exit(1)`）保留标记并写入 `exitCode`。下次启动发现残留即记 error「上次运行未正常结束」并列出新增转储，标记带退出码时明细改为「上次退出码」。主进程内存耗尽或原生崩溃时没有 JS 钩子，这是唯一能留下的证据。
+- 会话标记 `{userData}/session-marker.json`：`whenReady` 内写入，`app.on('quit')` 与 `process.on('exit')` 调 `finish(exitCode)`，以先到的退出码为准：退出码为 0（或拿不到退出码）才按正常结束删除；非零退出（如启动失败后 `app.exit(1)`）保留标记并写入 `exitCode`。下次启动发现残留即记 error「上次运行未正常结束」并列出新增转储，标记带退出码时明细改为「上次退出码」。这条记录没能写进日志时（如日志目录暂不可写），那次会话记入本次标记的 `unreported`，正常结束时文件改写为 `{ cleanExit, unreported }` 而不删除，之后的启动补记，最多保留最近 5 次；从标记读回的字段只取进程号、版本、启动时间、退出码。主进程内存耗尽或原生崩溃时没有 JS 钩子，这是唯一能留下的证据。
 - 截图预览、启动测量、打包 canary 模式下不安装。
-- 工具箱日志：`logToolboxOperationStart`（输入文件数、类型、总字节数、拆分方式、行数、分组数、主进程与系统内存）、`reportToolboxFailure`（脱敏后的原因、错误类型、错误代码、耗时、未写入日志的界面明细行数、恢复路径）。开始记录不含路径、字段名、取值、分组文件名；失败记录不写界面明细行（合并表头不一致时明细是两份表头，没有表头的文件即第一行数据），原因里引号内的内容（字段名、取值、文件与工作表名）与未加引号的绝对路径替换为省略（`toolboxLogSafeReason`），界面收到的失败文案与明细不变。日志函数自身抛错不影响操作结果。
+- 工具箱日志：`logToolboxOperationStart`（输入文件数、类型、总字节数、拆分方式、行数、分组数、主进程与系统内存）、`reportToolboxFailure`。开始记录不含路径、字段名、取值、分组文件名。失败记录只含固定分类：调用方给出的固定原因 `logReason`（只能是代码里的字面量，如「所选值无匹配行」）、错误类型与错误代码（只接受标识符形态的短文本）、后台任务退出码（`workerExitCode`）、耗时，以及未写入的明细行数；界面上的失败文案与明细行（可能带字段名、取值、表头、文件与工作表名，样式预算超限时还带来源单元格的内容）一律不写入日志，也不做「脱敏后再写」，界面收到的内容不变。准备阶段直接拒绝的情形（未选字段、未选取值、目标路径不是普通文件）同样记一条 warning 级失败。日志函数自身抛错不影响操作结果。
 - 这几个函数所在的 `src/main.js` 片段被多份测试夹具按文本切片后执行，只能依赖 `process`、`path` 与 `appendActivityLogEntry`。
 
 ## 三、生成位置：全部进 worker
@@ -53,13 +53,13 @@
 ## 四、CSV 分块读取
 
 - 触发条件（全部满足）：普通档（`csvMaxSourceBytes === undefined`）、模块开关开启、扩展名 `.csv`、探测通过（能打开、普通文件、非空、头部不是 ZIP / OLE 魔数）。其余情形（低内存档、空文件、打不开、伪装成 csv 的 Excel 文件、开关关闭）沿用整文件读取，结果与报错同旧版。
-- 读取：每块 1 MiB，在最后一个 ASCII 字节之后切开再 `toString('utf8')`——UTF-8 多字节序列不含 ASCII 字节，这样切与整段解码逐字符相同（含非法字节、GBK 内容）。缓冲区内没有 ASCII 字节时倍增后继续读；每次最多读一块，超长字段交出后缓冲缩回标准大小，后续每批不随扩容放大。BOM 只去一次。
+- 读取：每块 1 MiB，在最后一个 ASCII 字节之后切开再 `toString('utf8')`——UTF-8 多字节序列不含 ASCII 字节，这样切与整段解码逐字符相同（含非法字节、GBK 内容）。缓冲区内没有 ASCII 字节时倍增后继续读；每次最多读一块，超长字段交出后缓冲缩回标准大小，后续每批不随扩容放大；找切分点时只扫描新读入的区间（缓冲开头已确认不含 ASCII 的部分不重复扫描）。BOM 只去一次。
 - 解析：`createCsvRowParser({ onRow })` 的规则与 `parseCsvText` 相同，只在两处把一个字符留到下一块——引号内块尾的 `"`、引号外块尾的 `\r`。单测用小样本穷举切分点、随机文本随机块长与 `parseCsvText` 差分。
 - 读取范围固定为打开时的文件长度；结束时 `fstat` 的长度或修改时间与打开时不同、或读不满，即报 `FILE_READ`「文件在读取过程中发生变化，请重新选择文件后重试」。上层 `generateToolboxCheckingInputs` 的源文件快照核对仍在。
 - 每块之后让出事件循环：worker 内的取消消息、内存监控定时器、写出端的落盘因此能执行。
 - 解析出的字段是对块字符串的子串：V8 对 13 个字符及以上的子串只建视图，长期保留一个取值会连带留住它所在的整块（32 MiB、每块都有新取值的 CSV 扫描后实测留下约 27 MB）。长期保留取值的四处去重集合（`toolbox-split-scan.js` 的预取与单字段扫描、`bounded-values-accumulator.js`、`toolbox.js` 的 `createValuesByFieldAccumulator`）在取值首次进入时用 `detachString`（`file-service/common.js`）换成独立副本；不在解析器里逐格复制（逐格复制使读取慢约一成）。
-- 按行拆分：`assertSourceBudget` 只在 `detectToolboxInputKind` 判为 `xls` 时生效；CSV 仍受缓存容量、输出份数与内存准入约束。
-- 回退开关：`setToolboxCsvStreamingEnabled(false)`，仅供测试与代码级回退，生产代码不调用；模块级状态每个线程各一份。关闭后 `assertSourceBudget` 对 CSV 恢复 64 MiB 上限（此时 CSV 又会整份读入）。
+- 按行拆分：`assertSourceBudget` 对 `detectToolboxInputKind` 判为 `xls` 的文件生效，对 CSV 只在本次不会分块读取时生效（`willStreamToolboxCsv`，与 `openToolboxCsvPass` 共用同一个判定：开关关闭、探测失败、文件头前 4 字节像 Excel 容器的 `.csv` 都会整份读入）；分块读取的 CSV 仍受缓存容量、输出份数与内存准入约束。
+- 回退开关：`setToolboxCsvStreamingEnabled(false)`，仅供测试与代码级回退，生产代码不调用；模块级状态每个线程各一份。关闭后 `assertSourceBudget` 对 CSV 恢复 64 MiB 上限。
 
 ## 五、写出反压
 
@@ -71,7 +71,7 @@
   - `coalesceChars`：把连续的行文本攒到 64 KiB 再交给下游。不合并时每行往返压缩线程一次，实测 86 万行的单文件导出由 11 秒变为 15 秒；合并后回到 11.4 秒。
   - 按行拆分使用的逐行等待模式（`boundedOutput`）行为不变。
 - 写出器 `outputBackpressure: true`：暴露 `pendingOutputBytes`、`waitOutputBelow`。
-- 批边界钩子 `afterBatch`：读取器每读完一批调用一次（CSV 一块、XLSX 一个解压块、XLS 与整文件读取的 CSV 每 2000 行，每张表不足一批的尾批也调用——许多小工作表或许多小文件时否则一次都不检查）；返回 Promise 时读取器等它完成再读下一批，返回空值时不等待。XLSX 最后一块的钩子未完成时解压流可能先发出 `end`，扫描等钩子完成才结束，钩子拒绝即扫描失败。`onRow` 的同步契约不变。XLS 没有钩子时仍同步返回。
+- 批边界钩子 `afterBatch`：读取器每读完一批调用一次（CSV 一块、XLSX 一个解压块；XLS 与整文件读取的 CSV 每行之后——XLS 的行宽没有上界，很多单元格可以引用同一段长文本、写出时逐格展开，按固定行数成批会在第一次检查前积压任意多的输出；钩子不需要等待时返回空值，不让出事件循环）；返回 Promise 时读取器等它完成再读下一批，返回空值时不等待。XLSX 最后一块的钩子未完成时解压流可能先发出 `end`，扫描等钩子完成才结束，钩子拒绝即扫描失败。`onRow` 的同步契约不变。XLS 没有钩子时仍同步返回。
 - `createOutputBackpressureHook`：某个输出的未写出量超过 8 MiB 时，等它回落到 2 MiB。水位按输出文件各自计算（多文件拆分最多 8 个输出）。
 - worker 的导出与合并作业开启；同线程调用方默认关闭。
 

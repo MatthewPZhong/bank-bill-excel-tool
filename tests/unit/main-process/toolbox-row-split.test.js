@@ -345,6 +345,24 @@ test('分块读取被开关关闭（代码级回退）时 CSV 恢复 64 MiB 物�
   } finally { setToolboxCsvStreamingEnabled(true); }
 });
 
+test('文件头只有前 4 字节像 OLE 的 .csv 不会分块读取：仍受 64 MiB 物化预算约束', async (t) => {
+  // 完整的 8 字节 OLE 签名才判为 XLS；只有前 4 字节相符的 .csv 被判为 CSV，但读取时会整份读入后报格式错误。
+  const dir = fixture(t), source = path.join(dir, 'partial-ole.csv');
+  const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0x61, 0x2c, 0x62, 0x0a]));
+  fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
+  const { willStreamToolboxCsv, openToolboxCsvPass } = require('../../../src/backend/toolbox-format/csv-pass');
+  assert.equal(willStreamToolboxCsv(source), false);
+  assert.throws(() => assertSourceBudget(source), { code: 'TOOLBOX_ROWS_SOURCE_BUDGET' });
+  // 判定与实际打开方式一致：能分块读取的文件打开后不持有整表。
+  const plain = path.join(dir, 'plain.csv');
+  fs.writeFileSync(plain, 'a,b\n1,2\n');
+  assert.equal(willStreamToolboxCsv(plain), true);
+  const pass = await openToolboxCsvPass(plain);
+  assert.equal(pass.streaming, true);
+  pass.close();
+});
+
 test('CSV 分块读取后不受 64 MiB 物化预算约束：超过上限的 CSV 进入目录选择', async (t) => {
   const dir = fixture(t), source = path.join(dir, 'input.csv');
   const fd = fs.openSync(source, 'w');

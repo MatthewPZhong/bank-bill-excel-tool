@@ -105,7 +105,7 @@ test.describe('T4 toolbox-large-split-dispatch（桩 worker 协议）', () => {
   test('A4a. 合并作业的异常退出提示写「合并」，拆分作业仍写「大文件拆分」', async () => {
     __test_only_set_worker_script__(STUB_EXIT);
     await assert.rejects(dispatchLargeSplit({ op: 'mergeFiles', filePaths: ['/fake/a.xlsx'], savePath: '/fake/out.xlsx' }).promise,
-      { message: '工具箱合并 worker 异常退出（code=1）' });
+      { message: '工具箱合并 worker 异常退出（code=1）', workerExitCode: 1 });
     await assert.rejects(dispatchLargeSplit({ op: 'exportFilter', filePath: '/fake/x.xlsx' }).promise,
       { message: '工具箱大文件拆分 worker 异常退出（code=1）' });
   });
