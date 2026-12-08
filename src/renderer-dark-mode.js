@@ -29,6 +29,7 @@
     let snapshot = {
       darkModeSchedule: { ...shared.DEFAULT_DARK_MODE_SCHEDULE },
       darkModeLightness: shared.DEFAULT_DARK_MODE_LIGHTNESS,
+      dynamicBackgroundEnabled: shared.DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
       // 调节页预览值；非 null 时强制深色，不改变已保存快照。
       previewLightness: null,
       effectiveTheme: document?.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
@@ -58,17 +59,23 @@
         || !['light', 'dark'].includes(next.effectiveTheme)) return false;
       let schedule;
       let lightness;
+      let dynamicBackgroundEnabled;
       try {
         schedule = shared.validateDarkModeSchedule(next.darkModeSchedule);
         // 未携带深浅度的快照保留当前值；携带时必须合法，不能把坏值拼进主题。
         lightness = next.darkModeLightness === undefined
           ? snapshot.darkModeLightness : shared.validateDarkModeLightness(next.darkModeLightness);
+        // 动态背景开关同理：缺省沿用当前值，携带时必须是布尔值。
+        dynamicBackgroundEnabled = next.dynamicBackgroundEnabled === undefined
+          ? snapshot.dynamicBackgroundEnabled
+          : shared.validateDynamicBackgroundEnabled(next.dynamicBackgroundEnabled);
       } catch (_error) { return false; }
       if (!schedule.enabled && next.effectiveTheme !== 'light') return false;
       snapshot = {
         ...snapshot,
         darkModeSchedule: schedule,
         darkModeLightness: lightness,
+        dynamicBackgroundEnabled,
         effectiveTheme: next.effectiveTheme,
         themeRevision: next.themeRevision,
         ready: true
@@ -114,6 +121,10 @@
         if (disposed || snapshot.saving) throw new Error('设置正在保存，请稍后再试');
         return persist('setDarkModeLightness', shared.validateDarkModeLightness(lightness), '深浅度保存失败');
       },
+      async saveDynamicBackground(enabled) {
+        if (disposed || snapshot.saving) throw new Error('设置正在保存，请稍后再试');
+        return persist('setDynamicBackground', shared.validateDynamicBackgroundEnabled(enabled), '动态背景特效保存失败');
+      },
       startPreview() {
         if (!snapshot.ready) throw new Error('外观设置尚未加载完成');
         return setPreview(snapshot.previewLightness ?? snapshot.darkModeLightness);
@@ -145,6 +156,11 @@
             <span class="appearance-lightness-label">深浅度调节</span>
             <button class="secondary-btn small" data-role="dark-mode-lightness-adjust" type="button">调节</button>
           </div>
+          <div class="appearance-enable-row">
+            <label for="dynamicBackgroundEnabled"><strong>动态背景特效</strong></label>
+            <input id="dynamicBackgroundEnabled" data-role="dark-mode-dynamic-background" type="checkbox" role="switch" aria-label="动态背景特效" />
+          </div>
+          <p class="appearance-hint">仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。</p>
         </fieldset>
         <p class="appearance-feedback" data-role="dark-mode-feedback" role="alert" hidden></p>
       </div>`;
@@ -153,6 +169,7 @@
     const end = host.querySelector('[data-role="dark-mode-end"]');
     const feedback = host.querySelector('[data-role="dark-mode-feedback"]');
     const adjust = host.querySelector('[data-role="dark-mode-lightness-adjust"]');
+    const dynamicBackground = host.querySelector('[data-role="dark-mode-dynamic-background"]');
     const fields = host.querySelector('fieldset');
     const inputs = new Map([[enabled, 'enabled'], [start, 'startTime'], [end, 'endTime']]);
     const dirty = new Map();
@@ -160,6 +177,11 @@
     let saveRequested = false;
     let saveLoop = null;
     let destroyed = false;
+    // 动态背景开关单独保存：null 表示没有待提交的值；保存循环期间不按快照回写勾选状态。
+    // dynamicBusy 须在发起保存前置位：控制器在保存开始时就会同步通知 render。
+    let dynamicWanted = null;
+    let dynamicBusy = false;
+    let dynamicLoop = null;
     function render(snapshot) {
       if (destroyed) return;
       // 原生 time 每输入一位就可能触发 change；禁用或重写活动框会丢失分段输入状态。
@@ -167,6 +189,9 @@
       // 调节页由设置弹窗叠层打开；无宿主或保存中不可打开。
       adjust.disabled = typeof openLayer !== 'function' || snapshot.saving;
       if (!dirty.has('enabled')) enabled.checked = snapshot.darkModeSchedule.enabled;
+      // 其他外观设置保存期间暂不接受切换，避免撞上控制器的单次保存限制。
+      dynamicBackground.disabled = snapshot.saving && !dynamicBusy;
+      if (!dynamicBusy) dynamicBackground.checked = snapshot.dynamicBackgroundEnabled;
       for (const input of [start, end]) {
         const field = inputs.get(input);
         if (!dirty.has(field) && host.ownerDocument.activeElement !== input
@@ -234,6 +259,32 @@
       input.addEventListener('change', submit);
     }
     for (const input of [start, end]) input.addEventListener('blur', () => render(controller.getSnapshot()));
+    async function drainDynamicBackground() {
+      // 连续切换只保存最后一次的值；失败后由收尾的 render 按已保存快照复位。
+      while (dynamicWanted !== null && !destroyed) {
+        const wanted = dynamicWanted;
+        dynamicWanted = null;
+        try {
+          await controller.saveDynamicBackground(wanted);
+        } catch (error) {
+          if (!destroyed) showError(error);
+        }
+      }
+    }
+    dynamicBackground.addEventListener('change', () => {
+      if (destroyed) return undefined;
+      feedback.hidden = true;
+      dynamicWanted = dynamicBackground.checked;
+      if (!dynamicBusy) {
+        dynamicBusy = true;
+        dynamicLoop = drainDynamicBackground().finally(() => {
+          dynamicBusy = false;
+          dynamicLoop = null;
+          render(controller.getSnapshot());
+        });
+      }
+      return dynamicLoop;
+    });
     adjust.addEventListener('click', () => {
       const snapshot = controller.getSnapshot();
       if (destroyed || adjust.disabled || !snapshot.ready || snapshot.saving) return;

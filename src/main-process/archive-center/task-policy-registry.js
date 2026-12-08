@@ -439,6 +439,7 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'settings:set-current-module',
     'settings:set-dark-mode-lightness',
     'settings:set-dark-mode-schedule',
+    'settings:set-dynamic-background',
     'settings:set-enabled-modules',
     'settings:set-recon-id-fix-bill-category',
     'window:close',

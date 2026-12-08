@@ -58,6 +58,8 @@ service 私有维护 metadataEpoch、活动写集合、id/category 与 revision�
 
 [index.html](../../index.html) 明确加载顺序：纯模块 → 宿主/服务/控制器定义 → dialogs 领域工厂 → 公共 Dialogs/Previews 与已有独立控制器 → 应用壳。定义阶段不发业务 IPC。[renderer-dialogs.js](../renderer-dialogs.js) 保留公共提示、部分领域选择工厂及命名转发；不存在第二份配置或场景状态。`legacy-controller-adapter.js` 和生产临时 host 全局已移除。
 
+[dynamic-background.js](dynamic-background.js) 是深色模式下的主页面动态背景（v3.2.26）：不读 `desktopApi`、不发 IPC，只导出纯函数与 `create({ host, document, window, modalRoot, signal })`。是否启用由应用壳在深色模式控制器的 `onChange` 里决定（已勾选、当前为深色、非预览截图），随 `shellAbort` 释放；停用时移除画布与全部监听。
+
 保留的兼容入口是旧 DOM 工厂返回形状、Position 工厂别名及显式预览 facade，供现有测试/预览脚本使用。移除条件是最后一个对应调用方迁移并通过原行为用例；不得仅因主页面迁出就删除这些入口。预览只接收 currentModule 只读值、复制的配置/行快照及命名方法，异步预览等待对应 route.ready、检查代次和当前句柄；不获取生产领域可变 state。
 
 ## 当前检查与证据边界

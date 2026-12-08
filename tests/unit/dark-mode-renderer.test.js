@@ -63,7 +63,7 @@ function harness() {
 
 function mountHarness(h = harness(), options) {
   // 只模拟设置组件需要的节点和事件；保存、订阅与字段合并使用真实组件。
-  const nodes = Object.fromEntries(['enabled', 'start', 'end', 'status', 'feedback', 'lightness-adjust', 'fields'].map((name) => {
+  const nodes = Object.fromEntries(['enabled', 'start', 'end', 'status', 'feedback', 'lightness-adjust', 'dynamic-background', 'fields'].map((name) => {
     const listeners = new Map();
     return [name, {
       value: '', checked: false, hidden: false, isConnected: true,
@@ -79,7 +79,7 @@ function mountHarness(h = harness(), options) {
     innerHTML: '', ownerDocument: h.document, isConnected: true,
     querySelector(selector) {
       if (selector === 'fieldset') return nodes.fields;
-      const name = selector.match(/^\[data-role="dark-mode-(enabled|start|end|status|feedback|lightness-adjust)"\]$/)?.[1];
+      const name = selector.match(/^\[data-role="dark-mode-(enabled|start|end|status|feedback|lightness-adjust|dynamic-background)"\]$/)?.[1];
       assert.ok(name, `未模拟的设置节点：${selector}`);
       return nodes[name];
     }
@@ -590,4 +590,121 @@ test('【调节】无宿主或保存中禁用；点击把调节层交给宿主�
   h.view.destroy();
   h.nodes['lightness-adjust'].dispatch('click');
   assert.equal(layers.length, 1, '销毁后不再打开');
+});
+
+// v3.2.26 动态背景特效开关：与深浅度一样随快照下发，单独保存。
+function dynamicBackgroundHarness() {
+  const h = harness();
+  const dynamicCalls = [];
+  const dynamicPending = [];
+  h.controller.dispose();
+  const controller = createController({
+    document: h.document,
+    onChange: (snapshot) => h.changes.push(snapshot),
+    api: {
+      onDarkModeScheduleChanged(callback) { h.listener = callback; return () => {}; },
+      setDarkModeSchedule(config) {
+        h.calls.push(config);
+        const request = deferred();
+        h.pending.push(request);
+        return request.promise;
+      },
+      setDynamicBackground(value) {
+        dynamicCalls.push(value);
+        const request = deferred();
+        dynamicPending.push(request);
+        return request.promise;
+      }
+    }
+  });
+  return { ...h, controller, dynamicCalls, dynamicPending, emit: (snapshot) => h.listener?.(snapshot) };
+}
+
+test('快照动态背景开关：默认开启，非布尔整份拒绝，缺省沿用当前值并通知应用壳', () => {
+  const h = dynamicBackgroundHarness();
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, true);
+  assert.equal(h.controller.accept({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: false }), true);
+  assert.equal(h.changes.at(-1).dynamicBackgroundEnabled, false);
+  for (const dynamicBackgroundEnabled of [0, 1, 'true', null]) {
+    assert.equal(h.controller.accept({ ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled }), false);
+  }
+  assert.equal(h.controller.getSnapshot().themeRevision, 1);
+  assert.equal(h.controller.accept(makeSnapshot(2, 'dark', enabled)), true);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  h.controller.dispose();
+});
+
+test('saveDynamicBackground 校验后单次保存；失败保留已保存值，成功应用回包', async () => {
+  const h = dynamicBackgroundHarness();
+  await assert.rejects(h.controller.saveDynamicBackground(false), /尚未加载/);
+  h.emit(makeSnapshot(1, 'dark', enabled));
+  await assert.rejects(h.controller.saveDynamicBackground('false'), /必须是布尔值/);
+  assert.equal(h.dynamicCalls.length, 0);
+  const failing = h.controller.saveDynamicBackground(false);
+  assert.equal(h.controller.getSnapshot().saving, true);
+  await assert.rejects(h.controller.saveDynamicBackground(true), /正在保存/);
+  h.dynamicPending[0].resolve({ status: 'failed', message: '模拟数据库写入失败' });
+  await assert.rejects(failing, /模拟数据库写入失败/);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, true);
+  assert.equal(h.controller.getSnapshot().saving, false);
+  const saving = h.controller.saveDynamicBackground(false);
+  h.dynamicPending[1].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
+  assert.equal((await saving).dynamicBackgroundEnabled, false);
+  assert.deepEqual(h.dynamicCalls, [false, false]);
+  h.controller.dispose();
+});
+
+test('设置页「动态背景特效」：按快照勾选，切换即保存，连续切换只保存最终值', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit(makeSnapshot(1, 'dark', enabled));
+  assert.equal(box.checked, true, '默认勾选');
+  assert.equal(box.disabled, false);
+  box.checked = false;
+  const loop = box.dispatch('change');
+  assert.deepEqual(h.dynamicCalls, [false]);
+  assert.equal(box.checked, false, '保存开始时的快照通知不能把勾选改回去');
+  assert.equal(box.disabled, false, '自身保存期间保持可用');
+  // 保存期间再切换两次：不重复发请求，也不被在途快照改回。
+  box.checked = true;
+  box.dispatch('change');
+  box.checked = false;
+  box.dispatch('change');
+  assert.equal(h.dynamicCalls.length, 1);
+  assert.equal(box.checked, false);
+  assert.equal(box.disabled, false, '自身保存期间保持可用');
+  h.dynamicPending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.dynamicCalls, [false, false]);
+  h.dynamicPending[1].resolve({ status: 'ok', ...makeSnapshot(3, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await loop;
+  assert.equal(box.checked, false);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.nodes.feedback.hidden, true, '成功保存不显示错误');
+  h.view.destroy();
+});
+
+test('设置页「动态背景特效」：保存失败回显并按已保存值复位；其他外观设置保存中禁用', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
+  box.checked = false;
+  const loop = box.dispatch('change');
+  h.dynamicPending[0].resolve({ status: 'failed', message: '模拟数据库写入失败' });
+  await loop;
+  assert.equal(box.checked, true, '失败后复位为已保存值');
+  assert.equal(h.nodes.feedback.hidden, false);
+  assert.match(h.nodes.feedback.textContent, /模拟数据库写入失败/);
+
+  const scheduleSave = h.controller.save({ ...enabled, startTime: '19:00' });
+  assert.equal(box.disabled, true);
+  h.pending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', { ...enabled, startTime: '19:00' }) });
+  await scheduleSave;
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+
+  h.view.destroy();
+  box.checked = false;
+  assert.equal(box.dispatch('change'), undefined);
+  assert.equal(h.dynamicCalls.length, 1, '销毁后不再保存');
 });

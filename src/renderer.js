@@ -1,4 +1,5 @@
 let darkModeController = null;
+let dynamicBackground = null;
 const DEFAULT_BACKGROUND_SETTINGS = Object.freeze({
   colorHex: '#efe8da',
   imageDataUrl: '',
@@ -1238,14 +1239,26 @@ function applyBackgroundSettings(backgroundSettings) {
   updateBackgroundControls(normalized);
 }
 
+// v3.2.26 动态背景特效：外观设置已加载且勾选、页面当前为深色时启用；预览截图保持静态画面。
+function syncDynamicBackground(snapshot) {
+  if (!dynamicBackground && window.DynamicBackground && elements.appShell) {
+    dynamicBackground = window.DynamicBackground.create({
+      host: elements.appShell, document, window, modalRoot: elements.modalRoot, signal: shellAbort.signal
+    });
+  }
+  dynamicBackground?.setActive(snapshot.ready && snapshot.dynamicBackgroundEnabled
+    && document.documentElement.dataset.theme === 'dark' && window.desktopApi?.previewCapture !== true);
+}
+
 function getDarkModeController() {
   if (!darkModeController && window.DarkModeUI) {
     darkModeController = window.DarkModeUI.createController({
       api: window.desktopApi?.settings,
       document,
-      onChange: () => applyBackgroundSettings(
-        state.isBackgroundPaletteOpen ? state.backgroundDraft : state.backgroundSettings
-      )
+      onChange: (snapshot) => {
+        applyBackgroundSettings(state.isBackgroundPaletteOpen ? state.backgroundDraft : state.backgroundSettings);
+        syncDynamicBackground(snapshot);
+      }
     });
     window.addEventListener('unload', () => darkModeController.dispose(), { once: true });
   }

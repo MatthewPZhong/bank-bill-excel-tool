@@ -349,6 +349,60 @@ async function run() {
       writeRaw.run('100');
     });
 
+    await check('动态背景特效缺省为开启且不写默认键；真实 Preload/Main 保存、推送，失败不改，重开读回，坏值只在读取时回退', async () => {
+      const dynamicRow = () => database.db.prepare("SELECT setting_value FROM app_settings WHERE setting_key = 'dark_mode_dynamic_background'").get();
+      const initial = await runtime.desktopApi.app.getInfo();
+      assert.equal(initial.dynamicBackgroundEnabled, true);
+      assert.equal(dynamicRow(), undefined);
+
+      const events = [];
+      const cancel = runtime.desktopApi.settings.onDarkModeScheduleChanged((snapshot) => events.push(snapshot));
+      const saved = await runtime.desktopApi.settings.setDynamicBackground(false);
+      cancel();
+      assert.equal(saved.status, 'ok');
+      assert.equal(saved.dynamicBackgroundEnabled, false);
+      assert.equal(saved.themeRevision, initial.themeRevision + 1);
+      assert.equal(saved.darkModeLightness, initial.darkModeLightness);
+      assert.deepEqual(plain(saved.darkModeSchedule), plain(initial.darkModeSchedule));
+      assert.deepEqual(events.map((event) => [event.dynamicBackgroundEnabled, event.themeRevision]), [[false, saved.themeRevision]]);
+      assert.equal(dynamicRow().setting_value, '0');
+
+      const before = runtime.scheduler.getSnapshot();
+      for (const value of [0, 1, 'false', null, undefined]) {
+        const invalid = await runtime.desktopApi.settings.setDynamicBackground(value);
+        assert.equal(invalid.status, 'failed');
+        assert.match(invalid.message, /必须是布尔值/);
+      }
+      database.db.exec('PRAGMA query_only = ON');
+      try {
+        const failed = await runtime.desktopApi.settings.setDynamicBackground(true);
+        assert.equal(failed.status, 'failed');
+        assert.ok(failed.message.length > 0);
+      } finally {
+        database.db.exec('PRAGMA query_only = OFF');
+      }
+      assert.deepEqual(runtime.scheduler.getSnapshot(), before);
+      assert.equal(dynamicRow().setting_value, '0');
+
+      runtime.scheduler.stop();
+      database.close();
+      database = new AppDatabase(dbPath);
+      database.init();
+      runtime = bootRuntime(database, tempDir, localTime(23, 0));
+      assert.equal((await runtime.desktopApi.app.getInfo()).dynamicBackgroundEnabled, false);
+
+      const writeRaw = database.db.prepare("UPDATE app_settings SET setting_value = ? WHERE setting_key = 'dark_mode_dynamic_background'");
+      for (const raw of ['true', 'false', '2', '', 'on']) {
+        writeRaw.run(raw);
+        assert.equal(database.getDynamicBackgroundEnabled(), true, raw);
+        assert.equal(dynamicRow().setting_value, raw);
+      }
+      const restored = await runtime.desktopApi.settings.setDynamicBackground(true);
+      assert.equal(restored.status, 'ok');
+      assert.equal(dynamicRow().setting_value, '1');
+      assert.equal(database.getDynamicBackgroundEnabled(), true);
+    });
+
     await check('停用保留自定义时段，主题保存及读取不改写 Clear、背景或图片', async () => {
       const config = { enabled: false, startTime: '22:15', endTime: '07:45' };
       const result = await runtime.desktopApi.settings.setDarkModeSchedule(config);

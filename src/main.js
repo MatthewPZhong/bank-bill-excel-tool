@@ -6760,6 +6760,13 @@ function registerAppHandlers() {
       return { status: 'failed', message: String(error && error.message ? error.message : error) };
     }
   });
+  ipcMain.handle('settings:set-dynamic-background', (_event, enabled) => {
+    try {
+      return { status: 'ok', ...darkModeScheduler.setDynamicBackground(enabled) };
+    } catch (error) {
+      return { status: 'failed', message: String(error && error.message ? error.message : error) };
+    }
+  });
   ipcMain.handle('settings:set-current-module', (_event, moduleId) => {
     try {
       database.setCurrentModule(moduleId);
@@ -26422,6 +26429,8 @@ async function initializeApplication() {
       writeSchedule: (config) => database.setDarkModeSchedule(config),
       readLightness: () => database.getDarkModeLightness(),
       writeLightness: (lightness) => database.setDarkModeLightness(lightness),
+      readDynamicBackground: () => database.getDynamicBackgroundEnabled(),
+      writeDynamicBackground: (enabled) => database.setDynamicBackgroundEnabled(enabled),
       nativeTheme,
       getWindows: () => BrowserWindow.getAllWindows(),
       focusSource: app,

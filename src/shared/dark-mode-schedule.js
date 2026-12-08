@@ -93,6 +93,18 @@
     }
   }
 
+  // v3.2.26：动态背景特效开关，只在深色主题下生效；缺失或损坏按默认开启处理。
+  const DEFAULT_DYNAMIC_BACKGROUND_ENABLED = true;
+
+  function validateDynamicBackgroundEnabled(value) {
+    if (typeof value !== 'boolean') throw new Error('动态背景特效的启用状态必须是布尔值');
+    return value;
+  }
+
+  function normalizeDynamicBackgroundEnabled(value) {
+    return typeof value === 'boolean' ? value : DEFAULT_DYNAMIC_BACKGROUND_ENABLED;
+  }
+
   function parseHex(hex) {
     return [1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16));
   }
@@ -132,6 +144,9 @@
     validateDarkModeLightness,
     normalizeDarkModeLightness,
     resolveDarkModePalette,
-    resolveDarkBackgroundColor
+    resolveDarkBackgroundColor,
+    DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
+    validateDynamicBackgroundEnabled,
+    normalizeDynamicBackgroundEnabled
   });
 });

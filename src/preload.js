@@ -217,6 +217,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     initialDarkModeLightness: INITIAL_DARK_MODE_LIGHTNESS,
     setDarkModeSchedule: (config) => ipcRenderer.invoke('settings:set-dark-mode-schedule', config),
     setDarkModeLightness: (lightness) => ipcRenderer.invoke('settings:set-dark-mode-lightness', lightness),
+    setDynamicBackground: (enabled) => ipcRenderer.invoke('settings:set-dynamic-background', enabled),
     onDarkModeScheduleChanged: (listener) => {
       if (typeof listener !== 'function') return () => {};
       const handler = (_event, snapshot) => listener(snapshot);
