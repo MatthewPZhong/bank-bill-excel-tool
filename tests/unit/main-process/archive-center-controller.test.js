@@ -1507,11 +1507,11 @@ test('outbox 重放为部分失败正式批次时不得释放失败文件源路�
 
   service.createBatch = async () => ({ ok: false, message: 'archive database busy' });
   const created = await controller.sink.createBatch({
-    moduleId: 'position-reconciliation-process',
-    moduleCode: 'POSITION',
-    moduleName: '平盘对账数据处理',
-    sourceOperation: 'position-reconciliation:bank:apply-import',
-    metadata: { positionOperationToken: 'operation-partial' },
+    moduleId: 'pre-fund-reconciliation',
+    moduleCode: 'PREFUND',
+    moduleName: '前置资金对账',
+    sourceOperation: 'pre-fund-reconciliation:run',
+    metadata: { operationToken: 'operation-partial' },
     files: [
       { filePath: inputPath, role: 'input' },
       { filePath: outputPath, role: 'output' }
@@ -1523,7 +1523,7 @@ test('outbox 重放为部分失败正式批次时不得释放失败文件源路�
     ok: false,
     batch: {
       id: 1,
-      batchNumber: 'POSITION-20260720-001',
+      batchNumber: 'PREFUND-20260720-001',
       archiveStatus: 'failed',
       failedArtifactCount: 1
     },
@@ -3072,7 +3072,7 @@ test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时�
   assert.equal(discardLogs().length, 3, '重做时再记一次');
 });
 
-test('平盘遗留通知重放时抛出数据错误：逐条丢弃并继续下一条；存储故障与其他模块的抛错保持原有处理', async (t) => {
+test('平盘遗留通知重放时直接抛出错误：不论原因逐条丢弃并继续下一条；其他模块的抛错保持原有处理', async (t) => {
   // file-batch owner、批次仍在：重放要读取 Task Run，仓储对通知里的字段做校验时会直接抛出（不是返回失败）。
   const persistFileNotice = (harness, batchId, taskRunId, moduleId = POSITION_MODULE_ID) => {
     harness.batches.push({ id: batchId, batchNumber: `2026-08-18-${batchId}`, moduleId });
@@ -3099,13 +3099,15 @@ test('平盘遗留通知重放时抛出数据错误：逐条丢弃并继续下�
   const discardDetails = (warnings) => warnings
     .filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
 
-  // ① 数据错误（字段非法、SQLite 约束）：每次重放都会同样抛出，丢弃后其余通知照常重放。
+  // ① 失败即丢弃（spec D6）：字段非法、SQLite 约束、路径不存在，以及数据库被锁、磁盘 IO 这类可能自行恢复的故障，
+  //   都丢弃并记日志，其余通知照常重放，不阻断启动。
   {
     const thrown = {
       'position-data-type': new TypeError('taskRunId 长度不能超过 256'),
       'position-data-constraint': Object.assign(new Error('UNIQUE constraint failed'), { code: 'ERR_SQLITE_ERROR', errcode: 2067 }),
-      // 路径已不存在由通知登记的路径决定，重试不会变。
-      'position-data-missing-path': Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT', errno: -2, syscall: 'open' })
+      'position-data-missing-path': Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT', errno: -2, syscall: 'open' }),
+      'position-db-locked': Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 }),
+      'position-disk-io': Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5, syscall: 'read' })
     };
     const harness = positionOutboxHarness(t, {
       getTaskRun: (taskRunId) => {
@@ -3116,40 +3118,27 @@ test('平盘遗留通知重放时抛出数据错误：逐条丢弃并继续下�
     persistFileNotice(harness, 801, 'position-data-type');
     persistFileNotice(harness, 802, 'position-data-constraint');
     persistFileNotice(harness, 803, 'position-data-missing-path');
+    persistFileNotice(harness, 804, 'position-db-locked');
+    persistFileNotice(harness, 805, 'position-disk-io');
     harness.controller.persistTaskTerminalIntent({
       owner: positionOperationOwner('position-after-error'),
       sourceOperation: 'position-reconciliation:mappings:save',
       terminalOutcome: positionTerminalOutcome('position-after-error')
     });
-    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 1, discarded: 3, remaining: 0 });
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 1, discarded: 5, remaining: 0 });
     assert.deepEqual(harness.outboxStore.list(), []);
     assert.deepEqual(harness.service.finishTaskRunCalls.map((call) => call.taskRunId), ['position-after-error'],
       '抛错的通知之后，其余通知继续重放');
     assert.equal(harness.service.finishFileTaskCalls.length, 0);
     const details = discardDetails(harness.warnings);
-    assert.equal(details.length, 3);
+    assert.equal(details.length, 5);
     assert.equal(details.every((detail) => /^outbox=[0-9a-f-]{36} .*reason=replay-error$/.test(detail)), true,
       JSON.stringify(details));
     // 第二次重放不再有可处理的记录。
     assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 0 });
   }
 
-  // ② 存储故障（SQLite 忙、磁盘 IO、经 cause 包装）：暂时性问题，照旧抛出，通知留盘待下次启动。
-  for (const [label, fault] of [
-    ['SQLite 忙', Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })],
-    ['磁盘 IO', Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5, syscall: 'read' })],
-    ['包装后的存储故障', new Error('读取任务记录失败', {
-      cause: Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR', errcode: 10 })
-    })]
-  ]) {
-    const harness = positionOutboxHarness(t, { getTaskRun: () => { throw fault; } });
-    persistFileNotice(harness, 811, 'position-storage-fault');
-    await assert.rejects(harness.controller.flushOutbox(), (error) => error === fault, label);
-    assert.equal(harness.outboxStore.list().length, 1, label);
-    assert.deepEqual(discardDetails(harness.warnings), [], label);
-  }
-
-  // ③ 对照：其他模块的通知重放抛出数据错误时不丢弃，抛出行为不变。
+  // ② 对照：其他模块的通知重放抛出错误时不丢弃，抛出行为不变。
   {
     const harness = positionOutboxHarness(t, {
       getTaskRun: () => { throw new TypeError('taskRunId 长度不能超过 256'); }
@@ -3161,80 +3150,106 @@ test('平盘遗留通知重放时抛出数据错误：逐条丢弃并继续下�
   }
 });
 
-test('平盘遗留通知重放遇到存储暂不可用：不丢弃，留盘并计入待重试；恢复后照常重放', async (t) => {
-  const sqliteBusy = () => Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
-  const discardCount = (warnings) => warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length;
+test('平盘遗留通知重放返回失败：不论原因一律丢弃并记日志，不留盘、不阻断启动', async (t) => {
+  const discardDetails = (warnings) => warnings
+    .filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
   const enqueueCreateNotice = async (harness) => {
-    const createBatch = harness.service.createBatch;
     harness.service.createBatch = async () => ({ ok: false, code: 'ARCHIVE_ERR_SQLITE_ERROR', message: '存档操作登记失败（ERR_SQLITE_ERROR）' });
     await harness.controller.sink.createBatch({
       moduleId: POSITION_MODULE_ID,
       moduleCode: 'POSITION',
       moduleName: '平盘对账数据处理',
       sourceOperation: 'position-reconciliation:bank:apply-import',
-      operationKey: 'position:storage-fault:create',
-      files: [{ filePath: '/tmp/position-storage-fault.xlsx', role: 'input' }]
+      operationKey: 'position:replay-failed:create',
+      files: [{ filePath: '/tmp/position-replay-failed.xlsx', role: 'input' }]
     });
     assert.equal(harness.outboxStore.list().length, 1);
-    return createBatch;
   };
 
-  // ① 旧格式建批次通知：读取登记记录时数据库被锁（错误在重放内部被捕获，不向外抛）。
-  {
-    const harness = positionOutboxHarness(t);
-    const createBatch = await enqueueCreateNotice(harness);
-    harness.service.createBatch = createBatch;
-    let locked = true;
-    harness.service.repository.getOperationIssuance = () => {
-      if (locked) throw sqliteBusy();
-      return null;
-    };
-    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 1 });
-    assert.equal(harness.outboxStore.list().length, 1, '锁冲突不得丢弃通知');
-    assert.equal(discardCount(harness.warnings), 0);
-    locked = false;
-    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 1, discarded: 0, remaining: 0 });
-    assert.equal(harness.batches.length, 1, '锁解除后源文件照常归档');
-    assert.equal(discardCount(harness.warnings), 0);
-  }
-
-  // ② 服务返回的失败结果：数据库错误、文件被占用（含逐文件结果）算存储暂不可用；源文件不存在不算。
-  for (const [label, result, retained] of [
-    ['建批次返回数据库错误', { ok: false, code: 'ARCHIVE_ERR_SQLITE_ERROR', message: 'x' }, true],
-    ['存档位置正在变更', { ok: false, code: 'ARCHIVE_STORAGE_MAINTENANCE', message: 'x' }, true],
-    ['附件登记时文件被占用', { ok: false, created: true, batch: { id: 31 }, results: [{ ok: false, code: 'ARCHIVE_EBUSY', retryable: true }] }, true],
-    ['源文件不存在', { ok: false, created: true, batch: { id: 32 }, results: [{ ok: false, code: 'ARCHIVE_ENOENT', retryable: true }] }, false],
-    ['约束冲突', { ok: false, code: 'ARCHIVE_SQLITE_CONSTRAINT_UNIQUE', message: 'x' }, false]
+  // ① 建批次 / 追加返回失败：数据库错误、存档位置变更中、存档盘离线、源文件不存在、约束冲突，处置相同。
+  for (const [label, result] of [
+    ['数据库错误', { ok: false, code: 'ARCHIVE_ERR_SQLITE_ERROR', message: 'x' }],
+    ['存档位置正在变更', { ok: false, code: 'ARCHIVE_STORAGE_MAINTENANCE', message: 'x' }],
+    ['存档根目录不可用', { ok: false, code: 'ARCHIVE_STORAGE_ROOT_UNAVAILABLE', message: 'x' }],
+    ['约束冲突', { ok: false, code: 'ARCHIVE_SQLITE_CONSTRAINT_UNIQUE', message: 'x' }],
+    ['源文件不存在', { ok: false, created: true, batch: { id: 32 }, results: [{ ok: false, code: 'ARCHIVE_ENOENT' }] }]
   ]) {
     const harness = positionOutboxHarness(t);
     await enqueueCreateNotice(harness);
     harness.service.createBatch = async () => result;
-    assert.deepEqual(await harness.controller.flushOutbox(),
-      retained ? { flushed: 0, discarded: 0, remaining: 1 } : { flushed: 0, discarded: 1, remaining: 0 }, label);
-    assert.equal(harness.outboxStore.list().length, retained ? 1 : 0, label);
-    assert.equal(discardCount(harness.warnings), retained ? 0 : 1, label);
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 }, label);
+    assert.deepEqual(harness.outboxStore.list(), [], label);
+    const details = discardDetails(harness.warnings);
+    assert.equal(details.length, 1, label);
+    assert.match(details[0], /reason=replay-incomplete$/, label);
   }
 
-  // ③ operation owner：写 Task Run 终态时数据库被锁 → 留盘；状态冲突 → 丢弃。
+  // ② 重放内部捕获的错误（读取登记记录时数据库被锁）同样丢弃，不向外抛。
   {
-    let locked = true;
+    const harness = positionOutboxHarness(t);
+    await enqueueCreateNotice(harness);
+    harness.service.repository.getOperationIssuance = () => {
+      throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
+    };
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
+    assert.deepEqual(harness.outboxStore.list(), []);
+    assert.equal(discardDetails(harness.warnings).length, 1);
+  }
+
+  // ③ operation owner：写 Task Run 终态时抛错（数据库被锁）同样丢弃。
+  {
     const harness = positionOutboxHarness(t, {
-      finishTaskRun: (taskRunId, outcome) => {
-        if (locked) throw sqliteBusy();
-        return { ok: true, taskRun: { taskRunId, status: outcome.taskStatus } };
-      }
+      finishTaskRun: () => { throw Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 }); }
     });
     harness.controller.persistTaskTerminalIntent({
       owner: positionOperationOwner('position-busy-terminal'),
       sourceOperation: 'position-reconciliation:mappings:save',
       terminalOutcome: positionTerminalOutcome('position-busy-terminal')
     });
-    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 0, remaining: 1 });
-    assert.equal(harness.outboxStore.list().length, 1);
-    locked = false;
-    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 1, discarded: 0, remaining: 0 });
-    assert.equal(discardCount(harness.warnings), 0);
+    assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
+    assert.deepEqual(harness.outboxStore.list(), []);
+    await harness.controller.initialize(); // 不阻断存档中心初始化
   }
+});
+
+test('平盘遗留建批次通知的附件没有全部归档成功时不算重放成功：按未完成丢弃并记日志，不写任务终态', async (t) => {
+  const harness = positionOutboxHarness(t);
+  harness.service.createBatch = async () => ({ ok: false, code: 'ARCHIVE_ENOENT', message: '源文件不存在' });
+  await harness.controller.sink.createBatch({
+    moduleId: POSITION_MODULE_ID,
+    moduleCode: 'POSITION',
+    moduleName: '平盘对账数据处理',
+    sourceOperation: 'position-reconciliation:bank:apply-import',
+    operationKey: 'position:partial:create',
+    files: [
+      { filePath: '/tmp/position-partial-bank.xlsx', role: 'input' },
+      { filePath: '/tmp/position-partial-result.xlsx', role: 'output' }
+    ]
+  });
+  harness.outboxStore.merge(harness.outboxStore.list()[0].id, {
+    terminalOutcome: { taskStatus: 'succeeded', metadata: {} }
+  });
+  // 文件被占用：服务为失败的附件登记了元数据并返回附件编号，但内容没有归档。
+  harness.service.createBatch = async () => ({
+    ok: false,
+    created: true,
+    batch: { id: 41, batchNumber: 'POSITION-20260818-041', archiveStatus: 'failed', failedArtifactCount: 1 },
+    results: [
+      { ok: false, status: 'failed', code: 'ARCHIVE_EBUSY', artifact: { id: 1 } },
+      { ok: true, status: 'ready', artifact: { id: 2 } }
+    ]
+  });
+  let terminalCalls = 0;
+  for (const name of ['completeTaskBatch', 'failTaskBatch', 'cancelTaskBatch']) {
+    harness.service[name] = async () => { terminalCalls += 1; return { ok: true, batch: { id: 41 } }; };
+  }
+
+  assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
+  assert.deepEqual(harness.outboxStore.list(), []);
+  assert.equal(terminalCalls, 0, '附件未全部归档时不把任务写成终态');
+  const details = harness.warnings.filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
+  assert.equal(details.length, 1);
+  assert.match(details[0], /^outbox=[0-9a-f-]{36} operation=position-reconciliation:bank:apply-import batchId=41 reason=replay-incomplete$/);
 });
 
 test('对应批次已永久删除的平盘遗留通知：确认处置日志后移除，不复活批次；日志未写入时留盘', async (t) => {

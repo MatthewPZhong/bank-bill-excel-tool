@@ -102,6 +102,12 @@ function filesHaveDurableArtifacts(files, created) {
   });
 }
 
+// 建批次 / 追加的结果里是否有没归档成功的文件（整体失败，或逐文件结果里有失败）。
+function replayHasFailedFile(created) {
+  const results = created && Array.isArray(created.results) ? created.results : [];
+  return Boolean(created && created.ok === false) || results.some((result) => !result || result.ok === false);
+}
+
 function outboxFilesHaveDurableArtifacts(record, created) {
   const files = record && record.payload && Array.isArray(record.payload.files)
     ? record.payload.files
@@ -176,35 +182,6 @@ function isBackendResetOutboxRecordWithInvalidOwner(payload) {
     }
   }
   return declared.length > 0 && declared.every((moduleId) => isBackendResetModuleId(moduleId));
-}
-
-// 重放平盘遗留通知时的失败是否属于“存储暂不可用”（SQLite 或文件系统本身暂时出问题）。入参可以是抛出的错误，
-//   也可以是存档服务返回的失败结果（其 code 是原错误码加 ARCHIVE_ 前缀）。存储暂不可用时保持原有处理：
-//   抛出的照旧抛出，返回失败的通知留盘并计入待重试数量，下次启动再试；其余视为通知本身无法处理
-//   ——每次重放都会同样失败，丢弃。
-//   - SQLite：约束、类型、长度与参数范围错误（主错误码 18 / 19 / 20 / 25）由写入的数据决定，不算；其余都算。
-//   - 文件系统：只认占用、权限、句柄 / 空间 / 内存不足、IO 这类与路径内容无关的错误码；ENOENT、ENOTDIR 等
-//     由通知登记的路径决定（平盘暂存目录会被启动清理删除），重试不会变，不算。
-//   - 存档位置正在变更（ARCHIVE_STORAGE_MAINTENANCE）：算。
-const SQLITE_DATA_ERROR_CODES = Object.freeze([18, 19, 20, 25]);
-const TRANSIENT_STORAGE_ERROR_CODES = Object.freeze([
-  'EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE', 'EIO', 'ENOSPC', 'EDQUOT', 'EAGAIN', 'ETIMEDOUT', 'EROFS', 'ENOMEM',
-  'STORAGE_MAINTENANCE'
-]);
-function isOutboxReplayStorageFault(failure) {
-  for (let current = failure, depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
-    const code = (typeof current.code === 'string' ? current.code : '').replace(/^ARCHIVE_/, '');
-    if (typeof current.errcode === 'number') {
-      // 扩展错误码的低 8 位是主错误码。
-      return !SQLITE_DATA_ERROR_CODES.includes(current.errcode % 256);
-    }
-    if (code === 'ERR_SQLITE_ERROR' || /^SQLITE_/.test(code)) {
-      return !/^SQLITE_(?:CONSTRAINT|MISMATCH|TOOBIG|RANGE)/.test(code);
-    }
-    if (TRANSIENT_STORAGE_ERROR_CODES.includes(code)) return true;
-    current = current.cause;
-  }
-  return false;
 }
 
 // 丢弃日志里的审计标识：只取通道名、Task Run 与批次号这类不含业务数据的标识，并限制字符集与长度；不写文件路径。
@@ -324,19 +301,6 @@ class ArchiveCenterController {
   _warn(message, detail = '') {
     if (typeof this.logWarning !== 'function') return;
     try { this.logWarning(message, detail); } catch (_error) { /* logging must not break archive */ }
-  }
-
-  // outbox 重放中各个“失败后留盘”的位置把错误或失败结果报到这里；重放平盘遗留通知时据此判断
-  //   这次失败是不是存储暂不可用（见 isOutboxReplayStorageFault）。不在重放平盘通知时是空操作。
-  _noteOutboxReplayFailure(...failures) {
-    if (!this._outboxReplayFaultProbe) return;
-    for (const failure of failures) {
-      if (isOutboxReplayStorageFault(failure)) this._outboxReplayFaultProbe.storageFault = true;
-      const results = failure && typeof failure === 'object' && Array.isArray(failure.results) ? failure.results : [];
-      if (results.some((result) => result && result.ok === false && isOutboxReplayStorageFault(result))) {
-        this._outboxReplayFaultProbe.storageFault = true;
-      }
-    }
   }
 
   // 不可逆处置（丢弃通知）前的审计记录：返回是否确认写入。日志入口缺失、抛错或明确返回 false 都算未写入。
@@ -615,8 +579,6 @@ class ArchiveCenterController {
     //   所以日志没有确认写入（活动日志不可写等）时不移除：通知留盘、不计入待重试数量（不阻断启动），
     //   下次重放再处置。移除失败则下次启动重做并再记一次。
     const unloggedBackendResetIds = new Set();
-    // 本轮重放遇到存储暂不可用的平盘通知：不丢弃，留盘并照常计入待重试数量。
-    const storageFaultBackendResetIds = new Set();
     const discardBackendResetRecord = (record, reason) => {
       const logged = this._recordDisposition(
         '平盘对账后端已清空，丢弃遗留的存档 outbox 通知',
@@ -672,7 +634,6 @@ class ArchiveCenterController {
           terminalOutcome
         );
         if (!terminalResult || terminalResult.ok === false) {
-          this._noteOutboxReplayFailure(terminalResult);
           this._warn(
             '存档 outbox 的 Task Run 终态收口失败',
             terminalResult && terminalResult.message || 'Task Run 终态写入失败'
@@ -716,7 +677,6 @@ class ArchiveCenterController {
               files: payload.settleFiles
             });
             if (!settlement || settlement.durable !== true) {
-              this._noteOutboxReplayFailure(settlement);
               this._warn(
                 '存档 outbox 的 File Task artifact 尚未全部 durable',
                 settlement && settlement.message || `batch=${batchContext.batchId}`
@@ -738,7 +698,6 @@ class ArchiveCenterController {
           && terminalResult.taskRun
           && terminalResult.taskRun.status === terminalOutcome.taskStatus;
         if ((!terminalResult || terminalResult.ok === false) && !benignTerminal) {
-          this._noteOutboxReplayFailure(terminalResult);
           this._warn(
             '存档 outbox 的 File Task 终态收口失败',
             terminalResult && terminalResult.message || 'File Task 终态写入失败'
@@ -787,8 +746,6 @@ class ArchiveCenterController {
           }
         }
       } catch (error) {
-        // 建批次 / 追加返回失败结果时，随后因缺少 batchId 抛出的是通用错误，原因在失败结果里。
-        this._noteOutboxReplayFailure(error, created);
         this._warn('存档 outbox 重放失败', error && error.message ? error.message : String(error));
         return;
       }
@@ -806,12 +763,12 @@ class ArchiveCenterController {
           `outbox=${record.id}，批次=${issuance.batchNumber}`
         );
       } else {
-        if (!created || !created.batch) {
-          this._noteOutboxReplayFailure(created);
-          return;
-        }
+        if (!created || !created.batch) return;
+        // v3.2.26：平盘批次在存档中心隐藏，没有重试失败附件的入口。附件只登记了元数据、内容没有归档成功的
+        //   （建批次 / 追加整体失败，或逐文件结果里有失败）不算重放成功：不在这里静默消费，
+        //   留给整轮结束后按“重放未完成”丢弃并记日志。
+        if (backendResetIds.has(record.id) && replayHasFailedFile(created)) return;
         if (!outboxFilesHaveDurableArtifacts(record, created)) {
-          this._noteOutboxReplayFailure(created);
           this._warn(
             '存档 outbox 已建批次但附件登记不完整',
             `outbox=${record.id}，已保留重放任务和源文件`
@@ -840,7 +797,6 @@ class ArchiveCenterController {
             });
           }
         } catch (error) {
-          this._noteOutboxReplayFailure(error);
           this._warn(
             '存档 outbox 已追加但任务终态意图持久化失败',
             error && error.message ? error.message : String(error)
@@ -855,7 +811,6 @@ class ArchiveCenterController {
           terminalOutcome
         );
         if (!terminalResult || terminalResult.ok === false) {
-          this._noteOutboxReplayFailure(terminalResult);
           this._warn(
             '存档 outbox 已追加但原任务终态收口失败',
             terminalResult && terminalResult.message || '任务终态写入失败'
@@ -872,7 +827,6 @@ class ArchiveCenterController {
               terminalResult
             });
           } catch (error) {
-            this._noteOutboxReplayFailure(error);
             this._warn(
               '存档 outbox 原任务已终结但业务恢复收口失败',
               error && error.message ? error.message : String(error)
@@ -912,23 +866,22 @@ class ArchiveCenterController {
         await replayOutboxRecord(record);
         continue;
       }
-      // v3.2.26（spec D6）：平盘遗留通知的重放失败按单条判断。
-      //   - 通知本身无法处理（字段超长、格式非法、状态冲突、批次或源文件已不存在等）：每次重放都会同样失败，
-      //     又没有原任务可以修复——抛出的在这里丢弃并继续下一条，返回失败的在整轮结束后丢弃，都不阻断启动。
-      //   - 存储暂不可用（数据库被锁、磁盘 IO 等）：与其他模块一样处理——抛出的照旧抛出，
-      //     返回失败的留盘并计入待重试数量，下次启动再试。
-      //   其他模块的通知不经过这里，行为不变。
-      const probe = { storageFault: false };
-      this._outboxReplayFaultProbe = probe;
+      // v3.2.26（spec D6“重放失败则丢弃”，用户 2026-12-07 再次确认）：平盘遗留通知只要这次重放没有成功就丢弃，
+      //   不区分失败原因——包括数据库被锁、存档盘离线这类可能自行恢复的故障——也不阻断启动。
+      //   平盘没有原任务可以修复这些通知，其数据按 D2 在启动时无条件删除、历史批次隐藏；按失败原因细分
+      //   需要存档服务提供错误分类，收益不抵复杂度。重放直接抛出的在这里丢弃并继续下一条，
+      //   返回失败而留盘的在整轮结束后丢弃。其他模块的通知不经过这里，行为不变。
       try {
         await replayOutboxRecord(record);
       } catch (error) {
-        if (isOutboxReplayStorageFault(error) || !this.outboxStore.get(record.id)) throw error;
-        discardBackendResetRecord(record, 'replay-error');
-      } finally {
-        this._outboxReplayFaultProbe = null;
+        if (this.outboxStore.get(record.id)) {
+          discardBackendResetRecord(record, 'replay-error');
+        } else {
+          // 通知已消费（已从 outbox 移除），其后的收尾出错：无可丢弃，只记日志。
+          this._warn('平盘遗留的存档 outbox 通知已消费，后续收尾出错',
+            error && error.message ? error.message : String(error));
+        }
       }
-      if (probe.storageFault) storageFaultBackendResetIds.add(record.id);
     }
     if (retainedRetiredIds.size && !this._retiredOutboxReported) {
       this._retiredOutboxReported = true;
@@ -938,8 +891,7 @@ class ArchiveCenterController {
     //   对应批次 / Task Run 若仍在进行中，不再受这条通知保护，由启动扫尾标为中断。
     if (backendResetIds.size) {
       for (const item of this.outboxStore.list()) {
-        if (backendResetIds.has(item.id) && !unloggedBackendResetIds.has(item.id)
-            && !storageFaultBackendResetIds.has(item.id)) {
+        if (backendResetIds.has(item.id) && !unloggedBackendResetIds.has(item.id)) {
           discardBackendResetRecord(item, 'replay-incomplete');
         }
       }
@@ -992,7 +944,6 @@ class ArchiveCenterController {
         terminalOutcome
       );
     } catch (error) {
-      this._noteOutboxReplayFailure(error);
       return {
         ok: false,
         code: error && error.code || 'ARCHIVE_TASK_TERMINAL_FAILED',
@@ -1025,7 +976,6 @@ class ArchiveCenterController {
           return false;
         }
       } catch (error) {
-        this._noteOutboxReplayFailure(error);
         this._warn('File Task 收口凭证读取失败，保留原通知', error.message);
         return false;
       }
@@ -1057,7 +1007,6 @@ class ArchiveCenterController {
       }
       return true;
     } catch (error) {
-      this._noteOutboxReplayFailure(error);
       this._warn(
         '存档 outbox 原任务已终结但业务恢复收口失败',
         error && error.message ? error.message : String(error)

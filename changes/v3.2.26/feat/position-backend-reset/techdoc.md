@@ -78,7 +78,7 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 ### 7.2 遗留现场的处理（spec D6，🔴 需人工复核）
 
 - **进行中批次与 Task Run**：通用启动扫尾标为 `failed` / `ARCHIVE_TASK_INTERRUPTED`；待存档附件照常收口并计入清理闸门。原先平盘 owner 提供的“恢复批次保护”随 owner 删除，不再有批次被排除在扫尾之外。
-- **outbox 通知**：重放前先预检——owner 无法解析但能从通知自身独立确认归属平盘的（顶层与 owner 里声明的 `moduleId` 至少一处、且全部是平盘），以及终态意图无法按现有 route 登记规范化的（令牌为空、route 未登记），直接丢弃，不写 Task Run；owner 无法解析且归属不明或声明冲突的不丢弃，仍由通用路径按原有方式报错。其余按通用路径重放，业务收尾走 `legacy-position-terminal-route.js` 的空操作。平盘通知的重放失败按单条判断，区分两类（`isOutboxReplayStorageFault`，同时看抛出的错误与存档服务返回的失败结果及逐文件结果）：**存储暂不可用**——SQLite 错误（约束 / 类型 / 长度 / 参数范围错误除外）、文件被占用 / 权限 / 句柄或空间不足 / IO 这类与路径内容无关的文件系统错误、存档位置正在变更——与其他模块一样处理：抛出的照旧抛出，返回失败的通知留盘并计入待重试数量，下次启动再试；**通知本身无法处理**——字段超长、格式非法、SQLite 约束类错误、Task Run 终态冲突、批次或源文件已不存在（`ENOENT` 由通知登记的路径决定，暂存目录又会被启动清理删除，重试不会变）等——抛出的当场丢弃并继续下一条，返回失败的在一轮重放结束后丢弃。对应批次已永久删除的平盘通知不复活批次，同样按丢弃处置（`reason=batch-deleted`）。每条丢弃**先**写一条 `warning` 日志（“平盘对账后端已清空，丢弃遗留的存档 outbox 通知”，带 `outbox=<id> operation=<通道> taskRun=<id> batch=<批次号> reason=<owner-invalid|terminal-intent-invalid|replay-error|replay-incomplete|batch-deleted>`；无 owner 的追加通知没有批次号，改带 `batchId=<目标批次 ID>`；不写文件路径），**确认写入后再**从 outbox 移除：通知移除后无处补记，所以日志入口缺失、抛错或返回写入失败（`main.js` 的 `logWarning` 回传 `appendActivityLogEntry` 的结果）时不移除，通知留盘、不计入待重试数量（不阻断启动），下次重放再处置；移除失败的下次启动重做并再记一次。其他模块的记录不受影响，仍按原有规则保留待重试。
+- **outbox 通知**：口径是 spec D6 的“失败即丢弃”（用户 2026-12-07 再次确认）——平盘遗留通知只要这次重放没有成功就丢弃，不区分失败原因（含数据库被锁、存档盘离线这类可能自行恢复的故障），不留盘重试、不阻断启动。具体分四处：① 重放前预检：owner 无法解析但能从通知自身独立确认归属平盘的（顶层与 owner 里声明的 `moduleId` 至少一处、且全部是平盘），以及终态意图无法按现有 route 登记规范化的（令牌为空、route 未登记），直接丢弃，不写 Task Run；owner 无法解析且归属不明或声明冲突的不丢弃，仍由通用路径按原有方式报错。② 其余按通用路径逐条重放，业务收尾走 `legacy-position-terminal-route.js` 的空操作；重放直接抛出的当场丢弃并继续下一条（`replay-error`）。③ 对应批次已永久删除的不复活批次，按丢弃处置（`batch-deleted`）；建批次 / 追加整体失败或逐文件结果里有失败的（附件只登记了元数据、内容没有归档，平盘批次隐藏后也没有重试入口）不算重放成功，不写任务终态。④ 一轮重放结束后仍留在 outbox 的平盘记录（Task Run 终态冲突、批次已不存在、建批次失败、附件未全部归档等）丢弃（`replay-incomplete`）。每条丢弃**先**写一条 `warning` 日志（“平盘对账后端已清空，丢弃遗留的存档 outbox 通知”，带 `outbox=<id> operation=<通道> taskRun=<id> batch=<批次号> reason=<owner-invalid|terminal-intent-invalid|replay-error|replay-incomplete|batch-deleted>`；无 owner 的追加通知没有批次号，改带 `batchId=<目标批次 ID>`；不写文件路径），**确认写入后再**从 outbox 移除：通知移除后无处补记，所以日志入口缺失、抛错或返回写入失败（`main.js` 的 `logWarning` 回传 `appendActivityLogEntry` 的结果）时不移除，通知留盘、不计入待重试数量（不阻断启动），下次重放再处置；移除失败的下次启动重做并再记一次。其他模块的记录不受影响，仍按原有规则保留待重试。
 - **只追加、无终态意图的记录**（`metadata.positionOperationToken`）：`resolveOutboxTerminalIntent` 不再注入，追加完成即移除，对应批次由启动扫尾标中断。
 - **到期清理的收口凭证**：`_deleteOwnerInventory` 对平盘批次在其 Task Run 已终态（`succeeded` / `failed` / `cancelled` / `interrupted`）时不再要求原 owner 收口凭证；Task Run 仍在进行中的照旧拒绝；前半段“outbox 仍引用该批次则拒绝”的检查保留。
 - **到期候选**：`listExpiredBatches` 对平盘不排除进行中批次（与保留模块一致，区别于已下线模块），是否删除由上一条的删除准入把关。
@@ -87,7 +87,7 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 - **存档界面的模块清单**：平盘仍在主菜单的 `MODULES` 里，`src/renderer/dialogs/app-settings.js` 的存档模块筛选与期限模块兜底清单改由 `listArchiveVisibleModules()` 构造，排除渲染端声明的 `ARCHIVE_HIDDEN_MODULE_IDS`（须与后端 `BACKEND_RESET_MODULE_IDS` 一致，`archive-center-ui-contract.test.js` 核对）。
 - **遗留发布记录**：`publication-recovery/archive-owner.js` 的两条平盘导出识别条目保留，`retired-recovery-actions.js` 把 `position:import`、`position:export-run` 加入只读过滤，避免遗留 journal / recovery hold 中止启动。
 
-已知残余：平盘通知重放时遇到存储暂不可用而直接抛出的，本轮重放在此中断（与其他模块一致），其余平盘记录留到下次启动再处理；因存储暂不可用留盘的平盘通知与其他模块的未完成通知一样，会让本次启动的存档 outbox 重放报未完成。
+已知并接受的后果（B213）：升级后首次启动若恰好遇到数据库被锁、存档盘离线、暂存文件被占用，受影响的平盘遗留通知同样被丢弃，其对应的文件不再归档、批次由启动扫尾标为中断；丢弃都有处置日志可查。平盘数据按 D2 本就在启动时无条件删除，历史批次隐藏。
 
 ### 7.3 与计划的偏离
 
@@ -95,7 +95,7 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 | --- | --- | --- | --- |
 | `business-task-adapters.restrictedApis` | 三个已删路径换成现存文件 | 原样保留 | 架构检查不要求路径存在；保留可防同名文件复活后绕过限制，且不触发策略变更 |
 | 流程绑定意图不重放的两处过滤 | 改用 `ARCHIVE_HIDDEN_MODULE_IDS` | 不改，仍只跳过已下线模块 | 平盘的流程绑定意图按通用路径重放即可收口，无需跳过 |
-| 遗留终态通知的丢弃条件（spec D6“失败则丢弃”） | 重放失败即丢弃 | 只在通知本身无法处理时丢弃；存储暂不可用时保留、按其他模块的方式处理；丢弃前须确认处置日志已写入 | 审查发现锁冲突这类暂时性故障会让本可归档的文件被永久放弃，且丢弃后无处补记审计记录；比 D6 更保守，不扩大丢弃范围 |
+| 遗留终态通知的丢弃条件（spec D6“失败则丢弃”） | 重放失败即丢弃 | 同计划；丢弃前须确认处置日志已写入 | 审查期间曾改成“存储暂不可用时保留”，但准确区分需要改所有模块共用的存档服务失败结果，用户 2026-12-07 确认回到“失败即丢弃”；日志确认是在 D6 之上加的保护，不扩大丢弃范围 |
 | `scripts/integration/task-adapter-recovery.js` | 去掉平盘样例 | 改写为前置资金样例：文件任务（`pre-fund-reconciliation:export`）不带终态 route，ack 相关场景放在无文件任务（`pre-fund-reconciliation:run`） | `pre-fund-run` 的收尾只接受 operation owner；“文件任务 + 领域收尾故障”的组合在平盘删除后已无生产样例 |
 | `tests/unit/architecture/memory-carriers.test.js` | 按 v3.2.20 先例改 `carrier-inventory.json` | 在测试里扣除已删文件的 2 条载体登记 | 不改动历史版本目录下的清单 |
 | 升级兼容脚本里的“平盘模板用户版本仍可导出” | 写进升级兼容脚本 | 由 `template-resources-versions.js` 覆盖（平盘模板可导入、启用并经 `source().acquire` 取用） | 模板版本与启动清理互不相关，分开验证更直接 |
@@ -111,6 +111,6 @@ POSITIONLINK 是同一存档 `module_id` 下的别名范围，按 `module_id` �
 
 ### 7.5 验证入口
 
-- 单测：`position-legacy-data-purge`、`position-backend-reset-registrations`、`template-resources-position-structures`、`archive-center-controller`（文末 13 个平盘用例）、`archive-delete-plan-owned-source-missing`、`backend/database/archive-repository-position-hidden`、`renderer-position-reconciliation`、`archive-center-ui-contract`（存档模块清单）；renderer lifecycle 的 `app-settings` 夹具核对两个下拉框不含平盘。
+- 单测：`position-legacy-data-purge`、`position-backend-reset-registrations`、`template-resources-position-structures`、`archive-center-controller`（文末 14 个平盘用例）、`archive-delete-plan-owned-source-missing`、`backend/database/archive-repository-position-hidden`、`renderer-position-reconciliation`、`archive-center-ui-contract`（存档模块清单）；renderer lifecycle 的 `app-settings` 夹具核对两个下拉框不含平盘。
 - 集成：`scripts/integration/position-backend-reset-upgrade-compat.js`（v3.2.25 形态数据目录，真实 Main 启动两次，含真实设置弹窗里的模块下拉框；已列入集成 runner 的独占清单）；`template-resources-versions.js`、`bank-statement-input-template-version.js`、`shared-xlsx-boundary.js`、`archive-center-module-retention.js`、`archive-center-permanent-delete.js`、`task-adapter-recovery.js` 去平盘后的回归。
-- 遗留项：`knowledge/backlog.md` B210（重做时须处理的事项）、B211（共享代码里的平盘专属分支）、B212（Windows 实机验收）。
+- 遗留项：`knowledge/backlog.md` B210（重做时须处理的事项）、B211（共享代码里的平盘专属分支）、B212（Windows 实机验收）、B213（失败即丢弃下已知并接受的后果）。
