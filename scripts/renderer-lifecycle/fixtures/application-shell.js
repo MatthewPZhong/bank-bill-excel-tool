@@ -322,4 +322,46 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(await js(`!!document.querySelector('.release-notes-card')`), false);
   });
 
+  await test('应用壳按主题快照启停动态背景：深色且勾选才垫入画布，取消勾选、转浅色与销毁后移除', async () => {
+    const snapshot = (themeRevision, effectiveTheme, dynamicBackgroundEnabled) => ({
+      darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme, themeRevision, dynamicBackgroundEnabled
+    });
+    const probe = () => js(`(()=>{const shell=document.getElementById('appShell');return {
+      canvases:document.querySelectorAll('canvas.dynamic-background-canvas').length,
+      first:shell.firstElementChild.className, marked:shell.classList.contains('has-dynamic-background'),
+      theme:document.documentElement.dataset.theme};})()`);
+    const push = async (next) => {
+      await js(`for(const listener of shellSubscriptions.get('settings:dark-mode-schedule-changed'))listener({}, ${JSON.stringify(next)}); void 0;`);
+      await flush();
+    };
+    await setup({ info: snapshot(1, 'dark', true) });
+    await clean();
+    const shown = await probe();
+    assert.deepEqual(shown, { canvases: 1, first: 'dynamic-background-canvas', marked: true, theme: 'dark' });
+    assert.equal(await js(`(()=>{const canvas=document.querySelector('canvas.dynamic-background-canvas');return canvas.width>0&&canvas.height>0;})()`), true);
+    await push(snapshot(2, 'dark', false));
+    assert.deepEqual({ ...await probe(), first: '' }, { canvases: 0, first: '', marked: false, theme: 'dark' }, '取消勾选即移除');
+    await push(snapshot(3, 'dark', true));
+    assert.deepEqual(await probe(), shown, '重新勾选即恢复');
+    await push(snapshot(4, 'light', true));
+    assert.deepEqual({ ...await probe(), first: '' }, { canvases: 0, first: '', marked: false, theme: 'light' }, '浅色不显示');
+    await push(snapshot(5, 'dark', true));
+    assert.deepEqual(await probe(), shown);
+    await js(`disposeApplication(); void 0;`); await flush();
+    assert.deepEqual({ ...await probe(), first: '', theme: '' }, { canvases: 0, first: '', marked: false, theme: '' }, '销毁后不残留画布');
+    await clean();
+  });
+
+  await test('应用壳未勾选动态背景或处于浅色时启动不创建画布', async () => {
+    for (const info of [
+      { darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme: 'dark', themeRevision: 1, dynamicBackgroundEnabled: false },
+      { darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme: 'light', themeRevision: 1, dynamicBackgroundEnabled: true }
+    ]) {
+      await setup({ info });
+      await clean();
+      assert.equal(await js(`document.querySelectorAll('canvas.dynamic-background-canvas').length`), 0, JSON.stringify(info));
+      assert.equal(await js(`document.getElementById('appShell').classList.contains('has-dynamic-background')`), false);
+    }
+  });
+
 };

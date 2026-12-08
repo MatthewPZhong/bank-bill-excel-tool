@@ -654,37 +654,55 @@ test('saveDynamicBackground 校验后单次保存；失败保留已保存值，�
   h.controller.dispose();
 });
 
-test('设置页「动态背景特效」：按快照勾选，切换即保存，连续切换只保存最终值', async () => {
+test('设置页「动态背景特效」：按快照勾选，切换即保存，保存途中再切换只补存与已保存值不同的最终值', async () => {
   const h = mountHarness(dynamicBackgroundHarness());
   const box = h.nodes['dynamic-background'];
   h.emit(makeSnapshot(1, 'dark', enabled));
   assert.equal(box.checked, true, '默认勾选');
-  assert.equal(box.disabled, false);
   box.checked = false;
   const loop = box.dispatch('change');
   assert.deepEqual(h.dynamicCalls, [false]);
   assert.equal(box.checked, false, '保存开始时的快照通知不能把勾选改回去');
-  assert.equal(box.disabled, false, '自身保存期间保持可用');
-  // 保存期间再切换两次：不重复发请求，也不被在途快照改回。
+  assert.ok(!box.disabled, '保存期间保持可用');
+  // 保存途中「关 → 开 → 关」：最终值与即将存好的值相同，不再重复写库。
   box.checked = true;
   box.dispatch('change');
   box.checked = false;
   box.dispatch('change');
   assert.equal(h.dynamicCalls.length, 1);
   assert.equal(box.checked, false);
-  assert.equal(box.disabled, false, '自身保存期间保持可用');
   h.dynamicPending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(h.dynamicCalls, [false, false]);
-  h.dynamicPending[1].resolve({ status: 'ok', ...makeSnapshot(3, 'dark', enabled), dynamicBackgroundEnabled: false });
   await loop;
+  assert.deepEqual(h.dynamicCalls, [false], '已保存的最终值不重复提交');
   assert.equal(box.checked, false);
   assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
   assert.equal(h.nodes.feedback.hidden, true, '成功保存不显示错误');
+
+  // 保存途中改成另一个值：等回包后补存一次。
+  box.checked = true;
+  const second = box.dispatch('change');
+  box.checked = false;
+  box.dispatch('change');
+  box.checked = true;
+  box.dispatch('change');
+  assert.deepEqual(h.dynamicCalls, [false, true]);
+  h.dynamicPending[1].resolve({ status: 'ok', ...makeSnapshot(3, 'dark', enabled), dynamicBackgroundEnabled: true });
+  await second;
+  assert.deepEqual(h.dynamicCalls, [false, true]);
+  box.checked = false;
+  const third = box.dispatch('change');
+  box.checked = true;
+  box.dispatch('change');
+  h.dynamicPending[2].resolve({ status: 'ok', ...makeSnapshot(4, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.dynamicCalls, [false, true, false, true], '最终值与刚存好的值不同，补存一次');
+  h.dynamicPending[3].resolve({ status: 'ok', ...makeSnapshot(5, 'dark', enabled), dynamicBackgroundEnabled: true });
+  await third;
+  assert.equal(box.checked, true);
   h.view.destroy();
 });
 
-test('设置页「动态背景特效」：保存失败回显并按已保存值复位；其他外观设置保存中禁用', async () => {
+test('设置页「动态背景特效」：保存失败回显并按已保存值复位；销毁后不再保存', async () => {
   const h = mountHarness(dynamicBackgroundHarness());
   const box = h.nodes['dynamic-background'];
   h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
@@ -695,16 +713,61 @@ test('设置页「动态背景特效」：保存失败回显并按已保存值�
   assert.equal(box.checked, true, '失败后复位为已保存值');
   assert.equal(h.nodes.feedback.hidden, false);
   assert.match(h.nodes.feedback.textContent, /模拟数据库写入失败/);
-
-  const scheduleSave = h.controller.save({ ...enabled, startTime: '19:00' });
-  assert.equal(box.disabled, true);
-  h.pending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', { ...enabled, startTime: '19:00' }) });
-  await scheduleSave;
-  assert.equal(box.disabled, false);
-  assert.equal(box.checked, true);
-
   h.view.destroy();
   box.checked = false;
   assert.equal(box.dispatch('change'), undefined);
   assert.equal(h.dynamicCalls.length, 1, '销毁后不再保存');
+});
+
+test('动态背景保存在途时修改定时设置：等回包后再发，编辑不丢、不报「正在保存」', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
+  box.checked = false;
+  const dynamicLoop = box.dispatch('change');
+  // 背景保存未回包时关闭定时深色，并改了开始时间。
+  h.nodes.enabled.checked = false;
+  h.nodes.enabled.dispatch('input');
+  const scheduleLoop = h.nodes.enabled.dispatch('change');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.calls.length, 0, '背景保存在途时定时保存先不发出');
+  assert.equal(h.nodes.enabled.checked, false, '排队期间保留用户的编辑');
+  assert.equal(h.nodes.feedback.hidden, true);
+  h.dynamicPending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await dynamicLoop;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls, [{ ...enabled, enabled: false }], '背景保存回包后发出定时保存');
+  assert.equal(h.nodes.enabled.checked, false);
+  h.pending[0].resolve({ status: 'ok', ...makeSnapshot(3, 'light', { ...enabled, enabled: false }) });
+  await scheduleLoop;
+  assert.equal(h.controller.getSnapshot().darkModeSchedule.enabled, false);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.nodes.feedback.hidden, true, '全程没有错误提示');
+  h.view.destroy();
+});
+
+test('定时设置保存在途时切换动态背景：等回包后再发，勾选不被改回', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
+  h.nodes.enabled.checked = false;
+  h.nodes.enabled.dispatch('input');
+  const scheduleLoop = h.nodes.enabled.dispatch('change');
+  assert.equal(h.calls.length, 1);
+  assert.ok(!box.disabled, '定时保存期间开关仍可切换');
+  box.checked = false;
+  const dynamicLoop = box.dispatch('change');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.dynamicCalls.length, 0, '定时保存在途时背景保存先不发出');
+  assert.equal(box.checked, false);
+  h.pending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'light', { ...enabled, enabled: false }) });
+  await scheduleLoop;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.dynamicCalls, [false]);
+  assert.equal(box.checked, false, '定时回包的快照不能把排队中的勾选改回去');
+  h.dynamicPending[0].resolve({ status: 'ok', ...makeSnapshot(3, 'light', { ...enabled, enabled: false }), dynamicBackgroundEnabled: false });
+  await dynamicLoop;
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.nodes.feedback.hidden, true, '全程没有错误提示');
+  h.view.destroy();
 });

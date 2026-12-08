@@ -182,6 +182,11 @@
     let dynamicWanted = null;
     let dynamicBusy = false;
     let dynamicLoop = null;
+    // 定时设置与动态背景共用控制器的单次保存：一方请求在途时另一方等它结束再发，编辑不丢。
+    // 在途标记只在真正发出请求的那一段置位，检查到发出之间没有 await，两个循环不会同时发出。
+    let scheduleInFlight = null;
+    let dynamicInFlight = null;
+    const settled = (request) => request.then(() => {}, () => {});
     function render(snapshot) {
       if (destroyed) return;
       // 原生 time 每输入一位就可能触发 change；禁用或重写活动框会丢失分段输入状态。
@@ -189,8 +194,6 @@
       // 调节页由设置弹窗叠层打开；无宿主或保存中不可打开。
       adjust.disabled = typeof openLayer !== 'function' || snapshot.saving;
       if (!dirty.has('enabled')) enabled.checked = snapshot.darkModeSchedule.enabled;
-      // 其他外观设置保存期间暂不接受切换，避免撞上控制器的单次保存限制。
-      dynamicBackground.disabled = snapshot.saving && !dynamicBusy;
       if (!dynamicBusy) dynamicBackground.checked = snapshot.dynamicBackgroundEnabled;
       for (const input of [start, end]) {
         const field = inputs.get(input);
@@ -206,6 +209,8 @@
     }
     async function drainSaves() {
       while (saveRequested && !destroyed) {
+        while (dynamicInFlight) await dynamicInFlight;
+        if (destroyed) return;
         saveRequested = false;
         const submitted = new Map(dirty);
         const next = { ...controller.getSnapshot().darkModeSchedule };
@@ -231,11 +236,14 @@
           showError(error);
           return;
         }
+        const request = controller.save(next);
+        scheduleInFlight = settled(request);
         try {
-          await controller.save(next);
+          await request;
         } catch (error) {
           if (!destroyed) showError(error);
         } finally {
+          scheduleInFlight = null;
           // 回包只能结算本次捕获的编辑；保存期间的新输入仍由下一次请求处理。
           for (const [field, revision] of submitted) {
             if (dirty.get(field) === revision) dirty.delete(field);
@@ -262,12 +270,20 @@
     async function drainDynamicBackground() {
       // 连续切换只保存最后一次的值；失败后由收尾的 render 按已保存快照复位。
       while (dynamicWanted !== null && !destroyed) {
+        while (scheduleInFlight) await scheduleInFlight;
+        if (destroyed || dynamicWanted === null) return;
         const wanted = dynamicWanted;
         dynamicWanted = null;
+        // 最终选择与已保存值相同（如保存途中又切回去）就不再写库。
+        if (wanted === controller.getSnapshot().dynamicBackgroundEnabled) continue;
+        const request = controller.saveDynamicBackground(wanted);
+        dynamicInFlight = settled(request);
         try {
-          await controller.saveDynamicBackground(wanted);
+          await request;
         } catch (error) {
           if (!destroyed) showError(error);
+        } finally {
+          dynamicInFlight = null;
         }
       }
     }

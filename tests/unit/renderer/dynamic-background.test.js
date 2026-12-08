@@ -5,12 +5,12 @@ const DynamicBackground = require('../../../src/renderer/dynamic-background');
 const {
   GLYPH_COLOR, GLYPHS, BLOCKED_SELECTOR, RIPPLE_LIFE_MS, RIPPLE_MAX_RADIUS,
   SPAWN_MIN_INTERVAL_MS, SPAWN_MIN_DISTANCE, MAX_RIPPLES, AMBIENT_FRAME_MS,
-  glyphAt, rippleRadius, rippleIntensity, ambientAlpha,
+  CELL_WIDTH, CELL_HEIGHT, glyphAt, rippleRadius, rippleIntensity, rippleBox, dirtyRowSpans, ambientAlpha,
   isOutsideFeatureBox, shouldSpawnRipple, create
 } = DynamicBackground;
 
 // 只模拟动态背景用到的 window / document / canvas；事件登记遵守 AbortSignal，便于断言清理。
-function makeEnv({ focused = true, modalChildren = 0 } = {}) {
+function makeEnv({ focused = true, modalChildren = 0, width = 320, height = 220, devicePixelRatio = 1 } = {}) {
   let time = 1000;
   let pendingFrame = null;
   let nextFrameId = 0;
@@ -24,10 +24,16 @@ function makeEnv({ focused = true, modalChildren = 0 } = {}) {
     options.signal?.addEventListener('abort', () => registrations.splice(registrations.indexOf(entry), 1), { once: true });
   }
   function makeCanvas() {
+    // draws 只数整窗清空（整窗重画），partials 记录局部清空的矩形（只重画涟漪波及的格子）。
     const context = {
-      draws: 0, images: 0, texts: [], fillStyle: null, globalAlpha: 1,
+      draws: 0, partials: [], images: 0, texts: [], clips: 0, fillStyle: null, globalAlpha: 1,
       setTransform() {},
-      clearRect() { this.draws += 1; },
+      save() {}, restore() {}, beginPath() {}, rect() {},
+      clip() { this.clips += 1; },
+      clearRect(x, y, w, h) {
+        if (x === 0 && y === 0 && w === view.innerWidth && h === view.innerHeight) this.draws += 1;
+        else this.partials.push({ x, y, w, h });
+      },
       drawImage() { this.images += 1; },
       fillText(text) { this.texts.push(text); }
     };
@@ -50,7 +56,7 @@ function makeEnv({ focused = true, modalChildren = 0 } = {}) {
   const modalRoot = { childElementCount: modalChildren };
   const document = { hidden: false, hasFocus: () => focused, createElement: makeCanvas, addEventListener };
   const view = {
-    innerWidth: 320, innerHeight: 220, devicePixelRatio: 1,
+    innerWidth: width, innerHeight: height, devicePixelRatio,
     performance: { now: () => time },
     requestAnimationFrame(callback) { pendingFrame = { id: ++nextFrameId, callback }; return pendingFrame.id; },
     cancelAnimationFrame(id) { cancelled.push(id); if (pendingFrame?.id === id) pendingFrame = null; },
@@ -167,6 +173,8 @@ test('启用时把画布垫到宿主最前并立即画出常驻层，字符图�
   assert.deepEqual([canvas.width, canvas.height], [320, 220]);
   assert.equal(atlas.context.fillStyle, '#FF79C6');
   assert.equal(atlas.context.texts.length, GLYPHS.length * 2, '清晰与辉光各一行');
+  assert.equal(atlas.context.clips, GLYPHS.length * 2, '每个字符裁剪在自己的格子内，辉光不越界');
+  assert.deepEqual([atlas.width, atlas.height], [CELL_WIDTH * GLYPHS.length, CELL_HEIGHT * 2]);
   assert.equal(canvas.context.draws, 1);
   assert.ok(canvas.context.images > 0, '常驻层有字符');
   assert.equal(env.hasPendingFrame(), true);
@@ -199,27 +207,105 @@ test('鼠标在功能框内不触发，框外移动按节流生成涟漪，数�
   background.dispose();
 });
 
-test('只有常驻层时低帧率重绘，有涟漪时逐帧重绘，涟漪到期后回落', () => {
+test('涟漪波及范围随寿命外扩；矩形按行合并成格子区间并裁到网格内', () => {
+  const ripple = { x: 400, y: 300, time: 0 };
+  const young = rippleBox(ripple, 0);
+  const old = rippleBox(ripple, RIPPLE_LIFE_MS + 500);
+  assert.ok(young.right - young.left < old.right - old.left);
+  assert.ok(old.right - ripple.x > RIPPLE_MAX_RADIUS, '到期后按最大范围清理');
+  for (const age of [0, 300, 900, 1500]) {
+    const box = rippleBox(ripple, age);
+    assert.ok(rippleIntensity(box.right - ripple.x + CELL_WIDTH, 0, age) < 0.001, '范围之外不再有可见亮度');
+  }
+
+  const cell = (col, row, cols = 1, rowCount = 1) => ({
+    left: col * CELL_WIDTH + 1, right: (col + cols) * CELL_WIDTH - 1,
+    top: row * CELL_HEIGHT + 1, bottom: (row + rowCount) * CELL_HEIGHT - 1
+  });
+  assert.deepEqual(dirtyRowSpans([cell(2, 1, 3), cell(4, 1, 4)], 20, 10), [{ row: 1, from: 2, to: 7 }], '重叠合并');
+  assert.deepEqual(dirtyRowSpans([cell(2, 1, 2), cell(4, 1, 2)], 20, 10), [{ row: 1, from: 2, to: 5 }], '相邻合并');
+  assert.deepEqual(dirtyRowSpans([cell(10, 3), cell(2, 3)], 20, 10), [{ row: 3, from: 2, to: 2 }, { row: 3, from: 10, to: 10 }]);
+  assert.deepEqual(dirtyRowSpans([cell(-3, 8, 5, 6)], 20, 10), [{ row: 8, from: 0, to: 1 }, { row: 9, from: 0, to: 1 }], '裁到网格内');
+  assert.deepEqual(dirtyRowSpans([cell(30, 2), cell(2, 40), cell(-9, 2, 2)], 20, 10), [], '网格外不产生区间');
+});
+
+test('只有常驻层时低帧率整窗重画；有涟漪时逐帧只重画波及的格子', () => {
+  const env = makeEnv({ width: 1600, height: 1100 });
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  const fullImages = context.images;
+  assert.equal(fullImages, Math.ceil(1600 / CELL_WIDTH) * Math.ceil(1100 / CELL_HEIGHT), '整窗重画覆盖全部格子');
+  const frames = Math.ceil(AMBIENT_FRAME_MS / 16);
+  for (let index = 0; index < frames - 1; index += 1) env.frame(16);
+  assert.equal(context.draws, 1, '未到常驻帧间隔不重绘');
+  assert.equal(context.partials.length, 0);
+  env.frame(16);
+  assert.equal(context.draws, 2);
+
+  env.move(env.outside, 800, 550);
+  for (let index = 0; index < frames - 1; index += 1) {
+    const before = { images: context.images, partials: context.partials.length };
+    env.frame(16);
+    assert.equal(context.draws, 2, '两次常驻帧之间不整窗重画');
+    assert.ok(context.partials.length > before.partials, '涟漪期间逐帧重画');
+    const repainted = context.images - before.images;
+    assert.ok(repainted > 0 && repainted < fullImages / 10, `只重画涟漪附近的格子：${repainted} / ${fullImages}`);
+  }
+  const lastPartial = context.partials.at(-1);
+  assert.equal(lastPartial.h, CELL_HEIGHT);
+  assert.equal(lastPartial.x % CELL_WIDTH, 0);
+  assert.equal(lastPartial.w % CELL_WIDTH, 0);
+  env.frame(16);
+  assert.equal(context.draws, 3, '常驻层照常按低帧率整窗重画');
+  background.dispose();
+});
+
+test('涟漪到期后把它波及过的范围重画一次，随后回到低帧率', () => {
   const env = makeEnv();
   const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
   background.setActive(true);
   const context = mainContext(env);
-  const frames = Math.ceil(AMBIENT_FRAME_MS / 16);
-  for (let index = 0; index < frames - 1; index += 1) env.frame(16);
-  assert.equal(context.draws, 1, '未到常驻帧间隔不重绘');
-  env.frame(16);
-  assert.equal(context.draws, 2);
+  // 让涟漪到期的那一帧落在两次常驻帧之间，走局部重画这条路。
+  for (let index = 0; index < 7; index += 1) env.frame(16);
   env.move(env.outside, 160, 110);
+  for (let index = 0; index < 99; index += 1) env.frame(16);
+  assert.equal(background.getRippleCount(), 1);
+  const before = { draws: context.draws, partials: context.partials.length };
   env.frame(16);
-  env.frame(16);
-  env.frame(16);
-  assert.equal(context.draws, 5, '涟漪期间逐帧重绘');
-  env.frame(RIPPLE_LIFE_MS);
   assert.equal(background.getRippleCount(), 0);
-  const settled = context.draws;
+  assert.equal(context.draws, before.draws, '到期这一帧不是整窗重画');
+  const cleanup = context.partials.slice(before.partials);
+  assert.equal(cleanup.length, Math.ceil(220 / CELL_HEIGHT), '最大范围盖住整个小窗口：每行清理一次');
+  assert.ok(cleanup.every((rect) => rect.x === 0 && rect.w === 320));
+  const settled = { draws: context.draws, partials: context.partials.length, images: context.images };
   env.frame(16);
-  assert.equal(context.draws, settled, '涟漪结束后回到低帧率');
+  assert.deepEqual({ draws: context.draws, partials: context.partials.length, images: context.images }, settled, '清理过后不再逐帧重画');
   assert.equal(env.hasPendingFrame(), true, '常驻层继续流动');
+  background.dispose();
+});
+
+test('被数量上限挤掉的涟漪同样会被清理', () => {
+  const env = makeEnv({ width: 1600, height: 1100 });
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  env.move(env.outside, 100, 100);
+  // 每次先过一个常驻帧再生成下一道：第一道被挤掉时尚未到期，且紧接着的一帧走局部重画。
+  for (let index = 0; index < MAX_RIPPLES; index += 1) {
+    env.frame(SPAWN_MIN_INTERVAL_MS);
+    env.move(env.outside, 1500, 1000 - (index % 2) * 60);
+  }
+  assert.equal(background.getRippleCount(), MAX_RIPPLES);
+  const before = { draws: context.draws, partials: context.partials.length };
+  env.frame(16);
+  assert.equal(context.draws, before.draws);
+  const firstRow = Math.floor(100 / CELL_HEIGHT) * CELL_HEIGHT;
+  const repainted = context.partials.slice(before.partials);
+  assert.ok(repainted.some((rect) => rect.y === firstRow && rect.x <= 96 && rect.x + rect.w > 100), '被挤掉的那道涟漪所在位置被重画');
+  const next = context.partials.length;
+  env.frame(16);
+  assert.ok(context.partials.slice(next).every((rect) => rect.x > 800), '清理只做一次，之后只重画仍在的涟漪');
   background.dispose();
 });
 
@@ -257,6 +343,49 @@ test('弹窗打开、窗口失焦或页面隐藏时暂停并忽略鼠标，恢�
   background.dispose();
 });
 
+test('暂停期间动画时间不走：弹窗停留再久，关闭后涟漪接着播完', () => {
+  const env = makeEnv();
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  env.move(env.outside, 160, 110);
+  env.frame(16);
+  env.frame(16);
+  assert.equal(background.getRippleCount(), 1);
+
+  env.setModalChildren(1);
+  env.advance(5000);
+  // 暂停中改窗口大小：按冻结的时间点重画，涟漪还在。
+  const draws = context.draws;
+  env.emit('resize');
+  assert.equal(context.draws, draws + 1);
+  env.advance(5000);
+  env.setModalChildren(0);
+  env.frame(16);
+  assert.equal(background.getRippleCount(), 1, '停留 10 秒后涟漪没有凭空消失');
+  env.frame(RIPPLE_LIFE_MS - 64);
+  assert.equal(background.getRippleCount(), 1, '剩余寿命从暂停时接着算');
+  env.frame(32);
+  assert.equal(background.getRippleCount(), 0);
+
+  // 失焦与页面隐藏同样冻结；节流也按动画时间计。
+  env.move(env.outside, 60, 60);
+  assert.equal(background.getRippleCount(), 1);
+  env.emit('blur');
+  env.advance(SPAWN_MIN_INTERVAL_MS * 3);
+  env.emit('focus');
+  env.move(env.outside, 260, 60);
+  assert.equal(background.getRippleCount(), 1, '暂停的时间不计入节流间隔');
+  env.document.hidden = true;
+  env.emit('visibilitychange');
+  env.advance(RIPPLE_LIFE_MS * 2);
+  env.document.hidden = false;
+  env.emit('visibilitychange');
+  env.frame(16);
+  assert.equal(background.getRippleCount(), 1);
+  background.dispose();
+});
+
 test('启动时窗口未聚焦或已有弹窗：仍画出一帧静态常驻层，但不排动画帧', () => {
   for (const options of [{ focused: false }, { modalChildren: 1 }]) {
     const env = makeEnv(options);
@@ -279,6 +408,19 @@ test('窗口尺寸变化后按新尺寸重建画布并重绘', () => {
   assert.equal(mainContext(env).draws, 2);
   assert.equal(env.canvases.length, 2, '像素比不变时复用字符图集');
   background.dispose();
+});
+
+test('像素比取到 0.5 的整数倍且不超过 2，格子边界落在画布整像素上', () => {
+  for (const [devicePixelRatio, expected] of [[1, 1], [1.25, 1.5], [1.5, 1.5], [1.75, 2], [3, 2], [0.8, 1]]) {
+    const env = makeEnv({ devicePixelRatio });
+    const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+    background.setActive(true);
+    const [canvas, atlas] = env.canvases;
+    assert.deepEqual([canvas.width, canvas.height], [320 * expected, 220 * expected], String(devicePixelRatio));
+    assert.equal(atlas.width, CELL_WIDTH * expected * GLYPHS.length);
+    assert.equal(atlas.height, CELL_HEIGHT * expected * 2);
+    background.dispose();
+  }
 });
 
 test('停用时移除画布、宿主标记、监听与排队帧；可再次启用', () => {

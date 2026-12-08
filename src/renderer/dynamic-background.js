@@ -7,8 +7,10 @@
   const GLYPHS = Object.freeze('{}[]()<>/\\|=+-*&%$#@!?;:.,_~^01'.split(''));
   const CELL_WIDTH = 16;
   const CELL_HEIGHT = 22;
-  const GLYPH_FONT = '13px ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace';
-  const GLOW_PADDING = 8;
+  const GLYPH_FONT_SIZE = 13;
+  const GLYPH_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace';
+  // 辉光收在字符自己的格子内：格子互不重叠，才能只重画被涟漪波及的格子。
+  const GLOW_BLUR = 5;
   const GLOW_THRESHOLD = 0.5;
   const MIN_VISIBLE_ALPHA = 0.02;
   const MAX_DEVICE_PIXEL_RATIO = 2;
@@ -87,6 +89,44 @@
       && Math.hypot(next.x - last.x, next.y - last.y) >= SPAWN_MIN_DISTANCE;
   }
 
+  // 一道涟漪当前波及的矩形范围（CSS 像素）；涟漪只向外扩，此前亮过的格子都在这个范围内。
+  function rippleBox(ripple, age) {
+    const extent = (age >= RIPPLE_LIFE_MS ? RIPPLE_MAX_RADIUS : rippleRadius(age)) + RIPPLE_RING_WIDTH * 3;
+    return { left: ripple.x - extent, right: ripple.x + extent, top: ripple.y - extent, bottom: ripple.y + extent };
+  }
+
+  // 把若干矩形换成按行合并的格子区间，只重画这些格子，不必整窗重绘。
+  function dirtyRowSpans(boxes, columns, rows) {
+    const byRow = new Map();
+    for (const box of boxes) {
+      const from = Math.max(0, Math.floor(box.left / CELL_WIDTH));
+      const to = Math.min(columns - 1, Math.floor(box.right / CELL_WIDTH));
+      const first = Math.max(0, Math.floor(box.top / CELL_HEIGHT));
+      const last = Math.min(rows - 1, Math.floor(box.bottom / CELL_HEIGHT));
+      if (from > to) continue;
+      for (let row = first; row <= last; row += 1) {
+        if (!byRow.has(row)) byRow.set(row, []);
+        byRow.get(row).push([from, to]);
+      }
+    }
+    const spans = [];
+    for (const row of [...byRow.keys()].sort((a, b) => a - b)) {
+      const intervals = byRow.get(row).sort((a, b) => a[0] - b[0]);
+      let [from, to] = intervals[0];
+      for (const [nextFrom, nextTo] of intervals.slice(1)) {
+        if (nextFrom <= to + 1) {
+          to = Math.max(to, nextTo);
+        } else {
+          spans.push({ row, from, to });
+          from = nextFrom;
+          to = nextTo;
+        }
+      }
+      spans.push({ row, from, to });
+    }
+    return spans;
+  }
+
   function create({ host, document, window: view, modalRoot = null, signal = null, now = () => view.performance.now() } = {}) {
     if (!host || !document || !view) throw new TypeError('动态背景需要宿主节点、document 与 window');
     let active = false;
@@ -97,45 +137,125 @@
     let ratio = 1;
     let width = 0;
     let height = 0;
+    let columns = 0;
+    let rows = 0;
     let ripples = [];
+    // 已结束或被数量上限挤掉的涟漪：下一帧把它们波及过的范围重画一次，抹掉残留的亮字。
+    let retired = [];
     let lastSpawn = null;
     let frame = null;
-    let lastDrawAt = -Infinity;
+    let lastAmbientAt = -Infinity;
     let focused = true;
     let modalOpen = false;
     let listeners = null;
     let modalObserver = null;
+    // 动画时钟：暂停期间不走，恢复后从暂停时的画面接着播。
+    let pausedAt = null;
+    let pausedTotal = 0;
 
     const paused = () => document.hidden === true || !focused || modalOpen;
 
+    function syncClock() {
+      const wall = now();
+      if (paused()) {
+        if (pausedAt === null) pausedAt = wall;
+      } else if (pausedAt !== null) {
+        pausedTotal += wall - pausedAt;
+        pausedAt = null;
+      }
+    }
+
+    function animationTime() {
+      return (pausedAt === null ? now() : pausedAt) - pausedTotal;
+    }
+
     function buildAtlas() {
-      const cellWidth = CELL_WIDTH + GLOW_PADDING * 2;
-      const cellHeight = CELL_HEIGHT + GLOW_PADDING * 2;
+      // 图集按设备像素绘制，格子取整，取样时不会带出相邻字符。
+      const cellWidth = Math.ceil(CELL_WIDTH * ratio);
+      const cellHeight = Math.ceil(CELL_HEIGHT * ratio);
       const sheet = document.createElement('canvas');
-      sheet.width = Math.ceil(cellWidth * GLYPHS.length * ratio);
-      sheet.height = Math.ceil(cellHeight * 2 * ratio);
+      sheet.width = cellWidth * GLYPHS.length;
+      sheet.height = cellHeight * 2;
       const pen = sheet.getContext('2d');
-      pen.setTransform(ratio, 0, 0, ratio, 0, 0);
-      pen.font = GLYPH_FONT;
+      pen.font = `${GLYPH_FONT_SIZE * ratio}px ${GLYPH_FONT_FAMILY}`;
       pen.textAlign = 'center';
       pen.textBaseline = 'middle';
       pen.fillStyle = GLYPH_COLOR;
-      // 第一行是清晰字符，第二行预先带辉光，逐帧绘制时不再计算阴影。
+      pen.shadowColor = GLYPH_COLOR;
+      // 第一行是清晰字符，第二行预先带辉光，逐帧绘制时不再计算阴影；每格裁剪，辉光不越界。
       for (let row = 0; row < 2; row += 1) {
-        pen.shadowColor = GLYPH_COLOR;
-        pen.shadowBlur = row === 1 ? GLOW_PADDING : 0;
         GLYPHS.forEach((glyph, index) => {
+          pen.save();
+          pen.beginPath();
+          pen.rect(cellWidth * index, cellHeight * row, cellWidth, cellHeight);
+          pen.clip();
+          pen.shadowBlur = row === 1 ? GLOW_BLUR * ratio : 0;
           pen.fillText(glyph, cellWidth * index + cellWidth / 2, cellHeight * row + cellHeight / 2);
+          pen.restore();
         });
       }
       return { sheet, cellWidth, cellHeight };
     }
 
+    function paintCell(col, row, ambientTime, time) {
+      const centerX = col * CELL_WIDTH + CELL_WIDTH / 2;
+      const centerY = row * CELL_HEIGHT + CELL_HEIGHT / 2;
+      const reach = RIPPLE_MAX_RADIUS + RIPPLE_RING_WIDTH * 3;
+      let lit = 0;
+      for (const ripple of ripples) {
+        const dx = centerX - ripple.x;
+        const dy = centerY - ripple.y;
+        if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
+        lit += rippleIntensity(dx, dy, time - ripple.time);
+      }
+      const alpha = ambientAlpha(col, row, ambientTime) + lit;
+      if (alpha < MIN_VISIBLE_ALPHA) return;
+      // 被涟漪点亮的字符跳变得更快，常驻层每格按各自相位缓慢换字。
+      const tick = lit > 0.08
+        ? Math.floor(time / 90)
+        : Math.floor((ambientTime + hash01(col, row, 3) * AMBIENT_GLYPH_PERIOD_MS) / AMBIENT_GLYPH_PERIOD_MS);
+      context.globalAlpha = Math.min(1, alpha);
+      context.drawImage(
+        atlas.sheet,
+        glyphIndexAt(col, row, tick) * atlas.cellWidth, alpha >= GLOW_THRESHOLD ? atlas.cellHeight : 0,
+        atlas.cellWidth, atlas.cellHeight,
+        col * CELL_WIDTH, row * CELL_HEIGHT, CELL_WIDTH, CELL_HEIGHT
+      );
+    }
+
+    // 整窗重画：常驻层按低帧率推进，同时带上当时的涟漪。
+    function paintAll(time) {
+      context.clearRect(0, 0, width, height);
+      for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < columns; col += 1) paintCell(col, row, time, time);
+      }
+      context.globalAlpha = 1;
+      lastAmbientAt = time;
+      retired = [];
+    }
+
+    // 两次整窗重画之间：只重画涟漪波及的格子，常驻层沿用上次整窗重画的时间点，与周围一致。
+    function paintRipples(time) {
+      const boxes = ripples.map((ripple) => rippleBox(ripple, time - ripple.time))
+        .concat(retired.map((ripple) => rippleBox(ripple, RIPPLE_LIFE_MS)));
+      retired = [];
+      for (const span of dirtyRowSpans(boxes, columns, rows)) {
+        context.clearRect(span.from * CELL_WIDTH, span.row * CELL_HEIGHT, (span.to - span.from + 1) * CELL_WIDTH, CELL_HEIGHT);
+        for (let col = span.from; col <= span.to; col += 1) paintCell(col, span.row, lastAmbientAt, time);
+      }
+      context.globalAlpha = 1;
+    }
+
     function resize() {
       if (!canvas) return;
-      const nextRatio = Math.min(MAX_DEVICE_PIXEL_RATIO, Math.max(1, Number(view.devicePixelRatio) || 1));
+      syncClock();
+      // 像素比取到 0.5 的整数倍：格子边界落在画布的整像素上，局部擦除不会蹭到相邻格子（如 Windows 125% 缩放）。
+      const deviceRatio = Math.round((Number(view.devicePixelRatio) || 1) * 2) / 2;
+      const nextRatio = Math.min(MAX_DEVICE_PIXEL_RATIO, Math.max(1, deviceRatio));
       width = view.innerWidth;
       height = view.innerHeight;
+      columns = Math.ceil(width / CELL_WIDTH);
+      rows = Math.ceil(height / CELL_HEIGHT);
       canvas.width = Math.ceil(width * nextRatio);
       canvas.height = Math.ceil(height * nextRatio);
       if (!atlas || nextRatio !== ratio) {
@@ -143,73 +263,39 @@
         atlas = buildAtlas();
       }
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      // 立即画一帧：窗口失焦或弹窗打开而暂停时，背景也不会是空的。
-      lastDrawAt = now();
-      draw(lastDrawAt);
+      // 立即画一帧：窗口失焦或弹窗打开而暂停时，背景也不会是空的；暂停中画的是冻结的时间点。
+      paintAll(animationTime());
       schedule();
-    }
-
-    function draw(time) {
-      context.clearRect(0, 0, width, height);
-      const columns = Math.ceil(width / CELL_WIDTH);
-      const rows = Math.ceil(height / CELL_HEIGHT);
-      const reach = RIPPLE_MAX_RADIUS + RIPPLE_RING_WIDTH * 3;
-      for (let row = 0; row < rows; row += 1) {
-        const centerY = row * CELL_HEIGHT + CELL_HEIGHT / 2;
-        for (let col = 0; col < columns; col += 1) {
-          const centerX = col * CELL_WIDTH + CELL_WIDTH / 2;
-          let alpha = ambientAlpha(col, row, time);
-          let lit = 0;
-          for (const ripple of ripples) {
-            const dx = centerX - ripple.x;
-            const dy = centerY - ripple.y;
-            if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
-            lit += rippleIntensity(dx, dy, time - ripple.time);
-          }
-          alpha += lit;
-          if (alpha < MIN_VISIBLE_ALPHA) continue;
-          // 被涟漪点亮的字符跳变得更快，常驻层每格按各自相位缓慢换字。
-          const tick = lit > 0.08
-            ? Math.floor(time / 90)
-            : Math.floor((time + hash01(col, row, 3) * AMBIENT_GLYPH_PERIOD_MS) / AMBIENT_GLYPH_PERIOD_MS);
-          const sourceX = glyphIndexAt(col, row, tick) * atlas.cellWidth * ratio;
-          const glow = alpha >= GLOW_THRESHOLD;
-          context.globalAlpha = Math.min(1, alpha);
-          context.drawImage(
-            atlas.sheet,
-            sourceX, glow ? atlas.cellHeight * ratio : 0, atlas.cellWidth * ratio, atlas.cellHeight * ratio,
-            col * CELL_WIDTH - GLOW_PADDING, row * CELL_HEIGHT - GLOW_PADDING, atlas.cellWidth, atlas.cellHeight
-          );
-        }
-      }
-      context.globalAlpha = 1;
     }
 
     function tick() {
       frame = null;
+      syncClock();
       if (!active || paused()) return;
-      const time = now();
-      ripples = ripples.filter((ripple) => time - ripple.time < RIPPLE_LIFE_MS);
-      if (ripples.length > 0 || time - lastDrawAt >= AMBIENT_FRAME_MS) {
-        draw(time);
-        lastDrawAt = time;
-      }
+      const time = animationTime();
+      const alive = [];
+      for (const ripple of ripples) (time - ripple.time < RIPPLE_LIFE_MS ? alive : retired).push(ripple);
+      ripples = alive;
+      if (time - lastAmbientAt >= AMBIENT_FRAME_MS) paintAll(time);
+      else if (ripples.length > 0 || retired.length > 0) paintRipples(time);
       schedule();
     }
 
     function schedule() {
+      syncClock();
       if (frame !== null || !active || paused()) return;
       frame = view.requestAnimationFrame(tick);
     }
 
     function handleMouseMove(event) {
+      syncClock();
       if (!active || paused()) return;
       if (!isOutsideFeatureBox(event.target)) return;
-      const next = { x: event.clientX, y: event.clientY, time: now() };
+      const next = { x: event.clientX, y: event.clientY, time: animationTime() };
       if (!shouldSpawnRipple(lastSpawn, next)) return;
       lastSpawn = next;
       ripples.push(next);
-      if (ripples.length > MAX_RIPPLES) ripples.splice(0, ripples.length - MAX_RIPPLES);
+      if (ripples.length > MAX_RIPPLES) retired.push(...ripples.splice(0, ripples.length - MAX_RIPPLES));
       schedule();
     }
 
@@ -222,12 +308,15 @@
       host.classList.add(HOST_ACTIVE_CLASS);
       focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
       modalOpen = Boolean(modalRoot) && modalRoot.childElementCount > 0;
+      pausedAt = null;
+      pausedTotal = 0;
+      lastAmbientAt = -Infinity;
       listeners = new AbortController();
       const options = { signal: listeners.signal };
       view.addEventListener('mousemove', handleMouseMove, { ...options, passive: true });
       view.addEventListener('resize', resize, options);
       view.addEventListener('focus', () => { focused = true; schedule(); }, options);
-      view.addEventListener('blur', () => { focused = false; }, options);
+      view.addEventListener('blur', () => { focused = false; syncClock(); }, options);
       document.addEventListener('visibilitychange', schedule, options);
       if (modalRoot && typeof view.MutationObserver === 'function') {
         modalObserver = new view.MutationObserver(() => {
@@ -252,6 +341,7 @@
       context = null;
       atlas = null;
       ripples = [];
+      retired = [];
       lastSpawn = null;
     }
 
@@ -293,9 +383,13 @@
     SPAWN_MIN_DISTANCE,
     MAX_RIPPLES,
     AMBIENT_FRAME_MS,
+    CELL_WIDTH,
+    CELL_HEIGHT,
     glyphAt,
     rippleRadius,
     rippleIntensity,
+    rippleBox,
+    dirtyRowSpans,
     ambientAlpha,
     isOutsideFeatureBox,
     shouldSpawnRipple,
