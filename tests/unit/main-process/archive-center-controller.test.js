@@ -3036,7 +3036,7 @@ test('平盘遗留终态通知重放未完成时丢弃并记日志；同批其�
   assert.equal(warnings.filter((item) => item.message.includes('平盘对账后端已清空')).length, 2);
 });
 
-test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时通知留盘、下次重做并再记一次', async (t) => {
+test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时不阻断启动，通知留盘、下次重做并再记一次', async (t) => {
   const { controller, outboxStore, warnings } = positionOutboxHarness(t, {
     finishTaskRun: (taskRunId) => ({
       ok: false, code: 'ARCHIVE_TASK_STATUS_CONFLICT', message: '状态冲突', taskRun: { taskRunId, status: 'cancelled' }
@@ -3053,23 +3053,35 @@ test('平盘遗留通知丢弃时先写处置日志再移除；移除失败时�
   const originalRemove = outboxStore.remove.bind(outboxStore);
   const loggedBeforeRemove = [];
   let removeCalls = 0;
+  let occupied = true;
   outboxStore.remove = (id) => {
     removeCalls += 1;
     loggedBeforeRemove.push(discardLogs().some((item) => item.detail.startsWith(`outbox=${id} `)));
-    // 第二条移除失败（例如文件被占用）：此前已移除的那一条必须已经有日志。
-    if (removeCalls === 2) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    // 第二条起移除失败（例如文件被占用）：此前已移除的那一条必须已经有日志。
+    if (occupied && removeCalls >= 2) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
     originalRemove(id);
   };
 
-  await assert.rejects(controller.flushOutbox(), /EBUSY/);
+  // 移除失败不向外抛：留盘的通知不计入已丢弃，也不计入待重试数量。
+  assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
   assert.deepEqual(loggedBeforeRemove, [true, true]);
+  assert.equal(removeCalls, 2, '移除失败的通知本轮不再重复处理');
   assert.equal(outboxStore.list().length, 1, '移除失败的通知仍在 outbox');
   assert.equal(discardLogs().length, 2);
+  const removeFailures = warnings.filter((item) => item.message.includes('通知移除失败'));
+  assert.equal(removeFailures.length, 1);
+  assert.match(removeFailures[0].detail, /^outbox=[0-9a-f-]{36} .*code=EBUSY$/);
+  await controller.initialize(); // 存档中心初始化不被阻断
+  assert.equal(outboxStore.list().length, 1, '移除仍失败时继续留盘');
 
-  outboxStore.remove = originalRemove;
+  const logsWhileOccupied = discardLogs().length;
+  assert.ok(logsWhileOccupied > 2, '重做时再记一次');
+  assert.equal(loggedBeforeRemove.every(Boolean), true);
+
+  occupied = false;
   assert.deepEqual(await controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
   assert.deepEqual(outboxStore.list(), []);
-  assert.equal(discardLogs().length, 3, '重做时再记一次');
+  assert.equal(discardLogs().length, logsWhileOccupied + 1);
 });
 
 test('平盘遗留通知重放时直接抛出错误：不论原因逐条丢弃并继续下一条；其他模块的抛错保持原有处理', async (t) => {
@@ -3212,7 +3224,7 @@ test('平盘遗留通知重放返回失败：不论原因一律丢弃并记日�
   }
 });
 
-test('平盘遗留建批次通知的附件没有全部归档成功时不算重放成功：按未完成丢弃并记日志，不写任务终态', async (t) => {
+test('平盘遗留建批次通知的附件没有全部归档成功时不算重放成功：按未完成丢弃并记日志，控制器不再重放任务终态', async (t) => {
   const harness = positionOutboxHarness(t);
   harness.service.createBatch = async () => ({ ok: false, code: 'ARCHIVE_ENOENT', message: '源文件不存在' });
   await harness.controller.sink.createBatch({
@@ -3246,7 +3258,7 @@ test('平盘遗留建批次通知的附件没有全部归档成功时不算重�
 
   assert.deepEqual(await harness.controller.flushOutbox(), { flushed: 0, discarded: 1, remaining: 0 });
   assert.deepEqual(harness.outboxStore.list(), []);
-  assert.equal(terminalCalls, 0, '附件未全部归档时不把任务写成终态');
+  assert.equal(terminalCalls, 0, '附件未全部归档时控制器不再重放任务终态');
   const details = harness.warnings.filter((item) => item.message.includes('平盘对账后端已清空')).map((item) => item.detail);
   assert.equal(details.length, 1);
   assert.match(details[0], /^outbox=[0-9a-f-]{36} operation=position-reconciliation:bank:apply-import batchId=41 reason=replay-incomplete$/);

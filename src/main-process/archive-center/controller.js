@@ -576,19 +576,29 @@ class ArchiveCenterController {
     const backendResetIds = new Set();
     const invalidBackendResetIds = new Set();
     // 丢弃一条平盘遗留通知：先逐条写处置日志、确认写入后再从 outbox 移除。通知移除后无处补记，
-    //   所以日志没有确认写入（活动日志不可写等）时不移除：通知留盘、不计入待重试数量（不阻断启动），
-    //   下次重放再处置。移除失败则下次启动重做并再记一次。
-    const unloggedBackendResetIds = new Set();
+    //   所以日志没有确认写入（活动日志不可写等）时不移除；日志已写但通知文件移除失败（Windows 上文件被占用等）
+    //   时也不向外抛。这两种情况通知都留盘：不计入已丢弃与待重试数量（不阻断启动），本轮不再处理，
+    //   下次重放再处置（移除失败的会再记一次日志）。
+    const retainedBackendResetIds = new Set();
     const discardBackendResetRecord = (record, reason) => {
       const logged = this._recordDisposition(
         '平盘对账后端已清空，丢弃遗留的存档 outbox 通知',
         `${describeBackendResetOutboxRecord(record)} reason=${reason}`
       );
       if (!logged) {
-        unloggedBackendResetIds.add(record.id);
+        retainedBackendResetIds.add(record.id);
         return;
       }
-      this.outboxStore.remove(record.id);
+      try {
+        this.outboxStore.remove(record.id);
+      } catch (error) {
+        retainedBackendResetIds.add(record.id);
+        this._warn(
+          '平盘遗留的存档 outbox 通知移除失败，下次启动重试',
+          `${describeBackendResetOutboxRecord(record)} code=${String(error && error.code || 'unknown').replace(/[^A-Za-z0-9_]/g, '').slice(0, 48)}`
+        );
+        return;
+      }
       discarded += 1;
     };
     for (const record of records) {
@@ -765,8 +775,9 @@ class ArchiveCenterController {
       } else {
         if (!created || !created.batch) return;
         // v3.2.26：平盘批次在存档中心隐藏，没有重试失败附件的入口。附件只登记了元数据、内容没有归档成功的
-        //   （建批次 / 追加整体失败，或逐文件结果里有失败）不算重放成功：不在这里静默消费，
-        //   留给整轮结束后按“重放未完成”丢弃并记日志。
+        //   （建批次 / 追加整体失败，或逐文件结果里有失败）不算重放成功：控制器不再继续重放任务终态，
+        //   也不在这里静默消费，留给整轮结束后按“重放未完成”丢弃并记日志。
+        //   注意：存档服务建批次时若附件元数据已全部落库，会自行写入任务终态，这里不回滚（见 backlog B213）。
         if (backendResetIds.has(record.id) && replayHasFailedFile(created)) return;
         if (!outboxFilesHaveDurableArtifacts(record, created)) {
           this._warn(
@@ -891,13 +902,13 @@ class ArchiveCenterController {
     //   对应批次 / Task Run 若仍在进行中，不再受这条通知保护，由启动扫尾标为中断。
     if (backendResetIds.size) {
       for (const item of this.outboxStore.list()) {
-        if (backendResetIds.has(item.id) && !unloggedBackendResetIds.has(item.id)) {
+        if (backendResetIds.has(item.id) && !retainedBackendResetIds.has(item.id)) {
           discardBackendResetRecord(item, 'replay-incomplete');
         }
       }
     }
     const remaining = this.outboxStore.list()
-      .filter((item) => !retainedRetiredIds.has(item.id) && !unloggedBackendResetIds.has(item.id)).length;
+      .filter((item) => !retainedRetiredIds.has(item.id) && !retainedBackendResetIds.has(item.id)).length;
     return { flushed, discarded, remaining };
   }
 
