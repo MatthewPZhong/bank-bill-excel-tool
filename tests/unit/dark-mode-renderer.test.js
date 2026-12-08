@@ -771,3 +771,54 @@ test('定时设置保存在途时切换动态背景：等回包后再发，勾�
   assert.equal(h.nodes.feedback.hidden, true, '全程没有错误提示');
   h.view.destroy();
 });
+
+test('时段草稿校验未通过时切换动态背景：背景照常保存，时段错误提示保留到草稿改对为止', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
+  h.nodes.end.value = enabled.startTime;
+  h.nodes.end.dispatch('input');
+  await h.nodes.end.dispatch('change');
+  assert.equal(h.calls.length, 0, '非法时段不保存');
+  assert.match(h.nodes.feedback.textContent, /不能相同/);
+  assert.equal(h.nodes.feedback.hidden, false);
+
+  box.checked = false;
+  const loop = box.dispatch('change');
+  assert.equal(h.nodes.feedback.hidden, false, '时段草稿还没改对，提示不能被背景开关清掉');
+  assert.equal(h.nodes.feedback.textContent, '开始时间和结束时间不能相同');
+  assert.equal(h.nodes.end.value, enabled.startTime, '草稿原样保留');
+  h.dynamicPending[0].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await loop;
+  assert.deepEqual(h.dynamicCalls, [false]);
+  assert.equal(h.nodes.feedback.hidden, false);
+  assert.equal(h.nodes.end.value, enabled.startTime);
+
+  // 改对之后提示消失并保存。
+  h.nodes.end.value = '08:00';
+  h.nodes.end.dispatch('input');
+  const save = h.nodes.end.dispatch('change');
+  assert.equal(h.nodes.feedback.hidden, true);
+  h.pending[0].resolve({ status: 'ok', ...makeSnapshot(3, 'dark', { ...enabled, endTime: '08:00' }), dynamicBackgroundEnabled: false });
+  await save;
+  assert.deepEqual(h.calls, [{ ...enabled, endTime: '08:00' }]);
+  h.view.destroy();
+});
+
+test('上一次保存失败的提示会被新的动态背景切换清掉（没有未改对的时段草稿时）', async () => {
+  const h = mountHarness(dynamicBackgroundHarness());
+  const box = h.nodes['dynamic-background'];
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
+  box.checked = false;
+  const failed = box.dispatch('change');
+  h.dynamicPending[0].resolve({ status: 'failed', message: '模拟数据库写入失败' });
+  await failed;
+  assert.equal(h.nodes.feedback.hidden, false);
+  box.checked = false;
+  const retry = box.dispatch('change');
+  assert.equal(h.nodes.feedback.hidden, true);
+  h.dynamicPending[1].resolve({ status: 'ok', ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled: false });
+  await retry;
+  assert.equal(h.nodes.feedback.hidden, true);
+  h.view.destroy();
+});

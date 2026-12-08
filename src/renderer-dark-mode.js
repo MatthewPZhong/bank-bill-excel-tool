@@ -252,6 +252,20 @@
         }
       }
     }
+    // 校验没通过、还留在输入框里的时段草稿对应的错误；没有这样的草稿时返回 null。
+    function draftError() {
+      if (saveLoop || dirty.size === 0 || (dirty.has('enabled') && !enabled.checked)) return null;
+      const next = { ...controller.getSnapshot().darkModeSchedule };
+      if (dirty.has('enabled')) next.enabled = enabled.checked;
+      if (dirty.has('startTime')) next.startTime = start.value;
+      if (dirty.has('endTime')) next.endTime = end.value;
+      try {
+        shared.validateDarkModeSchedule(next);
+        return null;
+      } catch (error) {
+        return error;
+      }
+    }
     function markDirty(input) { dirty.set(inputs.get(input), ++editRevision); }
     function submit(event) {
       if (destroyed) return;
@@ -289,7 +303,10 @@
     }
     dynamicBackground.addEventListener('change', () => {
       if (destroyed) return undefined;
+      // 新的操作清掉上一次保存失败的提示；仍未改对的时段草稿不归这个开关管，它的错误要留着。
       feedback.hidden = true;
+      const pending = draftError();
+      if (pending) showError(pending);
       dynamicWanted = dynamicBackground.checked;
       if (!dynamicBusy) {
         dynamicBusy = true;

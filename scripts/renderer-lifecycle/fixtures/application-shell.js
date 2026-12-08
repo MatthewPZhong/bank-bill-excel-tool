@@ -16,8 +16,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
   const scripts = [...index.matchAll(/<script\b[^>]*\bsrc="\.\/([^"]+)"[^>]*><\/script>/g)].map(match => match[1]);
   const body = index.match(/<body[^>]*>([\s\S]*)<\/body>/i)[1].replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
   const preload = fs.readFileSync(path.join(root, 'src/preload.js'), 'utf8');
-  async function setup({ info = {} } = {}) {
+  async function setup({ info = {}, css = '' } = {}) {
     await reset(body);
+    if (css) await js(`document.head.appendChild(Object.assign(document.createElement('style'),{textContent:${JSON.stringify(css)}})); void 0;`);
     await js(`
       window.shellErrors=[]; window.shellWarnings=[]; window.shellCalls=[]; window.shellSends=[];
       window.shellSubscriptions=new Map(); window.shellRemoved=[];
@@ -334,8 +335,14 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await js(`for(const listener of shellSubscriptions.get('settings:dark-mode-schedule-changed'))listener({}, ${JSON.stringify(next)}); void 0;`);
       await flush();
     };
-    await setup({ info: snapshot(1, 'dark', true) });
+    // 画布的定位与尺寸由正式样式表决定；夹具默认不加载样式，这里带上真实规则，画布才和正式界面一样不参与排版。
+    const canvasRule = fs.readFileSync(path.join(root, 'src/styles-dark-mode.css'), 'utf8').match(/\.dynamic-background-canvas\s*\{[^}]*\}/);
+    assert.ok(canvasRule, '正式样式表应包含动态背景画布的规则');
+    await setup({ info: snapshot(1, 'dark', true), css: canvasRule[0] });
     await clean();
+    assert.deepEqual(await js(`(()=>{const canvas=document.querySelector('canvas.dynamic-background-canvas');const rect=canvas.getBoundingClientRect();
+      return {position:getComputedStyle(canvas).position,fills:rect.width===document.documentElement.clientWidth&&rect.height===document.documentElement.clientHeight};})()`),
+      { position: 'fixed', fills: true });
     const shown = await probe();
     assert.deepEqual(shown, { canvases: 1, first: 'dynamic-background-canvas', marked: true, theme: 'dark' });
     assert.equal(await js(`(()=>{const canvas=document.querySelector('canvas.dynamic-background-canvas');return canvas.width>0&&canvas.height>0;})()`), true);

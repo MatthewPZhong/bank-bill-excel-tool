@@ -23,6 +23,9 @@
   const MAX_RIPPLES = 10;
   // 只有常驻层时约 12 帧/秒；有涟漪时跟随屏幕刷新。
   const AMBIENT_FRAME_MS = 80;
+  // 没有涟漪时不逐帧空转：用定时器睡到下一次常驻帧之前，提前一帧左右醒来再交给 requestAnimationFrame 对齐。
+  const IDLE_WAKE_LEAD_MS = 16;
+  const MIN_IDLE_SLEEP_MS = 4;
   const AMBIENT_GLYPH_PERIOD_MS = 4200;
   const TWINKLE_PERIOD_MS = 1800;
 
@@ -144,6 +147,8 @@
     let retired = [];
     let lastSpawn = null;
     let frame = null;
+    let idleTimer = null;
+    let sizeObserver = null;
     let lastAmbientAt = -Infinity;
     let focused = true;
     let modalOpen = false;
@@ -177,6 +182,7 @@
       sheet.width = cellWidth * GLYPHS.length;
       sheet.height = cellHeight * 2;
       const pen = sheet.getContext('2d');
+      if (!pen) throw new Error('动态背景无法创建字符图集');
       pen.font = `${GLYPH_FONT_SIZE * ratio}px ${GLYPH_FONT_FAMILY}`;
       pen.textAlign = 'center';
       pen.textBaseline = 'middle';
@@ -252,8 +258,14 @@
       // 像素比取到 0.5 的整数倍：格子边界落在画布的整像素上，局部擦除不会蹭到相邻格子（如 Windows 125% 缩放）。
       const deviceRatio = Math.round((Number(view.devicePixelRatio) || 1) * 2) / 2;
       const nextRatio = Math.min(MAX_DEVICE_PIXEL_RATIO, Math.max(1, deviceRatio));
-      width = view.innerWidth;
-      height = view.innerHeight;
+      // 按不含滚动条的视口尺寸作画，也就是固定定位画布的显示尺寸：页面出现占位滚动条时画布比窗口窄，
+      // 按窗口宽度画会被横向压缩，涟漪也会偏离鼠标。不读画布自身的尺寸，免得它反过来受绘图缓冲区影响。
+      const page = document.documentElement;
+      const nextWidth = page?.clientWidth || view.innerWidth;
+      const nextHeight = page?.clientHeight || view.innerHeight;
+      if (atlas && nextWidth === width && nextHeight === height && nextRatio === ratio) return;
+      width = nextWidth;
+      height = nextHeight;
       columns = Math.ceil(width / CELL_WIDTH);
       rows = Math.ceil(height / CELL_HEIGHT);
       canvas.width = Math.ceil(width * nextRatio);
@@ -283,8 +295,21 @@
 
     function schedule() {
       syncClock();
-      if (frame !== null || !active || paused()) return;
-      frame = view.requestAnimationFrame(tick);
+      if (frame !== null || idleTimer !== null || !active || paused()) return;
+      const sleep = ripples.length > 0 || retired.length > 0
+        ? 0 : lastAmbientAt + AMBIENT_FRAME_MS - animationTime() - IDLE_WAKE_LEAD_MS;
+      if (sleep >= MIN_IDLE_SLEEP_MS) {
+        idleTimer = view.setTimeout(() => { idleTimer = null; schedule(); }, sleep);
+      } else {
+        frame = view.requestAnimationFrame(tick);
+      }
+    }
+
+    // 鼠标生成涟漪时立即回到逐帧。
+    function wake() {
+      if (idleTimer !== null) view.clearTimeout(idleTimer);
+      idleTimer = null;
+      schedule();
     }
 
     function handleMouseMove(event) {
@@ -296,14 +321,16 @@
       lastSpawn = next;
       ripples.push(next);
       if (ripples.length > MAX_RIPPLES) retired.push(...ripples.splice(0, ripples.length - MAX_RIPPLES));
-      schedule();
+      wake();
     }
 
     function mount() {
-      canvas = document.createElement('canvas');
+      const surface = document.createElement('canvas');
+      context = surface.getContext('2d');
+      if (!context) throw new Error('动态背景无法创建画布');
+      canvas = surface;
       canvas.className = CANVAS_CLASS;
       canvas.setAttribute('aria-hidden', 'true');
-      context = canvas.getContext('2d');
       host.insertBefore(canvas, host.firstChild);
       host.classList.add(HOST_ACTIVE_CLASS);
       focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
@@ -326,6 +353,11 @@
         modalObserver.observe(modalRoot, { childList: true });
       }
       resize();
+      // 滚动条出现或消失只改变画布的显示尺寸，不触发窗口 resize。
+      if (typeof view.ResizeObserver === 'function') {
+        sizeObserver = new view.ResizeObserver(resize);
+        sizeObserver.observe(canvas);
+      }
     }
 
     function unmount() {
@@ -333,8 +365,14 @@
       listeners = null;
       modalObserver?.disconnect();
       modalObserver = null;
+      sizeObserver?.disconnect();
+      sizeObserver = null;
       if (frame !== null) view.cancelAnimationFrame(frame);
       frame = null;
+      if (idleTimer !== null) view.clearTimeout(idleTimer);
+      idleTimer = null;
+      width = 0;
+      height = 0;
       canvas?.remove();
       host.classList.remove(HOST_ACTIVE_CLASS);
       canvas = null;
@@ -349,8 +387,18 @@
       const wanted = Boolean(next) && !disposed;
       if (wanted === active) return active;
       active = wanted;
-      if (active) mount();
-      else unmount();
+      if (!active) {
+        unmount();
+        return active;
+      }
+      try {
+        mount();
+      } catch (error) {
+        // 特效只是装饰：画布建不出来就保持静态背景，不能让异常打断应用壳初始化。
+        active = false;
+        unmount();
+        view.console?.warn?.(`动态背景特效未启用：${error?.message || error}`);
+      }
       return active;
     }
 

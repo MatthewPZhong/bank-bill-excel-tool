@@ -10,11 +10,17 @@ const {
 } = DynamicBackground;
 
 // 只模拟动态背景用到的 window / document / canvas；事件登记遵守 AbortSignal，便于断言清理。
-function makeEnv({ focused = true, modalChildren = 0, width = 320, height = 220, devicePixelRatio = 1 } = {}) {
+function makeEnv({
+  focused = true, modalChildren = 0, width = 320, height = 220, devicePixelRatio = 1, displayWidth = null, failContextAt = null
+} = {}) {
   let time = 1000;
   let pendingFrame = null;
+  let pendingTimer = null;
   let nextFrameId = 0;
+  let framesRun = 0;
   const cancelled = [];
+  const warnings = [];
+  const sizeObservers = [];
   const registrations = [];
   const canvases = [];
   const observers = [];
@@ -37,10 +43,11 @@ function makeEnv({ focused = true, modalChildren = 0, width = 320, height = 220,
       drawImage() { this.images += 1; },
       fillText(text) { this.texts.push(text); }
     };
+    const order = canvases.length;
     const canvas = {
       className: '', width: 0, height: 0, attributes: {}, context,
       setAttribute(name, value) { this.attributes[name] = value; },
-      getContext: () => context,
+      getContext: () => (failContextAt === order ? null : context),
       remove() { host.children.splice(host.children.indexOf(this), 1); }
     };
     canvases.push(canvas);
@@ -54,12 +61,27 @@ function makeEnv({ focused = true, modalChildren = 0, width = 320, height = 220,
     classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name), contains: (name) => classes.has(name) }
   };
   const modalRoot = { childElementCount: modalChildren };
-  const document = { hidden: false, hasFocus: () => focused, createElement: makeCanvas, addEventListener };
+  const document = {
+    hidden: false, hasFocus: () => focused, createElement: makeCanvas, addEventListener,
+    // 不含滚动条的视口尺寸；页面出现占位滚动条时比窗口窄。
+    documentElement: {
+      get clientWidth() { return displayWidth === null ? view.innerWidth : displayWidth; },
+      get clientHeight() { return view.innerHeight; }
+    }
+  };
   const view = {
     innerWidth: width, innerHeight: height, devicePixelRatio,
     performance: { now: () => time },
     requestAnimationFrame(callback) { pendingFrame = { id: ++nextFrameId, callback }; return pendingFrame.id; },
     cancelAnimationFrame(id) { cancelled.push(id); if (pendingFrame?.id === id) pendingFrame = null; },
+    setTimeout(callback, delay) { pendingTimer = { id: ++nextFrameId, callback, at: time + delay }; return pendingTimer.id; },
+    clearTimeout(id) { if (pendingTimer?.id === id) pendingTimer = null; },
+    console: { warn: (message) => warnings.push(message) },
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; this.connected = false; sizeObservers.push(this); }
+      observe() { this.connected = true; this.callback(); }
+      disconnect() { this.connected = false; }
+    },
     addEventListener,
     MutationObserver: class {
       constructor(callback) { this.callback = callback; this.connected = false; observers.push(this); }
@@ -71,17 +93,30 @@ function makeEnv({ focused = true, modalChildren = 0, width = 320, height = 220,
   const outside = { closest: () => null };
   const inside = { closest: (selector) => (selector === BLOCKED_SELECTOR ? { className: 'control-board' } : null) };
   return {
-    host, document, view, modalRoot, canvases, cancelled, registrations, observers, outside, inside,
+    host, document, view, modalRoot, canvases, cancelled, registrations, observers, sizeObservers, warnings, outside, inside,
     hasClass: (name) => classes.has(name),
-    hasPendingFrame: () => pendingFrame !== null,
+    // 动画是否还在继续：有排队的帧，或正睡到下一次常驻帧。
+    hasPendingFrame: () => pendingFrame !== null || pendingTimer !== null,
+    isSleeping: () => pendingTimer !== null,
+    framesRun: () => framesRun,
     advance: (ms) => { time += ms; },
-    // 推进时间并执行排队的那一帧；没有排队帧说明动画已停。
+    // 推进时间：先让到点的定时器醒来，再执行排队的那一帧（没有就什么也不做）。
     frame(ms = 16) {
       time += ms;
+      if (pendingTimer && pendingTimer.at <= time) {
+        const timer = pendingTimer;
+        pendingTimer = null;
+        timer.callback();
+      }
       const current = pendingFrame;
       pendingFrame = null;
-      assert.ok(current, '应有排队的动画帧');
+      if (!current) return;
+      framesRun += 1;
       current.callback(time);
+    },
+    setDisplayWidth(next) {
+      displayWidth = next;
+      sizeObservers.filter((observer) => observer.connected).forEach((observer) => observer.callback());
     },
     move(target, x, y) { emit('mousemove', { target, clientX: x, clientY: y }); },
     emit,
@@ -357,6 +392,7 @@ test('暂停期间动画时间不走：弹窗停留再久，关闭后涟漪接�
   env.advance(5000);
   // 暂停中改窗口大小：按冻结的时间点重画，涟漪还在。
   const draws = context.draws;
+  env.view.innerHeight = 260;
   env.emit('resize');
   assert.equal(context.draws, draws + 1);
   env.advance(5000);
@@ -408,6 +444,69 @@ test('窗口尺寸变化后按新尺寸重建画布并重绘', () => {
   assert.equal(mainContext(env).draws, 2);
   assert.equal(env.canvases.length, 2, '像素比不变时复用字符图集');
   background.dispose();
+});
+
+test('没有涟漪时睡到下一次常驻帧再排帧，不逐帧空转；鼠标生成涟漪立即回到逐帧', () => {
+  const env = makeEnv();
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  assert.equal(env.isSleeping(), true, '刚画完常驻帧，先睡');
+  // 120Hz 屏幕上静置 1 秒：常驻层照常约 12 帧，回调次数远少于 120。
+  for (let index = 0; index < 125; index += 1) env.frame(8);
+  assert.ok(context.draws >= 11 && context.draws <= 14, `常驻层约 12 帧/秒：${context.draws}`);
+  assert.ok(env.framesRun() <= context.draws * 4, `不逐帧空转：${env.framesRun()} 次回调`);
+  while (!env.isSleeping()) env.frame(8);
+  const before = env.framesRun();
+  env.move(env.outside, 160, 110);
+  assert.equal(env.isSleeping(), false, '生成涟漪后不再睡');
+  env.frame(8);
+  env.frame(8);
+  assert.equal(env.framesRun(), before + 2, '涟漪期间逐帧');
+  background.setActive(false);
+  assert.equal(env.hasPendingFrame(), false, '停用时取消定时器');
+  background.dispose();
+});
+
+test('页面出现占位滚动条时按画布实际显示宽度作画，滚动条消失后恢复', () => {
+  const env = makeEnv({ displayWidth: 303 });
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const canvas = env.canvases[0];
+  assert.deepEqual([canvas.width, canvas.height], [303, 220], '不按含滚动条的窗口宽度拉伸');
+  assert.equal(canvas.context.draws, 0, '整窗清空按显示宽度，不是窗口宽度');
+  assert.equal(canvas.context.images, Math.ceil(303 / CELL_WIDTH) * Math.ceil(220 / CELL_HEIGHT));
+  const images = canvas.context.images;
+  env.setDisplayWidth(303);
+  assert.equal(canvas.context.images, images, '尺寸没变不重画');
+  env.setDisplayWidth(320);
+  assert.equal(canvas.width, 320);
+  assert.equal(canvas.context.draws, 1);
+  background.setActive(false);
+  assert.equal(env.sizeObservers[0].connected, false);
+  background.dispose();
+});
+
+test('画布或字符图集建不出来时只是不启用特效：不抛错、不留画布与监听，之后可重试恢复', () => {
+  for (const failContextAt of [0, 1]) {
+    const env = makeEnv({ failContextAt });
+    const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+    assert.equal(background.setActive(true), false);
+    assert.equal(background.isActive(), false);
+    assert.deepEqual(env.host.children, [{ id: 'windowBar' }]);
+    assert.equal(env.hasClass('has-dynamic-background'), false);
+    assert.equal(env.registrations.length, 0);
+    assert.equal(env.hasPendingFrame(), false);
+    assert.equal(env.observers.every((observer) => !observer.connected), true);
+    assert.equal(env.warnings.length, 1);
+    assert.match(env.warnings[0], /动态背景特效未启用/);
+    // 替身只让第一次创建失败：下一次外观快照到来时重试即可恢复。
+    assert.equal(background.setActive(true), true, '之后可重试');
+    assert.equal(env.host.children.length, 2);
+    assert.equal(env.warnings.length, 1);
+    background.dispose();
+    assert.deepEqual(env.host.children, [{ id: 'windowBar' }]);
+  }
 });
 
 test('像素比取到 0.5 的整数倍且不超过 2，格子边界落在画布整像素上', () => {
