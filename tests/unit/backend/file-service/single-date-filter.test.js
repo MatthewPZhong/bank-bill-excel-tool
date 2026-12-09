@@ -12,10 +12,13 @@ const { buildLogicValueToken } = require('../../../../src/backend/file-service/l
 const { buildMappedRows } = require('../../../../src/backend/file-service');
 const {
   collectSingleDateDroppedDays,
+  collectSingleDateKeptDays,
   dropSingleDateRows,
+  findSingleDateDaysWithoutEvidence,
   hasSingleDateFilter,
   scanSingleDateRows
 } = require('../../../../src/backend/file-service/single-date-filter');
+const { cloneRowsWithMetadata, mergeMappedDetailRows } = require('../../../../src/main-process/statement-session');
 const {
   describeDuplicateKeeperReplacementConflicts,
   dropDuplicateSourceRows,
@@ -238,6 +241,40 @@ test('收集去掉了明细的账户与日期：去重；合并结果上记下�
   const merged = [HEADER.slice()];
   merged.singleDateDroppedDays = [day, { ...day, merchantId: 'B' }];
   assert.deepEqual(collectSingleDateDroppedDays([...filtered, { detailRows: merged }, null]), [day, { ...day, merchantId: 'B' }]);
+});
+
+test('补录余额后重新生成：依据按合并前的各文件核对，别的文件同一行号读不准不连累', () => {
+  // 甲 1201 的第 2 行能证明 A 账户 1201 已做过，丙据此去掉 1201 的旧明细；乙第 2 行是另一个账户、账号读不准。
+  //   合并后三个文件的源行号混在一起，乙第 2 行的标记不能让甲第 2 行也不算数（release/v3.2.26 Codex 第 1 轮）。
+  const account = [{ sourceField: '账号', digitCount: 18, targetFields: ['MerchantId'] }];
+  const entries = [
+    file('/1201.xlsx', [[2, '2026-12-01', 'A', 'USD', '10', '']]),
+    file('/b.xlsx', [[2, '2026-12-01', 'B', 'USD', '1', '']], {
+      issues: [{ type: 'long-number-unverified', rowNumber: 2, cells: account }]
+    }),
+    file('/1202.xlsx', MIXED)
+  ];
+  const filtered = dropSingleDateRows(entries, scanSingleDateRows(entries, { hasBalance: balances() }));
+  assert.deepEqual(filtered[2].detailRows.singleDateFilter.droppedRows.map((row) => row.sourceRowNumber), [2, 3]);
+  assert.deepEqual(findSingleDateDaysWithoutEvidence(filtered, { hasBalance: balances() }), []);
+  // 同 statement-generation：合并结果记下去掉的天与按文件算好的依据，补录后重新生成用的是它的副本
+  const merged = mergeMappedDetailRows(filtered.map((entry) => entry.detailRows));
+  merged.singleDateDroppedDays = collectSingleDateDroppedDays(filtered);
+  merged.singleDateKeptDays = collectSingleDateKeptDays(filtered);
+  const cached = [{ filePath: '__cached__', detailRows: cloneRowsWithMetadata(merged) }];
+  assert.deepEqual(cached[0].detailRows.singleDateKeptDays, merged.singleDateKeptDays);
+  assert.deepEqual(findSingleDateDaysWithoutEvidence(cached, { hasBalance: balances() }), []);
+  // 依据真的不在了照常拦下：按余额去掉的 1201，这批文件里没有留下那一天，余额事后删除
+  const day = { merchantId: 'A', currency: 'USD', billDate: '2026-12-01' };
+  const done = balances('A|USD|2026-12-01');
+  const alone = [file('/1202.xlsx', MIXED)];
+  const byBalance = dropSingleDateRows(alone, scanSingleDateRows(alone, { hasBalance: done }));
+  const mergedAlone = mergeMappedDetailRows(byBalance.map((entry) => entry.detailRows));
+  mergedAlone.singleDateDroppedDays = collectSingleDateDroppedDays(byBalance);
+  mergedAlone.singleDateKeptDays = collectSingleDateKeptDays(byBalance);
+  assert.deepEqual(mergedAlone.singleDateKeptDays, [{ merchantId: 'A', currency: 'USD', billDate: '2026-12-02' }]);
+  assert.deepEqual(findSingleDateDaysWithoutEvidence([{ detailRows: mergedAlone }], { hasBalance: done }), []);
+  assert.deepEqual(findSingleDateDaysWithoutEvidence([{ detailRows: mergedAlone }], { hasBalance: balances() }), [day]);
 });
 
 test('去掉明细时保留跨 Sheet 回填的提示，其他提示随明细去掉', () => {

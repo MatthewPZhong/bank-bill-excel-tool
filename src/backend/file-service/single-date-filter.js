@@ -253,20 +253,38 @@ function collectSingleDateDroppedDays(entries) {
   return Array.from(days.values());
 }
 
+const dayKeyOf = ({ merchantId, currency, billDate }) => JSON.stringify([merchantId, currency, billDate]);
+
+// 这批文件里留下的、能证明“那天已经做过”的 账户 + 日期：[{ merchantId, currency, billDate }]（去重；读不准的源行不算）。
+//   按文件分别统计：源行号只在一个文件内唯一，合并后的明细不再区分文件，别的文件同一行号上读不准的标记会连累这一行。
+//   合并结果上记下的 singleDateKeptDays（合并前按文件算好）直接沿用，补录余额后重新生成时用它。
+function collectSingleDateKeptDays(entries) {
+  const days = new Map();
+  const add = ({ merchantId, currency, billDate }) => days.set(dayKeyOf({ merchantId, currency, billDate }), { merchantId, currency, billDate });
+  (Array.isArray(entries) ? entries : []).forEach((entry) => {
+    const detailRows = entry && entry.detailRows;
+    if (!detailRows) return;
+    if (Array.isArray(detailRows.singleDateKeptDays)) {
+      detailRows.singleDateKeptDays.forEach(add);
+      return;
+    }
+    collectSourceRows(detailRows).filter((item) => !item.unverified).forEach((item) => item.outputs.forEach(add));
+  });
+  return Array.from(days.values());
+}
+
 // 去掉过明细、但依据已经不在的 账户 + 日期：余额管理里没有当天余额（自动结转不算），这批文件里也没有留下当天的明细
 function findSingleDateDaysWithoutEvidence(entries, { hasBalance }) {
   const list = Array.isArray(entries) ? entries : [];
   const droppedDays = collectSingleDateDroppedDays(list);
   if (!droppedDays.length) return [];
-  const keyOf = ({ merchantId, currency, billDate }) => JSON.stringify([merchantId, currency, billDate]);
-  const keptDays = new Set(list.flatMap((entry) => collectSourceRows(entry && entry.detailRows))
-    .filter((item) => !item.unverified)
-    .flatMap((item) => item.outputs.map(keyOf)));
-  return droppedDays.filter((day) => !keptDays.has(keyOf(day)) && !hasBalance(day));
+  const keptDays = new Set(collectSingleDateKeptDays(list).map(dayKeyOf));
+  return droppedDays.filter((day) => !keptDays.has(dayKeyOf(day)) && !hasBalance(day));
 }
 
 module.exports = {
   collectSingleDateDroppedDays,
+  collectSingleDateKeptDays,
   dropSingleDateRows,
   findSingleDateDaysWithoutEvidence,
   hasSingleDateFilter,

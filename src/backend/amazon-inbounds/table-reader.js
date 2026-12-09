@@ -454,6 +454,12 @@ function readIdentifier(cell, header, problems, { keepSpaces = false } = {}) {
       return '';
     }
     const value = numericLexicalToDecimal(cell.lexical);
+    // 整数部分 16 位以上的数值同样拒绝：16 位编号粘进常规格式的单元格，Excel 只留 15 位有效数字、末位存成 0，
+    //   存下来的数本身在 15 位有效数字以内，上面的判定挡不住。与金额同一个范围口径（整数部分不超过 15 位）。
+    if (value && excelDecimalProblem(value) === DECIMAL_PROBLEM.RANGE) {
+      problems.push(`${header} ${NUMERIC_IDENTIFIER_TOO_LONG_TEXT}`);
+      return '';
+    }
     const shown = formattedNumberText(cell);
     if (value && shown !== null && shown !== value) {
       problems.push(`${header} 是带数字格式的数值（显示为 ${shown || '其他内容'}，实际值是 ${value}），请把该单元格改成文本后再导入`);

@@ -84,6 +84,10 @@ function cloneRowsWithMetadata(rows = []) {
     if (rows.singleDateBankName !== undefined) clonedRows.singleDateBankName = rows.singleDateBankName;
   }
 
+  if (Array.isArray(rows.singleDateKeptDays)) {
+    clonedRows.singleDateKeptDays = rows.singleDateKeptDays.map((day) => ({ ...day }));
+  }
+
   if (Array.isArray(rows.sourceRows)) {
     clonedRows.sourceRows = cloneRowsWithMetadata(rows.sourceRows);
   }

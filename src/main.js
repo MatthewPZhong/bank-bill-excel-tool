@@ -779,6 +779,8 @@ let mainWindow = null;
 let darkModeScheduler = null;
 let applicationStartupComplete = false;
 let mainWindowReady = false;
+// v3.2.26：启动完成前用户又打开了应用（第二个实例）：先记下，启动完成后显示主窗口（开机自启动静默启动时不能丢）
+let mainWindowShowRequested = false;
 let initialStartupWebContentsId = null;
 // 运行结果 side DB 会在启动和新 run 时整库回收，必须阻止两个正式应用实例并发操作同一 userData。
 // preview/startup:measure 使用隔离临时目录，允许并行启动，避免开发工具争抢正式实例锁。
@@ -793,7 +795,10 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else if (requireSingleInstanceLock && !packagedRuntimeModeSelected) {
   app.on('second-instance', () => {
-    if (!applicationStartupComplete || !mainWindowReady) return;
+    if (!applicationStartupComplete || !mainWindowReady) {
+      mainWindowShowRequested = true;
+      return;
+    }
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -26168,9 +26173,9 @@ async function initializeApplication() {
 }
 
 // 崩溃留痕（main-process/crash-observability.js）：只追加旁听，不改变现有报错弹窗与退出行为。
-//   截图预览、启动耗时测量与打包 canary 是一次性运行，不安装，避免影响其输出与耗时。
-const crashObservabilityEnabled = hasSingleInstanceLock && !packagedRuntimeModeSelected
-  && !process.env.APP_CAPTURE_PATH && process.env.APP_STARTUP_MEASURE_AUTO_QUIT !== '1';
+//   截图预览、启动耗时测量（含只设 APP_STARTUP_METRICS_PATH 的打包版测量）与打包 canary 是一次性运行，不安装，
+//   避免影响其输出与耗时；与托盘等后台常驻能力共用同一个运行方式判定（app-background/close-policy.js）。
+const crashObservabilityEnabled = hasSingleInstanceLock && backgroundRuntimeAllowed;
 let crashSession = null;
 // 不经 initializeActivityLog：启动早期出事时不能抢先写「应用启动」。
 function appendCrashRecord(payload) {
@@ -26308,6 +26313,10 @@ if (hasSingleInstanceLock) app.whenReady()
           details: [backgroundError && backgroundError.message ? backgroundError.message : String(backgroundError)]
         });
         if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
+      }
+      if (mainWindowShowRequested) {
+        mainWindowShowRequested = false;
+        showMainWindowFromBackground();
       }
       scheduleAppUpdaterStartupCheck();
       finishStartupTotal('success');

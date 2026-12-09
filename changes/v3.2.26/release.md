@@ -64,3 +64,22 @@
 | 同上 | `node scripts/check-architecture.js` | 补登前 FAIL（176 条 `ARCH-POLICY-HISTORY`），补登后 PASS（检查 625 个提交） |
 | 同上 | `node scripts/check-background-execution-manifest.js` | `--write` 后 PASS：222/222 surfaces、39 legacy pairs |
 | 同上 | `npm run test:unit` | 615 个文件，3 个失败，均已在 `1b4d4f93`、`c9edaf2a` 修正，相关测试文件复跑通过 |
+| 集成修正提交后（`1b00b664`） | `npm run release-check` | PASS：lint、架构检查、smoke 通过；单测 10466 个用例 0 失败；集成 101 个脚本、4452 个用例全部通过，回写清单（`dc5a3975`） |
+
+## Codex 审查
+
+审查口径：`codex review`，基线 `35cba8c6`（`git diff 35cba8c6`，含未提交修改），只读；评级按「普通文件 / 正常操作可触发才评 P1，需刻意构造或外部故障叠加的最高 P3」；各分支已拍板或已登记 backlog 的不重报。提示词重点是集成冲突处理与模块之间的相互影响。
+
+### 第 1 轮
+
+结果：P1 1 条、P2 2 条、P3 2 条，全部核实成立，均为各分支原有的问题，不是合入冲突处理引入的。全部修复。
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 | Amazon | 16 位编号粘进常规格式单元格，Excel 存成末位 0（`1234567890123450`），在 15 位有效数字以内，照常读入；卖家 ID 可能错、同一笔可能换个指纹再制单 | 成立：与 spec §11.8「16 位以上的整数编号拒绝」不符，新用例在修复前失败 | `readIdentifier` 对数值标识再按金额的范围口径（整数部分不超过 15 位）拒绝，提示改成文本；原始表、关联表回导各补用例。资金口径，列入 B223 第 8 项人工复核 |
+| P2 | 单一日期过滤 | 补录余额后重新生成在合并后的明细上重算依据，源行号在文件之间重复，别的文件同一行号上读不准的标记会连累，误报「依据的余额已被删除」 | 成立：按三文件样例复现。只会多拦，不会少拦 | 第一次生成时按文件算好留下的依据（`singleDateKeptDays`）随合并结果保存，重新生成时沿用；会话副本一并复制。补用例，spec §3.9 记一句 |
+| P2 | AI助手 / 通用设置 | 开机自启动静默启动期间，用户双击打开应用（第二个实例）被启动屏障直接丢弃，启动完成后主窗口仍隐藏 | 成立 | 启动完成前收到的打开请求先记下，启动成功后显示主窗口；失败路径仍不显示。启动契约测试同步，spec 假设 A1 记一句 |
+| P3 | 工具箱崩溃留痕 | 打包版启动测量只设 `APP_STARTUP_METRICS_PATH`，崩溃留痕仍会安装，与 TechDoc「启动测量下不安装」不符 | 成立 | 改与托盘等后台常驻能力共用 `isBackgroundRuntimeAllowed`（已有用例覆盖该变量）；启动契约测试加断言，TechDoc 记一句 |
+| P3 | 设置预览 | 存档设置预览的期限模块清单列出 Amazon，正式后端没有 | 成立（自审也注意到） | 预览清单同样排除 Amazon，`renderer-amazon-inbounds.test.js` 补断言 |
+
+验证：Amazon 相关单测 137 个、生成账单相关单测 268 个、启动与设置契约测试 76 个全部通过；`statement-single-date-filter.js` 100/100、`amazon-inbounds-pipeline.js` 11/11；渲染层生命周期 `app-settings`、`general-settings` 40/40；`npx eslint src/` 通过；E13-G 摘要按 `--write` 更新后通过。

@@ -318,6 +318,22 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
     '第 3 行：Amazon SellerID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入',
     '第 4 行：ShipmentNumber 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入'
   ]);
+  // 16 位编号粘进常规格式的单元格：Excel 只留 15 位有效数字，存成 1234567890123450。存下来的数在 15 位有效数字以内，
+  //   但整数部分 16 位，同样说不清原来写的是什么（release/v3.2.26 Codex 第 1 轮）。
+  const truncated = await parseRawFile(writeXlsx(dir, 'truncated.xlsx', [
+    RAW_HEADER_ROW,
+    rawRow({ amazonSellerId: 1234567890123450 }),
+    rawRow({ statementNumber: 1e15 })
+  ]));
+  assert.equal(truncated.ok, false);
+  assert.deepEqual(truncated.detailLines, [
+    '第 2 行：Amazon SellerID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入',
+    '第 3 行：StatementNumber 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入'
+  ]);
+  // 整数部分 15 位的数值标识照常读。
+  const fifteen = await parseRawFile(writeXlsx(dir, 'fifteen.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123456789012340 })]));
+  assert.equal(fifteen.ok, true, JSON.stringify(fifteen));
+  assert.equal(fifteen.rows[0].amazonSellerId, '123456789012340');
   // 写成文本的长标识照常读。
   const asText = await parseRawFile(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '1234567890123456' })]));
   assert.equal(asText.rows[0].amazonSellerId, '1234567890123456');
@@ -328,6 +344,8 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
     (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')
   ));
   assert.deepEqual(link.detailLines, ['第 3 行：Seller ID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入']);
+  const linkTruncated = await parseLinkFile(writeXlsx(dir, 'link-truncated.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1234567890123450 })]));
+  assert.deepEqual(linkTruncated.detailLines, ['第 2 行：Seller ID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入']);
   const linkOk = await parseLinkFile(await rewriteSheetXml(
     writeXlsx(dir, 'link-ok.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 })]),
     (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')

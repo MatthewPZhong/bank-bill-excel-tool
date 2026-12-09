@@ -278,7 +278,10 @@ function createArchiveCenterPreviewApi() {
           retentionDays,
           retentionDaysByModule: { ...retentionDaysByModule },
           retentionModules: [
-            ...listArchiveVisibleModules().map(({ id, name }) => ({ id, name })),
+            // 与正式后端一致：Amazon Inbounds单管理不接存档中心，期限清单里没有它
+            ...listArchiveVisibleModules()
+              .filter((module) => module.id !== 'amazon-inbounds')
+              .map(({ id, name }) => ({ id, name })),
             { id: 'toolbox', name: '工具箱' }
           ],
           storageRoot: storagePath,

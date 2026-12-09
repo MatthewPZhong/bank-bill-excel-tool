@@ -4,7 +4,11 @@ const {
   buildSingleDateNoticeLines, countSingleDateDroppedRows, createBalanceDayLookup
 } = require('./statement-single-date-filter');
 const { getBalanceSeedFileIdentity, getBalanceSeedFilePath } = require('../backend/balance-seed-store');
-const { collectSingleDateDroppedDays, findSingleDateDaysWithoutEvidence } = require('../backend/file-service/single-date-filter');
+const {
+  collectSingleDateDroppedDays,
+  collectSingleDateKeptDays,
+  findSingleDateDaysWithoutEvidence
+} = require('../backend/file-service/single-date-filter');
 
 const { mapEachCollectingCurrencyBigAccountIssues } = require('../backend/file-service/currency-big-account');
 const { isZeroOrBlankAmount, parseDateValue } = require('../backend/file-service/normalizers');
@@ -774,6 +778,8 @@ function createStatementGenerationHelpers(deps) {
     if (singleDateDroppedDays.length) {
       detailRows.singleDateDroppedDays = singleDateDroppedDays;
       detailRows.singleDateBankName = splitTemplateName(statementOutputName(config)).bankName;
+      // 合并前按文件记下留下的明细能证明哪些天已经做过：合并后源行号会在文件之间重复，补录余额后重新生成时沿用这份
+      detailRows.singleDateKeptDays = collectSingleDateKeptDays(fileEntries);
       // 导入之后那天的余额可能已删除、撤回或改成自动结转：那天的交易又不在这批明细里，接着算就少了这些交易
       const hasBalance = createBalanceDayLookup(ensureStorageRoot());
       const lostDays = findSingleDateDaysWithoutEvidence(fileEntries, {
