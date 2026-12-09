@@ -742,7 +742,10 @@ spawnTest('startTurn：启动器已退出、派生的进程占着输出管道又
   const workerPid = await waitForFile(pidFile);
   t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
   await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
-  assert.equal(Date.now() - startedAt < 400 + 1500, true, `应在限时内收尾，实际用了 ${Date.now() - startedAt}ms`);
+  // 限时 = 超时 400ms + 启动器退出后的管道收尾宽限 1000ms，收尾按强制结束的重试间隔（500ms）检查，再加假命令行（Node 子进程）
+  //   启动、退出的时间：启动器退出得晚一点，收尾就落到下一次检查（单独跑也会到 1.9 秒），整套单测并发时启动更慢。
+  //   这里只防“一直等派生进程退出”，留到 3.4 秒（release/v3.2.26 集成：原来的 1.9 秒在整套单测里偶发超出）。
+  assert.equal(Date.now() - startedAt < 400 + 3000, true, `应在限时内收尾，实际用了 ${Date.now() - startedAt}ms`);
   // 界面上已结束，但派生的进程还在：内存登记保留到它真正退出（管道关闭）
   assert.equal(isProcessAlive(workerPid), true);
   assert.equal(carrierCount(), before + 1, '派生的进程还在时登记不释放');
