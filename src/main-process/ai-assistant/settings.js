@@ -232,15 +232,15 @@ function createAssistantSettings({ database, secretStore }) {
       }
       return fieldNormalizers[field](value);
     });
-    // API Key 属于原来那个服务：接口地址换到另一个服务（含清空）时一并清除，新地址需重新填写。
-    //   先清 Key 再写地址——清除失败则地址也不写；地址没写成时只是少了 Key，不会出现「新地址 + 旧 Key」。
+    // API Key 属于原来那个服务：接口地址换到另一个服务（含清空、含原来没填地址）时一并清除，新地址需重新填写。
+    //   清 Key 与写地址在同一个事务里：要么都成，要么都不变——不会出现「新地址 + 旧 Key」，也不会地址没换成却丢了 Key。
     const urlWrite = writes.find(([key]) => key === KEYS.gatewayBaseUrl);
     const before = read();
-    const previousOrigin = gatewayOrigin(before.gatewayBaseUrl);
-    const gatewayKeyCleared = Boolean(urlWrite) && Boolean(previousOrigin) && before.hasGatewayApiKey
-      && gatewayOrigin(urlWrite[1]) !== previousOrigin;
-    if (gatewayKeyCleared) set(KEYS.gatewayApiKey, '');
-    for (const [key, value] of writes) set(key, value);
+    const gatewayKeyCleared = Boolean(urlWrite) && before.hasGatewayApiKey
+      && gatewayOrigin(urlWrite[1]) !== gatewayOrigin(before.gatewayBaseUrl);
+    const all = (gatewayKeyCleared ? [[KEYS.gatewayApiKey, '']] : []).concat(writes).map(([key, value]) => [key, String(value)]);
+    if (all.length > 1 && typeof database.setSettings === 'function') database.setSettings(all);
+    else for (const [key, value] of all) set(key, value);
     return gatewayKeyCleared ? { ...toPublic(), gatewayKeyCleared: true } : toPublic();
   }
 

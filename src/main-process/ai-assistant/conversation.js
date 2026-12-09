@@ -35,7 +35,7 @@ function createConversation({ getProvider, emit, onError }) {
   function finishTurn(turn, reason, message) {
     if (active !== turn) return;
     active = null;
-    if (turn.provider.keepsHistory && (reason === 'completed' || turn.reply)) {
+    if (turn.provider && turn.provider.keepsHistory && (reason === 'completed' || turn.reply)) {
       history.push({ role: 'user', content: turn.text });
       if (turn.reply) history.push({ role: 'assistant', content: turn.reply });
       if (history.length > MAX_HISTORY_MESSAGES) history = history.slice(-MAX_HISTORY_MESSAGES);
@@ -59,6 +59,19 @@ function createConversation({ getProvider, emit, onError }) {
     const turn = { turnId: nextTurnId++, text, reply: '', provider: null, handle: null };
     active = turn;
     safeEmit({ type: 'turn-start', turnId: turn.turnId });
+    // 上一轮已对界面停止、底层（命令行进程 / 请求）还没收尾：等它结束再开始这一轮，
+    //   免得两个命令行进程同时用同一个会话。等待期间按停止 / 缩回，这一轮直接取消、不会启动。
+    if (running.size) {
+      Promise.all([...running].map((handle) => handle.promise.catch(() => {})))
+        .then(() => { if (active === turn) begin(turn); });
+    } else {
+      begin(turn);
+    }
+    return { status: 'accepted', turnId: turn.turnId };
+  }
+
+  function begin(turn) {
+    const text = turn.text;
     try {
       turn.provider = getProvider();
       turn.handle = turn.provider.startTurn({
@@ -90,7 +103,7 @@ function createConversation({ getProvider, emit, onError }) {
       turn.provider = turn.provider || { keepsHistory: false };
       if (typeof onError === 'function') onError(error);
       finishTurn(turn, 'error', describe(error));
-      return { status: 'accepted', turnId: turn.turnId };
+      return;
     }
     const handle = turn.handle;
     running.add(handle);
@@ -105,7 +118,6 @@ function createConversation({ getProvider, emit, onError }) {
         finishTurn(turn, 'error', describe(error));
       }
     );
-    return { status: 'accepted', turnId: turn.turnId };
   }
 
   // 停止当前轮：立刻对界面结束，底层进程 / 请求在后台收尾。

@@ -142,11 +142,18 @@ function createFloatWindow({
       if (typeof onClosed === 'function') onClosed();
     });
     // 页面没加载出来的窗口是一块看不见、点不到的透明区域：销毁并告知调用方
-    const failLoad = () => {
+    const failLoad = (reason) => {
       if (window !== created) return;
       destroy();
-      if (typeof onLoadFailed === 'function') onLoadFailed();
+      if (typeof onLoadFailed === 'function') onLoadFailed(reason === 'crashed' ? 'crashed' : 'load-failed');
     };
+    // 页面进程崩溃或被系统结束后，窗口还在但不再响应：按页面没加载出来处理
+    if (created.webContents && typeof created.webContents.on === 'function') {
+      created.webContents.on('render-process-gone', (_event, details) => {
+        if (details && details.reason === 'clean-exit') return;
+        failLoad('crashed');
+      });
+    }
     // 页面每次加载完成（含同一窗口内重新加载）都从圆点开始：窗口收回圆点大小，主动下发尺寸与配置，
     //   并告知调用方——重新加载后的页面是空白对话，主进程里的对话也要跟着清掉。
     if (created.webContents && typeof created.webContents.on === 'function') {
@@ -159,7 +166,7 @@ function createFloatWindow({
         if (typeof onPageLoaded === 'function') onPageLoaded();
       });
     }
-    Promise.resolve(created.loadFile(htmlPath)).catch(failLoad);
+    Promise.resolve(created.loadFile(htmlPath)).catch(() => failLoad('load-failed'));
     if (!displayListener && typeof screen.on === 'function') {
       displayListener = () => {
         if (!isAlive()) return;

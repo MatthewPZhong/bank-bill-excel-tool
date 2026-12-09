@@ -130,8 +130,24 @@ function resolveCliCommand({ configuredPath, env, platform, fsImpl = fs }) {
 //   - POSIX：命令行以独立进程组启动（见 spawn 的 detached），对整个组发信号。
 //   - Windows：taskkill /T /F 结束进程树（没有温和方式）；sync 用于应用退出——必须在本进程结束前做完。
 //     taskkill 是系统自带的小工具，瞬时结束，不作为内存载体登记。
+//   - Windows、直接进程已经退出（orphanedSince 给出本轮启动的时刻）：taskkill 按已不存在的 PID 找不到进程树。
+//     系统不会把它派生的进程改挂到别处，它们的父进程号仍是这个 PID——用系统自带的 PowerShell 按父进程号逐层找出并结束。
+//     只认本轮启动之后创建的进程；这个 PID 已被别的程序复用时什么都不做。未实机验证（B215）。
+function buildOrphanCleanupScript(pid, orphanedSince) {
+  return [
+    "$ErrorActionPreference='SilentlyContinue'",
+    `$root=${pid}`,
+    `$since=[DateTimeOffset]::FromUnixTimeMilliseconds(${Math.trunc(orphanedSince)}).UtcDateTime`,
+    'if(Get-Process -Id $root){exit 0}',
+    '$all=@(Get-CimInstance Win32_Process)',
+    '$seen=@{}',
+    'function StopTree($parent){foreach($p in $all){if($p.ParentProcessId -eq $parent -and -not $seen.ContainsKey([string]$p.ProcessId) -and $p.CreationDate.ToUniversalTime() -ge $since){$seen[[string]$p.ProcessId]=$true;StopTree $p.ProcessId;Stop-Process -Id $p.ProcessId -Force}}}',
+    'StopTree $root'
+  ].join(';');
+}
+
 function terminateProcessTree({
-  child, platform, env, force = false, sync = false,
+  child, platform, env, force = false, sync = false, orphanedSince = null,
   processKill = process.kill.bind(process), execFileImpl = execFile, execFileSyncImpl = execFileSync
 }) {
   const pid = child && child.pid;
@@ -139,6 +155,18 @@ function terminateProcessTree({
   const killDirect = (signal) => {
     try { child.kill(signal); } catch (_error) { /* 进程可能刚好退出 */ }
   };
+  if (platform === 'win32' && Number.isFinite(orphanedSince)) {
+    const root = String((env && (env.SystemRoot || env.SYSTEMROOT || env.windir)) || 'C:\\Windows');
+    const powershell = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const args = ['-NoProfile', '-NonInteractive', '-Command', buildOrphanCleanupScript(pid, orphanedSince)];
+    try {
+      if (sync) execFileSyncImpl(powershell, args, { windowsHide: true, stdio: 'ignore', timeout: 8000 });
+      else execFileImpl(powershell, args, { windowsHide: true, timeout: 8000 }, () => { /* 尽力而为 */ });
+    } catch (_error) {
+      // 尽力而为：结束不了时内存登记保留到那些进程自己退出
+    }
+    return;
+  }
   if (platform === 'win32') {
     const systemRoot = String((env && (env.SystemRoot || env.SYSTEMROOT || env.windir)) || 'C:\\Windows');
     const taskkill = path.win32.join(systemRoot, 'System32', 'taskkill.exe');
@@ -211,6 +239,7 @@ function createWorkbuddyCliProvider({
     prepareWorkingDirectory(cwd, fsImpl);
 
     // 准入检查在创建进程之前同步完成：有低内存任务在跑时直接拒绝，不起进程
+    const spawnedAt = Date.now();
     let child;
     try {
       child = memoryCarrierAdmission(null).observe(spawn(resolved.command, [...resolved.prefixArgs, ...args], {
@@ -229,9 +258,17 @@ function createWorkbuddyCliProvider({
     }
 
     // 内存准入的登记要覆盖到真正干活的进程结束：命令行可能只是启动器，自己先退出，回复由它派生的进程继续写。
-    //   上面对直接进程的登记在它退出时就释放，这里另登记本轮的生命周期，到输出管道关闭（本轮收尾）才释放。
+    //   上面对直接进程的登记在它退出时就释放，这里另登记本轮的生命周期，到输出管道真正关闭才释放——
+    //   对界面提前收尾（见 finishIfStuck）不算：那时派生的进程可能还在。
     const turnLifetime = new EventEmitter();
     memoryCarrierAdmission(null).observe(turnLifetime);
+    let lifetimeReleased = false;
+    const releaseLifetime = () => {
+      if (lifetimeReleased) return;
+      lifetimeReleased = true;
+      turnLifetime.emit('exit');
+    };
+    let orphanCleanupRequested = false;
 
     let cancelled = false;
     let timedOut = false;
@@ -248,16 +285,21 @@ function createWorkbuddyCliProvider({
 
     // immediate：应用正在退出，等不到后面的定时器，直接强制结束。
     function terminate(force, sync) {
-      // Windows 上直接进程退出后它的 PID 可能被复用：不再按 PID 结束进程树
-      if (platform === 'win32' && processExited) return;
+      // Windows 上直接进程退出后不能再按它的 PID 结束进程树（PID 可能已被复用）：改为按父进程号找它派生的进程。
+      //   不随重试定时器反复执行；应用退出（sync）时再做一次，必须在本进程结束前做完。
+      if (platform === 'win32' && processExited) {
+        if (orphanCleanupRequested && !sync) return;
+        orphanCleanupRequested = true;
+        terminateImpl({ child, platform, env, force: true, sync, orphanedSince: spawnedAt - 2000 });
+        return;
+      }
       terminateImpl({ child, platform, env, force, sync });
     }
 
-    // 已要求结束、直接进程也已退出，但输出管道还被它派生的进程占着：不无限等 close，到时限就收尾。
-    //   （Windows 上直接进程退出后无法再按 PID 结束它派生的进程，这一步保证界面与内存登记不被一直占着。）
+    // 已要求结束、直接进程也已退出，但输出管道还被它派生的进程占着：对界面不无限等 close，到时限就结束本轮。
+    //   管道不销毁（之后的输出丢弃）：它真正关闭——那些进程确实退出——时内存登记才释放。
     function finishIfStuck() {
       if (exited || !processExited || Date.now() - exitedAt < CLOSE_GRACE_MS) return;
-      try { child.stdout.destroy(); child.stderr.destroy(); } catch (_error) { /* 流已关闭 */ }
       finishTurn(exitCode, null);
     }
 
@@ -289,6 +331,12 @@ function createWorkbuddyCliProvider({
         }
         sessionIdSeen = true;
         if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
+      },
+      // 同一轮回复里后面的消息标着另一个会话：不是要的那个会话的内容，停止本轮（这条消息的正文不会显示）
+      onSessionConflict: () => {
+        if (cancelled || timedOut) return;
+        sessionMismatch = true;
+        kill();
       }
     });
     const parser = createNdjsonParser((message) => interpreter.handle(message));
@@ -308,7 +356,6 @@ function createWorkbuddyCliProvider({
         if ((cancelled || timedOut || sessionMismatch) && platform !== 'win32' && !spawnError) {
           terminateImpl({ child, platform, env, force: true, sync: false });
         }
-        turnLifetime.emit('exit');
         parser.flush();
         const summary = interpreter.summary();
         // 进程没起来时只有 error、没有 exit，而内存登记只认 exit：进程从未存在，补发一次让登记释放，
@@ -320,7 +367,9 @@ function createWorkbuddyCliProvider({
         if (timedOut) return reject(new AssistantProviderError('TIMEOUT', '模型长时间没有回复，已停止本次对话'));
         if (spawnError) return reject(new AssistantProviderError('CLI_START_FAILED', '启动 WorkBuddy 命令行失败'));
         if (sessionMismatch) {
-          return reject(new AssistantProviderError('SESSION_MISMATCH', '指定会话没有续接上（命令行返回的是另一个会话），已停止本次对话；请在 AI设置 中重新填写指定会话或新建会话'));
+          return reject(new AssistantProviderError('SESSION_MISMATCH', config.sessionId
+            ? '指定会话没有续接上（命令行返回的是另一个会话），已停止本次对话；请在 AI设置 中重新填写指定会话或新建会话'
+            : '命令行在同一次回复里返回了不同的会话，已停止本次对话'));
         }
         const resumeHint = config.sessionId ? '；如果是指定会话无法续接，请在 AI设置 中新建会话' : '';
         if (summary.errorMessage) return reject(new AssistantProviderError('MODEL_ERROR', `${summary.errorMessage}${resumeHint}`));
@@ -336,14 +385,17 @@ function createWorkbuddyCliProvider({
         return resolve({ cancelled: false });
       }
 
-      child.stdout.on('data', (chunk) => parser.push(chunk));
+      child.stdout.on('data', (chunk) => { if (!exited) parser.push(chunk); });
       child.stderr.on('data', (chunk) => {
         if (stderrBytes >= MAX_STDERR_BYTES) return;
         stderrChunks.push(chunk);
         stderrBytes += chunk.length;
       });
       // 流在进程退出后才读完：等 close 再收尾，避免丢最后几行
-      child.once('close', (code) => finish(code, null));
+      child.once('close', (code) => {
+        finish(code, null);
+        releaseLifetime();
+      });
       finishTurn = finish;
       child.once('exit', (code) => {
         processExited = true;
@@ -352,8 +404,10 @@ function createWorkbuddyCliProvider({
       });
       child.once('error', (error) => {
         // 起不来时没有 exit / close；已起来的进程出错则结束它，等 close 收尾
-        if (child.pid === undefined) finish(null, error);
-        else kill();
+        if (child.pid === undefined) {
+          finish(null, error);
+          releaseLifetime();
+        } else kill();
       });
       child.stdin.on('error', () => { /* 进程提前退出时写入会报 EPIPE，由 close 统一收尾 */ });
       child.stdin.end(text, 'utf8');
@@ -380,3 +434,5 @@ module.exports = {
   resolveCliCommand,
   terminateProcessTree
 };
+// 仅供单测核对脚本内容
+module.exports.buildOrphanCleanupScript = buildOrphanCleanupScript;

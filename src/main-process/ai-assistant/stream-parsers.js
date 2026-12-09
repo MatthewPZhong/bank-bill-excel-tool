@@ -11,7 +11,8 @@ const MAX_SSE_EVENT_BYTES = 1024 * 1024;
 const MAX_SSE_EVENT_LINES = 2000;
 
 // 把任意分片的字节流切成完整行；超长行丢弃（防止异常输出撑爆内存）。
-function createLineSplitter(onLine) {
+//   onOverflow：某一行超长被丢弃时通知一次（SSE 据此终止整个流；NDJSON 不关心）。
+function createLineSplitter(onLine, { onOverflow } = {}) {
   let pending = [];
   let pendingBytes = 0;
   let overflow = false;
@@ -40,6 +41,7 @@ function createLineSplitter(onLine) {
       if (!overflow) {
         if (pendingBytes + piece.length > MAX_LINE_BYTES) {
           overflow = true;
+          if (typeof onOverflow === 'function') onOverflow();
           pending = [];
           pendingBytes = 0;
         } else if (piece.length) {
@@ -86,7 +88,8 @@ function textFromContentBlocks(content) {
 // 解释 WorkBuddy 命令行的消息序列。官方文档未给出流式事件的完整格式，因此：
 //   - 有逐字增量（stream_event → content_block_delta → text_delta）就用增量；
 //   - 没有增量时退回整条 assistant 消息；两者都没有时退回最终 result 的文本。
-function createWorkbuddyStreamInterpreter({ onDelta, onSessionId }) {
+//   onSessionId 只在第一次见到会话 ID 时调用；之后的消息带着不同的 ID 时调用 onSessionConflict（先于该消息的正文）。
+function createWorkbuddyStreamInterpreter({ onDelta, onSessionId, onSessionConflict }) {
   let sessionId = '';
   let emittedAny = false;
   let partialSinceAssistant = false;
@@ -100,7 +103,11 @@ function createWorkbuddyStreamInterpreter({ onDelta, onSessionId }) {
   }
 
   function noteSessionId(value) {
-    if (sessionId || typeof value !== 'string' || !value) return;
+    if (typeof value !== 'string' || !value) return;
+    if (sessionId) {
+      if (value !== sessionId && typeof onSessionConflict === 'function') onSessionConflict(value);
+      return;
+    }
     sessionId = value;
     if (typeof onSessionId === 'function') onSessionId(value);
   }
@@ -188,15 +195,23 @@ function createSseParser({ onDelta, onDone, onError }) {
     if (line.startsWith(':')) return;
     if (!line.startsWith('data:') || overflowed) return;
     const value = line.slice(5).replace(/^ /, '');
-    // 按字符数计（每个字符在内存里至少占这么多），超限即放弃整个流：调用方据 isOverflowed() 终止请求
-    if (dataLines.length + 1 > MAX_SSE_EVENT_LINES || dataBytes + value.length > MAX_SSE_EVENT_BYTES) {
+    // 按 UTF-8 字节数计，超限即放弃整个流：调用方据 isOverflowed() 终止请求
+    const valueBytes = Buffer.byteLength(value, 'utf8');
+    if (dataLines.length + 1 > MAX_SSE_EVENT_LINES || dataBytes + valueBytes > MAX_SSE_EVENT_BYTES) {
       overflowed = true;
       dataLines = [];
       dataBytes = 0;
       return;
     }
     dataLines.push(value);
-    dataBytes += value.length;
+    dataBytes += valueBytes;
+  }, {
+    // 单行就超过了行长上限（已被丢弃）：同样算整个流格式不对，不能把缺了一段的回复当成功
+    onOverflow: () => {
+      overflowed = true;
+      dataLines = [];
+      dataBytes = 0;
+    }
   });
 
   return Object.freeze({

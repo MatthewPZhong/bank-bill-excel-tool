@@ -149,6 +149,8 @@ test('自带上下文的接入：把此前的问答作为历史带上；缩回�
   // 停止时已出的字也算进历史
   provider.turns[1].onDelta('答到一半');
   conversation.cancel();
+  provider.turns[1].resolve({ cancelled: true });
+  await flush();
   conversation.send('问三');
   assert.deepEqual(provider.turns[2].history.slice(2), [{ role: 'user', content: '问二' }, { role: 'assistant', content: '答到一半' }]);
   // 出错且一个字没出：这一问不进历史
@@ -207,20 +209,48 @@ test('已停止、底层还没收尾的轮次在退出时一并强制结束；�
   assert.equal(conversation.isGenerating(), false, '界面上已经结束');
   assert.equal(conversation.snapshotRunningCount(), 1, '底层还没收尾');
   conversation.send('第二问');
-  // 应用退出：两个都要当场强制结束（第一问的升级定时器等不到了）
+  // 应用退出：还在收尾的第一问当场强制结束（它的升级定时器等不到了）；第二问还在等它、没启动
   conversation.reset({ immediate: true });
   assert.deepEqual(provider.turns[0].cancelOptions, [{ immediate: false }, { immediate: true }]);
-  assert.deepEqual(provider.turns[1].cancelOptions, [{ immediate: true }]);
   provider.turns[0].resolve({ cancelled: true });
-  provider.turns[1].reject(new Error('killed'));
   await flush();
   assert.equal(conversation.snapshotRunningCount(), 0);
+  assert.equal(provider.turns.length, 1, '退出时还在等的那一问不会再启动');
   // 普通停止不去动已在收尾的轮次
   conversation.send('第三问');
   conversation.cancel();
   conversation.send('第四问');
   conversation.cancel();
-  assert.deepEqual(provider.turns[2].cancelOptions, [{ immediate: false }]);
+  assert.deepEqual(provider.turns[1].cancelOptions, [{ immediate: false }]);
+});
+
+test('上一轮已停止但底层还没收尾时，下一问先受理、等它收尾后才启动（不让两个进程同时用同一个会话）；等待中被停止则不启动', async () => {
+  const { conversation, provider, events } = createHarness();
+  conversation.send('第一问');
+  conversation.cancel();
+  assert.deepEqual(conversation.send('第二问'), { status: 'accepted', turnId: 2 });
+  assert.equal(conversation.isGenerating(), true, '界面上已进入等待回复');
+  assert.deepEqual(events.at(-1), { type: 'turn-start', turnId: 2 });
+  await flush();
+  assert.equal(provider.turns.length, 1, '第一问的进程没退出前不启动第二问');
+  assert.deepEqual(conversation.send('第三问'), { status: 'busy' });
+  provider.turns[0].resolve({ cancelled: true });
+  await flush();
+  assert.deepEqual(provider.turns.map((turn) => turn.text), ['第一问', '第二问']);
+  provider.turns[1].onDelta('答');
+  provider.turns[1].resolve({ cancelled: false });
+  await flush();
+  assert.deepEqual(events.slice(-2), [{ type: 'delta', turnId: 2, text: '答' }, { type: 'turn-end', turnId: 2, reason: 'completed' }]);
+  // 上一轮以出错收尾同样放行；等待中按了停止的那一问不启动
+  conversation.send('第四问');
+  conversation.cancel();
+  conversation.send('第五问');
+  conversation.cancel();
+  assert.deepEqual(events.at(-1), { type: 'turn-end', turnId: 4, reason: 'cancelled' });
+  conversation.send('第六问');
+  provider.turns[2].reject(new Error('killed'));
+  await flush();
+  assert.deepEqual(provider.turns.map((turn) => turn.text), ['第一问', '第二问', '第四问', '第六问']);
 });
 
 test('单轮回复有总量上限：到上限时截到刚好、停止读取并说明，之后的内容不再送达', async () => {

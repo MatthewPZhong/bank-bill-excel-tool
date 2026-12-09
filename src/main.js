@@ -5795,6 +5795,15 @@ function handleMainWindowCloseRequest(event) {
 }
 
 // 主窗口真正关闭、退出、启动失败时收起托盘与 AI助手浮窗，保持「窗口全关即退出」的原有含义。
+// AI助手 的对话不参加退出排空：退出准备一开始就停掉，免得已受理的业务等它释放内存准入、退出反过来等模型回复。
+function stopAssistantTurnsForQuit() {
+  try {
+    aiAssistant.stopAllTurns();
+  } catch (_error) {
+    // 退出流程不被对话清理打断
+  }
+}
+
 function disposeBackgroundPresence() {
   aiAssistant.dispose();
   appBackground.dispose();
@@ -17541,7 +17550,8 @@ const appBackground = createAppBackground({
 const aiAssistant = createAiAssistant({
   database: Object.freeze({
     getSetting: (key) => database.getSetting(key),
-    setSetting: (key, value) => database.setSetting(key, value)
+    setSetting: (key, value) => database.setSetting(key, value),
+    setSettings: (entries) => database.setSettings(entries)
   }),
   secretStore: createSafeStorageSecretStore(safeStorage),
   floatWindowOptions: Object.freeze({
@@ -17567,6 +17577,8 @@ const aiAssistant = createAiAssistant({
   notifyUserActivity: noteUserActivityFromBackground,
   // 退出流程已放行后，浮窗不再拦系统关窗（与主窗口点 × 的判定一致）
   isQuitting: () => quitPreparationComplete === true || normalQuitContinuation === true,
+  // 退出准备一开始（还在等其他业务收尾）就不再受理新的提问；退出没成、应用继续运行时自动恢复
+  isQuitPending: () => quitPreparationPromise !== null || quitPreparationComplete === true || normalQuitContinuation === true,
   appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
 });
 
@@ -27167,6 +27179,7 @@ async function prepareApplicationForQuit(options = {}) {
       }
       acquiredTransitionToken = transition.token;
     }
+    stopAssistantTurnsForQuit();
     const businessDrainTimer = setTimeout(() => {
       appendActivityLogEntry({
         level: 'warning',

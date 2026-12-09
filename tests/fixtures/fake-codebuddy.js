@@ -129,6 +129,12 @@ const MODES = {
     `], { stdio: 'ignore' });
     hang();
   },
+  // init 报的是要求的会话，之后的正文却标着另一个会话
+  async 'session-switch'() {
+    init();
+    write({ type: 'assistant', session_id: 'sess-someone-else', message: { role: 'assistant', content: [{ type: 'text', text: '另一个会话的内容' }] } });
+    hang();
+  },
   // 正常回复，但整段输出里都没有 session_id
   async 'no-session'() {
     write({ type: 'system', subtype: 'init', tools: [] });

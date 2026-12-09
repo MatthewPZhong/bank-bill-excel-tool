@@ -29,6 +29,7 @@ function createAiAssistant({
   onStateChanged,
   notifyUserActivity,
   isQuitting,
+  isQuitPending,
   appendActivityLogEntry,
   createFloatWindowImpl = createFloatWindow
 }) {
@@ -105,10 +106,14 @@ function createAiAssistant({
       checkCustomModel: (model) => findCustomModel({ homeDir: homeDirectory(), env, id: model }),
       // 「指定会话」留空时，首次对话创建的会话 ID 回填到设置
       onSessionId: (sessionId) => {
+        // 先记在内存里：下面读库、写库任何一步失败，下一问照样续接这个会话，并在之后补写
+        pendingSessionId = sessionId;
         try {
           // 期间用户已填了别的会话：不覆盖
-          if (settings.read().workbuddySessionId) return;
-          pendingSessionId = sessionId;
+          if (settings.read().workbuddySessionId) {
+            pendingSessionId = '';
+            return;
+          }
           touchUserActivity();
           settings.setWorkbuddySessionId(sessionId);
           pendingSessionId = '';
@@ -159,14 +164,16 @@ function createAiAssistant({
       }
     },
     // 浮窗页面没能加载出来：这次启用不算数，设置页与托盘同步为未启用
-    onLoadFailed: () => {
-      conversation.reset();
+    onLoadFailed: (reason) => {
+      // 页面进程崩溃时可能正有一轮在跑：直接强制结束，不等收尾
+      conversation.reset({ immediate: reason === 'crashed' });
       try {
         settings.setEnabled(false);
       } catch (error) {
         log('warning', 'AI助手启用状态未能保存', error);
       }
-      log('error', 'AI助手浮窗未能显示', Object.assign(new Error('load failed'), { code: 'FLOAT_WINDOW_LOAD_FAILED' }));
+      if (reason === 'crashed') log('error', 'AI助手浮窗页面异常结束，已关闭 AI助手', Object.assign(new Error('renderer gone'), { code: 'FLOAT_WINDOW_CRASHED' }));
+      else log('error', 'AI助手浮窗未能显示', Object.assign(new Error('load failed'), { code: 'FLOAT_WINDOW_LOAD_FAILED' }));
       stateChanged();
     },
     getSavedPosition: () => settings.read().windowPosition,
@@ -285,6 +292,10 @@ function createAiAssistant({
     try {
       touchUserActivity();
       const hasKey = String(apiKey === null || apiKey === undefined ? '' : apiKey).trim() !== '';
+      // Key 必须有归属：还没保存接口地址时不存——否则之后填的任何地址都会拿到这个 Key
+      if (hasKey && !gatewayOrigin(settings.read().gatewayBaseUrl)) {
+        throw new AssistantSettingsError('gatewayApiKey', '请先填写接口地址，再填写 API Key');
+      }
       if (hasKey && expectedBaseUrl !== undefined) {
         const expected = normalizeGatewayBaseUrl(expectedBaseUrl);
         if (expected === null || gatewayOrigin(expected) !== gatewayOrigin(settings.read().gatewayBaseUrl)) {
@@ -344,6 +355,8 @@ function createAiAssistant({
   }
 
   function sendMessage(text) {
+    // 应用已开始退出（正在等其他业务收尾）：不再受理新的提问
+    if (typeof isQuitPending === 'function' && isQuitPending() === true) return { status: 'rejected', message: '' };
     flushPendingSessionId();
     return conversation.send(text);
   }

@@ -30,6 +30,7 @@ function harness(overrides = {}) {
       releaseTransition(token) { events.push(`release:${token}`); }
     },
     appendActivityLogEntry() {},
+    stopAssistantTurnsForQuit() { events.push('assistant-stopped'); },
     async shutdownBackgroundExecutionRuntimeGracefully() { events.push('runtime-closed'); },
     needsWorkerShutdown: () => false,
     archiveOperationTail: Promise.resolve(),
@@ -59,7 +60,8 @@ test('生产退出等待完整存档排空；重复调用复用同一清理且�
   const results = await settled;
   assert.equal(completedBeforeDrain, false);
   assert.ok(results.every((result) => result.status === 'fulfilled'), JSON.stringify(results));
-  assert.deepEqual(events, ['transition', 'business-idle', 'runtime-closed', 'usage-flushed']);
+  // AI助手 的对话在取得退出闸门之后、等待业务排空之前停掉
+  assert.deepEqual(events, ['transition', 'assistant-stopped', 'business-idle', 'runtime-closed', 'usage-flushed']);
   assert.equal(context.quitPreparationComplete, true);
 });
 
@@ -69,7 +71,7 @@ test('runtime clean 之后清理失败，保留原错误并恢复 runtime、释�
   await assert.rejects(context.prepareApplicationForQuit(), (error) => error === failure);
   assert.equal(context.quitPreparationComplete, false);
   assert.equal(context.quitPreparationPromise, null);
-  assert.deepEqual(events, ['transition', 'business-idle', 'runtime-closed', 'runtime-resumed', 'release:quit-token']);
+  assert.deepEqual(events, ['transition', 'assistant-stopped', 'business-idle', 'runtime-closed', 'runtime-resumed', 'release:quit-token']);
   context.flushUsageStatsForQuit = () => {};
   await context.prepareApplicationForQuit();
   assert.equal(context.quitPreparationComplete, true);
@@ -79,7 +81,7 @@ test('runtime 关闭失败时不误调用 resume，仍释放本次 gate 并传�
   const failure = new Error('载体未关闭');
   const { context, events } = harness({ async shutdownBackgroundExecutionRuntimeGracefully() { throw failure; } });
   await assert.rejects(context.prepareApplicationForQuit(), (error) => error === failure);
-  assert.deepEqual(events, ['transition', 'business-idle', 'release:quit-token']);
+  assert.deepEqual(events, ['transition', 'assistant-stopped', 'business-idle', 'release:quit-token']);
   assert.equal(context.quitPreparationPromise, null);
 });
 
@@ -93,5 +95,5 @@ test('升级退出失败只释放持有的 updater token；非法 token 不开�
   assert.equal(context.quitPreparationPromise, null);
   await assert.rejects(context.prepareApplicationForQuit({ transitionOwner: 'app-updater', transitionToken: 'updater-token' }),
     (error) => error === failure);
-  assert.deepEqual(events, ['business-idle', 'updater-released']);
+  assert.deepEqual(events, ['assistant-stopped', 'business-idle', 'updater-released']);
 });

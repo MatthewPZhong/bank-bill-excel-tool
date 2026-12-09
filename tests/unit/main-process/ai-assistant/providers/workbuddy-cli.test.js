@@ -743,7 +743,50 @@ spawnTest('startTurn：启动器已退出、派生的进程占着输出管道又
   t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
   await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
   assert.equal(Date.now() - startedAt < 400 + 1500, true, `应在限时内收尾，实际用了 ${Date.now() - startedAt}ms`);
-  assert.equal(carrierCount(), before, '收尾后登记释放');
+  // 界面上已结束，但派生的进程还在：内存登记保留到它真正退出（管道关闭）
+  assert.equal(isProcessAlive(workerPid), true);
+  assert.equal(carrierCount(), before + 1, '派生的进程还在时登记不释放');
+  process.kill(workerPid, 'SIGKILL');
+  for (let waited = 0; carrierCount() !== before && waited < 3000; waited += 20) await pause(20);
+  assert.equal(carrierCount(), before, '它退出后登记释放');
+});
+
+spawnTest('startTurn：init 报的是指定会话、之后的消息却标着另一个会话——停止本轮，那条消息的正文不显示', async (t) => {
+  for (const [config, pattern] of [[{ sessionId: 'sess-existing-7' }, /没有续接上/], [{}, /返回了不同的会话/]]) {
+    const sandbox = makeSandbox(t);
+    const turn = startTurn(sandbox, { mode: 'session-switch', config });
+    await assert.rejects(turn.handle.promise, providerError('SESSION_MISMATCH', (error) => assert.match(error.message, pattern)));
+    assert.deepEqual(turn.deltas, []);
+    assert.equal(await waitUntilDead(readRecord(sandbox).pid), true);
+  }
+});
+
+test('terminateProcessTree：Windows 上直接进程已退出时，改用系统自带的 PowerShell 按父进程号结束它派生的进程（只认本轮启动之后创建的、PID 被复用时不动）', () => {
+  const { buildOrphanCleanupScript } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
+  const calls = [];
+  const child = { pid: 4321, kill: () => calls.push(['direct']) };
+  const env = { SystemRoot: 'D:\\Win' };
+  const execFileImpl = (file, args, options, callback) => { calls.push(['async', file, args, options.timeout]); callback(new Error('exit 1')); };
+  const execFileSyncImpl = (file, args, options) => { calls.push(['sync', file, args, options.timeout]); };
+  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123.9, execFileImpl, execFileSyncImpl });
+  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123, sync: true, execFileImpl, execFileSyncImpl });
+  // PowerShell 起不来也不抛错、不去动直接进程（它已经不在了）
+  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123, sync: true, execFileImpl, execFileSyncImpl: () => { throw new Error('ENOENT'); } });
+  const script = buildOrphanCleanupScript(4321, 1700000000123);
+  const powershell = 'D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  assert.deepEqual(calls, [
+    ['async', powershell, ['-NoProfile', '-NonInteractive', '-Command', script], 8000],
+    ['sync', powershell, ['-NoProfile', '-NonInteractive', '-Command', script], 8000]
+  ]);
+  assert.match(script, /^\$ErrorActionPreference='SilentlyContinue';\$root=4321;\$since=\[DateTimeOffset\]::FromUnixTimeMilliseconds\(1700000000123\)\.UtcDateTime;/);
+  assert.match(script, /if\(Get-Process -Id \$root\)\{exit 0\}/, '这个 PID 又有进程在用时什么都不做');
+  assert.match(script, /ParentProcessId -eq \$parent/);
+  assert.match(script, /CreationDate\.ToUniversalTime\(\) -ge \$since/);
+  assert.equal(/taskkill|Remove-Item|Invoke-|http/i.test(script), false);
+  // POSIX 上这个参数不起作用
+  const posix = [];
+  terminateProcessTree({ child, platform: 'linux', orphanedSince: 1, processKill: (pid, signal) => posix.push([pid, signal]) });
+  assert.deepEqual(posix, [[-4321, 'SIGTERM']]);
 });
 
 spawnTest('startTurn：停止时启动器随即退出、管道关闭，但它派生的进程忽略 SIGTERM 且不占管道——收尾时仍对整个进程组强制结束', async (t) => {

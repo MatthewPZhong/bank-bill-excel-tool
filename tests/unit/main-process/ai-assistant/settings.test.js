@@ -26,6 +26,14 @@ function createMemoryDatabase(initial = {}) {
     store,
     writes,
     getSetting: (key) => (store.has(key) ? store.get(key) : null),
+    // 与 AppDatabase.setSettings 一样：同一事务，要么都写要么都不写
+    batches: [],
+    failBatch: null,
+    setSettings(entries) {
+      if (this.failBatch) throw this.failBatch;
+      this.batches.push(entries.map(([key]) => key));
+      for (const [key, value] of entries) store.set(key, value);
+    },
     setSetting: (key, value) => {
       writes.push([key, value]);
       store.set(key, value);
@@ -401,9 +409,9 @@ test('readGatewayApiKey：还原明文；未设置、解密失败、加密不可
 
 test('toPublic：只有 hasGatewayApiKey，不含 Key 明文、密文和窗口位置', () => {
   const { database, settings } = createHarness();
+  settings.savePatch({ provider: 'gateway', gatewayBaseUrl: 'https://api.example.com/v1', gatewayModel: 'm' });
   settings.setGatewayApiKey(API_KEY);
   settings.setWindowPosition({ x: 10, y: 20 });
-  settings.savePatch({ provider: 'gateway', gatewayBaseUrl: 'https://api.example.com/v1', gatewayModel: 'm' });
   const view = settings.toPublic();
   const ciphertext = database.store.get(KEYS.gatewayApiKey);
   const serialized = JSON.stringify(view);
@@ -481,7 +489,7 @@ test('createSafeStorageSecretStore：密文为 base64，可还原；不可用或
   assert.equal(createSafeStorageSecretStore({ isEncryptionAvailable: () => { throw new Error('keychain locked'); } }).isAvailable(), false);
 });
 
-test('savePatch：接口地址换到另一个 origin（含清空）时先清除 API Key 并在返回值里标明；同 origin 改路径、原先没有地址或没有 Key 时不清', () => {
+test('savePatch：接口地址换到另一个 origin（含清空、含原先没有地址）时清除 API Key 并在返回值里标明；同 origin 改路径或没有 Key 时不清', () => {
   const { database, settings } = createHarness();
   settings.savePatch({ gatewayBaseUrl: 'https://a.example.com/v1' });
   settings.setGatewayApiKey('sk-settings-test-0001');
@@ -493,11 +501,28 @@ test('savePatch：接口地址换到另一个 origin（含清空）时先清除 
     const view = settings.savePatch({ gatewayBaseUrl: next });
     assert.deepEqual([view.gatewayKeyCleared, view.hasGatewayApiKey, database.store.get(KEYS.gatewayApiKey)], [true, false, ''], next || '清空');
   }
-  // 原先没有地址：先填 Key 再填地址，Key 归这个地址
+  // 原先没有地址却留着 Key（没有归属）：填地址时清除，不把它交给这个地址
   settings.setGatewayApiKey('sk-settings-test-0002');
-  assert.equal('gatewayKeyCleared' in settings.savePatch({ gatewayBaseUrl: 'https://c.example.com/v1' }), false);
-  assert.equal(settings.read().hasGatewayApiKey, true);
+  const orphanKey = settings.savePatch({ gatewayBaseUrl: 'https://c.example.com/v1' });
+  assert.deepEqual([orphanKey.gatewayKeyCleared, orphanKey.hasGatewayApiKey], [true, false]);
+  // 没有 Key：不标清除
+  assert.equal('gatewayKeyCleared' in settings.savePatch({ gatewayBaseUrl: 'https://e.example.com/v1' }), false);
   // 地址无效：整次不写，Key 不动
+  settings.setGatewayApiKey('sk-settings-test-0003');
   assert.throws(() => settings.savePatch({ gatewayBaseUrl: 'http://d.example.com/v1' }), AssistantSettingsError);
   assert.equal(settings.read().hasGatewayApiKey, true);
+});
+
+test('savePatch：清 Key 与换地址在同一个事务里——写不进去时地址和 Key 都保持原样', () => {
+  const { database, settings } = createHarness();
+  settings.savePatch({ gatewayBaseUrl: 'https://a.example.com/v1' });
+  settings.setGatewayApiKey('sk-settings-test-0004');
+  const storedKey = database.store.get(KEYS.gatewayApiKey);
+  database.failBatch = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+  assert.throws(() => settings.savePatch({ gatewayBaseUrl: 'https://b.example.com/v1' }), /database is locked/);
+  assert.deepEqual([database.store.get(KEYS.gatewayBaseUrl), database.store.get(KEYS.gatewayApiKey)], ['https://a.example.com/v1', storedKey]);
+  database.failBatch = null;
+  database.batches.length = 0;
+  assert.equal(settings.savePatch({ gatewayBaseUrl: 'https://b.example.com/v1' }).gatewayKeyCleared, true);
+  assert.deepEqual(database.batches, [[KEYS.gatewayApiKey, KEYS.gatewayBaseUrl]], '一次事务写两项');
 });

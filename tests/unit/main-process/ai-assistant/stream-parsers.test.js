@@ -564,3 +564,42 @@ test('createSseParser：单个事件的 data 行累计超过上限（字节或�
   assert.equal(parser.isOverflowed(), false);
   assert.equal(deltas.length, MAX_SSE_EVENT_LINES + 50);
 });
+
+test('WorkBuddy 流：之后的消息带着另一个会话 ID 时先通知冲突（早于该消息的正文）；同一个 ID 不算，首个 ID 仍只回报一次', () => {
+  const order = [];
+  const interpreter = createWorkbuddyStreamInterpreter({
+    onDelta: (text) => order.push(['delta', text]),
+    onSessionId: (id) => order.push(['session', id]),
+    onSessionConflict: (id) => order.push(['conflict', id])
+  });
+  interpreter.handle({ type: 'system', subtype: 'init', session_id: 'sess-a' });
+  interpreter.handle({ type: 'stream_event', session_id: 'sess-a', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '甲' } } });
+  interpreter.handle({ type: 'assistant', session_id: 'sess-b', message: { content: [{ type: 'text', text: '乙的正文' }] } });
+  assert.deepEqual(order.slice(0, 3), [['session', 'sess-a'], ['delta', '甲'], ['conflict', 'sess-b']]);
+  assert.equal(interpreter.summary().sessionId, 'sess-a');
+  // 不传回调也不出错
+  const quiet = createWorkbuddyStreamInterpreter({ onDelta: () => {} });
+  quiet.handle({ type: 'system', subtype: 'init', session_id: 'sess-a' });
+  quiet.handle({ type: 'result', session_id: 'sess-b', result: 'x' });
+});
+
+test('createSseParser：事件上限按 UTF-8 字节计（中文每字 3 字节）；单行超过行长上限同样算整个流溢出', () => {
+  const { MAX_SSE_EVENT_BYTES } = require('../../../../src/main-process/ai-assistant/stream-parsers');
+  // 字符数不到上限、字节数超过
+  const chinese = createSseParser({ onDelta: () => {} });
+  const line = 'data: ' + '字'.repeat(32 * 1024) + '\n';
+  const lines = Math.ceil(MAX_SSE_EVENT_BYTES / (32 * 1024 * 3)) + 1;
+  for (let index = 0; index < lines; index += 1) chinese.push(line);
+  assert.equal(lines * 32 * 1024 < MAX_SSE_EVENT_BYTES, true, '按字符数算并没有超');
+  assert.equal(chinese.isOverflowed(), true);
+  // 一行 5 MiB：被行分割丢弃，不能当作什么都没发生
+  const deltas = [];
+  const huge = createSseParser({ onDelta: (text) => deltas.push(text) });
+  const chunk = Buffer.alloc(1024 * 1024, 0x78);
+  huge.push('data: ');
+  for (let index = 0; index < 5 && !huge.isOverflowed(); index += 1) huge.push(chunk);
+  assert.equal(huge.isOverflowed(), true);
+  huge.push('\n\ndata: ' + JSON.stringify({ choices: [{ delta: { content: '后面的' } }] }) + '\n\n');
+  huge.flush();
+  assert.deepEqual(deltas, []);
+});

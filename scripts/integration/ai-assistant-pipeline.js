@@ -120,7 +120,11 @@ function bootRuntime(database, { tempDir, recordFile }) {
     appendActivityLogEntry: (entry) => state.logs.push(entry)
   });
   assistant = createAiAssistant({
-    database: { getSetting: (key) => database.getSetting(key), setSetting: (key, value) => database.setSetting(key, value) },
+    database: {
+      getSetting: (key) => database.getSetting(key),
+      setSetting: (key, value) => database.setSetting(key, value),
+      setSettings: (entries) => database.setSettings(entries)
+    },
     secretStore,
     floatWindowOptions: {},
     runtimeAllowed: () => true,

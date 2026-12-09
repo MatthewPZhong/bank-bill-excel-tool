@@ -326,3 +326,20 @@ test('同一窗口内页面重新加载：窗口收回圆点大小、重新下�
   assert.deepEqual(layoutEvents(window).map((event) => event.mode), ['dot']);
   assert.equal(state.pageLoads, 2);
 });
+
+test('页面进程异常结束（崩溃、被系统结束）：销毁窗口并告知调用方；正常退出与已销毁的窗口不算', () => {
+  const failures = [];
+  const crashed = createHarness();
+  crashed.floatWindow.show();
+  const window = crashed.current();
+  window.webContents.emit('did-finish-load');
+  window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit' });
+  assert.equal(crashed.floatWindow.isAlive(), true);
+  window.webContents.emit('render-process-gone', {}, { reason: 'oom' });
+  assert.equal(crashed.floatWindow.isAlive(), false);
+  assert.equal(crashed.state.loadFailures, 1);
+  // 销毁后迟到的事件
+  window.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  assert.equal(crashed.state.loadFailures, 1);
+  assert.deepEqual(failures, []);
+});

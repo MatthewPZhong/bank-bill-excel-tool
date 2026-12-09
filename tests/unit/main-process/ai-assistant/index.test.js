@@ -24,15 +24,27 @@ function createHarness({
 } = {}) {
   const values = new Map(Object.entries(stored));
   const state = {
-    background, runtime, showError, values, writes: [], activity: 0, stateChanges: 0, logs: [], quitting: false, setSettingError: null,
+    background, runtime, showError, values, writes: [], activity: 0, stateChanges: 0, logs: [], quitting: false, quitPending: false,
+    setSettingError: null, getSettingError: null,
     window: { alive: false, shows: 0, destroys: 0, sent: [], layouts: [], drags: [], refreshes: 0, options: null }
   };
   const database = {
-    getSetting: (key) => (values.has(key) ? values.get(key) : null),
+    getSetting: (key) => {
+      if (state.getSettingError) throw state.getSettingError;
+      return values.has(key) ? values.get(key) : null;
+    },
     setSetting: (key, value) => {
       if (state.setSettingError) throw state.setSettingError;
       state.writes.push(key);
       values.set(key, value);
+    },
+    // 同一事务：出错时一项都不写
+    setSettings: (entries) => {
+      if (state.setSettingError) throw state.setSettingError;
+      for (const [key, value] of entries) {
+        state.writes.push(key);
+        values.set(key, value);
+      }
     }
   };
   const webContents = { id: 'float' };
@@ -49,6 +61,7 @@ function createHarness({
     platform,
     fetchImpl,
     isQuitting: () => state.quitting,
+    isQuitPending: () => state.quitPending,
     onStateChanged: () => { state.stateChanges += 1; },
     notifyUserActivity: () => { state.activity += 1; },
     appendActivityLogEntry: (entry) => state.logs.push(entry),
@@ -165,7 +178,7 @@ test('保存设置：非法值整次不写并指出字段；尺寸变化重新�
 });
 
 test('API Key：只以密文落库；加密不可用时拒绝保存；空值为清除', () => {
-  const { assistant, state, secretStore } = createHarness();
+  const { assistant, state, secretStore } = createHarness({ stored: { [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1' } });
   const saved = assistant.setGatewayApiKey(API_KEY);
   assert.deepEqual([saved.status, saved.hasGatewayApiKey], ['success', true]);
   assert.equal(JSON.stringify(saved).includes(API_KEY), false);
@@ -347,10 +360,10 @@ test('接口地址换到另一个服务：清除原服务的 API Key、清空对
   assert.equal(requests[1].url, 'https://b.example.test/v1/chat/completions');
   assert.equal(requests[1].authorization, 'Bearer sk-for-b-only-222');
   assert.deepEqual(requests[1].messages, [{ role: 'user', content: '给 B 的问题' }]);
-  // 之前没填过地址时先填 Key 再填地址：Key 归这个地址，不清
-  const fresh = createHarness({ stored: { [KEYS.provider]: 'gateway' } });
-  fresh.assistant.setGatewayApiKey(API_KEY);
-  assert.equal(fresh.assistant.saveSettings({ gatewayBaseUrl: 'https://a.example.test/v1' }).hasGatewayApiKey, true);
+  // 库里留着一个没有归属的 Key（没有地址）：填地址时清除，不把它交给这个地址
+  const legacy = createHarness({ stored: { [KEYS.provider]: 'gateway', [KEYS.gatewayApiKey]: `enc:${[...API_KEY].reverse().join('')}` } });
+  const filled = legacy.assistant.saveSettings({ gatewayBaseUrl: 'https://a.example.test/v1' });
+  assert.deepEqual([filled.hasGatewayApiKey, filled.gatewayKeyCleared], [false, true]);
 });
 
 test('换接口地址时先清 Key 再写地址：清除失败则地址不变；把地址清空同样清除 Key，之后填新地址不会带上旧 Key', () => {
@@ -518,9 +531,15 @@ test('API Key 只存到设置页上显示的那个接口地址名下：与已保
   // 同一个服务（路径、末尾斜杠不同也算）
   assert.equal(assistant.setGatewayApiKey(API_KEY, 'https://a.example.test/v1/').hasGatewayApiKey, true);
   assert.equal(assistant.setGatewayApiKey('', 'https://b.example.test/v1').hasGatewayApiKey, false, '清除不核对地址');
-  // 还没填地址时先填 Key：页面与库里都为空，允许
+  // 还没保存接口地址时不存 Key：没有归属的 Key 会被之后填的任何地址拿到
   const fresh = createHarness({ stored: { [KEYS.provider]: 'gateway' } });
-  assert.equal(fresh.assistant.setGatewayApiKey(API_KEY, '').hasGatewayApiKey, true);
+  for (const shown of ['', undefined]) {
+    const early = fresh.assistant.setGatewayApiKey(API_KEY, shown);
+    assert.deepEqual([early.status, early.field, early.hasGatewayApiKey], ['error', 'gatewayApiKey', false]);
+    assert.match(early.message, /请先填写接口地址/);
+  }
+  assert.equal(fresh.state.values.has(KEYS.gatewayApiKey), false);
+  assert.equal(fresh.assistant.setGatewayApiKey('').status, 'success', '清除不受限');
 });
 
 test('设置被校验拒绝时进行中的对话不受影响；接入上下文确实换了才停止对话、清空历史并让浮窗清掉旧问答', async () => {
@@ -620,4 +639,57 @@ test('填回与原来等价的接入配置（地址末尾多一个 /、同一个
   assistant.sendMessage('第三问');
   await waitForTurnEnd(state, 3);
   assert.deepEqual(requests[2], [{ role: 'user', content: '第三问' }]);
+});
+
+// ---- 以下为 Codex 第 4 轮审查后补的回归用例 ----
+
+test('应用开始退出后不再受理新的提问；退出没成、应用继续运行时恢复', async () => {
+  const { assistant, state } = createHarness({
+    stored: { [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1', [KEYS.gatewayModel]: 'corp-gpt' },
+    fetchImpl: async () => sseResponse(['答'])
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  state.quitPending = true;
+  assert.deepEqual(assistant.sendMessage('退出途中的提问'), { status: 'rejected', message: '' });
+  assert.equal(state.window.sent.some((event) => event.type === 'turn-start'), false);
+  state.quitPending = false;
+  assert.equal(assistant.sendMessage('继续用').status, 'accepted');
+  await waitForTurnEnd(state, 1);
+});
+
+test('浮窗页面进程异常结束：当场停止对话、关闭 AI助手 并记日志（与页面没加载出来同样处理）', async () => {
+  let aborted = false;
+  const fetchImpl = (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); });
+  });
+  const { assistant, state } = createHarness({
+    stored: { [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1', [KEYS.gatewayModel]: 'corp-gpt' },
+    fetchImpl
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  assistant.sendMessage('问到一半');
+  await new Promise((resolve) => setImmediate(resolve));
+  state.window.options.onLoadFailed('crashed');
+  assert.equal(aborted, true, '进行中的请求已终止');
+  assert.equal(state.values.get(KEYS.enabled), '0');
+  assert.equal(state.logs.some((entry) => entry.message === 'AI助手浮窗页面异常结束，已关闭 AI助手' && JSON.stringify(entry).includes('FLOAT_WINDOW_CRASHED')), true);
+  assert.equal(assistant.getMenuState().checked, false);
+});
+
+test('WorkBuddy：首轮会话 ID 到达时连主库都读不了——仍留在内存，下一问照样续接，并在之后补写', posixOnly, async (t) => {
+  const { assistant, state, record } = createWorkbuddyHarness(t);
+  assistant.start();
+  assistant.sendMessage('第一问');
+  // 进程已启动、输出还没到：此时主库开始读不了
+  state.getSettingError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+  assert.equal((await waitForTurnEnd(state, 1)).reason, 'completed');
+  state.getSettingError = null;
+  assert.equal(state.values.has(KEYS.workbuddySessionId), false, '当时没写进去');
+  assistant.sendMessage('第二问');
+  await waitForTurnEnd(state, 2);
+  const args = JSON.parse(fsNode.readFileSync(record, 'utf8')).argv;
+  assert.equal(args[args.indexOf('--resume') + 1], 'sess-index-0001');
+  assert.equal(state.values.get(KEYS.workbuddySessionId), 'sess-index-0001', '之后补写');
 });
