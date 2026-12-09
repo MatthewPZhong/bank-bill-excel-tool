@@ -46,21 +46,17 @@ function classifyImport(files, existingByFingerprint) {
   }
 
   const base = { files: summaries, totalRows, existingRows, newRows: totalRows - existingRows };
+  const fileLines = summaries.map((item) => (
+    `${item.fileName}：与之前导入的原始表一致 ${item.existingRows} 行，不一致 ${item.newRows} 行`
+  ));
   if (duplicateLines.length) {
     const shown = duplicateLines.slice(0, MAX_DETAIL_LINES);
     if (duplicateLines.length > MAX_DETAIL_LINES) shown.push(`……共 ${duplicateLines.length} 处`);
-    return { ...base, kind: IMPORT_KIND.BATCH_DUPLICATE, detailLines: shown };
+    // 同一批里还有别的问题（新旧混合）时一次说全，不用改完重复再导一次才知道。
+    return { ...base, kind: IMPORT_KIND.BATCH_DUPLICATE, detailLines: [...shown, ...fileLines] };
   }
   if (existingRows === 0) return { ...base, kind: IMPORT_KIND.NEW };
-  if (existingRows < totalRows) {
-    return {
-      ...base,
-      kind: IMPORT_KIND.MIXED,
-      detailLines: summaries.map((item) => (
-        `${item.fileName}：与之前导入的原始表一致 ${item.existingRows} 行，不一致 ${item.newRows} 行`
-      ))
-    };
-  }
+  if (existingRows < totalRows) return { ...base, kind: IMPORT_KIND.MIXED, detailLines: fileLines };
   const pendingRows = matched.filter((item) => item.fileStatus !== RAW_FILE_STATUS.LINKED).length;
   if (pendingRows > 0) return { ...base, kind: IMPORT_KIND.EXISTING_PENDING, pendingRows };
   return { ...base, kind: IMPORT_KIND.REMAKE, rawRowIds: matched.map((item) => item.rawRowId) };

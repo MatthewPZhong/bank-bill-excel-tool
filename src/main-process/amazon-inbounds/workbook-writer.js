@@ -21,7 +21,8 @@ const {
   parseApprovedOnText,
   usdFromInr
 } = require('../../backend/amazon-inbounds/values');
-const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
+const { assertExcelCellTextLength, decodeExcelStXstring, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
+const { applyWatermark } = require('../workbook-watermark');
 
 const SHEET_NAME = 'Sheet1';
 const RAW_WIDTHS = Object.freeze([2.9, 20.6, 23.5, 20.8, 20.8, 31.4, 17.3, 22.4]);
@@ -53,6 +54,8 @@ function createSheet(widths) {
 }
 
 async function toBuffer(workbook) {
+  // 与其他模块导出的工作簿一样带上统一的修改者元数据。
+  applyWatermark(workbook);
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
@@ -72,11 +75,16 @@ function numericCell(text, label) {
 //   转义之后读回来还是原来的字。超过单元格字符上限或 Excel 存不了的字符直接报错，不截断
 //   （入库时已校验，正常不会走到）；报错只说位置，不带内容。
 function textCell(value, label) {
+  let encoded = null;
   try {
-    return encodeExcelStXstring(assertExcelCellTextLength(value));
+    encoded = encodeExcelStXstring(assertExcelCellTextLength(value));
+    // 转义出来的下划线可能把前面的字面文本补成另一个转义（_x0041 后面紧跟回车）：读回来不是原文的不写。
+    if (decodeExcelStXstring(encoded) !== String(value)) encoded = null;
   } catch (_error) {
-    throw new Error(`${label}无法原样写成 Excel 文本`);
+    encoded = null;
   }
+  if (encoded === null) throw new Error(`${label}无法原样写成 Excel 文本`);
+  return encoded;
 }
 
 // 原始表首列的序号：只有写成数值再读回来还是原文的整数才写数值，其余（空、带前导零、NaN 之类的文字）写文本。

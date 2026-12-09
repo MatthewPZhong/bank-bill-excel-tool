@@ -5,7 +5,7 @@
 
 const crypto = require('node:crypto');
 
-const { decimalComparable, gregorianTupleToExcelSerial } = require('../xlsx/number-date');
+const { decimalComparable, gregorianTupleToExcelSerial, parseOoxmlWallClock } = require('../xlsx/number-date');
 const {
   BATCH_NUMBER_DIGITS,
   BATCH_NUMBER_MAX,
@@ -107,7 +107,28 @@ function decimalLexicalToText(lexical) {
   return typeof plain === 'string' && plain.length <= MAX_DECIMAL_TEXT_LENGTH ? plain : '';
 }
 
+// 浮点数相邻两个可表示的值之间的间隔。
+const ULP_VIEW = new DataView(new ArrayBuffer(8));
+function ulpOf(value) {
+  const magnitude = Math.abs(value);
+  ULP_VIEW.setFloat64(0, magnitude);
+  ULP_VIEW.setBigUint64(0, ULP_VIEW.getBigUint64(0) + 1n);
+  return ULP_VIEW.getFloat64(0) - magnitude;
+}
+
+// 按 15 位有效数字取整时丢掉的是不是真的数字。计算带出来的浮点尾差只差一两个间隔（0.30000000000000004 与 0.3）；
+//   差得更多说明单元格里确实有第 16 位以后的数字（12345678901234.56），取整会改掉金额，不能悄悄收下。
+const FLOAT_NOISE_ULPS = 2;
+function numericLexicalLosesPrecision(lexical) {
+  if (!decimalLexicalToText(lexical)) return false;
+  const number = Number(String(lexical).trim());
+  if (!Number.isFinite(number) || number === 0) return false;
+  const rounded = Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS));
+  return Math.abs(number - rounded) > FLOAT_NOISE_ULPS * ulpOf(number);
+}
+
 // xlsx 数值单元格当作金额、汇率读：按 Excel 的 15 位有效数字取整，去掉二进制浮点的尾差（668.30000000000007 → 668.3）。
+//   取整会不会丢掉真的数字，由调用方用 numericLexicalLosesPrecision 判断。
 function numericLexicalToDecimal(lexical) {
   if (!decimalLexicalToText(lexical)) return '';
   const number = Number(String(lexical).trim());
@@ -240,10 +261,19 @@ function excelSerialToIso(serial) {
   return validWallClock(tuple) ? wallClockToIso(tuple) : '';
 }
 
-// xlsx 日期单元格（t="d"）的 ISO 原文 → 墙上时间：按原文的年月日时分秒取，不经本机时区换算；秒以下按 Excel 序号的口径四舍五入。
+// xlsx 日期单元格（t="d"）的 ISO 原文 → 墙上时间：按原文的年月日时分秒取，不经本机时区换算（时区后缀不参与）。
+//   秒以下四舍五入，直接看原文的小数位，不经浮点序号：恰好半秒的值换成序号再取整会偏到下面去。
 function isoLexicalToIso(lexical) {
-  const serialText = gregorianTupleToExcelSerial(String(lexical == null ? '' : lexical));
-  return serialText === null ? '' : excelSerialToIso(Number(serialText));
+  const tuple = parseOoxmlWallClock(String(lexical == null ? '' : lexical));
+  if (!tuple) return '';
+  const carry = /^[5-9]/.test(tuple.fractionalSecond) ? 1 : 0;
+  // 进位可能跨分、跨日、跨年，借日历运算；只用 UTC 字段，与本机时区无关。
+  const date = new Date(Date.UTC(tuple.year, tuple.month - 1, tuple.day, tuple.hour, tuple.minute, tuple.second + carry));
+  const rounded = {
+    year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(),
+    hour: date.getUTCHours(), minute: date.getUTCMinutes(), second: date.getUTCSeconds()
+  };
+  return validWallClock(rounded) ? wallClockToIso(rounded) : '';
 }
 
 // 单元格值（文本或 Excel 序号）→ 规整后的墙上时间；无法识别时返回空串。
@@ -345,6 +375,7 @@ module.exports = {
   normalizeBatchNumber,
   normalizeRef,
   numberToDecimalText,
+  numericLexicalLosesPrecision,
   numericLexicalToDecimal,
   parseApprovedOn,
   parseApprovedOnText,

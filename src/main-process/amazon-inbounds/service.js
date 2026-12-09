@@ -54,6 +54,9 @@ const BATCH_OVERFLOW_MESSAGE = `Batch # 已超过 ${BATCH_NUMBER_MAX}，无法�
 const DEFAULT_PAGE_SIZE = 500;
 const MAX_PAGE_SIZE = 2000;
 
+const DEFAULT_FILE_MODE = 0o666;
+const PRIVATE_FILE_MODE = 0o600;
+
 const pad2 = (value) => String(value).padStart(2, '0');
 const megabytes = (bytes) => Number((bytes / 1024 / 1024).toFixed(1));
 
@@ -448,7 +451,16 @@ function createAmazonInboundsService({
     // 临时文件名不带目标文件名：目标文件名已经接近文件系统的长度上限时，再接一段就写不出来。
     const temporaryPath = path.join(path.dirname(target), `amazon-inbounds-${crypto.randomUUID()}.tmp`);
     try {
-      await fileSystem.writeFile(temporaryPath, bytes);
+      // 覆盖已有文件时沿用它原来的权限；新文件用系统默认的权限。临时文件从创建起只有本人可读写，
+      //   改好权限再替换过去：原来只有本人能看的付款表不会因为覆盖而变成别人也能读。
+      let mode = DEFAULT_FILE_MODE & ~process.umask();
+      try {
+        mode = (await fileSystem.stat(target)).mode & 0o777;
+      } catch (error) {
+        if (!error || error.code !== 'ENOENT') throw error;
+      }
+      await fileSystem.writeFile(temporaryPath, bytes, { mode: PRIVATE_FILE_MODE, flag: 'wx' });
+      await fileSystem.chmod(temporaryPath, mode);
       await fileSystem.rename(temporaryPath, target);
     } catch (error) {
       try { await fileSystem.rm(temporaryPath, { force: true }); } catch (_cleanupError) { /* 保留原错误 */ }
@@ -487,12 +499,14 @@ function createAmazonInboundsService({
 
   // 另存为对话框需要的默认文件名；本次打开软件后还没有成功制单时不可导出。
   function resolveResultExport() {
-    const { run: lastRun, rows } = lastRunRows();
+    // 只读运行记录和行数；明细留到用户选好保存位置之后读一次。
+    const lastRun = lastRunId === null ? null : store.amazonInboundsGetRun(lastRunId);
     if (!lastRun) return failed('请先完成【开始运行】，再导出文件');
-    if (!rows.length) return failed('本次运行生成的数据已不在关联表中，无法导出');
+    const rowCount = store.amazonInboundsCountLinkRowsByRun(lastRunId);
+    if (!rowCount) return failed('本次运行生成的数据已不在关联表中，无法导出');
     return {
       status: 'success',
-      rowCount: rows.length,
+      rowCount,
       defaultFileName: `${RESULT_TABLE_NAME}_${lastRun.ref}_${lastRun.batchFrom}-${lastRun.batchTo}.xlsx`
     };
   }

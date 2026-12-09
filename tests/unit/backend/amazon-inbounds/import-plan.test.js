@@ -34,10 +34,15 @@ test('新旧混合时阻断，明细按文件列出一致与不一致的行数',
   ]);
 });
 
-test('同一次导入里有完全相同的行时阻断，优先于其他结论', () => {
-  const plan = classifyImport([file('a.csv', ['f1', 'f2']), file('b.csv', ['f2'])], stored([['f1', 1, 'linked'], ['f2', 2, 'linked']]));
+test('同一次导入里有完全相同的行时阻断，优先于其他结论；明细同时列出各文件的一致 / 不一致行数', () => {
+  // 批内重复之外还新旧混合：一次说全，不用改完重复再导一次才知道。
+  const plan = classifyImport([file('a.csv', ['f1', 'f2']), file('b.csv', ['f2', 'f9'])], stored([['f1', 1, 'linked'], ['f2', 2, 'linked']]));
   assert.equal(plan.kind, IMPORT_KIND.BATCH_DUPLICATE);
-  assert.deepEqual(plan.detailLines, ['b.csv 第 2 行 与 a.csv 第 3 行 完全相同']);
+  assert.deepEqual(plan.detailLines, [
+    'b.csv 第 2 行 与 a.csv 第 3 行 完全相同',
+    'a.csv：与之前导入的原始表一致 2 行，不一致 0 行',
+    'b.csv：与之前导入的原始表一致 1 行，不一致 1 行'
+  ]);
 });
 
 test('全部一致且都已制单时进入重新制单，带上对应的库内行', () => {
@@ -271,4 +276,16 @@ test('随机场景：业务列各不相同时，来源由内容决定，与 Batc
     assert.equal(diff.summary.added + diff.summary.modified + diff.summary.unchanged, incoming.length, `seed ${seed}`);
     assert.equal(diff.summary.removed + diff.summary.modified + diff.summary.unchanged, current.length, `seed ${seed}`);
   }
+});
+
+test('来源冲突的分组很大时不会卡住：一个候选对着上万行只展开一次，明细里的 Batch # 只列前几个', () => {
+  const count = 150000;
+  const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 1).padStart(6, '0'), { statementNumber: 'ST-same' }));
+  const started = Date.now();
+  const diff = diffLinkRows([], incoming, [detached(11, 'same')]);
+  assert.ok(Date.now() - started < 5000, '大分组的冲突应在几秒内得出');
+  assert.equal(diff.conflicts.length, 1);
+  assert.deepEqual([diff.conflicts[0].kind, diff.conflicts[0].batchNos.length], ['detached', count]);
+  assert.match(diff.conflictLines[0], /^Batch # 000001、000002、.+、000020 等 150000 个 的 7 个业务列与之前从关联表删掉的行相同/);
+  assert.ok(diff.conflictLines[0].length < 400);
 });

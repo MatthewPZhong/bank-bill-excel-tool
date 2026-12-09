@@ -212,6 +212,84 @@ test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大
   assert.deepEqual(link.detailLines, [outOfRange(2, 'USD'), outOfRange(3, '[PayableToMerchant (INR)]')]);
 });
 
+test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不取整后入账；带浮点尾差的照常读', async (t) => {
+  const dir = tempDir(t);
+  const result = await parseRawFile(writeXlsx(dir, 'precise.xlsx', [
+    RAW_HEADER_ROW,
+    rawRow({ payableInr: 12345678901234.56 }),
+    rawRow({ statementNumber: 'ST002', payableInr: 0.1 + 0.2 }),
+    rawRow({ statementNumber: 'ST003', payableInr: 1234567890123.45 })
+  ]));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字，Excel 无法精确保存']);
+
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 12345678901234.56 }), linkRow({ batchNo: '000002', fxRate: 1.234567890123456 })]));
+  assert.deepEqual(link.detailLines, [
+    '第 2 行：USD 超过 15 位有效数字，Excel 无法精确保存',
+    '第 3 行：FX Rate 超过 15 位有效数字，Excel 无法精确保存'
+  ]);
+});
+
+test('数值写的标识取文件里的数值本身，不按金额取 15 位：只在第 16 位以后不同的两个标识不会读成同一个', async (t) => {
+  const dir = tempDir(t);
+  const result = await parseRawFile(writeXlsx(dir, 'ids.xlsx', [
+    RAW_HEADER_ROW,
+    rawRow({ amazonSellerId: 123456789012345.5 }),
+    rawRow({ amazonSellerId: 123456789012346 }),
+    rawRow({ amazonSellerId: 12.5, statementNumber: 'ST003' })
+  ]));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.rows.map((row) => row.amazonSellerId), ['123456789012345.5', '123456789012346', '12.5']);
+  assert.notEqual(result.rows[0].fingerprint, result.rows[1].fingerprint);
+});
+
+test('写成 Excel 再读回来会变的文本拒绝入库：字面的 _xHHHH 后面紧跟控制字符', async (t) => {
+  const dir = tempDir(t);
+  const result = await parseRawFile(writeCsv(dir, 'escape.csv', [
+    RAW_HEADER_LINE,
+    '1,测试店铺,"REF_x0041\rX",ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
+    '2,测试店铺,"REF_x0041_\rX",ST002,SH001,100,Tester,Sep  5 2026  5:32AM',
+    '3,测试店铺,"REF_x004\rX",ST003,SH001,100,Tester,Sep  5 2026  5:32AM'
+  ]));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, ['第 2 行：Amazon SellerID 含 Excel 无法原样保存的字符组合（_x 加 4 位十六进制的写法后面紧跟控制字符）']);
+});
+
+test('文本公式读出来是空的（结果为空或没有计算结果）不当成空白：首列序号、模板之外的列都报出来', async (t) => {
+  const dir = tempDir(t);
+  const filePath = await rewriteSheetXml(
+    writeXlsx(dir, 'strformula.xlsx', [RAW_HEADER_ROW, rawRow(), [...rawRow({ seq: 2, statementNumber: 'ST002' }), 'x'], rawRow({ seq: 3, statementNumber: 'ST003' })]),
+    (xml) => xml.replace(/<c r="A2"[^>]*>.*?<\/c>/, '<c r="A2" t="str"><f>B2&amp;""</f></c>')
+      .replace(/<c r="I3"[^>]*>.*?<\/c>/, '<c r="I3" t="str"><f>B3</f><v></v></c>')
+  );
+  const result = await parseRawFile(filePath);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, [
+    '第 2 行：第 1 列（序号） 的公式结果为空或没有计算结果，请改成具体的值或清空该单元格后再导入',
+    '第 3 行：模板之外的 I 列有内容'
+  ]);
+});
+
+test('表头不符时当场停止，不把后面的行读完；留在内存里的单元格内容有总量上限', async (t) => {
+  const dir = tempDir(t);
+  // 表头不对、后面又超过行数上限：报的是表头。
+  const lines = ['seq,Store,Seller'];
+  for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) lines.push(`${index},S,SELLER`);
+  assert.match((await parseRawFile(writeCsv(dir, 'wrong.csv', lines))).message, /^表头与「.+」模板不一致：wrong\.csv$/);
+
+  // 压缩后很小、解开后很大的工作簿：同一段长文本重复几千次。
+  const long = 'a'.repeat(32000);
+  const rows = Array.from({ length: 560 }, (_item, index) => [index + 1, long, long, `ST${index}`, long, 1, long, 'Sep  5 2026  5:32AM']);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([RAW_HEADER_ROW, ...rows]), 'Sheet1');
+  const bulky = path.join(dir, 'bulky.xlsx');
+  fs.writeFileSync(bulky, XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true, bookSST: true }));
+  assert.ok(fs.statSync(bulky).size < 1024 * 1024, '文件本身很小');
+  const result = await parseRawFile(bulky);
+  assert.equal(result.ok, false);
+  assert.equal(result.message, '文件里的内容过多（单元格内容合计超过 64 MB）：bulky.xlsx');
+});
+
 test('空字符（U+0000）的文本拒绝入库：Excel 存得下，数据库读回来会在这个字符处截断', async (t) => {
   const dir = tempDir(t);
   // xlsx 里写成 _x0000_ 的就是空字符。

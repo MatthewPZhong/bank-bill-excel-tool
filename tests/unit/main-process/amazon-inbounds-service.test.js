@@ -921,3 +921,59 @@ test('制单算出的 USD 数值过大时不制单：否则这一批入了库却
   assert.match(refused.message, /有 1 行的 USD 超过 15 位有效数字或数值过大，Excel 无法精确保存，未制单/);
   assert.equal(repo.listAllLinkRows(env.db).length, 0);
 });
+
+test('覆盖已有文件时沿用它原来的权限，新文件用系统默认权限；导出的工作簿带统一的修改者元数据', { skip: process.platform === 'win32' }, async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const target = env.target('private.xlsx');
+  fs.writeFileSync(target, 'old', { mode: 0o600 });
+  fs.chmodSync(target, 0o600);
+  const overwritten = await env.service.exportData({ section: 'links', targetPath: target });
+  assert.equal(overwritten.status, 'success', overwritten.message);
+  assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  assert.ok(fs.statSync(target).size > 1000);
+
+  const fresh = await env.service.exportData({ section: 'results', targetPath: env.target('fresh.xlsx') });
+  assert.equal(fs.statSync(fresh.filePath).mode & 0o777, 0o666 & ~process.umask());
+  assert.deepEqual(fs.readdirSync(env.dir).filter((name) => name.endsWith('.tmp')), []);
+
+  const { WATERMARK_AUTHOR } = require('../../../src/main-process/workbook-watermark');
+  const fileId = env.service.listRawFiles().rows[0].id;
+  const raw = await env.service.saveRawFile({ fileId, targetPath: env.target('raw.xlsx') });
+  for (const filePath of [target, fresh.filePath, raw.filePath]) {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(filePath);
+    assert.equal(workbook.lastModifiedBy, WATERMARK_AUTHOR, path.basename(filePath));
+  }
+});
+
+test('弹本批结果表的另存为之前只查行数，不读明细', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const original = repo.listLinkRowsByRun;
+  let reads = 0;
+  repo.listLinkRowsByRun = (...args) => { reads += 1; return original(...args); };
+  t.after(() => { repo.listLinkRowsByRun = original; });
+  const resolved = env.service.resolveResultExport();
+  assert.deepEqual([resolved.status, resolved.rowCount, resolved.defaultFileName], ['success', 3, 'Amazon Inbounds单结果表_20260910_000001-000003.xlsx']);
+  assert.equal(reads, 0);
+  const exported = await env.service.exportResult({ targetPath: env.target('result.xlsx') });
+  assert.deepEqual([exported.status, exported.rowCount, reads], ['success', 3, 1]);
+});
+
+test('写出器不写读回来会变的文本：三种工作簿都拒绝，报错只说位置', async () => {
+  const { buildLinkWorkbook, buildRawWorkbook, buildResultWorkbook } = require('../../../src/main-process/amazon-inbounds/workbook-writer');
+  const tricky = 'REF_x0041\rX';
+  const linkRow = {
+    fileName: 'a.csv', storeName: 'S', amazonSellerId: tricky, statementNumber: 'ST', shipmentNumber: 'SH', payableInr: '100',
+    approvedBy: 'T', approvedOn: '2026-09-05T05:32:00', batchNo: '000001', fxRate: '80', usd: '1.25', sellerId: tricky, ref: '20260910'
+  };
+  await assert.rejects(buildLinkWorkbook([linkRow]), /无法原样写成 Excel 文本/);
+  await assert.rejects(buildResultWorkbook([linkRow]), /无法原样写成 Excel 文本/);
+  await assert.rejects(buildRawWorkbook([{
+    seqText: '1', storeName: 'S', amazonSellerId: tricky, statementNumber: 'ST', shipmentNumber: 'SH', payableInr: '100',
+    approvedBy: 'T', approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00'
+  }]), (error) => /无法原样写成 Excel 文本/.test(error.message) && !error.message.includes('REF'));
+});

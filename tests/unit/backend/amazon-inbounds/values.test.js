@@ -191,11 +191,35 @@ test('数值单元格的原文：标识按原文展开成不带指数的写法�
   assert.equal(values.numericLexicalToDecimal('x'), '');
 });
 
+test('数值单元格按 15 位取整时丢掉的是不是真的数字：浮点尾差不算，第 16 位以后确实有数字的算', () => {
+  // 计算带出来的尾差：照常按 15 位取。
+  for (const noise of ['668.30000000000007', '0.30000000000000004', '17089.099999999999', '0.7999999999999999', String(0.1 + 0.2), String(1.1 * 3), '100', '1234567890123.45']) {
+    assert.equal(values.numericLexicalLosesPrecision(noise), false, `应视为尾差：${noise}`);
+  }
+  // 单元格里确实写着 15 位以外的数字：取整会改掉金额。
+  for (const real of ['12345678901234.56', '1234567890123.451', '1.234567890123456', '12345678901234567', '0.12345678901234567']) {
+    assert.equal(values.numericLexicalLosesPrecision(real), true, `应视为丢了数字：${real}`);
+  }
+  assert.equal(values.numericLexicalLosesPrecision('abc'), false);
+  assert.equal(values.numericLexicalLosesPrecision('0'), false);
+});
+
 test('ISO 日期原文按写的年月日时分秒读，秒以下四舍五入，带时区后缀或写法不对的不认', () => {
   assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42'), '2026-12-08T09:13:42');
   assert.equal(values.isoLexicalToIso('2026-12-08'), '2026-12-08T00:00:00');
   assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42.600'), '2026-12-08T09:13:43');
   assert.equal(values.isoLexicalToIso('2026-12-31T23:59:59.900'), '2027-01-01T00:00:00');
+  // 恰好半秒：看原文的小数位进位，不经浮点序号（换成序号再取整会偏到下面去）。时区后缀不参与。
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.500Z'), '2026-09-05T05:32:01');
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.5'), '2026-09-05T05:32:01');
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.499999999999999999'), '2026-09-05T05:32:00');
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:59:59.5+05:30'), '2026-09-05T06:00:00');
+  assert.equal(values.isoLexicalToIso('2028-02-28T23:59:59.5'), '2028-02-29T00:00:00');
+  assert.equal(values.isoLexicalToIso('9999-12-31T23:59:59.5'), '');
+  for (let second = 0; second < 60; second += 1) {
+    const base = `2026-09-05T05:32:${String(second).padStart(2, '0')}`;
+    assert.equal(values.isoLexicalToIso(`${base}.4999`), base, base);
+  }
   for (const bad of ['', '2026-02-30T00:00:00', '08/12/2026', 'someday', null]) {
     assert.equal(values.isoLexicalToIso(bad), '', `应不认：${bad}`);
   }

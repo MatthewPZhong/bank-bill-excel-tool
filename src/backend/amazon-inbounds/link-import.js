@@ -17,6 +17,7 @@ const BUSINESS_FIELDS = Object.freeze([
   'storeName', 'amazonSellerId', 'statementNumber', 'shipmentNumber', 'payableInr', 'approvedBy', 'approvedOn'
 ]);
 const NO_LINEAGE = Object.freeze({ rawRowId: null, rawFileId: null, runId: null });
+const CONFLICT_LINE_MAX_BATCHES = 20;
 const CONFLICT_KIND = Object.freeze({ RENUMBERED: 'renumbered', DETACHED: 'detached' });
 
 function sameLinkRow(left, right) {
@@ -101,16 +102,20 @@ function resolveLineage(current, incoming, detachedRawRows) {
       continue;
     }
     // 把牵连到的行和候选一起找出来（一行对着多个候选，或一个候选对着多行），整组报出来。
-    const rows = new Set();
+    //   每个候选只在第一次碰到时展开它对着的行：一个候选对着上万行时不会把同一批行反复入队。
+    const rows = new Set([row]);
     const involved = new Set();
     const queue = [row];
     while (queue.length) {
       const item = queue.pop();
-      if (rows.has(item)) continue;
-      rows.add(item);
       for (const candidate of candidatesOf.get(item)) {
+        if (involved.has(candidate)) continue;
         involved.add(candidate);
-        queue.push(...candidate.rows);
+        for (const other of candidate.rows) {
+          if (rows.has(other)) continue;
+          rows.add(other);
+          queue.push(other);
+        }
       }
     }
     rows.forEach((item) => conflicted.add(item));
@@ -138,11 +143,17 @@ function resolveLineage(current, incoming, detachedRawRows) {
   return { lineage: resolved, conflicts };
 }
 
+// 一组里的 Batch # 很多时只列前几个，说明总数。
+function batchList(batchNos) {
+  if (batchNos.length <= CONFLICT_LINE_MAX_BATCHES) return batchNos.join('、');
+  return `${batchNos.slice(0, CONFLICT_LINE_MAX_BATCHES).join('、')} 等 ${batchNos.length} 个`;
+}
+
 function conflictLine({ kind, batchNos, sourceBatchNos, withDetached }) {
-  const rows = `Batch # ${batchNos.join('、')}`;
+  const rows = `Batch # ${batchList(batchNos)}`;
   if (kind === CONFLICT_KIND.RENUMBERED) {
     const also = withDetached ? '，也与之前从关联表删掉的行相同' : '，而 Batch # 都改过';
-    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${sourceBatchNos.join('、')} 相同${also}，无法确定各自对应哪一行`;
+    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${batchList(sourceBatchNos)} 相同${also}，无法确定各自对应哪一行`;
   }
   return `${rows} 的 7 个业务列与之前从关联表删掉的行相同，无法确定各自对应哪一行原始数据`;
 }
