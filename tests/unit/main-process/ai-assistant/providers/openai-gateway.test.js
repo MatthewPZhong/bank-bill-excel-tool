@@ -146,6 +146,40 @@ test('流里返回错误对象、或一个字都没有：以错误结束', async
   await assert.rejects(start(noBody.provider).handle.promise, expectCode('EMPTY_REPLY'));
 });
 
+test('服务端说明回复没写完（finish_reason 为 length / content_filter）：已出的字保留，以错误结束并说明原因；stop 照常结束', async () => {
+  // release/v3.2.26 集成审查第 2 轮：此前只读 delta.content，长度上限截断的回复被当成正常答完
+  const finish = (reason) => sseLine({ choices: [{ delta: {}, finish_reason: reason }] });
+  const truncated = createHarness({ respond: () => streamResponse([deltaLine('前半'), finish('length'), sseLine('[DONE]')]) });
+  const cut = start(truncated.provider);
+  await assert.rejects(cut.handle.promise, (error) => expectCode('REPLY_TRUNCATED')(error) && /长度上限/.test(error.message));
+  assert.deepEqual(cut.deltas, ['前半']);
+  const filtered = createHarness({ respond: () => streamResponse([deltaLine('一句'), finish('content_filter'), sseLine('[DONE]')]) });
+  await assert.rejects(start(filtered.provider).handle.promise, (error) => expectCode('REPLY_FILTERED')(error) && /没有写完/.test(error.message));
+  const blocked = createHarness({ respond: () => streamResponse([finish('content_filter'), sseLine('[DONE]')]) });
+  await assert.rejects(start(blocked.provider).handle.promise, (error) => expectCode('REPLY_FILTERED')(error) && /拦下/.test(error.message));
+  const stopped = createHarness({ respond: () => streamResponse([deltaLine('完整'), finish('stop'), sseLine('[DONE]')]) });
+  const normal = start(stopped.provider);
+  assert.deepEqual(await normal.handle.promise, { cancelled: false });
+  assert.deepEqual(normal.deltas, ['完整']);
+});
+
+test('流开头带 UTF-8 BOM：去掉后照常解析第一个事件；BOM 被切在两个分片之间也一样', async () => {
+  // release/v3.2.26 集成审查第 2 轮：此前第一行以 BOM 开头，不以 data: 开头，第一段回复被整段跳过
+  const whole = createHarness({ respond: () => streamResponse([`\uFEFF${deltaLine('不')}`, deltaLine('可以'), sseLine('[DONE]')]) });
+  const first = start(whole.provider);
+  assert.deepEqual(await first.handle.promise, { cancelled: false });
+  assert.deepEqual(first.deltas, ['不', '可以']);
+  const bytes = encoder.encode(`\uFEFF${deltaLine('只有一段')}${sseLine('[DONE]')}`);
+  const split = createHarness({
+    respond: () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(bytes.slice(0, 2)); controller.enqueue(bytes.slice(2)); controller.close(); }
+    }), { status: 200 })
+  });
+  const second = start(split.provider);
+  assert.deepEqual(await second.handle.promise, { cancelled: false });
+  assert.deepEqual(second.deltas, ['只有一段']);
+});
+
 test('连不上服务：给通用提示，不带底层错误文本', async () => {
   const provider = createOpenAiGatewayProvider({
     getConfig: () => CONFIG,

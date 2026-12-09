@@ -530,6 +530,24 @@ test('SSE：流在最后一个事件后没有空行就结束时，flush 把它�
   assert.equal(done.parser.isDone(), true);
 });
 
+test('SSE：只去掉整条流最前面的一个 BOM；后面行首的 BOM 不去掉', () => {
+  const { events, parser } = createSse();
+  parser.push(`\uFEFF${sseDelta('甲')}`);
+  parser.push(`\uFEFF${sseDelta('乙')}`);
+  parser.flush();
+  assert.deepEqual(events, [['delta', '甲']]);
+});
+
+test('SSE：finishReason 取最后一个非空的 finish_reason，没有时为空串', () => {
+  const { parser } = createSse();
+  assert.equal(parser.finishReason(), '');
+  parser.push(sseDelta('甲'));
+  parser.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: null }] })}\n\n`);
+  assert.equal(parser.finishReason(), '');
+  parser.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'length' }] })}\n\n`);
+  assert.equal(parser.finishReason(), 'length');
+});
+
 test('SSE：不传 onDone / onError 也不抛错', () => {
   const deltas = [];
   const parser = createSseParser({ onDelta: (text) => deltas.push(text) });

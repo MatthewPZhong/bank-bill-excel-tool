@@ -361,6 +361,30 @@ test('.xls 文本账号：编码读坏的也不可靠；拆分行按自己的币
   const splitMapped = map(splitRows, { billSplitMerge: split });
   assert.deepEqual(flags(splitMapped), [['Currency'], []], JSON.stringify(splitMapped.slice(1)));
 
+  // 本金与手续费合并成一行（净额）：参与净额的每个子行的币种列都核对，手续费的币种列 036 读成 36 时整行不可靠
+  //   （release/v3.2.26 集成审查第 2 轮：此前只核对代表行的币种列，净额照常被去掉）
+  const mergedSplit = {
+    ...split,
+    billSplitRows: [
+      { ...split.billSplitRows[0], seqNo: 1, currencySourceField: 'Ccy', creditSourceField: 'In', debitSourceField: '', mergedGroupSeq: 1 },
+      { ...split.billSplitRows[0], seqNo: 2, currencySourceField: 'SplitCcy', creditSourceField: '', debitSourceField: 'Out', mergedGroupSeq: 1 }
+    ]
+  };
+  const feeRows = write('merged.xls', [['AB1', '36', '20261201', '100', '10', '036'], ['AB1', '36', '20261202', '5', '1', '36']]);
+  const mergedMapped = map(feeRows, { billSplitMerge: mergedSplit });
+  assert.deepEqual(mergedMapped.slice(1).map((cells) => [cells[1], cells[3], cells[4]]), [['36', '90', ''], ['36', '4', '']],
+    JSON.stringify(mergedMapped.slice(1)));
+  assert.deepEqual(flags(mergedMapped), [['Currency'], []]);
+  const mergedPlan = (rows) => scanSingleDateRows([{ filePath: 'merged.xls', detailRows: Object.assign(rows, {
+    singleDateFilter: { bankName: '测试银行', usesBalance: true, droppedRows: [] }
+  }) }], { hasBalance: ({ currency, billDate }) => currency === '36' && billDate === '2026-12-01' }).dropPlan;
+  assert.deepEqual(mergedPlan(mergedMapped), [[]], '净额那一行不去掉');
+  // 两个子行的币种列都与原文相同：照常去掉
+  const plainFee = map(write('merged-plain.xls', [['AB1', '36', '20261201', '100', '10', '36'], ['AB1', '36', '20261202', '5', '1', '36']]),
+    { billSplitMerge: mergedSplit });
+  assert.deepEqual(flags(plainFee), [[], []]);
+  assert.deepEqual(mergedPlan(plainFee), [[2]]);
+
   // 按字段值过滤账单：拆分底稿不取主映射的币种，拆分币种为空时币种由账户映射补出，主映射的币种列读变样不算
   const fallback = write('fallback.xls', [['AB1', '00840', '20261201', '10', '', '']]);
   const fallbackRows = map(fallback, {

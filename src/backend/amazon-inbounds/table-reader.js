@@ -58,6 +58,8 @@ const SHARED_STRINGS_LRU_ENTRIES = 8192;
 const REPLACEMENT_CHARACTER = '�';
 const TOO_PRECISE_TEXT = '超过 15 位有效数字，Excel 无法精确保存';
 const NUMERIC_IDENTIFIER_TOO_LONG_TEXT = '是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入';
+// 数值标识整数部分的位数上限：Excel 只保留 15 位有效数字，更长的整数编号末几位已变成 0
+const MAX_NUMERIC_IDENTIFIER_INTEGER_DIGITS = 15;
 // 数值单元格里的数不是一个 15 位有效数字以内的十进制数：Excel 里看到的是取整后的样子，底下的数更长。
 const NUMERIC_NOT_EXACT_TEXT = '超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入';
 const OUT_OF_RANGE_TEXT = '超出可保存的数值范围（整数、小数部分各最多 15 位）';
@@ -455,8 +457,10 @@ function readIdentifier(cell, header, problems, { keepSpaces = false } = {}) {
     }
     const value = numericLexicalToDecimal(cell.lexical);
     // 整数部分 16 位以上的数值同样拒绝：16 位编号粘进常规格式的单元格，Excel 只留 15 位有效数字、末位存成 0，
-    //   存下来的数本身在 15 位有效数字以内，上面的判定挡不住。与金额同一个范围口径（整数部分不超过 15 位）。
-    if (value && excelDecimalProblem(value) === DECIMAL_PROBLEM.RANGE) {
+    //   存下来的数本身在 15 位有效数字以内，上面的判定挡不住。只看整数部分（与金额的整数部分同一上限），
+    //   小数位多的（如 1E-16）有效数字仍在 15 位以内，照常读。
+    const decimal = value ? parseDecimal(value) : null;
+    if (decimal && decimal.digits.toString().length - decimal.scale > MAX_NUMERIC_IDENTIFIER_INTEGER_DIGITS) {
       problems.push(`${header} ${NUMERIC_IDENTIFIER_TOO_LONG_TEXT}`);
       return '';
     }

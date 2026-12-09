@@ -121,6 +121,12 @@ function createOpenAiGatewayProvider({ getConfig, fetchImpl = globalThis.fetch, 
         parser.flush();
         if (parser.isOverflowed()) throw new AssistantProviderError('STREAM_FORMAT', '模型服务返回的数据格式不正确，已停止本次对话');
         if (streamError) throw new AssistantProviderError('MODEL_ERROR', streamError);
+        // 服务端说明回复没写完：已显示的文字保留，提示原因，不当成正常答完（追问时这段回复照常作为上一轮带上，可以让它继续）
+        const finishReason = parser.finishReason();
+        if (finishReason === 'length') throw new AssistantProviderError('REPLY_TRUNCATED', '回复达到模型的长度上限，没有写完');
+        if (finishReason === 'content_filter') {
+          throw new AssistantProviderError('REPLY_FILTERED', emittedAny ? '回复被模型服务的内容审核中断，没有写完' : '回复被模型服务的内容审核拦下');
+        }
         if (!emittedAny) throw new AssistantProviderError('EMPTY_REPLY', '没有收到回复');
         return { cancelled: false };
       } catch (error) {

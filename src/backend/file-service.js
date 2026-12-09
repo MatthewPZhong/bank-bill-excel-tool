@@ -1706,7 +1706,9 @@ function buildMappedRows({
           }, new Map(representative.cellsByTarget))
           : null,
         currencyFromSplitRow: representative.currencyFromSplitRow,
-        splitCurrencySourceField: representative.splitCurrencySourceField
+        splitCurrencySourceField: representative.splitCurrencySourceField,
+        // v3.2.26：参与净额的各子行各自的币种列（单一日期过滤逐个核对，任一读变样整行就不可靠）
+        splitCurrencySourceFields: Array.from(new Set(groupRows.map((member) => member.splitCurrencySourceField || '')))
       });
     });
 
@@ -1797,6 +1799,19 @@ function buildMappedRows({
 
   function accountTextMeta(row, sourceRowNumber, mapping, currencySourceField) {
     const fields = accountSourceMarks ? unreliableAccountFields(row, sourceRowNumber, mapping, currencySourceField) : [];
+    return fields.length ? { accountTextChanged: fields } : {};
+  }
+
+  // 拆分行：合并的拆分行逐个核对参与净额的子行各自的币种列（release/v3.2.26 集成审查第 2 轮：只核对代表行时，手续费子行的
+  //   币种列读变样也会被当成可靠，净额照常被去掉）
+  function splitEntryAccountTextMeta(row, sourceRowNumber, mapping, entry) {
+    const currencySourceFields = Array.isArray(entry.splitCurrencySourceFields)
+      ? entry.splitCurrencySourceFields
+      : [entry.splitCurrencySourceField];
+    const changed = new Set(currencySourceFields.flatMap((field) => (
+      accountTextMeta(row, sourceRowNumber, mapping, field).accountTextChanged || []
+    )));
+    const fields = ['MerchantId', 'Currency', 'BillDate'].filter((field) => changed.has(field));
     return fields.length ? { accountTextChanged: fields } : {};
   }
 
@@ -2413,7 +2428,7 @@ function buildMappedRows({
         rowMetas.push({
           sourceRowNumber: entry.sourceRowNumber,
           ...sourceRowKeyMeta,
-          ...accountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry.splitCurrencySourceField)
+          ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry)
         });
         mappedRows.push(entry.rowArray);
       });

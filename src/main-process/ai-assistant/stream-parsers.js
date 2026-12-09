@@ -179,6 +179,10 @@ function createSseParser({ onDelta, onDone, onError }) {
   let dataBytes = 0;
   let done = false;
   let overflowed = false;
+  // 服务端给出的结束原因（choices[0].finish_reason，取最后一个非空的）：stop 是正常答完，length、content_filter 是没写完
+  let finishReason = '';
+  // 整条流最前面的一个 UTF-8 BOM 按 SSE 规范去掉，只看第一行（按字节攒成整行再解码，BOM 跨分片也在这一行里）
+  let atStreamStart = true;
 
   function dispatch() {
     if (!dataLines.length) return;
@@ -206,11 +210,14 @@ function createSseParser({ onDelta, onDone, onError }) {
       return;
     }
     const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    if (choice && typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
     const content = choice && choice.delta ? choice.delta.content : null;
     if (typeof content === 'string' && content) onDelta(content);
   }
 
-  const splitter = createLineSplitter((line) => {
+  const splitter = createLineSplitter((rawLine) => {
+    const line = atStreamStart && rawLine.startsWith('\uFEFF') ? rawLine.slice(1) : rawLine;
+    atStreamStart = false;
     if (line === '') {
       dispatch();
       return;
@@ -233,6 +240,7 @@ function createSseParser({ onDelta, onDone, onError }) {
     // 单行就超过了行长上限（已被丢弃）：同样算整个流格式不对，不能把缺了一段的回复当成功
     onOverflow: () => {
       overflowed = true;
+      atStreamStart = false;
       dataLines = [];
       dataBytes = 0;
     }
@@ -244,6 +252,7 @@ function createSseParser({ onDelta, onDone, onError }) {
       splitter.flush();
       dispatch();
     },
+    finishReason: () => finishReason,
     isDone: () => done,
     isOverflowed: () => overflowed
   });

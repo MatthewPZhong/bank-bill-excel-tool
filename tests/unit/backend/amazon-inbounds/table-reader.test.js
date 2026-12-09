@@ -330,10 +330,17 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
     '第 2 行：Amazon SellerID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入',
     '第 3 行：StatementNumber 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入'
   ]);
-  // 整数部分 15 位的数值标识照常读。
-  const fifteen = await parseRawFile(writeXlsx(dir, 'fifteen.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123456789012340 })]));
+  // 整数部分 15 位的数值标识照常读；只看整数部分，小数位多但有效数字在 15 位以内的（1E-16）同样照常读（集成审查第 2 轮）。
+  const fifteen = await parseRawFile(writeXlsx(dir, 'fifteen.xlsx', [
+    RAW_HEADER_ROW,
+    rawRow({ amazonSellerId: 123456789012340 }),
+    rawRow({ storeName: 1e-16, statementNumber: 'ST002' })
+  ]));
   assert.equal(fifteen.ok, true, JSON.stringify(fifteen));
-  assert.equal(fifteen.rows[0].amazonSellerId, '123456789012340');
+  assert.deepEqual(fifteen.rows.map((row) => [row.amazonSellerId, row.storeName]), [
+    ['123456789012340', '测试店铺'],
+    ['SELLER001', '0.0000000000000001']
+  ]);
   // 写成文本的长标识照常读。
   const asText = await parseRawFile(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '1234567890123456' })]));
   assert.equal(asText.rows[0].amazonSellerId, '1234567890123456');
