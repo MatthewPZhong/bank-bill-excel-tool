@@ -220,7 +220,14 @@ test('超时：中止请求并提示模型长时间没有回复', async () => {
     respond: (init) => streamResponse([deltaLine('慢')], { hang: true, signal: init.signal })
   });
   const { handle, deltas } = start(provider);
-  await assert.rejects(handle.promise, expectCode('TIMEOUT'));
+  // 超时计时器按设计 unref（不拖住应用退出），挂起的流也不占事件循环：测试期间另挂一个计时器，
+  //   否则事件循环可能先空（Windows CI 上出现过），测试框架会把本条及之后的用例都取消。
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    await assert.rejects(handle.promise, expectCode('TIMEOUT'));
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.deepEqual(deltas, ['慢']);
 });
 

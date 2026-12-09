@@ -19,6 +19,9 @@ module.exports = async ({ js, reset, assert, test }) => {
     await reset(`<div id="modalRoot"></div>${body}`);
     await js(`
       { const style = document.createElement('style'); style.textContent = ${JSON.stringify(css)}; document.head.appendChild(style); }
+      // 关掉 CSS 过渡：测试窗口不显示，Windows CI 上不出帧，过渡停在起始值（胶囊宽度、关闭键透明度读到的是动画前的值）。
+      //   用例只核对过渡结束后的状态，assistant.js 不依赖 transitionend；关键帧动画（等待圆点）保留。
+      { const style = document.createElement('style'); style.textContent = '*, *::before, *::after { transition: none !important; }'; document.head.appendChild(style); }
       window.__assistantWindowManualStart = true;
       window.aw = { calls: [], listener: null, unsubscribed: 0, nextTurn: 0, configFailures: ${configFailures},
         sendResult: ${JSON.stringify(send)},

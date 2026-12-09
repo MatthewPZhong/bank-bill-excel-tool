@@ -38,9 +38,10 @@ function listFiles(directory) {
   });
 }
 
+// 真实路径用原生 realpath，与被测代码的 fs.promises.realpath 一致：Windows 上 fs.realpathSync 保留 8.3 短名（如 RUNNER~1），登记的身份会对不上。
 function identityOf(directory) {
   const stat = fs.statSync(directory, { bigint: true });
-  return { rootDir: directory, realPath: fs.realpathSync(directory), dev: String(stat.dev), ino: String(stat.ino) };
+  return { rootDir: directory, realPath: fs.realpathSync.native(directory), dev: String(stat.dev), ino: String(stat.ino) };
 }
 
 function operationOwner(taskRunId, taskKey = 'position-reconciliation:mappings:save') {
@@ -191,7 +192,7 @@ function launch({ userData, documents, ids, round }) {
 
 async function parent() {
   const { AppDatabase } = require('../../src/backend/database');
-  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'position-backend-reset-upgrade-')));
+  const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'position-backend-reset-upgrade-')));
   const userData = path.join(temp, 'userData');
   const documents = path.join(temp, 'Documents');
   const storageRoot = path.join(documents, '网银账单生成小助手');

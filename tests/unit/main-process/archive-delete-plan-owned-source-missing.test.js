@@ -11,9 +11,10 @@ const test = require('node:test');
 
 const { executeDeletePlan } = require('../../../src/main-process/archive-center/batch-delete-plan');
 
+// 真实路径用原生 realpath，与被测代码的 fs.promises.realpath 一致：Windows 上 fs.realpathSync 保留 8.3 短名（如 RUNNER~1），登记的身份会对不上。
 function identityOf(directory) {
   const stat = fs.statSync(directory, { bigint: true });
-  return { rootDir: directory, realPath: fs.realpathSync(directory), dev: String(stat.dev), ino: String(stat.ino) };
+  return { rootDir: directory, realPath: fs.realpathSync.native(directory), dev: String(stat.dev), ino: String(stat.ino) };
 }
 
 // 目录链接：Windows 普通账户没有创建符号链接的权限，改用联接点（不需要权限；被测逻辑对两者同样按链接处理）。
@@ -27,7 +28,7 @@ function directoryIdentity(directory) {
 }
 
 function createFixture(t, { resolveOwnedDeleteSources } = {}) {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'archive-owned-source-missing-')));
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'archive-owned-source-missing-')));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const archiveRoot = path.join(base, 'archive');
   const stagingRoot = path.join(base, 'run-data', 'position-reconciliation', 'import-staging');
