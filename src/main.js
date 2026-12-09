@@ -6219,9 +6219,18 @@ function registerArchiveCenterHandlers() {
     return result;
   });
   ipcMain.handle('archive-center:get-settings', () => callArchiveCenter('getSettings'));
+  archiveCenterMutationIpcHandle('archive-center:select-storage-location',
+    '选择存档位置',
+    () => callArchiveCenter('selectStorageLocation')
+  );
   archiveCenterMutationIpcHandle('archive-center:change-storage-location',
     '变更存档位置',
-    () => callArchiveCenter('changeStorageLocation')
+    (_event, targetRoot) => {
+      if (typeof targetRoot !== 'string' || targetRoot.trim() === '') {
+        return { status: 'failed', code: 'ARCHIVE_STORAGE_ROOT_INVALID', message: '请先选择新的存档位置' };
+      }
+      return callArchiveCenter('changeStorageLocation', targetRoot);
+    }
   );
   archiveCenterMutationIpcHandle('archive-center:set-retention-days', '保存存档设置', (_event, retentionDays) => {
     return callArchiveCenter('setRetentionDays', retentionDays);

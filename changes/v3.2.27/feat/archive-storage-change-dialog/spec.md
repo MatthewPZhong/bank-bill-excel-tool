@@ -1,0 +1,76 @@
+# Spec — v3.2.27 存档中心：⚙ 改为【变更地址】弹窗
+
+> status: implemented（功能分支本地提交；未推送、未合入 release）
+> created: 2026-12-09
+> 目标版本：v3.2.27（暂定，发版时按 weekly-release 调整）
+> 适用分支：`feat/archive-storage-change-dialog`
+> 分支基线：标签 `v3.2.26`（`5b810633`）
+> 依据：2026-12-09 对话中用户的需求与决策
+> 格式来源：`changes/v3.2.26/feat/single-date-statement-filter/spec.md`
+
+## 1. 背景
+
+存档中心标题右侧的 ⚙ 进入「存档设置」子页。v3.2.18 把保留期限移到「数据管理」后，子页只剩“存档位置【变更】+ 完整路径 + 迁移进度”。点【变更】就弹系统选文件夹框，选完立即开始迁移，没有确认步骤。
+
+## 2. 已确认决策
+
+| 编号 | 决策 | 来源 |
+| --- | --- | --- |
+| D1 | 移除 ⚙；文本“文件总大小”左侧新增按钮【变更地址】 | 用户，2026-12-09 |
+| D2 | 点【变更地址】弹出框，两行地址栏：上为现存地址，下为变更地址；变更地址栏最右侧有按钮【变更】 | 用户，2026-12-09 |
+| D3 | 置入地址后点框右下角【保存】才正式变更；点【取消】返回存档中心 | 用户，2026-12-09 |
+| D4 | 变更地址栏只读，只能通过【变更】打开系统选文件夹框填入 | 用户，2026-12-09 |
+| D5 | 【保存】后弹窗内显示迁移阶段与进度，迁移中不能取消或关闭；成功后自动关闭并在存档中心顶部提示结果，失败留在弹窗内显示原因 | 用户，2026-12-09 |
+
+推论（随 D1 一并处理）：「存档设置」子页没有别的入口和内容，整页删除；存档位置与迁移状态只在新弹窗里显示。
+
+## 3. 界面
+
+- 存档中心标题栏：左侧只有标题“存档中心”；右侧依次为【变更地址】、“文件总大小”、大小数值。
+- 弹窗「变更存档地址」：
+  - 第 1 行「现存地址」：只读地址栏，显示当前存档根目录（打开时向 Main 读取）。
+  - 第 2 行「变更地址」：只读地址栏，初始为空；行末【变更】。
+  - 地址栏可选中复制，不加省略号；悬停显示完整路径。
+  - 右下角依次【取消】【保存】。变更地址为空或与现存地址相同时【保存】不可用。
+  - 迁移进行中或“旧位置清理待重试”时，【变更】【保存】不可用，并显示阶段说明（沿用原文案：正在准备迁移 / 正在复制存档内容（x/y）/ … / 新位置已启用，旧位置清理待重试）。
+- 结果：
+  - 成功或位置未变化：关闭弹窗，顶部提示 Main 返回的说明，刷新文件总大小。
+  - 新位置已启用但旧位置清理待重试（`partial` + `ARCHIVE_STORAGE_CLEANUP_PENDING`）：同样关闭，提示用错误色（与原行为一致）。
+  - 其他失败或忙碌：留在弹窗内显示原因，可重新选择或再次保存。
+
+## 4. 接口
+
+| 通道 | 变化 |
+| --- | --- |
+| `archive-center:select-storage-location`（新增） | 只打开系统选文件夹框并返回规范化的绝对路径 `{status:'success', storageRoot}`；取消返回 `{status:'cancelled'}`；迁移中、维护中或清理待重试时返回 busy。不做迁移，不改设置。任务策略：exclude / `archive-center-maintenance`（同 `select-retry-sources`） |
+| `archive-center:change-storage-location` | 改为接收 `targetRoot`（绝对路径字符串），不再自行弹框；缺参数或非绝对路径返回 `ARCHIVE_STORAGE_ROOT_INVALID`，不申请维护。目标目录的全部校验（真实目录、非符号链接、与当前位置不互相包含、不在程序/数据库/临时目录、探测写入）与迁移流程不变，Main 仍是最终校验方 |
+
+先选后传沿用 `select-retry-sources` → `retry-batch` 的模式。
+
+登记点：`legacy-task-policies.js`、`task-policy-registry.js`；`architecture/boundaries.json` 为 `renderer-dialog-app-settings` 授权 `archiveCenter.selectStorageLocation`（附 policyChanges，sourceCommit `5b810633`）。固定基线 `tests/fixtures/execution-descriptors/archive-baseline.json` 按其 README 不改，新通道登记在基线测试的“基线后新增”清单。
+
+## 5. 不变项
+
+- 迁移流程、journal、启动恢复、清理与进度事件 `archive-center:storage-migration-progress` 不变。
+- 数据管理页的保留期限读取与保存不变。
+
+## 6. 验证（2026-12-09）
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run lint` | PASS |
+| `npm run check:architecture` | PASS |
+| `npm run smoke` | PASS |
+| `npm run test:unit` | 首轮 10472/10479（3 个 channel 计数断言随新增通道 +1，4 skipped 为既有）；修正后受影响的 `archive-task-policy-registry`、`execution-descriptor-composition` 31/31 PASS |
+| `archive-storage-root-migration` / `archive-center-controller` / `archive-center-ui-contract` / `execution-descriptor-archive-baseline` | 123 / 71 / 29 / 30 PASS |
+| `node scripts/test-renderer-lifecycle.js app-settings` | 34/34 PASS（新增 2 例：取消不写、选择后保存与关闭；迁移中不可关闭、失败留在弹窗） |
+| 界面预览 `archive-center-browser`、`archive-center-settings`（输出到临时目录，未覆盖 `docs/previews`） | 目视：【变更地址】在“文件总大小”左侧；弹窗两行地址栏、【变更】在行末、【取消】【保存】在右下 |
+
+未执行：
+- 完整 `npm run test:integration` / `release-check`：留到合入 release 时执行。`renderer-lifecycle` 用例数 +2，届时会回写 `rules/integration-test-policy.md`「七」。
+- 深色模式截图与 Windows 原生选文件夹框：未人工检查。
+- `scripts/verify-app-settings-layout.js`：不在 `release-check` 内，已登记为 backlog B28（自 v3.2.12 起无法运行），本次只在 B28 补充说明，不扩修。
+
+## 7. 发版时同步
+
+CHANGELOG、`docs/VERSION_FEATURE_HISTORY.md`、`docs/USER_GUIDE.md`（§存档中心关于 ⚙ 与存档设置页的描述）、`release-notes.json`。

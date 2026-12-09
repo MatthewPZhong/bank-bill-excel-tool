@@ -1365,21 +1365,41 @@ class ArchiveStorageRootManager {
     return normalizeRoot(selected.filePaths[0]);
   }
 
-  async changeStorageLocation() {
-    if (this.migrationPromise
-        || this.isMaintenanceRequested()
-        || this.publicMigration.phase === 'cleanup-pending') {
-      return {
-        status: 'busy',
-        code: 'ARCHIVE_STORAGE_MAINTENANCE',
-        message: this.publicMigration.phase === 'cleanup-pending'
-          ? '旧存档位置仍待安全清理，请重启软件重试后再变更'
-          : '存档位置正在变更，请等待当前迁移完成'
-      };
+  _changeBusyResult() {
+    if (!this.migrationPromise
+        && !this.isMaintenanceRequested()
+        && this.publicMigration.phase !== 'cleanup-pending') {
+      return null;
     }
+    return {
+      status: 'busy',
+      code: 'ARCHIVE_STORAGE_MAINTENANCE',
+      message: this.publicMigration.phase === 'cleanup-pending'
+        ? '旧存档位置仍待安全清理，请重启软件重试后再变更'
+        : '存档位置正在变更，请等待当前迁移完成'
+    };
+  }
+
+  // 【变更地址】弹窗的【变更】：只选目录，不迁移；选中的路径由【保存】交回 changeStorageLocation 重新校验。
+  async selectStorageLocation() {
+    const busy = this._changeBusyResult();
+    if (busy) return busy;
+    try {
+      const storageRoot = await this._selectTarget();
+      if (!storageRoot) return { status: 'cancelled' };
+      return { status: 'success', storageRoot };
+    } catch (error) {
+      return publicFailure(error);
+    }
+  }
+
+  async changeStorageLocation(requestedRoot) {
+    const busy = this._changeBusyResult();
+    if (busy) return busy;
     if (!this.currentService) return publicFailure(null, '当前存档位置不可用，无法迁移');
     let targetRoot;
     try {
+      targetRoot = normalizeRoot(requestedRoot);
       const unresolvedJournal = await this._readJournal();
       if (unresolvedJournal) {
         return {
@@ -1389,8 +1409,6 @@ class ArchiveStorageRootManager {
         };
       }
       await this._assertRootDirectory(this.currentService.rootDir);
-      targetRoot = await this._selectTarget();
-      if (!targetRoot) return { status: 'cancelled' };
       const realTarget = await this._existingRoot(targetRoot, true);
       if (comparablePath(realTarget) === comparablePath(this.currentService.rootDir)) {
         return { status: 'success', noChange: true, message: '存档位置未变化' };

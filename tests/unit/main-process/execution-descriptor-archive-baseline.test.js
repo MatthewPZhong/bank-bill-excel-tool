@@ -98,6 +98,8 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'amazonInbounds:import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'amazonInbounds:run:preflight', excludeReason: 'preview-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'amazonInbounds:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.27 存档中心【变更地址】弹窗的【变更】：只选目录，迁移仍由 change-storage-location 执行
+  { batchPolicy: 'exclude', channel: 'archive-center:select-storage-location', excludeReason: 'archive-center-maintenance', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.26 AI助手浮窗（独立窗口）：读取浮窗配置、发送 / 停止一轮对话
   { batchPolicy: 'exclude', channel: 'assistant-window:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'assistant-window:get-config', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -293,9 +295,9 @@ test('v3.2.26 已清空的平盘 23 个基线 channel 与 2 个 action 全部移
 test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
-  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 221 项（167 + 基线后新增 54）。
+  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 222 项（167 + 基线后新增 55）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 221);
+  assert.equal(policies.length, 222);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

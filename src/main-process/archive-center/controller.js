@@ -2098,11 +2098,18 @@ class ArchiveCenterController {
     };
   }
 
-  async changeStorageLocation() {
+  async selectStorageLocation() {
     if (!this.storageRootManager) {
       return publicFailure(null, '存档位置变更服务暂不可用');
     }
-    return this.storageRootManager.changeStorageLocation();
+    return this.storageRootManager.selectStorageLocation();
+  }
+
+  async changeStorageLocation(targetRoot) {
+    if (!this.storageRootManager) {
+      return publicFailure(null, '存档位置变更服务暂不可用');
+    }
+    return this.storageRootManager.changeStorageLocation(targetRoot);
   }
 
   setRetentionDays(value) {

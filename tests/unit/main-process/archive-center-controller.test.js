@@ -787,8 +787,12 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
     getMigrationState: () => ({ status: 'running', phase: 'copying', processed: 1, total: 2 }),
     isMaintenanceRequested: () => maintenance,
     resumeBackgroundArchiveChecks() {},
-    async changeStorageLocation() {
-      calls.push('change-storage');
+    async selectStorageLocation() {
+      calls.push('select-storage');
+      return { status: 'success', storageRoot: '/picked/archive-root' };
+    },
+    async changeStorageLocation(targetRoot) {
+      calls.push(`change-storage:${targetRoot}`);
       return { status: 'success', message: '存档位置已变更' };
     }
   };
@@ -812,8 +816,9 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
     storageRoot: '/new/archive-root',
     storageMigration: { status: 'running', phase: 'copying', processed: 1, total: 2 }
   });
-  assert.equal((await controller.changeStorageLocation()).status, 'success');
-  assert.deepEqual(calls, ['manager-initialize', 'change-storage']);
+  assert.deepEqual(await controller.selectStorageLocation(), { status: 'success', storageRoot: '/picked/archive-root' });
+  assert.equal((await controller.changeStorageLocation('/picked/archive-root')).status, 'success');
+  assert.deepEqual(calls, ['manager-initialize', 'select-storage', 'change-storage:/picked/archive-root']);
 
   const created = await controller.sink.createBatch({
     moduleId: 'bank-statement',

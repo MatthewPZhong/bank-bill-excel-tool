@@ -104,6 +104,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       'archive-center:delete-batch',
       'archive-center:select-retry-sources',
       'archive-center:retry-batch',
+      'archive-center:select-storage-location',
       'archive-center:change-storage-location',
       'archive-center:set-retention-days',
       'archive-center:set-module-retention-days'
@@ -201,6 +202,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       ['selectRetrySources', 'archive-center:select-retry-sources'],
       ['retryBatch', 'archive-center:retry-batch'],
       ['getSettings', 'archive-center:get-settings'],
+      ['selectStorageLocation', 'archive-center:select-storage-location'],
       ['changeStorageLocation', 'archive-center:change-storage-location'],
       ['setRetentionDays', 'archive-center:set-retention-days'],
       ['setModuleRetentionDays', 'archive-center:set-module-retention-days'],
@@ -216,6 +218,8 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       );
     }
     assert.match(preload, /setLocked:\s*\(batchId, locked\)/);
+    // v3.2.27：选目录与迁移分两步，迁移带上【变更】选中的目标路径。
+    assert.match(preload, /changeStorageLocation:\s*\(targetRoot\)\s*=>\s*ipcRenderer\.invoke\('archive-center:change-storage-location', targetRoot\)/);
     assert.match(
       preload,
       /onStorageMigrationProgress:\s*\(listener\)[\s\S]*?ipcRenderer\.on\('archive-center:storage-migration-progress', wrapped\)[\s\S]*?removeListener\('archive-center:storage-migration-progress', wrapped\)/
@@ -268,19 +272,57 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.equal((settingsDialog.match(/Object\.values\(MODULES\)\.map/g) || []).length, 0);
   });
 
-  test('存档设置齿轮紧邻“存档中心”，文件总大小保持独立靠右', () => {
+  // v3.2.27：⚙ 与「存档设置」子页移除，【变更地址】紧挨“文件总大小”左侧。
+  test('存档中心标题栏无 ⚙，【变更地址】位于“文件总大小”左侧并整体靠右', () => {
     const headerStart = renderer.indexOf('class="archive-center-header"');
     const headerEnd = renderer.indexOf('class="archive-center-filters"', headerStart);
     assert.ok(headerStart >= 0 && headerEnd > headerStart, '应找到存档中心标题栏');
     const header = renderer.slice(headerStart, headerEnd);
-    assert.match(
-      header,
-      /archive-center-header-copy[\s\S]*?<h3[^>]*>存档中心<\/h3>[\s\S]*?data-action="open-archive-settings"[\s\S]*?<\/div>[\s\S]*?archive-center-storage-summary/
-    );
     const summaryStart = header.indexOf('archive-center-storage-summary');
-    assert.doesNotMatch(header.slice(summaryStart), /open-archive-settings/);
-    assert.match(styles, /\.archive-center-header-copy\s*\{[\s\S]*?display:\s*flex;[\s\S]*?align-items:\s*center;[\s\S]*?gap:\s*8px/);
+    assert.match(header.slice(0, summaryStart), /archive-center-header-copy[\s\S]*?<h3[^>]*>存档中心<\/h3>\s*<\/div>/);
+    assert.match(
+      header.slice(summaryStart),
+      /^archive-center-storage-summary"[^>]*>\s*<button class="secondary-btn small" type="button" data-action="open-archive-storage-dialog">变更地址<\/button>\s*<span>文件总大小<\/span>\s*<strong data-role="archive-file-total-size">/
+    );
+    assert.doesNotMatch(renderer, /open-archive-settings|back-to-archive|change-archive-storage|archive-center-settings-view|data-archive-view|>⚙<\/button>/);
+    assert.doesNotMatch(styles, /archive-center-settings-view|archive-center-subview-header|archive-center-storage-location-heading/);
+    assert.match(renderer, /action === 'open-archive-storage-dialog'\) \{\s*openArchiveStorageDialog\(\);/);
     assert.match(styles, /\.archive-center-storage-summary\s*\{[\s\S]*?margin-left:\s*auto/);
+  });
+
+  test('【变更地址】弹窗：两行只读地址栏，【变更】只选目录，【保存】才迁移，【取消】不写', () => {
+    const start = renderer.indexOf('function openArchiveStorageDialog()');
+    const end = renderer.indexOf('async function loadArchiveStats()', start);
+    assert.ok(start >= 0 && end > start, '应找到【变更地址】弹窗');
+    const source = renderer.slice(start, end);
+    assert.match(
+      source,
+      /<span class="archive-storage-dialog-label">现存地址<\/span>\s*<input[^>]*data-role="archive-storage-current"[^>]*readonly[\s\S]*?>变更地址<\/label>\s*<input[^>]*data-role="archive-storage-target"[^>]*readonly[^>]*\/>\s*<button[^>]*data-action="select-archive-storage"[^>]*>变更<\/button>/
+    );
+    assert.match(
+      source,
+      /<div class="dialog-actions right">\s*<button class="secondary-btn small" type="button" data-action="cancel">取消<\/button>\s*<button class="primary-btn small" type="button" data-action="save" disabled>保存<\/button>\s*<\/div>/
+    );
+    assert.match(source, /getArchiveCenterApi\(\)\.getSettings\(\)/);
+    assert.match(source, /getArchiveCenterApi\(\)\.selectStorageLocation\(\)/);
+    assert.match(source, /getArchiveCenterApi\(\)\.changeStorageLocation\(targetRoot\)/);
+    assert.match(source, /canClose: \(\) => view\.busy !== 'saving'/);
+    assert.match(source, /modalBridge\.pushModal\(settingsHandle, storageOverlay\)/);
+    // 【取消】/× 只关闭弹窗；只有 saveTarget 调用迁移。
+    assert.match(source, /action === 'cancel' \|\| action === 'close'\) closeView\(\)/);
+    assert.equal((source.match(/changeStorageLocation\(/g) || []).length, 1);
+    assert.match(renderer, /view\.saveButton\.disabled = busy \|\| !view\.loaded \|\| locked \|\| !target \|\| target === view\.currentInput\.value/);
+    assert.match(renderer, /canCloseSettingsDialog[\s\S]*?archiveState\.storageDialog\?\.busy !== 'saving'/);
+    assert.match(styles, /\.archive-storage-dialog-row\s*\{[\s\S]*?grid-template-columns:\s*64px minmax\(0, 1fr\) auto/);
+    assert.match(styles, /\.archive-storage-dialog-path\.mapping-text-input\s*\{[\s\S]*?text-overflow:\s*clip;[\s\S]*?user-select:\s*text/);
+    assert.match(
+      main,
+      /archive-center:select-storage-location',\s*'选择存档位置',\s*\(\) => callArchiveCenter\('selectStorageLocation'\)/
+    );
+    assert.match(
+      main,
+      /archive-center:change-storage-location',[\s\S]*?\(_event, targetRoot\)[\s\S]*?typeof targetRoot !== 'string'[\s\S]*?callArchiveCenter\('changeStorageLocation', targetRoot\)/
+    );
   });
 
   test('批次、文件、失败重试和全局确认均接入 archiveCenter', () => {
@@ -290,8 +332,8 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       'toggle-archive-lock',
       'delete-archive-batch',
       'retry-archive-batch',
-      'open-archive-settings',
-      'change-archive-storage',
+      'open-archive-storage-dialog',
+      'select-archive-storage',
       'confirm-settings'
     ]) {
       assert.ok(renderer.includes(`data-action="${action}"`), `${action} 应存在`);
@@ -303,7 +345,6 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.match(renderer, /getArchiveCenterApi\(\)\.deleteBatch\(batchId, prepared\.confirmationToken\)/);
     assert.match(renderer, /getArchiveCenterApi\(\)\.selectRetrySources\(batchId\)/);
     assert.match(renderer, /getArchiveCenterApi\(\)\.retryBatch\(batchId, sourcePaths\)/);
-    assert.match(renderer, /getArchiveCenterApi\(\)\.changeStorageLocation\(\)/);
     assert.match(renderer, /batch\.requiresBusinessRerun === true/);
     assert.match(renderer, /需要重新运行业务/);
     assert.match(renderer, /batch\.rerunHint \|\|/);
@@ -331,7 +372,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.doesNotMatch(renderer, /data-action="(?:save|cancel)-archive-settings"/);
   });
 
-  test('存档设置只显示位置、迁移进度与期限，模板不存档完全退役', () => {
+  test('存档位置与迁移进度只在【变更地址】弹窗，期限在数据管理，模板不存档完全退役', () => {
     for (const value of ['15', '30', '60', '90', '180', '365', 'permanent']) {
       assert.match(renderer, new RegExp(`<option value="${value}"(?: selected)?>`), `保留期 ${value} 应存在`);
     }
@@ -341,27 +382,19 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.match(renderer, /data-role="archive-retention-days" aria-label="保留期限"/);
     assert.match(renderer, /api\.setRetentionDays\(retentionDaysApiValue\(intent\.value\)\)/);
     assert.match(renderer, /getArchiveCenterApi\(\)\.getStats\(\)/);
-    assert.match(renderer, /data-role="archive-storage-path"/);
-    assert.match(renderer, /archive-center-storage-location-heading[\s\S]*?<span>存档位置<\/span>[\s\S]*?>变更<\/button>[\s\S]*?archive-center-storage-path/);
-    assert.match(styles, /\.archive-center-storage-location-heading\s*\{[\s\S]*?justify-content:\s*flex-start;[\s\S]*?gap:\s*10px/);
-    assert.match(styles, /\.archive-center-storage-path\s*\{[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?white-space:\s*normal;[\s\S]*?user-select:\s*text/);
-    assert.doesNotMatch(styles, /archive-center-storage-path[\s\S]{0,180}text-overflow:\s*ellipsis/);
+    assert.doesNotMatch(renderer, /data-role="archive-storage-path"/);
+    assert.doesNotMatch(styles, /archive-storage-dialog-path[\s\S]{0,240}text-overflow:\s*ellipsis/);
     assert.match(renderer, /data-role="archive-storage-migration"/);
-    assert.match(renderer, /migration\.status === 'running'/);
-    assert.match(renderer, /migration\.phase === 'cleanup-pending'/);
+    assert.match(renderer, /migration\.status === 'running' \|\| migration\.phase === 'cleanup-pending'/);
     assert.match(renderer, /`\$\{phaseText\}（\$\{processed\}\/\$\{total\}）`/);
-    assert.match(renderer, /running \? '变更中…' : '变更'/);
+    assert.match(renderer, /busy === 'saving' \? '变更中…' : '保存'/);
     assert.match(renderer, /data-role="archive-file-total-size"/);
     assert.doesNotMatch(renderer, /data-role="archive-settings-file-total-size"/);
     assert.match(renderer, /stats\.fileTotalBytes/);
-    const settingsViewStart = renderer.indexOf('class="archive-center-settings-view"');
-    const settingsViewEnd = renderer.indexOf('id="dataManagementPane"', settingsViewStart);
-    assert.ok(settingsViewStart >= 0 && settingsViewEnd > settingsViewStart, '应找到存档设置页模板');
-    const settingsView = renderer.slice(settingsViewStart, settingsViewEnd);
-    assert.doesNotMatch(settingsView, />存储统计</);
-    assert.doesNotMatch(settingsView, />文件总大小</);
-    // v3.2.18：保留期限迁入「数据管理」，存档设置只剩存档位置。
-    assert.doesNotMatch(settingsView, /保留期限|archive-retention-/);
+    const storageDialogStart = renderer.indexOf('function openArchiveStorageDialog()');
+    const storageDialogEnd = renderer.indexOf('async function loadArchiveStats()', storageDialogStart);
+    const storageDialog = renderer.slice(storageDialogStart, storageDialogEnd);
+    assert.doesNotMatch(storageDialog, />存储统计<|>文件总大小<|保留期限|archive-retention-/);
     const dataPaneStart = renderer.indexOf('id="dataManagementPane"');
     const dataPaneEnd = renderer.indexOf('\n        <footer', dataPaneStart);
     const dataPane = renderer.slice(dataPaneStart, dataPaneEnd);
@@ -375,7 +408,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.doesNotMatch(renderer, /querySelector\('\[data-role="archive-stat-(?:runs|latest)"\]'\)/);
     assert.doesNotMatch(styles, /archive-center-stat-grid/);
     assert.doesNotMatch(styles, /archive-center-storage-labels/);
-    assert.match(renderer, /storagePath\.title = storageRoot/);
+    assert.match(renderer, /input\.title = value/);
     assert.doesNotMatch(renderer, /archive-(?:unique|logical)|archive-stat-files|archive-storage-meter/);
     assert.doesNotMatch(renderer, />唯一文件<|>逻辑文件<|>文件引用</);
     assert.doesNotMatch(renderer, /archive-template-policies|setTemplateExcluded|listTemplatePolicies/);
@@ -385,7 +418,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
 
   test('真实进入先完成 list 再启动后台维护，维护刷新保留但顶部提示静默', () => {
     const ensureStart = renderer.indexOf('async function ensureArchiveLoaded');
-    const ensureEnd = renderer.indexOf('function setArchiveSettingsOpen', ensureStart);
+    const ensureEnd = renderer.indexOf('function cancelArchiveSettingsLoad', ensureStart);
     const ensureSource = renderer.slice(ensureStart, ensureEnd);
     assert.ok(
       ensureSource.indexOf('await loadArchiveBatches()')

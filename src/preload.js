@@ -132,7 +132,8 @@ contextBridge.exposeInMainWorld('desktopApi', {
     selectRetrySources: (batchId) => ipcRenderer.invoke('archive-center:select-retry-sources', batchId),
     retryBatch: (batchId, sourcePaths) => ipcRenderer.invoke('archive-center:retry-batch', batchId, sourcePaths),
     getSettings: () => ipcRenderer.invoke('archive-center:get-settings'),
-    changeStorageLocation: () => ipcRenderer.invoke('archive-center:change-storage-location'),
+    selectStorageLocation: () => ipcRenderer.invoke('archive-center:select-storage-location'),
+    changeStorageLocation: (targetRoot) => ipcRenderer.invoke('archive-center:change-storage-location', targetRoot),
     onStorageMigrationProgress: (listener) => {
       const wrapped = (_event, progress) => {
         try { listener(progress); } catch (_error) { /* renderer listener errors are isolated */ }

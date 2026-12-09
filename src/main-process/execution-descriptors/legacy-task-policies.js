@@ -187,6 +187,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('archive-center:retry-delete-cleanup-job', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:save-as', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:select-retry-sources', 'archive-center-maintenance'),
+  createExcludePolicy('archive-center:select-storage-location', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:set-locked', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:set-retention-days', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:set-module-retention-days', 'archive-center-maintenance'),
