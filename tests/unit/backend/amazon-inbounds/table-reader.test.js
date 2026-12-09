@@ -6,6 +6,7 @@ process.env.TZ = 'America/Los_Angeles';
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { Readable } = require('node:stream');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -578,11 +579,24 @@ test('回导的关联表只接受 xlsx，表头须与关联表模板一致，不
 
 test('回导的关联表不受单个原始表的行数上限约束：超过原始表上限的整张台账照常读入', async (t) => {
   const dir = tempDir(t);
-  const rows = [LINK_HEADERS];
-  for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) {
-    rows.push(linkRow({ statementNumber: `ST${index}`, batchNo: String(index).padStart(6, '0') }));
+  // 直接拼工作表 XML：十万行经表格库的对象模型要占大半个 GB，全量单测并行跑时会挤占别的用例。
+  const text = (value) => `<c t="inlineStr"><is><t>${value}</t></is></c>`;
+  const number = (value) => `<c><v>${value}</v></c>`;
+  function* sheetXml() {
+    yield '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+      + `<row>${LINK_HEADERS.map(text).join('')}</row>`;
+    for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) {
+      const row = linkRow({ statementNumber: `ST${index}`, batchNo: String(index).padStart(6, '0') });
+      yield `<row>${row.map((value) => (typeof value === 'number' ? number(value) : text(value))).join('')}</row>`;
+    }
+    yield '</sheetData></worksheet>';
   }
-  const result = await parseLinkFile(writeXlsx(dir, 'ledger.xlsx', rows));
+  const filePath = writeXlsx(dir, 'ledger.xlsx', [LINK_HEADERS, linkRow()]);
+  const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+  zip.file('xl/worksheets/sheet1.xml', Readable.from(sheetXml(), { objectMode: false }));
+  fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', streamFiles: true }));
+  const result = await parseLinkFile(filePath);
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result).slice(0, 400));
   assert.equal(result.rows.length, MAX_DATA_ROWS + 1);
   assert.equal(result.rows[MAX_DATA_ROWS].batchNo, String(MAX_DATA_ROWS + 1).padStart(6, '0'));

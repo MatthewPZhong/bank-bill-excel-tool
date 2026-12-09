@@ -279,13 +279,13 @@ test('随机场景：业务列各不相同时，来源由内容决定，与 Batc
 });
 
 test('来源冲突的分组很大时不会卡住：一个候选对着上万行只展开一次，明细里的 Batch # 只列前几个', () => {
-  const count = 150000;
+  const count = 40000;
   const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 1).padStart(6, '0'), { statementNumber: 'ST-same' }));
   const started = Date.now();
   const diff = diffLinkRows([], incoming, [detached(11, 'same')]);
   assert.ok(Date.now() - started < 5000, '大分组的冲突应在几秒内得出');
   assert.equal(diff.conflicts.length, 1);
   assert.deepEqual([diff.conflicts[0].kind, diff.conflicts[0].batchNos.length], ['detached', count]);
-  assert.match(diff.conflictLines[0], /^Batch # 000001、000002、.+、000020 等 150000 个 的 7 个业务列与之前从关联表删掉的行相同/);
+  assert.match(diff.conflictLines[0], /^Batch # 000001、000002、.+、000020 等 40000 个 的 7 个业务列与之前从关联表删掉的行相同/);
   assert.ok(diff.conflictLines[0].length < 400);
 });

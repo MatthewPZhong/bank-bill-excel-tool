@@ -139,8 +139,12 @@ function createAmazonInboundsService({
   store,
   log = () => {},
   now = () => new Date(),
-  fileSystem = fs.promises
+  fileSystem = fs.promises,
+  // 导出的文件再导入时的体积上限，与读取端一致；测试里换成小值。
+  importLimits = {}
 } = {}) {
+  const rawImportLimit = importLimits.rawFileBytes ?? MAX_FILE_BYTES;
+  const linkImportLimit = importLimits.linkFileBytes ?? LINK_MAX_FILE_BYTES;
   if (!store) throw new Error('Amazon Inbounds单管理服务缺少主库');
   const tokens = new Map();
   // 本次打开软件后最近一次成功制单的运行 id；导入新的原始表后清空，【导出文件】随之不可用。
@@ -607,7 +611,7 @@ function createAmazonInboundsService({
   async function saveRawFile({ fileId, targetPath } = {}) {
     const found = readRawFile(fileId);
     if (!found) return failed('该原始表已不存在，请刷新列表');
-    return exportRows({ targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表', importLimit: MAX_FILE_BYTES });
+    return exportRows({ targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表', importLimit: rawImportLimit });
   }
 
   // 删除原始表文件：连同由它制单生成的关联表行一起删除（结果表随之消失），被删的关联表行留痕。
@@ -659,7 +663,7 @@ function createAmazonInboundsService({
         loadRows: () => store.amazonInboundsListAllLinkRows(),
         build: isResult ? buildResultWorkbook : buildLinkWorkbook,
         label: isResult ? '结果表全量' : '关联表全量',
-        importLimit: isResult ? null : LINK_MAX_FILE_BYTES,
+        importLimit: isResult ? null : linkImportLimit,
         tooLargeLines: [],
         defaultFileName: isResult ? `${RESULT_TABLE_NAME}_全量_${stamp}.xlsx` : `${LINK_TABLE_NAME}_${stamp}.xlsx`
       };
@@ -680,7 +684,7 @@ function createAmazonInboundsService({
         loadRows: () => store.amazonInboundsListRawFilesByImportedDate({ startDate, endDate }).flatMap((item) => item.rows),
         build: buildRawWorkbook,
         label: '原始表',
-        importLimit: MAX_FILE_BYTES,
+        importLimit: rawImportLimit,
         tooLargeLines: narrowLines,
         defaultFileName: `${RAW_TABLE_NAME}_${startDate.replace(/-/g, '')}_${endDate.replace(/-/g, '')}.xlsx`
       };

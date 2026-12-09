@@ -50,7 +50,7 @@ function setup(t) {
   let clock = new Date(2026, 8, 10, 9, 0, 0);
   const service = createAmazonInboundsService({ store, log: (entry) => logs.push(entry), now: () => clock });
   return {
-    dir, db, service, logs,
+    dir, db, service, logs, store,
     target: (name) => path.join(dir, name),
     setClock: (value) => { clock = value; },
     csv(name, lines) {
@@ -872,31 +872,50 @@ test('弹另存为之前只查行数；原始表【查看】只取前 2000 行�
 
 test('导出的原始表、关联表要能再导入：生成的文件超过导入时的体积上限就不保存', async (t) => {
   const env = setup(t);
-  const { MAX_FILE_BYTES } = require('../../../src/backend/amazon-inbounds/definitions');
-  // 压不动的长文本：每个文件单独都在上限以内，合起来超过。
+  // 压不动的文本，让文件大小主要由内容决定。
   const noise = (seed) => {
     let state = seed >>> 0;
-    let text = '';
-    while (text.length < 32000) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; text += state.toString(36); }
-    return text.slice(0, 32000);
+    let value = '';
+    while (value.length < 3000) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; value += state.toString(36); }
+    return value.slice(0, 3000);
   };
   const rows = (prefix, count) => Array.from({ length: count }, (_item, index) => ({
     ordinal: index + 1, seqText: String(index + 1), storeName: noise(index * 7 + prefix), amazonSellerId: noise(index * 7 + prefix + 1),
     statementNumber: noise(index * 7 + prefix + 2), shipmentNumber: noise(index * 7 + prefix + 3), payableInr: '1',
     approvedBy: noise(index * 7 + prefix + 4), approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00', fingerprint: `${prefix}-${index}`
   }));
-  repo.insertRawFiles(env.db, { files: [{ fileName: 'x.csv', rows: rows(1000000, 110) }], importedAt: '2026-09-10 09:00:00' });
-  repo.insertRawFiles(env.db, { files: [{ fileName: 'y.csv', rows: rows(2000000, 110) }], importedAt: '2026-09-11 09:00:00' });
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'x.csv', rows: rows(1000000, 2) }], importedAt: '2026-09-10 09:00:00' });
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'y.csv', rows: rows(2000000, 2) }], importedAt: '2026-09-11 09:00:00' });
+  runPending(env, '80');
+  const oneDay = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' };
+  const twoDays = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11' };
 
-  const single = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('one.xlsx') });
-  assert.equal(single.status, 'success', single.message);
-  assert.ok(fs.statSync(single.filePath).size < MAX_FILE_BYTES);
+  // 默认上限（读取端的 20 MB / 200 MB）下都能导出；量出两种范围的文件大小。
+  const one = await env.service.exportData({ ...oneDay, targetPath: env.target('one.xlsx') });
+  const two = await env.service.exportData({ ...twoDays, targetPath: env.target('two.xlsx') });
+  assert.deepEqual([one.status, two.status], ['success', 'success']);
+  const [oneSize, twoSize] = [fs.statSync(one.filePath).size, fs.statSync(two.filePath).size];
+  assert.ok(twoSize > oneSize + 2000, `${oneSize} / ${twoSize}`);
 
-  const both = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11', targetPath: env.target('both.xlsx') });
+  // 上限换成介于两者之间的值：一天的照常导出，两天合并的不保存。
+  const limited = createAmazonInboundsService({
+    store: env.store, importLimits: { rawFileBytes: Math.floor((oneSize + twoSize) / 2), linkFileBytes: 1000 }
+  });
+  assert.equal((await limited.exportData({ ...oneDay, targetPath: env.target('one-limited.xlsx') })).status, 'success');
+  const both = await limited.exportData({ ...twoDays, targetPath: env.target('both.xlsx') });
   assert.equal(both.status, 'failed');
-  assert.match(both.message, /^生成的原始表有 [\d.]+ MB，超过导入时 20 MB 的上限，导出的文件将无法再导入，未保存$/);
+  assert.match(both.message, /^生成的原始表有 [\d.]+ MB，超过导入时 [\d.]+ MB 的上限，导出的文件将无法再导入，未保存$/);
   assert.deepEqual(both.detailLines, ['请缩小日期区间，或在列表里对单个文件点【另存为】']);
-  assert.deepEqual(fs.readdirSync(env.dir).sort(), ['one.xlsx']);
+  // 关联表全量同样受再导入的上限约束；结果表不用再导入，不受限。
+  const links = await limited.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
+  assert.equal(links.status, 'failed');
+  assert.match(links.message, /^生成的关联表全量有 [\d.]+ MB，超过导入时 [\d.]+ MB 的上限/);
+  assert.equal((await limited.exportData({ section: 'results', targetPath: env.target('results.xlsx') })).status, 'success');
+  // 单个文件另存为也一样。
+  const tight = createAmazonInboundsService({ store: env.store, importLimits: { rawFileBytes: 1000 } });
+  const saved = await tight.saveRawFile({ fileId: tight.listRawFiles().rows[0].id, targetPath: env.target('saved.xlsx') });
+  assert.equal(saved.status, 'failed');
+  assert.deepEqual(fs.readdirSync(env.dir).sort(), ['one-limited.xlsx', 'one.xlsx', 'results.xlsx', 'two.xlsx']);
 });
 
 test('保存到文件名很长的位置：临时文件名不接在目标文件名后面，不会因为超过文件名长度上限而写不出来', async (t) => {
