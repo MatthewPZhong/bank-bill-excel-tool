@@ -191,38 +191,69 @@ test('数值单元格的原文：标识按原文展开成不带指数的写法�
   assert.equal(values.numericLexicalToDecimal('x'), '');
 });
 
-test('数值单元格按 15 位取整时丢掉的是不是真的数字：浮点尾差不算，第 16 位以后确实有数字的算', () => {
-  // 计算带出来的尾差：照常按 15 位取。
-  for (const noise of ['668.30000000000007', '0.30000000000000004', '17089.099999999999', '0.7999999999999999', String(0.1 + 0.2), String(1.1 * 3), '100', '1234567890123.45']) {
-    assert.equal(values.numericLexicalLosesPrecision(noise), false, `应视为尾差：${noise}`);
+test('数值单元格里的数是不是 15 位有效数字以内的十进制数：同一个浮点数的长写法算，带计算尾差或确实更长的不算', () => {
+  // Excel 存文件时把 1.1 写成 17 位的样子，还是同一个浮点数。
+  for (const same of ['1.1000000000000001', '668.29999999999995', '17089.099999999999', '0.10000000000000001', '100', '1234567890123.45', '1E-7', '123456789012345']) {
+    assert.equal(values.numericLexicalLosesPrecision(same), false, `应照常读：${same}`);
   }
-  // 单元格里确实写着 15 位以外的数字：取整会改掉金额。
-  for (const real of ['12345678901234.56', '1234567890123.451', '1.234567890123456', '12345678901234567', '0.12345678901234567']) {
-    assert.equal(values.numericLexicalLosesPrecision(real), true, `应视为丢了数字：${real}`);
+  assert.deepEqual(['1.1000000000000001', '668.29999999999995', '1E-7'].map(values.numericLexicalToDecimal), ['1.1', '668.3', '0.0000001']);
+  // 计算带出来的尾差：与取整后的数不是同一个浮点数。和“确实写着第 16 位以后的数字”分不开，都不收。
+  for (const noise of ['668.30000000000007', '0.30000000000000004', '17089.100000000002', '0.7999999999999999', String(0.1 + 0.2), String(1.1 * 3)]) {
+    assert.equal(values.numericLexicalLosesPrecision(noise), true, `应拒绝：${noise}`);
+  }
+  // 金额大到相邻两个浮点数的间隔超过一分：只差一个间隔，取整却会改掉整分。
+  for (const real of ['99999999999999.99', '99999999999999.98', '12345678901234.56', '1234567890123.451', '1.234567890123456', '12345678901234567', '0.12345678901234567']) {
+    assert.equal(values.numericLexicalLosesPrecision(real), true, `应拒绝：${real}`);
   }
   assert.equal(values.numericLexicalLosesPrecision('abc'), false);
   assert.equal(values.numericLexicalLosesPrecision('0'), false);
 });
 
-test('ISO 日期原文按写的年月日时分秒读，秒以下四舍五入，带时区后缀或写法不对的不认', () => {
+test('ISO 日期原文按写的年月日时分秒读，秒以下先取到毫秒再四舍五入，带时区后缀或写法不对的不认', () => {
   assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42'), '2026-12-08T09:13:42');
   assert.equal(values.isoLexicalToIso('2026-12-08'), '2026-12-08T00:00:00');
   assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42.600'), '2026-12-08T09:13:43');
   assert.equal(values.isoLexicalToIso('2026-12-31T23:59:59.900'), '2027-01-01T00:00:00');
-  // 恰好半秒：看原文的小数位进位，不经浮点序号（换成序号再取整会偏到下面去）。时区后缀不参与。
+  // 恰好半秒：看原文的小数位进位。时区后缀不参与。
   assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.500Z'), '2026-09-05T05:32:01');
   assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.5'), '2026-09-05T05:32:01');
-  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.499999999999999999'), '2026-09-05T05:32:00');
   assert.equal(values.isoLexicalToIso('2026-09-05T05:59:59.5+05:30'), '2026-09-05T06:00:00');
   assert.equal(values.isoLexicalToIso('2028-02-28T23:59:59.5'), '2028-02-29T00:00:00');
   assert.equal(values.isoLexicalToIso('9999-12-31T23:59:59.5'), '');
+  // 毫秒以下的位数只决定毫秒的进位：0.4994 秒是 499 毫秒，不进位；0.4995 秒起算 500 毫秒，进到下一秒。
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.4994999999'), '2026-09-05T05:32:00');
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.4995'), '2026-09-05T05:32:01');
+  assert.equal(values.isoLexicalToIso('2026-09-05T05:32:00.9996'), '2026-09-05T05:32:01');
   for (let second = 0; second < 60; second += 1) {
     const base = `2026-09-05T05:32:${String(second).padStart(2, '0')}`;
-    assert.equal(values.isoLexicalToIso(`${base}.4999`), base, base);
+    assert.equal(values.isoLexicalToIso(`${base}.499`), base, base);
   }
   for (const bad of ['', '2026-02-30T00:00:00', '08/12/2026', 'someday', null]) {
     assert.equal(values.isoLexicalToIso(bad), '', `应不认：${bad}`);
   }
+});
+
+test('同一时刻写成日期序号和 ISO 日期读出来是同一秒：半秒的时刻存成序号后不是正好一半，也要进到下一秒', () => {
+  // 审查里的例子：46270.00015625 是 2026-09-05 00:00:13.5。
+  assert.equal(values.excelSerialToIso(Number('46270.00015625')), '2026-09-05T00:00:14');
+  assert.equal(values.isoLexicalToIso('2026-09-05T00:00:13.500'), '2026-09-05T00:00:14');
+  const pad = (value, width = 2) => String(value).padStart(width, '0');
+  const both = (milliseconds) => {
+    const seconds = Math.floor(milliseconds / 1000);
+    const iso = `2026-09-05T${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}.${pad(milliseconds % 1000, 3)}`;
+    return [values.excelSerialToIso(46270 + milliseconds / 86400000), values.isoLexicalToIso(iso), iso];
+  };
+  // 一天里每个半秒的时刻，加上毫秒级的抽样。
+  for (let half = 1; half < 172800; half += 2) {
+    const [serial, iso, written] = both(half * 500);
+    assert.equal(serial, iso, written);
+  }
+  for (let milliseconds = 0; milliseconds < 86400000; milliseconds += 9973) {
+    const [serial, iso, written] = both(milliseconds);
+    assert.equal(serial, iso, written);
+  }
+  assert.deepEqual(both(86399500).slice(0, 2), ['2026-09-06T00:00:00', '2026-09-06T00:00:00']);
+  assert.deepEqual(both(499).slice(0, 2), ['2026-09-05T00:00:00', '2026-09-05T00:00:00']);
 });
 
 test('存进库里的时间文本：秒不为 0 时带上秒，读回来是同一个时间；界面显示仍只到分钟', () => {

@@ -14,12 +14,14 @@ const {
   BATCH_NUMBER_MAX,
   HISTORY_OPERATION,
   LINK_HEADERS,
+  LINK_MAX_CONTENT_UNITS,
   LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,
   RAW_FILE_STATUS,
   RAW_HEADERS,
+  RAW_MAX_CONTENT_UNITS,
   RAW_PREVIEW_MAX_ROWS,
   RAW_TABLE_NAME,
   RESULT_CURRENCY,
@@ -41,7 +43,7 @@ const {
   usdFromInr,
   validateFxRate
 } = require('../../backend/amazon-inbounds/values');
-const { buildLinkWorkbook, buildRawWorkbook, buildResultWorkbook } = require('./workbook-writer');
+const { CONTENT_TOO_LARGE_CODE, buildLinkWorkbook, buildRawWorkbook, buildResultWorkbook } = require('./workbook-writer');
 
 const TOKEN_TTL_MS = 30 * 60 * 1000;
 const MAX_PENDING_TOKENS = 4;
@@ -140,11 +142,13 @@ function createAmazonInboundsService({
   log = () => {},
   now = () => new Date(),
   fileSystem = fs.promises,
-  // 导出的文件再导入时的体积上限，与读取端一致；测试里换成小值。
+  // 导出的文件再导入时的上限（文件体积、单元格内容总量），与读取端一致；测试里换成小值。
   importLimits = {}
 } = {}) {
   const rawImportLimit = importLimits.rawFileBytes ?? MAX_FILE_BYTES;
   const linkImportLimit = importLimits.linkFileBytes ?? LINK_MAX_FILE_BYTES;
+  const rawContentLimit = importLimits.rawContentUnits ?? RAW_MAX_CONTENT_UNITS;
+  const linkContentLimit = importLimits.linkContentUnits ?? LINK_MAX_CONTENT_UNITS;
   if (!store) throw new Error('Amazon Inbounds单管理服务缺少主库');
   const tokens = new Map();
   // 本次打开软件后最近一次成功制单的运行 id；导入新的原始表后清空，【导出文件】随之不可用。
@@ -473,12 +477,19 @@ function createAmazonInboundsService({
     return { status: 'success', filePath: target, fileName: path.basename(target) };
   }
 
-  // importLimit：这种文件再导入时的体积上限（原始表、关联表）。导出的文件要能再导入，超过上限就不出文件。
-  async function exportRows({ targetPath, build, rows, label, importLimit = null, tooLargeLines = [] }) {
+  // importLimit、contentLimit：这种文件再导入时的体积上限、单元格内容总量上限（原始表、关联表）。
+  //   导出的文件要能再导入，超过任何一个就不出文件。
+  async function exportRows({ targetPath, build, rows, label, importLimit = null, contentLimit = null, tooLargeLines = [] }) {
     let bytes;
     try {
-      bytes = await build(rows);
+      bytes = await build(rows, contentLimit === null ? {} : { maxContentUnits: contentLimit });
     } catch (error) {
+      if (error && error.code === CONTENT_TOO_LARGE_CODE) {
+        return failed(
+          `生成的${label}内容过多（单元格内容合计超过导入时 ${megabytes(contentLimit)} MB 的上限），导出的文件将无法再导入，未保存`,
+          tooLargeLines
+        );
+      }
       log({ level: 'error', message: `Amazon Inbounds单管理：生成${label}失败`, details: [errorText(error)] });
       return failed(`生成文件失败：${errorText(error)}`);
     }
@@ -611,7 +622,9 @@ function createAmazonInboundsService({
   async function saveRawFile({ fileId, targetPath } = {}) {
     const found = readRawFile(fileId);
     if (!found) return failed('该原始表已不存在，请刷新列表');
-    return exportRows({ targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表', importLimit: rawImportLimit });
+    return exportRows({
+      targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表', importLimit: rawImportLimit, contentLimit: rawContentLimit
+    });
   }
 
   // 删除原始表文件：连同由它制单生成的关联表行一起删除（结果表随之消失），被删的关联表行留痕。
@@ -664,6 +677,7 @@ function createAmazonInboundsService({
         build: isResult ? buildResultWorkbook : buildLinkWorkbook,
         label: isResult ? '结果表全量' : '关联表全量',
         importLimit: isResult ? null : linkImportLimit,
+        contentLimit: isResult ? null : linkContentLimit,
         tooLargeLines: [],
         defaultFileName: isResult ? `${RESULT_TABLE_NAME}_全量_${stamp}.xlsx` : `${LINK_TABLE_NAME}_${stamp}.xlsx`
       };
@@ -685,6 +699,7 @@ function createAmazonInboundsService({
         build: buildRawWorkbook,
         label: '原始表',
         importLimit: rawImportLimit,
+        contentLimit: rawContentLimit,
         tooLargeLines: narrowLines,
         defaultFileName: `${RAW_TABLE_NAME}_${startDate.replace(/-/g, '')}_${endDate.replace(/-/g, '')}.xlsx`
       };
@@ -706,7 +721,7 @@ function createAmazonInboundsService({
     if (!rows.length) return failed('没有可导出的数据，请刷新后重试');
     return exportRows({
       targetPath: payload.targetPath, build: plan.build, rows, label: plan.label,
-      importLimit: plan.importLimit, tooLargeLines: plan.tooLargeLines
+      importLimit: plan.importLimit, contentLimit: plan.contentLimit, tooLargeLines: plan.tooLargeLines
     });
   }
 

@@ -17,12 +17,14 @@ const { classifyExcelNumberFormat } = require('../xlsx/number-date');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const {
   LINK_HEADERS,
+  LINK_MAX_CONTENT_UNITS,
   LINK_MAX_DATA_ROWS,
   LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,
   RAW_HEADERS,
+  RAW_MAX_CONTENT_UNITS,
   RAW_TABLE_NAME,
   USD_DECIMALS
 } = require('./definitions');
@@ -53,12 +55,10 @@ const SCAN_SLACK_CELLS = 2000000;
 const MAX_ROW_BYTES = 8 * 1024 * 1024;
 const SHARED_STRINGS_MEMORY_BYTES = 64 * 1024 * 1024;
 const SHARED_STRINGS_LRU_ENTRIES = 8192;
-// 读进来留在内存里的单元格内容（文本的字符数、数值的原文长度）合计上限。压缩得很小的文件解开后可以很大，
-//   文件体积和共享字符串的预算都管不到这部分。
-const RAW_MAX_CONTENT_UNITS = 64 * 1024 * 1024;
-const LINK_MAX_CONTENT_UNITS = 256 * 1024 * 1024;
 const REPLACEMENT_CHARACTER = '�';
 const TOO_PRECISE_TEXT = '超过 15 位有效数字，Excel 无法精确保存';
+// 数值单元格里的数不是一个 15 位有效数字以内的十进制数：Excel 里看到的是取整后的样子，底下的数更长。
+const NUMERIC_NOT_EXACT_TEXT = '超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入';
 const OUT_OF_RANGE_TEXT = '超出可保存的数值范围（整数、小数部分各最多 15 位）';
 const UNREADABLE_TEXT_HINT = '含无法识别的字符，请把文件另存为 UTF-8 编码的 csv 或 xlsx';
 
@@ -136,7 +136,7 @@ function createCollector({ width, maxDataRows, maxContentUnits, fileName, onHead
       for (const [column, cell] of entries) {
         if (column < width) {
           cells[column] = cell;
-          contentUnits += (cell.text || cell.lexical || '').length;
+          contentUnits += (cell.raw || cell.text || cell.lexical || '').length;
         } else if (extraColumn === null || column < extraColumn) {
           extraColumn = column;
         }
@@ -231,8 +231,10 @@ function readCsvTable(filePath, { fileName, maxBytes }, collector) {
 function xlsxCell(cell) {
   switch (cell.cellType) {
     case 'text': {
-      const text = String(cell.decodedSemanticValue == null ? '' : cell.decodedSemanticValue).trim();
-      if (text) return { type: 'text', text };
+      const raw = String(cell.decodedSemanticValue == null ? '' : cell.decodedSemanticValue);
+      const text = raw.trim();
+      // 首尾有空格的另留一份原文：关联表的 File Name 要按原样比对（文件名可以以空格开头）。
+      if (text) return raw === text ? { type: 'text', text } : { type: 'text', text, raw };
       // 文本公式读出来是空的：可能是结果为空，也可能是文件里根本没存计算结果，读取器分不出来。不当成空白。
       return cell.hasFormula ? { type: 'formula', emptyText: true } : null;
     }
@@ -430,13 +432,17 @@ function formattedNumberText(cell) {
 
 // 文字、标识列：文本按原样（去首尾空格）；数值单元格取数值本身的写法。
 //   数值带了数字格式、显示出来与数值不同的（如 123 显示成 000123）不猜哪个才是标识，报出来让用户改成文本。
-function readIdentifier(cell, header, problems) {
+//   keepSpaces：不去首尾空格（关联表的 File Name：库里存的是原始文件的实际文件名，去掉空格就对不上了）。
+function readIdentifier(cell, header, problems, { keepSpaces = false } = {}) {
   if (!cell) {
     problems.push(`${header} 为空`);
     return '';
   }
   if (unusable(cell, header, problems)) return '';
-  if (cell.type === 'text') return storableText(cell.text, header, problems) ? cell.text : '';
+  if (cell.type === 'text') {
+    const text = keepSpaces && cell.raw ? cell.raw : cell.text;
+    return storableText(text, header, problems) ? text : '';
+  }
   if (cell.type === 'number') {
     if (dateFormatted(cell, header, problems, '不是文本')) return '';
     // 取文件里写的数值本身，不按金额那样取 15 位：两个只在第 16 位以后不同的标识不能读成同一个。
@@ -453,7 +459,7 @@ function readIdentifier(cell, header, problems) {
   return '';
 }
 
-// 金额、汇率：文本须是不带千分位的十进制写法；数值单元格按 15 位有效数字取。
+// 金额、汇率：文本须是不带千分位的十进制写法；数值单元格取它的 15 位有效数字写法，取整会改掉数值的拒绝。
 //   两种来源都要能写成 Excel 数值再原样读回来（15 位有效数字以内，整数、小数部分各不超过 15 位），
 //   否则这一笔能入库、能制单，却导不出来。
 function readDecimal(cell, header, problems, invalidText = '不是数字') {
@@ -473,9 +479,9 @@ function readDecimal(cell, header, problems, invalidText = '不是数字') {
       problems.push(`${header} ${OUT_OF_RANGE_TEXT}`);
       return '';
     }
-    // 单元格里的数比 15 位有效数字还长（不是浮点尾差）：取整会改掉金额，与 csv 里写同一个数时一样拒绝。
+    // 单元格里的数不是 15 位有效数字以内的十进制数：取整会改掉金额，与 csv 里写同一个数时一样拒绝。
     if (numericLexicalLosesPrecision(cell.lexical)) {
-      problems.push(`${header} ${TOO_PRECISE_TEXT}`);
+      problems.push(`${header} ${NUMERIC_NOT_EXACT_TEXT}`);
       return '';
     }
   }
@@ -615,7 +621,7 @@ async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = 
     onRow({ rowNumber, cells, extraColumn }) {
       const problems = [];
       if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
-      const linkFileName = readIdentifier(cells[0], LINK_HEADERS[0], problems);
+      const linkFileName = readIdentifier(cells[0], LINK_HEADERS[0], problems, { keepSpaces: true });
       const storeName = readIdentifier(cells[1], LINK_HEADERS[1], problems);
       const amazonSellerId = readIdentifier(cells[2], LINK_HEADERS[2], problems);
       const statementNumber = readIdentifier(cells[3], LINK_HEADERS[3], problems);

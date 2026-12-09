@@ -16,6 +16,7 @@ const {
 
 const MONTH_NAMES = Object.freeze(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']);
 const SECONDS_PER_DAY = 86400;
+const MILLISECONDS_PER_DAY = SECONDS_PER_DAY * 1000;
 // Excel 的数值只保留 15 位有效数字：超过的金额、汇率写进数值单元格后读回来会变。
 const EXCEL_SIGNIFICANT_DIGITS = 15;
 // 整数、小数部分各自最多 15 位：更大或更小的数写进数值单元格是指数写法，展开后太长，读取时不收。
@@ -107,28 +108,20 @@ function decimalLexicalToText(lexical) {
   return typeof plain === 'string' && plain.length <= MAX_DECIMAL_TEXT_LENGTH ? plain : '';
 }
 
-// 浮点数相邻两个可表示的值之间的间隔。
-const ULP_VIEW = new DataView(new ArrayBuffer(8));
-function ulpOf(value) {
-  const magnitude = Math.abs(value);
-  ULP_VIEW.setFloat64(0, magnitude);
-  ULP_VIEW.setBigUint64(0, ULP_VIEW.getBigUint64(0) + 1n);
-  return ULP_VIEW.getFloat64(0) - magnitude;
-}
-
-// 按 15 位有效数字取整时丢掉的是不是真的数字。计算带出来的浮点尾差只差一两个间隔（0.30000000000000004 与 0.3）；
-//   差得更多说明单元格里确实有第 16 位以后的数字（12345678901234.56），取整会改掉金额，不能悄悄收下。
-const FLOAT_NOISE_ULPS = 2;
+// xlsx 数值单元格里的数是不是一个 15 位有效数字以内的十进制数：按 15 位取整后读回来必须还是同一个浮点数。
+//   Excel 存文件时常把 1.1 写成 1.1000000000000001（同一个浮点数的 17 位写法），这种照常读成 1.1。
+//   不是同一个浮点数的不收：可能是公式带出来的计算尾差（0.1+0.2 存的是 0.30000000000000004），也可能确实写着
+//   第 16 位以后的数字（99999999999999.99）。两者分不开——金额大到一定程度后相邻两个浮点数的间隔就超过一分，
+//   “只差一两个间隔算尾差”会把后一种悄悄取整入账。
 function numericLexicalLosesPrecision(lexical) {
   if (!decimalLexicalToText(lexical)) return false;
   const number = Number(String(lexical).trim());
   if (!Number.isFinite(number) || number === 0) return false;
-  const rounded = Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS));
-  return Math.abs(number - rounded) > FLOAT_NOISE_ULPS * ulpOf(number);
+  return Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS)) !== number;
 }
 
-// xlsx 数值单元格当作金额、汇率读：按 Excel 的 15 位有效数字取整，去掉二进制浮点的尾差（668.30000000000007 → 668.3）。
-//   取整会不会丢掉真的数字，由调用方用 numericLexicalLosesPrecision 判断。
+// xlsx 数值单元格当作金额、汇率读：取这个浮点数的 15 位有效数字写法（1.1000000000000001 → 1.1）。
+//   取整会不会改掉数值，由调用方用 numericLexicalLosesPrecision 判断。
 function numericLexicalToDecimal(lexical) {
   if (!decimalLexicalToText(lexical)) return '';
   const number = Number(String(lexical).trim());
@@ -245,11 +238,19 @@ function parseApprovedOnText(value) {
   return tuple && validWallClock(tuple) ? wallClockToIso(tuple) : '';
 }
 
-// Excel 1900 日期系统的序号 → 墙上时间（按秒取整）。序号 60 是 Excel 虚构的 1900-02-29，不认。
+// 秒以下的取法，日期序号和 ISO 日期单元格共用：先取到毫秒，再四舍五入到秒。
+//   同一时刻不管文件里用哪种写法，读出来必须是同一秒（时间参与 7 个业务列的比对，差一秒就成了另一笔）。
+//   序号是浮点数，半秒的时刻存成序号后多半不是正好一半，直接取整会偏到下面去；先取到毫秒把这点误差
+//   （不到千分之一毫秒）消掉。精确到毫秒以下的时间不在考虑范围内。
+function millisecondsToSeconds(milliseconds) {
+  return Math.floor((milliseconds + 500) / 1000);
+}
+
+// Excel 1900 日期系统的序号 → 墙上时间。序号 60 是 Excel 虚构的 1900-02-29，不认。
 function excelSerialToIso(serial) {
   if (typeof serial !== 'number' || !Number.isFinite(serial) || serial < 1 || serial >= 2958466) return '';
   let days = Math.floor(serial);
-  let seconds = Math.round((serial - days) * SECONDS_PER_DAY);
+  let seconds = millisecondsToSeconds(Math.round((serial - days) * MILLISECONDS_PER_DAY));
   if (seconds >= SECONDS_PER_DAY) { days += 1; seconds -= SECONDS_PER_DAY; }
   if (days === 60) return '';
   const epoch = Date.UTC(1899, 11, days > 60 ? 30 : 31);
@@ -262,11 +263,14 @@ function excelSerialToIso(serial) {
 }
 
 // xlsx 日期单元格（t="d"）的 ISO 原文 → 墙上时间：按原文的年月日时分秒取，不经本机时区换算（时区后缀不参与）。
-//   秒以下四舍五入，直接看原文的小数位，不经浮点序号：恰好半秒的值换成序号再取整会偏到下面去。
+//   秒以下直接看原文的小数位，取法与日期序号相同（millisecondsToSeconds）。
 function isoLexicalToIso(lexical) {
   const tuple = parseOoxmlWallClock(String(lexical == null ? '' : lexical));
   if (!tuple) return '';
-  const carry = /^[5-9]/.test(tuple.fractionalSecond) ? 1 : 0;
+  const fraction = /^\d+$/.test(tuple.fractionalSecond || '') ? tuple.fractionalSecond : '';
+  // 小数位的前 3 位是毫秒，第 4 位决定毫秒的进位。
+  const milliseconds = Math.floor((Number(`${fraction}0000`.slice(0, 4)) + 5) / 10);
+  const carry = millisecondsToSeconds(milliseconds);
   // 进位可能跨分、跨日、跨年，借日历运算；只用 UTC 字段，与本机时区无关。
   const date = new Date(Date.UTC(tuple.year, tuple.month - 1, tuple.day, tuple.hour, tuple.minute, tuple.second + carry));
   const rounded = {

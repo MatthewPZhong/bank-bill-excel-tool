@@ -53,6 +53,10 @@ const RAW_PREVIEW_MAX_ROWS = 2000;
 // 回导的关联表是整张台账，不受单个原始表的上限约束：Batch # 全表唯一，行数最多就是 Batch # 的个数。
 const LINK_MAX_FILE_BYTES = 200 * 1024 * 1024;
 const LINK_MAX_DATA_ROWS = BATCH_NUMBER_MAX;
+// 读进来的单元格内容（文本的字符数、数值的原文长度）合计上限。压缩得很小的文件解开后可以很大，文件体积管不到这部分。
+//   导出时按同样的口径累计，超过就不出文件（导出的原始表、关联表要能再导入）。
+const RAW_MAX_CONTENT_UNITS = 64 * 1024 * 1024;
+const LINK_MAX_CONTENT_UNITS = 256 * 1024 * 1024;
 
 // 与关联表模板一致的数字格式。
 const NUMBER_FORMATS = Object.freeze({
@@ -69,11 +73,13 @@ module.exports = {
   FX_RATE_MAX_INTEGER_DIGITS,
   HISTORY_OPERATION,
   LINK_HEADERS,
+  LINK_MAX_CONTENT_UNITS,
   LINK_MAX_DATA_ROWS,
   LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,
+  RAW_MAX_CONTENT_UNITS,
   RAW_PREVIEW_MAX_ROWS,
   NUMBER_FORMATS,
   RAW_BUSINESS_HEADERS,

@@ -278,6 +278,53 @@ test('随机场景：业务列各不相同时，来源由内容决定，与 Batc
   }
 });
 
+test('一大组内容相同的手工行整体改号：按业务列分组判断，不逐行逐候选配对', () => {
+  const count = 30000;
+  const same = { statementNumber: 'ST-same' };
+  const current = Array.from({ length: count }, (_item, index) => ({ id: index + 1, rawRowId: null, rawFileId: null, runId: null, ...link(String(index + 1).padStart(6, '0'), same) }));
+  const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 500001).padStart(6, '0'), same));
+  const started = Date.now();
+  const diff = diffLinkRows(current, incoming, []);
+  // 逐对配对要记 9 亿个引用，几秒内出不来。
+  assert.ok(Date.now() - started < 5000, '应在几秒内得出');
+  assert.deepEqual([diff.conflicts.length, diff.summary.added, diff.summary.removed], [0, count, count]);
+  assert.ok(diff.added.every((row) => row.rawRowId === null && row.rawFileId === null && row.runId === null));
+});
+
+test('已脱离的原始行按两种写法各对着一行时，两行一起报成一组冲突；按组判断与逐行判断结果相同', () => {
+  // 原始表里金额是 1000，离开关联表时已更正成 1200：文件里两种写法各有一行，都换了新号。
+  const detached = [{
+    rawRowId: 7, rawFileId: 3, ...link('', { statementNumber: 'ST-x' }),
+    lastSnapshot: { ...link('000004', { statementNumber: 'ST-x', payableInr: '1200', usd: '15' }), runId: 2 }
+  }];
+  const incoming = [
+    link('000011', { statementNumber: 'ST-other' }),
+    link('000012', { statementNumber: 'ST-x' }),
+    link('000013', { statementNumber: 'ST-x', payableInr: '1200', usd: '15' })
+  ];
+  const diff = diffLinkRows([], incoming, detached);
+  assert.deepEqual(diff.conflicts, [{ kind: 'detached', batchNos: ['000012', '000013'], sourceBatchNos: [], withDetached: true }]);
+  // 只剩一种写法时能唯一确定，挂回原来的原始行（批次取离开时的）。
+  const single = diffLinkRows([], incoming.slice(0, 2), detached);
+  assert.deepEqual(single.conflicts, []);
+  assert.deepEqual(single.added.map((row) => [row.batchNo, row.rawRowId, row.rawFileId, row.runId]), [['000011', null, null, null], ['000012', 7, 3, 2]]);
+  // 一组里既有带来源的现存行、又有手工行，且文件里有两行：冲突里列出现存行的 Batch #。
+  const current = [
+    { id: 1, rawRowId: 5, rawFileId: 1, runId: 1, ...link('000001', { statementNumber: 'ST-y' }) },
+    { id: 2, rawRowId: null, rawFileId: null, runId: null, ...link('000002', { statementNumber: 'ST-y' }) }
+  ];
+  const mixed = diffLinkRows(current, [link('000021', { statementNumber: 'ST-y' }), link('000022', { statementNumber: 'ST-y' })], []);
+  assert.deepEqual(mixed.conflicts, [{ kind: 'renumbered', batchNos: ['000021', '000022'], sourceBatchNos: ['000001', '000002'], withDetached: false }]);
+  // 冲突里的行不再按号码兜底：其中一行正好占着另一笔（有来源、内容不同）的 Batch #，不能把那一笔的来源给它。
+  const occupied = diffLinkRows(
+    [...current, { id: 3, rawRowId: 9, rawFileId: 2, runId: 1, ...link('000003', { statementNumber: 'ST-z' }) }],
+    [link('000003', { statementNumber: 'ST-y' }), link('000022', { statementNumber: 'ST-y' })],
+    []
+  );
+  assert.deepEqual(occupied.conflicts.map((item) => item.batchNos), [['000003', '000022']]);
+  assert.deepEqual(occupied.modified.map((item) => [item.after.batchNo, item.after.rawRowId, item.after.rawFileId]), [['000003', null, null]]);
+});
+
 test('来源冲突的分组很大时不会卡住：一个候选对着上万行只展开一次，明细里的 Batch # 只列前几个', () => {
   const count = 40000;
   const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 1).padStart(6, '0'), { statementNumber: 'ST-same' }));

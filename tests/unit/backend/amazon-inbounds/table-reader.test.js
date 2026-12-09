@@ -168,11 +168,23 @@ test('标识列是数值：常规格式按数值写法读；带数字格式、�
   assert.match(link.detailLines[0], /^第 2 行：Seller ID 是带数字格式的数值（显示为 007，实际值是 7）/);
 });
 
-test('金额：数值单元格去掉浮点尾差；文本超过 15 位有效数字的拒绝', async (t) => {
+test('金额：数值单元格里同一个数的 17 位写法照常读，带计算尾差的拒绝；文本超过 15 位有效数字的拒绝', async (t) => {
   const dir = tempDir(t);
+  // Excel 存文件时把 1.1、668.3 写成 17 位的样子，还是同一个数。
+  const excelStyle = await parseRawFile(await rewriteSheetXml(
+    writeXlsx(dir, 'excel-style.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 1.1 }), rawRow({ seq: 2, statementNumber: 'ST002', payableInr: 668.3 })]),
+    (xml) => {
+      assert.ok(xml.includes('<v>1.1</v>') && xml.includes('<v>668.3</v>'));
+      return xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>').replace('<v>668.3</v>', '<v>668.29999999999995</v>');
+    }
+  ));
+  assert.equal(excelStyle.ok, true, JSON.stringify(excelStyle));
+  assert.deepEqual(excelStyle.rows.map((row) => row.payableInr), ['1.1', '668.3']);
+
+  // 公式带出来的尾差（0.1+0.2 存的不是 0.3）：分不清是尾差还是真的更长，不收，告诉用户怎么处理。
   const noisy = await parseRawFile(writeXlsx(dir, 'noisy.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 0.1 + 0.2 })]));
-  assert.equal(noisy.ok, true, JSON.stringify(noisy));
-  assert.equal(noisy.rows[0].payableInr, '0.3');
+  assert.equal(noisy.ok, false);
+  assert.deepEqual(noisy.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入']);
 
   const huge = await parseRawFile(writeCsv(dir, 'huge.csv', [
     RAW_HEADER_LINE,
@@ -213,22 +225,63 @@ test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大
   assert.deepEqual(link.detailLines, [outOfRange(2, 'USD'), outOfRange(3, '[PayableToMerchant (INR)]')]);
 });
 
-test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不取整后入账；带浮点尾差的照常读', async (t) => {
+test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不取整后入账：大金额上只差一个浮点间隔也会改掉整分', async (t) => {
   const dir = tempDir(t);
   const result = await parseRawFile(writeXlsx(dir, 'precise.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ payableInr: 12345678901234.56 }),
-    rawRow({ statementNumber: 'ST002', payableInr: 0.1 + 0.2 }),
+    // 这个量级相邻两个浮点数差 0.015625：取 15 位会读成 100000000000000。
+    rawRow({ statementNumber: 'ST002', payableInr: 99999999999999.99 }),
     rawRow({ statementNumber: 'ST003', payableInr: 1234567890123.45 })
   ]));
   assert.equal(result.ok, false);
-  assert.deepEqual(result.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字，Excel 无法精确保存']);
-
-  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 12345678901234.56 }), linkRow({ batchNo: '000002', fxRate: 1.234567890123456 })]));
-  assert.deepEqual(link.detailLines, [
-    '第 2 行：USD 超过 15 位有效数字，Excel 无法精确保存',
-    '第 3 行：FX Rate 超过 15 位有效数字，Excel 无法精确保存'
+  assert.deepEqual(result.detailLines, [
+    '第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入',
+    '第 3 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入'
   ]);
+
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
+    LINK_HEADERS,
+    linkRow({ usd: 99999999999999.99 }),
+    linkRow({ batchNo: '000002', fxRate: 1.234567890123456 }),
+    linkRow({ batchNo: '000003', payableInr: 99999999999999.99 })
+  ]));
+  assert.deepEqual(link.detailLines, [
+    '第 2 行：USD 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入',
+    '第 3 行：FX Rate 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入',
+    '第 4 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入'
+  ]);
+});
+
+test('Approved_On 同一时刻写成日期序号和 ISO 日期单元格读出来是同一秒，指纹相同', async (t) => {
+  const dir = tempDir(t);
+  // 2026-09-05 的 00:00:13.5、00:00:00.5、23:59:59.5（进到第二天）。
+  const moments = [['46270.00015625', '2026-09-05T00:00:13.500'], [String(46270 + 0.5 / 86400), '2026-09-05T00:00:00.500'], [String(46270 + 86399.5 / 86400), '2026-09-05T23:59:59.500']];
+  const rows = [RAW_HEADER_ROW, ...moments.map((_item, index) => rawRow({ seq: index + 1, statementNumber: `ST00${index + 1}`, approvedOn: 1 }))];
+  const cell = (index, inner) => (xml) => xml.replace(new RegExp(`<c r="H${index + 2}"[^>]*>.*?</c>`), inner);
+  const rewrite = (name, build) => rewriteSheetXml(writeXlsx(dir, name, rows), (xml) => moments.reduce((out, moment, index) => cell(index, build(moment, index))(out), xml));
+  const serial = await parseRawFile(await rewrite('serial.xlsx', ([number], index) => `<c r="H${index + 2}"><v>${number}</v></c>`));
+  const iso = await parseRawFile(await rewrite('iso.xlsx', ([, text], index) => `<c r="H${index + 2}" t="d"><v>${text}</v></c>`));
+  assert.equal(serial.ok, true, JSON.stringify(serial));
+  assert.equal(iso.ok, true, JSON.stringify(iso));
+  assert.deepEqual(serial.rows.map((row) => row.approvedOn), ['2026-09-05T00:00:14', '2026-09-05T00:00:01', '2026-09-06T00:00:00']);
+  assert.deepEqual(iso.rows.map((row) => row.approvedOn), serial.rows.map((row) => row.approvedOn));
+  assert.deepEqual(iso.rows.map((row) => row.fingerprint), serial.rows.map((row) => row.fingerprint));
+});
+
+test('关联表的 File Name 按原样读，不去首尾空格（库里存的是原始文件的实际文件名）；其余列照常去空格', async (t) => {
+  const dir = tempDir(t);
+  const result = await parseLinkFile(writeXlsx(dir, 'spaces.xlsx', [
+    LINK_HEADERS,
+    linkRow({ fileName: ' PS 01.csv ', storeName: '  测试店铺  ', sellerId: ' SELLER001 ' }),
+    linkRow({ batchNo: '000002', fileName: 'PS.csv' })
+  ]));
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.rows.map((row) => row.fileName), [' PS 01.csv ', 'PS.csv']);
+  assert.deepEqual([result.rows[0].storeName, result.rows[0].sellerId], ['测试店铺', 'SELLER001']);
+  // 只有空格的仍然算空。
+  const blank = await parseLinkFile(writeXlsx(dir, 'blank.xlsx', [LINK_HEADERS, linkRow({ fileName: '   ' })]));
+  assert.deepEqual(blank.detailLines, ['第 2 行：File Name 为空']);
 });
 
 test('数值写的标识取文件里的数值本身，不按金额取 15 位：只在第 16 位以后不同的两个标识不会读成同一个', async (t) => {

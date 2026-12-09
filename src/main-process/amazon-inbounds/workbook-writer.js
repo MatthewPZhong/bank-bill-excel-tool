@@ -25,6 +25,7 @@ const { assertExcelCellTextLength, decodeExcelStXstring, encodeExcelStXstring } 
 const { applyWatermark } = require('../workbook-watermark');
 
 const SHEET_NAME = 'Sheet1';
+const CONTENT_TOO_LARGE_CODE = 'AMAZON_INBOUNDS_EXPORT_CONTENT_TOO_LARGE';
 const RAW_WIDTHS = Object.freeze([2.9, 20.6, 23.5, 20.8, 20.8, 31.4, 17.3, 22.4]);
 const LINK_WIDTHS = Object.freeze([13.5, 14.5, 18.5, 20.7, 19.8, 26.8, 15.2, 19.7, 14.5, 14.5, 14.5, 20.5, 23.8]);
 const RESULT_WIDTHS = Object.freeze([20.3, 29.9, 9.8, 10.6]);
@@ -51,6 +52,27 @@ function createSheet(widths) {
   const sheet = workbook.addWorksheet(SHEET_NAME, { views: [{ state: 'frozen', ySplit: 1 }] });
   sheet.columns = widths.map((width) => ({ width }));
   return { workbook, sheet };
+}
+
+// 导出的原始表、关联表要能再导入。读取端按“每个数据单元格读出来的字符数”累计内容总量（表头行不计，
+//   见 table-reader 的 createCollector），压缩后的文件体积管不到它。这里边写边按同样的口径累计，
+//   超过上限就停，不把读不回来的文件写出去。文本按转义后的长度算，只会多算不会少算。
+function cellContentUnits(value) {
+  if (typeof value === 'string') return value.length;
+  if (typeof value === 'number') return String(value).length;
+  return value && typeof value === 'object' ? cellContentUnits(value.result) : 0;
+}
+
+function createContentBudget(maxContentUnits) {
+  let units = 0;
+  return (values) => {
+    if (!Number.isFinite(maxContentUnits)) return values;
+    for (const value of values) units += cellContentUnits(value);
+    if (units > maxContentUnits) {
+      throw Object.assign(new Error('单元格内容合计超过导入时的上限'), { code: CONTENT_TOO_LARGE_CODE });
+    }
+    return values;
+  };
 }
 
 async function toBuffer(workbook) {
@@ -125,8 +147,9 @@ async function buildResultWorkbook(linkRows) {
 }
 
 // 关联表：USD、Seller ID 按模板写公式并带上结果值；存量值与公式结果不一致的格写静态值，避免打开后被公式改回。
-async function buildLinkWorkbook(linkRows) {
+async function buildLinkWorkbook(linkRows, { maxContentUnits } = {}) {
   const { workbook, sheet } = createSheet(LINK_WIDTHS);
+  const budgeted = createContentBudget(maxContentUnits);
   const header = sheet.addRow([...LINK_HEADERS]);
   header.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
     const style = columnNumber <= LINK_SOURCE_COLUMNS ? LINK_SOURCE_HEADER : LINK_DERIVED_HEADER;
@@ -142,7 +165,7 @@ async function buildLinkWorkbook(linkRows) {
     const approvedOnSerial = isoToExcelSerial(row.approvedOn);
     const textAt = (index, value) => textCell(value, `${where} ${LINK_HEADERS[index]} `);
     const sellerId = textAt(11, row.sellerId);
-    const excelRow = sheet.addRow([
+    const excelRow = sheet.addRow(budgeted([
       textAt(0, row.fileName),
       textAt(1, row.storeName),
       textAt(2, row.amazonSellerId),
@@ -156,7 +179,7 @@ async function buildLinkWorkbook(linkRows) {
       usdMatchesFormula ? { formula: `ROUND(F${rowNumber}/J${rowNumber},2)`, result: usdValue } : usdValue,
       row.sellerId === row.amazonSellerId ? { formula: `C${rowNumber}`, result: sellerId } : sellerId,
       refCell(row.ref)
-    ]);
+    ]));
     styleRow(excelRow, DATA_FONT, MIDDLE);
     excelRow.getCell(6).numFmt = NUMBER_FORMATS.amount;
     excelRow.getCell(8).numFmt = NUMBER_FORMATS.approvedOn;
@@ -170,15 +193,16 @@ async function buildLinkWorkbook(linkRows) {
 // 原始表：首列序号与金额是数值，Approved_On 保留导入时的原文。
 //   原文读不回入库时的时间（旧数据只存到分钟的写法等）时，改写成能原样读回来的写法：另存出去的文件再导入，
 //   必须还是同一批数据，不能因为秒数被抹掉而被当成新数据再制一次单。
-async function buildRawWorkbook(rawRows) {
+async function buildRawWorkbook(rawRows, { maxContentUnits } = {}) {
   const { workbook, sheet } = createSheet(RAW_WIDTHS);
+  const budgeted = createContentBudget(maxContentUnits);
   const header = sheet.addRow(RAW_HEADERS.map((text, index) => (index === 0 ? Number(text) : text)));
   header.height = RAW_ROW_HEIGHT;
   styleRow(header, RAW_FONT, MIDDLE);
   rawRows.forEach((row, index) => {
     const where = `第 ${index + 2} 行的`;
     const textAt = (column, value) => textCell(value, `${where} ${RAW_HEADERS[column]} `);
-    const excelRow = sheet.addRow([
+    const excelRow = sheet.addRow(budgeted([
       sequenceCell(row.seqText, `${where}序号`),
       textAt(1, row.storeName),
       textAt(2, row.amazonSellerId),
@@ -187,7 +211,7 @@ async function buildRawWorkbook(rawRows) {
       numericCell(row.payableInr, `${where} ${RAW_HEADERS[5]} `),
       textAt(6, row.approvedBy),
       textAt(7, parseApprovedOnText(row.approvedOnText) === row.approvedOn ? row.approvedOnText : formatApprovedOnText(row.approvedOn))
-    ]);
+    ]));
     excelRow.height = RAW_ROW_HEIGHT;
     styleRow(excelRow, RAW_FONT, MIDDLE);
   });
@@ -195,6 +219,7 @@ async function buildRawWorkbook(rawRows) {
 }
 
 module.exports = {
+  CONTENT_TOO_LARGE_CODE,
   buildLinkWorkbook,
   buildRawWorkbook,
   buildResultWorkbook

@@ -15,6 +15,7 @@ const { LINK_HEADERS, RAW_HEADERS, RESULT_HEADERS } = require('../../../src/back
 const { parseLinkFile, parseRawFile } = require('../../../src/backend/amazon-inbounds/table-reader');
 const { ensureAmazonInboundsSupport } = require('../../../src/backend/database/migrations');
 const repo = require('../../../src/backend/database/amazon-inbounds-repository');
+const { openRichWorkbook } = require('../../../src/backend/xlsx/rich-workbook');
 const { createAmazonInboundsService } = require('../../../src/main-process/amazon-inbounds/service');
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -916,6 +917,73 @@ test('导出的原始表、关联表要能再导入：生成的文件超过导�
   const saved = await tight.saveRawFile({ fileId: tight.listRawFiles().rows[0].id, targetPath: env.target('saved.xlsx') });
   assert.equal(saved.status, 'failed');
   assert.deepEqual(fs.readdirSync(env.dir).sort(), ['one-limited.xlsx', 'one.xlsx', 'results.xlsx', 'two.xlsx']);
+});
+
+test('导出按读取端的口径累计单元格内容总量：超过再导入的上限就不出文件，数出来的总量与读取端一致', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  // 读取端的算法：数据行每个单元格读出来的字符数（文本的长度、数值的原文长度），表头不计。
+  const readerUnits = async (filePath) => {
+    const workbook = await openRichWorkbook(filePath, { memoryBudgetBytes: 16 * 1024 * 1024, lruMaxEntries: 1024, maxRowBytes: 1024 * 1024 });
+    let units = 0;
+    try {
+      await workbook.scanSheet(0, (row) => {
+        if (row.rowIndex === 1) return;
+        for (const cell of row.cells) {
+          if (cell.cellType === 'text') units += String(cell.decodedSemanticValue ?? '').length;
+          else if (cell.cellType === 'number') units += String(cell.rawLexicalValue).length;
+        }
+      });
+    } finally {
+      await workbook.close();
+    }
+    return units;
+  };
+  const rawRange = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' };
+  const raw = await env.service.exportData({ ...rawRange, targetPath: env.target('raw.xlsx') });
+  const links = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
+  assert.deepEqual([raw.status, links.status], ['success', 'success']);
+  const [rawUnits, linkUnits] = [await readerUnits(raw.filePath), await readerUnits(links.filePath)];
+  assert.ok(rawUnits > 100 && linkUnits > 100, `${rawUnits} / ${linkUnits}`);
+  const withLimits = (importLimits) => createAmazonInboundsService({ store: env.store, importLimits });
+
+  // 上限正好等于读取端数出来的总量：能导出；少 1 就不出文件。
+  const exact = withLimits({ rawContentUnits: rawUnits, linkContentUnits: linkUnits });
+  assert.equal((await exact.exportData({ ...rawRange, targetPath: env.target('raw-exact.xlsx') })).status, 'success');
+  assert.equal((await exact.exportData({ section: 'links', targetPath: env.target('links-exact.xlsx') })).status, 'success');
+  const tight = withLimits({ rawContentUnits: rawUnits - 1, linkContentUnits: linkUnits - 1 });
+  const rawTooLarge = await tight.exportData({ ...rawRange, targetPath: env.target('raw-tight.xlsx') });
+  assert.equal(rawTooLarge.status, 'failed');
+  assert.match(rawTooLarge.message, /^生成的原始表内容过多（单元格内容合计超过导入时 [\d.]+ MB 的上限），导出的文件将无法再导入，未保存$/);
+  assert.deepEqual(rawTooLarge.detailLines, ['请缩小日期区间，或在列表里对单个文件点【另存为】']);
+  const linksTooLarge = await tight.exportData({ section: 'links', targetPath: env.target('links-tight.xlsx') });
+  assert.equal(linksTooLarge.status, 'failed');
+  assert.match(linksTooLarge.message, /^生成的关联表全量内容过多（单元格内容合计超过导入时 [\d.]+ MB 的上限）/);
+  // 结果表不用再导入，不受限；单个文件另存为同样受限。
+  assert.equal((await tight.exportData({ section: 'results', targetPath: env.target('results.xlsx') })).status, 'success');
+  const one = await withLimits({ rawContentUnits: 10 }).saveRawFile({ fileId: env.service.listRawFiles().rows[0].id, targetPath: env.target('one.xlsx') });
+  assert.equal(one.status, 'failed');
+  assert.match(one.message, /^生成的原始表内容过多/);
+  assert.deepEqual(
+    fs.readdirSync(env.dir).filter((name) => !/^[ab]\./.test(name)).sort(),
+    ['links-exact.xlsx', 'links.xlsx', 'raw-exact.xlsx', 'raw.xlsx', 'results.xlsx']
+  );
+});
+
+test('文件名以空格开头的原始表：关联表导出后原样回导没有变化，不会算成改过 File Name', async (t) => {
+  const env = setup(t);
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv(' PS 01.csv', [csvLine(1, 'a1'), csvLine(2, 'a2')])] });
+  assert.equal(prepared.status, 'success', prepared.message);
+  assert.equal(env.service.commitImport({ importToken: prepared.importToken }).status, 'success');
+  runPending(env, '80');
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.fileName), [' PS 01.csv', ' PS 01.csv']);
+
+  const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
+  assert.equal(exported.status, 'success', exported.message);
+  const unchanged = await env.service.prepareLinkImport({ filePath: exported.filePath });
+  assert.deepEqual([unchanged.status, unchanged.changed, unchanged.importToken], ['success', false, undefined]);
+  assert.deepEqual(unchanged.summary, { currentRows: 2, incomingRows: 2, added: 0, modified: 0, removed: 0, unchanged: 2, usdMismatch: 0 });
 });
 
 test('保存到文件名很长的位置：临时文件名不接在目标文件名后面，不会因为超过文件名长度上限而写不出来', async (t) => {

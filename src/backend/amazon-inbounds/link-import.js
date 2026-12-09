@@ -58,71 +58,86 @@ function resolveLineage(current, incoming, detachedRawRows) {
     }
   }
 
-  const candidatesByKey = new Map();
-  const offer = (key, candidate) => {
-    if (candidatesByKey.has(key)) candidatesByKey.get(key).push(candidate);
-    else candidatesByKey.set(key, [candidate]);
+  // 第 2 层按 7 个业务列分组来做：业务列相同的行候选也相同，一组里行记一次、候选记一次，不逐行逐候选配对
+  //   （上万条内容相同的手工行整体改号时，配对的数量是行数的平方）。只有已脱离的原始行会同时落在两个组里
+  //   （原始表里的写法和离开关联表时的写法）。
+  const groups = new Map();
+  for (const row of incoming) {
+    if (resolved.has(row)) continue;
+    const key = businessKey(row);
+    const group = groups.get(key);
+    if (group) group.rows.push(row);
+    else groups.set(key, { rows: [row], candidates: [], conflicted: false });
+  }
+  const offer = (candidate, keys) => {
+    for (const key of keys) {
+      const group = groups.get(key);
+      if (!group) continue;
+      group.candidates.push(candidate);
+      candidate.groups.push(group);
+    }
   };
   for (const owner of current) {
     if (taken.has(owner.id)) continue;
-    offer(businessKey(owner), { owner, lineage: lineageOf(owner), hasSource: (owner.rawRowId ?? null) !== null, rows: [] });
+    const key = businessKey(owner);
+    if (!groups.has(key)) continue;
+    offer({ owner, lineage: lineageOf(owner), hasSource: (owner.rawRowId ?? null) !== null, groups: [] }, [key]);
   }
   for (const item of detachedRawRows) {
     // 原始表里的写法，以及它离开关联表时那一行的写法（期间可能在关联表里更正过金额）。
     const keys = new Set([businessKey(item)]);
     if (item.lastSnapshot) keys.add(businessKey(item.lastSnapshot));
-    const candidate = {
+    offer({
       owner: null,
       lineage: { rawRowId: item.rawRowId, rawFileId: item.rawFileId, runId: item.lastSnapshot ? item.lastSnapshot.runId ?? null : null },
       hasSource: true,
-      rows: []
-    };
-    for (const key of keys) offer(key, candidate);
+      groups: []
+    }, keys);
   }
 
-  const order = new Map(incoming.map((row, index) => [row, index]));
-  const candidatesOf = new Map();
-  for (const row of incoming) {
-    if (resolved.has(row)) continue;
-    const candidates = candidatesByKey.get(businessKey(row));
-    if (!candidates) continue;
-    candidatesOf.set(row, candidates);
-    for (const candidate of candidates) candidate.rows.push(row);
-  }
   const conflicted = new Set();
-  for (const [row, candidates] of candidatesOf) {
-    if (conflicted.has(row)) continue;
-    if (candidates.every((candidate) => !candidate.hasSource)) {
-      resolved.set(row, NO_LINEAGE);
+  let order = null;
+  // 按各组第一行在文件里的先后处理，冲突也按这个顺序报出来。
+  for (const group of groups.values()) {
+    if (group.conflicted || !group.candidates.length) continue;
+    if (group.candidates.every((candidate) => !candidate.hasSource)) {
+      for (const row of group.rows) resolved.set(row, NO_LINEAGE);
       continue;
     }
-    if (candidates.length === 1 && candidates[0].rows.length === 1) {
-      resolved.set(row, { ...candidates[0].lineage });
-      if (candidates[0].owner) taken.add(candidates[0].owner.id);
+    const [only] = group.candidates;
+    if (group.rows.length === 1 && group.candidates.length === 1 && only.groups.length === 1) {
+      resolved.set(group.rows[0], { ...only.lineage });
+      if (only.owner) taken.add(only.owner.id);
       continue;
     }
-    // 把牵连到的行和候选一起找出来（一行对着多个候选，或一个候选对着多行），整组报出来。
-    //   每个候选只在第一次碰到时展开它对着的行：一个候选对着上万行时不会把同一批行反复入队。
-    const rows = new Set([row]);
+    // 把牵连到的组和候选一起找出来（一组对着多个候选、一组里有多行，或一个候选对着另一组），整个报出来。
+    const involvedGroups = new Set([group]);
     const involved = new Set();
-    const queue = [row];
+    const queue = [group];
     while (queue.length) {
-      const item = queue.pop();
-      for (const candidate of candidatesOf.get(item)) {
+      for (const candidate of queue.pop().candidates) {
         if (involved.has(candidate)) continue;
         involved.add(candidate);
-        for (const other of candidate.rows) {
-          if (rows.has(other)) continue;
-          rows.add(other);
+        for (const other of candidate.groups) {
+          if (involvedGroups.has(other)) continue;
+          involvedGroups.add(other);
           queue.push(other);
         }
       }
     }
-    rows.forEach((item) => conflicted.add(item));
+    if (!order) order = new Map(incoming.map((row, index) => [row, index]));
+    const rows = [];
+    for (const item of involvedGroups) {
+      item.conflicted = true;
+      for (const row of item.rows) {
+        rows.push(row);
+        conflicted.add(row);
+      }
+    }
     const owners = [...involved].filter((candidate) => candidate.owner).map((candidate) => candidate.owner.batchNo).sort();
     conflicts.push({
       kind: owners.length ? CONFLICT_KIND.RENUMBERED : CONFLICT_KIND.DETACHED,
-      batchNos: [...rows].sort((left, right) => order.get(left) - order.get(right)).map((item) => item.batchNo),
+      batchNos: rows.sort((left, right) => order.get(left) - order.get(right)).map((item) => item.batchNo),
       sourceBatchNos: owners,
       withDetached: [...involved].some((candidate) => !candidate.owner)
     });
