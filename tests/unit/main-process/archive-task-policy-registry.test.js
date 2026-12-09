@@ -121,10 +121,11 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   // v3.2.25 余额管理【导入余额】：balance-seed:import-preview（exclude 122 → 123）、balance-seed:import-apply（support 19 → 20）
   // v3.2.26 平盘后端清空：移除全部 23 个 position-reconciliation:* 通道
   //   （reserve 46 → 36、no-file 52 → 47、exclude 123 → 115，合计 241 → 218）
-  assert.equal(actual.length, 218);
+  // v3.2.26 外观设置「动态背景特效」：settings:set-dynamic-background（exclude 115 → 116）
+  assert.equal(actual.length, 219);
   assert.equal(registry.channels('reserve').length, 36);
   assert.equal(registry.channels('no-file').length, 47);
-  assert.equal(registry.channels('exclude').length, 115);
+  assert.equal(registry.channels('exclude').length, 116);
   assert.equal(SUPPORT_ACTION_POLICIES.length, 20);
   assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
@@ -247,19 +248,20 @@ test('36 file 与 47 no-file mutation 逐项显式分类且精确闭合', () => 
   const excludeChannels = new Set(excludeInventory);
   assert.equal(fileChannels.size, 36);
   assert.equal(noFileChannels.size, 47);
-  assert.equal(excludeInventory.length, 115);
-  assert.equal(excludeChannels.size, 115);
+  assert.equal(excludeInventory.length, 116);
+  assert.equal(excludeChannels.size, 116);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 115);
-  assert.equal(registry.list().length, 36 + 47 + 115);
+  assert.equal(registry.channels('exclude').length, 116);
+  assert.equal(registry.list().length, 36 + 47 + 116);
   assert.deepEqual(registry.channels().filter((channel) => channel.startsWith('position-reconciliation:')), []);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-lightness'));
+  assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dynamic-background'));
   // v3.2.18：链接表保留期限只写设置（清理由空闲任务执行），读取为只读查询。
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('linked-table:set-retention-days'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['read-only-query'].includes('linked-table:get-retention-settings'));

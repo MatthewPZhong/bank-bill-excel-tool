@@ -195,6 +195,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('settings:set-current-module', 'ui-navigation'),
   createExcludePolicy('settings:set-dark-mode-lightness', 'ui-navigation'),
   createExcludePolicy('settings:set-dark-mode-schedule', 'ui-navigation'),
+  createExcludePolicy('settings:set-dynamic-background', 'ui-navigation'),
   createExcludePolicy('settings:set-enabled-modules', 'ui-navigation'),
   createExcludePolicy('settings:set-recon-id-fix-bill-category', 'ui-navigation'),
   createExcludePolicy('window:close', 'ui-navigation'),

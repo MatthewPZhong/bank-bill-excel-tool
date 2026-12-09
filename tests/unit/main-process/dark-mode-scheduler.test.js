@@ -6,11 +6,13 @@ const { createDarkModeScheduler } = require('../../../src/main-process/dark-mode
 const enabled = { enabled: true, startTime: '18:30', endTime: '06:00' };
 const at = (hour, minute, second = 0, ms = 0) => new Date(2026, 8, 12, hour, minute, second, ms);
 
-function makeHarness({ config = enabled, date = at(18, 29, 59, 500), lightness } = {}) {
+function makeHarness({ config = enabled, date = at(18, 29, 59, 500), lightness, dynamicBackground } = {}) {
   let current = date;
   let stored = { ...config };
   let storedLightness = lightness;
   let lightnessWrites = 0;
+  let storedDynamicBackground = dynamicBackground;
+  let dynamicBackgroundWrites = 0;
   let writeError = null;
   let nextTimerId = 0;
   let writes = 0;
@@ -32,6 +34,12 @@ function makeHarness({ config = enabled, date = at(18, 29, 59, 500), lightness }
       lightnessWrites += 1;
       if (writeError) throw writeError;
       storedLightness = value;
+    },
+    readDynamicBackground: () => storedDynamicBackground,
+    writeDynamicBackground: (value) => {
+      dynamicBackgroundWrites += 1;
+      if (writeError) throw writeError;
+      storedDynamicBackground = value;
     },
     nativeTheme,
     focusSource,
@@ -56,6 +64,8 @@ function makeHarness({ config = enabled, date = at(18, 29, 59, 500), lightness }
     writes: () => writes,
     lightnessWrites: () => lightnessWrites,
     storedLightness: () => storedLightness,
+    dynamicBackgroundWrites: () => dynamicBackgroundWrites,
+    storedDynamicBackground: () => storedDynamicBackground,
     tick(dateValue) {
       current = dateValue;
       assert.equal(timers.size, 1);
@@ -231,5 +241,55 @@ test('浅色时保存深浅度只更新快照，窗口保持浅色底色', () =>
   assert.ok(h.colors.every((color) => color === '#f9fafc'));
   h.tick(at(18, 30));
   assert.equal(h.colors.at(-1), '#21242b');
+  h.scheduler.stop();
+});
+
+test('动态背景开关随启动读取，缺失或损坏按开启；未注入读写时默认开启且不可保存', () => {
+  for (const dynamicBackground of [undefined, null, '0', 0, 1]) {
+    const h = makeHarness({ date: at(23, 0), dynamicBackground });
+    assert.equal(h.scheduler.start().dynamicBackgroundEnabled, true);
+    h.scheduler.stop();
+  }
+  const off = makeHarness({ date: at(23, 0), dynamicBackground: false });
+  assert.equal(off.scheduler.start().dynamicBackgroundEnabled, false);
+  off.scheduler.stop();
+  const bare = createDarkModeScheduler({
+    readSchedule: () => enabled, writeSchedule: () => {}, nativeTheme: { themeSource: 'system' }, now: () => at(23, 0)
+  });
+  assert.equal(bare.start().dynamicBackgroundEnabled, true);
+  assert.throws(() => bare.setDynamicBackground(false), /不可保存/);
+  assert.equal(bare.getSnapshot().dynamicBackgroundEnabled, true);
+  bare.stop();
+});
+
+test('setDynamicBackground 写库成功后才发布；失败与非法值保持快照，其他设置不受影响', () => {
+  const h = makeHarness({ date: at(23, 0), lightness: 40 });
+  assert.throws(() => h.scheduler.setDynamicBackground(false), /尚未初始化/);
+  h.scheduler.start();
+  const initial = h.scheduler.getSnapshot();
+  for (const value of [0, 1, 'false', null, undefined]) {
+    assert.throws(() => h.scheduler.setDynamicBackground(value), /必须是布尔值/);
+  }
+  assert.equal(h.dynamicBackgroundWrites(), 0);
+  h.failWrite(new Error('模拟数据库写入失败'));
+  assert.throws(() => h.scheduler.setDynamicBackground(false), /写入失败/);
+  assert.deepEqual(h.scheduler.getSnapshot(), initial);
+  assert.equal(h.changes.length, 1);
+  h.failWrite(null);
+  const saved = h.scheduler.setDynamicBackground(false);
+  assert.equal(h.storedDynamicBackground(), false);
+  assert.equal(saved.dynamicBackgroundEnabled, false);
+  assert.equal(saved.themeRevision, initial.themeRevision + 1);
+  assert.equal(saved.effectiveTheme, 'dark');
+  assert.equal(saved.darkModeLightness, 40);
+  assert.deepEqual(saved.darkModeSchedule, initial.darkModeSchedule);
+  assert.equal(h.changes.at(-1).dynamicBackgroundEnabled, false);
+  // 重复保存同值不再广播；改定时配置、深浅度或到点刷新都保留开关。
+  assert.equal(h.scheduler.setDynamicBackground(false).themeRevision, saved.themeRevision);
+  assert.equal(h.scheduler.setLightness(60).dynamicBackgroundEnabled, false);
+  assert.equal(h.scheduler.setSchedule({ ...enabled, enabled: false }).dynamicBackgroundEnabled, false);
+  h.focusSource.emit('browser-window-focus');
+  assert.equal(h.scheduler.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.scheduler.setDynamicBackground(true).dynamicBackgroundEnabled, true);
   h.scheduler.stop();
 });

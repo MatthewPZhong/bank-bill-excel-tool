@@ -5,7 +5,9 @@ const {
   normalizeDarkModeSchedule,
   validateDarkModeSchedule,
   normalizeDarkModeLightness,
-  validateDarkModeLightness
+  validateDarkModeLightness,
+  normalizeDynamicBackgroundEnabled,
+  validateDynamicBackgroundEnabled
 } = require('../../shared/dark-mode-schedule');
 
 function getSetting(db, settingKey) {
@@ -97,6 +99,20 @@ function getDarkModeLightness(db) {
 function setDarkModeLightness(db, lightness) {
   const valid = validateDarkModeLightness(lightness);
   setSetting(db, DARK_MODE_LIGHTNESS_KEY, String(valid));
+  return valid;
+}
+
+// v3.2.26：动态背景特效开关独立保存为 '1'/'0'；缺失或其他取值读回默认（开启）。
+const DARK_MODE_DYNAMIC_BACKGROUND_KEY = 'dark_mode_dynamic_background';
+
+function getDynamicBackgroundEnabled(db) {
+  const raw = getSetting(db, DARK_MODE_DYNAMIC_BACKGROUND_KEY);
+  return normalizeDynamicBackgroundEnabled(raw === '1' ? true : raw === '0' ? false : null);
+}
+
+function setDynamicBackgroundEnabled(db, enabled) {
+  const valid = validateDynamicBackgroundEnabled(enabled);
+  setSetting(db, DARK_MODE_DYNAMIC_BACKGROUND_KEY, valid ? '1' : '0');
   return valid;
 }
 
@@ -461,6 +477,7 @@ module.exports = {
   getBackgroundConfig,
   getDarkModeSchedule,
   getDarkModeLightness,
+  getDynamicBackgroundEnabled,
   getAutoUpdateEnabled,
   getCurrentModule,
   getEnabledModules,
@@ -477,6 +494,8 @@ module.exports = {
   DARK_MODE_SCHEDULE_KEY,
   setDarkModeLightness,
   DARK_MODE_LIGHTNESS_KEY,
+  setDynamicBackgroundEnabled,
+  DARK_MODE_DYNAMIC_BACKGROUND_KEY,
   setAutoUpdateEnabled,
   setCurrentModule,
   setEnabledModules,

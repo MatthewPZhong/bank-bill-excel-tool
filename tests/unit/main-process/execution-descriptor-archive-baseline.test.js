@@ -107,6 +107,8 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'settings:acknowledge-release-notes', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17 外观设置：深色模式深浅度
   { batchPolicy: 'exclude', channel: 'settings:set-dark-mode-lightness', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.26 外观设置：动态背景特效开关
+  { batchPolicy: 'exclude', channel: 'settings:set-dynamic-background', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:discard-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -257,9 +259,9 @@ test('v3.2.26 已清空的平盘 23 个基线 channel 与 2 个 action 全部移
 test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
-  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 198 项（167 + 基线后新增 31）。
+  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 199 项（167 + 基线后新增 32）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 198);
+  assert.equal(policies.length, 199);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

@@ -1061,6 +1061,14 @@ class AppDatabase {
     return settingsRepository.setDarkModeLightness(this.db, lightness);
   }
 
+  getDynamicBackgroundEnabled() {
+    return settingsRepository.getDynamicBackgroundEnabled(this.db);
+  }
+
+  setDynamicBackgroundEnabled(enabled) {
+    return settingsRepository.setDynamicBackgroundEnabled(this.db, enabled);
+  }
+
   getAutoUpdateEnabled() {
     return settingsRepository.getAutoUpdateEnabled(this.db);
   }
