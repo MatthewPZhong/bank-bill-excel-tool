@@ -340,7 +340,7 @@ function parent() {
       equal(seedsOf(key).map((item) => item.slice(0, 2)), expectedSeeds, `${label}：余额`);
     };
     const UNFILTERED = [[D30, 1000], [D01, 1015], [D02, 1085]];
-    expectKept('off', '丁', UNFILTERED, '② 未勾选（与改动前一样，见 backlog B208）');
+    expectKept('off', '丁', UNFILTERED, '② 未勾选（与改动前一样，见 backlog B220）');
     expectKept('notDone', '戊', UNFILTERED, '② 1201 没做过');
     expectKept('carried', '己', UNFILTERED, '② 1201 是自动结转');
     expectKept('filterOff', '庚', UNFILTERED, '② 「过滤账单」没勾');

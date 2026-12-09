@@ -777,7 +777,7 @@ class ArchiveCenterController {
         // v3.2.26：平盘批次在存档中心隐藏，没有重试失败附件的入口。附件只登记了元数据、内容没有归档成功的
         //   （建批次 / 追加整体失败，或逐文件结果里有失败）不算重放成功：控制器不再继续重放任务终态，
         //   也不在这里静默消费，留给整轮结束后按“重放未完成”丢弃并记日志。
-        //   注意：存档服务建批次时若附件元数据已全部落库，会自行写入任务终态，这里不回滚（见 backlog B213）。
+        //   注意：存档服务建批次时若附件元数据已全部落库，会自行写入任务终态，这里不回滚（见 backlog B219）。
         if (backendResetIds.has(record.id) && replayHasFailedFile(created)) return;
         if (!outboxFilesHaveDurableArtifacts(record, created)) {
           this._warn(
