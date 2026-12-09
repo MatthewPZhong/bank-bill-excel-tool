@@ -96,7 +96,6 @@ const {
   STRUCTURE_RESOURCE_ID: BANK_ACCOUNT_STRUCTURE_RESOURCE_ID,
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
-const { INPUT_STRUCTURES } = require('./main-process/template-resources/input-structures');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -132,15 +131,6 @@ const {
 const {
   createArchiveRuntimeDelegate
 } = require('./main-process/archive-center/archive-runtime-delegate');
-const {
-  createPositionOwnedDeleteSourceResolver,
-  positionDeleteSourceReferences
-} = require('./main-process/archive-center/position-owned-delete-sources');
-const { createPositionReportDeleteProtection } = require('./main-process/position-reconciliation/archive-report-delete-protection');
-const {
-  findArchivedPositionReportArtifact,
-  positionInputFilePlanEvidence
-} = require('./main-process/position-reconciliation/archive-file-plan-evidence');
 const {
   createArchiveStorageRootManager
 } = require('./main-process/archive-center/storage-root-manager');
@@ -219,36 +209,17 @@ const {
 const {
   DUPLICATE_STARTUP_GATE_CONTRACT_VERSION
 } = require('./main-process/duplicate-inbound-match/startup-gate');
-// v3.1.0：平盘资金性质校验（持久化银行/链接侧库 + 严格1:1匹配 + 结果回导确认）。
+// v3.2.26：平盘对账数据处理后端已清空（等待重做），只保留启动时的旧数据清理与遗留存档现场的收口
+//   （changes/v3.2.26/feat/position-backend-reset/spec.md）。
 const {
-  createPositionReconciliationService
-} = require('./main-process/position-reconciliation/service');
+  purgePositionLegacySideDatabase,
+  purgePositionLegacyImportStaging
+} = require('./main-process/position-legacy/data-purge');
 const {
-  PositionReconciliationError
-} = require('./main-process/position-reconciliation/common');
-const { createPositionTaskOwner } = require('./main-process/position-reconciliation/task-owner');
+  createLegacyPositionTerminalRouteRegistration
+} = require('./main-process/archive-center/legacy-position-terminal-route');
 const { createExecutionTaskComposition } = require('./main-process/execution-descriptors/composition');
 const { createPreparedResourceScope } = require('./main-process/task-adapters/prepared-resources');
-const {
-  createPositionRunTaskContract,
-  createPositionSourceImportTaskContract
-} = require('./main-process/position-reconciliation/interactive-task-preflight');
-const {
-  hashFileSha256Async
-} = require('./main-process/position-reconciliation/input-staging');
-const {
-  POSITION_SIDE_DB_CHECKPOINT_SETTING,
-  POSITION_SIDE_DB_BOOTSTRAP_SETTING,
-  POSITION_SIDE_DB_PENDING_SETTING
-} = require('./main-process/position-reconciliation/constants');
-const {
-  discardOutdatedPositionSideDb
-} = require('./main-process/position-reconciliation/store');
-const {
-  authorizePositionImportApply,
-  positionPersistentStagingProtectionPaths,
-  positionReconciliationFailureResult
-} = require('./main-process/position-reconciliation/operation-lifecycle');
 
 // 空闲维护计时器（v3.2.17 起驱动空闲时自动整理主库）
 //   - lastUserActivityTs：renderer 上报的用户最后活动时间（IPC `app:user-activity`）
@@ -456,19 +427,6 @@ const {
 const {
   generateValidateAndPublishPreFundExport
 } = require('./main-process/read-only-exports/pre-fund/managed-export');
-const {
-  POSITION_READ_ONLY_ACTION
-} = require('./main-process/read-only-exports/position/policies');
-const {
-  assertPositionSourceSnapshot,
-  freezePositionSourceSnapshot
-} = require('./main-process/read-only-exports/position/query');
-const {
-  generateValidateAndPublishPositionExport
-} = require('./main-process/read-only-exports/position/managed-export');
-const {
-  settlePositionPublishedMetadata
-} = require('./main-process/read-only-exports/position/settlement');
 const {
   VCC_FINANCIAL_OP_READ_ONLY_ACTION
 } = require('./main-process/read-only-exports/vcc-financial-op/policies');
@@ -828,8 +786,6 @@ let database = null;
 const pendingTemplateImports = createPendingTemplateImportStore();
 let preFundReconciliationService = null;
 let duplicateInboundMatchService = null;
-let positionReconciliationService = null;
-let positionPendingRecoveryPromise = null;
 let vccFinancialOpService = null;
 let appUpdaterService = null;
 let appUpdaterStartupScheduled = false;
@@ -1017,113 +973,6 @@ function assertPreFundEvidenceFresh(expected, locator, templatePath) {
   return assertPreFundSourceSnapshot(current, expected);
 }
 
-async function freezePositionReadOnlyExportSource(service, variant, runId, filters) {
-  await assertManagedExportUsesBuiltinTemplate('position-bank');
-  const reportFiles = variant === 'filtered'
-    ? (await service.resolveRunFilteredReports(Number(runId))).reportFiles.map((item) => ({
-        reportKey: item.reportKey,
-        filePath: item.filePath,
-        sha256: item.sha256,
-        sizeBytes: item.sizeBytes
-      }))
-    : [];
-  return freezePositionSourceSnapshot({
-    store: service.store,
-    templatePath: service.templatePath,
-    variant,
-    runId,
-    filters,
-    reportFiles
-  });
-}
-
-async function assertPositionEvidenceFresh(service, expected, context) {
-  const current = await freezePositionSourceSnapshot({
-    store: service.store,
-    templatePath: service.templatePath,
-    variant: context.variant,
-    runId: expected.runId,
-    filters: context.filters,
-    reportFiles: context.reportFiles
-  });
-  return assertPositionSourceSnapshot(current, expected);
-}
-
-async function executeManagedPositionReadOnlyExport(service, prepared, taskContext) {
-  const stagingRoot = createReadOnlyExportStagingDirectory(
-    taskContext.batchContext,
-    'position'
-  );
-  let preserveStaging = false;
-  try {
-    const generationPlan = createReadOnlyExportGenerationPlan(
-      stagingRoot,
-      taskContext,
-      POSITION_READ_ONLY_ACTION
-    );
-    const assertSourceFresh = () => assertPositionEvidenceFresh(
-      service,
-      prepared.stableRunEvidence,
-      prepared.positionExportContext
-    );
-    const generated = await generateValidateAndPublishPositionExport({
-      runtime: backgroundExecutionRuntimeManager.get(),
-      actionKey: POSITION_READ_ONLY_ACTION,
-      operationKey: taskContext.batchContext.operationKey,
-      taskRunId: taskContext.batchContext.taskRunId,
-      batchContext: taskContext.batchContext,
-      stableRunEvidence: prepared.stableRunEvidence,
-      dbPathOrManagedSource: {
-        kind: 'sqlite',
-        sideDatabasePath: service.store.dbPath,
-        templatePath: service.templatePath,
-        userDataDir: service.userDataDir
-      },
-      generationPlan,
-      context: prepared.positionExportContext,
-      production: true,
-      assertSourceFresh,
-      publisher: (artifacts) => publishReadOnlyExportArtifacts(
-        `position-${prepared.positionExportContext.variant}`,
-        artifacts,
-        taskContext
-      )
-    });
-    prepared.readOnlyExportPublicationTaskIds = [generated.publication.taskId];
-    const published = generated.publication.files[0];
-    const metadata = settlePositionPublishedMetadata({
-      store: service.store,
-      variant: prepared.positionExportContext.variant,
-      runId: generated.summary.runId,
-      onWarning(error) {
-        appendActivityLogEntry({
-          level: 'warning',
-          source: 'main',
-          domain: 'position-read-only-export',
-          message: 'Position 文件发布成功后 exported_at 补写失败',
-          details: [
-            `runId：${generated.summary.runId}`,
-            `原因：${error && error.message ? error.message : String(error)}`
-          ]
-        });
-      }
-    });
-    return {
-      status: 'ok',
-      filePath: published.filePath,
-      runId: generated.summary.runId,
-      rowCount: generated.summary.rowCount,
-      fileName: path.basename(published.filePath),
-      warnings: [...metadata.warnings]
-    };
-  } catch (error) {
-    preserveStaging = shouldPreserveToolboxTemporaryFiles(error);
-    throw error;
-  } finally {
-    if (!preserveStaging) cleanupReadOnlyExportStagingDirectory(stagingRoot);
-  }
-}
-
 async function freezeVccFinancialOpReadOnlyExportSource(service, variant, payload = {}) {
   if (variant === 'import-audit') {
     return freezeVccImportAuditSourceSnapshot({
@@ -1262,23 +1111,9 @@ async function executeManagedVccFinancialOpReadOnlyExport(service, prepared, tas
 }
 const archiveOperationContext = new AsyncLocalStorage();
 const statementSourceReadContext = new AsyncLocalStorage();
-const positionTaskOwner = createPositionTaskOwner({
-  readSetting: (key) => database.getSetting(key),
-  writeSetting: (key, value) => database.setSetting(key, value),
-  settingsAvailable: () => Boolean(database && database.db),
-  getDatabasePath: () => database && database.dbPath,
-  getCurrentService: () => positionReconciliationService,
-  getService: getPositionReconciliationService,
-  getArchiveCenter: () => archiveCenterService,
-  initializeArchiveCenter,
-  getTaskLifecycle: () => archiveTaskLifecycle,
-  getTaskPolicy: (channel) => taskPolicyRegistry.get(channel),
-  supportsArchiveChannel: (channel) => Boolean(
-    archiveOperationTracker && archiveOperationTracker.supportsChannel(channel)
-  )
-});
 const terminalRouteRegistrations = [
-  positionTaskOwner.terminalRegistration,
+  // v3.2.26：平盘后端清空后的遗留终态 route，按通用路径重放并消费，业务收尾为空操作。
+  createLegacyPositionTerminalRouteRegistration(),
   // v3.2.20：已下线模块（Pending / 业务OP）的遗留终态 route 只保留识别；其通知由存档中心原样留给回退旧版。
   ...createRetiredTerminalRouteRegistrations(),
   createPreFundTerminalRouteRegistration({ getService: getPreFundReconciliationService })
@@ -1333,9 +1168,7 @@ const idleLinkedTableRetention = createIdleLinkedTableRetentionController({
 const taskPolicyRegistry = createTaskPolicyRegistry();
 const executionTaskComposition = createExecutionTaskComposition({
   terminalRoutes: terminalRouteRegistrations,
-  positionOwner: positionTaskOwner,
-  acknowledgeReceipts: acknowledgeToolboxPublicationReceipts,
-  reportArchiveFailure
+  acknowledgeReceipts: acknowledgeToolboxPublicationReceipts
 });
 const { taskAdapterRegistry, terminalRouteRegistry } = executionTaskComposition;
 // Recovery adapter 只能消费这个启动期 frozen exact host。先一次性冻结 binding authority，
@@ -6318,17 +6151,6 @@ async function resolveTemplateResourceFileForRead(resourceId) {
 
 // 缓存读取类模板（FundType 枚举、网关表头）的当前取值：用户版本返回导入时在检查 Worker 中解析的取值，主进程不解析用户文件；
 //   内置或服务不可用时返回 builtin，由调用方沿用原路径逻辑读取随包文件。
-// 平盘链接原始表各来源类型的当前导入识别结构（设置 → 模板文件）。
-async function resolvePositionSourceStructures() {
-  const service = getTemplateResourceService();
-  const structures = {};
-  for (const resourceId of Object.keys(INPUT_STRUCTURES)) {
-    const spec = INPUT_STRUCTURES[resourceId];
-    if (spec.group === 'position-sources') structures[spec.moduleKey] = await service.currentInputStructure(resourceId);
-  }
-  return structures;
-}
-
 async function resolveTemplateResourceValues(resourceId) {
   try {
     return await getTemplateResourceService().currentRuntimeValues(resourceId);
@@ -6487,19 +6309,6 @@ function readToolboxRecoveryBatchIds(userDataDir) {
   return { batchIds: [...batchIds], sweepUnsafe: false };
 }
 
-async function recoverPositionPendingBeforeInterruptedSweep() {
-  const raw = positionTaskOwner.readPositionPendingRaw();
-  if (!raw) return null;
-  // Service 初始化会核 side-db checkpoint、persist append intent，并以同一 pending 原批次收口。
-  try {
-    getPositionReconciliationService();
-    return await positionPendingRecoveryPromise;
-  } catch (error) {
-    error.blocksArchiveStartup = true;
-    throw error;
-  }
-}
-
 function recoverPreFundRunsBeforeInterruptedSweep() {
   if (!archiveCenterService) {
     throw new Error('前置资金 run Archive 恢复依赖尚未就绪');
@@ -6536,14 +6345,8 @@ function reconcileVccImportArchiveBeforeRetentionCleanup() {
 
 function protectedInterruptedTaskBatchIds() {
   const batchIds = new Set();
+  // v3.2.26：平盘后端清空后不再有平盘恢复责任，其进行中的遗留批次不受保护、由通用扫尾标为中断。
   const taskRunIds = [];
-  try {
-    const protection = positionTaskOwner.protectedInterruptedTasks();
-    protection.batchIds.forEach((id) => batchIds.add(id));
-    taskRunIds.push(...protection.taskRunIds);
-  } catch (error) {
-    return { batchIds: [...batchIds], taskRunIds, sweepUnsafe: true, error };
-  }
   const toolboxProtection = readToolboxRecoveryBatchIds(app.getPath('userData'));
   if (toolboxProtection.sweepUnsafe === true) {
     return {
@@ -6587,38 +6390,12 @@ function initializeArchiveCenter() {
       database: database.db,
       rootDir,
       resolveRetentionDays: (moduleId) => resolveRetentionDays(database, moduleId),
-      opener: (filePath) => shell.openPath(filePath),
-      onSourceReleased: positionTaskOwner.cleanupPositionArchiveSourcePaths
+      opener: (filePath) => shell.openPath(filePath)
     });
     service.runDeleteWithOwnerGuard = (batchId, operation, options) => (
       archiveCenterService.runDeleteWithOwnerGuard(batchId, operation, options)
     );
-    service.resolveOwnedDeleteSources = createPositionOwnedDeleteSourceResolver({
-      userDataPath: path.dirname(database.dbPath),
-      reportReferenceProvider: createPositionReportDeleteProtection({
-        userDataPath: path.dirname(database.dbPath),
-        getExpectedCheckpoint: () => database.getSetting(POSITION_SIDE_DB_CHECKPOINT_SETTING)
-          || database.getSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING)
-      }),
-      protectedPathProvider: async ({ batch, artifacts }) => {
-        // 在记录层排除本批次，不能从路径集合删元素，否则会漏掉其他批次的同路径引用。
-        const references = positionDeleteSourceReferences(service.repository, batch.id, artifacts);
-        const protectedPaths = positionPersistentStagingProtectionPaths(
-          references.protectedPaths.concat(archiveOutbox.listSourcePaths()),
-          positionTaskOwner.readPositionPendingOperation()
-        );
-        if (!Array.isArray(protectedPaths)) throw new Error('平盘暂存保护清单不可验证');
-        if (positionReconciliationService) {
-          const activePaths = positionReconciliationService.activeImportStagingPaths();
-          if (!Array.isArray(activePaths)) throw new Error('平盘活动暂存保护清单不可验证');
-          protectedPaths.push(...activePaths);
-        }
-        return {
-          protectedPaths,
-          sharedPaths: references.sharedPaths
-        };
-      }
-    });
+    // v3.2.26：受管源清理适配（平盘导入暂存）随平盘后端清空移除；旧版遗留的删除计划见 batch-delete-plan.js。
     return service;
   };
   const archiveRepository = createArchiveRepository(database.db);
@@ -6657,8 +6434,6 @@ function initializeArchiveCenter() {
     service: runtimeService,
     storageRootManager: archiveStorageRootManager,
     outboxStore: archiveOutbox,
-    onOutboxFlushed: positionTaskOwner.cleanupPositionArchiveSourcePaths,
-    resolveOutboxTerminalIntent: positionTaskOwner.resolvePositionOutboxTerminalIntent,
     terminalRouteRegistry,
     recoverInterruptedTaskOwners: applicationRecoveryCoordinator.archiveOwnerHooks(),
     postOutboxStartupHooks: applicationRecoveryCoordinator.postOutboxHooks(),
@@ -6676,15 +6451,14 @@ function initializeArchiveCenter() {
     },
     showOpenDialog: (options) => showImportOpenDialog('archive-center-retry-source', options),
     showSaveDialog: (options) => dialog.showSaveDialog(mainWindow, options),
-    logWarning: (message, detail) => {
-      appendActivityLogEntry({
-        level: 'warning',
-        source: 'main',
-        domain: 'archive-center',
-        message,
-        details: detail ? [String(detail)] : []
-      });
-    }
+    // 返回是否写入成功：存档中心在不可逆处置（丢弃遗留通知）前据此确认审计记录已落盘。
+    logWarning: (message, detail) => appendActivityLogEntry({
+      level: 'warning',
+      source: 'main',
+      domain: 'archive-center',
+      message,
+      details: detail ? [String(detail)] : []
+    })
   });
   archiveOperationTracker = createArchiveOperationTracker({ sink: archiveCenterService.sink });
   const flowResolver = createBusinessFlowResolver({ archiveService: runtimeService });
@@ -23585,854 +23359,6 @@ function registerDuplicateInboundMatchHandlers() {
   });
 }
 
-async function resolvePositionAnomalyReportReference(report = {}) {
-  const stagedPath = String(report.reportFilePath || '').trim();
-  if (stagedPath) {
-    try {
-      const stat = await fs.promises.stat(stagedPath);
-      const expectedSize = Number(report.reportSizeBytes);
-      const expectedSha256 = String(report.reportSha256 || '').trim().toLowerCase();
-      if (stat.isFile() && Number(stat.size) === expectedSize) {
-        const actual = await hashFileSha256Async(stagedPath);
-        if (actual.sha256 === expectedSha256 && actual.sizeBytes === expectedSize) {
-          return { filePath: stagedPath };
-        }
-      }
-    } catch (_error) {
-      // 导入暂存已回收或无法验证时，继续从锁定的存档批次恢复同一份报告。
-    }
-  }
-  const center = archiveCenterService || initializeArchiveCenter();
-  const repository = center && center.service && center.service.repository;
-  const operationKey = String(report.archiveOperationKey || '').trim();
-  const artifactKey = String(report.reportArtifactKey || '').trim();
-  const batch = repository && operationKey
-    ? repository.getBatchByOperationKey('position-reconciliation-process', operationKey)
-    : null;
-  // 侧库记的是生成报告时的键，存档条目的键由文件计划另行分配：按条目里登记的生成键去找。
-  const artifact = batch
-    ? findArchivedPositionReportArtifact(repository, batch.id, artifactKey)
-    : null;
-  if (!artifact || artifact.status !== 'ready') {
-    throw new PositionReconciliationError(
-      'position-anomaly-report-integrity-invalid',
-      '异常报告暂存已不存在，且存档中心没有可用的审计副本'
-    );
-  }
-  const readonly = await center.service.openReadonlyCopy(artifact.id, {
-    opener: async () => ''
-  });
-  if (!readonly || readonly.ok === false || !readonly.filePath) {
-    throw new PositionReconciliationError(
-      'position-anomaly-report-integrity-invalid',
-      '无法从存档中心恢复异常报告',
-      [readonly && readonly.message ? readonly.message : '存档副本不可用']
-    );
-  }
-  return { filePath: readonly.filePath };
-}
-
-// v3.2.22：平盘侧库换新结构（银行行只存交互字段），旧结构的库不迁移，启动时整体丢弃并解除主库绑定，
-// 之后按全新侧库初始化。必须早于任何读取侧库的入口（service、存档删除保护、启动恢复）。
-function discardOutdatedPositionSideDbAtStartup() {
-  try {
-    // 先解除主库绑定再删旧库：三项写入可重复执行，删除放在最后，任何一步中断后下次启动都会重做。
-    const discarded = discardOutdatedPositionSideDb(path.dirname(database.dbPath), {
-      beforeDelete: () => {
-        database.setSetting(POSITION_SIDE_DB_CHECKPOINT_SETTING, '');
-        database.setSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING, '');
-        database.setSetting(POSITION_SIDE_DB_PENDING_SETTING, '');
-      }
-    });
-    if (!discarded) return;
-    appendActivityLogEntry({
-      level: 'info',
-      source: 'main',
-      domain: 'position-reconciliation-side-db-init',
-      message: '平盘侧库为旧版本结构，已丢弃并将按新结构重建'
-    });
-  } catch (error) {
-    appendActivityLogEntry({
-      level: 'error',
-      source: 'main',
-      domain: 'position-reconciliation-side-db-init',
-      message: '平盘旧版本侧库清理失败',
-      details: [`code=${String(error && error.code ? error.code : 'unknown')}`]
-    });
-  }
-}
-
-function getPositionReconciliationService() {
-  if (!database || !database.db) {
-    throw new Error('数据库尚未初始化，请稍后重试');
-  }
-  if (!positionReconciliationService) {
-    const expectedSideDbCheckpoint = database.getSetting(
-      POSITION_SIDE_DB_CHECKPOINT_SETTING
-    );
-    const pendingSideDbOperation = positionTaskOwner.readPositionPendingRaw();
-    let initialSideDbCheckpoint = null;
-    if (!expectedSideDbCheckpoint) {
-      initialSideDbCheckpoint = database.getSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING);
-      if (!initialSideDbCheckpoint) {
-        initialSideDbCheckpoint = JSON.stringify({
-          identity: randomUUID(),
-          generation: 0,
-          token: randomUUID()
-        });
-        database.setSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING, initialSideDbCheckpoint);
-      }
-    }
-    let service = null;
-    try {
-      service = createPositionReconciliationService({
-        userDataDir: path.dirname(database.dbPath),
-        templatePath: path.join(__dirname, '..', 'assets', '平盘银行对账单.xlsx'),
-        templateSource: getTemplateResourceService().source('position-bank', 'position-reconciliation-process'),
-        resolveSourceStructures: resolvePositionSourceStructures,
-        requireExistingSideDb: Boolean(expectedSideDbCheckpoint),
-        expectedSideDbCheckpoint,
-        expectedPendingOperation: pendingSideDbOperation,
-        initialSideDbCheckpoint,
-        operationTokenProvider: () => {
-          return positionTaskOwner.currentOperationToken();
-        },
-        recordArchiveIntent: (filePaths, role) => {
-          positionTaskOwner.recordPositionArchiveIntentFiles(filePaths, role);
-        },
-        protectedStagingPaths: positionTaskOwner.positionArchivePersistentStagingPaths,
-        positionImportEngine: 'streaming',
-        resolveBankSourceHeaders: async () => bankStatementSourceHeaders(await resolveBankStatementStructure(getTemplateResourceService())),
-        resolveAnomalyReport: resolvePositionAnomalyReportReference,
-        onImportProgress: (progress) => {
-          try {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(
-                'position-reconciliation:import-progress',
-                progress
-              );
-            }
-          } catch (_error) {
-            // Renderer may be closing while the utility process settles.
-          }
-        },
-        // 链接原始表单遍导入：数据已写在未提交的事务里，这里只登记存档意图并给出提交凭证。
-        authorizeStreamingSourceApply: async (preflightReady) => authorizePositionImportApply({
-          preflightReady,
-          currentCheckpoint: service.persistenceCheckpoint(),
-          readPending: positionTaskOwner.readPositionPendingOperation,
-          writePending: positionTaskOwner.writePositionPendingOperation,
-          recordArchiveIntentFiles: positionTaskOwner.recordPositionArchiveIntentFiles
-        })
-      });
-      const checkpoint = service.persistenceCheckpoint();
-      const recovery = positionTaskOwner.recoverPositionArchiveIntent(
-        pendingSideDbOperation ? positionTaskOwner.readPositionPendingOperation() : null,
-        checkpoint,
-        service
-      );
-      positionReconciliationService = service;
-      if (pendingSideDbOperation) {
-        const pending = positionTaskOwner.readPositionPendingOperation();
-        const operationToken = String(pending && pending.operationToken || '');
-        const archiveResult = recovery && recovery.archiveResult;
-        const recoveryTask = archiveResult
-          && archiveResult.code !== 'ARCHIVE_OPERATION_DELETED'
-          ? (archiveCenterService || initializeArchiveCenter()).flushOutbox()
-          : positionTaskOwner.finalizeRecoveredPositionPending(operationToken, {
-              archiveDurable: true,
-              archiveReference: archiveResult && archiveResult.batchId
-                || pending && pending.archiveReference
-                || '',
-              archiveResult
-            });
-        positionPendingRecoveryPromise = Promise.resolve(recoveryTask)
-          .then((result) => {
-            const unresolved = positionTaskOwner.readPositionPendingOperation();
-            if (unresolved && unresolved.operationToken === operationToken) {
-              throw new Error('平盘原任务恢复尚未完成，pending 已保留');
-            }
-            return result;
-          })
-          .catch((error) => {
-            appendActivityLogEntry({
-              level: 'error',
-              source: 'main',
-              domain: 'position-reconciliation-recovery',
-              message: '平盘原任务恢复尚未完成，pending 已保留',
-              details: [error && error.message ? error.message : String(error)]
-            });
-            throw error;
-          });
-        trackArchiveOperationPromise(positionPendingRecoveryPromise);
-      } else {
-        positionTaskOwner.completePositionServiceInitialization(checkpoint);
-      }
-      const initializationResult = service.store
-        && typeof service.store.initializationResult === 'function'
-        ? service.store.initializationResult()
-        : { mode: 'unknown' };
-      appendActivityLogEntry({
-        level: 'info',
-        source: 'main',
-        domain: 'position-reconciliation-side-db-init',
-        message: '平盘侧库初始化完成',
-        details: [`mode=${String(initializationResult.mode || 'unknown')}`]
-      });
-    } catch (error) {
-      // 只记录结构化 code/reason，不写文件路径、账号、订单号或数据库明细。
-      appendActivityLogEntry({
-        level: 'error',
-        source: 'main',
-        domain: 'position-reconciliation-side-db-init',
-        message: '平盘侧库初始化被拒绝',
-        details: [
-          `code=${String(error && error.code ? error.code : 'unknown')}`,
-          `reason=${String(error && error.reason ? error.reason : '未提供结构化校验原因')}`
-        ]
-      });
-      if (service) service.close();
-      throw error;
-    }
-  }
-  return positionReconciliationService;
-}
-
-async function withPositionReconciliationLock(operation, task) {
-  const lock = tryAcquireBankStatementOpLock(`position-reconciliation-${operation}`);
-  if (!lock.acquired) return { status: 'busy', message: lock.message };
-  try {
-    return await task();
-  } catch (error) {
-    return positionReconciliationFailureResult(error);
-  } finally {
-    releaseBankStatementOpLock();
-  }
-}
-
-function positionReconciliationExportName(prefix) {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  const stamp = [
-    now.getFullYear(),
-    pad(now.getMonth() + 1),
-    pad(now.getDate()),
-    pad(now.getHours()),
-    pad(now.getMinutes())
-  ].join('');
-  return `${stamp}_${sanitizeFileName(prefix)}.xlsx`;
-}
-
-function registerPositionReconciliationHandlers() {
-  const sourceImportTaskContract = createPositionSourceImportTaskContract({
-    pickFiles: () => showImportOpenDialog('position-reconciliation-linked-source', {
-      title: '导入链接原始表',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Excel', extensions: ['xlsx', 'xls'] }]
-    }),
-    getService: getPositionReconciliationService,
-    withSourceLock: (task) => withPositionReconciliationLock('source-import', task)
-  });
-  const runTaskContract = createPositionRunTaskContract({
-    getService: getPositionReconciliationService,
-    withRunLock: (task) => withPositionReconciliationLock('run', task),
-    createContextId: randomUUID
-  });
-  ipcMain.handle('position-reconciliation:status', () => {
-    try {
-      return getPositionReconciliationService().status();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:data-manager', () => {
-    try {
-      return getPositionReconciliationService().dataManager();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:linked-manager', () => {
-    try {
-      return getPositionReconciliationService().linkedManager();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:mappings:list', () => {
-    try {
-      return getPositionReconciliationService().listMappings();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  ipcMain.handle(
-    'position-reconciliation:bank:prepare-import',
-    () => withPositionReconciliationLock('bank-import', async () => {
-      const choice = await showImportOpenDialog('position-reconciliation-bank', {
-        title: '导入平盘银行对账单',
-        properties: ['openFile', 'multiSelections'],
-        filters: [{ name: 'Excel', extensions: ['xlsx', 'xls'] }]
-      });
-      if (choice.canceled || !choice.filePaths || choice.filePaths.length === 0) {
-        return { status: 'cancelled' };
-      }
-      return getPositionReconciliationService().prepareBankImport(choice.filePaths);
-    })
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:apply-import',
-    '平盘对账数据处理',
-    '导入银行对账单',
-    {
-      prepare: (_event, token) => {
-        const files = getPositionReconciliationService().bankImportArchiveIntent(token);
-        return {
-          proceed: true,
-          positionArchiveEvidence: Object.freeze({
-            inputs: Object.freeze(files.map((file) => Object.freeze({
-              sourceType: file.sourceType,
-              sha256: file.expectedSha256 || file.sha256,
-              sizeBytes: file.sizeBytes
-            }))),
-            outputs: Object.freeze([])
-          }),
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: files.map((file) => ({
-              filePath: file.filePath,
-              ...positionInputFilePlanEvidence(file),
-              originalName: file.originalName,
-              role: 'input',
-              sourceOperation: 'position-reconciliation:bank:apply-import'
-            })),
-            outputs: []
-          },
-          // 任务未接管就结束时回滚等待中的导入，释放侧库写锁。
-          onAbandon: () => getPositionReconciliationService().abandonPreparedBankImport(token)
-        };
-      },
-      execute: async (_event, _prepared, taskContext, token) => {
-        const result = await withPositionReconciliationLock('bank-import-apply', () => {
-          return getPositionReconciliationService().applyBankImport(
-            token,
-            taskContext.batchContext,
-            taskContext.fileEvidence.filePlan.inputs.map((item) => item.filePath)
-          );
-        });
-        // 模块锁被占时 applyBankImport 没有执行：同样要回滚等待中的导入。此时存档清单已登记这些暂存文件，
-        // 导入进程只回滚事务、不删暂存；文件留给本任务的存档结算，结算后由收尾流程回收。
-        if (result && result.status === 'busy') {
-          await getPositionReconciliationService().abandonPreparedBankImport(token);
-        }
-        return result;
-      }
-    },
-    {
-      // 导入进程在上一步（选择文件）已经开着未提交的事务等确认。确认这一步无论在哪里结束——
-      // 包括 prepare 之前的 Recovery Hold 检查就被拒、此时 onAbandon 还没登记——只要令牌没有被
-      // applyBankImport 用掉，就按令牌回滚并释放侧库写锁；令牌已用掉时这里什么都不做。
-      afterInvocation: async (_event, token) => {
-        if (!positionReconciliationService) return;
-        await positionReconciliationService.abandonPreparedBankImport(token);
-      }
-    }
-  );
-
-  ipcMain.handle('position-reconciliation:bank:cancel-import', async () => {
-    try {
-      return await getPositionReconciliationService().cancelBankImport();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:source:prepare-import',
-    '平盘对账数据处理',
-    '导入链接原始表',
-    sourceImportTaskContract
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:source:apply-import',
-    '平盘对账数据处理',
-    '导入链接原始表',
-    {
-      prepare: (_event, token) => {
-        const files = getPositionReconciliationService().sourceImportArchiveIntent(token);
-        return {
-          proceed: true,
-          positionArchiveEvidence: Object.freeze({
-            inputs: Object.freeze(files.map((file) => Object.freeze({
-              sourceType: file.sourceType,
-              sha256: file.expectedSha256 || file.sha256,
-              sizeBytes: file.sizeBytes
-            }))),
-            outputs: Object.freeze([])
-          }),
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: files.map((file) => ({
-              filePath: file.filePath,
-              ...positionInputFilePlanEvidence(file),
-              originalName: file.originalName,
-              role: 'input',
-              sourceOperation: 'position-reconciliation:source:apply-import'
-            })),
-            outputs: []
-          }
-        };
-      },
-      execute: (_event, _prepared, taskContext, token) => (
-        withPositionReconciliationLock('source-import-apply', () => {
-          return getPositionReconciliationService().applySourceImport(
-            token,
-            taskContext.batchContext,
-            taskContext.fileEvidence.filePlan.inputs.map((item) => item.filePath)
-          );
-        })
-      )
-    }
-  );
-
-  ipcMain.handle('position-reconciliation:source:cancel-import', async (_event, token) => {
-    try {
-      return await getPositionReconciliationService().cancelSourceImport(token);
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle('position-reconciliation:source:export-anomaly', '平盘对账数据处理', '导出异常报告', {
-    async prepare(_event, reportKey) {
-      const service = getPositionReconciliationService();
-      const choice = await dialog.showSaveDialog(mainWindow, {
-        title: '导出链接原始表异常数据',
-        defaultPath: service.defaultAnomalyReportFileName(reportKey),
-        filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-      });
-      if (choice.canceled || !choice.filePath) {
-        return { proceed: false, result: { status: 'cancelled' } };
-      }
-      return {
-        proceed: true,
-        reportKey,
-        filePlan: {
-          version: 1,
-          allocation: 'eager',
-          inputs: [],
-          outputs: [{
-            filePath: choice.filePath,
-            role: 'output',
-            sourceOperation: 'position-reconciliation:source:export-anomaly'
-          }]
-        }
-      };
-    },
-    execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-      'source-anomaly-export',
-      async () => {
-        const result = await getPositionReconciliationService().exportAnomalyReport(
-          prepared.reportKey,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      }
-    )
-  });
-
-  ipcMain.handle('position-reconciliation:import:cancel', async (_event, jobId) => {
-    try {
-      const active = positionTaskOwner.activeOperation();
-      return getPositionReconciliationService().cancelActiveImport(
-        jobId,
-        () => (active ? positionTaskOwner.persistPositionCancellationAccepted(active) : null)
-      );
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:mappings:save',
-    '平盘对账数据处理',
-    '账户映射管理',
-    {
-      execute: (_event, _prepared, taskContext, mappings) => (
-        withPositionReconciliationLock('mapping-save', () => (
-          getPositionReconciliationService().saveMappings(
-            mappings,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:delete',
-    '平盘对账数据处理',
-    '删除银行数据',
-    {
-      execute: (_event, _prepared, taskContext, payload = {}) => (
-        withPositionReconciliationLock('bank-delete', () => (
-          getPositionReconciliationService().deleteBank(
-            payload,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:source:delete',
-    '平盘对账数据处理',
-    '删除链接原始表',
-    {
-      execute: (_event, _prepared, taskContext, payload = {}) => (
-        withPositionReconciliationLock('source-delete', () => (
-          getPositionReconciliationService().deleteSource(
-            payload,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:export',
-    '平盘对账数据处理',
-    '导出银行数据',
-    {
-      async prepare(_event, payload = {}) {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出平盘银行对账单',
-          defaultPath: positionReconciliationExportName('平盘银行对账单'),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          payload,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:bank:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('bank-export', async () => {
-        const result = await getPositionReconciliationService().exportBank(
-          prepared.payload,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:linked:export',
-    '平盘对账数据处理',
-    '导出链接对账表',
-    {
-      async prepare(_event, sourceType, tableName = '平盘链接对账表') {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出链接对账表',
-          defaultPath: positionReconciliationExportName(tableName),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          sourceType,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:linked:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('linked-export', async () => {
-        const result = await getPositionReconciliationService().exportLinked(
-          prepared.sourceType,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:raw:export',
-    '平盘对账数据处理',
-    '导出链接原始表',
-    {
-      async prepare(_event, sourceType, tableName = '链接原始表') {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出链接原始表',
-          defaultPath: positionReconciliationExportName(tableName),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          sourceType,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:raw:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('raw-export', async () => {
-        const result = await getPositionReconciliationService().exportRaw(
-          prepared.sourceType,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run',
-    '平盘对账数据处理',
-    '开始运行',
-    runTaskContract
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run:export',
-    '平盘对账数据处理',
-    '导出文件',
-    {
-      async prepare(_event, payload = {}) {
-        const service = getPositionReconciliationService();
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: payload.differencesOnly ? '导出平盘差异数据' : '导出平盘资金性质校验结果',
-          defaultPath: payload.differencesOnly
-            ? positionReconciliationExportName('平盘资金性质校验差异数据')
-            : service.defaultResultFileName(),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        const useManagedExport = backgroundExecutionRuntimeManager.isProductionEnabled(
-          POSITION_READ_ONLY_ACTION
-        );
-        const filters = {
-          channels: Array.isArray(payload.channels) ? payload.channels : [],
-          regions: Array.isArray(payload.regions) ? payload.regions : [],
-          months: Array.isArray(payload.months) ? payload.months : [],
-          differenceStatuses: Array.isArray(payload.differenceStatuses)
-            ? payload.differenceStatuses
-            : []
-        };
-        const variant = payload.differencesOnly === true ? 'differences' : 'run';
-        const stableSnapshot = useManagedExport
-          ? await freezePositionReadOnlyExportSource(
-              service,
-              variant,
-              payload.runId,
-              filters
-            )
-          : null;
-        const prepared = {
-          proceed: true,
-          payload,
-          useManagedExport,
-          positionExportContext: stableSnapshot && stableSnapshot.context,
-          stableRunEvidence: stableSnapshot && stableSnapshot.evidence,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:run:export'
-            }]
-          },
-          async beforeStart() {
-            if (useManagedExport) {
-              await assertPositionEvidenceFresh(
-                service,
-                stableSnapshot.evidence,
-                stableSnapshot.context
-              );
-            }
-          }
-        };
-        return useManagedExport
-          ? attachReadOnlyExportReceiptAcknowledgement(prepared)
-          : prepared;
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('result-export', async () => {
-        const service = getPositionReconciliationService();
-        if (prepared.useManagedExport) {
-          return executeManagedPositionReadOnlyExport(service, prepared, taskContext);
-        }
-        const { payload } = prepared;
-        const result = await service.exportRun(
-          payload.runId,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath,
-          {
-            differencesOnly: payload.differencesOnly === true,
-            channels: Array.isArray(payload.channels) ? payload.channels : [],
-            regions: Array.isArray(payload.regions) ? payload.regions : [],
-            months: Array.isArray(payload.months) ? payload.months : [],
-            differenceStatuses: Array.isArray(payload.differenceStatuses)
-              ? payload.differenceStatuses
-              : []
-          }
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle('position-reconciliation:run:export-filtered', '平盘对账数据处理', '导出筛选结果', {
-    async prepare(_event, runId) {
-      const service = getPositionReconciliationService();
-      const choice = await dialog.showSaveDialog(mainWindow, {
-        title: '导出平盘资金性质校验过滤数据',
-        defaultPath: service.defaultFilteredResultFileName(runId),
-        filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-      });
-      if (choice.canceled || !choice.filePath) {
-        return { proceed: false, result: { status: 'cancelled' } };
-      }
-      const useManagedExport = backgroundExecutionRuntimeManager.isProductionEnabled(
-        POSITION_READ_ONLY_ACTION
-      );
-      const stableSnapshot = useManagedExport
-        ? await freezePositionReadOnlyExportSource(service, 'filtered', runId, {})
-        : null;
-      const prepared = {
-        proceed: true,
-        runId,
-        useManagedExport,
-        positionExportContext: stableSnapshot && stableSnapshot.context,
-        stableRunEvidence: stableSnapshot && stableSnapshot.evidence,
-        filePlan: {
-          version: 1,
-          allocation: 'eager',
-          inputs: [],
-          outputs: [{
-            filePath: choice.filePath,
-            role: 'output',
-            sourceOperation: 'position-reconciliation:run:export-filtered'
-          }]
-        },
-        async beforeStart() {
-          if (useManagedExport) {
-            await assertPositionEvidenceFresh(
-              service,
-              stableSnapshot.evidence,
-              stableSnapshot.context
-            );
-          }
-        }
-      };
-      return useManagedExport
-        ? attachReadOnlyExportReceiptAcknowledgement(prepared)
-        : prepared;
-    },
-    execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-      'result-filtered-export',
-      async () => {
-        const service = getPositionReconciliationService();
-        if (prepared.useManagedExport) {
-          return executeManagedPositionReadOnlyExport(service, prepared, taskContext);
-        }
-        const result = await service.exportRunFilteredSources(
-          prepared.runId,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      }
-    )
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:run:import-result',
-    '平盘对账数据处理',
-    '导入修改结果',
-    {
-      async prepare(_event, runId) {
-        const choice = await showImportOpenDialog('position-reconciliation-result', {
-          title: '导入修改后的平盘资金性质校验结果',
-          properties: ['openFile'],
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePaths || choice.filePaths.length === 0) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          runId,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [{
-              filePath: choice.filePaths[0],
-              role: 'input',
-              sourceOperation: 'position-reconciliation:run:import-result'
-            }],
-            outputs: []
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-        'result-import',
-        () => getPositionReconciliationService().importRunResult(
-          prepared.runId,
-          taskContext.fileEvidence.filePlan.inputs[0].filePath
-        )
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run:confirm',
-    '平盘对账数据处理',
-    '确认结果',
-    (_event, runId) => withPositionReconciliationLock('result-confirm', () => (
-      getPositionReconciliationService().confirmRun(runId)
-    ))
-  );
-}
-
 // 工具箱🧰（合表 / 拆表）3 个 IPC handler。
 //   行级变换、流式读写和原子发布委托 main-process/toolbox* 模块；本处负责 dialog、IPC 编排、状态反馈和日志。
 //
@@ -26195,7 +25121,6 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerNewAccountHandlers();
   registerPreFundReconciliationHandlers();
   registerDuplicateInboundMatchHandlers();
-  registerPositionReconciliationHandlers();
   registerToolboxHandlers();
   markStartupMetric(STARTUP_METRIC_MARKS.handlersReady);
 }
@@ -26301,7 +25226,6 @@ async function initializeBackgroundExecutionRecovery() {
   applicationRecoveryCoordinator = createApplicationRecoveryComposition({
     platform: coordinator,
     recoverPreFundRuns: recoverPreFundRunsBeforeInterruptedSweep,
-    recoverPosition: recoverPositionPendingBeforeInterruptedSweep,
     recoverToolboxVccPublications: recoverToolboxPublicationsAtStartup,
     recoverVccImportTerminal: recoverVccImportBeforeInterruptedSweep,
     reconcileVccImportLineage: reconcileVccImportArchiveBeforeRetentionCleanup
@@ -26407,6 +25331,10 @@ function assertTaskPolicyNotHeld(policy, prepared = null) {
   }
 }
 
+function logPositionLegacyPurge({ level, message, details }) {
+  appendActivityLogEntry({ level, source: 'main', domain: 'position-legacy-purge', message, details });
+}
+
 async function initializeApplication() {
     const dataPath = path.join(app.getPath('userData'), 'tool-data.sqlite');
     // v3.2.14：主库此前不存在即全新安装，「更新说明」不弹出。
@@ -26416,7 +25344,13 @@ async function initializeApplication() {
     recoverVccStorageMigration({ journalPath: vccStorageMigrationJournalPath() });
     database = new AppDatabase(dataPath);
     database.init({ onStartupPhase: recordStartupPhase });
-    discardOutdatedPositionSideDbAtStartup();
+    // v3.2.26：平盘后端已清空，删除旧版平盘侧库并清空其设置键（先于任何存档或恢复入口）。失败只记日志，下次启动重试。
+    purgePositionLegacySideDatabase({
+      userDataDir: path.dirname(database.dbPath),
+      readSetting: (key) => database.getSetting(key),
+      writeSetting: (key, value) => database.setSetting(key, value),
+      log: logPositionLegacyPurge
+    });
     darkModeScheduler = createDarkModeScheduler({
       readSchedule: () => database.getDarkModeSchedule(),
       writeSchedule: (config) => database.setDarkModeSchedule(config),
@@ -26454,6 +25388,11 @@ async function initializeApplication() {
       applicationRecoveryCoordinator.failArchiveInitialization(error);
       throw error;
     }
+    // v3.2.26：存档中心初始化（含遗留终态通知重放）成功后，再删除旧版平盘导入暂存目录：重放可能读取其中的文件。
+    purgePositionLegacyImportStaging({
+      userDataDir: path.dirname(database.dbPath),
+      log: logPositionLegacyPurge
+    });
     // Controller 会保留 owner 批次并继续扫尾其它孤儿；Toolbox 固定恢复根损坏
     // 仍沿用既有 fail-closed 启动合同，不能放行新的工具箱任务。
     if (toolboxStartupRecoveryError) throw toolboxStartupRecoveryError;
@@ -26929,11 +25868,6 @@ async function prepareApplicationForQuit(options = {}) {
       clearTimeout(archiveDrainTimer);
     }
 
-    if (positionReconciliationService) {
-      positionTaskOwner.syncPositionReconciliationCheckpoint();
-      positionReconciliationService.close();
-      positionReconciliationService = null;
-    }
     if (vccFinancialOpService) {
       await vccFinancialOpService.terminate();
       vccFinancialOpService = null;

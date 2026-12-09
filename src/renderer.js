@@ -685,12 +685,8 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
 
 const positionReconciliationUI = window.__positionReconciliation
   ? window.__positionReconciliation.createPositionReconciliationUI({
-      api: window.desktopApi && window.desktopApi.positionReconciliation,
       panel: elements.positionReconciliationModulePanel,
-      openModal,
-      closeModal,
       createAlertDialog,
-      createConfirmDialog,
       modalHost,
       modalBridge
     })
@@ -2151,50 +2147,6 @@ async function applyFullInfo(info) {
   } else if (info.previewModal === 'position-reconciliation-panel') {
     setTimeout(() => {
       applyPositionReconciliationPanelPreviewState();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-data-manager') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewDataManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-differences') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewDifferenceManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-linked-manager') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewLinkedManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-raw-sources') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewRawSourceDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-source-delete') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewSourceDeleteDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-run-scope') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewRunScopeDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-result') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewResultDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-account-mapping') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewMappingDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-progress') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('importing');
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-stopping') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('stopping');
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-committing') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('committing');
     }, 120);
   } else if (info.previewModal === 'scenario-config-c4-gateway') {
     setTimeout(() => {

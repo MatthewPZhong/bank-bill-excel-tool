@@ -435,9 +435,6 @@ jobs:
           & .\node_modules\electron\dist\electron.exe --test tests/unit/main-process/background-execution/carrier-observation.test.js tests/unit/main-process/toolbox-background-generation.test.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Windows SQLite teardown regression
-        run: node --test tests/unit/main-process/position-reconciliation-filtered-source-report.test.js
-
       - name: Verify main panel alignment
         run: npm run verify:main-panel-alignment
 

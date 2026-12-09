@@ -89,28 +89,6 @@
       "runtimeRouteEnabled": false
     },
     {
-      "actionKey": "position:export-run",
-      "capabilityStatus": "runtime-policy",
-      "legacyTaskKeys": [
-        "position-reconciliation:run:export",
-        "position-reconciliation:run:export-filtered"
-      ],
-      "handlerRoute": "legacy-main",
-      "runtimeRouteEnabled": false
-    },
-    {
-      "actionKey": "position:import",
-      "capabilityStatus": "runtime-policy",
-      "legacyTaskKeys": [
-        "position-reconciliation:bank:apply-import",
-        "position-reconciliation:run:import-result",
-        "position-reconciliation:source:apply-import",
-        "position-reconciliation:source:prepare-import"
-      ],
-      "handlerRoute": "legacy-main",
-      "runtimeRouteEnabled": false
-    },
-    {
       "actionKey": "pre-fund:bank-import",
       "capabilityStatus": "legacy-only",
       "legacyTaskKeys": [
@@ -413,42 +391,6 @@
       "managedCapabilityRoute": false
     },
     {
-      "actionKey": "position:export-run",
-      "legacyTaskKey": "position-reconciliation:run:export",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
-      "actionKey": "position:export-run",
-      "legacyTaskKey": "position-reconciliation:run:export-filtered",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
-      "actionKey": "position:import",
-      "legacyTaskKey": "position-reconciliation:bank:apply-import",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
-      "actionKey": "position:import",
-      "legacyTaskKey": "position-reconciliation:run:import-result",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
-      "actionKey": "position:import",
-      "legacyTaskKey": "position-reconciliation:source:apply-import",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
-      "actionKey": "position:import",
-      "legacyTaskKey": "position-reconciliation:source:prepare-import",
-      "routeKind": "legacy-main",
-      "managedCapabilityRoute": false
-    },
-    {
       "actionKey": "pre-fund:bank-import",
       "legacyTaskKey": "pre-fund-reconciliation:import-bank",
       "routeKind": "legacy-main",
@@ -672,14 +614,6 @@
         "evidence": "legacy-task-policy-registration"
       },
       {
-        "actionKey": "position:export-run",
-        "evidence": "legacy-task-policy-registration"
-      },
-      {
-        "actionKey": "position:import",
-        "evidence": "legacy-task-policy-registration"
-      },
-      {
         "actionKey": "pre-fund:bank-import",
         "evidence": "legacy-task-policy-registration"
       },
@@ -828,14 +762,6 @@
       {
         "actionKey": "new-account:save-as",
         "authority": "runtime-policy-required"
-      },
-      {
-        "actionKey": "position:export-run",
-        "authority": "runtime-policy-required"
-      },
-      {
-        "actionKey": "position:import",
-        "authority": "legacy-task-policy"
       },
       {
         "actionKey": "pre-fund:bank-import",
@@ -988,14 +914,6 @@
         "owner": "canonical-action-inventory-v1"
       },
       {
-        "actionKey": "position:export-run",
-        "owner": "canonical-action-inventory-v1"
-      },
-      {
-        "actionKey": "position:import",
-        "owner": "canonical-action-inventory-v1"
-      },
-      {
         "actionKey": "pre-fund:bank-import",
         "owner": "canonical-action-inventory-v1"
       },
@@ -1143,14 +1061,6 @@
       },
       {
         "actionKey": "new-account:save-as",
-        "registration": "runtime-policy"
-      },
-      {
-        "actionKey": "position:export-run",
-        "registration": "runtime-policy"
-      },
-      {
-        "actionKey": "position:import",
         "registration": "runtime-policy"
       },
       {
@@ -1311,16 +1221,6 @@
       {
         "actionKey": "new-account:save-as",
         "inspectorKey": "inspector.new-account:save-as",
-        "fallback": null
-      },
-      {
-        "actionKey": "position:export-run",
-        "inspectorKey": "inspector.position:export-run",
-        "fallback": null
-      },
-      {
-        "actionKey": "position:import",
-        "inspectorKey": "inspector.position:import",
         "fallback": null
       },
       {
@@ -1511,16 +1411,6 @@
         "fallback": null
       },
       {
-        "actionKey": "position:export-run",
-        "publisherKey": "publisher.position:export-run",
-        "fallback": null
-      },
-      {
-        "actionKey": "position:import",
-        "publisherKey": null,
-        "fallback": null
-      },
-      {
         "actionKey": "pre-fund:bank-import",
         "publisherKey": null,
         "fallback": "legacy-task-policy"
@@ -1658,9 +1548,9 @@
     ]
   },
   "counts": {
-    "actionCount": 39,
-    "legacyPairCount": 45,
-    "runtimePolicyCount": 25,
+    "actionCount": 37,
+    "legacyPairCount": 39,
+    "runtimePolicyCount": 23,
     "legacyOnlyCount": 12,
     "platformCanaryCount": 2
   }

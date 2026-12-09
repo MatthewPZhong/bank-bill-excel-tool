@@ -13,7 +13,6 @@ const {
 const {
   createRetiredTerminalRouteRegistrations, RETIRED_TERMINAL_ROUTES
 } = require('../../../src/main-process/archive-center/retired-terminal-routes');
-const { createPositionTaskOwner } = require('../../../src/main-process/position-reconciliation/task-owner');
 
 function context(taskRunId = 'original-task') {
   return { taskRunId, taskKey: 'test:run', moduleId: 'test', parentRunId: 'original-parent',
@@ -23,6 +22,8 @@ function operationRecord(taskRunId = 'original-task') {
   return { payload: { owner: { version: 1, kind: 'operation', operationContext: context(taskRunId) } } };
 }
 
+// v3.2.26 平盘后端清空：position-reconciliation 改为遗留 route（normalizer 与旧版同形，finalize 为空操作），
+//   空操作收尾的断言见 position-backend-reset-registrations.test.js；这里只保留两类 route 共用的规范化合同。
 for (const [route, field, label] of [
   ['position-reconciliation', 'operationToken', 'Position'],
   ['pre-fund-run', 'taskRunId', 'Pre-fund']
@@ -127,23 +128,4 @@ test('已下线模块的遗留 route 同形规范化、缺身份不抛错，fina
     await assert.rejects(registry.createAfterTerminal(normalized)({ context: context(), terminalStatus: 'failed' }),
       { code: 'ARCHIVE_RETIRED_TERMINAL_ROUTE_RETAINED' });
   }
-});
-
-test('Position registry 保留 token/owner 与历史无 owner 批次检查，已清 pending 重放幂等', async () => {
-  let pending = null;
-  const owner = createPositionTaskOwner({
-    settingsAvailable: () => true,
-    readSetting: () => pending ? JSON.stringify(pending) : '',
-    writeSetting() { throw new Error('拒绝分支不能改设置'); }
-  });
-  const registry = createTerminalRouteRegistry([owner.terminalRegistration]);
-  const route = { route: 'position-reconciliation', operationToken: 'original-task' };
-  const record = { payload: { ...operationRecord().payload, metadata: { positionOperationToken: 'original-task' } } };
-  await registry.finalize({ route, record });
-  await registry.finalize({ route, record });
-  await assert.rejects(registry.finalize({ route, record: { payload: { metadata: { positionOperationToken: 'wrong-task' } } } }), /路由与 outbox 身份不一致/);
-  pending = { operationToken: 'original-task', owner: operationRecord().payload.owner };
-  await assert.rejects(registry.finalize({ route, record: { payload: { ...record.payload,
-    owner: operationRecord('wrong-task').payload.owner } } }), /owner 与 pending/);
-  await assert.rejects(registry.finalize({ route, record: { payload: { metadata: record.payload.metadata, targetBatchId: 1 } } }), /目标批次与 pending/);
 });

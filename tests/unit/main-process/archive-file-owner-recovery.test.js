@@ -234,9 +234,10 @@ test('旧批次重新 reserve 和 schema 幂等升级均不补造无后处理责
   /终态收口凭证缺少实例或终态/);
 });
 
-// 通用 batch 型文件任务的原 owner 中断与恢复（v3.2.20 前借用收单对账通道，模块下线后改用平盘结果回导通道）。
+// 通用 batch 型文件任务的原 owner 中断与恢复（v3.2.20 前借用收单对账通道，模块下线后改用平盘结果回导通道；
+//   v3.2.26 平盘后端清空后改用前置资金银行导入通道，同为 eager 文件任务）。
 async function interruptedBatchFixture(t) {
-  const f = await fixture(t, 'eager', { channel: 'position-reconciliation:run:import-result' });
+  const f = await fixture(t, 'eager', { channel: 'pre-fund-reconciliation:import-bank' });
   await assert.rejects(f.run({ boundary: 'running' }), { code: 'SIMULATED_CRASH' });
   await f.controller.initialize();
   const owner = f.owner();

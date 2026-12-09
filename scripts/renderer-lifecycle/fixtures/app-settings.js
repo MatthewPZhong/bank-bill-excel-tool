@@ -45,7 +45,8 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
       });
       window.fixtureSettings = window.__appSettingsDialogs.createAppSettingsDialogs({
         api: fixtureSettingsApi, modalBridge: fixtureBridge,
-        modules: { bankStatementProcess: {id:'bank-statement-process',name:'资金对账'}, vccFinancialOp:{id:'vcc-financial-op',name:'VCC'} },
+        modules: { bankStatementProcess: {id:'bank-statement-process',name:'资金对账'}, vccFinancialOp:{id:'vcc-financial-op',name:'VCC'},
+          positionReconciliation: {id:'position-reconciliation-process',name:'平盘对账数据处理'} },
         ui: { escapeHtml, createConfirmDialog: fixtureDialogs.createConfirmDialog,
           getDarkModeController: () => null, mountAppearanceSettings: () => null,
           applyAppUpdateActionResult() {}, applyAppUpdateStatus() {}, getAppUpdateStatus:()=>({}),
@@ -258,6 +259,26 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
     await js(`new Promise(resolve => setTimeout(resolve, 10))`);
     assert.equal(await js(`document.getElementById('modalRoot').children.length`), 1);
     await js(`deferredRetention.shift()(); fixtureHost.dispose()`);
+  });
+
+  // v3.2.26：平盘仍在主菜单的模块清单里，但后端已清空、历史批次隐藏，存档的模块筛选与期限模块清单都不列出它。
+  await test('后端已清空的平盘不出现在存档的模块筛选和期限模块清单里', async () => {
+    await setup({ selectBatch: false });
+    const visible = ['', 'bank-statement-process', 'vcc-financial-op', 'toolbox'];
+    const options = selector => js(`Array.from(settingsOverlay.querySelector('${selector}').options, option => option.value)`);
+    assert.deepEqual(await options('[data-filter="module"]'), visible);
+    await js(`
+      fixtureApi.getSettings=async()=>({status:'success',settings:{retentionDays:null,retentionDaysByModule:{}}});
+      settingsOverlay.querySelector('[data-tab="data"]').click();
+    `);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.deepEqual(await options('[data-role="archive-retention-module"]'), visible, '主进程未返回模块清单时的兜底清单');
+    // 批次列表刷新后重建筛选项，仍不包含平盘。
+    await js(`settingsOverlay.querySelector('[data-tab="archive"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    assert.deepEqual(await options('[data-filter="module"]'), visible);
+    assert.equal(await js(`fixtureSettings.createArchiveCenterPreviewApi().getSettings().then(result => result.settings.retentionModules.map(item => item.id).includes('position-reconciliation-process'))`), false);
+    await js('fixtureHost.dispose()');
   });
 
   await test('首次载入以永久占位，成功读取后继承永久，返回重进不写入设置', async () => {

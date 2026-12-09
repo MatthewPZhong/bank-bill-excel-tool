@@ -1,7 +1,8 @@
 'use strict';
 
 // 通过实际 Main 公共函数和真实 adapter 验证迁移合同，lifecycle/domain owner 使用边界夹具。
-// Position 的 deferred/legacy 用例是兼容能力夹具（Position 没有这些生产 taskKey）；
+// v3.2.26 平盘后端清空：平盘适配器已移除，通用合同改用前置资金对账（passthrough）作样例；
+//   其中 deferred/legacy 是兼容能力夹具（前置资金没有这些生产 taskKey）。
 // 生产 deferred 动作（新开账户生成、月度余额装配）见文件末尾，用 Main 中的真实 prepare。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,47 +13,61 @@ const acorn = require('acorn');
 const {
   createTaskPolicyRegistry
 } = require('../../../src/main-process/execution-descriptors/composition');
+const { createTerminalRouteRegistry } = require('../../../src/main-process/archive-center/terminal-route-registry');
+const {
+  createPreFundTerminalRouteRegistration, preFundRunTerminalRoute
+} = require('../../../src/main-process/pre-fund-archive-lineage');
 const { createArchiveAwareOperationHarness } = require('../../helpers/archive-aware-operation-harness');
 
-const positionFile = createTaskPolicyRegistry().require('position-reconciliation:bank:export');
+const preFundFile = createTaskPolicyRegistry().require('pre-fund-reconciliation:export');
 const cases = [
-  { name: 'eager', channel: positionFile.channel, method: 'runFileTask' },
-  { name: 'deferred 兼容能力', channel: positionFile.channel, method: 'runDeferredFileTask',
-    policy: { ...positionFile, allocation: 'deferred' } },
-  { name: 'no-file', channel: 'position-reconciliation:run', method: 'runOperationOnly' },
-  { name: 'legacy 兼容能力', channel: positionFile.channel, method: 'run', legacy: true }
+  { name: 'eager', channel: preFundFile.channel, method: 'runFileTask' },
+  { name: 'deferred 兼容能力', channel: preFundFile.channel, method: 'runDeferredFileTask',
+    policy: { ...preFundFile, allocation: 'deferred' } },
+  { name: 'no-file', channel: 'pre-fund-reconciliation:run', method: 'runOperationOnly' },
+  { name: 'legacy 兼容能力', channel: preFundFile.channel, method: 'run', legacy: true }
 ];
 
 for (const scenario of cases) {
   for (const explicit of [false, true]) {
-    test(`Position ${scenario.name} 保留 ${explicit ? '显式 prepared' : '生成 token'} 身份优先级`, async () => {
+    test(`前置资金 ${scenario.name} 保留 ${explicit ? '显式 prepared' : '生命周期生成'} 身份优先级`, async () => {
+      const afterTerminal = () => {};
+      const afterTerminalIntent = preFundRunTerminalRoute('prepared-task');
       const prepared = {
         proceed: true,
         ...(scenario.legacy ? { legacyExistingBatchRecovery: true, recovery: { batchId: 17 } } : {}),
-        ...(explicit ? { taskRunId: 'prepared-task', operationKey: 'prepared-operation' } : {})
+        ...(explicit ? { taskRunId: 'prepared-task', operationKey: 'prepared-operation',
+          afterTerminal, afterTerminalIntent } : {})
       };
       const harness = createArchiveAwareOperationHarness({
         ...scenario,
         runLifecycle: async () => ({ status: 'busy' })
       });
       await harness.run({ prepare: () => prepared, execute: () => assert.fail('仅检查传给生命周期的身份') });
+      assert.equal(harness.lifecycleOptions.length, 1);
       const { method, input } = harness.lifecycleOptions[0];
       assert.equal(method, scenario.method);
-      assert.equal(input.taskRunId, explicit ? 'prepared-task' : 'position-token-fixture');
-      assert.equal(input.operationKey, explicit ? 'prepared-operation'
-        : `position:position-token-fixture:${scenario.channel}`);
-      assert.equal(input.afterTerminalIntent.route, 'position-reconciliation');
-      assert.equal(input.afterTerminalIntent.operationToken, 'position-token-fixture');
+      // passthrough 不自造身份：未显式提供时留空，由 TaskLifecycle 生成。
+      assert.equal(input.taskRunId, explicit ? 'prepared-task' : undefined);
+      assert.equal(input.operationKey, explicit ? 'prepared-operation' : undefined);
+      assert.equal(input.afterTerminalIntent, explicit ? afterTerminalIntent : null);
+      assert.equal(input.afterTerminal, explicit ? afterTerminal : null);
+      assert.equal(input.beforeTerminalSettlement, undefined);
       if (scenario.legacy) {
         assert.equal(input.recovery, prepared.recovery);
         assert.equal(input.filePlanResolver, null);
+      } else if (scenario.method === 'runOperationOnly') {
+        assert.equal(Object.hasOwn(input, 'filePlanResolver'), false);
+      } else {
+        assert.equal(typeof input.filePlanResolver, 'function');
+        assert.equal(input.recovery, undefined);
       }
       assert.equal(harness.counts.business, 0);
     });
   }
 }
 
-test('普通任务直接透传 prepared hooks、身份和 args，不调用 Position admission', async () => {
+test('普通任务直接透传 prepared hooks、身份和 args', async () => {
   const afterTerminal = () => {};
   const afterTerminalIntent = { route: 'pending-run', taskRunId: 'prepared-task' };
   const args = [{ id: 8 }];
@@ -68,29 +83,42 @@ test('普通任务直接透传 prepared hooks、身份和 args，不调用 Posit
   assert.equal(input.args, args);
   assert.equal(input.taskRunId, 'prepared-task');
   assert.equal(input.operationKey, 'prepared-operation');
-  assert.equal(harness.counts.admission, 0);
 });
 
-test('Position finalizer 先执行，prepared afterTerminal 后执行；第一步失败不继续', async () => {
+// v3.2.26 平盘后端清空：原“平盘 finalizer 先于 prepared afterTerminal”的组合随平盘适配器移除。
+//   现存领域终态 hook 都由 prepare 显式给出（与 Main 的 pre-fund-reconciliation:run 入口同形），
+//   这里守护其顺序：三次 gate → 业务 → 领域终态 hook；hook 拒绝时原样抛出且不确认回执。
+test('前置资金 run 的领域终态 hook 经 prepared 透传，业务之后才执行；owner 不一致时原样抛出', async () => {
   const order = [];
-  const error = new Error('pending owner 不匹配');
-  let rejectFinalizer = false;
-  const harness = createArchiveAwareOperationHarness({
-    channel: 'position-reconciliation:run',
-    bindings: { finalizePositionPendingAfterTaskTerminal: async () => {
-      order.push('position');
-      if (rejectFinalizer) throw error;
-    } },
-    runLifecycle: async () => ({ status: 'busy' })
-  });
-  await harness.run({ prepare: () => ({ proceed: true, afterTerminal: () => order.push('prepared') }),
-    execute: () => assert.fail('仅检查接线') });
-  const hook = harness.lifecycleOptions[0].input.afterTerminal;
-  await hook({});
-  assert.deepEqual(order, ['position', 'prepared']);
-  rejectFinalizer = true;
-  await assert.rejects(hook({}), (actual) => actual === error);
-  assert.deepEqual(order, ['position', 'prepared', 'position']);
+  const terminalRoutes = createTerminalRouteRegistry([createPreFundTerminalRouteRegistration({
+    getService: () => ({ acknowledgeRunByTaskRun: (taskRunId) => { order.push(`ack:${taskRunId}`); } })
+  })]);
+  const result = { status: 'ok' };
+  const run = (routeTaskRunId) => {
+    const route = preFundRunTerminalRoute(routeTaskRunId);
+    const harness = createArchiveAwareOperationHarness({
+      channel: 'pre-fund-reconciliation:run',
+      runLifecycle: async (input, { ownerContext, controls }) => {
+        assert.equal(input.afterTerminalIntent, route);
+        await input.beforeStart(ownerContext, controls.fileEvidence);
+        const actual = await input.execute(ownerContext, controls);
+        order.push('terminal');
+        await input.afterTerminal({ context: ownerContext, terminalStatus: 'succeeded' });
+        return actual;
+      }
+    });
+    return harness.run({
+      prepare: () => ({ proceed: true, taskRunId: routeTaskRunId,
+        afterTerminal: terminalRoutes.createAfterTerminal(route), afterTerminalIntent: route }),
+      execute: () => { order.push('business'); return result; }
+    }).then((actual) => ({ actual, harness }));
+  };
+  const { actual, harness } = await run('task-fixture');
+  assert.equal(actual, result);
+  assert.deepEqual(harness.calls, ['gate:1', 'gate:2', 'runOperationOnly', 'gate:3', 'business']);
+  assert.deepEqual(order, ['business', 'terminal', 'ack:task-fixture']);
+  await assert.rejects(run('other-task'), /owner 与 run receipt 不一致/);
+  assert.deepEqual(order, ['business', 'terminal', 'ack:task-fixture', 'business', 'terminal']);
 });
 
 for (const channel of ['toolbox:merge', 'toolbox:split:export',
@@ -120,37 +148,22 @@ test('其他 publication-only 领域仍透传 prepared hook，不扩大公共 re
   assert.equal(harness.lifecycleOptions[0].input.afterTerminal, afterTerminal);
 });
 
-for (const durable of [true, false]) {
-  test(`Position manifest durable=${durable} 时保持结果及清理边界`, async () => {
-    const harness = createArchiveAwareOperationHarness({ channel: positionFile.channel,
-      controls: { fileEvidence: { filePlan: { inputs: [], outputs: [] } },
-        settleArtifacts: async () => ({ durable }) }
-    });
-    const result = { status: 'ok', cleanupPaths: ['/受管暂存/fixture'] };
+// v3.2.26 平盘后端清空：平盘专属的 manifest settlement / 暂存清理用例随适配器删除。
+//   通用口径：passthrough 不介入 settlement（由 TaskLifecycle 负责），业务一旦开始就不再走通用 abandon。
+for (const failure of [null, new Error('业务失败')]) {
+  test(`passthrough 文件任务业务${failure ? '抛错时原样抛出' : '成功时原样返回'}，不做领域 settlement，也不再 abandon`, async () => {
+    const harness = createArchiveAwareOperationHarness({ channel: preFundFile.channel });
+    const result = { status: 'ok', files: [] };
     let abandon = 0;
-    assert.equal(await harness.run({ prepare: () => ({ proceed: true, onAbandon: () => { abandon += 1; } }),
-      execute: () => result }), result);
-    const names = harness.calls.filter((call) => call && call.name).map((call) => call.name);
-    assert.deepEqual(names, durable
-      ? ['position-intent', 'position-outcome', 'position-durable', 'position-cleanup', 'position-finalize']
-      : ['position-intent', 'position-outcome', 'position-incomplete', 'position-finalize']);
+    const pending = harness.run({ prepare: () => ({ proceed: true, onAbandon: () => { abandon += 1; } }),
+      execute: () => { if (failure) throw failure; return result; } });
+    if (failure) await assert.rejects(pending, (actual) => actual === failure);
+    else assert.equal(await pending, result);
+    assert.deepEqual(harness.calls, ['gate:1', 'gate:2', 'runFileTask', 'gate:3', 'business']);
+    assert.equal(harness.lifecycleOptions[0].input.beforeTerminalSettlement, undefined);
     assert.equal(abandon, 0);
   });
 }
-
-test('Position current wrapper 业务与 settlement 双异常保留 settlement 优先，通用 abandon 不接管', async () => {
-  const businessError = new Error('业务失败');
-  const settlementError = new Error('manifest settlement 失败');
-  let abandon = 0;
-  const harness = createArchiveAwareOperationHarness({ channel: positionFile.channel,
-    controls: { fileEvidence: { filePlan: { inputs: [], outputs: [] } },
-      settleArtifacts: async () => { throw settlementError; } }
-  });
-  await assert.rejects(harness.run({ prepare: () => ({ proceed: true, onAbandon: () => { abandon += 1; } }),
-    execute: () => { throw businessError; } }), (actual) => actual === settlementError);
-  assert.equal(abandon, 0);
-  assert.equal(harness.calls.some((call) => call && call.name === 'position-cleanup'), false);
-});
 
 const MAIN_SOURCE = fs.readFileSync(path.resolve(__dirname, '../../../src/main.js'), 'utf8');
 let mainAst = null;

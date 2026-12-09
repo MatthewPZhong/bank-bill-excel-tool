@@ -3,6 +3,9 @@
 // v3.2.20：月度Pending / 月度BU回填 / 业务OP / 收单已下线，移出存档范围；其历史批次原样保留在存档库，
 //   不在存档中心展示、不参与启动扫尾（archive-repository.js RETIRED_BATCH_EXCLUSION_SQL）；已结束的批次照常按生成时
 //   记录的保留期到期清理，仍在运行的旧版现场留给回退旧版。
+// v3.2.26：平盘对账数据处理后端清空，移出存档范围（POSITION 及别名 POSITIONLINK）。模块本身仍在；其历史批次
+//   不在存档中心展示，进行中的现场按通用路径收口，已结束的批次照常到期清理（retired-modules.js BACKEND_RESET_MODULE_IDS）。
+//   重做时在此重新登记。
 const PRIMARY_ARCHIVE_SCOPES = Object.freeze([
   Object.freeze({ id: 'statement-generator', code: 'STATEMENT', name: '网银账单生成', kind: 'primary' }),
   Object.freeze({ id: 'new-account-generator', code: 'NEWACCOUNT', name: '新开账户余额账单生成', kind: 'primary' }),
@@ -11,8 +14,7 @@ const PRIMARY_ARCHIVE_SCOPES = Object.freeze([
   Object.freeze({ id: 'vcc-op-calc', code: 'VCCOP', name: 'VCC业务OP计算', kind: 'primary' }),
   Object.freeze({ id: 'vcc-financial-op', code: 'VCCFINOP', name: 'VCC财务OP校验', kind: 'primary' }),
   Object.freeze({ id: 'pre-fund-reconciliation', code: 'PREFUND', name: '前置资金对账', kind: 'primary' }),
-  Object.freeze({ id: 'duplicate-inbound-match', code: 'DUPINBOUND', name: '重复入金匹配', kind: 'primary' }),
-  Object.freeze({ id: 'position-reconciliation-process', code: 'POSITION', name: '平盘对账数据处理', kind: 'primary' })
+  Object.freeze({ id: 'duplicate-inbound-match', code: 'DUPINBOUND', name: '重复入金匹配', kind: 'primary' })
 ]);
 
 const ARCHIVE_UTILITY_SCOPES = Object.freeze([
@@ -21,8 +23,7 @@ const ARCHIVE_UTILITY_SCOPES = Object.freeze([
 
 const ARCHIVE_SCOPE_ALIASES = Object.freeze({
   LINKED: Object.freeze({ scopeId: 'bank-statement-process', code: 'LINKED' }),
-  PREFUNDTEMP: Object.freeze({ scopeId: 'pre-fund-reconciliation', code: 'PREFUNDTEMP' }),
-  POSITIONLINK: Object.freeze({ scopeId: 'position-reconciliation-process', code: 'POSITIONLINK' })
+  PREFUNDTEMP: Object.freeze({ scopeId: 'pre-fund-reconciliation', code: 'PREFUNDTEMP' })
 });
 
 const VISIBLE_ARCHIVE_SCOPES = Object.freeze([

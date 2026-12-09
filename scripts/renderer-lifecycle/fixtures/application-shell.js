@@ -39,7 +39,6 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         'pre-fund-reconciliation:session-status':{status:'ok',hasBank:false,hasMpt:false,hasResult:false},
         'duplicate-inbound-match:session-status':{status:'ok',hasBank:false,hasBill:false,hasResult:false},
         'vccOpCalc:balance:list-months':[],
-        'position-reconciliation:status':{status:'ok',bank:{rowCount:0},canRun:false,canExport:false,pendingRun:null},
         'vccFinancialOp:run:archived-months':[], 'vccFinancialOp:run:latest-archived':null,
         'linked-table:list':{status:'ok',tables:[]},
         'linked-table:get-retention-settings':{status:'ok',tables:[{tableKey:'gateway-bill',name:'网关对账单表库',defaultRetentionDays:15}],retentionDaysByTable:{'gateway-bill':15}},

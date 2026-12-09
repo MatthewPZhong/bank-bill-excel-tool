@@ -5,7 +5,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const current = require('../../../../src/backend/xlsx/shared-strings-provider');
-const legacy = require('../../../../src/backend/position-reconciliation-import/shared-strings-provider');
+
+// v3.2.26：平盘后端清空，旧入口 backend/position-reconciliation-import/shared-strings-provider.js 随之退役。
+const LEGACY_ENTRY = path.join(__dirname, '../../../../src/backend/position-reconciliation-import/shared-strings-provider.js');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xlsx-sst-contract-'));
@@ -13,12 +15,12 @@ function fixture(t) {
   return path.join(root, 'spill');
 }
 
-test('旧入口的导出和错误 constructor 均指向唯一实现', () => {
-  assert.strictEqual(legacy, current);
+test('旧入口已退役；错误 constructor 的名称、错误码与明细快照保持不变', () => {
+  assert.equal(fs.existsSync(LEGACY_ENTRY), false, '已退役的旧入口不得恢复');
   const lines = ['原始证据'];
   const error = new current.PositionSharedStringsError('读取失败', lines);
   lines.push('后加');
-  assert.ok(error instanceof legacy.PositionSharedStringsError);
+  assert.ok(error instanceof Error);
   assert.equal(error.name, 'PositionSharedStringsError');
   assert.equal(error.code, 'position-import-parser-parity-unproven');
   assert.deepEqual(error.detailLines, ['原始证据']);

@@ -15,11 +15,11 @@
 | `excel-text.js`、`ooxml-namespaces.js`、`number-date.js`、`model.js`、`style-registry.js`、`xlsx-sheet-scanner.js` | 文本、OOXML、日期/数字、模型、样式与 worksheet 扫描；Source/OutputStyleRegistry 均保留 | 不包含业务列映射、数据库、归档或发布策略 |
 | `strict-xml-tokenizer.js` | worksheet 扫描与 `loadToolboxSharedStrings` 的 XML 词法层；事件、命名空间、实体表与严格错误文案对齐 `sax.createStream(true, { xmlns: true })`（v3.2.16 起替换 sax 以提速），差异见文件头。可选快路径钩子让调用方整段接管能证明与逐事件处理等价的标记（工作表的 `<row …>`、简单 `<c>`，共享字符串的简单 `<si><t>`），其余一律回退逐事件路径 | 仅供上述两处热路径；改动须通过 `tests/unit/backend/xlsx/strict-xml-tokenizer.test.js` 的 sax 对照；扩大快路径接管范围须同步 `xlsx-sheet-scanner-fast-path.test.js` 的开 / 关对照（`scanXlsxSheet` 内部选项 `fastPath: false` 仅供该测试） |
 
-允许依赖本目录、Node 标准库、既有 yauzl/sax/jszip；legacy 预检额外允许 `../file-service/common.js` 的错误类。不允许依赖 Position、Toolbox 等业务目录、main-process、数据库或业务 writer/session。不要在本目录增加业务聚合 index。
+允许依赖本目录、Node 标准库、既有 yauzl/sax/jszip；legacy 预检额外允许 `../file-service/common.js` 的错误类。不允许依赖 Toolbox、VCC 等业务目录、main-process、数据库或业务 writer/session。不要在本目录增加业务聚合 index。
 
 ## 预算、关闭和临时资源
 
-Position adaptive 由本域 constants 显式传 64 MiB/8192，保留 preserveSstOnClose，strictClose=false；VCC workbook adaptive 64 MiB/8192、strictClose=false。它们未设置 cacheMaxBytes，不继承 rich 的严格关闭。
+模板文件表头读取（`main-process/template-resources/xlsx-header-reader.js`，v3.2.26 从已删的平盘导入逐字迁入）的 adaptive 由该文件常量显式传 64 MiB/8192，保留 preserveSstOnClose，strictClose=false；VCC workbook adaptive 64 MiB/8192、strictClose=false。它们未设置 cacheMaxBytes，不继承 rich 的严格关闭。
 
 VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、system-op-importer、dataset-writer、review-validator 四点为 64 MiB/8192，未提供 cacheMaxBytes；均由 rich 固定 strictClose=true。覆盖参数及 tempRoot 沿用各业务 adapter，精确配置合同见 [G4 Spec §4](../../../changes/v3.2.10/codex/v3.2.10-shared-xlsx-infrastructure/spec.md)。
 
@@ -31,7 +31,7 @@ VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、s
 
 以下旧路径仅单向转发新实现：
 
-- `xlsx-rich-reader.js`、`position-reconciliation-import/shared-strings-provider.js`。
+- `xlsx-rich-reader.js`。平盘的 `position-reconciliation-import/shared-strings-provider.js` 已随 v3.2.26 平盘后端清空删除，架构配置中标为 retired。
 - `big-table-import/zip-reader.js` 与前述六个 `toolbox-format` 叶子文件。
 
 `toolbox-format/xlsx-pass.js` 仍是 Toolbox 装配，转发既有 workbook/relationship/SST helpers；不能整体退役。`toolbox-format/index.js` 的旧聚合导出保持兼容，生产机制消费者直接引用本目录，Toolbox 业务装配消费者仍引用本域。

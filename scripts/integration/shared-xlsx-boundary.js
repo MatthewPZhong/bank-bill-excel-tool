@@ -1,5 +1,6 @@
 'use strict';
-// 共用 XLSX 基础设施真实文件链路：账单预读、Toolbox 投影、Position/VCC spill（BizOP 候选输出随 v3.2.20 业务OP下线移除）。
+// 共用 XLSX 基础设施真实文件链路：账单预读、Toolbox 投影、模板文件表头读取/VCC spill（BizOP 候选输出随 v3.2.20 业务OP下线移除；
+//   平盘流式导入随 v3.2.26 平盘后端清空移除，其读法保留在模板文件的表头读取里）。
 // fixture 与数据库均在本次独占临时目录；取消后 await close，并通过子进程自然退出检查私有 SST 目录。
 // 普通取消/正常退出不代表 worker 强制 terminate 回收或 Windows/Excel/WPS 验收。
 // 用法：node scripts/integration/shared-xlsx-boundary.js
@@ -14,9 +15,11 @@ const { Linter } = require('eslint');
 const { writeXlsx } = require('../../tests/helpers/flow-statement-xlsx');
 const { readMeaningfulRowsHead } = require('../../src/backend/file-service/readers');
 const { streamToolboxXlsxTables } = require('../../src/main-process/toolbox-format-io');
-const { streamPositionXlsxRows } = require('../../src/backend/position-reconciliation-import/xlsx-reader');
+const {
+  openPositionWorkbook, readPhysicalHeader
+} = require('../../src/main-process/template-resources/xlsx-header-reader');
 const { BANK_STATEMENT_FIELDS } = require('../../src/constants/bank-statement-fields');
-const { BANK_SHEET_NAME } = require('../../src/main-process/position-reconciliation/constants');
+const { BANK_SHEET_NAME } = require('../../src/main-process/template-resources/position-structures');
 const { openWorkbookSheets, streamDetailRows } = require('../../src/backend/vcc-financial-op/workbook-reader');
 const { SOURCE_TYPES, PENDING_HEADERS } = require('../../src/backend/vcc-financial-op/definitions');
 const { openRichWorkbook } = require('../../src/backend/xlsx/rich-workbook');
@@ -57,7 +60,6 @@ function createDeprecatedImportChecker() {
   const deprecatedFiles = new Set([
     ...leafNames.map((name) => `src/backend/toolbox-format/${name}.js`),
     'src/backend/big-table-import/zip-reader.js',
-    'src/backend/position-reconciliation-import/shared-strings-provider.js',
     'src/backend/xlsx-rich-reader.js'
   ].map((file) => path.join(repositoryRoot, file)));
   const assemblyFile = path.join(repositoryRoot, 'src/backend/toolbox-format/xlsx-pass.js');
@@ -154,29 +156,28 @@ async function run() {
       }), { code: 'TOOLBOX_XLSX_CANCELLED' }, 'Toolbox 取消不返回部分成功');
     });
 
-    await group('Position 真实银行行映射、低预算 spill 与取消清理', async () => {
+    await group('模板文件表头读取（原 Position 读法）：真实银行表头、低预算 spill 与取消清理', async () => {
       const file = path.join(root, 'position.xlsx');
       writeSheet(file, BANK_SHEET_NAME, BANK_STATEMENT_FIELDS, [
         { BizId: '000001', BillDate: new Date(2026, 8, 2), Currency: 'USD', 'Credit Amount': 12.5 },
         { BizId: '000002', BillDate: new Date(2026, 8, 3), Currency: 'USD', 'Debit Amount': 2.25 }
       ]);
       const baselineBook = XLSX.readFile(file, { cellDates: true });
-      const baseline = XLSX.utils.sheet_to_json(baselineBook.Sheets[BANK_SHEET_NAME], { defval: '' });
+      const [baseline] = XLSX.utils.sheet_to_json(baselineBook.Sheets[BANK_SHEET_NAME], { header: 1, defval: '' });
       const tempRoot = path.join(root, 'position-sst');
-      const observed = [];
-      const summary = await streamPositionXlsxRows(file, { kind: 'bank', sstTempRoot: tempRoot,
-        sstMemoryBudgetBytes: 1, onRow(value) { observed.push(value); } });
-      equal(observed.map((value) => value.row), baseline, 'Position 对照同 fixture SheetJS 业务值和日期类型');
-      equal(observed.map((value) => value.excelRowNumber), [2, 3], 'Position 原始行号');
-      equal(summary.sharedStringsMode, 'disk', '实际触发 spill');
-      equal(fs.existsSync(tempRoot), false, 'Position 完成后的 spill 清理');
-      const token = { cancelled: false };
-      const cancelledRoot = path.join(root, 'position-cancelled-sst');
-      await rejects(() => streamPositionXlsxRows(file, { kind: 'bank', cancelToken: token,
-        sstTempRoot: cancelledRoot, sstMemoryBudgetBytes: 1,
-        onRow() { token.cancelled = true; }
-      }), { code: 'position-import-cancelled' }, 'Position 错误映射');
-      equal(fs.existsSync(cancelledRoot), false, 'Position 取消后的 spill 清理');
+      const workbook = await openPositionWorkbook(file, { sstTempRoot: tempRoot, sstMemoryBudgetBytes: 1 });
+      try {
+        equal(workbook.sheets.map((sheet) => sheet.name), [BANK_SHEET_NAME], '工作表清单');
+        equal(workbook.sharedStrings.mode, 'disk', '实际触发 spill');
+        equal(fs.existsSync(tempRoot), true, 'spill 目录在读取期间存在');
+        equal(await readPhysicalHeader(workbook, workbook.sheets[0]), baseline.map(String), '表头对照同 fixture SheetJS');
+        const token = { cancelled: true };
+        await rejects(() => readPhysicalHeader(workbook, workbook.sheets[0], token),
+          { code: 'position-import-cancelled' }, '取消错误映射');
+      } finally {
+        await workbook.close();
+      }
+      equal(fs.existsSync(tempRoot), false, '关闭后的 spill 清理');
     });
 
     await group('VCC 真实 Pending 明细保留 key 类型及 shared workbook 关闭责任', async () => {
@@ -234,10 +235,13 @@ async function run() {
       equal(violations, [], '生产路径弃用 API 入边');
       const probe = path.join(sourceRoot, 'backend/shared-xlsx-boundary-probe.js');
       for (const source of [
-        "const { createSharedStringsProvider } = require('./position-reconciliation-import/shared-strings-provider');",
+        "const { openRichWorkbook } = require('./xlsx-rich-reader');",
         "require('./toolbox-format/xlsx-pass').parseWorkbookXml('');",
         "const { parseWorkbookXml } = require('./toolbox-format');"
       ]) equal(check(source, probe).length, 1, '旧 shim/helper/聚合 helper 均被检查拒绝');
+      // v3.2.26：平盘的共享字符串旧入口随平盘后端清空退役，文件不得恢复。
+      equal(fs.existsSync(path.join(sourceRoot, 'backend/position-reconciliation-import/shared-strings-provider.js')), false,
+        '已退役的平盘共享字符串旧入口不存在');
       equal(check("const { openToolboxXlsxPass } = require('./toolbox-format/xlsx-pass');", probe), [], 'Toolbox 业务装配保持合法');
       equal(check("const { parseWorkbookXml } = require('./xlsx/workbook-parts');", probe), [], '公共解析入口保持合法');
     });

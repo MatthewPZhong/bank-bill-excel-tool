@@ -132,32 +132,6 @@
       "legacyAvailable": true
     },
     {
-      "actionKey": "position:export-run",
-      "capabilityStatus": "implemented",
-      "disposition": "managed",
-      "capabilityMode": "thread-single",
-      "adapterKind": "native",
-      "commitKind": "main-settlement",
-      "artifactKind": "single",
-      "resourceProfile": "resource.position:export-run",
-      "handlerRoute": "legacy-main",
-      "runtimeRegistered": true,
-      "legacyAvailable": true
-    },
-    {
-      "actionKey": "position:import",
-      "capabilityStatus": "implemented",
-      "disposition": "managed",
-      "capabilityMode": "utility-process",
-      "adapterKind": "existing-dispatch",
-      "commitKind": "existing-critical-protocol",
-      "artifactKind": "none",
-      "resourceProfile": "resource.position:import",
-      "handlerRoute": "legacy-main",
-      "runtimeRegistered": true,
-      "legacyAvailable": true
-    },
-    {
       "actionKey": "pre-fund:bank-import",
       "capabilityStatus": "legacy-only",
       "disposition": "legacy-preserved",
@@ -510,8 +484,8 @@
     }
   ],
   "counts": {
-    "actionCount": 39,
-    "implementedCount": 25,
+    "actionCount": 37,
+    "implementedCount": 23,
     "legacyOnlyCount": 12,
     "platformCanaryCount": 2
   }

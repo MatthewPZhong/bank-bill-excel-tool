@@ -26,7 +26,6 @@ const fundRecon = require('../fund-recon-worker/execution-descriptor');
 const duplicate = require('../duplicate-inbound-match/execution-descriptor');
 const reconFix = require('../recon-id-fix-service/execution-descriptor');
 const vcc = require('../vcc-financial-op-output/execution-descriptor');
-const position = require('../position-reconciliation/execution-descriptor');
 const legacy = require('./legacy-task-policies');
 
 const ARCHIVE_POLICIES = Object.freeze([
@@ -37,7 +36,6 @@ const ARCHIVE_POLICIES = Object.freeze([
   ...require('../duplicate-inbound-match/archive-task-policies').archivePolicies,
   ...require('../recon-id-fix-service/archive-task-policies').archivePolicies,
   ...require('../vcc-financial-op-output/archive-task-policies').archivePolicies,
-  ...require('../position-reconciliation/archive-task-policies').archivePolicies,
   ...legacy.archivePolicies
 ]);
 
@@ -59,7 +57,7 @@ function registrationsFor(options) {
       ...options.taskContext, policies: ARCHIVE_POLICIES
     });
     const adapterModules = {
-      passthrough: 'legacy-task-policies', 'position-reconciliation': 'position',
+      passthrough: 'legacy-task-policies',
       toolbox: 'toolbox', 'vcc-financial-op': 'vcc-financial-op'
     };
     for (const adapter of taskRegistration.adapters) {
@@ -69,8 +67,10 @@ function registrationsFor(options) {
       registration(adapterModules[binding.adapterId]).taskBindings.push(binding);
     }
     // pending-run / biz-op-run：v3.2.20 已下线模块的遗留终态 route，只保留识别，通知原样留给旧版（archive-center/retired-terminal-routes.js）。
+    // position-reconciliation：v3.2.26 平盘后端清空后的遗留终态 route，按通用路径重放、业务收尾为空操作
+    //   （archive-center/legacy-position-terminal-route.js）。
     const routeModules = {
-      'position-reconciliation': 'position', 'pending-run': 'legacy-task-policies',
+      'position-reconciliation': 'legacy-task-policies', 'pending-run': 'legacy-task-policies',
       'biz-op-run': 'legacy-task-policies', 'pre-fund-run': 'pre-fund'
     };
     if (!Array.isArray(options.taskContext.terminalRoutes)
@@ -86,7 +86,7 @@ function registrationsFor(options) {
   if (options.recoveryContext) {
     const participantModules = {
       'platform-scan': 'legacy-task-policies', 'pre-fund-runs': 'pre-fund',
-      position: 'position', 'toolbox-vcc-publications': 'toolbox',
+      'toolbox-vcc-publications': 'toolbox',
       'vcc-import-terminal': 'vcc-financial-op', 'vcc-import-lineage': 'vcc-financial-op'
     };
     for (const participant of createApplicationRecoveryParticipants(options.recoveryContext)) {
@@ -132,7 +132,6 @@ function composeExecutionDescriptors(options = {}) {
     duplicate.createModuleExecutionDescriptor({ availableParallelism, duplicateStartupGate: options.duplicateStartupGate, registration: registration('duplicate') }),
     reconFix.createModuleExecutionDescriptor({ reconFixJpmDatabasePath: options.reconFixJpmDatabasePath, registration: registration('recon-fix') }),
     vcc.createModuleExecutionDescriptor({ availableParallelism, vccFinancialOpDatabasePath: options.vccFinancialOpDatabasePath, vccFinancialOpAssetsDir: options.vccFinancialOpAssetsDir, registration: registration('vcc-financial-op') }),
-    position.createModuleExecutionDescriptor({ positionImport: options.positionImport, registration: registration('position') }),
     createDescriptor({ moduleId: 'legacy-task-policies', policies: [], mainBindings: [], archivePolicies: legacy.archivePolicies, registration: registration('legacy-task-policies') })
   ];
   // v3.2.20：派发前 hook 仅由调用方显式提供（原 BizOP 关闭观察的缺省拒绝随业务OP下线移除）。

@@ -407,7 +407,7 @@ test('比较基准按运行时口径重新解析当前版本文件：声明范�
 
 test('平盘模板含 Excel 表时拒绝导入；数据验证与条件格式提示按模板范围原样带入', async (t) => {
   const env = setup(t);
-  const { POSITION_BANK_HEADERS } = require('../../../src/main-process/position-reconciliation/constants');
+  const { POSITION_BANK_HEADERS } = require('../../../src/main-process/template-resources/position-structures');
   const withTable = await restyledTemplate('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-table.xlsx'), (workbook) => {
     workbook.getWorksheet('渠道对账单').addTable({
       name: 'ResultTable',

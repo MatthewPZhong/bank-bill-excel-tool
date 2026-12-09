@@ -113,7 +113,7 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
   });
 
   for (const [name, open, preserves] of [
-    ['Position', source('backend/position-reconciliation-import/xlsx-reader').openPositionWorkbook, true],
+    ['模板文件表头读取（原 Position 读法）', source('main-process/template-resources/xlsx-header-reader').openPositionWorkbook, true],
     ['VCC S1', source('backend/vcc-financial-op/workbook-reader').openWorkbookSheets, false]
   ]) {
     await t.test(`${name} 保留 undefined 默认、Number 转换、null 拒绝及本域关闭规则`, async (t) => {

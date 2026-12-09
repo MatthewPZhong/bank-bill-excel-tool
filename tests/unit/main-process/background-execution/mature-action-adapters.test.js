@@ -165,12 +165,9 @@ test('全部 mature action 机器可证 production=false，默认 IPC 仍直达�
   const taskBindings = bindingSnapshot();
   assert.deepEqual(taskBindings[MATURE_ACTION_KEYS.toolboxSplitLarge], ['toolbox:split:export']);
   assert.deepEqual(taskBindings[MATURE_ACTION_KEYS.toolboxPublish], ['toolbox:split:export']);
-  assert.deepEqual(taskBindings[MATURE_ACTION_KEYS.positionImport], [
-    'position-reconciliation:bank:apply-import',
-    'position-reconciliation:run:import-result',
-    'position-reconciliation:source:apply-import',
-    'position-reconciliation:source:prepare-import'
-  ]);
+  // v3.2.26 平盘后端清空：平盘导入的 mature action 已移除，只剩工具箱两条。
+  assert.deepEqual(Object.values(MATURE_ACTION_KEYS).sort(), ['toolbox:publish', 'toolbox:split-large']);
+  assert.equal(Object.keys(taskBindings).some((actionKey) => actionKey.startsWith('position:')), false);
   const projectRoot = path.resolve(__dirname, '../../../..');
   const mainSource = fs.readFileSync(path.join(projectRoot, 'src/main.js'), 'utf8');
   assert.match(mainSource, /dispatchLargeSplit\s*\(/);

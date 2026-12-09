@@ -10,6 +10,7 @@
 | 字段 | 值 |
 |---|---|
 | 当前清单版本 | v38（app v3.1.12 — 网银源文件身份、启动 admission/VCC hold、CNY/CNH 新导入与 Archive 指纹/首次进入维护） |
+| v3.2.26 平盘后端清空 | 2026-12-03（分支 `feat/position-backend-reset`，基线 v3.2.25 合并提交 `35cba8c6`）：清空平盘对账数据处理的后端，模块 id 仍是有效主模块、前端只留主面板占位；移出 `POSITION_RULESET_VERSION`、`POSITION_SIDE_DB_*`、`SOURCE_DISPLAY_ORDER`、`PositionReconciliationStore`、`runPositionSideDbMutation`、`POSITION_SCHEMA_VERSION`、`POSITION_BANK_ROW_FIELDS`、`runPositionFundNatureCheck`；`POSITION_BANK_HEADERS` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS` 改归模板文件；新增 `BACKEND_RESET_MODULE_IDS` / `ARCHIVE_HIDDEN_MODULE_IDS` 与启动清理。依据 `changes/v3.2.26/feat/position-backend-reset/{spec,techdoc}.md`；资金红线项待人工复核。 |
 | v3.2.20 模块下线 | 2026-11-18（分支 `feat/retire-recon-modules`，基线 v3.2.19 合并提交 `466bb6fa`）：下线业务OP数据核对、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验，移出 31 条只属于这些模块的变量；`FLOW_HEADERS` / `VALID_DIRECTION_*` 改归 VCC业务OP计算；`ALL_MODULE_IDS` 补已下线 id 保留规则；空闲定时器、per-月侧库条目按现状更新。已下线模块的主库表、侧库与设置保留不动，见 `changes/v3.2.20/feat/retire-recon-modules/techdoc.md`。清单版本号随正式发版评估 |
 | v38 本轮 review | 2026-08-20（以 `origin/main@ccfa71ffc92bb26bbf47c05efa87740d972cf209` 为基线，覆盖 PR1—PR5 的 25 个生产文件；复核 FilePlan/reader 连续身份、启动 fail-closed、一次 VCC lineage/hold、CNH→CNY 新哈希、Archive 迁移/删除 owner 与 entry maintenance；发布负责人已确认人工验收完成并授权合并） |
 | v38 基线数据 | `docs/analysis/var-reference-stats.md`（340 个 git-tracked JS / 4516 个顶层名称；A-share 660 / A-pair 957 / A-local 2726 / B 1617；报告版本 3.1.12） |
@@ -75,12 +76,12 @@
 ### `freezeWorkerBatchContext`（v3.1.9 新增 Critical，A-share 跨进程协议）
 - 定义：`src/main-process/archive-center/worker-batch-context.js`；由 main、TaskLifecycle、归档恢复和各业务 worker/dispatch 共用
 - 当前合同：只接受并冻结 exact-seven `batchId/batchNumber/taskRunId/taskKey/moduleId/parentRunId/operationKey`；`batchId` 必须为正安全整数，其余六项必须为非空字符串；required 调用缺失时 fail-closed
-- 关联功能：worker 跨线程消息、崩溃后恢复、批次终态回写、输入输出 artifact 登记、VCC/Position/工具箱等任务与原批次的唯一身份（v3.2.20 起 Acquiring/Pending 已下线）；自动统计为 21/53/5，属于真实 A-share
+- 关联功能：worker 跨线程消息、崩溃后恢复、批次终态回写、输入输出 artifact 登记、VCC/工具箱等任务与原批次的唯一身份（v3.2.20 起 Acquiring/Pending 已下线；v3.2.26 起平盘导入随后端清空移除）；自动统计为 21/53/5，属于真实 A-share
 - 变更 review 要点：
   - 增删/改名字段必须同步全部 producer、worker entry、持久 checkpoint/recovery 与 controller；禁止 worker 自行补批次、用月份/latest/renderer state 猜身份
   - 不得放宽正整数/非空/exact-set/frozen 约束，也不得把原始行、文件内容、可变 session 或内部路径塞入 context
   - 恢复必须沿用已持久化的同一 seven-field context；缺失/陈旧/不一致时阻断业务恢复，不能另分新批次掩盖
-  - 必跑：worker-batch-context、TaskLifecycle、Position import、VCC worker 与工具箱 worker/dispatch 聚焦测试 + `npm run smoke`
+  - 必跑：worker-batch-context、TaskLifecycle、VCC worker 与工具箱 worker/dispatch 聚焦测试 + `npm run smoke`
 
 ### `VCC_STORAGE_CONTRACT_VERSION` / `registerVccStorageWriteCapability` / `installVccStorageWriteGuards` / `setVccStorageContractVersion`（v3.1.10 新增 Critical）
 - 定义：`src/backend/vcc-financial-op-db/storage-contract.js`；当前持久合同版本为 `3`，连接能力函数为 `vcc_storage_write_capability_v3()`，guard trigger 前缀为 `vcc_storage_contract_v3_guard_`（v3.2.9：v2→v3 使用专用迁移连接，成功或失败均关闭；业务连接仅注册 v3，v1 COW 保留显式 v2 中间阶段）
@@ -326,6 +327,7 @@
   - 如忘了同步 → 用户切到新模块会抛 `Invalid current_module`（v2.1.2/v2.1.3 即遗留过此 bug，v2.1.4 修复）
   - 修改 ID 字符串 → DB 内已持久化的 `current_module` / `enabled_modules` 会因 sanitize 被回退到默认值
   - **已下线 id**（v3.2.20）：`RETIRED_MODULE_IDS` = `pending-reconciliation` / `bank-bu-recon` / `biz-op-recon` / `acquiring-bill-currency`。读取时从启用列表排除、`current_module` 回退默认模块；`setEnabledModules` 与全非法回退写入时把库中原有的已下线 id 原样追加保留；启用列表全部是已下线 id 时只在内存中回退默认列表、不写库，保证回退旧版安装包后收纳状态不变。存档中这些 `module_id` 的批次不展示（含按附件编号打开/另存）；启动时不扫尾、不重放其终态通知与流程绑定意图、不代为确认其收口责任；已结束的批次照常到期清理，仍有遗留通知或缺收口凭证的跳过且不拖住其余批次。不得把已下线 id 重新加入 `ALL_MODULE_IDS`，也不得在写入时丢弃它们
+  - **后端清空 id**（v3.2.26）：`BACKEND_RESET_MODULE_IDS` = `position-reconciliation-process`，与 `RETIRED_MODULE_IDS` 同在 `retired-modules.js`，二者并集为 `ARCHIVE_HIDDEN_MODULE_IDS`。它**不是**已下线 id：仍在 `ALL_MODULE_IDS` 与启用列表里，设置读写不特殊处理。区别只在存档：批次不展示（列表、搜索、统计、按附件编号打开/另存）、存档范围与保留期设置不可见不可改；但启动扫尾、待存档附件收口、终态通知重放和到期清理都按保留模块的通用路径处理。新增“只隐藏不下线”的模块加进 `BACKEND_RESET_MODULE_IDS`，不得混入 `RETIRED_MODULE_IDS`（那会让设置层把它当成不可启用）
   - 必跑：`npm run smoke`（settings-repository 内部测试）+ `tests/unit/backend/database/settings-repository.test.js`（含已下线 id 保留回归）+ 集成 `retired-modules-upgrade-compat.js` + 手动验证 9 个模块逐一切换 + 收纳弹窗启用各模块后切换；新模块默认关闭时还要验证旧用户启用列表不被扩写
 
 ### `enabled_modules`（v2.1.4 — 左上角模块切换菜单的启用列表全链路）
@@ -442,7 +444,7 @@
 ### `MODULES` / `setCurrentModule`
 - 定义：`src/renderer.js`
 - 关联功能：模块切换状态机
-- 变更 review 要点：增加模块枚举要同步 UI tab + 路由分发；`position-reconciliation-process` 仍默认闲置，但 v3.1.0 起已接入一期业务 IPC 和存档批次，不能再按纯占位模块处理
+- 变更 review 要点：增加模块枚举要同步 UI tab + 路由分发；`position-reconciliation-process` 自 v3.2.26 起后端已清空：模块 id 仍有效、可启用和切换，主面板为占位（按钮提示“将在后续版本开放”），没有业务 IPC、preload 命名空间和新存档批次；重做前不要按有后端的模块处理
 
 ### `refreshTemplates`
 - 定义：`src/renderer.js`
@@ -1061,31 +1063,23 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
 
 ---
 
-### `POSITION_BANK_HEADERS` / `POSITION_RULESET_VERSION` / `POSITION_SIDE_DB_CHECKPOINT_SETTING` / `POSITION_SIDE_DB_PENDING_SETTING` / `SOURCE_TYPES` / `SOURCE_DISPLAY_ORDER` / `PositionReconciliationStore` / `runPositionSideDbMutation` / `POSITION_SCHEMA_VERSION` / `POSITION_BANK_ROW_FIELDS` / `SOURCE_REQUIRED_FIELDS` / `runPositionFundNatureCheck`（v3.1.0 新增；v3.1.3 扩展百万级导入基础设施；v3.2.22 改为单遍导入、只存交互字段、原始账单版本号 Risk-sensitive ⚠️🔴🔴 资金红线）
+### `BACKEND_RESET_MODULE_IDS` / `purgePositionLegacySideDatabase` / `purgePositionLegacyImportStaging` / `createLegacyPositionTerminalRouteRegistration` / `POSITION_BANK_HEADERS` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS`（v3.2.26 平盘后端清空；Risk-sensitive ⚠️🔴 资金红线）
+- 背景：v3.1.0–v3.2.25 的「平盘资金性质校验」后端（侧库、单遍导入、匹配引擎、回导确认）在 v3.2.26 整体删除，准备重做。原条目里的 `POSITION_RULESET_VERSION`、`POSITION_SIDE_DB_CHECKPOINT_SETTING` / `POSITION_SIDE_DB_PENDING_SETTING`、`SOURCE_DISPLAY_ORDER`、`PositionReconciliationStore`、`runPositionSideDbMutation`、`POSITION_SCHEMA_VERSION`、`POSITION_BANK_ROW_FIELDS`、`runPositionFundNatureCheck` 已不存在；旧口径见 git 历史（标签 `v3.2.25`）与 `changes/v3.2.26/feat/position-backend-reset/spec.md`。
 - 定义：
-  - `src/main-process/position-reconciliation/constants.js`：20 列银行结果契约（3 个审计列 + 15 个交互字段 + 原始版本号 / 行号）、各来源必用列、侧库结构版本、side DB 跨库 checkpoint、五类来源、十组基础/FX配对和状态枚举。
-  - `store.js` / `service.js` / `input-staging.js` / `bank-row-storage.js` / `source-row-storage.js`：独立持久 side DB（主进程直接建最终结构）、`position_raw_files` 原始账单版本记录、银行行列式存储与来源行必用列存储、原始/工作值、revision+规则版本 snapshot、不可变输入暂存、单一待确认草稿、回导和确认事务。
-  - `side-db-mutation.js` / `import-dispatch.js` / `import-recovery.js` / `source-summary-cache.js`：唯一 checkpoint mutation helper、事务内来源摘要缓存、`PREFLIGHT_READY → APPLY_GRANTED` 和来源/银行/账户专用 worker exit 证据恢复。
-  - `position-reconciliation-import/bank-import.js` / `source-import.js` / `account-import.js` / `import-common.js` / `maintenance-writer.js` / `disk-space-gate.js`：银行整批、普通来源整批、账户整表和维护作业的单遍流式事务、磁盘门禁、进度与取消。两段式命令、导入账本、预检与结构迁移进程已在 v3.2.22 删除。
-  - `matching-engine.js` / `logical-accounts.js` / `decimal.js`：ReconID 候选图、全局严格 1:1、方向/日期/手续费、账户别名归并和 FundType 判定。
-- 关联功能：「平盘对账数据处理 → 平盘资金性质校验」的银行/链接导入、十组性质判断、差异、20 列结果、人工回导和确认。
-- 🔴 变更 review 要点（资金红线）：
-  - **主库隔离与原始值不变**：银行、订单、账户和运行结果只能进入 `{userData}/run-data/position-reconciliation/position-data.sqlite`；主库不得出现批量明细。银行行的交互字段值与 `original_fund_type` 永不改写，确认只更新工作值、审计和状态；侧库只保存交互字段（银行 15 个、来源各自的必用列），其余列只在存档中心的原件里。
-  - **导入原子与血缘**：银行按 Channel+月份整批替换，BizId 全选择唯一；普通来源 `business_key` 仅作业务展示且允许重复，`row_hash`（v3.2.22 起只按保存下来的必用列计算，入库时算一次）是稳定 `sourceRecordKey`。同 `sourceType + row_hash` 的重复行折叠并更新文件血缘——两行只在非必用列上不同也会折叠；同业务主键不同必用列内容全部保留、独立派生和消费；`row_hash` 相同但必用列内容不同必须报 `position-source-record-hash-collision` 中止。每行带 `raw_version` + 原始行号，对应 `position_raw_files` 的版本记录与存档批次；版本号在导入事务内分配，取消 / 失败不留记录。错误必须保留文件/sheet/行号/字段。
-  - **候选和去向守恒**：三种银行标识只 trim、大小写敏感；不同标识命中不同记录、多候选、链接复用均转人工。所有订单类场景先建立全局关系再裁决，禁止 first-wins；每条目标银行行必须恰有一个结果去向。
-  - **跨运行双向消费**：已确认订单来源的 `source_type + source_record_key + leg_index` 与 `bank_biz_id` 均为全局唯一；`business_key` 只保留为审计字段。跨月份和来源重建后不得复用。同 BizId+同来源只允许幂等复核，同 BizId 改配必须转人工。
-  - **金额/方向/日期**：调拨固定使用 `abs(方向金额)+signed Extra Fee`，空手续费按 0，非法或负合计 fail closed；入出账方向、Test 只校验 Debit、FundTransfer-in/out 日期门禁不可互相套用。
-  - **币种和账户**：Inbound 仅在银行/订单/原始出金币种三者明确相同时移除 `&FX`；仅当银行币种=订单币种且不同于原始出金币种时增加 `&FX`，三币种互异必须转人工。三类账户场景先唯一识别自有账户，再从剩余银行字段唯一识别非自有逻辑账户。别名、多币种、多性质或多候选不得按表序取第一条。
-  - **草稿与确认**：银行/来源/映射 revision 或 `POSITION_RULESET_VERSION` 变化后旧草稿禁止导出、回导和确认，范围外 FundTransfer-out 变化也必须通过银行全局 revision 失效；第一期全局只能有一个待确认草稿。回导只允许原 FundType 基础/FX二元组变化，禁止缺行、加行、仅改详情或其它字段篡改；Excel 日期时间只豁免已知时区往返；未成功导出/合法回导前不得确认。未解决人工差异不得消费来源，唯一成功匹配被人工修改时仍须保留原来源血缘。
-  - **输出与存档**：20 列名称和顺序固定（旧 49 列结果不能回导）；来源原始表导出为必用列 + 原始版本号 / 行号，账户链接表为 5 个必用列；只有实际改变的 FundType 标黄，同值匹配不伪造修改；标识符列使用列级文本格式，`客户号/accountReference` 与零数据文件也必须保留。银行导入、账户快照和结果回导必须从私有不可变副本完成解析、写库与存档；每次成功输入、导出和回导独立即时存档，业务返回成功前须完成存档或形成可重试失败记录。暂存副本只在任务收尾清除待完成记录后回收，仍未存档、待确认（账户表）或正在导入的文件必须受保护。
-  - **侧库结构完整性**：主库必须在侧库写入前持久登记基准 checkpoint 与 operation token；side DB 的实例身份、generation、事务 token、父 token 和 operation token 历史必须同时满足契约。缺失、旧主库单独恢复、旧库回滚、同代或更高代次分叉必须阻断，旧 initialized 标记只能迁移真实旧库；备份恢复必须同时包含主库和 `run-data/`。银行、来源、链接、运行结果与血缘 JSON 不仅要求语法合法，还必须包含契约字段；运行来源由原始行推导，消费冲突由血缘重算，scope/snapshot/summary 共同篡改也必须 fail closed。
-  - **侧库结构版本（v3.2.22）**：`position_meta.position_schema_version` 与 `POSITION_SCHEMA_VERSION` 不一致的侧库不迁移，启动时整库丢弃并清空主库的 checkpoint / bootstrap / pending 绑定后重建；导入进程只核对结构版本，不再迁移。只丢弃能认出的旧结构（版本标记为较低整数，或无标记但银行行表带整行 JSON 两列），结构无法识别的文件保留并阻断；丢弃时先解除主库绑定再删库，保证中断后可重做。改动表结构、或改动已落库的标识算法（如来源记录标识）必须同步升版本号，并确认使用者没有需要保留的平盘数据。
-  - **apply 存档握手与崩溃恢复**：导入进程在未提交的事务里完成读取与写入后发 `PREFLIGHT_READY` 并暂停；main 将全部接受文件凭证和清单摘要持久化到 pending，才可连同 operation token、基准 checkpoint 与 batch owner 发 `APPLY_GRANTED`，授权任何一项不符即回滚。普通来源整批一个事务、checkpoint 只推进一次；文件级错误只拒绝该文件，数据库错误 / 取消 / 侧库状态异常整批回滚（读取器必须原样上抛行回调里的错误，不得包装成坏工作簿）；过滤行与正常记录同单号的文件在全部读完后统一裁决，不随文件顺序变化；冲突按「哪些文件含这条过滤行」判（折叠前按文件登记过滤业务单号），不能只看落库的过滤记录。写入授权一到导入进程即不可取消；就绪结果发出之前的暂存目录由导入进程清理，发出之后一律归 Main 回收（导入进程只回滚不删除：存档清单可能已登记这些文件，结算无论业务成败都要归档它们）。异常报告与运行过滤数据导出写日期时按 `excelSerialOfSheetJsDate` 还原来源日期序号再写出（读取器给出的本地 Date 带时区与秒级偏差，不能直接写、也不能照搬年月日时分秒），标识类列一律先按文本写。银行导入的等待确认跨两次 IPC：「确认写入」调用无论在哪里结束，只要令牌没被用掉都必须按令牌回滚释放侧库写锁。过滤记录的 `report_artifact_key` 必须保持生成报告时的键（存档批次删除保护与运行冻结按它核对），取回报告时按存档条目登记的 `producerArtifactKey` 查找，不得把它改写成存档条目键。worker exit/fatal 后只按 checkpoint history、`position_operation_inputs` 与版本记录行数恢复已提交结果，禁止凭最后 IPC 或扫描进度声明成功。
-  - **银行/账户流式确认**：银行在一个事务内按「读到哪个 Channel+月份先删哪个范围的旧行」替换并推进一次 checkpoint，与旧行冲突的 BizId 挂起到末尾补写，仍冲突才整批拒绝；仅在会覆盖已有数据时等待用户确认，等待期间其他写操作直接报 `position-bank-import-awaiting-confirmation` / `position-import-in-progress`，不排队。账户确认前只统计、确认后重读同一份暂存文件整表替换，文件身份或行数变化即拒绝；只保留状态正常行，内容相同的 Excel 物理行不得折叠。COMMIT 后 worker exit 只能通过精确文件 proof、checkpoint 次数、scope/source/link SQL 聚合恢复。
-  - **百万级管理与磁盘**：状态页和管理页不得通过 `getBankRows()` 物化明细，bank scope/date/status 聚合必须命中覆盖索引；普通来源/链接摘要缓存必须与导入、删除、账户替换和映射重建同事务刷新，缺失或损坏时回退事实表。删除、映射重建和导入在改动旧数据前执行保守磁盘门禁，磁盘空间未知不得降级放行。
-  - **进度与取消真实性**：读取、写入和派生必须持续上报有界进度；dispatcher 只能用 monotonic clock 每 750ms 重复最后真实阶段/计数，禁止虚增。提交前取消后由 SQLite 回滚，超时可终止 worker 并恢复证据。`summarizing/committing` 阶段 service、worker 和 renderer 都必须拒绝取消；竞态 ACK 必须返回 `accepted=false` 并清除强制终止计时器。
-  - **顺序与退出**：`SOURCE_DISPLAY_ORDER` 固定五张链接表的业务展示顺序；普通退出和更新重启都必须先阻止新业务并等待活动业务、worker 与存档队列排空，再关闭 side DB。
-  - 必跑：position reconciliation unit、`position-bank-single-pass-import.test.js`、`position-source-single-pass-import.test.js`、`position-reconciliation-import-preflight.test.js`、`position-reconciliation-side-db-parity.js`、`position-anomaly-report-archive-recall.js`、archive operation tracker、12 张 preview、release-check、启动性能；⚠️ 侧库结构版本变更、来源判重范围、真实账号别名、币种、正负手续费、日期和 1:1 冲突必须逐笔人工复核。
+  - `src/backend/database/retired-modules.js`：`BACKEND_RESET_MODULE_IDS`、`ARCHIVE_HIDDEN_MODULE_IDS`、`isBackendResetModuleId`、`archiveHiddenModuleExclusionSql`。
+  - `src/main-process/position-legacy/data-purge.js`：启动清理。主库就绪后删三个设置键 `position_reconciliation_side_db_{checkpoint,pending,bootstrap}_v1` 与侧库 `{userData}/run-data/position-reconciliation/position-data.sqlite`（含 `-wal` / `-shm` / `-journal`）；存档中心初始化与应用恢复之后再删 `import-staging` 目录。
+  - `src/main-process/archive-center/legacy-position-terminal-route.js`：终态路由 `position-reconciliation` 的遗留登记，规范化结果与旧版逐字节同形，`finalize` 为空操作。
+  - `src/main-process/template-resources/position-structures.js` / `xlsx-header-reader.js`：模板文件仍在用的平盘结构常量（`SOURCE_TYPES`、`SOURCE_DEFINITIONS`、`SOURCE_REQUIRED_FIELDS`、`BANK_SHEET_NAME`、`POSITION_BANK_HEADERS`、49 列结果模板校验）和表头读取，从已删目录逐字迁入。
+- 关联功能：升级后首次启动的旧数据清理；存档中心对平盘历史批次的隐藏与到期清理；「设置 → 模板文件」里平盘模板资源的导入校验；「设置 → 账户管理」。
+- 🔴 变更 review 要点（资金红线，需人工复核）：
+  - **启动清理只认固定路径**：只删上面列出的侧库文件、暂存目录和三个设置键；删侧库与删暂存目录前都确认所在目录是数据目录内的真实目录（它或上级是符号链接 / 联接点时不删、记日志）；任何异常只记 `position-legacy-purge` 日志、不抛、不阻断启动，下次启动重试。清理是无条件的，不打开侧库、不判断内容——**重做平盘时若复用同一目录或设置键，必须先替换或移除这段清理**（单测 `position-legacy-data-purge.test.js` 的“绊线”用例在平盘后端目录重新出现、或其他代码用到被清理的文件名与设置键时会失败以作提醒）。
+  - **清理顺序**：暂存目录必须在存档中心初始化和应用恢复成功之后再删，遗留终态通知重放与删除计划可能还要读或核对其中的文件。
+  - **存档隐藏不等于下线**：平盘批次按 `ARCHIVE_HIDDEN_MODULE_IDS` 不展示，但进行中批次由通用启动扫尾标为中断、待存档附件照常收口并计入清理闸门；不得把平盘加进 `RETIRED_MODULE_IDS`（已下线模块的现场是原样留给旧版的，语义相反）。
+  - **遗留终态通知**：按通用路径重放，业务收尾为空操作。口径是“失败即丢弃”（spec D6，用户 2026-12-07 再次确认）：只要这次重放没有成功就丢弃该条，不区分失败原因（含数据库被锁、存档盘离线这类可能自行恢复的故障），不留盘重试、不阻断启动——包括终态意图无法解析、owner 无法解析但归属可独立确认为平盘、重放抛出或返回失败、附件没有全部归档成功、对应批次已永久删除。**不要再加“暂时性故障保留”的分类**：准确区分需要存档服务的失败结果带错误分类，曾在审查中反复出错（见 `knowledge/backlog.md` B213）。丢弃时**先逐条记日志、确认写入后再移除**（移除后无处补记；日志未确认写入、或日志已写但通知文件移除失败时通知留盘、不向外抛、不阻断启动，下次再处置——`main.js` 传给存档中心的 `logWarning` 须回传写入结果）；只对平盘记录生效，其他模块及归属不明的记录保持原有处理。
+  - **到期清理的收口凭证**：平盘批次在 Task Run 已终态时不再要求原 owner 收口凭证（owner 已不存在）；Task Run 仍在进行中的照旧拒绝。遗留删除计划里的受管源（平盘导入暂存）在适配不可用时，只有计划登记的位置确认已不存在才按 `already-missing` 收口（暂存根、其上级或中间目录是链接、非目录，或身份与计划登记的 `managedRootIdentity` / `expectedIdentity.parents` 不符时不算），文件仍在则保持失败，不在没有归属核验的情况下删除文件。存档界面的模块筛选与期限模块清单由 `app-settings.js` 的 `ARCHIVE_HIDDEN_MODULE_IDS` 排除平盘，须与 `BACKEND_RESET_MODULE_IDS` 一致。
+  - **模板结构常量不得改值**：`POSITION_BANK_HEADERS`、`SOURCE_REQUIRED_FIELDS` 等决定用户已导入的平盘模板版本能否继续通过校验，重做时如需调整要同时处理已存版本的兼容。
+  - **不支持回退**：v3.2.26 启动后旧版看不到原有平盘数据；回退旧版安装包不在支持范围内。
+  - 必跑：`tests/unit/main-process/position-legacy-data-purge.test.js`、`position-backend-reset-registrations.test.js`、`template-resources-position-structures.test.js`、`archive-center-controller.test.js`（平盘用例）、`archive-delete-plan-owned-source-missing.test.js`、`tests/unit/backend/database/archive-repository-position-hidden.test.js` + 集成 `position-backend-reset-upgrade-compat.js`。
 
 ## 5. Minor — 提示性（次要）
 

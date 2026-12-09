@@ -336,22 +336,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`getComputedStyle(document.querySelector('.alert-body')).overflowY`),'visible');
   });
 
-  await test('平盘账户映射保存失败 OOS-01：实际独立构造仍可按原回调关闭',async()=>{
-    await setup({},`<section id="position"><select id="positionReconciliationFunctionSelect"><option value="position-fund-nature-check">性质</option></select><button id="positionReconciliationRunBtn"></button><button id="positionReconciliationTableManagerBtn"></button><button id="positionReconciliationLinkedTableManagerBtn"></button><button id="positionReconciliationConfigBtn"></button><button id="positionReconciliationExportBtn"></button><div id="positionReconciliationStatusBox"><span class="status-box-text"></span></div></section>`);
-    await load('src/renderer-position-reconciliation.js');
-    await js(`f.mappingSaves=0;f.position=window.__positionReconciliation.createPositionReconciliationUI({
-      api:{status:async()=>({status:'ok',canRun:true}),listMappings:async()=>({status:'ok',mappings:[]}),saveMappings:async()=>{f.mappingSaves++;return {status:'failed',message:'独立映射错误'.repeat(500)};}},
-      panel:document.getElementById('position'),modalHost:f.host,modalBridge:f.bridge,createAlertDialog:f.dialogs.createAlertDialog,createConfirmDialog:f.dialogs.createConfirmDialog});
-      (async()=>{await f.position.enter();await f.position.previewMappingDialog();document.querySelector('.position-mapping-dialog .dialog-actions button').click();await f.tick();})()`);
-    await waitFor(`document.querySelector('${top} .alert-card')`);
-    assert.equal(await js(`document.querySelectorAll('.feedback-dialog-card').length`),0);
-    assert.equal(await js('f.mappingSaves'),1);
-    await layout.evidence('position-oos-01',{scope:'独立构造；不宣称本分支修复，不断言已知缺陷必须存在'});
-    // 独立已知问题不以真实点击／几何通过冒充修复验收；此处仅核对原关闭回调。
-    await js(`document.querySelector('${top} .dialog-actions button').click();void 0`);
-    assert.equal(await js(`document.querySelector('.position-mapping-dialog')!==null`),true);
-  });
-
   await test('VCC 独立消息框：原滚动结构及按钮未被公共规则改造',async()=>{
     await setup({},'<section id="vcc"><button id="vccFinancialOpImportBtn"></button><button id="vccFinancialOpRunBtn"></button><button id="vccFinancialOpExportBtn"></button><button id="vccFinancialOpDataManagerBtn"></button><div id="vccFinancialOpStatusBox"><span class="status-box-text"></span></div></section>');
     await load('src/shared/vcc-review-projection.js');await load('src/shared/vcc-financial-op-difference.js');await load('src/renderer-vcc-financial-op.js');

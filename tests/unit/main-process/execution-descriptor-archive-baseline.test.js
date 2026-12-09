@@ -50,20 +50,34 @@ const isRetiredAction = (actionKey) => RETIRED_ACTION_PREFIXES.has(actionKey.spl
 // v3.2.22 去掉网银账单「账号顺序固定」：删除大账号模式 / 顺序的读写入口（均未绑定 action）；固定基线本身不改，显式扣除。
 const REMOVED_CHANNELS = new Set(['big-account-mode:load', 'big-account-mode:save', 'big-account-order:load', 'big-account-order:save']);
 const isRemovedChannel = (channel) => REMOVED_CHANNELS.has(channel);
+// v3.2.26 平盘对账后端清空（模块不下线，等待重做）：平盘的 23 个 channel（15 个可恢复 TaskPolicy + 8 个 exclude）
+//   与 position:import / position:export-run 两个 action 已删；固定基线本身不改，以 channel / action 前缀显式扣除。
+const CLEARED_CHANNEL_PREFIXES = new Set(['position-reconciliation']);
+const CLEARED_ACTION_PREFIXES = new Set(['position']);
+const isClearedChannel = (channel) => CLEARED_CHANNEL_PREFIXES.has(channel.split(':')[0]);
+const isClearedAction = (actionKey) => CLEARED_ACTION_PREFIXES.has(actionKey.split(':')[0]);
 const retiredBaselinePolicies = baseline.policies.filter((policy) => isRetiredChannel(policy.channel));
 const removedBaselinePolicies = baseline.policies.filter((policy) => isRemovedChannel(policy.channel));
+const clearedBaselinePolicies = baseline.policies.filter((policy) => isClearedChannel(policy.channel));
 const activeBaselinePolicies = baseline.policies.filter((policy) => (
-  !isRetiredChannel(policy.channel) && !isRemovedChannel(policy.channel)
+  !isRetiredChannel(policy.channel) && !isRemovedChannel(policy.channel) && !isClearedChannel(policy.channel)
 ));
 const baselineRecoverable = activeBaselinePolicies.filter((policy) => policy.taskKind !== 'exclude');
-const activeBaselineGroups = Object.fromEntries(Object.entries(baseline.groups)
+// 先扣除已下线模块与已删入口，再扣除已清空的平盘；两步分开，便于分别断言各自移出的行为样例。
+const retiredFilteredBaselineGroups = Object.fromEntries(Object.entries(baseline.groups)
   .map(([group, channels]) => [group, channels.filter((channel) => !isRetiredChannel(channel) && !isRemovedChannel(channel))]));
+const activeBaselineGroups = Object.fromEntries(Object.entries(retiredFilteredBaselineGroups)
+  .map(([group, channels]) => [group, channels.filter((channel) => !isClearedChannel(channel))]));
 const activeBehaviorCases = baseline.behaviorCases.filter((scenario) => activeBaselineGroups[scenario.group].length > 0);
-const retiredBehaviorCases = baseline.behaviorCases.filter((scenario) => activeBaselineGroups[scenario.group].length === 0);
+const retiredBehaviorCases = baseline.behaviorCases.filter((scenario) => retiredFilteredBaselineGroups[scenario.group].length === 0);
+const clearedBehaviorCases = baseline.behaviorCases.filter((scenario) => (
+  retiredFilteredBaselineGroups[scenario.group].length > 0 && activeBaselineGroups[scenario.group].length === 0
+));
+const isInactiveAction = (actionKey) => isRetiredAction(actionKey) || isClearedAction(actionKey);
 const activeAuthority = Object.freeze({
-  bindings: Object.fromEntries(Object.entries(baseline.authority.bindings).filter(([actionKey]) => !isRetiredAction(actionKey))),
-  canonicalActionKeys: baseline.authority.canonicalActionKeys.filter((actionKey) => !isRetiredAction(actionKey)),
-  legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isRetiredAction(actionKey))
+  bindings: Object.fromEntries(Object.entries(baseline.authority.bindings).filter(([actionKey]) => !isInactiveAction(actionKey))),
+  canonicalActionKeys: baseline.authority.canonicalActionKeys.filter((actionKey) => !isInactiveAction(actionKey)),
+  legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isInactiveAction(actionKey))
 });
 const newPreparationPolicies = [
   // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
@@ -208,10 +222,44 @@ test('v3.2.22 删除的大账号模式 / 顺序 4 个 channel 全部移出，均
   );
 });
 
-test('Archive 固定基线逐 channel 保留其余 190 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
+test('v3.2.26 已清空的平盘 23 个基线 channel 与 2 个 action 全部移出，当前 registry 不再出现平盘', () => {
+  assert.equal(clearedBaselinePolicies.length, 23);
+  assert.deepEqual(
+    Object.fromEntries(['file', 'no-file', 'exclude'].map((kind) => [kind, clearedBaselinePolicies.filter((policy) => policy.taskKind === kind).length])),
+    { file: 10, 'no-file': 5, exclude: 8 }
+  );
+  assert.ok(clearedBaselinePolicies.filter((policy) => policy.taskKind !== 'exclude')
+    .every((policy) => policy.scopeId === 'position-reconciliation-process'));
+  assert.deepEqual(policies.filter((policy) => isClearedChannel(policy.channel)).map((policy) => policy.channel), []);
+  assert.deepEqual(policies.filter((policy) => policy.scopeId === 'position-reconciliation-process').map((policy) => policy.channel), []);
+  // 整组移出的样例只有两组：平盘专属的结果分类；续作身份（基线 7 个 channel 中 3 个随 v3.2.20 下线、
+  //   其余 4 个都是平盘的 confirm / export / export-filtered / import-result）。其余样例组仍有保留模块的 channel，继续逐项执行。
+  assert.deepEqual(clearedBehaviorCases.map((scenario) => `${scenario.group}/${scenario.hook}`),
+    ['positionClassifier/resultClassifier', 'continuationIdentity/flowIdentityResolver']);
+  assert.deepEqual(retiredFilteredBaselineGroups.continuationIdentity, [
+    'position-reconciliation:run:confirm',
+    'position-reconciliation:run:export',
+    'position-reconciliation:run:export-filtered',
+    'position-reconciliation:run:import-result'
+  ]);
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(retiredFilteredBaselineGroups)
+      .map(([group, channels]) => [group, channels.length - activeBaselineGroups[group].length])
+      .filter(([, count]) => count > 0)),
+    { recoverable: 15, positionClassifier: 15, standardMetadata: 15, genericLineage: 15, continuationIdentity: 4, selectedFilePlan: 10 }
+  );
+  assert.deepEqual(baseline.authority.canonicalActionKeys.filter(isClearedAction), ['position:export-run', 'position:import']);
+  assert.equal(baseline.authority.legacyHandlerPairs.filter(([actionKey]) => isClearedAction(actionKey)).length, 6);
+  assert.deepEqual(CANONICAL_ACTION_KEYS.filter(isClearedAction), []);
+  assert.deepEqual(Object.keys(bindingSnapshot()).filter(isClearedAction), []);
+});
+
+test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
-  assert.equal(activeBaselinePolicies.length, 190);
+  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 198 项（167 + 基线后新增 31）。
+  assert.equal(activeBaselinePolicies.length, 167);
+  assert.equal(policies.length, 198);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);
@@ -224,8 +272,9 @@ test('Archive 固定基线逐 channel 保留其余 190 项、模块身份、file
     sorted(NO_FILE_ACTION_CHANNELS),
     sorted(activeBaselinePolicies.filter((policy) => policy.taskKind === 'no-file').map((policy) => policy.channel))
   );
-  assert.equal(FILE_ACTION_CHANNELS.length, 46);
-  assert.equal(NO_FILE_ACTION_CHANNELS.length, 52);
+  // v3.2.26 平盘后端清空：file 46 → 36、no-file 52 → 47。
+  assert.equal(FILE_ACTION_CHANNELS.length, 36);
+  assert.equal(NO_FILE_ACTION_CHANNELS.length, 47);
   assert.deepEqual(
     sorted(Object.values(RESERVE_CHANNELS_BY_SCOPE).flat()),
     sorted(baselineRecoverable.map((policy) => policy.channel))
@@ -236,18 +285,22 @@ test('Archive 固定基线逐 channel 保留其余 190 项、模块身份、file
   );
 });
 
-test('私有 authority、独立 manifest 与扣除已下线模块、已删入口后的 39-action/45-pair/98-task 清单双向闭合', () => {
-  // 基线 67 action 中 28 个属于已下线模块；其余 action、binding、pair 与基线逐项相等且顺序不变。
-  assert.equal(baseline.authority.canonicalActionKeys.length - activeAuthority.canonicalActionKeys.length, 28);
+test('私有 authority、独立 manifest 与扣除已下线模块、已删入口、已清空平盘后的 37-action/39-pair/83-task 清单双向闭合', () => {
+  // 基线 67 action 中 28 个属于已下线模块、2 个属于 v3.2.26 已清空的平盘；其余 action、binding、pair 与基线逐项相等且顺序不变。
+  assert.equal(baseline.authority.canonicalActionKeys.filter(isRetiredAction).length, 28);
+  assert.equal(baseline.authority.canonicalActionKeys.filter(isClearedAction).length, 2);
+  assert.equal(baseline.authority.canonicalActionKeys.length - activeAuthority.canonicalActionKeys.length, 30);
+  // v3.2.26 平盘后端清空：合同按现有注册表重算（action 39 → 37、可恢复 TaskPolicy 98 → 83、pair 45 → 39、
+  //   bound 38 → 32、unbound 60 → 51，两个摘要随之变化）。
   assert.deepEqual(ACTION_TASK_BINDING_CONTRACT, {
     ...baseline.authority.contract,
-    sha256: '414acda230c62605822b9151f80ae7969466c2ebf02a4e58e235b6f5b4e22469',
-    actionCount: 39,
-    taskPolicyInventoryCount: 98,
-    taskPolicyInventorySha256: 'ccc8a7dc7218d7c6c26af0e0b3128352d00b71e2d2aff99a6f7f35477c92acb4',
-    pairCount: 45,
-    boundTaskKeyCount: 38,
-    unboundTaskPolicyCount: 60
+    sha256: 'e1c85f7d7a461695aede76ed1b19541552df7fccb8614ebf7fab8673594c29dd',
+    actionCount: 37,
+    taskPolicyInventoryCount: 83,
+    taskPolicyInventorySha256: '39c88ba2909464cf061791868bfb50cad96093dfdca1db4fca9ea24481a90c28',
+    pairCount: 39,
+    boundTaskKeyCount: 32,
+    unboundTaskPolicyCount: 51
   });
   assert.deepEqual(bindingSnapshot(), activeAuthority.bindings);
   assert.deepEqual(CANONICAL_ACTION_KEYS, activeAuthority.canonicalActionKeys);
@@ -256,11 +309,11 @@ test('私有 authority、独立 manifest 与扣除已下线模块、已删入口
   const registry = authorityFor(policies);
   assert.deepEqual(registry.summary.actionKeys, activeAuthority.canonicalActionKeys);
   assert.deepEqual(registry.summary.taskPolicyInventory, sorted(baselineRecoverable.map((policy) => policy.taskKey)));
-  assert.equal(registry.summary.actionKeys.length, 39);
-  assert.equal(registry.summary.pairCount, 45);
-  assert.equal(registry.summary.taskPolicyInventory.length, 98);
-  assert.equal(registry.summary.boundTaskKeyCount, 38);
-  assert.equal(registry.summary.unboundTaskPolicyCount, 60);
+  assert.equal(registry.summary.actionKeys.length, 37);
+  assert.equal(registry.summary.pairCount, 39);
+  assert.equal(registry.summary.taskPolicyInventory.length, 83);
+  assert.equal(registry.summary.boundTaskKeyCount, 32);
+  assert.equal(registry.summary.unboundTaskPolicyCount, 51);
   assert.equal(registry.summary.sha256, ACTION_TASK_BINDING_CONTRACT.sha256);
   assert.equal(registry.summary.taskPolicyInventorySha256, ACTION_TASK_BINDING_CONTRACT.taskPolicyInventorySha256);
   const bindingPairs = [];
