@@ -11,7 +11,8 @@ const {
   buildWorkbuddyArgs,
   createWorkbuddyCliProvider,
   parseCmdShimTarget,
-  resolveCliCommand
+  resolveCliCommand,
+  terminateProcessTree
 } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
 const { memoryActivitySnapshot, registerMemoryGovernor } = require('../../../../../src/main-process/memory-activity');
 
@@ -657,6 +658,115 @@ spawnTest('startTurn：被停止的轮次迟到的会话 ID 不回填', async (t
   turn.handle.cancel();
   assert.deepEqual(await turn.handle.promise, { cancelled: true });
   assert.deepEqual(turn.sessionIds, []);
+});
+
+// 命令行只是启动器时：停止、超时、退出都要连它派生的进程一起结束
+async function waitForFile(file) {
+  for (let attempt = 0; attempt < 300 && !fs.existsSync(file); attempt += 1) await pause(10);
+  return Number(fs.readFileSync(file, 'utf8'));
+}
+async function waitUntilDead(pid) {
+  for (let attempt = 0; attempt < 100 && isProcessAlive(pid); attempt += 1) await pause(10);
+  return !isProcessAlive(pid);
+}
+
+spawnTest('startTurn：命令行派生的进程（继承输出管道、忽略 SIGTERM）在硬超时时一并被强制结束，本轮按时以超时收尾', async (t) => {
+  const sandbox = makeSandbox(t);
+  const pidFile = path.join(sandbox.root, 'worker.pid');
+  const startedAt = Date.now();
+  const turn = startTurn(sandbox, { mode: 'launcher', turnTimeoutMs: 600, fakeEnv: { FAKE_CODEBUDDY_WORKER_PID_FILE: pidFile } });
+  const workerPid = await waitForFile(pidFile);
+  t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
+  await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
+  assert.equal(Date.now() - startedAt < 600 + 450, true, `超时后应立即收尾，实际用了 ${Date.now() - startedAt}ms`);
+  assert.equal(await waitUntilDead(workerPid), true, '派生的进程没有留下');
+  assert.equal(isProcessAlive(readRecord(sandbox).pid), false);
+});
+
+spawnTest('startTurn：停止与退出时同样结束派生的进程——普通停止先发 SIGTERM 再升级，退出时当场强制结束', async (t) => {
+  for (const options of [undefined, { immediate: true }]) {
+    const sandbox = makeSandbox(t);
+    const pidFile = path.join(sandbox.root, 'worker.pid');
+    const turn = startTurn(sandbox, { mode: 'launcher', fakeEnv: { FAKE_CODEBUDDY_WORKER_PID_FILE: pidFile } });
+    await turn.firstDelta;
+    const workerPid = await waitForFile(pidFile);
+    t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
+    const startedAt = Date.now();
+    turn.handle.cancel(options);
+    assert.deepEqual(await turn.handle.promise, { cancelled: true });
+    if (options) assert.equal(Date.now() - startedAt < 400, true, '退出时不等升级定时器');
+    assert.equal(await waitUntilDead(workerPid), true, '派生的进程没有留下');
+  }
+});
+
+test('terminateProcessTree：POSIX 对整个进程组发信号，发不了时退回只结束直接进程；没有 PID 时什么都不做', () => {
+  const calls = [];
+  const child = { pid: 4321, kill: (signal) => calls.push(['child.kill', signal]) };
+  terminateProcessTree({ child, platform: 'linux', processKill: (pid, signal) => calls.push(['kill', pid, signal]) });
+  terminateProcessTree({ child, platform: 'darwin', force: true, processKill: (pid, signal) => calls.push(['kill', pid, signal]) });
+  terminateProcessTree({ child, platform: 'linux', force: true, processKill: () => { throw Object.assign(new Error('no such group'), { code: 'ESRCH' }); } });
+  terminateProcessTree({ child: { pid: undefined, kill: () => calls.push(['unexpected']) }, platform: 'linux', processKill: () => calls.push(['unexpected']) });
+  assert.deepEqual(calls, [['kill', -4321, 'SIGTERM'], ['kill', -4321, 'SIGKILL'], ['child.kill', 'SIGKILL']]);
+});
+
+test('terminateProcessTree：Windows 用系统目录下的 taskkill /T /F 结束进程树；退出时同步执行；taskkill 失败才退回只结束直接进程', () => {
+  const calls = [];
+  const child = { pid: 1234, kill: () => calls.push(['child.kill']) };
+  const env = { SystemRoot: 'D:\\WINNT', PATH: 'C:\\evil' };
+  let asyncCallback = null;
+  const execFileImpl = (file, args, options, callback) => { calls.push(['execFile', file, args, options.windowsHide]); asyncCallback = callback; };
+  const execFileSyncImpl = (file, args, options) => { calls.push(['execFileSync', file, args, options.windowsHide]); };
+  terminateProcessTree({ child, platform: 'win32', env, execFileImpl, execFileSyncImpl, processKill: () => calls.push(['unexpected']) });
+  assert.deepEqual(calls, [['execFile', 'D:\\WINNT\\System32\\taskkill.exe', ['/PID', '1234', '/T', '/F'], true]], '先不动直接进程，否则 taskkill 找不到进程树');
+  asyncCallback(null);
+  assert.equal(calls.length, 1);
+  asyncCallback(new Error('taskkill failed'));
+  assert.deepEqual(calls.at(-1), ['child.kill']);
+  calls.length = 0;
+  terminateProcessTree({ child, platform: 'win32', env: {}, sync: true, execFileImpl, execFileSyncImpl });
+  assert.deepEqual(calls, [['execFileSync', 'C:\\Windows\\System32\\taskkill.exe', ['/PID', '1234', '/T', '/F'], true]]);
+  calls.length = 0;
+  terminateProcessTree({ child, platform: 'win32', env, sync: true, execFileImpl, execFileSyncImpl: () => { throw new Error('exit 128'); } });
+  assert.deepEqual(calls, [['child.kill']]);
+});
+
+spawnTest('startTurn：工作目录不是真实的空目录时不启动命令行，也不替用户清理', async (t) => {
+  const sandbox = makeSandbox(t);
+  fs.mkdirSync(sandbox.workdir, { recursive: true });
+  const leftover = path.join(sandbox.workdir, 'CODEBUDDY.md');
+  fs.writeFileSync(leftover, '上一次运行留下的项目说明');
+  assert.throws(() => startTurn(sandbox), providerError('WORKDIR_NOT_EMPTY', (error) => assert.ok(error.message.includes(sandbox.workdir), '提示里给出目录位置')));
+  assert.equal(fs.readFileSync(leftover, 'utf8'), '上一次运行留下的项目说明');
+  // 指向别处的符号链接、同名文件：都不当作工作目录
+  const elsewhere = path.join(sandbox.root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const linked = makeSandbox(t);
+  fs.mkdirSync(path.dirname(linked.workdir), { recursive: true });
+  fs.symlinkSync(elsewhere, linked.workdir);
+  assertProviderError(() => startTurn(linked), 'WORKDIR_UNAVAILABLE');
+  const blocked = makeSandbox(t);
+  fs.mkdirSync(path.dirname(blocked.workdir), { recursive: true });
+  fs.writeFileSync(blocked.workdir, '');
+  assertProviderError(() => startTurn(blocked), 'WORKDIR_UNAVAILABLE');
+  await pause(200);
+  for (const item of [sandbox, linked, blocked]) assert.equal(fs.existsSync(item.recordFile), false, '命令行没有被启动');
+  // 清空后可以正常对话，连续两轮都通过
+  fs.rmSync(leftover);
+  await startTurn(sandbox).handle.promise;
+  assert.deepEqual(await startTurn(sandbox).handle.promise, { cancelled: false });
+});
+
+spawnTest('startTurn：没有指定会话的首轮没拿到可用的会话 ID 时，回复照常送达但以 SESSION_ID_MISSING 收尾；已指定会话时不要求', async (t) => {
+  const missing = startTurn(makeSandbox(t), { mode: 'no-session' });
+  await assert.rejects(missing.handle.promise, providerError('SESSION_ID_MISSING', (error) => assert.match(error.message, /下一次提问不会接着这次对话/)));
+  assert.deepEqual(missing.deltas, ['你好', '，', '世界']);
+  assert.deepEqual(missing.sessionIds, []);
+  // 返回的 ID 进不了 --resume 参数：等同于没有
+  const invalid = startTurn(makeSandbox(t), { fakeEnv: { FAKE_CODEBUDDY_SESSION_ID: '--dangerously-skip-permissions' } });
+  await assert.rejects(invalid.handle.promise, providerError('SESSION_ID_MISSING'));
+  assert.deepEqual(invalid.sessionIds, []);
+  const resumed = startTurn(makeSandbox(t), { mode: 'no-session', config: { sessionId: 'sess-known-1' } });
+  assert.deepEqual(await resumed.handle.promise, { cancelled: false });
 });
 
 spawnTest('startTurn：cancel() 之后子进程再输出的内容不再送达', async (t) => {

@@ -18,7 +18,9 @@ class FakeWindow extends EventEmitter {
     this.loaded = null;
     this.backgroundColors = [];
     this.allWorkspaces = null;
-    this.webContents = { sent: [], destroyed: false, isDestroyed: () => this.webContents.destroyed, send: (channel, payload) => this.webContents.sent.push([channel, payload]) };
+    this.webContents = Object.assign(new EventEmitter(), {
+      sent: [], destroyed: false, isDestroyed: () => this.webContents.destroyed, send: (channel, payload) => this.webContents.sent.push([channel, payload])
+    });
   }
   isDestroyed() { return this.destroyed; }
   setBounds(bounds) { this.bounds = { ...bounds }; }
@@ -38,7 +40,7 @@ class FakeWindow extends EventEmitter {
 
 function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiameter: 48, capsuleWidth: 420 }, platform = 'win32', loadResult } = {}) {
   const screen = new EventEmitter();
-  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [], quitting: false, loadFailures: 0 };
+  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [], quitting: false, loadFailures: 0, pageLoads: 0 };
   screen.getAllDisplays = () => state.displays.map((workArea) => ({ workArea }));
   screen.getPrimaryDisplay = () => ({ workArea: state.displays[0] });
   const floatWindow = createFloatWindow({
@@ -57,6 +59,7 @@ function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiamet
     savePosition: (position) => { state.savedCalls.push(position); state.saved = position; },
     isQuitting: () => state.quitting,
     onLoadFailed: () => { state.loadFailures += 1; },
+    onPageLoaded: () => { state.pageLoads += 1; },
     onClosed: () => { state.closed += 1; }
   });
   return { floatWindow, screen, state, current: () => state.windows.at(-1) };
@@ -290,4 +293,21 @@ test('页面加载失败：销毁这次建的窗口并告知调用方；窗口�
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(fine.state.loadFailures, 0);
   assert.equal(fine.floatWindow.isAlive(), true);
+});
+
+test('页面加载完成时主动下发尺寸并通知调用方下发配置（页面自己来读可能因应用正忙而失败）；窗口已销毁则不处理', () => {
+  const { floatWindow, current, state } = createHarness({ sizes: { dotDiameter: 64, capsuleWidth: 500 } });
+  floatWindow.show();
+  const window = current();
+  assert.equal(layoutEvents(window).length, 0);
+  window.webContents.emit('did-finish-load');
+  assert.deepEqual(layoutEvents(window).map((event) => [event.mode, event.dotDiameter, event.capsuleWidth]), [['dot', 64, 500]]);
+  assert.equal(state.pageLoads, 1);
+  // 销毁后迟到的加载完成事件
+  const second = createHarness();
+  second.floatWindow.show();
+  const stale = second.current();
+  second.floatWindow.destroy();
+  stale.webContents.emit('did-finish-load');
+  assert.equal(second.state.pageLoads, 0);
 });

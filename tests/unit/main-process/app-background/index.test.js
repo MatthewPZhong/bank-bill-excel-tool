@@ -50,6 +50,12 @@ function createHarness({
       if (harness.setSettingError) throw harness.setSettingError;
       harness.events.push(`setSetting:${key}=${value}`);
       harness.settings.set(key, value);
+    },
+    // 同一事务：出错时一项都不写
+    setSettings(entries) {
+      if (harness.setSettingError) throw harness.setSettingError;
+      harness.events.push(`setSettings:${entries.map(([key, value]) => `${key}=${value}`).join(',')}`);
+      for (const [key, value] of entries) harness.settings.set(key, value);
     }
   };
 
@@ -291,7 +297,7 @@ test('refreshTrayMenu：托盘存活时按最新 AI助手 状态重装菜单，�
   assert.equal(template.find((item) => item.label === 'AI助手').checked, true);
 });
 
-test('setBackgroundEnabled(false)：先通知 AI助手 关闭，再写库，最后销毁托盘', async () => {
+test('setBackgroundEnabled(false)：先写库，再通知 AI助手 收起浮窗，最后销毁托盘', async () => {
   const harness = createHarness();
   harness.background.start();
   harness.events.length = 0;
@@ -299,8 +305,8 @@ test('setBackgroundEnabled(false)：先通知 AI助手 关闭，再写库，最�
   const result = await harness.background.setBackgroundEnabled(false);
 
   assert.deepEqual(harness.events, [
-    'onBackgroundDisabled',
     'setSetting:general_background_enabled=0',
+    'onBackgroundDisabled',
     'tray:destroy'
   ]);
   assert.equal(result.status, 'success');
@@ -310,7 +316,31 @@ test('setBackgroundEnabled(false)：先通知 AI助手 关闭，再写库，最�
   assert.equal(harness.background.shouldHideOnClose({}), false);
 });
 
-test('setBackgroundEnabled(false)：等异步的 onBackgroundDisabled 完成后才写库', async () => {
+test('setBackgroundEnabled(false)：AI助手 的启用开关随后台开关同一事务写入；写不进去时两个开关、浮窗、托盘都保持原状', async () => {
+  const harness = createHarness({
+    options: { getBackgroundDisabledWrites: () => [['ai_assistant_enabled', '0']] }
+  });
+  harness.settings.set('ai_assistant_enabled', '1');
+  harness.background.start();
+  harness.events.length = 0;
+
+  harness.setSettingError = new Error('database is locked');
+  await assert.rejects(harness.background.setBackgroundEnabled(false), /database is locked/);
+  assert.deepEqual(harness.events, [], '没写成：不通知收起浮窗，不销毁托盘');
+  assert.deepEqual([harness.storedValue(), harness.settings.get('ai_assistant_enabled')], [undefined, '1']);
+  assert.equal(harness.background.isTrayAlive(), true);
+
+  harness.setSettingError = null;
+  await harness.background.setBackgroundEnabled(false);
+  assert.deepEqual(harness.events, [
+    'setSettings:general_background_enabled=0,ai_assistant_enabled=0',
+    'onBackgroundDisabled',
+    'tray:destroy'
+  ]);
+  assert.deepEqual([harness.storedValue(), harness.settings.get('ai_assistant_enabled')], ['0', '0']);
+});
+
+test('setBackgroundEnabled(false)：等异步的 onBackgroundDisabled 完成后才销毁托盘', async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const harness = createHarness({
@@ -327,21 +357,20 @@ test('setBackgroundEnabled(false)：等异步的 onBackgroundDisabled 完成后�
 
   const pending = harness.background.setBackgroundEnabled(false);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(harness.events, ['onBackgroundDisabled:start']);
-  assert.equal(harness.background.isTrayAlive(), true);
-  assert.equal(harness.storedValue(), undefined);
+  assert.deepEqual(harness.events, ['setSetting:general_background_enabled=0', 'onBackgroundDisabled:start']);
+  assert.equal(harness.background.isTrayAlive(), true, '收尾（含把隐藏的主窗口显示出来）完成前托盘还在');
 
   release();
   await pending;
   assert.deepEqual(harness.events, [
+    'setSetting:general_background_enabled=0',
     'onBackgroundDisabled:start',
     'onBackgroundDisabled:end',
-    'setSetting:general_background_enabled=0',
     'tray:destroy'
   ]);
 });
 
-test('setBackgroundEnabled(false)：onBackgroundDisabled 抛错时保持后台开启', async () => {
+test('setBackgroundEnabled(false)：设置已写入后收尾出错只记录，托盘照常撤掉', async () => {
   for (const onBackgroundDisabled of [
     () => { throw new Error('assistant busy'); },
     async () => { throw new Error('assistant busy'); }
@@ -349,14 +378,15 @@ test('setBackgroundEnabled(false)：onBackgroundDisabled 抛错时保持后台�
     const harness = createHarness({ options: { onBackgroundDisabled } });
     harness.background.start();
     harness.events.length = 0;
+    harness.logs.length = 0;
 
-    await assert.rejects(harness.background.setBackgroundEnabled(false), /assistant busy/);
+    const result = await harness.background.setBackgroundEnabled(false);
 
-    assert.deepEqual(harness.events, []);
-    assert.equal(harness.storedValue(), undefined);
-    assert.equal(harness.background.isBackgroundEnabled(), true);
-    assert.equal(harness.background.isTrayAlive(), true);
-    assert.equal(harness.background.shouldHideOnClose({}), true);
+    assert.equal(result.backgroundEnabled, false);
+    assert.deepEqual(harness.events, ['setSetting:general_background_enabled=0', 'tray:destroy']);
+    assert.equal(harness.background.shouldHideOnClose({}), false, '点 × 不再隐藏到已撤掉的托盘');
+    assert.equal(harness.logs.length, 1);
+    assert.equal(harness.logs[0].message, '关闭应用后台后的收尾未全部完成');
   }
 });
 

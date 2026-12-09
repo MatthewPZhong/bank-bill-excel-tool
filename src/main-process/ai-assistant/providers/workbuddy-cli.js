@@ -12,13 +12,15 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const { memoryCarrierAdmission } = require('../../memory-activity');
 const { createNdjsonParser, createWorkbuddyStreamInterpreter } = require('../stream-parsers');
 const { isValidModelId, isValidSessionId } = require('../settings');
 
 const TURN_TIMEOUT_MS = 120000;
 const KILL_RETRY_MS = 500;
+// 已要求结束、直接启动的进程也已退出，但输出管道还被它派生的进程占着时，最多再等这么久就收尾
+const CLOSE_GRACE_MS = 1000;
 const MAX_STDERR_BYTES = 8192;
 const CLI_NAMES = Object.freeze(['codebuddy', 'cbc']);
 const NO_TOOLS_SETTINGS = JSON.stringify({ disableAllHooks: true });
@@ -123,6 +125,56 @@ function resolveCliCommand({ configuredPath, env, platform, fsImpl = fs }) {
   return { command: node, prefixArgs: [script] };
 }
 
+// 结束命令行连同它派生的所有进程：配置的命令行可能只是个启动器，真正干活的是它的子进程。
+//   - POSIX：命令行以独立进程组启动（见 spawn 的 detached），对整个组发信号。
+//   - Windows：taskkill /T /F 结束进程树（没有温和方式）；sync 用于应用退出——必须在本进程结束前做完。
+//     taskkill 是系统自带的小工具，瞬时结束，不作为内存载体登记。
+function terminateProcessTree({
+  child, platform, env, force = false, sync = false,
+  processKill = process.kill.bind(process), execFileImpl = execFile, execFileSyncImpl = execFileSync
+}) {
+  const pid = child && child.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const killDirect = (signal) => {
+    try { child.kill(signal); } catch (_error) { /* 进程可能刚好退出 */ }
+  };
+  if (platform === 'win32') {
+    const systemRoot = String((env && (env.SystemRoot || env.SYSTEMROOT || env.windir)) || 'C:\\Windows');
+    const taskkill = path.win32.join(systemRoot, 'System32', 'taskkill.exe');
+    const args = ['/PID', String(pid), '/T', '/F'];
+    try {
+      if (sync) execFileSyncImpl(taskkill, args, { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+      // 先结束直接进程会让 taskkill 找不到进程树，所以只在它失败时才退回只结束直接进程
+      else execFileImpl(taskkill, args, { windowsHide: true }, (error) => { if (error) killDirect(); });
+    } catch (_error) {
+      killDirect();
+    }
+    return;
+  }
+  const signal = force ? 'SIGKILL' : 'SIGTERM';
+  try {
+    processKill(-pid, signal);
+  } catch (_error) {
+    killDirect(signal);
+  }
+}
+
+// 命令行的工作目录必须是一个真实的空目录：里面有文件时，命令行可能把它们当成项目配置或上下文读进去。
+//   不替用户删除——拒绝启动并说明位置。
+function prepareWorkingDirectory(cwd, fsImpl) {
+  let entries = null;
+  try {
+    fsImpl.mkdirSync(cwd, { recursive: true });
+    if (fsImpl.lstatSync(cwd).isDirectory()) entries = fsImpl.readdirSync(cwd);
+  } catch (_error) {
+    entries = null;
+  }
+  if (!entries) throw new AssistantProviderError('WORKDIR_UNAVAILABLE', `AI助手 的工作目录无法使用：${cwd}`);
+  if (entries.length) {
+    throw new AssistantProviderError('WORKDIR_NOT_EMPTY', `AI助手 的工作目录里有其他文件，已停止本次对话；请清空该目录后重试：${cwd}`);
+  }
+}
+
 function clipStderr(buffers) {
   const text = Buffer.concat(buffers).toString('utf8').replace(/\s+/g, ' ').trim();
   return text.length > 300 ? `${text.slice(0, 300)}…` : text;
@@ -136,7 +188,8 @@ function createWorkbuddyCliProvider({
   fsImpl = fs,
   turnTimeoutMs = TURN_TIMEOUT_MS,
   checkCustomModel,
-  onSessionId
+  onSessionId,
+  terminateImpl = terminateProcessTree
 }) {
   // 返回 { promise, cancel }；promise 在进程退出后才结束（内存登记随 exit 释放）。
   function startTurn({ text, onDelta }) {
@@ -154,7 +207,7 @@ function createWorkbuddyCliProvider({
     }
     const resolved = resolveCliCommand({ configuredPath: config.cliPath, env, platform, fsImpl });
     const cwd = getWorkingDirectory();
-    fsImpl.mkdirSync(cwd, { recursive: true });
+    prepareWorkingDirectory(cwd, fsImpl);
 
     // 准入检查在创建进程之前同步完成：有低内存任务在跑时直接拒绝，不起进程
     let child;
@@ -163,6 +216,8 @@ function createWorkbuddyCliProvider({
         cwd,
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        // POSIX 上自成进程组：停止、超时、退出时连同它派生的进程一起结束
+        detached: platform !== 'win32',
         windowsHide: true
       }));
     } catch (error) {
@@ -175,18 +230,26 @@ function createWorkbuddyCliProvider({
     let cancelled = false;
     let timedOut = false;
     let exited = false;
+    let processExited = false;
+    let sessionIdSeen = false;
     let killTimer = null;
     const stderrChunks = [];
     let stderrBytes = 0;
 
     // immediate：应用正在退出，等不到后面的定时器，直接强制结束。
+    function terminate(force, sync) {
+      // Windows 上直接进程退出后它的 PID 可能被复用：不再按 PID 结束进程树
+      if (platform === 'win32' && processExited) return;
+      terminateImpl({ child, platform, env, force, sync });
+    }
+
     function kill({ immediate = false } = {}) {
       if (exited) return;
-      try { child.kill(immediate ? 'SIGKILL' : undefined); } catch (_error) { /* 进程可能刚好退出 */ }
+      terminate(immediate, immediate);
       if (!killTimer) {
         killTimer = setInterval(() => {
           if (exited) return;
-          try { child.kill('SIGKILL'); } catch (_error) { /* 同上 */ }
+          terminate(true, false);
         }, KILL_RETRY_MS);
         if (typeof killTimer.unref === 'function') killTimer.unref();
       }
@@ -197,13 +260,17 @@ function createWorkbuddyCliProvider({
       onSessionId: (sessionId) => {
         // 已停止的轮次（新建会话、换了会话 ID、缩回）迟到的会话 ID 不回填
         if (cancelled || timedOut) return;
+        // 不合规的 ID 进不了下一轮的 --resume 参数，等同于没有取得
+        if (!isValidSessionId(sessionId)) return;
+        sessionIdSeen = true;
         if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
       }
     });
     const parser = createNdjsonParser((message) => interpreter.handle(message));
 
     const promise = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => { timedOut = true; kill(); }, turnTimeoutMs);
+      // 硬超时：不留收尾时间，直接强制结束
+      const timeout = setTimeout(() => { timedOut = true; kill({ immediate: true }); }, turnTimeoutMs);
       if (typeof timeout.unref === 'function') timeout.unref();
 
       function finish(code, spawnError) {
@@ -228,6 +295,10 @@ function createWorkbuddyCliProvider({
           return reject(new AssistantProviderError('CLI_FAILED', `WorkBuddy 命令行异常退出${detail ? `：${detail}` : ''}${resumeHint}`));
         }
         if (!summary.emittedAny) return reject(new AssistantProviderError('EMPTY_REPLY', `没有收到回复${resumeHint}`));
+        // 没有指定会话的首轮必须拿到会话 ID，否则下一问接不上这次对话：回复照常保留，但要说清楚
+        if (!config.sessionId && !sessionIdSeen) {
+          return reject(new AssistantProviderError('SESSION_ID_MISSING', '本次回复已完成，但没有取得会话 ID，下一次提问不会接着这次对话'));
+        }
         return resolve({ cancelled: false });
       }
 
@@ -239,6 +310,16 @@ function createWorkbuddyCliProvider({
       });
       // 流在进程退出后才读完：等 close 再收尾，避免丢最后几行
       child.once('close', (code) => finish(code, null));
+      child.once('exit', (code) => {
+        processExited = true;
+        // 已要求结束，但派生的进程还占着输出管道：不无限等 close
+        const grace = setTimeout(() => {
+          if (exited || !(cancelled || timedOut)) return;
+          try { child.stdout.destroy(); child.stderr.destroy(); } catch (_error) { /* 流已关闭 */ }
+          finish(code, null);
+        }, CLOSE_GRACE_MS);
+        if (typeof grace.unref === 'function') grace.unref();
+      });
       child.once('error', (error) => {
         // 起不来时没有 exit / close；已起来的进程出错则结束它，等 close 收尾
         if (child.pid === undefined) finish(null, error);
@@ -266,5 +347,6 @@ module.exports = {
   buildWorkbuddyArgs,
   createWorkbuddyCliProvider,
   parseCmdShimTarget,
-  resolveCliCommand
+  resolveCliCommand,
+  terminateProcessTree
 };

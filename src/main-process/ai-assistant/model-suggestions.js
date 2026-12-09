@@ -52,6 +52,18 @@ function listModelSuggestions({ homeDir, env, fsImpl = fs } = {}) {
   return result;
 }
 
+// 发送前核对默认模型是否在自定义模型清单里：查完整清单，不受下拉建议项数量上限影响。
+function findCustomModel({ homeDir, env, id, fsImpl = fs } = {}) {
+  let listAvailable = false;
+  for (const file of candidateFiles({ homeDir, env })) {
+    const entries = readModelEntries(file, fsImpl);
+    if (entries.length) listAvailable = true;
+    if (entries.some((entry) => entry.id === id)) return { listAvailable: true, listed: true };
+  }
+  return { listAvailable, listed: false };
+}
+
 module.exports = {
+  findCustomModel,
   listModelSuggestions
 };

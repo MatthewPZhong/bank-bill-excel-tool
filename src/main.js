@@ -17486,7 +17486,8 @@ function noteUserActivityFromBackground() {
 const appBackground = createAppBackground({
   database: Object.freeze({
     getSetting: (key) => database.getSetting(key),
-    setSetting: (key, value) => database.setSetting(key, value)
+    setSetting: (key, value) => database.setSetting(key, value),
+    setSettings: (entries) => database.setSettings(entries)
   }),
   loginItem: createLoginItem({
     app,
@@ -17524,8 +17525,16 @@ const appBackground = createAppBackground({
     }
   },
   onQuit: () => requestQuitFromTray(),
-  // AI助手 以后台开启为前提：后台关闭时一并关闭
-  onBackgroundDisabled: () => aiAssistant.forceDisable(),
+  // AI助手 以后台开启为前提：后台关闭时一并关闭（启用开关与后台开关同一事务写入，提交后再收起浮窗）
+  getBackgroundDisabledWrites: () => aiAssistant.backgroundDisabledWrites(),
+  onBackgroundDisabled: () => {
+    try {
+      aiAssistant.handleBackgroundDisabled();
+    } finally {
+      // 托盘马上要撤掉：主窗口若正隐藏在后台（取消勾选后紧接着点了 ×），先显示出来，否则没有任何入口
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
+    }
+  },
   appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
 });
 
@@ -17604,7 +17613,11 @@ function registerAiAssistantHandlers() {
     guarded('保存 AI助手 设置', () => aiAssistant.saveSettings(payload && payload.patch))
   ));
   ipcMain.handle('ai-assistant:set-gateway-key', (_event, payload) => (
-    guarded('保存 API Key', () => aiAssistant.setGatewayApiKey(payload && payload.apiKey))
+    guarded('保存 API Key', () => aiAssistant.setGatewayApiKey(
+      payload && payload.apiKey,
+      // 设置页上显示的接口地址；主进程据此确认 Key 存到的是用户眼前这个地址名下
+      payload && typeof payload.baseUrl === 'string' ? payload.baseUrl : ''
+    ))
   ));
   ipcMain.handle('ai-assistant:new-session', () => guarded('新建会话', () => aiAssistant.newSession()));
   ipcMain.handle('ai-assistant:list-models', () => guarded('读取模型列表', () => aiAssistant.listModels()));

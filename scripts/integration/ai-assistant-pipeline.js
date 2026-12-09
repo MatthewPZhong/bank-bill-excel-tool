@@ -88,7 +88,11 @@ function bootRuntime(database, { tempDir, recordFile }) {
   const state = { trays: 0, trayAlive: false, loginItem: false, windowAlive: false, events: [], logs: [], activity: 0 };
   let assistant = null;
   const background = createAppBackground({
-    database: { getSetting: (key) => database.getSetting(key), setSetting: (key, value) => database.setSetting(key, value) },
+    database: {
+      getSetting: (key) => database.getSetting(key),
+      setSetting: (key, value) => database.setSetting(key, value),
+      setSettings: (entries) => database.setSettings(entries)
+    },
     loginItem: {
       getState: () => ({ supported: true, enabled: state.loginItem, reason: '' }),
       setEnabled: (enabled) => { state.loginItem = enabled === true; return { supported: true, enabled: state.loginItem, reason: '' }; },
@@ -111,7 +115,8 @@ function bootRuntime(database, { tempDir, recordFile }) {
     onOpenMainWindow: () => {},
     onToggleAssistant: (checked) => assistant.setEnabled(checked),
     onQuit: () => {},
-    onBackgroundDisabled: () => assistant.forceDisable(),
+    getBackgroundDisabledWrites: () => assistant.backgroundDisabledWrites(),
+    onBackgroundDisabled: () => assistant.handleBackgroundDisabled(),
     appendActivityLogEntry: (entry) => state.logs.push(entry)
   });
   assistant = createAiAssistant({
@@ -125,6 +130,8 @@ function bootRuntime(database, { tempDir, recordFile }) {
     env: {
       ...process.env,
       PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH || ''}`,
+      // 只读临时目录里的模型清单，不读开发机上真实的 WorkBuddy 配置目录
+      CODEBUDDY_CONFIG_DIR: '',
       FAKE_CODEBUDDY_MODE: 'stream',
       FAKE_CODEBUDDY_RECORD: recordFile,
       FAKE_CODEBUDDY_SESSION_ID: 'sess-integration-0001',

@@ -44,7 +44,8 @@ function createHarness({
     isBackgroundActive: () => state.background,
     getWorkingDirectory: () => workdir,
     getHomeDirectory: () => homeDir,
-    env,
+    // 不读开发机上真实的 WorkBuddy 配置目录
+    env: { ...env, CODEBUDDY_CONFIG_DIR: '' },
     platform,
     fetchImpl,
     isQuitting: () => state.quitting,
@@ -129,18 +130,22 @@ test('启动：已启用且后台开启才显示浮窗；预览 / 验收等运�
   assert.equal(failing.assistant.start(), false, '浮窗建不出来不影响应用启动');
 });
 
-test('取消「开启应用后台」时：结束对话、收起浮窗并把 AI助手 改为未启用', () => {
+test('取消「开启应用后台」时：启用开关交给后台开关同一事务写入，本模块只给出要写的内容；提交后收起浮窗，自己不写库', () => {
   const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
   assistant.start();
-  assistant.forceDisable();
+  assert.deepEqual(assistant.backgroundDisabledWrites(), [[KEYS.enabled, '0']]);
+  assert.equal(state.window.alive, true, '只是询问要写什么，浮窗还在');
+  assert.deepEqual(state.writes, []);
+  // 调用方提交成功后
+  state.values.set(KEYS.enabled, '0');
+  assistant.handleBackgroundDisabled();
   assert.equal(state.window.alive, false);
-  assert.equal(state.values.get(KEYS.enabled), '0');
+  assert.deepEqual(state.writes, [], '收起浮窗不写库');
   assert.equal(assistant.getSettings().enabled, false);
   assert.equal(state.stateChanges, 1);
-  // 本来就未启用时不多写库
+  // 本来就未启用时没有要写的
   const idle = createHarness();
-  idle.assistant.forceDisable();
-  assert.deepEqual(idle.state.writes, []);
+  assert.deepEqual(idle.assistant.backgroundDisabledWrites(), []);
 });
 
 test('保存设置：非法值整次不写并指出字段；尺寸变化重新摆放浮窗，缩回时间即时下发', () => {
@@ -497,4 +502,92 @@ test('WorkBuddy：首轮还没返回会话 ID 就点【新建会话】，被停�
   await new Promise((resolve) => setTimeout(resolve, 400));
   assert.equal(state.values.get(KEYS.workbuddySessionId), '', '迟到的会话 ID 没有覆盖刚清空的设置');
   assert.equal(assistant.getSettings().workbuddySessionId, '');
+});
+
+// ---- 以下为 Codex 第 2 轮审查后补的回归用例 ----
+
+test('API Key 只存到设置页上显示的那个接口地址名下：与已保存的地址不是同一个服务时拒绝保存；清除不受限', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1' } });
+  // 页面上是新地址 B（还没保存成功 / 保存被拒），库里还是 A
+  for (const shown of ['https://b.example.test/v1', '', 'not a url', 'http://a.example.test/v1']) {
+    const refused = assistant.setGatewayApiKey('sk-for-b-only-333', shown);
+    assert.deepEqual([refused.status, refused.field, refused.hasGatewayApiKey], ['error', 'gatewayApiKey', false], shown || '空');
+    assert.match(refused.message, /接口地址尚未保存成功/);
+  }
+  assert.equal(state.values.has(KEYS.gatewayApiKey), false);
+  // 同一个服务（路径、末尾斜杠不同也算）
+  assert.equal(assistant.setGatewayApiKey(API_KEY, 'https://a.example.test/v1/').hasGatewayApiKey, true);
+  assert.equal(assistant.setGatewayApiKey('', 'https://b.example.test/v1').hasGatewayApiKey, false, '清除不核对地址');
+  // 还没填地址时先填 Key：页面与库里都为空，允许
+  const fresh = createHarness({ stored: { [KEYS.provider]: 'gateway' } });
+  assert.equal(fresh.assistant.setGatewayApiKey(API_KEY, '').hasGatewayApiKey, true);
+});
+
+test('设置被校验拒绝时进行中的对话不受影响；接入上下文确实换了才停止对话、清空历史并让浮窗清掉旧问答', async () => {
+  const requests = [];
+  let release;
+  const fetchImpl = async (_url, init) => {
+    requests.push(JSON.parse(init.body).messages);
+    if (requests.length === 2) await new Promise((resolve) => { release = resolve; });
+    return sseResponse(['答']);
+  };
+  const { assistant, state } = createHarness({
+    stored: { [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1', [KEYS.gatewayModel]: 'corp-gpt' },
+    fetchImpl
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  assistant.sendMessage('第一问');
+  await waitForTurnEnd(state, 1);
+  assistant.sendMessage('第二问');
+  // 第二问进行中：填了不合法的地址与会话 ID
+  assert.equal(assistant.saveSettings({ gatewayBaseUrl: 'ftp://nope' }).status, 'error');
+  assert.equal(assistant.saveSettings({ workbuddySessionId: 'bad id!' }).status, 'error');
+  assert.equal(assistant.saveSettings({ idleSeconds: 45 }).status, 'success');
+  assert.equal(state.window.sent.some((event) => event.type === 'reset'), false);
+  assert.equal(state.window.sent.some((event) => event.type === 'turn-end' && event.turnId === 2), false, '第二问还在进行');
+  release();
+  assert.equal((await waitForTurnEnd(state, 2)).reason, 'completed');
+  assistant.sendMessage('第三问');
+  await waitForTurnEnd(state, 3);
+  assert.equal(requests[2].length, 5, '历史没有被清空');
+  // 真的换了接入上下文
+  for (const change of [
+    () => assistant.saveSettings({ gatewayBaseUrl: 'https://a.example.test/v2' }),
+    () => assistant.saveSettings({ workbuddySessionId: 'sess-other-1' }),
+    () => assistant.saveSettings({ provider: 'workbuddy' }),
+    () => assistant.newSession()
+  ]) {
+    state.window.sent.length = 0;
+    change();
+    assert.deepEqual(state.window.sent.filter((event) => event.type === 'reset'), [{ type: 'reset' }]);
+  }
+  assistant.saveSettings({ provider: 'gateway' });
+  assistant.sendMessage('第四问');
+  await waitForTurnEnd(state, 4);
+  assert.deepEqual(requests[3], [{ role: 'user', content: '第四问' }]);
+});
+
+test('浮窗页面加载完成时把缩回时间直接推过去', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1', [KEYS.idleSeconds]: '600' } });
+  assistant.start();
+  state.window.alive = true;
+  state.window.options.onPageLoaded();
+  assert.deepEqual(state.window.sent.at(-1), { type: 'config', idleSeconds: 600 });
+});
+
+test('WorkBuddy：停止后命令行还没退出就退出应用——仍在收尾的那一轮也被当场强制结束', posixOnly, async (t) => {
+  const { assistant, state, record } = createWorkbuddyHarness(t, { mode: 'hang-ignore-term' });
+  assistant.start();
+  assistant.sendMessage('第一问');
+  for (let attempt = 0; attempt < 400 && !state.window.sent.some((event) => event.type === 'delta'); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  const { pid } = JSON.parse(fsNode.readFileSync(record, 'utf8'));
+  // Esc：界面立刻结束；命令行忽略 SIGTERM，要等 500ms 后才会被强制结束
+  assert.deepEqual(assistant.cancelTurn(), { cancelled: true });
+  const alive = () => { try { process.kill(pid, 0); return true; } catch (_error) { return false; } };
+  assert.equal(alive(), true);
+  // 紧接着退出应用
+  assistant.stopAllTurns();
+  for (let attempt = 0; attempt < 30 && alive(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(alive(), false, '不依赖退出后不会再运行的定时器');
 });

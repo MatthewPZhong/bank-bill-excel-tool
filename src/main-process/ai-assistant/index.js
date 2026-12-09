@@ -4,16 +4,16 @@
 //   设置 → AI设置 →「AI助手」的读写、浮窗的显示与摆放、对话轮次的调度都经这里。
 //   - 仅聊天：不调用任何工具，不读取、不发送本应用的业务数据；发出去的只有用户在浮窗里输入的文字
 //     （直连网关时另含本次展开期间的对话历史）。
-//   - 以「开启应用后台」为前提：后台未开启时拒绝启用；后台关闭时由 forceDisable 关闭并收起浮窗。
+//   - 以「开启应用后台」为前提：后台未开启时拒绝启用；后台关闭时启用开关随后台开关同一事务写入，提交后由 handleBackgroundDisabled 收起浮窗。
 //   - 对话不登记为业务操作，不进入退出 / 升级的排空；退出时由 stopAllTurns 主动终止。
 //   - 日志只记事件与错误类别，不记对话内容、密钥、会话 ID。
 
-const { createAssistantSettings, AssistantSettingsError } = require('./settings');
+const { createAssistantSettings, AssistantSettingsError, KEYS, gatewayOrigin, normalizeGatewayBaseUrl } = require('./settings');
 const { createConversation } = require('./conversation');
 const { createFloatWindow } = require('./float-window');
 const { createWorkbuddyCliProvider } = require('./providers/workbuddy-cli');
 const { createOpenAiGatewayProvider } = require('./providers/openai-gateway');
-const { listModelSuggestions } = require('./model-suggestions');
+const { findCustomModel, listModelSuggestions } = require('./model-suggestions');
 
 function createAiAssistant({
   database,
@@ -102,10 +102,7 @@ function createAiAssistant({
       env,
       platform,
       // 只接 WorkBuddy 的自定义模型：对照本机的自定义模型清单
-      checkCustomModel: (model) => {
-        const models = listModelSuggestions({ homeDir: homeDirectory(), env });
-        return { listAvailable: models.length > 0, listed: models.some((item) => item.id === model) };
-      },
+      checkCustomModel: (model) => findCustomModel({ homeDir: homeDirectory(), env, id: model }),
       // 「指定会话」留空时，首次对话创建的会话 ID 回填到设置
       onSessionId: (sessionId) => {
         try {
@@ -151,6 +148,14 @@ function createAiAssistant({
     platform,
     getSizes,
     isQuitting: () => typeof isQuitting === 'function' && isQuitting() === true,
+    // 页面加载完成时把缩回时间直接推过去：页面自己来读可能被低内存屏障挡住而超时
+    onPageLoaded: () => {
+      try {
+        floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
+      } catch (error) {
+        log('warning', 'AI助手浮窗配置未能下发', error);
+      }
+    },
     // 浮窗页面没能加载出来：这次启用不算数，设置页与托盘同步为未启用
     onLoadFailed: () => {
       conversation.reset();
@@ -230,6 +235,13 @@ function createAiAssistant({
     return publicSettings();
   }
 
+  // 接入上下文换了（接入方式、接口地址、指定会话）：主进程的对话作废，浮窗里已显示的旧问答也清掉，
+  //   否则下一问在界面上像是接着旧对话的追问，实际发给的却是没有这段上下文的新会话。
+  function resetConversationContext() {
+    conversation.reset();
+    floatWindow.send({ type: 'reset' });
+  }
+
   function saveSettings(patch) {
     const fields = Object.keys(patch && typeof patch === 'object' ? patch : {});
     let gatewayKeyCleared = false;
@@ -238,8 +250,9 @@ function createAiAssistant({
       // 接口地址换到另一个服务时，原服务的 API Key 在同一次保存里先被清除
       gatewayKeyCleared = settings.savePatch(patch).gatewayKeyCleared === true;
     } catch (error) {
-      // 可能已写了一部分（如 Key 已清除而地址没写成）：对话上下文同样作废
-      if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) conversation.reset();
+      // 校验不通过时什么都没写，进行中的对话不受影响；写库出错则可能已写了一部分（如 Key 已清除而地址没写成），对话上下文作废
+      if (!(error instanceof AssistantSettingsError)
+        && fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) resetConversationContext();
       return failure(error, '保存 AI助手 设置失败');
     }
     if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth')) {
@@ -249,13 +262,22 @@ function createAiAssistant({
     if (fields.includes('idleSeconds')) floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
     if (fields.includes('workbuddySessionId')) pendingSessionId = '';
     // 换接入方式、换会话、换接口地址后，之前的上下文不再适用（也不能带给另一个服务）
-    if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) conversation.reset();
+    if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) resetConversationContext();
     return gatewayKeyCleared ? { ...publicSettings(), gatewayKeyCleared: true } : publicSettings();
   }
 
-  function setGatewayApiKey(apiKey) {
+  // expectedBaseUrl：设置页上用户眼前的接口地址。Key 只存到这个地址名下——它与已保存的地址不是同一个服务时
+  //   （地址还没保存成功、保存被拒、别处刚改过）拒绝保存，避免把给新服务的 Key 记到旧地址上。
+  function setGatewayApiKey(apiKey, expectedBaseUrl) {
     try {
       touchUserActivity();
+      const hasKey = String(apiKey === null || apiKey === undefined ? '' : apiKey).trim() !== '';
+      if (hasKey && expectedBaseUrl !== undefined) {
+        const expected = normalizeGatewayBaseUrl(expectedBaseUrl);
+        if (expected === null || gatewayOrigin(expected) !== gatewayOrigin(settings.read().gatewayBaseUrl)) {
+          throw new AssistantSettingsError('gatewayApiKey', '接口地址尚未保存成功，API Key 未保存；请确认接口地址后重新填写');
+        }
+      }
       settings.setGatewayApiKey(apiKey);
     } catch (error) {
       return failure(error, '保存 API Key 失败');
@@ -266,7 +288,7 @@ function createAiAssistant({
   function newSession() {
     touchUserActivity();
     // 先停掉当前轮：它迟到的会话 ID 不能再回填
-    conversation.reset();
+    resetConversationContext();
     pendingSessionId = '';
     settings.setWorkbuddySessionId('');
     return publicSettings();
@@ -290,11 +312,15 @@ function createAiAssistant({
     }
   }
 
-  // 「开启应用后台」被取消时调用。
-  function forceDisable() {
+  // 「开启应用后台」被取消时，AI助手 的启用开关要随后台开关在同一事务里写入：这里只给出要写的内容。
+  function backgroundDisabledWrites() {
+    return settings.read().enabled ? [[KEYS.enabled, '0']] : [];
+  }
+
+  // 上述写入提交之后调用：结束对话、收起浮窗。不写库。
+  function handleBackgroundDisabled() {
     conversation.reset();
     floatWindow.destroy();
-    if (settings.read().enabled) settings.setEnabled(false);
     stateChanged();
   }
 
@@ -354,8 +380,9 @@ function createAiAssistant({
     cancelTurn,
     collapseWindow,
     dispose,
+    backgroundDisabledWrites,
     dragWindow,
-    forceDisable,
+    handleBackgroundDisabled,
     getMenuState: () => ({ checked: settings.read().enabled, available: true }),
     getSettings,
     getWindowConfig,

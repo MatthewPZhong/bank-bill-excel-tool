@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { listModelSuggestions } = require('../../../../src/main-process/ai-assistant/model-suggestions');
+const { findCustomModel, listModelSuggestions } = require('../../../../src/main-process/ai-assistant/model-suggestions');
 
 const SECRET = 'sk-live-DO-NOT-LEAK-7c1e9a';
 
@@ -243,4 +243,16 @@ test('建议项最多 200 条', (t) => {
   assert.equal(result[0].id, 'cb-0');
   assert.equal(result[149].id, 'cb-149');
   assert.equal(result[199].id, 'wb-49');
+});
+
+test('findCustomModel：按完整清单核对，不受建议项 200 条上限影响；读不到清单时如实说明', (t) => {
+  const { homeDir: home } = makeHome(t);
+  assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: 'model-250' }), { listAvailable: false, listed: false });
+  writeModels(path.join(home, '.codebuddy'), JSON.stringify({
+    models: Array.from({ length: 250 }, (_item, index) => ({ id: `model-${index + 1}`, apiKey: SECRET }))
+  }));
+  assert.equal(listModelSuggestions({ homeDir: home, env: {} }).length, 200);
+  assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: 'model-250' }), { listAvailable: true, listed: true });
+  assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: 'model-251' }), { listAvailable: true, listed: false });
+  assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: SECRET }), { listAvailable: true, listed: false }, '密钥不是模型 ID');
 });

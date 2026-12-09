@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createConversation, MAX_INPUT_LENGTH } = require('../../../../src/main-process/ai-assistant/conversation');
+const { createConversation, MAX_HISTORY_LENGTH, MAX_INPUT_LENGTH, MAX_REPLY_LENGTH } = require('../../../../src/main-process/ai-assistant/conversation');
 
 // 受控的接入替身：每次 startTurn 记录入参，测试决定何时出字、何时结束。
 function createProvider({ keepsHistory = false, throwOnStart = null } = {}) {
@@ -12,10 +12,10 @@ function createProvider({ keepsHistory = false, throwOnStart = null } = {}) {
     keepsHistory,
     startTurn({ text, history, onDelta }) {
       if (throwOnStart) throw throwOnStart;
-      const turn = { text, history, onDelta, cancelled: 0 };
+      const turn = { text, history, onDelta, cancelled: 0, cancelOptions: [] };
       turn.promise = new Promise((resolve, reject) => { turn.resolve = resolve; turn.reject = reject; });
       turns.push(turn);
-      return { promise: turn.promise, cancel: () => { turn.cancelled += 1; } };
+      return { promise: turn.promise, cancel: (options) => { turn.cancelled += 1; turn.cancelOptions.push(options); } };
     }
   };
 }
@@ -198,4 +198,61 @@ test('缩回时进行中的一轮被取消；浮窗已关闭导致推送失败�
   assert.equal(provider.turns[0].cancelled, 1);
   assert.equal(conversation.isGenerating(), false);
   assert.equal(conversation.send('下一句').status, 'accepted');
+});
+
+test('已停止、底层还没收尾的轮次在退出时一并强制结束；收尾后不再保留', async () => {
+  const { conversation, provider } = createHarness();
+  conversation.send('第一问');
+  conversation.cancel();
+  assert.equal(conversation.isGenerating(), false, '界面上已经结束');
+  assert.equal(conversation.snapshotRunningCount(), 1, '底层还没收尾');
+  conversation.send('第二问');
+  // 应用退出：两个都要当场强制结束（第一问的升级定时器等不到了）
+  conversation.reset({ immediate: true });
+  assert.deepEqual(provider.turns[0].cancelOptions, [{ immediate: false }, { immediate: true }]);
+  assert.deepEqual(provider.turns[1].cancelOptions, [{ immediate: true }]);
+  provider.turns[0].resolve({ cancelled: true });
+  provider.turns[1].reject(new Error('killed'));
+  await flush();
+  assert.equal(conversation.snapshotRunningCount(), 0);
+  // 普通停止不去动已在收尾的轮次
+  conversation.send('第三问');
+  conversation.cancel();
+  conversation.send('第四问');
+  conversation.cancel();
+  assert.deepEqual(provider.turns[2].cancelOptions, [{ immediate: false }]);
+});
+
+test('单轮回复有总量上限：到上限时截到刚好、停止读取并说明，之后的内容不再送达', async () => {
+  const { conversation, provider, events, errors } = createHarness({ keepsHistory: true });
+  conversation.send('写个很长的');
+  const turn = provider.turns[0];
+  turn.onDelta('a'.repeat(MAX_REPLY_LENGTH - 5));
+  assert.equal(conversation.isGenerating(), true);
+  turn.onDelta('b'.repeat(10));
+  assert.equal(conversation.isGenerating(), false);
+  assert.equal(turn.cancelled, 1, '停止读取');
+  assert.equal(events.at(-2).text, 'bbbbb');
+  assert.deepEqual(events.at(-1), { type: 'turn-end', turnId: 1, reason: 'error', message: `回复过长（超过 ${MAX_REPLY_LENGTH} 字），已停止本次对话` });
+  turn.onDelta('迟到的内容');
+  turn.resolve({ cancelled: true });
+  await flush();
+  assert.equal(events.filter((event) => event.type === 'delta').reduce((sum, event) => sum + event.text.length, 0), MAX_REPLY_LENGTH);
+  assert.deepEqual(errors, []);
+});
+
+test('内存里的对话历史有总量上限：超出时从最早的一问一答开始丢，保留下来的仍以提问开头', async () => {
+  const { conversation, provider } = createHarness({ keepsHistory: true });
+  const size = Math.floor(MAX_HISTORY_LENGTH / 3);
+  for (let index = 0; index < 4; index += 1) {
+    conversation.send(`第 ${index + 1} 问`);
+    provider.turns[index].onDelta(String(index + 1).repeat(size));
+    provider.turns[index].resolve({ cancelled: false });
+    await flush();
+  }
+  conversation.send('第 5 问');
+  const history = provider.turns[4].history;
+  assert.equal(history.reduce((sum, item) => sum + item.content.length, 0) <= MAX_HISTORY_LENGTH, true);
+  assert.deepEqual(history.map((item) => item.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.deepEqual([history[0].content, history[2].content], ['第 3 问', '第 4 问']);
 });

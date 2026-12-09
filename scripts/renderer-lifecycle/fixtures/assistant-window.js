@@ -14,16 +14,19 @@ module.exports = async ({ js, reset, assert, test }) => {
   const body = html.slice(html.indexOf('<body>') + 6, html.indexOf('<script'));
   assert.ok(body.includes('id="stage"') && body.includes('id="transcript"'), '应取到浮窗页面结构');
 
-  async function setup({ config = {}, send = null } = {}) {
+  // configFailures：前几次读取配置失败（主进程正忙）；重读间隔（3000ms）在用例里缩到 40ms
+  async function setup({ config = {}, send = null, configFailures = 0 } = {}) {
     await reset(`<div id="modalRoot"></div>${body}`);
     await js(`
       { const style = document.createElement('style'); style.textContent = ${JSON.stringify(css)}; document.head.appendChild(style); }
       window.__assistantWindowManualStart = true;
-      window.aw = { calls: [], listener: null, unsubscribed: 0, nextTurn: 0,
+      window.aw = { calls: [], listener: null, unsubscribed: 0, nextTurn: 0, configFailures: ${configFailures},
         sendResult: ${JSON.stringify(send)},
         config: ${JSON.stringify({ dotDiameter: 48, capsuleWidth: 420, maxReplyHeight: 160, idleSeconds: 60, hoverCloseMs: 120, shadowMargin: 12, replyGap: 8, direction: 'left', ...config })} };
       aw.api = {
-        getConfig: async () => { aw.calls.push(['getConfig']); return aw.config; },
+        getConfig: async () => { aw.calls.push(['getConfig']);
+          if (aw.configFailures > 0) { aw.configFailures -= 1; throw new Error('RESOURCE_MEMORY_ACTIVITY_BUSY'); }
+          return aw.config; },
         send: async (text) => { aw.calls.push(['send', text]);
           if (aw.sendResult) { if (aw.sendResult.throws) throw new Error(aw.sendResult.throws); return aw.sendResult; }
           aw.nextTurn += 1; return { status: 'accepted', turnId: aw.nextTurn }; },
@@ -34,7 +37,7 @@ module.exports = async ({ js, reset, assert, test }) => {
         reportActivity: () => { aw.calls.push(['activity']); },
         onEvent: (listener) => { aw.listener = listener; return () => { aw.unsubscribed += 1; }; }
       };
-      aw.view = { setTimeout: (callback, delay) => window.setTimeout(callback, delay), clearTimeout: (id) => window.clearTimeout(id),
+      aw.view = { setTimeout: (callback, delay) => window.setTimeout(callback, delay === 3000 ? 40 : delay), clearTimeout: (id) => window.clearTimeout(id),
         requestAnimationFrame: (callback) => window.setTimeout(callback, 0) };
       void 0;`);
     await js(script + '\n;void 0;');
@@ -368,6 +371,54 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('[aw.snap().mode, aw.snap().text, aw.snap().replyHidden, aw.count("collapse")]'), ['dot', '', true, 1]);
     await js(`aw.emit({ type: 'collapse' }); void 0;`);
     assert.equal(await js('aw.count("collapse")'), 1, '已是圆点时不重复处理');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('首次读取配置失败时先按默认值显示，之后重读到为止：读到后按设置的缩回时间计时，不沿用默认的 20 秒', async () => {
+    await setup({ config: { idleSeconds: 600, dotDiameter: 64 }, configFailures: 2 });
+    // 页面已就绪（失败不挡显示）
+    assert.equal(await js('aw.stage.classList.contains("is-ready")'), true);
+    await waitFor('aw.count("getConfig") === 3', '失败两次后第三次读到');
+    await waitFor(`getComputedStyle(document.documentElement).getPropertyValue('--dot').trim() === '64px'`);
+    await settle(150);
+    assert.equal(await js('aw.count("getConfig")'), 3, '读到后不再重读');
+    // 主进程在页面加载完成时也会直接推一次：同样生效
+    await setup({ config: { idleSeconds: 600 }, configFailures: 50 });
+    await js(`aw.emit({ type: 'config', idleSeconds: 0.2 }); aw.clickDot(); void 0;`);
+    await waitFor('aw.snap().expanded');
+    await waitFor('aw.snap().mode === "dot"', '按推送的 0.2 秒缩回');
+    await js('aw.instance.dispose(); void 0;');
+    const reads = await js('aw.count("getConfig")');
+    await settle(150);
+    assert.equal(await js('aw.count("getConfig")'), reads, '销毁后不再重读');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('设置里换了接入方式、接口地址或会话：回复区清空、保持展开，输入框里没发出去的内容保留；下一问是全新对话', async () => {
+    await setup();
+    await js('aw.clickDot(); void 0;');
+    await waitFor('aw.snap().expanded');
+    await ask('旧会话里的问题');
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: '旧会话的回答' }); aw.emit({ type: 'turn-end', turnId: 1, reason: 'completed' }); aw.type('还没发出去的话'); void 0;`);
+    await waitFor('aw.snap().text === "旧会话的回答"');
+    await js(`aw.emit({ type: 'reset' }); void 0;`);
+    assert.deepEqual(await js('[aw.snap().mode, aw.snap().expanded, aw.snap().text, aw.snap().replyHidden, aw.snap().input, aw.snap().actionHidden]'),
+      ['capsule', true, '', true, '还没发出去的话', false]);
+    assert.deepEqual(await js('aw.last("layout")'), { mode: 'capsule' });
+    assert.equal(await js('aw.count("collapse")'), 0, '不是缩回');
+    // 下一问不排成旧对话的追问
+    await js(`aw.key('Enter'); void 0;`);
+    await waitFor('aw.instance.snapshot().generating');
+    await js(`aw.emit({ type: 'delta', turnId: aw.nextTurn, text: '新会话的回答' }); void 0;`);
+    await waitFor('aw.snap().text === "新会话的回答"');
+    assert.equal(await js(`aw.transcript.querySelector('.question')`), null, '首个问题不进回复区');
+    // 生成中被切换：主进程先结束本轮再清空
+    await js(`aw.emit({ type: 'turn-end', turnId: aw.nextTurn, reason: 'cancelled' }); aw.emit({ type: 'reset' }); aw.emit({ type: 'delta', turnId: aw.nextTurn, text: '迟到' }); void 0;`);
+    await settle();
+    assert.deepEqual(await js('[aw.snap().mode, aw.snap().text, aw.snap().generating]'), ['capsule', '', false]);
+    // 圆点状态下收到：不处理
+    await js(`aw.key('Escape'); aw.emit({ type: 'reset' }); void 0;`);
+    assert.equal(await js('aw.snap().mode'), 'dot');
     assert.deepEqual(await js('__testErrors'), []);
   });
 

@@ -145,6 +145,22 @@ function getReleaseNotesLastUpgrade(db) {
   }
 }
 
+// 多个设置同一事务写入：要么全部生效，要么都不变（v3.2.26：取消「开启应用后台」时连同 AI助手 的启用开关）。
+function setSettings(db, entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  for (const entry of list) {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !entry[0]) throw new Error('setSettings 的每一项须为 [键, 值]');
+  }
+  db.exec('BEGIN');
+  try {
+    for (const [key, value] of list) setSetting(db, key, value);
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 无活动事务 */ }
+    throw error;
+  }
+}
+
 // 确认版本与升级记录同一事务写入，避免只写入一半时设置入口与启动判定不一致。
 function recordReleaseNotesUpgrade(db, { fromVersion = null, toVersion } = {}) {
   const to = typeof toVersion === 'string' ? toVersion.trim() : '';
@@ -483,6 +499,7 @@ module.exports = {
   setEnumConfig,
   setReconIdFixBillCategory,
   setReleaseNotesAcknowledgedVersion,
+  setSettings,
   recordReleaseNotesUpgrade,
   RELEASE_NOTES_ACKNOWLEDGED_VERSION_KEY,
   RELEASE_NOTES_LAST_UPGRADE_KEY,

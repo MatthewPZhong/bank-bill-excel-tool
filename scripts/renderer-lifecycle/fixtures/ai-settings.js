@@ -75,6 +75,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         window.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay === 3000 ? 150 : delay, ...rest);
         ai.asModels = ${JSON.stringify(models)};
         ai.asResults = { getSettings: [], setEnabled: [], saveSettings: [], setGatewayKey: [], newSession: [] };
+        ai.keyBaseUrls = [];
         ai.asPublic = () => ({ status: 'success', ...ai.clone(ai.as), limits: ${JSON.stringify(ASSISTANT_LIMITS)} });
         ai.asCall = async (name, argument, apply) => {
           ai.calls.push(['as.' + name, argument]);
@@ -89,7 +90,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           setEnabled: (value) => ai.asCall('setEnabled', value, () => { ai.as.enabled = value === true; }),
           saveSettings: (payload) => ai.asCall('saveSettings', ai.clone(payload), () => { Object.assign(ai.as, payload.patch); }),
           // 调用记录里不留 Key 原文
-          setGatewayKey: (payload) => ai.asCall('setGatewayKey', payload.apiKey ? '<有值>' : '', () => { ai.as.hasGatewayApiKey = Boolean(payload.apiKey); }),
+          setGatewayKey: (payload) => { ai.keyBaseUrls.push(payload.baseUrl);
+            return ai.asCall('setGatewayKey', payload.apiKey ? '<有值>' : '', () => { ai.as.hasGatewayApiKey = Boolean(payload.apiKey); }); },
           newSession: () => ai.asCall('newSession', undefined, () => { ai.as.workbuddySessionId = ''; }),
           async listModels() { ai.calls.push(['as.listModels']); return { status: 'success', models: ai.clone(ai.asModels) }; }
         };
@@ -587,6 +589,34 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'k'.repeat(600); input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
     await waitFor('ai.as.hasGatewayApiKey === true');
     assert.equal(await js('ai.keyLength'), 600);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：API Key 排在接口地址之后保存，并带上页面显示的地址交主进程核对；地址没保存成时 Key 不保存', async () => {
+    await setup({ assistant: { provider: 'gateway', gatewayBaseUrl: 'https://a.example.test/v1' } });
+    const typeKey = `{ const input = ai.asField('gatewayApiKey'); input.value = 'sk-fixture-secret-0003'; input.dispatchEvent(new Event('change', { bubbles: true })); }`;
+    // 先改地址（保存还在途中），紧接着粘贴 Key
+    await js(`ai.hold['as.saveSettings'] = ai.defer(); ai.asCommit('gatewayBaseUrl', 'https://b.example.test/v1'); ${typeKey} void 0;`);
+    await js('new Promise((resolve) => setTimeout(resolve, 60))');
+    assert.equal(await js('ai.count("as.setGatewayKey")'), 0, '地址落定前 Key 不发出');
+    assert.equal(await js(`ai.asField('gatewayApiKey').disabled`), true);
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'blocked', '等待期间设置不能关闭');
+    await js('ai.hold["as.saveSettings"].resolve(); delete ai.hold["as.saveSettings"]; void 0;');
+    await waitFor('ai.as.hasGatewayApiKey === true');
+    assert.deepEqual(await js('[ai.calls.filter((call) => call[0].startsWith("as.s")).map((call) => call[0]), ai.keyBaseUrls]'),
+      [['as.saveSettings', 'as.setGatewayKey'], ['https://b.example.test/v1']]);
+    // 地址被拒：Key 不保存，输入框清空并说明
+    await js(`ai.as.hasGatewayApiKey = false; ai.hold['as.saveSettings'] = ai.defer();
+      ai.asResults.saveSettings.push({ status: 'error', field: 'gatewayBaseUrl', message: '接口地址需使用 https://（只有本机地址可以用 http://）' });
+      ai.asCommit('gatewayBaseUrl', 'http://c.example.test/v1'); ${typeKey} void 0;`);
+    await js('ai.hold["as.saveSettings"].resolve(); delete ai.hold["as.saveSettings"]; void 0;');
+    await waitFor(`ai.asBubble('gatewayApiKey') !== ''`);
+    assert.equal(await js(`ai.asBubble('gatewayApiKey')`), '接口地址未保存，API Key 也未保存；请先确认接口地址');
+    assert.deepEqual(await js(`[ai.count("as.setGatewayKey"), ai.as.hasGatewayApiKey, ai.asField('gatewayApiKey').value, ai.asField('gatewayApiKey').disabled]`), [1, false, '', false]);
+    // 主进程核对不通过（如别处刚改了地址）：按 Key 一栏的提醒显示
+    await js(`ai.asResults.setGatewayKey.push({ status: 'error', field: 'gatewayApiKey', message: '接口地址尚未保存成功，API Key 未保存；请确认接口地址后重新填写' }); ${typeKey} void 0;`);
+    await waitFor(`ai.asBubble('gatewayApiKey').startsWith('接口地址尚未保存成功')`);
+    assert.equal(await js('ai.as.hasGatewayApiKey'), false);
     assert.deepEqual(await js('__testErrors'), []);
   });
 

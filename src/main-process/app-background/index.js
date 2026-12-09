@@ -22,6 +22,7 @@ function createAppBackground({
   onToggleAssistant,
   onQuit,
   onBackgroundDisabled,
+  getBackgroundDisabledWrites,
   appendActivityLogEntry
 }) {
   const isRuntimeAllowed = () => (typeof runtimeAllowed === 'function' ? runtimeAllowed() === true : runtimeAllowed === true);
@@ -109,9 +110,22 @@ function createAppBackground({
   async function setBackgroundEnabled(enabled) {
     const wanted = enabled === true;
     if (!wanted) {
-      // AI助手 以后台开启为前提：先让它关闭并收起浮窗，失败则保持后台开启
-      if (typeof onBackgroundDisabled === 'function') await onBackgroundDisabled();
-      database.setSetting(BACKGROUND_ENABLED_SETTING, '0');
+      // AI助手 以后台开启为前提，随后台一并关闭：两个开关同一事务提交，写不进去就都保持原状；
+      //   提交成功后才收起浮窗、撤掉托盘（先动窗口再写库，写库失败会留下「仍勾选却没有浮窗」）。
+      const companion = typeof getBackgroundDisabledWrites === 'function' ? getBackgroundDisabledWrites() : [];
+      if (Array.isArray(companion) && companion.length) {
+        database.setSettings([[BACKGROUND_ENABLED_SETTING, '0'], ...companion]);
+      } else {
+        database.setSetting(BACKGROUND_ENABLED_SETTING, '0');
+      }
+      // 设置已生效：收尾出错只记录，不再回头（托盘必须撤掉，否则点 × 仍会隐藏到一个「已关闭」的后台）
+      if (typeof onBackgroundDisabled === 'function') {
+        try {
+          await onBackgroundDisabled();
+        } catch (error) {
+          log('warning', '关闭应用后台后的收尾未全部完成', error);
+        }
+      }
       tray.destroy();
       return getSettings();
     }

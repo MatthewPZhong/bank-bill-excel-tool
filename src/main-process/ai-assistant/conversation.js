@@ -8,11 +8,16 @@
 
 const MAX_INPUT_LENGTH = 8000;
 const MAX_HISTORY_MESSAGES = 40;
+// 单轮回复与内存里的对话历史都有总量上限：模型服务一直往外吐字时不能让主进程内存跟着涨
+const MAX_REPLY_LENGTH = 100000;
+const MAX_HISTORY_LENGTH = 300000;
 
 function createConversation({ getProvider, emit, onError }) {
   let nextTurnId = 1;
   let active = null;
   let history = [];
+  // 已发出、底层还没收尾的轮次：界面上早已结束（停止 / 缩回），进程或请求可能还在；退出时要一并强制结束
+  const running = new Set();
 
   function safeEmit(event) {
     try {
@@ -34,6 +39,13 @@ function createConversation({ getProvider, emit, onError }) {
       history.push({ role: 'user', content: turn.text });
       if (turn.reply) history.push({ role: 'assistant', content: turn.reply });
       if (history.length > MAX_HISTORY_MESSAGES) history = history.slice(-MAX_HISTORY_MESSAGES);
+      // 总字数超限时从最早的一问一答开始丢
+      let total = history.reduce((sum, item) => sum + item.content.length, 0);
+      while (total > MAX_HISTORY_LENGTH && history.length) {
+        do {
+          total -= history.shift().content.length;
+        } while (history.length && history[0].role !== 'user');
+      }
     }
     safeEmit({ type: 'turn-end', turnId: turn.turnId, reason, ...(message ? { message } : {}) });
   }
@@ -54,20 +66,42 @@ function createConversation({ getProvider, emit, onError }) {
         history: turn.provider.keepsHistory ? history.slice() : [],
         onDelta: (delta) => {
           if (active !== turn || typeof delta !== 'string' || !delta) return;
-          turn.reply += delta;
-          safeEmit({ type: 'delta', turnId: turn.turnId, text: delta });
+          const room = MAX_REPLY_LENGTH - turn.reply.length;
+          const piece = delta.length > room ? delta.slice(0, room) : delta;
+          if (piece) {
+            turn.reply += piece;
+            safeEmit({ type: 'delta', turnId: turn.turnId, text: piece });
+          }
+          if (delta.length < room) return;
+          // 到上限：停止读取，已出的字保留
+          try {
+            if (turn.handle) turn.handle.cancel();
+          } catch (_error) {
+            // 取消失败时仍然对界面结束本轮
+          }
+          finishTurn(turn, 'error', `回复过长（超过 ${MAX_REPLY_LENGTH} 字），已停止本次对话`);
         }
       });
+      // 极少数情况下回调在 startTurn 返回前就把本轮结束了：补一次取消
+      if (active !== turn) {
+        try { turn.handle.cancel(); } catch (_error) { /* 同上 */ }
+      }
     } catch (error) {
       turn.provider = turn.provider || { keepsHistory: false };
       if (typeof onError === 'function') onError(error);
       finishTurn(turn, 'error', describe(error));
       return { status: 'accepted', turnId: turn.turnId };
     }
-    turn.handle.promise.then(
-      (result) => finishTurn(turn, result && result.cancelled ? 'cancelled' : 'completed'),
+    const handle = turn.handle;
+    running.add(handle);
+    handle.promise.then(
+      (result) => {
+        running.delete(handle);
+        finishTurn(turn, result && result.cancelled ? 'cancelled' : 'completed');
+      },
       (error) => {
-        if (typeof onError === 'function') onError(error);
+        running.delete(handle);
+        if (active === turn && typeof onError === 'function') onError(error);
         finishTurn(turn, 'error', describe(error));
       }
     );
@@ -77,10 +111,20 @@ function createConversation({ getProvider, emit, onError }) {
   // 停止当前轮：立刻对界面结束，底层进程 / 请求在后台收尾。
   // immediate：应用退出时用，要求底层立刻强制结束（不留收尾时间）。
   function cancel({ immediate = false } = {}) {
+    if (immediate) {
+      // 包括此前已停止、仍在收尾的轮次：应用退出后不会再有定时器去强制结束它们
+      for (const handle of running) {
+        try {
+          handle.cancel({ immediate: true });
+        } catch (_error) {
+          // 逐个尽力而为
+        }
+      }
+    }
     const turn = active;
     if (!turn) return false;
     try {
-      if (turn.handle) turn.handle.cancel({ immediate });
+      if (turn.handle && !immediate) turn.handle.cancel({ immediate });
     } catch (_error) {
       // 取消失败时仍然对界面结束本轮
     }
@@ -98,11 +142,14 @@ function createConversation({ getProvider, emit, onError }) {
     isGenerating: () => active !== null,
     reset,
     send,
-    snapshotHistoryLength: () => history.length
+    snapshotHistoryLength: () => history.length,
+    snapshotRunningCount: () => running.size
   });
 }
 
 module.exports = {
+  MAX_HISTORY_LENGTH,
   MAX_INPUT_LENGTH,
+  MAX_REPLY_LENGTH,
   createConversation
 };

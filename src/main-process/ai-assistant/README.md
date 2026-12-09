@@ -33,7 +33,11 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 - **只接自定义模型**：WorkBuddy 接入每次发送前核对默认模型在本机 `models.json` 的自定义模型清单里；不在清单里、或读不到清单，都不启动命令行（宁可拒绝）。清单的位置与结构属未实测项（B214）。
 - **API Key 只发给它所属的服务**：非回环地址强制 https（保存时与发送前各拦一次）；请求不跟随跳转；接口地址换到另一个 origin 时清除已存的 Key，并清空内存里的对话历史。
 - **服务端回显的 Key 不上屏**：401 / 403 用固定提示，不展示服务端原文；其余错误说明与流内错误在显示前把提交的 Key 抹成 `***`。错误正文最多读 2048 字节。
+- **API Key 存到用户眼前的地址名下**：设置页保存 Key 时等排队中的接口地址先落定，并把页面显示的地址一并交给主进程；它与已保存的地址不是同一个 origin 时拒绝保存。
 - **被停止的轮次不留痕**：停止、缩回、【新建会话】之后迟到的会话 ID 不回填。
+- **命令行的工作目录必须是真实的空目录**：每轮启动前核对（符号链接、同名文件、目录里有任何内容都拒绝启动并给出目录位置），不替用户清理。命令行是否会自己往工作目录写文件属未实测项（B214）。
+- **连同派生的进程一起结束**：命令行可能只是启动器。POSIX 上以独立进程组启动，停止 / 超时 / 退出时对整个组发信号；Windows 上用系统目录下的 `taskkill /T /F`（退出时同步执行）。硬超时与退出直接强制结束；已要求结束、直接进程也已退出但输出管道还被占着时，最多再等 1 秒收尾。Windows 一侧未实机验证（B215）。
+- **总量上限**：单轮回复 100000 字、内存里的对话历史 300000 字（另有 40 条的条数上限），到上限时停止读取并在回复区说明。
 
 ## 文件与职责
 
@@ -41,13 +45,13 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 | --- | --- |
 | `index.js` | `createAiAssistant`：设置读写、启用与联动、浮窗显示、对话入口 |
 | `settings.js` | 设置的读取、校验与落库；`createSafeStorageSecretStore` |
-| `conversation.js` | 一轮对话的状态机：一次只进行一轮；停止保留已出的字，缩回另外清空历史；事件带递增的轮次号，迟到的增量丢弃 |
+| `conversation.js` | 一轮对话的状态机：一次只进行一轮；停止保留已出的字，缩回另外清空历史；事件带递增的轮次号，迟到的增量丢弃。界面上已结束、底层还没收尾的轮次保留句柄到收尾为止，退出时一并强制结束 |
 | `float-window.js` | 透明、无边框、置顶、不进任务栏的窗口；屏蔽本实例的 `setBackgroundColor`（深色模式调度会给所有窗口刷底色） |
 | `float-geometry.js` | 纯函数：由圆点位置、形态、尺寸、工作区算窗口矩形与展开方向；位置失效回主屏右下角；回复区上限为工作区高度的 60%，下方不够时整体上移 |
 | `stream-parsers.js` | 行分割、NDJSON、WorkBuddy 流解释（增量 → 整条消息 → 最终结果三级回退）、SSE |
 | `providers/workbuddy-cli.js` | 每轮起一个 `codebuddy -p` 子进程，提示词走 stdin，工作目录为 `{userData}/ai-assistant/workdir`（专用空目录）；单轮硬超时 120 秒 |
 | `providers/openai-gateway.js` | `POST {接口地址}/chat/completions`，`stream: true`，按 SSE 读取 |
-| `model-suggestions.js` | 读本机 WorkBuddy 的 `models.json`，给「默认模型」提供建议项 |
+| `model-suggestions.js` | 读本机 WorkBuddy 的 `models.json`：给「默认模型」提供建议项（最多 200 条）；发送前按完整清单核对默认模型（`findCustomModel`，不受 200 条上限影响） |
 
 浮窗页面在 `src/assistant/`（`assistant.html`、`assistant.css`、`assistant.js`、`preload.js`）：严格 CSP，回复一律按纯文本写入；界面上不出现任何操作提示。交互：点圆点展开；输入后出现回车键，鼠标停 2 秒变关闭键；Esc 在生成中先停止、再按才缩回；空闲计时只有一个，生成中不计时。
 
@@ -57,7 +61,7 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 - **退出与升级**：对话不登记为业务操作，不进入退出 / 升级的排空；`will-quit` 与主窗口 `closed` 时由 `disposeBackgroundPresence()` 终止对话并销毁浮窗。退出时对 WorkBuddy 子进程直接强制结束（Windows 连同子进程树），不依赖之后才触发的定时器。
 - **系统关窗**：浮窗的 `close`（Alt+F4 等）在非退出流程中被拦下，只让页面缩回；`isQuitting` 由 `main.js` 注入，与主窗口点 × 用同一组退出标志。浮窗页面加载失败时销毁窗口并把 AI助手 改为未启用。
 - **空闲判定**：浮窗里的按键、点击、滚动经 `assistant-window:activity` 计入应用的用户活动（页面端 10 秒节流，与主窗口一致），空闲整理与链接表过期清理不会在用户正操作浮窗时启动。模型输出不算用户活动。
-- **IPC**：设置侧 `ai-assistant:*` 六个通道走主窗口的 preload；浮窗侧 `assistant-window:get-config / send / cancel`（应答）与 `layout / drag / collapse / activity`（单向）、推送 `assistant-window:event` 走浮窗自己的 preload，主进程对每个入口校验消息确实来自浮窗。`send` 立即返回受理结果，回复经推送到达；它不走 IPC 层的低内存屏障等待（`memory-activity.js` 的 `ipcOwnsAdmission`），否则等待期间 Esc 取消不到这一轮。`collapse` 只清空主进程里的对话，窗口由页面在收回动画结束后用 `layout` 请求缩小。两个 preload 的通道并集等于主进程清单（`archive-task-policy-registry.test.js`）。
+- **IPC**：设置侧 `ai-assistant:*` 六个通道走主窗口的 preload；浮窗侧 `assistant-window:get-config / send / cancel`（应答）与 `layout / drag / collapse / activity`（单向）、推送 `assistant-window:event` 走浮窗自己的 preload，主进程对每个入口校验消息确实来自浮窗。`send` 立即返回受理结果，回复经推送到达；它不走 IPC 层的低内存屏障等待（`memory-activity.js` 的 `ipcOwnsAdmission`），否则等待期间 Esc 取消不到这一轮。`collapse` 只清空主进程里的对话，窗口由页面在收回动画结束后用 `layout` 请求缩小。推送事件除每轮的 `turn-start / delta / turn-end` 外，还有 `layout`、`config`（页面加载完成时主进程主动各推一次，页面自己读配置失败时每 3 秒重读）、`collapse`（系统关窗）与 `reset`（接入方式、接口地址、指定会话换了或【新建会话】：清掉回复区里的旧问答，保持展开）。两个 preload 的通道并集等于主进程清单（`archive-task-policy-registry.test.js`）。
 
 ## 验证入口
 

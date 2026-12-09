@@ -10,6 +10,9 @@
   const DRAG_THRESHOLD_PX = 4;
   const COLLAPSE_ANIMATION_MS = 240;
   const DEFAULT_HOVER_CLOSE_MS = 2000;
+  // 首次读取配置失败后的重读间隔与次数上限
+  const CONFIG_RETRY_DELAY_MS = 3000;
+  const CONFIG_RETRY_LIMIT = 20;
   // 与主窗口一致：用户操作每 10 秒最多上报一次
   const ACTIVITY_REPORT_INTERVAL_MS = 10 * 1000;
 
@@ -277,6 +280,24 @@
       }, COLLAPSE_ANIMATION_MS);
     }
 
+    // 保持展开，只清掉回复区：回到刚展开时只有输入框的样子
+    function clearConversationView() {
+      state.generating = false;
+      state.answer = null;
+      state.pendingDelta = '';
+      state.turnId = 0;
+      transcript.textContent = '';
+      reply.hidden = true;
+      reply.dataset.state = 'pending';
+      if (state.mode === 'reply') {
+        state.mode = 'capsule';
+        stage.dataset.mode = 'capsule';
+        api.layout({ mode: 'capsule' });
+      }
+      refreshActionKey();
+      restartIdleTimer();
+    }
+
     // ---- 主进程事件 ----
 
     function handleEvent(event) {
@@ -290,6 +311,11 @@
       // 系统关窗快捷键（Alt+F4 等）：按缩回处理
       if (event.type === 'collapse') {
         collapse();
+        return;
+      }
+      // 设置里换了接入方式、接口地址或会话：之前的问答不再属于接下来的对话，清掉回复区（输入框里没发出去的内容保留）
+      if (event.type === 'reset') {
+        if (state.mode !== 'dot') clearConversationView();
         return;
       }
       if (state.mode === 'dot') return;
@@ -410,15 +436,29 @@
     });
 
     const unsubscribe = api.onEvent(handleEvent);
-    Promise.resolve(api.getConfig()).then((config) => {
-      if (!state.disposed) applyMetrics(config);
-    }).catch(() => {}).then(() => {
+    function markReady() {
       view.requestAnimationFrame(() => {
         // 先让设置的尺寸生效，再开动画
         void capsule.offsetWidth;
         stage.classList.add('is-ready');
       });
-    });
+    }
+    // 读取配置可能因应用正忙而失败：先按默认值显示，之后隔一会儿重读，直到读到为止（不沿用默认的缩回时间）
+    function loadConfig(attempt) {
+      if (state.disposed) return;
+      Promise.resolve().then(() => api.getConfig()).then((config) => {
+        if (state.disposed) return true;
+        if (!config) return false;
+        applyMetrics(config);
+        restartIdleTimer();
+        return true;
+      }, () => false).then((loaded) => {
+        if (attempt === 0) markReady();
+        if (loaded || state.disposed || attempt + 1 >= CONFIG_RETRY_LIMIT) return;
+        view.setTimeout(() => loadConfig(attempt + 1), CONFIG_RETRY_DELAY_MS);
+      });
+    }
+    loadConfig(0);
 
     return Object.freeze({
       dispose() {

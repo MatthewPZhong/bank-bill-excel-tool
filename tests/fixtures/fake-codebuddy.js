@@ -89,6 +89,26 @@ const MODES = {
     delta(deltas[0]);
     hang();
   },
+  // 启动器：真正干活的是它派生的进程（继承输出管道、忽略 SIGTERM，把自己的 PID 写到 FAKE_CODEBUDDY_WORKER_PID_FILE）
+  async launcher() {
+    init();
+    delta(deltas[0]);
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, ['-e', `
+      process.on('SIGTERM', () => {});
+      require('node:fs').writeFileSync(process.env.FAKE_CODEBUDDY_WORKER_PID_FILE, String(process.pid));
+      setInterval(() => {}, 1000);
+    `], { stdio: ['ignore', 'inherit', 'inherit'] });
+    hang();
+  },
+  // 正常回复，但整段输出里都没有 session_id
+  async 'no-session'() {
+    write({ type: 'system', subtype: 'init', tools: [] });
+    for (const text of deltas) {
+      write({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } });
+    }
+    write({ type: 'result', subtype: 'success', is_error: false, result: fullText });
+  },
   // 一直不输出；收到 SIGTERM 后才补发带会话 ID 的 init 消息再退出（被停止的轮次迟到的会话 ID）
   async 'late-init'() {
     process.on('SIGTERM', () => {

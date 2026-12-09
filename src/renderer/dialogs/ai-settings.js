@@ -268,6 +268,8 @@
         keyBusy: false,
         sessionBusy: false,
         saveLoop: null,
+        // 接口地址保存失败的次数：保存 API Key 前后对比，判断刚改的地址是否落定
+        urlSaveFailures: 0,
         pending: new Map(),
         // 因填写无效被清空的数字框：保持空白，直到用户重新填写或重新进入本页
         cleared: new Set()
@@ -455,6 +457,7 @@
             failure = errorText(error, '保存 AI助手 设置失败');
           }
           if (!alive()) return;
+          if (failure && field === 'gatewayBaseUrl') state.urlSaveFailures += 1;
           adopt(result);
           if (!failure) showFeedback('');
           else if (result && result.field === field) rejectField(field, failure);
@@ -526,12 +529,32 @@
         if (!state.loaded || state.keyBusy) return;
         hideBubble('gatewayApiKey');
         state.keyBusy = true;
-        state.requestId += 1;
         render();
+        // Key 要存到用户眼前这个接口地址名下：先等排队中的保存（可能正是刚改的接口地址）落定
+        const urlFailuresBefore = state.urlSaveFailures;
+        while (state.saveLoop) {
+          try {
+            await state.saveLoop;
+          } catch (_error) {
+            // 保存队列的失败已各自提示
+          }
+        }
+        if (!alive()) return;
+        if (apiKey && state.urlSaveFailures !== urlFailuresBefore) {
+          // 刚改的接口地址没保存成：这个 Key 是给新地址的，不能记到原地址名下
+          state.keyBusy = false;
+          keyInput.value = '';
+          render();
+          showBubble('gatewayApiKey', '接口地址未保存，API Key 也未保存；请先确认接口地址');
+          return;
+        }
+        state.requestId += 1;
+        const urlInput = settingInputs.find((item) => item.dataset.field === 'gatewayBaseUrl');
         let result = null;
         let failure = '';
         try {
-          result = await requireAssistantApi('setGatewayKey').setGatewayKey({ apiKey });
+          // 连同页面上显示的接口地址一起交给 Main 核对
+          result = await requireAssistantApi('setGatewayKey').setGatewayKey({ apiKey, baseUrl: urlInput ? urlInput.value.trim() : '' });
           if (!result || result.status !== 'success') failure = (result && result.message) || '保存 API Key 失败';
         } catch (error) {
           failure = errorText(error, '保存 API Key 失败');

@@ -20,6 +20,7 @@ function createFloatWindow({
   savePosition,
   isQuitting,
   onLoadFailed,
+  onPageLoaded,
   onClosed
 }) {
   let window = null;
@@ -146,6 +147,14 @@ function createFloatWindow({
       destroy();
       if (typeof onLoadFailed === 'function') onLoadFailed();
     };
+    // 页面加载完成后主动下发尺寸与配置，不依赖页面自己来读
+    if (created.webContents && typeof created.webContents.once === 'function') {
+      created.webContents.once('did-finish-load', () => {
+        if (window !== created) return;
+        send(describe());
+        if (typeof onPageLoaded === 'function') onPageLoaded();
+      });
+    }
     Promise.resolve(created.loadFile(htmlPath)).catch(failLoad);
     if (!displayListener && typeof screen.on === 'function') {
       displayListener = () => {
