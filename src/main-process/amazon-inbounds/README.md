@@ -78,7 +78,7 @@ channel 前缀 `amazonInbounds:`，preload 命名空间 `window.desktopApi.amazo
 | support-action · amazon-inbounds-data | `import:commit`、`run`、`data:delete-raw-file`、`data:link-import:commit` |
 | support-action · user-document-export | `export:result`、`data:save-raw-file`、`data:export` |
 
-support-action 经 `supportIpcHandle` 与其他业务操作互斥，忙碌时返回 `{ status: 'busy' }`。`import:prepare` 与 `data:link-import:prepare` 选完文件之后的读取同样登记为进行中的业务（`runRegisteredBusinessOperation`）：退出应用时等它读完并关掉读取器，安装 / 退出过渡期间返回忙碌。选择框的目录记忆 scope 为 `amazon-inbounds`。
+support-action 经 `supportIpcHandle` 登记为进行中的业务操作（`business-operation-registry.js`）。登记器只追踪活动的操作，不让它们互斥：两个操作可以同时在跑，只有安装 / 退出过渡期间新来的操作才返回 `{ status: 'busy' }`。本模块写入的一致性靠事务和修订号校验（`expectedRevision`，对不上返回 `state-changed`），不靠登记器。`import:prepare` 与 `data:link-import:prepare` 选完文件之后的读取同样登记为进行中的业务（`runRegisteredBusinessOperation`）：退出应用时等它读完并关掉读取器，安装 / 退出过渡期间返回忙碌。选择框的目录记忆 scope 为 `amazon-inbounds`。
 
 ## 验证入口
 
