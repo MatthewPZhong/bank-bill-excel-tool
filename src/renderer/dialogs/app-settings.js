@@ -1073,19 +1073,22 @@ function createAppUpdateSettingsDialog(options = {}) {
     }
 
     // 撤销 Main 中尚未提交的选择（换选、作废或关闭弹窗时）；只清内存，失败不影响界面。
-    function discardSelection() {
-      const selection = view.selection;
-      view.selection = null;
-      if (!selection) return;
+    function discardSelectionToken(selectionToken) {
       Promise.resolve()
         .then(() => {
           const api = getArchiveCenterApi();
           if (typeof api.discardStorageSelection === 'function') {
-            return api.discardStorageSelection(selection.selectionToken);
+            return api.discardStorageSelection(selectionToken);
           }
           return null;
         })
         .catch(() => {});
+    }
+
+    function discardSelection() {
+      const selection = view.selection;
+      view.selection = null;
+      if (selection) discardSelectionToken(selection.selectionToken);
     }
 
     function clearTarget() {
@@ -1122,13 +1125,28 @@ function createAppUpdateSettingsDialog(options = {}) {
       return readCurrent();
     }
 
+    // 旁观的迁移（如迁移中刷新后重开本弹窗）切换或结束时，按 Main 重读现存地址；位置变了则清空已选目标。
+    view.reloadCurrent = async () => {
+      const shownRoot = view.currentRoot;
+      const effectiveRoot = await readCurrent({ reportError: false });
+      if (!ownsView()) return;
+      if (effectiveRoot && shownRoot && effectiveRoot !== shownRoot) clearTarget();
+      updateStorageDialogControls();
+    };
+
     async function selectTarget() {
       if (view.busy || view.selectButton.disabled) return;
       view.busy = 'selecting';
       updateStorageDialogControls();
       try {
         const result = await getArchiveCenterApi().selectStorageLocation();
-        if (!ownsView()) return;
+        if (!ownsView()) {
+          // 选目录未返回时弹窗已关闭：按回包里的凭证撤销，不让放弃的选择在 Main 中继续有效。
+          if (result?.status === 'success' && result.selectionToken) {
+            discardSelectionToken(String(result.selectionToken));
+          }
+          return;
+        }
         if (result?.status === 'cancelled') return;
         if (result?.status !== 'success' || !result.storageRoot || !result.selectionToken) {
           throw new Error(result?.message || '选择存档位置失败');
@@ -2033,6 +2051,13 @@ function createAppUpdateSettingsDialog(options = {}) {
         ? { ...progress }
         : { status: 'idle', phase: '', processed: 0, total: 0 };
       renderStorageMigration();
+      const storageView = archiveState.storageDialog;
+      const migration = archiveState.storageMigration;
+      if (storageView && storageView.loaded && storageView.busy !== 'saving'
+          && typeof storageView.reloadCurrent === 'function'
+          && (migration.phase === 'switched' || ['done', 'failed', 'cleanup-pending'].includes(migration.status))) {
+        storageView.reloadCurrent();
+      }
     });
   }
   if (archiveApi && typeof archiveApi.onEntryMaintenanceCompleted === 'function') {

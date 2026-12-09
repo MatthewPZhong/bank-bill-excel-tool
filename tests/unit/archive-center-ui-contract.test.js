@@ -312,10 +312,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     // 【保存】只提交 Main 发的选择凭证，不从地址栏读回路径。
     assert.match(source, /getArchiveCenterApi\(\)\.changeStorageLocation\(selectionToken\)/);
     assert.doesNotMatch(source, /targetInput\.value\s*;/);
-    assert.match(source, /canClose: \(\) => !storageDialogCloseBlocked\(view\)/);
-    // 关闭弹窗即撤销 Main 中尚未提交的选择凭证。
-    assert.match(source, /onDispose: \(\) => \{[\s\S]*?discardSelection\(\);/);
-    assert.match(source, /api\.discardStorageSelection\(selection\.selectionToken\)/);
+    // 不可关闭条件、关闭即撤销凭证（含迟到的选择回包）由 renderer-lifecycle 的 app-settings 用例按交互验证。
     assert.match(source, /modalBridge\.pushModal\(settingsHandle, storageOverlay\)/);
     // 【取消】/× 只关闭弹窗；只有 saveTarget 调用迁移。
     assert.match(source, /action === 'cancel' \|\| action === 'close'\) closeView\(\)/);

@@ -427,6 +427,80 @@ test('【取消】撤销本窗口未提交的选择：别的窗口或旧凭证�
   }
 });
 
+test('迁移等待在途操作期间目录被替换：首次写目标前复核身份，不写 journal、不切换并作废凭证；等待期间快照报告进行中', async () => {
+  const current = await createFixture();
+  let releaseWait;
+  let swapped = false;
+  const wrapped = createManagerForFixture(current, {
+    runtime: current.runtime,
+    waitForArchiveOperations: () => new Promise((resolve) => {
+      releaseWait = () => {
+        fs.rmSync(current.targetRoot, { recursive: true, force: true });
+        fs.mkdirSync(current.targetRoot, { recursive: true });
+        swapped = true;
+        resolve();
+      };
+    })
+  });
+  try {
+    assert.equal((await wrapped.manager.initialize()).available, true);
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await wrapped.manager.selectStorageLocation();
+    const pending = wrapped.manager.commitStorageSelection(selected.selectionToken);
+    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    const state = wrapped.manager.getMigrationState();
+    assert.equal(state.status, 'running');
+    assert.equal(state.phase, 'prepared');
+    releaseWait();
+    const result = await pending;
+    assert.equal(swapped, true);
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_CHANGED', JSON.stringify(result));
+    assert.equal(fs.existsSync(current.journalPath), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.deepEqual(fs.readdirSync(current.targetRoot), [], '不得在被替换的目录里写任何内容');
+    assert.equal((await wrapped.manager.commitStorageSelection(selected.selectionToken)).code,
+      'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.notEqual(wrapped.manager.getMigrationState().status, 'running');
+  } finally {
+    current.close();
+  }
+});
+
+test('【变更】拒绝无法确认目录身份或文件夹名以空白结尾的位置，不签发凭证', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const realTarget = real(current.targetRoot);
+    const realFs = current.manager.fs;
+    current.manager.fs = {
+      ...realFs,
+      promises: {
+        ...realFs.promises,
+        async lstat(target, options) {
+          const stat = await realFs.promises.lstat(target, options);
+          if (path.resolve(String(target)) !== realTarget) return stat;
+          return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: 0n });
+        }
+      }
+    };
+    const noIdentity = await current.manager.selectStorageLocation();
+    assert.equal(noIdentity.code, 'ARCHIVE_STORAGE_IDENTITY_UNAVAILABLE', JSON.stringify(noIdentity));
+    assert.equal(noIdentity.selectionToken, undefined);
+    current.manager.fs = realFs;
+
+    current.manager.showOpenDialog = async () => ({ canceled: false, filePaths: [`${current.targetRoot} `] });
+    const trailing = await current.manager.selectStorageLocation();
+    assert.equal(trailing.code, 'ARCHIVE_STORAGE_ROOT_UNSUPPORTED', JSON.stringify(trailing));
+    assert.equal(current.manager.storageSelection, null);
+  } finally {
+    current.close();
+  }
+});
+
 test('选择与保存之间目录被替换时拒绝迁移并作废凭证', async () => {
   const current = await createFixture();
   try {

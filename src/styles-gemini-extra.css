@@ -654,11 +654,18 @@ td .muted { color: var(--muted); }
 }
 /* 存档中心【变更地址】弹窗（v3.2.27）：两行地址栏，变更行末是【变更】；地址栏只读、可选中复制，不截断成省略号。 */
 .archive-storage-dialog-card { width: min(100%, 640px); }
+/* 正文可收缩并纵向滚动：长路径折成多行时，底部【取消】【保存】仍留在卡片可见范围内。 */
 .archive-storage-dialog-body {
   display: grid;
+  align-content: start;
   gap: 12px;
   padding: 20px 28px 22px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
+.archive-storage-dialog-card > .dialog-header,
+.archive-storage-dialog-card > .dialog-actions { flex: 0 0 auto; }
 .archive-storage-dialog-row {
   display: grid;
   grid-template-columns: 64px minmax(0, 1fr) auto;
