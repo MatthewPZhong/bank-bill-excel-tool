@@ -153,3 +153,13 @@
 - `CHANGELOG.md`、`docs/VERSION_FEATURE_HISTORY.md` 新增 3.2.26 条目。
 - `docs/USER_GUIDE.md`：版本改为 v3.2.26，新增版本说明；新增第 42 条「单一日期文件过滤原始账单」、§1.15「Amazon Inbounds单管理」、§1.4「⭐ v3.2.26：平盘对账数据处理暂停使用，等待重做」，模块列表补 Amazon、平盘标注暂停（第 40、41 条与工具箱、动态背景的说明已随各分支写好）。
 - `release-notes.json` 新增 3.2.26 条目（5 条要点）：「开启应用后台」默认勾选后点 × 不再退出、Amazon 新模块、单一日期过滤、平盘暂停与历史数据删除、AI助手 / 动态背景 / 工具箱大 CSV。
+
+### 合并前人工复核与发布前事项（用户 2026-12-08 决定）
+
+- **资金口径人工复核，全部通过**：Amazon Inbounds单管理 B223 第 1–8 项（关闭）与 B227 第 1 项（接受现状，②③ 仍未定）；单一日期过滤 spec §5 R1–R8 与 B221、B222（接受现状，仍为已知问题）；平盘启动清理 spec §6。
+- **B213 关闭**：release 集成 3 轮审查按收窄口径（见上「Codex 审查」）没有再报工具箱的 P2，用户确认按此关闭。
+- **改到发布后**：B214（WorkBuddy 真实联调）；B208、B215、B218、B224（Windows 实机验收，本机为 macOS，在 Windows 安装包上进行）。
+
+### 架构策略历史补登（合入 main 之后）
+
+在 `9ea56a06` 上跑 `npm run release-check`，架构检查 FAIL：10 条 `ARCH-POLICY-HISTORY`。合入的 main 提交 `c7263b40`、`b5d49722`（只改文档）仍持有 v3.2.25 的 5 个保护字段（`shared-xlsx.requiredConsumers`、`business-task-adapters.requiredConsumers`、`business-task-adapters.activationEvidence`、`renderer-dialog-app-settings.allowedApiFields`、`renderer-dialog-ai-settings.allowedApiFields`），又不是本轮各条登记来源的祖先。按头提交 `b5d49722` 各补登 1 条（`sourcePolicyBlob` `6972ba1a`，与基线相同），`from` / `to` 与原登记相同，共 5 条；补登后架构检查 PASS（640 个提交）。
