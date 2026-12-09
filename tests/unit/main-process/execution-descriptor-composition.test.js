@@ -71,7 +71,8 @@ test('实际 G2 装配覆盖全部 83 个 taskKey、三 adapter 和四历史 rou
   const policies = compiled.archivePolicies.filter((policy) => policy.batchPolicy !== 'exclude');
   assert.equal(policies.length, 83);
   assert.equal(compiled.taskBindings.length, 83);
-  assert.equal(compiled.archivePolicies.length, 198);
+  // 198 为平盘清空后的数量；release/v3.2.26 再加动态背景特效 1 项、Amazon Inbounds单管理 10 项、通用设置与 AI助手 12 项（均为 exclude）。
+  assert.equal(compiled.archivePolicies.length, 221);
   assert.equal(compiled.archivePolicies.some((policy) => (
     policy.scopeId === 'position-reconciliation-process' || policy.channel.startsWith('position-reconciliation:')
   )), false);

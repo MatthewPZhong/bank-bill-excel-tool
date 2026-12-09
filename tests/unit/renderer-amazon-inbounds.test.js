@@ -97,7 +97,8 @@ test('不接存档中心：不在存档范围内，也不出现在存档中心�
   assert.equal(listVisibleArchiveScopes().some((scope) => scope.id === 'amazon-inbounds'), false);
   const start = appSettings.indexOf('const archiveModules = new Map(');
   const source = appSettings.slice(start, appSettings.indexOf('const archiveState = {', start));
-  assert.match(source, /Object\.values\(MODULES\)\s*\.filter\(\(module\) => module\.id !== 'amazon-inbounds'\)/);
+  // release/v3.2.26：平盘清空后模块筛选改由 listArchiveVisibleModules() 构造（已排除平盘），Amazon 在其上再排除。
+  assert.match(source, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => module\.id !== 'amazon-inbounds'\)/);
 });
 
 test('preload 的 17 个方法与主进程 channel 一一对应，渲染层不传文件路径', () => {
