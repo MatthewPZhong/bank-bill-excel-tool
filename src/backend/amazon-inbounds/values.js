@@ -5,7 +5,7 @@
 
 const crypto = require('node:crypto');
 
-const { gregorianTupleToExcelSerial } = require('../xlsx/number-date');
+const { decimalComparable, gregorianTupleToExcelSerial } = require('../xlsx/number-date');
 const {
   BATCH_NUMBER_DIGITS,
   BATCH_NUMBER_MAX,
@@ -16,6 +16,9 @@ const {
 
 const MONTH_NAMES = Object.freeze(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']);
 const SECONDS_PER_DAY = 86400;
+// Excel 的数值只保留 15 位有效数字：超过的金额、汇率写进数值单元格后读回来会变。
+const EXCEL_SIGNIFICANT_DIGITS = 15;
+const MAX_DECIMAL_TEXT_LENGTH = 64;
 const pad2 = (value) => String(value).padStart(2, '0');
 
 // 字符串去首尾空格；数值写成不带指数的十进制文本；其余为空串。
@@ -69,6 +72,33 @@ function decimalsEqual(left, right) {
   return a !== '' && a === canonicalDecimal(right);
 }
 
+// 有效数字（去掉前导零与末尾零之后的位数）不超过 15 位：写成 Excel 数值再读回来不会变。
+function isExcelExactDecimal(value) {
+  const parsed = parseDecimal(value);
+  return Boolean(parsed) && parsed.digits.toString().replace(/0+$/, '').length <= EXCEL_SIGNIFICANT_DIGITS;
+}
+
+// xlsx 数值单元格的原文（可能带指数）→ 不带指数的十进制文本，位数与原文一致；不是数字时返回空串。
+function decimalLexicalToText(lexical) {
+  const text = String(lexical == null ? '' : lexical).trim();
+  if (!text || text.length > MAX_DECIMAL_TEXT_LENGTH) return '';
+  let plain;
+  try {
+    plain = decimalComparable(text);
+  } catch (_error) {
+    return '';
+  }
+  return typeof plain === 'string' && plain.length <= MAX_DECIMAL_TEXT_LENGTH ? plain : '';
+}
+
+// xlsx 数值单元格当作金额、汇率读：按 Excel 的 15 位有效数字取整，去掉二进制浮点的尾差（668.30000000000007 → 668.3）。
+function numericLexicalToDecimal(lexical) {
+  if (!decimalLexicalToText(lexical)) return '';
+  const number = Number(String(lexical).trim());
+  if (!Number.isFinite(number)) return '';
+  return canonicalDecimal(numberToDecimalText(Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS))));
+}
+
 // 界面显示用：小数位不足 minDecimals 时补零，超出的不截断、不舍入；grouping 为 true 时整数部分加千分位。
 function formatDecimalDisplay(value, minDecimals = 0, { grouping = false } = {}) {
   const text = canonicalDecimal(value);
@@ -86,6 +116,7 @@ function validateFxRate(value) {
   if (!text) return { ok: false, message: '请输入汇率' };
   const match = text.match(/^(\d+)(?:\.(\d+))?$/);
   if (!match) return { ok: false, message: '汇率只能是数字，例如 94.598329' };
+  if (!isExcelExactDecimal(text)) return { ok: false, message: `汇率最多 ${EXCEL_SIGNIFICANT_DIGITS} 位有效数字` };
   if (match[1].replace(/^0+(?=\d)/, '').length > FX_RATE_MAX_INTEGER_DIGITS) return { ok: false, message: '汇率数值过大' };
   if ((match[2] || '').length > FX_RATE_MAX_DECIMALS) {
     return { ok: false, message: `汇率最多 ${FX_RATE_MAX_DECIMALS} 位小数` };
@@ -191,6 +222,12 @@ function excelSerialToIso(serial) {
   return validWallClock(tuple) ? wallClockToIso(tuple) : '';
 }
 
+// xlsx 日期单元格（t="d"）的 ISO 原文 → 墙上时间：按原文的年月日时分秒取，不经本机时区换算；秒以下按 Excel 序号的口径四舍五入。
+function isoLexicalToIso(lexical) {
+  const serialText = gregorianTupleToExcelSerial(String(lexical == null ? '' : lexical));
+  return serialText === null ? '' : excelSerialToIso(Number(serialText));
+}
+
 // 单元格值（文本或 Excel 序号）→ 规整后的墙上时间；无法识别时返回空串。
 function parseApprovedOn(value) {
   if (typeof value === 'number') return excelSerialToIso(value);
@@ -203,12 +240,22 @@ function isoToExcelSerial(iso) {
   return Number.isFinite(serial) ? serial : null;
 }
 
-// 与关联表模板的显示格式一致：2026/9/5 5:32 AM。
-function formatApprovedOnDisplay(iso) {
+function approvedOnText(iso, withSeconds) {
   const tuple = isoToWallClock(iso);
   if (!tuple) return '';
   const hour12 = tuple.hour % 12 === 0 ? 12 : tuple.hour % 12;
-  return `${tuple.year}/${tuple.month}/${tuple.day} ${hour12}:${pad2(tuple.minute)} ${tuple.hour < 12 ? 'AM' : 'PM'}`;
+  const seconds = withSeconds && tuple.second ? `:${pad2(tuple.second)}` : '';
+  return `${tuple.year}/${tuple.month}/${tuple.day} ${hour12}:${pad2(tuple.minute)}${seconds} ${tuple.hour < 12 ? 'AM' : 'PM'}`;
+}
+
+// 与关联表模板的显示格式一致：2026/9/5 5:32 AM（只到分钟）。
+function formatApprovedOnDisplay(iso) {
+  return approvedOnText(iso, false);
+}
+
+// 能原样读回来的文本写法：秒不为 0 时带上秒（2026/9/5 5:32:07 AM），parseApprovedOnText 读回同一个时间。
+function formatApprovedOnText(iso) {
+  return approvedOnText(iso, true);
 }
 
 function isBatchNumberText(value) {
@@ -263,17 +310,22 @@ module.exports = {
   buildPaymentId,
   canonicalDecimal,
   cellText,
+  decimalLexicalToText,
   decimalsEqual,
   excelSerialToIso,
   formatApprovedOnDisplay,
+  formatApprovedOnText,
   formatBatchNumber,
   formatDecimalDisplay,
   isBatchNumberText,
+  isExcelExactDecimal,
+  isoLexicalToIso,
   isoToExcelSerial,
   isoToWallClock,
   normalizeBatchNumber,
   normalizeRef,
   numberToDecimalText,
+  numericLexicalToDecimal,
   parseApprovedOn,
   parseApprovedOnText,
   parseDecimal,

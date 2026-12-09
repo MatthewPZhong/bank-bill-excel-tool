@@ -75,7 +75,7 @@ test('入库的行有一行已在库内时整批回滚，不留下半个文件',
   assert.deepEqual([overview.rawFileCount, overview.pendingRowCount, overview.revision], [1, 1, 1]);
 });
 
-test('制单落库：写入关联表与运行记录，文件转为已制单，结果表由关联表派生', (t) => {
+test('制单落库：写入关联表与运行记录，文件转为已制单', (t) => {
   const db = openDb(t);
   const { applied } = importAndRun(db);
   assert.deepEqual(applied.run, {
@@ -86,11 +86,11 @@ test('制单落库：写入关联表与运行记录，文件转为已制单，�
   const overview = repo.getOverview(db);
   assert.deepEqual([overview.pendingFileCount, overview.pendingRowCount, overview.linkRowCount, overview.maxBatchNumber], [0, 0, 3, 3]);
   assert.deepEqual(repo.listRawFiles(db).map((file) => [file.fileName, file.status, file.linkRowCount]), [['b.csv', 'linked', 1], ['a.csv', 'linked', 2]]);
-  assert.deepEqual(plain(repo.listResultRows(db).rows), [
-    { batchNo: '000001', ref: '20260910', sellerId: 'SELLER', usd: '12.5' },
-    { batchNo: '000002', ref: '20260910', sellerId: 'SELLER', usd: '12.5' },
-    { batchNo: '000003', ref: '20260910', sellerId: 'SELLER', usd: '12.5' }
-  ]);
+  assert.deepEqual(
+    repo.listLinkRows(db).rows.map((row) => [row.batchNo, row.ref, row.sellerId, row.usd]),
+    [['000001', '20260910', 'SELLER', '12.5'], ['000002', '20260910', 'SELLER', '12.5'], ['000003', '20260910', 'SELLER', '12.5']]
+  );
+  assert.deepEqual([repo.countLinkRowsByRun(db, 1), repo.countLinkRowsByRun(db, 99)], [3, 0]);
   assert.deepEqual(repo.listLinkRowsByRun(db, 1).map((row) => row.batchNo), ['000001', '000002', '000003']);
   assert.deepEqual(repo.getRun(db, 1).batchTo, '000003');
   assert.equal(repo.getRun(db, 99), null);
@@ -249,26 +249,67 @@ test('整表替换时要删除或修改的行已不存在，或修订号过期�
   assert.equal(repo.getOverview(db).revision, applied.revision);
 });
 
-test('关联表与结果表的搜索按列模糊匹配，% 和 _ 按字面处理，分页取数', (t) => {
+test('关联表分页取数：总数、偏移与每页行数', (t) => {
   const db = openDb(t);
   repo.applyRun(db, {
     kind: 'run', fxRate: '80', ref: '20260910', createdAt: 'x', historyOperation: 'remake',
-    inserts: [
-      linkRow('000001', { storeName: 'Alpha_Store', sellerId: 'AAA' }),
-      linkRow('000002', { storeName: 'AlphaXStore', sellerId: 'BBB' }),
-      linkRow('000003', { storeName: '100% Cotton', sellerId: 'CCC', usd: '99.9' })
-    ]
+    inserts: [linkRow('000001'), linkRow('000002'), linkRow('000003')]
   });
-  assert.deepEqual(repo.listLinkRows(db, { query: 'alpha' }).rows.map((row) => row.batchNo), ['000001', '000002']);
-  assert.deepEqual(repo.listLinkRows(db, { query: 'Alpha_' }).rows.map((row) => row.batchNo), ['000001']);
-  assert.deepEqual(repo.listLinkRows(db, { query: '100%' }).rows.map((row) => row.batchNo), ['000003']);
-  assert.deepEqual(repo.listLinkRows(db, { query: '20260910-000002' }).rows.map((row) => row.batchNo), ['000002']);
-  assert.equal(repo.listLinkRows(db, { query: '  ' }).total, 3);
-  // 结果表不看店铺名
-  assert.equal(repo.listResultRows(db, { query: 'Cotton' }).total, 0);
-  assert.deepEqual(repo.listResultRows(db, { query: 'ccc' }).rows.map((row) => row.batchNo), ['000003']);
   const page = repo.listLinkRows(db, { offset: 1, limit: 1 });
   assert.deepEqual([page.total, page.offset, page.rows.map((row) => row.batchNo)], [3, 1, ['000002']]);
+  assert.deepEqual(repo.listLinkRows(db, { offset: 5 }).rows, []);
+  assert.deepEqual(repo.pageOf({ offset: -3, limit: 0 }), repo.pageOf());
+});
+
+test('已脱离关联表的原始行：只列已制单文件里没有关联表行的，带上它离开关联表时的最后一份快照', (t) => {
+  const db = openDb(t);
+  const { applied } = importAndRun(db);
+  // 再入库一个还没制单的文件：它的行不算"脱离"。
+  repo.insertRawFiles(db, { files: [rawFile('c.csv', ['c1'])], importedAt: '2026-09-11 09:00:00', expectedRevision: applied.revision });
+  assert.deepEqual(repo.listDetachedRawRows(db), []);
+
+  const links = repo.listAllLinkRows(db);
+  // 000001 先改金额、再删除；000003 直接删除。
+  repo.replaceLinkRows(db, {
+    modified: [{ id: links[0].id, row: { ...links[0], payableInr: '900' } }],
+    recordedAt: '2026-09-11 10:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
+  });
+  repo.replaceLinkRows(db, {
+    removedIds: [links[0].id, links[2].id],
+    recordedAt: '2026-09-11 11:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
+  });
+  const detached = repo.listDetachedRawRows(db);
+  assert.deepEqual(
+    detached.map((row) => [row.rawRowId, row.rawFileId, row.statementNumber, row.payableInr, row.lastSnapshot.batchNo, row.lastSnapshot.payableInr]),
+    [[links[0].rawRowId, links[0].rawFileId, 'ST-a1', '1000', '000001', '900'], [links[2].rawRowId, links[2].rawFileId, 'ST-b1', '1000', '000003', '1000']]
+  );
+  assert.deepEqual(
+    db.prepare('SELECT batch_no AS batchNo, raw_row_id AS rawRowId FROM amazon_inbounds_link_history ORDER BY id').all().map((row) => [row.batchNo, row.rawRowId]),
+    [['000001', links[0].rawRowId], ['000001', links[0].rawRowId], ['000003', links[2].rawRowId]]
+  );
+});
+
+test('留痕表的 raw_row_id 列：旧结构的库启动时补列并按快照回填，重复执行不出错', (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE amazon_inbounds_link_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      operation TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      batch_no TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL
+    );
+    INSERT INTO amazon_inbounds_link_history (operation, recorded_at, batch_no, snapshot_json)
+    VALUES ('link-import-delete', 'x', '000001', '{"batchNo":"000001","rawRowId":7}'),
+           ('link-import-delete', 'x', '000002', '{"batchNo":"000002","rawRowId":null}');
+  `);
+  ensureAmazonInboundsSupport(db);
+  ensureAmazonInboundsSupport(db);
+  assert.deepEqual(
+    db.prepare('SELECT batch_no AS batchNo, raw_row_id AS rawRowId FROM amazon_inbounds_link_history ORDER BY id').all().map((row) => [row.batchNo, row.rawRowId]),
+    [['000001', 7], ['000002', null]]
+  );
 });
 
 test('原始表按文件名搜索，按导入日期区间取文件与行（含首尾）', (t) => {

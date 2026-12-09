@@ -1671,8 +1671,12 @@ class AppDatabase {
     return amazonInboundsRepository.listLinkRows(this.db, payload);
   }
 
-  amazonInboundsListResultRows(payload) {
-    return amazonInboundsRepository.listResultRows(this.db, payload);
+  amazonInboundsCountLinkRowsByRun(payload) {
+    return amazonInboundsRepository.countLinkRowsByRun(this.db, payload);
+  }
+
+  amazonInboundsListDetachedRawRows() {
+    return amazonInboundsRepository.listDetachedRawRows(this.db);
   }
 
   amazonInboundsListAllLinkRows() {

@@ -12,7 +12,15 @@ const {
   RESULT_CURRENCY,
   RESULT_HEADERS
 } = require('../../backend/amazon-inbounds/definitions');
-const { buildPaymentId, isoToExcelSerial, usdFromInr } = require('../../backend/amazon-inbounds/values');
+const {
+  buildPaymentId,
+  canonicalDecimal,
+  formatApprovedOnText,
+  isoToExcelSerial,
+  numberToDecimalText,
+  parseApprovedOnText,
+  usdFromInr
+} = require('../../backend/amazon-inbounds/values');
 
 const SHEET_NAME = 'Sheet1';
 const RAW_WIDTHS = Object.freeze([2.9, 20.6, 23.5, 20.8, 20.8, 31.4, 17.3, 22.4]);
@@ -47,10 +55,21 @@ async function toBuffer(workbook) {
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
-// 十进制文本写成数值单元格；不是数字的原样写文本，不丢内容。
-function numericCell(text) {
+// 十进制文本写成数值单元格。写之前核对这个数值读回来还是原来的数：金额、汇率差一分也不能悄悄写出去，
+//   对不上就停止导出并指出是哪一行（入库时已限制在 15 位有效数字以内，正常不会走到）。
+//   报错只说位置不带数值：这条信息会进活动日志，日志里不写金额。
+function numericCell(text, label) {
   const number = Number(text);
-  return text !== '' && Number.isFinite(number) ? number : text;
+  const exact = canonicalDecimal(text);
+  if (!exact || !Number.isFinite(number) || canonicalDecimal(numberToDecimalText(number)) !== exact) {
+    throw new Error(`${label}无法精确写成 Excel 数值`);
+  }
+  return number;
+}
+
+// Ref 是 8 位数字：写成数值会丢掉前导零的（如 02010910）写成文本，读回来还是原样。
+function refCell(ref) {
+  return /^[1-9]\d*$/.test(ref) ? Number(ref) : ref;
 }
 
 function styleRow(row, font, alignment) {
@@ -65,8 +84,9 @@ async function buildResultWorkbook(linkRows) {
   const { workbook, sheet } = createSheet(RESULT_WIDTHS);
   styleRow(sheet.addRow([...RESULT_HEADERS]), RESULT_HEADER_FONT, {});
   for (const row of linkRows) {
+    const paymentId = buildPaymentId(row.ref, row.batchNo);
     styleRow(
-      sheet.addRow([buildPaymentId(row.ref, row.batchNo), row.sellerId, numericCell(row.usd), RESULT_CURRENCY]),
+      sheet.addRow([paymentId, row.sellerId, numericCell(row.usd, `${paymentId} 的 amount `), RESULT_CURRENCY]),
       DATA_FONT,
       MIDDLE
     );
@@ -86,8 +106,9 @@ async function buildLinkWorkbook(linkRows) {
   });
   linkRows.forEach((row, index) => {
     const rowNumber = index + 2;
-    const usdValue = numericCell(row.usd);
-    const usdMatchesFormula = typeof usdValue === 'number' && usdFromInr(row.payableInr, row.fxRate) === row.usd;
+    const where = `Batch # ${row.batchNo} 的`;
+    const usdValue = numericCell(row.usd, `${where} USD `);
+    const usdMatchesFormula = usdFromInr(row.payableInr, row.fxRate) === row.usd;
     const approvedOnSerial = isoToExcelSerial(row.approvedOn);
     const excelRow = sheet.addRow([
       row.fileName,
@@ -95,14 +116,14 @@ async function buildLinkWorkbook(linkRows) {
       row.amazonSellerId,
       row.statementNumber,
       row.shipmentNumber,
-      numericCell(row.payableInr),
+      numericCell(row.payableInr, `${where} ${LINK_HEADERS[5]} `),
       row.approvedBy,
       approvedOnSerial === null ? row.approvedOn : approvedOnSerial,
       row.batchNo,
-      numericCell(row.fxRate),
+      numericCell(row.fxRate, `${where} FX Rate `),
       usdMatchesFormula ? { formula: `ROUND(F${rowNumber}/J${rowNumber},2)`, result: usdValue } : usdValue,
       row.sellerId === row.amazonSellerId ? { formula: `C${rowNumber}`, result: row.sellerId } : row.sellerId,
-      numericCell(row.ref)
+      refCell(row.ref)
     ]);
     styleRow(excelRow, DATA_FONT, MIDDLE);
     excelRow.getCell(6).numFmt = NUMBER_FORMATS.amount;
@@ -115,25 +136,27 @@ async function buildLinkWorkbook(linkRows) {
 }
 
 // 原始表：首列序号与金额是数值，Approved_On 保留导入时的原文。
+//   原文读不回入库时的时间（旧数据只存到分钟的写法等）时，改写成能原样读回来的写法：另存出去的文件再导入，
+//   必须还是同一批数据，不能因为秒数被抹掉而被当成新数据再制一次单。
 async function buildRawWorkbook(rawRows) {
   const { workbook, sheet } = createSheet(RAW_WIDTHS);
-  const header = sheet.addRow(RAW_HEADERS.map((text, index) => (index === 0 ? numericCell(text) : text)));
+  const header = sheet.addRow(RAW_HEADERS.map((text, index) => (index === 0 ? Number(text) : text)));
   header.height = RAW_ROW_HEIGHT;
   styleRow(header, RAW_FONT, MIDDLE);
-  for (const row of rawRows) {
+  rawRows.forEach((row, index) => {
     const excelRow = sheet.addRow([
       String(Number(row.seqText)) === row.seqText ? Number(row.seqText) : row.seqText,
       row.storeName,
       row.amazonSellerId,
       row.statementNumber,
       row.shipmentNumber,
-      numericCell(row.payableInr),
+      numericCell(row.payableInr, `第 ${index + 2} 行的 ${RAW_HEADERS[5]} `),
       row.approvedBy,
-      row.approvedOnText
+      parseApprovedOnText(row.approvedOnText) === row.approvedOn ? row.approvedOnText : formatApprovedOnText(row.approvedOn)
     ]);
     excelRow.height = RAW_ROW_HEIGHT;
     styleRow(excelRow, RAW_FONT, MIDDLE);
-  }
+  });
   return toBuffer(workbook);
 }
 

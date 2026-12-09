@@ -1,7 +1,10 @@
 'use strict';
 
 // Amazon Inbounds单管理：读取原始表（.csv / .xlsx）与回导的关联表（.xlsx），校验表头和数据行。
-//   csv 走 file-service 的通用读取（UTF-8，可带 BOM，单元格保持文本）；xlsx 用 SheetJS 读第一个工作表的原始值。
+//   csv：必须是 UTF-8 文本（可带 BOM），按 RFC 4180 解析，单元格都是文本；内容其实是 Excel 工作簿的 .csv 直接拒绝。
+//   xlsx：用 src/backend/xlsx 的流式读取器只读第一个工作表。按实际单元格读，不看文件声明的使用范围；
+//         数值、日期保留文件里的原文，不经浮点或本机时区换算；数字格式一并读出，用来发现“显示值与实际值不同”的标识。
+//   两种文件都要求与模板列完全一致：模板列之外有内容的行不当成空行跳过，而是报出行号。
 //   返回 { ok: true, ... } 或 { ok: false, message, detailLines }，不抛业务错误。
 
 const fs = require('node:fs');
@@ -9,9 +12,11 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 
 const { describeHeaderMismatch, normalizeHeaders } = require('../file-service/header-structure-diff');
-const { readRows } = require('../file-service/readers');
+const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const {
   LINK_HEADERS,
+  LINK_MAX_DATA_ROWS,
+  LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,
@@ -21,11 +26,15 @@ const {
 } = require('./definitions');
 const {
   canonicalDecimal,
-  cellText,
-  formatApprovedOnDisplay,
+  decimalLexicalToText,
+  excelSerialToIso,
+  formatApprovedOnText,
+  isExcelExactDecimal,
+  isoLexicalToIso,
   normalizeBatchNumber,
   normalizeRef,
-  parseApprovedOn,
+  numericLexicalToDecimal,
+  parseApprovedOnText,
   parseDecimal,
   rawRowFingerprint
 } = require('./values');
@@ -33,9 +42,33 @@ const {
 const MAX_ROW_ERROR_LINES = 50;
 const RAW_EXTENSIONS = Object.freeze(['.csv', '.xlsx']);
 const LINK_EXTENSIONS = Object.freeze(['.xlsx']);
+// 表头行最多看这么多列，足够报出与模板的差异。
+const HEADER_SCAN_COLUMNS = 64;
+// xlsx 读取预算：只有格式、没有内容的单元格也要逐个扫过，计入总量；单行的原文大小另有上限。
+const SCAN_SLACK_CELLS = 2000000;
+const MAX_ROW_BYTES = 8 * 1024 * 1024;
+const SHARED_STRINGS_MEMORY_BYTES = 64 * 1024 * 1024;
+const SHARED_STRINGS_LRU_ENTRIES = 8192;
+const REPLACEMENT_CHARACTER = '�';
+const UNREADABLE_TEXT_HINT = '含无法识别的字符，请把文件另存为 UTF-8 编码的 csv 或 xlsx';
 
 function failure(message, detailLines = []) {
   return { ok: false, message, detailLines };
+}
+
+const FS_ERROR_HINTS = Object.freeze({
+  ENOENT: '文件不存在或已被移走',
+  EACCES: '没有读取权限',
+  EPERM: '没有读取权限',
+  EBUSY: '文件正被其他程序占用，请关闭后再试',
+  EISDIR: '选中的是文件夹，不是文件'
+});
+
+// 报错明细只带文件名，不带本机的完整路径。
+function errorText(error, filePath) {
+  if (error && FS_ERROR_HINTS[error.code]) return FS_ERROR_HINTS[error.code];
+  const text = error && error.message ? String(error.message) : String(error);
+  return filePath ? text.split(filePath).join(path.basename(filePath)) : text;
 }
 
 function limitLines(lines) {
@@ -43,71 +76,235 @@ function limitLines(lines) {
   return [...lines.slice(0, MAX_ROW_ERROR_LINES), `……共 ${lines.length} 处，仅列出前 ${MAX_ROW_ERROR_LINES} 处`];
 }
 
-function isZip(bytes) {
-  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+// 读取中途要整份放弃时抛出（超出行数、超出读取预算），带着要返回的失败结果。
+class ReadStop extends Error {
+  constructor(result) {
+    super(result.message);
+    this.result = result;
+  }
 }
 
-// 第一个工作表的各行原始值，保留物理行号；使用范围不从 A 列开始时前面的列补空串。
-function xlsxRows(bytes, fileName) {
-  if (!isZip(bytes)) return failure(`不是有效的 xlsx 文件：${fileName}`);
+function isZipSignature(bytes) {
+  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b
+    && ((bytes[2] === 0x03 && bytes[3] === 0x04) || (bytes[2] === 0x05 && bytes[3] === 0x06) || (bytes[2] === 0x07 && bytes[3] === 0x08));
+}
+
+function isOleSignature(bytes) {
+  return bytes.length >= 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+}
+
+function leadingBytes(filePath, count) {
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(count);
+    return buffer.subarray(0, fs.readSync(descriptor, buffer, 0, count, 0));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+// 收集有内容的行。第一行有内容的行当作表头（保留到 HEADER_SCAN_COLUMNS 列）；其余每行只留模板宽度内的单元格，
+//   模板之外第一个有内容的列记在 extraColumn。完全没有内容的行不进来。
+function createCollector({ width, maxDataRows, fileName }) {
+  const rows = [];
+  let header = null;
+  return {
+    add(rowNumber, entries) {
+      if (!entries.length) return;
+      if (!header) {
+        const cells = [];
+        let overflow = false;
+        for (const [column, cell] of entries) {
+          if (column < HEADER_SCAN_COLUMNS) cells[column] = cell;
+          else overflow = true;
+        }
+        header = { rowNumber, cells: Array.from(cells, (cell) => cell || null), overflow };
+        return;
+      }
+      if (rows.length >= maxDataRows) throw new ReadStop(failure(`数据行超过 ${maxDataRows} 行：${fileName}`));
+      const cells = new Array(width).fill(null);
+      let extraColumn = null;
+      for (const [column, cell] of entries) {
+        if (column < width) cells[column] = cell;
+        else if (extraColumn === null || column < extraColumn) extraColumn = column;
+      }
+      rows.push({ rowNumber, cells, extraColumn });
+    },
+    result() {
+      return { ok: true, header, rows };
+    }
+  };
+}
+
+// RFC 4180：字段可以用双引号包住，里面的引号写成两个；没用引号包住的字段里的引号按原样保留。
+//   引号不成对，或闭合引号后面还跟着别的字符时不猜测，返回出问题的记录序号。
+function parseCsv(content) {
+  const rows = [];
+  const length = content.length;
+  let row = [];
+  let index = 0;
+  while (index < length) {
+    let value;
+    if (content[index] === '"') {
+      const parts = [];
+      let cursor = index + 1;
+      for (;;) {
+        const quote = content.indexOf('"', cursor);
+        if (quote < 0) return { errorRow: rows.length + 1 };
+        parts.push(content.slice(cursor, quote));
+        if (content[quote + 1] !== '"') {
+          index = quote + 1;
+          break;
+        }
+        parts.push('"');
+        cursor = quote + 2;
+      }
+      value = parts.join('');
+      if (index < length && content[index] !== ',' && content[index] !== '\r' && content[index] !== '\n') {
+        return { errorRow: rows.length + 1 };
+      }
+    } else {
+      let cursor = index;
+      while (cursor < length && content[cursor] !== ',' && content[cursor] !== '\r' && content[cursor] !== '\n') cursor += 1;
+      value = content.slice(index, cursor);
+      index = cursor;
+    }
+    row.push(value);
+    if (index >= length) break;
+    if (content[index] === ',') {
+      index += 1;
+      if (index >= length) row.push('');
+      continue;
+    }
+    index += content[index] === '\r' && content[index + 1] === '\n' ? 2 : 1;
+    rows.push(row);
+    row = [];
+  }
+  if (row.length) rows.push(row);
+  return { rows };
+}
+
+function readCsvTable(filePath, { fileName, maxBytes }, collector) {
+  const bytes = fs.readFileSync(filePath);
+  if (bytes.length > maxBytes) return failure(`文件超过 ${maxBytes / 1024 / 1024} MB：${fileName}`);
+  if (isZipSignature(bytes) || isOleSignature(bytes)) {
+    return failure(`文件内容是 Excel 工作簿，不是 csv 文本：${fileName}`, ['请在 Excel 中另存为 xlsx 后再导入']);
+  }
+  let content;
+  try {
+    content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (_error) {
+    return failure(`文件不是 UTF-8 编码：${fileName}`, ['请把文件另存为 UTF-8 编码的 csv 或 xlsx 后再导入']);
+  }
+  if (content.includes('\u0000')) return failure(`文件内容不是 csv 文本：${fileName}`);
+  const parsed = parseCsv(content);
+  if (parsed.errorRow) return failure(`csv 的引号不成对，无法确定单元格内容：${fileName}`, [`第 ${parsed.errorRow} 行`]);
+  parsed.rows.forEach((fields, rowIndex) => {
+    const entries = [];
+    fields.forEach((field, column) => {
+      const text = field.trim();
+      if (text) entries.push([column, { type: 'text', text }]);
+    });
+    collector.add(rowIndex + 1, entries);
+  });
+  return null;
+}
+
+// 读取器的单元格 → 本模块用的单元格。没有内容的返回 null；公式没有缓存结果的单独标出，不当成空。
+function xlsxCell(cell) {
+  switch (cell.cellType) {
+    case 'text': {
+      const text = String(cell.decodedSemanticValue == null ? '' : cell.decodedSemanticValue).trim();
+      return text ? { type: 'text', text } : null;
+    }
+    case 'number':
+      return { type: 'number', lexical: String(cell.rawLexicalValue), format: String(cell.sourceFormat || 'General') };
+    case 'date':
+      return { type: 'date', lexical: String(cell.rawLexicalValue) };
+    case 'boolean':
+      return { type: 'text', text: cell.decodedSemanticValue ? 'TRUE' : 'FALSE' };
+    case 'error':
+      return { type: 'error', text: String(cell.decodedSemanticValue == null ? '' : cell.decodedSemanticValue) };
+    default:
+      return cell.hasFormula ? { type: 'formula' } : null;
+  }
+}
+
+async function readXlsxTable(filePath, { fileName, maxScannedCells }, collector) {
+  if (!isZipSignature(leadingBytes(filePath, 4))) return failure(`不是有效的 xlsx 文件：${fileName}`);
   let workbook;
   try {
-    workbook = XLSX.read(bytes, { type: 'buffer', cellDates: false });
+    workbook = await openRichWorkbook(filePath, {
+      memoryBudgetBytes: SHARED_STRINGS_MEMORY_BYTES,
+      lruMaxEntries: SHARED_STRINGS_LRU_ENTRIES,
+      maxRowBytes: MAX_ROW_BYTES
+    });
   } catch (error) {
-    return failure(`无法读取 Excel：${fileName}`, [error && error.message ? error.message : String(error)]);
+    return failure(`无法读取 Excel：${fileName}`, [errorText(error, filePath)]);
   }
-  const sheetNames = Array.isArray(workbook.SheetNames) ? workbook.SheetNames : [];
-  if (!sheetNames.length) return failure(`文件中没有工作表：${fileName}`);
-  if (workbook.Workbook && workbook.Workbook.WBProps && workbook.Workbook.WBProps.date1904) {
-    return failure(`不支持使用 1904 日期系统的工作簿：${fileName}`);
-  }
-  const sheet = workbook.Sheets[sheetNames[0]];
-  const records = XLSX.utils.sheet_to_json(sheet, { header: 'A', defval: '', raw: true, blankrows: false });
-  const rows = records.map((record) => {
-    const sparse = [];
-    for (const [columnName, value] of Object.entries(record)) sparse[XLSX.utils.decode_col(columnName)] = value;
-    return {
-      rowNumber: Number.isSafeInteger(record.__rowNum__) ? record.__rowNum__ + 1 : null,
-      values: Array.from(sparse, (value) => (value === undefined ? '' : value))
-    };
-  });
-  return { ok: true, rows };
-}
-
-function csvRows(filePath, fileName) {
-  let rows;
+  let failed = null;
   try {
-    rows = readRows(filePath, { blankrows: true });
+    if (workbook.date1904) {
+      failed = failure(`不支持使用 1904 日期系统的工作簿：${fileName}`);
+    } else {
+      let scannedCells = 0;
+      await workbook.scanSheet(0, (row) => {
+        scannedCells += row.cells.length + 1;
+        if (scannedCells > maxScannedCells) {
+          throw new ReadStop(failure(`工作表里的单元格过多（只有格式的空白单元格也算），请删除多余的行列后再导入：${fileName}`));
+        }
+        const entries = [];
+        for (const cell of row.cells) {
+          const value = xlsxCell(cell);
+          if (value) entries.push([cell.columnIndex, value]);
+        }
+        collector.add(row.rowIndex, entries);
+      });
+    }
   } catch (error) {
-    return failure(`无法读取文件：${fileName}`, [error && error.message ? error.message : String(error)]);
+    failed = error instanceof ReadStop ? error.result : failure(`无法读取 Excel：${fileName}`, [errorText(error, filePath)]);
+  } finally {
+    try {
+      await workbook.close();
+    } catch (error) {
+      if (!failed) failed = failure(`无法读取 Excel：${fileName}`, [errorText(error, filePath)]);
+    }
   }
-  return { ok: true, rows: rows.map((values, index) => ({ rowNumber: index + 1, values: Array.isArray(values) ? values : [] })) };
+  return failed;
 }
 
-function readTableRows(filePath, { fileName, extensions }) {
+async function readTable(filePath, { fileName, extensions, width, maxBytes, maxDataRows }) {
   const extension = path.extname(filePath).toLowerCase();
   if (!extensions.includes(extension)) {
     return failure(`只支持 ${extensions.map((item) => item.slice(1)).join('、')} 文件：${fileName}`);
   }
-  let size;
+  const collector = createCollector({ width, maxDataRows, fileName });
+  let failed;
   try {
-    size = fs.statSync(filePath).size;
+    const { size } = fs.statSync(filePath);
+    if (size === 0) return failure(`文件为空：${fileName}`);
+    if (size > maxBytes) return failure(`文件超过 ${maxBytes / 1024 / 1024} MB：${fileName}`);
+    failed = extension === '.csv'
+      ? readCsvTable(filePath, { fileName, maxBytes }, collector)
+      : await readXlsxTable(filePath, { fileName, maxScannedCells: (maxDataRows + 1) * width + SCAN_SLACK_CELLS }, collector);
   } catch (error) {
-    return failure(`无法读取文件：${fileName}`, [error && error.message ? error.message : String(error)]);
+    failed = error instanceof ReadStop ? error.result : failure(`无法读取文件：${fileName}`, [errorText(error, filePath)]);
   }
-  if (size === 0) return failure(`文件为空：${fileName}`);
-  if (size > MAX_FILE_BYTES) return failure(`文件超过 ${MAX_FILE_BYTES / 1024 / 1024} MB：${fileName}`);
-  const result = extension === '.csv' ? csvRows(filePath, fileName) : xlsxRows(fs.readFileSync(filePath), fileName);
-  if (!result.ok) return result;
-  if (result.rows.length - 1 > MAX_DATA_ROWS) return failure(`数据行超过 ${MAX_DATA_ROWS} 行：${fileName}`);
-  return result;
+  return failed || collector.result();
+}
+
+function headerCellText(cell) {
+  if (!cell) return '';
+  if (cell.type === 'text') return cell.text;
+  return cell.type === 'number' ? decimalLexicalToText(cell.lexical) : '';
 }
 
 // 表头必须在第 1 行，且与模板逐列全等（去首尾空格、去末尾空列）。
-function checkHeaders(rows, { fileName, expectedHeaders, tableName }) {
-  const first = rows.find((row) => row.values.some((value) => cellText(value) !== ''));
-  const headers = normalizeHeaders(first && first.rowNumber === 1 ? first.values.map(cellText) : []);
-  const matched = headers.length === expectedHeaders.length && headers.every((value, index) => value === expectedHeaders[index]);
+function checkHeaders(table, { fileName, expectedHeaders, tableName }) {
+  const { header } = table;
+  const headers = normalizeHeaders(header && header.rowNumber === 1 ? header.cells.map(headerCellText) : []);
+  const matched = Boolean(header) && !header.overflow && headers.length === expectedHeaders.length
+    && headers.every((value, index) => value === expectedHeaders[index]);
   if (matched) return null;
   return failure(
     `表头与「${tableName}」模板不一致：${fileName}`,
@@ -119,52 +316,153 @@ function checkHeaders(rows, { fileName, expectedHeaders, tableName }) {
   );
 }
 
-function dataRows(rows, width) {
-  return rows
-    .filter((row) => row.rowNumber !== 1)
-    .map((row) => ({ rowNumber: row.rowNumber, cells: Array.from({ length: width }, (_item, index) => row.values[index]) }))
-    .filter((row) => row.cells.some((value) => cellText(value) !== ''));
+// —— 按列的含义取值。取不出来时往 problems 里记一条，返回空串。 ——
+
+// 错误值、没有计算结果的公式：任何一列都不能用。
+function unusable(cell, header, problems) {
+  if (cell.type === 'error') problems.push(`${header} 是错误值 ${cell.text}`);
+  else if (cell.type === 'formula') problems.push(`${header} 的公式没有计算结果，请在 Excel 中打开并保存后再导入`);
+  else return false;
+  return true;
+}
+
+// 数值单元格按数字格式显示出来的文本；常规、文本格式不比较，返回 null。
+function formattedNumberText(cell) {
+  if (/^(general|@)$/i.test(cell.format)) return null;
+  try {
+    return String(XLSX.SSF.format(cell.format, Number(cell.lexical))).trim();
+  } catch (_error) {
+    return '';
+  }
+}
+
+// 文字、标识列：文本按原样（去首尾空格）；数值单元格取数值本身的写法。
+//   数值带了数字格式、显示出来与数值不同的（如 123 显示成 000123）不猜哪个才是标识，报出来让用户改成文本。
+function readIdentifier(cell, header, problems) {
+  if (!cell) {
+    problems.push(`${header} 为空`);
+    return '';
+  }
+  if (unusable(cell, header, problems)) return '';
+  if (cell.type === 'text') {
+    if (cell.text.includes(REPLACEMENT_CHARACTER)) problems.push(`${header} ${UNREADABLE_TEXT_HINT}`);
+    return cell.text;
+  }
+  if (cell.type === 'number') {
+    const plain = decimalLexicalToText(cell.lexical);
+    const value = /^-?\d+$/.test(plain) ? plain : numericLexicalToDecimal(cell.lexical);
+    const shown = formattedNumberText(cell);
+    if (value && shown !== null && shown !== value) {
+      problems.push(`${header} 是带数字格式的数值（显示为 ${shown || '其他内容'}，实际值是 ${value}），请把该单元格改成文本后再导入`);
+      return '';
+    }
+    if (value) return value;
+  }
+  problems.push(`${header} 不是文本`);
+  return '';
+}
+
+// 金额、汇率：文本须是不带千分位的十进制写法，且不超过 Excel 能精确保存的 15 位有效数字；数值单元格按 15 位有效数字取。
+function readDecimal(cell, header, problems, invalidText = '不是数字') {
+  if (!cell) {
+    problems.push(`${header} 为空`);
+    return '';
+  }
+  if (unusable(cell, header, problems)) return '';
+  let value = '';
+  if (cell.type === 'text') {
+    value = canonicalDecimal(cell.text);
+    if (value && !isExcelExactDecimal(value)) {
+      problems.push(`${header} 超过 15 位有效数字，Excel 无法精确保存`);
+      return '';
+    }
+  } else if (cell.type === 'number') {
+    value = numericLexicalToDecimal(cell.lexical);
+  }
+  if (!value) problems.push(`${header} ${invalidText}`);
+  return value;
+}
+
+// Approved_On：文本按已知写法解析；数值按 Excel 日期序号；ISO 日期单元格按原文的年月日时分秒。
+//   来源不是文本时没有原文可留，存一份能原样读回来的写法。
+function readApprovedOn(cell, header, problems, invalidText) {
+  if (!cell) {
+    problems.push(`${header} 为空`);
+    return { iso: '', text: '' };
+  }
+  if (unusable(cell, header, problems)) return { iso: '', text: '' };
+  let iso = '';
+  let text = '';
+  if (cell.type === 'text') {
+    iso = parseApprovedOnText(cell.text);
+    text = cell.text;
+  } else {
+    iso = cell.type === 'number' ? excelSerialToIso(Number(cell.lexical)) : isoLexicalToIso(cell.lexical);
+    text = formatApprovedOnText(iso);
+  }
+  if (!iso) problems.push(`${header} ${invalidText}`);
+  return { iso, text };
+}
+
+// Batch #、Ref、原始表首列序号：文本或数值都按写出来的数字读。
+function plainText(cell) {
+  if (!cell) return '';
+  if (cell.type === 'text') return cell.text;
+  return cell.type === 'number' ? decimalLexicalToText(cell.lexical) : '';
+}
+
+function readDigits(cell, header, problems, normalize, invalidText) {
+  if (!cell) {
+    problems.push(`${header} 为空`);
+    return '';
+  }
+  if (unusable(cell, header, problems)) return '';
+  const value = normalize(plainText(cell));
+  if (!value) problems.push(`${header} ${invalidText}`);
+  return value;
+}
+
+function extraColumnProblem(extraColumn) {
+  return `模板之外的 ${XLSX.utils.encode_col(extraColumn)} 列有内容`;
 }
 
 // 原始表：返回 { ok, fileName, rows }，每行含 7 个业务列的规整值、原文与指纹。
-function parseRawFile(filePath, { fileName = path.basename(filePath) } = {}) {
-  const table = readTableRows(filePath, { fileName, extensions: RAW_EXTENSIONS });
+async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {}) {
+  const table = await readTable(filePath, {
+    fileName, extensions: RAW_EXTENSIONS, width: RAW_HEADERS.length, maxBytes: MAX_FILE_BYTES, maxDataRows: MAX_DATA_ROWS
+  });
   if (!table.ok) return table;
-  const headerFailure = checkHeaders(table.rows, { fileName, expectedHeaders: RAW_HEADERS, tableName: RAW_TABLE_NAME });
+  const headerFailure = checkHeaders(table, { fileName, expectedHeaders: RAW_HEADERS, tableName: RAW_TABLE_NAME });
   if (headerFailure) return headerFailure;
 
   const errors = [];
   const rows = [];
-  for (const { rowNumber, cells } of dataRows(table.rows, RAW_HEADERS.length)) {
-    const label = `第 ${rowNumber} 行`;
-    const texts = cells.map(cellText);
+  for (const { rowNumber, cells, extraColumn } of table.rows) {
     const problems = [];
-    RAW_HEADERS.forEach((header, index) => {
-      if (index > 0 && texts[index] === '') problems.push(`${header} 为空`);
-      // 不是 UTF-8 的 csv（如 GBK）里的中文会读成替换符，入库后无法还原。
-      else if (texts[index].includes('�')) problems.push(`${header} 含无法识别的字符，请把文件另存为 UTF-8 编码的 csv 或 xlsx`);
-    });
-    const payableInr = canonicalDecimal(cells[5]);
-    if (texts[5] !== '' && !payableInr) problems.push(`${RAW_HEADERS[5]} 不是数字`);
-    const approvedOn = parseApprovedOn(typeof cells[7] === 'number' ? cells[7] : texts[7]);
-    if (texts[7] !== '' && !approvedOn) problems.push(`${RAW_HEADERS[7]} 无法识别为时间`);
+    if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
+    const storeName = readIdentifier(cells[1], RAW_HEADERS[1], problems);
+    const amazonSellerId = readIdentifier(cells[2], RAW_HEADERS[2], problems);
+    const statementNumber = readIdentifier(cells[3], RAW_HEADERS[3], problems);
+    const shipmentNumber = readIdentifier(cells[4], RAW_HEADERS[4], problems);
+    const payableInr = readDecimal(cells[5], RAW_HEADERS[5], problems);
+    const approvedBy = readIdentifier(cells[6], RAW_HEADERS[6], problems);
+    const approved = readApprovedOn(cells[7], RAW_HEADERS[7], problems, '无法识别为时间');
     if (problems.length) {
-      errors.push(`${label}：${problems.join('；')}`);
+      errors.push(`第 ${rowNumber} 行：${problems.join('；')}`);
       continue;
     }
     const row = {
       rowNumber,
       ordinal: rows.length + 1,
-      seqText: texts[0],
-      storeName: texts[1],
-      amazonSellerId: texts[2],
-      statementNumber: texts[3],
-      shipmentNumber: texts[4],
+      seqText: plainText(cells[0]),
+      storeName,
+      amazonSellerId,
+      statementNumber,
+      shipmentNumber,
       payableInr,
-      approvedBy: texts[6],
-      // 来源是 Excel 日期单元格时没有原文，按关联表的显示格式保存。
-      approvedOnText: typeof cells[7] === 'number' ? formatApprovedOnDisplay(approvedOn) : texts[7],
-      approvedOn
+      approvedBy,
+      approvedOnText: approved.text,
+      approvedOn: approved.iso
     };
     row.fingerprint = rawRowFingerprint(row);
     rows.push(row);
@@ -175,60 +473,59 @@ function parseRawFile(filePath, { fileName = path.basename(filePath) } = {}) {
 }
 
 // 回导的关联表：所有字段不为空，且能按原类型存下来。
-function parseLinkFile(filePath, { fileName = path.basename(filePath) } = {}) {
-  const table = readTableRows(filePath, { fileName, extensions: LINK_EXTENSIONS });
+async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = {}) {
+  const table = await readTable(filePath, {
+    fileName, extensions: LINK_EXTENSIONS, width: LINK_HEADERS.length, maxBytes: LINK_MAX_FILE_BYTES, maxDataRows: LINK_MAX_DATA_ROWS
+  });
   if (!table.ok) return table;
-  const headerFailure = checkHeaders(table.rows, { fileName, expectedHeaders: LINK_HEADERS, tableName: LINK_TABLE_NAME });
+  const headerFailure = checkHeaders(table, { fileName, expectedHeaders: LINK_HEADERS, tableName: LINK_TABLE_NAME });
   if (headerFailure) return headerFailure;
 
   const errors = [];
   const rows = [];
   const batchRows = new Map();
-  for (const { rowNumber, cells } of dataRows(table.rows, LINK_HEADERS.length)) {
-    const label = `第 ${rowNumber} 行`;
-    const texts = cells.map(cellText);
+  for (const { rowNumber, cells, extraColumn } of table.rows) {
     const problems = [];
-    LINK_HEADERS.forEach((header, index) => {
-      if (texts[index] === '') problems.push(`${header} 为空`);
-    });
-    const payableInr = canonicalDecimal(cells[5]);
-    if (texts[5] !== '' && !payableInr) problems.push(`${LINK_HEADERS[5]} 不是数字`);
-    const approvedOn = parseApprovedOn(typeof cells[7] === 'number' ? cells[7] : texts[7]);
-    if (texts[7] !== '' && !approvedOn) problems.push(`${LINK_HEADERS[7]} 不是有效的日期时间`);
-    const batchNo = normalizeBatchNumber(cells[8]);
-    if (texts[8] !== '' && !batchNo) problems.push(`${LINK_HEADERS[8]} 须为 6 位数字`);
-    const fxRate = canonicalDecimal(cells[9]);
-    const fxParsed = parseDecimal(cells[9]);
-    if (texts[9] !== '' && (!fxRate || fxParsed.negative || fxParsed.digits === 0n)) problems.push(`${LINK_HEADERS[9]} 须为大于 0 的数字`);
-    const usd = canonicalDecimal(cells[10]);
-    if (texts[10] !== '' && !usd) problems.push(`${LINK_HEADERS[10]} 不是数字`);
+    if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
+    const linkFileName = readIdentifier(cells[0], LINK_HEADERS[0], problems);
+    const storeName = readIdentifier(cells[1], LINK_HEADERS[1], problems);
+    const amazonSellerId = readIdentifier(cells[2], LINK_HEADERS[2], problems);
+    const statementNumber = readIdentifier(cells[3], LINK_HEADERS[3], problems);
+    const shipmentNumber = readIdentifier(cells[4], LINK_HEADERS[4], problems);
+    const payableInr = readDecimal(cells[5], LINK_HEADERS[5], problems);
+    const approvedBy = readIdentifier(cells[6], LINK_HEADERS[6], problems);
+    const approved = readApprovedOn(cells[7], LINK_HEADERS[7], problems, '不是有效的日期时间');
+    const batchNo = readDigits(cells[8], LINK_HEADERS[8], problems, normalizeBatchNumber, '须为 6 位数字');
+    const fxRate = readDecimal(cells[9], LINK_HEADERS[9], problems, '须为大于 0 的数字');
+    if (fxRate && (fxRate.startsWith('-') || parseDecimal(fxRate).digits === 0n)) problems.push(`${LINK_HEADERS[9]} 须为大于 0 的数字`);
+    const usd = readDecimal(cells[10], LINK_HEADERS[10], problems);
     // USD 直接作为结果表的 amount：没有 ROUND 的公式会带出一长串小数，不能进结果表。
-    else if (usd && parseDecimal(usd).scale > USD_DECIMALS) problems.push(`${LINK_HEADERS[10]} 最多 ${USD_DECIMALS} 位小数`);
-    const ref = normalizeRef(cells[12]);
-    if (texts[12] !== '' && !ref) problems.push(`${LINK_HEADERS[12]} 须为 8 位数字`);
+    if (usd && parseDecimal(usd).scale > USD_DECIMALS) problems.push(`${LINK_HEADERS[10]} 最多 ${USD_DECIMALS} 位小数`);
+    const sellerId = readIdentifier(cells[11], LINK_HEADERS[11], problems);
+    const ref = readDigits(cells[12], LINK_HEADERS[12], problems, normalizeRef, '须为 8 位数字');
     if (batchNo) {
       const seen = batchRows.get(batchNo);
       if (seen) problems.push(`${LINK_HEADERS[8]} ${batchNo} 与第 ${seen} 行重复`);
       else batchRows.set(batchNo, rowNumber);
     }
     if (problems.length) {
-      errors.push(`${label}：${problems.join('；')}`);
+      errors.push(`第 ${rowNumber} 行：${problems.join('；')}`);
       continue;
     }
     rows.push({
       rowNumber,
-      fileName: texts[0],
-      storeName: texts[1],
-      amazonSellerId: texts[2],
-      statementNumber: texts[3],
-      shipmentNumber: texts[4],
+      fileName: linkFileName,
+      storeName,
+      amazonSellerId,
+      statementNumber,
+      shipmentNumber,
       payableInr,
-      approvedBy: texts[6],
-      approvedOn,
+      approvedBy,
+      approvedOn: approved.iso,
       batchNo,
       fxRate,
       usd,
-      sellerId: texts[11],
+      sellerId,
       ref
     });
   }

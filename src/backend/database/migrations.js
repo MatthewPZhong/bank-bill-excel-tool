@@ -3709,10 +3709,22 @@ function ensureAmazonInboundsSupport(db) {
       operation TEXT NOT NULL,
       recorded_at TEXT NOT NULL,
       batch_no TEXT NOT NULL,
-      snapshot_json TEXT NOT NULL
+      snapshot_json TEXT NOT NULL,
+      raw_row_id INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_history_batch
       ON amazon_inbounds_link_history(batch_no, id);
+  `);
+  // raw_row_id：快照里那一行当时挂的原始行，用来把之前从关联表删掉的行认回原始行。开发期间建过旧表的库补上这一列。
+  if (!hasColumn(db, 'amazon_inbounds_link_history', 'raw_row_id')) {
+    db.exec(`
+      ALTER TABLE amazon_inbounds_link_history ADD COLUMN raw_row_id INTEGER;
+      UPDATE amazon_inbounds_link_history SET raw_row_id = json_extract(snapshot_json, '$.rawRowId');
+    `);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_history_raw_row
+      ON amazon_inbounds_link_history(raw_row_id, id);
   `);
 }
 

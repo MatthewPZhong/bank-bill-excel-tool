@@ -32,6 +32,7 @@ const {
   formatApprovedOnDisplay,
   formatBatchNumber,
   formatDecimalDisplay,
+  isExcelExactDecimal,
   refFromDate,
   usdFromInr,
   validateFxRate
@@ -46,6 +47,8 @@ const RAW_STATUS_TEXT = Object.freeze({ [RAW_FILE_STATUS.PENDING]: '待制单', 
 const STATE_CHANGED_CODE = 'state-changed';
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const BATCH_OVERFLOW_MESSAGE = `Batch # 已超过 ${BATCH_NUMBER_MAX}，无法继续制单`;
+const DEFAULT_PAGE_SIZE = 500;
+const MAX_PAGE_SIZE = 2000;
 
 const pad2 = (value) => String(value).padStart(2, '0');
 
@@ -92,6 +95,29 @@ function linkDisplayRow(row) {
 
 function resultDisplayRow(row) {
   return [buildPaymentId(row.ref, row.batchNo), row.sellerId, formatDecimalDisplay(row.usd, 2), RESULT_CURRENCY];
+}
+
+// 查询按界面上看得到的文本匹配（不分大小写）；金额另加一份不带千分位的写法，输入 1234 也能找到 1,234.50。
+function linkSearchTexts(row) {
+  return [
+    ...linkDisplayRow(row),
+    formatDecimalDisplay(row.payableInr, 2),
+    formatDecimalDisplay(row.usd, 2),
+    buildPaymentId(row.ref, row.batchNo)
+  ];
+}
+
+function searchRows(rows, query, textsOf) {
+  const needle = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!needle) return rows;
+  return rows.filter((row) => textsOf(row).some((text) => String(text).toLowerCase().includes(needle)));
+}
+
+function pageWindow({ offset, limit } = {}) {
+  return {
+    offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
+    limit: Number.isInteger(limit) && limit > 0 ? Math.min(limit, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE
+  };
 }
 
 function rawDisplayRow(row) {
@@ -167,7 +193,8 @@ function createAmazonInboundsService({
       linkRowCount: overview.linkRowCount,
       nextBatchNo: formatBatchNumber(overview.maxBatchNumber + 1),
       lastRun,
-      canExport: Boolean(lastRun)
+      // 本批的关联表行被全部删掉（删原始表、回导关联表）后没有可导出的内容。
+      canExport: Boolean(lastRun) && store.amazonInboundsCountLinkRowsByRun(lastRun.id) > 0
     };
   }
 
@@ -178,13 +205,13 @@ function createAmazonInboundsService({
   // —— 导入原始表 ——
 
   // 解析所选文件并与库内原始表比对，只读。全新 → 返回入库令牌；全部一致且都已制单 → 返回重新制单令牌。
-  function prepareImport({ filePaths } = {}) {
+  async function prepareImport({ filePaths } = {}) {
     const paths = (Array.isArray(filePaths) ? filePaths : []).filter((item) => typeof item === 'string' && item);
     if (!paths.length) return failed('请选择要导入的文件');
     const parsedFiles = [];
     const problems = [];
     for (const filePath of paths) {
-      const parsed = parseRawFile(filePath, { fileName: path.basename(filePath) });
+      const parsed = await parseRawFile(filePath, { fileName: path.basename(filePath) });
       if (parsed.ok) parsedFiles.push(parsed);
       else problems.push(parsed);
     }
@@ -196,6 +223,7 @@ function createAmazonInboundsService({
       );
     }
 
+    // 读文件是异步的；下面与库内数据的比对和发令牌之间没有等待，读到的是同一时刻的数据。
     const fingerprints = parsedFiles.flatMap((file) => file.rows.map((row) => row.fingerprint));
     const plan = classifyImport(parsedFiles, store.amazonInboundsFindRawRowsByFingerprints(fingerprints));
     const summary = { fileCount: parsedFiles.length, rowCount: plan.totalRows, files: plan.files };
@@ -372,6 +400,9 @@ function createAmazonInboundsService({
     if ([...payload.updates, ...payload.inserts].some((row) => row.usd === '')) {
       return failed('有数据行的金额无法换算，未制单');
     }
+    // 结果表的 amount 是数值单元格：超过 15 位有效数字写出去就不是这个数了。
+    const inexact = [...payload.updates, ...payload.inserts].filter((row) => !isExcelExactDecimal(row.usd)).length;
+    if (inexact) return failed(`按这个汇率换算，有 ${inexact} 行的 USD 超过 15 位有效数字，Excel 无法精确保存，未制单`);
 
     let applied;
     try {
@@ -462,26 +493,26 @@ function createAmazonInboundsService({
 
   // —— 数据管理 ——
 
+  // 没有查询词时由数据库分页；有查询词时取全表，在显示文本上匹配后再分页。
+  function listSection(options, { headers, displayRow, searchTexts }) {
+    const hasQuery = typeof options.query === 'string' && options.query.trim() !== '';
+    let page;
+    if (hasQuery) {
+      const matched = searchRows(store.amazonInboundsListAllLinkRows(), options.query, searchTexts);
+      const { offset, limit } = pageWindow(options);
+      page = { total: matched.length, offset, rows: matched.slice(offset, offset + limit) };
+    } else {
+      page = store.amazonInboundsListLinkRows(options);
+    }
+    return { status: 'success', headers: [...headers], total: page.total, offset: page.offset, rows: page.rows.map(displayRow) };
+  }
+
   function listResults(options = {}) {
-    const page = store.amazonInboundsListResultRows(options || {});
-    return {
-      status: 'success',
-      headers: [...RESULT_HEADERS],
-      total: page.total,
-      offset: page.offset,
-      rows: page.rows.map(resultDisplayRow)
-    };
+    return listSection(options || {}, { headers: RESULT_HEADERS, displayRow: resultDisplayRow, searchTexts: resultDisplayRow });
   }
 
   function listLinks(options = {}) {
-    const page = store.amazonInboundsListLinkRows(options || {});
-    return {
-      status: 'success',
-      headers: [...LINK_HEADERS],
-      total: page.total,
-      offset: page.offset,
-      rows: page.rows.map(linkDisplayRow)
-    };
+    return listSection(options || {}, { headers: LINK_HEADERS, displayRow: linkDisplayRow, searchTexts: linkSearchTexts });
   }
 
   function rawFileSummary(file) {
@@ -614,12 +645,20 @@ function createAmazonInboundsService({
   // —— 回导关联表（整表替换） ——
 
   // 解析并与库内关联表按 Batch # 比对，只读。有变化时返回确认令牌，确认页展示新增 / 修改 / 删除 / 不变的行数。
-  function prepareLinkImport({ filePath } = {}) {
+  async function prepareLinkImport({ filePath } = {}) {
     if (typeof filePath !== 'string' || !filePath) return failed('请选择要导入的关联表文件');
-    const parsed = parseLinkFile(filePath, { fileName: path.basename(filePath) });
+    const parsed = await parseLinkFile(filePath, { fileName: path.basename(filePath) });
     if (!parsed.ok) return failed(parsed.message, parsed.detailLines);
+    // 读文件是异步的；下面的比对和发令牌之间没有等待，读到的是同一时刻的数据。
     const revision = store.amazonInboundsOverview().revision;
-    const diff = diffLinkRows(store.amazonInboundsListAllLinkRows(), parsed.rows);
+    const diff = diffLinkRows(store.amazonInboundsListAllLinkRows(), parsed.rows, store.amazonInboundsListDetachedRawRows());
+    if (diff.conflicts.length) {
+      return failed(
+        '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',
+        [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Batch #，或把它们分几次导入（每次只动其中一行）'],
+        'lineage-ambiguous'
+      );
+    }
     const base = {
       status: 'success',
       fileName: parsed.fileName,

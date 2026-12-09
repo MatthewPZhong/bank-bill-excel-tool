@@ -32,11 +32,6 @@ const RAW_ROW_SELECT = `
   r.payable_inr AS payableInr, r.approved_by AS approvedBy, r.approved_on_text AS approvedOnText,
   r.approved_on AS approvedOn, r.fingerprint
 `;
-const LINK_SEARCH_COLUMNS = Object.freeze([
-  'file_name', 'store_name', 'amazon_seller_id', 'statement_number', 'shipment_number', 'payable_inr',
-  'approved_by', 'approved_on', 'batch_no', 'fx_rate', 'usd', 'seller_id', 'ref', "(ref || '-' || batch_no)"
-]);
-const RESULT_SEARCH_COLUMNS = Object.freeze(["(ref || '-' || batch_no)", 'seller_id', 'usd']);
 
 function getRevision(db) {
   const row = db.prepare('SELECT revision FROM amazon_inbounds_state WHERE id = ?').get(STATE_ID);
@@ -101,9 +96,10 @@ function pageOf({ offset, limit } = {}) {
 function recordHistory(db, operation, recordedAt, rows) {
   if (!rows.length) return;
   const insert = db.prepare(`
-    INSERT INTO amazon_inbounds_link_history (operation, recorded_at, batch_no, snapshot_json) VALUES (?, ?, ?, ?)
+    INSERT INTO amazon_inbounds_link_history (operation, recorded_at, batch_no, snapshot_json, raw_row_id)
+    VALUES (?, ?, ?, ?, ?)
   `);
-  for (const row of rows) insert.run(operation, recordedAt, row.batchNo, JSON.stringify(row));
+  for (const row of rows) insert.run(operation, recordedAt, row.batchNo, JSON.stringify(row), row.rawRowId ?? null);
 }
 
 function linkRowsByIds(db, ids) {
@@ -266,26 +262,35 @@ function getRun(db, runId) {
   `).get(runId) || null;
 }
 
+// 关联表的一页，按 Batch # 排序。按内容查询由服务层在显示文本上做（金额、时间的显示写法与存储写法不同）。
 function listLinkRows(db, options = {}) {
-  const { where, params } = searchClause(options.query, LINK_SEARCH_COLUMNS);
   const { offset, limit } = pageOf(options);
-  const total = db.prepare(`SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows ${where}`).get(...params).total;
+  const total = db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows').get().total;
   const rows = db.prepare(`
-    SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ${where} ORDER BY batch_no LIMIT ? OFFSET ?
-  `).all(...params, limit, offset);
+    SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ORDER BY batch_no LIMIT ? OFFSET ?
+  `).all(limit, offset);
   return { total, offset, rows };
 }
 
-// 结果表：由关联表派生，搜索只看结果表的三列。
-function listResultRows(db, options = {}) {
-  const { where, params } = searchClause(options.query, RESULT_SEARCH_COLUMNS);
-  const { offset, limit } = pageOf(options);
-  const total = db.prepare(`SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows ${where}`).get(...params).total;
+function countLinkRowsByRun(db, runId) {
+  return db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows WHERE run_id = ?').get(runId).total;
+}
+
+// 已制单、但关联表里已经没有对应行的原始行（它的关联表行被回导删掉，或来源被换给了别的行），
+//   连同它离开关联表时那一行的快照（没有留痕时为 null）。回导关联表时用来把恢复回来的行挂回原始行。
+function listDetachedRawRows(db) {
   const rows = db.prepare(`
-    SELECT batch_no AS batchNo, ref, seller_id AS sellerId, usd
-    FROM amazon_inbounds_link_rows ${where} ORDER BY batch_no LIMIT ? OFFSET ?
-  `).all(...params, limit, offset);
-  return { total, offset, rows };
+    SELECT r.id AS rawRowId, r.file_id AS rawFileId, r.store_name AS storeName, r.amazon_seller_id AS amazonSellerId,
+      r.statement_number AS statementNumber, r.shipment_number AS shipmentNumber, r.payable_inr AS payableInr,
+      r.approved_by AS approvedBy, r.approved_on AS approvedOn,
+      (SELECT h.snapshot_json FROM amazon_inbounds_link_history h
+        WHERE h.raw_row_id = r.id ORDER BY h.id DESC LIMIT 1) AS lastSnapshotJson
+    FROM amazon_inbounds_raw_rows r JOIN amazon_inbounds_raw_files f ON f.id = r.file_id
+    WHERE f.status = 'linked'
+      AND NOT EXISTS (SELECT 1 FROM amazon_inbounds_link_rows l WHERE l.raw_row_id = r.id)
+    ORDER BY r.id
+  `).all();
+  return rows.map(({ lastSnapshotJson, ...row }) => ({ ...row, lastSnapshot: lastSnapshotJson ? JSON.parse(lastSnapshotJson) : null }));
 }
 
 function listAllLinkRows(db) {
@@ -398,6 +403,7 @@ module.exports = {
   DEFAULT_PAGE_SIZE,
   applyRun,
   countLinkHistory,
+  countLinkRowsByRun,
   deleteRawFile,
   findRawRowsByFingerprints,
   getMaxBatchNumber,
@@ -407,6 +413,7 @@ module.exports = {
   getRun,
   insertRawFiles,
   listAllLinkRows,
+  listDetachedRawRows,
   listLinkHistory,
   listLinkRows,
   listLinkRowsByRun,
@@ -414,6 +421,6 @@ module.exports = {
   listRawFiles,
   listRawFilesByImportedDate,
   listRemakeItems,
-  listResultRows,
+  pageOf,
   replaceLinkRows
 };

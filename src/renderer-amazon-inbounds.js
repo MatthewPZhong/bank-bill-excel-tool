@@ -793,7 +793,11 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           }
           const summary = prepared.summary || {};
           if (!prepared.changed) {
-            showMessage('没有变化', `「${prepared.fileName}」与现有关联表完全一致（${summary.unchanged || 0} 行），无需导入。`, 'info');
+            // 与库内一致不等于与换算结果一致：之前保存过手工更正的 USD 时，这里照样提示行数。
+            const mismatch = summary.usdMismatch > 0
+              ? `其中 ${summary.usdMismatch} 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，现有关联表里也是这些值。`
+              : '';
+            showMessage('没有变化', `「${prepared.fileName}」与现有关联表完全一致（${summary.unchanged || 0} 行），无需导入。${mismatch}`, 'info');
             return;
           }
           const agreed = await confirmDialog({

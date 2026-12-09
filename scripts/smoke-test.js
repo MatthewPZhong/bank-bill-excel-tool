@@ -53,7 +53,7 @@ async function run() {
   // v2.1.7 round 2 R5：F1 默认 AND（仅新建）+ pickConditionsLogicChecked + 资金红线三层护栏 + 引擎 fallback OR 回归
   runScenarioC1DefaultsSmokeTests();
   // v3.2.26：Amazon Inbounds单管理 USD 舍入、汇率校验、Batch # 续号与导入 → 制单 → 结果表
-  runAmazonInboundsSmokeTests();
+  await runAmazonInboundsSmokeTests();
   console.log('smoke test passed');
 }
 

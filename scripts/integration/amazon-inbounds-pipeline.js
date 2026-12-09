@@ -111,13 +111,13 @@ async function run() {
     }],
     ['csv 与 xlsx 一次多选导入：有一个文件表头不符时整批不入库；校验通过后入库为待制单，重启后仍在', async () => {
       const wrongHeaders = RAW_HEADERS.map((header) => (header === 'StatementNumber' ? 'Statement No' : header));
-      const rejected = service.prepareImport({ filePaths: [fileA, csv('PS-bad.csv', [csvLine(1, 'x1', '1')], wrongHeaders)] });
+      const rejected = await service.prepareImport({ filePaths: [fileA, csv('PS-bad.csv', [csvLine(1, 'x1', '1')], wrongHeaders)] });
       assert.equal(rejected.status, 'failed');
       assert.ok([rejected.message, ...rejected.detailLines].some((line) => line.includes('PS-bad.csv')), rejected.message);
       assert.equal(service.getState().rawFileCount, 0, '表头不符时任何文件都不入库');
-      assert.equal(service.prepareImport({ filePaths: [path.join(files, 'PS-A.txt')] }).status, 'failed', '只支持 csv 与 xlsx');
+      assert.equal((await service.prepareImport({ filePaths: [path.join(files, 'PS-A.txt')] })).status, 'failed', '只支持 csv 与 xlsx');
 
-      const prepared = service.prepareImport({ filePaths: [fileA, fileB] });
+      const prepared = await service.prepareImport({ filePaths: [fileA, fileB] });
       assert.equal(prepared.status, 'success', prepared.message);
       assert.deepEqual([prepared.kind, prepared.fileCount, prepared.rowCount], ['new', 2, 4]);
       assert.equal(service.getState().rawFileCount, 0, '预检只读');
@@ -130,7 +130,7 @@ async function run() {
       assert.deepEqual(service.listRawFiles().rows.map((row) => [row.fileName, row.rowCount, row.statusText]).sort(),
         [['PS-A.csv', 3, '待制单'], ['PS-B.xlsx', 1, '待制单']]);
       // 同样的文件再导一次：已入库但还没制单，只提示，不产生重复数据。
-      const again = service.prepareImport({ filePaths: [fileA, fileB] });
+      const again = await service.prepareImport({ filePaths: [fileA, fileB] });
       assert.deepEqual([again.status, again.kind, again.pendingRows], ['success', 'existing-pending', 4]);
       assert.equal(service.getState().pendingRowCount, 4);
     }],
@@ -161,15 +161,15 @@ async function run() {
       assert.equal(fs.readdirSync(outputs).some((name) => name.endsWith('.tmp')), false, '不留下临时文件');
     }],
     ['第二批：新旧数据混在一起的文件被整体阻断；纯新文件续号，【导出文件】只含本批', async () => {
-      const mixed = service.prepareImport({ filePaths: [csv('PS-mixed.csv', [csvLine(1, 'a1', '8350'), csvLine(2, 'c9', '10')])] });
+      const mixed = await service.prepareImport({ filePaths: [csv('PS-mixed.csv', [csvLine(1, 'a1', '8350'), csvLine(2, 'c9', '10')])] });
       assert.deepEqual([mixed.status, mixed.code], ['failed', 'mixed']);
       assert.ok(mixed.detailLines.some((line) => line.includes('PS-mixed.csv')), mixed.detailLines.join('\n'));
-      const duplicated = service.prepareImport({ filePaths: [csv('PS-dup.csv', [csvLine(1, 'd1', '5'), csvLine(2, 'd1', '5')])] });
+      const duplicated = await service.prepareImport({ filePaths: [csv('PS-dup.csv', [csvLine(1, 'd1', '5'), csvLine(2, 'd1', '5')])] });
       assert.deepEqual([duplicated.status, duplicated.code], ['failed', 'batch-duplicate']);
       assert.deepEqual([service.getState().rawFileCount, service.getState().linkRowCount], [2, 4]);
 
       clock = new Date(2026, 8, 11, 10, 30, 0);
-      const prepared = service.prepareImport({ filePaths: [csv('PS-C.csv', [csvLine(1, 'c1', '840')])] });
+      const prepared = await service.prepareImport({ filePaths: [csv('PS-C.csv', [csvLine(1, 'c1', '840')])] });
       const committed = service.commitImport({ importToken: prepared.importToken });
       assert.equal(committed.status, 'success', committed.message);
       assert.equal(committed.state.canExport, false, '导入新文件后【导出文件】置灰，避免把上一批当成新一批导出');
@@ -185,7 +185,7 @@ async function run() {
     ['重新制单：全部一致且已制单时沿用原 Batch #，只覆盖 FX Rate、USD、Ref，其余行不动，原值留痕', async () => {
       const before = links();
       clock = new Date(2026, 8, 12, 8, 0, 0);
-      const prepared = service.prepareImport({ filePaths: [fileA] });
+      const prepared = await service.prepareImport({ filePaths: [fileA] });
       assert.deepEqual([prepared.status, prepared.kind, prepared.rowCount], ['success', 'remake', 3]);
       const { preflight, result } = makeOrder('80', { remakeToken: prepared.remakeToken });
       assert.deepEqual([preflight.kind, preflight.keptRows, preflight.newRows], ['remake', 3, 0]);
@@ -223,7 +223,7 @@ async function run() {
       assert.deepEqual([exported.status, exported.rowCount], ['success', 5]);
       const sheet = await readRows(exported.filePath);
       assert.deepEqual(sheet.header, [...LINK_HEADERS]);
-      const same = service.prepareLinkImport({ filePath: exported.filePath });
+      const same = await service.prepareLinkImport({ filePath: exported.filePath });
       assert.deepEqual([same.status, same.changed, same.summary.unchanged], ['success', false, 5]);
 
       // 000002 改金额与 USD；删除 000005；新增 000020。
@@ -238,7 +238,7 @@ async function run() {
       const edited = output('links-edited.xlsx');
       await workbook.xlsx.writeFile(edited);
 
-      const prepared = service.prepareLinkImport({ filePath: edited });
+      const prepared = await service.prepareLinkImport({ filePath: edited });
       assert.equal(prepared.status, 'success', prepared.message);
       assert.deepEqual(prepared.summary, { currentRows: 5, incomingRows: 5, added: 1, modified: 1, removed: 1, unchanged: 3, usdMismatch: 0 });
       assert.equal(links().length, 5, '预检只读');
@@ -272,7 +272,7 @@ async function run() {
       // PS-A.csv、PS-B.xlsx 在 9 月 10 日导入，PS-C.csv 在 9 月 11 日导入（本机时间）。
       const firstDay = await service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: output('raw-0910.xlsx') });
       assert.deepEqual([firstDay.status, firstDay.rowCount], ['success', 4]);
-      const reparsed = parseRawFile(firstDay.filePath, { fileName: 'raw-0910.xlsx' });
+      const reparsed = await parseRawFile(firstDay.filePath, { fileName: 'raw-0910.xlsx' });
       assert.equal(reparsed.ok, true, reparsed.message);
       assert.equal(reparsed.rows.length, 4);
       const bothDays = service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11' });
@@ -284,7 +284,7 @@ async function run() {
       const saved = await service.saveRawFile({ fileId: fileRow.id, targetPath: output('PS-A.xlsx') });
       assert.deepEqual([saved.status, saved.rowCount], ['success', 3]);
       // 另存出来的 xlsx 与当初导入的 csv 是同一份数据：再导入时被认作"全部一致"。
-      const again = service.prepareImport({ filePaths: [saved.filePath] });
+      const again = await service.prepareImport({ filePaths: [saved.filePath] });
       assert.deepEqual([again.status, again.kind, again.rowCount], ['success', 'remake', 3]);
       service.discardImport(again.remakeToken);
     }],
@@ -304,13 +304,44 @@ async function run() {
         ['000001', '000002', '000003']
       );
       // 删掉之后同一份文件算全新数据，可以重新导入。
-      assert.equal(service.prepareImport({ filePaths: [fileA] }).kind, 'new');
+      assert.equal((await service.prepareImport({ filePaths: [fileA] })).kind, 'new');
 
       restart();
       const state = service.getState();
       assert.deepEqual([state.rawFileCount, state.linkRowCount, state.nextBatchNo, state.canExport], [2, 2, '000021', false]);
       assert.equal((await service.exportResult({ targetPath: output('after-restart.xlsx') })).status, 'failed');
       assert.equal(fs.existsSync(output('after-restart.xlsx')), false);
+    }],
+    ['之前从关联表删掉的行在重启后加回去：挂回原来的原始行，再导入同一份原始表是重新制单而不是新数据', async () => {
+      // 000005（PS-C.csv 的那一行）在前面的回导里被删掉了，原始表还在。
+      const fileC = service.listRawFiles().rows.find((row) => row.fileName === 'PS-C.csv');
+      assert.deepEqual([fileC.statusText, fileC.linkRowCount], ['已制单', 0]);
+
+      const original = new ExcelJS.Workbook();
+      await original.xlsx.readFile(output('links.xlsx'));
+      const lost = original.worksheets[0].getRow(6).values.slice(1)
+        .map((value) => (value && typeof value === 'object' && 'result' in value ? value.result : value));
+      assert.equal(lost[8], '000005');
+      const current = await service.exportData({ section: 'links', targetPath: output('links-current.xlsx') });
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.readFile(current.filePath);
+      workbook.worksheets[0].addRow(lost);
+      const restored = output('links-restored.xlsx');
+      await workbook.xlsx.writeFile(restored);
+
+      const prepared = await service.prepareLinkImport({ filePath: restored });
+      assert.equal(prepared.status, 'success', prepared.message);
+      assert.deepEqual([prepared.summary.added, prepared.summary.removed, prepared.summary.modified], [1, 0, 0]);
+      assert.equal(service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+      const back = links().find((row) => row.batchNo === '000005');
+      assert.deepEqual([back.rawFileId, back.rawRowId !== null], [fileC.id, true]);
+      assert.equal(service.listRawFiles().rows.find((row) => row.fileName === 'PS-C.csv').linkRowCount, 1);
+
+      restart();
+      const again = await service.prepareImport({ filePaths: [path.join(files, 'PS-C.csv')] });
+      assert.equal(again.kind, 'remake');
+      const preflight = service.preflightRun({ remakeToken: again.remakeToken });
+      assert.deepEqual([preflight.keptRows, preflight.newRows], [1, 0]);
     }],
     ['活动日志只记文件数、行数与 Batch # 起止，不出现店铺、卖家 ID 与金额', async () => {
       const text = JSON.stringify(logs);

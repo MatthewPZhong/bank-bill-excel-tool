@@ -45,9 +45,12 @@ const FX_RATE_MAX_INTEGER_DIGITS = 9;
 const FX_RATE_MAX_DECIMALS = 8;
 const USD_DECIMALS = 2;
 
-// 主进程同步读取，先按体积和行数挡掉明显不是本模块的文件。
+// 原始表单个文件的上限：先按体积和行数挡掉明显不是本模块的文件。
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_DATA_ROWS = 100000;
+// 回导的关联表是整张台账，不受单个原始表的上限约束：Batch # 全表唯一，行数最多就是 Batch # 的个数。
+const LINK_MAX_FILE_BYTES = 200 * 1024 * 1024;
+const LINK_MAX_DATA_ROWS = BATCH_NUMBER_MAX;
 
 // 与关联表模板一致的数字格式。
 const NUMBER_FORMATS = Object.freeze({
@@ -64,6 +67,8 @@ module.exports = {
   FX_RATE_MAX_INTEGER_DIGITS,
   HISTORY_OPERATION,
   LINK_HEADERS,
+  LINK_MAX_DATA_ROWS,
+  LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,

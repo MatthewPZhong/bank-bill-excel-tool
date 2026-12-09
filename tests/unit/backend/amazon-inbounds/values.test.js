@@ -149,3 +149,48 @@ test('界面显示：小数位不足时补零，超出的不截断，千分位�
   // 不是数字的原样显示，不吞内容
   assert.equal(values.formatDecimalDisplay('abc', 2), 'abc');
 });
+
+test('15 位有效数字以内才算 Excel 存得准：前导零、末尾零不占位数', () => {
+  for (const ok of ['0', '123456789012345', '1234567890123.45', '0.000000123456789012345', '123456789012345000', '-99999999999.9999']) {
+    assert.equal(values.isExcelExactDecimal(ok), true, `应通过：${ok}`);
+  }
+  for (const bad of ['1234567890123456', '90071992547409.93', '0.1234567890123456', 'abc', '']) {
+    assert.equal(values.isExcelExactDecimal(bad), false, `应拒绝：${bad}`);
+  }
+  assert.equal(values.validateFxRate('1234567.12345678').ok, true);
+  assert.deepEqual(values.validateFxRate('12345678.12345678'), { ok: false, message: '汇率最多 15 位有效数字' });
+});
+
+test('数值单元格的原文：标识按原文展开成不带指数的写法；金额按 15 位有效数字去掉浮点尾差', () => {
+  assert.equal(values.decimalLexicalToText('123456789012'), '123456789012');
+  assert.equal(values.decimalLexicalToText('1.23456789012E+11'), '123456789012');
+  assert.equal(values.decimalLexicalToText(' 42 '), '42');
+  for (const bad of ['', 'abc', '1e', '9'.repeat(65), '1E+400', null, undefined]) {
+    assert.equal(values.decimalLexicalToText(bad), '', `应不认：${bad}`);
+  }
+  assert.equal(values.numericLexicalToDecimal('668.30000000000007'), '668.3');
+  assert.equal(values.numericLexicalToDecimal('0.30000000000000004'), '0.3');
+  assert.equal(values.numericLexicalToDecimal('1.70891E4'), '17089.1');
+  assert.equal(values.numericLexicalToDecimal('-250.50'), '-250.5');
+  assert.equal(values.numericLexicalToDecimal('x'), '');
+});
+
+test('ISO 日期原文按写的年月日时分秒读，秒以下四舍五入，带时区后缀或写法不对的不认', () => {
+  assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42'), '2026-12-08T09:13:42');
+  assert.equal(values.isoLexicalToIso('2026-12-08'), '2026-12-08T00:00:00');
+  assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42.600'), '2026-12-08T09:13:43');
+  assert.equal(values.isoLexicalToIso('2026-12-31T23:59:59.900'), '2027-01-01T00:00:00');
+  for (const bad of ['', '2026-02-30T00:00:00', '08/12/2026', 'someday', null]) {
+    assert.equal(values.isoLexicalToIso(bad), '', `应不认：${bad}`);
+  }
+});
+
+test('存进库里的时间文本：秒不为 0 时带上秒，读回来是同一个时间；界面显示仍只到分钟', () => {
+  for (const iso of ['2026-09-05T05:32:00', '2026-09-05T09:13:42', '2026-12-31T00:00:07', '2026-12-31T12:00:59', '2026-01-01T23:59:01']) {
+    assert.equal(values.parseApprovedOnText(values.formatApprovedOnText(iso)), iso);
+  }
+  assert.equal(values.formatApprovedOnText('2026-09-05T09:13:42'), '2026/9/5 9:13:42 AM');
+  assert.equal(values.formatApprovedOnText('2026-09-05T05:32:00'), '2026/9/5 5:32 AM');
+  assert.equal(values.formatApprovedOnDisplay('2026-09-05T09:13:42'), '2026/9/5 9:13 AM');
+  assert.equal(values.formatApprovedOnText('bad'), '');
+});

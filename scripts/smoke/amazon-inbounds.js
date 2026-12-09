@@ -32,13 +32,14 @@ function createStore(db) {
     amazonInboundsApplyRun: (payload) => repo.applyRun(db, payload),
     amazonInboundsGetRun: (payload) => repo.getRun(db, payload),
     amazonInboundsListLinkRows: (payload) => repo.listLinkRows(db, payload),
-    amazonInboundsListResultRows: (payload) => repo.listResultRows(db, payload),
+    amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
+    amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
     amazonInboundsListAllLinkRows: () => repo.listAllLinkRows(db),
     amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload)
   };
 }
 
-function runAmazonInboundsSmokeTests() {
+async function runAmazonInboundsSmokeTests() {
   let count = 0;
   const check = (label, actual, expected) => {
     count += 1;
@@ -84,10 +85,10 @@ function runAmazonInboundsSmokeTests() {
       '2,合成店铺,SELLER-s2,ST-s2,SH-s2,0.4175,Tester,Sep  5 2026  6:00AM'
     ].join('\r\n'), 'utf8');
 
-    const prepared = service.prepareImport({ filePaths: [filePath] });
+    const prepared = await service.prepareImport({ filePaths: [filePath] });
     check('A5.1 预检为全新数据', [prepared.status, prepared.kind, prepared.rowCount], ['success', 'new', 2]);
     check('A5.2 入库', service.commitImport({ importToken: prepared.importToken }).rowCount, 2);
-    check('A5.3 重复导入不入库', service.prepareImport({ filePaths: [filePath] }).kind, 'existing-pending');
+    check('A5.3 重复导入不入库', (await service.prepareImport({ filePaths: [filePath] })).kind, 'existing-pending');
     const preflight = service.preflightRun();
     const result = service.run({ fxRate: '83.5', expectedRevision: preflight.revision });
     check('A5.4 制单', [result.status, result.run.batchFrom, result.run.batchTo, result.run.ref], ['success', '000001', '000002', '20260910']);
