@@ -766,6 +766,57 @@ function seedManual(storageRoot) {
   });
 }
 
+// v3.2.26「单一日期文件过滤原始账单」
+test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后的明细生成；银行没变、没有去掉明细时照常', (t) => {
+  const storageRoot = path.join(createTempRoot(t), 'storage');
+  const generation = createGenerationSeam(storageRoot, { mismatchResults: [] });
+  const saveDay = (changes = {}) => writeBalanceSeedRecords(storageRoot, '乙银行', [{
+    merchantId: 'M001', currency: 'USD', billDate: '2026-12-01', endBalance: 1, templateName: '乙银行-上海', generationMethod: '通过发生额计算', ...changes
+  }]);
+  saveDay();
+  const build = (bankName, droppedRows) => {
+    const detailRows = [['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['2026-12-02', 'M001', 'USD', '1', '']];
+    detailRows.rowMetas = [{ sourceRowNumber: 2 }];
+    detailRows.singleDateFilter = { bankName, usesBalance: true, droppedRows };
+    return generation.buildPreparedStatementBatchFromEntries({
+      config: { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' },
+      fileEntries: [{ filePath: '/in/a.xlsx', detailRows }]
+    }).detailRows.length;
+  };
+  const dropped = [{ sourceRowNumber: 3, merchantId: 'M001', currency: 'USD', billDate: '2026-12-01' }];
+  assert.throws(() => build('甲银行', dropped), /依据已不成立，请重新导入文件/);
+  assert.equal(build('乙银行', dropped), 2);
+  assert.equal(build('甲银行', []), 2);
+
+  // 依据的另一个文件不在同一组
+  const rowsOf = (singleDateFilter) => Object.assign(
+    [['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['2026-12-02', 'M001', 'USD', '1', '']],
+    { rowMetas: [{ sourceRowNumber: 2 }], ...(singleDateFilter ? { singleDateFilter } : {}) }
+  );
+  const filtered = { filePath: '/in/a.xlsx', detailRows: rowsOf({ bankName: '乙银行', droppedRows: dropped, keptInFilePaths: ['/in/b.xlsx'] }) };
+  const evidence = { filePath: '/in/b.xlsx', detailRows: rowsOf(null) };
+  const config = { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' };
+  assert.throws(() => generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered] }), /一起重新导入/);
+  const merged = generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered, evidence] }).detailRows;
+  assert.equal(merged.singleDateBankName, '乙银行');
+  assert.equal(cloneRowsWithMetadata(merged).singleDateBankName, '乙银行', '记在生成上下文里时不丢');
+
+  // 那天的余额后来改成自动结转、或被删除：少了那天的交易，不能接着算；记在生成上下文里的明细同样核对
+  const cached = [{ filePath: '__cached__', detailRows: cloneRowsWithMetadata(merged) }];
+  const buildCached = () => generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: cached });
+  assert.equal(buildCached().detailRows.length, 3);
+  for (const breakEvidence of [() => saveDay({ carryForward: true }), () => writeBalanceSeedRecords(storageRoot, '乙银行', [])]) {
+    breakEvidence();
+    assert.throws(() => build('乙银行', dropped), /余额已被删除、撤回或改成自动结转，请重新导入文件/);
+    assert.throws(buildCached, /请重新导入文件/);
+    assert.equal(build('乙银行', []), 2, '没有去掉明细的不受影响');
+  }
+  // 那天的明细就在同批另一个文件里：不需要余额
+  const sameBatch = { filePath: '/in/b.xlsx', detailRows: rowsOf(null) };
+  sameBatch.detailRows[1] = ['2026-12-01', 'M001', 'USD', '1', ''];
+  assert.equal(generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered, sameBatch] }).detailRows.length, 3);
+});
+
 test('生成层：未确认时只出明细，不写余额表和种子，结果交给余额不一致确认', (t) => {
   const root = createTempRoot(t);
   const storageRoot = path.join(root, 'storage');

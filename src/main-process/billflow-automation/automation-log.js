@@ -121,13 +121,15 @@ function createAutomationLog({ getStorageRoot, appendActivityLogEntry = null, no
     return filePath;
   }
 
-  // entry：{ level, folder, institutionCode, billType, event, details }。日志写入失败不影响任务本身。
+  // entry：{ level, folder, institutionCode, billType, event, details }。写不进自动化日志时返回 false，是否影响任务由调用方决定。
   function append(entry = {}) {
     const level = Object.hasOwn(LEVEL_LABELS, entry.level) ? entry.level : 'info';
     const line = formatLogLine({ ...entry, level, timestamp: formatTimestamp(now()) });
+    let written = true;
     try {
       fsImpl.appendFileSync(ensureLogFile(), `${line}\n`, 'utf8');
     } catch (_error) {
+      written = false;
       // 自动化日志写不进去时仍写现有活动日志
     }
     if (typeof appendActivityLogEntry === 'function') {
@@ -151,7 +153,7 @@ function createAutomationLog({ getStorageRoot, appendActivityLogEntry = null, no
         // 同上
       }
     }
-    return line;
+    return written ? line : false;
   }
 
   return Object.freeze({ append, ensureLogFile, getLogFilePath });

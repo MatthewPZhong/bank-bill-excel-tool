@@ -276,6 +276,13 @@ function ensureTemplateCrossSheetBackfillSupport(db) {
   }
 }
 
+// v3.2.26：「原始账单预处理 → 过滤账单 → 规则设置」里的「单一日期文件过滤原始账单」是否勾选（0 / 1，存量模板为 0）。
+function ensureTemplateSingleDateFilterSupport(db) {
+  if (!hasColumn(db, 'templates', 'preprocess_single_date_filter')) {
+    db.exec('ALTER TABLE templates ADD COLUMN preprocess_single_date_filter INTEGER NOT NULL DEFAULT 0;');
+  }
+}
+
 // v3.2.24：模板类型（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）。'detail' 明细账单（缺省，存量模板）、
 //   'balance' 余额账单（只能是渠道子模板，供「余额校验」模式读取）。
 function ensureTemplateTypeSupport(db) {
@@ -3737,6 +3744,7 @@ module.exports = {
   ensureTemplateFeatureFilterSupport,
   ensureTemplatePreprocessRowFilterSupport,
   ensureTemplateCrossSheetBackfillSupport,
+  ensureTemplateSingleDateFilterSupport,
   ensureTemplateTypeSupport,
   upgradeLegacyLogicValueConcatMappings,
   ensureTemplateMappingEnhancements,

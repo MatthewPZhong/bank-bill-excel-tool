@@ -106,6 +106,13 @@ function hasAlertableErrorDetails(result) {
     && result.detailLines.length > 0;
 }
 
+// v3.2.26：「单一日期文件过滤原始账单」去掉的明细
+function buildSingleDateAlertText(result) {
+  return Array.isArray(result.singleDateDroppedLines) && result.singleDateDroppedLines.length
+    ? `以下旧日期明细所在日期的账单已经做过，已去除，请核对：\n${result.singleDateDroppedLines.join('\n')}`
+    : '';
+}
+
 function applyStatementResult(result, { allowAlerts = true } = {}) {
   if (result.status === 'cancelled') {
     return false;
@@ -123,6 +130,9 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
     && result.detailLines.length
     ? [result.message, ...result.detailLines].join('\n')
     : '';
+  // v3.2.26：「单一日期文件过滤原始账单」去掉的明细：当场弹窗逐条列出；没有报错文件、不等余额处理时点状态框可再看
+  const singleDateAlertText = buildSingleDateAlertText(result);
+  const statusAlertText = detailAlertText || (result.errorReportReady ? '' : singleDateAlertText);
 
   setStatus(result.message, tone, {
     errorReportReady: Boolean(result.errorReportReady),
@@ -130,7 +140,7 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
     manualBalancePrompt: result.manualBalancePrompt || null,
     // 结果另给的日志摘要（渠道名可能以账号命名，release 审查）
     logMessage: result.logMessage,
-    ...(detailAlertText ? { detailAlertText } : {})
+    ...(statusAlertText ? { detailAlertText: statusAlertText } : {})
   });
 
   if (allowAlerts && Array.isArray(result.unmatchedAmountSplitFiles) && result.unmatchedAmountSplitFiles.length) {
@@ -146,6 +156,10 @@ function applyStatementResult(result, { allowAlerts = true } = {}) {
   // 当场弹窗逐行列出；离页期间返回的（allowAlerts 为 false）不弹窗，回到页面后点击状态框查看
   if (allowAlerts && detailAlertText) {
     ui.alertNative(detailAlertText);
+  }
+
+  if (allowAlerts && singleDateAlertText) {
+    ui.alertNative(singleDateAlertText);
   }
 
   // v1.4.9 PR #16 review P1 Fix C: ACI-12 — 拆分/合并账单全部未命中聚合告警
@@ -511,6 +525,9 @@ async function handleOpenAccountMappings() {
         // v3.2.21：离页期间失败、须逐项处理的明细（如渠道出余额的交易缺账单日期或 MerchantId）回到本页时仍弹窗列出；
         //   错误报告与状态框不含文件名，不弹就看不到是哪份文件哪一行
         if (hasAlertableErrorDetails(result)) ui.alertNative([result.message, ...result.detailLines].join('\n'));
+        // v3.2.26：去掉的旧日期明细要核对，回到本页时同样弹窗（有报错文件或等补录余额时，点状态框看不到这份清单）
+        const singleDateAlertText = buildSingleDateAlertText(result);
+        if (singleDateAlertText) ui.alertNative(singleDateAlertText);
       } else present(kind, result);
     }
     async function perform(kind,work) {

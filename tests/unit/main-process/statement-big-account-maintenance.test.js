@@ -279,6 +279,7 @@ test('分配大账号可只返回指定条目：其余条目只计入账号块�
   const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
   deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
   deps.buildFieldIndexMap = load('buildFieldIndexMap');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
   const assign = load('applyBigAccountAssignmentsToFileEntries');
   const entry = (name) => ({
     filePath: `/synthetic/${name}.xlsx`,
@@ -311,6 +312,7 @@ test('v3.2.22 只有表头的文件不占分配位置：选择窗口、分配执
   const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
   deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
   deps.buildFieldIndexMap = load('buildFieldIndexMap');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
   const assign = load('applyBigAccountAssignmentsToFileEntries');
   const countSelectionRowsByFile = load('countSelectionRowsByFile');
   const header = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
@@ -545,6 +547,7 @@ test('手动分配大账号：被分配的行中只写进大账号 / 币种列�
   deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
   deps.buildFieldIndexMap = load('buildFieldIndexMap');
   deps.dropIssuesOverriddenBySelectedBigAccount = load('dropIssuesOverriddenBySelectedBigAccount');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
   const assign = load('applyBigAccountAssignmentsToFileEntries');
   const longNumber = (rowNumber, cells) => ({ type: 'long-number-unverified', fileName: 'a.xlsx', rowNumber, cells });
   const issues = [
@@ -574,6 +577,26 @@ test('手动分配大账号：被分配的行中只写进大账号 / 币种列�
   // 没有分配的账号块：行与提示都不变
   const [unassigned] = assign([entry], []);
   assert.deepEqual(unassigned.detailRows.issues, issues);
+});
+
+// v3.2.26「单一日期文件过滤原始账单」：分配大账号覆盖了账户、币种，原来“读出来与原文不同”的标记不再适用
+test('手动分配大账号：被分配的行清掉账户、币种的读变样标记，未分配的行保留；不改原条目', () => {
+  const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
+  deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
+  deps.buildFieldIndexMap = load('buildFieldIndexMap');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
+  const assign = load('applyBigAccountAssignmentsToFileEntries');
+  const entry = {
+    filePath: '/synthetic/a.xls',
+    matchedTemplateId: 1,
+    detailRows: Object.assign([
+      ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
+      ['2026-12-01', '123', '840', '1', '']
+    ], { rowMetas: [{ sourceRowNumber: 2, accountTextChanged: ['MerchantId', 'Currency'] }] })
+  };
+  assert.deepEqual(assign([entry], [{ merchantId: 'A', currency: 'USD', rowIndex: 0 }])[0].detailRows.rowMetas, [{ sourceRowNumber: 2 }]);
+  assert.deepEqual(assign([entry], [])[0].detailRows.rowMetas, entry.detailRows.rowMetas);
+  assert.deepEqual(entry.detailRows.rowMetas[0].accountTextChanged, ['MerchantId', 'Currency']);
 });
 
 // ---- v3.2.21 审查回归（第三十一轮）----

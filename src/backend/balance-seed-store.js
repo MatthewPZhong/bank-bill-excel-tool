@@ -140,6 +140,25 @@ function isReadableBalanceSeedRecord(record) {
   return record.merchantId !== '' && record.billDate !== '' && record.endBalance !== null;
 }
 
+// 历史或手工维护的文件可能把账户号写成 JSON 整数，超出精确范围时会读成另一个号（9007199254740993 读成 9007199254740992），
+//   写回时还会改掉原文。读成数值会丢位数的（含 9007199254740993.0 这类写法）和整数写法的账户号、币种、日期按文件原文取（v3.2.26：「单一日期文件过滤原始账单」按余额判断某天是否做过，
+//   不能认到另一个账户的余额上）。
+function parseBalanceSeedJson(text) {
+  const identityFields = ['merchantId', 'currency', 'billDate'];
+  const parsed = JSON.parse(text);
+  // 工具写出的文件这几个字段都是文本，不需要按原文重读
+  if (!Array.isArray(parsed) || !parsed.some((record) => record && identityFields.some((field) => typeof record[field] === 'number'))) {
+    return parsed;
+  }
+  return JSON.parse(text, (key, value, context) => (
+    identityFields.includes(key) && typeof value === 'number'
+      && context && typeof context.source === 'string'
+      && (/^-?\d+$/.test(context.source) || !isLosslessDecimalText(context.source, value))
+      ? context.source
+      : value
+  ));
+}
+
 function readBalanceSeedRecords(storageRoot, bankName) {
   const filePath = getBalanceSeedFilePath(storageRoot, bankName);
 
@@ -149,7 +168,7 @@ function readBalanceSeedRecords(storageRoot, bankName) {
 
   try {
     const rawContent = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(rawContent);
+    const parsed = parseBalanceSeedJson(rawContent);
 
     if (!Array.isArray(parsed)) {
       return [];

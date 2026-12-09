@@ -21,6 +21,7 @@ const {
   dropDuplicateSourceRows,
   scanDuplicateSourceRows
 } = require('../../../src/backend/file-service/duplicate-source-rows');
+const { hasSingleDateFilter } = require('../../../src/backend/file-service/single-date-filter');
 
 const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
 
@@ -194,12 +195,12 @@ test('主进程：预检暂停与续跑接在导入 prepare 中，执行路径�
   assertBefore(reusedBranch, 'if (reviewedEntries.result) return reviewedEntries.result;', 'buildPreparedStatementBatchFromEntries(', '复用条目分支先复核再组批');
   // 查重范围：预检与执行都按生成组标注后再查重（不同生成组的相同行不互判重复）
   assert.match(source, /review\(\{ entries: scopeDuplicateEntries\(entries\), prepared, phase: 'preview'/);
-  assert.match(source, /review\(\{ entries: scopeDuplicateEntries\(entries\), prepared, phase: 'execute'[\s\S]{0,200}unscopeDuplicateEntries\(outcome\.entries\)/);
+  assert.match(source, /review\(\{ entries: scopeDuplicateEntries\(entries\), prepared, phase: 'execute'[\s\S]{0,800}unscopeDuplicateEntries\(outcome\.entries\)/);
   // v3.2.22：记住顺序自动套用整段下线，不再存在绕过手动选择的组批路径
   assert.equal(source.indexOf('reviewedAutoEntries'), -1);
   assert.equal(source.indexOf('autoMatchError'), -1);
   // 勾选时普通路径改走复用条目分支（不再直接 prepareGeneratedFiles 映射并生成）
-  assert.match(source, /isDuplicateRowFilterEnabled\(templateConfig\.exportMappings\) && !selectionResult\.parentProvisionalEntries/);
+  assert.match(source, /\(isDuplicateRowFilterEnabled\(templateConfig\.exportMappings\)\s*\|\| isSingleDateFilterActive\(templateConfig\.template, templateConfig\.exportMappings\)\) && !selectionResult\.parentProvisionalEntries/);
 
   // 按文件名映射：预检在最终条目上查重暂停（执行计划的实际行为见下方真实调用测试）
   const handleBody = source.slice(source.indexOf('async function handleFilenameMappingImport(prepared) {'));
@@ -283,6 +284,9 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     normalizeCell: (value) => String(value == null ? '' : value).trim(),
     statementDuplicateReview: service,
     hasDuplicateRowKeys: hasSourceRowKeys,
+    hasSingleDateFilter,
+    PREPROCESS_ROW_FILTER_MAPPING_FIELD: '过滤账单',
+    PREPROCESS_ROW_FILTER_ENABLED_OPTION: '是',
     fileImportInProgress: false,
     getEnumConfig: () => ({}),
     database: { getSetting: () => null, listEffectiveAccountMappings: () => [], listStatementChannelTemplates: () => [], getBillSplitMeta: () => ({}), getTemplate: () => null },
@@ -293,6 +297,7 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
       return { proceed: true, args: [7], inputFilePaths: ['/sel/a.xlsx'], selectionResult: { filePaths: ['/sel/a.xlsx'], replacePaths: [] } };
     },
     bindStatementImportPreparedToFileEvidence: (prepared) => prepared,
+    capturePendingManualBalance: () => () => {},
     clearPendingManualBalancePrompt: () => {},
     clearPendingBigAccountSelection: () => {},
     clearGeneratedExports: () => {},
@@ -331,7 +336,7 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     ensureStorageRoot: () => '/storage'
   }).forEach(([name, value]) => scope.set(name, value));
   Object.entries(overrides).forEach(([name, value]) => scope.set(name, value));
-  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
+  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isFileNameAccountRecognitionEnabled', 'applySingleDateFilter', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
     'scopeDuplicateEntries', 'unscopeDuplicateEntries', 'buildTemplateCatalogStamp', 'isImportConfigStampCurrent', 'checkImportConfigGuard',
     'resolveReusedSingleTemplateEntries', 'buildDuplicateReviewConfigStamp', 'isDuplicateReviewConfigCurrent',
     // v3.2.22：需要识别或分配大账号且全部文件只有表头时的拦截
@@ -522,6 +527,9 @@ function loadFilenameMappingPlanExecutor(calls) {
     normalizeCell: (value) => String(value == null ? '' : value).trim(),
     statementDuplicateReview: service,
     hasDuplicateRowKeys: hasSourceRowKeys,
+    hasSingleDateFilter,
+    PREPROCESS_ROW_FILTER_MAPPING_FIELD: '过滤账单',
+    PREPROCESS_ROW_FILTER_ENABLED_OPTION: '是',
     statementImportSessions: new Map(),
     lastGeneratedExports: {},
     getOrCreateStatementImportSession: () => ({ key: 'session' }),
@@ -553,7 +561,7 @@ function loadFilenameMappingPlanExecutor(calls) {
     database: { getTemplate: (id) => ({ id }) },
     resolveGenerationGroupKey: () => 'channel:9'
   }).forEach(([name, value]) => scope.set(name, value));
-  ['applyConfirmedDuplicateRowFilter', 'scopeDuplicateEntries', 'unscopeDuplicateEntries',
+  ['applySingleDateFilter', 'applyConfirmedDuplicateRowFilter', 'scopeDuplicateEntries', 'unscopeDuplicateEntries',
     'resolveFilenameMappingFinalEntries', 'executeFilenameMappingImportPlan']
     .forEach((name) => scope.set(name, evaluate(functionSource(name))));
   return { execute: scope.get('executeFilenameMappingImportPlan'), service, templateConfig };

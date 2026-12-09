@@ -864,7 +864,7 @@ function createStatementPipeline({
   }
 
   // 执行一个任务。stagedFiles：已复制到暂存目录并核对过的输入文件。
-  //   deliver(outputs, { seedMarks, seedRestores, resultMessage })：把产物写进 outbox 并把可恢复的任务状态记下来
+  //   deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes })：把产物写进 outbox 并把可恢复的任务状态记下来
   //   （在提交前调用，失败则整体回滚）。previousSeedMarks / previousSeedRestores：同一任务上一次成功投递留下的标记与
   //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage }；失败抛 AutomationTaskError。
   async function runTask({
@@ -872,6 +872,8 @@ function createStatementPipeline({
     previousSeedMarks = [], previousSeedRestores = [], previousSeedRestoreMarks = []
   }) {
     const notes = [];
+    // v3.2.26：去掉了哪些明细，交付之前就写进任务记录（交付之后程序退出，重启只补回执，不会再写）
+    const auditNotes = [];
     const blocking = runtime.getBlockingMessage();
     if (blocking) throw new AutomationTaskError('AUTOMATION_BLOCKED', blocking);
 
@@ -927,6 +929,12 @@ function createStatementPipeline({
 
     // ===== 以下到提交为止同步执行（不让出事件循环），期间界面的操作不会穿插进来 =====
     const outputRoot = path.join(stagingDirectory, 'output');
+    // v3.2.26：任务失败时写进任务记录的说明，随错误带出
+    const attemptNotes = [];
+    const withAttemptNotes = (failure) => {
+      if (attemptNotes.length && failure && typeof failure === 'object') failure.attemptNotes = attemptNotes.slice();
+      return failure;
+    };
     fsImpl.mkdirSync(outputRoot, { recursive: true });
     const journal = createJournal();
     let outputs;
@@ -951,7 +959,17 @@ function createStatementPipeline({
       let detail = null;
       let transactions = null;
       if (prepared) {
-        const generated = runtime.generateDetail({ prepared, outputJournal: journal, outputRoot });
+        const generated = runtime.generateDetail({
+          prepared,
+          outputJournal: journal,
+          outputRoot,
+          onSingleDateFiltered: ({ droppedRowCount, templateIds, lines }) => {
+            auditNotes.push(`旧日期明细已自动去除：${droppedRowCount} 行，模板编号：${templateIds}`);
+            lines.forEach((line) => auditNotes.push(`去除旧日期明细 · ${line}`));
+            attemptNotes.push(`本次去除旧日期明细 ${droppedRowCount} 行，模板编号：${templateIds}，任务失败，没有交付`);
+            lines.forEach((line) => attemptNotes.push(`去除旧日期明细（没有交付） · ${line}`));
+          }
+        });
         const blockingWarning = findBlockingBalanceWarning(generated.warnings, request)
           || findBlockingImportWarning(generated.warnings);
         if (blockingWarning) throw blockingWarning;
@@ -1145,11 +1163,11 @@ function createStatementPipeline({
         }
       }
 
-      outputs = deliver(outputs, { seedMarks, seedRestores, resultMessage });
+      outputs = deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes });
     } catch (error) {
       const { error: failure, outcome } = journal.failBatch(error);
       if (!outcome.restored) {
-        throw new AutomationTaskError(
+        throw withAttemptNotes(new AutomationTaskError(
           'AUTOMATION_ROLLBACK_INCOMPLETE',
           '处理失败，且部分余额文件未能自动还原；自动化已停用，请在本机按自动化日志里的恢复清单处理后重新启用',
           {
@@ -1157,17 +1175,17 @@ function createStatementPipeline({
             detailLines: [String(failure.message || ''), ...(Array.isArray(failure.detailLines) ? failure.detailLines : [])],
             logLines: [mask(failure.message || '')]
           }
-        );
+        ));
       }
-      if (error instanceof AutomationTaskError) throw error;
+      if (error instanceof AutomationTaskError) throw withAttemptNotes(error);
       if (error instanceof FileValidationError) {
         // 读取银行余额账单时抛出的错误带着从文件里读到的账号（新账号还不在余额管理里）：并入已知账号，一次完成脱敏
         addKnownAccounts(error.balanceCheckAccountValues);
-        throw new AutomationTaskError(normalizeCell(error.code) || 'AUTOMATION_GENERATE_FAILED', mask(error.message), {
+        throw withAttemptNotes(new AutomationTaskError(normalizeCell(error.code) || 'AUTOMATION_GENERATE_FAILED', mask(error.message), {
           detailLines: [String(error.message || ''), ...(Array.isArray(error.detailLines) ? error.detailLines : [])]
-        });
+        }));
       }
-      throw error;
+      throw withAttemptNotes(error);
     }
     try {
       const committed = journal.commit();
