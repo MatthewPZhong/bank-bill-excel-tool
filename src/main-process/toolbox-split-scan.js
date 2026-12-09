@@ -1,6 +1,6 @@
 'use strict';
 
-const { FileValidationError } = require('../backend/file-service/common');
+const { FileValidationError, detachString } = require('../backend/file-service/common');
 const { streamToolboxTables, TOOLBOX_SHEET_STRATEGIES } = require('./toolbox-format-io');
 const { assertUniqueSplitHeaders, normalizeSplitEmptyError, ToolboxSplitFieldNotFoundError } = require('./toolbox-format-operations');
 
@@ -40,7 +40,8 @@ function createFieldValuePrefetch(maxValues, maxValueBytes, maxTotalBytes) {
         }
         entry.bytes += charge;
         totalBytes += charge;
-        entry.values.add(value);
+        // 换成独立副本再保留：不让一个短值留住它所在的整块读取文本。
+        entry.values.add(detachString(value));
       }
     },
     result() {
@@ -98,7 +99,7 @@ async function scanSplitFieldValues(filePath, field, { cancelToken, readerOption
             '该字段的可选值超出本次读取预算，请减少字段值范围后重试');
         }
         bytes += charge;
-        values.add(value);
+        values.add(detachString(value));
       }
     });
     return { field, values: [...values], valuesState: 'complete' };

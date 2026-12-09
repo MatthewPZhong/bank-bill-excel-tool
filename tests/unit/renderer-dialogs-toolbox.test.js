@@ -129,7 +129,11 @@ describe('v3.0.19 合并 handler 多 Sheet 编排与临时资源生命周期', (
 
   test('合并入口委托 strict multi-sheet orchestrator，IPC 名保持不变', () => {
     assert.ok(mergeStart >= 0 && splitStart > mergeStart, '应定位 toolbox:merge handler');
-    assert.ok(mergeHandler.includes('toolboxMergeFilesToXlsx({'));
+    // 生成经 dispatchLargeSplit 的 mergeFiles 作业交给隔离 worker（worker 内执行 strict multi-sheet orchestrator），
+    //   handler 不在主线程直接调用合并函数。
+    assert.ok(mergeHandler.includes("op: 'mergeFiles'"));
+    assert.ok(!/[mM]ergeToolboxFilesToXlsx\(\{|toolboxMergeFilesToXlsx\(\{/.test(mergeHandler), '主线程不得直接调用合并生成函数');
+    assert.ok(mergeHandler.includes('batchContext: taskContext.batchContext'));
     assert.ok(mergeHandler.includes('filePaths,'));
     assert.ok(mergeHandler.includes("sheetBaseName: 'COMMON'"));
   });

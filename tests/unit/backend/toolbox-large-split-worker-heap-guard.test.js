@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const {
   HEAP_USED_LIMIT_BYTES,
   heapUsedLimitFor,
+  memoryLimitOperation,
   ToolboxWorkerMemoryLimitError
 } = require('../../../src/backend/toolbox-xlsx-stream/large-split-worker');
 
@@ -34,4 +35,15 @@ test('内存上限提示按实际上限显示，不足 1 GB 用 MB', () => {
 
   const large = new ToolboxWorkerMemoryLimitError(3.2 * 1024 * MiB);
   assert.match(large.detailLines[0], /约 3\.20 GB，超出当前拆分通道的处理上限（约 3\.00 GB）/);
+  assert.equal(large.detailLines[1], '该文件数据量过大，暂不支持按字段值拆分；请拆分文件后分批重试。');
+});
+
+test('合并作业的内存上限提示不提「按字段值拆分」，给出减少文件数的做法', () => {
+  assert.equal(memoryLimitOperation('mergeFiles'), 'merge');
+  for (const op of ['exportFilter', 'exportMultiFilters', 'scanMetadata']) assert.equal(memoryLimitOperation(op), 'split');
+  const merge = new ToolboxWorkerMemoryLimitError(3.2 * 1024 * MiB, undefined, 'merge');
+  assert.equal(merge.name, 'ToolboxWorkerMemoryLimitError');
+  assert.equal(merge.message, '文件数据量过大，超出处理能力');
+  assert.match(merge.detailLines[0], /约 3\.20 GB，超出当前合并通道的处理上限（约 3\.00 GB）/);
+  assert.equal(merge.detailLines[1], '待合并的数据量过大；请减少一次合并的文件数，或拆分文件后分批重试。');
 });

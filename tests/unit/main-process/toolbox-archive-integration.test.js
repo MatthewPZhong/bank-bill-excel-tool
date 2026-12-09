@@ -191,7 +191,8 @@ test('split read 只走裸 preview IPC，merge/export 的全部 dialog 在 execu
   assert.ok(mergePrepareSource.includes('showImportOpenDialog'));
   assert.ok(mergePrepareSource.includes('showSaveDialog'));
   assert.ok(mergePrepareSource.match(/proceed: false/g).length >= 2);
-  assert.ok(!mergePrepareSource.includes('toolboxMergeFilesToXlsx'));
+  // 生成（派给 worker）只发生在 execute，prepare 阶段不生成
+  assert.ok(!mergePrepareSource.includes('dispatchLargeSplit'));
   // v3.2.22 B57：合表的别名检查在 freezeToolboxFilePlanTargetsFirst 内（先冻结目标、再访问输入）
   assert.ok(mergePrepareSource.includes('freezeToolboxFilePlanTargetsFirst'));
   const freezeStart = mainSource.indexOf('function freezeToolboxFilePlanTargetsFirst(');
@@ -199,15 +200,15 @@ test('split read 只走裸 preview IPC，merge/export 的全部 dialog 在 execu
   assert.ok(freezeSource.indexOf('inputs: []') < freezeSource.indexOf('assertToolboxTargetsDoNotAliasSources'));
   assert.ok(mergePrepareSource.includes('filePlan'));
   assert.ok(!mergePrepareSource.includes('assertToolboxTargetSnapshotsFresh'));
-  assert.ok(mergeSource.indexOf('toolboxMergeFilesToXlsx') > mergeExecute);
+  assert.ok(mergeSource.indexOf("op: 'mergeFiles'") > mergeExecute);
   assert.ok(exportPrepareSource.includes("showImportOpenDialog('toolbox-split-export-directory'"));
   assert.ok(exportPrepareSource.includes('showSaveDialog'));
   assert.ok(exportPrepareSource.match(/proceed: false/g).length >= 4);
-  assert.ok(!exportPrepareSource.includes('exportToolboxFilter'));
+  assert.ok(!exportPrepareSource.includes('dispatchLargeSplit'));
   assert.ok(exportPrepareSource.includes('assertToolboxTargetsDoNotAliasSources'));
   assert.ok(exportPrepareSource.includes('filePlan'));
   assert.ok(!exportPrepareSource.includes('assertToolboxTargetSnapshotsFresh'));
-  assert.ok(exportSource.indexOf('exportToolboxFilter') > exportExecute);
+  assert.ok(exportSource.indexOf("op: 'exportFilter'") > exportExecute);
   assert.match(mergeExecuteSource, /fileEvidence\.filePlan\.outputs\[0\]\.filePath/);
   assert.doesNotMatch(mergeExecuteSource, /prepared\.(?:savePath|outputPaths|filePaths|inputPaths)/);
   assert.match(exportExecuteSource, /fileEvidence\.filePlan\.outputs/);

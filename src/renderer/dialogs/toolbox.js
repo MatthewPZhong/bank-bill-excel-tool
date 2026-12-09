@@ -238,15 +238,30 @@
       // v3.0.8（用户要求）：工具箱反馈改用应用内弹框 createAlertDialog（有前端页面 + 统一 Clear 风格 + 可预览），
       //   取代原生 window.alert（无前端页面、无法预览、样式不一致）。
       //   createAlertDialog 按 innerHTML 渲染 → message/明细经 escapeHtml + <br> 拼装防注入/正确换行；
-      //   成功/提示 skipLogReport（不报 error 日志），失败默认 error 上报；点「确认」后回到工具箱主弹框。
-      function showToolboxAlert(message, { isError = false, lines = [], scrollable = false } = {}) {
+      //   点「确认」后回到工具箱主弹框。
+      //   日志：界面上的失败文案与明细可能带字段名、取值、表头、文件与工作表名，只显示、不上报。失败提示传
+      //   logReport，只上报固定原因、错误代码与明细行数。合并与拆分导出的失败多数已由主进程按固定分类记录
+      //   （main.js 的 reportToolboxFailure），但执行前就被任务框架拒绝的失败（如冻结的源文件已变化）不经过它，
+      //   界面分不清这两类，所以这里一律补一条固定分类的记录。成功提示不上报。
+      function toolboxFailureLog(reason, result = null) {
+        const code = result && typeof result.code === 'string' && /^[A-Za-z0-9_.$:-]{1,80}$/.test(result.code) ? result.code : '';
+        const lineCount = result && Array.isArray(result.detailLines) ? result.detailLines.length : 0;
+        return {
+          message: `工具箱失败提示：${reason}`,
+          details: [...(code ? [`错误代码：${code}`] : []), `界面提示的失败文案与 ${lineCount} 行明细未写入日志`]
+        };
+      }
+
+      function showToolboxAlert(message, { lines = [], scrollable = false, logReport = null } = {}) {
         if (!live() || !handle.isTop()) return;
         const safeLines = Array.isArray(lines) ? lines.filter((line) => line != null && String(line) !== '') : [];
         const html = [escapeHtml(String(message || ''))]
           .concat(safeLines.map((line) => escapeHtml(String(line))))
           .join('<br>');
         return pushModal(handle, () => {
-          const alert = createAlertDialog(html, { skipLogReport: !isError, logDomain: 'toolbox' });
+          const alert = createAlertDialog(html, logReport
+            ? { logDomain: 'toolbox', logMessage: String(logReport.message), logDetails: logReport.details }
+            : { skipLogReport: true });
           if (scrollable) alert.querySelector('.alert-card').classList.add('toolbox-split-rows-result');
           return alert;
         });
@@ -305,11 +320,11 @@
             return;
           }
           setToolboxStatus('合并失败', 'error');
-          showToolboxAlert(result.message || '合并失败', { isError: true, lines: result.detailLines });
+          showToolboxAlert(result.message || '合并失败', { lines: result.detailLines, logReport: toolboxFailureLog('合并失败', result) });
         } catch (error) {
           if (!live(generation)) return;
           setToolboxStatus('合并失败', 'error');
-          showToolboxAlert(`合并失败：${error?.message || '未知错误'}`, { isError: true });
+          showToolboxAlert(`合并失败：${error?.message || '未知错误'}`, { logReport: toolboxFailureLog('合并调用异常') });
         } finally {
           mergeInFlight = false;
           if (live(generation)) syncToolboxRunningUi();
@@ -328,7 +343,7 @@
           || (isMultiple && !multipleGroups.length)
           || (isRows && (!Number.isSafeInteger(rowsPerFile) || rowsPerFile <= 0))) {
           setToolboxStatus('拆分失败', 'error');
-          showToolboxAlert('请选择拆分字段与至少一个值', { isError: true });
+          showToolboxAlert('请选择拆分字段与至少一个值', { logReport: toolboxFailureLog('拆分设置不完整') });
           return false;
         }
         session.submitted = true;
@@ -360,7 +375,7 @@
           }
           if (result.status !== 'success') {
             setToolboxStatus('拆分失败', 'error');
-            showToolboxAlert(result.message || '拆分失败', { isError: true, lines: result.detailLines });
+            showToolboxAlert(result.message || '拆分失败', { lines: result.detailLines, logReport: toolboxFailureLog('拆分失败', result) });
             return;
           }
           setToolboxStatus('拆分完成', 'success');
@@ -380,7 +395,7 @@
         } catch (error) {
           if (!live(session.generation) || splitSession !== session) return;
           setToolboxStatus('拆分失败', 'error');
-          showToolboxAlert(`拆分失败：${error?.message || '未知错误'}`, { isError: true });
+          showToolboxAlert(`拆分失败：${error?.message || '未知错误'}`, { logReport: toolboxFailureLog('拆分调用异常') });
         } finally {
           splitExportInFlight = false;
           if (live(session.generation)) syncToolboxRunningUi();
@@ -406,13 +421,15 @@
           }
           if (result.status !== 'success') {
             setToolboxStatus('读取失败', 'error');
-            showToolboxAlert(result.message || '读取文件失败', { isError: true, lines: result.detailLines });
+            showToolboxAlert(result.message || '读取文件失败', {
+              lines: result.detailLines, logReport: toolboxFailureLog('拆分读取失败', result)
+            });
             return;
           }
           if (typeof result.sourceFilePath !== 'string' || !result.sourceFilePath.trim()
             || typeof result.splitReadToken !== 'string' || !result.splitReadToken) {
             setToolboxStatus('读取失败', 'error');
-            showToolboxAlert('读取文件失败', { isError: true,
+            showToolboxAlert('读取文件失败', { logReport: toolboxFailureLog('拆分读取结果缺少来源或标识'),
               lines: ['缺少本次读取的来源或有效标识，请重新导入文件'] });
             return;
           }
@@ -443,7 +460,7 @@
           if (!live(generation)) return;
           releaseSession(splitSession);
           setToolboxStatus('读取失败', 'error');
-          showToolboxAlert(`读取文件失败：${error?.message || '未知错误'}`, { isError: true });
+          showToolboxAlert(`读取文件失败：${error?.message || '未知错误'}`, { logReport: toolboxFailureLog('拆分读取调用异常') });
         } finally {
           splitImportInFlight = false;
           if (live(generation)) syncToolboxRunningUi();

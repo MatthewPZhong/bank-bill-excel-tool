@@ -9,6 +9,7 @@
 | `legacy/streaming-xlsx-reader.js` | `readXlsxStreamed`、行/cell/XML helper；完整 ZIP Buffer、JSZip 和 SST 全量加载，worksheet 行扫描流式（缺省 sheet1.xml，`sheetEntryName` 可指定路径；`singleSheetFallback` 在包内只有一个 worksheet 时改读它）；正整数 maxRows 才截断，返回 `{rowCount,truncated}` | 业务保留 colCount、maxRows、手写投影；onRow 同步调用且忽略 Promise 返回值 |
 | `legacy/entry-size-preflight.js` | 对实际读取 worksheet 和 SST 做 2^31 字节预检；确定超限报 XLSX_ENTRY_TOO_LARGE，预检自身失败保持旧放行分支 | 调用方传入真实 sheetEntryNames；不扩大到未读取页 |
 | `xlsx-sheet-scanner.js` 的 `rowCallbackLimit` | 只把前 N 行交给 `onRow`；之后的行照常严格解析、解码、校验样式并计数，在无 `onCellLexical` 与行字节预算时不构造冻结行 / 单元格对象 | 只看前几行的调用方使用（写后复核只取表头）；需要逐行模型的调用方不得设置 |
+| `xlsx-sheet-scanner.js` 的 `afterBatch` | 提供时把解压块分成 1024 字节的小段喂给解析器，每段之后调用一次（不提供时整块一次写入）；返回 Promise 时暂停解压流到它完成（拒绝或同步抛错使扫描以该错误失败），返回空值时不暂停；钩子未完成时流的 `end` 等它，扫描不会先于钩子结束。`onRow` 仍必须同步 | 写出端需要让读取等待落盘时使用（工具箱导出 / 合并的写出反压）；不提供时行为不变 |
 | `rich-workbook.js` | `openRichWorkbook` 支持声明页（含隐藏页），默认 maxSheets=4096；`openSingleSheetRichWorkbook` 在 styles/SST 前拒绝非单声明页 | 保留 date1904、styles 与 lexical；onRow/onCellLexical 必须同步，thenable 拒绝；禁止并发 scan 和关闭后 scan |
 | `shared-strings-provider.js` | Memory/Adaptive provider；公共缺省 64 MiB、LRU 8192；缺 entry 返回空内存 provider | 业务显式传入有效预算与 tempRoot，null/undefined 差异保持原合同 |
 | `zip-reader.js`、`workbook-parts.js` | ZIP entry、workbook/relationships/metadata/SST 解析及原有限额；`openZipEntryReadStream` 复刻 yauzl 3.x 的 deflate 读取管线（错误转发、解压字节数断言及其报错数值），只把解压输出分块调到 64KB，供工作表扫描与 SST 流式读取 | Toolbox 任务装配保留在 `../toolbox-format/xlsx-pass.js`；升级 yauzl 时须重跑 `tests/unit/backend/xlsx/zip-entry-stream.test.js` 的对照 |

@@ -16,7 +16,7 @@ const { createToolboxOutputWriter } = require('../../../src/main-process/toolbox
 const {
   createBackgroundExecutionRuntime
 } = require('../../../src/main-process/execution-descriptors/composition');
-const { ROWS_BUDGETS, planRowCounts, buildRowTargets, validatePlan, writePrivateJson, readPrivateJson, sha256 } = require('../../../src/main-process/toolbox-row-split/contracts');
+const { ROWS_BUDGETS, assertSourceBudget, planRowCounts, buildRowTargets, validatePlan, writePrivateJson, readPrivateJson, sha256 } = require('../../../src/main-process/toolbox-row-split/contracts');
 const { prepareRows, generateValidateAndPublishRows } = require('../../../src/main-process/toolbox-row-split/service');
 const { executeRowsGeneration } = require('../../../src/main-process/toolbox-row-split/executor');
 const { openCache } = require('../../../src/main-process/toolbox-row-split/cache');
@@ -313,16 +313,69 @@ test('磁盘预算失败以及旧导入快照均在任务前拒绝', async (t) =
   await assert.rejects(prepareRows(payload, readContext, hooks), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
 });
 
-test('物化读取预算在启动 CSV reader 和目录选择器之前拒绝', async (t) => {
-  const dir = fixture(t), source = path.join(dir, 'input.csv');
+test('物化读取预算只约束 XLS：超过 64 MiB 时在启动 reader 和目录选择器之前拒绝', async (t) => {
+  // 内容以 OLE 头开始即按 XLS 处理（BIFF reader 整份读入）；用稀疏文件凑大小，不实际写 64 MiB。
+  const dir = fixture(t), source = path.join(dir, 'input.xls');
   const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
   fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
   let calls = 0;
   await assert.rejects(prepareRows({ sourceFilePath: source, splitReadToken: 't', mode: 'rows', rowsPerFile: 1 },
     { sourceFilePath: source, dataRowCount: 1, snapshot: sourceSnapshotFromStat(fs.statSync(source)) },
     { chooseDirectory: async () => { calls += 1; return dir; }, confirmOverwrite: async () => true }),
-  { code: 'TOOLBOX_ROWS_SOURCE_BUDGET' });
+  { code: 'TOOLBOX_ROWS_SOURCE_BUDGET', message: 'XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试' });
   assert.equal(calls, 0);
+  fs.truncateSync(source, ROWS_BUDGETS.maxMaterializedSourceBytes);
+  assert.doesNotThrow(() => assertSourceBudget(source), '恰为 64 MiB 的 XLS 不拒绝');
+});
+
+test('分块读取被开关关闭（代码级回退）时 CSV 恢复 64 MiB 物化预算', (t) => {
+  const { setToolboxCsvStreamingEnabled } = require('../../../src/backend/toolbox-format/csv-pass');
+  const dir = fixture(t), source = path.join(dir, 'input.csv');
+  const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, 'a,b\n1,2\n');
+  fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
+  assert.doesNotThrow(() => assertSourceBudget(source), '默认分块读取：不拒绝');
+  setToolboxCsvStreamingEnabled(false);
+  try {
+    assert.throws(() => assertSourceBudget(source),
+      { code: 'TOOLBOX_ROWS_SOURCE_BUDGET', message: 'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试' });
+    fs.truncateSync(source, ROWS_BUDGETS.maxMaterializedSourceBytes);
+    assert.doesNotThrow(() => assertSourceBudget(source), '恰为 64 MiB 不拒绝');
+  } finally { setToolboxCsvStreamingEnabled(true); }
+});
+
+test('文件头只有前 4 字节像 OLE 的 .csv 不会分块读取：仍受 64 MiB 物化预算约束', async (t) => {
+  // 完整的 8 字节 OLE 签名才判为 XLS；只有前 4 字节相符的 .csv 被判为 CSV，但读取时会整份读入后报格式错误。
+  const dir = fixture(t), source = path.join(dir, 'partial-ole.csv');
+  const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0x61, 0x2c, 0x62, 0x0a]));
+  fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
+  const { willStreamToolboxCsv, openToolboxCsvPass } = require('../../../src/backend/toolbox-format/csv-pass');
+  assert.equal(willStreamToolboxCsv(source), false);
+  assert.throws(() => assertSourceBudget(source), { code: 'TOOLBOX_ROWS_SOURCE_BUDGET' });
+  // 判定与实际打开方式一致：能分块读取的文件打开后不持有整表。
+  const plain = path.join(dir, 'plain.csv');
+  fs.writeFileSync(plain, 'a,b\n1,2\n');
+  assert.equal(willStreamToolboxCsv(plain), true);
+  const pass = await openToolboxCsvPass(plain);
+  assert.equal(pass.streaming, true);
+  pass.close();
+});
+
+test('CSV 分块读取后不受 64 MiB 物化预算约束：超过上限的 CSV 进入目录选择', async (t) => {
+  const dir = fixture(t), source = path.join(dir, 'input.csv');
+  const fd = fs.openSync(source, 'w');
+  fs.writeSync(fd, 'a,b\n1,2\n');
+  fs.ftruncateSync(fd, ROWS_BUDGETS.maxMaterializedSourceBytes + 1); fs.closeSync(fd);
+  assert.doesNotThrow(() => assertSourceBudget(source));
+  let calls = 0;
+  // 选目录时取消：只验证预算检查已放行并走到了目录选择，不继续生成。
+  const prepared = await prepareRows({ sourceFilePath: source, splitReadToken: 't', mode: 'rows', rowsPerFile: 1 },
+    { sourceFilePath: source, dataRowCount: 1, snapshot: sourceSnapshotFromStat(fs.statSync(source)) },
+    { chooseDirectory: async () => { calls += 1; return null; }, confirmOverwrite: async () => true });
+  assert.equal(prepared, null);
+  assert.equal(calls, 1);
 });
 
 test('运行中的真实 rows Worker 响应 shutdown，退出后不产生正式输出', async (t) => {

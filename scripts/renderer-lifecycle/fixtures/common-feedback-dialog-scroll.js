@@ -183,6 +183,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('[f.calls.confirm,f.calls.logs.length,f.mounts]'),[1,1,1]);
     await js('f.open(1,10,{skipLogReport:true});void 0');
     assert.equal(await js('f.calls.logs.length'),1);
+    // logMessage：界面文案带业务数据时，日志只写调用方给的固定文案。
+    await js("f.open(1,10,{logMessage:'固定日志文案',logDomain:'fixture'});void 0");
+    assert.deepEqual(await js('[f.calls.logs.length,f.calls.logs[1].message,f.calls.logs[1].level,f.calls.logs[1].domain]'),[2,'固定日志文案','error','fixture']);
   });
 
   for (const localClass of ['toolbox-split-rows-result','big-account-unmaintained-alert']) {

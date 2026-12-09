@@ -102,6 +102,14 @@ test.describe('T4 toolbox-large-split-dispatch（桩 worker 协议）', () => {
     });
   });
 
+  test('A4a. 合并作业的异常退出提示写「合并」，拆分作业仍写「大文件拆分」', async () => {
+    __test_only_set_worker_script__(STUB_EXIT);
+    await assert.rejects(dispatchLargeSplit({ op: 'mergeFiles', filePaths: ['/fake/a.xlsx'], savePath: '/fake/out.xlsx' }).promise,
+      { message: '工具箱合并 worker 异常退出（code=1）', workerExitCode: 1 });
+    await assert.rejects(dispatchLargeSplit({ op: 'exportFilter', filePath: '/fake/x.xlsx' }).promise,
+      { message: '工具箱大文件拆分 worker 异常退出（code=1）' });
+  });
+
   test('A4b. 堆到达 resourceLimits 被 V8 强杀 → 中文可解释错误，保留原 code 与 cause', async () => {
     __test_only_set_worker_script__(STUB_OOM);
     const MiB = 1024 ** 2;
@@ -123,6 +131,7 @@ test.describe('T4 toolbox-large-split-dispatch（桩 worker 协议）', () => {
       assert.equal(err.code, 'ERR_WORKER_OUT_OF_MEMORY');
       assert.ok(Array.isArray(err.detailLines) && err.detailLines.length === 2);
       assert.match(err.detailLines[0], /约 32 MB 的内存上限/);
+      assert.equal(err.detailLines[1], '请拆分文件后分批重试。');
       assert.equal(err.cause && err.cause.code, 'ERR_WORKER_OUT_OF_MEMORY');
       return true;
     });
@@ -308,6 +317,32 @@ test.describe('T4 toolbox-large-split-dispatch（最小真 worker 冒烟）', ()
     assert.equal(ws.getCell('B2').fill.fgColor.argb, 'FFFFFF00', 'Worker 输出保留 S1 数据样式');
     assert.equal(ws.getCell('B3').font.italic, true, 'Worker 输出保留 S2 数据样式');
     assert.equal(ws.getCell('B3').font.color.argb, 'FF0000FF');
+  });
+
+  test('B2a. 作业成功时 onStats 收到 worker 的内存峰值、堆上限与耗时；回调抛错不影响结果', async () => {
+    const srcPath = path.join(tmpdir, 'stats-src.xlsx');
+    await makeTwoSheetXlsx(srcPath);
+    const received = [];
+    const run = (name, onStats) => dispatchLargeSplit({
+      op: 'exportFilter',
+      filePath: srcPath,
+      field: '渠道',
+      values: ['WECHAT'],
+      savePath: path.join(tmpdir, name),
+      batchContext: BATCH_CONTEXT,
+      onStats
+    }).promise;
+    const result = await run('stats-out.xlsx', (stats) => { received.push(stats); });
+    assert.equal(result.matchedCount, 2);
+    assert.equal(received.length, 1);
+    assert.deepEqual(Object.keys(received[0]).sort(), ['elapsedMs', 'heapSizeLimitBytes', 'peakHeapUsedBytes', 'peakRssBytes']);
+    for (const key of Object.keys(received[0])) assert.ok(Number.isFinite(received[0][key]) && received[0][key] >= 0, key);
+    assert.ok(received[0].peakHeapUsedBytes > 0 && received[0].peakHeapUsedBytes < received[0].heapSizeLimitBytes);
+    assert.ok(received[0].peakRssBytes >= received[0].peakHeapUsedBytes);
+    assert.equal('stats' in result, false, '统计不进入作业结果');
+
+    const again = await run('stats-out-2.xlsx', () => { throw new Error('日志盘已满'); });
+    assert.equal(again.matchedCount, 2, 'onStats 抛错不影响作业结果');
   });
 
   test('B3. 真 worker 拓扑跑通 exportMultiFilters：多个结果共用一次作业', async () => {

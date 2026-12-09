@@ -19,7 +19,7 @@
 // 🔴 红线：纯 Node、worker 安全——只 require file-service/common（normalizeCell，纯 Node）；
 //   不 require electron / main-process 重模块（本模块将在 worker_threads 内被 require）。
 
-const { normalizeCell } = require('../file-service/common');
+const { detachString, normalizeCell } = require('../file-service/common');
 
 // 默认阈值（TechDoc §三① / OPEN-T4 取 plan 建议值，实施期可按真实数据微调）。
 const DEFAULT_MAX_DISTINCT_PER_FIELD = 1000; // 每列 Set 封顶 N
@@ -88,8 +88,10 @@ function createBoundedValuesAccumulator(options = {}) {
     if (!seen) return false; // 防御：理论上 truncated 与 seen===null 同步
     if (seen.has(value)) return false; // 已去重
 
-    seen.add(value);
-    valuesByField[header].push(value);
+    // 换成独立副本再保留：不让一个短值留住它所在的整块读取文本。
+    const kept = detachString(value);
+    seen.add(kept);
+    valuesByField[header].push(kept);
     totalDistinct += 1;
 
     // 该列达 N → 丢弃 Set 释放内存，标记封顶（后续该列新值不再收集，但 result() 仍稳定回前 N 个）。

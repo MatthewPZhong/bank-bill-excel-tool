@@ -12,7 +12,7 @@ const {
   TOOLBOX_SHEET_STRATEGIES,
   streamToolboxTables
 } = require('./toolbox-format-io');
-const { createToolboxOutputWriter } = require('./toolbox-output-writer');
+const { createOutputBackpressureHook, createToolboxOutputWriter } = require('./toolbox-output-writer');
 
 class ToolboxStreamEmptyError extends Error {
   constructor(message = '文件为空或不可读，请重新导入') {
@@ -165,6 +165,7 @@ function createWriterFromHeader({
   sourceRegistryResolver,
   maxRowsPerSheet,
   budgets,
+  outputBackpressure = false,
   sheetBaseName = 'COMMON'
 }) {
   return createToolboxOutputWriter({
@@ -177,6 +178,7 @@ function createWriterFromHeader({
     sourceRegistryResolver,
     sheetBaseName,
     ...(budgets ? { budgets } : {}),
+    ...(outputBackpressure ? { outputBackpressure: true } : {}),
     ...(typeof maxRowsPerSheet === 'number' ? { maxRowsPerSheet } : {})
   });
 }
@@ -189,7 +191,9 @@ async function exportToolboxFilter({
   cancelToken = null,
   maxRowsPerSheet,
   budgets,
-  outputId = 'split-1'
+  outputId = 'split-1',
+  // 默认关闭，同线程调用方行为不变；后台任务开启后读取在批边界等待落盘追上。
+  outputBackpressure = false
 }) {
   const sourceRegistryResolver = new Map();
   let writer = null;
@@ -201,6 +205,7 @@ async function exportToolboxFilter({
       strategy: TOOLBOX_SHEET_STRATEGIES.SPLIT,
       cancelToken,
       sourceRegistryResolver,
+      ...(outputBackpressure ? { afterBatch: createOutputBackpressureHook(() => (writer ? [writer] : [])) } : {}),
       onHeader: (headerInfo) => {
         assertUniqueSplitHeaders(headerInfo.normalizedHeaders);
         normalizedHeaders = headerInfo.normalizedHeaders.slice();
@@ -211,7 +216,8 @@ async function exportToolboxFilter({
           outputId,
           sourceRegistryResolver,
           maxRowsPerSheet,
-          budgets
+          budgets,
+          outputBackpressure
         });
       },
       onDataRow: (row, rowInfo) => {
@@ -239,7 +245,8 @@ async function exportToolboxMultiFilters({
   groups,
   cancelToken = null,
   maxRowsPerSheet,
-  budgets
+  budgets,
+  outputBackpressure = false
 }) {
   const safeGroups = Array.isArray(groups) ? groups : [];
   if (safeGroups.length === 0) throw new Error('未提供多文件拆分分组');
@@ -253,6 +260,7 @@ async function exportToolboxMultiFilters({
       strategy: TOOLBOX_SHEET_STRATEGIES.SPLIT,
       cancelToken,
       sourceRegistryResolver,
+      ...(outputBackpressure ? { afterBatch: createOutputBackpressureHook(() => writers) } : {}),
       onHeader: (headerInfo) => {
         assertUniqueSplitHeaders(headerInfo.normalizedHeaders);
         outputs = safeGroups.map((group, index) => {
@@ -269,7 +277,8 @@ async function exportToolboxMultiFilters({
             outputId,
             sourceRegistryResolver,
             maxRowsPerSheet,
-            budgets
+            budgets,
+            outputBackpressure
           });
           writers.push(writer);
           return { group, filter, writer, outputId };
