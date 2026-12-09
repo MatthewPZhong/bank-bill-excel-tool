@@ -315,17 +315,28 @@ function listRawFiles(db, { query } = {}) {
   `).all(...params);
 }
 
-function getRawFile(db, fileId) {
+// limit 给了就只取前这么多行（【查看】用）；file.rowCount 始终是整份的行数。
+function getRawFile(db, fileId, { limit = null } = {}) {
   const file = db.prepare(`
     SELECT f.id, f.file_name AS fileName, f.imported_at AS importedAt, f.row_count AS rowCount, f.status,
       (SELECT COUNT(*) FROM amazon_inbounds_link_rows l WHERE l.raw_file_id = f.id) AS linkRowCount
     FROM amazon_inbounds_raw_files f WHERE f.id = ?
   `).get(fileId);
   if (!file) return null;
-  const rows = db.prepare(`
-    SELECT ${RAW_ROW_SELECT} FROM amazon_inbounds_raw_rows r WHERE r.file_id = ? ORDER BY r.ordinal
-  `).all(fileId);
+  const rows = Number.isInteger(limit)
+    ? db.prepare(`SELECT ${RAW_ROW_SELECT} FROM amazon_inbounds_raw_rows r WHERE r.file_id = ? ORDER BY r.ordinal LIMIT ?`).all(fileId, limit)
+    : db.prepare(`SELECT ${RAW_ROW_SELECT} FROM amazon_inbounds_raw_rows r WHERE r.file_id = ? ORDER BY r.ordinal`).all(fileId);
   return { file, rows };
+}
+
+// 导入时间在区间内的文件数与合计行数：导出前先看量，不读明细。
+function summarizeRawFilesByImportedDate(db, { startDate, endDate }) {
+  const found = db.prepare(`
+    SELECT COUNT(*) AS fileCount, COALESCE(SUM(row_count), 0) AS rowCount
+    FROM amazon_inbounds_raw_files
+    WHERE substr(imported_at, 1, 10) >= ? AND substr(imported_at, 1, 10) <= ?
+  `).get(startDate, endDate);
+  return { fileCount: Number(found.fileCount), rowCount: Number(found.rowCount) };
 }
 
 // 导入时间（本机日期，含首尾）在区间内的文件及其行，按导入顺序。
@@ -426,6 +437,7 @@ module.exports = {
   listPendingRawRows,
   listRawFiles,
   listRawFilesByImportedDate,
+  summarizeRawFilesByImportedDate,
   listRemakeItems,
   pageOf,
   replaceLinkRows

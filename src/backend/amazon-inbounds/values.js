@@ -18,7 +18,11 @@ const MONTH_NAMES = Object.freeze(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'ju
 const SECONDS_PER_DAY = 86400;
 // Excel 的数值只保留 15 位有效数字：超过的金额、汇率写进数值单元格后读回来会变。
 const EXCEL_SIGNIFICANT_DIGITS = 15;
+// 整数、小数部分各自最多 15 位：更大或更小的数写进数值单元格是指数写法，展开后太长，读取时不收。
+const EXCEL_DECIMAL_MAX_INTEGER_DIGITS = 15;
+const EXCEL_DECIMAL_MAX_SCALE = 15;
 const MAX_DECIMAL_TEXT_LENGTH = 64;
+const DECIMAL_PROBLEM = Object.freeze({ INVALID: 'invalid', PRECISION: 'precision', RANGE: 'range' });
 const pad2 = (value) => String(value).padStart(2, '0');
 
 // 字符串去首尾空格；数值写成不带指数的十进制文本；其余为空串。
@@ -72,10 +76,22 @@ function decimalsEqual(left, right) {
   return a !== '' && a === canonicalDecimal(right);
 }
 
-// 有效数字（去掉前导零与末尾零之后的位数）不超过 15 位：写成 Excel 数值再读回来不会变。
+// 十进制文本能不能写成 Excel 数值再原样读回来。入库的文本金额、汇率、制单算出的 USD，与读 xlsx 数值单元格用同一个口径：
+//   有效数字（去掉前导零与末尾零之后的位数）不超过 15 位，整数、小数部分各不超过 15 位。
+//   返回空串表示可以，否则是 DECIMAL_PROBLEM 里的原因。过长的写法直接按超出范围处理，不拿去做大数运算。
+function excelDecimalProblem(value) {
+  const text = cellText(value);
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(text)) return DECIMAL_PROBLEM.INVALID;
+  if (text.length > MAX_DECIMAL_TEXT_LENGTH) return DECIMAL_PROBLEM.RANGE;
+  const { digits, scale } = parseDecimal(text);
+  const written = digits.toString();
+  if (written.replace(/0+$/, '').length > EXCEL_SIGNIFICANT_DIGITS) return DECIMAL_PROBLEM.PRECISION;
+  if (scale > EXCEL_DECIMAL_MAX_SCALE || written.length - scale > EXCEL_DECIMAL_MAX_INTEGER_DIGITS) return DECIMAL_PROBLEM.RANGE;
+  return '';
+}
+
 function isExcelExactDecimal(value) {
-  const parsed = parseDecimal(value);
-  return Boolean(parsed) && parsed.digits.toString().replace(/0+$/, '').length <= EXCEL_SIGNIFICANT_DIGITS;
+  return excelDecimalProblem(value) === '';
 }
 
 // xlsx 数值单元格的原文（可能带指数）→ 不带指数的十进制文本，位数与原文一致；不是数字时返回空串。
@@ -116,11 +132,13 @@ function validateFxRate(value) {
   if (!text) return { ok: false, message: '请输入汇率' };
   const match = text.match(/^(\d+)(?:\.(\d+))?$/);
   if (!match) return { ok: false, message: '汇率只能是数字，例如 94.598329' };
-  if (!isExcelExactDecimal(text)) return { ok: false, message: `汇率最多 ${EXCEL_SIGNIFICANT_DIGITS} 位有效数字` };
   if (match[1].replace(/^0+(?=\d)/, '').length > FX_RATE_MAX_INTEGER_DIGITS) return { ok: false, message: '汇率数值过大' };
   if ((match[2] || '').length > FX_RATE_MAX_DECIMALS) {
     return { ok: false, message: `汇率最多 ${FX_RATE_MAX_DECIMALS} 位小数` };
   }
+  const problem = excelDecimalProblem(text);
+  if (problem === DECIMAL_PROBLEM.PRECISION) return { ok: false, message: `汇率最多 ${EXCEL_SIGNIFICANT_DIGITS} 位有效数字` };
+  if (problem) return { ok: false, message: '汇率的写法过长' };
   const parsed = parseDecimal(text);
   if (!parsed || parsed.digits === 0n) return { ok: false, message: '汇率必须大于 0' };
   return { ok: true, fxRate: decimalToText(parsed) };
@@ -310,8 +328,10 @@ module.exports = {
   buildPaymentId,
   canonicalDecimal,
   cellText,
+  DECIMAL_PROBLEM,
   decimalLexicalToText,
   decimalsEqual,
+  excelDecimalProblem,
   excelSerialToIso,
   formatApprovedOnDisplay,
   formatApprovedOnText,

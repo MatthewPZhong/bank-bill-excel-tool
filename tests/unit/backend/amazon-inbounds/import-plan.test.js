@@ -159,3 +159,116 @@ test('已脱离的原始行按原始表的写法或离开时的写法认回；�
   );
   assert.deepEqual(renumbered.conflicts.map((item) => [item.kind, item.batchNos, item.sourceBatchNos]), [['renumbered', ['000007', '000008'], ['000001', '000002']]]);
 });
+
+const manual = (id, batchNo, key) => ({ id, rawRowId: null, rawFileId: null, runId: null, ...link(batchNo, { statementNumber: `ST-${key}` }) });
+
+test('手工行挪到另一笔的 Batch # 上：它仍然没有来源，不接手原来占着这个号的那一笔的来源', () => {
+  // 000001 由原始行 11 生成，000002 是手工行。删掉前者，把手工行改成 000001。
+  const diff = diffLinkRows([owned(1, '000001', 'a', 11), manual(2, '000002', 'm')], [link('000001', { statementNumber: 'ST-m' })]);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', null, null, null]]);
+  assert.deepEqual(diff.removed.map((row) => row.id), [2]);
+
+  // 内容相同的手工行一起改号：怎么配都没有来源，不算冲突。
+  const renumbered = diffLinkRows(
+    [manual(1, '000001', 'd'), manual(2, '000002', 'd'), owned(3, '000003', 'e', 13)],
+    [link('000005', { statementNumber: 'ST-d' }), link('000006', { statementNumber: 'ST-d' }), link('000007', { statementNumber: 'ST-e' })]
+  );
+  assert.deepEqual(renumbered.conflicts, []);
+  assert.deepEqual(renumbered.added.map(lineage), [['000005', null, null, null], ['000006', null, null, null], ['000007', 13, 5, 2]]);
+
+  // 手工行和有来源的行内容相同、又都改了号：分不清哪一行带着来源。
+  const mixed = diffLinkRows([manual(1, '000001', 'd'), owned(2, '000002', 'd', 12)], [link('000005', { statementNumber: 'ST-d' })]);
+  assert.deepEqual(mixed.conflicts.map((item) => [item.kind, item.batchNos, item.sourceBatchNos]), [['renumbered', ['000005'], ['000001', '000002']]]);
+});
+
+test('现存行和已脱离的原始行都对得上同一行内容时不挑一个：记冲突', () => {
+  // B（原始行 12）的业务列被改成和 A 一样，之后 A 被删掉。现在用旧表把 A 恢复到 000001，同时去掉 B。
+  const current = [owned(2, '000002', 'a', 12)];
+  const sources = [detached(11, 'a', { ...link('000001', { statementNumber: 'ST-a' }), runId: 2 })];
+  const diff = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(diff.conflicts, [{ kind: 'renumbered', batchNos: ['000001'], sourceBatchNos: ['000002'], withDetached: true }]);
+  assert.match(diff.conflictLines[0], /^Batch # 000001 的 7 个业务列与现有关联表的 Batch # 000002 相同，也与之前从关联表删掉的行相同，无法确定各自对应哪一行$/);
+
+  // B 原地不动时没有歧义：B 还是 B，恢复的行认回 A。
+  const kept = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a' }), link('000002', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(kept.conflicts, []);
+  assert.deepEqual(kept.added.map(lineage), [['000001', 11, 5, 2]]);
+  assert.equal(kept.summary.unchanged, 1);
+});
+
+// 随机场景的对照算法：业务列各不相同时，一行的来源只由它的内容决定——内容是谁的就是谁的；
+//   内容是新的，才看它的 Batch # 上原来那一行（那一行的内容没有出现在文件别处时，算更正，保留来源）。
+test('随机场景：业务列各不相同时，来源由内容决定，与 Batch # 怎么改无关；同一条原始行不会给两行', () => {
+  const batchText = (number) => String(number).padStart(6, '0');
+  for (let seed = 1; seed <= 500; seed += 1) {
+    let state = seed >>> 0;
+    const rand = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 2 ** 32; };
+    const pick = (count) => Math.floor(rand() * count);
+    const lineageByKey = new Map();
+    const current = [];
+    let batch = 0;
+    let rawRowId = 100;
+    for (let index = 0; index < 1 + pick(6); index += 1) {
+      batch += 1 + pick(2);
+      const key = `c${index}`;
+      const row = rand() < 0.6 ? owned(index + 1, batchText(batch), key, rawRowId += 1) : manual(index + 1, batchText(batch), key);
+      current.push(row);
+      lineageByKey.set(`ST-${key}`, [row.rawRowId, row.rawFileId, row.runId]);
+    }
+    const sources = [];
+    const restorable = [];
+    for (let index = 0; index < pick(4); index += 1) {
+      const key = `d${index}`;
+      const edited = rand() < 0.5;
+      const snapshot = rand() < 0.7 ? { ...link('000900', { statementNumber: edited ? `ST-${key}-edited` : `ST-${key}` }), runId: 4 } : null;
+      const source = detached(rawRowId += 1, key, snapshot);
+      sources.push(source);
+      const expected = [source.rawRowId, source.rawFileId, snapshot ? 4 : null];
+      lineageByKey.set(`ST-${key}`, expected);
+      if (snapshot && edited) lineageByKey.set(`ST-${key}-edited`, expected);
+      // 一条已脱离的原始行最多恢复一次，按原始表的写法或离开时的写法。
+      restorable.push(snapshot && edited && rand() < 0.5 ? `ST-${key}-edited` : `ST-${key}`);
+    }
+
+    // 文件：现存行保留或删除，保留的可能原地不动、可能换号；已脱离的可能恢复；再加几行全新的内容。
+    const used = new Set();
+    const incoming = [];
+    const moving = [];
+    for (const row of current) {
+      if (rand() < 0.25) continue;
+      if (rand() < 0.5) { used.add(row.batchNo); incoming.push(link(row.batchNo, { statementNumber: row.statementNumber })); }
+      else moving.push(row.statementNumber);
+    }
+    for (const statementNumber of restorable) if (rand() < 0.6) moving.push(statementNumber);
+    for (let index = 0; index < pick(3); index += 1) moving.push(`ST-new${index}`);
+    const pool = [...current.map((row) => row.batchNo), ...Array.from({ length: moving.length + 2 }, (_item, index) => batchText(batch + 1 + index))]
+      .filter((batchNo) => !used.has(batchNo));
+    for (const statementNumber of moving) incoming.push(link(pool.splice(pick(pool.length), 1)[0], { statementNumber }));
+
+    const diff = diffLinkRows(current, incoming, sources);
+    assert.deepEqual(diff.conflicts, [], `seed ${seed}`);
+    const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
+    const actual = new Map();
+    for (const row of diff.added) actual.set(row.batchNo, [row.rawRowId, row.rawFileId, row.runId]);
+    for (const item of diff.modified) actual.set(item.after.batchNo, [item.after.rawRowId, item.after.rawFileId, item.after.runId]);
+    const present = new Set(incoming.map((row) => row.statementNumber));
+    const seen = new Set();
+    for (const row of incoming) {
+      const existing = currentByBatch.get(row.batchNo);
+      let expected = lineageByKey.get(row.statementNumber);
+      if (!expected) {
+        const corrected = existing && existing.rawRowId !== null && !present.has(existing.statementNumber);
+        expected = corrected ? [existing.rawRowId, existing.rawFileId, existing.runId] : [null, null, null];
+      }
+      const got = actual.get(row.batchNo) || [existing.rawRowId, existing.rawFileId, existing.runId];
+      assert.deepEqual(got, expected, `seed ${seed}，Batch # ${row.batchNo}（${row.statementNumber}）`);
+      if (got[0] !== null) {
+        assert.equal(seen.has(got[0]), false, `seed ${seed}：原始行 ${got[0]} 给了两行`);
+        seen.add(got[0]);
+      }
+    }
+    assert.equal(diff.summary.added + diff.summary.modified + diff.summary.unchanged, incoming.length, `seed ${seed}`);
+    assert.equal(diff.summary.removed + diff.summary.modified + diff.summary.unchanged, current.length, `seed ${seed}`);
+  }
+});

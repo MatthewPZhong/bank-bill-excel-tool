@@ -186,6 +186,82 @@ test('金额：数值单元格去掉浮点尾差；文本超过 15 位有效数�
   ]);
 });
 
+test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大或小数位过多的在导入时就拒绝', async (t) => {
+  const dir = tempDir(t);
+  const tail = 'Tester,Sep  5 2026  5:32AM';
+  const wide = await parseRawFile(writeCsv(dir, 'wide.csv', [
+    RAW_HEADER_LINE,
+    `1,测试店铺,SELLER001,ST001,SH001,1${'0'.repeat(64)},${tail}`,
+    `2,测试店铺,SELLER001,ST002,SH001,1${'0'.repeat(309)},${tail}`,
+    `3,测试店铺,SELLER001,ST003,SH001,1000000000000000,${tail}`,
+    `4,测试店铺,SELLER001,ST004,SH001,0.0000000000000001,${tail}`,
+    `5,测试店铺,SELLER001,ST005,SH001,999999999999999,${tail}`,
+    `6,测试店铺,SELLER001,ST006,SH001,0.000000000000001,${tail}`
+  ]));
+  assert.equal(wide.ok, false);
+  const outOfRange = (row, header) => `第 ${row} 行：${header} 超出可保存的数值范围（整数、小数部分各最多 15 位）`;
+  assert.deepEqual(wide.detailLines, [2, 3, 4, 5].map((row) => outOfRange(row, '[PayableToMerchant (INR)]')));
+
+  const numeric = await parseRawFile(writeXlsx(dir, 'numeric.xlsx', [
+    RAW_HEADER_ROW, rawRow({ payableInr: 1e20 }), rawRow({ statementNumber: 'ST002', payableInr: 1e300 }),
+    rawRow({ statementNumber: 'ST003', payableInr: 1e-16 }), rawRow({ statementNumber: 'ST004', payableInr: 999999999999999 })
+  ]));
+  assert.deepEqual(numeric.detailLines, [2, 3, 4].map((row) => outOfRange(row, '[PayableToMerchant (INR)]')));
+
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 1e20 }), linkRow({ batchNo: '000002', payableInr: '1' + '0'.repeat(70) })]));
+  assert.deepEqual(link.detailLines, [outOfRange(2, 'USD'), outOfRange(3, '[PayableToMerchant (INR)]')]);
+});
+
+test('空字符（U+0000）的文本拒绝入库：Excel 存得下，数据库读回来会在这个字符处截断', async (t) => {
+  const dir = tempDir(t);
+  // xlsx 里写成 _x0000_ 的就是空字符。
+  const raw = await parseRawFile(writeXlsx(dir, 'nul.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 'A_x0000_B' }), rawRow({ seq: 'N_x0000_', statementNumber: 'ST002' })]));
+  assert.equal(raw.ok, false, JSON.stringify(raw));
+  assert.deepEqual(raw.detailLines, [
+    '第 2 行：Amazon SellerID 含空字符（U+0000），数据库无法原样保存，请到来源系统核对原值后再导入',
+    '第 3 行：第 1 列（序号） 含空字符（U+0000），数据库无法原样保存，请到来源系统核对原值后再导入'
+  ]);
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 'A_x0000_B' })]));
+  assert.equal(link.ok, false);
+  assert.match(link.detailLines[0], /^第 2 行：Seller ID 含空字符（U\+0000）/);
+});
+
+test('首列序号有内容但读不出来的（错误值、没有结果的公式、日期）不当成空白存下来；表头多出来的错误值列算多列', async (t) => {
+  const dir = tempDir(t);
+  const filePath = await rewriteSheetXml(
+    writeXlsx(dir, 'seq.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' }), rawRow({ seq: 3, statementNumber: 'ST003' })],
+      { cells: { A2: { t: 'e', v: 0x17 }, A4: { t: 'n', v: 46275, z: 'yyyy-mm-dd' } } }),
+    (xml) => xml.replace(/<c r="A3"[^>]*>.*?<\/c>/, '<c r="A3"><f>B3</f></c>')
+  );
+  const result = await parseRawFile(filePath);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, [
+    '第 2 行：第 1 列（序号） 是错误值 #REF!',
+    '第 3 行：第 1 列（序号） 的公式没有计算结果，请在 Excel 中打开并保存后再导入',
+    '第 4 行：第 1 列（序号） 是日期 / 时间格式的单元格，不是数字'
+  ]);
+
+  const header = await parseRawFile(writeXlsx(dir, 'header.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { I1: { t: 'e', v: 0x17 }, '!ref': 'A1:I2' } }));
+  assert.equal(header.ok, false);
+  assert.match(header.message, /^表头与「.+」模板不一致：header\.xlsx$/);
+  assert.ok(header.detailLines.some((line) => line.includes('#REF!')), JSON.stringify(header.detailLines));
+});
+
+test('csv 逐条记录处理：行数超限时当场停下，不先把整个文件解析完；大量空行不占行数', async (t) => {
+  const dir = tempDir(t);
+  const lines = [RAW_HEADER_LINE];
+  for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) lines.push(`${index},S,SELLER,ST${index},SH,1,T,Sep  5 2026  5:32AM`);
+  // 超限之后还有一处引号不成对：先解析完整个文件的话报的是引号。
+  lines.push('"没有闭合的引号');
+  assert.match((await parseRawFile(writeCsv(dir, 'over.csv', lines))).message, new RegExp(`^数据行超过 ${MAX_DATA_ROWS} 行：over\\.csv$`));
+
+  const blanks = await parseRawFile(writeCsv(dir, 'blanks.csv', [
+    RAW_HEADER_LINE, '', '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM', ...new Array(300000).fill('')
+  ]));
+  assert.equal(blanks.ok, true, JSON.stringify(blanks));
+  assert.deepEqual(blanks.rows.map((row) => row.rowNumber), [3]);
+});
+
 test('错误值和没有计算结果的公式不当成空或文本读入', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(

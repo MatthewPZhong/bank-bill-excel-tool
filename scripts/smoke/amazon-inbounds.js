@@ -36,7 +36,9 @@ function createStore(db) {
     amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
     amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
     amazonInboundsListAllLinkRows: () => repo.listAllLinkRows(db),
-    amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload)
+    amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload),
+    amazonInboundsGetRawFile: (payload, options) => repo.getRawFile(db, payload, options),
+    amazonInboundsSummarizeRawFilesByImportedDate: (payload) => repo.summarizeRawFilesByImportedDate(db, payload)
   };
 }
 

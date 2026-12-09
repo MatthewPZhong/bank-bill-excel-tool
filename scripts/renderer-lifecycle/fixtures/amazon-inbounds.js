@@ -107,6 +107,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.errorHiddenOnInput = ai.top().querySelector('[data-role="error"]').hidden;
       ai.click('done');
       out.decimalError = ai.top().querySelector('[data-role="error"]').textContent;
+      // 与主进程同一条规则：超过 15 位有效数字在【完成】这一步就指出来，停在输入页。
+      ai.type('12345678.12345678');
+      ai.click('done');
+      out.precisionError = { text: ai.top().querySelector('[data-role="error"]').textContent, title: ai.title() };
       ai.type(' 94.598329 ');
       ai.click('done');
       out.confirmTitle = ai.title();
@@ -142,6 +146,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.emptyError, '请输入汇率');
     assert.equal(result.errorHiddenOnInput, true);
     assert.equal(result.decimalError, '汇率最多 8 位小数');
+    assert.deepEqual(result.precisionError, { text: '汇率最多 15 位有效数字', title: '置入汇率' });
     assert.equal(result.confirmTitle, '请确认汇率');
     assert.equal(result.confirmLabel, '请确认汇率');
     assert.equal(result.confirmText, 'INR/USD = 94.598329');
@@ -420,6 +425,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
 
       rowButton(1, 'view').click();
       await ai.settle();
+      out.viewNote = ai.top().querySelector('.amazon-inbounds-view-note').textContent;
       out.view = { title: ai.title(), request: ai.last('getRawFile'), heads: [...ai.top().querySelectorAll('thead th')].map((cell) => cell.textContent),
         cells: [...ai.top().querySelectorAll('tbody tr:first-child td')].map((cell) => cell.textContent), stack: ai.root.children.length };
       ai.click('return');
@@ -471,6 +477,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.viewRejected.title, '无法查看');
     assert.match(result.viewRejected.text, /等待资源超时/);
     assert.equal(result.viewRejected.stack, 2);
+    // 主进程只送来前若干行（这里 1 行），总行数按文件记录的 21 行显示。
+    assert.equal(result.viewNote, '共 21 行，这里显示前 1 行；完整内容请用【另存为】查看。');
     assert.equal(result.view.title, 'PS-000001.csv');
     assert.deepEqual(result.view.request, { fileId: 1 });
     assert.deepEqual(result.view.heads, ['0', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber', '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On']);

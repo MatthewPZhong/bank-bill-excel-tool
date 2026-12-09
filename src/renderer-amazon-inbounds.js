@@ -243,6 +243,8 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       if (!match) return { message: '汇率只能是数字，例如 94.598329' };
       if (match[1].replace(/^0+(?=\d)/, '').length > 9) return { message: '汇率数值过大' };
       if ((match[2] || '').length > 8) return { message: '汇率最多 8 位小数' };
+      // 与主进程的校验一致：有效数字（去掉前导零与末尾零）最多 15 位，在这一步就指出来，不等到确认之后。
+      if ((match[1] + (match[2] || '')).replace(/^0+/, '').replace(/0+$/, '').length > 15) return { message: '汇率最多 15 位有效数字' };
       if (!/[1-9]/.test(value)) return { message: '汇率必须大于 0' };
       return { value };
     }
@@ -449,10 +451,12 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
     }
 
     function openRawFileView(file, headers, rows) {
+      // 主进程只送来前若干行；总行数看文件记录。
       const shown = rows.slice(0, RAW_VIEW_ROW_LIMIT);
-      const note = rows.length > shown.length
-        ? `<p class="amazon-inbounds-view-note">共 ${rows.length} 行，这里显示前 ${shown.length} 行；完整内容请用【另存为】查看。</p>`
-        : `<p class="amazon-inbounds-view-note">共 ${rows.length} 行，导入时间 ${escapeHtml(file.importedAt)}，${escapeHtml(file.statusText)}。</p>`;
+      const total = Number.isInteger(file.rowCount) ? Math.max(file.rowCount, shown.length) : rows.length;
+      const note = total > shown.length
+        ? `<p class="amazon-inbounds-view-note">共 ${total} 行，这里显示前 ${shown.length} 行；完整内容请用【另存为】查看。</p>`
+        : `<p class="amazon-inbounds-view-note">共 ${total} 行，导入时间 ${escapeHtml(file.importedAt)}，${escapeHtml(file.statusText)}。</p>`;
       const modal = mountDialog({
         title: file.fileName,
         className: 'amazon-inbounds-view-card',

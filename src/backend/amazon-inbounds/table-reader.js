@@ -27,11 +27,12 @@ const {
   USD_DECIMALS
 } = require('./definitions');
 const {
+  DECIMAL_PROBLEM,
   canonicalDecimal,
   decimalLexicalToText,
+  excelDecimalProblem,
   excelSerialToIso,
   formatApprovedOnText,
-  isExcelExactDecimal,
   isoLexicalToIso,
   normalizeBatchNumber,
   normalizeRef,
@@ -52,6 +53,7 @@ const MAX_ROW_BYTES = 8 * 1024 * 1024;
 const SHARED_STRINGS_MEMORY_BYTES = 64 * 1024 * 1024;
 const SHARED_STRINGS_LRU_ENTRIES = 8192;
 const REPLACEMENT_CHARACTER = '�';
+const OUT_OF_RANGE_TEXT = '超出可保存的数值范围（整数、小数部分各最多 15 位）';
 const UNREADABLE_TEXT_HINT = '含无法识别的字符，请把文件另存为 UTF-8 编码的 csv 或 xlsx';
 
 function failure(message, detailLines = []) {
@@ -140,9 +142,10 @@ function createCollector({ width, maxDataRows, fileName }) {
 
 // RFC 4180：字段可以用双引号包住，里面的引号写成两个；没用引号包住的字段里的引号按原样保留。
 //   引号不成对，或闭合引号后面还跟着别的字符时不猜测，返回出问题的记录序号。
-function parseCsv(content) {
-  const rows = [];
+//   每读完一条记录就交给 onRow（记录的字段、从 1 起的序号），不攒成整张表：空行当场丢掉，超出行数上限时由 onRow 抛出来立即停。
+function parseCsv(content, onRow) {
   const length = content.length;
+  let count = 0;
   let row = [];
   let index = 0;
   while (index < length) {
@@ -152,7 +155,7 @@ function parseCsv(content) {
       let cursor = index + 1;
       for (;;) {
         const quote = content.indexOf('"', cursor);
-        if (quote < 0) return { errorRow: rows.length + 1 };
+        if (quote < 0) return { errorRow: count + 1 };
         parts.push(content.slice(cursor, quote));
         if (content[quote + 1] !== '"') {
           index = quote + 1;
@@ -163,7 +166,7 @@ function parseCsv(content) {
       }
       value = parts.join('');
       if (index < length && content[index] !== ',' && content[index] !== '\r' && content[index] !== '\n') {
-        return { errorRow: rows.length + 1 };
+        return { errorRow: count + 1 };
       }
     } else {
       let cursor = index;
@@ -179,11 +182,12 @@ function parseCsv(content) {
       continue;
     }
     index += content[index] === '\r' && content[index + 1] === '\n' ? 2 : 1;
-    rows.push(row);
+    count += 1;
+    onRow(row, count);
     row = [];
   }
-  if (row.length) rows.push(row);
-  return { rows };
+  if (row.length) onRow(row, count + 1);
+  return {};
 }
 
 function readCsvTable(filePath, { fileName, maxBytes }, collector) {
@@ -199,16 +203,15 @@ function readCsvTable(filePath, { fileName, maxBytes }, collector) {
     return failure(`文件不是 UTF-8 编码：${fileName}`, ['请把文件另存为 UTF-8 编码的 csv 或 xlsx 后再导入']);
   }
   if (content.includes('\u0000')) return failure(`文件内容不是 csv 文本：${fileName}`);
-  const parsed = parseCsv(content);
-  if (parsed.errorRow) return failure(`csv 的引号不成对，无法确定单元格内容：${fileName}`, [`第 ${parsed.errorRow} 行`]);
-  parsed.rows.forEach((fields, rowIndex) => {
+  const parsed = parseCsv(content, (fields, rowNumber) => {
     const entries = [];
     fields.forEach((field, column) => {
       const text = field.trim();
       if (text) entries.push([column, { type: 'text', text }]);
     });
-    collector.add(rowIndex + 1, entries);
+    collector.add(rowNumber, entries);
   });
+  if (parsed.errorRow) return failure(`csv 的引号不成对，无法确定单元格内容：${fileName}`, [`第 ${parsed.errorRow} 行`]);
   return null;
 }
 
@@ -295,10 +298,15 @@ async function readTable(filePath, { fileName, extensions, width, maxBytes, maxD
   return failed || collector.result();
 }
 
+// 表头单元格的文字。错误值、日期、没有计算结果的公式也是“有内容”，给出看得见的写法，
+//   这样多出来的列会被报成与模板不一致，而不是当成空列裁掉。
 function headerCellText(cell) {
   if (!cell) return '';
   if (cell.type === 'text') return cell.text;
-  return cell.type === 'number' ? decimalLexicalToText(cell.lexical) : '';
+  if (cell.type === 'number') return decimalLexicalToText(cell.lexical) || cell.lexical;
+  if (cell.type === 'error') return cell.text || '（错误值）';
+  if (cell.type === 'date') return cell.lexical || '（日期）';
+  return '（没有计算结果的公式）';
 }
 
 // 表头必须在第 1 行，且与模板逐列全等（去首尾空格、去末尾空列）。
@@ -337,6 +345,11 @@ function storableText(text, header, problems) {
   }
   if (text.includes(REPLACEMENT_CHARACTER)) {
     problems.push(`${header} ${UNREADABLE_TEXT_HINT}`);
+    return false;
+  }
+  // 空字符 Excel 存得下（写成 _x0000_），数据库存不下：读回来时在这个字符处截断，标识会变成另一个。
+  if (text.includes('\u0000')) {
+    problems.push(`${header} 含空字符（U+0000），数据库无法原样保存，请到来源系统核对原值后再导入`);
     return false;
   }
   try {
@@ -389,26 +402,32 @@ function readIdentifier(cell, header, problems) {
   return '';
 }
 
-// 金额、汇率：文本须是不带千分位的十进制写法，且不超过 Excel 能精确保存的 15 位有效数字；数值单元格按 15 位有效数字取。
+// 金额、汇率：文本须是不带千分位的十进制写法；数值单元格按 15 位有效数字取。
+//   两种来源都要能写成 Excel 数值再原样读回来（15 位有效数字以内，整数、小数部分各不超过 15 位），
+//   否则这一笔能入库、能制单，却导不出来。
 function readDecimal(cell, header, problems, invalidText = '不是数字') {
   if (!cell) {
     problems.push(`${header} 为空`);
     return '';
   }
   if (unusable(cell, header, problems)) return '';
-  let value = '';
+  let source = '';
   if (cell.type === 'text') {
-    value = canonicalDecimal(cell.text);
-    if (value && !isExcelExactDecimal(value)) {
-      problems.push(`${header} 超过 15 位有效数字，Excel 无法精确保存`);
-      return '';
-    }
+    source = cell.text;
   } else if (cell.type === 'number') {
     if (dateFormatted(cell, header, problems)) return '';
-    value = numericLexicalToDecimal(cell.lexical);
+    source = numericLexicalToDecimal(cell.lexical);
+    // 是数值、但展开后读不进来的（如 1E+300）：按超出范围报，不说它“不是数字”。
+    if (!source) {
+      problems.push(`${header} ${OUT_OF_RANGE_TEXT}`);
+      return '';
+    }
   }
-  if (!value) problems.push(`${header} ${invalidText}`);
-  return value;
+  const problem = excelDecimalProblem(source);
+  if (problem === DECIMAL_PROBLEM.PRECISION) problems.push(`${header} 超过 15 位有效数字，Excel 无法精确保存`);
+  else if (problem === DECIMAL_PROBLEM.RANGE) problems.push(`${header} ${OUT_OF_RANGE_TEXT}`);
+  else if (problem) problems.push(`${header} ${invalidText}`);
+  return problem ? '' : canonicalDecimal(source);
 }
 
 // Approved_On：文本按已知写法解析；数值按 Excel 日期序号；ISO 日期单元格按原文的年月日时分秒。
@@ -438,6 +457,19 @@ function plainText(cell) {
   if (!cell) return '';
   if (cell.type === 'text') return cell.text;
   return cell.type === 'number' ? decimalLexicalToText(cell.lexical) : '';
+}
+
+// 原始表首列序号：不是业务列、不参与比对，可以为空；但会原样写回另存的文件，所以有内容时要读得出来、存得下。
+//   错误值、没有结果的公式、日期不当成空白。
+function readSequence(cell, header, problems) {
+  if (!cell) return '';
+  if (unusable(cell, header, problems) || dateFormatted(cell, header, problems)) return '';
+  const text = plainText(cell);
+  if (!text) {
+    problems.push(`${header} 不是文本或数字`);
+    return '';
+  }
+  return storableText(text, header, problems) ? text : '';
 }
 
 function readDigits(cell, header, problems, normalize, invalidText) {
@@ -472,9 +504,7 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
   for (const { rowNumber, cells, extraColumn } of table.rows) {
     const problems = [];
     if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
-    // 首列序号不是业务列、不参与比对，但会原样写回另存的文件，所以同样要存得下。
-    const seqText = plainText(cells[0]);
-    storableText(seqText, '第 1 列（序号）', problems);
+    const seqText = readSequence(cells[0], '第 1 列（序号）', problems);
     const storeName = readIdentifier(cells[1], RAW_HEADERS[1], problems);
     const amazonSellerId = readIdentifier(cells[2], RAW_HEADERS[2], problems);
     const statementNumber = readIdentifier(cells[3], RAW_HEADERS[3], problems);

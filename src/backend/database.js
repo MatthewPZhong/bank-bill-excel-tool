@@ -1695,8 +1695,12 @@ class AppDatabase {
     return amazonInboundsRepository.listRawFiles(this.db, payload);
   }
 
-  amazonInboundsGetRawFile(payload) {
-    return amazonInboundsRepository.getRawFile(this.db, payload);
+  amazonInboundsGetRawFile(payload, options) {
+    return amazonInboundsRepository.getRawFile(this.db, payload, options);
+  }
+
+  amazonInboundsSummarizeRawFilesByImportedDate(payload) {
+    return amazonInboundsRepository.summarizeRawFilesByImportedDate(this.db, payload);
   }
 
   amazonInboundsListRawFilesByImportedDate(payload) {

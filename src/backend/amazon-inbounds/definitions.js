@@ -48,6 +48,8 @@ const USD_DECIMALS = 2;
 // 原始表单个文件的上限：先按体积和行数挡掉明显不是本模块的文件。
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_DATA_ROWS = 100000;
+// 原始表【查看】最多取这么多行；完整内容用【另存为】。
+const RAW_PREVIEW_MAX_ROWS = 2000;
 // 回导的关联表是整张台账，不受单个原始表的上限约束：Batch # 全表唯一，行数最多就是 Batch # 的个数。
 const LINK_MAX_FILE_BYTES = 200 * 1024 * 1024;
 const LINK_MAX_DATA_ROWS = BATCH_NUMBER_MAX;
@@ -72,6 +74,7 @@ module.exports = {
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
   MAX_FILE_BYTES,
+  RAW_PREVIEW_MAX_ROWS,
   NUMBER_FORMATS,
   RAW_BUSINESS_HEADERS,
   RAW_FILE_STATUS,

@@ -40,7 +40,8 @@ function setup(t) {
     amazonInboundsListAllLinkRows: () => repo.listAllLinkRows(db),
     amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload),
     amazonInboundsListRawFiles: (payload) => repo.listRawFiles(db, payload),
-    amazonInboundsGetRawFile: (payload) => repo.getRawFile(db, payload),
+    amazonInboundsGetRawFile: (payload, options) => repo.getRawFile(db, payload, options),
+    amazonInboundsSummarizeRawFilesByImportedDate: (payload) => repo.summarizeRawFilesByImportedDate(db, payload),
     amazonInboundsListRawFilesByImportedDate: (payload) => repo.listRawFilesByImportedDate(db, payload),
     amazonInboundsDeleteRawFile: (payload) => repo.deleteRawFile(db, payload),
     amazonInboundsReplaceLinkRows: (payload) => repo.replaceLinkRows(db, payload)
@@ -823,10 +824,100 @@ test('按导入日期导出原始表：合计行数超过单个原始表的上�
     payableInr: '1', approvedBy: 'T', approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00', fingerprint: `${prefix}${index}`
   }));
   repo.insertRawFiles(env.db, { files: [{ fileName: 'x.csv', rows: rows('x') }, { fileName: 'y.csv', rows: rows('y') }], importedAt: '2026-09-10 09:00:00' });
+  // 超限是按文件记录的行数算出来的，不把明细读进内存。
+  const original = repo.listRawFilesByImportedDate;
+  let detailReads = 0;
+  repo.listRawFilesByImportedDate = (...args) => { detailReads += 1; return original(...args); };
+  t.after(() => { repo.listRawFilesByImportedDate = original; });
   const refused = env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' });
   assert.equal(refused.status, 'failed');
   assert.match(refused.message, new RegExp(`共 ${half * 2} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限`));
   const exported = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('raw.xlsx') });
   assert.equal(exported.status, 'failed');
   assert.equal(fs.existsSync(env.target('raw.xlsx')), false);
+  assert.equal(detailReads, 0);
+});
+
+test('弹另存为之前只查行数；原始表【查看】只取前 2000 行，另存为仍是整份', async (t) => {
+  const env = setup(t);
+  const { RAW_PREVIEW_MAX_ROWS } = require('../../../src/backend/amazon-inbounds/definitions');
+  const total = RAW_PREVIEW_MAX_ROWS + 5;
+  const prepared = await env.service.prepareImport({
+    filePaths: [env.csv('many.csv', Array.from({ length: total }, (_item, index) => csvLine(index + 1, `m${index}`)))]
+  });
+  env.service.commitImport({ importToken: prepared.importToken });
+  runPending(env, '80');
+  const fileId = env.service.listRawFiles().rows[0].id;
+
+  const viewed = env.service.getRawFile({ fileId });
+  assert.deepEqual([viewed.status, viewed.file.rowCount, viewed.rows.length, viewed.rows[0][0]], ['success', total, RAW_PREVIEW_MAX_ROWS, '1']);
+
+  const originals = { all: repo.listAllLinkRows, ranged: repo.listRawFilesByImportedDate };
+  let reads = 0;
+  repo.listAllLinkRows = (...args) => { reads += 1; return originals.all(...args); };
+  repo.listRawFilesByImportedDate = (...args) => { reads += 1; return originals.ranged(...args); };
+  t.after(() => { repo.listAllLinkRows = originals.all; repo.listRawFilesByImportedDate = originals.ranged; });
+  assert.equal(env.service.resolveDataExport({ section: 'links' }).rowCount, total);
+  assert.equal(env.service.resolveDataExport({ section: 'results' }).rowCount, total);
+  assert.equal(env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' }).rowCount, total);
+  assert.equal(env.service.resolveRawFileSave({ fileId }).defaultFileName, 'many.xlsx');
+  assert.equal(reads, 0);
+
+  const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('many.xlsx') });
+  assert.deepEqual([saved.status, saved.rowCount], ['success', total]);
+  assert.equal((await readSheet(saved.filePath)).rowCount, total + 1);
+  const ranged = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('range.xlsx') });
+  assert.deepEqual([ranged.status, ranged.rowCount], ['success', total]);
+});
+
+test('导出的原始表、关联表要能再导入：生成的文件超过导入时的体积上限就不保存', async (t) => {
+  const env = setup(t);
+  const { MAX_FILE_BYTES } = require('../../../src/backend/amazon-inbounds/definitions');
+  // 压不动的长文本：每个文件单独都在上限以内，合起来超过。
+  const noise = (seed) => {
+    let state = seed >>> 0;
+    let text = '';
+    while (text.length < 32000) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; text += state.toString(36); }
+    return text.slice(0, 32000);
+  };
+  const rows = (prefix, count) => Array.from({ length: count }, (_item, index) => ({
+    ordinal: index + 1, seqText: String(index + 1), storeName: noise(index * 7 + prefix), amazonSellerId: noise(index * 7 + prefix + 1),
+    statementNumber: noise(index * 7 + prefix + 2), shipmentNumber: noise(index * 7 + prefix + 3), payableInr: '1',
+    approvedBy: noise(index * 7 + prefix + 4), approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00', fingerprint: `${prefix}-${index}`
+  }));
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'x.csv', rows: rows(1000000, 110) }], importedAt: '2026-09-10 09:00:00' });
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'y.csv', rows: rows(2000000, 110) }], importedAt: '2026-09-11 09:00:00' });
+
+  const single = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('one.xlsx') });
+  assert.equal(single.status, 'success', single.message);
+  assert.ok(fs.statSync(single.filePath).size < MAX_FILE_BYTES);
+
+  const both = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11', targetPath: env.target('both.xlsx') });
+  assert.equal(both.status, 'failed');
+  assert.match(both.message, /^生成的原始表有 [\d.]+ MB，超过导入时 20 MB 的上限，导出的文件将无法再导入，未保存$/);
+  assert.deepEqual(both.detailLines, ['请缩小日期区间，或在列表里对单个文件点【另存为】']);
+  assert.deepEqual(fs.readdirSync(env.dir).sort(), ['one.xlsx']);
+});
+
+test('保存到文件名很长的位置：临时文件名不接在目标文件名后面，不会因为超过文件名长度上限而写不出来', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const longName = `${'长'.repeat(5)}${'a'.repeat(220)}.xlsx`;
+  const exported = await env.service.exportData({ section: 'links', targetPath: env.target(longName) });
+  assert.equal(exported.status, 'success', exported.message);
+  assert.deepEqual(fs.readdirSync(env.dir).filter((name) => name.endsWith('.xlsx') && name.length > 200), [longName]);
+  assert.deepEqual(fs.readdirSync(env.dir).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('制单算出的 USD 数值过大时不制单：否则这一批入了库却导不出来', async (t) => {
+  const env = setup(t);
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv('big.csv', [csvLine(1, 'big', '900000000000000')])] });
+  assert.equal(prepared.status, 'success', prepared.message);
+  env.service.commitImport({ importToken: prepared.importToken });
+  const preflight = env.service.preflightRun();
+  const refused = env.service.run({ fxRate: '0.001', expectedRevision: preflight.revision });
+  assert.equal(refused.status, 'failed');
+  assert.match(refused.message, /有 1 行的 USD 超过 15 位有效数字或数值过大，Excel 无法精确保存，未制单/);
+  assert.equal(repo.listAllLinkRows(env.db).length, 0);
 });

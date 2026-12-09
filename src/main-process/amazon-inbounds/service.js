@@ -14,10 +14,13 @@ const {
   BATCH_NUMBER_MAX,
   HISTORY_OPERATION,
   LINK_HEADERS,
+  LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
+  MAX_FILE_BYTES,
   RAW_FILE_STATUS,
   RAW_HEADERS,
+  RAW_PREVIEW_MAX_ROWS,
   RAW_TABLE_NAME,
   RESULT_CURRENCY,
   RESULT_HEADERS,
@@ -52,6 +55,7 @@ const DEFAULT_PAGE_SIZE = 500;
 const MAX_PAGE_SIZE = 2000;
 
 const pad2 = (value) => String(value).padStart(2, '0');
+const megabytes = (bytes) => Number((bytes / 1024 / 1024).toFixed(1));
 
 function errorText(error) {
   return error && error.message ? String(error.message) : '未知错误';
@@ -403,7 +407,7 @@ function createAmazonInboundsService({
     }
     // 结果表的 amount 是数值单元格：超过 15 位有效数字写出去就不是这个数了。
     const inexact = [...payload.updates, ...payload.inserts].filter((row) => !isExcelExactDecimal(row.usd)).length;
-    if (inexact) return failed(`按这个汇率换算，有 ${inexact} 行的 USD 超过 15 位有效数字，Excel 无法精确保存，未制单`);
+    if (inexact) return failed(`按这个汇率换算，有 ${inexact} 行的 USD 超过 15 位有效数字或数值过大，Excel 无法精确保存，未制单`);
 
     let applied;
     try {
@@ -441,7 +445,8 @@ function createAmazonInboundsService({
   async function writeTarget(targetPath, bytes) {
     if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath)) return failed('保存位置无效');
     const target = path.resolve(targetPath);
-    const temporaryPath = `${target}.${crypto.randomUUID()}.tmp`;
+    // 临时文件名不带目标文件名：目标文件名已经接近文件系统的长度上限时，再接一段就写不出来。
+    const temporaryPath = path.join(path.dirname(target), `amazon-inbounds-${crypto.randomUUID()}.tmp`);
     try {
       await fileSystem.writeFile(temporaryPath, bytes);
       await fileSystem.rename(temporaryPath, target);
@@ -452,13 +457,20 @@ function createAmazonInboundsService({
     return { status: 'success', filePath: target, fileName: path.basename(target) };
   }
 
-  async function exportRows({ targetPath, build, rows, label }) {
+  // importLimit：这种文件再导入时的体积上限（原始表、关联表）。导出的文件要能再导入，超过上限就不出文件。
+  async function exportRows({ targetPath, build, rows, label, importLimit = null, tooLargeLines = [] }) {
     let bytes;
     try {
       bytes = await build(rows);
     } catch (error) {
       log({ level: 'error', message: `Amazon Inbounds单管理：生成${label}失败`, details: [errorText(error)] });
       return failed(`生成文件失败：${errorText(error)}`);
+    }
+    if (importLimit !== null && bytes.length > importLimit) {
+      return failed(
+        `生成的${label}有 ${megabytes(bytes.length)} MB，超过导入时 ${megabytes(importLimit)} MB 的上限，导出的文件将无法再导入，未保存`,
+        tooLargeLines
+      );
     }
     const written = await writeTarget(targetPath, bytes);
     if (written.status !== 'success') return written;
@@ -560,7 +572,7 @@ function createAmazonInboundsService({
   }
 
   function getRawFile({ fileId } = {}) {
-    const found = readRawFile(fileId);
+    const found = Number.isInteger(fileId) ? store.amazonInboundsGetRawFile(fileId, { limit: RAW_PREVIEW_MAX_ROWS }) : null;
     if (!found) return failed('该原始表已不存在，请刷新列表');
     return {
       status: 'success',
@@ -571,7 +583,8 @@ function createAmazonInboundsService({
   }
 
   function resolveRawFileSave({ fileId } = {}) {
-    const found = readRawFile(fileId);
+    // 只要文件名，不读数据行。
+    const found = Number.isInteger(fileId) ? store.amazonInboundsGetRawFile(fileId, { limit: 0 }) : null;
     if (!found) return failed('该原始表已不存在，请刷新列表');
     const baseName = path.basename(found.file.fileName, path.extname(found.file.fileName)) || RAW_TABLE_NAME;
     return { status: 'success', defaultFileName: `${baseName}.xlsx` };
@@ -580,7 +593,7 @@ function createAmazonInboundsService({
   async function saveRawFile({ fileId, targetPath } = {}) {
     const found = readRawFile(fileId);
     if (!found) return failed('该原始表已不存在，请刷新列表');
-    return exportRows({ targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表' });
+    return exportRows({ targetPath, build: buildRawWorkbook, rows: found.rows, label: '原始表', importLimit: MAX_FILE_BYTES });
   }
 
   // 删除原始表文件：连同由它制单生成的关联表行一起删除（结果表随之消失），被删的关联表行留痕。
@@ -618,39 +631,43 @@ function createAmazonInboundsService({
   }
 
   // 数据管理【导出】的取数：结果表、关联表导出全量；原始表按导入时间的本机日期区间（含首尾）。
+  //   这里只看行数（查计数，不读明细）：弹另存为之前、以及超出上限要拒绝时，都不用把数据读进内存。
+  //   明细由 loadRows 在真正写文件时读。
   function dataExportPlan({ section, startDate, endDate } = {}) {
     if (section === SECTION.RESULTS || section === SECTION.LINKS) {
-      const rows = store.amazonInboundsListAllLinkRows();
       const isResult = section === SECTION.RESULTS;
-      if (!rows.length) return failed(`${isResult ? '结果表' : '关联表'}没有数据`);
+      const rowCount = store.amazonInboundsOverview().linkRowCount;
+      if (!rowCount) return failed(`${isResult ? '结果表' : '关联表'}没有数据`);
       const stamp = dateStamp(now());
       return {
         status: 'success',
-        rows,
+        rowCount,
+        loadRows: () => store.amazonInboundsListAllLinkRows(),
         build: isResult ? buildResultWorkbook : buildLinkWorkbook,
         label: isResult ? '结果表全量' : '关联表全量',
+        importLimit: isResult ? null : LINK_MAX_FILE_BYTES,
+        tooLargeLines: [],
         defaultFileName: isResult ? `${RESULT_TABLE_NAME}_全量_${stamp}.xlsx` : `${LINK_TABLE_NAME}_${stamp}.xlsx`
       };
     }
     if (section === SECTION.RAW) {
       if (!isCalendarDate(startDate) || !isCalendarDate(endDate)) return failed('请选择开始日期和结束日期');
       if (startDate > endDate) return failed('开始日期不能晚于结束日期');
-      const files = store.amazonInboundsListRawFilesByImportedDate({ startDate, endDate });
-      const rows = files.flatMap((item) => item.rows);
-      if (!rows.length) return failed('所选日期区间内没有导入的原始表');
+      const { rowCount } = store.amazonInboundsSummarizeRawFilesByImportedDate({ startDate, endDate });
+      if (!rowCount) return failed('所选日期区间内没有导入的原始表');
+      const narrowLines = ['请缩小日期区间，或在列表里对单个文件点【另存为】'];
       // 导出的原始表要能再导入：合计行数超过单个原始表的上限时不出文件。
-      if (rows.length > MAX_DATA_ROWS) {
-        return failed(
-          `所选日期区间内共 ${rows.length} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`,
-          ['请缩小日期区间，或在列表里对单个文件点【另存为】']
-        );
+      if (rowCount > MAX_DATA_ROWS) {
+        return failed(`所选日期区间内共 ${rowCount} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`, narrowLines);
       }
       return {
         status: 'success',
-        rows,
-        fileCount: files.length,
+        rowCount,
+        loadRows: () => store.amazonInboundsListRawFilesByImportedDate({ startDate, endDate }).flatMap((item) => item.rows),
         build: buildRawWorkbook,
         label: '原始表',
+        importLimit: MAX_FILE_BYTES,
+        tooLargeLines: narrowLines,
         defaultFileName: `${RAW_TABLE_NAME}_${startDate.replace(/-/g, '')}_${endDate.replace(/-/g, '')}.xlsx`
       };
     }
@@ -660,13 +677,19 @@ function createAmazonInboundsService({
   function resolveDataExport(payload = {}) {
     const plan = dataExportPlan(payload);
     if (plan.status !== 'success') return plan;
-    return { status: 'success', rowCount: plan.rows.length, defaultFileName: plan.defaultFileName };
+    return { status: 'success', rowCount: plan.rowCount, defaultFileName: plan.defaultFileName };
   }
 
   async function exportData(payload = {}) {
     const plan = dataExportPlan(payload);
     if (plan.status !== 'success') return plan;
-    return exportRows({ targetPath: payload.targetPath, build: plan.build, rows: plan.rows, label: plan.label });
+    const rows = plan.loadRows();
+    // 计数和读明细之间数据不会变（中间没有等待）；这里只防读出来是空的。
+    if (!rows.length) return failed('没有可导出的数据，请刷新后重试');
+    return exportRows({
+      targetPath: payload.targetPath, build: plan.build, rows, label: plan.label,
+      importLimit: plan.importLimit, tooLargeLines: plan.tooLargeLines
+    });
   }
 
   // —— 回导关联表（整表替换） ——

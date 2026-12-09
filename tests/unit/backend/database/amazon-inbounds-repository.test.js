@@ -327,6 +327,15 @@ test('原始表按文件名搜索，按导入日期区间取文件与行（含�
     ['PS-002.xlsx', ['ST-b1', 'ST-b2']], ['other.csv', ['ST-c1']]
   ]);
   assert.deepEqual(repo.listRawFilesByImportedDate(db, { startDate: '2026-09-12', endDate: '2026-09-30' }), []);
+
+  // 只看量不读明细；【查看】只取前几行，行数仍是整份的。
+  assert.deepEqual(repo.summarizeRawFilesByImportedDate(db, { startDate: '2026-09-10', endDate: '2026-09-11' }), { fileCount: 2, rowCount: 3 });
+  assert.deepEqual(repo.summarizeRawFilesByImportedDate(db, { startDate: '2026-09-12', endDate: '2026-09-30' }), { fileCount: 0, rowCount: 0 });
+  const fileId = repo.listRawFiles(db, { query: 'PS-002' })[0].id;
+  const preview = repo.getRawFile(db, fileId, { limit: 1 });
+  assert.deepEqual([preview.file.rowCount, preview.rows.map((row) => row.statementNumber)], [2, ['ST-b1']]);
+  assert.deepEqual(repo.getRawFile(db, fileId, { limit: 0 }).rows, []);
+  assert.equal(repo.getRawFile(db, fileId).rows.length, 2);
 });
 
 test('重新制单的输入按文件和行序排列，带上各行现有的关联表行', (t) => {

@@ -151,7 +151,7 @@ test('界面显示：小数位不足时补零，超出的不截断，千分位�
 });
 
 test('15 位有效数字以内才算 Excel 存得准：前导零、末尾零不占位数', () => {
-  for (const ok of ['0', '123456789012345', '1234567890123.45', '0.000000123456789012345', '123456789012345000', '-99999999999.9999']) {
+  for (const ok of ['0', '123456789012345', '1234567890123.45', '0.00000123456789', '-99999999999.9999', '000123.4500']) {
     assert.equal(values.isExcelExactDecimal(ok), true, `应通过：${ok}`);
   }
   for (const bad of ['1234567890123456', '90071992547409.93', '0.1234567890123456', 'abc', '']) {
@@ -159,6 +159,22 @@ test('15 位有效数字以内才算 Excel 存得准：前导零、末尾零不�
   }
   assert.equal(values.validateFxRate('1234567.12345678').ok, true);
   assert.deepEqual(values.validateFxRate('12345678.12345678'), { ok: false, message: '汇率最多 15 位有效数字' });
+});
+
+test('数值范围：整数、小数部分各不超过 15 位，范围内的数写成 Excel 数值再读回来不变；过长的写法不做大数运算就拒绝', () => {
+  const inRange = ['999999999999999', '0.000000000000001', '-123456789.123456', '0.00000123456789', '123456.789012345'];
+  for (const text of inRange) {
+    assert.equal(values.excelDecimalProblem(text), '', `应通过：${text}`);
+    // 写出去的是 JS 数值的写法（可能带指数），读回来按数值单元格的口径取。
+    assert.equal(values.numericLexicalToDecimal(String(Number(text))), values.canonicalDecimal(text), `往返：${text}`);
+  }
+  const outOfRange = ['1000000000000000', '123456789012345000', '0.0000000000000001', '0.000000123456789012345',
+    `1${'0'.repeat(64)}`, `1${'0'.repeat(309)}`, `0.${'0'.repeat(80)}1`, '9'.repeat(1000000)];
+  for (const text of outOfRange) assert.equal(values.excelDecimalProblem(text), 'range', `应超出范围：${text.slice(0, 24)}`);
+  assert.equal(values.excelDecimalProblem('1234567890123456'), 'precision');
+  for (const text of ['1,000', '1e5', 'abc', '']) assert.equal(values.excelDecimalProblem(text), 'invalid');
+  assert.deepEqual(values.validateFxRate(`${'0'.repeat(70)}1`), { ok: false, message: '汇率的写法过长' });
+  assert.deepEqual(values.validateFxRate('1234567890123456'), { ok: false, message: '汇率数值过大' });
 });
 
 test('数值单元格的原文：标识按原文展开成不带指数的写法；金额按 15 位有效数字去掉浮点尾差', () => {

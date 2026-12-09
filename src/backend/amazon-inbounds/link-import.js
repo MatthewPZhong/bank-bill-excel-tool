@@ -31,112 +31,105 @@ function lineageOf(row) {
   return { rawRowId: row.rawRowId ?? null, rawFileId: row.rawFileId ?? null, runId: row.runId ?? null };
 }
 
-function groupBy(items, keyOf) {
-  const groups = new Map();
-  for (const item of items) {
-    const key = keyOf(item);
-    if (groups.has(key)) groups.get(key).push(item);
-    else groups.set(key, [item]);
-  }
-  return groups;
-}
-
-// 已不在关联表里的原始行（它的关联表行被之前的回导删掉或换走了）可以按两种业务列认回来：
-//   原始表里的写法，以及它离开关联表时那一行的写法（期间可能在关联表里更正过金额）。
-function detachedSources(detachedRawRows) {
-  return detachedRawRows.map((item) => {
-    const keys = new Set([businessKey(item)]);
-    if (item.lastSnapshot) keys.add(businessKey(item.lastSnapshot));
-    return {
-      keys,
-      lineage: {
-        rawRowId: item.rawRowId,
-        rawFileId: item.rawFileId,
-        runId: item.lastSnapshot ? item.lastSnapshot.runId ?? null : null
-      }
-    };
-  });
-}
-
-// 文件里每一行该挂在哪条来源上。一条来源只给一行，先按内容认，最后才按 Batch # 兜底：
-//   1. Batch # 与业务列都没变的行保持原样；
-//   2. 业务列相同但 Batch # 变了的行（改号、删行后重新排号），在一对一时沿用那条来源；
-//   3. 还没有来源的行，与已不在关联表里的原始行一对一对上时挂回去（把之前删掉的行恢复回来）；
-//   4. 同一个 Batch # 下改了业务列的行（如更正金额），原来源没被别的行带走时保留。
-//   其余的行没有来源（手工新增）。第 2、3 步遇到多个候选时记为冲突。
-//   第 3 步必须在第 4 步之前：Batch # 会被复用（删掉末尾的行之后再制单），恢复回来的旧行可能正好占着
-//   另一笔现在用的号，按号兜底会把那一笔的来源错给它。
+// 文件里每一行该挂在哪条来源上。一条来源只给一行，证据分三层，前一层认定了的不再往下看：
+//   1. 同号同内容：Batch # 与 7 个业务列都没变，就是原来那一行，来源照旧（原来没有来源的仍然没有）。
+//   2. 按内容：7 个业务列与某个候选相同。候选有两类——
+//        现存行：关联表里还没被第 1 层认走的行（它的 Batch # 被改掉了，或原位置换了别的内容），不论有没有来源；
+//        已脱离的原始行：已制单、但关联表里已经没有对应行的原始行，按原始表里的写法或它离开关联表时的写法认。
+//      一行只有一个候选、这个候选也只对着这一行时，沿用它的来源（改号、删行后重新排号、把删掉的行恢复回来）；
+//      候选全是没有来源的手工行时，这一行也没有来源（怎么配结果都一样）；其余情况说不清谁是谁，记为冲突。
+//   3. 按号码：前两层都没有候选的行，如果它的 Batch # 上原来那一行有来源且没被别的行沿用，
+//      按“同一行更正了业务列”处理，保留来源。
+//   其余的行没有来源（手工新增）。
+//   第 2 层必须整层做完再做第 3 层：Batch # 会被复用（删掉末尾的行之后再制单），恢复回来的旧行、挪过来的手工行
+//   都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它。
 function resolveLineage(current, incoming, detachedRawRows) {
   const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
   const resolved = new Map();
-  const claimed = new Set();
+  const taken = new Set();
   const conflicts = [];
-  const blocked = new Set();
-  const claim = (row, owner) => {
-    resolved.set(row, lineageOf(owner));
-    claimed.add(owner.id);
-  };
-  const open = () => incoming.filter((row) => !resolved.has(row) && !blocked.has(row));
-  const conflict = (kind, rows, sourceBatchNos = []) => {
-    rows.forEach((row) => blocked.add(row));
-    conflicts.push({ kind, batchNos: rows.map((row) => row.batchNo), sourceBatchNos });
-  };
 
   for (const row of incoming) {
     const existing = currentByBatch.get(row.batchNo);
-    if (existing && businessKey(existing) === businessKey(row)) claim(row, existing);
-  }
-
-  const ownersByKey = groupBy(
-    current.filter((owner) => !claimed.has(owner.id) && (owner.rawRowId ?? null) !== null),
-    businessKey
-  );
-  for (const [key, rows] of groupBy(open(), businessKey)) {
-    const owners = ownersByKey.get(key);
-    if (!owners) continue;
-    if (rows.length === 1 && owners.length === 1) claim(rows[0], owners[0]);
-    else conflict(CONFLICT_KIND.RENUMBERED, rows, owners.map((owner) => owner.batchNo));
-  }
-
-  const sources = detachedSources(detachedRawRows);
-  if (sources.length) {
-    const rowsByKey = groupBy(open(), businessKey);
-    const candidates = new Map();
-    for (const source of sources) {
-      for (const key of source.keys) {
-        for (const row of rowsByKey.get(key) || []) {
-          if (!candidates.has(row)) candidates.set(row, new Set());
-          candidates.get(row).add(source);
-        }
-      }
-    }
-    const rowsBySource = new Map();
-    for (const [row, rowSources] of candidates) {
-      for (const source of rowSources) {
-        if (!rowsBySource.has(source)) rowsBySource.set(source, []);
-        rowsBySource.get(source).push(row);
-      }
-    }
-    const reported = new Set();
-    for (const [row, rowSources] of candidates) {
-      const [source] = rowSources;
-      const rivals = rowsBySource.get(source);
-      if (rowSources.size === 1 && rivals.length === 1) {
-        resolved.set(row, { ...source.lineage });
-        continue;
-      }
-      if (reported.has(row)) continue;
-      // 同一条原始行对着多行，或一行对着多条原始行：把牵连到的行一起报出来。
-      const involved = new Set([row]);
-      for (const item of rowSources) (rowsBySource.get(item) || []).forEach((rival) => involved.add(rival));
-      involved.forEach((item) => reported.add(item));
-      conflict(CONFLICT_KIND.DETACHED, [...involved]);
+    if (existing && businessKey(existing) === businessKey(row)) {
+      resolved.set(row, lineageOf(existing));
+      taken.add(existing.id);
     }
   }
 
-  for (const row of open()) {
+  const candidatesByKey = new Map();
+  const offer = (key, candidate) => {
+    if (candidatesByKey.has(key)) candidatesByKey.get(key).push(candidate);
+    else candidatesByKey.set(key, [candidate]);
+  };
+  for (const owner of current) {
+    if (taken.has(owner.id)) continue;
+    offer(businessKey(owner), { owner, lineage: lineageOf(owner), hasSource: (owner.rawRowId ?? null) !== null, rows: [] });
+  }
+  for (const item of detachedRawRows) {
+    // 原始表里的写法，以及它离开关联表时那一行的写法（期间可能在关联表里更正过金额）。
+    const keys = new Set([businessKey(item)]);
+    if (item.lastSnapshot) keys.add(businessKey(item.lastSnapshot));
+    const candidate = {
+      owner: null,
+      lineage: { rawRowId: item.rawRowId, rawFileId: item.rawFileId, runId: item.lastSnapshot ? item.lastSnapshot.runId ?? null : null },
+      hasSource: true,
+      rows: []
+    };
+    for (const key of keys) offer(key, candidate);
+  }
+
+  const order = new Map(incoming.map((row, index) => [row, index]));
+  const candidatesOf = new Map();
+  for (const row of incoming) {
+    if (resolved.has(row)) continue;
+    const candidates = candidatesByKey.get(businessKey(row));
+    if (!candidates) continue;
+    candidatesOf.set(row, candidates);
+    for (const candidate of candidates) candidate.rows.push(row);
+  }
+  const conflicted = new Set();
+  for (const [row, candidates] of candidatesOf) {
+    if (conflicted.has(row)) continue;
+    if (candidates.every((candidate) => !candidate.hasSource)) {
+      resolved.set(row, NO_LINEAGE);
+      continue;
+    }
+    if (candidates.length === 1 && candidates[0].rows.length === 1) {
+      resolved.set(row, { ...candidates[0].lineage });
+      if (candidates[0].owner) taken.add(candidates[0].owner.id);
+      continue;
+    }
+    // 把牵连到的行和候选一起找出来（一行对着多个候选，或一个候选对着多行），整组报出来。
+    const rows = new Set();
+    const involved = new Set();
+    const queue = [row];
+    while (queue.length) {
+      const item = queue.pop();
+      if (rows.has(item)) continue;
+      rows.add(item);
+      for (const candidate of candidatesOf.get(item)) {
+        involved.add(candidate);
+        queue.push(...candidate.rows);
+      }
+    }
+    rows.forEach((item) => conflicted.add(item));
+    const owners = [...involved].filter((candidate) => candidate.owner).map((candidate) => candidate.owner.batchNo).sort();
+    conflicts.push({
+      kind: owners.length ? CONFLICT_KIND.RENUMBERED : CONFLICT_KIND.DETACHED,
+      batchNos: [...rows].sort((left, right) => order.get(left) - order.get(right)).map((item) => item.batchNo),
+      sourceBatchNos: owners,
+      withDetached: [...involved].some((candidate) => !candidate.owner)
+    });
+  }
+
+  for (const row of incoming) {
+    if (resolved.has(row) || conflicted.has(row)) continue;
     const existing = currentByBatch.get(row.batchNo);
-    if (existing && !claimed.has(existing.id) && (existing.rawRowId ?? null) !== null) claim(row, existing);
+    if (existing && !taken.has(existing.id) && (existing.rawRowId ?? null) !== null) {
+      resolved.set(row, lineageOf(existing));
+      taken.add(existing.id);
+    }
   }
 
   for (const row of incoming) {
@@ -145,10 +138,11 @@ function resolveLineage(current, incoming, detachedRawRows) {
   return { lineage: resolved, conflicts };
 }
 
-function conflictLine({ kind, batchNos, sourceBatchNos }) {
+function conflictLine({ kind, batchNos, sourceBatchNos, withDetached }) {
   const rows = `Batch # ${batchNos.join('、')}`;
   if (kind === CONFLICT_KIND.RENUMBERED) {
-    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${sourceBatchNos.join('、')} 相同，而 Batch # 都改过，无法确定各自对应哪一行`;
+    const also = withDetached ? '，也与之前从关联表删掉的行相同' : '，而 Batch # 都改过';
+    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${sourceBatchNos.join('、')} 相同${also}，无法确定各自对应哪一行`;
   }
   return `${rows} 的 7 个业务列与之前从关联表删掉的行相同，无法确定各自对应哪一行原始数据`;
 }
