@@ -1,0 +1,440 @@
+'use strict';
+
+// Amazon Inbounds单管理：导入比对（全新 / 混合 / 批内重复 / 已导入未制单 / 重新制单）与回导关联表的差异。
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const { IMPORT_KIND, classifyImport } = require('../../../../src/backend/amazon-inbounds/import-plan');
+const { diffLinkRows } = require('../../../../src/backend/amazon-inbounds/link-import');
+
+const file = (fileName, fingerprints) => ({
+  fileName,
+  rows: fingerprints.map((fingerprint, index) => ({ rowNumber: index + 2, fingerprint }))
+});
+const stored = (entries) => new Map(entries.map(([fingerprint, rawRowId, fileStatus]) => [
+  fingerprint, { rawRowId, fileId: 1, fileName: 'old.csv', fileStatus }
+]));
+
+test('全部是新数据时可以入库，并给出各文件行数', () => {
+  const plan = classifyImport([file('a.csv', ['f1', 'f2']), file('b.xlsx', ['f3'])], stored([['x', 9, 'linked']]));
+  assert.equal(plan.kind, IMPORT_KIND.NEW);
+  assert.equal(plan.totalRows, 3);
+  assert.deepEqual(plan.files, [
+    { fileName: 'a.csv', rowCount: 2, existingRows: 0, newRows: 2 },
+    { fileName: 'b.xlsx', rowCount: 1, existingRows: 0, newRows: 1 }
+  ]);
+});
+
+test('新旧混合时阻断，明细按文件列出一致与不一致的行数', () => {
+  const plan = classifyImport([file('a.csv', ['f1', 'f2']), file('b.csv', ['f3'])], stored([['f1', 1, 'linked']]));
+  assert.equal(plan.kind, IMPORT_KIND.MIXED);
+  assert.deepEqual(plan.detailLines, [
+    'a.csv：与之前导入的原始表一致 1 行，不一致 1 行',
+    'b.csv：与之前导入的原始表一致 0 行，不一致 1 行'
+  ]);
+});
+
+test('同一次导入里有完全相同的行时阻断，优先于其他结论；明细同时列出各文件的一致 / 不一致行数', () => {
+  // 批内重复之外还新旧混合：一次说全，不用改完重复再导一次才知道。
+  const plan = classifyImport([file('a.csv', ['f1', 'f2']), file('b.csv', ['f2', 'f9'])], stored([['f1', 1, 'linked'], ['f2', 2, 'linked']]));
+  assert.equal(plan.kind, IMPORT_KIND.BATCH_DUPLICATE);
+  assert.deepEqual(plan.detailLines, [
+    'b.csv 第 2 行 与 a.csv 第 3 行 完全相同',
+    'a.csv：与之前导入的原始表一致 2 行，不一致 0 行',
+    'b.csv：与之前导入的原始表一致 1 行，不一致 1 行'
+  ]);
+});
+
+test('全部一致且都已制单时进入重新制单，带上对应的库内行', () => {
+  const plan = classifyImport([file('renamed.xlsx', ['f2', 'f1'])], stored([['f1', 11, 'linked'], ['f2', 12, 'linked'], ['f3', 13, 'linked']]));
+  assert.equal(plan.kind, IMPORT_KIND.REMAKE);
+  assert.deepEqual(plan.rawRowIds, [12, 11]);
+});
+
+test('全部一致但有行还没制单时不进入重新制单', () => {
+  const allPending = classifyImport([file('a.csv', ['f1', 'f2'])], stored([['f1', 1, 'pending'], ['f2', 2, 'pending']]));
+  assert.equal(allPending.kind, IMPORT_KIND.EXISTING_PENDING);
+  assert.equal(allPending.pendingRows, 2);
+  const partly = classifyImport([file('a.csv', ['f1', 'f2'])], stored([['f1', 1, 'linked'], ['f2', 2, 'pending']]));
+  assert.equal(partly.kind, IMPORT_KIND.EXISTING_PENDING);
+  assert.equal(partly.pendingRows, 1);
+});
+
+const link = (batchNo, overrides = {}) => ({
+  fileName: 'a.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: `ST${batchNo}`, shipmentNumber: 'SH001',
+  payableInr: '1000', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00', batchNo, fxRate: '80', usd: '12.5',
+  sellerId: 'SELLER001', ref: '20260910', ...overrides
+});
+
+test('回导关联表按 Batch # 分出新增、修改、删除、不变', () => {
+  const current = [{ id: 1, ...link('000001') }, { id: 2, ...link('000002') }, { id: 3, ...link('000003') }];
+  const diff = diffLinkRows(current, [link('000001'), link('000002', { fxRate: '100', usd: '10' }), link('000009')]);
+  assert.deepEqual(diff.summary, { currentRows: 3, incomingRows: 3, added: 1, modified: 1, removed: 1, unchanged: 1, usdMismatch: 0 });
+  assert.deepEqual(diff.added.map((row) => row.batchNo), ['000009']);
+  assert.deepEqual(diff.modified.map((item) => [item.id, item.before.usd, item.after.usd]), [[2, '12.5', '10']]);
+  assert.deepEqual(diff.removed.map((row) => row.id), [3]);
+});
+
+test('回导关联表里 USD 与 INR÷汇率 的结果不一致的行只计数', () => {
+  const diff = diffLinkRows([], [link('000001'), link('000002', { usd: '12.49' }), link('000003', { payableInr: '1000.4', usd: '12.51' })]);
+  assert.equal(diff.summary.usdMismatch, 1);
+  assert.equal(diff.summary.added, 3);
+});
+
+test('只有内部字段不同、13 个字段都相同的行算不变', () => {
+  const diff = diffLinkRows([{ id: 5, rawRowId: 8, runId: 2, ...link('000001') }], [{ rowNumber: 2, ...link('000001') }]);
+  assert.deepEqual([diff.summary.unchanged, diff.summary.modified], [1, 0]);
+});
+
+// 库内一行：Batch # 为 batchNo，由原始行 rawRowId 制单生成。业务列里只有 StatementNumber 随 key 变化。
+const owned = (id, batchNo, key, rawRowId) => ({ id, rawRowId, rawFileId: 5, runId: 2, ...link(batchNo, { statementNumber: `ST-${key}` }) });
+const lineage = (row) => [row.batchNo, row.rawRowId, row.rawFileId, row.runId];
+
+test('只改了 Batch # 的行沿用原来源：算一删一增，但新增的行仍挂在原来的原始行上', () => {
+  const diff = diffLinkRows([owned(1, '000001', 'a', 11), owned(2, '000002', 'b', 12)], [
+    link('000001', { statementNumber: 'ST-a' }),
+    link('000050', { statementNumber: 'ST-b', fxRate: '100', usd: '10' })
+  ]);
+  assert.deepEqual([diff.summary.added, diff.summary.removed, diff.summary.modified, diff.summary.unchanged], [1, 1, 0, 1]);
+  assert.deepEqual(diff.added.map(lineage), [['000050', 12, 5, 2]]);
+  assert.deepEqual(diff.removed.map((row) => row.id), [2]);
+});
+
+test('删掉中间一行后把后面的行重新排号：来源跟着内容走，被删行的来源不留给别的行', () => {
+  const current = [owned(1, '000001', 'a', 11), owned(2, '000002', 'b', 12), owned(3, '000003', 'c', 13)];
+  const diff = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a' }), link('000002', { statementNumber: 'ST-c' })]);
+  assert.deepEqual([diff.summary.modified, diff.summary.removed, diff.summary.unchanged], [1, 1, 1]);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 13, 5, 2]]);
+  assert.deepEqual(diff.removed.map((row) => row.id), [3]);
+});
+
+test('同一个 Batch # 下更正了金额等业务列时来源保留；两行内容互换时来源跟着互换', () => {
+  const current = [owned(1, '000001', 'a', 11), owned(2, '000002', 'b', 12)];
+  const edited = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a', payableInr: '999', usd: '12.49' }), link('000002', { statementNumber: 'ST-b' })]);
+  assert.deepEqual(edited.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', 11, 5, 2]]);
+
+  const swapped = diffLinkRows(current, [link('000001', { statementNumber: 'ST-b' }), link('000002', { statementNumber: 'ST-a' })]);
+  assert.deepEqual(swapped.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', 12, 5, 2], [2, '000002', 11, 5, 2]]);
+});
+
+test('手工新增的行没有来源；原行的来源被改号后的行带走时，占用原 Batch # 的新内容也没有来源', () => {
+  const diff = diffLinkRows([owned(1, '000001', 'a', 11)], [
+    link('000001', { statementNumber: 'ST-manual' }),
+    link('000009', { statementNumber: 'ST-a' }),
+    link('000010', { statementNumber: 'ST-other' })
+  ]);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', null, null, null]]);
+  assert.deepEqual(diff.added.map(lineage), [['000009', 11, 5, 2], ['000010', null, null, null]]);
+});
+
+// 已不在关联表里的原始行：原始表里的业务列，加上它离开关联表时的快照。
+const detached = (rawRowId, key, snapshot = null) => ({
+  rawRowId, rawFileId: 5, storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: `ST-${key}`, shipmentNumber: 'SH001',
+  payableInr: '1000', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00', lastSnapshot: snapshot
+});
+
+test('恢复回来的旧行占着另一笔现在用的 Batch #：先按内容认回自己的原始行，不接手那一笔的来源', () => {
+  // A（原始行 11）原来是 000002，被删掉；之后 B（原始行 12）制单时复用了 000002。现在把含 A、不含 B 的旧表导回来。
+  const current = [owned(1, '000001', 'x', 10), { ...owned(2, '000002', 'b', 12), runId: 3 }];
+  const sources = [detached(11, 'a', { ...link('000002', { statementNumber: 'ST-a' }), runId: 2 })];
+  const diff = diffLinkRows(current, [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 11, 5, 2]]);
+
+  // 没有可认回的原始行时，同一个 Batch # 下改了业务列仍按更正处理，保留来源。
+  const corrected = diffLinkRows(current, [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-b', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(corrected.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 12, 5, 3]]);
+});
+
+test('已脱离的原始行按原始表的写法或离开时的写法认回；多个候选时记冲突', () => {
+  const snapshot = { ...link('000004', { statementNumber: 'ST-a', payableInr: '900' }), runId: 2 };
+  const sources = [detached(11, 'a', snapshot)];
+  const byRaw = diffLinkRows([], [link('000009', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(byRaw.added.map(lineage), [['000009', 11, 5, 2]]);
+  const bySnapshot = diffLinkRows([], [link('000009', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(bySnapshot.added.map(lineage), [['000009', 11, 5, 2]]);
+
+  const both = diffLinkRows([], [link('000008', { statementNumber: 'ST-a' }), link('000009', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(both.conflicts.map((item) => [item.kind, item.batchNos]), [['detached', ['000008', '000009']]]);
+  assert.equal(both.conflictLines.length, 1);
+
+  const renumbered = diffLinkRows(
+    [owned(1, '000001', 'a', 11), owned(2, '000002', 'a', 12)],
+    [link('000007', { statementNumber: 'ST-a' }), link('000008', { statementNumber: 'ST-a' })]
+  );
+  assert.deepEqual(renumbered.conflicts.map((item) => [item.kind, item.batchNos, item.sourceBatchNos]), [['renumbered', ['000007', '000008'], ['000001', '000002']]]);
+});
+
+// 原始行在关联表里留过痕的一份写法：原始行 id 加 7 个业务列。
+const former = (rawRowId, key, overrides = {}) => {
+  const { storeName, amazonSellerId, statementNumber, shipmentNumber, payableInr, approvedBy, approvedOn } = link('', { statementNumber: `ST-${key}`, ...overrides });
+  return { rawRowId, storeName, amazonSellerId, statementNumber, shipmentNumber, payableInr, approvedBy, approvedOn };
+};
+
+test('已脱离的原始行按它留过痕的每一份写法认回，不只最后一份：导回较早导出的文件时不落到按号码兜底', () => {
+  // A（原始行 11）在 000002 上更正过两次金额（1000 → 900 → 800）之后被删掉；B（原始行 12）制单时复用了 000002。
+  const sources = [detached(11, 'a', { ...link('000002', { statementNumber: 'ST-a', payableInr: '800' }), runId: 2 })];
+  const writings = ['1000', '900', '800'].map((payableInr) => former(11, 'a', { payableInr }));
+  const current = [owned(1, '000001', 'x', 10), { ...owned(2, '000002', 'b', 12), runId: 3 }];
+  // 导回的是金额还是 900 的那一版：既不是原始表里的写法，也不是它离开关联表时的写法。
+  const incoming = [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' })];
+  const middle = diffLinkRows(current, incoming, sources, writings);
+  assert.deepEqual(middle.conflicts, []);
+  assert.deepEqual(middle.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 11, 5, 2]]);
+
+  // 三份写法各自都认得出来。
+  for (const payableInr of ['800', '900', '1000']) {
+    const diff = diffLinkRows([], [link('000009', { statementNumber: 'ST-a', payableInr })], sources, writings);
+    assert.deepEqual(diff.added.map(lineage), [['000009', 11, 5, 2]], payableInr);
+  }
+  // 文件里有两行各对着它的一份写法：说不清哪一行才是它，记冲突，两行都不按号码兜底。
+  const both = diffLinkRows(current, [
+    link('000001', { statementNumber: 'ST-x' }),
+    link('000002', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' }),
+    link('000003', { statementNumber: 'ST-a', payableInr: '800', usd: '10' })
+  ], sources, writings);
+  assert.deepEqual(both.conflicts, [{ kind: 'detached', batchNos: ['000002', '000003'], sourceBatchNos: [], withDetached: true }]);
+  // 哪一份写法都对不上时，同一个 Batch # 下改了业务列仍按更正处理，保留现在那一笔的来源。
+  const corrected = diffLinkRows(current, [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-a', payableInr: '700', usd: '8.75' })], sources, writings);
+  assert.deepEqual(corrected.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 12, 5, 3]]);
+  // 别的原始行的留痕不算在它头上。
+  const others = diffLinkRows(current, incoming, sources, writings.map((writing) => ({ ...writing, rawRowId: 99 })));
+  assert.deepEqual(others.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 12, 5, 3]]);
+});
+
+test('还挂在关联表上的原始行也按留过痕的写法认：它换了号之后，旧号上导回它更正前的写法，来源跟着内容走', () => {
+  // A（原始行 11）在 000002 上把金额更正成 900 之后被删掉，B（原始行 12）复用了 000002；
+  //   随后 A 重新制单，拿到 000003（金额是原始表里的 1000）。现在导回金额还是 900 的那一版：没有 B，也没有 000003。
+  const current = [owned(1, '000001', 'x', 10), { ...owned(2, '000002', 'b', 12), runId: 3 }, { ...owned(3, '000003', 'a', 11), runId: 4 }];
+  const writings = [former(11, 'a'), former(11, 'a', { payableInr: '900' })];
+  const kept = link('000001', { statementNumber: 'ST-x' });
+  const old = (batchNo) => link(batchNo, { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' });
+  const diff = diffLinkRows(current, [kept, old('000002')], [], writings);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 11, 5, 4]]);
+  assert.deepEqual(diff.removed.map((row) => row.batchNo), ['000003']);
+
+  // 同一个号上把更正撤回去：还是它自己。
+  const reverted = diffLinkRows(current, [kept, link('000002', { statementNumber: 'ST-b' }), old('000003')], [], writings);
+  assert.deepEqual(reverted.modified.map((item) => [item.id, ...lineage(item.after)]), [[3, '000003', 11, 5, 4]]);
+
+  // 它现在的写法留在原号上，更正前的写法出现在别的号上：原号上的还是它，另一行是多出来的手工行，没有来源。
+  const extra = diffLinkRows(current, [kept, link('000002', { statementNumber: 'ST-b' }), link('000003', { statementNumber: 'ST-a' }), old('000009')], [], writings);
+  assert.deepEqual(extra.conflicts, []);
+  assert.deepEqual([extra.unchanged, extra.added.map(lineage)], [3, [['000009', null, null, null]]]);
+
+  // 现在的写法和更正前的写法各有一行、都不在原来的号上：说不清哪一行是它，记冲突，提示里说明对上的是更正前的内容。
+  const both = diffLinkRows(current, [kept, link('000002', { statementNumber: 'ST-b' }), link('000008', { statementNumber: 'ST-a' }), old('000009')], [], writings);
+  assert.deepEqual(both.conflicts, [{ kind: 'renumbered', batchNos: ['000008', '000009'], sourceBatchNos: ['000003'], withDetached: false, viaFormer: true }]);
+  assert.deepEqual(both.conflictLines, ['Batch # 000008、000009 的 7 个业务列与现有关联表的 Batch # 000003 现在或更正前的内容相同，而 Batch # 都改过，无法确定各自对应哪一行']);
+
+  // 没有来源的手工行不带留痕；留痕也只算在自己的原始行头上。
+  const unrelated = diffLinkRows(current, [kept, old('000002')], [], writings.map((writing) => ({ ...writing, rawRowId: 99 })));
+  assert.deepEqual(unrelated.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 12, 5, 3]]);
+});
+
+test('把另一笔的内容挪到这一行、这一行更正前的内容放到另一行：两行的来源都跟着内容走，没有哪一笔丢了来源', () => {
+  // 000001 是 A（原始行 11），金额从 1000 更正成了 900；000002 是 B（原始行 12）。文件里 000001 = B，000002 = A 更正前的写法。
+  const current = [{ ...owned(1, '000001', 'a', 11), payableInr: '900', usd: '11.25' }, owned(2, '000002', 'b', 12)];
+  const incoming = [link('000001', { statementNumber: 'ST-b' }), link('000002', { statementNumber: 'ST-a' })];
+  const diff = diffLinkRows(current, incoming, [], [former(11, 'a')]);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', 12, 5, 2], [2, '000002', 11, 5, 2]]);
+});
+
+const manual = (id, batchNo, key) => ({ id, rawRowId: null, rawFileId: null, runId: null, ...link(batchNo, { statementNumber: `ST-${key}` }) });
+
+test('手工行挪到另一笔的 Batch # 上：它仍然没有来源，不接手原来占着这个号的那一笔的来源', () => {
+  // 000001 由原始行 11 生成，000002 是手工行。删掉前者，把手工行改成 000001。
+  const diff = diffLinkRows([owned(1, '000001', 'a', 11), manual(2, '000002', 'm')], [link('000001', { statementNumber: 'ST-m' })]);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', null, null, null]]);
+  assert.deepEqual(diff.removed.map((row) => row.id), [2]);
+
+  // 内容相同的手工行一起改号：怎么配都没有来源，不算冲突。
+  const renumbered = diffLinkRows(
+    [manual(1, '000001', 'd'), manual(2, '000002', 'd'), owned(3, '000003', 'e', 13)],
+    [link('000005', { statementNumber: 'ST-d' }), link('000006', { statementNumber: 'ST-d' }), link('000007', { statementNumber: 'ST-e' })]
+  );
+  assert.deepEqual(renumbered.conflicts, []);
+  assert.deepEqual(renumbered.added.map(lineage), [['000005', null, null, null], ['000006', null, null, null], ['000007', 13, 5, 2]]);
+
+  // 手工行和有来源的行内容相同、又都改了号：分不清哪一行带着来源。
+  const mixed = diffLinkRows([manual(1, '000001', 'd'), owned(2, '000002', 'd', 12)], [link('000005', { statementNumber: 'ST-d' })]);
+  assert.deepEqual(mixed.conflicts.map((item) => [item.kind, item.batchNos, item.sourceBatchNos]), [['renumbered', ['000005'], ['000001', '000002']]]);
+});
+
+test('现存行和已脱离的原始行都对得上同一行内容时不挑一个：记冲突', () => {
+  // B（原始行 12）的业务列被改成和 A 一样，之后 A 被删掉。现在用旧表把 A 恢复到 000001，同时去掉 B。
+  const current = [owned(2, '000002', 'a', 12)];
+  const sources = [detached(11, 'a', { ...link('000001', { statementNumber: 'ST-a' }), runId: 2 })];
+  const diff = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(diff.conflicts, [{ kind: 'renumbered', batchNos: ['000001'], sourceBatchNos: ['000002'], withDetached: true }]);
+  assert.match(diff.conflictLines[0], /^Batch # 000001 的 7 个业务列与现有关联表的 Batch # 000002 相同，也与之前从关联表删掉的行相同，无法确定各自对应哪一行$/);
+
+  // B 原地不动时没有歧义：B 还是 B，恢复的行认回 A。
+  const kept = diffLinkRows(current, [link('000001', { statementNumber: 'ST-a' }), link('000002', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(kept.conflicts, []);
+  assert.deepEqual(kept.added.map(lineage), [['000001', 11, 5, 2]]);
+  assert.equal(kept.summary.unchanged, 1);
+});
+
+// 随机场景的对照算法：业务列各不相同时，一行的来源只由它的内容决定——内容是谁的就是谁的；
+//   内容是新的，才看它的 Batch # 上原来那一行（那一行的内容没有出现在文件别处时，算更正，保留来源）。
+test('随机场景：业务列各不相同时，来源由内容决定（现在的写法或留过痕的写法），与 Batch # 怎么改无关；同一条原始行不会给两行', () => {
+  const batchText = (number) => String(number).padStart(6, '0');
+  let viaFormer = 0;
+  for (let seed = 1; seed <= 1500; seed += 1) {
+    let state = seed >>> 0;
+    const rand = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 2 ** 32; };
+    const pick = (count) => Math.floor(rand() * count);
+    const lineageByKey = new Map();
+    const current = [];
+    // 留过痕的写法，以及现存行更正前的写法（按它现在的 StatementNumber 记）。
+    const writings = [];
+    const oldOf = new Map();
+    let batch = 0;
+    let rawRowId = 100;
+    for (let index = 0; index < 1 + pick(6); index += 1) {
+      batch += 1 + pick(2);
+      const key = `c${index}`;
+      const row = rand() < 0.6 ? owned(index + 1, batchText(batch), key, rawRowId += 1) : manual(index + 1, batchText(batch), key);
+      current.push(row);
+      lineageByKey.set(`ST-${key}`, [row.rawRowId, row.rawFileId, row.runId]);
+      if (row.rawRowId !== null && rand() < 0.4) {
+        writings.push(former(row.rawRowId, `${key}-old`));
+        oldOf.set(row.statementNumber, `ST-${key}-old`);
+        lineageByKey.set(`ST-${key}-old`, [row.rawRowId, row.rawFileId, row.runId]);
+      }
+    }
+    const sources = [];
+    const restorable = [];
+    for (let index = 0; index < pick(4); index += 1) {
+      const key = `d${index}`;
+      const edited = rand() < 0.5;
+      const snapshot = rand() < 0.7 ? { ...link('000900', { statementNumber: edited ? `ST-${key}-edited` : `ST-${key}` }), runId: 4 } : null;
+      const source = detached(rawRowId += 1, key, snapshot);
+      sources.push(source);
+      const expected = [source.rawRowId, source.rawFileId, snapshot ? 4 : null];
+      lineageByKey.set(`ST-${key}`, expected);
+      const options = [`ST-${key}`];
+      if (snapshot && edited) {
+        lineageByKey.set(`ST-${key}-edited`, expected);
+        options.push(`ST-${key}-edited`);
+      }
+      if (rand() < 0.4) {
+        writings.push(former(source.rawRowId, `${key}-older`));
+        lineageByKey.set(`ST-${key}-older`, expected);
+        options.push(`ST-${key}-older`);
+      }
+      // 一条已脱离的原始行最多恢复一次，按原始表的写法、离开时的写法或更早留痕的写法。
+      restorable.push(options[pick(options.length)]);
+    }
+
+    // 文件：现存行保留或删除，保留的可能原地不动、可能换号，也可能写回更正前的样子（留在原号或换到别的号上）；
+    //   已脱离的可能恢复；再加几行全新的内容。同一条原始行在文件里最多出现一次。
+    const used = new Set();
+    const incoming = [];
+    const moving = [];
+    for (const row of current) {
+      if (rand() < 0.25) continue;
+      const old = oldOf.get(row.statementNumber);
+      if (old && rand() < 0.4) moving.push(old);
+      else if (rand() < 0.5) { used.add(row.batchNo); incoming.push(link(row.batchNo, { statementNumber: row.statementNumber })); }
+      else moving.push(row.statementNumber);
+    }
+    for (const statementNumber of restorable) if (rand() < 0.6) moving.push(statementNumber);
+    for (let index = 0; index < pick(3); index += 1) moving.push(`ST-new${index}`);
+    const pool = [...current.map((row) => row.batchNo), ...Array.from({ length: moving.length + 2 }, (_item, index) => batchText(batch + 1 + index))]
+      .filter((batchNo) => !used.has(batchNo));
+    for (const statementNumber of moving) incoming.push(link(pool.splice(pick(pool.length), 1)[0], { statementNumber }));
+
+    const diff = diffLinkRows(current, incoming, sources, writings);
+    assert.deepEqual(diff.conflicts, [], `seed ${seed}`);
+    const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
+    const actual = new Map();
+    for (const row of diff.added) actual.set(row.batchNo, [row.rawRowId, row.rawFileId, row.runId]);
+    for (const item of diff.modified) actual.set(item.after.batchNo, [item.after.rawRowId, item.after.rawFileId, item.after.runId]);
+    const present = new Set(incoming.map((row) => row.statementNumber));
+    const seen = new Set();
+    for (const row of incoming) {
+      const existing = currentByBatch.get(row.batchNo);
+      let expected = lineageByKey.get(row.statementNumber);
+      if (!expected) {
+        // 原来那一行的内容（现在的或更正前的）不在文件别处时，才算同一行更正了业务列。
+        const corrected = existing && existing.rawRowId !== null && !present.has(existing.statementNumber)
+          && !present.has(oldOf.get(existing.statementNumber));
+        expected = corrected ? [existing.rawRowId, existing.rawFileId, existing.runId] : [null, null, null];
+      }
+      const got = actual.get(row.batchNo) || [existing.rawRowId, existing.rawFileId, existing.runId];
+      assert.deepEqual(got, expected, `seed ${seed}，Batch # ${row.batchNo}（${row.statementNumber}）`);
+      if (/-old(er)?$/.test(row.statementNumber) && got[0] !== null) viaFormer += 1;
+      if (got[0] !== null) {
+        assert.equal(seen.has(got[0]), false, `seed ${seed}：原始行 ${got[0]} 给了两行`);
+        seen.add(got[0]);
+      }
+    }
+    assert.equal(diff.summary.added + diff.summary.modified + diff.summary.unchanged, incoming.length, `seed ${seed}`);
+    assert.equal(diff.summary.removed + diff.summary.modified + diff.summary.unchanged, current.length, `seed ${seed}`);
+  }
+  assert.ok(viaFormer > 200, `靠留痕认回来源的行太少，场景没覆盖到：${viaFormer}`);
+});
+
+test('一大组内容相同的手工行整体改号：按业务列分组判断，不逐行逐候选配对', () => {
+  const count = 30000;
+  const same = { statementNumber: 'ST-same' };
+  const current = Array.from({ length: count }, (_item, index) => ({ id: index + 1, rawRowId: null, rawFileId: null, runId: null, ...link(String(index + 1).padStart(6, '0'), same) }));
+  const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 500001).padStart(6, '0'), same));
+  const started = Date.now();
+  const diff = diffLinkRows(current, incoming, []);
+  // 逐对配对要记 9 亿个引用，几秒内出不来。
+  assert.ok(Date.now() - started < 5000, '应在几秒内得出');
+  assert.deepEqual([diff.conflicts.length, diff.summary.added, diff.summary.removed], [0, count, count]);
+  assert.ok(diff.added.every((row) => row.rawRowId === null && row.rawFileId === null && row.runId === null));
+});
+
+test('已脱离的原始行按两种写法各对着一行时，两行一起报成一组冲突；按组判断与逐行判断结果相同', () => {
+  // 原始表里金额是 1000，离开关联表时已更正成 1200：文件里两种写法各有一行，都换了新号。
+  const detached = [{
+    rawRowId: 7, rawFileId: 3, ...link('', { statementNumber: 'ST-x' }),
+    lastSnapshot: { ...link('000004', { statementNumber: 'ST-x', payableInr: '1200', usd: '15' }), runId: 2 }
+  }];
+  const incoming = [
+    link('000011', { statementNumber: 'ST-other' }),
+    link('000012', { statementNumber: 'ST-x' }),
+    link('000013', { statementNumber: 'ST-x', payableInr: '1200', usd: '15' })
+  ];
+  const diff = diffLinkRows([], incoming, detached);
+  assert.deepEqual(diff.conflicts, [{ kind: 'detached', batchNos: ['000012', '000013'], sourceBatchNos: [], withDetached: true }]);
+  // 只剩一种写法时能唯一确定，挂回原来的原始行（批次取离开时的）。
+  const single = diffLinkRows([], incoming.slice(0, 2), detached);
+  assert.deepEqual(single.conflicts, []);
+  assert.deepEqual(single.added.map((row) => [row.batchNo, row.rawRowId, row.rawFileId, row.runId]), [['000011', null, null, null], ['000012', 7, 3, 2]]);
+  // 一组里既有带来源的现存行、又有手工行，且文件里有两行：冲突里列出现存行的 Batch #。
+  const current = [
+    { id: 1, rawRowId: 5, rawFileId: 1, runId: 1, ...link('000001', { statementNumber: 'ST-y' }) },
+    { id: 2, rawRowId: null, rawFileId: null, runId: null, ...link('000002', { statementNumber: 'ST-y' }) }
+  ];
+  const mixed = diffLinkRows(current, [link('000021', { statementNumber: 'ST-y' }), link('000022', { statementNumber: 'ST-y' })], []);
+  assert.deepEqual(mixed.conflicts, [{ kind: 'renumbered', batchNos: ['000021', '000022'], sourceBatchNos: ['000001', '000002'], withDetached: false }]);
+  // 冲突里的行不再按号码兜底：其中一行正好占着另一笔（有来源、内容不同）的 Batch #，不能把那一笔的来源给它。
+  const occupied = diffLinkRows(
+    [...current, { id: 3, rawRowId: 9, rawFileId: 2, runId: 1, ...link('000003', { statementNumber: 'ST-z' }) }],
+    [link('000003', { statementNumber: 'ST-y' }), link('000022', { statementNumber: 'ST-y' })],
+    []
+  );
+  assert.deepEqual(occupied.conflicts.map((item) => item.batchNos), [['000003', '000022']]);
+  assert.deepEqual(occupied.modified.map((item) => [item.after.batchNo, item.after.rawRowId, item.after.rawFileId]), [['000003', null, null]]);
+});
+
+test('来源冲突的分组很大时不会卡住：一个候选对着上万行只展开一次，明细里的 Batch # 只列前几个', () => {
+  const count = 40000;
+  const incoming = Array.from({ length: count }, (_item, index) => link(String(index + 1).padStart(6, '0'), { statementNumber: 'ST-same' }));
+  const started = Date.now();
+  const diff = diffLinkRows([], incoming, [detached(11, 'same')]);
+  assert.ok(Date.now() - started < 5000, '大分组的冲突应在几秒内得出');
+  assert.equal(diff.conflicts.length, 1);
+  assert.deepEqual([diff.conflicts[0].kind, diff.conflicts[0].batchNos.length], ['detached', count]);
+  assert.match(diff.conflictLines[0], /^Batch # 000001、000002、.+、000020 等 40000 个 的 7 个业务列与之前从关联表删掉的行相同/);
+  assert.ok(diff.conflictLines[0].length < 400);
+});

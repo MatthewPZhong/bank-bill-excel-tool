@@ -214,7 +214,8 @@ const ALL_MODULE_IDS = Object.freeze([
   'vcc-financial-op',        // v3.1.6 VCC财务OP校验
   'pre-fund-reconciliation', // v3.0.14 前置资金对账
   'duplicate-inbound-match', // v3.0.15 重复入金匹配
-  'position-reconciliation-process' // v3.0.24 平盘对账数据处理（前端占位）
+  'position-reconciliation-process', // v3.0.24 平盘对账数据处理（前端占位）
+  'amazon-inbounds'          // v3.2.26 Amazon Inbounds单管理
 ]);
 
 const CURRENT_MODULE_KEY = 'current_module';

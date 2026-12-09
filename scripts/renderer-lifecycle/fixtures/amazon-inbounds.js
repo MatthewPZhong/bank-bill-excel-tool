@@ -1,0 +1,592 @@
+'use strict';
+
+// Amazon Inbounds单管理：真实控制器与弹窗宿主；API 为受控替身（数据在内存中），不读写用户文件。
+module.exports = async ({ js, load, reset, assert, test }) => {
+  async function setup({ hold = [], enter = true } = {}) {
+    await reset(`<div id="modalRoot"></div>
+      <section id="fixtureAmazonPanel">
+        <button id="amazonInboundsImportBtn">导入文件</button><button id="amazonInboundsRunBtn">开始运行</button>
+        <button id="amazonInboundsExportBtn" disabled>导出文件</button><button id="amazonInboundsDataManagerBtn">数据管理</button>
+        <div id="amazonInboundsStatusBox"><span class="status-box-text"></span></div>
+      </section>`);
+    await js(`
+      window.ai = { calls: [], hold: {}, results: {},
+        defer() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; },
+        tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
+        state: { status: 'success', revision: 3, pendingFileCount: 0, pendingRowCount: 0, rawFileCount: 2, linkRowCount: 1200, nextBatchNo: '001201', lastRun: null, canExport: false },
+        files: [
+          { id: 2, fileName: 'PS-000002.xlsx', importedAt: '2026-09-11 08:00:00', rowCount: 3, status: 'pending', statusText: '待制单', linkRowCount: 0 },
+          { id: 1, fileName: 'PS-000001.csv', importedAt: '2026-09-10 09:00:00', rowCount: 21, status: 'linked', statusText: '已制单', linkRowCount: 21 }
+        ],
+        linkHeaders: ['File Name', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber', '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On', 'Batch #', 'FX Rate', 'USD', 'Seller ID', 'Ref'],
+        resultHeaders: ['payment_id', 'shop/merchant/seller_id', 'amount', 'currency']
+      };
+      for (const name of ${JSON.stringify(hold)}) ai.hold[name] = ai.defer();
+      ai.page = (headers, make, payload) => {
+        const total = payload.query ? 2 : ai.state.linkRowCount;
+        const size = Math.max(0, Math.min(payload.limit, total - payload.offset));
+        return { status: 'success', headers, total, offset: payload.offset, rows: Array.from({ length: size }, (_item, index) => make(payload.offset + index + 1)) };
+      };
+      ai.respond = async (name, payload, fallback) => {
+        ai.calls.push([name, payload]);
+        if (ai.hold[name]) await ai.hold[name].promise;
+        const queued = ai.results[name];
+        const value = Array.isArray(queued) ? queued.shift() : queued;
+        return JSON.parse(JSON.stringify(value || (typeof fallback === 'function' ? fallback() : fallback)));
+      };
+      ai.api = {
+        getState: () => ai.respond('getState', undefined, () => ai.state),
+        prepareImport: () => ai.respond('prepareImport', undefined, { status: 'success', kind: 'new', importToken: 'import-1', fileCount: 2, rowCount: 24, files: [] }),
+        discardImport: (token) => ai.respond('discardImport', token, { status: 'success' }),
+        commitImport: (payload) => ai.respond('commitImport', payload, () => {
+          ai.state = { ...ai.state, revision: 4, pendingFileCount: 2, pendingRowCount: 24, canExport: false };
+          return { status: 'success', fileCount: 2, rowCount: 24, state: ai.state };
+        }),
+        preflightRun: (payload) => ai.respond('preflightRun', payload, () => (payload && payload.remakeToken
+          ? { status: 'success', kind: 'remake', rowCount: 21, keptRows: 20, newRows: 1, batchFrom: '001201', batchTo: '001201', revision: ai.state.revision }
+          : { status: 'success', kind: 'run', fileCount: 2, rowCount: 24, keptRows: 0, newRows: 24, batchFrom: '001201', batchTo: '001224', revision: ai.state.revision })),
+        run: (payload) => ai.respond('run', payload, () => {
+          ai.state = { ...ai.state, revision: ai.state.revision + 1, pendingFileCount: 0, pendingRowCount: 0, canExport: true };
+          return { status: 'success', run: { id: 9, kind: payload.remakeToken ? 'remake' : 'run', fxRate: payload.fxRate, ref: '20260912', rowCount: 24, batchFrom: '001201', batchTo: '001224' }, state: ai.state };
+        }),
+        exportResult: () => ai.respond('exportResult', undefined, { status: 'success', filePath: '/fixture/result.xlsx', fileName: 'result.xlsx', rowCount: 24 }),
+        listResults: (payload) => ai.respond('listResults', payload, () => ai.page(ai.resultHeaders, (n) => ['20260910-' + String(n).padStart(6, '0'), 'SELLER-' + n, '12.50', 'USD'], payload)),
+        listLinks: (payload) => ai.respond('listLinks', payload, () => ai.page(ai.linkHeaders, (n) => ['a.csv', '店铺', 'SELLER-' + n, 'ST-' + n, 'SH-' + n, '1,000.00', 'Tester', '2026/9/5 5:32 AM', String(n).padStart(6, '0'), '80.00000000', '12.50', 'SELLER-' + n, '20260910'], payload)),
+        listRawFiles: (payload) => ai.respond('listRawFiles', payload, () => ({ status: 'success', revision: ai.state.revision,
+          rows: ai.files.filter((file) => !payload.query || file.fileName.includes(payload.query)) })),
+        getRawFile: (payload) => ai.respond('getRawFile', payload, () => ({ status: 'success', file: ai.files.find((file) => file.id === payload.fileId),
+          headers: ['0', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber', '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On'],
+          rows: [['1', '店铺', 'SELLER-1', 'ST-1', 'SH-1', '1000.5', 'Tester', 'Sep  5 2026  5:32AM']] })),
+        saveRawFile: (payload) => ai.respond('saveRawFile', payload, { status: 'success', fileName: 'PS-000001.xlsx', rowCount: 21 }),
+        deleteRawFile: (payload) => ai.respond('deleteRawFile', payload, () => {
+          ai.files = ai.files.filter((file) => file.id !== payload.fileId);
+          ai.state = { ...ai.state, revision: ai.state.revision + 1 };
+          return { status: 'success', fileName: 'PS-000001.csv', deletedRawRows: 21, deletedLinkRows: 21, state: ai.state };
+        }),
+        exportData: (payload) => ai.respond('exportData', payload, { status: 'success', fileName: 'export.xlsx', rowCount: 1200 }),
+        prepareLinkImport: () => ai.respond('prepareLinkImport', undefined, { status: 'success', changed: true, importToken: 'link-1', fileName: '关联表.xlsx',
+          summary: { currentRows: 1200, incomingRows: 1199, added: 1, modified: 2, removed: 2, unchanged: 1196, usdMismatch: 3 }, resultRowsBefore: 1200, resultRowsAfter: 1199 }),
+        discardLinkImport: (token) => ai.respond('discardLinkImport', token, { status: 'success' }),
+        commitLinkImport: (payload) => ai.respond('commitLinkImport', payload, () => ({ status: 'success', added: 1, modified: 2, removed: 2, state: ai.state }))
+      };
+      ai.count = (name) => ai.calls.filter((call) => call[0] === name).length;
+      ai.last = (name) => ai.calls.filter((call) => call[0] === name).at(-1)?.[1];
+      ai.root = document.getElementById('modalRoot');
+      ai.top = () => ai.root.lastElementChild;
+      ai.title = () => ai.top()?.querySelector('.dialog-title')?.textContent || '';
+      ai.text = () => (ai.top()?.textContent || '').replace(/\\s+/g, ' ').trim();
+      ai.click = (action) => { const button = ai.top().querySelector('[data-action="' + action + '"]'); if (!button) throw new Error('缺少按钮 ' + action); button.click(); };
+      ai.status = () => document.querySelector('#amazonInboundsStatusBox .status-box-text').textContent;
+      ai.tone = () => document.getElementById('amazonInboundsStatusBox').dataset.tone;
+      ai.disabled = () => ['Import', 'Run', 'Export', 'DataManager'].map((name) => document.getElementById('amazonInbounds' + name + 'Btn').disabled);
+      ai.type = (value) => { const input = ai.top().querySelector('[data-field="fx-rate"]'); input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); };
+      ai.settle = async () => { for (let index = 0; index < 6; index += 1) await ai.tick(); };
+      void 0;`);
+    await load('src/renderer-amazon-inbounds.js');
+    await js(`ai.controller = window.__amazonInboundsController.createAmazonInboundsController({
+      api: ai.api, panel: document.getElementById('fixtureAmazonPanel'), modalHost: window.__rendererModalHost }); void 0;`);
+    if (enter) await js('ai.controller.enter().then(() => void 0)');
+  }
+
+  await test('Amazon Inbounds：导入全新文件后直接入库待制单；开始运行弹出置入汇率，【完成】后换成请确认汇率，【返回】保留输入', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = { welcome: ai.status(), initial: ai.disabled() };
+      await ai.controller.commands.import();
+      out.afterImport = { status: ai.status(), tone: ai.tone(), commit: ai.last('commitImport'), disabled: ai.disabled(), dialogs: ai.root.children.length };
+      const running = ai.controller.commands.run();
+      await ai.settle();
+      out.inputTitle = ai.title();
+      out.summary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
+      out.label = ai.top().querySelector('.amazon-inbounds-fx-field span').textContent;
+      out.inputButtons = [...ai.top().querySelectorAll('[data-role="step-input"] button')].map((button) => button.textContent);
+      out.busy = ai.disabled();
+      ai.click('done');
+      out.emptyError = ai.top().querySelector('[data-role="error"]').textContent;
+      ai.type('94.5983291234');
+      out.errorHiddenOnInput = ai.top().querySelector('[data-role="error"]').hidden;
+      ai.click('done');
+      out.decimalError = ai.top().querySelector('[data-role="error"]').textContent;
+      // 与主进程同一条规则：超过 15 位有效数字在【完成】这一步就指出来，停在输入页。
+      ai.type('12345678.12345678');
+      ai.click('done');
+      out.precisionError = { text: ai.top().querySelector('[data-role="error"]').textContent, title: ai.title() };
+      ai.type(' 94.598329 ');
+      ai.click('done');
+      out.confirmTitle = ai.title();
+      out.confirmLabel = ai.top().getAttribute('aria-label') || ai.top().querySelector('[role="dialog"]').getAttribute('aria-label');
+      out.confirmText = ai.top().querySelector('.amazon-inbounds-fx-confirm').textContent;
+      out.confirmButtons = [...ai.top().querySelectorAll('[data-role="step-confirm"] button')].map((button) => button.textContent);
+      out.inputStepHidden = ai.top().querySelector('[data-role="step-input"]').hidden;
+      ai.click('back');
+      out.backTitle = ai.title();
+      out.keptInput = ai.top().querySelector('[data-field="fx-rate"]').value;
+      out.runBeforeConfirm = ai.count('run');
+      ai.click('done');
+      ai.click('confirm');
+      await running;
+      out.run = ai.last('run');
+      out.done = { status: ai.status(), tone: ai.tone(), disabled: ai.disabled(), dialogs: ai.root.children.length };
+      await ai.controller.commands.export();
+      out.exported = ai.status();
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.welcome, '欢迎使用小助手');
+    assert.deepEqual(result.initial, [false, false, true, false]);
+    assert.deepEqual(result.afterImport, {
+      status: '已导入 2 个文件，共 24 行，待制单。请点击【开始运行】', tone: 'success', commit: { importToken: 'import-1' },
+      disabled: [false, false, true, false], dialogs: 0
+    });
+    assert.equal(result.inputTitle, '置入汇率');
+    assert.equal(result.summary, '本次制单 2 个文件，共 24 行，Batch # 001201 - 001224');
+    assert.equal(result.label, 'INR/USD =');
+    assert.deepEqual(result.inputButtons, ['完成', '取消']);
+    assert.deepEqual(result.busy, [true, true, true, true]);
+    assert.equal(result.emptyError, '请输入汇率');
+    assert.equal(result.errorHiddenOnInput, true);
+    assert.equal(result.decimalError, '汇率最多 8 位小数');
+    assert.deepEqual(result.precisionError, { text: '汇率最多 15 位有效数字', title: '置入汇率' });
+    assert.equal(result.confirmTitle, '请确认汇率');
+    assert.equal(result.confirmLabel, '请确认汇率');
+    assert.equal(result.confirmText, 'INR/USD = 94.598329');
+    assert.deepEqual(result.confirmButtons, ['确认', '返回']);
+    assert.equal(result.inputStepHidden, true);
+    assert.equal(result.backTitle, '置入汇率');
+    assert.equal(result.keptInput, ' 94.598329 ');
+    assert.equal(result.runBeforeConfirm, 0);
+    assert.deepEqual(result.run, { fxRate: '94.598329', expectedRevision: 4 });
+    assert.deepEqual(result.done, {
+      status: '制单完成：24 行，Batch # 001201 - 001224，Ref 20260912。可点击【导出文件】', tone: 'success',
+      disabled: [false, false, false, false], dialogs: 0
+    });
+    assert.equal(result.exported, '已导出本批结果表 24 行：result.xlsx');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds：全部一致时询问是否重新制单，确认后弹出重新置入汇率；取消或关闭时放弃预检', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      ai.results.prepareImport = { status: 'success', kind: 'remake', remakeToken: 'remake-1', fileCount: 1, rowCount: 21, files: [] };
+      const cancelled = ai.controller.commands.import();
+      await ai.settle();
+      out.askTitle = ai.title();
+      out.askText = ai.text();
+      out.askButtons = [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent);
+      ai.click('cancel');
+      await cancelled;
+      out.cancelled = { discard: ai.last('discardImport'), preflight: ai.count('preflightRun'), status: ai.status() };
+
+      const remaking = ai.controller.commands.import();
+      await ai.settle();
+      ai.click('confirm');
+      await ai.settle();
+      out.fxTitle = ai.title();
+      out.fxSummary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
+      out.preflight = ai.last('preflightRun');
+      ai.type('100');
+      ai.click('done');
+      out.confirmTitle = ai.title();
+      ai.click('confirm');
+      await remaking;
+      out.run = ai.last('run');
+      out.commit = ai.count('commitImport');
+      out.status = ai.status();
+
+      // 置入汇率时点【取消】：放弃重新制单的预检，不调用制单。
+      const abandoned = ai.controller.commands.import();
+      await ai.settle();
+      ai.click('confirm');
+      await ai.settle();
+      ai.click('cancel');
+      await abandoned;
+      out.abandoned = { discards: ai.count('discardImport'), runs: ai.count('run'), status: ai.status(), dialogs: ai.root.children.length };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.askTitle, '重新制单');
+    assert.match(result.askText, /所选 1 个文件共 21 行，与之前导入的原始表完全一致。是否需要重新制单？/);
+    assert.deepEqual(result.askButtons, ['确认', '取消']);
+    assert.deepEqual(result.cancelled, { discard: 'remake-1', preflight: 0, status: '已取消重新制单' });
+    assert.equal(result.fxTitle, '重新置入汇率');
+    assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原 Batch #，1 行分配新的 Batch # 001201 - 001201');
+    assert.deepEqual(result.preflight, { remakeToken: 'remake-1' });
+    assert.equal(result.confirmTitle, '请确认汇率');
+    assert.deepEqual(result.run, { fxRate: '100', expectedRevision: 3, remakeToken: 'remake-1' });
+    assert.equal(result.commit, 0);
+    assert.match(result.status, /^重新制单完成：/);
+    assert.deepEqual(result.abandoned, { discards: 2, runs: 1, status: '已取消重新制单', dialogs: 0 });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds：混合数据阻断导入并列出明细；已导入未制单只提示；没有待制单时开始运行给出原因', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      ai.results.prepareImport = [
+        { status: 'failed', code: 'mixed', message: '本次导入的文件里同时有与之前导入的原始表一致和不一致的数据行，未导入任何文件',
+          detailLines: ['a.csv：与之前导入的原始表一致 1 行，不一致 2 行'] },
+        { status: 'success', kind: 'existing-pending', fileCount: 1, rowCount: 3, pendingRows: 3, files: [] },
+        { status: 'cancelled' }
+      ];
+      await ai.controller.commands.import();
+      out.mixed = { title: ai.title(), text: ai.text(), tone: ai.tone(), commit: ai.count('commitImport') };
+      ai.click('confirm');
+      await ai.controller.commands.import();
+      out.pending = { title: ai.title(), status: ai.status(), tone: ai.tone(), commit: ai.count('commitImport') };
+      ai.click('confirm');
+      await ai.controller.commands.import();
+      out.cancelled = { status: ai.status(), dialogs: ai.root.children.length };
+      ai.results.preflightRun = { status: 'failed', code: 'nothing-pending', message: '没有待制单的原始表，请先导入文件', detailLines: [] };
+      await ai.controller.commands.run();
+      out.nothing = { title: ai.title(), status: ai.status(), runs: ai.count('run') };
+      ai.click('confirm');
+      ai.results.preflightRun = null;
+      ai.results.run = { status: 'busy', message: '正在安装更新，请稍后再试' };
+      const running = ai.controller.commands.run();
+      await ai.settle();
+      ai.type('80'); ai.click('done'); ai.click('confirm');
+      await running;
+      out.busy = { title: ai.title(), text: ai.text(), disabled: ai.disabled() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.mixed.title, '导入失败');
+    assert.match(result.mixed.text, /同时有与之前导入的原始表一致和不一致的数据行/);
+    assert.match(result.mixed.text, /a\.csv：与之前导入的原始表一致 1 行，不一致 2 行/);
+    assert.deepEqual([result.mixed.tone, result.mixed.commit], ['error', 0]);
+    assert.equal(result.pending.title, '文件已导入');
+    assert.match(result.pending.status, /其中 3 行尚未制单，无需重复导入，请直接点击【开始运行】/);
+    assert.deepEqual([result.pending.tone, result.pending.commit], ['warning', 0]);
+    assert.deepEqual(result.cancelled, { status: '已取消导入', dialogs: 0 });
+    assert.deepEqual(result.nothing, { title: '无法开始运行', status: '无法开始运行：没有待制单的原始表，请先导入文件', runs: 0 });
+    assert.equal(result.busy.title, '制单失败');
+    assert.match(result.busy.text, /正在安装更新，请稍后再试/);
+    assert.deepEqual(result.busy.disabled, [false, false, true, false]);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds：写入进行中不能离开本模块；迟到的状态响应不覆盖新一次进入的页面；dispose 后入口不再响应', async () => {
+    await setup({ hold: ['commitImport'] });
+    const result = await js(`(async () => {
+      const out = {};
+      const importing = ai.controller.commands.import();
+      await ai.settle();
+      out.blocked = ai.controller.leave().status;
+      ai.hold.commitImport.resolve();
+      await importing;
+      out.afterCommit = ai.status();
+      out.left = ai.controller.leave().status;
+
+      const first = ai.defer();
+      const second = ai.defer();
+      let reads = 0;
+      ai.api.getState = () => (++reads === 1 ? first.promise : second.promise);
+      const old = ai.controller.enter();
+      ai.controller.leave();
+      const latest = ai.controller.enter();
+      second.resolve({ ...ai.state, canExport: true });
+      out.latest = (await latest).status;
+      first.resolve({ ...ai.state, canExport: false });
+      out.old = (await old).status;
+      out.exportDisabled = document.getElementById('amazonInboundsExportBtn').disabled;
+
+      // 置入汇率弹窗开着时切走：弹窗随导航关闭，不调用制单。
+      ai.api.getState = async () => ai.state;
+      const running = ai.controller.commands.run();
+      await ai.settle();
+      out.fxOpen = ai.title();
+      out.leftWithDialog = ai.controller.leave().status;
+      await running;
+      out.afterLeave = { dialogs: ai.root.children.length, runs: ai.count('run') };
+      await ai.controller.enter();
+      out.reentered = ai.disabled();
+
+      ai.controller.commands.openDataManager();
+      await ai.settle();
+      out.managerOpen = ai.title();
+      ai.controller.dispose();
+      const before = ai.count('prepareImport');
+      document.getElementById('amazonInboundsImportBtn').click();
+      await ai.settle();
+      out.disposed = { dialogs: ai.root.children.length, prepared: ai.count('prepareImport') - before, enter: (await ai.controller.enter()).status };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.blocked, 'blocked');
+    assert.match(result.afterCommit, /^已导入 2 个文件/);
+    assert.equal(result.left, 'left');
+    assert.deepEqual([result.latest, result.old, result.exportDisabled], ['ready', 'stale', false]);
+    assert.equal(result.fxOpen, '置入汇率');
+    assert.equal(result.leftWithDialog, 'left');
+    assert.deepEqual(result.afterLeave, { dialogs: 0, runs: 0 });
+    assert.deepEqual(result.reentered, [false, false, true, false]);
+    assert.equal(result.managerOpen, '数据管理');
+    assert.deepEqual(result.disposed, { dialogs: 0, prepared: 0, enter: 'stale' });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds 数据管理：左栏三项、胶囊查询框、全量表滚动续载；【导入】只在关联表栏可用；没有解归档与删除', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      ai.controller.commands.openDataManager();
+      await ai.settle();
+      const dialog = ai.top().querySelector('[role="dialog"]');
+      const q = (selector) => dialog.querySelector(selector);
+      const heads = () => [...dialog.querySelectorAll('.amazon-inbounds-table thead th, .amazon-inbounds-raw-table thead th')].map((cell) => cell.textContent);
+      const bodyRows = () => dialog.querySelectorAll('tbody tr').length;
+      const section = async (name) => { q('[data-section="' + name + '"]').click(); await ai.settle(); };
+      out.nav = [...dialog.querySelectorAll('[data-section]')].map((button) => button.textContent);
+      out.footer = [...dialog.querySelectorAll('.amazon-inbounds-manager-footer button')].map((button) => button.textContent);
+      out.footerLeft = [...q('.amazon-inbounds-manager-footer').children].findIndex((node) => node.classList.contains('amazon-inbounds-footer-spacer'));
+      out.search = { tag: q('[data-field="search"]').tagName, className: q('[data-field="search"]').className, month: !!q('select') };
+      out.results = { title: q('[data-role="manager-title"]').textContent, heads: heads(), rows: bodyRows(), count: q('[data-role="count"]').textContent,
+        request: ai.last('listResults'), importDisabled: q('[data-action="import-links"]').disabled, exportDisabled: q('[data-action="export"]').disabled };
+
+      // 滚到底部续载下一页。
+      const scroller = q('[data-role="scroller"]');
+      scroller.style.height = '200px'; scroller.style.overflow = 'auto';
+      scroller.scrollTop = scroller.scrollHeight;
+      scroller.dispatchEvent(new Event('scroll'));
+      await ai.settle();
+      out.more = { rows: bodyRows(), request: ai.last('listResults'), count: q('[data-role="count"]').textContent };
+
+      // 查询：回车立即查，带上查询词从第一页取。
+      const search = q('[data-field="search"]');
+      search.value = ' SELLER-1 ';
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await ai.settle();
+      out.searched = { request: ai.last('listResults'), rows: bodyRows(), count: q('[data-role="count"]').textContent };
+
+      await section('links');
+      out.links = { title: q('[data-role="manager-title"]').textContent, heads: heads(), rows: bodyRows(), request: ai.last('listLinks'),
+        importDisabled: q('[data-action="import-links"]').disabled, searchValue: q('[data-field="search"]').value,
+        numberCells: [...dialog.querySelectorAll('tbody tr:first-child td.number')].map((cell) => cell.textContent) };
+
+      await section('raw');
+      out.raw = { title: q('[data-role="manager-title"]').textContent, heads: heads(), count: q('[data-role="count"]').textContent,
+        rows: [...dialog.querySelectorAll('tbody tr')].map((row) => [...row.cells].slice(0, 3).map((cell) => cell.textContent.trim())),
+        actions: [...dialog.querySelectorAll('tbody tr:first-child .amazon-inbounds-row-actions button')].map((button) => button.textContent),
+        importDisabled: q('[data-action="import-links"]').disabled };
+      await section('results');
+      out.backToResults = { searchValue: q('[data-field="search"]').value, request: ai.last('listResults') };
+      q('[data-action="return"]').click();
+      await ai.settle();
+      out.closed = { dialogs: ai.root.children.length, stateReads: ai.count('getState') };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.nav, ['结果表', '原始表', '关联表']);
+    assert.deepEqual(result.footer, ['导入', '导出', '返回']);
+    assert.equal(result.footerLeft, 0);
+    assert.deepEqual(result.search, { tag: 'INPUT', className: 'amazon-inbounds-search', month: false });
+    assert.deepEqual(result.results, {
+      title: '结果表', heads: ['payment_id', 'shop/merchant/seller_id', 'amount', 'currency'], rows: 500, count: '共 1200 行，已显示 500 行',
+      request: { query: '', offset: 0, limit: 500 }, importDisabled: true, exportDisabled: false
+    });
+    assert.deepEqual(result.more, { rows: 1000, request: { query: '', offset: 500, limit: 500 }, count: '共 1200 行，已显示 1000 行' });
+    assert.deepEqual(result.searched, { request: { query: 'SELLER-1', offset: 0, limit: 500 }, rows: 2, count: '共 2 行' });
+    assert.equal(result.links.title, '关联表');
+    assert.deepEqual(result.links.heads, ['File Name', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber',
+      '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On', 'Batch #', 'FX Rate', 'USD', 'Seller ID', 'Ref']);
+    assert.deepEqual([result.links.rows, result.links.request, result.links.importDisabled, result.links.searchValue],
+      [500, { query: '', offset: 0, limit: 500 }, false, '']);
+    assert.deepEqual(result.links.numberCells, ['1,000.00', '80.00000000', '12.50']);
+    assert.deepEqual(result.raw, {
+      title: '原始表', heads: ['文件名', '导入时间', '处理状态', '操作'], count: '共 2 个文件',
+      rows: [['PS-000002.xlsx', '2026-09-11 08:00:00', '待制单'], ['PS-000001.csv', '2026-09-10 09:00:00', '已制单']],
+      actions: ['查看', '另存为', '删除'], importDisabled: true
+    });
+    assert.deepEqual(result.backToResults, { searchValue: 'SELLER-1', request: { query: 'SELLER-1', offset: 0, limit: 500 } });
+    assert.equal(result.closed.dialogs, 0);
+    assert.ok(result.closed.stateReads >= 2, '关闭数据管理后重读主面板状态');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds 数据管理：原始表查看 / 另存为 / 删除（确认里写明一并删除的关联表行数）；原始表导出先选日期区间', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      ai.controller.commands.openDataManager({ initialSection: 'raw' });
+      await ai.settle();
+      const manager = ai.top().querySelector('[role="dialog"]');
+      const rowButton = (fileId, action) => manager.querySelector('[data-raw-action="' + action + '"][data-file-id="' + fileId + '"]');
+      // 主进程拒绝这次读取（不是返回失败结果）时也要给出原因。
+      const readRawFile = ai.api.getRawFile;
+      ai.api.getRawFile = () => Promise.reject(new Error('等待资源超时'));
+      rowButton(1, 'view').click();
+      await ai.settle();
+      out.viewRejected = { title: ai.title(), text: ai.text(), stack: ai.root.children.length };
+      ai.click('confirm');
+      await ai.settle();
+      ai.api.getRawFile = readRawFile;
+
+      rowButton(1, 'view').click();
+      await ai.settle();
+      out.viewNote = ai.top().querySelector('.amazon-inbounds-view-note').textContent;
+      out.view = { title: ai.title(), request: ai.last('getRawFile'), heads: [...ai.top().querySelectorAll('thead th')].map((cell) => cell.textContent),
+        cells: [...ai.top().querySelectorAll('tbody tr:first-child td')].map((cell) => cell.textContent), stack: ai.root.children.length };
+      ai.click('return');
+      await ai.settle();
+
+      rowButton(1, 'save').click();
+      await ai.settle();
+      out.saved = { request: ai.last('saveRawFile'), title: ai.title(), text: ai.text() };
+      ai.click('confirm');
+      await ai.settle();
+
+      rowButton(1, 'delete').click();
+      await ai.settle();
+      out.deleteAsk = { title: ai.title(), text: ai.text(), buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent),
+        returnDisabled: manager.querySelector('[data-action="return"]').disabled };
+      ai.click('cancel');
+      await ai.settle();
+      out.deleteCancelled = ai.count('deleteRawFile');
+      rowButton(1, 'delete').click();
+      await ai.settle();
+      ai.click('confirm');
+      await ai.settle();
+      out.deleted = { request: ai.last('deleteRawFile'), title: ai.title(), text: ai.text() };
+      ai.click('confirm');
+      await ai.settle();
+      out.afterDelete = { files: [...manager.querySelectorAll('tbody tr td:first-child')].map((cell) => cell.textContent), lists: ai.count('listRawFiles') };
+
+      manager.querySelector('[data-action="export"]').click();
+      await ai.settle();
+      out.range = { title: ai.title(), start: ai.top().querySelector('[data-field="start"]').value, end: ai.top().querySelector('[data-field="end"]').value,
+        buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent), exported: ai.count('exportData') };
+      ai.top().querySelector('[data-field="start"]').value = '2026-09-12';
+      ai.click('confirm');
+      out.rangeError = ai.top().querySelector('[data-role="error"]').textContent;
+      ai.top().querySelector('[data-field="start"]').value = '2026-09-01';
+      ai.click('confirm');
+      await ai.settle();
+      out.exported = { request: ai.last('exportData'), title: ai.title() };
+      ai.click('confirm');
+      await ai.settle();
+      manager.querySelector('[data-action="export"]').click();
+      await ai.settle();
+      ai.click('cancel');
+      await ai.settle();
+      out.rangeCancelled = { exported: ai.count('exportData'), top: ai.title() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.viewRejected.title, '无法查看');
+    assert.match(result.viewRejected.text, /等待资源超时/);
+    assert.equal(result.viewRejected.stack, 2);
+    // 主进程只送来前若干行（这里 1 行），总行数按文件记录的 21 行显示。
+    assert.equal(result.viewNote, '共 21 行，这里显示前 1 行；完整内容请用【另存为】查看。');
+    assert.equal(result.view.title, 'PS-000001.csv');
+    assert.deepEqual(result.view.request, { fileId: 1 });
+    assert.deepEqual(result.view.heads, ['0', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber', '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On']);
+    assert.deepEqual(result.view.cells, ['1', '店铺', 'SELLER-1', 'ST-1', 'SH-1', '1000.5', 'Tester', 'Sep  5 2026  5:32AM']);
+    assert.equal(result.view.stack, 2);
+    assert.deepEqual(result.saved.request, { fileId: 1 });
+    assert.equal(result.saved.title, '另存为完成');
+    assert.match(result.saved.text, /已保存 21 行：PS-000001\.xlsx/);
+    assert.equal(result.deleteAsk.title, '删除原始表');
+    assert.match(result.deleteAsk.text, /确认删除原始表「PS-000001\.csv」（21 行）？/);
+    assert.match(result.deleteAsk.text, /由它制单生成的 21 行关联表数据会一并删除，结果表随之减少 21 行/);
+    assert.match(result.deleteAsk.text, /删除后不可恢复/);
+    assert.deepEqual(result.deleteAsk.buttons, ['删除', '取消']);
+    assert.equal(result.deleteAsk.returnDisabled, true);
+    assert.equal(result.deleteCancelled, 0);
+    assert.deepEqual(result.deleted.request, { fileId: 1, expectedRevision: 3 });
+    assert.equal(result.deleted.title, '删除完成');
+    assert.match(result.deleted.text, /已删除原始表「PS-000001\.csv」21 行，一并删除关联表 21 行/);
+    assert.deepEqual(result.afterDelete.files, ['PS-000002.xlsx']);
+    assert.ok(result.afterDelete.lists >= 2);
+    assert.deepEqual(result.range, { title: '导出原始表', start: '2026-09-11', end: '2026-09-11', buttons: ['确认', '取消'], exported: 0 });
+    assert.equal(result.rangeError, '开始日期不能晚于结束日期');
+    assert.deepEqual(result.exported, { request: { section: 'raw', startDate: '2026-09-01', endDate: '2026-09-11' }, title: '导出完成' });
+    assert.deepEqual(result.rangeCancelled, { exported: 1, top: '数据管理' });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('Amazon Inbounds 数据管理：结果表 / 关联表导出全量；关联表【导入】先出确认页，取消放弃预检，确认后刷新并同步结果表', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      ai.controller.commands.openDataManager();
+      await ai.settle();
+      const manager = ai.top().querySelector('[role="dialog"]');
+      manager.querySelector('[data-action="export"]').click();
+      await ai.settle();
+      out.resultExport = { request: ai.last('exportData'), text: ai.text() };
+      ai.click('confirm');
+      manager.querySelector('[data-section="links"]').click();
+      await ai.settle();
+      manager.querySelector('[data-action="export"]').click();
+      await ai.settle();
+      out.linkExport = { request: ai.last('exportData'), text: ai.text() };
+      ai.click('confirm');
+      await ai.settle();
+
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      out.confirmPage = { title: ai.title(), text: ai.text(), buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent),
+        committed: ai.count('commitLinkImport'), sectionLocked: manager.querySelector('[data-action="return"]').disabled };
+      manager.querySelector('[data-section="results"]').click();
+      out.sectionWhileBusy = manager.querySelector('[data-role="manager-title"]').textContent;
+      ai.click('cancel');
+      await ai.settle();
+      out.cancelled = { discard: ai.last('discardLinkImport'), committed: ai.count('commitLinkImport') };
+
+      const listsBefore = ai.count('listLinks');
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      ai.click('confirm');
+      await ai.settle();
+      out.committed = { request: ai.last('commitLinkImport'), title: ai.title(), text: ai.text(), reloaded: ai.count('listLinks') - listsBefore };
+      ai.click('confirm');
+      await ai.settle();
+
+      ai.results.prepareLinkImport = [
+        { status: 'success', changed: false, fileName: '关联表.xlsx', summary: { unchanged: 1200 } },
+        { status: 'failed', message: '关联表校验未通过：关联表.xlsx', detailLines: ['第 2 行：StoreName 为空'] },
+        { status: 'cancelled' }
+      ];
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      out.unchanged = { title: ai.title(), text: ai.text() };
+      ai.click('confirm');
+      await ai.settle();
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      out.invalid = { title: ai.title(), text: ai.text(), committed: ai.count('commitLinkImport') };
+      ai.click('confirm');
+      await ai.settle();
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      out.pickCancelled = { top: ai.title(), importDisabled: manager.querySelector('[data-action="import-links"]').disabled };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.resultExport.request, { section: 'results' });
+    assert.match(result.resultExport.text, /已导出结果表 1200 行：export\.xlsx/);
+    assert.deepEqual(result.linkExport.request, { section: 'links' });
+    assert.match(result.linkExport.text, /已导出关联表 1200 行/);
+    assert.equal(result.confirmPage.title, '确认导入关联表');
+    assert.match(result.confirmPage.text, /用「关联表\.xlsx」替换现有关联表/);
+    assert.match(result.confirmPage.text, /新增 1 行，修改 2 行，删除 2 行，不变 1196 行/);
+    assert.match(result.confirmPage.text, /关联表与结果表：1200 行 → 1199 行/);
+    assert.match(result.confirmPage.text, /有 3 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，将按文件里的值保存/);
+    assert.deepEqual(result.confirmPage.buttons, ['确认', '取消']);
+    assert.deepEqual([result.confirmPage.committed, result.confirmPage.sectionLocked, result.sectionWhileBusy], [0, true, '关联表']);
+    assert.deepEqual(result.cancelled, { discard: 'link-1', committed: 0 });
+    assert.deepEqual(result.committed.request, { importToken: 'link-1' });
+    assert.equal(result.committed.title, '导入完成');
+    assert.match(result.committed.text, /新增 1 行，修改 2 行，删除 2 行；结果表已同步/);
+    assert.equal(result.committed.reloaded, 1);
+    assert.equal(result.unchanged.title, '没有变化');
+    assert.match(result.unchanged.text, /与现有关联表完全一致（1200 行），无需导入/);
+    assert.equal(result.invalid.title, '导入失败');
+    assert.match(result.invalid.text, /第 2 行：StoreName 为空/);
+    assert.equal(result.invalid.committed, 1);
+    assert.deepEqual(result.pickCancelled, { top: '数据管理', importDisabled: false });
+    assert.deepEqual(result.errors, []);
+  });
+};

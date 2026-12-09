@@ -1,0 +1,499 @@
+/* v3.2.26：Amazon Inbounds单管理。
+   弹窗用通用弹窗骨架（.modal-card / .dialog-header / .table-wrapper / .data-table / .dialog-actions），
+   观感与资金对账数据处理的「链接表管理」一致；这里只放本模块新增的样式，须排在 styles-gemini-extra.css 之后。 */
+#amazonInboundsStatusBox[data-tone="warning"] {
+  color: var(--warning, #8a5a00);
+  border-color: rgba(178, 116, 0, 0.42);
+}
+
+/* 导出完成的提示里带文件名，没有空格的长文件名也要能换行。 */
+#amazonInboundsStatusBox .status-box-text {
+  overflow-wrap: anywhere;
+}
+
+.amazon-inbounds-board .pending-action-pair > button {
+  width: 140px;
+  min-width: 140px;
+  flex: 0 0 140px;
+}
+
+/* —— 弹窗卡片：标题栏、正文、底栏三段，正文与标题、按钮同为 28px 左右内边距 —— */
+.amazon-inbounds-card {
+  width: min(100%, 520px);
+}
+
+.amazon-inbounds-card .dialog-header,
+.amazon-inbounds-card .dialog-actions {
+  flex: 0 0 auto;
+}
+
+/* 标题可能是文件名：占满剩余宽度并允许换行，不把关闭按钮挤出去。 */
+.amazon-inbounds-card .dialog-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.amazon-inbounds-card .icon-close {
+  flex: 0 0 auto;
+}
+
+.amazon-inbounds-dialog-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 28px 22px;
+  color: var(--text, #1f1f1f);
+  font-size: 15px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.amazon-inbounds-dialog-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* 两步弹窗的一步：正文 + 底栏。 */
+.amazon-inbounds-step {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.amazon-inbounds-step[hidden] {
+  display: none;
+}
+
+.amazon-inbounds-message {
+  margin: 0 0 14px;
+}
+
+/* 换行时不在末行只留一两个字。 */
+.amazon-inbounds-message,
+.amazon-inbounds-detail-list li,
+.amazon-inbounds-warning {
+  text-wrap: pretty;
+}
+
+.amazon-inbounds-message[data-tone="error"] {
+  color: var(--danger, #b82d3a);
+}
+
+.amazon-inbounds-message[data-tone="success"] {
+  color: var(--success, #207342);
+}
+
+.amazon-inbounds-message[data-tone="warning"] {
+  color: var(--warning, #946000);
+}
+
+/* 明细（文件、行号、要点）：内容多时在框内滚动，不把弹窗撑出窗口。 */
+.amazon-inbounds-detail-list {
+  max-height: 240px;
+  margin: 0 0 14px;
+  padding: 12px 16px 12px 34px;
+  overflow-y: auto;
+  border: 1px solid var(--line-soft, #ececec);
+  border-radius: var(--radius-md, 16px);
+  background: var(--bg-soft, #f8fafd);
+  color: var(--muted, #5f6368);
+  font-size: 13px;
+  line-height: 1.7;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
+}
+
+.amazon-inbounds-warning {
+  margin: 0 0 14px;
+  padding: 10px 16px;
+  border: 1px solid var(--warning-border, #efdcad);
+  border-radius: var(--radius-md, 16px);
+  background: var(--warning-soft, #fff7e6);
+  color: var(--warning, #946000);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.amazon-inbounds-input {
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding: 0 18px;
+  border: 1px solid var(--line-strong, #d9d9d9);
+  border-radius: var(--pill, 999px);
+  background: var(--input, var(--panel, #fff));
+  color: var(--text, #1f1f1f);
+  font: inherit;
+  font-size: 15px;
+  letter-spacing: 0;
+}
+
+.amazon-inbounds-input:focus,
+.amazon-inbounds-search:focus {
+  outline: 2px solid var(--primary-soft, #d3e3fd);
+  border-color: var(--primary, #0b57d0);
+}
+
+:root[data-theme="dark"] .amazon-inbounds-input {
+  color-scheme: dark;
+}
+
+.amazon-inbounds-field-error {
+  margin: 10px 0 0;
+  color: var(--danger, #b82d3a);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* —— 置入汇率 / 请确认汇率 —— */
+.amazon-inbounds-fx-summary,
+.amazon-inbounds-fx-note,
+.amazon-inbounds-view-note {
+  margin: 0 0 16px;
+  color: var(--muted, #5f6368);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.amazon-inbounds-fx-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+  color: var(--text, #1f1f1f);
+  font-size: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.amazon-inbounds-fx-field .amazon-inbounds-input {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.amazon-inbounds-fx-confirm {
+  margin: 0 0 16px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md, 16px);
+  background: var(--bg-soft, #f8fafd);
+  color: var(--text, #1f1f1f);
+  font-size: 16px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+.amazon-inbounds-fx-confirm strong {
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* —— 原始表【导出】的日期区间 —— */
+.amazon-inbounds-range-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.amazon-inbounds-range-fields label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted, #5f6368);
+  font-size: 13px;
+}
+
+/* —— 表格：圆角外框，表头固定，内容在框内上下、左右滚动 —— */
+.amazon-inbounds-table-wrap {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--line-soft, #ececec);
+  border-radius: var(--radius-md, 16px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
+}
+
+/* 列名与模板一致，不转大写。 */
+.amazon-inbounds-table-wrap .data-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 12px 16px;
+  border-bottom: 0;
+  box-shadow: inset 0 -1px 0 var(--line-soft, #ececec);
+  background: var(--bg-soft, #f8fafd);
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+.amazon-inbounds-table-wrap .data-table tbody td {
+  padding: 11px 16px;
+  font-size: 13px;
+}
+
+.amazon-inbounds-table th,
+.amazon-inbounds-table td {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.amazon-inbounds-table td {
+  font-variant-numeric: tabular-nums;
+}
+
+.amazon-inbounds-table-wrap .data-table .number {
+  text-align: right;
+}
+
+.amazon-inbounds-result-table {
+  min-width: 520px;
+}
+
+/* 原始表文件列表：后三列定宽，文件名占剩余宽度并换行。 */
+.amazon-inbounds-raw-table {
+  min-width: 620px;
+  table-layout: fixed;
+}
+
+.amazon-inbounds-raw-table th:nth-child(2) { width: 188px; }
+.amazon-inbounds-raw-table th:nth-child(3) { width: 124px; }
+.amazon-inbounds-raw-table th:nth-child(4) { width: 196px; }
+
+.amazon-inbounds-raw-table td {
+  vertical-align: middle;
+}
+
+/* 处理状态：表头文字与下方的状态胶囊都在列内居中，两者中心对齐。 */
+.amazon-inbounds-raw-table th:nth-child(3),
+.amazon-inbounds-raw-table td:nth-child(3) {
+  text-align: center;
+}
+
+.amazon-inbounds-file-name {
+  overflow-wrap: anywhere;
+}
+
+.amazon-inbounds-row-actions {
+  white-space: nowrap;
+}
+
+.amazon-inbounds-row-actions .text-action {
+  color: var(--primary, #0b57d0);
+}
+
+.amazon-inbounds-row-actions .text-action:first-child {
+  margin-left: -8px;
+}
+
+.amazon-inbounds-row-actions .text-action.danger {
+  color: var(--danger, #b82d3a);
+}
+
+.amazon-inbounds-state {
+  display: inline-block;
+  padding: 3px 12px;
+  border-radius: var(--pill, 999px);
+  background: var(--chip-bg, #f0f4f9);
+  color: var(--muted, #5f6368);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.amazon-inbounds-state[data-state="linked"] {
+  background: var(--success-soft, #e6f4ea);
+  color: var(--success, #207342);
+}
+
+.amazon-inbounds-state[data-state="pending"] {
+  background: var(--warning-soft, #fff7e6);
+  color: var(--warning, #946000);
+}
+
+.amazon-inbounds-empty,
+.amazon-inbounds-loading,
+.amazon-inbounds-load-error {
+  padding: 48px 16px;
+  border: 1px dashed var(--line, #e3e3e3);
+  border-radius: var(--radius-md, 16px);
+  color: var(--muted, #5f6368);
+  font-size: 14px;
+  line-height: 1.6;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.amazon-inbounds-load-error p {
+  margin: 0 0 14px;
+  color: var(--danger, #b82d3a);
+}
+
+/* —— 原始表【查看】 —— */
+.amazon-inbounds-view-card {
+  width: min(94vw, 1120px);
+  max-height: min(86vh, 760px);
+}
+
+.amazon-inbounds-view-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.amazon-inbounds-view-body .amazon-inbounds-view-note {
+  flex: 0 0 auto;
+  margin-bottom: 12px;
+}
+
+/* —— 数据管理：左侧三栏导航，右侧工具栏 + 表格，底栏通栏 —— */
+.amazon-inbounds-manager-card {
+  width: min(94vw, 1180px);
+  height: min(86vh, 760px);
+}
+
+.amazon-inbounds-manager-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.amazon-inbounds-manager-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 12px;
+  overflow-y: auto;
+  border-right: 1px solid var(--line-soft, #ececec);
+  background: var(--bg-soft, #f8fafd);
+}
+
+.amazon-inbounds-nav-item {
+  flex: 0 0 auto;
+  width: 100%;
+  height: 42px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--pill, 999px);
+  background: transparent;
+  color: var(--muted, #5f6368);
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  letter-spacing: 0;
+  text-align: left;
+}
+
+.amazon-inbounds-nav-item:hover {
+  background: var(--chip-bg, #f0f4f9);
+  color: var(--text, #1f1f1f);
+}
+
+.amazon-inbounds-nav-item.active {
+  background: var(--chip-active-bg, #d3e3fd);
+  color: var(--chip-active-text, #164caa);
+  font-weight: 600;
+}
+
+.amazon-inbounds-manager-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 24px 20px;
+}
+
+.amazon-inbounds-manager-toolbar {
+  flex: 0 0 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+/* 栏目名与下方表格第一列的文字左对齐：表格外框 1px + 单元格左内边距 16px。 */
+.amazon-inbounds-manager-toolbar h3 {
+  flex: 0 0 auto;
+  margin: 0 0 0 17px;
+  color: var(--text, #1f1f1f);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.amazon-inbounds-manager-tools {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.amazon-inbounds-count {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted, #5f6368);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amazon-inbounds-search {
+  flex: 0 0 auto;
+  width: 240px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong, #d9d9d9);
+  border-radius: var(--pill, 999px);
+  background: var(--input, var(--panel, #fff));
+  color: var(--text, #1f1f1f);
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+
+.amazon-inbounds-search:disabled {
+  opacity: 0.6;
+}
+
+.amazon-inbounds-manager-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.amazon-inbounds-footer-spacer {
+  flex: 1 1 auto;
+}
+
+/* 底栏底色与禁用按钮的底色接近：【导入】不可用时仍保留胶囊外形。 */
+.amazon-inbounds-manager-footer .primary-btn:disabled {
+  border-color: var(--line-soft, #ececec);
+  background: var(--panel, #fff);
+}
+
+@media (max-width: 820px) {
+  .amazon-inbounds-manager-layout {
+    grid-template-columns: 128px minmax(0, 1fr);
+  }
+
+  .amazon-inbounds-manager-pane {
+    padding: 14px 16px 16px;
+  }
+
+  .amazon-inbounds-search {
+    width: 160px;
+  }
+}

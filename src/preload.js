@@ -205,6 +205,26 @@ contextBridge.exposeInMainWorld('desktopApi', {
       return () => ipcRenderer.removeListener('bank-accounts:changed', wrapped);
     }
   },
+  // v3.2.26 Amazon Inbounds单管理：导入原始表 → 置入汇率制单 → 导出本批结果表；数据管理三栏的查询、导出与回导关联表。
+  amazonInbounds: {
+    getState: () => ipcRenderer.invoke('amazonInbounds:state'),
+    prepareImport: () => ipcRenderer.invoke('amazonInbounds:import:prepare'),
+    discardImport: (token) => ipcRenderer.invoke('amazonInbounds:import:discard', token),
+    commitImport: (payload) => ipcRenderer.invoke('amazonInbounds:import:commit', payload),
+    preflightRun: (payload) => ipcRenderer.invoke('amazonInbounds:run:preflight', payload),
+    run: (payload) => ipcRenderer.invoke('amazonInbounds:run', payload),
+    exportResult: () => ipcRenderer.invoke('amazonInbounds:export:result'),
+    listResults: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-results', payload),
+    listLinks: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-links', payload),
+    listRawFiles: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-raw-files', payload),
+    getRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:get-raw-file', payload),
+    saveRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:save-raw-file', payload),
+    deleteRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:delete-raw-file', payload),
+    exportData: (payload) => ipcRenderer.invoke('amazonInbounds:data:export', payload),
+    prepareLinkImport: () => ipcRenderer.invoke('amazonInbounds:data:link-import:prepare'),
+    discardLinkImport: (token) => ipcRenderer.invoke('amazonInbounds:data:link-import:discard', token),
+    commitLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:commit', payload)
+  },
   errors: {
     exportLast: () => ipcRenderer.invoke('error:export-last')
   },

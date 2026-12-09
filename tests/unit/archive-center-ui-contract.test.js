@@ -148,8 +148,8 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const modulesStart = renderer.indexOf('const MODULES = Object.freeze({');
     const modulesEnd = renderer.indexOf('const RENDERER_STARTUP_MARKS', modulesStart);
     const modulesSource = renderer.slice(modulesStart, modulesEnd);
-    // v3.2.20：四个对账模块下线，主模块清单 13 → 9。
-    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 9);
+    // v3.2.20：四个对账模块下线，主模块清单 13 → 9；v3.2.26：新增 Amazon Inbounds单管理，9 → 10。
+    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 10);
     assert.doesNotMatch(modulesSource, /id:\s*'archive-center'/);
     const archiveModulesStart = renderer.indexOf('const archiveModules = new Map(');
     const archiveModulesEnd = renderer.indexOf('const archiveState = {', archiveModulesStart);
@@ -262,8 +262,9 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const visibleScopeIds = listVisibleArchiveScopes().map((scope) => scope.id);
     for (const moduleId of rendererIds) assert.equal(visibleScopeIds.includes(moduleId), false, moduleId);
     // 筛选项与预览用的期限模块清单都经由排除后的清单构造，不再直接遍历主菜单模块。
+    //   存档的模块筛选另外排除不接存档中心的 Amazon Inbounds单管理，所以按展开调用点计数。
     const settingsDialog = read('src/renderer/dialogs/app-settings.js');
-    assert.equal((settingsDialog.match(/listArchiveVisibleModules\(\)\.map/g) || []).length, 2);
+    assert.equal((settingsDialog.match(/\.\.\.listArchiveVisibleModules\(\)/g) || []).length, 2);
     assert.equal((settingsDialog.match(/Object\.values\(MODULES\)\.map/g) || []).length, 0);
   });
 

@@ -3642,6 +3642,107 @@ function ensureBankAccountSnapshotSupport(db) {
 // v3.2.25 Billflow 自动化：银行对照表（银行代码 → 网银账单渠道 / 普通模板，一个银行代码可对多行）。
 //   owner_kind 为 channel / template，与余额管理的归属表示一致；不建外键（两类归属共用一列），
 //   渠道 / 模板被删除后该行在读取时判为失效。纯新增表，幂等。
+// v3.2.26：Amazon Inbounds单管理的长期台账（原始表文件与行、制单运行记录、关联表、关联表变更留痕）。
+//   结果表由关联表派生，不单独建表；amazon_inbounds_state 为单行修订号，每次写入加 1，用于界面预检后的过期判定。
+//   金额、汇率、USD 以十进制文本保存；Batch # 为 6 位数字文本，全表唯一。纯新增表，幂等。
+function ensureAmazonInboundsSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      revision INTEGER NOT NULL CHECK (revision >= 0)
+    );
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_raw_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_name TEXT NOT NULL,
+      imported_at TEXT NOT NULL,
+      row_count INTEGER NOT NULL CHECK (row_count >= 1),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'linked'))
+    );
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_raw_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id INTEGER NOT NULL,
+      ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+      seq_text TEXT NOT NULL DEFAULT '',
+      store_name TEXT NOT NULL,
+      amazon_seller_id TEXT NOT NULL,
+      statement_number TEXT NOT NULL,
+      shipment_number TEXT NOT NULL,
+      payable_inr TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_on_text TEXT NOT NULL,
+      approved_on TEXT NOT NULL,
+      fingerprint TEXT NOT NULL UNIQUE
+    );
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_raw_rows_file
+      ON amazon_inbounds_raw_rows(file_id, ordinal);
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (kind IN ('run', 'remake')),
+      fx_rate TEXT NOT NULL,
+      ref TEXT NOT NULL,
+      row_count INTEGER NOT NULL CHECK (row_count >= 1),
+      batch_from TEXT NOT NULL,
+      batch_to TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_link_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_no TEXT NOT NULL UNIQUE CHECK (length(batch_no) = 6 AND batch_no NOT GLOB '*[^0-9]*'),
+      file_name TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      amazon_seller_id TEXT NOT NULL,
+      statement_number TEXT NOT NULL,
+      shipment_number TEXT NOT NULL,
+      payable_inr TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_on TEXT NOT NULL,
+      fx_rate TEXT NOT NULL,
+      usd TEXT NOT NULL,
+      seller_id TEXT NOT NULL,
+      ref TEXT NOT NULL CHECK (length(ref) = 8 AND ref NOT GLOB '*[^0-9]*'),
+      raw_row_id INTEGER,
+      raw_file_id INTEGER,
+      run_id INTEGER,
+      updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_row
+      ON amazon_inbounds_link_rows(raw_row_id) WHERE raw_row_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_file
+      ON amazon_inbounds_link_rows(raw_file_id);
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_run
+      ON amazon_inbounds_link_rows(run_id);
+    CREATE TABLE IF NOT EXISTS amazon_inbounds_link_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      operation TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      batch_no TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      raw_row_id INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_history_batch
+      ON amazon_inbounds_link_history(batch_no, id);
+  `);
+  // raw_row_id：快照里那一行当时挂的原始行，用来把之前从关联表删掉的行认回原始行。开发期间建过旧表的库补上这一列。
+  //   加列与回填放在同一个事务里：只加了列、没回填就中断的话，下次启动看到列已存在会跳过回填。
+  if (!hasColumn(db, 'amazon_inbounds_link_history', 'raw_row_id')) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        ALTER TABLE amazon_inbounds_link_history ADD COLUMN raw_row_id INTEGER;
+        UPDATE amazon_inbounds_link_history SET raw_row_id = json_extract(snapshot_json, '$.rawRowId');
+      `);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_history_raw_row
+      ON amazon_inbounds_link_history(raw_row_id, id);
+  `);
+}
+
 function ensureAutomationInstitutionBindingSupport(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS automation_institution_bindings (
@@ -3659,6 +3760,7 @@ function ensureAutomationInstitutionBindingSupport(db) {
 }
 
 module.exports = {
+  ensureAmazonInboundsSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,

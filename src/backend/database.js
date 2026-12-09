@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
+  ensureAmazonInboundsSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
@@ -103,6 +104,7 @@ const duplicateInboundMatchRunRepository = require('./database/duplicate-inbound
 const templateResourceRepository = require('./database/template-resource-repository');
 const bankAccountRepository = require('./database/bank-account-repository');
 const automationBindingRepository = require('./database/automation-binding-repository');
+const amazonInboundsRepository = require('./database/amazon-inbounds-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
@@ -484,6 +486,8 @@ class AppDatabase {
       this.ensureBankAccountSnapshotSupport();
       // v3.2.25：Billflow 自动化的银行对照表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureAutomationInstitutionBindingSupport();
+      // v3.2.26：Amazon Inbounds单管理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureAmazonInboundsSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -1642,6 +1646,91 @@ class AppDatabase {
 
   ensureAutomationInstitutionBindingSupport() {
     return ensureAutomationInstitutionBindingSupport(this.db);
+  }
+
+  ensureAmazonInboundsSupport() {
+    return ensureAmazonInboundsSupport(this.db);
+  }
+
+  // v3.2.26：Amazon Inbounds单管理仓储 facade（原始表、制单运行、关联表；结果表由关联表派生）
+  amazonInboundsOverview() {
+    return amazonInboundsRepository.getOverview(this.db);
+  }
+
+  amazonInboundsFindRawRowsByFingerprints(payload) {
+    return amazonInboundsRepository.findRawRowsByFingerprints(this.db, payload);
+  }
+
+  amazonInboundsInsertRawFiles(payload) {
+    return amazonInboundsRepository.insertRawFiles(this.db, payload);
+  }
+
+  amazonInboundsListPendingRawRows() {
+    return amazonInboundsRepository.listPendingRawRows(this.db);
+  }
+
+  amazonInboundsListRemakeItems(payload) {
+    return amazonInboundsRepository.listRemakeItems(this.db, payload);
+  }
+
+  amazonInboundsApplyRun(payload) {
+    return amazonInboundsRepository.applyRun(this.db, payload);
+  }
+
+  amazonInboundsGetRun(payload) {
+    return amazonInboundsRepository.getRun(this.db, payload);
+  }
+
+  amazonInboundsListLinkRows(payload) {
+    return amazonInboundsRepository.listLinkRows(this.db, payload);
+  }
+
+  amazonInboundsListLinkRowsByIds(payload) {
+    return amazonInboundsRepository.listLinkRowsByIds(this.db, payload);
+  }
+
+  amazonInboundsCountLinkRowsByRun(payload) {
+    return amazonInboundsRepository.countLinkRowsByRun(this.db, payload);
+  }
+
+  amazonInboundsListDetachedRawRows() {
+    return amazonInboundsRepository.listDetachedRawRows(this.db);
+  }
+
+  amazonInboundsListFormerLinkWritings() {
+    return amazonInboundsRepository.listFormerLinkWritings(this.db);
+  }
+
+  amazonInboundsListAllLinkRows() {
+    return amazonInboundsRepository.listAllLinkRows(this.db);
+  }
+
+  amazonInboundsListLinkRowsByRun(payload) {
+    return amazonInboundsRepository.listLinkRowsByRun(this.db, payload);
+  }
+
+  amazonInboundsListRawFiles(payload) {
+    return amazonInboundsRepository.listRawFiles(this.db, payload);
+  }
+
+  amazonInboundsGetRawFile(payload, options) {
+    return amazonInboundsRepository.getRawFile(this.db, payload, options);
+  }
+
+  amazonInboundsSummarizeRawFilesByImportedDate(payload) {
+    return amazonInboundsRepository.summarizeRawFilesByImportedDate(this.db, payload);
+  }
+
+  amazonInboundsListRawFilesByImportedDate(payload) {
+    return amazonInboundsRepository.listRawFilesByImportedDate(this.db, payload);
+  }
+
+  amazonInboundsDeleteRawFile(payload) {
+    return amazonInboundsRepository.deleteRawFile(this.db, payload);
+  }
+
+  amazonInboundsReplaceLinkRows(payload) {
+    return amazonInboundsRepository.replaceLinkRows(this.db, payload);
   }
 
   // v3.2.25：Billflow 自动化的银行对照表 facade（银行代码 → 网银账单渠道 / 普通模板）

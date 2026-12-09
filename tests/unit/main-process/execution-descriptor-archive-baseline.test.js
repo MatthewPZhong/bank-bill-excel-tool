@@ -80,6 +80,17 @@ const activeAuthority = Object.freeze({
   legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isInactiveAction(actionKey))
 });
 const newPreparationPolicies = [
+  // v3.2.26 Amazon Inbounds单管理：状态与数据管理查询、选文件比对与放弃、置入汇率前的制单概况
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:get-raw-file', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:link-import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:link-import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-links', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-raw-files', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-results', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:run:preflight', excludeReason: 'preview-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
   { batchPolicy: 'exclude', channel: 'automation:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -145,7 +156,15 @@ const newSupportActions = [
   { channel: 'automation:save-bindings', kind: 'support-action', reason: 'automation-settings' },
   { channel: 'template:update-headers', kind: 'support-action', reason: 'statement-template' },
   // v3.2.18 映射关系管理【特征值管理】：保存 / 删除模板特征值
-  { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' }
+  { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' },
+  // v3.2.26 Amazon Inbounds单管理：原始表入库、制单、删除原始表、回导关联表（主库写入、无文件）；三类用户另存导出
+  { channel: 'amazonInbounds:import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:run', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:data:delete-raw-file', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:data:link-import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:export:result', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'amazonInbounds:data:save-raw-file', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'amazonInbounds:data:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -259,9 +278,9 @@ test('v3.2.26 已清空的平盘 23 个基线 channel 与 2 个 action 全部移
 test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
-  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 199 项（167 + 基线后新增 32）。
+  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 209 项（167 + 基线后新增 42）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 199);
+  assert.equal(policies.length, 209);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

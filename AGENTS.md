@@ -84,6 +84,7 @@
 - [设置 → 账户管理](src/main-process/bank-accounts/README.md)：清结算银行账户表的存放、导入/导出、对外只读接口与验证入口。
 - [网银账单「余额校验」模式](src/main-process/balance-check/README.md)：余额账单与余额管理记录的比对与补入口径、IPC 登记与验证入口。
 - [Billflow 自动化对接](src/main-process/billflow-automation/README.md)：设置 → AI设置的启用开关与银行对照、交换目录的任务处理、无交易结转与回滚口径、验证入口。
+- [Amazon Inbounds单管理](src/main-process/amazon-inbounds/README.md)：原始表导入比对、置入汇率制单与重新制单、Batch # 与 USD 口径、数据管理三栏与回导关联表、IPC 登记与验证入口。
 
 - G7 执行与归档静态装配：[execution-descriptors/README.md](src/main-process/execution-descriptors/README.md)。
 

@@ -91,6 +91,11 @@ const MODULES = Object.freeze({
   vccFinancialOp: {
     id: 'vcc-financial-op',
     name: 'VCC财务OP校验'
+  },
+  // v3.2.26：Amazon Inbounds单管理（id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  amazonInbounds: {
+    id: 'amazon-inbounds',
+    name: 'Amazon Inbounds单管理'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -348,6 +353,7 @@ const elements = {
   vccOpCalcShowBalanceBtn: document.getElementById('vccOpCalcShowBalanceBtn'),
   vccOpCalcStatusBox: document.getElementById('vccOpCalcStatusBox'),
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
+  amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -509,6 +515,9 @@ function initializeDomainControllers(info) {
     api: window.desktopApi.vccFinancialOp, panel: elements.vccFinancialOpModulePanel, modalHost,
     differenceApi: window.__vccFinancialOpDifference, reviewProjection: window.__vccReviewProjection,
     previewEnabled: window.desktopApi.previewCapture === true
+  });
+  domainControllers.amazonInbounds = window.__amazonInboundsController.createAmazonInboundsController({
+    api: window.desktopApi.amazonInbounds, panel: elements.amazonInboundsModulePanel, modalHost
   });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
@@ -917,7 +926,8 @@ function getModuleRouter() {
         domainControllers.duplicateInbound),
       entry(MODULES.vccOpCalc, elements.vccOpCalcModulePanel,
         domainControllers.vccOpCalc),
-      entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp)
+      entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
+      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;

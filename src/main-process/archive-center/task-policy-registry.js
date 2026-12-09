@@ -121,6 +121,43 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'template:save-feature-filters',
     kind: 'support-action',
     reason: 'statement-template-feature-filter'
+  }),
+  // v3.2.26 Amazon Inbounds单管理：原始表入库、制单 / 重新制单、删除原始表、回导关联表（仅主库写入，不产生文件）；
+  //   本批结果表、原始表另存为、数据管理各栏导出为用户另存的 Excel。选文件与比对见 staging-preflight-only。
+  Object.freeze({
+    channel: 'amazonInbounds:import:commit',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:run',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:delete-raw-file',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:link-import:commit',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:export:result',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:save-raw-file',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -344,7 +381,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:run:adjustment-options',
     'vccFinancialOp:run:archived-months',
     'vccFinancialOp:run:get',
-    'vccFinancialOp:run:latest-archived'
+    'vccFinancialOp:run:latest-archived',
+    'amazonInbounds:state',
+    'amazonInbounds:data:list-results',
+    'amazonInbounds:data:list-links',
+    'amazonInbounds:data:list-raw-files',
+    'amazonInbounds:data:get-raw-file'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -364,7 +406,11 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'template-resources:prepare-import',
     'template:discard-import',
     'template:prepare-import',
-    'template:preview-header-update'
+    'template:preview-header-update',
+    'amazonInbounds:import:prepare',
+    'amazonInbounds:import:discard',
+    'amazonInbounds:data:link-import:prepare',
+    'amazonInbounds:data:link-import:discard'
   ]),
   'preview-only': Object.freeze([
     'file:extract-big-account-order',
@@ -374,7 +420,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:data-manager:delete-preview',
     'vccFinancialOp:data-manager:export-preview',
     'vccFinancialOp:run:preflight',
-    'vccFinancialOp:run:unarchive-preview'
+    'vccFinancialOp:run:unarchive-preview',
+    'amazonInbounds:run:preflight'
   ]),
   'cancel-active-task': Object.freeze([
     'toolbox:split:cancel-read',
