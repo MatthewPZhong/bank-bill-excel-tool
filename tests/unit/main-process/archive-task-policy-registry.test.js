@@ -29,6 +29,7 @@ const {
 
 const MAIN_PATH = path.join(__dirname, '..', '..', '..', 'src', 'main.js');
 const PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'preload.js');
+const ASSISTANT_PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'assistant', 'preload.js');
 const CONTROLLED_HELPERS = new Set([
   'trackedIpcHandle',
   'businessIpcHandle',
@@ -116,10 +117,12 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   // v3.2.25 Billflow 自动化：automation:get-settings / list-bindings / open-log / set-enabled（exclude 118 → 122）、
   //   automation:save-bindings（support 18 → 19）
   // v3.2.25 余额管理【导入余额】：balance-seed:import-preview（exclude 122 → 123）、balance-seed:import-apply（support 19 → 20）
-  assert.equal(actual.length, 241);
+  // v3.2.26 通用设置与 AI助手：general-settings:*（3）、ai-assistant:*（6）、assistant-window:get-config / send / cancel（3）
+  //   （exclude 123 → 135）
+  assert.equal(actual.length, 253);
   assert.equal(registry.channels('reserve').length, 46);
   assert.equal(registry.channels('no-file').length, 52);
-  assert.equal(registry.channels('exclude').length, 123);
+  assert.equal(registry.channels('exclude').length, 135);
   assert.equal(SUPPORT_ACTION_POLICIES.length, 20);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));
@@ -127,8 +130,17 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
 });
 
 test('preload 与 main 的业务和只读入口精确相等', () => {
+  // v3.2.26：AI助手浮窗是独立窗口，用自己的 preload；两个 preload 的通道互不相交，并集与 main 精确相等。
+  const mainPreload = [...new Set(literalInvocations(PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort();
+  const assistantPreload = [...new Set(literalInvocations(ASSISTANT_PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort();
+  assert.deepEqual(assistantPreload, [
+    'assistant-window:cancel',
+    'assistant-window:get-config',
+    'assistant-window:send'
+  ]);
+  assert.deepEqual(mainPreload.filter((channel) => assistantPreload.includes(channel)), []);
   assert.deepEqual(
-    [...new Set(literalInvocations(PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort(),
+    [...mainPreload, ...assistantPreload].sort(),
     [...new Set(mainIpcInventory().map((item) => item.channel))].sort()
   );
 });
@@ -238,15 +250,15 @@ test('46 file 与 52 no-file mutation 逐项显式分类且精确闭合', () => 
   const excludeChannels = new Set(excludeInventory);
   assert.equal(fileChannels.size, 46);
   assert.equal(noFileChannels.size, 52);
-  assert.equal(excludeInventory.length, 123);
-  assert.equal(excludeChannels.size, 123);
+  assert.equal(excludeInventory.length, 135);
+  assert.equal(excludeChannels.size, 135);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 123);
-  assert.equal(registry.list().length, 46 + 52 + 123);
+  assert.equal(registry.channels('exclude').length, 135);
+  assert.equal(registry.list().length, 46 + 52 + 135);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-lightness'));

@@ -66,6 +66,16 @@ const activeAuthority = Object.freeze({
   legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isRetiredAction(actionKey))
 });
 const newPreparationPolicies = [
+  // v3.2.26「设置 → AI设置 → AI助手」与 AI助手浮窗（独立窗口）：读写应用设置、发送 / 停止一轮对话
+  { batchPolicy: 'exclude', channel: 'ai-assistant:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:list-models', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:new-session', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:save-settings', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:set-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:set-gateway-key', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'assistant-window:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'assistant-window:get-config', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'assistant-window:send', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
   { batchPolicy: 'exclude', channel: 'automation:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -86,6 +96,10 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'channel:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17：补录余额「导入余额文件」只读预检
   { batchPolicy: 'exclude', channel: 'file:import-balance-seed-file', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.26「设置 → 通用设置」：开机自启动、开启应用后台
+  { batchPolicy: 'exclude', channel: 'general-settings:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'general-settings:set-background-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'general-settings:set-launch-at-login', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.18 设置 → 数据管理：链接表保留期限读取与保存（只写设置，清理由空闲任务执行）
   { batchPolicy: 'exclude', channel: 'linked-table:get-retention-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'linked-table:set-retention-days', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },

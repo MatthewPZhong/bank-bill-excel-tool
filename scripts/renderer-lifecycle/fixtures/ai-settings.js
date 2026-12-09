@@ -6,6 +6,18 @@ const acorn = require('acorn');
 
 // v3.2.25 设置 → AI设置（spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.1、§4.2）。
 //   真实设置弹窗、AI设置工厂与宿主；自动化 API 为受控替身（状态在内存中），不读写用户文件、不启动监听。
+// v3.2.26「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
+//   setup({ assistant: {...} }) 时才装配 AI助手 接口替身；不装配时页面与 v3.2.25 完全一致。
+const ASSISTANT_DEFAULTS = Object.freeze({
+  enabled: false, idleSeconds: 20, dotDiameter: 48, capsuleWidth: 420, provider: 'workbuddy',
+  workbuddyModel: '', workbuddySessionId: '', workbuddyCliPath: '', gatewayBaseUrl: '', gatewayModel: '',
+  hasGatewayApiKey: false, backgroundActive: true, encryptionAvailable: true
+});
+const ASSISTANT_LIMITS = Object.freeze({
+  idleSeconds: { min: 5, max: 600, defaultValue: 20 },
+  dotDiameter: { min: 32, max: 96, defaultValue: 48 },
+  capsuleWidth: { min: 280, max: 720, defaultValue: 420 }
+});
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const root = path.resolve(__dirname, '../../..');
   const renderer = fs.readFileSync(path.join(root, 'src/renderer.js'), 'utf8');
@@ -16,7 +28,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const escapeHtmlSource = renderer.slice(escapeHtmlNode.start, escapeHtmlNode.end);
   const modulesSource = renderer.slice(modulesNode.declarations[0].init.start, modulesNode.declarations[0].init.end);
 
-  async function setup({ enabled = false, bindings = [], hold = [], layoutOptions = null, open = true } = {}) {
+  async function setup({ enabled = false, bindings = [], hold = [], layoutOptions = null, open = true, assistant = null, models = [] } = {}) {
     await reset('<div id="modalRoot"></div>', layoutOptions ? { layout: layoutOptions } : undefined);
     await js(escapeHtmlSource + '\n;void 0;');
     await load('src/renderer/dialogs/toolbox.js');
@@ -56,6 +68,32 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         templates: { async list() { ai.calls.push(['templates.list']); return ai.clone(ai.templates); } },
         statementChannels: { async list() { ai.calls.push(['channels.list']); return ai.clone(ai.channels); } }
       };
+      // AI助手 接口替身；提醒的停留时长（3000ms）缩到 150ms，免得用例空等
+      ai.as = ${JSON.stringify(assistant ? { ...ASSISTANT_DEFAULTS, ...assistant } : null)};
+      if (ai.as) {
+        const realSetTimeout = window.setTimeout.bind(window);
+        window.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay === 3000 ? 150 : delay, ...rest);
+        ai.asModels = ${JSON.stringify(models)};
+        ai.asResults = { getSettings: [], setEnabled: [], saveSettings: [], setGatewayKey: [], newSession: [] };
+        ai.asPublic = () => ({ status: 'success', ...ai.clone(ai.as), limits: ${JSON.stringify(ASSISTANT_LIMITS)} });
+        ai.asCall = async (name, argument, apply) => {
+          ai.calls.push(['as.' + name, argument]);
+          if (ai.hold['as.' + name]) await ai.hold['as.' + name].promise;
+          const forced = ai.asResults[name].shift();
+          if (forced) { if (forced.throws) throw new Error(forced.throws); return { ...ai.asPublic(), ...forced }; }
+          apply();
+          return ai.asPublic();
+        };
+        ai.api.aiAssistant = {
+          getSettings: () => ai.asCall('getSettings', undefined, () => {}),
+          setEnabled: (value) => ai.asCall('setEnabled', value, () => { ai.as.enabled = value === true; }),
+          saveSettings: (payload) => ai.asCall('saveSettings', ai.clone(payload), () => { Object.assign(ai.as, payload.patch); }),
+          // 调用记录里不留 Key 原文
+          setGatewayKey: (payload) => ai.asCall('setGatewayKey', payload.apiKey ? '<有值>' : '', () => { ai.as.hasGatewayApiKey = Boolean(payload.apiKey); }),
+          newSession: () => ai.asCall('newSession', undefined, () => { ai.as.workbuddySessionId = ''; }),
+          async listModels() { ai.calls.push(['as.listModels']); return { status: 'success', models: ai.clone(ai.asModels) }; }
+        };
+      }
       ai.count = (name) => ai.calls.filter((call) => call[0] === name).length;
       ai.last = (name) => ai.calls.filter((call) => call[0] === name).at(-1)?.[1];
       ai.bridge = window.__rendererModalBridge;
@@ -87,10 +125,22 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         row.querySelector('.automation-binding-code-input').value = code;
         row.querySelector('.automation-binding-owner-select').value = ownerKey; };
       ai.click = (action) => ai.dialog().querySelector('[data-action="' + action + '"]').click();
+      ai.asSection = () => ai.q('[data-role="ai-assistant-section"]');
+      ai.asToggle = () => ai.q('[data-role="ai-assistant-enabled"]');
+      ai.asField = (field) => ai.q('[data-field="' + field + '"]');
+      ai.asRows = () => [...ai.asSection().querySelectorAll('.app-update-settings-row')].filter((row) => !row.hidden)
+        .map((row) => row.querySelector('.app-update-settings-label').textContent);
+      // 模拟用户改完后点框外：改值并触发 change
+      ai.asCommit = (field, value) => { const input = ai.asField(field); input.focus(); input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); input.blur(); };
+      ai.asBubble = (field) => { const bubble = ai.q('[data-bubble-for="' + field + '"]'); return bubble.hidden ? '' : bubble.textContent; };
+      ai.asFeedback = () => { const element = ai.q('[data-role="ai-assistant-feedback"]'); return element.hidden ? '' : element.textContent; };
+      ai.asPatches = () => ai.calls.filter((call) => call[0] === 'as.saveSettings').map((call) => call[1].patch);
       void 0;`);
     if (open) {
       await js('ai.open(); ai.overlay.querySelector(\'[data-tab="ai"]\').click(); void 0;');
       if (!hold.includes('getSettings')) await waitFor('ai.toggle().disabled === false', '启用状态加载');
+      if (assistant && !hold.includes('as.getSettings')) await waitFor('ai.asField("idleSeconds").disabled === false', 'AI助手 设置加载');
     }
   }
 
@@ -342,6 +392,219 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         controlsRightOfLabels: true,
         paneOverflow: false,
         cardFits: true
+      });
+      await layout.settle();
+      await js('new Promise((resolve) => setTimeout(resolve, 250))');
+      await layout.evidence(name, { geometry });
+    });
+  }
+
+  await test('AI助手：位于「自动化」下方，默认未启用；进入页面才读取；默认接入 WorkBuddy 时显示其三行', async () => {
+    await setup({ open: false, assistant: {} });
+    await js('ai.open(); void 0;');
+    assert.equal(await js('ai.count("as.getSettings")'), 0);
+    await js(`ai.overlay.querySelector('[data-tab="ai"]').click(); void 0;`);
+    await waitFor('ai.asField("idleSeconds").disabled === false');
+    assert.deepEqual(await js(`[...ai.pane().querySelectorAll('.app-settings-pane-heading')].map((item) => item.textContent)`), ['自动化', 'AI助手']);
+    assert.equal(await js('ai.asToggle().checked'), false);
+    assert.equal(await js('ai.asToggle().disabled'), false);
+    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '接入方式', '默认模型', '指定会话', '命令行路径']);
+    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth'].map((field) => ai.asField(field).value)`), ['20', '48', '420']);
+    assert.deepEqual(await js(`[...ai.asSection().querySelectorAll('.ai-assistant-unit')].map((item) => item.textContent)`), ['s', 'px', 'px']);
+    assert.equal(await js('ai.count("as.getSettings")'), 1);
+    assert.deepEqual(await js('ai.rows().slice(0, 1)'), ['启用'], '自动化一节不受影响');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：后台未开启时启用框不可用并说明原因；后台开启后可启用，被主进程拒绝时恢复并提示', async () => {
+    await setup({ assistant: { backgroundActive: false } });
+    assert.equal(await js('ai.asToggle().disabled'), true);
+    assert.equal(await js(`ai.q('[data-role="ai-assistant-enabled-note"]').hidden`), false);
+    assert.equal(await js(`ai.q('[data-role="ai-assistant-enabled-note"]').textContent`), '需先在 通用设置 勾选「开启应用后台」');
+    // 在 通用设置 开启后台后回到本页：重新读取
+    await js(`ai.as.backgroundActive = true; ai.overlay.querySelector('[data-tab="update"]').click(); ai.overlay.querySelector('[data-tab="ai"]').click(); void 0;`);
+    await waitFor('ai.asToggle().disabled === false');
+    assert.equal(await js(`ai.q('[data-role="ai-assistant-enabled-note"]').hidden`), true);
+    await js(`ai.asResults.setEnabled.push({ status: 'error', field: 'enabled', message: '浮窗未能显示，未启用 AI助手' });
+      ai.asToggle().checked = true; ai.asToggle().dispatchEvent(new Event('change', { bubbles: true })); void 0;`);
+    await waitFor(`ai.asFeedback() === '浮窗未能显示，未启用 AI助手'`);
+    assert.equal(await js('ai.asToggle().checked'), false);
+    await js('ai.asToggle().checked = true; ai.asToggle().dispatchEvent(new Event("change", { bubbles: true })); void 0;');
+    await waitFor('ai.asToggle().checked === true && ai.asToggle().disabled === false');
+    assert.equal(await js('ai.asFeedback()'), '');
+    assert.deepEqual(await js('ai.calls.filter((call) => call[0] === "as.setEnabled").map((call) => call[1])'), [true, true]);
+    // 已启用而后台被关掉（主进程会同步关闭，这里只验证不会把用户锁在勾选状态）
+    await js(`ai.as.backgroundActive = false; ai.overlay.querySelector('[data-tab="update"]').click(); ai.overlay.querySelector('[data-tab="ai"]').click(); void 0;`);
+    await waitFor(`ai.q('[data-role="ai-assistant-enabled-note"]').hidden === false`);
+    assert.equal(await js('ai.asToggle().disabled'), false, '已启用时仍可取消');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：数字框点框外即保存；非数字或越界时清空并弹出红色提醒，已保存的值不变', async () => {
+    await setup({ assistant: {} });
+    await js('ai.asCommit("idleSeconds", "45"); void 0;');
+    await waitFor('ai.asPatches().length === 1');
+    assert.deepEqual(await js('ai.asPatches()'), [{ idleSeconds: 45 }]);
+    await waitFor('ai.asField("idleSeconds").value === "45"');
+    for (const [typed, label] of [['abc', '非数字'], ['4', '低于下限'], ['601', '高于上限'], ['12.5', '小数'], ['', '空白']]) {
+      await js(`ai.asCommit("idleSeconds", ${JSON.stringify(typed)}); void 0;`);
+      assert.equal(await js('ai.asField("idleSeconds").value'), '', `${label}：输入框清空`);
+      assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数', `${label}：弹出提醒`);
+      assert.equal(await js('ai.asField("idleSeconds").placeholder'), '45', `${label}：占位文字是当前生效值`);
+      await js('ai.asCommit("idleSeconds", "45"); void 0;');
+      await waitFor('ai.asBubble("idleSeconds") === ""');
+    }
+    assert.equal(await js('ai.as.idleSeconds'), 45);
+    assert.equal(await js('ai.asPatches().every((patch) => patch.idleSeconds === 45)'), true, '无效值从未提交');
+    // 另外两个数字框各自的范围
+    await js('ai.asCommit("dotDiameter", "200"); ai.asCommit("capsuleWidth", "100"); void 0;');
+    assert.equal(await js('ai.asBubble("dotDiameter")'), '请输入 32–96 的整数');
+    assert.equal(await js('ai.asBubble("capsuleWidth")'), '请输入 280–720 的整数');
+    await js('ai.asCommit("dotDiameter", "64"); ai.asCommit("capsuleWidth", "500"); void 0;');
+    await waitFor('ai.as.dotDiameter === 64 && ai.as.capsuleWidth === 500');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：红色提醒在鼠标停在输入框上时不消失，鼠标不在框上时自动消失；重新输入立即消失', async () => {
+    await setup({ assistant: {} });
+    // 鼠标不在框上：自动消失
+    await js('ai.asCommit("idleSeconds", "abc"); void 0;');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
+    await waitFor('ai.asBubble("idleSeconds") === ""', '提醒自动消失');
+    assert.equal(await js('ai.asField("idleSeconds").value'), '', '提醒消失后仍为空白');
+    // 鼠标停在框上：不消失；移开后消失
+    await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseenter')); ai.asCommit("idleSeconds", "xyz"); void 0;`);
+    await js('new Promise((resolve) => setTimeout(resolve, 400))');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
+    await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseleave')); void 0;`);
+    await waitFor('ai.asBubble("idleSeconds") === ""', '移开后消失');
+    // 重新输入：立即消失
+    await js('ai.asCommit("idleSeconds", "abc"); void 0;');
+    await js(`ai.asField("idleSeconds").value = '3'; ai.asField("idleSeconds").dispatchEvent(new Event('input', { bubbles: true })); void 0;`);
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：切换接入方式后只显示该方式的行；文本框被主进程拒绝时提醒并恢复已保存的值', async () => {
+    await setup({ assistant: { workbuddyModel: 'corp-gpt' }, models: [{ id: 'corp-gpt', name: '公司模型' }, { id: 'deepseek-v3', name: 'deepseek-v3' }] });
+    assert.deepEqual(await js(`[...ai.q('#aiAssistantModelOptions').options].map((option) => [option.value, option.getAttribute('label')])`),
+      [['corp-gpt', '公司模型'], ['deepseek-v3', null]], '名称与 ID 相同时不重复标注');
+    assert.equal(await js(`ai.asField('workbuddyModel').getAttribute('list')`), 'aiAssistantModelOptions');
+    await js(`ai.asResults.saveSettings.push({ status: 'error', field: 'workbuddyModel', message: '模型 ID 只能包含字母、数字和 . _ : / @ + -' });
+      ai.asCommit('workbuddyModel', 'bad model'); void 0;`);
+    await waitFor(`ai.asBubble('workbuddyModel') !== ''`);
+    assert.equal(await js(`ai.asBubble('workbuddyModel')`), '模型 ID 只能包含字母、数字和 . _ : / @ + -');
+    assert.equal(await js(`ai.asField('workbuddyModel').value`), 'corp-gpt');
+    // 系统异常（不指向某个字段）显示在本节顶部
+    await js(`ai.asResults.saveSettings.push({ status: 'error', message: '保存 AI助手 设置失败，系统异常已写入日志文件' }); ai.asCommit('workbuddyCliPath', '/opt/codebuddy'); void 0;`);
+    await waitFor(`ai.asFeedback() === '保存 AI助手 设置失败，系统异常已写入日志文件'`);
+    assert.equal(await js(`ai.asField('workbuddyCliPath').value`), '');
+    await js(`{ const select = ai.q('[data-role="ai-assistant-provider"]'); select.value = 'gateway'; select.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await waitFor('ai.as.provider === "gateway"');
+    await waitFor('ai.asRows().includes("接口地址")');
+    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '接入方式', '接口地址', '默认模型', 'API Key']);
+    assert.equal(await js('ai.asFeedback()'), '', '保存成功后提示清除');
+    await js(`ai.asCommit('gatewayBaseUrl', ' https://llm.example.test/v1 '); void 0;`);
+    await waitFor('ai.as.gatewayBaseUrl === "https://llm.example.test/v1"');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：指定会话可手填，【新建会话】清空后下次对话自动创建', async () => {
+    await setup({ assistant: { workbuddySessionId: 'c0ffee00-1111-2222-3333-444455556666' } });
+    assert.equal(await js(`ai.asField('workbuddySessionId').value`), 'c0ffee00-1111-2222-3333-444455556666');
+    assert.equal(await js(`ai.asField('workbuddySessionId').placeholder`), '留空则首次对话时自动创建');
+    await js(`ai.q('[data-action="ai-assistant-new-session"]').click(); void 0;`);
+    await waitFor(`ai.asField('workbuddySessionId').value === ''`);
+    assert.equal(await js('ai.count("as.newSession")'), 1);
+    assert.equal(await js('ai.asFeedback()'), '已清空指定会话，下次对话时自动新建');
+    await js(`ai.asCommit('workbuddySessionId', 'aaaa1111-bbbb-2222-cccc-333344445555'); void 0;`);
+    await waitFor('ai.as.workbuddySessionId === "aaaa1111-bbbb-2222-cccc-333344445555"');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：API Key 只写不读——保存后输入框清空，页面只显示是否已设置；系统加密不可用时不能填写', async () => {
+    await setup({ assistant: { provider: 'gateway' } });
+    assert.equal(await js(`ai.asField('gatewayApiKey').type`), 'password');
+    assert.equal(await js(`ai.asField('gatewayApiKey').placeholder`), '未设置');
+    assert.equal(await js(`ai.q('[data-action="ai-assistant-clear-key"]').hidden`), true);
+    await js(`{ const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'sk-fixture-secret-0001';
+      input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await waitFor('ai.as.hasGatewayApiKey === true && ai.asField("gatewayApiKey").disabled === false');
+    assert.equal(await js(`ai.asField('gatewayApiKey').value`), '');
+    assert.equal(await js(`ai.asField('gatewayApiKey').placeholder`), '已设置，填写新值可替换');
+    assert.equal(await js(`ai.overlay.outerHTML.includes('sk-fixture-secret-0001')`), false, '页面上不留 Key 原文');
+    assert.equal(await js(`ai.q('[data-action="ai-assistant-clear-key"]').hidden`), false);
+    await js(`ai.q('[data-action="ai-assistant-clear-key"]').click(); void 0;`);
+    await waitFor('ai.as.hasGatewayApiKey === false');
+    await waitFor(`ai.asField('gatewayApiKey').placeholder === '未设置'`);
+    // 主进程拒绝（如系统加密不可用）：提醒，输入框同样清空
+    await js(`ai.asResults.setGatewayKey.push({ status: 'error', field: 'gatewayApiKey', message: '系统加密不可用，无法保存 API Key' });
+      { const input = ai.asField('gatewayApiKey'); input.value = 'sk-fixture-secret-0002'; input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await waitFor(`ai.asBubble('gatewayApiKey') === '系统加密不可用，无法保存 API Key'`);
+    assert.equal(await js(`ai.asField('gatewayApiKey').value`), '');
+    await setup({ assistant: { provider: 'gateway', encryptionAvailable: false } });
+    assert.equal(await js(`ai.asField('gatewayApiKey').disabled`), true);
+    assert.equal(await js(`ai.asField('gatewayApiKey').placeholder`), '系统加密不可用，无法保存');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：多项修改排队逐个保存，保存未完成时设置不能关闭；同一项只保存最后一次的值', async () => {
+    await setup({ assistant: {}, hold: ['as.saveSettings'] });
+    await js('ai.asCommit("idleSeconds", "30"); ai.asCommit("dotDiameter", "40"); ai.asCommit("dotDiameter", "56"); void 0;');
+    await settle();
+    assert.equal(await js('ai.count("as.saveSettings")'), 1, '第一项未返回前不提交第二项');
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'blocked');
+    assert.equal(await js('ai.asField("dotDiameter").value'), '56', '等待保存的框不被回填');
+    await js('ai.hold["as.saveSettings"].resolve(); void 0;');
+    await waitFor('ai.as.dotDiameter === 56 && ai.as.idleSeconds === 30');
+    assert.deepEqual(await js('ai.asPatches()'), [{ idleSeconds: 30 }, { dotDiameter: 56 }]);
+    await waitFor('ai.bridge.closeModal(ai.overlay).status === "closed"');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：读取失败时各项保持不可用并提示，自动化一节照常可用', async () => {
+    await setup({ open: false, assistant: {} });
+    await js(`ai.asResults.getSettings.push({ status: 'error', message: '读取 AI助手 设置失败，系统异常已写入日志文件' }); ai.open();
+      ai.overlay.querySelector('[data-tab="ai"]').click(); void 0;`);
+    await waitFor(`ai.asFeedback() === '读取 AI助手 设置失败，系统异常已写入日志文件'`);
+    assert.equal(await js('ai.asToggle().disabled && ai.asField("idleSeconds").disabled'), true);
+    await waitFor('ai.toggle().disabled === false');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  for (const [name, options, assistant] of [
+    ['ai-assistant-settings-workbuddy-light', { width: 1080, height: 760, theme: 'light' }, { enabled: true, workbuddyModel: 'corp-gpt' }],
+    ['ai-assistant-settings-gateway-dark', { width: 1080, height: 760, theme: 'dark' }, { provider: 'gateway', hasGatewayApiKey: true, gatewayBaseUrl: 'https://llm.example.test/v1', gatewayModel: 'corp-gpt' }],
+    ['ai-assistant-settings-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }, { backgroundActive: false }]
+  ]) {
+    await test(`生产样式 ${options.width}×${options.height}${options.zoom ? ` @${options.zoom * 100}%` : ''} ${options.theme}：AI助手 一节（${name}）`, async () => {
+      await reset();
+      await setup({ layoutOptions: options, assistant });
+      await js('ai.asCommit("capsuleWidth", "abc"); ai.asField("capsuleWidth").dispatchEvent(new MouseEvent("mouseenter")); ai.asCommit("capsuleWidth", "abc"); void 0;');
+      await js(`ai.asField('capsuleWidth').scrollIntoView({ block: 'center' }); void 0;`);
+      const geometry = await js(`(() => {
+        const pane = ai.pane().getBoundingClientRect();
+        const rows = [...ai.asSection().querySelectorAll('.app-update-settings-row')].filter((row) => !row.hidden);
+        const controls = rows.map((row) => row.querySelector('input, select'));
+        const bubble = ai.q('[data-bubble-for="capsuleWidth"]').getBoundingClientRect();
+        const input = ai.asField('capsuleWidth').getBoundingClientRect();
+        const label = ai.asField('capsuleWidth').closest('.app-update-settings-row').querySelector('.app-update-settings-label').getBoundingClientRect();
+        const style = getComputedStyle(ai.q('[data-bubble-for="capsuleWidth"]'));
+        const [red, green, blue] = style.backgroundColor.match(/\\d+/g).map(Number);
+        return {
+          controlsInsidePane: controls.every((control) => { const rect = control.getBoundingClientRect(); return rect.width > 0 && rect.left >= pane.left && rect.right <= pane.right + 1; }),
+          controlsRightOfLabels: rows.every((row) => row.querySelector('.app-update-settings-label').getBoundingClientRect().right
+            <= row.querySelector('input, select').getBoundingClientRect().left),
+          paneOverflow: ai.pane().scrollWidth > ai.pane().clientWidth + 1,
+          bubbleBesideInput: bubble.width > 0 && bubble.right <= input.left && bubble.left >= label.right,
+          bubbleRed: red > 180 && green < 90 && blue < 90,
+          bubbleRounded: parseFloat(style.borderTopLeftRadius) >= 8,
+          bubbleIgnoresMouse: style.pointerEvents === 'none'
+        };
+      })()`);
+      assert.deepEqual(geometry, {
+        controlsInsidePane: true, controlsRightOfLabels: true, paneOverflow: false,
+        bubbleBesideInput: true, bubbleRed: true, bubbleRounded: true, bubbleIgnoresMouse: true
       });
       await layout.settle();
       await js('new Promise((resolve) => setTimeout(resolve, 250))');

@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+'use strict';
+
+// 单测用的假 WorkBuddy 命令行（tests/unit/main-process/ai-assistant/providers/workbuddy-cli.test.js）。
+//   读完 stdin 后，按 FAKE_CODEBUDDY_MODE 输出 stream-json（NDJSON）。
+//   环境变量：
+//     FAKE_CODEBUDDY_MODE        见下方 MODES；缺省为 stream
+//     FAKE_CODEBUDDY_RECORD      若设置，把 { argv, stdin, cwd, pid } 写到该文件（读完 stdin 后、输出前）
+//     FAKE_CODEBUDDY_SESSION_ID  init 消息里的 session_id；缺省 sess-fake-001
+//     FAKE_CODEBUDDY_DELTAS      JSON 数组，流式增量的分段；缺省 ["你好", "，", "世界"]
+
+const fs = require('node:fs');
+
+const mode = process.env.FAKE_CODEBUDDY_MODE || 'stream';
+const sessionId = process.env.FAKE_CODEBUDDY_SESSION_ID || 'sess-fake-001';
+const deltas = process.env.FAKE_CODEBUDDY_DELTAS ? JSON.parse(process.env.FAKE_CODEBUDDY_DELTAS) : ['你好', '，', '世界'];
+const fullText = deltas.join('');
+
+function write(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+const init = () => write({ type: 'system', subtype: 'init', session_id: sessionId, tools: [] });
+const delta = (text) => write({
+  type: 'stream_event',
+  session_id: sessionId,
+  event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }
+});
+const assistant = (text) => write({
+  type: 'assistant',
+  session_id: sessionId,
+  message: { role: 'assistant', content: [{ type: 'text', text }] }
+});
+const result = (fields) => write({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, ...fields });
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function hang() {
+  setInterval(() => {}, 1000);
+}
+
+const MODES = {
+  // 正常流式：逐段增量 → 整条 assistant 消息 → result
+  async stream() {
+    init();
+    for (const text of deltas) {
+      delta(text);
+      await pause(15);
+    }
+    assistant(fullText);
+    result({ result: fullText });
+  },
+  // 没有增量事件，只有整条 assistant 消息
+  async 'assistant-only'() {
+    init();
+    assistant(fullText);
+    result({ result: fullText });
+  },
+  // 只有最终 result
+  async 'result-only'() {
+    init();
+    result({ result: fullText });
+  },
+  // 正常退出但没有任何文字
+  async empty() {
+    init();
+    result({ result: '' });
+  },
+  // 模型侧报错：result 带 is_error，退出码 1
+  async 'model-error'() {
+    init();
+    result({ subtype: 'error_during_execution', is_error: true, result: '额度不足，请稍后再试' });
+    process.exitCode = 1;
+  },
+  // 命令行自身异常：只有 stderr，退出码 3
+  async crash() {
+    process.stderr.write('fatal: 配置文件损坏\n  at line 1\n');
+    process.exitCode = 3;
+  },
+  // 输出一段增量后挂起不退出
+  async hang() {
+    init();
+    delta(deltas[0]);
+    hang();
+  },
+  // 同上，且忽略 SIGTERM（只能被 SIGKILL 结束）
+  async 'hang-ignore-term'() {
+    process.on('SIGTERM', () => {});
+    init();
+    delta(deltas[0]);
+    hang();
+  },
+  // 收到 SIGTERM 后还继续往外写增量，再过一会儿才退出
+  async 'late-output'() {
+    process.on('SIGTERM', () => {
+      delta('停止之后的内容');
+      setTimeout(() => process.exit(0), 50);
+    });
+    init();
+    delta(deltas[0]);
+    hang();
+  }
+};
+
+const stdinChunks = [];
+process.stdin.on('data', (chunk) => stdinChunks.push(chunk));
+process.stdin.on('end', () => {
+  if (process.env.FAKE_CODEBUDDY_RECORD) {
+    fs.writeFileSync(process.env.FAKE_CODEBUDDY_RECORD, JSON.stringify({
+      argv: process.argv.slice(2),
+      stdin: Buffer.concat(stdinChunks).toString('utf8'),
+      cwd: process.cwd(),
+      pid: process.pid
+    }));
+  }
+  const run = MODES[mode];
+  if (!run) {
+    process.stderr.write(`unknown FAKE_CODEBUDDY_MODE: ${mode}\n`);
+    process.exitCode = 64;
+    return;
+  }
+  run().catch((error) => {
+    process.stderr.write(`${error && error.stack ? error.stack : error}\n`);
+    process.exitCode = 70;
+  });
+});

@@ -1,0 +1,202 @@
+'use strict';
+
+// AI助手两种接入的流式解析（v3.2.26，spec §4.5）。纯函数 / 无 IO。
+//   - NDJSON：WorkBuddy 命令行 `--output-format stream-json` 的逐行 JSON。
+//   - SSE：OpenAI 兼容接口 `stream: true` 的 `data:` 行。
+//   两者都要容忍分片落在任意字节上（含多字节字符中间），因此按字节累积后再解码。
+
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+// 把任意分片的字节流切成完整行；超长行丢弃（防止异常输出撑爆内存）。
+function createLineSplitter(onLine) {
+  let pending = [];
+  let pendingBytes = 0;
+  let overflow = false;
+
+  function emit() {
+    if (!overflow && pendingBytes > 0) {
+      const text = Buffer.concat(pending, pendingBytes).toString('utf8').replace(/\r$/, '');
+      onLine(text);
+    } else if (!overflow) {
+      onLine('');
+    }
+    pending = [];
+    pendingBytes = 0;
+    overflow = false;
+  }
+
+  function push(chunk) {
+    // fetch 的响应流给的是 Uint8Array（不是 Buffer）：按字节视图接入，不能转成字符串
+    let buffer;
+    if (Buffer.isBuffer(chunk)) buffer = chunk;
+    else if (ArrayBuffer.isView(chunk)) buffer = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    else buffer = Buffer.from(String(chunk === null || chunk === undefined ? '' : chunk), 'utf8');
+    while (buffer.length) {
+      const index = buffer.indexOf(0x0a);
+      const piece = index === -1 ? buffer : buffer.subarray(0, index);
+      if (!overflow) {
+        if (pendingBytes + piece.length > MAX_LINE_BYTES) {
+          overflow = true;
+          pending = [];
+          pendingBytes = 0;
+        } else if (piece.length) {
+          pending.push(piece);
+          pendingBytes += piece.length;
+        }
+      }
+      if (index === -1) return;
+      emit();
+      buffer = buffer.subarray(index + 1);
+    }
+  }
+
+  function flush() {
+    if (pendingBytes > 0 || overflow) emit();
+  }
+
+  return Object.freeze({ flush, push });
+}
+
+function createNdjsonParser(onMessage) {
+  return createLineSplitter((line) => {
+    const text = line.trim();
+    if (!text || text[0] !== '{') return;
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_error) {
+      return;
+    }
+    if (parsed && typeof parsed === 'object') onMessage(parsed);
+  });
+}
+
+function textFromContentBlocks(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+}
+
+// 解释 WorkBuddy 命令行的消息序列。官方文档未给出流式事件的完整格式，因此：
+//   - 有逐字增量（stream_event → content_block_delta → text_delta）就用增量；
+//   - 没有增量时退回整条 assistant 消息；两者都没有时退回最终 result 的文本。
+function createWorkbuddyStreamInterpreter({ onDelta, onSessionId }) {
+  let sessionId = '';
+  let emittedAny = false;
+  let partialSinceAssistant = false;
+  let errorMessage = '';
+  let sawResult = false;
+
+  function emit(text) {
+    if (typeof text !== 'string' || !text) return;
+    emittedAny = true;
+    onDelta(text);
+  }
+
+  function noteSessionId(value) {
+    if (sessionId || typeof value !== 'string' || !value) return;
+    sessionId = value;
+    if (typeof onSessionId === 'function') onSessionId(value);
+  }
+
+  function handle(message) {
+    noteSessionId(message.session_id);
+    if (message.type === 'stream_event') {
+      const event = message.event || {};
+      const delta = event.delta || {};
+      if (event.type === 'content_block_delta' && delta.type === 'text_delta') {
+        partialSinceAssistant = true;
+        emit(delta.text);
+      }
+      return;
+    }
+    if (message.type === 'assistant') {
+      const text = textFromContentBlocks(message.message && message.message.content);
+      // 已经逐字推过的内容，整条消息到达时不再重复
+      if (!partialSinceAssistant) emit(text);
+      partialSinceAssistant = false;
+      return;
+    }
+    if (message.type === 'result') {
+      sawResult = true;
+      const failed = message.is_error === true
+        || (typeof message.subtype === 'string' && message.subtype !== 'success');
+      if (failed) {
+        errorMessage = typeof message.result === 'string' && message.result.trim()
+          ? message.result.trim()
+          : (typeof message.error === 'string' && message.error.trim() ? message.error.trim() : '模型服务返回了错误');
+        return;
+      }
+      if (!emittedAny && typeof message.result === 'string') emit(message.result);
+    }
+  }
+
+  return Object.freeze({
+    handle,
+    summary: () => ({ emittedAny, errorMessage, sawResult, sessionId })
+  });
+}
+
+// OpenAI 兼容流式响应：每个事件是若干 `data:` 行，空行结束；`data: [DONE]` 表示结束。
+function createSseParser({ onDelta, onDone, onError }) {
+  let dataLines = [];
+  let done = false;
+
+  function dispatch() {
+    if (!dataLines.length) return;
+    const data = dataLines.join('\n');
+    dataLines = [];
+    if (done) return;
+    if (data.trim() === '[DONE]') {
+      done = true;
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch (_error) {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    if (parsed.error) {
+      const message = typeof parsed.error === 'string'
+        ? parsed.error
+        : (parsed.error && typeof parsed.error.message === 'string' ? parsed.error.message : '模型服务返回了错误');
+      if (typeof onError === 'function') onError(message);
+      return;
+    }
+    const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    const content = choice && choice.delta ? choice.delta.content : null;
+    if (typeof content === 'string' && content) onDelta(content);
+  }
+
+  const splitter = createLineSplitter((line) => {
+    if (line === '') {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(':')) return;
+    if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+  });
+
+  return Object.freeze({
+    push: (chunk) => splitter.push(chunk),
+    flush() {
+      splitter.flush();
+      dispatch();
+    },
+    isDone: () => done
+  });
+}
+
+module.exports = {
+  createLineSplitter,
+  createNdjsonParser,
+  createSseParser,
+  createWorkbuddyStreamInterpreter,
+  textFromContentBlocks
+};

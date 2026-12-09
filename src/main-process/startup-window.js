@@ -118,14 +118,15 @@ function createWindowInstrumentation({ enabled, mark, startPhase }) {
   });
 }
 
-function showReadyWindow({ window, sendWindowState }) {
+// show 为 false 时不显示窗口（v3.2.26：开机自启动且已开启应用后台时静默进托盘），其余行为不变。
+function showReadyWindow({ window, sendWindowState, show = true }) {
   if (!window || typeof window.show !== 'function') {
     throw new TypeError('startup window 缺少 show 函数');
   }
   if (typeof sendWindowState !== 'function') {
     throw new TypeError('startup window 缺少状态同步函数');
   }
-  window.show();
+  if (show !== false) window.show();
   sendWindowState();
 }
 

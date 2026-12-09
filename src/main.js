@@ -33,7 +33,7 @@ const os = require('node:os'); // v2.1.12 β.1-T3：多 worker D33 OOM clamp（c
 const { AsyncLocalStorage } = require('node:async_hooks');
 const XLSX = require('xlsx');
 const { performance } = require('node:perf_hooks');
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, shell, Tray } = require('electron');
 const { createDarkModeScheduler, resolveWindowBackgroundColor } = require('./main-process/dark-mode-scheduler');
 const {
   parsePackagedRuntimeRequest
@@ -757,6 +757,12 @@ const {
   DEFAULT_EXCHANGE_ROOT: BILLFLOW_DEFAULT_EXCHANGE_ROOT,
   createBillflowAutomation
 } = require('./main-process/billflow-automation');
+// v3.2.26 通用设置（托盘 / 开机自启动）与 AI助手浮窗
+const { createAppBackground } = require('./main-process/app-background');
+const { isBackgroundRuntimeAllowed } = require('./main-process/app-background/close-policy');
+const { createLoginItem } = require('./main-process/app-background/login-item');
+const { createAiAssistant } = require('./main-process/ai-assistant');
+const { createSafeStorageSecretStore } = require('./main-process/ai-assistant/settings');
 // v3.2.18【导入模板】命名
 const {
   createPendingTemplateImportStore,
@@ -807,6 +813,8 @@ let mainWindowReady = false;
 let initialStartupWebContentsId = null;
 // 运行结果 side DB 会在启动和新 run 时整库回收，必须阻止两个正式应用实例并发操作同一 userData。
 // preview/startup:measure 使用隔离临时目录，允许并行启动，避免开发工具争抢正式实例锁。
+// v3.2.26：托盘、AI助手浮窗、开机自启动登记只在正常运行方式下启用（预览截图、启动测量、打包 canary 一律不启用）。
+const backgroundRuntimeAllowed = isBackgroundRuntimeAllowed({ packagedRuntimeModeSelected, env: process.env });
 const requireSingleInstanceLock = !process.env.APP_CAPTURE_PATH
   && process.env.APP_STARTUP_MEASURE_AUTO_QUIT !== '1';
 const hasSingleInstanceLock = packagedRuntimeModeSelected
@@ -2049,6 +2057,8 @@ function handleStartupFailure(error) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
   mainWindow = null;
   mainWindowReady = false;
+  // app.exit 不经过 will-quit，这里先收起托盘与浮窗
+  disposeBackgroundPresence();
   let logPath = '';
 
   try {
@@ -2121,6 +2131,19 @@ function loadBundledIcon() {
 
   const icon = nativeImage.createFromPath(iconPath);
   return icon.isEmpty() ? undefined : icon;
+}
+
+// 托盘图标：逐个候选文件取第一个能读出图像的（macOS 读不了 .ico，要落到 .png；Windows 优先用 .ico）。
+function loadTrayIcon() {
+  for (const fileName of APP_ICON_FILE_NAMES) {
+    for (const directory of [path.join(app.getAppPath(), 'assets'), path.join(__dirname, '..', 'assets')]) {
+      const filePath = path.join(directory, fileName);
+      if (!fs.existsSync(filePath)) continue;
+      const icon = nativeImage.createFromPath(filePath);
+      if (!icon.isEmpty()) return icon;
+    }
+  }
+  return undefined;
 }
 
 function clearLastErrorReport() {
@@ -5761,6 +5784,40 @@ async function waitForVccPreviewCaptureReady(webContents) {
 
 // 主窗口关闭（含任务栏“关闭窗口”、Alt+F4 等不经渲染层的入口）：
 //   空闲存储整理或链接表过期清理持有过渡租约时，先中止并等其收尾，再重新关闭；升级准备期间仍阻止关闭。
+// v3.2.26「开启应用后台」：托盘在且不在退出流程时，点 × 只隐藏到托盘；其余情况走原有关窗处理。
+function handleMainWindowCloseRequest(event) {
+  if (appBackground.shouldHideOnClose({ quitPreparationComplete, normalQuitContinuation })) {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+    return;
+  }
+  handleMainWindowClose(event);
+}
+
+// 主窗口真正关闭、退出、启动失败时收起托盘与 AI助手浮窗，保持「窗口全关即退出」的原有含义。
+function disposeBackgroundPresence() {
+  aiAssistant.dispose();
+  appBackground.dispose();
+}
+
+function showMainWindowFromBackground() {
+  if (!applicationStartupComplete || !mainWindowReady) return false;
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  return true;
+}
+
+// 托盘【退出】：走现有退出清理。被安装 / 退出过渡拦下时把主窗口显示出来，让用户看到正在进行的事。
+function requestQuitFromTray() {
+  const maintenanceRunning = idleDatabaseCompaction.isRunning() || idleLinkedTableRetention.isRunning();
+  if (!maintenanceRunning && businessOperationRegistry.isInstallTransitionActive() && !quitPreparationComplete) {
+    showMainWindowFromBackground();
+  }
+  app.quit();
+}
+
 function handleMainWindowClose(event) {
   if (quitPreparationComplete) return;
   if (idleDatabaseCompaction.isRunning() || idleLinkedTableRetention.isRunning()) {
@@ -5859,7 +5916,7 @@ function createWindow(options = {}) {
   readiness.then(() => {
     if (settled) return;
     instrumentation.mark(STARTUP_METRIC_MARKS.readyToShow);
-    showReadyWindow({ window: mainWindow, sendWindowState });
+    showReadyWindow({ window: mainWindow, sendWindowState, show: appBackground.shouldShowMainWindowAtStartup() });
     finishReadyPhase('success');
     mainWindowReady = true;
     settled = true;
@@ -5896,7 +5953,8 @@ function createWindow(options = {}) {
       }, Number(process.env.APP_CAPTURE_DELAY_MS || 1800));
     }
   }).catch(failWindowStartup);
-  mainWindow.on('close', handleMainWindowClose);
+  mainWindow.on('close', handleMainWindowCloseRequest);
+  mainWindow.on('closed', disposeBackgroundPresence);
   mainWindow.on('maximize', sendWindowState);
   mainWindow.on('unmaximize', sendWindowState);
   } catch (error) {
@@ -17415,6 +17473,180 @@ const billflowAutomation = createBillflowAutomation({
   reportSystemError: (error) => appendLog(ensureStorageRoot(), error)
 });
 
+// v3.2.26：后台常驻（设置 → 通用设置）与 AI助手（设置 → AI设置）。两者互相引用，均在调用时才取对方。
+const APP_TRAY_TOOLTIP = '清结算小助手';
+
+// 托盘菜单等不经渲染层的操作也算用户活动：让出空闲整理占用的主库后再写设置。
+function noteUserActivityFromBackground() {
+  lastUserActivityTs = Date.now();
+  idleLinkedTableRetention.abort('user-activity');
+  idleDatabaseCompaction.abort('user-activity');
+}
+
+const appBackground = createAppBackground({
+  database: Object.freeze({
+    getSetting: (key) => database.getSetting(key),
+    setSetting: (key, value) => database.setSetting(key, value)
+  }),
+  loginItem: createLoginItem({
+    app,
+    getDistribution: () => detectDistribution({ app }),
+    env: process.env,
+    execPath: process.execPath,
+    platform: process.platform
+  }),
+  runtimeAllowed: () => backgroundRuntimeAllowed,
+  argv: process.argv,
+  trayOptions: Object.freeze({
+    createTray: (icon) => new Tray(icon),
+    buildMenu: (template) => Menu.buildFromTemplate(template),
+    loadIcon: () => loadTrayIcon(),
+    platform: process.platform,
+    tooltip: APP_TRAY_TOOLTIP
+  }),
+  getAssistantMenuState: () => aiAssistant.getMenuState(),
+  onOpenMainWindow: () => { showMainWindowFromBackground(); },
+  onToggleAssistant: (checked) => {
+    try {
+      const result = aiAssistant.setEnabled(checked);
+      // 启用不了（如浮窗没显示出来）时把主窗口带出来，否则用户只看到勾选没生效
+      if (checked && (!result || result.status !== 'success')) showMainWindowFromBackground();
+    } catch (error) {
+      appendActivityLogEntry({
+        level: 'warning',
+        source: 'main',
+        domain: 'ai-assistant',
+        message: '托盘切换 AI助手 失败',
+        details: [error && error.message ? error.message : String(error)]
+      });
+    } finally {
+      appBackground.refreshTrayMenu();
+    }
+  },
+  onQuit: () => requestQuitFromTray(),
+  // AI助手 以后台开启为前提：后台关闭时一并关闭
+  onBackgroundDisabled: () => aiAssistant.forceDisable(),
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
+});
+
+const aiAssistant = createAiAssistant({
+  database: Object.freeze({
+    getSetting: (key) => database.getSetting(key),
+    setSetting: (key, value) => database.setSetting(key, value)
+  }),
+  secretStore: createSafeStorageSecretStore(safeStorage),
+  floatWindowOptions: Object.freeze({
+    createBrowserWindow: (options) => new BrowserWindow(options),
+    // screen 模块在应用就绪后才能用，这里用到时再取
+    screen: Object.freeze({
+      getAllDisplays: () => require('electron').screen.getAllDisplays(),
+      getPrimaryDisplay: () => require('electron').screen.getPrimaryDisplay(),
+      on: (eventName, listener) => require('electron').screen.on(eventName, listener),
+      removeListener: (eventName, listener) => require('electron').screen.removeListener(eventName, listener)
+    }),
+    htmlPath: path.join(app.getAppPath(), 'src', 'assistant', 'assistant.html'),
+    preloadPath: path.join(__dirname, 'assistant', 'preload.js')
+  }),
+  runtimeAllowed: () => backgroundRuntimeAllowed,
+  isBackgroundActive: () => appBackground.isTrayAlive(),
+  // 命令行的工作目录：用户数据目录下的专用空目录（不放安装目录或文档目录）
+  getWorkingDirectory: () => path.join(app.getPath('userData'), 'ai-assistant', 'workdir'),
+  getHomeDirectory: () => os.homedir(),
+  env: process.env,
+  platform: process.platform,
+  onStateChanged: () => appBackground.refreshTrayMenu(),
+  notifyUserActivity: noteUserActivityFromBackground,
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
+});
+
+function registerGeneralSettingsHandlers() {
+  ipcMain.handle('general-settings:get', () => {
+    try {
+      return appBackground.getSettings();
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '读取通用设置', error);
+    }
+  });
+
+  ipcMain.handle('general-settings:set-background-enabled', async (_event, enabled) => {
+    try {
+      return await appBackground.setBackgroundEnabled(enabled === true);
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '保存「开启应用后台」', error);
+    }
+  });
+
+  ipcMain.handle('general-settings:set-launch-at-login', (_event, enabled) => {
+    try {
+      return appBackground.setLaunchAtLogin(enabled === true);
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '保存「开机自启动」', error);
+    }
+  });
+}
+
+function registerAiAssistantHandlers() {
+  const guarded = (step, work) => {
+    try {
+      return work();
+    } catch (error) {
+      return createSettingsActionErrorResult('AI_ASSISTANT_RUNTIME', step, error);
+    }
+  };
+
+  ipcMain.handle('ai-assistant:get-settings', () => guarded('读取 AI助手 设置', () => aiAssistant.getSettings()));
+  ipcMain.handle('ai-assistant:set-enabled', (_event, enabled) => (
+    guarded('保存 AI助手 启用状态', () => aiAssistant.setEnabled(enabled === true))
+  ));
+  ipcMain.handle('ai-assistant:save-settings', (_event, payload) => (
+    guarded('保存 AI助手 设置', () => aiAssistant.saveSettings(payload && payload.patch))
+  ));
+  ipcMain.handle('ai-assistant:set-gateway-key', (_event, payload) => (
+    guarded('保存 API Key', () => aiAssistant.setGatewayApiKey(payload && payload.apiKey))
+  ));
+  ipcMain.handle('ai-assistant:new-session', () => guarded('新建会话', () => aiAssistant.newSession()));
+  ipcMain.handle('ai-assistant:list-models', () => guarded('读取模型列表', () => aiAssistant.listModels()));
+
+  // 以下入口只接受 AI助手浮窗自己的消息；其他窗口调用一律不处理。
+  ipcMain.handle('assistant-window:get-config', (event) => (
+    aiAssistant.isWindowSender(event.sender) ? aiAssistant.getWindowConfig() : null
+  ));
+  // 立即返回受理结果，回复经 assistant-window:event 推送（不让一整轮对话占着这次调用）
+  ipcMain.handle('assistant-window:send', (event, text) => {
+    if (!aiAssistant.isWindowSender(event.sender)) return { status: 'rejected', message: '' };
+    return aiAssistant.sendMessage(text);
+  });
+  ipcMain.handle('assistant-window:cancel', (event) => (
+    aiAssistant.isWindowSender(event.sender) ? aiAssistant.cancelTurn() : { cancelled: false }
+  ));
+  // 高频 / 无需应答：单向通道（与 app:user-activity 一致）
+  ipcMain.on('assistant-window:layout', (event, request) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.applyWindowLayout(request);
+  });
+  ipcMain.on('assistant-window:drag', (event, request) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.dragWindow(request);
+  });
+  ipcMain.on('assistant-window:collapse', (event) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.collapseWindow();
+  });
+}
+
+// 设置页操作失败：系统异常写入日志文件，界面只显示操作名与日志位置。
+function createSettingsActionErrorResult(errorCode, step, error) {
+  let logPath = '';
+  try {
+    logPath = appendLog(ensureStorageRoot(), error);
+  } catch (_logError) {
+    // 日志写不出时只返回失败
+  }
+  return {
+    status: 'error',
+    errorCode,
+    message: `${step}失败${logPath ? '，系统异常已写入日志文件' : ''}`,
+    detailLines: logPath ? [`日志文件：${logPath}`] : []
+  };
+}
+
 function registerAutomationHandlers() {
   ipcMain.handle('automation:get-settings', () => {
     try {
@@ -26191,6 +26423,8 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerBigAccountHandlers();
   registerBalanceCheckHandlers();
   registerAutomationHandlers();
+  registerGeneralSettingsHandlers();
+  registerAiAssistantHandlers();
   registerFileHandlers();
   registerNewAccountHandlers();
   registerPreFundReconciliationHandlers();
@@ -26595,6 +26829,24 @@ if (hasSingleInstanceLock) app.whenReady()
           message: '自动化未能启动',
           details: [automationError && automationError.message ? automationError.message : String(automationError)]
         });
+      }
+      // v3.2.26：后台常驻（托盘）与 AI助手浮窗；非关键能力，失败只留痕
+      try {
+        const trayReady = appBackground.start();
+        if (!trayReady && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+          // 静默启动却没建出托盘：必须把主窗口显示出来，否则找不回应用
+          showMainWindowFromBackground();
+        }
+        aiAssistant.start();
+      } catch (backgroundError) {
+        appendActivityLogEntry({
+          level: 'warning',
+          source: 'main',
+          domain: 'app-background',
+          message: '后台常驻未能启动',
+          details: [backgroundError && backgroundError.message ? backgroundError.message : String(backgroundError)]
+        });
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
       }
       scheduleAppUpdaterStartupCheck();
       finishStartupTotal('success');
@@ -27019,6 +27271,7 @@ if (!packagedRuntimeModeSelected) {
   });
 
   app.on('will-quit', () => {
+    disposeBackgroundPresence();
     if (darkModeScheduler) darkModeScheduler.stop();
   });
 
@@ -27029,6 +27282,8 @@ if (!packagedRuntimeModeSelected) {
   });
 
   app.on('activate', () => {
+    // v3.2.26：主窗口隐藏在后台时，点程序坞图标把它显示出来
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
     if (applicationStartupComplete && BrowserWindow.getAllWindows().length === 0) {
       createWindow({ instrumentation: 'supplemental' }).catch(handleStartupFailure);
     }

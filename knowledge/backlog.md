@@ -20,6 +20,20 @@
 
 ## 未实施
 
+### B215（P2 · 未做）v3.2.26「通用设置 / AI助手浮窗」的 Windows 实机验收
+
+- **来源**：2026-12-08 `feat/ai-assistant-floating-window`（v3.2.26 暂定），spec `changes/v3.2.26/feat/ai-assistant-floating-window/spec.md` §8。编号从 B214 起：B204–B213 由其他尚未合入的分支占用。本机（macOS 开发版）只能验证托盘菜单、隐藏 / 打开 / 退出、浮窗三态与设置页。
+- **影响**：以下均未在 Windows 上验证——托盘图标是否默认进溢出区、双击弹出主窗口；安装版与便携版的开机自启动登记与静默启动到托盘（便携版登记的是 `PORTABLE_EXECUTABLE_FILE`）；透明浮窗的观感、展开 / 收回动画、置顶与不进任务栏；125% / 150% 缩放和多显示器下的位置记忆；升级安装、空闲整理期间点 × 与托盘【退出】的表现；npm 生成的 `.cmd` 垫片能否被解析并由 node 启动。
+- **关闭条件**：Windows 安装包与便携版各走一遍上述各项并记录结果；发现问题另行登记。
+- **目标版本**：v3.2.26 发布验收
+
+### B214（P2 · 待核验）AI助手 的 WorkBuddy 接入未做真实联调
+
+- **来源**：2026-12-08 `feat/ai-assistant-floating-window`（v3.2.26 暂定），spec 同上 §8。用户确认「按官方协议实现」：本机未安装 WorkBuddy，实现依据官方命令行文档，测试用假命令行 `tests/fixtures/fake-codebuddy.js`。
+- **影响**：下列各项以实测为准，任何一项不符都可能让 WorkBuddy 接入不可用或行为与预期不同——命令行名称与安装位置（`codebuddy` / `cbc`）；`--model` 能否指定自定义模型、只用自定义模型时是否仍需登录；`--tools ""` 与 `--strict-mcp-config` 是否确实禁用全部工具与 MCP（「仅聊天」的依据）；流式输出的事件格式（现按 stream_event 增量 → 整条 assistant 消息 → result 三级回退解析）；init 消息是否返回 `session_id`、`--resume` 能否续接、命令行会话与桌面端会话是否互通；`~/.codebuddy/models.json` 的位置与结构。直连模型接口不受影响。
+- **关闭条件**：在装有 WorkBuddy 的机器上用真实自定义模型完成首轮对话、追问续接、停止、【新建会话】，并核对一次实际的命令行参数与输出；不符之处修正后复测。
+- **目标版本**：v3.2.26 发布前（由用户在装有 WorkBuddy 的机器上进行）
+
 ### B203（P3 · 未做）v3.2.25「优先识读文件名/sheet名」的 Windows 实机验收
 
 - **来源**：2026-12-01 `feat/statement-filename-account-recognition`（v3.2.25 暂定），spec `changes/v3.2.25/feat/statement-filename-account-recognition/spec.md` §7。本机（macOS 开发版，临时数据目录）走通了映射弹窗勾选行（浅色 / 深色）、按文件名与 Sheet 名识别后不弹确认页直接生成、识别不出时弹确认页、重新导入覆盖、`info.log` 识别记录。

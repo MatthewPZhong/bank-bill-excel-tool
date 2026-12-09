@@ -1,0 +1,256 @@
+'use strict';
+
+// AI助手接入一：WorkBuddy 命令行（v3.2.26，spec §4.5）。
+//   每轮对话起一个 `codebuddy -p` 子进程，提示词走 stdin，逐行读 stream-json。
+//   - 仅聊天：固定带 `--tools ""`（禁用全部内置工具）与 `--strict-mcp-config`（不加载任何 MCP），
+//     不传任何放权参数（-y / --permission-mode / --allowedTools 等）。
+//   - 工作目录是专用空目录，不是安装目录（会锁住升级）也不是文档目录（里面有业务文件）。
+//   - 子进程按仓库规则走内存准入（memoryCarrierAdmission）；登记只在进程 exit 时释放，
+//     所以启动前必须确认可执行文件存在——找不到时进程只报 error 不报 exit。
+//   - 模型 ID、会话 ID 进入命令行参数前已按严格字符集校验（settings.js）。
+//   真实 WorkBuddy 联调尚未做（spec §8）：流式事件格式、.cmd 垫片启动方式以实测为准。
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { memoryCarrierAdmission } = require('../../memory-activity');
+const { createNdjsonParser, createWorkbuddyStreamInterpreter } = require('../stream-parsers');
+const { isValidModelId, isValidSessionId } = require('../settings');
+
+const TURN_TIMEOUT_MS = 120000;
+const KILL_RETRY_MS = 500;
+const MAX_STDERR_BYTES = 8192;
+const CLI_NAMES = Object.freeze(['codebuddy', 'cbc']);
+const NO_TOOLS_SETTINGS = JSON.stringify({ disableAllHooks: true });
+
+class AssistantProviderError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'AssistantProviderError';
+    this.code = code;
+  }
+}
+
+function buildWorkbuddyArgs({ model, sessionId }) {
+  if (!isValidModelId(model)) throw new AssistantProviderError('MODEL_REQUIRED', '尚未设置默认模型，请在 设置 → AI设置 → AI助手 中填写');
+  const args = [
+    '-p',
+    '--output-format', 'stream-json',
+    '--include-partial-messages',
+    '--tools', '',
+    '--strict-mcp-config',
+    '--settings', NO_TOOLS_SETTINGS,
+    '--model', model
+  ];
+  if (sessionId) {
+    if (!isValidSessionId(sessionId)) throw new AssistantProviderError('SESSION_INVALID', '指定会话的 ID 无效，请在 AI设置 中重新填写或新建会话');
+    args.push('--resume', sessionId);
+  }
+  return args;
+}
+
+function isFile(candidate, fsImpl) {
+  try {
+    return fsImpl.statSync(candidate).isFile();
+  } catch (_error) {
+    return false;
+  }
+}
+
+function findOnPath(names, { env, platform, fsImpl }) {
+  const pathValue = String((env && (env.PATH || env.Path || env.path)) || '');
+  const separator = platform === 'win32' ? ';' : ':';
+  const extensions = platform === 'win32' ? ['.exe', '.cmd'] : [''];
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  for (const directory of pathValue.split(separator).map((item) => item.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
+    for (const name of names) {
+      for (const extension of extensions) {
+        const candidate = pathApi.join(directory, `${name}${extension}`);
+        if (isFile(candidate, fsImpl)) return candidate;
+      }
+    }
+  }
+  return '';
+}
+
+// npm 在 Windows 上为命令行生成的 .cmd 垫片形如：
+//   ... "%_prog%"  "%dp0%\node_modules\@tencent-ai\codebuddy-code\bin\codebuddy" %*
+// Node 不允许不经 shell 直接 spawn .cmd，这里取出垫片指向的脚本，改用 node 直接运行。
+function parseCmdShimTarget(shimPath, content) {
+  const pattern = /"%(?:~dp0|dp0%)\\([^"]+)"\s+%\*/g;
+  let match;
+  let target = '';
+  while ((match = pattern.exec(String(content || ''))) !== null) target = match[1];
+  if (!target) return '';
+  return path.win32.resolve(path.win32.dirname(shimPath), target);
+}
+
+function resolveCliCommand({ configuredPath, env, platform, fsImpl = fs }) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  let located = '';
+  if (configuredPath) {
+    if (!pathApi.isAbsolute(configuredPath) || !isFile(configuredPath, fsImpl)) {
+      throw new AssistantProviderError('CLI_NOT_FOUND', 'AI设置 中填写的 WorkBuddy 命令行路径不存在');
+    }
+    located = configuredPath;
+  } else {
+    located = findOnPath(CLI_NAMES, { env, platform, fsImpl });
+    if (!located) {
+      throw new AssistantProviderError('CLI_NOT_FOUND', '未找到 WorkBuddy 命令行（codebuddy），请先安装，或在 AI设置 中填写命令行路径');
+    }
+  }
+  if (platform !== 'win32' || /\.exe$/i.test(located)) {
+    return { command: located, prefixArgs: [] };
+  }
+  // Windows 上只有 .exe 能直接启动：.cmd / .bat 垫片取其指向的入口，其余（手填的脚本入口）交给 node 运行
+  let script = located;
+  if (/\.(cmd|bat)$/i.test(located)) {
+    try {
+      script = parseCmdShimTarget(located, fsImpl.readFileSync(located, 'utf8'));
+    } catch (_error) {
+      script = '';
+    }
+    if (!script || !isFile(script, fsImpl)) {
+      throw new AssistantProviderError('CLI_SHIM_UNSUPPORTED', '无法直接启动该 WorkBuddy 命令行，请在 AI设置 中填写 codebuddy 的 .exe 或脚本入口路径');
+    }
+    if (/\.exe$/i.test(script)) return { command: script, prefixArgs: [] };
+  }
+  const besideShim = path.win32.join(path.win32.dirname(located), 'node.exe');
+  const node = isFile(besideShim, fsImpl) ? besideShim : findOnPath(['node'], { env, platform, fsImpl });
+  if (!node) {
+    throw new AssistantProviderError('CLI_NODE_MISSING', '未找到运行 WorkBuddy 命令行所需的 node，请在 AI设置 中填写命令行路径');
+  }
+  return { command: node, prefixArgs: [script] };
+}
+
+function clipStderr(buffers) {
+  const text = Buffer.concat(buffers).toString('utf8').replace(/\s+/g, ' ').trim();
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
+
+function createWorkbuddyCliProvider({
+  getConfig,
+  getWorkingDirectory,
+  env = process.env,
+  platform = process.platform,
+  fsImpl = fs,
+  turnTimeoutMs = TURN_TIMEOUT_MS,
+  onSessionId
+}) {
+  // 返回 { promise, cancel }；promise 在进程退出后才结束（内存登记随 exit 释放）。
+  function startTurn({ text, onDelta }) {
+    const config = getConfig();
+    const args = buildWorkbuddyArgs({ model: config.model, sessionId: config.sessionId });
+    const resolved = resolveCliCommand({ configuredPath: config.cliPath, env, platform, fsImpl });
+    const cwd = getWorkingDirectory();
+    fsImpl.mkdirSync(cwd, { recursive: true });
+
+    // 准入检查在创建进程之前同步完成：有低内存任务在跑时直接拒绝，不起进程
+    let child;
+    try {
+      child = memoryCarrierAdmission(null).observe(spawn(resolved.command, [...resolved.prefixArgs, ...args], {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      }));
+    } catch (error) {
+      if (error && error.code === 'RESOURCE_MEMORY_ACTIVITY_BUSY') {
+        throw new AssistantProviderError('BUSY', '应用正在处理占用内存较大的任务，请稍后再试');
+      }
+      throw new AssistantProviderError('CLI_START_FAILED', '启动 WorkBuddy 命令行失败');
+    }
+
+    let cancelled = false;
+    let timedOut = false;
+    let exited = false;
+    let killTimer = null;
+    const stderrChunks = [];
+    let stderrBytes = 0;
+
+    function kill() {
+      if (exited) return;
+      try { child.kill(); } catch (_error) { /* 进程可能刚好退出 */ }
+      if (!killTimer) {
+        killTimer = setInterval(() => {
+          if (exited) return;
+          try { child.kill('SIGKILL'); } catch (_error) { /* 同上 */ }
+        }, KILL_RETRY_MS);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+      }
+    }
+
+    const interpreter = createWorkbuddyStreamInterpreter({
+      onDelta: (delta) => { if (!cancelled && !timedOut) onDelta(delta); },
+      onSessionId: (sessionId) => {
+        if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
+      }
+    });
+    const parser = createNdjsonParser((message) => interpreter.handle(message));
+
+    const promise = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { timedOut = true; kill(); }, turnTimeoutMs);
+      if (typeof timeout.unref === 'function') timeout.unref();
+
+      function finish(code, spawnError) {
+        if (exited) return;
+        exited = true;
+        clearTimeout(timeout);
+        if (killTimer) clearInterval(killTimer);
+        parser.flush();
+        const summary = interpreter.summary();
+        // 进程没起来时只有 error、没有 exit，而内存登记只认 exit：进程从未存在，补发一次让登记释放，
+        // 否则这条登记会一直挡住低内存任务
+        if (spawnError && child.pid === undefined) {
+          try { child.emit('exit', null, null); } catch (_error) { /* 监听方出错不影响本轮收尾 */ }
+        }
+        if (cancelled) return resolve({ cancelled: true });
+        if (timedOut) return reject(new AssistantProviderError('TIMEOUT', '模型长时间没有回复，已停止本次对话'));
+        if (spawnError) return reject(new AssistantProviderError('CLI_START_FAILED', '启动 WorkBuddy 命令行失败'));
+        const resumeHint = config.sessionId ? '；如果是指定会话无法续接，请在 AI设置 中新建会话' : '';
+        if (summary.errorMessage) return reject(new AssistantProviderError('MODEL_ERROR', `${summary.errorMessage}${resumeHint}`));
+        if (code !== 0) {
+          const detail = clipStderr(stderrChunks);
+          return reject(new AssistantProviderError('CLI_FAILED', `WorkBuddy 命令行异常退出${detail ? `：${detail}` : ''}${resumeHint}`));
+        }
+        if (!summary.emittedAny) return reject(new AssistantProviderError('EMPTY_REPLY', `没有收到回复${resumeHint}`));
+        return resolve({ cancelled: false });
+      }
+
+      child.stdout.on('data', (chunk) => parser.push(chunk));
+      child.stderr.on('data', (chunk) => {
+        if (stderrBytes >= MAX_STDERR_BYTES) return;
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      });
+      // 流在进程退出后才读完：等 close 再收尾，避免丢最后几行
+      child.once('close', (code) => finish(code, null));
+      child.once('error', (error) => {
+        // 起不来时没有 exit / close；已起来的进程出错则结束它，等 close 收尾
+        if (child.pid === undefined) finish(null, error);
+        else kill();
+      });
+      child.stdin.on('error', () => { /* 进程提前退出时写入会报 EPIPE，由 close 统一收尾 */ });
+      child.stdin.end(text, 'utf8');
+    });
+
+    return {
+      promise,
+      cancel() {
+        cancelled = true;
+        kill();
+      }
+    };
+  }
+
+  return Object.freeze({ kind: 'workbuddy', keepsHistory: false, startTurn });
+}
+
+module.exports = {
+  AssistantProviderError,
+  TURN_TIMEOUT_MS,
+  buildWorkbuddyArgs,
+  createWorkbuddyCliProvider,
+  parseCmdShimTarget,
+  resolveCliCommand
+};
