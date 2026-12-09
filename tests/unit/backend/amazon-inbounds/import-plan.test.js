@@ -121,3 +121,41 @@ test('手工新增的行没有来源；原行的来源被改号后的行带走�
   assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '000001', null, null, null]]);
   assert.deepEqual(diff.added.map(lineage), [['000009', 11, 5, 2], ['000010', null, null, null]]);
 });
+
+// 已不在关联表里的原始行：原始表里的业务列，加上它离开关联表时的快照。
+const detached = (rawRowId, key, snapshot = null) => ({
+  rawRowId, rawFileId: 5, storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: `ST-${key}`, shipmentNumber: 'SH001',
+  payableInr: '1000', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00', lastSnapshot: snapshot
+});
+
+test('恢复回来的旧行占着另一笔现在用的 Batch #：先按内容认回自己的原始行，不接手那一笔的来源', () => {
+  // A（原始行 11）原来是 000002，被删掉；之后 B（原始行 12）制单时复用了 000002。现在把含 A、不含 B 的旧表导回来。
+  const current = [owned(1, '000001', 'x', 10), { ...owned(2, '000002', 'b', 12), runId: 3 }];
+  const sources = [detached(11, 'a', { ...link('000002', { statementNumber: 'ST-a' }), runId: 2 })];
+  const diff = diffLinkRows(current, [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(diff.conflicts, []);
+  assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 11, 5, 2]]);
+
+  // 没有可认回的原始行时，同一个 Batch # 下改了业务列仍按更正处理，保留来源。
+  const corrected = diffLinkRows(current, [link('000001', { statementNumber: 'ST-x' }), link('000002', { statementNumber: 'ST-b', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(corrected.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '000002', 12, 5, 3]]);
+});
+
+test('已脱离的原始行按原始表的写法或离开时的写法认回；多个候选时记冲突', () => {
+  const snapshot = { ...link('000004', { statementNumber: 'ST-a', payableInr: '900' }), runId: 2 };
+  const sources = [detached(11, 'a', snapshot)];
+  const byRaw = diffLinkRows([], [link('000009', { statementNumber: 'ST-a' })], sources);
+  assert.deepEqual(byRaw.added.map(lineage), [['000009', 11, 5, 2]]);
+  const bySnapshot = diffLinkRows([], [link('000009', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(bySnapshot.added.map(lineage), [['000009', 11, 5, 2]]);
+
+  const both = diffLinkRows([], [link('000008', { statementNumber: 'ST-a' }), link('000009', { statementNumber: 'ST-a', payableInr: '900', usd: '11.25' })], sources);
+  assert.deepEqual(both.conflicts.map((item) => [item.kind, item.batchNos]), [['detached', ['000008', '000009']]]);
+  assert.equal(both.conflictLines.length, 1);
+
+  const renumbered = diffLinkRows(
+    [owned(1, '000001', 'a', 11), owned(2, '000002', 'a', 12)],
+    [link('000007', { statementNumber: 'ST-a' }), link('000008', { statementNumber: 'ST-a' })]
+  );
+  assert.deepEqual(renumbered.conflicts.map((item) => [item.kind, item.batchNos, item.sourceBatchNos]), [['renumbered', ['000007', '000008'], ['000001', '000002']]]);
+});

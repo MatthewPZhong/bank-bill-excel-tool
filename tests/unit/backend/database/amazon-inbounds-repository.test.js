@@ -258,6 +258,10 @@ test('关联表分页取数：总数、偏移与每页行数', (t) => {
   const page = repo.listLinkRows(db, { offset: 1, limit: 1 });
   assert.deepEqual([page.total, page.offset, page.rows.map((row) => row.batchNo)], [3, 1, ['000002']]);
   assert.deepEqual(repo.listLinkRows(db, { offset: 5 }).rows, []);
+  // 按 id 取：结果按 Batch # 排，不存在的 id 不返回。
+  const ids = repo.listAllLinkRows(db).map((row) => row.id);
+  assert.deepEqual(repo.listLinkRowsByIds(db, [ids[2], 9999, ids[0]]).map((row) => row.batchNo), ['000001', '000003']);
+  assert.deepEqual(repo.listLinkRowsByIds(db, []), []);
   assert.deepEqual(repo.pageOf({ offset: -3, limit: 0 }), repo.pageOf());
 });
 

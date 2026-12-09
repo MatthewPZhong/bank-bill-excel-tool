@@ -21,6 +21,7 @@ const {
   parseApprovedOnText,
   usdFromInr
 } = require('../../backend/amazon-inbounds/values');
+const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 
 const SHEET_NAME = 'Sheet1';
 const RAW_WIDTHS = Object.freeze([2.9, 20.6, 23.5, 20.8, 20.8, 31.4, 17.3, 22.4]);
@@ -67,6 +68,22 @@ function numericCell(text, label) {
   return number;
 }
 
+// 文本单元格按 OOXML 的 ST_Xstring 规则转义：字面的 _x0041_ 不转义会被 Excel 读成 A，回车符不转义会被吃掉。
+//   转义之后读回来还是原来的字。超过单元格字符上限或 Excel 存不了的字符直接报错，不截断
+//   （入库时已校验，正常不会走到）；报错只说位置，不带内容。
+function textCell(value, label) {
+  try {
+    return encodeExcelStXstring(assertExcelCellTextLength(value));
+  } catch (_error) {
+    throw new Error(`${label}无法原样写成 Excel 文本`);
+  }
+}
+
+// 原始表首列的序号：只有写成数值再读回来还是原文的整数才写数值，其余（空、带前导零、NaN 之类的文字）写文本。
+function sequenceCell(seqText, label) {
+  return /^(0|[1-9]\d{0,14})$/.test(seqText) ? Number(seqText) : textCell(seqText, label);
+}
+
 // Ref 是 8 位数字：写成数值会丢掉前导零的（如 02010910）写成文本，读回来还是原样。
 function refCell(ref) {
   return /^[1-9]\d*$/.test(ref) ? Number(ref) : ref;
@@ -86,7 +103,12 @@ async function buildResultWorkbook(linkRows) {
   for (const row of linkRows) {
     const paymentId = buildPaymentId(row.ref, row.batchNo);
     styleRow(
-      sheet.addRow([paymentId, row.sellerId, numericCell(row.usd, `${paymentId} 的 amount `), RESULT_CURRENCY]),
+      sheet.addRow([
+        paymentId,
+        textCell(row.sellerId, `${paymentId} 的 seller_id `),
+        numericCell(row.usd, `${paymentId} 的 amount `),
+        RESULT_CURRENCY
+      ]),
       DATA_FONT,
       MIDDLE
     );
@@ -110,19 +132,21 @@ async function buildLinkWorkbook(linkRows) {
     const usdValue = numericCell(row.usd, `${where} USD `);
     const usdMatchesFormula = usdFromInr(row.payableInr, row.fxRate) === row.usd;
     const approvedOnSerial = isoToExcelSerial(row.approvedOn);
+    const textAt = (index, value) => textCell(value, `${where} ${LINK_HEADERS[index]} `);
+    const sellerId = textAt(11, row.sellerId);
     const excelRow = sheet.addRow([
-      row.fileName,
-      row.storeName,
-      row.amazonSellerId,
-      row.statementNumber,
-      row.shipmentNumber,
+      textAt(0, row.fileName),
+      textAt(1, row.storeName),
+      textAt(2, row.amazonSellerId),
+      textAt(3, row.statementNumber),
+      textAt(4, row.shipmentNumber),
       numericCell(row.payableInr, `${where} ${LINK_HEADERS[5]} `),
-      row.approvedBy,
+      textAt(6, row.approvedBy),
       approvedOnSerial === null ? row.approvedOn : approvedOnSerial,
       row.batchNo,
       numericCell(row.fxRate, `${where} FX Rate `),
       usdMatchesFormula ? { formula: `ROUND(F${rowNumber}/J${rowNumber},2)`, result: usdValue } : usdValue,
-      row.sellerId === row.amazonSellerId ? { formula: `C${rowNumber}`, result: row.sellerId } : row.sellerId,
+      row.sellerId === row.amazonSellerId ? { formula: `C${rowNumber}`, result: sellerId } : sellerId,
       refCell(row.ref)
     ]);
     styleRow(excelRow, DATA_FONT, MIDDLE);
@@ -144,15 +168,17 @@ async function buildRawWorkbook(rawRows) {
   header.height = RAW_ROW_HEIGHT;
   styleRow(header, RAW_FONT, MIDDLE);
   rawRows.forEach((row, index) => {
+    const where = `第 ${index + 2} 行的`;
+    const textAt = (column, value) => textCell(value, `${where} ${RAW_HEADERS[column]} `);
     const excelRow = sheet.addRow([
-      String(Number(row.seqText)) === row.seqText ? Number(row.seqText) : row.seqText,
-      row.storeName,
-      row.amazonSellerId,
-      row.statementNumber,
-      row.shipmentNumber,
-      numericCell(row.payableInr, `第 ${index + 2} 行的 ${RAW_HEADERS[5]} `),
-      row.approvedBy,
-      parseApprovedOnText(row.approvedOnText) === row.approvedOn ? row.approvedOnText : formatApprovedOnText(row.approvedOn)
+      sequenceCell(row.seqText, `${where}序号`),
+      textAt(1, row.storeName),
+      textAt(2, row.amazonSellerId),
+      textAt(3, row.statementNumber),
+      textAt(4, row.shipmentNumber),
+      numericCell(row.payableInr, `${where} ${RAW_HEADERS[5]} `),
+      textAt(6, row.approvedBy),
+      textAt(7, parseApprovedOnText(row.approvedOnText) === row.approvedOn ? row.approvedOnText : formatApprovedOnText(row.approvedOn))
     ]);
     excelRow.height = RAW_ROW_HEIGHT;
     styleRow(excelRow, RAW_FONT, MIDDLE);

@@ -6483,7 +6483,7 @@ async function pickAmazonInboundsSavePath(title, defaultFileName) {
 //   数据管理的三栏查询、原始表另存为 / 删除、各栏导出、回导关联表（选择 → 比对 → 确认替换）。
 function registerAmazonInboundsHandlers() {
   ipcMain.handle('amazonInbounds:state', () => getAmazonInboundsService().getState());
-  ipcMain.handle('amazonInbounds:import:prepare', async () => {
+  ipcMain.handle('amazonInbounds:import:prepare', async (event) => {
     const service = getAmazonInboundsService();
     const choice = await showImportOpenDialog('amazon-inbounds', {
       title: '选择 Amazon Inbounds单原始表',
@@ -6492,7 +6492,11 @@ function registerAmazonInboundsHandlers() {
     });
     const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
     if (!filePaths.length) return { status: 'cancelled' };
-    return service.prepareImport({ filePaths });
+    // 读文件期间登记为进行中的业务：退出应用时等它读完并关掉读取器（大文件的共享字符串可能落在临时目录）。
+    return runRegisteredBusinessOperation(
+      { channel: 'amazonInbounds:import:prepare', moduleKey: 'Amazon Inbounds单管理', functionKey: '读取原始表' },
+      () => service.prepareImport({ filePaths })
+    )(event);
   });
   ipcMain.handle('amazonInbounds:import:discard', (_event, token) => getAmazonInboundsService().discardImport(token));
   supportIpcHandle('amazonInbounds:import:commit', '导入 Amazon Inbounds单原始表', (_event, payload) => (
@@ -6540,7 +6544,7 @@ function registerAmazonInboundsHandlers() {
     if (!targetPath) return { status: 'cancelled' };
     return service.exportData({ ...request, targetPath });
   });
-  ipcMain.handle('amazonInbounds:data:link-import:prepare', async () => {
+  ipcMain.handle('amazonInbounds:data:link-import:prepare', async (event) => {
     const service = getAmazonInboundsService();
     const choice = await showImportOpenDialog('amazon-inbounds', {
       title: '选择 Amazon Inbounds单关联表',
@@ -6549,7 +6553,10 @@ function registerAmazonInboundsHandlers() {
     });
     const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
     if (!filePath) return { status: 'cancelled' };
-    return service.prepareLinkImport({ filePath });
+    return runRegisteredBusinessOperation(
+      { channel: 'amazonInbounds:data:link-import:prepare', moduleKey: 'Amazon Inbounds单管理', functionKey: '读取关联表' },
+      () => service.prepareLinkImport({ filePath })
+    )(event);
   });
   ipcMain.handle('amazonInbounds:data:link-import:discard', (_event, token) => (
     getAmazonInboundsService().discardLinkImport(token)

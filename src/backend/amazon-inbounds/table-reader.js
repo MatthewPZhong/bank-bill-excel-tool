@@ -12,6 +12,8 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 
 const { describeHeaderMismatch, normalizeHeaders } = require('../file-service/header-structure-diff');
+const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS, encodeExcelStXstring } = require('../xlsx/excel-text');
+const { classifyExcelNumberFormat } = require('../xlsx/number-date');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const {
   LINK_HEADERS,
@@ -326,6 +328,33 @@ function unusable(cell, header, problems) {
   return true;
 }
 
+// 文本要能原样写进 Excel 再读回来（另存为、导出之后再导入必须还是同一份数据）：
+//   不能超过单元格的字符上限，不能含 Excel 存不了的字符。
+function storableText(text, header, problems) {
+  if (text.length > EXCEL_CELL_TEXT_MAX_UTF16_UNITS) {
+    problems.push(`${header} 超过 Excel 单元格 ${EXCEL_CELL_TEXT_MAX_UTF16_UNITS} 个字符的上限`);
+    return false;
+  }
+  if (text.includes(REPLACEMENT_CHARACTER)) {
+    problems.push(`${header} ${UNREADABLE_TEXT_HINT}`);
+    return false;
+  }
+  try {
+    encodeExcelStXstring(text);
+  } catch (_error) {
+    problems.push(`${header} 含 Excel 无法保存的字符`);
+    return false;
+  }
+  return true;
+}
+
+// 数值单元格设成了日期、时间格式：Excel 里看到的是日期，底下是日期序号，不能当金额、汇率或编号用。
+function dateFormatted(cell, header, problems, expected = '不是数字') {
+  if (cell.type !== 'number' || !classifyExcelNumberFormat(cell.format).isDateLike) return false;
+  problems.push(`${header} 是日期 / 时间格式的单元格，${expected}`);
+  return true;
+}
+
 // 数值单元格按数字格式显示出来的文本；常规、文本格式不比较，返回 null。
 function formattedNumberText(cell) {
   if (/^(general|@)$/i.test(cell.format)) return null;
@@ -344,11 +373,9 @@ function readIdentifier(cell, header, problems) {
     return '';
   }
   if (unusable(cell, header, problems)) return '';
-  if (cell.type === 'text') {
-    if (cell.text.includes(REPLACEMENT_CHARACTER)) problems.push(`${header} ${UNREADABLE_TEXT_HINT}`);
-    return cell.text;
-  }
+  if (cell.type === 'text') return storableText(cell.text, header, problems) ? cell.text : '';
   if (cell.type === 'number') {
+    if (dateFormatted(cell, header, problems, '不是文本')) return '';
     const plain = decimalLexicalToText(cell.lexical);
     const value = /^-?\d+$/.test(plain) ? plain : numericLexicalToDecimal(cell.lexical);
     const shown = formattedNumberText(cell);
@@ -377,6 +404,7 @@ function readDecimal(cell, header, problems, invalidText = '不是数字') {
       return '';
     }
   } else if (cell.type === 'number') {
+    if (dateFormatted(cell, header, problems)) return '';
     value = numericLexicalToDecimal(cell.lexical);
   }
   if (!value) problems.push(`${header} ${invalidText}`);
@@ -394,6 +422,7 @@ function readApprovedOn(cell, header, problems, invalidText) {
   let iso = '';
   let text = '';
   if (cell.type === 'text') {
+    if (!storableText(cell.text, header, problems)) return { iso: '', text: '' };
     iso = parseApprovedOnText(cell.text);
     text = cell.text;
   } else {
@@ -416,7 +445,7 @@ function readDigits(cell, header, problems, normalize, invalidText) {
     problems.push(`${header} 为空`);
     return '';
   }
-  if (unusable(cell, header, problems)) return '';
+  if (unusable(cell, header, problems) || dateFormatted(cell, header, problems)) return '';
   const value = normalize(plainText(cell));
   if (!value) problems.push(`${header} ${invalidText}`);
   return value;
@@ -428,6 +457,9 @@ function extraColumnProblem(extraColumn) {
 
 // 原始表：返回 { ok, fileName, rows }，每行含 7 个业务列的规整值、原文与指纹。
 async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {}) {
+  // 文件名会写进关联表的 File Name 列，同样要存得进 Excel。
+  const nameProblems = [];
+  if (!storableText(fileName, '文件名', nameProblems)) return failure(`${nameProblems[0]}，请改名后再导入`);
   const table = await readTable(filePath, {
     fileName, extensions: RAW_EXTENSIONS, width: RAW_HEADERS.length, maxBytes: MAX_FILE_BYTES, maxDataRows: MAX_DATA_ROWS
   });
@@ -440,6 +472,9 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
   for (const { rowNumber, cells, extraColumn } of table.rows) {
     const problems = [];
     if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
+    // 首列序号不是业务列、不参与比对，但会原样写回另存的文件，所以同样要存得下。
+    const seqText = plainText(cells[0]);
+    storableText(seqText, '第 1 列（序号）', problems);
     const storeName = readIdentifier(cells[1], RAW_HEADERS[1], problems);
     const amazonSellerId = readIdentifier(cells[2], RAW_HEADERS[2], problems);
     const statementNumber = readIdentifier(cells[3], RAW_HEADERS[3], problems);
@@ -454,7 +489,7 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
     const row = {
       rowNumber,
       ordinal: rows.length + 1,
-      seqText: plainText(cells[0]),
+      seqText,
       storeName,
       amazonSellerId,
       statementNumber,

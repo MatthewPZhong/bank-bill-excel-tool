@@ -15,6 +15,7 @@ const {
   HISTORY_OPERATION,
   LINK_HEADERS,
   LINK_TABLE_NAME,
+  MAX_DATA_ROWS,
   RAW_FILE_STATUS,
   RAW_HEADERS,
   RAW_TABLE_NAME,
@@ -493,26 +494,45 @@ function createAmazonInboundsService({
 
   // —— 数据管理 ——
 
-  // 没有查询词时由数据库分页；有查询词时取全表，在显示文本上匹配后再分页。
-  function listSection(options, { headers, displayRow, searchTexts }) {
+  // 最近一次查询命中的行 id。同一栏、同一个查询词、数据没有变过（修订号相同）时，滚动续页直接取这份结果，
+  //   不必每取一页都把整张关联表读出来再格式化一遍。
+  let searchCache = null;
+
+  function matchedLinkRowIds(section, query, searchTexts) {
+    const needle = query.trim().toLowerCase();
+    const { revision } = store.amazonInboundsOverview();
+    if (!searchCache || searchCache.section !== section || searchCache.needle !== needle || searchCache.revision !== revision) {
+      const ids = searchRows(store.amazonInboundsListAllLinkRows(), needle, searchTexts).map((row) => row.id);
+      searchCache = { section, needle, revision, ids };
+    }
+    return searchCache.ids;
+  }
+
+  // 没有查询词时由数据库分页；有查询词时在显示文本上匹配，命中的行再按页取。
+  function listSection(options, { section, headers, displayRow, searchTexts }) {
     const hasQuery = typeof options.query === 'string' && options.query.trim() !== '';
     let page;
     if (hasQuery) {
-      const matched = searchRows(store.amazonInboundsListAllLinkRows(), options.query, searchTexts);
+      const ids = matchedLinkRowIds(section, options.query, searchTexts);
       const { offset, limit } = pageWindow(options);
-      page = { total: matched.length, offset, rows: matched.slice(offset, offset + limit) };
+      page = { total: ids.length, offset, rows: store.amazonInboundsListLinkRowsByIds(ids.slice(offset, offset + limit)) };
     } else {
+      searchCache = null;
       page = store.amazonInboundsListLinkRows(options);
     }
     return { status: 'success', headers: [...headers], total: page.total, offset: page.offset, rows: page.rows.map(displayRow) };
   }
 
   function listResults(options = {}) {
-    return listSection(options || {}, { headers: RESULT_HEADERS, displayRow: resultDisplayRow, searchTexts: resultDisplayRow });
+    return listSection(options || {}, {
+      section: SECTION.RESULTS, headers: RESULT_HEADERS, displayRow: resultDisplayRow, searchTexts: resultDisplayRow
+    });
   }
 
   function listLinks(options = {}) {
-    return listSection(options || {}, { headers: LINK_HEADERS, displayRow: linkDisplayRow, searchTexts: linkSearchTexts });
+    return listSection(options || {}, {
+      section: SECTION.LINKS, headers: LINK_HEADERS, displayRow: linkDisplayRow, searchTexts: linkSearchTexts
+    });
   }
 
   function rawFileSummary(file) {
@@ -618,6 +638,13 @@ function createAmazonInboundsService({
       const files = store.amazonInboundsListRawFilesByImportedDate({ startDate, endDate });
       const rows = files.flatMap((item) => item.rows);
       if (!rows.length) return failed('所选日期区间内没有导入的原始表');
+      // 导出的原始表要能再导入：合计行数超过单个原始表的上限时不出文件。
+      if (rows.length > MAX_DATA_ROWS) {
+        return failed(
+          `所选日期区间内共 ${rows.length} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`,
+          ['请缩小日期区间，或在列表里对单个文件点【另存为】']
+        );
+      }
       return {
         status: 'success',
         rows,

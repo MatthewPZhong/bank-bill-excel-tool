@@ -721,7 +721,13 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       async function viewRawFile(file) {
         const generation = renderGeneration;
         const version = renderVersion;
-        const found = await api.getRawFile({ fileId: file.id });
+        let found;
+        try {
+          found = await api.getRawFile({ fileId: file.id });
+        } catch (error) {
+          // 主进程拒绝了这次请求（如等待资源超时）：照样给出读取失败的原因。
+          found = { status: 'failed', message: error && error.message ? error.message : String(error) };
+        }
         if (!current(generation, version) || !modal.handle.isTop()) return;
         if (!succeeded(found)) {
           showMessage('无法查看', failureText(found, '读取失败'), 'error');

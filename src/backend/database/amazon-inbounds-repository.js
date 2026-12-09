@@ -272,6 +272,11 @@ function listLinkRows(db, options = {}) {
   return { total, offset, rows };
 }
 
+// 按 id 取关联表行，按 Batch # 排序；已不存在的 id 不返回。
+function listLinkRowsByIds(db, ids) {
+  return linkRowsByIds(db, Array.isArray(ids) ? ids : []).sort((left, right) => (left.batchNo < right.batchNo ? -1 : 1));
+}
+
 function countLinkRowsByRun(db, runId) {
   return db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows WHERE run_id = ?').get(runId).total;
 }
@@ -416,6 +421,7 @@ module.exports = {
   listDetachedRawRows,
   listLinkHistory,
   listLinkRows,
+  listLinkRowsByIds,
   listLinkRowsByRun,
   listPendingRawRows,
   listRawFiles,

@@ -433,3 +433,59 @@ test('回导的关联表不受单个原始表的行数上限约束：超过原�
   assert.equal(result.rows.length, MAX_DATA_ROWS + 1);
   assert.equal(result.rows[MAX_DATA_ROWS].batchNo, String(MAX_DATA_ROWS + 1).padStart(6, '0'));
 });
+
+test('数值单元格设成了日期、时间格式时不当成金额、汇率、编号或标识读入', async (t) => {
+  const dir = tempDir(t);
+  const raw = await parseRawFile(writeXlsx(dir, 'date-amount.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })], {
+    cells: { F2: { t: 'n', v: 46275, z: 'yyyy-mm-dd' }, C3: { t: 'n', v: 0.5, z: 'h:mm' } }
+  }));
+  assert.equal(raw.ok, false);
+  assert.deepEqual(raw.detailLines, [
+    '第 2 行：[PayableToMerchant (INR)] 是日期 / 时间格式的单元格，不是数字',
+    '第 3 行：Amazon SellerID 是日期 / 时间格式的单元格，不是文本'
+  ]);
+
+  const link = await parseLinkFile(writeXlsx(dir, 'date-link.xlsx', [LINK_HEADERS, linkRow()], {
+    cells: {
+      I2: { t: 'n', v: 1, z: 'm/d/yy' }, J2: { t: 'n', v: 80, z: 'yyyy/m/d' },
+      K2: { t: 'n', v: 12.5, z: '[h]:mm:ss' }, M2: { t: 'n', v: 20260910, z: 'd-mmm-yy' }
+    }
+  }));
+  assert.equal(link.ok, false);
+  assert.deepEqual(link.detailLines, [
+    '第 2 行：Batch # 是日期 / 时间格式的单元格，不是数字；FX Rate 是日期 / 时间格式的单元格，不是数字；'
+      + 'USD 是日期 / 时间格式的单元格，不是数字；Ref 是日期 / 时间格式的单元格，不是数字'
+  ]);
+
+  // 金额带千分位、两位小数之类的数字格式照常读入；Approved_On 本来就是日期格式的单元格。
+  const ok = await parseRawFile(writeXlsx(dir, 'formatted.xlsx', [RAW_HEADER_ROW, rawRow()], {
+    cells: { F2: { t: 'n', v: 1234.5, z: '#,##0.00' }, H2: { t: 'n', v: 46270.2305555556, z: 'yyyy/m/d h:mm AM/PM' } }
+  }));
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.deepEqual([ok.rows[0].payableInr, ok.rows[0].approvedOn], ['1234.5', '2026-09-05T05:32:00']);
+});
+
+test('文本要能原样存进 Excel：超过单元格字符上限、含 Excel 存不了的字符的行拒绝', async (t) => {
+  const dir = tempDir(t);
+  const long = 'S'.repeat(32768);
+  const result = await parseRawFile(writeCsv(dir, 'text.csv', [
+    RAW_HEADER_LINE,
+    `1,${long},SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM`,
+    '2,测试店铺,SELLER\uFFFE001,ST002,SH001,100,Tester,Sep  5 2026  5:32AM',
+    `${long},测试店铺,SELLER001,ST003,SH001,100,Tester,Sep  5 2026  5:32AM`,
+    `4,${'S'.repeat(32767)},SELL_x0041_ER,ST004,SH001,100,Tester,Sep  5 2026  5:32AM`
+  ]));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, [
+    '第 2 行：StoreName 超过 Excel 单元格 32767 个字符的上限',
+    '第 3 行：Amazon SellerID 含 Excel 无法保存的字符',
+    '第 4 行：第 1 列（序号） 超过 Excel 单元格 32767 个字符的上限'
+  ]);
+
+  // 文件名会写进关联表的 File Name 列：存不进 Excel 的文件名在导入时就拒绝。
+  const good = writeCsv(dir, 'good.csv', [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']);
+  const badName = await parseRawFile(good, { fileName: 'PS\uFFFF.csv' });
+  assert.equal(badName.ok, false);
+  assert.match(badName.message, /^文件名 含 Excel 无法保存的字符，请改名后再导入$/);
+  assert.equal((await parseRawFile(good, { fileName: 'PS_x0041_.csv' })).ok, true);
+});

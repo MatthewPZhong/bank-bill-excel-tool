@@ -408,6 +408,16 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await ai.settle();
       const manager = ai.top().querySelector('[role="dialog"]');
       const rowButton = (fileId, action) => manager.querySelector('[data-raw-action="' + action + '"][data-file-id="' + fileId + '"]');
+      // 主进程拒绝这次读取（不是返回失败结果）时也要给出原因。
+      const readRawFile = ai.api.getRawFile;
+      ai.api.getRawFile = () => Promise.reject(new Error('等待资源超时'));
+      rowButton(1, 'view').click();
+      await ai.settle();
+      out.viewRejected = { title: ai.title(), text: ai.text(), stack: ai.root.children.length };
+      ai.click('confirm');
+      await ai.settle();
+      ai.api.getRawFile = readRawFile;
+
       rowButton(1, 'view').click();
       await ai.settle();
       out.view = { title: ai.title(), request: ai.last('getRawFile'), heads: [...ai.top().querySelectorAll('thead th')].map((cell) => cell.textContent),
@@ -458,6 +468,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.errors = window.__testErrors;
       return out;
     })()`);
+    assert.equal(result.viewRejected.title, '无法查看');
+    assert.match(result.viewRejected.text, /等待资源超时/);
+    assert.equal(result.viewRejected.stack, 2);
     assert.equal(result.view.title, 'PS-000001.csv');
     assert.deepEqual(result.view.request, { fileId: 1 });
     assert.deepEqual(result.view.heads, ['0', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber', '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On']);

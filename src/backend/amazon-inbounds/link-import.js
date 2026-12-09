@@ -58,12 +58,14 @@ function detachedSources(detachedRawRows) {
   });
 }
 
-// 文件里每一行该挂在哪条来源上。一条来源只给一行：
+// 文件里每一行该挂在哪条来源上。一条来源只给一行，先按内容认，最后才按 Batch # 兜底：
 //   1. Batch # 与业务列都没变的行保持原样；
 //   2. 业务列相同但 Batch # 变了的行（改号、删行后重新排号），在一对一时沿用那条来源；
-//   3. 同一个 Batch # 下改了业务列的行（如更正金额），原来源没被别的行带走时保留；
-//   4. 还没有来源的行，与已不在关联表里的原始行一对一对上时挂回去（把之前删掉的行恢复回来）；
-//   其余的行没有来源（手工新增）。第 2、4 步遇到多个候选时记为冲突。
+//   3. 还没有来源的行，与已不在关联表里的原始行一对一对上时挂回去（把之前删掉的行恢复回来）；
+//   4. 同一个 Batch # 下改了业务列的行（如更正金额），原来源没被别的行带走时保留。
+//   其余的行没有来源（手工新增）。第 2、3 步遇到多个候选时记为冲突。
+//   第 3 步必须在第 4 步之前：Batch # 会被复用（删掉末尾的行之后再制单），恢复回来的旧行可能正好占着
+//   另一笔现在用的号，按号兜底会把那一笔的来源错给它。
 function resolveLineage(current, incoming, detachedRawRows) {
   const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
   const resolved = new Map();
@@ -94,11 +96,6 @@ function resolveLineage(current, incoming, detachedRawRows) {
     if (!owners) continue;
     if (rows.length === 1 && owners.length === 1) claim(rows[0], owners[0]);
     else conflict(CONFLICT_KIND.RENUMBERED, rows, owners.map((owner) => owner.batchNo));
-  }
-
-  for (const row of open()) {
-    const existing = currentByBatch.get(row.batchNo);
-    if (existing && !claimed.has(existing.id) && (existing.rawRowId ?? null) !== null) claim(row, existing);
   }
 
   const sources = detachedSources(detachedRawRows);
@@ -135,6 +132,11 @@ function resolveLineage(current, incoming, detachedRawRows) {
       involved.forEach((item) => reported.add(item));
       conflict(CONFLICT_KIND.DETACHED, [...involved]);
     }
+  }
+
+  for (const row of open()) {
+    const existing = currentByBatch.get(row.batchNo);
+    if (existing && !claimed.has(existing.id) && (existing.rawRowId ?? null) !== null) claim(row, existing);
   }
 
   for (const row of incoming) {
