@@ -1,0 +1,304 @@
+'use strict';
+
+// v3.2.27 AI助手回复的 Markdown 显示（src/assistant/markdown.js；spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
+//   解析是纯函数，直接测；建节点用一个最小的假 DOM 测：只允许白名单里的标签、不设任何属性、不碰 innerHTML，
+//   流式（每次多几个字再渲染）的结果与一次渲染全文相同，且没变的块原样复用。
+//   真实浏览器里的样子由 scripts/renderer-lifecycle/fixtures/assistant-window.js 覆盖。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const markdown = require('../../../src/assistant/markdown');
+
+const { parseBlocks, parseInline, plainText, render } = markdown;
+
+// ---- 最小假 DOM：只实现 render 用到的部分；用到其他能力（setAttribute、innerHTML 等）就报错 ----
+
+const ALLOWED_TAGS = new Set([
+  'p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'span', 'div', 'hr', 'blockquote', 'ul', 'ol', 'li',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td'
+]);
+
+class FakeNode {
+  constructor(doc, nodeName, text = null) {
+    this.ownerDocument = doc;
+    this.nodeName = nodeName;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.className = '';
+    this.text = text;
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  appendChild(node) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  insertBefore(node, reference) {
+    if (!reference) return this.appendChild(node);
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(reference), 0, node);
+    return node;
+  }
+  removeChild(node) {
+    const index = this.childNodes.indexOf(node);
+    assert.ok(index >= 0, 'removeChild 的节点应是子节点');
+    this.childNodes.splice(index, 1);
+    node.parentNode = null;
+    return node;
+  }
+  get textContent() {
+    return this.text !== null ? this.text : this.childNodes.map((child) => child.textContent).join('');
+  }
+  set textContent(value) {
+    if (this.text !== null) {
+      this.text = String(value);
+      return;
+    }
+    this.childNodes.forEach((child) => { child.parentNode = null; });
+    this.childNodes = [];
+    if (value !== '') this.appendChild(this.ownerDocument.createTextNode(String(value)));
+  }
+  set innerHTML(_value) { throw new Error('不应使用 innerHTML'); }
+  set outerHTML(_value) { throw new Error('不应使用 outerHTML'); }
+}
+
+function createDocument() {
+  const doc = {
+    created: [],
+    createElement(tag) {
+      const name = String(tag).toLowerCase();
+      doc.created.push(name);
+      return new FakeNode(doc, name.toUpperCase());
+    },
+    createTextNode(text) { return new FakeNode(doc, '#text', String(text)); }
+  };
+  return doc;
+}
+
+// 序列化成简短的 HTML 样子，便于断言（文字原样输出，不转义）
+function serialize(node) {
+  if (node.nodeName === '#text') return node.text;
+  const tag = node.nodeName.toLowerCase();
+  const attrs = `${node.className ? ` class="${node.className}"` : ''}${node.start !== undefined ? ` start="${node.start}"` : ''}`;
+  if (tag === 'br' || tag === 'hr') return `<${tag}${attrs}>`;
+  return `<${tag}${attrs}>${node.childNodes.map(serialize).join('')}</${tag}>`;
+}
+
+function renderHtml(text) {
+  const doc = createDocument();
+  const container = new FakeNode(doc, 'DIV');
+  render(container, text);
+  return { html: container.childNodes.map(serialize).join(''), doc, container };
+}
+
+const strip = (blocks) => blocks.map(({ source: _source, ...rest }) => ({
+  ...rest,
+  ...(rest.children ? { children: strip(rest.children) } : {}),
+  ...(rest.items ? { items: rest.items.map((item) => ({ ...item, children: strip(item.children) })) } : {})
+}));
+
+// ---- 块 ----
+
+test('标题与段落：# 到 ######；段落内单个换行保留为换行，空行分段', () => {
+  assert.deepEqual(strip(parseBlocks('# 一级\n###### 六级 ##\n####### 不是标题\n\n第一行\n第二行\n\n另一段')), [
+    { type: 'heading', level: 1, text: '一级' },
+    { type: 'heading', level: 6, text: '六级' },
+    { type: 'paragraph', text: '####### 不是标题' },
+    { type: 'paragraph', text: '第一行\n第二行' },
+    { type: 'paragraph', text: '另一段' }
+  ]);
+  assert.deepEqual(strip(parseBlocks('#没有空格\r\n\r\n')), [{ type: 'paragraph', text: '#没有空格' }], '# 后必须有空格；\\r\\n 按换行处理');
+  assert.deepEqual(parseBlocks(''), []);
+  assert.deepEqual(parseBlocks(null), []);
+});
+
+test('代码块：``` 与 ~~~；流式中没闭合时按代码显示到末尾；更短或不同的围栏不算结束', () => {
+  assert.deepEqual(strip(parseBlocks('```js\nconst a = 1;\n\nconst b = 2;\n```\n后文')), [
+    { type: 'code', lang: 'js', text: 'const a = 1;\n\nconst b = 2;', closed: true },
+    { type: 'paragraph', text: '后文' }
+  ]);
+  assert.deepEqual(strip(parseBlocks('说明\n```python\nprint(1)\n# 注释')), [
+    { type: 'paragraph', text: '说明' },
+    { type: 'code', lang: 'python', text: 'print(1)\n# 注释', closed: false }
+  ]);
+  assert.deepEqual(strip(parseBlocks('~~~~\n```\n内部\n~~~\n~~~~')), [{ type: 'code', lang: '', text: '```\n内部\n~~~', closed: true }]);
+  assert.deepEqual(strip(parseBlocks('  ```\n  缩进\n    更多\n  ```')), [{ type: 'code', lang: '', text: '缩进\n  更多', closed: true }], '按围栏的缩进去掉行首空格');
+  assert.deepEqual(strip(parseBlocks('```a`b\n不是代码')), [{ type: 'paragraph', text: '```a`b\n不是代码' }], '``` 后面再有反引号时是行内代码');
+});
+
+test('列表：无序 / 有序 / 起始序号 / 嵌套（含有序列表下两格缩进的子项）/ 任务列表；换符号另起一个列表', () => {
+  const blocks = strip(parseBlocks('1. 第一步\n  - 细节甲\n  - 细节乙\n2. 第二步\n\n3) 另起\n\n- [ ] 未完成\n- [x] 已完成\n* 星号另起'));
+  assert.equal(blocks.length, 4);
+  assert.deepEqual([blocks[0].type, blocks[0].ordered, blocks[0].start, blocks[0].items.length], ['list', true, 1, 2]);
+  assert.deepEqual(blocks[0].items[0].children, [
+    { type: 'paragraph', text: '第一步' },
+    { type: 'list', ordered: false, start: 1, items: [
+      { task: null, children: [{ type: 'paragraph', text: '细节甲' }] },
+      { task: null, children: [{ type: 'paragraph', text: '细节乙' }] }
+    ] }
+  ]);
+  assert.deepEqual([blocks[1].ordered, blocks[1].start], [true, 3], '「3)」与「1.」不是同一个列表');
+  assert.deepEqual(blocks[2].items.map((item) => [item.task, item.children[0].text]), [[false, '未完成'], [true, '已完成']]);
+  assert.deepEqual([blocks[3].type, blocks[3].items[0].children[0].text], ['list', '星号另起']);
+});
+
+test('列表项的延续：缩进够的段落归本项；没缩进的续行接在段落后；空行后不缩进的内容结束列表', () => {
+  const blocks = strip(parseBlocks('- 第一项\n续行\n\n  第一项的第二段\n- 第二项\n\n不属于列表'));
+  assert.equal(blocks.length, 2);
+  assert.deepEqual(blocks[0].items[0].children, [{ type: 'paragraph', text: '第一项\n续行' }, { type: 'paragraph', text: '第一项的第二段' }]);
+  assert.deepEqual(blocks[1], { type: 'paragraph', text: '不属于列表' });
+});
+
+test('段落里的「2024. 年」这类数字不会被当成列表；但以 1. 开头的列表可以打断段落', () => {
+  assert.deepEqual(strip(parseBlocks('今年是\n2024. 年的总结')), [{ type: 'paragraph', text: '今年是\n2024. 年的总结' }]);
+  const blocks = strip(parseBlocks('步骤如下：\n1. 打开\n2. 关闭'));
+  assert.deepEqual(blocks.map((block) => block.type), ['paragraph', 'list']);
+});
+
+test('引用：可嵌套，里面可以有列表；分隔线三种写法；「- - -」是分隔线不是列表', () => {
+  const item = { task: null, children: [{ type: 'paragraph', text: '项' }] };
+  assert.deepEqual(strip(parseBlocks('> 引用一\n> > 嵌套\n> - 项')), [{
+    type: 'quote',
+    children: [
+      { type: 'paragraph', text: '引用一' },
+      { type: 'quote', children: [{ type: 'paragraph', text: '嵌套' }] },
+      { type: 'list', ordered: false, start: 1, items: [item] }
+    ]
+  }]);
+  assert.deepEqual(strip(parseBlocks('---\n***\n_ _ _\n- - -\n--')).map((block) => block.type), ['hr', 'hr', 'hr', 'hr', 'paragraph']);
+});
+
+test('表格：表头 + 分隔行，支持对齐；单元格里的 \\| 是字符；少的补空、多的丢掉；表格可以紧跟在段落后', () => {
+  const blocks = strip(parseBlocks('说明\n| 名称 | 金额 | 备注 |\n|:---|---:|:-:|\n| a \\| b | 1 |\n| c | 2 | x | 多余 |\n\n后文'));
+  assert.deepEqual(blocks, [
+    { type: 'paragraph', text: '说明' },
+    { type: 'table', header: ['名称', '金额', '备注'], align: ['left', 'right', 'center'], rows: [['a | b', '1', ''], ['c', '2', 'x']] },
+    { type: 'paragraph', text: '后文' }
+  ]);
+  assert.equal(parseBlocks('| a | b |\n|---|')[0].type, 'paragraph', '列数对不上不是表格');
+  assert.equal(parseBlocks('| a | b |')[0].type, 'paragraph', '只有表头（流式中分隔行还没到）先按段落显示');
+});
+
+// ---- 行内 ----
+
+test('行内：代码里不再解析；粗体、斜体、删除线可嵌套；***x*** 是粗斜体', () => {
+  assert.deepEqual(parseInline('用 `a*b*c` 和 `` x ` y ``'), [
+    { type: 'text', text: '用 ' }, { type: 'code', text: 'a*b*c' }, { type: 'text', text: ' 和 ' }, { type: 'code', text: 'x ` y' }
+  ]);
+  assert.deepEqual(parseInline('*a **b** c*'), [{ type: 'em', children: [{ type: 'text', text: 'a ' }, { type: 'strong', children: [{ type: 'text', text: 'b' }] }, { type: 'text', text: ' c' }] }]);
+  assert.deepEqual(parseInline('***都有*** ~~删~~ __粗__ _斜_'), [
+    { type: 'strong', children: [{ type: 'em', children: [{ type: 'text', text: '都有' }] }] },
+    { type: 'text', text: ' ' }, { type: 'del', children: [{ type: 'text', text: '删' }] },
+    { type: 'text', text: ' ' }, { type: 'strong', children: [{ type: 'text', text: '粗' }] },
+    { type: 'text', text: ' ' }, { type: 'em', children: [{ type: 'text', text: '斜' }] }
+  ]);
+});
+
+test('行内：中文标点紧贴的粗体照常识别；词中的下划线、配不上的符号、单个 ~ 原样保留', () => {
+  assert.deepEqual(parseInline('**注意：**这里'), [{ type: 'strong', children: [{ type: 'text', text: '注意：' }] }, { type: 'text', text: '这里' }]);
+  for (const text of ['snake_case_name', '**没闭合', '2 * 3 * 4', '~单个~', 'a ** b **', '`没闭合']) {
+    assert.deepEqual(parseInline(text), [{ type: 'text', text }], text);
+  }
+  assert.deepEqual(parseInline('\\*不是斜体\\* \\a'), [{ type: 'text', text: '*不是斜体* \\a' }], '反斜杠只转义标点');
+});
+
+test('行内：链接（含标题、尖括号地址、地址里的括号）、图片、尖括号自动链接；<br> 换行，其他 HTML 原样当文字', () => {
+  assert.deepEqual(parseInline('[文档](https://a.example/x "标题") [维基](https://w.example/A_(b)) [空格](<a b>)'), [
+    { type: 'link', href: 'https://a.example/x', children: [{ type: 'text', text: '文档' }] },
+    { type: 'text', text: ' ' },
+    { type: 'link', href: 'https://w.example/A_(b)', children: [{ type: 'text', text: '维基' }] },
+    { type: 'text', text: ' ' },
+    { type: 'link', href: 'a b', children: [{ type: 'text', text: '空格' }] }
+  ]);
+  assert.deepEqual(parseInline('![示意图](u.png) <https://x.example>'), [
+    { type: 'image', alt: '示意图', href: 'u.png' },
+    { type: 'text', text: ' ' },
+    { type: 'link', href: 'https://x.example', children: [{ type: 'text', text: 'https://x.example' }] }
+  ]);
+  assert.deepEqual(parseInline('一<br>二<BR />三<b>粗</b>'), [
+    { type: 'text', text: '一' }, { type: 'br' }, { type: 'text', text: '二' }, { type: 'br' }, { type: 'text', text: '三<b>粗</b>' }
+  ]);
+  assert.deepEqual(parseInline('[没有地址] [x]'), [{ type: 'text', text: '[没有地址] [x]' }]);
+  assert.equal(plainText(parseInline('**a** `b` [c](d) ![e](f)')), 'a b c e');
+});
+
+// ---- 建节点 ----
+
+test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {
+  const { html, doc } = renderHtml('第一行\n第二行 [文档](https://a.example) <https://b.example> ![图](https://c.example/x.png)');
+  assert.equal(html, '<p>第一行<br>第二行 <span class="md-link">文档</span><span class="md-url">（https://a.example）</span> '
+    + '<span class="md-link">https://b.example</span> <span class="md-image">[图片：图]</span><span class="md-url">（https://c.example/x.png）</span></p>');
+  assert.deepEqual([...new Set(doc.created)].filter((tag) => !ALLOWED_TAGS.has(tag)), []);
+});
+
+test('渲染：回复里的 HTML、脚本与 javascript: 链接都只是文字，不产生 a / img / script 等元素', () => {
+  const hostile = '<script>alert(1)</script>\n\n<img src=x onerror="alert(2)">\n\n[点我](javascript:alert(3))\n\n<a href="https://evil.example">x</a>\n\n<iframe src="https://evil.example"></iframe>';
+  const { html, doc, container } = renderHtml(hostile);
+  assert.deepEqual([...new Set(doc.created)].filter((tag) => !ALLOWED_TAGS.has(tag)), []);
+  for (const raw of ['<script>alert(1)</script>', '<img src=x onerror="alert(2)">', '<a href="https://evil.example">x</a>', '<iframe src="https://evil.example"></iframe>']) {
+    assert.ok(container.textContent.includes(raw), `应原样显示：${raw}`);
+  }
+  assert.ok(html.includes('<span class="md-link">点我</span><span class="md-url">（javascript:alert(3)）</span>'));
+});
+
+test('渲染：列表（起始序号、任务框与文字同一行）、代码块、引用、表格与对齐', () => {
+  assert.equal(renderHtml('3. 甲\n4. 乙').html, '<ol start="3"><li><p>甲</p></li><li><p>乙</p></li></ol>');
+  assert.equal(renderHtml('- [x] 完成\n- [ ] 未完成').html,
+    '<ul><li class="md-task"><p><span class="md-task-box">☑ </span>完成</p></li><li class="md-task"><p><span class="md-task-box">☐ </span>未完成</p></li></ul>');
+  assert.equal(renderHtml('```\n<b>原样</b>\n```').html, '<pre class="md-pre"><code><b>原样</b></code></pre>');
+  assert.equal(renderHtml('> 引用').html, '<blockquote><p>引用</p></blockquote>');
+  assert.equal(renderHtml('| A | B |\n|:-|-:|\n| `1` | 2 |').html,
+    '<div class="md-table-wrap"><table><thead><tr><th class="md-align-left">A</th><th class="md-align-right">B</th></tr></thead>'
+    + '<tbody><tr><td class="md-align-left"><code class="md-code">1</code></td><td class="md-align-right">2</td></tr></tbody></table></div>');
+});
+
+test('流式渲染：每次多几个字再渲染，最终结果与一次渲染全文相同；没变的块原样复用', () => {
+  const full = '# 标题\n\n第一段**粗体**与`代码`。\n\n- 项一\n- 项二\n  1. 子项\n\n```js\nconst a = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n> 引用结尾';
+  const doc = createDocument();
+  const container = new FakeNode(doc, 'DIV');
+  let cache = null;
+  let reused = 0;
+  for (let length = 1; length <= full.length; length += 3) {
+    const before = cache ? cache.nodes.slice() : [];
+    cache = render(container, full.slice(0, length), cache);
+    reused += cache.nodes.filter((node, index) => node === before[index]).length;
+  }
+  cache = render(container, full, cache);
+  assert.equal(container.childNodes.map(serialize).join(''), renderHtml(full).html);
+  assert.ok(reused > 0, '已经完成的块不重建');
+  // 前面的块不变时节点原样保留
+  const firstHeading = container.childNodes[0];
+  cache = render(container, `${full}\n\n追加一段`, cache);
+  assert.equal(container.childNodes[0], firstHeading);
+  // 换成完全不同的内容：旧节点全部移除
+  render(container, '全新', cache);
+  assert.equal(container.childNodes.map(serialize).join(''), '<p>全新</p>');
+  // 别的容器的缓存不用：整块重建
+  const other = new FakeNode(doc, 'DIV');
+  other.appendChild(doc.createTextNode('残留'));
+  render(other, '内容', cache);
+  assert.equal(other.childNodes.map(serialize).join(''), '<p>内容</p>');
+});
+
+test('病态输入不会卡住：大量未配对的符号、方括号、反引号、深层嵌套都在可接受的时间内解析完', () => {
+  const cases = {
+    stars: '*a '.repeat(33000),
+    underscores: '_a '.repeat(33000),
+    brackets: '['.repeat(100000),
+    bracketText: '[a '.repeat(33000),
+    backticks: '` '.repeat(50000),
+    angles: '<a '.repeat(33000),
+    tildes: '~~a '.repeat(25000),
+    quotes: `${'> '.repeat(5000)}x`,
+    lists: Array.from({ length: 1000 }, (_, index) => `${' '.repeat(index * 2)}- x`).join('\n')
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    const started = Date.now();
+    const blocks = parseBlocks(text);
+    for (const block of blocks) if (typeof block.text === 'string') parseInline(block.text);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 3000, `${name} 用时 ${elapsed}ms`);
+  }
+});

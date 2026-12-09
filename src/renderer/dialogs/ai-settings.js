@@ -12,10 +12,12 @@
   //     鼠标不在该输入框上时提醒自动消失；已保存的值不变（清空后的占位文字就是当前生效值）。
   //   - 各项保存排成一条队列逐个提交，与「自动化」一节的读写互不影响。
   //   - API Key 只写不读：页面只知道「已设置 / 未设置」。
+  // v3.2.27 增加「对话框高度」与「浮窗颜色」（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）：
+  //   颜色用调色盘选，拖动时即时保存（浮窗跟着变色）；【恢复默认】存空值，默认色时不显示。
 
   // 校验提醒在鼠标离开输入框后保留的时长
   const ASSISTANT_BUBBLE_LINGER_MS = 3000;
-  const ASSISTANT_NUMBER_FIELDS = Object.freeze(['idleSeconds', 'dotDiameter', 'capsuleWidth']);
+  const ASSISTANT_NUMBER_FIELDS = Object.freeze(['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight']);
 
   function errorText(error, fallback) {
     if (error && typeof error === 'object' && error.message) return String(error.message);
@@ -272,8 +274,9 @@
         urlSaveFailures: 0,
         // 开始填写 API Key 那一刻页面上的接口地址与当时的失败次数：这个 Key 只属于那个地址
         keyBinding: null,
-        // 已发出、还没返回的那一项：返回前它的输入框不回填旧值
+        // 已发出、还没返回的那一项与它的值：返回前它的输入框不回填旧值
         savingField: '',
+        savingValue: undefined,
         pending: new Map(),
         // 因填写无效被清空的数字框：保持空白，直到用户重新填写或重新进入本页
         cleared: new Set()
@@ -295,6 +298,18 @@
             ${assistantFieldRow({ field: 'idleSeconds', label: '缩回时间', unit: 's' })}
             ${assistantFieldRow({ field: 'dotDiameter', label: '圆点直径', unit: 'px' })}
             ${assistantFieldRow({ field: 'capsuleWidth', label: '胶囊宽度', unit: 'px' })}
+            ${assistantFieldRow({ field: 'replyHeight', label: '对话框高度', unit: 'px' })}
+            <div class="app-update-settings-row">
+              <span class="app-update-settings-label" id="aiAssistantLabel-color">浮窗颜色</span>
+              <span class="ai-assistant-control">
+                <button class="secondary-btn small" type="button" data-action="ai-assistant-reset-color" hidden>恢复默认</button>
+                <span class="ai-assistant-field">
+                  <span class="ai-assistant-bubble" data-bubble-for="color" role="alert" hidden></span>
+                  <input class="ai-assistant-color" type="color" data-field="color" aria-labelledby="aiAssistantLabel-color" disabled />
+                  <span class="ai-assistant-unit" aria-hidden="true"></span>
+                </span>
+              </span>
+            </div>
             <div class="app-update-settings-row">
               <span class="app-update-settings-label" id="aiAssistantProviderLabel">接入方式</span>
               <select class="mapping-select ai-assistant-select" data-role="ai-assistant-provider" aria-labelledby="aiAssistantProviderLabel" disabled>
@@ -324,6 +339,8 @@
       const modelOptions = host.querySelector('#aiAssistantModelOptions');
       const newSessionButton = host.querySelector('[data-action="ai-assistant-new-session"]');
       const clearKeyButton = host.querySelector('[data-action="ai-assistant-clear-key"]');
+      const resetColorButton = host.querySelector('[data-action="ai-assistant-reset-color"]');
+      const colorInput = host.querySelector('[data-field="color"]');
       const keyInput = host.querySelector('[data-field="gatewayApiKey"]');
       const settingInputs = Array.from(host.querySelectorAll('[data-field]')).filter((input) => input !== keyInput);
       const providerRows = Array.from(host.querySelectorAll('[data-provider-row]'));
@@ -392,6 +409,9 @@
         clearKeyButton.hidden = !ready || current.hasGatewayApiKey !== true;
         clearKeyButton.disabled = state.keyBusy;
         newSessionButton.disabled = !ready || state.sessionBusy;
+        // 已是默认色（且没有待保存的新颜色）时不显示【恢复默认】
+        const colorPending = state.pending.has('color') || state.savingField === 'color';
+        resetColorButton.hidden = !ready || (!colorPending && current.color === current.defaultColor);
       }
 
       // Main 的成功与失败结果都带着当前实际设置；系统异常的结果不带，保持原样。
@@ -453,6 +473,7 @@
           const [field, value] = state.pending.entries().next().value;
           state.pending.delete(field);
           state.savingField = field;
+          state.savingValue = value;
           state.requestId += 1;
           let result = null;
           let failure = '';
@@ -463,6 +484,7 @@
             failure = errorText(error, '保存 AI助手 设置失败');
           }
           state.savingField = '';
+          state.savingValue = undefined;
           if (!alive()) return;
           if (failure && field === 'gatewayBaseUrl') state.urlSaveFailures += 1;
           adopt(result);
@@ -488,10 +510,24 @@
         }
       }
 
+      // 调色盘：拖动（input）与关闭（change）都提交当前颜色；与排队中、保存中或已保存的颜色相同时不再提交
+      function queueColor(value) {
+        if (!state.loaded) return;
+        let latest = state.settings.color;
+        if (state.pending.has('color')) latest = state.pending.get('color');
+        else if (state.savingField === 'color') latest = state.savingValue;
+        if (value === latest) return;
+        queueSave('color', value);
+      }
+
       function commitInput(input) {
         if (!state.loaded) return;
         const field = input.dataset.field;
         hideBubble(field);
+        if (field === 'color') {
+          queueColor(input.value);
+          return;
+        }
         if (!isNumberField(field)) {
           queueSave(field, input.value.trim());
           return;
@@ -619,6 +655,18 @@
       providerSelect.addEventListener('change', () => { queueSave('provider', providerSelect.value); });
       newSessionButton.addEventListener('click', () => { newSession(); });
       clearKeyButton.addEventListener('click', () => { saveKey(''); });
+      // 调色盘拖动时即时保存（同一项排队合并，只提交最新的颜色），浮窗跟着变色
+      colorInput.addEventListener('input', () => {
+        queueColor(colorInput.value);
+        render();
+      });
+      resetColorButton.addEventListener('click', () => {
+        if (!state.loaded) return;
+        hideBubble('color');
+        colorInput.value = state.settings.defaultColor;
+        queueColor('');
+        render();
+      });
       keyInput.addEventListener('change', () => {
         if (keyInput.value.trim()) saveKey(keyInput.value.trim());
       });

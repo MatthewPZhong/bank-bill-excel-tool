@@ -6112,6 +6112,22 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
   text-align: left;
 }
 .ai-assistant-select { width: 300px; height: 36px; }
+/* 浮窗颜色（v3.2.27）：调色盘色块与数字框同宽、右缘对齐 */
+.ai-assistant-color {
+  width: 96px;
+  height: 36px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--panel, #fff);
+  cursor: pointer;
+}
+.ai-assistant-color:disabled { cursor: default; opacity: 0.6; }
+.ai-assistant-color::-webkit-color-swatch-wrapper { padding: 0; }
+.ai-assistant-color::-webkit-color-swatch {
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 5px;
+}
 .ai-assistant-unit {
   min-width: 18px;
   color: var(--muted);

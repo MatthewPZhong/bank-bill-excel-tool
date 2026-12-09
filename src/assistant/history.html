@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'" />
+    <meta name="color-scheme" content="light dark" />
+    <title>AI助手 · 聊天记录</title>
+    <link rel="stylesheet" href="./history.css" />
+    <link rel="stylesheet" href="./markdown.css" />
+  </head>
+  <body>
+    <main id="history" class="history">
+      <p id="truncated" class="history-note" hidden>更早的记录超出上限，已不保留</p>
+      <p id="empty" class="history-empty">本次运行还没有对话</p>
+      <div id="groups" class="history-groups" aria-live="polite"></div>
+    </main>
+    <script src="./markdown.js"></script>
+    <script src="./history.js"></script>
+  </body>
+</html>

@@ -1,0 +1,111 @@
+/* AI助手回复的 Markdown 样式（v3.2.27，spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
+   浮窗与【聊天记录】窗口共用；颜色取各页面定义的变量（--text-soft / --code-bg / --rule）。 */
+
+.md {
+  overflow-wrap: anywhere;
+}
+
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+
+.md p { margin: 0 0 0.5em; }
+
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+  margin: 0.6em 0 0.35em;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+.md h1 { font-size: 1.25em; }
+.md h2 { font-size: 1.15em; }
+.md h3 { font-size: 1.05em; }
+.md h4, .md h5, .md h6 { font-size: 1em; }
+
+.md ul, .md ol {
+  margin: 0 0 0.5em;
+  padding-left: 1.4em;
+}
+
+.md li { margin: 0.1em 0; }
+.md li > p { margin: 0; }
+.md li > ul, .md li > ol { margin: 0.1em 0; }
+.md li.md-task { list-style: none; }
+
+.md blockquote {
+  margin: 0 0 0.5em;
+  padding-left: 0.75em;
+  border-left: 3px solid var(--rule);
+  color: var(--text-soft);
+}
+
+.md hr {
+  margin: 0.6em 0;
+  border: 0;
+  border-top: 1px solid var(--rule);
+}
+
+.md code.md-code {
+  padding: 0.05em 0.3em;
+  border-radius: 4px;
+  background: var(--code-bg);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace;
+  font-size: 0.9em;
+}
+
+.md pre.md-pre {
+  margin: 0 0 0.5em;
+  padding: 0.5em 0.7em;
+  border-radius: 6px;
+  background: var(--code-bg);
+  overflow-x: auto;
+  white-space: pre;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace;
+  font-size: 0.9em;
+  line-height: 1.45;
+}
+
+.md pre.md-pre code { font: inherit; }
+
+.md .md-table-wrap {
+  margin: 0 0 0.5em;
+  overflow-x: auto;
+}
+
+.md table {
+  border-collapse: collapse;
+  font-size: 0.95em;
+}
+
+.md th, .md td {
+  padding: 0.2em 0.5em;
+  border: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md th {
+  background: var(--code-bg);
+  font-weight: 600;
+}
+
+.md .md-align-center { text-align: center; }
+.md .md-align-right { text-align: right; }
+
+.md .md-link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.md .md-url,
+.md .md-image { color: var(--text-soft); }
+
+.md del { opacity: 0.75; }
+
+.md pre.md-pre::-webkit-scrollbar,
+.md .md-table-wrap::-webkit-scrollbar { height: 6px; }
+
+.md pre.md-pre::-webkit-scrollbar-thumb,
+.md .md-table-wrap::-webkit-scrollbar-thumb {
+  background: var(--rule);
+  border-radius: 3px;
+}

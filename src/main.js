@@ -17639,7 +17639,15 @@ const aiAssistant = createAiAssistant({
       removeListener: (eventName, listener) => require('electron').screen.removeListener(eventName, listener)
     }),
     htmlPath: path.join(app.getAppPath(), 'src', 'assistant', 'assistant.html'),
-    preloadPath: path.join(__dirname, 'assistant', 'preload.js')
+    preloadPath: path.join(__dirname, 'assistant', 'preload.js'),
+    // v3.2.27 浮窗右键菜单（聊天记录 / 关闭）
+    popupMenu: (template, window) => Menu.buildFromTemplate(template).popup({ window })
+  }),
+  // v3.2.27【聊天记录】窗口：只读显示本次运行内的问答，内容由主进程推送
+  historyWindowOptions: Object.freeze({
+    createBrowserWindow: (options) => new BrowserWindow(options),
+    htmlPath: path.join(app.getAppPath(), 'src', 'assistant', 'history.html'),
+    preloadPath: path.join(__dirname, 'assistant', 'history-preload.js')
   }),
   runtimeAllowed: () => backgroundRuntimeAllowed,
   isBackgroundActive: () => appBackground.isTrayAlive(),

@@ -5,7 +5,8 @@
 //   - 圆点位置（anchor）是唯一被记忆的量：拖动结束时保存；回复区上移不改它。
 //   - 深色模式调度会给所有窗口刷背景色，透明窗口不能被刷，因此屏蔽本实例的 setBackgroundColor。
 //   - 系统关窗（Alt+F4 等）不销毁窗口，只让页面缩回圆点；应用进入退出流程后不拦。销毁只走 destroy()。
-//   - Electron 的 BrowserWindow / screen 由调用方注入。
+//   - 右键弹出调用方给的菜单（v3.2.27：聊天记录 / 关闭）；页面不能被导航走（拖入链接、打开新窗口一律拦下）。
+//   - Electron 的 BrowserWindow / screen / 菜单弹出由调用方注入。
 
 const { computeBounds, maxReplyHeight, resolveAnchor, clampAnchor, findWorkAreaFor, MODES, SHADOW_MARGIN, REPLY_GAP } = require('./float-geometry');
 
@@ -21,7 +22,10 @@ function createFloatWindow({
   isQuitting,
   onLoadFailed,
   onPageLoaded,
-  onClosed
+  onClosed,
+  // 右键菜单：contextMenu() 给出菜单模板，popupMenu(template, window) 在浮窗上弹出（Electron Menu）
+  contextMenu,
+  popupMenu
 }) {
   let window = null;
   let anchor = null;
@@ -71,7 +75,9 @@ function createFloatWindow({
       direction,
       dotDiameter: sizes.dotDiameter,
       capsuleWidth: sizes.capsuleWidth,
-      maxReplyHeight: Math.max(sizes.dotDiameter, maxReplyHeight(workArea)),
+      // 设置的对话框高度，与所在屏幕放得下的最大高度：页面取两者较小的那个
+      replyHeight: sizes.replyHeight,
+      maxReplyHeight: Math.max(sizes.dotDiameter, maxReplyHeight(workArea, sizes.dotDiameter)),
       shadowMargin: SHADOW_MARGIN,
       replyGap: REPLY_GAP
     };
@@ -153,6 +159,24 @@ function createFloatWindow({
         if (details && details.reason === 'clean-exit') return;
         failLoad('crashed');
       });
+      // 右键：弹出调用方给的菜单，不出现浏览器自带的菜单
+      created.webContents.on('context-menu', (event) => {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (window !== created || typeof contextMenu !== 'function' || typeof popupMenu !== 'function') return;
+        try {
+          const template = contextMenu();
+          if (Array.isArray(template) && template.length) popupMenu(template, created);
+        } catch (_error) {
+          // 菜单弹不出来不影响浮窗
+        }
+      });
+      // 浮窗只显示自己的页面：拖进来的链接 / 文件、页面里的跳转一律不导航
+      created.webContents.on('will-navigate', (event) => {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      });
+    }
+    if (created.webContents && typeof created.webContents.setWindowOpenHandler === 'function') {
+      created.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     }
     // 页面每次加载完成（含同一窗口内重新加载）都从圆点开始：窗口收回圆点大小，主动下发尺寸与配置，
     //   并告知调用方——重新加载后的页面是空白对话，主进程里的对话也要跟着清掉。
@@ -242,6 +266,11 @@ function createFloatWindow({
     return layoutEvent(layout.direction);
   }
 
+  // 圆点所在屏幕的工作区（聊天记录窗口据此居中）；浮窗没显示时为 null。
+  function currentWorkArea() {
+    return isAlive() && workArea ? { ...workArea } : null;
+  }
+
   return Object.freeze({
     applyLayout,
     describe,
@@ -251,7 +280,8 @@ function createFloatWindow({
     isSender: (sender) => isAlive() && sender === window.webContents,
     refresh,
     send,
-    show
+    show,
+    workArea: currentWorkArea
   });
 }
 
