@@ -229,6 +229,7 @@ function createArchiveCenterPreviewApi() {
     { batchId: 902, batchNumber: '2026-08-11-001', localDate: '2026-08-11', globalDailySequence: 1 },
     { batchId: 903, batchNumber: '2026-08-11-002', localDate: '2026-08-11', globalDailySequence: 2 }
   ];
+  let previewStorageSelection = null;
   let storagePath = 'D:\\Finance\\Archive\\超长存档目录\\2026年度\\银行账单生成小助手\\存档中心';
   return {
     async listBatches() { return { status: 'success', batches }; },
@@ -290,10 +291,16 @@ function createArchiveCenterPreviewApi() {
       };
     },
     async selectStorageLocation() {
-      return { status: 'success', storageRoot: 'E:\\Archive\\新存档位置\\2026年度\\网银账单生成小助手\\存档中心' };
+      const storageRoot = 'E:\\Archive\\新存档位置\\2026年度\\网银账单生成小助手\\存档中心';
+      previewStorageSelection = { selectionToken: `preview-${Date.now()}`, storageRoot };
+      return { status: 'success', storageRoot, sameAsCurrent: storageRoot === storagePath, selectionToken: previewStorageSelection.selectionToken };
     },
-    async changeStorageLocation(targetRoot) {
-      storagePath = targetRoot;
+    async changeStorageLocation(selectionToken) {
+      if (!previewStorageSelection || previewStorageSelection.selectionToken !== selectionToken) {
+        return { status: 'failed', code: 'ARCHIVE_STORAGE_SELECTION_INVALID', message: '所选存档位置已失效，请点击【变更】重新选择' };
+      }
+      storagePath = previewStorageSelection.storageRoot;
+      previewStorageSelection = null;
       return { status: 'success', message: '存档位置已变更' };
     },
     async setRetentionDays(value) {
@@ -976,9 +983,9 @@ function createAppUpdateSettingsDialog(options = {}) {
     const migration = archiveState.storageMigration || {};
     const locked = migration.status === 'running' || migration.phase === 'cleanup-pending';
     const busy = view.busy;
-    const target = view.targetInput.value;
     view.selectButton.disabled = busy || !view.loaded || locked;
-    view.saveButton.disabled = busy || !view.loaded || locked || !target || target === view.currentInput.value;
+    // 是否同一位置由 Main 按目录身份判断（realpath、Windows 忽略大小写），不比较显示文本。
+    view.saveButton.disabled = busy || !view.loaded || locked || !view.selection || view.selection.sameAsCurrent;
     view.saveButton.textContent = busy === 'saving' ? '变更中…' : '保存';
     view.cancelButton.disabled = busy === 'saving';
     view.closeButton.disabled = busy === 'saving';
@@ -1032,6 +1039,8 @@ function createAppUpdateSettingsDialog(options = {}) {
       overlay: storageOverlay,
       busy: '',
       loaded: false,
+      // Main 返回的选择凭证；【保存】只提交凭证，迁移目标由 Main 取回原始路径，地址栏只负责显示。
+      selection: null,
       currentInput: card.querySelector('[data-role="archive-storage-current"]'),
       targetInput: card.querySelector('[data-role="archive-storage-target"]'),
       selectButton: card.querySelector('[data-action="select-archive-storage"]'),
@@ -1077,12 +1086,15 @@ function createAppUpdateSettingsDialog(options = {}) {
         const result = await getArchiveCenterApi().selectStorageLocation();
         if (!ownsView()) return;
         if (result?.status === 'cancelled') return;
-        if (result?.status !== 'success' || !result.storageRoot) {
+        if (result?.status !== 'success' || !result.storageRoot || !result.selectionToken) {
           throw new Error(result?.message || '选择存档位置失败');
         }
+        view.selection = {
+          selectionToken: String(result.selectionToken),
+          sameAsCurrent: result.sameAsCurrent === true
+        };
         setPath(view.targetInput, String(result.storageRoot));
-        showStorageDialogFeedback(view.targetInput.value === view.currentInput.value
-          ? '所选位置与现存地址相同' : '', 'info');
+        showStorageDialogFeedback(view.selection.sameAsCurrent ? '所选位置与现存地址相同' : '', 'info');
       } catch (error) {
         if (!ownsView()) return;
         showStorageDialogFeedback(archiveCenterErrorText(error, '选择存档位置失败'));
@@ -1095,15 +1107,15 @@ function createAppUpdateSettingsDialog(options = {}) {
     }
 
     async function saveTarget() {
-      if (view.busy || view.saveButton.disabled) return;
-      const targetRoot = view.targetInput.value;
+      if (view.busy || view.saveButton.disabled || !view.selection) return;
+      const { selectionToken } = view.selection;
       view.busy = 'saving';
       showStorageDialogFeedback('', 'info');
       updateStorageDialogControls();
       let result = null;
       let failure = '';
       try {
-        result = await getArchiveCenterApi().changeStorageLocation(targetRoot);
+        result = await getArchiveCenterApi().changeStorageLocation(selectionToken);
         const cleanupPending = result?.status === 'partial' && result?.code === 'ARCHIVE_STORAGE_CLEANUP_PENDING';
         if (result?.status !== 'success' && !cleanupPending) {
           failure = result?.message || '存档位置变更失败';

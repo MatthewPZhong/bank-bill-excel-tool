@@ -302,6 +302,12 @@ class ArchiveStorageRootManager {
       .map(normalizeRoot);
     this.waitForArchiveOperations = options.waitForArchiveOperations || (() => Promise.resolve());
     this.showOpenDialog = options.showOpenDialog || null;
+    // 【保存】迁移成功后才记住所选目录；选择阶段不写目录记忆。
+    this.rememberSelectedDirectory = typeof options.rememberSelectedDirectory === 'function'
+      ? options.rememberSelectedDirectory
+      : null;
+    // 最近一次【变更】选中的目标：Main 持有原始路径，渲染层只拿到一次性凭证。
+    this.storageSelection = null;
     this.onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     this.fs = options.fsImpl || fs;
     this.createMaterializer = options.createMaterializer || createStorageMaterializer;
@@ -1380,17 +1386,54 @@ class ArchiveStorageRootManager {
     };
   }
 
-  // 【变更地址】弹窗的【变更】：只选目录，不迁移；选中的路径由【保存】交回 changeStorageLocation 重新校验。
-  async selectStorageLocation() {
+  // 【变更地址】弹窗的【变更】：只选目录，不迁移。Main 记下原始路径与发起窗口，渲染层只拿到凭证；
+  //   【保存】凭凭证调用 commitStorageSelection，未经本次选择、凭证被替换或换了窗口的请求一律拒绝。
+  async selectStorageLocation(caller = {}) {
     const busy = this._changeBusyResult();
     if (busy) return busy;
     try {
       const storageRoot = await this._selectTarget();
       if (!storageRoot) return { status: 'cancelled' };
-      return { status: 'success', storageRoot };
+      const realTarget = await this._existingRoot(storageRoot, true);
+      const sameAsCurrent = Boolean(this.currentService)
+        && comparablePath(realTarget) === comparablePath(this.currentService.rootDir);
+      const selectionToken = crypto.randomUUID();
+      this.storageSelection = {
+        token: selectionToken,
+        storageRoot,
+        callerId: String(caller.senderId || 'internal')
+      };
+      return { status: 'success', storageRoot, sameAsCurrent, selectionToken };
     } catch (error) {
       return publicFailure(error);
     }
+  }
+
+  async commitStorageSelection(selectionToken, caller = {}) {
+    const selection = this.storageSelection;
+    if (!selection
+        || typeof selectionToken !== 'string'
+        || selectionToken !== selection.token
+        || selection.callerId !== String(caller.senderId || 'internal')) {
+      return {
+        status: 'failed',
+        code: 'ARCHIVE_STORAGE_SELECTION_INVALID',
+        message: '所选存档位置已失效，请点击【变更】重新选择',
+        retryable: false
+      };
+    }
+    const result = await this.changeStorageLocation(selection.storageRoot);
+    if (result && (result.status === 'success' || result.status === 'partial')) {
+      if (this.storageSelection === selection) this.storageSelection = null;
+      if (!result.noChange && this.rememberSelectedDirectory) {
+        try {
+          this.rememberSelectedDirectory(selection.storageRoot);
+        } catch (_error) {
+          // 目录记忆失败不影响已完成的迁移
+        }
+      }
+    }
+    return result;
   }
 
   async changeStorageLocation(requestedRoot) {

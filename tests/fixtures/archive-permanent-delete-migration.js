@@ -94,7 +94,7 @@ async function verifyMigrationDeleteOverlap(parentDirectory, options = {}) {
     const originalDeletePlan = await buildDeletePlan(initial.manager.currentService, batchContext.batchId);
     fs.mkdirSync(targetRoot);
     failSourceCleanup = true;
-    const partial = await initial.manager.changeStorageLocation();
+    const partial = await initial.manager.changeStorageLocation(targetRoot);
     assert.equal(partial.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING', JSON.stringify(partial));
     await initial.manager.pauseBackgroundOwnershipScan();
     await initial.manager.currentService.pauseBackgroundMaterialization();
@@ -280,7 +280,7 @@ async function verifyMigrationTargetIdentity(parentDirectory, options = {}) {
     const before = await runtime.controller.prepareDeleteBatch(batchContext.batchId);
     assert.equal(before.ok, true, JSON.stringify(before));
     fs.mkdirSync(runtime.targetRoot);
-    const migrated = await runtime.manager.changeStorageLocation();
+    const migrated = await runtime.manager.changeStorageLocation(runtime.targetRoot);
     let deleted;
     let recovered;
     let reopenedDatabase = false;

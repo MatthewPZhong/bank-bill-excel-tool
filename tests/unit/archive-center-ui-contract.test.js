@@ -219,7 +219,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     }
     assert.match(preload, /setLocked:\s*\(batchId, locked\)/);
     // v3.2.27：选目录与迁移分两步，迁移带上【变更】选中的目标路径。
-    assert.match(preload, /changeStorageLocation:\s*\(targetRoot\)\s*=>\s*ipcRenderer\.invoke\('archive-center:change-storage-location', targetRoot\)/);
+    assert.match(preload, /changeStorageLocation:\s*\(selectionToken\)\s*=>\s*ipcRenderer\.invoke\('archive-center:change-storage-location', selectionToken\)/);
     assert.match(
       preload,
       /onStorageMigrationProgress:\s*\(listener\)[\s\S]*?ipcRenderer\.on\('archive-center:storage-migration-progress', wrapped\)[\s\S]*?removeListener\('archive-center:storage-migration-progress', wrapped\)/
@@ -305,23 +305,25 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     );
     assert.match(source, /getArchiveCenterApi\(\)\.getSettings\(\)/);
     assert.match(source, /getArchiveCenterApi\(\)\.selectStorageLocation\(\)/);
-    assert.match(source, /getArchiveCenterApi\(\)\.changeStorageLocation\(targetRoot\)/);
+    // 【保存】只提交 Main 发的选择凭证，不从地址栏读回路径。
+    assert.match(source, /getArchiveCenterApi\(\)\.changeStorageLocation\(selectionToken\)/);
+    assert.doesNotMatch(source, /targetInput\.value\s*;/);
     assert.match(source, /canClose: \(\) => view\.busy !== 'saving'/);
     assert.match(source, /modalBridge\.pushModal\(settingsHandle, storageOverlay\)/);
     // 【取消】/× 只关闭弹窗；只有 saveTarget 调用迁移。
     assert.match(source, /action === 'cancel' \|\| action === 'close'\) closeView\(\)/);
     assert.equal((source.match(/changeStorageLocation\(/g) || []).length, 1);
-    assert.match(renderer, /view\.saveButton\.disabled = busy \|\| !view\.loaded \|\| locked \|\| !target \|\| target === view\.currentInput\.value/);
+    assert.match(renderer, /view\.saveButton\.disabled = busy \|\| !view\.loaded \|\| locked \|\| !view\.selection \|\| view\.selection\.sameAsCurrent/);
     assert.match(renderer, /canCloseSettingsDialog[\s\S]*?archiveState\.storageDialog\?\.busy !== 'saving'/);
     assert.match(styles, /\.archive-storage-dialog-row\s*\{[\s\S]*?grid-template-columns:\s*64px minmax\(0, 1fr\) auto/);
     assert.match(styles, /\.archive-storage-dialog-path\.mapping-text-input\s*\{[\s\S]*?text-overflow:\s*clip;[\s\S]*?user-select:\s*text/);
     assert.match(
       main,
-      /archive-center:select-storage-location',\s*'选择存档位置',\s*\(\) => callArchiveCenter\('selectStorageLocation'\)/
+      /archive-center:select-storage-location',\s*'选择存档位置',\s*\(event\) => callArchiveCenter\('selectStorageLocation', \{ senderId: event\.sender\.id \}\)/
     );
     assert.match(
       main,
-      /archive-center:change-storage-location',[\s\S]*?\(_event, targetRoot\)[\s\S]*?typeof targetRoot !== 'string'[\s\S]*?callArchiveCenter\('changeStorageLocation', targetRoot\)/
+      /archive-center:change-storage-location',[\s\S]*?\(event, selectionToken\)[\s\S]*?typeof selectionToken !== 'string'[\s\S]*?callArchiveCenter\('changeStorageLocation', selectionToken, \{ senderId: event\.sender\.id \}\)/
     );
   });
 

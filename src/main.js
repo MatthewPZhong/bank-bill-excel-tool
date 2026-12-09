@@ -744,7 +744,8 @@ const {
   toBalanceRows
 } = require('./main-process/monthly-balance');
 const {
-  showImportOpenDialog: showRememberedImportOpenDialog
+  showImportOpenDialog: showRememberedImportOpenDialog,
+  rememberImportDialogSelectedDirectory
 } = require('./main-process/import-dialog-state');
 const {
   matchMerchantIds,
@@ -6221,15 +6222,15 @@ function registerArchiveCenterHandlers() {
   ipcMain.handle('archive-center:get-settings', () => callArchiveCenter('getSettings'));
   archiveCenterMutationIpcHandle('archive-center:select-storage-location',
     '选择存档位置',
-    () => callArchiveCenter('selectStorageLocation')
+    (event) => callArchiveCenter('selectStorageLocation', { senderId: event.sender.id })
   );
   archiveCenterMutationIpcHandle('archive-center:change-storage-location',
     '变更存档位置',
-    (_event, targetRoot) => {
-      if (typeof targetRoot !== 'string' || targetRoot.trim() === '') {
-        return { status: 'failed', code: 'ARCHIVE_STORAGE_ROOT_INVALID', message: '请先选择新的存档位置' };
+    (event, selectionToken) => {
+      if (typeof selectionToken !== 'string' || selectionToken === '') {
+        return { status: 'failed', code: 'ARCHIVE_STORAGE_SELECTION_INVALID', message: '请先点击【变更】选择新的存档位置' };
       }
-      return callArchiveCenter('changeStorageLocation', targetRoot);
+      return callArchiveCenter('changeStorageLocation', selectionToken, { senderId: event.sender.id });
     }
   );
   archiveCenterMutationIpcHandle('archive-center:set-retention-days', '保存存档设置', (_event, retentionDays) => {
@@ -6669,6 +6670,11 @@ function initializeArchiveCenter() {
     ],
     waitForArchiveOperations: () => archiveOperationTail,
     showOpenDialog: (options) => showImportOpenDialog('archive-center-storage-location', options),
+    rememberSelectedDirectory: (rootDir) => rememberImportDialogSelectedDirectory(
+      database && database.db,
+      'archive-center-storage-location',
+      rootDir
+    ),
     onProgress: (progress) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('archive-center:storage-migration-progress', progress);

@@ -42,10 +42,10 @@
 
 | 通道 | 变化 |
 | --- | --- |
-| `archive-center:select-storage-location`（新增） | 只打开系统选文件夹框并返回规范化的绝对路径 `{status:'success', storageRoot}`；取消返回 `{status:'cancelled'}`；迁移中、维护中或清理待重试时返回 busy。不做迁移，不改设置。任务策略：exclude / `archive-center-maintenance`（同 `select-retry-sources`） |
-| `archive-center:change-storage-location` | 改为接收 `targetRoot`（绝对路径字符串），不再自行弹框；缺参数或非绝对路径返回 `ARCHIVE_STORAGE_ROOT_INVALID`，不申请维护。目标目录的全部校验（真实目录、非符号链接、与当前位置不互相包含、不在程序/数据库/临时目录、探测写入）与迁移流程不变，Main 仍是最终校验方 |
+| `archive-center:select-storage-location`（新增） | 只打开系统选文件夹框。返回 `{status:'success', storageRoot, sameAsCurrent, selectionToken}`；取消返回 `{status:'cancelled'}`；迁移中、维护中或清理待重试时返回 busy。Main 记下原始路径、发起窗口和一次性凭证（新的选择替换旧的）；`sameAsCurrent` 由 Main 按目录身份（realpath，Windows 忽略大小写）判断。不做迁移，不写设置和目录记忆。任务策略：exclude / `archive-center-maintenance`（同 `select-retry-sources`） |
+| `archive-center:change-storage-location` | 改为接收 `selectionToken`，不再自行弹框，也不接受渲染层传来的路径。凭证缺失、不是最近一次选择、或发起窗口不同，返回 `ARCHIVE_STORAGE_SELECTION_INVALID`，不申请维护。通过后按 Main 记下的原始路径迁移；目标目录的全部校验（真实目录、非符号链接、与当前位置不互相包含、不在程序/数据库/临时目录、探测写入）与迁移流程不变。迁移成功（含旧位置清理待重试）后凭证作废，并把所选目录写入本入口的目录记忆；失败时凭证保留，可直接重试 |
 
-先选后传沿用 `select-retry-sources` → `retry-batch` 的模式。
+Main 内部：`ArchiveStorageRootManager.changeStorageLocation(targetRoot)` 仍是迁移入口（单测与集成夹具直接调用）；生产路径只经 `commitStorageSelection(selectionToken, caller)` 进入。`archive-center-storage-location` 登记为“先选后确认”的目录记忆入口：系统框返回时只读记忆，确认后由 `rememberImportDialogSelectedDirectory` 写入。
 
 登记点：`legacy-task-policies.js`、`task-policy-registry.js`；`architecture/boundaries.json` 为 `renderer-dialog-app-settings` 授权 `archiveCenter.selectStorageLocation`（附 policyChanges，sourceCommit `5b810633`）。固定基线 `tests/fixtures/execution-descriptors/archive-baseline.json` 按其 README 不改，新通道登记在基线测试的“基线后新增”清单。
 
@@ -54,15 +54,26 @@
 - 迁移流程、journal、启动恢复、清理与进度事件 `archive-center:storage-migration-progress` 不变。
 - 数据管理页的保留期限读取与保存不变。
 
-## 6. 验证（2026-12-09）
+## 6. Codex 审查
+
+| 轮次 | 发现 | 处置 |
+| --- | --- | --- |
+| 第 1 轮 | P1 Main 无法确认迁移目标来自本次选择 | 改为 Main 持有原始路径，【保存】只传一次性凭证并核对发起窗口 |
+| | P1 永久删除集成夹具仍无参调用迁移 | `tests/fixtures/archive-permanent-delete-migration.js` 两处改为传入各自 targetRoot，`archive-center-permanent-delete.js` 41/41 PASS |
+| | P2 从单行文本框读回路径（换行会被去掉） | 同 P1 的凭证方案：地址栏只显示，提交不读它 |
+| | P2 选后取消也写入目录记忆 | 选择阶段只读记忆，迁移成功后才写 |
+| | P3 按显示文本判断“与现存地址相同” | 由 Main 返回 `sameAsCurrent` |
+
+## 7. 验证（2026-12-09）
 
 | 检查 | 结果 |
 | --- | --- |
 | `npm run lint` | PASS |
 | `npm run check:architecture` | PASS |
 | `npm run smoke` | PASS |
-| `npm run test:unit` | 首轮 10472/10479（3 个 channel 计数断言随新增通道 +1，4 skipped 为既有）；修正后受影响的 `archive-task-policy-registry`、`execution-descriptor-composition` 31/31 PASS |
-| `archive-storage-root-migration` / `archive-center-controller` / `archive-center-ui-contract` / `execution-descriptor-archive-baseline` | 123 / 71 / 29 / 30 PASS |
+| `npm run test:unit` | 第 1 轮审查修复后 10478/10482，0 失败（4 skipped 为既有） |
+| `node scripts/check-background-execution-manifest.js` | PASS（`--write` 同步 E13-G 摘要） |
+| `node scripts/integration/archive-center-permanent-delete.js` | 41/41 PASS |
 | `node scripts/test-renderer-lifecycle.js app-settings` | 34/34 PASS（新增 2 例：取消不写、选择后保存与关闭；迁移中不可关闭、失败留在弹窗） |
 | 界面预览 `archive-center-browser`、`archive-center-settings`（输出到临时目录，未覆盖 `docs/previews`） | 目视：【变更地址】在“文件总大小”左侧；弹窗两行地址栏、【变更】在行末、【取消】【保存】在右下 |
 
@@ -71,6 +82,6 @@
 - 深色模式截图与 Windows 原生选文件夹框：未人工检查。
 - `scripts/verify-app-settings-layout.js`：不在 `release-check` 内，已登记为 backlog B28（自 v3.2.12 起无法运行），本次只在 B28 补充说明，不扩修。
 
-## 7. 发版时同步
+## 8. 发版时同步
 
 CHANGELOG、`docs/VERSION_FEATURE_HISTORY.md`、`docs/USER_GUIDE.md`（§存档中心关于 ⚙ 与存档设置页的描述）、`release-notes.json`。

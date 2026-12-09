@@ -787,13 +787,16 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
     getMigrationState: () => ({ status: 'running', phase: 'copying', processed: 1, total: 2 }),
     isMaintenanceRequested: () => maintenance,
     resumeBackgroundArchiveChecks() {},
-    async selectStorageLocation() {
-      calls.push('select-storage');
-      return { status: 'success', storageRoot: '/picked/archive-root' };
+    async selectStorageLocation(caller) {
+      calls.push(`select-storage:${caller.senderId}`);
+      return { status: 'success', storageRoot: '/picked/archive-root', sameAsCurrent: false, selectionToken: 'token-1' };
     },
-    async changeStorageLocation(targetRoot) {
-      calls.push(`change-storage:${targetRoot}`);
+    async commitStorageSelection(selectionToken, caller) {
+      calls.push(`commit-storage:${selectionToken}:${caller.senderId}`);
       return { status: 'success', message: '存档位置已变更' };
+    },
+    async changeStorageLocation() {
+      throw new Error('controller 不得绕过选择凭证直接按路径迁移');
     }
   };
   const { controller, service } = createHarness({ storageRootManager });
@@ -816,9 +819,9 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
     storageRoot: '/new/archive-root',
     storageMigration: { status: 'running', phase: 'copying', processed: 1, total: 2 }
   });
-  assert.deepEqual(await controller.selectStorageLocation(), { status: 'success', storageRoot: '/picked/archive-root' });
-  assert.equal((await controller.changeStorageLocation('/picked/archive-root')).status, 'success');
-  assert.deepEqual(calls, ['manager-initialize', 'select-storage', 'change-storage:/picked/archive-root']);
+  assert.equal((await controller.selectStorageLocation({ senderId: 5 })).selectionToken, 'token-1');
+  assert.equal((await controller.changeStorageLocation('token-1', { senderId: 5 })).status, 'success');
+  assert.deepEqual(calls, ['manager-initialize', 'select-storage:5', 'commit-storage:token-1:5']);
 
   const created = await controller.sink.createBatch({
     moduleId: 'bank-statement',

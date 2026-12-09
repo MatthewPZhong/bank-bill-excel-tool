@@ -108,8 +108,12 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
       window.__storageCalls = [];
       const originalSelect = fixtureApi.selectStorageLocation;
       const originalChange = fixtureApi.changeStorageLocation;
-      fixtureApi.selectStorageLocation = async () => { __storageCalls.push('select'); return originalSelect.call(fixtureApi); };
-      fixtureApi.changeStorageLocation = async (target) => { __storageCalls.push(['change', target]); return originalChange.call(fixtureApi, target); };
+      fixtureApi.selectStorageLocation = async () => {
+        const result = await originalSelect.call(fixtureApi);
+        __storageCalls.push(['select', result.selectionToken]);
+        return result;
+      };
+      fixtureApi.changeStorageLocation = async (token) => { __storageCalls.push(['change', token]); return originalChange.call(fixtureApi, token); };
       void 0;`);
   }
 
@@ -138,7 +142,11 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
     assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), false);
     await js(`${storageDialog}.querySelector('[data-action="save"]').click()`);
     await js('new Promise(resolve=>setTimeout(resolve,20))');
-    assert.deepEqual(await js('__storageCalls'), ['select', ['change', picked]]);
+    // 【保存】只提交【变更】拿到的凭证，不回传地址栏里的路径。
+    const calls = await js('__storageCalls');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][0], 'select');
+    assert.deepEqual(calls[1], ['change', calls[0][1]]);
     assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), false);
     assert.equal(await js(`settingsOverlay.querySelector('[data-role="archive-feedback"]').textContent`), '存档位置已变更');
     await openStorageDialog();

@@ -38,7 +38,7 @@
   "productionEnablementAllowed": false,
   "sourceHashes": {
     "scripts/check-background-execution-manifest.js": "02bfaee164c491b7f7322125a64f99984ffad7cc66a7a4a26530a42b89ea1725",
-    "src/main.js": "f1f84d24e6e41c7d709e4afb8c47ac394f0633fd3fc17f18a1120c401fdd7ae9",
+    "src/main.js": "d1e1269ff31c56100e774a3bfbc335ffe82fbc4965bcbf03c0e32819e799629d",
     "src/main-process/archive-center/task-policy-registry.js": "63ad33e9147115cea4eea75e442abaeb3b5f8c8d1434719ad8d0dc17e77442f7",
     "src/main-process/background-execution/action-task-binding-registry.js": "636a8819196445e5f774fe21110c3625ddf3b52603f4829eaf82baac71a4f126",
     "src/main-process/background-execution/action-manifest.js": "84d6e94cee03a6b97a51d9ce155d839da0cf1a8fa38f3ffebb0ff90aa011ebea",

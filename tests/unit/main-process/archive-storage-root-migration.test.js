@@ -326,7 +326,10 @@ test('【变更】只选目录不迁移：返回规范化路径，取消返回 c
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
     const selected = await current.manager.selectStorageLocation();
-    assert.deepEqual(selected, { status: 'success', storageRoot: path.resolve(current.targetRoot) });
+    assert.equal(selected.status, 'success');
+    assert.equal(selected.storageRoot, path.resolve(current.targetRoot));
+    assert.equal(selected.sameAsCurrent, false);
+    assert.match(selected.selectionToken, /^[0-9a-f-]{36}$/);
 
     const dialogCalls = [];
     const cancelled = createManagerForFixture(current, {
@@ -344,6 +347,61 @@ test('【变更】只选目录不迁移：返回规范化路径，取消返回 c
     assert.equal(current.runtime.rootDir, real(current.sourceRoot));
     assert.equal(fs.existsSync(current.journalPath), false);
     assert.equal(fs.readdirSync(current.targetRoot).length, 0);
+  } finally {
+    current.close();
+  }
+});
+
+test('【保存】只认本窗口最近一次【变更】的凭证：无选择、凭证不符、被替换或换了窗口都拒绝，且不迁移', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const invalid = async (token, caller) => {
+      const result = await current.manager.commitStorageSelection(token, caller);
+      assert.equal(result.status, 'failed', JSON.stringify(result));
+      assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    };
+    await invalid('never-selected', { senderId: 7 });
+    const first = await current.manager.selectStorageLocation({ senderId: 7 });
+    const second = await current.manager.selectStorageLocation({ senderId: 7 });
+    assert.notEqual(first.selectionToken, second.selectionToken);
+    await invalid(first.selectionToken, { senderId: 7 });
+    await invalid(second.selectionToken, { senderId: 8 });
+    await invalid(undefined, { senderId: 7 });
+    assert.equal(current.manager.isMaintenanceRequested(), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+    assert.equal(fs.existsSync(current.sourceRoot), true);
+  } finally {
+    current.close();
+  }
+});
+
+test('【保存】凭有效凭证迁移到 Main 记下的原始路径，成功后才记住目录且凭证作废；选中当前位置时 sameAsCurrent', async () => {
+  const current = await createFixture();
+  const remembered = [];
+  const wrapped = createManagerForFixture(current, { runtime: current.runtime });
+  wrapped.manager.rememberSelectedDirectory = (rootDir) => remembered.push(rootDir);
+  try {
+    assert.equal((await wrapped.manager.initialize()).available, true);
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const sameRoot = createManagerForFixture(current, {
+      runtime: current.runtime,
+      showOpenDialog: async () => ({ canceled: false, filePaths: [current.sourceRoot] })
+    });
+    assert.equal((await sameRoot.manager.initialize()).available, true);
+    assert.equal((await sameRoot.manager.selectStorageLocation()).sameAsCurrent, true);
+
+    const selected = await wrapped.manager.selectStorageLocation({ senderId: 3 });
+    assert.equal(selected.sameAsCurrent, false);
+    assert.deepEqual(remembered, [], '选择阶段不写目录记忆');
+    const result = await wrapped.manager.commitStorageSelection(selected.selectionToken, { senderId: 3 });
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
+    assert.deepEqual(remembered, [path.resolve(current.targetRoot)]);
+    const reused = await wrapped.manager.commitStorageSelection(selected.selectionToken, { senderId: 3 });
+    assert.equal(reused.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
   } finally {
     current.close();
   }
