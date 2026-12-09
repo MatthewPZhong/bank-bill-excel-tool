@@ -57,6 +57,7 @@ const SHARED_STRINGS_MEMORY_BYTES = 64 * 1024 * 1024;
 const SHARED_STRINGS_LRU_ENTRIES = 8192;
 const REPLACEMENT_CHARACTER = '�';
 const TOO_PRECISE_TEXT = '超过 15 位有效数字，Excel 无法精确保存';
+const NUMERIC_IDENTIFIER_TOO_LONG_TEXT = '是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入';
 // 数值单元格里的数不是一个 15 位有效数字以内的十进制数：Excel 里看到的是取整后的样子，底下的数更长。
 const NUMERIC_NOT_EXACT_TEXT = '超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入';
 const OUT_OF_RANGE_TEXT = '超出可保存的数值范围（整数、小数部分各最多 15 位）';
@@ -430,7 +431,7 @@ function formattedNumberText(cell) {
   }
 }
 
-// 文字、标识列：文本按原样（去首尾空格）；数值单元格取数值本身的写法。
+// 文字、标识列：文本按原样（去首尾空格）；数值单元格取它的 15 位有效数字写法，取不准的拒绝。
 //   数值带了数字格式、显示出来与数值不同的（如 123 显示成 000123）不猜哪个才是标识，报出来让用户改成文本。
 //   keepSpaces：不去首尾空格（关联表的 File Name：库里存的是原始文件的实际文件名，去掉空格就对不上了）。
 function readIdentifier(cell, header, problems, { keepSpaces = false } = {}) {
@@ -445,9 +446,14 @@ function readIdentifier(cell, header, problems, { keepSpaces = false } = {}) {
   }
   if (cell.type === 'number') {
     if (dateFormatted(cell, header, problems, '不是文本')) return '';
-    // 取文件里写的数值本身，不按金额那样取 15 位：两个只在第 16 位以后不同的标识不能读成同一个。
-    const plain = decimalLexicalToText(cell.lexical);
-    const value = /^-?\d+$/.test(plain) ? plain : canonicalDecimal(plain);
+    // 是 15 位有效数字以内的数就取那个写法：Excel 把 1.1 存成 1.1000000000000001，与 csv 里写的 1.1 是同一个标识。
+    //   不是的（更长的数、带计算尾差的数）说不清原来写的是什么：不取近似（两个只在第 16 位以后不同的标识不能读成同一个），
+    //   也不照抄文件里的长写法（同一个数换个程序保存，写法就变了），让用户改成文本。
+    if (numericLexicalLosesPrecision(cell.lexical)) {
+      problems.push(`${header} ${NUMERIC_IDENTIFIER_TOO_LONG_TEXT}`);
+      return '';
+    }
+    const value = numericLexicalToDecimal(cell.lexical);
     const shown = formattedNumberText(cell);
     if (value && shown !== null && shown !== value) {
       problems.push(`${header} 是带数字格式的数值（显示为 ${shown || '其他内容'}，实际值是 ${value}），请把该单元格改成文本后再导入`);

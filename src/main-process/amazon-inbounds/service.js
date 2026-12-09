@@ -734,7 +734,10 @@ function createAmazonInboundsService({
     if (!parsed.ok) return failed(parsed.message, parsed.detailLines);
     // 读文件是异步的；下面的比对和发令牌之间没有等待，读到的是同一时刻的数据。
     const revision = store.amazonInboundsOverview().revision;
-    const diff = diffLinkRows(store.amazonInboundsListAllLinkRows(), parsed.rows, store.amazonInboundsListDetachedRawRows());
+    const diff = diffLinkRows(
+      store.amazonInboundsListAllLinkRows(), parsed.rows,
+      store.amazonInboundsListDetachedRawRows(), store.amazonInboundsListFormerLinkWritings()
+    );
     if (diff.conflicts.length) {
       return failed(
         '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',

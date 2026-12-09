@@ -284,17 +284,74 @@ test('关联表的 File Name 按原样读，不去首尾空格（库里存的是
   assert.deepEqual(blank.detailLines, ['第 2 行：File Name 为空']);
 });
 
-test('数值写的标识取文件里的数值本身，不按金额取 15 位：只在第 16 位以后不同的两个标识不会读成同一个', async (t) => {
+test('数值写的标识：15 位有效数字以内的按那个数读，Excel 的 17 位写法与 csv 里写的是同一个标识；更长的拒绝并提示改成文本', async (t) => {
   const dir = tempDir(t);
   const result = await parseRawFile(writeXlsx(dir, 'ids.xlsx', [
     RAW_HEADER_ROW,
-    rawRow({ amazonSellerId: 123456789012345.5 }),
     rawRow({ amazonSellerId: 123456789012346 }),
     rawRow({ amazonSellerId: 12.5, statementNumber: 'ST003' })
   ]));
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.deepEqual(result.rows.map((row) => row.amazonSellerId), ['123456789012345.5', '123456789012346', '12.5']);
-  assert.notEqual(result.rows[0].fingerprint, result.rows[1].fingerprint);
+  assert.deepEqual(result.rows.map((row) => row.amazonSellerId), ['123456789012346', '12.5']);
+
+  // 店铺名写成 1.1：Excel 存成 1.1000000000000001，csv 里是 1.1。两份文件是同一批数据，指纹要相同，否则会被当成新数据再制一次单。
+  const fromCsv = await parseRawFile(writeCsv(dir, 'decimal.csv', [RAW_HEADER_LINE, '1,1.1,SELLER001,ST001,668.3,100,Tester,Sep  5 2026  5:32AM']));
+  const fromXlsx = await parseRawFile(await rewriteSheetXml(
+    writeXlsx(dir, 'decimal.xlsx', [RAW_HEADER_ROW, rawRow({ storeName: 1.1, shipmentNumber: 668.3 })]),
+    (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>').replace('<v>668.3</v>', '<v>668.29999999999995</v>')
+  ));
+  assert.equal(fromXlsx.ok, true, JSON.stringify(fromXlsx));
+  assert.deepEqual([fromXlsx.rows[0].storeName, fromXlsx.rows[0].shipmentNumber], ['1.1', '668.3']);
+  assert.equal(fromXlsx.rows[0].fingerprint, fromCsv.rows[0].fingerprint);
+
+  // 超过 15 位有效数字的数值标识说不清原来写的是什么：不取近似（只在第 16 位以后不同的两个标识不能读成同一个），
+  //   也不照抄文件里的长写法（同一个数换个程序保存，写法就变了）。
+  const long = await parseRawFile(writeXlsx(dir, 'long.xlsx', [
+    RAW_HEADER_ROW,
+    rawRow({ amazonSellerId: 1234567890123456 }),
+    rawRow({ amazonSellerId: 123456789012345.5, statementNumber: 'ST002' }),
+    rawRow({ shipmentNumber: 0.1 + 0.2, statementNumber: 'ST003' })
+  ]));
+  assert.equal(long.ok, false);
+  assert.deepEqual(long.detailLines, [
+    '第 2 行：Amazon SellerID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入',
+    '第 3 行：Amazon SellerID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入',
+    '第 4 行：ShipmentNumber 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入'
+  ]);
+  // 写成文本的长标识照常读。
+  const asText = await parseRawFile(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '1234567890123456' })]));
+  assert.equal(asText.rows[0].amazonSellerId, '1234567890123456');
+
+  // 回导的关联表同一个口径。
+  const link = await parseLinkFile(await rewriteSheetXml(
+    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 }), linkRow({ batchNo: '000002', sellerId: 1234567890123456 })]),
+    (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')
+  ));
+  assert.deepEqual(link.detailLines, ['第 3 行：Seller ID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入']);
+  const linkOk = await parseLinkFile(await rewriteSheetXml(
+    writeXlsx(dir, 'link-ok.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 })]),
+    (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')
+  ));
+  assert.equal(linkOk.rows[0].sellerId, '1.1');
+});
+
+test('数值单元格的原文比浮点数能表示的还长时拒绝：转成数值时后面的数字已经丢了，不能当成整齐的数读入', async (t) => {
+  const dir = tempDir(t);
+  const withLexical = (name, lexical) => rewriteSheetXml(
+    writeXlsx(dir, name, [RAW_HEADER_ROW, rawRow({ payableInr: 7 })]),
+    (xml) => xml.replace('<v>7</v>', `<v>${lexical}</v>`)
+  );
+  for (const lexical of ['500000000000000.01', '1.100000000000000044', '100.00000000000000001']) {
+    const result = await parseRawFile(await withLexical('long.xlsx', lexical));
+    assert.equal(result.ok, false, lexical);
+    assert.deepEqual(result.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入'], lexical);
+  }
+  // 同一个数的 15、16、17 位写法和指数写法照常读。
+  for (const [lexical, expected] of [['500000000000000', '500000000000000'], ['5E+14', '500000000000000'], ['1.100000000000000', '1.1'], ['1.1000000000000001', '1.1'], ['1.10000000000000', '1.1']]) {
+    const result = await parseRawFile(await withLexical('fine.xlsx', lexical));
+    assert.equal(result.ok, true, `${lexical} ${JSON.stringify(result.detailLines)}`);
+    assert.equal(result.rows[0].payableInr, expected, lexical);
+  }
 });
 
 test('写成 Excel 再读回来会变的文本拒绝入库：字面的 _xHHHH 后面紧跟控制字符', async (t) => {

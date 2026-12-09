@@ -36,15 +36,18 @@ function lineageOf(row) {
 //   1. 同号同内容：Batch # 与 7 个业务列都没变，就是原来那一行，来源照旧（原来没有来源的仍然没有）。
 //   2. 按内容：7 个业务列与某个候选相同。候选有两类——
 //        现存行：关联表里还没被第 1 层认走的行（它的 Batch # 被改掉了，或原位置换了别的内容），不论有没有来源；
-//        已脱离的原始行：已制单、但关联表里已经没有对应行的原始行，按原始表里的写法或它离开关联表时的写法认。
+//        已脱离的原始行：已制单、但关联表里已经没有对应行的原始行。
+//      有来源的候选按它的原始行留过痕的每一份写法认，不只现在的写法：同一笔在关联表里可能更正过金额（不止一次），
+//      导回来的可能是较早导出的文件。已脱离的原始行另加原始表里的写法。
 //      一行只有一个候选、这个候选也只对着这一行时，沿用它的来源（改号、删行后重新排号、把删掉的行恢复回来）；
 //      候选全是没有来源的手工行时，这一行也没有来源（怎么配结果都一样）；其余情况说不清谁是谁，记为冲突。
 //   3. 按号码：前两层都没有候选的行，如果它的 Batch # 上原来那一行有来源且没被别的行沿用，
 //      按“同一行更正了业务列”处理，保留来源。
 //   其余的行没有来源（手工新增）。
 //   第 2 层必须整层做完再做第 3 层：Batch # 会被复用（删掉末尾的行之后再制单），恢复回来的旧行、挪过来的手工行
-//   都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它。
-function resolveLineage(current, incoming, detachedRawRows) {
+//   都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它。第 2 层认不出来的旧写法同样会落到这里，
+//   所以留过痕的写法要认全。
+function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
   const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
   const resolved = new Map();
   const taken = new Set();
@@ -59,16 +62,25 @@ function resolveLineage(current, incoming, detachedRawRows) {
   }
 
   // 第 2 层按 7 个业务列分组来做：业务列相同的行候选也相同，一组里行记一次、候选记一次，不逐行逐候选配对
-  //   （上万条内容相同的手工行整体改号时，配对的数量是行数的平方）。只有已脱离的原始行会同时落在两个组里
-  //   （原始表里的写法和离开关联表时的写法）。
+  //   （上万条内容相同的手工行整体改号时，配对的数量是行数的平方）。一个候选有几份写法时会同时落在几个组里。
   const groups = new Map();
   for (const row of incoming) {
     if (resolved.has(row)) continue;
     const key = businessKey(row);
     const group = groups.get(key);
     if (group) group.rows.push(row);
-    else groups.set(key, { rows: [row], candidates: [], conflicted: false });
+    else groups.set(key, { key, rows: [row], candidates: [], conflicted: false });
   }
+  // 原始行留过痕的写法里，文件里有行对得上的那些（其余的用不上）。
+  const formerKeys = new Map();
+  for (const writing of formerWritings) {
+    const key = businessKey(writing);
+    if (!groups.has(key)) continue;
+    const keys = formerKeys.get(writing.rawRowId);
+    if (keys) keys.push(key);
+    else formerKeys.set(writing.rawRowId, [key]);
+  }
+  // key：候选现在的写法；它因为别的写法进了某个组，就是靠留痕认出来的。
   const offer = (candidate, keys) => {
     for (const key of keys) {
       const group = groups.get(key);
@@ -79,16 +91,20 @@ function resolveLineage(current, incoming, detachedRawRows) {
   };
   for (const owner of current) {
     if (taken.has(owner.id)) continue;
+    const hasSource = (owner.rawRowId ?? null) !== null;
     const key = businessKey(owner);
-    if (!groups.has(key)) continue;
-    offer({ owner, lineage: lineageOf(owner), hasSource: (owner.rawRowId ?? null) !== null, groups: [] }, [key]);
+    const former = hasSource ? formerKeys.get(owner.rawRowId) : undefined;
+    if (!former && !groups.has(key)) continue;
+    offer({ owner, key, lineage: lineageOf(owner), hasSource, groups: [] }, new Set([key, ...(former || [])]));
   }
   for (const item of detachedRawRows) {
-    // 原始表里的写法，以及它离开关联表时那一行的写法（期间可能在关联表里更正过金额）。
-    const keys = new Set([businessKey(item)]);
+    // 原始表里的写法、它离开关联表时的写法，以及留过痕的其余写法。
+    const key = businessKey(item);
+    const keys = new Set([key, ...(formerKeys.get(item.rawRowId) || [])]);
     if (item.lastSnapshot) keys.add(businessKey(item.lastSnapshot));
     offer({
       owner: null,
+      key,
       lineage: { rawRowId: item.rawRowId, rawFileId: item.rawFileId, runId: item.lastSnapshot ? item.lastSnapshot.runId ?? null : null },
       hasSource: true,
       groups: []
@@ -134,12 +150,15 @@ function resolveLineage(current, incoming, detachedRawRows) {
         conflicted.add(row);
       }
     }
-    const owners = [...involved].filter((candidate) => candidate.owner).map((candidate) => candidate.owner.batchNo).sort();
+    const owners = [...involved].filter((candidate) => candidate.owner);
+    // 现存行是靠更正前的写法对上的：提示里说明白，否则用户在现有关联表里找不到“相同”的那一行。
+    const viaFormer = owners.some((candidate) => candidate.groups.some((item) => item.key !== candidate.key));
     conflicts.push({
       kind: owners.length ? CONFLICT_KIND.RENUMBERED : CONFLICT_KIND.DETACHED,
       batchNos: rows.sort((left, right) => order.get(left) - order.get(right)).map((item) => item.batchNo),
-      sourceBatchNos: owners,
-      withDetached: [...involved].some((candidate) => !candidate.owner)
+      sourceBatchNos: owners.map((candidate) => candidate.owner.batchNo).sort(),
+      withDetached: [...involved].some((candidate) => !candidate.owner),
+      ...(viaFormer ? { viaFormer: true } : {})
     });
   }
 
@@ -164,21 +183,23 @@ function batchList(batchNos) {
   return `${batchNos.slice(0, CONFLICT_LINE_MAX_BATCHES).join('、')} 等 ${batchNos.length} 个`;
 }
 
-function conflictLine({ kind, batchNos, sourceBatchNos, withDetached }) {
+function conflictLine({ kind, batchNos, sourceBatchNos, withDetached, viaFormer }) {
   const rows = `Batch # ${batchList(batchNos)}`;
   if (kind === CONFLICT_KIND.RENUMBERED) {
     const also = withDetached ? '，也与之前从关联表删掉的行相同' : '，而 Batch # 都改过';
-    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${batchList(sourceBatchNos)} 相同${also}，无法确定各自对应哪一行`;
+    const same = viaFormer ? ' 现在或更正前的内容相同' : ' 相同';
+    return `${rows} 的 7 个业务列与现有关联表的 Batch # ${batchList(sourceBatchNos)}${same}${also}，无法确定各自对应哪一行`;
   }
   return `${rows} 的 7 个业务列与之前从关联表删掉的行相同，无法确定各自对应哪一行原始数据`;
 }
 
 // current：库内关联表行（含 id 与来源）；incoming：parseLinkFile 的行；detachedRawRows：已制单、但关联表里已没有对应行的
-//   原始行（含 7 个业务列与离开关联表时的快照 lastSnapshot）。各处的取值都已规整。
+//   原始行（含 7 个业务列与离开关联表时的快照 lastSnapshot）；formerWritings：原始行在关联表里留过痕的写法
+//   （rawRowId 与 7 个业务列）。各处的取值都已规整。
 //   added 与 modified[].after 带上解析出的来源（rawRowId、rawFileId、runId）。conflicts 不为空时不能导入。
-function diffLinkRows(current, incoming, detachedRawRows = []) {
+function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = []) {
   const currentByBatch = new Map(current.map((row) => [row.batchNo, row]));
-  const { lineage, conflicts } = resolveLineage(current, incoming, detachedRawRows);
+  const { lineage, conflicts } = resolveLineage(current, incoming, detachedRawRows, formerWritings);
   const incomingBatches = new Set();
   const added = [];
   const modified = [];

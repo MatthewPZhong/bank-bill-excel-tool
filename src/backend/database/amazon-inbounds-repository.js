@@ -298,6 +298,28 @@ function listDetachedRawRows(db) {
   return rows.map(({ lastSnapshotJson, ...row }) => ({ ...row, lastSnapshot: lastSnapshotJson ? JSON.parse(lastSnapshotJson) : null }));
 }
 
+// 原始行在关联表里留过痕的写法（7 个业务列，不重复）：回导、重新制单、删除之前留下的每一份快照都算。
+//   回导关联表时按这些写法把行认回原始行——导回的可能是较早导出的文件，行里是某一次更正之前的写法；
+//   只按现在的写法认的话，认不出来的行会按 Batch # 沿用来源，而那个号可能已经是另一笔的了。
+//   只列仍在库里的原始行；与它现在挂着的那一行写法相同的不列（调用方手里已经有了）。
+const WRITING_COLUMNS = Object.freeze([
+  ['storeName', 'store_name'], ['amazonSellerId', 'amazon_seller_id'], ['statementNumber', 'statement_number'],
+  ['shipmentNumber', 'shipment_number'], ['payableInr', 'payable_inr'], ['approvedBy', 'approved_by'], ['approvedOn', 'approved_on']
+]);
+
+function listFormerLinkWritings(db) {
+  const written = ([field]) => `json_extract(h.snapshot_json, '$.${field}')`;
+  return db.prepare(`
+    SELECT h.raw_row_id AS rawRowId, ${WRITING_COLUMNS.map((item) => `${written(item)} AS ${item[0]}`).join(', ')}
+    FROM amazon_inbounds_link_history h
+    JOIN amazon_inbounds_raw_rows r ON r.id = h.raw_row_id
+    LEFT JOIN amazon_inbounds_link_rows l ON l.raw_row_id = h.raw_row_id
+    WHERE l.id IS NULL OR NOT (${WRITING_COLUMNS.map((item) => `${written(item)} IS l.${item[1]}`).join(' AND ')})
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+    ORDER BY h.raw_row_id, MIN(h.id)
+  `).all();
+}
+
 function listAllLinkRows(db) {
   return db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ORDER BY batch_no`).all();
 }
@@ -430,6 +452,7 @@ module.exports = {
   insertRawFiles,
   listAllLinkRows,
   listDetachedRawRows,
+  listFormerLinkWritings,
   listLinkHistory,
   listLinkRows,
   listLinkRowsByIds,

@@ -38,6 +38,7 @@ function setup(t) {
     amazonInboundsListLinkRowsByIds: (payload) => repo.listLinkRowsByIds(db, payload),
     amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
     amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
+    amazonInboundsListFormerLinkWritings: () => repo.listFormerLinkWritings(db),
     amazonInboundsListAllLinkRows: () => repo.listAllLinkRows(db),
     amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload),
     amazonInboundsListRawFiles: (payload) => repo.listRawFiles(db, payload),
@@ -745,6 +746,120 @@ test('Batch # 被复用之后把旧关联表导回来：恢复的行挂回自己
   const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'b.csv').id, expectedRevision: listed.revision });
   assert.deepEqual([removed.status, removed.deletedLinkRows], ['success', 0]);
   assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['000001', '000002']);
+});
+
+test('同一行更正过两次、Batch # 又被复用之后，把中间那一版关联表导回来：恢复的行挂回自己的原始行，重新制单不会多出一笔', async (t) => {
+  const env = setup(t);
+  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  env.service.commitImport({ importToken: first.importToken });
+  runPending(env, '80');
+  const importLinks = async (filePath) => {
+    const prepared = await env.service.prepareLinkImport({ filePath });
+    assert.equal(prepared.status, 'success', [prepared.message, ...(prepared.detailLines || [])].join('\n'));
+    assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+    return prepared.summary;
+  };
+  const exportLinks = async (name) => (await env.service.exportData({ section: 'links', targetPath: env.target(name) })).filePath;
+  const setSecond = (inr, usd) => (sheet) => {
+    sheet.getRow(3).getCell(6).value = inr;
+    sheet.getRow(3).getCell(11).value = usd;
+  };
+  // 000002（a2）的金额先更正为 90，导出这一版；再更正为 80；最后从关联表删掉这一行。
+  await importLinks(await editLinkWorkbook(await exportLinks('v100.xlsx'), env.target('to-90.xlsx'), setSecond(90, 1.13)));
+  const middle = await exportLinks('middle.xlsx');
+  await importLinks(await editLinkWorkbook(middle, env.target('to-80.xlsx'), setSecond(80, 1)));
+  await importLinks(await editLinkWorkbook(await exportLinks('v80.xlsx'), env.target('without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
+  // 再制一批：b1 复用 000002。
+  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  env.service.commitImport({ importToken: second.importToken });
+  runPending(env, '80');
+  const rawOf = (statementNumber) => env.db.prepare('SELECT id, file_id AS fileId FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get(statementNumber);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.rawRowId]),
+    [['000001', 'ST-a1', rawOf('ST-a1').id], ['000002', 'ST-b1', rawOf('ST-b1').id]]
+  );
+  // a2 已经不在关联表里；它在关联表里留过 100、90、80 三份写法。
+  assert.deepEqual(repo.listDetachedRawRows(env.db).map((row) => row.statementNumber), ['ST-a2']);
+  assert.deepEqual(
+    repo.listFormerLinkWritings(env.db).map((row) => [row.rawRowId, row.payableInr]),
+    ['100', '90', '80'].map((payableInr) => [rawOf('ST-a2').id, payableInr])
+  );
+
+  // 把金额还是 90 的那一版原样导回来：000002 换回 a2，来源是 a2 自己的原始行，不是现在占着这个号的 b1。
+  const summary = await importLinks(middle);
+  assert.deepEqual([summary.added, summary.modified, summary.removed, summary.unchanged], [0, 1, 0, 1]);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId, row.rawFileId]),
+    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1').id, rawOf('ST-a1').fileId], ['000002', 'ST-a2', '90', rawOf('ST-a2').id, rawOf('ST-a2').fileId]]
+  );
+
+  // a.csv 重新制单：两行都沿用原来的 Batch #，不新增；a2 在关联表里仍然只有一行。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([remake.kind, preflight.keptRows, preflight.newRows], ['remake', 2, 0]);
+  const rerun = env.service.run({ fxRate: '80', expectedRevision: preflight.revision, remakeToken: remake.remakeToken });
+  assert.equal(rerun.status, 'success', rerun.message);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['000001', 'ST-a1'], ['000002', 'ST-a2']]);
+  // 被旧文件顶掉的 b1 没有丢：它成了已脱离的原始行，再导入 b.csv 是重新制单，给它补一个新号。
+  const again = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  const afterwards = env.service.preflightRun({ remakeToken: again.remakeToken });
+  assert.deepEqual([again.kind, afterwards.keptRows, afterwards.newRows], ['remake', 0, 1]);
+});
+
+test('被删的行先重新制单拿到新号、再把它更正前的那一版关联表导回来：来源跟着内容走，同一笔不会既在旧号又在新号上', async (t) => {
+  const env = setup(t);
+  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  env.service.commitImport({ importToken: first.importToken });
+  runPending(env, '80');
+  const importLinks = async (filePath) => {
+    const prepared = await env.service.prepareLinkImport({ filePath });
+    assert.equal(prepared.status, 'success', [prepared.message, ...(prepared.detailLines || [])].join('\n'));
+    assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+    return prepared.summary;
+  };
+  const exportLinks = async (name) => (await env.service.exportData({ section: 'links', targetPath: env.target(name) })).filePath;
+  const remake = async (name, lines) => {
+    const prepared = await env.service.prepareImport({ filePaths: [env.csv(name, lines)] });
+    assert.equal(prepared.kind, 'remake', prepared.message);
+    const preflight = env.service.preflightRun({ remakeToken: prepared.remakeToken });
+    const result = env.service.run({ fxRate: '80', expectedRevision: preflight.revision, remakeToken: prepared.remakeToken });
+    assert.equal(result.status, 'success', result.message);
+    return [preflight.keptRows, preflight.newRows];
+  };
+  const linesA = [csvLine(1, 'a1'), csvLine(2, 'a2', '100')];
+  // 000002（a2）的金额更正为 90，导出这一版，然后从关联表删掉这一行。
+  await importLinks(await editLinkWorkbook(await exportLinks('v100.xlsx'), env.target('to-90.xlsx'), (sheet) => {
+    sheet.getRow(3).getCell(6).value = 90;
+    sheet.getRow(3).getCell(11).value = 1.13;
+  }));
+  const middle = await exportLinks('middle.xlsx');
+  await importLinks(await editLinkWorkbook(middle, env.target('without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
+  // b1 制单复用 000002；随后 a.csv 重新制单，a2 拿到 000003（金额是原始表里的 100）。
+  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  env.service.commitImport({ importToken: second.importToken });
+  runPending(env, '80');
+  assert.deepEqual(await remake('a.csv', linesA), [1, 1]);
+  const rawOf = (statementNumber) => env.db.prepare('SELECT id FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get(statementNumber).id;
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId]),
+    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['000002', 'ST-b1', '160', rawOf('ST-b1')], ['000003', 'ST-a2', '100', rawOf('ST-a2')]]
+  );
+
+  // 导回金额还是 90 的那一版（000001 = a1、000002 = a2，没有 000003）：000002 的来源是 a2，不是现在占着这个号的 b1。
+  const summary = await importLinks(middle);
+  assert.deepEqual([summary.added, summary.modified, summary.removed, summary.unchanged], [0, 1, 1, 1]);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId]),
+    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['000002', 'ST-a2', '90', rawOf('ST-a2')]]
+  );
+  // a.csv 再重新制单：两行都沿用，a2 仍然只有一行。b1 成了已脱离的原始行，重新制单时补一个新号。
+  assert.deepEqual(await remake('a.csv', linesA), [2, 0]);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['000001', 'ST-a1'], ['000002', 'ST-a2']]);
+  assert.deepEqual(await remake('b.csv', [csvLine(1, 'b1', '160')]), [0, 1]);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.rawRowId]),
+    [['000001', 'ST-a1', rawOf('ST-a1')], ['000002', 'ST-a2', rawOf('ST-a2')], ['000003', 'ST-b1', rawOf('ST-b1')]]
+  );
 });
 
 test('文本里字面的 _xHHHH_、回车和制表符：另存为、导出关联表、导出结果表之后读回来一字不差', async (t) => {

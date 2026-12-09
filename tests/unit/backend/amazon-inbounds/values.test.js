@@ -209,6 +209,34 @@ test('数值单元格里的数是不是 15 位有效数字以内的十进制数�
   assert.equal(values.numericLexicalLosesPrecision('0'), false);
 });
 
+test('数值原文比浮点数能表示的还长时算取不准；同一个浮点数的 15 / 16 / 17 位写法、最短写法、指数写法都读成同一个数', () => {
+  // 转成数值时后面的数字已经丢了，剩下的浮点数看起来是个整齐的数，只比较浮点数看不出来。
+  for (const longer of ['500000000000000.01', '1.100000000000000044', '100.00000000000000001', '0.1000000000000000055511151231257827', '-2.20000000000000017']) {
+    assert.equal(values.numericLexicalLosesPrecision(longer), true, `应拒绝：${longer}`);
+  }
+  for (const same of ['500000000000000', '5E+14', '1.100000000000000', '100.10', '-2.2000000000000002', '0.000', '-0']) {
+    assert.equal(values.numericLexicalLosesPrecision(same), false, `应照常读：${same}`);
+  }
+
+  // 随机抽 15 位以内的十进制数（固定种子）：它对应的浮点数不管按哪种常见写法存进文件，读出来都是原来那个数。
+  let seed = 20261208;
+  const next = (bound) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return Math.floor((seed / 2147483648) * bound);
+  };
+  for (let round = 0; round < 4000; round += 1) {
+    let mantissa = String(1 + next(9));
+    for (let length = next(15); length > 0; length -= 1) mantissa += String(next(10));
+    const text = `${next(2) ? '-' : ''}${mantissa}E${next(26) - 20}`;
+    const expected = values.canonicalDecimal(values.decimalLexicalToText(text));
+    const number = Number(text);
+    for (const written of [text, number.toPrecision(15), number.toPrecision(16), number.toPrecision(17), String(number), number.toExponential()]) {
+      assert.equal(values.numericLexicalLosesPrecision(written), false, `${text} 写成 ${written}`);
+      assert.equal(values.numericLexicalToDecimal(written), expected, `${text} 写成 ${written}`);
+    }
+  }
+});
+
 test('ISO 日期原文按写的年月日时分秒读，秒以下先取到毫秒再四舍五入，带时区后缀或写法不对的不认', () => {
   assert.equal(values.isoLexicalToIso('2026-12-08T09:13:42'), '2026-12-08T09:13:42');
   assert.equal(values.isoLexicalToIso('2026-12-08'), '2026-12-08T00:00:00');

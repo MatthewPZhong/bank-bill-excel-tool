@@ -1683,6 +1683,10 @@ class AppDatabase {
     return amazonInboundsRepository.listDetachedRawRows(this.db);
   }
 
+  amazonInboundsListFormerLinkWritings() {
+    return amazonInboundsRepository.listFormerLinkWritings(this.db);
+  }
+
   amazonInboundsListAllLinkRows() {
     return amazonInboundsRepository.listAllLinkRows(this.db);
   }

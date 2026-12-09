@@ -2,7 +2,8 @@
 //   覆盖：首次启动建表且迁移可重复执行；csv 与 xlsx 一次多选导入、表头不符整批拒绝、重启后待制单仍在；
 //         置入汇率制单后导出文件回读与关联表逐行一致（行数与金额守恒）；第二批续号、导出只含本批、新旧混合阻断；
 //         重新制单沿用 Batch # 只改汇率 / USD / Ref 并留痕；关联表导出 → 修改 → 回导后结果表同步、重启后保持；
-//         原始表按导入日期导出与另存为可再次被识别；删除原始表连同关联表行一起删除；重启后【导出文件】不可用。
+//         原始表按导入日期导出与另存为可再次被识别；删除原始表连同关联表行一起删除；重启后【导出文件】不可用；
+//         同一行更正过两次、Batch # 被复用之后导回中间那一版关联表，恢复的行挂回自己的原始行。
 //
 // 原始表、关联表、制单记录存主库 amazon_inbounds_* 表，结果表由关联表派生不单独存；全部数据为临时合成数据。
 // 用法：node scripts/integration/amazon-inbounds-pipeline.js
@@ -342,6 +343,74 @@ async function run() {
       assert.equal(again.kind, 'remake');
       const preflight = service.preflightRun({ remakeToken: again.remakeToken });
       assert.deepEqual([preflight.keptRows, preflight.newRows], [1, 0]);
+    }],
+    ['同一行更正过两次、Batch # 被复用之后把中间那一版关联表导回来：恢复的行挂回自己的原始行，重启后重新制单不多出一笔', async () => {
+      // PS-D.csv 两行制单，接在现有最大号后面。
+      const fileD = csv('PS-D.csv', [csvLine(1, 'd1', '800'), csvLine(2, 'd2', '1000')]);
+      const first = await service.prepareImport({ filePaths: [fileD] });
+      assert.equal(first.kind, 'new', first.message);
+      service.commitImport({ importToken: first.importToken });
+      makeOrder('80');
+      const reused = links().find((row) => row.statementNumber === 'ST-d2').batchNo;
+      assert.equal(reused, links()[links().length - 1].batchNo, 'd2 应在关联表末尾');
+
+      const importLinks = async (filePath) => {
+        const prepared = await service.prepareLinkImport({ filePath });
+        assert.equal(prepared.status, 'success', [prepared.message, ...(prepared.detailLines || [])].join('\n'));
+        assert.equal(service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+        return prepared.summary;
+      };
+      const exportLinks = async (name) => (await service.exportData({ section: 'links', targetPath: output(name) })).filePath;
+      // 改导出文件里 Batch # 等于 reused 的那一行。
+      const edit = async (source, name, change) => {
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.readFile(source);
+        const sheet = workbook.worksheets[0];
+        let target = 0;
+        sheet.eachRow((row, number) => { if (row.getCell(9).value === reused) target = number; });
+        assert.ok(target > 1, `导出文件里没有 Batch # ${reused}`);
+        change(sheet, target);
+        const filePath = output(name);
+        await workbook.xlsx.writeFile(filePath);
+        return filePath;
+      };
+      const setAmount = (inr, usd) => (sheet, target) => {
+        sheet.getRow(target).getCell(6).value = inr;
+        sheet.getRow(target).getCell(11).value = usd;
+      };
+      // d2 的金额先更正为 900，导出这一版；再更正为 800；最后从关联表删掉这一行。
+      await importLinks(await edit(await exportLinks('reuse-1000.xlsx'), 'reuse-to-900.xlsx', setAmount(900, 11.25)));
+      const middle = await exportLinks('reuse-middle.xlsx');
+      await importLinks(await edit(middle, 'reuse-to-800.xlsx', setAmount(800, 10)));
+      const removed = await importLinks(await edit(await exportLinks('reuse-800.xlsx'), 'reuse-removed.xlsx', (sheet, target) => sheet.spliceRows(target, 1)));
+      assert.equal(removed.removed, 1);
+
+      // 再制一批：e1 复用了 d2 原来的号。
+      const second = await service.prepareImport({ filePaths: [csv('PS-E.csv', [csvLine(1, 'e1', '1600')])] });
+      service.commitImport({ importToken: second.importToken });
+      makeOrder('80');
+      assert.equal(links().find((row) => row.batchNo === reused).statementNumber, 'ST-e1');
+      const before = links().length;
+
+      // 重启后把金额还是 900 的那一版原样导回来。
+      restart();
+      const summary = await importLinks(middle);
+      assert.deepEqual([summary.added, summary.modified, summary.removed], [0, 1, 0]);
+      const rawD2 = database.db.prepare('SELECT id, file_id AS fileId FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get('ST-d2');
+      const back = links().find((row) => row.batchNo === reused);
+      assert.deepEqual(
+        [back.statementNumber, back.payableInr, back.rawRowId, back.rawFileId],
+        ['ST-d2', '900', rawD2.id, rawD2.fileId]
+      );
+
+      // PS-D.csv 重新制单：两行都沿用，d2 在关联表里仍然只有一行，关联表总行数不变。
+      restart();
+      const again = await service.prepareImport({ filePaths: [fileD] });
+      assert.equal(again.kind, 'remake');
+      const { preflight } = makeOrder('80', { remakeToken: again.remakeToken });
+      assert.deepEqual([preflight.keptRows, preflight.newRows], [2, 0]);
+      assert.equal(links().filter((row) => row.statementNumber === 'ST-d2').length, 1);
+      assert.equal(links().length, before);
     }],
     ['活动日志只记文件数、行数与 Batch # 起止，不出现店铺、卖家 ID 与金额', async () => {
       const text = JSON.stringify(logs);

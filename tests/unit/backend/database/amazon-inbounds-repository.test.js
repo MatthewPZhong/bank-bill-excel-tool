@@ -293,6 +293,39 @@ test('已脱离关联表的原始行：只列已制单文件里没有关联表�
   );
 });
 
+test('原始行在关联表里留过痕的写法：每个原始行不重复地列出，与它现在挂着的那一行相同的不列，原始表删掉后不再列', (t) => {
+  const db = openDb(t);
+  importAndRun(db);
+  assert.deepEqual(repo.listFormerLinkWritings(db), []);
+  const links = repo.listAllLinkRows(db);
+  const replace = (payload) => repo.replaceLinkRows(db, { updateOperation: 'link-import-update', deleteOperation: 'link-import-delete', ...payload });
+  const amounts = () => repo.listFormerLinkWritings(db).map((row) => [row.rawRowId, row.payableInr]);
+
+  // 000001 的金额更正两次（1000 → 900 → 800）：更正前的两份写法留了痕，现在的 800 不列。
+  replace({ modified: [{ id: links[0].id, row: { ...links[0], payableInr: '900' } }], recordedAt: '2026-09-11 10:00:00' });
+  replace({ modified: [{ id: links[0].id, row: { ...links[0], payableInr: '800' } }], recordedAt: '2026-09-11 10:05:00' });
+  assert.deepEqual(amounts(), [[links[0].rawRowId, '1000'], [links[0].rawRowId, '900']]);
+  // 只改了汇率、USD、Ref（重新制单就是这样）：业务列没变，不算另一份写法。
+  replace({ modified: [{ id: links[1].id, row: { ...links[1], fxRate: '81', usd: '12.35' } }], recordedAt: '2026-09-11 10:10:00' });
+  assert.deepEqual(amounts(), [[links[0].rawRowId, '1000'], [links[0].rawRowId, '900']]);
+  // 改回 900：900 成了现在的写法，800 成了留痕。
+  replace({ modified: [{ id: links[0].id, row: { ...links[0], payableInr: '900' } }], recordedAt: '2026-09-11 10:15:00' });
+  assert.deepEqual(amounts(), [[links[0].rawRowId, '1000'], [links[0].rawRowId, '800']]);
+
+  // 从关联表删掉之后，它留过痕的写法全都列出来（已经没有“现在的写法”可比）。
+  replace({ removedIds: [links[0].id, links[2].id], recordedAt: '2026-09-11 11:00:00' });
+  assert.deepEqual(amounts(), [[links[0].rawRowId, '1000'], [links[0].rawRowId, '900'], [links[0].rawRowId, '800'], [links[2].rawRowId, '1000']]);
+  const [first] = repo.listFormerLinkWritings(db);
+  assert.deepEqual(plain(first), {
+    rawRowId: links[0].rawRowId, storeName: links[0].storeName, amazonSellerId: links[0].amazonSellerId, statementNumber: 'ST-a1',
+    shipmentNumber: links[0].shipmentNumber, payableInr: '1000', approvedBy: links[0].approvedBy, approvedOn: links[0].approvedOn
+  });
+
+  // 删掉原始表：它的行不在库里了，留痕不再用来认行。
+  repo.deleteRawFile(db, { fileId: links[0].rawFileId, expectedRevision: repo.getOverview(db).revision, recordedAt: '2026-09-11 12:00:00', historyOperation: 'raw-file-delete' });
+  assert.deepEqual(amounts(), [[links[2].rawRowId, '1000']]);
+});
+
 test('留痕表的 raw_row_id 列：旧结构的库启动时补列并按快照回填，重复执行不出错', (t) => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());

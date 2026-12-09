@@ -34,9 +34,8 @@ function cellText(value) {
   return String(value).trim();
 }
 
-// JS 数值的最短十进制写法，指数形式展开（1e-7 → 0.0000001）。
-function numberToDecimalText(value) {
-  const text = String(Object.is(value, -0) ? 0 : value);
+// 指数形式的数字写法展开成普通的十进制写法（1e-7 → 0.0000001），其余原样返回。
+function expandExponent(text) {
   const match = text.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/i);
   if (!match) return text;
   const [, sign, integer, fraction = '', exponentText] = match;
@@ -46,6 +45,11 @@ function numberToDecimalText(value) {
   if (pointIndex <= 0) return `${sign}0.${'0'.repeat(-pointIndex)}${digits}`;
   if (pointIndex >= digits.length) return `${sign}${digits}${'0'.repeat(pointIndex - digits.length)}`;
   return `${sign}${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+}
+
+// JS 数值的最短十进制写法，指数形式展开。
+function numberToDecimalText(value) {
+  return expandExponent(String(Object.is(value, -0) ? 0 : value));
 }
 
 // 只认不带千分位、不带指数的十进制写法。返回 { negative, digits: BigInt, scale } 或 null。
@@ -113,11 +117,17 @@ function decimalLexicalToText(lexical) {
 //   不是同一个浮点数的不收：可能是公式带出来的计算尾差（0.1+0.2 存的是 0.30000000000000004），也可能确实写着
 //   第 16 位以后的数字（99999999999999.99）。两者分不开——金额大到一定程度后相邻两个浮点数的间隔就超过一分，
 //   “只差一两个间隔算尾差”会把后一种悄悄取整入账。
+//   原文本身还得是这个浮点数的写法（15、16 或 17 位有效数字，Excel 写 17 位）：比浮点数能表示的更长的原文
+//   （500000000000000.01）在转成数值时小数就已经丢了，光比较两个浮点数看不出来。
+const FLOAT_WRITTEN_DIGITS = Object.freeze([EXCEL_SIGNIFICANT_DIGITS, 16, 17]);
 function numericLexicalLosesPrecision(lexical) {
-  if (!decimalLexicalToText(lexical)) return false;
+  const plain = decimalLexicalToText(lexical);
+  if (!plain) return false;
   const number = Number(String(lexical).trim());
   if (!Number.isFinite(number) || number === 0) return false;
-  return Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS)) !== number;
+  if (Number(number.toPrecision(EXCEL_SIGNIFICANT_DIGITS)) !== number) return true;
+  const written = canonicalDecimal(plain);
+  return !FLOAT_WRITTEN_DIGITS.some((digits) => canonicalDecimal(expandExponent(number.toPrecision(digits))) === written);
 }
 
 // xlsx 数值单元格当作金额、汇率读：取这个浮点数的 15 位有效数字写法（1.1000000000000001 → 1.1）。
