@@ -1,5 +1,22 @@
 # 版本功能变更清单
 
+## v3.2.26（2026-12-08）
+
+本轮包含 6 个分支，均以 `v3.2.25` 标签（`35cba8c6`）为基线，按开始时间先后 `--no-ff` 合入：`feat/position-backend-reset`（`3a2530ab` → `4aae38e5`）、`fix/toolbox-worker-hardening`（`48706510` → `5bd132d0`）、`feat/single-date-statement-filter`（`e0a4a1eb` → `877bf647`）、`feat/dynamic-background-effect`（`144bc25a` → `a7cd950e`）、`feat/amazon-inbounds-management`（`54164c89` → `8833019b`）、`feat/ai-assistant-floating-window`（`9e7885b2` → `f8e49786`）；之后合入 `origin/main`（`b5d49722`，v3.2.25 发布记录与 B206、B207，`02fa0d3f`）。
+
+- **Amazon Inbounds单管理**（[spec](../changes/v3.2.26/feat/amazon-inbounds-management/spec.md) D1–D5、R1–R14；[模块说明](../src/main-process/amazon-inbounds/README.md)）：模块 id `amazon-inbounds`，默认不启用，不接存档中心、不起 worker。主库 `amazon_inbounds_*` 六张表（`ensureAmazonInboundsSupport`，启动建表，幂等），每个写操作一个事务并核对修订号；预检令牌 30 分钟、到期释放。读取：xlsx 走 `src/backend/xlsx/rich-workbook.js` 流式读取，csv 严格 UTF-8 / RFC 4180；金额 / 汇率 / USD 最多 15 位有效数字，标识列的数值按单元格数字格式与条件格式（`conditional-number-format.js`，复用 `readers.js` 新导出的 `conditionalNumberFormatAreas`）核对显示值。USD 用整数运算求 `ROUND(INR ÷ 汇率, 2)`（`usdFromInr`）；Batch # 取关联表最大值 + 1，不另存计数器。回导关联表整表替换，来源按 7 个业务列认（`link-import.js` `resolveLineage`），认不清整份拒绝；被覆盖或删除的行写 `amazon_inbounds_link_history`。17 个 IPC（`registerAmazonInboundsHandlers`），存档策略登记 10 项。
+- **通用设置与 AI助手浮窗**（[spec](../changes/v3.2.26/feat/ai-assistant-floating-window/spec.md) §3.1、A1–A14）：设置新增「通用设置」，托盘（`Tray`）与「开启应用后台」（默认开，老用户升级同样生效）、开机自启动（以 `getLoginItemSettings` 为准，便携版登记 `PORTABLE_EXECUTABLE_FILE`；静默启动期间第二个实例的打开请求在启动完成后显示主窗口）。AI设置新增「AI助手」：透明置顶浮窗，接入 WorkBuddy 命令行（`--tools ""`、`--strict-mcp-config`，按 `models.json` 只用自定义模型，会话 ID 不一致即停止本轮）或 OpenAI 兼容接口（`safeStorage` 加密 API Key，换接口地址清除 Key；流首行 BOM、`finish_reason` 为 `length` / `content_filter` 按未写完报错）。仅聊天，不给工具权限。WorkBuddy 回复生成期间较大的对账、导入任务排队等待。存档策略登记 12 项。
+- **单一日期文件过滤原始账单**（[spec](../changes/v3.2.26/feat/single-date-statement-filter/spec.md) D1–D6、§3）：`templates.preprocess_single_date_filter`（启动补列，幂等），模板包条目 `preprocessSingleDateFilter`，有勾选写 v13。`src/main-process/statement-single-date-filter.js` 在「确定账户」之后、「重复账单过滤」之前去掉旧日期且已做过的明细，判断依据（余额管理当天余额、同批另一文件的最晚一天）与 `singleDateKeptDays` 随会话保存，生成前复核；读不准的长数字、`.xls` 网页表格里读变样的账号 / 币种（合并净额行核对全部子行的币种列）不去掉。活动日志在生成前写，写不进不生成；Billflow 写进任务记录。余额文件里的数字账户号改按原文读（R7，未勾选的模板也受影响）。
+- **平盘后端清空**（[spec](../changes/v3.2.26/feat/position-backend-reset/spec.md) D1–D7；[TechDoc](../changes/v3.2.26/feat/position-backend-reset/techdoc.md)）：移除 `position-reconciliation:*` IPC、平盘后台任务、恢复参与者与侧库，`window.desktopApi.positionReconciliation` 移除，前端只留主面板占位。启动时删除侧库（含 `-wal` / `-shm` / `-journal`）、导入暂存目录（存档中心初始化与应用恢复之后）与三个设置键，幂等、失败只记日志；遗留存档现场按通用扫尾收口，终态通知重放失败即丢弃。存档中心不再列出 POSITION / POSITIONLINK 批次。批准基线 `approved-execution-baseline.json` 删除 `position:import`、`position:export-run`。
+- **工具箱加固**（[spec](../changes/v3.2.26/fix/toolbox-worker-hardening/spec.md) D1–D12）：普通文件的拆分导出与合并经 `dispatchLargeSplit` 进 legacy worker；CSV 分块读取 + 增量解析（`csv-row-parser.js`，与 `parseCsvText` 差分测试），按行拆分 64 MiB 上限只对 XLS 与未分块的 CSV 生效；单行读取预算 16 Mi 字符、写出单行 4 Mi 字符，写出反压 8 MiB / 2 MiB。崩溃留痕（`crash-observability.js`）：`uncaughtExceptionMonitor` 旁听、会话标记 `session-marker.json`、本地崩溃转储（不上传，保留 5 个），后台常驻运行时才安装（与托盘共用 `isBackgroundRuntimeAllowed`）。
+- **动态背景特效**（[spec](../changes/v3.2.26/feat/dynamic-background-effect/spec.md)）：外观设置新增开关（默认开），深色模式下主页面字符流动与鼠标涟漪，最小化、失焦或有弹窗时暂停；AI助手浮窗不受深色背景刷色影响。
+
+合入处理：`src/main.js` 的 `electron` 导入取并集、平盘的 `INPUT_STRUCTURES` 随清空去掉；存档「取消进行中任务」清单去掉平盘 3 个通道、保留 `assistant-window:cancel`；设置弹窗的存档模块筛选在 `listArchiveVisibleModules()` 之上再排除 Amazon；IPC 与登记数量断言按合并后实际数量重算（存档策略共 221 项）；`architecture/boundaries.json` 三方合并后补登 17 条策略历史（`fb2ab762`）；backlog 编号重排（B216–B229）。详见 `changes/v3.2.26/release.md`。
+
+审查：各分支在其分支上另做了外部审查（Amazon 6 轮、AI助手 5 轮、工具箱 5 轮、单一日期过滤 7 轮、平盘 5 轮）。release 集成后对 `git diff 35cba8c6` 做 3 轮 Codex 审查（P1 / P2 / P3 依次为 1/2/2、2/3/1、1/1/1），除 2 条按理由不修（单一日期过滤 xlsx 数值账号补零格式顺延至 B221；macOS 程序坞 `activate` 不修）外全部修复，另做最终自审。
+
+已知限制与顺延：见 `changes/v3.2.26/release.md`「遗留项处置」。
+
 ## v3.2.25（2026-12-01）
 
 本轮包含 2 个分支：`feat/statement-filename-account-recognition`（`731699f5`）、`fix/balance-import-wps-autofilter`（`dc3499ee`），均以 `v3.2.24` 标签（`b5684724`）为基线，`--no-ff` 合入（`9ad971e8`、`742498d6`）；之后合入 `origin/main`（`772a2644`，v3.2.24 发布记录与 B201）。
