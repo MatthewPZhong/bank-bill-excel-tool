@@ -18,15 +18,22 @@ function createSecretStore({ available = true } = {}) {
   };
 }
 
-function createHarness({ stored = {}, background = true, runtime = true, secretStore = createSecretStore(), showError = null, fetchImpl = null } = {}) {
+function createHarness({
+  stored = {}, background = true, runtime = true, secretStore = createSecretStore(), showError = null, fetchImpl = null,
+  homeDir = '/nonexistent-home', env = {}, platform = 'linux', workdir = '/tmp/ai-assistant-unit/workdir'
+} = {}) {
   const values = new Map(Object.entries(stored));
   const state = {
-    background, runtime, showError, values, writes: [], activity: 0, stateChanges: 0, logs: [],
+    background, runtime, showError, values, writes: [], activity: 0, stateChanges: 0, logs: [], quitting: false, setSettingError: null,
     window: { alive: false, shows: 0, destroys: 0, sent: [], layouts: [], drags: [], refreshes: 0, options: null }
   };
   const database = {
     getSetting: (key) => (values.has(key) ? values.get(key) : null),
-    setSetting: (key, value) => { state.writes.push(key); values.set(key, value); }
+    setSetting: (key, value) => {
+      if (state.setSettingError) throw state.setSettingError;
+      state.writes.push(key);
+      values.set(key, value);
+    }
   };
   const webContents = { id: 'float' };
   const assistant = createAiAssistant({
@@ -35,11 +42,12 @@ function createHarness({ stored = {}, background = true, runtime = true, secretS
     floatWindowOptions: { htmlPath: '/app/assistant.html' },
     runtimeAllowed: () => state.runtime,
     isBackgroundActive: () => state.background,
-    getWorkingDirectory: () => '/tmp/ai-assistant-unit/workdir',
-    getHomeDirectory: () => '/nonexistent-home',
-    env: {},
-    platform: 'linux',
+    getWorkingDirectory: () => workdir,
+    getHomeDirectory: () => homeDir,
+    env,
+    platform,
     fetchImpl,
+    isQuitting: () => state.quitting,
     onStateChanged: () => { state.stateChanges += 1; },
     notifyUserActivity: () => { state.activity += 1; },
     appendActivityLogEntry: (entry) => state.logs.push(entry),
@@ -194,7 +202,7 @@ test('浮窗来源校验：只有浮窗自己的 webContents 被认作来源；�
   assert.equal(state.window.alive, false);
 });
 
-test('浮窗配置含尺寸与缩回时间；缩回时清空对话并把窗口收回圆点', () => {
+test('浮窗配置含尺寸与缩回时间；缩回只清对话，窗口由页面在收回动画结束后另行请求缩小', () => {
   const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1', [KEYS.idleSeconds]: '35' } });
   assistant.start();
   const config = assistant.getWindowConfig();
@@ -202,6 +210,8 @@ test('浮窗配置含尺寸与缩回时间；缩回时清空对话并把窗口�
   assistant.applyWindowLayout({ mode: 'capsule' });
   assistant.dragWindow({ phase: 'start' });
   assistant.collapseWindow();
+  assert.deepEqual(state.window.layouts, [{ mode: 'capsule' }], '缩回不改窗口');
+  assistant.applyWindowLayout({ mode: 'dot' });
   assert.deepEqual(state.window.layouts, [{ mode: 'capsule' }, { mode: 'dot' }]);
   assert.deepEqual(state.window.drags, [{ phase: 'start' }]);
   assert.deepEqual(assistant.cancelTurn(), { cancelled: false });
@@ -271,4 +281,220 @@ test('退出清理：终止对话并销毁浮窗，重复调用不抛错', () =>
   assert.doesNotThrow(() => { assistant.stopAllTurns(); assistant.dispose(); assistant.dispose(); });
   assert.equal(state.window.alive, false);
   assert.equal(state.values.get(KEYS.enabled), '1', '退出不改变启用设置');
+});
+
+// ---- 以下为 Codex 第 1 轮审查后补的回归用例 ----
+
+const fsNode = require('node:fs');
+const osNode = require('node:os');
+const pathNode = require('node:path');
+const FAKE_CLI = pathNode.resolve(__dirname, '../../../fixtures/fake-codebuddy.js');
+
+function sseResponse(parts) {
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { content: part } }] })}\n\n`));
+      controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+      controller.close();
+    }
+  }), { status: 200 });
+}
+
+async function waitForTurnEnd(state, turnId) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const end = state.window.sent.find((event) => event.type === 'turn-end' && event.turnId === turnId);
+    if (end) return end;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('等待对话结束超时');
+}
+
+test('接口地址换到另一个服务：清除原服务的 API Key、清空对话历史并告知设置页；同一服务内改路径不清', async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push({ url: String(url), authorization: init.headers.Authorization, messages: JSON.parse(init.body).messages });
+    return sseResponse(['答']);
+  };
+  const { assistant, state } = createHarness({
+    stored: { [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1', [KEYS.gatewayModel]: 'corp-gpt' },
+    fetchImpl
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  assistant.sendMessage('只给 A 的问题');
+  await waitForTurnEnd(state, 1);
+  // 同一服务内改路径：Key 保留
+  const samePlace = assistant.saveSettings({ gatewayBaseUrl: 'https://a.example.test/api/v2' });
+  assert.deepEqual([samePlace.status, samePlace.hasGatewayApiKey, 'gatewayKeyCleared' in samePlace], ['success', true, false]);
+  // 换到另一个服务：Key 清除
+  const moved = assistant.saveSettings({ gatewayBaseUrl: 'https://b.example.test/v1' });
+  assert.deepEqual([moved.status, moved.hasGatewayApiKey, moved.gatewayKeyCleared], ['success', false, true]);
+  assert.equal(state.values.get(KEYS.gatewayApiKey), '');
+  // 没有 Key 时不向 B 发任何请求
+  assistant.sendMessage('第二个问题');
+  const refused = await waitForTurnEnd(state, 2);
+  assert.match(refused.message, /API Key/);
+  assert.equal(requests.length, 1, 'B 没有收到请求');
+  // 为 B 单独配置 Key 后：只带 B 的 Key，不带在 A 的对话
+  assistant.setGatewayApiKey('sk-for-b-only-222');
+  assistant.sendMessage('给 B 的问题');
+  await waitForTurnEnd(state, 3);
+  assert.equal(requests[1].url, 'https://b.example.test/v1/chat/completions');
+  assert.equal(requests[1].authorization, 'Bearer sk-for-b-only-222');
+  assert.deepEqual(requests[1].messages, [{ role: 'user', content: '给 B 的问题' }]);
+  // 之前没填过地址时先填 Key 再填地址：Key 归这个地址，不清
+  const fresh = createHarness({ stored: { [KEYS.provider]: 'gateway' } });
+  fresh.assistant.setGatewayApiKey(API_KEY);
+  assert.equal(fresh.assistant.saveSettings({ gatewayBaseUrl: 'https://a.example.test/v1' }).hasGatewayApiKey, true);
+});
+
+test('换接口地址时先清 Key 再写地址：清除失败则地址不变；把地址清空同样清除 Key，之后填新地址不会带上旧 Key', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1' } });
+  assistant.setGatewayApiKey(API_KEY);
+  const stored = state.values.get(KEYS.gatewayApiKey);
+  state.setSettingError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+  assert.throws(() => assistant.saveSettings({ gatewayBaseUrl: 'https://b.example.test/v1' }), /保存 AI助手 设置失败/);
+  assert.deepEqual([state.values.get(KEYS.gatewayBaseUrl), state.values.get(KEYS.gatewayApiKey)], ['https://a.example.test/v1', stored]);
+  state.setSettingError = null;
+  state.writes.length = 0;
+  const emptied = assistant.saveSettings({ gatewayBaseUrl: '' });
+  assert.deepEqual([emptied.gatewayBaseUrl, emptied.hasGatewayApiKey, emptied.gatewayKeyCleared], ['', false, true]);
+  assert.deepEqual(state.writes, [KEYS.gatewayApiKey, KEYS.gatewayBaseUrl], 'Key 先于地址写入');
+  const refilled = assistant.saveSettings({ gatewayBaseUrl: 'https://b.example.test/v1' });
+  assert.deepEqual([refilled.hasGatewayApiKey, 'gatewayKeyCleared' in refilled], [false, false]);
+});
+
+test('接口地址：非本机地址必须 https，本机地址可用 http；不合要求时不保存并指出字段', () => {
+  const { assistant, state } = createHarness();
+  const refused = assistant.saveSettings({ gatewayBaseUrl: 'http://llm.corp.example/v1' });
+  assert.deepEqual([refused.status, refused.field, refused.gatewayBaseUrl], ['error', 'gatewayBaseUrl', '']);
+  assert.match(refused.message, /https/);
+  assert.equal(state.values.has(KEYS.gatewayBaseUrl), false);
+  for (const url of ['http://127.0.0.1:8080/v1', 'http://localhost:11434/v1', 'http://[::1]:8080/v1', 'https://llm.corp.example/v1']) {
+    assert.equal(assistant.saveSettings({ gatewayBaseUrl: url }).status, 'success', url);
+  }
+  for (const url of ['http://127.0.0.1.evil.example/v1', 'http://localhost.evil.example/v1', 'http://10.0.0.8/v1']) {
+    assert.equal(assistant.saveSettings({ gatewayBaseUrl: url }).status, 'error', url);
+  }
+});
+
+test('圆点直径与胶囊宽度有缓存：拖动、调整回复区高度时不读主库；保存尺寸后才更新', () => {
+  let reads = 0;
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  const original = state.values.get.bind(state.values);
+  state.values.get = (key) => { reads += 1; return original(key); };
+  state.values.has = ((has) => (key) => { reads += 1; return has(key); })(state.values.has.bind(state.values));
+  const getSizes = state.window.options.getSizes;
+  getSizes();
+  const afterFirst = reads;
+  for (let index = 0; index < 50; index += 1) getSizes();
+  assert.equal(reads, afterFirst, '重复取尺寸不再读库');
+  assistant.saveSettings({ capsuleWidth: 500 });
+  assert.equal(getSizes().capsuleWidth, 500);
+});
+
+test('浮窗里的用户操作计入应用空闲判定；浮窗页面加载失败时回退为未启用并刷新托盘', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  const before = state.activity;
+  assistant.noteWindowActivity();
+  assert.equal(state.activity, before + 1);
+  // 页面加载失败由浮窗窗口报上来
+  const changes = state.stateChanges;
+  state.window.alive = false;
+  state.window.options.onLoadFailed();
+  assert.equal(state.values.get(KEYS.enabled), '0');
+  assert.equal(state.stateChanges, changes + 1);
+  assert.deepEqual(state.logs.at(-1).details, ['FLOAT_WINDOW_LOAD_FAILED']);
+  assert.equal(assistant.getSettings().enabled, false);
+  // 是否处于退出流程原样交给浮窗窗口
+  assert.equal(state.window.options.isQuitting(), false);
+  state.quitting = true;
+  assert.equal(state.window.options.isQuitting(), true);
+});
+
+// WorkBuddy 接入走真实子进程（假命令行）：自定义模型核对、会话 ID 回填的时序。
+function createWorkbuddyHarness(t, { models = [{ id: 'corp-gpt', name: '公司模型' }], mode = 'stream', stored = {} } = {}) {
+  const temp = fsNode.mkdtempSync(pathNode.join(osNode.tmpdir(), 'ai-assistant-index-'));
+  t.after(() => fsNode.rmSync(temp, { recursive: true, force: true }));
+  const home = pathNode.join(temp, 'home');
+  fsNode.mkdirSync(pathNode.join(home, '.codebuddy'), { recursive: true });
+  if (models) fsNode.writeFileSync(pathNode.join(home, '.codebuddy', 'models.json'), JSON.stringify({ models }));
+  const bin = pathNode.join(temp, 'bin');
+  fsNode.mkdirSync(bin);
+  const cli = pathNode.join(bin, 'codebuddy');
+  fsNode.writeFileSync(cli, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_CLI}" "$@"\n`);
+  fsNode.chmodSync(cli, 0o755);
+  const record = pathNode.join(temp, 'record.json');
+  return {
+    record,
+    ...createHarness({
+      stored: { [KEYS.enabled]: '1', [KEYS.workbuddyModel]: 'corp-gpt', [KEYS.workbuddyCliPath]: cli, ...stored },
+      homeDir: home,
+      workdir: pathNode.join(temp, 'workdir'),
+      platform: process.platform,
+      env: { ...process.env, FAKE_CODEBUDDY_MODE: mode, FAKE_CODEBUDDY_RECORD: record, FAKE_CODEBUDDY_SESSION_ID: 'sess-index-0001' }
+    })
+  };
+}
+
+const posixOnly = { skip: process.platform === 'win32' ? '假命令行的转调脚本只在 POSIX 上使用' : false };
+
+test('WorkBuddy：默认模型不在自定义模型清单里、或读不到清单时不启动命令行', posixOnly, async (t) => {
+  const builtin = createWorkbuddyHarness(t, { stored: { [KEYS.workbuddyModel]: 'builtin-model' } });
+  builtin.assistant.start();
+  builtin.assistant.sendMessage('问题');
+  const notCustom = await waitForTurnEnd(builtin.state, 1);
+  assert.equal(notCustom.reason, 'error');
+  assert.match(notCustom.message, /不在 WorkBuddy 的自定义模型清单里/);
+  assert.deepEqual(builtin.state.logs.at(-1).details, ['MODEL_NOT_CUSTOM']);
+  assert.equal(fsNode.existsSync(builtin.record), false, '命令行没有被启动');
+
+  const noList = createWorkbuddyHarness(t, { models: null });
+  noList.assistant.start();
+  noList.assistant.sendMessage('问题');
+  const unavailable = await waitForTurnEnd(noList.state, 1);
+  assert.match(unavailable.message, /没有读到 WorkBuddy 的自定义模型清单/);
+  assert.equal(fsNode.existsSync(noList.record), false);
+
+  const listed = createWorkbuddyHarness(t);
+  listed.assistant.start();
+  listed.assistant.sendMessage('问题');
+  assert.equal((await waitForTurnEnd(listed.state, 1)).reason, 'completed');
+  assert.equal(listed.state.values.get(KEYS.workbuddySessionId), 'sess-index-0001');
+});
+
+test('WorkBuddy：会话 ID 暂时写不进主库时留在内存，下一问照样续接，并在之后补写', posixOnly, async (t) => {
+  const { assistant, state, record } = createWorkbuddyHarness(t);
+  assistant.start();
+  state.setSettingError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+  assistant.sendMessage('第一问');
+  assert.equal((await waitForTurnEnd(state, 1)).reason, 'completed', '回填失败不影响本轮');
+  assert.equal(state.values.has(KEYS.workbuddySessionId), false);
+  assert.equal(state.logs.some((entry) => entry.message === 'AI助手会话 ID 未能保存'), true);
+  // 主库仍写不进去：下一问仍然续接同一会话
+  assistant.sendMessage('第二问');
+  await waitForTurnEnd(state, 2);
+  const args = JSON.parse(fsNode.readFileSync(record, 'utf8')).argv;
+  assert.equal(args[args.indexOf('--resume') + 1], 'sess-index-0001');
+  // 写锁释放后补写
+  state.setSettingError = null;
+  assert.equal(assistant.getSettings().workbuddySessionId, 'sess-index-0001');
+  assert.equal(state.values.get(KEYS.workbuddySessionId), 'sess-index-0001');
+});
+
+test('WorkBuddy：首轮还没返回会话 ID 就点【新建会话】，被停止的那一轮不再回填', posixOnly, async (t) => {
+  const { assistant, state, record } = createWorkbuddyHarness(t, { mode: 'late-init' });
+  assistant.start();
+  assistant.sendMessage('第一问');
+  // 等命令行真正跑起来（读完 stdin 并装好信号处理）
+  for (let attempt = 0; attempt < 400 && !fsNode.existsSync(record); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  // 新建会话：这一轮被停止，命令行此时才吐出会话 ID
+  assert.equal(assistant.newSession().workbuddySessionId, '');
+  assert.equal((await waitForTurnEnd(state, 1)).reason, 'cancelled');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(state.values.get(KEYS.workbuddySessionId), '', '迟到的会话 ID 没有覆盖刚清空的设置');
+  assert.equal(assistant.getSettings().workbuddySessionId, '');
 });

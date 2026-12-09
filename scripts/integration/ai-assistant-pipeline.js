@@ -24,6 +24,7 @@ const { KEYS } = require('../../src/main-process/ai-assistant/settings');
 
 const FAKE_CLI = path.resolve(__dirname, '../../tests/fixtures/fake-codebuddy.js');
 const API_KEY = 'sk-integration-secret-5566778899';
+const MODELS_FILE_SECRET = 'sk-models-json-secret-998877';
 const FORBIDDEN_FLAGS = ['-y', '--yes', '--permission-mode', '--allowedTools', '--allowed-tools', '--dangerously-skip-permissions', '--add-dir'];
 let passed = 0;
 const failures = [];
@@ -166,6 +167,11 @@ async function run() {
   const dbPath = path.join(tempDir, 'tool-data.sqlite');
   const recordFile = path.join(tempDir, 'record.json');
   const cliPath = prepareCli(tempDir);
+  // WorkBuddy 的自定义模型清单（只接清单里的模型）；真实文件里还有各模型的密钥，这里一并放上以确认不会被带出去
+  fs.mkdirSync(path.join(tempDir, 'home', '.codebuddy'), { recursive: true });
+  fs.writeFileSync(path.join(tempDir, 'home', '.codebuddy', 'models.json'), JSON.stringify({
+    models: [{ id: 'corp-gpt', name: '公司模型', apiKey: MODELS_FILE_SECRET, url: 'https://llm.example.test/v1' }]
+  }));
   const sse = await startSseServer();
   let database = null;
   let runtime = null;
@@ -242,6 +248,18 @@ async function run() {
       assert.equal(database.getSetting(KEYS.workbuddySessionId), 'sess-integration-0001', '新会话的 ID 再次回填');
     });
 
+    await check('WorkBuddy 接入只接自定义模型：默认模型不在清单里时不启动命令行', async () => {
+      fs.rmSync(recordFile, { force: true });
+      assert.equal(runtime.assistant.saveSettings({ workbuddyModel: 'some-builtin-model' }).status, 'success');
+      const { end } = await runtime.turn('不该发出去的问题');
+      assert.equal(end.reason, 'error');
+      assert.match(end.message, /不在 WorkBuddy 的自定义模型清单里/);
+      assert.equal(fs.existsSync(recordFile), false, '命令行没有被启动');
+      assert.equal(runtime.assistant.saveSettings({ workbuddyModel: 'corp-gpt' }).status, 'success');
+      await runtime.turn('恢复自定义模型后的问题');
+      assert.equal(readRecord().stdin, '恢复自定义模型后的问题');
+    });
+
     await check('直连接入：真实流式请求带鉴权头与本次展开的历史；缩回后历史清空', async () => {
       assert.equal(runtime.assistant.saveSettings({ provider: 'gateway', gatewayBaseUrl: sse.baseUrl, gatewayModel: 'corp-chat' }).status, 'success');
       assert.equal(runtime.assistant.setGatewayApiKey(API_KEY).hasGatewayApiKey, true);
@@ -269,6 +287,11 @@ async function run() {
       }
       assert.equal(JSON.stringify(runtime.state.logs).includes(API_KEY), false);
       assert.equal(JSON.stringify(runtime.assistant.getSettings()).includes(API_KEY), false);
+      // WorkBuddy 模型清单里的密钥：不进主库、日志、模型建议项和命令行参数
+      assert.equal(dump.includes(MODELS_FILE_SECRET), false);
+      assert.equal(JSON.stringify(runtime.state.logs).includes(MODELS_FILE_SECRET), false);
+      assert.deepEqual(runtime.assistant.listModels().models, [{ id: 'corp-gpt', name: '公司模型' }]);
+      assert.equal(JSON.stringify(readRecord().argv).includes(MODELS_FILE_SECRET), false);
     });
 
     await check('取消「开启应用后台」：同步关闭 AI助手 并收起浮窗、销毁托盘，点 × 不再隐藏；之后不能单独启用 AI助手', async () => {

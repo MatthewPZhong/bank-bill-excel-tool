@@ -548,6 +548,48 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
+  await test('AI助手：回到本窗口时重读——托盘里改的启用状态、对话后自动填回的会话 ID 跟上；正在编辑的框不被覆盖', async () => {
+    await setup({ assistant: { backgroundActive: true } });
+    assert.deepEqual(await js(`[ai.q('[data-role="ai-assistant-enabled"]').checked, ai.asField('workbuddySessionId').value]`), [false, '']);
+    const reads = await js('ai.count("as.getSettings")');
+    // 窗口之外发生的变化：托盘勾选了 AI助手，浮窗首次对话回填了会话 ID
+    await js(`ai.as.enabled = true; ai.as.workbuddySessionId = 'sess-from-float-0001'; window.dispatchEvent(new Event('focus')); void 0;`);
+    await waitFor(`ai.q('[data-role="ai-assistant-enabled"]').checked === true`);
+    assert.equal(await js(`ai.asField('workbuddySessionId').value`), 'sess-from-float-0001');
+    assert.equal(await js('ai.count("as.getSettings")'), reads + 1);
+    // 正在编辑的框保持用户输入
+    await js(`{ const input = ai.asField('workbuddyModel'); input.focus(); input.value = '正在输入'; }
+      ai.as.workbuddyModel = 'changed-elsewhere'; ai.as.enabled = false; window.dispatchEvent(new Event('focus')); void 0;`);
+    await waitFor(`ai.q('[data-role="ai-assistant-enabled"]').checked === false`);
+    assert.equal(await js(`ai.asField('workbuddyModel').value`), '正在输入');
+    // 关闭设置后不再响应
+    const before = await js('ai.count("as.getSettings")');
+    await js(`ai.handle.close(); window.dispatchEvent(new Event('focus')); void 0;`);
+    await js('new Promise((resolve) => setTimeout(resolve, 60))');
+    assert.equal(await js('ai.count("as.getSettings")'), before);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：接口地址换到另一个服务后，在 API Key 一栏说明原 Key 已清除；文本框不限长度（超长由主进程拒绝，不静默截断）', async () => {
+    await setup({ assistant: { provider: 'gateway', gatewayBaseUrl: 'https://a.example.test/v1', hasGatewayApiKey: true } });
+    assert.equal(await js(`ai.asField('gatewayApiKey').placeholder`), '已设置，填写新值可替换');
+    assert.deepEqual(await js(`['gatewayApiKey', 'gatewayBaseUrl', 'gatewayModel', 'workbuddyModel', 'workbuddySessionId', 'workbuddyCliPath'].map((field) => ai.asField(field).hasAttribute('maxlength'))`),
+      [false, false, false, false, false, false]);
+    assert.equal(await js(`ai.asField('idleSeconds').getAttribute('maxlength')`), '6');
+    await js(`ai.asResults.saveSettings.push({ gatewayBaseUrl: 'https://b.example.test/v1', hasGatewayApiKey: false, gatewayKeyCleared: true });
+      ai.asCommit('gatewayBaseUrl', 'https://b.example.test/v1'); void 0;`);
+    await waitFor(`ai.asBubble('gatewayApiKey') !== ''`);
+    assert.equal(await js(`ai.asBubble('gatewayApiKey')`), '接口地址已更换，原 API Key 已清除，请重新填写');
+    assert.equal(await js(`ai.asField('gatewayApiKey').placeholder`), '未设置');
+    assert.equal(await js('ai.asFeedback()'), '');
+    // 600 个字符的 Key 原样交给主进程
+    await js(`ai.as.hasGatewayApiKey = false; ai.api.aiAssistant.setGatewayKey = (payload) => { ai.keyLength = payload.apiKey.length; return ai.asCall('setGatewayKey', '<有值>', () => { ai.as.hasGatewayApiKey = true; }); };
+      { const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'k'.repeat(600); input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await waitFor('ai.as.hasGatewayApiKey === true');
+    assert.equal(await js('ai.keyLength'), 600);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
   await test('AI助手：多项修改排队逐个保存，保存未完成时设置不能关闭；同一项只保存最后一次的值', async () => {
     await setup({ assistant: {}, hold: ['as.saveSettings'] });
     await js('ai.asCommit("idleSeconds", "30"); ai.asCommit("dotDiameter", "40"); ai.asCommit("dotDiameter", "56"); void 0;');

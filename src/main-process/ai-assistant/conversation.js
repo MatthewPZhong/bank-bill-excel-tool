@@ -75,11 +75,12 @@ function createConversation({ getProvider, emit, onError }) {
   }
 
   // 停止当前轮：立刻对界面结束，底层进程 / 请求在后台收尾。
-  function cancel() {
+  // immediate：应用退出时用，要求底层立刻强制结束（不留收尾时间）。
+  function cancel({ immediate = false } = {}) {
     const turn = active;
     if (!turn) return false;
     try {
-      if (turn.handle) turn.handle.cancel();
+      if (turn.handle) turn.handle.cancel({ immediate });
     } catch (_error) {
       // 取消失败时仍然对界面结束本轮
     }
@@ -87,8 +88,8 @@ function createConversation({ getProvider, emit, onError }) {
     return true;
   }
 
-  function reset() {
-    cancel();
+  function reset(options) {
+    cancel(options);
     history = [];
   }
 

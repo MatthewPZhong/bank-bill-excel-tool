@@ -636,6 +636,29 @@ spawnTest('startTurn：子进程忽略 SIGTERM 时，cancel() 会升级为强制
   assert.equal(isProcessAlive(pid), false);
 });
 
+spawnTest('startTurn：应用退出时 cancel({ immediate: true }) 当场强制结束，不依赖之后的定时器', async (t) => {
+  const sandbox = makeSandbox(t);
+  const turn = startTurn(sandbox, { mode: 'hang-ignore-term' });
+  await turn.firstDelta;
+  const { pid } = readRecord(sandbox);
+  const startedAt = Date.now();
+  turn.handle.cancel({ immediate: true });
+  assert.deepEqual(await turn.handle.promise, { cancelled: true });
+  // 普通 cancel 要等 500ms 后的重试才升级为强制结束；立即模式不等
+  assert.equal(Date.now() - startedAt < 400, true, `应立即结束，实际用了 ${Date.now() - startedAt}ms`);
+  assert.equal(isProcessAlive(pid), false);
+});
+
+spawnTest('startTurn：被停止的轮次迟到的会话 ID 不回填', async (t) => {
+  const sandbox = makeSandbox(t);
+  const turn = startTurn(sandbox, { mode: 'late-init' });
+  while (!fs.existsSync(sandbox.recordFile)) await pause(10);
+  await pause(100);
+  turn.handle.cancel();
+  assert.deepEqual(await turn.handle.promise, { cancelled: true });
+  assert.deepEqual(turn.sessionIds, []);
+});
+
 spawnTest('startTurn：cancel() 之后子进程再输出的内容不再送达', async (t) => {
   const sandbox = makeSandbox(t);
   const turn = startTurn(sandbox, { mode: 'late-output' });

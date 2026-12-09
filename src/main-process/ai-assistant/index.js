@@ -28,6 +28,7 @@ function createAiAssistant({
   fetchImpl,
   onStateChanged,
   notifyUserActivity,
+  isQuitting,
   appendActivityLogEntry,
   createFloatWindowImpl = createFloatWindow
 }) {
@@ -69,20 +70,51 @@ function createAiAssistant({
     }
   }
 
+  // 首次对话创建的会话 ID 没能写进主库时（空闲整理占着写锁等）先留在内存：
+  //   之后的提问照样续接这个会话，并在下一次读写设置时补写，不让同一会话悄悄断开。
+  let pendingSessionId = '';
+
+  function flushPendingSessionId() {
+    if (!pendingSessionId) return;
+    try {
+      if (settings.read().workbuddySessionId) {
+        pendingSessionId = '';
+        return;
+      }
+      settings.setWorkbuddySessionId(pendingSessionId);
+      pendingSessionId = '';
+    } catch (_error) {
+      // 仍写不进去：保留，下次再试
+    }
+  }
+
+  function homeDirectory() {
+    return typeof getHomeDirectory === 'function' ? getHomeDirectory() : '';
+  }
+
   const providers = {
     workbuddy: createWorkbuddyCliProvider({
       getConfig: () => {
         const current = settings.read();
-        return { model: current.workbuddyModel, sessionId: current.workbuddySessionId, cliPath: current.workbuddyCliPath };
+        return { model: current.workbuddyModel, sessionId: current.workbuddySessionId || pendingSessionId, cliPath: current.workbuddyCliPath };
       },
       getWorkingDirectory,
       env,
       platform,
+      // 只接 WorkBuddy 的自定义模型：对照本机的自定义模型清单
+      checkCustomModel: (model) => {
+        const models = listModelSuggestions({ homeDir: homeDirectory(), env });
+        return { listAvailable: models.length > 0, listed: models.some((item) => item.id === model) };
+      },
       // 「指定会话」留空时，首次对话创建的会话 ID 回填到设置
       onSessionId: (sessionId) => {
         try {
+          // 期间用户已填了别的会话：不覆盖
+          if (settings.read().workbuddySessionId) return;
+          pendingSessionId = sessionId;
           touchUserActivity();
           settings.setWorkbuddySessionId(sessionId);
+          pendingSessionId = '';
         } catch (error) {
           log('warning', 'AI助手会话 ID 未能保存', error);
         }
@@ -104,12 +136,31 @@ function createAiAssistant({
     onError: (error) => log('warning', 'AI助手对话失败', error)
   });
 
+  // 圆点直径与胶囊宽度：拖动、回复区随文字增高时每一帧都要用，缓存起来，只在保存设置后重读。
+  let cachedSizes = null;
+  function getSizes() {
+    if (!cachedSizes) {
+      const current = settings.read();
+      cachedSizes = Object.freeze({ dotDiameter: current.dotDiameter, capsuleWidth: current.capsuleWidth });
+    }
+    return cachedSizes;
+  }
+
   floatWindow = createFloatWindowImpl({
     ...floatWindowOptions,
     platform,
-    getSizes: () => {
-      const current = settings.read();
-      return { dotDiameter: current.dotDiameter, capsuleWidth: current.capsuleWidth };
+    getSizes,
+    isQuitting: () => typeof isQuitting === 'function' && isQuitting() === true,
+    // 浮窗页面没能加载出来：这次启用不算数，设置页与托盘同步为未启用
+    onLoadFailed: () => {
+      conversation.reset();
+      try {
+        settings.setEnabled(false);
+      } catch (error) {
+        log('warning', 'AI助手启用状态未能保存', error);
+      }
+      log('error', 'AI助手浮窗未能显示', Object.assign(new Error('load failed'), { code: 'FLOAT_WINDOW_LOAD_FAILED' }));
+      stateChanged();
     },
     getSavedPosition: () => settings.read().windowPosition,
     savePosition: (position) => {
@@ -154,6 +205,7 @@ function createAiAssistant({
   }
 
   function getSettings() {
+    flushPendingSessionId();
     return publicSettings();
   }
 
@@ -179,18 +231,26 @@ function createAiAssistant({
   }
 
   function saveSettings(patch) {
+    const fields = Object.keys(patch && typeof patch === 'object' ? patch : {});
+    let gatewayKeyCleared = false;
     try {
       touchUserActivity();
-      settings.savePatch(patch);
+      // 接口地址换到另一个服务时，原服务的 API Key 在同一次保存里先被清除
+      gatewayKeyCleared = settings.savePatch(patch).gatewayKeyCleared === true;
     } catch (error) {
+      // 可能已写了一部分（如 Key 已清除而地址没写成）：对话上下文同样作废
+      if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) conversation.reset();
       return failure(error, '保存 AI助手 设置失败');
     }
-    const fields = Object.keys(patch || {});
-    if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth')) floatWindow.refresh();
+    if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth')) {
+      cachedSizes = null;
+      floatWindow.refresh();
+    }
     if (fields.includes('idleSeconds')) floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
-    // 换接入方式、换会话后，之前的上下文不再适用
-    if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId')) conversation.reset();
-    return publicSettings();
+    if (fields.includes('workbuddySessionId')) pendingSessionId = '';
+    // 换接入方式、换会话、换接口地址后，之前的上下文不再适用（也不能带给另一个服务）
+    if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) conversation.reset();
+    return gatewayKeyCleared ? { ...publicSettings(), gatewayKeyCleared: true } : publicSettings();
   }
 
   function setGatewayApiKey(apiKey) {
@@ -205,15 +265,17 @@ function createAiAssistant({
 
   function newSession() {
     touchUserActivity();
-    settings.setWorkbuddySessionId('');
+    // 先停掉当前轮：它迟到的会话 ID 不能再回填
     conversation.reset();
+    pendingSessionId = '';
+    settings.setWorkbuddySessionId('');
     return publicSettings();
   }
 
   function listModels() {
     return {
       status: 'success',
-      models: listModelSuggestions({ homeDir: typeof getHomeDirectory === 'function' ? getHomeDirectory() : '', env })
+      models: listModelSuggestions({ homeDir: homeDirectory(), env })
     };
   }
 
@@ -243,7 +305,13 @@ function createAiAssistant({
   }
 
   function sendMessage(text) {
+    flushPendingSessionId();
     return conversation.send(text);
+  }
+
+  // 浮窗里的按键、点击也是用户在操作本软件：计入应用的空闲判定（模型输出不算）。
+  function noteWindowActivity() {
+    touchUserActivity();
   }
 
   function cancelTurn() {
@@ -258,15 +326,15 @@ function createAiAssistant({
     floatWindow.drag(request);
   }
 
+  // 缩回即清空对话：页面一开始收回就调用；窗口等收回动画结束后由页面另行请求缩小。
   function collapseWindow() {
     conversation.reset();
-    floatWindow.applyLayout({ mode: 'dot' });
   }
 
-  // 同步、不抛错：退出清理的第一步。
+  // 同步、不抛错：退出清理的第一步。应用马上结束，子进程要当场强制结束，等不到延时重试。
   function stopAllTurns() {
     try {
-      conversation.reset();
+      conversation.reset({ immediate: true });
     } catch (_error) {
       // 退出流程不被对话清理打断
     }
@@ -294,6 +362,7 @@ function createAiAssistant({
     isWindowSender: (sender) => floatWindow.isSender(sender),
     listModels,
     newSession,
+    noteWindowActivity,
     saveSettings,
     sendMessage,
     setEnabled,

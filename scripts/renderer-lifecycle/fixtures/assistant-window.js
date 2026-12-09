@@ -31,6 +31,7 @@ module.exports = async ({ js, reset, assert, test }) => {
         layout: (request) => { aw.calls.push(['layout', request]); },
         drag: (request) => { aw.calls.push(['drag', request]); },
         collapse: () => { aw.calls.push(['collapse']); },
+        reportActivity: () => { aw.calls.push(['activity']); },
         onEvent: (listener) => { aw.listener = listener; return () => { aw.unsubscribed += 1; }; }
       };
       aw.view = { setTimeout: (callback, delay) => window.setTimeout(callback, delay), clearTimeout: (id) => window.clearTimeout(id),
@@ -207,9 +208,25 @@ module.exports = async ({ js, reset, assert, test }) => {
     await js(`aw.key('Escape'); void 0;`);
     assert.deepEqual(await js('[aw.snap().mode, aw.snap().text, aw.snap().input, aw.snap().replyHidden, aw.snap().expanded, aw.snap().actionHidden]'),
       ['dot', '', '', true, false, true]);
-    assert.equal(await js('aw.count("collapse")'), 0, '等收回动画结束再通知主进程');
-    await waitFor('aw.count("collapse") === 1');
+    // 对话立即清掉；窗口等收回动画结束后才请求缩小
+    assert.equal(await js('aw.count("collapse")'), 1, '缩回当时就通知主进程清空对话');
+    assert.notDeepEqual(await js('aw.last("layout")'), { mode: 'dot' }, '动画结束前不缩小窗口');
+    await waitFor('aw.last("layout") && aw.last("layout").mode === "dot"', '收回动画结束后请求缩小窗口');
+    assert.equal(await js('aw.count("collapse")'), 1);
     assert.equal(await js('aw.count("cancel")'), 1);
+    // 收回动画还没结束就重新点开：主进程那边的对话已经清空，窗口不再缩小
+    await js('aw.clickDot(); void 0;');
+    await waitFor('aw.snap().expanded');
+    await ask('动画期间重开前的问题');
+    await js(`aw.emit({ type: 'turn-end', turnId: aw.nextTurn, reason: 'completed' }); aw.key('Escape'); aw.clickDot(); void 0;`);
+    assert.equal(await js('aw.count("collapse")'), 2, '重新点开之前对话已清空');
+    const layoutsBefore = await js('aw.count("layout")');
+    await animated();
+    assert.deepEqual(await js('[aw.snap().mode, aw.last("layout").mode]'), ['capsule', 'capsule'], '重新点开后不再被缩回圆点');
+    assert.equal(await js('aw.calls.filter((call) => call[0] === "layout" && call[1].mode === "dot").length'), 1, '被取消的那次收回没有再请求缩小');
+    assert.ok(layoutsBefore >= 1);
+    await js(`aw.key('Escape'); void 0;`);
+    await animated();
     // 一个字都没出就停止：等待区收起，回到只有输入框
     await js('aw.clickDot(); void 0;');
     await waitFor('aw.snap().expanded');
@@ -307,6 +324,16 @@ module.exports = async ({ js, reset, assert, test }) => {
     await waitFor('aw.snap().text !== ""');
     assert.equal(await js('aw.snap().text'), '尚未设置默认模型，请在 设置 → AI设置 → AI助手 中填写');
     assert.deepEqual(await js(`[aw.snap().generating, aw.snap().replyState, aw.transcript.querySelector('.error') !== null]`), [false, 'text', true]);
+    // 没被受理：这次的内容放回输入框，回车键随之出现（首个问题不进回复区，否则原文无处取回）
+    assert.deepEqual(await js('[aw.snap().input, aw.snap().actionHidden]'), ['问题', false]);
+    // 等待受理期间用户又输入了新内容：不覆盖
+    await setup();
+    await js('aw.clickDot(); void 0;');
+    await waitFor('aw.snap().expanded');
+    await js(`aw.api.send = (text) => { aw.calls.push(['send', text]); return new Promise((resolve) => { aw.resolveSend = resolve; }); };
+      aw.type('第一版'); aw.key('Enter'); aw.type('新输入'); aw.resolveSend({ status: 'busy' }); void 0;`);
+    await waitFor('aw.snap().generating === false');
+    assert.equal(await js('aw.snap().input'), '新输入');
     // 生成到一半出错：保留已出的字，换行后显示原因
     await setup();
     await js('aw.clickDot(); void 0;');
@@ -322,6 +349,25 @@ module.exports = async ({ js, reset, assert, test }) => {
       aw.emit({ type: 'delta', turnId: 2, text: '迟到的字' }); aw.emit({ type: 'turn-start', turnId: 3 }); void 0;`);
     await settle();
     assert.deepEqual(await js('[aw.snap().mode, aw.snap().text, aw.snap().replyHidden]'), ['dot', '', true]);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('系统关窗快捷键按缩回处理；按键与点击上报用户活动（10 秒内只报一次），模型输出不上报', async () => {
+    await setup();
+    assert.equal(await js('aw.count("activity")'), 0);
+    await js('aw.clickDot(); void 0;');
+    await waitFor('aw.snap().expanded');
+    assert.equal(await js('aw.count("activity")'), 1, '点击圆点算用户操作');
+    await js(`aw.type('问'); aw.key('a'); aw.key('b'); aw.key('Enter'); void 0;`);
+    await waitFor('aw.instance.snapshot().generating');
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: '很长的回复' }); aw.emit({ type: 'turn-end', turnId: 1, reason: 'completed' }); void 0;`);
+    await waitFor('aw.snap().text === "很长的回复"');
+    assert.equal(await js('aw.count("activity")'), 1, '10 秒内不重复上报；模型输出不算');
+    // 主进程转来的系统关窗：与手动缩回相同
+    await js(`aw.emit({ type: 'collapse' }); void 0;`);
+    assert.deepEqual(await js('[aw.snap().mode, aw.snap().text, aw.snap().replyHidden, aw.count("collapse")]'), ['dot', '', true, 1]);
+    await js(`aw.emit({ type: 'collapse' }); void 0;`);
+    assert.equal(await js('aw.count("collapse")'), 1, '已是圆点时不重复处理');
     assert.deepEqual(await js('__testErrors'), []);
   });
 

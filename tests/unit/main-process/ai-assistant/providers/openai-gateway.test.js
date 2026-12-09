@@ -117,11 +117,11 @@ test('配置缺失时不发请求：分别提示缺接口地址、默认模型�
 
 test('HTTP 非 2xx：报状态码与服务端给的错误说明；说明过长时截断，非 JSON 正文不展示，都不含 API Key', async () => {
   const json = createHarness({
-    respond: () => new Response(JSON.stringify({ error: { message: `invalid api key ${'x'.repeat(400)}` } }), { status: 401 })
+    respond: () => new Response(JSON.stringify({ error: { message: `model overloaded ${'x'.repeat(400)}` } }), { status: 503 })
   });
   await assert.rejects(start(json.provider).handle.promise, (error) => {
     expectCode('GATEWAY_HTTP')(error);
-    assert.match(error.message, /^模型服务返回 401：invalid api key/);
+    assert.match(error.message, /^模型服务返回 503：model overloaded/);
     assert.equal(error.message.length <= 230, true);
     return true;
   });
@@ -188,4 +188,61 @@ test('超时：中止请求并提示模型长时间没有回复', async () => {
   const { handle, deltas } = start(provider);
   await assert.rejects(handle.promise, expectCode('TIMEOUT'));
   assert.deepEqual(deltas, ['慢']);
+});
+
+test('鉴权失败（401 / 403）用固定提示，不展示服务端原文——即使它回显了提交的 Key', async () => {
+  for (const status of [401, 403]) {
+    const { provider } = createHarness({
+      respond: () => new Response(JSON.stringify({ error: { message: `Incorrect API key provided: ${API_KEY}` } }), { status })
+    });
+    await assert.rejects(start(provider).handle.promise, (error) => {
+      expectCode('GATEWAY_AUTH')(error);
+      assert.equal(error.message, `模型服务拒绝了请求（${status}），请检查 API Key 是否正确、是否有权使用该模型`);
+      return true;
+    });
+  }
+});
+
+test('其他错误里回显的 Key 在显示前抹掉：HTTP 错误说明与流内错误都一样', async () => {
+  const http = createHarness({
+    respond: () => new Response(JSON.stringify({ error: { message: `bad request, token=${API_KEY} rejected (${API_KEY})` } }), { status: 400 })
+  });
+  await assert.rejects(start(http.provider).handle.promise, (error) => {
+    expectCode('GATEWAY_HTTP')(error);
+    assert.equal(error.message, '模型服务返回 400：bad request, token=*** rejected (***)');
+    return true;
+  });
+  const stream = createHarness({
+    respond: () => streamResponse([sseLine({ error: { message: `quota exceeded for key ${API_KEY}` } })])
+  });
+  await assert.rejects(start(stream.provider).handle.promise, (error) => {
+    expectCode('MODEL_ERROR')(error);
+    assert.equal(error.message, 'quota exceeded for key ***');
+    return true;
+  });
+});
+
+test('错误正文最多读 2048 字节就停止并放弃剩余内容：很大或一直不结束的错误页不会被读完', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const endless = new ReadableStream({
+    pull(controller) { pulled += 1; controller.enqueue(new Uint8Array(1024).fill(0x61)); },
+    cancel() { cancelled = true; }
+  }, { highWaterMark: 0 });
+  const { provider } = createHarness({ respond: () => new Response(endless, { status: 500 }) });
+  await assert.rejects(start(provider).handle.promise, (error) => expectCode('GATEWAY_HTTP')(error) && error.message === '模型服务返回 500');
+  assert.equal(cancelled, true, '剩余正文被放弃');
+  assert.equal(pulled <= 4, true, `只读到上限为止，实际读了 ${pulled} 块`);
+});
+
+test('不跟随跳转；接口地址不是 https 且不是本机地址时不发请求', async () => {
+  const redirect = createHarness({ respond: () => new Response(null, { status: 307, headers: { location: 'https://elsewhere.example.test/v1/chat/completions' } }) });
+  await assert.rejects(start(redirect.provider).handle.promise, (error) => expectCode('GATEWAY_HTTP')(error) && error.message === '模型服务返回 307');
+  assert.equal(redirect.requests.length, 1);
+  assert.equal(redirect.requests[0].init.redirect, 'manual');
+  const insecure = createHarness({ config: { ...CONFIG, baseUrl: 'http://llm.corp.example/v1' }, respond: () => streamResponse([]) });
+  assert.throws(() => start(insecure.provider), expectCode('GATEWAY_URL_INSECURE'));
+  assert.equal(insecure.requests.length, 0);
+  const loopback = createHarness({ config: { ...CONFIG, baseUrl: 'http://127.0.0.1:8080/v1' }, respond: () => streamResponse([deltaLine('好'), sseLine('[DONE]')]) });
+  assert.deepEqual(await start(loopback.provider).handle.promise, { cancelled: false });
 });

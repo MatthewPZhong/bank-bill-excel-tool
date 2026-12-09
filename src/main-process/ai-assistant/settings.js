@@ -65,6 +65,31 @@ function isValidSessionId(value) {
   return typeof value === 'string' && SESSION_ID_PATTERN.test(value);
 }
 
+// 本机回环地址（本地模型服务）：只有它们可以用 http。
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+// 接口地址是否可以携带 API Key 与对话内容：https，或本机回环地址上的 http。
+function isSecureGatewayUrl(value) {
+  try {
+    const parsed = new URL(String(value || ''));
+    return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname));
+  } catch (_error) {
+    return false;
+  }
+}
+
+// 接口地址所在的服务（协议 + 主机 + 端口）；API Key 与对话历史只属于它。
+function gatewayOrigin(value) {
+  try {
+    return new URL(String(value || '')).origin;
+  } catch (_error) {
+    return '';
+  }
+}
+
 function normalizeGatewayBaseUrl(value) {
   const text = String(value === null || value === undefined ? '' : value).trim();
   if (!text) return '';
@@ -184,6 +209,10 @@ function createAssistantSettings({ database, secretStore }) {
     gatewayBaseUrl(value) {
       const normalized = normalizeGatewayBaseUrl(value);
       if (normalized === null) throw new AssistantSettingsError('gatewayBaseUrl', '接口地址需以 http:// 或 https:// 开头');
+      // API Key 与对话内容随请求发出：非本机地址不允许明文传输
+      if (normalized && !isSecureGatewayUrl(normalized)) {
+        throw new AssistantSettingsError('gatewayBaseUrl', '接口地址需使用 https://（只有本机地址可以用 http://）');
+      }
       return [KEYS.gatewayBaseUrl, normalized];
     },
     gatewayModel(value) {
@@ -203,8 +232,16 @@ function createAssistantSettings({ database, secretStore }) {
       }
       return fieldNormalizers[field](value);
     });
+    // API Key 属于原来那个服务：接口地址换到另一个服务（含清空）时一并清除，新地址需重新填写。
+    //   先清 Key 再写地址——清除失败则地址也不写；地址没写成时只是少了 Key，不会出现「新地址 + 旧 Key」。
+    const urlWrite = writes.find(([key]) => key === KEYS.gatewayBaseUrl);
+    const before = read();
+    const previousOrigin = gatewayOrigin(before.gatewayBaseUrl);
+    const gatewayKeyCleared = Boolean(urlWrite) && Boolean(previousOrigin) && before.hasGatewayApiKey
+      && gatewayOrigin(urlWrite[1]) !== previousOrigin;
+    if (gatewayKeyCleared) set(KEYS.gatewayApiKey, '');
     for (const [key, value] of writes) set(key, value);
-    return toPublic();
+    return gatewayKeyCleared ? { ...toPublic(), gatewayKeyCleared: true } : toPublic();
   }
 
   function setEnabled(enabled) {
@@ -283,6 +320,8 @@ module.exports = {
   PROVIDERS,
   createAssistantSettings,
   createSafeStorageSecretStore,
+  gatewayOrigin,
+  isSecureGatewayUrl,
   isValidModelId,
   isValidSessionId,
   normalizeGatewayBaseUrl,

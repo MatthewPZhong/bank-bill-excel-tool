@@ -480,3 +480,24 @@ test('createSafeStorageSecretStore：密文为 base64，可还原；不可用或
   assert.equal(createSafeStorageSecretStore({ isEncryptionAvailable: () => 'yes' }).isAvailable(), false, '只认布尔 true');
   assert.equal(createSafeStorageSecretStore({ isEncryptionAvailable: () => { throw new Error('keychain locked'); } }).isAvailable(), false);
 });
+
+test('savePatch：接口地址换到另一个 origin（含清空）时先清除 API Key 并在返回值里标明；同 origin 改路径、原先没有地址或没有 Key 时不清', () => {
+  const { database, settings } = createHarness();
+  settings.savePatch({ gatewayBaseUrl: 'https://a.example.com/v1' });
+  settings.setGatewayApiKey('sk-settings-test-0001');
+  assert.equal('gatewayKeyCleared' in settings.savePatch({ gatewayBaseUrl: 'https://a.example.com/api/v2' }), false);
+  assert.equal(settings.read().hasGatewayApiKey, true);
+  for (const next of ['https://a.example.com:8443/v1', 'https://b.example.com/v1', '']) {
+    settings.savePatch({ gatewayBaseUrl: 'https://a.example.com/v1' });
+    settings.setGatewayApiKey('sk-settings-test-0001');
+    const view = settings.savePatch({ gatewayBaseUrl: next });
+    assert.deepEqual([view.gatewayKeyCleared, view.hasGatewayApiKey, database.store.get(KEYS.gatewayApiKey)], [true, false, ''], next || '清空');
+  }
+  // 原先没有地址：先填 Key 再填地址，Key 归这个地址
+  settings.setGatewayApiKey('sk-settings-test-0002');
+  assert.equal('gatewayKeyCleared' in settings.savePatch({ gatewayBaseUrl: 'https://c.example.com/v1' }), false);
+  assert.equal(settings.read().hasGatewayApiKey, true);
+  // 地址无效：整次不写，Key 不动
+  assert.throws(() => settings.savePatch({ gatewayBaseUrl: 'http://d.example.com/v1' }), AssistantSettingsError);
+  assert.equal(settings.read().hasGatewayApiKey, true);
+});

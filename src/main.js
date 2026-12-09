@@ -17556,6 +17556,8 @@ const aiAssistant = createAiAssistant({
   platform: process.platform,
   onStateChanged: () => appBackground.refreshTrayMenu(),
   notifyUserActivity: noteUserActivityFromBackground,
+  // 退出流程已放行后，浮窗不再拦系统关窗（与主窗口点 × 的判定一致）
+  isQuitting: () => quitPreparationComplete === true || normalQuitContinuation === true,
   appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
 });
 
@@ -17628,6 +17630,10 @@ function registerAiAssistantHandlers() {
   });
   ipcMain.on('assistant-window:collapse', (event) => {
     if (aiAssistant.isWindowSender(event.sender)) aiAssistant.collapseWindow();
+  });
+  // 浮窗里的用户操作计入应用空闲判定（节流在页面端做，与 app:user-activity 一致）
+  ipcMain.on('assistant-window:activity', (event) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.noteWindowActivity();
   });
 }
 

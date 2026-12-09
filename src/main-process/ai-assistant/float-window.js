@@ -4,7 +4,8 @@
 //   - 窗口矩形只由 float-geometry 的纯函数决定；状态切换时一次性 setBounds，动画在页面内用 CSS 做。
 //   - 圆点位置（anchor）是唯一被记忆的量：拖动结束时保存；回复区上移不改它。
 //   - 深色模式调度会给所有窗口刷背景色，透明窗口不能被刷，因此屏蔽本实例的 setBackgroundColor。
-//   - 自身的 close 从不阻止；Electron 的 BrowserWindow / screen 由调用方注入。
+//   - 系统关窗（Alt+F4 等）不销毁窗口，只让页面缩回圆点；应用进入退出流程后不拦。销毁只走 destroy()。
+//   - Electron 的 BrowserWindow / screen 由调用方注入。
 
 const { computeBounds, maxReplyHeight, resolveAnchor, clampAnchor, findWorkAreaFor, MODES, SHADOW_MARGIN, REPLY_GAP } = require('./float-geometry');
 
@@ -17,6 +18,8 @@ function createFloatWindow({
   getSizes,
   getSavedPosition,
   savePosition,
+  isQuitting,
+  onLoadFailed,
   onClosed
 }) {
   let window = null;
@@ -125,12 +128,25 @@ function createFloatWindow({
     created.once('ready-to-show', () => {
       if (!created.isDestroyed()) created.showInactive();
     });
+    // 用户对浮窗按系统关窗快捷键：不关窗口（否则设置与托盘仍显示已启用，桌面上却没有圆点），只缩回圆点。
+    created.on('close', (event) => {
+      if (window !== created) return;
+      if (typeof isQuitting === 'function' && isQuitting()) return;
+      event.preventDefault();
+      send({ type: 'collapse' });
+    });
     created.on('closed', () => {
       if (window === created) window = null;
       dragOrigin = null;
       if (typeof onClosed === 'function') onClosed();
     });
-    created.loadFile(htmlPath);
+    // 页面没加载出来的窗口是一块看不见、点不到的透明区域：销毁并告知调用方
+    const failLoad = () => {
+      if (window !== created) return;
+      destroy();
+      if (typeof onLoadFailed === 'function') onLoadFailed();
+    };
+    Promise.resolve(created.loadFile(htmlPath)).catch(failLoad);
     if (!displayListener && typeof screen.on === 'function') {
       displayListener = () => {
         if (!isAlive()) return;

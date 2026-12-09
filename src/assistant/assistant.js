@@ -10,6 +10,8 @@
   const DRAG_THRESHOLD_PX = 4;
   const COLLAPSE_ANIMATION_MS = 240;
   const DEFAULT_HOVER_CLOSE_MS = 2000;
+  // 与主窗口一致：用户操作每 10 秒最多上报一次
+  const ACTIVITY_REPORT_INTERVAL_MS = 10 * 1000;
 
   function createAssistantWindow({ api, document: doc, window: view }) {
     const stage = doc.getElementById('stage');
@@ -33,8 +35,22 @@
       hoverTimer: null,
       collapseTimer: null,
       drag: null,
+      lastActivityReport: 0,
       disposed: false
     };
+
+    // 浮窗里的按键、点击、滚动是用户在操作本软件：上报给主进程计入空闲判定。模型输出不经过这里。
+    function reportActivity() {
+      if (state.disposed || typeof api.reportActivity !== 'function') return;
+      const now = Date.now();
+      if (now - state.lastActivityReport < ACTIVITY_REPORT_INTERVAL_MS) return;
+      state.lastActivityReport = now;
+      try {
+        api.reportActivity();
+      } catch (_error) {
+        // 上报失败不影响对话
+      }
+    }
 
     function applyMetrics(metrics) {
       if (!metrics) return;
@@ -182,6 +198,7 @@
       if (state.generating || state.mode === 'dot') return;
       const text = input.value.trim();
       if (!text) return;
+      const draft = input.value;
       state.generating = true;
       clearIdleTimer();
       input.value = '';
@@ -199,6 +216,11 @@
         return;
       }
       state.generating = false;
+      // 没被受理（过长、正忙、发送失败）：把这次的内容放回输入框；期间用户又输入了新内容则不覆盖
+      if (!input.value) {
+        input.value = draft;
+        refreshActionKey();
+      }
       endTurnView({ reason: 'error', message: (result && result.message) || '当前无法发送，请稍后重试' });
       restartIdleTimer();
     }
@@ -247,10 +269,11 @@
       reply.dataset.state = 'pending';
       transcript.textContent = '';
       stage.classList.remove('is-expanded');
-      // 等胶囊收回圆点后再让主进程缩小窗口并清掉对话
+      // 对话立即清掉（收回动画期间重新点开也是全新对话）；窗口等胶囊收回圆点后再缩小
+      api.collapse();
       state.collapseTimer = view.setTimeout(() => {
         state.collapseTimer = null;
-        if (state.mode === 'dot' && !state.disposed) api.collapse();
+        if (state.mode === 'dot' && !state.disposed) api.layout({ mode: 'dot' });
       }, COLLAPSE_ANIMATION_MS);
     }
 
@@ -262,6 +285,11 @@
         applyMetrics(event);
         if (event.type === 'config') restartIdleTimer();
         else scheduleLayout();
+        return;
+      }
+      // 系统关窗快捷键（Alt+F4 等）：按缩回处理
+      if (event.type === 'collapse') {
+        collapse();
         return;
       }
       if (state.mode === 'dot') return;
@@ -373,6 +401,10 @@
     capsule.addEventListener('pointermove', onPointerMove);
     capsule.addEventListener('pointerup', onPointerUp);
     capsule.addEventListener('pointercancel', onPointerUp);
+    // 捕获阶段监听：不受页面里其他处理的 stopPropagation 影响
+    ['keydown', 'pointerdown', 'wheel'].forEach((type) => {
+      doc.addEventListener(type, reportActivity, { passive: true, capture: true });
+    });
     transcript.addEventListener('scroll', () => {
       state.stickToBottom = transcript.scrollTop + transcript.clientHeight >= transcript.scrollHeight - 4;
     });

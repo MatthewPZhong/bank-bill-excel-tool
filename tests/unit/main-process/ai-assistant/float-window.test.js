@@ -23,19 +23,31 @@ class FakeWindow extends EventEmitter {
   isDestroyed() { return this.destroyed; }
   setBounds(bounds) { this.bounds = { ...bounds }; }
   showInactive() { this.shown += 1; }
-  loadFile(file) { this.loaded = file; }
+  loadFile(file) { this.loaded = file; return this.loadResult; }
+  // 模拟系统关窗（Alt+F4、应用退出时逐个关窗）：close 可被拦下，未拦下才真正关闭
+  requestClose() {
+    const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    this.emit('close', event);
+    if (!event.defaultPrevented) this.destroy();
+    return !event.defaultPrevented;
+  }
   setBackgroundColor(color) { this.backgroundColors.push(color); }
   setVisibleOnAllWorkspaces(value) { this.allWorkspaces = value; }
   destroy() { if (this.destroyed) return; this.destroyed = true; this.webContents.destroyed = true; this.emit('closed'); }
 }
 
-function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiameter: 48, capsuleWidth: 420 }, platform = 'win32' } = {}) {
+function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiameter: 48, capsuleWidth: 420 }, platform = 'win32', loadResult } = {}) {
   const screen = new EventEmitter();
-  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [] };
+  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [], quitting: false, loadFailures: 0 };
   screen.getAllDisplays = () => state.displays.map((workArea) => ({ workArea }));
   screen.getPrimaryDisplay = () => ({ workArea: state.displays[0] });
   const floatWindow = createFloatWindow({
-    createBrowserWindow: (options) => { const created = new FakeWindow(options); state.windows.push(created); return created; },
+    createBrowserWindow: (options) => {
+      const created = new FakeWindow(options);
+      created.loadResult = typeof loadResult === 'function' ? loadResult() : loadResult;
+      state.windows.push(created);
+      return created;
+    },
     screen,
     htmlPath: '/app/src/assistant/assistant.html',
     preloadPath: '/app/src/assistant/preload.js',
@@ -43,6 +55,8 @@ function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiamet
     getSizes: () => state.sizes,
     getSavedPosition: () => state.saved,
     savePosition: (position) => { state.savedCalls.push(position); state.saved = position; },
+    isQuitting: () => state.quitting,
+    onLoadFailed: () => { state.loadFailures += 1; },
     onClosed: () => { state.closed += 1; }
   });
   return { floatWindow, screen, state, current: () => state.windows.at(-1) };
@@ -239,4 +253,41 @@ test('窗口被系统关闭（非本模块销毁）后同样清理，可再次�
   assert.equal(floatWindow.applyLayout({ mode: 'capsule' }), false);
   floatWindow.show();
   assert.equal(state.windows.length, 2);
+});
+
+test('系统关窗快捷键不销毁浮窗，只让页面缩回；应用进入退出流程后不拦', () => {
+  const { floatWindow, current, state } = createHarness();
+  floatWindow.show();
+  const window = current();
+  assert.equal(window.requestClose(), false, '关窗被拦下');
+  assert.equal(floatWindow.isAlive(), true);
+  assert.equal(state.closed, 0);
+  assert.deepEqual(window.webContents.sent.at(-1), ['assistant-window:event', { type: 'collapse' }]);
+  state.quitting = true;
+  assert.equal(window.requestClose(), true, '退出流程中照常关闭');
+  assert.equal(floatWindow.isAlive(), false);
+  assert.equal(state.closed, 1);
+});
+
+test('页面加载失败：销毁这次建的窗口并告知调用方；窗口已被销毁后迟到的失败不再处理', async () => {
+  const failing = createHarness({ loadResult: () => Promise.reject(new Error('ERR_FILE_NOT_FOUND')) });
+  assert.equal(failing.floatWindow.show(), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(failing.current().destroyed, true);
+  assert.equal(failing.floatWindow.isAlive(), false);
+  assert.equal(failing.state.loadFailures, 1);
+  // 加载还没结束窗口就被本模块销毁（取消启用）：迟到的失败不算
+  let rejectLoad;
+  const late = createHarness({ loadResult: () => new Promise((_resolve, reject) => { rejectLoad = reject; }) });
+  late.floatWindow.show();
+  late.floatWindow.destroy();
+  rejectLoad(new Error('ERR_ABORTED'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(late.state.loadFailures, 0);
+  // 加载成功不触发
+  const fine = createHarness({ loadResult: () => Promise.resolve() });
+  fine.floatWindow.show();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fine.state.loadFailures, 0);
+  assert.equal(fine.floatWindow.isAlive(), true);
 });

@@ -247,7 +247,7 @@
                 <span class="ai-assistant-field${wide ? ' is-wide' : ''}">
                   <span class="ai-assistant-bubble" data-bubble-for="${field}" role="alert" hidden></span>
                   <input class="mapping-text-input ai-assistant-input" type="${type}" data-field="${field}" spellcheck="false"
-                    autocomplete="${type === 'password' ? 'new-password' : 'off'}"${unit ? ' inputmode="numeric" maxlength="6"' : ' maxlength="512"'}
+                    autocomplete="${type === 'password' ? 'new-password' : 'off'}"${unit ? ' inputmode="numeric" maxlength="6"' : ''}
                     ${list ? `list="${list}"` : ''} placeholder="${placeholder}" aria-labelledby="aiAssistantLabel-${field}" disabled />
                   ${unit ? `<span class="ai-assistant-unit" aria-hidden="true">${unit}</span>` : ''}
                 </span>
@@ -460,6 +460,10 @@
           else if (result && result.field === field) rejectField(field, failure);
           else showFeedback(failure, 'error');
           render();
+          // 接口地址换到了另一个服务：Main 已清除原来的 API Key，在 Key 一栏说明
+          if (!failure && result && result.gatewayKeyCleared === true) {
+            showBubble('gatewayApiKey', '接口地址已更换，原 API Key 已清除，请重新填写');
+          }
         }
       }
 
@@ -598,18 +602,29 @@
       });
       render();
 
+      function enter() {
+        if (state.destroyed || state.loading || state.toggling || state.saveLoop || state.keyBusy || state.sessionBusy) return state.loading;
+        state.loading = loadSettings().finally(() => { state.loading = null; });
+        loadModels();
+        return state.loading;
+      }
+
+      // 启用状态可以在托盘里改，会话 ID 会在浮窗首次对话后自动填回：这些都发生在本窗口之外。
+      // 回到本窗口时重读一次（正在编辑、等待保存的框照旧不回填）。
+      const view = host.ownerDocument.defaultView;
+      const onWindowFocus = () => {
+        if (alive() && state.loaded && host.getClientRects().length > 0) enter();
+      };
+      if (view) view.addEventListener('focus', onWindowFocus);
+
       return Object.freeze({
-        enter() {
-          if (state.destroyed || state.loading || state.toggling || state.saveLoop || state.keyBusy || state.sessionBusy) return state.loading;
-          state.loading = loadSettings().finally(() => { state.loading = null; });
-          loadModels();
-          return state.loading;
-        },
+        enter,
         isBusy: () => state.toggling || state.keyBusy || state.sessionBusy || Boolean(state.saveLoop) || state.pending.size > 0,
         destroy() {
           if (state.destroyed) return;
           state.destroyed = true;
           state.requestId += 1;
+          if (view) view.removeEventListener('focus', onWindowFocus);
           bubbleTimers.forEach((timer) => clearTimeout(timer));
           bubbleTimers.clear();
         }

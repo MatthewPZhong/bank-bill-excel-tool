@@ -30,7 +30,7 @@
 ### B214（P2 · 待核验）AI助手 的 WorkBuddy 接入未做真实联调
 
 - **来源**：2026-12-08 `feat/ai-assistant-floating-window`（v3.2.26 暂定），spec 同上 §8。用户确认「按官方协议实现」：本机未安装 WorkBuddy，实现依据官方命令行文档，测试用假命令行 `tests/fixtures/fake-codebuddy.js`。
-- **影响**：下列各项以实测为准，任何一项不符都可能让 WorkBuddy 接入不可用或行为与预期不同——命令行名称与安装位置（`codebuddy` / `cbc`）；`--model` 能否指定自定义模型、只用自定义模型时是否仍需登录；`--tools ""` 与 `--strict-mcp-config` 是否确实禁用全部工具与 MCP（「仅聊天」的依据）；流式输出的事件格式（现按 stream_event 增量 → 整条 assistant 消息 → result 三级回退解析）；init 消息是否返回 `session_id`、`--resume` 能否续接、命令行会话与桌面端会话是否互通；`~/.codebuddy/models.json` 的位置与结构。直连模型接口不受影响。
+- **影响**：下列各项以实测为准，任何一项不符都可能让 WorkBuddy 接入不可用或行为与预期不同——命令行名称与安装位置（`codebuddy` / `cbc`）；`--model` 能否指定自定义模型、只用自定义模型时是否仍需登录；`--tools ""` 与 `--strict-mcp-config` 是否确实禁用全部工具与 MCP（「仅聊天」的依据）；流式输出的事件格式（现按 stream_event 增量 → 整条 assistant 消息 → result 三级回退解析）；init 消息是否返回 `session_id`、`--resume` 能否续接、命令行会话与桌面端会话是否互通；`~/.codebuddy/models.json` 的位置与结构——发送前据此核对默认模型是否为自定义模型，读不到清单即拒绝发送，位置或结构与实际不符时 WorkBuddy 接入会完全用不了。直连模型接口不受影响。
 - **关闭条件**：在装有 WorkBuddy 的机器上用真实自定义模型完成首轮对话、追问续接、停止、【新建会话】，并核对一次实际的命令行参数与输出；不符之处修正后复测。
 - **目标版本**：v3.2.26 发布前（由用户在装有 WorkBuddy 的机器上进行）
 

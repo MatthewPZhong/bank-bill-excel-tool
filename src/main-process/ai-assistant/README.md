@@ -22,11 +22,18 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 | 圆点直径（px）| `ai_assistant_dot_diameter` | 32–96，默认 48 |
 | 胶囊宽度（px）| `ai_assistant_capsule_width` | 280–720，默认 420 |
 | 接入方式 | `ai_assistant_provider` | `workbuddy`（默认）/ `gateway` |
-| WorkBuddy：默认模型 / 指定会话 / 命令行路径 | `ai_assistant_workbuddy_model` / `_session_id` / `_cli_path` | 模型与会话 ID 按严格字符集校验后才进命令行参数；会话留空时首次对话自动创建并回填 |
-| 直连：接口地址 / 默认模型 / API Key | `ai_assistant_gateway_base_url` / `_model` / `_api_key` | Key 为密文 |
+| WorkBuddy：默认模型 / 指定会话 / 命令行路径 | `ai_assistant_workbuddy_model` / `_session_id` / `_cli_path` | 模型与会话 ID 按严格字符集校验后才进命令行参数；会话留空时首次对话自动创建并回填（只在库里为空时回填；写库失败时留在内存，下一次读取或发送时补写） |
+| 直连：接口地址 / 默认模型 / API Key | `ai_assistant_gateway_base_url` / `_model` / `_api_key` | 地址须为 https，只有回环地址可用 http；Key 为密文，接口地址换到另一个 origin 时清除 |
 | 浮窗位置 | `ai_assistant_window_position` | 圆点左上角的屏幕坐标，拖动结束时保存 |
 
 一次保存里任一字段不合法则整次不写。启用时不检查接入配置是否完整，缺什么在发送时由浮窗回复区说明。
+
+## 不把内容发错地方
+
+- **只接自定义模型**：WorkBuddy 接入每次发送前核对默认模型在本机 `models.json` 的自定义模型清单里；不在清单里、或读不到清单，都不启动命令行（宁可拒绝）。清单的位置与结构属未实测项（B214）。
+- **API Key 只发给它所属的服务**：非回环地址强制 https（保存时与发送前各拦一次）；请求不跟随跳转；接口地址换到另一个 origin 时清除已存的 Key，并清空内存里的对话历史。
+- **服务端回显的 Key 不上屏**：401 / 403 用固定提示，不展示服务端原文；其余错误说明与流内错误在显示前把提交的 Key 抹成 `***`。错误正文最多读 2048 字节。
+- **被停止的轮次不留痕**：停止、缩回、【新建会话】之后迟到的会话 ID 不回填。
 
 ## 文件与职责
 
@@ -47,8 +54,10 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 ## 与其他机制的关系
 
 - **内存准入**：WorkBuddy 子进程按仓库规则登记为一次重活动（`memoryCarrierAdmission`，登记在 `carrier-inventory.json`）。一轮对话期间，低内存模式的任务与带内存画像的任务会排队；有低内存任务在跑时发起对话会被拒，浮窗提示稍后再试。直连接入不起子进程，没有这个影响。
-- **退出与升级**：对话不登记为业务操作，不进入退出 / 升级的排空；`will-quit` 与主窗口 `closed` 时由 `disposeBackgroundPresence()` 终止对话并销毁浮窗。
-- **IPC**：设置侧 `ai-assistant:*` 六个通道走主窗口的 preload；浮窗侧 `assistant-window:get-config / send / cancel`（应答）与 `layout / drag / collapse`（单向）、推送 `assistant-window:event` 走浮窗自己的 preload，主进程对每个入口校验消息确实来自浮窗。`send` 立即返回受理结果，回复经推送到达。两个 preload 的通道并集等于主进程清单（`archive-task-policy-registry.test.js`）。
+- **退出与升级**：对话不登记为业务操作，不进入退出 / 升级的排空；`will-quit` 与主窗口 `closed` 时由 `disposeBackgroundPresence()` 终止对话并销毁浮窗。退出时对 WorkBuddy 子进程直接强制结束（Windows 连同子进程树），不依赖之后才触发的定时器。
+- **系统关窗**：浮窗的 `close`（Alt+F4 等）在非退出流程中被拦下，只让页面缩回；`isQuitting` 由 `main.js` 注入，与主窗口点 × 用同一组退出标志。浮窗页面加载失败时销毁窗口并把 AI助手 改为未启用。
+- **空闲判定**：浮窗里的按键、点击、滚动经 `assistant-window:activity` 计入应用的用户活动（页面端 10 秒节流，与主窗口一致），空闲整理与链接表过期清理不会在用户正操作浮窗时启动。模型输出不算用户活动。
+- **IPC**：设置侧 `ai-assistant:*` 六个通道走主窗口的 preload；浮窗侧 `assistant-window:get-config / send / cancel`（应答）与 `layout / drag / collapse / activity`（单向）、推送 `assistant-window:event` 走浮窗自己的 preload，主进程对每个入口校验消息确实来自浮窗。`send` 立即返回受理结果，回复经推送到达；它不走 IPC 层的低内存屏障等待（`memory-activity.js` 的 `ipcOwnsAdmission`），否则等待期间 Esc 取消不到这一轮。`collapse` 只清空主进程里的对话，窗口由页面在收回动画结束后用 `layout` 请求缩小。两个 preload 的通道并集等于主进程清单（`archive-task-policy-registry.test.js`）。
 
 ## 验证入口
 

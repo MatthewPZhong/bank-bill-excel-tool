@@ -89,6 +89,14 @@ const MODES = {
     delta(deltas[0]);
     hang();
   },
+  // 一直不输出；收到 SIGTERM 后才补发带会话 ID 的 init 消息再退出（被停止的轮次迟到的会话 ID）
+  async 'late-init'() {
+    process.on('SIGTERM', () => {
+      init();
+      setTimeout(() => process.exit(0), 50);
+    });
+    hang();
+  },
   // 收到 SIGTERM 后还继续往外写增量，再过一会儿才退出
   async 'late-output'() {
     process.on('SIGTERM', () => {

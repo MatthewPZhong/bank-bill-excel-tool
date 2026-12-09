@@ -135,12 +135,23 @@ function createWorkbuddyCliProvider({
   platform = process.platform,
   fsImpl = fs,
   turnTimeoutMs = TURN_TIMEOUT_MS,
+  checkCustomModel,
   onSessionId
 }) {
   // 返回 { promise, cancel }；promise 在进程退出后才结束（内存登记随 exit 释放）。
   function startTurn({ text, onDelta }) {
     const config = getConfig();
     const args = buildWorkbuddyArgs({ model: config.model, sessionId: config.sessionId });
+    // 只接 WorkBuddy 里的自定义模型（用户要求）：发送前对照本机的自定义模型清单，确认不了就不发
+    if (typeof checkCustomModel === 'function') {
+      const verdict = checkCustomModel(config.model) || {};
+      if (verdict.listAvailable !== true) {
+        throw new AssistantProviderError('MODEL_LIST_UNAVAILABLE', '没有读到 WorkBuddy 的自定义模型清单，无法确认默认模型是自定义模型；请先在 WorkBuddy 中配置自定义模型');
+      }
+      if (verdict.listed !== true) {
+        throw new AssistantProviderError('MODEL_NOT_CUSTOM', '默认模型不在 WorkBuddy 的自定义模型清单里，请在 设置 → AI设置 → AI助手 中重新选择');
+      }
+    }
     const resolved = resolveCliCommand({ configuredPath: config.cliPath, env, platform, fsImpl });
     const cwd = getWorkingDirectory();
     fsImpl.mkdirSync(cwd, { recursive: true });
@@ -168,9 +179,10 @@ function createWorkbuddyCliProvider({
     const stderrChunks = [];
     let stderrBytes = 0;
 
-    function kill() {
+    // immediate：应用正在退出，等不到后面的定时器，直接强制结束。
+    function kill({ immediate = false } = {}) {
       if (exited) return;
-      try { child.kill(); } catch (_error) { /* 进程可能刚好退出 */ }
+      try { child.kill(immediate ? 'SIGKILL' : undefined); } catch (_error) { /* 进程可能刚好退出 */ }
       if (!killTimer) {
         killTimer = setInterval(() => {
           if (exited) return;
@@ -183,6 +195,8 @@ function createWorkbuddyCliProvider({
     const interpreter = createWorkbuddyStreamInterpreter({
       onDelta: (delta) => { if (!cancelled && !timedOut) onDelta(delta); },
       onSessionId: (sessionId) => {
+        // 已停止的轮次（新建会话、换了会话 ID、缩回）迟到的会话 ID 不回填
+        if (cancelled || timedOut) return;
         if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
       }
     });
@@ -236,9 +250,9 @@ function createWorkbuddyCliProvider({
 
     return {
       promise,
-      cancel() {
+      cancel(options) {
         cancelled = true;
-        kill();
+        kill({ immediate: Boolean(options && options.immediate) });
       }
     };
   }
