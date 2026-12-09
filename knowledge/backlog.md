@@ -200,6 +200,20 @@
   4. 读取期间 Excel / WPS 打开着同一 CSV、杀毒软件扫描时的表现（分块读取期间持有只读句柄）
 - **目标版本**：v3.2.26 发布验收（取证取决于同事）
 
+### B207（P3 · 已知问题）单测 `vcc-review-performance-disk-baseline` 的「Windows PowerShell 采集器使用原始 CIM 枚举并完整遍历真实文件祖先」在 Windows CI 偶发超时
+
+- **来源**：v3.2.25 合并后 main（`35cba8c6`）的 Build Windows Packages run 46793518788 第 1 次：`release-check-unit (1/6)` 中该用例 `spawnSync powershell.exe ETIMEDOUT`（`execFileSync` 的 `timeout: 25000`），`smoke-test` 汇总随之失败、`build` 跳过。同一代码树在 PR #265 的 3 次 CI 中该用例各用 4.8–6.1 秒通过；只重跑失败 job（第 2 次）全部通过。记录见 `changes/v3.2.25/release.md`「合并、标签与发布」
+- **影响**：CI 偶发失败会挡住 main 检查与正式标签，需人工判断后重跑；与业务代码无关（同类：B76、B91）
+- **关闭条件**：查明 runner 上 CIM 查询偶发变慢的原因，放宽超时或拆分 `tests/fixtures/vcc-disk-collector-contract.ps1` 的查询，之后连续多次 Windows CI 不再复现
+- **目标版本**：未定
+
+### B206（P2 · 已知问题）按名称识别大账号：识别记录写不进日志时，界面把上一批账单的导出与补录入口当作失效清掉
+
+- **来源**：v3.2.25 [PR #265](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/265#discussion_r4763557353) Codex 自动审查（审查提交 `e379079f`，P2），已对照代码核实机制成立。用户 2026-12-01 决定登记 backlog 后发版，不改已通过 CI 的合并候选
+- **影响**：完成大账号选择时采用名称识别结果、`logRecognizedBigAccountAssignments` 写入失败，`src/main.js` 返回 `BIG_ACCOUNT_RECOGNITION_LOG_FAILED` 普通错误，不带 `preservesSession`；`src/renderer/controllers/statement.js` 的 `NOT_STARTED_COMPLETION_ERROR_CODES` 也不含该码，`continueRecognizedImport` 按已开始的失败导入处理，上一批的导出按钮被禁用、补录入口被清空，只能重新导入恢复。只在日志目录不可写时触发；此时不生成账单、不写余额，与资金无关
+- **关闭条件**：该分支按未开始导入返回（`preservesSession: true`，或渲染层把该码列入未开始结果），补「上一批仍可导出时识别记录写入失败」的回归用例，确认上一批的导出与补录入口保留
+- **目标版本**：v3.2.26
+
 ### B203（P3 · 未做）v3.2.25「优先识读文件名/sheet名」的 Windows 实机验收
 
 - **来源**：2026-12-01 `feat/statement-filename-account-recognition`（v3.2.25 暂定），spec `changes/v3.2.25/feat/statement-filename-account-recognition/spec.md` §7。本机（macOS 开发版，临时数据目录）走通了映射弹窗勾选行（浅色 / 深色）、按文件名与 Sheet 名识别后不弹确认页直接生成、识别不出时弹确认页、重新导入覆盖、`info.log` 识别记录。
