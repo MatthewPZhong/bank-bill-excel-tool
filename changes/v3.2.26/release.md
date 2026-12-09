@@ -55,6 +55,7 @@
 | `1b4d4f93` | 合并后全量单测发现的登记断言：`execution-descriptor-composition.test.js` 的存档策略总数改为 221（平盘清空后 198，加动态背景 1、Amazon 10、通用设置与 AI助手 12）；`renderer-amazon-inbounds.test.js` 按 `listArchiveVisibleModules()` 的新写法核对 Amazon 的排除。E13-G 覆盖报告按 `--write` 更新 `task-policy-registry.js`、`legacy-task-policies.js` 的文件摘要 |
 | `fb2ab762` | 架构策略历史补登 17 条（见上节） |
 | `c9edaf2a` | AI助手分支原有的测试竞态：整套单测并发时假命令行启动超过 400ms，超时先到、记录未写出，两个超时用例偶发 ENOENT。改为 1500ms，判定口径不变。`feat/ai-assistant-floating-window` 上同一文件未改，该分支继续开发时需同步 |
+| `6853a301` | 同一测试文件的另一处计时：「硬超时仍在限时内收尾」的上限 1.9 秒没算上强制结束的重试间隔（500ms），启动器退出稍晚时收尾落到下一次检查，单独跑也会到 1.9 秒（第 3 轮修复后的完整门禁里超出 3ms）。放宽到 3.4 秒，仍能发现一直等派生进程退出的回归；只改测试。同样需要同步到 AI助手分支 |
 
 ## 验证记录
 
@@ -65,6 +66,8 @@
 | 同上 | `node scripts/check-background-execution-manifest.js` | `--write` 后 PASS：222/222 surfaces、39 legacy pairs |
 | 同上 | `npm run test:unit` | 615 个文件，3 个失败，均已在 `1b4d4f93`、`c9edaf2a` 修正，相关测试文件复跑通过 |
 | 集成修正提交后（`1b00b664`） | `npm run release-check` | PASS：lint、架构检查、smoke 通过；单测 10466 个用例 0 失败；集成 101 个脚本、4452 个用例全部通过，回写清单（`dc5a3975`） |
+| 三轮审查修复后（`6bcf5450`） | `npm run release-check` | FAIL：单测 10476 个用例 1 个失败，为 AI助手命令行硬超时用例的计时上限（见上节 `6853a301`），其余通过 |
+| 计时用例修正后（`6853a301`） | `npm run release-check` | PASS：lint、架构检查（634 个提交）、smoke 通过；单测 10476 个用例 0 失败（4 个跳过）；集成 101 个脚本、4452 个用例全部通过（用例数不变，清单不需要回写） |
 
 ## Codex 审查
 
