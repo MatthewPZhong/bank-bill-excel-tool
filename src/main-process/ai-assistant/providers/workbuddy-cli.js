@@ -130,24 +130,8 @@ function resolveCliCommand({ configuredPath, env, platform, fsImpl = fs }) {
 //   - POSIX：命令行以独立进程组启动（见 spawn 的 detached），对整个组发信号。
 //   - Windows：taskkill /T /F 结束进程树（没有温和方式）；sync 用于应用退出——必须在本进程结束前做完。
 //     taskkill 是系统自带的小工具，瞬时结束，不作为内存载体登记。
-//   - Windows、直接进程已经退出（orphanedSince 给出本轮启动的时刻）：taskkill 按已不存在的 PID 找不到进程树。
-//     系统不会把它派生的进程改挂到别处，它们的父进程号仍是这个 PID——用系统自带的 PowerShell 按父进程号逐层找出并结束。
-//     只认本轮启动之后创建的进程；这个 PID 已被别的程序复用时什么都不做。未实机验证（B215）。
-function buildOrphanCleanupScript(pid, orphanedSince) {
-  return [
-    "$ErrorActionPreference='SilentlyContinue'",
-    `$root=${pid}`,
-    `$since=[DateTimeOffset]::FromUnixTimeMilliseconds(${Math.trunc(orphanedSince)}).UtcDateTime`,
-    'if(Get-Process -Id $root){exit 0}',
-    '$all=@(Get-CimInstance Win32_Process)',
-    '$seen=@{}',
-    'function StopTree($parent){foreach($p in $all){if($p.ParentProcessId -eq $parent -and -not $seen.ContainsKey([string]$p.ProcessId) -and $p.CreationDate.ToUniversalTime() -ge $since){$seen[[string]$p.ProcessId]=$true;StopTree $p.ProcessId;Stop-Process -Id $p.ProcessId -Force}}}',
-    'StopTree $root'
-  ].join(';');
-}
-
 function terminateProcessTree({
-  child, platform, env, force = false, sync = false, orphanedSince = null,
+  child, platform, env, force = false, sync = false,
   processKill = process.kill.bind(process), execFileImpl = execFile, execFileSyncImpl = execFileSync
 }) {
   const pid = child && child.pid;
@@ -155,18 +139,6 @@ function terminateProcessTree({
   const killDirect = (signal) => {
     try { child.kill(signal); } catch (_error) { /* 进程可能刚好退出 */ }
   };
-  if (platform === 'win32' && Number.isFinite(orphanedSince)) {
-    const root = String((env && (env.SystemRoot || env.SYSTEMROOT || env.windir)) || 'C:\\Windows');
-    const powershell = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const args = ['-NoProfile', '-NonInteractive', '-Command', buildOrphanCleanupScript(pid, orphanedSince)];
-    try {
-      if (sync) execFileSyncImpl(powershell, args, { windowsHide: true, stdio: 'ignore', timeout: 8000 });
-      else execFileImpl(powershell, args, { windowsHide: true, timeout: 8000 }, () => { /* 尽力而为 */ });
-    } catch (_error) {
-      // 尽力而为：结束不了时内存登记保留到那些进程自己退出
-    }
-    return;
-  }
   if (platform === 'win32') {
     const systemRoot = String((env && (env.SystemRoot || env.SYSTEMROOT || env.windir)) || 'C:\\Windows');
     const taskkill = path.win32.join(systemRoot, 'System32', 'taskkill.exe');
@@ -204,9 +176,61 @@ function prepareWorkingDirectory(cwd, fsImpl) {
   }
 }
 
-function clipStderr(buffers) {
-  const text = Buffer.concat(buffers).toString('utf8').replace(/\s+/g, ' ').trim();
-  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+// 命令行给出的错误原文（模型服务的报错、stderr）会显示在置顶的浮窗里，而有的模型服务会在鉴权失败时回显提交的密钥。
+//   这里不知道密钥是什么（也不去读 models.json 里的）：鉴权类错误一律换成固定说法，不展示原文；
+//   其余错误把看起来像密钥 / 令牌的长串抹成 ***（所用模型的名称除外）。
+//   宁可多抹（地址以外的路径、时间戳之类也可能被抹掉），不求把所有形态的密钥都认出来——回显形态无法穷举。
+const AUTH_ERROR_PATTERN = new RegExp([
+  // HTTP 401 / 403 要带着上下文才算，单独的数字可能是行号、端口、毫秒数
+  '(?:status|http|code|error|错误|状态码?)[\\s:=]*(?:401|403)\\b',
+  '\\b(?:401|403)\\s*[:：-]?\\s*(?:unauthori[sz]ed|forbidden)',
+  'unauthori[sz]ed', 'forbidden', 'authenticat', 'credential',
+  // 「api key」要有分隔或带着否定词：单独的标识符 apiKey 常出现在堆栈里的源码行
+  '(?:invalid|incorrect|wrong|missing|bad|expired)[\\s_-]*(?:api[\\s_-]*)?key', 'api[\\s_-]key',
+  '鉴权', '认证失败', '认证错误', '身份认证', '未认证', '密钥', '未授权'
+].join('|'), 'i');
+const AUTH_ERROR_TEXT = '模型服务拒绝了请求（鉴权失败），请在 WorkBuddy 中检查该模型的配置';
+const URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
+// 常见的密钥前缀（sk-…、ghp_… 等）：不论长短、有没有数字都抹
+const PREFIXED_KEY_PATTERN = /\b(?:sk|pk|rk|ak|akid|ghp|gho|ghs|xox[abprs])[-_][A-Za-z0-9_-]{8,}/gi;
+// key=…、token: … 这类赋值写法：抹掉值
+const ASSIGNED_SECRET_PATTERN = /((?:key|token|secret|password|passwd|pwd|sig|signature|authorization)["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi;
+const TOKEN_LIKE_PATTERN = /[A-Za-z0-9_\-+/=.:%]{20,}/g;
+
+function maskSecrets(text, model) {
+  return text
+    .replace(/(bearer)\s+\S+/gi, '$1 ***')
+    .replace(PREFIXED_KEY_PATTERN, '***')
+    .replace(ASSIGNED_SECRET_PATTERN, '$1***')
+    .replace(TOKEN_LIKE_PATTERN, (match) => {
+      // 只有整串恰好是所用模型的名称才保留：模型名与别的内容连在一起时照抹
+      if (model && match === model) return match;
+      if (/[A-Za-z]/.test(match) && /\d/.test(match)) return '***';
+      // 没有数字的长串：纯字母（含 - _）且很长的也按密钥看待；带 / . 的多半是路径或域名
+      return /^[A-Za-z_-]{32,}$/.test(match) ? '***' : match;
+    });
+}
+
+function describeCliError(text, model) {
+  const source = String(text === null || text === undefined ? '' : text).trim();
+  if (!source) return '';
+  if (AUTH_ERROR_PATTERN.test(source)) return AUTH_ERROR_TEXT;
+  // 地址单独处理：保留协议、主机和端口（连不上时要看得到连的是哪），路径照常过一遍，查询参数整体抹掉
+  let result = '';
+  let cursor = 0;
+  for (const found of source.matchAll(URL_PATTERN)) {
+    result += maskSecrets(source.slice(cursor, found.index), model);
+    cursor = found.index + found[0].length;
+    const parts = /^(https?:\/\/)(?:[^/?#@]*@)?([^/?#]*)([^?#]*)([?#].*)?$/i.exec(found[0]);
+    result += parts ? `${parts[1]}${parts[2]}${maskSecrets(parts[3], model)}${parts[4] ? '?***' : ''}` : '***';
+  }
+  return result + maskSecrets(source.slice(cursor), model);
+}
+
+// 先脱敏再截短：先截短的话，恰好被截断的密钥只剩一小段，就不像密钥、抹不掉了。
+function describeAndClip(text, model) {
+  const shown = describeCliError(String(text === null || text === undefined ? '' : text).replace(/\s+/g, ' '), model);
+  return shown.length > 300 ? `${shown.slice(0, 300)}…` : shown;
 }
 
 function createWorkbuddyCliProvider({
@@ -239,7 +263,6 @@ function createWorkbuddyCliProvider({
     prepareWorkingDirectory(cwd, fsImpl);
 
     // 准入检查在创建进程之前同步完成：有低内存任务在跑时直接拒绝，不起进程
-    const spawnedAt = Date.now();
     let child;
     try {
       child = memoryCarrierAdmission(null).observe(spawn(resolved.command, [...resolved.prefixArgs, ...args], {
@@ -268,7 +291,6 @@ function createWorkbuddyCliProvider({
       lifetimeReleased = true;
       turnLifetime.emit('exit');
     };
-    let orphanCleanupRequested = false;
 
     let cancelled = false;
     let timedOut = false;
@@ -283,16 +305,11 @@ function createWorkbuddyCliProvider({
     const stderrChunks = [];
     let stderrBytes = 0;
 
-    // immediate：应用正在退出，等不到后面的定时器，直接强制结束。
     function terminate(force, sync) {
-      // Windows 上直接进程退出后不能再按它的 PID 结束进程树（PID 可能已被复用）：改为按父进程号找它派生的进程。
-      //   不随重试定时器反复执行；应用退出（sync）时再做一次，必须在本进程结束前做完。
-      if (platform === 'win32' && processExited) {
-        if (orphanCleanupRequested && !sync) return;
-        orphanCleanupRequested = true;
-        terminateImpl({ child, platform, env, force: true, sync, orphanedSince: spawnedAt - 2000 });
-        return;
-      }
+      // Windows 上直接进程退出后它的 PID 可能已被别的程序复用：不再按 PID 结束进程树。
+      //   它派生的进程此时没有可靠的办法认领（父进程号同样可能被复用），不去结束——宁可留着也不误关别的程序；
+      //   内存登记保留到输出管道真正关闭（B215）。
+      if (platform === 'win32' && processExited) return;
       terminateImpl({ child, platform, env, force, sync });
     }
 
@@ -303,9 +320,11 @@ function createWorkbuddyCliProvider({
       finishTurn(exitCode, null);
     }
 
-    function kill({ immediate = false } = {}) {
+    // force：不留收尾时间，直接强制结束。sync：同步等结束命令执行完——只在应用自己即将退出时用，
+    //   平时（包括硬超时）一律异步，不让主进程卡在等 taskkill 上。
+    function kill({ force = false, sync = false } = {}) {
       if (exited) return;
-      terminate(immediate, immediate);
+      terminate(force, sync);
       if (!killTimer) {
         killTimer = setInterval(() => {
           if (exited) return;
@@ -321,14 +340,15 @@ function createWorkbuddyCliProvider({
       onSessionId: (sessionId) => {
         // 已停止的轮次（新建会话、换了会话 ID、缩回）迟到的会话 ID 不回填
         if (cancelled || timedOut) return;
-        // 不合规的 ID 进不了下一轮的 --resume 参数，等同于没有取得
-        if (!isValidSessionId(sessionId)) return;
-        // 要求续接指定会话，命令行却给了另一个会话：没有续接上。不显示这次的回复，也不改已配置的会话
+        // 要求续接指定会话，命令行却给了另一个会话（不论它的格式是否合规）：没有续接上。
+        //   不显示这次的回复，也不改已配置的会话
         if (config.sessionId && sessionId !== config.sessionId) {
           sessionMismatch = true;
           kill();
           return;
         }
+        // 不合规的 ID 进不了下一轮的 --resume 参数，等同于没有取得
+        if (!isValidSessionId(sessionId)) return;
         sessionIdSeen = true;
         if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
       },
@@ -343,7 +363,7 @@ function createWorkbuddyCliProvider({
 
     const promise = new Promise((resolve, reject) => {
       // 硬超时：不留收尾时间，直接强制结束
-      const timeout = setTimeout(() => { timedOut = true; kill({ immediate: true }); }, turnTimeoutMs);
+      const timeout = setTimeout(() => { timedOut = true; kill({ force: true }); }, turnTimeoutMs);
       if (typeof timeout.unref === 'function') timeout.unref();
 
       function finish(code, spawnError) {
@@ -372,9 +392,11 @@ function createWorkbuddyCliProvider({
             : '命令行在同一次回复里返回了不同的会话，已停止本次对话'));
         }
         const resumeHint = config.sessionId ? '；如果是指定会话无法续接，请在 AI设置 中新建会话' : '';
-        if (summary.errorMessage) return reject(new AssistantProviderError('MODEL_ERROR', `${summary.errorMessage}${resumeHint}`));
+        if (summary.errorMessage) {
+          return reject(new AssistantProviderError('MODEL_ERROR', `${describeAndClip(summary.errorMessage, config.model) || '模型服务返回了错误'}${resumeHint}`));
+        }
         if (code !== 0) {
-          const detail = clipStderr(stderrChunks);
+          const detail = describeAndClip(Buffer.concat(stderrChunks).toString('utf8'), config.model);
           return reject(new AssistantProviderError('CLI_FAILED', `WorkBuddy 命令行异常退出${detail ? `：${detail}` : ''}${resumeHint}`));
         }
         if (!summary.emittedAny) return reject(new AssistantProviderError('EMPTY_REPLY', `没有收到回复${resumeHint}`));
@@ -417,7 +439,9 @@ function createWorkbuddyCliProvider({
       promise,
       cancel(options) {
         cancelled = true;
-        kill({ immediate: Boolean(options && options.immediate) });
+        // immediate：应用正在退出，等不到后面的定时器——强制结束并同步等它执行完
+        const immediate = Boolean(options && options.immediate);
+        kill({ force: immediate, sync: immediate });
       }
     };
   }
@@ -430,9 +454,8 @@ module.exports = {
   TURN_TIMEOUT_MS,
   buildWorkbuddyArgs,
   createWorkbuddyCliProvider,
+  describeCliError,
   parseCmdShimTarget,
   resolveCliCommand,
   terminateProcessTree
 };
-// 仅供单测核对脚本内容
-module.exports.buildOrphanCleanupScript = buildOrphanCleanupScript;

@@ -272,6 +272,8 @@
         urlSaveFailures: 0,
         // 开始填写 API Key 那一刻页面上的接口地址与当时的失败次数：这个 Key 只属于那个地址
         keyBinding: null,
+        // 已发出、还没返回的那一项：返回前它的输入框不回填旧值
+        savingField: '',
         pending: new Map(),
         // 因填写无效被清空的数字框：保持空白，直到用户重新填写或重新进入本页
         cleared: new Set()
@@ -372,7 +374,7 @@
         toggle.disabled = !ready || state.toggling || (!current.backgroundActive && !current.enabled);
         enabledNote.hidden = !ready || current.backgroundActive === true;
         providerSelect.disabled = !ready;
-        if (ready && !state.pending.has('provider')) providerSelect.value = provider;
+        if (ready && !state.pending.has('provider') && state.savingField !== 'provider') providerSelect.value = provider;
         providerRows.forEach((row) => { row.hidden = row.dataset.providerRow !== provider; });
         settingInputs.forEach((input) => {
           const field = input.dataset.field;
@@ -381,7 +383,7 @@
           if (!ready) return;
           if (isNumberField(field)) input.placeholder = String(current[field]);
           // 正在编辑、等待保存或刚被清空的框不回填
-          if (host.ownerDocument.activeElement === input || state.pending.has(field) || state.cleared.has(field)) return;
+          if (host.ownerDocument.activeElement === input || state.pending.has(field) || state.savingField === field || state.cleared.has(field)) return;
           input.value = String(current[field] === null || current[field] === undefined ? '' : current[field]);
         });
         const canStoreKey = ready && current.encryptionAvailable === true;
@@ -450,6 +452,7 @@
         while (state.pending.size && !state.destroyed) {
           const [field, value] = state.pending.entries().next().value;
           state.pending.delete(field);
+          state.savingField = field;
           state.requestId += 1;
           let result = null;
           let failure = '';
@@ -459,6 +462,7 @@
           } catch (error) {
             failure = errorText(error, '保存 AI助手 设置失败');
           }
+          state.savingField = '';
           if (!alive()) return;
           if (failure && field === 'gatewayBaseUrl') state.urlSaveFailures += 1;
           adopt(result);

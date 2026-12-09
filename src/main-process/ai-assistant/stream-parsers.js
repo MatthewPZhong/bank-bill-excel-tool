@@ -12,10 +12,13 @@ const MAX_SSE_EVENT_LINES = 2000;
 
 // 把任意分片的字节流切成完整行；超长行丢弃（防止异常输出撑爆内存）。
 //   onOverflow：某一行超长被丢弃时通知一次（SSE 据此终止整个流；NDJSON 不关心）。
-function createLineSplitter(onLine, { onOverflow } = {}) {
+//   carriageReturn：单独的回车也算一行结束（SSE 允许 CR、LF、CRLF 三种分行；NDJSON 只认 LF）。
+function createLineSplitter(onLine, { onOverflow, carriageReturn = false } = {}) {
   let pending = [];
   let pendingBytes = 0;
   let overflow = false;
+  // 上一行以回车结束：紧跟着的换行属于同一个 CRLF（可能落在下一个分片里），跳过
+  let skipLineFeed = false;
 
   function emit() {
     if (!overflow && pendingBytes > 0) {
@@ -35,9 +38,28 @@ function createLineSplitter(onLine, { onOverflow } = {}) {
     if (Buffer.isBuffer(chunk)) buffer = chunk;
     else if (ArrayBuffer.isView(chunk)) buffer = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     else buffer = Buffer.from(String(chunk === null || chunk === undefined ? '' : chunk), 'utf8');
-    while (buffer.length) {
-      const index = buffer.indexOf(0x0a);
-      const piece = index === -1 ? buffer : buffer.subarray(0, index);
+    // 在原分片上按位置前进；换行、回车的下一个位置各记一次，走过了才往后再找——
+    //   否则分片里没有回车时，每切一行都要把剩下的内容重扫一遍。
+    let offset = 0;
+    let nextFeed = buffer.indexOf(0x0a);
+    let nextReturn = carriageReturn ? buffer.indexOf(0x0d) : -1;
+    while (offset < buffer.length) {
+      if (skipLineFeed) {
+        skipLineFeed = false;
+        if (buffer[offset] === 0x0a) {
+          offset += 1;
+          continue;
+        }
+      }
+      if (nextFeed !== -1 && nextFeed < offset) nextFeed = buffer.indexOf(0x0a, offset);
+      if (nextReturn !== -1 && nextReturn < offset) nextReturn = buffer.indexOf(0x0d, offset);
+      let index = nextFeed;
+      let endedByReturn = false;
+      if (nextReturn !== -1 && (index === -1 || nextReturn < index)) {
+        index = nextReturn;
+        endedByReturn = true;
+      }
+      const piece = buffer.subarray(offset, index === -1 ? buffer.length : index);
       if (!overflow) {
         if (pendingBytes + piece.length > MAX_LINE_BYTES) {
           overflow = true;
@@ -51,7 +73,8 @@ function createLineSplitter(onLine, { onOverflow } = {}) {
       }
       if (index === -1) return;
       emit();
-      buffer = buffer.subarray(index + 1);
+      skipLineFeed = endedByReturn;
+      offset = index + 1;
     }
   }
 
@@ -206,6 +229,7 @@ function createSseParser({ onDelta, onDone, onError }) {
     dataLines.push(value);
     dataBytes += valueBytes;
   }, {
+    carriageReturn: true,
     // 单行就超过了行长上限（已被丢弃）：同样算整个流格式不对，不能把缺了一段的回复当成功
     onOverflow: () => {
       overflowed = true;

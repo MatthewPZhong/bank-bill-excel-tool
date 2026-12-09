@@ -603,3 +603,36 @@ test('createSseParser：事件上限按 UTF-8 字节计（中文每字 3 字节�
   huge.flush();
   assert.deepEqual(deltas, []);
 });
+
+// ---- 以下为 Codex 第 5 轮审查后补的回归用例 ----
+
+test('createSseParser：只用回车、只用换行、回车换行三种分行都识别；回车与换行分在两个分片里时不多出空行', () => {
+  const event = (text) => 'data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] });
+  for (const [name, eol] of [['CR', '\r'], ['LF', '\n'], ['CRLF', '\r\n']]) {
+    const deltas = [];
+    const parser = createSseParser({ onDelta: (text) => deltas.push(text) });
+    parser.push(event('甲') + eol + eol + event('乙') + eol + eol + 'data: [DONE]' + eol + eol);
+    assert.deepEqual(deltas, ['甲', '乙'], name);
+    assert.equal(parser.isDone(), true, name);
+  }
+  // CRLF 的回车在上一个分片末尾、换行在下一个分片开头：仍是同一个行结束，不多算一个空行（事件分隔）
+  const deltas = [];
+  const multi = createSseParser({ onDelta: (text) => deltas.push(text) });
+  multi.push('data: {"choices":[{"delta":\r');
+  multi.push('\ndata: {"content":"两行拼成"}}]}\r');
+  multi.push('\n\r');
+  multi.push('\n');
+  assert.deepEqual(deltas, ['两行拼成'], '同一个事件的两行 data 没有被拆开');
+  const single = createSseParser({ onDelta: (text) => deltas.push(text) });
+  single.push(event('完整') + '\r');
+  single.push('\n\r');
+  single.push('\n' + event('第二个') + '\r\n\r\n');
+  assert.deepEqual(deltas, ['两行拼成', '完整', '第二个']);
+});
+
+test('createLineSplitter：默认只认换行（NDJSON），行尾的回车去掉、行中间的回车保留', () => {
+  const lines = [];
+  const splitter = createLineSplitter((line) => lines.push(line));
+  splitter.push('a\rb\r\nc\n');
+  assert.deepEqual(lines, ['a\rb', 'c']);
+});

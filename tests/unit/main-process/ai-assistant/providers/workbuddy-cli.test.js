@@ -761,32 +761,128 @@ spawnTest('startTurn：init 报的是指定会话、之后的消息却标着另�
   }
 });
 
-test('terminateProcessTree：Windows 上直接进程已退出时，改用系统自带的 PowerShell 按父进程号结束它派生的进程（只认本轮启动之后创建的、PID 被复用时不动）', () => {
-  const { buildOrphanCleanupScript } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
+test('describeCliError：鉴权类错误换成固定说法；其余错误抹掉像密钥的长串，所用模型的名称与普通说明保留', () => {
+  const { describeCliError } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
+  const secret = 'sk-live-0123456789abcdefABCDEF';
+  for (const text of [
+    `401 Unauthorized: Incorrect API key provided: ${secret}`,
+    `HTTP 403 Forbidden (key=${secret})`,
+    `authentication failed for ${secret}`,
+    `鉴权失败：${secret}`,
+    `invalid api_key ${secret}`
+  ]) {
+    const shown = describeCliError(text, 'corp-gpt');
+    assert.equal(shown, '模型服务拒绝了请求（鉴权失败），请在 WorkBuddy 中检查该模型的配置', text);
+  }
+  assert.equal(describeCliError(`upstream rejected token ${secret} for request`, 'corp-gpt'), 'upstream rejected token *** for request');
+  assert.equal(describeCliError('Authorization header was Bearer abc123', 'corp-gpt'), 'Authorization header was Bearer ***');
+  assert.equal(describeCliError('model claude-3-5-sonnet-20241022 is overloaded', 'claude-3-5-sonnet-20241022'), 'model claude-3-5-sonnet-20241022 is overloaded');
+  assert.equal(describeCliError('额度不足，请稍后再试', 'corp-gpt'), '额度不足，请稍后再试');
+  assert.equal(describeCliError('context length exceeded: 200000 tokens', 'corp-gpt'), 'context length exceeded: 200000 tokens');
+  assert.equal(describeCliError('', 'corp-gpt'), '');
+  assert.equal(describeCliError(null, 'corp-gpt'), '');
+});
+
+test('describeCliError：模型名只有整串相等才保留；常见密钥前缀、赋值写法、被冒号或百分号切开的长串都抹掉', () => {
+  const { describeCliError } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
+  const leaks = [
+    // 模型名与密钥连成一串、模型名很短恰好出现在密钥里
+    ['request to /v1/models/corp-gpt/sk-live-0123456789abcdefABCDEF failed', 'corp-gpt', 'sk-live'],
+    ['upstream rejected token sk-live-Qo3x0123456789abcdefABCDEF', 'o3', 'sk-live'],
+    // 短的、没有数字的、被 : 或 % 切开的
+    ['upstream said sk-abc123def456 is over quota', 'corp-gpt', 'sk-abc123def456'],
+    ['upstream said sk-abcdefghijklmnopqrstuvwxyzABCDEF is over quota', 'corp-gpt', 'abcdefghij'],
+    ['pair AKIDabc123:Zx9Yw8Vu7Ts6 rejected by upstream', 'corp-gpt', 'Zx9Yw8Vu7Ts6'],
+    ['GET https://api.example.com/v1/chat?sig=abc123%2Fdef456%2Bghi789 timed out', 'corp-gpt', 'abc123'],
+    ['proxy https://user:p4ssw0rdValue@proxy.example.com:8080/ refused', 'corp-gpt', 'p4ssw0rdValue'],
+    ['upstream said token=shortSecret9 is over quota', 'corp-gpt', 'shortSecret9'],
+    ['x-request {"secret": "abcDEF123"} over quota', 'corp-gpt', 'abcDEF123'],
+    ['upstream said abcdefghijklmnopqrstuvwxyzABCDEFGHIJ is over quota', 'corp-gpt', 'abcdefghij']
+  ];
+  for (const [text, model, secretPart] of leaks) {
+    const shown = describeCliError(text, model);
+    assert.equal(shown.includes(secretPart), false, `${text} → ${shown}`);
+  }
+  // 连不上服务时地址的协议、主机、端口看得到
+  assert.equal(describeCliError('connect ECONNREFUSED https://api.example.com:8443/v1/chat/completions', 'corp-gpt').startsWith('connect ECONNREFUSED https://api.example.com:8443'), true);
+  assert.equal(describeCliError('GET https://api.example.com/v1/chat?sig=abc123%2Fdef456%2Bghi789 timed out', 'corp-gpt'), 'GET https://api.example.com/v1/chat?*** timed out');
+  // 普通的路径（没有数字）保留
+  assert.equal(describeCliError('cannot find /usr/local/lib/codebuddy/dist/index.js', 'corp-gpt'), 'cannot find /usr/local/lib/codebuddy/dist/index.js');
+});
+
+test('describeCliError：行号、端口、毫秒数里的 401 / 403，堆栈源码里的 apiKey，「实名认证」都不算鉴权失败——原因照常显示', () => {
+  const { describeCliError } = require('../../../../../src/main-process/ai-assistant/providers/workbuddy-cli');
+  const fixed = '模型服务拒绝了请求（鉴权失败），请在 WorkBuddy 中检查该模型的配置';
+  for (const text of [
+    'TypeError: x is not a function at run (cli.js:401:17)',
+    'ReferenceError at cli.js:88:403)',
+    '429 Too Many Requests, retry after 403 ms',
+    'connect ECONNREFUSED 10.0.0.5:401',
+    'TypeError: Cannot read properties of undefined (reading apiKey)',
+    '账户尚未完成实名认证，无法调用该模型'
+  ]) {
+    assert.notEqual(describeCliError(text, 'corp-gpt'), fixed, text);
+  }
+  assert.equal(describeCliError('429 Too Many Requests, retry after 403 ms', 'corp-gpt'), '429 Too Many Requests, retry after 403 ms');
+  assert.equal(describeCliError('账户尚未完成实名认证，无法调用该模型', 'corp-gpt'), '账户尚未完成实名认证，无法调用该模型');
+  // 带着上下文的仍算
+  for (const text of ['HTTP 401', 'status: 403', 'Error code: 401 - {...}', '错误 401', '401 Unauthorized', 'Invalid apiKey provided', 'x-api-key header rejected', '身份认证未通过']) {
+    assert.equal(describeCliError(text, 'corp-gpt'), fixed, text);
+  }
+});
+
+spawnTest('startTurn：模型服务或命令行在报错里回显了密钥时，浮窗收到的说明里没有它', async (t) => {
+  const secret = 'sk-live-0123456789abcdefABCDEF';
+  for (const [mode, code, text] of [
+    ['model-error', 'MODEL_ERROR', `401 Unauthorized: Incorrect API key provided: ${secret}`],
+    ['model-error', 'MODEL_ERROR', `upstream rejected ${secret}`],
+    ['crash', 'CLI_FAILED', `request failed, sent header x-token=${secret}\n`]
+  ]) {
+    const sandbox = makeSandbox(t);
+    const turn = startTurn(sandbox, { mode, fakeEnv: { FAKE_CODEBUDDY_ERROR_TEXT: text } });
+    await assert.rejects(turn.handle.promise, providerError(code, (error) => {
+      assert.equal(error.message.includes(secret), false, error.message);
+      assert.equal(error.message.length > 0, true);
+    }));
+  }
+});
+
+spawnTest('startTurn：报错很长时先脱敏再截短——落在截断处的密钥不会留下半截；说明最长 300 字', async (t) => {
+  const secret = 'sk-live-0123456789abcdefABCDEF';
+  for (const mode of ['model-error', 'crash']) {
+    const sandbox = makeSandbox(t);
+    // 密钥跨在第 300 个字上
+    const turn = startTurn(sandbox, { mode, fakeEnv: { FAKE_CODEBUDDY_ERROR_TEXT: `${'错'.repeat(290)}${secret} ${'后'.repeat(2000)}` } });
+    await assert.rejects(turn.handle.promise, (error) => {
+      assert.equal(error.message.includes('sk-live'), false, error.message.slice(280, 330));
+      assert.equal(error.message.includes('后'.repeat(20)), false, '超出的部分不显示');
+      assert.equal(error.message.includes('…'), true);
+      return true;
+    });
+  }
+});
+
+spawnTest('startTurn：指定会话时命令行返回了另一个 ID——即使它的格式不合规，也按没有续接上处理，不显示回复', async (t) => {
+  const sandbox = makeSandbox(t);
+  const turn = startTurn(sandbox, { mode: 'hang', config: { sessionId: 'session-a' }, fakeEnv: { FAKE_CODEBUDDY_SESSION_ID: 'session b' } });
+  await assert.rejects(turn.handle.promise, providerError('SESSION_MISMATCH'));
+  assert.deepEqual(turn.deltas, []);
+  assert.deepEqual(turn.sessionIds, []);
+});
+
+spawnTest('startTurn：硬超时强制结束但不同步等待（不卡住主进程）；只有应用退出时的 cancel 才同步', async (t) => {
   const calls = [];
-  const child = { pid: 4321, kill: () => calls.push(['direct']) };
-  const env = { SystemRoot: 'D:\\Win' };
-  const execFileImpl = (file, args, options, callback) => { calls.push(['async', file, args, options.timeout]); callback(new Error('exit 1')); };
-  const execFileSyncImpl = (file, args, options) => { calls.push(['sync', file, args, options.timeout]); };
-  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123.9, execFileImpl, execFileSyncImpl });
-  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123, sync: true, execFileImpl, execFileSyncImpl });
-  // PowerShell 起不来也不抛错、不去动直接进程（它已经不在了）
-  terminateProcessTree({ child, platform: 'win32', env, orphanedSince: 1700000000123, sync: true, execFileImpl, execFileSyncImpl: () => { throw new Error('ENOENT'); } });
-  const script = buildOrphanCleanupScript(4321, 1700000000123);
-  const powershell = 'D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-  assert.deepEqual(calls, [
-    ['async', powershell, ['-NoProfile', '-NonInteractive', '-Command', script], 8000],
-    ['sync', powershell, ['-NoProfile', '-NonInteractive', '-Command', script], 8000]
-  ]);
-  assert.match(script, /^\$ErrorActionPreference='SilentlyContinue';\$root=4321;\$since=\[DateTimeOffset\]::FromUnixTimeMilliseconds\(1700000000123\)\.UtcDateTime;/);
-  assert.match(script, /if\(Get-Process -Id \$root\)\{exit 0\}/, '这个 PID 又有进程在用时什么都不做');
-  assert.match(script, /ParentProcessId -eq \$parent/);
-  assert.match(script, /CreationDate\.ToUniversalTime\(\) -ge \$since/);
-  assert.equal(/taskkill|Remove-Item|Invoke-|http/i.test(script), false);
-  // POSIX 上这个参数不起作用
-  const posix = [];
-  terminateProcessTree({ child, platform: 'linux', orphanedSince: 1, processKill: (pid, signal) => posix.push([pid, signal]) });
-  assert.deepEqual(posix, [[-4321, 'SIGTERM']]);
+  const terminateImpl = (options) => { calls.push({ force: options.force, sync: options.sync }); terminateProcessTree(options); };
+  const timedOut = startTurn(makeSandbox(t), { mode: 'hang', turnTimeoutMs: 300, terminateImpl });
+  await assert.rejects(timedOut.handle.promise, providerError('TIMEOUT'));
+  assert.deepEqual(calls[0], { force: true, sync: false });
+  assert.equal(calls.some((call) => call.sync === true), false);
+  calls.length = 0;
+  const quitting = startTurn(makeSandbox(t), { mode: 'hang', terminateImpl });
+  await quitting.firstDelta;
+  quitting.handle.cancel({ immediate: true });
+  assert.deepEqual(await quitting.handle.promise, { cancelled: true });
+  assert.deepEqual(calls[0], { force: true, sync: true });
 });
 
 spawnTest('startTurn：停止时启动器随即退出、管道关闭，但它派生的进程忽略 SIGTERM 且不占管道——收尾时仍对整个进程组强制结束', async (t) => {

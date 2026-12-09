@@ -13,6 +13,8 @@
   // 首次读取配置失败后的重读间隔与次数上限
   const CONFIG_RETRY_DELAY_MS = 3000;
   const CONFIG_RETRY_LIMIT = 20;
+  // 回复区保留的文字总量上限（与主进程保留的对话历史同一量级）
+  const MAX_TRANSCRIPT_LENGTH = 300000;
   // 与主窗口一致：用户操作每 10 秒最多上报一次
   const ACTIVITY_REPORT_INTERVAL_MS = 10 * 1000;
 
@@ -29,6 +31,9 @@
       config: { dotDiameter: 48, capsuleWidth: 420, maxReplyHeight: 320, idleSeconds: 20, hoverCloseMs: DEFAULT_HOVER_CLOSE_MS },
       generating: false,
       turnId: 0,
+      // 回复区里每段文字所属的轮次（裁剪时按轮丢）；本轮追问在回复区里的节点（没被受理时撤掉）
+      viewTurn: 0,
+      questionNodes: [],
       answer: null,
       pendingDelta: '',
       flushScheduled: false,
@@ -128,9 +133,23 @@
     function appendSpan(className, text) {
       const span = doc.createElement('span');
       if (className) span.className = className;
+      span.dataset.turn = String(state.viewTurn);
       span.textContent = text;
       transcript.appendChild(span);
       return span;
+    }
+
+    // 一直不缩回地连续追问时，回复区的文字不能无限攒：超过上限从最早的一轮开始丢（当前这一轮不丢）。
+    function trimTranscript() {
+      while (transcript.textContent.length > MAX_TRANSCRIPT_LENGTH) {
+        const first = transcript.firstChild;
+        if (!first || first.dataset.turn === transcript.lastChild.dataset.turn) return;
+        const turn = first.dataset.turn;
+        while (transcript.firstChild && transcript.firstChild.dataset.turn === turn) transcript.removeChild(transcript.firstChild);
+        // 下一轮开头用来隔开上一轮的空行不再需要
+        const lead = transcript.firstChild;
+        if (lead && !lead.className && /^\n+$/.test(lead.textContent)) transcript.removeChild(lead);
+      }
     }
 
     function showTranscript() {
@@ -160,11 +179,12 @@
 
     function beginTurnView(question) {
       const followUp = transcript.childNodes.length > 0;
+      state.viewTurn += 1;
+      state.questionNodes = [];
       if (followUp) {
         // 追问：空一行显示追问内容，再空一行开始显示回复
         appendSpan('', '\n\n');
-        appendSpan('question', question);
-        appendSpan('', '\n\n');
+        state.questionNodes = [appendSpan('question', question), appendSpan('', '\n\n')];
       } else {
         reply.dataset.state = 'pending';
       }
@@ -192,6 +212,7 @@
         api.layout({ mode: 'capsule' });
       }
       state.answer = null;
+      trimTranscript();
       scheduleLayout();
     }
 
@@ -219,6 +240,9 @@
         return;
       }
       state.generating = false;
+      // 没被受理的追问不留在回复区（内容放回输入框，再发一次不会越攒越多）
+      state.questionNodes.forEach((node) => { if (node.parentNode === transcript) transcript.removeChild(node); });
+      state.questionNodes = [];
       // 没被受理（过长、正忙、发送失败）：把这次的内容放回输入框；期间用户又输入了新内容则不覆盖
       if (!input.value) {
         input.value = draft;

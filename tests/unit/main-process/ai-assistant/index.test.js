@@ -693,3 +693,34 @@ test('WorkBuddy：首轮会话 ID 到达时连主库都读不了——仍留在�
   assert.equal(args[args.indexOf('--resume') + 1], 'sess-index-0001');
   assert.equal(state.values.get(KEYS.workbuddySessionId), 'sess-index-0001', '之后补写');
 });
+
+// ---- 以下为 Codex 第 5 轮审查后补的回归用例 ----
+
+test('【新建会话】或换接入配置时主库写不进去：报告失败，眼前的对话与原来的会话都保持原样', async () => {
+  const requests = [];
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body).messages); return sseResponse(['答']); };
+  const { assistant, state } = createHarness({
+    stored: {
+      [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1',
+      [KEYS.gatewayModel]: 'corp-gpt', [KEYS.workbuddySessionId]: 'sess-kept-1'
+    },
+    fetchImpl
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  assistant.sendMessage('第一问');
+  await waitForTurnEnd(state, 1);
+  state.setSettingError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR' });
+  assert.throws(() => assistant.newSession(), /database is locked/);
+  assert.throws(() => assistant.saveSettings({ gatewayBaseUrl: 'https://b.example.test/v1' }), /保存 AI助手 设置失败/);
+  assert.throws(() => assistant.saveSettings({ provider: 'workbuddy' }), /保存 AI助手 设置失败/);
+  state.setSettingError = null;
+  assert.equal(state.window.sent.some((event) => event.type === 'reset'), false, '浮窗里的问答没有被清掉');
+  assert.equal(state.values.get(KEYS.workbuddySessionId), 'sess-kept-1');
+  assistant.sendMessage('第二问');
+  await waitForTurnEnd(state, 2);
+  assert.equal(requests[1].length, 3, '历史还在');
+  // 写得进去时：清空指定会话并清掉对话
+  assert.equal(assistant.newSession().workbuddySessionId, '');
+  assert.equal(state.window.sent.some((event) => event.type === 'reset'), true);
+});

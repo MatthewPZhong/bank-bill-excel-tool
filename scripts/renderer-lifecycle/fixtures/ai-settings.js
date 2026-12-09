@@ -649,6 +649,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
+  await test('AI助手：接口地址的保存已发出、还没返回时，页面重绘不把地址框填回旧值——此时开始填的 Key 归新地址', async () => {
+    await setup({ assistant: { provider: 'gateway', gatewayBaseUrl: 'https://a.example.test/v1' }, hold: ['as.saveSettings'] });
+    await js(`ai.asCommit('gatewayBaseUrl', 'https://b.example.test/v1'); void 0;`);
+    await settle();
+    assert.equal(await js('ai.count("as.saveSettings")'), 1, '保存已发出、尚未返回');
+    // 另一处操作触发整页重绘（切换启用勾选）
+    await js(`ai.asToggle().checked = true; ai.asToggle().dispatchEvent(new Event('change', { bubbles: true })); void 0;`);
+    await waitFor('ai.count("as.setEnabled") === 1');
+    await settle();
+    assert.equal(await js(`ai.asField('gatewayBaseUrl').value`), 'https://b.example.test/v1', '地址框仍是正在保存的新值');
+    await js(`{ const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'sk-fixture-secret-0007';
+      input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await js('ai.hold["as.saveSettings"].resolve(); delete ai.hold["as.saveSettings"]; void 0;');
+    await waitFor('ai.count("as.setGatewayKey") === 1');
+    assert.deepEqual(await js('ai.keyBaseUrls'), ['https://b.example.test/v1']);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
   await test('AI助手：【新建会话】排在已发出的指定会话保存之后——旧的保存不会晚于新建把原来的 ID 写回去', async () => {
     await setup({ assistant: {}, hold: ['as.saveSettings'] });
     await js(`ai.asCommit('workbuddySessionId', 'aaaa1111-bbbb-2222-cccc-333344445555'); void 0;`);

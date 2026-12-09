@@ -355,6 +355,39 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
+  await test('没被受理的追问不留在回复区（内容回到输入框，重发不会越攒越多）；回复区文字超过上限时从最早一轮开始丢、当前一轮不丢', async () => {
+    await setup();
+    await js('aw.clickDot(); void 0;');
+    await waitFor('aw.snap().expanded');
+    await ask('第一问');
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: '第一答' }); aw.emit({ type: 'turn-end', turnId: 1, reason: 'completed' }); void 0;`);
+    await waitFor('aw.snap().generating === false');
+    // 追问被拒两次：回复区里不出现追问原文，只各有一条原因
+    await js(`aw.sendResult = { status: 'rejected', message: '输入内容过长（最多 8000 字）' }; void 0;`);
+    for (let round = 0; round < 2; round += 1) {
+      await js(`aw.type('很长的追问原文'); aw.key('Enter'); void 0;`);
+      await waitFor(`aw.snap().generating === false && aw.transcript.querySelectorAll('.error').length === ${round + 1}`);
+      assert.equal(await js('aw.snap().input'), '很长的追问原文');
+    }
+    assert.deepEqual(await js(`[aw.transcript.querySelectorAll('.question').length, aw.snap().text.includes('很长的追问原文')]`), [0, false]);
+    // 连续三轮长回复：总量超过上限后最早的一轮被丢掉，最新一轮完整保留，开头不留空行
+    await js('aw.sendResult = null; void 0;');
+    for (let turn = 2; turn <= 4; turn += 1) {
+      await ask('追问' + turn);
+      await js(`aw.emit({ type: 'delta', turnId: ${turn}, text: String(${turn}).repeat(140000) }); aw.emit({ type: 'turn-end', turnId: ${turn}, reason: 'completed' }); void 0;`);
+      await waitFor('aw.snap().generating === false');
+    }
+    const view = await js(`({ length: aw.snap().text.length, hasFirst: aw.snap().text.includes('第一答'), hasSecond: aw.snap().text.includes('2222'),
+      hasThird: aw.snap().text.includes('3333'), tail: aw.snap().text.slice(-5), head: aw.snap().text.slice(0, 3) })`);
+    assert.equal(view.length <= 300000, true, `回复区 ${view.length} 字`);
+    assert.deepEqual([view.hasFirst, view.hasSecond, view.hasThird, view.tail], [false, false, true, '44444']);
+    assert.equal(view.head, '追问3', '最前面是保留下来的那一轮的追问，不留空行');
+    // 单独一轮就超过上限：不丢当前这一轮
+    await js('aw.key("Escape"); void 0;');
+    await waitFor('aw.snap().mode === "dot"');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
   await test('系统关窗快捷键按缩回处理；按键与点击上报用户活动（10 秒内只报一次），模型输出不上报', async () => {
     await setup();
     assert.equal(await js('aw.count("activity")'), 0);

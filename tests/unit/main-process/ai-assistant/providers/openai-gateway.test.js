@@ -262,3 +262,11 @@ test('服务端一直发 data 行却不发事件分隔：到上限即终止请�
   assert.equal(pulled <= 20, true, `约 1 MiB 后停止读取，实际读了 ${pulled} 块`);
   assert.equal(cancelled, true, '请求已终止');
 });
+
+test('最后一行没有换行符且超过事件上限：不把截断的回复当成功，报流格式错误', async () => {
+  const good = 'data: ' + JSON.stringify({ choices: [{ delta: { content: '前半句' } }] }) + '\n\n';
+  const tail = 'data: ' + 'x'.repeat(1024 * 1024 + 16);
+  const { provider } = createHarness({ respond: () => new Response(good + tail, { status: 200 }) });
+  const turn = start(provider);
+  await assert.rejects(turn.handle.promise, expectCode('STREAM_FORMAT'));
+});

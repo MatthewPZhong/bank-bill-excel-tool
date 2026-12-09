@@ -263,9 +263,7 @@ function createAiAssistant({
       // 接口地址换到另一个服务时，原服务的 API Key 在同一次保存里先被清除
       gatewayKeyCleared = settings.savePatch(patch).gatewayKeyCleared === true;
     } catch (error) {
-      // 校验不通过时什么都没写，进行中的对话不受影响；写库出错则可能已写了一部分（如 Key 已清除而地址没写成），对话上下文作废
-      if (!(error instanceof AssistantSettingsError)
-        && fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) resetConversationContext();
+      // 校验不通过、或写库出错（同一事务，一项都没写）：设置没变，进行中的对话不受影响
       return failure(error, '保存 AI助手 设置失败');
     }
     if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth')) {
@@ -311,10 +309,11 @@ function createAiAssistant({
 
   function newSession() {
     touchUserActivity();
-    // 先停掉当前轮：它迟到的会话 ID 不能再回填
-    resetConversationContext();
-    pendingSessionId = '';
+    // 先写库：写不进去时原来的会话和眼前的对话都保持原样。
+    //   写成之后同步停掉当前轮（中间没有让出执行），它迟到的会话 ID 不会再回填。
     settings.setWorkbuddySessionId('');
+    pendingSessionId = '';
+    resetConversationContext();
     return publicSettings();
   }
 

@@ -275,3 +275,14 @@ test('findCustomModel：设置了 CODEBUDDY_CONFIG_DIR 时只认该目录的清�
   fs.rmSync(path.join(homeDir, '.codebuddy'), { recursive: true });
   assert.deepEqual(findCustomModel({ homeDir, env: {}, id: 'workbuddy-only' }), { listAvailable: true, listed: true });
 });
+
+test('findCustomModel：CODEBUDDY_CONFIG_DIR 是相对路径时不放行（本进程与命令行的当前目录不同，证明不了是同一份清单）', (t) => {
+  const { homeDir } = makeHome(t);
+  writeModels(path.join(homeDir, '.codebuddy'), modelsFile([{ id: 'corp-gpt' }]));
+  for (const configDir of ['.codebuddy', './conf', 'conf\\sub', '..']) {
+    assert.deepEqual(findCustomModel({ homeDir, env: { CODEBUDDY_CONFIG_DIR: configDir }, id: 'corp-gpt' }), { listAvailable: false, listed: false }, configDir);
+  }
+  // Windows 的绝对路径写法在任何平台上都按绝对路径看待（读不到则照常拒绝）
+  assert.deepEqual(findCustomModel({ homeDir, env: { CODEBUDDY_CONFIG_DIR: 'C:\\Users\\x\\.codebuddy' }, id: 'corp-gpt' }), { listAvailable: false, listed: false });
+  assert.deepEqual(findCustomModel({ homeDir, env: { CODEBUDDY_CONFIG_DIR: '  ' }, id: 'corp-gpt' }), { listAvailable: true, listed: true }, '只有空白等于没设置');
+});

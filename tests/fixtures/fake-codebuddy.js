@@ -68,12 +68,12 @@ const MODES = {
   // 模型侧报错：result 带 is_error，退出码 1
   async 'model-error'() {
     init();
-    result({ subtype: 'error_during_execution', is_error: true, result: '额度不足，请稍后再试' });
+    result({ subtype: 'error_during_execution', is_error: true, result: process.env.FAKE_CODEBUDDY_ERROR_TEXT || '额度不足，请稍后再试' });
     process.exitCode = 1;
   },
   // 命令行自身异常：只有 stderr，退出码 3
   async crash() {
-    process.stderr.write('fatal: 配置文件损坏\n  at line 1\n');
+    process.stderr.write(process.env.FAKE_CODEBUDDY_ERROR_TEXT || 'fatal: 配置文件损坏\n  at line 1\n');
     process.exitCode = 3;
   },
   // 输出一段增量后挂起不退出

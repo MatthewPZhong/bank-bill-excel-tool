@@ -57,6 +57,8 @@ function listModelSuggestions({ homeDir, env, fsImpl = fs } = {}) {
 //   否则按 .codebuddy → .workbuddy 取第一份读得到内容的。建议项可以多来源合并，放行不可以。
 function findCustomModel({ homeDir, env, id, fsImpl = fs } = {}) {
   const configDir = String((env && env.CODEBUDDY_CONFIG_DIR) || '').trim();
+  // 相对路径在本进程和命令行（工作目录是专用空目录）里指向不同的地方：证明不了是同一份清单，不放行
+  if (configDir && !path.isAbsolute(configDir) && !path.win32.isAbsolute(configDir)) return { listAvailable: false, listed: false };
   const files = configDir ? [path.join(configDir, 'models.json')] : candidateFiles({ homeDir, env });
   for (const file of files) {
     const entries = readModelEntries(file, fsImpl);
