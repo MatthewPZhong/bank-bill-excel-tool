@@ -990,16 +990,18 @@ spawnTest('startTurn：超时后报 TIMEOUT，并结束子进程', async (t) => 
   const sandbox = makeSandbox(t);
   const before = carrierCount();
   const startedAt = Date.now();
-  const turn = startTurn(sandbox, { mode: 'hang', turnTimeoutMs: 400 });
+  // 超时要留够假命令行启动并写出记录的时间：整套单测并发跑时 Node 启动可能超过 400ms，记录还没写出就被强制结束
+  const turn = startTurn(sandbox, { mode: 'hang', turnTimeoutMs: 1500 });
   await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
-  assert.ok(Date.now() - startedAt >= 350, '不早于设定的超时');
+  assert.ok(Date.now() - startedAt >= 1450, '不早于设定的超时');
   assert.equal(isProcessAlive(readRecord(sandbox).pid), false);
   assert.equal(carrierCount(), before);
 });
 
 spawnTest('startTurn：超时遇到忽略 SIGTERM 的子进程同样能结束', async (t) => {
   const sandbox = makeSandbox(t);
-  const turn = startTurn(sandbox, { mode: 'hang-ignore-term', turnTimeoutMs: 400 });
+  // 超时留够假命令行启动并写出记录的时间（同上）
+  const turn = startTurn(sandbox, { mode: 'hang-ignore-term', turnTimeoutMs: 1500 });
   await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
   assert.equal(isProcessAlive(readRecord(sandbox).pid), false);
 });
