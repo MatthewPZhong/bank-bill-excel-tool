@@ -5385,6 +5385,8 @@ function listSheetNames(filePath) {
 
 module.exports = {
   xmlStartTagPattern,
+  // release/v3.2.26：Amazon Inbounds单管理读表核对数值标识是否落在会改数字显示的条件格式里，与查重 / 余额校验同一口径
+  conditionalNumberFormatAreas,
   classifyBalanceStatementSource,
   isHtmlWorkbookFile,
   normalizeOdsContentText,

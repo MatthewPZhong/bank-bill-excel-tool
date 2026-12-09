@@ -1179,3 +1179,35 @@ test('写出器不写读回来会变的文本：三种工作簿都拒绝，报�
     approvedBy: 'T', approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00'
   }]), (error) => /无法原样写成 Excel 文本/.test(error.message) && !error.message.includes('REF'));
 });
+
+test('确认令牌到期即释放（连同待写入的明细）；提交、放弃时撤掉到期定时器', async (t) => {
+  // release/v3.2.26 集成审查第 3 轮：此前只在签发下一枚令牌时清理，停在确认页不再操作时整批明细留到退出
+  const env = setup(t);
+  const timers = [];
+  const cleared = [];
+  const service = createAmazonInboundsService({
+    store: env.store,
+    now: () => new Date(2026, 8, 10, 9, 0, 0),
+    setTimeoutFn: (fn, ms) => {
+      const timer = { fn, ms, unrefed: false, unref() { this.unrefed = true; } };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutFn: (timer) => cleared.push(timer)
+  });
+  const prepare = (name, key) => service.prepareImport({ filePaths: [env.csv(name, [csvLine(1, key)])] });
+
+  // 到期：定时器触发即删掉令牌（时钟没走也一样，说明是定时器释放的），之后不能再提交
+  const expired = await prepare('a.csv', 'a1');
+  assert.ok(expired.importToken);
+  assert.deepEqual(timers.map((timer) => [timer.ms, timer.unrefed]), [[30 * 60 * 1000, true]]);
+  timers[0].fn();
+  assert.equal(service.commitImport({ importToken: expired.importToken }).status, 'failed');
+
+  // 提交、放弃：撤掉各自的定时器
+  const committed = await prepare('b.csv', 'b1');
+  assert.equal(service.commitImport({ importToken: committed.importToken }).status, 'success');
+  const discarded = await prepare('c.csv', 'c1');
+  assert.equal(service.discardImport(discarded.importToken).status, 'success');
+  assert.deepEqual(cleared, [timers[1], timers[2]]);
+});

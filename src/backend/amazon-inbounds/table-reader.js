@@ -15,6 +15,7 @@ const { describeHeaderMismatch, normalizeHeaders } = require('../file-service/he
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS, decodeExcelStXstring, encodeExcelStXstring } = require('../xlsx/excel-text');
 const { classifyExcelNumberFormat } = require('../xlsx/number-date');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
+const { findConditionalNumberFormatCells } = require('./conditional-number-format');
 const {
   LINK_HEADERS,
   LINK_MAX_CONTENT_UNITS,
@@ -254,7 +255,22 @@ function xlsxCell(cell) {
   }
 }
 
-async function readXlsxTable(filePath, { fileName, maxScannedCells }, collector) {
+// 标识列里的数值单元格落在会改数字显示的条件格式里（或条件格式核对不了）：Excel 里看到的不一定是读到的值，不猜，整份拒绝。
+//   单元格自身的数字格式在 readIdentifier 里按显示文本核对；条件格式公共读取器读不到，扫描完再单独核对（只在出现数值标识时）。
+async function conditionalFormatFailure(filePath, sheetEntryPath, cells, { fileName, headers }) {
+  const found = await findConditionalNumberFormatCells(filePath, sheetEntryPath, cells);
+  if (!found.cells.length) return null;
+  const errors = createRowErrors();
+  const reason = found.uncertain
+    ? '是数值，无法确认工作表的条件格式会不会改变它的显示'
+    : '是数值，所在单元格设了会改变数字显示的条件格式，Excel 里看到的可能不是实际值';
+  for (const { rowNumber, column } of found.cells) {
+    errors.add(`第 ${rowNumber} 行：${headers[column]} ${reason}，请把该单元格改成文本后再导入`);
+  }
+  return failure(`数据行校验未通过：${fileName}`, errors.lines());
+}
+
+async function readXlsxTable(filePath, { fileName, maxScannedCells, identifierColumns, headers }, collector) {
   if (!isZipSignature(leadingBytes(filePath, 4))) return failure(`不是有效的 xlsx 文件：${fileName}`);
   let workbook;
   try {
@@ -267,6 +283,9 @@ async function readXlsxTable(filePath, { fileName, maxScannedCells }, collector)
     return failure(`无法读取 Excel：${fileName}`, [errorText(error, filePath)]);
   }
   let failed = null;
+  const sheetEntryPath = workbook.sheet.entryPath;
+  // 数据行里标识列的数值单元格（行号从 1 起、列从 0 起），扫描完核对条件格式
+  const numericIdentifierCells = [];
   try {
     if (workbook.date1904) {
       failed = failure(`不支持使用 1904 日期系统的工作簿：${fileName}`);
@@ -280,7 +299,11 @@ async function readXlsxTable(filePath, { fileName, maxScannedCells }, collector)
         const entries = [];
         for (const cell of row.cells) {
           const value = xlsxCell(cell);
-          if (value) entries.push([cell.columnIndex, value]);
+          if (!value) continue;
+          entries.push([cell.columnIndex, value]);
+          if (value.type === 'number' && row.rowIndex > 1 && identifierColumns.has(cell.columnIndex)) {
+            numericIdentifierCells.push({ rowNumber: row.rowIndex, column: cell.columnIndex });
+          }
         }
         collector.add(row.rowIndex, entries);
       });
@@ -296,7 +319,8 @@ async function readXlsxTable(filePath, { fileName, maxScannedCells }, collector)
       failed = failed ? failure(failed.message, [...failed.detailLines, closeLine]) : failure(`无法读取 Excel：${fileName}`, [closeLine]);
     }
   }
-  return failed;
+  if (failed || !numericIdentifierCells.length) return failed;
+  return conditionalFormatFailure(filePath, sheetEntryPath, numericIdentifierCells, { fileName, headers });
 }
 
 // 表头单元格的文字。错误值、日期、没有计算结果的公式也是“有内容”，给出看得见的写法，
@@ -327,7 +351,9 @@ function checkHeaders(header, { fileName, expectedHeaders, tableName }) {
 }
 
 // 读一个文件：先验表头（不符就当场停，不往下读），再把每个数据行交给 onRow。返回 null 或失败结果。
-async function readTable(filePath, { fileName, extensions, expectedHeaders, tableName, maxBytes, maxDataRows, maxContentUnits, onRow }) {
+async function readTable(filePath, {
+  fileName, extensions, expectedHeaders, tableName, maxBytes, maxDataRows, maxContentUnits, identifierColumns = [], onRow
+}) {
   const extension = path.extname(filePath).toLowerCase();
   if (!extensions.includes(extension)) {
     return failure(`只支持 ${extensions.map((item) => item.slice(1)).join('、')} 文件：${fileName}`);
@@ -348,7 +374,12 @@ async function readTable(filePath, { fileName, extensions, expectedHeaders, tabl
     if (size > maxBytes) return failure(`文件超过 ${maxBytes / 1024 / 1024} MB：${fileName}`);
     failed = extension === '.csv'
       ? readCsvTable(filePath, { fileName, maxBytes }, collector)
-      : await readXlsxTable(filePath, { fileName, maxScannedCells: (maxDataRows + 1) * width + SCAN_SLACK_CELLS }, collector);
+      : await readXlsxTable(filePath, {
+        fileName,
+        maxScannedCells: (maxDataRows + 1) * width + SCAN_SLACK_CELLS,
+        identifierColumns: new Set(identifierColumns),
+        headers: expectedHeaders
+      }, collector);
   } catch (error) {
     failed = error instanceof ReadStop ? error.result : failure(`无法读取文件：${fileName}`, [errorText(error, filePath)]);
   }
@@ -581,6 +612,8 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
     maxBytes: MAX_FILE_BYTES,
     maxDataRows: MAX_DATA_ROWS,
     maxContentUnits: RAW_MAX_CONTENT_UNITS,
+    // 按 readIdentifier 读的列：店铺名、Amazon SellerID、Statement、Shipment、Approved By
+    identifierColumns: [1, 2, 3, 4, 6],
     onRow({ rowNumber, cells, extraColumn }) {
       const problems = [];
       if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));
@@ -634,6 +667,9 @@ async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = 
     maxBytes: LINK_MAX_FILE_BYTES,
     maxDataRows: LINK_MAX_DATA_ROWS,
     maxContentUnits: LINK_MAX_CONTENT_UNITS,
+    // 按 readIdentifier 读的列：File Name、店铺名、Amazon SellerID、Statement、Shipment、Approved By、SellerID
+    //   （Batch #、Ref 按固定位数规范化，显示成什么都是同一个号）
+    identifierColumns: [0, 1, 2, 3, 4, 6, 11],
     onRow({ rowNumber, cells, extraColumn }) {
       const problems = [];
       if (extraColumn !== null) problems.push(extraColumnProblem(extraColumn));

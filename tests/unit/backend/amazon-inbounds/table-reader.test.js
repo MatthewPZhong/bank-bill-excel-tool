@@ -16,6 +16,7 @@ const XLSX = require('xlsx');
 const { LINK_HEADERS, MAX_DATA_ROWS, RAW_HEADERS } = require('../../../../src/backend/amazon-inbounds/definitions');
 const { parseLinkFile, parseRawFile } = require('../../../../src/backend/amazon-inbounds/table-reader');
 const { parseApprovedOnText } = require('../../../../src/backend/amazon-inbounds/values');
+const { findConditionalNumberFormatCells } = require('../../../../src/backend/amazon-inbounds/conditional-number-format');
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amazon-inbounds-reader-'));
@@ -166,6 +167,75 @@ test('标识列是数值：常规格式按数值写法读；带数字格式、�
   const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow()], { cells: { L2: { t: 'n', v: 7, z: '000' } } }));
   assert.equal(link.ok, false);
   assert.match(link.detailLines[0], /^第 2 行：Seller ID 是带数字格式的数值（显示为 007，实际值是 7）/);
+});
+
+// 给第一个工作表加一条条件格式（sqref 区域、差异格式的内容），差异格式写进样式表。
+async function addConditionalFormat(filePath, { sqref, dxf }) {
+  const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+  const styles = await zip.file('xl/styles.xml').async('string');
+  assert.ok(styles.includes('<dxfs count="0"/>'), '样式表里应有空的差异格式表');
+  zip.file('xl/styles.xml', styles.replace('<dxfs count="0"/>', `<dxfs count="1"><dxf>${dxf}</dxf></dxfs>`));
+  const sheet = await zip.file('xl/worksheets/sheet1.xml').async('string');
+  assert.ok(sheet.includes('</sheetData>'));
+  zip.file('xl/worksheets/sheet1.xml', sheet.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="${sqref}">`
+    + '<cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>'));
+  fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+  return filePath;
+}
+
+test('标识列的数值落在会改数字显示的条件格式里：显示的可能不是实际值，拒绝；条件格式不改数字格式、或不覆盖标识的照常读', async (t) => {
+  // release/v3.2.26 集成审查第 3 轮：条件格式把 123 显示成 000123 时，此前读入 123 并写进结果表的收款标识
+  const dir = tempDir(t);
+  const PADDED = '<numFmt numFmtId="164" formatCode="000000"/>';
+  const FILL_ONLY = '<fill><patternFill patternType="solid"><bgColor rgb="FFFFC7CE"/></patternFill></fill>';
+  const rawRows = () => [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123 }), rawRow({ seq: 2, statementNumber: 'ST002', amazonSellerId: 'SELLER002' })];
+
+  const padded = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'padded.xlsx', rawRows()), { sqref: 'C2:C3', dxf: PADDED }));
+  assert.equal(padded.ok, false);
+  assert.deepEqual(padded.detailLines, [
+    '第 2 行：Amazon SellerID 是数值，所在单元格设了会改变数字显示的条件格式，Excel 里看到的可能不是实际值，请把该单元格改成文本后再导入'
+  ]);
+
+  // 只改底色的条件格式、改数字格式但只覆盖金额列的条件格式：照常读入
+  const fill = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'fill.xlsx', rawRows()), { sqref: 'C2:C3', dxf: FILL_ONLY }));
+  assert.equal(fill.ok, true, JSON.stringify(fill));
+  assert.deepEqual(fill.rows.map((row) => row.amazonSellerId), ['123', 'SELLER002']);
+  const amount = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'amount.xlsx', rawRows()), { sqref: 'F2:F3', dxf: PADDED }));
+  assert.equal(amount.ok, true, JSON.stringify(amount));
+
+  // 标识是文本时不受条件格式影响
+  const text = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '123' })]), {
+    sqref: 'C2', dxf: PADDED
+  }));
+  assert.equal(text.ok, true, JSON.stringify(text));
+  assert.equal(text.rows[0].amazonSellerId, '123');
+
+  // 回导的关联表同样核对（Seller ID 列）
+  const link = await parseLinkFile(await addConditionalFormat(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 7 })]), {
+    sqref: 'L2', dxf: PADDED
+  }));
+  assert.equal(link.ok, false);
+  assert.match(link.detailLines[0], /^第 2 行：Seller ID 是数值，所在单元格设了会改变数字显示的条件格式/);
+});
+
+test('条件格式核对：工作表很大、分多段读入时照样找到 sheetData 之后的条件格式；读不到工作表时全部按无法确认返回', async (t) => {
+  const dir = tempDir(t);
+  const rows = [RAW_HEADER_ROW];
+  for (let index = 1; index <= 4000; index += 1) rows.push(rawRow({ seq: index, statementNumber: `ST${String(index).padStart(6, '0')}`, amazonSellerId: index }));
+  const filePath = await addConditionalFormat(writeXlsx(dir, 'large.xlsx', rows), {
+    sqref: 'C2:C4001', dxf: '<numFmt numFmtId="164" formatCode="000000"/>'
+  });
+  const sheetSize = (await (await JSZip.loadAsync(fs.readFileSync(filePath))).file('xl/worksheets/sheet1.xml').async('string')).length;
+  assert.ok(sheetSize > 512 * 1024, `工作表 XML 应超过一个读取分片：${sheetSize}`);
+  const cells = [{ rowNumber: 2, column: 2 }, { rowNumber: 4001, column: 2 }, { rowNumber: 4001, column: 5 }, { rowNumber: 4002, column: 2 }];
+  assert.deepEqual(await findConditionalNumberFormatCells(filePath, 'xl/worksheets/sheet1.xml', cells), {
+    cells: cells.slice(0, 2),
+    uncertain: false
+  });
+  assert.deepEqual(await findConditionalNumberFormatCells(filePath, 'xl/worksheets/missing.xml', cells.slice(0, 1)), {
+    cells: cells.slice(0, 1),
+    uncertain: true
+  });
 });
 
 test('金额：数值单元格里同一个数的 17 位写法照常读，带计算尾差的拒绝；文本超过 15 位有效数字的拒绝', async (t) => {

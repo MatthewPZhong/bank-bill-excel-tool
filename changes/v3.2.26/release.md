@@ -100,3 +100,32 @@
 自审另登记 B230（P3 · 已知问题）：开启应用后台加开机自启动后，Windows 关机 / 注销时 Electron 不发 `quit`，会话标记几乎每次残留，开机在 error 日志里记一条「上次运行未正常结束」。只写日志、不影响业务数据。
 
 验证：`single-date-filter.test.js` 22/22；文件读取、生成账单、拆分相关单测 1424 个，除误纳入的 `tests/unit/README.md` 外全部通过；AI助手解析、直连、对话单测 86/86；Amazon 读取单测 35/35；拆分、生成账单、单一日期、Amazon、AI助手、工具箱相关集成脚本 40 个全部通过（`statement-single-date-filter.js` 100/100、`statement-bill-split-fee-bill.js` 134/134、`ai-assistant-pipeline.js` 10/10、`amazon-inbounds-pipeline.js` 11/11）；`npx eslint src/` 通过。
+
+### 第 3 轮
+
+结果：P1 1 条、P2 1 条、P3 1 条，全部核实成立，全部修复。
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 | Amazon | 条件格式能给标识列的数值换数字格式（大于 0 时按 `000000` 显示，表里看到 `000123`），公共读取器只给出单元格自身的格式，原始表读入 `123` 并写进结果表的收款标识 | 成立：新用例在修复前失败 | 标识列（按 `readIdentifier` 读的列）出现数值单元格时，扫描完再按工作表的条件格式核对：判定复用 `file-service/readers.js` 的 `conditionalNumberFormatAreas`（与查重、余额校验同一口径，本轮新增导出），工作表只读 sheetData 之外的部分；落在会改数字格式的条件格式里、或条件格式核对不了的，整份拒绝并提示改成文本。原始表导入与关联表回导都核对；只改底色、或只覆盖金额列的条件格式不受影响。新文件 `src/backend/amazon-inbounds/conditional-number-format.js`。资金口径，B223 第 8 项补记、列入人工复核；spec R3、模块说明同步 |
+| P2 | Amazon | 确认令牌到期后只在签发下一枚时才清理：停在确认页不再操作（如主窗口隐藏到托盘），整批待写入的明细一直留在内存里 | 成立 | 每枚令牌签发时挂一个到期定时器（不让进程为它留着），到期即删；提交、放弃、被挤掉时撤掉定时器。定时器可注入，补用例；模块说明同步 |
+| P3 | 单一日期过滤 | 合并成净额的拆分行只带代表行的长数字标记：手续费子行的币种是读不准的长数字（如映射到 USD 的 19 位数值别名）时，合并前保留并提示，合并后同一行被去掉、没有提示 | 成立：按审查给的条件复现；新用例在修复前失败 | 合并时把各子行币种列的标记记到净额行的 Currency 上（与发生额来源的汇总方式相同），提示与保留结果和不合并时一致；spec §3.1 记一句 |
+
+验证：Amazon 读取单测 37/37、服务单测 34/34；`single-date-filter.test.js` 23/23；文件读取、生成账单、拆分、单一日期、Amazon 相关单测 1670 个全部通过；集成脚本 `amazon-inbounds-pipeline.js` 11/11、`statement-single-date-filter.js` 100/100、`statement-bill-split-fee-bill.js` 134/134、`statement-bill-split-row-filter.js` 25/25、`statement-long-number-precision.js` 32/32、`statement-balance-check.js` 86/86、`statement-duplicate-row-filter.js` 30/30、`statement-generation-pipeline.js` 45/45；`npx eslint src/`、`node scripts/check-architecture.js` 通过。条件格式核对另用临时文件实测：sheetData 之后 15MB 照常判断、超过 16MB 与找不到 sheetData 时按无法确认处理，均不卡住。
+
+## 最终自审
+
+范围：六次合并的冲突处理（`git show --remerge-diff` 逐个复核）、两个以上模块同时改动的共享文件、模块之间的相互影响，以及三轮集成审查的修复本身。
+
+结论：除下面登记的 B230 外，没有发现需要修改的问题。
+
+- 冲突处理：`src/main.js` 的 `electron` 导入取并集；平盘专用的 `INPUT_STRUCTURES` 导入随平盘清空去掉，当前代码没有残留引用（Amazon 分支里的 3 处与 v3.2.25 相同，都属平盘）。存档「取消进行中任务」清单、设置弹窗的存档模块筛选、`AGENTS.md`、`src/renderer/README.md` 的合并结果正确。
+- 共享文件：`preload.js`、`main.js`、`renderer.js`、`app-settings.js`、`task-policy-registry.js`、`database.js` 里没有重复的对象键（lint 只开 `no-undef`，查不出这一类，另用脚本按语法树扫过）。两个新迁移（模板的单一日期过滤列、Amazon 台账表）都已接入启动迁移，且可重复执行。主模块清单（`settings-repository.js` 的 `ALL_MODULE_IDS` 与 `renderer.js` 的 `MODULES`）一致。
+- 模块之间：
+  - 深色模式调度会给所有窗口刷背景色，AI助手浮窗已在自身屏蔽，透明窗口不会被刷成不透明。
+  - 平盘旧库清理在主库初始化之后、任何存档与恢复入口之前；平盘导入暂存目录在存档中心初始化（含遗留终态通知重放）之后才删。
+  - 单一日期过滤在 Billflow 自动化里有单独的审计记录，任务失败时也写明去掉了哪些行。
+  - Amazon 的样式取深色模式的颜色变量，深色模式与动态背景下不会出现整块白底。
+  - 托盘常驻加开机自启动后的关机日志噪音，登记 B230。
+- 三轮修复本身：逐段复读了差异。第 1 轮的数值标识拦截在第 2 轮收窄过一次；第 3 轮的条件格式核对另实测了读取上限与缺 sheetData 的分支，提前停止读取时底层 zip 读取流随之销毁，关闭不会卡住。
+- 发布说明需写明：Amazon Inbounds单管理默认不启用（新老用户相同，与其他非默认模块一致），要在设置的模块启用列表里勾选。

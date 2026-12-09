@@ -143,7 +143,10 @@ function createAmazonInboundsService({
   now = () => new Date(),
   fileSystem = fs.promises,
   // 导出的文件再导入时的上限（文件体积、单元格内容总量），与读取端一致；测试里换成小值。
-  importLimits = {}
+  importLimits = {},
+  // 令牌到期释放用的定时器；测试里换成可手动触发的。
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout
 } = {}) {
   const rawImportLimit = importLimits.rawFileBytes ?? MAX_FILE_BYTES;
   const linkImportLimit = importLimits.linkFileBytes ?? LINK_MAX_FILE_BYTES;
@@ -151,21 +154,40 @@ function createAmazonInboundsService({
   const linkContentLimit = importLimits.linkContentUnits ?? LINK_MAX_CONTENT_UNITS;
   if (!store) throw new Error('Amazon Inbounds单管理服务缺少主库');
   const tokens = new Map();
+  // 各令牌的到期定时器：到期即删掉令牌连同它带着的待写入明细（release/v3.2.26 集成审查第 3 轮）。
+  //   此前只在签发下一枚令牌时清理，停在确认页不再操作（如主窗口隐藏到托盘）时整批明细一直留在内存里，直到退出。
+  const tokenTimers = new Map();
   // 本次打开软件后最近一次成功制单的运行 id；导入新的原始表后清空，【导出文件】随之不可用。
   let lastRunId = null;
+
+  function dropToken(key) {
+    const timer = tokenTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeoutFn(timer);
+      tokenTimers.delete(key);
+    }
+    tokens.delete(key);
+  }
 
   function pruneTokens() {
     const cutoff = now().getTime() - TOKEN_TTL_MS;
     for (const [token, entry] of tokens) {
-      if (entry.createdAt < cutoff) tokens.delete(token);
+      if (entry.createdAt < cutoff) dropToken(token);
     }
-    while (tokens.size >= MAX_PENDING_TOKENS) tokens.delete(tokens.keys().next().value);
+    while (tokens.size >= MAX_PENDING_TOKENS) dropToken(tokens.keys().next().value);
   }
 
   function issueToken(type, payload) {
     pruneTokens();
     const token = crypto.randomUUID();
     tokens.set(token, { ...payload, type, createdAt: now().getTime() });
+    const timer = setTimeoutFn(() => {
+      tokenTimers.delete(token);
+      tokens.delete(token);
+    }, TOKEN_TTL_MS);
+    // 不为等令牌到期而让进程留着
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    tokenTimers.set(token, timer);
     return token;
   }
 
@@ -174,7 +196,7 @@ function createAmazonInboundsService({
     const key = String(token || '');
     const entry = tokens.get(key);
     if (!entry || entry.type !== type) return null;
-    tokens.delete(key);
+    dropToken(key);
     return entry.createdAt < now().getTime() - TOKEN_TTL_MS ? null : entry;
   }
 
@@ -300,7 +322,7 @@ function createAmazonInboundsService({
   }
 
   function discardToken(token) {
-    tokens.delete(String(token || ''));
+    dropToken(String(token || ''));
     return { status: 'success' };
   }
 

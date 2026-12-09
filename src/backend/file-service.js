@@ -1672,6 +1672,12 @@ function buildMappedRows({
       const mergedRowArray = representative.rowArray.slice();
       const creditTargetIndex = orderedTargetFields.indexOf('Credit Amount');
       const debitTargetIndex = orderedTargetFields.indexOf('Debit Amount');
+      // 各子行币种列读到的长数字（release/v3.2.26 集成审查第 3 轮）：合并要求组内币种一致，任一子行的币种读不准，
+      //   净额行的币种同样读不准，记到净额行的 Currency 上（此前只跟随代表行，手续费子行的币种读不准时不提示，单一日期过滤照常去掉）
+      const currencyTargetIndex = orderedTargetFields.indexOf('Currency');
+      const memberCurrencyCells = (member) => (currencyTargetIndex >= 0 && member.cellsByTarget instanceof Map
+        ? member.cellsByTarget.get(currencyTargetIndex)
+        : null);
       const netString = sanitizeAmountValue(String(Math.abs(net)));
       if (creditTargetIndex >= 0) {
         mergedRowArray[creditTargetIndex] = net > 0 ? netString : '';
@@ -1692,18 +1698,28 @@ function buildMappedRows({
         sourceRowNumber: representative.sourceRowNumber,
         // v3.2.21 B112：合并行的发生额是组内各子行的净额，汇总各子行发生额读到的来源；其余字段沿用代表行
         unverifiedCells: groupRows.reduce(
-          (cells, member) => mergeCellMap(member.amountCells, cells),
+          (cells, member) => mergeCellMap(memberCurrencyCells(member), mergeCellMap(member.amountCells, cells)),
           mergeCellMap(representative.unverifiedCells, new Map())
         ),
-        // 按目标列：代表行各列的来源，发生额两列另加组内各子行发生额的来源
+        // 按目标列：代表行各列的来源，发生额两列另加组内各子行发生额的来源，币种列另加组内各子行币种的来源
         cellsByTarget: representative.cellsByTarget instanceof Map
-          ? [creditTargetIndex, debitTargetIndex].filter((index) => index >= 0).reduce((byTarget, index) => {
-            byTarget.set(index, groupRows.reduce(
-              (cells, member) => mergeCellMap(member.amountCells, cells),
-              mergeCellMap(byTarget.get(index), new Map())
-            ));
+          ? (() => {
+            const byTarget = [creditTargetIndex, debitTargetIndex].filter((index) => index >= 0).reduce((targets, index) => {
+              targets.set(index, groupRows.reduce(
+                (cells, member) => mergeCellMap(member.amountCells, cells),
+                mergeCellMap(targets.get(index), new Map())
+              ));
+              return targets;
+            }, new Map(representative.cellsByTarget));
+            if (currencyTargetIndex >= 0) {
+              const currencyCells = groupRows.reduce(
+                (cells, member) => mergeCellMap(memberCurrencyCells(member), cells),
+                mergeCellMap(byTarget.get(currencyTargetIndex), new Map())
+              );
+              if (currencyCells.size) byTarget.set(currencyTargetIndex, currencyCells);
+            }
             return byTarget;
-          }, new Map(representative.cellsByTarget))
+          })()
           : null,
         currencyFromSplitRow: representative.currencyFromSplitRow,
         splitCurrencySourceField: representative.splitCurrencySourceField,

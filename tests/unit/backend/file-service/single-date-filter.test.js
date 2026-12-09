@@ -422,3 +422,71 @@ test('.xls 文本账号：编码读坏的也不可靠；拆分行按自己的币
   assert.deepEqual(plan(map(other)), [[], []]);
   assert.deepEqual(plan(map(write('same.xls', [['123', 'USD', '20261201', '9', '', '']]))), [[], [2]]);
 });
+
+test('本金与手续费合并成净额：手续费子行的币种是读不准的长数字时，净额行同样提示、不去掉（与不合并时一致）', async (t) => {
+  // release/v3.2.26 集成审查第 3 轮：合并行的长数字标记此前只跟随代表行，手续费子行币种列的标记丢失，净额照常被去掉
+  const JSZip = require('jszip');
+  const XLSX = require('xlsx');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'single-date-merged-long-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const headers = ['Account', 'Ccy', 'Date', 'In', 'Out', 'FeeCcy'];
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    headers,
+    ['AB1', 'USD', '20261201', 100, 10, 1111],
+    ['AB1', 'USD', '20261202', 5, 1, 'USD']
+  ]), 'Sheet1');
+  const zip = await JSZip.loadAsync(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml').async('string');
+  assert.ok(sheetXml.includes('<v>1111</v>'));
+  // 文件里只存了近似值（指数写法），读不出原来的 19 位数字
+  zip.file('xl/worksheets/sheet1.xml', sheetXml.replace('<v>1111</v>', '<v>6.2220212345678899E+18</v>'));
+  const filePath = path.join(dir, 'merged.xlsx');
+  fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+  const splitRowOf = (overrides) => ({
+    seqNo: 1, rowStatus: 'completed', currencySourceField: 'Ccy', creditSourceField: '', debitSourceField: '',
+    amountSourceField: '', mergedGroupSeq: null, isFeeBill: false, ...overrides
+  });
+  const generate = (merged) => {
+    const rows = buildMappedRows({
+      inputFilePath: filePath,
+      orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Credit Amount', 'Debit Amount'],
+      mappingByField: { MerchantId: 'Account', Currency: 'Ccy', BillDate: 'Date', 'Credit Amount': 'In', 'Debit Amount': 'Out' },
+      expectedSourceHeaders: headers,
+      // 按字段值过滤账单时拆分行的币种按币种映射表规范化：手续费的 19 位数值别名映射到 USD，才能与本金合并
+      currencyMappings: [{ englishCode: 'USD', aliases: ['6222021234567890000'] }],
+      billSplitMerge: {
+        enabled: true,
+        reuseModuleMapping: true,
+        billSplitMappingByTargetField: {},
+        billSplitRows: [
+          splitRowOf({ seqNo: 1, creditSourceField: 'In', mergedGroupSeq: merged ? 1 : null }),
+          splitRowOf({ seqNo: 2, currencySourceField: 'FeeCcy', debitSourceField: 'Out', mergedGroupSeq: merged ? 1 : null })
+        ],
+        billSplitAmountRules: [],
+        signedAmountSourceField: '',
+        signedAmountTargetSeqNos: [],
+        byFieldAmountTargetSeqNos: [],
+        feeAmountFormula: null,
+        rowFilterRules: [{ seq: 1, conditions: [{ field: 'Account', op: '等于', value: 'AB1' }] }]
+      },
+      singleDateFilter: () => true
+    });
+    rows.singleDateFilter = { bankName: '测试银行', usesBalance: true, droppedRows: [] };
+    return rows;
+  };
+  const longNumberCells = (rows) => rows.issues
+    .filter((issue) => issue.type === 'long-number-unverified')
+    .map((issue) => [issue.rowNumber, issue.cells.map((cell) => [cell.sourceField, cell.targetFields])]);
+  const planOf = (rows) => scanSingleDateRows([{ filePath, detailRows: rows }], {
+    hasBalance: ({ billDate }) => billDate === '2026-12-01'
+  }).dropPlan;
+
+  const separate = generate(false);
+  assert.deepEqual(longNumberCells(separate), [[2, [['FeeCcy', ['Currency']]]]]);
+  assert.deepEqual(planOf(separate), [[]]);
+  const merged = generate(true);
+  assert.deepEqual(merged.slice(1).map((cells) => cells.slice(1)), [['USD', '20261201', '90', ''], ['USD', '20261202', '4', '']]);
+  assert.deepEqual(longNumberCells(merged), [[2, [['FeeCcy', ['Currency']]]]], '净额行的币种同样提示读不准');
+  assert.deepEqual(planOf(merged), [[]], '净额那一行不去掉');
+});
