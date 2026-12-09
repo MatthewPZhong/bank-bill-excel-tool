@@ -1435,12 +1435,24 @@ class ArchiveStorageRootManager {
     }
   }
 
+  _ownsSelection(selection, selectionToken, caller) {
+    return Boolean(selection)
+      && typeof selectionToken === 'string'
+      && selectionToken === selection.token
+      && selection.callerId === String(caller.senderId || 'internal');
+  }
+
+  // 【取消】或关闭弹窗时撤销本窗口尚未提交的选择；只清内存，不写设置或目录记忆。
+  discardStorageSelection(selectionToken, caller = {}) {
+    if (this._ownsSelection(this.storageSelection, selectionToken, caller)) {
+      this.storageSelection = null;
+    }
+    return { status: 'success' };
+  }
+
   async commitStorageSelection(selectionToken, caller = {}) {
     const selection = this.storageSelection;
-    if (!selection
-        || typeof selectionToken !== 'string'
-        || selectionToken !== selection.token
-        || selection.callerId !== String(caller.senderId || 'internal')) {
+    if (!this._ownsSelection(selection, selectionToken, caller)) {
       return {
         status: 'failed',
         code: 'ARCHIVE_STORAGE_SELECTION_INVALID',

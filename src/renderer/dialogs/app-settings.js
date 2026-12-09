@@ -295,6 +295,10 @@ function createArchiveCenterPreviewApi() {
       previewStorageSelection = { selectionToken: `preview-${Date.now()}`, storageRoot };
       return { status: 'success', storageRoot, sameAsCurrent: storageRoot === storagePath, selectionToken: previewStorageSelection.selectionToken };
     },
+    async discardStorageSelection(selectionToken) {
+      if (previewStorageSelection?.selectionToken === selectionToken) previewStorageSelection = null;
+      return { status: 'success' };
+    },
     async changeStorageLocation(selectionToken) {
       if (!previewStorageSelection || previewStorageSelection.selectionToken !== selectionToken) {
         return { status: 'failed', code: 'ARCHIVE_STORAGE_SELECTION_INVALID', message: '所选存档位置已失效，请点击【变更】重新选择' };
@@ -977,18 +981,26 @@ function createAppUpdateSettingsDialog(options = {}) {
     updateStorageDialogControls();
   }
 
+  // 本弹窗正在保存，或 Main 报告迁移正在进行（如迁移中刷新页面后重新打开）时都不能关闭；
+  //   旧位置清理待重试不算正在迁移，可以退出。
+  function storageDialogCloseBlocked(view = archiveState.storageDialog) {
+    if (!view) return false;
+    return view.busy === 'saving' || archiveState.storageMigration?.status === 'running';
+  }
+
   function updateStorageDialogControls() {
     const view = archiveState.storageDialog;
     if (!view) return;
     const migration = archiveState.storageMigration || {};
     const locked = migration.status === 'running' || migration.phase === 'cleanup-pending';
     const busy = view.busy;
-    view.selectButton.disabled = busy || !view.loaded || locked;
+    view.selectButton.disabled = Boolean(busy) || !view.loaded || locked;
     // 是否同一位置由 Main 按目录身份判断（realpath、Windows 忽略大小写），不比较显示文本。
-    view.saveButton.disabled = busy || !view.loaded || locked || !view.selection || view.selection.sameAsCurrent;
+    view.saveButton.disabled = Boolean(busy) || !view.loaded || locked || !view.selection || view.selection.sameAsCurrent;
     view.saveButton.textContent = busy === 'saving' ? '变更中…' : '保存';
-    view.cancelButton.disabled = busy === 'saving';
-    view.closeButton.disabled = busy === 'saving';
+    const closeBlocked = storageDialogCloseBlocked(view);
+    view.cancelButton.disabled = closeBlocked;
+    view.closeButton.disabled = closeBlocked;
   }
 
   function showStorageDialogFeedback(message, tone = 'error') {
@@ -1017,13 +1029,13 @@ function createAppUpdateSettingsDialog(options = {}) {
         <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
       </div>
       <div class="archive-storage-dialog-body">
-        <label class="archive-storage-dialog-row">
-          <span class="archive-storage-dialog-label">现存地址</span>
-          <input class="mapping-text-input archive-storage-dialog-path" type="text" data-role="archive-storage-current" value="" placeholder="正在读取…" readonly spellcheck="false" />
-        </label>
         <div class="archive-storage-dialog-row">
-          <label class="archive-storage-dialog-label" for="archiveStorageTargetPath">变更地址</label>
-          <input id="archiveStorageTargetPath" class="mapping-text-input archive-storage-dialog-path" type="text" data-role="archive-storage-target" value="" placeholder="点击右侧【变更】选择文件夹" readonly spellcheck="false" />
+          <span class="archive-storage-dialog-label" id="archiveStorageCurrentLabel">现存地址</span>
+          <div class="mapping-text-input archive-storage-dialog-path" data-role="archive-storage-current" role="textbox" aria-readonly="true" aria-labelledby="archiveStorageCurrentLabel" tabindex="0" data-placeholder="正在读取…"></div>
+        </div>
+        <div class="archive-storage-dialog-row">
+          <span class="archive-storage-dialog-label" id="archiveStorageTargetLabel">变更地址</span>
+          <div class="mapping-text-input archive-storage-dialog-path" data-role="archive-storage-target" role="textbox" aria-readonly="true" aria-labelledby="archiveStorageTargetLabel" tabindex="0" data-placeholder="点击右侧【变更】选择文件夹"></div>
           <button class="secondary-btn small" type="button" data-action="select-archive-storage" disabled>变更</button>
         </div>
         <p class="archive-center-settings-note" data-role="archive-storage-migration" aria-live="polite" hidden></p>
@@ -1041,6 +1053,7 @@ function createAppUpdateSettingsDialog(options = {}) {
       loaded: false,
       // Main 返回的选择凭证；【保存】只提交凭证，迁移目标由 Main 取回原始路径，地址栏只负责显示。
       selection: null,
+      currentRoot: '',
       currentInput: card.querySelector('[data-role="archive-storage-current"]'),
       targetInput: card.querySelector('[data-role="archive-storage-target"]'),
       selectButton: card.querySelector('[data-action="select-archive-storage"]'),
@@ -1053,29 +1066,60 @@ function createAppUpdateSettingsDialog(options = {}) {
     const ownsView = () => archiveState.storageDialog === view && storageOverlay.isConnected && archiveDialogAlive();
     const closeView = (outcome = { status: 'cancelled', reason: 'cancel' }) => modalBridge.closeModal(storageOverlay, outcome);
 
-    function setPath(input, value) {
-      input.value = value;
-      input.title = value;
+    // 地址栏用 textContent 原样显示路径（目录名含换行时也不丢字符），可选中复制；不用 input，避免浏览器去掉换行。
+    function setPath(field, value) {
+      field.textContent = value;
+      field.title = value;
     }
 
-    async function loadCurrent() {
+    // 撤销 Main 中尚未提交的选择（换选、作废或关闭弹窗时）；只清内存，失败不影响界面。
+    function discardSelection() {
+      const selection = view.selection;
+      view.selection = null;
+      if (!selection) return;
+      Promise.resolve()
+        .then(() => {
+          const api = getArchiveCenterApi();
+          if (typeof api.discardStorageSelection === 'function') {
+            return api.discardStorageSelection(selection.selectionToken);
+          }
+          return null;
+        })
+        .catch(() => {});
+    }
+
+    function clearTarget() {
+      discardSelection();
+      setPath(view.targetInput, '');
+    }
+
+    // 从 Main 读取当前生效的存档位置与迁移状态；返回读到的位置，读取失败返回空串。
+    async function readCurrent({ reportError = true } = {}) {
       try {
         const result = await getArchiveCenterApi().getSettings();
-        if (!ownsView()) return;
+        if (!ownsView()) return '';
         const settings = readArchiveCenterPayload(result, 'settings', null, { allowDirectObject: true });
         const storageRoot = String(settings?.storageRoot || '');
         if (!storageRoot) throw new Error('存档中心未返回当前存档位置');
+        view.currentRoot = storageRoot;
         setPath(view.currentInput, storageRoot);
         if (settings.storageMigration && typeof settings.storageMigration === 'object') {
           archiveState.storageMigration = { ...settings.storageMigration };
         }
         view.loaded = true;
+        return storageRoot;
       } catch (error) {
-        if (!ownsView()) return;
-        view.currentInput.placeholder = '-';
-        showStorageDialogFeedback(`当前存档位置读取失败：${archiveCenterErrorText(error, '未知错误')}`);
+        if (!ownsView()) return '';
+        if (!view.loaded) view.currentInput.dataset.placeholder = '-';
+        if (reportError) showStorageDialogFeedback(`当前存档位置读取失败：${archiveCenterErrorText(error, '未知错误')}`);
+        return '';
+      } finally {
+        if (ownsView()) renderStorageMigration();
       }
-      renderStorageMigration();
+    }
+
+    function loadCurrent() {
+      return readCurrent();
     }
 
     async function selectTarget() {
@@ -1089,6 +1133,7 @@ function createAppUpdateSettingsDialog(options = {}) {
         if (result?.status !== 'success' || !result.storageRoot || !result.selectionToken) {
           throw new Error(result?.message || '选择存档位置失败');
         }
+        // Main 只保留最近一次选择，新凭证已替换旧凭证，这里只换掉本地引用。
         view.selection = {
           selectionToken: String(result.selectionToken),
           sameAsCurrent: result.sameAsCurrent === true
@@ -1124,12 +1169,29 @@ function createAppUpdateSettingsDialog(options = {}) {
         failure = archiveCenterErrorText(error, '存档位置变更失败');
       }
       if (!ownsView()) return;
-      view.busy = '';
       if (failure) {
-        showStorageDialogFeedback(`存档位置变更失败：${failure}`);
+        // 失败不一定没切换（如已切到新位置但收尾记录写入失败），以 Main 的当前位置为准。
+        const shownRoot = view.currentRoot;
+        const effectiveRoot = await readCurrent({ reportError: false });
+        if (!ownsView()) return;
+        view.busy = '';
+        const selectionGone = result?.code === 'ARCHIVE_STORAGE_SELECTION_INVALID'
+          || result?.code === 'ARCHIVE_STORAGE_SELECTION_CHANGED';
+        if (effectiveRoot && shownRoot && effectiveRoot !== shownRoot) {
+          clearTarget();
+          showStorageDialogFeedback(`存档位置已切换到新位置，但变更未完全收尾：${failure}。请重启软件完成恢复。`);
+        } else if (!effectiveRoot) {
+          clearTarget();
+          showStorageDialogFeedback(`存档位置变更失败：${failure}。当前存档位置读取失败，请重新打开本窗口确认。`);
+        } else {
+          if (selectionGone) clearTarget();
+          showStorageDialogFeedback(`存档位置变更失败：${failure}`);
+        }
         renderStorageMigration();
         return;
       }
+      view.busy = '';
+      view.selection = null;
       const cleanupPending = result.status === 'partial';
       closeView({ status: 'submitted', value: result });
       showArchiveFeedback(result.message || '存档位置已变更', cleanupPending ? 'error' : 'success');
@@ -1146,9 +1208,11 @@ function createAppUpdateSettingsDialog(options = {}) {
     });
 
     modalBridge.registerModal(storageOverlay, {
-      canClose: () => view.busy !== 'saving',
+      canClose: () => !storageDialogCloseBlocked(view),
       initialFocus: () => view.cancelButton,
       onDispose: () => {
+        // 放弃本次变更时撤销 Main 中尚未提交的选择凭证。
+        discardSelection();
         if (archiveState.storageDialog === view) archiveState.storageDialog = null;
       }
     });
@@ -1769,7 +1833,7 @@ function createAppUpdateSettingsDialog(options = {}) {
     return !themeController?.getSnapshot().saving
       && !archiveState.settingsLoading && !archiveState.retentionSaving
       && !archiveState.retentionPendingIntent
-      && archiveState.storageDialog?.busy !== 'saving'
+      && !storageDialogCloseBlocked()
       && !linkedRetentionBusy()
       // v3.2.25：自动化「启用」保存未返回时不关闭设置
       && !(aiSettingsView && aiSettingsView.isBusy())

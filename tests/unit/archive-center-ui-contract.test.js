@@ -203,6 +203,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       ['retryBatch', 'archive-center:retry-batch'],
       ['getSettings', 'archive-center:get-settings'],
       ['selectStorageLocation', 'archive-center:select-storage-location'],
+      ['discardStorageSelection', 'archive-center:discard-storage-selection'],
       ['changeStorageLocation', 'archive-center:change-storage-location'],
       ['setRetentionDays', 'archive-center:set-retention-days'],
       ['setModuleRetentionDays', 'archive-center:set-module-retention-days'],
@@ -297,8 +298,11 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const source = renderer.slice(start, end);
     assert.match(
       source,
-      /<span class="archive-storage-dialog-label">现存地址<\/span>\s*<input[^>]*data-role="archive-storage-current"[^>]*readonly[\s\S]*?>变更地址<\/label>\s*<input[^>]*data-role="archive-storage-target"[^>]*readonly[^>]*\/>\s*<button[^>]*data-action="select-archive-storage"[^>]*>变更<\/button>/
+      /现存地址<\/span>\s*<div[^>]*data-role="archive-storage-current"[^>]*aria-readonly="true"[^>]*><\/div>[\s\S]*?>变更地址<\/span>\s*<div[^>]*data-role="archive-storage-target"[^>]*aria-readonly="true"[^>]*><\/div>\s*<button[^>]*data-action="select-archive-storage"[^>]*>变更<\/button>/
     );
+    // 地址栏不用单行 input（会去掉目录名里的换行），用 textContent 原样显示。
+    assert.doesNotMatch(source, /<input[^>]*data-role="archive-storage-/);
+    assert.match(source, /field\.textContent = value;\s*field\.title = value;/);
     assert.match(
       source,
       /<div class="dialog-actions right">\s*<button class="secondary-btn small" type="button" data-action="cancel">取消<\/button>\s*<button class="primary-btn small" type="button" data-action="save" disabled>保存<\/button>\s*<\/div>/
@@ -308,15 +312,18 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     // 【保存】只提交 Main 发的选择凭证，不从地址栏读回路径。
     assert.match(source, /getArchiveCenterApi\(\)\.changeStorageLocation\(selectionToken\)/);
     assert.doesNotMatch(source, /targetInput\.value\s*;/);
-    assert.match(source, /canClose: \(\) => view\.busy !== 'saving'/);
+    assert.match(source, /canClose: \(\) => !storageDialogCloseBlocked\(view\)/);
+    // 关闭弹窗即撤销 Main 中尚未提交的选择凭证。
+    assert.match(source, /onDispose: \(\) => \{[\s\S]*?discardSelection\(\);/);
+    assert.match(source, /api\.discardStorageSelection\(selection\.selectionToken\)/);
     assert.match(source, /modalBridge\.pushModal\(settingsHandle, storageOverlay\)/);
     // 【取消】/× 只关闭弹窗；只有 saveTarget 调用迁移。
     assert.match(source, /action === 'cancel' \|\| action === 'close'\) closeView\(\)/);
     assert.equal((source.match(/changeStorageLocation\(/g) || []).length, 1);
-    assert.match(renderer, /view\.saveButton\.disabled = busy \|\| !view\.loaded \|\| locked \|\| !view\.selection \|\| view\.selection\.sameAsCurrent/);
-    assert.match(renderer, /canCloseSettingsDialog[\s\S]*?archiveState\.storageDialog\?\.busy !== 'saving'/);
+    // 【保存】可用条件与迁移中不可关闭由 renderer-lifecycle 的 app-settings 用例按交互验证。
+    assert.match(renderer, /canCloseSettingsDialog[\s\S]*?!storageDialogCloseBlocked\(\)/);
     assert.match(styles, /\.archive-storage-dialog-row\s*\{[\s\S]*?grid-template-columns:\s*64px minmax\(0, 1fr\) auto/);
-    assert.match(styles, /\.archive-storage-dialog-path\.mapping-text-input\s*\{[\s\S]*?text-overflow:\s*clip;[\s\S]*?user-select:\s*text/);
+    assert.match(styles, /\.archive-storage-dialog-path\.mapping-text-input\s*\{[\s\S]*?white-space:\s*pre-wrap;[\s\S]*?user-select:\s*text/);
     assert.match(
       main,
       /archive-center:select-storage-location',\s*'选择存档位置',\s*\(event\) => callArchiveCenter\('selectStorageLocation', \{ senderId: event\.sender\.id \}\)/
@@ -410,7 +417,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.doesNotMatch(renderer, /querySelector\('\[data-role="archive-stat-(?:runs|latest)"\]'\)/);
     assert.doesNotMatch(styles, /archive-center-stat-grid/);
     assert.doesNotMatch(styles, /archive-center-storage-labels/);
-    assert.match(renderer, /input\.title = value/);
+    assert.match(renderer, /field\.title = value/);
     assert.doesNotMatch(renderer, /archive-(?:unique|logical)|archive-stat-files|archive-storage-meter/);
     assert.doesNotMatch(renderer, />唯一文件<|>逻辑文件<|>文件引用</);
     assert.doesNotMatch(renderer, /archive-template-policies|setTemplateExcluded|listTemplatePolicies/);

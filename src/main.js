@@ -6224,6 +6224,9 @@ function registerArchiveCenterHandlers() {
     '选择存档位置',
     (event) => callArchiveCenter('selectStorageLocation', { senderId: event.sender.id })
   );
+  ipcMain.handle('archive-center:discard-storage-selection', (event, selectionToken) => {
+    return callArchiveCenter('discardStorageSelection', selectionToken, { senderId: event.sender.id });
+  });
   archiveCenterMutationIpcHandle('archive-center:change-storage-location',
     '变更存档位置',
     (event, selectionToken) => {

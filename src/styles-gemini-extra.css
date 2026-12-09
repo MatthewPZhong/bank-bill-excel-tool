@@ -672,14 +672,23 @@ td .muted { color: var(--muted); }
   font-weight: 600;
   white-space: nowrap;
 }
+/* 地址栏是只读文本块：原样显示路径（目录名里的换行也保留），长路径折行，可选中复制。 */
 .archive-storage-dialog-path.mapping-text-input {
   min-width: 0;
-  height: 38px;
+  height: auto;
+  min-height: 38px;
+  padding: 9px 14px;
   font-size: 13px;
-  text-overflow: clip;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   user-select: text;
+  cursor: text;
 }
-.archive-storage-dialog-path[readonly] { cursor: text; }
+.archive-storage-dialog-path:empty::before {
+  content: attr(data-placeholder);
+  color: var(--dim, #8a919c);
+}
 .archive-storage-dialog-body .archive-center-settings-note,
 .archive-storage-dialog-body .archive-center-feedback { margin: 0; }
 .archive-center-icon-button {

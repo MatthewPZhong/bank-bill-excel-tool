@@ -791,6 +791,10 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
       calls.push(`select-storage:${caller.senderId}`);
       return { status: 'success', storageRoot: '/picked/archive-root', sameAsCurrent: false, selectionToken: 'token-1' };
     },
+    discardStorageSelection(selectionToken, caller) {
+      calls.push(`discard-storage:${selectionToken}:${caller.senderId}`);
+      return { status: 'success' };
+    },
     async commitStorageSelection(selectionToken, caller) {
       calls.push(`commit-storage:${selectionToken}:${caller.senderId}`);
       return { status: 'success', message: '存档位置已变更' };
@@ -821,7 +825,8 @@ test('存储根 manager 先于 service 初始化，设置/变更透传且 mainte
   });
   assert.equal((await controller.selectStorageLocation({ senderId: 5 })).selectionToken, 'token-1');
   assert.equal((await controller.changeStorageLocation('token-1', { senderId: 5 })).status, 'success');
-  assert.deepEqual(calls, ['manager-initialize', 'select-storage:5', 'commit-storage:token-1:5']);
+  assert.deepEqual(controller.discardStorageSelection('token-1', { senderId: 5 }), { status: 'success' });
+  assert.deepEqual(calls, ['manager-initialize', 'select-storage:5', 'commit-storage:token-1:5', 'discard-storage:token-1:5']);
 
   const created = await controller.sink.createBatch({
     moduleId: 'bank-statement',

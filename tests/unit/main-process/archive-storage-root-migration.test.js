@@ -407,6 +407,26 @@ test('【保存】凭有效凭证迁移到 Main 记下的原始路径，成功�
   }
 });
 
+test('【取消】撤销本窗口未提交的选择：别的窗口或旧凭证撤不掉，撤销后凭证不能再提交', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await current.manager.selectStorageLocation({ senderId: 4 });
+    assert.deepEqual(current.manager.discardStorageSelection(selected.selectionToken, { senderId: 9 }), { status: 'success' });
+    assert.deepEqual(current.manager.discardStorageSelection('other-token', { senderId: 4 }), { status: 'success' });
+    assert.ok(current.manager.storageSelection, '别的窗口或不匹配的凭证不能撤销本次选择');
+    assert.deepEqual(current.manager.discardStorageSelection(selected.selectionToken, { senderId: 4 }), { status: 'success' });
+    const result = await current.manager.commitStorageSelection(selected.selectionToken, { senderId: 4 });
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.equal(current.manager.isMaintenanceRequested(), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+  } finally {
+    current.close();
+  }
+});
+
 test('选择与保存之间目录被替换时拒绝迁移并作废凭证', async () => {
   const current = await createFixture();
   try {
@@ -911,6 +931,13 @@ test('pre-switch 失败释放维护锁后仍拒绝新删除，恢复收口后才
 
     assert.equal(current.manager.isMaintenanceRequested(), false);
     assert.equal(await current.manager.hasUnresolvedMigration(), true);
+    // 【变更地址】：迁移记录未收口时，点【变更】直接告知，不先弹系统选目录框。
+    let dialogOpened = false;
+    const originalShowOpenDialog = current.manager.showOpenDialog;
+    current.manager.showOpenDialog = async () => { dialogOpened = true; return { canceled: true, filePaths: [] }; };
+    assert.equal((await current.manager.selectStorageLocation()).code, 'ARCHIVE_STORAGE_MIGRATION_PENDING');
+    assert.equal(dialogOpened, false);
+    current.manager.showOpenDialog = originalShowOpenDialog;
     await assert.rejects(current.manager.assertDeleteAllowed(), { code: 'ARCHIVE_STORAGE_MIGRATION_PENDING' });
     const lease = await current.manager.beginEntryMaintenance();
     assert.equal(lease.acquired, true);

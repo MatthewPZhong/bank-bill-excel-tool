@@ -182,6 +182,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('vccFinancialOp:task:cancel', 'cancel-active-task'),
   createExcludePolicy('archive-center:change-storage-location', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:delete-batch', 'archive-center-maintenance'),
+  createExcludePolicy('archive-center:discard-storage-selection', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:open-file', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:retry-batch', 'archive-center-maintenance'),
   createExcludePolicy('archive-center:retry-delete-cleanup-job', 'archive-center-maintenance'),

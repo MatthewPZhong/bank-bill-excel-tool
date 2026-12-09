@@ -2105,6 +2105,11 @@ class ArchiveCenterController {
     return this.storageRootManager.selectStorageLocation(caller);
   }
 
+  discardStorageSelection(selectionToken, caller = {}) {
+    if (!this.storageRootManager) return { status: 'success' };
+    return this.storageRootManager.discardStorageSelection(selectionToken, caller);
+  }
+
   // 只接受本窗口【变更】时拿到的选择凭证；迁移目标由 Main 按凭证取回，不接受渲染层传来的路径。
   async changeStorageLocation(selectionToken, caller = {}) {
     if (!this.storageRootManager) {
