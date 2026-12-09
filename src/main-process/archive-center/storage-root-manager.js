@@ -1392,6 +1392,14 @@ class ArchiveStorageRootManager {
     const busy = this._changeBusyResult();
     if (busy) return busy;
     try {
+      // 上次迁移未收口时同进程不能再迁移，在弹系统框前就告知，保存时仍会复查。
+      if (await this._readJournal()) {
+        return {
+          status: 'busy',
+          code: 'ARCHIVE_STORAGE_MIGRATION_PENDING',
+          message: '上一次存档位置变更尚未收口，请重启软件恢复后再试'
+        };
+      }
       const storageRoot = await this._selectTarget();
       if (!storageRoot) return { status: 'cancelled' };
       const realTarget = await this._existingRoot(storageRoot, true);
@@ -1401,11 +1409,29 @@ class ArchiveStorageRootManager {
       this.storageSelection = {
         token: selectionToken,
         storageRoot,
+        realTarget,
+        identity: await this._directoryIdentity(realTarget),
         callerId: String(caller.senderId || 'internal')
       };
       return { status: 'success', storageRoot, sameAsCurrent, selectionToken };
     } catch (error) {
       return publicFailure(error);
+    }
+  }
+
+  async _directoryIdentity(rootDir) {
+    const stat = await readIdentityStat(this.fs, rootDir);
+    return `${identityInteger(stat.dev)}:${identityInteger(stat.ino)}`;
+  }
+
+  // 选择与保存之间目录可能被换掉（如移动盘卸载后挂载点变成本机空目录），按实际目录身份核对。
+  async _selectionStillSameDirectory(selection) {
+    try {
+      const realTarget = await this._existingRoot(selection.storageRoot, true);
+      return comparablePath(realTarget) === comparablePath(selection.realTarget)
+        && await this._directoryIdentity(realTarget) === selection.identity;
+    } catch (_error) {
+      return false;
     }
   }
 
@@ -1419,6 +1445,15 @@ class ArchiveStorageRootManager {
         status: 'failed',
         code: 'ARCHIVE_STORAGE_SELECTION_INVALID',
         message: '所选存档位置已失效，请点击【变更】重新选择',
+        retryable: false
+      };
+    }
+    if (!await this._selectionStillSameDirectory(selection)) {
+      if (this.storageSelection === selection) this.storageSelection = null;
+      return {
+        status: 'failed',
+        code: 'ARCHIVE_STORAGE_SELECTION_CHANGED',
+        message: '所选文件夹已变化或不可用，请点击【变更】重新选择',
         retryable: false
       };
     }

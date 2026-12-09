@@ -407,6 +407,25 @@ test('【保存】凭有效凭证迁移到 Main 记下的原始路径，成功�
   }
 });
 
+test('选择与保存之间目录被替换时拒绝迁移并作废凭证', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await current.manager.selectStorageLocation();
+    fs.rmSync(current.targetRoot, { recursive: true, force: true });
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const result = await current.manager.commitStorageSelection(selected.selectionToken);
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_CHANGED', JSON.stringify(result));
+    assert.equal((await current.manager.commitStorageSelection(selected.selectionToken)).code,
+      'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+  } finally {
+    current.close();
+  }
+});
+
 test('【保存】缺少目标或给相对路径时直接拒绝，不申请维护、不写 journal', async () => {
   const current = await createFixture();
   try {
