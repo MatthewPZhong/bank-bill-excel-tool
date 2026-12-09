@@ -49,26 +49,33 @@ function actionByKey(collection, actionKey) {
 
 // v3.2.20 下线业务OP数据核对（含 v327）、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验：
 //   manifest 由 67 action / 74 pair 收缩为 39 / 45，其余条目不变（证据 manifest-current 已按 --write 重算）。
-test('E13-G current manifest 以独立 39 action / 45 pair authority 达到六面 100% coverage', () => {
+// v3.2.26 平盘后端清空：删除 position:import（4 pair）与 position:export-run（2 pair），
+//   manifest 由 39 action / 45 pair 收缩为 37 / 39，runtime policy 25 → 23，六面 surface 234 → 222。
+test('E13-G current manifest 以独立 37 action / 39 pair authority 达到六面 100% coverage', () => {
   const current = harness();
   const result = validateActionCoverage(current.manifest, current);
-  assert.equal(CANONICAL_ACTION_KEYS.length, 39);
-  assert.equal(LEGACY_HANDLER_PAIRS.length, 45);
+  assert.equal(CANONICAL_ACTION_KEYS.length, 37);
+  assert.equal(LEGACY_HANDLER_PAIRS.length, 39);
+  assert.equal(CANONICAL_ACTION_KEYS.some((actionKey) => actionKey.startsWith('position:')), false);
+  assert.equal(
+    LEGACY_HANDLER_PAIRS.some(([, taskKey]) => taskKey.startsWith('position-reconciliation:')),
+    false
+  );
   assert.deepEqual(current.manifest.counts, {
-    actionCount: 39,
-    legacyPairCount: 45,
-    runtimePolicyCount: 25,
+    actionCount: 37,
+    legacyPairCount: 39,
+    runtimePolicyCount: 23,
     legacyOnlyCount: 12,
     platformCanaryCount: 2
   });
   assert.deepEqual(result, {
     valid: true,
-    actionCount: 39,
-    legacyPairCount: 45,
-    runtimePolicyCount: 25,
+    actionCount: 37,
+    legacyPairCount: 39,
+    runtimePolicyCount: 23,
     surfaceCount: 6,
-    coveredActionSurfaceCount: 234,
-    expectedActionSurfaceCount: 234,
+    coveredActionSurfaceCount: 222,
+    expectedActionSurfaceCount: 222,
     coveragePercent: 100
   });
   assert.equal(Object.isFrozen(current.manifest), true);
@@ -78,16 +85,17 @@ test('E13-G current manifest 以独立 39 action / 45 pair authority 达到六�
 test('Capability Inventory 与 Effective Production Strategy 分离，仅 rows 显式开启', () => {
   const current = harness();
   const snapshot = createEffectiveProductionStrategySnapshot(current);
+  // v3.2.26 平盘后端清空：action 39 → 37、implemented 25 → 23、legacy effective 38 → 36。
   assert.deepEqual(current.capabilityInventory.counts, {
-    actionCount: 39,
-    implementedCount: 25,
+    actionCount: 37,
+    implementedCount: 23,
     legacyOnlyCount: 12,
     platformCanaryCount: 2
   });
   assert.deepEqual(snapshot.counts, {
-    actionCount: 39,
+    actionCount: 37,
     productionEnabledCount: 1,
-    legacyEffectiveCount: 38
+    legacyEffectiveCount: 36
   });
   for (const action of snapshot.actions) {
     const enabled = action.actionKey === 'toolbox:split-rows';
@@ -105,24 +113,30 @@ test('Capability Inventory 与 Effective Production Strategy 分离，仅 rows �
   assert.equal(duplicateStrategy.featureFlag, false);
   assert.equal(duplicateStrategy.legacyAvailable, true);
 
-  const position = actionByKey(current.capabilityInventory, 'position:import');
-  const positionStrategy = actionByKey(snapshot, 'position:import');
-  assert.equal(position.capabilityMode, 'utility-process');
-  assert.equal(position.handlerRoute, 'legacy-main');
-  assert.equal(positionStrategy.effectiveMode, 'legacy');
-  assert.equal(positionStrategy.downgradeReason, 'PENDING_HUMAN_REVIEW');
+  // v3.2.26 平盘后端清空：原样例 position:import 已删，改用同样带专属降级原因的 new-account:generate。
+  const newAccount = actionByKey(current.capabilityInventory, 'new-account:generate');
+  const newAccountStrategy = actionByKey(snapshot, 'new-account:generate');
+  assert.equal(newAccount.capabilityMode, 'thread-single');
+  assert.equal(newAccount.handlerRoute, 'legacy-main');
+  assert.equal(newAccountStrategy.effectiveMode, 'legacy');
+  assert.equal(
+    newAccountStrategy.downgradeReason,
+    'E10-B Publisher and R3.2.3 Windows/manual gates not yet passed'
+  );
+  assert.equal(actionByKey(current.capabilityInventory, 'position:import'), undefined);
+  assert.equal(actionByKey(snapshot, 'position:export-run'), undefined);
 
   const validation = validateEffectiveProductionStrategySnapshot(snapshot, current);
   assert.deepEqual(validation, {
     valid: true,
-    actionCount: 39,
+    actionCount: 37,
     productionEnabledCount: 1,
-    legacyEffectiveCount: 38
+    legacyEffectiveCount: 36
   });
   assert.deepEqual(validateCapabilityInventory(current.capabilityInventory, current), {
     valid: true,
-    actionCount: 39,
-    implementedCount: 25,
+    actionCount: 37,
+    implementedCount: 23,
     legacyOnlyCount: 12,
     platformCanaryCount: 2
   });
@@ -151,18 +165,25 @@ test('PreFund deferred bank import/run 必须独立显示 legacy 策略，不得
   }
 });
 
-test('Position import-result 只记录真实 legacy Main route，不伪造 E13-F adapter route', () => {
+// v3.2.26 平盘后端清空：原用例只验证 position:import 的 import-result route（E13-F 平盘导入适配器已删）。
+//   改为固定仍在的 mature action toolbox:publish，并要求全部 39 条 route 都是真实 legacy Main route。
+test('Toolbox publish 只记录真实 legacy Main route，全部 handler route 不伪造 managed capability route', () => {
   const current = harness();
   const route = current.manifest.handlerRoutes.find((item) => (
-    item.actionKey === 'position:import' &&
-    item.legacyTaskKey === 'position-reconciliation:run:import-result'
+    item.actionKey === 'toolbox:publish' &&
+    item.legacyTaskKey === 'toolbox:split:export'
   ));
   assert.deepEqual(route, {
-    actionKey: 'position:import',
-    legacyTaskKey: 'position-reconciliation:run:import-result',
+    actionKey: 'toolbox:publish',
+    legacyTaskKey: 'toolbox:split:export',
     routeKind: 'legacy-main',
     managedCapabilityRoute: false
   });
+  assert.equal(current.manifest.handlerRoutes.length, 39);
+  for (const item of current.manifest.handlerRoutes) {
+    assert.equal(item.routeKind, 'legacy-main', `${item.actionKey} -> ${item.legacyTaskKey}`);
+    assert.equal(item.managedCapabilityRoute, false, `${item.actionKey} -> ${item.legacyTaskKey}`);
+  }
 });
 
 test('manifest action/surface/pair 与 production binding 集合 mutant 全部 fail closed', () => {
@@ -190,10 +211,11 @@ test('manifest action/surface/pair 与 production binding 集合 mutant 全部 f
   );
 
   const managedRouteClaim = structuredClone(current.manifest);
-  const positionRoute = managedRouteClaim.handlerRoutes.find((item) => (
-    item.legacyTaskKey === 'position-reconciliation:run:import-result'
+  // v3.2.26 平盘后端清空：样例由平盘 import-result route 改为 toolbox:publish。
+  const publishRoute = managedRouteClaim.handlerRoutes.find((item) => (
+    item.actionKey === 'toolbox:publish' && item.legacyTaskKey === 'toolbox:split:export'
   ));
-  positionRoute.managedCapabilityRoute = true;
+  publishRoute.managedCapabilityRoute = true;
   assert.throws(
     () => validateActionCoverage(managedRouteClaim, current),
     (error) => error.code === 'ACTION_COVERAGE_HANDLER_ROUTE_INVALID'
@@ -329,7 +351,9 @@ test('外部 feature flag 不能绕过 policy disabled，策略快照 drift 与�
 test('manifest 输入拒绝 accessor 且不执行 getter', () => {
   const bindings = structuredClone(bindingSnapshot());
   let reads = 0;
-  Object.defineProperty(bindings, 'position:import', {
+  // v3.2.26 平盘后端清空：样例 key 由 position:import 改为仍在的 pre-fund:run。
+  assert.ok(Object.hasOwn(bindings, 'pre-fund:run'));
+  Object.defineProperty(bindings, 'pre-fund:run', {
     enumerable: true,
     get() {
       reads += 1;

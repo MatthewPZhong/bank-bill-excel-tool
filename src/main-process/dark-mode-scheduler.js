@@ -5,7 +5,10 @@ const {
   DEFAULT_DARK_MODE_LIGHTNESS,
   normalizeDarkModeLightness,
   validateDarkModeLightness,
-  resolveDarkBackgroundColor
+  resolveDarkBackgroundColor,
+  DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
+  normalizeDynamicBackgroundEnabled,
+  validateDynamicBackgroundEnabled
 } = require('../shared/dark-mode-schedule');
 
 const THEME_BACKGROUND_COLORS = Object.freeze({ light: '#f9fafc', dark: '#111419' });
@@ -20,6 +23,8 @@ function createDarkModeScheduler({
   writeSchedule,
   readLightness = () => DEFAULT_DARK_MODE_LIGHTNESS,
   writeLightness = () => { throw new Error('深浅度不可保存'); },
+  readDynamicBackground = () => DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
+  writeDynamicBackground = () => { throw new Error('动态背景特效不可保存'); },
   nativeTheme,
   getWindows = () => [],
   focusSource,
@@ -38,12 +43,17 @@ function createDarkModeScheduler({
     return { ...snapshot, darkModeSchedule: { ...snapshot.darkModeSchedule } };
   }
 
-  function applySchedule(schedule, lightness = snapshot ? snapshot.darkModeLightness : DEFAULT_DARK_MODE_LIGHTNESS) {
+  function applySchedule(
+    schedule,
+    lightness = snapshot ? snapshot.darkModeLightness : DEFAULT_DARK_MODE_LIGHTNESS,
+    dynamicBackgroundEnabled = snapshot ? snapshot.dynamicBackgroundEnabled : DEFAULT_DYNAMIC_BACKGROUND_ENABLED
+  ) {
     const effectiveTheme = resolveEffectiveTheme(schedule, now());
     const previous = snapshot;
     const changed = !previous
       || previous.effectiveTheme !== effectiveTheme
       || previous.darkModeLightness !== lightness
+      || previous.dynamicBackgroundEnabled !== dynamicBackgroundEnabled
       || previous.darkModeSchedule.enabled !== schedule.enabled
       || previous.darkModeSchedule.startTime !== schedule.startTime
       || previous.darkModeSchedule.endTime !== schedule.endTime;
@@ -58,6 +68,7 @@ function createDarkModeScheduler({
     snapshot = {
       darkModeSchedule: { ...schedule },
       darkModeLightness: lightness,
+      dynamicBackgroundEnabled,
       effectiveTheme,
       themeRevision: previous ? previous.themeRevision + 1 : 1
     };
@@ -88,7 +99,8 @@ function createDarkModeScheduler({
 
   function start() {
     if (running) return refresh();
-    applySchedule(normalizeDarkModeSchedule(readSchedule()), normalizeDarkModeLightness(readLightness()));
+    applySchedule(normalizeDarkModeSchedule(readSchedule()), normalizeDarkModeLightness(readLightness()),
+      normalizeDynamicBackgroundEnabled(readDynamicBackground()));
     running = true;
     if (focusSource) focusSource.on('browser-window-focus', refresh);
     if (powerMonitor) powerMonitor.on('resume', refresh);
@@ -113,6 +125,14 @@ function createDarkModeScheduler({
     return applySchedule(snapshot.darkModeSchedule, valid);
   }
 
+  function setDynamicBackground(enabled) {
+    const valid = validateDynamicBackgroundEnabled(enabled);
+    if (!snapshot) throw new Error('定时深色模式尚未初始化');
+    // 与 setLightness 相同：持久化成功后才发布，失败不触碰快照。
+    writeDynamicBackground(valid);
+    return applySchedule(snapshot.darkModeSchedule, snapshot.darkModeLightness, valid);
+  }
+
   function stop() {
     running = false;
     if (timer !== null) clearTimeoutFn(timer);
@@ -121,7 +141,7 @@ function createDarkModeScheduler({
     if (powerMonitor) powerMonitor.removeListener('resume', refresh);
   }
 
-  return { start, stop, refresh, getSnapshot, setSchedule, setLightness };
+  return { start, stop, refresh, getSnapshot, setSchedule, setLightness, setDynamicBackground };
 }
 
 module.exports = { createDarkModeScheduler, THEME_BACKGROUND_COLORS, resolveWindowBackgroundColor };

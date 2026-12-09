@@ -9,14 +9,16 @@ const ACTION_TASK_BINDING_CONTRACT = Object.freeze({
   // v3.2.20：随业务OP数据核对 / 月度Pending / 收单 / 月度BU回填下线重算（可恢复 TaskPolicy 134 → 100）。
   // v3.2.22：去掉网银账单「账号顺序固定」，删除未绑定 action 的 big-account-mode:save、big-account-order:save
   //   （可恢复 TaskPolicy 100 → 98、unbound 62 → 60；action binding 与其摘要不变）。
-  sha256: '414acda230c62605822b9151f80ae7969466c2ebf02a4e58e235b6f5b4e22469',
-  actionCount: 39,
-  taskPolicyInventoryCount: 98,
+  // v3.2.26：平盘对账后端清空，删除 position:import / position:export-run 及其 15 个可恢复 TaskPolicy
+  //   （action 39 → 37、pair 45 → 39、bound 38 → 32、可恢复 TaskPolicy 98 → 83、unbound 60 → 51）。
+  sha256: 'e1c85f7d7a461695aede76ed1b19541552df7fccb8614ebf7fab8673594c29dd',
+  actionCount: 37,
+  taskPolicyInventoryCount: 83,
   taskPolicyInventoryCanonicalization: 'RFC8785-JCS',
-  taskPolicyInventorySha256: 'ccc8a7dc7218d7c6c26af0e0b3128352d00b71e2d2aff99a6f7f35477c92acb4',
-  pairCount: 45,
-  boundTaskKeyCount: 38,
-  unboundTaskPolicyCount: 60
+  taskPolicyInventorySha256: '39c88ba2909464cf061791868bfb50cad96093dfdca1db4fca9ea24481a90c28',
+  pairCount: 39,
+  boundTaskKeyCount: 32,
+  unboundTaskPolicyCount: 51
 });
 
 // 模块内私有 literal 是 action → legacy TaskPolicy 的唯一 authority。
@@ -32,13 +34,6 @@ const ACTION_TASK_BINDINGS = Object.freeze({
   'fund-recon:run': Object.freeze(['bank-statement:run']),
   'new-account:generate': Object.freeze(['new-account:generate']),
   'new-account:save-as': Object.freeze(['new-account:export']),
-  'position:export-run': Object.freeze(['position-reconciliation:run:export', 'position-reconciliation:run:export-filtered']),
-  'position:import': Object.freeze([
-    'position-reconciliation:bank:apply-import',
-    'position-reconciliation:run:import-result',
-    'position-reconciliation:source:apply-import',
-    'position-reconciliation:source:prepare-import'
-  ]),
   'pre-fund:bank-import': Object.freeze(['pre-fund-reconciliation:import-bank']),
   'pre-fund:export-audit': Object.freeze(['pre-fund-reconciliation:export']),
   'pre-fund:export-channel': Object.freeze(['pre-fund-reconciliation:export']),

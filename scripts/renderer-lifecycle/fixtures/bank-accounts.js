@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const acorn = require('acorn');
-const { SOURCE_DEFINITIONS, SOURCE_TYPES } = require('../../../src/main-process/position-reconciliation/constants');
+const { SOURCE_DEFINITIONS, SOURCE_TYPES } = require('../../../src/main-process/template-resources/position-structures');
 
 // 真实设置弹窗、账户管理工厂与宿主；账户管理 API 为受控替身（数据在内存中），不读写用户文件。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {

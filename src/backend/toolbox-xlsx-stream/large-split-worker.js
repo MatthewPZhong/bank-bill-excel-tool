@@ -17,6 +17,7 @@
 // Message 协议（TechDoc §4.3，照搬 engine-worker-entry.js 范式）：
 //   主 → worker：
 //     { type:'run', jobId, op:'scanFields'|'exportFilter'|'exportMultiFilters', filePath, field?, values?, savePath?, groups? }
+//     { type:'run', jobId, op:'mergeFiles', filePaths, savePath, sheetBaseName?, batchContext }  — 合并表格（v3.2.26 起）
 //     { type:'cancel', jobId }   — 置 activeCancelToken.cancelled（T1 reader 每行检查 → __stopParsing 早退）
 //     { type:'close' }           — process.exit(0)（dispatch finish 时主动发，与 big-table-import 一致）
 //   worker → 主：
@@ -86,15 +87,23 @@ class ToolboxSharedStringsTooLargeError extends Error {
 }
 
 // worker heapUsed 超阈值错误——同样固定 name，便于上层识别 + 文案可解释。
+//   operation：'split'（默认，按字段值拆分 / 多文件拆分）或 'merge'（合并表格），只影响提示用语。
 class ToolboxWorkerMemoryLimitError extends Error {
-  constructor(heapUsedBytes, limitBytes = HEAP_USED_LIMIT_BYTES) {
+  constructor(heapUsedBytes, limitBytes = HEAP_USED_LIMIT_BYTES, operation = 'split') {
     super('文件数据量过大，超出处理能力');
     this.name = 'ToolboxWorkerMemoryLimitError';
+    const merge = operation === 'merge';
     this.detailLines = [
-      `处理过程中内存占用约 ${formatMemorySize(heapUsedBytes)}，超出当前拆分通道的处理上限（约 ${formatMemorySize(limitBytes)}）。`,
-      '该文件数据量过大，暂不支持按字段值拆分；请拆分文件后分批重试。'
+      `处理过程中内存占用约 ${formatMemorySize(heapUsedBytes)}，超出当前${merge ? '合并' : '拆分'}通道的处理上限（约 ${formatMemorySize(limitBytes)}）。`,
+      merge
+        ? '待合并的数据量过大；请减少一次合并的文件数，或拆分文件后分批重试。'
+        : '该文件数据量过大，暂不支持按字段值拆分；请拆分文件后分批重试。'
     ];
   }
+}
+
+function memoryLimitOperation(op) {
+  return op === 'mergeFiles' ? 'merge' : 'split';
 }
 
 // 已是「可解释错误」（自带 name + detailLines）则不再被 heap 兜底覆盖。
@@ -158,6 +167,7 @@ if (!isMainThread && parentPort) {
 
   const { scanFields } = require('./split-scan-fields');
   const { exportFilter, exportMultiFilters } = require('./split-export-filter');
+  const { mergeFiles } = require('./merge-files');
 
   // 当前 job 的取消令牌（透传给三种作业 → T1 reader 每行检查）；cancel message 置位。
   let activeCancelToken = null;
@@ -166,13 +176,22 @@ if (!isMainThread && parentPort) {
   const heapUsedLimitBytes = heapUsedLimitFor(v8.getHeapStatistics().heap_size_limit);
 
   // ── heapUsed 监控：解析途中超阈值 → 置标志 + 触发回调兜底（防 V8 OOM 硬崩）──────────────────────
-  //   返回 { stop }：作业结束 clearInterval。
+  //   返回 { stop, peaks }：作业结束 clearInterval；peaks() 再采样一次后返回本次作业的内存峰值，
+  //   随完成消息回传给 Main 写日志（heapUsed 是本 Worker 的堆，rss 是整个进程的常驻内存）。
   function startHeapMonitor(onOverLimit) {
     let timer = null;
+    let peakHeapUsedBytes = 0;
+    let peakRssBytes = 0;
+    const sample = () => {
+      const usage = process.memoryUsage();
+      peakHeapUsedBytes = Math.max(peakHeapUsedBytes, usage.heapUsed);
+      peakRssBytes = Math.max(peakRssBytes, usage.rss);
+      return usage.heapUsed;
+    };
     try {
       timer = setInterval(() => {
         let heapUsed = 0;
-        try { heapUsed = process.memoryUsage().heapUsed; } catch (_e) { return; }
+        try { heapUsed = sample(); } catch (_e) { return; }
         if (heapUsed >= heapUsedLimitBytes) {
           try { onOverLimit(heapUsed); } catch (_e) { /* swallow */ }
         }
@@ -183,6 +202,10 @@ if (!isMainThread && parentPort) {
     return {
       stop() {
         if (timer) { try { clearInterval(timer); } catch (_e) { /* swallow */ } timer = null; }
+      },
+      peaks() {
+        try { sample(); } catch (_e) { /* 取不到时沿用已采样的峰值 */ }
+        return { peakHeapUsedBytes, peakRssBytes };
       }
     };
   }
@@ -208,6 +231,7 @@ if (!isMainThread && parentPort) {
     const { jobId, op, filePath, field, values, savePath, groups } = msg;
     activeJobId = jobId;
     activeCancelToken = { cancelled: false };
+    const jobStartedAt = Date.now();
 
     // heapUsed 超阈值 → 置 cancelToken.cancelled（让 T1 reader 在下一行尽快早退）+ 记录 oom 字节数，
     //   作业 catch 后据此抛 ToolboxWorkerMemoryLimitError（比等 V8 OOM 硬崩可解释得多）。
@@ -222,7 +246,8 @@ if (!isMainThread && parentPort) {
       freezeWorkerBatchContext(msg.batchContext, { required: !scanOnly });
       const memoryConfig = msg.executionMemoryConfig ? validateExecutionMemoryConfig(msg.executionMemoryConfig) : null;
       // 🔴 sharedStrings 护栏：在调拆分作业之前先查（超阈值不进解析）。
-      await assertSharedStringsUnderLimit(filePath);
+      //   合并作业没有单一源文件，且合并此前在主进程执行时没有这项限制，不在此新增拒绝条件。
+      if (op !== 'mergeFiles') await assertSharedStringsUnderLimit(filePath);
 
       let result;
       if (op === 'scanMetadata' || op === 'scanValues') {
@@ -247,12 +272,21 @@ if (!isMainThread && parentPort) {
           field,
           values,
           savePath,
-          cancelToken: activeCancelToken
+          cancelToken: activeCancelToken,
+          outputBackpressure: true
         });
       } else if (op === 'exportMultiFilters') {
         result = await exportMultiFilters({
           filePath,
           groups,
+          cancelToken: activeCancelToken,
+          outputBackpressure: true
+        });
+      } else if (op === 'mergeFiles') {
+        result = await mergeFiles({
+          filePaths: msg.filePaths,
+          savePath,
+          sheetBaseName: msg.sheetBaseName,
           cancelToken: activeCancelToken
         });
       } else {
@@ -261,14 +295,19 @@ if (!isMainThread && parentPort) {
 
       // 若解析期间 heapUsed 曾超阈值（导致 cancelToken 被置位提前结束）→ 报内存上限错误（兜底，不返回半成品）。
       if (heapOverLimitBytes > 0) {
-        throw new ToolboxWorkerMemoryLimitError(heapOverLimitBytes, heapUsedLimitBytes);
+        throw new ToolboxWorkerMemoryLimitError(heapOverLimitBytes, heapUsedLimitBytes, memoryLimitOperation(op));
       }
 
-      parentPort.postMessage({ type: 'done', jobId, result });
+      // stats 只含内存与耗时数字，供 Main 写资源记录日志；不参与结果。
+      parentPort.postMessage({ type: 'done', jobId, result, stats: {
+        ...heapMonitor.peaks(),
+        heapSizeLimitBytes: v8.getHeapStatistics().heap_size_limit,
+        elapsedMs: Date.now() - jobStartedAt
+      } });
     } catch (err) {
       // 若 catch 到的错误是因 heapUsed 超阈值触发的提前取消（且非可解释错误）→ 归一为内存上限错误。
       const finalErr = (heapOverLimitBytes > 0 && !isExplainedError(err))
-        ? new ToolboxWorkerMemoryLimitError(heapOverLimitBytes, heapUsedLimitBytes)
+        ? new ToolboxWorkerMemoryLimitError(heapOverLimitBytes, heapUsedLimitBytes, memoryLimitOperation(op))
         : err;
       parentPort.postMessage({ type: 'error', jobId, error: serializeError(finalErr) });
     } finally {
@@ -288,6 +327,7 @@ module.exports = {
   HEAP_USED_LIMIT_BYTES,
   HEAP_USED_LIMIT_RATIO,
   heapUsedLimitFor,
+  memoryLimitOperation,
   SHARED_STRINGS_ENTRY,
   ToolboxSharedStringsTooLargeError,
   ToolboxWorkerMemoryLimitError

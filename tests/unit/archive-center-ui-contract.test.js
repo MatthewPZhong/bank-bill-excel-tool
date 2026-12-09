@@ -18,11 +18,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
   const styles = read('src/styles-gemini-extra.css');
   const main = read('src/main.js');
   const archiveController = read('src/main-process/archive-center/controller.js');
-  const positionTaskAdapter = read('src/main-process/position-reconciliation/task-adapter.js');
-  const positionTaskOwner = read('src/main-process/position-reconciliation/task-owner.js');
-  const positionOperationLifecycle = read(
-    'src/main-process/position-reconciliation/operation-lifecycle.js'
-  );
+  const taskLifecycle = read('src/main-process/archive-center/task-lifecycle.js');
 
   test('主进程源码不含真实 NUL 字节，保持 Git 文本差异可审查', () => {
     const mainBuffer = fs.readFileSync(path.join(ROOT, 'src', 'main.js'));
@@ -43,33 +39,33 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const operationFlow = main.slice(start, end);
     assert.match(operationFlow, /trackArchiveOperationPromise\(resourceScope\.run\(async/);
     assert.match(operationFlow, /return adapterInvocation\.execute\(/);
-    const artifactSettleIndex = positionTaskAdapter.indexOf('await controls.settleArtifacts');
-    const positionSettleIndex = positionTaskAdapter.indexOf('await settlePositionArchiveResult');
-    const returnIndex = positionTaskAdapter.indexOf('return settledResult');
-    assert.ok(artifactSettleIndex >= 0, 'position execute 必须先等待 lifecycle artifact barrier');
-    assert.ok(positionSettleIndex > artifactSettleIndex, 'position settle 必须位于 artifact barrier 之后');
-    assert.ok(returnIndex > positionSettleIndex, '业务结果只能在 position settle 完成后返回');
-    const settlementStart = positionOperationLifecycle.indexOf(
-      'async function settlePositionArchiveResult'
-    );
-    const settlementEnd = positionOperationLifecycle.indexOf(
-      'async function runPositionOperationLifecycle',
-      settlementStart
-    );
-    const settlementFlow = positionOperationLifecycle.slice(settlementStart, settlementEnd);
-    assert.match(settlementFlow, /const archiveResult = await archiveTask/);
-    assert.ok(
-      settlementFlow.indexOf('await archiveTask') < settlementFlow.lastIndexOf('return result'),
-      '存档任务应在返回业务结果前完成'
-    );
+    // v3.2.26 平盘后端清空：原先由平盘适配器在 execute 内等待 artifact barrier；现存适配器都不自行 settle，
+    //   “业务结果返回前完成存档结算”由通用 TaskLifecycle 保证，这里改为对现存文件断言同一不变量。
+    for (const [entry, nextEntry] of [
+      ['async runFileTask(payload = {})', 'async run(payload = {})'],
+      ['async runDeferredFileTask(payload = {})', null]
+    ]) {
+      const flowStart = taskLifecycle.indexOf(entry);
+      assert.ok(flowStart >= 0, `TaskLifecycle 应包含 ${entry}`);
+      const flow = taskLifecycle.slice(flowStart, nextEntry ? taskLifecycle.indexOf(nextEntry, flowStart) : undefined);
+      const executeIndex = flow.indexOf('() => payload.execute(context, {');
+      const settleIndex = flow.indexOf('settled = await settleArtifacts({');
+      assert.ok(executeIndex >= 0, `${entry} 必须在生命周期内执行业务闭包`);
+      assert.ok(settleIndex > executeIndex, `${entry} 的 artifact 结算必须位于业务执行之后并被等待`);
+      assert.match(flow, /settlementPromise = this\.archiveService\.settleManifestArtifacts\(/);
+    }
+    // 公共入口：生命周期（含其结算）完成前不返回业务结果，退出尾队列也不结算。
     for (const legacy of [false, true]) {
       const entered = deferred();
       const released = deferred();
       const harness = createArchiveAwareOperationHarness({
-        channel: 'position-reconciliation:bank:export',
-        controls: {
-          fileEvidence: { filePlan: { inputs: [], outputs: [] } },
-          async settleArtifacts() { entered.resolve(); return released.promise; }
+        channel: 'pre-fund-reconciliation:export',
+        async runLifecycle(input, { ownerContext, controls }) {
+          await input.beforeStart(ownerContext, controls.fileEvidence);
+          const businessResult = await input.execute(ownerContext, controls);
+          entered.resolve();
+          await released.promise;
+          return businessResult;
         }
       });
       const result = { status: 'ok' };
@@ -82,18 +78,22 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
       try {
         await entered.promise;
         const tail = harness.getTail().then(() => { tailSettled = true; });
-        await Promise.resolve();
-        assert.equal(returned, false, 'artifact barrier 前不能返回业务结果');
-        assert.equal(tailSettled, false, 'artifact barrier 前退出尾队列不能结算');
-        released.resolve(legacy ? { archiveResult: { archiveFailed: false }, runtime: {} } : { durable: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(harness.lifecycleOptions[0].method, legacy ? 'run' : 'runFileTask');
+        assert.equal(harness.counts.business, 1);
+        assert.equal(returned, false, '生命周期结算完成前不能返回业务结果');
+        assert.equal(tailSettled, false, '生命周期结算完成前退出尾队列不能结算');
+        released.resolve();
         assert.equal(await operation, result);
         await tail;
         assert.equal(tailSettled, true);
-      } finally { released.resolve({ durable: true, archiveResult: {}, runtime: {} }); }
+      } finally { released.resolve(); }
     }
   });
 
-  test('存档写操作纳入业务退出闸门，平盘失败源由存档状态驱动释放', () => {
+  // v3.2.26 平盘后端清空：原“平盘失败源由存档状态驱动释放”及平盘 pending 异常恢复的源码断言
+  //   随 task-owner / operation-lifecycle 删除；Main 不再向存档服务注入受管源清理与暂存保护回调。
+  test('存档写操作纳入业务退出闸门，Main 不再注入平盘受管源清理回调', () => {
     assert.match(
       main,
       /function archiveCenterMutationIpcHandle[\s\S]*?runRegisteredBusinessOperation\(meta, handler\)/
@@ -113,72 +113,10 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
         `${channel} 应接入退出闸门`
       );
     }
-    assert.match(main, /onSourceReleased:\s*positionTaskOwner\.cleanupPositionArchiveSourcePaths/);
-    assert.match(main, /protectedStagingPaths:\s*positionTaskOwner\.positionArchivePersistentStagingPaths/);
-    assert.match(
-      positionTaskOwner,
-      /positionPersistentStagingProtectionPaths\(\s*getArchiveCenter\(\)\.listUnresolvedSourcePaths\(\),\s*readPositionPendingOperation\(\)\s*\)/
-    );
-    assert.match(
-      positionTaskOwner,
-      /protectedPaths\s*=\s*protectedPaths\.concat\(activePaths\)/
-    );
-    assert.match(positionTaskOwner, /filterStagingPathsWithoutProtectedSources\(targets,\s*protectedPaths\)/);
-  });
-
-  test('异常恢复按删除证据计算清理候选，并在清除 pending 后执行受保护目录清理', () => {
-    const persistenceStart = positionTaskOwner.indexOf('function persistPositionArchiveIntentIfNeeded');
-    const persistenceEnd = positionTaskOwner.indexOf('function recoverPositionArchiveIntent', persistenceStart);
-    const persistenceFlow = positionTaskOwner.slice(persistenceStart, persistenceEnd);
-    const finalizeStart = positionTaskOwner.indexOf('const deletedArchiveResult',
-      positionTaskOwner.indexOf('async function finalizePositionOwnedPending'));
-    const finalizeEnd = positionTaskOwner.indexOf('function positionOutboxTerminalIntent', finalizeStart);
-    const finalizeFlow = positionTaskOwner.slice(finalizeStart, finalizeEnd);
-    assert.match(positionTaskOwner, /finalizeRecoveredPositionPending[\s\S]*?return finalizePositionOwnedPending\(operationToken,/);
-    assert.match(positionTaskOwner, /finalizePositionPendingAfterTaskTerminal[\s\S]*?return finalizePositionOwnedPending\(pending\.operationToken,/);
-    const serviceStart = main.indexOf('function getPositionReconciliationService');
-    const serviceEnd = main.indexOf('async function withPositionReconciliationLock', serviceStart);
-    const recoveryFlow = main.slice(serviceStart, serviceEnd);
-    assert.match(recoveryFlow, /const recovery = positionTaskOwner\.recoverPositionArchiveIntent\(/);
-    assert.match(
-      persistenceFlow,
-      /const archiveResult = readDeletedPositionArchiveResult\(pending\);[\s\S]*?positionRecoveryCleanupInputPaths\([\s\S]*?archiveResult/
-    );
-    assert.match(
-      finalizeFlow,
-      /positionCommittedRecoveryArchiveFiles\(\s*current,\s*getCurrentService\(\)\.listCommittedOperationInputs\(operationToken\)\s*\)/
-    );
-    assert.match(
-      finalizeFlow,
-      /const cleanupInputPaths = currentBatch[\s\S]*?currentBatch\.metadata\._fileManifest[\s\S]*?\? \[\][\s\S]*?: positionRecoveryCleanupInputPaths\(/
-    );
+    assert.doesNotMatch(main, /\b(?:onSourceReleased|protectedStagingPaths)\s*:/);
     assert.doesNotMatch(
-      recoveryFlow,
-      /cleanupPositionArchiveSourcePaths\(recovery\.cleanupInputPaths\)/
-    );
-    const settleIndex = finalizeFlow.indexOf('await settlePositionRecoveredTask');
-    const syncIndex = finalizeFlow.indexOf('syncPositionReconciliationCheckpoint()');
-    const bootstrapClearIndex = finalizeFlow.indexOf(
-      "writeSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING, '')"
-    );
-    const pendingClearIndex = finalizeFlow.indexOf('clearPositionPendingOperation(operationToken)');
-    const cleanupIndex = finalizeFlow.indexOf(
-      'await cleanupPositionArchiveSourcePaths(cleanupInputPaths)'
-    );
-    assert.ok(
-      settleIndex >= 0
-        && syncIndex > settleIndex
-        && bootstrapClearIndex > syncIndex
-        && pendingClearIndex > bootstrapClearIndex
-        && cleanupIndex > pendingClearIndex,
-      '未提交 staging 只能在原任务终态、checkpoint 与当前 pending 收口后清理'
-    );
-    assert.match(recoveryFlow, /: positionTaskOwner\.finalizeRecoveredPositionPending\(operationToken,/);
-    const outboxStart = positionTaskOwner.indexOf('async function finalizePositionTerminalIntent');
-    const outboxEnd = positionTaskOwner.indexOf('function persistCurrentPositionArchiveIntentIfNeeded', outboxStart);
-    assert.match(
-      positionTaskOwner.slice(outboxStart, outboxEnd),
-      /await finalizeRecoveredPositionPending\(operationToken,/
+      main,
+      /positionTaskOwner|getPositionReconciliationService|registerPositionReconciliationHandlers|recoverPositionPendingBeforeInterruptedSweep/
     );
   });
 
@@ -198,7 +136,7 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.match(renderer, /data-pane="archive"[^>]*hidden/);
     assert.match(renderer, /id="appUpdatePaneHeading"[^>]*>版本管理<\/h3>/);
     assert.match(renderer, /data-role="auto-update-toggle" aria-label="自动更新"/);
-    assert.match(renderer, /archiveState\.activeTab = \['archive', 'data', 'templates', 'accounts', 'balances', 'ai', 'appearance'\]\.includes\(tab\) \? tab : 'update'/);
+    assert.match(renderer, /archiveState\.activeTab = \['general', 'archive', 'data', 'templates', 'accounts', 'balances', 'ai', 'appearance'\]\.includes\(tab\) \? tab : 'update'/);
     assert.match(
       renderer,
       /data-tab="archive"[\s\S]*?<span>存档中心<\/span>[\s\S]*?data-tab="data"[\s\S]*?<span>数据管理<\/span>[\s\S]*?data-tab="templates"[\s\S]*?<span>模板文件<\/span>[\s\S]*?data-tab="accounts"[\s\S]*?<span>账户管理<\/span>[\s\S]*?data-tab="balances"[\s\S]*?<span>余额管理<\/span>[\s\S]*?data-tab="appearance"/
@@ -210,13 +148,15 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const modulesStart = renderer.indexOf('const MODULES = Object.freeze({');
     const modulesEnd = renderer.indexOf('const RENDERER_STARTUP_MARKS', modulesStart);
     const modulesSource = renderer.slice(modulesStart, modulesEnd);
-    // v3.2.20：四个对账模块下线，主模块清单 13 → 9。
-    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 9);
+    // v3.2.20：四个对账模块下线，主模块清单 13 → 9；v3.2.26：新增 Amazon Inbounds单管理，9 → 10。
+    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 10);
     assert.doesNotMatch(modulesSource, /id:\s*'archive-center'/);
     const archiveModulesStart = renderer.indexOf('const archiveModules = new Map(');
     const archiveModulesEnd = renderer.indexOf('const archiveState = {', archiveModulesStart);
     const archiveModulesSource = renderer.slice(archiveModulesStart, archiveModulesEnd);
-    assert.match(archiveModulesSource, /Object\.values\(MODULES\)/);
+    // v3.2.26：筛选项来自排除后端已清空模块后的主模块清单。
+    assert.match(archiveModulesSource, /listArchiveVisibleModules\(\)/);
+    assert.match(renderer, /function listArchiveVisibleModules\(\) \{\s*return Object\.values\(MODULES\)\.filter\(/);
     assert.match(archiveModulesSource, /\['toolbox', '工具箱'\]/);
     assert.doesNotMatch(archiveModulesSource, /module\.id !== MODULES\.vccFinancialOp\.id/);
     const mainModulesSource = renderer.slice(
@@ -309,6 +249,23 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     assert.match(renderer, /batchNumber/);
     assert.match(renderer, /listBatches\(filters\)/);
     assert.match(renderer, /archiveCenterBatchNumber\(batch\)[\s\S]*?includes\(requestedBatchNumber\)/);
+  });
+
+  test('存档的模块筛选与期限模块清单排除后端已清空的模块，清单与后端一致', () => {
+    const { BACKEND_RESET_MODULE_IDS } = require('../../src/backend/database/retired-modules');
+    const { listVisibleArchiveScopes } = require('../../src/main-process/archive-center/module-scope-registry');
+    const declared = renderer.match(/const ARCHIVE_HIDDEN_MODULE_IDS = Object\.freeze\(\[([^\]]*)\]\);/);
+    assert.ok(declared, '渲染端应声明存档隐藏模块清单');
+    const rendererIds = declared[1].split(',').map((item) => item.trim().replace(/^'|'$/g, '')).filter(Boolean);
+    assert.deepEqual(rendererIds, [...BACKEND_RESET_MODULE_IDS]);
+    // 主进程的可见存档范围同样不含这些模块，两端口径一致。
+    const visibleScopeIds = listVisibleArchiveScopes().map((scope) => scope.id);
+    for (const moduleId of rendererIds) assert.equal(visibleScopeIds.includes(moduleId), false, moduleId);
+    // 筛选项与预览用的期限模块清单都经由排除后的清单构造，不再直接遍历主菜单模块。
+    //   存档的模块筛选另外排除不接存档中心的 Amazon Inbounds单管理，所以按展开调用点计数。
+    const settingsDialog = read('src/renderer/dialogs/app-settings.js');
+    assert.equal((settingsDialog.match(/\.\.\.listArchiveVisibleModules\(\)/g) || []).length, 2);
+    assert.equal((settingsDialog.match(/Object\.values\(MODULES\)\.map/g) || []).length, 0);
   });
 
   test('存档设置齿轮紧邻“存档中心”，文件总大小保持独立靠右', () => {

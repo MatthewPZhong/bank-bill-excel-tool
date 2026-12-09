@@ -6,6 +6,7 @@ const path = require('node:path');
 const { normalizeSourceSnapshot } = require('../archive-center/source-snapshot');
 const { normalizeSplitOutputFileName } = require('../toolbox-multi-split');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
+const { willStreamToolboxCsv } = require('../../backend/toolbox-format/csv-pass');
 
 const ROWS_ACTION = 'toolbox:split-rows';
 const MAX_ROW_SPLIT_FILES = 1000;
@@ -90,13 +91,26 @@ function assertDiskSpace(directory, reserve = 0) {
     '磁盘可用空间不足，未继续按行拆分', 'TOOLBOX_ROWS_DISK_BUDGET');
 }
 
+const CSV_MATERIALIZED_BUDGET = Object.freeze({
+  maxBytes: ROWS_BUDGETS.maxMaterializedSourceBytes,
+  code: 'TOOLBOX_ROWS_SOURCE_BUDGET',
+  message: 'CSV 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试'
+});
+
 function assertSourceBudget(filePath) {
-  // 既有 CSV/BIFF reader 会物化原始表；XLSX 使用流式 reader。
+  // BIFF（XLS）reader 会把原始表整份读入；XLSX 与 CSV（v3.2.26 起分块读取，见 csv-pass.js）使用流式 reader。
   // 在 reader 分配前限制外部 Buffer，Worker 自身另有 V8 堆硬上限。
-  if (detectToolboxInputKind(filePath) !== 'xlsx') {
+  // CSV 不再受此上限约束；低内存档的 CSV 仍由 LOW_MEMORY_CSV_MAX_BYTES 在读取时拒绝。
+  // 上限只对实际分块读取的 CSV 解除：开关关闭、探测失败或文件头像 Excel 容器的 .csv 仍会整份读入，上限照旧。
+  const kind = detectToolboxInputKind(filePath);
+  if (kind === 'xls') {
     assert(fs.statSync(filePath).size <= ROWS_BUDGETS.maxMaterializedSourceBytes,
-      'CSV/XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
+      'XLS 文件超过按行拆分的 64 MiB 读取预算，请先转换为 XLSX 后重试',
       'TOOLBOX_ROWS_SOURCE_BUDGET');
+  } else if (kind === 'csv' && !willStreamToolboxCsv(filePath)) {
+    // 这里只是提前拒绝；实际读取时 openToolboxCsvPass 按 csvMaterializedBudget 再核对一次（见 cache.js）。
+    assert(fs.statSync(filePath).size <= CSV_MATERIALIZED_BUDGET.maxBytes,
+      CSV_MATERIALIZED_BUDGET.message, CSV_MATERIALIZED_BUDGET.code);
   }
 }
 
@@ -174,4 +188,4 @@ function validateRowsResult(result) {
 
 module.exports = { ROWS_ACTION, ROWS_BUDGETS, MAX_ROW_SPLIT_FILES, rowsError, assert, exactKeys,
   planRowCounts, partRange, buildRowTargets, sha256, jsonBytes, assertDiskSpace, publicResult,
-  assertResultBudget, assertSourceBudget, validatePlan, writePrivateJson, readPrivateJson, validateRowsResult };
+  assertResultBudget, assertSourceBudget, CSV_MATERIALIZED_BUDGET, validatePlan, writePrivateJson, readPrivateJson, validateRowsResult };

@@ -22,7 +22,7 @@ npm run preview:all
 | ![new-account-multi](new-account-multi.png) | 新开账户模块 — 多行模式（3 条不同银行 / 币种） | `npm run preview:new-account-multi` |
 | ![new-account-currency-dropdown](new-account-currency-dropdown.png) | 新开账户模块 — 币种下拉展开态 | `npm run preview:new-account-currency-dropdown` |
 | ![statement-palette](statement-palette.png) | 制作网银账单模块的背景调色板 | `npm run preview:statement-palette` |
-| ![position-reconciliation-panel](position-reconciliation-panel.png) | 平盘对账数据处理 — v3.0.24 前端占位首屏 | `npm run preview:position-reconciliation-panel` |
+| ![position-reconciliation-panel](position-reconciliation-panel.png) | 平盘对账数据处理 — 主面板（v3.2.26 起为占位态，按钮提示后续开放） | `npm run preview:position-reconciliation-panel` |
 
 ### 模板 / 映射管理（5 张）
 

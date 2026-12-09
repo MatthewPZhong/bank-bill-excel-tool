@@ -11,7 +11,6 @@ const ExcelJS = require('exceljs');
 
 const { PreFundReconciliationService } = require('../../../src/main-process/pre-fund-reconciliation/service');
 const { DuplicateInboundMatchService } = require('../../../src/main-process/duplicate-inbound-match/service');
-const { PositionReconciliationService } = require('../../../src/main-process/position-reconciliation/service');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 const asset = (name) => path.join(ROOT, 'assets', name);
@@ -120,7 +119,7 @@ function bytesSource(relativeAsset, events, name, mutate = null) {
   };
 }
 
-test('三个输出模块在租约带字节时只读入这份字节，不再按路径打开版本文件', async (t) => {
+test('输出模块在租约带字节时只读入这份字节，不再按路径打开版本文件', async (t) => {
   const directory = tempDir(t);
   const events = [];
   const prefund = preFundService(directory, bytesSource('资金对账导出不平.xlsx', events, 'prefund'));
@@ -134,42 +133,6 @@ test('三个输出模块在租约带字节时只读入这份字节，不再按�
   await duplicate.export({ savePath: path.join(directory, '召回.xlsx') });
   assert.ok(fs.existsSync(path.join(directory, '召回.xlsx')));
 
-  const widened = async (bytes) => {
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(bytes);
-    workbook.getWorksheet('渠道对账单').getColumn(1).width = 41;
-    return Buffer.from(await workbook.xlsx.writeBuffer());
-  };
-  const position = Object.create(PositionReconciliationService.prototype);
-  position.templatePath = asset('不存在的模板.xlsx');
-  position.templateSource = bytesSource('平盘银行对账单.xlsx', events, 'position', widened);
-  position.store = { getBankRows: () => [{ workingRow: { Channel: 'C', BillDate: '2026-10-01' }, hit_summary: '', hit_type: '', match_detail: '' }] };
-  const outputPath = path.join(directory, '平盘.xlsx');
-  await position.exportBank({ channels: ['C'], months: ['2026-10'] }, outputPath);
-  const written = new ExcelJS.Workbook();
-  await written.xlsx.readFile(outputPath);
-  assert.equal(written.getWorksheet('渠道对账单').getColumn(1).width, 41, '输出采用租约字节中的样式');
-  assert.equal(events.filter(([, action]) => action === 'release').length, 4);
-});
-
-test('平盘银行数据导出：经来源取得当前版本，写出后释放', async (t) => {
-  const directory = tempDir(t);
-  const events = [];
-  const restyled = path.join(directory, 'position-v2.xlsx');
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(asset('平盘银行对账单.xlsx'));
-  workbook.getWorksheet('渠道对账单').getColumn(1).width = 33;
-  await workbook.xlsx.writeFile(restyled);
-
-  const service = Object.create(PositionReconciliationService.prototype);
-  service.templatePath = asset('不存在的模板.xlsx');
-  service.templateSource = recordingSource(restyled, events, 'position');
-  service.store = { getBankRows: () => [{ workingRow: { Channel: 'C', BillDate: '2026-10-01' }, hit_summary: '', hit_type: '', match_detail: '' }] };
-  const outputPath = path.join(directory, '平盘.xlsx');
-  const result = await service.exportBank({ channels: ['C'], months: ['2026-10'] }, outputPath);
-  assert.equal(result.rowCount, 1);
-  assert.deepEqual(events, [['position', 'acquire', '平盘银行数据导出'], ['position', 'release']]);
-  const written = new ExcelJS.Workbook();
-  await written.xlsx.readFile(outputPath);
-  assert.equal(written.getWorksheet('渠道对账单').getColumn(1).width, 33, '输出采用当前版本的列宽');
+  // v3.2.26：平盘后端清空，平盘银行数据导出这一消费方随之移除（模板资源本身保留）。
+  assert.equal(events.filter(([, action]) => action === 'release').length, 3);
 });

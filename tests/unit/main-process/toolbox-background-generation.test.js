@@ -45,14 +45,8 @@ const {
   PRE_FUND_READ_ONLY_ACTIONS
 } = require('../../../src/main-process/read-only-exports/pre-fund/policies');
 const {
-  POSITION_READ_ONLY_ACTION
-} = require('../../../src/main-process/read-only-exports/position/policies');
-const {
   VCC_FINANCIAL_OP_READ_ONLY_ACTION
 } = require('../../../src/main-process/read-only-exports/vcc-financial-op/policies');
-const {
-  POSITION_IMPORT_ADAPTER_ACTION
-} = require('../../../src/main-process/background-execution/position-import-adapter-policy');
 const {
   createBackgroundExecutionRuntime: createBackgroundExecutionRuntimeRaw,
   createBackgroundExecutionRuntimeManager
@@ -202,8 +196,10 @@ test('E04-A/B policy 与 Main source selector 保持 production false，真实�
   assert.ok(vccPhaseLeaseBinding);
   const legacySource = mainSource.replace(vccPhaseLeaseBinding, '');
   // 排除 VCC 独立 phase lease 后，原 15 处调用加 metadata 和共享发布 owner 两处装配；
-  //   v3.2.20 随 Pending / 业务OP / 收单下线删除其中 6 处（Pending 导出 3、业务OP 导出 2、收单复制导出 1）。
-  assert.equal((legacySource.match(/backgroundExecutionRuntimeManager\.get\(\)/g) || []).length, 11);
+  //   v3.2.20 随 Pending / 业务OP / 收单下线删除其中 6 处（Pending 导出 3、业务OP 导出 2、收单复制导出 1）；
+  //   v3.2.26 平盘后端清空，再删除平盘只读导出 1 处（generateValidateAndPublishPositionExport），11 → 10。
+  assert.equal((legacySource.match(/backgroundExecutionRuntimeManager\.get\(\)/g) || []).length, 10);
+  assert.doesNotMatch(mainSource, /generateValidateAndPublishPositionExport|POSITION_READ_ONLY_ACTION/);
   assert.doesNotMatch(mainSource, /bizOpV327Module|registerBizOpV327Handlers/);
   assert.equal((mainSource.match(/generateValidateAndPublishToolboxArtifact\(\{/g) || []).length, 2);
   assert.equal((mainSource.match(/generateValidateAndPublishMultiOutput\(\{/g) || []).length, 1);
@@ -246,10 +242,10 @@ test('E04-B runtime预算完整计入Scanner phase与一个Writer child，idle/s
     VCC_EXPORT_SUBJECTS_ACTION,
     PRE_FUND_READ_ONLY_ACTIONS.CHANNEL,
     PRE_FUND_READ_ONLY_ACTIONS.AUDIT,
-    POSITION_READ_ONLY_ACTION,
-    VCC_FINANCIAL_OP_READ_ONLY_ACTION,
-    POSITION_IMPORT_ADAPTER_ACTION
+    VCC_FINANCIAL_OP_READ_ONLY_ACTION
   ];
+  // v3.2.26 平盘后端清空：position:export-run、position:import 两条 runtime policy 已删，25 → 23。
+  assert.equal(expectedActionKeys.length, 23);
   // catalog 保留原清单次序；registry 按领域装配，预算覆盖只依赖完整 action 集合。
   assert.deepEqual(BACKGROUND_EXECUTION_POLICIES.map((policy) => policy.actionKey), expectedActionKeys);
   assert.deepEqual(runtime.policyRegistry.list().map((policy) => policy.actionKey).sort(),

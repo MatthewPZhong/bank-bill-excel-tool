@@ -3,6 +3,11 @@
   "rootCarrierOwnership": "Main observers retain all root carriers until exit; nested workers belong to the root carrier",
   "entries": [
     {
+      "file": "src/main-process/ai-assistant/providers/workbuddy-cli.js",
+      "line": 268,
+      "carrier": "spawn(resolved.command, [...resolved.prefixArgs, ...args], { cwd, env, stdio, detached, windowsHide })"
+    },
+    {
       "file": "src/main-process/background-execution/adapters/utility-process-adapter.js",
       "line": 9,
       "carrier": "electron.utilityProcess.fork(filename, args, options)"

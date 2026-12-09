@@ -1,0 +1,948 @@
+'use strict';
+
+// Amazon Inbounds单管理：主面板（导入文件 / 开始运行 / 导出文件 / 数据管理）与各弹窗。
+//   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md；换算、比对与落库都在主进程，这里只做交互。
+(function installAmazonInboundsController(global) {
+  const OWNER = 'amazon-inbounds';
+  const PAGE_SIZE = 500;
+  const SEARCH_DELAY_MS = 250;
+  const RAW_VIEW_ROW_LIMIT = 2000;
+  const SECTION_TITLES = Object.freeze({ results: '结果表', raw: '原始表', links: '关联表' });
+  // 右对齐的金额列（按表头名）。
+  const NUMBER_HEADERS = Object.freeze(['amount', '[PayableToMerchant (INR)]', 'FX Rate', 'USD']);
+
+  function createAmazonInboundsController({ api, panel, modalHost }) {
+    if (!api || !panel || !modalHost) throw new TypeError('Amazon Inbounds单管理控制器缺少领域依赖');
+    const document = panel.ownerDocument;
+    let active = false;
+    let entered = false;
+    let disposed = false;
+    let renderGeneration = 0;
+    // 进行中的写入 / 导出调用数：大于 0 时不允许离开本模块，避免结果回来时页面已经换了。
+    let pendingCalls = 0;
+    const live = (generation = renderGeneration) => active && !disposed && generation === renderGeneration;
+    const handles = new Set();
+    const listeners = [];
+
+    const elements = {
+      importBtn: panel.querySelector('#amazonInboundsImportBtn'),
+      runBtn: panel.querySelector('#amazonInboundsRunBtn'),
+      exportBtn: panel.querySelector('#amazonInboundsExportBtn'),
+      dataManagerBtn: panel.querySelector('#amazonInboundsDataManagerBtn'),
+      statusBox: panel.querySelector('#amazonInboundsStatusBox')
+    };
+    if (!elements.importBtn || !elements.runBtn || !elements.exportBtn || !elements.dataManagerBtn) {
+      throw new TypeError('Amazon Inbounds单管理面板缺少入口');
+    }
+    const state = { busy: false, canExport: false, pendingFileCount: 0, pendingRowCount: 0 };
+
+    function bind(element, listener) {
+      const guarded = (...args) => { if (live()) return listener(...args); };
+      element.addEventListener('click', guarded);
+      listeners.push(() => element.removeEventListener('click', guarded));
+    }
+
+    function track(promise) {
+      pendingCalls += 1;
+      return Promise.resolve(promise).finally(() => { pendingCalls -= 1; });
+    }
+
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function setStatus(message, tone = 'info') {
+      if (!live()) return;
+      const text = elements.statusBox && elements.statusBox.querySelector('.status-box-text');
+      if (text) text.textContent = String(message || '');
+      if (elements.statusBox) elements.statusBox.dataset.tone = tone;
+    }
+
+    function applyButtons() {
+      elements.importBtn.disabled = state.busy;
+      elements.runBtn.disabled = state.busy;
+      elements.dataManagerBtn.disabled = state.busy;
+      elements.exportBtn.disabled = state.busy || !state.canExport;
+    }
+
+    function applyState(next) {
+      if (!next) return;
+      state.canExport = next.canExport === true;
+      state.pendingFileCount = Number(next.pendingFileCount) || 0;
+      state.pendingRowCount = Number(next.pendingRowCount) || 0;
+      if (live()) applyButtons();
+    }
+
+    const succeeded = (result) => Boolean(result && result.status === 'success');
+    const cancelled = (result) => Boolean(result && result.status === 'cancelled');
+    function failureText(result, fallback) {
+      const message = result && result.message ? String(result.message) : fallback;
+      const lines = result && Array.isArray(result.detailLines) ? result.detailLines.filter((line) => String(line || '').trim()) : [];
+      return [message, ...lines].join('\n');
+    }
+
+    // 弹窗骨架与资金对账数据处理的「链接表管理」一致：通用弹窗卡片，标题栏之后依次是正文（.amazon-inbounds-dialog-body）与通栏底栏。
+    function mountDialog({ title, className = '', contentHtml = '', initialFocusSelector = '', onClose, canClose, parent = undefined }) {
+      if (!live()) {
+        if (typeof onClose === 'function') Promise.resolve().then(() => onClose({ status: 'cancelled', reason: 'disposed' }));
+        return null;
+      }
+      const current = parent === undefined ? modalHost.getTop() : parent;
+      const ancestor = current && current.owner === OWNER ? current : null;
+      let modal;
+      const factory = () => {
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay';
+        const dialog = document.createElement('section');
+        dialog.className = `modal-card amazon-inbounds-card ${className}`.trim();
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-label', title);
+        dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">${escapeHtml(title)}</div>
+          <button class="icon-close" type="button" data-action="close" aria-label="关闭">×</button>
+        </div>
+        ${contentHtml}
+      `;
+        overlay.appendChild(dialog);
+        modal = {
+          overlay,
+          dialog,
+          close: (outcome) => modal.handle.close(outcome && outcome.status ? outcome : undefined),
+          submit: (value) => modal.handle.close({ status: 'submitted', value }),
+          setTitle(text) {
+            dialog.setAttribute('aria-label', text);
+            dialog.querySelector('.dialog-title').textContent = text;
+          },
+          isCurrent: () => live() && modal.handle.isOpen()
+        };
+        dialog.querySelector('[data-action="close"]').addEventListener('click', () => modal.close());
+        return {
+          overlay,
+          dialog,
+          canClose,
+          dismiss: { escape: true, backdrop: true },
+          initialFocus: () => (initialFocusSelector && dialog.querySelector(initialFocusSelector))
+            || dialog.querySelector('input:not(:disabled), select:not(:disabled), button:not([data-action="close"]):not(:disabled)'),
+          onMount(handle) {
+            modal.handle = handle;
+            if (typeof onClose === 'function') handle.closed.then(onClose).catch(() => {});
+          }
+        };
+      };
+      const opened = ancestor ? modalHost.push(ancestor, factory) : modalHost.openRoot(factory, { owner: OWNER });
+      if (opened.status === 'blocked') {
+        if (typeof onClose === 'function') Promise.resolve().then(() => onClose({ status: 'cancelled', reason: 'replaced' }));
+        return null;
+      }
+      handles.add(opened.handle);
+      opened.handle.closed.then(() => handles.delete(opened.handle));
+      return modal;
+    }
+
+    // 打开一个有结果的弹窗：提交时得到提交的值，取消 / 被关闭时得到 null。
+    function openValueDialog(options, setup) {
+      return new Promise((resolve) => {
+        const modal = mountDialog({
+          ...options,
+          onClose: (outcome) => resolve(outcome && outcome.status === 'submitted' ? outcome.value : null)
+        });
+        if (modal) setup(modal);
+      });
+    }
+
+    const listHtml = (lines) => `<ul class="amazon-inbounds-detail-list">
+${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
+        </ul>`;
+
+    // 第一行是结论，其余各行（文件、行号等明细）收进可滚动的列表。
+    function messageHtml(text, tone = '') {
+      const [first, ...rest] = String(text == null ? '' : text).split('\n');
+      const lines = rest.filter((line) => line.trim());
+      return `
+          <p class="amazon-inbounds-message"${tone ? ` data-tone="${escapeHtml(tone)}"` : ''}>${escapeHtml(first)}</p>
+          ${lines.length ? listHtml(lines) : ''}`;
+    }
+
+    function showMessage(title, message, tone = 'info') {
+      return openValueDialog({
+        title,
+        contentHtml: `
+        <div class="amazon-inbounds-dialog-body">${messageHtml(message, tone)}
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="confirm">确定</button>
+        </div>
+      `
+      }, (modal) => {
+        modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => modal.close());
+      });
+    }
+
+    // 确认弹窗：右下角【确认】【取消】，确认得到 true。
+    function confirmDialog({ title, message, detailLines = [], warning = '', confirmText = '确认', danger = false }) {
+      return openValueDialog({
+        title,
+        initialFocusSelector: '[data-action="confirm"]',
+        contentHtml: `
+        <div class="amazon-inbounds-dialog-body">
+          <p class="amazon-inbounds-message">${escapeHtml(message)}</p>
+          ${detailLines.length ? listHtml(detailLines) : ''}
+          ${warning ? `<p class="amazon-inbounds-warning">${escapeHtml(warning)}</p>` : ''}
+        </div>
+        <div class="dialog-actions right">
+          <button class="${danger ? 'danger-btn' : 'primary-btn'} small" type="button" data-action="confirm">${escapeHtml(confirmText)}</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>
+      `
+      }, (modal) => {
+        modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => modal.submit(true));
+        modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => modal.close());
+      }).then((value) => value === true);
+    }
+
+    // 主面板的一次操作：期间四个入口不可用；失败时在状态框和弹窗里说明。
+    async function runPanelAction(task) {
+      if (state.busy || !live()) return null;
+      const generation = renderGeneration;
+      state.busy = true;
+      applyButtons();
+      try {
+        return await task(generation);
+      } catch (error) {
+        if (live(generation)) {
+          const message = error && error.message ? error.message : String(error);
+          setStatus(`操作失败：${message}`, 'error');
+          showMessage('操作失败', message, 'error');
+        }
+        return null;
+      } finally {
+        state.busy = false;
+        if (live()) applyButtons();
+      }
+    }
+
+    function reportFailure(title, result, fallback) {
+      const text = failureText(result, fallback);
+      setStatus(`${title}：${text.split('\n')[0]}`, 'error');
+      showMessage(title, text, 'error');
+    }
+
+    // —— 置入汇率（两步：置入 → 请确认） ——
+
+    function checkFxRate(text) {
+      const value = String(text || '').trim();
+      if (!value) return { message: '请输入汇率' };
+      const match = value.match(/^(\d+)(?:\.(\d+))?$/);
+      if (!match) return { message: '汇率只能是数字，例如 94.598329' };
+      if (match[1].replace(/^0+(?=\d)/, '').length > 9) return { message: '汇率数值过大' };
+      if ((match[2] || '').length > 8) return { message: '汇率最多 8 位小数' };
+      // 与主进程的校验一致：有效数字（去掉前导零与末尾零）最多 15 位，在这一步就指出来，不等到确认之后。
+      if ((match[1] + (match[2] || '')).replace(/^0+/, '').replace(/0+$/, '').length > 15) return { message: '汇率最多 15 位有效数字' };
+      if (!/[1-9]/.test(value)) return { message: '汇率必须大于 0' };
+      return { value };
+    }
+
+    function runSummaryText(preflight, remake) {
+      if (!remake) {
+        return `本次制单 ${preflight.fileCount} 个文件，共 ${preflight.rowCount} 行，Batch # ${preflight.batchFrom} - ${preflight.batchTo}`;
+      }
+      const fresh = preflight.newRows > 0
+        ? `，${preflight.newRows} 行分配新的 Batch # ${preflight.batchFrom} - ${preflight.batchTo}`
+        : '';
+      return `重新制单 ${preflight.rowCount} 行：${preflight.keptRows} 行沿用原 Batch #${fresh}`;
+    }
+
+    // 得到确认后的汇率文本；取消时为 null。【返回】回到第一步并保留已输入的值。
+    function openFxRateDialog({ remake, preflight }) {
+      const inputTitle = remake ? '重新置入汇率' : '置入汇率';
+      return openValueDialog({
+        title: inputTitle,
+        parent: null,
+        initialFocusSelector: '[data-field="fx-rate"]',
+        contentHtml: `
+        <div class="amazon-inbounds-step" data-role="step-input">
+          <div class="amazon-inbounds-dialog-body">
+            <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}</p>
+            <label class="amazon-inbounds-fx-field">
+              <span>INR/USD =</span>
+              <input class="amazon-inbounds-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"
+                data-field="fx-rate" placeholder="例如 94.598329" aria-label="INR/USD 汇率" />
+            </label>
+            <p class="amazon-inbounds-field-error" data-role="error" hidden></p>
+          </div>
+          <div class="dialog-actions right">
+            <button class="primary-btn small" type="button" data-action="done">完成</button>
+            <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+          </div>
+        </div>
+        <div class="amazon-inbounds-step" data-role="step-confirm" hidden>
+          <div class="amazon-inbounds-dialog-body">
+            <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}</p>
+            <p class="amazon-inbounds-fx-confirm">INR/USD = <strong data-role="fx-value"></strong></p>
+            <p class="amazon-inbounds-fx-note">确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Ref 取今天的日期。</p>
+          </div>
+          <div class="dialog-actions right">
+            <button class="primary-btn small" type="button" data-action="confirm">确认</button>
+            <button class="secondary-btn small" type="button" data-action="back">返回</button>
+          </div>
+        </div>
+      `
+      }, (modal) => {
+        const inputStep = modal.dialog.querySelector('[data-role="step-input"]');
+        const confirmStep = modal.dialog.querySelector('[data-role="step-confirm"]');
+        const input = modal.dialog.querySelector('[data-field="fx-rate"]');
+        const error = modal.dialog.querySelector('[data-role="error"]');
+        const shown = modal.dialog.querySelector('[data-role="fx-value"]');
+        let confirmed = '';
+        const showStep = (step) => {
+          inputStep.hidden = step !== 'input';
+          confirmStep.hidden = step !== 'confirm';
+          modal.setTitle(step === 'confirm' ? '请确认汇率' : inputTitle);
+          (step === 'confirm' ? confirmStep.querySelector('[data-action="confirm"]') : input).focus();
+        };
+        const done = () => {
+          const checked = checkFxRate(input.value);
+          if (checked.message) {
+            error.textContent = checked.message;
+            error.hidden = false;
+            input.focus();
+            return;
+          }
+          confirmed = checked.value;
+          shown.textContent = confirmed;
+          showStep('confirm');
+        };
+        input.addEventListener('input', () => { error.hidden = true; });
+        input.addEventListener('keydown', (event) => { if (event.key === 'Enter') done(); });
+        modal.dialog.querySelector('[data-action="done"]').addEventListener('click', done);
+        modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => modal.close());
+        modal.dialog.querySelector('[data-action="back"]').addEventListener('click', () => showStep('input'));
+        modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => modal.submit(confirmed));
+      });
+    }
+
+    // —— 导入文件 / 开始运行 / 导出文件 ——
+
+    function discardToken(token) {
+      if (token) Promise.resolve(api.discardImport(token)).catch(() => {});
+    }
+
+    async function executeRun(generation, { remakeToken = '' } = {}) {
+      const remake = Boolean(remakeToken);
+      const preflight = await track(api.preflightRun(remake ? { remakeToken } : {}));
+      if (!live(generation)) return null;
+      if (!succeeded(preflight)) {
+        discardToken(remakeToken);
+        reportFailure('无法开始运行', preflight, '无法开始运行');
+        return null;
+      }
+      const fxRate = await openFxRateDialog({ remake, preflight });
+      if (!live(generation)) return null;
+      if (fxRate === null) {
+        discardToken(remakeToken);
+        setStatus(remake ? '已取消重新制单' : '已取消运行', 'info');
+        return null;
+      }
+      setStatus('正在制单…', 'info');
+      const result = await track(api.run({ fxRate, expectedRevision: preflight.revision, ...(remake ? { remakeToken } : {}) }));
+      if (!live(generation)) return null;
+      if (!succeeded(result)) {
+        discardToken(remakeToken);
+        reportFailure('制单失败', result, '制单未完成');
+        return null;
+      }
+      applyState(result.state);
+      const done = result.run;
+      setStatus(
+        `${remake ? '重新制单' : '制单'}完成：${done.rowCount} 行，Batch # ${done.batchFrom} - ${done.batchTo}，Ref ${done.ref}。可点击【导出文件】`,
+        'success'
+      );
+      return result;
+    }
+
+    function handleImport() {
+      return runPanelAction(async (generation) => {
+        setStatus('正在读取所选文件…', 'info');
+        const prepared = await track(api.prepareImport());
+        if (!live(generation)) return null;
+        if (cancelled(prepared)) {
+          setStatus('已取消导入', 'info');
+          return null;
+        }
+        if (!succeeded(prepared)) {
+          reportFailure('导入失败', prepared, '导入未完成');
+          return null;
+        }
+        if (prepared.kind === 'existing-pending') {
+          const message = `所选文件之前已经导入，其中 ${prepared.pendingRows} 行尚未制单，无需重复导入，请直接点击【开始运行】`;
+          setStatus(message, 'warning');
+          showMessage('文件已导入', message, 'warning');
+          return prepared;
+        }
+        if (prepared.kind === 'remake') {
+          setStatus('所选文件与之前导入的原始表一致', 'info');
+          const agreed = await confirmDialog({
+            title: '重新制单',
+            message: `所选 ${prepared.fileCount} 个文件共 ${prepared.rowCount} 行，与之前导入的原始表完全一致。是否需要重新制单？`,
+            detailLines: ['重新制单沿用原 Batch #，按重新置入的汇率覆盖 FX Rate、USD 和 Ref。']
+          });
+          if (!live(generation)) return null;
+          if (!agreed) {
+            discardToken(prepared.remakeToken);
+            setStatus('已取消重新制单', 'info');
+            return null;
+          }
+          return executeRun(generation, { remakeToken: prepared.remakeToken });
+        }
+        const committed = await track(api.commitImport({ importToken: prepared.importToken }));
+        if (!live(generation)) return null;
+        if (!succeeded(committed)) {
+          reportFailure('导入失败', committed, '导入未完成');
+          return null;
+        }
+        applyState(committed.state);
+        setStatus(`已导入 ${committed.fileCount} 个文件，共 ${committed.rowCount} 行，待制单。请点击【开始运行】`, 'success');
+        return committed;
+      });
+    }
+
+    function handleRun() {
+      return runPanelAction((generation) => executeRun(generation));
+    }
+
+    function handleExport() {
+      return runPanelAction(async (generation) => {
+        const result = await track(api.exportResult());
+        if (!live(generation) || cancelled(result)) return null;
+        if (!succeeded(result)) {
+          reportFailure('导出失败', result, '导出未完成');
+          return null;
+        }
+        setStatus(`已导出本批结果表 ${result.rowCount} 行：${result.fileName}`, 'success');
+        return result;
+      });
+    }
+
+    // —— 数据管理 ——
+
+    function tableHtml(headers, rows, { emptyText, extraClass = '' }) {
+      if (!rows.length) return `<div class="amazon-inbounds-empty">${escapeHtml(emptyText)}</div>`;
+      return `
+      <div class="table-wrapper amazon-inbounds-table-wrap" data-role="scroller">
+        <table class="data-table amazon-inbounds-table ${extraClass}">
+          <thead><tr>${headers.map((header) => `<th${NUMBER_HEADERS.includes(header) ? ' class="number"' : ''}>${escapeHtml(header)}</th>`).join('')}</tr></thead>
+          <tbody>${rowsHtml(headers, rows)}</tbody>
+        </table>
+      </div>
+    `;
+    }
+
+    function rowsHtml(headers, rows) {
+      return rows.map((row) => `<tr>${row.map((cell, index) => (
+        `<td${NUMBER_HEADERS.includes(headers[index]) ? ' class="number"' : ''}>${escapeHtml(cell)}</td>`
+      )).join('')}</tr>`).join('');
+    }
+
+    function openRawFileView(file, headers, rows) {
+      // 主进程只送来前若干行；总行数看文件记录。
+      const shown = rows.slice(0, RAW_VIEW_ROW_LIMIT);
+      const total = Number.isInteger(file.rowCount) ? Math.max(file.rowCount, shown.length) : rows.length;
+      const note = total > shown.length
+        ? `<p class="amazon-inbounds-view-note">共 ${total} 行，这里显示前 ${shown.length} 行；完整内容请用【另存为】查看。</p>`
+        : `<p class="amazon-inbounds-view-note">共 ${total} 行，导入时间 ${escapeHtml(file.importedAt)}，${escapeHtml(file.statusText)}。</p>`;
+      const modal = mountDialog({
+        title: file.fileName,
+        className: 'amazon-inbounds-view-card',
+        initialFocusSelector: '[data-action="return"]',
+        contentHtml: `
+        <div class="amazon-inbounds-dialog-body amazon-inbounds-view-body">
+          ${note}
+          ${tableHtml(headers, shown, { emptyText: '该文件没有数据行' })}
+        </div>
+        <div class="dialog-actions right">
+          <button class="secondary-btn small" type="button" data-action="return">返回</button>
+        </div>
+      `
+      });
+      if (modal) modal.dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
+    }
+
+    // 原始表【导出】：先选导入日期区间。得到 { startDate, endDate }，取消为 null。
+    function chooseDateRange({ startDate = '', endDate = '' }) {
+      return openValueDialog({
+        title: '导出原始表',
+        initialFocusSelector: '[data-field="start"]',
+        contentHtml: `
+        <div class="amazon-inbounds-dialog-body">
+          <div class="amazon-inbounds-range-fields">
+            <label><span>开始日期</span><input class="amazon-inbounds-input" type="date" data-field="start" value="${escapeHtml(startDate)}" /></label>
+            <label><span>结束日期</span><input class="amazon-inbounds-input" type="date" data-field="end" value="${escapeHtml(endDate)}" /></label>
+          </div>
+          <p class="amazon-inbounds-field-error" data-role="error" hidden></p>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="confirm">确认</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>
+      `
+      }, (modal) => {
+        const start = modal.dialog.querySelector('[data-field="start"]');
+        const end = modal.dialog.querySelector('[data-field="end"]');
+        const error = modal.dialog.querySelector('[data-role="error"]');
+        const fail = (message) => { error.textContent = message; error.hidden = false; };
+        [start, end].forEach((input) => input.addEventListener('input', () => { error.hidden = true; }));
+        modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => modal.close());
+        modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => {
+          if (!start.value || !end.value) return fail('请选择开始日期和结束日期');
+          if (start.value > end.value) return fail('开始日期不能晚于结束日期');
+          return modal.submit({ startDate: start.value, endDate: end.value });
+        });
+      });
+    }
+
+    function openDataManager({ initialSection = 'results' } = {}) {
+      const managerState = {
+        section: Object.hasOwn(SECTION_TITLES, initialSection) ? initialSection : 'results',
+        queries: { results: '', raw: '', links: '' },
+        busy: false
+      };
+      // 当前栏已加载的内容：分页表记 headers / rows / total，原始表记文件列表与读取时的修订号。
+      let view = { section: '', headers: [], rows: [], total: 0, files: [], revision: null, loadingMore: false };
+      let renderVersion = 0;
+      let searchTimer = null;
+      const modal = mountDialog({
+        title: '数据管理',
+        parent: null,
+        className: 'amazon-inbounds-manager-card',
+        initialFocusSelector: '[data-field="search"]',
+        canClose: () => !managerState.busy,
+        onClose: () => {
+          if (searchTimer !== null) clearTimeout(searchTimer);
+          searchTimer = null;
+          refreshPanelState();
+        },
+        contentHtml: `
+        <div class="amazon-inbounds-manager-layout">
+          <nav class="amazon-inbounds-manager-nav" aria-label="数据分类">
+            <button class="amazon-inbounds-nav-item" type="button" data-section="results">结果表</button>
+            <button class="amazon-inbounds-nav-item" type="button" data-section="raw">原始表</button>
+            <button class="amazon-inbounds-nav-item" type="button" data-section="links">关联表</button>
+          </nav>
+          <section class="amazon-inbounds-manager-pane">
+            <div class="amazon-inbounds-manager-toolbar">
+              <h3 data-role="manager-title"></h3>
+              <div class="amazon-inbounds-manager-tools">
+                <span class="amazon-inbounds-count" data-role="count"></span>
+                <input class="amazon-inbounds-search" type="search" data-field="search" placeholder="查询" aria-label="查询" autocomplete="off" spellcheck="false" />
+              </div>
+            </div>
+            <div class="amazon-inbounds-manager-content" data-role="manager-content" aria-busy="true"></div>
+          </section>
+        </div>
+        <div class="dialog-actions amazon-inbounds-manager-footer">
+          <div class="amazon-inbounds-footer-spacer"></div>
+          <button class="primary-btn small" type="button" data-action="import-links" disabled>导入</button>
+          <button class="secondary-btn small" type="button" data-action="export" disabled>导出</button>
+          <button class="secondary-btn small" type="button" data-action="return">返回</button>
+        </div>
+      `
+      });
+      if (!modal) return null;
+      const content = modal.dialog.querySelector('[data-role="manager-content"]');
+      const title = modal.dialog.querySelector('[data-role="manager-title"]');
+      const count = modal.dialog.querySelector('[data-role="count"]');
+      const search = modal.dialog.querySelector('[data-field="search"]');
+      const importButton = modal.dialog.querySelector('[data-action="import-links"]');
+      const exportButton = modal.dialog.querySelector('[data-action="export"]');
+      const returnButton = modal.dialog.querySelector('[data-action="return"]');
+      const current = (generation, version) => live(generation) && modal.handle.isOpen() && version === renderVersion;
+
+      function updateButtons() {
+        const loaded = view.section === managerState.section;
+        importButton.disabled = managerState.busy || managerState.section !== 'links';
+        importButton.title = managerState.section === 'links' ? '导入修改后的关联表，确认后同步修改结果表' : '仅「关联表」栏可导入';
+        exportButton.disabled = managerState.busy || !loaded;
+        returnButton.disabled = managerState.busy;
+        search.disabled = managerState.busy;
+      }
+
+      function setCount() {
+        if (view.section !== managerState.section) { count.textContent = ''; return; }
+        if (view.section === 'raw') { count.textContent = `共 ${view.files.length} 个文件`; return; }
+        count.textContent = view.rows.length < view.total
+          ? `共 ${view.total} 行，已显示 ${view.rows.length} 行`
+          : `共 ${view.total} 行`;
+      }
+
+      function showLoadError(message, retry) {
+        content.setAttribute('aria-busy', 'false');
+        content.innerHTML = `
+        <div class="amazon-inbounds-load-error">
+          <p>${escapeHtml(message)}</p>
+          <button class="secondary-btn small" type="button" data-action="retry">重试</button>
+        </div>
+      `;
+        content.querySelector('[data-action="retry"]').addEventListener('click', retry);
+      }
+
+      const listPage = (section, payload) => (section === 'results' ? api.listResults(payload) : api.listLinks(payload));
+
+      // 结果表 / 关联表：每次取一页，滚到接近底部时续载。
+      async function loadMore() {
+        const section = view.section;
+        if (view.loadingMore || view.rows.length >= view.total || (section !== 'results' && section !== 'links')) return;
+        const generation = renderGeneration;
+        const version = renderVersion;
+        view.loadingMore = true;
+        try {
+          const page = await listPage(section, { query: managerState.queries[section], offset: view.rows.length, limit: PAGE_SIZE });
+          if (!current(generation, version)) return;
+          if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
+          const body = content.querySelector('tbody');
+          if (body && page.rows.length) body.insertAdjacentHTML('beforeend', rowsHtml(view.headers, page.rows));
+          view.rows = view.rows.concat(page.rows);
+          view.total = page.rows.length ? page.total : view.rows.length;
+          setCount();
+        } catch (error) {
+          if (current(generation, version)) count.textContent = `续载失败：${error.message || error}`;
+        } finally {
+          if (current(generation, version)) view.loadingMore = false;
+        }
+      }
+
+      function bindRawActions() {
+        content.querySelectorAll('[data-raw-action]').forEach((button) => {
+          button.addEventListener('click', () => {
+            const file = view.files.find((item) => String(item.id) === button.dataset.fileId);
+            if (!file) return;
+            if (button.dataset.rawAction === 'view') viewRawFile(file);
+            else if (button.dataset.rawAction === 'save') saveRawFile(file);
+            else deleteRawFile(file);
+          });
+        });
+      }
+
+      function rawFilesHtml(files) {
+        if (!files.length) {
+          return `<div class="amazon-inbounds-empty">${managerState.queries.raw ? '没有符合条件的原始表' : '还没有导入过原始表'}</div>`;
+        }
+        return `
+        <div class="table-wrapper amazon-inbounds-table-wrap">
+          <table class="data-table amazon-inbounds-raw-table">
+            <thead><tr><th>文件名</th><th>导入时间</th><th>处理状态</th><th>操作</th></tr></thead>
+            <tbody>${files.map((file) => `
+              <tr>
+                <td class="amazon-inbounds-file-name">${escapeHtml(file.fileName)}</td>
+                <td>${escapeHtml(file.importedAt)}</td>
+                <td><span class="amazon-inbounds-state" data-state="${escapeHtml(file.status)}">${escapeHtml(file.statusText)}</span></td>
+                <td class="amazon-inbounds-row-actions">
+                  <button class="text-action" type="button" data-raw-action="view" data-file-id="${escapeHtml(file.id)}">查看</button>
+                  <button class="text-action" type="button" data-raw-action="save" data-file-id="${escapeHtml(file.id)}">另存为</button>
+                  <button class="text-action danger" type="button" data-raw-action="delete" data-file-id="${escapeHtml(file.id)}">删除</button>
+                </td>
+              </tr>
+            `).join('')}</tbody>
+          </table>
+        </div>
+      `;
+      }
+
+      async function render() {
+        const generation = renderGeneration;
+        if (!live(generation) || !modal.handle.isOpen()) return;
+        const version = ++renderVersion;
+        const section = managerState.section;
+        const query = managerState.queries[section];
+        modal.dialog.querySelectorAll('[data-section]').forEach((button) => {
+          const selected = button.dataset.section === section;
+          button.classList.toggle('active', selected);
+          button.setAttribute('aria-current', selected ? 'page' : 'false');
+        });
+        title.textContent = SECTION_TITLES[section];
+        if (search.value !== query) search.value = query;
+        view = { section: '', headers: [], rows: [], total: 0, files: [], revision: null, loadingMore: false };
+        content.setAttribute('aria-busy', 'true');
+        content.innerHTML = '<div class="amazon-inbounds-loading">正在读取…</div>';
+        setCount();
+        updateButtons();
+        try {
+          if (section === 'raw') {
+            const listed = await api.listRawFiles({ query });
+            if (!current(generation, version)) return;
+            if (!succeeded(listed)) throw new Error(failureText(listed, '读取失败'));
+            view = { ...view, section, files: listed.rows || [], revision: listed.revision };
+            content.innerHTML = rawFilesHtml(view.files);
+            bindRawActions();
+          } else {
+            const page = await listPage(section, { query, offset: 0, limit: PAGE_SIZE });
+            if (!current(generation, version)) return;
+            if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
+            view = { ...view, section, headers: page.headers || [], rows: page.rows || [], total: Number(page.total) || 0 };
+            content.innerHTML = tableHtml(view.headers, view.rows, {
+              emptyText: query ? '没有符合条件的数据' : `${SECTION_TITLES[section]}还没有数据`,
+              extraClass: section === 'links' ? 'amazon-inbounds-link-table' : 'amazon-inbounds-result-table'
+            });
+            const scroller = content.querySelector('[data-role="scroller"]');
+            if (scroller) {
+              scroller.addEventListener('scroll', () => {
+                if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 240) loadMore();
+              });
+            }
+          }
+          content.setAttribute('aria-busy', 'false');
+          setCount();
+          updateButtons();
+        } catch (error) {
+          if (!current(generation, version)) return;
+          showLoadError(error.message || String(error), () => render());
+        }
+      }
+
+      // 数据管理里的一次写入 / 导出：期间不可关闭、不可切换，结束后按需要刷新当前栏。
+      async function runManagerAction(task) {
+        if (managerState.busy || !modal.isCurrent()) return null;
+        const generation = renderGeneration;
+        managerState.busy = true;
+        updateButtons();
+        try {
+          return await task(generation);
+        } catch (error) {
+          if (live(generation)) showMessage('操作失败', error && error.message ? error.message : String(error), 'error');
+          return null;
+        } finally {
+          managerState.busy = false;
+          if (live(generation) && modal.handle.isOpen()) updateButtons();
+        }
+      }
+
+      async function viewRawFile(file) {
+        const generation = renderGeneration;
+        const version = renderVersion;
+        let found;
+        try {
+          found = await api.getRawFile({ fileId: file.id });
+        } catch (error) {
+          // 主进程拒绝了这次请求（如等待资源超时）：照样给出读取失败的原因。
+          found = { status: 'failed', message: error && error.message ? error.message : String(error) };
+        }
+        if (!current(generation, version) || !modal.handle.isTop()) return;
+        if (!succeeded(found)) {
+          showMessage('无法查看', failureText(found, '读取失败'), 'error');
+          return;
+        }
+        openRawFileView(found.file, found.headers, found.rows);
+      }
+
+      function saveRawFile(file) {
+        return runManagerAction(async (generation) => {
+          const result = await track(api.saveRawFile({ fileId: file.id }));
+          if (!live(generation) || cancelled(result)) return;
+          if (!succeeded(result)) showMessage('另存为失败', failureText(result, '保存未完成'), 'error');
+          else showMessage('另存为完成', `已保存 ${result.rowCount} 行：${result.fileName}`, 'success');
+        });
+      }
+
+      function deleteRawFile(file) {
+        return runManagerAction(async (generation) => {
+          const linked = Number(file.linkRowCount) || 0;
+          const agreed = await confirmDialog({
+            title: '删除原始表',
+            message: `确认删除原始表「${file.fileName}」（${file.rowCount} 行）？`,
+            detailLines: linked
+              ? [`由它制单生成的 ${linked} 行关联表数据会一并删除，结果表随之减少 ${linked} 行。`]
+              : ['该文件没有对应的关联表数据，只删除原始表。'],
+            warning: '删除后不可恢复。',
+            confirmText: '删除',
+            danger: true
+          });
+          if (!live(generation) || !agreed) return;
+          const result = await track(api.deleteRawFile({ fileId: file.id, expectedRevision: view.revision }));
+          if (!live(generation)) return;
+          if (!succeeded(result)) {
+            showMessage('删除失败', failureText(result, '删除未完成'), 'error');
+          } else {
+            applyState(result.state);
+            showMessage('删除完成', `已删除原始表「${result.fileName}」${result.deletedRawRows} 行，一并删除关联表 ${result.deletedLinkRows} 行。`, 'success');
+          }
+          await render();
+        });
+      }
+
+      function exportSection() {
+        const section = managerState.section;
+        return runManagerAction(async (generation) => {
+          let payload = { section };
+          if (section === 'raw') {
+            const dates = view.files.map((file) => String(file.importedAt || '').slice(0, 10)).filter(Boolean).sort();
+            const range = await chooseDateRange({ startDate: dates[0] || '', endDate: dates[dates.length - 1] || '' });
+            if (!live(generation) || !range) return;
+            payload = { section, ...range };
+          }
+          const result = await track(api.exportData(payload));
+          if (!live(generation) || cancelled(result)) return;
+          if (!succeeded(result)) showMessage('导出失败', failureText(result, '导出未完成'), 'error');
+          else showMessage('导出完成', `已导出${SECTION_TITLES[section]} ${result.rowCount} 行：${result.fileName}`, 'success');
+        });
+      }
+
+      // 关联表【导入】：选文件 → 与现有关联表比对 → 确认页 → 整表替换，结果表随之变化。
+      function importLinks() {
+        return runManagerAction(async (generation) => {
+          const prepared = await track(api.prepareLinkImport());
+          if (!live(generation) || cancelled(prepared)) return;
+          if (!succeeded(prepared)) {
+            showMessage('导入失败', failureText(prepared, '导入未完成'), 'error');
+            return;
+          }
+          const summary = prepared.summary || {};
+          if (!prepared.changed) {
+            // 与库内一致不等于与换算结果一致：之前保存过手工更正的 USD 时，这里照样提示行数。
+            const mismatch = summary.usdMismatch > 0
+              ? `其中 ${summary.usdMismatch} 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，现有关联表里也是这些值。`
+              : '';
+            showMessage('没有变化', `「${prepared.fileName}」与现有关联表完全一致（${summary.unchanged || 0} 行），无需导入。${mismatch}`, 'info');
+            return;
+          }
+          const agreed = await confirmDialog({
+            title: '确认导入关联表',
+            message: `用「${prepared.fileName}」替换现有关联表：`,
+            detailLines: [
+              `新增 ${summary.added} 行，修改 ${summary.modified} 行，删除 ${summary.removed} 行，不变 ${summary.unchanged} 行`,
+              `关联表与结果表：${prepared.resultRowsBefore} 行 → ${prepared.resultRowsAfter} 行`
+            ],
+            warning: summary.usdMismatch > 0
+              ? `有 ${summary.usdMismatch} 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，将按文件里的值保存。`
+              : ''
+          });
+          if (!live(generation)) return;
+          if (!agreed) {
+            Promise.resolve(api.discardLinkImport(prepared.importToken)).catch(() => {});
+            return;
+          }
+          const committed = await track(api.commitLinkImport({ importToken: prepared.importToken }));
+          if (!live(generation)) return;
+          if (!succeeded(committed)) {
+            showMessage('导入失败', failureText(committed, '导入未完成'), 'error');
+          } else {
+            applyState(committed.state);
+            showMessage('导入完成', `关联表已更新：新增 ${committed.added} 行，修改 ${committed.modified} 行，删除 ${committed.removed} 行；结果表已同步。`, 'success');
+          }
+          await render();
+        });
+      }
+
+      modal.dialog.querySelectorAll('[data-section]').forEach((button) => {
+        button.addEventListener('click', () => {
+          if (managerState.busy || managerState.section === button.dataset.section) return;
+          managerState.section = button.dataset.section;
+          render();
+        });
+      });
+      const applySearch = () => {
+        if (searchTimer !== null) clearTimeout(searchTimer);
+        searchTimer = null;
+        if (managerState.queries[managerState.section] === search.value.trim()) return;
+        managerState.queries[managerState.section] = search.value.trim();
+        render();
+      };
+      search.addEventListener('input', () => {
+        if (searchTimer !== null) clearTimeout(searchTimer);
+        searchTimer = setTimeout(applySearch, SEARCH_DELAY_MS);
+      });
+      search.addEventListener('keydown', (event) => { if (event.key === 'Enter') applySearch(); });
+      importButton.addEventListener('click', importLinks);
+      exportButton.addEventListener('click', exportSection);
+      returnButton.addEventListener('click', () => modal.close());
+      render();
+      return modal;
+    }
+
+    // —— 生命周期 ——
+
+    async function refreshPanelState() {
+      const generation = renderGeneration;
+      if (!live(generation)) return null;
+      try {
+        const result = await api.getState();
+        if (!live(generation)) return null;
+        if (succeeded(result)) applyState(result);
+        return result;
+      } catch (_error) {
+        return null;
+      }
+    }
+
+    async function enter() {
+      if (disposed) return { status: 'stale' };
+      active = true;
+      const generation = ++renderGeneration;
+      applyButtons();
+      try {
+        const result = await api.getState();
+        if (!live(generation)) return { status: 'stale' };
+        if (!succeeded(result)) throw new Error(failureText(result, '状态读取失败'));
+        applyState(result);
+        if (!entered) {
+          if (state.pendingRowCount > 0) {
+            setStatus(`有 ${state.pendingFileCount} 个文件共 ${state.pendingRowCount} 行待制单，可点击【开始运行】`, 'info');
+          } else {
+            setStatus('欢迎使用小助手', 'info');
+          }
+        }
+        entered = true;
+        return { status: 'ready' };
+      } catch (error) {
+        if (!live(generation)) return { status: 'stale' };
+        setStatus(`状态读取失败：${error && error.message ? error.message : String(error)}`, 'error');
+        return { status: 'error' };
+      }
+    }
+
+    function leave() {
+      if (pendingCalls > 0) return { status: 'blocked' };
+      const closed = modalHost.closeOwner(OWNER, 'navigation');
+      if (closed.status === 'blocked') return { status: 'blocked' };
+      active = false;
+      ++renderGeneration;
+      return { status: 'left' };
+    }
+
+    function invalidate() {
+      return live() ? refreshPanelState() : Promise.resolve(null);
+    }
+
+    function dispose() {
+      if (disposed) return;
+      active = false;
+      disposed = true;
+      ++renderGeneration;
+      for (const handle of handles) if (handle.isOpen()) handle.dispose();
+      handles.clear();
+      for (const remove of listeners.splice(0)) remove();
+    }
+
+    bind(elements.importBtn, handleImport);
+    bind(elements.runBtn, handleRun);
+    bind(elements.exportBtn, handleExport);
+    bind(elements.dataManagerBtn, () => openDataManager());
+
+    return Object.freeze({
+      enter,
+      leave,
+      invalidate,
+      dispose,
+      commands: Object.freeze({ import: handleImport, run: handleRun, export: handleExport, openDataManager })
+    });
+  }
+
+  const exports = Object.freeze({ createAmazonInboundsController });
+  global.__amazonInboundsController = exports;
+  if (typeof module !== 'undefined' && module.exports) module.exports = exports;
+})(typeof window !== 'undefined' ? window : globalThis);

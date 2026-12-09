@@ -618,7 +618,7 @@ test('normalizeFilePlanV1 reuseFrozenOutputsOf：按冻结输出逐项核对声�
   }
 });
 
-test('normalizeFilePlanV1 reuseFrozenOutputsOf：省略文件名时沿用冻结值；冻结项带预先生成的产物证据时不沿用（Codex 第六轮）', async (t) => {
+test('normalizeFilePlanV1 reuseFrozenOutputsOf：省略文件名时沿用冻结值；冻结项带预先生成的产物证据时不沿用（Codex 第六轮）', (t) => {
   const env = setup(t);
   const { normalizeFilePlanV1 } = require('../../../src/main-process/archive-center/file-plan');
   const input = { filePath: env.source, role: 'input', sourceOperation: 'toolbox:merge:input' };
@@ -629,16 +629,20 @@ test('normalizeFilePlanV1 reuseFrozenOutputsOf：省略文件名时沿用冻结�
     { reuseFrozenOutputsOf: frozenNamed });
   assert.equal(reused.outputs[0].originalName, '月报.xlsx', '省略文件名时沿用冻结值');
 
-  const { captureStagedInputEvidenceAsync } = require('../../../src/main-process/position-reconciliation/input-staging');
-  const { positionOutputFilePlanEvidence } = require('../../../src/main-process/position-reconciliation/archive-file-plan-evidence');
+  // v3.2.26 平盘后端清空：产出这类证据的平盘导入暂存与证据构造函数已删除，文件计划仍识别升级前的
+  //   平盘异常报告证据（共享分支随重做清理）。这里按同一形状就地构造证据，守护“带证据的冻结项不沿用”。
+  const crypto = require('node:crypto');
   const reportPath = path.join(env.userDataDir, 'run-data/position-reconciliation/import-staging/report-job/anomaly-report/平盘来源异常数据_report-job.xlsx');
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.writeFileSync(reportPath, 'synthetic pre-generated report');
-  const evidence = await captureStagedInputEvidenceAsync(reportPath);
   const report = { filePath: reportPath, role: 'output', sourceOperation: 'position-reconciliation:source:prepare-import' };
+  const reportSnapshot = normalizeFilePlanV1({ version: 1, allocation: 'eager', inputs: [], outputs: [report] })
+    .outputs[0].targetSnapshot.snapshot;
   const frozenReport = normalizeFilePlanV1({ version: 1, allocation: 'eager', inputs: [], outputs: [{ ...report,
-    ...positionOutputFilePlanEvidence({ artifactKey: 'source-import-anomaly-report', sourceSnapshot: evidence.stagedSnapshot,
-      expectedSha256: evidence.stagedSha256, sizeBytes: evidence.stagedSizeBytes }) }] });
+    preGeneratedOutput: { version: 1, kind: 'position-anomaly-report', producerArtifactKey: 'source-import-anomaly-report',
+      sourceSnapshot: reportSnapshot,
+      expectedSha256: crypto.createHash('sha256').update(fs.readFileSync(reportPath)).digest('hex'),
+      expectedSizeBytes: fs.statSync(reportPath).size } }] });
   assert.ok(frozenReport.outputs[0].preGeneratedOutput, '前置：冻结项带预先生成的产物证据');
   assert.throws(() => normalizeFilePlanV1({ version: 1, allocation: 'eager', inputs: [input], outputs: [report] },
     { reuseFrozenOutputsOf: frozenReport }), { code: 'ARCHIVE_FILE_PLAN_INVALID' });

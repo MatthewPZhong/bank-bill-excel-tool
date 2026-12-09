@@ -134,7 +134,7 @@ const CONSTANTS = loadMainConstants([
   'BILL_SPLIT_ROW_FILTER_MAPPING_FIELD', 'BILL_SPLIT_ROW_FILTER_ENABLED_OPTION',
   'PREPROCESS_ROW_FILTER_MAPPING_FIELD', 'PREPROCESS_ROW_FILTER_ENABLED_OPTION', 'DUPLICATE_ROW_FILTER_MAPPING_FIELD',
   'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION', 'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
-  'SUPPORTED_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION'
+  'SUPPORTED_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION'
 ]);
 
 function createMain(database, constantOverrides = {}) {
@@ -149,7 +149,7 @@ function createMain(database, constantOverrides = {}) {
     'normalizeBundleBillSplitMeta',
     'upgradeLegacyBundleFeatureFilterRefs',
     'readTemplateBundleFile',
-    'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'isCurrencyOnlyMerchantMapping'
   ], {
     ...CONSTANTS,
@@ -202,12 +202,12 @@ const ENUM_VALUES = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Deb
 
 function createGenerationMain(database) {
   return loadMainFunctions([
-    'validateTemplateConfiguration', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'validateFeatureFiltersPayload', 'collectFeatureFilterRefs', 'buildExportTargetFields',
+    'validateTemplateConfiguration', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'validateFeatureFiltersPayload', 'collectFeatureFilterRefs', 'buildExportTargetFields',
     'buildMappingTargetFields', 'buildManagedMappingFields', 'getPrimaryMappedField', 'getMappingFieldValues',
     'normalizeMappedFields', 'resolveCurrentMappings', 'decodeCustomInputMappingValue', 'normalizeMappingRows',
     'normalizeExportMappingRows', 'buildCompatibleBigAccounts', 'isFilenameMappingMode', 'getTemplateMappingConfig',
-    'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'resolveStatementFeatureFilters',
-    'buildBillSplitMergeConfig', 'buildAmountSplitByFieldConfig', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload',
+    'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'resolveStatementFeatureFilters',
+    'buildBillSplitMergeConfig', 'buildAmountSplitByFieldConfig', 'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload',
     'validateCurrencyBigAccountConfiguration', 'buildCurrencyBigAccountMappingConfig', 'isCurrencyOnlyMerchantMapping',
     'normalizeBundleTemplateHeaders', 'normalizeBundleBillSplitMeta', 'isLegacyOrientedTemplateMappings'
   ], {

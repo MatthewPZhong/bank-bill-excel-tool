@@ -2,8 +2,8 @@
 //   覆盖（D17–D19 第一批）：在模板文件导入并启用新结构（按位置改名、删列、新增列）后，「导入文件」按 main.js 的装配
 //         同时接受新结构与内置 46 列；按新结构导出的入金渠道银行对账单读出后对应回内置 46 列，二次分流入金表时
 //         按同一结构的入金表签名流式入库（14 个字段）；「链接表管理」识别为入金表并标明按当前版本读取；
-//         预置场景引用的银行字段不阻止启用；平盘银行导入（真实流式 Worker 预检与写入）与重复入账匹配导入按同一装配接受新结构、
-//         按内置列名取交互字段入库；恢复默认后新结构文件被拒并附指引，内置结构文件照常。
+//         预置场景引用的银行字段不阻止启用；重复入账匹配导入按同一装配接受新结构；恢复默认后新结构文件被拒并附指引，
+//         内置结构文件照常。（平盘银行导入随 v3.2.26 平盘后端清空移除。）
 //
 // 导入入口是 IPC + 对话框绑定，本脚本镜像其识别 / 读取 / 落库调用（与 linked-input-template-version.js 同范式）。
 // 用法：node scripts/integration/bank-statement-input-template-version.js
@@ -19,7 +19,6 @@ const XLSX = require('xlsx');
 const { AppDatabase } = require('../../src/backend/database');
 const linkedRepo = require('../../src/backend/database/linked-table-repository');
 const { BANK_STATEMENT_FIELDS } = require('../../src/constants/bank-statement-fields');
-const { POSITION_BANK_ROW_FIELDS } = require('../../src/main-process/position-reconciliation/constants');
 const { ALL_TABLE_SIGNATURES, BANK_DEPOSIT_SIGNATURE, LINKED_IMPORT_SIGNATURES } = require('../../src/constants/table-signatures');
 const { detectTableType } = require('../../src/main-process/table-type-detector');
 const { streamLinkedRowsToInsert } = require('../../src/main-process/linked-table-stream-source');
@@ -27,7 +26,6 @@ const { readBankStatement } = require('../../src/main-process/bank-statement-io'
 const { projectLinkedRow, versionSignatureOf, withBankStatementStructure } = require('../../src/main-process/linked-structure-signatures');
 const { bankStatementSourceHeaders, resolveBankStatementStructure } = require('../../src/main-process/bank-statement-structure');
 const { createTemplateResourceService } = require('../../src/main-process/template-resources/service');
-const { createPositionReconciliationService } = require('../../src/main-process/position-reconciliation/service');
 const { createDuplicateInboundMatchService } = require('../../src/main-process/duplicate-inbound-match/service');
 const { BILL_HEADERS } = require('../../src/main-process/duplicate-inbound-match/document-statement-reader');
 
@@ -56,11 +54,8 @@ async function run() {
   const builtinFile = writeBank(path.join(temporary, '银行对账单-内置结构.xlsx'), BANK_STATEMENT_FIELDS,
     [{ ...DEPOSIT_ROW, BizId: 'IT-BIZ-2', ReconciliationId: 'IT-R-2', 合并单号: '合并-2' }]);
   const results = [];
-  // 与 main.js 注入平盘 / 重复入账匹配服务的 resolveBankSourceHeaders 相同。
+  // 与 main.js 注入重复入账匹配服务的 resolveBankSourceHeaders 相同。
   const resolveBankSourceHeaders = async () => bankStatementSourceHeaders(await resolveBankStatementStructure(templates));
-  const positionBatch = Object.freeze({ batchId: 1, batchNumber: '2026-11-01-001', taskRunId: 'integration-bank-structure',
-    taskKey: 'position-reconciliation:bank:import', moduleId: 'position-reconciliation', parentRunId: 'integration-bank-parent',
-    operationKey: 'integration-bank-operation' });
 
   const cases = [
     ['导入并启用新结构：预置场景引用的银行字段不阻止启用，列对应展示改名与置空', async () => {
@@ -100,27 +95,6 @@ async function run() {
       const signatures = withBankStatementStructure(LINKED_IMPORT_SIGNATURES, await resolveBankStatementStructure(templates));
       const detected = await detectTableType(v2File, signatures);
       assert.deepEqual([detected.status, detected.tableKey, detected.matchedVersion], ['matched', 'bank-deposit', true]);
-    }],
-    ['平盘银行导入按同一装配接受新结构：真实 Worker 单遍导入，按内置列名取交互字段入库', async () => {
-      let sequence = 0;
-      const position = createPositionReconciliationService({ userDataDir: path.join(temporary, 'position'),
-        templatePath: path.join(ROOT, 'assets', '平盘银行对账单.xlsx'), positionImportEngine: 'streaming',
-        operationTokenProvider: () => `integration-bank-${++sequence}`, resolveBankSourceHeaders });
-      try {
-        const file = writeBank(path.join(temporary, '平盘银行对账单-新结构.xlsx'), BANK_V2,
-          [{ ...DEPOSIT_ROW, Channel: 'DBS', 地区: 'HK', BizId: 'IT-POS-1' }]);
-        const prepared = await position.prepareBankImport([file]);
-        assert.equal(prepared.status, 'needs-confirmation', JSON.stringify(prepared));
-        const applied = await position.applyBankImport(prepared.token, positionBatch,
-          position.bankImportArchiveIntent(prepared.token).map((item) => item.filePath));
-        assert.equal(applied.status, 'ok', JSON.stringify(applied));
-        const [{ originalRow }] = position.store.getBankRows({ channels: ['DBS'], months: ['2026-10'] });
-        // v3.2.22 起平盘只保存交互字段：改名列 / 已删除列不是交互字段，不入库。
-        assert.deepEqual(Object.keys(originalRow), [...POSITION_BANK_ROW_FIELDS]);
-        assert.deepEqual([originalRow.BizId, originalRow.Channel, originalRow['地区'], originalRow['原始行号']], ['IT-POS-1', 'DBS', 'HK', 2]);
-      } finally {
-        position.close();
-      }
     }],
     ['重复入账匹配导入按同一装配接受新结构，分组与内置结构一致', async () => {
       const documentFile = path.join(temporary, '单据对账单.xlsx');

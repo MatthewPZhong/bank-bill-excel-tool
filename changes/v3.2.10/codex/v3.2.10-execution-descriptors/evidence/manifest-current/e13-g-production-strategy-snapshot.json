@@ -142,34 +142,6 @@
       "legacyAvailable": true
     },
     {
-      "actionKey": "position:export-run",
-      "disposition": "managed",
-      "capabilityMode": "thread-single",
-      "effectiveMode": "legacy",
-      "effectiveWorkerCount": 0,
-      "adapterKind": "native",
-      "eligibilityThreshold": null,
-      "downgradeReason": "production gate not yet passed",
-      "featureFlag": false,
-      "benchmarkEvidenceId": null,
-      "recoveryStatus": "probe",
-      "legacyAvailable": true
-    },
-    {
-      "actionKey": "position:import",
-      "disposition": "managed",
-      "capabilityMode": "utility-process",
-      "effectiveMode": "legacy",
-      "effectiveWorkerCount": 0,
-      "adapterKind": "existing-dispatch",
-      "eligibilityThreshold": null,
-      "downgradeReason": "PENDING_HUMAN_REVIEW",
-      "featureFlag": false,
-      "benchmarkEvidenceId": null,
-      "recoveryStatus": "probe",
-      "legacyAvailable": true
-    },
-    {
       "actionKey": "pre-fund:bank-import",
       "disposition": "legacy-preserved",
       "capabilityMode": "legacy",
@@ -549,8 +521,8 @@
     }
   ],
   "counts": {
-    "actionCount": 39,
+    "actionCount": 37,
     "productionEnabledCount": 1,
-    "legacyEffectiveCount": 38
+    "legacyEffectiveCount": 36
   }
 }

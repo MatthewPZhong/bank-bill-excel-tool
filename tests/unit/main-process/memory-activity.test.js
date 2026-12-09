@@ -70,6 +70,22 @@ test('所有 IPC 默认观察，目标新路径自身准入；控制和取消不
   assert.equal(await callbacks.get('bizOpReconV327:run')({}), 1, '已下线通道名不再自带准入豁免');
 });
 
+test('AI助手浮窗的发送与停止不等屏障：发送同步进入处理函数，随后的 Esc 取消不会排在它后面；读取配置仍受观察', async () => {
+  const callbacks = new Map(); const ipc = { handle: (name, callback) => callbacks.set(name, callback) };
+  const order = [];
+  registerWithMemoryActivity(ipc, () => {
+    ipc.handle('assistant-window:send', () => { order.push('send'); return memoryActivitySnapshot().blockers.length; });
+    ipc.handle('assistant-window:cancel', () => { order.push('cancel'); return memoryActivitySnapshot().blockers.length; });
+    ipc.handle('assistant-window:get-config', () => memoryActivitySnapshot().blockers.length);
+  });
+  // 发送与取消都同步进入处理函数：取消不会排在一个还在等屏障的发送后面
+  const send = callbacks.get('assistant-window:send')({}, '问题');
+  const cancel = callbacks.get('assistant-window:cancel')({});
+  assert.deepEqual(order, ['send', 'cancel']);
+  assert.deepEqual([await send, await cancel], [0, 0], '不登记为增长未知的主进程活动');
+  assert.equal(await callbacks.get('assistant-window:get-config')({}), 1);
+});
+
 test('拆分账单行管理激活 / 结束撤销会话属控制操作：低档租约占用时照常执行，同通道的配置读取仍等待屏障', async (t) => {
   const g = governor(t); const lease = await g.acquirePhaseLease(request);
   const callbacks = new Map(); const calls = [];

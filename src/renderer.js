@@ -1,4 +1,5 @@
 let darkModeController = null;
+let dynamicBackground = null;
 const DEFAULT_BACKGROUND_SETTINGS = Object.freeze({
   colorHex: '#efe8da',
   imageDataUrl: '',
@@ -90,6 +91,11 @@ const MODULES = Object.freeze({
   vccFinancialOp: {
     id: 'vcc-financial-op',
     name: 'VCC财务OP校验'
+  },
+  // v3.2.26：Amazon Inbounds单管理（id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  amazonInbounds: {
+    id: 'amazon-inbounds',
+    name: 'Amazon Inbounds单管理'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -347,6 +353,7 @@ const elements = {
   vccOpCalcShowBalanceBtn: document.getElementById('vccOpCalcShowBalanceBtn'),
   vccOpCalcStatusBox: document.getElementById('vccOpCalcStatusBox'),
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
+  amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -509,6 +516,9 @@ function initializeDomainControllers(info) {
     differenceApi: window.__vccFinancialOpDifference, reviewProjection: window.__vccReviewProjection,
     previewEnabled: window.desktopApi.previewCapture === true
   });
+  domainControllers.amazonInbounds = window.__amazonInboundsController.createAmazonInboundsController({
+    api: window.desktopApi.amazonInbounds, panel: elements.amazonInboundsModulePanel, modalHost
+  });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
     scenarioSubscribers: [() => reconIdFixController.reloadScenarios({ updateStatus: false })],
@@ -640,11 +650,18 @@ const balanceManagementDialogs = window.__balanceManagementDialogs.createBalance
 const aiSettingsDialogs = window.__aiSettingsDialogs.createAiSettingsDialogs({
   api: {
     automation: window.desktopApi.automation,
+    // v3.2.26：AI助手 节（启用、浮窗尺寸与缩回时间、接入方式、默认模型、指定会话）
+    aiAssistant: window.desktopApi.aiAssistant,
     templates: { list: window.desktopApi.templates.list },
     statementChannels: { list: window.desktopApi.statementChannels.list }
   },
   modalBridge,
   ui: { escapeHtml }
+});
+
+// v3.2.26：设置 → 通用设置（开机自启动、开启应用后台）。
+const generalSettingsDialogs = window.__generalSettingsDialogs.createGeneralSettingsDialogs({
+  api: { generalSettings: window.desktopApi.generalSettings }
 });
 
 // v3.2.18：设置 → 数据管理 → 链接表保留期限。
@@ -676,6 +693,7 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
     mountBankAccounts: (pane, options) => bankAccountsDialogs.mountBankAccounts(pane, options),
     mountBalanceManagement: (pane, options) => balanceManagementDialogs.mountBalanceManagement(pane, options),
     mountAiSettings: (pane, options) => aiSettingsDialogs.mountAiSettings(pane, options),
+    mountGeneralSettings: (pane, options) => generalSettingsDialogs.mountGeneralSettings(pane, options),
     mountLinkedTableRetention: (container, options) => linkedTableRetentionDialogs.mountLinkedTableRetention(container, options),
     applyAppUpdateActionResult, applyAppUpdateStatus,
     getAppUpdateStatus: () => state.appUpdateStatus,
@@ -685,12 +703,8 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
 
 const positionReconciliationUI = window.__positionReconciliation
   ? window.__positionReconciliation.createPositionReconciliationUI({
-      api: window.desktopApi && window.desktopApi.positionReconciliation,
       panel: elements.positionReconciliationModulePanel,
-      openModal,
-      closeModal,
       createAlertDialog,
-      createConfirmDialog,
       modalHost,
       modalBridge
     })
@@ -920,7 +934,8 @@ function getModuleRouter() {
         domainControllers.duplicateInbound),
       entry(MODULES.vccOpCalc, elements.vccOpCalcModulePanel,
         domainControllers.vccOpCalc),
-      entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp)
+      entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
+      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;
@@ -1238,14 +1253,26 @@ function applyBackgroundSettings(backgroundSettings) {
   updateBackgroundControls(normalized);
 }
 
+// v3.2.26 动态背景特效：外观设置已加载且勾选、页面当前为深色时启用；预览截图保持静态画面。
+function syncDynamicBackground(snapshot) {
+  if (!dynamicBackground && window.DynamicBackground && elements.appShell) {
+    dynamicBackground = window.DynamicBackground.create({
+      host: elements.appShell, document, window, modalRoot: elements.modalRoot, signal: shellAbort.signal
+    });
+  }
+  dynamicBackground?.setActive(snapshot.ready && snapshot.dynamicBackgroundEnabled
+    && document.documentElement.dataset.theme === 'dark' && window.desktopApi?.previewCapture !== true);
+}
+
 function getDarkModeController() {
   if (!darkModeController && window.DarkModeUI) {
     darkModeController = window.DarkModeUI.createController({
       api: window.desktopApi?.settings,
       document,
-      onChange: () => applyBackgroundSettings(
-        state.isBackgroundPaletteOpen ? state.backgroundDraft : state.backgroundSettings
-      )
+      onChange: (snapshot) => {
+        applyBackgroundSettings(state.isBackgroundPaletteOpen ? state.backgroundDraft : state.backgroundSettings);
+        syncDynamicBackground(snapshot);
+      }
     });
     window.addEventListener('unload', () => darkModeController.dispose(), { once: true });
   }
@@ -2151,50 +2178,6 @@ async function applyFullInfo(info) {
   } else if (info.previewModal === 'position-reconciliation-panel') {
     setTimeout(() => {
       applyPositionReconciliationPanelPreviewState();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-data-manager') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewDataManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-differences') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewDifferenceManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-linked-manager') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewLinkedManager();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-raw-sources') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewRawSourceDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-source-delete') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewSourceDeleteDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-run-scope') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewRunScopeDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-result') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewResultDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-account-mapping') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewMappingDialog();
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-progress') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('importing');
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-stopping') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('stopping');
-    }, 120);
-  } else if (info.previewModal === 'position-reconciliation-import-committing') {
-    setTimeout(() => {
-      positionReconciliationUI?.previewImportProgress('committing');
     }, 120);
   } else if (info.previewModal === 'scenario-config-c4-gateway') {
     setTimeout(() => {

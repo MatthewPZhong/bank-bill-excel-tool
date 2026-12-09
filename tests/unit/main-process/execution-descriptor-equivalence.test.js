@@ -8,8 +8,15 @@ const {
 } = require('../../../src/main-process/execution-descriptors/composition');
 const { BACKGROUND_EXECUTION_POLICIES } = require('../../../src/main-process/execution-descriptors/policy-catalog');
 const { activeRuntimeBaseline, captureRuntimeBaseline, baselineRuntimeOptions } = require('../../helpers/execution-descriptor-runtime-baseline');
-// 固定 fixture 不改；当前期望 = 扣除 v3.2.20 已下线模块 action 后的基线。
-const baseline = activeRuntimeBaseline(require('../../fixtures/execution-descriptors/runtime-baseline.json'));
+// 固定 fixture 不改；当前期望 = 扣除 v3.2.20 已下线模块 action、v3.2.26 已清空的平盘 action 后的基线。
+// v3.2.26 平盘后端清空：position:export-run、position:import 两条 runtime policy 已删。先按精确 actionKey 从固定
+//   基线扣除，再交给 helper 扣除已下线模块并由剩余 policy 重算 counts / staticKeys / registryKeys。
+const CLEARED_RUNTIME_ACTION_KEYS = Object.freeze(['position:export-run', 'position:import']);
+const fixedBaseline = require('../../fixtures/execution-descriptors/runtime-baseline.json');
+const baseline = activeRuntimeBaseline({
+  ...fixedBaseline,
+  actions: fixedBaseline.actions.filter((action) => !CLEARED_RUNTIME_ACTION_KEYS.includes(action.actionKey))
+});
 
 function authorityPaths(generation) {
   const root = path.resolve(`/descriptor-equivalence/${generation}`);
@@ -24,13 +31,21 @@ function bind(compiled, actionKey, input = { marker: '保留业务输入' }) {
   return compiled.bindInputForAction({ actionKey, operationKey: 'equivalence-operation', input });
 }
 
-test('Main 最终装配入口保持其余 25 action 的完整冻结 runtime 映射且 catalog 只读', () => {
+test('Main 最终装配入口保持其余 23 action 的完整冻结 runtime 映射且 catalog 只读', () => {
   const compiled = composeExecutionDescriptors(baselineRuntimeOptions());
+  // v3.2.26 平盘后端清空：固定基线 49 条中恰好扣除 2 条平盘 action，其余 action 25 → 23。
+  assert.equal(
+    fixedBaseline.actions.filter((action) => CLEARED_RUNTIME_ACTION_KEYS.includes(action.actionKey)).length,
+    2
+  );
+  assert.equal(baseline.actions.length, 23);
   assert.deepEqual(captureRuntimeBaseline(compiled.policyRegistry), baseline);
   assert.equal(Object.isFrozen(BACKGROUND_EXECUTION_POLICIES), true);
   assert.deepEqual([...BACKGROUND_EXECUTION_POLICIES].map((policy) => policy.actionKey).sort(),
     compiled.policies.map((policy) => policy.actionKey).sort());
-  assert.equal(compiled.moduleIds.length, 9);
+  // v3.2.26 平盘后端清空：平盘 descriptor 已删，模块 9 → 8。
+  assert.equal(compiled.moduleIds.length, 8);
+  assert.equal(compiled.moduleIds.includes('position'), false);
 });
 
 test('全部 Main binder 保留输入并注入本代 authority', () => {

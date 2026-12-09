@@ -80,6 +80,7 @@ function measurePage(expectedScaleFactor) {
     ['duplicateInboundMatchModulePanel', 'duplicateInboundMatchStatusBox'],
     ['vccOpCalcModulePanel', 'vccOpCalcStatusBox'],
     ['vccFinancialOpModulePanel', 'vccFinancialOpStatusBox'],
+    ['amazonInboundsModulePanel', 'amazonInboundsStatusBox'],
     ['bankStatementModulePanel', 'bankStatementStatusBox'],
     ['preFundReconciliationModulePanel', 'preFundReconciliationStatusBox'],
     ['reconIdFixModulePanel', 'reconIdFixStatusBox'],
@@ -96,6 +97,7 @@ function measurePage(expectedScaleFactor) {
   const welcomeStatusIds = new Set([
     'duplicateInboundMatchStatusBox',
     'vccFinancialOpStatusBox',
+    'amazonInboundsStatusBox',
     'reconIdFixStatusBox',
     'positionReconciliationStatusBox'
   ]);

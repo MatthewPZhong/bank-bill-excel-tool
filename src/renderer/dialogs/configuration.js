@@ -4989,6 +4989,8 @@
       let currentBillSplitRowFilterRules = cloneRowFilterRules(payload.billSplitMeta && payload.billSplitMeta.rowFilterRules);
       // v3.2.19：原始账单预处理「过滤账单」的过滤规则（【规则设置】带回的草稿，点【保存】时随映射保存）
       let currentPreprocessRowFilterRules = cloneRowFilterRules(payload.template && payload.template.preprocessRowFilterRules);
+      // v3.2.26：「单一日期文件过滤原始账单」（【规则设置】带回的草稿，点【保存】时随映射保存）
+      let currentPreprocessSingleDateFilter = Boolean(payload.template && payload.template.preprocessSingleDateFilter === true);
       // v3.2.21：原始账单预处理「跨 Sheet 回填」规则（【规则设置】带回的草稿，点【保存】时随映射保存；未设置为 null）
       let currentCrossSheetBackfillRule = cloneCrossSheetBackfillRule(payload.template && payload.template.crossSheetBackfillRule);
       // v3.2.18：模板的特征值列表（【特征值管理】保存/删除即时落库后回写）；各行在「选择特征值」中选用。
@@ -5851,8 +5853,10 @@
           headers: payload.template.headers || [],
           initialRules: currentPreprocessRowFilterRules,
           tooltip: PREPROCESS_ROW_FILTER_TOOLTIP,
-          onDone: (nextRules) => {
+          singleDateFilter: { checked: currentPreprocessSingleDateFilter },
+          onDone: (nextRules, { singleDateFilter = false } = {}) => {
             currentPreprocessRowFilterRules = cloneRowFilterRules(nextRules);
+            currentPreprocessSingleDateFilter = singleDateFilter;
             returnToModal(overlay);
           },
           onCancel: () => {
@@ -6224,6 +6228,7 @@
             currencyBigAccounts: cloneCurrencyBigAccountPairs(currentCurrencyBigAccounts),
             billSplitRowFilterRules: cloneRowFilterRules(currentBillSplitRowFilterRules),
             preprocessRowFilterRules: cloneRowFilterRules(currentPreprocessRowFilterRules),
+            preprocessSingleDateFilter: currentPreprocessSingleDateFilter,
             // v3.2.21：模板日期格式（没有渲染「日期格式」行时不提交，保持原值）
             ...(dateFormatRow ? { dateFormat: currentDateFormat } : {}),
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
@@ -7162,6 +7167,10 @@
     const BILL_SPLIT_ROW_FILTER_TOOLTIP = `同一规则内的条件需全部满足；满足任一规则的账单参与拆分/合并，其余账单按模板映射关系生成。${ROW_FILTER_FIELD_COMPARE_HINT}`;
     const PREPROCESS_ROW_FILTER_TOOLTIP = `同一规则内的条件需全部满足；满足任一规则的账单保留为原始账单加工表，用于生成明细/余额账单，其余账单不参与生成。${ROW_FILTER_FIELD_COMPARE_HINT}`;
 
+    // v3.2.26：只在「原始账单预处理 → 过滤账单」的规则设置里显示
+    const SINGLE_DATE_FILTER_LABEL = '单一日期文件过滤原始账单';
+    const SINGLE_DATE_FILTER_HINT = '每个文件、每个账户最晚一天的明细一定保留。更早的明细，如果那天的账单已经做过（余额管理里已有当天余额，或同批另一个文件就是那天的账单）就去掉，没做过就保留。去掉的明细会在导入后列出，请核对。';
+
     function createBlankRowFilterCondition() {
       return { field: '', op: '等于', value: '' };
     }
@@ -7183,7 +7192,8 @@
     }
 
     // 返回 { rules, errors }：字段与值都为空的条件忽略，没有条件的规则忽略；值去首尾空白。
-    function normalizeRowFilterDraft(groups, { missingMessage = '请至少设置一条过滤规则' } = {}) {
+    //   allowEmpty（v3.2.26）：勾选「单一日期文件过滤原始账单」时可以没有规则。
+    function normalizeRowFilterDraft(groups, { missingMessage = '请至少设置一条过滤规则', allowEmpty = false } = {}) {
       const rules = [];
       const errors = [];
       groups.forEach((group) => {
@@ -7196,7 +7206,7 @@
           .filter((condition) => condition.field !== '' || condition.value !== '');
         if (conditions.length) rules.push({ seq: rules.length + 1, conditions });
       });
-      if (!rules.length) {
+      if (!rules.length && !allowEmpty) {
         errors.push(missingMessage);
       }
       rules.forEach((rule) => {
@@ -7215,7 +7225,7 @@
     // v3.2.21：title / label / addLabel / missingMessage 供「跨 Sheet 回填 → 待回填行条件」复用本编辑器
     function createRowFilterRulesDialog({
       headers = [], initialRules = [], tooltip = '', title = '过滤规则设置', label = '过滤规则',
-      addLabel = '+ 新增过滤规则', missingMessage = '请至少设置一条过滤规则', onDone, onCancel
+      addLabel = '+ 新增过滤规则', missingMessage = '请至少设置一条过滤规则', singleDateFilter = null, onDone, onCancel
     }) {
       const overlay = createOverlay();
       const dialog = document.createElement('div');
@@ -7238,6 +7248,14 @@
               <button class="text-action small" type="button" data-action="add-rule">${escapeHtml(addLabel)}</button>
             </div>
           </div>
+          ${singleDateFilter ? `
+          <div class="single-date-filter-row">
+            <label class="single-date-filter-label">
+              <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
+              <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}</span>
+            </label>
+            <div class="single-date-filter-hint">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
+          </div>` : ''}
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="save">保存</button>
@@ -7357,12 +7375,13 @@
       });
 
       dialog.querySelector('[data-action="save"]').addEventListener('click', () => {
-        const { rules, errors } = normalizeRowFilterDraft(groups, { missingMessage });
+        const singleDateChecked = Boolean(singleDateFilter && dialog.querySelector('[data-role="single-date-filter"]').checked);
+        const { rules, errors } = normalizeRowFilterDraft(groups, { missingMessage, allowEmpty: singleDateChecked });
         if (errors.length) {
           pushAlert(overlay, () => createAlertDialog(errors.map((line) => escapeHtml(line)).join('<br>'), { onConfirm: null }));
           return;
         }
-        onDone(rules);
+        onDone(rules, { singleDateFilter: singleDateChecked });
       });
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => onCancel());
       dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());

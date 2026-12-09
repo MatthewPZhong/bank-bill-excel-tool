@@ -70,6 +70,24 @@ function cloneRowsWithMetadata(rows = []) {
     };
   }
 
+  // v3.2.26：「单一日期文件过滤原始账单」的开启标记与去掉的明细
+  if (rows.singleDateFilter && typeof rows.singleDateFilter === 'object') {
+    clonedRows.singleDateFilter = {
+      ...rows.singleDateFilter,
+      droppedRows: (Array.isArray(rows.singleDateFilter.droppedRows) ? rows.singleDateFilter.droppedRows : [])
+        .map((row) => ({ ...row }))
+    };
+  }
+
+  if (Array.isArray(rows.singleDateDroppedDays)) {
+    clonedRows.singleDateDroppedDays = rows.singleDateDroppedDays.map((day) => ({ ...day }));
+    if (rows.singleDateBankName !== undefined) clonedRows.singleDateBankName = rows.singleDateBankName;
+  }
+
+  if (Array.isArray(rows.singleDateKeptDays)) {
+    clonedRows.singleDateKeptDays = rows.singleDateKeptDays.map((day) => ({ ...day }));
+  }
+
   if (Array.isArray(rows.sourceRows)) {
     clonedRows.sourceRows = cloneRowsWithMetadata(rows.sourceRows);
   }

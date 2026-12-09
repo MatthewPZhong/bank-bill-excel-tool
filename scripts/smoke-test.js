@@ -25,6 +25,8 @@ const { runReconIdFixEngineGatewaySmokeTests } = require('./smoke/recon-id-fix-e
 const { runRenderStatusBoxSmokeTests } = require('./smoke/render-status-box');
 // v2.1.7 round 2 R5：F1 默认 AND（仅新建）+ 资金红线三层护栏
 const { runScenarioC1DefaultsSmokeTests } = require('./smoke/scenario-c1-defaults');
+// v3.2.26：Amazon Inbounds单管理 — 资金口径与最短主链路
+const { runAmazonInboundsSmokeTests } = require('./smoke/amazon-inbounds');
 
 async function run() {
   const context = createSmokeContext();
@@ -50,6 +52,8 @@ async function run() {
   runRenderStatusBoxSmokeTests();
   // v2.1.7 round 2 R5：F1 默认 AND（仅新建）+ pickConditionsLogicChecked + 资金红线三层护栏 + 引擎 fallback OR 回归
   runScenarioC1DefaultsSmokeTests();
+  // v3.2.26：Amazon Inbounds单管理 USD 舍入、汇率校验、Batch # 续号与导入 → 制单 → 结果表
+  await runAmazonInboundsSmokeTests();
   console.log('smoke test passed');
 }
 

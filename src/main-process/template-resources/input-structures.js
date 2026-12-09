@@ -18,7 +18,7 @@ const {
   SOURCE_DEFINITIONS,
   SOURCE_REQUIRED_FIELDS,
   SOURCE_TYPES
-} = require('../position-reconciliation/constants');
+} = require('./position-structures');
 const {
   BUSINESS_BILL_FIELDS,
   BUSINESS_BILL_SHEET_NAME,
@@ -57,12 +57,12 @@ const {
 const { REFUND_ORDER_REQUIRED_COLUMNS } = require('../../constants/refund-backfill-fields');
 const { CHANNEL_HEADER: BANK_ACCOUNT_CHANNEL_HEADER } = require('../bank-accounts/constants');
 
-// 平盘链接原始表：与导入 Worker 相同的流式读取（openPositionWorkbook + readPhysicalHeader）。按需加载，目录不依赖导入模块。
+// 平盘链接原始表：流式读取第 1 行表头（openPositionWorkbook + readPhysicalHeader，v3.2.25 及之前平盘导入的读法）。按需加载。
 async function positionRuntimeHeaders(filePath) {
   const {
     openPositionWorkbook,
     readPhysicalHeader
-  } = require('../../backend/position-reconciliation-import/xlsx-reader');
+  } = require('./xlsx-header-reader');
   const workbook = await openPositionWorkbook(filePath, { sstTempRoot: path.join(path.dirname(filePath), 'sst') });
   try {
     return [await readPhysicalHeader(workbook, workbook.sheets[0])];
@@ -210,7 +210,7 @@ async function bankStatementRuntimeHeaders(filePath) {
   const {
     openPositionWorkbook,
     readPhysicalHeader
-  } = require('../../backend/position-reconciliation-import/xlsx-reader');
+  } = require('./xlsx-header-reader');
   const sheetJs = readBankStatementHeaderRow(filePath);
   let streamed = sheetJs;
   const workbook = await openPositionWorkbook(filePath, { sstTempRoot: path.join(path.dirname(filePath), 'sst') });

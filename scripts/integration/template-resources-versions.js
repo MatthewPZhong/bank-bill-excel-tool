@@ -1,5 +1,6 @@
 // 设置 · 模板文件「用户版本」集成验证（真实主库迁移 + 真实各模块写出）
-//   覆盖：导入并启用后，资金对账、重复入金、平盘、VCC 结果导出（Worker）按用户版本样式写出，表头与数据不变；
+//   覆盖：导入并启用后，资金对账、重复入金、VCC 结果导出（Worker）按用户版本样式写出，表头与数据不变；
+//         平盘银行对账单模板仍可导入并启用（v3.2.26 平盘后端清空后暂无写出方，模板资源保留）；
 //         恢复默认后回到内置样式；版本文件被改动时导出中止并指向设置；重建服务（模拟重启）后状态保持；
 //         版本文件只落 {userData}/template-resources/。
 //
@@ -19,11 +20,10 @@ const { AppDatabase } = require('../../src/backend/database');
 const { createTemplateResourceService } = require('../../src/main-process/template-resources/service');
 const { PreFundReconciliationService } = require('../../src/main-process/pre-fund-reconciliation/service');
 const { DuplicateInboundMatchService } = require('../../src/main-process/duplicate-inbound-match/service');
-const { PositionReconciliationService } = require('../../src/main-process/position-reconciliation/service');
 const { createVccFinancialOpService } = require('../../src/main-process/vcc-financial-op-service');
 const { createResultExportFixture } = require('../../tests/helpers/vcc-result-export');
 const { MAIL_HEADERS } = require('../../src/main-process/duplicate-inbound-match/excel-writer');
-const { POSITION_BANK_HEADERS } = require('../../src/main-process/position-reconciliation/constants');
+const { POSITION_BANK_HEADERS } = require('../../src/main-process/template-resources/position-structures');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const MARK = 'FF00B050';
@@ -90,14 +90,6 @@ function duplicateExporter(mailTemplateSource, bankTemplateSource) {
   return service;
 }
 
-function positionExporter(templateSource) {
-  const service = Object.create(PositionReconciliationService.prototype);
-  service.templatePath = path.join(ROOT, 'assets', '平盘银行对账单.xlsx');
-  service.templateSource = templateSource;
-  service.store = { getBankRows: () => [{ workingRow: { Channel: 'IT', BillDate: '2026-10-01', 'Credit Amount': '5' }, hit_summary: '', hit_type: '', match_detail: '' }] };
-  return service;
-}
-
 async function run() {
   console.log('==== 模板文件用户版本 集成验证 ====');
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'template-resources-versions-'));
@@ -155,18 +147,26 @@ async function run() {
       assert.equal(mailSheet.getCell('E2').value, '12.34');
       assert.equal(fillOf(written.worksheets[1].getCell('A1')), MARK);
     }],
-    ['平盘银行数据导出：按用户版本写出且仍为 49 列', async () => {
+    ['平盘银行对账单模板：后端清空后仍可导入并启用，经来源取得的当前版本即导入的那份且仍为 49 列', async () => {
       const file = await restyle('assets/平盘银行对账单.xlsx', path.join(files, 'position.xlsx'), (workbook) => {
         workbook.getWorksheet('渠道对账单').getColumn(4).width = 29;
       });
-      await importAndEnable(service, 'position-bank', file);
-      const outputPath = path.join(outputs, '平盘.xlsx');
-      await positionExporter(service.source('position-bank', 'position-reconciliation-process'))
-        .exportBank({ channels: ['IT'], months: ['2026-10'] }, outputPath);
-      const sheet = (await readWorkbook(outputPath)).getWorksheet('渠道对账单');
-      assert.equal(sheet.getColumn(4).width, 29);
-      assert.deepEqual(headerRow(sheet, POSITION_BANK_HEADERS.length), [...POSITION_BANK_HEADERS]);
-      assert.equal(String(sheet.getRow(1).getCell(POSITION_BANK_HEADERS.length + 1).value ?? ''), '');
+      const version = await importAndEnable(service, 'position-bank', file);
+      assert.equal(version.label, 'V2');
+      const lease = await service.source('position-bank', 'position-reconciliation-process').acquire({ label: '平盘银行数据导出' });
+      try {
+        const workbook = new ExcelJS.Workbook();
+        if (lease.bytes) await workbook.xlsx.load(lease.bytes);
+        else await workbook.xlsx.readFile(lease.filePath);
+        const sheet = workbook.getWorksheet('渠道对账单');
+        assert.equal(sheet.getColumn(4).width, 29);
+        assert.deepEqual(headerRow(sheet, POSITION_BANK_HEADERS.length), [...POSITION_BANK_HEADERS]);
+        assert.equal(String(sheet.getRow(1).getCell(POSITION_BANK_HEADERS.length + 1).value ?? ''), '');
+      } finally {
+        lease.release();
+      }
+      const { resource } = await service.get('position-bank');
+      assert.deepEqual([resource.current.source, resource.current.label], ['user', 'V2']);
     }],
     ['VCC 结果导出：Pending 计算表版本字节经 Main 交给 Worker，按该样式写出并通过正式校验', async () => {
       const file = await restyle('assets/VCC财务OP校验/移除归档Pending发生额计算表.xlsx', path.join(files, 'pending.xlsx'), (workbook) => {
@@ -191,18 +191,26 @@ async function run() {
       assert.equal(fillOf(pending.getCell('A1')), MARK);
     }],
     ['版本文件被改动：导出中止并指向设置，不生成目标文件', async () => {
-      const versionFile = path.join(userData, 'template-resources', 'position-bank', 'v2.xlsx');
+      const versionFile = path.join(userData, 'template-resources', 'dup-recall-mail', 'v2.xlsx');
       assert.ok(fs.existsSync(versionFile));
       fs.appendFileSync(versionFile, Buffer.from('tamper'));
-      const outputPath = path.join(outputs, '平盘-篡改.xlsx');
+      const outputPath = path.join(outputs, '重复入金召回-篡改.xlsx');
       await assert.rejects(
-        positionExporter(service.source('position-bank', 'position-reconciliation-process'))
-          .exportBank({ channels: ['IT'], months: ['2026-10'] }, outputPath),
+        duplicateExporter(
+          service.source('dup-recall-mail', 'duplicate-inbound-match'),
+          service.source('bank-statement', 'duplicate-inbound-match')
+        ).export({ savePath: outputPath }),
         /当前版本 V2 不可用：版本文件已被修改.*请在 设置 → 模板文件 恢复默认或重新导入/
       );
       assert.equal(fs.existsSync(outputPath), false);
-      const { resource } = await service.get('position-bank');
+      const { resource } = await service.get('dup-recall-mail');
       assert.equal(resource.current.validation, 'failed');
+      // 平盘模板同样受版本文件校验保护：改动后取用被拒。
+      fs.appendFileSync(path.join(userData, 'template-resources', 'position-bank', 'v2.xlsx'), Buffer.from('tamper'));
+      await assert.rejects(
+        service.source('position-bank', 'position-reconciliation-process').acquire({ label: '平盘银行数据导出' }),
+        /当前版本 V2 不可用：版本文件已被修改/
+      );
     }],
     ['重建服务后版本、当前指针与变更记录保持；版本文件只在 userData/template-resources', async () => {
       service = createService();

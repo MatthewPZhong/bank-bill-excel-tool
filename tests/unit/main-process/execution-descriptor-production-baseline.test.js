@@ -10,10 +10,22 @@ const catalog = require('../../../src/main-process/execution-descriptors/policy-
 const { bindingSnapshot } = require('../../../src/main-process/background-execution/action-task-binding-registry');
 const root = path.resolve(__dirname, '../../..');
 
-test('固定批准基线接受当前25个runtime与1个production，catalog与私有authority保持一致', () => {
+// v3.2.26 平盘后端清空：position:import、position:export-run 两条 runtime policy 与批准基线条目已删，
+//   runtime 25 → 23；批准基线计数 action 39 → 37、implemented 25 → 23、legacy effective 38 → 36。
+test('固定批准基线接受当前23个runtime与1个production，catalog与私有authority保持一致', () => {
   const compiled = composition.composeExecutionDescriptors({ availableParallelism: 4 });
-  assert.equal(compiled.policies.length, 25);
+  assert.equal(compiled.policies.length, 23);
   assert.equal(compiled.policies.filter(policy => policy.production.enabled).length, 1);
+  const approved = require('../../../src/main-process/background-execution/approved-execution-baseline.json');
+  assert.deepEqual(approved.capabilityInventory.counts, {
+    actionCount: 37, implementedCount: 23, legacyOnlyCount: 12, platformCanaryCount: 2
+  });
+  assert.deepEqual(approved.productionStrategy.counts, {
+    actionCount: 37, productionEnabledCount: 1, legacyEffectiveCount: 36
+  });
+  for (const section of [approved.capabilityInventory, approved.productionStrategy]) {
+    assert.equal(section.actions.some((action) => action.actionKey.startsWith('position:')), false);
+  }
   assert.deepEqual(compiled.policies.map(policy => policy.actionKey).sort(),
     catalog.BACKGROUND_EXECUTION_POLICIES.map(policy => policy.actionKey).sort());
 });

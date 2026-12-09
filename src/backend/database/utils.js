@@ -144,6 +144,8 @@ function buildTemplateSummaryFromRow(row) {
     featureFilters: parseFeatureFilterList(row.featureFilterJson),
     // v3.2.19：「原始账单预处理 → 过滤账单」的过滤规则（未设置为 []；开关是映射行）
     preprocessRowFilterRules: normalizeRowFilterRules(row.preprocessRowFilterRulesJson),
+    // v3.2.26：「过滤账单 → 规则设置」里的「单一日期文件过滤原始账单」是否勾选（「过滤账单」也勾选时才生效）
+    preprocessSingleDateFilter: Number(row.preprocessSingleDateFilter || 0) === 1,
     // v3.2.21：「原始账单预处理 → 跨 Sheet 回填」规则（未设置为 null；开关是映射行）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(row.crossSheetBackfillRuleJson)
   };

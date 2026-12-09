@@ -18,7 +18,11 @@ const RETIRED_RECOVERY_ACTION_KEYS = Object.freeze([
   'biz-op-v327:export-flow-check',
   'biz-op-v327:export-result-full',
   'biz-op-v327:export-result-diff',
-  'biz-op-v327:export-errors'
+  'biz-op-v327:export-errors',
+  // v3.2.26：平盘对账后端清空。这两个 action 未启用过带关键意图的生产路径，正常不会留下 hold；
+  //   这里只作兜底：万一存在遗留记录，同样只读跳过，不因找不到 provider / TaskPolicy 阻断启动。
+  'position:import',
+  'position:export-run'
 ]);
 const RETIRED_SET = new Set(RETIRED_RECOVERY_ACTION_KEYS);
 

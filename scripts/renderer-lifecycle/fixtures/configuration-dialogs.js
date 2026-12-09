@@ -3240,6 +3240,72 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('cfg.savedPre()'), [{ rules: saved, toggle: '', splitRules: [] }]);
   });
 
+  // v3.2.26「单一日期文件过滤原始账单」：只在「过滤账单」的规则设置里显示；勾了可以没有规则；随映射【保存】提交。
+  const SINGLE_DATE_SELECTOR = '[data-role=single-date-filter]';
+  const savedSingleDate = () => js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].preprocessSingleDateFilter,call.args[0].preprocessRowFilterRules])`);
+  await test('单一日期文件过滤原始账单：默认不勾选，没勾时仍至少一条规则；勾选后可以没有规则，随【保存】提交', async () => {
+    const enabled = [{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }];
+    await openPreprocessMapping(enabled);
+    await js('cfg.openFilter();');
+    assert.deepEqual(await js(`(()=>{const box=cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}');return [box.checked,box.closest('label').textContent.trim()];})()`),
+      [false, '单一日期文件过滤原始账单']);
+    assert.match(await js(`cfg.filter.querySelector('.single-date-filter-hint').textContent`), /最晚一天的明细一定保留.*已经做过.*就去掉，没做过就保留.*请核对/);
+    await js(`cfg.filter.querySelector('[data-action=save]').click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请至少设置一条过滤规则/);
+    await js(`cfg.top().querySelector('button').click();`); await tick();
+    await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').click();cfg.filter.querySelector('[data-action=save]').click();`); await tick();
+    assert.equal(await js('cfg.top()===cfg.overlay'), true);
+    // 再次打开回显暂存的勾选
+    await js('cfg.openFilter();');
+    assert.equal(await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').checked`), true);
+    await js(`cfg.filter.querySelector('[data-action=save]').click();`); await tick();
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await savedSingleDate(), [[true, []]]);
+    // 没写完的规则照常校验；【取消】不改勾选
+    await openPreprocessMapping(enabled);
+    await js(`cfg.openFilter();cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').click();cfg.setCond(0,0,'field','附言');cfg.filter.querySelector('[data-action=save]').click();`); await tick();
+    assert.equal(await js('cfg.top()===cfg.filter'), false);
+    assert.match(await js('cfg.top().textContent'), /规则 #1 第 1 个条件/);
+    await js(`cfg.top().querySelector('button').click();`); await tick();
+    await js(`cfg.filter.querySelector('[data-action=cancel]').click();`); await tick();
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await savedSingleDate(), [[false, []]]);
+  });
+
+  await test('单一日期文件过滤原始账单：回显已保存的勾选；「根据字段值过滤账单」的规则设置里不显示', async () => {
+    const rules = [{ seq: 1, conditions: [{ field: '币种', op: '非空值', value: '' }] }];
+    await openPreprocessMapping([{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }], rules);
+    await js(`cfg.handle.close({status:'cancelled',reason:'cancel'});cfg.tpl={...cfg.tpl,preprocessSingleDateFilter:true};
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.tpl,targetFields:['BillDate','Currency','${PREPROCESS_FIELD}'],
+        preprocessFields:['${PREPROCESS_FIELD}'],advancedMappingFields:[],billSplitGroupFields:[],
+        mappings:[{templateField:'${PREPROCESS_FIELD}',mappedField:'是',mappedFields:[]}],billSplitMeta:{signedAmountSourceField:'',rowFilterRules:[]}})).handle;cfg.overlay=cfg.top();void 0;`);
+    await js('cfg.openFilter();');
+    assert.equal(await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').checked`), true);
+    await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').click();cfg.filter.querySelector('[data-action=save]').click();`); await tick();
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await savedSingleDate(), [[false, rules]]);
+    await openRowFilterMapping([{ templateField: '是否拆分/合并明细账单', mappedField: '是', mappedFields: [] }, { templateField: ROW_FILTER_FIELD, mappedField: '是', mappedFields: [] }]);
+    await js('cfg.openFilter();');
+    assert.deepEqual(await js(`[cfg.filter.querySelector('.dialog-title').textContent,cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}')]`), ['过滤规则设置', null]);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`单一日期文件过滤原始账单布局（${theme}）：勾选框与文字同一行，说明不超出弹窗，按钮可见`, async () => {
+    await openPreprocessMapping([{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }],
+      [{ seq: 1, conditions: [{ field: '附言', op: '等于', value: '货款' }] }], { width: 1080, height: 760, theme, zoom: 1 });
+    await js('cfg.openFilter();'); await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
+    await js(`cfg.filter.querySelector('.single-date-filter-row').scrollIntoView({block:'nearest'});`); await layout.settle();
+    const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
+      const card=cfg.filter.querySelector('.modal-card'),box=cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}');
+      const text=box.closest('label').querySelector('span'),hint=cfg.filter.querySelector('.single-date-filter-hint'),save=cfg.filter.querySelector('[data-action=save]');
+      const body=card.querySelector('.scenario-config-body');
+      return {oneLine:Math.abs(middle(rect(box))-middle(rect(text)))<=2,boxVisible:rect(box).width>=12&&rect(box).height>=12,
+        hintInside:rect(hint).left>=rect(card).left&&rect(hint).right<=rect(card).right,
+        hintColored:getComputedStyle(hint).color!==getComputedStyle(card).backgroundColor,
+        saveVisible:rect(save).bottom<=innerHeight&&rect(save).top>=0,noHorizontalOverflow:body.scrollWidth<=body.clientWidth};})()`);
+    assert.deepEqual(geometry, { oneLine: true, boxVisible: true, hintInside: true, hintColored: true, saveVisible: true, noHorizontalOverflow: true });
+    await layout.evidence(`single-date-filter-${theme}`, { geometry });
+  });
+
   for (const theme of ['light', 'dark']) await test(`规则设置布局（${theme}）：字段运算行控件同一行、运算符不截断，映射弹窗显示「原始账单预处理」分组`, async () => {
     await openPreprocessMapping([{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }],
       [{ seq: 1, conditions: [{ field: '附言', op: '不包含（字段）', value: '对手户名' }, { field: '币种', op: '非空值', value: '' }] },

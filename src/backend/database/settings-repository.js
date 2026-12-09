@@ -5,7 +5,9 @@ const {
   normalizeDarkModeSchedule,
   validateDarkModeSchedule,
   normalizeDarkModeLightness,
-  validateDarkModeLightness
+  validateDarkModeLightness,
+  normalizeDynamicBackgroundEnabled,
+  validateDynamicBackgroundEnabled
 } = require('../../shared/dark-mode-schedule');
 
 function getSetting(db, settingKey) {
@@ -100,6 +102,20 @@ function setDarkModeLightness(db, lightness) {
   return valid;
 }
 
+// v3.2.26：动态背景特效开关独立保存为 '1'/'0'；缺失或其他取值读回默认（开启）。
+const DARK_MODE_DYNAMIC_BACKGROUND_KEY = 'dark_mode_dynamic_background';
+
+function getDynamicBackgroundEnabled(db) {
+  const raw = getSetting(db, DARK_MODE_DYNAMIC_BACKGROUND_KEY);
+  return normalizeDynamicBackgroundEnabled(raw === '1' ? true : raw === '0' ? false : null);
+}
+
+function setDynamicBackgroundEnabled(db, enabled) {
+  const valid = validateDynamicBackgroundEnabled(enabled);
+  setSetting(db, DARK_MODE_DYNAMIC_BACKGROUND_KEY, valid ? '1' : '0');
+  return valid;
+}
+
 const AUTO_UPDATE_ENABLED_KEY = 'auto_update_enabled';
 
 function getAutoUpdateEnabled(db) {
@@ -142,6 +158,22 @@ function getReleaseNotesLastUpgrade(db) {
     return { fromVersion: parsed.fromVersion ?? null, toVersion: parsed.toVersion ?? null };
   } catch (_error) {
     return null;
+  }
+}
+
+// 多个设置同一事务写入：要么全部生效，要么都不变（v3.2.26：取消「开启应用后台」时连同 AI助手 的启用开关）。
+function setSettings(db, entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  for (const entry of list) {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !entry[0]) throw new Error('setSettings 的每一项须为 [键, 值]');
+  }
+  db.exec('BEGIN');
+  try {
+    for (const [key, value] of list) setSetting(db, key, value);
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 无活动事务 */ }
+    throw error;
   }
 }
 
@@ -198,7 +230,8 @@ const ALL_MODULE_IDS = Object.freeze([
   'vcc-financial-op',        // v3.1.6 VCC财务OP校验
   'pre-fund-reconciliation', // v3.0.14 前置资金对账
   'duplicate-inbound-match', // v3.0.15 重复入金匹配
-  'position-reconciliation-process' // v3.0.24 平盘对账数据处理（前端占位）
+  'position-reconciliation-process', // v3.0.24 平盘对账数据处理（前端占位）
+  'amazon-inbounds'          // v3.2.26 Amazon Inbounds单管理
 ]);
 
 const CURRENT_MODULE_KEY = 'current_module';
@@ -461,6 +494,7 @@ module.exports = {
   getBackgroundConfig,
   getDarkModeSchedule,
   getDarkModeLightness,
+  getDynamicBackgroundEnabled,
   getAutoUpdateEnabled,
   getCurrentModule,
   getEnabledModules,
@@ -477,12 +511,15 @@ module.exports = {
   DARK_MODE_SCHEDULE_KEY,
   setDarkModeLightness,
   DARK_MODE_LIGHTNESS_KEY,
+  setDynamicBackgroundEnabled,
+  DARK_MODE_DYNAMIC_BACKGROUND_KEY,
   setAutoUpdateEnabled,
   setCurrentModule,
   setEnabledModules,
   setEnumConfig,
   setReconIdFixBillCategory,
   setReleaseNotesAcknowledgedVersion,
+  setSettings,
   recordReleaseNotesUpgrade,
   RELEASE_NOTES_ACKNOWLEDGED_VERSION_KEY,
   RELEASE_NOTES_LAST_UPGRADE_KEY,

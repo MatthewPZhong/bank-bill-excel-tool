@@ -161,6 +161,9 @@ async function streamToolboxPassTables(pass, options = {}) {
       // eslint-disable-next-line no-await-in-loop
       const physicalSummary = await pass.scanSheet(sheet, {
         cancelToken: options.cancelToken || null,
+        // 批边界钩子：读取器每读完一批（csv 一块、xlsx 一个解压块、xls 若干行）调用一次；
+        //   返回 Promise 时读取器等它完成再读下一批，写出端借此让读取等待落盘。
+        ...(typeof options.afterBatch === 'function' ? { afterBatch: options.afterBatch } : {}),
         onSheetMeta: (sheetMeta) => {
           currentSheetMeta = sheetMeta;
         },

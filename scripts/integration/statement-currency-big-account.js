@@ -333,11 +333,12 @@ function createEnvironment(dir, label) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'buildCurrencyBigAccountMappingConfig',
-    'buildMappedRowsForFile',
+    'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile',
     'getEntryTemplateConfig',
     'dropIssuesOverriddenBySelectedBigAccount',
+    'withoutOverriddenAccountFlags',
     'entryUsesSelectedBigAccount',
     'rebuildMatchedTemplateFileEntries',
     'groupStatementEntriesForGeneration',
@@ -365,7 +366,7 @@ function createEnvironment(dir, label) {
     'buildStatementOutputNameConflictError',
     'findGenerationGroupOutputPathConflicts',
     'buildStatementOutputPathConflictError',
-    'validateTemplateConfiguration', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'validateTemplateConfiguration', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'validateCurrencyBigAccountConfiguration',
     'collectFeatureFilterRefs',
     'resolveStatementFeatureFilters',
@@ -378,7 +379,7 @@ function createEnvironment(dir, label) {
     'resolveCurrentMappings',
     'readTemplateBundleFile',
     'normalizeBundleBillSplitMeta',
-    'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'isCurrencyOnlyMerchantMapping'
   ], mainDeps));
 

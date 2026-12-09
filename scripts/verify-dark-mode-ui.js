@@ -62,7 +62,6 @@ function installStub() {
     bankStatement: { sessionStatus: status },
     preFundReconciliation: { sessionStatus: status },
     reconIdFix: { sessionStatus: status },
-    positionReconciliation: { sessionStatus: status },
     scenarios: { async list() { return { status: 'ok', scenarios: [] }; } },
     appUpdate: { async setEnabled() { return { status: 'success' }; } }
   };

@@ -25,8 +25,15 @@ const {
   staticReferenceClosure
 } = require('../../helpers/execution-descriptor-runtime-baseline');
 const fixedBaseline = require('../../fixtures/execution-descriptors/runtime-baseline.json');
-// 固定 fixture 不改；当前期望 = 扣除 v3.2.20 已下线模块 action 后的基线。
-const baseline = activeRuntimeBaseline(fixedBaseline);
+// 固定 fixture 不改；当前期望 = 扣除 v3.2.20 已下线模块 action、v3.2.26 已清空的平盘 action 后的基线。
+// v3.2.26 平盘后端清空：position:export-run、position:import 两条 runtime policy 已删。先按精确 actionKey 从固定
+//   基线扣除，再交给 helper 扣除已下线模块并由剩余 policy 重算 counts / staticKeys / registryKeys。
+const CLEARED_RUNTIME_ACTION_KEYS = Object.freeze(['position:export-run', 'position:import']);
+const retiredOnlyBaseline = activeRuntimeBaseline(fixedBaseline);
+const baseline = activeRuntimeBaseline({
+  ...fixedBaseline,
+  actions: fixedBaseline.actions.filter((action) => !CLEARED_RUNTIME_ACTION_KEYS.includes(action.actionKey))
+});
 
 let runtime;
 test.before(() => {
@@ -103,12 +110,19 @@ async function observePhaseAdmission(policyRegistry, policy, input) {
   }
 }
 
-test('G7 基线扣除已下线模块 24 action 后保存其余 25 action 的原 policy、载体映射、冻结 binding 与生产策略', () => {
+test('G7 基线扣除已下线模块 24 action 与已清空的平盘 2 action 后保存其余 23 action 的原 policy、载体映射、冻结 binding 与生产策略', () => {
   assert.equal(baseline.sourceCommit, BASELINE_COMMIT);
   assert.equal(baseline.generatedAt, GENERATED_AT);
   assert.deepEqual(fixedBaseline.counts, { policies: 49, productionEnabled: 13, dynamicEstimators: 1 });
-  assert.equal(fixedBaseline.actions.length - baseline.actions.length, 24);
-  assert.deepEqual(baseline.counts, { policies: 25, productionEnabled: 1, dynamicEstimators: 1 });
+  assert.equal(fixedBaseline.actions.length - retiredOnlyBaseline.actions.length, 24);
+  // v3.2.26 平盘后端清空：再扣除恰好 2 条平盘 action，25 → 23；扣除前后除平盘外逐项不变。
+  assert.deepEqual(
+    retiredOnlyBaseline.actions.map((action) => action.actionKey)
+      .filter((actionKey) => !baseline.actions.some((action) => action.actionKey === actionKey)),
+    CLEARED_RUNTIME_ACTION_KEYS
+  );
+  assert.equal(retiredOnlyBaseline.actions.length - baseline.actions.length, 2);
+  assert.deepEqual(baseline.counts, { policies: 23, productionEnabled: 1, dynamicEstimators: 1 });
   assert.deepEqual(captureRuntimeBaseline(runtime.policyRegistry), baseline);
   assert.equal(runtime.policyRegistry.isFrozen(), true);
   for (const action of baseline.actions) {
@@ -153,9 +167,11 @@ test('静态 profile 必须使用 resourceProfileKeys；旧别名无法补偿缺
   }
 });
 
-test('24 个静态 action 不补造 estimator；唯一动态 profile 归 NewAccount 所有', () => {
+// v3.2.26 平盘后端清空：静态 action 24 → 22。
+test('22 个静态 action 不补造 estimator；唯一动态 profile 归 NewAccount 所有', () => {
   const dynamic = baseline.actions.filter((action) => action.resource.hasEstimator);
   assert.deepEqual(dynamic.map((action) => action.actionKey), ['new-account:generate']);
+  assert.equal(baseline.actions.length - dynamic.length, 22);
   assert.deepEqual(baseline.registryKeys.resourceProfileRegistry, ['resource.new-account:generate']);
   assert.equal(dynamic[0].resource.estimatorOwner, 'src/main-process/new-account/resource-estimator.js');
   for (const action of baseline.actions) {

@@ -16,8 +16,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
   const scripts = [...index.matchAll(/<script\b[^>]*\bsrc="\.\/([^"]+)"[^>]*><\/script>/g)].map(match => match[1]);
   const body = index.match(/<body[^>]*>([\s\S]*)<\/body>/i)[1].replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, '');
   const preload = fs.readFileSync(path.join(root, 'src/preload.js'), 'utf8');
-  async function setup({ info = {} } = {}) {
+  async function setup({ info = {}, css = '' } = {}) {
     await reset(body);
+    if (css) await js(`document.head.appendChild(Object.assign(document.createElement('style'),{textContent:${JSON.stringify(css)}})); void 0;`);
     await js(`
       window.shellErrors=[]; window.shellWarnings=[]; window.shellCalls=[]; window.shellSends=[];
       window.shellSubscriptions=new Map(); window.shellRemoved=[];
@@ -39,8 +40,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         'pre-fund-reconciliation:session-status':{status:'ok',hasBank:false,hasMpt:false,hasResult:false},
         'duplicate-inbound-match:session-status':{status:'ok',hasBank:false,hasBill:false,hasResult:false},
         'vccOpCalc:balance:list-months':[],
-        'position-reconciliation:status':{status:'ok',bank:{rowCount:0},canRun:false,canExport:false,pendingRun:null},
         'vccFinancialOp:run:archived-months':[], 'vccFinancialOp:run:latest-archived':null,
+        'amazonInbounds:state':{status:'success',revision:0,pendingFileCount:0,pendingRowCount:0,rawFileCount:0,linkRowCount:0,nextBatchNo:'000001',lastRun:null,canExport:false},
         'linked-table:list':{status:'ok',tables:[]},
         'linked-table:get-retention-settings':{status:'ok',tables:[{tableKey:'gateway-bill',name:'网关对账单表库',defaultRetentionDays:15}],retentionDaysByTable:{'gateway-bill':15}},
         'toolbox:merge':{status:'cancelled'},
@@ -87,10 +88,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(await js(`shellSends.some(call=>call.channel==='app:report-startup-metrics')`), true,
       JSON.stringify(await js(`({calls:shellCalls,warnings:shellWarnings})`)));
     assert.deepEqual((await js(`getModuleRouter().moduleIds`)).slice().sort(), moduleIds.slice().sort());
-    assert.equal(moduleIds.length, 9);
+    assert.equal(moduleIds.length, 10);
     assert.equal(await js(`(()=>{try{desktopApi.notDeclared.anything();return false;}catch(error){return /未知 Preload/.test(error.message);}})()`), true);
   });
-  await test('应用壳 9 域反复导航及同模块导航不重复订阅或静态点击绑定', async () => {
+  await test('应用壳 10 域反复导航及同模块导航不重复订阅或静态点击绑定', async () => {
     const ids = await js(`getModuleRouter().moduleIds`);
     for (const id of ids) {
       const result = await js(`(async()=>{const route=setCurrentModule(${JSON.stringify(id)},{persist:false});await route.ready;return {status:route.status,current:getModuleRouter().getCurrentModuleId()};})()`);
@@ -320,6 +321,54 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     await setup({ info: { version: '3.2.16', previewModal: 'release-notes-not-a-preview', releaseNotes: { current: entry, pending: { fromVersion: null, toVersion: '3.2.16', entries: [entry] } } } });
     await clean();
     assert.equal(await js(`!!document.querySelector('.release-notes-card')`), false);
+  });
+
+  await test('应用壳按主题快照启停动态背景：深色且勾选才垫入画布，取消勾选、转浅色与销毁后移除', async () => {
+    const snapshot = (themeRevision, effectiveTheme, dynamicBackgroundEnabled) => ({
+      darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme, themeRevision, dynamicBackgroundEnabled
+    });
+    const probe = () => js(`(()=>{const shell=document.getElementById('appShell');return {
+      canvases:document.querySelectorAll('canvas.dynamic-background-canvas').length,
+      first:shell.firstElementChild.className, marked:shell.classList.contains('has-dynamic-background'),
+      theme:document.documentElement.dataset.theme};})()`);
+    const push = async (next) => {
+      await js(`for(const listener of shellSubscriptions.get('settings:dark-mode-schedule-changed'))listener({}, ${JSON.stringify(next)}); void 0;`);
+      await flush();
+    };
+    // 画布的定位与尺寸由正式样式表决定；夹具默认不加载样式，这里带上真实规则，画布才和正式界面一样不参与排版。
+    const canvasRule = fs.readFileSync(path.join(root, 'src/styles-dark-mode.css'), 'utf8').match(/\.dynamic-background-canvas\s*\{[^}]*\}/);
+    assert.ok(canvasRule, '正式样式表应包含动态背景画布的规则');
+    await setup({ info: snapshot(1, 'dark', true), css: canvasRule[0] });
+    await clean();
+    assert.deepEqual(await js(`(()=>{const canvas=document.querySelector('canvas.dynamic-background-canvas');const rect=canvas.getBoundingClientRect();
+      return {position:getComputedStyle(canvas).position,fills:rect.width===document.documentElement.clientWidth&&rect.height===document.documentElement.clientHeight};})()`),
+      { position: 'fixed', fills: true });
+    const shown = await probe();
+    assert.deepEqual(shown, { canvases: 1, first: 'dynamic-background-canvas', marked: true, theme: 'dark' });
+    assert.equal(await js(`(()=>{const canvas=document.querySelector('canvas.dynamic-background-canvas');return canvas.width>0&&canvas.height>0;})()`), true);
+    await push(snapshot(2, 'dark', false));
+    assert.deepEqual({ ...await probe(), first: '' }, { canvases: 0, first: '', marked: false, theme: 'dark' }, '取消勾选即移除');
+    await push(snapshot(3, 'dark', true));
+    assert.deepEqual(await probe(), shown, '重新勾选即恢复');
+    await push(snapshot(4, 'light', true));
+    assert.deepEqual({ ...await probe(), first: '' }, { canvases: 0, first: '', marked: false, theme: 'light' }, '浅色不显示');
+    await push(snapshot(5, 'dark', true));
+    assert.deepEqual(await probe(), shown);
+    await js(`disposeApplication(); void 0;`); await flush();
+    assert.deepEqual({ ...await probe(), first: '', theme: '' }, { canvases: 0, first: '', marked: false, theme: '' }, '销毁后不残留画布');
+    await clean();
+  });
+
+  await test('应用壳未勾选动态背景或处于浅色时启动不创建画布', async () => {
+    for (const info of [
+      { darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme: 'dark', themeRevision: 1, dynamicBackgroundEnabled: false },
+      { darkModeSchedule: { enabled: true, startTime: '17:30', endTime: '07:00' }, effectiveTheme: 'light', themeRevision: 1, dynamicBackgroundEnabled: true }
+    ]) {
+      await setup({ info });
+      await clean();
+      assert.equal(await js(`document.querySelectorAll('canvas.dynamic-background-canvas').length`), 0, JSON.stringify(info));
+      assert.equal(await js(`document.getElementById('appShell').classList.contains('has-dynamic-background')`), false);
+    }
   });
 
 };

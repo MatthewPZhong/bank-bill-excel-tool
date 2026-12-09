@@ -246,9 +246,16 @@ test('失败销毁隐藏窗口后只走 native failure，activate/second-instanc
   assert.match(main, /function handleStartupFailure\(error\) \{[\s\S]*?mainWindow\.destroy\(\)[\s\S]*?dialog\.showErrorBox/);
   assert.match(main, /function handleStartupFailure\(error\) \{[\s\S]*?try \{[\s\S]*?getActivityLogFallbackFilePath\(\)[\s\S]*?initializeActivityLog\(\)[\s\S]*?\} catch/);
   assert.match(main, /app\.on\('activate',[\s\S]*?if \(applicationStartupComplete && BrowserWindow\.getAllWindows\(\)\.length === 0\)/);
-  assert.match(main, /app\.on\('second-instance',[\s\S]*?if \(!applicationStartupComplete \|\| !mainWindowReady\) return/);
+  // v3.2.26：启动完成前的打开请求只记下，不旁路屏障；启动成功后再显示主窗口（开机自启动静默启动时也显示）
+  assert.match(main, /app\.on\('second-instance',[\s\S]*?if \(!applicationStartupComplete \|\| !mainWindowReady\) \{\s*mainWindowShowRequested = true;\s*return;\s*\}/);
+  assert.match(main, /applicationStartupComplete = true;[\s\S]*?appBackground\.start\(\)[\s\S]*?if \(mainWindowShowRequested\) \{\s*mainWindowShowRequested = false;\s*showMainWindowFromBackground\(\);\s*\}[\s\S]*?finishStartupTotal\('success'\)/);
   assert.match(main, /app\.on\('second-instance',[\s\S]*?if \(!mainWindow \|\| mainWindow\.isDestroyed\(\)\) return/);
   assert.match(main, /finishStartupTotal\('success'\);[\s\S]*?reportStartupMetrics\(\)/);
+});
+
+test('崩溃留痕与后台常驻共用运行方式判定：截图预览、启动测量（含打包版测量）、打包 canary 下都不安装', () => {
+  assert.match(main, /const backgroundRuntimeAllowed = isBackgroundRuntimeAllowed\(\{ packagedRuntimeModeSelected, env: process\.env \}\);/);
+  assert.match(main, /const crashObservabilityEnabled = hasSingleInstanceLock && backgroundRuntimeAllowed;/);
 });
 
 test('startup-total 覆盖 usage 尝试，但 usage 初始化仍 warning + default 非阻塞降级', () => {

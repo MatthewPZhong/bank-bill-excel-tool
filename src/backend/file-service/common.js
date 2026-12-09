@@ -28,6 +28,15 @@ class FileValidationError extends Error {
   }
 }
 
+// V8 的子串（slice、trim 的结果）可能只是指向原字符串的视图：长期保留一个短值会连带保留它所属的整块文本。
+//   分块读取的 CSV 每块是一个 1 MiB 的字符串，去重集合里每留下一个来自新块的值就会留住那一整块。
+//   需要长期保留来自大块文本的值时用它换成独立副本（逐码元相同）。只在值首次进入长期集合时调用，不要逐格调用。
+function detachString(value) {
+  return typeof value === 'string' && value.length > 0
+    ? Buffer.from(value, 'utf16le').toString('utf16le')
+    : value;
+}
+
 function normalizeCell(value) {
   if (value === null || value === undefined) {
     return '';
@@ -137,6 +146,7 @@ function assertNoUnwritableRowText(found) {
 }
 
 module.exports = {
+  detachString,
   FEATURE_FILTER_FIELD_TOKEN_PREFIX,
   FileValidationError,
   FIXED_FIELD_VALUE_PREFIX,

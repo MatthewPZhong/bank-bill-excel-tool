@@ -2857,6 +2857,12 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 /* 运算符含「不包含（字段）」等较长选项，比场景弹窗的 100px 窄下拉框放宽，避免截断 */
 .row-filter-rules-card .scenario-config-input-narrow { flex: 0 0 136px; width: 136px; }
 
+/* v3.2.26 单一日期文件过滤原始账单（只在原始账单预处理的规则设置里显示） */
+.row-filter-rules-card .single-date-filter-row { margin-top: 14px; padding-bottom: 14px; }
+.row-filter-rules-card .single-date-filter-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.row-filter-rules-card .single-date-filter-label input { accent-color: var(--primary); }
+.row-filter-rules-card .single-date-filter-hint { margin-top: 6px; font-size: 13px; line-height: 1.6; color: var(--muted); }
+
 /* v3.2.21 原始账单预处理「跨 Sheet 回填」规则设置（沿用 scenario-config-* 样式；待回填行条件复用上方过滤规则设置弹窗） */
 .scenario-config-card.cross-sheet-backfill-card .dialog-header .icon-close { margin-left: auto; }
 .cross-sheet-backfill-card .scenario-config-multi-wrap { min-width: 0; }
@@ -4377,123 +4383,8 @@ select.mapping-text-input {
   width: min(100%, 470px);
 }
 
-/* v3.1.0：平盘对账数据、链接表、差异和结果确认弹窗。 */
-.position-reconciliation-dialog {
-  width: min(1040px, calc(100vw - 56px));
-  min-height: 430px;
-  letter-spacing: 0;
-}
-
-.position-reconciliation-dialog .dialog-title {
-  font-size: 20px;
-  letter-spacing: 0;
-}
-
-.position-dialog-content {
-  min-height: 0;
-  flex: 1 1 auto;
-  overflow: auto;
-  background: var(--panel, #fff);
-}
-
-.position-source-anomaly-dialog .position-dialog-content {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding: 24px 28px;
-}
-
-.position-source-anomaly-dialog .position-dialog-content p {
-  margin: 0;
-}
-
-.position-source-anomaly-note,
-.position-source-anomaly-dialog .muted {
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.position-source-anomaly-dialog .position-import-summary {
-  color: var(--text);
-  font-size: 14px;
-  line-height: 1.7;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.position-import-progress-dialog {
-  width: min(560px, calc(100vw - 56px));
-  min-height: 0;
-}
-
-.position-import-progress-dialog .position-dialog-content {
-  overflow: visible;
-}
-
-.position-import-progress-body {
-  display: grid;
-  gap: 14px;
-  padding: 22px 24px 24px;
-}
-
-.position-import-progress-stage {
-  min-height: 22px;
-  color: var(--text);
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 22px;
-}
-
-.position-import-progress-file {
-  min-height: 20px;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 20px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.position-import-progress-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-}
-
-.position-import-progress-metrics > div {
-  display: grid;
-  min-width: 0;
-  gap: 6px;
-  padding: 12px 10px;
-  text-align: center;
-}
-
-.position-import-progress-metrics > div + div {
-  border-left: 1px solid var(--line-soft);
-}
-
-.position-import-progress-metrics span {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.position-import-progress-metrics strong {
-  overflow: hidden;
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.position-manager-dialog {
-  height: min(650px, calc(100vh - 56px));
-}
-
+/* v3.1.0 平盘数据管理弹窗的左右分栏；VCC财务OP校验的数据管理弹窗沿用这几个类（renderer-vcc-financial-op.js）。
+   v3.2.26 平盘后端清空后，平盘自己的弹窗样式已删除，只保留被沿用的部分。 */
 .position-manager-layout {
   display: grid;
   grid-template-columns: 156px minmax(0, 1fr);
@@ -4535,248 +4426,9 @@ select.mapping-text-input {
   padding: 12px;
 }
 
-.position-manager-table {
-  max-height: 470px;
-  border-radius: 6px;
-}
-
-.position-manager-table .data-table {
-  table-layout: auto;
-}
-
-.position-manager-table .data-table th,
-.position-manager-table .data-table td {
-  padding: 11px 12px;
-  font-size: 13px;
-  letter-spacing: 0;
-}
-
-.position-manager-table .data-table th {
-  white-space: nowrap;
-}
-
-.position-manager-table .row-actions {
-  min-width: 96px;
-}
-
-.position-difference-filters {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px 32px;
-  padding: 2px 0 14px;
-}
-
-.position-difference-filter {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--text);
-  font-size: 14px;
-}
-
-.position-difference-filter select {
-  width: 220px;
-  letter-spacing: 0;
-}
-
-.position-difference-month-filter select {
-  width: 150px;
-}
-
-.position-footer-left,
-.position-footer-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.position-reconciliation-dialog .dialog-actions {
-  min-height: 72px;
-  margin: 0;
-}
-
-.position-scope-dialog,
-.position-delete-source-dialog {
-  width: min(620px, calc(100vw - 56px));
-  min-height: 0;
-}
-
-.position-scope-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  padding: 24px 28px;
-}
-
-.position-scope-grid fieldset {
-  min-width: 0;
-  margin: 0;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-}
-
-.position-scope-grid legend {
-  padding: 0 6px;
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.position-check-all,
-.position-check-list label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  color: var(--text);
-  font-size: 13px;
-}
-
-.position-check-all {
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--line-soft);
-}
-
-.position-check-list {
-  max-height: 210px;
-  overflow: auto;
-  padding-top: 6px;
-}
-
-.position-check-list input,
-.position-check-all input {
-  accent-color: var(--primary);
-}
-
-.position-result-dialog {
-  width: min(720px, calc(100vw - 56px));
-  min-height: 0;
-}
-
-.position-result-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  margin: 28px;
-  border: 1px solid var(--line-soft);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--line-soft);
-}
-
-.position-result-metrics > div {
-  min-width: 0;
-  min-height: 96px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 8px;
-  padding: 12px;
-  background: var(--panel, #fff);
-  text-align: center;
-}
-
-.position-result-metrics span {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.position-result-metrics strong {
-  color: var(--text);
-  font-size: 20px;
-  font-weight: 600;
-}
-
-.position-result-note {
-  margin: -14px 28px 24px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.6;
-}
-
-.position-mapping-dialog,
-.position-raw-dialog {
-  width: min(920px, calc(100vw - 56px));
-  min-height: 430px;
-}
-
-.position-mapping-table {
-  margin: 12px;
-  max-height: 440px;
-  border-radius: 6px;
-}
-
-.position-cell-input {
-  width: 100%;
-  height: 38px;
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--panel, #fff);
-  color: var(--text);
-  padding: 0 10px;
-  font-size: 13px;
-}
-
-.position-cell-input:focus {
-  outline: 2px solid rgba(26, 115, 232, 0.18);
-  border-color: var(--primary);
-}
-
-.position-linked-label {
-  padding: 16px 24px 0;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.position-form-row {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  padding: 8px 28px;
-}
-
-.position-form-row:first-child {
-  padding-top: 24px;
-}
-
-.position-form-row:last-child {
-  padding-bottom: 24px;
-}
-
-.position-form-row label {
-  color: var(--muted);
-  font-size: 14px;
-}
-
-.position-form-row select {
-  width: 100%;
-  min-height: 42px;
-}
-
-.position-form-row select[multiple] {
-  height: 150px;
-  padding: 8px;
-  background-image: none;
-}
-
-.position-danger-btn {
-  border-color: rgba(217, 48, 37, 0.35);
-  color: var(--danger);
-}
-
 @media (max-width: 760px) {
   .position-manager-layout {
     grid-template-columns: 126px minmax(0, 1fr);
-  }
-
-  .position-scope-grid,
-  .position-result-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -6427,6 +6079,62 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
   align-items: center;
   gap: 10px;
 }
+
+/* —— AI助手 一节与 通用设置（v3.2.26）—— */
+.general-settings-pane { height: 100%; }
+.general-settings-feedback { margin: 14px 0 0; }
+.ai-assistant-heading { margin-top: 30px; }
+.ai-assistant-control,
+.general-settings-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ai-assistant-note,
+.general-settings-note {
+  color: var(--muted);
+  font-size: 13px;
+}
+.ai-assistant-field {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-assistant-field .ai-assistant-input {
+  width: 96px;
+  height: 36px;
+  text-align: right;
+}
+.ai-assistant-field.is-wide .ai-assistant-input {
+  width: 300px;
+  text-align: left;
+}
+.ai-assistant-select { width: 300px; height: 36px; }
+.ai-assistant-unit {
+  min-width: 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+/* 校验提醒：红色圆角矩形，贴在输入框左侧；不挡鼠标 */
+.ai-assistant-bubble {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: #d93025;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(217, 48, 37, 0.28);
+  pointer-events: none;
+}
+.ai-assistant-bubble[hidden] { display: none; }
 
 /* =================== 设置 · 余额管理【导入余额】确认弹窗（v3.2.25） =================== */
 .balance-import-card { width: min(100%, 980px); }

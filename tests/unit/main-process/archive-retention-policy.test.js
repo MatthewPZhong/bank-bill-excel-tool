@@ -39,10 +39,11 @@ test('模块未覆盖时默认永久，已保存旧值兼容且读取不写入',
   assert.equal(resolveRetentionDays(fixture().database, 'toolbox', 90), 90);
 });
 
-test('10 个模块独立覆盖，默认值修改不覆盖已设置模块，inherit 恢复动态继承', () => {
+// v3.2.26 平盘后端清空：可见存档范围 10 → 9（8 个 primary + 工具箱）。
+test('9 个模块独立覆盖，默认值修改不覆盖已设置模块，inherit 恢复动态继承', () => {
   const { database, settings } = fixture([[ARCHIVE_RETENTION_SETTING_KEY, '90']]);
   const scopes = listVisibleArchiveScopes();
-  assert.equal(scopes.length, 10);
+  assert.equal(scopes.length, 9);
   for (const scope of scopes) {
     setModuleRetentionDays(database, { moduleId: scope.id, retentionDays: 30 });
   }
@@ -66,11 +67,28 @@ test('v3.2.20 已下线模块的保留期设置不展示，修改其他模块时
     { toolbox: 90, 'biz-op-recon': 30, 'pending-reconciliation': null });
 });
 
+test('v3.2.26 平盘后端清空：平盘保留期设置不展示、不可修改，修改其他模块时原样保留在库中', () => {
+  const stored = { 'position-reconciliation-process': 30, toolbox: 60 };
+  const { database, settings } = fixture([
+    [ARCHIVE_RETENTION_SETTING_KEY, '90'],
+    [ARCHIVE_MODULE_RETENTION_SETTING_KEY, JSON.stringify(stored)]
+  ]);
+  assert.deepEqual(readRetentionDaysByModule(database), { toolbox: 60 });
+  for (const moduleId of ['position-reconciliation-process', 'POSITION', 'POSITIONLINK']) {
+    assert.throws(() => setModuleRetentionDays(database, { moduleId, retentionDays: 90 }), /有效的存档模块/);
+  }
+  assert.deepEqual(JSON.parse(settings.get(ARCHIVE_MODULE_RETENTION_SETTING_KEY)), stored);
+  setModuleRetentionDays(database, { moduleId: 'toolbox', retentionDays: 'inherit' });
+  assert.deepEqual(JSON.parse(settings.get(ARCHIVE_MODULE_RETENTION_SETTING_KEY)),
+    { 'position-reconciliation-process': 30 });
+});
+
 test('code 和附属别名归属 canonical 模块，不生成独立设置行', () => {
   const { database } = fixture();
+  // v3.2.26 平盘后端清空：POSITIONLINK 别名已移除，样例减为 3 组。
   for (const [alias, canonical] of [
     ['STATEMENT', 'statement-generator'], ['LINKED', 'bank-statement-process'],
-    ['PREFUNDTEMP', 'pre-fund-reconciliation'], ['POSITIONLINK', 'position-reconciliation-process']
+    ['PREFUNDTEMP', 'pre-fund-reconciliation']
   ]) {
     setModuleRetentionDays(database, { moduleId: alias, retentionDays: null });
     assert.equal(resolveRetentionDays(database, canonical), null);

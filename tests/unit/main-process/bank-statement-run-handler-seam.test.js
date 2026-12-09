@@ -232,23 +232,11 @@ describe('v3.1.1（🔴 资金红线）：disabled owner 日期策略与运行/�
   });
 });
 
-describe('v3.1.1：平盘侧库初始化审计日志接线', () => {
-  test('成功日志只记录初始化 mode，拒绝日志只记录结构化 code/reason', () => {
-    assert.ok(
-      mainSrc.includes("domain: 'position-reconciliation-side-db-init'"),
-      '平盘侧库初始化必须进入独立日志域'
-    );
-    assert.ok(
-      mainSrc.includes("details: [`mode=${String(initializationResult.mode || 'unknown')}`]"),
-      '成功初始化必须记录 new / empty-legacy-upgrade / existing mode'
-    );
-    assert.ok(
-      mainSrc.includes("`code=${String(error && error.code ? error.code : 'unknown')}`"),
-      '拒绝路径必须记录结构化错误 code'
-    );
-    assert.ok(
-      mainSrc.includes("`reason=${String(error && error.reason ? error.reason : '未提供结构化校验原因')}`"),
-      '拒绝路径必须记录非敏感结构化校验原因'
-    );
+describe('v3.2.26：平盘侧库初始化随后端清空移除，启动清理进入独立日志域', () => {
+  test('Main 不再初始化平盘侧库；遗留数据清理的结果写入 position-legacy-purge 日志域', () => {
+    assert.equal(mainSrc.includes("domain: 'position-reconciliation-side-db-init'"), false, '平盘侧库初始化日志域应随后端移除');
+    assert.ok(mainSrc.includes("domain: 'position-legacy-purge'"), '遗留数据清理必须进入独立日志域');
+    assert.ok(mainSrc.includes('purgePositionLegacySideDatabase('), '启动时清理侧库与设置键');
+    assert.ok(mainSrc.includes('purgePositionLegacyImportStaging('), '存档初始化后清理导入暂存目录');
   });
 });

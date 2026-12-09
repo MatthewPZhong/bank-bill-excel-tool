@@ -11,31 +11,28 @@ const {
   createApplicationRecoveryComposition
 } = require('../../../src/main-process/execution-descriptors/composition');
 const { RECOVERY_PARTICIPANT_ORDER } = require('../../../src/main-process/application-recovery/composition');
-const { createPositionTaskOwner } = require('../../../src/main-process/position-reconciliation/task-owner');
+const {
+  createLegacyPositionTerminalRouteRegistration
+} = require('../../../src/main-process/archive-center/legacy-position-terminal-route');
 const { createPreFundTerminalRouteRegistration } = require('../../../src/main-process/pre-fund-archive-lineage');
 const { createRetiredTerminalRouteRegistrations } = require('../../../src/main-process/archive-center/retired-terminal-routes');
 const toolboxDescriptor = require('../../../src/main-process/toolbox-background/execution-descriptor');
 const REPOSITORY = path.resolve(__dirname, '../../..');
 const ROUTES = ['biz-op-run', 'pending-run', 'position-reconciliation', 'pre-fund-run'];
-const ADAPTERS = ['passthrough', 'position-reconciliation', 'toolbox', 'vcc-financial-op'];
+// v3.2.26 平盘后端清空：平盘任务适配器与平盘恢复参与者已删；终态 route position-reconciliation 仍登记，
+//   改由 legacy-position-terminal-route.js 提供（normalize 同形、finalize 空操作）。
+const ADAPTERS = ['passthrough', 'toolbox', 'vcc-financial-op'];
 const EXPECTED_RECOVERY_ORDER = [
-  'platform-scan', 'pre-fund-runs', 'position', 'toolbox-vcc-publications',
+  'platform-scan', 'pre-fund-runs', 'toolbox-vcc-publications',
   'vcc-import-terminal', 'vcc-import-lineage'
 ];
 
 function taskContext(effects = []) {
   const unexpected = (name) => () => { effects.push(name); throw new Error(`装配不应执行 ${name}`); };
-  const positionOwner = createPositionTaskOwner(Object.fromEntries([
-    'readSetting', 'writeSetting', 'settingsAvailable', 'getDatabasePath', 'getCurrentService',
-    'getService', 'getArchiveCenter', 'initializeArchiveCenter', 'getTaskLifecycle',
-    'getTaskPolicy', 'supportsArchiveChannel'
-  ].map((name) => [name, unexpected(`position.${name}`)])));
   return {
-    positionOwner,
     acknowledgeReceipts: unexpected('acknowledgeReceipts'),
-    reportArchiveFailure: unexpected('reportArchiveFailure'),
     terminalRoutes: [
-      positionOwner.terminalRegistration,
+      createLegacyPositionTerminalRouteRegistration(),
       ...createRetiredTerminalRouteRegistrations({ onRetiredFinalize: unexpected('retired.finalize') }),
       createPreFundTerminalRouteRegistration({ getService: unexpected('preFund.getService') })
     ]
@@ -54,7 +51,6 @@ function recoveryContext(events = [], options = {}) {
       recoverSource: owner('recover-source')
     },
     recoverPreFundRuns: owner('pre-fund-runs'),
-    recoverPosition: owner('position'),
     recoverToolboxVccPublications: owner('toolbox-vcc-publications'),
     recoverVccImportTerminal: owner('vcc-import-terminal'),
     reconcileVccImportLineage: owner('vcc-import-lineage')
@@ -67,19 +63,23 @@ function withChangedToolbox(t, change, work) {
   try { return work(); } finally { mocked.mock.restore(); }
 }
 
-test('实际 G2 装配覆盖全部 98 个 taskKey、四 adapter 和四历史 route（含两条已下线遗留 route），装配不调用 owner', () => {
+// v3.2.26 平盘后端清空：15 个平盘可恢复 TaskPolicy 与平盘适配器已删，taskKey 98 → 83、adapter 四 → 三；
+//   历史 route 仍为四条（平盘 route 改由 legacy-task-policies 归属）。
+test('实际 G2 装配覆盖全部 83 个 taskKey、三 adapter 和四历史 route（含平盘与两条已下线遗留 route），装配不调用 owner', () => {
   const effects = [];
   const compiled = createExecutionTaskComposition(taskContext(effects));
   const policies = compiled.archivePolicies.filter((policy) => policy.batchPolicy !== 'exclude');
-  assert.equal(policies.length, 98);
-  assert.equal(compiled.taskBindings.length, 98);
+  assert.equal(policies.length, 83);
+  assert.equal(compiled.taskBindings.length, 83);
+  // 198 为平盘清空后的数量；release/v3.2.26 再加动态背景特效 1 项、Amazon Inbounds单管理 10 项、通用设置与 AI助手 12 项（均为 exclude）。
+  assert.equal(compiled.archivePolicies.length, 221);
+  assert.equal(compiled.archivePolicies.some((policy) => (
+    policy.scopeId === 'position-reconciliation-process' || policy.channel.startsWith('position-reconciliation:')
+  )), false);
   assert.deepEqual(compiled.taskBindings.map((binding) => binding.taskKey).sort(), policies.map((policy) => policy.taskKey).sort());
   assert.deepEqual(compiled.taskAdapters.map((adapter) => adapter.id).sort(), ADAPTERS);
   assert.deepEqual(compiled.terminalRoutes.map((entry) => entry.route).sort(), ROUTES);
-  const scopeAdapters = {
-    'position-reconciliation-process': 'position-reconciliation', toolbox: 'toolbox',
-    'vcc-financial-op': 'vcc-financial-op'
-  };
+  const scopeAdapters = { toolbox: 'toolbox', 'vcc-financial-op': 'vcc-financial-op' };
   for (const policy of policies) {
     assert.equal(compiled.taskAdapterRegistry.resolve(policy.taskKey).id, scopeAdapters[policy.scopeId] || 'passthrough', policy.taskKey);
   }
@@ -198,13 +198,14 @@ test('隔离进程只读取 policy-catalog 不载入 descriptor 工厂、数据�
       return originalLoad.apply(this, arguments);
     };
     const catalog = require('./src/main-process/execution-descriptors/policy-catalog');
-    assert.equal(catalog.BACKGROUND_EXECUTION_POLICIES.length, 25);
+    assert.equal(catalog.BACKGROUND_EXECUTION_POLICIES.length, 23);
     assert.equal(catalog.BACKGROUND_EXECUTION_POLICIES.filter((policy) => policy.production.enabled).length, 1);
     assert.equal(Object.isFrozen(catalog.BACKGROUND_EXECUTION_POLICIES), true);
-    console.log(JSON.stringify({ policies: 25, productionEnabled: 1, loadedModules: loaded.length }));
+    console.log(JSON.stringify({ policies: catalog.BACKGROUND_EXECUTION_POLICIES.length, productionEnabled: 1, loadedModules: loaded.length }));
   `;
   const result = JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: REPOSITORY, encoding: 'utf8' }));
-  assert.equal(result.policies, 25);
+  // v3.2.26 平盘后端清空：position:export-run、position:import 两条 runtime policy 已删，25 → 23。
+  assert.equal(result.policies, 23);
   assert.equal(result.productionEnabled, 1);
 });
 

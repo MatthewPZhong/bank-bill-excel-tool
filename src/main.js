@@ -33,8 +33,15 @@ const os = require('node:os'); // v2.1.12 β.1-T3：多 worker D33 OOM clamp（c
 const { AsyncLocalStorage } = require('node:async_hooks');
 const XLSX = require('xlsx');
 const { performance } = require('node:perf_hooks');
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, Notification, powerMonitor, shell } = require('electron');
+const { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, shell, Tray } = require('electron');
 const { createDarkModeScheduler, resolveWindowBackgroundColor } = require('./main-process/dark-mode-scheduler');
+const {
+  beginSession: beginCrashSession,
+  installProcessGoneMonitors,
+  installProcessMonitors,
+  pruneCrashDumps,
+  startLocalCrashReporter
+} = require('./main-process/crash-observability');
 const {
   parsePackagedRuntimeRequest
 } = require('./main-process/background-execution/canary/packaged-runtime-request');
@@ -96,7 +103,7 @@ const {
   STRUCTURE_RESOURCE_ID: BANK_ACCOUNT_STRUCTURE_RESOURCE_ID,
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
-const { INPUT_STRUCTURES } = require('./main-process/template-resources/input-structures');
+const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -132,15 +139,6 @@ const {
 const {
   createArchiveRuntimeDelegate
 } = require('./main-process/archive-center/archive-runtime-delegate');
-const {
-  createPositionOwnedDeleteSourceResolver,
-  positionDeleteSourceReferences
-} = require('./main-process/archive-center/position-owned-delete-sources');
-const { createPositionReportDeleteProtection } = require('./main-process/position-reconciliation/archive-report-delete-protection');
-const {
-  findArchivedPositionReportArtifact,
-  positionInputFilePlanEvidence
-} = require('./main-process/position-reconciliation/archive-file-plan-evidence');
 const {
   createArchiveStorageRootManager
 } = require('./main-process/archive-center/storage-root-manager');
@@ -219,36 +217,17 @@ const {
 const {
   DUPLICATE_STARTUP_GATE_CONTRACT_VERSION
 } = require('./main-process/duplicate-inbound-match/startup-gate');
-// v3.1.0：平盘资金性质校验（持久化银行/链接侧库 + 严格1:1匹配 + 结果回导确认）。
+// v3.2.26：平盘对账数据处理后端已清空（等待重做），只保留启动时的旧数据清理与遗留存档现场的收口
+//   （changes/v3.2.26/feat/position-backend-reset/spec.md）。
 const {
-  createPositionReconciliationService
-} = require('./main-process/position-reconciliation/service');
+  purgePositionLegacySideDatabase,
+  purgePositionLegacyImportStaging
+} = require('./main-process/position-legacy/data-purge');
 const {
-  PositionReconciliationError
-} = require('./main-process/position-reconciliation/common');
-const { createPositionTaskOwner } = require('./main-process/position-reconciliation/task-owner');
+  createLegacyPositionTerminalRouteRegistration
+} = require('./main-process/archive-center/legacy-position-terminal-route');
 const { createExecutionTaskComposition } = require('./main-process/execution-descriptors/composition');
 const { createPreparedResourceScope } = require('./main-process/task-adapters/prepared-resources');
-const {
-  createPositionRunTaskContract,
-  createPositionSourceImportTaskContract
-} = require('./main-process/position-reconciliation/interactive-task-preflight');
-const {
-  hashFileSha256Async
-} = require('./main-process/position-reconciliation/input-staging');
-const {
-  POSITION_SIDE_DB_CHECKPOINT_SETTING,
-  POSITION_SIDE_DB_BOOTSTRAP_SETTING,
-  POSITION_SIDE_DB_PENDING_SETTING
-} = require('./main-process/position-reconciliation/constants');
-const {
-  discardOutdatedPositionSideDb
-} = require('./main-process/position-reconciliation/store');
-const {
-  authorizePositionImportApply,
-  positionPersistentStagingProtectionPaths,
-  positionReconciliationFailureResult
-} = require('./main-process/position-reconciliation/operation-lifecycle');
 
 // 空闲维护计时器（v3.2.17 起驱动空闲时自动整理主库）
 //   - lastUserActivityTs：renderer 上报的用户最后活动时间（IPC `app:user-activity`）
@@ -437,9 +416,7 @@ const {
   buildMergeFileName: toolboxBuildMergeFileName,
   buildSplitFileName: toolboxBuildSplitFileName
 } = require('./main-process/toolbox');
-const {
-  mergeToolboxFilesToXlsx: toolboxMergeFilesToXlsx
-} = require('./main-process/toolbox-merge-io');
+// 合并表格的生成不在主进程直接调用 mergeToolboxFilesToXlsx：经 dispatchLargeSplit 的 mergeFiles 作业交给隔离 worker。
 const {
   normalizeMultiSplitGroups: toolboxNormalizeMultiSplitGroups
 } = require('./main-process/toolbox-multi-split');
@@ -456,19 +433,6 @@ const {
 const {
   generateValidateAndPublishPreFundExport
 } = require('./main-process/read-only-exports/pre-fund/managed-export');
-const {
-  POSITION_READ_ONLY_ACTION
-} = require('./main-process/read-only-exports/position/policies');
-const {
-  assertPositionSourceSnapshot,
-  freezePositionSourceSnapshot
-} = require('./main-process/read-only-exports/position/query');
-const {
-  generateValidateAndPublishPositionExport
-} = require('./main-process/read-only-exports/position/managed-export');
-const {
-  settlePositionPublishedMetadata
-} = require('./main-process/read-only-exports/position/settlement');
 const {
   VCC_FINANCIAL_OP_READ_ONLY_ACTION
 } = require('./main-process/read-only-exports/vcc-financial-op/policies');
@@ -517,14 +481,14 @@ const {
   normalizeTargetAliasKey,
   pathsAlias
 } = require('./main-process/toolbox-target-identity');
+// 按字段值拆分 / 多文件拆分的导出不在主进程直接调用 exportToolboxFilter / exportToolboxMultiFilters：
+//   一律经 dispatchLargeSplit 交给隔离 worker（worker 内执行同一实现），主线程只做准入、核对与发布。
 const {
-  exportToolboxFilter,
-  exportToolboxMultiFilters,
   scanToolboxSplitFields
 } = require('./main-process/toolbox-format-operations');
 // v3.0.9 T6：工具箱「按字段值拆分」大文件隔离 worker 通道——路由判定 + 主侧 dispatch。
-//   两个 toolbox:split handler（read/export）在现有小文件分支「之前」加 if (await shouldUseLargeChannel(...)) {大通道}，
-//   现有小文件分支原样不动（🔴 小文件零回归）。回传契约逐字节一致（前端零改动）。
+//   两个 toolbox:split handler（read/export）在现有小文件分支「之前」加 if (await shouldUseLargeChannel(...)) {大通道}。
+//   路由只决定临时目录位置与发布 kind；普通文件分支的生成同样走 dispatchLargeSplit。回传契约逐字节一致（前端零改动）。
 const { shouldUseLargeChannel } = require('./main-process/toolbox-large-split-router');
 const { dispatchLargeSplit } = require('./main-process/toolbox-large-split-dispatch');
 const { createToolboxSplitReadOwner } = require('./main-process/toolbox-split-read-owner');
@@ -653,6 +617,9 @@ const {
   dropDuplicateSourceRows,
   findDuplicateKeeperReplacementConflicts,
   scanDuplicateSourceRows,
+  dropSingleDateRows,
+  hasSingleDateFilter,
+  scanSingleDateRows,
   getFeatureFilterRef,
   normalizeFeatureFilterList,
   normalizeLogicValueFields,
@@ -717,6 +684,8 @@ const {
   resolveAccountBalanceModes,
   scanBalanceSeedStatus: scanStatementBalanceSeedStatus
 } = require('./main-process/statement-generation-business');
+// v3.2.26：单一日期文件过滤原始账单
+const { buildSingleDateLogLines, createBalanceDayLookup } = require('./main-process/statement-single-date-filter');
 // v3.2.15：网银账单渠道的输出身份、生成分组与余额方式
 const {
   describeBalanceMode,
@@ -757,6 +726,12 @@ const {
   DEFAULT_EXCHANGE_ROOT: BILLFLOW_DEFAULT_EXCHANGE_ROOT,
   createBillflowAutomation
 } = require('./main-process/billflow-automation');
+// v3.2.26 通用设置（托盘 / 开机自启动）与 AI助手浮窗
+const { createAppBackground } = require('./main-process/app-background');
+const { isBackgroundRuntimeAllowed } = require('./main-process/app-background/close-policy');
+const { createLoginItem } = require('./main-process/app-background/login-item');
+const { createAiAssistant } = require('./main-process/ai-assistant');
+const { createSafeStorageSecretStore } = require('./main-process/ai-assistant/settings');
 // v3.2.18【导入模板】命名
 const {
   createPendingTemplateImportStore,
@@ -804,9 +779,13 @@ let mainWindow = null;
 let darkModeScheduler = null;
 let applicationStartupComplete = false;
 let mainWindowReady = false;
+// v3.2.26：启动完成前用户又打开了应用（第二个实例）：先记下，启动完成后显示主窗口（开机自启动静默启动时不能丢）
+let mainWindowShowRequested = false;
 let initialStartupWebContentsId = null;
 // 运行结果 side DB 会在启动和新 run 时整库回收，必须阻止两个正式应用实例并发操作同一 userData。
 // preview/startup:measure 使用隔离临时目录，允许并行启动，避免开发工具争抢正式实例锁。
+// v3.2.26：托盘、AI助手浮窗、开机自启动登记只在正常运行方式下启用（预览截图、启动测量、打包 canary 一律不启用）。
+const backgroundRuntimeAllowed = isBackgroundRuntimeAllowed({ packagedRuntimeModeSelected, env: process.env });
 const requireSingleInstanceLock = !process.env.APP_CAPTURE_PATH
   && process.env.APP_STARTUP_MEASURE_AUTO_QUIT !== '1';
 const hasSingleInstanceLock = packagedRuntimeModeSelected
@@ -816,7 +795,10 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else if (requireSingleInstanceLock && !packagedRuntimeModeSelected) {
   app.on('second-instance', () => {
-    if (!applicationStartupComplete || !mainWindowReady) return;
+    if (!applicationStartupComplete || !mainWindowReady) {
+      mainWindowShowRequested = true;
+      return;
+    }
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -828,8 +810,6 @@ let database = null;
 const pendingTemplateImports = createPendingTemplateImportStore();
 let preFundReconciliationService = null;
 let duplicateInboundMatchService = null;
-let positionReconciliationService = null;
-let positionPendingRecoveryPromise = null;
 let vccFinancialOpService = null;
 let appUpdaterService = null;
 let appUpdaterStartupScheduled = false;
@@ -1017,113 +997,6 @@ function assertPreFundEvidenceFresh(expected, locator, templatePath) {
   return assertPreFundSourceSnapshot(current, expected);
 }
 
-async function freezePositionReadOnlyExportSource(service, variant, runId, filters) {
-  await assertManagedExportUsesBuiltinTemplate('position-bank');
-  const reportFiles = variant === 'filtered'
-    ? (await service.resolveRunFilteredReports(Number(runId))).reportFiles.map((item) => ({
-        reportKey: item.reportKey,
-        filePath: item.filePath,
-        sha256: item.sha256,
-        sizeBytes: item.sizeBytes
-      }))
-    : [];
-  return freezePositionSourceSnapshot({
-    store: service.store,
-    templatePath: service.templatePath,
-    variant,
-    runId,
-    filters,
-    reportFiles
-  });
-}
-
-async function assertPositionEvidenceFresh(service, expected, context) {
-  const current = await freezePositionSourceSnapshot({
-    store: service.store,
-    templatePath: service.templatePath,
-    variant: context.variant,
-    runId: expected.runId,
-    filters: context.filters,
-    reportFiles: context.reportFiles
-  });
-  return assertPositionSourceSnapshot(current, expected);
-}
-
-async function executeManagedPositionReadOnlyExport(service, prepared, taskContext) {
-  const stagingRoot = createReadOnlyExportStagingDirectory(
-    taskContext.batchContext,
-    'position'
-  );
-  let preserveStaging = false;
-  try {
-    const generationPlan = createReadOnlyExportGenerationPlan(
-      stagingRoot,
-      taskContext,
-      POSITION_READ_ONLY_ACTION
-    );
-    const assertSourceFresh = () => assertPositionEvidenceFresh(
-      service,
-      prepared.stableRunEvidence,
-      prepared.positionExportContext
-    );
-    const generated = await generateValidateAndPublishPositionExport({
-      runtime: backgroundExecutionRuntimeManager.get(),
-      actionKey: POSITION_READ_ONLY_ACTION,
-      operationKey: taskContext.batchContext.operationKey,
-      taskRunId: taskContext.batchContext.taskRunId,
-      batchContext: taskContext.batchContext,
-      stableRunEvidence: prepared.stableRunEvidence,
-      dbPathOrManagedSource: {
-        kind: 'sqlite',
-        sideDatabasePath: service.store.dbPath,
-        templatePath: service.templatePath,
-        userDataDir: service.userDataDir
-      },
-      generationPlan,
-      context: prepared.positionExportContext,
-      production: true,
-      assertSourceFresh,
-      publisher: (artifacts) => publishReadOnlyExportArtifacts(
-        `position-${prepared.positionExportContext.variant}`,
-        artifacts,
-        taskContext
-      )
-    });
-    prepared.readOnlyExportPublicationTaskIds = [generated.publication.taskId];
-    const published = generated.publication.files[0];
-    const metadata = settlePositionPublishedMetadata({
-      store: service.store,
-      variant: prepared.positionExportContext.variant,
-      runId: generated.summary.runId,
-      onWarning(error) {
-        appendActivityLogEntry({
-          level: 'warning',
-          source: 'main',
-          domain: 'position-read-only-export',
-          message: 'Position 文件发布成功后 exported_at 补写失败',
-          details: [
-            `runId：${generated.summary.runId}`,
-            `原因：${error && error.message ? error.message : String(error)}`
-          ]
-        });
-      }
-    });
-    return {
-      status: 'ok',
-      filePath: published.filePath,
-      runId: generated.summary.runId,
-      rowCount: generated.summary.rowCount,
-      fileName: path.basename(published.filePath),
-      warnings: [...metadata.warnings]
-    };
-  } catch (error) {
-    preserveStaging = shouldPreserveToolboxTemporaryFiles(error);
-    throw error;
-  } finally {
-    if (!preserveStaging) cleanupReadOnlyExportStagingDirectory(stagingRoot);
-  }
-}
-
 async function freezeVccFinancialOpReadOnlyExportSource(service, variant, payload = {}) {
   if (variant === 'import-audit') {
     return freezeVccImportAuditSourceSnapshot({
@@ -1262,23 +1135,9 @@ async function executeManagedVccFinancialOpReadOnlyExport(service, prepared, tas
 }
 const archiveOperationContext = new AsyncLocalStorage();
 const statementSourceReadContext = new AsyncLocalStorage();
-const positionTaskOwner = createPositionTaskOwner({
-  readSetting: (key) => database.getSetting(key),
-  writeSetting: (key, value) => database.setSetting(key, value),
-  settingsAvailable: () => Boolean(database && database.db),
-  getDatabasePath: () => database && database.dbPath,
-  getCurrentService: () => positionReconciliationService,
-  getService: getPositionReconciliationService,
-  getArchiveCenter: () => archiveCenterService,
-  initializeArchiveCenter,
-  getTaskLifecycle: () => archiveTaskLifecycle,
-  getTaskPolicy: (channel) => taskPolicyRegistry.get(channel),
-  supportsArchiveChannel: (channel) => Boolean(
-    archiveOperationTracker && archiveOperationTracker.supportsChannel(channel)
-  )
-});
 const terminalRouteRegistrations = [
-  positionTaskOwner.terminalRegistration,
+  // v3.2.26：平盘后端清空后的遗留终态 route，按通用路径重放并消费，业务收尾为空操作。
+  createLegacyPositionTerminalRouteRegistration(),
   // v3.2.20：已下线模块（Pending / 业务OP）的遗留终态 route 只保留识别；其通知由存档中心原样留给回退旧版。
   ...createRetiredTerminalRouteRegistrations(),
   createPreFundTerminalRouteRegistration({ getService: getPreFundReconciliationService })
@@ -1333,9 +1192,7 @@ const idleLinkedTableRetention = createIdleLinkedTableRetentionController({
 const taskPolicyRegistry = createTaskPolicyRegistry();
 const executionTaskComposition = createExecutionTaskComposition({
   terminalRoutes: terminalRouteRegistrations,
-  positionOwner: positionTaskOwner,
-  acknowledgeReceipts: acknowledgeToolboxPublicationReceipts,
-  reportArchiveFailure
+  acknowledgeReceipts: acknowledgeToolboxPublicationReceipts
 });
 const { taskAdapterRegistry, terminalRouteRegistry } = executionTaskComposition;
 // Recovery adapter 只能消费这个启动期 frozen exact host。先一次性冻结 binding authority，
@@ -1706,7 +1563,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   把余额账单模板当成明细模板参与表头自动识别）；未用到时按上面的规则写 v5～v10。
 // v3.2.25：有模板勾选个性化映射设置「优先识读文件名/sheet名」时写 v12，v3.2.24 及更早版本整包拒绝（旧版不认识
 //   这一映射行，会把它当成导出字段）；未用到时按上面的规则写 v5～v11。
-const SUPPORTED_BUNDLE_VERSION = 12;
+// v3.2.26：有模板勾选「单一日期文件过滤原始账单」时写 v13，v3.2.25 及更早版本整包拒绝（旧版会忽略勾选，把旧日期明细
+//   再做一次账单）；未勾选时按上面的规则写 v5～v12。
+const SUPPORTED_BUNDLE_VERSION = 13;
+const SINGLE_DATE_FILTER_BUNDLE_VERSION = 13;
 const FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION = 12;
 const TEMPLATE_TYPE_BUNDLE_VERSION = 11;
 // v3.2.21 功能首次出现的包版本（固定；SUPPORTED_BUNDLE_VERSION 只表示能读取的最高版本）
@@ -2049,6 +1909,8 @@ function handleStartupFailure(error) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
   mainWindow = null;
   mainWindowReady = false;
+  // app.exit 不经过 will-quit，这里先收起托盘与浮窗
+  disposeBackgroundPresence();
   let logPath = '';
 
   try {
@@ -2123,6 +1985,19 @@ function loadBundledIcon() {
   return icon.isEmpty() ? undefined : icon;
 }
 
+// 托盘图标：逐个候选文件取第一个能读出图像的（macOS 读不了 .ico，要落到 .png；Windows 优先用 .ico）。
+function loadTrayIcon() {
+  for (const fileName of APP_ICON_FILE_NAMES) {
+    for (const directory of [path.join(app.getAppPath(), 'assets'), path.join(__dirname, '..', 'assets')]) {
+      const filePath = path.join(directory, fileName);
+      if (!fs.existsSync(filePath)) continue;
+      const icon = nativeImage.createFromPath(filePath);
+      if (!icon.isEmpty()) return icon;
+    }
+  }
+  return undefined;
+}
+
 function clearLastErrorReport() {
   lastErrorReport = null;
 }
@@ -2130,6 +2005,16 @@ function clearLastErrorReport() {
 function clearPendingManualBalancePrompt() {
   lastManualBalancePrompt = null;
   lastPendingBalanceSeedConfirmation = null;
+}
+
+// 记下当前的补录状态，返回放回去的函数（v3.2.26：导入在开始生成之前被拒绝时，上一批的补录入口要能继续用）
+function capturePendingManualBalance() {
+  const prompt = lastManualBalancePrompt;
+  const confirmation = lastPendingBalanceSeedConfirmation;
+  return () => {
+    lastManualBalancePrompt = prompt;
+    lastPendingBalanceSeedConfirmation = confirmation;
+  };
 }
 
 function statementSessionFreshnessEvidence(session) {
@@ -2987,6 +2872,14 @@ function dropIssuesOverriddenBySelectedBigAccount(issues, overriddenTargetFields
   }, []);
 }
 
+// 大账号覆盖了账户、币种列：原来“读出来与原文不同”的标记不再适用
+function withoutOverriddenAccountFlags(meta, overriddenTargetFields) {
+  if (!meta || !Array.isArray(meta.accountTextChanged)) return meta;
+  const { accountTextChanged, ...rest } = meta;
+  const kept = accountTextChanged.filter((field) => !overriddenTargetFields.has(field));
+  return kept.length ? { ...rest, accountTextChanged: kept } : rest;
+}
+
 function rebuildMatchedTemplateFileEntries({
   fileEntries = [],
   fallbackTemplateConfig,
@@ -3041,11 +2934,15 @@ function rebuildMatchedTemplateFileEntries({
           if (merchantIdIndex !== undefined) row[merchantIdIndex] = merchantId;
           if (currencyIndex !== undefined) row[currencyIndex] = currency;
         });
+        const overriddenTargetFields = new Set([
+          ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
+          ...(currencyIndex !== undefined ? ['Currency'] : [])
+        ]);
+        if (Array.isArray(detailRows.rowMetas)) {
+          detailRows.rowMetas = detailRows.rowMetas.map((meta) => withoutOverriddenAccountFlags(meta, overriddenTargetFields));
+        }
         if (Array.isArray(detailRows.issues)) {
-          detailRows.issues = dropIssuesOverriddenBySelectedBigAccount(detailRows.issues, new Set([
-            ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-            ...(currencyIndex !== undefined ? ['Currency'] : [])
-          ]));
+          detailRows.issues = dropIssuesOverriddenBySelectedBigAccount(detailRows.issues, overriddenTargetFields);
         }
       }
       const merchantLookupFlags = buildManagedMerchantLookupFlags(
@@ -3070,7 +2967,8 @@ function rebuildMatchedTemplateFileEntries({
       filePath: entry.filePath,
       detailRows: buildMappedRowsForFile({
         config,
-        inputFilePath: entry.filePath
+        inputFilePath: entry.filePath,
+        batchTemplateIds: fileEntries.map((item) => item && item.matchedTemplateId)
       }),
       matchedTemplateId: entry.matchedTemplateId || entryTemplateConfig.template.id || null,
       matchedHeaders: Array.isArray(entry.matchedHeaders)
@@ -3825,6 +3723,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     const dataRows = nextRows.slice(1);
 
     const keepIndices = new Set();
+    const assignedIndices = new Set();
     // v3.2.21 B112：各源行（rowMetas 的 sourceRowNumber）导出的明细行是否都被分配的大账号覆盖了 MerchantId / Currency
     const sourceRowNumberOf = (i) => (Array.isArray(nextRows.rowMetas) && nextRows.rowMetas[i]
       ? nextRows.rowMetas[i].sourceRowNumber
@@ -3840,6 +3739,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
         const sourceRowNumber = sourceRowNumberOf(i);
         if (sourceRowNumber !== undefined) (assignment ? assignedSourceRows : unassignedSourceRows).add(sourceRowNumber);
         if (assignment) {
+          assignedIndices.add(i);
           const row = dataRows[i];
           if (merchantIdIndex !== undefined) {
             row[merchantIdIndex] = assignment.merchantId;
@@ -3853,13 +3753,19 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
       globalBlockIndex += 1;
     });
 
+    const overriddenTargetFields = new Set([
+      ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
+      ...(currencyIndex !== undefined ? ['Currency'] : [])
+    ]);
     const filteredRows = [nextRows[0]];
     const filteredRowMetas = [];
     dataRows.forEach((row, i) => {
       if (keepIndices.has(i)) {
         filteredRows.push(row);
         if (Array.isArray(nextRows.rowMetas) && nextRows.rowMetas[i]) {
-          filteredRowMetas.push(nextRows.rowMetas[i]);
+          filteredRowMetas.push(assignedIndices.has(i)
+            ? withoutOverriddenAccountFlags(nextRows.rowMetas[i], overriddenTargetFields)
+            : nextRows.rowMetas[i]);
         }
       }
     });
@@ -3867,10 +3773,6 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (Array.isArray(nextRows.issues)) {
       // 与自动选定大账号复用明细同一口径（dropIssuesOverriddenBySelectedBigAccount）：长数字提示中只写进被分配的大账号
       //   覆盖的列的源字段不再提示；只处理导出行全部被覆盖的源行，其余提示不变
-      const overriddenTargetFields = new Set([
-        ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-        ...(currencyIndex !== undefined ? ['Currency'] : [])
-      ]);
       filteredRows.issues = nextRows.issues.reduce((kept, issue) => {
         if (issue && issue.type === 'long-number-unverified'
           && assignedSourceRows.has(issue.rowNumber) && !unassignedSourceRows.has(issue.rowNumber)) {
@@ -3888,6 +3790,8 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     if (nextRows.crossSheetBackfillStats) filteredRows.crossSheetBackfillStats = nextRows.crossSheetBackfillStats;
     if (Array.isArray(nextRows.crossSheetBackfillPatches)) filteredRows.crossSheetBackfillPatches = nextRows.crossSheetBackfillPatches;
     if (nextRows.crossSheetBackfillSource) filteredRows.crossSheetBackfillSource = nextRows.crossSheetBackfillSource;
+    // v3.2.26：「单一日期文件过滤原始账单」的开启标记，分配大账号之后才去掉旧日期明细
+    if (nextRows.singleDateFilter) filteredRows.singleDateFilter = nextRows.singleDateFilter;
 
     return {
       filePath: entry.filePath,
@@ -4339,6 +4243,10 @@ function buildTemplateLibraryPayload() {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // 单一日期文件过滤原始账单（v13）
+  if (entries.some((entry) => Boolean(entry && entry.preprocessSingleDateFilter === true))) {
+    return SINGLE_DATE_FILTER_BUNDLE_VERSION;
+  }
   // 优先识读文件名/sheet名（v12，开关是映射行）
   if (entries.some((entry) => isFileNameAccountRecognitionEnabled(entry && entry.mappings))) {
     return FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION;
@@ -4578,6 +4486,8 @@ function readTemplateBundleFile(filePath) {
     featureFilters: upgradeLegacyFeatureFilter(Array.isArray(item.featureFilters) ? item.featureFilters : item.featureFilter),
     // v3.2.19（v8）：原始账单预处理的过滤规则（只规范化；开关在 mappings 中，生成前再校验）
     preprocessRowFilterRules: normalizeRowFilterRules(item.preprocessRowFilterRules),
+    // v3.2.26（v13）：单一日期文件过滤原始账单
+    preprocessSingleDateFilter: item.preprocessSingleDateFilter === true,
     // 跨 Sheet 回填（v10）：原始账单预处理「跨 Sheet 回填」规则（只规范化；开关在 mappings 中，生成前再校验）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(item.crossSheetBackfillRule),
     // v3.2.15（v5）：所属渠道；v≤4 的主/子模板字段只用于导入时转为渠道。
@@ -4834,6 +4744,11 @@ function isPreprocessRowFilterEnabled(mappings) {
     normalizeCell(mapping && mapping.templateField) === PREPROCESS_ROW_FILTER_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === PREPROCESS_ROW_FILTER_ENABLED_OPTION
   ));
+}
+
+// v3.2.26：「单一日期文件过滤原始账单」是否生效：「过滤账单」与规则设置里的勾选都要有
+function isSingleDateFilterActive(template, mappings) {
+  return Boolean(template && template.preprocessSingleDateFilter === true) && isPreprocessRowFilterEnabled(mappings);
 }
 
 // v3.2.21：原始账单预处理「跨 Sheet 回填」是否勾选（开关是映射行）
@@ -5761,6 +5676,49 @@ async function waitForVccPreviewCaptureReady(webContents) {
 
 // 主窗口关闭（含任务栏“关闭窗口”、Alt+F4 等不经渲染层的入口）：
 //   空闲存储整理或链接表过期清理持有过渡租约时，先中止并等其收尾，再重新关闭；升级准备期间仍阻止关闭。
+// v3.2.26「开启应用后台」：托盘在且不在退出流程时，点 × 只隐藏到托盘；其余情况走原有关窗处理。
+function handleMainWindowCloseRequest(event) {
+  if (appBackground.shouldHideOnClose({ quitPreparationComplete, normalQuitContinuation })) {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+    return;
+  }
+  handleMainWindowClose(event);
+}
+
+// 主窗口真正关闭、退出、启动失败时收起托盘与 AI助手浮窗，保持「窗口全关即退出」的原有含义。
+// AI助手 的对话不参加退出排空：退出准备一开始就停掉，免得已受理的业务等它释放内存准入、退出反过来等模型回复。
+function stopAssistantTurnsForQuit() {
+  try {
+    aiAssistant.stopAllTurns();
+  } catch (_error) {
+    // 退出流程不被对话清理打断
+  }
+}
+
+function disposeBackgroundPresence() {
+  aiAssistant.dispose();
+  appBackground.dispose();
+}
+
+function showMainWindowFromBackground() {
+  if (!applicationStartupComplete || !mainWindowReady) return false;
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  return true;
+}
+
+// 托盘【退出】：走现有退出清理。被安装 / 退出过渡拦下时把主窗口显示出来，让用户看到正在进行的事。
+function requestQuitFromTray() {
+  const maintenanceRunning = idleDatabaseCompaction.isRunning() || idleLinkedTableRetention.isRunning();
+  if (!maintenanceRunning && businessOperationRegistry.isInstallTransitionActive() && !quitPreparationComplete) {
+    showMainWindowFromBackground();
+  }
+  app.quit();
+}
+
 function handleMainWindowClose(event) {
   if (quitPreparationComplete) return;
   if (idleDatabaseCompaction.isRunning() || idleLinkedTableRetention.isRunning()) {
@@ -5859,7 +5817,7 @@ function createWindow(options = {}) {
   readiness.then(() => {
     if (settled) return;
     instrumentation.mark(STARTUP_METRIC_MARKS.readyToShow);
-    showReadyWindow({ window: mainWindow, sendWindowState });
+    showReadyWindow({ window: mainWindow, sendWindowState, show: appBackground.shouldShowMainWindowAtStartup() });
     finishReadyPhase('success');
     mainWindowReady = true;
     settled = true;
@@ -5896,7 +5854,8 @@ function createWindow(options = {}) {
       }, Number(process.env.APP_CAPTURE_DELAY_MS || 1800));
     }
   }).catch(failWindowStartup);
-  mainWindow.on('close', handleMainWindowClose);
+  mainWindow.on('close', handleMainWindowCloseRequest);
+  mainWindow.on('closed', disposeBackgroundPresence);
   mainWindow.on('maximize', sendWindowState);
   mainWindow.on('unmaximize', sendWindowState);
   } catch (error) {
@@ -5931,6 +5890,8 @@ function buildTemplateSummary(template) {
       : [],
     // v3.2.19：原始账单预处理「过滤账单」的过滤规则，供【规则设置】回显
     preprocessRowFilterRules: normalizeRowFilterRules(template.preprocessRowFilterRules),
+    // v3.2.26：单一日期文件过滤原始账单，供【规则设置】回显
+    preprocessSingleDateFilter: template.preprocessSingleDateFilter === true,
     // v3.2.21：原始账单预处理「跨 Sheet 回填」规则，供【规则设置】回显（未设置为 null）
     crossSheetBackfillRule: normalizeCrossSheetBackfillRule(template.crossSheetBackfillRule)
   };
@@ -6318,17 +6279,6 @@ async function resolveTemplateResourceFileForRead(resourceId) {
 
 // 缓存读取类模板（FundType 枚举、网关表头）的当前取值：用户版本返回导入时在检查 Worker 中解析的取值，主进程不解析用户文件；
 //   内置或服务不可用时返回 builtin，由调用方沿用原路径逻辑读取随包文件。
-// 平盘链接原始表各来源类型的当前导入识别结构（设置 → 模板文件）。
-async function resolvePositionSourceStructures() {
-  const service = getTemplateResourceService();
-  const structures = {};
-  for (const resourceId of Object.keys(INPUT_STRUCTURES)) {
-    const spec = INPUT_STRUCTURES[resourceId];
-    if (spec.group === 'position-sources') structures[spec.moduleKey] = await service.currentInputStructure(resourceId);
-  }
-  return structures;
-}
-
 async function resolveTemplateResourceValues(resourceId) {
   try {
     return await getTemplateResourceService().currentRuntimeValues(resourceId);
@@ -6455,6 +6405,116 @@ function registerBankAccountHandlers() {
   });
 }
 
+let amazonInboundsService = null;
+
+// Amazon Inbounds单管理：原始表、关联表、制单记录都在主库 amazon_inbounds_* 表；本次会话的预检令牌与最近一次制单在服务内存里。
+function getAmazonInboundsService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!amazonInboundsService) {
+    amazonInboundsService = createAmazonInboundsService({
+      store: database,
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return amazonInboundsService;
+}
+
+async function pickAmazonInboundsSavePath(title, defaultFileName) {
+  const choice = await dialog.showSaveDialog(mainWindow, {
+    title,
+    defaultPath: path.join(app.getPath('documents'), defaultFileName),
+    filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+  });
+  return choice.canceled || !choice.filePath ? '' : choice.filePath;
+}
+
+// Amazon Inbounds单管理：导入原始表（选择 → 比对 → 入库）、置入汇率制单、导出本批结果表；
+//   数据管理的三栏查询、原始表另存为 / 删除、各栏导出、回导关联表（选择 → 比对 → 确认替换）。
+function registerAmazonInboundsHandlers() {
+  ipcMain.handle('amazonInbounds:state', () => getAmazonInboundsService().getState());
+  ipcMain.handle('amazonInbounds:import:prepare', async (event) => {
+    const service = getAmazonInboundsService();
+    const choice = await showImportOpenDialog('amazon-inbounds', {
+      title: '选择 Amazon Inbounds单原始表',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Amazon Inbounds单原始表', extensions: ['csv', 'xlsx'] }]
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'cancelled' };
+    // 读文件期间登记为进行中的业务：退出应用时等它读完并关掉读取器（大文件的共享字符串可能落在临时目录）。
+    return runRegisteredBusinessOperation(
+      { channel: 'amazonInbounds:import:prepare', moduleKey: 'Amazon Inbounds单管理', functionKey: '读取原始表' },
+      () => service.prepareImport({ filePaths })
+    )(event);
+  });
+  ipcMain.handle('amazonInbounds:import:discard', (_event, token) => getAmazonInboundsService().discardImport(token));
+  supportIpcHandle('amazonInbounds:import:commit', '导入 Amazon Inbounds单原始表', (_event, payload) => (
+    getAmazonInboundsService().commitImport(payload || {})
+  ));
+  ipcMain.handle('amazonInbounds:run:preflight', (_event, payload) => getAmazonInboundsService().preflightRun(payload || {}));
+  supportIpcHandle('amazonInbounds:run', 'Amazon Inbounds单制单', (_event, payload) => (
+    getAmazonInboundsService().run(payload || {})
+  ));
+  supportIpcHandle('amazonInbounds:export:result', '导出 Amazon Inbounds单结果表', async () => {
+    const service = getAmazonInboundsService();
+    const target = service.resolveResultExport();
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('导出文件', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.exportResult({ targetPath });
+  });
+
+  ipcMain.handle('amazonInbounds:data:list-results', (_event, payload) => getAmazonInboundsService().listResults(payload || {}));
+  ipcMain.handle('amazonInbounds:data:list-links', (_event, payload) => getAmazonInboundsService().listLinks(payload || {}));
+  ipcMain.handle('amazonInbounds:data:list-raw-files', (_event, payload) => getAmazonInboundsService().listRawFiles(payload || {}));
+  ipcMain.handle('amazonInbounds:data:get-raw-file', (_event, payload) => getAmazonInboundsService().getRawFile(payload || {}));
+  supportIpcHandle('amazonInbounds:data:save-raw-file', '另存 Amazon Inbounds单原始表', async (_event, payload) => {
+    const service = getAmazonInboundsService();
+    const request = { fileId: payload && payload.fileId };
+    const target = service.resolveRawFileSave(request);
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('另存为', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.saveRawFile({ ...request, targetPath });
+  });
+  supportIpcHandle('amazonInbounds:data:delete-raw-file', '删除 Amazon Inbounds单原始表', (_event, payload) => (
+    getAmazonInboundsService().deleteRawFile(payload || {})
+  ));
+  supportIpcHandle('amazonInbounds:data:export', '导出 Amazon Inbounds单数据', async (_event, payload) => {
+    const service = getAmazonInboundsService();
+    const request = {
+      section: payload && payload.section,
+      startDate: payload && payload.startDate,
+      endDate: payload && payload.endDate
+    };
+    const target = service.resolveDataExport(request);
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('导出', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.exportData({ ...request, targetPath });
+  });
+  ipcMain.handle('amazonInbounds:data:link-import:prepare', async (event) => {
+    const service = getAmazonInboundsService();
+    const choice = await showImportOpenDialog('amazon-inbounds', {
+      title: '选择 Amazon Inbounds单关联表',
+      properties: ['openFile'],
+      filters: [{ name: 'Amazon Inbounds单关联表', extensions: ['xlsx'] }]
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'cancelled' };
+    return runRegisteredBusinessOperation(
+      { channel: 'amazonInbounds:data:link-import:prepare', moduleKey: 'Amazon Inbounds单管理', functionKey: '读取关联表' },
+      () => service.prepareLinkImport({ filePath })
+    )(event);
+  });
+  ipcMain.handle('amazonInbounds:data:link-import:discard', (_event, token) => (
+    getAmazonInboundsService().discardLinkImport(token)
+  ));
+  supportIpcHandle('amazonInbounds:data:link-import:commit', '导入 Amazon Inbounds单关联表', (_event, payload) => (
+    getAmazonInboundsService().commitLinkImport(payload || {})
+  ));
+}
+
 function readToolboxRecoveryBatchIds(userDataDir) {
   const indexPath = path.join(userDataDir, JOURNAL_INDEX_NAME);
   let parsed;
@@ -6485,19 +6545,6 @@ function readToolboxRecoveryBatchIds(userDataDir) {
     }
   }
   return { batchIds: [...batchIds], sweepUnsafe: false };
-}
-
-async function recoverPositionPendingBeforeInterruptedSweep() {
-  const raw = positionTaskOwner.readPositionPendingRaw();
-  if (!raw) return null;
-  // Service 初始化会核 side-db checkpoint、persist append intent，并以同一 pending 原批次收口。
-  try {
-    getPositionReconciliationService();
-    return await positionPendingRecoveryPromise;
-  } catch (error) {
-    error.blocksArchiveStartup = true;
-    throw error;
-  }
 }
 
 function recoverPreFundRunsBeforeInterruptedSweep() {
@@ -6536,14 +6583,8 @@ function reconcileVccImportArchiveBeforeRetentionCleanup() {
 
 function protectedInterruptedTaskBatchIds() {
   const batchIds = new Set();
+  // v3.2.26：平盘后端清空后不再有平盘恢复责任，其进行中的遗留批次不受保护、由通用扫尾标为中断。
   const taskRunIds = [];
-  try {
-    const protection = positionTaskOwner.protectedInterruptedTasks();
-    protection.batchIds.forEach((id) => batchIds.add(id));
-    taskRunIds.push(...protection.taskRunIds);
-  } catch (error) {
-    return { batchIds: [...batchIds], taskRunIds, sweepUnsafe: true, error };
-  }
   const toolboxProtection = readToolboxRecoveryBatchIds(app.getPath('userData'));
   if (toolboxProtection.sweepUnsafe === true) {
     return {
@@ -6587,38 +6628,12 @@ function initializeArchiveCenter() {
       database: database.db,
       rootDir,
       resolveRetentionDays: (moduleId) => resolveRetentionDays(database, moduleId),
-      opener: (filePath) => shell.openPath(filePath),
-      onSourceReleased: positionTaskOwner.cleanupPositionArchiveSourcePaths
+      opener: (filePath) => shell.openPath(filePath)
     });
     service.runDeleteWithOwnerGuard = (batchId, operation, options) => (
       archiveCenterService.runDeleteWithOwnerGuard(batchId, operation, options)
     );
-    service.resolveOwnedDeleteSources = createPositionOwnedDeleteSourceResolver({
-      userDataPath: path.dirname(database.dbPath),
-      reportReferenceProvider: createPositionReportDeleteProtection({
-        userDataPath: path.dirname(database.dbPath),
-        getExpectedCheckpoint: () => database.getSetting(POSITION_SIDE_DB_CHECKPOINT_SETTING)
-          || database.getSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING)
-      }),
-      protectedPathProvider: async ({ batch, artifacts }) => {
-        // 在记录层排除本批次，不能从路径集合删元素，否则会漏掉其他批次的同路径引用。
-        const references = positionDeleteSourceReferences(service.repository, batch.id, artifacts);
-        const protectedPaths = positionPersistentStagingProtectionPaths(
-          references.protectedPaths.concat(archiveOutbox.listSourcePaths()),
-          positionTaskOwner.readPositionPendingOperation()
-        );
-        if (!Array.isArray(protectedPaths)) throw new Error('平盘暂存保护清单不可验证');
-        if (positionReconciliationService) {
-          const activePaths = positionReconciliationService.activeImportStagingPaths();
-          if (!Array.isArray(activePaths)) throw new Error('平盘活动暂存保护清单不可验证');
-          protectedPaths.push(...activePaths);
-        }
-        return {
-          protectedPaths,
-          sharedPaths: references.sharedPaths
-        };
-      }
-    });
+    // v3.2.26：受管源清理适配（平盘导入暂存）随平盘后端清空移除；旧版遗留的删除计划见 batch-delete-plan.js。
     return service;
   };
   const archiveRepository = createArchiveRepository(database.db);
@@ -6657,8 +6672,6 @@ function initializeArchiveCenter() {
     service: runtimeService,
     storageRootManager: archiveStorageRootManager,
     outboxStore: archiveOutbox,
-    onOutboxFlushed: positionTaskOwner.cleanupPositionArchiveSourcePaths,
-    resolveOutboxTerminalIntent: positionTaskOwner.resolvePositionOutboxTerminalIntent,
     terminalRouteRegistry,
     recoverInterruptedTaskOwners: applicationRecoveryCoordinator.archiveOwnerHooks(),
     postOutboxStartupHooks: applicationRecoveryCoordinator.postOutboxHooks(),
@@ -6676,15 +6689,14 @@ function initializeArchiveCenter() {
     },
     showOpenDialog: (options) => showImportOpenDialog('archive-center-retry-source', options),
     showSaveDialog: (options) => dialog.showSaveDialog(mainWindow, options),
-    logWarning: (message, detail) => {
-      appendActivityLogEntry({
-        level: 'warning',
-        source: 'main',
-        domain: 'archive-center',
-        message,
-        details: detail ? [String(detail)] : []
-      });
-    }
+    // 返回是否写入成功：存档中心在不可逆处置（丢弃遗留通知）前据此确认审计记录已落盘。
+    logWarning: (message, detail) => appendActivityLogEntry({
+      level: 'warning',
+      source: 'main',
+      domain: 'archive-center',
+      message,
+      details: detail ? [String(detail)] : []
+    })
   });
   archiveOperationTracker = createArchiveOperationTracker({ sink: archiveCenterService.sink });
   const flowResolver = createBusinessFlowResolver({ archiveService: runtimeService });
@@ -6756,6 +6768,13 @@ function registerAppHandlers() {
   ipcMain.handle('settings:set-dark-mode-lightness', (_event, lightness) => {
     try {
       return { status: 'ok', ...darkModeScheduler.setLightness(lightness) };
+    } catch (error) {
+      return { status: 'failed', message: String(error && error.message ? error.message : error) };
+    }
+  });
+  ipcMain.handle('settings:set-dynamic-background', (_event, enabled) => {
+    try {
+      return { status: 'ok', ...darkModeScheduler.setDynamicBackground(enabled) };
     } catch (error) {
       return { status: 'failed', message: String(error && error.message ? error.message : error) };
     }
@@ -10984,12 +11003,21 @@ function registerTemplateHandlers() {
       }
       // v3.2.19：原始账单预处理「过滤账单」的过滤规则同口径：勾选时须至少一条有效规则且字段（含比较字段）在模板表头中。
       const preprocessRuleOptions = { missingMessage: PREPROCESS_ROW_FILTER_MISSING_MESSAGE };
+      // v3.2.26：勾选「单一日期文件过滤原始账单」时可以没有过滤规则；未传时按已存的勾选判断、保持原值
+      const preprocessSingleDateFilter = typeof payload.preprocessSingleDateFilter === 'boolean'
+        ? payload.preprocessSingleDateFilter
+        : null;
+      const singleDateFilterChecked = preprocessSingleDateFilter === null
+        ? template.preprocessSingleDateFilter === true
+        : preprocessSingleDateFilter;
+      const requiresPreprocessRules = (rules) => templateConfiguration.usesPreprocessRowFilter
+        && !(singleDateFilterChecked && !normalizeRowFilterRules(rules).length);
       let preprocessRowFilterRules = null;
       if (Array.isArray(payload.preprocessRowFilterRules)) {
-        preprocessRowFilterRules = templateConfiguration.usesPreprocessRowFilter
+        preprocessRowFilterRules = requiresPreprocessRules(payload.preprocessRowFilterRules)
           ? validateRowFilterRules(payload.preprocessRowFilterRules, template.headers, preprocessRuleOptions)
           : normalizeRowFilterRules(payload.preprocessRowFilterRules);
-      } else if (templateConfiguration.usesPreprocessRowFilter) {
+      } else if (requiresPreprocessRules(template.preprocessRowFilterRules)) {
         validateRowFilterRules(template.preprocessRowFilterRules, template.headers, preprocessRuleOptions);
       }
       // v3.2.21：原始账单预处理「跨 Sheet 回填」规则同口径：勾选时须设置完整、本表字段在模板表头中、回填字段不能是
@@ -11027,6 +11055,7 @@ function registerTemplateHandlers() {
           billSplitRowFilterRules,
           preprocessRowFilterRules,
           crossSheetBackfillRule,
+          preprocessSingleDateFilter,
           templateType: savedTemplateType
         }
       );
@@ -11529,6 +11558,8 @@ function registerTemplateHandlers() {
               featureFilters: bundleFeatureFilters,
               currencyBigAccounts: validated.currencyBigAccounts,
               preprocessRowFilterRules: Array.isArray(entry.preprocessRowFilterRules) ? entry.preprocessRowFilterRules : [],
+              // v3.2.26：覆盖导入以包为准，包内没有勾选时清掉
+              preprocessSingleDateFilter: entry.preprocessSingleDateFilter === true,
               // v3.2.21：包内没有回填规则时清空（覆盖导入以包为准）
               crossSheetBackfillRule: entry.crossSheetBackfillRule || {}
             }
@@ -12885,6 +12916,8 @@ function buildStatementGenerationConfig({
     crossSheetBackfillCurrencyCodes,
     // v3.2.19：原始账单预处理「重复账单过滤」——映射时为源行算指纹，导入时跨文件查重（spec §8.3）
     duplicateRowFilterEnabled: isDuplicateRowFilterEnabled(selectedMappings),
+    // v3.2.26：单一日期文件过滤原始账单——映射时标在结果上，大账号分配之后、查重之前去掉旧日期明细
+    singleDateFilterEnabled: isSingleDateFilterActive(template, selectedMappings),
     // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
     //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
@@ -12897,6 +12930,11 @@ function buildStatementGenerationConfig({
 // 勾选了却没有有效规则时拒绝生成。规则字段是否仍在模板表头由失效引用拦截负责，是否在源文件表头由 buildMappedRows 校验。
 function buildPreprocessRowFilterRules(template, selectedMappings) {
   if (!isPreprocessRowFilterEnabled(selectedMappings)) {
+    return null;
+  }
+  // v3.2.26：勾选「单一日期文件过滤原始账单」时可以没有过滤规则（保留全部行，只去掉旧日期明细）
+  if (isSingleDateFilterActive(template, selectedMappings)
+    && !normalizeRowFilterRules(template.preprocessRowFilterRules).length) {
     return null;
   }
   try {
@@ -13244,9 +13282,23 @@ function buildAmountSplitByFieldConfig(template, selectedMappings) {
   };
 }
 
+// 本模板、或本批里同渠道的其他模板用了「单一日期文件过滤原始账单」：同组的文件会被用来判断“那天已经做过”，账户也要核对原文
+function isSingleDateFilterUsedInGroup(config, batchTemplateIds = []) {
+  if (config.singleDateFilterEnabled) return true;
+  const groupKey = resolveGenerationGroupKey(config.template);
+  return Array.from(new Set(batchTemplateIds.map((id) => Number(id || 0)))).some((id) => {
+    const template = id > 0 ? database.getTemplate(id) : null;
+    if (!template || template.preprocessSingleDateFilter !== true || resolveGenerationGroupKey(template) !== groupKey) return false;
+    const payload = database.getTemplateMappings(id);
+    return isSingleDateFilterActive(template, payload && payload.mappings);
+  });
+}
+
+// batchTemplateIds：同一批文件用到的模板
 function buildMappedRowsForFile({
   config,
-  inputFilePath
+  inputFilePath,
+  batchTemplateIds = []
 }) {
   let provisionalRecognitionBasis = null;
   // v3.2.25：模板勾选按文件名 / Sheet 名识别时的名称来源（文件名、Sheet 名、首个表头之前的内容与账户映射），读取时一并记下
@@ -13271,6 +13323,7 @@ function buildMappedRowsForFile({
     crossSheetBackfillRule: config.crossSheetBackfillRule || null,
     crossSheetBackfillCurrencyCodes: config.crossSheetBackfillCurrencyCodes || null,
     duplicateRowKeys: Boolean(config.duplicateRowFilterEnabled),
+    singleDateFilter: () => isSingleDateFilterUsedInGroup(config, batchTemplateIds),
     dateParseOrder: config.dateParseOrder,
     readOptions: {
       readGuard: createStatementWorkbookReadGuard(inputFilePath),
@@ -13294,6 +13347,13 @@ function buildMappedRowsForFile({
       }
     }
   });
+  // v3.2.26：开启「单一日期文件过滤原始账单」时标在映射结果上，带上余额管理按哪家银行查（与余额生成同一口径）
+  if (config.singleDateFilterEnabled) {
+    //   不出余额的模板不查余额管理，只看同批文件（spec §3.1）
+    mappedRows.singleDateFilter = {
+      bankName: splitTemplateName(config.outputName).bankName, usesBalance: Boolean(config.balanceRequested), droppedRows: []
+    };
+  }
   const contentRecognitionBasis = finalizeBigAccountRecognitionBasis(
     provisionalRecognitionBasis,
     mappedRows
@@ -13346,7 +13406,45 @@ function unscopeDuplicateEntries(entries) {
   });
 }
 
-function previewDuplicateRows(entries, prepared, templateName) {
+// v3.2.26：「单一日期文件过滤原始账单」——去掉旧日期且那天已经做过的明细。须在大账号分配之后、重复账单过滤之前（spec §3.2），
+//   预检与执行同一口径。没有开启的文件、没有要去掉的明细时原样返回。对已去掉过的条目再调用没有变化。
+function applySingleDateFilter(entries) {
+  if (!hasSingleDateFilter(entries)) return entries;
+  const scan = scanSingleDateRows(
+    scopeDuplicateEntries(entries).map((entry) => (entry ? { ...entry, scope: entry.duplicateScope } : entry)),
+    { hasBalance: createBalanceDayLookup(ensureStorageRoot()) }
+  );
+  if (!scan.droppedRowCount) return entries;
+  return dropSingleDateRows(entries, scan);
+}
+
+// 去掉了明细的模板编号（各文件用哪个模板写在逐行记录里）
+function singleDateTemplateIds(filteredEntries, template = null) {
+  return Array.from(new Set(filteredEntries
+    .filter((entry) => statementGenerationHelpers.countSingleDateDroppedRows([entry]) > 0)
+    .map((entry) => Number(entry.matchedTemplateId || (template && template.id) || 0))
+    .filter((id) => id > 0))).join('、') || 'N/A';
+}
+
+// 生成之前把去掉的明细逐条记进活动日志（之后生成失败或回滚时，是否做成以随后的导入记录为准）。没有人确认就去掉的交易必须留有记录：
+//   写不进日志时返回 false，调用方不生成。
+//   模板名可能就是账号，只记模板编号。
+function logSingleDateFilter(filteredEntries, { template = null, ...options } = {}) {
+  return appendActivityLogEntry({
+    level: 'info',
+    message: '生成账单前去除旧日期明细（单一日期文件过滤原始账单），是否生成以随后的导入记录为准',
+    details: [
+      `模板编号：${singleDateTemplateIds(filteredEntries, template)}`,
+      `去除行数：${statementGenerationHelpers.countSingleDateDroppedRows(filteredEntries)}`,
+      ...buildSingleDateLogLines(filteredEntries, { ...options, templateId: template && template.id })
+    ]
+  });
+}
+
+const SINGLE_DATE_LOG_FAILED_MESSAGE = '去除旧日期明细的记录无法写入日志，未生成账单；请检查「文档/网银账单生成小助手/logs」能否写入后重新导入';
+
+function previewDuplicateRows(sourceEntries, prepared, templateName) {
+  const entries = applySingleDateFilter(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'preview', templateName });
   if (outcome.status !== 'pause') return null;
   prepared.pendingDuplicateReview = {
@@ -13453,9 +13551,20 @@ const DUPLICATE_REVIEW_CONFIG_CHANGED_MESSAGE = '等待确认期间模板、渠�
 const IMPORT_CONFIG_CHANGED_MESSAGE = '导入期间模板、渠道或账户映射已修改，请重新导入文件';
 
 // 执行阶段：有重复账单时须已确认（摘要一致），返回删除后的条目；否则返回 { result } 拒绝生成。
-function applyConfirmedDuplicateRowFilter(entries, prepared, templateName) {
+//   v3.2.26：查重之前先去掉旧日期明细（与预检同一口径）。
+function applyConfirmedDuplicateRowFilter(sourceEntries, prepared, templateName, template = null) {
+  const entries = applySingleDateFilter(sourceEntries);
   const outcome = statementDuplicateReview.review({ entries: scopeDuplicateEntries(entries), prepared, phase: 'execute', templateName });
   if (outcome.status === 'stale') return { result: outcome.result };
+  if (entries !== sourceEntries && !logSingleDateFilter(entries, { template })) {
+    // 还没有开始生成：会话、导出与补录入口都没变，界面只提示。导入开始时清掉的上一批补录状态放回去
+    if (prepared && typeof prepared.restorePendingManualBalance === 'function') prepared.restorePendingManualBalance();
+    return {
+      result: Object.assign(createPreflightErrorResult({
+        message: SINGLE_DATE_LOG_FAILED_MESSAGE, errorCode: 'SINGLE_DATE_LOG_FAILED'
+      }), { preservesSession: true })
+    };
+  }
   return { entries: unscopeDuplicateEntries(outcome.entries) };
 }
 
@@ -14213,6 +14322,15 @@ function buildStatementOutputNameConflictError(detailLines) {
 //   等待期间模板或渠道可能被改名，生成时用的仍是之前记下的配置。身份取库里模板当前的归属（导入后移入渠道的模板
 //   不与自己的渠道冲突），名称取本次实际写盘用的配置。虚拟模板（按文件名映射）不是库里的所有者，跳过。
 //   可一次传入多个模板（多模板生成整批核对）。
+// v3.2.26：指定模板补录余额后用导入时记下的明细重新生成。去掉旧明细依据的是导入时那家银行的余额，银行改过就要重新导入（spec §3.8）
+function assertSingleDateBankUnchanged(context) {
+  const rows = context && context.preparedDetailRows;
+  if (!rows || rows.singleDateBankName === undefined) return;
+  const current = database.getTemplate(Number(context.template && context.template.id));
+  if (current && splitTemplateName(resolveStatementOutputName(current)).bankName === rows.singleDateBankName) return;
+  throw new FileValidationError('FILE_READ', '渠道或模板的银行在导入之后改过，去除旧日期明细的依据已不成立，请重新导入文件');
+}
+
 function assertGenerationOutputNameUnique(templates) {
   const owners = (Array.isArray(templates) ? templates : [templates]).map((template) => {
     const templateId = Number(template && template.id);
@@ -15222,6 +15340,7 @@ function createGenerationContext({
 
 function generateFilesFromRememberedContext(context) {
   assertGenerationOutputNameUnique(context && context.template);
+  assertSingleDateBankUnchanged(context);
   return statementGenerationHelpers.generateFilesFromRememberedContext(context);
 }
 
@@ -17309,7 +17428,8 @@ function resolveAutomationRecognizedBigAccounts(prepared) {
 
 // 按预检结果生成（同步）：明细、余额与余额种子的写出都经调用方的写出记录；产物写到 outputRoot。
 //   预检发现的重复账单按模板的「重复账单过滤」规则自动去重（等同界面上点【确认】，spec D6）。
-function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot }) {
+//   onSingleDateFiltered（v3.2.26）：去掉旧日期明细、还没有生成时调用，任务之后失败也能把去掉了什么写进任务记录。
+function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot, onSingleDateFiltered = null }) {
   const plan = prepared.statementImportPlan;
   return archiveOperationContext.run(
     { dialogSelections: [], batchContext: null, phase: 'prepare' },
@@ -17322,7 +17442,29 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot 
           '按文件名 / Sheet 名识别大账号的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
         );
       }
-      let entries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
+      const sourceEntries = plan.resolvedEntries || resolveFilenameMappingFinalEntries(plan);
+      // v3.2.26：开启「单一日期文件过滤原始账单」时，是否“做过”按撤回上次投递之后的余额判断（预检在撤回之前），
+      //   查重也按去掉旧日期明细后的条目重新扫描，不用预检的结果（spec §3.5）
+      const usesSingleDateFilter = hasSingleDateFilter(sourceEntries);
+      let entries = applySingleDateFilter(sourceEntries);
+      // 先交给任务记录，再写活动日志：活动日志写不进而失败时，任务记录里仍有去掉了什么
+      if (entries !== sourceEntries && typeof onSingleDateFiltered === 'function') {
+        onSingleDateFiltered({
+          droppedRowCount: statementGenerationHelpers.countSingleDateDroppedRows(entries),
+          templateIds: singleDateTemplateIds(entries),
+          lines: buildSingleDateLogLines(entries, { fileLabel: '明细文件' })
+        });
+      }
+      if (entries !== sourceEntries && !logSingleDateFilter(entries, { fileLabel: '明细文件' })) {
+        throw new FileValidationError(
+          'SINGLE_DATE_LOG_FAILED',
+          '去除旧日期明细的记录无法写入本机日志，未生成账单；请检查日志目录能否写入后重新投递'
+        );
+      }
+      if (usesSingleDateFilter) {
+        prepared.pendingDuplicateReview = null;
+        if (hasDuplicateRowKeys(entries)) previewDuplicateRows(entries, prepared, '按文件名映射模板');
+      }
       let duplicate = null;
       if (prepared.pendingDuplicateReview) {
         const { scan } = prepared.pendingDuplicateReview;
@@ -17414,6 +17556,202 @@ const billflowAutomation = createBillflowAutomation({
   writeErrorReport: (payload) => writeErrorReport(ensureStorageRoot(), payload),
   reportSystemError: (error) => appendLog(ensureStorageRoot(), error)
 });
+
+// v3.2.26：后台常驻（设置 → 通用设置）与 AI助手（设置 → AI设置）。两者互相引用，均在调用时才取对方。
+const APP_TRAY_TOOLTIP = '清结算小助手';
+
+// 托盘菜单等不经渲染层的操作也算用户活动：让出空闲整理占用的主库后再写设置。
+function noteUserActivityFromBackground() {
+  lastUserActivityTs = Date.now();
+  idleLinkedTableRetention.abort('user-activity');
+  idleDatabaseCompaction.abort('user-activity');
+}
+
+const appBackground = createAppBackground({
+  database: Object.freeze({
+    getSetting: (key) => database.getSetting(key),
+    setSetting: (key, value) => database.setSetting(key, value),
+    setSettings: (entries) => database.setSettings(entries)
+  }),
+  loginItem: createLoginItem({
+    app,
+    getDistribution: () => detectDistribution({ app }),
+    env: process.env,
+    execPath: process.execPath,
+    platform: process.platform
+  }),
+  runtimeAllowed: () => backgroundRuntimeAllowed,
+  argv: process.argv,
+  trayOptions: Object.freeze({
+    createTray: (icon) => new Tray(icon),
+    buildMenu: (template) => Menu.buildFromTemplate(template),
+    loadIcon: () => loadTrayIcon(),
+    platform: process.platform,
+    tooltip: APP_TRAY_TOOLTIP
+  }),
+  getAssistantMenuState: () => aiAssistant.getMenuState(),
+  onOpenMainWindow: () => { showMainWindowFromBackground(); },
+  onToggleAssistant: (checked) => {
+    try {
+      const result = aiAssistant.setEnabled(checked);
+      // 启用不了（如浮窗没显示出来）时把主窗口带出来，否则用户只看到勾选没生效
+      if (checked && (!result || result.status !== 'success')) showMainWindowFromBackground();
+    } catch (error) {
+      appendActivityLogEntry({
+        level: 'warning',
+        source: 'main',
+        domain: 'ai-assistant',
+        message: '托盘切换 AI助手 失败',
+        details: [error && error.message ? error.message : String(error)]
+      });
+    } finally {
+      appBackground.refreshTrayMenu();
+    }
+  },
+  onQuit: () => requestQuitFromTray(),
+  // AI助手 以后台开启为前提：后台关闭时一并关闭（启用开关与后台开关同一事务写入，提交后再收起浮窗）
+  getBackgroundDisabledWrites: () => aiAssistant.backgroundDisabledWrites(),
+  onBackgroundDisabled: () => {
+    try {
+      aiAssistant.handleBackgroundDisabled();
+    } finally {
+      // 托盘马上要撤掉：主窗口若正隐藏在后台（取消勾选后紧接着点了 ×），先显示出来，否则没有任何入口
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
+    }
+  },
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
+});
+
+const aiAssistant = createAiAssistant({
+  database: Object.freeze({
+    getSetting: (key) => database.getSetting(key),
+    setSetting: (key, value) => database.setSetting(key, value),
+    setSettings: (entries) => database.setSettings(entries)
+  }),
+  secretStore: createSafeStorageSecretStore(safeStorage),
+  floatWindowOptions: Object.freeze({
+    createBrowserWindow: (options) => new BrowserWindow(options),
+    // screen 模块在应用就绪后才能用，这里用到时再取
+    screen: Object.freeze({
+      getAllDisplays: () => require('electron').screen.getAllDisplays(),
+      getPrimaryDisplay: () => require('electron').screen.getPrimaryDisplay(),
+      on: (eventName, listener) => require('electron').screen.on(eventName, listener),
+      removeListener: (eventName, listener) => require('electron').screen.removeListener(eventName, listener)
+    }),
+    htmlPath: path.join(app.getAppPath(), 'src', 'assistant', 'assistant.html'),
+    preloadPath: path.join(__dirname, 'assistant', 'preload.js')
+  }),
+  runtimeAllowed: () => backgroundRuntimeAllowed,
+  isBackgroundActive: () => appBackground.isTrayAlive(),
+  // 命令行的工作目录：用户数据目录下的专用空目录（不放安装目录或文档目录）
+  getWorkingDirectory: () => path.join(app.getPath('userData'), 'ai-assistant', 'workdir'),
+  getHomeDirectory: () => os.homedir(),
+  env: process.env,
+  platform: process.platform,
+  onStateChanged: () => appBackground.refreshTrayMenu(),
+  notifyUserActivity: noteUserActivityFromBackground,
+  // 退出流程已放行后，浮窗不再拦系统关窗（与主窗口点 × 的判定一致）
+  isQuitting: () => quitPreparationComplete === true || normalQuitContinuation === true,
+  // 退出准备一开始（还在等其他业务收尾）就不再受理新的提问；退出没成、应用继续运行时自动恢复
+  isQuitPending: () => quitPreparationPromise !== null || quitPreparationComplete === true || normalQuitContinuation === true,
+  appendActivityLogEntry: (entry) => appendActivityLogEntry(entry)
+});
+
+function registerGeneralSettingsHandlers() {
+  ipcMain.handle('general-settings:get', () => {
+    try {
+      return appBackground.getSettings();
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '读取通用设置', error);
+    }
+  });
+
+  ipcMain.handle('general-settings:set-background-enabled', async (_event, enabled) => {
+    try {
+      return await appBackground.setBackgroundEnabled(enabled === true);
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '保存「开启应用后台」', error);
+    }
+  });
+
+  ipcMain.handle('general-settings:set-launch-at-login', (_event, enabled) => {
+    try {
+      return appBackground.setLaunchAtLogin(enabled === true);
+    } catch (error) {
+      return createSettingsActionErrorResult('GENERAL_SETTINGS_RUNTIME', '保存「开机自启动」', error);
+    }
+  });
+}
+
+function registerAiAssistantHandlers() {
+  const guarded = (step, work) => {
+    try {
+      return work();
+    } catch (error) {
+      return createSettingsActionErrorResult('AI_ASSISTANT_RUNTIME', step, error);
+    }
+  };
+
+  ipcMain.handle('ai-assistant:get-settings', () => guarded('读取 AI助手 设置', () => aiAssistant.getSettings()));
+  ipcMain.handle('ai-assistant:set-enabled', (_event, enabled) => (
+    guarded('保存 AI助手 启用状态', () => aiAssistant.setEnabled(enabled === true))
+  ));
+  ipcMain.handle('ai-assistant:save-settings', (_event, payload) => (
+    guarded('保存 AI助手 设置', () => aiAssistant.saveSettings(payload && payload.patch))
+  ));
+  ipcMain.handle('ai-assistant:set-gateway-key', (_event, payload) => (
+    guarded('保存 API Key', () => aiAssistant.setGatewayApiKey(
+      payload && payload.apiKey,
+      // 设置页上显示的接口地址；主进程据此确认 Key 存到的是用户眼前这个地址名下
+      payload && typeof payload.baseUrl === 'string' ? payload.baseUrl : ''
+    ))
+  ));
+  ipcMain.handle('ai-assistant:new-session', () => guarded('新建会话', () => aiAssistant.newSession()));
+  ipcMain.handle('ai-assistant:list-models', () => guarded('读取模型列表', () => aiAssistant.listModels()));
+
+  // 以下入口只接受 AI助手浮窗自己的消息；其他窗口调用一律不处理。
+  ipcMain.handle('assistant-window:get-config', (event) => (
+    aiAssistant.isWindowSender(event.sender) ? aiAssistant.getWindowConfig() : null
+  ));
+  // 立即返回受理结果，回复经 assistant-window:event 推送（不让一整轮对话占着这次调用）
+  ipcMain.handle('assistant-window:send', (event, text) => {
+    if (!aiAssistant.isWindowSender(event.sender)) return { status: 'rejected', message: '' };
+    return aiAssistant.sendMessage(text);
+  });
+  ipcMain.handle('assistant-window:cancel', (event) => (
+    aiAssistant.isWindowSender(event.sender) ? aiAssistant.cancelTurn() : { cancelled: false }
+  ));
+  // 高频 / 无需应答：单向通道（与 app:user-activity 一致）
+  ipcMain.on('assistant-window:layout', (event, request) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.applyWindowLayout(request);
+  });
+  ipcMain.on('assistant-window:drag', (event, request) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.dragWindow(request);
+  });
+  ipcMain.on('assistant-window:collapse', (event) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.collapseWindow();
+  });
+  // 浮窗里的用户操作计入应用空闲判定（节流在页面端做，与 app:user-activity 一致）
+  ipcMain.on('assistant-window:activity', (event) => {
+    if (aiAssistant.isWindowSender(event.sender)) aiAssistant.noteWindowActivity();
+  });
+}
+
+// 设置页操作失败：系统异常写入日志文件，界面只显示操作名与日志位置。
+function createSettingsActionErrorResult(errorCode, step, error) {
+  let logPath = '';
+  try {
+    logPath = appendLog(ensureStorageRoot(), error);
+  } catch (_logError) {
+    // 日志写不出时只返回失败
+  }
+  return {
+    status: 'error',
+    errorCode,
+    message: `${step}失败${logPath ? '，系统异常已写入日志文件' : ''}`,
+    detailLines: logPath ? [`日志文件：${logPath}`] : []
+  };
+}
 
 function registerAutomationHandlers() {
   ipcMain.handle('automation:get-settings', () => {
@@ -18149,7 +18487,9 @@ function executeFilenameMappingImportPlan(plan, prepared = null) {
   // v3.2.19：重复账单过滤——在全部文件的最终条目上按确认结果去重（没有重复时原样返回）。
   //   未开启（条目没有指纹）且不是确认续跑时不预先重建，沿用原流程（多模板按组重建，避免整批多克隆一份）。
   let finalEntries = null;
-  if (hasDuplicateRowKeys(plan.trimmedProvisionalEntries) || (prepared && prepared.duplicateReviewConfirmation)) {
+  //   v3.2.26：开启「单一日期文件过滤原始账单」时同样先重建，在最终条目上去掉旧日期明细。
+  if (hasDuplicateRowKeys(plan.trimmedProvisionalEntries) || hasSingleDateFilter(plan.trimmedProvisionalEntries)
+    || (prepared && prepared.duplicateReviewConfirmation)) {
     const reviewed = applyConfirmedDuplicateRowFilter(
       resolveFilenameMappingFinalEntries(plan),
       prepared,
@@ -18290,6 +18630,7 @@ async function handleFilenameMappingImport(prepared) {
   fileImportInProgress = true;
   try {
     if (!prepared.previewOnly) {
+      prepared.restorePendingManualBalance = capturePendingManualBalance();
       clearPendingManualBalancePrompt();
       clearPendingBigAccountSelection();
       statementDuplicateReview.clear();
@@ -18387,7 +18728,9 @@ async function handleFilenameMappingImport(prepared) {
       const merchantLookupFlags = buildManagedMerchantLookupFlags(matchedConfig.exportMappings);
       let detailRows;
       try {
-        detailRows = buildMappedRowsForFile({ config, inputFilePath: filePath });
+        detailRows = buildMappedRowsForFile({
+          config, inputFilePath: filePath, batchTemplateIds: perFileMatch.map((item) => item.matchedTemplate.id)
+        });
       } catch (error) {
         if (!isCurrencyBigAccountUnmappedError(error)) {
           throw error;
@@ -19132,6 +19475,7 @@ function registerFileHandlers() {
 
     try {
       if (!prepared.previewOnly) {
+        prepared.restorePendingManualBalance = capturePendingManualBalance();
         clearPendingManualBalancePrompt();
         clearPendingBigAccountSelection();
         statementDuplicateReview.clear();
@@ -19397,7 +19741,9 @@ function registerFileHandlers() {
 
       // v3.2.19：重复账单过滤——需要在生成前跨文件查重，先映射全部文件（复用路径与多大账号相同），
       //   预检有重复先暂停，执行时按确认摘要去重。未勾选时不改变原路径。
-      if (isDuplicateRowFilterEnabled(templateConfig.exportMappings) && !selectionResult.parentProvisionalEntries) {
+      //   v3.2.26：「单一日期文件过滤原始账单」同样要先映射全部文件（判断同批其他文件的日期）。
+      if ((isDuplicateRowFilterEnabled(templateConfig.exportMappings)
+        || isSingleDateFilterActive(templateConfig.template, templateConfig.exportMappings)) && !selectionResult.parentProvisionalEntries) {
         try {
           // 预映射放宽了受管大账号的校验；正式生成前按原路径（prepareGeneratedFiles）同一口径校验：
           //   多大账号模板未选定大账号时照常拒绝，不能因勾选查重生成账户为空的明细。
@@ -19452,7 +19798,8 @@ function registerFileHandlers() {
             selectedBigAccount
           }),
           prepared,
-          templateConfig.template.name
+          templateConfig.template.name,
+          templateConfig.template
         );
         if (reviewedEntries.result) return reviewedEntries.result;
         const rebuiltFileEntries = reviewedEntries.entries;
@@ -19871,7 +20218,8 @@ function registerFileHandlers() {
       const reviewedEntries = applyConfirmedDuplicateRowFilter(
         applyBigAccountAssignmentsToFileEntries(pendingContext.fileEntries, normalizedAssignments),
         prepared,
-        pendingContext.template.name
+        pendingContext.template.name,
+        pendingContext.template
       );
       if (reviewedEntries.result) return reviewedEntries.result;
       const resolvedFileEntries = reviewedEntries.entries;
@@ -20154,6 +20502,7 @@ function registerFileHandlers() {
           assertVirtualTemplateBalanceOutputPaths(regenerationPlan);
         } else {
           assertGenerationOutputNameUnique(importContext.template);
+          assertSingleDateBankUnchanged(importContext);
         }
         if (skipBalanceGapKeys) {
           // 登记在真实会话（或原 importContext）上，execute 内的 importContext 只是副本。
@@ -20232,7 +20581,12 @@ function registerFileHandlers() {
         const duplicateUncheckedRowCount = session
           ? statementGenerationHelpers.countDuplicateUncheckedRows(getStatementSessionEntries(session, importContext.scope || 'current'))
           : 0;
-        const withDuplicateDropped = (result) => statementGenerationHelpers.attachDuplicateDropped(result, duplicateDroppedRowCount, duplicateUncheckedRowCount);
+        const singleDateDroppedRowCount = session
+          ? statementGenerationHelpers.countSingleDateDroppedRows(getStatementSessionEntries(session, importContext.scope || 'current'))
+          : 0;
+        const withDuplicateDropped = (result) => statementGenerationHelpers.attachDuplicateDropped(
+          result, duplicateDroppedRowCount, duplicateUncheckedRowCount, { count: singleDateDroppedRowCount, lines: [] }
+        );
         // v1.5.2：虚拟 ID 下走多模板重新生成（避免用单组 importContext 产出不完整余额）
         if (isFilenameMappingMode(importContext.templateId) && session) {
           const regenResult = regenerateVirtualTemplateBalanceFromSession(
@@ -20270,7 +20624,7 @@ function registerFileHandlers() {
             lastGeneratedExports.balance = generatedFiles.balance;
           }
           return buildImportResultFromGeneratedFiles({
-            generatedFiles: { ...generatedFiles, detail: lastGeneratedExports.detail, duplicateDroppedRowCount, duplicateUncheckedRowCount },
+            generatedFiles: { ...generatedFiles, detail: lastGeneratedExports.detail, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDateDroppedRowCount },
             templateId: FILENAME_MAPPING_TEMPLATE_ID,
             templateName: '按文件名映射模板',
             inputFilePaths: importContext.inputFilePaths
@@ -20289,7 +20643,7 @@ function registerFileHandlers() {
         }
 
         return buildImportResultFromGeneratedFiles({
-          generatedFiles: { ...generatedFiles, duplicateDroppedRowCount, duplicateUncheckedRowCount },
+          generatedFiles: { ...generatedFiles, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDateDroppedRowCount },
           templateId: importContext.templateId,
           templateName: importContext.template.name,
           inputFilePaths: importContext.inputFilePaths
@@ -23585,854 +23939,6 @@ function registerDuplicateInboundMatchHandlers() {
   });
 }
 
-async function resolvePositionAnomalyReportReference(report = {}) {
-  const stagedPath = String(report.reportFilePath || '').trim();
-  if (stagedPath) {
-    try {
-      const stat = await fs.promises.stat(stagedPath);
-      const expectedSize = Number(report.reportSizeBytes);
-      const expectedSha256 = String(report.reportSha256 || '').trim().toLowerCase();
-      if (stat.isFile() && Number(stat.size) === expectedSize) {
-        const actual = await hashFileSha256Async(stagedPath);
-        if (actual.sha256 === expectedSha256 && actual.sizeBytes === expectedSize) {
-          return { filePath: stagedPath };
-        }
-      }
-    } catch (_error) {
-      // 导入暂存已回收或无法验证时，继续从锁定的存档批次恢复同一份报告。
-    }
-  }
-  const center = archiveCenterService || initializeArchiveCenter();
-  const repository = center && center.service && center.service.repository;
-  const operationKey = String(report.archiveOperationKey || '').trim();
-  const artifactKey = String(report.reportArtifactKey || '').trim();
-  const batch = repository && operationKey
-    ? repository.getBatchByOperationKey('position-reconciliation-process', operationKey)
-    : null;
-  // 侧库记的是生成报告时的键，存档条目的键由文件计划另行分配：按条目里登记的生成键去找。
-  const artifact = batch
-    ? findArchivedPositionReportArtifact(repository, batch.id, artifactKey)
-    : null;
-  if (!artifact || artifact.status !== 'ready') {
-    throw new PositionReconciliationError(
-      'position-anomaly-report-integrity-invalid',
-      '异常报告暂存已不存在，且存档中心没有可用的审计副本'
-    );
-  }
-  const readonly = await center.service.openReadonlyCopy(artifact.id, {
-    opener: async () => ''
-  });
-  if (!readonly || readonly.ok === false || !readonly.filePath) {
-    throw new PositionReconciliationError(
-      'position-anomaly-report-integrity-invalid',
-      '无法从存档中心恢复异常报告',
-      [readonly && readonly.message ? readonly.message : '存档副本不可用']
-    );
-  }
-  return { filePath: readonly.filePath };
-}
-
-// v3.2.22：平盘侧库换新结构（银行行只存交互字段），旧结构的库不迁移，启动时整体丢弃并解除主库绑定，
-// 之后按全新侧库初始化。必须早于任何读取侧库的入口（service、存档删除保护、启动恢复）。
-function discardOutdatedPositionSideDbAtStartup() {
-  try {
-    // 先解除主库绑定再删旧库：三项写入可重复执行，删除放在最后，任何一步中断后下次启动都会重做。
-    const discarded = discardOutdatedPositionSideDb(path.dirname(database.dbPath), {
-      beforeDelete: () => {
-        database.setSetting(POSITION_SIDE_DB_CHECKPOINT_SETTING, '');
-        database.setSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING, '');
-        database.setSetting(POSITION_SIDE_DB_PENDING_SETTING, '');
-      }
-    });
-    if (!discarded) return;
-    appendActivityLogEntry({
-      level: 'info',
-      source: 'main',
-      domain: 'position-reconciliation-side-db-init',
-      message: '平盘侧库为旧版本结构，已丢弃并将按新结构重建'
-    });
-  } catch (error) {
-    appendActivityLogEntry({
-      level: 'error',
-      source: 'main',
-      domain: 'position-reconciliation-side-db-init',
-      message: '平盘旧版本侧库清理失败',
-      details: [`code=${String(error && error.code ? error.code : 'unknown')}`]
-    });
-  }
-}
-
-function getPositionReconciliationService() {
-  if (!database || !database.db) {
-    throw new Error('数据库尚未初始化，请稍后重试');
-  }
-  if (!positionReconciliationService) {
-    const expectedSideDbCheckpoint = database.getSetting(
-      POSITION_SIDE_DB_CHECKPOINT_SETTING
-    );
-    const pendingSideDbOperation = positionTaskOwner.readPositionPendingRaw();
-    let initialSideDbCheckpoint = null;
-    if (!expectedSideDbCheckpoint) {
-      initialSideDbCheckpoint = database.getSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING);
-      if (!initialSideDbCheckpoint) {
-        initialSideDbCheckpoint = JSON.stringify({
-          identity: randomUUID(),
-          generation: 0,
-          token: randomUUID()
-        });
-        database.setSetting(POSITION_SIDE_DB_BOOTSTRAP_SETTING, initialSideDbCheckpoint);
-      }
-    }
-    let service = null;
-    try {
-      service = createPositionReconciliationService({
-        userDataDir: path.dirname(database.dbPath),
-        templatePath: path.join(__dirname, '..', 'assets', '平盘银行对账单.xlsx'),
-        templateSource: getTemplateResourceService().source('position-bank', 'position-reconciliation-process'),
-        resolveSourceStructures: resolvePositionSourceStructures,
-        requireExistingSideDb: Boolean(expectedSideDbCheckpoint),
-        expectedSideDbCheckpoint,
-        expectedPendingOperation: pendingSideDbOperation,
-        initialSideDbCheckpoint,
-        operationTokenProvider: () => {
-          return positionTaskOwner.currentOperationToken();
-        },
-        recordArchiveIntent: (filePaths, role) => {
-          positionTaskOwner.recordPositionArchiveIntentFiles(filePaths, role);
-        },
-        protectedStagingPaths: positionTaskOwner.positionArchivePersistentStagingPaths,
-        positionImportEngine: 'streaming',
-        resolveBankSourceHeaders: async () => bankStatementSourceHeaders(await resolveBankStatementStructure(getTemplateResourceService())),
-        resolveAnomalyReport: resolvePositionAnomalyReportReference,
-        onImportProgress: (progress) => {
-          try {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send(
-                'position-reconciliation:import-progress',
-                progress
-              );
-            }
-          } catch (_error) {
-            // Renderer may be closing while the utility process settles.
-          }
-        },
-        // 链接原始表单遍导入：数据已写在未提交的事务里，这里只登记存档意图并给出提交凭证。
-        authorizeStreamingSourceApply: async (preflightReady) => authorizePositionImportApply({
-          preflightReady,
-          currentCheckpoint: service.persistenceCheckpoint(),
-          readPending: positionTaskOwner.readPositionPendingOperation,
-          writePending: positionTaskOwner.writePositionPendingOperation,
-          recordArchiveIntentFiles: positionTaskOwner.recordPositionArchiveIntentFiles
-        })
-      });
-      const checkpoint = service.persistenceCheckpoint();
-      const recovery = positionTaskOwner.recoverPositionArchiveIntent(
-        pendingSideDbOperation ? positionTaskOwner.readPositionPendingOperation() : null,
-        checkpoint,
-        service
-      );
-      positionReconciliationService = service;
-      if (pendingSideDbOperation) {
-        const pending = positionTaskOwner.readPositionPendingOperation();
-        const operationToken = String(pending && pending.operationToken || '');
-        const archiveResult = recovery && recovery.archiveResult;
-        const recoveryTask = archiveResult
-          && archiveResult.code !== 'ARCHIVE_OPERATION_DELETED'
-          ? (archiveCenterService || initializeArchiveCenter()).flushOutbox()
-          : positionTaskOwner.finalizeRecoveredPositionPending(operationToken, {
-              archiveDurable: true,
-              archiveReference: archiveResult && archiveResult.batchId
-                || pending && pending.archiveReference
-                || '',
-              archiveResult
-            });
-        positionPendingRecoveryPromise = Promise.resolve(recoveryTask)
-          .then((result) => {
-            const unresolved = positionTaskOwner.readPositionPendingOperation();
-            if (unresolved && unresolved.operationToken === operationToken) {
-              throw new Error('平盘原任务恢复尚未完成，pending 已保留');
-            }
-            return result;
-          })
-          .catch((error) => {
-            appendActivityLogEntry({
-              level: 'error',
-              source: 'main',
-              domain: 'position-reconciliation-recovery',
-              message: '平盘原任务恢复尚未完成，pending 已保留',
-              details: [error && error.message ? error.message : String(error)]
-            });
-            throw error;
-          });
-        trackArchiveOperationPromise(positionPendingRecoveryPromise);
-      } else {
-        positionTaskOwner.completePositionServiceInitialization(checkpoint);
-      }
-      const initializationResult = service.store
-        && typeof service.store.initializationResult === 'function'
-        ? service.store.initializationResult()
-        : { mode: 'unknown' };
-      appendActivityLogEntry({
-        level: 'info',
-        source: 'main',
-        domain: 'position-reconciliation-side-db-init',
-        message: '平盘侧库初始化完成',
-        details: [`mode=${String(initializationResult.mode || 'unknown')}`]
-      });
-    } catch (error) {
-      // 只记录结构化 code/reason，不写文件路径、账号、订单号或数据库明细。
-      appendActivityLogEntry({
-        level: 'error',
-        source: 'main',
-        domain: 'position-reconciliation-side-db-init',
-        message: '平盘侧库初始化被拒绝',
-        details: [
-          `code=${String(error && error.code ? error.code : 'unknown')}`,
-          `reason=${String(error && error.reason ? error.reason : '未提供结构化校验原因')}`
-        ]
-      });
-      if (service) service.close();
-      throw error;
-    }
-  }
-  return positionReconciliationService;
-}
-
-async function withPositionReconciliationLock(operation, task) {
-  const lock = tryAcquireBankStatementOpLock(`position-reconciliation-${operation}`);
-  if (!lock.acquired) return { status: 'busy', message: lock.message };
-  try {
-    return await task();
-  } catch (error) {
-    return positionReconciliationFailureResult(error);
-  } finally {
-    releaseBankStatementOpLock();
-  }
-}
-
-function positionReconciliationExportName(prefix) {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  const stamp = [
-    now.getFullYear(),
-    pad(now.getMonth() + 1),
-    pad(now.getDate()),
-    pad(now.getHours()),
-    pad(now.getMinutes())
-  ].join('');
-  return `${stamp}_${sanitizeFileName(prefix)}.xlsx`;
-}
-
-function registerPositionReconciliationHandlers() {
-  const sourceImportTaskContract = createPositionSourceImportTaskContract({
-    pickFiles: () => showImportOpenDialog('position-reconciliation-linked-source', {
-      title: '导入链接原始表',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Excel', extensions: ['xlsx', 'xls'] }]
-    }),
-    getService: getPositionReconciliationService,
-    withSourceLock: (task) => withPositionReconciliationLock('source-import', task)
-  });
-  const runTaskContract = createPositionRunTaskContract({
-    getService: getPositionReconciliationService,
-    withRunLock: (task) => withPositionReconciliationLock('run', task),
-    createContextId: randomUUID
-  });
-  ipcMain.handle('position-reconciliation:status', () => {
-    try {
-      return getPositionReconciliationService().status();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:data-manager', () => {
-    try {
-      return getPositionReconciliationService().dataManager();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:linked-manager', () => {
-    try {
-      return getPositionReconciliationService().linkedManager();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-  ipcMain.handle('position-reconciliation:mappings:list', () => {
-    try {
-      return getPositionReconciliationService().listMappings();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  ipcMain.handle(
-    'position-reconciliation:bank:prepare-import',
-    () => withPositionReconciliationLock('bank-import', async () => {
-      const choice = await showImportOpenDialog('position-reconciliation-bank', {
-        title: '导入平盘银行对账单',
-        properties: ['openFile', 'multiSelections'],
-        filters: [{ name: 'Excel', extensions: ['xlsx', 'xls'] }]
-      });
-      if (choice.canceled || !choice.filePaths || choice.filePaths.length === 0) {
-        return { status: 'cancelled' };
-      }
-      return getPositionReconciliationService().prepareBankImport(choice.filePaths);
-    })
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:apply-import',
-    '平盘对账数据处理',
-    '导入银行对账单',
-    {
-      prepare: (_event, token) => {
-        const files = getPositionReconciliationService().bankImportArchiveIntent(token);
-        return {
-          proceed: true,
-          positionArchiveEvidence: Object.freeze({
-            inputs: Object.freeze(files.map((file) => Object.freeze({
-              sourceType: file.sourceType,
-              sha256: file.expectedSha256 || file.sha256,
-              sizeBytes: file.sizeBytes
-            }))),
-            outputs: Object.freeze([])
-          }),
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: files.map((file) => ({
-              filePath: file.filePath,
-              ...positionInputFilePlanEvidence(file),
-              originalName: file.originalName,
-              role: 'input',
-              sourceOperation: 'position-reconciliation:bank:apply-import'
-            })),
-            outputs: []
-          },
-          // 任务未接管就结束时回滚等待中的导入，释放侧库写锁。
-          onAbandon: () => getPositionReconciliationService().abandonPreparedBankImport(token)
-        };
-      },
-      execute: async (_event, _prepared, taskContext, token) => {
-        const result = await withPositionReconciliationLock('bank-import-apply', () => {
-          return getPositionReconciliationService().applyBankImport(
-            token,
-            taskContext.batchContext,
-            taskContext.fileEvidence.filePlan.inputs.map((item) => item.filePath)
-          );
-        });
-        // 模块锁被占时 applyBankImport 没有执行：同样要回滚等待中的导入。此时存档清单已登记这些暂存文件，
-        // 导入进程只回滚事务、不删暂存；文件留给本任务的存档结算，结算后由收尾流程回收。
-        if (result && result.status === 'busy') {
-          await getPositionReconciliationService().abandonPreparedBankImport(token);
-        }
-        return result;
-      }
-    },
-    {
-      // 导入进程在上一步（选择文件）已经开着未提交的事务等确认。确认这一步无论在哪里结束——
-      // 包括 prepare 之前的 Recovery Hold 检查就被拒、此时 onAbandon 还没登记——只要令牌没有被
-      // applyBankImport 用掉，就按令牌回滚并释放侧库写锁；令牌已用掉时这里什么都不做。
-      afterInvocation: async (_event, token) => {
-        if (!positionReconciliationService) return;
-        await positionReconciliationService.abandonPreparedBankImport(token);
-      }
-    }
-  );
-
-  ipcMain.handle('position-reconciliation:bank:cancel-import', async () => {
-    try {
-      return await getPositionReconciliationService().cancelBankImport();
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:source:prepare-import',
-    '平盘对账数据处理',
-    '导入链接原始表',
-    sourceImportTaskContract
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:source:apply-import',
-    '平盘对账数据处理',
-    '导入链接原始表',
-    {
-      prepare: (_event, token) => {
-        const files = getPositionReconciliationService().sourceImportArchiveIntent(token);
-        return {
-          proceed: true,
-          positionArchiveEvidence: Object.freeze({
-            inputs: Object.freeze(files.map((file) => Object.freeze({
-              sourceType: file.sourceType,
-              sha256: file.expectedSha256 || file.sha256,
-              sizeBytes: file.sizeBytes
-            }))),
-            outputs: Object.freeze([])
-          }),
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: files.map((file) => ({
-              filePath: file.filePath,
-              ...positionInputFilePlanEvidence(file),
-              originalName: file.originalName,
-              role: 'input',
-              sourceOperation: 'position-reconciliation:source:apply-import'
-            })),
-            outputs: []
-          }
-        };
-      },
-      execute: (_event, _prepared, taskContext, token) => (
-        withPositionReconciliationLock('source-import-apply', () => {
-          return getPositionReconciliationService().applySourceImport(
-            token,
-            taskContext.batchContext,
-            taskContext.fileEvidence.filePlan.inputs.map((item) => item.filePath)
-          );
-        })
-      )
-    }
-  );
-
-  ipcMain.handle('position-reconciliation:source:cancel-import', async (_event, token) => {
-    try {
-      return await getPositionReconciliationService().cancelSourceImport(token);
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle('position-reconciliation:source:export-anomaly', '平盘对账数据处理', '导出异常报告', {
-    async prepare(_event, reportKey) {
-      const service = getPositionReconciliationService();
-      const choice = await dialog.showSaveDialog(mainWindow, {
-        title: '导出链接原始表异常数据',
-        defaultPath: service.defaultAnomalyReportFileName(reportKey),
-        filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-      });
-      if (choice.canceled || !choice.filePath) {
-        return { proceed: false, result: { status: 'cancelled' } };
-      }
-      return {
-        proceed: true,
-        reportKey,
-        filePlan: {
-          version: 1,
-          allocation: 'eager',
-          inputs: [],
-          outputs: [{
-            filePath: choice.filePath,
-            role: 'output',
-            sourceOperation: 'position-reconciliation:source:export-anomaly'
-          }]
-        }
-      };
-    },
-    execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-      'source-anomaly-export',
-      async () => {
-        const result = await getPositionReconciliationService().exportAnomalyReport(
-          prepared.reportKey,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      }
-    )
-  });
-
-  ipcMain.handle('position-reconciliation:import:cancel', async (_event, jobId) => {
-    try {
-      const active = positionTaskOwner.activeOperation();
-      return getPositionReconciliationService().cancelActiveImport(
-        jobId,
-        () => (active ? positionTaskOwner.persistPositionCancellationAccepted(active) : null)
-      );
-    } catch (error) {
-      return positionReconciliationFailureResult(error);
-    }
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:mappings:save',
-    '平盘对账数据处理',
-    '账户映射管理',
-    {
-      execute: (_event, _prepared, taskContext, mappings) => (
-        withPositionReconciliationLock('mapping-save', () => (
-          getPositionReconciliationService().saveMappings(
-            mappings,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:delete',
-    '平盘对账数据处理',
-    '删除银行数据',
-    {
-      execute: (_event, _prepared, taskContext, payload = {}) => (
-        withPositionReconciliationLock('bank-delete', () => (
-          getPositionReconciliationService().deleteBank(
-            payload,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:source:delete',
-    '平盘对账数据处理',
-    '删除链接原始表',
-    {
-      execute: (_event, _prepared, taskContext, payload = {}) => (
-        withPositionReconciliationLock('source-delete', () => (
-          getPositionReconciliationService().deleteSource(
-            payload,
-            taskContext.operationContext
-          )
-        ))
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:bank:export',
-    '平盘对账数据处理',
-    '导出银行数据',
-    {
-      async prepare(_event, payload = {}) {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出平盘银行对账单',
-          defaultPath: positionReconciliationExportName('平盘银行对账单'),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          payload,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:bank:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('bank-export', async () => {
-        const result = await getPositionReconciliationService().exportBank(
-          prepared.payload,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:linked:export',
-    '平盘对账数据处理',
-    '导出链接对账表',
-    {
-      async prepare(_event, sourceType, tableName = '平盘链接对账表') {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出链接对账表',
-          defaultPath: positionReconciliationExportName(tableName),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          sourceType,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:linked:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('linked-export', async () => {
-        const result = await getPositionReconciliationService().exportLinked(
-          prepared.sourceType,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:raw:export',
-    '平盘对账数据处理',
-    '导出链接原始表',
-    {
-      async prepare(_event, sourceType, tableName = '链接原始表') {
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: '导出链接原始表',
-          defaultPath: positionReconciliationExportName(tableName),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          sourceType,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:raw:export'
-            }]
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('raw-export', async () => {
-        const result = await getPositionReconciliationService().exportRaw(
-          prepared.sourceType,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run',
-    '平盘对账数据处理',
-    '开始运行',
-    runTaskContract
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run:export',
-    '平盘对账数据处理',
-    '导出文件',
-    {
-      async prepare(_event, payload = {}) {
-        const service = getPositionReconciliationService();
-        const choice = await dialog.showSaveDialog(mainWindow, {
-          title: payload.differencesOnly ? '导出平盘差异数据' : '导出平盘资金性质校验结果',
-          defaultPath: payload.differencesOnly
-            ? positionReconciliationExportName('平盘资金性质校验差异数据')
-            : service.defaultResultFileName(),
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePath) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        const useManagedExport = backgroundExecutionRuntimeManager.isProductionEnabled(
-          POSITION_READ_ONLY_ACTION
-        );
-        const filters = {
-          channels: Array.isArray(payload.channels) ? payload.channels : [],
-          regions: Array.isArray(payload.regions) ? payload.regions : [],
-          months: Array.isArray(payload.months) ? payload.months : [],
-          differenceStatuses: Array.isArray(payload.differenceStatuses)
-            ? payload.differenceStatuses
-            : []
-        };
-        const variant = payload.differencesOnly === true ? 'differences' : 'run';
-        const stableSnapshot = useManagedExport
-          ? await freezePositionReadOnlyExportSource(
-              service,
-              variant,
-              payload.runId,
-              filters
-            )
-          : null;
-        const prepared = {
-          proceed: true,
-          payload,
-          useManagedExport,
-          positionExportContext: stableSnapshot && stableSnapshot.context,
-          stableRunEvidence: stableSnapshot && stableSnapshot.evidence,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [],
-            outputs: [{
-              filePath: choice.filePath,
-              role: 'output',
-              sourceOperation: 'position-reconciliation:run:export'
-            }]
-          },
-          async beforeStart() {
-            if (useManagedExport) {
-              await assertPositionEvidenceFresh(
-                service,
-                stableSnapshot.evidence,
-                stableSnapshot.context
-              );
-            }
-          }
-        };
-        return useManagedExport
-          ? attachReadOnlyExportReceiptAcknowledgement(prepared)
-          : prepared;
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock('result-export', async () => {
-        const service = getPositionReconciliationService();
-        if (prepared.useManagedExport) {
-          return executeManagedPositionReadOnlyExport(service, prepared, taskContext);
-        }
-        const { payload } = prepared;
-        const result = await service.exportRun(
-          payload.runId,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath,
-          {
-            differencesOnly: payload.differencesOnly === true,
-            channels: Array.isArray(payload.channels) ? payload.channels : [],
-            regions: Array.isArray(payload.regions) ? payload.regions : [],
-            months: Array.isArray(payload.months) ? payload.months : [],
-            differenceStatuses: Array.isArray(payload.differenceStatuses)
-              ? payload.differenceStatuses
-              : []
-          }
-        );
-        return result;
-      })
-    }
-  );
-
-  trackedIpcHandle('position-reconciliation:run:export-filtered', '平盘对账数据处理', '导出筛选结果', {
-    async prepare(_event, runId) {
-      const service = getPositionReconciliationService();
-      const choice = await dialog.showSaveDialog(mainWindow, {
-        title: '导出平盘资金性质校验过滤数据',
-        defaultPath: service.defaultFilteredResultFileName(runId),
-        filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-      });
-      if (choice.canceled || !choice.filePath) {
-        return { proceed: false, result: { status: 'cancelled' } };
-      }
-      const useManagedExport = backgroundExecutionRuntimeManager.isProductionEnabled(
-        POSITION_READ_ONLY_ACTION
-      );
-      const stableSnapshot = useManagedExport
-        ? await freezePositionReadOnlyExportSource(service, 'filtered', runId, {})
-        : null;
-      const prepared = {
-        proceed: true,
-        runId,
-        useManagedExport,
-        positionExportContext: stableSnapshot && stableSnapshot.context,
-        stableRunEvidence: stableSnapshot && stableSnapshot.evidence,
-        filePlan: {
-          version: 1,
-          allocation: 'eager',
-          inputs: [],
-          outputs: [{
-            filePath: choice.filePath,
-            role: 'output',
-            sourceOperation: 'position-reconciliation:run:export-filtered'
-          }]
-        },
-        async beforeStart() {
-          if (useManagedExport) {
-            await assertPositionEvidenceFresh(
-              service,
-              stableSnapshot.evidence,
-              stableSnapshot.context
-            );
-          }
-        }
-      };
-      return useManagedExport
-        ? attachReadOnlyExportReceiptAcknowledgement(prepared)
-        : prepared;
-    },
-    execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-      'result-filtered-export',
-      async () => {
-        const service = getPositionReconciliationService();
-        if (prepared.useManagedExport) {
-          return executeManagedPositionReadOnlyExport(service, prepared, taskContext);
-        }
-        const result = await service.exportRunFilteredSources(
-          prepared.runId,
-          taskContext.fileEvidence.filePlan.outputs[0].filePath
-        );
-        return result;
-      }
-    )
-  });
-
-  trackedIpcHandle(
-    'position-reconciliation:run:import-result',
-    '平盘对账数据处理',
-    '导入修改结果',
-    {
-      async prepare(_event, runId) {
-        const choice = await showImportOpenDialog('position-reconciliation-result', {
-          title: '导入修改后的平盘资金性质校验结果',
-          properties: ['openFile'],
-          filters: [{ name: 'Excel', extensions: ['xlsx'] }]
-        });
-        if (choice.canceled || !choice.filePaths || choice.filePaths.length === 0) {
-          return { proceed: false, result: { status: 'cancelled' } };
-        }
-        return {
-          proceed: true,
-          runId,
-          filePlan: {
-            version: 1,
-            allocation: 'eager',
-            inputs: [{
-              filePath: choice.filePaths[0],
-              role: 'input',
-              sourceOperation: 'position-reconciliation:run:import-result'
-            }],
-            outputs: []
-          }
-        };
-      },
-      execute: (_event, prepared, taskContext) => withPositionReconciliationLock(
-        'result-import',
-        () => getPositionReconciliationService().importRunResult(
-          prepared.runId,
-          taskContext.fileEvidence.filePlan.inputs[0].filePath
-        )
-      )
-    }
-  );
-
-  trackedIpcHandle(
-    'position-reconciliation:run:confirm',
-    '平盘对账数据处理',
-    '确认结果',
-    (_event, runId) => withPositionReconciliationLock('result-confirm', () => (
-      getPositionReconciliationService().confirmRun(runId)
-    ))
-  );
-}
-
 // 工具箱🧰（合表 / 拆表）3 个 IPC handler。
 //   行级变换、流式读写和原子发布委托 main-process/toolbox* 模块；本处负责 dialog、IPC 编排、状态反馈和日志。
 //
@@ -24457,6 +23963,113 @@ function toolboxFailureResult(error) {
   }
   return { status: 'failed', message, detailLines,
     ...(error && typeof error.code === 'string' && error.code ? { code: error.code } : {}) };
+}
+
+// 工具箱操作留痕：开始时记一条，失败时记原因。程序闪退后，日志里「有开始、没有成功或失败」的那条就是出事的操作。
+//   开始记录只含规模与内存，不含路径、字段名与取值。本段被多份测试夹具按文本切片执行，
+//   只能依赖 process、path 与 appendActivityLogEntry。
+function toolboxMemoryFactLines() {
+  const lines = [];
+  try {
+    const toMb = (bytes) => Math.round(bytes / (1024 * 1024));
+    const memory = process.memoryUsage();
+    lines.push(`主进程内存：常驻 ${toMb(memory.rss)} MB，堆已用 ${toMb(memory.heapUsed)} MB`);
+    // 以下两项只有 Electron 主进程提供（单位 KB）。
+    if (typeof process.getHeapStatistics === 'function') {
+      lines.push(`主进程堆上限：${Math.round(process.getHeapStatistics().heapSizeLimit / 1024)} MB`);
+    }
+    if (typeof process.getSystemMemoryInfo === 'function') {
+      const system = process.getSystemMemoryInfo();
+      lines.push(`系统内存：共 ${Math.round(system.total / 1024)} MB，可用 ${Math.round(system.free / 1024)} MB`);
+    }
+  } catch (_error) { /* 取不到内存信息不影响操作 */ }
+  return lines;
+}
+
+// 输入类型只记固定的几类：扩展名是文件名的一部分，可以是任意文本（类型校验之前就会记开始日志）。
+const TOOLBOX_LOGGED_INPUT_KINDS = new Set(['csv', 'xls', 'xlsx']);
+function toolboxInputFactLines(inputFiles) {
+  const files = Array.isArray(inputFiles) ? inputFiles : [];
+  const kinds = new Map();
+  let totalBytes = 0;
+  for (const file of files) {
+    const extension = path.extname(String((file && file.filePath) || '')).toLowerCase().replace(/^\./, '');
+    const kind = TOOLBOX_LOGGED_INPUT_KINDS.has(extension) ? extension : (extension ? '其他' : '无扩展名');
+    kinds.set(kind, (kinds.get(kind) || 0) + 1);
+    const sizeBytes = Number(file && file.sourceSnapshot && file.sourceSnapshot.sizeBytes);
+    if (Number.isFinite(sizeBytes)) totalBytes += sizeBytes;
+  }
+  return [
+    `输入文件数：${files.length}`,
+    `输入类型：${[...kinds].map(([kind, count]) => `${kind}×${count}`).join('、') || '无'}`,
+    `输入总字节数：${totalBytes}`
+  ];
+}
+
+// 返回开始时间，交给 reportToolboxFailure 计算耗时。
+function logToolboxOperationStart(label, facts = []) {
+  try {
+    appendActivityLogEntry({
+      level: 'info',
+      source: 'main',
+      domain: 'toolbox',
+      message: `工具箱${label}开始`,
+      details: [...facts, ...toolboxMemoryFactLines()]
+    });
+  } catch (_error) { /* 日志失败不影响操作 */ }
+  return Date.now();
+}
+
+// 后台任务（worker）完成后记录其内存峰值与耗时，用于判断堆上限是否合适；只有数字，不含业务数据。
+function recordToolboxWorkerStats(label) {
+  return (stats) => {
+    try {
+      const toMb = (bytes) => (Number.isFinite(Number(bytes)) ? Math.round(Number(bytes) / (1024 * 1024)) : '未知');
+      appendActivityLogEntry({
+        level: 'info',
+        source: 'main',
+        domain: 'toolbox',
+        message: `工具箱${label}后台任务资源记录`,
+        details: [
+          `后台任务堆峰值：${toMb(stats.peakHeapUsedBytes)} MB（上限 ${toMb(stats.heapSizeLimitBytes)} MB）`,
+          `进程常驻内存峰值：${toMb(stats.peakRssBytes)} MB`,
+          `后台任务耗时：${Number.isFinite(Number(stats.elapsedMs)) ? Number(stats.elapsedMs) : '未知'} 毫秒`
+        ]
+      });
+    } catch (_error) { /* 日志失败不影响操作 */ }
+  };
+}
+
+// 写进日志的错误类型与代码只接受标识符形态的短文本，其余一律不写。
+function toolboxLogToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.$:-]{1,80}$/.test(value) ? value : null;
+}
+
+// 记录失败并返回与 toolboxFailureResult 相同的失败结果。
+//   界面上的失败文案与明细行可能带字段名、取值、表头、文件与工作表名甚至来源单元格的内容，一律只回给界面、
+//   不写入日志（也不对文案做脱敏后再写）。日志只留固定分类：错误类型、错误代码、调用方给出的固定原因 logReason
+//   （只能是代码里的字面量）、后台任务退出码、耗时，以及没有写入的行数。
+function reportToolboxFailure(label, error, startedAt, level = 'error', logReason = '') {
+  const result = toolboxFailureResult(error);
+  try {
+    const name = toolboxLogToken(error && error.name);
+    const code = toolboxLogToken(result.code);
+    appendActivityLogEntry({
+      level,
+      source: 'main',
+      domain: 'toolbox',
+      message: `工具箱${label}失败`,
+      details: [
+        ...(logReason ? [`原因：${logReason}`] : []),
+        ...(name && name !== 'Error' ? [`错误类型：${name}`] : []),
+        ...(code ? [`错误代码：${code}`] : []),
+        ...(error && Number.isInteger(error.workerExitCode) ? [`后台任务退出码：${error.workerExitCode}`] : []),
+        ...(Number.isFinite(startedAt) ? [`耗时：${Date.now() - startedAt} 毫秒`] : []),
+        `界面提示的失败文案与 ${result.detailLines.length} 行明细未写入日志`
+      ]
+    });
+  } catch (_error) { /* 日志失败不覆盖原始失败结果 */ }
+  return result;
 }
 
 function shouldPreserveToolboxTemporaryFiles(error) {
@@ -25010,11 +24623,13 @@ function registerToolboxHandlers() {
         };
         return prepared;
       } catch (error) {
-        return { proceed: false, result: toolboxFailureResult(error) };
+        return { proceed: false, result: reportToolboxFailure('合并表格', error, undefined, 'warning') };
       }
     },
     async execute(_event, prepared, taskContext) {
+      let startedAt;
       try {
+        startedAt = logToolboxOperationStart('合并表格', toolboxInputFactLines(taskContext.fileEvidence.inputFiles));
         const filePaths = taskContext.fileEvidence.inputFiles.map((file) => file.filePath);
         const outputPath = taskContext.fileEvidence.filePlan.outputs[0].filePath;
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-'));
@@ -25072,11 +24687,15 @@ function registerToolboxHandlers() {
             };
             publishResult = generated.publication;
           } else {
-            writeRes = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => toolboxMergeFilesToXlsx({
+            // 生成交给隔离 worker（worker 内执行同一个 mergeToolboxFilesToXlsx），主线程只做核对与发布。
+            writeRes = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+              op: 'mergeFiles',
               filePaths,
               savePath: tempPath,
-              sheetBaseName: 'COMMON'
-            }));
+              sheetBaseName: 'COMMON',
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('合并表格')
+            }).promise);
             publishResult = await publishMergeArtifacts([{
               sourcePath: tempPath,
               outputId: 'merge-1',
@@ -25125,7 +24744,7 @@ function registerToolboxHandlers() {
           }
         }
       } catch (error) {
-        return toolboxFailureResult(error);
+        return reportToolboxFailure('合并表格', error, startedAt);
       }
     }
   });
@@ -25208,13 +24827,13 @@ function registerToolboxHandlers() {
         if (payload.mode !== 'multiple' && payload.mode !== 'rows' && !field) {
           return {
             proceed: false,
-            result: { status: 'failed', message: '未选择拆分字段', detailLines: [] }
+            result: reportToolboxFailure('拆分表格', { message: '未选择拆分字段', detailLines: [] }, undefined, 'warning', '未选择拆分字段')
           };
         }
         if (payload.mode !== 'multiple' && payload.mode !== 'rows' && (!Array.isArray(values) || values.length === 0)) {
           return {
             proceed: false,
-            result: { status: 'failed', message: '请至少选择一个值', detailLines: [] }
+            result: reportToolboxFailure('拆分表格', { message: '请至少选择一个值', detailLines: [] }, undefined, 'warning', '未选择取值')
           };
         }
         let outputPaths;
@@ -25280,11 +24899,10 @@ function registerToolboxHandlers() {
           if (invalidTargets.length > 0) {
             return {
               proceed: false,
-              result: {
-                status: 'failed',
+              result: reportToolboxFailure('拆分表格', {
                 message: '以下目标路径不是可覆盖的普通文件，请修改文件名后重试',
                 detailLines: invalidTargets.map((plan) => plan.targetPath)
-              }
+              }, undefined, 'warning', '目标路径不是可覆盖的普通文件')
             };
           }
           outputPaths = targetPlans.map((plan) => plan.targetPath);
@@ -25348,10 +24966,11 @@ function registerToolboxHandlers() {
         };
         return prepared;
       } catch (error) {
-        return { proceed: false, result: toolboxFailureResult(error) };
+        return { proceed: false, result: reportToolboxFailure('拆分表格', error, undefined, 'warning') };
       }
     },
     async execute(_event, prepared, taskContext) {
+      let startedAt;
       try {
         const {
           payload,
@@ -25360,6 +24979,14 @@ function registerToolboxHandlers() {
           values,
           targetPlans
         } = prepared;
+        startedAt = logToolboxOperationStart('拆分表格', [
+          `拆分方式：${payload.mode === 'rows' ? '按行拆分' : payload.mode === 'multiple' ? '多文件拆分' : '按字段值拆分'}`,
+          ...toolboxInputFactLines(taskContext.fileEvidence.inputFiles),
+          `读取阶段数据行数：${Number(readContext && readContext.dataRowCount) || 0}`,
+          ...(payload.mode === 'rows' ? [`每份最多行数：${prepared.rows.counts.rowsPerFile}`, `预计文件数：${prepared.rows.counts.fileCount}`]
+            : payload.mode === 'multiple' ? [`分组数：${Array.isArray(targetPlans) ? targetPlans.length : 0}`]
+              : [`选中值数：${Array.isArray(values) ? values.length : 0}`])
+        ]);
         const sourceFilePath = taskContext.fileEvidence.inputFiles[0].filePath;
         const outputPaths = taskContext.fileEvidence.filePlan.outputs
           .map((item) => item.filePath);
@@ -25404,12 +25031,7 @@ function registerToolboxHandlers() {
               generated.warningSummary, publication.warnings || []);
           } catch (error) {
             preserveTempDir = shouldPreserveToolboxTemporaryFiles(error);
-            if (error && ['RESOURCE_BUDGET_UNAVAILABLE', 'ADMISSION_TIMEOUT'].includes(error.code)) {
-              try {
-                appendActivityLogEntry({ level: 'error', source: 'main', domain: 'toolbox',
-                  message: error.message, details: [`错误代码：${error.code}`, ...(error.detailLines || [])] });
-              } catch (_logError) { /* 日志失败不覆盖原始准入错误。 */ }
-            }
+            // 准入失败等所有失败统一由本 handler 末尾的 reportToolboxFailure 记录（含错误代码与明细）。
             throw error;
           } finally {
             if (!preserveTempDir) cleanupToolboxTemporaryDirectory(tempDir);
@@ -25440,7 +25062,8 @@ function registerToolboxHandlers() {
                 values: plan.values,
                 savePath: plan.temporaryPath
               })),
-              batchContext: taskContext.batchContext
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('拆分表格')
             }).promise);
           } else if (backgroundExecutionRuntimeManager.isProductionEnabled(
             TOOLBOX_GENERATION_ACTIONS.SPLIT_MULTI_OUTPUT
@@ -25489,7 +25112,10 @@ function registerToolboxHandlers() {
               inputDataRowCount: generated.summary.inputDataRowCount
             };
           } else {
-            generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => exportToolboxMultiFilters({
+            // 普通文件（csv / xls / 单 sheet xlsx）同样交给隔离 worker 生成，主线程不再执行读取与写出循环：
+            //   8 组全命中的 150MB csv 曾让主线程卡住数十秒。worker 内执行的是同一个 exportToolboxMultiFilters。
+            generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+              op: 'exportMultiFilters',
               filePath: sourceFilePath,
               groups: preparedPlans.map((plan) => ({
                 outputId: plan.outputId,
@@ -25497,8 +25123,10 @@ function registerToolboxHandlers() {
                 field: plan.field,
                 values: plan.values,
                 savePath: plan.temporaryPath
-              }))
-            }));
+              })),
+              batchContext: taskContext.batchContext,
+              onStats: recordToolboxWorkerStats('拆分表格')
+            }).promise);
           }
 
           const generationFiles = generationResult && Array.isArray(generationResult.files)
@@ -25608,7 +25236,8 @@ function registerToolboxHandlers() {
             field,
             values,
             savePath: tempPath,
-            batchContext: taskContext.batchContext
+            batchContext: taskContext.batchContext,
+            onStats: recordToolboxWorkerStats('拆分表格')
           }).promise);
           const matchedCount = Number(generationResult && generationResult.matchedCount) || 0;
           const inputDataRowCount = Number(
@@ -25618,7 +25247,7 @@ function registerToolboxHandlers() {
             // 0 命中：不弹保存框、不产用户文件（保留现文案，与小文件分支逐字节一致）。临时目录由 finally 清理。
             //   先核对冻结的输入：生成期间源文件被替换时报源文件已变化，不把另一版本的结果当成本次筛选结果（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return { status: 'failed', message: '所选值在源文件中无匹配行，未生成文件', detailLines: [] };
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning', '所选值无匹配行');
           }
           const publishResult = await publishToolboxArtifacts(
             'split-single-large',
@@ -25738,23 +25367,23 @@ function registerToolboxHandlers() {
           inputDataRowCount = generated.summary.inputDataRowCount;
           publishResult = generated.publication;
         } else {
-          const generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => exportToolboxFilter({
+          // 普通文件同样交给隔离 worker 生成（worker 内执行同一个 exportToolboxFilter，outputId 默认即 split-1）；
+          //   临时目录位置、发布 kind（split-single）与下方 0 命中口径保持不变。
+          const generationResult = await generateToolboxCheckingInputs(taskContext.fileEvidence.filePlan, () => dispatchLargeSplit({
+            op: 'exportFilter',
             filePath: sourceFilePath,
             field,
             values,
             savePath: tempPath,
-            outputId: 'split-1'
-          }));
+            batchContext: taskContext.batchContext,
+            onStats: recordToolboxWorkerStats('拆分表格')
+          }).promise);
           matchedCount = Number(generationResult.matchedCount) || 0;
           inputDataRowCount = Number(generationResult.inputDataRowCount) || 0;
           if (matchedCount === 0) {
             // 同大文件分支：先核对冻结的输入（Codex 第九轮）
             await assertFilePlanInputsFreshAsync(taskContext.fileEvidence.filePlan);
-            return {
-              status: 'failed',
-              message: '所选值在源文件中无匹配行，未生成文件',
-              detailLines: []
-            };
+            return reportToolboxFailure('拆分表格', { message: '所选值在源文件中无匹配行，未生成文件' }, startedAt, 'warning', '所选值无匹配行');
           }
           publishResult = await publishSplitArtifact([{
             sourcePath: tempPath,
@@ -25815,7 +25444,7 @@ function registerToolboxHandlers() {
       if (code === 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' || code === 'ARCHIVE_INPUT_CHANGED') {
         clearToolboxSplitReadContext(prepared && prepared.readContext);
       }
-      return toolboxFailureResult(error);
+      return reportToolboxFailure('拆分表格', error, startedAt);
     }
     }
   });
@@ -26182,6 +25811,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerArchiveCenterHandlers();
   registerTemplateResourceHandlers();
   registerBankAccountHandlers();
+  registerAmazonInboundsHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();
@@ -26191,11 +25821,12 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerBigAccountHandlers();
   registerBalanceCheckHandlers();
   registerAutomationHandlers();
+  registerGeneralSettingsHandlers();
+  registerAiAssistantHandlers();
   registerFileHandlers();
   registerNewAccountHandlers();
   registerPreFundReconciliationHandlers();
   registerDuplicateInboundMatchHandlers();
-  registerPositionReconciliationHandlers();
   registerToolboxHandlers();
   markStartupMetric(STARTUP_METRIC_MARKS.handlersReady);
 }
@@ -26301,7 +25932,6 @@ async function initializeBackgroundExecutionRecovery() {
   applicationRecoveryCoordinator = createApplicationRecoveryComposition({
     platform: coordinator,
     recoverPreFundRuns: recoverPreFundRunsBeforeInterruptedSweep,
-    recoverPosition: recoverPositionPendingBeforeInterruptedSweep,
     recoverToolboxVccPublications: recoverToolboxPublicationsAtStartup,
     recoverVccImportTerminal: recoverVccImportBeforeInterruptedSweep,
     reconcileVccImportLineage: reconcileVccImportArchiveBeforeRetentionCleanup
@@ -26407,6 +26037,10 @@ function assertTaskPolicyNotHeld(policy, prepared = null) {
   }
 }
 
+function logPositionLegacyPurge({ level, message, details }) {
+  appendActivityLogEntry({ level, source: 'main', domain: 'position-legacy-purge', message, details });
+}
+
 async function initializeApplication() {
     const dataPath = path.join(app.getPath('userData'), 'tool-data.sqlite');
     // v3.2.14：主库此前不存在即全新安装，「更新说明」不弹出。
@@ -26416,12 +26050,20 @@ async function initializeApplication() {
     recoverVccStorageMigration({ journalPath: vccStorageMigrationJournalPath() });
     database = new AppDatabase(dataPath);
     database.init({ onStartupPhase: recordStartupPhase });
-    discardOutdatedPositionSideDbAtStartup();
+    // v3.2.26：平盘后端已清空，删除旧版平盘侧库并清空其设置键（先于任何存档或恢复入口）。失败只记日志，下次启动重试。
+    purgePositionLegacySideDatabase({
+      userDataDir: path.dirname(database.dbPath),
+      readSetting: (key) => database.getSetting(key),
+      writeSetting: (key, value) => database.setSetting(key, value),
+      log: logPositionLegacyPurge
+    });
     darkModeScheduler = createDarkModeScheduler({
       readSchedule: () => database.getDarkModeSchedule(),
       writeSchedule: (config) => database.setDarkModeSchedule(config),
       readLightness: () => database.getDarkModeLightness(),
       writeLightness: (lightness) => database.setDarkModeLightness(lightness),
+      readDynamicBackground: () => database.getDynamicBackgroundEnabled(),
+      writeDynamicBackground: (enabled) => database.setDynamicBackgroundEnabled(enabled),
       nativeTheme,
       getWindows: () => BrowserWindow.getAllWindows(),
       focusSource: app,
@@ -26454,6 +26096,11 @@ async function initializeApplication() {
       applicationRecoveryCoordinator.failArchiveInitialization(error);
       throw error;
     }
+    // v3.2.26：存档中心初始化（含遗留终态通知重放）成功后，再删除旧版平盘导入暂存目录：重放可能读取其中的文件。
+    purgePositionLegacyImportStaging({
+      userDataDir: path.dirname(database.dbPath),
+      log: logPositionLegacyPurge
+    });
     // Controller 会保留 owner 批次并继续扫尾其它孤儿；Toolbox 固定恢复根损坏
     // 仍沿用既有 fail-closed 启动合同，不能放行新的工具箱任务。
     if (toolboxStartupRecoveryError) throw toolboxStartupRecoveryError;
@@ -26525,6 +26172,26 @@ async function initializeApplication() {
     runStartupPostSetup();
 }
 
+// 崩溃留痕（main-process/crash-observability.js）：只追加旁听，不改变现有报错弹窗与退出行为。
+//   截图预览、启动耗时测量（含只设 APP_STARTUP_METRICS_PATH 的打包版测量）与打包 canary 是一次性运行，不安装，
+//   避免影响其输出与耗时；与托盘等后台常驻能力共用同一个运行方式判定（app-background/close-policy.js）。
+const crashObservabilityEnabled = hasSingleInstanceLock && backgroundRuntimeAllowed;
+let crashSession = null;
+// 不经 initializeActivityLog：启动早期出事时不能抢先写「应用启动」。
+function appendCrashRecord(payload) {
+  appendActivityRecord(activityLogFilePath || getActivityLogFallbackFilePath(), payload);
+}
+if (crashObservabilityEnabled) {
+  installProcessMonitors({ processRef: process, appendRecord: appendCrashRecord });
+  installProcessGoneMonitors({ app, appendRecord: appendCrashRecord, stderr: process.stderr });
+  startLocalCrashReporter({ crashReporter, appendRecord: appendCrashRecord, stderr: process.stderr });
+  // 退出码为 0 的退出清除会话标记；崩溃、被强制结束或以非零退出码结束（如启动失败后 app.exit(1)）时
+  //   标记留下，下次启动据此记录。quit 与 exit 都会触发，以先到的退出码为准。
+  const finishCrashSession = (exitCode) => { if (crashSession) crashSession.finish(exitCode); };
+  app.on('quit', (_event, exitCode) => finishCrashSession(exitCode));
+  process.on('exit', (exitCode) => finishCrashSession(exitCode));
+}
+
 if (hasSingleInstanceLock) app.whenReady()
   .then(async () => {
     if (packagedRuntimeModeSelected) {
@@ -26556,6 +26223,39 @@ if (hasSingleInstanceLock) app.whenReady()
     try {
       finishStartupTotal = startStartupPhase('startup-total', recordStartupPhase);
       markStartupMetric(STARTUP_METRIC_MARKS.appReady);
+      if (crashObservabilityEnabled) {
+        // 会话标记只依赖 userData，先于活动日志初始化建立：存储根目录不可用导致启动失败时，
+        //   这次非零退出仍留有标记；「上次运行未正常结束」此刻写不进日志的，留在标记里下次补记。
+        const reportCrashSetupFailure = (error) => {
+          try { process.stderr.write(`[crash-observability] ${error && error.stack ? error.stack : String(error)}\n`); } catch (_) {}
+        };
+        let crashDumpsDirectory = null;
+        try {
+          crashDumpsDirectory = app.getPath('crashDumps');
+        } catch (error) {
+          reportCrashSetupFailure(error);
+        }
+        try {
+          crashSession = beginCrashSession({
+            fsImpl: fs,
+            userDataDirectory: app.getPath('userData'),
+            crashDumpsDirectory,
+            pid: process.pid,
+            version: app.getVersion(),
+            appendRecord: appendCrashRecord,
+            stderr: process.stderr
+          });
+        } catch (error) {
+          reportCrashSetupFailure(error);
+        }
+        try {
+          // 转储含进程内存片段，只保留最近几个。
+          //   只在转储目录确实位于本应用数据目录内时清理（否则那里可能有其他程序的转储）。
+          if (crashDumpsDirectory) pruneCrashDumps(fs, crashDumpsDirectory, undefined, { ownerDirectory: app.getPath('userData') });
+        } catch (error) {
+          reportCrashSetupFailure(error);
+        }
+      }
       initializeActivityLog();
 
       // usage-stats 仍是非关键能力：统计初始化失败保留既有 default 降级，
@@ -26595,6 +26295,28 @@ if (hasSingleInstanceLock) app.whenReady()
           message: '自动化未能启动',
           details: [automationError && automationError.message ? automationError.message : String(automationError)]
         });
+      }
+      // v3.2.26：后台常驻（托盘）与 AI助手浮窗；非关键能力，失败只留痕
+      try {
+        const trayReady = appBackground.start();
+        if (!trayReady && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+          // 静默启动却没建出托盘：必须把主窗口显示出来，否则找不回应用
+          showMainWindowFromBackground();
+        }
+        aiAssistant.start();
+      } catch (backgroundError) {
+        appendActivityLogEntry({
+          level: 'warning',
+          source: 'main',
+          domain: 'app-background',
+          message: '后台常驻未能启动',
+          details: [backgroundError && backgroundError.message ? backgroundError.message : String(backgroundError)]
+        });
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
+      }
+      if (mainWindowShowRequested) {
+        mainWindowShowRequested = false;
+        showMainWindowFromBackground();
       }
       scheduleAppUpdaterStartupCheck();
       finishStartupTotal('success');
@@ -26896,6 +26618,7 @@ async function prepareApplicationForQuit(options = {}) {
       }
       acquiredTransitionToken = transition.token;
     }
+    stopAssistantTurnsForQuit();
     const businessDrainTimer = setTimeout(() => {
       appendActivityLogEntry({
         level: 'warning',
@@ -26929,11 +26652,6 @@ async function prepareApplicationForQuit(options = {}) {
       clearTimeout(archiveDrainTimer);
     }
 
-    if (positionReconciliationService) {
-      positionTaskOwner.syncPositionReconciliationCheckpoint();
-      positionReconciliationService.close();
-      positionReconciliationService = null;
-    }
     if (vccFinancialOpService) {
       await vccFinancialOpService.terminate();
       vccFinancialOpService = null;
@@ -27019,6 +26737,7 @@ if (!packagedRuntimeModeSelected) {
   });
 
   app.on('will-quit', () => {
+    disposeBackgroundPresence();
     if (darkModeScheduler) darkModeScheduler.stop();
   });
 
@@ -27029,6 +26748,8 @@ if (!packagedRuntimeModeSelected) {
   });
 
   app.on('activate', () => {
+    // v3.2.26：主窗口隐藏在后台时，点程序坞图标把它显示出来
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindowFromBackground();
     if (applicationStartupComplete && BrowserWindow.getAllWindows().length === 0) {
       createWindow({ instrumentation: 'supplemental' }).catch(handleStartupFailure);
     }

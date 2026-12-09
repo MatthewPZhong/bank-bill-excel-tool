@@ -172,3 +172,20 @@ test('各档正文、次要文字、主色与状态文字在对应底色上保�
     }
   }
 });
+
+test('动态背景特效开关只接受布尔值，读取默认化为开启', () => {
+  const {
+    DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
+    validateDynamicBackgroundEnabled,
+    normalizeDynamicBackgroundEnabled
+  } = require('../../../src/shared/dark-mode-schedule');
+  assert.equal(DEFAULT_DYNAMIC_BACKGROUND_ENABLED, true);
+  for (const value of [true, false]) {
+    assert.equal(validateDynamicBackgroundEnabled(value), value);
+    assert.equal(normalizeDynamicBackgroundEnabled(value), value);
+  }
+  for (const value of [0, 1, '1', '0', 'true', null, undefined, NaN, {}, []]) {
+    assert.throws(() => validateDynamicBackgroundEnabled(value), /必须是布尔值/);
+    assert.equal(normalizeDynamicBackgroundEnabled(value), true);
+  }
+});

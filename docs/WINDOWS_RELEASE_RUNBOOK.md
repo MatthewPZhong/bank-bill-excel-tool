@@ -19,7 +19,7 @@
 2. 执行 `npm ci`、`npm run release-check`、`npm run scan:vars` 和
    `npm run check:vars -- --include-minor`。
 3. 在 Windows 10/11 验证候选 setup 与 portable；无签名版本需记录 SmartScreen 实际提示。
-4. 使用候选 Setup 执行离线 `N -> N+1` 覆盖安装，至少核对应用版本、SQLite、平盘 side DB、用户设置、存档和导出文件。公开 `production/latest` 的检查、下载、稍后、业务忙阻断和重启安装只能在目标 Release 存在后验证，仍按“发布后”第 2 项执行。
+4. 使用候选 Setup 执行离线 `N -> N+1` 覆盖安装，至少核对应用版本、SQLite、用户设置、存档和导出文件。公开 `production/latest` 的检查、下载、稍后、业务忙阻断和重启安装只能在目标 Release 存在后验证，仍按“发布后”第 2 项执行。
 5. v3.0.18 是引导版本：从 v3.0.17 手动覆盖安装验证，不能宣称 v3.0.17 可在线升级。
 
 若发布负责人决定豁免第 3 或第 4 项，必须在打 tag 前留下稳定的 GitHub PR/Issue 评论：

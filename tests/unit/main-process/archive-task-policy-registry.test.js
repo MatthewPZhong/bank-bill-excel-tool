@@ -15,6 +15,9 @@ const {
   SUPPORT_ACTION_POLICIES
 } = require('../../../src/main-process/archive-center/task-policy-registry');
 const {
+  invocationBusinessRunIdentity
+} = require('../../../src/main-process/archive-center/task-policy-common');
+const {
   statementResultClassifier
 } = require('../../../src/main-process/execution-descriptors/legacy-task-policies');
 const {
@@ -29,6 +32,7 @@ const {
 
 const MAIN_PATH = path.join(__dirname, '..', '..', '..', 'src', 'main.js');
 const PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'preload.js');
+const ASSISTANT_PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'assistant', 'preload.js');
 const CONTROLLED_HELPERS = new Set([
   'trackedIpcHandle',
   'businessIpcHandle',
@@ -116,19 +120,36 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   // v3.2.25 Billflow 自动化：automation:get-settings / list-bindings / open-log / set-enabled（exclude 118 → 122）、
   //   automation:save-bindings（support 18 → 19）
   // v3.2.25 余额管理【导入余额】：balance-seed:import-preview（exclude 122 → 123）、balance-seed:import-apply（support 19 → 20）
-  assert.equal(actual.length, 241);
-  assert.equal(registry.channels('reserve').length, 46);
-  assert.equal(registry.channels('no-file').length, 52);
-  assert.equal(registry.channels('exclude').length, 123);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 20);
+  // v3.2.26 平盘后端清空：移除全部 23 个 position-reconciliation:* 通道
+  //   （reserve 46 → 36、no-file 52 → 47、exclude 123 → 115，合计 241 → 218）
+  // v3.2.26 外观设置「动态背景特效」：settings:set-dynamic-background（exclude 115 → 116）
+  // v3.2.26 Amazon Inbounds单管理：状态、数据管理查询、选文件比对与放弃、制单概况（exclude 116 → 126）；
+  //   入库、制单、删除原始表、回导关联表与三类导出（support 20 → 27）
+  // v3.2.26 通用设置与 AI助手：general-settings:*（3）、ai-assistant:*（6）、assistant-window:get-config / send / cancel（3）
+  //   （exclude 126 → 138）
+  assert.equal(actual.length, 248);
+  assert.equal(registry.channels('reserve').length, 36);
+  assert.equal(registry.channels('no-file').length, 47);
+  assert.equal(registry.channels('exclude').length, 138);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 27);
+  assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));
   assert.ok(SUPPORT_ACTION_POLICIES.some((policy) => policy.channel === 'template:update-headers'));
 });
 
 test('preload 与 main 的业务和只读入口精确相等', () => {
+  // v3.2.26：AI助手浮窗是独立窗口，用自己的 preload；两个 preload 的通道互不相交，并集与 main 精确相等。
+  const mainPreload = [...new Set(literalInvocations(PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort();
+  const assistantPreload = [...new Set(literalInvocations(ASSISTANT_PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort();
+  assert.deepEqual(assistantPreload, [
+    'assistant-window:cancel',
+    'assistant-window:get-config',
+    'assistant-window:send'
+  ]);
+  assert.deepEqual(mainPreload.filter((channel) => assistantPreload.includes(channel)), []);
   assert.deepEqual(
-    [...new Set(literalInvocations(PRELOAD_PATH, 'ipcRenderer', 'invoke'))].sort(),
+    [...mainPreload, ...assistantPreload].sort(),
     [...new Set(mainIpcInventory().map((item) => item.channel))].sort()
   );
 });
@@ -182,11 +203,13 @@ test('reserve policy 只能经受控 helper，裸 IPC 只能是明确 exclude', 
   assert.deepEqual(violations, []);
 });
 
+// v3.2.26 平盘后端清空：staging-preflight-only 样例由 position-reconciliation:bank:prepare-import
+//   改为同类的 bank-accounts:prepare-import（设置 → 账户管理的导入预检），入口数仍为 5。
 test('5 个真实 exclude 入口均为裸 IPC，不会误入 reserve wrapper', () => {
   const expected = [
+    'bank-accounts:prepare-import',
     'duplicate-inbound-match:session-status',
     'file:extract-big-account-order',
-    'position-reconciliation:bank:prepare-import',
     'pre-fund-reconciliation:session-status',
     'pre-fund-reconciliation:temp:list'
   ];
@@ -201,7 +224,7 @@ test('5 个真实 exclude 入口均为裸 IPC，不会误入 reserve wrapper', (
     'preview-only'
   );
   assert.equal(
-    registry.require('position-reconciliation:bank:prepare-import').excludeReason,
+    registry.require('bank-accounts:prepare-import').excludeReason,
     'staging-preflight-only'
   );
 });
@@ -230,26 +253,29 @@ test('exclude 只允许有限原因，所有 policy 都是 literal 且无 wildca
   }
 });
 
-test('46 file 与 52 no-file mutation 逐项显式分类且精确闭合', () => {
+// v3.2.26 平盘后端清空：平盘的 10 个 file、5 个 no-file、8 个 exclude 通道移除（46 → 36、52 → 47、123 → 115）。
+test('36 file 与 47 no-file mutation 逐项显式分类且精确闭合', () => {
   const registry = createTaskPolicyRegistry();
   const fileChannels = new Set(FILE_ACTION_CHANNELS);
   const noFileChannels = new Set(NO_FILE_ACTION_CHANNELS);
   const excludeInventory = Object.values(EXCLUDED_CHANNELS_BY_REASON).flat();
   const excludeChannels = new Set(excludeInventory);
-  assert.equal(fileChannels.size, 46);
-  assert.equal(noFileChannels.size, 52);
-  assert.equal(excludeInventory.length, 123);
-  assert.equal(excludeChannels.size, 123);
+  assert.equal(fileChannels.size, 36);
+  assert.equal(noFileChannels.size, 47);
+  assert.equal(excludeInventory.length, 138);
+  assert.equal(excludeChannels.size, 138);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 123);
-  assert.equal(registry.list().length, 46 + 52 + 123);
+  assert.equal(registry.channels('exclude').length, 138);
+  assert.equal(registry.list().length, 36 + 47 + 138);
+  assert.deepEqual(registry.channels().filter((channel) => channel.startsWith('position-reconciliation:')), []);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-lightness'));
+  assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dynamic-background'));
   // v3.2.18：链接表保留期限只写设置（清理由空闲任务执行），读取为只读查询。
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('linked-table:set-retention-days'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['read-only-query'].includes('linked-table:get-retention-settings'));
@@ -343,12 +369,14 @@ test('大账号交互只让 import/complete reserve，preview/cancel 精确 excl
   );
 });
 
-test('9 个 primary 与 1 个 toolbox utility 均有受控 task，VCC财务独立于VCCOP', () => {
+// v3.2.26 平盘后端清空：平盘不再有受控 task（primary 9 → 8，含工具箱 10 → 9）。
+test('8 个 primary 与 1 个 toolbox utility 均有受控 task，VCC财务独立于VCCOP', () => {
   const controlled = createTaskPolicyRegistry().list()
     .filter((policy) => ['reserve', 'no-file'].includes(policy.batchPolicy));
   const controlledScopeIds = new Set(controlled.map((policy) => policy.scopeId));
-  assert.equal(controlledScopeIds.size, 10);
-  assert.equal(new Set([...controlledScopeIds].filter((scopeId) => scopeId !== 'toolbox')).size, 9);
+  assert.equal(controlledScopeIds.size, 9);
+  assert.equal(new Set([...controlledScopeIds].filter((scopeId) => scopeId !== 'toolbox')).size, 8);
+  assert.equal(controlledScopeIds.has('position-reconciliation-process'), false);
   const registry = createTaskPolicyRegistry();
   assert.equal(registry.require('vccFinancialOp:run:calculate').scopeId, 'vcc-financial-op');
   assert.equal(registry.require('vccOpCalc:run:save').scopeId, 'vcc-op-calc');
@@ -433,29 +461,36 @@ test('VCC财务 calculate/import 新建流程，run 后续动作按稳定身份�
   );
 });
 
+// v3.2.26 平盘后端清空：新 run 样例由 position-reconciliation:run 改为仍在的三个 run 通道。
+//   原先按 business-run-id 续接的只有平盘的 run:export / run:import-result，现无已登记通道使用；
+//   通用解析函数仍保留在 task-policy-common，这里直接守护其合同，供重做时复用。
 test('新 run 显式创建新 flow，带持久 runId 的后续动作显式续接', () => {
   const registry = createTaskPolicyRegistry();
   for (const channel of [
-    'position-reconciliation:run'
-  ]) {
-    assert.equal(registry.require(channel).startsNewFlow, true, channel);
-  }
-  assert.throws(
-    () => registry.require('position-reconciliation:run').resultClassifier({
-      status: 'needs-replace-confirmation'
-    }),
-    /未审计的业务结果 status/
-  );
-  for (const channel of [
-    'position-reconciliation:run:export',
-    'position-reconciliation:run:import-result'
+    'pre-fund-reconciliation:run',
+    'duplicate-inbound-match:run',
+    'recon-id-fix:run'
   ]) {
     const policy = registry.require(channel);
-    assert.equal(policy.startsNewFlow, false, channel);
-    assert.deepEqual(policy.flowIdentityResolver({ args: [{ runId: 42 }] }), {
+    assert.equal(policy.startsNewFlow, true, channel);
+    assert.equal(policy.flowIdentityResolver, null, channel);
+    assert.throws(
+      () => policy.resultClassifier({ status: 'needs-replace-confirmation' }),
+      /未审计的业务结果 status/,
+      channel
+    );
+  }
+  for (const args of [[{ runId: 42 }], [42], ['42'], [{ runId: ' 42 ' }]]) {
+    assert.deepEqual(invocationBusinessRunIdentity({ args }), {
       type: 'business-run-id',
       value: '42'
     });
+  }
+  for (const args of [[], [{}], [{ runId: ' ' }], [null]]) {
+    assert.throws(
+      () => invocationBusinessRunIdentity({ args }),
+      (error) => error instanceof TypeError && error.code === 'ARCHIVE_FLOW_IDENTITY_REQUIRED'
+    );
   }
 });
 
@@ -477,7 +512,7 @@ test('无文件运行/配置使用 Task Run 但不占批次号，银行对账 ex
       .filter((policy) => policy.batchPolicy === 'no-file')
       .map((policy) => policy.channel)
       .length,
-    52
+    47 // v3.2.26 平盘后端清空：52 → 47
   );
   const first = createBankStatementRunFlowIdentity(() => 'ephemeral-run-1');
   const rerun = createBankStatementRunFlowIdentity(() => 'ephemeral-run-2');

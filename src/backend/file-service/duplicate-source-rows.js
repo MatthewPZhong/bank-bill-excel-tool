@@ -181,6 +181,27 @@ function cloneDetailRowsWith(detailRows, keptRows) {
   return next;
 }
 
+// 去掉指定源行的全部输出行（rowMetas 同步）及这些行的提示，返回新数组，不改原数组。
+//   「单一日期文件过滤原始账单」（single-date-filter.js）共用。
+//   keepIssue：行去掉后仍要保留的提示。
+function dropSourceRows(detailRows, dropSet, { keepIssue = () => false } = {}) {
+  const metas = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas : [];
+  const keptRows = [detailRows[0]];
+  const keptMetas = [];
+  for (let index = 1; index < detailRows.length; index += 1) {
+    const meta = metas[index - 1];
+    if (meta && dropSet.has(Number(meta.sourceRowNumber))) continue;
+    keptRows.push(detailRows[index]);
+    keptMetas.push(meta);
+  }
+  const nextRows = cloneDetailRowsWith(detailRows, keptRows);
+  nextRows.rowMetas = keptMetas;
+  if (Array.isArray(detailRows.issues)) {
+    nextRows.issues = detailRows.issues.filter((issue) => !(issue && dropSet.has(Number(issue.rowNumber))) || keepIssue(issue));
+  }
+  return nextRows;
+}
+
 // 按删除计划去掉源行的全部输出行（rowMetas 同步）及这些行的提示；不改原数组，没有要删的文件原样返回。
 function dropDuplicateSourceRows(entries, scan) {
   const list = Array.isArray(entries) ? entries : [];
@@ -200,21 +221,7 @@ function dropDuplicateSourceRows(entries, scan) {
     const rowNumbers = Array.isArray(dropPlan[fileIndex]) ? dropPlan[fileIndex] : [];
     const detailRows = entry && entry.detailRows;
     if (!rowNumbers.length || !Array.isArray(detailRows)) return entry;
-    const dropSet = new Set(rowNumbers);
-    const metas = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas : [];
-    const keptRows = [detailRows[0]];
-    const keptMetas = [];
-    for (let index = 1; index < detailRows.length; index += 1) {
-      const meta = metas[index - 1];
-      if (meta && dropSet.has(Number(meta.sourceRowNumber))) continue;
-      keptRows.push(detailRows[index]);
-      keptMetas.push(meta);
-    }
-    const nextRows = cloneDetailRowsWith(detailRows, keptRows);
-    nextRows.rowMetas = keptMetas;
-    if (Array.isArray(detailRows.issues)) {
-      nextRows.issues = detailRows.issues.filter((issue) => !(issue && dropSet.has(Number(issue.rowNumber))));
-    }
+    const nextRows = dropSourceRows(detailRows, new Set(rowNumbers));
     nextRows.duplicateRowFilterStats = {
       droppedRowNumbers: rowNumbers.slice(),
       droppedRowCount: rowNumbers.length,
@@ -231,6 +238,7 @@ function dropDuplicateSourceRows(entries, scan) {
 //   - 未被覆盖的文件，其去除行只保留在将被覆盖的文件里 → 覆盖后这些交易无处保留（少记）；
 //   - 将被覆盖的文件，其去除行保留在未被覆盖的文件里 → 单独重新导入会把去除行带回来（与保留行重复记）。
 //   去重关系可以连成链（A 保留了 B 的行、B 又保留了 C 的行），按连通的整组判断：
+//   v3.2.26：「单一日期文件过滤原始账单」按同批文件去掉的旧日期明细同样依赖那个文件，一并检查（含这类关系的组带 singleDate: true）。
 //   返回 [{ filePaths }]，每项为一组通过去重关系（含间接）相连、只有一部分被覆盖的文件（按会话顺序），
 //   提示列出整组，用户按提示一起重新导入即可，不会沿关系链来回提示。
 function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
@@ -239,6 +247,7 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
   const order = [];
   const displayPath = new Map();
   const adjacency = new Map();
+  const singleDateNodes = new Set();
   const addNode = (filePath) => {
     const key = path.resolve(String(filePath));
     if (!adjacency.has(key)) {
@@ -253,7 +262,10 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
     const node = addNode(entry.filePath);
     const stats = entry.detailRows && entry.detailRows.duplicateRowFilterStats;
     const keepers = stats && Array.isArray(stats.keptInFilePaths) ? stats.keptInFilePaths : [];
-    keepers.forEach((keeper) => {
+    const singleDate = entry.detailRows && entry.detailRows.singleDateFilter;
+    const singleDateKeepers = singleDate && Array.isArray(singleDate.keptInFilePaths) ? singleDate.keptInFilePaths : [];
+    if (singleDateKeepers.length) singleDateNodes.add(node);
+    [...keepers, ...singleDateKeepers].forEach((keeper) => {
       const keeperNode = addNode(keeper);
       adjacency.get(node).add(keeperNode);
       adjacency.get(keeperNode).add(node);
@@ -279,7 +291,8 @@ function findDuplicateKeeperReplacementConflicts(sessionEntries, replacePaths) {
     const replacedCount = component.filter((key) => replaced.has(key)).length;
     if (replacedCount === 0 || replacedCount === component.length) return;
     conflicts.push({
-      filePaths: component.sort((left, right) => position.get(left) - position.get(right)).map((key) => displayPath.get(key))
+      filePaths: component.sort((left, right) => position.get(left) - position.get(right)).map((key) => displayPath.get(key)),
+      ...(component.some((key) => singleDateNodes.has(key)) ? { singleDate: true } : {})
     });
   });
   return conflicts;
@@ -293,7 +306,7 @@ function describeDuplicateKeeperReplacementConflicts(conflicts) {
     Array.isArray(conflict && conflict.filePaths) ? conflict.filePaths : []
   )))).map(quote).join('、');
   return {
-    message: `上次导入时${relatedNames}之间去除过重复账单，只覆盖其中一部分会让交易丢失或重复入账，请把${relatedNames}一起重新导入`,
+    message: `上次导入时${relatedNames}之间去除过${list.some((conflict) => conflict && conflict.singleDate) ? '重复账单或旧日期明细' : '重复账单'}，只覆盖其中一部分会让交易丢失或重复入账，请把${relatedNames}一起重新导入`,
     detailLines: list.map((conflict) => `须一起重新导入：${(Array.isArray(conflict && conflict.filePaths) ? conflict.filePaths : []).map(quote).join('、')}`)
   };
 }
@@ -303,5 +316,6 @@ module.exports = {
   describeDuplicateKeeperReplacementConflicts,
   findDuplicateKeeperReplacementConflicts,
   dropDuplicateSourceRows,
+  dropSourceRows,
   scanDuplicateSourceRows
 };

@@ -13,7 +13,6 @@ const {
 const { createPreparedResourceScope } = require('../../src/main-process/task-adapters/prepared-resources');
 const { createTaskAdapterRegistry } = require('../../src/main-process/task-adapters/registry');
 const { createPassthroughTaskAdapter } = require('../../src/main-process/task-adapters/passthrough');
-const { createPositionTaskAdapter } = require('../../src/main-process/position-reconciliation/task-adapter');
 const { createToolboxTaskAdapter } = require('../../src/main-process/toolbox-background/task-adapter');
 const { createVccOutputTaskAdapter } = require('../../src/main-process/vcc-financial-op-output/task-adapter');
 
@@ -63,29 +62,12 @@ function createArchiveAwareOperationHarness(options = {}) {
   const record = (name) => (...args) => { calls.push({ name, args }); };
   const cleanupDiagnostics = [];
   const domainBinding = (name, fallback) => options.bindings && options.bindings[name] || fallback;
-  const owner = {
-    terminalRegistration: {
-      finalize: domainBinding('finalizePositionPendingAfterTaskTerminal', record('position-finalize'))
-    },
-    recordPositionFilePlanIntent: record('position-intent'),
-    markPositionBusinessOutcome: record('position-outcome'),
-    markPositionArchiveDurable: record('position-durable'),
-    markPositionArchiveIncomplete: record('position-incomplete'),
-    cleanupPositionArchiveStaging: record('position-cleanup'),
-    persistCurrentPositionArchiveIntentIfNeeded: record('position-persist-recovery'),
-    runPositionReconciliationOperation(_channel, execute, identity) {
-      counts.admission += 1;
-      calls.push('position-admission');
-      return options.admitPosition ? options.admitPosition(execute, identity) : execute();
-    }
-  };
   const acknowledgeReceipts = domainBinding('acknowledgeToolboxPublicationReceipts', record('receipt-acknowledge'));
-  const adapterId = policy.scopeId === 'position-reconciliation-process' ? 'position-reconciliation'
-    : policy.scopeId === 'toolbox' ? 'toolbox' : policy.scopeId === 'vcc-financial-op' ? 'vcc-financial-op' : 'passthrough';
+  const adapterId = policy.scopeId === 'toolbox' ? 'toolbox'
+    : policy.scopeId === 'vcc-financial-op' ? 'vcc-financial-op' : 'passthrough';
   const adapterRegistry = options.adapterRegistry || createTaskAdapterRegistry({
-    adapters: [createPassthroughTaskAdapter(), createPositionTaskAdapter({ owner,
-      reportArchiveFailure: record('archive-failure'), createOperationToken: () => 'position-token-fixture' }),
-    createToolboxTaskAdapter({ acknowledgeReceipts }), createVccOutputTaskAdapter({ acknowledgeReceipts })],
+    adapters: [createPassthroughTaskAdapter(),
+      createToolboxTaskAdapter({ acknowledgeReceipts }), createVccOutputTaskAdapter({ acknowledgeReceipts })],
     taskBindings: [{ taskKey: policy.taskKey, adapterId }]
   });
   const context = vm.createContext({

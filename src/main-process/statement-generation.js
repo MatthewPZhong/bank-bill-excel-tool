@@ -1,6 +1,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  buildSingleDateNoticeLines, countSingleDateDroppedRows, createBalanceDayLookup
+} = require('./statement-single-date-filter');
 const { getBalanceSeedFileIdentity, getBalanceSeedFilePath } = require('../backend/balance-seed-store');
+const {
+  collectSingleDateDroppedDays,
+  collectSingleDateKeptDays,
+  findSingleDateDaysWithoutEvidence
+} = require('../backend/file-service/single-date-filter');
 
 const { mapEachCollectingCurrencyBigAccountIssues } = require('../backend/file-service/currency-big-account');
 const { isZeroOrBlankAmount, parseDateValue } = require('../backend/file-service/normalizers');
@@ -525,6 +533,7 @@ function createStatementGenerationHelpers(deps) {
             ? readBalanceSeedRecords(seedStorageRoot, templateBankName)
             : [],
           seenManualBalanceSeeds,
+          filteredDays: preparedBatch.detailRows.singleDateDroppedDays || null,
           resolvePreviousBalanceSeed: ({ bankName, merchantId, currency, targetBillDate, generationMethod }) => (
             findPreviousBalanceSeed(ensureStorageRoot(), {
               bankName,
@@ -745,7 +754,41 @@ function createStatementGenerationHelpers(deps) {
     const unmatchedFiles = collectUnmatchedAmountSplitFiles(fileEntries);
     const unmatchedBillSplitFiles = collectUnmatchedBillSplitFiles(fileEntries);
     const emptyPreprocessedFiles = collectEmptyPreprocessedFiles(fileEntries);
+    // v3.2.26：旧日期明细是按导入时那家银行的余额去掉的；之后渠道或模板改名、换了银行，去掉的依据就不成立了
+    const bankChanged = fileEntries.some((entry) => {
+      const info = entry && entry.detailRows && entry.detailRows.singleDateFilter;
+      return info && Array.isArray(info.droppedRows) && info.droppedRows.length > 0
+        && info.bankName !== splitTemplateName(statementOutputName(config)).bankName;
+    });
+    // 按同批文件去掉的明细只保留在那个文件里，它不在同一组时这些交易就没了
+    const groupFilePaths = new Set(fileEntries.map((entry) => entry && entry.filePath));
+    const evidenceMissing = fileEntries.some((entry) => {
+      const info = entry && entry.detailRows && entry.detailRows.singleDateFilter;
+      return info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.some((filePath) => !groupFilePaths.has(filePath));
+    });
+    if (evidenceMissing) {
+      throw new FileValidationError('FILE_READ', '去除旧日期明细所依据的另一个文件已不在同一模板或渠道里，请把这些文件一起重新导入');
+    }
+    if (bankChanged) {
+      throw new FileValidationError('FILE_READ', '渠道或模板的银行在导入之后改过，去除旧日期明细的依据已不成立，请重新导入文件');
+    }
     const detailRows = mergeMappedDetailRows(fileEntries.map((entry) => entry.detailRows));
+    // v3.2.26：去掉了旧日期明细的 账户 + 日期随合并结果带走，补录余额后重新生成时同样按“已经做过”处理
+    const singleDateDroppedDays = collectSingleDateDroppedDays(fileEntries);
+    if (singleDateDroppedDays.length) {
+      detailRows.singleDateDroppedDays = singleDateDroppedDays;
+      detailRows.singleDateBankName = splitTemplateName(statementOutputName(config)).bankName;
+      // 合并前按文件记下留下的明细能证明哪些天已经做过：合并后源行号会在文件之间重复，补录余额后重新生成时沿用这份
+      detailRows.singleDateKeptDays = collectSingleDateKeptDays(fileEntries);
+      // 导入之后那天的余额可能已删除、撤回或改成自动结转：那天的交易又不在这批明细里，接着算就少了这些交易
+      const hasBalance = createBalanceDayLookup(ensureStorageRoot());
+      const lostDays = findSingleDateDaysWithoutEvidence(fileEntries, {
+        hasBalance: (day) => hasBalance({ bankName: detailRows.singleDateBankName, ...day })
+      });
+      if (lostDays.length) {
+        throw new FileValidationError('FILE_READ', '去除旧日期明细所依据的余额已被删除、撤回或改成自动结转，请重新导入文件');
+      }
+    }
     const selectedMerchantId = config.selectedMerchantId || resolveSinglePreparedFieldValue(detailRows, 'MerchantId', {
       buildFieldIndexMap,
       normalizeCell
@@ -866,8 +909,9 @@ function createStatementGenerationHelpers(deps) {
     }, 0);
   }
 
-  function withDuplicateDroppedMessage(message, droppedRowCount, uncheckedRowCount = 0) {
+  function withDuplicateDroppedMessage(message, droppedRowCount, uncheckedRowCount = 0, singleDateDroppedRowCount = 0) {
     const parts = [];
+    if (singleDateDroppedRowCount) parts.push(`已去除旧日期明细 ${singleDateDroppedRowCount} 行`);
     if (droppedRowCount) parts.push(`已去除重复账单行 ${droppedRowCount} 行`);
     if (uncheckedRowCount) parts.push(`${uncheckedRowCount} 行无法核对原文，未参与重复账单过滤`);
     if (!parts.length) return message;
@@ -876,8 +920,11 @@ function createStatementGenerationHelpers(deps) {
   }
 
   // 等待余额处理（补录、断档、不一致、替换）的结果同样带上去重行数，保留原余额操作提示
-  function attachDuplicateDropped(result, droppedRowCount, uncheckedRowCount = 0) {
-    if ((!droppedRowCount && !uncheckedRowCount) || !result || typeof result !== 'object') return result;
+  //   singleDate（v3.2.26）：{ count, lines }，「单一日期文件过滤原始账单」去掉的行数与逐条明细（重新生成时只有行数）
+  function attachDuplicateDropped(result, droppedRowCount, uncheckedRowCount = 0, singleDate = null) {
+    const singleDateCount = singleDate && Number.isInteger(singleDate.count) ? singleDate.count : 0;
+    if ((!droppedRowCount && !uncheckedRowCount && !singleDateCount) || !result || typeof result !== 'object') return result;
+    attachSingleDateDropped(result, singleDate);
     if (droppedRowCount) result.duplicateDroppedRowCount = droppedRowCount;
     if (uncheckedRowCount) {
       result.duplicateUncheckedRowCount = uncheckedRowCount;
@@ -888,7 +935,15 @@ function createStatementGenerationHelpers(deps) {
         details: [`无法核对原文、未参与重复账单过滤：${uncheckedRowCount} 行`]
       });
     }
-    result.message = withDuplicateDroppedMessage(result.message, droppedRowCount, uncheckedRowCount);
+    result.message = withDuplicateDroppedMessage(result.message, droppedRowCount, uncheckedRowCount, singleDateCount);
+    return result;
+  }
+
+  // v3.2.26：「单一日期文件过滤原始账单」去掉的行数与逐条明细（界面弹窗列出）；没有去掉时不加字段
+  function attachSingleDateDropped(result, singleDate) {
+    if (!singleDate || !singleDate.count) return result;
+    result.singleDateDroppedRowCount = singleDate.count;
+    if (Array.isArray(singleDate.lines) && singleDate.lines.length) result.singleDateDroppedLines = singleDate.lines.slice();
     return result;
   }
 
@@ -925,6 +980,12 @@ function createStatementGenerationHelpers(deps) {
     const duplicateUncheckedRowCount = Number.isInteger(generatedFiles.duplicateUncheckedRowCount)
       ? generatedFiles.duplicateUncheckedRowCount
       : countDuplicateUncheckedRows(generatedFiles.fileEntries);
+    const singleDate = Number.isInteger(generatedFiles.singleDateDroppedRowCount)
+      ? { count: generatedFiles.singleDateDroppedRowCount, lines: [] }
+      : {
+          count: countSingleDateDroppedRows(generatedFiles.fileEntries),
+          lines: buildSingleDateNoticeLines(generatedFiles.fileEntries)
+        };
     const manualBalanceWarning = extractManualBalancePromptWarning(generatedFiles.warnings);
     const normalizedInputFilePaths = normalizeInputFilePaths(inputFilePaths || inputFilePath);
     const unmatchedAmountSplitFiles = Array.isArray(generatedFiles.unmatchedAmountSplitFiles)
@@ -951,7 +1012,7 @@ function createStatementGenerationHelpers(deps) {
         manualResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
       return attachCrossSheetBackfillSkipped(
-        attachDuplicateDropped(manualResult, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+        attachDuplicateDropped(manualResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
     }
@@ -969,7 +1030,7 @@ function createStatementGenerationHelpers(deps) {
         gapResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
       return attachCrossSheetBackfillSkipped(
-        attachDuplicateDropped(gapResult, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+        attachDuplicateDropped(gapResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
     }
@@ -987,7 +1048,7 @@ function createStatementGenerationHelpers(deps) {
         mismatchResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
       return attachCrossSheetBackfillSkipped(
-        attachDuplicateDropped(mismatchResult, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+        attachDuplicateDropped(mismatchResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
     }
@@ -1005,7 +1066,7 @@ function createStatementGenerationHelpers(deps) {
         replaceResult.emptyPreprocessedFiles = emptyPreprocessedFiles;
       }
       return attachCrossSheetBackfillSkipped(
-        attachDuplicateDropped(replaceResult, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+        attachDuplicateDropped(replaceResult, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate),
         generatedFiles.warnings
       );
     }
@@ -1021,7 +1082,7 @@ function createStatementGenerationHelpers(deps) {
 
       const warningResult = createWarningResult({
         step: '导入网银明细文件',
-        message: withDuplicateDroppedMessage(message, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+        message: withDuplicateDroppedMessage(message, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate.count),
         detailReady,
         balanceReady,
         detailLines: buildImportWarningDetailLines(generatedFiles.warnings),
@@ -1046,7 +1107,7 @@ function createStatementGenerationHelpers(deps) {
       }
 
       if (duplicateUncheckedRowCount) warningResult.duplicateUncheckedRowCount = duplicateUncheckedRowCount;
-      return warningResult;
+      return attachSingleDateDropped(warningResult, singleDate);
     }
 
     appendActivityLogEntry({
@@ -1058,14 +1119,17 @@ function createStatementGenerationHelpers(deps) {
           ? `源文件：${normalizedInputFilePaths.join('；')}`
           : `源文件：${normalizedInputFilePaths[0] || inputFilePath || ''}`,
         generatedFiles.balance ? '已生成余额账单' : '仅生成明细账单',
+        ...(singleDate.count ? [`已去除旧日期明细：${singleDate.count} 行`] : []),
         ...(duplicateDroppedRowCount ? [`已去除重复账单行：${duplicateDroppedRowCount} 行`] : []),
         ...(duplicateUncheckedRowCount ? [`无法核对原文、未参与重复账单过滤：${duplicateUncheckedRowCount} 行`] : [])
       ]
     });
 
-    return {
+    return attachSingleDateDropped({
       status: 'success',
-      message: withDuplicateDroppedMessage(generatedFiles.message, duplicateDroppedRowCount, duplicateUncheckedRowCount),
+      message: withDuplicateDroppedMessage(
+        generatedFiles.message, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate.count
+      ),
       duplicateDroppedRowCount,
       ...(duplicateUncheckedRowCount ? { duplicateUncheckedRowCount } : {}),
       detailReady: Boolean(generatedFiles.detail),
@@ -1073,7 +1137,7 @@ function createStatementGenerationHelpers(deps) {
       unmatchedAmountSplitFiles,
       unmatchedBillSplitFiles,
       emptyPreprocessedFiles
-    };
+    }, singleDate);
   }
 
   function buildPreparedBatchFromStatementSession({
@@ -1128,6 +1192,10 @@ function createStatementGenerationHelpers(deps) {
     // v3.2.19：重复账单过滤只在导入时经用户确认后去重；从源文件重新映射会把已去除的重复行带回来，拒绝。
     if (!context.preparedDetailRows && config.duplicateRowFilterEnabled) {
       throw new FileValidationError('FILE_READ', '模板已勾选「重复账单过滤」，无法从源文件重新生成，请重新导入文件');
+    }
+    // v3.2.26：是否去掉旧日期明细按导入时的余额判断；从源文件重新映射会把已去掉的明细带回来，拒绝。
+    if (!context.preparedDetailRows && config.singleDateFilterEnabled) {
+      throw new FileValidationError('FILE_READ', '模板已勾选「单一日期文件过滤原始账单」，无法从源文件重新生成，请重新导入文件');
     }
     const preparedBatch = context.preparedDetailRows
       ? buildPreparedStatementBatchFromEntries({
@@ -1251,6 +1319,7 @@ function createStatementGenerationHelpers(deps) {
     cacheAllStatementExport,
     cacheCurrentStatementExports,
     countDuplicateDroppedRows,
+    countSingleDateDroppedRows,
     countDuplicateUncheckedRows,
     createGenerationContext,
     extractManualBalancePromptWarning,

@@ -16,7 +16,7 @@ const {
   SOURCE_DEFINITIONS,
   SOURCE_REQUIRED_FIELDS,
   SOURCE_TYPES
-} = require('../../../src/main-process/position-reconciliation/constants');
+} = require('../../../src/main-process/template-resources/position-structures');
 const { createTemplateResourceStore } = require('../../helpers/template-resource-store');
 
 const ROOT = path.join(__dirname, '..', '..', '..');

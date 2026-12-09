@@ -4,7 +4,7 @@
 
 ## 应用壳与领域控制器
 
-[renderer.js](../renderer.js) 只装配依赖并持有应用窗口、模块菜单、背景与更新状态。[module-router.js](module-router.js) 冻结 9 个模块注册项，统一导航、面板显示和设置持久化；导航自身不读领域状态。所有生产控制器接收自己的 panel、窄 API 及命名 UI 服务，不能接收或反向读取应用总 state/elements/API。
+[renderer.js](../renderer.js) 只装配依赖并持有应用窗口、模块菜单、背景与更新状态。[module-router.js](module-router.js) 冻结 10 个模块注册项，统一导航、面板显示和设置持久化；导航自身不读领域状态。所有生产控制器接收自己的 panel、窄 API 及命名 UI 服务，不能接收或反向读取应用总 state/elements/API。
 
 | 所属模块 | 领域事实与实际入口 |
 | --- | --- |
@@ -13,7 +13,8 @@
 | 资金对账 | [controllers/bank-statement.js](controllers/bank-statement.js)：银行/网关模式、进度、批量导入摘要及结果展示 |
 | 对账单修复 | [controllers/recon-id-fix.js](controllers/recon-id-fix.js)：场景选择、类别、结果与导出反馈 |
 | 前置资金 / 重复入金 / VCC 业务计算 | [pre-fund](controllers/pre-fund.js)、[duplicate-inbound](controllers/duplicate-inbound.js)、[vcc-op-calc](controllers/vcc-op-calc.js)：各自会话摘要、月份、busy 与领域命令 |
-| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose |
+| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；v3.2.26 起 Position 只剩主面板占位（按钮提示后续开放），不调用后端、没有弹窗 |
+| Amazon Inbounds单管理 | [renderer-amazon-inbounds.js](../renderer-amazon-inbounds.js)：主面板四个按钮、两步汇率弹窗与数据管理三栏，接入同一 host 与 enter/leave/dispose |
 
 v3.2.20 起业务OP数据核对、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验已下线，对应控制器、面板与 Preload 命名空间均已删除。`.pending-board`、`.acquiring-bill-currency-board`、`pending-import-month-picker` 等类名仍被重复入金匹配、VCC 业务计算与 VCC 财务 OP 共用，保留不改名。
 
@@ -33,7 +34,10 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 - `handle.closed` 恰好一次结算 submitted/cancelled；disposer 不保存、导出或确认业务。强制 dispose 只用于最终卸载/初始化失败，不能拿来绕过业务 busy。
 - [dialogs/app-settings.js](dialogs/app-settings.js) 拥有期限保存队列、批次读取代次及父设置会话。删除子层只持有原 batchId/token，期限保存未结算不得预检/确认，删除提交中祖先不可关闭。v3.2.18 起输入/输出文件保留期限显示在「数据管理」页，队列与保护不变；存档设置只剩存档位置。
 - [dialogs/linked-table-retention.js](dialogs/linked-table-retention.js) 是「数据管理」页的链接表保留期限区块，由 `renderer.js` 以窄 API `linkedTable.getRetentionSettings/setRetentionDays` 经 `ui.mountLinkedTableRetention` 挂入；自持读取代次与最新意图保存队列，保存未结算时设置弹窗不可关闭。
-- [dialogs/ai-settings.js](dialogs/ai-settings.js) 是设置「AI设置」页（v3.2.25，Billflow 自动化），由 `renderer.js` 以窄 API `automation.getSettings/setEnabled/openLog/listBindings/saveBindings` 与 `templates.list`、`statementChannels.list` 装配，经 `ui.mountAiSettings` 挂入设置弹窗。启用状态以 Main 返回为准：每次进入本页重新读取，保存未结算时勾选框不可用、设置弹窗不可关闭，失败时恢复原状态。「银行对照」子层压在设置句柄上，整表提交，提交中拒绝关闭，【返回】放弃未保存的修改。
+- [dialogs/ai-settings.js](dialogs/ai-settings.js) 是设置「AI设置」页（v3.2.25，Billflow 自动化），由 `renderer.js` 以窄 API `automation.getSettings/setEnabled/openLog/listBindings/saveBindings` 与 `templates.list`、`statementChannels.list` 装配，经 `ui.mountAiSettings` 挂入设置弹窗。启用状态以 Main 返回为准：每次进入本页重新读取，保存未结算时勾选框不可用、设置弹窗不可关闭，失败时恢复原状态。「银行对照」子层压在设置句柄上，整表提交，提交中拒绝关闭，【返回】放弃未保存的修改。v3.2.26 在同页「自动化」下方增加「AI助手」一节（窄 API `aiAssistant.getSettings/setEnabled/saveSettings/setGatewayKey/newSession/listModels`，未装配时不显示）：输入框点框外即保存，各项排成一条队列逐个提交；数字框填的不是范围内的整数时清空并在框旁显示红色提醒（鼠标不在该输入框上时自动消失），已保存的值不变；API Key 只写不读。
+- 「AI设置」页的 AI助手 一节另有两条先后约定：API Key 归属于开始填写时页面上的接口地址（填写之后地址保存失败过就不保存）；【新建会话】排在已发出的指定会话保存之后，进行中不能再改指定会话；已发出、还没返回的那一项在返回前不被重绘回填旧值。
+- [dialogs/general-settings.js](dialogs/general-settings.js) 是设置「通用设置」栏（v3.2.26，位于「版本管理」下方），由 `renderer.js` 以窄 API `generalSettings.get/setBackgroundEnabled/setLaunchAtLogin` 装配，经 `ui.mountGeneralSettings` 挂入设置弹窗。两个勾选框共用一条保存通路，保存未返回前都不可用、设置弹窗不可关闭；失败时按 Main 返回的实际状态恢复。开机自启动不支持时勾选框禁用并显示原因。
+- `src/assistant/` 是 AI助手浮窗自己的页面（独立窗口、独立 preload，不加载 `renderer.js`，不属于设置弹窗体系），说明见 [main-process/ai-assistant/README.md](../main-process/ai-assistant/README.md)；行为由 `scripts/renderer-lifecycle/fixtures/assistant-window.js` 覆盖。
 - [dialogs/release-notes.js](dialogs/release-notes.js) 是升级后首次启动的「更新说明」，由 `renderer.js` 以窄 API `settings.acknowledgeReleaseNotes` 装配。启动弹窗以 `owner: 'application'` 打开，已有弹窗时等 `modalRoot` 清空；只有用户主动关闭（知道了/×/Esc）才确认，被替换或卸载时下次启动再弹。设置「版本管理」经 `ui.openReleaseNotes` 叠层查看本版说明，不确认。
 - [dialogs/template-files.js](dialogs/template-files.js) 是设置「模板文件」页，由 `renderer.js` 以窄 API `templateResources` 装配，经 `ui.mountTemplateFiles` 挂入设置弹窗；自持列表/详情/变更记录读取代次，按 Main 返回的 capabilities 启用操作。导入与确认子层压在设置句柄上，提交中拒绝关闭，关闭时放弃未提交的暂存。
 - [dialogs/toolbox.js](dialogs/toolbox.js) 持有本次 splitReadToken/来源/草稿，选择层只拥有控件。单项/行数/多文件转换保留父会话；同步冻结 payload 并锁定提交后只发送一次原 splitExport。取消不导出、不添加 Main 清理 IPC。
@@ -57,6 +61,8 @@ service 私有维护 metadataEpoch、活动写集合、id/category 与 revision�
 [configuration-services.js](configuration-services.js) 私有持有模板/币种/映射数量，返回复制快照；刷新请求代次防止旧读取回写。配置弹窗操作对应窄 API，完成后通知服务刷新，控制器订阅自己的视图。
 
 [index.html](../../index.html) 明确加载顺序：纯模块 → 宿主/服务/控制器定义 → dialogs 领域工厂 → 公共 Dialogs/Previews 与已有独立控制器 → 应用壳。定义阶段不发业务 IPC。[renderer-dialogs.js](../renderer-dialogs.js) 保留公共提示、部分领域选择工厂及命名转发；不存在第二份配置或场景状态。`legacy-controller-adapter.js` 和生产临时 host 全局已移除。
+
+[dynamic-background.js](dynamic-background.js) 是深色模式下的主页面动态背景（v3.2.26）：不读 `desktopApi`、不发 IPC，只导出纯函数与 `create({ host, document, window, modalRoot, signal })`。是否启用由应用壳在深色模式控制器的 `onChange` 里决定（已勾选、当前为深色、非预览截图），随 `shellAbort` 释放；停用时移除画布与全部监听。
 
 保留的兼容入口是旧 DOM 工厂返回形状、Position 工厂别名及显式预览 facade，供现有测试/预览脚本使用。移除条件是最后一个对应调用方迁移并通过原行为用例；不得仅因主页面迁出就删除这些入口。预览只接收 currentModule 只读值、复制的配置/行快照及命名方法，异步预览等待对应 route.ready、检查代次和当前句柄；不获取生产领域可变 state。
 

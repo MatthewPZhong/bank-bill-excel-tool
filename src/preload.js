@@ -205,6 +205,26 @@ contextBridge.exposeInMainWorld('desktopApi', {
       return () => ipcRenderer.removeListener('bank-accounts:changed', wrapped);
     }
   },
+  // v3.2.26 Amazon Inbounds单管理：导入原始表 → 置入汇率制单 → 导出本批结果表；数据管理三栏的查询、导出与回导关联表。
+  amazonInbounds: {
+    getState: () => ipcRenderer.invoke('amazonInbounds:state'),
+    prepareImport: () => ipcRenderer.invoke('amazonInbounds:import:prepare'),
+    discardImport: (token) => ipcRenderer.invoke('amazonInbounds:import:discard', token),
+    commitImport: (payload) => ipcRenderer.invoke('amazonInbounds:import:commit', payload),
+    preflightRun: (payload) => ipcRenderer.invoke('amazonInbounds:run:preflight', payload),
+    run: (payload) => ipcRenderer.invoke('amazonInbounds:run', payload),
+    exportResult: () => ipcRenderer.invoke('amazonInbounds:export:result'),
+    listResults: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-results', payload),
+    listLinks: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-links', payload),
+    listRawFiles: (payload) => ipcRenderer.invoke('amazonInbounds:data:list-raw-files', payload),
+    getRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:get-raw-file', payload),
+    saveRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:save-raw-file', payload),
+    deleteRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:delete-raw-file', payload),
+    exportData: (payload) => ipcRenderer.invoke('amazonInbounds:data:export', payload),
+    prepareLinkImport: () => ipcRenderer.invoke('amazonInbounds:data:link-import:prepare'),
+    discardLinkImport: (token) => ipcRenderer.invoke('amazonInbounds:data:link-import:discard', token),
+    commitLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:commit', payload)
+  },
   errors: {
     exportLast: () => ipcRenderer.invoke('error:export-last')
   },
@@ -217,6 +237,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     initialDarkModeLightness: INITIAL_DARK_MODE_LIGHTNESS,
     setDarkModeSchedule: (config) => ipcRenderer.invoke('settings:set-dark-mode-schedule', config),
     setDarkModeLightness: (lightness) => ipcRenderer.invoke('settings:set-dark-mode-lightness', lightness),
+    setDynamicBackground: (enabled) => ipcRenderer.invoke('settings:set-dynamic-background', enabled),
     onDarkModeScheduleChanged: (listener) => {
       if (typeof listener !== 'function') return () => {};
       const handler = (_event, snapshot) => listener(snapshot);
@@ -365,57 +386,6 @@ contextBridge.exposeInMainWorld('desktopApi', {
       return () => ipcRenderer.removeListener('duplicate-inbound-match:export-progress', wrapped);
     }
   },
-  // v3.1.0：平盘资金性质校验。批量明细位于独立持久化 side DB。
-  positionReconciliation: {
-    status: () => ipcRenderer.invoke('position-reconciliation:status'),
-    dataManager: () => ipcRenderer.invoke('position-reconciliation:data-manager'),
-    linkedManager: () => ipcRenderer.invoke('position-reconciliation:linked-manager'),
-    prepareBankImport: () => ipcRenderer.invoke('position-reconciliation:bank:prepare-import'),
-    applyBankImport: (token) => ipcRenderer.invoke('position-reconciliation:bank:apply-import', token),
-    cancelBankImport: () => ipcRenderer.invoke('position-reconciliation:bank:cancel-import'),
-    prepareSourceImport: () => ipcRenderer.invoke('position-reconciliation:source:prepare-import'),
-    applySourceImport: (token) => ipcRenderer.invoke('position-reconciliation:source:apply-import', token),
-    cancelSourceImport: (token) => ipcRenderer.invoke('position-reconciliation:source:cancel-import', token),
-    exportSourceAnomaly: (reportKey) => ipcRenderer.invoke(
-      'position-reconciliation:source:export-anomaly',
-      reportKey
-    ),
-    cancelActiveImport: (jobId) => ipcRenderer.invoke(
-      'position-reconciliation:import:cancel',
-      jobId
-    ),
-    onImportProgress: (listener) => {
-      const wrapped = (_event, progress) => listener(progress);
-      ipcRenderer.on('position-reconciliation:import-progress', wrapped);
-      return () => ipcRenderer.removeListener(
-        'position-reconciliation:import-progress',
-        wrapped
-      );
-    },
-    listMappings: () => ipcRenderer.invoke('position-reconciliation:mappings:list'),
-    saveMappings: (mappings) => ipcRenderer.invoke('position-reconciliation:mappings:save', mappings),
-    deleteBank: (payload) => ipcRenderer.invoke('position-reconciliation:bank:delete', payload),
-    deleteSource: (payload) => ipcRenderer.invoke('position-reconciliation:source:delete', payload),
-    exportBank: (payload) => ipcRenderer.invoke('position-reconciliation:bank:export', payload),
-    exportLinked: (sourceType, tableName) => ipcRenderer.invoke(
-      'position-reconciliation:linked:export',
-      sourceType,
-      tableName
-    ),
-    exportRaw: (sourceType, tableName) => ipcRenderer.invoke(
-      'position-reconciliation:raw:export',
-      sourceType,
-      tableName
-    ),
-    run: (payload) => ipcRenderer.invoke('position-reconciliation:run', payload),
-    exportRun: (payload) => ipcRenderer.invoke('position-reconciliation:run:export', payload),
-    exportRunFiltered: (runId) => ipcRenderer.invoke(
-      'position-reconciliation:run:export-filtered',
-      runId
-    ),
-    importRunResult: (runId) => ipcRenderer.invoke('position-reconciliation:run:import-result', runId),
-    confirmRun: (runId) => ipcRenderer.invoke('position-reconciliation:run:confirm', runId)
-  },
   // v3.0.8 需求1：工具箱🧰（合表 / 拆表）—— 脱离主对账流程的轻量 Excel 行级搬运小工具
   //   merge()       合表：main 内多选 → 表头校验 → 合并 → 另存为；返回 {status:'success',filePath} / {status:'cancelled'} / {status:'failed',message,detailLines}
   //   splitRead()   拆表第一步：main 内单选 → 读表头 + 各字段去重值；返回 {status:'success',sourceFilePath,headers,valuesByField} / {status:'cancelled'} / {status:'failed',message}
@@ -553,6 +523,21 @@ contextBridge.exposeInMainWorld('desktopApi', {
     openLog: () => ipcRenderer.invoke('automation:open-log'),
     listBindings: () => ipcRenderer.invoke('automation:list-bindings'),
     saveBindings: (payload) => ipcRenderer.invoke('automation:save-bindings', payload)
+  },
+  // v3.2.26「设置 → 通用设置」：开机自启动、开启应用后台（托盘）
+  generalSettings: {
+    get: () => ipcRenderer.invoke('general-settings:get'),
+    setBackgroundEnabled: (enabled) => ipcRenderer.invoke('general-settings:set-background-enabled', enabled),
+    setLaunchAtLogin: (enabled) => ipcRenderer.invoke('general-settings:set-launch-at-login', enabled)
+  },
+  // v3.2.26「设置 → AI设置 → AI助手」：启用开关、浮窗尺寸与缩回时间、接入方式、默认模型、指定会话
+  aiAssistant: {
+    getSettings: () => ipcRenderer.invoke('ai-assistant:get-settings'),
+    setEnabled: (enabled) => ipcRenderer.invoke('ai-assistant:set-enabled', enabled),
+    saveSettings: (payload) => ipcRenderer.invoke('ai-assistant:save-settings', payload),
+    setGatewayKey: (payload) => ipcRenderer.invoke('ai-assistant:set-gateway-key', payload),
+    newSession: () => ipcRenderer.invoke('ai-assistant:new-session'),
+    listModels: () => ipcRenderer.invoke('ai-assistant:list-models')
   },
   newAccount: {
     generate: (payload) => ipcRenderer.invoke('new-account:generate', payload),

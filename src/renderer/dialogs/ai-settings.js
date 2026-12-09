@@ -6,6 +6,16 @@
   //   （银行代码 → 渠道 / 普通模板，Billflow 的任务据此确定范围）两行。
   //   - 视图由设置弹窗挂载到自己的 pane；启用状态、日志、银行对照都直接向 Main 读写，不依赖网银账单面板的状态。
   //   - 勾选状态以 Main 返回的结果为准：保存未返回前勾选框不可用，保存失败时恢复原状态并在本页提示。
+  // v3.2.26 在「自动化」下方增加「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
+  //   启用、缩回时间、圆点直径、胶囊宽度、接入方式、默认模型、指定会话等。
+  //   - 输入框点框外即保存（change）；数字框填的不是范围内的整数时清空，并在框旁弹出红色提醒，
+  //     鼠标不在该输入框上时提醒自动消失；已保存的值不变（清空后的占位文字就是当前生效值）。
+  //   - 各项保存排成一条队列逐个提交，与「自动化」一节的读写互不影响。
+  //   - API Key 只写不读：页面只知道「已设置 / 未设置」。
+
+  // 校验提醒在鼠标离开输入框后保留的时长
+  const ASSISTANT_BUBBLE_LINGER_MS = 3000;
+  const ASSISTANT_NUMBER_FIELDS = Object.freeze(['idleSeconds', 'dotDiameter', 'capsuleWidth']);
 
   function errorText(error, fallback) {
     if (error && typeof error === 'object' && error.message) return String(error.message);
@@ -222,6 +232,455 @@
       return overlay;
     }
 
+    const assistantApi = api.aiAssistant || null;
+
+    function requireAssistantApi(method) {
+      if (!assistantApi || typeof assistantApi[method] !== 'function') throw new Error('AI助手 设置暂不可用');
+      return assistantApi;
+    }
+
+    function assistantFieldRow({ field, label, unit = '', wide = false, provider = '', placeholder = '', list = '', type = 'text', after = '' }) {
+      return `
+            <div class="app-update-settings-row"${provider ? ` data-provider-row="${provider}"` : ''}>
+              <span class="app-update-settings-label" id="aiAssistantLabel-${field}">${label}</span>
+              <span class="ai-assistant-control">
+                <span class="ai-assistant-field${wide ? ' is-wide' : ''}">
+                  <span class="ai-assistant-bubble" data-bubble-for="${field}" role="alert" hidden></span>
+                  <input class="mapping-text-input ai-assistant-input" type="${type}" data-field="${field}" spellcheck="false"
+                    autocomplete="${type === 'password' ? 'new-password' : 'off'}"${unit ? ' inputmode="numeric" maxlength="6"' : ''}
+                    ${list ? `list="${list}"` : ''} placeholder="${placeholder}" aria-labelledby="aiAssistantLabel-${field}" disabled />
+                  ${unit ? `<span class="ai-assistant-unit" aria-hidden="true">${unit}</span>` : ''}
+                </span>
+                ${after}
+              </span>
+            </div>`;
+    }
+
+    // 「AI助手」一节：挂在 AI设置 页的滚动区里，自己读写 Main。
+    function mountAssistantSection(host, { paneAlive }) {
+      const state = {
+        settings: null,
+        loaded: false,
+        loading: null,
+        requestId: 0,
+        destroyed: false,
+        toggling: false,
+        keyBusy: false,
+        sessionBusy: false,
+        saveLoop: null,
+        // 接口地址保存失败的次数：保存 API Key 前后对比，判断刚改的地址是否落定
+        urlSaveFailures: 0,
+        // 开始填写 API Key 那一刻页面上的接口地址与当时的失败次数：这个 Key 只属于那个地址
+        keyBinding: null,
+        // 已发出、还没返回的那一项：返回前它的输入框不回填旧值
+        savingField: '',
+        pending: new Map(),
+        // 因填写无效被清空的数字框：保持空白，直到用户重新填写或重新进入本页
+        cleared: new Set()
+      };
+
+      host.innerHTML = `
+          <h3 id="aiAssistantHeading" class="app-settings-pane-heading ai-settings-section-heading ai-assistant-heading">AI助手</h3>
+          <div class="template-center-feedback ai-settings-feedback" data-role="ai-assistant-feedback" role="status" aria-live="polite" hidden></div>
+          <div class="app-update-settings-body">
+            <div class="app-update-settings-row">
+              <span class="app-update-settings-label" id="aiAssistantEnabledLabel">启用</span>
+              <span class="ai-assistant-control">
+                <span class="ai-assistant-note" data-role="ai-assistant-enabled-note" hidden>需先在 通用设置 勾选「开启应用后台」</span>
+                <label class="app-update-toggle">
+                  <input type="checkbox" data-role="ai-assistant-enabled" aria-labelledby="aiAssistantEnabledLabel" disabled />
+                </label>
+              </span>
+            </div>
+            ${assistantFieldRow({ field: 'idleSeconds', label: '缩回时间', unit: 's' })}
+            ${assistantFieldRow({ field: 'dotDiameter', label: '圆点直径', unit: 'px' })}
+            ${assistantFieldRow({ field: 'capsuleWidth', label: '胶囊宽度', unit: 'px' })}
+            <div class="app-update-settings-row">
+              <span class="app-update-settings-label" id="aiAssistantProviderLabel">接入方式</span>
+              <select class="mapping-select ai-assistant-select" data-role="ai-assistant-provider" aria-labelledby="aiAssistantProviderLabel" disabled>
+                <option value="workbuddy">WorkBuddy</option>
+                <option value="gateway">直连模型接口</option>
+              </select>
+            </div>
+            ${assistantFieldRow({ field: 'workbuddyModel', label: '默认模型', wide: true, provider: 'workbuddy', list: 'aiAssistantModelOptions' })}
+            ${assistantFieldRow({
+              field: 'workbuddySessionId', label: '指定会话', wide: true, provider: 'workbuddy', placeholder: '留空则首次对话时自动创建',
+              after: '<button class="secondary-btn small" type="button" data-action="ai-assistant-new-session" disabled>新建会话</button>'
+            })}
+            ${assistantFieldRow({ field: 'workbuddyCliPath', label: '命令行路径', wide: true, provider: 'workbuddy', placeholder: '留空则自动查找 codebuddy' })}
+            ${assistantFieldRow({ field: 'gatewayBaseUrl', label: '接口地址', wide: true, provider: 'gateway', placeholder: 'https://…/v1' })}
+            ${assistantFieldRow({ field: 'gatewayModel', label: '默认模型', wide: true, provider: 'gateway' })}
+            ${assistantFieldRow({
+              field: 'gatewayApiKey', label: 'API Key', wide: true, provider: 'gateway', type: 'password',
+              after: '<button class="secondary-btn small" type="button" data-action="ai-assistant-clear-key" hidden>清除</button>'
+            })}
+          </div>
+          <datalist id="aiAssistantModelOptions"></datalist>`;
+
+      const feedbackEl = host.querySelector('[data-role="ai-assistant-feedback"]');
+      const toggle = host.querySelector('[data-role="ai-assistant-enabled"]');
+      const enabledNote = host.querySelector('[data-role="ai-assistant-enabled-note"]');
+      const providerSelect = host.querySelector('[data-role="ai-assistant-provider"]');
+      const modelOptions = host.querySelector('#aiAssistantModelOptions');
+      const newSessionButton = host.querySelector('[data-action="ai-assistant-new-session"]');
+      const clearKeyButton = host.querySelector('[data-action="ai-assistant-clear-key"]');
+      const keyInput = host.querySelector('[data-field="gatewayApiKey"]');
+      const settingInputs = Array.from(host.querySelectorAll('[data-field]')).filter((input) => input !== keyInput);
+      const providerRows = Array.from(host.querySelectorAll('[data-provider-row]'));
+      const isNumberField = (field) => ASSISTANT_NUMBER_FIELDS.includes(field);
+
+      const alive = () => !state.destroyed && paneAlive();
+
+      function showFeedback(message, tone = 'info') {
+        const text = String(message || '').trim();
+        feedbackEl.hidden = !text;
+        feedbackEl.dataset.tone = tone;
+        feedbackEl.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+        feedbackEl.textContent = text;
+      }
+
+      // 红色校验提醒：鼠标停在输入框上时一直显示，不在框上时过一会儿自动消失；重新输入即消失。
+      const bubbleTimers = new Map();
+      const hoveredFields = new Set();
+      const bubbleFor = (field) => host.querySelector(`[data-bubble-for="${field}"]`);
+
+      function hideBubble(field) {
+        clearTimeout(bubbleTimers.get(field));
+        bubbleTimers.delete(field);
+        const bubble = bubbleFor(field);
+        if (bubble) bubble.hidden = true;
+      }
+
+      function armBubble(field) {
+        clearTimeout(bubbleTimers.get(field));
+        bubbleTimers.set(field, setTimeout(() => hideBubble(field), ASSISTANT_BUBBLE_LINGER_MS));
+      }
+
+      function showBubble(field, message) {
+        const bubble = bubbleFor(field);
+        if (!bubble) return;
+        bubble.textContent = message;
+        bubble.hidden = false;
+        if (hoveredFields.has(field)) clearTimeout(bubbleTimers.get(field));
+        else armBubble(field);
+      }
+
+      function render() {
+        const current = state.settings;
+        const ready = state.loaded && Boolean(current);
+        const provider = ready ? current.provider : 'workbuddy';
+        toggle.checked = ready && current.enabled === true;
+        // 后台未开启时不能启用；已启用的仍可取消
+        toggle.disabled = !ready || state.toggling || (!current.backgroundActive && !current.enabled);
+        enabledNote.hidden = !ready || current.backgroundActive === true;
+        providerSelect.disabled = !ready;
+        if (ready && !state.pending.has('provider') && state.savingField !== 'provider') providerSelect.value = provider;
+        providerRows.forEach((row) => { row.hidden = row.dataset.providerRow !== provider; });
+        settingInputs.forEach((input) => {
+          const field = input.dataset.field;
+          // 【新建会话】进行中不让再改指定会话：两者的先后以点击顺序为准
+          input.disabled = !ready || (field === 'workbuddySessionId' && state.sessionBusy);
+          if (!ready) return;
+          if (isNumberField(field)) input.placeholder = String(current[field]);
+          // 正在编辑、等待保存或刚被清空的框不回填
+          if (host.ownerDocument.activeElement === input || state.pending.has(field) || state.savingField === field || state.cleared.has(field)) return;
+          input.value = String(current[field] === null || current[field] === undefined ? '' : current[field]);
+        });
+        const canStoreKey = ready && current.encryptionAvailable === true;
+        keyInput.disabled = !canStoreKey || state.keyBusy;
+        keyInput.placeholder = !ready ? '' : (!canStoreKey ? '系统加密不可用，无法保存' : (current.hasGatewayApiKey ? '已设置，填写新值可替换' : '未设置'));
+        clearKeyButton.hidden = !ready || current.hasGatewayApiKey !== true;
+        clearKeyButton.disabled = state.keyBusy;
+        newSessionButton.disabled = !ready || state.sessionBusy;
+      }
+
+      // Main 的成功与失败结果都带着当前实际设置；系统异常的结果不带，保持原样。
+      function adopt(result) {
+        if (result && typeof result.enabled === 'boolean' && result.limits) state.settings = result;
+      }
+
+      async function loadModels() {
+        let models = [];
+        try {
+          const result = await requireAssistantApi('listModels').listModels();
+          if (result && result.status === 'success' && Array.isArray(result.models)) models = result.models;
+        } catch (_error) {
+          // 建议项读不到不影响手动填写
+        }
+        if (!alive()) return;
+        modelOptions.textContent = '';
+        models.forEach((model) => {
+          if (!model || !model.id) return;
+          const option = host.ownerDocument.createElement('option');
+          option.value = String(model.id);
+          if (model.name && model.name !== model.id) option.label = String(model.name);
+          modelOptions.appendChild(option);
+        });
+      }
+
+      async function loadSettings() {
+        const requestId = ++state.requestId;
+        try {
+          const result = await requireAssistantApi('getSettings').getSettings();
+          if (!alive() || requestId !== state.requestId) return;
+          if (!result || result.status !== 'success') throw new Error((result && result.message) || '读取 AI助手 设置失败');
+          adopt(result);
+          state.loaded = Boolean(state.settings);
+          state.cleared.clear();
+          showFeedback('');
+        } catch (error) {
+          if (!alive() || requestId !== state.requestId) return;
+          showFeedback(errorText(error, '读取 AI助手 设置失败'), 'error');
+        }
+        render();
+      }
+
+      function rejectField(field, message) {
+        const input = settingInputs.find((item) => item.dataset.field === field);
+        if (!input && field !== 'gatewayApiKey') {
+          showFeedback(message, 'error');
+          return;
+        }
+        if (input && isNumberField(field)) {
+          state.cleared.add(field);
+          input.value = '';
+        }
+        showBubble(field, message);
+      }
+
+      async function drainSaves() {
+        while (state.pending.size && !state.destroyed) {
+          const [field, value] = state.pending.entries().next().value;
+          state.pending.delete(field);
+          state.savingField = field;
+          state.requestId += 1;
+          let result = null;
+          let failure = '';
+          try {
+            result = await requireAssistantApi('saveSettings').saveSettings({ patch: { [field]: value } });
+            if (!result || result.status !== 'success') failure = (result && result.message) || '保存 AI助手 设置失败';
+          } catch (error) {
+            failure = errorText(error, '保存 AI助手 设置失败');
+          }
+          state.savingField = '';
+          if (!alive()) return;
+          if (failure && field === 'gatewayBaseUrl') state.urlSaveFailures += 1;
+          adopt(result);
+          if (!failure) showFeedback('');
+          else if (result && result.field === field) rejectField(field, failure);
+          else showFeedback(failure, 'error');
+          render();
+          // 接口地址换到了另一个服务：Main 已清除原来的 API Key，在 Key 一栏说明
+          if (!failure && result && result.gatewayKeyCleared === true) {
+            showBubble('gatewayApiKey', '接口地址已更换，原 API Key 已清除，请重新填写');
+          }
+        }
+      }
+
+      function queueSave(field, value) {
+        if (!state.loaded) return;
+        state.pending.set(field, value);
+        if (!state.saveLoop) {
+          state.saveLoop = drainSaves().finally(() => {
+            state.saveLoop = null;
+            if (alive()) render();
+          });
+        }
+      }
+
+      function commitInput(input) {
+        if (!state.loaded) return;
+        const field = input.dataset.field;
+        hideBubble(field);
+        if (!isNumberField(field)) {
+          queueSave(field, input.value.trim());
+          return;
+        }
+        const limit = state.settings.limits[field];
+        const text = input.value.trim();
+        const value = /^\d{1,6}$/.test(text) ? Number(text) : NaN;
+        if (!Number.isInteger(value) || value < limit.min || value > limit.max) {
+          rejectField(field, `请输入 ${limit.min}–${limit.max} 的整数`);
+          return;
+        }
+        state.cleared.delete(field);
+        queueSave(field, value);
+      }
+
+      async function saveEnabled() {
+        if (!state.loaded || state.toggling) {
+          render();
+          return;
+        }
+        const wanted = toggle.checked;
+        state.toggling = true;
+        state.requestId += 1;
+        render();
+        toggle.checked = wanted;
+        let result = null;
+        let failure = '';
+        try {
+          result = await requireAssistantApi('setEnabled').setEnabled(wanted);
+          if (!result || result.status !== 'success') failure = (result && result.message) || '保存 AI助手 启用状态失败';
+        } catch (error) {
+          failure = errorText(error, '保存 AI助手 启用状态失败');
+        }
+        state.toggling = false;
+        if (!alive()) return;
+        adopt(result);
+        showFeedback(failure, 'error');
+        render();
+      }
+
+      function currentKeyBinding() {
+        const urlInput = settingInputs.find((item) => item.dataset.field === 'gatewayBaseUrl');
+        return { baseUrl: urlInput ? urlInput.value.trim() : '', failures: state.urlSaveFailures };
+      }
+
+      async function saveKey(apiKey) {
+        if (!state.loaded || state.keyBusy) return;
+        hideBubble('gatewayApiKey');
+        state.keyBusy = true;
+        // 这个 Key 属于用户开始填写它时页面上的那个接口地址（没有记录时取此刻的）；之后地址框被恢复成别的值也不改变归属
+        const binding = state.keyBinding || currentKeyBinding();
+        state.keyBinding = null;
+        render();
+        // 先等排队中的保存（可能正是刚改的接口地址）落定
+        const urlFailuresBefore = binding.failures;
+        while (state.saveLoop) {
+          try {
+            await state.saveLoop;
+          } catch (_error) {
+            // 保存队列的失败已各自提示
+          }
+        }
+        if (!alive()) return;
+        if (apiKey && state.urlSaveFailures !== urlFailuresBefore) {
+          // 刚改的接口地址没保存成：这个 Key 是给新地址的，不能记到原地址名下
+          state.keyBusy = false;
+          keyInput.value = '';
+          render();
+          showBubble('gatewayApiKey', '接口地址未保存，API Key 也未保存；请先确认接口地址');
+          return;
+        }
+        state.requestId += 1;
+        let result = null;
+        let failure = '';
+        try {
+          // 连同填写时页面上的接口地址一起交给 Main 核对：它与已保存的地址不是同一个服务就不保存
+          result = await requireAssistantApi('setGatewayKey').setGatewayKey({ apiKey, baseUrl: binding.baseUrl });
+          if (!result || result.status !== 'success') failure = (result && result.message) || '保存 API Key 失败';
+        } catch (error) {
+          failure = errorText(error, '保存 API Key 失败');
+        }
+        state.keyBusy = false;
+        if (!alive()) return;
+        // 不论成败都不把填过的 Key 留在页面上
+        keyInput.value = '';
+        adopt(result);
+        if (!failure) showFeedback('');
+        else if (result && result.field === 'gatewayApiKey') rejectField('gatewayApiKey', failure);
+        else showFeedback(failure, 'error');
+        render();
+      }
+
+      async function newSession() {
+        if (!state.loaded || state.sessionBusy) return;
+        state.sessionBusy = true;
+        state.pending.delete('workbuddySessionId');
+        render();
+        // 已经发出去的会话 ID 保存撤不回来：等它落定再新建，否则它可能晚于新建写回原来的 ID
+        while (state.saveLoop) {
+          try {
+            await state.saveLoop;
+          } catch (_error) {
+            // 保存队列的失败已各自提示
+          }
+        }
+        if (!alive()) return;
+        state.requestId += 1;
+        let result = null;
+        let failure = '';
+        try {
+          result = await requireAssistantApi('newSession').newSession();
+          if (!result || result.status !== 'success') failure = (result && result.message) || '新建会话失败';
+        } catch (error) {
+          failure = errorText(error, '新建会话失败');
+        }
+        state.sessionBusy = false;
+        if (!alive()) return;
+        adopt(result);
+        if (failure) showFeedback(failure, 'error');
+        else showFeedback('已清空指定会话，下次对话时自动新建', 'success');
+        render();
+      }
+
+      toggle.addEventListener('change', () => { saveEnabled(); });
+      providerSelect.addEventListener('change', () => { queueSave('provider', providerSelect.value); });
+      newSessionButton.addEventListener('click', () => { newSession(); });
+      clearKeyButton.addEventListener('click', () => { saveKey(''); });
+      keyInput.addEventListener('change', () => {
+        if (keyInput.value.trim()) saveKey(keyInput.value.trim());
+      });
+      keyInput.addEventListener('input', () => {
+        if (!keyInput.value) state.keyBinding = null;
+        else if (!state.keyBinding) state.keyBinding = currentKeyBinding();
+      });
+      settingInputs.concat(keyInput).forEach((input) => {
+        const field = input.dataset.field;
+        input.addEventListener('input', () => {
+          state.cleared.delete(field);
+          hideBubble(field);
+        });
+        input.addEventListener('mouseenter', () => {
+          hoveredFields.add(field);
+          clearTimeout(bubbleTimers.get(field));
+        });
+        input.addEventListener('mouseleave', () => {
+          hoveredFields.delete(field);
+          const bubble = bubbleFor(field);
+          if (bubble && !bubble.hidden) armBubble(field);
+        });
+      });
+      settingInputs.forEach((input) => {
+        input.addEventListener('change', () => { commitInput(input); });
+        // 回车等同于点框外
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && !event.isComposing) input.blur();
+        });
+        input.addEventListener('blur', () => { if (alive()) render(); });
+      });
+      render();
+
+      function enter() {
+        if (state.destroyed || state.loading || state.toggling || state.saveLoop || state.keyBusy || state.sessionBusy) return state.loading;
+        state.loading = loadSettings().finally(() => { state.loading = null; });
+        loadModels();
+        return state.loading;
+      }
+
+      // 启用状态可以在托盘里改，会话 ID 会在浮窗首次对话后自动填回：这些都发生在本窗口之外。
+      // 回到本窗口时重读一次（正在编辑、等待保存的框照旧不回填）。
+      const view = host.ownerDocument.defaultView;
+      const onWindowFocus = () => {
+        if (alive() && state.loaded && host.getClientRects().length > 0) enter();
+      };
+      if (view) view.addEventListener('focus', onWindowFocus);
+
+      return Object.freeze({
+        enter,
+        isBusy: () => state.toggling || state.keyBusy || state.sessionBusy || Boolean(state.saveLoop) || state.pending.size > 0,
+        destroy() {
+          if (state.destroyed) return;
+          state.destroyed = true;
+          state.requestId += 1;
+          if (view) view.removeEventListener('focus', onWindowFocus);
+          bubbleTimers.forEach((timer) => clearTimeout(timer));
+          bubbleTimers.clear();
+        }
+      });
+    }
+
     function mountAiSettings(pane, { getParentHandle }) {
       const state = { enabled: false, loaded: false, loading: null, saving: false, requestId: 0, destroyed: false };
 
@@ -245,6 +704,7 @@
               <button class="secondary-btn small" type="button" data-action="manage-automation-bindings">维护</button>
             </div>
           </div>
+          <div data-role="ai-assistant-section"></div>
         </div>`;
 
       const toggle = pane.querySelector('[data-role="automation-enabled"]');
@@ -255,6 +715,10 @@
       const bindingsButton = pane.querySelector('[data-action="manage-automation-bindings"]');
 
       const alive = () => !state.destroyed && pane.isConnected;
+      // v3.2.26：「AI助手」一节；未装配其接口时不显示
+      const assistantSection = assistantApi
+        ? mountAssistantSection(pane.querySelector('[data-role="ai-assistant-section"]'), { paneAlive: () => pane.isConnected })
+        : null;
 
       function showFeedback(message, tone = 'info') {
         const text = String(message || '').trim();
@@ -345,16 +809,19 @@
       return Object.freeze({
         // 每次进入本页都重新读取启用状态（余额文件无法还原时 Main 会自行停用）。
         enter() {
-          if (state.destroyed || state.saving || state.loading) return state.loading;
-          state.loading = loadSettings().finally(() => { state.loading = null; });
-          return state.loading;
+          if (state.destroyed) return state.loading;
+          // 「AI助手」一节每次进入也重新读取（后台是否开启可能已在 通用设置 里改过）
+          const assistantLoading = assistantSection ? assistantSection.enter() : null;
+          if (!state.saving && !state.loading) state.loading = loadSettings().finally(() => { state.loading = null; });
+          return Promise.all([state.loading, assistantLoading]);
         },
         leave() {},
-        isBusy: () => state.saving,
+        isBusy: () => state.saving || Boolean(assistantSection && assistantSection.isBusy()),
         destroy() {
           if (state.destroyed) return;
           state.destroyed = true;
           state.requestId += 1;
+          if (assistantSection) assistantSection.destroy();
         }
       });
     }

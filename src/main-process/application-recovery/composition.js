@@ -3,7 +3,7 @@
 const { createApplicationRecoveryCoordinator } = require('./coordinator');
 
 const RECOVERY_PARTICIPANT_ORDER = Object.freeze([
-  'platform-scan', 'pre-fund-runs', 'position', 'toolbox-vcc-publications',
+  'platform-scan', 'pre-fund-runs', 'toolbox-vcc-publications',
   'vcc-import-terminal', 'vcc-import-lineage'
 ]);
 
@@ -49,12 +49,12 @@ function createPlatformScanParticipant() {
 //   伪造的参与者拿不到登记过的 preflight，绑定时失败关闭。
 const platformScanBindings = new WeakMap();
 
-function createApplicationRecoveryParticipants({ recoverPreFundRuns, recoverPosition,
+// v3.2.26：平盘恢复参与者随平盘后端清空移除；其遗留存档现场由存档中心按通用路径收口。
+function createApplicationRecoveryParticipants({ recoverPreFundRuns,
   recoverToolboxVccPublications, recoverVccImportTerminal, reconcileVccImportLineage }) {
   // 顺序是启动合同，不由模块加载或对象枚举顺序推断。
   const owners = [
     ['pre-fund-runs', 'Pre-fund runs', recoverPreFundRuns],
-    ['position', 'Position', recoverPosition],
     ['toolbox-vcc-publications', 'Toolbox/VCC output publications', recoverToolboxVccPublications],
     ['vcc-import-terminal', 'VCC import terminal', recoverVccImportTerminal]
   ];

@@ -16,7 +16,7 @@ const {
   reopenRecoveredFileTaskOwner,
   stableSerialize
 } = require('./archive-terminal-completion');
-const { isRetiredModuleId, retiredModuleExclusionSql } = require('./retired-modules');
+const { isRetiredModuleId, retiredModuleExclusionSql, archiveHiddenModuleExclusionSql } = require('./retired-modules');
 
 // 存档中心只在主库保存轻量元数据：
 //   archive_batches   一次业务操作对应的本地日期流水批次；
@@ -74,10 +74,12 @@ const ARCHIVE_STORAGE_ROOT_SETTING_KEY = 'archive_center_storage_root';
 // v3.2.20：已下线模块的批次不在存档中心展示（列表、搜索、统计、打开与删除入口），也不参与启动扫尾；
 //   已结束的批次照常按生成时记录的保留期参与到期清理（用户 2026-11-18 决定），仍为 reserved/running 的旧版现场不清理。
 const RETIRED_BATCH_EXCLUSION_SQL = retiredModuleExclusionSql('b.module_id');
+// v3.2.26：后端清空的平盘批次同样不在存档中心展示（存档隐藏 = 已下线 + 后端清空），但只影响可见性：
+//   启动扫尾、到期清理闸门与待存档附件收口仍只跳过已下线模块，平盘的进行中现场按通用路径收口。
 const VISIBLE_BATCH_PREDICATE_SQL = `(EXISTS (
   SELECT 1 FROM archive_artifacts visible_artifact
   WHERE visible_artifact.batch_id = b.id
-) AND ${RETIRED_BATCH_EXCLUSION_SQL})`;
+) AND ${archiveHiddenModuleExclusionSql('b.module_id')})`;
 const SPLIT_DIRECTORY_REPAIR_TYPE = 'split-directory-artifact-v1';
 const SPLIT_DIRECTORY_REPAIR_BATCH_NUMBERS = Object.freeze([
   '2026-08-13-017',

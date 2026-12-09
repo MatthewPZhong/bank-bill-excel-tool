@@ -29,6 +29,7 @@
     let snapshot = {
       darkModeSchedule: { ...shared.DEFAULT_DARK_MODE_SCHEDULE },
       darkModeLightness: shared.DEFAULT_DARK_MODE_LIGHTNESS,
+      dynamicBackgroundEnabled: shared.DEFAULT_DYNAMIC_BACKGROUND_ENABLED,
       // 调节页预览值；非 null 时强制深色，不改变已保存快照。
       previewLightness: null,
       effectiveTheme: document?.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
@@ -58,17 +59,23 @@
         || !['light', 'dark'].includes(next.effectiveTheme)) return false;
       let schedule;
       let lightness;
+      let dynamicBackgroundEnabled;
       try {
         schedule = shared.validateDarkModeSchedule(next.darkModeSchedule);
         // 未携带深浅度的快照保留当前值；携带时必须合法，不能把坏值拼进主题。
         lightness = next.darkModeLightness === undefined
           ? snapshot.darkModeLightness : shared.validateDarkModeLightness(next.darkModeLightness);
+        // 动态背景开关同理：缺省沿用当前值，携带时必须是布尔值。
+        dynamicBackgroundEnabled = next.dynamicBackgroundEnabled === undefined
+          ? snapshot.dynamicBackgroundEnabled
+          : shared.validateDynamicBackgroundEnabled(next.dynamicBackgroundEnabled);
       } catch (_error) { return false; }
       if (!schedule.enabled && next.effectiveTheme !== 'light') return false;
       snapshot = {
         ...snapshot,
         darkModeSchedule: schedule,
         darkModeLightness: lightness,
+        dynamicBackgroundEnabled,
         effectiveTheme: next.effectiveTheme,
         themeRevision: next.themeRevision,
         ready: true
@@ -114,6 +121,10 @@
         if (disposed || snapshot.saving) throw new Error('设置正在保存，请稍后再试');
         return persist('setDarkModeLightness', shared.validateDarkModeLightness(lightness), '深浅度保存失败');
       },
+      async saveDynamicBackground(enabled) {
+        if (disposed || snapshot.saving) throw new Error('设置正在保存，请稍后再试');
+        return persist('setDynamicBackground', shared.validateDynamicBackgroundEnabled(enabled), '动态背景特效保存失败');
+      },
       startPreview() {
         if (!snapshot.ready) throw new Error('外观设置尚未加载完成');
         return setPreview(snapshot.previewLightness ?? snapshot.darkModeLightness);
@@ -145,6 +156,11 @@
             <span class="appearance-lightness-label">深浅度调节</span>
             <button class="secondary-btn small" data-role="dark-mode-lightness-adjust" type="button">调节</button>
           </div>
+          <div class="appearance-enable-row">
+            <label for="dynamicBackgroundEnabled"><strong>动态背景特效</strong></label>
+            <input id="dynamicBackgroundEnabled" data-role="dark-mode-dynamic-background" type="checkbox" role="switch" aria-label="动态背景特效" />
+          </div>
+          <p class="appearance-hint">仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。</p>
         </fieldset>
         <p class="appearance-feedback" data-role="dark-mode-feedback" role="alert" hidden></p>
       </div>`;
@@ -153,6 +169,7 @@
     const end = host.querySelector('[data-role="dark-mode-end"]');
     const feedback = host.querySelector('[data-role="dark-mode-feedback"]');
     const adjust = host.querySelector('[data-role="dark-mode-lightness-adjust"]');
+    const dynamicBackground = host.querySelector('[data-role="dark-mode-dynamic-background"]');
     const fields = host.querySelector('fieldset');
     const inputs = new Map([[enabled, 'enabled'], [start, 'startTime'], [end, 'endTime']]);
     const dirty = new Map();
@@ -160,6 +177,16 @@
     let saveRequested = false;
     let saveLoop = null;
     let destroyed = false;
+    // 动态背景开关单独保存：null 表示没有待提交的值；保存循环期间不按快照回写勾选状态。
+    // dynamicBusy 须在发起保存前置位：控制器在保存开始时就会同步通知 render。
+    let dynamicWanted = null;
+    let dynamicBusy = false;
+    let dynamicLoop = null;
+    // 定时设置与动态背景共用控制器的单次保存：一方请求在途时另一方等它结束再发，编辑不丢。
+    // 在途标记只在真正发出请求的那一段置位，检查到发出之间没有 await，两个循环不会同时发出。
+    let scheduleInFlight = null;
+    let dynamicInFlight = null;
+    const settled = (request) => request.then(() => {}, () => {});
     function render(snapshot) {
       if (destroyed) return;
       // 原生 time 每输入一位就可能触发 change；禁用或重写活动框会丢失分段输入状态。
@@ -167,6 +194,7 @@
       // 调节页由设置弹窗叠层打开；无宿主或保存中不可打开。
       adjust.disabled = typeof openLayer !== 'function' || snapshot.saving;
       if (!dirty.has('enabled')) enabled.checked = snapshot.darkModeSchedule.enabled;
+      if (!dynamicBusy) dynamicBackground.checked = snapshot.dynamicBackgroundEnabled;
       for (const input of [start, end]) {
         const field = inputs.get(input);
         if (!dirty.has(field) && host.ownerDocument.activeElement !== input
@@ -181,6 +209,8 @@
     }
     async function drainSaves() {
       while (saveRequested && !destroyed) {
+        while (dynamicInFlight) await dynamicInFlight;
+        if (destroyed) return;
         saveRequested = false;
         const submitted = new Map(dirty);
         const next = { ...controller.getSnapshot().darkModeSchedule };
@@ -206,17 +236,34 @@
           showError(error);
           return;
         }
+        const request = controller.save(next);
+        scheduleInFlight = settled(request);
         try {
-          await controller.save(next);
+          await request;
         } catch (error) {
           if (!destroyed) showError(error);
         } finally {
+          scheduleInFlight = null;
           // 回包只能结算本次捕获的编辑；保存期间的新输入仍由下一次请求处理。
           for (const [field, revision] of submitted) {
             if (dirty.get(field) === revision) dirty.delete(field);
           }
           render(controller.getSnapshot());
         }
+      }
+    }
+    // 校验没通过、还留在输入框里的时段草稿对应的错误；没有这样的草稿时返回 null。
+    function draftError() {
+      if (saveLoop || dirty.size === 0 || (dirty.has('enabled') && !enabled.checked)) return null;
+      const next = { ...controller.getSnapshot().darkModeSchedule };
+      if (dirty.has('enabled')) next.enabled = enabled.checked;
+      if (dirty.has('startTime')) next.startTime = start.value;
+      if (dirty.has('endTime')) next.endTime = end.value;
+      try {
+        shared.validateDarkModeSchedule(next);
+        return null;
+      } catch (error) {
+        return error;
       }
     }
     function markDirty(input) { dirty.set(inputs.get(input), ++editRevision); }
@@ -234,6 +281,43 @@
       input.addEventListener('change', submit);
     }
     for (const input of [start, end]) input.addEventListener('blur', () => render(controller.getSnapshot()));
+    async function drainDynamicBackground() {
+      // 连续切换只保存最后一次的值；失败后由收尾的 render 按已保存快照复位。
+      while (dynamicWanted !== null && !destroyed) {
+        while (scheduleInFlight) await scheduleInFlight;
+        if (destroyed || dynamicWanted === null) return;
+        const wanted = dynamicWanted;
+        dynamicWanted = null;
+        // 最终选择与已保存值相同（如保存途中又切回去）就不再写库。
+        if (wanted === controller.getSnapshot().dynamicBackgroundEnabled) continue;
+        const request = controller.saveDynamicBackground(wanted);
+        dynamicInFlight = settled(request);
+        try {
+          await request;
+        } catch (error) {
+          if (!destroyed) showError(error);
+        } finally {
+          dynamicInFlight = null;
+        }
+      }
+    }
+    dynamicBackground.addEventListener('change', () => {
+      if (destroyed) return undefined;
+      // 新的操作清掉上一次保存失败的提示；仍未改对的时段草稿不归这个开关管，它的错误要留着。
+      feedback.hidden = true;
+      const pending = draftError();
+      if (pending) showError(pending);
+      dynamicWanted = dynamicBackground.checked;
+      if (!dynamicBusy) {
+        dynamicBusy = true;
+        dynamicLoop = drainDynamicBackground().finally(() => {
+          dynamicBusy = false;
+          dynamicLoop = null;
+          render(controller.getSnapshot());
+        });
+      }
+      return dynamicLoop;
+    });
     adjust.addEventListener('click', () => {
       const snapshot = controller.getSnapshot();
       if (destroyed || adjust.disabled || !snapshot.ready || snapshot.saving) return;

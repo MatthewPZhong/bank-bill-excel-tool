@@ -21,6 +21,7 @@ const owner = {
   }
 };
 
+// v3.2.26 平盘后端清空：本文件的 afterTerminal 样例 route 由 position-reconciliation 改为仍在的 pre-fund-run。
 function createFixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-delete-owner-proof-'));
   const db = new DatabaseSync(path.join(directory, 'archive.sqlite'));
@@ -46,14 +47,14 @@ function createFixture(t) {
 test('原 owner 收口凭证持久化完整身份，异终态和异 afterTerminal 不可覆盖', (t) => {
   const { db, repository, archiveInstanceId } = createFixture(t);
   const payload = { owner, archiveInstanceId, terminalStatus: 'cancelled',
-    afterTerminal: { route: 'position-reconciliation', operationToken: 'completed-original' } };
+    afterTerminal: { route: 'pre-fund-run', taskRunId: 'completed-original' } };
   repository.recordOwnerTerminalCompletion(payload);
   const reopenedRepository = createArchiveRepository(db);
   assert.deepEqual(reopenedRepository.getOwnerTerminalCompletion(owner).owner, owner);
   assert.throws(() => repository.recordOwnerTerminalCompletion({ ...payload, terminalStatus: 'succeeded' }),
     { code: 'ARCHIVE_OWNER_COMPLETION_CONFLICT' });
   assert.throws(() => repository.recordOwnerTerminalCompletion({ ...payload,
-    afterTerminal: { route: 'position-reconciliation', operationToken: 'different-owner' } }),
+    afterTerminal: { route: 'pre-fund-run', taskRunId: 'different-owner' } }),
   { code: 'ARCHIVE_OWNER_COMPLETION_CONFLICT' });
   assert.equal(repository.getOwnerTerminalCompletion({ ...owner,
     batchContext: { ...owner.batchContext, taskRunId: 'different-task' } }), null);
@@ -64,7 +65,7 @@ test('已删 File Task 仅在实例、完整 owner、终态和后处理证明匹
     await t.test(mode, async (t) => {
       const fixture = createFixture(t);
       const { controller, repository, archiveInstanceId, outboxStore } = fixture;
-      const afterTerminal = { route: 'position-reconciliation', operationToken: 'completed-original' };
+      const afterTerminal = { route: 'pre-fund-run', taskRunId: 'completed-original' };
       if (mode !== 'missing-proof') repository.recordOwnerTerminalCompletion({ owner, archiveInstanceId,
         terminalStatus: 'cancelled', afterTerminal });
       repository.getDeletionReceipt = () => mode === 'pending-cleanup' ? null : ({
@@ -74,7 +75,7 @@ test('已删 File Task 仅在实例、完整 owner、终态和后处理证明匹
       controller.persistTaskTerminalIntent({ owner, terminalOutcome: {
         taskStatus: mode === 'different-status' ? 'succeeded' : 'cancelled',
         afterTerminal: mode === 'different-route'
-          ? { ...afterTerminal, operationToken: 'different-original' } : afterTerminal
+          ? { ...afterTerminal, taskRunId: 'different-original' } : afterTerminal
       } });
       const result = await controller.flushOutbox();
       const expected = mode === 'complete' || mode === 'pending-cleanup';
@@ -92,7 +93,7 @@ test('终态已写但原 afterTerminal 失败时不记录收口证明、不 ACK'
   controller.service.finishFileTask = async () => ({ ok: true, batch: { id: 3 } });
   controller.onTerminalIntentFlushed = async () => { throw new Error('原恢复尚未完成'); };
   controller.persistTaskTerminalIntent({ owner, terminalOutcome: { taskStatus: 'cancelled',
-    afterTerminal: { route: 'position-reconciliation', operationToken: 'completed-original' } } });
+    afterTerminal: { route: 'pre-fund-run', taskRunId: 'completed-original' } } });
   assert.equal((await controller.flushOutbox()).remaining, 1);
   assert.equal(repository.getOwnerTerminalCompletion(owner), null);
   controller.onTerminalIntentFlushed = async () => {};
@@ -236,7 +237,7 @@ test('artifact 未耐久时 eager/deferred 都保留原后处理责任，具备�
           taskRunId: 'delayed-file-task', operationKey: 'delayed-file-operation',
           filePlanResolver: () => initialPlan,
           ...(afterTerminalMode === 'none' ? {} : { afterTerminal: async () => { callbackCalls += 1; } }),
-          ...(afterTerminalMode === 'routed' ? { afterTerminalIntent: { route: 'position-reconciliation', operationToken: 'original-route' } } : {}),
+          ...(afterTerminalMode === 'routed' ? { afterTerminalIntent: { route: 'pre-fund-run', taskRunId: 'original-route' } } : {}),
           execute: async (context, controls) => {
             batchContext = allocation === 'eager' ? context
               : await controls.ensureFileBatch(artifactManifestFromFilePlan(eagerPlan));
@@ -325,7 +326,7 @@ test('工具箱真实发布恢复在清理完成后记录 owner 凭证，凭证�
       publishPreparedToolboxPublication(prepared);
       const fullOwner = { version: 1, kind: 'file-batch', batchContext };
       const routed = interruption === 'routed-outbox' || interruption === 'routed-proof';
-      const afterTerminalRoute = { route: 'position-reconciliation', operationToken: 'original-owner-route' };
+      const afterTerminalRoute = { route: 'pre-fund-run', taskRunId: 'original-owner-route' };
       let routedCalls = 0;
       if (routed) {
         controller.onTerminalIntentFlushed = async () => { routedCalls += 1; };
@@ -430,6 +431,7 @@ test('publication owner 仅匹配 Main 登记的精确 taskKey/moduleId，不认
     assert.equal(isPublicationOnlyFileTask({ taskKey, moduleId: 'different-owner' }), false, taskKey);
   }
   assert.equal(isPublicationOnlyFileTask({ taskKey: 'vccFinancialOp:export:unknown', moduleId: 'vcc-financial-op' }), false);
+  // v3.2.26 平盘后端清空：该任务已不再登记；升级前遗留的平盘批次仍不得被认作 publication owner。
   assert.equal(isPublicationOnlyFileTask({ taskKey: 'position-reconciliation:source:export-anomaly',
     moduleId: 'position-reconciliation-process' }), false);
   assert.equal(isPublicationOnlyFileTask(), false);

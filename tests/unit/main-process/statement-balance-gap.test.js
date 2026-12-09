@@ -1173,6 +1173,7 @@ test('主进程：按文件名映射补录时，各组输出名称拼上账号�
       formatBalanceGapLine: () => '',
       regenerateVirtualTemplateBalanceFromSession: () => { calls.regenerate += 1; return { needsSeed: false, generatedFiles: {} }; },
       appendActivityLogEntry: () => {},
+      capturePendingManualBalance: () => () => {},
       clearPendingManualBalancePrompt: () => { calls.cleared += 1; },
       createErrorResult: (payload) => ({ status: 'error', ...payload })
     });
@@ -1202,6 +1203,7 @@ test('主进程：按文件名映射补录时，会话里的模板与库里的�
     writeManualBalanceSeedPlan: () => { calls.seed += 1; },
     regenerateVirtualTemplateBalanceFromSession: () => { calls.regenerate += 1; return { needsSeed: false, generatedFiles: {} }; },
     appendActivityLogEntry: () => {},
+    capturePendingManualBalance: () => () => {},
     clearPendingManualBalancePrompt: () => { calls.cleared += 1; },
     createErrorResult: (payload) => ({ status: 'error', ...payload })
   });
@@ -1276,7 +1278,10 @@ function loadGenerationWrappers(database, calls) {
     generateStatementFiles: () => { calls.generate += 1; return {}; },
     generateFilesFromRememberedContext: () => { calls.remembered += 1; return {}; }
   };
-  const deps = [['assertGenerationOutputNameUnique', 'statementGenerationHelpers'], [assertGenerationOutputNameUnique, statementGenerationHelpers]];
+  const deps = [
+    ['assertGenerationOutputNameUnique', 'assertSingleDateBankUnchanged', 'statementGenerationHelpers'],
+    [assertGenerationOutputNameUnique, () => {}, statementGenerationHelpers]
+  ];
   return {
     assertGenerationOutputNameUnique,
     generateStatementFiles: loadMainFunction('generateStatementFiles', ...deps),
@@ -1319,6 +1324,7 @@ test('主进程：指定模板补录时记下的模板与库里渠道的输出�
       writeManualBalanceSeedPlan: () => { calls.seed += 1; },
       generateFilesFromRememberedContext: () => { calls.generate += 1; return {}; },
       appendActivityLogEntry: () => {},
+      capturePendingManualBalance: () => () => {},
       clearPendingManualBalancePrompt: () => {},
       createErrorResult: (payload) => ({ status: 'error', ...payload })
     });
@@ -1369,6 +1375,7 @@ test('主进程：指定模板导入时模板与库里渠道的输出名称相�
       fileImportInProgress: false,
       bindStatementImportPreparedToFileEvidence: (prepared) => prepared,
       isFilenameMappingMode: () => false,
+      capturePendingManualBalance: () => () => {},
       clearPendingManualBalancePrompt: () => {},
       clearPendingBigAccountSelection: () => {},
       // v3.2.19：执行阶段清除待确认的重复账单；业务入口的配置核对（本用例的 prepared 没有核对函数，放行）

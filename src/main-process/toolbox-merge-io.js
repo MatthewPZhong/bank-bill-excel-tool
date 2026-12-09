@@ -23,7 +23,7 @@ const {
   TOOLBOX_SHEET_STRATEGIES,
   streamToolboxTables
 } = require('./toolbox-format-io');
-const { createToolboxOutputWriter } = require('./toolbox-output-writer');
+const { createOutputBackpressureHook, createToolboxOutputWriter } = require('./toolbox-output-writer');
 
 class ToolboxMergePublishError extends Error {
   constructor(message, detailLines = []) {
@@ -210,6 +210,7 @@ async function streamMergeInputFile(filePath, options = {}) {
     strategy: TOOLBOX_SHEET_STRATEGIES.MERGE,
     sourceRegistryResolver: options.sourceRegistryResolver,
     cancelToken: options.cancelToken || null,
+    ...(typeof options.afterBatch === 'function' ? { afterBatch: options.afterBatch } : {}),
     onHeader: (headerInfo) => {
       if (!onSheetHeader) return;
       onSheetHeader({
@@ -237,6 +238,8 @@ async function mergeToolboxFilesToXlsx({
   sheetBaseName = 'COMMON',
   maxRowsPerSheet,
   cancelToken = null,
+  // 默认关闭，同线程调用方行为不变；后台任务开启后读取在批边界等待落盘追上。
+  outputBackpressure = false,
   writerFactory = createToolboxOutputWriter
 }) {
   const sources = Array.isArray(filePaths) ? filePaths.filter(Boolean) : [];
@@ -266,7 +269,8 @@ async function mergeToolboxFilesToXlsx({
         layoutBaseline: headerInfo.sheetMeta,
         sourceRegistryResolver,
         sheetBaseName,
-        maxRowsPerSheet
+        maxRowsPerSheet,
+        ...(outputBackpressure ? { outputBackpressure: true } : {})
       });
     } else {
       assertMergeHeadersIdentical(baseHeader, headerInfo);
@@ -287,6 +291,7 @@ async function mergeToolboxFilesToXlsx({
     emit.call(streamWriter, row);
   };
 
+  const afterBatch = createOutputBackpressureHook(() => (streamWriter ? [streamWriter] : []));
   try {
     for (const filePath of sources) {
       // eslint-disable-next-line no-await-in-loop
@@ -294,7 +299,8 @@ async function mergeToolboxFilesToXlsx({
         onSheetHeader,
         onDataRow,
         sourceRegistryResolver,
-        cancelToken
+        cancelToken,
+        ...(outputBackpressure ? { afterBatch } : {})
       });
       if (!summary || summary.nonEmptySheetCount === 0) {
         const sourceFile = path.basename(filePath);

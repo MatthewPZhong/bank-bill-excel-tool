@@ -527,6 +527,44 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       '导入文件中没有账号存在交易数据（「跨 Sheet 回填」跳过了1行，请点击状态框查看逐行原因）\n「a.xlsx」第4行，原因：来源 Sheet 中没有可配对的行'
     ]);
   });
+  // v3.2.26「单一日期文件过滤原始账单」：去掉的明细当场弹窗逐条列出；没有报错文件时点状态框可再看
+  await test('导入去掉旧日期明细：弹窗逐条列出，点状态框再看一次；有报错文件时状态框仍导出报错文件；离页期间返回的回到页面时弹出', async () => {
+    await setup();
+    const lines = "['a.xlsx 第 2 行，账户：A1（USD），日期：2026-12-01，收入 10','a.xlsx 第 3 行，账户：A1（USD），日期：2026-12-01，收入 5']";
+    const success = `{status:'success',message:'明细账单可导出；已去除旧日期明细 2 行',detailReady:true,balanceReady:true,singleDateDroppedRowCount:2,singleDateDroppedLines:${lines}}`;
+    const text = '以下旧日期明细所在日期的账单已经做过，已去除，请核对：\na.xlsx 第 2 行，账户：A1（USD），日期：2026-12-01，收入 10\na.xlsx 第 3 行，账户：A1（USD），日期：2026-12-01，收入 5';
+    await js(`statementFixture.next.import=${success};statementFixture.controller.commands.importFile()`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text]);
+    assert.equal(await js(`statementFixture.feedback.at(-1).options.detailAlertReady`), true);
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text, text]);
+    await js(`statementFixture.next.import={...${success},status:'warning',errorReportReady:true};statementFixture.controller.commands.importFile()`); await tick();
+    assert.equal(await js('statementFixture.alerts.length'), 3);
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.deepEqual(await js(`[statementFixture.alerts.length,statementFixture.calls.filter(call=>call.name==='error').length]`), [3, 1]);
+    await js(`statementFixture.next.import={status:'success',message:'明细账单可导出',detailReady:true,balanceReady:true};statementFixture.controller.commands.importFile()`); await tick();
+    assert.deepEqual(await js(`[statementFixture.alerts.length,statementFixture.feedback.at(-1).options.detailAlertReady]`), [3, false]);
+
+    await setup();
+    await js(`statementFixture.pending=statementFixture.defer();statementFixture.next.import=statementFixture.pending;
+      statementFixture.controller.commands.importFile();statementFixture.controller.leave();`);
+    await js(`statementFixture.pending.resolve(${success});`); await tick();
+    assert.equal(await js('statementFixture.alerts.length'), 0);
+    await js(`statementFixture.controller.enter();`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text]);
+    await js(`document.getElementById('statusBox').click()`); await tick();
+    assert.deepEqual(await js('statementFixture.alerts'), [text, text]);
+
+    // 有报错文件、或在等补录余额：点状态框看不到清单，回到页面时必须弹出
+    for (const extra of [`status:'warning',errorReportReady:true`, `status:'manual-balance-required',manualBalancePromptReady:true,manualBalancePrompt:{}`]) {
+      await setup();
+      await js(`statementFixture.pending=statementFixture.defer();statementFixture.next.import=statementFixture.pending;
+        statementFixture.controller.commands.importFile();statementFixture.controller.leave();`);
+      await js(`statementFixture.pending.resolve({...${success},${extra}});`); await tick();
+      await js(`statementFixture.controller.enter();`); await tick();
+      assert.deepEqual(await js('statementFixture.alerts'), [text], extra);
+    }
+  });
   await test('导入双击只有一个IPC，离页期间不渲染；重进消费真实在途结果且不新增sessionStatus', async () => {
     await setup();
     await js(`statementFixture.pending=statementFixture.defer();statementFixture.next.import=statementFixture.pending;document.getElementById('importFileBtn').click();document.getElementById('importFileBtn').click();statementFixture.controller.leave();`);

@@ -7,6 +7,9 @@ const { runMemoryActivity, sealMemoryActivityInventory } = activity;
 function ipcOwnsAdmission(channel, args) {
   if (channel === 'toolbox:split:read') return args[0]?.version === 2;
   if (channel === 'toolbox:split:read-values' || channel === 'toolbox:split:cancel-read') return true;
+  // v3.2.26 AI助手：发送立即返回受理结果，真正的重活动（WorkBuddy 子进程）在起进程前自行做内存准入并当场拒绝。
+  //   不能在这里等屏障：等待期间用户按 Esc 取消不到还没开始的这一轮，屏障放开后问题仍会被发出去。
+  if (channel === 'assistant-window:send') return true;
   return channel === 'toolbox:split:export' && args[0]?.mode === 'rows';
 }
 function isControlIpc(channel, args) {

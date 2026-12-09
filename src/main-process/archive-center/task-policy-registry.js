@@ -121,6 +121,43 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'template:save-feature-filters',
     kind: 'support-action',
     reason: 'statement-template-feature-filter'
+  }),
+  // v3.2.26 Amazon Inbounds单管理：原始表入库、制单 / 重新制单、删除原始表、回导关联表（仅主库写入，不产生文件）；
+  //   本批结果表、原始表另存为、数据管理各栏导出为用户另存的 Excel。选文件与比对见 staging-preflight-only。
+  Object.freeze({
+    channel: 'amazonInbounds:import:commit',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:run',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:delete-raw-file',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:link-import:commit',
+    kind: 'support-action',
+    reason: 'amazon-inbounds-data'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:export:result',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:save-raw-file',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'amazonInbounds:data:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -172,11 +209,6 @@ const NO_FILE_ACTION_CHANNELS = Object.freeze([
   'pre-fund-reconciliation:temp:delete',
   'pre-fund-reconciliation:temp:delete-by-date-range',
   'duplicate-inbound-match:run',
-  'position-reconciliation:bank:delete',
-  'position-reconciliation:mappings:save',
-  'position-reconciliation:run',
-  'position-reconciliation:run:confirm',
-  'position-reconciliation:source:delete',
   'bank-statement:run',
   'template:save-mappings'
 ]);
@@ -282,25 +314,6 @@ const RESERVE_CHANNELS_BY_SCOPE = Object.freeze({
     'duplicate-inbound-match:import-files',
     'duplicate-inbound-match:run'
   ]),
-  POSITION: Object.freeze([
-    'position-reconciliation:bank:apply-import',
-    'position-reconciliation:bank:delete',
-    'position-reconciliation:bank:export',
-    'position-reconciliation:mappings:save',
-    'position-reconciliation:run',
-    'position-reconciliation:run:confirm',
-    'position-reconciliation:run:export',
-    'position-reconciliation:run:export-filtered',
-    'position-reconciliation:run:import-result'
-  ]),
-  POSITIONLINK: Object.freeze([
-    'position-reconciliation:linked:export',
-    'position-reconciliation:raw:export',
-    'position-reconciliation:source:apply-import',
-    'position-reconciliation:source:delete',
-    'position-reconciliation:source:export-anomaly',
-    'position-reconciliation:source:prepare-import'
-  ]),
   TOOLBOX: Object.freeze([
     'toolbox:merge',
     'toolbox:split:export'
@@ -322,8 +335,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'archive-center:list-batches',
     'archive-center:list-delete-cleanup-jobs',
     'archive-center:prepare-delete-batch',
+    'ai-assistant:get-settings',
+    'ai-assistant:list-models',
+    'assistant-window:get-config',
     'automation:get-settings',
     'automation:list-bindings',
+    'general-settings:get',
     'balance-adjustment:list',
     'balance-seed:list',
     'bank-accounts:get-overview',
@@ -339,10 +356,6 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'linked-table:get-retention-settings',
     'linked-table:list',
     'linked-table:row-count',
-    'position-reconciliation:data-manager',
-    'position-reconciliation:linked-manager',
-    'position-reconciliation:mappings:list',
-    'position-reconciliation:status',
     'pre-fund-reconciliation:session-status',
     'pre-fund-reconciliation:temp:count-by-date-range',
     'pre-fund-reconciliation:temp:list',
@@ -372,7 +385,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:run:adjustment-options',
     'vccFinancialOp:run:archived-months',
     'vccFinancialOp:run:get',
-    'vccFinancialOp:run:latest-archived'
+    'vccFinancialOp:run:latest-archived',
+    'amazonInbounds:state',
+    'amazonInbounds:data:list-results',
+    'amazonInbounds:data:list-links',
+    'amazonInbounds:data:list-raw-files',
+    'amazonInbounds:data:get-raw-file'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -388,12 +406,15 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'bank-accounts:discard-import',
     'bank-accounts:prepare-import',
     'file:import-balance-seed-file',
-    'position-reconciliation:bank:prepare-import',
     'template-resources:discard-import',
     'template-resources:prepare-import',
     'template:discard-import',
     'template:prepare-import',
-    'template:preview-header-update'
+    'template:preview-header-update',
+    'amazonInbounds:import:prepare',
+    'amazonInbounds:import:discard',
+    'amazonInbounds:data:link-import:prepare',
+    'amazonInbounds:data:link-import:discard'
   ]),
   'preview-only': Object.freeze([
     'file:extract-big-account-order',
@@ -403,15 +424,14 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:data-manager:delete-preview',
     'vccFinancialOp:data-manager:export-preview',
     'vccFinancialOp:run:preflight',
-    'vccFinancialOp:run:unarchive-preview'
+    'vccFinancialOp:run:unarchive-preview',
+    'amazonInbounds:run:preflight'
   ]),
   'cancel-active-task': Object.freeze([
     'toolbox:split:cancel-read',
     'file:cancel-big-account-selection',
-    'position-reconciliation:bank:cancel-import',
-    'position-reconciliation:import:cancel',
-    'position-reconciliation:source:cancel-import',
-    'vccFinancialOp:task:cancel'
+    'vccFinancialOp:task:cancel',
+    'assistant-window:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',
@@ -430,8 +450,15 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'app-update:check-now',
     'app-update:restart-and-install',
     'app-update:set-enabled',
+    'ai-assistant:new-session',
+    'ai-assistant:save-settings',
+    'ai-assistant:set-enabled',
+    'ai-assistant:set-gateway-key',
+    'assistant-window:send',
     'automation:open-log',
     'automation:set-enabled',
+    'general-settings:set-background-enabled',
+    'general-settings:set-launch-at-login',
     'background:reset',
     'background:save',
     'linked-table:set-retention-days',
@@ -439,6 +466,7 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'settings:set-current-module',
     'settings:set-dark-mode-lightness',
     'settings:set-dark-mode-schedule',
+    'settings:set-dynamic-background',
     'settings:set-enabled-modules',
     'settings:set-recon-id-fix-bill-category',
     'window:close',

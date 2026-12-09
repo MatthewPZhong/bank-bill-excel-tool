@@ -121,6 +121,8 @@ function createJobRunner({
       event: '任务失败',
       details: [message, ...(taskError ? taskError.logLines : []), reportLine]
     });
+    (error && Array.isArray(error.attemptNotes) ? error.attemptNotes : [])
+      .forEach((note) => log.append({ ...context, level: 'info', event: '处理说明', details: [note] }));
     if (!ledgerWritten) {
       // 结论记不进账本：下一轮会把这个任务当成没处理过再来一遍，停下来等人工处理
       return {
@@ -367,6 +369,13 @@ function createJobRunner({
         // 在余额提交之前执行：产物写进 outbox，再把「已生成、回执待写」记进账本。任何一步失败都由管线整体还原余额
         //   （之后的 recordFailure 清掉 outbox 里写了一半的产物）。记完账本再提交，进程此时退出也能按账本补写回执。
         deliver: (outputs, state = {}) => {
+          (Array.isArray(state.auditNotes) ? state.auditNotes : [])
+            .forEach((note) => {
+              // 没有人确认就去掉的交易必须留有记录，写不进就不交付（由管线整体还原余额）
+              if (log.append({ ...context, level: 'info', event: '处理说明', details: [note] }) === false) {
+                throw new AutomationTaskError('SINGLE_DATE_LOG_FAILED', '去除旧日期明细的记录写不进自动化日志，没有交付；请检查日志能否写入后重新投递');
+              }
+            });
           delivered = exchangeIo.writeOutputs(root, folderName, outputs);
           if (restoreStore) restoreStore.write(key, state.seedRestores);
           try {
