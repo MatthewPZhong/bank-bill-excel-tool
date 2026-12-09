@@ -144,6 +144,8 @@
       const visible = expanded && (armed || input.value.length > 0);
       if (action.hidden === !visible) return;
       action.hidden = !visible;
+      // 回车键出现会让输入框变窄，浏览器不会再把光标滚回框内：光标在末尾时（如一次粘贴进一长段）把末尾滚回来，最后几个字不被裁掉
+      if (visible && input.value && input.selectionEnd === input.value.length) input.scrollLeft = input.scrollWidth;
     }
 
     function clearHoverTimer() {

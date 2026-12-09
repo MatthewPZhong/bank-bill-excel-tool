@@ -135,6 +135,13 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.equal(key.stroke, 'rgb(163, 169, 180)', '图标为淡灰色');
     await js('aw.type(""); void 0;');
     assert.equal(await js('aw.snap().actionHidden'), true);
+    // 胶囊窄（默认 280）时一次粘贴进一长段：回车键随之出现、输入框变窄，光标所在的末尾仍在框内，不被裁掉
+    await js(`aw.stage.style.width = '280px'; void 0;`);
+    const tail = await js(`(() => { aw.input.focus(); document.execCommand('insertText', false, '请用 Markdown 简单介绍对账的三个步骤，并说明每一步的产出');
+      return { hidden: aw.action.hidden, overflow: aw.input.scrollWidth > aw.input.clientWidth,
+        caretAtEnd: aw.input.selectionEnd === aw.input.value.length,
+        caretVisible: aw.input.scrollLeft + aw.input.clientWidth >= aw.input.scrollWidth - 1 }; })()`);
+    assert.deepEqual(tail, { hidden: false, overflow: true, caretAtEnd: true, caretVisible: true });
     assert.deepEqual(await js('__testErrors'), []);
   });
 
