@@ -1,0 +1,151 @@
+'use strict';
+
+// Amazon Inbounds单管理：换算与取值规整。USD 舍入、汇率格式、Approved_On 解析、Batch # 取号、行指纹。
+const assert = require('node:assert/strict');
+const test = require('node:test');
+
+const { gregorianTupleToExcelSerial } = require('../../../../src/backend/xlsx/number-date');
+const values = require('../../../../src/backend/amazon-inbounds/values');
+
+test('USD 按 INR ÷ 汇率四舍五入到分，恰好半分时远离 0，不受浮点误差影响', () => {
+  assert.equal(values.usdFromInr('100', '3'), '33.33');
+  assert.equal(values.usdFromInr('200', '3'), '66.67');
+  // 1.005 的浮点表示略小于 1.005，toFixed(2) 会得到 1.00
+  assert.equal(values.usdFromInr('1.005', '1'), '1.01');
+  assert.equal(values.usdFromInr('1', '8'), '0.13');
+  assert.equal(values.usdFromInr('-1', '8'), '-0.13');
+  assert.equal(values.usdFromInr('-0.004', '1'), '0');
+  assert.equal(values.usdFromInr('80408.57965', '94.598329'), '850');
+  assert.equal(values.usdFromInr(17089.1, '94.598329'), '180.65');
+  assert.equal(values.usdFromInr('123456789012345678.91', '0.00000001'), '12345678901234567891000000');
+  assert.equal(values.usdFromInr('0', '94.5'), '0');
+});
+
+test('金额或汇率不是合法数字、汇率不为正时不给出 USD', () => {
+  assert.equal(values.usdFromInr('1,234.50', '94.5'), '');
+  assert.equal(values.usdFromInr('abc', '94.5'), '');
+  assert.equal(values.usdFromInr('100', '0'), '');
+  assert.equal(values.usdFromInr('100', '-2'), '');
+  assert.equal(values.usdFromInr('100', ''), '');
+});
+
+test('汇率只接受正的十进制数，最多 8 位小数，并去掉多余的零', () => {
+  assert.deepEqual(values.validateFxRate('94.598329'), { ok: true, fxRate: '94.598329' });
+  assert.deepEqual(values.validateFxRate('  094.50 '), { ok: true, fxRate: '94.5' });
+  assert.deepEqual(values.validateFxRate('0.00000001'), { ok: true, fxRate: '0.00000001' });
+  for (const bad of ['', '   ', '0', '0.000', '-1', '+1', '1e2', '1,000', '94.', '.5', '0.000000001', '1234567890', 'abc', null, undefined]) {
+    assert.equal(values.validateFxRate(bad).ok, false, `应拒绝：${bad}`);
+  }
+});
+
+test('十进制规整：去前导零和末尾零，数值的指数写法展开，带千分位的不认', () => {
+  assert.equal(values.canonicalDecimal('017089.10'), '17089.1');
+  assert.equal(values.canonicalDecimal(164065.77), '164065.77');
+  assert.equal(values.canonicalDecimal('-0.00'), '0');
+  assert.equal(values.canonicalDecimal(1e-7), '0.0000001');
+  assert.equal(values.canonicalDecimal(1.5e21), '1500000000000000000000');
+  assert.equal(values.canonicalDecimal('1,234'), '');
+  assert.equal(values.canonicalDecimal(''), '');
+  assert.equal(values.decimalsEqual('17089.1', 17089.10), true);
+  assert.equal(values.decimalsEqual('', ''), false);
+});
+
+test('Approved_On 的三种文本写法都解析成同一个墙上时间', () => {
+  assert.equal(values.parseApprovedOnText('Sep  5 2026  5:32AM'), '2026-09-05T05:32:00');
+  assert.equal(values.parseApprovedOnText('Sep  3 2026  6:33PM'), '2026-09-03T18:33:00');
+  assert.equal(values.parseApprovedOnText('2026/9/5 5:32 AM'), '2026-09-05T05:32:00');
+  assert.equal(values.parseApprovedOnText('2026-09-05 05:32:00'), '2026-09-05T05:32:00');
+  assert.equal(values.parseApprovedOnText('Jan  1 2027 12:05AM'), '2027-01-01T00:05:00');
+  assert.equal(values.parseApprovedOnText('Jan  1 2027 12:05PM'), '2027-01-01T12:05:00');
+});
+
+test('Approved_On 写法不对或日期不存在时不解析', () => {
+  for (const bad of ['', 'Sept 5 2026 5:32AM', 'Feb 30 2026 1:00AM', 'Feb 29 2027 1:00AM', 'Sep 5 2026 13:00PM', 'Sep 5 2026 0:10AM', '2026/13/1 1:00 AM', '5/9/2026', 'yesterday']) {
+    assert.equal(values.parseApprovedOnText(bad), '', `应拒绝：${bad}`);
+  }
+  assert.equal(values.parseApprovedOnText('Feb 29 2028  1:00AM'), '2028-02-29T01:00:00');
+});
+
+test('Excel 日期序号与墙上时间互转，和公共日期工具的结果一致', () => {
+  assert.equal(values.excelSerialToIso(46270.2305555556), '2026-09-05T05:32:00');
+  assert.equal(values.excelSerialToIso(46268.7729166667), '2026-09-03T18:33:00');
+  assert.equal(values.excelSerialToIso(59), '1900-02-28T00:00:00');
+  assert.equal(values.excelSerialToIso(60), '');
+  assert.equal(values.excelSerialToIso(61), '1900-03-01T00:00:00');
+  assert.equal(values.excelSerialToIso(46270.9999999), '2026-09-06T00:00:00');
+  assert.equal(values.excelSerialToIso(0), '');
+  assert.equal(values.excelSerialToIso(Number.NaN), '');
+  assert.equal(values.parseApprovedOn(46270.2305555556), '2026-09-05T05:32:00');
+
+  for (const iso of ['2026-09-05T05:32:00', '2026-09-03T18:33:00', '2028-02-29T23:59:59', '1900-03-01T00:00:00']) {
+    const serial = values.isoToExcelSerial(iso);
+    assert.equal(serial, Number(gregorianTupleToExcelSerial(iso)));
+    assert.equal(values.excelSerialToIso(serial), iso);
+  }
+  assert.equal(values.isoToExcelSerial('2026-02-30T00:00:00'), null);
+});
+
+test('Approved_On 按关联表模板的格式显示', () => {
+  assert.equal(values.formatApprovedOnDisplay('2026-09-05T05:32:00'), '2026/9/5 5:32 AM');
+  assert.equal(values.formatApprovedOnDisplay('2026-09-03T18:33:00'), '2026/9/3 6:33 PM');
+  assert.equal(values.formatApprovedOnDisplay('2026-12-31T00:05:00'), '2026/12/31 12:05 AM');
+  assert.equal(values.formatApprovedOnDisplay('2026-12-31T12:00:00'), '2026/12/31 12:00 PM');
+  assert.equal(values.formatApprovedOnDisplay('bad'), '');
+});
+
+test('Batch # 从现有最大号往后取，空库从 000001 起，超过 999999 不取号', () => {
+  assert.deepEqual(values.allocateBatchNumbers(0, 2), ['000001', '000002']);
+  assert.deepEqual(values.allocateBatchNumbers(41798, 3), ['041799', '041800', '041801']);
+  assert.deepEqual(values.allocateBatchNumbers(999998, 1), ['999999']);
+  assert.equal(values.allocateBatchNumbers(999998, 2), null);
+  assert.deepEqual(values.allocateBatchNumbers(999999, 0), []);
+  assert.equal(values.allocateBatchNumbers(999999, 1), null);
+});
+
+test('单元格里的 Batch # 不足 6 位时补前导零，非数字、超长、全 0 不认', () => {
+  assert.equal(values.normalizeBatchNumber('041799'), '041799');
+  assert.equal(values.normalizeBatchNumber(41799), '041799');
+  assert.equal(values.normalizeBatchNumber(' 7 '), '000007');
+  for (const bad of ['', '0', '000000', '1234567', 'A00001', '41799.5', -1]) {
+    assert.equal(values.normalizeBatchNumber(bad), '', `应拒绝：${bad}`);
+  }
+});
+
+test('Ref 取本机日期，单元格里的 Ref 须为 8 位数字', () => {
+  assert.equal(values.refFromDate(new Date(2026, 8, 10, 23, 59)), '20260910');
+  assert.equal(values.refFromDate(new Date(2027, 0, 5)), '20270105');
+  assert.equal(values.normalizeRef(20260910), '20260910');
+  assert.equal(values.normalizeRef(' 20260910 '), '20260910');
+  assert.equal(values.normalizeRef('2026-09-10'), '');
+  assert.equal(values.normalizeRef('2026091'), '');
+  assert.equal(values.buildPaymentId('20260910', '041799'), '20260910-041799');
+});
+
+test('行指纹只看 7 个业务列，任一列不同即不同', () => {
+  const row = {
+    storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001', shipmentNumber: 'SH001',
+    payableInr: '100.5', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00'
+  };
+  const same = values.rawRowFingerprint({ ...row, seqText: '9', rowNumber: 7 });
+  assert.equal(values.rawRowFingerprint(row), same);
+  for (const field of Object.keys(row)) {
+    assert.notEqual(values.rawRowFingerprint({ ...row, [field]: `${row[field]}x` }), same, field);
+  }
+  // 相邻两列拼起来相同的内容不能撞指纹
+  assert.notEqual(
+    values.rawRowFingerprint({ ...row, storeName: 'ab', amazonSellerId: 'c' }),
+    values.rawRowFingerprint({ ...row, storeName: 'a', amazonSellerId: 'bc' })
+  );
+});
+
+test('界面显示：小数位不足时补零，超出的不截断，千分位只加在整数部分', () => {
+  assert.equal(values.formatDecimalDisplay('1000', 2, { grouping: true }), '1,000.00');
+  assert.equal(values.formatDecimalDisplay('1234567.5', 2, { grouping: true }), '1,234,567.50');
+  assert.equal(values.formatDecimalDisplay('-1234.5678', 2, { grouping: true }), '-1,234.5678');
+  assert.equal(values.formatDecimalDisplay('94.598329', 8), '94.59832900');
+  assert.equal(values.formatDecimalDisplay('12.5', 2), '12.50');
+  assert.equal(values.formatDecimalDisplay('0', 2), '0.00');
+  assert.equal(values.formatDecimalDisplay('850'), '850');
+  // 不是数字的原样显示，不吞内容
+  assert.equal(values.formatDecimalDisplay('abc', 2), 'abc');
+});

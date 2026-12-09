@@ -1,0 +1,77 @@
+# Amazon Inbounds单管理
+
+v3.2.26 新增。把 Amazon Inbounds 原始表（`PS-xxxxxx.csv` / `.xlsx`）加工成关联表（逐行编 Batch #、置入汇率、换算 USD），再从关联表取出本批结果表用于制单。需求与决策见 [spec](../../../changes/v3.2.26/feat/amazon-inbounds-management/spec.md)。
+
+模块 id `amazon-inbounds`，默认不启用，由用户在功能收纳里打开。不接存档中心、不起 worker、不做使用统计，也不在「设置 → 模板文件」维护表头。
+
+## 职责
+
+| 位置 | 职责 |
+| --- | --- |
+| `src/backend/amazon-inbounds/definitions.js` | 三张表的表头、状态与数字格式常量 |
+| `src/backend/amazon-inbounds/values.js` | 十进制文本规整、USD 换算、汇率校验、`Approved_On` 解析与 Excel 序号互转、Batch # 与 Ref、行指纹、界面显示格式 |
+| `src/backend/amazon-inbounds/table-reader.js` | 读原始表（csv / xlsx）与回导的关联表（xlsx）：表头逐列全等、逐行校验，失败时给出文件与行号 |
+| `src/backend/amazon-inbounds/import-plan.js` | 原始表与库内数据的比对结论：全新 / 新旧混合 / 批内重复 / 已导入未制单 / 可重新制单 |
+| `src/backend/amazon-inbounds/link-import.js` | 回导关联表按 Batch # 的差异：新增 / 修改 / 删除 / 不变，以及 USD 与公式结果不一致的行数 |
+| `src/backend/database/amazon-inbounds-repository.js` | 主库 `amazon_inbounds_*` 六张表的读写；每个写操作一个事务并核对修订号 |
+| `service.js` | 编排导入、制单、重新制单、导出、数据管理、回导关联表、删除原始表；持有预检令牌与本次会话最近一次制单 |
+| `workbook-writer.js` | 按三份模板的列宽、字体、数字格式与公式写出 xlsx（ExcelJS） |
+| `src/main.js` `registerAmazonInboundsHandlers` | 17 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/renderer-amazon-inbounds.js` | 主面板四个按钮、两步汇率弹窗、数据管理三栏；弹窗用通用弹窗骨架（`.modal-card` / `.dialog-header` / `.data-table` / `.dialog-actions`，观感与资金对账数据处理的「链接表管理」一致），本模块新增的样式在 `src/styles-amazon-inbounds.css` |
+
+## 存储
+
+主 SQLite（`ensureAmazonInboundsSupport`，`CREATE TABLE IF NOT EXISTS`，每次启动执行）。这是长期保存的台账，不是单次运行的批量数据。
+
+| 表 | 内容 |
+| --- | --- |
+| `amazon_inbounds_state` | 单行修订号；任何写入都加一，预检与提交之间据此判断数据是否变过 |
+| `amazon_inbounds_raw_files` | 文件名、导入时间、行数、状态（`pending` 待制单 / `linked` 已制单） |
+| `amazon_inbounds_raw_rows` | 所属文件、行序、8 列原值、解析后的时间、指纹（唯一） |
+| `amazon_inbounds_runs` | 类型（`run` / `remake`）、汇率、Ref、行数、Batch # 起止、时间 |
+| `amazon_inbounds_link_rows` | 关联表 13 列（金额、汇率、USD 为十进制文本），Batch # 唯一；内部带来源行、来源文件、运行 id |
+| `amazon_inbounds_link_history` | 被覆盖或删除的关联表行快照（重新制单、回导关联表、删除原始表），没有界面 |
+
+结果表不单独存，由关联表查询得到：`payment_id = Ref-Batch #`、`seller_id = Seller ID`、`amount = USD`、`currency = USD`。
+
+预检令牌（导入、重新制单、回导关联表）与最近一次制单只在服务内存里：令牌 30 分钟有效、用后即废、最多保留 4 个；重启后【导出文件】不可用，历史数据从数据管理导出。
+
+## 口径（资金相关）
+
+- **USD** = `ROUND(INR ÷ 汇率, 2)`，四舍五入、远离 0，用整数运算求商，不经浮点（`usdFromInr`）。汇率须是正数、最多 8 位小数。金额为 0 或负数照常换算。
+- **Batch #**：6 位数字文本的全局流水，下一个 = 关联表现有最大值 + 1，空库为 `000001`，超过 `999999` 时拒绝制单。不另存计数器，所以删掉末尾的行之后再制单会复用被删掉的号码。
+- **Ref**：点【确认】汇率那一刻的本机日期 `YYYYMMDD`，同一次制单整批相同。
+- **“一致”的判定**：7 个业务列全部相同（文本去首尾空格、金额按数值、时间按解析结果），不看首列序号和文件名。同一 `StatementNumber` 但其他字段不同的行算不一致。
+- **导入**：所选文件里只要有一个表头不符或有一行校验不过，整批不入库。csv 须是 UTF-8 编码（带不带 BOM 均可），读出替换符的行按校验不过处理。新旧混合、批内有完全相同的两行都阻断。全部一致且都已制单才进入重新制单；还有没制单的只提示直接运行。
+- **制单**：处理全部待制单文件，按文件导入顺序、文件内行序逐行分配 Batch #；同一事务内写关联表、把文件改为已制单。
+- **重新制单**：对应的关联表行沿用 Batch #，只覆盖 FX Rate、USD、Ref，USD 按关联表行当前的 INR 重算；关联表里已不存在的行按新数据分配 Batch #。被覆盖的原值写历史表。
+- **导出文件**：只含最近一次制单（本次打开软件期间）写入的关联表行，取的是这些行的现值；导入新文件后置灰，直到下一次制单。
+- **回导关联表**：整表替换，仅 `.xlsx`。校验所有字段不为空、金额 / 汇率 / USD 是数字、USD 最多 2 位小数、`Approved_On` 是日期、Batch # 为数字（不足 6 位补前导零）且文件内不重复、Ref 为 8 位数字；任一行不过整份拒绝。USD 与公式结果不一致的行只提示条数。按 Batch # 判断新增 / 修改 / 删除。
+- **来源跟着内容走**（`link-import.js` `resolveLineage`）：关联表行内部记着它由哪条原始行、哪个原始文件、哪次制单生成。回导时来源按 7 个业务列认，不按 Batch # 认——改号、删行后重新排号的行仍挂在原来的原始行上；同一个 Batch # 下只更正了金额等业务列的行保留来源；手工新增的行没有来源。这样之后重新制单不会给同一笔再分配一个 Batch #，删除原始表带走的也是它自己的行。同时改了 Batch # 和业务列的行认不出来，按手工新增处理。
+- **删除原始表**：连同由它制单生成的关联表行一起删除，被删的行写历史表。
+- **并发**：预检只读；提交时带预检时的修订号，期间数据变过就整体拒绝（`state-changed`），不做部分写入。
+- **写文件**：先写同目录临时文件再改名。关联表按模板带公式（`USD`、`Seller ID`），某行存量值与公式结果不一致时该格写静态值，避免打开文件后被公式改回。原始表的另存为与按日期导出都按模板重新生成 xlsx，日期区间按导入时间的本机日期、含首尾。
+- **日志**：只写文件数、行数与 Batch # 起止，不写店铺、卖家 ID 与金额。
+
+## IPC
+
+channel 前缀 `amazonInbounds:`，preload 命名空间 `window.desktopApi.amazonInbounds`。
+
+| 登记 | channel |
+| --- | --- |
+| exclude · read-only-query | `state`、`data:list-results`、`data:list-links`、`data:list-raw-files`、`data:get-raw-file` |
+| exclude · staging-preflight-only | `import:prepare`、`import:discard`、`data:link-import:prepare`、`data:link-import:discard` |
+| exclude · preview-only | `run:preflight` |
+| support-action · amazon-inbounds-data | `import:commit`、`run`、`data:delete-raw-file`、`data:link-import:commit` |
+| support-action · user-document-export | `export:result`、`data:save-raw-file`、`data:export` |
+
+support-action 经 `supportIpcHandle` 与其他业务操作互斥，忙碌时返回 `{ status: 'busy' }`。选择框的目录记忆 scope 为 `amazon-inbounds`。
+
+## 验证入口
+
+- 单测：`tests/unit/backend/amazon-inbounds/`、`tests/unit/backend/database/amazon-inbounds-repository.test.js`、`tests/unit/main-process/amazon-inbounds-service.test.js`、`tests/unit/renderer-amazon-inbounds.test.js`（接线合同）
+- smoke：`scripts/smoke/amazon-inbounds.js`（随 `npm run smoke`）
+- 集成：`node scripts/integration/amazon-inbounds-pipeline.js`
+- 界面：`node scripts/test-renderer-lifecycle.js amazon-inbounds application-shell`
+
+测试数据全部合成，不放真实的店铺、卖家 ID 与金额。

@@ -96,6 +96,7 @@ const {
   STRUCTURE_RESOURCE_ID: BANK_ACCOUNT_STRUCTURE_RESOURCE_ID,
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
+const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
 const { INPUT_STRUCTURES } = require('./main-process/template-resources/input-structures');
 const {
   createTaskLifecycle
@@ -6453,6 +6454,109 @@ function registerBankAccountHandlers() {
     if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
     return service.exportOriginal({ targetPath: choice.filePath });
   });
+}
+
+let amazonInboundsService = null;
+
+// Amazon Inbounds单管理：原始表、关联表、制单记录都在主库 amazon_inbounds_* 表；本次会话的预检令牌与最近一次制单在服务内存里。
+function getAmazonInboundsService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!amazonInboundsService) {
+    amazonInboundsService = createAmazonInboundsService({
+      store: database,
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return amazonInboundsService;
+}
+
+async function pickAmazonInboundsSavePath(title, defaultFileName) {
+  const choice = await dialog.showSaveDialog(mainWindow, {
+    title,
+    defaultPath: path.join(app.getPath('documents'), defaultFileName),
+    filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+  });
+  return choice.canceled || !choice.filePath ? '' : choice.filePath;
+}
+
+// Amazon Inbounds单管理：导入原始表（选择 → 比对 → 入库）、置入汇率制单、导出本批结果表；
+//   数据管理的三栏查询、原始表另存为 / 删除、各栏导出、回导关联表（选择 → 比对 → 确认替换）。
+function registerAmazonInboundsHandlers() {
+  ipcMain.handle('amazonInbounds:state', () => getAmazonInboundsService().getState());
+  ipcMain.handle('amazonInbounds:import:prepare', async () => {
+    const service = getAmazonInboundsService();
+    const choice = await showImportOpenDialog('amazon-inbounds', {
+      title: '选择 Amazon Inbounds单原始表',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Amazon Inbounds单原始表', extensions: ['csv', 'xlsx'] }]
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'cancelled' };
+    return service.prepareImport({ filePaths });
+  });
+  ipcMain.handle('amazonInbounds:import:discard', (_event, token) => getAmazonInboundsService().discardImport(token));
+  supportIpcHandle('amazonInbounds:import:commit', '导入 Amazon Inbounds单原始表', (_event, payload) => (
+    getAmazonInboundsService().commitImport(payload || {})
+  ));
+  ipcMain.handle('amazonInbounds:run:preflight', (_event, payload) => getAmazonInboundsService().preflightRun(payload || {}));
+  supportIpcHandle('amazonInbounds:run', 'Amazon Inbounds单制单', (_event, payload) => (
+    getAmazonInboundsService().run(payload || {})
+  ));
+  supportIpcHandle('amazonInbounds:export:result', '导出 Amazon Inbounds单结果表', async () => {
+    const service = getAmazonInboundsService();
+    const target = service.resolveResultExport();
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('导出文件', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.exportResult({ targetPath });
+  });
+
+  ipcMain.handle('amazonInbounds:data:list-results', (_event, payload) => getAmazonInboundsService().listResults(payload || {}));
+  ipcMain.handle('amazonInbounds:data:list-links', (_event, payload) => getAmazonInboundsService().listLinks(payload || {}));
+  ipcMain.handle('amazonInbounds:data:list-raw-files', (_event, payload) => getAmazonInboundsService().listRawFiles(payload || {}));
+  ipcMain.handle('amazonInbounds:data:get-raw-file', (_event, payload) => getAmazonInboundsService().getRawFile(payload || {}));
+  supportIpcHandle('amazonInbounds:data:save-raw-file', '另存 Amazon Inbounds单原始表', async (_event, payload) => {
+    const service = getAmazonInboundsService();
+    const request = { fileId: payload && payload.fileId };
+    const target = service.resolveRawFileSave(request);
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('另存为', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.saveRawFile({ ...request, targetPath });
+  });
+  supportIpcHandle('amazonInbounds:data:delete-raw-file', '删除 Amazon Inbounds单原始表', (_event, payload) => (
+    getAmazonInboundsService().deleteRawFile(payload || {})
+  ));
+  supportIpcHandle('amazonInbounds:data:export', '导出 Amazon Inbounds单数据', async (_event, payload) => {
+    const service = getAmazonInboundsService();
+    const request = {
+      section: payload && payload.section,
+      startDate: payload && payload.startDate,
+      endDate: payload && payload.endDate
+    };
+    const target = service.resolveDataExport(request);
+    if (target.status !== 'success') return target;
+    const targetPath = await pickAmazonInboundsSavePath('导出', target.defaultFileName);
+    if (!targetPath) return { status: 'cancelled' };
+    return service.exportData({ ...request, targetPath });
+  });
+  ipcMain.handle('amazonInbounds:data:link-import:prepare', async () => {
+    const service = getAmazonInboundsService();
+    const choice = await showImportOpenDialog('amazon-inbounds', {
+      title: '选择 Amazon Inbounds单关联表',
+      properties: ['openFile'],
+      filters: [{ name: 'Amazon Inbounds单关联表', extensions: ['xlsx'] }]
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'cancelled' };
+    return service.prepareLinkImport({ filePath });
+  });
+  ipcMain.handle('amazonInbounds:data:link-import:discard', (_event, token) => (
+    getAmazonInboundsService().discardLinkImport(token)
+  ));
+  supportIpcHandle('amazonInbounds:data:link-import:commit', '导入 Amazon Inbounds单关联表', (_event, payload) => (
+    getAmazonInboundsService().commitLinkImport(payload || {})
+  ));
 }
 
 function readToolboxRecoveryBatchIds(userDataDir) {
@@ -26182,6 +26286,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerArchiveCenterHandlers();
   registerTemplateResourceHandlers();
   registerBankAccountHandlers();
+  registerAmazonInboundsHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();

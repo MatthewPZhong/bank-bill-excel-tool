@@ -14,6 +14,7 @@
     <link id="cssClear" rel="stylesheet" href="./src/styles-gemini.css" />
     <link id="cssClearExtra" rel="stylesheet" href="./src/styles-gemini-extra.css" />
     <link rel="stylesheet" href="./src/styles-vcc-financial-op.css" />
+    <link rel="stylesheet" href="./src/styles-amazon-inbounds.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode-settings.css" />
   </head>
@@ -228,6 +229,33 @@
               </div>
               <div class="cell right">
                 <button id="vccFinancialOpDataManagerBtn" class="secondary-btn" type="button">数据管理</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- v3.2.26：Amazon Inbounds单管理（布局同 VCC财务OP校验）。 -->
+          <section id="amazonInboundsModulePanel" class="control-board module-panel acquiring-bill-currency-board amazon-inbounds-board" hidden>
+            <div class="control-row">
+              <div class="cell left">
+                <div class="pending-action-pair">
+                  <button id="amazonInboundsImportBtn" class="secondary-btn" type="button">导入文件</button>
+                  <button id="amazonInboundsRunBtn" class="primary-btn" type="button">开始运行</button>
+                </div>
+              </div>
+              <div class="cell right">
+                <button id="amazonInboundsExportBtn" class="secondary-btn" type="button" disabled>导出文件</button>
+              </div>
+            </div>
+            <div class="control-row">
+              <div class="cell left">
+                <div id="amazonInboundsStatusBox" class="status-box">
+                  <span class="status-box-content">
+                    <span class="status-box-text">欢迎使用小助手</span>
+                  </span>
+                </div>
+              </div>
+              <div class="cell right">
+                <button id="amazonInboundsDataManagerBtn" class="secondary-btn" type="button">数据管理</button>
               </div>
             </div>
           </section>
@@ -522,6 +550,7 @@
     <script src="./src/renderer-previews.js"></script>
     <script src="./src/renderer-position-reconciliation.js"></script>
     <script src="./src/renderer-vcc-financial-op.js"></script>
+    <script src="./src/renderer-amazon-inbounds.js"></script>
     <script src="./src/renderer.js"></script>
   </body>
 </html>

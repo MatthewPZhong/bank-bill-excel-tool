@@ -1,0 +1,284 @@
+'use strict';
+
+// Amazon Inbounds单管理：取值规整与换算（纯函数）。
+//   金额、汇率、USD 一律按十进制文本处理，换算用整数运算，不经浮点。
+
+const crypto = require('node:crypto');
+
+const { gregorianTupleToExcelSerial } = require('../xlsx/number-date');
+const {
+  BATCH_NUMBER_DIGITS,
+  BATCH_NUMBER_MAX,
+  FX_RATE_MAX_DECIMALS,
+  FX_RATE_MAX_INTEGER_DIGITS,
+  USD_DECIMALS
+} = require('./definitions');
+
+const MONTH_NAMES = Object.freeze(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']);
+const SECONDS_PER_DAY = 86400;
+const pad2 = (value) => String(value).padStart(2, '0');
+
+// 字符串去首尾空格；数值写成不带指数的十进制文本；其余为空串。
+function cellText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return Number.isFinite(value) ? numberToDecimalText(value) : '';
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  return String(value).trim();
+}
+
+// JS 数值的最短十进制写法，指数形式展开（1e-7 → 0.0000001）。
+function numberToDecimalText(value) {
+  const text = String(Object.is(value, -0) ? 0 : value);
+  const match = text.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/i);
+  if (!match) return text;
+  const [, sign, integer, fraction = '', exponentText] = match;
+  const exponent = Number(exponentText);
+  const digits = integer + fraction;
+  const pointIndex = integer.length + exponent;
+  if (pointIndex <= 0) return `${sign}0.${'0'.repeat(-pointIndex)}${digits}`;
+  if (pointIndex >= digits.length) return `${sign}${digits}${'0'.repeat(pointIndex - digits.length)}`;
+  return `${sign}${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+}
+
+// 只认不带千分位、不带指数的十进制写法。返回 { negative, digits: BigInt, scale } 或 null。
+function parseDecimal(value) {
+  const text = cellText(value);
+  const match = text.match(/^([+-]?)(\d+)(?:\.(\d+))?$/);
+  if (!match) return null;
+  const fraction = (match[3] || '').replace(/0+$/, '');
+  const digits = BigInt(match[2] + fraction);
+  return { negative: match[1] === '-' && digits !== 0n, digits, scale: fraction.length };
+}
+
+function decimalToText({ negative, digits, scale }) {
+  const raw = digits.toString().padStart(scale + 1, '0');
+  const integer = raw.slice(0, raw.length - scale);
+  const fraction = scale ? raw.slice(raw.length - scale).replace(/0+$/, '') : '';
+  const body = fraction ? `${integer}.${fraction}` : integer;
+  return negative && digits !== 0n ? `-${body}` : body;
+}
+
+// 规整后的十进制文本（去前导零、去末尾零），不是合法数字时返回空串。
+function canonicalDecimal(value) {
+  const parsed = parseDecimal(value);
+  return parsed ? decimalToText(parsed) : '';
+}
+
+function decimalsEqual(left, right) {
+  const a = canonicalDecimal(left);
+  return a !== '' && a === canonicalDecimal(right);
+}
+
+// 界面显示用：小数位不足 minDecimals 时补零，超出的不截断、不舍入；grouping 为 true 时整数部分加千分位。
+function formatDecimalDisplay(value, minDecimals = 0, { grouping = false } = {}) {
+  const text = canonicalDecimal(value);
+  if (!text) return cellText(value);
+  const negative = text.startsWith('-');
+  const [integer, fraction = ''] = (negative ? text.slice(1) : text).split('.');
+  const shownInteger = grouping ? integer.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : integer;
+  const shownFraction = fraction.padEnd(minDecimals, '0');
+  return `${negative ? '-' : ''}${shownInteger}${shownFraction ? `.${shownFraction}` : ''}`;
+}
+
+// 汇率：正数，整数部分不超过 9 位，小数不超过 8 位。
+function validateFxRate(value) {
+  const text = typeof value === 'string' ? value.trim() : cellText(value);
+  if (!text) return { ok: false, message: '请输入汇率' };
+  const match = text.match(/^(\d+)(?:\.(\d+))?$/);
+  if (!match) return { ok: false, message: '汇率只能是数字，例如 94.598329' };
+  if (match[1].replace(/^0+(?=\d)/, '').length > FX_RATE_MAX_INTEGER_DIGITS) return { ok: false, message: '汇率数值过大' };
+  if ((match[2] || '').length > FX_RATE_MAX_DECIMALS) {
+    return { ok: false, message: `汇率最多 ${FX_RATE_MAX_DECIMALS} 位小数` };
+  }
+  const parsed = parseDecimal(text);
+  if (!parsed || parsed.digits === 0n) return { ok: false, message: '汇率必须大于 0' };
+  return { ok: true, fxRate: decimalToText(parsed) };
+}
+
+// USD = ROUND(INR ÷ 汇率, 2)，四舍五入、远离 0（与 Excel ROUND 一致）。入参不是合法数字或汇率不为正时返回空串。
+function usdFromInr(inrValue, fxRateValue) {
+  const inr = parseDecimal(inrValue);
+  const fx = parseDecimal(fxRateValue);
+  if (!inr || !fx || fx.digits === 0n || fx.negative) return '';
+  const numerator = inr.digits * (10n ** BigInt(fx.scale + USD_DECIMALS));
+  const denominator = fx.digits * (10n ** BigInt(inr.scale));
+  let quotient = numerator / denominator;
+  if ((numerator % denominator) * 2n >= denominator) quotient += 1n;
+  return decimalToText({ negative: inr.negative, digits: quotient, scale: USD_DECIMALS });
+}
+
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function validWallClock(tuple) {
+  const { year, month, day, hour, minute, second } = tuple;
+  if (![year, month, day, hour, minute, second].every(Number.isInteger)) return false;
+  if (year < 1900 || year > 9999 || month < 1 || month > 12) return false;
+  const monthDays = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (day < 1 || day > monthDays[month - 1]) return false;
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
+}
+
+function wallClockToIso(tuple) {
+  return `${String(tuple.year).padStart(4, '0')}-${pad2(tuple.month)}-${pad2(tuple.day)}`
+    + `T${pad2(tuple.hour)}:${pad2(tuple.minute)}:${pad2(tuple.second)}`;
+}
+
+function isoToWallClock(iso) {
+  const match = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/);
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
+  const tuple = { year, month, day, hour, minute, second };
+  return validWallClock(tuple) ? tuple : null;
+}
+
+function to24Hour(hour, meridiem) {
+  if (hour < 1 || hour > 12) return -1;
+  const upper = meridiem.toUpperCase();
+  if (upper === 'AM') return hour === 12 ? 0 : hour;
+  return hour === 12 ? 12 : hour + 12;
+}
+
+// Approved_On 的文本写法：
+//   Sep  5 2026  5:32AM（来源系统导出）、2026/9/5 5:32 AM（关联表显示值）、2026-09-05 05:32[:00]（24 小时）。
+function parseApprovedOnText(value) {
+  const text = String(value == null ? '' : value).trim().replace(/\s+/g, ' ');
+  if (!text) return '';
+  let tuple = null;
+  let match = text.match(/^([A-Za-z]{3}) (\d{1,2}) (\d{4}) (\d{1,2}):(\d{2})(?::(\d{2}))? ?([AaPp][Mm])$/);
+  if (match) {
+    const month = MONTH_NAMES.indexOf(match[1].toLowerCase()) + 1;
+    tuple = {
+      year: Number(match[3]), month, day: Number(match[2]),
+      hour: to24Hour(Number(match[4]), match[7]), minute: Number(match[5]), second: Number(match[6] || 0)
+    };
+  }
+  if (!tuple) {
+    match = text.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2}) (\d{1,2}):(\d{2})(?::(\d{2}))? ?([AaPp][Mm])$/);
+    if (match) {
+      tuple = {
+        year: Number(match[1]), month: Number(match[2]), day: Number(match[3]),
+        hour: to24Hour(Number(match[4]), match[7]), minute: Number(match[5]), second: Number(match[6] || 0)
+      };
+    }
+  }
+  if (!tuple) {
+    match = text.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+    if (match) {
+      tuple = {
+        year: Number(match[1]), month: Number(match[2]), day: Number(match[3]),
+        hour: Number(match[4] || 0), minute: Number(match[5] || 0), second: Number(match[6] || 0)
+      };
+    }
+  }
+  return tuple && validWallClock(tuple) ? wallClockToIso(tuple) : '';
+}
+
+// Excel 1900 日期系统的序号 → 墙上时间（按秒取整）。序号 60 是 Excel 虚构的 1900-02-29，不认。
+function excelSerialToIso(serial) {
+  if (typeof serial !== 'number' || !Number.isFinite(serial) || serial < 1 || serial >= 2958466) return '';
+  let days = Math.floor(serial);
+  let seconds = Math.round((serial - days) * SECONDS_PER_DAY);
+  if (seconds >= SECONDS_PER_DAY) { days += 1; seconds -= SECONDS_PER_DAY; }
+  if (days === 60) return '';
+  const epoch = Date.UTC(1899, 11, days > 60 ? 30 : 31);
+  const date = new Date(epoch + days * SECONDS_PER_DAY * 1000);
+  const tuple = {
+    year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(),
+    hour: Math.floor(seconds / 3600), minute: Math.floor((seconds % 3600) / 60), second: seconds % 60
+  };
+  return validWallClock(tuple) ? wallClockToIso(tuple) : '';
+}
+
+// 单元格值（文本或 Excel 序号）→ 规整后的墙上时间；无法识别时返回空串。
+function parseApprovedOn(value) {
+  if (typeof value === 'number') return excelSerialToIso(value);
+  return parseApprovedOnText(value);
+}
+
+function isoToExcelSerial(iso) {
+  if (!isoToWallClock(iso)) return null;
+  const serial = Number(gregorianTupleToExcelSerial(iso));
+  return Number.isFinite(serial) ? serial : null;
+}
+
+// 与关联表模板的显示格式一致：2026/9/5 5:32 AM。
+function formatApprovedOnDisplay(iso) {
+  const tuple = isoToWallClock(iso);
+  if (!tuple) return '';
+  const hour12 = tuple.hour % 12 === 0 ? 12 : tuple.hour % 12;
+  return `${tuple.year}/${tuple.month}/${tuple.day} ${hour12}:${pad2(tuple.minute)} ${tuple.hour < 12 ? 'AM' : 'PM'}`;
+}
+
+function isBatchNumberText(value) {
+  return typeof value === 'string' && new RegExp(`^\\d{${BATCH_NUMBER_DIGITS}}$`).test(value);
+}
+
+function formatBatchNumber(number) {
+  if (!Number.isInteger(number) || number < 1 || number > BATCH_NUMBER_MAX) return '';
+  return String(number).padStart(BATCH_NUMBER_DIGITS, '0');
+}
+
+// 单元格里的 Batch #：文本或数值都接受，不足 6 位的补前导零（Excel 把文本转成数值后会丢前导零）；全 0 不是有效流水号。
+function normalizeBatchNumber(value) {
+  const text = cellText(value);
+  if (!/^\d{1,6}$/.test(text)) return '';
+  return formatBatchNumber(Number(text));
+}
+
+// 从现有最大号往后取 count 个；超过上限时返回 null。
+function allocateBatchNumbers(maxExisting, count) {
+  const start = (Number.isInteger(maxExisting) && maxExisting > 0 ? maxExisting : 0) + 1;
+  if (!Number.isInteger(count) || count < 0) return null;
+  if (count > 0 && start + count - 1 > BATCH_NUMBER_MAX) return null;
+  return Array.from({ length: count }, (_item, index) => formatBatchNumber(start + index));
+}
+
+// Ref：本机日期 YYYYMMDD。
+function refFromDate(date) {
+  return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
+}
+
+function normalizeRef(value) {
+  const text = cellText(value);
+  return /^\d{8}$/.test(text) ? text : '';
+}
+
+function buildPaymentId(ref, batchNo) {
+  return `${ref}-${batchNo}`;
+}
+
+// 7 个业务列的指纹：文本去首尾空格，金额按数值，时间按解析结果。
+function rawRowFingerprint(row) {
+  const payload = JSON.stringify([
+    row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber,
+    row.payableInr, row.approvedBy, row.approvedOn
+  ]);
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+module.exports = {
+  allocateBatchNumbers,
+  buildPaymentId,
+  canonicalDecimal,
+  cellText,
+  decimalsEqual,
+  excelSerialToIso,
+  formatApprovedOnDisplay,
+  formatBatchNumber,
+  formatDecimalDisplay,
+  isBatchNumberText,
+  isoToExcelSerial,
+  isoToWallClock,
+  normalizeBatchNumber,
+  normalizeRef,
+  numberToDecimalText,
+  parseApprovedOn,
+  parseApprovedOnText,
+  parseDecimal,
+  rawRowFingerprint,
+  refFromDate,
+  usdFromInr,
+  validateFxRate
+};

@@ -162,6 +162,18 @@ const archivePolicies = Object.freeze([
   // v3.2.18【导入模板】：选文件并识别为新模板（只读预检）与取消命名时丢弃；确认后仍走 template:import 写入
   createExcludePolicy('template:prepare-import', 'staging-preflight-only'),
   createExcludePolicy('template:discard-import', 'staging-preflight-only'),
+  // v3.2.26 Amazon Inbounds单管理：状态与数据管理三栏查询（只读）；选原始表 / 关联表并与库内比对（只读预检）及放弃预检；
+  //   置入汇率前的制单概况（只读）。入库、制单、删除、回导与各类导出走 support action
+  createExcludePolicy('amazonInbounds:state', 'read-only-query'),
+  createExcludePolicy('amazonInbounds:data:list-results', 'read-only-query'),
+  createExcludePolicy('amazonInbounds:data:list-links', 'read-only-query'),
+  createExcludePolicy('amazonInbounds:data:list-raw-files', 'read-only-query'),
+  createExcludePolicy('amazonInbounds:data:get-raw-file', 'read-only-query'),
+  createExcludePolicy('amazonInbounds:import:prepare', 'staging-preflight-only'),
+  createExcludePolicy('amazonInbounds:import:discard', 'staging-preflight-only'),
+  createExcludePolicy('amazonInbounds:data:link-import:prepare', 'staging-preflight-only'),
+  createExcludePolicy('amazonInbounds:data:link-import:discard', 'staging-preflight-only'),
+  createExcludePolicy('amazonInbounds:run:preflight', 'preview-only'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

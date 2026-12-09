@@ -4597,6 +4597,90 @@
       },
       "deprecatedEntrypoints": [],
       "directory": null
+    },
+    {
+      "id": "renderer-amazon-inbounds",
+      "governance": "G3",
+      "owner": "feat/amazon-inbounds-management",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer-amazon-inbounds.js"
+      ],
+      "allowedLocal": [
+        "src/renderer-amazon-inbounds.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer-amazon-inbounds.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__amazonInboundsController"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer-amazon-inbounds.js",
+          "exportsGlobal": [
+            "__amazonInboundsController"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer-amazon-inbounds.js",
+        "name": "createAmazonInboundsController",
+        "parameters": [
+          "api",
+          "panel",
+          "modalHost"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "commitImport",
+          "commitLinkImport",
+          "deleteRawFile",
+          "discardImport",
+          "discardLinkImport",
+          "exportData",
+          "exportResult",
+          "getRawFile",
+          "getState",
+          "listLinks",
+          "listRawFiles",
+          "listResults",
+          "preflightRun",
+          "prepareImport",
+          "prepareLinkImport",
+          "run",
+          "saveRawFile"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
     }
   ],
   "generatedModules": [

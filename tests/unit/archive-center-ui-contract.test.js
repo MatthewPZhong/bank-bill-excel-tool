@@ -210,8 +210,8 @@ test.describe('v3.1.13 设置与存档中心静态契约', () => {
     const modulesStart = renderer.indexOf('const MODULES = Object.freeze({');
     const modulesEnd = renderer.indexOf('const RENDERER_STARTUP_MARKS', modulesStart);
     const modulesSource = renderer.slice(modulesStart, modulesEnd);
-    // v3.2.20：四个对账模块下线，主模块清单 13 → 9。
-    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 9);
+    // v3.2.20：四个对账模块下线，主模块清单 13 → 9；v3.2.26：新增 Amazon Inbounds单管理，9 → 10。
+    assert.equal((modulesSource.match(/\n\s+id:\s*'[^']+'/g) || []).length, 10);
     assert.doesNotMatch(modulesSource, /id:\s*'archive-center'/);
     const archiveModulesStart = renderer.indexOf('const archiveModules = new Map(');
     const archiveModulesEnd = renderer.indexOf('const archiveState = {', archiveModulesStart);

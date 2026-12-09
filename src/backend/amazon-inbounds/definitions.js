@@ -1,0 +1,81 @@
+'use strict';
+
+// Amazon Inbounds单管理：三张表的表头与常量。口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md。
+
+const RAW_INDEX_HEADER = '0';
+const RAW_BUSINESS_HEADERS = Object.freeze([
+  'StoreName',
+  'Amazon SellerID',
+  'StatementNumber',
+  'ShipmentNumber',
+  '[PayableToMerchant (INR)]',
+  'ApprovedBy',
+  'Approved_On'
+]);
+// 原始表模板：首列是来源系统导出的序号列，表头为 0。
+const RAW_HEADERS = Object.freeze([RAW_INDEX_HEADER, ...RAW_BUSINESS_HEADERS]);
+const LINK_HEADERS = Object.freeze([
+  'File Name',
+  ...RAW_BUSINESS_HEADERS,
+  'Batch #',
+  'FX Rate',
+  'USD',
+  'Seller ID',
+  'Ref'
+]);
+const RESULT_HEADERS = Object.freeze(['payment_id', 'shop/merchant/seller_id', 'amount', 'currency']);
+const RESULT_CURRENCY = 'USD';
+
+const RAW_TABLE_NAME = 'Amazon Inbounds单原始表';
+const LINK_TABLE_NAME = 'Amazon Inbounds单关联表';
+const RESULT_TABLE_NAME = 'Amazon Inbounds单结果表';
+
+const RAW_FILE_STATUS = Object.freeze({ PENDING: 'pending', LINKED: 'linked' });
+const RUN_KIND = Object.freeze({ RUN: 'run', REMAKE: 'remake' });
+const HISTORY_OPERATION = Object.freeze({
+  REMAKE: 'remake',
+  LINK_IMPORT_UPDATE: 'link-import-update',
+  LINK_IMPORT_DELETE: 'link-import-delete',
+  RAW_FILE_DELETE: 'raw-file-delete'
+});
+
+const BATCH_NUMBER_DIGITS = 6;
+const BATCH_NUMBER_MAX = 999999;
+const FX_RATE_MAX_INTEGER_DIGITS = 9;
+const FX_RATE_MAX_DECIMALS = 8;
+const USD_DECIMALS = 2;
+
+// 主进程同步读取，先按体积和行数挡掉明显不是本模块的文件。
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_DATA_ROWS = 100000;
+
+// 与关联表模板一致的数字格式。
+const NUMBER_FORMATS = Object.freeze({
+  amount: '#,##0.00',
+  fxRate: '0.00000000',
+  approvedOn: '[$-409]yyyy/m/d\\ h:mm\\ AM/PM;@',
+  text: '@'
+});
+
+module.exports = {
+  BATCH_NUMBER_DIGITS,
+  BATCH_NUMBER_MAX,
+  FX_RATE_MAX_DECIMALS,
+  FX_RATE_MAX_INTEGER_DIGITS,
+  HISTORY_OPERATION,
+  LINK_HEADERS,
+  LINK_TABLE_NAME,
+  MAX_DATA_ROWS,
+  MAX_FILE_BYTES,
+  NUMBER_FORMATS,
+  RAW_BUSINESS_HEADERS,
+  RAW_FILE_STATUS,
+  RAW_HEADERS,
+  RAW_INDEX_HEADER,
+  RAW_TABLE_NAME,
+  RESULT_CURRENCY,
+  RESULT_HEADERS,
+  RESULT_TABLE_NAME,
+  RUN_KIND,
+  USD_DECIMALS
+};

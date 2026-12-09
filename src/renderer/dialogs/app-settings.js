@@ -323,9 +323,12 @@ function createAppUpdateSettingsDialog(options = {}) {
   dialog.setAttribute('aria-modal', 'true');
   dialog.setAttribute('aria-labelledby', 'appUpdateSettingsTitle');
 
+  // Amazon Inbounds单管理不接存档中心（数据在主库，由模块自己的数据管理查看与导出），不出现在模块筛选里。
   const archiveModules = new Map(
     [
-      ...Object.values(MODULES).map((module) => [module.id, module.name]),
+      ...Object.values(MODULES)
+        .filter((module) => module.id !== 'amazon-inbounds')
+        .map((module) => [module.id, module.name]),
       ['toolbox', '工具箱']
     ]
   );

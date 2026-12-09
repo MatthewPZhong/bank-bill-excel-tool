@@ -66,6 +66,17 @@ const activeAuthority = Object.freeze({
   legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isRetiredAction(actionKey))
 });
 const newPreparationPolicies = [
+  // v3.2.26 Amazon Inbounds单管理：状态与数据管理查询、选文件比对与放弃、置入汇率前的制单概况
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:get-raw-file', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:link-import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:link-import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-links', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-raw-files', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:data:list-results', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:run:preflight', excludeReason: 'preview-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'amazonInbounds:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
   { batchPolicy: 'exclude', channel: 'automation:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -129,7 +140,15 @@ const newSupportActions = [
   { channel: 'automation:save-bindings', kind: 'support-action', reason: 'automation-settings' },
   { channel: 'template:update-headers', kind: 'support-action', reason: 'statement-template' },
   // v3.2.18 映射关系管理【特征值管理】：保存 / 删除模板特征值
-  { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' }
+  { channel: 'template:save-feature-filters', kind: 'support-action', reason: 'statement-template-feature-filter' },
+  // v3.2.26 Amazon Inbounds单管理：原始表入库、制单、删除原始表、回导关联表（主库写入、无文件）；三类用户另存导出
+  { channel: 'amazonInbounds:import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:run', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:data:delete-raw-file', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:data:link-import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
+  { channel: 'amazonInbounds:export:result', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'amazonInbounds:data:save-raw-file', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'amazonInbounds:data:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
