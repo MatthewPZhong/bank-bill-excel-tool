@@ -66,6 +66,7 @@
 | 活动日志 | `logs/{YYYY-MM}/{MM-DD}/{error,warning,info}.log`（JSON Lines；`app_activity_log.txt` 自 v2.1.12 起不再写入） |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
 | Billflow 自动化日志 / 任务账本 / 被任务覆盖的原余额记录 | `automation/automation_activity_log.txt` / `automation/ledger.json` / `automation/restore/` |
+| AI助手 的命令行工作目录 | `{userData}/ai-assistant/workdir`（专用空目录；设置与密文 Key 在主 SQLite，对话内容不落盘）|
 
 ## 约定与分支
 - 界面、用户输出、文档、错误及注释使用中文；代码、注释、文档、提交、PR 和生成产物不加 AI 署名或标识。
@@ -85,6 +86,8 @@
 - [网银账单「余额校验」模式](src/main-process/balance-check/README.md)：余额账单与余额管理记录的比对与补入口径、IPC 登记与验证入口。
 - [Billflow 自动化对接](src/main-process/billflow-automation/README.md)：设置 → AI设置的启用开关与银行对照、交换目录的任务处理、无交易结转与回滚口径、验证入口。
 - [Amazon Inbounds单管理](src/main-process/amazon-inbounds/README.md)：原始表导入比对、置入汇率制单与重新制单、Batch # 与 USD 口径、数据管理三栏与回导关联表、IPC 登记与验证入口。
+- [应用后台、托盘与开机自启动](src/main-process/app-background/README.md)：设置 → 通用设置的两个勾选框、点 × 隐藏到托盘的判定、不启用的运行方式、与 main.js 的接缝。
+- [AI助手浮窗](src/main-process/ai-assistant/README.md)：仅聊天的边界与固定命令行参数、设置键、浮窗与对话的结构、两种接入、内存准入与验证入口。
 
 - G7 执行与归档静态装配：[execution-descriptors/README.md](src/main-process/execution-descriptors/README.md)。
 

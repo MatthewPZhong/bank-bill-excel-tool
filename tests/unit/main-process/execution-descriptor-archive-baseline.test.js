@@ -80,6 +80,13 @@ const activeAuthority = Object.freeze({
   legacyHandlerPairs: baseline.authority.legacyHandlerPairs.filter(([actionKey]) => !isInactiveAction(actionKey))
 });
 const newPreparationPolicies = [
+  // v3.2.26「设置 → AI设置 → AI助手」与 AI助手浮窗（独立窗口）：读写应用设置、发送 / 停止一轮对话
+  { batchPolicy: 'exclude', channel: 'ai-assistant:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:list-models', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:new-session', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:save-settings', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:set-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'ai-assistant:set-gateway-key', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.26 Amazon Inbounds单管理：状态与数据管理查询、选文件比对与放弃、置入汇率前的制单概况
   { batchPolicy: 'exclude', channel: 'amazonInbounds:data:get-raw-file', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'amazonInbounds:data:link-import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
@@ -91,6 +98,10 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'amazonInbounds:import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'amazonInbounds:run:preflight', excludeReason: 'preview-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'amazonInbounds:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.26 AI助手浮窗（独立窗口）：读取浮窗配置、发送 / 停止一轮对话
+  { batchPolicy: 'exclude', channel: 'assistant-window:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'assistant-window:get-config', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'assistant-window:send', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.25「设置 → AI设置 → 自动化」：读取启用状态与银行对照、启用开关、打开日志
   { batchPolicy: 'exclude', channel: 'automation:get-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -111,6 +122,10 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'channel:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17：补录余额「导入余额文件」只读预检
   { batchPolicy: 'exclude', channel: 'file:import-balance-seed-file', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.26「设置 → 通用设置」：开机自启动、开启应用后台
+  { batchPolicy: 'exclude', channel: 'general-settings:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'general-settings:set-background-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'general-settings:set-launch-at-login', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.18 设置 → 数据管理：链接表保留期限读取与保存（只写设置，清理由空闲任务执行）
   { batchPolicy: 'exclude', channel: 'linked-table:get-retention-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'linked-table:set-retention-days', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
@@ -278,9 +293,9 @@ test('v3.2.26 已清空的平盘 23 个基线 channel 与 2 个 action 全部移
 test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file/no-file/exclude 和 hook 注册', () => {
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
-  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 209 项（167 + 基线后新增 42）。
+  // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 221 项（167 + 基线后新增 54）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 209);
+  assert.equal(policies.length, 221);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

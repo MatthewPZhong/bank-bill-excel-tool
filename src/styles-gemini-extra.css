@@ -6080,6 +6080,62 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
   gap: 10px;
 }
 
+/* —— AI助手 一节与 通用设置（v3.2.26）—— */
+.general-settings-pane { height: 100%; }
+.general-settings-feedback { margin: 14px 0 0; }
+.ai-assistant-heading { margin-top: 30px; }
+.ai-assistant-control,
+.general-settings-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ai-assistant-note,
+.general-settings-note {
+  color: var(--muted);
+  font-size: 13px;
+}
+.ai-assistant-field {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-assistant-field .ai-assistant-input {
+  width: 96px;
+  height: 36px;
+  text-align: right;
+}
+.ai-assistant-field.is-wide .ai-assistant-input {
+  width: 300px;
+  text-align: left;
+}
+.ai-assistant-select { width: 300px; height: 36px; }
+.ai-assistant-unit {
+  min-width: 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+/* 校验提醒：红色圆角矩形，贴在输入框左侧；不挡鼠标 */
+.ai-assistant-bubble {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: #d93025;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(217, 48, 37, 0.28);
+  pointer-events: none;
+}
+.ai-assistant-bubble[hidden] { display: none; }
+
 /* =================== 设置 · 余额管理【导入余额】确认弹窗（v3.2.25） =================== */
 .balance-import-card { width: min(100%, 980px); }
 .balance-import-meta {

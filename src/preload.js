@@ -524,6 +524,21 @@ contextBridge.exposeInMainWorld('desktopApi', {
     listBindings: () => ipcRenderer.invoke('automation:list-bindings'),
     saveBindings: (payload) => ipcRenderer.invoke('automation:save-bindings', payload)
   },
+  // v3.2.26「设置 → 通用设置」：开机自启动、开启应用后台（托盘）
+  generalSettings: {
+    get: () => ipcRenderer.invoke('general-settings:get'),
+    setBackgroundEnabled: (enabled) => ipcRenderer.invoke('general-settings:set-background-enabled', enabled),
+    setLaunchAtLogin: (enabled) => ipcRenderer.invoke('general-settings:set-launch-at-login', enabled)
+  },
+  // v3.2.26「设置 → AI设置 → AI助手」：启用开关、浮窗尺寸与缩回时间、接入方式、默认模型、指定会话
+  aiAssistant: {
+    getSettings: () => ipcRenderer.invoke('ai-assistant:get-settings'),
+    setEnabled: (enabled) => ipcRenderer.invoke('ai-assistant:set-enabled', enabled),
+    saveSettings: (payload) => ipcRenderer.invoke('ai-assistant:save-settings', payload),
+    setGatewayKey: (payload) => ipcRenderer.invoke('ai-assistant:set-gateway-key', payload),
+    newSession: () => ipcRenderer.invoke('ai-assistant:new-session'),
+    listModels: () => ipcRenderer.invoke('ai-assistant:list-models')
+  },
   newAccount: {
     generate: (payload) => ipcRenderer.invoke('new-account:generate', payload),
     exportFile: () => ipcRenderer.invoke('new-account:export')

@@ -335,8 +335,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'archive-center:list-batches',
     'archive-center:list-delete-cleanup-jobs',
     'archive-center:prepare-delete-batch',
+    'ai-assistant:get-settings',
+    'ai-assistant:list-models',
+    'assistant-window:get-config',
     'automation:get-settings',
     'automation:list-bindings',
+    'general-settings:get',
     'balance-adjustment:list',
     'balance-seed:list',
     'bank-accounts:get-overview',
@@ -426,7 +430,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
   'cancel-active-task': Object.freeze([
     'toolbox:split:cancel-read',
     'file:cancel-big-account-selection',
-    'vccFinancialOp:task:cancel'
+    'vccFinancialOp:task:cancel',
+    'assistant-window:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',
@@ -445,8 +450,15 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'app-update:check-now',
     'app-update:restart-and-install',
     'app-update:set-enabled',
+    'ai-assistant:new-session',
+    'ai-assistant:save-settings',
+    'ai-assistant:set-enabled',
+    'ai-assistant:set-gateway-key',
+    'assistant-window:send',
     'automation:open-log',
     'automation:set-enabled',
+    'general-settings:set-background-enabled',
+    'general-settings:set-launch-at-login',
     'background:reset',
     'background:save',
     'linked-table:set-retention-days',

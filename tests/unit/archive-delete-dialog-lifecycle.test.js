@@ -74,7 +74,7 @@ function harness() {
   }
   const context = {
     archiveState: state, overlay, elements: { modalRoot },
-    themeController: null, appearanceView: null, aiSettingsView: null,
+    themeController: null, appearanceView: null, aiSettingsView: null, generalSettingsView: null,
     unsubscribeStorageMigration: null, unsubscribeEntryMaintenanceCompleted: null,
     unsubscribeEntryMaintenanceFailed: null,
     getArchiveCenterApi: () => ({

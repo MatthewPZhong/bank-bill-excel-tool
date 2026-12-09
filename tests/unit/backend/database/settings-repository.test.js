@@ -516,3 +516,25 @@ test.describe('getReleaseNotesLastUpgrade / recordReleaseNotesUpgrade', () => {
     }
   });
 });
+
+test.describe('setSettings：多个设置同一事务写入', () => {
+  test('全部写入；其中一项写不进去时一项都不生效', () => {
+    settingsRepo.setSetting(db, 'general_background_enabled', '1');
+    settingsRepo.setSetting(db, 'ai_assistant_enabled', '1');
+    settingsRepo.setSettings(db, [['general_background_enabled', '0'], ['ai_assistant_enabled', '0']]);
+    assert.deepEqual([settingsRepo.getSetting(db, 'general_background_enabled'), settingsRepo.getSetting(db, 'ai_assistant_enabled')], ['0', '0']);
+    // 第二项违反 NOT NULL：第一项跟着回滚
+    assert.throws(() => settingsRepo.setSettings(db, [['general_background_enabled', '1'], ['ai_assistant_enabled', null]]));
+    assert.deepEqual([settingsRepo.getSetting(db, 'general_background_enabled'), settingsRepo.getSetting(db, 'ai_assistant_enabled')], ['0', '0']);
+    // 回滚后连接可继续使用
+    settingsRepo.setSettings(db, [['general_background_enabled', '1']]);
+    assert.equal(settingsRepo.getSetting(db, 'general_background_enabled'), '1');
+  });
+
+  test('条目格式不对时整次拒绝，不开事务', () => {
+    assert.throws(() => settingsRepo.setSettings(db, [['a', '1'], 'b']), /\[键, 值\]/);
+    assert.throws(() => settingsRepo.setSettings(db, [['', '1']]), /\[键, 值\]/);
+    assert.equal(settingsRepo.getSetting(db, 'a'), null);
+    settingsRepo.setSettings(db, []);
+  });
+});

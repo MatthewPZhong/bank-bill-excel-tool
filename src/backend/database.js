@@ -1033,6 +1033,10 @@ class AppDatabase {
     return settingsRepository.setSetting(this.db, settingKey, settingValue);
   }
 
+  setSettings(entries) {
+    return settingsRepository.setSettings(this.db, entries);
+  }
+
   getEnumConfig() {
     return settingsRepository.getEnumConfig(this.db);
   }

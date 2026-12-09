@@ -3856,6 +3856,7 @@
           "getAppUpdateStatus",
           "getDarkModeController",
           "mountAiSettings",
+          "mountGeneralSettings",
           "mountAppearanceSettings",
           "mountBalanceManagement",
           "mountBankAccounts",
@@ -4183,6 +4184,12 @@
       },
       "allowedApiFields": {
         "api": [
+          "aiAssistant.getSettings",
+          "aiAssistant.listModels",
+          "aiAssistant.newSession",
+          "aiAssistant.saveSettings",
+          "aiAssistant.setEnabled",
+          "aiAssistant.setGatewayKey",
           "automation.getSettings",
           "automation.listBindings",
           "automation.openLog",
@@ -4209,6 +4216,64 @@
         ],
         "ui": [
           "escapeHtml"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
+    },
+    {
+      "id": "renderer-dialog-general-settings",
+      "governance": "G3",
+      "owner": "feat/ai-assistant-floating-window",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer/dialogs/general-settings.js"
+      ],
+      "allowedLocal": [
+        "src/renderer/dialogs/general-settings.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer/dialogs/general-settings.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__generalSettingsDialogs"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer/dialogs/general-settings.js",
+          "exportsGlobal": [
+            "__generalSettingsDialogs"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer/dialogs/general-settings.js",
+        "name": "createGeneralSettingsDialogs",
+        "parameters": [
+          "api"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "generalSettings.get",
+          "generalSettings.setBackgroundEnabled",
+          "generalSettings.setLaunchAtLogin"
         ]
       },
       "deprecatedEntrypoints": [],
@@ -29190,6 +29255,215 @@
       ],
       "reason": "v3.2.26 平盘对账后端清空：read-only-exports/position/worker-entry.js 从两个平台 adapter 的 worker 入口集合中移除；position-reconciliation/import-dispatch.js 随后端删除，其三处 require.resolve 登记一并移除。只减少允许目标与登记位置，不新增任何加载。",
       "designDoc": "changes/v3.2.26/feat/position-backend-reset/techdoc.md"
+    },
+    {
+      "sourceCommit": "35cba8c679ef675fa99889dd0db982e91e018cc6",
+      "sourcePolicyBlob": "6972ba1acb7a7fe7471b669c7d524bac923ec746",
+      "boundaryId": "renderer-dialog-ai-settings",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "automation.getSettings",
+          "automation.listBindings",
+          "automation.openLog",
+          "automation.saveBindings",
+          "automation.setEnabled",
+          "statementChannels.list",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "aiAssistant.getSettings",
+          "aiAssistant.listModels",
+          "aiAssistant.newSession",
+          "aiAssistant.saveSettings",
+          "aiAssistant.setEnabled",
+          "aiAssistant.setGatewayKey",
+          "automation.getSettings",
+          "automation.listBindings",
+          "automation.openLog",
+          "automation.saveBindings",
+          "automation.setEnabled",
+          "statementChannels.list",
+          "templates.list"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "escapeHtml"
+        ]
+      },
+      "reason": "v3.2.26 设置 → AI设置 新增「AI助手」一节：启用开关、缩回时间、圆点直径、胶囊宽度、接入方式、默认模型、指定会话与 API Key，经 aiAssistant 的六个窄接口（getSettings、setEnabled、saveSettings、setGatewayKey、newSession、listModels）读写 Main；API Key 只写不读，页面不接触对话内容。",
+      "designDoc": "changes/v3.2.26/feat/ai-assistant-floating-window/spec.md"
+    },
+    {
+      "sourceCommit": "35cba8c679ef675fa99889dd0db982e91e018cc6",
+      "sourcePolicyBlob": "6972ba1acb7a7fe7471b669c7d524bac923ec746",
+      "boundaryId": "renderer-dialog-app-settings",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "appUpdate.checkNow",
+          "appUpdate.getStatus",
+          "appUpdate.onStatusChanged",
+          "appUpdate.restartAndInstall",
+          "appUpdate.setEnabled",
+          "archiveCenter.changeStorageLocation",
+          "archiveCenter.deleteBatch",
+          "archiveCenter.getBatch",
+          "archiveCenter.getSettings",
+          "archiveCenter.getStats",
+          "archiveCenter.listBatches",
+          "archiveCenter.listDeleteCleanupJobs",
+          "archiveCenter.onEntryMaintenanceCompleted",
+          "archiveCenter.onEntryMaintenanceFailed",
+          "archiveCenter.onEntryMaintenanceProgress",
+          "archiveCenter.onStorageMigrationProgress",
+          "archiveCenter.openFile",
+          "archiveCenter.prepareDeleteBatch",
+          "archiveCenter.retryBatch",
+          "archiveCenter.retryDeleteCleanupJob",
+          "archiveCenter.saveAs",
+          "archiveCenter.selectRetrySources",
+          "archiveCenter.setLocked",
+          "archiveCenter.setModuleRetentionDays",
+          "archiveCenter.setRetentionDays",
+          "archiveCenter.startEntryMaintenance"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "applyAppUpdateActionResult",
+          "applyAppUpdateStatus",
+          "createConfirmDialog",
+          "escapeHtml",
+          "getAppUpdateStatus",
+          "getDarkModeController",
+          "mountAiSettings",
+          "mountAppearanceSettings",
+          "mountBalanceManagement",
+          "mountBankAccounts",
+          "mountLinkedTableRetention",
+          "mountTemplateFiles",
+          "openReleaseNotes",
+          "refreshOpenAppUpdateDialog",
+          "restartAndInstallAppUpdate"
+        ]
+      },
+      "to": {
+        "api": [
+          "appUpdate.checkNow",
+          "appUpdate.getStatus",
+          "appUpdate.onStatusChanged",
+          "appUpdate.restartAndInstall",
+          "appUpdate.setEnabled",
+          "archiveCenter.changeStorageLocation",
+          "archiveCenter.deleteBatch",
+          "archiveCenter.getBatch",
+          "archiveCenter.getSettings",
+          "archiveCenter.getStats",
+          "archiveCenter.listBatches",
+          "archiveCenter.listDeleteCleanupJobs",
+          "archiveCenter.onEntryMaintenanceCompleted",
+          "archiveCenter.onEntryMaintenanceFailed",
+          "archiveCenter.onEntryMaintenanceProgress",
+          "archiveCenter.onStorageMigrationProgress",
+          "archiveCenter.openFile",
+          "archiveCenter.prepareDeleteBatch",
+          "archiveCenter.retryBatch",
+          "archiveCenter.retryDeleteCleanupJob",
+          "archiveCenter.saveAs",
+          "archiveCenter.selectRetrySources",
+          "archiveCenter.setLocked",
+          "archiveCenter.setModuleRetentionDays",
+          "archiveCenter.setRetentionDays",
+          "archiveCenter.startEntryMaintenance"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "applyAppUpdateActionResult",
+          "applyAppUpdateStatus",
+          "createConfirmDialog",
+          "escapeHtml",
+          "getAppUpdateStatus",
+          "getDarkModeController",
+          "mountAiSettings",
+          "mountGeneralSettings",
+          "mountAppearanceSettings",
+          "mountBalanceManagement",
+          "mountBankAccounts",
+          "mountLinkedTableRetention",
+          "mountTemplateFiles",
+          "openReleaseNotes",
+          "refreshOpenAppUpdateDialog",
+          "restartAndInstallAppUpdate"
+        ]
+      },
+      "reason": "v3.2.26 设置弹窗在「版本管理」下方新增「通用设置」栏（开机自启动、开启应用后台）：栏内视图由独立边界 renderer-dialog-general-settings 提供，设置弹窗只通过注入的 ui.mountGeneralSettings 挂载，不直接访问其接口。",
+      "designDoc": "changes/v3.2.26/feat/ai-assistant-floating-window/spec.md"
     }
   ]
 }

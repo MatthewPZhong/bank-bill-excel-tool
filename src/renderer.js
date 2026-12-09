@@ -650,11 +650,18 @@ const balanceManagementDialogs = window.__balanceManagementDialogs.createBalance
 const aiSettingsDialogs = window.__aiSettingsDialogs.createAiSettingsDialogs({
   api: {
     automation: window.desktopApi.automation,
+    // v3.2.26：AI助手 节（启用、浮窗尺寸与缩回时间、接入方式、默认模型、指定会话）
+    aiAssistant: window.desktopApi.aiAssistant,
     templates: { list: window.desktopApi.templates.list },
     statementChannels: { list: window.desktopApi.statementChannels.list }
   },
   modalBridge,
   ui: { escapeHtml }
+});
+
+// v3.2.26：设置 → 通用设置（开机自启动、开启应用后台）。
+const generalSettingsDialogs = window.__generalSettingsDialogs.createGeneralSettingsDialogs({
+  api: { generalSettings: window.desktopApi.generalSettings }
 });
 
 // v3.2.18：设置 → 数据管理 → 链接表保留期限。
@@ -686,6 +693,7 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
     mountBankAccounts: (pane, options) => bankAccountsDialogs.mountBankAccounts(pane, options),
     mountBalanceManagement: (pane, options) => balanceManagementDialogs.mountBalanceManagement(pane, options),
     mountAiSettings: (pane, options) => aiSettingsDialogs.mountAiSettings(pane, options),
+    mountGeneralSettings: (pane, options) => generalSettingsDialogs.mountGeneralSettings(pane, options),
     mountLinkedTableRetention: (container, options) => linkedTableRetentionDialogs.mountLinkedTableRetention(container, options),
     applyAppUpdateActionResult, applyAppUpdateStatus,
     getAppUpdateStatus: () => state.appUpdateStatus,

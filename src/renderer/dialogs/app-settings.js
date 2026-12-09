@@ -2,7 +2,7 @@
   'use strict';
   function createAppSettingsDialogs({ api, modalBridge, modules: MODULES, ui }) {
     const { escapeHtml, createConfirmDialog, getDarkModeController, mountAppearanceSettings,
-      mountTemplateFiles, mountBankAccounts, mountBalanceManagement, mountAiSettings, mountLinkedTableRetention, applyAppUpdateActionResult, applyAppUpdateStatus, getAppUpdateStatus,
+      mountTemplateFiles, mountBankAccounts, mountBalanceManagement, mountAiSettings, mountGeneralSettings, mountLinkedTableRetention, applyAppUpdateActionResult, applyAppUpdateStatus, getAppUpdateStatus,
       refreshOpenAppUpdateDialog, restartAndInstallAppUpdate, openReleaseNotes } = ui;
 // v3.2.26：存档中心不展示的主模块（后端已清空、等待重做的平盘）。这些模块仍在主菜单的 MODULES 里，
 //   所以存档的模块筛选与期限模块清单要单独排除。须与 src/backend/database/retired-modules.js 的
@@ -323,6 +323,8 @@ function createAppUpdateSettingsDialog(options = {}) {
   const balanceManagementEnabled = typeof mountBalanceManagement === 'function';
   // v3.2.25：设置 → AI设置（位于「余额管理」下方、「外观设置」上方）
   const aiSettingsEnabled = typeof mountAiSettings === 'function';
+  // v3.2.26：设置 → 通用设置（位于「版本管理」下方）
+  const generalSettingsEnabled = typeof mountGeneralSettings === 'function';
   const releaseNotesEnabled = typeof openReleaseNotes === 'function';
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
@@ -392,6 +394,10 @@ function createAppUpdateSettingsDialog(options = {}) {
           <span>版本管理</span>
           <span class="app-settings-nav-dot" data-role="update-nav-dot" aria-label="更新已下载" hidden></span>
         </button>
+        ${generalSettingsEnabled ? `<button class="app-settings-nav-item" type="button" data-tab="general" aria-controls="generalSettingsPane" aria-current="false">
+          <span class="app-settings-nav-icon" aria-hidden="true">⚙</span>
+          <span>通用设置</span>
+        </button>` : ''}
         <button class="app-settings-nav-item" type="button" data-tab="archive" aria-controls="archiveCenterPane" aria-current="false">
           <span class="app-settings-nav-icon" aria-hidden="true">▤</span>
           <span>存档中心</span>
@@ -565,6 +571,7 @@ function createAppUpdateSettingsDialog(options = {}) {
         ${templateFilesEnabled ? '<section id="templateFilesPane" class="app-settings-pane template-center-pane" data-pane="templates" aria-labelledby="templateCenterHeading" hidden></section>' : ''}
         ${bankAccountsEnabled ? '<section id="bankAccountsPane" class="app-settings-pane bank-accounts-pane" data-pane="accounts" aria-labelledby="bankAccountsHeading" hidden></section>' : ''}
         ${balanceManagementEnabled ? '<section id="balanceManagementPane" class="app-settings-pane balance-management-pane" data-pane="balances" aria-labelledby="balanceManagementHeading" hidden></section>' : ''}
+        ${generalSettingsEnabled ? '<section id="generalSettingsPane" class="app-settings-pane general-settings-pane" data-pane="general" aria-labelledby="generalSettingsHeading" hidden></section>' : ''}
         ${aiSettingsEnabled ? '<section id="aiSettingsPane" class="app-settings-pane ai-settings-pane" data-pane="ai" aria-labelledby="aiSettingsHeading" hidden></section>' : ''}
 
         <footer class="dialog-actions right app-settings-footer">
@@ -599,6 +606,8 @@ function createAppUpdateSettingsDialog(options = {}) {
   let balanceManagementView = null;
   const aiPane = dialog.querySelector('[data-pane="ai"]');
   let aiSettingsView = null;
+  const generalPane = dialog.querySelector('[data-pane="general"]');
+  let generalSettingsView = null;
   const archiveBrowser = dialog.querySelector('[data-archive-view="browser"]');
   const archiveSettingsView = dialog.querySelector('[data-archive-view="settings"]');
   const updateFooter = dialog.querySelector('[data-footer="update"]');
@@ -1380,10 +1389,12 @@ function createAppUpdateSettingsDialog(options = {}) {
     const wasAccounts = archiveState.activeTab === 'accounts';
     const wasBalances = archiveState.activeTab === 'balances';
     const wasAi = archiveState.activeTab === 'ai';
+    const wasGeneral = archiveState.activeTab === 'general';
     const unavailable = (requestedTab === 'templates' && !templatePane) || (requestedTab === 'accounts' && !accountsPane)
-      || (requestedTab === 'balances' && !balancesPane) || (requestedTab === 'ai' && !aiPane);
+      || (requestedTab === 'balances' && !balancesPane) || (requestedTab === 'ai' && !aiPane)
+      || (requestedTab === 'general' && !generalPane);
     const tab = unavailable ? 'update' : requestedTab;
-    archiveState.activeTab = ['archive', 'data', 'templates', 'accounts', 'balances', 'ai', 'appearance'].includes(tab) ? tab : 'update';
+    archiveState.activeTab = ['general', 'archive', 'data', 'templates', 'accounts', 'balances', 'ai', 'appearance'].includes(tab) ? tab : 'update';
     dialog.querySelectorAll('[data-tab]').forEach((button) => {
       const active = button.dataset.tab === archiveState.activeTab;
       button.classList.toggle('is-active', active);
@@ -1397,6 +1408,7 @@ function createAppUpdateSettingsDialog(options = {}) {
     if (accountsPane) accountsPane.hidden = archiveState.activeTab !== 'accounts';
     if (balancesPane) balancesPane.hidden = archiveState.activeTab !== 'balances';
     if (aiPane) aiPane.hidden = archiveState.activeTab !== 'ai';
+    if (generalPane) generalPane.hidden = archiveState.activeTab !== 'general';
     updateFooter.hidden = archiveState.activeTab !== 'update';
     if (accountsFooter) accountsFooter.hidden = archiveState.activeTab !== 'accounts';
     if (balancesFooter) balancesFooter.hidden = archiveState.activeTab !== 'balances';
@@ -1419,6 +1431,11 @@ function createAppUpdateSettingsDialog(options = {}) {
       if (!wasAi) aiSettingsView?.enter();
     } else if (wasAi) {
       aiSettingsView?.leave();
+    }
+    if (archiveState.activeTab === 'general') {
+      if (!wasGeneral) generalSettingsView?.enter();
+    } else if (wasGeneral) {
+      generalSettingsView?.leave();
     }
     if (archiveState.activeTab !== 'data' && wasData) leaveDataManagement();
     if (archiveState.activeTab !== 'archive') {
@@ -1640,7 +1657,9 @@ function createAppUpdateSettingsDialog(options = {}) {
       && !archiveState.retentionPendingIntent
       && !linkedRetentionBusy()
       // v3.2.25：自动化「启用」保存未返回时不关闭设置
-      && !(aiSettingsView && aiSettingsView.isBusy());
+      && !(aiSettingsView && aiSettingsView.isBusy())
+      // v3.2.26：通用设置的勾选保存未返回时不关闭设置
+      && !(generalSettingsView && generalSettingsView.isBusy());
   }
 
   function closeSettingsDialog() {
@@ -1820,6 +1839,10 @@ function createAppUpdateSettingsDialog(options = {}) {
         // AI设置的「银行对照」子弹窗压在设置句柄上
         aiSettingsView = mountAiSettings(aiPane, { getParentHandle: () => settingsHandle });
         scope.onDispose(() => aiSettingsView?.destroy());
+      }
+      if (generalPane) {
+        generalSettingsView = mountGeneralSettings(generalPane, { getParentHandle: () => settingsHandle });
+        scope.onDispose(() => generalSettingsView?.destroy());
       }
       if (typeof mountLinkedTableRetention === 'function') {
         linkedRetentionSection.hidden = false;
