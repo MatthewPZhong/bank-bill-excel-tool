@@ -270,6 +270,8 @@
         saveLoop: null,
         // 接口地址保存失败的次数：保存 API Key 前后对比，判断刚改的地址是否落定
         urlSaveFailures: 0,
+        // 开始填写 API Key 那一刻页面上的接口地址与当时的失败次数：这个 Key 只属于那个地址
+        keyBinding: null,
         pending: new Map(),
         // 因填写无效被清空的数字框：保持空白，直到用户重新填写或重新进入本页
         cleared: new Set()
@@ -374,7 +376,8 @@
         providerRows.forEach((row) => { row.hidden = row.dataset.providerRow !== provider; });
         settingInputs.forEach((input) => {
           const field = input.dataset.field;
-          input.disabled = !ready;
+          // 【新建会话】进行中不让再改指定会话：两者的先后以点击顺序为准
+          input.disabled = !ready || (field === 'workbuddySessionId' && state.sessionBusy);
           if (!ready) return;
           if (isNumberField(field)) input.placeholder = String(current[field]);
           // 正在编辑、等待保存或刚被清空的框不回填
@@ -525,13 +528,21 @@
         render();
       }
 
+      function currentKeyBinding() {
+        const urlInput = settingInputs.find((item) => item.dataset.field === 'gatewayBaseUrl');
+        return { baseUrl: urlInput ? urlInput.value.trim() : '', failures: state.urlSaveFailures };
+      }
+
       async function saveKey(apiKey) {
         if (!state.loaded || state.keyBusy) return;
         hideBubble('gatewayApiKey');
         state.keyBusy = true;
+        // 这个 Key 属于用户开始填写它时页面上的那个接口地址（没有记录时取此刻的）；之后地址框被恢复成别的值也不改变归属
+        const binding = state.keyBinding || currentKeyBinding();
+        state.keyBinding = null;
         render();
-        // Key 要存到用户眼前这个接口地址名下：先等排队中的保存（可能正是刚改的接口地址）落定
-        const urlFailuresBefore = state.urlSaveFailures;
+        // 先等排队中的保存（可能正是刚改的接口地址）落定
+        const urlFailuresBefore = binding.failures;
         while (state.saveLoop) {
           try {
             await state.saveLoop;
@@ -549,12 +560,11 @@
           return;
         }
         state.requestId += 1;
-        const urlInput = settingInputs.find((item) => item.dataset.field === 'gatewayBaseUrl');
         let result = null;
         let failure = '';
         try {
-          // 连同页面上显示的接口地址一起交给 Main 核对
-          result = await requireAssistantApi('setGatewayKey').setGatewayKey({ apiKey, baseUrl: urlInput ? urlInput.value.trim() : '' });
+          // 连同填写时页面上的接口地址一起交给 Main 核对：它与已保存的地址不是同一个服务就不保存
+          result = await requireAssistantApi('setGatewayKey').setGatewayKey({ apiKey, baseUrl: binding.baseUrl });
           if (!result || result.status !== 'success') failure = (result && result.message) || '保存 API Key 失败';
         } catch (error) {
           failure = errorText(error, '保存 API Key 失败');
@@ -573,9 +583,18 @@
       async function newSession() {
         if (!state.loaded || state.sessionBusy) return;
         state.sessionBusy = true;
-        state.requestId += 1;
         state.pending.delete('workbuddySessionId');
         render();
+        // 已经发出去的会话 ID 保存撤不回来：等它落定再新建，否则它可能晚于新建写回原来的 ID
+        while (state.saveLoop) {
+          try {
+            await state.saveLoop;
+          } catch (_error) {
+            // 保存队列的失败已各自提示
+          }
+        }
+        if (!alive()) return;
+        state.requestId += 1;
         let result = null;
         let failure = '';
         try {
@@ -598,6 +617,10 @@
       clearKeyButton.addEventListener('click', () => { saveKey(''); });
       keyInput.addEventListener('change', () => {
         if (keyInput.value.trim()) saveKey(keyInput.value.trim());
+      });
+      keyInput.addEventListener('input', () => {
+        if (!keyInput.value) state.keyBinding = null;
+        else if (!state.keyBinding) state.keyBinding = currentKeyBinding();
       });
       settingInputs.concat(keyInput).forEach((input) => {
         const field = input.dataset.field;

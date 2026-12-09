@@ -591,3 +591,33 @@ test('WorkBuddy：停止后命令行还没退出就退出应用——仍在收�
   for (let attempt = 0; attempt < 30 && alive(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(alive(), false, '不依赖退出后不会再运行的定时器');
 });
+
+// ---- 以下为 Codex 第 3 轮审查后补的回归用例 ----
+
+test('填回与原来等价的接入配置（地址末尾多一个 /、同一个会话 ID、同一种接入方式）不打断对话；浮窗页面重新加载则清空主进程里的对话', async () => {
+  const requests = [];
+  const fetchImpl = async (_url, init) => { requests.push(JSON.parse(init.body).messages); return sseResponse(['答']); };
+  const { assistant, state } = createHarness({
+    stored: {
+      [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1',
+      [KEYS.gatewayModel]: 'corp-gpt', [KEYS.workbuddySessionId]: 'sess-kept-1'
+    },
+    fetchImpl
+  });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.start();
+  assistant.sendMessage('第一问');
+  await waitForTurnEnd(state, 1);
+  for (const patch of [{ gatewayBaseUrl: ' https://a.example.test/v1/ ' }, { workbuddySessionId: ' sess-kept-1 ' }, { provider: 'gateway' }]) {
+    assert.equal(assistant.saveSettings(patch).status, 'success');
+  }
+  assert.equal(state.window.sent.some((event) => event.type === 'reset'), false);
+  assistant.sendMessage('第二问');
+  await waitForTurnEnd(state, 2);
+  assert.equal(requests[1].length, 3, '历史还在');
+  // 页面重新加载：界面上已是空白对话
+  state.window.options.onPageLoaded();
+  assistant.sendMessage('第三问');
+  await waitForTurnEnd(state, 3);
+  assert.deepEqual(requests[2], [{ role: 'user', content: '第三问' }]);
+});

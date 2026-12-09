@@ -101,6 +101,34 @@ const MODES = {
     `], { stdio: ['ignore', 'inherit', 'inherit'] });
     hang();
   },
+  // 启动器自己马上退出，回复由它派生的进程稍后写出（继承输出管道）；FAKE_CODEBUDDY_WORKER_HANG=1 时那个进程一直不结束
+  async 'launcher-exits'() {
+    const { spawn } = require('node:child_process');
+    const worker = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      if (process.env.FAKE_CODEBUDDY_WORKER_PID_FILE) fs.writeFileSync(process.env.FAKE_CODEBUDDY_WORKER_PID_FILE, String(process.pid));
+      const write = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+      if (process.env.FAKE_CODEBUDDY_WORKER_HANG === '1') { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); }
+      else setTimeout(() => {
+        write({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(sessionId)}, tools: [] });
+        write({ type: 'stream_event', session_id: ${JSON.stringify(sessionId)}, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '稍后才到的回复' } } });
+        write({ type: 'result', subtype: 'success', is_error: false, session_id: ${JSON.stringify(sessionId)}, result: '稍后才到的回复' });
+      }, 500);
+    `], { stdio: ['ignore', 'inherit', 'inherit'] });
+    worker.unref();
+  },
+  // 启动器派生的进程不继承输出管道、忽略 SIGTERM（把 PID 写到 FAKE_CODEBUDDY_WORKER_PID_FILE）；启动器自己照常响应信号
+  async 'launcher-silent-worker'() {
+    init();
+    delta(deltas[0]);
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, ['-e', `
+      process.on('SIGTERM', () => {});
+      require('node:fs').writeFileSync(process.env.FAKE_CODEBUDDY_WORKER_PID_FILE, String(process.pid));
+      setInterval(() => {}, 1000);
+    `], { stdio: 'ignore' });
+    hang();
+  },
   // 正常回复，但整段输出里都没有 session_id
   async 'no-session'() {
     write({ type: 'system', subtype: 'init', tools: [] });

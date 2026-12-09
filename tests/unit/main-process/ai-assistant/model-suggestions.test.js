@@ -256,3 +256,22 @@ test('findCustomModel：按完整清单核对，不受建议项 200 条上限影
   assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: 'model-251' }), { listAvailable: true, listed: false });
   assert.deepEqual(findCustomModel({ homeDir: home, env: {}, id: SECRET }), { listAvailable: true, listed: false }, '密钥不是模型 ID');
 });
+
+test('findCustomModel：设置了 CODEBUDDY_CONFIG_DIR 时只认该目录的清单——主目录下的旧清单不作数；没设置时取第一份读得到内容的', (t) => {
+  const { homeDir, configDir } = makeHome(t);
+  writeModels(path.join(homeDir, '.codebuddy'), modelsFile([{ id: 'old-model' }]));
+  writeModels(path.join(homeDir, '.workbuddy'), modelsFile([{ id: 'workbuddy-only' }]));
+  const env = { CODEBUDDY_CONFIG_DIR: configDir };
+  // 配置目录里还没有清单：不能用别处的清单放行
+  assert.deepEqual(findCustomModel({ homeDir, env, id: 'old-model' }), { listAvailable: false, listed: false });
+  writeModels(configDir, modelsFile([{ id: 'current-model' }]));
+  assert.deepEqual(findCustomModel({ homeDir, env, id: 'old-model' }), { listAvailable: true, listed: false });
+  assert.deepEqual(findCustomModel({ homeDir, env, id: 'current-model' }), { listAvailable: true, listed: true });
+  // 建议项仍然多来源合并
+  assert.deepEqual(listModelSuggestions({ homeDir, env }).map((item) => item.id), ['current-model', 'old-model', 'workbuddy-only']);
+  // 没设置配置目录：.codebuddy 有清单就只认它
+  assert.deepEqual(findCustomModel({ homeDir, env: {}, id: 'old-model' }), { listAvailable: true, listed: true });
+  assert.deepEqual(findCustomModel({ homeDir, env: {}, id: 'workbuddy-only' }), { listAvailable: true, listed: false });
+  fs.rmSync(path.join(homeDir, '.codebuddy'), { recursive: true });
+  assert.deepEqual(findCustomModel({ homeDir, env: {}, id: 'workbuddy-only' }), { listAvailable: true, listed: true });
+});

@@ -53,14 +53,16 @@ function listModelSuggestions({ homeDir, env, fsImpl = fs } = {}) {
 }
 
 // 发送前核对默认模型是否在自定义模型清单里：查完整清单，不受下拉建议项数量上限影响。
+//   只认命令行实际会用的那一份清单：设置了 CODEBUDDY_CONFIG_DIR 就只看它（别处的旧清单证明不了什么），
+//   否则按 .codebuddy → .workbuddy 取第一份读得到内容的。建议项可以多来源合并，放行不可以。
 function findCustomModel({ homeDir, env, id, fsImpl = fs } = {}) {
-  let listAvailable = false;
-  for (const file of candidateFiles({ homeDir, env })) {
+  const configDir = String((env && env.CODEBUDDY_CONFIG_DIR) || '').trim();
+  const files = configDir ? [path.join(configDir, 'models.json')] : candidateFiles({ homeDir, env });
+  for (const file of files) {
     const entries = readModelEntries(file, fsImpl);
-    if (entries.length) listAvailable = true;
-    if (entries.some((entry) => entry.id === id)) return { listAvailable: true, listed: true };
+    if (entries.length) return { listAvailable: true, listed: entries.some((entry) => entry.id === id) };
   }
-  return { listAvailable, listed: false };
+  return { listAvailable: false, listed: false };
 }
 
 module.exports = {

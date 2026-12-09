@@ -412,7 +412,8 @@ function startTurn(sandbox, {
   fakeEnv = {},
   turnTimeoutMs,
   onDelta,
-  withSessionCallback = true
+  withSessionCallback = true,
+  terminateImpl
 } = {}) {
   const deltas = [];
   const sessionIds = [];
@@ -425,8 +426,11 @@ function startTurn(sandbox, {
       PATH: process.env.PATH,
       FAKE_CODEBUDDY_MODE: mode,
       FAKE_CODEBUDDY_RECORD: sandbox.recordFile,
+      // 续接成功的命令行返回的就是被续接的那个会话
+      ...(config.sessionId ? { FAKE_CODEBUDDY_SESSION_ID: config.sessionId } : {}),
       ...fakeEnv
     },
+    ...(terminateImpl ? { terminateImpl } : {}),
     ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }),
     ...(withSessionCallback ? { onSessionId: (id) => sessionIds.push(id) } : {})
   });
@@ -521,12 +525,21 @@ spawnTest('startTurn：首轮（未指定会话）把命令行给的 session id 
 
 spawnTest('startTurn：已指定会话时带 --resume，且不回填 session id', async (t) => {
   const sandbox = makeSandbox(t);
-  const turn = startTurn(sandbox, { config: { sessionId: 'sess-existing-7' }, fakeEnv: { FAKE_CODEBUDDY_SESSION_ID: 'sess-other-99' } });
+  const turn = startTurn(sandbox, { config: { sessionId: 'sess-existing-7' } });
   assert.deepEqual(await turn.handle.promise, { cancelled: false });
   assert.deepEqual(turn.sessionIds, []);
   const { argv } = readRecord(sandbox);
   assert.equal(argv[argv.indexOf('--resume') + 1], 'sess-existing-7');
   assertChatOnlyArgs(argv);
+});
+
+spawnTest('startTurn：要求续接指定会话、命令行却返回另一个会话时，停止本轮并说明——不显示这次的回复，也不回填', async (t) => {
+  const sandbox = makeSandbox(t);
+  const turn = startTurn(sandbox, { mode: 'hang', config: { sessionId: 'sess-existing-7' }, fakeEnv: { FAKE_CODEBUDDY_SESSION_ID: 'sess-other-99' } });
+  await assert.rejects(turn.handle.promise, providerError('SESSION_MISMATCH', (error) => assert.match(error.message, /没有续接上.*新建会话/)));
+  assert.deepEqual(turn.deltas, [], '另一个会话的回复不显示');
+  assert.deepEqual(turn.sessionIds, []);
+  assert.equal(isProcessAlive(readRecord(sandbox).pid), false);
 });
 
 spawnTest('startTurn：没有提供 onSessionId 回调也能正常完成', async (t) => {
@@ -617,7 +630,7 @@ spawnTest('startTurn：cancel() 后以 { cancelled: true } 结束，子进程确
   assert.deepEqual(turn.deltas, ['你好']);
   const { pid } = readRecord(sandbox);
   assert.equal(isProcessAlive(pid), true);
-  assert.equal(carrierCount(), before + 1, '对话进行中登记为一个内存载体');
+  assert.equal(carrierCount(), before + 2, '对话进行中有两条内存登记：直接进程一条，本轮的生命周期一条');
 
   turn.handle.cancel();
   assert.deepEqual(await turn.handle.promise, { cancelled: true });
@@ -697,6 +710,54 @@ spawnTest('startTurn：停止与退出时同样结束派生的进程——普通
     if (options) assert.equal(Date.now() - startedAt < 400, true, '退出时不等升级定时器');
     assert.equal(await waitUntilDead(workerPid), true, '派生的进程没有留下');
   }
+});
+
+spawnTest('startTurn：命令行是启动器、自己先退出时，内存登记保留到真正出回复的进程结束', async (t) => {
+  const sandbox = makeSandbox(t);
+  const before = carrierCount();
+  const turn = startTurn(sandbox, { mode: 'launcher-exits' });
+  while (!fs.existsSync(sandbox.recordFile)) await pause(10);
+  const launcherPid = readRecord(sandbox).pid;
+  assert.equal(await waitUntilDead(launcherPid), true, '启动器已退出');
+  await pause(100);
+  assert.deepEqual(turn.deltas, [], '回复还没到');
+  assert.equal(carrierCount(), before + 1, '启动器退出后仍有登记：低内存任务此时不能获准');
+  assert.deepEqual(await turn.handle.promise, { cancelled: false });
+  assert.deepEqual(turn.deltas, ['稍后才到的回复']);
+  assert.equal(carrierCount(), before);
+});
+
+spawnTest('startTurn：启动器已退出、派生的进程占着输出管道又结束不掉时（Windows 上按 PID 结束不了它），硬超时仍在限时内收尾', async (t) => {
+  const sandbox = makeSandbox(t);
+  const pidFile = path.join(sandbox.root, 'worker.pid');
+  const before = carrierCount();
+  const startedAt = Date.now();
+  const turn = startTurn(sandbox, {
+    mode: 'launcher-exits',
+    turnTimeoutMs: 400,
+    fakeEnv: { FAKE_CODEBUDDY_WORKER_HANG: '1', FAKE_CODEBUDDY_WORKER_PID_FILE: pidFile },
+    // 模拟结束不了派生进程的情形
+    terminateImpl: () => {}
+  });
+  const workerPid = await waitForFile(pidFile);
+  t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
+  await assert.rejects(turn.handle.promise, providerError('TIMEOUT'));
+  assert.equal(Date.now() - startedAt < 400 + 1500, true, `应在限时内收尾，实际用了 ${Date.now() - startedAt}ms`);
+  assert.equal(carrierCount(), before, '收尾后登记释放');
+});
+
+spawnTest('startTurn：停止时启动器随即退出、管道关闭，但它派生的进程忽略 SIGTERM 且不占管道——收尾时仍对整个进程组强制结束', async (t) => {
+  const sandbox = makeSandbox(t);
+  const pidFile = path.join(sandbox.root, 'worker.pid');
+  const turn = startTurn(sandbox, { mode: 'launcher-silent-worker', fakeEnv: { FAKE_CODEBUDDY_WORKER_PID_FILE: pidFile } });
+  await turn.firstDelta;
+  const workerPid = await waitForFile(pidFile);
+  t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch (_error) { /* 已结束 */ } });
+  const startedAt = Date.now();
+  turn.handle.cancel();
+  assert.deepEqual(await turn.handle.promise, { cancelled: true });
+  assert.equal(Date.now() - startedAt < 400, true, '管道一关就收尾，早于 500ms 的升级定时器');
+  assert.equal(await waitUntilDead(workerPid), true, '派生的进程没有留下');
 });
 
 test('terminateProcessTree：POSIX 对整个进程组发信号，发不了时退回只结束直接进程；没有 PID 时什么都不做', () => {

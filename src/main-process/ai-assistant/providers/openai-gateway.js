@@ -114,8 +114,10 @@ function createOpenAiGatewayProvider({ getConfig, fetchImpl = globalThis.fetch, 
         });
         for await (const chunk of response.body) {
           parser.push(chunk);
-          if (streamError || parser.isDone()) break;
+          if (streamError || parser.isDone() || parser.isOverflowed()) break;
         }
+        // 事件大到不合理（如一直不发事件分隔）：终止请求，不继续攒
+        if (parser.isOverflowed()) throw new AssistantProviderError('STREAM_FORMAT', '模型服务返回的数据格式不正确，已停止本次对话');
         parser.flush();
         if (streamError) throw new AssistantProviderError('MODEL_ERROR', streamError);
         if (!emittedAny) throw new AssistantProviderError('EMPTY_REPLY', '没有收到回复');

@@ -147,11 +147,15 @@ function createFloatWindow({
       destroy();
       if (typeof onLoadFailed === 'function') onLoadFailed();
     };
-    // 页面加载完成后主动下发尺寸与配置，不依赖页面自己来读
-    if (created.webContents && typeof created.webContents.once === 'function') {
-      created.webContents.once('did-finish-load', () => {
+    // 页面每次加载完成（含同一窗口内重新加载）都从圆点开始：窗口收回圆点大小，主动下发尺寸与配置，
+    //   并告知调用方——重新加载后的页面是空白对话，主进程里的对话也要跟着清掉。
+    if (created.webContents && typeof created.webContents.on === 'function') {
+      created.webContents.on('did-finish-load', () => {
         if (window !== created) return;
-        send(describe());
+        mode = 'dot';
+        replyHeight = 0;
+        dragOrigin = null;
+        applyBounds({ notify: true });
         if (typeof onPageLoaded === 'function') onPageLoaded();
       });
     }

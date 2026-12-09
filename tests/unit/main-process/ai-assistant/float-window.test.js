@@ -311,3 +311,18 @@ test('页面加载完成时主动下发尺寸并通知调用方下发配置（�
   stale.webContents.emit('did-finish-load');
   assert.equal(second.state.pageLoads, 0);
 });
+
+test('同一窗口内页面重新加载：窗口收回圆点大小、重新下发尺寸，并再次通知调用方（由它清掉主进程里的对话）', () => {
+  const { floatWindow, current, state } = createHarness();
+  floatWindow.show();
+  const window = current();
+  window.webContents.emit('did-finish-load');
+  floatWindow.applyLayout({ mode: 'reply', replyHeight: 200 });
+  assert.equal(window.bounds.width > 72, true);
+  window.webContents.sent.length = 0;
+  // 重新加载后的页面从圆点、空白对话开始
+  window.webContents.emit('did-finish-load');
+  assert.deepEqual([window.bounds.width, window.bounds.height], [72, 72]);
+  assert.deepEqual(layoutEvents(window).map((event) => event.mode), ['dot']);
+  assert.equal(state.pageLoads, 2);
+});

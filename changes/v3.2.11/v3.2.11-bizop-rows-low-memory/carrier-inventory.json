@@ -4,7 +4,7 @@
   "entries": [
     {
       "file": "src/main-process/ai-assistant/providers/workbuddy-cli.js",
-      "line": 215,
+      "line": 216,
       "carrier": "spawn(resolved.command, [...resolved.prefixArgs, ...args], { cwd, env, stdio, detached, windowsHide })"
     },
     {

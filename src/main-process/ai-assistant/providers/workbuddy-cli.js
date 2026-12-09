@@ -13,6 +13,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFile, execFileSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
 const { memoryCarrierAdmission } = require('../../memory-activity');
 const { createNdjsonParser, createWorkbuddyStreamInterpreter } = require('../stream-parsers');
 const { isValidModelId, isValidSessionId } = require('../settings');
@@ -227,8 +228,17 @@ function createWorkbuddyCliProvider({
       throw new AssistantProviderError('CLI_START_FAILED', '启动 WorkBuddy 命令行失败');
     }
 
+    // 内存准入的登记要覆盖到真正干活的进程结束：命令行可能只是启动器，自己先退出，回复由它派生的进程继续写。
+    //   上面对直接进程的登记在它退出时就释放，这里另登记本轮的生命周期，到输出管道关闭（本轮收尾）才释放。
+    const turnLifetime = new EventEmitter();
+    memoryCarrierAdmission(null).observe(turnLifetime);
+
     let cancelled = false;
     let timedOut = false;
+    let sessionMismatch = false;
+    let exitCode = null;
+    let exitedAt = 0;
+    let finishTurn = () => {};
     let exited = false;
     let processExited = false;
     let sessionIdSeen = false;
@@ -243,6 +253,14 @@ function createWorkbuddyCliProvider({
       terminateImpl({ child, platform, env, force, sync });
     }
 
+    // 已要求结束、直接进程也已退出，但输出管道还被它派生的进程占着：不无限等 close，到时限就收尾。
+    //   （Windows 上直接进程退出后无法再按 PID 结束它派生的进程，这一步保证界面与内存登记不被一直占着。）
+    function finishIfStuck() {
+      if (exited || !processExited || Date.now() - exitedAt < CLOSE_GRACE_MS) return;
+      try { child.stdout.destroy(); child.stderr.destroy(); } catch (_error) { /* 流已关闭 */ }
+      finishTurn(exitCode, null);
+    }
+
     function kill({ immediate = false } = {}) {
       if (exited) return;
       terminate(immediate, immediate);
@@ -250,18 +268,25 @@ function createWorkbuddyCliProvider({
         killTimer = setInterval(() => {
           if (exited) return;
           terminate(true, false);
+          finishIfStuck();
         }, KILL_RETRY_MS);
         if (typeof killTimer.unref === 'function') killTimer.unref();
       }
     }
 
     const interpreter = createWorkbuddyStreamInterpreter({
-      onDelta: (delta) => { if (!cancelled && !timedOut) onDelta(delta); },
+      onDelta: (delta) => { if (!cancelled && !timedOut && !sessionMismatch) onDelta(delta); },
       onSessionId: (sessionId) => {
         // 已停止的轮次（新建会话、换了会话 ID、缩回）迟到的会话 ID 不回填
         if (cancelled || timedOut) return;
         // 不合规的 ID 进不了下一轮的 --resume 参数，等同于没有取得
         if (!isValidSessionId(sessionId)) return;
+        // 要求续接指定会话，命令行却给了另一个会话：没有续接上。不显示这次的回复，也不改已配置的会话
+        if (config.sessionId && sessionId !== config.sessionId) {
+          sessionMismatch = true;
+          kill();
+          return;
+        }
         sessionIdSeen = true;
         if (!config.sessionId && typeof onSessionId === 'function') onSessionId(sessionId);
       }
@@ -278,6 +303,12 @@ function createWorkbuddyCliProvider({
         exited = true;
         clearTimeout(timeout);
         if (killTimer) clearInterval(killTimer);
+        // 被要求结束的轮次：直接进程的管道关了不代表它派生的进程都退出了（可能忽略了 SIGTERM、也没继承管道），
+        //   收尾时对整个进程组再强制结束一次，不依赖已被清掉的升级定时器
+        if ((cancelled || timedOut || sessionMismatch) && platform !== 'win32' && !spawnError) {
+          terminateImpl({ child, platform, env, force: true, sync: false });
+        }
+        turnLifetime.emit('exit');
         parser.flush();
         const summary = interpreter.summary();
         // 进程没起来时只有 error、没有 exit，而内存登记只认 exit：进程从未存在，补发一次让登记释放，
@@ -288,6 +319,9 @@ function createWorkbuddyCliProvider({
         if (cancelled) return resolve({ cancelled: true });
         if (timedOut) return reject(new AssistantProviderError('TIMEOUT', '模型长时间没有回复，已停止本次对话'));
         if (spawnError) return reject(new AssistantProviderError('CLI_START_FAILED', '启动 WorkBuddy 命令行失败'));
+        if (sessionMismatch) {
+          return reject(new AssistantProviderError('SESSION_MISMATCH', '指定会话没有续接上（命令行返回的是另一个会话），已停止本次对话；请在 AI设置 中重新填写指定会话或新建会话'));
+        }
         const resumeHint = config.sessionId ? '；如果是指定会话无法续接，请在 AI设置 中新建会话' : '';
         if (summary.errorMessage) return reject(new AssistantProviderError('MODEL_ERROR', `${summary.errorMessage}${resumeHint}`));
         if (code !== 0) {
@@ -310,15 +344,11 @@ function createWorkbuddyCliProvider({
       });
       // 流在进程退出后才读完：等 close 再收尾，避免丢最后几行
       child.once('close', (code) => finish(code, null));
+      finishTurn = finish;
       child.once('exit', (code) => {
         processExited = true;
-        // 已要求结束，但派生的进程还占着输出管道：不无限等 close
-        const grace = setTimeout(() => {
-          if (exited || !(cancelled || timedOut)) return;
-          try { child.stdout.destroy(); child.stderr.destroy(); } catch (_error) { /* 流已关闭 */ }
-          finish(code, null);
-        }, CLOSE_GRACE_MS);
-        if (typeof grace.unref === 'function') grace.unref();
+        exitCode = code;
+        exitedAt = Date.now();
       });
       child.once('error', (error) => {
         // 起不来时没有 exit / close；已起来的进程出错则结束它，等 close 收尾

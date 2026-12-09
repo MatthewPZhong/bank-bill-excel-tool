@@ -246,3 +246,19 @@ test('不跟随跳转；接口地址不是 https 且不是本机地址时不发�
   const loopback = createHarness({ config: { ...CONFIG, baseUrl: 'http://127.0.0.1:8080/v1' }, respond: () => streamResponse([deltaLine('好'), sseLine('[DONE]')]) });
   assert.deepEqual(await start(loopback.provider).handle.promise, { cancelled: false });
 });
+
+test('服务端一直发 data 行却不发事件分隔：到上限即终止请求并报流格式错误，不读到超时', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const line = new TextEncoder().encode('data: ' + 'x'.repeat(64 * 1024 - 7) + '\n');
+  const endless = new ReadableStream({
+    pull(controller) { pulled += 1; controller.enqueue(line); },
+    cancel() { cancelled = true; }
+  }, { highWaterMark: 0 });
+  const { provider } = createHarness({ respond: () => new Response(endless, { status: 200 }) });
+  const turn = start(provider);
+  await assert.rejects(turn.handle.promise, expectCode('STREAM_FORMAT'));
+  assert.deepEqual(turn.deltas, []);
+  assert.equal(pulled <= 20, true, `约 1 MiB 后停止读取，实际读了 ${pulled} 块`);
+  assert.equal(cancelled, true, '请求已终止');
+});

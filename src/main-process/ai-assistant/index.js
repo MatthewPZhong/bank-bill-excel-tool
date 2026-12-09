@@ -148,8 +148,10 @@ function createAiAssistant({
     platform,
     getSizes,
     isQuitting: () => typeof isQuitting === 'function' && isQuitting() === true,
-    // 页面加载完成时把缩回时间直接推过去：页面自己来读可能被低内存屏障挡住而超时
+    // 页面加载完成（含重新加载）：新页面是空白对话，主进程里的对话一并清掉；
+    //   并把缩回时间直接推过去——页面自己来读可能被低内存屏障挡住而超时
     onPageLoaded: () => {
+      conversation.reset();
       try {
         floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
       } catch (error) {
@@ -245,8 +247,12 @@ function createAiAssistant({
   function saveSettings(patch) {
     const fields = Object.keys(patch && typeof patch === 'object' ? patch : {});
     let gatewayKeyCleared = false;
+    // 接入上下文：这三项的生效值（规范化之后）变了才算换了对话对象
+    const contextOf = (current) => [current.provider, current.gatewayBaseUrl, current.workbuddySessionId].join('\n');
+    let contextBefore = null;
     try {
       touchUserActivity();
+      contextBefore = contextOf(settings.read());
       // 接口地址换到另一个服务时，原服务的 API Key 在同一次保存里先被清除
       gatewayKeyCleared = settings.savePatch(patch).gatewayKeyCleared === true;
     } catch (error) {
@@ -261,8 +267,15 @@ function createAiAssistant({
     }
     if (fields.includes('idleSeconds')) floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
     if (fields.includes('workbuddySessionId')) pendingSessionId = '';
-    // 换接入方式、换会话、换接口地址后，之前的上下文不再适用（也不能带给另一个服务）
-    if (fields.some((field) => field === 'provider' || field === 'workbuddySessionId' || field === 'gatewayBaseUrl')) resetConversationContext();
+    // 换接入方式、换会话、换接口地址后，之前的上下文不再适用（也不能带给另一个服务）；
+    //   填回与原来等价的值（如地址末尾多一个 /）不算换，不打断进行中的对话
+    let contextChanged = true;
+    try {
+      contextChanged = contextOf(settings.read()) !== contextBefore;
+    } catch (_error) {
+      // 读不到保存后的值：按已经换了处理
+    }
+    if (contextChanged) resetConversationContext();
     return gatewayKeyCleared ? { ...publicSettings(), gatewayKeyCleared: true } : publicSettings();
   }
 

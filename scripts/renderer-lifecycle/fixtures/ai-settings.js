@@ -620,6 +620,53 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
+  await test('AI助手：API Key 属于开始填写时页面上的接口地址——填写途中地址保存失败、地址框被恢复成原值后，这个 Key 不保存到原地址名下', async () => {
+    await setup({ assistant: { provider: 'gateway', gatewayBaseUrl: 'https://a.example.test/v1' } });
+    // 改成 B（保存会被拒），随即开始填 B 的 Key（只有 input，还没失焦）
+    await js(`ai.asResults.saveSettings.push({ status: 'error', field: 'gatewayBaseUrl', message: '保存失败，系统异常已写入日志文件' });
+      ai.asCommit('gatewayBaseUrl', 'https://b.example.test/v1');
+      { const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'sk-fixture-secret-0004'; input.dispatchEvent(new Event('input', { bubbles: true })); } void 0;`);
+    // 地址保存失败，地址框恢复成 A
+    await waitFor(`ai.asField('gatewayBaseUrl').value === 'https://a.example.test/v1'`, '地址框恢复原值');
+    await settle();
+    await js(`ai.asField('gatewayApiKey').dispatchEvent(new Event('change', { bubbles: true })); void 0;`);
+    await waitFor(`ai.asBubble('gatewayApiKey') !== ''`);
+    assert.equal(await js(`ai.asBubble('gatewayApiKey')`), '接口地址未保存，API Key 也未保存；请先确认接口地址');
+    assert.deepEqual(await js(`[ai.count("as.setGatewayKey"), ai.as.hasGatewayApiKey, ai.asField('gatewayApiKey').value]`), [0, false, '']);
+    // 填写途中地址又改成了别的并保存成功：交给主进程核对的仍是开始填写时的地址（主进程据此拒绝）
+    await js(`{ const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'sk-fixture-secret-0005'; input.dispatchEvent(new Event('input', { bubbles: true })); }
+      ai.asCommit('gatewayBaseUrl', 'https://c.example.test/v1'); void 0;`);
+    await waitFor('ai.as.gatewayBaseUrl === "https://c.example.test/v1"');
+    await js(`ai.asField('gatewayApiKey').dispatchEvent(new Event('change', { bubbles: true })); void 0;`);
+    await waitFor('ai.count("as.setGatewayKey") === 1');
+    assert.deepEqual(await js('ai.keyBaseUrls'), ['https://a.example.test/v1']);
+    // 清空后重新填写：按新的地址重新绑定
+    await waitFor('ai.asField("gatewayApiKey").disabled === false');
+    await js(`{ const input = ai.asField('gatewayApiKey'); input.focus(); input.value = 'sk-fixture-secret-0006';
+      input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
+    await waitFor('ai.count("as.setGatewayKey") === 2');
+    assert.deepEqual(await js('ai.keyBaseUrls'), ['https://a.example.test/v1', 'https://c.example.test/v1']);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：【新建会话】排在已发出的指定会话保存之后——旧的保存不会晚于新建把原来的 ID 写回去', async () => {
+    await setup({ assistant: {}, hold: ['as.saveSettings'] });
+    await js(`ai.asCommit('workbuddySessionId', 'aaaa1111-bbbb-2222-cccc-333344445555'); void 0;`);
+    await settle();
+    assert.equal(await js('ai.count("as.saveSettings")'), 1, '会话 ID 的保存已发出、尚未返回');
+    await js(`ai.q('[data-action="ai-assistant-new-session"]').click(); void 0;`);
+    await js('new Promise((resolve) => setTimeout(resolve, 60))');
+    assert.equal(await js('ai.count("as.newSession")'), 0, '保存落定前不新建');
+    assert.equal(await js(`ai.asField('workbuddySessionId').disabled`), true, '新建进行中不能再改指定会话');
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'blocked');
+    await js('ai.hold["as.saveSettings"].resolve(); delete ai.hold["as.saveSettings"]; void 0;');
+    await waitFor('ai.count("as.newSession") === 1 && ai.asField("workbuddySessionId").disabled === false');
+    assert.deepEqual(await js('ai.calls.filter((call) => call[0] === "as.saveSettings" || call[0] === "as.newSession").map((call) => call[0])'),
+      ['as.saveSettings', 'as.newSession']);
+    assert.deepEqual(await js(`[ai.as.workbuddySessionId, ai.asField('workbuddySessionId').value]`), ['', '']);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
   await test('AI助手：多项修改排队逐个保存，保存未完成时设置不能关闭；同一项只保存最后一次的值', async () => {
     await setup({ assistant: {}, hold: ['as.saveSettings'] });
     await js('ai.asCommit("idleSeconds", "30"); ai.asCommit("dotDiameter", "40"); ai.asCommit("dotDiameter", "56"); void 0;');

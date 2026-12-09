@@ -6,6 +6,9 @@
 //   两者都要容忍分片落在任意字节上（含多字节字符中间），因此按字节累积后再解码。
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+// 单个 SSE 事件（到空行为止的全部 data: 行）的累计上限：服务端一直发 data: 行却不发空行时不能无限攒
+const MAX_SSE_EVENT_BYTES = 1024 * 1024;
+const MAX_SSE_EVENT_LINES = 2000;
 
 // 把任意分片的字节流切成完整行；超长行丢弃（防止异常输出撑爆内存）。
 function createLineSplitter(onLine) {
@@ -143,12 +146,15 @@ function createWorkbuddyStreamInterpreter({ onDelta, onSessionId }) {
 // OpenAI 兼容流式响应：每个事件是若干 `data:` 行，空行结束；`data: [DONE]` 表示结束。
 function createSseParser({ onDelta, onDone, onError }) {
   let dataLines = [];
+  let dataBytes = 0;
   let done = false;
+  let overflowed = false;
 
   function dispatch() {
     if (!dataLines.length) return;
     const data = dataLines.join('\n');
     dataLines = [];
+    dataBytes = 0;
     if (done) return;
     if (data.trim() === '[DONE]') {
       done = true;
@@ -180,7 +186,17 @@ function createSseParser({ onDelta, onDone, onError }) {
       return;
     }
     if (line.startsWith(':')) return;
-    if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+    if (!line.startsWith('data:') || overflowed) return;
+    const value = line.slice(5).replace(/^ /, '');
+    // 按字符数计（每个字符在内存里至少占这么多），超限即放弃整个流：调用方据 isOverflowed() 终止请求
+    if (dataLines.length + 1 > MAX_SSE_EVENT_LINES || dataBytes + value.length > MAX_SSE_EVENT_BYTES) {
+      overflowed = true;
+      dataLines = [];
+      dataBytes = 0;
+      return;
+    }
+    dataLines.push(value);
+    dataBytes += value.length;
   });
 
   return Object.freeze({
@@ -189,11 +205,14 @@ function createSseParser({ onDelta, onDone, onError }) {
       splitter.flush();
       dispatch();
     },
-    isDone: () => done
+    isDone: () => done,
+    isOverflowed: () => overflowed
   });
 }
 
 module.exports = {
+  MAX_SSE_EVENT_BYTES,
+  MAX_SSE_EVENT_LINES,
   createLineSplitter,
   createNdjsonParser,
   createSseParser,

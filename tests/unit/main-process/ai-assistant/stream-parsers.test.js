@@ -542,3 +542,25 @@ test('SSE：不传 onDone / onError 也不抛错', () => {
   assert.deepEqual(deltas, ['a']);
   assert.equal(parser.isDone(), true);
 });
+
+test('createSseParser：单个事件的 data 行累计超过上限（字节或行数）时放弃整个流并标记，不继续攒', () => {
+  const { MAX_SSE_EVENT_BYTES, MAX_SSE_EVENT_LINES } = require('../../../../src/main-process/ai-assistant/stream-parsers');
+  for (const [line, count] of [['data: ' + 'x'.repeat(64 * 1024) + '\n', Math.ceil(MAX_SSE_EVENT_BYTES / (64 * 1024)) + 1], ['data: y\n', MAX_SSE_EVENT_LINES + 1]]) {
+    const deltas = [];
+    const parser = createSseParser({ onDelta: (text) => deltas.push(text) });
+    let pushed = 0;
+    while (pushed < count && !parser.isOverflowed()) { parser.push(line); pushed += 1; }
+    assert.equal(parser.isOverflowed(), true);
+    assert.equal(pushed, count, '恰在越过上限的那一行标记');
+    // 之后的内容（包括合法事件）都不再处理
+    parser.push('\n' + 'data: ' + JSON.stringify({ choices: [{ delta: { content: '不该出现' } }] }) + '\n\n');
+    parser.flush();
+    assert.deepEqual(deltas, []);
+  }
+  // 正常的多行事件不受影响；每个事件结束后重新计数
+  const deltas = [];
+  const parser = createSseParser({ onDelta: (text) => deltas.push(text) });
+  for (let index = 0; index < MAX_SSE_EVENT_LINES + 50; index += 1) parser.push('data: ' + JSON.stringify({ choices: [{ delta: { content: '字' } }] }) + '\n\n');
+  assert.equal(parser.isOverflowed(), false);
+  assert.equal(deltas.length, MAX_SSE_EVENT_LINES + 50);
+});
