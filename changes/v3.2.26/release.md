@@ -163,3 +163,23 @@
 ### 架构策略历史补登（合入 main 之后）
 
 在 `9ea56a06` 上跑 `npm run release-check`，架构检查 FAIL：10 条 `ARCH-POLICY-HISTORY`。合入的 main 提交 `c7263b40`、`b5d49722`（只改文档）仍持有 v3.2.25 的 5 个保护字段（`shared-xlsx.requiredConsumers`、`business-task-adapters.requiredConsumers`、`business-task-adapters.activationEvidence`、`renderer-dialog-app-settings.allowedApiFields`、`renderer-dialog-ai-settings.allowedApiFields`），又不是本轮各条登记来源的祖先。按头提交 `b5d49722` 各补登 1 条（`sourcePolicyBlob` `6972ba1a`，与基线相同），`from` / `to` 与原登记相同，共 5 条；补登后架构检查 PASS（640 个提交）。
+
+### 验证（发版候选）
+
+| 时间点 | 命令 / 检查 | 结果 |
+| --- | --- | --- |
+| 升版与发布文档后（`9ea56a06`） | `npm run release-check` | FAIL：架构检查 10 条 `ARCH-POLICY-HISTORY`（见上节），未跑到后续步骤 |
+| 补登后（`45a57137`） | `npm run release-check` | PASS：lint；架构检查（640 个提交）；smoke；单测 10476 个用例，10472 通过、4 跳过、0 失败；集成 101 个脚本、4452 个用例全部通过（用例数不变，清单不需要回写） |
+| PR #267 首次推送（`45a57137`） | Windows CI [run 48248554504](https://github.com/MatthewPZhong/bank-bill-excel-tool/actions/runs/48248554504) | FAIL：unit 1/6、unit 3/6、integration 1/2、integration 2/2 四个分片失败（static 与其余 unit 通过，build 跳过）。原因都在测试，见下表 |
+| 测试修正后（`11943589`） | 本地复跑受影响的 2 个单测文件（28/28）、`position-backend-reset-upgrade-compat.js`（88/88）、`node scripts/test-renderer-lifecycle.js assistant-window`（15/15）、相关文件 eslint | PASS |
+
+六个分支都没有推送过远端，合入 release 前没有 Windows CI，首次推送后才暴露以下问题（都只在 Windows 出现，本机 macOS 的 `release-check` 发现不了）：
+
+| 失败位置 | 原因 | 处理（`11943589`，只改测试） |
+| --- | --- | --- |
+| `tests/unit/main-process/archive-delete-plan-owned-source-missing.test.js` 全部 8 条（平盘清空） | 测试用 `fs.realpathSync` 登记目录身份，Windows 上保留 8.3 短名（`RUNNER~1`）；被测代码用 `fs.promises.realpath`（原生，展开为长名），两者对不上，“已缺失”判断不成立 | 改用 `fs.realpathSync.native`（仓库已有同类先例）。生产代码登记与核对用的都是 `fs.promises.realpath`，旧版本留下的删除计划同样如此，不受影响 |
+| `scripts/integration/position-backend-reset-upgrade-compat.js`（平盘清空）第 1 次启动进存档中心的维护失败（`ARCHIVE_ENTRY_MAINTENANCE_FAILED`） | 同上：脚本造的 v3.2.25 形态删除计划用 `fs.realpathSync` 登记根目录身份 | 同上 |
+| `tests/unit/main-process/ai-assistant/providers/openai-gateway.test.js`「超时」一条失败，之后 6 条被连带取消 | 超时计时器按设计 `unref`（不拖住应用退出），挂起的测试流也不占事件循环；事件循环先空，测试框架取消剩余用例 | 该用例等待期间另挂一个计时器，结束后清掉 |
+| `renderer-lifecycle` 的 AI助手浮窗 2 条（等待区与胶囊等宽、关闭键透明度） | 测试窗口不显示，Windows CI 上不出帧，CSS 过渡停在起始值；用例按固定 320ms 等过渡结束 | 测试页注入样式关掉 CSS 过渡（只核对结束状态；`assistant.js` 不依赖 `transitionend`；关键帧动画保留） |
+
+`feat/position-backend-reset`、`feat/ai-assistant-floating-window` 上的同名测试文件未改，两个分支继续开发时需同步。
