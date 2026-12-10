@@ -5,8 +5,9 @@
 //   - 只在主进程内存：不写主库、不写文件、不进日志，也不会发给任何模型服务；退出应用即清。
 //   - 与发给模型的对话历史（conversation.js）互不相干：缩回、换会话时那份历史照旧清空，这里只另起一段。
 //   - 总量有上限：超出时从最早的一条开始丢，并标明更早的记录已不保留。
-//   条目：{ id（即轮次号）, conversationId, startedAt, endedAt, question, answer, status, message }；
-//   status 为 pending（生成中）/ completed / cancelled / error。
+//   条目：{ id（即轮次号）, conversationId, conversationStartedAt, startedAt, endedAt, question, answer, status, message }；
+//   status 为 pending（生成中）/ completed / cancelled / error。conversationStartedAt 是这一段第一问的时间（聊天记录的组头）：
+//   每条都带上，这一段最早的几条超出上限被丢掉后，重新打开窗口时组头时间也不变。
 
 const MAX_LOG_CHARS = 1000000;
 const MAX_LOG_ENTRIES = 500;
@@ -16,6 +17,7 @@ function createChatLog({ maxChars = MAX_LOG_CHARS, maxEntries = MAX_LOG_ENTRIES,
   const byId = new Map();
   const listeners = new Set();
   let conversationId = 0;
+  let conversationStartedAt = null;
   // 下一条问答是否另起一段（应用刚启动、缩回、换会话之后）
   let boundary = true;
   let totalChars = 0;
@@ -55,14 +57,17 @@ function createChatLog({ maxChars = MAX_LOG_CHARS, maxEntries = MAX_LOG_ENTRIES,
 
   function begin({ turnId, text } = {}) {
     if (!Number.isFinite(turnId) || byId.has(turnId)) return null;
+    const startedAt = now();
     if (boundary) {
       conversationId += 1;
+      conversationStartedAt = startedAt;
       boundary = false;
     }
     const entry = {
       id: turnId,
       conversationId,
-      startedAt: now(),
+      conversationStartedAt,
+      startedAt,
       endedAt: null,
       question: String(text === null || text === undefined ? '' : text),
       answer: '',

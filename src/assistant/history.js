@@ -56,7 +56,8 @@
       section.dataset.conversation = String(entry.conversationId);
       const header = doc.createElement('h2');
       header.className = 'history-group-time';
-      header.textContent = formatDateTime(entry.startedAt);
+      // 组头是这一段第一问的时间（主进程随每条下发）：最早的几条超出上限被丢掉后，实时显示与重新打开时一致
+      header.textContent = formatDateTime(Number.isFinite(entry.conversationStartedAt) ? entry.conversationStartedAt : entry.startedAt);
       section.appendChild(header);
       // 分组按先后排：一般追加在最后
       const later = [...groups.entries()].filter(([id]) => id > entry.conversationId).sort((a, b) => a[0] - b[0])[0];

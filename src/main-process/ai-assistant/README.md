@@ -60,12 +60,11 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 | `providers/workbuddy-cli.js` | 每轮起一个 `codebuddy -p` 子进程，提示词走 stdin，工作目录为 `{userData}/ai-assistant/workdir`（专用空目录）；单轮硬超时 120 秒 |
 | `providers/openai-gateway.js` | `POST {接口地址}/chat/completions`，`stream: true`，按 SSE 读取 |
 | `model-suggestions.js` | 读本机 WorkBuddy 的 `models.json`：给「默认模型」提供建议项（最多 200 条）；发送前按完整清单核对默认模型（`findCustomModel`，不受 200 条上限影响） |
-
-| `appearance.js` | 纯函数：浮窗底色 → 13 个 CSS 变量（玻璃、文字、图标、错误、代码底、分隔线等）。按 WCAG 对比度选深 / 浅文字（正文 ≥ 4.5、次要与错误文字 ≥ 3、图标 ≥ 1.8，不够时用纯黑 / 纯白或向正文色收拢）；默认白色时与 v3.2.26 配色逐项相同 |
-| `chat-log.js` | 【聊天记录】的内存记录：每轮开始 / 结束各记一次（`conversation.js` 的 `onTurnStarted / onTurnFinished`），按「每次展开到缩回」分段；上限 1,000,000 字 / 500 条，超出从最早丢起并标明；变化以 `upsert / trim` 事件通知订阅方 |
+| `appearance.js` | 纯函数：浮窗底色 → 13 个 CSS 变量（玻璃、文字、图标、错误、代码底、分隔线等）。玻璃半透明，文字按叠在纯黑 / 纯白桌面上更不利的合成色算 WCAG 对比度（正文 ≥ 4.5、次要与错误文字 ≥ 3；图标按底色本身 ≥ 1.8）：常规文字色不够时用纯黑 / 纯白，仍不够（中间色）时把玻璃逐级调得更不透明；次要文字等不够时向正文色收拢。默认白色时与 v3.2.26 配色逐项相同 |
+| `chat-log.js` | 【聊天记录】的内存记录：每轮开始 / 结束各记一次（`conversation.js` 的 `onTurnStarted / onTurnFinished`），按「每次展开到缩回」分段，每条带这一段第一问的时间（组头）；上限 1,000,000 字 / 500 条，超出从最早丢起并标明；变化以 `upsert / trim` 事件通知订阅方 |
 | `history-window.js` | 【聊天记录】窗口：有标题栏、可缩放（默认 560×640，最小 360×320），在浮窗所在屏幕居中；再次打开复用并置前；页面加载完成推一次快照，之后逐条推送；AI助手销毁时一并销毁 |
 
-浮窗页面在 `src/assistant/`（`assistant.html`、`assistant.css`、`assistant.js`、`preload.js`，与聊天记录页共用 `markdown.js`、`markdown.css`）：严格 CSP；问题与错误按纯文本写入，回复按 Markdown 显示；界面上不出现任何操作提示。交互：点圆点展开；输入后出现回车键；回车后先显示与胶囊等大的等待条（圆点直径为胶囊高度的 1/4），出字后弹出定高对话框，首问与回复一起显示、追问排在框内；鼠标在浮窗上静止 1 秒（抖动 4px 内不算动）回车键位置显示 ×，鼠标一动、打字或移开即恢复；Esc 在生成中先停止、再按才缩回；空闲计时只有一个，生成中不计时。右键弹出主进程菜单【聊天记录】【关闭】，【关闭】与托盘取消勾选相同。
+浮窗页面在 `src/assistant/`（`assistant.html`、`assistant.css`、`assistant.js`、`preload.js`，与聊天记录页共用 `markdown.js`、`markdown.css`）：严格 CSP；问题与错误按纯文本写入，回复按 Markdown 显示；界面上不出现任何操作提示。交互：点圆点展开；输入后出现回车键；回车后先显示与胶囊等大的等待条（圆点直径为胶囊高度的 1/4），出字后弹出定高对话框，首问与回复一起显示、追问排在框内；鼠标在浮窗上静止 1 秒（抖动 4px 内不算动）回车键位置显示 ×，鼠标一动、打字或移开即恢复（焦点在这个键上时按回车 / 空格执行当前显示的动作）；Esc 在生成中先停止、再按才缩回；空闲计时只有一个，生成中不计时。右键弹出主进程菜单【聊天记录】【关闭】，【关闭】与托盘取消勾选相同。
 
 聊天记录页面在 `src/assistant/`（`history.html`、`history.css`、`history.js`、`history-preload.js`）：只读，按段分组；深浅色跟随应用的深色模式（`prefers-color-scheme`）。
 

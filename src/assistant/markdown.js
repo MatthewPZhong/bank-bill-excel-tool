@@ -7,7 +7,8 @@
 //   - 行内：`代码`、**粗体**、*斜体*、~~删除线~~、[链接](地址)、![图片](地址)、\ 转义、<br>。
 //   - 一律用 createElement / textContent 建节点，不用 innerHTML：回复里的 HTML 按文字原样显示（只认 <br> 换行）。
 //   - 链接不可点击（显示文字与浅色地址），图片只显示替代文字，不加载任何外部资源。
-//   render() 按块的源文本复用没变的节点：流式回复每次只重建最后变化的那几块。
+//   - 代码块里的制表符原样保留（复制出去的 Makefile 等照样能用）；行首制表符只在判断缩进时按 4 列算。
+//   render() 按块的源文本复用没变的节点：流式回复每次只重建最后变化的那几块（重建的表格 / 代码块保持原来的横向滚动位置）。
 //   浏览器里挂在 window.__assistantMarkdown；Node 里经 module.exports 供单测。
 (function installAssistantMarkdown(root) {
   // 嵌套深度上限：引用 / 列表套得再深按普通文字处理，避免递归过深
@@ -32,6 +33,8 @@
   const AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]{1,2048})>/iy;
 
   // ---- 行处理 ----
+  //   每行有两份：lines 是行首制表符按 4 列展开后的样子，只用来判断结构（缩进、列表、引用……）；
+  //   raws 是原文，只用来取代码块的内容——代码里的制表符不能变成空格。两份始终一一对应、同步去掉前缀。
 
   // 行首的制表符按 4 列展开，缩进只按空格算
   function expandLeadingTabs(line) {
@@ -43,10 +46,10 @@
   }
 
   function splitLines(text) {
-    return String(text === null || text === undefined ? '' : text)
+    const raws = String(text === null || text === undefined ? '' : text)
       .replace(/\r\n?/g, '\n')
-      .split('\n')
-      .map(expandLeadingTabs);
+      .split('\n');
+    return { lines: raws.map(expandLeadingTabs), raws };
   }
 
   const isBlank = (line) => BLANK.test(line);
@@ -55,6 +58,25 @@
   function stripIndent(line, columns) {
     let index = 0;
     while (index < columns && line[index] === ' ') index += 1;
+    return line.slice(index);
+  }
+
+  // 原文去掉行首 columns 列（制表符按 4 列算）：跨过边界的制表符剩下的列补成空格，其余字符（含之后的制表符）原样保留
+  function stripRawIndent(line, columns) {
+    let column = 0;
+    let index = 0;
+    while (column < columns && index < line.length) {
+      if (line[index] === ' ') {
+        column += 1;
+      } else if (line[index] === '\t') {
+        const next = column + 4 - (column % 4);
+        if (next > columns) return ' '.repeat(next - columns) + line.slice(index + 1);
+        column = next;
+      } else {
+        break;
+      }
+      index += 1;
+    }
     return line.slice(index);
   }
 
@@ -146,10 +168,10 @@
 
   // ---- 块级解析 ----
 
-  function parseBlockLines(lines, start, end, depth) {
+  function parseBlockLines(lines, raws, start, end, depth) {
     const blocks = [];
     let index = start;
-    const sourceOf = (from, to) => lines.slice(from, to).join('\n');
+    const sourceOf = (from, to) => raws.slice(from, to).join('\n');
     while (index < end) {
       const line = lines[index];
       if (isBlank(line)) {
@@ -168,7 +190,8 @@
             closed = true;
             break;
           }
-          content.push(stripIndent(lines[cursor], fence.indent));
+          // 内容取原文：只去掉围栏的缩进，代码里的制表符原样保留
+          content.push(stripRawIndent(raws[cursor], fence.indent));
           cursor += 1;
         }
         const next = closed ? cursor + 1 : cursor;
@@ -180,38 +203,48 @@
       const heading = HEADING.exec(line);
       if (heading) {
         const text = heading[2].trim().replace(/(^|[ \t]+)#+$/, '').trim();
-        blocks.push({ type: 'heading', level: heading[1].length, text, source: line });
+        blocks.push({ type: 'heading', level: heading[1].length, text, source: raws[index] });
         index += 1;
         continue;
       }
 
       if (HR.test(line)) {
-        blocks.push({ type: 'hr', source: line });
+        blocks.push({ type: 'hr', source: raws[index] });
         index += 1;
         continue;
       }
 
       if (QUOTE.test(line) && depth < MAX_BLOCK_DEPTH) {
         const inner = [];
+        const innerRaws = [];
         let cursor = index;
         while (cursor < end && QUOTE.test(lines[cursor])) {
+          // 两份只在行首空白上不同：去掉各自的行首空白与「> 」后完全相同
           inner.push(lines[cursor].replace(/^ {0,3}> ?/, ''));
+          innerRaws.push(raws[cursor].replace(/^[ \t]*> ?/, ''));
           cursor += 1;
         }
-        blocks.push({ type: 'quote', children: parseBlockLines(inner, 0, inner.length, depth + 1), source: sourceOf(index, cursor) });
+        blocks.push({ type: 'quote', children: parseBlockLines(inner, innerRaws, 0, inner.length, depth + 1), source: sourceOf(index, cursor) });
         index = cursor;
         continue;
       }
 
       const table = tableStartAt(lines, index, end);
       if (table) {
+        const columns = table.header.length;
         const rows = [];
+        // 单元格数与表头对齐：多的丢掉，少的补空（与 GFM 一致）。补出的空格总数不超过表格原文的字数：
+        //   表头很宽、各行几乎为空的病态表格不会把节点数放大成「列数 × 行数」；预算不够时只补到预算为止（原文一字不丢）
+        let padBudget = raws[index].length + raws[index + 1].length;
         let cursor = index + 2;
-        while (cursor < end && !isBlank(lines[cursor]) && hasPipe(lines[cursor])
-          && !fenceOpen(lines[cursor]) && !HEADING.test(lines[cursor]) && !QUOTE.test(lines[cursor])) {
-          const cells = splitCells(lines[cursor]);
-          // 单元格数与表头对齐：多的丢掉，少的补空
-          rows.push(table.header.map((_cell, column) => cells[column] || ''));
+        // 到空行、不含 | 的行、或能开始新块的行（代码块、标题、分隔线、引用、列表）为止：紧跟表格的列表项不会被吞成表格行
+        while (cursor < end && !isBlank(lines[cursor]) && hasPipe(lines[cursor]) && !interruptsParagraph(lines[cursor])) {
+          const cells = splitCells(lines[cursor]).slice(0, columns);
+          padBudget += raws[cursor].length + 1;
+          const pad = Math.min(columns - cells.length, padBudget);
+          for (let count = 0; count < pad; count += 1) cells.push('');
+          padBudget -= pad;
+          rows.push(cells);
           cursor += 1;
         }
         blocks.push({ type: 'table', header: table.header, align: table.align, rows, source: sourceOf(index, cursor) });
@@ -227,7 +260,9 @@
         while (cursor < end) {
           const marker = listMarker(lines[cursor]);
           if (!marker || marker.kind !== first.kind) break;
+          // 两份只在行首空白上不同：标记之后的内容相同
           const itemLines = [marker.content];
+          const itemRaws = [marker.content];
           let paragraphOpen = marker.content.trim() !== '';
           let blankRun = 0;
           let next = cursor + 1;
@@ -244,9 +279,14 @@
             const nested = candidateIndent >= marker.contentIndent
               || (blankRun === 0 && candidateIndent > marker.indent && Boolean(listMarker(candidate)));
             if (nested) {
-              for (let count = 0; count < blankRun; count += 1) itemLines.push('');
+              for (let count = 0; count < blankRun; count += 1) {
+                itemLines.push('');
+                itemRaws.push('');
+              }
               blankRun = 0;
-              itemLines.push(stripIndent(candidate, Math.min(candidateIndent, marker.contentIndent)));
+              const strip = Math.min(candidateIndent, marker.contentIndent);
+              itemLines.push(stripIndent(candidate, strip));
+              itemRaws.push(stripRawIndent(raws[next], strip));
               paragraphOpen = true;
               lastContent = next;
               next += 1;
@@ -255,6 +295,7 @@
             // 缩进不够：空行之后、或是新的列表项 / 其他块，本项结束；否则是段落的延续行
             if (blankRun > 0 || listMarker(candidate) || interruptsParagraph(candidate) || !paragraphOpen) break;
             itemLines.push(candidate.trim());
+            itemRaws.push(raws[next].trim());
             lastContent = next;
             next += 1;
           }
@@ -263,8 +304,9 @@
           if (taskMatch) {
             task = taskMatch[1] !== ' ';
             itemLines[0] = itemLines[0].slice(taskMatch[0].length);
+            itemRaws[0] = itemRaws[0].slice(taskMatch[0].length);
           }
-          items.push({ task, children: parseBlockLines(itemLines, 0, itemLines.length, depth + 1) });
+          items.push({ task, children: parseBlockLines(itemLines, itemRaws, 0, itemLines.length, depth + 1) });
           // 空行之后不是同一个列表的项：列表到此结束（空行不算进列表）
           cursor = next;
           if (blankRun > 0) {
@@ -293,8 +335,8 @@
   }
 
   function parseBlocks(text) {
-    const lines = splitLines(text);
-    return parseBlockLines(lines, 0, lines.length, 0);
+    const { lines, raws } = splitLines(text);
+    return parseBlockLines(lines, raws, 0, lines.length, 0);
   }
 
   // ---- 行内解析 ----
@@ -414,12 +456,16 @@
       return { labelStart: index + 1, labelEnd, href, end: cursor + 1 };
     }
 
-    // 找强调的结束符：同一种符号、长度够、前面不是空白；_ 还要求后面不是字母数字（词中的下划线不算）
+    // 找强调的结束符：同一种符号、长度够、前面不是空白；_ 还要求后面不是字母数字（词中的下划线不算）。
+    //   结束符比需要的长、且里面最后一段同种符号是没闭合的内层开头时（如 **粗体 *斜体*** 、*斜体 **粗体***），
+    //   靠前的几个留给内层收尾，外层用最后 size 个
     function findEmphasisCloser(char, size, from) {
       const key = `${char}${size}`;
       const known = noEmphasisCloserFrom.get(key);
       if (known !== undefined && from >= known) return -1;
       let cursor = from;
+      // 最近一段同种符号作为内层开头时的长度（后面紧跟文字才算开头；_ 还要求前面不是字母数字）
+      let innerOpener = 0;
       while (cursor < end) {
         const current = source[cursor];
         if (current === '\\') {
@@ -439,8 +485,9 @@
         const fits = size === 1 ? run === 1 || run >= 3 : run >= size;
         if (fits && cursor > from && !isSpace(source[cursor - 1])
           && (char !== '_' || !isWordChar(source[cursor + run]))) {
-          return cursor;
+          return run > size && innerOpener > 0 && innerOpener <= run - size ? cursor + innerOpener : cursor;
         }
+        innerOpener = !isSpace(source[cursor + run]) && (char !== '_' || !isWordChar(source[cursor - 1])) ? run : 0;
         cursor += run;
       }
       noEmphasisCloserFrom.set(key, from);
@@ -561,7 +608,8 @@
             index = emphasis.end;
             continue;
           }
-          const run = runLength(source, index, char);
+          // 范围可能止于一段符号的中间（内外层共用结束符时）：只取范围内的部分
+          const run = Math.min(runLength(source, index, char), stop - index);
           text += source.slice(index, index + run);
           index += run;
           continue;
@@ -620,16 +668,11 @@
           parent.appendChild(url);
         }
       } else if (token.type === 'image') {
+        // 只显示替代文字，不附地址（spec B4）
         const image = doc.createElement('span');
         image.className = 'md-image';
         image.textContent = `[图片${token.alt ? `：${token.alt}` : ''}]`;
         parent.appendChild(image);
-        if (token.href) {
-          const url = doc.createElement('span');
-          url.className = 'md-url';
-          url.textContent = `（${token.href}）`;
-          parent.appendChild(url);
-        }
       }
     }
   }
@@ -713,7 +756,16 @@
     return fallback;
   }
 
+  // 块里能横向滚动的表格 / 代码块（含块本身），按文档顺序
+  const SCROLLER_SELECTOR = '.md-table-wrap, pre.md-pre';
+  function scrollersIn(node) {
+    if (typeof node.querySelectorAll !== 'function') return [];
+    const own = typeof node.matches === 'function' && node.matches(SCROLLER_SELECTOR) ? [node] : [];
+    return own.concat([...node.querySelectorAll(SCROLLER_SELECTOR)]);
+  }
+
   // 把 text 渲染进 container（替换其中内容）。cache 为上一次的返回值：源文本相同的块原样保留，只重建之后的块。
+  //   重建的块里横向滚动过的表格 / 代码块按先后顺序恢复原来的位置：流式出字时用户看后几列不会每次被拉回最左。
   function render(container, text, cache) {
     const doc = container.ownerDocument;
     const blocks = parseBlocks(text);
@@ -726,14 +778,23 @@
       && oldSources[same] === blocks[same].source && oldNodes[same].parentNode === container) {
       same += 1;
     }
+    const offsets = [];
     for (let index = same; index < oldNodes.length; index += 1) {
-      if (oldNodes[index].parentNode === container) container.removeChild(oldNodes[index]);
+      if (oldNodes[index].parentNode !== container) continue;
+      for (const scroller of scrollersIn(oldNodes[index])) offsets.push(scroller.scrollLeft || 0);
+      container.removeChild(oldNodes[index]);
     }
     const nodes = oldNodes.slice(0, same);
     for (let index = same; index < blocks.length; index += 1) {
       const node = buildBlock(doc, blocks[index]);
       container.appendChild(node);
       nodes.push(node);
+    }
+    if (offsets.some((offset) => offset > 0)) {
+      const scrollers = nodes.slice(same).flatMap(scrollersIn);
+      scrollers.forEach((scroller, index) => {
+        if (offsets[index] > 0) scroller.scrollLeft = offsets[index];
+      });
     }
     return { container, sources: blocks.map((block) => block.source), nodes };
   }

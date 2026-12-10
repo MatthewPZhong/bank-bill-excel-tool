@@ -23,9 +23,9 @@ test('上限：100 万字、500 条', () => {
 test('一问一答：开始时记问题（生成中），结束时补上回答与结束方式；每次变化都推一条 upsert', () => {
   const { log, events } = createHarness();
   const started = log.begin({ turnId: 1, text: '问一' });
-  assert.deepEqual(started, { id: 1, conversationId: 1, startedAt: 1001, endedAt: null, question: '问一', answer: '', status: 'pending', message: '' });
+  assert.deepEqual(started, { id: 1, conversationId: 1, conversationStartedAt: 1001, startedAt: 1001, endedAt: null, question: '问一', answer: '', status: 'pending', message: '' });
   const finished = log.finish({ turnId: 1, text: '问一', reply: '答一', reason: 'completed' });
-  assert.deepEqual(finished, { id: 1, conversationId: 1, startedAt: 1001, endedAt: 1002, question: '问一', answer: '答一', status: 'completed', message: '' });
+  assert.deepEqual(finished, { id: 1, conversationId: 1, conversationStartedAt: 1001, startedAt: 1001, endedAt: 1002, question: '问一', answer: '答一', status: 'completed', message: '' });
   assert.deepEqual(events, [{ type: 'upsert', entry: started }, { type: 'upsert', entry: finished }]);
   assert.deepEqual(log.snapshot(), { entries: [finished], truncated: false });
   assert.deepEqual(log.stats(), { entries: 1, chars: 4, listeners: 1 });
@@ -56,7 +56,7 @@ test('轮次号无效或重复时不记录', () => {
   assert.equal(events.length, 1);
 });
 
-test('分段：一段对话结束后，下一条问答另起一段；连续结束多次不会空出段号', () => {
+test('分段：一段对话结束后，下一条问答另起一段；连续结束多次不会空出段号；每条都带这一段第一问的时间', () => {
   const { log } = createHarness();
   log.begin({ turnId: 1, text: 'a' });
   log.begin({ turnId: 2, text: 'b' });
@@ -65,7 +65,8 @@ test('分段：一段对话结束后，下一条问答另起一段；连续结�
   log.begin({ turnId: 3, text: 'c' });
   log.startConversation();
   log.begin({ turnId: 4, text: 'd' });
-  assert.deepEqual(log.snapshot().entries.map((entry) => entry.conversationId), [1, 1, 2, 3]);
+  assert.deepEqual(log.snapshot().entries.map((entry) => [entry.conversationId, entry.conversationStartedAt, entry.startedAt]),
+    [[1, 1001, 1001], [1, 1001, 1002], [2, 1003, 1003], [3, 1004, 1004]]);
 });
 
 test('给出去的都是副本：改动不影响记录', () => {
@@ -82,6 +83,8 @@ test('条数超限：从最早的一条开始丢，推送 trim 并标明已不�
   assert.deepEqual(log.snapshot().entries.map((entry) => entry.id), [3, 4, 5]);
   assert.equal(log.snapshot().truncated, true);
   assert.deepEqual(events.filter((event) => event.type === 'trim'), [{ type: 'trim', ids: [1] }, { type: 'trim', ids: [2] }]);
+  // 这一段的第一问被丢掉后，留下的几条仍带着它的时间：重新打开聊天记录时组头不变
+  assert.deepEqual(log.snapshot().entries.map((entry) => entry.conversationStartedAt), [1001, 1001, 1001]);
 });
 
 test('字数超限：回答补上后超出也从最早的丢；单独一条就超限时仍保留最新这一条', () => {

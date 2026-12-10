@@ -59,6 +59,8 @@
   background: var(--code-bg);
   overflow-x: auto;
   white-space: pre;
+  /* 代码里的制表符原样保留，按 4 列显示 */
+  tab-size: 4;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace;
   font-size: 0.9em;
   line-height: 1.45;

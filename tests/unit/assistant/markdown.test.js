@@ -128,6 +128,20 @@ test('代码块：``` 与 ~~~；流式中没闭合时按代码显示到末尾；
   assert.deepEqual(strip(parseBlocks('```a`b\n不是代码')), [{ type: 'paragraph', text: '```a`b\n不是代码' }], '``` 后面再有反引号时是行内代码');
 });
 
+test('代码块里的制表符原样保留（Makefile 复制出去照样能用）；行首制表符判断缩进时仍按 4 列算', () => {
+  assert.deepEqual(strip(parseBlocks('```make\nall:\n\tgcc main.c\n```')), [{ type: 'code', lang: 'make', text: 'all:\n\tgcc main.c', closed: true }]);
+  // 列表项、引用里的代码块：只去掉容器的缩进 / 「> 」，之后的制表符照旧
+  assert.deepEqual(strip(parseBlocks('- 步骤\n  ```make\n  all:\n  \tgcc main.c\n  ```')), [{ type: 'list', ordered: false, start: 1, items: [{ task: null, children: [
+    { type: 'paragraph', text: '步骤' }, { type: 'code', lang: 'make', text: 'all:\n\tgcc main.c', closed: true }
+  ] }] }]);
+  assert.deepEqual(strip(parseBlocks('> ```\n> \tx\n> ```')), [{ type: 'quote', children: [{ type: 'code', lang: '', text: '\tx', closed: true }] }]);
+  // 围栏有缩进时，跨过缩进的制表符只去掉缩进那几列、其余补成空格（与 CommonMark 一致）
+  assert.deepEqual(strip(parseBlocks(' ```\n\tx\n ```')), [{ type: 'code', lang: '', text: '   x', closed: true }]);
+  assert.deepEqual(strip(parseBlocks('- 项\n\t- 子项')), [{ type: 'list', ordered: false, start: 1, items: [{ task: null, children: [
+    { type: 'paragraph', text: '项' }, { type: 'list', ordered: false, start: 1, items: [{ task: null, children: [{ type: 'paragraph', text: '子项' }] }] }
+  ] }] }], '制表符缩进的子项照样嵌套');
+});
+
 test('列表：无序 / 有序 / 起始序号 / 嵌套（含有序列表下两格缩进的子项）/ 任务列表；换符号另起一个列表', () => {
   const blocks = strip(parseBlocks('1. 第一步\n  - 细节甲\n  - 细节乙\n2. 第二步\n\n3) 另起\n\n- [ ] 未完成\n- [x] 已完成\n* 星号另起'));
   assert.equal(blocks.length, 4);
@@ -181,6 +195,33 @@ test('表格：表头 + 分隔行，支持对齐；单元格里的 \\| 是字符
   assert.equal(parseBlocks('| a | b |')[0].type, 'paragraph', '只有表头（流式中分隔行还没到）先按段落显示');
 });
 
+test('表格：紧跟的列表项、引用、标题等新块结束表格，含 | 的列表项不被吞成表格行', () => {
+  assert.deepEqual(strip(parseBlocks('| 名称 |\n| --- |\n| a |\n- 使用 `foo | bar`')), [
+    { type: 'table', header: ['名称'], align: [''], rows: [['a']] },
+    { type: 'list', ordered: false, start: 1, items: [{ task: null, children: [{ type: 'paragraph', text: '使用 `foo | bar`' }] }] }
+  ]);
+  assert.deepEqual(parseBlocks('| a |\n|---|\n| 1 |\n1. 第一步 | 说明\n> 引用 | x\n# 标题 | y').map((block) => block.type), ['table', 'list', 'quote', 'heading']);
+});
+
+test('表格：补出的空格不超过表格原文的字数——表头很宽、各行几乎为空时不会把单元格放大成「列数 × 行数」', () => {
+  // 正常表格照常补齐
+  assert.deepEqual(parseBlocks('| a | b | c |\n|---|---|---|\n| 1 |')[0].rows, [['1', '', '']]);
+  const columns = 2000;
+  const text = `|${'a|'.repeat(columns)}\n|${'-|'.repeat(columns)}\n${'|\n'.repeat(3000)}`;
+  const [table] = parseBlocks(text);
+  assert.equal(table.header.length, columns);
+  assert.equal(table.rows.length, 3000);
+  const cells = table.rows.reduce((sum, row) => sum + row.length, 0);
+  // 每行原有 1 格，其余都是补出来的
+  assert.ok(cells - table.rows.length <= text.length, `补出 ${cells - table.rows.length} 格，原文 ${text.length} 字`);
+  assert.ok(cells < columns * 3000 / 100, '远小于列数 × 行数');
+  assert.ok(table.rows.at(-1).length < columns, '预算用完后的行不再补齐');
+  const started = Date.now();
+  const { html } = renderHtml(text);
+  assert.ok(Date.now() - started < 3000);
+  assert.equal(html.split('<td').length - 1, cells);
+});
+
 // ---- 行内 ----
 
 test('行内：代码里不再解析；粗体、斜体、删除线可嵌套；***x*** 是粗斜体', () => {
@@ -194,6 +235,20 @@ test('行内：代码里不再解析；粗体、斜体、删除线可嵌套；**
     { type: 'text', text: ' ' }, { type: 'strong', children: [{ type: 'text', text: '粗' }] },
     { type: 'text', text: ' ' }, { type: 'em', children: [{ type: 'text', text: '斜' }] }
   ]);
+});
+
+test('行内：内外层共用结束符时（**粗体 *斜体*** 、*斜体 **粗体***），靠前的符号给内层、最后的给外层', () => {
+  assert.deepEqual(parseInline('**粗体 *斜体***'), [{ type: 'strong', children: [{ type: 'text', text: '粗体 ' }, { type: 'em', children: [{ type: 'text', text: '斜体' }] }] }]);
+  assert.deepEqual(parseInline('*斜体 **粗体***'), [{ type: 'em', children: [{ type: 'text', text: '斜体 ' }, { type: 'strong', children: [{ type: 'text', text: '粗体' }] }] }]);
+  assert.deepEqual(parseInline('__粗 _斜___'), [{ type: 'strong', children: [{ type: 'text', text: '粗 ' }, { type: 'em', children: [{ type: 'text', text: '斜' }] }] }]);
+  // 里面没有没闭合的开头时，多出来的符号仍留在外面
+  assert.deepEqual(parseInline('**a***'), [{ type: 'strong', children: [{ type: 'text', text: 'a' }] }, { type: 'text', text: '*' }]);
+  assert.deepEqual(parseInline('**a *b* c***'), [
+    { type: 'strong', children: [{ type: 'text', text: 'a ' }, { type: 'em', children: [{ type: 'text', text: 'b' }] }, { type: 'text', text: ' c' }] },
+    { type: 'text', text: '*' }
+  ]);
+  // 共用的那段符号不会被重复显示
+  assert.equal(plainText(parseInline('**a *b*c***')), 'a bc*');
 });
 
 test('行内：中文标点紧贴的粗体照常识别；词中的下划线、配不上的符号、单个 ~ 原样保留', () => {
@@ -229,7 +284,7 @@ test('行内：链接（含标题、尖括号地址、地址里的括号）、�
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {
   const { html, doc } = renderHtml('第一行\n第二行 [文档](https://a.example) <https://b.example> ![图](https://c.example/x.png)');
   assert.equal(html, '<p>第一行<br>第二行 <span class="md-link">文档</span><span class="md-url">（https://a.example）</span> '
-    + '<span class="md-link">https://b.example</span> <span class="md-image">[图片：图]</span><span class="md-url">（https://c.example/x.png）</span></p>');
+    + '<span class="md-link">https://b.example</span> <span class="md-image">[图片：图]</span></p>');
   assert.deepEqual([...new Set(doc.created)].filter((tag) => !ALLOWED_TAGS.has(tag)), []);
 });
 

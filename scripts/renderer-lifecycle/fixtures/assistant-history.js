@@ -79,7 +79,9 @@ module.exports = async ({ js, reset, assert, test }) => {
     ]);
     assert.deepEqual(await js('[hs.visible("empty"), hs.visible("truncated")]'), [false, false]);
     assert.equal(await js(`getComputedStyle(document.querySelector('.history-answer.waiting'), '::after').content`), '"……"');
-    assert.equal(await js(`getComputedStyle(document.querySelector('.history-status.is-error')).color`), 'rgb(194, 65, 12)');
+    // 页面跟随系统深浅色（测试机的系统外观可能随时间自动切换）：浅色时为深橙，深色时为浅橙
+    const [dark, errorColor] = await js(`[matchMedia('(prefers-color-scheme: dark)').matches, getComputedStyle(document.querySelector('.history-status.is-error')).color]`);
+    assert.equal(errorColor, dark ? 'rgb(253, 186, 116)' : 'rgb(194, 65, 12)');
     assert.deepEqual(await js('__testErrors'), []);
   });
 
@@ -105,15 +107,18 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('超出上限丢掉最早的记录：对应条目与空了的分组移除，顶部说明「更早的记录超出上限，已不保留」', async () => {
+  await test('超出上限丢掉最早的记录：对应条目与空了的分组移除，顶部说明「更早的记录超出上限，已不保留」；组头仍是这一段第一问的时间（重新打开也一样）', async () => {
     await setup();
-    await js(`hs.emit({ type: 'snapshot', entries: ${JSON.stringify([entry(1, 1), entry(2, 2), entry(3, 2)])}, truncated: false }); void 0;`);
+    // 第 2 段从第 2 条（09:06）开始：主进程随每条下发这一段第一问的时间
+    const second = { conversationStartedAt: base + 60000 };
+    await js(`hs.emit({ type: 'snapshot', entries: ${JSON.stringify([entry(1, 1), entry(2, 2, second), entry(3, 2, second)])}, truncated: false }); void 0;`);
     await js(`hs.emit({ type: 'trim', ids: [1, 2] }); void 0;`);
-    assert.deepEqual(await js('hs.groups().map((group) => group.items.map((item) => item.q))'), [['问题3']]);
+    assert.deepEqual(await js('hs.groups().map((group) => [group.time, group.items.map((item) => item.q)])'), [['12月9日 09:06', ['问题3']]]);
     assert.deepEqual(await js(`[hs.visible('truncated'), document.getElementById('truncated').textContent]`), [true, '更早的记录超出上限，已不保留']);
-    // 重新打开窗口时的快照同样带上这个说明
-    await js(`hs.emit({ type: 'snapshot', entries: ${JSON.stringify([entry(3, 2)])}, truncated: true }); void 0;`);
+    // 重新打开窗口时的快照同样带上这个说明；组头与实时显示时相同，不变成剩下第一条的 09:07
+    await js(`hs.emit({ type: 'snapshot', entries: ${JSON.stringify([entry(3, 2, second)])}, truncated: true }); void 0;`);
     assert.deepEqual(await js('hs.view.snapshot()'), { groups: 1, items: 1, truncated: true, empty: false });
+    assert.deepEqual(await js('hs.groups().map((group) => group.time)'), ['12月9日 09:06']);
     assert.deepEqual(await js('__testErrors'), []);
   });
 

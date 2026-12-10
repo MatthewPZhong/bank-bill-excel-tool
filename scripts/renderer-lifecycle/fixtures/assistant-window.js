@@ -145,7 +145,7 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('回车发送：下方出现与胶囊等高的等待条，六个圆点直径为胶囊高度的四分之一；出字前不显示对话内容', async () => {
+  await test('回车发送：下方出现与胶囊等高的等待条，六个圆点直径为胶囊高度的四分之一；出字前不显示对话内容；主进程的布局回执不引起重复请求', async () => {
     await setup();
     await expand();
     await ask('第一个问题');
@@ -162,6 +162,15 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual([view.sameWidth, view.below], [true, true]);
     assert.deepEqual([view.dotCount, view.dotSizes], [6, ['12x12']], '圆点直径 = 48 / 4');
     assert.equal(view.animated, 'pending-wave');
+    assert.deepEqual(await js('aw.last("layout")'), { mode: 'reply', replyHeight: 48 });
+    // 主进程切换形态后回推 layout（回执，形态与最近一次请求相同）：不再发同样的请求
+    const requests = await js('aw.count("layout")');
+    await js(`aw.emit({ type: 'layout', mode: 'reply', direction: 'left', dotDiameter: 48, capsuleWidth: 420, replyHeight: 200, maxReplyHeight: 600, shadowMargin: 12, replyGap: 8 }); void 0;`);
+    await settle();
+    assert.equal(await js('aw.count("layout")'), requests, '回执不引起重复请求');
+    // 主进程记的形态与最近一次请求不一致时才重新请求
+    await js(`aw.emit({ type: 'layout', mode: 'capsule', direction: 'left' }); void 0;`);
+    await waitFor(`aw.count("layout") === ${requests} + 1`);
     assert.deepEqual(await js('aw.last("layout")'), { mode: 'reply', replyHeight: 48 });
     assert.deepEqual(await js('__testErrors'), []);
   });
@@ -207,7 +216,7 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('回复按 Markdown 显示：标题、粗体、列表、代码、表格；链接只显示文字与浅色地址、不可点击；流式结果与整段渲染一致', async () => {
+  await test('回复按 Markdown 显示：标题、粗体、列表、代码、表格；链接只显示文字与浅色地址、不可点击，图片只显示替代文字；流式结果与整段渲染一致，宽表格横向滚动的位置不被拉回', async () => {
     await setup();
     await expand();
     await ask('给我一份说明');
@@ -227,10 +236,29 @@ module.exports = async ({ js, reset, assert, test }) => {
         image: answer.querySelector('.md-image')?.textContent, same: fresh.innerHTML === answer.innerHTML, wrap: getComputedStyle(answer.querySelector('pre')).whiteSpace }; })()`);
     assert.deepEqual(view, {
       heading: '小结', strong: '重点', code: '代码', items: ['项一', '项二'], pre: 'const a = 1;',
-      cells: [['A', 'left'], ['1', 'right']], links: 0, url: ['（https://example.com/doc）', '（https://example.com/x.png）'],
+      cells: [['A', 'left'], ['1', 'right']], links: 0, url: ['（https://example.com/doc）'],
       image: '[图片：图]', same: true, wrap: 'pre'
     });
     assert.ok(await js('aw.answer().includes("<script>alert(1)</script>")'), '原始 HTML 按文字显示');
+    assert.equal(await js('aw.answer().includes("x.png")'), false, '图片不附地址');
+    // 宽表格、长代码行还在流式追加：用户横向滚到后面后，下一次出字重建这一块时保持原来的位置
+    //   （单元格里的字可以折行，列够多才放不下）
+    const header = Array.from({ length: 60 }, (_, index) => `列${index}`);
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: ${JSON.stringify(`\n\n| ${header.join(' | ')} |\n|${'---|'.repeat(60)}\n| 1 |`)} }); void 0;`);
+    await waitFor('aw.transcript.querySelectorAll(".md-table-wrap").length === 2');
+    const scrollTail = (selector) => js(`(() => { const node = [...aw.transcript.querySelectorAll(${JSON.stringify(selector)})].at(-1); window.__tail = node; node.scrollLeft = 60;
+      return { overflow: node.scrollWidth > node.clientWidth, left: node.scrollLeft }; })()`);
+    const tailAfter = (selector) => js(`(() => { const node = [...aw.transcript.querySelectorAll(${JSON.stringify(selector)})].at(-1); return [node !== window.__tail, node.scrollLeft]; })()`);
+    assert.deepEqual(await scrollTail('.md-table-wrap'), { overflow: true, left: 60 });
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: '\\n| 2 |' }); void 0;`);
+    await waitFor('[...aw.transcript.querySelectorAll(".md-table-wrap")].at(-1).querySelectorAll("tbody tr").length === 2');
+    assert.deepEqual(await tailAfter('.md-table-wrap'), [true, 60], '表格重建后横向位置不变');
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: ${JSON.stringify(`\n\n\`\`\`\n${'x'.repeat(300)}\n`)} }); void 0;`);
+    await waitFor('aw.transcript.querySelectorAll("pre.md-pre").length === 2');
+    assert.deepEqual(await scrollTail('pre.md-pre'), { overflow: true, left: 60 });
+    await js(`aw.emit({ type: 'delta', turnId: 1, text: 'y' }); void 0;`);
+    await waitFor('[...aw.transcript.querySelectorAll("pre.md-pre")].at(-1).textContent.endsWith("y")');
+    assert.deepEqual(await tailAfter('pre.md-pre'), [true, 60], '代码块重建后横向位置不变');
     assert.deepEqual(await js('__testErrors'), []);
   });
 
@@ -354,7 +382,7 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('点击：回车键是发送，× 是缩回（生成中先停止）', async () => {
+  await test('点击：回车键是发送，× 是缩回（生成中先停止）；焦点在 × 上按回车也是缩回，不把草稿发出去', async () => {
     await setup({ config: { hoverCloseMs: 150 } });
     await expand();
     await js(`aw.type('内容'); void 0;`);
@@ -370,6 +398,13 @@ module.exports = async ({ js, reset, assert, test }) => {
     await js(`aw.hover('pointermove', 760, 600); void 0;`);
     await expand();
     assert.deepEqual(await js('[aw.snap().actionHidden, aw.snap().actionKind]'), [true, 'send']);
+    // 输入框里有草稿、焦点在这个键上，鼠标静止后它显示为 ×：按回车（先 keydown、浏览器再派发 click）执行看到的缩回
+    await js(`aw.type('草稿'); aw.action.focus(); void 0;`);
+    await js(`aw.hover('pointermove', 800, 600); void 0;`);
+    await waitFor('aw.snap().actionKind === "close"');
+    const sends = await js('aw.count("send")');
+    await js(`aw.action.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); aw.action.click(); void 0;`);
+    assert.deepEqual(await js('[aw.snap().mode, aw.count("send"), aw.snap().input]'), ['dot', sends, '']);
     assert.deepEqual(await js('__testErrors'), []);
   });
 

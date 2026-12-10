@@ -193,8 +193,10 @@
       setCloseArmed(false);
     }
 
-    // 打字：× 恢复，且不再计时——停下打字时不会把回车键换成 ×，要等鼠标再动过、停下才重新计时
-    function onAnyKeyDown() {
+    // 打字：× 恢复，且不再计时——停下打字时不会把回车键换成 ×，要等鼠标再动过、停下才重新计时。
+    //   焦点在这个键上时按回车 / 空格是在按键本身：保持用户看到的动作（× 就缩回），不先换回发送键把草稿发出去
+    function onAnyKeyDown(event) {
+      if (event && event.target === action) return;
       clearHoverTimer();
       setCloseArmed(false);
     }
@@ -475,8 +477,9 @@
         if (event.type === 'config') {
           restartIdleTimer();
         } else {
-          // 主进程按自己记的形态摆好了窗口：页面按新尺寸重新请求一次
-          state.layoutKey = null;
+          // 主进程按自己记的形态摆好了窗口（切换形态的回执、换屏、拖动结束、改设置）：按新尺寸重算，
+          //   算出的请求与最近一次相同就不再发（requestLayout 去重）；主进程记的形态与最近一次请求不一致时才重新请求
+          if (typeof event.mode !== 'string' || event.mode !== String(state.layoutKey).split(':')[0]) state.layoutKey = null;
           scheduleLayout();
         }
         return;
