@@ -31,9 +31,10 @@ function makeEnv({
     options.signal?.addEventListener('abort', () => registrations.splice(registrations.indexOf(entry), 1), { once: true });
   }
   function makeCanvas() {
-    // draws 只数整窗清空（整窗重画），partials 记录局部清空的矩形（只重画涟漪波及的格子）。
+    // draws 只数整窗清空（整窗重画），partials 记录局部清空的矩形（只重画涟漪波及的格子）；
+    // cells 记录每个格子最近一次画上去的不透明度，以及取的是不是带辉光的那一行图集。
     const context = {
-      draws: 0, partials: [], images: 0, texts: [], clips: 0, fillStyle: null, globalAlpha: 1,
+      draws: 0, partials: [], images: 0, texts: [], clips: 0, fillStyle: null, globalAlpha: 1, cells: new Map(),
       setTransform() {},
       save() {}, restore() {}, beginPath() {}, rect() {},
       clip() { this.clips += 1; },
@@ -41,7 +42,10 @@ function makeEnv({
         if (x === 0 && y === 0 && w === view.innerWidth && h === view.innerHeight) this.draws += 1;
         else this.partials.push({ x, y, w, h });
       },
-      drawImage() { this.images += 1; },
+      drawImage(_sheet, _sx, sy, _sw, _sh, dx, dy) {
+        this.images += 1;
+        this.cells.set(`${dx},${dy}`, { alpha: this.globalAlpha, glow: sy > 0 });
+      },
       fillText(text) { this.texts.push(text); }
     };
     const order = canvases.length;
@@ -290,18 +294,33 @@ test('鼠标快速移动时每一帧都重画鼠标所在的格子，不等涟�
   const context = mainContext(env);
   const covers = (rects, x, y) => rects.some((rect) => rect.y === Math.floor(y / CELL_HEIGHT) * CELL_HEIGHT
     && rect.x <= x && rect.x + rect.w > x);
-  let checked = 0;
+  const cellAt = (x, y) => context.cells.get(`${Math.floor(x / CELL_WIDTH) * CELL_WIDTH},${Math.floor(y / CELL_HEIGHT) * CELL_HEIGHT}`);
+  // 常驻层最亮约 0.3；鼠标所在格子的中心离鼠标不到一格，光晕在这里不低于 0.7。
+  const litFloor = 0.6;
+  let partialFrames = 0;
+  let framesWithoutNewRipple = 0;
   // 约 1900px/s：两道涟漪之间鼠标走出 200px 以上，远超新涟漪当时的范围。
   for (let step = 0; step < 40; step += 1) {
     const x = 100 + step * 30;
+    const ripplesBefore = background.getRippleCount();
     env.move(env.outside, x, 500);
+    const spawned = background.getRippleCount() !== ripplesBefore;
     const before = { draws: context.draws, partials: context.partials.length };
     env.frame(16);
+    // 没有新涟漪的帧里，鼠标处的亮度只能来自光晕：整窗重画与局部重画的帧都要亮，并取带辉光的字符。
+    if (!spawned) {
+      framesWithoutNewRipple += 1;
+      const cell = cellAt(x, 500);
+      assert.ok(cell && cell.alpha >= litFloor && cell.glow, `第 ${step} 帧鼠标所在格子应被光晕点亮（x=${x}）：${JSON.stringify(cell)}`);
+    }
     if (context.draws !== before.draws) continue;
-    checked += 1;
+    partialFrames += 1;
     assert.ok(covers(context.partials.slice(before.partials), x, 500), `第 ${step} 帧应重画鼠标所在的格子（x=${x}）`);
   }
-  assert.ok(checked >= 25, `局部重画的帧数：${checked}`);
+  assert.ok(partialFrames >= 25, `局部重画的帧数：${partialFrames}`);
+  assert.ok(framesWithoutNewRipple >= 30, `没有新涟漪的帧数：${framesWithoutNewRipple}`);
+  // 鼠标走过之后，光晕不留在原地：起点那一格早已回到常驻层的亮度。
+  assert.ok(cellAt(100, 500).alpha < litFloor / 2, '光晕跟着鼠标走，不留在经过的位置');
   assert.ok(background.getRippleCount() < 40 / 2, '涟漪仍按节流生成');
   assert.equal(background.hasCursorGlow(), true);
   background.dispose();
@@ -326,7 +345,9 @@ test('鼠标停下或移入功能框后光晕淡出并擦掉一次，随后回�
   // 涟漪也播完之后不再逐帧重画。
   for (let elapsed = 0; elapsed < RIPPLE_LIFE_MS; elapsed += 16) env.frame(16);
   assert.equal(background.getRippleCount(), 0);
-  while (!env.isSleeping()) env.frame(8);
+  // 至多再过一个常驻帧就该睡下；一直逐帧说明调度没有回到低帧率。
+  for (let waited = 0; waited <= AMBIENT_FRAME_MS + 16 && !env.isSleeping(); waited += 8) env.frame(8);
+  assert.equal(env.isSleeping(), true, '光晕与涟漪都结束后回到休眠');
   const settled = context.partials.length;
   env.frame(8);
   env.frame(8);
