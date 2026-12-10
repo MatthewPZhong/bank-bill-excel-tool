@@ -51,8 +51,14 @@ const CAUSE_MAP = Object.freeze({
   'payment-offline-no-order-match': '银行行未匹配到付款账号、金额币种和日期均相符的调拨派生行',
 
   // v3.0.26：R5 中台调拨订单回填 Extra Fee 校验（🔴 资金红线）
-  // v3.2.27：中台退款订单回填 S4 日期差额边界（场景 config.s4ToleranceDays）存储值无效。
+  // v3.2.27：中台退款订单回填（R5 场景4）—— 报错人工介入的银行行均未回填；配置无效按默认值运行。
   'refund-backfill-invalid-s4-tolerance': '退款订单回填的日期差额边界配置无效，本次已按默认 21 天匹配，请在「退款订单回填设置」中重新保存',
+  'refund-backfill-date-over-tolerance': '金额币种对上了退款订单，但银行账单日期早于退款提交日期或超出日期差额边界，未回填，请人工核对',
+  'refund-backfill-multi-match': '一条银行行关联到多条退款订单，无法确定回填哪一条，未回填，请人工核对',
+  'refund-backfill-reverse-multi-match': '多条银行行关联到同一条退款订单，无法确定由哪一行回填，未回填，请人工核对',
+  'refund-backfill-payment-serial-fuzzy-invalid-amount': '银行打款流水号模糊匹配时金额无法解析，未回填，请检查银行行与退款订单的金额',
+  'refund-backfill-payment-serial-fuzzy-multi-match': '银行打款流水号模糊匹配关联到多条退款订单，无法一对一，未回填，请人工核对',
+  'refund-backfill-payment-serial-fuzzy-reverse-multi-match': '银行打款流水号模糊匹配时多条银行行关联到同一条退款订单，无法一对一，未回填，请人工核对',
   'r5-invalid-extra-fee': '银行行 Extra Fee 非空但不是合法金额，已跳过中台调拨订单对账ID回填与调拨多对多审计，请人工核对手续费原值',
 
   // v3.1.1：调拨真实借贷方向、日期与 directions 整体校验（🔴 资金红线）

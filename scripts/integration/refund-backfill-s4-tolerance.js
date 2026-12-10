@@ -18,7 +18,8 @@ const {
   BACKFILL_SHEET_NAME,
   UNMATCHED_SHEET_NAME
 } = require('../../src/main-process/refund-backfill-writer');
-const { writeErrorReport } = require('../../src/main-process/exceljs-writer');
+const { writeErrorReportOutputToPath } = require('../../src/main-process/bank-statement-io');
+const { errorCodeToCause } = require('../../src/backend/file-service/error-causes');
 
 let passed = 0;
 let failed = 0;
@@ -105,6 +106,26 @@ async function runCase(appDb, meta, outputPath) {
   return { result, sheets: await readSheets(outputPath) };
 }
 
+// 与 main.js 写错误报告同口径：传全量银行行（modifiedRows + unmatchedRows），按 _rowId 补银行行对账ID。
+//   读回每行 [对账ID, 原因, 可能原因]。
+async function readErrorReport(result, outputPath) {
+  await writeErrorReportOutputToPath({
+    warnings: result.errorReport,
+    outputPath,
+    bankRows: [...result.modifiedRows, ...(result.unmatchedRows || [])]
+  });
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(outputPath);
+  const sheet = workbook.worksheets[0];
+  const header = sheet.getRow(1).values;
+  const rows = [];
+  sheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+    rows.push(['对账ID', '原因', '可能原因'].map((name) => row.getCell(header.indexOf(name)).value));
+  });
+  return rows;
+}
+
 const overText = (days) => `【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >${days} 天，请人工介入`;
 
 async function run() {
@@ -122,6 +143,15 @@ async function run() {
     const seeded = await runCase(appDb, meta, path.join(tmpDir, 'seeded.xlsx'));
     assertEq(seeded.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中']], 'Step1.默认 21：仅差 10 天的行回填');
     assertEq(seeded.sheets.unmatched, [['RID-d25', overText(21)], ['RID-d40', overText(21)]], 'Step1.差 25/40 天进人工页（>21 天）');
+    // 错误报告文件：对账ID 为银行行 ReconciliationId，原因不含内部行号，可能原因不是「未知错误」。
+    const seededReport = await readErrorReport(seeded.result, path.join(tmpDir, 'seeded-error-report.xlsx'));
+    const overCause = errorCodeToCause('refund-backfill-date-over-tolerance');
+    assertTrue(overCause !== '未知错误', 'Step1.超窗报错已登记可能原因');
+    assertEq(seededReport.filter(([, reason]) => String(reason).includes('天容差')).sort(),
+      [
+        ['RID-d25', '银行行 S4 日期早于退款提交日期或超 21 天容差，报错人工介入', overCause],
+        ['RID-d40', '银行行 S4 日期早于退款提交日期或超 21 天容差，报错人工介入', overCause]
+      ], 'Step1.错误报告文件：对账ID、原因与可能原因');
 
     // Step 2：按设置页保存 30 天（浅合并，其余 config 不丢）
     const before = appDb.getScenario(meta.id).config;
@@ -150,21 +180,11 @@ async function run() {
     assertTrue(invalid.result.errorReport.some((w) => w.code === 'refund-backfill-invalid-s4-tolerance'
       && w.message.includes('已按默认 21 天处理')), 'Step4.无效配置进入错误报告');
     // 写出错误报告并读回：该行「原因」与「可能原因」都说明已按 21 天处理，不显示「未知错误」。
-    const reportPath = path.join(tmpDir, 'invalid-error-report.xlsx');
-    await writeErrorReport(invalid.result.errorReport, reportPath);
-    const reportBook = new ExcelJS.Workbook();
-    await reportBook.xlsx.readFile(reportPath);
-    const reportSheet = reportBook.worksheets[0];
-    const reportHeader = reportSheet.getRow(1).values;
-    const reportRows = [];
-    reportSheet.eachRow((row, rowNumber) => {
-      if (rowNumber === 1) return;
-      reportRows.push([row.getCell(reportHeader.indexOf('原因')).value, row.getCell(reportHeader.indexOf('可能原因')).value]);
-    });
-    const toleranceRows = reportRows.filter(([reason]) => String(reason).includes('日期差额边界」配置无效'));
+    const invalidReport = await readErrorReport(invalid.result, path.join(tmpDir, 'invalid-error-report.xlsx'));
+    const toleranceRows = invalidReport.filter(([, reason]) => String(reason).includes('日期差额边界」配置无效'));
     assertEq(toleranceRows.length, 1, 'Step4.错误报告文件含一行配置无效记录');
-    assertTrue(toleranceRows.length === 1 && String(toleranceRows[0][0]).includes('（"30"）')
-      && String(toleranceRows[0][1]).includes('默认 21 天') && toleranceRows[0][1] !== '未知错误',
+    assertTrue(toleranceRows.length === 1 && String(toleranceRows[0][1]).includes('（"30"）')
+      && String(toleranceRows[0][2]).includes('默认 21 天') && toleranceRows[0][2] !== '未知错误',
     'Step4.错误报告文件：原因含原值，可能原因说明按 21 天处理');
   } finally {
     appDb.close();

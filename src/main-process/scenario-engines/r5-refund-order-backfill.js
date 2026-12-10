@@ -1117,7 +1117,7 @@ function runStrategiesForGroup(ctx) {
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-multi-match',
           `关联到 ${deg} 条退款订单，无法消歧，请人工介入`,
-          `银行行（${bankRow._rowId}）关联到 ${deg} 条退款订单，报错人工介入`
+          `银行行关联到 ${deg} 条退款订单，报错人工介入`
         );
         settledBankRowId.add(bankRow._rowId);
         for (const h of hits) toLockRefunds.set(refundIdOf(h.refundRow), h.refundRow);
@@ -1133,7 +1133,7 @@ function runStrategiesForGroup(ctx) {
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-reverse-multi-match',
           `与其他银行行同时关联到同一退款订单，无法消歧，请人工介入`,
-          `银行行（${bankRow._rowId}）与其他行同时命中同一退款订单（反向多笔），报错人工介入`
+          '银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入'
         );
         settledBankRowId.add(bankRow._rowId);
         toLockRefunds.set(rid, r);
@@ -1184,7 +1184,7 @@ function runStrategiesForGroup(ctx) {
       warn.push({
         rowId: bankRow._rowId,
         code: 'refund-backfill-date-over-tolerance',
-        message: `银行行（${bankRow._rowId}）S4 日期早于退款提交日期或超 ${s4ToleranceDays} 天容差，报错人工介入`
+        message: `银行行 S4 日期早于退款提交日期或超 ${s4ToleranceDays} 天容差，报错人工介入`
       });
     } else if (refundsForS4.length > 0 && !s4win.hasComparablePair) {
       if (blockedRefundIds) {
@@ -1205,7 +1205,9 @@ function runStrategiesForGroup(ctx) {
   //   （完全静默，已确认）。锁定的 refund 仍在报错行体现（不变）；银行侧覆盖由上方 S1~S4 + 各报错/提示分支保证（不变）。
 }
 
-// 产 1 条 bank 报错-人工介入行 + 收集 warning
+// 产 1 条 bank 报错-人工介入行 + 收集 warning。
+//   warning 的 message 不写内部行号 row_N（多文件合并后重编号，用户无法据此定位）：
+//   错误报告「对账ID」列由写出层按 rowId 补成银行行 ReconciliationId。
 function pushBankError(bankRow, unmatchedRows, warn, code, info, warnMessage) {
   unmatchedRows.push(buildUnmatchedBankRow(bankRow, RESULT_ERROR, info));
   warn.push({ rowId: bankRow._rowId, code, message: warnMessage });
