@@ -648,6 +648,56 @@ td .muted { color: var(--muted); }
   color: var(--text);
   font-size: 13px;
 }
+.archive-center-storage-summary .secondary-btn {
+  flex: 0 0 auto;
+  margin-right: 3px;
+}
+/* 存档中心【变更地址】弹窗（v3.2.27）：两行地址栏，变更行末是【变更】；地址栏只读、可选中复制，不截断成省略号。 */
+.archive-storage-dialog-card { width: min(100%, 640px); }
+/* 正文可收缩并纵向滚动：长路径折成多行时，底部【取消】【保存】仍留在卡片可见范围内。 */
+.archive-storage-dialog-body {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 20px 28px 22px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.archive-storage-dialog-card > .dialog-header,
+.archive-storage-dialog-card > .dialog-actions { flex: 0 0 auto; }
+.archive-storage-dialog-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.archive-storage-dialog-row > .archive-storage-dialog-path:last-child { grid-column: 2 / 4; }
+.archive-storage-dialog-label {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+/* 地址栏是只读文本块：原样显示路径（目录名里的换行也保留），长路径折行，可选中复制。 */
+.archive-storage-dialog-path.mapping-text-input {
+  min-width: 0;
+  height: auto;
+  min-height: 38px;
+  padding: 9px 14px;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+.archive-storage-dialog-path:empty::before {
+  content: attr(data-placeholder);
+  color: var(--dim, #8a919c);
+}
+.archive-storage-dialog-body .archive-center-settings-note,
+.archive-storage-dialog-body .archive-center-feedback { margin: 0; }
 .archive-center-icon-button {
   width: 34px;
   height: 34px;
@@ -1015,19 +1065,6 @@ td .muted { color: var(--muted); }
   font-size: 12px;
   line-height: 1.6;
 }
-.archive-center-settings-view {
-  min-height: 0;
-  flex: 1;
-  overflow-y: auto;
-  padding: 24px 28px 28px;
-}
-.archive-center-subview-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 18px;
-}
-.archive-center-subview-header .app-settings-pane-heading { font-size: 18px; }
 .archive-center-settings-section {
   border-top: 1px solid var(--line-soft);
   padding-top: 20px;
@@ -1046,25 +1083,6 @@ td .muted { color: var(--muted); }
   font-size: 12px;
   line-height: 1.6;
   overflow-wrap: anywhere;
-}
-.archive-center-storage-location-heading {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 10px;
-  font-weight: 600;
-}
-.archive-center-storage-path {
-  margin: 8px 0 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  white-space: normal;
-  user-select: text;
-}
-.archive-center-storage-location-heading .secondary-btn {
-  flex: 0 0 auto;
 }
 .archive-center-retention-fields {
   display: flex;
@@ -1150,7 +1168,6 @@ td .muted { color: var(--muted); }
     padding-top: 7px;
     padding-bottom: 11px;
   }
-  .archive-center-settings-view { padding-top: 18px; }
   .data-management-scroll { padding-top: 18px; }
 }
 

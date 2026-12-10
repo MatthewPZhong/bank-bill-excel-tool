@@ -302,6 +302,12 @@ class ArchiveStorageRootManager {
       .map(normalizeRoot);
     this.waitForArchiveOperations = options.waitForArchiveOperations || (() => Promise.resolve());
     this.showOpenDialog = options.showOpenDialog || null;
+    // 【保存】迁移成功后才记住所选目录；选择阶段不写目录记忆。
+    this.rememberSelectedDirectory = typeof options.rememberSelectedDirectory === 'function'
+      ? options.rememberSelectedDirectory
+      : null;
+    // 最近一次【变更】选中的目标：Main 持有原始路径，渲染层只拿到一次性凭证。
+    this.storageSelection = null;
     this.onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
     this.fs = options.fsImpl || fs;
     this.createMaterializer = options.createMaterializer || createStorageMaterializer;
@@ -344,6 +350,13 @@ class ArchiveStorageRootManager {
       && typeof this.currentService.getMaterializationProgress === 'function'
       ? this.currentService.getMaterializationProgress()
       : null;
+    // 迁移已开始但首个进度事件未发出（等待在途存档操作、校验源文件）时，快照仍可能是上次的 idle/done；
+    //   此时按“正在准备迁移”报告，供迁移中刷新后重开的【变更地址】弹窗判断不可关闭。
+    if (this.migrationPromise
+        && this.publicMigration.status !== 'running'
+        && this.publicMigration.phase !== 'cleanup-pending') {
+      return { status: 'running', phase: 'prepared', processed: 0, total: 0, materialization };
+    }
     return { ...this.publicMigration, materialization };
   }
 
@@ -1362,24 +1375,155 @@ class ArchiveStorageRootManager {
       properties: ['openDirectory', 'createDirectory']
     });
     if (!selected || selected.canceled || !selected.filePaths || !selected.filePaths[0]) return null;
-    return normalizeRoot(selected.filePaths[0]);
+    const rawPath = String(selected.filePaths[0]);
+    // normalizeRoot 会去掉首尾空白；文件夹名以空格或换行结尾时会改指另一个目录，明确拒绝。
+    if (rawPath !== rawPath.trim()) {
+      throw new ArchiveStorageRootError(
+        'ARCHIVE_STORAGE_ROOT_UNSUPPORTED',
+        '暂不支持以空格或换行结尾的文件夹名，请重命名后再选择'
+      );
+    }
+    return normalizeRoot(rawPath);
   }
 
-  async changeStorageLocation() {
-    if (this.migrationPromise
-        || this.isMaintenanceRequested()
-        || this.publicMigration.phase === 'cleanup-pending') {
+  _changeBusyResult() {
+    if (!this.migrationPromise
+        && !this.isMaintenanceRequested()
+        && this.publicMigration.phase !== 'cleanup-pending') {
+      return null;
+    }
+    return {
+      status: 'busy',
+      code: 'ARCHIVE_STORAGE_MAINTENANCE',
+      message: this.publicMigration.phase === 'cleanup-pending'
+        ? '旧存档位置仍待安全清理，请重启软件重试后再变更'
+        : '存档位置正在变更，请等待当前迁移完成'
+    };
+  }
+
+  // 【变更地址】弹窗的【变更】：只选目录，不迁移。Main 记下原始路径与发起窗口，渲染层只拿到凭证；
+  //   【保存】凭凭证调用 commitStorageSelection，未经本次选择、凭证被替换或换了窗口的请求一律拒绝。
+  async selectStorageLocation(caller = {}) {
+    const busy = this._changeBusyResult();
+    if (busy) return busy;
+    try {
+      // 上次迁移未收口时同进程不能再迁移，在弹系统框前就告知，保存时仍会复查。
+      if (await this._readJournal()) {
+        return {
+          status: 'busy',
+          code: 'ARCHIVE_STORAGE_MIGRATION_PENDING',
+          message: '上一次存档位置变更尚未收口，请重启软件恢复后再试'
+        };
+      }
+      const storageRoot = await this._selectTarget();
+      if (!storageRoot) return { status: 'cancelled' };
+      const realTarget = await this._existingRoot(storageRoot, true);
+      const sameAsCurrent = Boolean(this.currentService)
+        && comparablePath(realTarget) === comparablePath(this.currentService.rootDir);
+      const selectionToken = crypto.randomUUID();
+      this.storageSelection = {
+        token: selectionToken,
+        storageRoot,
+        realTarget,
+        identity: await this._directoryIdentity(realTarget),
+        callerId: String(caller.senderId || 'internal')
+      };
+      return { status: 'success', storageRoot, sameAsCurrent, selectionToken };
+    } catch (error) {
+      return publicFailure(error);
+    }
+  }
+
+  // 目录身份取 dev + ino；任一分量不可用时无法区分同卷上的不同目录，不签发凭证（与迁移发布文件的身份要求一致）。
+  async _directoryIdentity(rootDir) {
+    const stat = await readIdentityStat(this.fs, rootDir);
+    const dev = identityInteger(stat.dev);
+    const ino = identityInteger(stat.ino);
+    if (!dev || !ino) {
+      throw new ArchiveStorageRootError(
+        'ARCHIVE_STORAGE_IDENTITY_UNAVAILABLE',
+        '无法确认所选文件夹的身份（该磁盘不提供可靠的目录标识），请换一个文件夹'
+      );
+    }
+    return `${dev}:${ino}`;
+  }
+
+  // 选择与保存之间目录可能被换掉（如移动盘卸载后挂载点变成本机空目录），按 realpath 与目录身份核对。
+  async _assertSelectedDirectory(rootDir, expected) {
+    let same = false;
+    try {
+      const realTarget = await this._existingRoot(rootDir, true);
+      same = comparablePath(realTarget) === comparablePath(expected.realTarget)
+        && await this._directoryIdentity(realTarget) === expected.identity;
+    } catch (_error) {
+      same = false;
+    }
+    if (!same) {
+      throw new ArchiveStorageRootError(
+        'ARCHIVE_STORAGE_SELECTION_CHANGED',
+        '所选文件夹已变化或不可用，请点击【变更】重新选择'
+      );
+    }
+  }
+
+  _ownsSelection(selection, selectionToken, caller) {
+    return Boolean(selection)
+      && typeof selectionToken === 'string'
+      && selectionToken === selection.token
+      && selection.callerId === String(caller.senderId || 'internal');
+  }
+
+  // 【取消】或关闭弹窗时撤销本窗口尚未提交的选择；只清内存，不写设置或目录记忆。
+  discardStorageSelection(selectionToken, caller = {}) {
+    if (this._ownsSelection(this.storageSelection, selectionToken, caller)) {
+      this.storageSelection = null;
+    }
+    return { status: 'success' };
+  }
+
+  async commitStorageSelection(selectionToken, caller = {}) {
+    const selection = this.storageSelection;
+    if (!this._ownsSelection(selection, selectionToken, caller)) {
       return {
-        status: 'busy',
-        code: 'ARCHIVE_STORAGE_MAINTENANCE',
-        message: this.publicMigration.phase === 'cleanup-pending'
-          ? '旧存档位置仍待安全清理，请重启软件重试后再变更'
-          : '存档位置正在变更，请等待当前迁移完成'
+        status: 'failed',
+        code: 'ARCHIVE_STORAGE_SELECTION_INVALID',
+        message: '所选存档位置已失效，请点击【变更】重新选择',
+        retryable: false
       };
     }
+    const expectedTarget = { realTarget: selection.realTarget, identity: selection.identity };
+    try {
+      await this._assertSelectedDirectory(selection.storageRoot, expectedTarget);
+    } catch (error) {
+      if (this.storageSelection === selection) this.storageSelection = null;
+      return publicFailure(error);
+    }
+    // 迁移前还要等待在途存档操作并校验源文件，目录可能在此期间被换掉；把身份带进迁移，首次写目标前再核对。
+    const result = await this.changeStorageLocation(selection.storageRoot, { expectedTarget });
+    if (result && result.code === 'ARCHIVE_STORAGE_SELECTION_CHANGED' && this.storageSelection === selection) {
+      this.storageSelection = null;
+    }
+    if (result && (result.status === 'success' || result.status === 'partial')) {
+      if (this.storageSelection === selection) this.storageSelection = null;
+      if (!result.noChange && this.rememberSelectedDirectory) {
+        try {
+          this.rememberSelectedDirectory(selection.storageRoot);
+        } catch (_error) {
+          // 目录记忆失败不影响已完成的迁移
+        }
+      }
+    }
+    return result;
+  }
+
+  async changeStorageLocation(requestedRoot, options = {}) {
+    const expectedTarget = options.expectedTarget || null;
+    const busy = this._changeBusyResult();
+    if (busy) return busy;
     if (!this.currentService) return publicFailure(null, '当前存档位置不可用，无法迁移');
     let targetRoot;
     try {
+      targetRoot = normalizeRoot(requestedRoot);
       const unresolvedJournal = await this._readJournal();
       if (unresolvedJournal) {
         return {
@@ -1389,8 +1533,6 @@ class ArchiveStorageRootManager {
         };
       }
       await this._assertRootDirectory(this.currentService.rootDir);
-      targetRoot = await this._selectTarget();
-      if (!targetRoot) return { status: 'cancelled' };
       const realTarget = await this._existingRoot(targetRoot, true);
       if (comparablePath(realTarget) === comparablePath(this.currentService.rootDir)) {
         return { status: 'success', noChange: true, message: '存档位置未变化' };
@@ -1423,7 +1565,7 @@ class ArchiveStorageRootManager {
         this.runtimeDelegate.activateMaintenance();
         return await runArchiveRootOperation(
           this.currentService.rootDir,
-          () => this._startMigration(targetRoot)
+          () => this._startMigration(targetRoot, null, { expectedTarget })
         );
       } catch (error) {
         this._emitProgress(this.publicMigration.phase, this.publicMigration.processed,
@@ -2107,6 +2249,8 @@ class ArchiveStorageRootManager {
         );
       }
       if (!journal) {
+        // 【变更地址】：等待在途操作与源校验之后、首次写目标目录（探测写入、journal）之前，复核所选目录身份。
+        if (options.expectedTarget) await this._assertSelectedDirectory(targetRoot, options.expectedTarget);
         await this._validateTarget(targetRoot, evidence);
         journal = await this._newJournal(targetRoot, evidence);
         await atomicWriteJson(this.fs, this.journalPath, journal);

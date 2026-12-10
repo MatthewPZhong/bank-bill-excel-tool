@@ -1186,7 +1186,7 @@
 
 - **来源**：v3.2.12 发布（[PR #242](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/242)「已知限制」：未改动的 v3.2.11 上同样报错）；2026-10-19 在 `f83d5ee1` 上复现
 - **影响**：脚本在每个视口都以 `Error: createAppUpdateSettingsDialog is not defined` 退出，设置页布局的自动核对实际不可用。脚本在页面中直接调用全局 `createAppUpdateSettingsDialog`，而 `611af431`（Renderer 边界整理）后该函数只作为 `createAppSettingsDialogs` 工厂的返回值存在。产品界面本身不受影响，`renderer-lifecycle` 的设置页夹具仍走工厂入口
-- **现状**：`scripts/verify-dark-mode-ui.js` 也直接调用该全局函数，可能同样失效（未运行）；v3.2.18 起输入/输出文件保留期限移到「设置 → 数据管理」，修复脚本时保留期限相关步骤需改为进入数据管理页（存档设置只剩存档位置）。数据管理页的控件宽度、对齐与溢出暂由 `scripts/renderer-lifecycle/fixtures/app-settings.js` 的生产样式用例核对
+- **现状**：`scripts/verify-dark-mode-ui.js` 也直接调用该全局函数，可能同样失效（未运行）；v3.2.18 起输入/输出文件保留期限移到「设置 → 数据管理」，修复脚本时保留期限相关步骤需改为进入数据管理页（存档设置只剩存档位置）；v3.2.27 起 ⚙ 与存档设置子页移除（`feat/archive-storage-change-dialog`），脚本中打开存档设置、核对存档位置两行布局的步骤需改为核对【变更地址】弹窗。数据管理页的控件宽度、对齐与溢出暂由 `scripts/renderer-lifecycle/fixtures/app-settings.js` 的生产样式用例核对
 - **关闭条件**：两个脚本改为经工厂取得对话框，`npm run verify:app-settings-layout` 在 macOS 与 Windows 上通过
 - **目标版本**：未定
 

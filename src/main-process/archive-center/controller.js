@@ -2098,11 +2098,24 @@ class ArchiveCenterController {
     };
   }
 
-  async changeStorageLocation() {
+  async selectStorageLocation(caller = {}) {
     if (!this.storageRootManager) {
       return publicFailure(null, '存档位置变更服务暂不可用');
     }
-    return this.storageRootManager.changeStorageLocation();
+    return this.storageRootManager.selectStorageLocation(caller);
+  }
+
+  discardStorageSelection(selectionToken, caller = {}) {
+    if (!this.storageRootManager) return { status: 'success' };
+    return this.storageRootManager.discardStorageSelection(selectionToken, caller);
+  }
+
+  // 只接受本窗口【变更】时拿到的选择凭证；迁移目标由 Main 按凭证取回，不接受渲染层传来的路径。
+  async changeStorageLocation(selectionToken, caller = {}) {
+    if (!this.storageRootManager) {
+      return publicFailure(null, '存档位置变更服务暂不可用');
+    }
+    return this.storageRootManager.commitStorageSelection(selectionToken, caller);
   }
 
   setRetentionDays(value) {

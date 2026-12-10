@@ -62,7 +62,11 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
         fixtureApi[name] = async (...args) => { __settingsTest[counter]++; return original.apply(fixtureApi,args); };
       }
       for (const name of ['onStorageMigrationProgress','onEntryMaintenanceCompleted','onEntryMaintenanceFailed']) {
-        fixtureApi[name] = () => { __settingsTest.subscriptions++; return () => __settingsTest.disposals++; };
+        fixtureApi[name] = (listener) => {
+          __settingsTest.subscriptions++;
+          if (name === 'onStorageMigrationProgress') window.__emitStorageProgress = listener;
+          return () => __settingsTest.disposals++;
+        };
       }
       fixtureApi.prepareDeleteBatch = async id => { __settingsTest.prepares.push(id); return {ok:true,status:'success',confirmationToken:'exact-token',summary:{fileCount:2}}; };
       fixtureApi.deleteBatch = (id, token) => { __settingsTest.deletes.push([id, token]); return new Promise(resolve => window.resolveDelete = resolve); };
@@ -78,7 +82,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
     await js(`new Promise(resolve => setTimeout(resolve, 10))`);
   }
 
-  // v3.2.18：保留期限在「数据管理」页；存档设置只剩存档位置。
+  // v3.2.18：保留期限在「数据管理」页；v3.2.27 起存档位置在【变更地址】弹窗。
   async function openDataTab() {
     await js(`settingsOverlay.querySelector('[data-tab="data"]').click()`);
     await js('new Promise(resolve=>setTimeout(resolve,10))');
@@ -90,10 +94,7 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
     assert.equal(await js('__settingsTest.stats>0'),true);
     assert.doesNotMatch(await js(`settingsOverlay.querySelector('[data-role="archive-feedback"]').textContent`),/Cannot access|加载失败/);
     assert.equal(await js(`!!settingsOverlay.querySelector('[data-batch-id="902"]')`),true);
-    await js(`settingsOverlay.querySelector('[data-action="open-archive-settings"]').click()`);
-    await js('new Promise(resolve=>setTimeout(resolve,10))');
-    assert.match(await js(`settingsOverlay.querySelector('[data-role="archive-storage-path"]').textContent`), /存档中心/);
-    assert.equal(await js(`settingsOverlay.querySelector('[data-archive-view="settings"] [data-role="archive-retention-days"]')`), null);
+    assert.equal(await js(`!!settingsOverlay.querySelector('[data-action="open-archive-settings"]')`), false);
     await openDataTab();
     assert.equal(await js(`settingsOverlay.querySelector('[data-pane="data"]').hidden`), false);
     assert.equal(await js(`settingsOverlay.querySelector('[data-role="archive-retention-days"]').disabled`),false);
@@ -101,6 +102,251 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
     assert.equal(await js(`settingsOverlay.querySelector('[data-role="linked-retention-section"]').hidden`), true);
     assert.deepEqual(await js('__testErrors'),[]);
   });
+  const storageDialog = `document.getElementById('modalRoot').lastElementChild`;
+  async function openStorageDialog() {
+    await js(`settingsOverlay.querySelector('[data-action="open-archive-storage-dialog"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+  }
+  async function spyStorageCalls() {
+    await js(`
+      window.__storageCalls = [];
+      const originalSelect = fixtureApi.selectStorageLocation;
+      const originalChange = fixtureApi.changeStorageLocation;
+      const originalDiscard = fixtureApi.discardStorageSelection;
+      fixtureApi.discardStorageSelection = async (token) => { __storageCalls.push(['discard', token]); return originalDiscard.call(fixtureApi, token); };
+      fixtureApi.selectStorageLocation = async () => {
+        const result = await originalSelect.call(fixtureApi);
+        __storageCalls.push(['select', result.selectionToken]);
+        return result;
+      };
+      fixtureApi.changeStorageLocation = async (token) => { __storageCalls.push(['change', token]); return originalChange.call(fixtureApi, token); };
+      void 0;`);
+  }
+
+  await test('【变更地址】弹窗：现存地址只读，【取消】不写；【变更】选目录后【保存】以所选路径迁移并关闭', async () => {
+    await setup({selectBatch:false});
+    await spyStorageCalls();
+    await openStorageDialog();
+    assert.equal(await js(`${storageDialog}.querySelector('#archiveStorageDialogTitle').textContent`), '变更存档地址');
+    assert.match(await js(`${storageDialog}.querySelector('[data-role="archive-storage-current"]').textContent`), /存档中心$/);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-current"]').getAttribute('aria-readonly')`), 'true');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-target"]').textContent`), '');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-target"]').getAttribute('aria-readonly')`), 'true');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').disabled`), false);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), true);
+    await js(`${storageDialog}.querySelector('[data-action="cancel"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), false);
+    assert.equal(await js('settingsHandle.isTop()'), true);
+    assert.deepEqual(await js('__storageCalls'), []);
+
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    const picked = await js(`${storageDialog}.querySelector('[data-role="archive-storage-target"]').textContent`);
+    assert.match(picked, /新存档位置/);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), false);
+    await js(`${storageDialog}.querySelector('[data-action="save"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    // 【保存】只提交【变更】拿到的凭证，不回传地址栏里的路径。
+    const calls = await js('__storageCalls');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][0], 'select');
+    assert.deepEqual(calls[1], ['change', calls[0][1]]);
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), false);
+    assert.equal(await js(`settingsOverlay.querySelector('[data-role="archive-feedback"]').textContent`), '存档位置已变更');
+    await openStorageDialog();
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-current"]').textContent`), picked);
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】迁移中不能取消或关闭，失败留在弹窗显示原因并可重试', async () => {
+    await setup({selectBatch:false});
+    await js(`fixtureApi.changeStorageLocation = () => new Promise(resolve => { window.resolveStorageChange = resolve; }); void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    await js(`${storageDialog}.querySelector('[data-action="save"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').textContent`), '变更中…');
+    for (const action of ['save', 'cancel', 'close', 'select-archive-storage']) {
+      assert.equal(await js(`${storageDialog}.querySelector('[data-action="${action}"]').disabled`), true, action);
+    }
+    assert.notEqual(await js(`fixtureBridge.closeModal(${storageDialog}).status`), 'closed');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), true);
+    await js(`resolveStorageChange({ status: 'failed', code: 'ARCHIVE_STORAGE_TARGET_NOT_WRITABLE', message: '目标目录不可写' }); void 0;`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), true);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-feedback"]').textContent`), '存档位置变更失败：目标目录不可写');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').textContent`), '保存');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), false);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="cancel"]').disabled`), false);
+    assert.equal(await js(`settingsOverlay.querySelector('[data-role="archive-feedback"]').hidden`), true);
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】选目录后【取消】撤销 Main 的选择凭证，旧凭证不能再提交', async () => {
+    await setup({selectBatch:false});
+    await spyStorageCalls();
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    await js(`${storageDialog}.querySelector('[data-action="close"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    const calls = await js('__storageCalls');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][0], 'select');
+    assert.deepEqual(calls[1], ['discard', calls[0][1]]);
+    assert.equal((await js(`fixtureApi.changeStorageLocation(${JSON.stringify(calls[0][1])})`)).code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】所选与现存地址为同一位置（Main 判断）时【保存】不可用且不发起迁移', async () => {
+    await setup({selectBatch:false});
+    await spyStorageCalls();
+    await js(`
+      const pickSame = fixtureApi.selectStorageLocation;
+      fixtureApi.selectStorageLocation = async () => ({ ...(await pickSame()), storageRoot: 'D:/Finance/Archive/same', sameAsCurrent: true });
+      void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-feedback"]').textContent`), '所选位置与现存地址相同');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), true);
+    await js(`${storageDialog}.querySelector('[data-action="save"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal((await js('__storageCalls')).some(([kind]) => kind === 'change'), false);
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】地址栏原样显示含换行的路径', async () => {
+    await setup({selectBatch:false});
+    await js(`
+      const pickNewline = fixtureApi.selectStorageLocation;
+      fixtureApi.selectStorageLocation = async () => ({ ...(await pickNewline()), storageRoot: '/Volumes/存档\\n第二行' });
+      void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-target"]').textContent`), '/Volumes/存档\n第二行');
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】打开时 Main 正在迁移（如迁移中刷新后重开）不能关闭，迁移结束后刷新现存地址并可关闭；清理待重试可关闭', async () => {
+    await setup({selectBatch:false});
+    await js(`
+      const readSettings = fixtureApi.getSettings;
+      window.__storageMigrationState = { status: 'running', phase: 'copying', processed: 1, total: 4 };
+      fixtureApi.getSettings = async (...args) => {
+        const result = await readSettings.apply(fixtureApi, args);
+        return { ...result, settings: { ...result.settings,
+          ...(window.__observedRoot ? { storageRoot: __observedRoot } : {}),
+          storageMigration: { ...__storageMigrationState } } };
+      };
+      void 0;`);
+    await openStorageDialog();
+    for (const action of ['save', 'cancel', 'close', 'select-archive-storage']) {
+      assert.equal(await js(`${storageDialog}.querySelector('[data-action="${action}"]').disabled`), true, action);
+    }
+    assert.notEqual(await js(`fixtureBridge.closeModal(${storageDialog}).status`), 'closed');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), true);
+    await js(`window.__storageMigrationState = { status: 'cleanup-pending', phase: 'cleanup-pending', processed: 0, total: 1 };
+      __emitStorageProgress({ ...__storageMigrationState }); void 0;`);
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="cancel"]').disabled`), false);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').disabled`), true);
+    // 旁观的迁移结束后按 Main 重读现存地址。
+    await js(`window.__storageMigrationState = { status: 'done', phase: 'done', processed: 1, total: 1 };
+      window.__observedRoot = 'E:/Archive/迁移后的新位置'; void 0;`);
+    await js(`__emitStorageProgress({ status: 'done', phase: 'done', processed: 1, total: 1 }); void 0;`);
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-current"]').textContent`), 'E:/Archive/迁移后的新位置');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').disabled`), false);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="cancel"]').disabled`), false);
+    await js(`${storageDialog}.querySelector('[data-action="cancel"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), false);
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】保存失败但 Main 已切换到新位置时，现存地址按 Main 刷新并提示需重启收尾', async () => {
+    await setup({selectBatch:false});
+    await js(`
+      const readSettings = fixtureApi.getSettings;
+      window.__effectiveRoot = '';
+      fixtureApi.getSettings = async (...args) => {
+        const result = await readSettings.apply(fixtureApi, args);
+        return __effectiveRoot ? { ...result, settings: { ...result.settings, storageRoot: __effectiveRoot } } : result;
+      };
+      fixtureApi.changeStorageLocation = async () => {
+        window.__effectiveRoot = 'E:/Archive/已切换的新位置';
+        return { status: 'failed', code: 'ARCHIVE_STORAGE_JOURNAL_WRITE_FAILED', message: '迁移记录写入失败' };
+      };
+      void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    await js(`${storageDialog}.querySelector('[data-action="save"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-current"]').textContent`), 'E:/Archive/已切换的新位置');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-role="archive-storage-target"]').textContent`), '');
+    assert.match(await js(`${storageDialog}.querySelector('[data-role="archive-storage-feedback"]').textContent`), /已切换到新位置[\s\S]*请重启软件/);
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="save"]').disabled`), true);
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】选目录未返回时关闭弹窗，迟到的选择回包按其凭证撤销', async () => {
+    await setup({selectBatch:false});
+    await spyStorageCalls();
+    await js(`
+      const pickLate = fixtureApi.selectStorageLocation;
+      fixtureApi.selectStorageLocation = () => new Promise(resolve => { window.resolveLatePick = async () => resolve(await pickLate()); });
+      void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`${storageDialog}.querySelector('[data-action="cancel"]').disabled`), false);
+    await js(`${storageDialog}.querySelector('[data-action="cancel"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    assert.equal(await js(`!!document.querySelector('[data-role="archive-storage-current"]')`), false);
+    await js('resolveLatePick(); void 0;');
+    await js('new Promise(resolve=>setTimeout(resolve,20))');
+    const calls = await js('__storageCalls');
+    assert.equal(calls.length, 2, JSON.stringify(calls));
+    assert.equal(calls[0][0], 'select');
+    assert.deepEqual(calls[1], ['discard', calls[0][1]]);
+    assert.equal((await js(`fixtureApi.changeStorageLocation(${JSON.stringify(calls[0][1])})`)).code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
+  await test('【变更地址】长路径折成多行时正文滚动，【取消】【保存】仍在卡片可见范围内（生产样式）', async () => {
+    await setup({selectBatch:false});
+    await js(`const style = document.createElement('style'); style.textContent = ${JSON.stringify(dialogStyles)};
+      document.head.appendChild(style);
+      const pickLong = fixtureApi.selectStorageLocation;
+      fixtureApi.selectStorageLocation = async () => ({ ...(await pickLong()),
+        storageRoot: '/Volumes/' + Array.from({ length: 80 }, (_, i) => '很长的目录名-' + i).join('\\n') });
+      void 0;`);
+    await openStorageDialog();
+    await js(`${storageDialog}.querySelector('[data-action="select-archive-storage"]').click()`);
+    await js('new Promise(resolve=>setTimeout(resolve,10))');
+    const box = await js(`(() => {
+      const card = ${storageDialog}.querySelector('.archive-storage-dialog-card');
+      const body = card.querySelector('.archive-storage-dialog-body');
+      const cardRect = card.getBoundingClientRect();
+      const inside = (selector) => {
+        const rect = card.querySelector(selector).getBoundingClientRect();
+        return rect.height > 0 && rect.top >= cardRect.top - 1 && rect.bottom <= cardRect.bottom + 1
+          && rect.bottom <= window.innerHeight + 1;
+      };
+      return { save: inside('[data-action="save"]'), cancel: inside('[data-action="cancel"]'),
+        scrolls: body.scrollHeight > body.clientHeight, lines: card.querySelector('[data-role="archive-storage-target"]').textContent.split('\\n').length };
+    })()`);
+    assert.equal(box.lines, 80);
+    assert.deepEqual({ save: box.save, cancel: box.cancel, scrolls: box.scrolls }, { save: true, cancel: true, scrolls: true });
+    assert.deepEqual(await js('__testErrors'),[]);
+  });
+
   await test('显式存档 API override 仍兼容', async () => {
     await setup({useOverride:true});
     assert.equal(await js('__settingsTest.lists'),1);

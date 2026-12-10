@@ -32,7 +32,7 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 - `openRoot/push/replace/closeOwner` 操作 handle。`push` 指定当前父句柄，子层继承 owner。`canClose` 是同步只读检查，任一 busy 拒绝使普通关闭/替换整次不发生，后继工厂不执行。
 - DOM 工厂兼容层用 WeakMap 保存 descriptor；`openModal` 使用延迟工厂，`onMount(handle, scope)` 启动资源，scope 收口监听/计时器及清理。`returnToModal` 只返回仍存活父层，closed 节点不可重挂。
 - `handle.closed` 恰好一次结算 submitted/cancelled；disposer 不保存、导出或确认业务。强制 dispose 只用于最终卸载/初始化失败，不能拿来绕过业务 busy。
-- [dialogs/app-settings.js](dialogs/app-settings.js) 拥有期限保存队列、批次读取代次及父设置会话。删除子层只持有原 batchId/token，期限保存未结算不得预检/确认，删除提交中祖先不可关闭。v3.2.18 起输入/输出文件保留期限显示在「数据管理」页，队列与保护不变；存档设置只剩存档位置。
+- [dialogs/app-settings.js](dialogs/app-settings.js) 拥有期限保存队列、批次读取代次及父设置会话。删除子层只持有原 batchId/token，期限保存未结算不得预检/确认，删除提交中祖先不可关闭。v3.2.18 起输入/输出文件保留期限显示在「数据管理」页，队列与保护不变。v3.2.27 起存档设置子页移除，存档位置在存档中心【变更地址】子层：【变更】只选目录，【保存】才迁移，迁移中子层不可关闭。
 - [dialogs/linked-table-retention.js](dialogs/linked-table-retention.js) 是「数据管理」页的链接表保留期限区块，由 `renderer.js` 以窄 API `linkedTable.getRetentionSettings/setRetentionDays` 经 `ui.mountLinkedTableRetention` 挂入；自持读取代次与最新意图保存队列，保存未结算时设置弹窗不可关闭。
 - [dialogs/ai-settings.js](dialogs/ai-settings.js) 是设置「AI设置」页（v3.2.25，Billflow 自动化），由 `renderer.js` 以窄 API `automation.getSettings/setEnabled/openLog/listBindings/saveBindings` 与 `templates.list`、`statementChannels.list` 装配，经 `ui.mountAiSettings` 挂入设置弹窗。启用状态以 Main 返回为准：每次进入本页重新读取，保存未结算时勾选框不可用、设置弹窗不可关闭，失败时恢复原状态。「银行对照」子层压在设置句柄上，整表提交，提交中拒绝关闭，【返回】放弃未保存的修改。v3.2.26 在同页「自动化」下方增加「AI助手」一节（窄 API `aiAssistant.getSettings/setEnabled/saveSettings/setGatewayKey/newSession/listModels`，未装配时不显示）：输入框点框外即保存，各项排成一条队列逐个提交；数字框填的不是范围内的整数时清空并在框旁显示红色提醒（鼠标不在该输入框上时自动消失），已保存的值不变；API Key 只写不读。
 - 「AI设置」页的 AI助手 一节另有两条先后约定：API Key 归属于开始填写时页面上的接口地址（填写之后地址保存失败过就不保存）；【新建会话】排在已发出的指定会话保存之后，进行中不能再改指定会话；已发出、还没返回的那一项在返回前不被重绘回填旧值。

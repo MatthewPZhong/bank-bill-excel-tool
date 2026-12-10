@@ -55,7 +55,7 @@
     "src/main-process/execution-descriptors/composition.js": "2a40d1fe9bed4227c936bece09b12491460d4ee976ed652b82e5ad1ba5f593a7",
     "src/main-process/execution-descriptors/contract.js": "5d05799bd4de91b2a7ed6c0674a72d4711bb9c1c77bf720787ee540e24c0751c",
     "src/main-process/execution-descriptors/descriptor-builder.js": "988ad60eb70e41f02c9a60bfdaf0186072089683b495309c6a2e83627b4a10fd",
-    "src/main-process/execution-descriptors/legacy-task-policies.js": "7a2ef2208330678c84e743fe296c70b902aa83d70531d14e31de1adffb6379a7",
+    "src/main-process/execution-descriptors/legacy-task-policies.js": "edb294c4baf25d2916b4139088f559c9365d3baca74cbbad4474f450a2899562",
     "src/main-process/execution-descriptors/policy-catalog.js": "9a8445e0c11d1b52cf1a5a5a65f288488903f958664fab2ab806e50fccac330f",
     "src/main-process/duplicate-inbound-match/execution-descriptor.js": "b6960625964c9932f93fb3d8988408490138d7ced5fe07dac0312b1ee824b628",
     "src/main-process/fund-recon-worker/execution-descriptor.js": "511107cf96cb2bf614ce27fb93e01d1d22c7c879d0e32cb2e9f24afa94a7f0fe",

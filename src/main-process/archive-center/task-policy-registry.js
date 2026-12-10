@@ -436,11 +436,13 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',
     'archive-center:delete-batch',
+    'archive-center:discard-storage-selection',
     'archive-center:open-file',
     'archive-center:retry-batch',
     'archive-center:retry-delete-cleanup-job',
     'archive-center:save-as',
     'archive-center:select-retry-sources',
+    'archive-center:select-storage-location',
     'archive-center:set-locked',
     'archive-center:set-retention-days',
     'archive-center:set-module-retention-days',
