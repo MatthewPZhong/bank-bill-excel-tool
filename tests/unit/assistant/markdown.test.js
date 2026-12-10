@@ -446,6 +446,18 @@ test('行内：左括号后换行的图片地址只显示替代文字；链接�
   assert.deepEqual(tokens[0], { type: 'link', href: 'u', children: [{ type: 'text', text: 'a *w' }] });
 });
 
+// release/v3.2.27 集成审查第 6 轮 P3：内外层共用末尾 *** 时，内层的强调结束符只算范围内的符号——越过范围末尾的结束符不按找到算，
+//   未找到的记录生效，整体线性；解析结果不变（粗体里套着末尾的斜体）
+test('行内：内外层共用末尾 *** 时强调结束符只算范围内的符号，解析是线性的', () => {
+  const text = `**a ${'**w '.repeat(16000)}*x***`;
+  const started = Date.now();
+  const tokens = parseInline(text);
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(tokens.map((token) => token.type), ['strong']);
+  assert.deepEqual(tokens[0].children.map((token) => token.type), ['text', 'em']);
+  assert.equal(plainText(tokens), `a ${'**w '.repeat(16000)}x`);
+});
+
 // ---- 建节点 ----
 
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {

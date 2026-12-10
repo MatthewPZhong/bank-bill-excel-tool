@@ -623,7 +623,9 @@
           cursor += 1;
           continue;
         }
-        const run = runLength(source, cursor, char);
+        // 只算范围内的符号：越过范围末尾的结束符调用方不会用，按找到算会让未找到的记录失效（内外层共用末尾 *** 时反复找到
+        //   同一个越界的结束符，release/v3.2.27 集成审查第 6 轮 P3）
+        const run = Math.min(runLength(source, cursor, char), limit - cursor);
         const fits = size === 1 ? run === 1 || run >= 3 : run >= size;
         if (fits && cursor > from && !isSpace(source[cursor - 1])
           && (char !== '_' || !isWordChar(source[cursor + run]))) {

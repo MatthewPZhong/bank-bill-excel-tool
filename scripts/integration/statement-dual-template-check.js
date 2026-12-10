@@ -284,6 +284,25 @@ function parent() {
       fs.rmSync(files[2]);
       steps.push({ id: 'htmlFormula', files: [files[0], files[1], htmlPath] });
     }
+    // ㉓ 全量模板按字段区分发生额（交易类型决定收支）：出账那一行的类型是按 00 显示为 01 的数值 1，按显示的 01 配的规则不命中、
+    //   这笔支出读出来没有——按显示的文字与读到的值判断结果不同，这一天记无法核对（release/v3.2.27 集成审查第 6 轮 P1）
+    {
+      const group = dualGroup('地');
+      const item = fullTemplates.find((entry) => entry.templateId === group.fullId);
+      item.mappings = fullMappings([map('按字段区分发生额', '是')])
+        .map((entry) => (entry.templateField === 'Credit Amount' || entry.templateField === 'Debit Amount' ? map(entry.templateField, '') : entry));
+      const rule = (targetField, conditionValue, mappedField, rowIndex) => ({ targetField, conditionField: '类型', conditionValue, mappedField, rowIndex });
+      // 收支规则在「发生额映射关系管理」里先保存（映射【保存】时校验库里已有完整的规则）
+      database.saveAmountSplitRules(group.fullId, [rule('Credit Amount', '入账', '收入', 1), rule('Debit Amount', '01', '支出', 2),
+        rule('Credit Amount', '换汇', '收入', 3), rule('Debit Amount', '换汇', '支出', 4)]);
+      const files = three('地');
+      const sheet = XLSX.utils.aoa_to_sheet([headersOf('地', '全'), ...FULL]);
+      sheet.F3 = { t: 'n', v: 1, z: '00' };
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+      XLSX.writeFile(workbook, files[2]);
+      steps.push({ id: 'conditionDisplay', files });
+    }
 
     // ⑪ 余额管理里没有上一日余额：导入后先补录
     dualGroup('癸', null);
@@ -462,7 +481,7 @@ function parent() {
     equal(of('mergedCurrency').status, 'warning', '㉑ 币种格在合并单元格里（非首格）：状态为有提示');
     check(/1 份银行文件有内容没有读取或无法确认，未核对这部分/.test(of('mergedCurrency').message), '㉑ 提示有内容无法确认',
       of('mergedCurrency').message);
-    check(/银行文件「亥全\.xlsx」第 7 行的账号或币种单元格在合并单元格、没有计算结果的数组公式区域里/.test(reportOf('mergedCurrency'))
+    check(/银行文件「亥全\.xlsx」第 7 行的账号、币种、日期、发生额或决定收支的条件列单元格在合并单元格/.test(reportOf('mergedCurrency'))
       && /请取消合并、在每一行填上值/.test(reportOf('mergedCurrency')), '㉑ 报错文件按原因写明行号与处置', reportOf('mergedCurrency'));
     check(!/Excel 错误值/.test(reportOf('mergedCurrency')), '㉑ 不说成 Excel 错误值', reportOf('mergedCurrency'));
 
@@ -471,9 +490,16 @@ function parent() {
     check(/1 天银行文件里有单元格的值无法确认，未核对/.test(of('htmlFormula').message)
       && /1 份银行文件有内容没有读取或无法确认，未核对这部分/.test(of('htmlFormula').message), '㉒ 这一天记无法核对，提示有内容无法确认',
     of('htmlFormula').message);
-    check(/银行文件「天全\.xls」第 6 行含网页表格里的公式，或单元格的原文无法逐格核对/.test(reportOf('htmlFormula'))
+    check(/银行文件「天全\.xls」第 6 行含网页表格里的公式、分隔符文本单元格内的换行，或单元格的原文无法逐格核对/.test(reportOf('htmlFormula'))
       && /请用 Excel 打开后另存为 xlsx 再重新导入/.test(reportOf('htmlFormula')), '㉒ 报错文件按原因写明行号与处置', reportOf('htmlFormula'));
     check(!/文字编码/.test(reportOf('htmlFormula')), '㉒ 不说成文字编码问题', reportOf('htmlFormula'));
+
+    // ㉓ 决定收支的条件格显示的文字与读到的值不同：这一天记无法核对，报错文件按原因写明行号与处置
+    equal(of('conditionDisplay').status, 'warning', '㉓ 条件格显示的 01 与读到的 1 判断结果不同：状态为有提示');
+    check(/1 天银行文件里有单元格的值无法确认，未核对/.test(of('conditionDisplay').message), '㉓ 这一天记无法核对，不报发生额不一致',
+      of('conditionDisplay').message);
+    check(/银行文件「地全\.xlsx」第 3 行决定收支的条件列，银行显示的文字与读到的值不同/.test(reportOf('conditionDisplay'))
+      && /并按读到的值设置收支规则后重新导入/.test(reportOf('conditionDisplay')), '㉓ 报错文件按原因写明行号与处置', reportOf('conditionDisplay'));
 
     // ⑲ 标准四行汇总表尾
     equal(of('summaryTail').status, 'success', '⑲ 标准的四行汇总表尾：不算没读到的内容，成功');
@@ -604,7 +630,7 @@ function child() {
         // 全量子模板：加入渠道并保存为明细+余额账单
         state.setup = [];
         for (const item of plan.fullTemplates) {
-          const saved = await save(item.templateId, plan.fullMappings, {
+          const saved = await save(item.templateId, item.mappings || plan.fullMappings, {
             channel: { mode: 'join', channelId: item.channelId }, templateType: 'detail-balance', balanceCheckField: '余额'
           });
           const [templateType, balanceCheckField] = await typeOf(item.templateId);

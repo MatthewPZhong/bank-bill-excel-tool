@@ -32,6 +32,11 @@ function writeLatin1Csv(dir, name, lines) {
   return file;
 }
 
+// 读不出的行按类别分组，只看有行号的类别（新增类别时旧用例不用跟着改；分组的全部类别见第一条用例）
+const reasonsOf = (rows) => Object.fromEntries(
+  Object.entries(rows.rawSourceTextUnreadableRowReasons).filter(([, rowNumbers]) => rowNumbers.length > 0)
+);
+
 function mapBank(file, extra = {}) {
   return buildMappedRows({
     inputFilePath: file,
@@ -66,6 +71,8 @@ test('账号或币种的源单元格编码有损：整行列入无法确认的�
   assert.equal(rows[1][0], 'ACC-�');
   assert.equal(rows[3][1], 'EUR�');
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 4]);
+  assert.deepEqual(Object.keys(rows.rawSourceTextUnreadableRowReasons), ['cell', 'encoding', 'accountDisplay', 'merged', 'row', 'conditionDisplay']);
+  assert.deepEqual(reasonsOf(rows), { encoding: [2, 4] });
 });
 
 // release/v3.2.27 集成审查第 2 轮 P1：分隔符文本里用 ="…" 写的账号（读取层标为已解包的文本常量，不是「编码无法识别」）
@@ -142,7 +149,7 @@ test('没有 UTF-8 BOM 的 .xls 分隔符文本：账号含非英文字符（编
   // 前提：读成乱码、不含替换字符（只认替换字符时测不到）
   assert.equal(rows[1][0], 'cafÃ©');
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2]);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [2], accountDisplay: [], merged: [], row: [] });
+  assert.deepEqual(reasonsOf(rows), { encoding: [2] });
 });
 
 // release/v3.2.27 集成审查第 4 轮 P1 ⚠️ 资金口径：两笔交易共用纵向合并的币种格，第二行读到的是空值，会落到账户映射的兜底币种——
@@ -164,7 +171,7 @@ test('账号、币种在合并单元格里（非首格）：整行无法确认�
   await workbook.xlsx.writeFile(file);
   const rows = mapBank(file);
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [3, 7]);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [], accountDisplay: [], merged: [3, 7], row: [] });
+  assert.deepEqual(reasonsOf(rows), { merged: [3, 7] });
 });
 
 // release/v3.2.27 集成审查第 4 轮 P3：原生 xlsx 的文本 _x0031_0 读成 10、读取层记原文无法确认——收入取用的源格有这类标记时整行
@@ -193,7 +200,7 @@ test('发生额、余额的源格原文无法确认（_xHHHH_ 转义）：收入
   assert.equal(String(rows[1][3]), '10');
   assert.equal(rows[2][balanceIndex], RAW_SOURCE_TEXT_UNVERIFIED);
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [2], accountDisplay: [5], merged: [], row: [] });
+  assert.deepEqual(reasonsOf(rows), { encoding: [2], accountDisplay: [5] });
 });
 
 // release/v3.2.27 集成审查第 5 轮 P1 ⚠️ 资金口径：按字段区分发生额时，决定计入哪一方的条件格（类型 Débit）解码有损、规则不命中，
@@ -219,7 +226,7 @@ test('按字段区分发生额：条件格解码有损的行整行无法确认�
   });
   // 前提：第 3 行收支都读成空
   assert.deepEqual(rows[2].slice(3, 5).map(String), ['', '']);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [3], accountDisplay: [], merged: [], row: [] });
+  assert.deepEqual(reasonsOf(rows), { encoding: [3] });
 });
 
 // release/v3.2.27 集成审查第 5 轮 P1 ⚠️ 资金口径：="10,50 £" 解包成文本常量（读取层不再记编码问题），里面的替换字符说明解码有损，
@@ -244,7 +251,7 @@ test('发生额、余额是解包后有替换字符的文本常量：整行无�
   assert.equal(String(rows[1][3]), '1050');
   assert.equal(rows[2][4], RAW_SOURCE_TEXT_UNVERIFIED);
   assert.equal(String(rows[3][3]), '7');
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [2], accountDisplay: [], merged: [], row: [] });
+  assert.deepEqual(reasonsOf(rows), { encoding: [2] });
 });
 
 // release/v3.2.27 集成审查第 5 轮 P2：逻辑取值只看本行实际查看的候补——首选日期有效时备用列有损不连累；首选为空、取了有损的
@@ -265,7 +272,7 @@ test('逻辑取值的日期：首选有值时备用列有损不连累，取了�
     expectedSourceHeaders: headers
   });
   assert.equal(String(rows[1][2]), '2026-12-01');
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [3], accountDisplay: [], merged: [], row: [] });
+  assert.deepEqual(reasonsOf(rows), { encoding: [3] });
 });
 
 // release/v3.2.27 集成审查第 5 轮 P2：特征值候补按本行筛出的值判断是否取到——账号从首个候补（特征值）取到时，其后没用到的备用
@@ -294,7 +301,7 @@ test('逻辑取值的账号：特征值取到时备用列合并不连累，取�
     expectedSourceHeaders: headers
   });
   assert.deepEqual(rows.slice(1, 3).map((row) => row[0]), ['FT24123456', 'FT24123456']);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [], accountDisplay: [], merged: [5], row: [] });
+  assert.deepEqual(reasonsOf(rows), { merged: [5] });
 });
 
 // release/v3.2.27 集成审查第 5 轮 P2：文本型工作簿整行原文无法核对时按读取层的原因归类——网页表格里的公式（x:fmla）不是文字编码问题
@@ -303,5 +310,95 @@ test('网页表格的行里有公式（x:fmla）：整行无法确认，归到�
   fs.writeFileSync(file, `<html><head><meta charset="utf-8"></head><body><table>\n<tr>${HEADERS.map((header) => `<td>${header}</td>`).join('')}</tr>\n`
     + '<tr><td>ACC-1</td><td>USD</td><td>2026-12-01</td><td>10</td><td>110</td><td x:fmla="=1+1">2</td></tr>\n</table></body></html>\n');
   const rows = mapBank(file);
-  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [], accountDisplay: [], merged: [], row: [2] });
+  assert.deepEqual(reasonsOf(rows), { row: [2] });
+});
+
+// release/v3.2.27 集成审查第 6 轮：按字段区分发生额（交易类型决定收入还是支出）的银行文件
+const SPLIT_HEADERS = ['Account', 'Currency', 'Date', 'Type', 'Amount', 'Balance'];
+const mapSplitBank = (file, rules, extra = {}) => mapBank(file, {
+  orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Credit Amount', 'Debit Amount', DUAL_TEMPLATE_BANK_BALANCE_FIELD],
+  mappingByField: {
+    MerchantId: 'Account', Currency: 'Currency', BillDate: 'Date', 'Credit Amount': '', 'Debit Amount': '',
+    [DUAL_TEMPLATE_BANK_BALANCE_FIELD]: 'Balance'
+  },
+  expectedSourceHeaders: SPLIT_HEADERS,
+  amountSplitByField: { enabled: true, rules },
+  ...extra
+});
+const debitRule = (conditionValue) => ({ conditionField: 'Type', conditionValue, mappedField: 'Amount', targetField: 'Debit Amount' });
+
+// 第 6 轮 P1 ⚠️ 资金口径：「Balance（余额校验）」选中的列同时是收入的备用候补时，取到的 ="10,50 £"（清洗成 1050）同样整行无法确认
+test('余额校验的列同时用作发生额的候补：取到的值有替换字符时整行无法确认', (t) => {
+  const { RAW_SOURCE_TEXT_UNVERIFIED } = require('../../../../src/backend/file-service');
+  const headers = ['Account', 'Currency', 'Date', 'Credit', 'Balance'];
+  const file = writeLatin1Csv(tempDir(t), 'bank-balance-candidate.csv', [
+    headers.join(','),
+    'ACC-1,USD,2026-12-01,,"=""10,50 £"""', // 第 2 行：收入为空，取备用候补（余额那一列）
+    'ACC-1,USD,2026-12-02,7,117' // 第 3 行：首选有值
+  ]);
+  const rows = mapBank(file, {
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Credit Amount', DUAL_TEMPLATE_BANK_BALANCE_FIELD],
+    mappingByField: {
+      MerchantId: 'Account', Currency: 'Currency', BillDate: 'Date', 'Credit Amount': buildLogicValueToken(['Credit', 'Balance']),
+      [DUAL_TEMPLATE_BANK_BALANCE_FIELD]: 'Balance'
+    },
+    expectedSourceHeaders: headers
+  });
+  // 前提：收入取到了清洗后的 1050，余额记原文无法确认
+  assert.equal(String(rows[1][3]), '1050');
+  assert.equal(rows[1][4], RAW_SOURCE_TEXT_UNVERIFIED);
+  assert.deepEqual(reasonsOf(rows), { encoding: [2] });
+});
+
+// 第 6 轮 P1 ⚠️ 资金口径：两笔支出共用纵向合并的交易类型格，第二行读成空白、规则不命中，这笔支出被当成没有——条件格（发生额、
+//   日期同样）在合并单元格里（非首格）时整行无法确认
+test('按字段区分发生额：条件格在合并单元格里（非首格）时整行无法确认', async (t) => {
+  const file = path.join(tempDir(t), 'bank-merged-type.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(SPLIT_HEADERS);
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', 'DR', 5, 95]); // 第 2 行：合并区域的首格
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', null, 3, 92]); // 第 3 行：类型在合并区域里
+  sheet.mergeCells('D2:D3');
+  sheet.addRow(['ACC-1', 'USD', '2026-12-02', 'DR', 1, 91]); // 第 4 行
+  await workbook.xlsx.writeFile(file);
+  const rows = mapSplitBank(file, [debitRule('DR')]);
+  // 前提：第 3 行没有支出
+  assert.deepEqual(rows[2].slice(3, 5).map(String), ['', '']);
+  assert.deepEqual(reasonsOf(rows), { merged: [3] });
+});
+
+// 第 6 轮 P1 ⚠️ 资金口径：交易类型 01 表示支出——xlsx 里是按 00 显示的数值 1、网页表格里的文本 01 推断成数值 1，按显示的 01
+//   配的规则不命中、漏记支出。按显示的文字与读到的值判断规则命中的结果不同时整行无法确认；两者一致（常规格式的 1）照常
+test('按字段区分发生额：条件格显示的文字与读到的值判断结果不同时整行无法确认（xlsx 数字格式、网页表格推断）', async (t) => {
+  const dir = tempDir(t);
+  const xlsxFile = path.join(dir, 'bank-type-format.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(SPLIT_HEADERS);
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', 1, 5, 95]); // 第 2 行：按 00 显示为 01
+  sheet.getCell('D2').numFmt = '00';
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', 1, 3, 92]); // 第 3 行：常规格式的 1
+  await workbook.xlsx.writeFile(xlsxFile);
+  assert.deepEqual(reasonsOf(mapSplitBank(xlsxFile, [debitRule('01')])), { conditionDisplay: [2] });
+  // 规则按 1 配：第 2 行显示的 01 不命中、读到的 1 命中，同样无法确认；第 3 行显示与读到的一致，照常
+  assert.deepEqual(reasonsOf(mapSplitBank(xlsxFile, [debitRule('1')])), { conditionDisplay: [2] });
+
+  const htmlFile = path.join(dir, 'bank-type-text.xls');
+  const cells = (values) => `<tr>${values.map((value) => `<td>${value}</td>`).join('')}</tr>`;
+  fs.writeFileSync(htmlFile, `<html><head><meta charset="utf-8"></head><body><table>${cells(SPLIT_HEADERS)}`
+    + `${cells(['ACC-1', 'USD', '20261201', '01', '5', '95'])}${cells(['ACC-1', 'USD', '20261201', 'CR', '3', '98'])}</table></body></html>`);
+  const htmlRows = mapSplitBank(htmlFile, [debitRule('01'), { conditionField: 'Type', conditionValue: 'CR', mappedField: 'Amount', targetField: 'Credit Amount' }]);
+  // 前提：第 2 行的类型推断成数值 1，按 01 配的规则不命中
+  assert.deepEqual(htmlRows[1].slice(3, 5).map(String), ['', '']);
+  assert.deepEqual(reasonsOf(htmlRows), { conditionDisplay: [2] });
+});
+
+// 第 6 轮 P2：条件格的原文无法确认不一定是文字编码——带 UTF-8 BOM 的分隔符 .xls 里，类型字段含 CRLF（读取库改写成 LF）按
+//   「单元格内换行无法核对」归到单元格原文无法逐格核对一类
+test('条件格内有换行（分隔符文本）：整行无法确认，归到单元格原文无法逐格核对，不说成文字编码', (t) => {
+  const file = path.join(tempDir(t), 'bank-type-newline.xls');
+  fs.writeFileSync(file, `﻿${[SPLIT_HEADERS.join('\t'), 'ACC-1\tUSD\t2026-12-01\t"D\r\nR"\t5\t95', 'ACC-1\tUSD\t2026-12-01\tDR\t3\t92'].join('\r\n')}\r\n`, 'utf8');
+  const rows = mapSplitBank(file, [debitRule('DR')]);
+  assert.deepEqual(reasonsOf(rows), { row: [2] });
 });

@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B244（P3 · 已知问题）明细+余额账单的自动核对：跨 Sheet 回填的日期按主表空格的标记判断，看不到来源格的原文问题
+
+- **来源**：2026-12-10 `release/v3.2.27` 集成审查第 6 轮 Codex P3（`src/backend/file-service.js` rawSourceTextField 段的 `valuePlans` 逐格判断；取证读取只读目标 Sheet）
+- **影响**：账单日期（含逻辑取值的首选候补）由跨 Sheet 回填补上时，判断用的是主表那一格（原先空白）的标记，来源 Sheet 那一格原文无法确认（构造的 `_x0032_026-12-01` 转义读成有效日期）也照常核对。回填不能补发生额、余额、币种、账户，只影响日期；只在来源格是构造的转义文本等情形出现
+- **关闭条件**：回填时把来源格的核对结果（标记）随值带到目标格，核对按带过来的标记判断；保留现有候补顺序与普通制单取值；补单测（来源 Sheet 的日期格带转义标记）
+- **目标版本**：未定
+
 ### B243（P3 · 已知问题）明细+余额账单的自动核对：命中模板的表头单元格原文无法确认时照常核对
 
 - **来源**：2026-12-10 `release/v3.2.27` 集成审查第 4 轮 Codex P3（`src/backend/file-service.js` rawSourceTextField 段的 `rawSourceTextHeaderLayoutRowNumbers`；余额校验模式的同类检查是 `headerUnverifiedRowNumbers`）
