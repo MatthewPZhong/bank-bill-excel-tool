@@ -258,6 +258,17 @@ function parent() {
       XLSX.writeFile(workbook, files[2]);
       steps.push({ id: 'errorAmount', files });
     }
+    // ㉑ 两笔入账共用纵向合并的币种格：第二行的币种读出来是空白，无法确认归哪个币种（release/v3.2.27 集成审查第 4 轮 P1）
+    dualGroup('亥');
+    {
+      const files = three('亥');
+      const sheet = XLSX.utils.aoa_to_sheet([headersOf('亥', '全'), ...FULL, full(D01, 5, '', 1105, '入账'), full(D01, 5, '', 1110, '入账', '')]);
+      sheet['!merges'] = [{ s: { r: 5, c: 1 }, e: { r: 6, c: 1 } }];
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+      XLSX.writeFile(workbook, files[2]);
+      steps.push({ id: 'mergedCurrency', files });
+    }
 
     // ⑪ 余额管理里没有上一日余额：导入后先补录
     dualGroup('癸', null);
@@ -429,8 +440,16 @@ function parent() {
     equal(of('errorAmount').status, 'warning', '⑳ 银行文件的收入格是 #N/A：状态为有提示（不能只报一致）');
     check(/1 份银行文件有内容没有读取或无法确认，未核对这部分/.test(of('errorAmount').message), '⑳ 提示有内容无法确认', of('errorAmount').message);
     check(/银行文件「申全\.xlsx」第 6 行有 Excel 错误值/.test(reportOf('errorAmount')), '⑳ 报错文件写明行号', reportOf('errorAmount'));
-    check(/1 天有金额无法读成数字或超出可精确核对的范围，未核对/.test(of('errorAmount').message) && !/一致/.test(of('errorAmount').message),
+    check(/1 天银行文件里有单元格的值无法确认，未核对/.test(of('errorAmount').message) && !/一致/.test(of('errorAmount').message),
       '⑳ 这一行所在的那一天记无法核对，不计入一致', of('errorAmount').message);
+
+    // ㉑ 币种在合并单元格里：只按币种取大账号的模板里，读成空白的币种另列为未维护大账号；报错文件按原因写明这一行
+    equal(of('mergedCurrency').status, 'warning', '㉑ 币种格在合并单元格里（非首格）：状态为有提示');
+    check(/1 份银行文件有内容没有读取或无法确认，未核对这部分/.test(of('mergedCurrency').message), '㉑ 提示有内容无法确认',
+      of('mergedCurrency').message);
+    check(/银行文件「亥全\.xlsx」第 7 行的账号或币种单元格在合并单元格、没有计算结果的数组公式区域里/.test(reportOf('mergedCurrency'))
+      && /请取消合并、在每一行填上值/.test(reportOf('mergedCurrency')), '㉑ 报错文件按原因写明行号与处置', reportOf('mergedCurrency'));
+    check(!/Excel 错误值/.test(reportOf('mergedCurrency')), '㉑ 不说成 Excel 错误值', reportOf('mergedCurrency'));
 
     // ⑲ 标准四行汇总表尾
     equal(of('summaryTail').status, 'success', '⑲ 标准的四行汇总表尾：不算没读到的内容，成功');

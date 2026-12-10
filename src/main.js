@@ -13729,7 +13729,8 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
   const beyondRange = Array.isArray(rows.beyondRangeRowNumbers) ? rows.beyondRangeRowNumbers : [];
   // 跨 Sheet 回填未能回填而跳过的行（带不带发生额都算：只记日终余额的行同样没读到）
   const backfillSkipped = Array.isArray(rows.rawSourceTextBackfillSkippedRowNumbers) ? rows.rawSourceTextBackfillSkippedRowNumbers : [];
-  // 模板列范围内有 Excel 错误值、没有计算结果的公式的行：读出来是空白，这一行的发生额、账号、日期无法确认
+  // 有单元格的值无法确认的行（Excel 错误值、没有结果的公式、原文无法确认、数值账号的显示、合并单元格等）：这一行的发生额、
+  //   账号、日期无法确认
   const unreadableRows = Array.isArray(rows.rawSourceTextUnreadableRowNumbers) ? rows.rawSourceTextUnreadableRowNumbers : [];
   if (!trailingRowNumbers.length && !ambiguousLabel && !beyondRange.length && !backfillSkipped.length && !unreadableRows.length) return null;
   const fileName = path.basename(inputFilePath);
@@ -13747,10 +13748,25 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
     detailLines.push(`银行文件「${fileName}」${listRows(backfillSkipped)}因跨 Sheet 回填未能回填而跳过（原因见本次导入的回填提示），没有参与核对`);
   }
   if (unreadableRows.length) {
-    // 账号、币种的文字编码无法识别（显示为 �）的行同在这里（release/v3.2.27 集成审查第 1 轮 P1）
-    detailLines.push(`银行文件「${fileName}」${listRows(unreadableRows)}有 Excel 错误值（如 #N/A）、没有计算结果的公式（读出来是空白），`
-      + '或账号、币种里有无法识别的文字（显示为 �），无法确认这些行的发生额、账号或日期；请修正这些单元格'
-      + '（文字无法识别时把文件另存为 UTF-8 编码或 xlsx）后重新导入');
+    // 按类别分别写原因与处置（release/v3.2.27 集成审查第 1、4 轮）：只写行号，不写单元格的值（账号原值不进活动日志）
+    const reasons = rows.rawSourceTextUnreadableRowReasons || { cell: unreadableRows };
+    const reasonRows = (key) => (Array.isArray(reasons[key]) ? reasons[key] : []);
+    if (reasonRows('cell').length) {
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('cell'))}有 Excel 错误值（如 #N/A）或没有计算结果的公式（读出来是空白），`
+        + '无法确认这些行的发生额、账号或日期；请修正这些单元格后重新导入');
+    }
+    if (reasonRows('encoding').length) {
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('encoding'))}的账号、币种、日期或发生额的单元格原文无法确认`
+        + '（文字编码无法识别或无法确认、读取时解码有误等），无法确认这些行的值；请把文件另存为 xlsx 后重新导入');
+    }
+    if (reasonRows('accountDisplay').length) {
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('accountDisplay'))}的账号单元格是数值，按数字格式显示的账号与数值不同`
+        + '（如 123 显示为 00123）、带小数或超出可精确保存的位数，无法确认账号原文；请按银行显示的账号把该列改成文本后重新导入');
+    }
+    if (reasonRows('merged').length) {
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('merged'))}的账号或币种单元格在合并单元格、没有计算结果的数组公式区域里，`
+        + '或工作表的写法无法核对、读出来是空白，无法确认这些行的值；请取消合并、在每一行填上值（或用 Excel 打开另存）后重新导入');
+    }
   }
   return { detailLines };
 }
@@ -13836,7 +13852,7 @@ function runStatementDualTemplateCheck({ config, preparedBatch, scope, result, i
     const bankFileNotes = fileGapLines.length ? [{
       summary: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认，未核对这部分`,
       detailLines: fileGapLines.flat(),
-      logLine: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认（汇总行之后、工作表范围之外、回填跳过的行、错误值或编码无法识别）`
+      logLine: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认（汇总行之后、工作表范围之外、回填跳过的行，或单元格的值无法确认）`
     }] : [];
 
     // 本次写出了余额账单时才比余额：余额管理与余额附加值按本渠道的输出名取（与生成同一口径）

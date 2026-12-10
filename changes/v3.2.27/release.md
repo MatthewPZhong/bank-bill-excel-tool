@@ -56,7 +56,8 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | `f71b36f7` | `release-check` 回写 `rules/integration-test-policy.md`「七」（集成用例合计 4514） |
 | `677a7568` | Codex 第 1 轮修复，见下方「Codex 审查 → 第 1 轮」 |
 | `9d0b96e4` | Codex 第 2 轮修复，见下方「Codex 审查 → 第 2 轮」 |
-| Codex 第 3 轮修复提交 | 见下方「Codex 审查 → 第 3 轮」 |
+| `c8ebeae7` | Codex 第 3 轮修复，见下方「Codex 审查 → 第 3 轮」 |
+| Codex 第 4 轮修复提交 | 见下方「Codex 审查 → 第 4 轮」 |
 
 ## 验证记录
 
@@ -123,3 +124,22 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | P3 | 明细+余额账单（性能） | 正常生成余额时同一批明细在主进程里汇总两遍 | 成立 | `balanceDetailRows` 与 `detailRows` 是同一数组时直接用发生额核对的汇总 |
 
 修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS（686 个提交）；`node scripts/check-background-execution-manifest.js` PASS（222/222，本轮 `main.js` 未改）；受影响的 56 个单测文件 1336 项全部通过（含余额校验模式）；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-file-import`、`statement-balance-gap`、`statement-balance-review-fixes`、`statement-balance-verify`、`statement-currency-big-account`、`statement-single-date-filter`、`ai-assistant-pipeline` 全部通过。新用例都确认修复前失败。spec 第 5 条与偏离表 V22 同步。
+
+### 第 4 轮（基于 `c8ebeae7`）：P1 2 条、P2 1 条、P3 7 条
+
+第 3 轮的数值账号显示、转义引号、超长地址带标题、尖括号计长，本轮复核没有发现原问题复现；共用判定函数的抽取与同批汇总复用没有行为回退。
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 ⚠️ 资金口径 | 明细+余额账单 | 没有 UTF-8 BOM 的 `.xls` 分隔符文本里 `café` 逐字节读成 `cafÃ©`（不含替换字符），读取层已标「编码无法确认」，身份判定只认一条文案和替换字符 | 成立：新单测修复前得到 `[]`。注：逐字节读是一一对应的，同一文件里不同账号不会读成同一串，碰撞要靠另一份文件里字面写着 `cafÃ©`；按资金口径从严处理 | 账号、币种实际取用的源格按标记语义判断：有任何原文无法确认的标记（已可靠解包的 `="…"` 文本常量除外）即整行无法确认；文本型工作簿整行原文无法核对时同样。单测 `dual-template-bank-identity-marks.test.js` |
+| P1 ⚠️ 资金口径 | 明细+余额账单 | 两笔交易共用纵向合并的币种格，第二行读成空白后落到账户映射的兜底币种，两边都这样归户后报一致 | 成立：新单测修复前得到 `[]` | 取证读取已有的合并区域、数组公式区域与工作表写法证据用于身份判定：账号、币种在合并单元格里（非首格），或在没有缓存结果的数组公式区域里、工作表写法无法核对时读成空白，整行无法确认（区域查找 `createRangeAnchorLookup` 加开关，余额校验模式不变）。同一单测；集成脚本 ㉑ |
+| P2 | 明细+余额账单 | 数值账号显示等无法确认的行，报错文件只说错误值、空公式和乱码，逐日说明还写「有金额无法读成数字」 | 成立 | file-service 另给出按类别分组的行号（`rawSourceTextUnreadableRowReasons`：错误值与公式、原文无法确认、数值账号的显示、合并单元格），报错文件分条写原因与处置，只写行号；逐日说明与摘要对这类天写「银行文件里有单元格的值无法确认」（`unverifiedDays`），金额读不成数字的照旧。单测 `dual-template-check.test.js`、集成脚本 ⑳ ㉑ |
+| P3 | 明细+余额账单 | 原生 xlsx 余额文本 `_x0031_10` 读成 `110` 且有原文无法确认的标记，仍拿来比余额 | 成立：修复前读到 `110` | 非文本推断的容器里，余额格有原文无法确认的标记即记余额原文无法确认（与文本型工作簿同一口径） |
+| P3 | 明细+余额账单 | 收入文本 `_x0031_0` 读成 `10` 且有标记，逐格循环不看这类标记，当天报发生额一致 | 成立 | 发生额（生成时实际参与计算的源字段）、日期（主映射与拆分映射）取用的源格有原文无法确认的标记时整行无法确认；附言等不连累 |
+| P3 | 明细+余额账单 | 命中模板的表头单元格原文无法确认（构造的 `_xHHHH_` 表头）时照常核对 | 成立 | 未修，登记 B243：照搬余额校验模式的整份拒绝口径会让没有 BOM、表头含中文的文本型银行文件整份不核对，须用真实文件评估 |
+| P3 | AI助手浮窗 | 短地址、标题超过 2048 个字符的图片写完整后当正文显示 | 成立：定向复现 | 后备解析在地址或写完的标题之后紧跟右括号时，整张图片一并略过（不再只限地址太长） |
+| P3 | AI助手浮窗 | 普通地址扫到上限时括号没配平，上限处的内层右括号被当成图片结束符，余下的 `ABC)` 当正文显示 | 成立：定向复现 | 扫到上限且括号未配平时完整解析不认，交给后备解析扫到真正的右括号 |
+| P3 | AI助手浮窗（性能） | 标题收尾井号的正则遇到很长的连续空白时不是线性的 | 成立：10 万个空白 3.6 秒量级（3 万个 329 ms） | 改为从行尾往前扫一次（`stripClosingHashes`），收尾井号的口径不变 |
+| P3 | AI助手浮窗（性能） | 不同长度、都没有配对的反引号，每种长度各扫到段尾 | 成立：1500 段 752 ms | 第一次用到时一次记下各段反引号按长度分组，二分查找结束符（同一段 6 ms） |
+
+修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS（687 个提交）；`node scripts/check-background-execution-manifest.js` 摘要漂移（`main.js` 改动），`--write` 后 PASS（222/222）；受影响的 56 个单测文件 1340 项全部通过；集成脚本 `statement-dual-template-check`（91 项，新增 ㉑ 并调整 ⑳ 的摘要文字）、`statement-balance-check`、`statement-balance-file-import`、`statement-balance-gap`、`statement-balance-review-fixes`、`statement-balance-verify`、`statement-currency-big-account`、`statement-single-date-filter`、`ai-assistant-pipeline` 全部通过。新用例都确认修复前失败。spec 第 5 条与偏离表 V22 同步。

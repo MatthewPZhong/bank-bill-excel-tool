@@ -46,7 +46,8 @@ test('发生额一致：收入、支出按 账号 + 币种 + 日期 分别合计
   ]);
   assert.equal(check.balanceChecked, false);
   assert.deepEqual(check.summary, {
-    accountCount: 1, matchedAccountCount: 1, dayCount: 2, amountMatchedDays: 2, amountMismatchedDays: 0, unreadableDays: 0, countDifferDays: 0,
+    accountCount: 1, matchedAccountCount: 1, dayCount: 2, amountMatchedDays: 2, amountMismatchedDays: 0, unreadableDays: 0, unverifiedDays: 0,
+    countDifferDays: 0,
     balanceMatchedDays: 0, balanceMismatchedDays: 0, balanceSkippedDays: 0, balanceNotGeneratedDays: 0
   });
   // 0.1 + 0.2 这类二进制浮点误差不影响比较
@@ -391,7 +392,10 @@ test('银行行里有读不出的单元格：所在的那一天整天记无法�
   assert.deepEqual(clean.items.map((item) => item.status), ['matched', 'matched']);
   const flagged = runDualTemplateCheck({ ...input, bankRows: mergeDualTemplateBankRows([{ rows: bank, unverifiedRowNumbers: new Set([2]) }]) });
   assert.deepEqual(flagged.items.map((item) => [item.billDate, item.status]), [['2026-12-01', 'unreadable'], ['2026-12-02', 'matched']]);
-  assert.match(buildDualTemplateCheckWarning({ check: flagged }).summary, /^余额校验：1 个账户、1 天发生额与余额一致；1 天有金额无法读成数字/);
+  // 摘要与逐日说明写银行文件里有单元格的值无法确认，不说金额读不成数字（release/v3.2.27 集成审查第 4 轮 P2）
+  const flaggedWarning = buildDualTemplateCheckWarning({ check: flagged });
+  assert.match(flaggedWarning.summary, /^余额校验：1 个账户、1 天发生额与余额一致；1 天银行文件里有单元格的值无法确认，未核对/);
+  assert.doesNotMatch(flaggedWarning.summary, /无法读成数字/);
   // 读不出的格使这一行看上去既没有发生额也没有余额时同样算
   const blank = Object.assign(rows(row('ACC1', 'USD', '2026-12-01'), row('ACC1', 'USD', '2026-12-01', '10')),
     { rowMetas: [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }] });

@@ -183,9 +183,10 @@ function summarizeRows(rows, { exportedOnly }) {
     if (!account.days.has(dateLabel)) account.days.set(dateLabel, emptyDay());
     const day = account.days.get(dateLabel);
     if (unverified) {
-      // 这一天的收支合计、余额都缺少可靠依据：整天记无法核对
+      // 这一天的收支合计、余额都缺少可靠依据：整天记无法核对（原因在银行文件的说明里按行列出）
       day.unreadable = true;
       day.balanceUnreadable = true;
+      day.cellsUnverified = true;
       continue;
     }
     if (hasAmount) {
@@ -315,7 +316,10 @@ function runDualTemplateCheck({
         balance: null
       };
       if (left.unreadable || right.unreadable) {
-        items.push({ ...item, status: DUAL_TEMPLATE_CHECK_STATUS.unreadable });
+        // cellsUnverified：银行文件这一天有单元格的值无法确认的行（错误值、编码、数值账号的显示、合并单元格等），不是金额读不成数字
+        items.push({
+          ...item, status: DUAL_TEMPLATE_CHECK_STATUS.unreadable, ...(left.cellsUnverified ? { cellsUnverified: true } : {})
+        });
         return;
       }
       const creditDifference = differenceOf(left.credits, right.credits);
@@ -380,6 +384,8 @@ function runDualTemplateCheck({
       amountMatchedDays: matched.length,
       amountMismatchedDays: amountMismatched.length,
       unreadableDays: items.filter(isStatus(DUAL_TEMPLATE_CHECK_STATUS.unreadable)).length,
+      // 其中因银行文件有单元格的值无法确认而未核对的天数
+      unverifiedDays: items.filter((item) => item.status === DUAL_TEMPLATE_CHECK_STATUS.unreadable && item.cellsUnverified).length,
       countDifferDays: matched.filter((item) => item.countDiffers).length,
       balanceMatchedDays: balanceOf(DUAL_TEMPLATE_BALANCE_STATUS.matched).length,
       balanceMismatchedDays: balanceOf(DUAL_TEMPLATE_BALANCE_STATUS.mismatched).length,
@@ -468,7 +474,9 @@ function describeItem(item, { forLog }) {
         ? `${head}：银行文件没有这一天的交易`
         : `${head}：银行文件没有这一天的交易，${side('明细', item.detail)}`;
     case DUAL_TEMPLATE_CHECK_STATUS.unreadable:
-      return `${head}：有金额无法读成数字或超出可精确核对的范围，未核对`;
+      return item.cellsUnverified
+        ? `${head}：银行文件里有单元格的值无法确认，未核对`
+        : `${head}：有金额无法读成数字或超出可精确核对的范围，未核对`;
     default:
       break;
   }
@@ -532,7 +540,11 @@ function buildDualTemplateCheckWarning({
   if (mismatchHead && notGeneratedDays) extraNotices.push(`${notGeneratedDays} 天本次没有生成余额`);
   // 发生额一致、已生成余额却没能比的天数：有不一致时也写出（否则逐日明细超出条数上限后看不到）
   if (mismatchHead && balanceUncheckedDays > 0) extraParts.push(`${balanceUncheckedDays} 天未比余额`);
-  if (summary.unreadableDays) extraParts.push(`${summary.unreadableDays} 天有金额无法读成数字或超出可精确核对的范围，未核对`);
+  const unverifiedDays = summary.unverifiedDays || 0;
+  if (unverifiedDays) extraParts.push(`${unverifiedDays} 天银行文件里有单元格的值无法确认，未核对`);
+  if (summary.unreadableDays > unverifiedDays) {
+    extraParts.push(`${summary.unreadableDays - unverifiedDays} 天有金额无法读成数字或超出可精确核对的范围，未核对`);
+  }
   if (summary.countDifferDays) extraParts.push(`${summary.countDifferDays} 天笔数不同`);
   if (check.uncheckedDetailAccounts.length) {
     extraParts.push(`${check.uncheckedDetailAccounts.length} 个账户不在银行文件中，未核对`);

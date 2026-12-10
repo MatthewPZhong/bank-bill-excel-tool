@@ -1179,7 +1179,10 @@ function buildMappedRows({
     if (!textInferredValues) {
       // Excel 错误值、没有计算结果的公式读出来是空白：单元格有内容但值无法确认，不当成没有余额
       if (hasMark && mark.excelError !== undefined) return RAW_SOURCE_TEXT_UNVERIFIED;
-      if (hasMark && (mark.unknownFormula !== undefined || mark.unknownValue !== undefined) && normalizeCell(value) === '') {
+      if (hasMark && mark.unknownFormula !== undefined && normalizeCell(value) === '') return RAW_SOURCE_TEXT_UNVERIFIED;
+      // 原文无法确认的标记（读取时解码有误、_xHHHH_ 转义写法等）：读到的文本像数字也不当成银行写的余额，与文本型工作簿同一口径
+      //   （release/v3.2.27 集成审查第 4 轮 P3）；已可靠解包的 ="…" 文本常量照常取值
+      if (hasMark && mark.unknownValue !== undefined && !(mark.unknownValue === '公式' && mark.excelTextConstant)) {
         return RAW_SOURCE_TEXT_UNVERIFIED;
       }
       // 数值照原样给出（不转成文本）：由调用方按有效位数判断数值是否存得下原值
@@ -1946,7 +1949,7 @@ function buildMappedRows({
   // v3.2.24 余额账单：被区域覆盖、不是首格的源单元格对应的首格地址（如 C2），否则 ''。合并区域与数组公式的结果区域共用。
   //   按列缓存与该列相交的区域，按起始行排序后二分查找（Codex 审查第 8 轮：逐行线性查找在大量合并区域时是平方级）；
   //   同一列的区域互相重叠（写法异常）时退回逐个查找。只对实际取值的源单元格查询（不为整片区域逐格建标记）
-  function createRangeAnchorLookup(ranges) {
+  function createRangeAnchorLookup(ranges, enabled = balanceStatement) {
     const byColumn = new Map();
     const columnEntry = (column) => {
       if (byColumn.has(column)) return byColumn.get(column);
@@ -1957,7 +1960,7 @@ function buildMappedRows({
       return entry;
     };
     return (sourceRowNumber, physicalColumn) => {
-      if (!balanceStatement || !Array.isArray(ranges) || !ranges.length) return '';
+      if (!enabled || !Array.isArray(ranges) || !ranges.length) return '';
       const { spans, overlapping } = columnEntry(physicalColumn);
       if (!spans.length) return '';
       const r = sourceRowNumber - 1;
@@ -2689,50 +2692,101 @@ function buildMappedRows({
     Object.defineProperty(mappedRows, 'rawSourceTextSummaryBreak', {
       value: (rawSourceTextEvidence && rawSourceTextEvidence.summaryBreak) || null, enumerable: false
     });
-    // 模板列范围内（rawSourceTextField 那一列除外，它逐格处理）有 Excel 错误值、或没有计算结果的公式的数据行：
-    //   读出来是空白，发生额、账号、日期都可能因此读错（收入是 #N/A 的行被当成没有发生额），由调用方按无法确认处理
-    const unreadableRowNumbers = [];
+    // 读不出、无法确认的数据行，按类别（不含单元格的值，供提示与报错文件分别说明）：
+    //   cell：模板列范围内（rawSourceTextField 那一列除外，它逐格处理）有 Excel 错误值、没有计算结果的公式（读出来是空白，
+    //     收入是 #N/A 的行被当成没有发生额），或文本型工作簿里按原文是公式的格；
+    //   merged / encoding / accountDisplay：账号、币种实际取用的源单元格无法确认（见下），发生额、日期取用的源单元格原文无法确认
+    //     记 encoding。由调用方所在的 账号 + 币种 + 日期 整天按无法确认处理
+    const unreadableReasonByRow = new Map();
+    const flagUnreadable = (rowNumber, reason) => {
+      if (!unreadableReasonByRow.has(rowNumber)) unreadableReasonByRow.set(rowNumber, reason);
+    };
     const headerRowNumber = Number.isInteger(rowNumbers[0]) ? rowNumbers[0] : 0;
     const rowByNumber = new Map(rows.slice(1).map((row, index) => [rowNumbers[index + 1], row]));
-    // 账号、币种实际取用的源单元格编码有损：不同账号会读成同一串替换字符（Windows 西欧编码的 ACC-é、ACC-è 都读成 ACC-�），
-    //   两边相同也不能证明是同一账户，整行按读不出处理，与余额校验模式同一口径（release/v3.2.27 集成审查第 1 轮 P1 ⚠️ 资金口径）。
-    //   按标记或取到的值判断：分隔符文本里 ="…" 写法的文本常量标记为已解包的公式，解包后的值同样可能有损（第 2 轮 P1）。
-    //   逻辑取值只看本行实际取用的候补（取到值即采用，其后的不再查看；第 2 轮 P2）；特征值候补的取值由特征规则决定、
-    //   看不出是否被采用，继续查看其后的候补。拆分行各自的币种列都会被取用。核对不用的列（如附言）有损不连累整行。
-    //   账号另核对数值的显示：数字格式改变显示（123 按 00000 显示为 00123）、带小数等无法确认账号原文时，读到的 123 与另一个
-    //   文本账号 123 无法区分，同样整行按读不出处理（numericAccountUnverifiedReason，与余额校验模式同一口径；第 3 轮 P1）
+    // 逐行实际取用的源单元格：plan 的每一项是单列 { index }，或逻辑取值的候补 { logic }。逻辑取值只看本行实际取用的候补
+    //   （取到值即采用，其后的不再查看；release/v3.2.27 集成审查第 2 轮 P2）；特征值候补的取值由特征规则决定、看不出是否被采用，
+    //   继续查看其后的候补
+    const someUsedCell = (plan, row, visit) => plan.some((entry) => {
+      if (!entry.logic) return visit(entry.index);
+      for (const candidate of entry.logic) {
+        if (visit(candidate.index)) return true;
+        if (candidate.featureFilterId === undefined && row && normalizeCell(row[candidate.index]) !== '') return false;
+      }
+      return false;
+    });
+    // 账号、币种实际取用的源单元格（主映射、拆分不复用模块映射时的拆分映射、拆分行各自的币种列）无法确认时，两边相同也不能
+    //   证明是同一账户，整行按读不出处理，与余额校验模式同一口径（release/v3.2.27 集成审查第 1–4 轮，P1 ⚠️ 资金口径）：
+    //   - merged：在合并单元格里（值只在首格），或在没有缓存结果的数组公式区域里、工作表写法无法核对时读出来是空白——
+    //     币种会落到账户映射的无币种兜底币种（第 4 轮 P1）；
+    //   - encoding：有原文无法确认的标记（编码无法识别或无法确认、读取时解码有误等，按标记语义而不是某一条文案；第 4 轮 P1），
+    //     或取到的值里有替换字符（含 ="…" 写法的文本常量，第 2 轮 P1）；已可靠解包的文本常量照常；
+    //   - accountDisplay：账号是数值、数字格式改变显示（123 按 00000 显示为 00123）、带小数等无法确认账号原文（第 3 轮 P1）。
+    //   核对不用的列（如附言）不连累整行
+    const splitMapping = billSplitEnabled && !billSplitReuseModuleMapping ? (billSplitMappingByField || {}) : null;
     const identityPlans = [
       { plan: balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId), account: true },
+      { plan: balanceStatementSourcePlan(splitMapping && splitMapping.MerchantId), account: true },
       { plan: balanceStatementSourcePlan(mappingByField && mappingByField.Currency), account: false },
+      { plan: balanceStatementSourcePlan(splitMapping && splitMapping.Currency), account: false },
       ...billSplitRows.map((splitRow) => {
         const index = sourceIndexByField.get(normalizeCell(splitRow.currencySourceField));
         return { plan: Number.isInteger(index) ? [{ index }] : [], account: false };
       })
     ];
-    const lossyIdentityRow = (row, rowMarks) => {
-      const lossy = (index, account) => {
-        const mark = rowMarks instanceof Map ? rowMarks.get(sourceColumnOffset + index) : null;
-        if (mark && typeof mark === 'object' && mark.unknownValue === '编码无法识别') return true;
-        const value = row ? row[index] : undefined;
-        if (typeof value === 'string' && value.includes('\uFFFD')) return true;
-        return account && numericAccountUnverifiedReason(mark, value) !== '';
-      };
-      return identityPlans.some(({ plan, account }) => plan.some((entry) => {
-        if (!entry.logic) return lossy(entry.index, account);
-        for (const candidate of entry.logic) {
-          if (lossy(candidate.index, account)) return true;
-          if (candidate.featureFilterId === undefined && row && normalizeCell(row[candidate.index]) !== '') return false;
-        }
-        return false;
-      }));
+    const unverifiedSourceMark = (mark) => Boolean(mark) && typeof mark === 'object' && mark.unknownValue !== undefined
+      && !(mark.unknownValue === '公式' && mark.excelTextConstant);
+    const evidenceMergedAnchorOf = createRangeAnchorLookup(
+      rawSourceTextEvidence && Array.isArray(rawSourceTextEvidence.mergedRanges) ? rawSourceTextEvidence.mergedRanges : [], true
+    );
+    const evidenceArrayAnchorOf = createRangeAnchorLookup(
+      rawSourceTextEvidence && Array.isArray(rawSourceTextEvidence.arrayResultRanges) ? rawSourceTextEvidence.arrayResultRanges : [], true
+    );
+    const evidencePresenceUnverified = Boolean(rawSourceTextEvidence && rawSourceTextEvidence.cellPresenceUnverified === true);
+    const identityCellReason = (rowNumber, row, rowMarks, index, account) => {
+      const column = sourceColumnOffset + index;
+      const mark = rowMarks instanceof Map ? rowMarks.get(column) : null;
+      const value = row ? row[index] : undefined;
+      const blank = normalizeCell(value) === '';
+      // 合并、数组公式、工作表写法只对读到的数据行判断（只有标记、按空行略过的行不是交易）
+      if (row && (evidenceMergedAnchorOf(rowNumber, column) || (blank && evidenceArrayAnchorOf(rowNumber, column))
+        || (blank && evidencePresenceUnverified && !(mark && typeof mark === 'object')))) {
+        return 'merged';
+      }
+      if (unverifiedSourceMark(mark)) return mark.unknownValue === '公式' ? 'cell' : 'encoding';
+      if (typeof value === 'string' && value.includes('\uFFFD')) return 'encoding';
+      if (account && numericAccountUnverifiedReason(mark, value)) return 'accountDisplay';
+      return '';
     };
+    // 发生额、日期取用的源列（发生额按生成时实际参与计算的源字段，日期按主映射与拆分映射；逻辑取值的候补都算）：原文无法确认
+    //   （_x0031_0 读成 10 等）时读到的数可能不是银行写的数，整行按读不出处理（第 4 轮 P3）；余额列逐格处理，不在其中
+    const valueColumns = new Set();
+    sourceHeaders.forEach((header, index) => {
+      if (amountSourceFields.has(normalizeCell(header))) valueColumns.add(index);
+    });
+    [mappingByField && mappingByField.BillDate, splitMapping && splitMapping.BillDate].forEach((mappingValue) => {
+      balanceStatementSourcePlan(mappingValue).forEach((entry) => {
+        (entry.logic ? entry.logic.map((candidate) => candidate.index) : [entry.index]).forEach((index) => valueColumns.add(index));
+      });
+    });
+    valueColumns.delete(rawIndex);
     const marksByRow = rawSourceTextMarks instanceof Map ? rawSourceTextMarks : new Map();
     new Set([...marksByRow.keys(), ...rowByNumber.keys()]).forEach((rowNumber) => {
       if (!Number.isInteger(rowNumber) || rowNumber <= headerRowNumber) return;
       const rowMarks = marksByRow.get(rowNumber);
       const row = rowByNumber.get(rowNumber);
-      if (lossyIdentityRow(row, rowMarks)) {
-        unreadableRowNumbers.push(rowNumber);
+      // 文本型工作簿整行的原文无法核对（读取层 markRowUnknown）：逐格标记缺失，账号、发生额都无法确认，与余额校验模式同一口径
+      const rowUnknown = row && textInferredValues && rowMarks instanceof Map ? rowMarks.get(-1) : null;
+      if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) {
+        flagUnreadable(rowNumber, 'encoding');
+        return;
+      }
+      let identityReason = '';
+      identityPlans.some(({ plan, account }) => someUsedCell(plan, row, (index) => {
+        identityReason = identityCellReason(rowNumber, row, rowMarks, index, account);
+        return identityReason !== '';
+      }));
+      if (identityReason) {
+        flagUnreadable(rowNumber, identityReason);
         return;
       }
       if (!(rowMarks instanceof Map)) return;
@@ -2744,14 +2798,21 @@ function buildMappedRows({
         // 文本型工作簿里按原文标记为公式、又不是已解包的文本常量（=1+2）：值无法确认
         const textFormula = Boolean(textInferredValues) && mark.unknownValue === '公式' && !mark.excelTextConstant;
         if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula) {
-          unreadableRowNumbers.push(rowNumber);
+          flagUnreadable(rowNumber, 'cell');
+          break;
+        }
+        if (valueColumns.has(index) && unverifiedSourceMark(mark)) {
+          flagUnreadable(rowNumber, 'encoding');
           break;
         }
       }
     });
-    Object.defineProperty(mappedRows, 'rawSourceTextUnreadableRowNumbers', {
-      value: unreadableRowNumbers.sort((left, right) => left - right), enumerable: false
-    });
+    const unreadableRowNumbers = [...unreadableReasonByRow.keys()].sort((left, right) => left - right);
+    Object.defineProperty(mappedRows, 'rawSourceTextUnreadableRowNumbers', { value: unreadableRowNumbers, enumerable: false });
+    // 同一批行号按类别分组（{ cell, encoding, accountDisplay, merged }，各自升序），调用方据此分别说明原因与处置；不含单元格的值
+    const unreadableRowReasons = { cell: [], encoding: [], accountDisplay: [], merged: [] };
+    unreadableRowNumbers.forEach((rowNumber) => unreadableRowReasons[unreadableReasonByRow.get(rowNumber)].push(rowNumber));
+    Object.defineProperty(mappedRows, 'rawSourceTextUnreadableRowReasons', { value: unreadableRowReasons, enumerable: false });
     // 跨 Sheet 回填未能回填而跳过的全部行号（带不带发生额都算；原因见本次导入的回填提示）
     Object.defineProperty(mappedRows, 'rawSourceTextBackfillSkippedRowNumbers', {
       value: crossSheetBackfill.enabled

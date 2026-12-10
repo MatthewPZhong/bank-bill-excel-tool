@@ -405,6 +405,28 @@ test('行内：图片标题含转义引号、超长地址带标题、尖括号�
   assert.ok(Date.now() - started < 3000);
 });
 
+// release/v3.2.27 集成审查第 4 轮 P3：短地址带超长标题、地址里的括号恰在扫描上限处——写完整的同样只显示替代文字，图片之后的正文
+//   照常；标题的收尾井号、不同长度的未配对反引号都是线性的
+test('行内：短地址带超长标题、地址里的括号恰在扫描上限处，只显示替代文字；标题收尾井号与行内代码的解析是线性的', () => {
+  const image = [{ type: 'text', text: '见' }, { type: 'image', alt: '图', href: '' }, { type: 'text', text: '后文' }];
+  const leaked = (tokens) => tokens.some((token) => token.type !== 'image' && /pic|tttt/.test(JSON.stringify(token)));
+  const longTitle = `见![图](pic "${'t'.repeat(2048)}")后文`;
+  assert.deepEqual(parseInline(longTitle), image);
+  for (let length = '见![图]('.length; length < longTitle.length; length += 97) {
+    assert.equal(leaked(parseInline(longTitle.slice(0, length))), false, String(length));
+  }
+  assert.deepEqual(parseInline(`见![图]((${'h'.repeat(2047)})ABC)后文`), image);
+  let started = Date.now();
+  assert.equal(parseBlocks(`# 标题${' '.repeat(100000)}文字`)[0].text, `标题${' '.repeat(100000)}文字`);
+  assert.ok(Date.now() - started < 1000);
+  // 收尾井号照常去掉：前面是空白或就是整段时才算
+  assert.deepEqual(['# 标题 ##', '# 标题#', '# ###', '## a \t##  '].map((line) => parseBlocks(line)[0].text), ['标题', '标题#', '', 'a']);
+  const runs = Array.from({ length: 2500 }, (_, index) => `${'`'.repeat(index + 1)}x`).join(' ');
+  started = Date.now();
+  assert.equal(plainText(parseInline(runs)), runs);
+  assert.ok(Date.now() - started < 1000);
+});
+
 // ---- 建节点 ----
 
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {

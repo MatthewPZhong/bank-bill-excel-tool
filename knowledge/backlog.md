@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B243（P3 · 已知问题）明细+余额账单的自动核对：命中模板的表头单元格原文无法确认时照常核对
+
+- **来源**：2026-12-10 `release/v3.2.27` 集成审查第 4 轮 Codex P3（`src/backend/file-service.js` rawSourceTextField 段的 `rawSourceTextHeaderLayoutRowNumbers`；余额校验模式的同类检查是 `headerUnverifiedRowNumbers`）
+- **影响**：银行文件的首行表头或分段表头在模板列范围内有原文无法确认的格（构造的 xlsx 里 `REF_x4E2D_` 按转义读成别的文字后恰好命中模板）时，文件照常按该模板核对，取列可能不对。只在读取时解码有误、却仍与模板列名一致的构造文件里出现。照搬余额校验模式的整份拒绝口径时，没有 UTF-8 BOM、表头含中文等非英文字符的文本型银行文件（逐字节读、前后一致）也会整份不核对，影响面待用真实银行文件评估（同 B238）
+- **关闭条件**：区分「解码有误、可能读成别的列名」与「编码无法确认、前后一致」两类标记，对前一类在命中表头里出现时整份不核对并列出表头行号；补单测（`_xHHHH_` 表头、无 BOM 中文表头各一）
+- **目标版本**：未定
+
 ### B242（P3 · 已知问题）存档【变更地址】：所选路径的上级被外部改指时，首次写入前的复核看不出
 
 - **来源**：2026-12-09 `release/v3.2.27` 集成审查第 1 轮 Codex P3（`feat/archive-storage-change-dialog`，`src/main-process/archive-center/storage-root-manager.js` `_startMigration` 首次写入目标前的 `_assertSelectedDirectory`；spec `changes/v3.2.27/feat/archive-storage-change-dialog/spec.md` §接口「change-storage-location」）

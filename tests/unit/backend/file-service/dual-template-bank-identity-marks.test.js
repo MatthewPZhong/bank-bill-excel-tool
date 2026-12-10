@@ -127,3 +127,71 @@ test('原生 xlsx 的数值账号按数字格式显示与数值不同或带小�
   assert.equal(String(rows[1][0]), String(rows[2][0]));
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
 });
+
+// release/v3.2.27 集成审查第 4 轮 P1 ⚠️ 资金口径：扩展名为 .xls 的分隔符文本没有 UTF-8 BOM 时，café 逐字节读成 cafÃ©（不含替换字符），
+//   读取层记「编码无法确认」：按标记语义判断，账号、币种有这类标记的行同样整行无法确认；只有附言有标记的行照常
+test('没有 UTF-8 BOM 的 .xls 分隔符文本：账号含非英文字符（编码无法确认、读成乱码）的行整行无法确认', (t) => {
+  const file = path.join(tempDir(t), 'bank.xls');
+  fs.writeFileSync(file, Buffer.from(`${[
+    HEADERS.join('\t'),
+    'café\tUSD\t2026-12-01\t10\t110\tok', // 第 2 行：账号读成 cafÃ©
+    'ACC-1\tUSD\t2026-12-01\t10\t110\tRémi', // 第 3 行：只有附言含非英文字符
+    'ACC-2\tUSD\t2026-12-01\t5\t5\tok' // 第 4 行
+  ].join('\r\n')}\r\n`, 'utf8'));
+  const rows = mapBank(file);
+  // 前提：读成乱码、不含替换字符（只认替换字符时测不到）
+  assert.equal(rows[1][0], 'cafÃ©');
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2]);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [2], accountDisplay: [], merged: [] });
+});
+
+// release/v3.2.27 集成审查第 4 轮 P1 ⚠️ 资金口径：两笔交易共用纵向合并的币种格，第二行读到的是空值，会落到账户映射的兜底币种——
+//   账号、币种在合并单元格里（非首格）的行整行无法确认；合并区域的首格、只有附言合并的行照常
+test('账号、币种在合并单元格里（非首格）：整行无法确认；首格与只有附言合并的行照常', async (t) => {
+  const file = path.join(tempDir(t), 'bank-merged.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(HEADERS);
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', 10, 110, 'ok']); // 第 2 行：币种合并区域的首格
+  sheet.addRow(['ACC-1', null, '2026-12-01', 10, 120, 'ok']); // 第 3 行：币种在合并区域里，读出来是空白
+  sheet.mergeCells('B2:B3');
+  sheet.addRow(['ACC-2', 'USD', '2026-12-01', 5, 5, 'memo']); // 第 4 行
+  sheet.addRow(['ACC-2', 'USD', '2026-12-01', 5, 10, null]); // 第 5 行：只有附言在合并区域里
+  sheet.mergeCells('F4:F5');
+  sheet.addRow(['ACC-3', 'USD', '2026-12-01', 1, 1, 'ok']); // 第 6 行：账号合并区域的首格
+  sheet.addRow([null, 'USD', '2026-12-01', 1, 2, 'ok']); // 第 7 行：账号在合并区域里
+  sheet.mergeCells('A6:A7');
+  await workbook.xlsx.writeFile(file);
+  const rows = mapBank(file);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [3, 7]);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [], accountDisplay: [], merged: [3, 7] });
+});
+
+// release/v3.2.27 集成审查第 4 轮 P3：原生 xlsx 的文本 _x0031_0 读成 10、读取层记原文无法确认——收入取用的源格有这类标记时整行
+//   无法确认；余额格有这类标记时余额按原文无法确认（不拿读到的 110 比），附言有标记不连累。数值账号的显示问题单独归类
+test('发生额、余额的源格原文无法确认（_xHHHH_ 转义）：收入整行无法确认、余额记原文无法确认；附言不连累；按类别分组', async (t) => {
+  const { RAW_SOURCE_TEXT_UNVERIFIED } = require('../../../../src/backend/file-service');
+  const file = path.join(tempDir(t), 'bank-escape.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(HEADERS);
+  sheet.addRow(['ACC-1', 'USD', '2026-12-01', '_x0031_0', 110, 'ok']); // 第 2 行：收入的文本读成 10
+  sheet.addRow(['ACC-1', 'USD', '2026-12-02', 10, '_x0031_10', 'ok']); // 第 3 行：余额的文本读成 110
+  sheet.addRow(['ACC-1', 'USD', '2026-12-03', 10, 120, '_x0031_']); // 第 4 行：只有附言
+  sheet.addRow([123, 'USD', '2026-12-04', 10, 130, 'ok']); // 第 5 行：数值账号按 00000 显示
+  sheet.getCell('A5').numFmt = '00000';
+  await workbook.xlsx.writeFile(file);
+  // 发生额按制作网银账单的目标字段（Credit Amount）取用，才算参与计算的源列
+  const rows = mapBank(file, {
+    orderedTargetFields: ['MerchantId', 'Currency', 'BillDate', 'Credit Amount', DUAL_TEMPLATE_BANK_BALANCE_FIELD],
+    mappingByField: {
+      MerchantId: 'Account', Currency: 'Currency', BillDate: 'Date', 'Credit Amount': 'Credit', [DUAL_TEMPLATE_BANK_BALANCE_FIELD]: 'Balance'
+    }
+  });
+  const balanceIndex = rows[0].indexOf(DUAL_TEMPLATE_BANK_BALANCE_FIELD);
+  // 前提：读取层按转义读成了数字样的文本
+  assert.equal(String(rows[1][3]), '10');
+  assert.equal(rows[2][balanceIndex], RAW_SOURCE_TEXT_UNVERIFIED);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowReasons, { cell: [], encoding: [2], accountDisplay: [5], merged: [] });
+});

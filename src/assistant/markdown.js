@@ -207,7 +207,7 @@
 
       const heading = HEADING.exec(line);
       if (heading) {
-        const text = heading[2].trim().replace(/(^|[ \t]+)#+$/, '').trim();
+        const text = stripClosingHashes(heading[2].trim()).trim();
         blocks.push({ type: 'heading', level: heading[1].length, text, source: raws[index] });
         index += 1;
         continue;
@@ -341,6 +341,16 @@
     return blocks;
   }
 
+  // 标题的收尾井号（# 标题 ##）：行尾连续的 #，前面是空格、制表符或就是整段时去掉；从行尾往前扫一次。原先的正则
+  //   (^|[ \t]+)#+$ 遇到中间很长的连续空白时从空白段里的每个起点反复扫描，不是线性的（release/v3.2.27 集成审查第 4 轮 P3）
+  function stripClosingHashes(text) {
+    let start = text.length;
+    while (start > 0 && text[start - 1] === '#') start -= 1;
+    if (start === text.length) return text;
+    if (start === 0) return '';
+    return text[start - 1] === ' ' || text[start - 1] === '\t' ? text.slice(0, start) : text;
+  }
+
   function parseBlocks(text) {
     const { lines, raws } = splitLines(text);
     return parseBlockLines(lines, raws, 0, lines.length, 0);
@@ -365,30 +375,45 @@
   const isWordChar = (char) => char !== undefined && /[\p{L}\p{N}]/u.test(char);
 
   function createInlineParser(source, end) {
-    // 某种结束符在某位置之后已确认不存在：之后再找同一种直接返回，保证整体线性
-    const noCodeCloserFrom = new Map();
+    // 强调的某种结束符在某位置之后已确认不存在：之后再找同一种直接返回，保证整体线性
     const noEmphasisCloserFrom = new Map();
+    // 行内代码的结束符：第一次用到时一次记下范围内各段反引号（整段）的起点，按长度分组（升序）；找结束符时二分查找下一段
+    //   同长度的反引号。不同长度的未配对反引号不再各自扫到段尾，整体线性（release/v3.2.27 集成审查第 4 轮 P3）
+    let backtickRunsByLength = null;
+    function nextBacktickRun(length, from) {
+      if (!backtickRunsByLength) {
+        backtickRunsByLength = new Map();
+        let cursor = 0;
+        while (cursor < end) {
+          if (source[cursor] !== '`') {
+            cursor += 1;
+            continue;
+          }
+          const run = runLength(source, cursor, '`');
+          if (!backtickRunsByLength.has(run)) backtickRunsByLength.set(run, []);
+          backtickRunsByLength.get(run).push(cursor);
+          cursor += run;
+        }
+      }
+      const starts = backtickRunsByLength.get(length);
+      if (!starts) return -1;
+      let low = 0;
+      let high = starts.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (starts[middle] < from) low = middle + 1;
+        else high = middle;
+      }
+      return low < starts.length ? starts[low] : -1;
+    }
 
     function matchCodeSpan(index) {
       const length = runLength(source, index, '`');
-      const known = noCodeCloserFrom.get(length);
-      if (known !== undefined && index >= known) return null;
-      let cursor = index + length;
-      while (cursor < end) {
-        if (source[cursor] !== '`') {
-          cursor += 1;
-          continue;
-        }
-        const run = runLength(source, cursor, '`');
-        if (run === length) {
-          let text = source.slice(index + length, cursor).replace(/\n/g, ' ');
-          if (text.length >= 2 && text.startsWith(' ') && text.endsWith(' ') && text.trim()) text = text.slice(1, -1);
-          return { text, end: cursor + run };
-        }
-        cursor += run;
-      }
-      noCodeCloserFrom.set(length, index);
-      return null;
+      const close = nextBacktickRun(length, index + length);
+      if (close < 0) return null;
+      let text = source.slice(index + length, close).replace(/\n/g, ' ');
+      if (text.length >= 2 && text.startsWith(' ') && text.endsWith(' ') && text.trim()) text = text.slice(1, -1);
+      return { text, end: close + length };
     }
 
     // [文字]( 的文字部分：返回 ] 的位置，配不上为 -1
@@ -494,8 +519,9 @@
     }
 
     // 图片地址之后（cursor 指向地址后的第一个字符）：其后只有空白，或可选的标题（"…"、'…'、(…)）还没写完、写完了右括号还没到
-    //   （流式出字）时按图片算（release/v3.2.27 集成审查第 2 轮 P2）。地址太长（matchLink 不认整张图片）时，可选的标题与右括号
-    //   一并略过，图片之后的正文照常显示（第 3 轮 P2）；其后不是标题或右括号时图片停在地址之后。其他写法照旧不算图片。
+    //   （流式出字）时按图片算（release/v3.2.27 集成审查第 2 轮 P2）。地址或标题太长（matchLink 因扫描上限不认整张图片）时，
+    //   可选的标题与右括号一并略过，图片之后的正文照常显示（第 3、4 轮）；地址太长、其后不是标题或右括号时图片停在地址之后。
+    //   其他写法照旧不算图片。
     //   标题与 matchLink 同一扫描（scanLinkTitle），在配对的结束符处停下，整体仍是线性的
     function matchUnfinishedImageTail(index, labelEnd, cursor, stop, hrefLength) {
       const image = (end) => ({ labelStart: index + 1, labelEnd, end });
@@ -507,14 +533,14 @@
       };
       const next = skipBlank(cursor);
       if (next >= stop) return image(stop);
-      if (tooLong && source[next] === ')') return image(next + 1);
+      if (source[next] === ')') return image(next + 1);
       const opener = source[next];
       const close = opener === '"' || opener === "'" || opener === '(' ? scanLinkTitle(next, stop) : -1;
       if (close >= stop) return image(stop);
       if (close >= 0) {
         const after = skipBlank(close + 1);
         if (after >= stop) return image(stop);
-        if (tooLong && source[after] === ')') return image(after + 1);
+        if (source[after] === ')') return image(after + 1);
       }
       return tooLong ? image(next) : null;
     }
@@ -551,6 +577,8 @@
           }
           cursor += 1;
         }
+        // 扫到上限时括号还没配平：上限处的右括号是地址里的，地址没读完，交给后备解析（release/v3.2.27 集成审查第 4 轮 P3）
+        if (parens > 0 && cursor >= destinationLimit) return null;
         href = source.slice(startHref, cursor).replace(/\\([!-/:-@[-`{-~])/g, '$1');
       }
       while (cursor < end && /[ \t\n]/.test(source[cursor])) cursor += 1;
