@@ -63,6 +63,7 @@
 - 新装库的退款场景种子 config 带 `s4ToleranceDays: 21`。
 - 已有库不迁移，缺这个键按 21 运行。结果与升级前一致。
 - 主进程运行和资金对账后台 worker 都通过 `runReconciliation` 读同一份场景 config，不需要另做接线。
+- 后台 worker 建快照前，若该值是超出安全整数范围的整数（只可能来自手改数据库），改写为原值文本再进快照，以免签名校验拒绝整批运行。引擎随后按无效值处理：按 21 天运行，并在错误报告里提示。其他字段和通用快照校验都不变（`src/main-process/fund-recon-worker/evidence-provider.js`）。
 - 改场景 config 会清空当前批次的运行结果，需要重新运行（沿用 `scenarios:update` 的既有行为）。
 
 ### 3.4 错误报告（2026-12-09 用户追加）

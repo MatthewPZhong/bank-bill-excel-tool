@@ -20,6 +20,7 @@ const {
 } = require('../../src/main-process/refund-backfill-writer');
 const { writeErrorReportOutputToPath } = require('../../src/main-process/bank-statement-io');
 const { errorCodeToCause } = require('../../src/backend/file-service/error-causes');
+const { createFundReconEvidenceProvider } = require('../../src/main-process/fund-recon-worker/evidence-provider');
 
 let passed = 0;
 let failed = 0;
@@ -60,17 +61,20 @@ function saveRefundConfig(appDb, id, patch, removeKeys = []) {
   appDb.updateScenario(id, { config });
 }
 
+const bank = (rowId, amount, billDate, extra = {}) => ({
+  _rowId: rowId, ReconciliationId: `RID-${rowId}`, FundType: 'Ach Return', MerchantId: 'M001', Currency: 'USD',
+  'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: '工商', 地区: '上海',
+  ChannelOrderNo: '', CustomerRef: '', 'Extra Information': '', 'Payment Detail': '', 'Drawee Name': '',
+  ...extra
+});
+const refund = (serialNo, amount, extra = {}) => ({
+  流水号: serialNo, 银行大账号: 'M001', 退款金额: amount, 币种: 'USD', 状态: 'SUBMITTED',
+  银行打款流水号: '', 附言: '', valueDate: '2026-06-01',
+  ...extra
+});
+
 // 退款 valueDate 固定 2026-06-01；三组金额各自成组，只能走 S4（无流水号等精准线索）。
 function buildRunInput() {
-  const bank = (rowId, amount, billDate) => ({
-    _rowId: rowId, ReconciliationId: `RID-${rowId}`, FundType: 'Ach Return', MerchantId: 'M001', Currency: 'USD',
-    'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: '工商', 地区: '上海',
-    ChannelOrderNo: '', CustomerRef: '', 'Extra Information': '', 'Payment Detail': '', 'Drawee Name': ''
-  });
-  const refund = (serialNo, amount) => ({
-    流水号: serialNo, 银行大账号: 'M001', 退款金额: amount, 币种: 'USD', 状态: 'SUBMITTED',
-    银行打款流水号: '', 附言: '', valueDate: '2026-06-01'
-  });
   return {
     bankRows: [bank('d10', 100, '2026-06-11'), bank('d25', 200, '2026-06-26'), bank('d40', 300, '2026-07-11')],
     gwRows: [],
@@ -100,8 +104,28 @@ async function readSheets(filePath) {
   };
 }
 
-async function runCase(appDb, meta, outputPath) {
-  const result = await runReconciliation({ ...buildRunInput(), scenarios: [runtimeScenario(appDb, meta)] });
+// 精准层（S1 银行打款流水号）多笔：fw 一条银行行对上两张退款单（正向）；rv1/rv2 两条银行行对上同一张退款单（反向）。
+function buildMultiMatchInput() {
+  return {
+    bankRows: [
+      bank('fw', 500, '2026-06-02', { ChannelOrderNo: 'PAY-FW' }),
+      bank('rv1', 600, '2026-06-02', { ChannelOrderNo: 'PAY-RV' }),
+      bank('rv2', 600, '2026-06-03', { ChannelOrderNo: 'PAY-RV' })
+    ],
+    gwRows: [],
+    refundContext: {
+      refundOrderRows: [
+        refund('REF-FW1', 500, { 银行打款流水号: 'PAY-FW' }),
+        refund('REF-FW2', 500, { 银行打款流水号: 'PAY-FW' }),
+        refund('REF-RV', 600, { 银行打款流水号: 'PAY-RV' })
+      ],
+      depositRows: []
+    }
+  };
+}
+
+async function runCase(appDb, meta, outputPath, input = buildRunInput()) {
+  const result = await runReconciliation({ ...input, scenarios: [runtimeScenario(appDb, meta)] });
   await writeRefundBackfillOutput(result.refundBackfillRows, result.refundUnmatchedRows, outputPath);
   return { result, sheets: await readSheets(outputPath) };
 }
@@ -186,6 +210,47 @@ async function run() {
     assertTrue(toleranceRows.length === 1 && String(toleranceRows[0][1]).includes('（"30"）')
       && String(toleranceRows[0][2]).includes('默认 21 天') && toleranceRows[0][2] !== '未知错误',
     'Step4.错误报告文件：原因含原值，可能原因说明按 21 天处理');
+
+    // Step 5：后台 worker 路径——超出安全整数范围的存储值（只能手改库）不阻断快照，同样按 21 天 + 配置无效提示。
+    saveRefundConfig(appDb, meta.id, { s4ToleranceDays: JSON.parse('10000000000000000') });
+    // 只启用退款场景（其他种子场景如调拨消费方需要主进程派生证据，与本步无关），跑完恢复。
+    const otherEnabledIds = appDb.listScenarios()
+      .filter((item) => item.id !== meta.id && appDb.getScenario(item.id).enabled)
+      .map((item) => item.id);
+    for (const id of otherEnabledIds) appDb.updateScenario(id, { enabled: false });
+    appDb.updateScenario(meta.id, { enabled: true });
+    const provider = createFundReconEvidenceProvider();
+    const workerSnapshot = provider.openRunSnapshot({
+      databasePath: path.join(tmpDir, 'tool-data.sqlite'),
+      bankRows: buildRunInput().bankRows
+    });
+    let workerResult;
+    try {
+      const refundScenarios = workerSnapshot.scenarios.filter((item) => item.id === meta.id);
+      assertEq(refundScenarios.map((item) => item.config.s4ToleranceDays), ['10000000000000000'], 'Step5.快照内改写为原值文本');
+      workerResult = await runReconciliation({ ...buildRunInput(), scenarios: refundScenarios, deps: workerSnapshot.deps });
+    } finally {
+      workerSnapshot.close();
+      appDb.updateScenario(meta.id, { enabled: false });
+      for (const id of otherEnabledIds) appDb.updateScenario(id, { enabled: true });
+    }
+    assertEq(workerResult.refundBackfillRows.map((row) => row['退款单号']), ['REF-10'], 'Step5.worker 路径按 21 天回填');
+    assertTrue(workerResult.errorReport.some((w) => w.code === 'refund-backfill-invalid-s4-tolerance'
+      && w.message.includes('（"10000000000000000"）')), 'Step5.worker 路径错误报告含配置无效与原值');
+
+    // Step 6：正向 / 反向多笔报错写出错误报告：对账ID 为银行行 ReconciliationId，原因不含内部行号，可能原因写明未回填。
+    saveRefundConfig(appDb, meta.id, { s4ToleranceDays: 21 });
+    const multi = await runCase(appDb, meta, path.join(tmpDir, 'multi.xlsx'), buildMultiMatchInput());
+    assertEq(multi.sheets.backfill, [], 'Step6.多笔均不回填');
+    const multiReport = await readErrorReport(multi.result, path.join(tmpDir, 'multi-error-report.xlsx'));
+    const forwardCause = errorCodeToCause('refund-backfill-multi-match');
+    const reverseCause = errorCodeToCause('refund-backfill-reverse-multi-match');
+    assertTrue(/未回填/.test(forwardCause) && /未回填/.test(reverseCause), 'Step6.多笔可能原因写明未回填');
+    assertEq(multiReport.filter(([reconId]) => String(reconId).startsWith('RID-')).sort(), [
+      ['RID-fw', '银行行关联到 2 条退款订单，报错人工介入', forwardCause],
+      ['RID-rv1', '银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入', reverseCause],
+      ['RID-rv2', '银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入', reverseCause]
+    ], 'Step6.错误报告文件：正反向多笔的对账ID、原因与可能原因');
   } finally {
     appDb.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
