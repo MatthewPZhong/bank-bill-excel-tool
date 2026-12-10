@@ -749,7 +749,9 @@ test('首次 workbook raw rows 派生最小 recognition basis，标准/bridge/�
       'buildMappedRows',
       'createStatementWorkbookReadGuard',
       'buildBigAccountRecognitionBasis',
-      'finalizeBigAccountRecognitionBasis'
+      'finalizeBigAccountRecognitionBasis',
+      // v3.2.27：登记按明细+余额账单模板读取的文件（这里只需能调用）
+      'rememberDualTemplateSourceFile'
     ],
     [
       ({ readOptions }) => {
@@ -767,7 +769,8 @@ test('首次 workbook raw rows 派生最小 recognition basis，标准/bridge/�
       },
       () => Object.freeze({ beforeRead() {}, afterRead() {} }),
       buildBasis,
-      finalizeBasis
+      finalizeBasis,
+      () => {}
     ]
   );
   const detailRowsA = buildForFile({
@@ -1715,6 +1718,7 @@ test('大账号续跑沿用重复提示中确认覆盖的旧路径：跨目录�
       getOrCreateStatementImportSession: sessionHelpers.getOrCreateStatementImportSession,
       statementImportSessions,
       applyBigAccountAssignmentsToFileEntries: (entries) => entries,
+      noteBigAccountAssignedSourceFiles: () => {},
       // v3.2.19：重复账单过滤（本用例没有重复账单，原样放行）；业务入口的配置核对（prepared 没有核对函数时放行）
       statementDuplicateReview: { clear: () => {} },
       checkImportConfigGuard: () => null,

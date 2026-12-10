@@ -11,6 +11,8 @@ const { AppDatabase } = require('../../../../src/backend/database');
 const {
   BALANCE_TEMPLATE_FIELDS,
   TEMPLATE_TYPES,
+  TEMPLATE_TYPE_LABELS,
+  isDetailTemplateType,
   normalizeTemplateType
 } = require('../../../../src/backend/database/utils');
 
@@ -50,10 +52,15 @@ function hasTypeColumn() {
   return appDb.db.prepare('PRAGMA table_info(templates)').all().some((column) => column.name === 'template_type');
 }
 
-test('常量与规整：只认 balance，其余一律按明细账单；余额账单模板保留四个字段', () => {
-  assert.deepEqual({ ...TEMPLATE_TYPES }, { detail: 'detail', balance: 'balance' });
+test('常量与规整：只认 balance、detail-balance，其余一律按明细账单；余额账单模板保留四个字段', () => {
+  assert.deepEqual({ ...TEMPLATE_TYPES }, { detail: 'detail', balance: 'balance', detailBalance: 'detail-balance' });
+  assert.deepEqual({ ...TEMPLATE_TYPE_LABELS }, { detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' });
   assert.deepEqual(['balance', ' balance ', 'Balance', 'detail', '', null, undefined, '余额账单', 1].map(normalizeTemplateType),
     ['balance', 'balance', 'detail', 'detail', 'detail', 'detail', 'detail', 'detail', 'detail']);
+  assert.deepEqual(['detail-balance', ' detail-balance ', 'Detail-Balance', 'detailBalance', '明细+余额账单'].map(normalizeTemplateType),
+    ['detail-balance', 'detail-balance', 'detail', 'detail', 'detail']);
+  // 制作网银账单按明细账单、明细+余额账单读文件；余额账单模板只供余额校验模式
+  assert.deepEqual(['detail', 'detail-balance', 'balance', ''].map(isDetailTemplateType), [true, true, false, true]);
   assert.deepEqual([...BALANCE_TEMPLATE_FIELDS], ['Balance', 'BillDate', 'MerchantId', 'Currency']);
 });
 
@@ -194,4 +201,91 @@ test('覆盖已有模板时随表头写入模板类型：余额模板被明细�
   const standalone = template('独立模板');
   appDb.upsertTemplate({ name: '独立模板', sourceFileName: 'z.xlsx', headers: ['日期', '余额'], templateType: TEMPLATE_TYPES.balance });
   assert.deepEqual(typeOf(standalone.id), ['detail', 'detail', 'detail']);
+});
+
+// ---- v3.2.27 明细+余额账单（spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md §3.1、§3.2、§3.5）----
+
+function checkFieldOf(templateId) {
+  return [appDb.getTemplate(templateId).balanceCheckField, appDb.listTemplates().find((item) => item.id === templateId).balanceCheckField,
+    appDb.db.prepare('SELECT balance_check_field AS value FROM templates WHERE id = ?').get(templateId).value];
+}
+
+function dualChild(name = '招商银行-上海-全量') {
+  const owner = template('招商银行-上海');
+  const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
+  const child = template(name, ['日期', '余额', '账面余额']);
+  save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'detail-balance', balanceCheckField: ' 账面余额 ' });
+  return { owner, child, channelId };
+}
+
+test('明细+余额账单：balance_check_field 列的迁移幂等，旧库补列后为空串', () => {
+  const existing = template('招商银行-上海');
+  const hasColumn = () => appDb.db.prepare('PRAGMA table_info(templates)').all().some((column) => column.name === 'balance_check_field');
+  assert.equal(hasColumn(), true);
+  appDb.ensureTemplateBalanceCheckFieldSupport();
+  appDb.ensureTemplateBalanceCheckFieldSupport();
+  appDb.db.exec('ALTER TABLE templates DROP COLUMN balance_check_field');
+  assert.equal(hasColumn(), false);
+  appDb.ensureTemplateBalanceCheckFieldSupport();
+  assert.equal(hasColumn(), true);
+  assert.deepEqual(checkFieldOf(existing.id), ['', '', '']);
+});
+
+test('明细+余额账单：须是渠道子模板；类型与「Balance（余额校验）」的列随保存写入，不带类型时两者都保持', () => {
+  const standalone = template('工行-北京');
+  assert.throws(() => save(standalone.id, { templateType: 'detail-balance', balanceCheckField: '余额' }),
+    (error) => error.code === 'TEMPLATE_TYPE_REQUIRES_CHANNEL' && /明细\+余额账单模板/.test(error.message));
+  assert.deepEqual(typeOf(standalone.id), ['detail', 'detail', 'detail']);
+
+  const { child } = dualChild();
+  assert.deepEqual(typeOf(child.id), ['detail-balance', 'detail-balance', 'detail-balance']);
+  assert.deepEqual(checkFieldOf(child.id), ['账面余额', '账面余额', '账面余额']);
+  save(child.id, {});
+  assert.deepEqual([typeOf(child.id)[0], checkFieldOf(child.id)[0]], ['detail-balance', '账面余额']);
+  // 只带类型、不带列：列保持原值
+  save(child.id, { templateType: 'detail-balance' });
+  assert.equal(checkFieldOf(child.id)[0], '账面余额');
+});
+
+test('明细+余额账单：改成其他类型、移出渠道、删除渠道、覆盖表头时「Balance（余额校验）」的列一并清空', () => {
+  const first = dualChild();
+  save(first.child.id, { templateType: 'balance', balanceCheckField: '账面余额' });
+  assert.deepEqual([typeOf(first.child.id)[0], ...checkFieldOf(first.child.id)], ['balance', '', '', '']);
+  save(first.child.id, { templateType: 'detail-balance', balanceCheckField: '账面余额' });
+  save(first.child.id, { templateType: 'detail' });
+  assert.deepEqual([typeOf(first.child.id)[0], checkFieldOf(first.child.id)[2]], ['detail', '']);
+
+  save(first.child.id, { templateType: 'detail-balance', balanceCheckField: '账面余额' });
+  save(first.child.id, { channelAssignment: { mode: 'none' } });
+  assert.deepEqual([typeOf(first.child.id)[0], checkFieldOf(first.child.id)[2]], ['detail', '']);
+
+  save(first.child.id, { channelAssignment: { mode: 'join', channelId: first.channelId }, templateType: 'detail-balance', balanceCheckField: '账面余额' });
+  appDb.deleteStatementChannel(first.channelId);
+  assert.deepEqual([typeOf(first.child.id)[0], checkFieldOf(first.child.id)[2]], ['detail', '']);
+
+  // 覆盖已有模板（表头被替换）：列引用旧表头，清空；非严格写入在不属于渠道时落为明细账单
+  const owner = template('建行-广州');
+  const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
+  const child = template('建行-广州-全量', ['日期', '余额', '账面余额']);
+  save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'detail-balance', balanceCheckField: '账面余额' });
+  appDb.upsertTemplate({ name: '建行-广州-全量', sourceFileName: '新.xlsx', headers: ['日期', '新余额'] });
+  assert.deepEqual([typeOf(child.id)[0], checkFieldOf(child.id)[2]], ['detail-balance', '']);
+  appDb.setTemplateType(owner.id, 'detail-balance', '余额');
+  assert.deepEqual([typeOf(owner.id)[0], checkFieldOf(owner.id)[2]], ['detail-balance', '余额']);
+});
+
+test('明细+余额账单：模板包条目带 templateType 与 balanceCheckField；还原时随渠道归属一起写入', () => {
+  const { owner, child } = dualChild();
+  const entries = appDb.listTemplateBundleEntries();
+  const entryOf = (name) => entries.find((entry) => entry.name === name);
+  assert.deepEqual([entryOf(child.name).templateType, entryOf(child.name).balanceCheckField], ['detail-balance', '账面余额']);
+  assert.deepEqual([entryOf(owner.name).templateType, 'balanceCheckField' in entryOf(owner.name)], [undefined, false]);
+
+  save(child.id, { templateType: 'detail' });
+  appDb.restoreTemplateBundleStatementChannels({
+    channels: [{ name: '招商银行-上海', accountMappings: [], accountMappingConflicts: [] }],
+    assignments: [{ templateId: child.id, channelName: '招商银行-上海' }],
+    templateTypes: [{ templateId: child.id, templateType: 'detail-balance', balanceCheckField: '账面余额' }]
+  });
+  assert.deepEqual([typeOf(child.id)[0], checkFieldOf(child.id)[2]], ['detail-balance', '账面余额']);
 });

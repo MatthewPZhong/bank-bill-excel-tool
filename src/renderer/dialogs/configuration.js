@@ -4447,7 +4447,10 @@
       function createTemplateRow(template, options = {}) {
         const { isChild = false } = options;
         // v3.2.24：「大账号」列改为「模板类型」（明细账单 / 余额账单）；大账号在【修改】→【维护大账号】【映射管理】中查看
-        const templateTypeLabel = template.templateType === 'balance' ? '余额账单' : '明细账单';
+        // v3.2.27：新增「明细+余额账单」
+        const templateTypeLabels = { detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' };
+        const templateTypeValue = Object.prototype.hasOwnProperty.call(templateTypeLabels, template.templateType) ? template.templateType : 'detail';
+        const templateTypeLabel = templateTypeLabels[templateTypeValue];
         const row = document.createElement('tr');
         if (isChild) {
           row.className = 'template-child-row';
@@ -4455,7 +4458,7 @@
         const namePrefix = isChild ? '<span class="child-indent">\u00A0\u00A0└ </span>' : '';
         row.innerHTML = `
           <td>${namePrefix}${escapeHtml(template.name)}</td>
-          <td class="manager-template-type-cell" data-template-type="${template.templateType === 'balance' ? 'balance' : 'detail'}">${templateTypeLabel}</td>
+          <td class="manager-template-type-cell" data-template-type="${templateTypeValue}">${templateTypeLabel}</td>
           <td class="manager-action-cell">
             <div class="manager-row-actions template-manager-row-actions">
               <span class="manager-row-lead-actions">
@@ -5004,22 +5007,31 @@
       // 载荷没有「个性化映射设置」分组（旧载荷）时不渲染该行，保存时也不提交日期格式（保持原值）
       let dateFormatRow = null;
       dialog.className = 'modal-card mapping-card';
-      // v3.2.15（§4.2）：【渠道存在多个子模板】新建同名渠道；【设为子模板】选择渠道；两者互斥。
-      //   打开属于渠道的模板时，【设为子模板】为勾选状态并选中所属渠道。
-      // v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）：勾选【设为子模板】后，【渠道存在多个子模板】的位置
+      // v3.2.15（§4.2）：【渠道存在多个子模板】新建同名渠道；【子模板】（v3.2.26 及更早叫【设为子模板】）选择渠道；两者互斥。
+      //   打开属于渠道的模板时，【子模板】为勾选状态并选中所属渠道。
+      // v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）：勾选【子模板】后，【渠道存在多个子模板】的位置
       //   换成【设为余额账单模板】；勾选它时字段表只保留 Balance / BillDate / MerchantId / Currency，其余行不保存。
       const templateChannelId = Number(payload.template.channelId || 0) || null;
       const BALANCE_TEMPLATE_FIELDS = ['Balance', 'BillDate', 'MerchantId', 'Currency'];
-      const initiallyBalanceTemplate = Boolean(templateChannelId) && payload.template.templateType === 'balance';
+      // v3.2.27（spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md §3.2）：头部顺序改为
+      //   未勾选 `子模板 渠道存在多个子模板`，勾选后 `子模板 渠道[▾] 模板类型[▾]`；【设为余额账单模板】勾选框由
+      //   模板类型下拉（明细账单 / 余额账单 / 明细+余额账单，默认明细账单）取代。明细+余额账单显示全部字段，Balance 行改称
+      //   「Balance（制作账单）」，其下多一行「Balance（余额校验）」（只列账单的列，随【保存】提交 balanceCheckField）。
+      const TEMPLATE_TYPE_OPTIONS = [['detail', '明细账单'], ['balance', '余额账单'], ['detail-balance', '明细+余额账单']];
+      const initialTemplateType = templateChannelId && TEMPLATE_TYPE_OPTIONS.some(([value]) => value === payload.template.templateType)
+        ? payload.template.templateType
+        : 'detail';
       dialog.innerHTML = `
         <div class="dialog-header">
           <div class="dialog-title">映射关系管理</div>
           <div class="dialog-header-checkboxes">
+            <label class="dialog-checkbox-label"><input type="checkbox" data-role="is-child" ${templateChannelId ? 'checked' : ''}>子模板</label>
             <label class="dialog-checkbox-label" data-slot="create-channel" ${templateChannelId ? 'style="display:none"' : ''}><input type="checkbox" data-role="create-channel">渠道存在多个子模板</label>
-            <label class="dialog-checkbox-label" data-slot="balance-template" ${templateChannelId ? '' : 'style="display:none"'}><input type="checkbox" data-role="balance-template" ${initiallyBalanceTemplate ? 'checked' : ''}>设为余额账单模板</label>
-            <label class="dialog-checkbox-label"><input type="checkbox" data-role="is-child" ${templateChannelId ? 'checked' : ''}>设为子模板</label>
             <span class="dialog-child-parent-select-wrapper" ${templateChannelId ? '' : 'style="display:none"'}>
               渠道 <select data-role="channel-select"></select>
+            </span>
+            <span class="dialog-child-parent-select-wrapper" data-slot="template-type" ${templateChannelId ? '' : 'style="display:none"'}>
+              模板类型 <select data-role="template-type">${TEMPLATE_TYPE_OPTIONS.map(([value, label]) => `<option value="${value}"${value === initialTemplateType ? ' selected' : ''}>${label}</option>`).join('')}</select>
             </span>
           </div>
           <button class="icon-close" type="button">×</button>
@@ -5043,9 +5055,11 @@
 
       const createChannelCheckbox = dialog.querySelector('[data-role="create-channel"]');
       const isChildCheckbox = dialog.querySelector('[data-role="is-child"]');
-      const balanceTemplateCheckbox = dialog.querySelector('[data-role="balance-template"]');
+      const templateTypeSelect = dialog.querySelector('[data-role="template-type"]');
       const createChannelSlot = dialog.querySelector('[data-slot="create-channel"]');
-      const balanceTemplateSlot = dialog.querySelector('[data-slot="balance-template"]');
+      const templateTypeSlot = dialog.querySelector('[data-slot="template-type"]');
+      // 「Balance（余额校验）」行（渲染 Balance 行之后创建）
+      let balanceCheckRow = null;
       const channelSelectWrapper = dialog.querySelector('.dialog-child-parent-select-wrapper');
       const channelSelect = dialog.querySelector('[data-role="channel-select"]');
       let mappingWriteEpoch = 0;
@@ -5080,7 +5094,9 @@
         }
       });
 
-      const isBalanceTemplateSelected = () => isChildCheckbox.checked && balanceTemplateCheckbox.checked;
+      const selectedTemplateType = () => (isChildCheckbox.checked ? templateTypeSelect.value : 'detail');
+      const isBalanceTemplateSelected = () => selectedTemplateType() === 'balance';
+      const isDetailBalanceTemplateSelected = () => selectedTemplateType() === 'detail-balance';
       // 余额账单模板只显示四个字段的行与「日期格式」行；其余行（含分组标题、预处理、个性化映射、拆分合并）隐藏，保存时不提交。
       //   日期格式（模板 date_format）余额校验读取账单日期时同样使用：隐藏后 09/10/2026 按默认顺序读成另一个合法日期，
       //   用户无法在保存前核对（Codex 审查第 9 轮）
@@ -5094,6 +5110,11 @@
         //   切回明细账单时按仍在的拆分设置重新互斥。
         if (balanceOnly) applyBillSplitMergeMutualExclusion(false, { onlyFields: ['Currency'] });
         else if (isBillSplitMainMappingMutexActive()) applyBillSplitMergeMutualExclusion(true);
+        // v3.2.27：明细+余额账单才显示「Balance（余额校验）」行，Balance 行相应改称「Balance（制作账单）」
+        const detailBalance = isDetailBalanceTemplateSelected();
+        if (balanceCheckRow) balanceCheckRow.classList.toggle('mapping-row-balance-hidden', !detailBalance);
+        const balanceLabelCell = rowByField.get('Balance')?.firstElementChild;
+        if (balanceLabelCell) balanceLabelCell.textContent = detailBalance ? 'Balance（制作账单）' : 'Balance';
       }
 
       isChildCheckbox.addEventListener('change', () => {
@@ -5102,13 +5123,13 @@
           channelSelectWrapper.style.display = '';
         } else {
           channelSelectWrapper.style.display = 'none';
-          balanceTemplateCheckbox.checked = false;
+          templateTypeSelect.value = 'detail';
         }
         createChannelSlot.style.display = isChildCheckbox.checked ? 'none' : '';
-        balanceTemplateSlot.style.display = isChildCheckbox.checked ? '' : 'none';
+        templateTypeSlot.style.display = isChildCheckbox.checked ? '' : 'none';
         syncBalanceTemplateRows();
       });
-      balanceTemplateCheckbox.addEventListener('change', syncBalanceTemplateRows);
+      templateTypeSelect.addEventListener('change', syncBalanceTemplateRows);
 
       // 保存时随映射提交的渠道归属；缺省（不改归属）返回 null。
       function buildChannelAssignment() {
@@ -5514,6 +5535,24 @@
         syncEditorState();
         rowByField.set(fieldName, row);
         tbody.appendChild(row);
+        // v3.2.27：Balance 行之下的「Balance（余额校验）」行。不是映射行（没有 data-template-field，不进映射草稿），
+        //   所选的列随【保存】作为 balanceCheckField 提交；只在模板类型为明细+余额账单时显示。
+        if (isBalanceField) {
+          balanceCheckRow = document.createElement('tr');
+          balanceCheckRow.dataset.role = 'balance-check-field';
+          balanceCheckRow.innerHTML = `
+            <td>Balance（余额校验）</td>
+            <td>
+              <div class="mapping-field-editor">
+                <select class="mapping-select" data-role="balance-check-select"><option value=""></option>${headerOptions.join('')}</select>
+              </div>
+            </td>
+          `;
+          balanceCheckRow.querySelector('select').value = String(payload.template.balanceCheckField || '');
+          // 模板【更新】删掉 / 改名了这一列：回显为「X（已删除）」并标红（与映射行同一写法），不显示成空白
+          ensureStaleFieldOption(balanceCheckRow.querySelector('select'), payload.template.balanceCheckField, '', { literal: true });
+          tbody.appendChild(balanceCheckRow);
+        }
       });
 
       // v3.2.21：「启用」列——从「原始账单预处理」标题行到最后一个勾选行，勾选框居于「启用」列头正下方。
@@ -5882,6 +5921,11 @@
             .filter((value) => headerSet.has(value))
             .forEach((value) => excluded.add(value));
         });
+        // v3.2.27：明细+余额账单的「Balance（余额校验）」所选的列同样是余额源列（不是映射行，不在草稿里）
+        const balanceCheckValue = selectedTemplateType() === 'detail-balance' && balanceCheckRow
+          ? String(balanceCheckRow.querySelector('select').value || '').trim()
+          : '';
+        if (headerSet.has(balanceCheckValue)) excluded.add(balanceCheckValue);
         return Array.from(excluded);
       }
 
@@ -6188,6 +6232,15 @@
         // v3.2.19：根据字段值过滤账单时未命中的行走主映射，主映射照常检查
         // v3.2.24：余额账单模板只提交四个字段的映射
         const balanceTemplateSelected = isBalanceTemplateSelected();
+        // v3.2.27：明细+余额账单须先为「Balance（余额校验）」选好账单里的余额列（主进程同样校验）
+        const savedTemplateType = selectedTemplateType();
+        const balanceCheckField = savedTemplateType === 'detail-balance' && balanceCheckRow
+          ? String(balanceCheckRow.querySelector('select').value || '')
+          : '';
+        if (savedTemplateType === 'detail-balance' && !balanceCheckField) {
+          pushAlert(overlay, () => createAlertDialog('请为「Balance（余额校验）」选择账单中的余额列', { onConfirm: null }));
+          return;
+        }
         const collectDraft = () => {
           const draft = collectMappingDraftFromTable(tbody);
           return balanceTemplateSelected
@@ -6234,7 +6287,8 @@
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
             crossSheetBackfillRule: cloneCrossSheetBackfillRule(currentCrossSheetBackfillRule) || {},
             preserveOwn: !bigAccountsLoadedWithOwn,
-            templateType: balanceTemplateSelected ? 'balance' : 'detail',
+            templateType: savedTemplateType,
+            balanceCheckField,
             ...(channelAssignment ? { channel: channelAssignment } : {})
           });
 

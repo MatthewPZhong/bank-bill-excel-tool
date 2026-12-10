@@ -148,6 +148,7 @@ function createMain(database, constantOverrides = {}) {
     'normalizeBundleTemplateHeaders',
     'normalizeBundleBillSplitMeta',
     'upgradeLegacyBundleFeatureFilterRefs',
+    'resolveBundleEntryTemplateType',
     'readTemplateBundleFile',
     'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'isCurrencyOnlyMerchantMapping'
@@ -258,7 +259,9 @@ function createGenerationMain(database) {
     expandBigAccountConfigurations: (items) => (Array.isArray(items) ? items : []),
     createStatementWorkbookReadGuard: () => undefined,
     buildBigAccountRecognitionBasis: () => null,
-    finalizeBigAccountRecognitionBasis: () => null
+    finalizeBigAccountRecognitionBasis: () => null,
+    // v3.2.27：登记按明细+余额账单模板读取的文件（本脚本没有这类模板）
+    rememberDualTemplateSourceFile: () => {}
   });
 }
 

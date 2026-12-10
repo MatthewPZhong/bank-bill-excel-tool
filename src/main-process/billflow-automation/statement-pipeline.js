@@ -311,14 +311,21 @@ const NON_BLOCKING_WARNING_LABELS = Object.freeze({
 });
 
 // 不阻断的导入提示：只在日志里记各类条数。
+// v3.2.27：明细+余额账单模板的自动核对结论（dual-template-check）自带一句摘要，原样记入，不按条数汇总。
 function summarizeNonBlockingWarnings(warnings) {
   const counts = new Map();
+  const summaries = [];
   (Array.isArray(warnings) ? warnings : []).forEach((warning) => {
     const type = normalizeCell(warning && warning.type);
     if (!type || type.startsWith('balance-')) return;
+    if (type === 'dual-template-check') {
+      const summary = normalizeCell(warning.summary);
+      if (summary && !summaries.includes(summary)) summaries.push(summary);
+      return;
+    }
     counts.set(type, (counts.get(type) || 0) + 1);
   });
-  return [...counts.entries()].map(([type, count]) => `${NON_BLOCKING_WARNING_LABELS[type] || type} ${count} 条`);
+  return [...counts.entries()].map(([type, count]) => `${NON_BLOCKING_WARNING_LABELS[type] || type} ${count} 条`).concat(summaries);
 }
 
 // 余额记录的标记：同一任务重新投递（内容不同）时，据此撤回上一次投递写入、之后没有被改动过的记录。

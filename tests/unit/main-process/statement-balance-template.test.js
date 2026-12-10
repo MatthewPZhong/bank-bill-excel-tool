@@ -10,7 +10,9 @@ const acorn = require('acorn');
 
 const { FileValidationError, normalizeCell } = require('../../../src/backend/file-service');
 const { FIXED_FIELD_VALUE_PREFIX, MERCHANT_ID_CURRENCY_ONLY_MARKER } = require('../../../src/backend/file-service/common');
-const { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType } = require('../../../src/backend/database/utils');
+const {
+  BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, TEMPLATE_TYPE_LABELS, isDetailTemplateType, normalizeTemplateType
+} = require('../../../src/backend/database/utils');
 
 const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
@@ -41,7 +43,10 @@ function loadMainFunctions(names, deps) {
 const CONSTANTS = readTopLevelLiteralConstants();
 const fns = loadMainFunctions(
   ['resolveSavedTemplateType', 'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings', 'pickTemplateMatchesByType'],
-  { ...CONSTANTS, FIXED_FIELD_VALUE_PREFIX, BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType, normalizeCell, FileValidationError }
+  {
+    ...CONSTANTS, FIXED_FIELD_VALUE_PREFIX, BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, TEMPLATE_TYPE_LABELS, isDetailTemplateType,
+    normalizeTemplateType, normalizeCell, FileValidationError
+  }
 );
 
 const mapping = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: mappedField ? [mappedField] : [] });
@@ -150,7 +155,7 @@ test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前�
   XLSX.writeFile(workbook, xlsx);
   const matched = [];
   const { matchBalanceCheckFiles } = loadMainFunctions(['matchBalanceCheckFiles'], {
-    ...CONSTANTS, TEMPLATE_TYPES, path, classifyBalanceStatementSource,
+    ...CONSTANTS, TEMPLATE_TYPES, normalizeTemplateType, path, classifyBalanceStatementSource,
     database: { listTemplates: () => [] },
     matchFileToTemplatesByType: (filePath) => { matched.push(path.basename(filePath)); return { wanted: [{ id: 1, name: '余额模板' }], other: [] }; }
   });
@@ -167,7 +172,7 @@ test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前�
   //   （模板名里的字母数字账号连续数字规则遮盖不到）
   const accountsByTemplate = { 1: [{ bankAccountId: 'HKAB12CD', clearingAccountId: 'M1' }], 2: [{ bankAccountId: 'HKAB34EF' }] };
   const withCandidates = (result) => loadMainFunctions(['matchBalanceCheckFiles', 'balanceCheckTemplateAccountValues'], {
-    ...CONSTANTS, TEMPLATE_TYPES, path, classifyBalanceStatementSource,
+    ...CONSTANTS, TEMPLATE_TYPES, normalizeTemplateType, path, classifyBalanceStatementSource,
     database: {
       listTemplates: () => [],
       listEffectiveAccountMappings: (template) => accountsByTemplate[template.id] || []
@@ -180,6 +185,11 @@ test('余额校验导入：不是 xlsx 或带 BOM 的 csv 时在识别模板前�
   const detail = withCandidates({ wanted: [], other: [{ id: 2, name: 'HKAB34EF' }] })([xlsx]);
   assert.equal(detail.error.errorCode, 'BALANCE_CHECK_DETAIL_TEMPLATE');
   assert.deepEqual(detail.error.accountValues, ['HKAB34EF']);
+  // v3.2.27（D14）：匹配到明细+余额账单模板时不读入，提示它在制作网银账单时自动核对
+  const dual = withCandidates({ wanted: [], other: [{ id: 2, name: 'HKAB34EF', templateType: 'detail-balance' }, { id: 1, name: '明细' }] })([xlsx]);
+  assert.equal(dual.error.errorCode, 'BALANCE_CHECK_DETAIL_BALANCE_TEMPLATE');
+  assert.match(dual.error.message, /明细\+余额账单模板「HKAB34EF」，该模板在制作网银账单时自动核对.*切换为「制作网银账单」/);
+  assert.deepEqual([dual.error.context.candidateNames, dual.error.accountValues], [['HKAB34EF'], ['HKAB34EF']]);
 });
 
 // Codex 审查第 6 轮：导入整批时，后一份文件读取抛异常也带上已读到的账号供报错脱敏；声明范围之后还有内容的文件整份拒绝
@@ -355,4 +365,177 @@ test('余额模板包：归一化前按原样拒绝 MerchantId、Currency 的固
   assert.equal(codeOf([...VALID.slice(0, 2), mapping('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}MerchantId=M1`), mapping('Currency', `${FIXED_FIELD_VALUE_PREFIX}Currency=USD`)]),
     'BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
   assert.equal(codeOf([...VALID.slice(0, 3), { templateField: 'Currency', mappedField: `${FIXED_FIELD_VALUE_PREFIX}Currency=USD` }]), 'BALANCE_TEMPLATE_CURRENCY_UNSUPPORTED');
+});
+
+// ---- v3.2.27 明细+余额账单（spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md §3.1、§3.2、§3.5）----
+
+test('明细+余额账单：保存后的类型与余额账单同一规则——须在保存后属于渠道，移出渠道回落', () => {
+  const resolve = (template, requestedType, channelAssignment) => fns.resolveSavedTemplateType({ template, requestedType, channelAssignment });
+  const child = { channelId: 7, templateType: 'detail-balance' };
+  const standalone = { channelId: null, templateType: 'detail' };
+  assert.equal(resolve(standalone, 'detail-balance', { mode: 'join', channelId: 7 }), 'detail-balance');
+  assert.equal(resolve(child, undefined, null), 'detail-balance', '未指定类型时沿用原类型');
+  assert.equal(resolve(child, 'balance', null), 'balance');
+  assert.equal(resolve(child, undefined, { mode: 'none' }), 'detail', '移出渠道时回落为明细账单');
+  assert.throws(() => resolve(standalone, 'detail-balance', null),
+    (error) => error.code === 'TEMPLATE_TYPE_REQUIRES_CHANNEL' && /明细\+余额账单模板必须是渠道的子模板/.test(error.message));
+});
+
+test('明细+余额账单：制作网银账单按它读取，余额校验模式不读取', () => {
+  const detail = { id: 1, name: '明细', templateType: 'detail' };
+  const balance = { id: 3, name: '余额', templateType: 'balance' };
+  const dual = { id: 4, name: '全量', templateType: 'detail-balance' };
+  const pick = (best, wantedType) => {
+    const { wanted, other } = fns.pickTemplateMatchesByType(best, wantedType);
+    return [wanted.map((item) => item.id), other.map((item) => item.id)];
+  };
+  assert.deepEqual(pick([dual], 'detail'), [[4], []]);
+  assert.deepEqual(pick([detail, dual], 'detail'), [[1, 4], []]);
+  assert.deepEqual(pick([dual, balance], 'detail'), [[4], []]);
+  assert.deepEqual(pick([dual], 'balance'), [[], [4]]);
+  assert.deepEqual(pick([dual, balance], 'balance'), [[3], []]);
+});
+
+test('明细+余额账单：保存校验——校验余额列必填且在表头中，制作账单的 Balance 不能是「无」，不支持拆分/合并与自己输入', () => {
+  const { validateDetailBalanceTemplateMappings } = loadMainFunctions(['validateDetailBalanceTemplateMappings'], {
+    ...CONSTANTS, FIXED_FIELD_VALUE_PREFIX, TEMPLATE_TYPES, TEMPLATE_TYPE_LABELS, normalizeCell, FileValidationError
+  });
+  const headers = ['日期', '账户', '币别', '收入', '支出', '账面余额'];
+  const base = [mapping('Balance', CONSTANTS.BALANCE_CALCULATED_OPTION), mapping('BillDate', '日期'),
+    mapping('MerchantId', MERCHANT_ID_CURRENCY_ONLY_MARKER), mapping('Currency', '币别')];
+  const codeOf = (mappings, balanceCheckField = '账面余额') => {
+    try {
+      return validateDetailBalanceTemplateMappings({ mappings, balanceCheckField, headers });
+    } catch (error) {
+      assert.ok(error instanceof FileValidationError);
+      return error.code;
+    }
+  };
+  const replace = (field, value) => base.map((item) => (item.templateField === field ? mapping(field, value) : item));
+  assert.equal(codeOf(base, ' 账面余额 '), '账面余额', '通过时返回规整后的列名');
+  assert.equal(codeOf(replace('MerchantId', '账户')), '账面余额', 'MerchantId 可以映射账号列');
+  assert.equal(codeOf(replace('Balance', '账面余额')), '账面余额', '制作账单的 Balance 也可以取余额列');
+  assert.equal(codeOf(replace('Currency', `${FIXED_FIELD_VALUE_PREFIX}USD`)), '账面余额', 'Currency 不加限制');
+  assert.equal(codeOf(replace('Balance', CONSTANTS.BALANCE_DISABLED_OPTION)), 'DETAIL_BALANCE_TEMPLATE_BALANCE_REQUIRED');
+  assert.equal(codeOf(base.filter((item) => item.templateField !== 'Balance')), 'DETAIL_BALANCE_TEMPLATE_BALANCE_REQUIRED');
+  assert.equal(codeOf(base.concat(mapping(CONSTANTS.BILL_SPLIT_MERGE_MAPPING_FIELD, CONSTANTS.BILL_SPLIT_MERGE_ENABLED_OPTION))),
+    'DETAIL_BALANCE_TEMPLATE_BILL_SPLIT_UNSUPPORTED');
+  assert.equal(codeOf(replace('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}NET001`)), 'DETAIL_BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
+  assert.equal(codeOf(replace('MerchantId', `${FIXED_FIELD_VALUE_PREFIX}__MULTI_BIG_ACCOUNT__`)), 'DETAIL_BALANCE_TEMPLATE_MERCHANT_ID_UNSUPPORTED');
+  assert.equal(codeOf(base, ''), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_REQUIRED');
+  assert.equal(codeOf(base, null), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_REQUIRED');
+  assert.equal(codeOf(base, '已删除的列'), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_INVALID');
+  assert.equal(codeOf(base, CONSTANTS.BALANCE_CALCULATED_OPTION), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_INVALID', '只能是账单里的列');
+  // MerchantId 留空时生成余额会报错，保存时就拦下
+  assert.equal(codeOf(replace('MerchantId', '')), 'DETAIL_BALANCE_TEMPLATE_MERCHANT_ID_REQUIRED');
+  assert.equal(codeOf(base.filter((item) => item.templateField !== 'MerchantId')), 'DETAIL_BALANCE_TEMPLATE_MERCHANT_ID_REQUIRED');
+  // 表头里有同名的余额列：按列名只能读到最左边一列，无法确认核对的是所选的那一列
+  const duplicated = () => {
+    try {
+      return validateDetailBalanceTemplateMappings({ mappings: base, balanceCheckField: '余额', headers: ['日期', '币别', '余额', '收入', '支出', ' 余额 '] });
+    } catch (error) {
+      return error.code;
+    }
+  };
+  assert.equal(duplicated(), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_DUPLICATED');
+  // 列名带固定值前缀时通用映射不读单元格：不能选
+  const fixedName = `${FIXED_FIELD_VALUE_PREFIX}100`;
+  let fixedCode = '';
+  try {
+    validateDetailBalanceTemplateMappings({ mappings: base, balanceCheckField: fixedName, headers: headers.concat(fixedName) });
+  } catch (error) {
+    fixedCode = error.code;
+  }
+  assert.equal(fixedCode, 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_INVALID');
+  // 模板包导入：校验余额列已不在表头里（更新表头后尚未重选）时照常导入，其余规则不放宽
+  const imported = (balanceCheckField, mappings = base) => {
+    try {
+      return validateDetailBalanceTemplateMappings({ mappings, balanceCheckField, headers, allowStaleCheckField: true });
+    } catch (error) {
+      return error.code;
+    }
+  };
+  assert.equal(imported('已改名的列'), '已改名的列');
+  assert.equal(imported(''), 'DETAIL_BALANCE_TEMPLATE_CHECK_FIELD_REQUIRED');
+  assert.equal(imported('已改名的列', replace('MerchantId', '')), 'DETAIL_BALANCE_TEMPLATE_MERCHANT_ID_REQUIRED');
+});
+
+test('明细+余额账单：银行文件登记超过上限时，被挤掉的路径另行记下（核对据此判定无法确认银行文件是否齐全）', () => {
+  const dualTemplateSourceFiles = new Map();
+  const dualTemplateEvictedSourceFiles = new Set();
+  const { rememberDualTemplateSourceFile } = loadMainFunctions(['rememberDualTemplateSourceFile'], {
+    TEMPLATE_TYPES, normalizeTemplateType, normalizeCell, path: require('node:path'),
+    dualTemplateSourceFiles, dualTemplateEvictedSourceFiles, dualTemplateAssignedSourceFiles: new Set(),
+    DUAL_TEMPLATE_SOURCE_FILE_LIMIT: 3, DUAL_TEMPLATE_EVICTED_SOURCE_FILE_LIMIT: 2
+  });
+  const dual = { id: 1, templateType: TEMPLATE_TYPES.detailBalance };
+  const file = (name) => require('node:path').resolve('/tmp/dual', name);
+  ['a', 'b', 'c', 'd'].forEach((name) => rememberDualTemplateSourceFile(file(name), dual));
+  assert.deepEqual([...dualTemplateSourceFiles.keys()], [file('b'), file('c'), file('d')]);
+  assert.deepEqual([...dualTemplateEvictedSourceFiles], [file('a')], '最早登记的被挤掉后记入');
+  // 再次读取：重新登记，不再算被挤掉；按别的模板读取：两处都清掉
+  rememberDualTemplateSourceFile(file('a'), dual);
+  assert.deepEqual([...dualTemplateEvictedSourceFiles], [file('b')]);
+  rememberDualTemplateSourceFile(file('b'), { id: 2, templateType: TEMPLATE_TYPES.detail });
+  assert.deepEqual([[...dualTemplateSourceFiles.keys()], [...dualTemplateEvictedSourceFiles]], [[file('c'), file('d'), file('a')], []]);
+  // 被挤掉的记录本身也有上限
+  ['e', 'f', 'g'].forEach((name) => rememberDualTemplateSourceFile(file(name), dual));
+  assert.deepEqual([...dualTemplateEvictedSourceFiles], [file('d'), file('a')]);
+});
+
+test('明细+余额账单：导入时经大账号确认改写了账号的文件另行记下（银行文件重读到的仍是原账号，不核对）；重新读取时清掉', () => {
+  const dualTemplateAssignedSourceFiles = new Set();
+  const shared = {
+    TEMPLATE_TYPES, normalizeTemplateType, normalizeCell, path: require('node:path'),
+    dualTemplateSourceFiles: new Map(), dualTemplateEvictedSourceFiles: new Set(), dualTemplateAssignedSourceFiles,
+    DUAL_TEMPLATE_SOURCE_FILE_LIMIT: 1000, DUAL_TEMPLATE_EVICTED_SOURCE_FILE_LIMIT: 20000
+  };
+  const { noteBigAccountAssignedSourceFiles, rememberDualTemplateSourceFile } = loadMainFunctions(
+    ['noteBigAccountAssignedSourceFiles', 'rememberDualTemplateSourceFile'], shared
+  );
+  const file = (name) => require('node:path').resolve('/tmp/dual', name);
+  const entry = (name, ...pairs) => ({ filePath: file(name), detailRows: [['BillDate', 'MerchantId', 'Currency'], ...pairs.map((pair) => ['2026-12-01', ...pair])] });
+  noteBigAccountAssignedSourceFiles(
+    [entry('bank', ['BANK-A', 'USD']), entry('plain', ['', 'USD']), entry('same', ['ACC', 'USD'], ['ACC', 'EUR'])],
+    // 分配后只保留被选中的块：行可以变少，账号 + 币种没有新的即未改写
+    [entry('bank', ['CLR-A', 'USD']), entry('plain', ['CLR-A', 'USD']), entry('same', ['ACC', 'USD'])]
+  );
+  assert.deepEqual([...dualTemplateAssignedSourceFiles], [file('bank'), file('plain')]);
+  // 两段互换归属：账号 + 币种的组合没有新的，但同一源行的账号变了，同样算改写
+  const numbered = (name, ...items) => {
+    const result = entry(name, ...items.map((item) => item.pair));
+    result.detailRows.rowMetas = items.map((item) => ({ sourceRowNumber: item.rowNumber }));
+    return result;
+  };
+  noteBigAccountAssignedSourceFiles(
+    [numbered('swap', { rowNumber: 2, pair: ['A', 'USD'] }, { rowNumber: 5, pair: ['B', 'USD'] })],
+    [numbered('swap', { rowNumber: 2, pair: ['B', 'USD'] }, { rowNumber: 5, pair: ['A', 'USD'] })]
+  );
+  assert.equal(dualTemplateAssignedSourceFiles.has(file('swap')), true);
+  noteBigAccountAssignedSourceFiles(
+    [numbered('swap', { rowNumber: 2, pair: ['A', 'USD'] }, { rowNumber: 5, pair: ['B', 'USD'] })],
+    [numbered('swap', { rowNumber: 5, pair: ['B', 'USD'] })]
+  );
+  assert.equal(dualTemplateAssignedSourceFiles.has(file('swap')), false, '只是少了一段、保留的行没变：不算改写');
+  // 同一文件再次确认、这次没有改写：清掉
+  noteBigAccountAssignedSourceFiles([entry('bank', ['BANK-A', 'USD'])], [entry('bank', ['BANK-A', 'USD'])]);
+  assert.deepEqual([...dualTemplateAssignedSourceFiles], [file('plain')]);
+  rememberDualTemplateSourceFile(file('plain'), { id: 2, templateType: TEMPLATE_TYPES.detail });
+  assert.deepEqual([...dualTemplateAssignedSourceFiles], []);
+});
+
+test('明细+余额账单：模板包 v14 起才有该类型；含该类型的包写 v14，旧包里的同名取值按明细账单', () => {
+  const { resolveBundleEntryTemplateType } = loadMainFunctions(['resolveBundleEntryTemplateType'], {
+    ...CONSTANTS, TEMPLATE_TYPES, normalizeTemplateType, normalizeCell
+  });
+  assert.equal(CONSTANTS.DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION, 14);
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 14);
+  const entry = (templateType, channelName = '渠道') => ({ templateType, channelName });
+  assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 14), 'detail-balance');
+  assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 13), 'detail');
+  assert.equal(resolveBundleEntryTemplateType(entry('balance'), 13), 'balance');
+  assert.equal(resolveBundleEntryTemplateType(entry('balance'), 10), 'detail');
+  assert.equal(resolveBundleEntryTemplateType(entry('detail-balance', ''), 14), 'detail', '不属于渠道的条目按明细账单');
+  // 版本判定：含明细+余额账单的包为 v14，排在其他功能之前
+  assert.match(MAIN_SOURCE, /TEMPLATE_TYPES\.detailBalance\)\) \{\s*return DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION;/);
 });

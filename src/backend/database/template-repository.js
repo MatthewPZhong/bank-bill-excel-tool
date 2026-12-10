@@ -36,6 +36,7 @@ function listTemplates(db) {
       t.channel_id AS channelId,
       sc.name AS channelName,
       t.template_type AS templateType,
+      t.balance_check_field AS balanceCheckField,
       t.filename_fixed_field AS filenameFixedField,
       t.feature_filter_json AS featureFilterJson,
       t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
@@ -80,6 +81,7 @@ function getTemplate(db, templateId) {
         t.channel_id AS channelId,
         (SELECT sc.name FROM statement_channels sc WHERE sc.id = t.channel_id) AS channelName,
         t.template_type AS templateType,
+      t.balance_check_field AS balanceCheckField,
         t.filename_fixed_field AS filenameFixedField,
         t.feature_filter_json AS featureFilterJson,
         t.preprocess_row_filter_rules_json AS preprocessRowFilterRulesJson,
@@ -194,6 +196,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare("UPDATE templates SET cross_sheet_backfill_rule_json = '' WHERE id = ?").run(existing.id);
       // v3.2.26：「单一日期文件过滤原始账单」与过滤规则一起清掉（「过滤账单」开关随映射清空）
       db.prepare('UPDATE templates SET preprocess_single_date_filter = 0 WHERE id = ?').run(existing.id);
+      // v3.2.27：「Balance（余额校验）」取的列同样引用旧表头，一并清空
+      db.prepare("UPDATE templates SET balance_check_field = '' WHERE id = ?").run(existing.id);
       db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_big_accounts WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
@@ -545,7 +549,9 @@ function saveMappings(
     preprocessRowFilterRules = null,
     crossSheetBackfillRule = null,
     preprocessSingleDateFilter = null,
-    templateType = undefined
+    templateType = undefined,
+    // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列；随 templateType 一起写入，其他类型一律清空
+    balanceCheckField = undefined
   } = {}
 ) {
   const now = new Date().toISOString();
@@ -717,7 +723,7 @@ function saveMappings(
     // v3.2.24：模板类型与映射、渠道归属同一事务写入；未传（undefined）时保持原值。
     //   余额账单模板只能是渠道子模板：按归属变更后的结果判断，不属于渠道时拒绝（映射一并回滚）。
     if (templateType !== undefined) {
-      writeTemplateType(db, templateId, templateType);
+      writeTemplateType(db, templateId, templateType, { balanceCheckField });
     }
 
     db.exec('COMMIT');
@@ -1236,25 +1242,35 @@ function restoreBillSplitEditableConfig(db, templateId, snapshot = {}) {
 
 // v3.2.24：写入模板类型。余额账单模板只能是渠道子模板：strict（映射【保存】）时不属于渠道即拒绝，
 //   否则（模板包导入）不属于渠道的按明细账单写入。
-function writeTemplateType(db, templateId, templateType, { strict = true } = {}) {
+// v3.2.27：明细+余额账单同样只能是渠道子模板。balanceCheckField（「Balance（余额校验）」取的列）只对它有意义：
+//   传入时一并写入，不传时保持原值；写成其他类型时一律清空。
+function writeTemplateType(db, templateId, templateType, { strict = true, balanceCheckField = undefined } = {}) {
   const row = db.prepare('SELECT name, channel_id AS channelId FROM templates WHERE id = ?').get(Number(templateId));
   if (!row) return null;
   let normalized = normalizeTemplateType(templateType);
-  if (normalized === TEMPLATE_TYPES.balance && !row.channelId) {
+  if (normalized !== TEMPLATE_TYPES.detail && !row.channelId) {
     if (strict) {
-      const error = new Error('余额账单模板必须是渠道的子模板，请先勾选【设为子模板】并选择渠道');
+      const label = normalized === TEMPLATE_TYPES.balance ? '余额账单模板' : '明细+余额账单模板';
+      const error = new Error(`${label}必须是渠道的子模板，请先勾选【子模板】并选择渠道`);
       error.code = 'TEMPLATE_TYPE_REQUIRES_CHANNEL';
       error.context = { templateId: Number(templateId) };
       throw error;
     }
     normalized = TEMPLATE_TYPES.detail;
   }
-  db.prepare('UPDATE templates SET template_type = ? WHERE id = ?').run(normalized, Number(templateId));
+  if (normalized !== TEMPLATE_TYPES.detailBalance) {
+    db.prepare("UPDATE templates SET template_type = ?, balance_check_field = '' WHERE id = ?").run(normalized, Number(templateId));
+  } else if (balanceCheckField !== undefined) {
+    db.prepare('UPDATE templates SET template_type = ?, balance_check_field = ? WHERE id = ?')
+      .run(normalized, normalizeText(balanceCheckField), Number(templateId));
+  } else {
+    db.prepare('UPDATE templates SET template_type = ? WHERE id = ?').run(normalized, Number(templateId));
+  }
   return normalized;
 }
 
-function setTemplateType(db, templateId, templateType) {
-  return writeTemplateType(db, templateId, templateType, { strict: false });
+function setTemplateType(db, templateId, templateType, balanceCheckField = undefined) {
+  return writeTemplateType(db, templateId, templateType, { strict: false, balanceCheckField });
 }
 
 function listTemplateBundleEntries(db) {
@@ -1276,6 +1292,10 @@ function listTemplateBundleEntries(db) {
       channelName: template.channelName || null,
       // v3.2.24（bundle v11）：模板类型；明细账单不写，旧包缺省即明细账单
       ...(template.templateType === TEMPLATE_TYPES.balance ? { templateType: TEMPLATE_TYPES.balance } : {}),
+      // v3.2.27（bundle v14）：明细+余额账单模板带类型与「Balance（余额校验）」取的列
+      ...(template.templateType === TEMPLATE_TYPES.detailBalance
+        ? { templateType: TEMPLATE_TYPES.detailBalance, balanceCheckField: template.balanceCheckField || '' }
+        : {}),
       // v1.5.2 需求 3：文件名固定字段随 bundle 透传
       filenameFixedField: template.filenameFixedField || '',
       mappings: payload ? payload.mappings.map((mapping) => ({ ...mapping })) : [],

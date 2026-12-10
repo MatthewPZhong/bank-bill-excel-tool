@@ -35,10 +35,13 @@ const FEATURE_FILTER_MAPPING_FIELD = '字段筛选特征值';
 const findFeatureFilterById = compile('findFeatureFilterById', {});
 const getFeatureFilterRef = compile('getFeatureFilterRef', {});
 
-function excludedTargets({ headers, mappings, featureFilters }) {
+function excludedTargets({ headers, mappings, featureFilters, templateType = 'detail', balanceCheckField = '' }) {
   return compile('collectCrossSheetBackfillExcludedTargets', {
     payload: { template: { headers } },
     tbody: {},
+    // v3.2.27：明细+余额账单的「Balance（余额校验）」行（不在映射草稿里）
+    selectedTemplateType: () => templateType,
+    balanceCheckRow: { querySelector: () => ({ value: balanceCheckField }) },
     collectMappingDraftFromTable: () => mappings,
     currentFeatureFilters: featureFilters,
     findFeatureFilterById,
@@ -67,4 +70,12 @@ test('特征值未选或已删除时不排除任何列（保存前检查另行�
     featureFilters: [{ id: '1', sourceField: 'Description' }]
   });
   assert.deepEqual(excluded, []);
+});
+
+test('明细+余额账单：「Balance（余额校验）」所选的列同样排除；其他模板类型下这一行隐藏，不排除', () => {
+  const input = { headers: ['日期', '金额', '账面余额'], mappings: [{ templateField: 'Credit Amount', mappedField: '金额' }], featureFilters: [] };
+  assert.deepEqual(excludedTargets({ ...input, templateType: 'detail-balance', balanceCheckField: '账面余额' }), ['金额', '账面余额']);
+  assert.deepEqual(excludedTargets({ ...input, templateType: 'detail', balanceCheckField: '账面余额' }), ['金额']);
+  // 所选的列已不在表头里：不排除
+  assert.deepEqual(excludedTargets({ ...input, templateType: 'detail-balance', balanceCheckField: '旧余额' }), ['金额']);
 });

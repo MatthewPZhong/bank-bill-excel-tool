@@ -5,14 +5,22 @@ const { normalizeRowFilterRules } = require('../file-service/row-filter-rules');
 const { normalizeCrossSheetBackfillRule } = require('../file-service/cross-sheet-backfill');
 
 // v3.2.24：模板类型。余额账单模板只映射 Balance / BillDate / MerchantId / Currency，供「余额校验」模式读取。
-const TEMPLATE_TYPES = Object.freeze({ detail: 'detail', balance: 'balance' });
-const TEMPLATE_TYPE_LABELS = Object.freeze({ detail: '明细账单', balance: '余额账单' });
+// v3.2.27：'detail-balance' 明细+余额账单——照常按明细账单制作网银账单，另用「Balance（余额校验）」的列在生成时自动核对
+//   （spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md）。后两种只能是渠道子模板。
+const TEMPLATE_TYPES = Object.freeze({ detail: 'detail', balance: 'balance', detailBalance: 'detail-balance' });
+const TEMPLATE_TYPE_LABELS = Object.freeze({ detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' });
 const BALANCE_TEMPLATE_FIELDS = Object.freeze(['Balance', 'BillDate', 'MerchantId', 'Currency']);
 
 function normalizeTemplateType(value) {
-  return String(value === null || value === undefined ? '' : value).trim() === TEMPLATE_TYPES.balance
-    ? TEMPLATE_TYPES.balance
-    : TEMPLATE_TYPES.detail;
+  const text = String(value === null || value === undefined ? '' : value).trim();
+  if (text === TEMPLATE_TYPES.balance) return TEMPLATE_TYPES.balance;
+  if (text === TEMPLATE_TYPES.detailBalance) return TEMPLATE_TYPES.detailBalance;
+  return TEMPLATE_TYPES.detail;
+}
+
+// 制作网银账单是否按这个类型读文件（明细账单、明细+余额账单）；余额账单模板只供「余额校验」模式
+function isDetailTemplateType(value) {
+  return normalizeTemplateType(value) !== TEMPLATE_TYPES.balance;
 }
 
 function normalizeText(value) {
@@ -138,6 +146,10 @@ function buildTemplateSummaryFromRow(row) {
     channelName: row.channelId ? normalizeText(row.channelName) : '',
     // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
     templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
+    // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（其他类型为空串）
+    balanceCheckField: row.channelId && normalizeTemplateType(row.templateType) === TEMPLATE_TYPES.detailBalance
+      ? normalizeText(row.balanceCheckField)
+      : '',
     // v1.5.2 需求 3：按文件名映射模板的固定字段（默认空串）
     filenameFixedField: normalizeText(row.filenameFixedField),
     // v3.2.16：模板级「字段筛选特征值」规则；v3.2.18 起为特征值数组（未设置为 []）
@@ -157,6 +169,7 @@ module.exports = {
   TEMPLATE_TYPES,
   TEMPLATE_TYPE_LABELS,
   normalizeTemplateType,
+  isDetailTemplateType,
   MERCHANT_ID_MULTI_ACCOUNT_MARKER,
   buildTemplateSummaryFromRow,
   groupBigAccountRows,

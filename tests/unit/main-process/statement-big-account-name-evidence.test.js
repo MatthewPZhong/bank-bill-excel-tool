@@ -355,7 +355,8 @@ test('v3.2.25 Billflow 自动制作：余额方式冲突的回执里，冲突涉
     [
       'normalizePendingBigAccountSelection', 'buildRecognizedBigAccountSelectionPayload', 'applyBigAccountAssignmentsToFileEntries',
       'findResolvedEntriesBalanceModeConflicts', 'listBalanceModeMixedEntryIndexes', 'groupStatementEntriesForGeneration',
-      'pickResolvedEntries', 'buildChannelBalanceModeMismatchError', 'maskAccountLikeTextForLog', 'hasDuplicateRowKeys', 'previewDuplicateRows'
+      'pickResolvedEntries', 'buildChannelBalanceModeMismatchError', 'maskAccountLikeTextForLog', 'hasDuplicateRowKeys', 'previewDuplicateRows',
+      'noteBigAccountAssignedSourceFiles'
     ],
     [
       () => ({ normalizedAssignments: [] }), () => ({ assignments: [] }), () => [],
@@ -363,7 +364,7 @@ test('v3.2.25 Billflow 自动制作：余额方式冲突的回执里，冲突涉
       () => [], () => Object.assign(new Error('渠道「NETABC123-上海」下同一账户命中了余额方式不同的子模板'), {
         code: 'CHANNEL_BALANCE_MODE_MISMATCH', detailLines: ['账户 NETABC123 / USD：子模板 A、子模板 B'], logMaskValues: ['NETABC123']
       }),
-      maskAccountLikeTextForLog, () => false, () => {}
+      maskAccountLikeTextForLog, () => false, () => {}, () => {}
     ]
   );
   const result = resolveRecognized({

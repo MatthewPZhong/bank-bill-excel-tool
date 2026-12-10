@@ -45,6 +45,33 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 落盘（`commitBalanceSeedRecords`）：先把原文件写进 `<余额文件>.补入前备份` 并落盘，再原地改写，成功后删除备份；改写失败时写回原内容。不用「写临时文件再改名」：改名会换掉文件编号，生成链按 `getBalanceSeedFileIdentity` 记着的人工补录保护会失效。备份残留（写回也失败或进程中途退出）时无损读取报错，由用户核对后处理。落盘前确认文件与合并时读到的是同一版本（`expectedContent`），变了就不写（`BALANCE_SEED_FILE_CHANGED`）：备份落盘后用待写文件的句柄再核对一次再截断，改写后核对路径仍指向该文件；文件原本不存在时先取得同一把「写入中」互斥（标记内容写明首次补入，中断后据此提示）再排他创建（`wx`），持有到落盘或清理结束，标记删不掉时随 `backupLeftPath` 带出；文件系统不提供文件编号（ino 为 0）时开始前就停止；余额种子文件带 UTF-8 BOM 时无损读取报错；被抢先创建时同样按被改动报错，写完核对路径仍指向本次创建的文件，只清理路径仍指向本次所开文件的；备份先排他写成 `.补入前备份.写入中`、落盘后用硬链接排他发布为正式备份（`publishBackupExclusively`），两者之一已存在即另一次补入正在进行，发布后「写入中」副本删不掉时撤回正式备份、不改写；生成、补录、余额管理的写入（`writeBalanceSeedRecords`）不经过这一互斥（backlog B172）；文件身份按 bigint 的 dev + ino 比较；新内容已写完、只是备份删不掉时照常返回写入的记录，备份路径随 `backupLeftPaths` 带出并提示用户。
 - 「余额账单」记录与「人工录入」同口径（银行原值，可作断档锚点，同日生成结果与之不一致时须确认替换），见 `backend/balance-seed-store.js` 的 `ORIGINAL_VALUE_SEED_GENERATION_METHODS`。
 
+## 明细+余额账单模板：制作网银账单时的自动核对（v3.2.27）
+
+渠道子模板的第三种类型（`templates.template_type = 'detail-balance'`，同样必须是渠道子模板）。它照常按明细账单读文件、参与生成；另存一列「Balance（余额校验）」（`templates.balance_check_field`，银行文件里的真实余额列）。制作网银账单生成完成后，用这份文件的全部交易与余额核对本次写出的明细与余额。需求、决策与资金口径见 [spec](../../../changes/v3.2.27/feat/statement-dual-template-check/spec.md)。
+
+| 位置 | 职责 |
+| --- | --- |
+| `dual-template-check.js` | 纯逻辑：按 账号 + 币种（大写）+ 日期 汇总两边的收入、支出与笔数并比较，发生额一致的再比余额；结论转成生成提示。不读写文件与数据库 |
+| `src/main.js` `rememberDualTemplateSourceFile` | `buildMappedRowsForFile` 读文件时登记“这份文件按哪个明细+余额账单模板读取”（内存，不跨重启） |
+| `src/main.js` `runStatementDualTemplateCheck` | 生成完成后的回调（`statement-generation.js` `generateStatementFiles` 末尾的 `afterStatementFilesGenerated`，唯一调用点）：找出本批里登记过的文件，不过滤地重读，调用纯逻辑，把结论追加到 `result.warnings` |
+
+口径（资金相关，须人工复核的项见 spec §5）：
+
+- 银行侧：与制作网银账单读这份文件用同一份生成配置，只有三点不同——不套「过滤账单」规则（也不做重复账单过滤、单一日期过滤）；Balance 取「Balance（余额校验）」的列；按币种取大账号时未维护大账号的币种不让整次读取失败（`buildMappedRows` 的 `collectCurrencyBigAccountUnmapped`），这些行账号为空，按币种提示“未核对”。
+- 银行余额另取一列源值（`DUAL_TEMPLATE_BANK_BALANCE_FIELD`，`buildMappedRows` 的 `rawSourceTextField`：只按列名取这一列，网页表格、分隔符文本里换回单元格原文），按 `parseStatementBalance` 确认原值：`(1,200.50)` 是负数；写法或原文无法确认的不参与比对（含 Excel 错误值、没有结果的公式、超过 15 位有效数字的数值）。实际文件表头整行里该列名出现多次（`rawSourceTextDuplicateColumns`）、文件里有列名 / 列序不同的另一段表头（`rawSourceTextHeaderLayoutRowNumbers`）、该列同时是跨 Sheet 回填字段时不核对。为取这些逐格证据，银行文件在核对时另读一次（只取标记）。
+- 文件没有读完整（汇总行之后、工作表范围之外还有内容，或跨 Sheet 回填跳过了行，`describeDualTemplateBankFileGaps`；汇总行之后的单独汇总标签行不算）时提示未核对这部分，找不到相等的余额记未比（`bankBalancesIncomplete`）；有金额的行账单日期无效时不让读取失败（`buildMappedRows` 的 `keepInvalidBillDateRows`），按未核对计数；表头里有与校验余额列同名的列、本组银行文件的登记已被挤掉（登记只保留最近 1000 个按这类模板读取的文件，普通明细文件不占登记）、银行文件的账号经大账号确认改写过（`noteBigAccountAssignedSourceFiles`）时不核对。模板列范围内有 Excel 错误值或没有结果的公式的行（`rawSourceTextUnreadableRowNumbers`）同样按“无法确认”提示。
+- 明细侧：本次导入、同一渠道的明细行里会写出的行（收入、支出恰有一个不为 0，同 `buildDetailExportRows`）。会写出却归不到账户或日期的行计数提示未核对。
+- 只核对银行文件里出现过的账户；这些账户两边日期取并集，任一边没有的日期记不一致。明细里有、银行文件里没有的账户只汇总提示。
+- 收入合计、支出合计分别比（不比净额），十进制精确相加（`addDecimals`），差额绝对值小于 0.005 为一致；笔数不同只提示。
+- 余额：本次写出了余额账单、且该账户当天发生额一致时才比——余额管理当天的记录（生成的记录先扣回余额附加值，`bankBalanceMatchesSeed`）须等于银行文件当天出现过的某个余额，不依赖文件里交易的排列方向。
+- 只比本次生成的余额：账户这一天须在本次用来生成余额的明细里（渠道里不出余额的账户按 `selectBalanceAccountRows` 排除），余额管理里的历史记录不拿来比；余额附加值按严格读取，读不了时不比余额并提示。
+- 日期按有发生额的日期取并集：银行文件某天只有余额行、明细也没有这一天的不算核对日；只有一边有交易的那一天记不一致（即使该边当天合计为 0）。单笔金额达到 1e13、或十进制原文数值存不下的那一天记无法核对。
+- 已知边界：账号、日期与制作网银账单同一套读取，读取层对两边一致的误读核对不出来（网页表格里较短账号的前导零、不存在的日期滚入下月，spec R9）。
+- 只读不写：不写余额管理、不改导出文件；不阻断生成。核对出错（文件移走、读不了、模板设置失效）只提示“未能进行”，原因写进报错文件。
+- 不核对的情形：【导出全部】的重新生成；本次生成还在等补录余额或确认（确认后重新生成时核对）；本批没有按这类模板读取的文件（提示“未核对”）。
+- 提示对象 `{ type: 'dual-template-check', level, summary, detailLines, logDetailLines }`：`level: 'notice'`（全部一致，或本批不含银行文件）只把摘要接在成功提示后；`'warning'` 与其他导入提示一样进报错文件。活动日志用 `logDetailLines`：模板写编号，账号只写位数，不写金额、文件名。Billflow 自动化把摘要记进任务记录，不因不一致判任务失败。
+- 余额校验模式不读这类模板的文件（`BALANCE_CHECK_DETAIL_BALANCE_TEMPLATE`）。含这类模板的模板包写 v14。
+
 ## IPC
 
 | 通道 | 登记 |
@@ -61,3 +88,4 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 生成层口径：`tests/unit/main-process/statement-balance-verify.test.js`（「余额账单种子按银行原值」「红线-回写7b」）、`tests/unit/main-process/statement-balance-gap.test.js`（「断档内的余额账单种子」）
 - 集成：`node scripts/integration/statement-balance-check.js`
 - 界面：`node scripts/test-renderer-lifecycle.js statement-controller balance-management configuration-dialogs`
+- 明细+余额账单（v3.2.27）：`tests/unit/main-process/dual-template-check.test.js`、上面两个模板类型单测里的「明细+余额账单」用例；集成 `node scripts/integration/statement-dual-template-check.js`（真实应用：同批导入、补录后重新生成、保存校验、模板包、Billflow）
