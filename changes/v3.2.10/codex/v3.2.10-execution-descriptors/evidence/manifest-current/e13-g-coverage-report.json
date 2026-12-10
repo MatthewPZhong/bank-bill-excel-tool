@@ -38,8 +38,8 @@
   "productionEnablementAllowed": false,
   "sourceHashes": {
     "scripts/check-background-execution-manifest.js": "02bfaee164c491b7f7322125a64f99984ffad7cc66a7a4a26530a42b89ea1725",
-    "src/main.js": "146d2d9f9ccddc68e1fbacea3a0dc38116a22dd87498dcac9b07467b0836c46c",
-    "src/main-process/archive-center/task-policy-registry.js": "7bc68de01ac79792fa9890bdbd052887b52e31dbd32b2f4f05b9448ea04f4fd9",
+    "src/main.js": "ad6115e4a4009e3811bdb13cea2f2843f771f193f6fc2bc1202ac19f322ff86c",
+    "src/main-process/archive-center/task-policy-registry.js": "d3a4cb0bafc1c07df3040723783ffb9a374018fca1f943de2259862c54f85318",
     "src/main-process/background-execution/action-task-binding-registry.js": "636a8819196445e5f774fe21110c3625ddf3b52603f4829eaf82baac71a4f126",
     "src/main-process/background-execution/action-manifest.js": "84d6e94cee03a6b97a51d9ce155d839da0cf1a8fa38f3ffebb0ff90aa011ebea",
     "src/main-process/background-execution/capability-inventory.js": "658f0857b3ab1fc3520cf3184522dfa1da62a44bfe61bde7d29811710d66fd9c",
