@@ -7,10 +7,15 @@
 //   - 以「开启应用后台」为前提：后台未开启时拒绝启用；后台关闭时启用开关随后台开关同一事务写入，提交后由 handleBackgroundDisabled 收起浮窗。
 //   - 对话不登记为业务操作，不进入退出 / 升级的排空；退出时由 stopAllTurns 主动终止。
 //   - 日志只记事件与错误类别，不记对话内容、密钥、会话 ID。
+//   - v3.2.27（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）：浮窗右键菜单【聊天记录】【关闭】；
+//     本次运行内的问答另留一份在内存（chat-log.js），只给【聊天记录】窗口显示，不落盘、不进日志、不发给模型。
 
 const { createAssistantSettings, AssistantSettingsError, KEYS, gatewayOrigin, normalizeGatewayBaseUrl } = require('./settings');
 const { createConversation } = require('./conversation');
 const { createFloatWindow } = require('./float-window');
+const { createChatLog } = require('./chat-log');
+const { createHistoryWindow } = require('./history-window');
+const { themeForColor } = require('./appearance');
 const { createWorkbuddyCliProvider } = require('./providers/workbuddy-cli');
 const { createOpenAiGatewayProvider } = require('./providers/openai-gateway');
 const { findCustomModel, listModelSuggestions } = require('./model-suggestions');
@@ -31,7 +36,9 @@ function createAiAssistant({
   isQuitting,
   isQuitPending,
   appendActivityLogEntry,
-  createFloatWindowImpl = createFloatWindow
+  historyWindowOptions,
+  createFloatWindowImpl = createFloatWindow,
+  createHistoryWindowImpl = createHistoryWindow
 }) {
   const settings = createAssistantSettings({ database, secretStore });
   const isRuntimeAllowed = () => (typeof runtimeAllowed === 'function' ? runtimeAllowed() === true : runtimeAllowed === true);
@@ -132,18 +139,31 @@ function createAiAssistant({
   };
 
   let floatWindow = null;
+  // 本次运行内的问答（只在内存，供【聊天记录】窗口显示）
+  const chatLog = createChatLog();
   const conversation = createConversation({
     getProvider: () => providers[settings.read().provider],
     emit: (event) => { if (floatWindow) floatWindow.send(event); },
-    onError: (error) => log('warning', 'AI助手对话失败', error)
+    onError: (error) => log('warning', 'AI助手对话失败', error),
+    onTurnStarted: (turn) => chatLog.begin(turn),
+    onTurnFinished: (turn) => chatLog.finish(turn)
   });
 
-  // 圆点直径与胶囊宽度：拖动、回复区随文字增高时每一帧都要用，缓存起来，只在保存设置后重读。
+  // 结束这段对话：停掉当前轮、清空发给模型的历史；聊天记录从下一问起另起一段（已有的记录保留）。
+  function resetConversation(options) {
+    try {
+      conversation.reset(options);
+    } finally {
+      chatLog.startConversation();
+    }
+  }
+
+  // 圆点直径、胶囊宽度、对话框高度：拖动、流式布局时都要用，缓存起来，只在保存设置后重读。
   let cachedSizes = null;
   function getSizes() {
     if (!cachedSizes) {
       const current = settings.read();
-      cachedSizes = Object.freeze({ dotDiameter: current.dotDiameter, capsuleWidth: current.capsuleWidth });
+      cachedSizes = Object.freeze({ dotDiameter: current.dotDiameter, capsuleWidth: current.capsuleWidth, replyHeight: current.replyHeight });
     }
     return cachedSizes;
   }
@@ -154,11 +174,12 @@ function createAiAssistant({
     getSizes,
     isQuitting: () => typeof isQuitting === 'function' && isQuitting() === true,
     // 页面加载完成（含重新加载）：新页面是空白对话，主进程里的对话一并清掉；
-    //   并把缩回时间直接推过去——页面自己来读可能被低内存屏障挡住而超时
+    //   并把缩回时间与配色直接推过去——页面自己来读可能被低内存屏障挡住而超时
     onPageLoaded: () => {
-      conversation.reset();
+      resetConversation();
       try {
-        floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
+        const current = settings.read();
+        floatWindow.send({ type: 'config', idleSeconds: current.idleSeconds, theme: themeForColor(current.color) });
       } catch (error) {
         log('warning', 'AI助手浮窗配置未能下发', error);
       }
@@ -166,7 +187,7 @@ function createAiAssistant({
     // 浮窗页面没能加载出来：这次启用不算数，设置页与托盘同步为未启用
     onLoadFailed: (reason) => {
       // 页面进程崩溃时可能正有一轮在跑：直接强制结束，不等收尾
-      conversation.reset({ immediate: reason === 'crashed' });
+      resetConversation({ immediate: reason === 'crashed' });
       try {
         settings.setEnabled(false);
       } catch (error) {
@@ -185,8 +206,43 @@ function createAiAssistant({
         log('warning', 'AI助手浮窗位置未能保存', error);
       }
     },
-    onClosed: () => conversation.reset()
+    onClosed: () => resetConversation(),
+    // 右键菜单：【聊天记录】【关闭】
+    contextMenu: () => buildContextMenu()
   });
+
+  const historyWindow = createHistoryWindowImpl({
+    ...historyWindowOptions,
+    getWorkArea: () => floatWindow.workArea(),
+    getSnapshot: () => chatLog.snapshot(),
+    onLoadFailed: () => log('warning', 'AI助手聊天记录未能显示', Object.assign(new Error('load failed'), { code: 'HISTORY_WINDOW_LOAD_FAILED' }))
+  });
+  // 记录有变化时推给已打开的聊天记录窗口（没打开时什么也不做）
+  chatLog.subscribe((event) => { historyWindow.send(event); });
+
+  function openChatHistory() {
+    try {
+      historyWindow.show();
+    } catch (error) {
+      log('warning', 'AI助手聊天记录未能打开', error);
+    }
+  }
+
+  // 右键【关闭】= 关掉 AI助手（与托盘取消勾选相同）：写库、收起浮窗、刷新托盘；写不进去时保持原样只记日志。
+  function closeFromMenu() {
+    try {
+      setEnabled(false);
+    } catch (error) {
+      log('warning', 'AI助手未能关闭', error);
+    }
+  }
+
+  function buildContextMenu() {
+    return [
+      { label: '聊天记录', click: () => openChatHistory() },
+      { label: '关闭', click: () => closeFromMenu() }
+    ];
+  }
 
   function backgroundActive() {
     return typeof isBackgroundActive === 'function' && isBackgroundActive() === true;
@@ -212,7 +268,7 @@ function createAiAssistant({
     const shouldShow = isRuntimeAllowed() && backgroundActive() && settings.read().enabled;
     if (shouldShow) floatWindow.show();
     else {
-      conversation.reset();
+      resetConversation();
       floatWindow.destroy();
     }
     return shouldShow;
@@ -234,7 +290,7 @@ function createAiAssistant({
       syncWindow();
     } catch (error) {
       settings.setEnabled(false);
-      conversation.reset();
+      resetConversation();
       floatWindow.destroy();
       stateChanged();
       log('error', 'AI助手浮窗未能显示', error);
@@ -247,7 +303,7 @@ function createAiAssistant({
   // 接入上下文换了（接入方式、接口地址、指定会话）：主进程的对话作废，浮窗里已显示的旧问答也清掉，
   //   否则下一问在界面上像是接着旧对话的追问，实际发给的却是没有这段上下文的新会话。
   function resetConversationContext() {
-    conversation.reset();
+    resetConversation();
     floatWindow.send({ type: 'reset' });
   }
 
@@ -266,11 +322,19 @@ function createAiAssistant({
       // 校验不通过、或写库出错（同一事务，一项都没写）：设置没变，进行中的对话不受影响
       return failure(error, '保存 AI助手 设置失败');
     }
-    if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth')) {
+    if (fields.some((field) => field === 'dotDiameter' || field === 'capsuleWidth' || field === 'replyHeight')) {
       cachedSizes = null;
       floatWindow.refresh();
     }
-    if (fields.includes('idleSeconds')) floatWindow.send({ type: 'config', idleSeconds: settings.read().idleSeconds });
+    // 缩回时间、底色即时下发给浮窗（同一次保存里一起发）
+    if (fields.includes('idleSeconds') || fields.includes('color')) {
+      const current = settings.read();
+      floatWindow.send({
+        type: 'config',
+        ...(fields.includes('idleSeconds') ? { idleSeconds: current.idleSeconds } : {}),
+        ...(fields.includes('color') ? { theme: themeForColor(current.color) } : {})
+      });
+    }
     if (fields.includes('workbuddySessionId')) pendingSessionId = '';
     // 换接入方式、换会话、换接口地址后，之前的上下文不再适用（也不能带给另一个服务）；
     //   填回与原来等价的值（如地址末尾多一个 /）不算换，不打断进行中的对话
@@ -342,7 +406,7 @@ function createAiAssistant({
 
   // 上述写入提交之后调用：结束对话、收起浮窗。不写库。
   function handleBackgroundDisabled() {
-    conversation.reset();
+    resetConversation();
     floatWindow.destroy();
     stateChanged();
   }
@@ -350,7 +414,14 @@ function createAiAssistant({
   // ---- 浮窗页面的入口：调用方已确认消息来自浮窗 ----
 
   function getWindowConfig() {
-    return { ...floatWindow.describe(), type: 'config', idleSeconds: settings.read().idleSeconds, generating: conversation.isGenerating() };
+    const current = settings.read();
+    return {
+      ...floatWindow.describe(),
+      type: 'config',
+      idleSeconds: current.idleSeconds,
+      theme: themeForColor(current.color),
+      generating: conversation.isGenerating()
+    };
   }
 
   function sendMessage(text) {
@@ -379,24 +450,27 @@ function createAiAssistant({
 
   // 缩回即清空对话：页面一开始收回就调用；窗口等收回动画结束后由页面另行请求缩小。
   function collapseWindow() {
-    conversation.reset();
+    resetConversation();
   }
 
   // 同步、不抛错：退出清理的第一步。应用马上结束，子进程要当场强制结束，等不到延时重试。
   function stopAllTurns() {
     try {
-      conversation.reset({ immediate: true });
+      resetConversation({ immediate: true });
     } catch (_error) {
       // 退出流程不被对话清理打断
     }
   }
 
+  // 聊天记录窗口也要一起销毁：否则主窗口关闭后它还开着，应用不会退出
   function dispose() {
     stopAllTurns();
-    try {
-      floatWindow.destroy();
-    } catch (_error) {
-      // 同上
+    for (const target of [floatWindow, historyWindow]) {
+      try {
+        target.destroy();
+      } catch (_error) {
+        // 同上
+      }
     }
   }
 

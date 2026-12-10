@@ -142,11 +142,15 @@ test('expandDirection：按圆点所在屏幕自己的中线判断（负坐标�
   assert.equal(expandDirection({ x: 970, y: 100 }, DOT, OFFSET_PRIMARY), 'left');
 });
 
-test('maxReplyHeight：工作区高度的 60%，向下取整', () => {
-  assert.equal(maxReplyHeight(PRIMARY), 624);
-  assert.equal(maxReplyHeight(LEFT), 516);
-  assert.equal(maxReplyHeight({ x: 0, y: 0, width: 100, height: 1001 }), 600);
-  assert.equal(maxReplyHeight({ x: 0, y: 0, width: 100, height: 0 }), 0);
+test('maxReplyHeight（v3.2.27）：工作区高度减去胶囊与间隔，向下取整；不再是 60%', () => {
+  assert.equal(maxReplyHeight(PRIMARY, DOT), 1040 - 48 - REPLY_GAP);
+  assert.equal(maxReplyHeight(LEFT, DOT), 860 - 48 - REPLY_GAP);
+  assert.equal(maxReplyHeight({ x: 0, y: 0, width: 100, height: 1000.7 }, 64), 928);
+  assert.equal(maxReplyHeight({ x: 0, y: 0, width: 100, height: 0 }, DOT), 0, '放不下时为 0，不为负');
+  // 圆点直径缺失或无效时只减间隔
+  for (const dot of [undefined, null, NaN, -10, 'abc']) {
+    assert.equal(maxReplyHeight({ x: 0, y: 0, width: 100, height: 500 }, dot), 500 - REPLY_GAP, String(dot));
+  }
 });
 
 test('computeBounds 圆点：以 anchor 为圆点左上角，四周各留阴影边距', () => {
@@ -224,17 +228,23 @@ test('computeBounds 带回复区：高度 = 圆点 + 间隔 + 回复区 + 上下
   assert.equal(bounds.width, capsule.bounds.width);
 });
 
-test('computeBounds 带回复区：回复区高度上限为工作区高度的 60%', () => {
+test('computeBounds 带回复区（v3.2.27）：设置的对话框高度放得下就照用，放不下时收到工作区高度为止', () => {
   const anchor = { x: 200, y: 100 };
+  // 设置的最大值 960 在 1040 高的工作区里放得下（v3.2.26 的 60% 上限会把它压到 624）
+  const tallest = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 960, workArea: PRIMARY });
+  assert.equal(tallest.bounds.height, 48 + 8 + 960 + 24);
+  assertInside(tallest.bounds, PRIMARY);
   const capped = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 5000, workArea: PRIMARY });
-  assert.equal(capped.bounds.height, 48 + 8 + 624 + 24);
-  const atLimit = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 624, workArea: PRIMARY });
+  assert.equal(capped.bounds.height, PRIMARY.height + SHADOW_MARGIN * 2, '画出来的部分正好占满工作区高度');
+  assertInside(capped.bounds, PRIMARY);
+  const atLimit = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 984, workArea: PRIMARY });
   assert.equal(atLimit.bounds.height, capped.bounds.height);
-  const below = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 623, workArea: PRIMARY });
+  const below = computeBounds({ anchor, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 983, workArea: PRIMARY });
   assert.equal(below.bounds.height, capped.bounds.height - 1);
   // 上限跟着所在屏幕走：矮屏上限更小
   const onLeft = computeBounds({ anchor: { x: -900, y: 50 }, mode: 'reply', dotDiameter: DOT, capsuleWidth: CAPSULE, replyHeight: 5000, workArea: LEFT });
-  assert.equal(onLeft.bounds.height, 48 + 8 + 516 + 24);
+  assert.equal(onLeft.bounds.height, LEFT.height + SHADOW_MARGIN * 2);
+  assertInside(onLeft.bounds, LEFT);
 });
 
 test('computeBounds 带回复区：高度缺失、为负或不是数字时回复区不矮于圆点；小数取整', () => {

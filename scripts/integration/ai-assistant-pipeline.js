@@ -5,6 +5,10 @@
 //      命令行参数只含聊天所需项（--tools "" / --strict-mcp-config，无任何放权参数）、提示词经 stdin 传入、工作目录为专用目录；
 //   3. 直连接入：对本机临时 HTTP 服务发真实流式请求——鉴权头、历史消息、缩回后历史清空；
 //   4. 落库内容：API Key 只有密文，对话内容不进主库、不进日志。
+//   v3.2.27（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）：
+//   5. 对话框高度、浮窗颜色的默认值与真实主库读回；
+//   6. 【聊天记录】：本次运行内的问答按段留在内存、推给聊天记录窗口；临时目录里任何文件都不含问答原文，重启后为空；
+//   7. 右键【关闭】与托盘取消勾选相同。
 //
 // 托盘、浮窗窗口、开机自启动登记均为替身（不建真实窗口、不改系统设置）；数据库、子进程、HTTP 请求是真实的，全部在临时目录内。
 //
@@ -21,6 +25,7 @@ const { AppDatabase } = require('../../src/backend/database');
 const { createAppBackground } = require('../../src/main-process/app-background');
 const { createAiAssistant } = require('../../src/main-process/ai-assistant');
 const { KEYS } = require('../../src/main-process/ai-assistant/settings');
+const { themeForColor } = require('../../src/main-process/ai-assistant/appearance');
 
 const FAKE_CLI = path.resolve(__dirname, '../../tests/fixtures/fake-codebuddy.js');
 const API_KEY = 'sk-integration-secret-5566778899';
@@ -85,7 +90,10 @@ function startSseServer() {
 }
 
 function bootRuntime(database, { tempDir, recordFile }) {
-  const state = { trays: 0, trayAlive: false, loginItem: false, windowAlive: false, events: [], logs: [], activity: 0 };
+  const state = {
+    trays: 0, trayAlive: false, loginItem: false, windowAlive: false, events: [], logs: [], activity: 0, trayMenus: 0,
+    floatOptions: null, historyOptions: null, historyAlive: false, historyEvents: []
+  };
   let assistant = null;
   const background = createAppBackground({
     database: {
@@ -106,7 +114,7 @@ function bootRuntime(database, { tempDir, recordFile }) {
         state.trayAlive = true;
         return { setToolTip() {}, on() {}, setContextMenu() {}, isDestroyed: () => !state.trayAlive, destroy: () => { state.trayAlive = false; } };
       },
-      buildMenu: (template) => ({ template }),
+      buildMenu: (template) => { state.trayMenus += 1; return { template }; },
       loadIcon: () => ({ resize: () => ({}) }),
       platform: process.platform,
       tooltip: '清结算小助手'
@@ -127,6 +135,7 @@ function bootRuntime(database, { tempDir, recordFile }) {
     },
     secretStore,
     floatWindowOptions: {},
+    historyWindowOptions: {},
     runtimeAllowed: () => true,
     isBackgroundActive: () => background.isTrayAlive(),
     getWorkingDirectory: () => path.join(tempDir, 'userData', 'ai-assistant', 'workdir'),
@@ -145,7 +154,7 @@ function bootRuntime(database, { tempDir, recordFile }) {
     onStateChanged: () => background.refreshTrayMenu(),
     notifyUserActivity: () => { state.activity += 1; },
     appendActivityLogEntry: (entry) => state.logs.push(entry),
-    createFloatWindowImpl: (options) => ({
+    createFloatWindowImpl: (options) => (state.floatOptions = options, {
       show: () => { state.windowAlive = true; return true; },
       destroy: () => { if (state.windowAlive) options.onClosed(); state.windowAlive = false; },
       isAlive: () => state.windowAlive,
@@ -154,8 +163,25 @@ function bootRuntime(database, { tempDir, recordFile }) {
       applyLayout: () => true,
       drag: () => true,
       refresh: () => true,
-      describe: () => ({ type: 'layout', mode: 'dot', direction: 'left', ...options.getSizes(), maxReplyHeight: 500, shadowMargin: 12, replyGap: 8 })
-    })
+      describe: () => ({ type: 'layout', mode: 'dot', direction: 'left', ...options.getSizes(), maxReplyHeight: 500, shadowMargin: 12, replyGap: 8 }),
+      workArea: () => (state.windowAlive ? { x: 0, y: 0, width: 1440, height: 860 } : null)
+    }),
+    // 聊天记录窗口替身：打开时像真实窗口一样先推一次快照，之后收逐条推送
+    createHistoryWindowImpl: (options) => {
+      state.historyOptions = options;
+      return {
+        show: () => {
+          if (!state.historyAlive) {
+            state.historyAlive = true;
+            state.historyEvents.push({ type: 'snapshot', ...options.getSnapshot() });
+          }
+          return true;
+        },
+        destroy: () => { state.historyAlive = false; },
+        isAlive: () => state.historyAlive,
+        send: (event) => { if (!state.historyAlive) return false; state.historyEvents.push(event); return true; }
+      };
+    }
   });
   async function turn(text) {
     const receipt = assistant.sendMessage(text);
@@ -200,7 +226,11 @@ async function run() {
       const general = runtime.background.getSettings();
       assert.deepEqual([general.backgroundEnabled, general.trayActive, general.launchAtLogin], [true, true, false]);
       const settings = runtime.assistant.getSettings();
-      assert.deepEqual([settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.backgroundActive], [false, 20, 48, 420, true]);
+      assert.deepEqual(
+        [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.replyHeight, settings.color, settings.backgroundActive],
+        [false, 20, 48, 280, 320, '#ffffff', true]
+      );
+      assert.deepEqual(runtime.assistant.getWindowConfig().theme, themeForColor('#ffffff'));
       assert.equal(runtime.state.windowAlive, false);
       assert.equal(runtime.background.shouldHideOnClose({}), true, '后台开启时点 × 隐藏到托盘');
     });
@@ -208,8 +238,13 @@ async function run() {
     await check('启用 AI助手 并保存设置：写入真实主库，重开数据库后原样读回并自动显示浮窗', async () => {
       assert.equal(runtime.assistant.setEnabled(true).enabled, true);
       assert.equal(runtime.state.windowAlive, true);
-      const saved = runtime.assistant.saveSettings({ idleSeconds: 45, dotDiameter: 56, capsuleWidth: 480, workbuddyModel: 'corp-gpt', workbuddyCliPath: cliPath });
+      const saved = runtime.assistant.saveSettings({
+        idleSeconds: 45, dotDiameter: 56, capsuleWidth: 480, replyHeight: 520, color: '#1E293B', workbuddyModel: 'corp-gpt', workbuddyCliPath: cliPath
+      });
       assert.equal(saved.status, 'success');
+      assert.deepEqual([database.getSetting(KEYS.replyHeight), database.getSetting(KEYS.color)], ['520', '#1e293b']);
+      const badColor = runtime.assistant.saveSettings({ color: 'url(https://example.test/x.png)' });
+      assert.deepEqual([badColor.status, badColor.field, badColor.color], ['error', 'color', '#1e293b']);
       const rejected = runtime.assistant.saveSettings({ idleSeconds: 9999 });
       assert.deepEqual([rejected.status, rejected.field, rejected.idleSeconds], ['error', 'idleSeconds', 45]);
       runtime.assistant.dispose();
@@ -222,10 +257,15 @@ async function run() {
       assert.equal(runtime.assistant.start(), true);
       const settings = runtime.assistant.getSettings();
       assert.deepEqual(
-        [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.workbuddyModel, settings.workbuddyCliPath],
-        [true, 45, 56, 480, 'corp-gpt', cliPath]
+        [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.replyHeight, settings.color,
+          settings.workbuddyModel, settings.workbuddyCliPath],
+        [true, 45, 56, 480, 520, '#1e293b', 'corp-gpt', cliPath]
       );
-      assert.equal(runtime.assistant.getWindowConfig().idleSeconds, 45);
+      const config = runtime.assistant.getWindowConfig();
+      assert.deepEqual([config.idleSeconds, config.replyHeight, config.theme.scheme], [45, 520, 'dark']);
+      // 恢复默认色：存空值，读出默认白色
+      assert.equal(runtime.assistant.saveSettings({ color: '' }).color, '#ffffff');
+      assert.equal(database.getSetting(KEYS.color), '');
     });
 
     await check('WorkBuddy 接入首轮：真实子进程的流式回复逐段到达，会话 ID 回填主库', async () => {
@@ -303,6 +343,63 @@ async function run() {
       assert.equal(JSON.stringify(runtime.state.logs).includes(MODELS_FILE_SECRET), false);
       assert.deepEqual(runtime.assistant.listModels().models, [{ id: 'corp-gpt', name: '公司模型' }]);
       assert.equal(JSON.stringify(readRecord().argv).includes(MODELS_FILE_SECRET), false);
+    });
+
+    await check('【聊天记录】：本次运行内的问答按段留在内存并推给聊天记录窗口；临时目录里任何文件都不含问答原文；重启应用后为空', async () => {
+      const asked = ['集成测试的第一个问题', '第二个问题', '新会话的问题', '不该发出去的问题', '恢复自定义模型后的问题', '直连第一问', '直连第二问', '缩回后的新问题'];
+      // 右键菜单只有两项；【聊天记录】打开时拿到完整快照
+      const menu = runtime.state.floatOptions.contextMenu();
+      assert.deepEqual(menu.map((item) => item.label), ['聊天记录', '关闭']);
+      menu[0].click();
+      const snapshot = runtime.state.historyEvents.at(-1);
+      assert.equal(snapshot.type, 'snapshot');
+      assert.deepEqual(snapshot.entries.slice(-asked.length).map((entry) => entry.question), asked);
+      const byQuestion = Object.fromEntries(snapshot.entries.map((entry) => [entry.question, entry]));
+      assert.deepEqual([byQuestion['直连第二问'].answer, byQuestion['直连第二问'].status], ['第2轮：收到', 'completed']);
+      assert.equal(byQuestion['不该发出去的问题'].status, 'error');
+      // 缩回（直连第二问之后）另起一段；同一段内的问答同属一组
+      assert.equal(byQuestion['直连第一问'].conversationId, byQuestion['直连第二问'].conversationId);
+      assert.ok(byQuestion['缩回后的新问题'].conversationId > byQuestion['直连第二问'].conversationId);
+      // 打开之后的新问答逐条推送
+      await runtime.turn('打开聊天记录后的问题');
+      const pushed = runtime.state.historyEvents.filter((event) => event.type === 'upsert').map((event) => [event.entry.question, event.entry.status]);
+      assert.deepEqual(pushed, [['打开聊天记录后的问题', 'pending'], ['打开聊天记录后的问题', 'completed']]);
+      // 不落盘：数据库文件（含 WAL）、工作目录等临时目录里的任何文件都不含问答原文（假命令行自己的调用记录除外）
+      const files = [];
+      const walk = (dir) => {
+        for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, item.name);
+          if (item.isDirectory()) walk(full);
+          else if (full !== recordFile) files.push(full);
+        }
+      };
+      walk(tempDir);
+      assert.ok(files.some((file) => file.startsWith(dbPath)), '扫描范围包含主库文件');
+      for (const text of [...asked, '打开聊天记录后的问题', '第2轮：收到', '流式回复完成']) {
+        const needle = Buffer.from(text, 'utf8');
+        for (const file of files) assert.equal(fs.readFileSync(file).includes(needle), false, `${path.relative(tempDir, file)} 不应含：${text}`);
+        assert.equal(JSON.stringify(runtime.state.logs).includes(text), false, `日志不应含：${text}`);
+      }
+      // 退出即清：重启后的聊天记录为空
+      runtime.assistant.dispose();
+      runtime.background.dispose();
+      assert.equal(runtime.state.historyAlive, false, '退出时聊天记录窗口一并销毁');
+      runtime = bootRuntime(database, { tempDir, recordFile });
+      assert.equal(runtime.background.start(), true);
+      assert.equal(runtime.assistant.start(), true);
+      assert.deepEqual(runtime.state.historyOptions.getSnapshot(), { entries: [], truncated: false });
+    });
+
+    await check('右键【关闭】：与托盘取消勾选相同——主库记为未启用、浮窗收起、托盘菜单刷新；可从设置或托盘再次启用', async () => {
+      assert.equal(runtime.state.windowAlive, true);
+      const menus = runtime.state.trayMenus;
+      runtime.state.floatOptions.contextMenu()[1].click();
+      assert.equal(database.getSetting(KEYS.enabled), '0');
+      assert.equal(runtime.state.windowAlive, false);
+      assert.ok(runtime.state.trayMenus > menus, '托盘菜单随之刷新');
+      assert.deepEqual(runtime.assistant.getMenuState(), { checked: false, available: true });
+      assert.equal(runtime.assistant.setEnabled(true).enabled, true);
+      assert.equal(runtime.state.windowAlive, true);
     });
 
     await check('取消「开启应用后台」：同步关闭 AI助手 并收起浮窗、销毁托盘，点 × 不再隐藏；之后不能单独启用 AI助手', async () => {

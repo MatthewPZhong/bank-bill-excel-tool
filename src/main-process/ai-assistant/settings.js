@@ -1,14 +1,20 @@
 'use strict';
 
-// 设置 → AI设置 → AI助手（v3.2.26，spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）。
+// 设置 → AI设置 → AI助手（v3.2.26，spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3；
+//   v3.2.27 对话框高度、浮窗颜色与胶囊宽度默认值：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
 //   设置项存主库 app_settings（自由键值，无迁移）；本文件只做读、校验、写。
 //   - 直连网关的 API Key 只以系统加密后的密文落库；对界面只给「是否已设置」，不回传明文或密文。
 //   - 模型 ID、会话 ID 会进入命令行参数，按严格字符集校验。
 
+const { DEFAULT_COLOR, normalizeColor } = require('./appearance');
+
 const LIMITS = Object.freeze({
   idleSeconds: Object.freeze({ min: 5, max: 600, defaultValue: 20 }),
   dotDiameter: Object.freeze({ min: 32, max: 96, defaultValue: 48 }),
-  capsuleWidth: Object.freeze({ min: 280, max: 720, defaultValue: 420 })
+  // v3.2.27：默认 420 → 280（范围不变）
+  capsuleWidth: Object.freeze({ min: 280, max: 720, defaultValue: 280 }),
+  // v3.2.27：出字后弹出的对话框固定为这个高度（再收进所在屏幕的工作区）
+  replyHeight: Object.freeze({ min: 160, max: 960, defaultValue: 320 })
 });
 
 const PROVIDERS = Object.freeze(['workbuddy', 'gateway']);
@@ -19,6 +25,8 @@ const KEYS = Object.freeze({
   idleSeconds: 'ai_assistant_idle_seconds',
   dotDiameter: 'ai_assistant_dot_diameter',
   capsuleWidth: 'ai_assistant_capsule_width',
+  replyHeight: 'ai_assistant_reply_height',
+  color: 'ai_assistant_color',
   provider: 'ai_assistant_provider',
   workbuddyModel: 'ai_assistant_workbuddy_model',
   workbuddySessionId: 'ai_assistant_workbuddy_session_id',
@@ -140,6 +148,9 @@ function createAssistantSettings({ database, secretStore }) {
       idleSeconds: readBoundedInteger(get(KEYS.idleSeconds), LIMITS.idleSeconds),
       dotDiameter: readBoundedInteger(get(KEYS.dotDiameter), LIMITS.dotDiameter),
       capsuleWidth: readBoundedInteger(get(KEYS.capsuleWidth), LIMITS.capsuleWidth),
+      replyHeight: readBoundedInteger(get(KEYS.replyHeight), LIMITS.replyHeight),
+      // 库里没有、为空或不认识的值都按默认色
+      color: normalizeColor(get(KEYS.color)) || DEFAULT_COLOR,
       provider,
       workbuddyModel: get(KEYS.workbuddyModel),
       workbuddySessionId: get(KEYS.workbuddySessionId),
@@ -159,6 +170,9 @@ function createAssistantSettings({ database, secretStore }) {
       idleSeconds: current.idleSeconds,
       dotDiameter: current.dotDiameter,
       capsuleWidth: current.capsuleWidth,
+      replyHeight: current.replyHeight,
+      color: current.color,
+      defaultColor: DEFAULT_COLOR,
       provider: current.provider,
       workbuddyModel: current.workbuddyModel,
       workbuddySessionId: current.workbuddySessionId,
@@ -186,6 +200,18 @@ function createAssistantSettings({ database, secretStore }) {
       const parsed = parseBoundedInteger(value, LIMITS.capsuleWidth);
       if (parsed === null) throw new AssistantSettingsError('capsuleWidth', `请输入 ${LIMITS.capsuleWidth.min}–${LIMITS.capsuleWidth.max} 的整数`);
       return [KEYS.capsuleWidth, parsed];
+    },
+    replyHeight(value) {
+      const parsed = parseBoundedInteger(value, LIMITS.replyHeight);
+      if (parsed === null) throw new AssistantSettingsError('replyHeight', `请输入 ${LIMITS.replyHeight.min}–${LIMITS.replyHeight.max} 的整数`);
+      return [KEYS.replyHeight, parsed];
+    },
+    // 空值 = 恢复默认色（存空串）；其余只认 #rrggbb 字符串，统一存小写
+    color(value) {
+      if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) return [KEYS.color, ''];
+      const normalized = normalizeColor(value);
+      if (!normalized) throw new AssistantSettingsError('color', '颜色无效');
+      return [KEYS.color, normalized];
     },
     provider(value) {
       if (!PROVIDERS.includes(value)) throw new AssistantSettingsError('provider', '不支持的接入方式');

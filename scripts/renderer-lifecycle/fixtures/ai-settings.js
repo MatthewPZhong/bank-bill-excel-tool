@@ -8,15 +8,17 @@ const acorn = require('acorn');
 //   真实设置弹窗、AI设置工厂与宿主；自动化 API 为受控替身（状态在内存中），不读写用户文件、不启动监听。
 // v3.2.26「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
 //   setup({ assistant: {...} }) 时才装配 AI助手 接口替身；不装配时页面与 v3.2.25 完全一致。
+// v3.2.27 胶囊宽度默认 280，新增「对话框高度」「浮窗颜色」（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
 const ASSISTANT_DEFAULTS = Object.freeze({
-  enabled: false, idleSeconds: 20, dotDiameter: 48, capsuleWidth: 420, provider: 'workbuddy',
+  enabled: false, idleSeconds: 20, dotDiameter: 48, capsuleWidth: 280, replyHeight: 320, color: '#ffffff', defaultColor: '#ffffff', provider: 'workbuddy',
   workbuddyModel: '', workbuddySessionId: '', workbuddyCliPath: '', gatewayBaseUrl: '', gatewayModel: '',
   hasGatewayApiKey: false, backgroundActive: true, encryptionAvailable: true
 });
 const ASSISTANT_LIMITS = Object.freeze({
   idleSeconds: { min: 5, max: 600, defaultValue: 20 },
   dotDiameter: { min: 32, max: 96, defaultValue: 48 },
-  capsuleWidth: { min: 280, max: 720, defaultValue: 420 }
+  capsuleWidth: { min: 280, max: 720, defaultValue: 280 },
+  replyHeight: { min: 160, max: 960, defaultValue: 320 }
 });
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const root = path.resolve(__dirname, '../../..');
@@ -88,7 +90,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         ai.api.aiAssistant = {
           getSettings: () => ai.asCall('getSettings', undefined, () => {}),
           setEnabled: (value) => ai.asCall('setEnabled', value, () => { ai.as.enabled = value === true; }),
-          saveSettings: (payload) => ai.asCall('saveSettings', ai.clone(payload), () => { Object.assign(ai.as, payload.patch); }),
+          // 与主进程相同：颜色空值即恢复默认，统一存小写
+          saveSettings: (payload) => ai.asCall('saveSettings', ai.clone(payload), () => {
+            Object.assign(ai.as, payload.patch);
+            if ('color' in payload.patch) ai.as.color = payload.patch.color ? String(payload.patch.color).toLowerCase() : ai.as.defaultColor;
+          }),
           // 调用记录里不留 Key 原文
           setGatewayKey: (payload) => { ai.keyBaseUrls.push(payload.baseUrl);
             return ai.asCall('setGatewayKey', payload.apiKey ? '<有值>' : '', () => { ai.as.hasGatewayApiKey = Boolean(payload.apiKey); }); },
@@ -410,9 +416,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[...ai.pane().querySelectorAll('.app-settings-pane-heading')].map((item) => item.textContent)`), ['自动化', 'AI助手']);
     assert.equal(await js('ai.asToggle().checked'), false);
     assert.equal(await js('ai.asToggle().disabled'), false);
-    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '接入方式', '默认模型', '指定会话', '命令行路径']);
-    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth'].map((field) => ai.asField(field).value)`), ['20', '48', '420']);
-    assert.deepEqual(await js(`[...ai.asSection().querySelectorAll('.ai-assistant-unit')].map((item) => item.textContent)`), ['s', 'px', 'px']);
+    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '对话框高度', '浮窗颜色', '接入方式', '默认模型', '指定会话', '命令行路径']);
+    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight'].map((field) => ai.asField(field).value)`), ['20', '48', '280', '320']);
+    // 颜色一行的单位位置留空，让色块与数字框右缘对齐
+    assert.deepEqual(await js(`[...ai.asSection().querySelectorAll('.ai-assistant-unit')].map((item) => item.textContent)`), ['s', 'px', 'px', 'px', '']);
+    assert.deepEqual(await js(`[ai.asField('color').type, ai.asField('color').value, ai.q('[data-action="ai-assistant-reset-color"]').hidden]`), ['color', '#ffffff', true],
+      '默认色时不显示【恢复默认】');
     assert.equal(await js('ai.count("as.getSettings")'), 1);
     assert.deepEqual(await js('ai.rows().slice(0, 1)'), ['启用'], '自动化一节不受影响');
     assert.deepEqual(await js('__testErrors'), []);
@@ -458,12 +467,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     }
     assert.equal(await js('ai.as.idleSeconds'), 45);
     assert.equal(await js('ai.asPatches().every((patch) => patch.idleSeconds === 45)'), true, '无效值从未提交');
-    // 另外两个数字框各自的范围
-    await js('ai.asCommit("dotDiameter", "200"); ai.asCommit("capsuleWidth", "100"); void 0;');
+    // 另外三个数字框各自的范围
+    await js('ai.asCommit("dotDiameter", "200"); ai.asCommit("capsuleWidth", "100"); ai.asCommit("replyHeight", "961"); void 0;');
     assert.equal(await js('ai.asBubble("dotDiameter")'), '请输入 32–96 的整数');
     assert.equal(await js('ai.asBubble("capsuleWidth")'), '请输入 280–720 的整数');
-    await js('ai.asCommit("dotDiameter", "64"); ai.asCommit("capsuleWidth", "500"); void 0;');
-    await waitFor('ai.as.dotDiameter === 64 && ai.as.capsuleWidth === 500');
+    assert.equal(await js('ai.asBubble("replyHeight")'), '请输入 160–960 的整数');
+    await js('ai.asCommit("dotDiameter", "64"); ai.asCommit("capsuleWidth", "500"); ai.asCommit("replyHeight", "480"); void 0;');
+    await waitFor('ai.as.dotDiameter === 64 && ai.as.capsuleWidth === 500 && ai.as.replyHeight === 480');
     assert.deepEqual(await js('__testErrors'), []);
   });
 
@@ -504,7 +514,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`{ const select = ai.q('[data-role="ai-assistant-provider"]'); select.value = 'gateway'; select.dispatchEvent(new Event('change', { bubbles: true })); } void 0;`);
     await waitFor('ai.as.provider === "gateway"');
     await waitFor('ai.asRows().includes("接口地址")');
-    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '接入方式', '接口地址', '默认模型', 'API Key']);
+    assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '对话框高度', '浮窗颜色', '接入方式', '接口地址', '默认模型', 'API Key']);
     assert.equal(await js('ai.asFeedback()'), '', '保存成功后提示清除');
     await js(`ai.asCommit('gatewayBaseUrl', ' https://llm.example.test/v1 '); void 0;`);
     await waitFor('ai.as.gatewayBaseUrl === "https://llm.example.test/v1"');
@@ -696,6 +706,48 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await waitFor('ai.as.dotDiameter === 56 && ai.as.idleSeconds === 30');
     assert.deepEqual(await js('ai.asPatches()'), [{ idleSeconds: 30 }, { dotDiameter: 56 }]);
     await waitFor('ai.bridge.closeModal(ai.overlay).status === "closed"');
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('AI助手：浮窗颜色——调色盘拖动时即时保存（排队合并，只提交最新的颜色），关闭调色盘不重复提交；【恢复默认】保存空值，默认色时不显示', async () => {
+    await setup({ assistant: {}, hold: ['as.saveSettings'] });
+    const pick = (value, type = 'input') => js(`{ const input = ai.asField('color'); input.value = ${JSON.stringify(value)};
+      input.dispatchEvent(new Event(${JSON.stringify(type)}, { bubbles: true })); } void 0;`);
+    await pick('#112233');
+    await pick('#445566');
+    await pick('#778899');
+    await settle();
+    assert.equal(await js('ai.count("as.saveSettings")'), 1, '第一种颜色保存中，后面的排队合并');
+    assert.equal(await js(`ai.q('[data-action="ai-assistant-reset-color"]').hidden`), false, '有待保存的新颜色时显示【恢复默认】');
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'blocked', '保存未完成时设置不能关闭');
+    await js('ai.hold["as.saveSettings"].resolve(); void 0;');
+    await waitFor('ai.as.color === "#778899"');
+    await pick('#778899', 'change');
+    await settle();
+    assert.deepEqual(await js('ai.asPatches()'), [{ color: '#112233' }, { color: '#778899' }], '关闭调色盘时颜色没变，不再提交');
+    assert.equal(await js('ai.asField("color").value'), '#778899');
+    await js(`ai.q('[data-action="ai-assistant-reset-color"]').click(); void 0;`);
+    await waitFor('ai.as.color === "#ffffff"');
+    assert.deepEqual(await js('ai.asPatches().at(-1)'), { color: '' }, '恢复默认保存空值');
+    await waitFor(`ai.q('[data-action="ai-assistant-reset-color"]').hidden === true`);
+    assert.equal(await js('ai.asField("color").value'), '#ffffff');
+    // 主进程拒绝（如颜色无效）：在色块旁提醒，已保存的颜色不变
+    await js(`ai.asResults.saveSettings.push({ status: 'error', field: 'color', message: '颜色无效' }); void 0;`);
+    await pick('#010203');
+    await waitFor(`ai.asBubble('color') === '颜色无效'`);
+    await waitFor('ai.asField("color").value === "#ffffff"');
+    // 保存中把颜色拖走又拖回来：排队的就是正在保存的颜色，保存成功后不再重复写
+    await js('ai.hold["as.saveSettings"] = ai.defer(); void 0;');
+    const before = await js('ai.count("as.saveSettings")');
+    await pick('#0a0b0c');
+    await pick('#0d0e0f');
+    await pick('#0a0b0c');
+    await settle();
+    await js('ai.hold["as.saveSettings"].resolve(); void 0;');
+    await waitFor('ai.as.color === "#0a0b0c"');
+    await settle();
+    assert.deepEqual(await js(`ai.asPatches().slice(${before})`), [{ color: '#0a0b0c' }], '只写一次');
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'closed', '没有待保存的颜色，设置可以关闭');
     assert.deepEqual(await js('__testErrors'), []);
   });
 

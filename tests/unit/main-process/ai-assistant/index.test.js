@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createAiAssistant } = require('../../../../src/main-process/ai-assistant');
 const { KEYS } = require('../../../../src/main-process/ai-assistant/settings');
+const { themeForColor } = require('../../../../src/main-process/ai-assistant/appearance');
 
 const API_KEY = 'sk-unit-test-secret-000111';
 
@@ -26,7 +27,8 @@ function createHarness({
   const state = {
     background, runtime, showError, values, writes: [], activity: 0, stateChanges: 0, logs: [], quitting: false, quitPending: false,
     setSettingError: null, getSettingError: null,
-    window: { alive: false, shows: 0, destroys: 0, sent: [], layouts: [], drags: [], refreshes: 0, options: null }
+    window: { alive: false, shows: 0, destroys: 0, sent: [], layouts: [], drags: [], refreshes: 0, options: null },
+    history: { alive: false, shows: 0, destroys: 0, sent: [], options: null, showError: null }
   };
   const database = {
     getSetting: (key) => {
@@ -52,6 +54,7 @@ function createHarness({
     database,
     secretStore,
     floatWindowOptions: { htmlPath: '/app/assistant.html' },
+    historyWindowOptions: { htmlPath: '/app/history.html', preloadPath: '/app/history-preload.js' },
     runtimeAllowed: () => state.runtime,
     isBackgroundActive: () => state.background,
     getWorkingDirectory: () => workdir,
@@ -76,7 +79,17 @@ function createHarness({
         applyLayout: (request) => { state.window.layouts.push(request); return true; },
         drag: (request) => { state.window.drags.push(request); return true; },
         refresh: () => { state.window.refreshes += 1; return true; },
-        describe: () => ({ type: 'layout', mode: 'dot', direction: 'left', dotDiameter: options.getSizes().dotDiameter, capsuleWidth: options.getSizes().capsuleWidth, maxReplyHeight: 500, shadowMargin: 12, replyGap: 8 })
+        describe: () => ({ type: 'layout', mode: 'dot', direction: 'left', dotDiameter: options.getSizes().dotDiameter, capsuleWidth: options.getSizes().capsuleWidth, maxReplyHeight: 500, shadowMargin: 12, replyGap: 8 }),
+        workArea: () => (state.window.alive ? { x: 0, y: 0, width: 1440, height: 860 } : null)
+      };
+    },
+    createHistoryWindowImpl: (options) => {
+      state.history.options = options;
+      return {
+        show: () => { if (state.history.showError) throw state.history.showError; state.history.alive = true; state.history.shows += 1; return true; },
+        destroy: () => { state.history.alive = false; state.history.destroys += 1; },
+        isAlive: () => state.history.alive,
+        send: (event) => { if (!state.history.alive) return false; state.history.sent.push(event); return true; }
       };
     }
   });
@@ -88,8 +101,9 @@ test('默认未启用；设置页读到的内容不含 API Key（明文或密文
   const settings = assistant.getSettings();
   assert.equal(settings.status, 'success');
   assert.deepEqual(
-    [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.provider, settings.backgroundActive, settings.encryptionAvailable],
-    [false, 20, 48, 420, 'workbuddy', true, true]
+    [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.replyHeight, settings.color, settings.defaultColor,
+      settings.provider, settings.backgroundActive, settings.encryptionAvailable],
+    [false, 20, 48, 280, 320, '#ffffff', '#ffffff', 'workbuddy', true, true]
   );
   assert.equal(settings.hasGatewayApiKey, true);
   const serialized = JSON.stringify(settings);
@@ -224,7 +238,8 @@ test('浮窗配置含尺寸与缩回时间；缩回只清对话，窗口由页�
   const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1', [KEYS.idleSeconds]: '35' } });
   assistant.start();
   const config = assistant.getWindowConfig();
-  assert.deepEqual([config.type, config.idleSeconds, config.dotDiameter, config.capsuleWidth, config.generating], ['config', 35, 48, 420, false]);
+  assert.deepEqual([config.type, config.idleSeconds, config.dotDiameter, config.capsuleWidth, config.generating], ['config', 35, 48, 280, false]);
+  assert.deepEqual(config.theme, themeForColor('#ffffff'), '配色随配置一起给页面');
   assistant.applyWindowLayout({ mode: 'capsule' });
   assistant.dragWindow({ phase: 'start' });
   assistant.collapseWindow();
@@ -592,7 +607,7 @@ test('浮窗页面加载完成时把缩回时间直接推过去', () => {
   assistant.start();
   state.window.alive = true;
   state.window.options.onPageLoaded();
-  assert.deepEqual(state.window.sent.at(-1), { type: 'config', idleSeconds: 600 });
+  assert.deepEqual(state.window.sent.at(-1), { type: 'config', idleSeconds: 600, theme: themeForColor('#ffffff') });
 });
 
 test('WorkBuddy：停止后命令行还没退出就退出应用——仍在收尾的那一轮也被当场强制结束', posixOnly, async (t) => {
@@ -723,4 +738,118 @@ test('【新建会话】或换接入配置时主库写不进去：报告失败�
   // 写得进去时：清空指定会话并清掉对话
   assert.equal(assistant.newSession().workbuddySessionId, '');
   assert.equal(state.window.sent.some((event) => event.type === 'reset'), true);
+});
+
+// ---- v3.2.27：右键菜单、聊天记录、对话框高度与浮窗颜色 ----
+
+function gatewayHarness(replies = ['答']) {
+  const fetchImpl = async () => sseResponse(replies);
+  const harness = createHarness({
+    stored: { [KEYS.enabled]: '1', [KEYS.provider]: 'gateway', [KEYS.gatewayBaseUrl]: 'https://a.example.test/v1', [KEYS.gatewayModel]: 'corp-gpt' },
+    fetchImpl
+  });
+  harness.assistant.setGatewayApiKey(API_KEY);
+  harness.assistant.start();
+  return harness;
+}
+
+test('右键菜单只有【聊天记录】【关闭】：前者打开聊天记录窗口，后者与托盘取消勾选相同（写库、收起浮窗、刷新托盘）', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  const menu = state.window.options.contextMenu();
+  assert.deepEqual(menu.map((item) => item.label), ['聊天记录', '关闭']);
+  menu[0].click();
+  assert.equal(state.history.shows, 1);
+  // 聊天记录窗口在浮窗所在屏幕居中
+  assert.deepEqual(state.history.options.getWorkArea(), { x: 0, y: 0, width: 1440, height: 860 });
+  assert.equal(state.history.options.htmlPath, '/app/history.html');
+  const changes = state.stateChanges;
+  state.window.options.contextMenu()[1].click();
+  assert.equal(state.values.get(KEYS.enabled), '0');
+  assert.equal(state.window.alive, false);
+  assert.equal(state.stateChanges, changes + 1);
+  assert.deepEqual(assistant.getMenuState(), { checked: false, available: true });
+  assert.equal(state.history.alive, true, '已打开的聊天记录窗口不跟着关');
+});
+
+test('右键【关闭】写库失败：保持启用、浮窗不动，只记日志；【聊天记录】打不开也只记日志', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  state.setSettingError = Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+  assert.doesNotThrow(() => state.window.options.contextMenu()[1].click());
+  assert.equal(state.values.get(KEYS.enabled), '1');
+  assert.equal(state.window.alive, true);
+  assert.equal(state.logs.some((entry) => entry.message === 'AI助手未能关闭'), true);
+  state.history.showError = new Error('no window');
+  assert.doesNotThrow(() => state.window.options.contextMenu()[0].click());
+  assert.equal(state.logs.some((entry) => entry.message === 'AI助手聊天记录未能打开'), true);
+  state.history.options.onLoadFailed();
+  assert.deepEqual(state.logs.at(-1).details, ['HISTORY_WINDOW_LOAD_FAILED']);
+});
+
+test('聊天记录：本次运行内的问答跨缩回保留、按缩回分段，并推给已打开的聊天记录窗口；发给模型的历史照旧缩回即清', async () => {
+  const { assistant, state } = gatewayHarness(['好的']);
+  assistant.sendMessage('第一段的问题');
+  await waitForTurnEnd(state, 1);
+  assistant.collapseWindow();
+  state.window.options.contextMenu()[0].click();
+  // 窗口加载完成时由窗口模块推快照；这里直接取快照
+  const first = state.history.options.getSnapshot();
+  assert.deepEqual(first.entries.map((entry) => [entry.id, entry.conversationId, entry.question, entry.answer, entry.status]), [
+    [1, 1, '第一段的问题', '好的', 'completed']
+  ]);
+  assert.equal(first.truncated, false);
+  assistant.sendMessage('第二段的问题');
+  await waitForTurnEnd(state, 2);
+  const pushed = state.history.sent.filter((event) => event.type === 'upsert').map((event) => [event.entry.id, event.entry.conversationId, event.entry.status]);
+  assert.deepEqual(pushed, [[2, 2, 'pending'], [2, 2, 'completed']], '缩回后另起一段，变化逐条推送');
+  // 换接入上下文也另起一段
+  assistant.saveSettings({ gatewayBaseUrl: 'https://b.example.test/v1' });
+  assistant.setGatewayApiKey(API_KEY);
+  assistant.sendMessage('第三段的问题');
+  await waitForTurnEnd(state, 3);
+  assert.deepEqual(state.history.options.getSnapshot().entries.map((entry) => entry.conversationId), [1, 2, 3]);
+});
+
+test('聊天记录只在内存：问答原文不写主库、不进日志、不出现在设置页读到的内容里', async () => {
+  const { assistant, state } = gatewayHarness(['机密回复内容-甲乙丙']);
+  assistant.sendMessage('机密问题内容-丁戊己');
+  await waitForTurnEnd(state, 1);
+  assistant.collapseWindow();
+  const leaked = (text) => [...state.values.values()].some((value) => String(value).includes(text))
+    || JSON.stringify(state.logs).includes(text)
+    || JSON.stringify(assistant.getSettings()).includes(text);
+  assert.equal(leaked('机密问题内容-丁戊己'), false);
+  assert.equal(leaked('机密回复内容-甲乙丙'), false);
+  assert.equal(state.history.options.getSnapshot().entries[0].question, '机密问题内容-丁戊己', '内存里有');
+});
+
+test('保存对话框高度重新摆放浮窗；保存颜色即时下发配色（与缩回时间同一次保存时合成一条）；非法颜色不写库', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  const saved = assistant.saveSettings({ replyHeight: 480 });
+  assert.deepEqual([saved.status, saved.replyHeight], ['success', 480]);
+  assert.equal(state.window.refreshes, 1);
+  assert.equal(state.window.options.getSizes().replyHeight, 480);
+  assistant.saveSettings({ color: '#1E293B' });
+  assert.deepEqual(state.window.sent.at(-1), { type: 'config', theme: themeForColor('#1e293b') });
+  assert.equal(state.window.sent.at(-1).theme.scheme, 'dark');
+  assert.equal(state.window.refreshes, 1, '只改颜色不重新摆放');
+  assistant.saveSettings({ idleSeconds: 30, color: '' });
+  assert.deepEqual(state.window.sent.at(-1), { type: 'config', idleSeconds: 30, theme: themeForColor('#ffffff') });
+  const before = state.window.sent.length;
+  const invalid = assistant.saveSettings({ color: 'red' });
+  assert.deepEqual([invalid.status, invalid.field], ['error', 'color']);
+  assert.equal(state.window.sent.length, before);
+  assert.equal(assistant.getWindowConfig().theme.color, '#ffffff');
+});
+
+test('退出清理同时销毁聊天记录窗口（否则主窗口关闭后应用不退出）', () => {
+  const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
+  assistant.start();
+  state.window.options.contextMenu()[0].click();
+  assistant.dispose();
+  assert.equal(state.history.alive, false);
+  assert.equal(state.history.destroys, 1);
+  assert.equal(state.window.alive, false);
 });

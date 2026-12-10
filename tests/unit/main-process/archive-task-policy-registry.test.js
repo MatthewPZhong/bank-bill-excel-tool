@@ -33,6 +33,7 @@ const {
 const MAIN_PATH = path.join(__dirname, '..', '..', '..', 'src', 'main.js');
 const PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'preload.js');
 const ASSISTANT_PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'assistant', 'preload.js');
+const ASSISTANT_HISTORY_PRELOAD_PATH = path.join(__dirname, '..', '..', '..', 'src', 'assistant', 'history-preload.js');
 const CONTROLLED_HELPERS = new Set([
   'trackedIpcHandle',
   'businessIpcHandle',
@@ -148,6 +149,8 @@ test('preload 与 main 的业务和只读入口精确相等', () => {
     'assistant-window:send'
   ]);
   assert.deepEqual(mainPreload.filter((channel) => assistantPreload.includes(channel)), []);
+  // v3.2.27：AI助手【聊天记录】窗口只订阅主进程推送，不调用任何 handle 通道
+  assert.deepEqual(literalInvocations(ASSISTANT_HISTORY_PRELOAD_PATH, 'ipcRenderer', 'invoke'), []);
   assert.deepEqual(
     [...mainPreload, ...assistantPreload].sort(),
     [...new Set(mainIpcInventory().map((item) => item.channel))].sort()

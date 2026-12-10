@@ -19,7 +19,8 @@ class FakeWindow extends EventEmitter {
     this.backgroundColors = [];
     this.allWorkspaces = null;
     this.webContents = Object.assign(new EventEmitter(), {
-      sent: [], destroyed: false, isDestroyed: () => this.webContents.destroyed, send: (channel, payload) => this.webContents.sent.push([channel, payload])
+      sent: [], destroyed: false, isDestroyed: () => this.webContents.destroyed, send: (channel, payload) => this.webContents.sent.push([channel, payload]),
+      openHandler: null, setWindowOpenHandler: (handler) => { this.webContents.openHandler = handler; }
     });
   }
   isDestroyed() { return this.destroyed; }
@@ -38,9 +39,12 @@ class FakeWindow extends EventEmitter {
   destroy() { if (this.destroyed) return; this.destroyed = true; this.webContents.destroyed = true; this.emit('closed'); }
 }
 
-function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiameter: 48, capsuleWidth: 420 }, platform = 'win32', loadResult } = {}) {
+function createHarness({
+  saved = null, displays = [PRIMARY], sizes = { dotDiameter: 48, capsuleWidth: 420, replyHeight: 320 }, platform = 'win32', loadResult,
+  contextMenu = () => [{ label: '聊天记录' }, { label: '关闭' }]
+} = {}) {
   const screen = new EventEmitter();
-  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [], quitting: false, loadFailures: 0, pageLoads: 0 };
+  const state = { displays, sizes: { ...sizes }, saved, savedCalls: [], closed: 0, windows: [], quitting: false, loadFailures: 0, pageLoads: 0, popups: [] };
   screen.getAllDisplays = () => state.displays.map((workArea) => ({ workArea }));
   screen.getPrimaryDisplay = () => ({ workArea: state.displays[0] });
   const floatWindow = createFloatWindow({
@@ -60,7 +64,9 @@ function createHarness({ saved = null, displays = [PRIMARY], sizes = { dotDiamet
     isQuitting: () => state.quitting,
     onLoadFailed: () => { state.loadFailures += 1; },
     onPageLoaded: () => { state.pageLoads += 1; },
-    onClosed: () => { state.closed += 1; }
+    onClosed: () => { state.closed += 1; },
+    contextMenu,
+    popupMenu: (template, window) => { state.popups.push({ template, window }); }
   });
   return { floatWindow, screen, state, current: () => state.windows.at(-1) };
 }
@@ -127,9 +133,10 @@ test('展开为胶囊：靠右时向左延伸，圆点右缘不动；形态变�
   assert.equal(window.bounds.width, 420 + 24);
   assert.equal(window.bounds.height, 72);
   assert.equal(window.bounds.x + window.bounds.width, dotRight);
+  // 设置的对话框高度与所在屏幕放得下的最大高度（工作区高 − 圆点 − 间隔）一起告诉页面
   assert.deepEqual(layoutEvents(window), [{
     type: 'layout', mode: 'capsule', direction: 'left', dotDiameter: 48, capsuleWidth: 420,
-    maxReplyHeight: Math.floor(860 * 0.6), shadowMargin: 12, replyGap: 8
+    replyHeight: 320, maxReplyHeight: 860 - 48 - 8, shadowMargin: 12, replyGap: 8
   }]);
   // 靠左时向右延伸，圆点左缘不动
   const left = createHarness({ saved: { x: 100, y: 400 } });
@@ -149,9 +156,10 @@ test('回复区：按页面报的高度向下延伸，同一形态下只调高�
   floatWindow.applyLayout({ mode: 'reply', replyHeight: 300 });
   assert.equal(window.bounds.height, 48 + 8 + 300 + 24);
   assert.deepEqual(layoutEvents(window).map((event) => event.mode), ['capsule', 'reply'], '只在形态变化时通知');
-  // 超过上限按上限
+  // 超过屏幕放得下的高度：画出来的部分正好占满工作区高度
   floatWindow.applyLayout({ mode: 'reply', replyHeight: 5000 });
-  assert.equal(window.bounds.height, 48 + 8 + Math.floor(860 * 0.6) + 24);
+  assert.equal(window.bounds.height, 860 + 24);
+  assert.equal(window.bounds.y, -12);
   // 靠近底部：上移到回复区底边不超出工作区（窗口四周 12 的阴影边距可以探出）
   const low = createHarness();
   low.floatWindow.show();
@@ -342,4 +350,53 @@ test('页面进程异常结束（崩溃、被系统结束）：销毁窗口并�
   window.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
   assert.equal(crashed.state.loadFailures, 1);
   assert.deepEqual(failures, []);
+});
+
+test('右键（v3.2.27）：不出浏览器自带菜单，弹出调用方给的菜单；没有菜单、菜单为空或出错时什么也不弹', () => {
+  const { floatWindow, current, state } = createHarness();
+  floatWindow.show();
+  const window = current();
+  const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  window.webContents.emit('context-menu', event, { x: 10, y: 10 });
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(state.popups.length, 1);
+  assert.deepEqual(state.popups[0].template.map((item) => item.label), ['聊天记录', '关闭']);
+  assert.equal(state.popups[0].window, window, '菜单弹在浮窗上');
+
+  for (const contextMenu of [() => [], () => null, () => { throw new Error('boom'); }, null]) {
+    const other = createHarness({ contextMenu });
+    other.floatWindow.show();
+    const otherEvent = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    assert.doesNotThrow(() => other.current().webContents.emit('context-menu', otherEvent, {}));
+    assert.equal(otherEvent.defaultPrevented, true);
+    assert.deepEqual(other.state.popups, []);
+  }
+
+  // 已销毁的旧窗口迟到的右键不弹
+  floatWindow.destroy();
+  window.webContents.emit('context-menu', { preventDefault() {} }, {});
+  assert.equal(state.popups.length, 1);
+});
+
+test('浮窗只显示自己的页面（v3.2.27）：拖入链接等导航被拦下，打开新窗口一律拒绝', () => {
+  const { floatWindow, current } = createHarness();
+  floatWindow.show();
+  const window = current();
+  const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  window.webContents.emit('will-navigate', event, 'https://example.com/');
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(typeof window.webContents.openHandler, 'function');
+  assert.deepEqual(window.webContents.openHandler({ url: 'https://example.com/' }), { action: 'deny' });
+});
+
+test('workArea（v3.2.27）：浮窗显示时给出圆点所在屏幕工作区的副本，没显示或已销毁时为 null', () => {
+  const { floatWindow } = createHarness({ saved: { x: 2000, y: 300 }, displays: [PRIMARY, SECOND] });
+  assert.equal(floatWindow.workArea(), null);
+  floatWindow.show();
+  const area = floatWindow.workArea();
+  assert.deepEqual(area, SECOND);
+  area.width = 1;
+  assert.deepEqual(floatWindow.workArea(), SECOND, '返回副本，改它不影响浮窗');
+  floatWindow.destroy();
+  assert.equal(floatWindow.workArea(), null);
 });
