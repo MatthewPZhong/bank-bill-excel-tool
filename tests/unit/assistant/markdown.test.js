@@ -427,6 +427,25 @@ test('行内：短地址带超长标题、地址里的括号恰在扫描上限�
   assert.ok(Date.now() - started < 1000);
 });
 
+// release/v3.2.27 集成审查第 5 轮 P2：图片地址在左括号的下一行、标题与右括号再各自另起一行（CommonMark 允许段内换行）：与写在
+//   同一行时一样只显示替代文字，流式出字的每个前缀都不露出地址。P3：链接文字里很多没闭合的 *word、只在段尾有一个结束符时，
+//   强调的结束符只在链接文字里找，不每次扫到段尾
+test('行内：左括号后换行的图片地址只显示替代文字；链接文字里没闭合的强调不扫到段尾', () => {
+  const multiLine = '见![图](\nhttps://example.com/pic.png\n"说明"\n)后文';
+  assert.deepEqual(parseInline(multiLine), parseInline('见![图](https://example.com/pic.png "说明")后文'));
+  for (let length = '见![图]('.length; length < multiLine.length; length += 1) {
+    const tokens = parseInline(multiLine.slice(0, length));
+    assert.equal(tokens.some((token) => token.type !== 'image' && JSON.stringify(token).includes('example')), false, String(length));
+  }
+  assert.deepEqual(parseInline('[文字](\n  https://example.com/a\n)').map((token) => [token.type, token.href]), [['link', 'https://example.com/a']]);
+  const links = `${Array.from({ length: 14000 }, () => '[a *w](u)').join(' ')} x*`;
+  const started = Date.now();
+  const tokens = parseInline(links);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(tokens.length, 28000);
+  assert.deepEqual(tokens[0], { type: 'link', href: 'u', children: [{ type: 'text', text: 'a *w' }] });
+});
+
 // ---- 建节点 ----
 
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {

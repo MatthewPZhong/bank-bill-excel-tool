@@ -269,6 +269,21 @@ function parent() {
       XLSX.writeFile(workbook, files[2]);
       steps.push({ id: 'mergedCurrency', files });
     }
+    // ㉒ 网页表格里一笔入账的备注格带 Excel 的公式属性（x:fmla）：整行原文无法逐格核对，按读取层的原因说明，不说成文字编码
+    //   （release/v3.2.27 集成审查第 5 轮 P2）
+    dualGroup('天');
+    {
+      const files = three('天');
+      const htmlPath = path.join(path.dirname(files[2]), '天全.xls');
+      const H01 = D01.replaceAll('-', '');
+      const htmlRows = [headersOf('天', '全'), ...FULL.map((cells) => [H01, ...cells.slice(1)]), [H01, 'USD', 5, '', 1105, '入账', '']];
+      const body = htmlRows.map((cells, rowIndex) => `<tr>${cells.map((value, columnIndex) => (
+        rowIndex === htmlRows.length - 1 && columnIndex === cells.length - 1 ? '<td x:fmla="=1+1">2</td>' : `<td>${String(value)}</td>`
+      )).join('')}</tr>`).join('');
+      fs.writeFileSync(htmlPath, `<html><head><meta charset="utf-8"></head><body><table>${body}</table></body></html>`);
+      fs.rmSync(files[2]);
+      steps.push({ id: 'htmlFormula', files: [files[0], files[1], htmlPath] });
+    }
 
     // ⑪ 余额管理里没有上一日余额：导入后先补录
     dualGroup('癸', null);
@@ -450,6 +465,15 @@ function parent() {
     check(/银行文件「亥全\.xlsx」第 7 行的账号或币种单元格在合并单元格、没有计算结果的数组公式区域里/.test(reportOf('mergedCurrency'))
       && /请取消合并、在每一行填上值/.test(reportOf('mergedCurrency')), '㉑ 报错文件按原因写明行号与处置', reportOf('mergedCurrency'));
     check(!/Excel 错误值/.test(reportOf('mergedCurrency')), '㉑ 不说成 Excel 错误值', reportOf('mergedCurrency'));
+
+    // ㉒ 网页表格的行里有公式：报错文件按读取层的原因写明行号与处置
+    equal(of('htmlFormula').status, 'warning', '㉒ 网页表格的行里有公式：状态为有提示');
+    check(/1 天银行文件里有单元格的值无法确认，未核对/.test(of('htmlFormula').message)
+      && /1 份银行文件有内容没有读取或无法确认，未核对这部分/.test(of('htmlFormula').message), '㉒ 这一天记无法核对，提示有内容无法确认',
+    of('htmlFormula').message);
+    check(/银行文件「天全\.xls」第 6 行含网页表格里的公式，或单元格的原文无法逐格核对/.test(reportOf('htmlFormula'))
+      && /请用 Excel 打开后另存为 xlsx 再重新导入/.test(reportOf('htmlFormula')), '㉒ 报错文件按原因写明行号与处置', reportOf('htmlFormula'));
+    check(!/文字编码/.test(reportOf('htmlFormula')), '㉒ 不说成文字编码问题', reportOf('htmlFormula'));
 
     // ⑲ 标准四行汇总表尾
     equal(of('summaryTail').status, 'success', '⑲ 标准的四行汇总表尾：不算没读到的内容，成功');

@@ -13748,7 +13748,7 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
     detailLines.push(`银行文件「${fileName}」${listRows(backfillSkipped)}因跨 Sheet 回填未能回填而跳过（原因见本次导入的回填提示），没有参与核对`);
   }
   if (unreadableRows.length) {
-    // 按类别分别写原因与处置（release/v3.2.27 集成审查第 1、4 轮）：只写行号，不写单元格的值（账号原值不进活动日志）
+    // 按类别分别写原因与处置（release/v3.2.27 集成审查第 1、4、5 轮）：只写行号，不写单元格的值（账号原值不进活动日志）
     const reasons = rows.rawSourceTextUnreadableRowReasons || { cell: unreadableRows };
     const reasonRows = (key) => (Array.isArray(reasons[key]) ? reasons[key] : []);
     if (reasonRows('cell').length) {
@@ -13756,8 +13756,8 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
         + '无法确认这些行的发生额、账号或日期；请修正这些单元格后重新导入');
     }
     if (reasonRows('encoding').length) {
-      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('encoding'))}的账号、币种、日期或发生额的单元格原文无法确认`
-        + '（文字编码无法识别或无法确认、读取时解码有误等），无法确认这些行的值；请把文件另存为 xlsx 后重新导入');
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('encoding'))}的账号、币种、日期、发生额或决定收支的条件列的单元格`
+        + '原文无法确认（文字编码无法识别或无法确认、读取时解码有误等），无法确认这些行的值；请把文件另存为 xlsx 后重新导入');
     }
     if (reasonRows('accountDisplay').length) {
       detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('accountDisplay'))}的账号单元格是数值，按数字格式显示的账号与数值不同`
@@ -13766,6 +13766,10 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
     if (reasonRows('merged').length) {
       detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('merged'))}的账号或币种单元格在合并单元格、没有计算结果的数组公式区域里，`
         + '或工作表的写法无法核对、读出来是空白，无法确认这些行的值；请取消合并、在每一行填上值（或用 Excel 打开另存）后重新导入');
+    }
+    if (reasonRows('row').length) {
+      detailLines.push(`银行文件「${fileName}」${listRows(reasonRows('row'))}含网页表格里的公式，或单元格的原文无法逐格核对，`
+        + '无法确认这些行的账号、币种、日期或发生额；请用 Excel 打开后另存为 xlsx 再重新导入');
     }
   }
   return { detailLines };

@@ -344,18 +344,20 @@ test('银行文件没有读完整时找不到相等的余额记未比，不判�
   assert.equal(buildDualTemplateCheckWarning({ check: mixed }).summary, '余额校验：1 天发生额不一致；1 天未比余额');
 });
 
-test('只有余额的银行行缺账号或日期：计数提示，找不到相等的余额时记未比；摘要的账户数只算有一致日的账户', () => {
+test('只有余额的银行行缺账号、币种或日期：计数提示，找不到相等的余额时记未比；摘要的账户数只算有一致日的账户', () => {
   const seeds = [{ merchantId: 'ACC1', currency: 'USD', billDate: '2026-12-01', endBalance: 200, generationMethod: '通过发生额计算' }];
   const check = runDualTemplateCheck({
-    bankRows: rows(row('ACC1', 'USD', '2026-12-01', '10', '', '100'), row('ACC1', 'USD', '', '', '', '200'), row('', 'USD', '2026-12-01', '', '', '300')),
+    // 第 4 行有账号、日期，只缺币种（release/v3.2.27 集成审查第 5 轮 P2：提示里要写到币种）
+    bankRows: rows(row('ACC1', 'USD', '2026-12-01', '10', '', '100'), row('ACC1', 'USD', '', '', '', '200'), row('', 'USD', '2026-12-01', '', '', '300'),
+      row('ACC1', '', '2026-12-01', '', '', '400')),
     detailRows: rows(row('ACC1', 'USD', '2026-12-01', '10')),
     balanceSeeds: seeds
   });
-  assert.equal(check.bankBalanceRowsUnattributed, 2);
+  assert.equal(check.bankBalanceRowsUnattributed, 3);
   assert.deepEqual([check.items[0].balance.status, check.items[0].balance.reason], ['skipped', 'bank-file-incomplete']);
   const warning = buildDualTemplateCheckWarning({ check });
   assert.equal(warning.level, 'warning');
-  assert.match(warning.summary, /银行文件有 2 行只有余额、账号或账单日期为空，其中的余额未参与核对/);
+  assert.match(warning.summary, /银行文件有 3 行只有余额，且账号、币种或账单日期为空（或日期无效），其中的余额未参与核对/);
 
   // 账户 B 唯一的一天无法核对：不算进“一致”的账户数
   const partial = runDualTemplateCheck({

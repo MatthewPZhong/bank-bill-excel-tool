@@ -557,7 +557,9 @@ function buildMappedRows({
       return masked;
     });
   };
-  const amountSourceFields = collectAmountSourceFields();
+  // 发生额取值的映射与字段、决定计入哪一方的条件字段（明细+余额账单核对逐行判断实际查看的源单元格用，见 collectAmountSourceFields）
+  const amountValueSources = [];
+  const amountSourceFields = collectAmountSourceFields(amountValueSources);
   if (Array.isArray(sourceLongIntegerReadValues)) {
     const amountColumns = new Set();
     sourceHeaders.forEach((header, index) => {
@@ -584,8 +586,12 @@ function buildMappedRows({
   //     或 Credit / Debit 映射（含逻辑取值的候补字段、特征值的源字段），三者按优先级只取生效的一种；
   //   - 拆分：逐行按实际的发生额分支——费用账单公式字段、按正负号拆分的字段、按字段区分发生额的规则字段，
   //     或该行的收入（费用账单行除外）/ 支出字段
-  function collectAmountSourceFields() {
+  // valueSources 另记发生额（不含余额）取值的来源，供明细+余额账单核对逐行按取值顺序判断实际查看的源单元格（release/v3.2.27
+  //   集成审查第 5 轮）：{ mapping } 为映射值（含逻辑取值、特征值），{ field } 为直接读取的源字段，另含决定这一行是否计入、
+  //   计入哪一方的条件字段（按字段区分发生额的条件、拆分的「根据字段值过滤账单」字段）；条件字段不进返回的字段集合
+  function collectAmountSourceFields(valueSources = []) {
     const fields = new Set();
+    const noteValueField = (field) => valueSources.push({ field });
     // 映射 token、按 readSourceCell 读取的拆分设置字段：以固定值前缀开头的是固定值，不是源列
     const addField = (field) => {
       const normalized = normalizeCell(field);
@@ -624,16 +630,30 @@ function buildMappedRows({
       addMapping((mappingByField || {}).Balance);
     }
     if (balanceFromStatementColumn && billSplitEnabled && !billSplitReuseModuleMapping) addMapping(billSplitMappingByField.Balance);
+    const addAmountMapping = (mappingValue) => {
+      valueSources.push({ mapping: mappingValue });
+      addMapping(mappingValue);
+    };
+    const addAmountField = (field) => {
+      noteValueField(field);
+      addField(field);
+    };
     if (!billSplitEnabled || billSplitRowFilterRules) {
       if (amountSplitEnabled) {
-        amountSplitRules.forEach((rule) => addSourceField(rule && rule.mappedField));
+        amountSplitRules.forEach((rule) => {
+          addSourceField(rule && rule.mappedField);
+          noteValueField(rule && rule.mappedField);
+          noteValueField(rule && rule.conditionField);
+        });
       } else if (signedAmountSourceField) {
-        addMapping(signedAmountSourceField);
+        addAmountMapping(signedAmountSourceField);
       } else {
-        addMapping((mappingByField || {})['Credit Amount']);
-        addMapping((mappingByField || {})['Debit Amount']);
+        addAmountMapping((mappingByField || {})['Credit Amount']);
+        addAmountMapping((mappingByField || {})['Debit Amount']);
       }
     }
+    // 拆分的「根据字段值过滤账单」决定这一行走拆分还是主映射，发生额随之不同
+    if (billSplitRowFilterRules) collectBillSplitRowFilterFields(billSplitRowFilterRules).forEach(noteValueField);
     // 拆分行逐行按 expandBillSplitForRow 的发生额分支取字段（两处须同步）；拆分设置的字段都按 readSourceCell 读取
     const hasSignedTargets = billSplitSignedTargetSeqNos.length > 0;
     const hasByFieldTargets = billSplitByFieldTargetSeqNos.length > 0;
@@ -643,21 +663,22 @@ function buildMappedRows({
     const addBillSplitRuleFields = (debitOnly) => billSplitAmountRules.forEach((rule) => {
       const targetField = normalizeCell(rule && rule.targetField);
       if (targetField !== 'Debit Amount' && (debitOnly || targetField !== 'Credit Amount')) return;
-      addField(rule.mappedField || (fallbackRule ? fallbackRule.mappedField : ''));
+      addAmountField(rule.mappedField || (fallbackRule ? fallbackRule.mappedField : ''));
+      noteValueField(rule.conditionField);
     });
     billSplitRows.forEach((row) => {
       if (row.isFeeBill && billSplitFeeFormula) {
-        billSplitFeeFormula.forEach((item) => addField(item && item.field));
+        billSplitFeeFormula.forEach((item) => addAmountField(item && item.field));
       } else if (hasSignedTargets && billSplitSignedTargetSeqNos.includes(row.seqNo) && billSplitSignedField) {
-        addField(billSplitSignedField);
+        addAmountField(billSplitSignedField);
       } else if (hasByFieldTargets && billSplitByFieldTargetSeqNos.includes(row.seqNo) && billSplitAmountRules.length) {
         addBillSplitRuleFields(row.isFeeBill);
       } else if ((billSplitSignedField || billSplitAmountRules.length) && !hasSignedTargets && !hasByFieldTargets) {
-        if (billSplitSignedField) addField(billSplitSignedField);
+        if (billSplitSignedField) addAmountField(billSplitSignedField);
         else addBillSplitRuleFields(row.isFeeBill);
       } else {
-        if (!row.isFeeBill) addField(row.creditSourceField);
-        addField(row.debitSourceField);
+        if (!row.isFeeBill) addAmountField(row.creditSourceField);
+        addAmountField(row.debitSourceField);
       }
     });
     return fields;
@@ -1176,6 +1197,8 @@ function buildMappedRows({
     const rowMarks = rawSourceTextMarks instanceof Map ? rawSourceTextMarks.get(sourceRowNumber) : null;
     const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : undefined;
     const hasMark = Boolean(mark && typeof mark === 'object');
+    // 取到的值里有替换字符（解码有损，含 ="…" 解包后的文本常量）：读到的不一定是银行写的余额（release/v3.2.27 集成审查第 5 轮）
+    if (typeof value === 'string' && value.includes('\uFFFD')) return RAW_SOURCE_TEXT_UNVERIFIED;
     if (!textInferredValues) {
       // Excel 错误值、没有计算结果的公式读出来是空白：单元格有内容但值无法确认，不当成没有余额
       if (hasMark && mark.excelError !== undefined) return RAW_SOURCE_TEXT_UNVERIFIED;
@@ -2695,22 +2718,25 @@ function buildMappedRows({
     // 读不出、无法确认的数据行，按类别（不含单元格的值，供提示与报错文件分别说明）：
     //   cell：模板列范围内（rawSourceTextField 那一列除外，它逐格处理）有 Excel 错误值、没有计算结果的公式（读出来是空白，
     //     收入是 #N/A 的行被当成没有发生额），或文本型工作簿里按原文是公式的格；
-    //   merged / encoding / accountDisplay：账号、币种实际取用的源单元格无法确认（见下），发生额、日期取用的源单元格原文无法确认
-    //     记 encoding。由调用方所在的 账号 + 币种 + 日期 整天按无法确认处理
+    //   merged / encoding / accountDisplay：账号、币种实际取用的源单元格无法确认（见下），发生额、日期与决定计入的条件格原文无法
+    //     确认记 encoding；row：文本型工作簿整行的原文无法逐格核对（网页表格里的公式等）。由调用方所在的 账号 + 币种 + 日期
+    //     整天按无法确认处理
     const unreadableReasonByRow = new Map();
     const flagUnreadable = (rowNumber, reason) => {
       if (!unreadableReasonByRow.has(rowNumber)) unreadableReasonByRow.set(rowNumber, reason);
     };
     const headerRowNumber = Number.isInteger(rowNumbers[0]) ? rowNumbers[0] : 0;
     const rowByNumber = new Map(rows.slice(1).map((row, index) => [rowNumbers[index + 1], row]));
-    // 逐行实际取用的源单元格：plan 的每一项是单列 { index }，或逻辑取值的候补 { logic }。逻辑取值只看本行实际取用的候补
-    //   （取到值即采用，其后的不再查看；release/v3.2.27 集成审查第 2 轮 P2）；特征值候补的取值由特征规则决定、看不出是否被采用，
-    //   继续查看其后的候补
-    const someUsedCell = (plan, row, visit) => plan.some((entry) => {
+    // 逐行实际查看的源单元格：plan 的每一项是单列 { index }，或逻辑取值的候补 { logic }。逻辑取值只看本行实际查看的候补
+    //   （取到值即采用，其后的不再查看；release/v3.2.27 集成审查第 2 轮 P2）；特征值候补按本行筛出的特征值判断是否取到，与生成时
+    //   同一口径（第 5 轮 P2）。不是读到的数据行（只有标记）时每个候补都看
+    const someUsedCell = (plan, row, featureValuesOf, visit) => plan.some((entry) => {
       if (!entry.logic) return visit(entry.index);
       for (const candidate of entry.logic) {
         if (visit(candidate.index)) return true;
-        if (candidate.featureFilterId === undefined && row && normalizeCell(row[candidate.index]) !== '') return false;
+        if (!row) continue;
+        const value = candidate.featureFilterId === undefined ? row[candidate.index] : featureValuesOf().get(candidate.featureFilterId);
+        if (normalizeCell(value) !== '') return false;
       }
       return false;
     });
@@ -2757,31 +2783,36 @@ function buildMappedRows({
       if (account && numericAccountUnverifiedReason(mark, value)) return 'accountDisplay';
       return '';
     };
-    // 发生额、日期取用的源列（发生额按生成时实际参与计算的源字段，日期按主映射与拆分映射；逻辑取值的候补都算）：原文无法确认
-    //   （_x0031_0 读成 10 等）时读到的数可能不是银行写的数，整行按读不出处理（第 4 轮 P3）；余额列逐格处理，不在其中
-    const valueColumns = new Set();
-    sourceHeaders.forEach((header, index) => {
-      if (amountSourceFields.has(normalizeCell(header))) valueColumns.add(index);
-    });
-    [mappingByField && mappingByField.BillDate, splitMapping && splitMapping.BillDate].forEach((mappingValue) => {
-      balanceStatementSourcePlan(mappingValue).forEach((entry) => {
-        (entry.logic ? entry.logic.map((candidate) => candidate.index) : [entry.index]).forEach((index) => valueColumns.add(index));
-      });
-    });
-    valueColumns.delete(rawIndex);
+    // 发生额、日期实际查看的源单元格（发生额按生成时实际参与计算的映射与字段，日期按主映射与拆分映射，逻辑取值按取值顺序），
+    //   以及决定这一行是否计入、计入哪一方的条件格（按字段区分发生额的条件、拆分的「根据字段值过滤账单」字段）：有原文无法确认的
+    //   标记（_x0031_0 读成 10；没有 BOM 的 Débit 解码有损，规则不命中，这笔支出被当成没有），或取到的值里有替换字符（="10,50 £"
+    //   解包后的文本常量清洗成 1050），读到的数可能不是银行写的数，整行按读不出处理（第 4 轮 P3，第 5 轮 P1 ⚠️ 资金口径）；
+    //   余额列逐格处理，不在其中
+    const planOfField = (field) => {
+      const index = sourceIndexByField.get(normalizeCell(field));
+      return Number.isInteger(index) ? [{ index }] : [];
+    };
+    const valuePlans = amountValueSources
+      .map((source) => (source.mapping !== undefined ? balanceStatementSourcePlan(source.mapping) : planOfField(source.field)))
+      .concat([mappingByField && mappingByField.BillDate, splitMapping && splitMapping.BillDate]
+        .map((mappingValue) => balanceStatementSourcePlan(mappingValue)))
+      .filter((plan) => plan.length > 0);
     const marksByRow = rawSourceTextMarks instanceof Map ? rawSourceTextMarks : new Map();
     new Set([...marksByRow.keys(), ...rowByNumber.keys()]).forEach((rowNumber) => {
       if (!Number.isInteger(rowNumber) || rowNumber <= headerRowNumber) return;
       const rowMarks = marksByRow.get(rowNumber);
       const row = rowByNumber.get(rowNumber);
-      // 文本型工作簿整行的原文无法核对（读取层 markRowUnknown）：逐格标记缺失，账号、发生额都无法确认，与余额校验模式同一口径
+      let featureValues = null;
+      const featureValuesOf = () => featureValues || (featureValues = extractRowFeatureValues(row));
+      // 文本型工作簿整行的原文无法核对（读取层 markRowUnknown）：逐格标记缺失，账号、发生额都无法确认，与余额校验模式同一口径。
+      //   按读取层给出的原因归类：网页表格里的公式、行原文无法逐格核对等不是文字编码问题，另列一类（第 5 轮 P2）
       const rowUnknown = row && textInferredValues && rowMarks instanceof Map ? rowMarks.get(-1) : null;
       if (rowUnknown && typeof rowUnknown === 'object' && rowUnknown.unknownValue !== undefined) {
-        flagUnreadable(rowNumber, 'encoding');
+        flagUnreadable(rowNumber, /编码|解码|UTF-8|字符引用/.test(String(rowUnknown.unknownValue)) ? 'encoding' : 'row');
         return;
       }
       let identityReason = '';
-      identityPlans.some(({ plan, account }) => someUsedCell(plan, row, (index) => {
+      identityPlans.some(({ plan, account }) => someUsedCell(plan, row, featureValuesOf, (index) => {
         identityReason = identityCellReason(rowNumber, row, rowMarks, index, account);
         return identityReason !== '';
       }));
@@ -2789,28 +2820,32 @@ function buildMappedRows({
         flagUnreadable(rowNumber, identityReason);
         return;
       }
-      if (!(rowMarks instanceof Map)) return;
-      for (const [column, mark] of rowMarks) {
-        const index = column - sourceColumnOffset;
-        // rawSourceTextField 那一列在读到的行里逐格处理；整行因只有标记被当成空行略过时没有处理过，这里一并算
-        if (!mark || typeof mark !== 'object' || index < 0 || index >= sourceHeaders.length || (index === rawIndex && row)) continue;
-        const blank = !row || normalizeCell(row[index]) === '';
-        // 文本型工作簿里按原文标记为公式、又不是已解包的文本常量（=1+2）：值无法确认
-        const textFormula = Boolean(textInferredValues) && mark.unknownValue === '公式' && !mark.excelTextConstant;
-        if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula) {
-          flagUnreadable(rowNumber, 'cell');
-          break;
-        }
-        if (valueColumns.has(index) && unverifiedSourceMark(mark)) {
-          flagUnreadable(rowNumber, 'encoding');
-          break;
+      if (rowMarks instanceof Map) {
+        for (const [column, mark] of rowMarks) {
+          const index = column - sourceColumnOffset;
+          // rawSourceTextField 那一列在读到的行里逐格处理；整行因只有标记被当成空行略过时没有处理过，这里一并算
+          if (!mark || typeof mark !== 'object' || index < 0 || index >= sourceHeaders.length || (index === rawIndex && row)) continue;
+          const blank = !row || normalizeCell(row[index]) === '';
+          // 文本型工作簿里按原文标记为公式、又不是已解包的文本常量（=1+2）：值无法确认
+          const textFormula = Boolean(textInferredValues) && mark.unknownValue === '公式' && !mark.excelTextConstant;
+          if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula) {
+            flagUnreadable(rowNumber, 'cell');
+            return;
+          }
         }
       }
+      const valueUnverified = valuePlans.some((plan) => someUsedCell(plan, row, featureValuesOf, (index) => {
+        if (index === rawIndex) return false;
+        const mark = rowMarks instanceof Map ? rowMarks.get(sourceColumnOffset + index) : null;
+        const value = row ? row[index] : undefined;
+        return unverifiedSourceMark(mark) || (typeof value === 'string' && value.includes('\uFFFD'));
+      }));
+      if (valueUnverified) flagUnreadable(rowNumber, 'encoding');
     });
     const unreadableRowNumbers = [...unreadableReasonByRow.keys()].sort((left, right) => left - right);
     Object.defineProperty(mappedRows, 'rawSourceTextUnreadableRowNumbers', { value: unreadableRowNumbers, enumerable: false });
-    // 同一批行号按类别分组（{ cell, encoding, accountDisplay, merged }，各自升序），调用方据此分别说明原因与处置；不含单元格的值
-    const unreadableRowReasons = { cell: [], encoding: [], accountDisplay: [], merged: [] };
+    // 同一批行号按类别分组（{ cell, encoding, accountDisplay, merged, row }，各自升序），调用方据此分别说明原因与处置；不含单元格的值
+    const unreadableRowReasons = { cell: [], encoding: [], accountDisplay: [], merged: [], row: [] };
     unreadableRowNumbers.forEach((rowNumber) => unreadableRowReasons[unreadableReasonByRow.get(rowNumber)].push(rowNumber));
     Object.defineProperty(mappedRows, 'rawSourceTextUnreadableRowReasons', { value: unreadableRowReasons, enumerable: false });
     // 跨 Sheet 回填未能回填而跳过的全部行号（带不带发生额都算；原因见本次导入的回填提示）

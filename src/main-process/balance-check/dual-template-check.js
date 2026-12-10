@@ -561,7 +561,8 @@ function buildDualTemplateCheckWarning({
   if (check.bankRowsWithoutCurrency) extraParts.push(`银行文件有 ${check.bankRowsWithoutCurrency} 行币种为空，未核对`);
   if (check.detailRowsWithoutCurrency) extraParts.push(`明细有 ${check.detailRowsWithoutCurrency} 行币种为空，未核对`);
   if (check.bankBalanceRowsUnattributed) {
-    extraParts.push(`银行文件有 ${check.bankBalanceRowsUnattributed} 行只有余额、账号或账单日期为空，其中的余额未参与核对`);
+    // 归不到账户或日期的原因可能是账号、币种为空或日期为空、无效（release/v3.2.27 集成审查第 5 轮 P2）
+    extraParts.push(`银行文件有 ${check.bankBalanceRowsUnattributed} 行只有余额，且账号、币种或账单日期为空（或日期无效），其中的余额未参与核对`);
   }
   if (check.detailRowsWithoutAccount) extraParts.push(`明细有 ${check.detailRowsWithoutAccount} 行账号为空，未核对`);
   if (check.detailRowsWithoutDate) extraParts.push(`明细有 ${check.detailRowsWithoutDate} 行账单日期为空，未核对`);

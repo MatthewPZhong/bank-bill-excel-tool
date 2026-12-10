@@ -375,7 +375,7 @@
   const isWordChar = (char) => char !== undefined && /[\p{L}\p{N}]/u.test(char);
 
   function createInlineParser(source, end) {
-    // 强调的某种结束符在某位置之后已确认不存在：之后再找同一种直接返回，保证整体线性
+    // 强调的某种结束符在某位置之后、某个范围的末尾之前已确认不存在：之后在同一范围里再找同一种直接返回，保证整体线性
     const noEmphasisCloserFrom = new Map();
     // 行内代码的结束符：第一次用到时一次记下范围内各段反引号（整段）的起点，按长度分组（升序）；找结束符时二分查找下一段
     //   同长度的反引号。不同长度的未配对反引号不再各自扫到段尾，整体线性（release/v3.2.27 集成审查第 4 轮 P3）
@@ -444,6 +444,14 @@
       return -1;
     }
 
+    // 链接、图片的左括号之后、地址与标题前后的空白：空格、制表符与段内换行（CommonMark 允许至多一个换行，段落里不会有空行）。
+    //   matchLink 与 matchUnfinishedImage 共用（release/v3.2.27 集成审查第 5 轮 P2：地址另起一行时整张图片当正文显示、露出地址）
+    function skipLinkSpace(from, limit) {
+      let cursor = from;
+      while (cursor < limit && (source[cursor] === ' ' || source[cursor] === '\t' || source[cursor] === '\n')) cursor += 1;
+      return cursor;
+    }
+
     // 尖括号地址 <…>（start 指向 < 之后）：返回 > 的位置；反斜杠转义的标点跳过；遇到换行或又出现 < 不是合法地址，返回 -1；
     //   到 limit 还没遇到 > 返回 limit（调用方按太长或还没写完处理）。matchLink 与 matchUnfinishedImage 共用，地址按尖括号之间
     //   的内容计长（release/v3.2.27 集成审查第 3 轮 P3）
@@ -487,8 +495,7 @@
     function matchUnfinishedImage(index, stop) {
       const labelEnd = matchLabel(index);
       if (labelEnd < 0 || labelEnd + 1 >= stop || source[labelEnd + 1] !== '(') return null;
-      let cursor = labelEnd + 2;
-      while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
+      let cursor = skipLinkSpace(labelEnd + 2, stop);
       if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
       // 尖括号写法 ![图](<地址>)：地址到 > 为止，中间不能换行或再出现 <（CommonMark；release/v3.2.27 集成审查第 1 轮 P2）。
       //   扫描在下一个 < 处停下，整体仍是线性的
@@ -526,11 +533,7 @@
     function matchUnfinishedImageTail(index, labelEnd, cursor, stop, hrefLength) {
       const image = (end) => ({ labelStart: index + 1, labelEnd, end });
       const tooLong = hrefLength > MAX_LINK_DESTINATION;
-      const skipBlank = (from) => {
-        let next = from;
-        while (next < stop && (source[next] === ' ' || source[next] === '\t' || source[next] === '\n')) next += 1;
-        return next;
-      };
+      const skipBlank = (from) => skipLinkSpace(from, stop);
       const next = skipBlank(cursor);
       if (next >= stop) return image(stop);
       if (source[next] === ')') return image(next + 1);
@@ -549,8 +552,7 @@
     function matchLink(index) {
       const labelEnd = matchLabel(index);
       if (labelEnd < 0 || source[labelEnd + 1] !== '(') return null;
-      let cursor = labelEnd + 2;
-      while (cursor < end && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
+      let cursor = skipLinkSpace(labelEnd + 2, end);
       let href = '';
       const destinationLimit = Math.min(end, cursor + MAX_LINK_DESTINATION);
       if (source[cursor] === '<') {
@@ -581,15 +583,14 @@
         if (parens > 0 && cursor >= destinationLimit) return null;
         href = source.slice(startHref, cursor).replace(/\\([!-/:-@[-`{-~])/g, '$1');
       }
-      while (cursor < end && /[ \t\n]/.test(source[cursor])) cursor += 1;
+      cursor = skipLinkSpace(cursor, end);
       const quote = source[cursor];
       if (quote === '"' || quote === "'" || quote === '(') {
         // 标题里反斜杠转义的引号不算结束（第 3 轮 P2），与 matchUnfinishedImageTail 同一扫描
         const titleLimit = Math.min(end, cursor + MAX_LINK_DESTINATION);
         const close = scanLinkTitle(cursor, titleLimit);
         if (close < 0 || close >= titleLimit) return null;
-        cursor = close + 1;
-        while (cursor < end && /[ \t\n]/.test(source[cursor])) cursor += 1;
+        cursor = skipLinkSpace(close + 1, end);
       }
       if (source[cursor] !== ')') return null;
       return { labelStart: index + 1, labelEnd, href, end: cursor + 1 };
@@ -597,15 +598,17 @@
 
     // 找强调的结束符：同一种符号、长度够、前面不是空白；_ 还要求后面不是字母数字（词中的下划线不算）。
     //   结束符比需要的长、且里面最后一段同种符号是没闭合的内层开头时（如 **粗体 *斜体*** 、*斜体 **粗体***），
-    //   靠前的几个留给内层收尾，外层用最后 size 个
-    function findEmphasisCloser(char, size, from) {
-      const key = `${char}${size}`;
+    //   靠前的几个留给内层收尾，外层用最后 size 个。
+    //   只在当前解析范围（limit，即 parseRange 的 stop）内找：范围之外的结束符调用方本来也不用；链接文字里很多没闭合的 *word、
+    //   只在段尾有一个结束符时，不再每次扫到整段末尾（release/v3.2.27 集成审查第 5 轮 P3）
+    function findEmphasisCloser(char, size, from, limit) {
+      const key = `${char}${size}:${limit}`;
       const known = noEmphasisCloserFrom.get(key);
       if (known !== undefined && from >= known) return -1;
       let cursor = from;
       // 最近一段同种符号作为内层开头时的长度（后面紧跟文字才算开头；_ 还要求前面不是字母数字）
       let innerOpener = 0;
-      while (cursor < end) {
+      while (cursor < limit) {
         const current = source[cursor];
         if (current === '\\') {
           cursor += 2;
@@ -633,10 +636,10 @@
       return -1;
     }
 
-    // from 起（跳过转义与行内代码）第一个 char 的位置；没有为 -1
-    function nextRunOf(char, from) {
+    // from 起（跳过转义与行内代码）第一个 char 的位置，只找到 limit 为止；没有为 -1
+    function nextRunOf(char, from, limit) {
       let cursor = from;
-      while (cursor < end) {
+      while (cursor < limit) {
         const current = source[cursor];
         if (current === '\\') {
           cursor += 2;
@@ -660,21 +663,21 @@
       if (isSpace(next)) return null;
       if (char === '~') {
         if (run !== 2) return null;
-        const close = findEmphasisCloser('~', 2, index + 2);
+        const close = findEmphasisCloser('~', 2, index + 2, stop);
         return close < 0 ? null : { type: 'del', innerStart: index + 2, innerEnd: close, end: close + 2 };
       }
       // 词中的 _ 不当强调（如 snake_case）
       if (char === '_' && isWordChar(source[index - 1])) return null;
       if (run >= 3) {
-        const close = findEmphasisCloser(char, 3, index + 3);
+        const close = findEmphasisCloser(char, 3, index + 3, stop);
         if (close >= 0) return { type: 'strong-em', innerStart: index + 3, innerEnd: close, end: close + 3 };
         // 没有三个一起的结束符：开头的三个拆给内外两层，紧挨文字的符号给先收尾的内层。
         //   ***重点* 后续说明** 是粗体套斜体（下面按粗体找即可）；***重点** 后续说明* 是斜体套粗体：
         //   粗体收尾后、下一段同种符号就是斜体的结束符时外层是斜体（中间还有同种符号时不猜，照旧按粗体）
-        const strongClose = findEmphasisCloser(char, 2, index + 2);
+        const strongClose = findEmphasisCloser(char, 2, index + 2, stop);
         if (strongClose < 0) return null;
         // 只看下一段同种符号（不往后找）：每次至多扫到下一个同种符号为止，整体仍是线性的
-        const emClose = nextRunOf(char, strongClose + 2);
+        const emClose = nextRunOf(char, strongClose + 2, stop);
         if (emClose > strongClose + 2 && emClose < stop && runLength(source, emClose, char) === 1
           && !isSpace(source[emClose - 1]) && (char !== '_' || !isWordChar(source[emClose + 1]))) {
           return { type: 'em', innerStart: index + 1, innerEnd: emClose, end: emClose + 1 };
@@ -682,11 +685,11 @@
         return { type: 'strong', innerStart: index + 2, innerEnd: strongClose, end: strongClose + 2 };
       }
       if (run >= 2) {
-        const close = findEmphasisCloser(char, 2, index + 2);
+        const close = findEmphasisCloser(char, 2, index + 2, stop);
         if (close >= 0) return { type: 'strong', innerStart: index + 2, innerEnd: close, end: close + 2 };
       }
       if (run === 1) {
-        const close = findEmphasisCloser(char, 1, index + 1);
+        const close = findEmphasisCloser(char, 1, index + 1, stop);
         if (close >= 0) return { type: 'em', innerStart: index + 1, innerEnd: close, end: close + 1 };
       }
       return null;
