@@ -1962,7 +1962,7 @@ async function applyFullInfo(info) {
         archiveTab?.click();
         setTimeout(() => {
           elements.modalRoot
-            ?.querySelector('[data-action="open-archive-settings"]')
+            ?.querySelector('[data-action="open-archive-storage-dialog"]')
             ?.click();
         }, 80);
       });

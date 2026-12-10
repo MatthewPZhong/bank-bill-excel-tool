@@ -12,6 +12,7 @@ const {
   resolveExistingDirectory,
   getImportDialogDefaultPath,
   rememberImportDialogDirectory,
+  rememberImportDialogSelectedDirectory,
   showImportOpenDialog
 } = require('../../../src/main-process/import-dialog-state');
 
@@ -214,6 +215,38 @@ test.describe('import dialog directory state', () => {
       await getImportDialogDefaultPath(db, 'pre-fund-reconciliation-export'),
       selectedDir
     );
+  });
+
+  // v3.2.27 存档中心【变更地址】：【变更】只选目录，【保存】迁移成功后才记住；选后取消不污染本入口和全局记忆。
+  test('先选后确认的入口选择时只读记忆不写入，确认后才写入', async () => {
+    const rememberedDir = path.join(tmpDir, 'archive-remembered');
+    const pickedDir = path.join(tmpDir, 'archive-picked');
+    fs.mkdirSync(rememberedDir);
+    fs.mkdirSync(pickedDir);
+    settingsRepo.setLastImportDirectory(db, 'archive-center-storage-location', rememberedDir);
+    const calls = [];
+    const fakeDialog = {
+      async showOpenDialog(_browserWindow, options) {
+        calls.push(options);
+        return { canceled: false, filePaths: [pickedDir] };
+      }
+    };
+    await showImportOpenDialog({
+      dialog: fakeDialog,
+      browserWindow: {},
+      db,
+      scope: 'archive-center-storage-location',
+      options: { properties: ['openDirectory', 'createDirectory'] }
+    });
+    assert.equal(calls[0].defaultPath, rememberedDir);
+    assert.equal(settingsRepo.getLastImportDirectory(db, 'archive-center-storage-location'), rememberedDir);
+    assert.notEqual(settingsRepo.getLastImportDirectory(db, 'unknown-scope'), pickedDir);
+
+    rememberImportDialogSelectedDirectory(db, 'archive-center-storage-location', pickedDir);
+    assert.equal(await getImportDialogDefaultPath(db, 'archive-center-storage-location'), pickedDir);
+    assert.doesNotThrow(() => rememberImportDialogSelectedDirectory(
+      { prepare() { throw new Error('disk I/O error'); } }, 'archive-center-storage-location', pickedDir
+    ));
   });
 
   test('不同 scope 保留各自目录，未知 scope fallback 到 global', async () => {

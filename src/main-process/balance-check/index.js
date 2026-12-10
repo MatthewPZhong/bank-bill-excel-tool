@@ -499,7 +499,8 @@ function scaledDecimalOf(value) {
 
 function addDecimals(values) {
   const parts = values.map(({ value, sign }) => ({ ...scaledDecimalOf(value), sign }));
-  const scale = Math.max(0, ...parts.map((part) => part.scale));
+  // 逐项取最大值：不把各项展开成 Math.max 的参数（一个账户一天几万笔交易相加时会超出参数个数上限）
+  const scale = parts.reduce((max, part) => (part.scale > max ? part.scale : max), 0);
   const units = parts.reduce((total, part) => {
     const aligned = part.units * (10n ** BigInt(scale - part.scale));
     return part.sign < 0 ? total - aligned : total + aligned;
@@ -595,11 +596,15 @@ function compareWithSeed(item, seed, balanceAdjustments, { adjustmentOwnerName =
 // 银行原值与余额管理里一条记录是否一致（v3.2.25 余额管理【导入余额】判断“相同 / 替换”用）：与 compareWithSeed 同一算法——
 //   生成的记录先扣回截至其日期的余额附加值，差额按十进制精确计算，|差额| < 0.005 为一致。
 function bankBalanceMatchesSeed(bankBalance, seed, balanceAdjustments) {
+  return createSeedBalanceMatcher(seed, balanceAdjustments)(bankBalance);
+}
+
+// 同一条记录要与多个银行原值逐个比较时（明细+余额账单的银行文件按交易列出余额）：扣回的余额附加值只算一次，
+//   比较口径与 bankBalanceMatchesSeed 相同（release/v3.2.27 集成审查第 2 轮 P2：逐笔重算截至当日的附加值，几万笔时卡住主进程）
+function createSeedBalanceMatcher(seed, balanceAdjustments) {
   const { comparable, comparableParts } = comparableSeedBalance(seed, balanceAdjustments);
-  return addDecimals([
-    { value: bankBalance, sign: 1 },
-    ...(comparableParts || [{ value: comparable, sign: 1 }]).map((part) => ({ ...part, sign: -part.sign }))
-  ]).withinTolerance;
+  const subtracted = (comparableParts || [{ value: comparable, sign: 1 }]).map((part) => ({ ...part, sign: -part.sign }));
+  return (bankBalance) => addDecimals([{ value: bankBalance, sign: 1 }, ...subtracted]).withinTolerance;
 }
 
 function exactDifferenceValue(text) {
@@ -922,9 +927,13 @@ module.exports = {
   BALANCE_CHECK_STATUS,
   BALANCE_CHECK_RESULT_ROW_LIMIT,
   BALANCE_CHECK_TOLERANCE,
+  // v3.2.27：明细+余额账单模板的自动核对（dual-template-check.js）复用同一套十进制加减与附加值判断
+  addDecimals,
+  hasSubCentAdjustment,
   balanceSeedFileKeyOf,
   balanceSeedFileNameOf,
   bankBalanceMatchesSeed,
+  createSeedBalanceMatcher,
   buildBalanceCheckSheetRows,
   consolidateBalanceStatementRows,
   extractBalanceStatementRows,

@@ -1,12 +1,12 @@
-/* AI助手浮窗（v3.2.26，spec §4.4）。
-   窗口本身透明；圆点 / 胶囊 / 回复区画在窗口内缩 --margin 的区域里，四周留给阴影。
-   玻璃质感用半透明白、高光描边和阴影模拟（异形透明窗口做不了真实背景模糊）。 */
+/* AI助手浮窗（v3.2.26，spec §4.4；v3.2.27 调整见 changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
+   窗口本身透明；圆点 / 胶囊 / 对话框画在窗口内缩 --margin 的区域里，四周留给阴影。
+   玻璃质感用半透明底色、高光描边和阴影模拟（异形透明窗口做不了真实背景模糊）。
+   颜色全部走变量：下面是默认白色底的值，用户换了底色时由主进程算好整组下发（appearance.js）。 */
 
 :root {
   --dot: 48px;
   --margin: 12px;
   --gap: 8px;
-  --max-reply: 320px;
   --reply-height: 48px;
   --text: #1f2937;
   --text-soft: #6b7280;
@@ -16,6 +16,12 @@
   --glass-border: rgba(255, 255, 255, 0.95);
   --glass-shadow: 0 3px 9px rgba(15, 23, 42, 0.2), 0 0 0 0.5px rgba(15, 23, 42, 0.08),
     inset 0 1px 0 rgba(255, 255, 255, 1), inset 0 -5px 10px rgba(148, 163, 184, 0.14);
+  --key-bg: rgba(255, 255, 255, 0.7);
+  --key-border: rgba(148, 163, 184, 0.28);
+  --key-highlight: rgba(255, 255, 255, 1);
+  --code-bg: rgba(15, 23, 42, 0.06);
+  --rule: rgba(15, 23, 42, 0.14);
+  --scrollbar: rgba(148, 163, 184, 0.5);
 }
 
 * { box-sizing: border-box; }
@@ -94,10 +100,10 @@ html, body {
   width: calc(var(--dot) * 0.72);
   height: calc(var(--dot) * 0.72);
   padding: 0;
-  border: 1px solid rgba(148, 163, 184, 0.28);
+  border: 1px solid var(--key-border);
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.7);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 1);
+  background: var(--key-bg);
+  box-shadow: inset 0 1px 0 var(--key-highlight);
   display: grid;
   place-items: center;
   cursor: pointer;
@@ -126,7 +132,6 @@ html, body {
   left: 0;
   right: 0;
   height: var(--reply-height);
-  max-height: var(--max-reply);
   background: var(--glass);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
@@ -135,7 +140,7 @@ html, body {
 
 .reply[hidden] { display: none; }
 
-/* 等待回复：与胶囊等大；开始出字后变成圆角矩形 */
+/* 等待回复：与胶囊等大；开始出字后变成固定高度的圆角矩形 */
 .reply[data-state="pending"] { border-radius: calc(var(--dot) / 2); }
 .reply[data-state="text"] { border-radius: min(calc(var(--dot) / 2), 18px); }
 
@@ -145,16 +150,16 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: calc(var(--dot) * 0.14);
+  gap: calc(var(--dot) * 0.07);
 }
 
 .reply[data-state="text"] .pending { display: none; }
 
-/* 「……」的每个圆点：直径为胶囊高度的一半；胶囊较窄时按宽度收小 */
+/* 「……」的每个圆点：直径为胶囊高度的四分之一；胶囊较窄时按宽度收小 */
 .pending i {
-  flex: 0 1 calc(var(--dot) / 2);
+  flex: 0 1 calc(var(--dot) / 4);
   aspect-ratio: 1;
-  max-width: calc(var(--dot) / 2);
+  max-width: calc(var(--dot) / 4);
   border-radius: 50%;
   background: var(--icon);
   opacity: 0.35;
@@ -177,7 +182,6 @@ html, body {
   height: 100%;
   padding: 12px 16px;
   overflow-y: auto;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 1.6;
@@ -187,8 +191,21 @@ html, body {
 
 .reply[data-state="text"] .transcript { display: block; }
 
-.transcript .question { color: var(--text-soft); }
-.transcript .error { color: var(--danger); }
+/* 每轮一段：问题（浅色）、回复（Markdown）、错误原因；问题与错误按原样换行 */
+.transcript .turn + .turn { margin-top: 16px; }
+.transcript .turn > * + * { margin-top: 6px; }
+
+.transcript .question {
+  color: var(--text-soft);
+  white-space: pre-wrap;
+}
+
+.transcript .answer:empty:not(.waiting) { display: none; }
+
+.transcript .error {
+  color: var(--danger);
+  white-space: pre-wrap;
+}
 
 .transcript .waiting::after {
   content: "……";
@@ -202,4 +219,4 @@ html, body {
 }
 
 .transcript::-webkit-scrollbar { width: 6px; }
-.transcript::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.5); border-radius: 3px; }
+.transcript::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px; }

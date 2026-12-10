@@ -199,7 +199,7 @@ function createMain(database, constantOverrides = {}) {
     'validateBillSplitMappingsPayload',
     'normalizeBundleTemplateHeaders',
     'normalizeBundleBillSplitMeta',
-    'readTemplateBundleFile',
+    'readTemplateBundleFile', 'resolveBundleEntryTemplateType',
     'upgradeLegacyBundleFeatureFilterRefs',
     'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     // v3.2.16 同轮合入的「原始账单仅有币种无账户号」：校验、生成配置与模板包版本会引用
@@ -254,6 +254,8 @@ function createMain(database, constantOverrides = {}) {
     createStatementWorkbookReadGuard: () => undefined,
     buildBigAccountRecognitionBasis: () => null,
     finalizeBigAccountRecognitionBasis: () => null,
+    // v3.2.27：登记按明细+余额账单模板读取的文件（本脚本没有这类模板）
+    rememberDualTemplateSourceFile: () => {},
     formatBalanceGapLine: () => '',
     normalizeBundleAccountMappings: () => []
   });

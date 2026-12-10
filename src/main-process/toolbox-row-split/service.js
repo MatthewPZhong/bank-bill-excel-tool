@@ -106,7 +106,9 @@ async function validateRowsManifest(plan, input, result) {
     dataRowCount: artifacts[index].dataRowCount })), warningSummary),
   ROWS_BUDGETS.maxPublicResultBytes - ROWS_BUDGETS.maxWarningBytes, '公开结果');
   // Publisher staging 与旧文件备份也计入临时预算；正式发布前全部完成检查。
-  const cacheBytes = fs.statSync(path.join(plan.privateDirectory, 'rows.sqlite')).size;
+  // 分块读取的 CSV 不建缓存（direct-csv.js），文件不存在时按 0 计。
+  let cacheBytes = 0;
+  try { cacheBytes = fs.statSync(path.join(plan.privateDirectory, 'rows.sqlite')).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }
   let backupBytes = 0;
   for (const part of plan.parts) {
     try { backupBytes += fs.lstatSync(part.filePath).size; } catch (error) { if (error.code !== 'ENOENT') throw error; }

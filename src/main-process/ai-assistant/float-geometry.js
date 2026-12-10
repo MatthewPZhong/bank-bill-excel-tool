@@ -1,14 +1,14 @@
 'use strict';
 
-// AI助手浮窗的窗口矩形计算（v3.2.26，spec §4.4）。纯函数，坐标均为屏幕 DIP。
+// AI助手浮窗的窗口矩形计算（v3.2.26，spec §4.4；v3.2.27 对话框定高）。纯函数，坐标均为屏幕 DIP。
 //   - anchor 是「圆点」左上角的位置；它是被记忆和拖动的唯一量，展开 / 回复区的矩形都由它推出。
 //   - 窗口四周留 SHADOW_MARGIN 给阴影；圆点 / 胶囊实际画在窗口内缩 SHADOW_MARGIN 的区域里。
 //   - 胶囊向屏幕中间一侧展开；回复区向下延伸，下方不够时整体上移（不改 anchor）。
+//   - 回复区高度由页面请求（等待条为圆点高，出字后为设置的对话框高度），这里只收进所在屏幕的工作区。
 
 const SHADOW_MARGIN = 12;
 const EDGE_MARGIN = 24;
 const REPLY_GAP = 8;
-const MAX_REPLY_HEIGHT_RATIO = 0.6;
 
 const MODES = Object.freeze(['dot', 'capsule', 'reply']);
 
@@ -65,8 +65,11 @@ function expandDirection(anchor, dotDiameter, workArea) {
   return center >= workArea.x + workArea.width / 2 ? 'left' : 'right';
 }
 
-function maxReplyHeight(workArea) {
-  return Math.max(0, Math.floor(workArea.height * MAX_REPLY_HEIGHT_RATIO));
+// 回复区最多能有多高：所在屏幕工作区的高度减去胶囊与间隔（v3.2.26 为工作区高度的 60%；
+//   v3.2.27 起对话框高度由用户设定，放得下就照用，放不下才收到这里）。
+function maxReplyHeight(workArea, dotDiameter) {
+  const dot = Number.isFinite(dotDiameter) && dotDiameter > 0 ? dotDiameter : 0;
+  return Math.max(0, Math.floor(workArea.height - dot - REPLY_GAP));
 }
 
 function computeBounds({ anchor, mode, dotDiameter, capsuleWidth, replyHeight, workArea }) {
@@ -87,7 +90,7 @@ function computeBounds({ anchor, mode, dotDiameter, capsuleWidth, replyHeight, w
   let innerHeight = dotDiameter;
   if (mode === 'reply') {
     const wanted = Math.max(dotDiameter, Math.round(Number(replyHeight) || 0));
-    innerHeight = dotDiameter + REPLY_GAP + Math.min(wanted, Math.max(dotDiameter, maxReplyHeight(workArea)));
+    innerHeight = dotDiameter + REPLY_GAP + Math.min(wanted, Math.max(dotDiameter, maxReplyHeight(workArea, dotDiameter)));
   }
   const width = innerWidth + SHADOW_MARGIN * 2;
   const height = innerHeight + SHADOW_MARGIN * 2;

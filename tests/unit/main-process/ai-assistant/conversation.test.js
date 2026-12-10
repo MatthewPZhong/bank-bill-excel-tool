@@ -286,3 +286,65 @@ test('内存里的对话历史有总量上限：超出时从最早的一问一�
   assert.deepEqual(history.map((item) => item.role), ['user', 'assistant', 'user', 'assistant']);
   assert.deepEqual([history[0].content, history[2].content], ['第 3 问', '第 4 问']);
 });
+
+// v3.2.27：每轮开始 / 结束另通知一次（供【聊天记录】在内存里留底）
+function createHookHarness({ throwing = false, providerOptions } = {}) {
+  const provider = createProvider(providerOptions);
+  const events = [];
+  const hooks = [];
+  const conversation = createConversation({
+    getProvider: () => provider,
+    emit: (event) => events.push(event),
+    onError: () => {},
+    onTurnStarted: (turn) => { hooks.push(['started', turn]); if (throwing) throw new Error('started boom'); },
+    onTurnFinished: (turn) => { hooks.push(['finished', turn]); if (throwing) throw new Error('finished boom'); }
+  });
+  return { conversation, provider, events, hooks };
+}
+
+test('留底钩子：受理后通知开始（问题原文去空白），结束时带上完整回复与结束原因；不受理的输入不通知', async () => {
+  const { conversation, provider, hooks } = createHookHarness();
+  conversation.send('   ');
+  conversation.send('字'.repeat(MAX_INPUT_LENGTH + 1));
+  assert.deepEqual(hooks, [], '空白、过长都不受理，也不留底');
+  conversation.send('  问一  ');
+  assert.deepEqual(conversation.send('正忙时的问题'), { status: 'busy' });
+  assert.deepEqual(hooks, [['started', { turnId: 1, text: '问一' }]], '正忙被拒的不留底');
+  provider.turns[0].onDelta('答');
+  provider.turns[0].onDelta('一');
+  provider.turns[0].resolve({ cancelled: false });
+  await flush();
+  assert.deepEqual(hooks.at(-1), ['finished', { turnId: 1, text: '问一', reply: '答一', reason: 'completed' }]);
+  // 停止：保留已出的字
+  conversation.send('问二');
+  provider.turns[1].onDelta('答到一半');
+  conversation.cancel();
+  assert.deepEqual(hooks.at(-1), ['finished', { turnId: 2, text: '问二', reply: '答到一半', reason: 'cancelled' }]);
+  // 底层收尾后不再重复通知
+  provider.turns[1].resolve({ cancelled: true });
+  await flush();
+  assert.equal(hooks.filter(([kind, turn]) => kind === 'finished' && turn.turnId === 2).length, 1);
+  // 出错：带给用户看的原因
+  conversation.send('问三');
+  provider.turns[2].reject(Object.assign(new Error('模型长时间没有回复'), { code: 'TIMEOUT' }));
+  await flush();
+  assert.deepEqual(hooks.at(-1), ['finished', { turnId: 3, text: '问三', reply: '', reason: 'error', message: '模型长时间没有回复' }]);
+  // 缩回：进行中的一轮以停止结束
+  conversation.send('问四');
+  conversation.reset();
+  assert.deepEqual(hooks.at(-1), ['finished', { turnId: 4, text: '问四', reply: '', reason: 'cancelled' }]);
+  assert.equal(hooks.filter(([kind]) => kind === 'started').length, 4);
+  assert.equal(hooks.filter(([kind]) => kind === 'finished').length, 4, '每轮只结束一次');
+});
+
+test('留底钩子出错不影响对话：事件照常推送、本轮照常结束，可继续下一问', async () => {
+  const { conversation, provider, events, hooks } = createHookHarness({ throwing: true });
+  assert.equal(conversation.send('问').status, 'accepted');
+  provider.turns[0].onDelta('答');
+  provider.turns[0].resolve({ cancelled: false });
+  await flush();
+  assert.deepEqual(events.map((event) => event.type), ['turn-start', 'delta', 'turn-end']);
+  assert.equal(conversation.isGenerating(), false);
+  assert.equal(conversation.send('再问').status, 'accepted');
+  assert.equal(hooks.length, 3);
+});

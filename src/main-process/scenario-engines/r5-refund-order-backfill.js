@@ -14,7 +14,7 @@
 //     L4 S3   付款人/卡号/虚拟卡号按位等值                                  [精准]
 //     L5 S3b  Drawee Name + 附言 DESC DATE ↔ 入金 ValueDate 二跳(R5)        [精准]
 //     L6 S3c  附言原单日期(DTD)+金额(FOR)+币种 ↔ 入金表二跳(R6)             [模糊]
-//   S4（链后）：单向 0 ≤ bank.BillDate − ro.valueDate ≤ 21(R4)             [模糊]
+//   S4（链后）：单向 0 ≤ bank.BillDate − ro.valueDate ≤ 上限(R4；默认 21，v3.2.27 起可配 0–999)   [模糊]
 //   产出独立的回填模板行集合 + 未匹配/报错行集合（不改 bankRows）。
 //
 // v3.0.10 变更：
@@ -584,14 +584,15 @@ function matchMemoDateAmount(bankRow, refundCands, depositRows, depIndex) {
 }
 
 // S4：bank BillDate vs refund valueDate（R4：单向容差 0 ≤ bank.BillDate − ro.valueDate ≤ toleranceDays）。
-//   命中 = 该 bank 行在候选 refund 里找到「窗内（diff∈[0,21]）」最近的一条（按 diff 升序；窗外不算命中）。
+//   命中 = 该 bank 行在候选 refund 里找到「窗内（diff∈[0,toleranceDays]）」最近的一条（按 diff 升序；窗外不算命中）。
+//   v3.2.27：toleranceDays 由调用方传入（resolveS4ToleranceDays 解析后的场景配置值）；缺省为默认 21。
 //   返回 { refundRow, detail, dayDiff } 数组（窗内全部候选，按天数差升序；空=无任何窗内候选）。
 //   ⚠️ R4 方向收紧：bank.BillDate 早于 ro.valueDate（diff<0）= 时序矛盾，不算命中（旧 ±abs 会误命中）。
-function matchS4(bankRow, refundCands) {
+function matchS4(bankRow, refundCands, toleranceDays = M.s4.toleranceDays) {
   const hits = [];
   for (const ro of refundCands) {
     const diff = signedDayDiff(bankRow[M.s4.bankDate], ro[M.s4.roDate]);
-    if (diff !== null && diff >= 0 && diff <= M.s4.toleranceDays) {
+    if (diff !== null && diff >= 0 && diff <= toleranceDays) {
       hits.push({
         refundRow: ro,
         dayDiff: diff,
@@ -815,6 +816,29 @@ function runBankPaymentSerialFuzzyFallback(options) {
   }
 }
 
+// v3.2.27：S4 日期窗上限解析（场景 config.s4ToleranceDays）。
+//   缺键（undefined，老库）→ 默认 21；number 整数且 ∈ [min,max] → 取值；
+//   其余（显式 null / 字符串 / 小数 / 越界 / NaN）→ 默认 21 + invalid（进错误报告，提示重新保存）。
+//   只认 number 类型：UI 保存写数字；字符串等异常来源（如手改库/旧包导入）不静默转换，按无效提示重新保存。
+function resolveS4ToleranceDays(raw) {
+  if (raw === undefined) return { days: M.s4.toleranceDays, invalid: false };
+  if (typeof raw === 'number' && Number.isInteger(raw)
+    && raw >= M.s4.minToleranceDays && raw <= M.s4.maxToleranceDays) {
+    return { days: raw, invalid: false };
+  }
+  return { days: M.s4.toleranceDays, invalid: true };
+}
+
+function describeRawTolerance(raw) {
+  if (typeof raw === 'string') return `"${raw}"`;
+  try {
+    const text = JSON.stringify(raw);
+    return text === undefined ? String(raw) : text;
+  } catch (_e) {
+    return String(raw);
+  }
+}
+
 // ============================================================================
 // 结果分类（PRD §5.2 16 格 + §5.3 三类输出的统一收敛）
 //   对一条 bank 行在某策略下的命中集合 hits（已去消费）：
@@ -848,6 +872,17 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
     ? options.isFundTypeChanged
     : () => false;
   const paymentSerialFuzzyEnabled = options.bankPaymentSerialFuzzyMatchEnabled === true;
+  // v3.2.27：S4 日期窗上限取场景配置（config.s4ToleranceDays）；缺省按默认 21，配置无效按默认 21 并提示重新保存。
+  const s4Tolerance = resolveS4ToleranceDays(options.s4ToleranceDays);
+  const s4ToleranceDays = s4Tolerance.days;
+  if (s4Tolerance.invalid) {
+    warn.push({
+      rowId: null,
+      code: 'refund-backfill-invalid-s4-tolerance',
+      message: `「银行 BillDate 比退款 valueDate日期差额边界」配置无效（${describeRawTolerance(options.s4ToleranceDays)}），`
+        + `已按默认 ${M.s4.toleranceDays} 天处理。允许范围为 ${M.s4.minToleranceDays}–${M.s4.maxToleranceDays} 的整数，请在「退款订单回填设置」中重新保存。`
+    });
+  }
   const ordinaryUnmatchedEntries = paymentSerialFuzzyEnabled ? [] : null;
   const blockedRefundIds = paymentSerialFuzzyEnabled ? new Set() : null;
   const pushOrdinaryUnmatched = (bankRow) => {
@@ -969,7 +1004,8 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
       warn,
       hitDepositBizIdSet, // OPEN-7（T5b-1）：透传命中 BizId 收集集合（consumeAndBackfill 收集桥接 BizId）
       blockedRefundIds,
-      pushOrdinaryUnmatched
+      pushOrdinaryUnmatched,
+      s4ToleranceDays
     });
   }
 
@@ -1009,7 +1045,8 @@ function runStrategiesForGroup(ctx) {
     backfillRows, unmatchedRows, warn,
     hitDepositBizIdSet, // OPEN-7（T5b-1）：命中 BizId 收集集合，透传给 consumeAndBackfill
     blockedRefundIds,
-    pushOrdinaryUnmatched
+    pushOrdinaryUnmatched,
+    s4ToleranceDays = M.s4.toleranceDays // v3.2.27：S4 单向日期窗上限（已解析的场景配置值）
   } = ctx;
 
   // bank 行按 BillDate 升序（早→晚；无法解析日期排最后，保持原序稳定）。
@@ -1080,7 +1117,7 @@ function runStrategiesForGroup(ctx) {
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-multi-match',
           `关联到 ${deg} 条退款订单，无法消歧，请人工介入`,
-          `银行行（${bankRow._rowId}）关联到 ${deg} 条退款订单，报错人工介入`
+          `银行行关联到 ${deg} 条退款订单，报错人工介入`
         );
         settledBankRowId.add(bankRow._rowId);
         for (const h of hits) toLockRefunds.set(refundIdOf(h.refundRow), h.refundRow);
@@ -1096,7 +1133,7 @@ function runStrategiesForGroup(ctx) {
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-reverse-multi-match',
           `与其他银行行同时关联到同一退款订单，无法消歧，请人工介入`,
-          `银行行（${bankRow._rowId}）与其他行同时命中同一退款订单（反向多笔），报错人工介入`
+          '银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入'
         );
         settledBankRowId.add(bankRow._rowId);
         toLockRefunds.set(rid, r);
@@ -1121,8 +1158,8 @@ function runStrategiesForGroup(ctx) {
   const s4OrderedBank = orderedBank.filter((b) => !settledBankRowId.has(b._rowId));
   // 本轮 S4 已被消费的 refund（在冻结快照内做 1v1，按 BillDate 早→晚取最近）。
   for (const bankRow of s4OrderedBank) {
-    // 仍未被本轮 S4 消费且在窗内（0≤diff≤21）的 refund（dayDiff 升序取最近）。
-    const inTol = matchS4(bankRow, refundsForS4.filter((ro) => isRefundAvailable(ro)));
+    // 仍未被本轮 S4 消费且在窗内（0≤diff≤s4ToleranceDays）的 refund（dayDiff 升序取最近）。
+    const inTol = matchS4(bankRow, refundsForS4.filter((ro) => isRefundAvailable(ro)), s4ToleranceDays);
     if (inTol.length > 0) {
       // S4 命中的 hit 无 _depositBizId（非入金表来源）→ consumeAndBackfill 内自然不收集，不污染集合。
       //   O1：S4 = 模糊命中（HIT_TYPE_FUZZY）。
@@ -1130,11 +1167,11 @@ function runStrategiesForGroup(ctx) {
       continue;
     }
 
-    // 窗内无可用 refund：判据 = 该 bank 到【冻结全集 refundsForS4】是否存在窗内候选（0≤diff≤21）。
+    // 窗内无可用 refund：判据 = 该 bank 到【冻结全集 refundsForS4】是否存在窗内候选（0≤diff≤s4ToleranceDays）。
     //   - 冻结全集空 / 无可解析日期对 → 提示（关联不到，非脏数据）
     //   - 无窗内候选（含 bank 早于全部退款的负 diff = 时序矛盾脏数据）→ 报错（不依赖被抢光顺序）
     //   - 有窗内候选但被抢光 → 提示（多出 bank 抢不到，非脏数据）
-    const s4win = classifyS4Window(bankRow, refundsForS4);
+    const s4win = classifyS4Window(bankRow, refundsForS4, s4ToleranceDays);
     if (refundsForS4.length > 0 && s4win.hasComparablePair && !s4win.hasInWindowCandidate) {
       if (blockedRefundIds) {
         for (const refundRow of refundsForS4) blockedRefundIds.add(refundIdOf(refundRow));
@@ -1142,12 +1179,12 @@ function runStrategiesForGroup(ctx) {
       // 真·时序矛盾/超容差：有可比较日期对但无窗内候选（含 bank 早于全部退款的负 diff）→ 报错人工介入。
       unmatchedRows.push(buildUnmatchedBankRow(
         bankRow, RESULT_ERROR,
-        `S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >${M.s4.toleranceDays} 天，请人工介入`
+        `S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >${s4ToleranceDays} 天，请人工介入`
       ));
       warn.push({
         rowId: bankRow._rowId,
         code: 'refund-backfill-date-over-tolerance',
-        message: `银行行（${bankRow._rowId}）S4 日期早于退款提交日期或超 ${M.s4.toleranceDays} 天容差，报错人工介入`
+        message: `银行行 S4 日期早于退款提交日期或超 ${s4ToleranceDays} 天容差，报错人工介入`
       });
     } else if (refundsForS4.length > 0 && !s4win.hasComparablePair) {
       if (blockedRefundIds) {
@@ -1168,35 +1205,26 @@ function runStrategiesForGroup(ctx) {
   //   （完全静默，已确认）。锁定的 refund 仍在报错行体现（不变）；银行侧覆盖由上方 S1~S4 + 各报错/提示分支保证（不变）。
 }
 
-// 产 1 条 bank 报错-人工介入行 + 收集 warning
+// 产 1 条 bank 报错-人工介入行 + 收集 warning。
+//   warning 的 message 不写内部行号 row_N（多文件合并后重编号，用户无法据此定位）：
+//   错误报告「对账ID」列由写出层按 rowId 补成银行行 ReconciliationId。
 function pushBankError(bankRow, unmatchedRows, warn, code, info, warnMessage) {
   unmatchedRows.push(buildUnmatchedBankRow(bankRow, RESULT_ERROR, info));
   warn.push({ rowId: bankRow._rowId, code, message: warnMessage });
 }
 
-// R4：bank 到 refund 集合是否存在「窗内候选」（单向 0 ≤ bank.BillDate − ro.valueDate ≤ toleranceDays）。
-//   去顺序依赖（对冻结全集判定，不随被抢光顺序变）。任一无法解析的日期对跳过；无窗内候选 → false。
-//   ⚠️ bank.BillDate 早于全部退款（diff 全为负）→ false（= 时序矛盾脏数据，走报错），与旧 minDayDiff（abs）方向不同。
-function hasInWindowCandidate(bankRow, refundSet) {
-  for (const ro of refundSet) {
-    const diff = signedDayDiff(bankRow[M.s4.bankDate], ro[M.s4.roDate]);
-    if (diff !== null && diff >= 0 && diff <= M.s4.toleranceDays) return true;
-  }
-  return false;
-}
-
 // R4（Fix#5 codex 复审）：S4 窗判定三态——区分「有可比较日期对但无窗内候选」(真·时序矛盾/超容差→报错)
 //   与「全无可比较日期对」(bank/ro 日期均不可解析→提示，非脏数据时序，不误报「日期早于退款提交日期」)。
 //   hasComparablePair：存在 ≥1 对 signedDayDiff !== null 的 (bank, ro)；
-//   hasInWindowCandidate：存在 diff ∈ [0, toleranceDays] 的候选。
-function classifyS4Window(bankRow, refundSet) {
+//   hasInWindowCandidate：存在 diff ∈ [0, toleranceDays] 的候选（toleranceDays 缺省为默认 21）。
+function classifyS4Window(bankRow, refundSet, toleranceDays = M.s4.toleranceDays) {
   let hasComparablePair = false;
   let inWindow = false;
   for (const ro of refundSet) {
     const diff = signedDayDiff(bankRow[M.s4.bankDate], ro[M.s4.roDate]);
     if (diff === null) continue;
     hasComparablePair = true;
-    if (diff >= 0 && diff <= M.s4.toleranceDays) { inWindow = true; break; }
+    if (diff >= 0 && diff <= toleranceDays) { inWindow = true; break; }
   }
   return { hasComparablePair, hasInWindowCandidate: inWindow };
 }
@@ -1257,6 +1285,7 @@ module.exports = {
   extractFirstCapture,
   yymmddToDateStr,
   matchS4,
+  resolveS4ToleranceDays,
   calculateBankPaymentSerialAmountDifference,
   matchBankPaymentSerialFuzzy,
   runBankPaymentSerialFuzzyFallback,

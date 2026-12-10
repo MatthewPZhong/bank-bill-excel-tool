@@ -1,5 +1,23 @@
 # 版本功能变更清单
 
+## v3.2.27（2026-12-10）
+
+本轮包含 7 个分支，均以 `v3.2.26` 标签（`5b810633`）为基线，按开始时间先后 `--no-ff` 合入：`feat/statement-dual-template-check`（`e5872365` → `125a67ef`）、`feat/ai-assistant-chat-enhancements`（`f5be309a` → `52cbbd35`）、`feat/archive-storage-change-dialog`（`fb1aec5c` → `674bc95e`）、`feat/dynamic-background-follow`（`3f8493e5` → `e0e625a8`）、`perf/xlsx-sst-spill-batch-io`（`86458ce5` → `44db16cf`）、`feat/refund-backfill-s4-tolerance`（`97e0c9b2` → `c2491a25`）、`perf/toolbox-rows-csv-direct`（`d7e1d0a4` → `9b0a2620`）。`origin/main` 仍为基线，没有需要合入的提交。
+
+- **明细+余额账单**（[spec](../changes/v3.2.27/feat/statement-dual-template-check/spec.md) D1–D15、§3、§5、§8；[模块说明](../src/main-process/balance-check/README.md)）：模板类型 `detail-balance`（`templates.template_type`），「Balance（余额校验）」存 `templates.balance_check_field`（启动补列，幂等）；只能是渠道子模板，取消子模板、移出或删除渠道时变回明细并清空。生成写出后调用 `src/main-process/balance-check/dual-template-check.js`：银行侧经 `buildMappedRows` 不套预处理过滤再读一遍（`rawSourceTextField` 取余额原文、`rawSourceTextEvidence` 取逐格证据），按账号 + 币种 + 日期汇总收入、支出、笔数与当天余额，与本次写出的明细比；结论进生成提示，不一致明细进报错文件，Billflow 写任务记录，不阻断生成、不写余额管理。读取层逐行判断实际查看的源格（账号、币种、发生额、日期与收支条件格：编码、数值账号的显示、合并 / 数组公式区域、网页表格公式、条件格显示与读值不同），读不准的行所在的一天记无法核对，报错文件按原因分类、只写行号。含该类型的模板包为 v14。
+- **AI助手浮窗迭代**（[spec](../changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md) D1–D4、B1–B11；[模块说明](../src/main-process/ai-assistant/README.md)）：新设置键 `ai_assistant_reply_height`（160–960，默认 320）、`ai_assistant_color`（`#rrggbb`，空串为默认白色），胶囊宽度默认 280；回车后等待条、出字后定高对话框并显示首问；`src/assistant/markdown.js` 按安全子集用 `createElement` / `textContent` 建节点（不用 `innerHTML`，链接不可点击、图片不加载），流式按块复用节点；右键菜单与只读的【聊天记录】窗口（主进程内存，按展开到缩回分组，上限 1,000,000 字 / 500 条，不落盘、不进日志、不发给模型）；配色按叠在桌面上的合成色保证对比度。
+- **存档【变更地址】**（[spec](../changes/v3.2.27/feat/archive-storage-change-dialog/spec.md) D1–D5、§4）：新增 `archive-center:select-storage-location`、`archive-center:discard-storage-selection`；`archive-center:change-storage-location` 改为只接收一次性 `selectionToken`，Main 记下所选目录的 realpath 与 dev/ino，提交时与首次写目标前两次复核，不符返回 `ARCHIVE_STORAGE_SELECTION_CHANGED`；迁移、journal、启动恢复与清理不变。`architecture/boundaries.json` 为 `renderer-dialog-app-settings` 授权两个新 API。
+- **退款回填 S4 日期差额边界**（[spec](../changes/v3.2.27/feat/refund-backfill-s4-tolerance/spec.md) D1–D5、§3）：场景 config `s4ToleranceDays`（0–999 整数；缺键按 21，新库种子带 21，不迁移）；无效值按 21 运行并在错误报告记 `refund-backfill-invalid-s4-tolerance`；后台 worker 建快照前把超出安全整数范围的值改为文本。7 个退款告警码登记「可能原因」。
+- **动态背景跟随**（[spec](../changes/v3.2.27/feat/dynamic-background-follow/spec.md)）：逐帧跟随鼠标的光晕，涟漪改短改小；开关默认改为不启用（没保存过开关的用户升级后为关闭）。
+- **XLSX 共享字符串落盘批量读写**（[spec](../changes/v3.2.27/perf/xlsx-sst-spill-batch-io/spec.md)）：`src/backend/xlsx/shared-strings-provider.js` 写入攒满缓冲再写出、顺序读取按块预读、缓存淘汰改常驻迭代器；读取结果不变。
+- **工具箱按行拆分 CSV 直写**（[spec](../changes/v3.2.27/perf/toolbox-rows-csv-direct/spec.md)）：普通档 CSV 按行拆分边读边分份写出，不经中间缓存；输出与校验不变。
+
+合入处理：`knowledge/backlog.md` 编号冲突，statement-dual 的 B231–B234 改为 B238–B241；`rules/integration-test-policy.md`「七」与 E13-G 覆盖报告取 release 侧后重新生成（`578ac5cd`、`f71b36f7`）；架构策略历史补登 5 条（`aa00b3a5`）。详见 `changes/v3.2.27/release.md`。
+
+审查：各分支在其分支上另做了外部审查（明细+余额账单 5 轮、共享字符串落盘 4 轮、存档与工具箱各 3 轮、AI助手 2 轮，见各 spec）。release 集成后对 `git diff 5b810633` 做 6 轮 Codex 审查（P1 / P2 / P3 依次为 1/5/2、1/3/2、1/2/2、2/1/7、2/5/1、3/1/2；第 6 轮只复核第 5 轮的修复），P1 全部修复，未修的 P3 登记 B242–B244。
+
+已知限制与顺延：见 `changes/v3.2.27/release.md`「遗留项处置」。
+
 ## v3.2.26（2026-12-08）
 
 本轮包含 6 个分支，均以 `v3.2.25` 标签（`35cba8c6`）为基线，按开始时间先后 `--no-ff` 合入：`feat/position-backend-reset`（`3a2530ab` → `4aae38e5`）、`fix/toolbox-worker-hardening`（`48706510` → `5bd132d0`）、`feat/single-date-statement-filter`（`e0a4a1eb` → `877bf647`）、`feat/dynamic-background-effect`（`144bc25a` → `a7cd950e`）、`feat/amazon-inbounds-management`（`54164c89` → `8833019b`）、`feat/ai-assistant-floating-window`（`9e7885b2` → `f8e49786`）；之后合入 `origin/main`（`b5d49722`，v3.2.25 发布记录与 B206、B207，`02fa0d3f`）。

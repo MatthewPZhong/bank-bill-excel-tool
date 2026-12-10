@@ -74,11 +74,12 @@ function assertSettingsError(fn, field) {
   });
 }
 
-test('LIMITS：三个数字项的范围与默认值，且默认值落在范围内', () => {
+test('LIMITS：四个数字项的范围与默认值，且默认值落在范围内（v3.2.27 胶囊宽度默认 280、新增对话框高度）', () => {
   assert.deepEqual(LIMITS, {
     idleSeconds: { min: 5, max: 600, defaultValue: 20 },
     dotDiameter: { min: 32, max: 96, defaultValue: 48 },
-    capsuleWidth: { min: 280, max: 720, defaultValue: 420 }
+    capsuleWidth: { min: 280, max: 720, defaultValue: 280 },
+    replyHeight: { min: 160, max: 960, defaultValue: 320 }
   });
   for (const limit of Object.values(LIMITS)) {
     assert.ok(limit.min <= limit.defaultValue && limit.defaultValue <= limit.max);
@@ -93,7 +94,9 @@ test('空库读出默认值：未启用、WorkBuddy 接入、未设置 Key、无
     enabled: false,
     idleSeconds: 20,
     dotDiameter: 48,
-    capsuleWidth: 420,
+    capsuleWidth: 280,
+    replyHeight: 320,
+    color: '#ffffff',
     provider: 'workbuddy',
     workbuddyModel: '',
     workbuddySessionId: '',
@@ -111,6 +114,8 @@ test('库里的值越界或不认识时按默认值读出，不抛错', () => {
       [KEYS.idleSeconds]: '9999',
       [KEYS.dotDiameter]: 'abc',
       [KEYS.capsuleWidth]: '12.5',
+      [KEYS.replyHeight]: '100',
+      [KEYS.color]: 'red',
       [KEYS.provider]: 'something-else',
       [KEYS.enabled]: 'true',
       [KEYS.windowPosition]: '{not json'
@@ -119,7 +124,9 @@ test('库里的值越界或不认识时按默认值读出，不抛错', () => {
   const current = settings.read();
   assert.equal(current.idleSeconds, 20);
   assert.equal(current.dotDiameter, 48);
-  assert.equal(current.capsuleWidth, 420);
+  assert.equal(current.capsuleWidth, 280);
+  assert.equal(current.replyHeight, 320);
+  assert.equal(current.color, '#ffffff', '不认识的颜色按默认白色');
   assert.equal(current.provider, 'workbuddy');
   assert.equal(current.enabled, false, '只有 "1" 表示启用');
   assert.equal(current.windowPosition, null);
@@ -218,6 +225,8 @@ test('savePatch：合法字段规范化后写库，并返回对界面的视图',
     idleSeconds: ' 30 ',
     dotDiameter: 64,
     capsuleWidth: '500',
+    replyHeight: ' 480 ',
+    color: ' #1A2B3C ',
     provider: 'gateway',
     workbuddyModel: '  gpt-4o  ',
     workbuddySessionId: ' sess-1 ',
@@ -228,6 +237,8 @@ test('savePatch：合法字段规范化后写库，并返回对界面的视图',
   assert.equal(database.store.get(KEYS.idleSeconds), '30');
   assert.equal(database.store.get(KEYS.dotDiameter), '64');
   assert.equal(database.store.get(KEYS.capsuleWidth), '500');
+  assert.equal(database.store.get(KEYS.replyHeight), '480');
+  assert.equal(database.store.get(KEYS.color), '#1a2b3c', '颜色统一存小写');
   assert.equal(database.store.get(KEYS.provider), 'gateway');
   assert.equal(database.store.get(KEYS.workbuddyModel), 'gpt-4o');
   assert.equal(database.store.get(KEYS.workbuddySessionId), 'sess-1');
@@ -237,7 +248,22 @@ test('savePatch：合法字段规范化后写库，并返回对界面的视图',
   assert.equal(view.idleSeconds, 30);
   assert.equal(view.provider, 'gateway');
   assert.equal(view.workbuddyModel, 'gpt-4o');
+  assert.deepEqual([view.replyHeight, view.color, view.defaultColor], [480, '#1a2b3c', '#ffffff']);
   assert.deepEqual(view, settings.toPublic());
+});
+
+test('savePatch：颜色空值即恢复默认（存空串、读出默认白色）；对话框高度边界', () => {
+  const { database, settings } = createHarness();
+  settings.savePatch({ color: '#000000' });
+  assert.equal(settings.read().color, '#000000');
+  for (const empty of ['', '   ', null, undefined]) {
+    settings.savePatch({ color: '#123456' });
+    const view = settings.savePatch({ color: empty });
+    assert.equal(database.store.get(KEYS.color), '', `恢复默认：${JSON.stringify(empty)}`);
+    assert.equal(view.color, '#ffffff');
+  }
+  assert.equal(settings.savePatch({ replyHeight: 160 }).replyHeight, 160);
+  assert.equal(settings.savePatch({ replyHeight: '960' }).replyHeight, 960);
 });
 
 test('savePatch：可把模型、会话、路径、地址清空', () => {
@@ -269,6 +295,17 @@ test('savePatch：每个字段的非法值都报在对应字段上', () => {
     ['idleSeconds', '20.5'],
     ['dotDiameter', '97'],
     ['capsuleWidth', ''],
+    ['replyHeight', '159'],
+    ['replyHeight', '961'],
+    ['replyHeight', '320px'],
+    ['color', 'red'],
+    ['color', '#fff'],
+    ['color', '#12345g'],
+    ['color', '#1234567'],
+    ['color', 'url(https://example.com/x.png)'],
+    ['color', 'rgb(0, 0, 0)'],
+    ['color', ['#ffffff']],
+    ['color', 0xffffff],
     ['provider', 'openai'],
     ['provider', ''],
     ['workbuddyModel', 'gpt 4'],
@@ -419,8 +456,8 @@ test('toPublic：只有 hasGatewayApiKey，不含 Key 明文、密文和窗口�
   assert.equal(serialized.includes(API_KEY), false);
   assert.equal(serialized.includes(ciphertext), false);
   assert.deepEqual(Object.keys(view).sort(), [
-    'capsuleWidth', 'dotDiameter', 'enabled', 'gatewayBaseUrl', 'gatewayModel', 'hasGatewayApiKey',
-    'idleSeconds', 'limits', 'provider', 'workbuddyCliPath', 'workbuddyModel', 'workbuddySessionId'
+    'capsuleWidth', 'color', 'defaultColor', 'dotDiameter', 'enabled', 'gatewayBaseUrl', 'gatewayModel', 'hasGatewayApiKey',
+    'idleSeconds', 'limits', 'provider', 'replyHeight', 'workbuddyCliPath', 'workbuddyModel', 'workbuddySessionId'
   ]);
   assert.deepEqual(view.limits, LIMITS);
 

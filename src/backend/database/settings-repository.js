@@ -102,7 +102,7 @@ function setDarkModeLightness(db, lightness) {
   return valid;
 }
 
-// v3.2.26：动态背景特效开关独立保存为 '1'/'0'；缺失或其他取值读回默认（开启）。
+// v3.2.26：动态背景特效开关独立保存为 '1'/'0'；缺失或其他取值读回默认（v3.2.27 起为不启用）。
 const DARK_MODE_DYNAMIC_BACKGROUND_KEY = 'dark_mode_dynamic_background';
 
 function getDynamicBackgroundEnabled(db) {

@@ -96,8 +96,16 @@ const REFUND_BACKFILL_FIELD_MAP = Object.freeze({
     depositAmountField: 'Credit Amount',                     // 入金行金额列（分比对）
     depositCurrencyField: 'Currency'
   }),
-  // —— S4 金额币种日期（R4：单向 0≤bank.BillDate−ro.valueDate≤21；文案口径=退款提交日期（=底层 valueDate））——
-  s4: Object.freeze({ bankDate: 'BillDate', roDate: 'valueDate', toleranceDays: 21 }),
+  // —— S4 金额币种日期（R4：单向 0≤bank.BillDate−ro.valueDate≤上限；文案口径=退款提交日期（=底层 valueDate））——
+  //   v3.2.27：上限可在「退款订单回填设置」配置（场景 config.s4ToleranceDays，0–999 整数）；
+  //   toleranceDays 为未配置/配置无效时的默认值 21，下限 0（单向）不变。
+  s4: Object.freeze({
+    bankDate: 'BillDate',
+    roDate: 'valueDate',
+    toleranceDays: 21,
+    minToleranceDays: 0,
+    maxToleranceDays: 999
+  }),
   // —— JPM（§5.5）——
   //   refund-backfill-rules-v2 D8：CustomerRef 二跳键/取值/比对字段改中性名（HK R3 复用同一套二跳，us 前缀名不副实）。
   jpm: Object.freeze({

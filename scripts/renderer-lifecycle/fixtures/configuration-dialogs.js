@@ -237,48 +237,101 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.match(await js('cfg.top().textContent'), /模板管理/);
   });
   // v3.2.24（spec：changes/v3.2.24/feat/balance-check/spec.md §3.1）：模板管理「大账号」列改为「模板类型」，渠道行不显示类型。
-  await test('模板管理「模板类型」列：模板与子模板显示明细账单 / 余额账单，渠道行留空', async () => {
+  await test('模板管理「模板类型」列：模板与子模板显示明细账单 / 余额账单 / 明细+余额账单，渠道行留空', async () => {
     await setup();
     await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A',bigAccountSummary:'来自账单',templateType:'detail'},
-        {id:4,name:'渠道 A-余额',channelId:7,channelName:'渠道 A',bigAccountSummary:'未设置',templateType:'balance'});
+        {id:4,name:'渠道 A-余额',channelId:7,channelName:'渠道 A',bigAccountSummary:'未设置',templateType:'balance'},
+        {id:5,name:'渠道 A-全量',channelId:7,channelName:'渠道 A',bigAccountSummary:'未设置',templateType:'detail-balance',balanceCheckField:'余额'});
       cfg.services.applyPreviewTemplates(cfg.templates);cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;void 0;`);
     assert.deepEqual(await js(`Array.from(cfg.top().querySelectorAll('thead th')).map(cell=>cell.textContent.trim())`), ['模板名称', '模板类型', '执行操作']);
     assert.deepEqual(await js(`Array.from(cfg.top().querySelectorAll('tbody tr')).map(row=>[row.className,row.cells[1].textContent.trim()])`),
-      [['template-channel-row', ''], ['template-child-row', '明细账单'], ['template-child-row', '余额账单'], ['', '明细账单'], ['', '明细账单']]);
+      [['template-channel-row', ''], ['template-child-row', '明细账单'], ['template-child-row', '余额账单'], ['template-child-row', '明细+余额账单'],
+        ['', '明细账单'], ['', '明细账单']]);
     assert.equal(await js(`cfg.top().textContent.includes('来自账单')||cfg.top().textContent.includes('未设置')`), false);
   });
-  await test('设为余额账单模板：只在勾选「设为子模板」后出现，勾选后只留 Balance / BillDate / MerchantId / Currency 四行，保存只带这四个字段与模板类型', async () => {
+  // v3.2.27：「设为余额账单模板」勾选框改为「模板类型」下拉（明细账单 / 余额账单 / 明细+余额账单），排在渠道右侧
+  await test('模板类型选余额账单：下拉只在勾选「子模板」后出现、默认明细账单，选后只留 Balance / BillDate / MerchantId / Currency 四行，保存只带这四个字段与模板类型', async () => {
     const fields=['Channel','BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'];
     const open = (templateExtra = '') => js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-余额',headers:['日期','账户','币别','日终余额']${templateExtra}},
         targetFields:${JSON.stringify(fields)},mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']},{templateField:'Remark',mappedField:'币别',mappedFields:['币别']},
           {templateField:'Balance',mappedField:'日终余额',mappedFields:['日终余额']},{templateField:'MerchantId',mappedField:'账户',mappedFields:['账户']},{templateField:'Currency',mappedField:'币别',mappedFields:['币别']}]})).handle;
-      cfg.overlay=cfg.top();cfg.child=cfg.overlay.querySelector('[data-role="is-child"]');cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');
+      cfg.overlay=cfg.top();cfg.child=cfg.overlay.querySelector('[data-role="is-child"]');cfg.type=cfg.overlay.querySelector('[data-role="template-type"]');
+      cfg.setType=value=>{cfg.type.value=value;cfg.type.dispatchEvent(new Event('change'));};
       cfg.shown=slot=>getComputedStyle(cfg.overlay.querySelector('[data-slot="'+slot+'"]')).display!=='none';
       cfg.visibleRows=()=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(row=>row.cells[0].textContent.trim());
       cfg.set=(input,checked)=>{input.checked=checked;input.dispatchEvent(new Event('change'));};void 0;`);
     await setup();
     await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);`);
-    // 普通模板：未勾选「设为子模板」时原位置仍是「渠道存在多个子模板」
+    // 普通模板：未勾选「子模板」时原位置仍是「渠道存在多个子模板」
     await open();
-    assert.deepEqual(await js(`[cfg.child.checked,cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.visibleRows().length]`), [false, true, false, fields.length]);
+    assert.deepEqual(await js(`[cfg.child.checked,cfg.shown('create-channel'),cfg.shown('template-type'),cfg.visibleRows().length]`), [false, true, false, fields.length]);
+    // 头部顺序：子模板、渠道存在多个子模板、渠道、模板类型
+    assert.deepEqual(await js(`Array.from(cfg.overlay.querySelector('.dialog-header-checkboxes').children).map(item=>{const copy=item.cloneNode(true);
+        copy.querySelectorAll('select').forEach(select=>select.remove());return copy.textContent.trim();})`),
+      ['子模板', '渠道存在多个子模板', '渠道', '模板类型']);
+    assert.deepEqual(await js(`Array.from(cfg.type.options).map(option=>[option.value,option.textContent])`),
+      [['detail', '明细账单'], ['balance', '余额账单'], ['detail-balance', '明细+余额账单']]);
     await js(`cfg.set(cfg.child,true);cfg.overlay.querySelector('[data-role="channel-select"]').value='7';`);
-    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.balance.checked,cfg.visibleRows().length]`), [false, true, false, fields.length]);
-    await js(`cfg.set(cfg.balance,true);`);
+    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('template-type'),cfg.type.value,cfg.visibleRows().length]`), [false, true, 'detail', fields.length]);
+    await js(`cfg.setType('balance');`);
     assert.deepEqual(await js('cfg.visibleRows().slice().sort()'), ['Balance', 'BillDate', 'Currency', 'MerchantId']);
     await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     const saved = await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>({type:call.args[0].templateType,channel:call.args[0].channel,
       fields:call.args[0].mappings.filter(item=>item.mappedField).map(item=>item.templateField).sort()}))`);
     assert.deepEqual(saved, [{ type: 'balance', channel: { mode: 'join', channelId: 7 }, fields: ['Balance', 'BillDate', 'Currency', 'MerchantId'] }]);
-    // 取消「设为子模板」时一并退出余额账单模板，全部字段恢复显示
+    // 取消「子模板」时一并退出余额账单模板，全部字段恢复显示
     await js('cfg.host.closeAll?.();');
     await open(",channelId:7,channelName:'渠道 A',templateType:'balance'");
-    assert.deepEqual(await js(`[cfg.child.checked,cfg.balance.checked,cfg.shown('balance-template'),cfg.visibleRows().length]`), [true, true, true, 4]);
-    await js(`cfg.set(cfg.balance,false);`);
+    assert.deepEqual(await js(`[cfg.child.checked,cfg.type.value,cfg.shown('template-type'),cfg.visibleRows().length]`), [true, 'balance', true, 4]);
+    await js(`cfg.setType('detail');`);
     assert.equal(await js('cfg.visibleRows().length'), fields.length);
-    await js(`cfg.set(cfg.balance,true);cfg.set(cfg.child,false);`);
-    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('balance-template'),cfg.visibleRows().length]`), [true, false, fields.length]);
+    await js(`cfg.setType('balance');cfg.set(cfg.child,false);`);
+    assert.deepEqual(await js(`[cfg.shown('create-channel'),cfg.shown('template-type'),cfg.type.value,cfg.visibleRows().length]`), [true, false, 'detail', fields.length]);
     await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].templateType,call.args[0].channel||null]).at(-1)`), ['detail', { mode: 'none' }]);
+    assert.deepEqual(await js('cfg.errors'), []);
+  });
+  // v3.2.27（spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md §3.2）
+  await test('模板类型选明细+余额账单：全部字段照常显示，Balance 改称「Balance（制作账单）」，其下多一行「Balance（余额校验）」；未选列不能保存，保存带类型与所选列', async () => {
+    const fields=['Channel','BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'];
+    const open = (templateExtra = '') => js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-全量',headers:['日期','账户','币别','收入','日终余额']${templateExtra}},
+        targetFields:${JSON.stringify(fields)},mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']},{templateField:'Remark',mappedField:'币别',mappedFields:['币别']},
+          {templateField:'Balance',mappedField:'通过发生额计算',mappedFields:[]},{templateField:'MerchantId',mappedField:'账户',mappedFields:['账户']},{templateField:'Credit Amount',mappedField:'收入',mappedFields:['收入']}]})).handle;
+      cfg.overlay=cfg.top();cfg.child=cfg.overlay.querySelector('[data-role="is-child"]');cfg.type=cfg.overlay.querySelector('[data-role="template-type"]');
+      cfg.setType=value=>{cfg.type.value=value;cfg.type.dispatchEvent(new Event('change'));};
+      cfg.checkRow=cfg.overlay.querySelector('tr[data-role="balance-check-field"]');cfg.checkSelect=cfg.checkRow.querySelector('[data-role="balance-check-select"]');
+      cfg.visibleRows=()=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(row=>row.cells[0].textContent.trim());
+      cfg.set=(input,checked)=>{input.checked=checked;input.dispatchEvent(new Event('change'));};
+      cfg.saves=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>({type:call.args[0].templateType,check:call.args[0].balanceCheckField,
+        fields:call.args[0].mappings.filter(item=>item.mappedField).map(item=>item.templateField).sort()}));void 0;`);
+    await setup();
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'});cfg.services.applyPreviewTemplates(cfg.templates);`);
+    await open();
+    // 明细账单：没有「Balance（余额校验）」行，Balance 行名称不变
+    assert.deepEqual(await js(`[cfg.visibleRows().length,cfg.visibleRows().includes('Balance'),cfg.visibleRows().includes('Balance（余额校验）')]`), [fields.length, true, false]);
+    await js(`cfg.set(cfg.child,true);cfg.overlay.querySelector('[data-role="channel-select"]').value='7';cfg.setType('detail-balance');`);
+    const rows = await js('cfg.visibleRows()');
+    assert.equal(rows.length, fields.length + 1);
+    assert.deepEqual(rows.slice(rows.indexOf('Balance（制作账单）'), rows.indexOf('Balance（制作账单）') + 2), ['Balance（制作账单）', 'Balance（余额校验）']);
+    // 只列账单里的列，不含「通过发生额计算」「无」等选项；不是映射行
+    assert.deepEqual(await js(`[Array.from(cfg.checkSelect.options).map(option=>option.value),cfg.checkRow.hasAttribute('data-template-field'),cfg.checkSelect.value]`),
+      [['', '日期', '账户', '币别', '收入', '日终余额'], false, '']);
+    // 未选列：提示，不保存
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js(`[cfg.saves().length,cfg.top()!==cfg.overlay,cfg.top().textContent.includes('请为「Balance（余额校验）」选择账单中的余额列')]`), [0, true, true]);
+    await js(`cfg.top().querySelector('button').click();`); await tick();
+    await js(`cfg.checkSelect.value='日终余额';cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.saves()'), [{ type: 'detail-balance', check: '日终余额', fields: ['Balance', 'BillDate', 'Credit Amount', 'MerchantId', 'Remark'] }]);
+    // 重新打开：带出已存的类型与列；改回明细账单后该行隐藏、名称还原，保存不带列
+    await js('cfg.host.closeAll?.();');
+    await open(",channelId:7,channelName:'渠道 A',templateType:'detail-balance',balanceCheckField:'日终余额'");
+    assert.deepEqual(await js(`[cfg.child.checked,cfg.type.value,cfg.checkSelect.value,cfg.visibleRows().includes('Balance（余额校验）')]`), [true, 'detail-balance', '日终余额', true]);
+    await js(`cfg.setType('balance');`);
+    assert.deepEqual(await js(`[cfg.visibleRows().length,cfg.visibleRows().includes('Balance'),cfg.visibleRows().includes('Balance（余额校验）')]`), [4, true, false]);
+    await js(`cfg.setType('detail');`);
+    assert.deepEqual(await js(`[cfg.visibleRows().length,cfg.visibleRows().includes('Balance'),cfg.visibleRows().includes('Balance（余额校验）')]`), [fields.length, true, false]);
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.saves().at(-1)'), { type: 'detail', check: '', fields: ['Balance', 'BillDate', 'Credit Amount', 'MerchantId', 'Remark'] });
     assert.deepEqual(await js('cfg.errors'), []);
   });
   await test('已开启拆分/合并的明细模板改成余额账单模板：Currency 解除互斥禁用可以选择；切回明细账单按拆分设置重新禁用', async () => {
@@ -290,14 +343,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']},{templateField:'MerchantId',mappedField:'账户',mappedFields:['账户']},
           {templateField:'Balance',mappedField:'日终余额',mappedFields:['日终余额']},
           {templateField:'是否拆分/合并明细账单',mappedField:'是',mappedFields:[]},{templateField:'复用模块字段的映射关系',mappedField:'否',mappedFields:[]}]})).handle;
-      cfg.overlay=cfg.top();cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');
+      cfg.overlay=cfg.top();cfg.type=cfg.overlay.querySelector('[data-role="template-type"]');
+      cfg.setType=value=>{cfg.type.value=value;cfg.type.dispatchEvent(new Event('change'));};
       cfg.fieldRow=name=>Array.from(cfg.overlay.querySelectorAll('tbody tr')).find(row=>row.dataset.templateField===name);
       cfg.currency=()=>cfg.fieldRow('Currency').querySelector('.mapping-select');
       cfg.locked=name=>[cfg.fieldRow(name).querySelector('.mapping-select').disabled,cfg.fieldRow(name).classList.contains('bill-split-merge-disabled')];
       cfg.set=(input,checked)=>{input.checked=checked;input.dispatchEvent(new Event('change'));};void 0;`);
     // 明细账单且开启拆分：Currency、Credit Amount 被互斥禁用
     assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.locked('Credit Amount')]`), [[true, true], [true, true]]);
-    await js(`cfg.set(cfg.balance,true);`);
+    await js(`cfg.setType('balance');`);
     assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.fieldRow('Currency').classList.contains('mapping-row-balance-hidden'),cfg.fieldRow('Currency').hasAttribute('title')]`), [[false, false], false, false]);
     await js(`cfg.currency().value='币别';cfg.currency().dispatchEvent(new Event('change',{bubbles:true}));cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].templateType,
@@ -309,8 +363,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         targetFields:['BillDate','MerchantId','Currency','Credit Amount','Balance','是否拆分/合并明细账单','复用模块字段的映射关系'],
         billSplitGroupFields:['是否拆分/合并明细账单','复用模块字段的映射关系'],
         mappings:[{templateField:'是否拆分/合并明细账单',mappedField:'是',mappedFields:[]},{templateField:'复用模块字段的映射关系',mappedField:'否',mappedFields:[]}]})).handle;
-      cfg.overlay=cfg.top();cfg.balance=cfg.overlay.querySelector('[data-role="balance-template"]');void 0;`);
-    await js(`cfg.set(cfg.balance,true);cfg.currency().value='币别';cfg.set(cfg.balance,false);`);
+      cfg.overlay=cfg.top();cfg.type=cfg.overlay.querySelector('[data-role="template-type"]');void 0;`);
+    await js(`cfg.setType('balance');cfg.currency().value='币别';cfg.setType('detail');`);
     assert.deepEqual(await js(`[cfg.locked('Currency'),cfg.currency().value]`), [[true, true], '']);
     assert.deepEqual(await js('cfg.errors'), []);
   });
@@ -3588,6 +3642,22 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`cfg.top().querySelector('button').click();`); await tick();
     await js(`(()=>{const select=cfg.sel('MerchantId');select.value='';select.dispatchEvent(new Event('change',{bubbles:true}));
       cfg.setBfRow(1,'targetField','交易日期');})()`);
+    // v3.2.27：明细+余额账单的「Balance（余额校验）」所选的列也是余额源列，同样不能回填（它不是映射行，另行取值）
+    await js(`(()=>{const dialog=cfg.sel('MerchantId').closest('.modal-card');cfg.typeBox=dialog.querySelector('[data-role="is-child"]');
+      cfg.typeSelect=dialog.querySelector('[data-role="template-type"]');cfg.checkSelect=dialog.querySelector('[data-role="balance-check-select"]');
+      cfg.setType=(checked,type)=>{cfg.typeBox.checked=checked;cfg.typeBox.dispatchEvent(new Event('change'));
+        cfg.typeSelect.value=type;cfg.typeSelect.dispatchEvent(new Event('change'));};
+      cfg.setType(true,'detail-balance');cfg.checkSelect.value='对手户名';
+      cfg.setBfRow(1,'targetField','对手户名');cfg.bf('[data-action=save]').click();})()`); await tick();
+    assert.match(await js('cfg.top().textContent'), /跨 Sheet 回填：「对手户名」用于发生额、余额、币种或账户映射，不能作为回填字段/);
+    await js(`cfg.top().querySelector('button').click();`); await tick();
+    // 模板类型不是明细+余额账单时，该行不显示、所选的列不算
+    await js(`cfg.setType(true,'detail');cfg.bf('[data-action=save]').click();`); await tick();
+    assert.equal(await js('cfg.top()===cfg.backfill'), false, '改回明细账单后该列可以回填，回填设置保存成功');
+    await js(`(()=>{cfg.checkSelect.value='';cfg.setType(false,'detail');
+      cfg.overlayOfMapping=cfg.sel('MerchantId').closest('.modal-overlay');})()`);
+    await js(`cfg.sel('MerchantId').closest('.modal-card').querySelector('.cross-sheet-backfill-btn').click();cfg.backfill=cfg.top();void 0;`); await tick();
+    await js(`cfg.setBfRow(1,'targetField','交易日期');`);
     // 删除 / 新增回填行；删到最后一行保留空白行
     await js(`cfg.bf('[data-action=add-field]').click();cfg.bfRow(2).querySelector('[data-backfill-action=remove]').click();void 0;`);
     assert.deepEqual(await js('cfg.bfRows()'), [['交易日期', 'ValueDate'], ['交易日期', 'Channel']]);
@@ -4020,10 +4090,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   }
 
   // Codex 审查第 9 轮：余额校验读取账单日期同样按模板的日期格式，余额账单模板下「日期格式」行照常显示，分组标题等其余行隐藏
-  await test('日期格式：设为余额账单模板时「日期格式」行照常显示，可在保存前设置', async () => {
+  await test('日期格式：模板类型选余额账单时「日期格式」行照常显示，可在保存前设置', async () => {
     await openDateFormatMapping();
     await js(`cfg.flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
-      cfg.flip('is-child',true);cfg.flip('balance-template',true);void 0;`);
+      cfg.flip('is-child',true);
+      cfg.type=cfg.overlay.querySelector('[data-role="template-type"]');cfg.type.value='balance';cfg.type.dispatchEvent(new Event('change'));void 0;`);
     assert.deepEqual(await js(`[cfg.dateRow().classList.contains('mapping-row-balance-hidden'),
       [...cfg.overlay.querySelectorAll('tbody tr')].find(row=>row.textContent.trim()==='个性化映射设置').classList.contains('mapping-row-balance-hidden'),
       cfg.overlay.querySelector('tr[data-template-field="Remark"]').classList.contains('mapping-row-balance-hidden')]`), [false, true, true]);
@@ -4086,6 +4157,90 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`Boolean(cfg.overlay.querySelector('tr[data-role="date-format"]'))`), false);
     await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedDate()'), [{ has: false, value: undefined, rows: 0 }]);
+  });
+
+  // v3.2.27：头部在「渠道」右侧多了「模板类型」下拉框（本机实测时勾选框文字曾被挤成两行；勾选框文案同版由「设为子模板」改为「子模板」）
+  for (const theme of ['light', 'dark']) await test(`映射关系管理头部布局（${theme}）：勾选「子模板」后渠道、模板类型同一行，「渠道」左沿对齐「映射字段」列，文字不换行，不压住关闭按钮；渠道名很长时下拉框限宽`, async () => {
+    await setup({ width: 1440, height: 900, theme, zoom: 1 });
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'},
+        {id:4,name:'长名渠道',channelId:8,channelName:'名称特别特别特别长的示例渠道银行股份有限公司-新加坡'});
+      cfg.services.applyPreviewTemplates(cfg.templates);
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-全量',headers:['日期','账户','日终余额']},
+        targetFields:['BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'],mappings:[]})).handle;
+      cfg.overlay=cfg.top();cfg.headerBox=cfg.overlay.querySelector('.dialog-header-checkboxes');
+      cfg.headerGeometry=()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
+        const visible=Array.from(cfg.headerBox.children).filter(item=>getComputedStyle(item).display!=='none');
+        const boxes=visible.map(rect),close=rect(cfg.overlay.querySelector('.dialog-header .icon-close')),title=rect(cfg.overlay.querySelector('.dialog-title'));
+        const label=rect(cfg.overlay.querySelector('[data-role="is-child"]').closest('label'));
+        const column=cfg.overlay.querySelector('.mapping-wrapper thead th:nth-child(2)');
+        const columnTextLeft=rect(column).left+parseFloat(getComputedStyle(column).paddingLeft);
+        return {count:visible.length,labelOneLine:label.height<=24,secondAlignedWithMappingColumn:Math.abs(boxes[1].left-columnTextLeft)<=1,
+          oneLine:boxes.every(item=>Math.abs(middle(item)-middle(boxes[0]))<=3),
+          ordered:boxes.every((item,index)=>index===0||item.left>=boxes[index-1].right),
+          clearOfTitle:boxes[0].left>=title.right,clearOfClose:boxes[boxes.length-1].right<=close.left};};void 0;`);
+    await layout.settle();
+    const ok = { labelOneLine: true, secondAlignedWithMappingColumn: true, oneLine: true, ordered: true, clearOfTitle: true, clearOfClose: true };
+    const unchecked = await js('cfg.headerGeometry()');
+    assert.deepEqual(unchecked, { count: 2, ...ok });
+    await js(`(()=>{const box=cfg.overlay.querySelector('[data-role="is-child"]');box.checked=true;box.dispatchEvent(new Event('change'));
+      const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='detail-balance';type.dispatchEvent(new Event('change'));})()`);
+    await layout.settle();
+    const checked = await js('cfg.headerGeometry()');
+    assert.deepEqual(checked, { count: 3, ...ok });
+    await layout.evidence(`mapping-dialog-template-type-${theme}`, { unchecked, checked });
+    await js(`(()=>{const select=cfg.overlay.querySelector('[data-role="channel-select"]');select.value='8';select.dispatchEvent(new Event('change'));})()`);
+    await layout.settle();
+    const longChannel = await js('cfg.headerGeometry()');
+    assert.deepEqual(longChannel, { count: 3, ...ok });
+    await layout.evidence(`mapping-dialog-template-type-long-channel-${theme}`, { longChannel });
+    await js('cfg.host.closeAll?.();');
+  });
+
+  await test('明细+余额账单：「Balance（余额校验）」所选的列已不在表头里时回显为「X（已删除）」并标红，改选后去掉标红', async () => {
+    await setup({ width: 1440, height: 900, theme: 'light', zoom: 1 });
+    await js(`cfg.templates.push({id:3,name:'渠道 A',channelId:7,channelName:'渠道 A'},
+        {id:9,name:'渠道 A-全量',channelId:7,channelName:'渠道 A',templateType:'detail-balance'});
+      cfg.services.applyPreviewTemplates(cfg.templates);
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({
+        template:{id:9,name:'渠道 A-全量',headers:['日期','账户','账面余额'],balanceCheckField:'旧余额',
+          channelId:7,channelName:'渠道 A',templateType:'detail-balance'},
+        targetFields:['BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'],mappings:[]})).handle;
+      cfg.overlay=cfg.top();cfg.checkSelect=cfg.overlay.querySelector('[data-role="balance-check-select"]');void 0;`);
+    await layout.settle();
+    // 这一行对用户可见、下拉框点得到（已归属渠道的明细+余额账单模板）
+    assert.deepEqual(await js(`(()=>{const box=cfg.checkSelect.getBoundingClientRect();
+      const top=document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2);
+      return {type:cfg.overlay.querySelector('[data-role="template-type"]').value,visible:box.width>0&&box.height>0,hit:top===cfg.checkSelect};})()`),
+    { type: 'detail-balance', visible: true, hit: true });
+    assert.deepEqual(await js(`({value:cfg.checkSelect.value,text:cfg.checkSelect.selectedOptions[0].textContent,stale:cfg.checkSelect.classList.contains('is-stale')})`),
+      { value: '旧余额', text: '旧余额（已删除）', stale: true });
+    await js(`cfg.checkSelect.value='账面余额';cfg.checkSelect.dispatchEvent(new Event('change',{bubbles:true}));`);
+    assert.equal(await js(`cfg.checkSelect.classList.contains('is-stale')`), false);
+    await js('cfg.host.closeAll?.();');
+  });
+
+  await test('映射关系管理头部布局（最小窗口、150% 缩放）：渠道名很长时模板类型下拉框收窄，不压住关闭按钮，各控件仍可点到', async () => {
+    await setup({ width: 1080, height: 720, theme: 'light', zoom: 1.5 });
+    await js(`cfg.templates.push({id:4,name:'长名渠道',channelId:8,channelName:'名称特别特别特别长的示例渠道银行股份有限公司-新加坡'});
+      cfg.services.applyPreviewTemplates(cfg.templates);
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'渠道 A-全量',headers:['日期','账户','日终余额']},
+        targetFields:['BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'],mappings:[]})).handle;
+      cfg.overlay=cfg.top();
+      (()=>{const box=cfg.overlay.querySelector('[data-role="is-child"]');box.checked=true;box.dispatchEvent(new Event('change'));
+        const select=cfg.overlay.querySelector('[data-role="channel-select"]');select.value='8';select.dispatchEvent(new Event('change'));
+        const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='detail-balance';type.dispatchEvent(new Event('change'));})();void 0;`);
+    await layout.settle();
+    const narrow = await js(`(()=>{const rect=element=>element.getBoundingClientRect();
+      const close=cfg.overlay.querySelector('.dialog-header .icon-close'),type=cfg.overlay.querySelector('[data-role="template-type"]'),
+        channel=cfg.overlay.querySelector('[data-role="channel-select"]'),header=cfg.overlay.querySelector('.dialog-header');
+      const hit=element=>{const box=rect(element);const top=document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2);return top===element||element.contains(top);};
+      return {typeClearOfClose:rect(type).right<=rect(close).left,channelBeforeType:rect(channel).right<=rect(type).left,
+        typeWideEnough:rect(type).width>=80,closeInside:rect(close).right<=rect(header).right+1,
+        hitClose:hit(close),hitType:hit(type),hitChannel:hit(channel)};})()`);
+    assert.deepEqual(narrow, { typeClearOfClose: true, channelBeforeType: true, typeWideEnough: true, closeInside: true,
+      hitClose: true, hitType: true, hitChannel: true });
+    await layout.evidence('mapping-dialog-template-type-narrow', { narrow });
+    await js('cfg.host.closeAll?.();');
   });
 
   for (const theme of ['light', 'dark']) await test(`日期格式布局（${theme}）：勾选框与同组勾选行对齐，【设置】与预览同一行；弹窗控件同一行、说明在下拉框下方且正文无滚动条、【保存】在【取消】左侧`, async () => {

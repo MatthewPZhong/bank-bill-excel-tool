@@ -5,6 +5,8 @@
 //   - 停止（cancel）保留已输出内容；缩回（reset）另外清空对话历史。
 //   - 每轮有递增的 turnId，推给浮窗的事件都带它；已停止的轮次迟到的增量一律丢弃。
 //   - 对话历史只在内存，且只有需要自带上下文的接入（直连网关）才使用。
+//   - v3.2.27：每轮开始、结束时另通知 onTurnStarted / onTurnFinished（供【聊天记录】留底，只在内存）；
+//     通知出错不影响本轮。发给模型的历史仍按上面的规则，缩回即清空。
 
 const MAX_INPUT_LENGTH = 8000;
 const MAX_HISTORY_MESSAGES = 40;
@@ -12,7 +14,7 @@ const MAX_HISTORY_MESSAGES = 40;
 const MAX_REPLY_LENGTH = 100000;
 const MAX_HISTORY_LENGTH = 300000;
 
-function createConversation({ getProvider, emit, onError }) {
+function createConversation({ getProvider, emit, onError, onTurnStarted, onTurnFinished }) {
   let nextTurnId = 1;
   let active = null;
   let history = [];
@@ -24,6 +26,15 @@ function createConversation({ getProvider, emit, onError }) {
       emit(event);
     } catch (_error) {
       // 浮窗已关闭时推送失败，不影响状态机
+    }
+  }
+
+  function notify(hook, payload) {
+    if (typeof hook !== 'function') return;
+    try {
+      hook(payload);
+    } catch (_error) {
+      // 留底失败不影响对话
     }
   }
 
@@ -48,6 +59,7 @@ function createConversation({ getProvider, emit, onError }) {
       }
     }
     safeEmit({ type: 'turn-end', turnId: turn.turnId, reason, ...(message ? { message } : {}) });
+    notify(onTurnFinished, { turnId: turn.turnId, text: turn.text, reply: turn.reply, reason, ...(message ? { message } : {}) });
   }
 
   function send(rawText) {
@@ -59,6 +71,7 @@ function createConversation({ getProvider, emit, onError }) {
     const turn = { turnId: nextTurnId++, text, reply: '', provider: null, handle: null };
     active = turn;
     safeEmit({ type: 'turn-start', turnId: turn.turnId });
+    notify(onTurnStarted, { turnId: turn.turnId, text });
     // 上一轮已对界面停止、底层（命令行进程 / 请求）还没收尾：等它结束再开始这一轮，
     //   免得两个命令行进程同时用同一个会话。等待期间按停止 / 缩回，这一轮直接取消、不会启动。
     if (running.size) {

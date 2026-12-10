@@ -1,6 +1,8 @@
 'use strict';
 
 // v3.2.26 动态背景特效：深色模式下主页面底层的一片淡字符，鼠标在功能框外移动时泛起圆形涟漪。
+// v3.2.27：加一团逐帧贴着鼠标的光晕，涟漪改短改小——原先只有每 140ms 才生成一道、持续 1.6 秒的涟漪，
+// 亮带整体落后鼠标约 0.6 秒，快速移动时鼠标处是暗的。
 // 本文件不读 desktopApi、不发 IPC；是否启用由应用壳按外观设置与当前主题决定后调用 setActive。
 (function installDynamicBackground(root) {
   const GLYPH_COLOR = '#FF79C6';
@@ -15,12 +17,21 @@
   const MIN_VISIBLE_ALPHA = 0.02;
   const MAX_DEVICE_PIXEL_RATIO = 2;
 
-  const RIPPLE_LIFE_MS = 1600;
-  const RIPPLE_MAX_RADIUS = 190;
-  const RIPPLE_RING_WIDTH = 22;
-  const SPAWN_MIN_INTERVAL_MS = 140;
-  const SPAWN_MIN_DISTANCE = 36;
-  const MAX_RIPPLES = 10;
+  const RIPPLE_LIFE_MS = 650;
+  const RIPPLE_MAX_RADIUS = 110;
+  const RIPPLE_RING_WIDTH = 18;
+  const RIPPLE_AFTERGLOW = 0.08;
+  const SPAWN_MIN_INTERVAL_MS = 110;
+  const SPAWN_MIN_DISTANCE = 30;
+  const MAX_RIPPLES = 5;
+  // 鼠标光晕：以鼠标当前位置为中心的一团亮字，每帧跟着走；鼠标停下或移入功能框后保持片刻再淡出。
+  const CURSOR_GLOW_RADIUS = 44;
+  const CURSOR_GLOW_STRENGTH = 0.8;
+  const CURSOR_GLOW_HOLD_MS = 120;
+  const CURSOR_GLOW_FADE_MS = 380;
+  const CURSOR_GLOW_REACH = CURSOR_GLOW_RADIUS * 2.5;
+  // 被点亮的字符换字的间隔；太快会满屏闪。
+  const LIT_GLYPH_PERIOD_MS = 140;
   // 只有常驻层时约 12 帧/秒；有涟漪时跟随屏幕刷新。
   const AMBIENT_FRAME_MS = 80;
   // 没有涟漪时不逐帧空转：用定时器睡到下一次常驻帧之前，提前一帧左右醒来再交给 requestAnimationFrame 对齐。
@@ -62,8 +73,23 @@
     const distance = Math.hypot(dx, dy);
     const offset = (distance - radius) / RIPPLE_RING_WIDTH;
     const ring = Math.exp(-offset * offset);
-    const afterglow = distance < radius && radius > 0 ? 0.14 * (distance / radius) : 0;
+    const afterglow = distance < radius && radius > 0 ? RIPPLE_AFTERGLOW * (distance / radius) : 0;
     return (ring + afterglow) * fade;
+  }
+
+  // 鼠标光晕在某点的亮度：离鼠标越近越亮；idle 是距上一次框外移动过去的时间，超过保持时间后线性淡出。
+  function cursorGlowIntensity(dx, dy, idle = 0) {
+    if (idle < 0 || idle >= CURSOR_GLOW_HOLD_MS + CURSOR_GLOW_FADE_MS) return 0;
+    const fade = idle <= CURSOR_GLOW_HOLD_MS ? 1 : 1 - (idle - CURSOR_GLOW_HOLD_MS) / CURSOR_GLOW_FADE_MS;
+    const offset = Math.hypot(dx, dy) / CURSOR_GLOW_RADIUS;
+    return CURSOR_GLOW_STRENGTH * Math.exp(-offset * offset) * fade;
+  }
+
+  function cursorGlowBox(pointer) {
+    return {
+      left: pointer.x - CURSOR_GLOW_REACH, right: pointer.x + CURSOR_GLOW_REACH,
+      top: pointer.y - CURSOR_GLOW_REACH, bottom: pointer.y + CURSOR_GLOW_REACH
+    };
   }
 
   // 常驻层：几组慢速正弦叠成缓慢流动的明暗，外加零星闪烁；整体保持很淡。
@@ -146,6 +172,10 @@
     // 已结束或被数量上限挤掉的涟漪：下一帧把它们波及过的范围重画一次，抹掉残留的亮字。
     let retired = [];
     let lastSpawn = null;
+    // 鼠标在功能框外最近一次的位置与时间；光晕淡完后清空。
+    let pointer = null;
+    // 画面上现存光晕占的范围：鼠标移走或光晕淡完后，下一帧把这块重画一次。
+    let glowPainted = null;
     let frame = null;
     let idleTimer = null;
     let sizeObserver = null;
@@ -214,11 +244,12 @@
         if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
         lit += rippleIntensity(dx, dy, time - ripple.time);
       }
+      if (pointer) lit += cursorGlowIntensity(centerX - pointer.x, centerY - pointer.y, time - pointer.time);
       const alpha = ambientAlpha(col, row, ambientTime) + lit;
       if (alpha < MIN_VISIBLE_ALPHA) return;
       // 被涟漪点亮的字符跳变得更快，常驻层每格按各自相位缓慢换字。
       const tick = lit > 0.08
-        ? Math.floor(time / 90)
+        ? Math.floor(time / LIT_GLYPH_PERIOD_MS)
         : Math.floor((ambientTime + hash01(col, row, 3) * AMBIENT_GLYPH_PERIOD_MS) / AMBIENT_GLYPH_PERIOD_MS);
       context.globalAlpha = Math.min(1, alpha);
       context.drawImage(
@@ -238,13 +269,18 @@
       context.globalAlpha = 1;
       lastAmbientAt = time;
       retired = [];
+      glowPainted = pointer ? cursorGlowBox(pointer) : null;
     }
 
-    // 两次整窗重画之间：只重画涟漪波及的格子，常驻层沿用上次整窗重画的时间点，与周围一致。
+    // 两次整窗重画之间：只重画涟漪与鼠标光晕波及的格子，常驻层沿用上次整窗重画的时间点，与周围一致。
     function paintRipples(time) {
       const boxes = ripples.map((ripple) => rippleBox(ripple, time - ripple.time))
         .concat(retired.map((ripple) => rippleBox(ripple, RIPPLE_LIFE_MS)));
       retired = [];
+      // 光晕跟着鼠标走：上一帧占的范围要擦掉，这一帧的位置要画上。
+      if (glowPainted) boxes.push(glowPainted);
+      glowPainted = pointer ? cursorGlowBox(pointer) : null;
+      if (glowPainted) boxes.push(glowPainted);
       for (const span of dirtyRowSpans(boxes, columns, rows)) {
         context.clearRect(span.from * CELL_WIDTH, span.row * CELL_HEIGHT, (span.to - span.from + 1) * CELL_WIDTH, CELL_HEIGHT);
         for (let col = span.from; col <= span.to; col += 1) paintCell(col, span.row, lastAmbientAt, time);
@@ -288,16 +324,21 @@
       const alive = [];
       for (const ripple of ripples) (time - ripple.time < RIPPLE_LIFE_MS ? alive : retired).push(ripple);
       ripples = alive;
+      if (pointer && time - pointer.time >= CURSOR_GLOW_HOLD_MS + CURSOR_GLOW_FADE_MS) pointer = null;
       if (time - lastAmbientAt >= AMBIENT_FRAME_MS) paintAll(time);
-      else if (ripples.length > 0 || retired.length > 0) paintRipples(time);
+      else if (animating()) paintRipples(time);
       schedule();
+    }
+
+    // 有涟漪、鼠标光晕或待擦除的残留时逐帧画，否则只按常驻层的低帧率推进。
+    function animating() {
+      return ripples.length > 0 || retired.length > 0 || pointer !== null || glowPainted !== null;
     }
 
     function schedule() {
       syncClock();
       if (frame !== null || idleTimer !== null || !active || paused()) return;
-      const sleep = ripples.length > 0 || retired.length > 0
-        ? 0 : lastAmbientAt + AMBIENT_FRAME_MS - animationTime() - IDLE_WAKE_LEAD_MS;
+      const sleep = animating() ? 0 : lastAmbientAt + AMBIENT_FRAME_MS - animationTime() - IDLE_WAKE_LEAD_MS;
       if (sleep >= MIN_IDLE_SLEEP_MS) {
         idleTimer = view.setTimeout(() => { idleTimer = null; schedule(); }, sleep);
       } else {
@@ -305,7 +346,7 @@
       }
     }
 
-    // 鼠标生成涟漪时立即回到逐帧。
+    // 鼠标在框外移动时立即回到逐帧。
     function wake() {
       if (idleTimer !== null) view.clearTimeout(idleTimer);
       idleTimer = null;
@@ -317,10 +358,13 @@
       if (!active || paused()) return;
       if (!isOutsideFeatureBox(event.target)) return;
       const next = { x: event.clientX, y: event.clientY, time: animationTime() };
-      if (!shouldSpawnRipple(lastSpawn, next)) return;
-      lastSpawn = next;
-      ripples.push(next);
-      if (ripples.length > MAX_RIPPLES) retired.push(...ripples.splice(0, ripples.length - MAX_RIPPLES));
+      // 光晕每次移动都更新到鼠标当前位置；涟漪另按节流生成。
+      pointer = next;
+      if (shouldSpawnRipple(lastSpawn, next)) {
+        lastSpawn = next;
+        ripples.push(next);
+        if (ripples.length > MAX_RIPPLES) retired.push(...ripples.splice(0, ripples.length - MAX_RIPPLES));
+      }
       wake();
     }
 
@@ -381,6 +425,8 @@
       ripples = [];
       retired = [];
       lastSpawn = null;
+      pointer = null;
+      glowPainted = null;
     }
 
     function setActive(next) {
@@ -417,7 +463,8 @@
       setActive,
       dispose,
       isActive: () => active,
-      getRippleCount: () => ripples.length
+      getRippleCount: () => ripples.length,
+      hasCursorGlow: () => pointer !== null
     };
   }
 
@@ -430,6 +477,10 @@
     SPAWN_MIN_INTERVAL_MS,
     SPAWN_MIN_DISTANCE,
     MAX_RIPPLES,
+    CURSOR_GLOW_RADIUS,
+    CURSOR_GLOW_STRENGTH,
+    CURSOR_GLOW_HOLD_MS,
+    CURSOR_GLOW_FADE_MS,
     AMBIENT_FRAME_MS,
     CELL_WIDTH,
     CELL_HEIGHT,
@@ -437,6 +488,7 @@
     rippleRadius,
     rippleIntensity,
     rippleBox,
+    cursorGlowIntensity,
     dirtyRowSpans,
     ambientAlpha,
     isOutsideFeatureBox,

@@ -291,6 +291,14 @@ function ensureTemplateTypeSupport(db) {
   }
 }
 
+// v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（spec：changes/v3.2.27/feat/statement-dual-template-check/spec.md
+//   §3.2）。文本，缺省空串；只对 template_type = 'detail-balance' 的模板有意义，写成其他类型时清空。
+function ensureTemplateBalanceCheckFieldSupport(db) {
+  if (!hasColumn(db, 'templates', 'balance_check_field')) {
+    db.exec("ALTER TABLE templates ADD COLUMN balance_check_field TEXT NOT NULL DEFAULT '';");
+  }
+}
+
 // v3.2.19：映射字段新增「逻辑取值」模式（mappedField='逻辑取值'、mappedFields=有序候补字段）。升级前不存在这个模式，
 //   旧库里 mapped_field 为「逻辑取值」、mapped_fields_json 有多个字段的行，是旧式按序拼接（首个源字段恰好是名为「逻辑取值」
 //   的列），升级后会被当成取第一个非空值、改变输出（如发生额 1 与 00 拼成 100 变成 1）。首次升级时一次性还原为需要拼接字段；
@@ -1747,6 +1755,8 @@ const RECON_ROUND_BUILTIN_SCENARIOS = [
       subCategory: 'refund-order-backfill',
       roundPhase: 5,
       bankPaymentSerialFuzzyMatchEnabled: false,
+      // v3.2.27：S4 单向日期窗上限（银行 BillDate 比退款 valueDate 晚 0~N 天）。已有库无此键时引擎按默认 21 处理，不做迁移。
+      s4ToleranceDays: 21,
       function: '银行 FundType=Ach Return（未改写）行与中台退款订单 SUBMITTED 行按渠道大账号/金额/币种唯一值分组，按4基数×4策略(渠道流水号/附言MTX/付款人卡号虚拟卡号/金额币种日期)+JPM(HK/US)匹配回填，产出双sheet模板，不改银行行。',
       involvedFiles: ['中台退款订单', '中台退款订单回填模板', '银行对账单入金表']
     }
@@ -3848,6 +3858,7 @@ module.exports = {
   ensureTemplateCrossSheetBackfillSupport,
   ensureTemplateSingleDateFilterSupport,
   ensureTemplateTypeSupport,
+  ensureTemplateBalanceCheckFieldSupport,
   upgradeLegacyLogicValueConcatMappings,
   ensureTemplateMappingEnhancements,
   ensureTemplateKeySupport,

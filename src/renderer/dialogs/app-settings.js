@@ -229,7 +229,8 @@ function createArchiveCenterPreviewApi() {
     { batchId: 902, batchNumber: '2026-08-11-001', localDate: '2026-08-11', globalDailySequence: 1 },
     { batchId: 903, batchNumber: '2026-08-11-002', localDate: '2026-08-11', globalDailySequence: 2 }
   ];
-  const storagePath = 'D:\\Finance\\Archive\\超长存档目录\\2026年度\\银行账单生成小助手\\存档中心';
+  let previewStorageSelection = null;
+  let storagePath = 'D:\\Finance\\Archive\\超长存档目录\\2026年度\\银行账单生成小助手\\存档中心';
   return {
     async listBatches() { return { status: 'success', batches }; },
     async getBatch(batchId) {
@@ -289,7 +290,23 @@ function createArchiveCenterPreviewApi() {
         }
       };
     },
-    async changeStorageLocation() { return { status: 'cancelled' }; },
+    async selectStorageLocation() {
+      const storageRoot = 'E:\\Archive\\新存档位置\\2026年度\\网银账单生成小助手\\存档中心';
+      previewStorageSelection = { selectionToken: `preview-${Date.now()}`, storageRoot };
+      return { status: 'success', storageRoot, sameAsCurrent: storageRoot === storagePath, selectionToken: previewStorageSelection.selectionToken };
+    },
+    async discardStorageSelection(selectionToken) {
+      if (previewStorageSelection?.selectionToken === selectionToken) previewStorageSelection = null;
+      return { status: 'success' };
+    },
+    async changeStorageLocation(selectionToken) {
+      if (!previewStorageSelection || previewStorageSelection.selectionToken !== selectionToken) {
+        return { status: 'failed', code: 'ARCHIVE_STORAGE_SELECTION_INVALID', message: '所选存档位置已失效，请点击【变更】重新选择' };
+      }
+      storagePath = previewStorageSelection.storageRoot;
+      previewStorageSelection = null;
+      return { status: 'success', message: '存档位置已变更' };
+    },
     async setRetentionDays(value) {
       retentionDays = value;
       return { status: 'success', settings: { retentionDays: value } };
@@ -348,7 +365,7 @@ function createAppUpdateSettingsDialog(options = {}) {
   );
   const archiveState = {
     activeTab: 'update',
-    archiveSettingsOpen: false,
+    storageDialog: null,
     loaded: false,
     loading: false,
     loadPromise: null,
@@ -477,13 +494,13 @@ function createAppUpdateSettingsDialog(options = {}) {
         <section id="archiveCenterPane" class="app-settings-pane archive-center-pane" data-pane="archive" aria-labelledby="archiveCenterHeading" hidden>
           <div class="archive-center-feedback" data-role="archive-feedback" role="status" aria-live="polite" hidden></div>
 
-          <div class="archive-center-browser" data-archive-view="browser">
+          <div class="archive-center-browser">
             <header class="archive-center-header">
               <div class="archive-center-header-copy">
                 <h3 id="archiveCenterHeading" class="app-settings-pane-heading">存档中心</h3>
-                <button class="archive-center-icon-button" type="button" data-action="open-archive-settings" title="存档设置" aria-label="存档设置">⚙</button>
               </div>
               <div class="archive-center-storage-summary" aria-label="存档容量">
+                <button class="secondary-btn small" type="button" data-action="open-archive-storage-dialog">变更地址</button>
                 <span>文件总大小</span>
                 <strong data-role="archive-file-total-size">-</strong>
               </div>
@@ -521,23 +538,6 @@ function createAppUpdateSettingsDialog(options = {}) {
               </section>
             </div>
           </div>
-
-          <section class="archive-center-settings-view" data-archive-view="settings" aria-labelledby="archiveSettingsHeading" hidden>
-            <header class="archive-center-subview-header">
-              <button class="archive-center-icon-button" type="button" data-action="back-to-archive" title="返回存档列表" aria-label="返回存档列表">←</button>
-              <h3 id="archiveSettingsHeading" class="app-settings-pane-heading">存档设置</h3>
-            </header>
-
-            <div class="archive-center-settings-section">
-              <div class="archive-center-storage-location-heading">
-                <span>存档位置</span>
-                <button class="secondary-btn small" type="button" data-action="change-archive-storage">变更</button>
-              </div>
-              <p class="archive-center-storage-path" data-role="archive-storage-path" title="">-</p>
-              <p class="archive-center-settings-note" data-role="archive-storage-migration" aria-live="polite" hidden></p>
-            </div>
-
-          </section>
         </section>
 
         <section id="dataManagementPane" class="app-settings-pane data-management-pane" data-pane="data" aria-labelledby="dataManagementHeading" hidden>
@@ -611,8 +611,6 @@ function createAppUpdateSettingsDialog(options = {}) {
   let aiSettingsView = null;
   const generalPane = dialog.querySelector('[data-pane="general"]');
   let generalSettingsView = null;
-  const archiveBrowser = dialog.querySelector('[data-archive-view="browser"]');
-  const archiveSettingsView = dialog.querySelector('[data-archive-view="settings"]');
   const updateFooter = dialog.querySelector('[data-footer="update"]');
   const accountsFooter = dialog.querySelector('[data-footer="accounts"]');
   const balancesFooter = dialog.querySelector('[data-footer="balances"]');
@@ -625,8 +623,6 @@ function createAppUpdateSettingsDialog(options = {}) {
   const batchIdFilter = dialog.querySelector('[data-filter="batch-id"]');
   const retentionSelect = dialog.querySelector('[data-role="archive-retention-days"]');
   const retentionModuleSelect = dialog.querySelector('[data-role="archive-retention-module"]');
-  const changeStorageButton = dialog.querySelector('[data-action="change-archive-storage"]');
-  const storageMigrationText = dialog.querySelector('[data-role="archive-storage-migration"]');
   const closeDialogButton = dialog.querySelector('[data-action="close"]');
   const returnButton = dialog.querySelector('[data-role="close-update-dialog"]');
   let unsubscribeStorageMigration = null;
@@ -909,10 +905,6 @@ function createAppUpdateSettingsDialog(options = {}) {
       : {};
     const fileTotalText = formatArchiveCenterBytes(stats.fileTotalBytes);
     dialog.querySelector('[data-role="archive-file-total-size"]').textContent = fileTotalText;
-    const storageRoot = stats.storagePath || archiveState.settings?.storageRoot || '';
-    const storagePath = dialog.querySelector('[data-role="archive-storage-path"]');
-    storagePath.textContent = storageRoot || '-';
-    storagePath.title = storageRoot;
     if (stats.migrationStatus && typeof stats.migrationStatus === 'object') {
       archiveState.storageMigration = { ...stats.migrationStatus };
       renderStorageMigration();
@@ -964,52 +956,290 @@ function createAppUpdateSettingsDialog(options = {}) {
     renderStorageMigration();
   }
 
+  const STORAGE_MIGRATION_PHASE_TEXT = Object.freeze({
+    prepared: '正在准备迁移',
+    copying: '正在复制存档内容',
+    'materializing-layout': '正在重建存档目录',
+    verifying: '正在校验迁移结果',
+    switched: '已切换存档位置',
+    'cleanup-pending': '新位置已启用，旧位置清理待重试',
+    done: '存档位置变更完成'
+  });
+
+  // 迁移状态只在【变更地址】弹窗里显示；弹窗未打开时只记下最新状态。
   function renderStorageMigration() {
+    const view = archiveState.storageDialog;
+    if (!view || !view.overlay.isConnected) return;
     const migration = archiveState.storageMigration || {};
-    const running = migration.status === 'running';
-    const cleanupPending = migration.phase === 'cleanup-pending';
-    const phases = {
-      prepared: '正在准备迁移',
-      copying: '正在复制存档内容',
-      'materializing-layout': '正在重建存档目录',
-      verifying: '正在校验迁移结果',
-      switched: '已切换存档位置',
-      'cleanup-pending': '新位置已启用，旧位置清理待重试',
-      done: '存档位置变更完成'
-    };
-    changeStorageButton.disabled = running || cleanupPending;
-    changeStorageButton.textContent = cleanupPending ? '待清理' : (running ? '变更中…' : '变更');
-    const phaseText = phases[migration.phase] || '';
+    const phaseText = STORAGE_MIGRATION_PHASE_TEXT[migration.phase] || '';
     const total = Number(migration.total) || 0;
     const processed = Number(migration.processed) || 0;
-    storageMigrationText.hidden = !phaseText;
-    storageMigrationText.textContent = total > 0
+    view.migrationText.hidden = !phaseText;
+    view.migrationText.textContent = total > 0
       ? `${phaseText}（${processed}/${total}）`
       : phaseText;
+    updateStorageDialogControls();
   }
 
-  async function changeArchiveStorageLocation() {
-    if (changeStorageButton.disabled) return;
-    changeStorageButton.disabled = true;
-    changeStorageButton.textContent = '变更中…';
-    showArchiveFeedback('请选择新的存档位置…', 'info');
-    try {
-      const result = await getArchiveCenterApi().changeStorageLocation();
-      if (result?.status === 'cancelled') {
-        showArchiveFeedback('', 'info');
+  // 本弹窗正在保存，或 Main 报告迁移正在进行（如迁移中刷新页面后重新打开）时都不能关闭；
+  //   旧位置清理待重试不算正在迁移，可以退出。
+  function storageDialogCloseBlocked(view = archiveState.storageDialog) {
+    if (!view) return false;
+    return view.busy === 'saving' || archiveState.storageMigration?.status === 'running';
+  }
+
+  function updateStorageDialogControls() {
+    const view = archiveState.storageDialog;
+    if (!view) return;
+    const migration = archiveState.storageMigration || {};
+    const locked = migration.status === 'running' || migration.phase === 'cleanup-pending';
+    const busy = view.busy;
+    view.selectButton.disabled = Boolean(busy) || !view.loaded || locked;
+    // 是否同一位置由 Main 按目录身份判断（realpath、Windows 忽略大小写），不比较显示文本。
+    view.saveButton.disabled = Boolean(busy) || !view.loaded || locked || !view.selection || view.selection.sameAsCurrent;
+    view.saveButton.textContent = busy === 'saving' ? '变更中…' : '保存';
+    const closeBlocked = storageDialogCloseBlocked(view);
+    view.cancelButton.disabled = closeBlocked;
+    view.closeButton.disabled = closeBlocked;
+  }
+
+  function showStorageDialogFeedback(message, tone = 'error') {
+    const view = archiveState.storageDialog;
+    if (!view) return;
+    const text = String(message || '').trim();
+    view.feedback.hidden = !text;
+    view.feedback.textContent = text;
+    view.feedback.dataset.tone = tone;
+    view.feedback.setAttribute('role', tone === 'error' ? 'alert' : 'status');
+  }
+
+  // 【变更地址】：上行现存地址、下行变更地址（只读，只能用【变更】选目录填入）；【保存】才迁移，【取消】不调用任何写接口。
+  function openArchiveStorageDialog() {
+    if (archiveState.destroyed || archiveState.storageDialog || !settingsHandle?.isOpen() || !settingsHandle.isTop()) return;
+    const storageOverlay = document.createElement('div');
+    storageOverlay.className = 'modal-overlay';
+    const card = document.createElement('section');
+    card.className = 'modal-card archive-storage-dialog-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-labelledby', 'archiveStorageDialogTitle');
+    card.innerHTML = `
+      <div class="dialog-header">
+        <div id="archiveStorageDialogTitle" class="dialog-title">变更存档地址</div>
+        <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="archive-storage-dialog-body">
+        <div class="archive-storage-dialog-row">
+          <span class="archive-storage-dialog-label" id="archiveStorageCurrentLabel">现存地址</span>
+          <div class="mapping-text-input archive-storage-dialog-path" data-role="archive-storage-current" role="textbox" aria-readonly="true" aria-labelledby="archiveStorageCurrentLabel" tabindex="0" data-placeholder="正在读取…"></div>
+        </div>
+        <div class="archive-storage-dialog-row">
+          <span class="archive-storage-dialog-label" id="archiveStorageTargetLabel">变更地址</span>
+          <div class="mapping-text-input archive-storage-dialog-path" data-role="archive-storage-target" role="textbox" aria-readonly="true" aria-labelledby="archiveStorageTargetLabel" tabindex="0" data-placeholder="点击右侧【变更】选择文件夹"></div>
+          <button class="secondary-btn small" type="button" data-action="select-archive-storage" disabled>变更</button>
+        </div>
+        <p class="archive-center-settings-note" data-role="archive-storage-migration" aria-live="polite" hidden></p>
+        <div class="archive-center-feedback" data-role="archive-storage-feedback" role="alert" hidden></div>
+      </div>
+      <div class="dialog-actions right">
+        <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        <button class="primary-btn small" type="button" data-action="save" disabled>保存</button>
+      </div>
+    `;
+    storageOverlay.appendChild(card);
+    const view = {
+      overlay: storageOverlay,
+      busy: '',
+      loaded: false,
+      // Main 返回的选择凭证；【保存】只提交凭证，迁移目标由 Main 取回原始路径，地址栏只负责显示。
+      selection: null,
+      currentRoot: '',
+      currentInput: card.querySelector('[data-role="archive-storage-current"]'),
+      targetInput: card.querySelector('[data-role="archive-storage-target"]'),
+      selectButton: card.querySelector('[data-action="select-archive-storage"]'),
+      saveButton: card.querySelector('[data-action="save"]'),
+      cancelButton: card.querySelector('[data-action="cancel"]'),
+      closeButton: card.querySelector('[data-action="close"]'),
+      migrationText: card.querySelector('[data-role="archive-storage-migration"]'),
+      feedback: card.querySelector('[data-role="archive-storage-feedback"]')
+    };
+    const ownsView = () => archiveState.storageDialog === view && storageOverlay.isConnected && archiveDialogAlive();
+    const closeView = (outcome = { status: 'cancelled', reason: 'cancel' }) => modalBridge.closeModal(storageOverlay, outcome);
+
+    // 地址栏用 textContent 原样显示路径（目录名含换行时也不丢字符），可选中复制；不用 input，避免浏览器去掉换行。
+    function setPath(field, value) {
+      field.textContent = value;
+      field.title = value;
+    }
+
+    // 撤销 Main 中尚未提交的选择（换选、作废或关闭弹窗时）；只清内存，失败不影响界面。
+    function discardSelectionToken(selectionToken) {
+      Promise.resolve()
+        .then(() => {
+          const api = getArchiveCenterApi();
+          if (typeof api.discardStorageSelection === 'function') {
+            return api.discardStorageSelection(selectionToken);
+          }
+          return null;
+        })
+        .catch(() => {});
+    }
+
+    function discardSelection() {
+      const selection = view.selection;
+      view.selection = null;
+      if (selection) discardSelectionToken(selection.selectionToken);
+    }
+
+    function clearTarget() {
+      discardSelection();
+      setPath(view.targetInput, '');
+    }
+
+    // 从 Main 读取当前生效的存档位置与迁移状态；返回读到的位置，读取失败返回空串。
+    async function readCurrent({ reportError = true } = {}) {
+      try {
+        const result = await getArchiveCenterApi().getSettings();
+        if (!ownsView()) return '';
+        const settings = readArchiveCenterPayload(result, 'settings', null, { allowDirectObject: true });
+        const storageRoot = String(settings?.storageRoot || '');
+        if (!storageRoot) throw new Error('存档中心未返回当前存档位置');
+        view.currentRoot = storageRoot;
+        setPath(view.currentInput, storageRoot);
+        if (settings.storageMigration && typeof settings.storageMigration === 'object') {
+          archiveState.storageMigration = { ...settings.storageMigration };
+        }
+        view.loaded = true;
+        return storageRoot;
+      } catch (error) {
+        if (!ownsView()) return '';
+        if (!view.loaded) view.currentInput.dataset.placeholder = '-';
+        if (reportError) showStorageDialogFeedback(`当前存档位置读取失败：${archiveCenterErrorText(error, '未知错误')}`);
+        return '';
+      } finally {
+        if (ownsView()) renderStorageMigration();
+      }
+    }
+
+    function loadCurrent() {
+      return readCurrent();
+    }
+
+    // 旁观的迁移（如迁移中刷新后重开本弹窗）切换或结束时，按 Main 重读现存地址；位置变了则清空已选目标。
+    view.reloadCurrent = async () => {
+      const shownRoot = view.currentRoot;
+      const effectiveRoot = await readCurrent({ reportError: false });
+      if (!ownsView()) return;
+      if (effectiveRoot && shownRoot && effectiveRoot !== shownRoot) clearTarget();
+      updateStorageDialogControls();
+    };
+
+    async function selectTarget() {
+      if (view.busy || view.selectButton.disabled) return;
+      view.busy = 'selecting';
+      updateStorageDialogControls();
+      try {
+        const result = await getArchiveCenterApi().selectStorageLocation();
+        if (!ownsView()) {
+          // 选目录未返回时弹窗已关闭：按回包里的凭证撤销，不让放弃的选择在 Main 中继续有效。
+          if (result?.status === 'success' && result.selectionToken) {
+            discardSelectionToken(String(result.selectionToken));
+          }
+          return;
+        }
+        if (result?.status === 'cancelled') return;
+        if (result?.status !== 'success' || !result.storageRoot || !result.selectionToken) {
+          throw new Error(result?.message || '选择存档位置失败');
+        }
+        // Main 只保留最近一次选择，新凭证已替换旧凭证，这里只换掉本地引用。
+        view.selection = {
+          selectionToken: String(result.selectionToken),
+          sameAsCurrent: result.sameAsCurrent === true
+        };
+        setPath(view.targetInput, String(result.storageRoot));
+        showStorageDialogFeedback(view.selection.sameAsCurrent ? '所选位置与现存地址相同' : '', 'info');
+      } catch (error) {
+        if (!ownsView()) return;
+        showStorageDialogFeedback(archiveCenterErrorText(error, '选择存档位置失败'));
+      } finally {
+        if (ownsView()) {
+          view.busy = '';
+          updateStorageDialogControls();
+        }
+      }
+    }
+
+    async function saveTarget() {
+      if (view.busy || view.saveButton.disabled || !view.selection) return;
+      const { selectionToken } = view.selection;
+      view.busy = 'saving';
+      showStorageDialogFeedback('', 'info');
+      updateStorageDialogControls();
+      let result = null;
+      let failure = '';
+      try {
+        result = await getArchiveCenterApi().changeStorageLocation(selectionToken);
+        const cleanupPending = result?.status === 'partial' && result?.code === 'ARCHIVE_STORAGE_CLEANUP_PENDING';
+        if (result?.status !== 'success' && !cleanupPending) {
+          failure = result?.message || '存档位置变更失败';
+        }
+      } catch (error) {
+        failure = archiveCenterErrorText(error, '存档位置变更失败');
+      }
+      if (!ownsView()) return;
+      if (failure) {
+        // 失败不一定没切换（如已切到新位置但收尾记录写入失败），以 Main 的当前位置为准。
+        const shownRoot = view.currentRoot;
+        const effectiveRoot = await readCurrent({ reportError: false });
+        if (!ownsView()) return;
+        view.busy = '';
+        const selectionGone = result?.code === 'ARCHIVE_STORAGE_SELECTION_INVALID'
+          || result?.code === 'ARCHIVE_STORAGE_SELECTION_CHANGED';
+        if (effectiveRoot && shownRoot && effectiveRoot !== shownRoot) {
+          clearTarget();
+          showStorageDialogFeedback(`存档位置已切换到新位置，但变更未完全收尾：${failure}。请重启软件完成恢复。`);
+        } else if (!effectiveRoot) {
+          clearTarget();
+          showStorageDialogFeedback(`存档位置变更失败：${failure}。当前存档位置读取失败，请重新打开本窗口确认。`);
+        } else {
+          if (selectionGone) clearTarget();
+          showStorageDialogFeedback(`存档位置变更失败：${failure}`);
+        }
+        renderStorageMigration();
         return;
       }
-      const cleanupPending = result?.status === 'partial'
-        && result?.code === 'ARCHIVE_STORAGE_CLEANUP_PENDING';
-      if (!cleanupPending && !verifyArchiveCenterAction(result, '存档位置变更失败')) return;
-      showArchiveFeedback(result?.message || '存档位置已变更',
-        cleanupPending ? 'error' : 'success');
-      await loadArchiveSettings();
-    } catch (error) {
-      showArchiveFeedback(`存档位置变更失败：${archiveCenterErrorText(error, '未知错误')}`);
-    } finally {
-      renderStorageMigration();
+      view.busy = '';
+      view.selection = null;
+      const cleanupPending = result.status === 'partial';
+      closeView({ status: 'submitted', value: result });
+      showArchiveFeedback(result.message || '存档位置已变更', cleanupPending ? 'error' : 'success');
+      await loadArchiveStats();
     }
+
+    card.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-action]');
+      if (!button || button.disabled) return;
+      const action = button.dataset.action;
+      if (action === 'select-archive-storage') selectTarget();
+      else if (action === 'save') saveTarget();
+      else if (action === 'cancel' || action === 'close') closeView();
+    });
+
+    modalBridge.registerModal(storageOverlay, {
+      canClose: () => !storageDialogCloseBlocked(view),
+      initialFocus: () => view.cancelButton,
+      onDispose: () => {
+        // 放弃本次变更时撤销 Main 中尚未提交的选择凭证。
+        discardSelection();
+        if (archiveState.storageDialog === view) archiveState.storageDialog = null;
+      }
+    });
+    archiveState.storageDialog = view;
+    if (modalBridge.pushModal(settingsHandle, storageOverlay)?.status === 'stale') {
+      archiveState.storageDialog = null;
+      return;
+    }
+    loadCurrent();
   }
 
   async function loadArchiveStats() {
@@ -1129,7 +1359,6 @@ function createAppUpdateSettingsDialog(options = {}) {
 
   function setArchiveSettingsLoading(loading) {
     archiveState.settingsLoading = loading === true;
-    archiveSettingsView.toggleAttribute('aria-busy', archiveState.settingsLoading);
     archiveRetentionSection.toggleAttribute('aria-busy', archiveState.settingsLoading);
     updateArchiveExitControls();
   }
@@ -1242,11 +1471,10 @@ function createAppUpdateSettingsDialog(options = {}) {
     }
   }
 
-  // 存档设置（存档位置）与数据管理（保留期限）共用：数据管理只读保留设置，不读存档统计。
+  // 数据管理（保留期限）读取存档保留设置；存档位置由【变更地址】弹窗自行读取。
   async function loadArchiveSettings({
-    includeStats = true,
-    feedback = showArchiveFeedback,
-    failurePrefix = '部分存档设置加载失败'
+    feedback = showDataFeedback,
+    failurePrefix = '部分保留期限加载失败'
   } = {}) {
     const requestId = ++archiveState.settingsRequestId;
     archiveState.settingsReady = false;
@@ -1257,10 +1485,7 @@ function createAppUpdateSettingsDialog(options = {}) {
       if (archiveState.retentionSavePromise) await archiveState.retentionSavePromise;
       if (requestId !== archiveState.settingsRequestId || !archiveDialogAlive()) return false;
       const api = getArchiveCenterApi();
-      const [settingsResult, statsResult] = await Promise.allSettled([
-        api.getSettings(),
-        includeStats ? api.getStats() : Promise.resolve(null)
-      ]);
+      const [settingsResult] = await Promise.allSettled([api.getSettings()]);
       if (requestId !== archiveState.settingsRequestId) return false;
 
       const failures = [];
@@ -1284,25 +1509,7 @@ function createAppUpdateSettingsDialog(options = {}) {
         failures.push(`保留设置：${archiveCenterErrorText(settingsResult.reason, '加载失败')}`);
       }
 
-      if (!includeStats) {
-        // 数据管理页不展示存档统计。
-      } else if (statsResult.status === 'fulfilled') {
-        try {
-          archiveState.stats = readArchiveCenterPayload(
-            statsResult.value,
-            'stats',
-            {},
-            { allowDirectObject: true }
-          );
-        } catch (error) {
-          failures.push(`存档信息：${archiveCenterErrorText(error, '加载失败')}`);
-        }
-      } else {
-        failures.push(`存档信息：${archiveCenterErrorText(statsResult.reason, '加载失败')}`);
-      }
-
       renderArchiveSettings();
-      if (includeStats) renderArchiveStats();
       if (failures.length > 0) {
         feedback(`${failurePrefix}：${failures.join('；')}`);
         return false;
@@ -1355,19 +1562,9 @@ function createAppUpdateSettingsDialog(options = {}) {
     setArchiveSettingsLoading(false);
   }
 
-  function setArchiveSettingsOpen(open) {
-    const nextOpen = open === true;
-    // 只在存档设置确实打开时取消其加载，避免切到数据管理后误取消数据管理的保留设置读取。
-    if (!nextOpen && archiveState.archiveSettingsOpen) cancelArchiveSettingsLoad();
-    archiveState.archiveSettingsOpen = nextOpen;
-    archiveBrowser.hidden = archiveState.archiveSettingsOpen;
-    archiveSettingsView.hidden = !archiveState.archiveSettingsOpen;
-  }
-
   // 进入数据管理：读取输入/输出文件保留期限与链接表保留期限。
   function enterDataManagement() {
     loadArchiveSettings({
-      includeStats: false,
       feedback: showDataFeedback,
       failurePrefix: '部分保留期限加载失败'
     }).catch((error) => {
@@ -1441,14 +1638,10 @@ function createAppUpdateSettingsDialog(options = {}) {
       generalSettingsView?.leave();
     }
     if (archiveState.activeTab !== 'data' && wasData) leaveDataManagement();
-    if (archiveState.activeTab !== 'archive') {
-      setArchiveSettingsOpen(false);
-    } else {
-      if (!wasArchive) {
-        archiveState.visitCounter += 1;
-        archiveState.currentVisitId = `archive-visit-${Date.now()}-${archiveState.visitCounter}`;
-        ensureArchiveLoaded(archiveState.currentVisitId);
-      }
+    if (archiveState.activeTab === 'archive' && !wasArchive) {
+      archiveState.visitCounter += 1;
+      archiveState.currentVisitId = `archive-visit-${Date.now()}-${archiveState.visitCounter}`;
+      ensureArchiveLoaded(archiveState.currentVisitId);
     }
     if (archiveState.activeTab === 'data' && !wasData) enterDataManagement();
     refreshOpenAppUpdateDialog();
@@ -1658,6 +1851,7 @@ function createAppUpdateSettingsDialog(options = {}) {
     return !themeController?.getSnapshot().saving
       && !archiveState.settingsLoading && !archiveState.retentionSaving
       && !archiveState.retentionPendingIntent
+      && !storageDialogCloseBlocked()
       && !linkedRetentionBusy()
       // v3.2.25：自动化「启用」保存未返回时不关闭设置
       && !(aiSettingsView && aiSettingsView.isBusy())
@@ -1788,17 +1982,10 @@ function createAppUpdateSettingsDialog(options = {}) {
     const button = event.target.closest('button[data-action]');
     if (!button) return;
     const action = button.dataset.action;
-    if (action === 'open-archive-settings') {
-      setArchiveSettingsOpen(true);
-      loadArchiveSettings().catch((error) => {
-        showArchiveFeedback(`存档设置加载失败：${archiveCenterErrorText(error, '未知错误')}`);
-      });
-    } else if (action === 'back-to-archive') {
-      setArchiveSettingsOpen(false);
+    if (action === 'open-archive-storage-dialog') {
+      openArchiveStorageDialog();
     } else if (action === 'view-related-batch') {
       selectArchiveBatch(button.dataset.relatedBatchId);
-    } else if (action === 'change-archive-storage') {
-      changeArchiveStorageLocation();
     } else if (action === 'open-archive-file') {
       runArchiveFileAction(button, 'open');
     } else if (action === 'save-as-archive-file') {
@@ -1864,6 +2051,13 @@ function createAppUpdateSettingsDialog(options = {}) {
         ? { ...progress }
         : { status: 'idle', phase: '', processed: 0, total: 0 };
       renderStorageMigration();
+      const storageView = archiveState.storageDialog;
+      const migration = archiveState.storageMigration;
+      if (storageView && storageView.loaded && storageView.busy !== 'saving'
+          && typeof storageView.reloadCurrent === 'function'
+          && (migration.phase === 'switched' || ['done', 'failed', 'cleanup-pending'].includes(migration.status))) {
+        storageView.reloadCurrent();
+      }
     });
   }
   if (archiveApi && typeof archiveApi.onEntryMaintenanceCompleted === 'function') {

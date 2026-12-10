@@ -108,6 +108,8 @@ function harness() {
     setArchiveSettingsLoading() {},
     // v3.2.18：数据管理页链接表保留期限保存中同样阻止关闭；本用例只验证存档删除，链接表视为空闲。
     linkedRetentionBusy: () => false,
+    // v3.2.27：【变更地址】弹窗未打开，不阻止关闭设置页
+    storageDialogCloseBlocked: () => false,
     requestAnimationFrame: (callback) => callback(),
     clearTimeout,
     document: { createElement: (tag) => Object.assign(dom.document.createElement(tag), { dataset: {} }) }

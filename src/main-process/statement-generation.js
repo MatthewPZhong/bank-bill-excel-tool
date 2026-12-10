@@ -159,7 +159,10 @@ function createStatementGenerationHelpers(deps) {
     FileValidationError,
     // 可注入：测试用它模拟区分大小写等文件系统；缺省按磁盘上的实际文件取身份。
     resolveBalanceSeedFileIdentity = getBalanceSeedFileIdentity,
-    appendLog
+    appendLog,
+    // v3.2.27：生成完成后的回调（明细+余额账单模板的自动核对，spec：changes/v3.2.27/feat/statement-dual-template-check/
+    //   spec.md §3.3）。只读比对，结论追加到 result.warnings；不影响已写出的文件，回调自身兜住异常。缺省不调用。
+    afterStatementFilesGenerated = null
   } = deps;
 
   // 本次运行里见过的人工补录（v3.2.16 Codex 审查 P1）：种子文件身份 → 账号@@币种@@日期 → 最近一次读到的人工补录。
@@ -674,6 +677,9 @@ function createStatementGenerationHelpers(deps) {
       }
     }
 
+    if (typeof afterStatementFilesGenerated === 'function') {
+      afterStatementFilesGenerated({ config, preparedBatch, scope, result, includeDetail, includeBalance });
+    }
     return result;
   }
 
@@ -1071,7 +1077,14 @@ function createStatementGenerationHelpers(deps) {
       );
     }
 
-    if (generatedFiles.warnings.length) {
+    // v3.2.27：只作说明的提示（level 为 notice，如余额校验全部一致）不把结果变成“有提示”，只把摘要接在成功提示后面
+    const noticeWarnings = generatedFiles.warnings.filter((warning) => warning && warning.level === 'notice');
+    const noticeSummaries = noticeWarnings.filter((warning) => warning.summary).map((warning) => String(warning.summary));
+    // 活动日志用脱敏后的版本（账号只写位数，不写金额）
+    const noticeLogLines = noticeWarnings.flatMap((warning) => (
+      Array.isArray(warning.logDetailLines) ? warning.logDetailLines.map((line) => String(line)) : []
+    ));
+    if (generatedFiles.warnings.some((warning) => !(warning && warning.level === 'notice'))) {
       const detailReady = Boolean(generatedFiles.detail);
       const balanceReady = Boolean(generatedFiles.balance);
       const message = buildImportWarningMessage({
@@ -1121,14 +1134,16 @@ function createStatementGenerationHelpers(deps) {
         generatedFiles.balance ? '已生成余额账单' : '仅生成明细账单',
         ...(singleDate.count ? [`已去除旧日期明细：${singleDate.count} 行`] : []),
         ...(duplicateDroppedRowCount ? [`已去除重复账单行：${duplicateDroppedRowCount} 行`] : []),
-        ...(duplicateUncheckedRowCount ? [`无法核对原文、未参与重复账单过滤：${duplicateUncheckedRowCount} 行`] : [])
+        ...(duplicateUncheckedRowCount ? [`无法核对原文、未参与重复账单过滤：${duplicateUncheckedRowCount} 行`] : []),
+        ...noticeLogLines
       ]
     });
 
     return attachSingleDateDropped({
       status: 'success',
       message: withDuplicateDroppedMessage(
-        generatedFiles.message, duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate.count
+        [generatedFiles.message].concat(noticeSummaries).filter(Boolean).join('，'),
+        duplicateDroppedRowCount, duplicateUncheckedRowCount, singleDate.count
       ),
       duplicateDroppedRowCount,
       ...(duplicateUncheckedRowCount ? { duplicateUncheckedRowCount } : {}),
@@ -1210,6 +1225,8 @@ function createStatementGenerationHelpers(deps) {
           config,
           inputFilePaths: context.inputFilePaths
         }).preparedBatch;
+    // v3.2.27：按缓存的明细重新生成时批次里没有源文件路径（'__cached__'），带上导入时的路径供生成后的自动核对找银行文件
+    if (context.preparedDetailRows) preparedBatch.sourceFilePaths = normalizeInputFilePaths(context.inputFilePaths);
 
     return generateStatementFiles({
       config,

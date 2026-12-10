@@ -181,7 +181,7 @@ async function createHistoricalDeleteOverlap({ legacyWithoutIdentity = false } =
   const deletePlan = legacyWithoutIdentity ? null
     : await buildDeletePlan(current.manager.currentService, current.artifact.batchId);
   fs.mkdirSync(current.targetRoot, { recursive: true });
-  assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+  assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
   // 直接构造旧准入下已有的持久重叠；V2 对象身份在迁移开始前已采集，不能事后认领。
   const deleted = current.repository.deleteBatch(current.artifact.batchId,
     deletePlan ? { deletePlan } : { allowLocked: true });
@@ -320,13 +320,273 @@ test('legacy 根仅兼容空的两位 SHA 分片残留，分片内未知内容�
   }
 });
 
+test('【变更】只选目录不迁移：返回规范化路径，取消返回 cancelled，均不改设置、不写 journal', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await current.manager.selectStorageLocation();
+    assert.equal(selected.status, 'success');
+    assert.equal(selected.storageRoot, path.resolve(current.targetRoot));
+    assert.equal(selected.sameAsCurrent, false);
+    assert.match(selected.selectionToken, /^[0-9a-f-]{36}$/);
+
+    const dialogCalls = [];
+    const cancelled = createManagerForFixture(current, {
+      runtime: current.runtime,
+      showOpenDialog: async (options) => {
+        dialogCalls.push(options.properties);
+        return { canceled: true, filePaths: [] };
+      }
+    });
+    assert.equal((await cancelled.manager.initialize()).available, true);
+    assert.deepEqual(await cancelled.manager.selectStorageLocation(), { status: 'cancelled' });
+    assert.deepEqual(dialogCalls, [['openDirectory', 'createDirectory']]);
+
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(current.runtime.rootDir, real(current.sourceRoot));
+    assert.equal(fs.existsSync(current.journalPath), false);
+    assert.equal(fs.readdirSync(current.targetRoot).length, 0);
+  } finally {
+    current.close();
+  }
+});
+
+test('【保存】只认本窗口最近一次【变更】的凭证：无选择、凭证不符、被替换或换了窗口都拒绝，且不迁移', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const invalid = async (token, caller) => {
+      const result = await current.manager.commitStorageSelection(token, caller);
+      assert.equal(result.status, 'failed', JSON.stringify(result));
+      assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    };
+    await invalid('never-selected', { senderId: 7 });
+    const first = await current.manager.selectStorageLocation({ senderId: 7 });
+    const second = await current.manager.selectStorageLocation({ senderId: 7 });
+    assert.notEqual(first.selectionToken, second.selectionToken);
+    await invalid(first.selectionToken, { senderId: 7 });
+    await invalid(second.selectionToken, { senderId: 8 });
+    await invalid(undefined, { senderId: 7 });
+    assert.equal(current.manager.isMaintenanceRequested(), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+    assert.equal(fs.existsSync(current.sourceRoot), true);
+  } finally {
+    current.close();
+  }
+});
+
+test('【保存】凭有效凭证迁移到 Main 记下的原始路径，成功后才记住目录且凭证作废；选中当前位置时 sameAsCurrent', async () => {
+  const current = await createFixture();
+  const remembered = [];
+  const wrapped = createManagerForFixture(current, { runtime: current.runtime });
+  wrapped.manager.rememberSelectedDirectory = (rootDir) => remembered.push(rootDir);
+  try {
+    assert.equal((await wrapped.manager.initialize()).available, true);
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const sameRoot = createManagerForFixture(current, {
+      runtime: current.runtime,
+      showOpenDialog: async () => ({ canceled: false, filePaths: [current.sourceRoot] })
+    });
+    assert.equal((await sameRoot.manager.initialize()).available, true);
+    assert.equal((await sameRoot.manager.selectStorageLocation()).sameAsCurrent, true);
+
+    const selected = await wrapped.manager.selectStorageLocation({ senderId: 3 });
+    assert.equal(selected.sameAsCurrent, false);
+    assert.deepEqual(remembered, [], '选择阶段不写目录记忆');
+    const result = await wrapped.manager.commitStorageSelection(selected.selectionToken, { senderId: 3 });
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
+    assert.deepEqual(remembered, [path.resolve(current.targetRoot)]);
+    const reused = await wrapped.manager.commitStorageSelection(selected.selectionToken, { senderId: 3 });
+    assert.equal(reused.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+  } finally {
+    current.close();
+  }
+});
+
+test('【取消】撤销本窗口未提交的选择：别的窗口或旧凭证撤不掉，撤销后凭证不能再提交', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await current.manager.selectStorageLocation({ senderId: 4 });
+    assert.deepEqual(current.manager.discardStorageSelection(selected.selectionToken, { senderId: 9 }), { status: 'success' });
+    assert.deepEqual(current.manager.discardStorageSelection('other-token', { senderId: 4 }), { status: 'success' });
+    assert.ok(current.manager.storageSelection, '别的窗口或不匹配的凭证不能撤销本次选择');
+    assert.deepEqual(current.manager.discardStorageSelection(selected.selectionToken, { senderId: 4 }), { status: 'success' });
+    const result = await current.manager.commitStorageSelection(selected.selectionToken, { senderId: 4 });
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.equal(current.manager.isMaintenanceRequested(), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+  } finally {
+    current.close();
+  }
+});
+
+test('迁移等待在途操作期间目录被替换：首次写目标前复核身份，不写 journal、不切换并作废凭证；等待期间快照报告进行中', async () => {
+  const current = await createFixture();
+  let releaseWait;
+  let swapped = false;
+  const wrapped = createManagerForFixture(current, {
+    runtime: current.runtime,
+    waitForArchiveOperations: () => new Promise((resolve) => {
+      releaseWait = () => {
+        fs.rmSync(current.targetRoot, { recursive: true, force: true });
+        fs.mkdirSync(current.targetRoot, { recursive: true });
+        swapped = true;
+        resolve();
+      };
+    })
+  });
+  try {
+    assert.equal((await wrapped.manager.initialize()).available, true);
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await wrapped.manager.selectStorageLocation();
+    const pending = wrapped.manager.commitStorageSelection(selected.selectionToken);
+    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    const state = wrapped.manager.getMigrationState();
+    assert.equal(state.status, 'running');
+    assert.equal(state.phase, 'prepared');
+    releaseWait();
+    const result = await pending;
+    assert.equal(swapped, true);
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_CHANGED', JSON.stringify(result));
+    assert.equal(fs.existsSync(current.journalPath), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.deepEqual(fs.readdirSync(current.targetRoot), [], '不得在被替换的目录里写任何内容');
+    assert.equal((await wrapped.manager.commitStorageSelection(selected.selectionToken)).code,
+      'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.notEqual(wrapped.manager.getMigrationState().status, 'running');
+  } finally {
+    current.close();
+  }
+});
+
+test('【变更】拒绝无法确认目录身份或文件夹名以空白结尾的位置，不签发凭证', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const realTarget = real(current.targetRoot);
+    const realFs = current.manager.fs;
+    current.manager.fs = {
+      ...realFs,
+      promises: {
+        ...realFs.promises,
+        async lstat(target, options) {
+          const stat = await realFs.promises.lstat(target, options);
+          if (path.resolve(String(target)) !== realTarget) return stat;
+          return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: 0n });
+        }
+      }
+    };
+    const noIdentity = await current.manager.selectStorageLocation();
+    assert.equal(noIdentity.code, 'ARCHIVE_STORAGE_IDENTITY_UNAVAILABLE', JSON.stringify(noIdentity));
+    assert.equal(noIdentity.selectionToken, undefined);
+    current.manager.fs = realFs;
+
+    current.manager.showOpenDialog = async () => ({ canceled: false, filePaths: [`${current.targetRoot} `] });
+    const trailing = await current.manager.selectStorageLocation();
+    assert.equal(trailing.code, 'ARCHIVE_STORAGE_ROOT_UNSUPPORTED', JSON.stringify(trailing));
+    assert.equal(current.manager.storageSelection, null);
+  } finally {
+    current.close();
+  }
+});
+
+test('选择与保存之间目录被替换时拒绝迁移并作废凭证', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const selected = await current.manager.selectStorageLocation();
+    fs.rmSync(current.targetRoot, { recursive: true, force: true });
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const result = await current.manager.commitStorageSelection(selected.selectionToken);
+    assert.equal(result.code, 'ARCHIVE_STORAGE_SELECTION_CHANGED', JSON.stringify(result));
+    assert.equal((await current.manager.commitStorageSelection(selected.selectionToken)).code,
+      'ARCHIVE_STORAGE_SELECTION_INVALID');
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+  } finally {
+    current.close();
+  }
+});
+
+test('【保存】缺少目标或给相对路径时直接拒绝，不申请维护、不写 journal', async () => {
+  const current = await createFixture();
+  try {
+    await current.manager.initialize();
+    for (const invalid of [undefined, '', '   ', 'relative/archive-root']) {
+      const result = await current.manager.changeStorageLocation(invalid);
+      assert.equal(result.status, 'failed', String(invalid));
+      assert.equal(result.code, 'ARCHIVE_STORAGE_ROOT_INVALID');
+    }
+    assert.equal(current.manager.isMaintenanceRequested(), false);
+    assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
+    assert.equal(fs.existsSync(current.journalPath), false);
+    const archived = await current.runtime.listBatches({});
+    assert.equal(archived.ok, true);
+  } finally {
+    current.close();
+  }
+});
+
+// release/v3.2.27 集成审查第 1 轮 P2：发出 done 之后、关联删除收尾完成之前（迁移 promise 仍在），重开的【变更地址】弹窗读到的
+//   快照须是 done，不能按“首个进度未发出”改报为准备中（成功收尾不再发进度事件，弹窗按钮会一直禁用）
+test('迁移发出 done 后收尾期间快照仍为 done；下一次迁移首个进度发出前报告准备中', async () => {
+  let fixture = null;
+  const statesAfterDone = [];
+  let releaseWait = null;
+  let gateWait = false;
+  const current = await createFixture({
+    faultInjector(event) {
+      if (event === 'after-migration-done') statesAfterDone.push(fixture.manager.getMigrationState());
+    },
+    waitForArchiveOperations: () => (gateWait ? new Promise((resolve) => { releaseWait = resolve; }) : Promise.resolve())
+  });
+  fixture = current;
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.deepEqual(statesAfterDone.map((state) => [state.status, state.phase]), [['done', 'done']]);
+    assert.equal(current.manager.getMigrationState().status, 'done');
+
+    // 上一次迁移的 done 快照还在：下一次迁移等待在途操作（首个进度未发出）时按准备中报告
+    gateWait = true;
+    const nextRoot = path.join(path.dirname(current.targetRoot), 'next-root');
+    fs.mkdirSync(nextRoot, { recursive: true });
+    const pending = current.manager.changeStorageLocation(nextRoot);
+    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    const preparing = current.manager.getMigrationState();
+    assert.deepEqual([preparing.status, preparing.phase], ['running', 'prepared']);
+    releaseWait();
+    assert.equal((await pending).status, 'success');
+    assert.equal(current.manager.getMigrationState().status, 'done');
+  } finally {
+    current.close();
+  }
+});
+
 test('正常迁移只流式复制 canonical，目标重新 materialize 并原子切 setting/delegate', async () => {
   const current = await createFixture();
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(result.status, 'success', JSON.stringify(result));
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
     assert.equal(current.runtime.rootDir, real(current.targetRoot));
@@ -431,7 +691,7 @@ test('目标 canonical 文件或父目录 fsync 失败时绝不切换 setting', 
         await current.manager.initialize();
         fs.mkdirSync(current.targetRoot, { recursive: true });
 
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
 
         assert.equal(
           injected,
@@ -461,7 +721,7 @@ test('迁移源的未知 staging/readonly 文件阻断切换且不复制不删�
       fs.writeFileSync(unknownPath, 'manual-content');
       fs.mkdirSync(current.targetRoot, { recursive: true });
 
-      const result = await current.manager.changeStorageLocation();
+      const result = await current.manager.changeStorageLocation(current.targetRoot);
 
       assert.equal(result.status, 'failed');
       assert.equal(result.code, 'ARCHIVE_STORAGE_UNKNOWN_CONTENT');
@@ -488,7 +748,7 @@ test('带有效 marker 的目标 transient 未知文件阻断迁移且绝不递�
       const unknownPath = path.join(current.targetRoot, directory, 'manual-file.xlsx');
       fs.writeFileSync(unknownPath, 'target-manual-content');
 
-      const result = await current.manager.changeStorageLocation();
+      const result = await current.manager.changeStorageLocation(current.targetRoot);
 
       assert.equal(result.status, 'failed');
       assert.equal(result.code, 'ARCHIVE_STORAGE_UNKNOWN_CONTENT');
@@ -513,7 +773,7 @@ test('fresh target 同相对 canonical 文件无 journal owner 时即使同 SHA 
     );
     fs.copyFileSync(managed(current.sourceRoot, current.artifact.blob.relativePath), targetPath);
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'failed');
     assert.equal(result.code, 'ARCHIVE_STORAGE_UNKNOWN_CONTENT');
@@ -537,7 +797,7 @@ test('pre-switch 续跑不打开或覆盖 journal 未发布的同相对 layout �
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
     const unknownLayout = managed(current.targetRoot, current.artifact.storageRelativePath);
     fs.mkdirSync(path.dirname(unknownLayout), { recursive: true });
     fs.writeFileSync(unknownLayout, 'manual-layout-content');
@@ -582,7 +842,7 @@ test('journal 已发布 canonical/layout 后中断，重启精确复用 owner �
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const first = await current.manager.changeStorageLocation();
+    const first = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(first.status, 'failed');
     const persisted = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
     assert.equal(persisted.targetPublishedPaths.includes(current.artifact.blob.relativePath), true);
@@ -625,7 +885,7 @@ test('暂停后台维护时 orphan drain 不删除未知 SHA，随后迁移按�
     fs.mkdirSync(path.dirname(unknownPath), { recursive: true });
     fs.writeFileSync(unknownPath, 'not-owned-by-database');
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'failed');
     assert.equal(result.code, 'ARCHIVE_STORAGE_UNKNOWN_CONTENT');
@@ -649,7 +909,7 @@ test('切换后旧根 transient 出现未知文件时保留文件与 cleanup-pen
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'partial');
     assert.equal(result.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
@@ -702,7 +962,7 @@ test('precommit Blob 失败保持 source/setting，重启从 journal 幂等续�
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const interrupted = await current.manager.changeStorageLocation();
+    const interrupted = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(interrupted.status, 'failed');
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
     assert.equal(current.runtime.rootDir, real(current.sourceRoot));
@@ -772,7 +1032,7 @@ test('pre-switch 失败释放维护锁后仍拒绝新删除，恢复收口后才
   try {
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
 
     const persisted = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
     assert.ok(persisted.targetPublishedPaths.includes(current.artifact.blob.relativePath));
@@ -786,6 +1046,13 @@ test('pre-switch 失败释放维护锁后仍拒绝新删除，恢复收口后才
 
     assert.equal(current.manager.isMaintenanceRequested(), false);
     assert.equal(await current.manager.hasUnresolvedMigration(), true);
+    // 【变更地址】：迁移记录未收口时，点【变更】直接告知，不先弹系统选目录框。
+    let dialogOpened = false;
+    const originalShowOpenDialog = current.manager.showOpenDialog;
+    current.manager.showOpenDialog = async () => { dialogOpened = true; return { canceled: true, filePaths: [] }; };
+    assert.equal((await current.manager.selectStorageLocation()).code, 'ARCHIVE_STORAGE_MIGRATION_PENDING');
+    assert.equal(dialogOpened, false);
+    current.manager.showOpenDialog = originalShowOpenDialog;
     await assert.rejects(current.manager.assertDeleteAllowed(), { code: 'ARCHIVE_STORAGE_MIGRATION_PENDING' });
     const lease = await current.manager.beginEntryMaintenance();
     assert.equal(lease.acquired, true);
@@ -839,7 +1106,7 @@ test('DB commit 后 journal switched 前崩溃以 setting 为 truth，重启只�
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const interrupted = await current.manager.changeStorageLocation();
+    const interrupted = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(interrupted.status, 'failed');
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
     assert.equal(current.runtime.rootDir, real(current.targetRoot));
@@ -909,7 +1176,7 @@ test('旧根删除后、done journal 前崩溃凭 durable removal checkpoint 收
   try {
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const interruptedResult = await current.manager.changeStorageLocation();
+    const interruptedResult = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(interruptedResult.status, 'partial');
     assert.equal(interruptedResult.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
@@ -985,14 +1252,14 @@ test('switched 后旧根清理失败保持新根唯一可用，cleanup-pending �
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failCleanup = true;
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(result.status, 'partial');
     assert.equal(result.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), real(current.targetRoot));
     assert.equal(current.runtime.rootDir, real(current.targetRoot));
     assert.equal(JSON.parse(fs.readFileSync(current.journalPath, 'utf8')).phase, 'cleanup-pending');
     assert.equal(fs.existsSync(path.join(current.sourceRoot, ROOT_MARKER_FILE)), true);
-    const blocked = await current.manager.changeStorageLocation();
+    const blocked = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(blocked.status, 'busy');
     fs.rmSync(path.join(current.sourceRoot, ROOT_MARKER_FILE));
 
@@ -1056,7 +1323,7 @@ test('maintenance 先关闭新 admission/第二迁移，再 drain 现有 archive
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const migration = current.manager.changeStorageLocation();
+    const migration = current.manager.changeStorageLocation(current.targetRoot);
     await drainEntered;
     assert.equal(drainStarted, true);
     const blocked = await current.runtime.reserveTaskBatch({
@@ -1067,8 +1334,10 @@ test('maintenance 先关闭新 admission/第二迁移，再 drain 现有 archive
     });
     assert.equal(blocked.code, 'ARCHIVE_STORAGE_MAINTENANCE');
     assert.equal(current.repository.getBatchByOperationKey('bank-statement', 'must-not-reserve'), null);
-    const second = await current.manager.changeStorageLocation();
+    const second = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(second.status, 'busy');
+    // 迁移进行中【变更】也不能再选目录。
+    assert.equal((await current.manager.selectStorageLocation()).status, 'busy');
     releaseDrain();
     const result = await migration;
     assert.equal(result.status, 'success', JSON.stringify(result));
@@ -1095,7 +1364,7 @@ test('entry maintenance lease 阻止新归档与迁移，但 list 仍可进入�
     });
     assert.equal(rejectedArchive.code, 'ARCHIVE_STORAGE_MAINTENANCE');
     assert.equal((await current.runtime.listBatches({})).ok, true);
-    assert.equal((await current.manager.changeStorageLocation()).status, 'busy');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'busy');
 
     await current.manager.endEntryMaintenance(lease.ownerToken);
     assert.equal(current.runtime.getMaintenanceState().requested, false);
@@ -1128,7 +1397,7 @@ test('到期删除仅接受当前 entry lease 的内部 owner，拒绝伪造、�
       senderId: 'renderer', ...ownedRetention
     });
     assert.equal(externalDelete.code, 'ARCHIVE_STORAGE_MAINTENANCE');
-    assert.equal((await current.manager.changeStorageLocation()).status, 'busy');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'busy');
 
     current.runtime.activateMaintenance();
     await assert.rejects(current.manager.assertDeleteAllowed(ownedRetention),
@@ -1298,7 +1567,7 @@ test('启动不跑目录化维护，迁移对缺失 layout 只做非破坏完整
     assert.ok(wrapped.runtime.service);
     assert.deepEqual(events, [], '启动不得执行目录化或历史健康维护');
 
-    const result = await wrapped.manager.changeStorageLocation();
+    const result = await wrapped.manager.changeStorageLocation(current.targetRoot);
     assert.equal(result.status, 'failed', JSON.stringify(result));
     assert.equal(result.code, 'ARCHIVE_STORAGE_LAYOUT_INVALID');
     assert.equal(fs.existsSync(path.join(current.sourceRoot, '2026')), false);
@@ -1352,7 +1621,7 @@ test('target current/ancestor/descendant/foreign marker/probe/capacity 按真实
             archiveInstanceId: '00000000-0000-4000-8000-000000000001'
           }));
         }
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
         assert.equal(result.status, item.expectedStatus || 'failed', JSON.stringify(result));
         if (item.noChange) assert.equal(result.noChange, true);
         if (item.code) assert.equal(result.code, item.code, JSON.stringify(result));
@@ -1470,7 +1739,7 @@ test('目标 Service 只在 root setting 已原子切换后才运行可修改 in
       }
     });
     assert.equal((await wrapped.manager.initialize()).available, true);
-    const migrated = await wrapped.manager.changeStorageLocation();
+    const migrated = await wrapped.manager.changeStorageLocation(current.targetRoot);
     assert.equal(migrated.status, 'success', JSON.stringify(migrated));
     assert.deepEqual(targetInitializeSettings, [real(current.targetRoot)]);
   } finally {
@@ -1493,7 +1762,7 @@ test('pre-switch 自动续跑的永久目标故障不清空已恢复的 source d
   try {
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
     const failingFs = {
       ...fs,
       promises: {
@@ -1551,7 +1820,7 @@ test('cleanup-pending 释放维护锁后仍拒绝新删除，恢复旧根后才�
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failFirstOldFile = true;
-    const partial = await current.manager.changeStorageLocation();
+    const partial = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(partial.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     const persisted = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
     assert.ok(persisted.sourceCleanupPaths.includes(current.artifact.blob.relativePath));
@@ -1698,7 +1967,7 @@ test('历史 post-switch 原根计划由迁移 inventory 收口两根后才生�
     const plan = await buildDeletePlan(current.manager.currentService, current.artifact.batchId);
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failCleanup = true;
-    assert.equal((await current.manager.changeStorageLocation()).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     // 模拟升级前切换已提交的交叠状态，持久计划明确绑定旧根。
     const deleted = current.repository.deleteBatch(current.artifact.batchId, { deletePlan: plan });
     assert.equal(deleted.status, 'deleted');
@@ -1737,7 +2006,7 @@ for (const mode of ['replacement', 'same-content-replacement', 'source-replaceme
       const plan = await buildDeletePlan(current.manager.currentService, current.artifact.batchId);
       fs.mkdirSync(current.targetRoot, { recursive: true });
       failCleanup = true;
-      assert.equal((await current.manager.changeStorageLocation()).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
+      assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
       const deleted = current.repository.deleteBatch(current.artifact.batchId,
         mode === 'legacy-job' ? { allowLocked: true } : { deletePlan: plan });
       assert.equal(deleted.status, 'deleted');
@@ -1793,7 +2062,7 @@ test('pre-switch 旧 journal 缺少源 inventory 时不得将现存路径当作�
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
     const journal = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
     delete journal.sourceCleanupPaths;
     delete journal.sourceFileIdentities;
@@ -1854,7 +2123,7 @@ test('pre-switch 正常复用不重复 chmod，进度写入失败后保留原 in
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
     const targetPath = managed(current.targetRoot, current.artifact.storageRelativePath);
     const original = readIdentityStatSync(fs, targetPath, 'statSync');
     const resumed = createManagerForFixture(current);
@@ -1900,7 +2169,7 @@ for (const action of ['read', 'retry', 'background', 'missing-read', 'unreadable
         fingerprint_ctime_ms = ?, fingerprint_ino = ? WHERE id = ?`)
         .run(initial.size, initial.mtimeMs, initial.ctimeMs, String(initial.ino), current.artifact.blob.id);
       fs.mkdirSync(current.targetRoot, { recursive: true });
-      assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+      assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
       await current.manager.pauseBackgroundOwnershipScan();
       await current.manager.currentService.pauseBackgroundMaterialization();
       const journalText = fs.readFileSync(current.journalPath, 'utf8');
@@ -1994,7 +2263,7 @@ test('迁移源历史硬链接自身清理中断后只按冻结 inventory 的链
       .run(stat.size, stat.mtimeMs, stat.ctimeMs, String(stat.ino), current.artifact.blob.id);
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failSecondSource = true;
-    assert.equal((await current.manager.changeStorageLocation()).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     assert.equal(fs.existsSync(sourcePath), false);
     assert.equal(readIdentityStatSync(fs, canonical, 'statSync').nlink, 1);
     const resumed = createManagerForFixture(current);
@@ -2015,14 +2284,14 @@ test('未完成删除 job 拒绝发起新迁移，原计划清理后才放行', 
     const deleted = current.repository.deleteBatch(current.artifact.batchId, { deletePlan });
     assert.ok(deleted.cleanupJob);
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    const refused = await current.manager.changeStorageLocation();
+    const refused = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(refused.code, 'ARCHIVE_STORAGE_SOURCE_NOT_CLEAN');
     assert.equal(fs.existsSync(current.journalPath), false);
     assert.equal(current.runtime.rootDir, real(current.sourceRoot));
     assert.ok(current.repository.getCleanupJobForBatch(current.artifact.batchId));
     const cleaned = await current.manager.currentService.runOwnedOrphanCleanup();
     assert.equal(cleaned.ok, true, JSON.stringify(cleaned));
-    const migrated = await current.manager.changeStorageLocation();
+    const migrated = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(migrated.ok, true, JSON.stringify(migrated));
     assert.equal(fs.existsSync(current.sourceRoot), false);
   } finally {
@@ -2071,7 +2340,7 @@ test('已切换后旧根离线必须保留 cleanup-pending，不得当作删除�
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failCleanup = true;
     assert.equal(
-      (await current.manager.changeStorageLocation()).code,
+      (await current.manager.changeStorageLocation(current.targetRoot)).code,
       'ARCHIVE_STORAGE_CLEANUP_PENDING'
     );
     const detachedRoot = path.join(current.tempDir, 'detached-old-volume');
@@ -2105,9 +2374,9 @@ test('同进程失败后的未决 journal 禁止被第二次迁移覆盖', async
   try {
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
-    assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
     const before = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
-    const second = await current.manager.changeStorageLocation();
+    const second = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(second.status, 'busy');
     assert.equal(second.code, 'ARCHIVE_STORAGE_MIGRATION_PENDING');
     const after = JSON.parse(fs.readFileSync(current.journalPath, 'utf8'));
@@ -2133,7 +2402,7 @@ test('blocked root 的 symlink/realpath 别名与目标使用同一 canonical �
       targetRoot
     });
     assert.equal((await aliased.manager.initialize()).available, true);
-    const rejected = await aliased.manager.changeStorageLocation();
+    const rejected = await aliased.manager.changeStorageLocation(targetRoot);
     assert.equal(rejected.status, 'failed');
     assert.equal(rejected.code, 'ARCHIVE_STORAGE_ROOT_FORBIDDEN');
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
@@ -2151,7 +2420,7 @@ test('迁移操作前 source root 被链接替换时 fail-closed，不跟随或�
     fs.renameSync(current.sourceRoot, movedSource);
     fs.symlinkSync(movedSource, current.sourceRoot, 'dir');
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'failed');
     assert.equal(result.code, 'ARCHIVE_STORAGE_SYMLINK_REJECTED');
@@ -2174,7 +2443,7 @@ test('选择的 target root 本身是链接时拒绝，不解析后迁移', asyn
     fs.mkdirSync(realTarget, { recursive: true });
     fs.symlinkSync(realTarget, current.targetRoot, 'dir');
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'failed');
     assert.equal(result.code, 'ARCHIVE_STORAGE_SYMLINK_REJECTED');
@@ -2201,7 +2470,7 @@ test('切换后 old root 本身被链接替换时保留真实旧根并维持 cle
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
 
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
 
     assert.equal(result.status, 'partial');
     assert.equal(result.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
@@ -2242,7 +2511,7 @@ test('删 marker 后根目录 rmdir EBUSY 必须恢复 marker 并可重启续跑
     assert.equal((await current.manager.initialize()).available, true);
     fs.mkdirSync(current.targetRoot, { recursive: true });
     failRootRemoval = true;
-    const partial = await current.manager.changeStorageLocation();
+    const partial = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(partial.code, 'ARCHIVE_STORAGE_CLEANUP_PENDING');
     assert.equal(fs.existsSync(path.join(current.sourceRoot, ROOT_MARKER_FILE)), true);
 
@@ -2287,7 +2556,7 @@ for (const replacement of ['canonical', 'materialized']) {
           current.manager.createService = (rootDir) => { replace(); return createService(rootDir); };
         }
         fs.mkdirSync(current.targetRoot, { recursive: true });
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
         assert.equal(result.code, 'ARCHIVE_STORAGE_DELETE_FILE_CHANGED', JSON.stringify(result));
         assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
         const journal = JSON.parse(fs.readFileSync(current.journalPath));
@@ -2325,7 +2594,7 @@ test('canonical 在复制后被替换时禁止目录化消费，即使其 SHA �
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot);
-    assert.equal((await current.manager.changeStorageLocation()).code, 'ARCHIVE_STORAGE_DELETE_FILE_CHANGED');
+    assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).code, 'ARCHIVE_STORAGE_DELETE_FILE_CHANGED');
     assert.equal(fs.existsSync(managed(current.targetRoot, current.artifact.storageRelativePath)), false);
     assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);
     assert.ok(fs.existsSync(current.journalPath));
@@ -2341,7 +2610,7 @@ for (const missing of ['canonical', 'materialized']) {
     try {
       await current.manager.initialize();
       fs.mkdirSync(current.targetRoot);
-      assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+      assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
       const journal = JSON.parse(fs.readFileSync(current.journalPath));
       const relativePath = missing === 'canonical'
         ? current.artifact.blob.relativePath : current.artifact.storageRelativePath;
@@ -2374,7 +2643,7 @@ for (const crashPoint of ['none', 'before-unlink-checkpoint', 'after-unlink-chec
     try {
       await current.manager.initialize();
       fs.mkdirSync(current.targetRoot);
-      assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+      assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
       const canonical = managed(current.targetRoot, current.artifact.blob.relativePath);
       const layout = managed(current.targetRoot, current.artifact.storageRelativePath);
       fs.unlinkSync(layout);
@@ -2437,7 +2706,7 @@ for (const replacement of ['canonical', 'materialized']) {
     try {
       await current.manager.initialize();
       fs.mkdirSync(current.targetRoot);
-      assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+      assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
       const journal = JSON.parse(fs.readFileSync(current.journalPath));
       const relativePath = replacement === 'canonical'
         ? current.artifact.blob.relativePath : current.artifact.storageRelativePath;
@@ -2484,7 +2753,7 @@ for (const targetKind of ['canonical', 'materialized']) {
       try {
         await current.manager.initialize();
         fs.mkdirSync(current.targetRoot);
-        assert.equal((await current.manager.changeStorageLocation()).status, 'failed');
+        assert.equal((await current.manager.changeStorageLocation(current.targetRoot)).status, 'failed');
         const journal = JSON.parse(fs.readFileSync(current.journalPath));
         const relativePath = targetKind === 'canonical'
           ? current.artifact.blob.relativePath : current.artifact.storageRelativePath;
@@ -2544,7 +2813,7 @@ for (const targetKind of ['canonical', 'materialized']) {
           return publish(source, target, options);
         };
         fs.mkdirSync(current.targetRoot);
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
         assert.equal(result.code, targetKind === 'canonical'
           ? 'ARCHIVE_STORAGE_UNKNOWN_CONTENT' : 'ARCHIVE_MATERIALIZATION_FAILED', JSON.stringify(result));
         if (targetKind === 'materialized') assert.match(result.message, /ARCHIVE_STORAGE_UNKNOWN_CONTENT/);
@@ -2594,7 +2863,7 @@ test('不支持 hardlink 的文件系统通过 wx 原 fd 写入并刷盘，再�
   try {
     await current.manager.initialize();
     fs.mkdirSync(current.targetRoot);
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(result.status, 'success', JSON.stringify(result));
     assert.equal(created.length, 2);
     for (const filePath of created) {
@@ -2649,7 +2918,7 @@ for (const copyFallback of [false, true]) {
     targetRoot = path.join(real(current.tempDir), 'target-root');
     try {
       await current.manager.initialize(); fs.mkdirSync(current.targetRoot);
-      const result = await current.manager.changeStorageLocation();
+      const result = await current.manager.changeStorageLocation(current.targetRoot);
       assert.equal(result.status, 'success', JSON.stringify(result));
       const artifact = current.repository.getArtifact(current.artifact.id);
       const target = managed(current.targetRoot, artifact.storageRelativePath);
@@ -2679,7 +2948,7 @@ test('迁移 link 未 chmod 的 canonical 在本次 link/unlink 的 close 回写
       publishingCanonical = target === canonical;
       try { return await publish(source, target, options); } finally { publishingCanonical = false; }
     };
-    const result = await current.manager.changeStorageLocation();
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
     assert.equal(result.status, 'success', JSON.stringify(result));
     const actual = readIdentityStatSync(metadata.fsImpl, canonical);
     const event = metadata.closedWrites.find((item) => !item.readonlyWritten);
@@ -2740,7 +3009,7 @@ for (const copyFallback of [false, true]) {
             return result;
           } finally { publishing = false; }
         };
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
         assert.equal(result.status, 'failed', JSON.stringify(result));
         assert.equal(mutated, true);
         const diagnostic = result.code + ' ' + result.message;
@@ -2793,7 +3062,7 @@ for (const copyFallback of [false, true]) {
           publishing = target === victim;
           try { return await publish(source, target, options); } finally { publishing = false; }
         };
-        const result = await current.manager.changeStorageLocation();
+        const result = await current.manager.changeStorageLocation(current.targetRoot);
         assert.equal(result.status, 'failed', JSON.stringify(result));
         assert.match(result.code + ' ' + result.message, /ARCHIVE_STORAGE_DELETE_FILE_CHANGED/);
         assert.ok(substitutedInode);
@@ -2858,7 +3127,7 @@ for (const targetKind of ['canonical', 'materialized']) {
               return original;
             };
           }
-          const result = await current.manager.changeStorageLocation();
+          const result = await current.manager.changeStorageLocation(current.targetRoot);
           assert.equal(result.status, 'failed', JSON.stringify(result));
           assert.ok(substitutedInode);
           assert.equal(current.database.getSetting(ARCHIVE_STORAGE_ROOT_SETTING_KEY), null);

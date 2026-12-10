@@ -79,6 +79,8 @@ for (const name of [
   'normalizeBundleTemplateHeaders',
   'normalizeBundleBillSplitMeta',
   'upgradeLegacyBundleFeatureFilterRefs',
+  // v3.2.27：条目的模板类型按包版本取（明细+余额账单从 v14 起）
+  'resolveBundleEntryTemplateType',
   'readTemplateBundleFile'
 ]) {
   MAIN_DEPS[name] = loadMainFunction(name);

@@ -1,5 +1,6 @@
 // CSV rows 跨阶段准入：普通档 metadata → 同一 token → 内存下降 → 正式生成、验证和发布。
-// 实际 Main/生产策略/Supervisor/Worker/SQLite/Publisher；平台、可用内存、对话框和归档回执为夹具。
+// 实际 Main/生产策略/Supervisor/Worker/Publisher；平台、可用内存、对话框和归档回执为夹具。
+// 普通档的 CSV 分块读取、边读边分份写出，任务目录里没有 rows.sqlite；低档（256 KiB 及以下）整份读入，仍经 SQLite 缓存。
 // 用法：node scripts/integration/toolbox-rows-csv-admission.js
 'use strict';
 const assert = require('node:assert/strict');
@@ -31,7 +32,7 @@ async function accurateOutput(h, result, count, mode) {
   assert.equal(h.workerLimits[1].maxOldGenerationSizeMb, mode === 'low' ? 230 : 460);
   assert.equal(h.workerLimits[1].maxYoungGenerationSizeMb, 8);
   assert.equal(h.state.publisherCalls, 1); assert.equal(h.state.settled, 1);
-  assert.ok(h.cleanup[0].includes('rows.sqlite')); assert.ok(h.cleanup[0].includes('outputs.json'));
+  assert.equal(h.cleanup[0].includes('rows.sqlite'), mode === 'low', '只有低档经 SQLite 缓存'); assert.ok(h.cleanup[0].includes('outputs.json'));
   await h.publication.recovery.recover({ reason: 'business-retry' });
 }
 test('150 万行普通档 metadata 后降到 768 MiB：正式 rows 受控超时，零生成 Worker', () => withRowsCsv({ dense: true }, async (h) => {
@@ -42,7 +43,7 @@ test('150 万行普通档 metadata 后降到 768 MiB：正式 rows 受控超时�
   assert.equal(result.code, 'ADMISSION_TIMEOUT'); assert.match(result.message, /按行拆分等待后台资源超时/);
   noGenerated(h); assert.equal(h.hash(h.source), before);
 }));
-test('20,000 行 CSV 同一 token 在内存恢复后普通档生成、SQLite 缓存、发布及独立回读', () => withRowsCsv({ content }, async (h) => {
+test('20,000 行 CSV 同一 token 在内存恢复后普通档生成（不经缓存）、发布及独立回读', () => withRowsCsv({ content }, async (h) => {
   const before = h.hash(h.source), operation = await prepared(h);
   assert.equal(operation.metadata.executionMode, 'normal'); h.state.availableMiB = 768;
   const pending = operation.execute(); await waitFor(() => h.runtime.resourceGovernor.snapshot().queued.size === 1);

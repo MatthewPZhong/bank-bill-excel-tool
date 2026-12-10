@@ -553,17 +553,17 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
     // A10：移出渠道时复制渠道映射，输出保持不变。
     writeTemplateAccountMappingRows(db, template.id, listChannelAccountMappings(db, previousChannelId), now);
     // v3.2.24：余额账单模板只能是渠道子模板，移出渠道即回落为明细账单。
-    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', updated_at = ? WHERE id = ?").run(now, template.id);
+    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', balance_check_field = '', updated_at = ? WHERE id = ?").run(now, template.id);
     return { changed: true, channelId: null, previousChannelId, createdChannel: null };
   }
 
   if (mode === 'create') {
     const existing = db.prepare('SELECT id FROM statement_channels WHERE name = ?').get(templateName);
     if (existing) {
-      // D6：已有同名渠道时不新建，提示改用【设为子模板】。
+      // D6：已有同名渠道时不新建，提示改为勾选【子模板】。
       throw createChannelError(
         'CHANNEL_NAME_DUPLICATED',
-        `已存在同名渠道「${templateName}」，请改用【设为子模板】选择该渠道`,
+        `已存在同名渠道「${templateName}」，请改为勾选【子模板】并选择该渠道`,
         { context: { channelName: templateName, channelId: Number(existing.id) } }
       );
     }
@@ -661,7 +661,7 @@ function deleteChannel(db, channelId) {
       writeTemplateAccountMappingRows(db, template.id, channelMappings, now);
     }
     // 不单独依赖连接上的 foreign_keys 设置（§3.1）。
-    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', updated_at = ? WHERE channel_id = ?").run(now, channel.id);
+    db.prepare("UPDATE templates SET channel_id = NULL, template_type = 'detail', balance_check_field = '', updated_at = ? WHERE channel_id = ?").run(now, channel.id);
     db.prepare('DELETE FROM statement_channel_account_mapping_conflicts WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channel_account_mappings WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channels WHERE id = ?').run(channel.id);

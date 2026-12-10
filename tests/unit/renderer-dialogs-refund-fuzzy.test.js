@@ -44,3 +44,16 @@ describe('退款流水号模糊匹配场景配置', () => {
     assert.ok(dialogBody.includes('if (isRefundScenario && bankPaymentSerialFuzzyMatchEnabled !== null)'));
   });
 });
+
+// v3.2.27：退款订单回填设置——标题 + S4 日期差额边界（0–999 整数，默认 21，点保存才落库）。
+//   标题、同一行布局、校验先于保存请求与浅合并写入，由 scripts/renderer-lifecycle/fixtures/refund-backfill-settings.js
+//   在真实 DOM / 生产样式下点击断言；这里只守渲染端与主进程两份常量不漂移。
+describe('退款订单回填设置：日期差额边界', () => {
+  test('渲染端默认值与范围和主进程常量一致', () => {
+    const { REFUND_BACKFILL_FIELD_MAP } = require('../../src/constants/refund-backfill-fields');
+    const read = (name) => Number(source.match(new RegExp(`const ${name} = (\\d+);`))[1]);
+    assert.equal(read('REFUND_S4_TOLERANCE_DEFAULT_DAYS'), REFUND_BACKFILL_FIELD_MAP.s4.toleranceDays);
+    assert.equal(read('REFUND_S4_TOLERANCE_MIN_DAYS'), REFUND_BACKFILL_FIELD_MAP.s4.minToleranceDays);
+    assert.equal(read('REFUND_S4_TOLERANCE_MAX_DAYS'), REFUND_BACKFILL_FIELD_MAP.s4.maxToleranceDays);
+  });
+});

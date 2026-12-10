@@ -31,6 +31,10 @@ const IMPORT_DIALOG_SCOPES = Object.freeze([
   ...EXTRA_IMPORT_DIALOG_SCOPES
 ]);
 
+// 选中后还要再确认才生效的入口：选择时只读目录记忆、不写入，确认成功后由调用方用
+// rememberImportDialogSelectedDirectory 写入（v3.2.27 存档中心【变更地址】：【变更】只选目录，【保存】迁移成功后才记住）。
+const CONFIRM_BEFORE_REMEMBER_SCOPES = Object.freeze(['archive-center-storage-location']);
+
 // 记忆目录存在性校验的超时上限：目录可能是断连的网络盘（UNC/SMB），
 // 同步 stat 会阻塞主进程数秒到数十秒；超时后放弃 defaultPath，弹窗照常打开
 const STAT_TIMEOUT_MS = 300;
@@ -72,6 +76,15 @@ async function getImportDialogDefaultPath(db, scope) {
   return undefined;
 }
 
+function rememberImportDialogSelectedDirectory(db, scope, directoryPath) {
+  if (!db || !directoryPath) return;
+  try {
+    settingsRepository.setLastImportDirectory(db, scope, directoryPath);
+  } catch (_error) {
+    // 记忆失败不影响已确认的结果
+  }
+}
+
 function rememberImportDialogDirectory(db, scope, filePaths) {
   if (!db) return;
   const first = Array.isArray(filePaths) ? filePaths[0] : filePaths;
@@ -92,7 +105,8 @@ async function showImportOpenDialog({ dialog, browserWindow, db, scope, options 
   const result = browserWindow
     ? await dialog.showOpenDialog(browserWindow, dialogOptions)
     : await dialog.showOpenDialog(dialogOptions);
-  if (!result.canceled && Array.isArray(result.filePaths) && result.filePaths.length > 0) {
+  if (!result.canceled && Array.isArray(result.filePaths) && result.filePaths.length > 0
+      && !CONFIRM_BEFORE_REMEMBER_SCOPES.includes(scope)) {
     const selectingDirectory = Array.isArray(dialogOptions.properties)
       && dialogOptions.properties.includes('openDirectory');
     if (selectingDirectory) {
@@ -111,9 +125,11 @@ async function showImportOpenDialog({ dialog, browserWindow, db, scope, options 
 module.exports = {
   IMPORT_DIALOG_SCOPES,
   EXTRA_IMPORT_DIALOG_SCOPES,
+  CONFIRM_BEFORE_REMEMBER_SCOPES,
   STAT_TIMEOUT_MS,
   resolveExistingDirectory,
   getImportDialogDefaultPath,
   rememberImportDialogDirectory,
+  rememberImportDialogSelectedDirectory,
   showImportOpenDialog
 };

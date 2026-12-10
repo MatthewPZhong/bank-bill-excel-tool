@@ -5,7 +5,8 @@ const DynamicBackground = require('../../../src/renderer/dynamic-background');
 const {
   GLYPH_COLOR, GLYPHS, BLOCKED_SELECTOR, RIPPLE_LIFE_MS, RIPPLE_MAX_RADIUS,
   SPAWN_MIN_INTERVAL_MS, SPAWN_MIN_DISTANCE, MAX_RIPPLES, AMBIENT_FRAME_MS,
-  CELL_WIDTH, CELL_HEIGHT, glyphAt, rippleRadius, rippleIntensity, rippleBox, dirtyRowSpans, ambientAlpha,
+  CURSOR_GLOW_RADIUS, CURSOR_GLOW_STRENGTH, CURSOR_GLOW_HOLD_MS, CURSOR_GLOW_FADE_MS,
+  CELL_WIDTH, CELL_HEIGHT, glyphAt, rippleRadius, rippleIntensity, rippleBox, cursorGlowIntensity, dirtyRowSpans, ambientAlpha,
   isOutsideFeatureBox, shouldSpawnRipple, create
 } = DynamicBackground;
 
@@ -30,9 +31,10 @@ function makeEnv({
     options.signal?.addEventListener('abort', () => registrations.splice(registrations.indexOf(entry), 1), { once: true });
   }
   function makeCanvas() {
-    // draws 只数整窗清空（整窗重画），partials 记录局部清空的矩形（只重画涟漪波及的格子）。
+    // draws 只数整窗清空（整窗重画），partials 记录局部清空的矩形（只重画涟漪波及的格子）；
+    // cells 记录每个格子最近一次画上去的不透明度，以及取的是不是带辉光的那一行图集。
     const context = {
-      draws: 0, partials: [], images: 0, texts: [], clips: 0, fillStyle: null, globalAlpha: 1,
+      draws: 0, partials: [], images: 0, texts: [], clips: 0, fillStyle: null, globalAlpha: 1, cells: new Map(),
       setTransform() {},
       save() {}, restore() {}, beginPath() {}, rect() {},
       clip() { this.clips += 1; },
@@ -40,7 +42,10 @@ function makeEnv({
         if (x === 0 && y === 0 && w === view.innerWidth && h === view.innerHeight) this.draws += 1;
         else this.partials.push({ x, y, w, h });
       },
-      drawImage() { this.images += 1; },
+      drawImage(_sheet, _sx, sy, _sw, _sh, dx, dy) {
+        this.images += 1;
+        this.cells.set(`${dx},${dy}`, { alpha: this.globalAlpha, glow: sy > 0 });
+      },
       fillText(text) { this.texts.push(text); }
     };
     const order = canvases.length;
@@ -143,13 +148,14 @@ test('字符颜色固定为 #FF79C6，字符按格子与时间片确定性取值
 test('涟漪是以鼠标位置为圆心的一圈亮带，随寿命向外扩并淡出，到期归零', () => {
   assert.equal(rippleRadius(0), 0);
   assert.equal(rippleRadius(RIPPLE_LIFE_MS), RIPPLE_MAX_RADIUS);
-  assert.ok(rippleRadius(400) < rippleRadius(800));
-  const age = 500;
+  assert.ok(rippleRadius(RIPPLE_LIFE_MS * 0.25) < rippleRadius(RIPPLE_LIFE_MS * 0.5));
+  const age = RIPPLE_LIFE_MS * 0.3;
+  const late = RIPPLE_LIFE_MS * 0.85;
   const onRing = rippleRadius(age);
   assert.ok(rippleIntensity(onRing, 0, age) > 0.45);
   assert.ok(rippleIntensity(onRing + 150, 0, age) < 0.01, '轮廓外侧远处不亮');
   assert.ok(rippleIntensity(onRing, 0, age) > rippleIntensity(onRing * 0.4, 0, age), '轮廓比圈内亮');
-  assert.ok(rippleIntensity(rippleRadius(1400), 0, 1400) < rippleIntensity(onRing, 0, age), '后期更暗');
+  assert.ok(rippleIntensity(rippleRadius(late), 0, late) < rippleIntensity(onRing, 0, age), '后期更暗');
   // 圆形：同一半径上各个方向亮度相同（取环内、环外各一圈，避开环上圈内余晖的分界）。
   for (const scale of [0.9, 1.1]) {
     const expected = rippleIntensity(onRing * scale, 0, age);
@@ -248,7 +254,7 @@ test('涟漪波及范围随寿命外扩；矩形按行合并成格子区间并�
   const old = rippleBox(ripple, RIPPLE_LIFE_MS + 500);
   assert.ok(young.right - young.left < old.right - old.left);
   assert.ok(old.right - ripple.x > RIPPLE_MAX_RADIUS, '到期后按最大范围清理');
-  for (const age of [0, 300, 900, 1500]) {
+  for (const age of [0, 0.2, 0.55, 0.95].map((part) => RIPPLE_LIFE_MS * part)) {
     const box = rippleBox(ripple, age);
     assert.ok(rippleIntensity(box.right - ripple.x + CELL_WIDTH, 0, age) < 0.001, '范围之外不再有可见亮度');
   }
@@ -262,6 +268,92 @@ test('涟漪波及范围随寿命外扩；矩形按行合并成格子区间并�
   assert.deepEqual(dirtyRowSpans([cell(10, 3), cell(2, 3)], 20, 10), [{ row: 3, from: 2, to: 2 }, { row: 3, from: 10, to: 10 }]);
   assert.deepEqual(dirtyRowSpans([cell(-3, 8, 5, 6)], 20, 10), [{ row: 8, from: 0, to: 1 }, { row: 9, from: 0, to: 1 }], '裁到网格内');
   assert.deepEqual(dirtyRowSpans([cell(30, 2), cell(2, 40), cell(-9, 2, 2)], 20, 10), [], '网格外不产生区间');
+});
+
+test('鼠标光晕离鼠标越近越亮，各方向一致；停下后先保持再淡出', () => {
+  assert.equal(cursorGlowIntensity(0, 0), CURSOR_GLOW_STRENGTH);
+  assert.ok(CURSOR_GLOW_STRENGTH >= 0.5, '鼠标正下方的字符亮到带辉光');
+  assert.ok(cursorGlowIntensity(CURSOR_GLOW_RADIUS, 0) < cursorGlowIntensity(CURSOR_GLOW_RADIUS / 2, 0));
+  assert.ok(cursorGlowIntensity(CURSOR_GLOW_RADIUS * 3, 0) < 0.001, '光晕只在鼠标附近');
+  const expected = cursorGlowIntensity(30, 0);
+  for (const angle of [0.4, Math.PI / 2, 2.6, Math.PI, 5.5]) {
+    assert.ok(Math.abs(cursorGlowIntensity(Math.cos(angle) * 30, Math.sin(angle) * 30) - expected) < 1e-9);
+  }
+  assert.equal(cursorGlowIntensity(0, 0, CURSOR_GLOW_HOLD_MS), CURSOR_GLOW_STRENGTH, '保持时间内不变暗');
+  const fading = cursorGlowIntensity(0, 0, CURSOR_GLOW_HOLD_MS + CURSOR_GLOW_FADE_MS / 2);
+  assert.ok(fading > 0 && fading < CURSOR_GLOW_STRENGTH);
+  assert.equal(cursorGlowIntensity(0, 0, CURSOR_GLOW_HOLD_MS + CURSOR_GLOW_FADE_MS), 0);
+  assert.equal(cursorGlowIntensity(0, 0, -1), 0);
+});
+
+// v3.2.27 回归：原先只有按节流生成的涟漪，快速移动时鼠标处没有任何亮字，亮带整体落后鼠标约 0.6 秒。
+test('鼠标快速移动时每一帧都重画鼠标所在的格子，不等涟漪节流', () => {
+  const env = makeEnv({ width: 1600, height: 1100 });
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  const covers = (rects, x, y) => rects.some((rect) => rect.y === Math.floor(y / CELL_HEIGHT) * CELL_HEIGHT
+    && rect.x <= x && rect.x + rect.w > x);
+  const cellAt = (x, y) => context.cells.get(`${Math.floor(x / CELL_WIDTH) * CELL_WIDTH},${Math.floor(y / CELL_HEIGHT) * CELL_HEIGHT}`);
+  // 常驻层最亮约 0.3；鼠标所在格子的中心离鼠标不到一格，光晕在这里不低于 0.7。
+  const litFloor = 0.6;
+  let partialFrames = 0;
+  let framesWithoutNewRipple = 0;
+  // 约 1900px/s：两道涟漪之间鼠标走出 200px 以上，远超新涟漪当时的范围。
+  for (let step = 0; step < 40; step += 1) {
+    const x = 100 + step * 30;
+    const ripplesBefore = background.getRippleCount();
+    env.move(env.outside, x, 500);
+    const spawned = background.getRippleCount() !== ripplesBefore;
+    const before = { draws: context.draws, partials: context.partials.length };
+    env.frame(16);
+    // 没有新涟漪的帧里，鼠标处的亮度只能来自光晕：整窗重画与局部重画的帧都要亮，并取带辉光的字符。
+    if (!spawned) {
+      framesWithoutNewRipple += 1;
+      const cell = cellAt(x, 500);
+      assert.ok(cell && cell.alpha >= litFloor && cell.glow, `第 ${step} 帧鼠标所在格子应被光晕点亮（x=${x}）：${JSON.stringify(cell)}`);
+    }
+    if (context.draws !== before.draws) continue;
+    partialFrames += 1;
+    assert.ok(covers(context.partials.slice(before.partials), x, 500), `第 ${step} 帧应重画鼠标所在的格子（x=${x}）`);
+  }
+  assert.ok(partialFrames >= 25, `局部重画的帧数：${partialFrames}`);
+  assert.ok(framesWithoutNewRipple >= 30, `没有新涟漪的帧数：${framesWithoutNewRipple}`);
+  // 鼠标走过之后，光晕不留在原地：起点那一格早已回到常驻层的亮度。
+  assert.ok(cellAt(100, 500).alpha < litFloor / 2, '光晕跟着鼠标走，不留在经过的位置');
+  assert.ok(background.getRippleCount() < 40 / 2, '涟漪仍按节流生成');
+  assert.equal(background.hasCursorGlow(), true);
+  background.dispose();
+});
+
+test('鼠标停下或移入功能框后光晕淡出并擦掉一次，随后回到低帧率', () => {
+  const env = makeEnv({ width: 1600, height: 1100 });
+  const background = create({ host: env.host, document: env.document, window: env.view, modalRoot: env.modalRoot });
+  background.setActive(true);
+  const context = mainContext(env);
+  env.move(env.inside, 800, 550);
+  assert.equal(background.hasCursorGlow(), false, '功能框内不产生光晕');
+  assert.equal(env.isSleeping(), true);
+  env.move(env.outside, 800, 550);
+  assert.equal(background.hasCursorGlow(), true);
+  env.frame(16);
+  env.move(env.inside, 900, 560);
+  for (let elapsed = 16; elapsed < CURSOR_GLOW_HOLD_MS + CURSOR_GLOW_FADE_MS - 16; elapsed += 16) env.frame(16);
+  assert.equal(background.hasCursorGlow(), true, '移入功能框后光晕留在原处淡出');
+  env.frame(32);
+  assert.equal(background.hasCursorGlow(), false);
+  // 涟漪也播完之后不再逐帧重画。
+  for (let elapsed = 0; elapsed < RIPPLE_LIFE_MS; elapsed += 16) env.frame(16);
+  assert.equal(background.getRippleCount(), 0);
+  // 至多再过一个常驻帧就该睡下；一直逐帧说明调度没有回到低帧率。
+  for (let waited = 0; waited <= AMBIENT_FRAME_MS + 16 && !env.isSleeping(); waited += 8) env.frame(8);
+  assert.equal(env.isSleeping(), true, '光晕与涟漪都结束后回到休眠');
+  const settled = context.partials.length;
+  env.frame(8);
+  env.frame(8);
+  assert.equal(context.partials.length, settled, '光晕与涟漪都结束后不再局部重画');
+  assert.equal(env.hasPendingFrame(), true, '常驻层继续流动');
+  background.dispose();
 });
 
 test('只有常驻层时低帧率整窗重画；有涟漪时逐帧只重画波及的格子', () => {
@@ -304,8 +396,9 @@ test('涟漪到期后把它波及过的范围重画一次，随后回到低帧�
   // 让涟漪到期的那一帧落在两次常驻帧之间，走局部重画这条路。
   for (let index = 0; index < 7; index += 1) env.frame(16);
   env.move(env.outside, 160, 110);
-  for (let index = 0; index < 99; index += 1) env.frame(16);
+  for (let index = 0; index < Math.ceil(RIPPLE_LIFE_MS / 16) - 1; index += 1) env.frame(16);
   assert.equal(background.getRippleCount(), 1);
+  assert.equal(background.hasCursorGlow(), false, '鼠标光晕比涟漪先淡完');
   const before = { draws: context.draws, partials: context.partials.length };
   env.frame(16);
   assert.equal(background.getRippleCount(), 0);

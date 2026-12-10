@@ -646,7 +646,9 @@ async function runReconciliation({
         isFundTypeChanged,
         r1Pairs: r1.pairs,
         r4MatchedPairs,
-        bankPaymentSerialFuzzyMatchEnabled: refundScenarioConfig.bankPaymentSerialFuzzyMatchEnabled === true
+        bankPaymentSerialFuzzyMatchEnabled: refundScenarioConfig.bankPaymentSerialFuzzyMatchEnabled === true,
+        // v3.2.27：S4 日期窗上限（原样透传，引擎负责缺省 21 / 无效回退 21 并提示）。
+        s4ToleranceDays: refundScenarioConfig.s4ToleranceDays
       }
     );
     appendWarnings(r5d.warnings); // 不 mergeMods（场景4 不改 bankRows，modifications 恒空）
