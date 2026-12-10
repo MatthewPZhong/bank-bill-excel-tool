@@ -117,7 +117,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await reset();
     await setup();
     await openManage(21);
-    for (const bad of ['', '1000', '1.5', '-1']) {
+    for (const bad of ['', '1000', '1.5', '-1', '1e2']) {
       await js(`(() => { const input = rf.q('input[data-field="refund-s4-tolerance-days"]'); input.value = ${JSON.stringify(bad)};
         input.dispatchEvent(new Event('input', { bubbles: true })); rf.q('[data-action="save"]').click(); })()`);
       await tick();

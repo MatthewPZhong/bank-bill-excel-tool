@@ -18,6 +18,7 @@ const {
   BACKFILL_SHEET_NAME,
   UNMATCHED_SHEET_NAME
 } = require('../../src/main-process/refund-backfill-writer');
+const { writeErrorReport } = require('../../src/main-process/exceljs-writer');
 
 let passed = 0;
 let failed = 0;
@@ -148,6 +149,23 @@ async function run() {
     assertEq(invalid.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中']], 'Step4.无效配置按 21 天');
     assertTrue(invalid.result.errorReport.some((w) => w.code === 'refund-backfill-invalid-s4-tolerance'
       && w.message.includes('已按默认 21 天处理')), 'Step4.无效配置进入错误报告');
+    // 写出错误报告并读回：该行「原因」与「可能原因」都说明已按 21 天处理，不显示「未知错误」。
+    const reportPath = path.join(tmpDir, 'invalid-error-report.xlsx');
+    await writeErrorReport(invalid.result.errorReport, reportPath);
+    const reportBook = new ExcelJS.Workbook();
+    await reportBook.xlsx.readFile(reportPath);
+    const reportSheet = reportBook.worksheets[0];
+    const reportHeader = reportSheet.getRow(1).values;
+    const reportRows = [];
+    reportSheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) return;
+      reportRows.push([row.getCell(reportHeader.indexOf('原因')).value, row.getCell(reportHeader.indexOf('可能原因')).value]);
+    });
+    const toleranceRows = reportRows.filter(([reason]) => String(reason).includes('日期差额边界」配置无效'));
+    assertEq(toleranceRows.length, 1, 'Step4.错误报告文件含一行配置无效记录');
+    assertTrue(toleranceRows.length === 1 && String(toleranceRows[0][0]).includes('（"30"）')
+      && String(toleranceRows[0][1]).includes('默认 21 天') && toleranceRows[0][1] !== '未知错误',
+    'Step4.错误报告文件：原因含原值，可能原因说明按 21 天处理');
   } finally {
     appDb.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

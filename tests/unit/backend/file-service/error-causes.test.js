@@ -231,3 +231,12 @@ test.describe('CAUSE_MAP — v3.2.22 网关来源账户映射', () => {
     assert.match(errorCodeToCause('linked-value-escape-same-value-ambiguous'), /未改写/);
   });
 });
+
+test.describe('CAUSE_MAP — v3.2.27 退款回填日期差额边界', () => {
+  test('配置无效错误码有明确中文原因', () => {
+    const cause = errorCodeToCause('refund-backfill-invalid-s4-tolerance');
+    assert.notEqual(cause, '未知错误');
+    assert.match(cause, /默认 21 天/);
+    assert.match(cause, /退款订单回填设置/);
+  });
+});
