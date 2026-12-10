@@ -180,6 +180,32 @@ async function run() {
       equal(fs.existsSync(tempRoot), false, '关闭后的 spill 清理');
     });
 
+    await group('共享字符串落盘在打开阶段全部写出：末批写不出时打开即失败并清理', async () => {
+      const file = path.join(root, 'spill-open.xlsx');
+      writeSheet(file, '数据', ['名称', '备注'], [{ 名称: '第一行', 备注: '甲' }, { 名称: '第二行', 备注: '乙' }]);
+      const tempRoot = path.join(root, 'spill-open-sst');
+      const originalWriteSync = fs.writeSync;
+      let writes = 0;
+      fs.writeSync = function (...args) { writes += 1; return originalWriteSync.apply(this, args); };
+      try {
+        const workbook = await openRichWorkbook(file, { memoryBudgetBytes: 1, sstTempRoot: tempRoot });
+        try {
+          equal(workbook.sharedStrings.mode, 'disk', '实际触发 spill');
+          truth(writes > 0, '打开阶段已写盘');
+          const written = writes, rows = [];
+          equal(fs.statSync(path.join(tempRoot, 'sst.idx')).size, workbook.sharedStrings.count * 12, '打开成功时索引已全部落盘');
+          await workbook.scan((row) => { rows.push(row); });
+          equal([rows.length, writes], [3, written], '扫描读取不再写盘');
+        } finally { await workbook.close(); }
+        equal(fs.existsSync(tempRoot), false, '关闭后的 spill 清理');
+
+        fs.writeSync = function () { throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' }); };
+        await rejects(() => openRichWorkbook(file, { memoryBudgetBytes: 1, sstTempRoot: tempRoot }),
+          { code: 'TOOLBOX_XLSX_FORMAT_INVALID' }, '末批写不出时在打开阶段按原有错误码失败');
+        equal(fs.existsSync(tempRoot), false, '打开失败不留下 spill 目录');
+      } finally { fs.writeSync = originalWriteSync; }
+    });
+
     await group('VCC 真实 Pending 明细保留 key 类型及 shared workbook 关闭责任', async () => {
       const file = path.join(root, 'vcc.xlsx');
       const records = [

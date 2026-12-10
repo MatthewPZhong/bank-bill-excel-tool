@@ -990,6 +990,15 @@ function loadToolboxSharedStrings(zip, entry, sourceFile = '', options = {}) {
           finish(invalidSharedStrings('根节点或字符串节点未完整闭合'));
           return;
         }
+        // 全部字符串交给 onValue 之后的收尾（如写出落盘缓冲）与 onValue 走同一套错误映射。
+        if (typeof options.onComplete === 'function') {
+          try {
+            options.onComplete();
+          } catch (error) {
+            finish(error);
+            return;
+          }
+        }
         finish();
       });
       stream.on('error', finish);
