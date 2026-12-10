@@ -324,6 +324,26 @@ test('行内：图片地址超长（如内嵌的 data: 图片）或还没写完�
   assert.ok(Date.now() - started < 3000);
 });
 
+// release/v3.2.27 集成审查第 2 轮 P2：地址写完了、可选的标题或右括号还没到（流式出字）时同样只显示替代文字
+test('行内：图片地址写完、标题还没写完或右括号还没到时，同样只显示替代文字', () => {
+  for (const partial of [
+    '看图：![结构图](https://example.org/chart ', '看图：![结构图](https://example.org/chart "图',
+    '看图：![结构图](https://example.org/chart "图表"', "看图：![结构图](https://example.org/chart '图",
+    '看图：![结构图](https://example.org/chart (图', '看图：![结构图](<https://example.org/chart> "图',
+    '看图：![结构图](<https://example.org/chart> "图表" '
+  ]) {
+    assert.deepEqual(parseInline(partial), [{ type: 'text', text: '看图：' }, { type: 'image', alt: '结构图', href: '' }], partial);
+  }
+  // 写完整的照常带地址识别；地址后面不是标题的照旧当文字
+  assert.deepEqual(parseInline('![结构图](https://example.org/chart "图表")'), [{ type: 'image', alt: '结构图', href: 'https://example.org/chart' }]);
+  for (const text of ['![图](a b) 后', '![图](a "t" b) 后']) assert.deepEqual(parseInline(text), [{ type: 'text', text }], text);
+  const started = Date.now();
+  parseInline('![a](b "'.repeat(50000));
+  parseInline('![a](b (x '.repeat(50000));
+  parseInline(`![a](<b> "${'x'.repeat(100000)}`.repeat(3));
+  assert.ok(Date.now() - started < 3000);
+});
+
 // release/v3.2.27 集成审查第 1 轮 P2：尖括号写法的图片地址 ![图](<地址>) 同样只显示替代文字
 test('行内：尖括号写法的图片地址超长或还没写完时，同样只显示替代文字', () => {
   const longHref = `data:image/png;base64,${'A'.repeat(3000)}`;

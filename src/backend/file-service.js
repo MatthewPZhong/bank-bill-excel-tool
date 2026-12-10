@@ -2679,17 +2679,45 @@ function buildMappedRows({
     const unreadableRowNumbers = [];
     const headerRowNumber = Number.isInteger(rowNumbers[0]) ? rowNumbers[0] : 0;
     const rowByNumber = new Map(rows.slice(1).map((row, index) => [rowNumbers[index + 1], row]));
-    // 账号、币种的源列（含逻辑取值的候补列、拆分行自己的币种列）里编码有损的单元格：不同账号会读成同一串替换字符
-    //   （Windows 西欧编码的 ACC-é、ACC-è 都读成 ACC-�），两边相同也不能证明是同一账户，整行按读不出处理，与余额校验模式
-    //   同一口径（release/v3.2.27 集成审查第 1 轮 P1 ⚠️ 资金口径）。核对不用的列（如附言）有损不连累整行
-    const identityColumnIndexes = new Set([
-      ...balanceStatementPlanIndexes(balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId)),
-      ...balanceStatementPlanIndexes(balanceStatementSourcePlan(mappingByField && mappingByField.Currency)),
-      ...billSplitRows.map((splitRow) => sourceIndexByField.get(normalizeCell(splitRow.currencySourceField)))
-    ].filter((index) => Number.isInteger(index)));
-    (rawSourceTextMarks instanceof Map ? rawSourceTextMarks : new Map()).forEach((rowMarks, rowNumber) => {
-      if (!(rowMarks instanceof Map) || !Number.isInteger(rowNumber) || rowNumber <= headerRowNumber) return;
+    // 账号、币种实际取用的源单元格编码有损：不同账号会读成同一串替换字符（Windows 西欧编码的 ACC-é、ACC-è 都读成 ACC-�），
+    //   两边相同也不能证明是同一账户，整行按读不出处理，与余额校验模式同一口径（release/v3.2.27 集成审查第 1 轮 P1 ⚠️ 资金口径）。
+    //   按标记或取到的值判断：分隔符文本里 ="…" 写法的文本常量标记为已解包的公式，解包后的值同样可能有损（第 2 轮 P1）。
+    //   逻辑取值只看本行实际取用的候补（取到值即采用，其后的不再查看；第 2 轮 P2）；特征值候补的取值由特征规则决定、
+    //   看不出是否被采用，继续查看其后的候补。拆分行各自的币种列都会被取用。核对不用的列（如附言）有损不连累整行
+    const identityPlans = [
+      balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId),
+      balanceStatementSourcePlan(mappingByField && mappingByField.Currency),
+      ...billSplitRows.map((splitRow) => {
+        const index = sourceIndexByField.get(normalizeCell(splitRow.currencySourceField));
+        return Number.isInteger(index) ? [{ index }] : [];
+      })
+    ];
+    const lossyIdentityRow = (row, rowMarks) => {
+      const lossy = (index) => {
+        const mark = rowMarks instanceof Map ? rowMarks.get(sourceColumnOffset + index) : null;
+        if (mark && typeof mark === 'object' && mark.unknownValue === '编码无法识别') return true;
+        const value = row ? row[index] : undefined;
+        return typeof value === 'string' && value.includes('\uFFFD');
+      };
+      return identityPlans.some((plan) => plan.some((entry) => {
+        if (!entry.logic) return lossy(entry.index);
+        for (const candidate of entry.logic) {
+          if (lossy(candidate.index)) return true;
+          if (candidate.featureFilterId === undefined && row && normalizeCell(row[candidate.index]) !== '') return false;
+        }
+        return false;
+      }));
+    };
+    const marksByRow = rawSourceTextMarks instanceof Map ? rawSourceTextMarks : new Map();
+    new Set([...marksByRow.keys(), ...rowByNumber.keys()]).forEach((rowNumber) => {
+      if (!Number.isInteger(rowNumber) || rowNumber <= headerRowNumber) return;
+      const rowMarks = marksByRow.get(rowNumber);
       const row = rowByNumber.get(rowNumber);
+      if (lossyIdentityRow(row, rowMarks)) {
+        unreadableRowNumbers.push(rowNumber);
+        return;
+      }
+      if (!(rowMarks instanceof Map)) return;
       for (const [column, mark] of rowMarks) {
         const index = column - sourceColumnOffset;
         // rawSourceTextField 那一列在读到的行里逐格处理；整行因只有标记被当成空行略过时没有处理过，这里一并算
@@ -2697,8 +2725,7 @@ function buildMappedRows({
         const blank = !row || normalizeCell(row[index]) === '';
         // 文本型工作簿里按原文标记为公式、又不是已解包的文本常量（=1+2）：值无法确认
         const textFormula = Boolean(textInferredValues) && mark.unknownValue === '公式' && !mark.excelTextConstant;
-        const lossyIdentity = mark.unknownValue === '编码无法识别' && identityColumnIndexes.has(index);
-        if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula || lossyIdentity) {
+        if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula) {
           unreadableRowNumbers.push(rowNumber);
           break;
         }

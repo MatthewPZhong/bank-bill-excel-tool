@@ -54,7 +54,8 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | `aa00b3a5` | 架构策略历史补登 5 条（见上） |
 | `7cd645ab` | backlog 编号重排，新建发布记录 |
 | `f71b36f7` | `release-check` 回写 `rules/integration-test-policy.md`「七」（集成用例合计 4514） |
-| Codex 第 1 轮修复提交 | 见下方「Codex 审查 → 第 1 轮」 |
+| `677a7568` | Codex 第 1 轮修复，见下方「Codex 审查 → 第 1 轮」 |
+| Codex 第 2 轮修复提交 | 见下方「Codex 审查 → 第 2 轮」 |
 
 ## 验证记录
 
@@ -92,3 +93,18 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | P3 | 退款回填 | 场景 JSON 里 `s4ToleranceDays: 1e400` 解析为 Infinity，快照的 canonical JSON 校验整批中止（需手改数据库） | 成立：新单测修复前报 `CANONICAL_JSON_VALUE_INVALID` | 非有限值同样改写为原值文本，交引擎按无效配置回退 21 天并写报告。单测 `fund-recon-worker-evidence.test.js` |
 
 修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS；`node scripts/check-background-execution-manifest.js` 摘要漂移，`--write` 后 PASS（222/222）；受影响的 85 个单测文件 1928 项全部通过；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-gap`、`statement-balance-review-fixes`、`statement-currency-big-account`、`refund-backfill-s4-tolerance`、`ai-assistant-pipeline`、`archive-center-default-retention`、`archive-center-module-retention` 全部通过。spec `changes/v3.2.27/feat/statement-dual-template-check/spec.md` 同步第 5 条与账户口径，偏离表加 V22。
+
+### 第 2 轮（基于 `677a7568`）：P1 1 条、P2 3 条、P3 2 条
+
+第 1 轮的只重算余额时核对、零发生额行登记账户、迁移进度标志清零，本轮复核没有发现新问题。
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 ⚠️ 资金口径 | 明细+余额账单 | 第 1 轮的修复只认「编码无法识别」这一种标记：分隔符文本里用 `="…"` 写的账号（读取层标为已解包的文本常量）解包后同样是 `ACC-�`，仍跨账户报一致 | 成立：新单测修复前得到 `[]` | 改为逐行检查账号、币种实际取用的源单元格：有「编码无法识别」标记、或取到的值里有替换字符，都整行记无法确认。单测 `dual-template-bank-identity-marks.test.js` |
+| P2 | 明细+余额账单 | 逻辑取值的全部候补列都算进账号列：首选列有值、没用到的候补有损时，这个账户当天的正常交易整天无法核对 | 成立：新单测修复前多出一行 | 按余额校验模式的口径只看本行实际取用的候补（取到值即采用，其后不再查看；特征值候补看不出是否被采用，继续查看其后的候补）。同一单测 |
+| P2 | 明细+余额账单（性能） | 银行按交易列出余额时，每比一笔余额都重新累计一次截至当日的余额附加值 | 成立：3 万笔、365 条附加值的定向测量约 555 ms | `balance-check/index.js` 新增 `createSeedBalanceMatcher`，每条记录只算一次可比余额（`bankBalanceMatchesSeed` 改用它，口径不变）；同一测量降到约 125 ms（余下是汇总 6 万行） |
+| P2 | AI助手浮窗 | 流式回复里图片地址写完、可选的标题还没写完（或右括号还没到）时，地址当正文或链接显示 | 成立：新单测修复前失败 | 地址之后只有空白、标题未写完或写完后右括号未到时同样按图片算；两种地址写法共用这段判定。单测 `markdown.test.js` |
+| P3 | 明细+余额账单（性能） | 每个生成组核对时都查询全部模板（含映射、大账号统计）再按渠道过滤 | 成立 | 改用 `listStatementChannelTemplates(channelId)` 只取本渠道的子模板 |
+| P3 | 退款回填 | `s4ToleranceDays: [1e400]` 这类非数字类型里含无法签名的值，快照校验整批中止（需手改数据库） | 成立：新单测修复前报 `CANONICAL_JSON_VALUE_INVALID` | 先用快照同一套 `canonicalizeJson` 校验这个字段，通不过才改写为可签名的说明文本（这类数字写成原值、未配对的代理项换成替换字符）；能签名的值原样保留，缺键不补键。单测 `fund-recon-worker-evidence.test.js` |
+
+修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS（685 个提交）；`node scripts/check-background-execution-manifest.js` 摘要漂移，`--write` 后 PASS（222/222）；受影响的单测文件 2087 项全部通过；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-file-import`、`balance-seed-management-import`、`balance-seed-management`、`statement-currency-big-account`、`refund-backfill-s4-tolerance`、`ai-assistant-pipeline` 全部通过。spec 第 5 条与偏离表 V22 同步。

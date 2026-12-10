@@ -16,7 +16,7 @@ const {
   isDetailExportAmountRow, isZeroOrBlankAmount, parseDateValue, parseNumericValue
 } = require('../../backend/file-service/normalizers');
 const { BALANCE_SEED_GENERATION_METHODS } = require('../../backend/balance-seed-store');
-const { addDecimals, bankBalanceMatchesSeed, hasSubCentAdjustment, parseStatementBalance } = require('./index');
+const { addDecimals, createSeedBalanceMatcher, hasSubCentAdjustment, parseStatementBalance } = require('./index');
 
 // 银行侧的两个附加列（由调用方在重读银行文件、合并多份文件时加上，不是导出字段）：
 //   余额源值：「Balance（余额校验）」所选列清洗前的值。明细映射的金额清洗会把 (1,200.50) 读成正数，余额按
@@ -246,7 +246,8 @@ function checkBalance({ merchantId, currency, billDate, bankDay, seedIndex, bala
     && hasSubCentAdjustment(seed, balanceAdjustments)) {
     return skipped(DUAL_TEMPLATE_BALANCE_SKIP_REASON.subCentAdjustment);
   }
-  const matched = bankDay.balances.some((balance) => bankBalanceMatchesSeed(balance, seed, balanceAdjustments));
+  // 扣回附加值后的可比余额只算一次，再逐个比银行当天的余额（按交易列出余额时一天可能几万个）
+  const matched = bankDay.balances.some(createSeedBalanceMatcher(seed, balanceAdjustments));
   // 没有相等的余额、当天又有写法无法确认的余额：相等的可能正是读不出的那一个，不判不一致
   if (!matched && bankDay.balanceUnreadable) return skipped(DUAL_TEMPLATE_BALANCE_SKIP_REASON.bankBalanceUnreadable);
   // 银行文件没有读完整时同理：没读到的行里可能有相等的余额（只记日终余额的行被回填跳过等）

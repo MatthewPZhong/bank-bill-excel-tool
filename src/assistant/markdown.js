@@ -428,8 +428,8 @@
       let cursor = labelEnd + 2;
       while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
       if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
-      // 尖括号写法 ![图](<地址>)：地址到 > 为止，中间不能换行或再出现 <（CommonMark）。> 到了、右括号还没到时同样按图片算
-      //   （release/v3.2.27 集成审查第 1 轮 P2）；扫描在下一个 < 处停下，整体仍是线性的
+      // 尖括号写法 ![图](<地址>)：地址到 > 为止，中间不能换行或再出现 <（CommonMark；release/v3.2.27 集成审查第 1 轮 P2）。
+      //   扫描在下一个 < 处停下，整体仍是线性的
       if (source[cursor] === '<') {
         const startAngleHref = cursor + 1;
         cursor = startAngleHref;
@@ -444,14 +444,7 @@
         }
         if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
         if (source[cursor] !== '>') return null;
-        const angleHrefLength = cursor - startAngleHref;
-        cursor += 1;
-        while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
-        if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
-        if (angleHrefLength > MAX_LINK_DESTINATION) {
-          return { labelStart: index + 1, labelEnd, end: source[cursor] === ')' ? cursor + 1 : cursor };
-        }
-        return null;
+        return matchUnfinishedImageTail(index, labelEnd, cursor + 1, stop, cursor - startAngleHref);
       }
       const startHref = cursor;
       let parens = 0;
@@ -470,8 +463,36 @@
         cursor += 1;
       }
       if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
-      if (cursor - startHref > MAX_LINK_DESTINATION) return { labelStart: index + 1, labelEnd, end: source[cursor] === ')' ? cursor + 1 : cursor };
-      return null;
+      return matchUnfinishedImageTail(index, labelEnd, cursor, stop, cursor - startHref);
+    }
+
+    // 图片地址之后（cursor 指向地址后的第一个字符）：地址太长时略过地址（紧跟的右括号一并略过）；否则其后只有空白，或可选的
+    //   标题（"…"、'…'、(…)）还没写完、写完了右括号还没到（流式出字）时同样按图片算（release/v3.2.27 集成审查第 2 轮 P2）；
+    //   其他写法照旧不算图片。标题的扫描在配对的结束符处停下（圆括号标题里再遇到 ( 即不算标题），整体仍是线性的
+    function matchUnfinishedImageTail(index, labelEnd, cursor, stop, hrefLength) {
+      const image = (end) => ({ labelStart: index + 1, labelEnd, end });
+      let next = cursor;
+      while (next < stop && (source[next] === ' ' || source[next] === '\t' || source[next] === '\n')) next += 1;
+      if (next >= stop) return image(stop);
+      if (hrefLength > MAX_LINK_DESTINATION) return image(source[next] === ')' ? next + 1 : next);
+      const opener = source[next];
+      const closer = opener === '"' || opener === "'" ? opener : opener === '(' ? ')' : '';
+      if (!closer) return null;
+      let scan = next + 1;
+      while (scan < stop) {
+        const char = source[scan];
+        if (char === '\\' && PUNCTUATION.test(source[scan + 1] || '')) {
+          scan += 2;
+          continue;
+        }
+        if (char === closer) break;
+        if (closer === ')' && char === '(') return null;
+        scan += 1;
+      }
+      if (scan >= stop) return image(stop);
+      scan += 1;
+      while (scan < stop && (source[scan] === ' ' || source[scan] === '\t')) scan += 1;
+      return scan >= stop ? image(stop) : null;
     }
 
     // [文字](地址 "标题")：返回文字的范围、地址与整体结束位置

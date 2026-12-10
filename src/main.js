@@ -13766,7 +13766,8 @@ function runStatementDualTemplateCheck({ config, preparedBatch, scope, result, i
     const channelId = Number(config && config.template && config.template.channelId || 0);
     if (!channelId) return;
     if (result.warnings.some((warning) => warning && DUAL_TEMPLATE_CHECK_PENDING_WARNING_TYPES.has(warning.type))) return;
-    const dualTemplates = database.listTemplates().filter((template) => (
+    // 只取本渠道的子模板（按文件名一次导入多个渠道时每组各查一次，不扫描整个模板库；release/v3.2.27 集成审查第 2 轮 P3）
+    const dualTemplates = database.listStatementChannelTemplates(channelId).filter((template) => (
       Number(template.channelId || 0) === channelId
         && normalizeTemplateType(template.templateType) === TEMPLATE_TYPES.detailBalance
     ));

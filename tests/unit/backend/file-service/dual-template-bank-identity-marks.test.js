@@ -66,12 +66,29 @@ test('账号或币种的源单元格编码有损：整行列入无法确认的�
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 4]);
 });
 
-test('账号取逻辑取值时，候补列编码有损同样整行无法确认', (t) => {
+// release/v3.2.27 集成审查第 2 轮 P1：分隔符文本里用 ="…" 写的账号（读取层标为已解包的文本常量，不是「编码无法识别」）
+//   解包后同样有替换字符：按取到的值判断，同样整行无法确认；无损的文本常量照常取值
+test('账号是 ="…" 写法的文本常量、解包后编码有损：同样整行无法确认；无损的文本常量照常', (t) => {
+  const file = writeLatin1Csv(tempDir(t), 'bank-constant.csv', [
+    HEADERS.join(','),
+    '="ACC-é",USD,2026-12-01,10,110,ok', // 第 2 行：文本常量里有损
+    '="ACC-1",USD,2026-12-01,10,110,ok', // 第 3 行：文本常量无损
+    'ACC-2,="EURé",2026-12-01,5,5,ok' // 第 4 行：币种是有损的文本常量
+  ]);
+  const rows = mapBank(file);
+  assert.deepEqual([rows[1][0], rows[2][0], rows[3][1]], ['ACC-\uFFFD', 'ACC-1', 'EUR\uFFFD']);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 4]);
+});
+
+// release/v3.2.27 集成审查第 2 轮 P2：逻辑取值只看本行实际取用的候补——首选列有值时，后面没用到的候补有损不连累整行
+test('账号取逻辑取值时，实际取用的候补编码有损才整行无法确认', (t) => {
   const headers = ['Account', 'Alt', 'Currency', 'Date', 'Credit', 'Balance', 'Memo'];
   const file = writeLatin1Csv(tempDir(t), 'bank-logic.csv', [
     headers.join(','),
     ',ALT-é,USD,2026-12-01,10,110,ok', // 第 2 行：首选列为空，取到有损的候补
-    'ACC-1,,USD,2026-12-01,10,110,ok' // 第 3 行：首选列有值
+    'ACC-1,,USD,2026-12-01,10,110,ok', // 第 3 行：首选列有值
+    'ACC-2,ALT-é,USD,2026-12-01,10,110,ok', // 第 4 行：首选列有值，没用到的候补有损
+    'ACC-é,ALT-3,USD,2026-12-01,10,110,ok' // 第 5 行：首选列有损（被采用）
   ]);
   const rows = mapBank(file, {
     expectedSourceHeaders: headers,
@@ -83,5 +100,5 @@ test('账号取逻辑取值时，候补列编码有损同样整行无法确认',
       [DUAL_TEMPLATE_BANK_BALANCE_FIELD]: 'Balance'
     }
   });
-  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2]);
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
 });

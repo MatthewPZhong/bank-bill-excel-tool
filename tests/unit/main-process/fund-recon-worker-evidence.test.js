@@ -374,8 +374,12 @@ test('v3.2.27：退款回填日期差额边界为超大整数时不阻断快照�
   assert.deepEqual(result.warnings.map((w) => w.code), ['refund-backfill-invalid-s4-tolerance']);
   assert.match(result.warnings[0].message, /配置无效（"10000000000000000"）/);
 
-  // 超出 double 范围的写法（1e400）解析为 Infinity：同样改写为文本，不阻断快照（release/v3.2.27 集成审查第 1 轮 P3）
-  for (const [text, expected] of [['1e400', 'Infinity'], ['-1e400', '-Infinity']]) {
+  // 超出 double 范围的写法（1e400）解析为 Infinity：同样改写为文本，不阻断快照（release/v3.2.27 集成审查第 1 轮 P3）；
+  //   数组、对象里有这类数字，或文本里有未配对的代理项，同样改写为可签名的说明文本（第 2 轮 P3）
+  for (const [text, expected] of [
+    ['1e400', 'Infinity'], ['-1e400', '-Infinity'], ['[1e400]', '["Infinity"]'], ['{"days":1e400}', '{"days":"Infinity"}'],
+    ['"\\ud800"', '\uFFFD'], ['[30, 1e999999]', '[30,"Infinity"]']
+  ]) {
     const harness = providerHarness({ scenarios: [refundScenario(JSON.parse(text))] });
     const infinite = harness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
     try {
@@ -385,11 +389,11 @@ test('v3.2.27：退款回填日期差额边界为超大整数时不阻断快照�
     }
   }
 
-  for (const kept of [30, 1.5, '30']) {
+  for (const kept of [30, 1.5, '30', null, [30], { days: 30 }]) {
     const harness = providerHarness({ scenarios: [refundScenario(kept)] });
     const normal = harness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
     try {
-      assert.equal(normal.scenarios[0].config.s4ToleranceDays, kept, `安全范围内的值原样保留：${String(kept)}`);
+      assert.deepEqual(normal.scenarios[0].config.s4ToleranceDays, kept, `能签名的值原样保留：${JSON.stringify(kept)}`);
     } finally {
       normal.close();
     }

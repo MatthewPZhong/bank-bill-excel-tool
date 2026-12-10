@@ -6,7 +6,7 @@ const channelsRepository = require('../../backend/database/channels-repository')
 const fundTransferAccountMappingRepository = require('../../backend/database/fund-transfer-account-mapping-repository');
 const linkedTableRepository = require('../../backend/database/linked-table-repository');
 const scenariosRepository = require('../../backend/database/scenarios-repository');
-const { canonicalSha256, canonicalJsonSnapshot } = require('../background-execution/canonical-json-v1');
+const { canonicalSha256, canonicalJsonSnapshot, canonicalizeJson } = require('../background-execution/canonical-json-v1');
 const { resolveFundTransferDatePolicy } = require('../fund-transfer-date-policy');
 const {
   checkFundTransferReconRowsAgainstMapping,
@@ -67,11 +67,27 @@ function detailedScenarios(db) {
   }).filter(Boolean);
 }
 
-// v3.2.27：退款回填 S4 日期差额边界（config.s4ToleranceDays）若是超出安全整数范围的整数，或超出 double 范围的写法
-//   （1e400 解析为 Infinity；界面只能存 0–999，只可能来自手改数据库），下方场景快照的 canonical JSON 校验会拒绝整批运行。
-//   进入快照前把这一字段改写为原值文本：引擎只认 number，文本即无效值，worker 与主路径同样按默认 21 天运行
-//   并在错误报告提示配置无效。
-//   只改写这一字段，不放宽通用快照校验；识别口径同编排器 R5 场景4 分桶。
+// v3.2.27：退款回填 S4 日期差额边界（config.s4ToleranceDays）的值若无法通过下方场景快照的 canonical JSON 校验
+//   （超出安全整数范围的整数；1e400 解析为 Infinity；数组、对象里有这类数字；文本里有未配对的代理项。界面只能存 0–999，
+//   只可能来自手改数据库），整批运行会在进入引擎前被拒绝。进入快照前把这一字段改写为可签名的说明文本：引擎只认 number，
+//   文本即无效值，worker 与主路径同样按默认 21 天运行并在错误报告提示配置无效（release/v3.2.27 集成审查第 1、2 轮 P3）。
+//   只改写这一字段、只改写校验不过的值，不放宽通用快照校验；缺键（老库）不补键；识别口径同编排器 R5 场景4 分桶。
+function signableToleranceText(raw) {
+  if (typeof raw === 'number') return String(raw);
+  if (typeof raw === 'string') return raw.toWellFormed();
+  const unsafeNumber = (value) => typeof value === 'number'
+    && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)));
+  try {
+    const text = JSON.stringify(raw, (_key, value) => {
+      if (unsafeNumber(value)) return String(value);
+      return typeof value === 'string' ? value.toWellFormed() : value;
+    });
+    return text === undefined ? String(raw) : text;
+  } catch (_error) {
+    return String(raw);
+  }
+}
+
 function normalizeUnsafeRefundS4Tolerance(scenario) {
   const config = scenario && scenario.config;
   if (!config || scenario.category !== 'builtin-fixed' || config.funcCategory !== 'platform-order'
@@ -79,8 +95,13 @@ function normalizeUnsafeRefundS4Tolerance(scenario) {
     return scenario;
   }
   const raw = config.s4ToleranceDays;
-  if (typeof raw !== 'number' || (Number.isFinite(raw) && (!Number.isInteger(raw) || Number.isSafeInteger(raw)))) return scenario;
-  return { ...scenario, config: { ...config, s4ToleranceDays: String(raw) } };
+  if (raw === undefined) return scenario;
+  try {
+    canonicalizeJson(raw);
+    return scenario;
+  } catch (_error) {
+    return { ...scenario, config: { ...config, s4ToleranceDays: signableToleranceText(raw) } };
+  }
 }
 
 function enabledConsumerFlags(scenarios, fundTransferDatePolicy) {
