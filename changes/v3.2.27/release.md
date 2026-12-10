@@ -248,3 +248,5 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 ## 结论
 
 v3.2.27 已发布并完成自动核验：明细+余额账单自动核对、AI助手浮窗迭代、存档中心【变更地址】、退款回填 S4 日期差额边界、动态背景跟随（开关默认不启用）、XLSX 共享字符串落盘批量读写、工具箱按行拆分 CSV 直写随本版发出。合并前人工复核：明细+余额账单资金口径复核通过，⑤⑥ 按现状接受，余下用脱敏真实账单走一遍（B238）；退款 S4 首次调大天数前复核（B236）。发布后待补 B238、B240、B208、B214、B215、B218、B224；顺延至 v3.2.28 的见上「遗留项处置」。release 集成与发版阶段新登记 B242–B246（已知问题：审查未修的 P3 三条、本机全量单测偶发失败两条）。
+
+分支清理：用户 2026-12-10 授权后，删除已被 `v3.2.27` 标签包含的分支：`release/v3.2.27`（本地与远端，远端删除前核对仍为 `e207a001`）；`feat/statement-dual-template-check`、`feat/ai-assistant-chat-enhancements`、`feat/archive-storage-change-dialog`、`feat/dynamic-background-follow`、`feat/refund-backfill-s4-tolerance`、`perf/toolbox-rows-csv-direct`、`perf/xlsx-sst-spill-batch-io`（只有本地分支）。删除前逐个核对分支是 `v3.2.27` 的祖先，用 `git branch -d` 删除；六个模块工作树没有未提交改动，先用 `git worktree remove` 移除；主检出没有未提交改动，按用户选择由 `feat/statement-dual-template-check` 切到 `main` 后删除该分支。本地 `main` 没有独有提交，已快进到 `M`。未被任何正式标签包含的 `chore/test-fixture-overseas-banks`、`docs/v3.2.23-release-record`、`docs/v3.2.26-release-record`、`fix/v3.2.23-record-replay` 与本记录分支保留。
