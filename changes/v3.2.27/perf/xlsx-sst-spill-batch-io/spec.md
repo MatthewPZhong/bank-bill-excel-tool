@@ -62,10 +62,11 @@
 
 ## 5. 影响范围
 
-- 代码：只改 `src/backend/xlsx/shared-strings-provider.js`。
+- 代码：改两个文件。主体在 `src/backend/xlsx/shared-strings-provider.js`；`src/backend/xlsx/workbook-parts.js` 的 `loadToolboxSharedStrings` 新增可选的 `onComplete` 回调（全部字符串交出之后调用，错误映射与 `onValue` 相同；不传时行为不变）。依赖方向：提供器的「载入结束即写出」（D7）依赖这个回调，回调本身不依赖提供器。
 - 受益的调用方：工具箱拆分的读取与按行拆分、VCC Financial OP 的识别 / 导入 / 导出读取、模板表头读取，以及其余经 `openRichWorkbook` 的读取。VCC OP calc 不用这个组件。
 - 数据：不改数据库、归档、发布与对账口径；读出的字符串逐条相同。
-- 兼容：回滚即还原该文件。
+- 兼容：回滚或移植时两个文件一起处理。只带走提供器而载入函数仍是旧版时，回调被忽略，末批缓冲要到首次读取才写出，写盘错误会推迟到那时；只还原提供器则回调无人使用，无影响。
+- 已知未处理的预读启发式边界见 backlog B233（不影响读出内容）。
 
 ## 6. 验收
 
