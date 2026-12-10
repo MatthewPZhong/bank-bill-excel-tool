@@ -1,5 +1,6 @@
 // 大 CSV 分块读取端到端：约 70 MiB（超过旧的 64 MiB 按行拆分上限）的 CSV。
-//   1. 按行拆分：真实 Main / 生产策略 / Supervisor / Worker / SQLite 缓存 / Publisher，普通档 460 MB 堆上限内完成并回读核对；
+//   1. 按行拆分：真实 Main / 生产策略 / Supervisor / Worker / Publisher，普通档 460 MB 堆上限内完成并回读核对；
+//      分块读取的 CSV 边读边分份写出，任务目录里不出现 rows.sqlite 缓存；
 //   2. 按字段值拆分：在堆上限 160 MB 的子进程里执行同一导出函数。该用例的 CSV 行多格短（70 万行 × 10 列），
 //      整文件读入时逐格字符串对象远超这个堆上限（开发时关闭分块读取对照过：同一文件在 160 MB 下内存耗尽）。
 //   3. 扫描取值：字段只有几十个不同取值、但每个读取块里都有新值出现时，扫描结果不得留住读取块
@@ -93,6 +94,7 @@ test('70 MiB CSV 按行拆分：普通档 460 MB 堆上限内完成，两份输�
   assert.equal(seq, ROW_COUNT);
   assert.equal(h.hash(h.source), before, '源文件未被修改');
   assert.equal(h.state.publisherCalls, 1);
+  assert.deepEqual(h.cleanup, [['0001.xlsx', '0002.xlsx', 'outputs.json', 'plan.json']], '任务目录里只有计划、两份产物与清单，没有 rows.sqlite');
 }));
 
 test('约 70 MiB、70 万行 CSV 按字段值拆分：堆上限 160 MB 的进程内完成，命中行与输入行数正确', async () => {
