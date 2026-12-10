@@ -80,6 +80,7 @@ const {
   ensureTemplateCrossSheetBackfillSupport,
   ensureTemplateSingleDateFilterSupport,
   ensureTemplateTypeSupport,
+  ensureTemplateBalanceCheckFieldSupport,
   ensureTemplateKeySupport,
   ensureTemplateMappingEnhancements,
   hasColumn
@@ -256,6 +257,7 @@ class AppDatabase {
     this.ensureTemplateCrossSheetBackfillSupport();
     this.ensureTemplateSingleDateFilterSupport();
     this.ensureTemplateTypeSupport();
+    this.ensureTemplateBalanceCheckFieldSupport();
     this.ensureAccountMappingTemplateSupport();
     this.ensureTemplateBigAccountNatureSupport();
     this.ensureTemplateCurrencyBigAccountSupport();
@@ -653,6 +655,10 @@ class AppDatabase {
     return ensureTemplateTypeSupport(this.db);
   }
 
+  ensureTemplateBalanceCheckFieldSupport() {
+    return ensureTemplateBalanceCheckFieldSupport(this.db);
+  }
+
   ensureAccountMappingTemplateSupport() {
     return ensureAccountMappingTemplateSupport(this.db);
   }
@@ -876,8 +882,9 @@ class AppDatabase {
         statementChannelRepository.setTemplateChannel(db, assignment.templateId, channelId);
         if (channelId) db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
       }
-      for (const { templateId, templateType } of templateTypes) {
-        templateRepository.setTemplateType(db, templateId, templateType);
+      // v3.2.27：明细+余额账单模板一并写入「Balance（余额校验）」取的列（balanceCheckField）
+      for (const { templateId, templateType, balanceCheckField } of templateTypes) {
+        templateRepository.setTemplateType(db, templateId, templateType, balanceCheckField);
       }
       db.exec('COMMIT');
       return { channelCount: channelIdByName.size, conflictCount };
@@ -956,8 +963,8 @@ class AppDatabase {
   }
 
   // v3.2.24：模板包导入在渠道归属还原后写入模板类型；不属于渠道的模板按明细账单写入。
-  setTemplateType(templateId, templateType) {
-    return templateRepository.setTemplateType(this.db, templateId, templateType);
+  setTemplateType(templateId, templateType, balanceCheckField = undefined) {
+    return templateRepository.setTemplateType(this.db, templateId, templateType, balanceCheckField);
   }
 
   getBillSplitMappings(templateId) {

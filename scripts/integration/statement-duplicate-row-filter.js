@@ -154,7 +154,7 @@ function createMain(database, overrides = {}) {
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload', 'validateCurrencyBigAccountConfiguration',
     'buildCurrencyBigAccountMappingConfig', 'isCurrencyOnlyMerchantMapping', 'normalizeBundleTemplateHeaders',
     'normalizeBundleBillSplitMeta', 'isLegacyOrientedTemplateMappings', 'buildTemplateFieldReferenceInput',
-    'readTemplateBundleFile', 'resolveTemplateBundleVersion', 'upgradeLegacyBundleFeatureFilterRefs',
+    'readTemplateBundleFile', 'resolveBundleEntryTemplateType', 'resolveTemplateBundleVersion', 'upgradeLegacyBundleFeatureFilterRefs',
     'buildDuplicateReviewConfigStamp'
   ], {
     ...CONSTANTS,
@@ -207,6 +207,8 @@ function createMain(database, overrides = {}) {
     createStatementWorkbookReadGuard: () => undefined,
     buildBigAccountRecognitionBasis: () => null,
     finalizeBigAccountRecognitionBasis: () => null,
+    // v3.2.27：登记按明细+余额账单模板读取的文件（本脚本没有这类模板）
+    rememberDualTemplateSourceFile: () => {},
     normalizeBundleAccountMappings: () => [],
     ensureStorageRoot: () => BIG_ACCOUNT_STORAGE_ROOT,
     ...overrides

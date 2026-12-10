@@ -153,6 +153,7 @@ function createMain(database, constantOverrides = {}) {
     'normalizeBundleTemplateHeaders',
     'normalizeBundleBillSplitMeta',
     'upgradeLegacyBundleFeatureFilterRefs',
+    'resolveBundleEntryTemplateType',
     'readTemplateBundleFile',
     'resolveTemplateBundleVersion', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'isCurrencyOnlyMerchantMapping'

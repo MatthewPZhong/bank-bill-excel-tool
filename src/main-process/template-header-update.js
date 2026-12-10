@@ -323,6 +323,12 @@ function createTemplateHeaderUpdateTools(constants = {}) {
       });
     }
 
+    // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列。生成不读它（只在生成后的自动核对里读取），失效时不拦截生成：
+    //   active 恒为 false，模板【更新】时照常列出。
+    if (normalizeCell(input.balanceCheckField)) {
+      references.push({ area: 'balance-check', target: '', role: '', field: normalizeCell(input.balanceCheckField), active: false });
+    }
+
     // 不复用时生效的是拆分映射；根据字段值过滤账单时未命中的行走主映射，两套都生效。
     const usedIds = usedFeatureFilterIds(billSplitMappingActive
       ? (rowFilterActive ? billSplitMappings.concat(mappings) : billSplitMappings)
@@ -393,6 +399,8 @@ function formatFieldReferenceLine(reference) {
       return reference.role === 'match'
         ? `原始账单预处理 · 跨 Sheet 回填 · 本表配对字段 ← ${field}${suffix}`
         : `原始账单预处理 · 跨 Sheet 回填 · 回填字段第 ${reference.target} 行 ← ${field}${suffix}`;
+    case 'balance-check':
+      return `Balance（余额校验） ← ${field}（不影响生成；修改前制作网银账单时无法自动核对）`;
     case 'feature-filter':
       return reference.target
         ? `特征值「${reference.target}」 · 筛选字段 ← ${field}${suffix}`

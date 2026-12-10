@@ -267,7 +267,8 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   // v3.2.18：特征值包升为 v7；v3.2.19：用到拆分账单费用账单的包写 v8；v3.2.21：逻辑取值候补含特征值、用到费用账单字段映射
   //   特殊处理写 v9；用到跨 Sheet 回填的包写 v10；v3.2.24：含余额账单模板的包写 v11；v3.2.25：勾选「优先识读
   //   文件名/sheet名」的包写 v12；v3.2.26：勾选「单一日期文件过滤原始账单」的包写 v13；只用到本模式的包仍写 v6
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 13);
+  //   v3.2.27：含「明细+余额账单」模板的包写 v14
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 14);
   assert.equal(CONSTANTS.SINGLE_DATE_FILTER_BUNDLE_VERSION, 13);
   assert.equal(CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION, 12);
   assert.equal(CONSTANTS.TEMPLATE_TYPE_BUNDLE_VERSION, 11);
@@ -285,7 +286,8 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
     }));
     return filePath;
   };
-  const readBundle = (filePath) => loadMainFunctions(['readTemplateBundleFile', 'upgradeLegacyBundleFeatureFilterRefs', 'normalizeBundleBillSplitMeta'], {
+  const readBundle = (filePath) => loadMainFunctions(['readTemplateBundleFile', 'upgradeLegacyBundleFeatureFilterRefs', 'normalizeBundleBillSplitMeta',
+    'resolveBundleEntryTemplateType'], {
     ...CONSTANTS,
     FileValidationError,
     normalizeCell,

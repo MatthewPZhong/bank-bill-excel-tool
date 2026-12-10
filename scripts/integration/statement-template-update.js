@@ -242,6 +242,8 @@ function createMain(database, spies) {
     createStatementWorkbookReadGuard: () => undefined,
     buildBigAccountRecognitionBasis: () => null,
     finalizeBigAccountRecognitionBasis: () => null,
+    // v3.2.27：登记按明细+余额账单模板读取的文件（本脚本没有这类模板）
+    rememberDualTemplateSourceFile: () => {},
     createErrorResult: ({ step, message, errorCode, context }) => ({
       status: 'error', step, message, errorCode, context, errorReportReady: true
     }),

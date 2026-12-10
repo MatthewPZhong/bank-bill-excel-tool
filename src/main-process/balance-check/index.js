@@ -499,7 +499,8 @@ function scaledDecimalOf(value) {
 
 function addDecimals(values) {
   const parts = values.map(({ value, sign }) => ({ ...scaledDecimalOf(value), sign }));
-  const scale = Math.max(0, ...parts.map((part) => part.scale));
+  // 逐项取最大值：不把各项展开成 Math.max 的参数（一个账户一天几万笔交易相加时会超出参数个数上限）
+  const scale = parts.reduce((max, part) => (part.scale > max ? part.scale : max), 0);
   const units = parts.reduce((total, part) => {
     const aligned = part.units * (10n ** BigInt(scale - part.scale));
     return part.sign < 0 ? total - aligned : total + aligned;
@@ -922,6 +923,9 @@ module.exports = {
   BALANCE_CHECK_STATUS,
   BALANCE_CHECK_RESULT_ROW_LIMIT,
   BALANCE_CHECK_TOLERANCE,
+  // v3.2.27：明细+余额账单模板的自动核对（dual-template-check.js）复用同一套十进制加减与附加值判断
+  addDecimals,
+  hasSubCentAdjustment,
   balanceSeedFileKeyOf,
   balanceSeedFileNameOf,
   bankBalanceMatchesSeed,

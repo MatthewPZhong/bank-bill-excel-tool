@@ -211,7 +211,7 @@ function createMain(database) {
     'buildAmountSplitByFieldConfig', 'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload', 'validateCurrencyBigAccountConfiguration',
     'buildCurrencyBigAccountMappingConfig', 'isCurrencyOnlyMerchantMapping', 'normalizeBundleTemplateHeaders',
     'normalizeBundleBillSplitMeta', 'isLegacyOrientedTemplateMappings', 'buildTemplateFieldReferenceInput',
-    'readTemplateBundleFile', 'resolveTemplateBundleVersion', 'upgradeLegacyBundleFeatureFilterRefs',
+    'readTemplateBundleFile', 'resolveBundleEntryTemplateType', 'resolveTemplateBundleVersion', 'upgradeLegacyBundleFeatureFilterRefs',
     'collectCrossSheetBackfillExcludedTargets', 'buildImportWarningDetailLines', 'buildImportWarningMessage',
     'collectCrossSheetBackfillExportItems', 'isCrossSheetBackfillSourceUnchanged', 'exportCrossSheetBackfillWorkbooks',
     'extractStatementTemplateHeaders', 'matchFileToTemplate', 'matchesTemplateHeaders'
@@ -272,6 +272,8 @@ function createMain(database) {
     createStatementWorkbookReadGuard: () => undefined,
     buildBigAccountRecognitionBasis: () => null,
     finalizeBigAccountRecognitionBasis: () => null,
+    // v3.2.27：登记按明细+余额账单模板读取的文件（本脚本没有这类模板）
+    rememberDualTemplateSourceFile: () => {},
     normalizeBundleAccountMappings: () => []
   });
 }
@@ -792,8 +794,9 @@ function verifyBundle(dir, database, main, sourcePath) {
   ].map((item) => main.resolveTemplateBundleVersion([item])),
   [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 10, 10, 10], '⑥ 用到回填（勾选或有规则）时写 v10，未用到时版本不变');
   // v3.2.24：含余额账单模板的模板包为 v11；v3.2.25：勾选「优先识读文件名/sheet名」的模板包为 v12，可读版本随之
-  //   升到 12；v3.2.26：勾选「单一日期文件过滤原始账单」的模板包为 v13；跨 Sheet 回填仍写 v10
-  assertEq([CONSTANTS.SUPPORTED_BUNDLE_VERSION, CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION], [13, 10], '⑥ 当前支持读取到 v13，跨 Sheet 回填写 v10');
+  //   升到 12；v3.2.26：勾选「单一日期文件过滤原始账单」的模板包为 v13；v3.2.27：含「明细+余额账单」模板的模板包为 v14；
+  //   跨 Sheet 回填仍写 v10
+  assertEq([CONSTANTS.SUPPORTED_BUNDLE_VERSION, CONSTANTS.CROSS_SHEET_BACKFILL_BUNDLE_VERSION], [14, 10], '⑥ 当前支持读取到 v14，跨 Sheet 回填写 v10');
 
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');

@@ -60,7 +60,7 @@ test('同名渠道已存在时不新建（D6），映射保存整体回滚', () 
   const second = template('招商银行-上海', ['另一个表头']);
   assert.throws(
     () => assign(second.id, { mode: 'create' }, [{ templateField: 'BillDate', mappedField: '另一个表头', mappedFields: [] }]),
-    (error) => error.code === 'CHANNEL_NAME_DUPLICATED' && /设为子模板/.test(error.message)
+    (error) => error.code === 'CHANNEL_NAME_DUPLICATED' && /勾选【子模板】/.test(error.message)
   );
   assert.equal(appDb.getTemplate(second.id).channelId, null);
   assert.deepEqual(appDb.getTemplateMappings(second.id).mappings, []);
