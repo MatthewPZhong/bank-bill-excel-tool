@@ -350,3 +350,47 @@ test('v3.2.22：网关来源与主路径同口径，在读池的同一次扫描�
   assert.equal(midSnapshot.r5ChannelMissingDiagnosticSource, null, '网关来源未启用时不提供读取器');
   midSnapshot.close();
 });
+
+test('v3.2.27：退款回填日期差额边界为超大整数时不阻断快照，改写为原值文本交引擎按无效配置处理', () => {
+  const refundScenario = (s4ToleranceDays) => ({
+    id: 7,
+    category: 'builtin-fixed',
+    enabled: 1,
+    config: { funcCategory: 'platform-order', subCategory: 'refund-order-backfill', s4ToleranceDays }
+  });
+  const unsafe = JSON.parse('10000000000000000');
+  assert.equal(Number.isSafeInteger(unsafe), false);
+  const { provider } = providerHarness({ scenarios: [refundScenario(unsafe)] });
+  const snapshot = provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
+  try {
+    assert.equal(snapshot.scenarios[0].config.s4ToleranceDays, '10000000000000000');
+    assert.equal(typeof snapshot.evidenceSignature, 'string');
+  } finally {
+    snapshot.close();
+  }
+
+  const { runRound5RefundOrderBackfill } = require('../../../src/main-process/scenario-engines/r5-refund-order-backfill');
+  const result = runRound5RefundOrderBackfill([], [], [], { s4ToleranceDays: snapshot.scenarios[0].config.s4ToleranceDays });
+  assert.deepEqual(result.warnings.map((w) => w.code), ['refund-backfill-invalid-s4-tolerance']);
+  assert.match(result.warnings[0].message, /配置无效（"10000000000000000"）/);
+
+  for (const kept of [30, 1.5, '30']) {
+    const harness = providerHarness({ scenarios: [refundScenario(kept)] });
+    const normal = harness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
+    try {
+      assert.equal(normal.scenarios[0].config.s4ToleranceDays, kept, `安全范围内的值原样保留：${String(kept)}`);
+    } finally {
+      normal.close();
+    }
+  }
+
+  const legacy = refundScenario(21);
+  delete legacy.config.s4ToleranceDays;
+  const legacyHarness = providerHarness({ scenarios: [legacy] });
+  const legacySnapshot = legacyHarness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
+  try {
+    assert.equal(Object.prototype.hasOwnProperty.call(legacySnapshot.scenarios[0].config, 's4ToleranceDays'), false, '老库缺键不补键');
+  } finally {
+    legacySnapshot.close();
+  }
+});

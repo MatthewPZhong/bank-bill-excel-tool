@@ -231,3 +231,35 @@ test.describe('CAUSE_MAP — v3.2.22 网关来源账户映射', () => {
     assert.match(errorCodeToCause('linked-value-escape-same-value-ambiguous'), /未改写/);
   });
 });
+
+test.describe('CAUSE_MAP — v3.2.27 中台退款订单回填', () => {
+  test('配置无效错误码有明确中文原因', () => {
+    const cause = errorCodeToCause('refund-backfill-invalid-s4-tolerance');
+    assert.notEqual(cause, '未知错误');
+    assert.match(cause, /默认 21 天/);
+    assert.match(cause, /退款订单回填设置/);
+  });
+
+  test('退款回填引擎产出的每个告警码都有中文原因（新增告警码须同步登记）', () => {
+    const enginePath = require.resolve('../../../../src/main-process/scenario-engines/r5-refund-order-backfill');
+    const source = require('node:fs').readFileSync(enginePath, 'utf8');
+    const codes = [...new Set([...source.matchAll(/'(refund-backfill-[a-z0-9-]+)'/g)].map((m) => m[1]))];
+    assert.ok(codes.length >= 7, `应扫描到退款回填告警码，实际 ${codes.length} 个`);
+    for (const code of codes) {
+      assert.notEqual(errorCodeToCause(code), '未知错误', `${code} 未登记可能原因`);
+    }
+  });
+
+  test('人工介入类原因写明未回填', () => {
+    for (const code of [
+      'refund-backfill-date-over-tolerance',
+      'refund-backfill-multi-match',
+      'refund-backfill-reverse-multi-match',
+      'refund-backfill-payment-serial-fuzzy-invalid-amount',
+      'refund-backfill-payment-serial-fuzzy-multi-match',
+      'refund-backfill-payment-serial-fuzzy-reverse-multi-match'
+    ]) {
+      assert.match(errorCodeToCause(code), /未回填/, code);
+    }
+  });
+});

@@ -181,6 +181,7 @@ test.describe('v2.1.16-beta.4 ③ ensureRefundBackfillScenarioSeed', () => {
     assert.strictEqual(cfg.funcCategory, 'platform-order');
     assert.strictEqual(cfg.subCategory, 'refund-order-backfill');
     assert.strictEqual(cfg.bankPaymentSerialFuzzyMatchEnabled, false, '退款流水号模糊匹配默认关闭');
+    assert.strictEqual(cfg.s4ToleranceDays, 21, 'S4 日期差额边界默认 21 天');
     assert.strictEqual(cfg.directions, undefined, '退款场景无 directions');
   });
 

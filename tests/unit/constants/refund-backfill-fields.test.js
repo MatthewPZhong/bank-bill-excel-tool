@@ -188,6 +188,9 @@ test.describe('REFUND_BACKFILL_FIELD_MAP — 跨表映射单一真相', () => {
     assert.equal(REFUND_BACKFILL_FIELD_MAP.s4.bankDate, 'BillDate');
     assert.equal(REFUND_BACKFILL_FIELD_MAP.s4.roDate, 'valueDate');
     assert.equal(REFUND_BACKFILL_FIELD_MAP.s4.toleranceDays, 21);
+    // v3.2.27：上限可配置，toleranceDays 为默认值；允许范围 0–999 整数。
+    assert.equal(REFUND_BACKFILL_FIELD_MAP.s4.minToleranceDays, 0);
+    assert.equal(REFUND_BACKFILL_FIELD_MAP.s4.maxToleranceDays, 999);
   });
 
   test('S3b（R5）：draweeNameField / DESC DATE 正则 / depositDateField=ValueDate', () => {

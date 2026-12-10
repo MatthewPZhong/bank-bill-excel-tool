@@ -67,6 +67,21 @@ function detailedScenarios(db) {
   }).filter(Boolean);
 }
 
+// v3.2.27：退款回填 S4 日期差额边界（config.s4ToleranceDays）若是超出安全整数范围的整数（界面只能存 0–999，
+//   只可能来自手改数据库），下方场景快照的 canonical JSON 校验会拒绝整批运行。进入快照前把这一字段改写为原值文本：
+//   引擎只认 number，文本即无效值，worker 与主路径同样按默认 21 天运行并在错误报告提示配置无效。
+//   只改写这一字段，不放宽通用快照校验；识别口径同编排器 R5 场景4 分桶。
+function normalizeUnsafeRefundS4Tolerance(scenario) {
+  const config = scenario && scenario.config;
+  if (!config || scenario.category !== 'builtin-fixed' || config.funcCategory !== 'platform-order'
+    || config.subCategory !== 'refund-order-backfill') {
+    return scenario;
+  }
+  const raw = config.s4ToleranceDays;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || Number.isSafeInteger(raw)) return scenario;
+  return { ...scenario, config: { ...config, s4ToleranceDays: String(raw) } };
+}
+
 function enabledConsumerFlags(scenarios, fundTransferDatePolicy) {
   const refundBackfillEnabled = scenarios.some((scenario) =>
     scenario && scenario.category === 'builtin-fixed' && scenario.config &&
@@ -169,7 +184,9 @@ function createFundReconEvidenceProvider(options = {}) {
         ? detailedScenarios(snapshot.db)
         : scenarioRepo.listDetailedScenarios(snapshot.db);
       const enabled = allScenarios.filter((scenario) => scenario.enabled === 1 || scenario.enabled === true);
-      const scenarios = enabled.filter((scenario) => !C4_CATEGORIES.includes(scenario.category));
+      const scenarios = enabled
+        .filter((scenario) => !C4_CATEGORIES.includes(scenario.category))
+        .map(normalizeUnsafeRefundS4Tolerance);
       const resolution = resolveFundTransferDatePolicy(allScenarios);
       const flags = enabledConsumerFlags(scenarios, resolution.policy);
       const linkedMeta = linkedRepo === linkedTableRepository
