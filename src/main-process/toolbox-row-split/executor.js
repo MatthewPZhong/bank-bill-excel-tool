@@ -5,6 +5,7 @@ const path = require('node:path');
 const { createToolboxOutputWriter } = require('../toolbox-output-writer');
 const { ROWS_ACTION, ROWS_BUDGETS, assert, exactKeys, validatePlan, readPrivateJson, writePrivateJson, jsonBytes } = require('./contracts');
 const { createSealedCache, openSealedCache, checkCancelled, checkResources } = require('./cache');
+const { generateCsvRowsDirectly, shouldSplitCsvDirectly } = require('./direct-csv');
 const { validateExecutionMemoryConfig } = require('../background-execution/execution-memory-config');
 
 async function executeRowsGeneration(input, signal, options = {}) {
@@ -22,6 +23,25 @@ async function executeRowsGeneration(input, signal, options = {}) {
   const observeResources = (cacheBytes, generatedBytes) => {
     observeMemory(checkResources(plan.privateDirectory, cacheBytes, generatedBytes, memoryConfig));
   };
+  const writeManifest = (files, metrics) => {
+    const manifest = { version: 1, actionKey: ROWS_ACTION, attemptId: plan.attemptId,
+      taskRunId: plan.taskRunId, outputPlanHash: input.planDescriptor.sha256,
+      rowCount: plan.rowCount, rowsPerFile: plan.rowsPerFile, fileCount: plan.fileCount,
+      files, metrics };
+    const descriptor = writePrivateJson(path.join(plan.privateDirectory, 'outputs.json'), manifest, ROWS_BUDGETS.maxManifestBytes);
+    return { version: 1, actionKey: ROWS_ACTION, tokenId: plan.attemptId,
+      outputPlanHash: input.planDescriptor.sha256, manifest: descriptor };
+  };
+  // 分块读取的 CSV 不经 rows.sqlite 缓存，边读边分份写出（direct-csv.js）；其余输入走下面的缓存路径。
+  if (shouldSplitCsvDirectly(plan, memoryConfig)) {
+    const directStartedAt = Date.now();
+    const generated = await generateCsvRowsDirectly({ plan, signal, options, memoryConfig,
+      observeResources: (cacheBytes, generatedBytes) => observeMemory(checkResources(plan.privateDirectory, cacheBytes, generatedBytes, memoryConfig)) });
+    checkCancelled(signal);
+    assert(generated.files.reduce((n, file) => n + file.dataRowCount, 0) === plan.rowCount, '输出汇总行数不一致');
+    return writeManifest(generated.files, { cacheBytes: 0, generatedBytes: generated.generatedBytes, maxActiveWriters: 1,
+      peakWorkerMemoryBytes, generationMs: Date.now() - directStartedAt });
+  }
   const cached = await createSealedCache(plan, signal, observeMemory, options.pollCommands, memoryConfig);
   if (options.afterCache) await options.afterCache(plan, cached);
   const { seal, reader } = openSealedCache(plan, cached.descriptor, memoryConfig);
@@ -75,14 +95,8 @@ async function executeRowsGeneration(input, signal, options = {}) {
     }
     checkCancelled(signal);
     assert(files.length === plan.fileCount && files.reduce((n, file) => n + file.dataRowCount, 0) === plan.rowCount, '输出汇总行数不一致');
-    const manifest = { version: 1, actionKey: ROWS_ACTION, attemptId: plan.attemptId,
-      taskRunId: plan.taskRunId, outputPlanHash: input.planDescriptor.sha256,
-      rowCount: plan.rowCount, rowsPerFile: plan.rowsPerFile, fileCount: plan.fileCount,
-      files, metrics: { cacheBytes: seal.byteSize, generatedBytes, maxActiveWriters: 1,
-        peakWorkerMemoryBytes, generationMs: Date.now() - startedAt } };
-    const descriptor = writePrivateJson(path.join(plan.privateDirectory, 'outputs.json'), manifest, ROWS_BUDGETS.maxManifestBytes);
-    return { version: 1, actionKey: ROWS_ACTION, tokenId: plan.attemptId,
-      outputPlanHash: input.planDescriptor.sha256, manifest: descriptor };
+    return writeManifest(files, { cacheBytes: seal.byteSize, generatedBytes, maxActiveWriters: 1,
+      peakWorkerMemoryBytes, generationMs: Date.now() - startedAt });
   } catch (error) {
     if (active) {
       try { await active.abort(); } catch (cleanupError) {

@@ -380,8 +380,9 @@ test('CSV 分块读取后不受 64 MiB 物化预算约束：超过上限的 CSV 
 
 test('运行中的真实 rows Worker 响应 shutdown，退出后不产生正式输出', async (t) => {
   const dir = fixture(t), source = path.join(dir, 'input.csv');
-  fs.writeFileSync(source, '序号,内容\n' + Array.from({ length: 20000 }, (_, index) => index + ',' + 'value'.repeat(40) + '\n').join(''));
-  const options = makePlan(dir, source, 20000, 20000);
+  // 分块读取的 CSV 不建 rows.sqlite，边读边写第一份；行数取得足够多，保证 shutdown 到达时生成还在进行。
+  fs.writeFileSync(source, '序号,内容\n' + Array.from({ length: 120000 }, (_, index) => index + ',' + 'value'.repeat(40) + '\n').join(''));
+  const options = makePlan(dir, source, 120000, 120000);
   const { input } = directInput(options);
   const runtime = createBackgroundExecutionRuntime({ availableParallelism: 4, freeMemoryBytes: 8 * 1024 ** 3, totalMemoryBytes: 16 * 1024 ** 3 });
   t.after(() => runtime.shutdown());
@@ -389,10 +390,11 @@ test('运行中的真实 rows Worker 响应 shutdown，退出后不产生正式�
     production: true, context: { kind: 'operation', value: operationContextFromBatch(context) }, input });
   await control.ready;
   const deadline = Date.now() + 10000;
-  while (!fs.existsSync(path.join(options.privateDirectory, 'rows.sqlite')) && Date.now() < deadline) {
+  while (!fs.existsSync(path.join(options.privateDirectory, '0001.xlsx')) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.ok(fs.existsSync(path.join(options.privateDirectory, 'rows.sqlite')), '需要取消已实际开始缓存的任务');
+  assert.ok(fs.existsSync(path.join(options.privateDirectory, '0001.xlsx')), '需要取消已实际开始生成的任务');
+  assert.equal(fs.existsSync(path.join(options.privateDirectory, 'rows.sqlite')), false, '分块读取的 CSV 不建缓存');
   const report = await runtime.shutdown({ timeoutMs: 5000 });
   const terminal = await control.promise;
   assert.notEqual(terminal.outcome, 'completed');
