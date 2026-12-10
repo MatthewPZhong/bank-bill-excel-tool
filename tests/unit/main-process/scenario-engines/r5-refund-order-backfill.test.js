@@ -592,6 +592,100 @@ test.describe('R4：S4 单向容差边界 diff=0/21/22/−1', () => {
 });
 
 // ======================================================================
+// v3.2.27：S4 日期差额边界可配置（options.s4ToleranceDays；缺省/无效 = 21，范围 0–999 整数）
+// ======================================================================
+test.describe('v3.2.27：S4 日期差额边界可配置', () => {
+  // valueDate 固定 2026-06-10；按 diff 构造银行 BillDate。
+  const billDateAfter = (days) => {
+    const d = new Date(Date.UTC(2026, 5, 10 + days));
+    return d.toISOString().slice(0, 10);
+  };
+  const s4Case = (diff, options) => run(
+    [bank({ _rowId: 'b1', BillDate: billDateAfter(diff) })],
+    [refund({ 'valueDate': '2026-06-10' })],
+    [],
+    options
+  );
+  const errorInfo = (res) => res.unmatchedRows
+    .filter((x) => x['结果类型'] === RESULT_ERROR)
+    .map((x) => x['报错/提示信息']);
+  const invalidWarnings = (res) => res.warnings.filter((w) => w.code === 'refund-backfill-invalid-s4-tolerance');
+
+  test('resolveS4ToleranceDays：缺省 21；0–999 整数取值；其余回退 21 并标记无效', () => {
+    assert.deepEqual(E.resolveS4ToleranceDays(undefined), { days: 21, invalid: false });
+    assert.deepEqual(E.resolveS4ToleranceDays(null), { days: 21, invalid: false });
+    for (const v of [0, 1, 21, 30, 999]) {
+      assert.deepEqual(E.resolveS4ToleranceDays(v), { days: v, invalid: false }, `合法值 ${v}`);
+    }
+    for (const v of [-1, 1000, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '30', '', 'abc', true, {}, []]) {
+      assert.deepEqual(E.resolveS4ToleranceDays(v), { days: 21, invalid: true }, `无效值 ${String(v)}`);
+    }
+  });
+
+  test('不传配置：与原口径一致（21 天命中、22 天报错「>21 天」），不产生配置无效提示', () => {
+    assert.equal(s4Case(21).backfillRows.length, 1);
+    const res = s4Case(22);
+    assert.equal(res.backfillRows.length, 0);
+    assert.deepEqual(errorInfo(res), ['【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >21 天，请人工介入']);
+    assert.equal(invalidWarnings(res).length, 0);
+  });
+
+  test('配 30 天：差 25 天模糊命中、差 30 天（上界）命中、差 31 天报错且文案为「>30 天」', () => {
+    for (const diff of [25, 30]) {
+      const res = s4Case(diff, { s4ToleranceDays: 30 });
+      assert.equal(res.backfillRows.length, 1, `diff=${diff}`);
+      assert.equal(res.backfillRows[0]['命中类型'], HIT_TYPE_FUZZY);
+      assert.equal(res.backfillRows[0]['匹配命中详情'], S4_DETAIL_TEXT);
+    }
+    const res = s4Case(31, { s4ToleranceDays: 30 });
+    assert.equal(res.backfillRows.length, 0);
+    assert.deepEqual(errorInfo(res), ['【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >30 天，请人工介入']);
+    assert.ok(res.warnings.some((w) => w.code === 'refund-backfill-date-over-tolerance' && w.message.includes('超 30 天容差')));
+  });
+
+  test('配 0 天：只认同一天；差 1 天报错「>0 天」；银行早于退款仍报错（下限 0 不变）', () => {
+    assert.equal(s4Case(0, { s4ToleranceDays: 0 }).backfillRows.length, 1);
+    assert.deepEqual(errorInfo(s4Case(1, { s4ToleranceDays: 0 })),
+      ['【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >0 天，请人工介入']);
+    assert.equal(s4Case(-1, { s4ToleranceDays: 999 }).backfillRows.length, 0, '放大上限也不放开下限');
+  });
+
+  test('配置无效：按 21 天处理并产生一条配置无效提示（含原值与允许范围）', () => {
+    for (const bad of [-1, 1000, 1.5, '30', 'abc']) {
+      const hit = s4Case(21, { s4ToleranceDays: bad });
+      assert.equal(hit.backfillRows.length, 1, `无效值 ${JSON.stringify(bad)} 按 21：差 21 天命中`);
+      const miss = s4Case(22, { s4ToleranceDays: bad });
+      assert.equal(miss.backfillRows.length, 0, `无效值 ${JSON.stringify(bad)} 按 21：差 22 天报错`);
+      const warnings = invalidWarnings(miss);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].rowId, null);
+      assert.ok(warnings[0].message.includes('已按默认 21 天处理'));
+      assert.ok(warnings[0].message.includes('0–999'));
+    }
+  });
+
+  test('上限只影响 S4：精准层命中不受日期差影响（差 61 天仍按流水号精准命中）', () => {
+    const res = run(
+      [bank({ _rowId: 'b1', BillDate: billDateAfter(61), CustomerRef: 'PAY-1' })],
+      [refund({ 'valueDate': '2026-06-10', '银行打款流水号': 'PAY-1' })],
+      [],
+      { s4ToleranceDays: 0 }
+    );
+    assert.equal(res.backfillRows.length, 1);
+    assert.equal(res.backfillRows[0]['命中类型'], HIT_TYPE_PRECISE);
+  });
+
+  test('matchS4 / classifyS4Window 子函数：按传入上限判窗，缺省仍为 21', () => {
+    const b = bank({ _rowId: 'b1', BillDate: billDateAfter(25) });
+    const ro = refund({ 'valueDate': '2026-06-10' });
+    assert.equal(E.matchS4(b, [ro]).length, 0, '缺省 21：差 25 天不在窗内');
+    assert.equal(E.matchS4(b, [ro], 25).length, 1, '上限 25：差 25 天在窗内');
+    assert.deepEqual(E.classifyS4Window(b, [ro]), { hasComparablePair: true, hasInWindowCandidate: false });
+    assert.deepEqual(E.classifyS4Window(b, [ro], 30), { hasComparablePair: true, hasInWindowCandidate: true });
+  });
+});
+
+// ======================================================================
 // R5 S3b：Drawee Name + 附言 DESC DATE ↔ 入金 ValueDate 二跳
 // ======================================================================
 test.describe('R5：S3b Drawee Name + DESC DATE 二跳', () => {

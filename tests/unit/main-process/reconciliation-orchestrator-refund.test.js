@@ -61,19 +61,22 @@ function makeRefundRow(overrides = {}) {
 }
 
 // R5 场景4 退款回填场景（默认休眠，但单测里手动 enabled=true 强制启用以测编排管道）
-function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false } = {}) {
+function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4ToleranceDays } = {}) {
+  const config = {
+    funcCategory: 'platform-order',
+    subCategory: 'refund-order-backfill',
+    roundPhase: 5,
+    bankPaymentSerialFuzzyMatchEnabled: fuzzyEnabled
+  };
+  // v3.2.27：仅显式传入时写 s4ToleranceDays（缺省 = 老库无此键）。
+  if (s4ToleranceDays !== undefined) config.s4ToleranceDays = s4ToleranceDays;
   return {
     id: 504,
     name: '中台退款订单回填',
     category: 'builtin-fixed',
     priority: 0,
     enabled,
-    config: {
-      funcCategory: 'platform-order',
-      subCategory: 'refund-order-backfill',
-      roundPhase: 5,
-      bankPaymentSerialFuzzyMatchEnabled: fuzzyEnabled
-    }
+    config
   };
 }
 
@@ -274,6 +277,32 @@ test.describe('runReconciliation R5 场景4 集成', () => {
     });
     assert.equal(enabled.refundBackfillRows.length, 1);
     assert.equal(enabled.refundBackfillRows[0]['命中类型'], '模糊命中');
+  });
+
+  test('v3.2.27：场景 config.s4ToleranceDays 传到引擎，改变 S4 日期窗；老库无此键按 21 天', async () => {
+    // 无流水号等精准线索，只能走 S4；银行 BillDate 比退款 valueDate 晚 25 天。
+    const input = () => ({
+      bankRows: [makeBankRow({
+        _rowId: 's4', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26'
+      })],
+      gwRows: [],
+      refundContext: { refundOrderRows: [makeRefundRow({ 流水号: 'REF-S4', valueDate: '2026-06-01' })], depositRows: [] }
+    });
+
+    const legacy = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario()] });
+    assert.equal(legacy.refundBackfillRows.length, 0, '老库无此键 → 21 天：差 25 天不命中');
+    assert.deepEqual(legacy.refundUnmatchedRows.map((row) => row['报错/提示信息']),
+      ['【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >21 天，请人工介入']);
+
+    const widened = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ s4ToleranceDays: 30 })] });
+    assert.equal(widened.refundBackfillRows.length, 1, '配 30 天：差 25 天命中');
+    assert.equal(widened.refundBackfillRows[0]['退款单号'], 'REF-S4');
+    assert.equal(widened.refundBackfillRows[0]['命中类型'], '模糊命中');
+
+    const invalid = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ s4ToleranceDays: '30' })] });
+    assert.equal(invalid.refundBackfillRows.length, 0, '无效配置按 21 天');
+    assert.ok(invalid.errorReport.some((warning) => warning.code === 'refund-backfill-invalid-s4-tolerance'),
+      '无效配置进入错误报告');
   });
 
   test('🔴 数据隔离：场景4 不改 bankRows、不进 modifiedRows、行数守恒不变', async () => {

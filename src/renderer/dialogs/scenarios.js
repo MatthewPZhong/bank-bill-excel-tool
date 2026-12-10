@@ -1758,7 +1758,13 @@
       return createScenariosManagerDialog(activeScenarioListFilter);
     }
 
+    // v3.2.27：与 src/constants/refund-backfill-fields.js 的 s4 默认值/范围保持一致（renderer 不 require 主进程常量）。
+    const REFUND_S4_TOLERANCE_DEFAULT_DAYS = 21;
+    const REFUND_S4_TOLERANCE_MIN_DAYS = 0;
+    const REFUND_S4_TOLERANCE_MAX_DAYS = 999;
+
     // v2.1.13 D-3：自带写死场景「管理」→ 适用银行渠道多选弹窗（PRD 2.2.2.1）
+    //   v3.2.27：退款回填场景标题改为「退款订单回填设置」，并在模糊匹配勾选框左侧配置 S4 日期差额边界。
     //   左上「请选择适用银行渠道」；中间多选下拉（左「银行渠道」label，枚举=channels.list，默认全选）；
     //   下拉样式复用维护大账号「多币种」浮动面板（CSS new-account-currency-dropdown-*）；
     //   加载 getApplicableChannels（空=全部=全选）；保存 setApplicableChannels（全选→存空=全部）；右下「保存」「返回」。
@@ -1837,12 +1843,21 @@
             </div>
             <div class="builtin-fixed-payment-error" data-role="payment-error" hidden></div>
           </div>
+          <!-- v3.2.27：退款订单回填设置——S4 日期差额边界（左）与银行打款流水号模糊匹配（右）同一行；
+               仅 config.subCategory==='refund-order-backfill' 场景显示，点右下角【保存】才落库。 -->
           <div class="builtin-fixed-refund-fuzzy-row" data-role="refund-fuzzy-row" hidden>
+            <div class="builtin-fixed-refund-tolerance-group">
+              <span class="builtin-fixed-channel-label">银行 BillDate 比退款 valueDate日期差额边界</span>
+              <input class="scenario-config-input scenario-config-input-narrow builtin-fixed-priority-input"
+                type="number" min="0" max="999" step="1" data-field="refund-s4-tolerance-days" value="21">
+              <span class="builtin-fixed-channel-label">天</span>
+            </div>
             <label class="builtin-fixed-payment-check">
               <input type="checkbox" data-field="bank-payment-serial-fuzzy-enabled">
               银行打款流水号模糊匹配
             </label>
           </div>
+          <div class="builtin-fixed-payment-error builtin-fixed-refund-tolerance-error" data-role="refund-s4-tolerance-error" hidden></div>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="save">保存</button>
@@ -1874,6 +1889,12 @@
       const paymentError = dialog.querySelector('[data-role="payment-error"]');
       const refundFuzzyRow = dialog.querySelector('[data-role="refund-fuzzy-row"]');
       const refundFuzzyCheck = dialog.querySelector('input[data-field="bank-payment-serial-fuzzy-enabled"]');
+      // v3.2.27：S4 日期差额边界（0–999 整数，默认 21；仅退款场景显示）
+      const refundS4ToleranceInput = dialog.querySelector('input[data-field="refund-s4-tolerance-days"]');
+      const refundS4ToleranceError = dialog.querySelector('[data-role="refund-s4-tolerance-error"]');
+      if (refundS4ToleranceInput && refundS4ToleranceError) {
+        refundS4ToleranceInput.addEventListener('input', () => { refundS4ToleranceError.hidden = true; });
+      }
       const saveButton = dialog.querySelector('[data-action="save"]');
       const floatingPanel = document.createElement('div');
       floatingPanel.className = 'new-account-currency-dropdown-panel builtin-fixed-channel-floating-panel';
@@ -2060,9 +2081,22 @@
             syncPaymentFieldsVisibility();
           }
           if (isRefundScenario && refundFuzzyRow) {
+            if (managerTitle) managerTitle.textContent = '退款订单回填设置';
+            // 日期差额边界与模糊匹配勾选框需同一行放下，退款场景弹窗加宽（其他自带场景宽度不变）。
+            dialog.classList.add('builtin-fixed-refund-manage-card');
             refundFuzzyRow.hidden = false;
             if (refundFuzzyCheck) {
               refundFuzzyCheck.checked = cachedConfig.bankPaymentSerialFuzzyMatchEnabled === true;
+            }
+            if (refundS4ToleranceInput) {
+              const configuredS4Days = cachedConfig.s4ToleranceDays;
+              refundS4ToleranceInput.value = String(
+                Number.isInteger(configuredS4Days)
+                  && configuredS4Days >= REFUND_S4_TOLERANCE_MIN_DAYS
+                  && configuredS4Days <= REFUND_S4_TOLERANCE_MAX_DAYS
+                  ? configuredS4Days
+                  : REFUND_S4_TOLERANCE_DEFAULT_DAYS
+              );
             }
           }
           // 加载完成 → 允许保存
@@ -2126,6 +2160,23 @@
             return;
           }
           if (datePolicyError) datePolicyError.hidden = true;
+        }
+        // v3.2.27：退款 S4 日期差额边界——在任何保存 IPC 之前校验（失败不写渠道、不写 config，弹窗内提示、保留草稿）。
+        let refundS4ToleranceDays = null;
+        if (isRefundScenario && refundS4ToleranceInput) {
+          const raw = String(refundS4ToleranceInput.value ?? '').trim();
+          const days = /^\d+$/.test(raw) ? Number(raw) : NaN;
+          if (!Number.isInteger(days)
+            || days < REFUND_S4_TOLERANCE_MIN_DAYS
+            || days > REFUND_S4_TOLERANCE_MAX_DAYS) {
+            if (refundS4ToleranceError) {
+              refundS4ToleranceError.textContent = '日期差额边界必须是 0–999 的整数';
+              refundS4ToleranceError.hidden = false;
+            }
+            return;
+          }
+          if (refundS4ToleranceError) refundS4ToleranceError.hidden = true;
+          refundS4ToleranceDays = days;
         }
         // v2.1.13 PR#58 review P2-C：阻止 0 选项保存。后端定义「空数组 = 适用全部」，
         //   若允许取消全部勾选后保存空数组，会与用户"不适用任何渠道"的直觉相反（反向变全渠道生效）。
@@ -2211,6 +2262,7 @@
         if (isRefundScenario && bankPaymentSerialFuzzyMatchEnabled !== null) {
           updateFields.config = { ...(cachedConfig || {}) };
           updateFields.config.bankPaymentSerialFuzzyMatchEnabled = bankPaymentSerialFuzzyMatchEnabled;
+          if (refundS4ToleranceDays !== null) updateFields.config.s4ToleranceDays = refundS4ToleranceDays;
         }
         const priorityResult = await scenarioCommands.scenarios.update(scenarioId, updateFields);
         if (!priorityResult || priorityResult.status !== 'ok') {

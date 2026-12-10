@@ -1,0 +1,170 @@
+// v3.2.27 中台退款订单回填：S4 日期差额边界可配置 e2e 集成验证（🔴 资金红线）
+//   覆盖：临时 AppDatabase（init 内置场景种子）→ 按「退款订单回填设置」保存口径浅合并写 config.s4ToleranceDays →
+//         按 main.js 运行快照口径读出场景 → 编排器 → 退款回填 writer 写出 → ExcelJS 回读两页。
+//   断言：新装默认 21；配 30 天后差 25 天的行进回填页（模糊命中）、差 40 天的行进人工页且文案为「>30 天」；
+//         老库无此键与无效配置均按 21 天，无效配置进错误报告。
+//
+// 用法：node scripts/integration/refund-backfill-s4-tolerance.js
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ExcelJS = require('exceljs');
+
+const { AppDatabase } = require('../../src/backend/database');
+const { runReconciliation } = require('../../src/main-process/reconciliation-orchestrator');
+const {
+  writeRefundBackfillOutput,
+  BACKFILL_SHEET_NAME,
+  UNMATCHED_SHEET_NAME
+} = require('../../src/main-process/refund-backfill-writer');
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function assertEq(actual, expected, label) {
+  if (JSON.stringify(actual) === JSON.stringify(expected)) { passed++; return; }
+  failed++; failures.push({ label, actual, expected });
+}
+function assertTrue(cond, label) {
+  if (cond) { passed++; return; }
+  failed++; failures.push({ label, actual: cond, expected: true });
+}
+
+function findRefundScenario(appDb) {
+  return appDb.listScenarios().find((item) => {
+    const detail = appDb.getScenario(item.id);
+    return detail && detail.category === 'builtin-fixed' && detail.config
+      && detail.config.subCategory === 'refund-order-backfill';
+  }) || null;
+}
+
+// 与 main.js bank-statement 运行快照同口径（启用后的完整场景 + 适用渠道列表）。
+function runtimeScenario(appDb, meta) {
+  return {
+    ...appDb.getScenario(meta.id),
+    enabled: true,
+    displayIndex: meta.displayIndex,
+    channelId: meta.channelId,
+    _applicableChannelIds: appDb.getScenarioApplicableChannels(meta.id)
+  };
+}
+
+// 与「退款订单回填设置」保存口径一致：以当前完整 config 为基底浅合并。
+function saveRefundConfig(appDb, id, patch, removeKeys = []) {
+  const config = { ...appDb.getScenario(id).config, ...patch };
+  for (const key of removeKeys) delete config[key];
+  appDb.updateScenario(id, { config });
+}
+
+// 退款 valueDate 固定 2026-06-01；三组金额各自成组，只能走 S4（无流水号等精准线索）。
+function buildRunInput() {
+  const bank = (rowId, amount, billDate) => ({
+    _rowId: rowId, ReconciliationId: `RID-${rowId}`, FundType: 'Ach Return', MerchantId: 'M001', Currency: 'USD',
+    'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: '工商', 地区: '上海',
+    ChannelOrderNo: '', CustomerRef: '', 'Extra Information': '', 'Payment Detail': '', 'Drawee Name': ''
+  });
+  const refund = (serialNo, amount) => ({
+    流水号: serialNo, 银行大账号: 'M001', 退款金额: amount, 币种: 'USD', 状态: 'SUBMITTED',
+    银行打款流水号: '', 附言: '', valueDate: '2026-06-01'
+  });
+  return {
+    bankRows: [bank('d10', 100, '2026-06-11'), bank('d25', 200, '2026-06-26'), bank('d40', 300, '2026-07-11')],
+    gwRows: [],
+    refundContext: {
+      refundOrderRows: [refund('REF-10', 100), refund('REF-25', 200), refund('REF-40', 300)],
+      depositRows: []
+    }
+  };
+}
+
+async function readSheets(filePath) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(filePath);
+  const read = (sheetName, columns) => {
+    const sheet = workbook.getWorksheet(sheetName);
+    const header = sheet.getRow(1).values;
+    const rows = [];
+    sheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) return;
+      rows.push(columns.map((name) => row.getCell(header.indexOf(name)).value));
+    });
+    return rows.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  };
+  return {
+    backfill: read(BACKFILL_SHEET_NAME, ['退款单号', '状态', '命中类型']),
+    unmatched: read(UNMATCHED_SHEET_NAME, ['ReconciliationId', '报错/提示信息'])
+  };
+}
+
+async function runCase(appDb, meta, outputPath) {
+  const result = await runReconciliation({ ...buildRunInput(), scenarios: [runtimeScenario(appDb, meta)] });
+  await writeRefundBackfillOutput(result.refundBackfillRows, result.refundUnmatchedRows, outputPath);
+  return { result, sheets: await readSheets(outputPath) };
+}
+
+const overText = (days) => `【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >${days} 天，请人工介入`;
+
+async function run() {
+  console.log('==== 中台退款订单回填：S4 日期差额边界可配置 e2e 集成验证 ====');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'refund-backfill-s4-tolerance-'));
+  const appDb = new AppDatabase(path.join(tmpDir, 'tool-data.sqlite'));
+  appDb.init();
+
+  try {
+    const meta = findRefundScenario(appDb);
+    assertTrue(Boolean(meta), 'Step0.退款回填内置场景已随 init 写入');
+    assertEq(appDb.getScenario(meta.id).config.s4ToleranceDays, 21, 'Step0.新装默认 s4ToleranceDays=21');
+
+    // Step 1：新装默认 21 天
+    const seeded = await runCase(appDb, meta, path.join(tmpDir, 'seeded.xlsx'));
+    assertEq(seeded.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中']], 'Step1.默认 21：仅差 10 天的行回填');
+    assertEq(seeded.sheets.unmatched, [['RID-d25', overText(21)], ['RID-d40', overText(21)]], 'Step1.差 25/40 天进人工页（>21 天）');
+
+    // Step 2：按设置页保存 30 天（浅合并，其余 config 不丢）
+    const before = appDb.getScenario(meta.id).config;
+    saveRefundConfig(appDb, meta.id, { s4ToleranceDays: 30 });
+    const after = appDb.getScenario(meta.id).config;
+    assertEq(after.s4ToleranceDays, 30, 'Step2.s4ToleranceDays=30 已持久化');
+    assertEq([after.funcCategory, after.subCategory, after.bankPaymentSerialFuzzyMatchEnabled],
+      [before.funcCategory, before.subCategory, before.bankPaymentSerialFuzzyMatchEnabled], 'Step2.其余 config 原样保留');
+    const widened = await runCase(appDb, meta, path.join(tmpDir, 'widened.xlsx'));
+    assertEq(widened.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中'], ['REF-25', 'SUCCESS', '模糊命中']],
+      'Step2.30 天：差 25 天的行进回填页，命中类型为模糊命中');
+    assertEq(widened.sheets.unmatched, [['RID-d40', overText(30)]], 'Step2.差 40 天进人工页，文案为 >30 天');
+    assertEq(widened.result.stats.r5s4BackfilledCount, 2, 'Step2.退款回填计数');
+
+    // Step 3：老库无此键 → 按 21 天
+    saveRefundConfig(appDb, meta.id, {}, ['s4ToleranceDays']);
+    assertEq(Object.prototype.hasOwnProperty.call(appDb.getScenario(meta.id).config, 's4ToleranceDays'), false, 'Step3.模拟老库无此键');
+    const legacy = await runCase(appDb, meta, path.join(tmpDir, 'legacy.xlsx'));
+    assertEq(legacy.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中']], 'Step3.老库按 21 天');
+    assertTrue(!legacy.result.errorReport.some((w) => w.code === 'refund-backfill-invalid-s4-tolerance'), 'Step3.老库缺键不报配置无效');
+
+    // Step 4：无效存储值（字符串）→ 按 21 天 + 错误报告提示
+    saveRefundConfig(appDb, meta.id, { s4ToleranceDays: '30' });
+    const invalid = await runCase(appDb, meta, path.join(tmpDir, 'invalid.xlsx'));
+    assertEq(invalid.sheets.backfill, [['REF-10', 'SUCCESS', '模糊命中']], 'Step4.无效配置按 21 天');
+    assertTrue(invalid.result.errorReport.some((w) => w.code === 'refund-backfill-invalid-s4-tolerance'
+      && w.message.includes('已按默认 21 天处理')), 'Step4.无效配置进入错误报告');
+  } finally {
+    appDb.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const total = passed + failed;
+  console.log(`\n==== ${passed}/${total} PASS ====`);
+  if (failed > 0) {
+    console.error('FAILURES:');
+    failures.forEach((f) => {
+      console.error(`  - ${f.label}: actual=${JSON.stringify(f.actual)} expected=${JSON.stringify(f.expected)}`);
+    });
+    process.exit(1);
+  }
+}
+
+run().catch((e) => {
+  console.error('FATAL', e);
+  process.exit(1);
+});

@@ -5746,6 +5746,10 @@ select.mapping-text-input {
   width: min(100%, 564px);
   min-width: 252px;
 }
+/* v3.2.27：退款订单回填设置——日期差额边界 + 模糊匹配勾选框同一行约需 546px，内容区 516px 放不下，仅退款场景加宽。 */
+.builtin-fixed-channel-manage-card.builtin-fixed-refund-manage-card {
+  width: min(100%, 620px);
+}
 .builtin-fixed-channel-body {
   padding: 20px 24px;
 }
@@ -5852,13 +5856,30 @@ select.mapping-text-input {
   cursor: pointer;
   white-space: nowrap;
 }
+/* v3.2.27：退款订单回填设置——日期差额边界（左）与模糊匹配勾选框（右）同一行；
+   宽度不够时整组换行，不挤压文字和输入框。 */
 .builtin-fixed-refund-fuzzy-row {
   margin-top: 20px;
   display: flex;
   justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
 }
 .builtin-fixed-refund-fuzzy-row[hidden] {
   display: none;
+}
+.builtin-fixed-refund-tolerance-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.builtin-fixed-refund-tolerance-group .builtin-fixed-priority-input {
+  flex: 0 0 64px;
+  width: 64px;
+}
+.builtin-fixed-refund-tolerance-error {
+  margin-top: 8px;
 }
 .builtin-fixed-payment-fields {
   margin-top: 12px;
