@@ -472,6 +472,8 @@
         while (state.pending.size && !state.destroyed) {
           const [field, value] = state.pending.entries().next().value;
           state.pending.delete(field);
+          // 颜色在上一次保存期间被拖走又拖回来：排队的就是已保存的颜色，不再重复写（上一次失败时已保存的仍是旧色，照常重试）
+          if (field === 'color' && state.settings && value === state.settings.color) continue;
           state.savingField = field;
           state.savingValue = value;
           state.requestId += 1;

@@ -44,10 +44,12 @@
   border-top: 1px solid var(--rule);
 }
 
+/* 代码与表头画在 --code-bg 上：一律用正文颜色（配色保证正文在这层上也够清楚；引用里的代码不跟着变浅） */
 .md code.md-code {
   padding: 0.05em 0.3em;
   border-radius: 4px;
   background: var(--code-bg);
+  color: var(--text);
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace;
   font-size: 0.9em;
 }
@@ -57,6 +59,7 @@
   padding: 0.5em 0.7em;
   border-radius: 6px;
   background: var(--code-bg);
+  color: var(--text);
   overflow-x: auto;
   white-space: pre;
   /* 代码里的制表符原样保留，按 4 列显示 */
@@ -87,6 +90,7 @@
 
 .md th {
   background: var(--code-bg);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -100,8 +104,6 @@
 
 .md .md-url,
 .md .md-image { color: var(--text-soft); }
-
-.md del { opacity: 0.75; }
 
 .md pre.md-pre::-webkit-scrollbar,
 .md .md-table-wrap::-webkit-scrollbar { height: 6px; }

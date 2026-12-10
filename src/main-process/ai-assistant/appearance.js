@@ -2,7 +2,8 @@
 
 // AI助手浮窗的配色（v3.2.27，spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。纯函数。
 //   用户用调色盘选的是浮窗底色（圆点、胶囊、对话框共用）；玻璃质感、文字与图标颜色都由底色推出：
-//   - 玻璃是半透明的，叠在桌面上才是看到的底色：桌面最暗是黑、最亮是白，文字按两头里更不利的合成色算对比度。
+//   - 玻璃是半透明的，叠在桌面上才是看到的底色：桌面最暗是黑、最亮是白，文字按两头里更不利的合成色算对比度；
+//     代码、表头在玻璃上还叠一层 --code-bg：平常朝正文颜色的方向叠，正文因此不够清楚时改朝相反方向叠；
 //   - 底色偏浅用深色文字、偏深用浅色文字（按 WCAG 对比度二选一，正文至少 4.5:1；
 //     常规文字色达不到时改用纯黑 / 纯白；仍达不到（中间色）时把玻璃逐级调得更不透明，最后一级为不透明的纯底色）；
 //   - 次要文字、错误文字与合成色对比不足时向正文颜色收拢到够用为止；图标按底色本身计；
@@ -24,7 +25,6 @@ const PALETTES = Object.freeze({
     keyBg: 'rgba(255, 255, 255, 0.7)',
     keyBorder: 'rgba(148, 163, 184, 0.28)',
     keyHighlight: 'rgba(255, 255, 255, 1)',
-    codeBg: 'rgba(15, 23, 42, 0.06)',
     rule: 'rgba(15, 23, 42, 0.14)',
     scrollbar: 'rgba(148, 163, 184, 0.5)'
   }),
@@ -39,7 +39,6 @@ const PALETTES = Object.freeze({
     keyBg: 'rgba(255, 255, 255, 0.1)',
     keyBorder: 'rgba(255, 255, 255, 0.22)',
     keyHighlight: 'rgba(255, 255, 255, 0.12)',
-    codeBg: 'rgba(255, 255, 255, 0.1)',
     rule: 'rgba(255, 255, 255, 0.2)',
     scrollbar: 'rgba(255, 255, 255, 0.28)'
   })
@@ -56,6 +55,12 @@ const GLASS_ALPHAS = Object.freeze([0.96, 0.82, 0.88]);
 const OPACITY_STEPS = 10;
 const BLACK = Object.freeze([0, 0, 0]);
 const WHITE = Object.freeze([255, 255, 255]);
+// 代码、表头的底色（--code-bg）：叠在玻璃上的一层。平常朝正文颜色的方向（浅色方案略压暗、深色方案略提亮，默认白色即此）；
+//   这会让正文的对比度降一点，降到不够时改朝相反方向叠同样的一层——对比度只升不降，代码框照样看得出来
+const CODE_LAYERS = Object.freeze({
+  light: Object.freeze({ toward: Object.freeze([15, 23, 42]), away: WHITE, alpha: 0.06 }),
+  dark: Object.freeze({ toward: WHITE, away: BLACK, alpha: 0.1 })
+});
 
 // '#RRGGBB'（大小写皆可，可带首尾空白）→ '#rrggbb'；不是字符串或不是这种写法一律为空串。
 function normalizeColor(value) {
@@ -147,6 +152,13 @@ function pickText(base) {
     : { scheme: 'dark', stops: glassStops(base, 'dark', 1), worst: base, text: '#ffffff' };
 }
 
+// 代码底色：朝正文颜色叠一层后正文仍够清楚就这样叠；否则朝相反方向叠（玻璃上正文已够清楚，反向只会更清楚）
+function codeBackground(text, worst, scheme) {
+  const { toward, away, alpha } = CODE_LAYERS[scheme];
+  const covered = worst.map((channel, index) => toward[index] * alpha + channel * (1 - alpha));
+  return rgba(ratio(text, covered) >= MIN_TEXT_CONTRAST ? toward : away, alpha);
+}
+
 // 配色里的颜色够清楚就照用；否则从 startRatio 起逐步向正文颜色收拢，取第一个够清楚的（最后就是正文颜色本身）
 function readable(candidate, text, base, minimum, startRatio) {
   if (ratio(toRgb(candidate), base) >= minimum) return candidate;
@@ -184,7 +196,7 @@ function themeForColor(value) {
       '--key-bg': palette.keyBg,
       '--key-border': palette.keyBorder,
       '--key-highlight': palette.keyHighlight,
-      '--code-bg': palette.codeBg,
+      '--code-bg': codeBackground(text, picked.worst, scheme),
       '--rule': palette.rule,
       '--scrollbar': palette.scrollbar
     })

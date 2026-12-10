@@ -166,6 +166,11 @@
     return Boolean(marker) && marker.content.trim() !== '' && (!marker.ordered || marker.start === 1);
   }
 
+  // 能在表格之后开始的块：表格不是段落，除能打断段落的块外，任何列表项都能开始（「2. 」起的有序列表也算，与 GFM 一致）
+  function startsBlockAfterTable(line) {
+    return interruptsParagraph(line) || Boolean(listMarker(line));
+  }
+
   // ---- 块级解析 ----
 
   function parseBlockLines(lines, raws, start, end, depth) {
@@ -219,8 +224,9 @@
         const innerRaws = [];
         let cursor = index;
         while (cursor < end && QUOTE.test(lines[cursor])) {
-          // 两份只在行首空白上不同：去掉各自的行首空白与「> 」后完全相同
-          inner.push(lines[cursor].replace(/^ {0,3}> ?/, ''));
+          // 两份只在行首空白上不同：去掉各自的行首空白与「> 」后完全相同。
+          //   「> 」之后新露出的行首制表符同样按 4 列展开，引用里的列表 / 代码块才能按缩进判断
+          inner.push(expandLeadingTabs(lines[cursor].replace(/^ {0,3}> ?/, '')));
           innerRaws.push(raws[cursor].replace(/^[ \t]*> ?/, ''));
           cursor += 1;
         }
@@ -238,7 +244,7 @@
         let padBudget = raws[index].length + raws[index + 1].length;
         let cursor = index + 2;
         // 到空行、不含 | 的行、或能开始新块的行（代码块、标题、分隔线、引用、列表）为止：紧跟表格的列表项不会被吞成表格行
-        while (cursor < end && !isBlank(lines[cursor]) && hasPipe(lines[cursor]) && !interruptsParagraph(lines[cursor])) {
+        while (cursor < end && !isBlank(lines[cursor]) && hasPipe(lines[cursor]) && !startsBlockAfterTable(lines[cursor])) {
           const cells = splitCells(lines[cursor]).slice(0, columns);
           padBudget += raws[cursor].length + 1;
           const pad = Math.min(columns - cells.length, padBudget);
@@ -279,9 +285,10 @@
             const nested = candidateIndent >= marker.contentIndent
               || (blankRun === 0 && candidateIndent > marker.indent && Boolean(listMarker(candidate)));
             if (nested) {
-              for (let count = 0; count < blankRun; count += 1) {
+              // 中间的空行：判断结构时是空行；原文只去掉本项的缩进，余下的空白（如代码里只有制表符的行）原样保留
+              for (let blank = next - blankRun; blank < next; blank += 1) {
                 itemLines.push('');
-                itemRaws.push('');
+                itemRaws.push(stripRawIndent(raws[blank], marker.contentIndent));
               }
               blankRun = 0;
               const strip = Math.min(candidateIndent, marker.contentIndent);
@@ -384,12 +391,11 @@
       return null;
     }
 
-    // [文字](地址 "标题")：返回文字的范围、地址与整体结束位置
-    function matchLink(index) {
+    // [文字]( 的文字部分：返回 ] 的位置，配不上为 -1
+    function matchLabel(index) {
       let depth = 0;
       let cursor = index;
       const limit = Math.min(end, index + MAX_LINK_LABEL);
-      let labelEnd = -1;
       while (cursor < limit) {
         const char = source[cursor];
         if (char === '\\') {
@@ -404,17 +410,51 @@
         if (char === '[') depth += 1;
         else if (char === ']') {
           depth -= 1;
-          if (depth === 0) {
-            labelEnd = cursor;
-            break;
-          }
+          if (depth === 0) return cursor;
         } else if (char === '\n' && source[cursor + 1] === '\n') {
-          return null;
+          return -1;
         }
         cursor += 1;
       }
+      return -1;
+    }
+
+    // 图片的地址太长（超过扫描上限，如内嵌的 data: 图片）或在范围末尾还没写完（流式出字时右括号还没到）：
+    //   替代文字完整、地址已经开始就按图片算，地址整段略过，不当正文显示。地址中途遇到空白等其他情况照旧不算图片。
+    //   index 指向 [；只在 matchLink 配不上时调用，略过的部分都被消耗掉，整体仍是线性的
+    function matchUnfinishedImage(index, stop) {
+      const labelEnd = matchLabel(index);
+      if (labelEnd < 0 || labelEnd + 1 >= stop || source[labelEnd + 1] !== '(') return null;
+      let cursor = labelEnd + 2;
+      while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
+      if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
+      if (source[cursor] === '<') return null;
+      const startHref = cursor;
+      let parens = 0;
+      while (cursor < stop) {
+        const char = source[cursor];
+        if (char === '\\' && PUNCTUATION.test(source[cursor + 1] || '')) {
+          cursor += 2;
+          continue;
+        }
+        if (/\s/.test(char)) break;
+        if (char === '(') parens += 1;
+        else if (char === ')') {
+          if (parens === 0) break;
+          parens -= 1;
+        }
+        cursor += 1;
+      }
+      if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
+      if (cursor - startHref > MAX_LINK_DESTINATION) return { labelStart: index + 1, labelEnd, end: source[cursor] === ')' ? cursor + 1 : cursor };
+      return null;
+    }
+
+    // [文字](地址 "标题")：返回文字的范围、地址与整体结束位置
+    function matchLink(index) {
+      const labelEnd = matchLabel(index);
       if (labelEnd < 0 || source[labelEnd + 1] !== '(') return null;
-      cursor = labelEnd + 2;
+      let cursor = labelEnd + 2;
       while (cursor < end && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
       let href = '';
       const destinationLimit = Math.min(end, cursor + MAX_LINK_DESTINATION);
@@ -494,7 +534,27 @@
       return -1;
     }
 
-    function matchEmphasis(index) {
+    // from 起（跳过转义与行内代码）第一个 char 的位置；没有为 -1
+    function nextRunOf(char, from) {
+      let cursor = from;
+      while (cursor < end) {
+        const current = source[cursor];
+        if (current === '\\') {
+          cursor += 2;
+          continue;
+        }
+        if (current === '`') {
+          const span = matchCodeSpan(cursor);
+          cursor = span ? span.end : cursor + runLength(source, cursor, '`');
+          continue;
+        }
+        if (current === char) return cursor;
+        cursor += 1;
+      }
+      return -1;
+    }
+
+    function matchEmphasis(index, stop) {
       const char = source[index];
       const run = runLength(source, index, char);
       const next = source[index + run];
@@ -509,6 +569,18 @@
       if (run >= 3) {
         const close = findEmphasisCloser(char, 3, index + 3);
         if (close >= 0) return { type: 'strong-em', innerStart: index + 3, innerEnd: close, end: close + 3 };
+        // 没有三个一起的结束符：开头的三个拆给内外两层，紧挨文字的符号给先收尾的内层。
+        //   ***重点* 后续说明** 是粗体套斜体（下面按粗体找即可）；***重点** 后续说明* 是斜体套粗体：
+        //   粗体收尾后、下一段同种符号就是斜体的结束符时外层是斜体（中间还有同种符号时不猜，照旧按粗体）
+        const strongClose = findEmphasisCloser(char, 2, index + 2);
+        if (strongClose < 0) return null;
+        // 只看下一段同种符号（不往后找）：每次至多扫到下一个同种符号为止，整体仍是线性的
+        const emClose = nextRunOf(char, strongClose + 2);
+        if (emClose > strongClose + 2 && emClose < stop && runLength(source, emClose, char) === 1
+          && !isSpace(source[emClose - 1]) && (char !== '_' || !isWordChar(source[emClose + 1]))) {
+          return { type: 'em', innerStart: index + 1, innerEnd: emClose, end: emClose + 1 };
+        }
+        return { type: 'strong', innerStart: index + 2, innerEnd: strongClose, end: strongClose + 2 };
       }
       if (run >= 2) {
         const close = findEmphasisCloser(char, 2, index + 2);
@@ -580,10 +652,11 @@
           }
         }
         if (char === '!' && source[index + 1] === '[') {
-          const image = matchLink(index + 1);
-          if (image && image.end <= stop) {
+          const matched = matchLink(index + 1);
+          const image = matched && matched.end <= stop ? matched : matchUnfinishedImage(index + 1, stop);
+          if (image) {
             flush();
-            tokens.push({ type: 'image', alt: plainText(parseRange(image.labelStart, image.labelEnd, depth + 1)), href: image.href });
+            tokens.push({ type: 'image', alt: plainText(parseRange(image.labelStart, image.labelEnd, depth + 1)), href: image.href || '' });
             index = image.end;
             continue;
           }
@@ -598,7 +671,7 @@
           }
         }
         if ((char === '*' || char === '_' || char === '~') && depth < MAX_INLINE_DEPTH) {
-          const emphasis = matchEmphasis(index);
+          const emphasis = matchEmphasis(index, stop);
           if (emphasis && emphasis.end <= stop) {
             flush();
             const children = parseRange(emphasis.innerStart, emphasis.innerEnd, depth + 1);

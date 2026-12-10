@@ -366,8 +366,9 @@ module.exports = async ({ js, reset, assert, test }) => {
     await settle(100);
     assert.equal(await js('aw.snap().closeArmed'), false, '移动后重新计时');
     await waitFor('aw.snap().closeArmed');
-    // 打字：恢复为回车键；停下打字也不会再变成 ×，要等鼠标再动过、停下
-    await js(`aw.type('内容'); aw.key('a'); void 0;`);
+    // 打字：恢复为回车键；停下打字也不会再变成 ×，要等鼠标再动过、停下。
+    //   只改了输入框内容、没有按键（拖入文字、输入法上屏）同样算打字
+    await js(`aw.type('内容'); void 0;`);
     assert.deepEqual(await js('[aw.snap().closeArmed, aw.snap().actionHidden, aw.snap().actionKind]'), [false, false, 'send']);
     await settle(300);
     assert.equal(await js('aw.snap().actionKind'), 'send', '只停下打字不出现 ×');
@@ -382,7 +383,7 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('点击：回车键是发送，× 是缩回（生成中先停止）；焦点在 × 上按回车也是缩回，不把草稿发出去', async () => {
+  await test('点击：回车键是发送，× 是缩回（生成中先停止）；用 Tab 移到 × 上按回车也是缩回，不把草稿发出去', async () => {
     await setup({ config: { hoverCloseMs: 150 } });
     await expand();
     await js(`aw.type('内容'); void 0;`);
@@ -398,12 +399,18 @@ module.exports = async ({ js, reset, assert, test }) => {
     await js(`aw.hover('pointermove', 760, 600); void 0;`);
     await expand();
     assert.deepEqual(await js('[aw.snap().actionHidden, aw.snap().actionKind]'), [true, 'send']);
-    // 输入框里有草稿、焦点在这个键上，鼠标静止后它显示为 ×：按回车（先 keydown、浏览器再派发 click）执行看到的缩回
-    await js(`aw.type('草稿'); aw.action.focus(); void 0;`);
-    await js(`aw.hover('pointermove', 800, 600); void 0;`);
+    // 没输入时显示的 ×：在输入框里按 Tab（单按 Shift 也一样）不算打字，× 不消失，焦点才能移到它上面
+    await js(`aw.input.focus(); aw.hover('pointermove', 780, 600); void 0;`);
     await waitFor('aw.snap().actionKind === "close"');
+    await js(`aw.key('Shift'); aw.key('Tab', { shiftKey: true }); aw.key('Tab'); void 0;`);
+    assert.deepEqual(await js('[aw.snap().closeArmed, aw.snap().actionHidden, aw.snap().actionKind]'), [true, false, 'close']);
+    // 输入框里有草稿、鼠标静止后显示为 ×：按 Tab 移到它上面再按回车（先 keydown、浏览器再派发 click），执行看到的缩回
+    await js(`aw.type('草稿'); aw.hover('pointermove', 800, 600); void 0;`);
+    await waitFor('aw.snap().actionKind === "close"');
+    await js(`aw.key('Tab'); void 0;`);
+    assert.equal(await js('aw.snap().actionKind'), 'close', 'Tab 不把 × 换回发送键');
     const sends = await js('aw.count("send")');
-    await js(`aw.action.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); aw.action.click(); void 0;`);
+    await js(`aw.action.focus(); aw.action.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); aw.action.click(); void 0;`);
     assert.deepEqual(await js('[aw.snap().mode, aw.count("send"), aw.snap().input]'), ['dot', sends, '']);
     assert.deepEqual(await js('__testErrors'), []);
   });

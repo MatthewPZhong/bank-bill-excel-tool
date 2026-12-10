@@ -140,6 +140,16 @@ test('代码块里的制表符原样保留（Makefile 复制出去照样能用�
   assert.deepEqual(strip(parseBlocks('- 项\n\t- 子项')), [{ type: 'list', ordered: false, start: 1, items: [{ task: null, children: [
     { type: 'paragraph', text: '项' }, { type: 'list', ordered: false, start: 1, items: [{ task: null, children: [{ type: 'paragraph', text: '子项' }] }] }
   ] }] }], '制表符缩进的子项照样嵌套');
+  // 引用里的列表用制表符缩进代码块：「> 」之后的制表符同样按缩进算，代码不被当成段落续行压掉制表符
+  assert.deepEqual(strip(parseBlocks('> - 构建示例\n> \t```make\n> \tall:\n> \t\techo ok\n> \t```')), [{ type: 'quote', children: [
+    { type: 'list', ordered: false, start: 1, items: [{ task: null, children: [
+      { type: 'paragraph', text: '构建示例' }, { type: 'code', lang: 'make', text: 'all:\n\techo ok', closed: true }
+    ] }] }
+  ] }]);
+  // 列表里的代码块中只有空白的行：只去掉列表的缩进，余下的制表符保留（三引号字符串的值不变）
+  assert.deepEqual(strip(parseBlocks('- 代码\n\n  ```python\n  s = """a\n  \t\n  b"""\n  ```')), [{ type: 'list', ordered: false, start: 1, items: [{ task: null, children: [
+    { type: 'paragraph', text: '代码' }, { type: 'code', lang: 'python', text: 's = """a\n\t\nb"""', closed: true }
+  ] }] }]);
 });
 
 test('列表：无序 / 有序 / 起始序号 / 嵌套（含有序列表下两格缩进的子项）/ 任务列表；换符号另起一个列表', () => {
@@ -201,6 +211,13 @@ test('表格：紧跟的列表项、引用、标题等新块结束表格，含 |
     { type: 'list', ordered: false, start: 1, items: [{ task: null, children: [{ type: 'paragraph', text: '使用 `foo | bar`' }] }] }
   ]);
   assert.deepEqual(parseBlocks('| a |\n|---|\n| 1 |\n1. 第一步 | 说明\n> 引用 | x\n# 标题 | y').map((block) => block.type), ['table', 'list', 'quote', 'heading']);
+  // 表格不是段落：不从 1 开始的有序列表也能紧跟着开始，命令里的 | 不会把后半句切掉
+  assert.deepEqual(strip(parseBlocks('| 步骤 |\n| --- |\n| 准备 |\n2. 执行 `foo | bar` 并检查结果')), [
+    { type: 'table', header: ['步骤'], align: [''], rows: [['准备']] },
+    { type: 'list', ordered: true, start: 2, items: [{ task: null, children: [{ type: 'paragraph', text: '执行 `foo | bar` 并检查结果' }] }] }
+  ]);
+  // 以 | 开头的行照旧是表格行
+  assert.deepEqual(parseBlocks('| a |\n|---|\n| 2. 第二步 |')[0].rows, [['2. 第二步']]);
 });
 
 test('表格：补出的空格不超过表格原文的字数——表头很宽、各行几乎为空时不会把单元格放大成「列数 × 行数」', () => {
@@ -249,6 +266,14 @@ test('行内：内外层共用结束符时（**粗体 *斜体*** 、*斜体 **�
   ]);
   // 共用的那段符号不会被重复显示
   assert.equal(plainText(parseInline('**a *b*c***')), 'a bc*');
+  // 内外层共用开始符：***重点** 后续说明* 是斜体套粗体，***重点* 后续说明** 是粗体套斜体
+  assert.deepEqual(parseInline('***重点** 后续说明*'), [{ type: 'em', children: [{ type: 'strong', children: [{ type: 'text', text: '重点' }] }, { type: 'text', text: ' 后续说明' }] }]);
+  assert.deepEqual(parseInline('***重点* 后续说明**'), [{ type: 'strong', children: [{ type: 'em', children: [{ type: 'text', text: '重点' }] }, { type: 'text', text: ' 后续说明' }] }]);
+  assert.deepEqual(parseInline('___重点__ 后续说明_'), [{ type: 'em', children: [{ type: 'strong', children: [{ type: 'text', text: '重点' }] }, { type: 'text', text: ' 后续说明' }] }]);
+  // 中间还有同种符号时不猜外层，照旧按粗体
+  assert.deepEqual(parseInline('***a** b *c*'), [
+    { type: 'strong', children: [{ type: 'text', text: '*a' }] }, { type: 'text', text: ' b ' }, { type: 'em', children: [{ type: 'text', text: 'c' }] }
+  ]);
 });
 
 test('行内：中文标点紧贴的粗体照常识别；词中的下划线、配不上的符号、单个 ~ 原样保留', () => {
@@ -277,6 +302,26 @@ test('行内：链接（含标题、尖括号地址、地址里的括号）、�
   ]);
   assert.deepEqual(parseInline('[没有地址] [x]'), [{ type: 'text', text: '[没有地址] [x]' }]);
   assert.equal(plainText(parseInline('**a** `b` [c](d) ![e](f)')), 'a b c e');
+});
+
+test('行内：图片地址超长（如内嵌的 data: 图片）或还没写完时，照样只显示替代文字，地址不当正文显示', () => {
+  const longHref = `data:image/png;base64,${'A'.repeat(3000)}`;
+  assert.deepEqual(parseInline(`见![结构图](${longHref})后文`), [
+    { type: 'text', text: '见' }, { type: 'image', alt: '结构图', href: '' }, { type: 'text', text: '后文' }
+  ]);
+  // 流式出字：替代文字完整、地址开始了但右括号还没到
+  for (const partial of ['看图：![结构图](', '看图：![结构图](https://example.com/a', `看图：![结构图](${longHref}`]) {
+    assert.deepEqual(parseInline(partial), [{ type: 'text', text: '看图：' }, { type: 'image', alt: '结构图', href: '' }], partial.slice(0, 40));
+  }
+  // 地址里有空白（不是合法地址）、替代文字没写完：照旧当文字
+  for (const text of ['![图](a b) 后', '![结构']) assert.deepEqual(parseInline(text), [{ type: 'text', text }], text);
+  // 链接不变：超长地址仍按文字显示（链接本来就显示地址）
+  assert.equal(parseInline(`[文档](${longHref})`)[0].type, 'text');
+  // 大量没写完的图片不会卡住
+  const started = Date.now();
+  parseInline('![a]('.repeat(50000));
+  parseInline(`![a](${'x'.repeat(100000)}`.repeat(3));
+  assert.ok(Date.now() - started < 3000);
 });
 
 // ---- 建节点 ----

@@ -736,6 +736,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await pick('#010203');
     await waitFor(`ai.asBubble('color') === '颜色无效'`);
     await waitFor('ai.asField("color").value === "#ffffff"');
+    // 保存中把颜色拖走又拖回来：排队的就是正在保存的颜色，保存成功后不再重复写
+    await js('ai.hold["as.saveSettings"] = ai.defer(); void 0;');
+    const before = await js('ai.count("as.saveSettings")');
+    await pick('#0a0b0c');
+    await pick('#0d0e0f');
+    await pick('#0a0b0c');
+    await settle();
+    await js('ai.hold["as.saveSettings"].resolve(); void 0;');
+    await waitFor('ai.as.color === "#0a0b0c"');
+    await settle();
+    assert.deepEqual(await js(`ai.asPatches().slice(${before})`), [{ color: '#0a0b0c' }], '只写一次');
+    assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'closed', '没有待保存的颜色，设置可以关闭');
     assert.deepEqual(await js('__testErrors'), []);
   });
 

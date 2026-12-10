@@ -194,9 +194,16 @@
     }
 
     // 打字：× 恢复，且不再计时——停下打字时不会把回车键换成 ×，要等鼠标再动过、停下才重新计时。
-    //   焦点在这个键上时按回车 / 空格是在按键本身：保持用户看到的动作（× 就缩回），不先换回发送键把草稿发出去
+    //   不算打字的按键：焦点在这个键上时按回车 / 空格（是在按键本身：× 就缩回，不先换回发送键把草稿发出去）、
+    //   用 Tab 移动焦点（好按到 ×）、单按 Shift 等修饰键
+    const NON_TYPING_KEYS = new Set(['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'CapsLock']);
     function onAnyKeyDown(event) {
-      if (event && event.target === action) return;
+      if (event && (event.target === action || NON_TYPING_KEYS.has(event.key))) return;
+      onTyping();
+    }
+
+    // 输入框的内容变了（打字、输入法上屏、粘贴、拖入文字）：同上
+    function onTyping() {
       clearHoverTimer();
       setCloseArmed(false);
     }
@@ -577,6 +584,7 @@
 
     input.addEventListener('keydown', onKeyDown);
     input.addEventListener('input', () => {
+      onTyping();
       refreshActionKey();
       restartIdleTimer();
     });
