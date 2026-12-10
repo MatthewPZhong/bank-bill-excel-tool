@@ -402,18 +402,76 @@ test('发生过淘汰后连续命中不长期持有淘汰迭代器，随后的�
 
 test('预读窗口内的记录按预读时的内容返回；窗口之外仍在读取时发现文件被改动', async (t) => {
   const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
-  t.after(() => provider.close().catch(() => {}));
-  const values = Array.from({ length: 60 }, (_, index) => `第${index}条文本`);
-  for (const value of values) provider.append(value);
-  assert.equal(provider.get(0), values[0]);
-  assert.equal(provider.get(1), values[1]);
-  assert.deepEqual([provider.windowFirst, provider.windowCount], [1, 16]);
-  // 落盘文件是任务私有的临时文件；窗口建立后再被截断，窗口内的记录仍取预读时的内容。
-  fs.ftruncateSync(provider.binFd, 0);
-  for (let index = 2; index <= 16; index += 1) assert.equal(provider.get(index), values[index]);
-  const truncated = (error) => error instanceof current.PositionSharedStringsError && /sst\.bin (payload|length prefix) 已截断/.test(error.message);
-  assert.throws(() => provider.get(17), truncated, '续接窗口时读不满，按逐条路径报错');
-  assert.throws(() => provider.get(40), truncated, '窗口之外的直读同样报错');
+  try {
+    const values = Array.from({ length: 60 }, (_, index) => `第${index}条文本`);
+    for (const value of values) provider.append(value);
+    assert.equal(provider.get(0), values[0]);
+    assert.equal(provider.get(1), values[1]);
+    assert.deepEqual([provider.windowFirst, provider.windowCount], [1, 16]);
+    // 落盘文件是任务私有的临时文件；窗口建立后再被截断，窗口内的记录仍取预读时的内容。
+    fs.ftruncateSync(provider.binFd, 0);
+    for (let index = 2; index <= 16; index += 1) assert.equal(provider.get(index), values[index]);
+    const truncated = (error) => error instanceof current.PositionSharedStringsError && /sst\.bin (payload|length prefix) 已截断/.test(error.message);
+    assert.throws(() => provider.get(17), truncated, '续接窗口时读不满，按逐条路径报错');
+    assert.throws(() => provider.get(40), truncated, '窗口之外的直读同样报错');
+  } finally { await provider.close(); }
+});
+
+test('两条相邻访问后立即跳走：预读的字节数受上限约束，不读入后面的大段内容', async (t) => {
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
+  try {
+    const groups = 300, long = '长文本'.repeat(1800);
+    for (let group = 0; group < groups; group += 1) {
+      provider.append(`编号-${group}-甲`);
+      provider.append(`编号-${group}-乙`);
+      for (let extra = 0; extra < 4; extra += 1) provider.append(`${group}-${extra}-${long}`);
+    }
+    const original = fs.readSync;
+    let bytes = 0, calls = 0;
+    t.mock.method(fs, 'readSync', function (...args) {
+      const read = original.apply(this, args);
+      bytes += read;
+      calls += 1;
+      return read;
+    });
+    for (let group = groups - 1; group >= 0; group -= 1) {
+      assert.equal(provider.get(group * 6), `编号-${group}-甲`);
+      assert.equal(provider.get(group * 6 + 1), `编号-${group}-乙`);
+    }
+    assert.equal(calls, groups * 4, '每条未命中两次读盘');
+    // 每组实际需要约 60 字节；预读最多多读 16 条索引（192 字节）和不超过 4 KiB 的内容。未设字节上限时每组约 6.5 万字节。
+    assert.ok(bytes <= groups * 512, `${groups} 组共读入 ${bytes} 字节`);
+
+    // 确实在顺序读取时，字节上限随窗口续接加倍，长文本照常成批读入。
+    bytes = 0; calls = 0;
+    for (let index = 0; index < groups * 6; index += 1) provider.get(index);
+    assert.ok(calls < groups * 6 * 2 / 3, `顺序读取 ${groups * 6} 条读盘 ${calls} 次`);
+  } finally { await provider.close(); }
+});
+
+test('预读范围内其他记录读盘出错不影响当前这一条；出错的那一条自己被请求时照常报错', async (t) => {
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
+  try {
+    const values = Array.from({ length: 40 }, (_, index) => `第${index}条文本`), offsets = [];
+    let offset = 0;
+    for (const value of values) {
+      provider.append(value);
+      offsets.push(offset);
+      offset += 4 + Buffer.byteLength(value, 'utf8');
+    }
+    const badStart = offsets[9], badEnd = offsets[10];
+    const original = fs.readSync;
+    t.mock.method(fs, 'readSync', function (fd, buffer, bufferOffset, length, position) {
+      if (fd === provider.binFd && position < badEnd && position + length > badStart) {
+        throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+      }
+      return original.call(this, fd, buffer, bufferOffset, length, position);
+    });
+    for (let index = 0; index <= 8; index += 1) assert.equal(provider.get(index), values[index], `第 ${index} 条`);
+    assert.throws(() => provider.get(9), { code: 'EIO' });
+    for (let index = 10; index < 40; index += 1) assert.equal(provider.get(index), values[index], `第 ${index} 条`);
+    assert.throws(() => provider.get(9), { code: 'EIO' });
+  } finally { await provider.close(); }
 });
 
 test('索引缓冲写出失败时本条不进入任何缓冲，恢复后继续追加不会让索引与内容错位', async (t) => {
@@ -458,6 +516,27 @@ test('经载入函数打开工作簿：写盘失败在打开阶段报出并清�
     (error) => error instanceof current.PositionSharedStringsError && /写入不完整/.test(error.message));
   assert.equal(fs.existsSync(tempRoot), false, '打开失败时不留下落盘目录');
 
+  // 写盘抛系统错误（如磁盘写满）时，末批写出与缓冲写满时的写出得到同一种对外错误。
+  const { ToolboxXlsxFormatError } = require('../../../../src/backend/xlsx/xlsx-sheet-scanner');
+  const mapped = (error) => error instanceof ToolboxXlsxFormatError && error.code === 'TOOLBOX_XLSX_FORMAT_INVALID' && /sharedStrings\.xml 不是完整有效的 XML：ENOSPC/.test(error.message);
+  let throwAfterWrites = 0;
+  fs.writeSync.mock.mockImplementation(function (...args) {
+    if (throwAfterWrites > 0) { throwAfterWrites -= 1; return original.apply(this, args); }
+    throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  });
+  await assert.rejects(openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1 }), mapped, '末批写出失败');
+  assert.equal(fs.existsSync(tempRoot), false);
+  const bigFile = path.join(directory, 'big.xlsx'), bigBook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(bigBook, XLSX.utils.aoa_to_sheet(Array.from({ length: 5000 }, (_, index) => [`第${index}行`])), '数据');
+  fs.writeSync.mock.mockImplementation(original);
+  XLSX.writeFile(bigBook, bigFile, { bookSST: true });
+  fs.writeSync.mock.mockImplementation(function () {
+    throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+  });
+  await assert.rejects(openRichWorkbook(bigFile, { sstTempRoot: tempRoot, memoryBudgetBytes: 1 }), mapped, '缓冲写满时写出失败');
+  assert.equal(fs.existsSync(tempRoot), false);
+  fs.writeSync.mock.mockImplementation(function (...args) { return failing ? 0 : original.apply(this, args); });
+
   failing = false;
   const opened = await openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1 });
   try {
@@ -491,23 +570,24 @@ for (const [name, expected, corrupt] of CORRUPTIONS) {
   for (const access of ['顺序', '直读']) {
     test(`落盘文件异常「${name}」经${access}读取报出原有错误`, async (t) => {
       const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1 });
-      t.after(() => provider.close().catch(() => {}));
-      const values = Array.from({ length: 40 }, (_, index) => `第${index}条文本`), offsets = [];
-      let offset = 0;
-      for (const value of values) {
-        provider.append(value);
-        offsets.push(offset + 4);
-        offset += 4 + Buffer.byteLength(value, 'utf8');
-      }
-      assert.equal(provider.get(0), values[0]);
-      corrupt(provider, offsets);
-      const isExpected = (error) => error instanceof current.PositionSharedStringsError && expected.test(error.message);
-      if (access === '顺序') {
-        for (let index = 1; index < 5; index += 1) assert.equal(provider.get(index), values[index]);
+      try {
+        const values = Array.from({ length: 40 }, (_, index) => `第${index}条文本`), offsets = [];
+        let offset = 0;
+        for (const value of values) {
+          provider.append(value);
+          offsets.push(offset + 4);
+          offset += 4 + Buffer.byteLength(value, 'utf8');
+        }
+        assert.equal(provider.get(0), values[0]);
+        corrupt(provider, offsets);
+        const isExpected = (error) => error instanceof current.PositionSharedStringsError && expected.test(error.message);
+        if (access === '顺序') {
+          for (let index = 1; index < 5; index += 1) assert.equal(provider.get(index), values[index]);
+          assert.throws(() => provider.get(5), isExpected);
+        }
         assert.throws(() => provider.get(5), isExpected);
-      }
-      assert.throws(() => provider.get(5), isExpected);
-      assert.equal(provider.get(4), values[4]);
+        assert.equal(provider.get(4), values[4]);
+      } finally { await provider.close(); }
     });
   }
 }

@@ -24,6 +24,7 @@ const MAX_SST_PAYLOAD_BYTES = EXCEL_CELL_TEXT_MAX_UTF16_UNITS * 4;
 const SPILL_BIN_BUFFER_BYTES = Math.max(256 * 1024, LENGTH_PREFIX_BYTES + MAX_SST_PAYLOAD_BYTES);
 const SPILL_IDX_BUFFER_RECORDS = 4096;
 const READ_AHEAD_MIN_RECORDS = 16;
+const READ_AHEAD_MIN_BYTES = 4096;
 const UINT32_RANGE = 0x100000000;
 const MAX_SAFE_OFFSET_HIGH = 0x1FFFFF;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -124,6 +125,7 @@ class AdaptiveSharedStringsProvider {
     this.windowCount = 0;
     this.windowBinStart = 0;
     this.readAheadRecords = READ_AHEAD_MIN_RECORDS;
+    this.readAheadBytes = READ_AHEAD_MIN_BYTES;
     this.lastDirectIndex = -2;
     this.directIdx = null;
   }
@@ -296,15 +298,20 @@ class AdaptiveSharedStringsProvider {
     }
   }
 
-  // 读不满时返回 false，由调用方退回逐条路径报出原有错误。
+  // 读不满或读盘抛错时返回 false，由调用方退回逐条路径：只有被请求的那一条自己读不出来才报错，
+  //   预读范围内其他记录的读盘故障不影响当前这一条。
   _readFully(fd, buffer, length, position) {
-    let offset = 0;
-    while (offset < length) {
-      const bytesRead = fs.readSync(fd, buffer, offset, length - offset, position + offset);
-      if (bytesRead <= 0) return false;
-      offset += bytesRead;
+    try {
+      let offset = 0;
+      while (offset < length) {
+        const bytesRead = fs.readSync(fd, buffer, offset, length - offset, position + offset);
+        if (bytesRead <= 0) return false;
+        offset += bytesRead;
+      }
+      return true;
+    } catch (_error) {
+      return false;
     }
-    return true;
   }
 
   _decodePayload(payload) {
@@ -342,7 +349,8 @@ class AdaptiveSharedStringsProvider {
       const length = this.windowIdx.readUInt32LE(at + 8);
       if (indexedOffset(this.windowIdx, at) !== end + LENGTH_PREFIX_BYTES || length > MAX_SST_PAYLOAD_BYTES) break;
       const next = end + LENGTH_PREFIX_BYTES + length;
-      if (next - binStart > this.windowBin.length) break;
+      // 被请求的第一条总是读入；其后的记录受本次预读字节上限约束，避免两条相邻访问就读入大段无关内容。
+      if (next - binStart > this.windowBin.length || (records > 0 && next - binStart > this.readAheadBytes)) break;
       end = next;
       records += 1;
     }
@@ -402,12 +410,14 @@ class AdaptiveSharedStringsProvider {
     if (inWindow >= 0 && inWindow < this.windowCount) {
       value = this._readWindowed(index);
     } else {
-      // 只有顺序访问才预读：紧接窗口末尾时加倍，紧接上一次直读时从最小段重新开始。
+      // 只有顺序访问才预读：紧接上一次直读时从最小段（16 条且 4 KiB）开始，紧接窗口末尾说明上一段确实被读完，条数与字节上限各加倍。
       const continuesWindow = this.windowCount > 0 && inWindow === this.windowCount;
       let filled = false;
       if (continuesWindow || index === this.lastDirectIndex + 1) {
         this.readAheadRecords = continuesWindow
           ? Math.min(SPILL_IDX_BUFFER_RECORDS, this.readAheadRecords * 2) : READ_AHEAD_MIN_RECORDS;
+        this.readAheadBytes = continuesWindow
+          ? Math.min(SPILL_BIN_BUFFER_BYTES, this.readAheadBytes * 2) : READ_AHEAD_MIN_BYTES;
         filled = this._fillWindow(index);
       }
       if (filled) {
@@ -521,10 +531,13 @@ async function loadSharedStringsProvider(zip, entry, options = {}) {
       cancelToken,
       onValue(value) {
         provider.append(value);
+      },
+      // 载入结束即写出剩余缓冲：写盘失败仍在打开阶段报出并由下面的失败路径清理，不留到调用方首次读取时；
+      //   放在载入函数内部，使它与缓冲写满时的写盘失败得到同样的错误映射。
+      onComplete() {
+        if (provider.mode === 'disk') provider._flushDisk();
       }
     });
-    // 载入结束即写出剩余缓冲：写盘失败仍在打开阶段报出并由下面的失败路径清理，不留到调用方首次读取时。
-    if (provider.mode === 'disk') provider._flushDisk();
     return provider;
   } catch (error) {
     try { await provider.close(); }
