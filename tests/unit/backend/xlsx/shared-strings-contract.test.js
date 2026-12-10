@@ -295,12 +295,20 @@ test('系统调用次数有界：批量写出、顺序读取按块预读、随�
   assert.ok(writes.calls <= 10, `首次读盘后写盘共 ${writes.calls} 次`);
   assert.ok(reads.calls <= 40, `顺序读取读盘 ${reads.calls} 次`);
 
-  // 倒序访问不构成顺序读取：每条索引一次、长度前缀与内容合并一次，且不预读。
+  // 顺序读取结束时最后一个预读窗口还留着，落在窗口内的未命中不读盘。
+  const windowFirst = provider.windowFirst, inWindowReads = reads.calls;
+  assert.ok(provider.windowCount > 0 && windowFirst + provider.windowCount === total);
+  for (let index = total - 10; index >= total - 20; index -= 1) assert.equal(provider.get(index), values[index]);
+  assert.equal(reads.calls, inWindowReads, '窗口内的未命中直接从窗口取');
+
+  // 窗口之外、互不相邻的记录不构成顺序读取：每条恰好两次读盘（索引一次、长度前缀与内容合并一次），且不预读。
   const before = reads.calls, misses = provider.cacheMisses;
-  for (let index = total - 1; index >= total - 2000; index -= 1) assert.equal(provider.get(index), values[index]);
-  const randomMisses = provider.cacheMisses - misses;
-  assert.ok(randomMisses >= 1990);
-  assert.ok(reads.calls - before <= randomMisses * 2, `随机读取 ${randomMisses} 条读盘 ${reads.calls - before} 次`);
+  let visited = 0;
+  for (let index = windowFirst - 5; index >= 3 && visited < 2000; index -= 3, visited += 1) assert.equal(provider.get(index), values[index]);
+  assert.equal(visited, 2000);
+  assert.equal(provider.cacheMisses - misses, 2000);
+  assert.equal(reads.calls - before, 2000 * 2, '逐条读取时为每条三次');
+  assert.equal(provider.windowFirst, windowFirst, '随机读取不打乱已有窗口');
 
   provider.append('关闭前尚未写出');
   const atClose = writes.calls;
@@ -372,6 +380,98 @@ for (const limits of [{ lruMaxEntries: 7 }, { lruMaxEntries: 50, cacheMaxBytes: 
     await provider.close();
   });
 }
+
+test('发生过淘汰后连续命中不长期持有淘汰迭代器，随后的淘汰仍按最近最少使用进行', async (t) => {
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 4 });
+  for (let index = 0; index < 12; index += 1) provider.append(`值${index}`);
+  for (let index = 0; index < 6; index += 1) provider.get(index);
+  assert.deepEqual([...provider.cache.keys()], [2, 3, 4, 5]);
+  assert.notEqual(provider.evictionOrder, null);
+  // 迭代器不前进时会让引擎保留旧表；连续命中超过缓存条数后必须放手。
+  for (let round = 0; round < 3; round += 1) for (const index of [3, 2, 5, 4]) assert.equal(provider.get(index), `值${index}`);
+  assert.equal(provider.evictionOrder, null);
+  assert.deepEqual([...provider.cache.keys()], [3, 2, 5, 4]);
+  assert.equal(provider.get(6), '值6');
+  assert.deepEqual([...provider.cache.keys()], [2, 5, 4, 6], '淘汰的是最久未使用的 3');
+  assert.equal(provider.get(2), '值2');
+  assert.equal(provider.get(7), '值7');
+  assert.deepEqual([...provider.cache.keys()], [4, 6, 2, 7], '命中与淘汰交替时仍淘汰最久未使用的 5');
+  assert.deepEqual([provider.cacheHits, provider.cacheMisses], [13, 8]);
+  await provider.close();
+});
+
+test('预读窗口内的记录按预读时的内容返回；窗口之外仍在读取时发现文件被改动', async (t) => {
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
+  t.after(() => provider.close().catch(() => {}));
+  const values = Array.from({ length: 60 }, (_, index) => `第${index}条文本`);
+  for (const value of values) provider.append(value);
+  assert.equal(provider.get(0), values[0]);
+  assert.equal(provider.get(1), values[1]);
+  assert.deepEqual([provider.windowFirst, provider.windowCount], [1, 16]);
+  // 落盘文件是任务私有的临时文件；窗口建立后再被截断，窗口内的记录仍取预读时的内容。
+  fs.ftruncateSync(provider.binFd, 0);
+  for (let index = 2; index <= 16; index += 1) assert.equal(provider.get(index), values[index]);
+  const truncated = (error) => error instanceof current.PositionSharedStringsError && /sst\.bin (payload|length prefix) 已截断/.test(error.message);
+  assert.throws(() => provider.get(17), truncated, '续接窗口时读不满，按逐条路径报错');
+  assert.throws(() => provider.get(40), truncated, '窗口之外的直读同样报错');
+});
+
+test('索引缓冲写出失败时本条不进入任何缓冲，恢复后继续追加不会让索引与内容错位', async (t) => {
+  const original = fs.writeSync;
+  let failIndexWrites = false;
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, preserveOnClose: true });
+  t.mock.method(fs, 'writeSync', function (fd, ...args) {
+    return failIndexWrites && fd === provider.idxFd ? 0 : original.call(this, fd, ...args);
+  });
+  const values = Array.from({ length: 4096 }, (_, index) => `第${index}条`);
+  for (const value of values) provider.append(value);
+  failIndexWrites = true;
+  const incomplete = (error) => error instanceof current.PositionSharedStringsError && /sst\.idx 写入不完整/.test(error.message);
+  assert.throws(() => provider.append('failed'), incomplete, '第 4097 条需要先写出已满的索引缓冲');
+  assert.equal(provider.count, 4096);
+  failIndexWrites = false;
+  provider.append('actual');
+  values.push('actual');
+  provider.append('之后一条');
+  values.push('之后一条');
+  assert.equal(provider.count, values.length);
+  assert.equal(provider.get(4096), 'actual');
+  assert.equal(provider.get(4097), '之后一条');
+  assert.equal(provider.get(4095), values[4095]);
+  await provider.close();
+  const expected = expectedSpill(values);
+  assert.ok(fs.readFileSync(provider.binPath).equals(expected.bin));
+  assert.ok(fs.readFileSync(provider.idxPath).equals(expected.idx));
+});
+
+test('经载入函数打开工作簿：写盘失败在打开阶段报出并清理私有目录；打开成功时缓冲已全部写出', async (t) => {
+  const XLSX = require('xlsx');
+  const { openRichWorkbook } = require('../../../../src/backend/xlsx/rich-workbook');
+  const tempRoot = fixture(t), directory = path.dirname(tempRoot), file = path.join(directory, 'source.xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['表头'], ['第一行'], ['第二行😀']]), '数据');
+  XLSX.writeFile(book, file, { bookSST: true });
+  const original = fs.writeSync;
+  let failing = true;
+  t.mock.method(fs, 'writeSync', function (...args) { return failing ? 0 : original.apply(this, args); });
+  await assert.rejects(openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1 }),
+    (error) => error instanceof current.PositionSharedStringsError && /写入不完整/.test(error.message));
+  assert.equal(fs.existsSync(tempRoot), false, '打开失败时不留下落盘目录');
+
+  failing = false;
+  const opened = await openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1 });
+  try {
+    assert.equal(opened.sharedStrings.mode, 'disk');
+    assert.deepEqual([opened.sharedStrings.binWriteLength, opened.sharedStrings.idxWriteLength], [0, 0]);
+    // 打开之后磁盘再写不进去也不影响读取：没有留到首次读取才写出的数据。
+    failing = true;
+    const rows = [];
+    await opened.scan((row) => rows.push(row));
+    assert.equal(rows.length, 3);
+    assert.equal(opened.sharedStrings.get(2), '第二行😀');
+  } finally { await opened.close(); }
+  assert.equal(fs.existsSync(tempRoot), false);
+});
 
 // 落盘文件被外部改动时，报错与逐条读取时相同；顺序（预读窗口）与单条直读两条路径都要覆盖。
 const CORRUPTIONS = [

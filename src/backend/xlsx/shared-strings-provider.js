@@ -108,6 +108,7 @@ class AdaptiveSharedStringsProvider {
     this.binOffset = 0;
     this.cache = new Map();
     this.evictionOrder = null;
+    this.hitsSinceEviction = 0;
     this.closed = false;
     // 写缓冲：尚未写出的 sst.bin / sst.idx 字节；binOffset 与 count 始终是逻辑末尾。
     this.binWrite = null;
@@ -166,13 +167,14 @@ class AdaptiveSharedStringsProvider {
       throw new PositionSharedStringsError('SST spill 文件偏移超出安全范围');
     }
     const payloadOffset = this.binOffset + LENGTH_PREFIX_BYTES;
+    // 两个缓冲需要的写出都在改动任一缓冲之前完成：写出失败时本条尚未进入任何缓冲，之后再追加不会让索引与内容错位。
     if (this.binWriteLength + recordBytes > this.binWrite.length) this._flushBin();
+    if (this.idxWriteLength === this.idxWrite.length) this._flushIdx();
     this.binWrite.writeUInt32LE(payloadLength, this.binWriteLength);
     if (payloadLength > 0) {
       this.binWrite.write(value, this.binWriteLength + LENGTH_PREFIX_BYTES, payloadLength, 'utf8');
     }
     this.binWriteLength += recordBytes;
-    if (this.idxWriteLength === this.idxWrite.length) this._flushIdx();
     this.idxWrite.writeUInt32LE(payloadOffset % UINT32_RANGE, this.idxWriteLength);
     this.idxWrite.writeUInt32LE(Math.floor(payloadOffset / UINT32_RANGE), this.idxWriteLength + 4);
     this.idxWrite.writeUInt32LE(payloadLength, this.idxWriteLength + 8);
@@ -248,7 +250,10 @@ class AdaptiveSharedStringsProvider {
   // Map 按插入顺序迭代、命中时删除再插入，所以最先迭代到的存活条目就是最久未使用的一条。
   //   每次新建迭代器都要从表头跳过已删除的空位，缓存条目多时淘汰一次的开销与条目数成正比；
   //   常驻迭代器只向前走：它走过的条目都已被淘汰或删除，下一条存活条目仍是最久未使用的那条。
+  //   迭代器不前进时会让引擎保留它所在的旧表：连续命中（每次删除再插入）期间旧表越积越多，
+  //   所以命中次数超过缓存条数仍未发生淘汰时由 get 丢弃迭代器，下次淘汰再从表头新建。
   _oldestCachedIndex() {
+    this.hitsSinceEviction = 0;
     let next = this.evictionOrder ? this.evictionOrder.next() : null;
     if (!next || next.done) {
       this.evictionOrder = this.cache.keys();
@@ -383,6 +388,10 @@ class AdaptiveSharedStringsProvider {
       this.cacheHits += 1;
       this.cache.delete(index);
       this.cache.set(index, cached);
+      if (this.evictionOrder !== null) {
+        this.hitsSinceEviction += 1;
+        if (this.hitsSinceEviction > this.cache.size) this.evictionOrder = null;
+      }
       return cached;
     }
     this.cacheMisses += 1;
@@ -514,6 +523,8 @@ async function loadSharedStringsProvider(zip, entry, options = {}) {
         provider.append(value);
       }
     });
+    // 载入结束即写出剩余缓冲：写盘失败仍在打开阶段报出并由下面的失败路径清理，不留到调用方首次读取时。
+    if (provider.mode === 'disk') provider._flushDisk();
     return provider;
   } catch (error) {
     try { await provider.close(); }
