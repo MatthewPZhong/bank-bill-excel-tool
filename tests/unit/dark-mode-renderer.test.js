@@ -620,24 +620,24 @@ function dynamicBackgroundHarness() {
   return { ...h, controller, dynamicCalls, dynamicPending, emit: (snapshot) => h.listener?.(snapshot) };
 }
 
-test('快照动态背景开关：默认开启，非布尔整份拒绝，缺省沿用当前值并通知应用壳', () => {
+test('快照动态背景开关：默认不启用，非布尔整份拒绝，缺省沿用当前值并通知应用壳', () => {
   const h = dynamicBackgroundHarness();
-  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, true);
-  assert.equal(h.controller.accept({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: false }), true);
-  assert.equal(h.changes.at(-1).dynamicBackgroundEnabled, false);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.controller.accept({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true }), true);
+  assert.equal(h.changes.at(-1).dynamicBackgroundEnabled, true);
   for (const dynamicBackgroundEnabled of [0, 1, 'true', null]) {
     assert.equal(h.controller.accept({ ...makeSnapshot(2, 'dark', enabled), dynamicBackgroundEnabled }), false);
   }
   assert.equal(h.controller.getSnapshot().themeRevision, 1);
   assert.equal(h.controller.accept(makeSnapshot(2, 'dark', enabled)), true);
-  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, false);
+  assert.equal(h.controller.getSnapshot().dynamicBackgroundEnabled, true);
   h.controller.dispose();
 });
 
 test('saveDynamicBackground 校验后单次保存；失败保留已保存值，成功应用回包', async () => {
   const h = dynamicBackgroundHarness();
   await assert.rejects(h.controller.saveDynamicBackground(false), /尚未加载/);
-  h.emit(makeSnapshot(1, 'dark', enabled));
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
   await assert.rejects(h.controller.saveDynamicBackground('false'), /必须是布尔值/);
   assert.equal(h.dynamicCalls.length, 0);
   const failing = h.controller.saveDynamicBackground(false);
@@ -657,7 +657,7 @@ test('saveDynamicBackground 校验后单次保存；失败保留已保存值，�
 test('设置页「动态背景特效」：按快照勾选，切换即保存，保存途中再切换只补存与已保存值不同的最终值', async () => {
   const h = mountHarness(dynamicBackgroundHarness());
   const box = h.nodes['dynamic-background'];
-  h.emit(makeSnapshot(1, 'dark', enabled));
+  h.emit({ ...makeSnapshot(1, 'dark', enabled), dynamicBackgroundEnabled: true });
   assert.equal(box.checked, true, '默认勾选');
   box.checked = false;
   const loop = box.dispatch('change');

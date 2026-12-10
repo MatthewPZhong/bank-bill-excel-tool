@@ -244,26 +244,26 @@ test('浅色时保存深浅度只更新快照，窗口保持浅色底色', () =>
   h.scheduler.stop();
 });
 
-test('动态背景开关随启动读取，缺失或损坏按开启；未注入读写时默认开启且不可保存', () => {
-  for (const dynamicBackground of [undefined, null, '0', 0, 1]) {
+test('动态背景开关随启动读取，缺失或损坏按不启用；未注入读写时默认不启用且不可保存', () => {
+  for (const dynamicBackground of [undefined, null, '1', 0, 1]) {
     const h = makeHarness({ date: at(23, 0), dynamicBackground });
-    assert.equal(h.scheduler.start().dynamicBackgroundEnabled, true);
+    assert.equal(h.scheduler.start().dynamicBackgroundEnabled, false);
     h.scheduler.stop();
   }
-  const off = makeHarness({ date: at(23, 0), dynamicBackground: false });
-  assert.equal(off.scheduler.start().dynamicBackgroundEnabled, false);
-  off.scheduler.stop();
+  const on = makeHarness({ date: at(23, 0), dynamicBackground: true });
+  assert.equal(on.scheduler.start().dynamicBackgroundEnabled, true);
+  on.scheduler.stop();
   const bare = createDarkModeScheduler({
     readSchedule: () => enabled, writeSchedule: () => {}, nativeTheme: { themeSource: 'system' }, now: () => at(23, 0)
   });
-  assert.equal(bare.start().dynamicBackgroundEnabled, true);
-  assert.throws(() => bare.setDynamicBackground(false), /不可保存/);
-  assert.equal(bare.getSnapshot().dynamicBackgroundEnabled, true);
+  assert.equal(bare.start().dynamicBackgroundEnabled, false);
+  assert.throws(() => bare.setDynamicBackground(true), /不可保存/);
+  assert.equal(bare.getSnapshot().dynamicBackgroundEnabled, false);
   bare.stop();
 });
 
 test('setDynamicBackground 写库成功后才发布；失败与非法值保持快照，其他设置不受影响', () => {
-  const h = makeHarness({ date: at(23, 0), lightness: 40 });
+  const h = makeHarness({ date: at(23, 0), lightness: 40, dynamicBackground: true });
   assert.throws(() => h.scheduler.setDynamicBackground(false), /尚未初始化/);
   h.scheduler.start();
   const initial = h.scheduler.getSnapshot();

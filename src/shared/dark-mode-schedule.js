@@ -93,8 +93,9 @@
     }
   }
 
-  // v3.2.26：动态背景特效开关，只在深色主题下生效；缺失或损坏按默认开启处理。
-  const DEFAULT_DYNAMIC_BACKGROUND_ENABLED = true;
+  // v3.2.26：动态背景特效开关，只在深色主题下生效。
+  // v3.2.27：默认改为不启用；缺失或损坏按默认处理，已保存过的值不受影响。
+  const DEFAULT_DYNAMIC_BACKGROUND_ENABLED = false;
 
   function validateDynamicBackgroundEnabled(value) {
     if (typeof value !== 'boolean') throw new Error('动态背景特效的启用状态必须是布尔值');
