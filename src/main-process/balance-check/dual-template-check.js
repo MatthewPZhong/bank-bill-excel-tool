@@ -279,9 +279,12 @@ function runDualTemplateCheck({
   const balancesIncomplete = Boolean(bankBalancesIncomplete) || bank.balanceRowsUnattributed > 0;
   const checkBalances = Array.isArray(balanceSeeds);
   const seedIndex = checkBalances ? indexSeeds(balanceSeeds) : null;
-  // 只比本次生成的余额：账户这一天须在本次用来生成余额的明细里（余额管理里别的日子、别的账户的历史记录不拿来比）
+  // 只比本次生成的余额：账户这一天须在本次用来生成余额的明细里（余额管理里别的日子、别的账户的历史记录不拿来比）。
+  //   与发生额核对是同一批明细时（正常生成余额、无需按账户模式筛行）直接用上面的汇总，不在主进程里再汇总一遍
+  //   （release/v3.2.27 集成审查第 3 轮 P3）
+  const separateBalanceRows = Array.isArray(balanceDetailRows) && balanceDetailRows !== detailRows;
   const balanceSource = checkBalances
-    ? (Array.isArray(balanceDetailRows) ? summarizeRows(balanceDetailRows, { exportedOnly: true }) : detail)
+    ? (separateBalanceRows ? summarizeRows(balanceDetailRows, { exportedOnly: true }) : detail)
     : null;
   const generatedBalanceDay = (key, billDate) => {
     const account = balanceSource.accounts.get(key);

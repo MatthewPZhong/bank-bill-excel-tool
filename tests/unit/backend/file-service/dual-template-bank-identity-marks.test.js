@@ -11,6 +11,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
+const ExcelJS = require('exceljs');
+
 const { buildMappedRows } = require('../../../../src/backend/file-service');
 const { buildLogicValueToken } = require('../../../../src/backend/file-service/logic-value');
 const { DUAL_TEMPLATE_BANK_BALANCE_FIELD } = require('../../../../src/main-process/balance-check/dual-template-check');
@@ -100,5 +102,28 @@ test('账号取逻辑取值时，实际取用的候补编码有损才整行无�
       [DUAL_TEMPLATE_BANK_BALANCE_FIELD]: 'Balance'
     }
   });
+  assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
+});
+
+// release/v3.2.27 集成审查第 3 轮 P1 ⚠️ 资金口径：原生 xlsx 的账号单元格是数值、数字格式改变显示（123 按 00000 显示为 00123）时，
+//   读到的 123 与另一个文本账号 123 无法区分——整行无法确认，与余额校验模式同一口径；带小数的数值账号同样。
+//   常规格式、千分位格式（显示与数值相同）的数值账号与文本账号照常核对；附言等不核对的列带格式不连累整行
+test('原生 xlsx 的数值账号按数字格式显示与数值不同或带小数：整行无法确认；显示与数值相同的照常', async (t) => {
+  const file = path.join(tempDir(t), 'bank.xlsx');
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('S');
+  sheet.addRow(HEADERS);
+  sheet.addRow([123, 'USD', '2026-12-01', 10, 110, 'ok']); // 第 2 行：数值 123 按 00000 显示为 00123
+  sheet.getCell('A2').numFmt = '00000';
+  sheet.addRow([123, 'USD', '2026-12-01', 10, 110, 'ok']); // 第 3 行：常规格式的数值 123
+  sheet.addRow(['123', 'USD', '2026-12-01', 10, 110, 'ok']); // 第 4 行：文本 123
+  sheet.addRow([1234.5, 'USD', '2026-12-01', 10, 110, 'ok']); // 第 5 行：带小数的数值账号
+  sheet.addRow([1234, 'USD', '2026-12-01', 10, 110, 7]); // 第 6 行：千分位格式显示为 1,234；附言是按 00000 显示的数值
+  sheet.getCell('A6').numFmt = '#,##0';
+  sheet.getCell('F6').numFmt = '00000';
+  await workbook.xlsx.writeFile(file);
+  const rows = mapBank(file);
+  // 前提：第 2、3 行读到的账号相同（都按 123 归户），只能靠数字格式区分
+  assert.equal(String(rows[1][0]), String(rows[2][0]));
   assert.deepEqual(rows.rawSourceTextUnreadableRowNumbers, [2, 5]);
 });

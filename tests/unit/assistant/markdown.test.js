@@ -365,6 +365,46 @@ test('行内：尖括号写法的图片地址超长或还没写完时，同样�
   assert.ok(Date.now() - started < 3000);
 });
 
+// release/v3.2.27 集成审查第 3 轮 P2 / P3：标题里有转义的引号、超长地址后面带标题、尖括号地址在扫描上限前后——写完整的与
+//   流式出字的每个前缀都只显示替代文字，地址不当正文显示；图片之后的正文照常
+test('行内：图片标题含转义引号、超长地址带标题、尖括号地址在长度上限前后，都只显示替代文字', () => {
+  const leaked = (tokens, needle) => tokens.some((token) => token.type !== 'image' && JSON.stringify(token).includes(needle));
+  const escaped = '看图：![图](https://example.org/p.png "名称含\\"引号\\"")';
+  assert.deepEqual(parseInline(escaped), [{ type: 'text', text: '看图：' }, { type: 'image', alt: '图', href: 'https://example.org/p.png' }]);
+  for (let length = '看图：![图]('.length; length <= escaped.length; length += 1) {
+    assert.equal(leaked(parseInline(escaped.slice(0, length)), 'example.org'), false, escaped.slice(0, length));
+  }
+  // 链接的标题同样认转义的引号
+  assert.deepEqual(parseInline('[文档](https://a.example/x "名\\"称")'), [
+    { type: 'link', href: 'https://a.example/x', children: [{ type: 'text', text: '文档' }] }
+  ]);
+  // 超长地址后面带标题：标题与右括号一并略过；标题之后不是右括号时图片停在地址之后
+  const longHref = `data:image/png;base64,${'A'.repeat(3000)}`;
+  for (const title of [' "说明"', " '说明'", ' (说明)', '\n"说明" ']) {
+    for (const href of [longHref, `<${longHref}>`]) {
+      assert.deepEqual(parseInline(`见![结构图](${href}${title})后文`), [
+        { type: 'text', text: '见' }, { type: 'image', alt: '结构图', href: '' }, { type: 'text', text: '后文' }
+      ], `${href.slice(0, 6)}${JSON.stringify(title)}`);
+    }
+  }
+  assert.deepEqual(parseInline(`见![结构图](${longHref} "说明" x)`), [
+    { type: 'text', text: '见' }, { type: 'image', alt: '结构图', href: '' }, { type: 'text', text: '"说明" x)' }
+  ]);
+  // 地址在扫描上限前、上限处、上限后（尖括号与普通写法同一口径，按地址内容计长）
+  for (const size of [2000, 2047, 2048, 2049, 3000]) {
+    const href = 'h'.repeat(size);
+    for (const text of [`见![图](<${href}>)后文`, `见![图](${href})后文`]) {
+      const tokens = parseInline(text);
+      assert.deepEqual(tokens.map((token) => token.type), ['text', 'image', 'text'], `${size} ${text.slice(0, 7)}`);
+      assert.equal(plainText(tokens), '见图后文');
+    }
+  }
+  const started = Date.now();
+  parseInline(`![a](${'x'.repeat(3000)} "`.repeat(200));
+  parseInline('![a](<b> "c\\"'.repeat(50000));
+  assert.ok(Date.now() - started < 3000);
+});
+
 // ---- 建节点 ----
 
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {

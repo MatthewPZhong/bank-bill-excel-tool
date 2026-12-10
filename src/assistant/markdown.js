@@ -419,6 +419,43 @@
       return -1;
     }
 
+    // 尖括号地址 <…>（start 指向 < 之后）：返回 > 的位置；反斜杠转义的标点跳过；遇到换行或又出现 < 不是合法地址，返回 -1；
+    //   到 limit 还没遇到 > 返回 limit（调用方按太长或还没写完处理）。matchLink 与 matchUnfinishedImage 共用，地址按尖括号之间
+    //   的内容计长（release/v3.2.27 集成审查第 3 轮 P3）
+    function scanAngleDestination(start, limit) {
+      let cursor = start;
+      while (cursor < limit) {
+        const char = source[cursor];
+        if (char === '\\' && PUNCTUATION.test(source[cursor + 1] || '')) {
+          cursor += 2;
+          continue;
+        }
+        if (char === '>') return cursor;
+        if (char === '<' || char === '\n' || char === '\r') return -1;
+        cursor += 1;
+      }
+      return limit;
+    }
+
+    // 链接、图片的可选标题（opener 指向开头的 "、' 或 (）：返回配对的结束符位置；反斜杠转义的标点跳过（"名称含\"引号\""）；
+    //   圆括号标题里又出现 ( 不算标题，返回 -1；到 limit 还没遇到结束符返回 limit。matchLink 与 matchUnfinishedImageTail 共用
+    //   （release/v3.2.27 集成审查第 3 轮 P2：完整的标题按第一个转义引号结束、整张图片当正文显示）
+    function scanLinkTitle(opener, limit) {
+      const closer = source[opener] === '(' ? ')' : source[opener];
+      let cursor = opener + 1;
+      while (cursor < limit) {
+        const char = source[cursor];
+        if (char === '\\' && PUNCTUATION.test(source[cursor + 1] || '')) {
+          cursor += 2;
+          continue;
+        }
+        if (char === closer) return cursor;
+        if (closer === ')' && char === '(') return -1;
+        cursor += 1;
+      }
+      return limit;
+    }
+
     // 图片的地址太长（超过扫描上限，如内嵌的 data: 图片）或在范围末尾还没写完（流式出字时右括号还没到）：
     //   替代文字完整、地址已经开始就按图片算，地址整段略过，不当正文显示。地址中途遇到空白等其他情况照旧不算图片。
     //   index 指向 [；只在 matchLink 配不上时调用，略过的部分都被消耗掉，整体仍是线性的
@@ -431,20 +468,10 @@
       // 尖括号写法 ![图](<地址>)：地址到 > 为止，中间不能换行或再出现 <（CommonMark；release/v3.2.27 集成审查第 1 轮 P2）。
       //   扫描在下一个 < 处停下，整体仍是线性的
       if (source[cursor] === '<') {
-        const startAngleHref = cursor + 1;
-        cursor = startAngleHref;
-        while (cursor < stop) {
-          const char = source[cursor];
-          if (char === '\\' && PUNCTUATION.test(source[cursor + 1] || '')) {
-            cursor += 2;
-            continue;
-          }
-          if (char === '>' || char === '<' || char === '\n' || char === '\r') break;
-          cursor += 1;
-        }
-        if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
-        if (source[cursor] !== '>') return null;
-        return matchUnfinishedImageTail(index, labelEnd, cursor + 1, stop, cursor - startAngleHref);
+        const close = scanAngleDestination(cursor + 1, stop);
+        if (close < 0) return null;
+        if (close >= stop) return { labelStart: index + 1, labelEnd, end: stop };
+        return matchUnfinishedImageTail(index, labelEnd, close + 1, stop, close - cursor - 1);
       }
       const startHref = cursor;
       let parens = 0;
@@ -466,33 +493,30 @@
       return matchUnfinishedImageTail(index, labelEnd, cursor, stop, cursor - startHref);
     }
 
-    // 图片地址之后（cursor 指向地址后的第一个字符）：地址太长时略过地址（紧跟的右括号一并略过）；否则其后只有空白，或可选的
-    //   标题（"…"、'…'、(…)）还没写完、写完了右括号还没到（流式出字）时同样按图片算（release/v3.2.27 集成审查第 2 轮 P2）；
-    //   其他写法照旧不算图片。标题的扫描在配对的结束符处停下（圆括号标题里再遇到 ( 即不算标题），整体仍是线性的
+    // 图片地址之后（cursor 指向地址后的第一个字符）：其后只有空白，或可选的标题（"…"、'…'、(…)）还没写完、写完了右括号还没到
+    //   （流式出字）时按图片算（release/v3.2.27 集成审查第 2 轮 P2）。地址太长（matchLink 不认整张图片）时，可选的标题与右括号
+    //   一并略过，图片之后的正文照常显示（第 3 轮 P2）；其后不是标题或右括号时图片停在地址之后。其他写法照旧不算图片。
+    //   标题与 matchLink 同一扫描（scanLinkTitle），在配对的结束符处停下，整体仍是线性的
     function matchUnfinishedImageTail(index, labelEnd, cursor, stop, hrefLength) {
       const image = (end) => ({ labelStart: index + 1, labelEnd, end });
-      let next = cursor;
-      while (next < stop && (source[next] === ' ' || source[next] === '\t' || source[next] === '\n')) next += 1;
+      const tooLong = hrefLength > MAX_LINK_DESTINATION;
+      const skipBlank = (from) => {
+        let next = from;
+        while (next < stop && (source[next] === ' ' || source[next] === '\t' || source[next] === '\n')) next += 1;
+        return next;
+      };
+      const next = skipBlank(cursor);
       if (next >= stop) return image(stop);
-      if (hrefLength > MAX_LINK_DESTINATION) return image(source[next] === ')' ? next + 1 : next);
+      if (tooLong && source[next] === ')') return image(next + 1);
       const opener = source[next];
-      const closer = opener === '"' || opener === "'" ? opener : opener === '(' ? ')' : '';
-      if (!closer) return null;
-      let scan = next + 1;
-      while (scan < stop) {
-        const char = source[scan];
-        if (char === '\\' && PUNCTUATION.test(source[scan + 1] || '')) {
-          scan += 2;
-          continue;
-        }
-        if (char === closer) break;
-        if (closer === ')' && char === '(') return null;
-        scan += 1;
+      const close = opener === '"' || opener === "'" || opener === '(' ? scanLinkTitle(next, stop) : -1;
+      if (close >= stop) return image(stop);
+      if (close >= 0) {
+        const after = skipBlank(close + 1);
+        if (after >= stop) return image(stop);
+        if (tooLong && source[after] === ')') return image(after + 1);
       }
-      if (scan >= stop) return image(stop);
-      scan += 1;
-      while (scan < stop && (source[scan] === ' ' || source[scan] === '\t')) scan += 1;
-      return scan >= stop ? image(stop) : null;
+      return tooLong ? image(next) : null;
     }
 
     // [文字](地址 "标题")：返回文字的范围、地址与整体结束位置
@@ -504,10 +528,11 @@
       let href = '';
       const destinationLimit = Math.min(end, cursor + MAX_LINK_DESTINATION);
       if (source[cursor] === '<') {
-        const close = source.indexOf('>', cursor + 1);
-        if (close < 0 || close >= destinationLimit) return null;
-        href = source.slice(cursor + 1, close);
-        if (/[\n<]/.test(href)) return null;
+        // 地址按尖括号之间的内容计长、认反斜杠转义，与 matchUnfinishedImage 同一扫描（release/v3.2.27 集成审查第 3 轮 P3）
+        const angleLimit = Math.min(end, cursor + 2 + MAX_LINK_DESTINATION);
+        const close = scanAngleDestination(cursor + 1, angleLimit);
+        if (close < 0 || close >= angleLimit) return null;
+        href = source.slice(cursor + 1, close).replace(/\\([!-/:-@[-`{-~])/g, '$1');
         cursor = close + 1;
       } else {
         let parens = 0;
@@ -531,9 +556,10 @@
       while (cursor < end && /[ \t\n]/.test(source[cursor])) cursor += 1;
       const quote = source[cursor];
       if (quote === '"' || quote === "'" || quote === '(') {
-        const closer = quote === '(' ? ')' : quote;
-        const close = source.indexOf(closer, cursor + 1);
-        if (close < 0 || close >= Math.min(end, cursor + MAX_LINK_DESTINATION)) return null;
+        // 标题里反斜杠转义的引号不算结束（第 3 轮 P2），与 matchUnfinishedImageTail 同一扫描
+        const titleLimit = Math.min(end, cursor + MAX_LINK_DESTINATION);
+        const close = scanLinkTitle(cursor, titleLimit);
+        if (close < 0 || close >= titleLimit) return null;
         cursor = close + 1;
         while (cursor < end && /[ \t\n]/.test(source[cursor])) cursor += 1;
       }

@@ -55,7 +55,8 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | `7cd645ab` | backlog 编号重排，新建发布记录 |
 | `f71b36f7` | `release-check` 回写 `rules/integration-test-policy.md`「七」（集成用例合计 4514） |
 | `677a7568` | Codex 第 1 轮修复，见下方「Codex 审查 → 第 1 轮」 |
-| Codex 第 2 轮修复提交 | 见下方「Codex 审查 → 第 2 轮」 |
+| `9d0b96e4` | Codex 第 2 轮修复，见下方「Codex 审查 → 第 2 轮」 |
+| Codex 第 3 轮修复提交 | 见下方「Codex 审查 → 第 3 轮」 |
 
 ## 验证记录
 
@@ -108,3 +109,17 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | P3 | 退款回填 | `s4ToleranceDays: [1e400]` 这类非数字类型里含无法签名的值，快照校验整批中止（需手改数据库） | 成立：新单测修复前报 `CANONICAL_JSON_VALUE_INVALID` | 先用快照同一套 `canonicalizeJson` 校验这个字段，通不过才改写为可签名的说明文本（这类数字写成原值、未配对的代理项换成替换字符）；能签名的值原样保留，缺键不补键。单测 `fund-recon-worker-evidence.test.js` |
 
 修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS（685 个提交）；`node scripts/check-background-execution-manifest.js` 摘要漂移，`--write` 后 PASS（222/222）；受影响的单测文件 2087 项全部通过；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-file-import`、`balance-seed-management-import`、`balance-seed-management`、`statement-currency-big-account`、`refund-backfill-s4-tolerance`、`ai-assistant-pipeline` 全部通过。spec 第 5 条与偏离表 V22 同步。
+
+### 第 3 轮（基于 `9d0b96e4`）：P1 1 条、P2 2 条、P3 2 条
+
+第 2 轮的文本常量与实际取用的候补、余额比较复用、按渠道取模板、退款配置签名，本轮复核没有发现原问题复现。
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 ⚠️ 资金口径 | 明细+余额账单 | 原生 xlsx 的账号单元格是数值 `123`、数字格式 `00000`（显示为 `00123`）时，银行文件按 `123` 归户且不记读不准，与另一个文本账号 `123` 的明细核对时发生额、余额都报一致（B221 是制作／过滤的问题，B239 ④ 只登记了文本文件） | 成立：新单测修复前得到 `[]` | 银行文件的取证读取改为与余额校验模式同一读取口径（`includeTextSourceMarks`），账号实际取用的单元格按余额校验模式同一判定（数字格式改变显示、继承或条件格式、数值原文超出精度、带小数）核对，无法确认的整行记无法确认；判定抽成 `numericAccountUnverifiedReason` 两处共用，余额校验模式行为不变。不改导出写法。单测 `dual-template-bank-identity-marks.test.js` |
+| P2 | AI助手浮窗 | 完整的图片标题里有转义引号（`"名称含\"引号\""`）时，`matchLink` 按第一个转义引号结束标题、整张图片当正文显示（流式时却只显示替代文字） | 成立：新单测修复前失败 | 标题扫描抽成 `scanLinkTitle`（认反斜杠转义），完整解析与流式后备解析共用；链接标题同样受益。单测 `markdown.test.js` |
+| P2 | AI助手浮窗 | 超长地址（如内嵌 `data:` 图片）后面带标题时，只在紧跟右括号时略过，标题与右括号 `"说明")` 当正文显示 | 成立：定向复现修复前多出 `"说明")后文` | 地址太长时可选的标题与右括号一并略过，图片之后的正文照常；标题之后不是右括号时图片停在地址之后。同一单测 |
+| P3 | AI助手浮窗 | 尖括号地址恰好 2047、2048 个字符时，完整解析连尖括号一起计长而拒绝，后备解析只接管超过 2048 的，整条地址当正文显示 | 成立：定向复现修复前整段为文字 | 尖括号地址扫描抽成 `scanAngleDestination`，两处都按尖括号之间的内容计长并认转义；用例覆盖上限前、上限处、上限后 |
+| P3 | 明细+余额账单（性能） | 正常生成余额时同一批明细在主进程里汇总两遍 | 成立 | `balanceDetailRows` 与 `detailRows` 是同一数组时直接用发生额核对的汇总 |
+
+修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS（686 个提交）；`node scripts/check-background-execution-manifest.js` PASS（222/222，本轮 `main.js` 未改）；受影响的 56 个单测文件 1336 项全部通过（含余额校验模式）；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-file-import`、`statement-balance-gap`、`statement-balance-review-fixes`、`statement-balance-verify`、`statement-currency-big-account`、`statement-single-date-filter`、`ai-assistant-pipeline` 全部通过。新用例都确认修复前失败。spec 第 5 条与偏离表 V22 同步。

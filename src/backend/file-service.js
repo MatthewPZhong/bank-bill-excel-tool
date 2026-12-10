@@ -234,6 +234,46 @@ function assertNoInvalidBillDateRows({ mappedRows, rowMetas, orderedTargetFields
   );
 }
 
+// 数值账号的显示能否确认：返回无法确认的原因，能确认时返回空串。余额校验模式（collectBalanceStatementUnreadableFields）与
+//   明细+余额账单银行文件的核对（rawSourceTextUnreadableRowNumbers，release/v3.2.27 集成审查第 3 轮 P1）同一口径。
+//   mark 是这一格的逐格标记（读取时 includeTextSourceMarks，见 readers.js markNumberDisplayTextCells、markXlsxNumericCellFacts），
+//   value 是读到的值
+function numericAccountUnverifiedReason(mark, value) {
+  const hasMark = Boolean(mark) && typeof mark === 'object';
+  // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
+  // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
+  //   标记只记在数值单元格上：按文件原文还原成文本的长数字账号同样核对（Codex 审查第 10 轮）
+  if (hasMark && mark.inheritedNumberFormat === true) {
+    return '账号单元格是数值，所在行或列设置的数字格式可能改变账号的显示，无法确认账号原文（请把该列设为文本格式后重新导入）';
+  }
+  if (hasMark && mark.conditionalNumberFormat === true) {
+    return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
+  }
+  // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
+  // 只忽略标准的千分位分组（1,234）：自定义格式 00","00 显示的 12,34 与数值 1234 不同（Codex 审查第 7 轮）
+  const displayedAccount = hasMark && typeof mark.numberFormatText === 'string' ? mark.numberFormatText.trim() : '';
+  const groupedAccount = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(displayedAccount) ? displayedAccount.replaceAll(',', '') : displayedAccount;
+  if (hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
+    && groupedAccount !== mark.numberValueText) {
+    return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+  }
+  // 数值账号同样核对文件里的十进制原文（Codex 审查第 9 轮：123456789012345.01 读成 …5.02，按舍入后的账号查映射、建余额键）
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (hasMark && mark.numberLiteralUnverified === true) {
+      return '无法核对账号单元格的数值原文（工作表的写法无法解析），无法确认账号原文（请把该列设为文本格式后重新导入）';
+    }
+    if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
+      const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
+      return `账号单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认账号原文（请把该列设为文本格式后重新导入）`;
+    }
+    // 带小数的数值账号：整数格式 0 会把 1234.56 显示为 1235，读取库按常规格式比较认不出来（Codex 审查第 10 轮）
+    if (!Number.isInteger(value)) {
+      return `账号单元格是带小数的数值 ${value}，按数字格式显示时可能被舍入，无法确认账号原文（请把该列设为文本格式后重新导入）`;
+    }
+  }
+  return '';
+}
+
 // 主映射 Balance 选「通过发生额计算」时生成配置保留的映射值（与 main.js BALANCE_CALCULATED_OPTION 相同；「无」不进入生成配置）
 const BALANCE_CALCULATED_MAPPING_VALUE = '通过发生额计算';
 
@@ -365,11 +405,13 @@ function buildMappedRows({
     : null;
   // v3.2.27：rawSourceTextField 的逐格标记，同样另读一次、只取标记与表头证据（行与值仍用上面读到的）：
   //   Excel 错误值、没有计算结果的公式（读出来都是空白）；文本型工作簿另带单元格原文；
-  //   keepCellMarkedRows 时读取器另给出与模板表头不完全相同、却含多个模板列名的行（后一段表头增删、调换了列，见 readers.js）
+  //   keepCellMarkedRows 时读取器另给出与模板表头不完全相同、却含多个模板列名的行（后一段表头增删、调换了列，见 readers.js）。
+  //   与余额校验模式同一读取口径（includeTextSourceMarks）：其他容器的数值单元格另带按数字格式显示的文本、继承或条件格式、
+  //   数值原文等事实，数值账号的显示据此核对（release/v3.2.27 集成审查第 3 轮 P1）
   const rawSourceTextEvidence = rawSourceTextField
     ? readRowsWithMetadata(inputFilePath, expectedSourceHeaders, {
       ...readOptions, onWorkbookRows: undefined, exactIsoDates: true, exactSourceText: true,
-      includeCellMarks: true, includeTextSourceMarks: Boolean(textInferredValues), keepCellMarkedRows: true, onlyTargetSheet: true
+      includeCellMarks: true, includeTextSourceMarks: true, keepCellMarkedRows: true, onlyTargetSheet: true
     })
     : null;
   const rawSourceTextMarks = rawSourceTextEvidence ? rawSourceTextEvidence.cellMarks || new Map() : null;
@@ -1998,36 +2040,9 @@ function buildMappedRows({
       if (typeof value === 'boolean' && ['MerchantId', 'Currency', 'BillDate'].includes(field)) {
         return '单元格是逻辑值（TRUE / FALSE），无法确认原文（请把该列设为文本格式后重新导入）';
       }
-      // 账号是数值且在带数字格式的条件格式区域内：显示的账号可能与数值不同（1234 显示成 001234），读取库拿不到条件格式的显示文本
-      // 账号是数值、自身没有样式，所在行、列或默认样式的数字格式可能改变显示（整列 000000 把 1234 显示为 001234，Codex 审查第 9 轮）
-      //   标记只记在数值单元格上：按文件原文还原成文本的长数字账号同样核对（Codex 审查第 10 轮）
-      if (field === 'MerchantId' && hasMark && mark.inheritedNumberFormat === true) {
-        return '账号单元格是数值，所在行或列设置的数字格式可能改变账号的显示，无法确认账号原文（请把该列设为文本格式后重新导入）';
-      }
-      if (field === 'MerchantId' && hasMark && mark.conditionalNumberFormat === true) {
-        return '账号单元格是数值，且设置了会改变显示格式的条件格式，无法确认账号原文（请把该列设为文本格式、去掉条件格式后重新导入）';
-      }
-      // 按单元格的数值核对（不看读出后的类型：公式的缓存结果、按文件原文还原成文本的长整数同样核对）
-      // 只忽略标准的千分位分组（1,234）：自定义格式 00","00 显示的 12,34 与数值 1234 不同（Codex 审查第 7 轮）
-      const displayedAccount = hasMark && typeof mark.numberFormatText === 'string' ? mark.numberFormatText.trim() : '';
-      const groupedAccount = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(displayedAccount) ? displayedAccount.replaceAll(',', '') : displayedAccount;
-      if (field === 'MerchantId' && hasMark && typeof mark.numberFormatText === 'string' && typeof mark.numberValueText === 'string'
-        && groupedAccount !== mark.numberValueText) {
-        return `账号单元格是数值 ${mark.numberValueText}，按数字格式显示为「${normalizeCell(mark.numberFormatText)}」，无法确认账号原文（请把该列设为文本格式后重新导入）`;
-      }
-      // 数值账号同样核对文件里的十进制原文（Codex 审查第 9 轮：123456789012345.01 读成 …5.02，按舍入后的账号查映射、建余额键）
-      if (field === 'MerchantId' && typeof value === 'number' && Number.isFinite(value)) {
-        if (hasMark && mark.numberLiteralUnverified === true) {
-          return '无法核对账号单元格的数值原文（工作表的写法无法解析），无法确认账号原文（请把该列设为文本格式后重新导入）';
-        }
-        if (hasMark && typeof mark.numberLiteral === 'string' && !isLosslessDecimalText(mark.numberLiteral, value)) {
-          const literal = mark.numberLiteral.length > 40 ? `${mark.numberLiteral.slice(0, 40)}…` : mark.numberLiteral;
-          return `账号单元格的数值原文 ${literal} 超出可精确保存的位数（读出为 ${value}），无法确认账号原文（请把该列设为文本格式后重新导入）`;
-        }
-        // 带小数的数值账号：整数格式 0 会把 1234.56 显示为 1235，读取库按常规格式比较认不出来（Codex 审查第 10 轮）
-        if (!Number.isInteger(value)) {
-          return `账号单元格是带小数的数值 ${value}，按数字格式显示时可能被舍入，无法确认账号原文（请把该列设为文本格式后重新导入）`;
-        }
+      if (field === 'MerchantId') {
+        const accountReason = numericAccountUnverifiedReason(mark, value);
+        if (accountReason) return accountReason;
       }
       if (field === 'Balance' && typeof value === 'number' && Number.isFinite(value)) {
         // 拿不到数值原文（工作表写法无法解析等）：读出的数值可能已被舍入，不当成原值
@@ -2683,26 +2698,29 @@ function buildMappedRows({
     //   两边相同也不能证明是同一账户，整行按读不出处理，与余额校验模式同一口径（release/v3.2.27 集成审查第 1 轮 P1 ⚠️ 资金口径）。
     //   按标记或取到的值判断：分隔符文本里 ="…" 写法的文本常量标记为已解包的公式，解包后的值同样可能有损（第 2 轮 P1）。
     //   逻辑取值只看本行实际取用的候补（取到值即采用，其后的不再查看；第 2 轮 P2）；特征值候补的取值由特征规则决定、
-    //   看不出是否被采用，继续查看其后的候补。拆分行各自的币种列都会被取用。核对不用的列（如附言）有损不连累整行
+    //   看不出是否被采用，继续查看其后的候补。拆分行各自的币种列都会被取用。核对不用的列（如附言）有损不连累整行。
+    //   账号另核对数值的显示：数字格式改变显示（123 按 00000 显示为 00123）、带小数等无法确认账号原文时，读到的 123 与另一个
+    //   文本账号 123 无法区分，同样整行按读不出处理（numericAccountUnverifiedReason，与余额校验模式同一口径；第 3 轮 P1）
     const identityPlans = [
-      balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId),
-      balanceStatementSourcePlan(mappingByField && mappingByField.Currency),
+      { plan: balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId), account: true },
+      { plan: balanceStatementSourcePlan(mappingByField && mappingByField.Currency), account: false },
       ...billSplitRows.map((splitRow) => {
         const index = sourceIndexByField.get(normalizeCell(splitRow.currencySourceField));
-        return Number.isInteger(index) ? [{ index }] : [];
+        return { plan: Number.isInteger(index) ? [{ index }] : [], account: false };
       })
     ];
     const lossyIdentityRow = (row, rowMarks) => {
-      const lossy = (index) => {
+      const lossy = (index, account) => {
         const mark = rowMarks instanceof Map ? rowMarks.get(sourceColumnOffset + index) : null;
         if (mark && typeof mark === 'object' && mark.unknownValue === '编码无法识别') return true;
         const value = row ? row[index] : undefined;
-        return typeof value === 'string' && value.includes('\uFFFD');
+        if (typeof value === 'string' && value.includes('\uFFFD')) return true;
+        return account && numericAccountUnverifiedReason(mark, value) !== '';
       };
-      return identityPlans.some((plan) => plan.some((entry) => {
-        if (!entry.logic) return lossy(entry.index);
+      return identityPlans.some(({ plan, account }) => plan.some((entry) => {
+        if (!entry.logic) return lossy(entry.index, account);
         for (const candidate of entry.logic) {
-          if (lossy(candidate.index)) return true;
+          if (lossy(candidate.index, account)) return true;
           if (candidate.featureFilterId === undefined && row && normalizeCell(row[candidate.index]) !== '') return false;
         }
         return false;
