@@ -76,6 +76,7 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | 同上 | 受影响的 59 个单测文件 | 1371 项全部通过 |
 | 同上 | 集成脚本 24 个（`statement-*` 23 个与 `ai-assistant-pipeline`） | 全部通过；`statement-dual-template-check` 98 项 |
 | `4057291f`（第 6 轮修复后） | `npm run release-check`（第四次，独立会话启动） | FAIL：lint、架构检查（690 个提交）、smoke 通过；单测 10670 项，通过 10665、失败 1、跳过 4，集成测试因此没有运行。失败的是 `tests/unit/scripts/vcc-review-performance-rss-sampler.test.js` 的「stop握手超时有界拒绝、终止线程且失败Promise幂等」：用例把超时都压到 200 ms，全量单测负载下终止线程也超时，报 `RSS_SAMPLER_CLEANUP_FAILED`（用例期望 `RSS_SAMPLER_STOP_TIMEOUT`）。该用例与被测脚本本轮没有改动，单独复跑 5 次都通过；登记 B245，在最终提交上重跑 |
+| `f546de58`（第 6 轮修复与文档补记后） | `npm run release-check`（第五次，独立会话启动） | PASS：lint、架构检查（691 个提交）、smoke 通过；单测 10670 项，通过 10666、失败 0、跳过 4；集成脚本 103 个全部通过（合计 4514 项未变：`statement-dual-template-check` 的用例数不进统计表，「七」未回写） |
 
 ## 合并前须人工复核与待办（清单 C5）
 
