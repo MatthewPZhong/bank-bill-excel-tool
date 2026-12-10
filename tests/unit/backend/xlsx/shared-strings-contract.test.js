@@ -164,3 +164,282 @@ test('非 strict 关闭失败后，清理被拒绝时保留文件并重复报告
     assert.equal(fs.existsSync(provider.binPath), true);
   } finally { originalClose(binFd); }
 });
+
+// ---- v3.2.27：落盘改批量读写后的等价性与性能性质 ----
+
+// 独立于实现计算期望的落盘字节：sst.bin 为「4 字节小端长度 + UTF-8 内容」，sst.idx 为「8 字节小端内容偏移 + 4 字节小端长度」。
+function expectedSpill(values) {
+  const bin = [], idx = [];
+  let offset = 0;
+  for (const value of values) {
+    const payload = Buffer.from(value, 'utf8');
+    const prefix = Buffer.alloc(4); prefix.writeUInt32LE(payload.length, 0);
+    const record = Buffer.alloc(12);
+    record.writeBigUInt64LE(BigInt(offset + 4), 0); record.writeUInt32LE(payload.length, 8);
+    bin.push(prefix, payload); idx.push(record);
+    offset += 4 + payload.length;
+  }
+  return { bin: Buffer.concat(bin), idx: Buffer.concat(idx) };
+}
+
+function random(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// 空串、多字节、代理对、接近单元格上限的长串混排；长串足以跨过 256 KiB 的写缓冲与读窗口。
+function mixedValues(count, seed) {
+  const next = random(seed), pieces = ['', 'a', '文本', '😀', 'Zürich', '行\n内\t换行', ' 首尾空格 '];
+  return Array.from({ length: count }, (_, index) => {
+    const pick = next();
+    if (pick < 0.05) return '';
+    if (pick < 0.07) return '长'.repeat(20000 + Math.floor(next() * 12000)) + index;
+    if (pick < 0.12) return 'x'.repeat(Math.floor(next() * 5000));
+    return pieces[Math.floor(next() * pieces.length)] + index + pieces[Math.floor(next() * pieces.length)];
+  });
+}
+
+// 按字符截断，避免把代理对切成两半（孤立代理项落盘后读回为替换字符，往返本就不相等）。
+function clip(value, length) { return Array.from(value).slice(0, length).join(''); }
+
+function countSync(t, name) {
+  const original = fs[name], counter = { calls: 0 };
+  t.mock.method(fs, name, function (...args) { counter.calls += 1; return original.apply(this, args); });
+  return counter;
+}
+
+test('落盘文件与独立计算的期望逐字节相同；保留模式关闭时写出尚在缓冲里的记录', async (t) => {
+  const tempRoot = fixture(t);
+  // 6000 条跨过 4096 条的索引缓冲；孤立代理项确认直接写入缓冲与 Buffer.from 的编码一致。
+  const values = [...mixedValues(6000, 20261209), '长'.repeat(32767), '\ud800孤立代理项', '', '末条'];
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 1, preserveOnClose: true });
+  for (const value of values) provider.append(value);
+  assert.equal(provider.mode, 'disk');
+  assert.equal(provider.count, values.length);
+  await provider.close();
+  const expected = expectedSpill(values);
+  assert.ok(expected.bin.length > 4 * 256 * 1024, '样本须多次写满缓冲');
+  assert.ok(fs.readFileSync(path.join(tempRoot, 'sst.bin')).equals(expected.bin));
+  assert.ok(fs.readFileSync(path.join(tempRoot, 'sst.idx')).equals(expected.idx));
+});
+
+test('先留内存后转落盘的记录与随后追加的记录按原顺序落盘', async (t) => {
+  const tempRoot = fixture(t);
+  const values = mixedValues(300, 7).map((value) => clip(value, 200));
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 4096, preserveOnClose: true });
+  provider.append(values[0]);
+  assert.equal(provider.mode, 'memory');
+  for (const value of values.slice(1)) provider.append(value);
+  assert.equal(provider.mode, 'disk');
+  values.forEach((value, index) => assert.equal(provider.get(index), value));
+  await provider.close();
+  const expected = expectedSpill(values);
+  assert.ok(fs.readFileSync(path.join(tempRoot, 'sst.bin')).equals(expected.bin));
+  assert.ok(fs.readFileSync(path.join(tempRoot, 'sst.idx')).equals(expected.idx));
+});
+
+for (const cache of [{ lruMaxEntries: 3 }, { lruMaxEntries: 64, cacheMaxBytes: 4096 }, {}]) {
+  test(`追加与读取交错、顺序与随机读取的往返一致 ${JSON.stringify(cache)}`, async (t) => {
+    const tempRoot = fixture(t), next = random(42);
+    const values = mixedValues(5000, 99);
+    const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 1, ...cache });
+    values.forEach((value, index) => {
+      provider.append(value);
+      // 刚追加、尚未写出的记录必须立刻读得到；再抽一条更早的记录。
+      if (index % 37 === 0) assert.equal(provider.get(index), value);
+      if (index % 53 === 0) {
+        const earlier = Math.floor(next() * (index + 1));
+        assert.equal(provider.get(earlier), values[earlier]);
+      }
+    });
+    values.forEach((value, index) => assert.equal(provider.get(index), value, `顺序读取 ${index}`));
+    for (let index = values.length - 1; index >= 0; index -= 1) {
+      assert.equal(provider.get(index), values[index], `倒序读取 ${index}`);
+    }
+    for (let round = 0; round < 3000; round += 1) {
+      const index = Math.floor(next() * values.length);
+      assert.equal(provider.get(index), values[index], `随机读取 ${index}`);
+      // 随机读取中夹一小段顺序读取，覆盖窗口的建立、续接与放弃。
+      if (round % 100 === 0) {
+        for (let step = 1; step <= 40 && index + step < values.length; step += 1) {
+          assert.equal(provider.get(index + step), values[index + step]);
+        }
+      }
+    }
+    assert.equal(provider.get(values.length), undefined);
+    assert.ok(provider.cache.size <= (cache.lruMaxEntries || 8192));
+    if (cache.cacheMaxBytes) assert.ok(provider.peakCacheBytes <= cache.cacheMaxBytes);
+    await provider.close();
+    assert.equal(fs.existsSync(tempRoot), false);
+  });
+}
+
+test('系统调用次数有界：批量写出、顺序读取按块预读、随机读取每条至多两次、不保留时关闭不写盘', async (t) => {
+  const tempRoot = fixture(t), total = 20000;
+  const values = Array.from({ length: total }, (_, index) => `商户订单-${index}`);
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 1, lruMaxEntries: 4 });
+  const writes = countSync(t, 'writeSync'), reads = countSync(t, 'readSync');
+  for (const value of values) provider.append(value);
+  // 逐条写出时为 3 × 20000 次；批量写出只在缓冲满时发生。
+  assert.ok(writes.calls <= 8, `追加阶段写盘 ${writes.calls} 次`);
+  assert.equal(reads.calls, 0);
+
+  values.forEach((value, index) => assert.equal(provider.get(index), value));
+  assert.equal(provider.cacheMisses, total);
+  // 剩余缓冲在首次读盘前写出；顺序读取每个预读窗口两次读盘，窗口由 16 条逐次翻倍到 4096 条。
+  assert.ok(writes.calls <= 10, `首次读盘后写盘共 ${writes.calls} 次`);
+  assert.ok(reads.calls <= 40, `顺序读取读盘 ${reads.calls} 次`);
+
+  // 倒序访问不构成顺序读取：每条索引一次、长度前缀与内容合并一次，且不预读。
+  const before = reads.calls, misses = provider.cacheMisses;
+  for (let index = total - 1; index >= total - 2000; index -= 1) assert.equal(provider.get(index), values[index]);
+  const randomMisses = provider.cacheMisses - misses;
+  assert.ok(randomMisses >= 1990);
+  assert.ok(reads.calls - before <= randomMisses * 2, `随机读取 ${randomMisses} 条读盘 ${reads.calls - before} 次`);
+
+  provider.append('关闭前尚未写出');
+  const atClose = writes.calls;
+  await provider.close();
+  assert.equal(writes.calls, atClose, '落盘文件随即删除，关闭时不写出缓冲');
+  assert.equal(fs.existsSync(tempRoot), false);
+});
+
+test('缓存命中只调整最近使用顺序，条数、字节计费与命中统计保持原语义', async (t) => {
+  const charge = (value) => Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2) + 64;
+  const values = ['甲', '乙乙', '丙丙丙', '丁丁丁丁'];
+  const byEntries = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
+  for (const value of values) byEntries.append(value);
+  assert.equal(byEntries.get(0), '甲'); assert.equal(byEntries.get(1), '乙乙');
+  assert.equal(byEntries.get(0), '甲');
+  assert.deepEqual([...byEntries.cache.keys()], [1, 0], '命中后移到最近使用');
+  assert.equal(byEntries.get(2), '丙丙丙');
+  assert.deepEqual([...byEntries.cache.keys()], [0, 2], '淘汰最久未使用的一条');
+  assert.equal(byEntries.get(1), '乙乙');
+  assert.deepEqual([...byEntries.cache.keys()], [2, 1]);
+  assert.deepEqual([byEntries.cacheHits, byEntries.cacheMisses, byEntries.cacheBytes], [1, 4, 0]);
+  await byEntries.close();
+
+  const budget = charge(values[1]) + charge(values[2]);
+  const byBytes = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, cacheMaxBytes: budget });
+  for (const value of values) byBytes.append(value);
+  byBytes.get(1); byBytes.get(2);
+  assert.equal(byBytes.cacheBytes, budget);
+  byBytes.get(1);
+  assert.equal(byBytes.cacheBytes, budget, '命中不改变计费字节数');
+  assert.deepEqual([...byBytes.cache.keys()], [2, 1]);
+  byBytes.get(0);
+  assert.deepEqual([...byBytes.cache.keys()], [1, 0], '超出字节上限时淘汰最久未使用的一条');
+  assert.equal(byBytes.cacheBytes, charge(values[1]) + charge(values[0]));
+  assert.equal(byBytes.peakCacheBytes, budget);
+  assert.deepEqual([byBytes.cacheHits, byBytes.cacheMisses], [1, 3]);
+  await byBytes.close();
+});
+
+for (const limits of [{ lruMaxEntries: 7 }, { lruMaxEntries: 50, cacheMaxBytes: 1500 }, { lruMaxEntries: 300, cacheMaxBytes: 20000 }]) {
+  test(`长序列随机访问下缓存内容与顺序同最近最少使用模型逐步一致 ${JSON.stringify(limits)}`, async (t) => {
+    const charge = (value) => (limits.cacheMaxBytes ? Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2) + 64 : 0);
+    const next = random(2026), values = mixedValues(600, 5).map((value) => clip(value, Math.floor(next() * 120)));
+    const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, ...limits });
+    for (const value of values) provider.append(value);
+    // 参照模型：数组头部最久未使用；命中移到末尾，未命中追加后从头部淘汰到两个上限以内，超过字节上限的单条不入缓存。
+    const model = [];
+    let modelBytes = 0, hits = 0, misses = 0, peak = 0;
+    for (let round = 0; round < 20000; round += 1) {
+      // 八成访问集中在前 60 条以制造命中，其余均匀分布以制造淘汰。
+      const index = next() < 0.8 ? Math.floor(next() * 60) : Math.floor(next() * values.length);
+      assert.equal(provider.get(index), values[index]);
+      const at = model.indexOf(index), bytes = charge(values[index]);
+      if (at >= 0) { hits += 1; model.splice(at, 1); model.push(index); } else {
+        misses += 1;
+        if (!limits.cacheMaxBytes || bytes <= limits.cacheMaxBytes) {
+          model.push(index); modelBytes += bytes;
+          while (model.length > limits.lruMaxEntries || (limits.cacheMaxBytes && modelBytes > limits.cacheMaxBytes)) {
+            modelBytes -= charge(values[model.shift()]);
+          }
+        }
+      }
+      peak = Math.max(peak, modelBytes);
+      if (round % 97 === 0 || round > 19990) assert.deepEqual([...provider.cache.keys()], model, `第 ${round} 次访问后`);
+      assert.equal(provider.cacheBytes, modelBytes);
+    }
+    assert.deepEqual([provider.cacheHits, provider.cacheMisses, provider.peakCacheBytes], [hits, misses, peak]);
+    assert.ok(hits > 1000 && misses > 1000);
+    await provider.close();
+  });
+}
+
+// 落盘文件被外部改动时，报错与逐条读取时相同；顺序（预读窗口）与单条直读两条路径都要覆盖。
+const CORRUPTIONS = [
+  ['索引偏移为 0', /sst\.idx offset 非法/, (p) => fs.writeSync(p.idxFd, Buffer.alloc(8), 0, 8, 5 * 12)],
+  ['索引偏移超出安全范围', /sst\.idx offset 超出安全范围/, (p) => fs.writeSync(p.idxFd, Buffer.alloc(8, 0xff), 0, 8, 5 * 12)],
+  ['索引长度与前缀不一致', /sst\.bin 与 sst\.idx 长度不一致/, (p) => {
+    const length = Buffer.alloc(4); length.writeUInt32LE(3, 0); fs.writeSync(p.idxFd, length, 0, 4, 5 * 12 + 8);
+  }],
+  ['前缀被改写', /sst\.bin 与 sst\.idx 长度不一致/, (p, offsets) => {
+    const length = Buffer.alloc(4); length.writeUInt32LE(1, 0); fs.writeSync(p.binFd, length, 0, 4, offsets[5] - 4);
+  }],
+  ['内容不是有效 UTF-8', /sst\.bin 包含无效 UTF-8 或超长文本/, (p, offsets) => fs.writeSync(p.binFd, Buffer.from([0xff, 0xfe]), 0, 2, offsets[5])],
+  ['内容文件被截断', /sst\.bin (payload|length prefix) 已截断/, (p, offsets) => fs.ftruncateSync(p.binFd, offsets[5] + 2)],
+  ['索引文件被截断', /sst\.idx 已截断/, (p) => fs.ftruncateSync(p.idxFd, 5 * 12 + 6)]
+];
+for (const [name, expected, corrupt] of CORRUPTIONS) {
+  for (const access of ['顺序', '直读']) {
+    test(`落盘文件异常「${name}」经${access}读取报出原有错误`, async (t) => {
+      const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1 });
+      t.after(() => provider.close().catch(() => {}));
+      const values = Array.from({ length: 40 }, (_, index) => `第${index}条文本`), offsets = [];
+      let offset = 0;
+      for (const value of values) {
+        provider.append(value);
+        offsets.push(offset + 4);
+        offset += 4 + Buffer.byteLength(value, 'utf8');
+      }
+      assert.equal(provider.get(0), values[0]);
+      corrupt(provider, offsets);
+      const isExpected = (error) => error instanceof current.PositionSharedStringsError && expected.test(error.message);
+      if (access === '顺序') {
+        for (let index = 1; index < 5; index += 1) assert.equal(provider.get(index), values[index]);
+        assert.throws(() => provider.get(5), isExpected);
+      }
+      assert.throws(() => provider.get(5), isExpected);
+      assert.equal(provider.get(4), values[4]);
+    });
+  }
+}
+
+test('写盘失败在写出缓冲的时点以原错误类型报出；保留模式关闭时写不出必须报错', async (t) => {
+  const original = fs.writeSync;
+  let failing = false;
+  t.mock.method(fs, 'writeSync', function (...args) { return failing ? 0 : original.apply(this, args); });
+  const tempRoot = fixture(t);
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 1 });
+  failing = true;
+  provider.append('尚在缓冲');
+  assert.throws(() => provider.get(0), (error) => error instanceof current.PositionSharedStringsError && /写入不完整/.test(error.message));
+  failing = false;
+  assert.equal(provider.get(0), '尚在缓冲', '写出恢复后数据不丢');
+  await provider.close();
+  assert.equal(fs.existsSync(tempRoot), false);
+
+  for (const strictClose of [false, true]) {
+    const preserved = new current.AdaptiveSharedStringsProvider({
+      tempRoot: path.join(path.dirname(tempRoot), `preserved-${strictClose}`), memoryBudgetBytes: 1, preserveOnClose: true, strictClose
+    });
+    preserved.append('保留');
+    failing = true;
+    let failure;
+    await assert.rejects(preserved.close(), (error) => {
+      failure = error;
+      const cause = strictClose ? error.errors[0] : error;
+      return (!strictClose || error instanceof AggregateError) && /写入不完整/.test(cause.message);
+    });
+    failing = false;
+    await assert.rejects(preserved.close(), (error) => error === failure);
+    assert.equal(preserved.binFd, null);
+  }
+});

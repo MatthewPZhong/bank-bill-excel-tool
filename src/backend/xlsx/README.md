@@ -26,6 +26,8 @@ VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、s
 
 未跨预算不创建 spill。需要 spill 时必须提供非空目录，目录以独占 mkdir 创建，文件以 wx+ 创建并保存 dev/inode；不能接管既存目录、符号链接或其他任务目录。close 先关句柄，再核对登记文件和目录身份，仅 unlink 自有文件、rmdir 空目录；不递归删除。preserveOnClose 和 strictClose 保持不同语义。严格关闭失败保留资源和错误；重复关闭仍返回原错误。rich close 缓存 Promise，按 SST → ZIP 尝试全部关闭并汇总失败，构建失败也沿原链收口。
 
+spill 读写按固定缓冲批量进行（v3.2.27 起，文件格式不变；[spec](../../../changes/v3.2.27/perf/xlsx-sst-spill-batch-io/spec.md)）：追加先进写缓冲，缓冲满或首次读盘前才写出，所以写盘错误在写出的时点报出；顺序读取按块预读，随机读取只读一条。每个落盘实例另占约 0.6 MiB 固定缓冲，不计入 memoryBudgetBytes 与 cacheMaxBytes。不保留的 close 直接丢弃未写出的缓冲；preserveOnClose 的 close 先写出，写不出时报错。
+
 公共 provider 只拥有自己登记的资源。强制 worker terminate 后的任务级回收仍归原任务所有者；不能扫描删除缺少任务归属证明的目录。资源收口不改变既有业务取消重检或真实退出屏障。
 
 ## 兼容入口与迁移
