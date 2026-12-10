@@ -449,6 +449,64 @@ test('两条相邻访问后立即跳走：预读的字节数受上限约束，�
   } finally { await provider.close(); }
 });
 
+test('恰好落在窗口末尾的固定步长跳读不算顺序读取，不扩大预读', async (t) => {
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
+  try {
+    const total = 241 + 256 * 400, text = (index) => `${String(index).padStart(8, '0')}-${'x'.repeat(51)}`;
+    for (let index = 0; index < total; index += 1) provider.append(text(index));
+    for (let index = 0; index <= 240; index += 1) assert.equal(provider.get(index), text(index));
+    const original = fs.readSync;
+    let bytes = 0;
+    t.mock.method(fs, 'readSync', function (...args) {
+      const read = original.apply(this, args);
+      bytes += read;
+      return read;
+    });
+    for (let index = 241; index < total; index += 256) assert.equal(provider.get(index), text(index));
+    // 逐条读取每条 76 字节（索引 12 + 前缀 4 + 内容 60）。第一次跳读紧接刚被顺序读完的窗口，正当续接一段 256 条（约 19 KiB），
+    //   之后的跳读都只读自己这一条；按“落在窗口末尾即扩窗”时 400 次查询读入数 MiB。
+    assert.ok(bytes <= 400 * 76 + 256 * 76, `400 次跳读共读入 ${bytes} 字节`);
+
+    // 跳读之后再逐条顺序读取，照常成批预读。
+    let calls = 0;
+    fs.readSync.mock.mockImplementation(function (...args) { calls += 1; return original.apply(this, args); });
+    for (let index = 1000; index < 5000; index += 1) assert.equal(provider.get(index), text(index));
+    assert.ok(calls < 4000 / 4, `顺序读 4000 条读盘 ${calls} 次`);
+  } finally { await provider.close(); }
+});
+
+test('保留模式下载入失败：收尾不再写出缓冲，报出的仍是已映射的载入错误', async (t) => {
+  const XLSX = require('xlsx');
+  const { openZipWithEntries } = require('../../../../src/backend/xlsx/zip-reader');
+  const { ToolboxXlsxFormatError } = require('../../../../src/backend/xlsx/xlsx-sheet-scanner');
+  const tempRoot = fixture(t), file = path.join(path.dirname(tempRoot), 'source.xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['表头'], ['第一行']]), '数据');
+  XLSX.writeFile(book, file, { bookSST: true });
+  const original = fs.writeSync;
+  let failing = false;
+  t.mock.method(fs, 'writeSync', function (...args) {
+    if (failing) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    return original.apply(this, args);
+  });
+  for (const strictClose of [false, true]) {
+    const root = `${tempRoot}-${strictClose}`;
+    const { zip, entries } = await openZipWithEntries('source.xlsx', file, {});
+    try {
+      failing = true;
+      await assert.rejects(current.loadSharedStringsProvider(zip, entries.get('xl/sharedStrings.xml'),
+        { sourceFile: 'source.xlsx', tempRoot: root, memoryBudgetBytes: 1, preserveOnClose: true, strictClose }),
+      (error) => error instanceof ToolboxXlsxFormatError && error.code === 'TOOLBOX_XLSX_FORMAT_INVALID' && /ENOSPC/.test(error.message),
+      `strictClose=${strictClose}`);
+    } finally {
+      failing = false;
+      await zip.close();
+    }
+    assert.equal(fs.existsSync(root), true, '保留模式不删除落盘目录');
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('预读范围内其他记录读盘出错不影响当前这一条；出错的那一条自己被请求时照常报错', async (t) => {
   const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 2 });
   try {

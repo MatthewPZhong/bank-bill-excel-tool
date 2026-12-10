@@ -126,6 +126,7 @@ class AdaptiveSharedStringsProvider {
     this.windowBinStart = 0;
     this.readAheadRecords = READ_AHEAD_MIN_RECORDS;
     this.readAheadBytes = READ_AHEAD_MIN_BYTES;
+    this.windowServed = 0;
     this.lastDirectIndex = -2;
     this.directIdx = null;
   }
@@ -156,6 +157,11 @@ class AdaptiveSharedStringsProvider {
     this.count = 0;
     for (const value of buffered) this._appendDisk(value);
     this.estimatedMemoryBytes = 0;
+  }
+
+  _discardPendingWrites() {
+    this.binWriteLength = 0;
+    this.idxWriteLength = 0;
   }
 
   // 记录先进写缓冲，缓冲满才写出；文件内容与逐条写出时逐字节相同。
@@ -335,6 +341,7 @@ class AdaptiveSharedStringsProvider {
       this.windowBin = Buffer.allocUnsafe(SPILL_BIN_BUFFER_BYTES);
     }
     this.windowCount = 0;
+    this.windowServed = 0;
     const wanted = Math.min(this.readAheadRecords, this.count - index);
     if (!this._readFully(this.idxFd, this.windowIdx, wanted * INDEX_RECORD_BYTES, index * INDEX_RECORD_BYTES)) {
       return false;
@@ -362,6 +369,7 @@ class AdaptiveSharedStringsProvider {
   }
 
   _readWindowed(index) {
+    this.windowServed += 1;
     const at = (index - this.windowFirst) * INDEX_RECORD_BYTES;
     const length = this.windowIdx.readUInt32LE(at + 8);
     const start = indexedOffset(this.windowIdx, at) - this.windowBinStart;
@@ -410,8 +418,10 @@ class AdaptiveSharedStringsProvider {
     if (inWindow >= 0 && inWindow < this.windowCount) {
       value = this._readWindowed(index);
     } else {
-      // 只有顺序访问才预读：紧接上一次直读时从最小段（16 条且 4 KiB）开始，紧接窗口末尾说明上一段确实被读完，条数与字节上限各加倍。
-      const continuesWindow = this.windowCount > 0 && inWindow === this.windowCount;
+      // 只有顺序访问才预读：紧接上一次直读时从最小段（16 条且 4 KiB）开始；紧接窗口末尾、且上一窗口至少一半的记录确实被取用过，
+      //   才算顺序读取并把条数与字节上限各加倍。只是恰好落在窗口末尾的跳读按随机读取处理。
+      const continuesWindow = this.windowCount > 0 && inWindow === this.windowCount &&
+        this.windowServed * 2 >= this.windowCount;
       let filled = false;
       if (continuesWindow || index === this.lastDirectIndex + 1) {
         this.readAheadRecords = continuesWindow
@@ -540,6 +550,8 @@ async function loadSharedStringsProvider(zip, entry, options = {}) {
     });
     return provider;
   } catch (error) {
+    // 载入已失败，落盘内容本就不完整：收尾时不再写出剩余缓冲，免得同一故障再报一次、盖住已映射的载入错误。
+    provider._discardPendingWrites();
     try { await provider.close(); }
     catch (closeError) {
       if (options.strictClose === true) throw new AggregateError([error, closeError], 'SST 读取失败且关闭未确认', { cause: error });
