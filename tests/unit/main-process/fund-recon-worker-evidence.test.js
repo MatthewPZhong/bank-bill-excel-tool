@@ -374,6 +374,17 @@ test('v3.2.27：退款回填日期差额边界为超大整数时不阻断快照�
   assert.deepEqual(result.warnings.map((w) => w.code), ['refund-backfill-invalid-s4-tolerance']);
   assert.match(result.warnings[0].message, /配置无效（"10000000000000000"）/);
 
+  // 超出 double 范围的写法（1e400）解析为 Infinity：同样改写为文本，不阻断快照（release/v3.2.27 集成审查第 1 轮 P3）
+  for (const [text, expected] of [['1e400', 'Infinity'], ['-1e400', '-Infinity']]) {
+    const harness = providerHarness({ scenarios: [refundScenario(JSON.parse(text))] });
+    const infinite = harness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
+    try {
+      assert.equal(infinite.scenarios[0].config.s4ToleranceDays, expected, text);
+    } finally {
+      infinite.close();
+    }
+  }
+
   for (const kept of [30, 1.5, '30']) {
     const harness = providerHarness({ scenarios: [refundScenario(kept)] });
     const normal = harness.provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });

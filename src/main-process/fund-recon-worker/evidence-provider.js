@@ -67,9 +67,10 @@ function detailedScenarios(db) {
   }).filter(Boolean);
 }
 
-// v3.2.27：退款回填 S4 日期差额边界（config.s4ToleranceDays）若是超出安全整数范围的整数（界面只能存 0–999，
-//   只可能来自手改数据库），下方场景快照的 canonical JSON 校验会拒绝整批运行。进入快照前把这一字段改写为原值文本：
-//   引擎只认 number，文本即无效值，worker 与主路径同样按默认 21 天运行并在错误报告提示配置无效。
+// v3.2.27：退款回填 S4 日期差额边界（config.s4ToleranceDays）若是超出安全整数范围的整数，或超出 double 范围的写法
+//   （1e400 解析为 Infinity；界面只能存 0–999，只可能来自手改数据库），下方场景快照的 canonical JSON 校验会拒绝整批运行。
+//   进入快照前把这一字段改写为原值文本：引擎只认 number，文本即无效值，worker 与主路径同样按默认 21 天运行
+//   并在错误报告提示配置无效。
 //   只改写这一字段，不放宽通用快照校验；识别口径同编排器 R5 场景4 分桶。
 function normalizeUnsafeRefundS4Tolerance(scenario) {
   const config = scenario && scenario.config;
@@ -78,7 +79,7 @@ function normalizeUnsafeRefundS4Tolerance(scenario) {
     return scenario;
   }
   const raw = config.s4ToleranceDays;
-  if (typeof raw !== 'number' || !Number.isInteger(raw) || Number.isSafeInteger(raw)) return scenario;
+  if (typeof raw !== 'number' || (Number.isFinite(raw) && (!Number.isInteger(raw) || Number.isSafeInteger(raw)))) return scenario;
   return { ...scenario, config: { ...config, s4ToleranceDays: String(raw) } };
 }
 

@@ -12,7 +12,7 @@
 //   ⑧ 余额校验模式不读入这类模板的文件；模板包写 v14，导出再导入后类型与校验余额列还在
 //   ⑨ 活动日志里的核对结论不写账号、金额、文件名与模板名
 //   ⑩ Billflow 自动化：三份文件一个任务，发生额不一致时照常交付，核对结论写进任务记录
-//   ⑪ 缺上一日余额：先要求补录（这一次不核对），补录后重新生成时核对
+//   ⑪ 缺上一日余额：先要求补录（这一次不核对），补录后重新生成时核对；同批另一渠道不出余额时，补录后照常给出它的结论
 //   比对规则本身的边界由 tests/unit/main-process/dual-template-check.test.js 覆盖。
 //
 // 用法：node scripts/integration/statement-dual-template-check.js
@@ -86,9 +86,9 @@ function parent() {
     return filePath;
   }
   const map = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: mappedField ? [mappedField] : [] });
-  const plainMappings = () => [
+  const plainMappings = (balance = '通过发生额计算') => [
     map('BillDate', '交易日期'), map('MerchantId', '账号'), map('Currency', '币种'),
-    map('Credit Amount', '收入'), map('Debit Amount', '支出'), map('Balance', '通过发生额计算')
+    map('Credit Amount', '收入'), map('Debit Amount', '支出'), map('Balance', balance)
   ];
   const fullMappings = (extra = []) => [
     map('BillDate', '交易日期'), map('MerchantId', CURRENCY_ONLY), map('Currency', '币种'),
@@ -98,17 +98,17 @@ function parent() {
   let database = null;
   const groups = {};
   // 支出、收入两个子模板在父进程里建好；全量子模板只建模板，映射与类型由真实应用的保存入口写入（走保存校验）
-  function defineGroup(key, { dual = true } = {}) {
+  function defineGroup(key, { dual = true, balance } = {}) {
     const name = `${key}行-上海`;
     const create = (kind, suffix) => database.upsertTemplate({
       name: `${name}${suffix}`, sourceFileName: `${name}${suffix}.xlsx`, headers: headersOf(key, kind)
     });
     const out = create('出', '');
-    const channelId = database.saveMappings(out.id, plainMappings(), [], [], undefined, null, {
+    const channelId = database.saveMappings(out.id, plainMappings(balance), [], [], undefined, null, {
       channelAssignment: { mode: 'create' }
     }).channelAssignment.channelId;
     const income = create('入', '-收入');
-    database.saveMappings(income.id, plainMappings(), [], [], undefined, null, { channelAssignment: { mode: 'join', channelId } });
+    database.saveMappings(income.id, plainMappings(balance), [], [], undefined, null, { channelAssignment: { mode: 'join', channelId } });
     const all = dual ? create('全', '-全量') : null;
     groups[key] = { name, channelId, outId: out.id, incomeId: income.id, fullId: all ? all.id : null, fullName: all ? all.name : '' };
     return groups[key];
@@ -262,6 +262,16 @@ function parent() {
     // ⑪ 余额管理里没有上一日余额：导入后先补录
     dualGroup('癸', null);
     steps.push({ id: 'manualSeed', files: three('癸'), balance: { merchantId: ACCOUNT, currency: 'USD', billDate: D30, endBalance: 1000 } });
+    // ⑪ 同批另一渠道（酉）有明细+余额账单模板、本次只导入两个不出余额的子模板：补录戌的余额后只重算余额，酉的结论不能丢
+    //   （release/v3.2.27 集成审查第 1 轮 P2）
+    const noBalanceGroup = defineGroup('酉', { balance: '无' });
+    fullTemplates.push({ key: '酉', templateId: noBalanceGroup.fullId, channelId: noBalanceGroup.channelId });
+    dualGroup('戌', null);
+    steps.push({
+      id: 'manualSeedOther',
+      files: three('戌').concat([writeSource('酉', '出', OUT), writeSource('酉', '入', INCOME)]),
+      balance: { merchantId: ACCOUNT, currency: 'USD', billDate: D30, endBalance: 1000 }
+    });
 
     // ⑩ Billflow：一个任务三份明细文件，银行文件比收入文件多一笔 7 的入账
     const automationGroup = dualGroup('壬');
@@ -476,6 +486,12 @@ function parent() {
     check(!/余额校验：/.test(of('manualSeedFirst').message || ''), '⑪ 要求补录的这一次不带核对结论', of('manualSeedFirst').message);
     equal(of('manualSeed').status, 'success', '⑪ 补录后生成成功');
     check(/余额校验：1 个账户、1 天发生额与余额一致/.test(of('manualSeed').message), '⑪ 补录后重新生成时核对', of('manualSeed').message);
+    equal(of('manualSeedOtherFirst').status, 'manual-balance-required', '⑪ 两个渠道同批、其中一个缺上一日余额：先要求补录');
+    equal(of('manualSeedOther').status, 'success', '⑪ 两个渠道同批：补录后生成成功');
+    check(/余额校验：1 个账户、1 天发生额与余额一致/.test(of('manualSeedOther').message), '⑪ 补录的渠道照常核对',
+      of('manualSeedOther').message);
+    check(of('manualSeedOther').message.includes('余额校验：本次导入不含明细+余额账单模板的文件，未核对'),
+      '⑪ 同批不出余额的渠道：补录后仍给出它的结论', of('manualSeedOther').message);
     equal(seedsOf('癸'), [[D30, 1000, '人工录入'], [D01, 1100, '通过发生额计算']], '⑪ 补录的余额与算出的余额');
 
     // ⑩ Billflow 自动化

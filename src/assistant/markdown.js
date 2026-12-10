@@ -428,7 +428,31 @@
       let cursor = labelEnd + 2;
       while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
       if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
-      if (source[cursor] === '<') return null;
+      // 尖括号写法 ![图](<地址>)：地址到 > 为止，中间不能换行或再出现 <（CommonMark）。> 到了、右括号还没到时同样按图片算
+      //   （release/v3.2.27 集成审查第 1 轮 P2）；扫描在下一个 < 处停下，整体仍是线性的
+      if (source[cursor] === '<') {
+        const startAngleHref = cursor + 1;
+        cursor = startAngleHref;
+        while (cursor < stop) {
+          const char = source[cursor];
+          if (char === '\\' && PUNCTUATION.test(source[cursor + 1] || '')) {
+            cursor += 2;
+            continue;
+          }
+          if (char === '>' || char === '<' || char === '\n' || char === '\r') break;
+          cursor += 1;
+        }
+        if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
+        if (source[cursor] !== '>') return null;
+        const angleHrefLength = cursor - startAngleHref;
+        cursor += 1;
+        while (cursor < stop && (source[cursor] === ' ' || source[cursor] === '\t')) cursor += 1;
+        if (cursor >= stop) return { labelStart: index + 1, labelEnd, end: stop };
+        if (angleHrefLength > MAX_LINK_DESTINATION) {
+          return { labelStart: index + 1, labelEnd, end: source[cursor] === ')' ? cursor + 1 : cursor };
+        }
+        return null;
+      }
       const startHref = cursor;
       let parens = 0;
       while (cursor < stop) {

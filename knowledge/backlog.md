@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B242（P3 · 已知问题）存档【变更地址】：所选路径的上级被外部改指时，首次写入前的复核看不出
+
+- **来源**：2026-12-09 `release/v3.2.27` 集成审查第 1 轮 Codex P3（`feat/archive-storage-change-dialog`，`src/main-process/archive-center/storage-root-manager.js` `_startMigration` 首次写入目标前的 `_assertSelectedDirectory`；spec `changes/v3.2.27/feat/archive-storage-change-dialog/spec.md` §接口「change-storage-location」）
+- **影响**：`changeStorageLocation` 已把目标换成选择时解析出的真实路径，首次写入前复核的是这个真实目录本身、不是弹窗显示的原始路径。所选路径的上级是符号链接或目录联接、且外部程序在确认后的等待期间把它改指别处时，旧真实目录仍在就能通过复核，存档迁到一个已不能经所选地址访问的位置（数据不丢，位置与用户看到的不一致）。只在外部并发改指上级链接时出现
+- **关闭条件**：把原始所选路径一并传到首次写入前的复核，重新解析后比较 realpath 与 dev/ino，不一致时按选择凭证约定停止迁移；补单测（上级链接在等待期间改指）
+- **目标版本**：未定
+
 ### B241（P4 · 顺延）明细+余额账单的自动核对：首版不做的范围
 
 - **来源**：2026-12-09 `feat/statement-dual-template-check`（`changes/v3.2.27/feat/statement-dual-template-check/spec.md` §4 非目标）。首版只做“一次导入里的同渠道文件互相核对”

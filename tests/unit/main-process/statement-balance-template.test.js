@@ -485,9 +485,10 @@ test('明细+余额账单：银行文件登记超过上限时，被挤掉的路�
 
 test('明细+余额账单：导入时经大账号确认改写了账号的文件另行记下（银行文件重读到的仍是原账号，不核对）；重新读取时清掉', () => {
   const dualTemplateAssignedSourceFiles = new Set();
+  const dualTemplateSourceFiles = new Map();
   const shared = {
     TEMPLATE_TYPES, normalizeTemplateType, normalizeCell, path: require('node:path'),
-    dualTemplateSourceFiles: new Map(), dualTemplateEvictedSourceFiles: new Set(), dualTemplateAssignedSourceFiles,
+    dualTemplateSourceFiles, dualTemplateEvictedSourceFiles: new Set(), dualTemplateAssignedSourceFiles,
     DUAL_TEMPLATE_SOURCE_FILE_LIMIT: 1000, DUAL_TEMPLATE_EVICTED_SOURCE_FILE_LIMIT: 20000
   };
   const { noteBigAccountAssignedSourceFiles, rememberDualTemplateSourceFile } = loadMainFunctions(
@@ -495,6 +496,11 @@ test('明细+余额账单：导入时经大账号确认改写了账号的文件�
   );
   const file = (name) => require('node:path').resolve('/tmp/dual', name);
   const entry = (name, ...pairs) => ({ filePath: file(name), detailRows: [['BillDate', 'MerchantId', 'Currency'], ...pairs.map((pair) => ['2026-12-01', ...pair])] });
+  // 只有按明细+余额账单模板读取的银行文件会被核对用到（release/v3.2.27 集成审查第 1 轮 P2）：其他明细不比较、不记下
+  const dual = { id: 1, templateType: TEMPLATE_TYPES.detailBalance };
+  ['bank', 'plain', 'same', 'swap'].forEach((name) => rememberDualTemplateSourceFile(file(name), dual));
+  noteBigAccountAssignedSourceFiles([entry('other', ['BANK-A', 'USD'])], [entry('other', ['CLR-A', 'USD'])]);
+  assert.deepEqual([...dualTemplateAssignedSourceFiles], [], '不是银行文件：改写了账号也不记下');
   noteBigAccountAssignedSourceFiles(
     [entry('bank', ['BANK-A', 'USD']), entry('plain', ['', 'USD']), entry('same', ['ACC', 'USD'], ['ACC', 'EUR'])],
     // 分配后只保留被选中的块：行可以变少，账号 + 币种没有新的即未改写

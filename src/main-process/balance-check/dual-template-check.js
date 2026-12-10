@@ -147,7 +147,10 @@ function summarizeRows(rows, { exportedOnly }) {
     const hasBalance = !exportedOnly && normalizeCell(balanceRaw) !== '';
     // 行里有读不出的单元格：发生额、余额都无法确认（收入是 #N/A 时读出来是空白，这一行看上去没有发生额）
     const unverified = normalizeCell(cell(row, unverifiedIndex)) !== '';
-    if (!hasAmount && !hasBalance && !unverified) continue;
+    // 银行侧收支都为 0、余额为空的行：不计入当天的交易，但账号、币种、日期都有时账户照样登记——明细在这个账户上的交易按
+    //   「银行当天无交易」比对，不当成不在银行文件中的账户（release/v3.2.27 集成审查第 1 轮 P2）
+    const accountOnly = !hasAmount && !hasBalance && !unverified;
+    if (accountOnly && exportedOnly) continue;
 
     const merchantId = normalizeCell(cell(row, merchantIndex));
     const currency = normalizeCell(cell(row, currencyIndex));
@@ -175,6 +178,7 @@ function summarizeRows(rows, { exportedOnly }) {
 
     const key = accountKeyOf(merchantId, currency);
     if (!accounts.has(key)) accounts.set(key, { merchantId, currency, days: new Map() });
+    if (accountOnly) continue;
     const account = accounts.get(key);
     if (!account.days.has(dateLabel)) account.days.set(dateLabel, emptyDay());
     const day = account.days.get(dateLabel);

@@ -52,7 +52,9 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | --- | --- |
 | `578ac5cd` | E13-G 覆盖报告按 `check-background-execution-manifest.js --write` 更新 `src/main.js`、`task-policy-registry.js` 的文件摘要 |
 | `aa00b3a5` | 架构策略历史补登 5 条（见上） |
-| 本记录所在提交 | backlog 编号重排，新建发布记录 |
+| `7cd645ab` | backlog 编号重排，新建发布记录 |
+| `f71b36f7` | `release-check` 回写 `rules/integration-test-policy.md`「七」（集成用例合计 4514） |
+| Codex 第 1 轮修复提交 | 见下方「Codex 审查 → 第 1 轮」 |
 
 ## 验证记录
 
@@ -62,6 +64,8 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | 同上 | `node scripts/check-architecture.js` | 补登前 FAIL（25 条 `ARCH-POLICY-HISTORY`），补登后 PASS（检查 680 个提交） |
 | 同上 | `node scripts/check-background-execution-manifest.js` | 摘要漂移 FAIL；`--write` 后 PASS：222/222 surfaces、39 legacy pairs |
 | 同上 | `npm run test:unit` | 622 个文件、10646 个用例，5 个失败，都因为 release 工作树里没有 `node_modules`：E13-G 独立 gate 的子进程报 `Cannot find module 'xlsx'`；R3.2.3 / R3.2.4 历史证据复验 stat `node_modules` 失败；Windows 构建合同读不到 `app-builder-lib` 的 NSIS 模板（2 条）。和其他工作树一样补建指向主仓库 `node_modules` 的软链接后，这 4 个测试文件重跑 18 个用例：16 通过、2 跳过（只在 Windows 上跑）、0 失败 |
+| `7cd645ab` | `npm run release-check`（第一次） | 单测进行中整个进程树被中断，没有任何报错输出、也没有残留进程；推测是会话回合结束时后台任务被结束，与代码无关 |
+| `7cd645ab` | `npm run release-check`（第二次，独立会话启动） | PASS：lint、架构检查（683 个提交）、smoke 通过；单测 622 个文件 10646 项，通过 10642、失败 0、跳过 4；集成脚本 103 个、4514 项全部通过，回写 `rules/integration-test-policy.md`「七」（提交 `f71b36f7`） |
 
 ## 合并前须人工复核与待办（清单 C5）
 
@@ -72,4 +76,19 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 
 ## Codex 审查
 
-（进行中）
+用 `codex review -` 读入审查说明（基线 `5b810633`，即 v3.2.26 正式标签对应的提交）。评级：P1 为普通文件或正常操作就会触发的资金错误、数据丢失、崩溃、安全问题或主流程不可用；只在刻意构造的文件、外部并发或多重读写故障下出现的，最高记 P3。已登记的 B208–B241 与已拍板的决定不重报。
+
+### 第 1 轮（基于 `f71b36f7`）：P1 1 条、P2 5 条、P3 2 条
+
+| 级别 | 模块 | 问题 | 核实 | 处理 |
+| --- | --- | --- | --- | --- |
+| P1 ⚠️ 资金口径 | 明细+余额账单 | 银行文件按校验余额列另读逐格标记时，没有把账号、币种源单元格上的「编码无法识别」计入无法确认的行：Windows 西欧编码的 `ACC-é`、`ACC-è` 都读成 `ACC-�`，同币种、同日、同金额时跨账户报「一致」 | 成立：新单测在修复前得到 `[]`，确认读取层已把账号读成替换字符 | `file-service.js` 银行文件读取：映射到 MerchantId、Currency 的源列（含逻辑取值的候补列、拆分行的币种列）有这种标记时整行记无法确认，所在 账号 + 币种 + 日期 整天记「无法核对」，与余额校验模式同一口径；附言等核对不用的列不连累整行。报错文件的说明补上这一原因。单测 `tests/unit/backend/file-service/dual-template-bank-identity-marks.test.js` |
+| P2 | 明细+余额账单 | 按文件名映射同批两个渠道、另一渠道要补录余额时，补录后只重算余额（不写明细），本渠道不出余额即被提前返回跳过；首次生成的结论又随待补录的结果暂缓，最终提示里丢失 | 成立：集成脚本新增 ⑪ 的两渠道场景，撤掉修复时只剩补录渠道的结论 | 生成回调另收到 `includeDetail` / `includeBalance`，只重算余额的路径本组不出余额也照常核对。集成 `statement-dual-template-check.js` ⑪ |
+| P2 | 明细+余额账单 | 银行文件里账号、币种、日期都有，但收支都为 0、余额为空的行在登记账户之前就被跳过：只有这种行的账户被报成「不在银行文件中，未核对」，而不是「银行当天无交易，不一致」 | 成立：新单测修复前失败 | 这种行照样登记账户，不计笔数、不单独成为核对日；缺日期的照旧不登记。单测 `dual-template-check.test.js` |
+| P2 | 存档【变更地址】 | 发出 `done` 之后还要异步收尾（关联删除），期间迁移 promise 仍在，`getMigrationState` 按「首个进度未发出」改报为准备中；成功收尾不再发进度事件，迁移中刷新后重开的弹窗按钮一直禁用 | 成立：新单测在 `after-migration-done` 注入点读到 `running/prepared` | 改为记下本次迁移是否已发出进度事件（迁移开始时清零），不按快照状态推断。单测 `archive-storage-root-migration.test.js`（含上一次 `done` 快照还在时，下一次迁移等待期间仍报准备中） |
+| P2 | 明细+余额账单（性能） | 大账号确认后，普通模板的明细也逐源行建改写索引（10 万行约 54 MiB），没有核对者会用 | 成立 | 只为登记过的银行文件建索引。单测 `statement-balance-template.test.js` 补「不是银行文件不记下」 |
+| P2 | AI助手浮窗 | 尖括号写法的图片地址 `![图](<地址>)`：流式未到 `>`、或尖括号里是超长内嵌地址时，地址当正文显示 | 成立：新单测修复前失败 | 未完成图片的识别补上尖括号写法（`>` 到了、右括号还没到同样按图片）；扫描在下一个 `<` 处停下，仍是线性的。单测 `markdown.test.js` |
+| P3 | 存档【变更地址】 | 所选路径的上级是符号链接、且外部程序在等待期间改指时，首次写入前的复核看的是旧真实目录 | 外部并发才会出现 | 不修，登记 backlog B242 |
+| P3 | 退款回填 | 场景 JSON 里 `s4ToleranceDays: 1e400` 解析为 Infinity，快照的 canonical JSON 校验整批中止（需手改数据库） | 成立：新单测修复前报 `CANONICAL_JSON_VALUE_INVALID` | 非有限值同样改写为原值文本，交引擎按无效配置回退 21 天并写报告。单测 `fund-recon-worker-evidence.test.js` |
+
+修复后验证：`npm run lint` PASS；`node scripts/check-architecture.js` PASS；`node scripts/check-background-execution-manifest.js` 摘要漂移，`--write` 后 PASS（222/222）；受影响的 85 个单测文件 1928 项全部通过；集成脚本 `statement-dual-template-check`（87 项）、`statement-balance-check`、`statement-balance-gap`、`statement-balance-review-fixes`、`statement-currency-big-account`、`refund-backfill-s4-tolerance`、`ai-assistant-pipeline`、`archive-center-default-retention`、`archive-center-module-retention` 全部通过。spec `changes/v3.2.27/feat/statement-dual-template-check/spec.md` 同步第 5 条与账户口径，偏离表加 V22。

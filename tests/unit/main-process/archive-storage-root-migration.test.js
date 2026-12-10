@@ -539,6 +539,47 @@ test('【保存】缺少目标或给相对路径时直接拒绝，不申请维�
   }
 });
 
+// release/v3.2.27 集成审查第 1 轮 P2：发出 done 之后、关联删除收尾完成之前（迁移 promise 仍在），重开的【变更地址】弹窗读到的
+//   快照须是 done，不能按“首个进度未发出”改报为准备中（成功收尾不再发进度事件，弹窗按钮会一直禁用）
+test('迁移发出 done 后收尾期间快照仍为 done；下一次迁移首个进度发出前报告准备中', async () => {
+  let fixture = null;
+  const statesAfterDone = [];
+  let releaseWait = null;
+  let gateWait = false;
+  const current = await createFixture({
+    faultInjector(event) {
+      if (event === 'after-migration-done') statesAfterDone.push(fixture.manager.getMigrationState());
+    },
+    waitForArchiveOperations: () => (gateWait ? new Promise((resolve) => { releaseWait = resolve; }) : Promise.resolve())
+  });
+  fixture = current;
+  try {
+    await current.manager.initialize();
+    fs.mkdirSync(current.targetRoot, { recursive: true });
+    const result = await current.manager.changeStorageLocation(current.targetRoot);
+    assert.equal(result.status, 'success', JSON.stringify(result));
+    assert.deepEqual(statesAfterDone.map((state) => [state.status, state.phase]), [['done', 'done']]);
+    assert.equal(current.manager.getMigrationState().status, 'done');
+
+    // 上一次迁移的 done 快照还在：下一次迁移等待在途操作（首个进度未发出）时按准备中报告
+    gateWait = true;
+    const nextRoot = path.join(path.dirname(current.targetRoot), 'next-root');
+    fs.mkdirSync(nextRoot, { recursive: true });
+    const pending = current.manager.changeStorageLocation(nextRoot);
+    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    const preparing = current.manager.getMigrationState();
+    assert.deepEqual([preparing.status, preparing.phase], ['running', 'prepared']);
+    releaseWait();
+    assert.equal((await pending).status, 'success');
+    assert.equal(current.manager.getMigrationState().status, 'done');
+  } finally {
+    current.close();
+  }
+});
+
 test('正常迁移只流式复制 canonical，目标重新 materialize 并原子切 setting/delegate', async () => {
   const current = await createFixture();
   try {

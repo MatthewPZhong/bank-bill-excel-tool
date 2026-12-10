@@ -678,7 +678,7 @@ function createStatementGenerationHelpers(deps) {
     }
 
     if (typeof afterStatementFilesGenerated === 'function') {
-      afterStatementFilesGenerated({ config, preparedBatch, scope, result });
+      afterStatementFilesGenerated({ config, preparedBatch, scope, result, includeDetail, includeBalance });
     }
     return result;
   }

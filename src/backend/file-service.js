@@ -2679,6 +2679,14 @@ function buildMappedRows({
     const unreadableRowNumbers = [];
     const headerRowNumber = Number.isInteger(rowNumbers[0]) ? rowNumbers[0] : 0;
     const rowByNumber = new Map(rows.slice(1).map((row, index) => [rowNumbers[index + 1], row]));
+    // 账号、币种的源列（含逻辑取值的候补列、拆分行自己的币种列）里编码有损的单元格：不同账号会读成同一串替换字符
+    //   （Windows 西欧编码的 ACC-é、ACC-è 都读成 ACC-�），两边相同也不能证明是同一账户，整行按读不出处理，与余额校验模式
+    //   同一口径（release/v3.2.27 集成审查第 1 轮 P1 ⚠️ 资金口径）。核对不用的列（如附言）有损不连累整行
+    const identityColumnIndexes = new Set([
+      ...balanceStatementPlanIndexes(balanceStatementSourcePlan(mappingByField && mappingByField.MerchantId)),
+      ...balanceStatementPlanIndexes(balanceStatementSourcePlan(mappingByField && mappingByField.Currency)),
+      ...billSplitRows.map((splitRow) => sourceIndexByField.get(normalizeCell(splitRow.currencySourceField)))
+    ].filter((index) => Number.isInteger(index)));
     (rawSourceTextMarks instanceof Map ? rawSourceTextMarks : new Map()).forEach((rowMarks, rowNumber) => {
       if (!(rowMarks instanceof Map) || !Number.isInteger(rowNumber) || rowNumber <= headerRowNumber) return;
       const row = rowByNumber.get(rowNumber);
@@ -2689,7 +2697,8 @@ function buildMappedRows({
         const blank = !row || normalizeCell(row[index]) === '';
         // 文本型工作簿里按原文标记为公式、又不是已解包的文本常量（=1+2）：值无法确认
         const textFormula = Boolean(textInferredValues) && mark.unknownValue === '公式' && !mark.excelTextConstant;
-        if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula) {
+        const lossyIdentity = mark.unknownValue === '编码无法识别' && identityColumnIndexes.has(index);
+        if (mark.excelError !== undefined || (blank && mark.unknownFormula !== undefined) || textFormula || lossyIdentity) {
           unreadableRowNumbers.push(rowNumber);
           break;
         }

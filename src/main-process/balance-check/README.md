@@ -53,7 +53,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 | --- | --- |
 | `dual-template-check.js` | 纯逻辑：按 账号 + 币种（大写）+ 日期 汇总两边的收入、支出与笔数并比较，发生额一致的再比余额；结论转成生成提示。不读写文件与数据库 |
 | `src/main.js` `rememberDualTemplateSourceFile` | `buildMappedRowsForFile` 读文件时登记“这份文件按哪个明细+余额账单模板读取”（内存，不跨重启） |
-| `src/main.js` `runStatementDualTemplateCheck` | 生成完成后的回调（`statement-generation.js` `generateStatementFiles` 末尾的 `afterStatementFilesGenerated`，唯一调用点）：找出本批里登记过的文件，不过滤地重读，调用纯逻辑，把结论追加到 `result.warnings` |
+| `src/main.js` `runStatementDualTemplateCheck` | 生成完成后的回调（`statement-generation.js` `generateStatementFiles` 末尾的 `afterStatementFilesGenerated`，唯一调用点；回调另收到本次的 `includeDetail` / `includeBalance`，补录余额等之后只重算余额时，本组不出余额也照常核对）：找出本批里登记过的文件，不过滤地重读，调用纯逻辑，把结论追加到 `result.warnings` |
 
 口径（资金相关，须人工复核的项见 spec §5）：
 

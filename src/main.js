@@ -13570,6 +13570,12 @@ function noteBigAccountAssignedSourceFiles(originalEntries, assignedEntries) {
     const filePath = normalizeCell(entry && entry.filePath);
     if (!filePath) return;
     const key = path.resolve(filePath);
+    // 只有按明细+余额账单模板读取的银行文件会被核对用到：其他明细不建逐源行的索引（10 万行约占 50 MiB，release/v3.2.27
+    //   集成审查第 1 轮 P2）。登记已被挤掉的银行文件另有「无法确认」的路径，同样不用
+    if (!dualTemplateSourceFiles.has(key)) {
+      dualTemplateAssignedSourceFiles.delete(key);
+      return;
+    }
     const before = describe(originalByPath.get(key));
     const after = describe(entry);
     const rewritten = [...after.pairs].some((pair) => !before.pairs.has(pair))
@@ -13741,17 +13747,22 @@ function describeDualTemplateBankFileGaps(rows, inputFilePath) {
     detailLines.push(`银行文件「${fileName}」${listRows(backfillSkipped)}因跨 Sheet 回填未能回填而跳过（原因见本次导入的回填提示），没有参与核对`);
   }
   if (unreadableRows.length) {
-    detailLines.push(`银行文件「${fileName}」${listRows(unreadableRows)}有 Excel 错误值（如 #N/A）或没有计算结果的公式，读出来是空白，`
-      + '无法确认这些行的发生额、账号或日期；请在 Excel 里修正这些单元格后重新导入');
+    // 账号、币种的文字编码无法识别（显示为 �）的行同在这里（release/v3.2.27 集成审查第 1 轮 P1）
+    detailLines.push(`银行文件「${fileName}」${listRows(unreadableRows)}有 Excel 错误值（如 #N/A）、没有计算结果的公式（读出来是空白），`
+      + '或账号、币种里有无法识别的文字（显示为 �），无法确认这些行的发生额、账号或日期；请修正这些单元格'
+      + '（文字无法识别时把文件另存为 UTF-8 编码或 xlsx）后重新导入');
   }
   return { detailLines };
 }
 
-function runStatementDualTemplateCheck({ config, preparedBatch, scope, result }) {
+function runStatementDualTemplateCheck({ config, preparedBatch, scope, result, includeDetail = true, includeBalance = null }) {
   if (!result || !Array.isArray(result.warnings)) return;
   try {
     // 【导出全部】的重新生成不核对：各次导入时已核对过（spec A3）
-    if (scope === 'all' || (!result.detail && !result.balance)) return;
+    // 补录余额、确认断档等之后只重算余额（不写明细）：本组不出余额时同样核对。同批另一渠道待补录时，本组首次生成的结论
+    //   随待补录的结果暂缓、不会展示，最终结果只带重算的提示（release/v3.2.27 集成审查第 1 轮 P2）
+    const balanceOnlyRegeneration = includeDetail === false && includeBalance === true;
+    if (scope === 'all' || (!result.detail && !result.balance && !balanceOnlyRegeneration)) return;
     const channelId = Number(config && config.template && config.template.channelId || 0);
     if (!channelId) return;
     if (result.warnings.some((warning) => warning && DUAL_TEMPLATE_CHECK_PENDING_WARNING_TYPES.has(warning.type))) return;
@@ -13824,7 +13835,7 @@ function runStatementDualTemplateCheck({ config, preparedBatch, scope, result })
     const bankFileNotes = fileGapLines.length ? [{
       summary: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认，未核对这部分`,
       detailLines: fileGapLines.flat(),
-      logLine: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认（汇总行之后、工作表范围之外、回填跳过的行、错误值）`
+      logLine: `${fileGapLines.length} 份银行文件有内容没有读取或无法确认（汇总行之后、工作表范围之外、回填跳过的行、错误值或编码无法识别）`
     }] : [];
 
     // 本次写出了余额账单时才比余额：余额管理与余额附加值按本渠道的输出名取（与生成同一口径）

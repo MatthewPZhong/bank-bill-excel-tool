@@ -281,6 +281,23 @@ test('银行文件某天只有余额、收支为 0，明细也没有这一天：
   assert.deepEqual(detailOnly.items.map((item) => [item.billDate, item.status]), [['2026-12-02', 'detail-only']]);
 });
 
+// release/v3.2.27 集成审查第 1 轮 P2：银行文件列出了账户（账号、币种、日期都有），只是收支都为 0、余额为空——账户仍在银行文件里，
+//   明细在它上面的交易按「银行当天无交易」记不一致，不当成不在银行文件中的账户；这种行不计笔数，也不单独成为核对日
+test('银行文件里只有收支为 0、余额为空的行的账户：仍算在银行文件里，明细的交易记不一致', () => {
+  const zeroOnly = runDualTemplateCheck({
+    bankRows: rows(row('ACC1', 'USD', '2026-12-01', '0', '0')),
+    detailRows: rows(row('ACC1', 'USD', '2026-12-01', '10'))
+  });
+  assert.deepEqual(zeroOnly.items.map((item) => [item.billDate, item.status, item.bank.count]), [['2026-12-01', 'detail-only', 0]]);
+  assert.deepEqual([zeroOnly.uncheckedDetailAccounts, zeroOnly.summary.amountMismatchedDays], [[], 1]);
+  // 明细也没有这个账户的交易：没有核对日，不报不一致
+  const bothEmpty = runDualTemplateCheck({ bankRows: rows(row('ACC1', 'USD', '2026-12-01', '', '')), detailRows: rows(row('ACC2', 'USD', '2026-12-01', '5')) });
+  assert.deepEqual([bothEmpty.items, bothEmpty.uncheckedDetailAccounts.map((account) => account.merchantId)], [[], ['ACC2']]);
+  // 缺日期的这种行不能说明银行文件覆盖了这个账户：照旧算不在银行文件中
+  const withoutDate = runDualTemplateCheck({ bankRows: rows(row('ACC1', 'USD', '', '0', '0')), detailRows: rows(row('ACC1', 'USD', '2026-12-01', '10')) });
+  assert.deepEqual([withoutDate.items, withoutDate.uncheckedDetailAccounts.length, withoutDate.summary.amountMismatchedDays], [[], 1, 0]);
+});
+
 test('只有一边有这一天的交易：即使那一边当天收支相互冲正、合计为 0，也记不一致（Codex 第 2 轮 P1）', () => {
   const offsetting = [row('ACC1', 'USD', '2026-12-01', '100'), row('ACC1', 'USD', '2026-12-01', '-100')];
   const next = row('ACC1', 'USD', '2026-12-02', '10');

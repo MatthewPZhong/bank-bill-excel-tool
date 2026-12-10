@@ -324,6 +324,27 @@ test('行内：图片地址超长（如内嵌的 data: 图片）或还没写完�
   assert.ok(Date.now() - started < 3000);
 });
 
+// release/v3.2.27 集成审查第 1 轮 P2：尖括号写法的图片地址 ![图](<地址>) 同样只显示替代文字
+test('行内：尖括号写法的图片地址超长或还没写完时，同样只显示替代文字', () => {
+  const longHref = `data:image/png;base64,${'A'.repeat(3000)}`;
+  assert.deepEqual(parseInline(`见![结构图](<${longHref}>)后文`), [
+    { type: 'text', text: '见' }, { type: 'image', alt: '结构图', href: '' }, { type: 'text', text: '后文' }
+  ]);
+  // 流式出字：右尖括号还没到；右尖括号到了、右括号还没到
+  for (const partial of ['看图：![结构图](<', '看图：![结构图](<https://example.com/a', `看图：![结构图](<${longHref}`,
+    '看图：![结构图](<https://example.com/a>']) {
+    assert.deepEqual(parseInline(partial), [{ type: 'text', text: '看图：' }, { type: 'image', alt: '结构图', href: '' }], partial.slice(0, 40));
+  }
+  // 完整的照常识别；尖括号里换行、又出现 < 的不是合法地址，照旧当文字
+  assert.deepEqual(parseInline('![图](<https://example.org/a>)'), [{ type: 'image', alt: '图', href: 'https://example.org/a' }]);
+  assert.deepEqual(parseInline('![图](<a<b>) 后'), [{ type: 'text', text: '![图](<a<b>) 后' }]);
+  assert.equal(parseInline('![图](<a\nb>) 后').some((token) => token.type === 'image'), false);
+  const started = Date.now();
+  parseInline('![a](<'.repeat(50000));
+  parseInline(`![a](<${'x'.repeat(100000)}`.repeat(3));
+  assert.ok(Date.now() - started < 3000);
+});
+
 // ---- 建节点 ----
 
 test('渲染：段落换行用 <br>；链接只显示文字与浅色地址、不可点击；图片只显示替代文字；不建白名单外的标签', () => {

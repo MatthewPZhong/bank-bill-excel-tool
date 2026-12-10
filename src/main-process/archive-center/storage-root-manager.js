@@ -339,6 +339,8 @@ class ArchiveStorageRootManager {
       lastErrorCode: ''
     };
     this.publicMigration = { status: 'idle', phase: '', processed: 0, total: 0 };
+    // 本次迁移是否已发出进度事件（迁移开始时清零）
+    this.migrationProgressEmitted = false;
   }
 
   getCurrentRoot() {
@@ -352,9 +354,9 @@ class ArchiveStorageRootManager {
       : null;
     // 迁移已开始但首个进度事件未发出（等待在途存档操作、校验源文件）时，快照仍可能是上次的 idle/done；
     //   此时按“正在准备迁移”报告，供迁移中刷新后重开的【变更地址】弹窗判断不可关闭。
-    if (this.migrationPromise
-        && this.publicMigration.status !== 'running'
-        && this.publicMigration.phase !== 'cleanup-pending') {
+    //   按本次是否已发出进度判断，不按快照状态推断：发出 done 之后还要收尾（关联删除），期间迁移 promise 仍在，
+    //   不能把已发出的 done 改报为准备中（release/v3.2.27 集成审查第 1 轮 P2）
+    if (this.migrationPromise && !this.migrationProgressEmitted) {
       return { status: 'running', phase: 'prepared', processed: 0, total: 0, materialization };
     }
     return { ...this.publicMigration, materialization };
@@ -667,6 +669,7 @@ class ArchiveStorageRootManager {
   }
 
   _emitProgress(phase, processed = 0, total = 0, status = 'running') {
+    this.migrationProgressEmitted = true;
     this.publicMigration = {
       status,
       phase,
@@ -1557,6 +1560,7 @@ class ArchiveStorageRootManager {
       ? sourceService.pauseBackgroundMaterialization()
       : Promise.resolve();
     const ownershipStopped = this.pauseBackgroundOwnershipScan();
+    this.migrationProgressEmitted = false;
     this.migrationPromise = (async () => {
       try {
         await this.waitForArchiveOperations();
