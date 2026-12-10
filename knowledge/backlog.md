@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B245（P3 · 已知问题）单测 `vcc-review-performance-rss-sampler` 的「stop握手超时有界拒绝、终止线程且失败Promise幂等」在全量单测负载下偶发失败
+
+- **来源**：2026-12-10 `release/v3.2.27` 第四次 `npm run release-check`（`4057291f`，记录见 `changes/v3.2.27/release.md`「验证记录」）：该用例报 `RSS_SAMPLER_CLEANUP_FAILED`（停止握手超时之后，终止线程也超时），用例期望 `RSS_SAMPLER_STOP_TIMEOUT`。用例与 `scripts/vcc-financial-op/performance-rss-sampler.js` 自 v3.2.26 起没有改动，单独复跑 5 次都通过
+- **影响**：用例的 `quickTimeouts` 把采样器的所有超时（含终止线程的 2 秒）都压到 200 ms，全量单测并发、机器负载高时，终止卡在 `Atomics.wait` 的线程会超过 200 ms，`release-check` 随之失败，需人工判断后重跑；与业务代码无关（同类：B76、B91、B207）
+- **关闭条件**：用例只压缩停止握手的超时、终止线程保留足够的超时（或断言接受停止超时之后的清理失败并核对其 cause），之后全量单测多次不再复现
+- **目标版本**：未定
+
 ### B244（P3 · 已知问题）明细+余额账单的自动核对：跨 Sheet 回填的日期按主表空格的标记判断，看不到来源格的原文问题
 
 - **来源**：2026-12-10 `release/v3.2.27` 集成审查第 6 轮 Codex P3（`src/backend/file-service.js` rawSourceTextField 段的 `valuePlans` 逐格判断；取证读取只读目标 Sheet）
