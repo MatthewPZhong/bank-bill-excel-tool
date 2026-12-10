@@ -227,3 +227,24 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 | 同上 | Codex 自动审查（PR 创建时触发） | 完成，没有发现问题 |
 
 本节与 B246 随后单独提交，只改 `changes/v3.2.27/release.md` 与 `knowledge/backlog.md`；合并前以 PR 新 head 的 Windows CI 为准。
+
+## 合并、标签与发布（清单 E–F）
+
+时间均为 PST。
+
+| 项目 | 结果 |
+| --- | --- |
+| PR CI | `d1b2c495`（run 48574179658，2026-12-10 06:57–07:17）与 `e207a001`（run 48579366632，07:21–07:40）各 11 项（静态、单测 6 片、集成 2 片、`smoke-test`、`build`）全部通过 |
+| 评审 | PR #269 06:57 创建（非 draft），Codex 自动审查在 `d1b2c495` 上完成（07:02），没有发现问题；`e207a001` 只改发布记录与 backlog，没有再触发审查；无评审对话，PR 为 `CLEAN` |
+| 合并 | PR #269 以 merge commit 合并（2026-12-10 07:41），`M` = `71c9d9ae6e1a2e87d310e1a149307bd4db3b1d97`，父提交 `5b810633`、`e207a001`；合并时指定 PR 头为 `e207a001`，合并前核对远端 main 仍为基线 `5b810633`；合并后 `origin/main` = `M`，`M` 中版本号为 3.2.27，代码树与 `e207a001` 相同（`da460c7e`） |
+| main CI | `M`（main push，run 48583538459，07:41–08:02）11 项全部通过 |
+| 正式标签 | 附注标签 `v3.2.27`（对象 `ec8b88fe2a9b2cee077522f47702cfeca49af07d`）→ `71c9d9ae`，08:03 推送；推送前核对远端 main 仍为 `M`、本地与远端均无该标签，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程 | run 48587795557，标签推送后触发（08:03）；`production-release` 审批：用户 2026-12-10 授权后经 `gh` 批准（08:03）；21 个步骤全部成功（08:03–08:59，含审批等待）。Windows 上 `release-check`：lint、架构检查（695 个提交）、smoke 通过；单测 10670 个用例，10615 通过、55 跳过、0 失败；集成 103 个脚本、4514 项全部通过；之后的启动进程语义、打包内容、后台执行 canary、更新产物与已发布 Release 回读均通过 |
+| Release | [v3.2.27](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.27)，2026-12-10 08:59 发布，非 draft、非 prerelease，为 Latest |
+| 产物 | `bank-bill-excel-tool-setup-3.2.27.exe`（107101417 字节）、`bank-bill-excel-tool-setup-3.2.27.exe.blockmap`（111830）、`bank-bill-excel-tool-portable-3.2.27.exe`（106604488）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.27`，`path` 与 `files[0].url` 均为安装包，`size` 与安装包附件一致；本机下载安装包重算 SHA512（base64）与 `latest.yml` 一致，sha256 与 GitHub 附件摘要一致（`77da0d86…cb7a`）；`latest.yml` 本身的 sha256 与附件摘要一致（`484e6202…5d38`） |
+| 未做 | Windows 实机安装、升级与各模块验收（B240、B208、B215、B218、B224）；明细+余额账单用脱敏真实账单走一遍（B238）；WorkBuddy 真实联调（B214）；均在发布后进行 |
+
+## 结论
+
+v3.2.27 已发布并完成自动核验：明细+余额账单自动核对、AI助手浮窗迭代、存档中心【变更地址】、退款回填 S4 日期差额边界、动态背景跟随（开关默认不启用）、XLSX 共享字符串落盘批量读写、工具箱按行拆分 CSV 直写随本版发出。合并前人工复核：明细+余额账单资金口径复核通过，⑤⑥ 按现状接受，余下用脱敏真实账单走一遍（B238）；退款 S4 首次调大天数前复核（B236）。发布后待补 B238、B240、B208、B214、B215、B218、B224；顺延至 v3.2.28 的见上「遗留项处置」。release 集成与发版阶段新登记 B242–B246（已知问题：审查未修的 P3 三条、本机全量单测偶发失败两条）。
