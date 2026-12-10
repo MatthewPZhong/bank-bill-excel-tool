@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B246（P3 · 已知问题）单测 `toolbox-row-split` 的「样式 LRU 多次淘汰后从 SQLite 重载保持一致，缓存始终受获批字节限制」在本机全量 `release-check` 负载下偶发 `EXECUTION_SYSTEM_MEMORY_PRESSURE`
+
+- **来源**：2026-12-10 `release/v3.2.27` 第六次 `npm run release-check`（`d1b2c495`，记录见 `changes/v3.2.27/release.md`「发版 → 验证（发版候选）」）：该用例报「系统可用内存已降至安全余量以下，本阶段已停止」。v3.2.24 发版时（`da5802ce`）同一文件也出现过一次（`changes/v3.2.24/release.md`）。该用例与 `src/main-process/toolbox-row-split/cache.js` 本轮没有改动（本轮只改了同一文件里的 shutdown 用例），单独复跑该文件 3 次都通过，同一提交第七次 `release-check` 通过
+- **影响**：用例经 `cache.js` 的资源检查读真实的 `os.freemem()`，低于 `min(64 MiB, systemReserveBytes / 4)` 即按生产的内存保护停止；全量单测并发、本机（macOS）同时开着其他程序时，空闲内存会短暂低于这条线，`release-check` 随之失败，需人工判断后重跑。内存保护本身按设计生效，与业务代码无关（同类：B245）
+- **关闭条件**：用例给资源检查注入可控的系统余量（不读真实 `os.freemem()`），之后全量单测多次不再复现
+- **目标版本**：未定
+
 ### B245（P3 · 已知问题）单测 `vcc-review-performance-rss-sampler` 的「stop握手超时有界拒绝、终止线程且失败Promise幂等」在全量单测负载下偶发失败
 
 - **来源**：2026-12-10 `release/v3.2.27` 第四次 `npm run release-check`（`4057291f`，记录见 `changes/v3.2.27/release.md`「验证记录」）：该用例报 `RSS_SAMPLER_CLEANUP_FAILED`（停止握手超时之后，终止线程也超时），用例期望 `RSS_SAMPLER_STOP_TIMEOUT`。用例与 `scripts/vcc-financial-op/performance-rss-sampler.js` 自 v3.2.26 起没有改动，单独复跑 5 次都通过

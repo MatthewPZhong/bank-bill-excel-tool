@@ -215,3 +215,15 @@ statement-dual 与 xlsx-sst（B231–B233）、toolbox（B234）撞号：toolbox
 - **退款 S4（B236）**：默认与老库仍为 21 天，结果不变，不挡本版；首次调大天数前用真实脱敏退款样本复核。
 - **B235**：顺延至 v3.2.28。
 - **Windows 实机验收**：B240 与 B208、B215、B218、B224 在发布后的 Windows 安装包上进行。
+
+### 验证（发版候选）
+
+| 时间点 | 命令 / 检查 | 结果 |
+| --- | --- | --- |
+| 升版与发布文档后（提交前） | 发布文档相关的 10 个单测文件 | 第一次 1 项失败：`tests/unit/vcc-financial-op-release-docs.test.js` 要求用户手册保留 v3.1.13 的原文「不再显示“存储统计”、文件总大小、运行次数和最新批次」，改写存档中心段落时删掉了；补一句 v3.1.13 至 v3.2.26 的「存档设置」页说明后 107/107 通过，随 `d1b2c495` 提交 |
+| `d1b2c495` | `npm run release-check`（第六次，独立会话启动） | FAIL：lint、架构检查（693 个提交）、smoke 通过；单测 10670 项，通过 10665、失败 1、跳过 4，集成测试因此没有运行。失败的是 `tests/unit/main-process/toolbox-row-split.test.js` 的「样式 LRU 多次淘汰后从 SQLite 重载保持一致，缓存始终受获批字节限制」，报 `EXECUTION_SYSTEM_MEMORY_PRESSURE`（系统空闲内存低于安全余量）。该用例本轮未改，单独复跑该文件 3 次都通过（23/23），登记 B246 |
+| `d1b2c495` | `npm run release-check`（第七次，独立会话启动） | PASS：lint、架构检查（693 个提交）、smoke 通过；单测 10670 项，通过 10666、失败 0、跳过 4；集成脚本 103 个、4514 项全部通过（「七」未回写） |
+| PR #269 首次推送（`d1b2c495`） | Windows CI [run 48574179658](https://github.com/MatthewPZhong/bank-bill-excel-tool/actions/runs/48574179658) | PASS：11 项全部通过（release-check-static、release-check-unit 6 片、release-check-integration 2 片、smoke-test、build） |
+| 同上 | Codex 自动审查（PR 创建时触发） | 完成，没有发现问题 |
+
+本节与 B246 随后单独提交，只改 `changes/v3.2.27/release.md` 与 `knowledge/backlog.md`；合并前以 PR 新 head 的 Windows CI 为准。
