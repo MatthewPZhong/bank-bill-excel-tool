@@ -89,7 +89,8 @@
 
 - 等价性：整份样本上新旧实现的 `sst.bin`（164,469,920 字节）、`sst.idx` 与逐条读出的全部 5,448,495 条字符串的 SHA-256 三项相同，缓存命中 / 未命中计数相同；多文件与按行拆分各份行数之和等于源行数 495,000。
 - 单测：`tests/unit/backend/xlsx/shared-strings-contract.test.js` 由 8 条扩到 41 条（含三轮外部审查后补的 8 条）。把最终测试集放到基线 `5b810633` 的实现上运行：34 条通过、7 条失败。失败的 7 条分两类——有意改变的行为 2 条（「系统调用次数有界」「写盘失败在写出缓冲的时点报出」）；断言新实现特有状态或读盘次数的 5 条（淘汰迭代器、预读窗口取值、成对跳读与固定步长跳读的读盘次数、载入结束时写缓冲为空），它们在基线上失败不代表字符串内容不同。落盘字节等价、往返、缓存语义与模型对照、7 种损坏 × 两条读取路径的报错等行为等价用例在新旧实现上都通过。
-- 自动检查：`npm run lint` 通过；`npm run test:unit` 10497 通过、0 失败、4 跳过；单独运行 15 个集成脚本（`shared-xlsx-boundary`、`toolbox-low-memory-foundation` / `-complete`、`toolbox-large-file-stream`、`toolbox-split-read-compatibility` / `-export-worker` / `-csv-scope`、`template-resources-save-as` / `-versions`、6 个 `vcc-financial-op-*`）全部通过。未运行 `npm run test:integration` 与 `npm run release-check`（留到 PR-ready）。
+- 自动检查：`npm run lint` 通过；`npm run test:unit` 10497 通过、0 失败、4 跳过；单独运行 15 个集成脚本（`shared-xlsx-boundary`、`toolbox-low-memory-foundation` / `-complete`、`toolbox-large-file-stream`、`toolbox-split-read-compatibility` / `-export-worker` / `-csv-scope`、`template-resources-save-as` / `-versions`、6 个 `vcc-financial-op-*`）全部通过。
+- 完整本地门禁：四轮外部审查的修复完成后（实现停在 `c716e439`，其后只改文档），在 `21ed3cc0` 上运行 `npm run release-check` 通过——lint、架构检查、smoke；单测 10505 通过、0 失败、4 跳过；101 个集成脚本 4459 条全部通过（`shared-xlsx-boundary` 49 → 56）。集成清单的回写单独提交。
 - VCC 财务OP校验的样本：合成的「VCC充值清退明细」49 列、48 万行、152 MB、385 万条不重复共享字符串；真实应用内经 `vccFinancialOp.pickFiles` → `importFiles` 走完识别与导入，基线与分支各三轮，每轮都导入 480,000 行、界面最长卡顿不到 0.1 秒。主进程常驻内存峰值在 0.9–1.05 GB 之间，前两轮分支偏高、调换先后顺序的第三轮基线偏高，是先后顺序造成的波动，与改动无关。
 - 该模块读取共享字符串用 64 MiB 预算（不受内存档门禁）。同一份样本只打开共享字符串：落盘（64 MiB 预算）载入 1.1 秒、读完 1.1 秒、堆 112 MB；全部留内存载入 0.9 秒、读完 0.4 秒、堆 541 MB。放宽这个预算每次最多省约 1 秒，多占约 430 MB，不值得调。
 - 改动后读取阶段已快于「共享字符串全部留在内存」的 18.5 秒（后者受垃圾回收拖累），所以为这一步再放宽内存额度没有收益。
