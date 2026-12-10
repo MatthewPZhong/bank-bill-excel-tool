@@ -70,16 +70,13 @@ describe('退款订单回填设置：日期差额边界', () => {
     assert.match(source, /const REFUND_S4_TOLERANCE_MAX_DAYS = 999;/);
   });
 
-  test('保存时先校验天数再发任何保存请求，并与模糊匹配开关同次浅合并写入', () => {
+  test('保存时先校验天数，再发任何保存请求', () => {
+    // 浅合并写入的实际参数由 scripts/renderer-lifecycle/fixtures/refund-backfill-settings.js 点击保存后断言。
     const saveBody = dialogBody.slice(dialogBody.indexOf('[data-action="save"]\').addEventListener'));
     const validateAt = saveBody.indexOf("'日期差额边界必须是 0–999 的整数'");
     assert.ok(validateAt > 0, '应有天数校验提示');
     assert.ok(validateAt < saveBody.indexOf('scenarioCommands.scenarios.setApplicableChannels('), '校验在写适用渠道之前');
     assert.ok(validateAt < saveBody.indexOf('scenarioCommands.scenarios.update('), '校验在写场景之前');
-    assert.match(
-      saveBody,
-      /if\s*\(isRefundScenario\s*&&\s*bankPaymentSerialFuzzyMatchEnabled\s*!==\s*null\)\s*\{\s*updateFields\.config\s*=\s*\{\s*\.\.\.\(cachedConfig\s*\|\|\s*\{\}\)\s*\};\s*updateFields\.config\.bankPaymentSerialFuzzyMatchEnabled\s*=\s*bankPaymentSerialFuzzyMatchEnabled;\s*if\s*\(refundS4ToleranceDays\s*!==\s*null\)\s*updateFields\.config\.s4ToleranceDays\s*=\s*refundS4ToleranceDays;/
-    );
   });
 
   test('渲染端默认值与范围和主进程常量一致', () => {

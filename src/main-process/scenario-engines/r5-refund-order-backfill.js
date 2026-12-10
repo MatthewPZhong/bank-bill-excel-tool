@@ -817,10 +817,11 @@ function runBankPaymentSerialFuzzyFallback(options) {
 }
 
 // v3.2.27：S4 日期窗上限解析（场景 config.s4ToleranceDays）。
-//   缺失（undefined/null）→ 默认 21；number 整数且 ∈ [min,max] → 取值；其余（字符串/小数/越界/NaN）→ 默认 21 + invalid。
+//   缺键（undefined，老库）→ 默认 21；number 整数且 ∈ [min,max] → 取值；
+//   其余（显式 null / 字符串 / 小数 / 越界 / NaN）→ 默认 21 + invalid（进错误报告，提示重新保存）。
 //   只认 number 类型：UI 保存写数字；字符串等异常来源（如手改库/旧包导入）不静默转换，按无效提示重新保存。
 function resolveS4ToleranceDays(raw) {
-  if (raw === undefined || raw === null) return { days: M.s4.toleranceDays, invalid: false };
+  if (raw === undefined) return { days: M.s4.toleranceDays, invalid: false };
   if (typeof raw === 'number' && Number.isInteger(raw)
     && raw >= M.s4.minToleranceDays && raw <= M.s4.maxToleranceDays) {
     return { days: raw, invalid: false };

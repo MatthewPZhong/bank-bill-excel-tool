@@ -1849,7 +1849,8 @@
             <div class="builtin-fixed-refund-tolerance-group">
               <span class="builtin-fixed-channel-label">银行 BillDate 比退款 valueDate日期差额边界</span>
               <input class="scenario-config-input scenario-config-input-narrow builtin-fixed-priority-input"
-                type="number" min="0" max="999" step="1" data-field="refund-s4-tolerance-days" value="21">
+                type="number" min="0" max="999" step="1" data-field="refund-s4-tolerance-days" value="21"
+                aria-label="银行 BillDate 比退款 valueDate日期差额边界（天）">
               <span class="builtin-fixed-channel-label">天</span>
             </div>
             <label class="builtin-fixed-payment-check">

@@ -611,9 +611,9 @@ test.describe('v3.2.27：S4 日期差额边界可配置', () => {
     .map((x) => x['报错/提示信息']);
   const invalidWarnings = (res) => res.warnings.filter((w) => w.code === 'refund-backfill-invalid-s4-tolerance');
 
-  test('resolveS4ToleranceDays：缺省 21；0–999 整数取值；其余回退 21 并标记无效', () => {
+  test('resolveS4ToleranceDays：缺键 21；0–999 整数取值；显式 null 等其余回退 21 并标记无效', () => {
     assert.deepEqual(E.resolveS4ToleranceDays(undefined), { days: 21, invalid: false });
-    assert.deepEqual(E.resolveS4ToleranceDays(null), { days: 21, invalid: false });
+    assert.deepEqual(E.resolveS4ToleranceDays(null), { days: 21, invalid: true }, '显式 null 不等同于老库缺键');
     for (const v of [0, 1, 21, 30, 999]) {
       assert.deepEqual(E.resolveS4ToleranceDays(v), { days: v, invalid: false }, `合法值 ${v}`);
     }
@@ -651,7 +651,7 @@ test.describe('v3.2.27：S4 日期差额边界可配置', () => {
   });
 
   test('配置无效：按 21 天处理并产生一条配置无效提示（含原值与允许范围）', () => {
-    for (const bad of [-1, 1000, 1.5, '30', 'abc']) {
+    for (const bad of [null, -1, 1000, 1.5, '30', 'abc']) {
       const hit = s4Case(21, { s4ToleranceDays: bad });
       assert.equal(hit.backfillRows.length, 1, `无效值 ${JSON.stringify(bad)} 按 21：差 21 天命中`);
       const miss = s4Case(22, { s4ToleranceDays: bad });
@@ -661,7 +661,36 @@ test.describe('v3.2.27：S4 日期差额边界可配置', () => {
       assert.equal(warnings[0].rowId, null);
       assert.ok(warnings[0].message.includes('已按默认 21 天处理'));
       assert.ok(warnings[0].message.includes('0–999'));
+      assert.ok(warnings[0].message.includes(`配置无效（${typeof bad === 'string' ? `"${bad}"` : JSON.stringify(bad)}）`), '提示含原值');
     }
+  });
+
+  test('自定义窗口 + 银行打款流水号模糊匹配兜底：S4 报错组的退款单仍被锁定，不进兜底', () => {
+    // 一张金额 100 的退款单；两条同账号同币种银行行：第一条金额 100、晚 1 天、无流水号；第二条金额 101、流水号吻合。
+    const caseRows = () => ({
+      banks: [
+        bank({ _rowId: 'b-s4', BillDate: billDateAfter(1), 'Debit Amount': 100 }),
+        bank({ _rowId: 'b-fz', BillDate: billDateAfter(1), 'Debit Amount': 101, CustomerRef: 'PAY-FZ' })
+      ],
+      refunds: [refund({ '流水号': 'SN-FZ', 'valueDate': '2026-06-10', '银行打款流水号': 'PAY-FZ' })]
+    });
+    const fuzzyOn = { bankPaymentSerialFuzzyMatchEnabled: true };
+
+    const zero = caseRows();
+    const resZero = run(zero.banks, zero.refunds, [], { ...fuzzyOn, s4ToleranceDays: 0 });
+    assert.equal(resZero.backfillRows.length, 0, 'N=0：无 SUCCESS 行');
+    const infos = resZero.unmatchedRows.map((x) => [x['Debit Amount'], x['结果类型'], x['报错/提示信息']]);
+    assert.deepEqual(infos, [
+      [100, RESULT_ERROR, '【报错】S4 金额币种已关联但银行账单日期早于退款提交日期或差异 >0 天，请人工介入'],
+      [101, RESULT_NOTICE, '【提示】未能关联到任何退款订单']
+    ], 'N=0：第一条 S4 报错，第二条仍未命中（被锁定的退款单不进兜底）');
+
+    const wide = caseRows();
+    const resWide = run(wide.banks, wide.refunds, [], { ...fuzzyOn, s4ToleranceDays: 21 });
+    assert.deepEqual(resWide.backfillRows.map((r) => [r['退款单号'], r['Debit Amount'], r['命中类型'], r['匹配命中详情']]),
+      [['SN-FZ', 100, HIT_TYPE_FUZZY, S4_DETAIL_TEXT]], 'N=21：仅第一条经 S4 回填');
+    assert.deepEqual(resWide.unmatchedRows.map((x) => [x['Debit Amount'], x['结果类型']]), [[101, RESULT_NOTICE]],
+      'N=21：第二条兜底抢不到已被 S4 消费的退款单，仍为提示');
   });
 
   test('上限只影响 S4：精准层命中不受日期差影响（差 61 天仍按流水号精准命中）', () => {

@@ -125,9 +125,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         writes: rf.writes().length,
         error: rf.q('[data-role="refund-s4-tolerance-error"]').hidden ? null : rf.q('[data-role="refund-s4-tolerance-error"]').textContent,
         stillOpen: !!rf.q('[data-role="refund-fuzzy-row"]'),
+        draft: rf.q('input[data-field="refund-s4-tolerance-days"]').value,
         title: rf.q('[data-role="manager-title"]').textContent
       })`);
-      assert.deepEqual(state, { writes: 0, error: '日期差额边界必须是 0–999 的整数', stillOpen: true, title: '退款订单回填设置' }, `输入 ${JSON.stringify(bad)}`);
+      assert.deepEqual(state, { writes: 0, error: '日期差额边界必须是 0–999 的整数', stillOpen: true, draft: bad, title: '退款订单回填设置' }, `输入 ${JSON.stringify(bad)}`);
     }
     // 修改输入即清除提示；改输入本身不落库。
     await js(`(() => { const input = rf.q('input[data-field="refund-s4-tolerance-days"]'); input.value = '30';
