@@ -61,7 +61,7 @@ function mapFile(filePath, overrides = {}) {
     },
     expectedSourceHeaders: HEADER,
     currencyMappings: CURRENCY_MAPPINGS,
-    currencyBigAccountMapping: { templateName: '招商银行-上海', pairs: PAIRS },
+    currencyBigAccountMapping: { templateName: 'SCB-GB', pairs: PAIRS },
     ...overrides
   });
 }
@@ -96,12 +96,12 @@ test('币种只认代码与精确名称：包含式模糊命中（人民币离�
   ]);
 
   assert.throws(() => mapFile(filePath, {
-    currencyBigAccountMapping: { templateName: '招商银行-上海', pairs: [...PAIRS, { currency: 'CNY', merchantId: 'NET-CNY' }] }
+    currencyBigAccountMapping: { templateName: 'SCB-GB', pairs: [...PAIRS, { currency: 'CNY', merchantId: 'NET-CNY' }] }
   }), (error) => {
     assert.equal(error.code, CURRENCY_BIG_ACCOUNT_UNMAPPED);
     assert.deepEqual(error.detailLines, [
-      '模板「招商银行-上海」文件「fuzzy.xlsx」币种「人民币离岸」：第 3 行',
-      '模板「招商银行-上海」文件「fuzzy.xlsx」币种「美元结算」：第 4 行'
+      '模板「SCB-GB」文件「fuzzy.xlsx」币种「人民币离岸」：第 3 行',
+      '模板「SCB-GB」文件「fuzzy.xlsx」币种「美元结算」：第 4 行'
     ]);
     return true;
   });
@@ -135,8 +135,8 @@ test('会输出的行币种为空或未维护时整批阻断，列出模板、�
     assert.match(error.message, /有 3 行明细的币种为空或未在【映射管理】中维护大账号/);
     assert.match(error.message, /未生成任何文件/);
     assert.deepEqual(error.detailLines, [
-      '模板「招商银行-上海」文件「kbank.xlsx」币种「（空）」：第 4 行',
-      '模板「招商银行-上海」文件「kbank.xlsx」币种「GBP」：第 5、6 行'
+      '模板「SCB-GB」文件「kbank.xlsx」币种「（空）」：第 4 行',
+      '模板「SCB-GB」文件「kbank.xlsx」币种「GBP」：第 5、6 行'
     ]);
     return true;
   });
@@ -171,7 +171,7 @@ test('拆分 / 合并明细账单：按每条拆分行的币种回填，同一�
 
   assert.throws(() => mapFile(filePath, options), (error) => {
     assert.equal(error.code, CURRENCY_BIG_ACCOUNT_UNMAPPED);
-    assert.deepEqual(error.detailLines, ['模板「招商银行-上海」文件「split.xlsx」币种「GBP」：第 3 行']);
+    assert.deepEqual(error.detailLines, ['模板「SCB-GB」文件「split.xlsx」币种「GBP」：第 3 行']);
     return true;
   });
 
@@ -207,9 +207,9 @@ test('多份文件的问题汇总成一次报错，其他错误照常立即抛�
       assert.equal(error.code, CURRENCY_BIG_ACCOUNT_UNMAPPED);
       assert.match(error.message, /有 3 行明细.*（涉及 2 个文件）/);
       assert.deepEqual(error.detailLines, [
-        '模板「招商银行-上海」文件「a.xlsx」币种「GBP」：第 2 行',
-        '模板「招商银行-上海」文件「c.xlsx」币种「JPY」：第 2 行',
-        '模板「招商银行-上海」文件「c.xlsx」币种「（空）」：第 3 行'
+        '模板「SCB-GB」文件「a.xlsx」币种「GBP」：第 2 行',
+        '模板「SCB-GB」文件「c.xlsx」币种「JPY」：第 2 行',
+        '模板「SCB-GB」文件「c.xlsx」币种「（空）」：第 3 行'
       ]);
       return true;
     }

@@ -34,7 +34,7 @@ const ROW = {
 test('余额查询：按银行、账户、币种、日期；自动结转的记录不算', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'single-date-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const base = { merchantId: 'A', currency: 'USD', endBalance: 1, templateName: '测试银行-上海' };
+  const base = { merchantId: 'A', currency: 'USD', endBalance: 1, templateName: '测试银行-GB' };
   writeBalanceSeedRecords(root, '测试银行', [
     { ...base, billDate: '2026-11-30', generationMethod: '人工补录' },
     { ...base, billDate: '2026-12-01', generationMethod: '通过发生额计算', carryForward: true }
@@ -98,7 +98,7 @@ test('余额文件里账户号写成 JSON 数字：按原文读，不认到另�
   assert.deepEqual([ask('9007199254740992'), ask('9007199254740993'), ask('123456')], [false, true, true]);
   const previous = (merchantId) => findPreviousBalanceSeed(root, { bankName: '测试银行', merchantId, currency: 'USD', beforeBillDate: '2026-12-02' });
   assert.deepEqual([previous('9007199254740992'), previous('9007199254740993').endBalance], [null, 1]);
-  upsertBalanceSeedRecord(root, { templateName: '测试银行-上海', merchantId: 'B', currency: 'USD', billDate: '2026-12-01', endBalance: 5 });
+  upsertBalanceSeedRecord(root, { templateName: '测试银行-GB', merchantId: 'B', currency: 'USD', billDate: '2026-12-01', endBalance: 5 });
   assert.deepEqual(readBalanceSeedRecords(root, '测试银行').map((record) => record.merchantId).sort(), ['123456', '9007199254740993', 'B']);
   assert.equal(createBalanceDayLookup(root)({ bankName: '测试银行', merchantId: '9007199254740992', currency: 'USD', billDate: '2026-12-01' }), false);
 });
@@ -121,7 +121,7 @@ const MIDDLE_ROWS = [['2026-12-01', 'A', 'USD', '10', '', '1010'], ['2026-12-03'
 function derive(mode, seeds, filteredDays, balanceAdjustments = [], rows = MIDDLE_ROWS) {
   const result = deriveBalanceRecords({
     detailRows: [['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'], ...rows],
-    templateName: '测试银行-上海',
+    templateName: '测试银行-GB',
     balanceTemplateFields: ['账单日期', '期末余额'],
     mode,
     filteredDays,

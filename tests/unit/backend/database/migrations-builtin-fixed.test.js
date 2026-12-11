@@ -264,7 +264,7 @@ test.describe('v2.1.13 builtin-fixed 数据层迁移', () => {
     const sid = db.prepare('SELECT id FROM scenarios WHERE name = ?').get(EXTRACT_NAME).id;
 
     db.prepare(
-      "INSERT INTO channels (id, name, owner_location, is_builtin, sort_order, created_at) VALUES (2, 'ICBC', '上海', 0, 1, CURRENT_TIMESTAMP)"
+      "INSERT INTO channels (id, name, owner_location, is_builtin, sort_order, created_at) VALUES (2, 'DB', 'GB', 0, 1, CURRENT_TIMESTAMP)"
     ).run();
     db.prepare('INSERT INTO scenario_applicable_channels (scenario_id, channel_id) VALUES (?, 1)').run(sid);
     db.prepare('INSERT INTO scenario_applicable_channels (scenario_id, channel_id) VALUES (?, 2)').run(sid);
@@ -287,7 +287,7 @@ test.describe('v2.1.13 适用渠道 repository（getApplicable / setApplicable /
     bootstrapFinalState(db, makeBackupFn());
     runBuiltinFixedMigrations(db);
     db.prepare(
-      "INSERT INTO channels (id, name, owner_location, is_builtin, sort_order, created_at) VALUES (2, 'ICBC', '上海', 0, 1, CURRENT_TIMESTAMP)"
+      "INSERT INTO channels (id, name, owner_location, is_builtin, sort_order, created_at) VALUES (2, 'DB', 'GB', 0, 1, CURRENT_TIMESTAMP)"
     ).run();
     return db.prepare('SELECT id FROM scenarios WHERE name = ?').get(EXTRACT_NAME).id;
   }

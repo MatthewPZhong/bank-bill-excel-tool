@@ -32,7 +32,7 @@ function createDatabase(t) {
 
 function createTemplate(appDb, overrides = {}) {
   return appDb.upsertTemplate({
-    name: '招商银行-上海',
+    name: 'SCB-GB',
     sourceFileName: 'a.xlsx',
     headers: ['日期', '币种', '收入', '支出'],
     ...overrides
@@ -116,7 +116,7 @@ test('同 key 重新导入模板时清空，删除模板时级联删除', (t) =>
 test('模板包条目带上 币种 → 大账号；其他模式为空数组', (t) => {
   const appDb = createDatabase(t);
   const currencyOnly = createTemplate(appDb);
-  const columnMode = createTemplate(appDb, { name: '中国银行-香港', headers: ['账号', '币种'] });
+  const columnMode = createTemplate(appDb, { name: 'CITI-US', headers: ['账号', '币种'] });
   save(appDb, currencyOnly.id, CURRENCY_ONLY_MAPPINGS, {
     currencyBigAccounts: [{ currency: 'USD', merchantId: 'NET1' }, { currency: 'EUR', merchantId: 'NET2' }]
   });
@@ -124,10 +124,10 @@ test('模板包条目带上 币种 → 大账号；其他模式为空数组', (t
 
   const entries = appDb.listTemplateBundleEntries();
   const byName = new Map(entries.map((entry) => [entry.name, entry]));
-  assert.deepEqual(byName.get('招商银行-上海').currencyBigAccounts, [
+  assert.deepEqual(byName.get('SCB-GB').currencyBigAccounts, [
     { currency: 'USD', merchantId: 'NET1' },
     { currency: 'EUR', merchantId: 'NET2' }
   ]);
-  assert.equal(byName.get('招商银行-上海').mappings.find((item) => item.templateField === 'MerchantId').mappedField, MERCHANT_ID_CURRENCY_ONLY_MARKER);
-  assert.deepEqual(byName.get('中国银行-香港').currencyBigAccounts, []);
+  assert.equal(byName.get('SCB-GB').mappings.find((item) => item.templateField === 'MerchantId').mappedField, MERCHANT_ID_CURRENCY_ONLY_MARKER);
+  assert.deepEqual(byName.get('CITI-US').currencyBigAccounts, []);
 });

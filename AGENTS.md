@@ -70,6 +70,7 @@
 
 ## 约定与分支
 - 界面、用户输出、文档、错误及注释使用中文；代码、注释、文档、提交、PR 和生成产物不加 AI 署名或标识。
+- 测试夹具与预览样例里的银行、地区、时区和账号写法见 `rules/coding-style.md`「测试与预览数据」。
 - 自定义错误为 `src/backend/file-service/common.js` 的 `FileValidationError`（code、message、detail lines、context）；固定字段以 `__FIXED__:` 开头，如 `__FIXED__:MerchantId=NET001`。
 - `src/backend/database/migrations.js` 在每次启动时执行迁移。
 - `main` 始终可发布；本地 `main` 默认跟踪远端 `main`，不作为长期预发集成分支。1.5.x 旧线的维护修复仍可走 `v1.5.x`；常规每周版本使用 `release/<版本号>` 作为集成与冻结分支。

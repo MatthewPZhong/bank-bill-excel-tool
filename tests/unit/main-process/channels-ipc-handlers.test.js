@@ -108,8 +108,8 @@ test.describe('channels:list handler', () => {
   });
 
   test('list 包含新创建的渠道（2026-05-27 fix1-N5-UI-6.3：自定义新增最上，通用最下）', () => {
-    handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' });
-    handlerChannelsCreate(database, { name: '招商', ownerLocation: '北京' });
+    handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' });
+    handlerChannelsCreate(database, { name: 'SCB', ownerLocation: 'LU' });
     const result = handlerChannelsList(database);
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.channels.length, 3);
@@ -118,9 +118,9 @@ test.describe('channels:list handler', () => {
     assert.strictEqual(result.channels[1].displayIndex, 2);
     assert.strictEqual(result.channels[2].displayIndex, 3);
     // 新增渠道在前，通用排最下
-    assert.strictEqual(result.channels[0].name, '招商');
+    assert.strictEqual(result.channels[0].name, 'SCB');
     assert.strictEqual(result.channels[0].isBuiltin, false);
-    assert.strictEqual(result.channels[1].name, '工商');
+    assert.strictEqual(result.channels[1].name, 'DB');
     assert.strictEqual(result.channels[2].name, '通用');
     assert.strictEqual(result.channels[2].isBuiltin, true);
   });
@@ -130,30 +130,30 @@ test.describe('channels:list handler', () => {
 
 test.describe('channels:create handler', () => {
   test('正常创建返回 status=ok + channel 对象', () => {
-    const result = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' });
+    const result = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' });
     assert.strictEqual(result.status, 'ok');
     assert.ok(result.channel);
     assert.ok(result.channel.id > 1);
-    assert.strictEqual(result.channel.name, '工商');
-    assert.strictEqual(result.channel.ownerLocation, '上海');
+    assert.strictEqual(result.channel.name, 'DB');
+    assert.strictEqual(result.channel.ownerLocation, 'GB');
     assert.strictEqual(result.channel.isBuiltin, false);
   });
 
   test('重复 (name, location) → status=failed', () => {
-    handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' });
-    const r2 = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' });
+    handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' });
+    const r2 = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' });
     assert.strictEqual(r2.status, 'failed');
     assert.match(r2.message, /已存在/);
   });
 
   test('名称为空 → status=failed', () => {
-    const r = handlerChannelsCreate(database, { name: '', ownerLocation: '上海' });
+    const r = handlerChannelsCreate(database, { name: '', ownerLocation: 'GB' });
     assert.strictEqual(r.status, 'failed');
     assert.match(r.message, /渠道名称不能为空/);
   });
 
   test('开户地为空 → status=failed', () => {
-    const r = handlerChannelsCreate(database, { name: '工商', ownerLocation: '' });
+    const r = handlerChannelsCreate(database, { name: 'DB', ownerLocation: '' });
     assert.strictEqual(r.status, 'failed');
     assert.match(r.message, /开户地不能为空/);
   });
@@ -169,11 +169,11 @@ test.describe('channels:create handler', () => {
 
 test.describe('channels:update handler', () => {
   test('正常修改返回 status=ok + 更新后的 channel', () => {
-    const c = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' }).channel;
-    const result = handlerChannelsUpdate(database, c.id, { name: '工商银行', ownerLocation: '北京' });
+    const c = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' }).channel;
+    const result = handlerChannelsUpdate(database, c.id, { name: 'DBANK', ownerLocation: 'LU' });
     assert.strictEqual(result.status, 'ok');
-    assert.strictEqual(result.channel.name, '工商银行');
-    assert.strictEqual(result.channel.ownerLocation, '北京');
+    assert.strictEqual(result.channel.name, 'DBANK');
+    assert.strictEqual(result.channel.ownerLocation, 'LU');
   });
 
   test('修改「通用」(id=1) → status=failed', () => {
@@ -189,12 +189,12 @@ test.describe('channels:update handler', () => {
   });
 
   test('fields 为 null → status=ok（兜底空对象后 updateChannel 字段全用现值，noop 等价）', () => {
-    const c = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' }).channel;
+    const c = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' }).channel;
     const r = handlerChannelsUpdate(database, c.id, null);
     // 传入 null → handler 兜底为 {} → updateChannel 校验 name=undefined → 沿用现 name → ok
     // 实际无字段变更等同于 noop
     assert.strictEqual(r.status, 'ok');
-    assert.strictEqual(r.channel.name, '工商');
+    assert.strictEqual(r.channel.name, 'DB');
   });
 });
 
@@ -202,7 +202,7 @@ test.describe('channels:update handler', () => {
 
 test.describe('channels:delete handler', () => {
   test('正常删除无下属 scenarios 的渠道 → status=ok', () => {
-    const c = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' }).channel;
+    const c = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' }).channel;
     const r = handlerChannelsDelete(database, c.id);
     assert.strictEqual(r.status, 'ok');
     assert.strictEqual(r.id, c.id);
@@ -215,7 +215,7 @@ test.describe('channels:delete handler', () => {
   });
 
   test('删除有下属 scenarios 的渠道 → status=failed', () => {
-    const c = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' }).channel;
+    const c = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' }).channel;
     // 直接插 scenarios.channel_id = 新渠道
     const now = new Date().toISOString();
     database.db.prepare(`
@@ -242,8 +242,8 @@ test.describe('完整 CRUD 链路', () => {
     let r = handlerChannelsList(database);
     assert.strictEqual(r.channels.length, 1);
 
-    // 创建工商-上海
-    const created = handlerChannelsCreate(database, { name: '工商', ownerLocation: '上海' });
+    // 创建DB-GB
+    const created = handlerChannelsCreate(database, { name: 'DB', ownerLocation: 'GB' });
     assert.strictEqual(created.status, 'ok');
     const newId = created.channel.id;
 
@@ -252,11 +252,11 @@ test.describe('完整 CRUD 链路', () => {
     assert.strictEqual(r.channels.length, 2);
 
     // 更新
-    handlerChannelsUpdate(database, newId, { name: '工商银行', ownerLocation: '北京' });
+    handlerChannelsUpdate(database, newId, { name: 'DBANK', ownerLocation: 'LU' });
     r = handlerChannelsList(database);
     const updated = r.channels.find((c) => c.id === newId);
-    assert.strictEqual(updated.name, '工商银行');
-    assert.strictEqual(updated.ownerLocation, '北京');
+    assert.strictEqual(updated.name, 'DBANK');
+    assert.strictEqual(updated.ownerLocation, 'LU');
 
     // 删除
     const del = handlerChannelsDelete(database, newId);

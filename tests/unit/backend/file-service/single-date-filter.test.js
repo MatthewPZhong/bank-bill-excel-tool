@@ -125,10 +125,10 @@ test('日期写法不同按同一天判断；余额按银行名查', () => {
   const entries = [file('/a.xlsx', [
     [2, '2026/12/1', 'A', 'USD', '10', ''],
     [3, '20261202', 'A', 'USD', '10', '']
-  ], { bankName: '招商银行' })];
+  ], { bankName: 'SCB' })];
   const { dropPlan } = scanSingleDateRows(entries, { hasBalance: (query) => { asked.push(query); return true; } });
   assert.deepEqual(dropPlan, [[2]]);
-  assert.deepEqual(asked, [{ bankName: '招商银行', merchantId: 'A', currency: 'USD', billDate: '2026-12-01' }]);
+  assert.deepEqual(asked, [{ bankName: 'SCB', merchantId: 'A', currency: 'USD', billDate: '2026-12-01' }]);
 });
 
 test('去掉明细：行、行信息、提示同步；记下去掉的明细；不改原数组；再做一次没有变化', () => {

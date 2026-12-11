@@ -140,7 +140,7 @@ async function run() {
     // ============================================================
     const reportResult = await writeScenarioHitRows(
       dispatchResult.modifiedRows,
-      '/tmp/工商-上海-2026-04.xlsx',
+      '/tmp/DB-GB-2026-04.xlsx',
       {
         exportRoot: tmpdir,
         timestamp: '20260427T143022',
@@ -149,7 +149,7 @@ async function run() {
     );
     assertEq(reportResult.status, 'ok', 'Step6.writer 返回 status=ok');
     assertEq(reportResult.rowCount, 3, 'Step6.writer rowCount=3');
-    assertEq(reportResult.fileName, '命中场景行-工商-上海-2026-04-20260427T143022.xlsx', 'Step6.文件名 spec §5.1 D15=a 规范');
+    assertEq(reportResult.fileName, '命中场景行-DB-GB-2026-04-20260427T143022.xlsx', 'Step6.文件名 spec §5.1 D15=a 规范');
     assertTrue(fs.existsSync(reportResult.filePath), 'Step6.独立报表 xlsx 写入成功');
     // v3.0.4 F2：落位子目录由 error-reports 互换为 bank-statement-process
     assertEq(DEFAULT_REPORT_SUBDIR, 'bank-statement-process', 'Step6.F2 落位子目录 = bank-statement-process');
@@ -244,7 +244,7 @@ async function run() {
       {
         _rowId: 'D1', Date: '2026-04-10', Amount: 999, BillType: 'TYPE_A', BizOrderId: 'BIZ-D1',
         CustomerRef: '', ReconciliationId: '', Description: 'd16-test',
-        _hitChannelKey: 'BOSH-CN',  // 原始 Channel-地区
+        _hitChannelKey: 'BNP-FR',  // 原始 Channel-地区
         _matchStatus: '兜底',
         _hitChannelId: 1,  // D16=b：实际命中通用
         _hitScenarioId: 999,
@@ -254,17 +254,17 @@ async function run() {
       {
         _rowId: 'D2', Date: '2026-04-11', Amount: 888, BillType: 'TYPE_B', BizOrderId: '',
         CustomerRef: 'CUST-D2', ReconciliationId: '', Description: 'd16-test',
-        _hitChannelKey: '工商-上海',
+        _hitChannelKey: 'DB-GB',
         _matchStatus: '命中',
         _hitChannelId: 2,  // D16=b：实际命中专属
         _hitScenarioId: 998,
         _hitScenarioDisplayIndex: 6,
-        _hitScenarioName: '工商专属'
+        _hitScenarioName: 'DB专属'
       }
     ];
     const d16Channels = [
       { id: 1, label: '通用' },
-      { id: 2, label: '工商-上海' }
+      { id: 2, label: 'DB-GB' }
     ];
     const d16Result = await writeScenarioHitRows(d16Rows, '/tmp/d16-test.xlsx', {
       exportRoot: tmpdir,
@@ -278,17 +278,17 @@ async function run() {
     await d16Wb.xlsx.readFile(d16Result.filePath);
     const d16Sheet = d16Wb.getWorksheet(REPORT_SHEET_NAME);
     const d16LastBase = headers.length;
-    // 行 D1（兜底命中通用）：匹配渠道 = '通用'（不是原始 'BOSH-CN'）
+    // 行 D1（兜底命中通用）：匹配渠道 = '通用'（不是原始 'BNP-FR'）
     assertEq(
       d16Sheet.getRow(2).getCell(d16LastBase + 1).value,
       '通用',
       'Step14.D1 匹配渠道=通用（D16=b 兜底命中通用 label）'
     );
-    // 行 D2（专属命中）：匹配渠道 = '工商-上海'
+    // 行 D2（专属命中）：匹配渠道 = 'DB-GB'
     assertEq(
       d16Sheet.getRow(3).getCell(d16LastBase + 1).value,
-      '工商-上海',
-      'Step14.D2 匹配渠道=工商-上海（D16=b 专属命中 label）'
+      'DB-GB',
+      'Step14.D2 匹配渠道=DB-GB（D16=b 专属命中 label）'
     );
   } finally {
     try { fs.rmSync(tmpdir, { recursive: true, force: true }); } catch (_e) { /* swallow */ }

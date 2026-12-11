@@ -53,7 +53,7 @@ const {
 const ROOT = path.join(__dirname, '..', '..');
 const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const ORDERED_FIELDS = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
 
 let passed = 0;
@@ -216,7 +216,7 @@ async function verifyMergedScopeIsolation(dir) {
   const outputDir = path.join(dir, 'exports-merge');
   fs.mkdirSync(outputDir, { recursive: true });
   const today = '2026-10-28';
-  const templates = { 1: '中行-上海', 2: '工行-北京' };
+  const templates = { 1: 'CITI-GB', 2: 'DB-LU' };
   const accounts = { 1: ['M101', 'M102'], 2: ['M201', 'M202'] };
   const entriesByScope = { current: [], all: [] };
   for (const tid of [1, 2]) {
@@ -302,9 +302,9 @@ async function verifyMultiTemplateImportHoldsPartialBalance(dir) {
   fs.mkdirSync(outputDir, { recursive: true });
   const today = '2026-10-29';
   const groups = [
-    { tid: 1, templateName: '中行-上海', merchantId: 'M301', dates: ['2026-09-01', '2026-09-02'] },
-    { tid: 2, templateName: '工行-北京', merchantId: 'M302', dates: ['2026-09-01', '2026-09-02'] },
-    { tid: 3, templateName: '建行-深圳', merchantId: 'M303', dates: ['2026-09-01', '2026-09-04'] }
+    { tid: 1, templateName: 'CITI-GB', merchantId: 'M301', dates: ['2026-09-01', '2026-09-02'] },
+    { tid: 2, templateName: 'DB-LU', merchantId: 'M302', dates: ['2026-09-01', '2026-09-02'] },
+    { tid: 3, templateName: 'HSBC-SG', merchantId: 'M303', dates: ['2026-09-01', '2026-09-04'] }
   ];
   const templates = Object.fromEntries(groups.map((group) => [group.tid, group.templateName]));
   const fileEntries = groups.map((group) => {
@@ -499,7 +499,7 @@ async function run() {
       ['M001', '2026-09-02', '2026-09-05', '2026-09-04'],
       ['M002', '2026-09-01', '2026-09-03', '2026-09-02']
     ], 'Step1.两处断档信息');
-    assertEq(readBalanceSeedRecords(storageRoot, '中行').length, 2, 'Step1.未写入计算种子');
+    assertEq(readBalanceSeedRecords(storageRoot, 'CITI').length, 2, 'Step1.未写入计算种子');
 
     // Step 2：为 M001 补录断档前一日（09-04）余额，写入真实种子文件
     const m001Gap = gaps[0];
@@ -530,7 +530,7 @@ async function run() {
     ], 'Step3.回读余额：M001 断档后按补录余额，M002 接着断档前余额');
 
     // Step 4：种子文件保留人工补录，并写入本次计算种子
-    const seeds = readBalanceSeedRecords(storageRoot, '中行')
+    const seeds = readBalanceSeedRecords(storageRoot, 'CITI')
       .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]);
     assertEq(seeds, [
       ['M001', '2026-08-31', 1000, '人工录入'],

@@ -131,7 +131,7 @@ test('deriveBalanceRecords：modeByAccount 下计算账户按种子推算、账�
   ]);
   const result = deriveBalanceRecords({
     detailRows,
-    templateName: '招商银行-上海',
+    templateName: 'SCB-GB',
     balanceTemplateFields: BALANCE_FIELDS,
     mode: 'statement',
     modeByAccount: { 'M001@@USD': 'calculated', 'M002@@USD': 'statement' },
@@ -161,7 +161,7 @@ test('deriveBalanceRecords：modeByAccount 中不出余额的账户不生成余�
   ]);
   const result = deriveBalanceRecords({
     detailRows,
-    templateName: '招商银行-上海',
+    templateName: 'SCB-GB',
     balanceTemplateFields: BALANCE_FIELDS,
     mode: 'statement',
     modeByAccount: { 'M101@@USD': 'none' },
@@ -179,7 +179,7 @@ test('deriveBalanceRecords：不传 modeByAccount 时全部按 mode（与此前�
   ]);
   const result = deriveBalanceRecords({
     detailRows,
-    templateName: '招商银行-上海',
+    templateName: 'SCB-GB',
     balanceTemplateFields: BALANCE_FIELDS,
     mode: 'calculated',
     resolvePreviousBalanceSeed: seedResolver([
@@ -212,14 +212,14 @@ test('createErrorResult：错误对象带 persistedDetailLines 时，错误报�
     (payload) => { reports.push(payload); return { fileName: 'report.txt' }; },
     (entry) => logs.push(entry)
   );
-  const originalError = Object.assign(new Error('渠道「招商银行-上海」下同一账户命中了余额方式不同的子模板'), {
-    persistedDetailLines: ['渠道「招商银行-上海」：1 个账户命中余额方式不同的子模板（招商银行-上海、CMB-SH）']
+  const originalError = Object.assign(new Error('渠道「SCB-GB」下同一账户命中了余额方式不同的子模板'), {
+    persistedDetailLines: ['渠道「SCB-GB」：1 个账户命中余额方式不同的子模板（SCB-GB、STANCHART-UK）']
   });
   createErrorResult({
     step: '选择大账号',
     message: originalError.message,
     errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH',
-    detailLines: ['账户 6222000011112222（USD）：CMB-SH（取账单余额列）、招商银行-上海（通过发生额计算）'],
+    detailLines: ['账户 6222000011112222（USD）：STANCHART-UK（取账单余额列）、SCB-GB（通过发生额计算）'],
     originalError
   });
   assert.deepEqual(reports[0].detailLines, originalError.persistedDetailLines);
@@ -270,9 +270,9 @@ test('createErrorResult：错误对象带 persistedDetailLines 时，错误报�
 
   // 没有 persistedDetailLines 时照常写 detailLines、模板名与原始异常（其他错误行为不变）
   const plainError = new Error('其他错误 20261122');
-  const plainResult = createErrorResult({ step: '导入', message: '其他错误', detailLines: ['第 3 行'], templateName: '中行2026', originalError: plainError });
+  const plainResult = createErrorResult({ step: '导入', message: '其他错误', detailLines: ['第 3 行'], templateName: 'CITI2026', originalError: plainError });
   assert.equal('logMessage' in plainResult, false);
-  assert.deepEqual([reports[2].detailLines, reports[2].templateName, reports[2].originalError], [['第 3 行'], '中行2026', plainError]);
+  assert.deepEqual([reports[2].detailLines, reports[2].templateName, reports[2].originalError], [['第 3 行'], 'CITI2026', plainError]);
 });
 
 // release 审查：渠道组内余额方式不同时，余额从已筛选的明细行中按账户方式取行引用（不复制行），rowMetas 随行对应

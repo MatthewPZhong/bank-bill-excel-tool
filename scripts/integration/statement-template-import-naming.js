@@ -102,7 +102,7 @@ async function run() {
     return fns.importOrdinaryTemplate(event, options, resolved.filePath);
   }
 
-  const existing = database.upsertTemplate({ name: 'dbs-hk', sourceFileName: 'dbs-hk.xlsx', headers: ['交易日期', '金额', '账号'] });
+  const existing = database.upsertTemplate({ name: 'dbs-au', sourceFileName: 'dbs-au.xlsx', headers: ['交易日期', '金额', '账号'] });
   const existingMappings = [{ templateField: 'BillDate', mappedField: '交易日期' }, { templateField: 'MerchantId', mappedField: '账号' }];
   database.saveMappings(existing.id, existingMappings, [{ merchantId: 'HK001', currency: 'HKD' }]);
   const existingSnapshot = JSON.stringify(database.getTemplateMappings(existing.id));
@@ -125,9 +125,9 @@ async function run() {
     ['② 与已有模板重名（大小写不同）：拒绝且 token 保留，改名后导入成功；原模板表头与映射不变', () => {
       const filePath = templateFile(['Txn Date', 'Credit', 'Debit']);
       const prepared = fns.prepareOrdinaryTemplateImport(1, filePath);
-      const duplicated = confirm(WINDOW, { importToken: prepared.importToken, bankName: 'DBS', region: 'HK' });
+      const duplicated = confirm(WINDOW, { importToken: prepared.importToken, bankName: 'DBS', region: 'AU' });
       assert.equal(duplicated.errorCode, 'TEMPLATE_NAME_DUPLICATED');
-      assert.match(duplicated.message, /已有同名模板「dbs-hk」/);
+      assert.match(duplicated.message, /已有同名模板「dbs-au」/);
       assert.ok(pendingTemplateImports.peek(prepared.importToken, 1));
       assert.deepEqual(database.getTemplate(existing.id).headers, ['交易日期', '金额', '账号']);
       assert.equal(JSON.stringify(database.getTemplateMappings(existing.id)), existingSnapshot);
@@ -156,7 +156,7 @@ async function run() {
       const size = pendingTemplateImports.size();
       const prepared = fns.prepareOrdinaryTemplateImport(3, templateFile(['交易日期', '金额', '账号']));
       assert.deepEqual([prepared.status, prepared.errorCode], ['error', 'TEMPLATE_HEADERS_DUPLICATE']);
-      assert.match(prepared.message, /与已有模板「dbs-hk」完全相同/);
+      assert.match(prepared.message, /与已有模板「dbs-au」完全相同/);
       assert.equal(pendingTemplateImports.size(), size);
     }],
     ['⑤ 预检后文件被改：拒绝导入、不建模板，token 作废', () => {

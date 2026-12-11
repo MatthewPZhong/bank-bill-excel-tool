@@ -177,8 +177,8 @@ async function runReconIdFixIoSmokeTests() {
   {
     const savePath = path.join(tmpDir, 'output.xlsx');
     const fixedRows = [
-      { BillDate: '2026-04-01', Bank: '工行', MerchantId: 'M1', OrderId: 'OID-1', DataSource: 'src', OppBu: 'opp', OriginBillSource: 'rcpt', BillType: 'biz', Type: 0, Reference: 'R0001', Currency: 'CNY', Amount: 100.5, OriginBillBizId: 'OB1', ReconBillBizId: 'RB1', SubBizType: 'sbt-A' },
-      { BillDate: '2026-04-02', Bank: '建行', MerchantId: 'M2', OrderId: 'OID-2', DataSource: 'src', OppBu: 'opp', OriginBillSource: 'rcpt', BillType: 'biz', Type: 2, Reference: 'COMMON-FIX', Currency: 'USD', Amount: '200', OriginBillBizId: 'OB2', ReconBillBizId: 'RB2', SubBizType: '' }
+      { BillDate: '2026-04-01', Bank: 'DB', MerchantId: 'M1', OrderId: 'OID-1', DataSource: 'src', OppBu: 'opp', OriginBillSource: 'rcpt', BillType: 'biz', Type: 0, Reference: 'R0001', Currency: 'CNY', Amount: 100.5, OriginBillBizId: 'OB1', ReconBillBizId: 'RB1', SubBizType: 'sbt-A' },
+      { BillDate: '2026-04-02', Bank: 'HSBC', MerchantId: 'M2', OrderId: 'OID-2', DataSource: 'src', OppBu: 'opp', OriginBillSource: 'rcpt', BillType: 'biz', Type: 2, Reference: 'COMMON-FIX', Currency: 'USD', Amount: '200', OriginBillBizId: 'OB2', ReconBillBizId: 'RB2', SubBizType: '' }
     ];
     const w = await writeReconIdFixOutput({ fixedRows, savePath });
     assert.strictEqual(w.rowCount, 2, 'R8 写入 2 行');

@@ -124,7 +124,7 @@ const fns = loadMainFunctions([
   path
 });
 
-const TEMPLATE = { id: 7, name: '招商银行-上海', headers: ['日期', '币种', '收入', '支出', '摘要'] };
+const TEMPLATE = { id: 7, name: 'SCB-GB', headers: ['日期', '币种', '收入', '支出', '摘要'] };
 const CODES = ['CNY', 'USD', 'EUR', 'HKD'];
 
 function mappingsWith(overrides = {}) {
@@ -251,15 +251,15 @@ test('读回时存储标记显示为选项文字，不当成「自己输入」�
 
 test('生成配置读取模板的 币种 → 大账号，没有配置时拒绝', () => {
   currencyBigAccountsByTemplateId.set(7, [{ currency: 'USD', merchantId: 'NET1' }, { currency: 'EUR', merchantId: '' }]);
-  assert.deepEqual(fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, '招商银行-上海'), {
-    templateName: '招商银行-上海',
+  assert.deepEqual(fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, 'SCB-GB'), {
+    templateName: 'SCB-GB',
     pairs: [{ currency: 'USD', merchantId: 'NET1' }]
   });
 
   currencyBigAccountsByTemplateId.set(7, []);
   assert.throws(
-    () => fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, '招商银行-上海'),
-    (error) => error.code === 'CURRENCY_BIG_ACCOUNT_CONFIG_MISSING' && /招商银行-上海/.test(error.message)
+    () => fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, 'SCB-GB'),
+    (error) => error.code === 'CURRENCY_BIG_ACCOUNT_CONFIG_MISSING' && /SCB-GB/.test(error.message)
   );
 });
 
@@ -283,7 +283,7 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
     const filePath = path.join(dir, `v${bundleVersion}.json`);
     fs.writeFileSync(filePath, JSON.stringify({
       bundleVersion,
-      templates: [{ name: '招商银行-上海', headers: ['日期'], mappings: [], ...extra }]
+      templates: [{ name: 'SCB-GB', headers: ['日期'], mappings: [], ...extra }]
     }));
     return filePath;
   };
@@ -315,10 +315,10 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   assert.throws(() => readBundle(write(CONSTANTS.SUPPORTED_BUNDLE_VERSION + 1)), /请升级应用后再导入/);
 
   // v3.2.24：模板类型只在 v≥11 且属于渠道的条目上认「余额账单」，其余一律按明细账单
-  assert.equal(readBundle(write(11, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'balance');
+  assert.equal(readBundle(write(11, { channelName: 'SCB', templateType: 'balance' })).templates[0].templateType, 'balance');
   assert.equal(readBundle(write(11, { templateType: 'balance' })).templates[0].templateType, 'detail');
-  assert.equal(readBundle(write(11, { channelName: '招商银行' })).templates[0].templateType, 'detail');
-  assert.equal(readBundle(write(10, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(11, { channelName: 'SCB' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(10, { channelName: 'SCB', templateType: 'balance' })).templates[0].templateType, 'detail');
 });
 
 test('按文件名映射导入：识别本模式文件，用于跳过或阻断大账号选择', () => {

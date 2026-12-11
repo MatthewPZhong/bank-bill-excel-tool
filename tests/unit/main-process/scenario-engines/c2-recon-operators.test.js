@@ -99,7 +99,7 @@ test('C2 仓储补缺省幂等、CRUD 拒绝非法 op；bundle 往返保留包�
   }
   assert.equal(repo.getScenario(db, id).config.reconFields[0].op, '包含');
   const bundle = parseScenarioBundle(serializeScenarioBundle(
-    [{ id: 1, name: '测试银行', ownerLocation: '上海', isBuiltin: 0 }],
+    [{ id: 1, name: '测试银行', ownerLocation: 'GB', isBuiltin: 0 }],
     new Map([[1, [repo.getScenario(db, id)]]]), '3.2.6'
   ));
   assert.equal(bundle.channels[0].scenarios[0].configJson.reconFields[0].op, '包含');

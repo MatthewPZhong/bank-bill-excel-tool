@@ -12,9 +12,9 @@ const {
 } = require('../../../src/main-process/statement-channel-identity');
 
 test('输出身份：属于渠道取渠道名，普通模板取模板名', () => {
-  assert.equal(resolveStatementOutputName({ id: 1, name: 'CMB-SH', channelId: 3, channelName: '招商银行-上海' }), '招商银行-上海');
-  assert.equal(resolveStatementOutputName({ id: 2, name: '工行-深圳', channelId: null, channelName: '' }), '工行-深圳');
-  assert.equal(resolveStatementOutputName({ id: 2, name: ' 工行-深圳 ' }), '工行-深圳');
+  assert.equal(resolveStatementOutputName({ id: 1, name: 'STANCHART-UK', channelId: 3, channelName: 'SCB-GB' }), 'SCB-GB');
+  assert.equal(resolveStatementOutputName({ id: 2, name: 'DB-SG', channelId: null, channelName: '' }), 'DB-SG');
+  assert.equal(resolveStatementOutputName({ id: 2, name: ' DB-SG ' }), 'DB-SG');
   // 渠道名缺失时不输出空身份
   assert.equal(resolveStatementOutputName({ id: 4, name: 'X-Y', channelId: 5, channelName: '' }), 'X-Y');
   assert.equal(resolveStatementOutputName(null), '');

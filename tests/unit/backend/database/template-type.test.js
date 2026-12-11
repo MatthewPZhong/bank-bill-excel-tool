@@ -65,7 +65,7 @@ test('常量与规整：只认 balance、detail-balance，其余一律按明细�
 });
 
 test('迁移：新库有 template_type 列且缺省为明细账单；重复执行与旧库补列都幂等，存量模板为明细账单', () => {
-  const existing = template('招商银行-上海');
+  const existing = template('SCB-GB');
   assert.equal(hasTypeColumn(), true);
   assert.deepEqual(typeOf(existing.id), ['detail', 'detail', 'detail']);
   appDb.ensureTemplateTypeSupport();
@@ -81,7 +81,7 @@ test('迁移：新库有 template_type 列且缺省为明细账单；重复执�
 
   // 重新打开（启动迁移再跑一遍）不改变已保存的类型
   const channelId = save(existing.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const child = template('招商银行-上海-余额');
+  const child = template('SCB-GB-余额');
   save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
   const dbPath = appDb.dbPath;
   appDb.close();
@@ -91,9 +91,9 @@ test('迁移：新库有 template_type 列且缺省为明细账单；重复执�
 });
 
 test('保存：余额账单必须是渠道子模板——不属于渠道时整次保存回滚；随加入渠道一起保存则生效', () => {
-  const owner = template('招商银行-上海');
+  const owner = template('SCB-GB');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const standalone = template('工行-北京');
+  const standalone = template('DB-LU');
   assert.throws(() => save(standalone.id, { templateType: 'balance' }), (error) => error.code === 'TEMPLATE_TYPE_REQUIRES_CHANNEL');
   assert.deepEqual(appDb.getTemplateMappings(standalone.id).mappings.filter((item) => item.mappedField), [], '映射随之回滚');
   assert.deepEqual(typeOf(standalone.id), ['detail', 'detail', 'detail']);
@@ -104,9 +104,9 @@ test('保存：余额账单必须是渠道子模板——不属于渠道时整�
 });
 
 test('保存：不带 templateType 时保持原类型；明确传 detail 改回明细账单', () => {
-  const owner = template('招商银行-上海');
+  const owner = template('SCB-GB');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const child = template('招商银行-上海-余额');
+  const child = template('SCB-GB-余额');
   save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
   save(child.id, {});
   assert.equal(typeOf(child.id)[0], 'balance');
@@ -115,10 +115,10 @@ test('保存：不带 templateType 时保持原类型；明确传 detail 改回�
 });
 
 test('移出渠道、删除渠道后类型回落为明细账单；非严格写入在不属于渠道时同样落为明细账单', () => {
-  const owner = template('招商银行-上海');
+  const owner = template('SCB-GB');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const first = template('招商银行-上海-余额-1');
-  const second = template('招商银行-上海-余额-2');
+  const first = template('SCB-GB-余额-1');
+  const second = template('SCB-GB-余额-2');
   save(first.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
   save(second.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
 
@@ -132,13 +132,13 @@ test('移出渠道、删除渠道后类型回落为明细账单；非严格写�
 });
 
 test('模板包条目：只有余额账单模板带 templateType', () => {
-  const owner = template('招商银行-上海');
+  const owner = template('SCB-GB');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const child = template('招商银行-上海-余额');
+  const child = template('SCB-GB-余额');
   save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
   const entries = appDb.listTemplateBundleEntries();
   assert.deepEqual(entries.map((entry) => [entry.name, entry.templateType]).sort(([left], [right]) => left.localeCompare(right)),
-    [['招商银行-上海', undefined], ['招商银行-上海-余额', 'balance']]);
+    [['SCB-GB', undefined], ['SCB-GB-余额', 'balance']]);
 
   // 导入模板包后回写类型（主进程在渠道归属恢复后调用）
   appDb.setTemplateType(owner.id, 'balance');
@@ -147,18 +147,18 @@ test('模板包条目：只有余额账单模板带 templateType', () => {
 
 // Codex 审查第 3 轮：模板包导入的模板类型与渠道归属在同一事务内写入，中途失败时一起回滚
 test('模板包还原：归属与模板类型同一事务生效；失败时一起回滚，不留已归入渠道却仍是明细账单的模板', () => {
-  const first = template('工商银行-余额甲');
-  const second = template('工商银行-余额乙');
+  const first = template('DBANK-余额甲');
+  const second = template('DBANK-余额乙');
   const result = appDb.restoreTemplateBundleStatementChannels({
-    channels: [{ name: '工商银行', accountMappings: [], accountMappingConflicts: [] }],
-    assignments: [{ templateId: first.id, channelName: '工商银行' }, { templateId: second.id, channelName: '工商银行' }],
+    channels: [{ name: 'DBANK', accountMappings: [], accountMappingConflicts: [] }],
+    assignments: [{ templateId: first.id, channelName: 'DBANK' }, { templateId: second.id, channelName: 'DBANK' }],
     templateTypes: [{ templateId: first.id, templateType: 'balance' }, { templateId: second.id, templateType: 'balance' }]
   });
   assert.equal(result.channelCount, 1);
   assert.deepEqual([typeOf(first.id)[0], typeOf(second.id)[0]], ['balance', 'balance']);
 
-  const third = template('建设银行-余额丙');
-  const fourth = template('建设银行-余额丁');
+  const third = template('HSBC-余额丙');
+  const fourth = template('HSBC-余额丁');
   const original = appDb.db.prepare.bind(appDb.db);
   let failed = false;
   appDb.db.prepare = (sql) => {
@@ -173,8 +173,8 @@ test('模板包还原：归属与模板类型同一事务生效；失败时一�
   };
   try {
     assert.throws(() => appDb.restoreTemplateBundleStatementChannels({
-      channels: [{ name: '建设银行', accountMappings: [], accountMappingConflicts: [] }],
-      assignments: [{ templateId: third.id, channelName: '建设银行' }, { templateId: fourth.id, channelName: '建设银行' }],
+      channels: [{ name: 'HSBC', accountMappings: [], accountMappingConflicts: [] }],
+      assignments: [{ templateId: third.id, channelName: 'HSBC' }, { templateId: fourth.id, channelName: 'HSBC' }],
       templateTypes: [{ templateId: third.id, templateType: 'balance' }, { templateId: fourth.id, templateType: 'balance' }]
     }), /SQLITE_FULL/);
   } finally {
@@ -210,8 +210,8 @@ function checkFieldOf(templateId) {
     appDb.db.prepare('SELECT balance_check_field AS value FROM templates WHERE id = ?').get(templateId).value];
 }
 
-function dualChild(name = '招商银行-上海-全量') {
-  const owner = template('招商银行-上海');
+function dualChild(name = 'SCB-GB-全量') {
+  const owner = template('SCB-GB');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
   const child = template(name, ['日期', '余额', '账面余额']);
   save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'detail-balance', balanceCheckField: ' 账面余额 ' });
@@ -219,7 +219,7 @@ function dualChild(name = '招商银行-上海-全量') {
 }
 
 test('明细+余额账单：balance_check_field 列的迁移幂等，旧库补列后为空串', () => {
-  const existing = template('招商银行-上海');
+  const existing = template('SCB-GB');
   const hasColumn = () => appDb.db.prepare('PRAGMA table_info(templates)').all().some((column) => column.name === 'balance_check_field');
   assert.equal(hasColumn(), true);
   appDb.ensureTemplateBalanceCheckFieldSupport();
@@ -232,7 +232,7 @@ test('明细+余额账单：balance_check_field 列的迁移幂等，旧库补�
 });
 
 test('明细+余额账单：须是渠道子模板；类型与「Balance（余额校验）」的列随保存写入，不带类型时两者都保持', () => {
-  const standalone = template('工行-北京');
+  const standalone = template('DB-LU');
   assert.throws(() => save(standalone.id, { templateType: 'detail-balance', balanceCheckField: '余额' }),
     (error) => error.code === 'TEMPLATE_TYPE_REQUIRES_CHANNEL' && /明细\+余额账单模板/.test(error.message));
   assert.deepEqual(typeOf(standalone.id), ['detail', 'detail', 'detail']);
@@ -264,11 +264,11 @@ test('明细+余额账单：改成其他类型、移出渠道、删除渠道、�
   assert.deepEqual([typeOf(first.child.id)[0], checkFieldOf(first.child.id)[2]], ['detail', '']);
 
   // 覆盖已有模板（表头被替换）：列引用旧表头，清空；非严格写入在不属于渠道时落为明细账单
-  const owner = template('建行-广州');
+  const owner = template('HSBC-IE');
   const channelId = save(owner.id, { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
-  const child = template('建行-广州-全量', ['日期', '余额', '账面余额']);
+  const child = template('HSBC-IE-全量', ['日期', '余额', '账面余额']);
   save(child.id, { channelAssignment: { mode: 'join', channelId }, templateType: 'detail-balance', balanceCheckField: '账面余额' });
-  appDb.upsertTemplate({ name: '建行-广州-全量', sourceFileName: '新.xlsx', headers: ['日期', '新余额'] });
+  appDb.upsertTemplate({ name: 'HSBC-IE-全量', sourceFileName: '新.xlsx', headers: ['日期', '新余额'] });
   assert.deepEqual([typeOf(child.id)[0], checkFieldOf(child.id)[2]], ['detail-balance', '']);
   appDb.setTemplateType(owner.id, 'detail-balance', '余额');
   assert.deepEqual([typeOf(owner.id)[0], checkFieldOf(owner.id)[2]], ['detail-balance', '余额']);
@@ -283,8 +283,8 @@ test('明细+余额账单：模板包条目带 templateType 与 balanceCheckFiel
 
   save(child.id, { templateType: 'detail' });
   appDb.restoreTemplateBundleStatementChannels({
-    channels: [{ name: '招商银行-上海', accountMappings: [], accountMappingConflicts: [] }],
-    assignments: [{ templateId: child.id, channelName: '招商银行-上海' }],
+    channels: [{ name: 'SCB-GB', accountMappings: [], accountMappingConflicts: [] }],
+    assignments: [{ templateId: child.id, channelName: 'SCB-GB' }],
     templateTypes: [{ templateId: child.id, templateType: 'detail-balance', balanceCheckField: '账面余额' }]
   });
   assert.deepEqual([typeOf(child.id)[0], checkFieldOf(child.id)[2]], ['detail-balance', '账面余额']);

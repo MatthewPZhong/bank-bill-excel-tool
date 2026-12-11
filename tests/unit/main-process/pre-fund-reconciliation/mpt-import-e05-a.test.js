@@ -93,7 +93,7 @@ function inboundRow(overrides = {}) {
     payerAccount: '00000000000000000000000000001',
     valueDate: '2026-07-08',
     bookDate: '2026-07-08',
-    created: '2026-07-08 01:02:03.123+08:00',
+    created: '2026-07-08 01:02:03.123-08:00',
     businessDate: '2026-07-08',
     tradeScope: 'INBOUND',
     realChannel: 'CITI-REAL',

@@ -45,7 +45,7 @@ function admRow(overrides = {}) {
     BillDate: '2026-05-04',
     ValueDate: '2026-05-05',
     Channel: 'ADM',
-    地区: 'HK',
+    地区: 'AU',
     MerchantId: '6300156616',
     Currency: 'USD',
     'Credit Amount': '2100000',

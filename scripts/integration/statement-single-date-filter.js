@@ -94,7 +94,7 @@ function parent() {
   let database = null;
   const templates = {};
   function define(key, { single = true, rules = [], bigAccounts = [], channel = false, ...mappingOptions } = {}) {
-    const name = `${key}行-上海`;
+    const name = `${key}行-GB`;
     const template = database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: headersOf(key) });
     const saved = database.saveMappings(template.id, mappingsOf(mappingOptions), bigAccounts, [], undefined, null, {
       preprocessRowFilterRules: rules,
@@ -105,7 +105,7 @@ function parent() {
   }
   function seed(key, billDate, endBalance, { account = ACCOUNT, generationMethod = '人工录入' } = {}) {
     upsertBalanceSeedRecord(storageRoot, {
-      templateName: `${key}行-上海`, merchantId: account, currency: 'USD', billDate, endBalance, generationMethod, overwrite: true
+      templateName: `${key}行-GB`, merchantId: account, currency: 'USD', billDate, endBalance, generationMethod, overwrite: true
     });
   }
   const seedsOf = (key) => readBalanceSeedRecords(storageRoot, `${key}行`)
@@ -159,7 +159,7 @@ function parent() {
     define('己');
     seed('己', D30, 1000);
     appendMissingBalanceSeedRecords(storageRoot, '己行', [{
-      merchantId: ACCOUNT, currency: 'USD', billDate: D01, endBalance: 1000, templateName: '己行-上海', carryForward: true
+      merchantId: ACCOUNT, currency: 'USD', billDate: D01, endBalance: 1000, templateName: '己行-GB', carryForward: true
     }], { generationMethod: '通过发生额计算' });
     step('carried', '己', [writeSource('己', '己-1202.xlsx', MIXED)]);
     define('庚', { preprocess: '' });

@@ -56,7 +56,7 @@ const {
 } = require('../../src/main-process/statement-session');
 
 const ROOT = path.join(__dirname, '..', '..');
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const ORDERED_FIELDS = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
 // 余额文件表头取随包模板「银行原始日终余额信息」第一行，模板与识别列名漂移时本脚本即失败
 const EOD_TEMPLATE_PATH = path.join(ROOT, 'assets', '银行原始日终余额信息.xlsx');
@@ -229,27 +229,27 @@ function verifySeedMismatchImport(dir) {
   const stalePath = path.join(dir, '核对-日终余额-更早.xlsx');
   writeXlsx(stalePath, [
     EOD_HEADER,
-    eodRow({ 账单日期: '2026-09-29', 银行名: '中行', 开户地: '上海', 币种: 'VND', 银行账户号: 'M801', 期末余额: '1000000', 余额来源: '网银' })
+    eodRow({ 账单日期: '2026-09-29', 银行名: 'CITI', 开户地: 'GB', 币种: 'VND', 银行账户号: 'M801', 期末余额: '1000000', 余额来源: '网银' })
   ]);
   const stale = importBalanceFile(stalePath, mismatchPrompt, storageRoot);
   assertEq(stale.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance, account.reason]), [
     ['M801', 'manual', '', null, '文件中该账号最近的余额在 2026-09-29，早于已有的 2026-09-30 余额，导入后仍按已有余额核对，请手工填写']
   ], 'Step5.文件余额早于已有种子日期时不当作来自文件');
   // 确认页或核对弹窗手工改成早于已有种子的日期：保存前预检拒绝，不写入无效的历史余额
-  const seedCount = readBalanceSeedRecords(storageRoot, '中行').length;
+  const seedCount = readBalanceSeedRecords(storageRoot, 'CITI').length;
   const staleSave = prepareSave(storageRoot, mismatchPrompt, {
     billDate: '2026-09-29', endBalance: '1000000', merchantId: 'M801', currency: 'VND', templateName: mismatchPrompt.templateName
   });
   assertEq([staleSave.proceed, staleSave.result.status, staleSave.result.message],
     [false, 'manual-balance-invalid', '上一账单日日期不能早于已有余额的日期 2026-09-30（更早的余额不会用于本次核对）'],
     'Step5.早于已有种子日期的补录被预检拒绝');
-  assertEq(readBalanceSeedRecords(storageRoot, '中行').length, seedCount, 'Step5.被拒绝的补录不写种子');
+  assertEq(readBalanceSeedRecords(storageRoot, 'CITI').length, seedCount, 'Step5.被拒绝的补录不写种子');
 
   const filePath = path.join(dir, '核对-日终余额.xlsx');
   writeXlsx(filePath, [
     EOD_HEADER,
-    eodRow({ 账单日期: '2026-09-30', 银行名: ' 中行 ', 开户地: '上海', 币种: 'vnd', 银行账户号: 'M801', 期末余额: '1000000', 余额来源: '网银' }),
-    eodRow({ 账单日期: '2026-09-30', 银行名: '中行', 开户地: '上海', 币种: 'VND', 银行账户号: 'M801', 期末余额: '1,000,000.00', 余额来源: '人工' })
+    eodRow({ 账单日期: '2026-09-30', 银行名: ' CITI ', 开户地: 'GB', 币种: 'vnd', 银行账户号: 'M801', 期末余额: '1000000', 余额来源: '网银' }),
+    eodRow({ 账单日期: '2026-09-30', 银行名: 'CITI', 开户地: 'GB', 币种: 'VND', 银行账户号: 'M801', 期末余额: '1,000,000.00', 余额来源: '人工' })
   ]);
   const matched = importBalanceFile(filePath, mismatchPrompt, storageRoot);
   assertEq(matched.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance]),
@@ -280,7 +280,7 @@ function verifySeedMismatchImport(dir) {
     ['M801', 'VND', '2026-10-01', 798500],
     ['M801', 'VND', '2026-10-12', 1098500]
   ], 'Step5.回读余额');
-  assertEq(readBalanceSeedRecords(storageRoot, '中行')
+  assertEq(readBalanceSeedRecords(storageRoot, 'CITI')
     .filter((record) => record.generationMethod === '人工录入')
     .map((record) => [record.merchantId, record.billDate, record.endBalance]),
   [['M801', '2026-09-30', 1000000]], 'Step5.种子按文件余额覆盖');
@@ -294,7 +294,7 @@ function verifyFileRowNumbersAndXlsxOnly(dir) {
     pendingAccounts: [{ merchantId: 'M001', currency: 'USD', targetBillDate: '2026-10-01' }]
   };
   const row = (balance, source, method) => eodRow({
-    账单日期: '2026-09-30', 银行名: '中行', 开户地: '上海', 币种: 'USD', 银行账户号: 'M001', 期末余额: balance, 余额来源: source, 余额获取方式: method
+    账单日期: '2026-09-30', 银行名: 'CITI', 开户地: 'GB', 币种: 'USD', 银行账户号: 'M001', 期末余额: balance, 余额来源: source, 余额获取方式: method
   });
   const xlsxPath = path.join(dir, '行号-日终余额.xlsx');
   const sheet = XLSX.utils.aoa_to_sheet([[], ['银行原始日终余额信息'], EOD_HEADER, [], row('100', '网银账单', '手工导入'), [], row('120', '银行直连', 'API')]);
@@ -373,9 +373,9 @@ async function run() {
 
     // Step 2：真实余额文件（清结算导出的「银行原始日终余额信息」，前有标题行）
     //   M001：早于 10-01 的最近一天（09-30）有两条不同余额 → 待选择；10-01 当日及之后的行不取
-    //   M002：账号、币种对得上但开户地是北京 → 不匹配，需手工录入并写明原因
+    //   M002：账号、币种对得上但开户地是 LU → 不匹配，需手工录入并写明原因
     const balanceFilePath = path.join(dir, '银行原始日终余额信息-导出.xlsx');
-    const bank = (values) => eodRow({ 银行名: '中行', 开户地: '上海', 币种: 'USD', 银行账户号: 'M001', ...values });
+    const bank = (values) => eodRow({ 银行名: 'CITI', 开户地: 'GB', 币种: 'USD', 银行账户号: 'M001', ...values });
     writeXlsx(balanceFilePath, [
       ['银行原始日终余额信息'],
       EOD_HEADER,
@@ -383,7 +383,7 @@ async function run() {
       bank({ 账单日期: '2026/09/30', 期末余额: '1,000.50', 余额来源: '网银', 余额获取方式: '自动' }),
       bank({ 币种: 'usd', 账单日期: '2026-09-30', 期末余额: '1200', 余额来源: '人工调整', 余额获取方式: '手工' }),
       bank({ 账单日期: '2026-10-01', 期末余额: '9999', 余额来源: '网银', 余额获取方式: '自动' }),
-      bank({ 银行账户号: 'M002', 币种: 'EUR', 开户地: '北京', 账单日期: '2026-09-30', 期末余额: '200' }),
+      bank({ 银行账户号: 'M002', 币种: 'EUR', 开户地: 'LU', 账单日期: '2026-09-30', 期末余额: '200' }),
       bank({ 银行账户号: 'M009', 账单日期: '2026-09-30', 期末余额: '1' }),
       bank({ 银行账户号: '', 账单日期: '2026-09-30', 期末余额: '1' })
     ]);
@@ -392,13 +392,13 @@ async function run() {
     assertEq([matched.matchedCount, matched.choiceCount, matched.manualCount], [0, 1, 1], 'Step2.计数');
     assertEq(matched.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance, account.reason]), [
       ['M001', 'choice', '2026-09-30', null, '文件中 2026-09-30 有 2 个不同余额，请选择'],
-      ['M002', 'manual', '', null, '文件中该账号的银行名 / 开户地为 中行 / 北京，与本组 中行 / 上海 不一致']
+      ['M002', 'manual', '', null, '文件中该账号的银行名 / 开户地为 CITI / LU，与本组 CITI / GB 不一致']
     ], 'Step2.同日多个不同余额待选择，银行名 / 开户地对不上的需手工录入');
     const choices = matched.accounts[0].choices;
     assertEq(choices.map((choice) => [choice.billDate, choice.bankName, choice.location, choice.currency, choice.merchantId,
       choice.endBalance, choice.balanceSource, choice.balanceMethod]), [
-      ['2026-09-30', '中行', '上海', 'USD', 'M001', 1000.5, '网银', '自动'],
-      ['2026-09-30', '中行', '上海', 'USD', 'M001', 1200, '人工调整', '手工']
+      ['2026-09-30', 'CITI', 'GB', 'USD', 'M001', 1000.5, '网银', '自动'],
+      ['2026-09-30', 'CITI', 'GB', 'USD', 'M001', 1200, '人工调整', '手工']
     ], 'Step2.待选择行带取值字段与余额来源 / 余额获取方式');
     // 用户在「选择余额」里选第一行（网银 1,000.50），确认页按所选行预填
     const chosen = choices[0];
@@ -416,13 +416,13 @@ async function run() {
       confirmed.delete(`${prompt.merchantId}@@${prompt.currency}`);
       // 错位保护：带别的账号或别的分组（输出名称）提交会被拒绝，不写种子，并带回当前提示
       const other = prompt.merchantId === 'M001' ? { merchantId: 'M002', currency: 'EUR' } : { merchantId: 'M001', currency: 'USD' };
-      const before = readBalanceSeedRecords(storageRoot, '中行').length;
-      for (const [label, binding] of [['账号', { ...other, templateName: prompt.templateName }], ['分组', { merchantId: prompt.merchantId, currency: prompt.currency, templateName: '工行-北京' }]]) {
+      const before = readBalanceSeedRecords(storageRoot, 'CITI').length;
+      for (const [label, binding] of [['账号', { ...other, templateName: prompt.templateName }], ['分组', { merchantId: prompt.merchantId, currency: prompt.currency, templateName: 'DB-LU' }]]) {
         const rejected = prepareSave(storageRoot, prompt, { billDate: entry.billDate, endBalance: entry.endBalance, ...binding });
         assertEq([rejected.proceed, rejected.result.errorCode, rejected.result.manualBalancePrompt.merchantId],
           [false, 'BALANCE_SEED_ACCOUNT_CHANGED', prompt.merchantId], `Step3.${prompt.merchantId} ${label}错位提交被拒绝并带回当前提示`);
       }
-      assertEq(readBalanceSeedRecords(storageRoot, '中行').length, before, `Step3.${prompt.merchantId} 错位提交不写种子`);
+      assertEq(readBalanceSeedRecords(storageRoot, 'CITI').length, before, `Step3.${prompt.merchantId} 错位提交不写种子`);
 
       const prepared = prepareSave(storageRoot, prompt, {
         billDate: entry.billDate,
@@ -447,7 +447,7 @@ async function run() {
       ['M001', 'USD', '2026-10-02', 1080.55],
       ['M002', 'EUR', '2026-10-01', 150]
     ], 'Step4.以导入余额为起点推导的期末余额');
-    const manualSeeds = readBalanceSeedRecords(storageRoot, '中行')
+    const manualSeeds = readBalanceSeedRecords(storageRoot, 'CITI')
       .filter((record) => record.generationMethod === '人工录入')
       .map((record) => [record.merchantId, record.currency, record.billDate, record.endBalance]);
     assertEq(manualSeeds, [

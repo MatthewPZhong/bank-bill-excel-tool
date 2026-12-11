@@ -22,8 +22,8 @@ const root = path.join(__dirname, '..', '..');
 const PREFIX = 'BALANCE_SEED_IMPORT_RESULT=';
 const STORAGE_DIR_NAME = '网银账单生成小助手';
 const BANK = '导入行';
-const CHANNEL = '导入行-上海';
-const OTHER_TEMPLATE = '导入行-北京';
+const CHANNEL = '导入行-GB';
+const OTHER_TEMPLATE = '导入行-LU';
 // 账号用长数字串：用来确认活动日志里不出现完整账号
 const A1 = '6222020000000001';
 const A2 = '6222020000000002';
@@ -57,7 +57,7 @@ function parent() {
   console.log('==== 余额管理【导入余额】 集成验证 ====');
 
   try {
-    // ===== 主库：渠道「导入行-上海」、同银行段的普通模板「导入行-北京」 =====
+    // ===== 主库：渠道「导入行-GB」、同银行段的普通模板「导入行-LU」 =====
     const database = new AppDatabase(path.join(userData, 'tool-data.sqlite'));
     database.init();
     const headers = ['交易日期', '账号', '币种', '收入', '支出'];
@@ -102,14 +102,14 @@ function parent() {
     const sheet = XLSX.utils.aoa_to_sheet([
       ['银行原始日终余额信息'],
       eodHeader,
-      row('2026-11-20', '上海', 'CNY', A1, 950),      // 第 3 行：与已有记录的银行原值相同
-      row('2026-11-21', '上海', 'CNY', A1, 1200),     // 第 4 行：替换人工录入的 1100
-      row('2026-11-22', '上海', 'CNY', A1, 1300),     // 第 5 行：新增
-      row('2026-11-22', '上海', 'USD', A2, 88.5),     // 第 6 行：新账号，新增（界面上取消勾选）
-      row('2026-11-22', '上海', 'CNY', A3, 10),       // 第 7、8 行：同一天两个不同余额
-      row('2026-11-22', '上海', 'CNY', A3, 11),
-      row('2026-11-22', '上海', '人民币', A4, 5),      // 第 9 行：币种不是英文代码
-      row('2026-11-20', '北京', 'CNY', B1, 600)       // 第 10 行：另一开户地
+      row('2026-11-20', 'GB', 'CNY', A1, 950),      // 第 3 行：与已有记录的银行原值相同
+      row('2026-11-21', 'GB', 'CNY', A1, 1200),     // 第 4 行：替换人工录入的 1100
+      row('2026-11-22', 'GB', 'CNY', A1, 1300),     // 第 5 行：新增
+      row('2026-11-22', 'GB', 'USD', A2, 88.5),     // 第 6 行：新账号，新增（界面上取消勾选）
+      row('2026-11-22', 'GB', 'CNY', A3, 10),       // 第 7、8 行：同一天两个不同余额
+      row('2026-11-22', 'GB', 'CNY', A3, 11),
+      row('2026-11-22', 'GB', '人民币', A4, 5),      // 第 9 行：币种不是英文代码
+      row('2026-11-20', 'LU', 'CNY', B1, 600)       // 第 10 行：另一开户地
     ]);
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, 'Sheet1');
@@ -165,7 +165,7 @@ function parent() {
     ], '确认弹窗逐行：账期由近到远，新增 / 替换默认勾选，相同的行不可选');
     check(/第 7、8 行 .*2 个不同的余额/.test(result.dialog.blockedText), '未导入：同一天两个不同余额', result.dialog.blockedText);
     check(/第 9 行 .*币种「人民币」不是币种映射表里的英文代码/.test(result.dialog.blockedText), '未导入：币种不是英文代码', result.dialog.blockedText);
-    check(/1 行的银行名 \/ 开户地不是「导入行 \/ 上海」/.test(result.dialog.blockedText), '未导入：另一开户地的行只计数', result.dialog.blockedText);
+    check(/1 行的银行名 \/ 开户地不是「导入行 \/ GB」/.test(result.dialog.blockedText), '未导入：另一开户地的行只计数', result.dialog.blockedText);
     check(/将导入 3 条：新增 2 条，替换 1 条/.test(result.dialog.summaryBefore), '汇总：默认导入 3 条', result.dialog.summaryBefore);
     check(/将导入 2 条：新增 1 条，替换 1 条/.test(result.dialog.summaryAfterUncheck), '汇总：取消一行后导入 2 条', result.dialog.summaryAfterUncheck);
     check(/已导入 2 条余额（新增 1 条，替换 1 条）/.test(result.feedbackAfterImport), '导入后本页提示', result.feedbackAfterImport);

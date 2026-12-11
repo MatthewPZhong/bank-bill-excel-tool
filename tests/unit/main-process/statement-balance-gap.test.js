@@ -50,7 +50,7 @@ const {
 const ROOT = path.join(__dirname, '..', '..', '..');
 const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'];
 const BALANCE_FIELDS = ['银行名称', '所在地', '币种', '银行账号', '账单日期', '期初余额', '期初可用余额', '期末余额', '期末可用余额'];
 
@@ -267,7 +267,7 @@ test('文件内断档：列出断档信息，且不返回余额记录', () => {
   assert.equal(error.message, '账单日期不连续，请确认是否补录断档前一日的期末余额');
   assert.deepEqual(error.context.gaps, [{
     templateName: TEMPLATE_NAME,
-    bankName: '中行',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'USD',
     anchorDate: '2026-09-01',
@@ -276,7 +276,7 @@ test('文件内断档：列出断档信息，且不返回余额记录', () => {
     missingFrom: '2026-09-02',
     missingTo: '2026-09-03',
     suggestedSeedDate: '2026-09-03',
-    key: '中行-上海|M001|USD|2026-09-01|2026-09-04'
+    key: 'CITI-GB|M001|USD|2026-09-01|2026-09-04'
   }]);
 });
 
@@ -398,7 +398,7 @@ test('断档内的计算种子不作锚点，仍然提示；人工补录优先�
 });
 
 test('确认不补录后按断档前余额接着算，并返回跳过的断档', () => {
-  const key = '中行-上海|M001|USD|2026-09-01|2026-09-04';
+  const key = 'CITI-GB|M001|USD|2026-09-01|2026-09-04';
   const { result } = derive([
     ['2026-09-01', 'M001', 'USD', '100', ''],
     ['2026-09-04', 'M001', 'USD', '10', '']
@@ -417,10 +417,10 @@ test('确认键只覆盖同一断档：锚点变化后需要重新确认', () =>
     ['2026-09-01', 'M001', 'USD', '100', ''],
     ['2026-09-05', 'M001', 'USD', '10', '']
   ], [seed('M001', 'USD', '2026-08-31', 1000)], {
-    acknowledgedBalanceGapKeys: new Set(['中行-上海|M001|USD|2026-09-01|2026-09-04'])
+    acknowledgedBalanceGapKeys: new Set(['CITI-GB|M001|USD|2026-09-01|2026-09-04'])
   }));
   assert.equal(error.code, 'BALANCE_GAP_CONFIRM_REQUIRED');
-  assert.equal(error.context.gaps[0].key, '中行-上海|M001|USD|2026-09-01|2026-09-05');
+  assert.equal(error.context.gaps[0].key, 'CITI-GB|M001|USD|2026-09-01|2026-09-05');
 });
 
 test('多账号多币种的断档一次列全；同时缺首次种子时先走首次补录', () => {
@@ -484,7 +484,7 @@ function gapPrompt() {
   return {
     reason: 'gap',
     templateName: TEMPLATE_NAME,
-    bankName: '中行',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'USD',
     anchorDate: '2026-09-01',
@@ -492,10 +492,10 @@ function gapPrompt() {
     missingFrom: '2026-09-02',
     missingTo: '2026-09-03',
     suggestedSeedDate: '2026-09-03',
-    gapKey: '中行-上海|M001|USD|2026-09-01|2026-09-04',
+    gapKey: 'CITI-GB|M001|USD|2026-09-01|2026-09-04',
     gaps: [
-      { key: '中行-上海|M001|USD|2026-09-01|2026-09-04', merchantId: 'M001', currency: 'USD' },
-      { key: '中行-上海|M002|EUR|2026-09-01|2026-09-05', merchantId: 'M002', currency: 'EUR' }
+      { key: 'CITI-GB|M001|USD|2026-09-01|2026-09-04', merchantId: 'M001', currency: 'USD' },
+      { key: 'CITI-GB|M002|EUR|2026-09-01|2026-09-05', merchantId: 'M002', currency: 'EUR' }
     ]
   };
 }
@@ -518,13 +518,13 @@ function prepareSkip(payload, pendingPrompt = gapPrompt()) {
 
 test('不补录：只接受当前 prompt 列出的断档，并且不生成种子写入计划', () => {
   const { resolution, guardCalls } = prepareSkip({
-    skipBalanceGapKeys: ['中行-上海|M002|EUR|2026-09-01|2026-09-05', '中行-上海|M001|USD|2026-09-01|2026-09-04']
+    skipBalanceGapKeys: ['CITI-GB|M002|EUR|2026-09-01|2026-09-05', 'CITI-GB|M001|USD|2026-09-01|2026-09-04']
   });
   assert.equal(resolution.prepared.proceed, true);
   assert.equal(resolution.prepared.plan, null);
   assert.deepEqual(resolution.prepared.skipBalanceGapKeys, [
-    '中行-上海|M002|EUR|2026-09-01|2026-09-05',
-    '中行-上海|M001|USD|2026-09-01|2026-09-04'
+    'CITI-GB|M002|EUR|2026-09-01|2026-09-05',
+    'CITI-GB|M001|USD|2026-09-01|2026-09-04'
   ]);
   assert.deepEqual(resolution.prepared.skippedBalanceGaps.map((gap) => gap.merchantId), ['M002', 'M001']);
   assert.deepEqual(resolution.prepared.inputPaths, ['/tmp/source.xlsx']);
@@ -533,7 +533,7 @@ test('不补录：只接受当前 prompt 列出的断档，并且不生成种子
 
   for (const payload of [
     { skipBalanceGapKeys: [] },
-    { skipBalanceGapKeys: ['中行-上海|M009|USD|2026-09-01|2026-09-04'] },
+    { skipBalanceGapKeys: ['CITI-GB|M009|USD|2026-09-01|2026-09-04'] },
     { skipBalanceGapKeys: 'not-array' }
   ]) {
     const invalid = prepareSkip(payload).resolution.prepared;
@@ -541,7 +541,7 @@ test('不补录：只接受当前 prompt 列出的断档，并且不生成种子
     assert.equal(invalid.result.errorCode, 'BALANCE_GAP_CONFIRMATION_INVALID');
   }
   const nonGap = prepareSkip(
-    { skipBalanceGapKeys: ['中行-上海|M001|USD|2026-09-01|2026-09-04'] },
+    { skipBalanceGapKeys: ['CITI-GB|M001|USD|2026-09-01|2026-09-04'] },
     { templateName: TEMPLATE_NAME, merchantId: 'M001', currency: 'USD', targetBillDate: '2026-09-01' }
   ).resolution.prepared;
   assert.equal(nonGap.proceed, false);
@@ -718,8 +718,8 @@ test('生成层：未确认断档时只出明细，不写余额表和计算种�
   assert.ok(generated.detail && fs.existsSync(generated.detail.filePath));
   assert.equal(generated.balance, null);
   assert.deepEqual(generated.warnings.map((warning) => warning.type), ['balance-gap-confirm']);
-  assert.equal(generated.warnings[0].gaps[0].key, '中行-上海|M001|USD|2026-09-01|2026-09-04');
-  assert.deepEqual(readBalanceSeedRecords(storageRoot, '中行').map((record) => record.billDate), ['2026-08-31']);
+  assert.equal(generated.warnings[0].gaps[0].key, 'CITI-GB|M001|USD|2026-09-01|2026-09-04');
+  assert.deepEqual(readBalanceSeedRecords(storageRoot, 'CITI').map((record) => record.billDate), ['2026-08-31']);
 
   const importResult = generation.buildImportResultFromGeneratedFiles({
     generatedFiles: generated,
@@ -736,7 +736,7 @@ test('生成层：确认不补录后照常生成余额表与计算种子，并�
   const root = createTempRoot(t);
   const storageRoot = path.join(root, 'storage');
   const generation = createGenerationSeam(storageRoot, {
-    acknowledgedKeys: new Set(['中行-上海|M001|USD|2026-09-01|2026-09-04'])
+    acknowledgedKeys: new Set(['CITI-GB|M001|USD|2026-09-01|2026-09-04'])
   });
   upsertBalanceSeedRecord(storageRoot, {
     templateName: TEMPLATE_NAME, merchantId: 'M001', currency: 'USD',
@@ -761,7 +761,7 @@ test('生成层：确认不补录后照常生成余额表与计算种子，并�
     ['2026-09-04', 1110]
   ]);
   assert.deepEqual(
-    readBalanceSeedRecords(storageRoot, '中行').map((record) => [record.billDate, record.endBalance]),
+    readBalanceSeedRecords(storageRoot, 'CITI').map((record) => [record.billDate, record.endBalance]),
     [['2026-08-31', 1000], ['2026-09-01', 1100], ['2026-09-04', 1110]]
   );
 });
@@ -769,9 +769,9 @@ test('生成层：确认不补录后照常生成余额表与计算种子，并�
 test('主进程：断档确认结果与不补录告警文案', () => {
   const formatBalanceGapLine = loadMainFunction('formatBalanceGapLine');
   const gap = {
-    key: '中行-上海|M001|USD|2026-09-01|2026-09-04',
+    key: 'CITI-GB|M001|USD|2026-09-01|2026-09-04',
     templateName: TEMPLATE_NAME,
-    bankName: '中行',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'USD',
     anchorDate: '2026-09-01',
@@ -1291,10 +1291,10 @@ function loadGenerationWrappers(database, calls) {
 
 test('主进程：生成入口按本次使用的模板配置核对输出名称，等待期间改名造成同名时阻断（release/v3.2.15 复审）', () => {
   const calls = { generate: 0, remembered: 0 };
-  // 库里：渠道 BANK-SG（id 9）；模板 7 导入后已移入同名渠道 11「CMB-SH」。
+  // 库里：渠道 BANK-SG（id 9）；模板 7 导入后已移入同名渠道 11「SCB-GB」。
   const database = {
-    listStatementOutputOwners: () => ({ templates: [{ id: 5, name: 'other' }], channels: [{ id: 9, name: 'BANK-SG' }, { id: 11, name: 'CMB-SH' }] }),
-    getTemplate: (id) => (id === 7 ? { id: 7, name: 'CMB-SH', channelId: 11, channelName: 'CMB-SH' } : { id, name: 'renamed', channelId: null })
+    listStatementOutputOwners: () => ({ templates: [{ id: 5, name: 'other' }], channels: [{ id: 9, name: 'BANK-SG' }, { id: 11, name: 'SCB-GB' }] }),
+    getTemplate: (id) => (id === 7 ? { id: 7, name: 'SCB-GB', channelId: 11, channelName: 'SCB-GB' } : { id, name: 'renamed', channelId: null })
   };
   const wrappers = loadGenerationWrappers(database, calls);
   const stale = { id: 5, name: 'bank-sg', channelId: null };
@@ -1307,7 +1307,7 @@ test('主进程：生成入口按本次使用的模板配置核对输出名称�
   }
   assert.deepEqual(calls, { generate: 0, remembered: 0 });
   // 导入后移入同名渠道的模板：身份按当前归属，与自己的渠道不冲突；按文件名映射的虚拟模板跳过。
-  wrappers.generateStatementFiles({ config: { template: { id: 7, name: 'CMB-SH', channelId: null } } });
+  wrappers.generateStatementFiles({ config: { template: { id: 7, name: 'SCB-GB', channelId: null } } });
   wrappers.generateFilesFromRememberedContext({ template: { id: '__FILENAME_MAPPING__', name: 'BANK-SG' } });
   assert.deepEqual(calls, { generate: 1, remembered: 1 });
 });
@@ -1827,9 +1827,9 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
     const { buildOutputFilePath, mergeGeneratedXlsxFiles } = loadOutputPathHelpers(storageRoot, '2026-10-29');
     // 三个模板各一个账号；第三组断档（9-02、9-03 缺失）或没有首次种子，其余两组可以算出余额。
     const groups = [
-      { id: 1, templateName: '中行-上海', merchantId: 'M001', dates: ['2026-09-01', '2026-09-02'] },
-      { id: 2, templateName: '中行-北京', merchantId: 'M002', dates: ['2026-09-01', '2026-09-02'] },
-      { id: 3, templateName: '中行-深圳', merchantId: 'M003', dates: scenario === 'gap'
+      { id: 1, templateName: 'CITI-GB', merchantId: 'M001', dates: ['2026-09-01', '2026-09-02'] },
+      { id: 2, templateName: 'CITI-LU', merchantId: 'M002', dates: ['2026-09-01', '2026-09-02'] },
+      { id: 3, templateName: 'CITI-SG', merchantId: 'M003', dates: scenario === 'gap'
         ? ['2026-09-01', '2026-09-04']
         : scenario === 'invalid-date' ? ['', ''] : ['2026-09-01', '2026-09-02'] }
     ];
@@ -1884,7 +1884,7 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
       generateStatementFiles: (options) => {
         const result = generation.generateStatementFiles(options);
         // 大批量零金额行：每个跳过行一条告警（只在第一组附加，模拟 15 万行）
-        if (scenario === 'bulk-warnings' && options.config.template.name === '中行-上海') {
+        if (scenario === 'bulk-warnings' && options.config.template.name === 'CITI-GB') {
           return { ...result, warnings: result.warnings.concat(new Array(150000).fill({ type: 'detail-row-skipped', rowNumber: 2 })) };
         }
         // 模拟渠道组内只有不出余额的子模板在 9-01 有交易：各组余额记录都不含 9-01（明细照常含）
@@ -1950,7 +1950,7 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
         inputFilePaths: fileEntries.map((entry) => entry.filePath)
       }), /未找到有效的 BillDate/);
       assert.deepEqual([imported, findFileNames(storageRoot, /COMMON|BALANCE/)], [[], []], scenario);
-      assert.deepEqual(readBalanceSeedRecords(storageRoot, '中行').filter((record) => record.billDate === '2026-09-02'), [], scenario);
+      assert.deepEqual(readBalanceSeedRecords(storageRoot, 'CITI').filter((record) => record.billDate === '2026-09-02'), [], scenario);
       continue;
     }
     generateGroups({
@@ -1983,7 +1983,7 @@ test('主进程：按文件名映射多模板导入，任一模板组需补录�
     // 明细照常合并；已算出的两组照常写出计算种子，待处理的一组不写。
     assert.match(generatedFiles.detail.fileName, /^3-COMMON-/, scenario);
     assert.ok(fs.existsSync(generatedFiles.detail.filePath), scenario);
-    const computedSeeds = readBalanceSeedRecords(storageRoot, '中行')
+    const computedSeeds = readBalanceSeedRecords(storageRoot, 'CITI')
       .filter((record) => record.billDate === '2026-09-02')
       .map((record) => record.merchantId)
       .sort();
@@ -2783,11 +2783,11 @@ test('主进程：导出全部余额阻断时渠道组按渠道名列出失败�
   const result = await loadExportStatementByScope({
     ...deps,
     // 生成配置的 outputName：属于渠道的模板为渠道名。
-    buildStatementGenerationConfig: ({ template }) => ({ template, outputName: template.id === 1 ? '中行渠道-上海' : template.name }),
+    buildStatementGenerationConfig: ({ template }) => ({ template, outputName: template.id === 1 ? 'CITI渠道-GB' : template.name }),
     createErrorResult: (payload) => ({ status: 'error', ...payload })
   })('balance', 'all');
   assert.equal(result.status, 'error');
-  assert.deepEqual(result.detailLines, ['中行渠道-上海：2026-11-01 未找到期末余额']);
+  assert.deepEqual(result.detailLines, ['CITI渠道-GB：2026-11-01 未找到期末余额']);
 });
 
 // v3.2.17：补录余额「导入余额文件」所需的待补录账号清单
@@ -2836,8 +2836,8 @@ test('补录请求带的账号与当前待补录账号不一致时拒绝，不�
     { merchantId: 'M002', currency: 'USD' },
     { merchantId: 'M001', currency: 'EUR' },
     { merchantId: 'M001' },
-    { merchantId: 'M001', currency: 'USD', templateName: '工行-北京' },
-    { templateName: '工行-北京' }
+    { merchantId: 'M001', currency: 'USD', templateName: 'DB-LU' },
+    { templateName: 'DB-LU' }
   ]) {
     const rejected = prepare({ billDate: '2026-09-01', endBalance: '100', ...account });
     assert.equal(rejected.proceed, false);
@@ -2963,7 +2963,7 @@ test('主进程：多模板写出期间的系统异常写入日志时不带内�
   );
   let busy = null;
   try {
-    fs.openSync(path.join(os.tmpdir(), 'no-such-dir-b45', '1-中行-6222020200012345678-COMMON.xlsx'), 'r');
+    fs.openSync(path.join(os.tmpdir(), 'no-such-dir-b45', '1-CITI-6222020200012345678-COMMON.xlsx'), 'r');
   } catch (error) {
     busy = error;
   }

@@ -82,10 +82,10 @@ async function runReconIdFixEndToEndSmokeTests() {
     writeFourSheetXlsx({
       reconRows: [],
       businessRows: [
-        rowToBusinessAoa({ OrderId: 'M-1', BillType: 'biz', BillDate: '2026-04-09', Amount: 100, Bank: '工行', Currency: 'CNY', reconId: '' })
+        rowToBusinessAoa({ OrderId: 'M-1', BillType: 'biz', BillDate: '2026-04-09', Amount: 100, Bank: 'DB', Currency: 'CNY', reconId: '' })
       ],
       opponentRows: [
-        rowToOpponentAoa({ OrderId: 'M-1', BillType: 'biz', BillDate: '2026-04-09', Amount: 100, Bank: '工行', Currency: 'CNY', reconId: 'RID-OPP-M1' })
+        rowToOpponentAoa({ OrderId: 'M-1', BillType: 'biz', BillDate: '2026-04-09', Amount: 100, Bank: 'DB', Currency: 'CNY', reconId: 'RID-OPP-M1' })
       ],
       savePath: filePath
     });

@@ -59,37 +59,37 @@ async function run() {
 
   const headers = ['交易日期', '账号', '币种', '发生额'];
   const defineTemplate = (name) => database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers });
-  const owner = defineTemplate('招商银行-上海');
+  const owner = defineTemplate('SCB-GB');
   const channelId = database.saveMappings(owner.id, [], [], [], undefined, null, { channelAssignment: { mode: 'create' } })
     .channelAssignment.channelId;
-  const child = defineTemplate('招商银行-上海-子模板-1');
+  const child = defineTemplate('SCB-GB-子模板-1');
   database.saveMappings(child.id, [], [], [], undefined, null, { channelAssignment: { mode: 'join', channelId } });
-  const beijing = defineTemplate('招商银行-北京');
+  const luTemplate = defineTemplate('SCB-LU');
   const channelOwner = { kind: 'channel', id: channelId };
-  const beijingOwner = { kind: 'template', id: beijing.id };
-  const seedFile = getBalanceSeedFilePath(storageRoot, '招商银行');
+  const luOwner = { kind: 'template', id: luTemplate.id };
+  const seedFile = getBalanceSeedFilePath(storageRoot, 'SCB');
 
   // 生成链路写入的种子：渠道（输出名为渠道名）、迁移前子模板（写入者为子模板名）、同银行段普通模板。
-  writeSeed(storageRoot, '招商银行-上海', 'M001', 'USD', '2026-09-01', 1000);
-  writeSeed(storageRoot, '招商银行-上海', 'M001', 'USD', '2026-09-02', 1010);
-  writeSeed(storageRoot, '招商银行-上海', 'M001', 'USD', '2026-09-03', 1020);
-  writeSeed(storageRoot, '招商银行-上海-子模板-1', 'M002', 'CNY', '2026-08-31', 500, '账单里的余额');
-  writeSeed(storageRoot, '招商银行-北京', 'B001', 'CNY', '2026-09-01', 7000);
+  writeSeed(storageRoot, 'SCB-GB', 'M001', 'USD', '2026-09-01', 1000);
+  writeSeed(storageRoot, 'SCB-GB', 'M001', 'USD', '2026-09-02', 1010);
+  writeSeed(storageRoot, 'SCB-GB', 'M001', 'USD', '2026-09-03', 1020);
+  writeSeed(storageRoot, 'SCB-GB-子模板-1', 'M002', 'CNY', '2026-08-31', 500, '账单里的余额');
+  writeSeed(storageRoot, 'SCB-LU', 'B001', 'CNY', '2026-09-01', 7000);
 
   const results = [];
   const cases = [
     ['① 渠道与普通模板各自只列自己写入的种子，渠道包含迁移前子模板写入的种子', () => {
       const channelList = listOwnerSeeds({ database, storageRoot, owner: channelOwner });
-      assert.equal(channelList.owner.name, '招商银行-上海');
-      assert.equal(channelList.owner.seedFileName, '招商银行.json');
+      assert.equal(channelList.owner.name, 'SCB-GB');
+      assert.equal(channelList.owner.seedFileName, 'SCB.json');
       assert.deepEqual(summarize(channelList.records), [
-        ['M001', '2026-09-03', 1020, CALCULATED, '招商银行-上海'],
-        ['M001', '2026-09-02', 1010, CALCULATED, '招商银行-上海'],
-        ['M001', '2026-09-01', 1000, CALCULATED, '招商银行-上海'],
-        ['M002', '2026-08-31', 500, '账单里的余额', '招商银行-上海-子模板-1']
+        ['M001', '2026-09-03', 1020, CALCULATED, 'SCB-GB'],
+        ['M001', '2026-09-02', 1010, CALCULATED, 'SCB-GB'],
+        ['M001', '2026-09-01', 1000, CALCULATED, 'SCB-GB'],
+        ['M002', '2026-08-31', 500, '账单里的余额', 'SCB-GB-子模板-1']
       ]);
-      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: beijingOwner }).records), [
-        ['B001', '2026-09-01', 7000, CALCULATED, '招商银行-北京']
+      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: luOwner }).records), [
+        ['B001', '2026-09-01', 7000, CALCULATED, 'SCB-LU']
       ]);
       assert.throws(
         () => listOwnerSeeds({ database, storageRoot, owner: { kind: 'template', id: child.id } }),
@@ -99,27 +99,27 @@ async function run() {
     ['② 修改余额后该条为人工录入、写入者为渠道名，生成链路按人工录入找锚点时读到新值', () => {
       const target = listOwnerSeeds({ database, storageRoot, owner: channelOwner }).records
         .find((record) => record.billDate === '2026-09-02');
-      const otherBefore = readBalanceSeedRecords(storageRoot, '招商银行').filter((record) => record.billDate !== '2026-09-02');
+      const otherBefore = readBalanceSeedRecords(storageRoot, 'SCB').filter((record) => record.billDate !== '2026-09-02');
       const result = updateOwnerSeed({
         database, storageRoot,
         payload: { owner: channelOwner, key: keyOf(target), expected: target, endBalance: '1,005.25' }
       });
       assert.equal(result.status, 'success');
       assert.equal(result.filePath, seedFile);
-      const stored = readBalanceSeedRecords(storageRoot, '招商银行');
+      const stored = readBalanceSeedRecords(storageRoot, 'SCB');
       const updated = stored.find((record) => record.merchantId === 'M001' && record.billDate === '2026-09-02');
-      assert.deepEqual([updated.endBalance, updated.generationMethod, updated.templateName], [1005.25, MANUAL, '招商银行-上海']);
+      assert.deepEqual([updated.endBalance, updated.generationMethod, updated.templateName], [1005.25, MANUAL, 'SCB-GB']);
       const otherAfter = stored.filter((record) => record.billDate !== '2026-09-02');
       assert.deepEqual(otherAfter, otherBefore);
       const anchor = findPreviousBalanceSeed(storageRoot, {
-        bankName: '招商银行', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-09-05', generationMethod: MANUAL
+        bankName: 'SCB', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-09-05', generationMethod: MANUAL
       });
       assert.deepEqual([anchor.billDate, anchor.endBalance], ['2026-09-02', 1005.25]);
     }],
     ['③ 列表读取后种子被生成覆盖：修改与删除返回 conflict，文件保留生成写入的值', () => {
       const target = listOwnerSeeds({ database, storageRoot, owner: channelOwner }).records
         .find((record) => record.billDate === '2026-09-03');
-      writeSeed(storageRoot, '招商银行-上海', 'M001', 'USD', '2026-09-03', 1030);
+      writeSeed(storageRoot, 'SCB-GB', 'M001', 'USD', '2026-09-03', 1030);
       const before = fs.readFileSync(seedFile, 'utf8');
       const updated = updateOwnerSeed({
         database, storageRoot,
@@ -128,7 +128,7 @@ async function run() {
       const deleted = deleteOwnerSeed({ database, storageRoot, payload: { owner: channelOwner, key: keyOf(target), expected: target } });
       assert.deepEqual([updated.status, deleted.status], ['conflict', 'conflict']);
       assert.equal(fs.readFileSync(seedFile, 'utf8'), before);
-      const stored = readBalanceSeedRecords(storageRoot, '招商银行')
+      const stored = readBalanceSeedRecords(storageRoot, 'SCB')
         .find((record) => record.merchantId === 'M001' && record.billDate === '2026-09-03');
       assert.equal(stored.endBalance, 1030);
     }],
@@ -139,28 +139,28 @@ async function run() {
       assert.equal(result.status, 'success');
       assert.equal(result.previous.endBalance, 1030);
       const previous = findPreviousBalanceSeed(storageRoot, {
-        bankName: '招商银行', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-09-04'
+        bankName: 'SCB', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-09-04'
       });
       assert.deepEqual([previous.billDate, previous.endBalance], ['2026-09-02', 1005.25]);
-      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: beijingOwner }).records), [
-        ['B001', '2026-09-01', 7000, CALCULATED, '招商银行-北京']
+      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: luOwner }).records), [
+        ['B001', '2026-09-01', 7000, CALCULATED, 'SCB-LU']
       ]);
-      assert.equal(readBalanceSeedRecords(storageRoot, '招商银行').length, 4);
+      assert.equal(readBalanceSeedRecords(storageRoot, 'SCB').length, 4);
     }],
     ['⑤ 渠道改名后按新名称的银行段读取，旧银行段的渠道与子模板种子在同文件的普通模板下可见', () => {
-      database.renameStatementChannel(channelId, '招行-上海');
+      database.renameStatementChannel(channelId, 'SCBANK-GB');
       const renamed = listOwnerSeeds({ database, storageRoot, owner: channelOwner });
-      assert.deepEqual([renamed.owner.name, renamed.owner.seedFileName, renamed.records.length], ['招行-上海', '招行.json', 0]);
+      assert.deepEqual([renamed.owner.name, renamed.owner.seedFileName, renamed.records.length], ['SCBANK-GB', 'SCBANK.json', 0]);
       // v3.2.18（D3）：日期从新到旧，同一天按账户号升序。
-      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: beijingOwner }).records), [
-        ['M001', '2026-09-02', 1005.25, MANUAL, '招商银行-上海'],
-        ['B001', '2026-09-01', 7000, CALCULATED, '招商银行-北京'],
-        ['M001', '2026-09-01', 1000, CALCULATED, '招商银行-上海'],
-        ['M002', '2026-08-31', 500, '账单里的余额', '招商银行-上海-子模板-1']
+      assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: luOwner }).records), [
+        ['M001', '2026-09-02', 1005.25, MANUAL, 'SCB-GB'],
+        ['B001', '2026-09-01', 7000, CALCULATED, 'SCB-LU'],
+        ['M001', '2026-09-01', 1000, CALCULATED, 'SCB-GB'],
+        ['M002', '2026-08-31', 500, '账单里的余额', 'SCB-GB-子模板-1']
       ]);
-      writeSeed(storageRoot, '招行-上海', 'M001', 'USD', '2026-09-10', 2000);
+      writeSeed(storageRoot, 'SCBANK-GB', 'M001', 'USD', '2026-09-10', 2000);
       assert.deepEqual(summarize(listOwnerSeeds({ database, storageRoot, owner: channelOwner }).records), [
-        ['M001', '2026-09-10', 2000, CALCULATED, '招行-上海']
+        ['M001', '2026-09-10', 2000, CALCULATED, 'SCBANK-GB']
       ]);
     }]
   ];

@@ -172,8 +172,8 @@ async function runScript(scriptPath, { serial = true } = {}) {
 
 // v2.1.9 SR-policy-1：把 results 组装为 markdown 表（含时间戳 + DO NOT EDIT 注释）
 //   format：spec §12.2.1
-//   ts：ISO 8601 with +08:00 偏移（中国时区固定显示，便于审计跨时区一致）
-function buildPolicyChecklistSection(results, { timestamp = formatChinaTimestamp() } = {}) {
+//   ts：ISO 8601，固定按洛杉矶时间（America/Los_Angeles）显示并带当时的偏移，便于审计跨机器一致
+function buildPolicyChecklistSection(results, { timestamp = formatLosAngelesTimestamp() } = {}) {
   const lines = [];
   lines.push('## 七、当前集成测试清单（自动同步）');
   lines.push('');
@@ -213,19 +213,32 @@ function stripVolatileChecklistFields(section) {
     .join('\n');
 }
 
-// v2.1.9 SR-policy-1：ISO 时间戳 + 中国时区固定 +08:00（避免在不同 OS / 不同时区机器跑产生混乱差异）
-function formatChinaTimestamp(date = new Date()) {
-  // 转换为东八区（UTC + 8h）
-  const cnMs = date.getTime() + 8 * 60 * 60 * 1000;
-  const d = new Date(cnMs);
+// ISO 时间戳，固定按洛杉矶时间显示（不随运行机器的时区变化，CI 的 UTC 机器上结果一样）；
+// 偏移随夏令时取 -07:00 或 -08:00。
+const POLICY_TIME_ZONE = 'America/Los_Angeles';
+const POLICY_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  timeZone: POLICY_TIME_ZONE,
+  hourCycle: 'h23',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
+});
+
+function formatLosAngelesTimestamp(date = new Date()) {
+  const parts = Object.fromEntries(POLICY_TIME_FORMAT.formatToParts(date).map((part) => [part.type, part.value]));
+  const wallClockAsUtc = Date.UTC(
+    Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+    Number(parts.hour), Number(parts.minute), Number(parts.second)
+  );
+  const offsetMinutes = Math.round((wallClockAsUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+  const sign = offsetMinutes < 0 ? '-' : '+';
+  const absolute = Math.abs(offsetMinutes);
   const pad = (n) => String(n).padStart(2, '0');
-  const y = d.getUTCFullYear();
-  const mo = pad(d.getUTCMonth() + 1);
-  const da = pad(d.getUTCDate());
-  const h = pad(d.getUTCHours());
-  const mi = pad(d.getUTCMinutes());
-  const se = pad(d.getUTCSeconds());
-  return `${y}-${mo}-${da}T${h}:${mi}:${se}+08:00`;
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`;
 }
 
 // v2.1.9 SR-policy-1：in-place 替换 rules/integration-test-policy.md 的 §七 章节
@@ -245,7 +258,7 @@ function syncPolicyChecklist(results, { policyPath = POLICY_PATH, now = new Date
     return { synced: false, reason: 'read-failed', error: err && err.message };
   }
 
-  const newSection = buildPolicyChecklistSection(results, { timestamp: formatChinaTimestamp(now) });
+  const newSection = buildPolicyChecklistSection(results, { timestamp: formatLosAngelesTimestamp(now) });
 
   // 定位 §七 章节：从 `## 七、` 开始到下一个 `## ` 章节标题（不含）或文件末
   //   注意：必须用非贪婪 + lookahead 到 `\n## `（避免误吃掉后续章节）
@@ -332,7 +345,7 @@ if (require.main === module) {
 module.exports = {
   buildPolicyChecklistSection,
   syncPolicyChecklist,
-  formatChinaTimestamp,
+  formatLosAngelesTimestamp,
   // v3.2.15 B43：分片、并发与独占
   HEAVY_SCRIPTS_FIRST,
   isExclusiveScript,

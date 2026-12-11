@@ -81,8 +81,8 @@ test.beforeEach(() => {
   setupDb();
   channels = {
     general: channelsRepo.getBuiltinGeneral(db),
-    icbc_sh: channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' }),
-    cmb_bj: channelsRepo.createChannel(db, { name: '招商', ownerLocation: '北京' })
+    db_gb: channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' }),
+    scb_lu: channelsRepo.createChannel(db, { name: 'SCB', ownerLocation: 'LU' })
   };
 });
 
@@ -94,7 +94,7 @@ test.afterEach(() => {
 test.describe('v2.1.13 builtin-fixed 在 dispatcher 的执行', () => {
   test('runScenario：builtin-fixed（含 extractByFeature）复用 C1 提取；缺 config 抛错', () => {
     const sc = makeBuiltinFixedScenario();
-    const rows = [makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })];
+    const rows = [makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })];
     const result = runScenario(sc, rows);
     assert.ok(result.lockedRowIds && result.lockedRowIds.size >= 1, 'builtin-fixed 应通过 C1 提取命中');
 
@@ -105,41 +105,41 @@ test.describe('v2.1.13 builtin-fixed 在 dispatcher 的执行', () => {
   test('默认（无适用渠道 null）→ 对所有渠道行生效', () => {
     const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: null })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '招商', location: '北京', customerRef: 'BFT987654321098' }),
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', customerRef: 'BFT987654321098' }),
       makeBankRow({ rowId: 'r3', channel: '未知', location: '未知', customerRef: 'CFT111122223333' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.modifiedRows.length, 3, '默认全部生效 → 3 行都提取');
   });
 
-  test('适用渠道限定 [工商] → 仅工商行生效', () => {
-    const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: [channels.icbc_sh.id] })];
+  test('适用渠道限定 [DB] → 仅DB行生效', () => {
+    const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: [channels.db_gb.id] })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '招商', location: '北京', customerRef: 'BFT987654321098' }),
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', customerRef: 'BFT987654321098' }),
       makeBankRow({ rowId: 'r3', channel: '未知', location: '未知', customerRef: 'CFT111122223333' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
-    assert.strictEqual(result.modifiedRows.length, 1, '仅工商行生效');
+    assert.strictEqual(result.modifiedRows.length, 1, '仅DB行生效');
     assert.strictEqual(result.modifiedRows[0]._rowId, 'r1');
   });
 
   test('适用渠道空数组 [] → 等同全部生效', () => {
     const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: [] })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '招商', location: '北京', customerRef: 'BFT987654321098' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', customerRef: 'BFT987654321098' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.modifiedRows.length, 2, '空数组 = 全部生效');
   });
 
-  test('适用渠道限定 [招商] → 工商行不生效（兜底语义保持，未匹配渠道行也不生效）', () => {
-    const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: [channels.cmb_bj.id] })];
+  test('适用渠道限定 [SCB] → DB行不生效（兜底语义保持，未匹配渠道行也不生效）', () => {
+    const scenarios = [makeBuiltinFixedScenario({ applicableChannelIds: [channels.scb_lu.id] })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '招商', location: '北京', customerRef: 'BFT987654321098' }),
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', customerRef: 'BFT987654321098' }),
       makeBankRow({ rowId: 'r3', channel: '未知', location: '未知', customerRef: 'CFT111122223333' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -211,7 +211,7 @@ test.describe('P2-3 run 路径 builtin-fixed displayIndex 对齐 manager（端�
     assert.ok(c1Di > 1, 'listScenarios：普通 C1 排在 builtin-fixed 之后');
 
     // 构造只命中 builtin-fixed（FT 特征）的行；普通 C1 条件是 ZZZ 不会命中
-    const rows = [makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })];
+    const rows = [makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })];
     const dispatchScenarios = buildDispatchScenarios();
     const result = runAllScenarios(rows, null, dispatchScenarios, makeDeps());
 
@@ -252,9 +252,9 @@ test.describe('v3.2.17 builtin-fixed 提取调拨订单对账ID 限 FundType', (
 
   test('FundType=FundTransfer-in / FundTransfer-out（含首尾空格）→ 提取', () => {
     const rows = [
-      makeBankRow({ rowId: 'in', channel: '工商', location: '上海', customerRef: FT_ID, fundType: 'FundTransfer-in' }),
-      makeBankRow({ rowId: 'out', channel: '工商', location: '上海', customerRef: FT_ID, fundType: 'FundTransfer-out' }),
-      makeBankRow({ rowId: 'padded', channel: '工商', location: '上海', customerRef: FT_ID, fundType: ' FundTransfer-out ' })
+      makeBankRow({ rowId: 'in', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: 'FundTransfer-in' }),
+      makeBankRow({ rowId: 'out', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: 'FundTransfer-out' }),
+      makeBankRow({ rowId: 'padded', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: ' FundTransfer-out ' })
     ];
     const result = runBuiltin(rows);
     assert.deepStrictEqual([...result.lockedRowIds].sort(), ['in', 'out', 'padded']);
@@ -265,9 +265,9 @@ test.describe('v3.2.17 builtin-fixed 提取调拨订单对账ID 限 FundType', (
     const fundTypes = ['Inbound', 'outbound', 'Charge', '', 'InternelFundTransfer-in', 'InternelFundTransfer-out',
       'FundTransfer-in&FX', 'Fundtransfer-out&FX', 'fundtransfer-in', 'FUNDTRANSFER-OUT'];
     const rows = fundTypes.map((fundType, index) => makeBankRow({
-      rowId: `r${index}`, channel: '工商', location: '上海', customerRef: FT_ID, recon: 'OLD', fundType
+      rowId: `r${index}`, channel: 'DB', location: 'GB', customerRef: FT_ID, recon: 'OLD', fundType
     }));
-    rows.push({ _rowId: 'missing', Channel: '工商', CustomerRef: FT_ID, ReconciliationId: 'OLD' });
+    rows.push({ _rowId: 'missing', Channel: 'DB', CustomerRef: FT_ID, ReconciliationId: 'OLD' });
     const result = runBuiltin(rows);
     assert.strictEqual(result.lockedRowIds.size, 0);
     assert.deepStrictEqual(result.modifications, []);
@@ -302,8 +302,8 @@ test.describe('v3.2.17 builtin-fixed 提取调拨订单对账ID 限 FundType', (
       }
     };
     const rows = [
-      makeBankRow({ rowId: 'inbound', channel: '工商', location: '上海', customerRef: FT_ID, fundType: 'Inbound' }),
-      makeBankRow({ rowId: 'transfer', channel: '工商', location: '上海', customerRef: FT_ID, fundType: 'FundTransfer-out' })
+      makeBankRow({ rowId: 'inbound', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: 'Inbound' }),
+      makeBankRow({ rowId: 'transfer', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: 'FundTransfer-out' })
     ];
     const result = runAllScenarios(rows, null, [builtin, later], makeDeps());
     const hitById = new Map(result.modifiedRows.map((row) => [row._rowId, row._hitScenarioId]));
@@ -314,7 +314,7 @@ test.describe('v3.2.17 builtin-fixed 提取调拨订单对账ID 限 FundType', (
 
   test('用户自建的 extract-recon-id 提取场景不受 FundType 门控影响', () => {
     const userScenario = { ...makeBuiltinFixedScenario(), category: 'extract-recon-id' };
-    const rows = [makeBankRow({ rowId: 'inbound', channel: '工商', location: '上海', customerRef: FT_ID, fundType: 'Inbound' })];
+    const rows = [makeBankRow({ rowId: 'inbound', channel: 'DB', location: 'GB', customerRef: FT_ID, fundType: 'Inbound' })];
     const result = runScenario(userScenario, rows);
     assert.deepStrictEqual([...result.lockedRowIds], ['inbound']);
     assert.strictEqual(rows[0].ReconciliationId, FT_ID);

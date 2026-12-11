@@ -36,14 +36,14 @@ test('为空、含「-」、中文、符号或全角字母时拒绝，并说明�
 });
 
 test('与已有模板（含子模板）或渠道重名时拒绝，忽略大小写；模板优先于渠道判断', () => {
-  const templates = [{ name: 'metacomp-sg' }, { name: 'DBS-HK-子模板-1' }];
+  const templates = [{ name: 'metacomp-sg' }, { name: 'DBS-AU-子模板-1' }];
   const channels = [{ name: 'Kbank-VN' }, { name: 'METACOMP-SG' }];
   assert.equal(findTemplateImportNameConflict({ templateName: 'METACOMP-SG', templates, channels }).errorCode, 'TEMPLATE_NAME_DUPLICATED');
   assert.match(findTemplateImportNameConflict({ templateName: 'METACOMP-SG', templates, channels }).message, /已有同名模板「metacomp-sg」/);
   const channelConflict = findTemplateImportNameConflict({ templateName: 'KBANK-VN', templates, channels });
   assert.equal(channelConflict.errorCode, 'TEMPLATE_NAME_CHANNEL_CONFLICT');
   assert.match(channelConflict.message, /已有同名渠道「Kbank-VN」/);
-  assert.equal(findTemplateImportNameConflict({ templateName: 'DBS-HK', templates, channels }), null);
+  assert.equal(findTemplateImportNameConflict({ templateName: 'DBS-AU', templates, channels }), null);
   assert.equal(findTemplateImportNameConflict({ templateName: 'NEW-SG' }), null);
 });
 

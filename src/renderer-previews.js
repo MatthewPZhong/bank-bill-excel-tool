@@ -136,7 +136,7 @@
 
     function applyNewAccountPreviewState() {
       setCurrentModule(MODULES.newAccountGenerator.id);
-      newAccountPreview.applyRows([{ bankName:'中国银行',location:'香港',currency:'USD',bankAccount:'6222000000000001',openingDate:'2026-01-01',isMultiCurrency:false,currencies:[] }]);
+      newAccountPreview.applyRows([{ bankName:'CITI',location:'US',currency:'USD',bankAccount:'6222000000000001',openingDate:'2026-01-01',isMultiCurrency:false,currencies:[] }]);
       updateNewAccountGenerateAvailability();
       setNewAccountExportAvailability(true);
       setNewAccountStatus('新开账户余额账单可导出', 'success', {
@@ -147,8 +147,8 @@
 
     // v3.2.15：示例含一个展开的渠道（两个子模板）与普通模板。
     const PREVIEW_CHANNEL_TEMPLATES = Object.freeze([
-      { id: 'preview-template-11', name: '招商银行-上海', channelId: 1, channelName: '招商银行-上海', bigAccountSummary: '6222000000000001' },
-      { id: 'preview-template-12', name: '招商银行-上海-子模板-1', channelId: 1, channelName: '招商银行-上海', bigAccountSummary: '来自账单' }
+      { id: 'preview-template-11', name: 'SCB-GB', channelId: 1, channelName: 'SCB-GB', bigAccountSummary: '6222000000000001' },
+      { id: 'preview-template-12', name: 'SCB-GB-子模板-1', channelId: 1, channelName: 'SCB-GB', bigAccountSummary: '来自账单' }
     ]);
 
     function applyTemplateManagerPreviewState() {
@@ -162,7 +162,7 @@
         },
         {
           id: 'preview-template-2',
-          name: 'BankABC-HK',
+          name: 'BankABC-AU',
           bigAccountSummary: '未设置'
         },
         {
@@ -183,9 +183,9 @@
       return {
         template: {
           id: 'preview-template-12',
-          name: '招商银行-上海-子模板-1',
+          name: 'SCB-GB-子模板-1',
           channelId: 1,
-          channelName: '招商银行-上海',
+          channelName: 'SCB-GB',
           headers: [
             '交易日期',
             '起息日期',
@@ -263,7 +263,7 @@
       setCurrentModule(MODULES.statementGenerator.id);
       openModal(() => createTemplateRenameDialog({
         id: 'preview-template-2',
-        name: 'BankABC-HK'
+        name: 'BankABC-AU'
       }));
     }
 
@@ -366,7 +366,7 @@
       // 准备模板下拉数据（实模板列表，下拉显示）
       configurationPreview.templates([
         { id: 'preview-template-1', name: 'LusoBank-MO', channelId: null, channelName: '', bigAccountSummary: '来自账单' },
-        { id: 'preview-template-2', name: 'BankABC-HK', channelId: null, channelName: '', bigAccountSummary: '未设置' },
+        { id: 'preview-template-2', name: 'BankABC-AU', channelId: null, channelName: '', bigAccountSummary: '未设置' },
         { id: 'preview-template-3', name: 'PingPong-US', channelId: null, channelName: '', bigAccountSummary: '62220000000000012345' },
         { id: 'preview-template-4', name: 'HSBC-SG', channelId: null, channelName: '', bigAccountSummary: '3个' }
       ]);
@@ -585,8 +585,8 @@
             accountLabel: '6222000000000001（USD）',
             billDate: '2026-11-01',
             rows: [
-              { fileName: '招商银行-上海-11月.xlsx', sourceRowNumber: 5, kept: true },
-              { fileName: '招商银行-上海-11月.xlsx', sourceRowNumber: 9, kept: false }
+              { fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 5, kept: true },
+              { fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 9, kept: false }
             ]
           },
           {
@@ -594,8 +594,8 @@
             accountLabel: '6222000000000001（USD）',
             billDate: '2026-11-02',
             rows: [
-              { fileName: '招商银行-上海-11月.xlsx', sourceRowNumber: 12, kept: true },
-              { fileName: '招商银行-上海-11月（副本）.xlsx', sourceRowNumber: 12, kept: false }
+              { fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 12, kept: true },
+              { fileName: 'SCB-GB-11月（副本）.xlsx', sourceRowNumber: 12, kept: false }
             ]
           }
         ]
@@ -613,7 +613,7 @@
         ],
         templates: [
           { id: 'preview-template-1', name: 'LusoBank-MO' },
-          { id: 'preview-template-2', name: 'BankABC-HK' },
+          { id: 'preview-template-2', name: 'BankABC-AU' },
           { id: 'preview-template-4', name: 'HSBC-SG' }
         ],
         onDone: () => {}
@@ -682,7 +682,7 @@
       const rows = [
         { index: 0, fileIndex: 0, fileName: 'HSBC-SG-2026-03.xlsx', sourceRowNumber: 1 },
         { index: 1, fileIndex: 1, fileName: 'HSBC-SG-2026-03-block2.xlsx', sourceRowNumber: 1 },
-        { index: 2, fileIndex: 2, fileName: 'BankABC-HK-2026-03.xlsx', sourceRowNumber: 1 },
+        { index: 2, fileIndex: 2, fileName: 'BankABC-AU-2026-03.xlsx', sourceRowNumber: 1 },
         { index: 3, fileIndex: 3, fileName: 'PingPong-US-2026-03.xlsx', sourceRowNumber: 1 },
         { index: 4, fileIndex: 4, fileName: 'LusoBank-MO-2026-03-verylongfilename-extra.xlsx', sourceRowNumber: 1 }
       ];
@@ -769,7 +769,7 @@
       const fileRows = [
         'HSBC-SG-2026-03.xlsx',
         'HSBC-SG-2026-03-block2.xlsx',
-        'BankABC-HK-2026-03.xlsx',
+        'BankABC-AU-2026-03.xlsx',
         'PingPong-US-2026-03.xlsx'
       ];
       const extracted = [
@@ -918,7 +918,7 @@
             const regionInput = dialogRoot.querySelector('input[data-field="payment-region"]');
             const bigAccountInput = dialogRoot.querySelector('input[data-field="payment-big-account"]');
             if (bankInput) bankInput.value = 'BGL';
-            if (regionInput) regionInput.value = 'CN';
+            if (regionInput) regionInput.value = 'LU';
             if (bigAccountInput) bigAccountInput.value = '202782001、202782002';
           }, 360);
         }, 280);

@@ -12,16 +12,16 @@
 //   不参与任何一轮命中。过滤读把这些噪声排除 → 两路输出必须完全一致。
 //
 // 覆盖代表性数据（一次 run 同时驱动多轮）：
-//   - R1   reconid 1v1 命中（BOSH 行）
-//   - R2   offset-bill-mark 命中（BOSH 行 B-BOSH-1：BillTag 含 OFFSET → Transaction Description='已对账'）
+//   - R1   reconid 1v1 命中（BNP 行）
+//   - R2   offset-bill-mark 命中（BNP 行 B-BNP-1：BillTag 含 OFFSET → Transaction Description='已对账'）
 //          ⚠️ 原 C3 gateway-recon-join 退役（需求2）且其 fixture schema 过时 → R2 dead round；改用
 //             不会退役、确定 fire 的 offset-bill-mark builtin，并加 rounds.r2 命中守卫防复发。
 //   - R3.5 DBS-Charge 资金校验命中（DBS 行：调拨对账单赋 ReconciliationId/FundType + 网关 amount 判 outbound）
 //   - R4   fund-nature-check 命中（HX-out：完整 exactRows 按账号/币种/金额/方向严格匹配）
 //   - R5s2 FundTransfer 网关回填命中（reconSourceMid:false 走网关引擎）
 //   - R5s3 Inbound-VA 剔除命中
-//   - 多 Channel：BOSH / JPM / DBS / 空 Channel 银行行并存
-//   - 空 Channel 网关行（验空值集分支）+ 噪声网关行（Channel=ICBC/ABC，过滤读应排除、全表读应被忽略）
+//   - 多 Channel：BNP / JPM / DBS / 空 Channel 银行行并存
+//   - 空 Channel 网关行（验空值集分支）+ 噪声网关行（Channel=DB/ABC，过滤读应排除、全表读应被忽略）
 //
 // 用法：node scripts/integration/gateway-channel-filter-equivalence.js
 
@@ -68,8 +68,8 @@ function makeBankRow(o = {}) {
     'Debit Amount': o['Debit Amount'] ?? '',
     BillDate: o.BillDate ?? '2026-06-01',
     'Transaction Description': o['Transaction Description'] ?? '',
-    Channel: o.Channel ?? 'BOSH',
-    地区: o['地区'] ?? 'CN',
+    Channel: o.Channel ?? 'BNP',
+    地区: o['地区'] ?? 'FR',
     BillTag: o.BillTag ?? ''
   };
 }
@@ -112,7 +112,7 @@ function dispRow(o = {}) {
 //   时直接 return（c3-gateway-recon-join.js:103） → C3 那轮是 dead round，R2 路径从未真触发。
 //   故改用不会退役、确定 fire 的 offset-bill-mark builtin（构造照搬单测 reconciliation-orchestrator.test.js
 //   makeR2OffsetScenario）：命中 BillTag 含 'OFFSET' 的银行行 → 写 Transaction Description='已对账'。
-//   它是纯银行行打标、不消费网关行；命中靠承载行的 BillTag（B-BOSH-1，Channel=BOSH 已在过滤集内）。
+//   它是纯银行行打标、不消费网关行；命中靠承载行的 BillTag（B-BNP-1，Channel=BNP 已在过滤集内）。
 function makeR2OffsetScenario() {
   return {
     id: 200,
@@ -192,11 +192,11 @@ function makeDbsChargeScenario() {
 
 function buildBankRows() {
   return [
-    // BOSH：R1 reconid 1v1 + R2 offset-bill-mark 打标（BillTag 含 OFFSET → Transaction Description='已对账'）
-    //   Channel=BOSH 已在银行单 Channel 集合内 → R2 命中行天然被过滤读纳入（满足「命中行带 Channel」要求）。
-    makeBankRow({ _rowId: 'B-BOSH-1', Channel: 'BOSH', MerchantId: 'M-BOSH', 'Credit Amount': '100', ReconciliationId: 'RID-BOSH-1', BillTag: 'OFFSET-1' }),
-    // BOSH：R5s2 FundTransfer-out 回填（reconid 空，等网关回填）
-    makeBankRow({ _rowId: 'B-BOSH-2', Channel: 'BOSH', MerchantId: 'M-BOSH', FundType: 'FundTransfer-out', 'Debit Amount': '50', BillDate: '2026-06-01' }),
+    // BNP：R1 reconid 1v1 + R2 offset-bill-mark 打标（BillTag 含 OFFSET → Transaction Description='已对账'）
+    //   Channel=BNP 已在银行单 Channel 集合内 → R2 命中行天然被过滤读纳入（满足「命中行带 Channel」要求）。
+    makeBankRow({ _rowId: 'B-BNP-1', Channel: 'BNP', MerchantId: 'M-BNP', 'Credit Amount': '100', ReconciliationId: 'RID-BNP-1', BillTag: 'OFFSET-1' }),
+    // BNP：R5s2 FundTransfer-out 回填（reconid 空，等网关回填）
+    makeBankRow({ _rowId: 'B-BNP-2', Channel: 'BNP', MerchantId: 'M-BNP', FundType: 'FundTransfer-out', 'Debit Amount': '50', BillDate: '2026-06-01' }),
     // JPM：R4 HX-out（ReconID/账号/币种/金额/方向完整命中 → FundType=HX-out）
     makeBankRow({
       _rowId: 'B-JPM-1',
@@ -214,17 +214,17 @@ function buildBankRows() {
     //   FundType 不含 'Inbound' 子串 → R5s3 命中后产剔除行（单候选直选，方向消歧自然通过）
     makeBankRow({ _rowId: 'B-BLANK-1', Channel: '', MerchantId: 'M-BLANK', ReconciliationId: 'RID-BLANK-1', FundType: 'Other' }),
     // 完全不命中行（无对应网关）：恒进 unmatched，验行数守恒
-    makeBankRow({ _rowId: 'B-NONE-1', Channel: 'BOSH', MerchantId: 'M-NONE', ReconciliationId: 'RID-NONE' })
+    makeBankRow({ _rowId: 'B-NONE-1', Channel: 'BNP', MerchantId: 'M-NONE', ReconciliationId: 'RID-NONE' })
   ];
 }
 
 // 全量网关行 = 命中行（同 Channel）+ 噪声行（Channel∉银行单 → 过滤读排除、不命中任何银行行）
 function buildAllGwRows() {
   return [
-    // —— BOSH 命中 —— R1 reconid 1v1（对手 B-BOSH-1）；B-BOSH-1 的 R2 打标是纯银行行侧、不消费本网关行
-    gwRaw({ reconciliationid: 'RID-BOSH-1', merchantid: 'M-BOSH', amount: '100', Channel: 'BOSH' }),
-    // —— BOSH 命中 —— R5s2 FundTransfer-out（网关 TradeType + merchantid + 日期容差）
-    gwRaw({ reconciliationid: 'RID-FT-BOSH', TradeType: 'FundTransfer-out', merchantid: 'M-BOSH', amount: '50', Billdate: '2026-06-01', Channel: 'BOSH' }),
+    // —— BNP 命中 —— R1 reconid 1v1（对手 B-BNP-1）；B-BNP-1 的 R2 打标是纯银行行侧、不消费本网关行
+    gwRaw({ reconciliationid: 'RID-BNP-1', merchantid: 'M-BNP', amount: '100', Channel: 'BNP' }),
+    // —— BNP 命中 —— R5s2 FundTransfer-out（网关 TradeType + merchantid + 日期容差）
+    gwRaw({ reconciliationid: 'RID-FT-BNP', TradeType: 'FundTransfer-out', merchantid: 'M-BNP', amount: '50', Billdate: '2026-06-01', Channel: 'BNP' }),
     // —— JPM 命中 —— R4 HX_OUTBOUND（v3.0.23 严格四要素 + 金额 + 方向）
     gwRaw({ reconciliationid: 'RID-JPM-1', TradeType: 'HX_OUTBOUND', merchantid: 'M-JPM', currency: 'USD', amount: '100', Channel: 'JPM' }),
     // —— C3-only 大小写变体 —— 只应进入 c3Rows；ReconID 不相交，不能影响其它轮次等价结果
@@ -236,12 +236,12 @@ function buildAllGwRows() {
     // —— 缺 Channel 字段 的命中网关行（边界：空值集应回它）—— 关联同一空 Channel 银行行的另一面（无害 reconid）
     gwRaw({ reconciliationid: 'RID-BLANK-NOFIELD', TradeType: 'Misc', merchantid: 'M-BLANK' }), // 不写 Channel 键
 
-    // —— 噪声：Channel=ICBC（不在银行单）——键与任一银行行不相交（过滤读排除、全表读忽略）
-    gwRaw({ reconciliationid: 'RID-ICBC-NOISE', TradeType: 'HX_OUTBOUND', merchantid: 'M-ICBC', amount: '999', Channel: 'ICBC' }),
+    // —— 噪声：Channel=DB（不在银行单）——键与任一银行行不相交（过滤读排除、全表读忽略）
+    gwRaw({ reconciliationid: 'RID-DB-NOISE', TradeType: 'HX_OUTBOUND', merchantid: 'M-DB', amount: '999', Channel: 'DB' }),
     // —— 噪声：Channel=ABC（不在银行单）——即便 TradeType=FundTransfer-out 也不应命中（merchantid 不相交）
     gwRaw({ reconciliationid: 'RID-ABC-NOISE', TradeType: 'FundTransfer-out', merchantid: 'M-ABC', amount: '50', Billdate: '2026-06-01', Channel: 'ABC' }),
-    // —— 噪声：Channel=ICBC、Inbound-VA —— 验剔除轮不误吃跨渠道网关行
-    gwRaw({ reconciliationid: 'RID-ICBC-VA', TradeType: 'Inbound-VA', merchantid: 'M-ICBC2', Channel: 'ICBC' })
+    // —— 噪声：Channel=DB、Inbound-VA —— 验剔除轮不误吃跨渠道网关行
+    gwRaw({ reconciliationid: 'RID-DB-VA', TradeType: 'Inbound-VA', merchantid: 'M-DB2', Channel: 'DB' })
   ];
 }
 
@@ -333,7 +333,7 @@ async function run() {
     assertTrue(filteredChannels.every((c) => bankChannelSet.has(c)), '过滤读结果 Channel 全部 ∈ 银行单 Channel 集合（无越界行）');
     assertTrue(filteredGw.some((g) => !Object.prototype.hasOwnProperty.call(g, 'Channel')), '过滤读含「缺 Channel 字段」边界行（空值集分支生效）');
     assertTrue(filteredGw.some((g) => g.reconciliationid === 'RID-BLANK-1'), '过滤读含 Channel=空串 命中行');
-    assertTrue(!filteredGw.some((g) => String(g.reconciliationid || '').includes('NOISE')), '过滤读不含 ICBC/ABC 噪声行');
+    assertTrue(!filteredGw.some((g) => String(g.reconciliationid || '').includes('NOISE')), '过滤读不含 DB/ABC 噪声行');
 
     // —— 两路喂同一 runReconciliation —— 逐字节相等（🔴 终极安全网）——
     const resFull = projectResult(await runOnce(fullGw));
@@ -344,7 +344,7 @@ async function run() {
     const st = resFull.stats;
     assertTrue(st.hitRowCount > 0, `命中行数 > 0（实际 ${st.hitRowCount}）`);
     assertTrue(st.r1Matched > 0, `R1 命中 > 0（实际 ${st.r1Matched}）`);
-    // 🔴 R2 命中守卫（防 dead round 复发）：R2 轮必须真有命中（offset-bill-mark 打标 B-BOSH-1）。
+    // 🔴 R2 命中守卫（防 dead round 复发）：R2 轮必须真有命中（offset-bill-mark 打标 B-BNP-1）。
     //   此前 C3 用过时 schema → 引擎忽略 → R2 轮零命中、等价对 R2 路径形同空对空。此断言钉死 R2 真触发。
     assertTrue(resFull.rounds.r2.hitRowCount > 0, `R2 命中 > 0（实际 ${resFull.rounds.r2.hitRowCount}；防 dead round）`);
     assertTrue(st.dbsChargeChangedCount > 0, `R3.5 DBS-Charge 改写 > 0（实际 ${st.dbsChargeChangedCount}）`);

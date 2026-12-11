@@ -441,8 +441,8 @@ async function run() {
       assertEq(builtin.name, '通用', 'Case8.getBuiltinGeneral 返回 name=通用');
       assertEq(builtin.isBuiltin, true, 'Case8.getBuiltinGeneral 返回 isBuiltin=true');
 
-      // 不存在的渠道（如「招商-北京」库内无）→ findByNameAndLocation 返 null
-      const notFound = channelsRepo.findByNameAndLocation(db, '招商', '北京');
+      // 不存在的渠道（如「SCB-LU」库内无）→ findByNameAndLocation 返 null
+      const notFound = channelsRepo.findByNameAndLocation(db, 'SCB', 'LU');
       assertEq(notFound, null, 'Case8.未存在渠道 findByNameAndLocation 返 null');
 
       try { db.close(); } catch (_) {}

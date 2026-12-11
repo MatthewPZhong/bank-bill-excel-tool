@@ -80,7 +80,7 @@ test('被覆盖的原余额记录：按任务另存、读得回来；没有时�
   const store = createSeedRestoreStore({ directory });
   const key = 'task-id|2026-11-25_Citi_d55dd374_151500';
   assert.deepEqual(store.read(key), []);
-  const items = [{ fileIdentity: '工商.json', afterMark: 'm1', record: { merchantId: '6222', currency: 'USD', billDate: '2026-11-25', endBalance: 100 } }];
+  const items = [{ fileIdentity: 'DB.json', afterMark: 'm1', record: { merchantId: '6222', currency: 'USD', billDate: '2026-11-25', endBalance: 100 } }];
   store.write(key, items);
   assert.deepEqual(createSeedRestoreStore({ directory }).read(key), items);
   const names = fs.readdirSync(store.directory);

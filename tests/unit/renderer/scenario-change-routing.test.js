@@ -121,7 +121,7 @@ for (const category of ['extract-recon-id', 'gateway-recon-id-fix']) {
       const f = fixture(t);
       await f.enter();
       const created = await f.service.scenarios.create(payload(category, '批量记录'));
-      const channel = await f.service.channels.create({ name: '测试渠道', ownerLocation: 'HK' });
+      const channel = await f.service.channels.create({ name: '测试渠道', ownerLocation: 'AU' });
       await flush();
       await f.seedResults();
       const args = command === 'transfer' ? { scenarioIds: [created.id], targetChannelId: channel.channel.id } : [created.id];
@@ -152,7 +152,7 @@ test('AC20 补 get 跨另一写，get 原响应仍返回，单次 update 按 res
   await f.enter();
   const created = await f.service.scenarios.create(payload('gateway-recon-id-fix', '补读目标'));
   // 渠道写使 category Map 为空，但不改变结果。
-  await f.service.channels.create({ name: '清元数据', ownerLocation: 'HK' });
+  await f.service.channels.create({ name: '清元数据', ownerLocation: 'AU' });
   await flush(); await f.seedResults();
   const holdGet = f.main.hold('scenarios:get');
   const before = f.main.calls.filter((call) => call.name === 'scenarios:update').length;
@@ -175,7 +175,7 @@ test('AC20 A/B 写响应逆序：两次真实写分别只调用一次，旧证�
   const pendingA = f.service.scenarios.update(created.id, { priority: 2 });
   await flush();
   const heldB = f.main.hold('channels:create');
-  const pendingB = f.service.channels.create({ name: '交错渠道', ownerLocation: 'HK' });
+  const pendingB = f.service.channels.create({ name: '交错渠道', ownerLocation: 'AU' });
   heldB.deliver(); await pendingB;
   // A 已在 Main 写完、仍未向 service 结算；再次置成功结果，保证结算 resync 不会伪造失效。
   await f.seedResults();
@@ -211,7 +211,7 @@ test('AC20 未知 invoke 结算后成功 list/get/enter/服务重建均不能恢
 test('渠道 create/update/delete 及无变更关闭不触碰两域结果、按钮、导出反馈', async (t) => {
   const f = fixture(t);
   await f.enter(); await f.seedResults();
-  const created = await f.service.channels.create({ name: '渠道草稿', ownerLocation: 'HK' });
+  const created = await f.service.channels.create({ name: '渠道草稿', ownerLocation: 'AU' });
   assert.equal(created.status, 'ok'); await flush(); assertState(f, true, true);
   await f.service.channels.update(created.channel.id, { name: '更新渠道' }); await flush(); assertState(f, true, true);
   await f.service.channels.deleteOne(created.channel.id); await flush(); assertState(f, true, true);
@@ -280,7 +280,7 @@ for (const interleave of ['delete/create', 'applyImport']) {
     const f = fixture(t);
     await f.enter();
     const created = await f.service.scenarios.create(payload('gateway-recon-id-fix', '补读旧实体'));
-    await f.service.channels.create({ name: '清空元数据', ownerLocation: 'HK' });
+    await f.service.channels.create({ name: '清空元数据', ownerLocation: 'AU' });
     const held = f.main.hold('scenarios:get');
     const before = f.main.calls.filter((call) => call.name === 'scenarios:update').length;
     const pending = f.service.scenarios.update(created.id, { priority: 3 });
@@ -412,7 +412,7 @@ test('create 回包期间插入渠道写不能播种；后续 toggle 补读得�
   const heldCreate = f.main.hold('scenarios:create');
   const creating = f.service.scenarios.create(payload('gateway-recon-id-fix', '创建交错'));
   const id = heldCreate.result.id;
-  await f.service.channels.create({ name: '创建穿越', ownerLocation: 'HK' });
+  await f.service.channels.create({ name: '创建穿越', ownerLocation: 'AU' });
   const heldList = f.main.hold('scenarios:list');
   heldCreate.deliver(); await creating; await flush();
   await f.seedResults();

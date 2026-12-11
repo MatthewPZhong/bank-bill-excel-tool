@@ -50,7 +50,7 @@ function bank(overrides = {}) {
     'Credit Amount': 0,
     'Debit Amount': 100,
     Channel: 'CH',
-    '地区': 'HK',
+    '地区': 'AU',
     BillDate: '2026-06-01',
     ReconciliationId: 'RECON-1',
     ChannelOrderNo: '',
@@ -1615,7 +1615,7 @@ test.describe('⑫ v3.0.10 需求3.1：逐策略 _matchedColumns', () => {
 
   test('S2b：[Payment Detail]（入金 CustomerRef★ 不列入候选——本行 CustomerRef 未参与本次比对）', () => {
     const res = run(
-      [bank({ Channel: 'JPM', 'Payment Detail': 'REF ABCDEF END' })],
+      [bank({ Channel: 'JPM', '地区': 'HK', 'Payment Detail': 'REF ABCDEF END' })],
       [refund({ '银行打款流水号': 'PN1' })],
       [dep({ ReconciliationId: 'PN1', CustomerRef: 'ABCDEF' })]
     );
@@ -1636,7 +1636,7 @@ test.describe('⑫ v3.0.10 需求3.1：逐策略 _matchedColumns', () => {
 
   test('S3b：[Drawee Name, Payment Detail, Extra Information]（v3.0.10：门控 Drawee Name + 附言两列入 sheet1；入金 ValueDate★ 仍被过滤）', () => {
     const res = run(
-      [bank({ Channel: 'JPM', 'Drawee Name': '张三', 'Payment Detail': 'DESC DATE=260601' })],
+      [bank({ Channel: 'JPM', '地区': 'HK', 'Drawee Name': '张三', 'Payment Detail': 'DESC DATE=260601' })],
       [refund({ '银行打款流水号': 'PN1' })],
       [dep({ ReconciliationId: 'PN1', ValueDate: '2026-06-01' })]
     );
@@ -1647,7 +1647,7 @@ test.describe('⑫ v3.0.10 需求3.1：逐策略 _matchedColumns', () => {
 
   test('S3c：[Payment Detail, Extra Information]（v3.0.10：附言两列入 sheet1；入金 ValueDate★/Credit Amount★/Currency★ 仍被过滤、不误标本行 Currency）', () => {
     const res = run(
-      [bank({ Channel: 'JPM', 'Payment Detail': 'DTD06/01/2026 FOR USD100.00' })],
+      [bank({ Channel: 'JPM', '地区': 'HK', 'Payment Detail': 'DTD06/01/2026 FOR USD100.00' })],
       [refund({ '银行打款流水号': 'PN1' })],
       [dep({ ReconciliationId: 'PN1', ValueDate: '2026-06-01', 'Credit Amount': 100, Currency: 'USD' })]
     );

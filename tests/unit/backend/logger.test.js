@@ -162,10 +162,10 @@ test.describe('appendStructuredLog', () => {
     appendStructuredLog(root, {
       level: 'info',
       message: 'm',
-      ts: '2030-01-01T00:00:00.000+08:00'
+      ts: '2030-01-01T00:00:00.000-08:00'
     }, new Date(2026, 4, 27));
     const lines = readJsonLines(getLogFilePath(root, 'info', new Date(2026, 4, 27)));
-    assert.strictEqual(lines[0].ts, '2030-01-01T00:00:00.000+08:00');
+    assert.strictEqual(lines[0].ts, '2030-01-01T00:00:00.000-08:00');
   });
 });
 

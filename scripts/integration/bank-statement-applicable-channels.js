@@ -74,10 +74,10 @@ function bankRow(rowId, channel, location, overrides) {
 function buildRunInput() {
   const bankRows = [
     // R4：同构 AchReturn 出账，分属两个渠道
-    bankRow('r4-icbc', '工商', '上海', { ReconciliationId: 'RC-1', FundType: 'outbound' }),
+    bankRow('r4-db', 'DB', 'GB', { ReconciliationId: 'RC-1', FundType: 'outbound' }),
     bankRow('r4-citi', '花旗', '纽约', { ReconciliationId: 'RC-2', FundType: 'outbound' }),
     // 退款：已是 Ach Return 的银行行，各对应一条 SUBMITTED 退款订单
-    bankRow('rf-icbc', '工商', '上海', { FundType: 'Ach Return', ChannelOrderNo: 'PAY-1' }),
+    bankRow('rf-db', 'DB', 'GB', { FundType: 'Ach Return', ChannelOrderNo: 'PAY-1' }),
     bankRow('rf-citi', '花旗', '纽约', { FundType: 'Ach Return', ChannelOrderNo: 'PAY-2' })
   ];
   const gwRows = ['RC-1', 'RC-2'].map((reconciliationid) => ({
@@ -123,18 +123,18 @@ async function run() {
   appDb.init();
 
   try {
-    const icbc = appDb.createChannel({ name: '工商', ownerLocation: '上海' });
+    const dbChannel = appDb.createChannel({ name: 'DB', ownerLocation: 'GB' });
     const citi = appDb.createChannel({ name: '花旗', ownerLocation: '纽约' });
     const achReturn = findBuiltinScenario(appDb, 'ach-return');
     const refund = findBuiltinScenario(appDb, 'refund-order-backfill');
     assertTrue(Boolean(achReturn && refund), 'Step0.内置 R4 Ach Return 与退款回填场景已随 init 写入');
 
-    // Step 1：两个场景都只适用「工商-上海」
-    appDb.setScenarioApplicableChannels(achReturn.id, [icbc.id]);
-    appDb.setScenarioApplicableChannels(refund.id, [icbc.id]);
-    assertEq(appDb.getScenarioApplicableChannels(achReturn.id), [icbc.id], 'Step1.R4 适用渠道已持久化');
+    // Step 1：两个场景都只适用「DB-GB」
+    appDb.setScenarioApplicableChannels(achReturn.id, [dbChannel.id]);
+    appDb.setScenarioApplicableChannels(refund.id, [dbChannel.id]);
+    assertEq(appDb.getScenarioApplicableChannels(achReturn.id), [dbChannel.id], 'Step1.R4 适用渠道已持久化');
     const limited = await runCase(appDb, [runtimeScenario(appDb, achReturn), runtimeScenario(appDb, refund)], path.join(tmpDir, 'limited.xlsx'));
-    assertEq(limited.fundTypes['r4-icbc'], 'Ach Return', 'Step1.适用渠道内 R4 改写 FundType');
+    assertEq(limited.fundTypes['r4-db'], 'Ach Return', 'Step1.适用渠道内 R4 改写 FundType');
     assertEq(limited.fundTypes['r4-citi'], 'outbound', 'Step1.排除渠道 R4 不改写 FundType');
     assertEq(limited.backfill, [['REF-1', 'SUCCESS']], 'Step1.退款回填文件只含适用渠道的 SUCCESS 行');
     assertEq(limited.result.stats.r5s4BackfilledCount, 1, 'Step1.退款回填计数');
@@ -143,14 +143,14 @@ async function run() {
     appDb.setScenarioApplicableChannels(achReturn.id, [citi.id]);
     appDb.setScenarioApplicableChannels(refund.id, [citi.id]);
     const switched = await runCase(appDb, [runtimeScenario(appDb, achReturn), runtimeScenario(appDb, refund)], path.join(tmpDir, 'switched.xlsx'));
-    assertEq([switched.fundTypes['r4-icbc'], switched.fundTypes['r4-citi']], ['outbound', 'Ach Return'], 'Step2.R4 只改写花旗');
+    assertEq([switched.fundTypes['r4-db'], switched.fundTypes['r4-citi']], ['outbound', 'Ach Return'], 'Step2.R4 只改写花旗');
     assertEq(switched.backfill, [['REF-2', 'SUCCESS']], 'Step2.退款回填只含花旗');
 
     // Step 3：清空列表 = 适用全部渠道（保持原行为）
     appDb.setScenarioApplicableChannels(achReturn.id, []);
     appDb.setScenarioApplicableChannels(refund.id, []);
     const all = await runCase(appDb, [runtimeScenario(appDb, achReturn), runtimeScenario(appDb, refund)], path.join(tmpDir, 'all.xlsx'));
-    assertEq([all.fundTypes['r4-icbc'], all.fundTypes['r4-citi']], ['Ach Return', 'Ach Return'], 'Step3.空列表 R4 处理全部渠道');
+    assertEq([all.fundTypes['r4-db'], all.fundTypes['r4-citi']], ['Ach Return', 'Ach Return'], 'Step3.空列表 R4 处理全部渠道');
     assertEq(all.backfill, [['REF-1', 'SUCCESS'], ['REF-2', 'SUCCESS']], 'Step3.空列表退款回填全部渠道');
   } finally {
     appDb.close();

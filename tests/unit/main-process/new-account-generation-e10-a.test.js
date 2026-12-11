@@ -99,7 +99,7 @@ function payload(overrides = {}) {
   return {
     accounts: [{
       bankName: '测试银行',
-      location: '上海',
+      location: 'GB',
       bankAccount: '622200001234',
       openingDate: '2026-02-28',
       isMultiCurrency: true,
@@ -176,7 +176,7 @@ function shapedInputOptions(dir, shapes, overrides = {}) {
         : `C${String(currencyIndex).padStart(2, '0')}`);
     return {
       bankName: shape.bankName || `测试银行${index}`,
-      location: shape.location || '上海',
+      location: shape.location || 'GB',
       bankAccount: shape.bankAccount || `62220000${String(index).padStart(4, '0')}`,
       openingDate: isoDateBefore(asOfDate, shape.dayCount),
       isMultiCurrency: currencies.length > 1,
@@ -302,7 +302,7 @@ function generatedResultWithDigest(digest) {
     status: 'generated',
     artifact: {
       artifactKey: 'new-account-artifact',
-      fileName: '测试银行-上海-1234-CNY-NEW_BALANCE.xlsx',
+      fileName: '测试银行-GB-1234-CNY-NEW_BALANCE.xlsx',
       byteSize: 1,
       sha256: 'a'.repeat(64),
       sheetName: 'balance',
@@ -633,7 +633,7 @@ test('唯一 core 锁定昨日/10年边界、币种去重、记录顺序与 lega
   assert.deepEqual(prepared.records.map((row) => row.slice(5)), [
     ['', '', 0, ''], ['', '', 0, ''], ['', '', 0, ''], ['', '', 0, '']
   ]);
-  assert.equal(prepared.fileName, '测试银行-上海-1234-多币种-NEW_BALANCE.xlsx');
+  assert.equal(prepared.fileName, '测试银行-GB-1234-多币种-NEW_BALANCE.xlsx');
   assert.equal(buildNewAccountOutputName([
     { bankName: 'A', location: 'B', bankAccount: '1234' },
     { bankName: 'C', location: 'D', bankAccount: '5678' }
@@ -649,10 +649,10 @@ test('分批businessEvidence与旧canonical数组语义逐字节等价', () => {
   const headers = extractHeaders(TEMPLATE_PATH);
   const cases = [
     [],
-    [['银行"A', '上\\海', 'CNY', 'A0001', '2026/03/01', '', '', '0', '']],
+    [['银行"A', '伦\\敦', 'CNY', 'A0001', '2026/03/01', '', '', '0', '']],
     Array.from({ length: 2051 }, (_, index) => [
       `银行${index % 7}`,
-      index % 2 ? '上海' : '悉尼',
+      index % 2 ? 'GB' : '悉尼',
       index % 3 ? 'CNY' : 'USD',
       `A${String(index).padStart(6, '0')}`,
       index % 2 ? '2026-03-01' : '2026/03/02',
@@ -1080,7 +1080,7 @@ test('Main contract exact/bounded，Worker不接final target且拒绝路径逃�
 
   const wide = payload({
     accounts: Array.from({ length: 64 }, (_, index) => ({
-      bankName: '银行', location: '上海', bankAccount: `A${index}`,
+      bankName: '银行', location: 'GB', bankAccount: `A${index}`,
       openingDate: '2016-03-05', isMultiCurrency: true,
       currency: '', currencies: Array.from({ length: 64 }, (__, currency) => `C${currency}`)
     }))
@@ -1124,7 +1124,7 @@ test('真实 one-shot Worker 写单一 staging workbook、业务回读、Main技
   assert.equal(result.execution.outcome, 'completed');
   assert.equal(validateNewAccountGenerationResult(result.execution.result), true);
   assert.equal(result.generated.artifact.rowCount, 4);
-  assert.equal(result.generated.artifact.fileName, '测试银行-上海-1234-多币种-NEW_BALANCE.xlsx');
+  assert.equal(result.generated.artifact.fileName, '测试银行-GB-1234-多币种-NEW_BALANCE.xlsx');
   assert.deepEqual(
     result.expectedArtifactAuthority.businessEvidence,
     result.execution.result.artifact.businessEvidence
@@ -1319,7 +1319,7 @@ test('真实 Worker 含16位数字串的合法business digest仍以completed收�
   const dir = tempDir('new-account-finance-safe-digest-');
   const options = inputOptions(dir, {
     payload: payload({
-      accounts: [{ ...payload().accounts[0], bankName: '测试银行29' }]
+      accounts: [{ ...payload().accounts[0], bankName: '测试银行63' }]
     }),
     operationKey: 'new-account-finance-safe-digest',
     context: operationContext('new-account-finance-safe-digest')
@@ -1334,7 +1334,7 @@ test('真实 Worker 含16位数字串的合法business digest仍以completed收�
   const digest = result.execution.result?.artifact?.businessEvidence?.recordsSha256;
   assert.equal(result.execution.outcome, 'completed');
   assert.equal(result.execution.terminalSource, 'job:done');
-  assert.equal(digest, 'a5d0f6d97d2154ef45f509f8d4e5cb1b11527115535555300ea88295b018e70c');
+  assert.equal(digest, '5c040bc4a4aeb7240bd4d07a5935feabfcc37181015933908362a6cc27b8b0e5');
   assert.match(digest, /\d{16}/);
   assert.ok(result.generated);
   assert.doesNotThrow(() => assertFinanceSafeValue(

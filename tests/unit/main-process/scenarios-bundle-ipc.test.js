@@ -241,16 +241,16 @@ test.describe('scenarios:export-bundle handler', () => {
     assert.ok(parsed.channels[0].scenarios.some((s) => s.name === '通用s1'));
   });
 
-  test('多渠道导出 — 含通用 + 工商', () => {
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
+  test('多渠道导出 — 含通用 + DB', () => {
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
     const baselineGeneral = database.listAllScenariosByChannelId(1).length;
     createScenarioFixture('通用s1', 1);
-    createScenarioFixture('工商s1', icbc.id);
-    createScenarioFixture('工商s2', icbc.id, 'gateway-recon-join');
-    const result = handlerExportBundle(database, { channelIds: [1, icbc.id] });
+    createScenarioFixture('DBs1', dbChannel.id);
+    createScenarioFixture('DBs2', dbChannel.id, 'gateway-recon-join');
+    const result = handlerExportBundle(database, { channelIds: [1, dbChannel.id] });
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.exportedChannels, 2);
-    // 通用：baseline + 通用s1；工商：工商s1 + 工商s2
+    // 通用：baseline + 通用s1；DB：DBs1 + DBs2
     assert.strictEqual(result.exportedScenarios, baselineGeneral + 1 + 2);
   });
 
@@ -274,10 +274,10 @@ test.describe('scenarios:export-bundle handler', () => {
   });
 
   test('disabled 场景也导出（含全部场景）', () => {
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
-    const s = createScenarioFixture('disabled-s', icbc.id);
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
+    const s = createScenarioFixture('disabled-s', dbChannel.id);
     database.toggleScenarioEnabled(s.id, false);
-    const result = handlerExportBundle(database, { channelIds: [icbc.id] });
+    const result = handlerExportBundle(database, { channelIds: [dbChannel.id] });
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.exportedScenarios, 1);
     const parsed = JSON.parse(result.jsonText);
@@ -380,8 +380,8 @@ test.describe('scenarios:import-bundle handler (scan 阶段)', () => {
     const jsonText = JSON.stringify({
       scenarioBundleVersion: 1,
       channels: [{
-        name: '工商',
-        ownerLocation: '上海',
+        name: 'DB',
+        ownerLocation: 'GB',
         isBuiltin: 0,
         scenarios: []
       }]
@@ -389,8 +389,8 @@ test.describe('scenarios:import-bundle handler (scan 阶段)', () => {
     const result = handlerImportBundleScan(database, jsonText);
     assert.strictEqual(result.status, 'needs-confirm');
     assert.strictEqual(result.missingChannels.length, 1);
-    assert.strictEqual(result.missingChannels[0].name, '工商');
-    assert.strictEqual(result.missingChannels[0].ownerLocation, '上海');
+    assert.strictEqual(result.missingChannels[0].name, 'DB');
+    assert.strictEqual(result.missingChannels[0].ownerLocation, 'GB');
     // DB 不应被改动
     const channels = database.listChannels();
     assert.strictEqual(channels.length, 1); // 仅「通用」
@@ -432,12 +432,12 @@ test.describe('scenarios:import-bundle-apply handler', () => {
     const bundle = {
       scenarioBundleVersion: 1,
       channels: [{
-        name: '工商',
-        ownerLocation: '上海',
+        name: 'DB',
+        ownerLocation: 'GB',
         isBuiltin: 0,
         scenarios: [{
           category: 'extract-recon-id',
-          name: 'new-icbc-s1',
+          name: 'new-db-s1',
           sortOrder: 1,
           enabled: 1,
           configJson: { conditions: [{ field: 'CustomerRef', op: '包含', value: 'X' }], extractByFeature: null, extractByOtherField: { field: 'CustomerRef' } }
@@ -448,20 +448,20 @@ test.describe('scenarios:import-bundle-apply handler', () => {
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.importedCount, 1);
     assert.strictEqual(result.createdChannels.length, 1);
-    assert.strictEqual(result.createdChannels[0].name, '工商');
+    assert.strictEqual(result.createdChannels[0].name, 'DB');
     // 验证 DB
     const channels = database.listChannels();
-    assert.ok(channels.some((c) => c.name === '工商' && c.ownerLocation === '上海'));
+    assert.ok(channels.some((c) => c.name === 'DB' && c.ownerLocation === 'GB'));
     const all = database.listScenarios();
-    assert.ok(all.some((s) => s.name === 'new-icbc-s1'));
+    assert.ok(all.some((s) => s.name === 'new-db-s1'));
   });
 
   test('confirmCreateMissingChannels=false → 跳过缺失渠道下场景 + 收集 conflicts', () => {
     const bundle = {
       scenarioBundleVersion: 1,
       channels: [{
-        name: '工商',
-        ownerLocation: '上海',
+        name: 'DB',
+        ownerLocation: 'GB',
         isBuiltin: 0,
         scenarios: [
           { category: 'extract-recon-id', name: 's1', sortOrder: 1, enabled: 1, configJson: {} },
@@ -483,7 +483,7 @@ test.describe('scenarios:import-bundle-apply handler', () => {
     assert.match(result.message, /缺少有效的 bundle/);
   });
 
-  test('多渠道混合：通用（已存在）+ 工商（缺失但 confirm=true）', () => {
+  test('多渠道混合：通用（已存在）+ DB（缺失但 confirm=true）', () => {
     const bundle = {
       scenarioBundleVersion: 1,
       channels: [
@@ -500,12 +500,12 @@ test.describe('scenarios:import-bundle-apply handler', () => {
           }]
         },
         {
-          name: '工商',
-          ownerLocation: '上海',
+          name: 'DB',
+          ownerLocation: 'GB',
           isBuiltin: 0,
           scenarios: [{
             category: 'extract-recon-id',
-            name: 'icbc-s1',
+            name: 'db-s1',
             sortOrder: 1,
             enabled: 1,
             configJson: { conditions: [{ field: 'CustomerRef', op: '包含', value: 'Y' }], extractByFeature: null, extractByOtherField: { field: 'CustomerRef' } }
@@ -561,11 +561,11 @@ test.describe('scenarios:import-bundle-apply handler', () => {
 
 test.describe('export + import 端到端往返', () => {
   test('单渠道 export → import 到空库 → 渠道 + 场景一致', () => {
-    // Setup A 库：通用 + 工商，各有场景
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
+    // Setup A 库：通用 + DB，各有场景
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
     createScenarioFixture('通用s1', 1);
-    createScenarioFixture('工商s1', icbc.id);
-    const exportResult = handlerExportBundle(database, { channelIds: [1, icbc.id] });
+    createScenarioFixture('DBs1', dbChannel.id);
+    const exportResult = handlerExportBundle(database, { channelIds: [1, dbChannel.id] });
     assert.strictEqual(exportResult.status, 'ok');
 
     // 拆掉 A 库 → 新 B 库
@@ -576,11 +576,11 @@ test.describe('export + import 端到端往返', () => {
     database = new AppDatabase(newDbPath);
     database.init();
 
-    // 导入 — 工商缺失 → needs-confirm → apply
+    // 导入 — DB缺失 → needs-confirm → apply
     const scanResult = handlerImportBundleScan(database, exportResult.jsonText);
     assert.strictEqual(scanResult.status, 'needs-confirm');
     assert.strictEqual(scanResult.missingChannels.length, 1);
-    assert.strictEqual(scanResult.missingChannels[0].name, '工商');
+    assert.strictEqual(scanResult.missingChannels[0].name, 'DB');
 
     const applyResult = handlerImportBundleApply(database, {
       bundle: scanResult.bundle,
@@ -593,10 +593,10 @@ test.describe('export + import 端到端往返', () => {
     // 验证 B 库
     const channels = database.listChannels();
     assert.ok(channels.some((c) => c.name === '通用'));
-    assert.ok(channels.some((c) => c.name === '工商' && c.ownerLocation === '上海'));
+    assert.ok(channels.some((c) => c.name === 'DB' && c.ownerLocation === 'GB'));
     const all = database.listScenarios();
     assert.ok(all.some((s) => s.name === '通用s1'));
-    assert.ok(all.some((s) => s.name === '工商s1'));
+    assert.ok(all.some((s) => s.name === 'DBs1'));
   });
 });
 
@@ -627,10 +627,10 @@ function createBuiltinFixedFixture(name, channelId = 1) {
 
 test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
   test('serialize 携带 applicableChannelNames（{name, ownerLocation}）', () => {
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
-    const cmb = database.createChannel({ name: '招商', ownerLocation: '北京' });
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
+    const scbChannel = database.createChannel({ name: 'SCB', ownerLocation: 'LU' });
     const bf = createBuiltinFixedFixture('写死提取', 1);
-    database.setScenarioApplicableChannels(bf.id, [icbc.id, cmb.id]);
+    database.setScenarioApplicableChannels(bf.id, [dbChannel.id, scbChannel.id]);
 
     // 导出「通用」渠道（builtin-fixed 落在通用 id=1）
     const exportResult = handlerExportBundle(database, { channelIds: [1] });
@@ -641,14 +641,14 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
     assert.ok(Array.isArray(sc.applicableChannelNames), 'applicableChannelNames 应是数组');
     assert.strictEqual(sc.applicableChannelNames.length, 2);
     const labels = sc.applicableChannelNames.map((c) => `${c.name}-${c.ownerLocation}`).sort();
-    assert.deepStrictEqual(labels, ['工商-上海', '招商-北京']);
+    assert.deepStrictEqual(labels, ['DB-GB', 'SCB-LU']);
 
     // parse 透传 applicableChannelNames（归一化成 {name, ownerLocation}）
     const reparsed = parseScenarioBundle(exportResult.jsonText);
     const scParsed = reparsed.channels[0].scenarios.find((s) => s.name === '写死提取');
     assert.deepStrictEqual(
       scParsed.applicableChannelNames.map((c) => `${c.name}-${c.ownerLocation}`).sort(),
-      ['工商-上海', '招商-北京']
+      ['DB-GB', 'SCB-LU']
     );
   });
 
@@ -662,13 +662,13 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
   });
 
   test('端到端：限定渠道导入新库 → 按名 resolve 还原 applicable channel id（非空=不退化为全部）', () => {
-    // A 库：通用 + 工商 + 招商；写死场景限定 [工商, 招商]
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
-    const cmb = database.createChannel({ name: '招商', ownerLocation: '北京' });
+    // A 库：通用 + DB + SCB；写死场景限定 [DB, SCB]
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
+    const scbChannel = database.createChannel({ name: 'SCB', ownerLocation: 'LU' });
     const bf = createBuiltinFixedFixture('写死提取', 1);
-    database.setScenarioApplicableChannels(bf.id, [icbc.id, cmb.id]);
-    // 导出三个渠道（含工商/招商，导入端才能 resolve）
-    const exportResult = handlerExportBundle(database, { channelIds: [1, icbc.id, cmb.id] });
+    database.setScenarioApplicableChannels(bf.id, [dbChannel.id, scbChannel.id]);
+    // 导出三个渠道（含DB/SCB，导入端才能 resolve）
+    const exportResult = handlerExportBundle(database, { channelIds: [1, dbChannel.id, scbChannel.id] });
     assert.strictEqual(exportResult.status, 'ok');
 
     // 拆 A → 新 B 库
@@ -678,7 +678,7 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
     database = new AppDatabase(path.join(tmpDir, 'test.sqlite'));
     database.init();
 
-    // scan → needs-confirm（工商/招商缺失）→ apply confirm
+    // scan → needs-confirm（DB/SCB缺失）→ apply confirm
     const scanResult = handlerImportBundleScan(database, exportResult.jsonText);
     assert.strictEqual(scanResult.status, 'needs-confirm');
     const applyResult = handlerImportBundleApply(database, {
@@ -688,13 +688,13 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
     assert.strictEqual(applyResult.status, 'ok');
     assert.deepStrictEqual(applyResult.warnings, [], '所有渠道都能 resolve → 无 warning');
 
-    // 验证 B 库：写死场景的适用渠道 = 新库的 工商/招商 id（按名 resolve）
+    // 验证 B 库：写死场景的适用渠道 = 新库的 DB/SCB id（按名 resolve）
     const imported = database.listScenarios().find((s) => s.name === '写死提取');
     assert.ok(imported, '写死场景应导入');
-    const bIcbc = database.findChannelByNameAndLocation('工商', '上海');
-    const bCmb = database.findChannelByNameAndLocation('招商', '北京');
+    const bDb = database.findChannelByNameAndLocation('DB', 'GB');
+    const bScb = database.findChannelByNameAndLocation('SCB', 'LU');
     const applicable = database.getScenarioApplicableChannels(imported.id).sort((a, b) => a - b);
-    assert.deepStrictEqual(applicable, [bIcbc.id, bCmb.id].sort((a, b) => a - b),
+    assert.deepStrictEqual(applicable, [bDb.id, bScb.id].sort((a, b) => a - b),
       '适用渠道按名 resolve 还原；非空 → 不退化为「适用全部」');
   });
 
@@ -722,15 +722,15 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
 
   test('反向 bug 守卫：限定渠道但导入端一个都 resolve 不到 → 不写 [](不退化为全部) + warning', () => {
     // 构造 bundle：写死场景限定一个导入端不存在的渠道（只导出通用渠道，限定渠道未带）
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
     const bf = createBuiltinFixedFixture('写死提取', 1);
-    database.setScenarioApplicableChannels(bf.id, [icbc.id]);
-    // 仅导出通用渠道（工商不在 bundle.channels → 导入端不会自动创建工商）
+    database.setScenarioApplicableChannels(bf.id, [dbChannel.id]);
+    // 仅导出通用渠道（DB不在 bundle.channels → 导入端不会自动创建DB）
     const exportResult = handlerExportBundle(database, { channelIds: [1] });
     const parsed = JSON.parse(exportResult.jsonText);
     assert.ok(parsed.channels[0].scenarios.find((s) => s.name === '写死提取').applicableChannelNames.length === 1);
 
-    // 拆 A → 新 B 库（无工商）
+    // 拆 A → 新 B 库（无DB）
     database.db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scenarios-bundle-p21b-'));
@@ -742,20 +742,20 @@ test.describe('P2-1 builtin-fixed 适用渠道 bundle round-trip', () => {
     assert.strictEqual(scanResult.status, 'ok');
     const imported = database.listScenarios().find((s) => s.name === '写死提取');
     assert.ok(imported);
-    // 工商 resolve 不到 → 未写关联（仍为空），但有 warning 提示用户核对
+    // DB resolve 不到 → 未写关联（仍为空），但有 warning 提示用户核对
     assert.deepStrictEqual(database.getScenarioApplicableChannels(imported.id), []);
     assert.ok(Array.isArray(scanResult.warnings) && scanResult.warnings.length >= 1, '应有 warning');
-    assert.ok(scanResult.warnings.some((w) => w.includes('工商')), 'warning 应点名工商');
+    assert.ok(scanResult.warnings.some((w) => w.includes('DB')), 'warning 应点名DB');
   });
 
   test('P3-2：限定渠道全 resolve 失败 → 场景被禁用（不退化为「适用全部」）+ 禁用 warning', () => {
     // 同「反向 bug 守卫」构造：写死场景限定一个导入端不存在的渠道，仅导出通用渠道
-    const icbc = database.createChannel({ name: '工商', ownerLocation: '上海' });
+    const dbChannel = database.createChannel({ name: 'DB', ownerLocation: 'GB' });
     const bf = createBuiltinFixedFixture('写死提取', 1);
-    database.setScenarioApplicableChannels(bf.id, [icbc.id]);
+    database.setScenarioApplicableChannels(bf.id, [dbChannel.id]);
     const exportResult = handlerExportBundle(database, { channelIds: [1] });
 
-    // 拆 A → 新 B 库（无工商，且不会自动创建）
+    // 拆 A → 新 B 库（无DB，且不会自动创建）
     database.db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scenarios-bundle-p32-'));

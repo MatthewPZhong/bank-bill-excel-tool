@@ -55,100 +55,100 @@ function reconIds(rows) {
 
 test.describe('readGatewayBillRowsByChannels（v3.0.7 需求6）', () => {
   test('① 只回指定 Channel 行（其它渠道排除）', () => {
-    insertGwRaw({ reconciliationid: 'G1', Channel: 'BOSH', Billdate: '2026-06-01' });
+    insertGwRaw({ reconciliationid: 'G1', Channel: 'BNP', Billdate: '2026-06-01' });
     insertGwRaw({ reconciliationid: 'G2', Channel: 'JPM', Billdate: '2026-06-01' });
-    insertGwRaw({ reconciliationid: 'G3', Channel: 'BOSH', Billdate: '2026-06-02' });
-    insertGwRaw({ reconciliationid: 'G4', Channel: 'ICBC', Billdate: '2026-06-02' });
+    insertGwRaw({ reconciliationid: 'G3', Channel: 'BNP', Billdate: '2026-06-02' });
+    insertGwRaw({ reconciliationid: 'G4', Channel: 'DB', Billdate: '2026-06-02' });
 
-    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH']);
-    assert.deepEqual(reconIds(got), ['G1', 'G3'], '仅 Channel=BOSH 的 G1+G3');
+    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP']);
+    assert.deepEqual(reconIds(got), ['G1', 'G3'], '仅 Channel=BNP 的 G1+G3');
 
-    const multi = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH', 'JPM']);
-    assert.deepEqual(reconIds(multi), ['G1', 'G2', 'G3'], 'BOSH+JPM 三行（ICBC 排除）');
+    const multi = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP', 'JPM']);
+    assert.deepEqual(reconIds(multi), ['G1', 'G2', 'G3'], 'BNP+JPM 三行（DB 排除）');
   });
 
   test('① 全行还原为对象、保留全部字段、ORDER BY id ASC（导入原序）', () => {
-    insertGwRaw({ reconciliationid: 'A', Channel: 'BOSH', amount: '100', extra: 'x' });
-    insertGwRaw({ reconciliationid: 'B', Channel: 'BOSH', amount: '200', extra: 'y' });
-    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH']);
+    insertGwRaw({ reconciliationid: 'A', Channel: 'BNP', amount: '100', extra: 'x' });
+    insertGwRaw({ reconciliationid: 'B', Channel: 'BNP', amount: '200', extra: 'y' });
+    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP']);
     assert.equal(got.length, 2);
     assert.equal(got[0].reconciliationid, 'A', '原序：先插的 A 在前');
     assert.equal(got[1].reconciliationid, 'B');
-    assert.deepEqual(got[0], { reconciliationid: 'A', Channel: 'BOSH', amount: '100', extra: 'x' }, '整行字段无裁剪');
+    assert.deepEqual(got[0], { reconciliationid: 'A', Channel: 'BNP', amount: '100', extra: 'x' }, '整行字段无裁剪');
   });
 
   test('② channels 含空值 → 回「Channel=空串」+「缺 Channel 字段」两种边界行', () => {
-    insertGwRaw({ reconciliationid: 'NB', Channel: 'BOSH' });        // 非空 Channel
+    insertGwRaw({ reconciliationid: 'NB', Channel: 'BNP' });        // 非空 Channel
     insertGwRaw({ reconciliationid: 'EMPTY', Channel: '' });          // Channel=空串
     insertGwRaw({ reconciliationid: 'MISSING' });                     // 缺 Channel 字段（json_extract→NULL）
 
-    // channels 含空值（''）→ 应回 EMPTY + MISSING（两种边界），不含空值的 BOSH 行此查询不返回
+    // channels 含空值（''）→ 应回 EMPTY + MISSING（两种边界），不含空值的 BNP 行此查询不返回
     const blankOnly = linkedRepo.readGatewayBillRowsByChannels(db, ['']);
     assert.deepEqual(reconIds(blankOnly), ['EMPTY', 'MISSING'], '空值集回空串行 + 缺字段行');
 
-    // channels = BOSH + 空值 → 三行全回（NB 的 Channel=BOSH）
-    const mixed = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH', '']);
-    assert.deepEqual(reconIds(mixed), ['EMPTY', 'MISSING', 'NB'], 'BOSH + 空值 → 三行全回');
+    // channels = BNP + 空值 → 三行全回（NB 的 Channel=BNP）
+    const mixed = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP', '']);
+    assert.deepEqual(reconIds(mixed), ['EMPTY', 'MISSING', 'NB'], 'BNP + 空值 → 三行全回');
   });
 
   test('② channels 不含空值 → 空串行 + 缺字段行都不回', () => {
-    insertGwRaw({ reconciliationid: 'NB', Channel: 'BOSH' });
+    insertGwRaw({ reconciliationid: 'NB', Channel: 'BNP' });
     insertGwRaw({ reconciliationid: 'EMPTY', Channel: '' });
     insertGwRaw({ reconciliationid: 'MISSING' });
 
-    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH']);
-    assert.deepEqual(reconIds(got), ['NB'], '不含空值 → 仅 BOSH，空串/缺字段行不回');
+    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP']);
+    assert.deepEqual(reconIds(got), ['NB'], '不含空值 → 仅 BNP，空串/缺字段行不回');
   });
 
   test('③ 归一化：channels 内值过 trim（前后空格） + 大小写敏感', () => {
-    insertGwRaw({ reconciliationid: 'BOSH-row', Channel: 'BOSH' });   // 网关侧已归一化（落库时 normalizeCell trim）
-    insertGwRaw({ reconciliationid: 'bosh-low', Channel: 'bosh' });   // 小写：大小写敏感不应被 'BOSH' 命中
+    insertGwRaw({ reconciliationid: 'BNP-row', Channel: 'BNP' });   // 网关侧已归一化（落库时 normalizeCell trim）
+    insertGwRaw({ reconciliationid: 'bnp-low', Channel: 'bnp' });   // 小写：大小写敏感不应被 'BNP' 命中
 
-    // channels 传带前后空格 → 内部 String().trim() 后 = 'BOSH' → 命中 BOSH-row
-    const trimmed = linkedRepo.readGatewayBillRowsByChannels(db, ['  BOSH  ']);
-    assert.deepEqual(reconIds(trimmed), ['BOSH-row'], 'channels 前后空格被 trim 后命中 BOSH');
+    // channels 传带前后空格 → 内部 String().trim() 后 = 'BNP' → 命中 BNP-row
+    const trimmed = linkedRepo.readGatewayBillRowsByChannels(db, ['  BNP  ']);
+    assert.deepEqual(reconIds(trimmed), ['BNP-row'], 'channels 前后空格被 trim 后命中 BNP');
 
-    // 大小写敏感：'BOSH' 不命中 'bosh'
-    const caseSensitive = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH']);
-    assert.deepEqual(reconIds(caseSensitive), ['BOSH-row'], '大小写敏感：BOSH 不回 bosh 行');
+    // 大小写敏感：'BNP' 不命中 'bnp'
+    const caseSensitive = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP']);
+    assert.deepEqual(reconIds(caseSensitive), ['BNP-row'], '大小写敏感：BNP 不回 bnp 行');
 
-    // 反向：'bosh' 只回小写行
-    const lower = linkedRepo.readGatewayBillRowsByChannels(db, ['bosh']);
-    assert.deepEqual(reconIds(lower), ['bosh-low'], '大小写敏感：bosh 只回 bosh 行');
+    // 反向：'bnp' 只回小写行
+    const lower = linkedRepo.readGatewayBillRowsByChannels(db, ['bnp']);
+    assert.deepEqual(reconIds(lower), ['bnp-low'], '大小写敏感：bnp 只回 bnp 行');
   });
 
   test('③ channels 去重 + 含 null/undefined 归一为空值口径', () => {
-    insertGwRaw({ reconciliationid: 'NB', Channel: 'BOSH' });
+    insertGwRaw({ reconciliationid: 'NB', Channel: 'BNP' });
     insertGwRaw({ reconciliationid: 'MISSING' });
-    // [null, undefined, 'BOSH', 'BOSH'] → 去重归一为 {'', 'BOSH'} → 回 BOSH 行 + 缺字段行
-    const got = linkedRepo.readGatewayBillRowsByChannels(db, [null, undefined, 'BOSH', 'BOSH']);
-    assert.deepEqual(reconIds(got), ['MISSING', 'NB'], 'null/undefined→空值 + BOSH，去重不重复');
+    // [null, undefined, 'BNP', 'BNP'] → 去重归一为 {'', 'BNP'} → 回 BNP 行 + 缺字段行
+    const got = linkedRepo.readGatewayBillRowsByChannels(db, [null, undefined, 'BNP', 'BNP']);
+    assert.deepEqual(reconIds(got), ['MISSING', 'NB'], 'null/undefined→空值 + BNP，去重不重复');
   });
 
   test('④ 空集 channels → []（不查表）', () => {
-    insertGwRaw({ reconciliationid: 'G1', Channel: 'BOSH' });
+    insertGwRaw({ reconciliationid: 'G1', Channel: 'BNP' });
     assert.deepEqual(linkedRepo.readGatewayBillRowsByChannels(db, []), [], '空数组 → []');
     assert.deepEqual(linkedRepo.readGatewayBillRowsByChannels(db, null), [], 'null → []');
     assert.deepEqual(linkedRepo.readGatewayBillRowsByChannels(db, undefined), [], 'undefined → []');
   });
 
   test('🔴 损坏 raw_json 行被 json_valid 守卫排除、不中断整批（资金红线 run 路径不崩）', () => {
-    insertGwRaw({ reconciliationid: 'GOOD', Channel: 'BOSH' });
+    insertGwRaw({ reconciliationid: 'GOOD', Channel: 'BNP' });
     // 手动灌一条坏 JSON：json_extract 对它本会抛 "malformed JSON" 中断整条查询，
     //   WHERE 内 json_valid(raw_json) 短路守卫把它排除在 json_extract 求值之外 → 查询不崩、坏行不回。
     db.prepare(
       `INSERT INTO linked_gateway_bill (reconciliation_id, bill_date, raw_json, imported_at) VALUES (?, ?, ?, ?)`
     ).run('', '', '{不是合法json', '2026-06-16T00:00:00.000Z');
 
-    // ['BOSH', ''] 同时走 IN + IS NULL 分支（坏行 json_extract 会触发求值）→ 验 json_valid 守卫生效不抛
-    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BOSH', '']);
+    // ['BNP', ''] 同时走 IN + IS NULL 分支（坏行 json_extract 会触发求值）→ 验 json_valid 守卫生效不抛
+    const got = linkedRepo.readGatewayBillRowsByChannels(db, ['BNP', '']);
     assert.deepEqual(reconIds(got), ['GOOD'], '坏 JSON 行被 json_valid 排除，仅 GOOD 还原，查询不抛');
   });
 
   test('facade database.readGatewayBillRowsByChannels 转发一致', () => {
-    insertGwRaw({ reconciliationid: 'G1', Channel: 'BOSH' });
+    insertGwRaw({ reconciliationid: 'G1', Channel: 'BNP' });
     insertGwRaw({ reconciliationid: 'G2', Channel: 'JPM' });
-    const viaFacade = appDb.readGatewayBillRowsByChannels(['BOSH']);
+    const viaFacade = appDb.readGatewayBillRowsByChannels(['BNP']);
     assert.deepEqual(reconIds(viaFacade), ['G1'], 'facade 与仓储同口径');
   });
 });

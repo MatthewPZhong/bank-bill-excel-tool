@@ -315,13 +315,13 @@ async function run() {
   const spies = { librarySyncs: 0, activity: [] };
   try {
     const main = createMain(database, spies);
-    const template = database.upsertTemplate({ name: '招商银行-上海', sourceFileName: '招商银行-上海.xlsx', headers: OLD_HEADERS });
+    const template = database.upsertTemplate({ name: 'SCB-GB', sourceFileName: 'SCB-GB.xlsx', headers: OLD_HEADERS });
     saveMappings(main, database, template.id);
     // 未开启「按字段区分发生额」时残留的规则：引用将被删除的字段，属于未启用配置
     database.saveAmountSplitRules(template.id, [
       { targetField: 'Credit Amount', conditionField: '收入', conditionValue: '1', mappedField: '收入', rowIndex: 0 }
     ]);
-    const other = database.upsertTemplate({ name: '工商银行-北京', sourceFileName: 'icbc.xlsx', headers: OTHER_HEADERS });
+    const other = database.upsertTemplate({ name: 'DB-LU', sourceFileName: 'db.xlsx', headers: OTHER_HEADERS });
 
     // ① 现有有效模板生成不受影响
     const oldSource = path.join(dir, 'old-source.xlsx');
@@ -333,7 +333,7 @@ async function run() {
     ], '① 有效模板照常生成');
 
     // ② 预览
-    const newTemplateFile = path.join(dir, '招商银行-上海-新版.xlsx');
+    const newTemplateFile = path.join(dir, 'SCB-GB-新版.xlsx');
     writeWorkbook(newTemplateFile, NEW_HEADERS);
     const stateBefore = persistedState(database, template.id);
     const preview = main.prepareTemplateHeaderUpdate({ templateId: template.id, filePath: newTemplateFile });
@@ -345,7 +345,7 @@ async function run() {
       '按字段区分发生额 · Credit Amount 取值字段 ← 收入（未启用）'
     ], '② 受影响的映射（含未启用标注）');
     assertEq(preview.activeStaleCount, 1, '② 需修改后才能生成的失效映射数');
-    assertEq([preview.expectedHeaders, preview.headers, preview.sourceFileName], [OLD_HEADERS, NEW_HEADERS, '招商银行-上海-新版.xlsx'], '② 预览回传新旧表头与源文件名');
+    assertEq([preview.expectedHeaders, preview.headers, preview.sourceFileName], [OLD_HEADERS, NEW_HEADERS, 'SCB-GB-新版.xlsx'], '② 预览回传新旧表头与源文件名');
     assertEq(persistedState(database, template.id), stateBefore, '② 预览不写库');
 
     // ③ 拒绝
@@ -353,7 +353,7 @@ async function run() {
     writeWorkbook(duplicateFile, OTHER_HEADERS);
     const duplicate = main.prepareTemplateHeaderUpdate({ templateId: template.id, filePath: duplicateFile });
     assertEq([duplicate.status, duplicate.errorCode], ['error', 'TEMPLATE_HEADERS_DUPLICATE'], '③ 预览：与其他模板表头重复被拒');
-    assertTrue(/工商银行-北京/.test(duplicate.message), '③ 提示重复的模板名');
+    assertTrue(/DB-LU/.test(duplicate.message), '③ 提示重复的模板名');
     const duplicateApply = main.applyTemplateHeaderUpdate({
       templateId: template.id, expectedHeaders: OLD_HEADERS, headers: OTHER_HEADERS, sourceFileName: 'dup.xlsx'
     });
@@ -391,9 +391,9 @@ async function run() {
     assertTrue(/修改映射关系前无法用该模板生成账单/.test(applied.message), '④ 成功提示说明需修改映射');
     const stateAfter = persistedState(database, template.id);
     assertEq(JSON.parse(stateAfter.template.headers_json), NEW_HEADERS, '④ 表头已替换');
-    assertEq(stateAfter.template.source_file_name, '招商银行-上海-新版.xlsx', '④ 源文件名已替换');
+    assertEq(stateAfter.template.source_file_name, 'SCB-GB-新版.xlsx', '④ 源文件名已替换');
     assertEq([stateAfter.mappings, stateAfter.amountSplitRules], [stateBefore.mappings, stateBefore.amountSplitRules], '④ 映射与发生额规则原样保留');
-    assertEq(database.getTemplate(template.id).name, '招商银行-上海', '④ 模板名不变');
+    assertEq(database.getTemplate(template.id).name, 'SCB-GB', '④ 模板名不变');
     assertEq(database.getTemplate(other.id).headers, OTHER_HEADERS, '④ 其他模板不受影响');
     assertEq(spies.librarySyncs, 1, '④ 同步模板库文件一次');
     assertEq(spies.activity.map((entry) => entry.message), ['更新模板表头成功'], '④ 写活动日志');
@@ -409,7 +409,7 @@ async function run() {
     assertThrows(
       () => generate(main, database, template.id, newSource),
       (error) => error.code === 'TEMPLATE_MAPPING_FIELD_MISSING'
-        && error.message === '模板「招商银行-上海」的映射字段不存在：收入，请在模板管理中修改映射关系后重新导入'
+        && error.message === '模板「SCB-GB」的映射字段不存在：收入，请在模板管理中修改映射关系后重新导入'
         && JSON.stringify(error.detailLines) === JSON.stringify(['以下映射引用的字段已不在模板表头中：', 'Credit Amount ← 收入']),
       '⑤ 失效映射未修改前生成被拦截，列出字段'
     );
@@ -474,7 +474,7 @@ async function run() {
 
     // ⑧ 与选项同名的真实列名
     const optionHeaders = ['交易日期', '自己输入', '支出', '账号', '币种'];
-    const optionTemplate = database.upsertTemplate({ name: '中国银行-广州', sourceFileName: 'boc.xlsx', headers: optionHeaders });
+    const optionTemplate = database.upsertTemplate({ name: 'CITI-NZ', sourceFileName: 'citi.xlsx', headers: optionHeaders });
     saveMappings(main, database, optionTemplate.id, { 'Credit Amount': '自己输入', Remark: '' });
     const optionSourceOld = path.join(dir, 'option-old.xlsx');
     writeWorkbook(optionSourceOld, optionHeaders, [['2026-11-05', '100', '', 'ACC2', 'USD'], ['2026-11-06', '', '5', 'ACC2', 'USD']]);
@@ -496,7 +496,7 @@ async function run() {
 
     // ⑧b 拼接字段中与模式名称同名的真实列：合法保存 → 更新删除 → 生成前拦截
     const modeHeaders = ['交易日期', '字段筛选特征值', '支出', '账号', '币种'];
-    const modeTemplate = database.upsertTemplate({ name: '农业银行-杭州', sourceFileName: 'abc.xlsx', headers: modeHeaders });
+    const modeTemplate = database.upsertTemplate({ name: 'BARC-SE', sourceFileName: 'barc.xlsx', headers: modeHeaders });
     {
       const template = database.getTemplate(modeTemplate.id);
       const rowsForSave = mappingsFor({ Remark: '' }).map((row) => (row.templateField === 'Credit Amount'
@@ -518,7 +518,7 @@ async function run() {
       '⑧b 更新删除该列后生成前拦截');
 
     // ⑨ 旧版方向的映射拒绝更新
-    const legacyTemplate = database.upsertTemplate({ name: '建设银行-深圳', sourceFileName: 'ccb.xlsx', headers: OLD_HEADERS });
+    const legacyTemplate = database.upsertTemplate({ name: 'HSBC-SG', sourceFileName: 'hsbc.xlsx', headers: OLD_HEADERS });
     database.saveMappings(legacyTemplate.id, [
       { templateField: '交易日期', mappedField: 'BillDate', mappedFields: [] },
       { templateField: '收入', mappedField: 'Credit Amount', mappedFields: [] },
@@ -610,7 +610,7 @@ async function run() {
 
     // ⑪ 按正负号拆分的发生额：多字段配置被生成器当作一个拼接列名读取
     const signedHeaders = ['交易日期', 'A', 'B', 'A,B', '账号', '币种'];
-    const signedTemplate = database.upsertTemplate({ name: '交通银行-南京', sourceFileName: 'bocom.xlsx', headers: signedHeaders });
+    const signedTemplate = database.upsertTemplate({ name: 'MUFG-NL', sourceFileName: 'mufg.xlsx', headers: signedHeaders });
     {
       const rowsForSave = mappingsFor({ 'Credit Amount': '', 'Debit Amount': '', Remark: '' })
         .concat([{ templateField: CONSTANTS.SIGNED_AMOUNT_MAPPING_FIELD, mappedField: 'A', mappedFields: ['A', 'B'], customValue: '' }]);
@@ -651,7 +651,7 @@ async function run() {
 
     // ⑬ v3.2.18 多特征值：只有映射选用的特征值的筛选字段删除后拦截生成，未选用的标为未启用
     const featureHeaders = ['交易日期', '附言', '币种', '收入', '支出', '账号', '摘要'];
-    const featureTemplate = database.upsertTemplate({ name: '浦发银行-上海', sourceFileName: 'spdb.xlsx', headers: featureHeaders });
+    const featureTemplate = database.upsertTemplate({ name: 'UBS-GB', sourceFileName: 'ubs.xlsx', headers: featureHeaders });
     database.saveTemplateFeatureFilters(featureTemplate.id, normalizeFeatureFilterList([
       { name: '流水号', sourceField: '附言', separator: 'space', length: 10, letterPrefixCount: 2, digitsOnly: true, sample: 'FT24123456' },
       { name: '订单号', sourceField: '摘要', separator: 'space', length: 6, letterPrefixCount: null, digitsOnly: true, sample: '123456' }
@@ -665,7 +665,7 @@ async function run() {
     });
     database.saveMappings(featureTemplate.id, featureValidated.mappings, [], [], undefined, null, {});
     const featureNewHeaders = ['交易日期', '币种', '收入', '支出', '账号'];
-    const featureFile = path.join(dir, '浦发银行-上海-新版.xlsx');
+    const featureFile = path.join(dir, 'UBS-GB-新版.xlsx');
     writeWorkbook(featureFile, featureNewHeaders);
     const featurePreview = main.prepareTemplateHeaderUpdate({ templateId: featureTemplate.id, filePath: featureFile });
     assertEq([featurePreview.affectedMappings, featurePreview.activeStaleCount], [[
@@ -673,10 +673,10 @@ async function run() {
       '特征值「订单号」 · 筛选字段 ← 摘要'
     ], 1], '⑬ 预览按特征值列出筛选字段，未被映射选用的标为未启用');
     assertEq(main.applyTemplateHeaderUpdate({
-      templateId: featureTemplate.id, expectedHeaders: featureHeaders, headers: featureNewHeaders, sourceFileName: 'spdb-new.xlsx'
+      templateId: featureTemplate.id, expectedHeaders: featureHeaders, headers: featureNewHeaders, sourceFileName: 'ubs-new.xlsx'
     }).status, 'success', '⑬ 确认更新');
     assertEq(database.getTemplate(featureTemplate.id).featureFilters, featureSaved.featureFilters, '⑬ 更新只改表头，特征值保留');
-    const featureSource = path.join(dir, 'spdb-source.xlsx');
+    const featureSource = path.join(dir, 'ubs-source.xlsx');
     writeWorkbook(featureSource, featureNewHeaders, [['2026-11-05', 'USD', '10', '', 'ACC1']]);
     assertThrows(
       () => generate(main, database, featureTemplate.id, featureSource),
@@ -687,7 +687,7 @@ async function run() {
 
     // ⑭ 两个已选用的特征值共用的筛选字段被【更新】改名：可逐个修复，修好前生成被拦截，全部修好后照常生成
     const repairHeaders = ['记账日期', '附言', '币种', '收入', '支出', '账号'];
-    const repairTemplate = database.upsertTemplate({ name: '中信银行-上海', sourceFileName: 'citic.xlsx', headers: repairHeaders });
+    const repairTemplate = database.upsertTemplate({ name: 'BNP-GB', sourceFileName: 'bnp.xlsx', headers: repairHeaders });
     database.saveTemplateFeatureFilters(repairTemplate.id, normalizeFeatureFilterList([
       { name: '流水号', sourceField: '附言', separator: 'space', length: 10, letterPrefixCount: 2, digitsOnly: true, sample: 'FT24123456' },
       { name: '订单号', sourceField: '附言', separator: 'space', length: 6, letterPrefixCount: null, digitsOnly: true, sample: '123456' }
@@ -702,9 +702,9 @@ async function run() {
     }).mappings, [], [], undefined, null, {});
     const renamedHeaders = ['记账日期', '摘要', '币种', '收入', '支出', '账号'];
     assertEq(main.applyTemplateHeaderUpdate({
-      templateId: repairTemplate.id, expectedHeaders: repairHeaders, headers: renamedHeaders, sourceFileName: 'citic-new.xlsx'
+      templateId: repairTemplate.id, expectedHeaders: repairHeaders, headers: renamedHeaders, sourceFileName: 'bnp-new.xlsx'
     }).status, 'success', '⑭ 「附言」改名为「摘要」后更新成功');
-    const repairSource = path.join(dir, 'citic-source.xlsx');
+    const repairSource = path.join(dir, 'bnp-source.xlsx');
     writeWorkbook(repairSource, renamedHeaders, [['2026-11-06', 'FT24123456 123456', 'USD', '10', '', 'ACC1']]);
     const saveFilters = (list) => {
       const validated = main.validateFeatureFiltersPayload(list, database.getTemplate(repairTemplate.id));

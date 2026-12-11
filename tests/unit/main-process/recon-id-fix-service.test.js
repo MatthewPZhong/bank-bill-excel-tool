@@ -101,11 +101,11 @@ function writeStandardWorkbook(filePath, repeat = 1, overrides = {}) {
       : 100 + index;
     businessRows.push({
       OrderId: orderId, BillType: 'biz', BillDate: '2026-04-09', Amount: amount,
-      Bank: '工行', Currency: 'CNY', reconId: ''
+      Bank: 'DB', Currency: 'CNY', reconId: ''
     });
     opponentRows.push({
       OrderId: orderId, BillType: 'biz', BillDate: '2026-04-09', Amount: amount,
-      Bank: '工行', Currency: 'CNY', reconId: `RID-${index}`
+      Bank: 'DB', Currency: 'CNY', reconId: `RID-${index}`
     });
   }
   appendSheet(workbook, RECON_RESULT_SHEET_NAME, RECON_RESULT_FIELDS);

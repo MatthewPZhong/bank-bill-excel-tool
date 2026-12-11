@@ -14,8 +14,8 @@ function setup() {
   db.exec(`
     CREATE TABLE statement_channels (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE templates (id INTEGER PRIMARY KEY, name TEXT NOT NULL, channel_id INTEGER);
-    INSERT INTO statement_channels (id, name) VALUES (1, '花旗-香港'), (2, '中行-上海');
-    INSERT INTO templates (id, name, channel_id) VALUES (10, '花旗-香港-子模板-1', 1), (20, '汇丰-伦敦', NULL);
+    INSERT INTO statement_channels (id, name) VALUES (1, '花旗-AU'), (2, 'SCB-GB');
+    INSERT INTO templates (id, name, channel_id) VALUES (10, '花旗-AU-子模板-1', 1), (20, '汇丰-伦敦', NULL);
   `);
   ensureAutomationInstitutionBindingSupport(db);
   ensureAutomationInstitutionBindingSupport(db);
@@ -48,9 +48,9 @@ test('整表替换：按提交顺序保存，一个银行代码可对多行，�
     { institutionCode: 'BOC', ownerKind: 'channel', ownerId: 2 }
   ], '2026-11-25T00:00:00.000Z'), 3);
   assert.deepEqual(rows(db), [
-    ['CITI', 'channel', 1, '花旗-香港', true],
+    ['CITI', 'channel', 1, '花旗-AU', true],
     ['CITI', 'template', 20, '汇丰-伦敦', true],
-    ['BOC', 'channel', 2, '中行-上海', true]
+    ['BOC', 'channel', 2, 'SCB-GB', true]
   ]);
   // 再次保存：整表替换，原有行的创建时间保留
   assert.equal(repo.replaceBindings(db, [{ institutionCode: 'citi', ownerKind: 'channel', ownerId: 1 }], '2026-11-26T00:00:00.000Z'), 1);
@@ -110,7 +110,7 @@ test('渠道 / 模板被删除，或普通模板被归入渠道后，对应行�
   assert.deepEqual(rows(db), [
     ['CITI', 'channel', 1, '', false],
     ['HSBC', 'template', 20, '', false],
-    ['BOC', 'channel', 2, '中行-上海', true]
+    ['BOC', 'channel', 2, 'SCB-GB', true]
   ]);
 });
 

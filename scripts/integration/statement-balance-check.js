@@ -66,7 +66,7 @@ const {
 } = require('../../src/main-process/balance-check');
 
 const ROOT = path.join(__dirname, '..', '..');
-const CHANNEL_NAME = '中行-上海';
+const CHANNEL_NAME = 'CITI-GB';
 const CURRENCY_MAPPING_FILE_NAME = '币种映射表.xlsx';
 const TARGET_FIELDS = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
 const BALANCE_CHECK_TARGET_FIELDS = ['MerchantId', 'Currency', 'BillDate', 'Balance'];
@@ -93,7 +93,7 @@ function writeXlsx(filePath, rows) {
 }
 
 function seedRows(storageRoot) {
-  return readBalanceSeedRecords(storageRoot, '中行')
+  return readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.merchantId, record.currency, record.billDate, record.endBalance, record.generationMethod, record.templateName])
     .sort((left, right) => `${left[0]}|${left[1]}|${left[2]}`.localeCompare(`${right[0]}|${right[1]}|${right[2]}`));
 }
@@ -229,13 +229,13 @@ async function run() {
     seed('M001', 'USD', '2026-11-24', 120500.25, '账单里的余额');   // 含附加值 500，银行原值 120000.25
     seed('M001', 'USD', '2026-11-25', 119000, '人工录入');
     seed('M002', 'SGD', '2026-11-26', 8800, '通过发生额计算');       // 该账号没有附加值
-    writeBalanceAdjustments(storageRoot, '中行', [
+    writeBalanceAdjustments(storageRoot, 'CITI', [
       { merchantId: 'M001', currency: 'USD', effectiveDate: '2026-11-01', adjustmentValue: 500, remark: '集成验证', templateName: CHANNEL_NAME }
     ]);
     const seedsBefore = seedRows(storageRoot);
 
     // ===== Step 3：真实余额账单 xlsx → 行映射（账户映射）→ 合并 =====
-    const balanceFile = path.join(dir, '中行余额账单.xlsx');
+    const balanceFile = path.join(dir, 'CITI余额账单.xlsx');
     writeXlsx(balanceFile, [
       BALANCE_HEADERS,
       ['2026-11-24', '001-AAA', 'USD', 120000.25],    // 经账户映射 → M001；与生成记录扣回附加值后一致
@@ -284,7 +284,7 @@ async function run() {
       ['M003', 'USD', '2026-11-28', 0, '余额账单', CHANNEL_NAME]
     ].sort((left, right) => `${left[0]}|${left[1]}|${left[2]}`.localeCompare(`${right[0]}|${right[1]}|${right[2]}`)),
     'Step4.已有记录原样保留（不一致的也不改），补入的记录生成方式为余额账单、归属渠道名');
-    const rawSeedFile = JSON.parse(fs.readFileSync(path.join(storageRoot, 'balance-seeds', '中行.json'), 'utf8'));
+    const rawSeedFile = JSON.parse(fs.readFileSync(path.join(storageRoot, 'balance-seeds', 'CITI.json'), 'utf8'));
     assertEq(rawSeedFile.filter((record) => record['生成方式'] === '余额账单').length, 2, 'Step4.余额文件里的生成方式为持久化值「余额账单」');
 
     // 重复运行：不重复写入、不覆盖，已补入的按一致处理
@@ -301,7 +301,7 @@ async function run() {
     const resultRows = XLSX.utils.sheet_to_json(resultWorkbook.Sheets[BALANCE_CHECK_SHEET_NAME], { header: 1, raw: true, defval: '' });
     assertEq(resultRows[0], BALANCE_CHECK_RESULT_HEADERS, 'Step5.表头');
     assertEq(resultRows[1], [CHANNEL_NAME, 'M001', 'USD', '2026-11-24', 120000.25, 120500.25, '明细账单里的余额', 500, 0, '一致',
-      '余额管理余额已含余额附加值 500，按扣回后的 120000.25 比对', '中行余额账单.xlsx', '2'], 'Step5.一致行（含附加值说明）');
+      '余额管理余额已含余额附加值 500，按扣回后的 120000.25 比对', 'CITI余额账单.xlsx', '2'], 'Step5.一致行（含附加值说明）');
     assertEq(resultRows[2].slice(4, 10), [119000.5, 119000, '人工录入', '', 0.5, '不一致'], 'Step5.不一致行的金额为数值');
     assertEq([resultRows[3][9], resultRows[5][9], resultRows[5][10], resultRows[7][10]], [
       '余额管理缺失，已补入', '无法校验', '余额账单内不一致：同一账号、币种、日期有多个不同余额（第 7-8 行）', '缺账号'
@@ -312,7 +312,7 @@ async function run() {
     //   M001：种子 11-24（生成）、11-25（人工）、11-26（余额账单 121300.5）。明细从 11-27 起：
     //   起点取 11-26 的余额账单记录原值 121300.5（不扣回 500），11-27 账单余额 121400.5 = 121300.5 + 100 校验通过；
     //   输出叠加附加值 500 → 121900.5。
-    const detailFile = path.join(dir, '中行明细.xlsx');
+    const detailFile = path.join(dir, 'CITI明细.xlsx');
     writeXlsx(detailFile, [
       DETAIL_HEADERS,
       ['2026-11-27', 'M001', 'USD', 100, '', 121400.5],
@@ -349,7 +349,7 @@ async function run() {
     ], 'Step6.生成后回写的种子含附加值，余额账单记录保持原值');
 
     // 生成之后再做一次余额校验：11-27 的银行原值 121400.5 与生成记录（扣回附加值后）一致
-    const recheckFile = path.join(dir, '中行余额账单-复核.xlsx');
+    const recheckFile = path.join(dir, 'CITI余额账单-复核.xlsx');
     writeXlsx(recheckFile, [BALANCE_HEADERS, ['2026-11-27', 'M001', 'USD', 121400.5], ['2026-11-28', '001-AAA', 'USD', 121350.5]]);
     const recheck = runBalanceCheck({
       items: consolidateBalanceStatementRows(importBalanceStatement(database, balanceTemplate.id, recheckFile)), storageRoot
@@ -359,7 +359,7 @@ async function run() {
     ], 'Step6.生成的余额与银行余额账单按原值口径一致');
 
     // ===== Step 7：读入时的校验——不能确认的余额、日期、币种、账号不补入 =====
-    const strictFile = path.join(dir, '中行余额账单-读入校验.xlsx');
+    const strictFile = path.join(dir, 'CITI余额账单-读入校验.xlsx');
     writeXlsx(strictFile, [
       BALANCE_HEADERS,
       ['2026-11-29', 'M010', 'USD', '(1,200.50)'],   // 会计写法的负数：按负数读，不读成正数
@@ -385,7 +385,7 @@ async function run() {
     ], 'Step7.余额文件里没有 3 月 2 日、未知币种、13 这样的记录');
 
     // 数值格式的长账号（.xls 里只有近似值）：无法核对原值，不补入
-    const longAccountFile = path.join(dir, '中行余额账单-长账号.xls');
+    const longAccountFile = path.join(dir, 'CITI余额账单-长账号.xls');
     const longBook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(longBook, XLSX.utils.aoa_to_sheet([
       BALANCE_HEADERS, ['2026-11-29', 6222000000000000123, 'USD', 5], ['2026-11-29', 'M015', 'USD', 6]
@@ -397,7 +397,7 @@ async function run() {
     ], 'Step7.数值格式的长账号记为无法校验，其余行照常');
 
     // 汇总标签之后还有内容：读取在汇总行停止，位置与其后的行号带出（主进程据此整份拒绝）；汇总行在表尾时不受影响
-    const summaryFile = path.join(dir, '中行余额账单-汇总行.xlsx');
+    const summaryFile = path.join(dir, 'CITI余额账单-汇总行.xlsx');
     writeXlsx(summaryFile, [
       BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入笔数', '', '', 3], ['总支出金额', '', '', 4], ['2026-11-29', 'M017', 'USD', 2]
     ]);
@@ -405,20 +405,20 @@ async function run() {
     assertEq([summaryRead.rows.map((row) => row.merchantId), summaryRead.mappedRows.summaryBreak], [
       ['M016'], { rowNumber: 3, trailingRowNumbers: [5], trailingLabelRows: [{ rowNumber: 4, labelText: '总支出金额' }], labelText: '总收入笔数' }
     ], 'Step7.汇总行之后还有余额行：带出汇总行位置、第一列原文与未读取的行号');
-    const tailSummaryFile = path.join(dir, '中行余额账单-表尾汇总.xlsx');
+    const tailSummaryFile = path.join(dir, 'CITI余额账单-表尾汇总.xlsx');
     writeXlsx(tailSummaryFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入笔数', '', '', 3], ['总支出金额', '', '', 4]]);
     assertEq(readBalanceStatement(database, balanceTemplate.id, tailSummaryFile).mappedRows.summaryBreak,
       { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [{ rowNumber: 4, labelText: '总支出金额' }], labelText: '总收入笔数' },
       'Step7.汇总行在表尾：其后只有汇总标签行');
     // 表尾一条完整的余额，第一列（日期列）恰好写成带汇总标签字样的备注：读取同样在此停止，第一列原文带出，主进程据此整份拒绝
     //   （release/v3.2.24 Codex 审查第 1 轮 P1，见 balance-check isStandaloneSummaryLabel）
-    const remarkFile = path.join(dir, '中行余额账单-备注带标签.xlsx');
+    const remarkFile = path.join(dir, 'CITI余额账单-备注带标签.xlsx');
     writeXlsx(remarkFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['本月总收入金额调整', 'M018', 'USD', 120]]);
     assertEq(readBalanceStatement(database, balanceTemplate.id, remarkFile).mappedRows.summaryBreak,
       { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [], labelText: '本月总收入金额调整' }, 'Step7.备注带汇总标签字样：带出第一列原文');
     // 首个汇总行之后，第一列是带汇总标签字样的备注、其余列是完整余额的行：单独记出第一列原文，主进程按不是单独汇总标签的
     //   行整份拒绝（release/v3.2.24 Codex 审查第 2 轮 P1）
-    const laterRemarkFile = path.join(dir, '中行余额账单-汇总后备注带标签.xlsx');
+    const laterRemarkFile = path.join(dir, 'CITI余额账单-汇总后备注带标签.xlsx');
     writeXlsx(laterRemarkFile, [BALANCE_HEADERS, ['2026-11-29', 'M016', 'USD', 1], ['总收入金额：12', '', '', ''], ['本月总收入金额调整', 'M019', 'USD', 99]]);
     assertEq(readBalanceStatement(database, balanceTemplate.id, laterRemarkFile).mappedRows.summaryBreak,
       { rowNumber: 3, trailingRowNumbers: [], trailingLabelRows: [{ rowNumber: 4, labelText: '本月总收入金额调整' }], labelText: '总收入金额：12' },
@@ -434,7 +434,7 @@ async function run() {
       { bankAccountId: '001-AAA', clearingAccountId: 'M001', noCurrency: false, currency: '' },
       { bankAccountId: '002-BBB', clearingAccountId: 'M030', noCurrency: true, currency: 'HKD' }
     ]);
-    const noCurrencyFile = path.join(dir, '中行余额账单-无币种.xlsx');
+    const noCurrencyFile = path.join(dir, 'CITI余额账单-无币种.xlsx');
     writeXlsx(noCurrencyFile, [['记账日', '账号', '余额'], ['2026-11-29', '002-BBB', 55], ['2026-11-29', 'M031', 66]]);
     assertEq(importBalanceStatement(database, noCurrencyTemplate.id, noCurrencyFile).map((row) => [row.merchantId, row.currency, row.balance, row.invalidReason]), [
       ['M030', 'HKD', 55, ''], ['M031', '', 66, '缺币种']
@@ -442,7 +442,7 @@ async function run() {
 
     // ===== Step 8：原值不明的单元格、只由字母组成的币种、存不下的位数——不放行、不走兜底 =====
     // 只由字母组成的币种写法在行映射里不查表：ZZZ、US Dollars 不是币种映射表里的代码；小写 usd 统一成 USD（不另补一条）
-    const letterFile = path.join(dir, '中行余额账单-字母币种.xlsx');
+    const letterFile = path.join(dir, 'CITI余额账单-字母币种.xlsx');
     writeXlsx(letterFile, [
       BALANCE_HEADERS,
       ['2026-11-30', 'M040', 'ZZZ', 1], ['2026-11-30', 'M041', 'US Dollars', 2], ['2026-11-30', 'M042', 'usd', 3],
@@ -470,7 +470,7 @@ async function run() {
     database.saveMappings(errorTemplate.id, [
       map('Balance', '期末余额'), map('BillDate', '记账日期'), map('MerchantId', '账户号'), map('Currency', '币种代码')
     ], [], [], undefined, null, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
-    const errorFile = path.join(dir, '中行余额账单-错误值.xlsx');
+    const errorFile = path.join(dir, 'CITI余额账单-错误值.xlsx');
     const errorSheet = XLSX.utils.aoa_to_sheet([
       ['记账日期', '账户号', '币种代码', '期末余额'], ['2026-11-30', '002-BBB', '', 8], ['2026-11-30', '002-BBB', '', 9]
     ]);
@@ -483,7 +483,7 @@ async function run() {
     ], 'Step8.币种是 Excel 错误值的行记为无法校验，真正没填的行才取兜底币种');
 
     // 网页表格另存的 .xls：读取库把 001234 推断成 1234、把 1e3 推断成 1000——按单元格原文取值
-    const htmlFile = path.join(dir, '中行余额账单-网页表格.xls');
+    const htmlFile = path.join(dir, 'CITI余额账单-网页表格.xls');
     fs.writeFileSync(htmlFile, '<html><body><table>'
       + '<tr><td>日期</td><td>账户</td><td>币别</td><td>日终余额</td></tr>'
       + '<tr><td>2026-11-30</td><td>001234</td><td>USD</td><td>1e3</td></tr>'
@@ -496,11 +496,11 @@ async function run() {
     // release/v3.2.24（Codex 审查第 3 轮，B173）：余额校验导入只收 xlsx 与带 UTF-8 BOM 的 csv（主进程 matchBalanceCheckFiles 在识别
     //   模板前按内容核对）；网页表格、二进制 xls、无 BOM 的 csv 提示另存为 xlsx。上面按读取层核对的网页表格在导入时整份拒绝
     const formatOf = (filePath) => classifyBalanceStatementSource(filePath);
-    const bomCsv = path.join(dir, '中行余额账单-带BOM.csv');
+    const bomCsv = path.join(dir, 'CITI余额账单-带BOM.csv');
     fs.writeFileSync(bomCsv, '\uFEFF日期,账户,币别,日终余额\n2026-11-30,M050,USD,5\n', 'utf8');
-    const plainCsv = path.join(dir, '中行余额账单-无BOM.csv');
+    const plainCsv = path.join(dir, 'CITI余额账单-无BOM.csv');
     fs.writeFileSync(plainCsv, '日期,账户,币别,日终余额\n2026-11-30,M050,USD,5\n', 'utf8');
-    const biffFile = path.join(dir, '中行余额账单-二进制.xls');
+    const biffFile = path.join(dir, 'CITI余额账单-二进制.xls');
     const biffBook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(biffBook, XLSX.utils.aoa_to_sheet([['日期', '账户', '币别', '日终余额']]), 'S');
     XLSX.writeFile(biffBook, biffFile, { bookType: 'biff8' });
@@ -510,7 +510,7 @@ async function run() {
     ], 'Step8.余额校验导入只收 xlsx 与带 UTF-8 BOM 的 csv：网页表格、二进制 xls、无 BOM 的 csv 不收');
 
     // 编码有损的 CSV：两个不同的账号都读成替换字符，不能按同一个账号合并
-    const lossyFile = path.join(dir, '中行余额账单-编码有损.csv');
+    const lossyFile = path.join(dir, 'CITI余额账单-编码有损.csv');
     fs.writeFileSync(lossyFile, Buffer.concat([
       Buffer.from('日期,账户,币别,日终余额\n2026-11-30,', 'utf8'), Buffer.from([0xD5, 0xCB]), Buffer.from(',USD,5\n2026-11-30,', 'utf8'),
       Buffer.from([0xBB, 0xA7]), Buffer.from(',USD,6\n2026-11-30,M044,USD,7\n', 'utf8')
@@ -521,7 +521,7 @@ async function run() {
 
     // MerchantId 按币种取大账号：币种没有维护大账号的行逐行记为无法校验，其余行照常（明细账单仍整批阻断）
     const currencyOnlyTemplate = define(`${CHANNEL_NAME}-余额账单按币种`, ['余额日期', '币种', '可用余额']);
-    const currencyOnlyFile = path.join(dir, '中行余额账单-按币种.xlsx');
+    const currencyOnlyFile = path.join(dir, 'CITI余额账单-按币种.xlsx');
     writeXlsx(currencyOnlyFile, [['余额日期', '币种', '可用余额'], ['2026-11-30', 'USD', 11], ['2026-11-30', 'EUR', 12]]);
     const currencyOnlyMapped = buildMappedRows({
       inputFilePath: currencyOnlyFile,
@@ -556,7 +556,7 @@ async function run() {
     // ===== Step 9（Codex 审查第 3 轮）：单元格的数值与显示、只有错误值的行、逻辑取值、还原后的文本 =====
     // 数值账号按数字格式显示的文本与数值不同（1234 按 000000 显示为 001234）：无法确认账号；只差千分位的照常。
     // 数值余额超过 15 位有效数字（工作表里的 100000000000000.01 读出来已是 …00.02）：无法确认原值
-    const formatFile = path.join(dir, '中行余额账单-数字格式.xlsx');
+    const formatFile = path.join(dir, 'CITI余额账单-数字格式.xlsx');
     const formatSheet = XLSX.utils.aoa_to_sheet([
       BALANCE_HEADERS,
       ['2026-12-01', 1234, 'USD', 1], ['2026-12-01', 1234567, 'USD', 2],
@@ -575,7 +575,7 @@ async function run() {
     ], 'Step9.数值账号的显示格式、数值余额的有效位数');
 
     // 只有 Excel 错误值的行：汇总行之前的记为无法校验，汇总行之后的算「还有内容」（整份拒绝），不当成空行略过
-    const errorRowFile = path.join(dir, '中行余额账单-错误值行.xlsx');
+    const errorRowFile = path.join(dir, 'CITI余额账单-错误值行.xlsx');
     const errorRowSheet = XLSX.utils.aoa_to_sheet([
       BALANCE_HEADERS, ['2026-12-01', 'M062', 'USD', 5], ['', '', '', ''], ['总收入笔数', '', '', ''], ['', '', '', '']
     ]);
@@ -592,7 +592,7 @@ async function run() {
       'Step9.汇总行之后只有错误值的行算还有内容');
 
     // 逻辑取值：第一个候补取到值时，后面候补里的错误值不影响；第一个候补是错误值时无法确认
-    const logicFile = path.join(dir, '中行余额账单-逻辑取值.xlsx');
+    const logicFile = path.join(dir, 'CITI余额账单-逻辑取值.xlsx');
     const logicSheet = XLSX.utils.aoa_to_sheet([
       [...BALANCE_HEADERS, '备用日期'], ['2026-12-01', 'M063', 'USD', 6, ''], ['', 'M064', 'USD', 7, '2026-12-01']
     ]);
@@ -616,14 +616,14 @@ async function run() {
     ], 'Step9.逻辑取值只核对实际查看过的候补');
 
     // 分隔符文本里 ="…" 还原后的账号同样核对编码有损；账号中间有空格时兜底币种与 MerchantId 取自同一条账户映射
-    const formulaCsv = path.join(dir, '中行余额账单-文本公式.csv');
+    const formulaCsv = path.join(dir, 'CITI余额账单-文本公式.csv');
     fs.writeFileSync(formulaCsv, Buffer.concat([
       Buffer.from('日期,账户,币别,日终余额\n2026-12-01,="AB', 'utf8'), Buffer.from([0xD5]), Buffer.from('CD",USD,8\n2026-12-01,="M065",USD,9\n', 'utf8')
     ]));
     assertEq(importBalanceStatement(database, balanceTemplate.id, formulaCsv).map((row) => [row.rowNumber, row.merchantId === 'M065', row.invalidReason]), [
       [2, false, '账号无法确认：单元格含无法识别的字符（编码有损）'], [3, true, '']
     ], 'Step9.文本公式还原后的编码有损');
-    const spacedFile = path.join(dir, '中行余额账单-账号空格.xlsx');
+    const spacedFile = path.join(dir, 'CITI余额账单-账号空格.xlsx');
     writeXlsx(spacedFile, [['记账日', '账号', '余额'], ['2026-12-01', '002 -BBB', 10]]);
     assertEq(importBalanceStatement(database, noCurrencyTemplate.id, spacedFile).map((row) => [row.merchantId, row.currency, row.invalidReason]), [
       ['M030', 'HKD', '']
@@ -632,7 +632,7 @@ async function run() {
     // ===== Step 10（Codex 审查第 4 轮）：合并单元格、公式与长整数账号的数字格式、数值原文的位数、原生数值、="-12.50" =====
     // 币种格纵向合并：第二行读成空白，不能按账户映射的无币种兜底币种（002-BBB 的兜底为 HKD）当成有效币种——与币种是
     //   Excel 错误值时相同，该行记为无法校验（结果里的币种列照常显示兜底值，说明列写明原因）
-    const mergedFile = path.join(dir, '中行余额账单-合并币种.xlsx');
+    const mergedFile = path.join(dir, 'CITI余额账单-合并币种.xlsx');
     const mergedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', '002-BBB', 'EUR', 1], ['2026-12-03', '002-BBB', '', 2]]);
     mergedSheet['!merges'] = [XLSX.utils.decode_range('C2:C3')];
     const mergedBook = XLSX.utils.book_new();
@@ -644,7 +644,7 @@ async function run() {
     ], 'Step10.合并区域覆盖的币种格不按兜底币种');
 
     // 公式的缓存结果、按文件原文还原的长整数同样按数字格式核对账号
-    const formulaFormatFile = path.join(dir, '中行余额账单-公式账号.xlsx');
+    const formulaFormatFile = path.join(dir, 'CITI余额账单-公式账号.xlsx');
     const formulaFormatSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', 0, 'USD', 3], ['2026-12-02', 0, 'USD', 4]]);
     formulaFormatSheet.B2 = { t: 'n', v: 1234, f: '1233+1', z: '000000' };
     formulaFormatSheet.B3 = { t: 'n', v: 12345678901234568, z: '000000000000000000' };
@@ -657,7 +657,7 @@ async function run() {
 
     // 数值原文的位数超过数值能保存的（原文 100000000000000.001 读成 100000000000000）：按原文判定无法确认；
     //   单列映射到数值单元格 0.0000001 按原生数值读取，不当成科学计数法文本
-    const literalFile = path.join(dir, '中行余额账单-数值原文.xlsx');
+    const literalFile = path.join(dir, 'CITI余额账单-数值原文.xlsx');
     writeXlsx(literalFile, [BALANCE_HEADERS, ['2026-12-02', 'M070', 'USD', 100000000000000], ['2026-12-02', 'M071', 'USD', 0.0000001]]);
     const literalZip = await JSZip.loadAsync(fs.readFileSync(literalFile));
     const sheetXmlPath = Object.keys(literalZip.files).find((name) => /^xl\/worksheets\/sheet1\.xml$/.test(name));
@@ -671,14 +671,14 @@ async function run() {
     ], 'Step10.数值原文的位数与原生数值');
 
     // 分隔符文本里的 ="-12.50" 已解包成文本常量，不再判为公式
-    const negativeCsv = path.join(dir, '中行余额账单-负数文本.csv');
+    const negativeCsv = path.join(dir, 'CITI余额账单-负数文本.csv');
     fs.writeFileSync(negativeCsv, '日期,账户,币别,日终余额\n2026-12-02,M072,USD,="-12.50"\n', 'utf8');
     assertEq(importBalanceStatement(database, balanceTemplate.id, negativeCsv).map((row) => [row.merchantId, row.balance, row.invalidReason]), [
       ['M072', -12.5, '']
     ], 'Step10.="-12.50" 按文本常量读取');
 
     // 只有错误值、已保留为无法校验的行不再重复计入表头以下的行数
-    const errorOnlyFile = path.join(dir, '中行余额账单-错误值行计数.xlsx');
+    const errorOnlyFile = path.join(dir, 'CITI余额账单-错误值行计数.xlsx');
     const errorOnlySheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-02', 'M073', 'USD', 5], ['', '', '', '']]);
     errorOnlySheet.D3 = { t: 'e', v: 0x2A, w: '#N/A' };
     const errorOnlyBook = XLSX.utils.book_new();
@@ -688,7 +688,7 @@ async function run() {
     assertEq([errorOnlyRead.rows.length, errorOnlyRead.mappedRows.sourceDataRowCount], [2, 2], 'Step10.错误值行只计一次');
 
     // ===== Step 11（Codex 审查第 5 轮）：SpreadsheetML 2003 的数值账号同样核对数字格式；日志脱敏带账号的原始写法 =====
-    const xmlFile = path.join(dir, '中行余额账单-xml2003.xls');
+    const xmlFile = path.join(dir, 'CITI余额账单-xml2003.xls');
     const xmlCell = (type, value, style = '') => `<Cell${style ? ` ss:StyleID="${style}"` : ''}><Data ss:Type="${type}">${value}</Data></Cell>`;
     fs.writeFileSync(xmlFile, [
       '<?xml version="1.0"?>',
@@ -717,7 +717,7 @@ async function run() {
       fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
     };
     // 导出程序追加数据后没有更新声明范围（A1:D3）：第 4 行在汇总行之后、范围之外，读取不到，余额校验整份拒绝
-    const outsideFile = path.join(dir, '中行余额账单-范围外.xlsx');
+    const outsideFile = path.join(dir, 'CITI余额账单-范围外.xlsx');
     writeXlsx(outsideFile, [BALANCE_HEADERS, ['2026-12-04', 'M090', 'USD', 1], ['总收入笔数', '', '', ''], ['2026-12-04', 'M090', 'USD', 2]]);
     await editSheetXml(outsideFile, (xml) => {
       assertEq(/<dimension ref="A1:D4"\/>/.test(xml), true, 'Step12.样例工作表的声明范围');
@@ -726,7 +726,7 @@ async function run() {
     const outsideRead = readBalanceStatement(database, balanceTemplate.id, outsideFile);
     assertEq([outsideRead.rows.map((row) => row.balance), outsideRead.mappedRows.beyondRangeRowNumbers], [[1], [4]], 'Step12.声明范围之后的行号');
     // SpreadsheetML 2003：数值原文按原文核对，舍入后变短的数值不当成原值
-    const xmlLiteralFile = path.join(dir, '中行余额账单-xml2003-原文.xls');
+    const xmlLiteralFile = path.join(dir, 'CITI余额账单-xml2003-原文.xls');
     fs.writeFileSync(xmlLiteralFile, [
       '<?xml version="1.0"?>',
       '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
@@ -741,14 +741,14 @@ async function run() {
       ['M092', 12.5, '']
     ], 'Step12.SpreadsheetML 的数值原文');
     // 扩展名为 .xls 的分隔符文本：="-12.50" 与 .csv 一样按文本常量读取；真正的公式照常无法确认
-    const delimitedXls = path.join(dir, '中行余额账单-分隔符.xls');
+    const delimitedXls = path.join(dir, 'CITI余额账单-分隔符.xls');
     // 带 UTF-8 BOM：没有 BOM 时读取库逐字节读，中文表头读不出来
     fs.writeFileSync(delimitedXls, '\uFEFF日期\t账户\t币别\t日终余额\n2026-12-04\tM093\tUSD\t="-12.50"\n2026-12-04\tM094\tUSD\t=1+2\n', 'utf8');
     assertEq(importBalanceStatement(database, balanceTemplate.id, delimitedXls).map((row) => [row.merchantId, row.balance, Boolean(row.invalidReason)]), [
       ['M093', -12.5, false], ['M094', null, true]
     ], 'Step12.分隔符 .xls 的文本常量');
     // 条件格式可以改账号的数字格式（1234 显示成 001234），读取库拿不到条件格式的显示文本：账号无法确认
-    const conditionalFile = path.join(dir, '中行余额账单-条件格式.xlsx');
+    const conditionalFile = path.join(dir, 'CITI余额账单-条件格式.xlsx');
     writeXlsx(conditionalFile, [BALANCE_HEADERS, ['2026-12-04', 1234, 'USD', 3], ['2026-12-04', 'M095', 'USD', 4]]);
     await editSheetXml(conditionalFile,
       (xml) => xml.replace('</sheetData>', '</sheetData><conditionalFormatting sqref="B2"><cfRule type="expression" dxfId="0" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>'),
@@ -762,7 +762,7 @@ async function run() {
 
     // ===== Step 13（Codex 审查第 7 轮）：单元格没有 r 坐标、自定义格式的逗号、无 BOM 的分隔符 .xls、范围外的无缓存公式 =====
     // 单元格省略 r 坐标（OOXML 允许）：按同一行前一格顺推后照常核对数值原文
-    const noRefFile = path.join(dir, '中行余额账单-无坐标.xlsx');
+    const noRefFile = path.join(dir, 'CITI余额账单-无坐标.xlsx');
     writeXlsx(noRefFile, [BALANCE_HEADERS, ['2026-12-05', 'M100', 'USD', 100000000000000], ['2026-12-05', 'M101', 'USD', 7]]);
     await editSheetXml(noRefFile, (xml) => {
       const edited = xml.replace('<c r="A1"', '<c').replace('<v>100000000000000</v>', '<v>100000000000000.001</v>');
@@ -774,14 +774,14 @@ async function run() {
       ['M101', '']
     ], 'Step13.省略坐标时数值原文照常核对');
     // 工作表写法无法核对原文（注释里有单元格标签）：数值余额按无法确认处理，不当成原值
-    const commentFile = path.join(dir, '中行余额账单-注释.xlsx');
+    const commentFile = path.join(dir, 'CITI余额账单-注释.xlsx');
     writeXlsx(commentFile, [BALANCE_HEADERS, ['2026-12-05', 'M104', 'USD', 8]]);
     await editSheetXml(commentFile, (xml) => xml.replace('</sheetData>', '<!-- <c r="D2"><v>9</v></c> --></sheetData>'));
     assertEq(importBalanceStatement(database, balanceTemplate.id, commentFile).map((row) => [row.merchantId, /无法核对单元格的数值原文/.test(row.invalidReason)]), [
       ['M104', true]
     ], 'Step13.原文无法核对时余额无法确认');
     // 数值账号用自定义格式 00","00 显示成 12,34：不是千分位分组，账号无法确认；标准千分位 #,##0 显示的 1,234 不受影响
-    const commaFile = path.join(dir, '中行余额账单-自定义逗号.xlsx');
+    const commaFile = path.join(dir, 'CITI余额账单-自定义逗号.xlsx');
     const commaSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-05', 1234, 'USD', 1], ['2026-12-05', 5678, 'USD', 2]]);
     commaSheet.B2.z = '00","00';
     commaSheet.B3.z = '#,##0';
@@ -796,20 +796,20 @@ async function run() {
     const asciiTemplate = define(`${CHANNEL_NAME}-余额账单英文表头`, ['Date', 'Account', 'Currency', 'Balance']);
     database.saveMappings(asciiTemplate.id, [map('Balance', 'Balance'), map('BillDate', 'Date'), map('MerchantId', 'Account'), map('Currency', 'Currency')],
       [], [], undefined, null, { channelAssignment: { mode: 'join', channelId }, templateType: 'balance' });
-    const noBomXls = path.join(dir, '中行余额账单-无BOM.xls');
+    const noBomXls = path.join(dir, 'CITI余额账单-无BOM.xls');
     fs.writeFileSync(noBomXls, 'Date\tAccount\tCurrency\tBalance\n2026-12-05\t账户甲\tUSD\t1\n2026-12-05\tM102\tUSD\t2\n', 'utf8');
     assertEq(importBalanceStatement(database, asciiTemplate.id, noBomXls).map((row) => [row.rowNumber, /编码无法确认/.test(row.invalidReason), row.invalidReason === '']), [
       [2, true, false], [3, false, true]
     ], 'Step13.无 BOM 的分隔符 .xls 里的中文账号');
     // 声明范围之后只有一个没有缓存结果的公式：同样算范围外的内容
-    const formulaOutsideFile = path.join(dir, '中行余额账单-范围外公式.xlsx');
+    const formulaOutsideFile = path.join(dir, 'CITI余额账单-范围外公式.xlsx');
     writeXlsx(formulaOutsideFile, [BALANCE_HEADERS, ['2026-12-05', 'M103', 'USD', 3]]);
     await editSheetXml(formulaOutsideFile, (xml) => xml.replace('</sheetData>', '<row r="3"><c r="A3"><f>1+1</f></c></row></sheetData>'));
     assertEq(readBalanceStatement(database, balanceTemplate.id, formulaOutsideFile).mappedRows.beyondRangeRowNumbers, [3], 'Step13.范围外的无缓存公式');
 
     // ===== Step 14（Codex 审查第 8 轮）：数组公式结果区域里没有缓存的格、单引号写法的合并区域、.xls 里的账号公式 =====
     // C2 写数组公式、结果范围 C2:C3，C3 没有建单元格：读出空白，但不能按 002-BBB 的兜底币种 HKD 当成有效币种
-    const arrayFile = path.join(dir, '中行余额账单-数组公式.xlsx');
+    const arrayFile = path.join(dir, 'CITI余额账单-数组公式.xlsx');
     writeXlsx(arrayFile, [BALANCE_HEADERS, ['2026-12-06', '002-BBB', 'GBP', 1], ['2026-12-07', '002-BBB', 'X', 2]]);
     await editSheetXml(arrayFile, (xml) => {
       const edited = xml.replace(/<c r="C2"([^>]*)>/, '<c r="C2"$1><f t="array" ref="C2:C3">IF(1,"GBP")</f>').replace(/<c r="C3"[^>]*>[\s\S]*?<\/c>/, '');
@@ -821,7 +821,7 @@ async function run() {
       [3, 'HKD', '币种无法确认：单元格在 C2 数组公式的结果区域里、没有缓存的计算结果，无法确认其值']
     ], 'Step14.数组公式结果区域里没有缓存的币种不取兜底币种');
     // 合并区域写成 ref='C2:C3'（单引号，读取库不认）：按工作表原文同样记为合并区域
-    const quotedMergeFile = path.join(dir, '中行余额账单-单引号合并.xlsx');
+    const quotedMergeFile = path.join(dir, 'CITI余额账单-单引号合并.xlsx');
     const quotedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-06', '002-BBB', 'EUR', 1], ['2026-12-07', '002-BBB', '', 2]]);
     quotedSheet['!merges'] = [XLSX.utils.decode_range('C2:C3')];
     const quotedBook = XLSX.utils.book_new();
@@ -836,7 +836,7 @@ async function run() {
       [2, false], [3, true]
     ], 'Step14.单引号写法的合并区域同样无法校验');
     // 扩展名为 .xls 的分隔符文本里账号写成 ="M1"&"05"：读取库读出 M1"&"05（不以等号开头），按原文标记仍是公式
-    const formulaXls = path.join(dir, '中行余额账单-账号公式.xls');
+    const formulaXls = path.join(dir, 'CITI余额账单-账号公式.xls');
     fs.writeFileSync(formulaXls, `\uFEFF日期\t账户\t币别\t日终余额\n2026-12-06\t="M1"&"05"\tUSD\t1\n2026-12-06\t="M106"\tUSD\t2\n`, 'utf8');
     assertEq(importBalanceStatement(database, balanceTemplate.id, formulaXls).map((row) => [row.rowNumber, /公式写法，无法确认其值/.test(row.invalidReason), row.invalidReason === '']), [
       [2, true, false], [3, false, true]
@@ -844,7 +844,7 @@ async function run() {
 
     // ===== Step 15（Codex 审查第 9 轮）：<c 后换行时读取库漏读整格、整列数字格式的数值账号、首行是标题的无 BOM .xls、数值账号原文 =====
     // C2 写成 <c\n r="C2">：读取库漏掉整格、读成空白，不能按 002-BBB 的兜底币种 HKD 当成有效币种
-    const newlineFile = path.join(dir, '中行余额账单-换行.xlsx');
+    const newlineFile = path.join(dir, 'CITI余额账单-换行.xlsx');
     writeXlsx(newlineFile, [BALANCE_HEADERS, ['2026-12-08', '002-BBB', 'EUR', 1], ['2026-12-08', 'M108', 'USD', 2]]);
     await editSheetXml(newlineFile, (xml) => xml.replace('<c r="C2"', '<c\n r="C2"'));
     const newlineRows = importBalanceStatement(database, balanceTemplate.id, newlineFile);
@@ -852,7 +852,7 @@ async function run() {
       [2, 'HKD', true], [3, 'USD', false]
     ], 'Step15.漏读的币种格不取兜底币种');
     // 账号列整列设 000000、账号格自身没有样式：1234 显示为 001234，账号无法确认
-    const columnFormatFile = path.join(dir, '中行余额账单-整列格式.xlsx');
+    const columnFormatFile = path.join(dir, 'CITI余额账单-整列格式.xlsx');
     const columnSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-08', 1234, 'USD', 1], ['2026-12-08', 'M109', 'USD', 2]]);
     columnSheet.B2.z = '000000';
     const columnBook = XLSX.utils.book_new();
@@ -867,13 +867,13 @@ async function run() {
       [2, true, false], [3, false, true]
     ], 'Step15.整列数字格式下的数值账号无法确认');
     // 无 BOM 的分隔符 .xls 首行是标题：分隔格式按首行无法识别，整份原文无法核对，每一行都无法确认（不按乱码账号补入）
-    const titledXls = path.join(dir, '中行余额账单-标题行.xls');
+    const titledXls = path.join(dir, 'CITI余额账单-标题行.xls');
     fs.writeFileSync(titledXls, 'Report\nDate\tAccount\tCurrency\tBalance\n="2026-12-08"\t商户甲\tUSD\t="1"\n="2026-12-08"\tM110\tUSD\t="2"\n', 'utf8');
     assertEq(importBalanceStatement(database, asciiTemplate.id, titledXls).map((row) => [row.rowNumber, /这一行的单元格原文无法核对/.test(row.invalidReason)]), [
       [3, true], [4, true]
     ], 'Step15.首行是标题的无 BOM .xls 整份无法确认');
     // 数值账号的十进制原文 123456789012345.01 读成 …5.02：账号无法确认，不按舍入后的账号查映射
-    const accountLiteralFile = path.join(dir, '中行余额账单-账号原文.xlsx');
+    const accountLiteralFile = path.join(dir, 'CITI余额账单-账号原文.xlsx');
     writeXlsx(accountLiteralFile, [BALANCE_HEADERS, ['2026-12-08', 424242, 'USD', 1]]);
     await editSheetXml(accountLiteralFile, (xml) => xml.replace('<v>424242</v>', '<v>123456789012345.01</v>'));
     assertEq(importBalanceStatement(database, balanceTemplate.id, accountLiteralFile).map((row) => [row.rowNumber, /账号单元格的数值原文 123456789012345\.01 超出可精确保存的位数/.test(row.invalidReason)]), [
@@ -882,18 +882,18 @@ async function run() {
 
     // ===== Step 16（Codex 审查第 10 轮）：整行漏读、命名样式的数字格式、带小数的账号、长数字账号的继承格式、文本字符引用、扩展命名空间的值 =====
     // 第 3 行每个单元格都写成 <c\n r=…>：读取库漏掉整行，读出来只有一行；工作表写法无法核对，主进程整份拒绝
-    const rowMissFile = path.join(dir, '中行余额账单-整行漏读.xlsx');
+    const rowMissFile = path.join(dir, 'CITI余额账单-整行漏读.xlsx');
     writeXlsx(rowMissFile, [BALANCE_HEADERS, ['2026-12-09', 'M111', 'USD', 1], ['2026-12-09', 'M111', 'USD', 2]]);
     await editSheetXml(rowMissFile, (xml) => xml.replace(/<c r="([A-D])3"/g, '<c\n r="$13"'));
     const rowMiss = readBalanceStatement(database, balanceTemplate.id, rowMissFile);
     assertEq([rowMiss.rows.length, rowMiss.mappedRows.cellPresenceUnverified], [1, true], 'Step16.整行漏读时工作表写法无法核对');
     // 值写在扩展命名空间的元素里（<aux:v>）：Excel 忽略，读取库读成值；同样按写法无法核对整份拒绝
-    const auxFile = path.join(dir, '中行余额账单-扩展值.xlsx');
+    const auxFile = path.join(dir, 'CITI余额账单-扩展值.xlsx');
     writeXlsx(auxFile, [BALANCE_HEADERS, ['2026-12-09', 'M112', 'USD', 456]]);
     await editSheetXml(auxFile, (xml) => xml.replace('<v>456</v>', '<aux:v xmlns:aux="urn:x-aux">456</aux:v>'));
     assertEq(readBalanceStatement(database, balanceTemplate.id, auxFile).mappedRows.cellPresenceUnverified, true, 'Step16.扩展命名空间的值按写法无法核对');
     // 账号格自身格式是常规、所属命名样式是 000000（applyNumberFormat="0"）：Excel 显示 001234，账号无法确认
-    const namedStyleFile = path.join(dir, '中行余额账单-命名样式.xlsx');
+    const namedStyleFile = path.join(dir, 'CITI余额账单-命名样式.xlsx');
     const namedSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-09', 1234, 'USD', 1], ['2026-12-09', 5678, 'USD', 2]]);
     namedSheet.B2.z = '000000';
     const namedBook = XLSX.utils.book_new();
@@ -910,11 +910,11 @@ async function run() {
       [2, true, false], [3, false, true]
     ], 'Step16.命名样式的数字格式同样核对');
     // 带小数的数值账号（整数格式 0 会显示成 1235）：账号无法确认
-    const decimalAccountFile = path.join(dir, '中行余额账单-小数账号.xlsx');
+    const decimalAccountFile = path.join(dir, 'CITI余额账单-小数账号.xlsx');
     writeXlsx(decimalAccountFile, [BALANCE_HEADERS, ['2026-12-09', 1234.56, 'USD', 1]]);
     assertEq(importBalanceStatement(database, balanceTemplate.id, decimalAccountFile).map((row) => /带小数的数值 1234\.56/.test(row.invalidReason)), [true], 'Step16.带小数的数值账号无法确认');
     // 长数字账号（按原文还原成文本）在整列 20 位补零格式下：同样按继承格式无法确认
-    const longColumnFile = path.join(dir, '中行余额账单-长账号整列格式.xlsx');
+    const longColumnFile = path.join(dir, 'CITI余额账单-长账号整列格式.xlsx');
     const longColumnSheet = XLSX.utils.aoa_to_sheet([BALANCE_HEADERS, ['2026-12-09', 123456789012345000, 'USD', 1]]);
     longColumnSheet.B2.z = '00000000000000000000';
     const longColumnBook = XLSX.utils.book_new();
@@ -926,7 +926,7 @@ async function run() {
     });
     assertEq(importBalanceStatement(database, balanceTemplate.id, longColumnFile).map((row) => /所在行或列设置的数字格式可能改变账号的显示/.test(row.invalidReason)), [true], 'Step16.还原成文本的长数字账号同样核对继承格式');
     // t="str" 的文本 &#20013;ABC（「中ABC」）读取库读成别的文本：账号无法确认，不给读错的账号补余额
-    const charRefFile = path.join(dir, '中行余额账单-字符引用.xlsx');
+    const charRefFile = path.join(dir, 'CITI余额账单-字符引用.xlsx');
     writeXlsx(charRefFile, [BALANCE_HEADERS, ['2026-12-09', 'PLACEHOLDER', 'USD', 1], ['2026-12-09', 'M113', 'USD', 2]]);
     await editSheetXml(charRefFile, (xml) => {
       const edited = xml.replace('<v>PLACEHOLDER</v>', '<v>&#20013;ABC</v>');
