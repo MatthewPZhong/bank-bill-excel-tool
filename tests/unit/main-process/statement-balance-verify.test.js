@@ -771,7 +771,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
   const storageRoot = path.join(createTempRoot(t), 'storage');
   const generation = createGenerationSeam(storageRoot, { mismatchResults: [] });
   const saveDay = (changes = {}) => writeBalanceSeedRecords(storageRoot, '乙银行', [{
-    merchantId: 'M001', currency: 'USD', billDate: '2026-12-01', endBalance: 1, templateName: '乙银行-上海', generationMethod: '通过发生额计算', ...changes
+    merchantId: 'M001', currency: 'USD', billDate: '2026-12-01', endBalance: 1, templateName: '乙银行-GB', generationMethod: '通过发生额计算', ...changes
   }]);
   saveDay();
   const build = (bankName, droppedRows) => {
@@ -779,7 +779,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
     detailRows.rowMetas = [{ sourceRowNumber: 2 }];
     detailRows.singleDateFilter = { bankName, usesBalance: true, droppedRows };
     return generation.buildPreparedStatementBatchFromEntries({
-      config: { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' },
+      config: { template: { name: TEMPLATE_NAME }, outputName: '乙银行-GB' },
       fileEntries: [{ filePath: '/in/a.xlsx', detailRows }]
     }).detailRows.length;
   };
@@ -795,7 +795,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
   );
   const filtered = { filePath: '/in/a.xlsx', detailRows: rowsOf({ bankName: '乙银行', droppedRows: dropped, keptInFilePaths: ['/in/b.xlsx'] }) };
   const evidence = { filePath: '/in/b.xlsx', detailRows: rowsOf(null) };
-  const config = { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' };
+  const config = { template: { name: TEMPLATE_NAME }, outputName: '乙银行-GB' };
   assert.throws(() => generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered] }), /一起重新导入/);
   const merged = generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered, evidence] }).detailRows;
   assert.equal(merged.singleDateBankName, '乙银行');

@@ -134,15 +134,15 @@ test('写产物：复制进 outbox 任务文件夹并返回大小与哈希；产
   const { root, io } = setup(t);
   const source = path.join(root, 'detail.xlsx');
   fs.writeFileSync(source, 'detail-content');
-  const written = io.writeOutputs(root, FOLDER, [{ sourcePath: source, name: '中行-COMMON-2026-11-25.xlsx', billType: 'TRANSACTION', rows: 3 }]);
+  const written = io.writeOutputs(root, FOLDER, [{ sourcePath: source, name: 'CITI-COMMON-2026-11-25.xlsx', billType: 'TRANSACTION', rows: 3 }]);
   assert.deepEqual(written, [{
-    name: '中行-COMMON-2026-11-25.xlsx',
+    name: 'CITI-COMMON-2026-11-25.xlsx',
     billType: 'TRANSACTION',
     rows: 3,
     bytes: 14,
     sha256: sha256('detail-content')
   }]);
-  assert.equal(fs.readFileSync(path.join(root, 'outbox', FOLDER, '中行-COMMON-2026-11-25.xlsx'), 'utf8'), 'detail-content');
+  assert.equal(fs.readFileSync(path.join(root, 'outbox', FOLDER, 'CITI-COMMON-2026-11-25.xlsx'), 'utf8'), 'detail-content');
   assert.equal(io.outputsIntact(root, FOLDER, written), true);
   for (const name of ['result.json', 'DONE', '../escape.xlsx', 'sub/a.xlsx']) {
     assert.throws(() => io.writeOutputs(root, FOLDER, [{ sourcePath: source, name }]), (error) => (

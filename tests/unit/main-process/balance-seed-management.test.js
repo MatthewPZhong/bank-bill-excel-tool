@@ -480,20 +480,20 @@ test.describe('导入余额（v3.2.25）', () => {
   const owner = { kind: 'channel', id: 7 };
   // parseBalanceSeedImportRows 的记录形状
   const fileRow = (rowNumber, merchantId, currency, billDate, endBalance, extra = {}) => ({
-    rowNumber, merchantId, currency, billDate, endBalance, bankName: '招商银行', location: '上海', balanceSource: '', balanceMethod: '', ...extra
+    rowNumber, merchantId, currency, billDate, endBalance, bankName: 'SCB', location: 'GB', balanceSource: '', balanceMethod: '', ...extra
   });
   const preview = (storageRoot, records, extra = {}) => previewOwnerSeedImport({
     database: createFakeDatabase(), storageRoot, owner, records, currencyCodes: CODES, ...extra
   });
 
   test('按银行名 / 开户地取本渠道的行，逐行分为新增、替换、相同；不能确认的行不导入并说明原因', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: CMB_SEEDS });
+    const storageRoot = setupStorage(t, { SCB: SCB_SEEDS });
     const { preview: result, plan } = preview(storageRoot, [
       fileRow(2, '1001', 'CNY', '2026-10-03', 200),
       fileRow(3, '1001', 'CNY', '2026-10-02', 150),
       fileRow(4, '1001', 'CNY', '2026-10-01', 120),
       // 另一开户地：不导入，只计数
-      fileRow(5, '2001', 'CNY', '2026-10-01', 5, { location: '北京' }),
+      fileRow(5, '2001', 'CNY', '2026-10-01', 5, { location: 'LU' }),
       fileRow(6, '1009', 'CNY', '2026-10-03', null, { unreadableFields: { endBalance: '为空' } }),
       // 同一天两个不同余额：不替用户选
       fileRow(7, '1010', 'CNY', '2026-10-03', 5),
@@ -505,7 +505,7 @@ test.describe('导入余额（v3.2.25）', () => {
       // 银行名为空：可能是漏填，不能断定是另一家银行
       fileRow(12, '1013', 'CNY', '2026-10-03', 1, { bankName: '' }),
       // 银行名、开户地去首尾空格、不区分大小写
-      fileRow(13, '1014', 'HKD', '2026-10-04', 3, { bankName: ' 招商银行 ', location: '上海 ' }),
+      fileRow(13, '1014', 'HKD', '2026-10-04', 3, { bankName: ' SCB ', location: 'GB ' }),
       // 这一天的余额属于同银行段的另一个模板
       fileRow(14, '2001', 'CNY', '2026-10-01', 5)
     ], { skippedRowCount: 2 });
@@ -527,23 +527,23 @@ test.describe('导入余额（v3.2.25）', () => {
     assert.match(result.blocked[1].reason, /2 个不同的余额/);
     assert.match(result.blocked[2].reason, /币种「ZZZ」不是币种映射表里的英文代码/);
     assert.match(result.blocked[3].reason, /银行名读不出（为空）/);
-    assert.match(result.blocked[4].reason, /属于「招商银行-北京」/);
+    assert.match(result.blocked[4].reason, /属于「SCB-LU」/);
     // 行数守恒：文件里的每一行都有去向（导入 / 相同 / 未导入 / 另一开户地）
     assert.equal(
       result.rows.reduce((total, row) => total + (row.status === 'add' && row.merchantId === '1011' ? 2 : 1), 0)
         + result.blocked.reduce((total, item) => total + item.rowNumbers.length, 0) + result.foreignRowCount,
       13
     );
-    assert.equal(result.bankName, '招商银行');
-    assert.equal(result.location, '上海');
+    assert.equal(result.bankName, 'SCB');
+    assert.equal(result.location, 'GB');
     // 写入计划只含新增与替换
     assert.deepEqual([...plan.rows.keys()].sort(), result.rows.filter((row) => row.status !== 'same').map((row) => row.id).sort());
   });
 
   test('已有记录按银行原值比较：生成的记录先扣回余额附加值', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: CMB_SEEDS });
-    writeBalanceAdjustments(storageRoot, '招商银行', [
-      { merchantId: '1001', currency: 'CNY', effectiveDate: '2026-09-01', adjustmentValue: 30, remark: '', templateName: '招商银行-上海' }
+    const storageRoot = setupStorage(t, { SCB: SCB_SEEDS });
+    writeBalanceAdjustments(storageRoot, 'SCB', [
+      { merchantId: '1001', currency: 'CNY', effectiveDate: '2026-09-01', adjustmentValue: 30, remark: '', templateName: 'SCB-GB' }
     ]);
     // 10-01「通过发生额计算」100，含附加值 30，银行原值 70；10-02「人工录入」150 即银行原值
     const same = preview(storageRoot, [fileRow(2, '1001', 'CNY', '2026-10-01', 70), fileRow(3, '1001', 'CNY', '2026-10-02', 150)]).preview;
@@ -555,9 +555,9 @@ test.describe('导入余额（v3.2.25）', () => {
 
   test('「相同 / 替换」与余额校验同一口径（差额小于 0.005 为相同，不先各自取整）；同一天多行按原值比较', (t) => {
     const { runBalanceCheck } = require('../../../src/main-process/balance-check');
-    const storageRoot = setupStorage(t, { 招商银行: [
-      seed('1001', 'CNY', '2026-10-01', 100.004, '招商银行-上海', '人工录入'),
-      seed('1001', 'CNY', '2026-10-02', 100.004, '招商银行-上海', '人工录入')
+    const storageRoot = setupStorage(t, { SCB: [
+      seed('1001', 'CNY', '2026-10-01', 100.004, 'SCB-GB', '人工录入'),
+      seed('1001', 'CNY', '2026-10-02', 100.004, 'SCB-GB', '人工录入')
     ] });
     const result = preview(storageRoot, [
       // 各自取整都是 100.00，但差额 0.008：不相同
@@ -573,7 +573,7 @@ test.describe('导入余额（v3.2.25）', () => {
     // 与余额校验对同一组数字的结论一致
     const checked = runBalanceCheck({
       items: [['2026-10-01', 99.996], ['2026-10-02', 100.006]].map(([billDate, statementBalance], index) => ({
-        ownerName: '招商银行-上海', bankName: '招商银行', merchantId: '1001', currency: 'CNY', billDate, statementBalance,
+        ownerName: 'SCB-GB', bankName: 'SCB', merchantId: '1001', currency: 'CNY', billDate, statementBalance,
         fileName: '余额.xlsx', rowNumber: index + 2
       })),
       storageRoot,
@@ -583,7 +583,7 @@ test.describe('导入余额（v3.2.25）', () => {
   });
 
   test('同一天另有余额读不出的行：这一天能读出的行也不导入（不知道两行是否一致）；账号或账期读不出的行不挡别的行', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: [] });
+    const storageRoot = setupStorage(t, { SCB: [] });
     const { preview: result, plan } = preview(storageRoot, [
       fileRow(2, '1001', 'CNY', '2026-10-03', 100),
       fileRow(3, '1001', 'CNY', '2026-10-03', null, { unreadableFields: { endBalance: '12,34' } }),
@@ -602,8 +602,8 @@ test.describe('导入余额（v3.2.25）', () => {
   });
 
   test('确认后只写勾选的行：新增与替换都记为人工录入、写入者为渠道名，其他记录不变；再次预检全部相同', (t) => {
-    const carried = { ...seed('1001', 'CNY', '2026-10-05', 150, '招商银行-上海'), carryForward: true };
-    const storageRoot = setupStorage(t, { 招商银行: [...CMB_SEEDS, carried] });
+    const carried = { ...seed('1001', 'CNY', '2026-10-05', 150, 'SCB-GB'), carryForward: true };
+    const storageRoot = setupStorage(t, { SCB: [...SCB_SEEDS, carried] });
     const records = [
       fileRow(2, '1001', 'CNY', '2026-10-03', 200),
       fileRow(3, '1001', 'CNY', '2026-10-01', 120),
@@ -614,18 +614,18 @@ test.describe('导入余额（v3.2.25）', () => {
     assert.equal(result.rows.find((row) => row.billDate === '2026-10-05').previous.generationMethodLabel, '自动结转');
     const skipped = result.rows.find((row) => row.merchantId === '1002');
     const rowIds = result.rows.filter((row) => row !== skipped).map((row) => row.id);
-    const before = readSeedFile(storageRoot, '招商银行');
+    const before = readSeedFile(storageRoot, 'SCB');
     const now = new Date('2026-11-29T08:00:00.000Z');
     const applied = applyOwnerSeedImport({ database: createFakeDatabase(), storageRoot, owner, plan, rowIds, now });
 
     assert.equal(applied.status, 'success');
     assert.deepEqual([applied.addedCount, applied.replacedCount, applied.dateFrom, applied.dateTo], [1, 2, '2026-10-01', '2026-10-05']);
-    const after = readSeedFile(storageRoot, '招商银行');
+    const after = readSeedFile(storageRoot, 'SCB');
     const find = (list, merchantId, billDate) => list.find((record) => record.merchantId === merchantId && record.billDate === billDate);
     assert.equal(after.length, before.length + 1);
     for (const [billDate, endBalance] of [['2026-10-03', 200], ['2026-10-01', 120], ['2026-10-05', 160]]) {
       const record = find(after, '1001', billDate);
-      assert.deepEqual([record.endBalance, record['生成方式'], record.templateName, record.updatedAt], [endBalance, '人工录入', '招商银行-上海', now.toISOString()]);
+      assert.deepEqual([record.endBalance, record['生成方式'], record.templateName, record.updatedAt], [endBalance, '人工录入', 'SCB-GB', now.toISOString()]);
       assert.equal(Object.hasOwn(record, 'carryForward'), false);
     }
     // 没勾选的行不写；其余记录原样
@@ -638,12 +638,12 @@ test.describe('导入余额（v3.2.25）', () => {
   });
 
   test('确认期间要写的记录变了、键被别处写入或渠道改名：整批不写，返回 conflict；选择无效时报错', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: CMB_SEEDS });
+    const storageRoot = setupStorage(t, { SCB: SCB_SEEDS });
     const database = createFakeDatabase();
     const records = [fileRow(2, '1001', 'CNY', '2026-10-03', 200), fileRow(3, '1001', 'CNY', '2026-10-01', 120)];
-    const filePath = getBalanceSeedFilePath(storageRoot, '招商银行');
+    const filePath = getBalanceSeedFilePath(storageRoot, 'SCB');
     const write = (list) => fs.writeFileSync(filePath, `${JSON.stringify(list, null, 2)}\n`, 'utf8');
-    const original = readSeedFile(storageRoot, '招商银行');
+    const original = readSeedFile(storageRoot, 'SCB');
     const allIds = (result) => result.rows.map((row) => row.id);
 
     // 替换的记录在预检后被改过
@@ -657,7 +657,7 @@ test.describe('导入余额（v3.2.25）', () => {
     // 新增的键在预检后被别处写入
     write(original);
     ({ preview: result, plan } = preview(storageRoot, records));
-    write([...original, seed('1001', 'CNY', '2026-10-03', 1, '招商银行-上海')]);
+    write([...original, seed('1001', 'CNY', '2026-10-03', 1, 'SCB-GB')]);
     content = fs.readFileSync(filePath, 'utf8');
     applied = applyOwnerSeedImport({ database, storageRoot, owner, plan, rowIds: allIds(result) });
     assert.equal(applied.status, 'conflict');
@@ -666,7 +666,7 @@ test.describe('导入余额（v3.2.25）', () => {
     // 渠道在预检后改名
     write(original);
     ({ preview: result, plan } = preview(storageRoot, records));
-    const renamed = createFakeDatabase({ channels: [{ id: 7, name: '招商银行-深圳' }] });
+    const renamed = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-SG' }] });
     assert.equal(applyOwnerSeedImport({ database: renamed, storageRoot, owner, plan, rowIds: allIds(result) }).status, 'conflict');
 
     // 没有选择、或带了预检里没有的行号
@@ -676,11 +676,11 @@ test.describe('导入余额（v3.2.25）', () => {
         (error) => error instanceof BalanceSeedManagementError && error.code === 'BALANCE_SEED_IMPORT_SELECTION_INVALID'
       );
     }
-    assert.deepEqual(readSeedFile(storageRoot, '招商银行'), original);
+    assert.deepEqual(readSeedFile(storageRoot, 'SCB'), original);
   });
 
   test('账期晚于今天（本机日期）的行不导入；当天的可以', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: CMB_SEEDS });
+    const storageRoot = setupStorage(t, { SCB: SCB_SEEDS });
     const now = new Date(2026, 9, 3, 9, 0, 0);
     const result = preview(storageRoot, [fileRow(2, '1001', 'CNY', '2026-10-03', 200), fileRow(3, '1001', 'CNY', '2026-10-04', 210)], { now }).preview;
     assert.deepEqual(result.rows.map((row) => [row.billDate, row.status]), [['2026-10-03', 'add']]);
@@ -688,12 +688,12 @@ test.describe('导入余额（v3.2.25）', () => {
   });
 
   test('余额种子文件有读不出来的内容时预检报错，不据残缺的记录比较', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: [...CMB_SEEDS, { merchantId: '', currency: 'CNY', billDate: '2026-10-01', endBalance: 1 }] });
+    const storageRoot = setupStorage(t, { SCB: [...SCB_SEEDS, { merchantId: '', currency: 'CNY', billDate: '2026-10-01', endBalance: 1 }] });
     assert.throws(() => preview(storageRoot, [fileRow(2, '1001', 'CNY', '2026-10-03', 200)]), /无法识别/);
   });
 
   test('活动日志不写完整账号与余额：账号只留末 4 位，记新增 / 替换条数、账期与被替换记录的原生成方式', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: [seed('6222020000001001', 'CNY', '2026-10-01', 100, '招商银行-上海')] });
+    const storageRoot = setupStorage(t, { SCB: [seed('6222020000001001', 'CNY', '2026-10-01', 100, 'SCB-GB')] });
     const { preview: result, plan } = preview(storageRoot, [
       fileRow(2, '6222020000001001', 'CNY', '2026-10-01', 123456.78),
       fileRow(3, '6222020000001001', 'CNY', '2026-10-02', 223456.78)
@@ -711,12 +711,12 @@ test.describe('导入余额（v3.2.25）', () => {
   });
 
   test('活动日志的文件名、所属名称按文件里读到的全部账号脱敏（含未导入、未勾选的行）', (t) => {
-    const storageRoot = setupStorage(t, { 招商银行: [] });
+    const storageRoot = setupStorage(t, { SCB: [] });
     const { preview: result, plan } = preview(storageRoot, [
       fileRow(2, 'ABC123', 'CNY', '2026-10-01', 1),
       fileRow(3, 'XYZ789', 'CNY', '2026-10-01', 2),
       // 另一开户地、读不出余额的行里的账号同样计入
-      fileRow(4, 'OTHER55', 'CNY', '2026-10-01', 3, { location: '北京' }),
+      fileRow(4, 'OTHER55', 'CNY', '2026-10-01', 3, { location: 'LU' }),
       fileRow(5, 'BAD66', 'CNY', '2026-10-01', null, { unreadableFields: { endBalance: '为空' } })
     ]);
     assert.deepEqual([...plan.fileAccounts].sort(), ['ABC123', 'BAD66', 'OTHER55', 'XYZ789']);
@@ -729,7 +729,7 @@ test.describe('导入余额（v3.2.25）', () => {
     const log = buildBalanceSeedImportActivityLog(applied, { fileName: 'ABC123-OTHER55.xlsx', maskText });
     const text = log.details.join('\n');
     assert.match(text, /文件：（账号）-（账号）\.xlsx/);
-    assert.match(text, /所属：渠道「招商银行-上海」/);
+    assert.match(text, /所属：渠道「SCB-GB」/);
     assert.doesNotMatch(text, /ABC123|OTHER55|BAD66/);
   });
 });

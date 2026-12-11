@@ -99,7 +99,7 @@ function parent() {
   const groups = {};
   // 支出、收入两个子模板在父进程里建好；全量子模板只建模板，映射与类型由真实应用的保存入口写入（走保存校验）
   function defineGroup(key, { dual = true, balance } = {}) {
-    const name = `${key}行-上海`;
+    const name = `${key}行-GB`;
     const create = (kind, suffix) => database.upsertTemplate({
       name: `${name}${suffix}`, sourceFileName: `${name}${suffix}.xlsx`, headers: headersOf(key, kind)
     });
@@ -115,7 +115,7 @@ function parent() {
   }
   function seed(key, billDate, endBalance) {
     upsertBalanceSeedRecord(storageRoot, {
-      templateName: `${key}行-上海`, merchantId: ACCOUNT, currency: 'USD', billDate, endBalance, generationMethod: '人工录入', overwrite: true
+      templateName: `${key}行-GB`, merchantId: ACCOUNT, currency: 'USD', billDate, endBalance, generationMethod: '人工录入', overwrite: true
     });
   }
   const seedsOf = (key) => readBalanceSeedRecords(storageRoot, `${key}行`)
@@ -340,7 +340,7 @@ function parent() {
 
     // ⑦ 保存校验用：一个渠道里的全量子模板、一个不属于渠道的模板
     const saveGroup = defineGroup('庚');
-    const standalone = database.upsertTemplate({ name: '辛行-上海', sourceFileName: '辛行-上海.xlsx', headers: headersOf('辛', '全') });
+    const standalone = database.upsertTemplate({ name: '辛行-GB', sourceFileName: '辛行-GB.xlsx', headers: headersOf('辛', '全') });
     database.close();
     database = null;
 
@@ -508,8 +508,8 @@ function parent() {
     // 最终余额文件：一致与不一致两种结论下内容都与余额管理相同（核对不改导出文件）
     const BALANCE_HEADER = ['银行名称', '所在地', '币种', '银行账号', '账单日期', '期初余额', '期初可用余额', '期末余额', '期末可用余额'];
     const D01_SERIAL = Math.round((Date.UTC(2026, 11, 1) - Date.UTC(1899, 11, 30)) / 86400000);
-    equal(balanceFileOf('matched'), [BALANCE_HEADER, ['甲行', '上海', 'USD', ACCOUNT, D01_SERIAL, '', '', 1100, '']], '① 余额文件：账户、币种、日期、期末余额');
-    equal(balanceFileOf('amount'), [BALANCE_HEADER, ['乙行', '上海', 'USD', ACCOUNT, D01_SERIAL, '', '', 1100, '']], '② 发生额不一致时余额文件照常写出');
+    equal(balanceFileOf('matched'), [BALANCE_HEADER, ['甲行', 'GB', 'USD', ACCOUNT, D01_SERIAL, '', '', 1100, '']], '① 余额文件：账户、币种、日期、期末余额');
+    equal(balanceFileOf('amount'), [BALANCE_HEADER, ['乙行', 'GB', 'USD', ACCOUNT, D01_SERIAL, '', '', 1100, '']], '② 发生额不一致时余额文件照常写出');
 
     // ⑦ 保存校验
     check(/^error：明细\+余额账单模板的 MerchantId 必须映射到账单中的账号列/.test(result.save.noMerchant),
@@ -546,7 +546,7 @@ function parent() {
     check(logLines.some((item) => item.includes('发生额与余额一致')) && logLines.some((item) => item.includes('发生额不一致'))
       && logLines.some((item) => item.includes('本次导入不含明细+余额账单模板（模板编号')), '⑨ 核对结论写进活动日志', logLines);
     const leaked = logLines.filter((item) => item.includes(ACCOUNT) || /\d{3,}(?!\s*位)/.test(item.replace(/\d{4}-\d{2}-\d{2}/g, ''))
-      || /\.xlsx/.test(item) || /行-上海/.test(item));
+      || /\.xlsx/.test(item) || /行-GB/.test(item));
     equal(leaked, [], '⑨ 日志里的核对结论不写账号、金额、文件名与模板名');
     check(logLines.some((item) => /账号（16 位），币种：USD/.test(item)), '⑨ 日志里的账号只写位数', logLines);
 

@@ -31,14 +31,14 @@ function rejects(run, code, pattern) {
 
 test('范围：银行代码对照到的全部渠道 / 普通模板，比对去首尾空格、不区分大小写', () => {
   const bindings = [
-    binding('CITI', 'channel', 1, '花旗-香港'),
+    binding('CITI', 'channel', 1, '花旗-AU'),
     binding(' citi ', 'template', 9, '花旗-纽约'),
-    binding('BOC', 'channel', 2, '中行-上海'),
-    binding('CITI', 'channel', 1, '花旗-香港')
+    binding('BOC', 'channel', 2, 'SCB-GB'),
+    binding('CITI', 'channel', 1, '花旗-AU')
   ];
   assert.deepEqual(resolveTaskScope(bindings, 'Citi'), {
     owners: [
-      { kind: 'channel', id: 1, key: 'channel:1', name: '花旗-香港' },
+      { kind: 'channel', id: 1, key: 'channel:1', name: '花旗-AU' },
       { kind: 'template', id: 9, key: 'template:9', name: '花旗-纽约' }
     ],
     invalidCount: 0
@@ -51,7 +51,7 @@ test('范围：未配置的银行、对照的渠道已全部删除，都判失�
     () => resolveTaskScope([binding('CITI', 'channel', 1, '', false)], 'CITI'),
     'AUTOMATION_INSTITUTION_BINDING_STALE'
   );
-  const scope = resolveTaskScope([binding('CITI', 'channel', 1, '', false), binding('CITI', 'channel', 2, '花旗-香港')], 'CITI');
+  const scope = resolveTaskScope([binding('CITI', 'channel', 1, '', false), binding('CITI', 'channel', 2, '花旗-AU')], 'CITI');
   assert.equal(scope.invalidCount, 1);
   assert.deepEqual(scope.owners.map((owner) => owner.key), ['channel:2']);
 });
@@ -66,8 +66,8 @@ function classify(files, matchesByName, scopeKeys = ['channel:1']) {
   });
 }
 
-const detailTemplate = { id: 11, name: '花旗-香港-子模板-1', templateType: 'detail', ownerKey: 'channel:1', ownerName: '花旗-香港' };
-const balanceTemplate = { id: 12, name: '花旗-香港-子模板-2', templateType: 'balance', ownerKey: 'channel:1', ownerName: '花旗-香港' };
+const detailTemplate = { id: 11, name: '花旗-AU-子模板-1', templateType: 'detail', ownerKey: 'channel:1', ownerName: '花旗-AU' };
+const balanceTemplate = { id: 12, name: '花旗-AU-子模板-2', templateType: 'balance', ownerKey: 'channel:1', ownerName: '花旗-AU' };
 
 test('识别：命中明细账单模板的是明细账单，命中余额账单模板的是银行余额账单', () => {
   const result = classify(['txn.xls', 'bal.xls'], { 'txn.xls': [detailTemplate], 'bal.xls': [balanceTemplate] });
@@ -88,9 +88,9 @@ test('识别：无命中、命中多个模板、命中的渠道不在范围内�
     'AUTOMATION_FILE_TEMPLATE_AMBIGUOUS'
   );
   rejects(
-    () => classify(['txn.xls'], { 'txn.xls': [{ ...detailTemplate, ownerKey: 'channel:7', ownerName: '中行-上海' }] }),
+    () => classify(['txn.xls'], { 'txn.xls': [{ ...detailTemplate, ownerKey: 'channel:7', ownerName: 'SCB-GB' }] }),
     'AUTOMATION_FILE_OUT_OF_SCOPE',
-    /命中的是「中行-上海」，不在银行代码「CITI」的对照范围内/
+    /命中的是「SCB-GB」，不在银行代码「CITI」的对照范围内/
   );
 });
 

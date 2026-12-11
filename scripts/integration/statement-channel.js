@@ -1568,7 +1568,7 @@ async function verifyFileNameAccountRecognition(dir) {
     if (setup) {
       setup(env);
     } else {
-      defineNamedTemplate(env, '名称识别-上海', 'A', {
+      defineNamedTemplate(env, '名称识别-GB', 'A', {
         enabled,
         bigAccounts: [
           { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
@@ -1715,8 +1715,8 @@ async function verifyFileNameAccountRecognition(dir) {
   writeNamed(foreignA, ['Sheet1'], [['2026-09-01', '', '', '11', '']]);
   writeNamed(ownB, ['Sheet1'], [['2026-09-01', '', '', '12', '']], 'B');
   const twoChannels = (env) => {
-    defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: [{ merchantId: '1111111', currencies: ['USD'], isMultiCurrency: false }] });
-    defineNamedTemplate(env, '名称识别-北京', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD'], isMultiCurrency: false }] });
+    defineNamedTemplate(env, '名称识别-GB', 'A', { bigAccounts: [{ merchantId: '1111111', currencies: ['USD'], isMultiCurrency: false }] });
+    defineNamedTemplate(env, '名称识别-LU', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD'], isMultiCurrency: false }] });
   };
   const crossOwn = await run('step2k-cross-own', [ownA, ownB], { setup: twoChannels });
   assertEq([crossOwn.preview && crossOwn.preview.autoAssign, (crossOwn.pending.recognizedAssignments || []).map((item) => [item.fileName, item.merchantId, item.currency])],
@@ -1742,8 +1742,8 @@ async function verifyFileNameAccountRecognition(dir) {
       { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
       { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
     ];
-    const { channelId } = defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: accounts });
-    defineNamedTemplate(env, '名称识别-上海源列', 'B', { merchant: null, channelAssignment: { mode: 'join', channelId }, bigAccounts: [] });
+    const { channelId } = defineNamedTemplate(env, '名称识别-GB', 'A', { bigAccounts: accounts });
+    defineNamedTemplate(env, '名称识别-GB源列', 'B', { merchant: null, channelAssignment: { mode: 'join', channelId }, bigAccounts: [] });
   };
   const mixed = await run('step2k-mixed', [byFileName, sourceColumnFile], { setup: mixedMerchant });
   assertEq([mixed.preview && mixed.preview.status, Object.hasOwn(mixed.preview || {}, 'autoAssign'), mixed.pending.recognizedAssignments,

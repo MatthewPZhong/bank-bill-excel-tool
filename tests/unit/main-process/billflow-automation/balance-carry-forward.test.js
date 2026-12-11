@@ -11,11 +11,11 @@ const MANUAL = '人工录入';
 const BALANCE_STATEMENT = '余额账单';
 
 function seed(merchantId, currency, billDate, endBalance, generationMethod = STATEMENT, extra = {}) {
-  return { merchantId, currency, billDate, endBalance, generationMethod, templateName: '中行-上海', ...extra };
+  return { merchantId, currency, billDate, endBalance, generationMethod, templateName: 'CITI-GB', ...extra };
 }
 
 function plan(records, { startDate = '2026-11-25', endDate = '2026-11-25', adjustments = [] } = {}) {
-  return planCarryForward({ records, adjustments, startDate, endDate, templateName: '中行-上海' });
+  return planCarryForward({ records, adjustments, startDate, endDate, templateName: 'CITI-GB' });
 }
 
 function rows(additions) {
@@ -36,7 +36,7 @@ test('当天没有记录的账号沿用上一日余额补一条；当天已有�
     endBalance: 1000,
     generationMethod: CALCULATED,
     carryForward: true,
-    templateName: '中行-上海'
+    templateName: 'CITI-GB'
   });
   assert.deepEqual(result.gaps, []);
   assert.deepEqual(result.unanchored, []);
@@ -155,19 +155,19 @@ test('没有余额记录的范围不产生任何结转', () => {
 test('共用余额文件：另一个渠道已写入当天记录时不算缺失、也不重复结转；账号最新记录归其他渠道时本渠道不再结转', () => {
   // 本渠道只看得到 11-24（如渠道改名前的旧记录）；11-25 由同一文件里的另一个渠道写入
   const visible = [seed('A001', 'USD', '2026-11-24', 100)];
-  const chain = [...visible, seed('A001', 'USD', '2026-11-25', 100, CALCULATED, { templateName: '中行-北京' })];
-  const sameDay = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-25', endDate: '2026-11-25', templateName: '中行-上海' });
+  const chain = [...visible, seed('A001', 'USD', '2026-11-25', 100, CALCULATED, { templateName: 'CITI-LU' })];
+  const sameDay = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-25', endDate: '2026-11-25', templateName: 'CITI-GB' });
   assert.deepEqual(sameDay.additions, []);
   assert.deepEqual(sameDay.gaps, [], '不因为看不到另一个渠道写的记录而误报断档');
   assert.deepEqual(sameDay.foreign, [{ merchantId: 'A001', currency: 'USD' }]);
   // 次日：不把该账号从另一个渠道名下改记到本渠道
-  const nextDay = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-26', endDate: '2026-11-26', templateName: '中行-上海' });
+  const nextDay = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-26', endDate: '2026-11-26', templateName: 'CITI-GB' });
   assert.deepEqual([nextDay.additions, nextDay.gaps, nextDay.foreign], [[], [], [{ merchantId: 'A001', currency: 'USD' }]]);
   // 文件里其他账号的记录不会被本渠道结转
   const other = planCarryForward({
     records: visible,
-    chainRecords: [...visible, seed('B009', 'USD', '2026-11-24', 5, STATEMENT, { templateName: '中行-北京' })],
-    startDate: '2026-11-25', endDate: '2026-11-25', templateName: '中行-上海'
+    chainRecords: [...visible, seed('B009', 'USD', '2026-11-24', 5, STATEMENT, { templateName: 'CITI-LU' })],
+    startDate: '2026-11-25', endDate: '2026-11-25', templateName: 'CITI-GB'
   });
   assert.deepEqual(rows(other.additions), [['A001', 'USD', '2026-11-25', 100]]);
 });
@@ -177,10 +177,10 @@ test('共用余额文件：上一日余额取整份文件里的记录，晚于�
   // 11-24 由另一个渠道写入（本渠道看不到），11-27 也是别人的但晚于任务日期
   const chain = [
     ...visible,
-    seed('A001', 'USD', '2026-11-24', 120, STATEMENT, { templateName: '中行-北京' }),
-    seed('A001', 'USD', '2026-11-27', 999, STATEMENT, { templateName: '中行-北京' })
+    seed('A001', 'USD', '2026-11-24', 120, STATEMENT, { templateName: 'CITI-LU' }),
+    seed('A001', 'USD', '2026-11-27', 999, STATEMENT, { templateName: 'CITI-LU' })
   ];
-  const result = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-24', endDate: '2026-11-26', templateName: '中行-上海' });
+  const result = planCarryForward({ records: visible, chainRecords: chain, startDate: '2026-11-24', endDate: '2026-11-26', templateName: 'CITI-GB' });
   assert.deepEqual(rows(result.additions), [['A001', 'USD', '2026-11-26', 130]]);
   assert.deepEqual([result.gaps, result.foreign], [[], []]);
 });
@@ -201,7 +201,7 @@ test('余额账单的输出值：生成的记录原样输出；银行原值口�
 
 test('生成前核对任务首日（checkStartDate）：首日已有生成的记录、上一条记录早于前一天时算断档；银行原值口径的记录可作起点', () => {
   const check = (records, options = {}) => planCarryForward({
-    records, adjustments: [], startDate: '2026-11-25', endDate: '2026-11-26', templateName: '中行-上海', checkStartDate: true, ...options
+    records, adjustments: [], startDate: '2026-11-25', endDate: '2026-11-26', templateName: 'CITI-GB', checkStartDate: true, ...options
   });
   for (const method of [STATEMENT, CALCULATED]) {
     const result = check([seed('A001', 'USD', '2026-11-23', 1000), seed('A001', 'USD', '2026-11-25', 1100, method)]);

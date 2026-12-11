@@ -2859,8 +2859,8 @@ test('指定模板补录余额后重新生成：银行在导入之后改过就�
       Error
     ]
   )({ template: { id: 1 }, preparedDetailRows: Object.assign([], bankName ? { singleDateBankName: bankName } : {}) });
-  assert.doesNotThrow(() => check('甲银行-上海', '甲银行'));
-  assert.throws(() => check('乙银行-上海', '甲银行'));
+  assert.doesNotThrow(() => check('甲银行-GB', '甲银行'));
+  assert.throws(() => check('乙银行-GB', '甲银行'));
   assert.throws(() => check('', '甲银行'));
-  assert.doesNotThrow(() => check('乙银行-上海', ''));
+  assert.doesNotThrow(() => check('乙银行-GB', ''));
 });

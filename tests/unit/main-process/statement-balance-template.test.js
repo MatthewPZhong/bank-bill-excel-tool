@@ -203,7 +203,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
     assertGenerationOutputNameUnique: () => {},
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
     getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
-    buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: { 'AB12CD': { clearingAccountId: 'M001' } } }),
+    buildStatementGenerationConfig: () => ({ outputName: 'CITI-GB', accountMappingByBankId: { 'AB12CD': { clearingAccountId: 'M001' } } }),
     buildBalanceCheckMappedRows: ({ inputFilePath }) => reads.shift()(inputFilePath),
     extractBalanceStatementRows: () => [{ merchantId: 'M001', sourceMerchantId: 'AB12CD', sourceMerchantIdText: 'AB12CD' }],
     getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
@@ -235,12 +235,12 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: {
       listStatementChannelAccountMappingConflicts: () => [],
-      listEffectiveAccountMappings: () => [{ bankAccountId: 'AC-HK', clearingAccountId: 'M9' }]
+      listEffectiveAccountMappings: () => [{ bankAccountId: 'AC-AU', clearingAccountId: 'M9' }]
     },
     assertGenerationOutputNameUnique: () => {},
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath) => ({ filePath, template: { id: 1, name: '余额模板' } })) }),
     getTemplateMappingConfig: () => ({ template: { id: 1, name: '余额模板', channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
-    buildStatementGenerationConfig: () => ({ outputName: '中行-上海', accountMappingByBankId: {} }),
+    buildStatementGenerationConfig: () => ({ outputName: 'CITI-GB', accountMappingByBankId: {} }),
     buildBalanceCheckMappedRows: () => Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], cellPresenceUnverified: true, sourceDataRowCount: 1 }),
     extractBalanceStatementRows: () => [],
     getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
@@ -299,13 +299,13 @@ test('余额校验导入：工作表写法无法核对时整份拒绝；生成�
   let thrown = null;
   try {
     loadMainFunctions(names, deps({
-      buildStatementGenerationConfig: () => { throw new FileValidationError('TEMPLATE_MAPPING_FIELD_MISSING', '模板「余额-AC-HK」的映射引用了已删除的列'); }
+      buildStatementGenerationConfig: () => { throw new FileValidationError('TEMPLATE_MAPPING_FIELD_MISSING', '模板「余额-AC-AU」的映射引用了已删除的列'); }
     })).buildBalanceCheckSession(['/a/sheet.xlsx']);
   } catch (error) {
     thrown = error;
   }
   assert.equal(thrown && thrown.code, 'TEMPLATE_MAPPING_FIELD_MISSING');
-  assert.deepEqual([...thrown.balanceCheckAccountValues].sort(), ['AC-HK', 'M9']);
+  assert.deepEqual([...thrown.balanceCheckAccountValues].sort(), ['AC-AU', 'M9']);
 });
 
 // release/v3.2.24（Codex 审查第 1 轮 P1 ⚠️ 资金口径）：输出名称与其他模板或渠道相同时，余额按输出名称读写同一份余额种子文件，
@@ -319,11 +319,11 @@ test('余额校验导入：输出名称与其他模板或渠道相同时阻断�
     database: { listStatementChannelAccountMappingConflicts: () => [] },
     assertGenerationOutputNameUnique: (templates) => {
       checked.push(templates.map((template) => template.id));
-      throw new FileValidationError('STATEMENT_OUTPUT_NAME_CONFLICT', '有模板或渠道的输出名称相同', { detailLines: ['输出名称「Bank-HK」：渠道「Bank-HK」、模板「Bank-HK」'] });
+      throw new FileValidationError('STATEMENT_OUTPUT_NAME_CONFLICT', '有模板或渠道的输出名称相同', { detailLines: ['输出名称「Bank-AU」：渠道「Bank-AU」、模板「Bank-AU」'] });
     },
     matchBalanceCheckFiles: (paths) => ({ matches: paths.map((filePath, index) => ({ filePath, template: { id: index + 1, name: `余额模板${index}` } })) }),
     getTemplateMappingConfig: (id) => ({ template: { id, name: `余额模板${id}`, channelId: 0 }, exportMappings: [], exportTargetFields: [] }),
-    buildStatementGenerationConfig: () => ({ outputName: 'Bank-HK', accountMappingByBankId: {} }),
+    buildStatementGenerationConfig: () => ({ outputName: 'Bank-AU', accountMappingByBankId: {} }),
     buildBalanceCheckMappedRows: () => { reads += 1; return Object.assign([['MerchantId']], { beyondRangeRowNumbers: [], sourceDataRowCount: 1 }); },
     extractBalanceStatementRows: () => [],
     getCurrencyMappingTablePath: () => 'x', loadCurrencyMappings: () => [{ englishCode: 'USD' }],
@@ -331,7 +331,7 @@ test('余额校验导入：输出名称与其他模板或渠道相同时阻断�
   });
   const result = session.buildBalanceCheckSession(['/a/one.xlsx', '/a/two.xlsx']);
   assert.equal(result.error.errorCode, 'STATEMENT_OUTPUT_NAME_CONFLICT');
-  assert.deepEqual(result.error.detailLines, ['输出名称「Bank-HK」：渠道「Bank-HK」、模板「Bank-HK」']);
+  assert.deepEqual(result.error.detailLines, ['输出名称「Bank-AU」：渠道「Bank-AU」、模板「Bank-AU」']);
   assert.deepEqual(checked, [[1, 2]]);
   assert.equal(reads, 0, '冲突时不读余额账单');
 });
