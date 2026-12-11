@@ -668,10 +668,13 @@ function collectScenarioReferences(scenarios = []) {
 
 // 场景引用的银行对账单字段（内置 46 列名）：C1 / C2 / 内置固定场景按 field、searchFields、leftField、rightField、
 //   requireBankZeroField 读银行行；C3 只取银行侧（bankField、银行侧条件）。字段缺失时引擎静默按空值处理，被引用的列视同必用列。
-const BANK_FIELD_KEYS = new Set(['field', 'searchFields', 'leftField', 'rightField', 'requireBankZeroField']);
+//   v3.2.28：退款回填「根据特征值匹配」的特征值按 featureValues[].sourceField 读银行行（场景 config 里只有这一处用该键）。
+const BANK_FIELD_KEYS = new Set(['field', 'searchFields', 'leftField', 'rightField', 'requireBankZeroField', 'sourceField']);
 function collectBankFields(category, config, target) {
   const add = (value) => {
-    const text = String(value ?? '').trim();
+    let text;
+    // v3.2.28：库被手改成含非函数 toString 的对象时转换会抛错，忽略该值（引擎同样不认），不让一条坏配置中止所有模板的导入预检
+    try { text = String(value ?? '').trim(); } catch (_error) { return; }
     if (BANK_STATEMENT_FIELDS.includes(text)) target.add(text);
   };
   if (category === 'gateway-recon-join') {

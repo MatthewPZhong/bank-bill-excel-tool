@@ -5936,6 +5936,116 @@ select.mapping-text-input {
 .builtin-fixed-refund-tolerance-error {
   margin-top: 8px;
 }
+/* v3.2.28：退款订单回填设置——精准命中设置（勾选「根据特征值匹配」后右侧出现【管理】【匹配规则】） */
+.builtin-fixed-refund-precise-section {
+  margin-top: 20px;
+}
+.builtin-fixed-refund-precise-section[hidden] {
+  display: none;
+}
+.builtin-fixed-refund-precise-title {
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.builtin-fixed-refund-precise-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.builtin-fixed-refund-precise-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.builtin-fixed-refund-precise-actions[hidden] {
+  display: none;
+}
+.builtin-fixed-refund-feature-error {
+  margin-top: 8px;
+}
+
+/* v3.2.28「匹配特征值管理」：外观同网银账单「特征值管理」（.feature-filter-*）。
+   标签列最小宽度 = 最长标签「前几位是英文字母」（8 个字），部分值模式隐藏三项后分隔符下拉框左缘不跳；
+   起始位行放在第 2 列，左缘与分隔符下拉框对齐；「选取特征值样例」与前文相隔 3 个字（扣掉行内间距）。 */
+.refund-fv-grid .feature-filter-label {
+  min-width: 8em;
+}
+.refund-fv-grid > [hidden] {
+  display: none;
+}
+.refund-fv-partial-row {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.refund-fv-partial-text {
+  white-space: nowrap;
+}
+.feature-filter-grid .refund-fv-partial-row .refund-fv-partial-start {
+  flex: 0 0 64px;
+  width: 64px;
+  padding: 0 8px;
+  text-align: center;
+}
+.refund-fv-partial-row .refund-fv-partial-sample-label {
+  margin-left: calc(3em - 8px);
+}
+.refund-fv-partial-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* v3.2.28「特征值匹配规则」：一行居中，窄窗口时整组换行 */
+.refund-fv-rule-card {
+  width: min(100%, 720px);
+}
+.refund-fv-rule-body {
+  padding: 32px 28px 20px;
+}
+.refund-fv-rule-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.refund-fv-rule-text {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.refund-fv-rule-select {
+  flex: 0 0 170px;
+  width: 170px;
+  min-width: 0;
+}
+.refund-fv-rule-select.refund-fv-rule-operator {
+  flex-basis: 96px;
+  width: 96px;
+}
+.refund-fv-rule-hint {
+  margin-top: 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.refund-fv-rule-hint[hidden] {
+  display: none;
+}
+.refund-fv-rule-error {
+  margin-top: 8px;
+  text-align: center;
+}
 .builtin-fixed-payment-fields {
   margin-top: 12px;
   display: flex;

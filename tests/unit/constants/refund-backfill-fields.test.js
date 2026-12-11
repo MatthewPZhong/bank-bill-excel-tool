@@ -238,6 +238,17 @@ test.describe('REFUND_BACKFILL_FIELD_MAP — 跨表映射单一真相', () => {
     assert.equal(REFUND_BACKFILL_FIELD_MAP.filter.bankFundType, 'FundType');
     assert.equal(REFUND_BACKFILL_FIELD_MAP.filter.achReturn, 'Ach Return');
   });
+
+  test('v3.2.28 根据特征值匹配：入金字段 = 入金表实际保存的 14 列（同序）；比较方式只有等于/包含；部分值键与起始位上限', () => {
+    const { BANK_DEPOSIT_FIELDS } = require('../../../src/backend/database/linked-table-repository');
+    const fv = REFUND_BACKFILL_FIELD_MAP.featureValue;
+    assert.deepEqual([...fv.depositFields], [...BANK_DEPOSIT_FIELDS]);
+    assert.deepEqual([...fv.operators], ['等于', '包含']);
+    assert.equal(fv.roKey, '银行打款流水号');
+    assert.equal(fv.partialSeparator, 'partial');
+    assert.equal(fv.partialStartMax, 200);
+    assert.ok(Object.isFrozen(fv) && Object.isFrozen(fv.depositFields) && Object.isFrozen(fv.operators));
+  });
 });
 
 test.describe('提取参数', () => {

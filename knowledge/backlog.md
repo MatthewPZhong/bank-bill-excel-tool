@@ -20,6 +20,34 @@
 
 ## 未实施
 
+### B250（P3 · 已知问题）网银账单「特征值管理」等弹窗的校验提示含用户输入的样例，经 `createAlertDialog` 默认写进活动日志
+
+- **来源**：v3.2.28 `feat/refund-feature-value-match` Codex 第 3 轮审查（P2，针对退款回填「匹配特征值管理」，本次已改为只记固定文案）。同样的写法在 `src/renderer/dialogs/configuration.js` 既有：特征值校验（约 1747 行起拼入「输入特征值「X」…」）经约 2073 行 `createAlertDialog(errors…)` 提示，`createAlertDialog` 未传 `logMessage` 时把界面文案原样写入 error 日志；同文件其余 `errors.join` 提示（约 4913、6462、6956、7182 行）待逐个核对是否含用户输入。不是本次引入
+- **影响**：用户在样例里粘贴真实交易参考号、卡号时，即使校验失败、最终取消保存，样例也已写进 `logs/{YYYY-MM}/{MM-DD}/error.log`
+- **关闭条件**：逐个核对 `configuration.js` 等处含用户输入的提示，改为传固定 `logMessage`（`createAlertDialog` 已支持）；补日志内容用例
+- **目标版本**：未定
+
+### B249（P3 · 已知问题）退款订单回填「根据特征值匹配」：规则配得很宽、同组银行行与退款单大量互相命中时，内存随「银行行数 × 退款单数」增长
+
+- **来源**：v3.2.28 `feat/refund-feature-value-match` Codex 第 2 轮审查（P2）。本层沿用精准层共享的批量裁决（`runStrategiesForGroup` 先收集全部命中组合、再按严格 1↔1 裁决），每个组合存一个 `FeatureValueHit`，反向集合再记一次；命中详情已延后到最终回填时才生成。改共享裁决算法会影响 L1–L5，本版不改
+- **影响**：同一「大账号+币种+金额」分组内全部互相命中时，400 × 400 额外内存约 30 MiB，Codex 实测 1100 × 1100 约 165 MiB，最终只输出多笔报错；更大的同组批次可能耗尽主进程堆。只在「包含」配很短的特征值等宽规则下出现，这种规则本身也会让同组退款单大量转人工（B247）
+- **关闭条件**：评估改为按银行行累计命中数、只为单候选保留组合，按退款单累计反向命中数（Codex 建议：多笔锁定规则不变，不存每条边）；对 L1–L5 回归，补大同组内存用例
+- **目标版本**：未定
+
+### B248（P2 · 已知问题）退款订单回填：退款单「银行打款流水号」、银行对账单取值单元格是带补零格式的数值单元格时读入丢前导 0，L2 / L3 / L5 二跳可能关联到另一笔入金（资金口径 · 须人工复核）
+
+- **来源**：v3.2.28 `feat/refund-feature-value-match` Codex 第 2 轮审查（P1）。退款单经 `readLinkedRowsAsObjects`（`linkedTableReaders.readRowsWithMetadata`，SheetJS 原值）读入后只做 `String(v).trim()`，不保留单元格数字格式，不是本次引入；本次只在新增的特征值匹配层加护栏（[spec](../changes/v3.2.28/feat/refund-feature-value-match/spec.md) §4.2 第 1 步，`payNoNumericReadAmbiguous`，判据同 v3.2.22 `numericReadAccountAmbiguous`）
+- **影响**：打款流水号显示为 `00123`、按数值存放（自定义格式 `00000`）时读入为 `123`。L2 `matchCustomerRefTwoHop`、L3 `matchMemoContainsDepositRef`、L5 `matchDraweeNameDate` 用同一套 `lookupDepositByKeys` 二跳，入金表另有 ReconciliationId / ChannelOrderNo 为 `123` 的行时会关联到那一笔入金并回填 SUCCESS。特征值匹配层在入金表同时有按数值相同而写法不同的键（如 `00123`、`123.0`）时不二跳；入金侧也按数值落库、同样丢了前导 0（B136），或数字格式带文字前缀（如 `"REF"00000`）时，两侧都看不出原文，仍按 `123` 二跳。Codex 第 3 轮（P1）补充银行侧：银行对账单按 SheetJS 原值读取（`bank-statement-io.js` `readBankStatement`，B136），特征值匹配层的取值单元格同样会丢前导 0；本层在入金表所选字段有按数值相同而写法不同的值时整行不参与（`bankCellNumericReadAmbiguous`），入金侧也丢了前导 0、或部分值从第 N 位（N > 1）截取时（截取位置随前导 0 错开）仍识别不出
+- **关闭条件**：退款单与银行对账单读取保留单元格显示文本或数字格式元数据（与 B116 / B136 的读取口径一起评估），L2 / L3 / L5 与特征值匹配层按原文二跳、取值；补带补零格式、带文字前缀格式的流水号回读与二跳用例；用真实脱敏样本核对受影响的历史回填
+- **目标版本**：未定
+
+### B247（P2 · 待核验）退款订单回填「根据特征值匹配」：启用前用真实脱敏样本逐笔复核新增的精准命中
+
+- **来源**：v3.2.28 `feat/refund-feature-value-match`（spec：`changes/v3.2.28/feat/refund-feature-value-match/spec.md` §7）。功能默认关闭；开发期只用合成数据验证（单测、集成 `scripts/integration/refund-backfill-feature-value-match.js`、真实应用界面核对），没有真实或脱敏的退款单、入金表与 Ach Return 银行行样本
+- **影响**：勾选后本层排在 S3c / S4 之前且算「精准命中」，命中即把退款单回填为 SUCCESS。规则配得宽时（尤其「包含」配短特征值，D5 不设最短长度）可能巧合命中错误的退款单；同组多张退款单同时命中会转人工并锁定，原本 S4 能配上的行也随之转人工；所选筛选字段若会被前序场景改写（如 ReconciliationId），取到的是改写后的值。属资金红线，须人工复核
+- **关闭条件**：业务方按实际要用的特征值与规则，用真实脱敏样本跑一轮，逐笔核对勾选前后回填页与人工页的差异（新增的精准命中、改为转人工的行），确认无误配；发现问题时调整规则，或在 spec 中补充限制后再启用
+- **目标版本**：v3.2.28（首次启用前）
+
 ### B246（P3 · 已知问题）单测 `toolbox-row-split` 的「样式 LRU 多次淘汰后从 SQLite 重载保持一致，缓存始终受获批字节限制」在本机全量 `release-check` 负载下偶发 `EXECUTION_SYSTEM_MEMORY_PRESSURE`
 
 - **来源**：2026-12-10 `release/v3.2.27` 第六次 `npm run release-check`（`d1b2c495`，记录见 `changes/v3.2.27/release.md`「发版 → 验证（发版候选）」）：该用例报「系统可用内存已降至安全余量以下，本阶段已停止」。v3.2.24 发版时（`da5802ce`）同一文件也出现过一次（`changes/v3.2.24/release.md`）。该用例与 `src/main-process/toolbox-row-split/cache.js` 本轮没有改动（本轮只改了同一文件里的 shutdown 用例），单独复跑该文件 3 次都通过，同一提交第七次 `release-check` 通过

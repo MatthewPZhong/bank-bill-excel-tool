@@ -1014,6 +1014,24 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
   - **去向与审计**：成功行必须从 `unmatchedRows` 精确移除并进入既有回填模板，银行候选行仍满足单一去向；详情写实际金额差，标黄只投影实际参与且存在于模板的流水号、金额、大账号和币种列。
   - 必跑：financial-decimal、退款 fuzzy、orchestrator、config/bundle/wiring unit + `refund-backfill-yellow-fill-e2e.js` + 开关前后真实脱敏退款样本逐笔人工复核。
 
+### `featureValueMatchEnabled` / `featureValues` / `featureValueMatchRule` / `matchFeatureValue`（v3.2.28 新增 Risk-sensitive ⚠️🔴🔴 资金红线）
+- 定义：
+  - `src/main-process/scenario-engines/refund-feature-value.js`：配置解析 `resolveFeatureValueMatchConfig`（未启用 / 启用但无效带原因 / 启用且有效）、取特征值 `extractRefundFeatureValue`（部分值模式从第 N 位起取到末尾、含第 N 位；拆分模式委托网银账单 `src/backend/file-service/feature-filter.js`）、比较 `matchesFeatureValueRule`（等于 / 包含）。
+  - `src/main-process/scenario-engines/r5-refund-order-backfill.js`：`matchFeatureValue` 为精准层 L5b，插在 L5 S3b 之后、L6 S3c 之前，只在勾选且配置有效时插入；本层多笔报错文字末尾加 `FEATURE_VALUE_ERROR_NOTE`；配置无效告警 `refund-backfill-invalid-feature-value-match`。
+  - 两份同口径常量：`src/constants/refund-backfill-fields.js` 的 `featureValue`（入金 14 列、比较方式、部分值键、起始位上限 200）与 `src/renderer/dialogs/scenarios.js` 的 `REFUND_FEATURE_*`（renderer 不 require 主进程常量），由 `tests/unit/renderer-dialogs-refund-fuzzy.test.js` 钉死一致；入金 14 列另与 `BANK_DEPOSIT_FIELDS` 一致。
+  - 退款场景 `scenarios.config_json` 三个键：`featureValueMatchEnabled`（父弹窗【保存】写；种子 `false`；老库缺键 = 关闭，不迁移）、`featureValues`（【管理】写）、`featureValueMatchRule`（【匹配规则】写），都以当前完整 config 为基底浅合并。`reconciliation-orchestrator.js` 透传（开关只认布尔 `true`）；`fund-recon-worker/evidence-provider.js` 只改写过不了签名的值（坏数值与含未配对代理项的文本都改为 `-1`，与原值同样无效；不得改写成文本或替换字符，否则无效值会变成合法的编号或名称；名为 `toJSON` 的键去掉，否则整个值回退成文本、有效规则被判无效）；`template-resources/contracts.js` 把 `sourceField` 计入场景引用的银行字段（转不成文本的值忽略）。
+- 关联功能：「资金对账数据处理 > 中台退款订单回填【管理】> 精准命中设置 · 根据特征值匹配」及【管理】【匹配规则】两个子弹窗。
+- 🔴 变更 review 要点（资金红线，改动前必读）：
+  - **关闭即旧行为**：未勾选、开关不是布尔 `true`、老库缺键、配置无效时策略链与升级前完全相同，回填页与人工页逐字一致（配置无效只多一条告警）。
+  - **层序与命中类型**：本层算「精准命中」，必须排在 L1–L5 之后、S3c / S4 / 流水号模糊兜底之前；不得挪到模糊层之后、改成模糊命中，也不得提前到 L1–L5 之前改写已有精准结果。
+  - **关联口径**：退款单「银行打款流水号」经 `lookupDepositByKeys` 二跳到入金行（ReconciliationId 或 ChannelOrderNo，取入金表行序第一条），只在同一「大账号+币种+金额」分组内比较；不得绕过入金表拿特征值直接比退款单字段，不得跨组。
+  - **比较与 fail-closed**：只去首尾空格、区分大小写；「包含」= 入金字段值包含特征值，不设最短长度（spec D5）；任一方为空、值无法确认原文（`isUnverifiableValue`：可能已丢精度的长数字——数值或其标准写法文本——与含 `_xHHHH_` 写法）时不命中；银行单元格整格判断后再截取，退款单打款流水号无法确认原文时不二跳；打款流水号是数值标准写法（退款单读取不保留数字格式，`00123` 读入即为 `123`）且入金表有按数值相同而写法不同的键、或与超过 15 位的键按 Excel 截断后相同时不二跳（`payNoNumericReadAmbiguous`，判据同 v3.2.22 `numericReadAccountAmbiguous`；L2 / L3 / L5 的同类既有问题见 B248）；银行取值单元格按数值读入、与入金表所选字段的值按数值相同而写法不同时整行不参与（`bankCellNumericReadAmbiguous`）。比较方式只有等于 / 包含，库里残留其他值（如已去掉的「不等于」）按配置无效处理。配置文本字段只认字符串且不能含 Excel 写不进的字符（`isWorksheetWritableText`）、起始位只认数值、选用编号须恰好对应一项，类型不对按格式不正确处理（不强转、不抛错中止整轮对账）。
+  - **多笔与锁定**：一条银行行命中多张退款单、或多条银行行命中同一张退款单，沿用精准层「报错-人工介入」并锁定相关退款单（不再进 S3c / S4 / 流水号模糊兜底），文字末尾加「（特征值匹配）」，告警码不变。
+  - **审计**：命中详情写明取值列、特征值、入金字段与值、特征值名和规则（三个取值各超过 1000 字截断并注明总长，写不进 Excel 的字符显示为 `[U+XXXX]`，否则整份回填文件写不出来）；只标黄银行侧取值列（入金侧不在回填模板）；入金 BizId 进 OPEN-7 跨期提醒。
+  - **两边一起改**：改入金字段、比较方式、起始位上限、分隔符或取值 / 校验规则时，渲染端（`scenarios.js` 的校验与样例预览，含 `isRefundFeatureUnverifiableText`、`isRefundFeatureWritableText`）与主进程（`refund-feature-value.js`、`engine-utils.js`、`common.js` `isWorksheetWritableText`）同步修改。
+  - **设置页写入**：子弹窗写库以父弹窗 `cachedConfig` 为基底、成功后回写；写失败先重读，重读也失败则父弹窗【保存】拒绝写库；父弹窗保存进行中不能关闭（`canClose`），防止旧快照覆盖子弹窗已写入的内容。管理弹窗按列表下标定位（编号重复时只改、只删选中项），未修改的项原样写回、不按界面口径规范化类型；删除确认时列表已因写库失败重读而变化则不删；即将写入的特征值含非有限数（经 JSON 写库会变成 `null`、让无效配置生效）时两个子弹窗都不写库（`findRefundFeatureLossyItem`）；含样例、特征值名的提示只把固定文案写进活动日志。
+  - 必跑：`refund-feature-value.test.js`、`r5-refund-order-backfill-feature-value.test.js`、`reconciliation-orchestrator-refund.test.js`、`fund-recon-worker-evidence.test.js`、`renderer-dialogs-refund-fuzzy.test.js`、生命周期 `node scripts/test-renderer-lifecycle.js refund-backfill-settings`、集成 `refund-backfill-feature-value-match.js`；⚠️ 启用前用真实脱敏样本逐笔人工复核（`knowledge/backlog.md` B247）；打款流水号前导 0 的既有问题见 B248，宽规则大同组内存见 B249。
+
 ### `streamStrictWorkbookSheetTables` / `mergeToolboxFilesToXlsx` / `publishMergedWorkbook`（v3.0.19 新增 Risk-sensitive ⚠️ 行级合并与输出完整性）
 - 定义：
   - `src/backend/big-table-import/zip-reader.js` / `toolbox-xlsx-stream/multi-sheet-reader.js`：按 workbook 显示序定位 sheet，解析 `visible/hidden/veryHidden`，严格模式逐可见 sheet 回调独立表头与数据行。

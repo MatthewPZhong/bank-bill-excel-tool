@@ -1757,6 +1757,8 @@ const RECON_ROUND_BUILTIN_SCENARIOS = [
       bankPaymentSerialFuzzyMatchEnabled: false,
       // v3.2.27：S4 单向日期窗上限（银行 BillDate 比退款 valueDate 晚 0~N 天）。已有库无此键时引擎按默认 21 处理，不做迁移。
       s4ToleranceDays: 21,
+      // v3.2.28：「根据特征值匹配」默认关闭；特征值与匹配规则在设置页保存时才写入。已有库无此键 = 关闭，不做迁移。
+      featureValueMatchEnabled: false,
       function: '银行 FundType=Ach Return（未改写）行与中台退款订单 SUBMITTED 行按渠道大账号/金额/币种唯一值分组，按4基数×4策略(渠道流水号/附言MTX/付款人卡号虚拟卡号/金额币种日期)+JPM(HK/US)匹配回填，产出双sheet模板，不改银行行。',
       involvedFiles: ['中台退款订单', '中台退款订单回填模板', '银行对账单入金表']
     }

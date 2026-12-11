@@ -61,7 +61,7 @@ function makeRefundRow(overrides = {}) {
 }
 
 // R5 场景4 退款回填场景（默认休眠，但单测里手动 enabled=true 强制启用以测编排管道）
-function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4ToleranceDays } = {}) {
+function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4ToleranceDays, featureMatch } = {}) {
   const config = {
     funcCategory: 'platform-order',
     subCategory: 'refund-order-backfill',
@@ -70,6 +70,8 @@ function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4Toleranc
   };
   // v3.2.27：仅显式传入时写 s4ToleranceDays（缺省 = 老库无此键）。
   if (s4ToleranceDays !== undefined) config.s4ToleranceDays = s4ToleranceDays;
+  // v3.2.28：「根据特征值匹配」三键（缺省 = 老库无这些键）。
+  if (featureMatch) Object.assign(config, featureMatch);
   return {
     id: 504,
     name: '中台退款订单回填',
@@ -302,6 +304,52 @@ test.describe('runReconciliation R5 场景4 集成', () => {
     const invalid = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ s4ToleranceDays: '30' })] });
     assert.equal(invalid.refundBackfillRows.length, 0, '无效配置按 21 天');
     assert.ok(invalid.errorReport.some((warning) => warning.code === 'refund-backfill-invalid-s4-tolerance'),
+      '无效配置进入错误报告');
+  });
+
+  test('v3.2.28：场景 config 的「根据特征值匹配」传到引擎；老库缺键或开关非 true 不执行；无效配置进入错误报告', async () => {
+    // 只有特征值层能命中：无流水号等值线索，S4 差 25 天超出默认 21 天窗。
+    const input = () => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26',
+        'Payment Detail': 'REF-ZQ7781'
+      })],
+      gwRows: [],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'ZQ7781' }]
+      }
+    });
+    const featureMatch = (overrides = {}) => ({
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 5
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '等于', featureValueId: '1' },
+      ...overrides
+    });
+
+    const legacy = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario()] });
+    assert.equal(legacy.refundBackfillRows.length, 0, '老库缺键：不执行特征值匹配');
+
+    const hit = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch() })] });
+    assert.equal(hit.refundBackfillRows.length, 1);
+    assert.equal(hit.refundBackfillRows[0]['退款单号'], 'REF-FV');
+    assert.equal(hit.refundBackfillRows[0]['命中类型'], '精准命中');
+    assert.match(hit.refundBackfillRows[0]['匹配命中详情'], /^"银行对账单Payment Detail里的特征值ZQ7781"匹配上了/);
+
+    const stringFlag = await runReconciliation({
+      ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch({ featureValueMatchEnabled: 'true' }) })]
+    });
+    assert.equal(stringFlag.refundBackfillRows.length, 0, '开关只认布尔 true');
+
+    const invalid = await runReconciliation({
+      ...input(),
+      scenarios: [makeR5RefundScenario({ featureMatch: featureMatch({ featureValueMatchRule: { depositField: 'CustomerRef', operator: '不等于', featureValueId: '1' } }) })]
+    });
+    assert.equal(invalid.refundBackfillRows.length, 0);
+    assert.ok(invalid.errorReport.some((warning) => warning.code === 'refund-backfill-invalid-feature-value-match'),
       '无效配置进入错误报告');
   });
 

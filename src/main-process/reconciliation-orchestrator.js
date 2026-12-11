@@ -648,7 +648,11 @@ async function runReconciliation({
         r4MatchedPairs,
         bankPaymentSerialFuzzyMatchEnabled: refundScenarioConfig.bankPaymentSerialFuzzyMatchEnabled === true,
         // v3.2.27：S4 日期窗上限（原样透传，引擎负责缺省 21 / 无效回退 21 并提示）。
-        s4ToleranceDays: refundScenarioConfig.s4ToleranceDays
+        s4ToleranceDays: refundScenarioConfig.s4ToleranceDays,
+        // v3.2.28：「根据特征值匹配」——开关按 === true（老库缺键 = 关闭）；特征值与规则原样透传，引擎负责校验与无效提示。
+        featureValueMatchEnabled: refundScenarioConfig.featureValueMatchEnabled === true,
+        featureValues: refundScenarioConfig.featureValues,
+        featureValueMatchRule: refundScenarioConfig.featureValueMatchRule
       }
     );
     appendWarnings(r5d.warnings); // 不 mergeMods（场景4 不改 bankRows，modifications 恒空）
