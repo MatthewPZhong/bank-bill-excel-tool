@@ -535,13 +535,14 @@ test('明细+余额账单：模板包 v14 起才有该类型；含该类型的�
     ...CONSTANTS, TEMPLATE_TYPES, normalizeTemplateType, normalizeCell
   });
   assert.equal(CONSTANTS.DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION, 14);
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 14);
+  // v3.2.28：勾选「发生额存在负数」的包写 v15，可读最高版本随之为 15
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 15);
   const entry = (templateType, channelName = '渠道') => ({ templateType, channelName });
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 14), 'detail-balance');
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 13), 'detail');
   assert.equal(resolveBundleEntryTemplateType(entry('balance'), 13), 'balance');
   assert.equal(resolveBundleEntryTemplateType(entry('balance'), 10), 'detail');
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance', ''), 14), 'detail', '不属于渠道的条目按明细账单');
-  // 版本判定：含明细+余额账单的包为 v14，排在其他功能之前
+  // 版本判定：含明细+余额账单的包为 v14，排在 v3.2.27 及之前的功能之前（v3.2.28 的 v15 判定在它前面）
   assert.match(MAIN_SOURCE, /TEMPLATE_TYPES\.detailBalance\)\) \{\s*return DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION;/);
 });

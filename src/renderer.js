@@ -34,12 +34,16 @@ const AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD = '按字段区分发生额';
 const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
 // v3.2.25：个性化映射设置「优先识读文件名/sheet名」，与 main.js 同名常量保持一致
 const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
+// v3.2.28：个性化映射设置「发生额存在负数」，与 main.js 同名常量保持一致
+const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
+// v3.2.28：映射关系管理里这一组按名称字数排序（configuration.js orderPersonalizedMappingFields），数组顺序不决定界面顺序
 const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
   AMOUNT_BASED_NAME_MAPPING_FIELD,
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
-  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
+  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
 ];
 const CONCAT_FIELDS_MAPPING_FIELD = '需要拼接字段';
 // v3.2.16：映射值「字段筛选特征值」，与 main.js 同名常量保持一致

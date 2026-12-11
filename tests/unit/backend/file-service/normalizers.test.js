@@ -22,7 +22,12 @@ const {
   toExcelSerial,
   isRegexLiteral,
   compileRegexLiteral,
-  matchAmountSplitConditionValue
+  matchAmountSplitConditionValue,
+  readNegativeAmount,
+  convertNegativeAmountPair,
+  classifyNegativeAmountCounterpart,
+  isZeroAmountText,
+  formatPlainNumber
 } = require('../../../../src/backend/file-service/normalizers');
 
 // ========================================================================
@@ -603,4 +608,200 @@ test.describe('normalizeDateExportValue / parseDateValue — excelDateSystem', (
       assert.equal(parseDateValue('200000', { excelDateSystem: system }), null, `200000 / ${system}`);
     }
   });
+});
+
+// ========================================================================
+// v3.2.28「发生额存在负数」：负数写法判定与转换（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §3.2 D4、D5）
+// ========================================================================
+test.describe('readNegativeAmount — 认的负数写法（D4）', () => {
+  const label = (value) => (typeof value === 'string' ? `文本 ${JSON.stringify(value)}` : `${typeof value} ${Object.is(value, -0) ? '-0' : String(value)}`);
+  const cases = [
+    // 数值单元格：负数返回去掉负号后的金额文本；极大、极小的数值写成普通小数，不用科学计数法（代码审查第 1 轮 P1：
+    //   -0.0000001 写成 -1e-7 再清洗会变成 17）
+    [-100, '100'], [-0.5, '0.5'], [-1234.5, '1234.5'], [-0.0000001, '0.0000001'], [-1.5e-7, '0.00000015'],
+    [-1.5e21, '1500000000000000000000'],
+    [100, null], [0, null], [-0, null], [Number.NaN, null], [Number.NEGATIVE_INFINITY, null],
+    // 文本开头的负号：半角 -、全角 －、数学负号 −，可带空格与千分位；返回下游能解析的金额（去掉千分位与币种符号，
+    //   100. 写成 100、.50 写成 0.50，代码审查第 2 轮 P1）
+    ['-100', '100'], ['-1,234.56', '1234.56'], ['- 100', '100'], ['  -100  ', '100'], ['－100', '100'], ['−100', '100'],
+    ['-100.', '100'], ['-.50', '0.50'], ['-1,234,567.8', '1234567.8'], ['-1，234', '1234'],
+    // 印度式分组（最后一组 3 位、前面各组 2 位）
+    ['-1,23,456.00', '123456.00'], ['-12,34,567', '1234567'],
+    // 负号在最前面、后面跟币种符号的照常认（清洗时去掉币种符号）
+    ['-¥100', '100'], ['-$1,000', '1000'], ['-$ 1,000', '1000'],
+    // 整格用半角或全角括号括起（括号里可带币种符号）
+    ['(100)', '100'], ['（1,234.56）', '1234.56'], ['( 100 )', '100'], ['($100)', '100'], ['(.5)', '0.5'],
+    // 金额为 0 或没有数字的不算
+    ['-', null], ['-0.00', null], ['-0.', null], ['-.', null], ['(0)', null], ['()', null], ['(abc)', null], ['-abc', null],
+    // 千分位分组有歧义的不认（12,34 可能是 12.34，代码审查第 2 轮 P1）
+    ['-12,34', null], ['-1,2345', null], ['-1234,567', null], ['-1,234,56', null], ['(12,34)', null], ['-,100', null],
+    // 负号后、括号里带其他文字或符号的不认（代码审查第 1 轮 P2：-100 DR 原先会被当成负数转到对侧）
+    ['-100 DR', null], ['-100 CR', null], ['(100) DR', null], ['-100元', null], ['-100 CNY', null],
+    ['(-100)', null], ['-(100)', null], ['--100', null], ['-1E+3', null], ['-1e-7', null], ['-12%', null], ['-100$', null],
+    // 不认的写法（照旧由 sanitizeAmountValue 去掉符号，登记 backlog B252）与非负数：负号不在开头（含币种写在负号前）、
+    //   其他横线开头
+    ['100-', null], ['¥-100', null], ['$-123', null], ['CNY -100', null], ['–100', null], ['—100', null],
+    ['100', null], ['+100', null], ['CR 100', null], ['', null], [null, null], [undefined, null]
+  ];
+  for (const [input, expected] of cases) {
+    test(`${label(input)} → ${JSON.stringify(expected)}`, () => {
+      assert.deepEqual(readNegativeAmount(input), expected);
+    });
+  }
+});
+
+test.describe('convertNegativeAmountPair — 只有一侧为负数、另一侧为空或 0 时转到对侧（D5）', () => {
+  const converted = (creditRaw, debitRaw) => ({ creditRaw, debitRaw, converted: true, conflict: null });
+  const unchanged = (creditRaw, debitRaw, conflict = null) => ({ creditRaw, debitRaw, converted: false, conflict });
+  const cases = [
+    ['Debit 为负、Credit 空：Credit 为正、Debit 空', '', '-100', converted('100', '')],
+    ['Credit 为负（括号）、Debit 空：Debit 为正、Credit 空', '(1,234.56)', '', converted('', '1234.56')],
+    ['末尾带小数点：写成下游能解析的金额', '', '-100.', converted('100', '')],
+    ['数值单元格：Debit -7、Credit 0：Credit 7、Debit 0', 0, -7, converted('7', 0)],
+    ['数值单元格 -0.0000001：写成普通小数（不变成 17）', '', -0.0000001, converted('0.0000001', '')],
+    ['另一侧为 null 也算空（换过去后写成空白）', null, '－20', converted('20', '')],
+    ['另一侧为文本 0.00 也算 0', '0.00', '−30', converted('30', '0.00')],
+    ['另一侧只有横线也算空（换过去后写成空白）', '-', '-100', converted('100', '')],
+    ['两侧都有值：不转换（生成时按同时有值报错）', '50', '-100', unchanged('50', '-100', 'both')],
+    ['另一侧是带 CR 的金额：两侧都有值', '100 CR', '-100', unchanged('100 CR', '-100', 'both')],
+    ['两侧都是负数：不转换', '-5', '-7', unchanged('-5', '-7', 'both')],
+    // 代码审查第 1 轮 P1：另一侧的值无法确认时不能据此决定方向
+    ['另一侧是 #N/A：无法确认', '#N/A', '-100', unchanged('#N/A', '-100', 'unreadable')],
+    ['另一侧是 #DIV/0!（清洗后是 0）：无法确认', '-100', '#DIV/0!', unchanged('-100', '#DIV/0!', 'unreadable')],
+    ['另一侧是 N/A 文字：无法确认', 'N/A', '-100', unchanged('N/A', '-100', 'unreadable')],
+    // 代码审查第 2 轮 P2：只有空白、横线与金额为 0 的写法算空，其余清洗后为空的写法无法确认
+    ['另一侧只有 $：无法确认', '$', '-100', unchanged('$', '-100', 'unreadable')],
+    ['另一侧只有 +：无法确认', '+', '-100', unchanged('+', '-100', 'unreadable')],
+    ['另一侧是 ..：无法确认', '..', '-100', unchanged('..', '-100', 'unreadable')],
+    // 代码审查第 3 轮 P2：换过去的 0 写成下游能解析的写法（0. 原样写出时生成按「同时有值」报错）；损坏的 0 无法确认
+    ['另一侧是 0.（末尾带小数点的 0）：算 0，换过去后写成 0', '0.', '-100', converted('100', '0')],
+    ['另一侧是 $0.00：换过去后写成 0.00', '$0.00', '-100', converted('100', '0.00')],
+    ['另一侧是 0..0：无法确认', '0..0', '-100', unchanged('0..0', '-100', 'unreadable')],
+    ['另一侧是 0.0.0：无法确认', '-100', '0.0.0', unchanged('-100', '0.0.0', 'unreadable')],
+    ['分组有歧义的负数不认：不变', '', '-12,34', unchanged('', '-12,34')],
+    ['没有负数：不变', '100', '', unchanged('100', '')],
+    ['-0.00 不算负数：不变', '', '-0.00', unchanged('', '-0.00')],
+    ['尾随负号不认：不变', '', '100-', unchanged('', '100-')],
+    ['带 DR 不认：不变', '', '-100 DR', unchanged('', '-100 DR')],
+    ['两侧都空：不变', '', '', unchanged('', '')]
+  ];
+  for (const [name, creditRaw, debitRaw, expected] of cases) {
+    test(name, () => {
+      assert.deepEqual(convertNegativeAmountPair(creditRaw, debitRaw), expected);
+    });
+  }
+
+  test('另一侧读成空白或 0、按逐格标记核对其实无法确认：无法确认（只在确有负数时核对）', () => {
+    let creditChecks = 0;
+    let debitChecks = 0;
+    const options = {
+      creditUnverified: () => { creditChecks += 1; return true; },
+      debitUnverified: () => { debitChecks += 1; return true; }
+    };
+    assert.deepEqual(convertNegativeAmountPair('', '-100', options), unchanged('', '-100', 'unreadable'));
+    // 读成 0 的同样核对（SpreadsheetML 2003 没有缓存结果的公式读成 0，代码审查第 2 轮 P1）
+    assert.deepEqual(convertNegativeAmountPair(0, '-100', options), unchanged(0, '-100', 'unreadable'));
+    assert.deepEqual(convertNegativeAmountPair('0.00', '-100', options), unchanged('0.00', '-100', 'unreadable'));
+    assert.equal(creditChecks, 3);
+    assert.equal(debitChecks, 0);
+    // 没有负数、两侧都有值、另一侧的文字本身无法确认时不核对
+    assert.deepEqual(convertNegativeAmountPair('', '100', options), unchanged('', '100'));
+    assert.deepEqual(convertNegativeAmountPair('50', '-100', options), unchanged('50', '-100', 'both'));
+    assert.deepEqual(convertNegativeAmountPair('#N/A', '-100', options), unchanged('#N/A', '-100', 'unreadable'));
+    assert.equal(creditChecks, 3);
+    assert.equal(debitChecks, 0);
+    // 核对结果可以确认时照常转换
+    assert.deepEqual(convertNegativeAmountPair(0, '-100', { creditUnverified: () => false }), converted('100', 0));
+  });
+
+  test('负数一侧的取值无法确认（跳过的候补是没有缓存结果的公式）：不换边，按无法确认；只在即将换边时对负数一侧核对（代码审查第 4 轮 P1）', () => {
+    const calls = [];
+    const options = (sourceResult) => ({
+      creditSourceUnverified: () => { calls.push('credit'); return sourceResult; },
+      debitSourceUnverified: () => { calls.push('debit'); return sourceResult; }
+    });
+    assert.deepEqual(convertNegativeAmountPair('', '-100', options(true)), unchanged('', '-100', 'unreadable'));
+    assert.deepEqual(convertNegativeAmountPair('-100', '', options(false)), converted('', '100'));
+    assert.deepEqual(calls, ['debit', 'credit']);
+    // 没有负数、两侧都有值、另一侧无法确认时不核对负数一侧
+    calls.length = 0;
+    convertNegativeAmountPair('', '100', options(true));
+    convertNegativeAmountPair('50', '-100', options(true));
+    convertNegativeAmountPair('#N/A', '-100', options(true));
+    assert.deepEqual(calls, []);
+  });
+
+  test('两侧都有值、导出取值却有一侧为空或 0（原文 0E+2 被读取库读成 0）：无法确认，不保留原方向（代码审查第 3 轮 P1）', () => {
+    assert.deepEqual(convertNegativeAmountPair(0, -100, { creditJudged: '0E+2' }), unchanged(0, -100, 'unreadable'));
+    assert.deepEqual(convertNegativeAmountPair('', -100, { creditJudged: '-5' }), unchanged('', -100, 'unreadable'));
+    // 导出取值两侧都有值时照旧留给生成时按「同时有值」报错
+    assert.deepEqual(convertNegativeAmountPair(50, -100), unchanged(50, -100, 'both'));
+    assert.deepEqual(convertNegativeAmountPair('0E+2', '-100'), unchanged('0E+2', '-100', 'both'));
+  });
+
+  test('按判定值（单元格原文）认负数：网页表格推断出的 -123 原文是 $-123 时不转换、原值不变', () => {
+    assert.deepEqual(convertNegativeAmountPair('', -123, { debitJudged: '$-123' }), unchanged('', -123));
+    assert.deepEqual(convertNegativeAmountPair('', -1000, { debitJudged: '-1e3' }), unchanged('', -1000));
+  });
+
+  test('按判定值转换时，金额取单元格原文去掉负号的部分', () => {
+    assert.deepEqual(convertNegativeAmountPair('', -1234.5, { debitJudged: '-1,234.50' }), converted('1234.50', ''));
+    // 另一侧按判定值看是否为空（推断成 0 的原文 $0.00）
+    assert.deepEqual(
+      convertNegativeAmountPair(0, -5, { creditJudged: '$0.00', debitJudged: '(5)' }),
+      converted('5', 0)
+    );
+  });
+});
+
+test.describe('classifyNegativeAmountCounterpart — 负数另一侧：空、金额或无法确认', () => {
+  const cases = [
+    ['', 'blank'], [null, 'blank'], [undefined, 'blank'], [0, 'blank'], ['0', 'blank'], ['0.00', 'blank'], ['-0.00', 'blank'],
+    ['(0)', 'blank'], ['$0.00', 'blank'], ['-', 'blank'], ['--', 'blank'], ['—', 'blank'], ['  ', 'blank'],
+    ['0.', 'blank'], ['.0', 'blank'], ['0,00', 'blank'], ['+0', 'blank'], ['-$0.00', 'blank'], ['（0.00）', 'blank'],
+    [5, 'amount'], ['100', 'amount'], ['1,234.56', 'amount'], ['100 CR', 'amount'], ['100.', 'amount'],
+    ['#N/A', 'unreadable'], ['#DIV/0!', 'unreadable'], ['#VALUE!', 'unreadable'], ['N/A', 'unreadable'], ['abc', 'unreadable'],
+    ['0.00 DR', 'unreadable'], [Number.POSITIVE_INFINITY, 'unreadable'],
+    ['$', 'unreadable'], ['+', 'unreadable'], ['..', 'unreadable'], ['.', 'unreadable'], ['/', 'unreadable'], ['(0', 'unreadable'],
+    // 代码审查第 3 轮 P2：只认完整的 0 写法
+    ['0,000.00', 'blank'], ['00', 'blank'],
+    ['0..0', 'unreadable'], ['0.0.0', 'unreadable'], ['0,0,0', 'unreadable'], ['0.,0', 'unreadable'], [',0', 'unreadable'], ['0,', 'unreadable']
+  ];
+  for (const [input, expected] of cases) {
+    test(`${typeof input === 'string' ? JSON.stringify(input) : String(input)} → ${expected}`, () => {
+      assert.equal(classifyNegativeAmountCounterpart(input), expected);
+    });
+  }
+
+  test('读成空白或 0 时按调用方核对的结果：其实是错误值、没有缓存结果的公式时无法确认', () => {
+    assert.equal(classifyNegativeAmountCounterpart('', () => true), 'unreadable');
+    assert.equal(classifyNegativeAmountCounterpart('', () => false), 'blank');
+    assert.equal(classifyNegativeAmountCounterpart(0, () => true), 'unreadable');
+    assert.equal(classifyNegativeAmountCounterpart('0.00', () => true), 'unreadable');
+    assert.equal(classifyNegativeAmountCounterpart('-', () => true), 'unreadable');
+    // 不为 0 的金额、文字本身无法确认的不核对
+    const mustNotCheck = () => { throw new Error('不应核对'); };
+    assert.equal(classifyNegativeAmountCounterpart('100', mustNotCheck), 'amount');
+    assert.equal(classifyNegativeAmountCounterpart(5, mustNotCheck), 'amount');
+    assert.equal(classifyNegativeAmountCounterpart('#N/A', mustNotCheck), 'unreadable');
+  });
+});
+
+test('isZeroAmountText：整格是完整的 0 写法（文本）；数值、横线、损坏的写法不算', () => {
+  for (const value of ['0', '-$0.00', '+0', '(0.00)', '0,00', '.0']) assert.equal(isZeroAmountText(value), true, value);
+  for (const value of [0, '-', '', '0..0', '-0.5', '=0', '-A1']) assert.equal(isZeroAmountText(value), false, String(value));
+});
+
+test.describe('formatPlainNumber — 数值写成不带科学计数法的小数', () => {
+  const cases = [
+    [100, '100'], [-1234.5, '-1234.5'], [0.1, '0.1'], [1e-7, '0.0000001'], [-1.5e-7, '-0.00000015'], [1.2345e-10, '0.00000000012345'],
+    [1e21, '1000000000000000000000'], [-1.2345e21, '-1234500000000000000000'], [0, '0']
+  ];
+  for (const [input, expected] of cases) {
+    test(`${String(input)} → ${expected}`, () => {
+      assert.equal(formatPlainNumber(input), expected);
+      // 与原数值相等（不引入新的舍入）
+      assert.equal(Number(expected), input);
+    });
+  }
 });

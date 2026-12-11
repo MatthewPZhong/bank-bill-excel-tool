@@ -1,5 +1,30 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+const acorn = require('acorn');
+
+// v3.2.28：主进程 ADVANCED_MAPPING_FIELDS 的实际取值（只解析源码，不启动主进程），用于「个性化映射设置」排序用例
+function readMainAdvancedMappingFields() {
+  const source = fs.readFileSync(path.resolve(__dirname, '../../..', 'src/main.js'), 'utf8');
+  const constants = new Map();
+  let elements = null;
+  for (const node of acorn.parse(source, { ecmaVersion: 'latest' }).body) {
+    if (node.type !== 'VariableDeclaration') continue;
+    for (const declaration of node.declarations) {
+      if (declaration.id.type !== 'Identifier' || !declaration.init) continue;
+      if (declaration.init.type === 'Literal' && typeof declaration.init.value === 'string') constants.set(declaration.id.name, declaration.init.value);
+      if (declaration.id.name === 'ADVANCED_MAPPING_FIELDS') elements = declaration.init.elements;
+    }
+  }
+  if (!elements) throw new Error('main.js 中找不到 ADVANCED_MAPPING_FIELDS');
+  return elements.map((element) => {
+    if (element.type === 'Literal') return element.value;
+    if (!constants.has(element.name)) throw new Error(`main.js 中找不到常量 ${element.name}`);
+    return constants.get(element.name);
+  });
+}
+
 // 真实配置工厂/宿主/桥接，API 仅用可控 Promise，不读写真实账户或配置。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const tick = () => js('new Promise(resolve=>setTimeout(resolve,5))');
@@ -22,6 +47,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.api={app:{getInfo:()=>cfg.invoke('info',[],{accountMappingCount:1})},
         templates:{list:()=>cfg.invoke('refresh',[],cfg.templates),rename:payload=>cfg.invoke('rename',[payload],{status:'success',message:'重命名完成'}),
           importBundle:()=>cfg.invoke('import',[],{status:'success',message:'导入完成'}),deleteTemplate:id=>cfg.invoke('delete',[id],{status:'success'}),
+          exportBundle:selection=>cfg.invoke('export',[selection],{status:'success',message:'模板文件导出成功',filePath:'/导出/template-library.json'}),
           saveMappings:payload=>cfg.invoke('mappingSave',[payload],{status:'success',message:'映射保存完成'}),
           importChild:id=>cfg.invoke('importChild',[id],{status:'success',message:'已导入子模板「渠道 A-子模板-1」'}),
           saveAmountSplitRules:payload=>cfg.invoke('amount',[payload],{status:'success'}),saveBillSplitMappings:payload=>cfg.invoke('splitMapping',[payload],{status:'success'}),
@@ -42,7 +68,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.api.files={saveBalanceSeed:payload=>cfg.invoke('seed',[payload],{status:'success'}),completeBigAccountSelection:payload=>cfg.invoke('simpleSelection',[payload],{status:'success'}),
         importBalanceSeedFile:()=>cfg.invoke('balanceImport',[],{status:'cancelled'})};
       cfg.rules=[{targetField:'Credit Amount',conditionField:'Currency',conditionValue:'C',mappedField:'Amount',rowIndex:0},{targetField:'Debit Amount',conditionField:'Currency',conditionValue:'D',mappedField:'Amount',rowIndex:1}];
-      cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates});
+      cfg.services=ConfigurationServices.createConfigurationServices({templatesApi:cfg.api.templates,channelsApi:{list:()=>Promise.resolve(cfg.channels||null)}});
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
       cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
         scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
@@ -2175,7 +2201,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       advancedMappingFields:['按字段区分发生额'],mappings:cfg.featureMappings||[],billSplitMappings:cfg.featureSplitMappings||[]})).handle;
     cfg.overlay=cfg.top();void 0;`);
 
-  await test('字段筛选特征值：选中后出现「选择特征值」（默认空白），行内不再有【特征值管理】；「按字段区分发生额」下方为「特征值设置」【管理】；未选时不保存，选定后随映射提交', async () => {
+  await test('字段筛选特征值：选中后出现「选择特征值」（默认空白），行内不再有【特征值管理】；「个性化映射设置」第一行为「特征值设置」【管理】；未选时不保存，选定后随映射提交', async () => {
     await setup();
     await openFeatureMapping(`,featureFilters:${JSON.stringify([SERIAL, ORDER])}`);
     const options = await js(`['Remark','Currency','Balance'].map(field=>Array.from(cfg.row(field).querySelector('select').options).map(option=>option.value))`);
@@ -2183,10 +2209,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(options[1].includes(FEATURE), false);
     assert.equal(options[2].includes(FEATURE), false);
     assert.deepEqual(await js(`[cfg.fv('Remark').hidden,cfg.fvLabel('Remark').hidden]`), [true, true]);
-    // 「特征值设置」紧接「按字段区分发生额」，不是映射行，右侧【管理】始终显示
-    assert.deepEqual(await js(`(()=>{const row=cfg.settingRow();return {prev:row.previousElementSibling===cfg.row('按字段区分发生额'),text:row.cells[0].textContent.trim(),
+    // v3.2.28：这一组按名称字数排列，「特征值设置」（5 个字）是第一行；不是映射行，右侧【管理】始终显示
+    assert.deepEqual(await js(`(()=>{const row=cfg.settingRow();return {prev:row.previousElementSibling.textContent.trim(),text:row.cells[0].textContent.trim(),
       buttons:[...row.querySelectorAll('button')].map(button=>[button.textContent.trim(),button.hidden]),templateField:'templateField' in row.dataset};})()`),
-      { prev: true, text: '特征值设置', buttons: [['管理', false]], templateField: false });
+      { prev: '个性化映射设置', text: '特征值设置', buttons: [['管理', false]], templateField: false });
     await js(`cfg.pick('Remark','${FEATURE}');cfg.pick('Reference','${FEATURE}');`);
     assert.deepEqual(await js(`[cfg.fv('Remark').hidden,cfg.fvLabel('Remark').hidden,cfg.fv('Reference').hidden]`), [false, false, false]);
     assert.deepEqual(await js(`[cfg.fvLabel('Remark').textContent,cfg.fv('Remark').value]`), ['选择特征值', '']);
@@ -2942,6 +2968,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.19 映射关系管理：【保存】/【返回】、是/否 类映射行改勾选框、「个性化映射设置」、映射字段下拉框减半与弹窗收窄；
   // 币种补全输入（维护大账号、币种映射账号管理）夜间重叠修复。
   const ADVANCED_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号', '按字段区分发生额'];
+  // v3.2.28（spec changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.1、§4.2）：两处 Tips 的文案
+  const DATE_FORMAT_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
+  const NEGATIVE_AMOUNT_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
   const SPLIT_FIELDS = ['是否拆分/合并明细账单', '复用模块字段的映射关系'];
   const TOGGLE_FIELDS = ['按字段区分发生额', ...SPLIT_FIELDS];
   async function openToggleMapping(mappings = [], layoutOptions = null, extraTemplate = '') {
@@ -2984,10 +3013,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { text: '按字段区分发生额', select: false, checked: false, button: '维护发生额映射关系', hidden: true },
       { text: '拆分/合并明细账单', select: false, checked: false, button: '拆分/合并账单映射关系管理', hidden: true },
       { text: '复用模块字段的映射关系', select: false, checked: true, button: '拆分/合并账单映射关系设置', hidden: true }]);
-    // v3.2.22：「个性化映射设置」末行为「特征值设置」【管理】，紧接「按字段区分发生额」，在「账单拆分合并设置」之前
-    assert.deepEqual(await js(`(()=>{const row=cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]');
-      return [row.previousElementSibling===cfg.row('按字段区分发生额'),row.nextElementSibling.textContent.trim(),row.cells[0].textContent.trim(),row.querySelector('button').textContent.trim()];})()`),
-      [true, '账单拆分合并设置', '特征值设置', '管理']);
+    // v3.2.22：「个性化映射设置」里有「特征值设置」【管理】；v3.2.28：这一组按名称字数从少到多排列，之后仍是「账单拆分合并设置」
+    assert.deepEqual(await js(`(()=>{const rows=[...cfg.overlay.querySelectorAll('tbody tr')];const head=rows.findIndex(row=>row.textContent.trim()==='个性化映射设置');
+      const end=rows.findIndex((row,index)=>index>head&&row.classList.contains('mapping-section-row'));
+      const setting=cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]');
+      return {group:rows.slice(head+1,end).map(row=>(row.querySelector('.mapping-toggle-text')||row.cells[0]).textContent.trim()),next:rows[end].textContent.trim(),
+        setting:[setting.cells[0].textContent.trim(),setting.querySelector('button').textContent.trim()]};})()`),
+      { group: ['特征值设置', '存在特殊日期格式', '按字段区分发生额', '按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号'],
+        next: '账单拆分合并设置', setting: ['特征值设置', '管理'] });
     // 勾选按字段区分发生额 → 显示【维护发生额映射关系】，Credit / Debit / 按正负号 禁用；不复用 → 显示【拆分/合并账单映射关系设置】
     await js(`cfg.setToggle('按字段区分发生额',true);cfg.setToggle('复用模块字段的映射关系',false);`);
     assert.deepEqual(await js(`({amountBtn:cfg.toggleBtn('按字段区分发生额').hidden,reuseBtn:cfg.toggleBtn('复用模块字段的映射关系').hidden,
@@ -4101,11 +4134,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js('cfg.host.closeAll?.();');
   });
 
-  await test('日期格式：「个性化映射设置」第一行勾选框；勾选即弹窗选日在前 / 月在前，首次【取消】恢复不勾选；随映射【保存】提交，不是映射行', async () => {
+  await test('存在特殊日期格式：「个性化映射设置」里按字数排在「特征值设置」之后的勾选框；勾选即弹窗选日在前 / 月在前，首次【取消】恢复不勾选；随映射【保存】提交，不是映射行', async () => {
     await openDateFormatMapping();
+    // v3.2.28：行名改为「存在特殊日期格式」（8 个字，排在 5 个字的「特征值设置」之后、同为 8 个字的「按字段区分发生额」之前）
     assert.deepEqual(await js(`(()=>{const rows=[...cfg.overlay.querySelectorAll('tbody tr')];const head=rows.findIndex(row=>row.textContent.trim()==='个性化映射设置');
-      return {next:rows[head+1].dataset.role,text:rows[head+1].cells[0].textContent.trim(),after:rows[head+2].dataset.templateField};})()`),
-      { next: 'date-format', text: '日期格式', after: '按正负号拆分的发生额' });
+      return {first:rows[head+1].dataset.role,next:rows[head+2].dataset.role,text:rows[head+2].querySelector('.mapping-toggle-text').textContent.trim(),
+        tips:rows[head+2].querySelector('.title-tips').dataset.floatingTips,after:rows[head+3].dataset.templateField};})()`),
+      { first: 'feature-filter-setting', next: 'date-format', text: '存在特殊日期格式', tips: DATE_FORMAT_TIPS, after: '按字段区分发生额' });
     assert.deepEqual(await js('cfg.dateState()'), { checked: false, button: null, preview: null });
     // 勾选 → 立即弹窗，默认月在前；首次【取消】恢复不勾选
     await js(`cfg.setDate(true);cfg.dateDialog=cfg.top();void 0;`);
@@ -4243,21 +4278,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js('cfg.host.closeAll?.();');
   });
 
-  for (const theme of ['light', 'dark']) await test(`日期格式布局（${theme}）：勾选框与同组勾选行对齐，【设置】与预览同一行；弹窗控件同一行、说明在下拉框下方且正文无滚动条、【保存】在【取消】左侧`, async () => {
+  for (const theme of ['light', 'dark']) await test(`日期格式布局（${theme}）：Tips 图案在行名右上方、勾选框在图案右侧，【设置】与预览同一行；弹窗控件同一行、说明在下拉框下方且正文无滚动条、【保存】在【取消】左侧`, async () => {
     await openDateFormatMapping('MDY', { layoutOptions: { width: 1440, height: 900, theme, zoom: 1 } });
     await layout.settle();
     const rowGeometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
       const row=cfg.dateRow(),other=cfg.overlay.querySelector('tr[data-template-field="按字段区分发生额"]');
       const box=rect(cfg.dateBox()),text=rect(row.querySelector('.mapping-toggle-text')),button=rect(row.querySelector('.mapping-date-format-btn')),
-        preview=rect(row.querySelector('.mapping-date-format-preview')),otherButton=rect(other.querySelector('.mapping-toggle-checkbox'));
+        preview=rect(row.querySelector('.mapping-date-format-preview')),tips=rect(row.querySelector('.title-tips')),mark=rect(row.querySelector('.title-tips-mark'));
       const wrapper=cfg.overlay.querySelector('.mapping-wrapper');
-      return {boxRightOfText:box.left>text.right&&box.left-text.right<=12,
+      return {tipsUpperRightOfText:mark.left>=text.right-1&&mark.left-text.right<=8&&mark.top>=text.top-2&&middle(mark)<middle(text),
+        boxRightOfTips:box.left>tips.right&&box.left-tips.right<=12,
         editorOneLine:Math.abs(middle(button)-middle(preview))<=2&&preview.left>button.right,
         previewFull:row.querySelector('.mapping-date-format-preview').scrollWidth<=row.querySelector('.mapping-date-format-preview').clientWidth,
         textOneLine:text.height<=24,
         sameCellLeftAsOther:Math.abs(rect(row.cells[1]).left-rect(other.cells[1]).left)<=1,
-        noHorizontalOverflow:wrapper.scrollWidth<=wrapper.clientWidth};})()`);
-    assert.deepEqual(rowGeometry, { boxRightOfText: true, editorOneLine: true, previewFull: true, textOneLine: true, sameCellLeftAsOther: true, noHorizontalOverflow: true });
+        noHorizontalOverflow:wrapper.scrollWidth<=wrapper.clientWidth,
+        raw:{text:[text.left,text.top,text.right,text.bottom],mark:[mark.left,mark.top,mark.right,mark.bottom],tips:[tips.left,tips.right],box:[box.left,box.right]}};})()`);
+    const { raw, ...rowChecks } = rowGeometry;
+    assert.deepEqual(rowChecks, { tipsUpperRightOfText: true, boxRightOfTips: true, editorOneLine: true, previewFull: true, textOneLine: true, sameCellLeftAsOther: true, noHorizontalOverflow: true }, JSON.stringify(raw));
     await layout.evidence(`mapping-dialog-date-format-${theme}`, { geometry: rowGeometry });
     await js(`cfg.dateRow().querySelector('.mapping-date-format-btn').click();cfg.dateDialog=cfg.top();void 0;`);
     await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
@@ -4276,6 +4314,232 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         noVerticalScroll:body.scrollHeight<=body.clientHeight+1};})()`);
     assert.deepEqual(geometry, { visible: true, rowOneLine: true, hintBelowRow: true, saveLeftOfCancel: true, insideCard: true, selectTextFits: true, noHorizontalOverflow: true, noVerticalScroll: true });
     await layout.evidence(`date-format-dialog-${theme}`, { geometry });
+  });
+
+  // ---------------------------------------------------------------------------
+  // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md）
+  // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板文件先选渠道与模板（D6）
+  const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
+  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '按正负号拆分的发生额',
+    '根据发生额做映射的户名', '根据发生额做映射的账户号', '优先识读文件名/sheet名'];
+  // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
+  const PREPROCESS_FIELDS = ['过滤账单', '重复账单过滤', '跨 Sheet 回填'];
+  async function openPersonalizedMapping({ advanced = MAIN_ADVANCED_FIELDS, mappings = [], layoutOptions = null } = {}) {
+    await setup(layoutOptions);
+    await js(`cfg.tpl={id:9,name:'招商银行-上海',headers:['交易日期','金额','币种','附言','对手户名']};
+      cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.tpl,
+        targetFields:['BillDate','Credit Amount','Debit Amount','Balance','MerchantId','Currency','Remark',...${JSON.stringify(PREPROCESS_FIELDS)},...${JSON.stringify(advanced)},...${JSON.stringify(SPLIT_FIELDS)}],
+        preprocessFields:${JSON.stringify(PREPROCESS_FIELDS)},
+        advancedMappingFields:${JSON.stringify(advanced)},billSplitGroupFields:${JSON.stringify(SPLIT_FIELDS)},mappings:${JSON.stringify(mappings)}})).handle;
+      cfg.overlay=cfg.top();cfg.wrapper=cfg.overlay.querySelector('.mapping-wrapper');
+      cfg.rowName=row=>(row.querySelector('.mapping-toggle-text')||row.cells[0]).textContent.trim();
+      cfg.group=()=>{const rows=[...cfg.overlay.querySelectorAll('tbody tr')];const head=rows.findIndex(row=>row.textContent.trim()==='个性化映射设置');
+        const end=rows.findIndex((row,index)=>index>head&&row.classList.contains('mapping-section-row'));return rows.slice(head+1,end<0?rows.length:end);};
+      cfg.negRow=()=>cfg.overlay.querySelector('tr[data-template-field="发生额存在负数"]');
+      cfg.negBox=()=>cfg.negRow().querySelector('.mapping-toggle-checkbox');
+      cfg.setNeg=checked=>{const box=cfg.negBox();box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.savedNegative=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings.filter(m=>m.templateField==='发生额存在负数').map(m=>m.mappedField));
+      void 0;`);
+  }
+
+  await test('个性化映射设置：主进程的六个高级字段与两行设置按名称字数从少到多排列，字数相同保持原先后；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
+    assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式'].includes(name)).sort());
+    await openPersonalizedMapping();
+    const names = await js('cfg.group().map(cfg.rowName)');
+    assert.deepEqual(names, PERSONALIZED_ORDER);
+    const lengths = names.map(name => Array.from(name).length);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 10, 11, 12, 14]);
+    // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
+    await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
+    assert.deepEqual(await js(`cfg.group().filter(row=>!row.classList.contains('mapping-row-balance-hidden')).map(cfg.rowName)`), ['存在特殊日期格式']);
+    await openPersonalizedMapping({ advanced: MAIN_ADVANCED_FIELDS.filter(field => field !== '按字段区分发生额') });
+    assert.equal(await js(`Boolean(cfg.overlay.querySelector('tr[data-role="feature-filter-setting"]'))`), false);
+    assert.deepEqual(await js('cfg.group().map(cfg.rowName)'), PERSONALIZED_ORDER.filter(name => !['特征值设置', '按字段区分发生额'].includes(name)));
+  });
+
+  await test('发生额存在负数：勾选行带 Tips（说明不在行内文字里），默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
+    await openPersonalizedMapping();
+    assert.deepEqual(await js(`(()=>{const row=cfg.negRow(),tips=row.querySelector('.title-tips');
+      return {name:cfg.rowName(row),checked:cfg.negBox().checked,tips:tips.dataset.floatingTips,inLabel:tips.parentElement.classList.contains('mapping-toggle-label'),
+        bubbleInRow:Boolean(row.querySelector('.title-tips-bubble')),textHasTips:row.textContent.includes('一笔退票'),
+        values:[cfg.negBox().dataset.checkedValue,cfg.negBox().dataset.uncheckedValue],button:Boolean(row.querySelector('.mapping-field-editor button'))};})()`),
+      { name: '发生额存在负数', checked: false, tips: NEGATIVE_AMOUNT_TIPS, inLabel: true, bubbleInRow: false, textHasTips: false, values: ['是', ''], button: false });
+    await js(`cfg.setNeg(true);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedNegative()'), [['是']]);
+    await openPersonalizedMapping({ mappings: [{ templateField: '发生额存在负数', mappedField: '是', mappedFields: [] }] });
+    assert.equal(await js('cfg.negBox().checked'), true);
+    await js(`cfg.setNeg(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedNegative()'), [['']]);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`个性化映射设置的 Tips（${theme}）：行名单行、图案在行名右上方；悬停时说明浮在弹窗上、不出视口、不撑大滚动区域且只有一个；靠底时朝上；滚轮与按下鼠标收起；点图案不勾选、不打开子窗口`, async () => {
+    await openPersonalizedMapping({ layoutOptions: { width: 1440, height: 900, theme, zoom: 1 } });
+    await layout.settle();
+    const DATE_MARK = 'tr[data-role="date-format"] .title-tips-mark';
+    const NEG_MARK = 'tr[data-template-field="发生额存在负数"] .title-tips-mark';
+    const rowGeometry = await js(`[cfg.overlay.querySelector('tr[data-role="date-format"]'),cfg.negRow()].map(row=>{const rect=element=>element.getBoundingClientRect();
+      const text=rect(row.querySelector('.mapping-toggle-text')),mark=rect(row.querySelector('.title-tips-mark')),box=rect(row.querySelector('.mapping-toggle-checkbox'));
+      return {textOneLine:text.height<=24,markUpperRight:mark.left>=text.right-1&&mark.left-text.right<=8&&(mark.top+mark.bottom)/2<(text.top+text.bottom)/2,boxRightOfMark:box.left>mark.right};})`);
+    assert.deepEqual(rowGeometry, [{ textOneLine: true, markUpperRight: true, boxRightOfMark: true }, { textOneLine: true, markUpperRight: true, boxRightOfMark: true }]);
+    const before = await js('({height:cfg.wrapper.scrollHeight,width:cfg.wrapper.scrollWidth})');
+    const bubbleState = () => js(`(()=>{const bubbles=[...document.querySelectorAll('.title-tips-floating')];const bubble=bubbles[0];
+      if(!bubble)return {count:0};const rect=bubble.getBoundingClientRect();
+      return {count:bubbles.length,parentIsOverlay:bubble.parentElement===cfg.overlay,position:getComputedStyle(bubble).position,text:bubble.textContent,
+        inViewport:rect.left>=0&&rect.top>=0&&rect.right<=innerWidth&&rect.bottom<=innerHeight,scroll:{height:cfg.wrapper.scrollHeight,width:cfg.wrapper.scrollWidth},
+        rect:[rect.left,rect.top,rect.right,rect.bottom].map(Math.round)};})()`);
+    const markRect = selector => js(`(()=>{const rect=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return [rect.left,rect.top,rect.right,rect.bottom].map(Math.round);})()`);
+    // 这一行滚到表格中部，悬停「存在特殊日期格式」的图案：说明在图案下方
+    await js(`cfg.overlay.querySelector('tr[data-role="date-format"]').scrollIntoView({block:'center'});void 0;`); await layout.settle();
+    await layout.hover(DATE_MARK);
+    const dateBubble = await bubbleState();
+    const dateMark = await markRect(DATE_MARK);
+    const { rect: dateRect, ...dateChecks } = dateBubble;
+    assert.deepEqual(dateChecks, { count: 1, parentIsOverlay: true, position: 'fixed', text: DATE_FORMAT_TIPS, inViewport: true, scroll: before });
+    assert.ok(dateRect[1] >= dateMark[3], `说明应在图案下方：${JSON.stringify({ bubble: dateRect, mark: dateMark })}`);
+    await layout.evidence(`personalized-mapping-tips-${theme}`, { dateBubble, dateMark, rowGeometry });
+    // 移到「发生额存在负数」的图案：仍只有一个说明，换成这一行的文字
+    await layout.hover(NEG_MARK);
+    const { rect: _negRect, ...negChecks } = await bubbleState();
+    assert.deepEqual(negChecks, { count: 1, parentIsOverlay: true, position: 'fixed', text: NEGATIVE_AMOUNT_TIPS, inViewport: true, scroll: before });
+    // 滚动到这一行贴近表格底部，再悬停：下方放不下时说明在图案上方
+    await js(`cfg.negRow().scrollIntoView({block:'end'});void 0;`); await layout.settle();
+    assert.equal((await bubbleState()).count, 0);
+    await layout.hover(NEG_MARK);
+    const upBubble = await bubbleState();
+    const upMark = await markRect(NEG_MARK);
+    const viewportHeight = await js('innerHeight');
+    assert.ok(upMark[3] + 8 + (upBubble.rect[3] - upBubble.rect[1]) > viewportHeight - 12, `用例需要图案贴近窗口底部：${JSON.stringify({ mark: upMark, bubble: upBubble.rect, viewportHeight })}`);
+    assert.equal(upBubble.count, 1);
+    assert.equal(upBubble.inViewport, true);
+    assert.ok(upBubble.rect[3] <= upMark[1], `说明应在图案上方：${JSON.stringify({ bubble: upBubble.rect, mark: upMark })}`);
+    await layout.evidence(`personalized-mapping-tips-up-${theme}`, { upBubble, upMark });
+    // 滚轮收起（向上滚，指针下方换成「特征值设置」等不带 Tips 的行）
+    await layout.wheel(NEG_MARK, 120);
+    assert.equal((await bubbleState()).count, 0);
+    // 点图案：按下鼠标即收起，不勾选，也不打开【日期格式】子窗口
+    await js(`cfg.overlay.querySelector('tr[data-role="date-format"]').scrollIntoView({block:'center'});void 0;`); await layout.settle();
+    await layout.click(DATE_MARK);
+    await layout.click(NEG_MARK);
+    assert.deepEqual(await js(`({count:document.querySelectorAll('.title-tips-floating').length,date:cfg.overlay.querySelector('tr[data-role="date-format"] .mapping-toggle-checkbox').checked,
+      negative:cfg.negBox().checked,top:cfg.handle.isTop()})`), { count: 0, date: false, negative: false, top: true });
+  });
+
+  // 导出模板文件：渠道 A（子模板 3、4）、空渠道 B、普通模板 1、2
+  async function openBundleExport({ longName = false } = {}) {
+    await js(`cfg.templates=[{id:1,name:${JSON.stringify(longName ? '跨境收款-香港汇丰银行-美元结算主账户-2026年度对账专用模板（含手续费拆分与退票冲正）' : '模板 A')},headers:['Currency']},
+        {id:2,name:'模板 B',headers:['Currency'],templateType:'balance'},
+        {id:3,name:'渠道 A-子模板-1',headers:['Currency'],channelId:7,channelName:'渠道 A'},
+        {id:4,name:'渠道 A-子模板-2',headers:['Currency'],channelId:7,channelName:'渠道 A',templateType:'detail-balance'}];
+      cfg.channels=[{id:7,name:'渠道 A',templateCount:2},{id:8,name:'渠道 B',templateCount:0}];void 0;`);
+    await js('cfg.services.refreshTemplates().then(()=>true)');
+    await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;
+      cfg.top().querySelector('[data-action="export-bundle"]').click();
+      cfg.handle=cfg.host.getTop();cfg.overlay=cfg.top();
+      cfg.box=(role,id)=>cfg.overlay.querySelector('input[data-role="'+role+'"][data-id="'+id+'"]');
+      cfg.selectAll=cfg.overlay.querySelector('[data-role="select-all"]');cfg.exportBtn=cfg.overlay.querySelector('[data-action="confirm-export"]');
+      cfg.state=()=>({all:[cfg.selectAll.checked,cfg.selectAll.indeterminate],channels:[7,8].map(id=>[cfg.box('channel',id).checked,cfg.box('channel',id).indeterminate]),
+        templates:[3,4,1,2].map(id=>cfg.box('template',id).checked),exportDisabled:cfg.exportBtn.disabled});
+      cfg.exports=()=>cfg.calls.filter(call=>call.name==='export').map(call=>call.args[0]);
+      void 0;`);
+  }
+
+  await test('导出模板文件：按渠道分组的勾选表默认全选、渠道收起；渠道三态、表头全选；全不选时【导出】不可用，只勾空渠道也能导出', async () => {
+    await setup();
+    await openBundleExport();
+    assert.deepEqual(await js(`({title:cfg.overlay.querySelector('.dialog-title').textContent.trim(),
+      head:[...cfg.overlay.querySelectorAll('thead th')].map(th=>th.textContent.trim()),
+      rows:[...cfg.overlay.querySelectorAll('tbody tr')].map(row=>[row.className,row.cells[1].textContent.replace(/\\s+/g,' ').trim(),row.cells[2].textContent.trim(),row.style.display]),
+      buttons:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim())})`), {
+      title: '导出模板文件', head: ['', '渠道 / 模板名称', '模板类型'],
+      rows: [['template-channel-row', '▶ 渠道 A', '', ''], ['template-child-row', '└ 渠道 A-子模板-1', '明细账单', 'none'], ['template-child-row', '└ 渠道 A-子模板-2', '明细+余额账单', 'none'],
+        ['template-channel-row', '▶ 渠道 B', '', ''], ['', '模板 A', '明细账单', ''], ['', '模板 B', '余额账单', '']],
+      buttons: ['导出', '取消'] });
+    // 有子模板的渠道：箭头是可聚焦的原生按钮（键盘可展开），带展开状态与名称；空渠道的箭头只作占位
+    assert.deepEqual(await js(`[...cfg.overlay.querySelectorAll('.template-channel-row .template-toggle-btn')].map(el=>[el.tagName,el.getAttribute('aria-expanded'),el.getAttribute('aria-label')])`),
+      [['BUTTON', 'false', '展开渠道 渠道 A'], ['SPAN', null, null]]);
+    await js(`cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').focus();`);
+    assert.equal(await js(`document.activeElement === cfg.overlay.querySelector('.template-channel-row .template-toggle-btn')`), true);
+    await js(`cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').click();`);
+    assert.deepEqual(await js(`[...cfg.overlay.querySelectorAll('.template-child-row')].map(row=>row.style.display)`), ['', '']);
+    assert.deepEqual(await js(`[cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').getAttribute('aria-expanded'),cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').getAttribute('aria-label')]`),
+      ['true', '收起渠道 渠道 A']);
+    assert.deepEqual(await js('cfg.state()'), { all: [true, false], channels: [[true, false], [true, false]], templates: [true, true, true, true], exportDisabled: false });
+    // 取消一个子模板：渠道 A 与表头半选
+    await js(`cfg.box('template',3).click();`);
+    assert.deepEqual(await js('cfg.state()'), { all: [false, true], channels: [[false, true], [true, false]], templates: [false, true, true, true], exportDisabled: false });
+    // 点半选的渠道：整组勾选
+    await js(`cfg.box('channel',7).click();`);
+    assert.deepEqual(await js('cfg.state()'), { all: [true, false], channels: [[true, false], [true, false]], templates: [true, true, true, true], exportDisabled: false });
+    // 表头取消：全不选，【导出】不可用，点击也不提交
+    await js(`cfg.selectAll.click();`);
+    assert.deepEqual(await js('cfg.state()'), { all: [false, false], channels: [[false, false], [false, false]], templates: [false, false, false, false], exportDisabled: true });
+    await js(`cfg.exportBtn.click();cfg.exportBtn.dispatchEvent(new Event('click'));`); await tick();
+    assert.deepEqual(await js('cfg.exports()'), []);
+    // 只勾空渠道 B
+    await js(`cfg.box('channel',8).click();`);
+    assert.deepEqual(await js('cfg.state()'), { all: [false, true], channels: [[false, false], [true, false]], templates: [false, false, false, false], exportDisabled: false });
+    await js(`cfg.exportBtn.click();`); await tick();
+    assert.deepEqual(await js('cfg.exports()'), [{ templateIds: [], channelIds: [8] }]);
+  });
+
+  await test('导出模板文件：提交所选模板与整组勾选的渠道；导出中不可关闭、不重复提交；取消保存窗口时保留本窗口与勾选；失败与 IPC 断开弹提示后回到本窗口；成功后关闭并提示', async () => {
+    await setup();
+    await openBundleExport();
+    await js(`cfg.write=cfg.defer();cfg.next.export=cfg.write;cfg.exportBtn.click();cfg.exportBtn.dispatchEvent(new Event('click'));void 0;`);
+    assert.deepEqual(await js('cfg.exports()'), [{ templateIds: [3, 4, 1, 2], channelIds: [7, 8] }]);
+    assert.equal(await js('cfg.handle.close().status'), 'blocked');
+    assert.equal(await js(`[...cfg.overlay.querySelectorAll('.modal-card input, .modal-card button')].every(element=>element.disabled)`), true);
+    await js(`cfg.write.resolve({status:'cancelled'});`); await tick();
+    assert.equal(await js('cfg.handle.isTop()&&!cfg.exportBtn.disabled&&!cfg.selectAll.disabled'), true);
+    assert.deepEqual(await js('cfg.feedback'), []);
+    // 只选渠道 A 的子模板 4 与普通模板 B：渠道 A 半选，不算整组
+    await js(`cfg.selectAll.click();cfg.box('template',4).click();cfg.box('template',2).click();
+      cfg.next.export={status:'error',message:'所选的渠道或模板已不存在，请重新打开导出窗口后再选择'};cfg.exportBtn.click();`); await tick();
+    assert.deepEqual(await js('cfg.exports()[1]'), { templateIds: [4, 2], channelIds: [] });
+    assert.match(await js('cfg.top().textContent'), /所选的渠道或模板已不存在/);
+    await js('cfg.host.closeTop();');
+    assert.equal(await js('cfg.handle.isTop()'), true);
+    assert.deepEqual(await js('cfg.state()'), { all: [false, true], channels: [[false, true], [false, false]], templates: [false, true, false, true], exportDisabled: false });
+    await js(`cfg.write=cfg.defer();cfg.next.export=cfg.write;cfg.exportBtn.click();cfg.write.reject(new Error('IPC 断开'));`); await tick();
+    assert.match(await js('cfg.top().textContent'), /IPC 断开/);
+    await js('cfg.host.closeTop();');
+    assert.deepEqual(await js('cfg.errors'), []);
+    await js(`cfg.exportBtn.click();`); await tick();
+    assert.equal(await js('cfg.handle.isOpen()'), false);
+    assert.equal(await js('cfg.manager.isTop()'), true);
+    assert.deepEqual(await js(`cfg.feedback.map(entry=>entry.slice(0,2))`), [['所选的渠道或模板已不存在，请重新打开导出窗口后再选择', 'error'], ['IPC 断开', 'error'], ['模板文件导出成功', 'success']]);
+  });
+
+  await test('导出模板文件：没有任何模板与渠道时显示「暂无模板」，【导出】不可用', async () => {
+    await setup();
+    await js(`cfg.templates=[];cfg.services.applyPreviewTemplates([]);
+      cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="export-bundle"]').click();
+      cfg.overlay=cfg.top();void 0;`);
+    assert.deepEqual(await js(`({rows:[...cfg.overlay.querySelectorAll('tbody tr')].map(row=>row.textContent.trim()),all:cfg.overlay.querySelector('[data-role="select-all"]').checked,
+      disabled:cfg.overlay.querySelector('[data-action="confirm-export"]').disabled})`), { rows: ['暂无模板'], all: false, disabled: true });
+  });
+
+  for (const theme of ['light', 'dark']) await test(`导出模板文件布局（${theme}）：卡片在窗口内；长模板名在名称列内换行、不挤占类型列；勾选框成一列；【导出】在【取消】左侧`, async () => {
+    await setup({ width: 1440, height: 900, theme, zoom: 1 });
+    await openBundleExport({ longName: true });
+    await js(`cfg.overlay.querySelector('.template-channel-row .template-toggle-btn').click();`);
+    await layout.settle();
+    const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect();const card=rect(cfg.overlay.querySelector('.modal-card'));
+      const wrapper=cfg.overlay.querySelector('.table-wrapper');const longRow=cfg.box('template',1).closest('tr');
+      const name=longRow.cells[1],type=longRow.cells[2];const boxes=[cfg.selectAll,...cfg.overlay.querySelectorAll('tbody input[type="checkbox"]')].map(rect);
+      const exportRect=rect(cfg.exportBtn),cancelRect=rect(cfg.overlay.querySelector('[data-action="cancel-export"]'));
+      return {insideViewport:card.left>=0&&card.top>=0&&card.right<=innerWidth&&card.bottom<=innerHeight,
+        noHorizontalOverflow:wrapper.scrollWidth<=wrapper.clientWidth,
+        longNameWraps:rect(name).height>rect(cfg.box('template',2).closest('tr').cells[1]).height&&name.scrollWidth<=name.clientWidth&&rect(name).right<=rect(type).left+1,
+        typeOneLine:rect(type).height<=rect(name).height&&type.scrollWidth<=type.clientWidth,
+        checkboxColumn:boxes.every(box=>Math.abs(box.left-boxes[0].left)<=1),
+        exportLeftOfCancel:exportRect.right<=cancelRect.left&&Math.abs(exportRect.top-cancelRect.top)<=1,
+        width:Math.round(card.width)};})()`);
+    const { width, ...checks } = geometry;
+    assert.deepEqual(checks, { insideViewport: true, noHorizontalOverflow: true, longNameWraps: true, typeOneLine: true, checkboxColumn: true, exportLeftOfCancel: true });
+    assert.equal(width, 640);
+    await layout.evidence(`template-bundle-export-${theme}`, { geometry });
   });
 
 };

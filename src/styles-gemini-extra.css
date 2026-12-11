@@ -101,6 +101,10 @@
 .title-tips.title-tips-inline { vertical-align: 0.3em; margin-left: 0.25em; }
 .title-tips-inline .title-tips-mark { width: 1.6em; height: 0.8em; }
 .title-tips-inline .title-tips-bubble { font-weight: 400; }
+/* v3.2.28：可滚动表格里的 Tips（映射关系管理的勾选行）：说明挂到弹窗遮罩层上，按图案位置定位（configuration.js bindFloatingTips） */
+.title-tips-bubble.title-tips-floating { position: fixed; top: auto; left: auto; opacity: 1; transition: none; }
+/* 勾选行的 label 是 inline-flex（gap 8px、垂直居中）：抵消间距并顶对齐，图案贴在文字右上方 */
+.mapping-toggle-label > .title-tips { align-self: flex-start; margin-left: calc(0.25em - 8px); }
 .dialog-header-checkboxes {
   display: flex; align-items: center; gap: 16px;
   margin-left: 16px;
@@ -252,6 +256,26 @@ td .muted { color: var(--muted); }
 .big-account-footer-left { display: flex; gap: 8px; }
 /* 模板管理底栏：左侧【余额管理】（v3.2.24 起为「设置 → 余额管理」的快捷入口），右侧导入/导出；余额管理提示行与分页 */
 .template-manager-bundle-right { display: flex; gap: 10px; }
+/* v3.2.28：导出模板文件——勾选列定宽，名称列可换行（长模板名不撑破弹窗），模板类型列定宽 */
+.template-bundle-export-card { width: min(100%, 640px); }
+.template-bundle-export-table { table-layout: fixed; }
+.template-bundle-export-table .template-bundle-export-check-cell { width: 56px; padding-right: 0; }
+.template-bundle-export-table th:nth-child(3),
+.template-bundle-export-table td:nth-child(3) { width: 150px; }
+.template-bundle-export-table .template-bundle-export-check-cell .new-account-checkbox { margin: 0; vertical-align: middle; }
+.template-bundle-export-name-cell { overflow-wrap: anywhere; }
+/* 渠道行的展开按钮：外观同模板管理的箭头，可用键盘聚焦 */
+.template-bundle-export-toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  white-space: pre; /* 保留箭头后的空格（按钮末尾的空格默认不显示） */
+  cursor: pointer;
+}
+.template-bundle-export-toggle:focus-visible { outline: 2px solid var(--accent, #8a6d3b); outline-offset: 2px; border-radius: 2px; }
 .balance-seed-hint {
   flex: 0 0 auto;
   color: var(--muted);

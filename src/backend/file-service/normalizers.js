@@ -172,6 +172,137 @@ function hasEffectiveAmount(rawValue) {
   return numericValue !== null && numericValue !== 0;
 }
 
+// v3.2.28「发生额存在负数」（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §3.2 D4、D5）。
+//   认的负数写法：数值单元格的负数；文本开头的负号（半角 -、全角 －、数学负号 −，如 -1,234.56）；整格用半角或全角括号
+//   括起的金额（(100)、（1,234.56））。负号后、括号里只能是金额本身，前面可带货币符号 $ ¥ ￥ € £（-$1,000、(¥100)）：
+//   - 整数部分不带千分位，或按千分位分组：每组 3 位（1,234,567），也认印度式分组（1,23,456：最后一组 3 位、前面各组 2 位）；
+//     分组有歧义的（12,34 可能是 12.34）不认；
+//   - 可带小数，也认省略整数部分的小数（.50）与末尾的小数点（100.）。
+//   带其他文字或符号的（-100 DR、-100元、(-100)、-1E+3）不认（代码审查第 1、2 轮）。
+//   去掉负号 / 括号后金额为 0 或没有数字的（-、-0.00、(0)）不算。尾随负号（100-）、其他横线开头的写法同样不认。
+//   不认的写法照旧按 sanitizeAmountValue 处理。
+const NEGATIVE_AMOUNT_LEADING_SIGN_PATTERN = /^[-－−]\s*/;
+const NEGATIVE_AMOUNT_PARENTHESES_PATTERN = /^[(（]\s*([^()（）]*?)\s*[)）]$/;
+const NEGATIVE_AMOUNT_BODY_PATTERN = new RegExp(
+  '^[$¥￥€£]?\\s*(?:(?:\\d+|\\d{1,3}(?:[,，]\\d{3})+|\\d{1,2}(?:[,，]\\d{2})+[,，]\\d{3})(?:\\.\\d*)?|\\.\\d+)$'
+);
+// 负数另一侧可以算作「空」的写法（其余清洗后为空或 0 的写法无法确认，见 classifyNegativeAmountCounterpart）：
+//   只有横线（-、--、—）；完整的金额为 0 的写法（0、0.00、0.、.0、$0.00、-0.00、(0)、0,00、0,000.00）。
+//   只按字符组成判断会把 0..0、0.0.0 这类损坏的值也当成 0（代码审查第 3 轮 P2），这里要求整数部分是 0（至多一组逗号分隔的 0），
+//   至多一个小数点
+const NEGATIVE_AMOUNT_COUNTERPART_DASH_PATTERN = /^[-－−–—]+$/;
+const NEGATIVE_AMOUNT_ZERO_BODY = '[$¥￥€£]?\\s*(?:0+(?:[,，]0+)?(?:\\.0*)?|\\.0+)';
+const NEGATIVE_AMOUNT_COUNTERPART_ZERO_PATTERN = new RegExp(
+  `^(?:[+\\-－−]?\\s*${NEGATIVE_AMOUNT_ZERO_BODY}|[(（]\\s*${NEGATIVE_AMOUNT_ZERO_BODY}\\s*[)）])$`
+);
+
+// 金额文本按 sanitizeAmountValue 清洗后再去掉末尾的小数点（100. → 100），得到 parseNumericValue 能解析的写法
+function canonicalAmountText(value) {
+  const sanitized = sanitizeAmountValue(value);
+  return sanitized.endsWith('.') ? sanitized.slice(0, -1) : sanitized;
+}
+
+// 整格是完整的金额为 0 的写法（见 NEGATIVE_AMOUNT_COUNTERPART_ZERO_PATTERN；只有横线的不算）
+function isZeroAmountText(value) {
+  return typeof value === 'string' && NEGATIVE_AMOUNT_COUNTERPART_ZERO_PATTERN.test(normalizeCell(value));
+}
+
+// 数值的十进制写法：String() 对极大、极小的数值用科学计数法（-0.0000001 写成 -1e-7，再按金额清洗会变成 17），这里按同一组
+//   有效数字移动小数点写成普通小数（0.0000001），不引入新的舍入（代码审查第 1 轮 P1）
+function formatPlainNumber(value) {
+  const text = String(value);
+  const match = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/i.exec(text);
+  if (!match) return text;
+  const [, sign, integerDigits, fractionDigits = '', exponentText] = match;
+  const digits = `${integerDigits}${fractionDigits}`;
+  const pointIndex = integerDigits.length + Number(exponentText);
+  let plain;
+  if (pointIndex <= 0) plain = `0.${'0'.repeat(-pointIndex)}${digits}`;
+  else if (pointIndex >= digits.length) plain = `${digits}${'0'.repeat(pointIndex - digits.length)}`;
+  else plain = `${digits.slice(0, pointIndex)}.${digits.slice(pointIndex)}`;
+  return `${sign}${plain}`;
+}
+
+// 是负数时返回去掉负号 / 括号、货币符号与千分位后的金额（1234.50；.50 写成 0.50、100. 写成 100；数值单元格写成不带
+//   科学计数法的小数），否则返回 null。返回值是下游 parseNumericValue 能解析的写法（代码审查第 2 轮 P1：原样返回 100. 时
+//   下游解析不出数值，户名不跟随转换后的方向、拆分行被当成 0 去掉）
+function readNegativeAmount(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value < 0 ? formatPlainNumber(-value) : null;
+  }
+  const text = normalizeCell(value);
+  let unsigned = null;
+  if (NEGATIVE_AMOUNT_LEADING_SIGN_PATTERN.test(text)) {
+    unsigned = text.replace(NEGATIVE_AMOUNT_LEADING_SIGN_PATTERN, '');
+  } else {
+    const match = text.match(NEGATIVE_AMOUNT_PARENTHESES_PATTERN);
+    if (match) unsigned = match[1];
+  }
+  if (unsigned === null || !NEGATIVE_AMOUNT_BODY_PATTERN.test(unsigned)) return null;
+  const amount = canonicalAmountText(unsigned);
+  return amount && !isZeroOrBlankAmount(amount) ? amount : null;
+}
+
+// 负数另一侧的值：'blank'（空白、只有横线、金额为 0）、'amount'（不为 0 的金额，两侧都有值）、'unreadable'（值无法确认，
+//   不能据此决定收支方向，代码审查第 1、2 轮）：
+//   - 清洗后为空或 0、却不是空白、横线或金额为 0 的写法（#N/A、#DIV/0!、N/A、/、$、+、..、0.00 DR）；
+//   - 读成空白或 0、按调用方的核对其实无法确认的（isUnverified：Excel 错误值、没有缓存结果的公式等，见 file-service.js
+//     isNegativeAmountCounterpartUnverified；只在读成空白或 0 时调用）
+function classifyNegativeAmountCounterpart(value, isUnverified) {
+  const verifiedBlank = () => (typeof isUnverified === 'function' && isUnverified() ? 'unreadable' : 'blank');
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'unreadable';
+    return value === 0 ? verifiedBlank() : 'amount';
+  }
+  const text = normalizeCell(value);
+  if (text === '') return verifiedBlank();
+  if (!isZeroOrBlankAmount(canonicalAmountText(text))) return 'amount';
+  return NEGATIVE_AMOUNT_COUNTERPART_DASH_PATTERN.test(text) || NEGATIVE_AMOUNT_COUNTERPART_ZERO_PATTERN.test(text)
+    ? verifiedBlank()
+    : 'unreadable';
+}
+
+// 一行的 Credit / Debit 原值：只有一侧是负数、另一侧为空或 0 时，两侧互换并去掉负号（Debit=-100、Credit 空 →
+//   Credit=100、Debit 空）。不转换时 conflict 说明原因：'both'——两侧都有值（含两侧都是负数），由生成时按「同时有值」处理
+//   （合并账单的子行由调用方在求净额前报出）；'unreadable'——另一侧的值无法确认，由调用方报错。
+//   judged：判定用的取值（默认同原值）。网页表格等由读取库从文本推断数值的文件按单元格原文判定（见 file-service.js
+//   negativeAmountJudgedCell）；转换后的金额取判定值去掉负号的部分，不转换时原值不变。
+//   creditUnverified / debitUnverified：见 classifyNegativeAmountCounterpart，只在该侧是负数的另一侧且读成空白或 0 时调用。
+//   creditSourceUnverified / debitSourceUnverified：负数那一侧的取值能否确认（取值时跳过的格是没有缓存结果的公式等，计算后
+//   可能取到别的金额），只在即将换边时对负数一侧调用，返回 true 时按无法确认处理（代码审查第 4 轮 P1）
+function convertNegativeAmountPair(creditRaw, debitRaw, {
+  creditJudged = creditRaw,
+  debitJudged = debitRaw,
+  creditUnverified,
+  debitUnverified,
+  creditSourceUnverified,
+  debitSourceUnverified
+} = {}) {
+  const creditAmount = readNegativeAmount(creditJudged);
+  const debitAmount = readNegativeAmount(debitJudged);
+  if (creditAmount === null && debitAmount === null) return { creditRaw, debitRaw, converted: false, conflict: null };
+  // 两侧都有值时由生成时按「同时有值」报错；导出取值有一侧为空或 0 时（网页表格按原文把 0E+2 判为金额、读取库读成 0）
+  //   报不出，会静默保留原方向，按无法确认报错
+  const bothConflict = () => (
+    isZeroOrBlankAmount(sanitizeAmountValue(creditRaw)) || isZeroOrBlankAmount(sanitizeAmountValue(debitRaw)) ? 'unreadable' : 'both'
+  );
+  if (creditAmount !== null && debitAmount !== null) return { creditRaw, debitRaw, converted: false, conflict: bothConflict() };
+  const counterpart = creditAmount !== null
+    ? classifyNegativeAmountCounterpart(debitJudged, debitUnverified)
+    : classifyNegativeAmountCounterpart(creditJudged, creditUnverified);
+  if (counterpart === 'amount') return { creditRaw, debitRaw, converted: false, conflict: bothConflict() };
+  if (counterpart === 'unreadable') return { creditRaw, debitRaw, converted: false, conflict: 'unreadable' };
+  const sourceUnverified = creditAmount !== null ? creditSourceUnverified : debitSourceUnverified;
+  if (typeof sourceUnverified === 'function' && sourceUnverified()) {
+    return { creditRaw, debitRaw, converted: false, conflict: 'unreadable' };
+  }
+  // 换到负数原来那一侧的空或 0 同样写成下游能解析的写法（0. → 0），否则生成时按「同时有值」报错（代码审查第 3 轮 P2）
+  const settled = (value) => (typeof value === 'number' ? value : canonicalAmountText(value));
+  return creditAmount !== null
+    ? { creditRaw: settled(debitRaw), debitRaw: creditAmount, converted: true, conflict: null }
+    : { creditRaw: debitAmount, debitRaw: settled(creditRaw), converted: true, conflict: null };
+}
+
 function normalizeCurrencyAlias(value) {
   return normalizeCell(value)
     .toLowerCase()
@@ -770,11 +901,15 @@ function matchAmountSplitConditionValue(rawSourceCell, conditionValue) {
 module.exports = {
   buildNormalizedDateResult,
   calculateEndingBalanceFromAmounts,
+  classifyNegativeAmountCounterpart,
   compileRegexLiteral,
+  convertNegativeAmountPair,
   extractCurrencyAliases,
+  formatPlainNumber,
   hasEffectiveAmount,
   inferDateCellFormat,
   isDetailExportAmountRow,
+  isZeroAmountText,
   isZeroOrBlankAmount,
   verifyStatementEndingBalance,
   isRegexLiteral,
@@ -784,6 +919,7 @@ module.exports = {
   normalizeDateExportValue,
   parseDateValue,
   parseNumericValue,
+  readNegativeAmount,
   resolveCurrencyValue,
   roundAmount,
   roundAmountHighPrecision,
