@@ -160,6 +160,7 @@ test.describe('toolbox-format number-date', () => {
     assert.equal(gregorianTupleToExcelSerial('1900-01-01T00:00:00Z'), '1');
     assert.equal(gregorianTupleToExcelSerial('1900-02-28T00:00:00-05:00'), '59');
     assert.equal(gregorianTupleToExcelSerial('1900-03-01T12:00:00-08:00'), '61.5');
+    assert.equal(gregorianTupleToExcelSerial('1900-03-01T12:00:00+01:00'), '61.5');
     assert.equal(
       gregorianTupleToExcelSerial('2026-07-29T08:30:00Z'),
       gregorianTupleToExcelSerial('2026-07-29T08:30:00-04:00')

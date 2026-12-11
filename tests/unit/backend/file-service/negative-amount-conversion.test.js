@@ -667,3 +667,119 @@ test('合计行：认出负数但没有转换（另一侧无法确认、负数�
   }, SPLIT_COLUMNS);
   assert.deepEqual(split.on, { rows: [['USD', '20', '']], flagged: [2] });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// release/v3.2.28 审查第 1 轮：判断规则是否命中的条件格、拼接取值里读成 0 的公式、网页表格的特征值
+// ---------------------------------------------------------------------------------------------------------------------
+test('按字段区分发生额：另一侧规则的条件格是没有缓存结果的公式时报错；条件格真正空白照常转换；分隔符文本里 + / - 标志不误报', (t) => {
+  const dir = createTempDir(t);
+  const header = ['日期', '币种', '收入', '支出', '收入标志', '支出标志'];
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    amountSplitByField: {
+      enabled: true,
+      rules: [
+        { conditionField: '收入标志', conditionValue: '2', mappedField: '收入', targetField: 'Credit Amount' },
+        { conditionField: '支出标志', conditionValue: 'Y', mappedField: '支出', targetField: 'Debit Amount' }
+      ]
+    }
+  };
+  // 收入标志 =1+1 没有缓存结果（读成空白，收入规则按未命中）：计算后为 2，收入 80 与支出两侧都有金额，不能把支出换过来
+  const uncached = writeXlsx(dir, 'condition-uncached.xlsx', [header, ['2026-11-01', 'USD', 80, -100, null, 'Y']], (sheet) => {
+    sheet.E2 = { t: 'n', f: '1+1' };
+  });
+  const result = buildBoth(uncached, params);
+  assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(result.on.message, /第 2 行$/);
+  assert.deepEqual(result.off.rows, [['', '-100']], '不勾选时数值单元格保留负号（现状）');
+  const blank = writeXlsx(dir, 'condition-blank.xlsx', [header, ['2026-11-01', 'USD', 80, -100, null, 'Y']]);
+  assert.deepEqual(buildBoth(blank, params).on, { rows: [['100', '']], flagged: [2] });
+
+  const csvPath = path.join(dir, 'signs.csv');
+  fs.writeFileSync(csvPath, ['日期,币种,金额,借贷', '2026-11-01,USD,-100,-', '2026-11-01,USD,30,+'].join('\n'), 'utf8');
+  const signs = buildBoth(csvPath, {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    amountSplitByField: {
+      enabled: true,
+      rules: [
+        { conditionField: '借贷', conditionValue: '+', mappedField: '金额', targetField: 'Credit Amount' },
+        { conditionField: '借贷', conditionValue: '-', mappedField: '金额', targetField: 'Debit Amount' }
+      ]
+    }
+  });
+  assert.deepEqual(signs.on, { rows: [['100', ''], ['30', '']], flagged: [2] });
+});
+
+test('拆分行的按字段区分发生额：另一侧规则的条件格是没有缓存结果的公式时同样报错', (t) => {
+  const dir = createTempDir(t);
+  const header = ['日期', '币种', '交易金额', '收入', '方向', '收入标志'];
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    expectedSourceHeaders: header,
+    billSplitMerge: billSplitMerge({
+      billSplitRows: [splitRow(1)],
+      billSplitAmountRules: [
+        { targetField: 'Credit Amount', conditionField: '收入标志', conditionValue: '2', mappedField: '收入' },
+        { targetField: 'Debit Amount', conditionField: '方向', conditionValue: '支', mappedField: '交易金额' }
+      ]
+    })
+  };
+  const uncached = writeXlsx(dir, 'split-condition-uncached.xlsx', [header, ['2026-11-01', 'USD', -100, 80, '支', null]], (sheet) => {
+    sheet.F2 = { t: 'n', f: '1+1' };
+  });
+  const result = buildBoth(uncached, params, SPLIT_COLUMNS);
+  assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(result.on.message, /第 2 行$/);
+  const blank = writeXlsx(dir, 'split-condition-blank.xlsx', [header, ['2026-11-01', 'USD', -100, 80, '支', null]]);
+  assert.deepEqual(buildBoth(blank, params, SPLIT_COLUMNS).on, { rows: [['USD', '100', '']], flagged: [2] });
+});
+
+test('拼接取值：参与拼接的格是没有缓存结果、第一遍读成 0 的公式时报错，不按 -12.0 换边', (t) => {
+  const dir = createTempDir(t);
+  const cell = (type, value) => `<Cell><Data ss:Type="${type}">${value}</Data></Cell>`;
+  const write = (name, tail) => {
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, [
+      '<?xml version="1.0"?>',
+      '<?mso-application progid="Excel.Sheet"?>',
+      '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
+      '<Worksheet ss:Name="Sheet1"><Table>',
+      `<Row>${['日期', '币种', '收入', '支出整数', '支出小数'].map((header) => cell('String', header)).join('')}</Row>`,
+      `<Row>${cell('String', '2026-11-01')}${cell('String', 'USD')}${cell('String', '')}${cell('String', '-12.')}${tail}</Row>`,
+      '</Table></Worksheet></Workbook>'
+    ].join('\n'), 'utf8');
+    return filePath;
+  };
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': ['支出整数', '支出小数'] }
+  };
+  const uncached = buildBoth(write('concat-uncached.xls', '<Cell ss:Formula="=20+5"><Data ss:Type="Number"></Data></Cell>'), params);
+  assert.equal(uncached.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(uncached.on.message, /第 2 行$/);
+  // 缓存了结果 25：按 -12.25 转成收入
+  const cached = buildBoth(write('concat-cached.xls', '<Cell ss:Formula="=20+5"><Data ss:Type="Number">25</Data></Cell>'), params);
+  assert.deepEqual(cached.on.rows.map(([credit, debit]) => [normalizeAmount(credit), debit]), [['12.25', '']]);
+});
+
+test('网页表格 .xls：发生额映射用特征值时按单元格原文取特征值判定负数（-$12,34 不满足「长度 5」），与 CSV 相同', (t) => {
+  const dir = createTempDir(t);
+  const rows = [['日期', '币种', '收入', '支出'], ['20261101', 'USD', '', '-$12,34'], ['20261101', 'USD', '', '-1234']];
+  const params = {
+    ...DIRECT,
+    mappingByField: { ...DIRECT.mappingByField, 'Debit Amount': '__FEATURE_FILTER__:f1' },
+    featureFilters: { f1: { id: 'f1', name: '金额', sourceField: '支出', separator: '', length: 5 } }
+  };
+  const html = buildBoth(writeHtmlXls(dir, 'feature.xls', rows), params);
+  const csvPath = path.join(dir, 'feature.csv');
+  fs.writeFileSync(csvPath, rows.map((row) => row.map((cell) => (/[",]/.test(cell) ? `"${cell}"` : cell)).join(',')).join('\n'), 'utf8');
+  const csv = buildBoth(csvPath, params);
+  assert.equal(html.on.error, undefined, html.on.message);
+  // 只有第 3 行（原文 -1234，长度 5）转成收入
+  assert.deepEqual(html.on.flagged, [3]);
+  assert.deepEqual(csv.on.flagged, [3]);
+  assert.deepEqual(html.on.rows[1].map(normalizeAmount), ['1234', '']);
+});

@@ -631,6 +631,11 @@ function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
   const cell = bankRow[sourceField];
   const value = extractRefundFeatureValue(cell, featureValue);
   if (value === '') return [];
+  // 🔴 银行取值单元格读到的是数值（SheetJS 原值）时，补零格式的显示原文已丢（显示 0012345678，读入 12345678）。
+  //   「包含」比对、以及截取 / 拆分出来的特征值都依赖显示原文：入金字段 `REF-12345678/W` 包含读入值，却不一定包含显示值；
+  //   从第 N 位截取时位置整体错开。这两种情况无从确认，这条银行行不参与本层（release/v3.2.28 审查第 1 轮 P1）。
+  //   「等于」且取整格时仍按下面的数值写法护栏判断。
+  if (typeof cell === 'number' && (operator === '包含' || value !== normalizeCellValue(cell))) return [];
   const deps = Array.isArray(depositRows) ? depositRows : [];
   if (bankCellNumericReadAmbiguous(cell, deps, depositField)) return [];
   const context = { sourceField, value, depositField, operator, name: featureValue.name };

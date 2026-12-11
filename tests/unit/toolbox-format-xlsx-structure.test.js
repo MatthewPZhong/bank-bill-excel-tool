@@ -623,7 +623,8 @@ test('t=d 日历合法但超 Excel 范围时保留原词法并进入文本降级
   const rawValues = [
     '1899-12-31',
     '0001-02-28T12:30:00Z',
-    '10000-01-01T23:59:59-08:00'
+    '10000-01-01T23:59:59-08:00',
+    '10000-01-01T23:59:59+01:00'
   ];
   const cellsXml = rawValues
     .map((rawValue, index) => (
@@ -653,7 +654,7 @@ test('t=d 日历合法但超 Excel 范围时保留原词法并进入文本降级
   );
   assert.deepEqual(
     warningSummary.warningSamples.map((warning) => warning.cellRef),
-    ['A1', 'B1', 'C1']
+    ['A1', 'B1', 'C1', 'D1']
   );
 });
 

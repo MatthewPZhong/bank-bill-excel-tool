@@ -51,11 +51,12 @@ test('未导入时没有元数据与账户行；整份替换写入元数据与�
 
 test('渠道去重排除空值并按中文排序；按渠道计数与分页', () => {
   const db = setup();
-  repo.replaceSnapshot(db, payload([['SCB', '1'], ['花旗', '2'], ['SCB', '3'], ['', '4'], ['SCB', '5']]));
-  assert.deepEqual(repo.listChannels(db), [{ channel: '花旗', rowCount: 1 }, { channel: 'SCB', rowCount: 3 }]);
+  // 「甲」「乙」按拼音甲在前，按笔画或码点乙在前：能区分是否按简体中文排序
+  repo.replaceSnapshot(db, payload([['SCB-乙', '1'], ['SCB-甲', '2'], ['SCB-乙', '3'], ['', '4'], ['SCB-乙', '5']]));
+  assert.deepEqual(repo.listChannels(db), [{ channel: 'SCB-甲', rowCount: 1 }, { channel: 'SCB-乙', rowCount: 3 }]);
   assert.equal(repo.countRows(db), 5);
-  assert.equal(repo.countRows(db, { channel: 'SCB' }), 3);
-  assert.deepEqual(repo.listRows(db, { channel: 'SCB', offset: 1, limit: 1 }).map((row) => row.values[1]), ['3']);
+  assert.equal(repo.countRows(db, { channel: 'SCB-乙' }), 3);
+  assert.deepEqual(repo.listRows(db, { channel: 'SCB-乙', offset: 1, limit: 1 }).map((row) => row.values[1]), ['3']);
   assert.deepEqual(repo.listRows(db, { offset: 3, limit: 10 }).map((row) => row.values[1]), ['4', '5']);
 });
 

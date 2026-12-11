@@ -250,6 +250,26 @@ describe('命中与回填', () => {
     assert.equal(text.backfillRows[0]._bridgeDepositBizId, 'BIZ-PAD');
   });
 
+  test('fail-closed：银行取值单元格读到数值时，「包含」与截取后的特征值都无法确认显示原文，这条银行行不参与本层', () => {
+    // 显示 0012345678、读入 12345678：入金 REF-12345678/W 包含读入值，显示值却对应 REF-0012345678/A 那笔
+    const contains = enabled({ operator: '包含' }, { featureValues: [{ ...FEATURE, partialStart: 1 }] });
+    const deposits = () => [deposit('BIZ-PAD', 'PAY-PAD', 'REF-0012345678/A'), deposit('BIZ-1', 'PAY-1', 'REF-12345678/W')];
+    const miss = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 12345678 })], [refund('R1', 'PAY-1')], deposits(), contains);
+    assert.equal(miss.backfillRows.length, 0);
+    assert.deepEqual(miss, runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 12345678 })], [refund('R1', 'PAY-1')], deposits(), {}),
+      '与未勾选结果相同');
+    // 同一取值写在文本单元格里（原文可信）：照常命中
+    const text = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': '12345678' })], [refund('R1', 'PAY-1')], deposits(), contains);
+    assert.equal(text.backfillRows.length, 1);
+    // 「等于」从第 3 位截取：数值单元格不参与，文本单元格照常命中
+    const sliced = enabled({}, { featureValues: [{ ...FEATURE, partialStart: 3 }] });
+    const sliceDeposits = () => [deposit('BIZ-1', 'PAY-1', '345678')];
+    assert.equal(runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 12345678 })], [refund('R1', 'PAY-1')], sliceDeposits(), sliced)
+      .backfillRows.length, 0);
+    assert.equal(runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': '12345678' })], [refund('R1', 'PAY-1')], sliceDeposits(), sliced)
+      .backfillRows.length, 1);
+  });
+
   test('命中详情：取值超过 1000 个字符时截断并注明（整份回填文件不因一格超长写不出来），Excel 写不进的字符换成 [U+XXXX]', () => {
     const longValue = 'A'.repeat(16400);
     const options = enabled({}, { featureValues: [{ ...FEATURE, partialStart: 1 }] });

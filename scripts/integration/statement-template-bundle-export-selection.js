@@ -336,13 +336,16 @@ function readBundle(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
+// 按码点排序（不用 localeCompare：「一」「二」的先后随运行环境的语言变化，中文环境会把正确的包判为失败）
+const byName = (left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
+
 function summarizeBundle(bundle) {
   return {
     bundleVersion: bundle.bundleVersion,
     templates: bundle.templates.map((entry) => [entry.name, entry.channelName || '', (entry.accountMappings || []).map((mapping) => mapping.bankAccountId)])
-      .sort((left, right) => left[0].localeCompare(right[0])),
+      .sort(byName),
     channels: bundle.channels.map((channel) => [channel.name, channel.accountMappings.map((mapping) => `${mapping.bankAccountId}→${mapping.clearingAccountId}`)])
-      .sort((left, right) => left[0].localeCompare(right[0]))
+      .sort(byName)
   };
 }
 
