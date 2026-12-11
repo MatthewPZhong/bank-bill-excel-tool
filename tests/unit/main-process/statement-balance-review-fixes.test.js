@@ -65,7 +65,7 @@ function balanceColumn(rows) {
 function derive(rows, { mode = 'statement', balanceAdjustments = [], seeds = [] } = {}) {
   return deriveBalanceRecords({
     detailRows: [DETAIL_HEADER.slice(), ...rows.map((row) => row.slice())],
-    templateName: '中行-上海',
+    templateName: 'CITI-GB',
     balanceTemplateFields: BALANCE_FIELDS,
     mode,
     balanceAdjustments,

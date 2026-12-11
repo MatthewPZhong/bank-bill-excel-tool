@@ -492,7 +492,7 @@ function runWorkbookScenario(context, state) {
   });
   writeBalanceWorkbook({
     templateFilePath: context.balanceTemplatePath,
-    records: [['CHB', 'HK', 'USD', 'SELF_INPUT_001', '2026-03-09', '', '', 456.78, '']],
+    records: [['CHB', 'AU', 'USD', 'SELF_INPUT_001', '2026-03-09', '', '', 456.78, '']],
     outputFilePath: context.balanceOutputPath
   });
 
@@ -609,7 +609,7 @@ function runLoggingScenario(context) {
         currency: 'HKD',
         billDate: '2026-01-31',
         endBalance: 88.66,
-        templateName: 'LegacyBank-HK',
+        templateName: 'LegacyBank-AU',
         updatedAt: '2026-03-11T00:00:00.000Z'
       }
     ], null, 2),
@@ -707,65 +707,65 @@ function runMonthlyBalanceScenario() {
     // 构建 DB + 模板
     const db = new AppDatabase(path.join(root, 'app.sqlite'));
     db.init();
-    const t1 = db.upsertTemplate({ name: '中行-北京', sourceFileName: 'a.xlsx', headers: ['h'] });
-    const t2 = db.upsertTemplate({ name: '建行-上海', sourceFileName: 'b.xlsx', headers: ['h'] });
-    const t3 = db.upsertTemplate({ name: '工行-深圳', sourceFileName: 'c.xlsx', headers: ['h'] });
+    const t1 = db.upsertTemplate({ name: 'CITI-LU', sourceFileName: 'a.xlsx', headers: ['h'] });
+    const t2 = db.upsertTemplate({ name: 'HSBC-GB', sourceFileName: 'b.xlsx', headers: ['h'] });
+    const t3 = db.upsertTemplate({ name: 'DB-SG', sourceFileName: 'c.xlsx', headers: ['h'] });
 
     // 构造渠道（v3.2.15 取代主/子模板）— 验证 Q5 "普通模板" 不包含渠道下的模板
-    const tParent = db.upsertTemplate({ name: '招商', sourceFileName: 'p.xlsx', headers: ['h'] });
+    const tParent = db.upsertTemplate({ name: 'SCB', sourceFileName: 'p.xlsx', headers: ['h'] });
     const created = db.saveMappings(tParent.id, [], [], [], undefined, null, { channelAssignment: { mode: 'create' } });
-    const tChild = db.upsertTemplate({ name: '招商-北京', sourceFileName: 'ch.xlsx', headers: ['h'] });
+    const tChild = db.upsertTemplate({ name: 'SCB-LU', sourceFileName: 'ch.xlsx', headers: ['h'] });
     db.saveMappings(tChild.id, [], [], [], undefined, null, {
       channelAssignment: { mode: 'join', channelId: created.channelAssignment.channelId }
     });
 
     // 3 模板 × 2 大账号 × 2 币种 = 12 组合；另加 1 个自有账号（验证 Q6）
     db.saveMappings(t1.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-      { merchantId: 'BOC_CLIENT_1', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'BOC_CLIENT_1', currency: 'USD', accountNature: 'client' },
-      { merchantId: 'BOC_CLIENT_2', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'BOC_CLIENT_2', currency: 'USD', accountNature: 'client' },
-      { merchantId: 'BOC_OWN_1', currency: 'CNY', accountNature: 'own' }
+      { merchantId: 'CITI_CLIENT_1', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'CITI_CLIENT_1', currency: 'USD', accountNature: 'client' },
+      { merchantId: 'CITI_CLIENT_2', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'CITI_CLIENT_2', currency: 'USD', accountNature: 'client' },
+      { merchantId: 'CITI_OWN_1', currency: 'CNY', accountNature: 'own' }
     ]);
     db.saveMappings(t2.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-      { merchantId: 'CCB_CLIENT_1', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'CCB_CLIENT_1', currency: 'USD', accountNature: 'client' },
-      { merchantId: 'CCB_CLIENT_2', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'CCB_CLIENT_2', currency: 'USD', accountNature: 'client' }
+      { merchantId: 'HSBC_CLIENT_1', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'HSBC_CLIENT_1', currency: 'USD', accountNature: 'client' },
+      { merchantId: 'HSBC_CLIENT_2', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'HSBC_CLIENT_2', currency: 'USD', accountNature: 'client' }
     ]);
     db.saveMappings(t3.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-      { merchantId: 'ICBC_CLIENT_1', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'ICBC_CLIENT_1', currency: 'USD', accountNature: 'client' },
-      { merchantId: 'ICBC_CLIENT_2', currency: 'CNY', accountNature: 'client' },
-      { merchantId: 'ICBC_CLIENT_2', currency: 'USD', accountNature: 'client' }
+      { merchantId: 'DB_CLIENT_1', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'DB_CLIENT_1', currency: 'USD', accountNature: 'client' },
+      { merchantId: 'DB_CLIENT_2', currency: 'CNY', accountNature: 'client' },
+      { merchantId: 'DB_CLIENT_2', currency: 'USD', accountNature: 'client' }
     ]);
 
     // 构造 seeds：每账号每币种在 2026-03-31 都有精确记录；1 个 USD 账号仅有未来 seed；1 个账号完全无 seed
-    writeBalanceSeedRecords(root, '中行', [
-      { merchantId: 'BOC_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 1000.01, templateName: '中行-北京', updatedAt: '' },
-      { merchantId: 'BOC_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 100.01, templateName: '中行-北京', updatedAt: '' },
-      { merchantId: 'BOC_CLIENT_2', currency: 'CNY', billDate: '2026-02-28', endBalance: 900.00, templateName: '中行-北京', updatedAt: '' }, // 兜底
-      { merchantId: 'BOC_CLIENT_2', currency: 'USD', billDate: '2026-04-30', endBalance: 500.00, templateName: '中行-北京', updatedAt: '' }, // 未来 → 排除
-      { merchantId: 'BOC_OWN_1', currency: 'CNY', billDate: '2026-03-15', endBalance: 77.77, templateName: '中行-北京', updatedAt: '' } // 自有兜底
+    writeBalanceSeedRecords(root, 'CITI', [
+      { merchantId: 'CITI_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 1000.01, templateName: 'CITI-LU', updatedAt: '' },
+      { merchantId: 'CITI_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 100.01, templateName: 'CITI-LU', updatedAt: '' },
+      { merchantId: 'CITI_CLIENT_2', currency: 'CNY', billDate: '2026-02-28', endBalance: 900.00, templateName: 'CITI-LU', updatedAt: '' }, // 兜底
+      { merchantId: 'CITI_CLIENT_2', currency: 'USD', billDate: '2026-04-30', endBalance: 500.00, templateName: 'CITI-LU', updatedAt: '' }, // 未来 → 排除
+      { merchantId: 'CITI_OWN_1', currency: 'CNY', billDate: '2026-03-15', endBalance: 77.77, templateName: 'CITI-LU', updatedAt: '' } // 自有兜底
     ]);
-    writeBalanceSeedRecords(root, '建行', [
-      { merchantId: 'CCB_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 2000.00, templateName: '建行-上海', updatedAt: '' },
-      { merchantId: 'CCB_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 200.00, templateName: '建行-上海', updatedAt: '' },
-      { merchantId: 'CCB_CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 2500.00, templateName: '建行-上海', updatedAt: '' },
-      { merchantId: 'CCB_CLIENT_2', currency: 'USD', billDate: '2026-03-31', endBalance: 250.00, templateName: '建行-上海', updatedAt: '' }
+    writeBalanceSeedRecords(root, 'HSBC', [
+      { merchantId: 'HSBC_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 2000.00, templateName: 'HSBC-GB', updatedAt: '' },
+      { merchantId: 'HSBC_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 200.00, templateName: 'HSBC-GB', updatedAt: '' },
+      { merchantId: 'HSBC_CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 2500.00, templateName: 'HSBC-GB', updatedAt: '' },
+      { merchantId: 'HSBC_CLIENT_2', currency: 'USD', billDate: '2026-03-31', endBalance: 250.00, templateName: 'HSBC-GB', updatedAt: '' }
     ]);
-    writeBalanceSeedRecords(root, '工行', [
-      { merchantId: 'ICBC_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 3000.00, templateName: '工行-深圳', updatedAt: '' },
-      { merchantId: 'ICBC_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 300.00, templateName: '工行-深圳', updatedAt: '' },
-      { merchantId: 'ICBC_CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 3500.00, templateName: '工行-深圳', updatedAt: '' }
-      // ICBC_CLIENT_2/USD 完全无 seed → 跳过
+    writeBalanceSeedRecords(root, 'DB', [
+      { merchantId: 'DB_CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 3000.00, templateName: 'DB-SG', updatedAt: '' },
+      { merchantId: 'DB_CLIENT_1', currency: 'USD', billDate: '2026-03-31', endBalance: 300.00, templateName: 'DB-SG', updatedAt: '' },
+      { merchantId: 'DB_CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 3500.00, templateName: 'DB-SG', updatedAt: '' }
+      // DB_CLIENT_2/USD 完全无 seed → 跳过
     ]);
 
     // -----------------------------------------------------------------------
-    // 场景 1（P0-10 对应）：全部银行渠道 × 2026-03 → 中行 4 + 建行 4 + 工行 3 = 11 条；自有账号未计入 client 场景外应被包含
-    // 中行：BOC_CLIENT_1/CNY+USD（exact）= 2；BOC_CLIENT_2/CNY（兜底 2026-02-28）= 1；BOC_CLIENT_2/USD 未来排除 = 0；BOC_OWN_1/CNY（兜底）= 1 → 4
-    // 建行：4 条 exact
-    // 工行：3 条 exact（ICBC_CLIENT_2/USD 无 seed → 排除）
+    // 场景 1（P0-10 对应）：全部银行渠道 × 2026-03 → CITI 4 + HSBC 4 + DB 3 = 11 条；自有账号未计入 client 场景外应被包含
+    // CITI：CITI_CLIENT_1/CNY+USD（exact）= 2；CITI_CLIENT_2/CNY（兜底 2026-02-28）= 1；CITI_CLIENT_2/USD 未来排除 = 0；CITI_OWN_1/CNY（兜底）= 1 → 4
+    // HSBC：4 条 exact
+    // DB：3 条 exact（DB_CLIENT_2/USD 无 seed → 排除）
     // 合计 11 条；templates 只有 3 个普通模板（主模板 + 子模板不参与）
     const r1 = assembleMonthlyBalance({
       templateScope: ALL_BANKS_TEMPLATE_SCOPE,
@@ -775,66 +775,66 @@ function runMonthlyBalanceScenario() {
     assert.strictEqual(r1.records.length, 11, `场景1 全部银行渠道 → 期望 11 条，实际 ${r1.records.length}`);
     assert.strictEqual(r1.templates.length, 3, `场景1 普通模板 → 期望 3，实际 ${r1.templates.length}`);
     assert(
-      !r1.templates.some((t) => t.name === '招商' || t.name === '招商-北京'),
+      !r1.templates.some((t) => t.name === 'SCB' || t.name === 'SCB-LU'),
       '场景1 主模板/子模板 不应出现'
     );
     // Q6 自有账号出现在 R1 records
     assert(
-      r1.records.some((r) => r.merchantId === 'BOC_OWN_1'),
-      '场景1 自有账号 BOC_OWN_1 应出现（§3.1 R1 唯一放行）'
+      r1.records.some((r) => r.merchantId === 'CITI_OWN_1'),
+      '场景1 自有账号 CITI_OWN_1 应出现（§3.1 R1 唯一放行）'
     );
 
     // -----------------------------------------------------------------------
     // 场景 2（P0-4 对应）：单模板 × 2026-03 某账号在月末恰好有记录 → exact
     const r2 = assembleMonthlyBalance({
-      templateScope: '建行-上海',
+      templateScope: 'HSBC-GB',
       year: 2026, month: 3,
       db, storageRoot: root
     });
-    assert.strictEqual(r2.records.length, 4, `场景2 建行-上海 2026-03 → 期望 4 条，实际 ${r2.records.length}`);
-    const ccbC1CNY = r2.records.find((r) => r.merchantId === 'CCB_CLIENT_1' && r.currency === 'CNY');
-    assert(ccbC1CNY, '场景2 CCB_CLIENT_1/CNY 应存在');
-    assert.strictEqual(ccbC1CNY.billDate, '2026-03-31', '场景2 exact → billDate 应为 2026-03-31');
-    assert.strictEqual(ccbC1CNY.endBalance, 2000.00, '场景2 endBalance 应为 2000.00');
-    assert.strictEqual(ccbC1CNY.pickReason, 'exact');
+    assert.strictEqual(r2.records.length, 4, `场景2 HSBC-GB 2026-03 → 期望 4 条，实际 ${r2.records.length}`);
+    const hsbcC1CNY = r2.records.find((r) => r.merchantId === 'HSBC_CLIENT_1' && r.currency === 'CNY');
+    assert(hsbcC1CNY, '场景2 HSBC_CLIENT_1/CNY 应存在');
+    assert.strictEqual(hsbcC1CNY.billDate, '2026-03-31', '场景2 exact → billDate 应为 2026-03-31');
+    assert.strictEqual(hsbcC1CNY.endBalance, 2000.00, '场景2 endBalance 应为 2000.00');
+    assert.strictEqual(hsbcC1CNY.pickReason, 'exact');
 
     // -----------------------------------------------------------------------
     // 场景 3（P0-5 对应）：单模板 × 2026-03 某账号仅有 2026-02-28 → 兜底
-    // 中行-北京 BOC_CLIENT_2/CNY 仅有 2026-02-28
+    // CITI-LU CITI_CLIENT_2/CNY 仅有 2026-02-28
     // v2.0.0 反转：billDate 统一为月末日（targetLastDay）；endBalance 仍是 chosen.endBalance；pickReason 仍区分 exact/fallback
     const r3 = assembleMonthlyBalance({
-      templateScope: '中行-北京',
+      templateScope: 'CITI-LU',
       year: 2026, month: 3,
       db, storageRoot: root
     });
-    const bocC2CNY = r3.records.find((r) => r.merchantId === 'BOC_CLIENT_2' && r.currency === 'CNY');
-    assert(bocC2CNY, '场景3 BOC_CLIENT_2/CNY 应存在');
-    assert.strictEqual(bocC2CNY.billDate, '2026-03-31', '场景3 兜底 → billDate 仍为月末日 2026-03-31（v2.0.0 反转：不再用 seed 实际日期 2026-02-28）');
-    assert.strictEqual(bocC2CNY.endBalance, 900.00, '场景3 endBalance 应为 900.00（仍是 2026-02-28 那条 seed 的余额）');
-    assert.strictEqual(bocC2CNY.pickReason, 'fallback');
+    const citiC2CNY = r3.records.find((r) => r.merchantId === 'CITI_CLIENT_2' && r.currency === 'CNY');
+    assert(citiC2CNY, '场景3 CITI_CLIENT_2/CNY 应存在');
+    assert.strictEqual(citiC2CNY.billDate, '2026-03-31', '场景3 兜底 → billDate 仍为月末日 2026-03-31（v2.0.0 反转：不再用 seed 实际日期 2026-02-28）');
+    assert.strictEqual(citiC2CNY.endBalance, 900.00, '场景3 endBalance 应为 900.00（仍是 2026-02-28 那条 seed 的余额）');
+    assert.strictEqual(citiC2CNY.pickReason, 'fallback');
 
     // -----------------------------------------------------------------------
     // 场景 4（P0-6 对应）：某账号所有 seeds 都 > 月末 → 不出现
-    // 中行-北京 BOC_CLIENT_2/USD 只有 2026-04-30
-    const bocC2USD = r3.records.find((r) => r.merchantId === 'BOC_CLIENT_2' && r.currency === 'USD');
-    assert.strictEqual(bocC2USD, undefined, '场景4 BOC_CLIENT_2/USD 全部 billDate > 月末 → 不应出现在 records');
+    // CITI-LU CITI_CLIENT_2/USD 只有 2026-04-30
+    const citiC2USD = r3.records.find((r) => r.merchantId === 'CITI_CLIENT_2' && r.currency === 'USD');
+    assert.strictEqual(citiC2USD, undefined, '场景4 CITI_CLIENT_2/USD 全部 billDate > 月末 → 不应出现在 records');
     const missingC2USD = r3.stats.missingAccounts.find(
-      (m) => m.merchantId === 'BOC_CLIENT_2' && m.currency === 'USD'
+      (m) => m.merchantId === 'CITI_CLIENT_2' && m.currency === 'USD'
     );
     assert(missingC2USD, '场景4 应记入 missingAccounts');
     assert.strictEqual(missingC2USD.reason, 'no-candidates');
 
     // -----------------------------------------------------------------------
     // 场景 5：某账号完全无 seeds → 不出现
-    // 工行-深圳 ICBC_CLIENT_2/USD 完全无 seed
+    // DB-SG DB_CLIENT_2/USD 完全无 seed
     const r4 = assembleMonthlyBalance({
-      templateScope: '工行-深圳',
+      templateScope: 'DB-SG',
       year: 2026, month: 3,
       db, storageRoot: root
     });
-    const icbcC2USD = r4.records.find((r) => r.merchantId === 'ICBC_CLIENT_2' && r.currency === 'USD');
-    assert.strictEqual(icbcC2USD, undefined, '场景5 ICBC_CLIENT_2/USD 无 seed → 不应出现');
-    assert.strictEqual(r4.records.length, 3, `场景5 工行-深圳 → 期望 3 条（排除无 seed 的 USD），实际 ${r4.records.length}`);
+    const dbC2USD = r4.records.find((r) => r.merchantId === 'DB_CLIENT_2' && r.currency === 'USD');
+    assert.strictEqual(dbC2USD, undefined, '场景5 DB_CLIENT_2/USD 无 seed → 不应出现');
+    assert.strictEqual(r4.records.length, 3, `场景5 DB-SG → 期望 3 条（排除无 seed 的 USD），实际 ${r4.records.length}`);
 
     // -----------------------------------------------------------------------
     // 场景 6（P0-7 对应）：空输入 — 所有大账号无 seed / 未来 seed
@@ -863,12 +863,12 @@ function runMonthlyBalanceScenario() {
     // -----------------------------------------------------------------------
     // 场景 7（P0-11 对应）：自有账号有 seeds → 出现在 R1 导出（Q6 唯一放行）
     const r6 = assembleMonthlyBalance({
-      templateScope: '中行-北京',
+      templateScope: 'CITI-LU',
       year: 2026, month: 3,
       db, storageRoot: root
     });
-    const ownInResult = r6.records.find((r) => r.merchantId === 'BOC_OWN_1');
-    assert(ownInResult, '场景7 自有账号 BOC_OWN_1 应出现在 R1 records');
+    const ownInResult = r6.records.find((r) => r.merchantId === 'CITI_OWN_1');
+    assert(ownInResult, '场景7 自有账号 CITI_OWN_1 应出现在 R1 records');
     // v2.0.0 反转：billDate 统一为月末日 2026-03-31（不再用 seed 实际日期 2026-03-15）；endBalance 仍是 77.77
     assert.strictEqual(ownInResult.billDate, '2026-03-31');
     assert.strictEqual(ownInResult.endBalance, 77.77);
@@ -878,12 +878,12 @@ function runMonthlyBalanceScenario() {
     assert.strictEqual(rows.length, r6.records.length);
     assert.strictEqual(rows[0].length, 6);
     // 随机抽查一行字段位置
-    const bocOwnRow = rows.find((row) => row[2] === 'BOC_OWN_1');
-    assert(bocOwnRow);
-    assert.strictEqual(bocOwnRow[0], '中行'); // 银行名称
-    assert.strictEqual(bocOwnRow[1], '北京'); // 所在地
-    assert.strictEqual(bocOwnRow[3], 'CNY'); // 币种
-    assert.strictEqual(bocOwnRow[5], 77.77); // 期末余额
+    const citiOwnRow = rows.find((row) => row[2] === 'CITI_OWN_1');
+    assert(citiOwnRow);
+    assert.strictEqual(citiOwnRow[0], 'CITI'); // 银行名称
+    assert.strictEqual(citiOwnRow[1], 'LU'); // 所在地
+    assert.strictEqual(citiOwnRow[3], 'CNY'); // 币种
+    assert.strictEqual(citiOwnRow[5], 77.77); // 期末余额
 
     db.db.close();
   } finally {

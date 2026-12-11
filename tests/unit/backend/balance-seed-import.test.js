@@ -477,21 +477,21 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     const filePath = writeSheet(t, [
       header,
       ['2026-09-30', 'DBS', '', 'USD', 'A1', 30, '网银', '接口'],
-      ['2026-09-29', 'DBS', 'HK', 'USD', 'A1', 29, '网银', '接口'],
-      ['', 'DBS', 'HK', 'USD', 'B2', 50, '网银', '接口'],
-      ['2026-09-28', 'DBS', 'HK', 'USD', 'B2', 28, '网银', '接口'],
+      ['2026-09-29', 'DBS', 'AU', 'USD', 'A1', 29, '网银', '接口'],
+      ['', 'DBS', 'AU', 'USD', 'B2', 50, '网银', '接口'],
+      ['2026-09-28', 'DBS', 'AU', 'USD', 'B2', 28, '网银', '接口'],
       ['2026-09-30', 'DBS', '', 'USD', 'C3', 70, '网银', '接口'],
       ['2026-09-30', 'DBS', '', 'USD', 'D4', 80, '网银', '接口'],
-      ['2026-09-29', 'DBS', 'HK', 'USD', 'D4', 79, '网银', '接口'],
-      ['2026-09-30', 'DBS', 'HK', 'USD', 'E5', 90, '网银', '接口'],
-      ['2026-09-29', 'DBS', 'HK', 'USD', 'E5', 89, '网银', '接口']
+      ['2026-09-29', 'DBS', 'AU', 'USD', 'D4', 79, '网银', '接口'],
+      ['2026-09-30', 'DBS', 'AU', 'USD', 'E5', 90, '网银', '接口'],
+      ['2026-09-29', 'DBS', 'AU', 'USD', 'E5', 89, '网银', '接口']
     ], (sheet) => {
-      // C2：没有缓存的 ="HK"（读取库留占位）；A4：没有缓存的日期公式；C6：有缓存的 ="HK"；
+      // C2：没有缓存的 ="AU"（读取库留占位）；A4：没有缓存的日期公式；C6：有缓存的 ="AU"；
       // C7：文本公式读出空串（没有缓存的 t="str" 公式与缓存为空串读出来相同）；B9：布尔公式（没有缓存时读成 FALSE）
-      sheet.C2 = { t: 's', f: '"HK"' };
+      sheet.C2 = { t: 's', f: '"AU"' };
       sheet.A4 = { t: 'n', f: 'DATE(2026,9,30)' };
-      sheet.C6 = { t: 's', v: 'HK', f: '"HK"' };
-      sheet.C7 = { t: 's', v: '', f: '"HK"' };
+      sheet.C6 = { t: 's', v: 'AU', f: '"AU"' };
+      sheet.C7 = { t: 's', v: '', f: '"AU"' };
       sheet.B9 = { t: 'b', v: false, f: 'TRUE' };
     });
     const { parsed } = parseFile(filePath);
@@ -499,15 +499,15 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
       [2, { location: '公式没有计算结果' }], [4, { billDate: '公式没有计算结果' }], [7, { location: '公式没有计算结果' }],
       [9, { bankName: '公式没有计算结果' }]
     ]);
-    const hk = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4', 'E5']), { bankName: 'DBS', location: 'HK' });
-    assert.deepEqual(hk.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance]), [
+    const au = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4', 'E5']), { bankName: 'DBS', location: 'AU' });
+    assert.deepEqual(au.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance]), [
       ['A1', 'manual', '', null],
       ['B2', 'manual', '', null],
       ['C3', 'file', '2026-09-30', 70],
       ['D4', 'manual', '', null],
       ['E5', 'manual', '', null]
-    ], 'HK 分组不退回 9 月 29 日的较旧余额（开户地、银行名读不出）；日期读不出的行一律要求手工核对；有计算结果的公式照常匹配');
-    assert.match(hk.accounts[1].reason, /^文件中该账号的余额行（第 4 行）账单日期读不出（公式没有计算结果）/);
+    ], 'AU 分组不退回 9 月 29 日的较旧余额（开户地、银行名读不出）；日期读不出的行一律要求手工核对；有计算结果的公式照常匹配');
+    assert.match(au.accounts[1].reason, /^文件中该账号的余额行（第 4 行）账单日期读不出（公式没有计算结果）/);
     const empty = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), NO_LOCATION_GROUP);
     assert.deepEqual([empty.accounts[0].source, empty.accounts[0].endBalance], ['manual', null], '开户地为空的分组不取走读不出开户地的余额');
   });
@@ -515,16 +515,16 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：纵向合并单元格按首格的值取（同列后续行），跨列合并的单元格读不出', (t) => {
     const filePath = writeSheet(t, [
       header,
-      ['2026-11-01', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-01', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
       ['2026-11-02', 'DBS', '', 'USD', 'A1', 20, '网银', '接口'],
       // 账号纵向合并：两天共用一个账号
-      ['2026-11-01', 'DBS', 'HK', 'USD', 'B2', 30, '网银', '接口'],
-      ['2026-11-02', 'DBS', 'HK', 'USD', '', 40, '网银', '接口'],
+      ['2026-11-01', 'DBS', 'AU', 'USD', 'B2', 30, '网银', '接口'],
+      ['2026-11-02', 'DBS', 'AU', 'USD', '', 40, '网银', '接口'],
       // 银行名、开户地横向合并
       ['2026-11-02', 'DBS', '', 'USD', 'C3', 50, '网银', '接口'],
       // 账号纵向合并，被遮住的格里还留着旧账号 Z9（Excel 显示首格 D4）
-      ['2026-11-01', 'DBS', 'HK', 'USD', 'D4', 60, '网银', '接口'],
-      ['2026-11-02', 'DBS', 'HK', 'USD', 'Z9', 70, '网银', '接口']
+      ['2026-11-01', 'DBS', 'AU', 'USD', 'D4', 60, '网银', '接口'],
+      ['2026-11-02', 'DBS', 'AU', 'USD', 'Z9', 70, '网银', '接口']
     ], (sheet) => {
       sheet['!merges'] = [
         { s: { r: 1, c: 2 }, e: { r: 2, c: 2 } },
@@ -536,15 +536,15 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     const { parsed } = parseFile(filePath);
     assert.equal(parsed.skippedRowCount, 0);
     assert.deepEqual(parsed.records.map((record) => [record.rowNumber, record.merchantId, record.location, record.unreadableFields || null]), [
-      [2, 'A1', 'HK', null], [3, 'A1', 'HK', null], [4, 'B2', 'HK', null], [5, 'B2', 'HK', null],
-      [6, 'C3', '', { location: '跨列合并单元格' }], [7, 'D4', 'HK', null], [8, 'D4', 'HK', null]
+      [2, 'A1', 'AU', null], [3, 'A1', 'AU', null], [4, 'B2', 'AU', null], [5, 'B2', 'AU', null],
+      [6, 'C3', '', { location: '跨列合并单元格' }], [7, 'D4', 'AU', null], [8, 'D4', 'AU', null]
     ], '被遮住的旧值不参与匹配');
-    const hidden = matchBalanceSeedImport(parsed.records, pendingOf(['D4', 'Z9']), { bankName: 'DBS', location: 'HK' });
+    const hidden = matchBalanceSeedImport(parsed.records, pendingOf(['D4', 'Z9']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(hidden.accounts.map((account) => [account.source, account.billDate, account.endBalance]), [
       ['file', '2026-11-02', 70], ['manual', '', null]
     ]);
-    const hk = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'HK' });
-    assert.deepEqual(hk.accounts.map((account) => [account.source, account.billDate, account.endBalance]), [
+    const au = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'AU' });
+    assert.deepEqual(au.accounts.map((account) => [account.source, account.billDate, account.endBalance]), [
       ['file', '2026-11-02', 20], ['file', '2026-11-02', 40]
     ]);
     const empty = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'C3']), NO_LOCATION_GROUP);
@@ -555,12 +555,12 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：数组公式结果区域里没有缓存、读取库未建单元格的格同样读不出，不退回该账号较早的余额；有缓存的数组结果照常取', (t) => {
     const filePath = writeSheet(t, [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', null, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', null, '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'B2', 20, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'C3', null, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'D4', null, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', null, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', null, '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'B2', 20, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'C3', null, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'D4', null, '网银', '接口']
     ], (sheet) => {
       // F3:F4 没有缓存的数组公式：写出的文件只有首格 F3 带公式，F4 没有单元格
       sheet.F3 = { t: 'n', f: 'E3:E4*1', F: 'F3:F4' };
@@ -574,7 +574,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.deepEqual(parsed.records.filter((record) => record.unreadableFields).map((record) => [record.rowNumber, record.unreadableFields]), [
       [3, { endBalance: '公式没有计算结果' }], [4, { endBalance: '公式没有计算结果' }]
     ]);
-    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4']), { bankName: 'DBS', location: 'HK' });
+    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(result.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance]), [
       ['A1', 'manual', '', null], ['B2', 'manual', '', null], ['C3', 'file', '2026-11-20', 5], ['D4', 'file', '2026-11-20', 6]
     ]);
@@ -585,8 +585,8 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     const wideHeader = ['账单日期', '银行名', '开户地', '币种', '银行账户号', '说明', '期末余额', '期末余额', '余额来源', '余额获取方式'];
     const filePath = writeSheet(t, [
       wideHeader,
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', '', 9, 55, '网银', '旧方式'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', '', 8, 66, '网银', '接口']
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', '', 9, 55, '网银', '旧方式'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', '', 8, 66, '网银', '接口']
     ], (sheet) => {
       sheet['!merges'] = [
         // F1:G1 合并，G1 被遮住但残留旧标题「期末余额」；H1 才是可见的「期末余额」
@@ -599,7 +599,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.deepEqual(parsed.records.map((record) => [record.merchantId, record.endBalance, record.balanceSource, record.balanceMethod]), [
       ['A1', 55, '网银', '读不出（跨列合并单元格）'], ['B2', 66, '网银', '接口']
     ], '期末余额取可见的 H 列；被遮住的旧余额获取方式不显示，显示读不出的原因');
-    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'HK' });
+    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual([result.accounts[0].source, result.accounts[0].endBalance], ['file', 55]);
   });
 
@@ -621,7 +621,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     '</styleSheet>'
   ].join('');
   const formattedXf = (numFmtId) => `<xf numFmtId="${numFmtId}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`;
-  const TEXT_SECTION_STYLES = { numFmts: [[170, '0;0;0;&quot;HK&quot;@']], cellXfs: [formattedXf(170)] };
+  const TEXT_SECTION_STYLES = { numFmts: [[170, '0;0;0;&quot;AU&quot;@']], cellXfs: [formattedXf(170)] };
   const writePatchedWorkbook = (t, sheets, patches, writeOptions = {}) => {
     // 前面用例读过格式编号写成字符引用的样式表后，读取库的全局格式表会多出非数字编号（"NaN" → General），
     //   写出时每个单元格都会带上新的样式编号（s="N"），后面的补丁随用例顺序失效。写出前去掉这些项
@@ -661,8 +661,8 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：合并范围按工作表原文（含读取库漏掉的单引号写法）处理：纵向合并的账号取首格，不把较早的余额当作最近一天的', (t) => {
     const rows = [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 100, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', '', 200, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 100, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', '', 200, '网银', '接口']
     ];
     for (const quote of ['"', "'"]) {
       const filePath = writePatchedWorkbook(t, [['Balance', rows]], {
@@ -670,7 +670,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
       });
       const { parsed } = parseFile(filePath);
       assert.deepEqual(parsed.records.map((record) => [record.rowNumber, record.merchantId, record.endBalance]), [[2, 'A1', 100], [3, 'A1', 200]], quote);
-      const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'HK' });
+      const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'AU' });
       assert.deepEqual([result.accounts[0].billDate, result.accounts[0].endBalance], ['2026-11-20', 200], quote);
     }
   });
@@ -678,10 +678,10 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：共享公式的从属格写成空的 <f t="shared"></f> 且没有缓存值时按工作表原文识别为读不出，不退回较早的余额', (t) => {
     const rows = [
       header,
-      ['2026-11-18', 'DBS', 'HK', 'USD', 'A1', 40, '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'B2', 0, '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 0, '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'C3', 0, '网银', '接口']
+      ['2026-11-18', 'DBS', 'AU', 'USD', 'A1', 40, '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'B2', 0, '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 0, '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'C3', 0, '网银', '接口']
     ];
     const filePath = writePatchedWorkbook(t, [['Balance', rows]], {
       'xl/worksheets/sheet1.xml': (text) => [
@@ -695,7 +695,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.equal(parsed.skippedRowCount, 0);
     assert.deepEqual(parsed.records.filter((record) => record.unreadableFields).map((record) => [record.rowNumber, record.unreadableFields]),
       [[4, { endBalance: '公式没有计算结果' }]]);
-    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3']), { bankName: 'DBS', location: 'HK' });
+    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(result.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance]), [
       ['A1', 'manual', '', null], ['B2', 'file', '2026-11-19', 70], ['C3', 'file', '2026-11-19', 80]
     ], 'A1 不退回 11 月 18 日的余额');
@@ -722,7 +722,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   });
 
   test('真实 xlsx：只解析第一张工作表（其他表的空白格式单元格不产生占位）；无法按原文确认工作表时不导入', (t) => {
-    const rows = [header, ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 40, '网银', '接口']];
+    const rows = [header, ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 40, '网银', '接口']];
     // 第二张表有大量只带格式的空白单元格
     const blankCells = Array.from({ length: 200 }, (_value, index) => `<c r="A${index + 2}" s="0"/>`).join('');
     const withSecond = writePatchedWorkbook(t, [['Balance', rows], ['Other', [['x']]]], {
@@ -755,8 +755,8 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   });
 
   test('真实 xlsx：工作簿关系的属性用制表符分隔（读取库认不出关系、改按物理序号读表）时不导入，不按关系取另一张表核对公式', (t) => {
-    const history = [header, ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口']];
-    const current = [header, ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 40, '网银', '接口']];
+    const history = [header, ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口']];
+    const current = [header, ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 40, '网银', '接口']];
     // 物理顺序 History（sheet1.xml）、Current（sheet2.xml）；标签顺序改为 Current 在前
     const reorder = (text) => {
       const pattern = /(<sheet [^>]*name="History"[^>]*\/>)(<sheet [^>]*name="Current"[^>]*\/>)/;
@@ -797,9 +797,9 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：自闭合的空行之后省略行号（读取库不推进行号，与 Excel 的坐标不同）时不导入；带行号时照常按坐标核对公式缓存', (t) => {
     const rows = [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', 20, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', 30, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', 20, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', 30, '网银', '接口']
     ];
     // 第 2 行写成自闭合空行，第 3 行（A1 的 20）改为没有缓存值的公式
     const write = (keepRowNumbers) => writePatchedWorkbook(t, [['Balance', rows]], {
@@ -832,19 +832,19 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：数组公式结果区域里的内联文本（inlineStr）算有缓存值，空白内联文本读不出；同列重叠 / 相邻的数组区域按合并后的区间核对', (t) => {
     const rows = [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', 20, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', 30, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', 20, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', 30, '网银', '接口']
     ];
     const write = (dependent) => writePatchedWorkbook(t, [['Balance', rows]], {
       'xl/worksheets/sheet1.xml': (text) => [
-        replaceCell('C3', '<c r="C3" t="str"><f t="array" ref="C3:C4">C2:C3</f><v>HK</v></c>'),
+        replaceCell('C3', '<c r="C3" t="str"><f t="array" ref="C3:C4">C2:C3</f><v>AU</v></c>'),
         replaceCell('C4', dependent)
       ].reduce((xml, patch) => patch(xml), text)
     });
-    const cached = parseFile(write('<c r="C4" t="inlineStr"><is><r><t>H</t></r><r><t>K</t></r></is></c>')).parsed;
+    const cached = parseFile(write('<c r="C4" t="inlineStr"><is><r><t>A</t></r><r><t>U</t></r></is></c>')).parsed;
     assert.deepEqual(cached.records.map((record) => [record.rowNumber, record.location, record.unreadableFields || null]),
-      [[2, 'HK', null], [3, 'HK', null], [4, 'HK', null]]);
+      [[2, 'AU', null], [3, 'AU', null], [4, 'AU', null]]);
     const blank = parseFile(write('<c r="C4" t="inlineStr"><is><t> </t><rPh><t>x</t></rPh></is></c>')).parsed;
     assert.deepEqual(blank.records.filter((record) => record.unreadableFields).map((record) => [record.rowNumber, record.unreadableFields]),
       [[4, { location: '公式没有计算结果' }]]);
@@ -864,8 +864,8 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     const filePath = writeSheet(t, [
       header,
       ['', '', '', '', '', '', '网银', ''],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 11, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 11, '网银', '接口']
     ], (sheet) => {
       sheet.G3 = { t: 'b', v: false, f: 'TRUE()' };
     });
@@ -874,16 +874,16 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.deepEqual(parsed.records.map((record) => [record.rowNumber, record.balanceSource, record.unreadableFields || null]), [
       [3, '读不出（公式没有计算结果）', null], [4, '网银', null]
     ], '参考列读不出不阻止该行参与选择');
-    const [account] = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'HK' }).accounts;
+    const [account] = matchBalanceSeedImport(parsed.records, pendingOf(['A1']), { bankName: 'DBS', location: 'AU' }).accounts;
     assert.deepEqual([account.source, account.choices.map((choice) => choice.balanceSource)], ['choice', ['读不出（公式没有计算结果）', '网银']]);
   });
 
   test('真实 xlsx：数组公式属性用单引号（读取库不认数组公式）时按原文的结果区域逐格核对缓存：缺失、空文本、只有空白的结果格都读不出', (t) => {
     const rows = [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', 0, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', 0, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', 0, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', 0, '网银', '接口']
     ];
     const dependents = {
       缺失: ['', '公式没有计算结果'],
@@ -905,7 +905,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
       const { parsed } = parseFile(filePath);
       assert.deepEqual(parsed.records.filter((record) => record.unreadableFields).map((record) => [record.rowNumber, record.unreadableFields]),
         [[4, { endBalance: reason }]], label);
-      const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'HK' });
+      const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'AU' });
       assert.deepEqual(result.accounts.map((account) => [account.source, account.billDate, account.endBalance]),
         [['manual', '', null], ['file', '2026-11-20', 7]], `${label}：A1 不退回 11 月 19 日的余额`);
     }
@@ -914,10 +914,10 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：公式缓存只有空白时读不出，不按无效行跳过后退回较早的余额；普通数值格的值不是完整的数字时整个文件无法核对', (t) => {
     const rows = [
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', 0, '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'B2', 20, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', 0, '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', 0, '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'B2', 20, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', 0, '网银', '接口']
     ];
     const filePath = writePatchedWorkbook(t, [['Balance', rows]], {
       'xl/worksheets/sheet1.xml': (text) => replaceCell('F3', '<c r="F3"><f>E3*1</f><v>  </v></c>')(text)
@@ -926,7 +926,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.equal(parsed.skippedRowCount, 0);
     assert.deepEqual(parsed.records.filter((record) => record.unreadableFields).map((record) => [record.rowNumber, record.unreadableFields]),
       [[3, { endBalance: '公式没有计算结果' }]]);
-    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'HK' });
+    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(result.accounts.map((account) => account.source), ['manual', 'file']);
     // 数值格的 <v> 只有空白（读取库读成 NaN）、或不是完整的数字（20,50 读取库按 parseFloat 读成 20）
     for (const value of [' ', '20,50', '20abc', '1.2.3']) {
@@ -1026,24 +1026,24 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('真实 xlsx：文本格（str）中非 ASCII 的字符引用读取库解码成乱码时整个文件无法核对，不把较早的余额当作最近一天的', (t) => {
     const rows = [
       header,
-      ['2026-11-19', '香港', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', '香港', 'HK', 'USD', 'A1', 20, '网银', '接口']
+      ['2026-11-19', '测试', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', '测试', 'AU', 'USD', 'A1', 20, '网银', '接口']
     ];
     const REJECTED = (error) => error.code === 'FILE_READ' && error.message === '无法核对余额文件的工作表内容，请在 Excel 中打开并另存为 xlsx 后重新导入';
-    const nonAscii = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="str"><v>&#39321;&#28207;</v></c>') });
+    const nonAscii = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="str"><v>&#27979;&#35797;</v></c>') });
     assert.throws(() => parseFile(nonAscii), REJECTED);
-    const escaped = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="str"><v>_x9999__x6E2F_</v></c>') });
+    const escaped = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="str"><v>_x6D4B__x8BD5_</v></c>') });
     assert.throws(() => parseFile(escaped), REJECTED);
     // ASCII 的字符引用、内联文本中的字符引用读取库解码正确，照常导入
     const asciiRows = rows.map((row, index) => (index ? ['2026-11-' + (18 + index), 'DBS', ...row.slice(2)] : row));
     const ascii = writePatchedWorkbook(t, [['Balance', asciiRows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="str"><v>&#68;B&#x53;</v></c>') });
     assert.deepEqual(parseFile(ascii).parsed.records.map((record) => [record.bankName, record.endBalance]), [['DBS', 10], ['DBS', 20]]);
     const inline = writePatchedWorkbook(t, [['Balance', rows]], {
-      'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="inlineStr"><is><t>&#39321;&#28207;</t><rPh sb="0" eb="1"><t>ほん</t></rPh></is></c>')
+      'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="inlineStr"><is><t>&#27979;&#35797;</t><rPh sb="0" eb="1"><t>ほん</t></rPh></is></c>')
     });
-    assert.deepEqual(parseFile(inline).parsed.records.map((record) => [record.bankName, record.endBalance]), [['香港', 10], ['香港', 20]]);
+    assert.deepEqual(parseFile(inline).parsed.records.map((record) => [record.bankName, record.endBalance]), [['测试', 10], ['测试', 20]]);
     // 内联文本同时有直接的 <t> 与 <r>：Excel 的取值不明确，无法核对
-    const mixed = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="inlineStr"><is><t>香</t><r><t>港</t></r></is></c>') });
+    const mixed = writePatchedWorkbook(t, [['Balance', rows]], { 'xl/worksheets/sheet1.xml': replaceCell('B3', '<c r="B3" t="inlineStr"><is><t>测</t><r><t>试</t></r></is></c>') });
     assert.throws(() => parseFile(mixed), REJECTED);
   });
 
@@ -1229,7 +1229,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.throws(() => parseFile(utf16), REJECTED_SHEET);
   });
 
-  test('真实 xlsx：文本格的数字格式带文本段（0;0;0;"HK"@ 把 1 显示为 HK1）、或继承行 / 列样式、命名样式、纵向合并的首格时整个文件不导入（W3）', (t) => {
+  test('真实 xlsx：文本格的数字格式带文本段（0;0;0;"AU"@ 把 1 显示为 HK1）、或继承行 / 列样式、命名样式、纵向合并的首格时整个文件不导入（W3）', (t) => {
     const rows = [
       header,
       ['2026-11-19', 'DBS', 'HK1', 'USD', 'A1', 10, '网银', '接口'],
@@ -1329,7 +1329,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     assert.throws(() => parseFile(rowStyle), REJECTED_SHEET);
     // 条件格式的 dxfId 写成 &#48;（即 0）：按带数字格式处理
     const conditional = writePatchedWorkbook(t, [['Balance', rows]], {
-      'xl/styles.xml': () => stylesXml({ dxfs: '<dxfs count="1"><dxf><numFmt numFmtId="171" formatCode="0;0;0;&quot;HK&quot;@"/></dxf></dxfs>' }),
+      'xl/styles.xml': () => stylesXml({ dxfs: '<dxfs count="1"><dxf><numFmt numFmtId="171" formatCode="0;0;0;&quot;AU&quot;@"/></dxf></dxfs>' }),
       'xl/worksheets/sheet1.xml': (text) => text.replace('</sheetData>',
         '</sheetData><conditionalFormatting sqref="E3"><cfRule type="expression" dxfId="&#48;" priority="1"><formula>TRUE</formula></cfRule></conditionalFormatting>')
     });
@@ -1349,7 +1349,7 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     // 样式表里有两份 <numFmts>（同号格式定义不同）：取哪一份无法确认，不在结构白名单内
     const twoNumFmts = writePatchedWorkbook(t, [['Balance', rows]], {
       'xl/styles.xml': () => stylesXml({ numFmts: [[170, '0']], cellXfs: [formattedXf(170)] })
-        .replace('</numFmts>', '</numFmts><numFmts count="1"><numFmt numFmtId="170" formatCode="0;0;0;&quot;HK&quot;@"/></numFmts>'),
+        .replace('</numFmts>', '</numFmts><numFmts count="1"><numFmt numFmtId="170" formatCode="0;0;0;&quot;AU&quot;@"/></numFmts>'),
       'xl/worksheets/sheet1.xml': (text) => text.replace(/<c r="E3"/, '<c r="E3" s="1"')
     });
     assert.throws(() => parseFile(twoNumFmts), REJECTED_SHEET);
@@ -1538,14 +1538,14 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
       header,
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'A1', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'A1', '12;34', '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'B2', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'B2', '12,34', '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'C3', '1,234.50', '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'D4', '-1,234,567', '网银', '接口'],
-      ['2026-11-19', 'DBS', 'HK', 'USD', 'E5', 10, '网银', '接口'],
-      ['2026-11-20', 'DBS', 'HK', 'USD', 'E5', '1,23,456', '网银', '接口']
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'A1', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'A1', '12;34', '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'B2', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'B2', '12,34', '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'C3', '1,234.50', '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'D4', '-1,234,567', '网银', '接口'],
+      ['2026-11-19', 'DBS', 'AU', 'USD', 'E5', 10, '网银', '接口'],
+      ['2026-11-20', 'DBS', 'AU', 'USD', 'E5', '1,23,456', '网银', '接口']
     ]), 'S');
     const xlsxPath = path.join(tempDir(t), '余额.xlsx');
     XLSX.writeFile(workbook, xlsxPath);
@@ -1554,18 +1554,18 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
       ['A1', 10, null], ['A1', null, { endBalance: '无法识别为金额' }], ['B2', 10, null], ['B2', null, { endBalance: '无法识别为金额' }],
       ['C3', 1234.5, null], ['D4', -1234567, null], ['E5', 10, null], ['E5', null, { endBalance: '无法识别为金额' }]
     ]);
-    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4', 'E5']), { bankName: 'DBS', location: 'HK' });
+    const result = matchBalanceSeedImport(parsed.records, pendingOf(['A1', 'B2', 'C3', 'D4', 'E5']), { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(result.accounts.map((account) => [account.source, account.endBalance]),
       [['manual', null], ['manual', null], ['file', 1234.5], ['file', -1234567], ['manual', null]]);
   });
 
   test('表头扫描：只有读不出的单元格（如错误值）的行也占前 10 个非空行的名额', (t) => {
     const NA = { t: 'e', v: 0x2A };
-    const aoa = Array.from({ length: 10 }, () => [NA]).concat([header, ['2026-11-02', 'DBS', 'HK', 'USD', 'A1', 1, '', '']]);
+    const aoa = Array.from({ length: 10 }, () => [NA]).concat([header, ['2026-11-02', 'DBS', 'AU', 'USD', 'A1', 1, '', '']]);
     assert.throws(() => parseFile(writeSheet(t, aoa)), (error) => error.code === 'BALANCE_IMPORT_HEADER_MISSING');
     assert.equal(parseFile(writeSheet(t, aoa.slice(1))).parsed.records.length, 1, '第 10 个非空行是表头时照常识别');
     // 只有没有计算结果的公式的行同样占名额（读取时删除占位单元格，按标记计入）
-    const formulaRows = writeSheet(t, Array.from({ length: 10 }, () => ['']).concat([header, ['2026-11-02', 'DBS', 'HK', 'USD', 'A1', 1, '', '']]),
+    const formulaRows = writeSheet(t, Array.from({ length: 10 }, () => ['']).concat([header, ['2026-11-02', 'DBS', 'AU', 'USD', 'A1', 1, '', '']]),
       (sheet) => {
         for (let r = 1; r <= 10; r += 1) sheet[`A${r}`] = { t: 'n', f: '1+1' };
       });
@@ -1911,8 +1911,8 @@ test.describe('matchBalanceSeedImport', () => {
     balanceRow({ account: 'C3', date: '2026-09-30', balance: '6', source: '银行API', method: '自动获取' }),
     balanceRow({ account: 'C3', date: '2026-09-30', balance: '5.00', source: '人工', method: '手工录入' }),
     balanceRow({ account: 'D4', date: '2026-10-01', balance: '7' }),
-    balanceRow({ account: 'E5', date: '2026-09-30', balance: '8', bankName: 'CITI', location: 'HK' }),
-    balanceRow({ account: 'E5', date: '2026-09-29', balance: '9', bankName: 'DBS', location: 'HK' }),
+    balanceRow({ account: 'E5', date: '2026-09-30', balance: '8', bankName: 'CITI', location: 'AU' }),
+    balanceRow({ account: 'E5', date: '2026-09-29', balance: '9', bankName: 'DBS', location: 'AU' }),
     balanceRow({ account: 'F6', date: '2026-09-30', balance: '11', bankName: 'CITI', location: 'SG' }),
     balanceRow({ account: 'F6', date: '2026-09-29', balance: '12', bankName: 'dbs', location: ' sg ' })
   ]).records;
@@ -1997,7 +1997,7 @@ test.describe('matchBalanceSeedImport', () => {
       { merchantId: 'F6', currency: 'USD', targetBillDate: '2026-10-01' }
     ], { bankName: ' DBS ', location: 'sg' });
     assert.deepEqual(result.accounts.map((account) => [account.merchantId, account.source, account.billDate, account.endBalance, account.reason]), [
-      ['E5', 'manual', '', null, '文件中该账号的银行名 / 开户地为 CITI / HK、DBS / HK，与本组 DBS / sg 不一致'],
+      ['E5', 'manual', '', null, '文件中该账号的银行名 / 开户地为 CITI / AU、DBS / AU，与本组 DBS / sg 不一致'],
       ['F6', 'file', '2026-09-29', 12, '']
     ]);
   });
@@ -2053,9 +2053,9 @@ test.describe('matchBalanceSeedImport', () => {
     assert.deepEqual([earlier.source, earlier.billDate, earlier.endBalance, earlier.reason],
       ['manual', '', null, '文件中该账号最近的余额在 2026-09-28，早于已有的 2026-09-29 余额，导入后仍按已有余额核对，请手工填写']);
     const stale = matchBalanceSeedImport(records, [{ merchantId: 'C3', currency: 'USD', targetBillDate: '2026-10-01', minBillDate: '2026-09-30' },
-      { merchantId: 'E5', currency: 'USD', targetBillDate: '2026-10-01', minBillDate: '2026-09-30' }], { bankName: 'DBS', location: 'HK' });
+      { merchantId: 'E5', currency: 'USD', targetBillDate: '2026-10-01', minBillDate: '2026-09-30' }], { bankName: 'DBS', location: 'AU' });
     assert.deepEqual(stale.accounts.map((account) => [account.merchantId, account.source, account.reason]), [
-      ['C3', 'manual', '文件中该账号的银行名 / 开户地为 DBS / SG，与本组 DBS / HK 不一致'],
+      ['C3', 'manual', '文件中该账号的银行名 / 开户地为 DBS / SG，与本组 DBS / AU 不一致'],
       ['E5', 'manual', '文件中该账号最近的余额在 2026-09-29，早于已有的 2026-09-30 余额，导入后仍按已有余额核对，请手工填写']
     ]);
     assert.equal(earlier.minBillDate, '2026-09-29');

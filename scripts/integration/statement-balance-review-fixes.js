@@ -45,7 +45,7 @@ const {
 } = require('../../src/main-process/statement-session');
 
 const ROOT = path.join(__dirname, '..', '..');
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const SOURCE_HEADER = ['日期', '账号', '收入', '支出', '余额'];
 const MAPPING = {
   BillDate: '日期',
@@ -160,7 +160,7 @@ function readEndBalances(filePath) {
 }
 
 function readSeedBalances(storageRoot) {
-  return readBalanceSeedRecords(storageRoot, '中行')
+  return readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.billDate, record.endBalance])
     .sort((left, right) => left[0].localeCompare(right[0]));
 }
@@ -224,7 +224,7 @@ async function run() {
 
     const once = freshRoots(dir, 'adjust-once');
     seedManual(once.storageRoot, '2026-08-31', 999);
-    writeBalanceAdjustments(once.storageRoot, '中行', adjustments);
+    writeBalanceAdjustments(once.storageRoot, 'CITI', adjustments);
     const onceResult = generate(createGeneration(once.storageRoot, once.outputDir), [
       writeXlsx(path.join(dir, 'adjust-all.xlsx'), adjustmentRows)
     ]);
@@ -233,7 +233,7 @@ async function run() {
 
     const split = freshRoots(dir, 'adjust-split');
     seedManual(split.storageRoot, '2026-08-31', 999);
-    writeBalanceAdjustments(split.storageRoot, '中行', adjustments);
+    writeBalanceAdjustments(split.storageRoot, 'CITI', adjustments);
     const splitGeneration = createGeneration(split.storageRoot, split.outputDir);
     const firstSplit = generate(splitGeneration, [writeXlsx(path.join(dir, 'adjust-1.xlsx'), adjustmentRows.slice(0, 2))]);
     const secondSplit = generate(splitGeneration, [writeXlsx(path.join(dir, 'adjust-2.xlsx'), adjustmentRows.slice(2))]);
@@ -260,7 +260,7 @@ async function run() {
     assertEq(invalidError && invalidError.message, '账单日期存在无效值：第 3 行「2026-09-31」，请修正后重新导入', 'Step3.错误信息含行号与原值');
     assertEq(invalidError && invalidError.detailLines, ['第 3 行：2026-09-31'], 'Step3.错误明细');
     assertEq(fs.readdirSync(invalid.outputDir), [], 'Step3.不产生明细与余额文件');
-    assertEq(readBalanceSeedRecords(invalid.storageRoot, '中行'), [], 'Step3.不写种子');
+    assertEq(readBalanceSeedRecords(invalid.storageRoot, 'CITI'), [], 'Step3.不写种子');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

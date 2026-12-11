@@ -51,17 +51,17 @@ test.describe('BALANCE_SEED_GENERATION_METHODS 常量', () => {
 
 test.describe('splitTemplateName', () => {
   test('单连字符 → bankName / location', () => {
-    assert.deepEqual(splitTemplateName('工商-北京'), { bankName: '工商', location: '北京' });
+    assert.deepEqual(splitTemplateName('DB-LU'), { bankName: 'DB', location: 'LU' });
   });
 
   test('无连字符 → 全为 bankName', () => {
-    assert.deepEqual(splitTemplateName('工商银行'), { bankName: '工商银行', location: '' });
+    assert.deepEqual(splitTemplateName('DBANK'), { bankName: 'DBANK', location: '' });
   });
 
   test('多连字符 → 取前 2 段', () => {
-    const r = splitTemplateName('工商-北京-人民币');
-    assert.equal(r.bankName, '工商');
-    assert.equal(r.location, '北京');
+    const r = splitTemplateName('DB-LU-人民币');
+    assert.equal(r.bankName, 'DB');
+    assert.equal(r.location, 'LU');
   });
 
   test('空 / null → 空 bankName + location', () => {
@@ -82,14 +82,14 @@ test.describe('路径函数', () => {
 
   test('getBalanceSeedFilePath = <root>/balance-seeds/<bank>.json', () => {
     assert.equal(
-      getBalanceSeedFilePath(tmpRoot, '工商'),
-      path.join(tmpRoot, 'balance-seeds', '工商.json')
+      getBalanceSeedFilePath(tmpRoot, 'DB'),
+      path.join(tmpRoot, 'balance-seeds', 'DB.json')
     );
   });
 
   test('文件名 sanitize：剥非法字符（< > : " / \\ | ? *）', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商/北京');
-    assert.match(filePath, /工商-北京\.json$/);
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB/LU');
+    assert.match(filePath, /DB-LU\.json$/);
   });
 
   test('空 bankName → unknown-bank 兜底', () => {
@@ -110,11 +110,11 @@ test.describe('listBalanceSeedBankNames', () => {
   test('多个 *.json → 返回去扩展名的列表', () => {
     const dir = getBalanceSeedsDir(tmpRoot);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, '工商.json'), '[]');
-    fs.writeFileSync(path.join(dir, '建行.json'), '[]');
+    fs.writeFileSync(path.join(dir, 'DB.json'), '[]');
+    fs.writeFileSync(path.join(dir, 'HSBC.json'), '[]');
     fs.writeFileSync(path.join(dir, '其它.txt'), '[]'); // 非 json 跳过
     const r = listBalanceSeedBankNames(tmpRoot);
-    assert.deepEqual(r.sort(), ['工商', '建行']);
+    assert.deepEqual(r.sort(), ['DB', 'HSBC']);
   });
 });
 
@@ -124,23 +124,23 @@ test.describe('listBalanceSeedBankNames', () => {
 
 test.describe('readBalanceSeedRecords', () => {
   test('文件不存在 → 空数组', () => {
-    assert.deepEqual(readBalanceSeedRecords(tmpRoot, '工商'), []);
+    assert.deepEqual(readBalanceSeedRecords(tmpRoot, 'DB'), []);
   });
 
   test('合法 JSON → 反序列化 + 字段归一', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify([
-      { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 1000.5, templateName: '工商-北京' }
+      { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 1000.5, templateName: 'DB-LU' }
     ]));
-    const r = readBalanceSeedRecords(tmpRoot, '工商');
+    const r = readBalanceSeedRecords(tmpRoot, 'DB');
     assert.equal(r.length, 1);
     assert.equal(r[0].merchantId, 'M001');
     assert.equal(r[0].endBalance, 1000.5);
   });
 
   test('过滤无效行（缺 merchantId / billDate / endBalance）', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify([
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 100 },
@@ -148,35 +148,35 @@ test.describe('readBalanceSeedRecords', () => {
       { merchantId: 'M002', currency: 'CNY', billDate: '', endBalance: 100 }, // 无 billDate
       { merchantId: 'M003', currency: 'CNY', billDate: '2026-05-22', endBalance: null } // 无 endBalance
     ]));
-    const r = readBalanceSeedRecords(tmpRoot, '工商');
+    const r = readBalanceSeedRecords(tmpRoot, 'DB');
     assert.equal(r.length, 1);
   });
 
   test('文件非数组 → 空数组', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify({ not: 'array' }));
-    assert.deepEqual(readBalanceSeedRecords(tmpRoot, '工商'), []);
+    assert.deepEqual(readBalanceSeedRecords(tmpRoot, 'DB'), []);
   });
 
   test('文件损坏 → 抛 FileValidationError', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, '{not json');
     assert.throws(
-      () => readBalanceSeedRecords(tmpRoot, '工商'),
+      () => readBalanceSeedRecords(tmpRoot, 'DB'),
       /本地余额种子文件损坏/
     );
   });
 
   test('"生成方式" 中文字段 / generationMethod 英文字段都支持', () => {
-    const filePath = getBalanceSeedFilePath(tmpRoot, '工商');
+    const filePath = getBalanceSeedFilePath(tmpRoot, 'DB');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify([
       { merchantId: 'M1', billDate: '2026-05-22', endBalance: 100, '生成方式': '账单里的余额' },
       { merchantId: 'M2', billDate: '2026-05-22', endBalance: 200, generationMethod: '通过发生额计算' }
     ]));
-    const r = readBalanceSeedRecords(tmpRoot, '工商');
+    const r = readBalanceSeedRecords(tmpRoot, 'DB');
     assert.equal(r[0].generationMethod, '账单里的余额');
     assert.equal(r[1].generationMethod, '通过发生额计算');
   });
@@ -188,11 +188,11 @@ test.describe('readBalanceSeedRecords', () => {
 
 test.describe('writeBalanceSeedRecords', () => {
   test('写入 + 按 merchantId|currency|billDate 排序', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M002', currency: 'CNY', billDate: '2026-05-22', endBalance: 200 },
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 100 }
     ]);
-    const r = readBalanceSeedRecords(tmpRoot, '工商');
+    const r = readBalanceSeedRecords(tmpRoot, 'DB');
     assert.equal(r[0].merchantId, 'M001');
     assert.equal(r[1].merchantId, 'M002');
   });
@@ -205,11 +205,11 @@ test.describe('writeBalanceSeedRecords', () => {
   });
 
   test('过滤无效行（与 read 同规则）', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M001', billDate: '2026-05-22', endBalance: 100 },
       { merchantId: '', billDate: '2026-05-22', endBalance: 100 } // 无 merchantId
     ]);
-    const r = readBalanceSeedRecords(tmpRoot, '工商');
+    const r = readBalanceSeedRecords(tmpRoot, 'DB');
     assert.equal(r.length, 1);
   });
 });
@@ -221,7 +221,7 @@ test.describe('writeBalanceSeedRecords', () => {
 test.describe('upsertBalanceSeedRecord', () => {
   test('新记录 → status=success', () => {
     const r = upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001',
       currency: 'CNY',
       billDate: '2026-05-22',
@@ -234,11 +234,11 @@ test.describe('upsertBalanceSeedRecord', () => {
 
   test('已存在 + overwrite=false → status=confirm-overwrite', () => {
     upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 100
     });
     const r = upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 200
     });
     assert.equal(r.status, 'confirm-overwrite');
@@ -248,11 +248,11 @@ test.describe('upsertBalanceSeedRecord', () => {
 
   test('已存在 + overwrite=true → 覆盖成功', () => {
     upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 100
     });
     const r = upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 200,
       overwrite: true
     });
@@ -262,7 +262,7 @@ test.describe('upsertBalanceSeedRecord', () => {
 
   test('默认 generationMethod = 人工录入', () => {
     const r = upsertBalanceSeedRecord(tmpRoot, {
-      templateName: '工商-北京',
+      templateName: 'DB-LU',
       merchantId: 'M001', currency: 'CNY', billDate: '2026-05-22', endBalance: 100
     });
     assert.equal(r.record.generationMethod, '人工录入');
@@ -275,13 +275,13 @@ test.describe('upsertBalanceSeedRecord', () => {
 
 test.describe('findPreviousBalanceSeed', () => {
   test('返回 billDate 严格小于 beforeBillDate 的最新记录', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-03-01', endBalance: 100 },
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-01', endBalance: 200 },
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-01', endBalance: 300 }
     ]);
     const r = findPreviousBalanceSeed(tmpRoot, {
-      bankName: '工商',
+      bankName: 'DB',
       merchantId: 'M001',
       currency: 'CNY',
       beforeBillDate: '2026-05-01'
@@ -291,11 +291,11 @@ test.describe('findPreviousBalanceSeed', () => {
   });
 
   test('无符合条件 → null', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-05-01', endBalance: 100 }
     ]);
     const r = findPreviousBalanceSeed(tmpRoot, {
-      bankName: '工商', merchantId: 'M001', currency: 'CNY', beforeBillDate: '2026-04-01'
+      bankName: 'DB', merchantId: 'M001', currency: 'CNY', beforeBillDate: '2026-04-01'
     });
     assert.equal(r, null);
   });
@@ -308,23 +308,23 @@ test.describe('findPreviousBalanceSeed', () => {
   });
 
   test('匹配 merchantId + currency 复合 key', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-01', endBalance: 100 },
       { merchantId: 'M001', currency: 'USD', billDate: '2026-04-01', endBalance: 50 } // 不同 currency
     ]);
     const r = findPreviousBalanceSeed(tmpRoot, {
-      bankName: '工商', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-05-01'
+      bankName: 'DB', merchantId: 'M001', currency: 'USD', beforeBillDate: '2026-05-01'
     });
     assert.equal(r.currency, 'USD');
     assert.equal(r.endBalance, 50);
   });
 
   test('指定 generationMethod 时只取该生成方式的最新记录，未指定时行为不变', () => {
-    writeBalanceSeedRecords(tmpRoot, '工商', [
+    writeBalanceSeedRecords(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-01', endBalance: 100, generationMethod: '人工录入' },
       { merchantId: 'M001', currency: 'CNY', billDate: '2026-04-02', endBalance: 200, generationMethod: '通过发生额计算' }
     ]);
-    const query = { bankName: '工商', merchantId: 'M001', currency: 'CNY', beforeBillDate: '2026-05-01' };
+    const query = { bankName: 'DB', merchantId: 'M001', currency: 'CNY', beforeBillDate: '2026-05-01' };
     assert.equal(findPreviousBalanceSeed(tmpRoot, query).endBalance, 200);
     assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: '人工录入' }).endBalance, 100);
     assert.equal(findPreviousBalanceSeed(tmpRoot, { ...query, generationMethod: '账单里的余额' }), null);

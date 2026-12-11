@@ -70,7 +70,7 @@ async function run() {
     return { prepared, committed: await accounts.commitImport({ importToken: prepared.importToken }) };
   };
   const firstFile = writeWorkbook(path.join(files, '银行账户信息.xlsx'), HEADERS, accountRows(HEADERS, [
-    ['招商银行', '6222000001'], ['花旗', '6222000002', '注销'], ['招商银行', '6222000003'], ['', '6222000004']
+    ['SCB', '6222000001'], ['花旗', '6222000002', '注销'], ['SCB', '6222000003'], ['', '6222000004']
   ]));
   const results = [];
 
@@ -94,9 +94,9 @@ async function run() {
       database.init();
       ({ templates, accounts } = services());
       const overview = await accounts.getOverview();
-      assert.deepEqual(overview.channels, [{ channel: '花旗', rowCount: 1 }, { channel: '招商银行', rowCount: 2 }]);
+      assert.deepEqual(overview.channels, [{ channel: '花旗', rowCount: 1 }, { channel: 'SCB', rowCount: 2 }]);
       assert.deepEqual([overview.snapshot.fileName, overview.snapshot.rowCount, overview.snapshot.headers.length], ['银行账户信息.xlsx', 4, 40]);
-      const merchants = accounts.list({ channel: '招商银行' });
+      const merchants = accounts.list({ channel: 'SCB' });
       assert.deepEqual(merchants.rows.map((row) => [row.excelRowNumber, row.values[HEADERS.indexOf('银行账号')]]), [[2, '6222000001'], [4, '6222000003']]);
       assert.equal(accounts.list({}).total, 4);
       assert.equal(accounts.listAccounts({ channel: '花旗' })[0].record['账户状态'], '注销');
@@ -133,7 +133,7 @@ async function run() {
       assert.ok(prepared.detailLines.some((line) => line.includes('应为「说明」，实际为「备注」')), prepared.detailLines.join('\n'));
       assert.deepEqual(database.readBankAccountSnapshot(), before, '失败的导入不改变已有账户表');
 
-      const renamedFile = writeWorkbook(path.join(files, '新结构账户.xlsx'), renamed, accountRows(renamed, [['招商银行', '1'], ['招商银行', '2']]));
+      const renamedFile = writeWorkbook(path.join(files, '新结构账户.xlsx'), renamed, accountRows(renamed, [['SCB', '1'], ['SCB', '2']]));
       const imported = await importFile(renamedFile);
       assert.equal(imported.committed.status, 'success');
       const overview = await accounts.getOverview();

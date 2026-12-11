@@ -90,13 +90,13 @@ function writeStandardWorkbook(filePath, outputSet = 'main+unmatched', unmatched
   if (outputSet !== 'unmatched-only') {
     businessRows.push({
       OrderId: 'MATCH-1', BillType: 'biz', BillDate: '2026-08-28', Amount: 100,
-      Bank: '工行', Currency: 'CNY', reconId: ''
+      Bank: 'DB', Currency: 'CNY', reconId: ''
     });
   }
   for (let index = 0; outputSet !== 'main-only' && index < unmatchedCount; index += 1) {
     businessRows.push({
       OrderId: `UNMATCHED-${index + 1}`, BillType: 'biz', BillDate: '2026-08-28', Amount: 200 + index,
-      Bank: '工行', Currency: 'CNY', reconId: ''
+      Bank: 'DB', Currency: 'CNY', reconId: ''
     });
   }
   appendSheet(workbook, BUSINESS_BILL_SHEET_NAME, BUSINESS_BILL_FIELDS, businessRows);
@@ -106,7 +106,7 @@ function writeStandardWorkbook(filePath, outputSet = 'main+unmatched', unmatched
     OPPONENT_BILL_FIELDS,
     outputSet === 'unmatched-only' ? [] : [{
       OrderId: 'MATCH-1', BillType: 'biz', BillDate: '2026-08-28', Amount: 100,
-      Bank: '工行', Currency: 'CNY', reconId: 'RID-MATCH-1'
+      Bank: 'DB', Currency: 'CNY', reconId: 'RID-MATCH-1'
     }]
   );
   appendSheet(workbook, ORDER_REPAIR_SHEET_NAME, ORDER_REPAIR_FIELDS);

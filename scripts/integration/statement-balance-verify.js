@@ -60,7 +60,7 @@ const {
 const ROOT = path.join(__dirname, '..', '..');
 const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const ORDERED_FIELDS = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
 const MAPPING = {
   BillDate: 'Date', MerchantId: 'Account', Currency: 'Curr',
@@ -306,12 +306,12 @@ function createMultiTemplateHarness({ storageRoot, outputDir, templates, fileEnt
   return { acknowledgedKeys, generation, generateGroups, regenerate, imported, lastGeneratedExports, buildOutputFilePath };
 }
 
-// Step 9（v3.2.16 Codex 审查 P1）：按文件名映射一次导入同银行两个模板（中行-A、中行-B），共用 M901/USD 的种子。
+// Step 9（v3.2.16 Codex 审查 P1）：按文件名映射一次导入同银行两个模板（CITI-A、CITI-B），共用 M901/USD 的种子。
 //   09-01 已有人工补录 5000：A 的账单余额 5000 与之相符、同值回写；B 的 1100 与之不符。两种处理顺序下 B 都先提醒；
 //   返回核查后重算仍提醒；确认替换后重算，B 按账单余额生成并带“已确认替换”告警。
 async function verifySharedSeedAcrossTemplates(dir) {
   const today = '2026-11-08';
-  const templates = { 1: '中行-A', 2: '中行-B' };
+  const templates = { 1: 'CITI-A', 2: 'CITI-B' };
   const rows = { 1: ['4000', '5000'], 2: ['100', '1100'] };
   for (const order of [[1, 2], [2, 1]]) {
     const label = `Step9.${order.map((tid) => templates[tid]).join('→')}`;
@@ -321,7 +321,7 @@ async function verifySharedSeedAcrossTemplates(dir) {
     fs.mkdirSync(outputDir, { recursive: true });
     for (const [billDate, endBalance] of [['2026-08-31', 1000], ['2026-09-01', 5000]]) {
       upsertBalanceSeedRecord(storageRoot, {
-        templateName: '中行-A', merchantId: 'M901', currency: 'USD', billDate, endBalance, generationMethod: '人工录入'
+        templateName: 'CITI-A', merchantId: 'M901', currency: 'USD', billDate, endBalance, generationMethod: '人工录入'
       });
     }
     const fileEntries = order.map((tid) => {
@@ -333,22 +333,22 @@ async function verifySharedSeedAcrossTemplates(dir) {
       storageRoot, outputDir, templates, fileEntries, today
     });
     const session = { key: `shared-session-${order.join('')}` };
-    const seed0901 = () => readBalanceSeedRecords(storageRoot, '中行')
+    const seed0901 = () => readBalanceSeedRecords(storageRoot, 'CITI')
       .filter((record) => record.billDate === '2026-09-01')
       .map((record) => [record.endBalance, record.generationMethod, record.templateName]);
 
     generateGroups({ fileEntries, fallbackTemplateConfig: {}, selectedBigAccount: null, session, inputFilePaths: [] });
     const replacements = generation.extractBalanceSeedReplaceConfirmItems(imported[0].warnings);
     assertEq(replacements.map((item) => [item.templateName, item.billDate, item.manualBalance, item.balance]), [
-      ['中行-B', '2026-09-01', 5000, 1100]
+      ['CITI-B', '2026-09-01', 5000, 1100]
     ], `${label}.导入：B 与人工补录不一致先提醒`);
     assertEq(imported[0].balance, null, `${label}.导入：待确认时不出余额汇总`);
-    assertEq(seed0901(), [[5000, '账单里的余额', '中行-A']], `${label}.导入：A 同值回写，B 未写`);
+    assertEq(seed0901(), [[5000, '账单里的余额', 'CITI-A']], `${label}.导入：A 同值回写，B 未写`);
 
     const pending = regenerate(session, 'current');
     assertEq((pending.replacements || []).map((item) => item.key), replacements.map((item) => item.key),
       `${label}.返回核查后重算：仍提醒同一处替换`);
-    assertEq(seed0901(), [[5000, '账单里的余额', '中行-A']], `${label}.返回核查后重算：B 未覆盖`);
+    assertEq(seed0901(), [[5000, '账单里的余额', 'CITI-A']], `${label}.返回核查后重算：B 未覆盖`);
 
     replacements.forEach((item) => acknowledgedKeys.add(item.key));
     const confirmed = regenerate(session, 'current');
@@ -371,9 +371,9 @@ async function verifyMultiTemplateImportHoldsPartialBalance(dir) {
   fs.mkdirSync(outputDir, { recursive: true });
   const today = '2026-11-08';
   const groups = [
-    { tid: 1, templateName: '中行-上海', merchantId: 'M301', balances: ['1010', '1020'] },
-    { tid: 2, templateName: '工行-北京', merchantId: 'M302', balances: ['1010', '1020'] },
-    { tid: 3, templateName: '建行-深圳', merchantId: 'M303', balances: ['1010', '1500'] }
+    { tid: 1, templateName: 'CITI-GB', merchantId: 'M301', balances: ['1010', '1020'] },
+    { tid: 2, templateName: 'DB-LU', merchantId: 'M302', balances: ['1010', '1020'] },
+    { tid: 3, templateName: 'HSBC-SG', merchantId: 'M303', balances: ['1010', '1500'] }
   ];
   const templates = Object.fromEntries(groups.map((group) => [group.tid, group.templateName]));
   const fileEntries = groups.map((group) => {
@@ -416,10 +416,10 @@ async function verifyMultiTemplateImportHoldsPartialBalance(dir) {
   // 种子回写（资金红线）：各模板组独立生成，通过校验的两组照常回写，待确认的第三组一条都不写。
   const seedsOf = (bankName) => readBalanceSeedRecords(storageRoot, bankName)
     .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]);
-  assertEq(seedsOf('中行'), [
+  assertEq(seedsOf('CITI'), [
     ['M301', '2026-08-31', 1000, '人工录入'], ['M301', '2026-09-01', 1010, '账单里的余额'], ['M301', '2026-09-02', 1020, '账单里的余额']
   ], 'Step6.通过校验的模板组照常回写种子');
-  assertEq(seedsOf('建行'), [['M303', '2026-08-31', 1000, '人工录入']], 'Step6.待确认的模板组不回写种子');
+  assertEq(seedsOf('HSBC'), [['M303', '2026-08-31', 1000, '人工录入']], 'Step6.待确认的模板组不回写种子');
 
   // 先不确认：重算仍返回待确认的不一致，不出汇总。
   const pending = regenerate({ key: 'import-session' }, 'current');
@@ -440,10 +440,10 @@ async function verifyMultiTemplateImportHoldsPartialBalance(dir) {
     ['M303', '2026-09-01', 1010],
     ['M303', '2026-09-02', 1500]
   ], 'Step6.回读余额汇总：三组账号齐全，M303 按账单余额');
-  assertEq(seedsOf('建行'), [
+  assertEq(seedsOf('HSBC'), [
     ['M303', '2026-08-31', 1000, '人工录入'], ['M303', '2026-09-01', 1010, '账单里的余额'], ['M303', '2026-09-02', 1500, '账单里的余额']
   ], 'Step6.确认后第三组按账单余额回写种子');
-  assertEq(seedsOf('工行'), [
+  assertEq(seedsOf('DB'), [
     ['M302', '2026-08-31', 1000, '人工录入'], ['M302', '2026-09-01', 1010, '账单里的余额'], ['M302', '2026-09-02', 1020, '账单里的余额']
   ], 'Step6.重算后其他模板组种子不变');
 }
@@ -455,7 +455,7 @@ async function verifyManualSeedReplacement(dir) {
   fs.mkdirSync(outputDir, { recursive: true });
   const acknowledgedKeys = new Set();
   const generation = createGeneration(storageRoot, outputDir, acknowledgedKeys);
-  const seedsOf = () => readBalanceSeedRecords(storageRoot, '中行')
+  const seedsOf = () => readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]);
   const manual = (merchantId, currency, billDate, endBalance) => upsertBalanceSeedRecord(storageRoot, {
     templateName: TEMPLATE_NAME, merchantId, currency, billDate, endBalance, generationMethod: '人工录入', overwrite: true
@@ -531,7 +531,7 @@ async function verifyWrongManualSeedPrompt(dir) {
     config: STATEMENT_CONFIG,
     preparedBatch: generation.buildPreparedStatementBatchFromEntries({ config: STATEMENT_CONFIG, fileEntries: [{ filePath: sourcePath, detailRows: rows }] })
   });
-  const seedsOf = () => readBalanceSeedRecords(storageRoot, '中行')
+  const seedsOf = () => readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]);
   const submitSeed = (prompt, endBalance) => {
     const planResult = buildManualBalanceSeedPlan({
@@ -633,7 +633,7 @@ async function verifyGapWithMultipleBalancesMessage(dir) {
   assertEq(loadMainFunction('buildImportWarningDetailLines', {
     formatBalanceGapLine: () => '', formatBalanceMismatchLine: () => '', formatBalanceSeedReplaceLine: () => ''
   })(result.warnings), ['余额账单未生成，原因如下：', reason], 'Step9.报错文件写明原因');
-  assertEq(readBalanceSeedRecords(storageRoot, '中行')
+  assertEq(readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]), [
     ['M901', '2026-09-30', 1000, '人工录入']
   ], 'Step9.不回写生成种子');
@@ -668,7 +668,7 @@ async function verifyFirstDayGapAndAmountPrecision(dir) {
     config,
     preparedBatch: generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [{ filePath: sourcePath, detailRows: rows }] })
   });
-  const seedsOf = () => readBalanceSeedRecords(storageRoot, '中行')
+  const seedsOf = () => readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.billDate, record.endBalance, record.generationMethod]);
 
   const wrong = generateWith(STATEMENT_CONFIG);
@@ -752,7 +752,7 @@ async function run() {
     assertTrue(Boolean(first.detail && fs.existsSync(first.detail.filePath)), 'Step1.明细账单照常生成');
     assertEq(first.balance, null, 'Step1.缺种子时不生成余额账单');
     assertEq(seedWarning && [seedWarning.prompt.merchantId, seedWarning.prompt.targetBillDate], ['M001', '2026-09-04'], 'Step1.要求补录 M001 首日之前的余额');
-    assertEq(readBalanceSeedRecords(storageRoot, '中行').length, 1, 'Step1.未写入生成种子');
+    assertEq(readBalanceSeedRecords(storageRoot, 'CITI').length, 1, 'Step1.未写入生成种子');
 
     // Step 2：补录 M001 09-03 余额 1000（真实种子文件写入）→ 逐日校验，一次列全两处不一致
     const planResult = buildManualBalanceSeedPlan({
@@ -773,7 +773,7 @@ async function run() {
       ['M001', '2026-09-08', 'statement', '2026-09-07', 1110.05, 1160.05, 50, '', ''],
       ['M002', '2026-09-04', 'seed', '2026-09-03', 2050, 2100, 50, '', '']
     ], 'Step2.两处不一致（跨周末的 09-07 已通过）');
-    assertEq(readBalanceSeedRecords(storageRoot, '中行').length, 2, 'Step2.未写入生成种子');
+    assertEq(readBalanceSeedRecords(storageRoot, 'CITI').length, 2, 'Step2.未写入生成种子');
 
     // Step 3：确认继续 → 按账单余额生成并回读，种子回写
     mismatches.forEach((item) => acknowledgedKeys.add(item.key));
@@ -786,7 +786,7 @@ async function run() {
       ['M001', 'USD', '2026-09-08', 1160.05],
       ['M002', 'EUR', '2026-09-04', 2100]
     ], 'Step3.回读余额：全部按账单余额');
-    assertEq(readBalanceSeedRecords(storageRoot, '中行')
+    assertEq(readBalanceSeedRecords(storageRoot, 'CITI')
       .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod]), [
       ['M001', '2026-09-03', 1000, '人工录入'],
       ['M001', '2026-09-04', 1100.1, '账单里的余额'],

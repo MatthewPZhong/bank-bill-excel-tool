@@ -12,7 +12,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         calls:[],events:[],alerts:[],holds:{},failure:null,listeners:{channels:0,scenarios:0},
         rows:[{id:7,category:'extract-recon-id',name:'原场景',priority:1,enabled:true,isBuiltin:false,channelId:1,displayIndex:1,
           config:{conditions:[{field:'CustomerRef',op:'包含',value:'X'}],conditionsLogic:'OR',extractByOtherField:{field:'CustomerRef'},extractByFeature:null}}],
-        channels:[{id:1,name:'通用',ownerLocation:'',isBuiltin:true},{id:2,name:'测试渠道',ownerLocation:'HK',isBuiltin:false}],
+        channels:[{id:1,name:'通用',ownerLocation:'',isBuiltin:true},{id:2,name:'测试渠道',ownerLocation:'AU',isBuiltin:false}],
         tick:()=>new Promise(resolve=>setTimeout(resolve,0)),
         root:document.getElementById('modalRoot'),host:__rendererModalHost,bridge:__rendererModalBridge,
         top(){return this.root.lastElementChild;},
@@ -145,7 +145,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
   await test('复制源渠道/场景通知保留合法选择和目标草稿，最终仅发送create原参数', async () => {
     await setup(); await openCopy();
     await js(`scenarioFixture.copyOverlay=scenarioFixture.top();scenarioFixture.copyOverlay.querySelector('[data-role="scenario-select"]').value='7';`);
-    await js(`scenarioFixture.commands.channels.update(2,{name:'新渠道名称',ownerLocation:'HK'});`); await settle();
+    await js(`scenarioFixture.commands.channels.update(2,{name:'新渠道名称',ownerLocation:'AU'});`); await settle();
     await js(`scenarioFixture.commands.scenarios.update(7,{name:'更新后复制源'});`); await settle();
     assert.deepEqual(await js(`({same:scenarioFixture.top()===scenarioFixture.copyOverlay,id:scenarioFixture.top().querySelector('[data-role="scenario-select"]').value,sourceName:scenarioFixture.top().querySelector('[data-role="scenario-select"]').selectedOptions[0].textContent,channels:scenarioFixture.top().querySelector('[data-role="channel-select"]').textContent,listeners:scenarioFixture.listeners})`),
       {same:true,id:'7',sourceName:'更新后复制源',channels:'通用新渠道名称',listeners:{channels:2,scenarios:2}});
@@ -160,7 +160,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await setup(); await openCopy();
       await js(`scenarioFixture.copyOverlay=scenarioFixture.top();scenarioFixture.top().querySelector('[data-role="scenario-select"]').value='7';scenarioFixture.copyGet=scenarioFixture.hold('get');scenarioFixture.click('confirm');`);
       if(invalidate==='scenario') { await js(`scenarioFixture.commands.scenarios.deleteOne(7);`); }
-      else if(invalidate==='channel') { await js(`scenarioFixture.commands.channels.update(2,{name:'新渠道',ownerLocation:'HK'});`); }
+      else if(invalidate==='channel') { await js(`scenarioFixture.commands.channels.update(2,{name:'新渠道',ownerLocation:'AU'});`); }
       else { await js(`scenarioFixture.click('cancel');`); }
       await settle();
       await js(`scenarioFixture.copyGet.resolve(scenarioFixture.copyGet.result);`); await settle();
@@ -185,12 +185,12 @@ module.exports = async ({ js, load, reset, assert, test }) => {
   await test('导出渠道订阅保留勾选、移除已删除项、旧list晚到无覆盖并退出退订', async () => {
     await setup();
     await js(`scenarioFixture.exportList=scenarioFixture.hold('channelList');scenarioFixture.click('export-scenario-bundle');void 0;`); await settle();
-    await js(`scenarioFixture.commands.channels.update(2,{name:'通知后导出渠道',ownerLocation:'HK'});`); await settle();
+    await js(`scenarioFixture.commands.channels.update(2,{name:'通知后导出渠道',ownerLocation:'AU'});`); await settle();
     await js(`scenarioFixture.exportList.resolve(scenarioFixture.exportList.result);`); await settle();
     assert.match(await js('scenarioFixture.top().textContent'), /通知后导出渠道/);
     await js(`scenarioFixture.top().querySelector('[data-channel-id="2"]').checked=false;scenarioFixture.commands.channels.create({name:'新增导出渠道',ownerLocation:'US'});`); await settle();
     assert.deepEqual(await js(`Array.from(scenarioFixture.top().querySelectorAll('[data-channel-id]'),checkbox=>[checkbox.dataset.channelId,checkbox.checked])`), [['1',true],['2',false],['3',true]]);
-    await js(`scenarioFixture.originalChannelList=desktopApi.channels.list;scenarioFixture.channelReadCount=0;scenarioFixture.exportRefresh=scenarioFixture.hold('manualChannels');desktopApi.channels.list=()=>{const response=scenarioFixture.originalChannelList();if(++scenarioFixture.channelReadCount!==2)return response;response.then(result=>{scenarioFixture.exportRefresh.result=result;});return scenarioFixture.exportRefresh.promise;};scenarioFixture.commands.channels.update(2,{name:'再次更新渠道',ownerLocation:'HK'});`); await settle();
+    await js(`scenarioFixture.originalChannelList=desktopApi.channels.list;scenarioFixture.channelReadCount=0;scenarioFixture.exportRefresh=scenarioFixture.hold('manualChannels');desktopApi.channels.list=()=>{const response=scenarioFixture.originalChannelList();if(++scenarioFixture.channelReadCount!==2)return response;response.then(result=>{scenarioFixture.exportRefresh.result=result;});return scenarioFixture.exportRefresh.promise;};scenarioFixture.commands.channels.update(2,{name:'再次更新渠道',ownerLocation:'AU'});`); await settle();
     await js(`scenarioFixture.top().querySelector('[data-channel-id="3"]').checked=false;scenarioFixture.exportRefresh.resolve(scenarioFixture.exportRefresh.result);`); await settle();
     assert.equal(await js(`scenarioFixture.top().querySelector('[data-channel-id="3"]').checked`), false, '读请求在途作出的改选也必须保留');
     await js(`desktopApi.channels.list=scenarioFixture.originalChannelList;scenarioFixture.top().querySelector('[data-channel-id="3"]').checked=true;`);

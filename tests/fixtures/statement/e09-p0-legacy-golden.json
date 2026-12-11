@@ -130,8 +130,8 @@
       {"sourceRowNumber": 3},
       {"sourceRowNumber": 2}
     ],
-    "currentFileName": "中行-上海-M001-COMMON-2026-08-02.xlsx",
-    "allFileName": "中行-上海-COMMON-2026-08-01~2026-08-02.xlsx",
+    "currentFileName": "CITI-GB-M001-COMMON-2026-08-02.xlsx",
+    "allFileName": "CITI-GB-COMMON-2026-08-01~2026-08-02.xlsx",
     "currentWarnings": [],
     "allWarnings": [
       {"type": "detail-row-skipped", "rowNumber": 3, "creditAmount": "0", "debitAmount": "0"}
@@ -146,34 +146,34 @@
       [46236, "M001", "USD", "", 40]
     ],
     "detailCache": {
-      "current": "中行-上海-M001-COMMON-2026-08-02.xlsx",
-      "all": "中行-上海-COMMON-2026-08-01~2026-08-02.xlsx",
+      "current": "CITI-GB-M001-COMMON-2026-08-02.xlsx",
+      "all": "CITI-GB-COMMON-2026-08-01~2026-08-02.xlsx",
       "statementSessionKey": "1",
       "currentBatchId": "batch-2"
     },
     "allBalanceOnly": {
-      "fileName": "中行-上海-BALANCE-2026-08-01~2026-08-02.xlsx",
+      "fileName": "CITI-GB-BALANCE-2026-08-01~2026-08-02.xlsx",
       "warnings": [],
       "workbookRows": [
-        ["中行", "上海", "EUR", "M001", 46236, "", "", 900, ""],
-        ["中行", "上海", "USD", "M001", 46235, "", "", 1000, ""],
-        ["中行", "上海", "USD", "M001", 46236, "", "", 1100, ""]
+        ["CITI", "GB", "EUR", "M001", 46236, "", "", 900, ""],
+        ["CITI", "GB", "USD", "M001", 46235, "", "", 1000, ""],
+        ["CITI", "GB", "USD", "M001", 46236, "", "", 1100, ""]
       ],
       "cache": {
-        "fileName": "中行-上海-BALANCE-2026-08-01~2026-08-02.xlsx",
-        "templateName": "中行-上海"
+        "fileName": "CITI-GB-BALANCE-2026-08-01~2026-08-02.xlsx",
+        "templateName": "CITI-GB"
       }
     }
   },
   "balance": {
     "calculatedEndingBalance": 1075,
     "multiCurrencyRecords": [
-      ["中行", "上海", "USD", "M001", "2026-08-01", "", "", 1075, ""],
-      ["中行", "上海", "EUR", "M001", "2026-08-01", "", "", 880, ""]
+      ["CITI", "GB", "USD", "M001", "2026-08-01", "", "", 1075, ""],
+      ["CITI", "GB", "EUR", "M001", "2026-08-01", "", "", 880, ""]
     ],
     "multiCurrencyWorkbookRows": [
-      ["中行", "上海", "USD", "M001", 46235, "", "", 1075, ""],
-      ["中行", "上海", "EUR", "M001", 46235, "", "", 880, ""]
+      ["CITI", "GB", "USD", "M001", 46235, "", "", 1075, ""],
+      ["CITI", "GB", "EUR", "M001", 46235, "", "", 880, ""]
     ]
   },
   "manualSeed": {
@@ -182,11 +182,11 @@
       "currency": "USD",
       "billDate": "2026-07-31",
       "endBalance": 1234.56,
-      "templateName": "中行-上海",
+      "templateName": "CITI-GB",
       "generationMethod": "人工录入",
       "updatedAt": "2026-08-27T12:34:56.000Z"
     },
-    "relativePath": "balance-seeds/中行.json",
-    "fileText": "[\n  {\n    \"merchantId\": \"M001\",\n    \"currency\": \"USD\",\n    \"billDate\": \"2026-07-31\",\n    \"endBalance\": 1234.56,\n    \"templateName\": \"中行-上海\",\n    \"生成方式\": \"人工录入\",\n    \"updatedAt\": \"2026-08-27T12:34:56.000Z\"\n  }\n]\n"
+    "relativePath": "balance-seeds/CITI.json",
+    "fileText": "[\n  {\n    \"merchantId\": \"M001\",\n    \"currency\": \"USD\",\n    \"billDate\": \"2026-07-31\",\n    \"endBalance\": 1234.56,\n    \"templateName\": \"CITI-GB\",\n    \"生成方式\": \"人工录入\",\n    \"updatedAt\": \"2026-08-27T12:34:56.000Z\"\n  }\n]\n"
   }
 }

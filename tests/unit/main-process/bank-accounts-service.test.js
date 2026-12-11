@@ -68,7 +68,7 @@ function setup(t, overrides = {}) {
 const rows = (...specs) => [HEADERS, ...specs];
 
 test('单元格文本：字符串去首尾空格，数值、日期、布尔转为显示文本', () => {
-  assert.equal(cellText('  招商银行 '), '招商银行');
+  assert.equal(cellText('  SCB '), 'SCB');
   assert.equal(cellText(6222000012345678), '6222000012345678');
   assert.equal(cellText(-0), '0');
   assert.equal(cellText(new Date(2024, 0, 2)), '2024-01-02');
@@ -81,12 +81,12 @@ test('单元格文本：字符串去首尾空格，数值、日期、布尔转�
 test('表头识别：只认与当前结构完全一致的工作表；空行跳过但保留 Excel 行号；超出表头的列不读取', () => {
   const parsed = parse(workbookBytes([
     ['说明', [['这是说明页']]],
-    ['账户', [[...HEADERS, ''], ['招商银行', 6222, '正常', new Date(2024, 0, 2), '多余'], [], ['', '', '', ''], [' 花旗 ', '88', '注销', '']]]
+    ['账户', [[...HEADERS, ''], ['SCB', 6222, '正常', new Date(2024, 0, 2), '多余'], [], ['', '', '', ''], [' 花旗 ', '88', '注销', '']]]
   ]));
   assert.equal(parsed.ok, true);
   assert.equal(parsed.sheetName, '账户');
   assert.deepEqual(parsed.rows, [
-    { excelRowNumber: 2, channel: '招商银行', values: ['招商银行', '6222', '正常', '2024-01-02'] },
+    { excelRowNumber: 2, channel: 'SCB', values: ['SCB', '6222', '正常', '2024-01-02'] },
     { excelRowNumber: 5, channel: '花旗', values: ['花旗', '88', '注销', ''] }
   ]);
 });
@@ -100,7 +100,7 @@ test('表头不一致时列出与当前结构的差异；多个工作表一致�
   const ambiguous = parse(workbookBytes([['A', rows()], ['B', rows()]]));
   assert.equal(ambiguous.message, '文件中有 2 个工作表与清结算银行账户表结构一致，无法确定使用哪一个：a.xlsx');
   assert.deepEqual(ambiguous.detailLines, ['工作表「A」', '工作表「B」']);
-  assert.equal(parse(workbookBytes([['S', [[], HEADERS, ['招商银行', '1', '正常', '']]]])).ok, false);
+  assert.equal(parse(workbookBytes([['S', [[], HEADERS, ['SCB', '1', '正常', '']]]])).ok, false);
   assert.equal(parse(Buffer.from('not a workbook at all')).ok, false);
 });
 
@@ -120,7 +120,7 @@ test('预检拦截：未经选择框的路径、不支持的扩展名、空文�
     if (filePath.endsWith('big.xlsx')) throw Object.assign(new Error(`文件超过 ${maxBytes / 1024 / 1024} MiB`), { code: 'BANK_ACCOUNT_FILE_TOO_LARGE' });
     return fs.promises.readFile(filePath);
   } });
-  const ok = env.file('ok.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const ok = env.file('ok.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   assert.equal((await env.service.prepareImport({ filePath: path.join(env.root, 'other.xlsx') })).message, '请通过【导入银行账户信息】选择文件');
   const csv = path.join(env.root, 'a.csv');
   fs.writeFileSync(csv, 'x');
@@ -145,7 +145,7 @@ test('预检拦截：未经选择框的路径、不支持的扩展名、空文�
 
 test('导入：确认后写入原文件与账户行并通知；再次导入删除旧原文件；预检令牌只能用一次', async (t) => {
   const env = setup(t);
-  const first = env.file('第一份.xlsx', [['S', rows(['招商银行', '1', '正常', ''], ['花旗', '2', '注销', ''])]]);
+  const first = env.file('第一份.xlsx', [['S', rows(['SCB', '1', '正常', ''], ['花旗', '2', '注销', ''])]]);
   const prepared = await env.service.prepareImport({ filePath: first });
   assert.deepEqual({ ...prepared, importToken: typeof prepared.importToken }, {
     status: 'success', importToken: 'string', fileName: '第一份.xlsx', sheetName: 'S', structureLabel: 'V1',
@@ -171,7 +171,7 @@ test('导入：确认后写入原文件与账户行并通知；再次导入删�
 
 test('预检后账户表已被另一次导入替换：确认时提示重新导入，不写入、不留下原文件', async (t) => {
   const env = setup(t);
-  const first = env.file('a.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const first = env.file('a.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   const second = env.file('b.xlsx', [['S', rows(['花旗', '2', '正常', ''])]]);
   const stale = await env.service.prepareImport({ filePath: second });
   const winner = await env.service.prepareImport({ filePath: first });
@@ -184,7 +184,7 @@ test('预检后账户表已被另一次导入替换：确认时提示重新导�
 
 test('保存原文件失败或写库失败：账户表不变，新原文件被清理', async (t) => {
   const writeFailure = setup(t, { writeStoredFile: async () => { throw new Error('ENOSPC: no space left on device'); } });
-  const file = writeFailure.file('a.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const file = writeFailure.file('a.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   const prepared = await writeFailure.service.prepareImport({ filePath: file });
   assert.equal((await writeFailure.service.commitImport({ importToken: prepared.importToken })).message,
     '保存原表文件失败，账户表未改变：ENOSPC: no space left on device');
@@ -201,7 +201,7 @@ test('保存原文件失败或写库失败：账户表不变，新原文件被�
 
 test('预检暂存最多 2 份且 30 分钟后失效；放弃的预检不能再提交', async (t) => {
   const env = setup(t);
-  const file = env.file('a.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const file = env.file('a.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   const first = await env.service.prepareImport({ filePath: file });
   const second = await env.service.prepareImport({ filePath: file });
   const third = await env.service.prepareImport({ filePath: file });
@@ -215,7 +215,7 @@ test('预检暂存最多 2 份且 30 分钟后失效；放弃的预检不能再�
 
 test('首次读取概况时清理未被引用的旧原文件与写入中断的临时文件，其他文件不动', async (t) => {
   const env = setup(t);
-  const file = env.file('a.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const file = env.file('a.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   const prepared = await env.service.prepareImport({ filePath: file });
   await env.service.commitImport({ importToken: prepared.importToken });
   const [kept] = env.stored();
@@ -232,7 +232,7 @@ test('首次读取概况时清理未被引用的旧原文件与写入中断的�
 test('另存为原表：字节一致；拒绝相对路径与存放目录；原文件被改动时拒绝且不改写目标', async (t) => {
   const env = setup(t);
   assert.deepEqual(env.service.resolveOriginal(), { status: 'failed', message: '尚未导入银行账户信息', detailLines: [] });
-  const file = env.file('原表.xlsx', [['S', rows(['招商银行', '1', '正常', ''])]]);
+  const file = env.file('原表.xlsx', [['S', rows(['SCB', '1', '正常', ''])]]);
   const prepared = await env.service.prepareImport({ filePath: file });
   await env.service.commitImport({ importToken: prepared.importToken });
   assert.deepEqual(env.service.resolveOriginal(), { status: 'success', fileName: '原表.xlsx', extension: 'xlsx' });
@@ -253,7 +253,7 @@ test('另存为原表：字节一致；拒绝相对路径与存放目录；原�
 test('分页查询：渠道筛选、页大小上限与未导入时的空结果', async (t) => {
   const env = setup(t);
   assert.deepEqual(env.service.list({}), { status: 'success', snapshotNo: 0, headers: [], channel: '', total: 0, offset: 0, limit: 200, rows: [] });
-  const data = Array.from({ length: 7 }, (_value, index) => [index % 2 ? '花旗' : '招商银行', String(index), '正常', '']);
+  const data = Array.from({ length: 7 }, (_value, index) => [index % 2 ? '花旗' : 'SCB', String(index), '正常', '']);
   const file = env.file('a.xlsx', [['S', rows(...data)]]);
   const prepared = await env.service.prepareImport({ filePath: file });
   await env.service.commitImport({ importToken: prepared.importToken });
@@ -261,5 +261,5 @@ test('分页查询：渠道筛选、页大小上限与未导入时的空结果',
   assert.deepEqual([page.total, page.rows.map((row) => row.values[1]), page.headers], [3, ['3', '5'], HEADERS]);
   assert.equal(env.service.list({ limit: 10000 }).limit, 500);
   assert.equal(env.service.list({ limit: -1, offset: -5 }).offset, 0);
-  assert.deepEqual((await env.service.getOverview()).channels, [{ channel: '花旗', rowCount: 3 }, { channel: '招商银行', rowCount: 4 }]);
+  assert.deepEqual((await env.service.getOverview()).channels, [{ channel: '花旗', rowCount: 3 }, { channel: 'SCB', rowCount: 4 }]);
 });

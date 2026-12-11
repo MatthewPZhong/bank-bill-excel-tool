@@ -65,7 +65,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.15 PR #246 审查：进入网银账单时的渠道冲突提示不替换已有弹窗（如启动时的更新说明），等其关闭后再弹；期间离开模块则不弹。
   await test('渠道冲突提示等已有弹窗关闭后再弹，不替换应用级弹窗；等待期间离开模块则不弹', async () => {
     await setup();
-    const conflicts = "({status:'success',channels:[{channelId:3,channelName:'招商银行-上海',conflicts:[{bankAccountId:'111',candidates:[]}]}]})";
+    const conflicts = "({status:'success',channels:[{channelId:3,channelName:'SCB-GB',conflicts:[{bankAccountId:'111',candidates:[]}]}]})";
     await js(`{const f=statementFixture;f.controller.leave();f.conflicts=f.defer();f.next.conflicts=f.conflicts;
       f.other=f.bridge.openModal(()=>f.modal('更新说明'),{owner:'application'}).handle;f.controller.enter();}void 0;`);
     await tick();
@@ -75,7 +75,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { count: 1, title: '更新说明', otherOpen: true }, '冲突提示不替换已有弹窗');
     await js(`statementFixture.other.close({status:'submitted'});void 0;`);
     await tick(); await tick();
-    assert.match(await js(`statementFixture.top()?.textContent||''`), /升级后，渠道「招商银行-上海」的账户映射有设置不一致的账户号/);
+    assert.match(await js(`statementFixture.top()?.textContent||''`), /升级后，渠道「SCB-GB」的账户映射有设置不一致的账户号/);
     await js(`statementFixture.host.closeTop();void 0;`);
     await tick();
 
@@ -132,12 +132,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { count: 2, alert: true, args: { importToken: 'tok-1', bankName: 'metacomp', region: 'sg' } }, '重名时弹框保留并提示');
     await js(`statementFixture.host.closeTop();void 0;`);
     await tick();
-    await js(`{const f=statementFixture;const region=f.top().querySelector('[data-field="region"]');region.value='hk';region.dispatchEvent(new InputEvent('input',{bubbles:true}));
-      f.next.templateImport={status:'success',message:'已导入模板「METACOMP-HK」，请在模板管理中维护映射关系'};f.top().querySelector('[data-action="confirm"]').click();}void 0;`);
+    await js(`{const f=statementFixture;const region=f.top().querySelector('[data-field="region"]');region.value='au';region.dispatchEvent(new InputEvent('input',{bubbles:true}));
+      f.next.templateImport={status:'success',message:'已导入模板「METACOMP-AU」，请在模板管理中维护映射关系'};f.top().querySelector('[data-action="confirm"]').click();}void 0;`);
     await tick(); await tick();
     assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,text:statementFixture.text(),
       refreshed:statementFixture.calls.some(call=>call.name==='templatesList'),discards:statementFixture.calls.filter(call=>call.name==='discardImport').length})`),
-      { count: 0, text: '已导入模板「METACOMP-HK」，请在模板管理中维护映射关系', refreshed: true, discards: 0 });
+      { count: 0, text: '已导入模板「METACOMP-AU」，请在模板管理中维护映射关系', refreshed: true, discards: 0 });
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
 
@@ -459,10 +459,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('导入因币种未维护大账号被阻断时，弹窗列出明细并禁用导出', async () => {
     await setup();
     await js(`statementFixture.next.import={status:'error',message:'有 2 行明细的币种为空或未在【映射管理】中维护大账号',errorCode:'CURRENCY_BIG_ACCOUNT_UNMAPPED',
-      detailLines:['模板「招商银行-上海」文件「a.xlsx」币种「GBP」：第 3 行','模板「招商银行-上海」文件「a.xlsx」币种「（空）」：第 5 行'],errorReportReady:true};
+      detailLines:['模板「SCB-GB」文件「a.xlsx」币种「GBP」：第 3 行','模板「SCB-GB」文件「a.xlsx」币种「（空）」：第 5 行'],errorReportReady:true};
       statementFixture.controller.commands.importFile()`); await tick();
     assert.deepEqual(await js('statementFixture.alerts'), [
-      '有 2 行明细的币种为空或未在【映射管理】中维护大账号\n模板「招商银行-上海」文件「a.xlsx」币种「GBP」：第 3 行\n模板「招商银行-上海」文件「a.xlsx」币种「（空）」：第 5 行'
+      '有 2 行明细的币种为空或未在【映射管理】中维护大账号\n模板「SCB-GB」文件「a.xlsx」币种「GBP」：第 3 行\n模板「SCB-GB」文件「a.xlsx」币种「（空）」：第 5 行'
     ]);
     assert.equal(await js(`document.getElementById('exportDetailBtn').disabled&&document.getElementById('exportBalanceBtn').disabled`), true);
     await js(`statementFixture.next.import={status:'error',message:'测试错误',errorCode:'FILE_READ',detailLines:['不弹窗'],errorReportReady:true};statementFixture.controller.commands.importFile()`); await tick();
@@ -471,18 +471,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.21：渠道同一账户命中余额方式不同的子模板时整批阻断：导入、未开始的拒绝（完成大账号选择时发现）与「导出全部」都逐账户列出
   await test('渠道同一账户命中不同余额方式时，导入、未开始的拒绝与导出都列出逐账户明细', async () => {
     await setup();
-    const message = '渠道「招商银行-上海」下同一账户命中了余额方式不同的子模板，无法生成余额，请在映射关系管理中统一这些子模板的余额方式后整批重新导入';
-    const lines = ['账户 M201（USD）：CMB-SH（取账单余额列）、招商银行-上海（通过发生额计算）'];
+    const message = '渠道「SCB-GB」下同一账户命中了余额方式不同的子模板，无法生成余额，请在映射关系管理中统一这些子模板的余额方式后整批重新导入';
+    const lines = ['账户 M201（USD）：STANCHART-UK（取账单余额列）、SCB-GB（通过发生额计算）'];
     const result = (extra) => JSON.stringify({ status: 'error', message, errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH', detailLines: lines, errorReportReady: false, ...extra });
     await js(`statementFixture.next.import=${result({})};statementFixture.controller.commands.importFile()`); await tick();
     assert.deepEqual(await js('statementFixture.alerts'), [`${message}\n${lines[0]}`]);
     await js(`statementFixture.next.import=${result({ preservesSession: true })};statementFixture.controller.commands.importFile()`); await tick();
-    assert.match(await js('statementFixture.top().textContent'), /账户 M201（USD）：CMB-SH（取账单余额列）/);
+    assert.match(await js('statementFixture.top().textContent'), /账户 M201（USD）：STANCHART-UK（取账单余额列）/);
     await js(`statementFixture.host.closeTop();`); await tick();
     await js(`statementFixture.next.balance=${result({})};statementFixture.controller.commands.exportBalance()`); await tick();
     assert.deepEqual(await js('statementFixture.alerts.slice(1)'), [`${message}\n${lines[0]}`]);
     // 出余额的子模板有交易缺账单日期或 MerchantId：同样逐行列出
-    const missing = { status: 'error', errorCode: 'CHANNEL_BALANCE_ROWS_INCOMPLETE', message: '渠道「招商银行-上海」出余额的子模板有交易缺少账单日期或 MerchantId', detailLines: ['文件「b.xlsx」（子模板「CMB-SH」）第2行：缺少 MerchantId（账单日期：2026-09-01）'], errorReportReady: false };
+    const missing = { status: 'error', errorCode: 'CHANNEL_BALANCE_ROWS_INCOMPLETE', message: '渠道「SCB-GB」出余额的子模板有交易缺少账单日期或 MerchantId', detailLines: ['文件「b.xlsx」（子模板「STANCHART-UK」）第2行：缺少 MerchantId（账单日期：2026-09-01）'], errorReportReady: false };
     await js(`statementFixture.next.balance=${JSON.stringify(missing)};statementFixture.controller.commands.exportBalance()`); await tick();
     assert.deepEqual(await js('statementFixture.alerts.slice(2)'), [`${missing.message}\n${missing.detailLines[0]}`]);
     // 离开账单页期间导入失败返回：回到本页时仍弹窗列出明细

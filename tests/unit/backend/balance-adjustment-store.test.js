@@ -29,49 +29,49 @@ test.afterEach(() => {
 
 test.describe('readBalanceAdjustments', () => {
   test('文件不存在 → 空数组', () => {
-    assert.deepEqual(readBalanceAdjustments(tmpRoot, '工商'), []);
+    assert.deepEqual(readBalanceAdjustments(tmpRoot, 'DB'), []);
   });
 
   test('合法 JSON → 反序列化', () => {
-    writeBalanceAdjustments(tmpRoot, '工商', [
+    writeBalanceAdjustments(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026-05-22', adjustmentValue: 100.5 }
     ]);
-    const r = readBalanceAdjustments(tmpRoot, '工商');
+    const r = readBalanceAdjustments(tmpRoot, 'DB');
     assert.equal(r.length, 1);
     assert.equal(r[0].merchantId, 'M001');
     assert.equal(r[0].adjustmentValue, 100.5);
   });
 
   test('过滤无效行（缺 merchantId / effectiveDate / adjustmentValue）', () => {
-    writeBalanceAdjustments(tmpRoot, '工商', [
+    writeBalanceAdjustments(tmpRoot, 'DB', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026-05-22', adjustmentValue: 100 },
       // 写后被 normalize；下面手动写入非法行
     ]);
     // 直接写入非法 JSON 测试 read 过滤
-    const filePath = path.join(tmpRoot, 'balance-adjustments', '工商.json');
+    const filePath = path.join(tmpRoot, 'balance-adjustments', 'DB.json');
     fs.writeFileSync(filePath, JSON.stringify([
       { merchantId: '', currency: '', effectiveDate: '2026-05-22', adjustmentValue: 100 },
       { merchantId: 'M002', currency: '', effectiveDate: '', adjustmentValue: 100 },
       { merchantId: 'M003', currency: '', effectiveDate: '2026-05-22', adjustmentValue: null },
       { merchantId: 'M004', currency: '', effectiveDate: '2026-05-22', adjustmentValue: 50 }
     ]));
-    const r = readBalanceAdjustments(tmpRoot, '工商');
+    const r = readBalanceAdjustments(tmpRoot, 'DB');
     assert.equal(r.length, 1);
     assert.equal(r[0].merchantId, 'M004');
   });
 
   test('文件损坏 → 空数组（不抛错）', () => {
-    const filePath = path.join(tmpRoot, 'balance-adjustments', '工商.json');
+    const filePath = path.join(tmpRoot, 'balance-adjustments', 'DB.json');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, '{bad json');
-    assert.deepEqual(readBalanceAdjustments(tmpRoot, '工商'), []);
+    assert.deepEqual(readBalanceAdjustments(tmpRoot, 'DB'), []);
   });
 
   test('非数组 → 空数组', () => {
-    const filePath = path.join(tmpRoot, 'balance-adjustments', '工商.json');
+    const filePath = path.join(tmpRoot, 'balance-adjustments', 'DB.json');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, '{}');
-    assert.deepEqual(readBalanceAdjustments(tmpRoot, '工商'), []);
+    assert.deepEqual(readBalanceAdjustments(tmpRoot, 'DB'), []);
   });
 });
 
@@ -81,35 +81,35 @@ test.describe('readBalanceAdjustments', () => {
 
 test.describe('writeBalanceAdjustments', () => {
   test('正常写入 + 自动创建目录', () => {
-    writeBalanceAdjustments(tmpRoot, '建行', [
+    writeBalanceAdjustments(tmpRoot, 'HSBC', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026-05-22', adjustmentValue: 100 }
     ]);
-    const r = readBalanceAdjustments(tmpRoot, '建行');
+    const r = readBalanceAdjustments(tmpRoot, 'HSBC');
     assert.equal(r.length, 1);
   });
 
   test('日期格式归一：2026/5/22 → 2026-05-22', () => {
-    writeBalanceAdjustments(tmpRoot, '建行', [
+    writeBalanceAdjustments(tmpRoot, 'HSBC', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026/5/22', adjustmentValue: 100 }
     ]);
-    const r = readBalanceAdjustments(tmpRoot, '建行');
+    const r = readBalanceAdjustments(tmpRoot, 'HSBC');
     assert.equal(r[0].effectiveDate, '2026-05-22');
   });
 
   test('updatedAt 自动写入当前时间', () => {
-    writeBalanceAdjustments(tmpRoot, '建行', [
+    writeBalanceAdjustments(tmpRoot, 'HSBC', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026-05-22', adjustmentValue: 100 }
     ]);
-    const r = readBalanceAdjustments(tmpRoot, '建行');
+    const r = readBalanceAdjustments(tmpRoot, 'HSBC');
     assert.ok(r[0].updatedAt.length > 0);
   });
 
   test('文件名 sanitize：剥非法字符（/）', () => {
-    writeBalanceAdjustments(tmpRoot, '工商/北京', [
+    writeBalanceAdjustments(tmpRoot, 'DB/LU', [
       { merchantId: 'M001', currency: 'CNY', effectiveDate: '2026-05-22', adjustmentValue: 100 }
     ]);
     // 用 sanitize 后名读出
-    const r = readBalanceAdjustments(tmpRoot, '工商/北京');
+    const r = readBalanceAdjustments(tmpRoot, 'DB/LU');
     assert.equal(r.length, 1);
   });
 

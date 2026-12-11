@@ -110,14 +110,14 @@ async function run() {
     // Step 5: toBalanceRows 模板字段填充
     // ============================================================
     const records = [
-      { bankName: '招商银行', location: '上海', merchantId: 'ACC-A', currency: 'CNY', billDate: '2026-03-31', endBalance: 10000 },
-      { bankName: '工商银行', location: '北京', merchantId: 'ACC-B', currency: 'USD', billDate: '2026-03-31', endBalance: 2000 }
+      { bankName: 'SCB', location: 'GB', merchantId: 'ACC-A', currency: 'CNY', billDate: '2026-03-31', endBalance: 10000 },
+      { bankName: 'DB', location: 'LU', merchantId: 'ACC-B', currency: 'USD', billDate: '2026-03-31', endBalance: 2000 }
     ];
     const balanceFields = ['银行名称', '所在地', '银行账号', '币种', '账单日期', '期末余额'];
     const rows = monthlyBalance.toBalanceRows(records, balanceFields);
     assertEq(rows.length, 2, 'Step5.toBalanceRows 返回 2 行');
-    assertEq(rows[0], ['招商银行', '上海', 'ACC-A', 'CNY', '2026-03-31', 10000], 'Step5.第 1 行字段填充正确');
-    assertEq(rows[1], ['工商银行', '北京', 'ACC-B', 'USD', '2026-03-31', 2000], 'Step5.第 2 行字段填充正确');
+    assertEq(rows[0], ['SCB', 'GB', 'ACC-A', 'CNY', '2026-03-31', 10000], 'Step5.第 1 行字段填充正确');
+    assertEq(rows[1], ['DB', 'LU', 'ACC-B', 'USD', '2026-03-31', 2000], 'Step5.第 2 行字段填充正确');
 
     // 自定义字段顺序
     const customFields = ['银行账号', '期末余额', '币种'];

@@ -1077,7 +1077,7 @@ test('来源文本日期只去掉完整、有效的时间后缀：时间之后�
   assert.equal(parseBackfillDate('26/09/2026 10:15'), '2026-09-26');
   assert.equal(parseBackfillDate('26/09/2026, 10:15 AM'), '2026-09-26');
   assert.equal(parseBackfillDate('26 Sep 2026 10:15:30.123'), '2026-09-26');
-  assert.equal(parseBackfillDate('2026-09-26T08:30:00+08:00'), '2026-09-26');
+  assert.equal(parseBackfillDate('2026-09-26T08:30:00-08:00'), '2026-09-26');
   assert.equal(parseBackfillDate('2026-09-26T00:00:00Z'), '2026-09-26');
 });
 

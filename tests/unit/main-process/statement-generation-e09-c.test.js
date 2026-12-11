@@ -135,8 +135,8 @@ function writeDetailArtifact(filePath, records, headers = DETAIL_HEADERS) {
 
 function balanceRecord(values = {}) {
   return BALANCE_HEADERS.map((header) => ({
-    银行名称: '中行',
-    所在地: '上海',
+    银行名称: 'CITI',
+    所在地: 'GB',
     币种: 'USD',
     银行账号: 'M001',
     账单日期: '2026-08-01',
@@ -286,7 +286,7 @@ function importInput(filePath, evidence) {
     sessionOwner: {
       sessionKey: 'template-e09-c',
       templateId: 'template-e09-c',
-      templateName: '中行-上海'
+      templateName: 'CITI-GB'
     },
     sources: [source(filePath)],
     templateCatalog: [createStatementTemplateCatalogEntry('direct', evidence.snapshot)]
@@ -296,7 +296,7 @@ function importInput(filePath, evidence) {
 function templateEvidence(overrides = {}) {
   return createStatementTemplateEvidence({
     templateId: 'template-e09-c',
-    templateName: '中行-上海',
+    templateName: 'CITI-GB',
     expectedSourceHeaders: ['Date', 'Credit', 'Debit', 'Currency', 'Account'],
     orderedTargetFields: ['BillDate', 'Credit Amount', 'Debit Amount', 'Currency', 'MerchantId'],
     mappingByField: {
@@ -776,7 +776,7 @@ test('final generation safepoint后来源漂移在manifest handoff前fail closed
   await assert.rejects(
     executeStatementGenerationWithSafepoints({
       session: generationSession({
-        template: { name: '中行-上海' },
+        template: { name: 'CITI-GB' },
         mappingByTargetField,
         balanceRequested: false
       }),
@@ -814,7 +814,7 @@ test('已登记success completion但release-ack未到时shutdown cancel仍权威
     ['2026-08-01', 10, '', 'USD', 'M001', 100]
   ]);
   seedStatementBalance(storage, {
-    templateName: '中行-上海', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 90
+    templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 90
   });
   const evidence = templateEvidence({
     expectedSourceHeaders: ['Date', 'Credit', 'Debit', 'Currency', 'Account', 'Balance'],
@@ -916,15 +916,15 @@ test('filename parent session按child template digest生成混合明细与余额
     ['2026-08-22', 80, '', 'USD', 'A001', 1200]
   ]);
   seedStatementBalance(storage, {
-    templateName: '中行-上海', merchantId: 'A001', currency: 'USD', billDate: '2026-08-19', endBalance: 1000
+    templateName: 'CITI-GB', merchantId: 'A001', currency: 'USD', billDate: '2026-08-19', endBalance: 1000
   });
   seedStatementBalance(storage, {
-    templateName: '汇丰-香港', merchantId: 'B001', currency: 'EUR', billDate: '2026-08-20', endBalance: 1000
+    templateName: '汇丰-US', merchantId: 'B001', currency: 'EUR', billDate: '2026-08-20', endBalance: 1000
   });
   const orderedTargetFields = DETAIL_HEADERS.concat('Balance');
   const alphaEvidence = templateEvidence({
     templateId: 'template-alpha',
-    templateName: '中行-上海',
+    templateName: 'CITI-GB',
     expectedSourceHeaders: ['A日期', 'A贷', 'A借', 'A币种', 'A账号', 'A余额'],
     orderedTargetFields,
     mappingByField: {
@@ -938,7 +938,7 @@ test('filename parent session按child template digest生成混合明细与余额
   });
   const betaEvidence = templateEvidence({
     templateId: 'template-beta',
-    templateName: '汇丰-香港',
+    templateName: '汇丰-US',
     expectedSourceHeaders: ['B日期', 'B贷', 'B借', 'B币种', 'B账号', 'B余额'],
     orderedTargetFields,
     mappingByField: {
@@ -995,8 +995,8 @@ test('filename parent session按child template digest生成混合明细与余额
   ]);
   const balanceRows = outputRows(generated.result.artifacts[1].generationPath);
   assert.deepEqual(balanceRows.map((row) => [row[0], row[1], row[2], row[3], row[4], row[7]]), [
-    ['中行', '上海', 'USD', 'A001', 46254, 1120],
-    ['汇丰', '香港', 'EUR', 'B001', 46255, 970]
+    ['CITI', 'GB', 'USD', 'A001', 46254, 1120],
+    ['汇丰', 'US', 'EUR', 'B001', 46255, 970]
   ]);
   assert.deepEqual(generated.result.artifacts.map((artifact) => artifact.rowCounts), [
     { input: 2, output: 2 },
@@ -1041,9 +1041,9 @@ test('filename parent session按child template digest生成混合明细与余额
     outputRows(generatedAll.result.artifacts[1].generationPath)
       .map((row) => [row[0], row[1], row[2], row[3], row[4], row[7]]),
     [
-      ['中行', '上海', 'USD', 'A001', 46254, 1120],
-      ['中行', '上海', 'USD', 'A001', 46256, 1200],
-      ['汇丰', '香港', 'EUR', 'B001', 46255, 970]
+      ['CITI', 'GB', 'USD', 'A001', 46254, 1120],
+      ['CITI', 'GB', 'USD', 'A001', 46256, 1200],
+      ['汇丰', 'US', 'EUR', 'B001', 46255, 970]
     ]
   );
   assert.deepEqual(generatedAll.result.artifacts.map((artifact) => artifact.rowCounts), [
@@ -1938,7 +1938,7 @@ test('all scope全量0输出以rowCounts+warning可观测并通过相同Publishe
   const inputEvidenceHash = '9'.repeat(64);
   const result = executeStatementGeneration({
     session: generationSession({
-      template: { name: '中行-上海' },
+      template: { name: 'CITI-GB' },
       mappingByTargetField: {
         BillDate: 'Date', MerchantId: 'Account', Currency: 'Curr',
         'Credit Amount': 'Credit', 'Debit Amount': 'Debit'
@@ -2112,7 +2112,7 @@ test('E09-C generation复用四金额mapped rows并保持warning/行序，混合
       billSplitMerge: mapping.billSplitMerge
     });
     const session = generationSession({
-      template: { name: '中行-上海' },
+      template: { name: 'CITI-GB' },
       mappingByTargetField: mapping.mappingByField,
       balanceRequested: false
     });
@@ -2145,10 +2145,10 @@ test('E09-C generation复用四金额mapped rows并保持warning/行序，混合
     ['2026-08-02', 'M001', 'EUR', '', '20', '900']
   ]);
   seedStatementBalance(storage, {
-    templateName: '中行-上海', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 900
+    templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 900
   });
   seedStatementBalance(storage, {
-    templateName: '中行-上海', merchantId: 'M001', currency: 'EUR', billDate: '2026-08-01', endBalance: 920
+    templateName: 'CITI-GB', merchantId: 'M001', currency: 'EUR', billDate: '2026-08-01', endBalance: 920
   });
   const balanceFields = fields.concat('Balance');
   const balanceRows = buildMappedRows({
@@ -2178,7 +2178,7 @@ test('E09-C generation复用四金额mapped rows并保持warning/行序，混合
   });
   const balanceResult = executeStatementGeneration({
     session: generationSession({
-      template: { name: '中行-上海' },
+      template: { name: 'CITI-GB' },
       mappingByTargetField: { MerchantId: 'Account', Balance: 'EndBalance' },
       balanceRequested: true,
       balanceMode: 'statement'
@@ -2307,7 +2307,7 @@ test('空scope、越界resource与partial writer failure均在Publisher前失败
     detailRows
   });
   const session = generationSession({
-    template: { name: '中行-上海' },
+    template: { name: 'CITI-GB' },
     mappingByTargetField: { MerchantId: 'Account', Balance: 'Balance' },
     balanceRequested: true,
     balanceMode: 'statement'

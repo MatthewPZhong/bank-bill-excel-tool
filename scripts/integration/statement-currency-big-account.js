@@ -476,9 +476,9 @@ const PAIRS = [
 // ① + ②
 function verifyCurrencyRowsAndBalances(dir) {
   const env = createEnvironment(dir, 'step1');
-  const { template } = env.defineTemplate('招商银行-上海', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
-  seed(env, '招商银行-上海', 'NET-USD', 'USD', '2026-10-31', 1000);
-  seed(env, '招商银行-上海', 'NET-EUR', 'EUR', '2026-10-31', 500);
+  const { template } = env.defineTemplate('SCB-GB', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
+  seed(env, 'SCB-GB', 'NET-USD', 'USD', '2026-10-31', 1000);
+  seed(env, 'SCB-GB', 'NET-EUR', 'EUR', '2026-10-31', 500);
   const filePath = path.join(dir, 'step1.xlsx');
   writeSource(filePath, [
     ['2026-11-01', 'usd', '100', ''],
@@ -497,7 +497,7 @@ function verifyCurrencyRowsAndBalances(dir) {
     ['NET-USD', 'USD', '2026-11-01', 1100],
     ['NET-USD', 'USD', '2026-11-02', 1070]
   ], 'Step1.两个大账号各一条余额链，分别接上种子');
-  assertEq([result.detail.fileName, result.balance.fileName], ['招商银行-上海-COMMON-2026-11-01~2026-11-02.xlsx', '招商银行-上海-BALANCE-2026-11-01~2026-11-02.xlsx'],
+  assertEq([result.detail.fileName, result.balance.fileName], ['SCB-GB-COMMON-2026-11-01~2026-11-02.xlsx', 'SCB-GB-BALANCE-2026-11-01~2026-11-02.xlsx'],
     'Step1.多个大账号时文件名不带账号');
   assertEq(env.database.getTemplateBigAccounts(template.id, { includeOwn: true }), [], 'Step1.不写入维护大账号的大账号表');
 }
@@ -505,8 +505,8 @@ function verifyCurrencyRowsAndBalances(dir) {
 // ③ + ④
 function verifyUnmappedCurrencyBlocks(dir) {
   const env = createEnvironment(dir, 'step3');
-  const { template } = env.defineTemplate('招商银行-上海', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
-  seed(env, '招商银行-上海', 'NET-USD', 'USD', '2026-10-31', 1000);
+  const { template } = env.defineTemplate('SCB-GB', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
+  seed(env, 'SCB-GB', 'NET-USD', 'USD', '2026-10-31', 1000);
   const fileA = path.join(dir, 'step3-a.xlsx');
   const fileB = path.join(dir, 'step3-b.xlsx');
   const fileOk = path.join(dir, 'step3-ok.xlsx');
@@ -529,9 +529,9 @@ function verifyUnmappedCurrencyBlocks(dir) {
   assertEq(error && error.code, 'CURRENCY_BIG_ACCOUNT_UNMAPPED', 'Step3.未维护币种整批阻断');
   assertTrue(Boolean(error) && /有 4 行明细.*（涉及 2 个文件）.*未生成任何文件/.test(error.message), `Step3.提示行数、文件数与未生成文件：${error && error.message}`);
   assertEq(error && error.detailLines, [
-    '模板「招商银行-上海」文件「step3-a.xlsx」币种「GBP」：第 3、5 行',
-    '模板「招商银行-上海」文件「step3-a.xlsx」币种「（空）」：第 4 行',
-    '模板「招商银行-上海」文件「step3-b.xlsx」币种「JPY」：第 2 行'
+    '模板「SCB-GB」文件「step3-a.xlsx」币种「GBP」：第 3、5 行',
+    '模板「SCB-GB」文件「step3-a.xlsx」币种「（空）」：第 4 行',
+    '模板「SCB-GB」文件「step3-b.xlsx」币种「JPY」：第 2 行'
   ], 'Step3/4.两份文件的问题汇总列出模板、文件、币种和行号');
   assertEq(env.exportFiles(), [], 'Step3.导出目录没有文件');
 
@@ -542,13 +542,13 @@ function verifyUnmappedCurrencyBlocks(dir) {
 // ⑤
 function verifyChannelWithSelfInputSibling(dir) {
   const env = createEnvironment(dir, 'step5');
-  const { template: owner, channelAssignment } = env.defineTemplate('招商银行-上海', {
+  const { template: owner, channelAssignment } = env.defineTemplate('SCB-GB', {
     mappings: currencyOnlyMappings(),
     currencyBigAccounts: PAIRS,
     channelAssignment: { mode: 'create' }
   });
   const childHeaders = ['TxnDate', 'In', 'Out'];
-  const child = env.database.upsertTemplate({ name: 'CMB-SH', sourceFileName: 'CMB-SH.xlsx', headers: childHeaders });
+  const child = env.database.upsertTemplate({ name: 'STANCHART-UK', sourceFileName: 'STANCHART-UK.xlsx', headers: childHeaders });
   const childMappings = [
     { templateField: 'BillDate', mappedField: 'TxnDate', mappedFields: [] },
     { templateField: 'MerchantId', mappedField: `${FIXED_FIELD_VALUE_PREFIX}${MULTI}`, mappedFields: [] },
@@ -563,8 +563,8 @@ function verifyChannelWithSelfInputSibling(dir) {
   const childConfig = env.fns.buildStatementGenerationConfig({
     template: env.database.getTemplate(child.id), mappings: childMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
   });
-  seed(env, '招商银行-上海', 'NET-USD', 'USD', '2026-10-31', 100);
-  seed(env, '招商银行-上海', 'M777', 'HKD', '2026-10-31', 700);
+  seed(env, 'SCB-GB', 'NET-USD', 'USD', '2026-10-31', 100);
+  seed(env, 'SCB-GB', 'M777', 'HKD', '2026-10-31', 700);
   const fileA = path.join(dir, 'step5-a.xlsx');
   const fileB = path.join(dir, 'step5-b.xlsx');
   writeSource(fileA, [['2026-11-01', 'USD', '1', '']]);
@@ -581,7 +581,7 @@ function verifyChannelWithSelfInputSibling(dir) {
 // ⑥
 function verifySaveReadBundleRoundTrip(dir) {
   const env = createEnvironment(dir, 'step6');
-  const { template } = env.defineTemplate('招商银行-上海', {
+  const { template } = env.defineTemplate('SCB-GB', {
     mappings: currencyOnlyMappings('无'),
     currencyBigAccounts: [{ currency: 'usd', merchantId: 'NET-USD' }, { currency: 'HKD', merchantId: 'NET-USD' }, { currency: 'EUR', merchantId: 'NET-EUR' }]
   });
@@ -637,8 +637,8 @@ function verifySaveReadBundleRoundTrip(dir) {
 // ⑦
 function verifyMonthlyBalanceSkips(dir) {
   const env = createEnvironment(dir, 'step7');
-  env.defineTemplate('招商银行-上海', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
-  seed(env, '招商银行-上海', 'NET-USD', 'USD', '2026-10-31', 1000);
+  env.defineTemplate('SCB-GB', { mappings: currencyOnlyMappings(), currencyBigAccounts: PAIRS });
+  seed(env, 'SCB-GB', 'NET-USD', 'USD', '2026-10-31', 1000);
   const assembled = assembleMonthlyBalance({
     db: env.database,
     storageRoot: env.storageRoot,
@@ -647,7 +647,7 @@ function verifyMonthlyBalanceSkips(dir) {
     templateScope: ALL_BANKS_TEMPLATE_SCOPE
   });
   assertEq(assembled.records.length, 0, 'Step7.月度余额导出不包含本模式的模板');
-  assertEq(assembled.stats.skippedTemplates.map((item) => [item.templateName, item.reason]), [['招商银行-上海', 'no-big-accounts']],
+  assertEq(assembled.stats.skippedTemplates.map((item) => [item.templateName, item.reason]), [['SCB-GB', 'no-big-accounts']],
     'Step7.按无大账号跳过（D3，见 backlog）');
 }
 

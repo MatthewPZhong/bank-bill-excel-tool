@@ -234,8 +234,8 @@ function bigAccountPrompt(overrides = {}) {
 
 function manualBalancePrompt(overrides = {}) {
   return {
-    templateName: '中行-上海',
-    bankName: '中行',
+    templateName: 'CITI-GB',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'USD',
     targetBillDate: '2026-08-01',
@@ -603,12 +603,12 @@ test('overwrite confirmation冻结manual-balance单token的exact private/public 
     serviceGeneration: 3,
     sessionRevision: 9,
     record: {
-      bankName: '中行',
+      bankName: 'CITI',
       merchantId: '6222 0212 3456 7890',
       currency: 'USD',
       billDate: '2026-07-31',
       endBalance: 1234.56,
-      templateName: '中行-上海',
+      templateName: 'CITI-GB',
       generationMethod: '人工录入',
       existingIndex: 0
     },

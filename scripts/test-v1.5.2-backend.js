@@ -24,8 +24,8 @@ const FILENAME_MAPPING_TEMPLATE_ID = '__FILENAME_MAPPING__';
 // ---------------------------------------------------------------------------
 const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'v1.5.2');
 
-// Standard headers used by "zhonghang" templates
-const ZHONGHANG_HEADERS = ['日期', '摘要', '借方', '贷方', '余额'];
+// Standard headers used by CITI templates
+const CITI_HEADERS = ['日期', '摘要', '借方', '贷方', '余额'];
 // Different headers for "gonghang" templates
 const GONGHANG_HEADERS = ['交易日期', '交易摘要', '支出', '收入', '账户余额'];
 // Wrong headers (intentionally mismatched)
@@ -43,9 +43,9 @@ function makeWorkbook(filePath, rows) {
 function generateFixtures() {
   fs.mkdirSync(FIXTURE_DIR, { recursive: true });
 
-  // 1. standard zhonghang detail, 5 data rows
-  makeWorkbook(path.join(FIXTURE_DIR, '中行001-明细-20260101.xlsx'), [
-    ZHONGHANG_HEADERS,
+  // 1. standard CITI detail, 5 data rows
+  makeWorkbook(path.join(FIXTURE_DIR, 'CITI001-明细-20260101.xlsx'), [
+    CITI_HEADERS,
     ['2026-01-01', '转账', '1000', '', '50000'],
     ['2026-01-02', '汇款', '', '2000', '52000'],
     ['2026-01-03', '消费', '500', '', '51500'],
@@ -53,16 +53,16 @@ function generateFixtures() {
     ['2026-01-05', '手续费', '5', '', '51505']
   ]);
 
-  // 2. standard zhonghang balance, 3 data rows
-  makeWorkbook(path.join(FIXTURE_DIR, '中行001-余额-20260101.xlsx'), [
-    ZHONGHANG_HEADERS,
+  // 2. standard CITI balance, 3 data rows
+  makeWorkbook(path.join(FIXTURE_DIR, 'CITI001-余额-20260101.xlsx'), [
+    CITI_HEADERS,
     ['2026-01-01', '期初', '', '', '50000'],
     ['2026-01-05', '期末', '', '', '51505'],
     ['2026-01-05', '可用', '', '', '51505']
   ]);
 
   // 3. gonghang detail, 5 data rows
-  makeWorkbook(path.join(FIXTURE_DIR, '工行002-明细-20260101.xlsx'), [
+  makeWorkbook(path.join(FIXTURE_DIR, 'DB002-明细-20260101.xlsx'), [
     GONGHANG_HEADERS,
     ['2026-01-01', '工资', '0', '8000', '108000'],
     ['2026-01-02', '缴费', '300', '0', '107700'],
@@ -74,21 +74,21 @@ function generateFixtures() {
   // 4. no-match scenario, random headers
   makeWorkbook(path.join(FIXTURE_DIR, '无匹配-test.xlsx'), [
     RANDOM_HEADERS,
-    ['张三', '25', '北京'],
-    ['李四', '30', '上海'],
-    ['王五', '28', '广州']
+    ['张三', '25', 'LU'],
+    ['李四', '30', 'GB'],
+    ['王五', '28', 'NZ']
   ]);
 
   // 5. ambiguous match scenario
-  makeWorkbook(path.join(FIXTURE_DIR, '中行-通用.xlsx'), [
-    ZHONGHANG_HEADERS,
+  makeWorkbook(path.join(FIXTURE_DIR, 'CITI-通用.xlsx'), [
+    CITI_HEADERS,
     ['2026-01-01', '测试', '100', '', '100'],
     ['2026-01-02', '测试', '', '200', '300'],
     ['2026-01-03', '测试', '50', '', '250']
   ]);
 
   // 6. wrong headers (header mismatch scenario)
-  makeWorkbook(path.join(FIXTURE_DIR, '中行001-错误表头.xlsx'), [
+  makeWorkbook(path.join(FIXTURE_DIR, 'CITI001-错误表头.xlsx'), [
     WRONG_HEADERS,
     ['数据A', '数据B', '数据C'],
     ['数据D', '数据E', '数据F'],
@@ -97,7 +97,7 @@ function generateFixtures() {
 
   // 7. batch OK file 1
   makeWorkbook(path.join(FIXTURE_DIR, 'batch-ok-1.xlsx'), [
-    ZHONGHANG_HEADERS,
+    CITI_HEADERS,
     ['2026-02-01', '入账', '', '1000', '61000'],
     ['2026-02-02', '出账', '500', '', '60500'],
     ['2026-02-03', '入账', '', '200', '60700']
@@ -105,7 +105,7 @@ function generateFixtures() {
 
   // 8. batch OK file 2
   makeWorkbook(path.join(FIXTURE_DIR, 'batch-ok-2.xlsx'), [
-    ZHONGHANG_HEADERS,
+    CITI_HEADERS,
     ['2026-02-01', '转入', '', '3000', '73000'],
     ['2026-02-02', '转出', '1000', '', '72000'],
     ['2026-02-03', '转入', '', '500', '72500']
@@ -121,13 +121,13 @@ function generateFixtures() {
 
   // 10. multi-block file (repeated header row creates 2 blocks)
   makeWorkbook(path.join(FIXTURE_DIR, 'multi-block.xlsx'), [
-    ZHONGHANG_HEADERS,
+    CITI_HEADERS,
     ['2026-03-01', '交易A1', '100', '', '9900'],
     ['2026-03-02', '交易A2', '', '200', '10100'],
     ['2026-03-03', '交易A3', '50', '', '10050'],
     ['2026-03-04', '交易A4', '', '100', '10150'],
     ['2026-03-05', '交易A5', '30', '', '10120'],
-    ZHONGHANG_HEADERS,
+    CITI_HEADERS,
     ['2026-03-06', '交易B1', '500', '', '9620'],
     ['2026-03-07', '交易B2', '', '600', '10220'],
     ['2026-03-08', '交易B3', '200', '', '10020'],
@@ -407,35 +407,35 @@ function createTestContext() {
   db.init();
 
   const zhTemplate = db.upsertTemplate({
-    name: '中行001',
-    sourceFileName: '中行001.xlsx',
-    headers: ZHONGHANG_HEADERS
+    name: 'CITI001',
+    sourceFileName: 'CITI001.xlsx',
+    headers: CITI_HEADERS
   });
-  db.saveTemplateFilenameFixedField(zhTemplate.id, '中行001');
+  db.saveTemplateFilenameFixedField(zhTemplate.id, 'CITI001');
 
   const zhChildTemplate = db.upsertTemplate({
-    name: '中行001-明细',
-    sourceFileName: '中行001-明细.xlsx',
-    headers: ZHONGHANG_HEADERS
+    name: 'CITI001-明细',
+    sourceFileName: 'CITI001-明细.xlsx',
+    headers: CITI_HEADERS
   });
-  db.saveTemplateFilenameFixedField(zhChildTemplate.id, '中行001');
-  // v3.2.15：主/子模板改为渠道——中行001 新建同名渠道，明细模板加入该渠道。
+  db.saveTemplateFilenameFixedField(zhChildTemplate.id, 'CITI001');
+  // v3.2.15：主/子模板改为渠道——CITI001 新建同名渠道，明细模板加入该渠道。
   const zhChannel = db.saveMappings(zhTemplate.id, [], [], [], undefined, null, { channelAssignment: { mode: 'create' } });
   db.saveMappings(zhChildTemplate.id, [], [], [], undefined, null, {
     channelAssignment: { mode: 'join', channelId: zhChannel.channelAssignment.channelId }
   });
 
   const ghTemplate = db.upsertTemplate({
-    name: '工行002',
-    sourceFileName: '工行002.xlsx',
+    name: 'DB002',
+    sourceFileName: 'DB002.xlsx',
     headers: GONGHANG_HEADERS
   });
-  db.saveTemplateFilenameFixedField(ghTemplate.id, '工行002');
+  db.saveTemplateFilenameFixedField(ghTemplate.id, 'DB002');
 
   const plainTemplate = db.upsertTemplate({
     name: '普通模板',
     sourceFileName: 'plain.xlsx',
-    headers: ZHONGHANG_HEADERS
+    headers: CITI_HEADERS
   });
 
   const allTemplates = db.listTemplates();
@@ -468,25 +468,25 @@ function run() {
   // === G1: template name validation ===
 
   test('T1-1 子名包含主名', () => {
-    const childName = '中行001-明细';
-    const parentName = '中行001';
+    const childName = 'CITI001-明细';
+    const parentName = 'CITI001';
     assert.strictEqual(childName.includes(parentName), true);
   });
 
   test('T1-2 子名不包含主名', () => {
-    const childName = '工行-xxx';
-    const parentName = '中行001';
+    const childName = 'DB-xxx';
+    const parentName = 'CITI001';
     assert.strictEqual(childName.includes(parentName), false);
   });
 
   test('T1-3 同名通过', () => {
-    const childName = '中行001';
-    const parentName = '中行001';
+    const childName = 'CITI001';
+    const parentName = 'CITI001';
     assert.strictEqual(childName.includes(parentName), true);
   });
 
   test('T1-4 空主名不崩溃', () => {
-    const childName = '中行001-明细';
+    const childName = 'CITI001-明细';
     const parentName = '';
     assert.strictEqual(childName.includes(parentName), true);
   });
@@ -494,20 +494,20 @@ function run() {
   // === G3: filename mapping ===
 
   test('T3-1 matchesTemplateHeaders 表头匹配成功', () => {
-    const filePath = path.join(FIXTURE_DIR, '中行001-明细-20260101.xlsx');
+    const filePath = path.join(FIXTURE_DIR, 'CITI001-明细-20260101.xlsx');
     assert.strictEqual(matchesTemplateHeaders(filePath, ctx.zhTemplate), true);
   });
 
   test('T3-2 matchesTemplateHeaders 表头不匹配', () => {
-    const filePath = path.join(FIXTURE_DIR, '中行001-错误表头.xlsx');
+    const filePath = path.join(FIXTURE_DIR, 'CITI001-错误表头.xlsx');
     assert.strictEqual(matchesTemplateHeaders(filePath, ctx.zhTemplate), false);
   });
 
   test('T3-3 单文件唯一命中+表头匹配', () => {
-    const ghFilePath = path.join(FIXTURE_DIR, '工行002-明细-20260101.xlsx');
+    const ghFilePath = path.join(FIXTURE_DIR, 'DB002-明细-20260101.xlsx');
     const ghResult = matchFilenameToTemplates(ghFilePath, ctx.eligibleTemplates);
     assert.strictEqual(ghResult.status, 'unique');
-    assert.strictEqual(ghResult.matchedTemplate.name, '工行002');
+    assert.strictEqual(ghResult.matchedTemplate.name, 'DB002');
     assert.strictEqual(matchesTemplateHeaders(ghFilePath, ghResult.matchedTemplate), true);
   });
 
@@ -520,20 +520,20 @@ function run() {
 
   test('T3-5 单文件多命中', () => {
     const amb1 = ctx.db.upsertTemplate({
-      name: '中行A',
-      sourceFileName: '中行A.xlsx',
-      headers: ZHONGHANG_HEADERS
+      name: 'CITIA',
+      sourceFileName: 'CITIA.xlsx',
+      headers: CITI_HEADERS
     });
-    ctx.db.saveTemplateFilenameFixedField(amb1.id, '中行');
+    ctx.db.saveTemplateFilenameFixedField(amb1.id, 'CITI');
     const amb2 = ctx.db.upsertTemplate({
-      name: '中行B',
-      sourceFileName: '中行B.xlsx',
-      headers: ZHONGHANG_HEADERS
+      name: 'CITIB',
+      sourceFileName: 'CITIB.xlsx',
+      headers: CITI_HEADERS
     });
-    ctx.db.saveTemplateFilenameFixedField(amb2.id, '中行');
+    ctx.db.saveTemplateFilenameFixedField(amb2.id, 'CITI');
 
     const ambEligible = ctx.db.listTemplates().filter((t) => (t.filenameFixedField || '').length > 0);
-    const filePath = path.join(FIXTURE_DIR, '中行-通用.xlsx');
+    const filePath = path.join(FIXTURE_DIR, 'CITI-通用.xlsx');
     const result = matchFilenameToTemplates(filePath, ambEligible);
     assert.strictEqual(result.status, 'ambiguous');
     assert.strictEqual(result.errorCode, 'FILENAME_MAPPING_AMBIGUOUS');
@@ -547,7 +547,7 @@ function run() {
     const uniqueT = ctx.db.upsertTemplate({
       name: '错误测试模板',
       sourceFileName: '错误测试模板.xlsx',
-      headers: ZHONGHANG_HEADERS
+      headers: CITI_HEADERS
     });
     ctx.db.saveTemplateFilenameFixedField(uniqueT.id, '错误表头');
 
@@ -556,14 +556,14 @@ function run() {
 
     const isolated = ctx.db.listTemplates().filter((t) => (t.filenameFixedField || '').length > 0);
     const result = validateFilenameMappingBatch(
-      [path.join(FIXTURE_DIR, '中行001-错误表头.xlsx')],
+      [path.join(FIXTURE_DIR, 'CITI001-错误表头.xlsx')],
       isolated
     );
     assert.strictEqual(result.status, 'error');
     assert.strictEqual(result.errorCode, 'FILENAME_MAPPING_HEADER_MISMATCH');
 
-    ctx.db.saveTemplateFilenameFixedField(ctx.zhTemplate.id, '中行001');
-    ctx.db.saveTemplateFilenameFixedField(ctx.zhChildTemplate.id, '中行001');
+    ctx.db.saveTemplateFilenameFixedField(ctx.zhTemplate.id, 'CITI001');
+    ctx.db.saveTemplateFilenameFixedField(ctx.zhChildTemplate.id, 'CITI001');
     ctx.db.deleteTemplate(uniqueT.id);
   });
 
@@ -571,7 +571,7 @@ function run() {
     const batchT = ctx.db.upsertTemplate({
       name: 'batch模板',
       sourceFileName: 'batch.xlsx',
-      headers: ZHONGHANG_HEADERS
+      headers: CITI_HEADERS
     });
     ctx.db.saveTemplateFilenameFixedField(batchT.id, 'batch');
 
@@ -683,9 +683,9 @@ function run() {
 
   test('T4-1 bundle 导出含 filenameFixedField + bundleVersion 4', () => {
     const entries = ctx.db.listTemplateBundleEntries();
-    const zhEntry = entries.find((e) => e.name === '中行001');
-    assert(zhEntry, 'Should find 中行001 in bundle entries');
-    assert.strictEqual(zhEntry.filenameFixedField, '中行001');
+    const zhEntry = entries.find((e) => e.name === 'CITI001');
+    assert(zhEntry, 'Should find CITI001 in bundle entries');
+    assert.strictEqual(zhEntry.filenameFixedField, 'CITI001');
 
     const bundlePayload = {
       bundleVersion: SUPPORTED_BUNDLE_VERSION,

@@ -35,7 +35,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       for (const name of ${JSON.stringify(hold)}) ba.hold[name] = ba.defer();
       ba.makeRows = (count, prefix = '') => Array.from({ length: count }, (_value, index) => {
         const values = ba.headers.map(() => '');
-        values[ba.headers.indexOf('银行/通道简称')] = index % 5 === 0 ? '花旗' : (index % 7 === 0 ? '' : '招商银行');
+        values[ba.headers.indexOf('银行/通道简称')] = index % 5 === 0 ? '花旗' : (index % 7 === 0 ? '' : 'SCB');
         values[ba.headers.indexOf('银行账号')] = prefix + '6222' + String(index).padStart(6, '0');
         values[ba.headers.indexOf('账户状态')] = '正常';
         return { ordinal: index + 1, excelRowNumber: index + 2, channel: values[ba.headers.indexOf('银行/通道简称')], values };
@@ -146,7 +146,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await setup();
     assert.equal(await js(`ba.text('#bankAccountsHeading')`), '清结算系统账户管理');
     assert.deepEqual(await js(`[...ba.q('[data-role="bank-accounts-channel"]').options].map((option) => [option.value, option.textContent])`),
-      [['', ''], ['花旗', '花旗'], ['招商银行', '招商银行']]);
+      [['', ''], ['花旗', '花旗'], ['SCB', 'SCB']]);
     assert.equal(await js(`ba.q('[data-role="bank-accounts-channel"]').value`), '');
     assert.deepEqual(await js(`[...ba.overlay.querySelectorAll('.app-settings-footer [data-footer="accounts"] .bank-accounts-actions-main button')].map((button) => [button.textContent, button.disabled])`),
       [['导入银行账户信息', false], ['导出', false]]);

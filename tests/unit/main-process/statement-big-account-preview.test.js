@@ -1685,7 +1685,7 @@ test('大账号续跑沿用重复提示中确认覆盖的旧路径：跨目录�
     const buildEntryId = () => `entry-${++entrySeq}`;
     const buildBatchId = () => `batch-${++batchSeq}`;
     const statementImportSessions = new Map();
-    const session = sessionHelpers.getOrCreateStatementImportSession({ statementImportSessions, templateId: 7, templateName: '中行-上海' });
+    const session = sessionHelpers.getOrCreateStatementImportSession({ statementImportSessions, templateId: 7, templateName: 'CITI-GB' });
     sessionHelpers.appendStatementSessionImport({
       buildBatchId,
       lastGeneratedExports: {},
@@ -1704,7 +1704,7 @@ test('大账号续跑沿用重复提示中确认覆盖的旧路径：跨目录�
     const prepared = { selectionResult: { filePaths: [newPath], replacePaths: [oldPath] } };
     const contextId = store.rememberPendingBigAccountSelection(store.createPendingBigAccountSelectionContext(prepared, {
       templateId: 7,
-      template: { id: 7, name: '中行-上海' },
+      template: { id: 7, name: 'CITI-GB' },
       mappings: [],
       orderedTargetFields: [],
       inputFilePaths: [newPath],

@@ -18,18 +18,18 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       window.newAccount=__newAccountController.createNewAccountController({api:newAccountApi,panel:document.getElementById('newAccountModulePanel'),config:newAccountConfig,
         ui:{modalHost:__rendererModalHost,status:(element,text,tone,options)=>{newAccountFeedback.push({text,tone,options});element.textContent=text;},reportError:error=>__testErrors.push(error.message)}});
       await newAccount.enter();
-      newAccount.preview.applyRows([{bankName:'中国银行',location:'香港',currency:'USD',bankAccount:'000001',openingDate:'2026-01-01'}]);
+      newAccount.preview.applyRows([{bankName:'CITI',location:'US',currency:'USD',bankAccount:'000001',openingDate:'2026-01-01'}]);
     })()`);
   }
   const flush = () => js(`new Promise(resolve=>setTimeout(resolve,5))`);
   await test('新账号真实表单保留多行、原账户字符串和多币种选择顺序', async () => {
     await setup();
     await js(`newAccount.preview.applyRows([
-      {bankName:'中国银行',location:'香港',currency:'USD',bankAccount:'000001',openingDate:'2026-01-01'},
+      {bankName:'CITI',location:'US',currency:'USD',bankAccount:'000001',openingDate:'2026-01-01'},
       {bankName:'汇丰',location:'英国',bankAccount:'000002',openingDate:'2026-02-02',isMultiCurrency:true,currencies:['HKD','EUR']}
     ]); document.getElementById('newAccountGenerateBtn').click();`); await flush();
     assert.deepEqual((await js(`newAccountCalls[0][1]`)), {accounts:[
-      {bankName:'中国银行',location:'香港',currency:'USD',currencies:[],isMultiCurrency:false,bankAccount:'000001',openingDate:'2026-01-01'},
+      {bankName:'CITI',location:'US',currency:'USD',currencies:[],isMultiCurrency:false,bankAccount:'000001',openingDate:'2026-01-01'},
       {bankName:'汇丰',location:'英国',currency:'',currencies:['HKD','EUR'],isMultiCurrency:true,bankAccount:'000002',openingDate:'2026-02-02'}
     ]});
     await js(`finishGenerate({status:'success',exportReady:true,message:'已生成 3 行余额'});`); await flush();

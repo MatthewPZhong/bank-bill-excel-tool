@@ -327,7 +327,7 @@ test.describe('boc-fx-link-builder — buildBocBankRows（availability 三态 + 
 
   test('四条件负例：地区!=CN / Currency!=USD / Credit Amount!=0 各被过滤', () => {
     const okCand = bankRow({ ReconciliationId: 'OK', 'Payment Detail': '无折存款借记交易 100' });
-    const badRegion = bankRow({ '地区': 'HK', ReconciliationId: 'X1', 'Payment Detail': '无折存款借记交易 1' });
+    const badRegion = bankRow({ '地区': 'AU', ReconciliationId: 'X1', 'Payment Detail': '无折存款借记交易 1' });
     const badCcy = bankRow({ Currency: 'HKD', ReconciliationId: 'X2', 'Payment Detail': '无折存款借记交易 2' });
     const badCredit = bankRow({ 'Credit Amount': '5', ReconciliationId: 'X3', 'Payment Detail': '无折存款借记交易 3' });
     const { rows } = buildBocBankRows([okCand, badRegion, badCcy, badCredit]);

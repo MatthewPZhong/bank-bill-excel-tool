@@ -52,20 +52,20 @@ test.describe('serializeScenarioBundle', () => {
 
   test('多渠道 — channels 顺序保持入参顺序', () => {
     const channels = [
-      { id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false },
+      { id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false },
       { id: 1, name: '通用', ownerLocation: '通用', isBuiltin: true },
-      { id: 3, name: '招商', ownerLocation: '北京', isBuiltin: false }
+      { id: 3, name: 'SCB', ownerLocation: 'LU', isBuiltin: false }
     ];
     const map = new Map([[1, []], [2, []], [3, []]]);
     const parsed = JSON.parse(serializeScenarioBundle(channels, map, '2.1.9'));
     assert.deepStrictEqual(
       parsed.channels.map((c) => c.name),
-      ['工商', '通用', '招商']
+      ['DB', '通用', 'SCB']
     );
   });
 
   test('空 scenarios — 渠道仍导出（合法空渠道）', () => {
-    const channels = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }];
+    const channels = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }];
     const map = new Map([[2, []]]);
     const parsed = JSON.parse(serializeScenarioBundle(channels, map, '2.1.9'));
     assert.strictEqual(parsed.channels.length, 1);
@@ -73,14 +73,14 @@ test.describe('serializeScenarioBundle', () => {
   });
 
   test('scenarios 入参 sortOrder 缺失时 fallback 到 priority', () => {
-    const channels = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }];
+    const channels = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }];
     const map = { 2: [{ category: 'extract-recon-id', name: 's1', priority: 3, enabled: 1, config: {} }] };
     const parsed = JSON.parse(serializeScenarioBundle(channels, map, '2.1.9'));
     assert.strictEqual(parsed.channels[0].scenarios[0].sortOrder, 3);
   });
 
   test('configJson 字符串入参 — 解析为对象后再写入 bundle（不嵌入 escaped 字符串）', () => {
-    const channels = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }];
+    const channels = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }];
     const cfgString = JSON.stringify({ foo: 'bar', n: 42 });
     const map = new Map([[2, [{ category: 'extract-recon-id', name: 's1', priority: 0, enabled: 1, configJson: cfgString }]]]);
     const parsed = JSON.parse(serializeScenarioBundle(channels, map, '2.1.9'));
@@ -107,7 +107,7 @@ test.describe('serializeScenarioBundle', () => {
   });
 
   test('enabled 字段归一化（boolean / 0 / 1 都接受）', () => {
-    const channels = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }];
+    const channels = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }];
     const map = new Map([[2, [
       { category: 'extract-recon-id', name: 's1', priority: 0, enabled: true, config: {} },
       { category: 'extract-recon-id', name: 's2', priority: 0, enabled: false, config: {} },
@@ -130,7 +130,7 @@ test.describe('serializeScenarioBundle', () => {
   });
 
   test('scenario 缺 config / configJson — 抛错', () => {
-    const channels = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }];
+    const channels = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }];
     const map = new Map([[2, [{ category: 'extract-recon-id', name: 's1', priority: 0, enabled: 1 }]]]);
     assert.throws(() => serializeScenarioBundle(channels, map, '2.1.9'), /缺少 config/);
   });
@@ -141,7 +141,7 @@ test.describe('serializeScenarioBundle', () => {
     const parsed = JSON.parse(serializeScenarioBundle(channels, map, '2.1.9'));
     assert.strictEqual(parsed.channels[0].isBuiltin, 1);
 
-    const channels2 = [{ id: 2, name: '工商', ownerLocation: '上海', isBuiltin: 0 }];
+    const channels2 = [{ id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: 0 }];
     const map2 = new Map([[2, []]]);
     const parsed2 = JSON.parse(serializeScenarioBundle(channels2, map2, '2.1.9'));
     assert.strictEqual(parsed2.channels[0].isBuiltin, 0);
@@ -160,8 +160,8 @@ test.describe('parseScenarioBundle', () => {
       appVersion: '2.1.9',
       channels: [
         {
-          name: '工商',
-          ownerLocation: '上海',
+          name: 'DB',
+          ownerLocation: 'GB',
           isBuiltin: 0,
           scenarios: [
             { category: 'extract-recon-id', name: 's1', sortOrder: 1, enabled: 1, configJson: { x: 1 } }
@@ -173,7 +173,7 @@ test.describe('parseScenarioBundle', () => {
     assert.strictEqual(bundle.scenarioBundleVersion, 1);
     assert.strictEqual(bundle.appVersion, '2.1.9');
     assert.strictEqual(bundle.channels.length, 1);
-    assert.strictEqual(bundle.channels[0].name, '工商');
+    assert.strictEqual(bundle.channels[0].name, 'DB');
     assert.strictEqual(bundle.channels[0].scenarios.length, 1);
     assert.strictEqual(bundle.channels[0].scenarios[0].category, 'extract-recon-id');
     assert.deepStrictEqual(bundle.channels[0].scenarios[0].configJson, { x: 1 });
@@ -235,7 +235,7 @@ test.describe('parseScenarioBundle', () => {
     assert.throws(
       () => parseScenarioBundle(JSON.stringify({
         scenarioBundleVersion: 1,
-        channels: [{ name: '', ownerLocation: '上海' }]
+        channels: [{ name: '', ownerLocation: 'GB' }]
       })),
       /渠道 name \/ ownerLocation 不能为空/
     );
@@ -246,8 +246,8 @@ test.describe('parseScenarioBundle', () => {
       () => parseScenarioBundle(JSON.stringify({
         scenarioBundleVersion: 1,
         channels: [{
-          name: '工商',
-          ownerLocation: '上海',
+          name: 'DB',
+          ownerLocation: 'GB',
           scenarios: [{ category: '', name: 's1' }]
         }]
       })),
@@ -304,13 +304,13 @@ test.describe('serialize + parse 往返一致', () => {
   test('单渠道单场景往返 — 字段一致', () => {
     const channels = [
       { id: 1, name: '通用', ownerLocation: '通用', isBuiltin: true },
-      { id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false }
+      { id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false }
     ];
     const map = new Map([
       [1, [{ category: 'extract-recon-id', name: '通用s1', priority: 0, enabled: 1, config: { a: 1 } }]],
       [2, [
-        { category: 'gateway-recon-join', name: '工商s1', priority: 2, enabled: 1, config: { b: 2 } },
-        { category: 'extract-recon-id', name: '工商s2', priority: 1, enabled: 0, config: { c: 3 } }
+        { category: 'gateway-recon-join', name: 'DBs1', priority: 2, enabled: 1, config: { b: 2 } },
+        { category: 'extract-recon-id', name: 'DBs2', priority: 1, enabled: 0, config: { c: 3 } }
       ]]
     ]);
     const jsonText = serializeScenarioBundle(channels, map, '2.1.9');
@@ -320,7 +320,7 @@ test.describe('serialize + parse 往返一致', () => {
     assert.strictEqual(bundle.channels[0].name, '通用');
     assert.strictEqual(bundle.channels[0].isBuiltin, 1);
     assert.strictEqual(bundle.channels[1].scenarios.length, 2);
-    assert.strictEqual(bundle.channels[1].scenarios[0].name, '工商s1');
+    assert.strictEqual(bundle.channels[1].scenarios[0].name, 'DBs1');
     assert.strictEqual(bundle.channels[1].scenarios[1].enabled, 0);
     assert.deepStrictEqual(bundle.channels[1].scenarios[0].configJson, { b: 2 });
   });

@@ -47,8 +47,8 @@ function seedConflict(channelId) {
 }
 
 test('账户映射按 scope 读写；数字与 { templateId } 等价；生效映射按渠道或模板取', () => {
-  const normal = template('普通-北京');
-  const child = template('招商银行-上海');
+  const normal = template('普通-LU');
+  const child = template('SCB-GB');
   const channelId = createChannelFrom(child.id);
   appDb.saveAccountMappings(normal.id, [{ bankAccountId: 'N1', clearingAccountId: 'CN1' }]);
   appDb.saveAccountMappings({ channelId }, [{ bankAccountId: 'K1', clearingAccountId: 'CK1', noCurrency: true, currency: 'HKD' }]);
@@ -61,13 +61,13 @@ test('账户映射按 scope 读写；数字与 { templateId } 等价；生效映
 });
 
 test('迁移冲突：只接受登记中的账户号与候选下标，选定后追加到渠道映射并删除冲突', () => {
-  const t = template('招商银行-上海');
+  const t = template('SCB-GB');
   const channelId = createChannelFrom(t.id);
   seedConflict(channelId);
   assert.equal(appDb.countStatementChannelAccountMappingConflicts(channelId), 1);
   assert.deepEqual(appDb.listAccountMappings({ channelId }).map((m) => m.bankAccountId), ['333']);
   const [group] = appDb.listStatementChannelAccountMappingConflicts();
-  assert.equal(group.channelName, '招商银行-上海');
+  assert.equal(group.channelName, 'SCB-GB');
   assert.deepEqual(group.conflicts[0].candidates.map((c) => [c.clearingAccountId, c.noCurrency, c.currency, c.sourceTemplateNames]), [
     ['C1', false, '', ['子模板一']],
     ['C1X', true, 'USD', ['子模板二']]
@@ -91,7 +91,7 @@ test('迁移冲突：只接受登记中的账户号与候选下标，选定后�
 });
 
 test('删除渠道时冲突随渠道清除，返回清除数量', () => {
-  const t = template('招商银行-上海');
+  const t = template('SCB-GB');
   const channelId = createChannelFrom(t.id);
   seedConflict(channelId);
   const deleted = appDb.deleteStatementChannel(channelId);
@@ -131,15 +131,15 @@ test('模板包 v5 还原：渠道映射与冲突整体替换，模板按 channe
 });
 
 test('渠道有待处理冲突时，子模板不能移出或转入其他渠道（避免带走缺冲突账户号的映射副本）', () => {
-  const t = template('招商银行-上海');
+  const t = template('SCB-GB');
   const channelId = createChannelFrom(t.id);
   seedConflict(channelId);
-  const other = template('工行-深圳');
+  const other = template('DB-SG');
   const otherChannel = createChannelFrom(other.id);
   for (const assignment of [{ mode: 'none' }, { mode: 'create' }, { mode: 'join', channelId: otherChannel }]) {
     assert.throws(
       () => appDb.saveMappings(t.id, [], [], [], undefined, null, { channelAssignment: assignment }),
-      (error) => error.code === 'CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING' && /招商银行-上海/.test(error.message),
+      (error) => error.code === 'CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING' && /SCB-GB/.test(error.message),
       assignment.mode
     );
   }
@@ -149,18 +149,18 @@ test('渠道有待处理冲突时，子模板不能移出或转入其他渠道�
   // 与渠道同名的模板移出后会与渠道输出同名，先改名再移出（PR #246 审查）。
   assert.throws(() => appDb.saveMappings(t.id, [], [], [], undefined, null, { channelAssignment: { mode: 'none' } }),
     { code: 'CHANNEL_OUTPUT_NAME_CONFLICT' });
-  appDb.renameTemplate(t.id, '招商银行-上海-格式A');
+  appDb.renameTemplate(t.id, 'SCB-GB-格式A');
   appDb.saveMappings(t.id, [], [], [], undefined, null, { channelAssignment: { mode: 'none' } });
   assert.deepEqual(appDb.listAccountMappings({ templateId: t.id }).map((m) => [m.bankAccountId, m.clearingAccountId]), [['333', 'C3'], ['111', 'C1']]);
 });
 
 test('在渠道层显式设置冲突账户号的映射即视为已处理该冲突；其他冲突保留', () => {
-  const t = template('招商银行-上海');
+  const t = template('SCB-GB');
   const channelId = createChannelFrom(t.id);
   appDb.restoreTemplateBundleStatementChannels({
     channels: [],
     legacyChannelSources: [{
-      name: '招商银行-上海',
+      name: 'SCB-GB',
       sources: [
         { sourceName: '子模板一', mappings: [{ bankAccountId: '111', clearingAccountId: 'C1' }, { bankAccountId: '222', clearingAccountId: 'C2' }] },
         { sourceName: '子模板二', mappings: [{ bankAccountId: '111', clearingAccountId: 'C1X' }, { bankAccountId: '222', clearingAccountId: 'C2X' }] }
@@ -177,14 +177,14 @@ test('在渠道层显式设置冲突账户号的映射即视为已处理该冲�
 
 // PR #246 审查：旧版模板包（v≤4）并入已有渠道时，渠道的待处理冲突一并作为来源，包里未涉及的冲突不消失、渠道仍被阻断。
 test('导入旧版模板包并入已有渠道：原有映射与待处理冲突都保留，包里的映射照常并入', () => {
-  const t = template('招商银行-上海');
+  const t = template('SCB-GB');
   const channelId = createChannelFrom(t.id);
   seedConflict(channelId);
   assert.equal(appDb.countStatementChannelAccountMappingConflicts(channelId), 1);
 
   const result = appDb.restoreTemplateBundleStatementChannels({
     channels: [],
-    legacyChannelSources: [{ name: '招商银行-上海', sources: [{ sourceName: '包内子模板', mappings: [{ bankAccountId: '444', clearingAccountId: 'C4' }] }] }],
+    legacyChannelSources: [{ name: 'SCB-GB', sources: [{ sourceName: '包内子模板', mappings: [{ bankAccountId: '444', clearingAccountId: 'C4' }] }] }],
     assignments: []
   });
   assert.equal(result.conflictCount, 1, '包里未涉及的冲突账户号 111 仍待处理');

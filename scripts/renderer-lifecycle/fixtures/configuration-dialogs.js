@@ -857,8 +857,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await setup();
     await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createManualBalanceSeedDialog({templateName:'模板 A',merchantId:'M001',currency:'USD',targetBillDate:'2026-10-01'})).handle;
       cfg.top().querySelector('.manual-balance-date-input').value='2026-09-30';cfg.top().querySelector('.manual-balance-amount-input').value='1000';
-      cfg.next.seed={status:'error',errorCode:'CHANNEL_BALANCE_ROWS_INCOMPLETE',message:'渠道「招商银行-上海」出余额的子模板有交易缺少账单日期或 MerchantId',
-        detailLines:['文件「b.xlsx」（子模板「CMB-SH」）第2行：缺少 MerchantId（账单日期：2026-09-01）']};
+      cfg.next.seed={status:'error',errorCode:'CHANNEL_BALANCE_ROWS_INCOMPLETE',message:'渠道「SCB-GB」出余额的子模板有交易缺少账单日期或 MerchantId',
+        detailLines:['文件「b.xlsx」（子模板「STANCHART-UK」）第2行：缺少 MerchantId（账单日期：2026-09-01）']};
       cfg.top().querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js(`({open:cfg.handle.isOpen(),applied:cfg.applied,count:document.getElementById('modalRoot').children.length})`),
       {open:false,applied:1,count:0});
@@ -2583,7 +2583,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('逻辑取值：从模块映射导入时只复制原本已保存的旧版直接引用（表头有同名列）；带候补字段或刚选尚未设置的都留空并提示', async () => {
     await setup();
-    await js(`cfg.tpl={id:1,name:'招商银行-上海',headers:['交易日期','附言','对手户名','逻辑取值']};
+    await js(`cfg.tpl={id:1,name:'SCB-GB',headers:['交易日期','附言','对手户名','逻辑取值']};
       cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createBillSplitMappingsDialog({template:cfg.tpl,headers:cfg.tpl.headers,targetFields:['BillDate','Reference','Remark','Payee Name'],
         initialMappings:[],mainTemplateMappings:[
           {templateField:'BillDate',mappedField:'交易日期',mappedFields:[]},
@@ -2640,7 +2640,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   async function openCurrencyOnlyMapping(layoutOptions = null) {
     await setup(layoutOptions);
     await js(`
-      cfg.currencyTemplate={id:9,name:'招商银行-上海',headers:['日期','币种','收入']};
+      cfg.currencyTemplate={id:9,name:'SCB-GB',headers:['日期','币种','收入']};
       cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.currencyTemplate,targetFields:['MerchantId','Currency'],
         mappings:[{templateField:'MerchantId',mappedField:${JSON.stringify(CURRENCY_ONLY)},mappedFields:[]},{templateField:'Currency',mappedField:'币种',mappedFields:[]}],
         currencyBigAccounts:[{currency:'USD',merchantId:'NET1'}]})).handle;
@@ -2946,7 +2946,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const TOGGLE_FIELDS = ['按字段区分发生额', ...SPLIT_FIELDS];
   async function openToggleMapping(mappings = [], layoutOptions = null, extraTemplate = '') {
     await setup(layoutOptions);
-    await js(`cfg.tpl={id:9,name:'招商银行-上海',headers:['交易日期','金额','币种','附言','对手户名']${extraTemplate}};
+    await js(`cfg.tpl={id:9,name:'SCB-GB',headers:['交易日期','金额','币种','附言','对手户名']${extraTemplate}};
       cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.tpl,
         targetFields:['BillDate','Credit Amount','Debit Amount','Balance','MerchantId','Currency','Remark',...${JSON.stringify(ADVANCED_FIELDS)},...${JSON.stringify(SPLIT_FIELDS)}],
         advancedMappingFields:${JSON.stringify(ADVANCED_FIELDS)},billSplitGroupFields:${JSON.stringify(SPLIT_FIELDS)},mappings:${JSON.stringify(mappings)}})).handle;
@@ -4052,7 +4052,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   for (const theme of ['light', 'dark']) await test(`重复账单提醒布局（${theme}）：表格在卡片内可滚动，【确认】在右下、【取消】在其右侧`, async () => {
     const groups = Array.from({ length: 30 }, (_value, index) => ({ seq: index + 1, accountLabel: '6222000000000001（USD）', billDate: '2026-11-01',
-      rows: [{ fileName: '招商银行-上海-11月.xlsx', sourceRowNumber: 2 + index, kept: true }, { fileName: '招商银行-上海-11月（副本）.xlsx', sourceRowNumber: 2 + index, kept: false }] }));
+      rows: [{ fileName: 'SCB-GB-11月.xlsx', sourceRowNumber: 2 + index, kept: true }, { fileName: 'SCB-GB-11月（副本）.xlsx', sourceRowNumber: 2 + index, kept: false }] }));
     await openReview({ ...REVIEW, groups, totalGroups: 30, droppedRowCount: 30 }, { width: 1440, height: 900, theme, zoom: 1 });
     await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
     const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect();
@@ -4073,7 +4073,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   async function openDateFormatMapping(dateFormat, { layoutOptions = null, withAdvanced = true } = {}) {
     await setup(layoutOptions);
     const advanced = withAdvanced ? ADVANCED_FIELDS : [];
-    await js(`cfg.tpl={id:9,name:'招商银行-上海',headers:['交易日期','金额','币种','附言','对手户名']};
+    await js(`cfg.tpl={id:9,name:'SCB-GB',headers:['交易日期','金额','币种','附言','对手户名']};
       cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.tpl,
         targetFields:['BillDate','Credit Amount','Debit Amount','Balance','MerchantId','Currency','Remark',...${JSON.stringify(advanced)},...${JSON.stringify(SPLIT_FIELDS)}],
         advancedMappingFields:${JSON.stringify(advanced.length ? advanced : ['__无__'])},billSplitGroupFields:${JSON.stringify(SPLIT_FIELDS)},mappings:[]
