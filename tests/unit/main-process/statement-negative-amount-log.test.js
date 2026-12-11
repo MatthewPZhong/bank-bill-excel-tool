@@ -16,7 +16,7 @@ const {
 
 const CONVERSION_MESSAGE = '发生额存在负数：负数发生额已转到对侧并去掉负号';
 // 文件名里带账号：日志不能出现
-const SOURCE_PATH = '/账单/6222020200001234-中行.xlsx';
+const SOURCE_PATH = '/账单/6222020200001234-CITI.xlsx';
 
 function fileEntry(rowMetas, extra = {}) {
   const detailRows = [['BillDate', 'Credit Amount', 'Debit Amount']];
@@ -54,7 +54,7 @@ function importResult(helpers, generatedFiles) {
   return helpers.buildImportResultFromGeneratedFiles({
     generatedFiles: { message: '已生成明细账单', detail: { filePath: '/导出/明细.xlsx' }, balance: null, warnings: [], ...generatedFiles },
     templateId: 7,
-    templateName: '中行-上海',
+    templateName: 'CITI-GB',
     inputFilePaths: [SOURCE_PATH]
   });
 }
@@ -86,7 +86,7 @@ test('导入成功：先记转换行数，再记导入成功；转换日志不�
     message: CONVERSION_MESSAGE,
     details: ['转换行数：3', '第 1 个文件（模板编号 3）：2 行', '第 3 个文件（模板编号 7）：1 行']
   });
-  assert.doesNotMatch(JSON.stringify(logs[0]), /6222020200001234|中行|xlsx/);
+  assert.doesNotMatch(JSON.stringify(logs[0]), /6222020200001234|CITI|xlsx/);
 });
 
 test('有提示与等待补录余额的结果同样记转换行数', () => {

@@ -74,7 +74,7 @@ const RULE = { depositField: 'CustomerRef', operator: '包含', featureValueId: 
 
 const bank = (rowId, amount, billDate, paymentDetail) => ({
   _rowId: rowId, ReconciliationId: `RID-${rowId}`, FundType: 'Ach Return', MerchantId: 'M001', Currency: 'USD',
-  'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: '工商', 地区: '上海',
+  'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: 'DB', 地区: 'GB',
   ChannelOrderNo: '', CustomerRef: '', 'Extra Information': '', 'Payment Detail': paymentDetail, 'Drawee Name': ''
 });
 const refund = (serialNo, amount, payNo) => ({
@@ -82,7 +82,7 @@ const refund = (serialNo, amount, payNo) => ({
   银行打款流水号: payNo, 附言: '', valueDate: '2026-06-01'
 });
 const deposit = (bizId, reconId, customerRef) => ({
-  BizId: bizId, BillDate: '2026-05-28', ValueDate: '2026-05-28', Channel: '工商', 地区: '上海', MerchantId: 'M900',
+  BizId: bizId, BillDate: '2026-05-28', ValueDate: '2026-05-28', Channel: 'DB', 地区: 'GB', MerchantId: 'M900',
   Currency: 'USD', 'Credit Amount': 1, 'Debit Amount': 0, ReconciliationId: reconId, ChannelOrderNo: '',
   CustomerRef: customerRef, 'Payment Detail': '', FundType: 'Inbound'
 });

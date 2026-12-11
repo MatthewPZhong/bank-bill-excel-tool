@@ -4326,7 +4326,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const PREPROCESS_FIELDS = ['过滤账单', '重复账单过滤', '跨 Sheet 回填'];
   async function openPersonalizedMapping({ advanced = MAIN_ADVANCED_FIELDS, mappings = [], layoutOptions = null } = {}) {
     await setup(layoutOptions);
-    await js(`cfg.tpl={id:9,name:'招商银行-上海',headers:['交易日期','金额','币种','附言','对手户名']};
+    await js(`cfg.tpl={id:9,name:'SCB-GB',headers:['交易日期','金额','币种','附言','对手户名']};
       cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.tpl,
         targetFields:['BillDate','Credit Amount','Debit Amount','Balance','MerchantId','Currency','Remark',...${JSON.stringify(PREPROCESS_FIELDS)},...${JSON.stringify(advanced)},...${JSON.stringify(SPLIT_FIELDS)}],
         preprocessFields:${JSON.stringify(PREPROCESS_FIELDS)},
@@ -4427,7 +4427,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   // 导出模板文件：渠道 A（子模板 3、4）、空渠道 B、普通模板 1、2
   async function openBundleExport({ longName = false } = {}) {
-    await js(`cfg.templates=[{id:1,name:${JSON.stringify(longName ? '跨境收款-香港汇丰银行-美元结算主账户-2026年度对账专用模板（含手续费拆分与退票冲正）' : '模板 A')},headers:['Currency']},
+    await js(`cfg.templates=[{id:1,name:${JSON.stringify(longName ? '跨境收款-悉尼汇丰银行-美元结算主账户-2026年度对账专用模板（含手续费拆分与退票冲正）' : '模板 A')},headers:['Currency']},
         {id:2,name:'模板 B',headers:['Currency'],templateType:'balance'},
         {id:3,name:'渠道 A-子模板-1',headers:['Currency'],channelId:7,channelName:'渠道 A'},
         {id:4,name:'渠道 A-子模板-2',headers:['Currency'],channelId:7,channelName:'渠道 A',templateType:'detail-balance'}];

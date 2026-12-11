@@ -346,25 +346,25 @@ function summarizeBundle(bundle) {
   };
 }
 
-// 本机库：渠道「招行-上海」（子模板一、二；二勾选「发生额存在负数」）、空渠道「中行-空」、普通模板「工行-深圳」
+// 本机库：渠道「SCB-GB」（子模板一、二；二勾选「发生额存在负数」）、空渠道「CITI-空」、普通模板「DB-SG」
 function seedSourceLibrary(database, main) {
   database.restoreTemplateBundleStatementChannels({
     channels: [
-      { name: '招行-上海', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }], accountMappingConflicts: [] },
-      { name: '中行-空', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }
+      { name: 'SCB-GB', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }], accountMappingConflicts: [] },
+      { name: 'CITI-空', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }
     ]
   });
-  const channelId = database.getStatementChannelByName('招行-上海').id;
-  const childOne = defineTemplate(database, main, '招行-上海-一', '附言一', { channelAssignment: { mode: 'join', channelId } });
-  const childTwo = defineTemplate(database, main, '招行-上海-二', '附言二', { channelAssignment: { mode: 'join', channelId }, negative: true });
-  const ordinary = defineTemplate(database, main, '工行-深圳', '附言三');
+  const channelId = database.getStatementChannelByName('SCB-GB').id;
+  const childOne = defineTemplate(database, main, 'SCB-GB-一', '附言一', { channelAssignment: { mode: 'join', channelId } });
+  const childTwo = defineTemplate(database, main, 'SCB-GB-二', '附言二', { channelAssignment: { mode: 'join', channelId }, negative: true });
+  const ordinary = defineTemplate(database, main, 'DB-SG', '附言三');
   database.saveAccountMappings({ templateId: ordinary.id }, [{ bankAccountId: 'RAW003', clearingAccountId: 'M003' }]);
   return {
     childOne,
     childTwo,
     ordinary,
     channelId,
-    emptyChannelId: database.getStatementChannelByName('中行-空').id
+    emptyChannelId: database.getStatementChannelByName('CITI-空').id
   };
 }
 
@@ -389,8 +389,8 @@ async function verifyExport(dir, database, main, seed) {
   assertEq(all.status, 'success', '① 不传范围：导出成功');
   assertEq(summarizeBundle(readBundle(allPath)), {
     bundleVersion: 15,
-    templates: [['工行-深圳', '', ['RAW003']], ['招行-上海-一', '招行-上海', []], ['招行-上海-二', '招行-上海', []]],
-    channels: [['中行-空', ['RAW009→M009']], ['招行-上海', ['RAW001→M001']]]
+    templates: [['DB-SG', '', ['RAW003']], ['SCB-GB-一', 'SCB-GB', []], ['SCB-GB-二', 'SCB-GB', []]],
+    channels: [['CITI-空', ['RAW009→M009']], ['SCB-GB', ['RAW001→M001']]]
   }, '① 不传范围：全部模板与渠道（含空渠道），渠道子模板的账户映射在渠道层');
   assertEq(handlers.activity.pop().details.slice(0, 4), ['导出范围：全部', '模板数：3', '渠道数：2', '模板文件版本：15'], '① 日志记为全部');
   const viaFunction = main.buildTemplateLibraryPayload();
@@ -433,35 +433,35 @@ async function verifyExport(dir, database, main, seed) {
   assertEq(childOnly.result.status, 'success', '③ 只选渠道子模板：导出成功');
   assertEq(summarizeBundle(readBundle(childOnly.filePath)), {
     bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
-    templates: [['招行-上海-一', '招行-上海', []]],
-    channels: [['招行-上海', ['RAW001→M001']]]
+    templates: [['SCB-GB-一', 'SCB-GB', []]],
+    channels: [['SCB-GB', ['RAW001→M001']]]
   }, '③ 只选渠道子模板：只带该模板与其所属渠道（渠道账户映射随渠道），包版本按所选模板（未勾选「发生额存在负数」写 v5）');
 
   const emptyChannelOnly = await exportOf({ templateIds: [], channelIds: [seed.emptyChannelId] });
   assertEq(summarizeBundle(readBundle(emptyChannelOnly.filePath)), {
     bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
     templates: [],
-    channels: [['中行-空', ['RAW009→M009']]]
+    channels: [['CITI-空', ['RAW009→M009']]]
   }, '③ 只选空渠道：只带该渠道与其账户映射');
 
   const ordinaryOnly = await exportOf({ templateIds: [seed.ordinary.id] });
   assertEq(summarizeBundle(readBundle(ordinaryOnly.filePath)), {
     bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
-    templates: [['工行-深圳', '', ['RAW003']]],
+    templates: [['DB-SG', '', ['RAW003']]],
     channels: []
   }, '③ 只选普通模板（只传 templateIds）：带模板级账户映射，不带渠道');
 
   const wholeChannel = await exportOf({ templateIds: [seed.childOne.id, seed.childTwo.id, seed.childTwo.id], channelIds: [seed.channelId] });
   assertEq(summarizeBundle(readBundle(wholeChannel.filePath)), {
     bundleVersion: 15,
-    templates: [['招行-上海-一', '招行-上海', []], ['招行-上海-二', '招行-上海', []]],
-    channels: [['招行-上海', ['RAW001→M001']]]
+    templates: [['SCB-GB-一', 'SCB-GB', []], ['SCB-GB-二', 'SCB-GB', []]],
+    channels: [['SCB-GB', ['RAW001→M001']]]
   }, '③ 整组勾选渠道（重复 id 去重）：所选模板中有勾选「发生额存在负数」的写 v15');
   assertEq(handlers.activity.pop().details, [
     '导出范围：所选渠道与模板', '模板数：2', '渠道数：1', '模板文件版本：15', `导出路径：${wholeChannel.filePath}`
   ], '⑤ 日志只记范围、个数、包版本与路径');
   assertTrue(!JSON.stringify(handlers.activity.concat(handlers.errorResults.map((item) => item.message)))
-    .match(/招行|工行|中行|RAW0|M00/), '⑤ 日志与报错都不写模板名、渠道名与账号');
+    .match(/SCB-GB|DB-SG|CITI-空|BNP-LU|RAW0|M00/), '⑤ 日志与报错都不写模板名、渠道名与账号');
 
   // ④ 失效范围：报错且不写文件
   const staleTemplate = await exportOf({ templateIds: [seed.ordinary.id + 1000] });
@@ -550,45 +550,45 @@ async function verifyExport(dir, database, main, seed) {
   return { childOnly: childOnly.filePath, emptyChannelOnly: emptyChannelOnly.filePath, ordinaryOnly: ordinaryOnly.filePath, wholeChannel: wholeChannel.filePath };
 }
 
-// ⑥ 导入到另一台电脑：对方库已有渠道「农行-北京」（含子模板）与同名渠道「招行-上海」（映射不同）
+// ⑥ 导入到另一台电脑：对方库已有渠道「BNP-LU」（含子模板）与同名渠道「SCB-GB」（映射不同）
 async function verifyImport(dir, bundles) {
   const database = openDatabase(path.join(dir, 'target.sqlite'));
   const main = createMain(database);
   database.restoreTemplateBundleStatementChannels({
     channels: [
-      { name: '农行-北京', accountMappings: [{ bankAccountId: 'RAW777', clearingAccountId: 'M777' }], accountMappingConflicts: [] },
-      { name: '招行-上海', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD001' }, { bankAccountId: 'RAW002', clearingAccountId: 'M002' }], accountMappingConflicts: [] }
+      { name: 'BNP-LU', accountMappings: [{ bankAccountId: 'RAW777', clearingAccountId: 'M777' }], accountMappingConflicts: [] },
+      { name: 'SCB-GB', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD001' }, { bankAccountId: 'RAW002', clearingAccountId: 'M002' }], accountMappingConflicts: [] }
     ]
   });
-  const localChild = defineTemplate(database, main, '农行-北京-一', '附言七', {
-    channelAssignment: { mode: 'join', channelId: database.getStatementChannelByName('农行-北京').id }
+  const localChild = defineTemplate(database, main, 'BNP-LU-一', '附言七', {
+    channelAssignment: { mode: 'join', channelId: database.getStatementChannelByName('BNP-LU').id }
   });
   const handlers = loadTemplateHandlers(database, main);
   const templateNamed = (name) => database.listTemplates().find((item) => item.name === name) || null;
 
   const childResult = await handlers.importBundle(bundles.childOnly);
   assertEq(childResult.status, 'success', '⑥ 导入只含渠道子模板的包：成功');
-  assertEq([templateNamed('招行-上海-一') && templateNamed('招行-上海-一').channelName, channelMappingsOf(database, '招行-上海')],
-    ['招行-上海', [['RAW001', 'M001']]], '⑥ 子模板归入原渠道；同名渠道的账户映射按包替换（D6，与整库导出相同）');
-  assertEq([templateNamed('招行-上海-二'), templateNamed('工行-深圳'), database.getStatementChannelByName('中行-空')], [null, null, null],
+  assertEq([templateNamed('SCB-GB-一') && templateNamed('SCB-GB-一').channelName, channelMappingsOf(database, 'SCB-GB')],
+    ['SCB-GB', [['RAW001', 'M001']]], '⑥ 子模板归入原渠道；同名渠道的账户映射按包替换（D6，与整库导出相同）');
+  assertEq([templateNamed('SCB-GB-二'), templateNamed('DB-SG'), database.getStatementChannelByName('CITI-空')], [null, null, null],
     '⑥ 未导出的模板与渠道不会出现在对方库');
-  assertEq([database.getTemplate(localChild.id).channelName, channelMappingsOf(database, '农行-北京')], ['农行-北京', [['RAW777', 'M777']]],
+  assertEq([database.getTemplate(localChild.id).channelName, channelMappingsOf(database, 'BNP-LU')], ['BNP-LU', [['RAW777', 'M777']]],
     '⑥ 对方库里未涉及的渠道与其子模板不受影响');
 
   await handlers.importBundle(bundles.emptyChannelOnly);
-  const emptyChannel = database.getStatementChannelByName('中行-空');
-  assertEq([Boolean(emptyChannel), channelMappingsOf(database, '中行-空'), emptyChannel ? database.listStatementChannelTemplates(emptyChannel.id).length : -1],
+  const emptyChannel = database.getStatementChannelByName('CITI-空');
+  assertEq([Boolean(emptyChannel), channelMappingsOf(database, 'CITI-空'), emptyChannel ? database.listStatementChannelTemplates(emptyChannel.id).length : -1],
     [true, [['RAW009', 'M009']], 0], '⑥ 只含空渠道的包：建立该渠道并写入账户映射');
 
   await handlers.importBundle(bundles.ordinaryOnly);
-  const ordinary = templateNamed('工行-深圳');
+  const ordinary = templateNamed('DB-SG');
   assertEq([ordinary && ordinary.channelName || '', ordinary ? database.listAccountMappings({ templateId: ordinary.id }).map((mapping) => mapping.clearingAccountId) : null],
     ['', ['M003']], '⑥ 普通模板按普通模板导入并还原模板级账户映射');
 
   await handlers.importBundle(bundles.wholeChannel);
-  const childTwo = templateNamed('招行-上海-二');
+  const childTwo = templateNamed('SCB-GB-二');
   const toggle = childTwo ? database.getTemplateMappings(childTwo.id).mappings.find((mapping) => mapping.templateField === TOGGLE) : null;
-  assertEq([childTwo && childTwo.channelName, toggle && toggle.mappedField], ['招行-上海', '是'],
+  assertEq([childTwo && childTwo.channelName, toggle && toggle.mappedField], ['SCB-GB', '是'],
     '⑥ v15 包导入后子模板归入渠道，「发生额存在负数」保持勾选');
 }
 
