@@ -5390,6 +5390,7 @@ module.exports = {
   conditionalNumberFormatAreas,
   classifyBalanceStatementSource,
   isHtmlWorkbookFile,
+  looksLikeSpreadsheetFormula,
   normalizeOdsContentText,
   normalizeXlsxSharedStringsBuffer,
   odsWorkbookBuffer,

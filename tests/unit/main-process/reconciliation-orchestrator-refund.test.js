@@ -398,6 +398,48 @@ test.describe('runReconciliation R5 场景4 集成', () => {
     assert.equal(native.refundBackfillRows.length, 1);
   });
 
+  test('v3.2.28：C1 从其他字段复制的数值单元格（转成文本、记为已解码）同样按数值单元格处理，不按「包含」命中', async () => {
+    // 银行 CustomerRef 是显示 0012345678、读入 12345678 的数值；C1 复制到 ReconciliationId 后成了文本 12345678
+    const c1 = {
+      id: 231,
+      name: 'R2-C1复制参考号',
+      category: 'extract-recon-id',
+      priority: 5,
+      enabled: true,
+      displayIndex: 1,
+      config: {
+        conditions: [{ field: 'CustomerRef', op: '包含', value: '1234' }],
+        extractByFeature: null,
+        extractByOtherField: { field: 'CustomerRef' }
+      }
+    };
+    const featureMatch = (sourceField) => ({
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField, separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 1
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '包含', featureValueId: '1' }
+    });
+    const input = () => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26', CustomerRef: 12345678
+      })],
+      gwRows: [],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'REF-12345678/W' }]
+      }
+    });
+    const copied = await runReconciliation({ ...input(), scenarios: [c1, makeR5RefundScenario({ featureMatch: featureMatch('ReconciliationId') })] });
+    assert.equal(copied.modifiedRows.length, 1, 'C1 改写了 ReconciliationId');
+    assert.equal(copied.modifiedRows[0].ReconciliationId, '12345678');
+    assert.equal(copied.refundBackfillRows.length, 0, '复制来的数值写法无从确认显示原文，不参与「包含」');
+    // 直接选原列（数值单元格）同样不命中
+    const direct = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch('CustomerRef') })] });
+    assert.equal(direct.refundBackfillRows.length, 0);
+  });
+
   test('🔴 数据隔离：场景4 不改 bankRows、不进 modifiedRows、行数守恒不变', async () => {
     const { bankRows, refundOrderRows } = buildRefundHitData();
     const total = bankRows.length;

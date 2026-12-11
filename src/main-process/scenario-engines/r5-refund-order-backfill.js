@@ -76,6 +76,7 @@ const {
   isUnverifiableValue,
   FEATURE_VALUE_PARTIAL_SEPARATOR
 } = require('./refund-feature-value');
+const { EXCEL_ERROR_LITERALS } = require('../../backend/file-service/common');
 
 // 提取 regex 模板（仅当模板用，每次提取前 new RegExp(source,'g') 重建，避免 lastIndex 副作用 —— 同 C1）
 const MTX_RE = buildFeatureRegex(MTX_FEATURE);          // /MTX\d{19}/g
@@ -634,10 +635,11 @@ function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
   //   逻辑值显示为 TRUE / FALSE（读入后成了小写的 true）。前序场景按链接表改写过的字段是数值的标准写法时同理（链接表数值
   //   单元格的读入值，release/v3.2.28 审查第 2 轮 P1）。「包含」比对、截取 / 拆分出来的特征值、长度与纯数字等条件都依赖
   //   显示原文，无从确认，这条银行行不参与本层（release/v3.2.28 审查第 1、2 轮 P1）。只有数值、按「等于」比较、从第 1 位
-  //   截取（即整格）时与显示原文无关，仍按下面的数值写法护栏判断。
+  //   截取（即整格）时与显示原文无关，仍按下面的数值写法护栏判断。改写含 C1 从其他字段复制（复制数值单元格时转成文本、
+  //   记为已解码，release/v3.2.28 审查第 3 轮 P1）。
   if (cell !== null && cell !== undefined && typeof cell !== 'string' && typeof cell !== 'number') return [];
   const numericRead = typeof cell === 'number'
-    || (typeof cfg.isRawRewrittenBankValue === 'function' && isNumericStandardText(cell) && cfg.isRawRewrittenBankValue(bankRow, sourceField) === true);
+    || (typeof cfg.isRewrittenBankValue === 'function' && isNumericStandardText(cell) && cfg.isRewrittenBankValue(bankRow, sourceField) === true);
   const wholeCell = featureValue.separator === FEATURE_VALUE_PARTIAL_SEPARATOR && featureValue.partialStart === 1;
   if (numericRead && !(operator === '等于' && wholeCell)) return [];
   const value = extractRefundFeatureValue(cell, featureValue);
@@ -648,7 +650,10 @@ function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
   const hits = [];
   for (const ro of refundCands) {
     const payNo = normalizeCellValue(ro[M.featureValue.roKey]);
-    if (payNo === '' || isUnverifiableValue(payNo) || payNoNumericReadAmbiguous(payNo, deps, depIndex)) continue;
+    // 打款流水号是 Excel 错误值的写法（#N/A 等，退款单与入金表的公式错误格）：不是真实流水号，不按它二跳到无关的入金行
+    //   （release/v3.2.28 审查第 3 轮 P1）
+    if (payNo === '' || EXCEL_ERROR_LITERALS.has(payNo) || isUnverifiableValue(payNo)
+      || payNoNumericReadAmbiguous(payNo, deps, depIndex)) continue;
     const dep = lookupDepositByKeys(payNo, deps, depIndex);
     if (!dep) continue;
     if (!matchesFeatureValueRule(dep[depositField], operator, value)) continue;
@@ -1052,9 +1057,9 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
         + '请在「退款订单回填设置」中检查【管理】与【匹配规则】后重新保存。'
     });
   }
-  // isRawRewrittenBankValue：银行行某列当前值是否为前序场景按链接表原文改写（编排器传入，见 matchFeatureValue）
+  // isRewrittenBankValue：银行行某列当前值是否被前序场景改写过（含 C1 已解码的改写；编排器传入，见 matchFeatureValue）
   const featureValueMatchConfig = featureValueMatch.enabled && !featureValueMatch.invalidReason
-    ? { ...featureValueMatch, isRawRewrittenBankValue: options.isRawRewrittenBankValue }
+    ? { ...featureValueMatch, isRewrittenBankValue: options.isRewrittenBankValue }
     : null;
   const ordinaryUnmatchedEntries = paymentSerialFuzzyEnabled ? [] : null;
   const blockedRefundIds = paymentSerialFuzzyEnabled ? new Set() : null;

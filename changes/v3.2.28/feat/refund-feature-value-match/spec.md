@@ -64,17 +64,24 @@
 
 银行账单经 SheetJS 读取时已按 OOXML 解码，与 Excel 显示的值相同，按解码后的值使用（同 v3.2.22 口径）。非规范的写出工具把字面 `REF-_x0031_` 不加转义写进文件时，Excel 与本工具都显示为 `REF-1`，按 `REF-1` 取值。
 
+银行取值不是文本、或可能读自数值单元格时，Excel 显示的原文无从确认（release/v3.2.28 审查第 1–3 轮）：
+- 逻辑值等非文本、非数值的取值：这条银行行不参与本层（逻辑值读入为 `true`，Excel 显示 `TRUE`）。
+- 数值，以及被前序场景改写过、是数值标准写法的取值（C3 按链接表改写、C1 从其他字段复制数值单元格）：只在比较方式为「等于」、部分值从第 1 位取（即整格）时参与，并受上一段护栏约束；其他截取 / 拆分方式、长度与纯数字条件、「包含」都依赖显示原文，不参与。
+- 整格是 Excel 错误值的写法（`#N/A` 等）：按取不到处理。
+
 ### 4.2 匹配与回填
 
 在同一分组内，对每张未消费、未锁定的退款单：
 
 1. 退款单「银行打款流水号」为空，或无法确认原文（同 4.1：可能已丢精度的长数字写法、含 `_xHHHH_` 写法）→ 跳过，不二跳（舍入后的流水号可能对上另一张退款单的入金行；L2 / L3 / L5 等其他二跳层的同类已知问题见 `knowledge/backlog.md` B116）。
    流水号是数值的标准写法（可能读自数值单元格：退款单读取不保留数字格式，显示 `00123` 的补零格式读入即为 `123`），且入金表 ReconciliationId / ChannelOrderNo 中有按数值与它相同而写法不同的键（如 `00123`、`123.0`），或与某个超过 15 位的键按 Excel 截断后相同 → 同样跳过，分不清对应哪一笔入金（判据同 v3.2.22 链接表数值写法护栏 `numericReadAccountAmbiguous`）。不是标准写法的流水号（如 `00123`、带字母）只能读自文本单元格，原文可信。L2 / L3 / L5 的同类既有问题见 B248。
+   流水号是 Excel 错误值的写法（`#N/A` 等，公式错误格）→ 跳过，不按它二跳到入金表里同样是 `#N/A` 的无关行（release/v3.2.28 审查第 3 轮）。
 2. 按流水号在入金表找 ReconciliationId 或 ChannelOrderNo 相等的行（行序第一条），找不到 → 跳过。
 3. 取该入金行规则所选字段的值，按比较方式与特征值比较：
    - 等于：两者相同；
    - 包含：入金值包含特征值；
-   - 两者任一为空，或入金值无法确认原文（同 4.1）、特征值含 `_xHHHH_` 写法 → 不算命中。
+   - 两者任一为空，或入金值无法确认原文（同 4.1）、特征值含 `_xHHHH_` 写法、任一方是 Excel 错误值的写法 → 不算命中。
+   - 入金表数值单元格落库不保留数字格式，按读入值比较（B136；`0000-0000` 显示 `1234-5678` 的数值按 `12345678` 做「包含」，见 B136 v3.2.28 补记）。
 
 结论沿用现有精准层的批量解析：
 
@@ -172,7 +179,7 @@
 - 单测：
   - `tests/unit/main-process/scenario-engines/refund-feature-value.test.js`：取值、比较、配置校验；无法确认原文的值（长数字的数值与标准写法文本、转义写法，整格先判断）、配置类型不强转不抛错、编号对应多项、文本含 Excel 写不进的字符按格式不正确处理。
   - `tests/unit/main-process/scenario-engines/r5-refund-order-backfill-feature-value.test.js`：关闭时结果不变、精准命中与详情/标黄/OPEN-7、层序、多笔报错与锁定、跨组不命中、无效配置告警；入金值、银行单元格、打款流水号无法确认原文时不命中；打款流水号按数值读入、与入金键按数值相同而写法不同时不二跳，银行取值单元格同理；命中详情超长截断、写不进的字符显示为 `[U+XXXX]`。
-  - `tests/unit/main-process/reconciliation-orchestrator-refund.test.js`：配置透传、无效配置进错误报告。
+  - `tests/unit/main-process/reconciliation-orchestrator-refund.test.js`：配置透传、无效配置进错误报告；C3 改写、C1 复制的数值写法按数值单元格处理（release/v3.2.28 审查）。
   - `tests/unit/constants/refund-backfill-fields.test.js`、`tests/unit/backend/database/migrations-refund-backfill-seed.test.js`、`tests/unit/backend/file-service/error-causes.test.js`、`tests/unit/main-process/bank-statement-input-structure.test.js`、`tests/unit/main-process/fund-recon-worker-evidence.test.js`：常量、种子、错误原因、模板引用保护（含转不成文本的值忽略）、worker 快照（不可签名值改为 `-1`、`toJSON` 键去掉，主路径与 worker 结论一致）。
   - `tests/unit/renderer-dialogs-refund-fuzzy.test.js`：浅合并写入新键、渲染端常量与主进程一致（LF 与 CRLF 行尾都能定位常量，Windows 检出可能是 CRLF）。
 - 弹窗测试：`scripts/renderer-lifecycle/fixtures/refund-backfill-settings.js`，真实 Chromium 加生产样式：布局、按钮显隐与顺序、部分值行对齐与预览、校验不写库、写库形状、父弹窗不覆盖子弹窗写入、删除保护、规则清空、其他自带场景不受影响；库中值类型不对 / 编号重复时父弹窗不写库、保存进行中关不掉、新增已落库但回包失败时改为修改该项；库中值类型不对、编号重复时管理弹窗照常打开，只改、只删选中的那一项，未修改的项原样写回；样例预览与实际匹配同口径；名称、输入特征值含写不进的字符不写库；规则编号类型不对时重新保存即修正；删除写库失败重读后确认框不按旧位置再删；库中特征值含 `Infinity` 时两个子弹窗都不写库；校验与删除保护的提示不进活动日志。

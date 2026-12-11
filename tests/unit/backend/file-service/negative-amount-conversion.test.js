@@ -924,3 +924,104 @@ test('网页表格 .xls（引用外部样式表，原文无法核对）：逻辑
   assert.equal(logic.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
   assert.match(logic.on.message, /第 2 行$/);
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// release/v3.2.28 审查第 3 轮：决定走哪套映射的过滤条件格、整行无法核对时的公式原文、合并区域非首格、未勾选时不另读证据
+// ---------------------------------------------------------------------------------------------------------------------
+test('根据字段值过滤账单：过滤条件格是没有缓存结果的公式时报错（计算后可能改走拆分映射，取到另一列的金额）', (t) => {
+  const dir = createTempDir(t);
+  const header = ['日期', '币种', '收入', '支出', '拆分金额', 'Flag'];
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种', 'Credit Amount': '收入', 'Debit Amount': '支出' },
+    expectedSourceHeaders: header,
+    billSplitMerge: billSplitMerge({
+      billSplitRows: [splitRow(1, { debitSourceField: '拆分金额' })],
+      rowFilterRules: [{ seq: 1, conditions: [{ field: 'Flag', op: '等于', value: '2' }] }]
+    })
+  };
+  // Flag =1+1 没有缓存结果：读成空白，这一行走主映射（支出 -100）；计算后为 2，应走拆分映射取支出 100
+  const uncached = writeXlsx(dir, 'filter-uncached.xlsx', [header, ['2026-11-01', 'USD', null, -100, 100, null]], (sheet) => {
+    sheet.F2 = { t: 'n', f: '1+1' };
+  });
+  const result = buildBoth(uncached, params, SPLIT_COLUMNS);
+  assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(result.on.message, /第 2 行$/);
+  // 缓存了 2：走拆分映射，支出 100，不换边
+  const cached = writeXlsx(dir, 'filter-cached.xlsx', [header, ['2026-11-01', 'USD', null, -100, 100, null]], (sheet) => {
+    sheet.F2 = { t: 'n', f: '1+1', v: 2 };
+  });
+  assert.deepEqual(buildBoth(cached, params, SPLIT_COLUMNS).on, { rows: [['USD', '', '100']], flagged: [] });
+  // Flag 是普通值：走主映射照常换边
+  const plain = writeXlsx(dir, 'filter-plain.xlsx', [header, ['2026-11-01', 'USD', null, -100, 100, 'N']]);
+  assert.deepEqual(buildBoth(plain, params, SPLIT_COLUMNS).on, { rows: [['USD', '100', '']], flagged: [2] });
+});
+
+test('网页表格 .xls（引用外部样式表，没有逐格标记）：特征值取自公式写法文本的片段时同样报错', (t) => {
+  const dir = createTempDir(t);
+  const write = (name, head) => {
+    const filePath = path.join(dir, name);
+    const body = [['日期', '币种', '收入', '支出'], ['20261101', 'USD', '', '=50/-100']]
+      .map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('\n');
+    fs.writeFileSync(filePath, `<html><head><meta charset="utf-8">${head}</head><body><table>\n${body}\n</table></body></html>`, 'utf8');
+    return filePath;
+  };
+  const params = {
+    ...DIRECT,
+    mappingByField: { ...DIRECT.mappingByField, 'Debit Amount': '__FEATURE_FILTER__:f1' },
+    featureFilters: { f1: { id: 'f1', name: '金额', sourceField: '支出', separator: 'slash', length: 4 } }
+  };
+  for (const [name, head] of [['inline.xls', ''], ['external.xls', '<link rel="stylesheet" href="style.css">']]) {
+    const result = buildBoth(write(name, head), params);
+    assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE', name);
+    assert.match(result.on.message, /第 2 行$/, name);
+  }
+});
+
+test('合并区域里不是首格的格残留的负数（Excel 不显示）不换边，报无法确认', (t) => {
+  const dir = createTempDir(t);
+  const filePath = writeXlsx(dir, 'merged-hidden.xlsx', [
+    ['日期', '币种', '收入', '支出'],
+    ['2026-11-01', 'USD', null, 300],
+    ['2026-11-02', 'USD', null, -100]
+  ], (sheet) => {
+    sheet['!merges'] = [XLSX.utils.decode_range('D2:D3')];
+  });
+  const result = buildBoth(filePath);
+  assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(result.on.message, /第 3 行$/);
+});
+
+test('未勾选「发生额存在负数」：拆分行按字段区分发生额取值时不为核对另读文件', (t) => {
+  const dir = createTempDir(t);
+  const filePath = writeHtmlXls(dir, 'disabled.xls', [['日期', '币种', '交易金额', '方向'], ['20261101', 'USD', '-100', '支']]);
+  const reads = { count: 0 };
+  const countReads = (name) => {
+    const original = XLSX[name];
+    t.mock.method(XLSX, name, function counted(...args) {
+      reads.count += 1;
+      return original.apply(this, args);
+    });
+  };
+  countReads('readFile');
+  countReads('read');
+  const run = (split) => {
+    reads.count = 0;
+    buildMappedRows({
+      inputFilePath: filePath,
+      orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+      mappingByField: { BillDate: '日期', Currency: '币种' },
+      expectedSourceHeaders: ['日期', '币种', '交易金额', '方向'],
+      amountMappingRules: {},
+      billSplitMerge: billSplitMerge(split)
+    });
+    return reads.count;
+  };
+  const byRule = run({
+    billSplitRows: [splitRow(1)],
+    billSplitAmountRules: [{ targetField: 'Debit Amount', conditionField: '方向', conditionValue: '支', mappedField: '交易金额' }]
+  });
+  const byRowField = run({ billSplitRows: [splitRow(1, { debitSourceField: '交易金额' })] });
+  assert.ok(byRowField > 0);
+  assert.equal(byRule, byRowField);
+});

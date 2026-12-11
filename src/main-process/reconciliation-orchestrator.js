@@ -393,6 +393,11 @@ async function runReconciliation({
       }
     }
   };
+  // 银行行该列当前值是否被前序场景改写过（不论是否已解码，退款特征值匹配用：C1 复制数值单元格时转成文本并记为已解码）
+  const isRewrittenBankValue = (row, column) => {
+    const columns = modColsByRowId.get(row && row._rowId);
+    return Boolean(columns && columns.has(column));
+  };
   const isRawRewrittenBankValue = (row, column) => {
     const rowId = row && row._rowId;
     const columns = modColsByRowId.get(rowId);
@@ -653,8 +658,8 @@ async function runReconciliation({
         featureValueMatchEnabled: refundScenarioConfig.featureValueMatchEnabled === true,
         featureValues: refundScenarioConfig.featureValues,
         featureValueMatchRule: refundScenarioConfig.featureValueMatchRule,
-        // 前序场景按链接表改写的银行取值是数值的标准写法时，显示原文无从确认，特征值匹配按数值单元格处理（见引擎）
-        isRawRewrittenBankValue
+        // 前序场景改写的银行取值是数值的标准写法时，显示原文无从确认，特征值匹配按数值单元格处理（见引擎）
+        isRewrittenBankValue
       }
     );
     appendWarnings(r5d.warnings); // 不 mergeMods（场景4 不改 bankRows，modifications 恒空）

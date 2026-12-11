@@ -288,8 +288,8 @@ describe('命中与回填', () => {
     const contains = enabled({ operator: '包含' }, { featureValues: [{ ...FEATURE, partialStart: 1 }] });
     const deposits = () => [deposit('BIZ-1', 'PAY-1', 'REF-12345678/W')];
     const rewritten = (row, column) => column === 'Payment Detail';
-    const run = (cell, isRawRewrittenBankValue) => runRound5RefundOrderBackfill(
-      [bank('b1', { 'Payment Detail': cell })], [refund('R1', 'PAY-1')], deposits(), { ...contains, isRawRewrittenBankValue }
+    const run = (cell, isRewrittenBankValue) => runRound5RefundOrderBackfill(
+      [bank('b1', { 'Payment Detail': cell })], [refund('R1', 'PAY-1')], deposits(), { ...contains, isRewrittenBankValue }
     ).backfillRows.length;
     // 链接表里显示 0012345678、读入 12345678 的数值，改写进银行行后成了文本 12345678：显示原文无从确认，不命中
     assert.equal(run('12345678', rewritten), 0);
@@ -297,7 +297,7 @@ describe('命中与回填', () => {
     assert.equal(run('12345678', () => false), 1);
     assert.equal(run('12345678', undefined), 1);
     const textRef = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'PAY0012345678' })], [refund('R1', 'PAY-1')],
-      [deposit('BIZ-1', 'PAY-1', 'X-PAY0012345678')], { ...contains, isRawRewrittenBankValue: rewritten });
+      [deposit('BIZ-1', 'PAY-1', 'X-PAY0012345678')], { ...contains, isRewrittenBankValue: rewritten });
     assert.equal(textRef.backfillRows.length, 1);
   });
 
@@ -323,6 +323,18 @@ describe('命中与回填', () => {
     const text = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'TRUE' })], refunds(), deposits(), whole);
     assert.equal(text.backfillRows.length, 1);
     assert.equal(text.backfillRows[0]._bridgeDepositBizId, 'BIZ-BOOL');
+  });
+
+  test('fail-closed：打款流水号是 Excel 错误值的写法（#N/A）时不二跳，不对上入金表里同样是 #N/A 的无关入金行', () => {
+    // 入金 ReconciliationId 或 ChannelOrderNo 为 #N/A 的那一行 CustomerRef 恰好是 ZQ7781（银行附言 REF-ZQ7781 第 5 位起）
+    for (const deposits of [
+      [deposit('BIZ-NA', '#N/A', 'ZQ7781')],
+      [deposit('BIZ-NA', 'OTHER', 'ZQ7781', { ChannelOrderNo: '#N/A' })]
+    ]) {
+      const result = runRound5RefundOrderBackfill([bank('b1')], [refund('R1', '#N/A')], deposits, enabled());
+      assert.equal(result.backfillRows.length, 0, JSON.stringify(deposits[0]));
+      assert.deepEqual(result, runRound5RefundOrderBackfill([bank('b1')], [refund('R1', '#N/A')], deposits, {}), '与未勾选结果相同');
+    }
   });
 
   test('命中详情：取值超过 1000 个字符时截断并注明（整份回填文件不因一格超长写不出来），Excel 写不进的字符换成 [U+XXXX]', () => {

@@ -52,6 +52,7 @@ const {
   extractHeaders,
   isHtmlWorkbookFile,
   listSheetNames,
+  looksLikeSpreadsheetFormula,
   odsSheetNameEntries,
   loadEnumValues,
   readRows,
@@ -713,6 +714,15 @@ function buildMappedRows({
   const compiledBillSplitRowFilter = billSplitRowFilterRules
     ? compileBillSplitRowFilter(billSplitRowFilterRules, sourceIndexByField)
     : null;
+  // 「发生额存在负数」：「根据字段值过滤账单」决定一行走拆分还是主映射，两套映射取到的收支可以不同。换边前与取值一并核对
+  //   过滤规则用到的条件格（见 conditionUnverified），条件格是没有缓存结果的公式等时无法确认这一行该用哪套映射
+  //   （release/v3.2.28 审查第 3 轮 P1）
+  const billSplitRowFilterConditionPlan = billSplitRowFilterRules
+    ? Array.from(new Set(collectBillSplitRowFilterFields(billSplitRowFilterRules)
+      .map((field) => sourceIndexByField.get(normalizeCell(field)))
+      .filter((index) => Number.isInteger(index))))
+      .map((index) => ({ index, condition: true }))
+    : [];
   // 主映射的币种与发生额只给未命中的行用：命中行按未开过滤时的口径计算底稿（主映射不取币种），
   // 拆分行币种单元格为空时不回落到主映射币种，也不为命中行记主映射的币种提示。
   const mainMappingForBillSplitRows = compiledBillSplitRowFilter
@@ -1496,10 +1506,13 @@ function buildMappedRows({
       return Boolean(mark) && mark.unknownFormula !== undefined
         && normalizeCell(evidenceRow ? evidenceRow[index] : row[index]) === '';
     };
-    // Excel 会按公式计算的文本（分隔符文本、网页表格里的 =1+1、=50/-100 等；="…" 文本常量除外）：读到的是公式原文，不是计算结果
+    // Excel 会按公式计算的文本（分隔符文本、网页表格里的 =1+1、=50/-100 等；="…" 文本常量除外）：读到的是公式原文，不是计算结果。
+    //   整行原文无法核对时（网页表格引用外部样式表等，读取库只记整行标记、没有逐格标记）按读到的文本判断（release/v3.2.28 审查第 3 轮 P1）
+    const rowUnknown = Boolean(rowMarks && rowMarks.get(-1));
     const formulaText = (index) => {
       const mark = markOf(index);
-      return Boolean(mark) && mark.unknownValue === '公式' && !mark.excelTextConstant;
+      if (mark) return mark.unknownValue === '公式' && !mark.excelTextConstant;
+      return rowUnknown && typeof row[index] === 'string' && looksLikeSpreadsheetFormula(row[index]);
     };
     // 「按字段区分发生额」判断规则是否命中的条件格：只看计算后可能改变判断的格（Excel 错误值、没有缓存结果的公式、Excel 会按
     //   公式计算的文本、合并区域里不是首格的格、数组公式结果区域里读成空白的格）。只有 + / - 的文本标志（借贷标志写成 +、-）
@@ -1518,7 +1531,9 @@ function buildMappedRows({
       const text = negativeAmountMarkText(markOf(index));
       return normalizeCell(featureValue) !== normalizeCell(text === null ? row[index] : text);
     };
-    return { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText };
+    // 合并区域里不是首格的格
+    const mergedNonAnchor = (index) => Boolean(evidence.mergedAnchorOf(sourceRowNumber, sourceColumnOffset + index));
+    return { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText, mergedNonAnchor };
   }
 
   // 负数另一侧读成空白或 0 时，取值实际查看过的源单元格是否无法确认（不能当成空或 0，代码审查第 1、2 轮）。只在确有负数、
@@ -1551,10 +1566,13 @@ function buildMappedRows({
   //   算出 100 时应按支出 100）。网页表格等推断出的数值核对不了原文时同样无法确认。只在即将换边时调用
   function isNegativeAmountSourceUnverified(row, plan, sourceRowNumber, featureValues) {
     if (!Number.isInteger(sourceRowNumber) || !Array.isArray(plan) || !plan.length) return false;
-    const { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText } = negativeAmountCellChecker(row, sourceRowNumber);
+    const {
+      unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText, mergedNonAnchor
+    } = negativeAmountCellChecker(row, sourceRowNumber);
     // 读到了值的格：推断值核对不了原文，或是没有缓存结果、第一遍读成 0 等值的公式（拼接取值里 =20+5 读成 0，-12. 拼成 -12.0）
     //   特征值（直接选用与逻辑取值的特征值候补同一口径）另核对是否取自公式原文的片段（release/v3.2.28 审查第 2 轮 P1）
-    const valueUnverified = (index) => inferredWithoutText(index) || formulaUncached(index);
+    //   合并区域里不是首格的格读到了值（Excel 只显示首格，非首格的值是隐藏的残留）同样无法确认（release/v3.2.28 审查第 3 轮 P2）
+    const valueUnverified = (index) => inferredWithoutText(index) || formulaUncached(index) || mergedNonAnchor(index);
     const featureValueOf = (featureFilterId) => (featureValues ? featureValues.get(featureFilterId) ?? '' : '');
     const takenUnverified = (item, value) => valueUnverified(item.index)
       || (item.featureFilterId !== undefined && featureFromFormulaText(item.index, value));
@@ -1639,8 +1657,12 @@ function buildMappedRows({
       debitJudged: debit.judged,
       creditUnverified: () => isNegativeAmountCounterpartUnverified(row, credit.plan, sourceRowNumber, credit.featureValues),
       debitUnverified: () => isNegativeAmountCounterpartUnverified(row, debit.plan, sourceRowNumber, debit.featureValues),
-      creditSourceUnverified: () => isNegativeAmountSourceUnverified(row, credit.plan, sourceRowNumber, credit.featureValues),
-      debitSourceUnverified: () => isNegativeAmountSourceUnverified(row, debit.plan, sourceRowNumber, debit.featureValues)
+      creditSourceUnverified: () => isNegativeAmountSourceUnverified(
+        row, [...billSplitRowFilterConditionPlan, ...credit.plan], sourceRowNumber, credit.featureValues
+      ),
+      debitSourceUnverified: () => isNegativeAmountSourceUnverified(
+        row, [...billSplitRowFilterConditionPlan, ...debit.plan], sourceRowNumber, debit.featureValues
+      )
     });
   }
 
@@ -1822,12 +1844,15 @@ function buildMappedRows({
       const probe = resolveNegativeAmountFieldProbe(field, originalRow, sourceRowNumber);
       return { ...probe, plan: [...conditions.plan, ...probe.plan] };
     };
-    const ruleAmounts = (result) => convertRawAmounts(
-      result.creditRaw,
-      result.debitRaw,
-      ruleSide(result.matchedCredit, result.creditField, 'Credit Amount', result.creditOrder),
-      ruleSide(result.matchedDebit, result.debitField, 'Debit Amount', result.debitOrder)
-    ) || { credit: result.credit, debit: result.debit };
+    //   未勾选或费用账单行不转换：不构造核对数据（构造时会另读一次证据，release/v3.2.28 审查第 3 轮 P2）
+    const ruleAmounts = (result) => ((negativeAmountConversionEnabled && !isFeeBillRow)
+      ? convertRawAmounts(
+        result.creditRaw,
+        result.debitRaw,
+        ruleSide(result.matchedCredit, result.creditField, 'Credit Amount', result.creditOrder),
+        ruleSide(result.matchedDebit, result.debitField, 'Debit Amount', result.debitOrder)
+      )
+      : null) || { credit: result.credit, debit: result.debit };
 
     if (isFeeBillRow && billSplitFeeFormula) {
       const fee = evaluateFeeAmountFormula(billSplitFeeFormula, (field) => readSourceCell(originalRow, field));
@@ -3003,7 +3028,8 @@ function buildMappedRows({
   throwNegativeAmountRowsError(
     negativeAmountUnreadableRowNumbers,
     'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE',
-    '「发生额存在负数」：负数发生额所在行的取值无法确认（如另一侧或逻辑取值先看的候补是 #N/A 等错误值、没有计算结果的公式），'
+    '「发生额存在负数」：负数发生额所在行的取值无法确认（如另一侧、逻辑取值先看的候补，或决定收支的条件列是 #N/A 等错误值、'
+      + '没有计算结果的公式），'
       + '无法确定收支方向。请对照银行原始账单核对这些格，公式请重新计算并保存；确认确实没有金额的格，再改成空白或 0 后重新导入'
   );
   throwNegativeAmountRowsError(
