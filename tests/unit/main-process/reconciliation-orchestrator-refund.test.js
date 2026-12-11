@@ -353,6 +353,51 @@ test.describe('runReconciliation R5 场景4 集成', () => {
       '无效配置进入错误报告');
   });
 
+  test('v3.2.28：前序场景（C3）按链接表改写的银行取值是数值的标准写法时，特征值匹配按数值单元格处理（编排器传入改写判定）', async () => {
+    // 网关链接表里显示 0012345678、读入 12345678 的编号被 C3 写进银行 Payment Detail；入金 REF-12345678/W 包含读入值
+    const c3 = {
+      id: 230,
+      name: 'R2-C3改写附言',
+      category: 'gateway-recon-join',
+      priority: 5,
+      enabled: true,
+      displayIndex: 1,
+      config: {
+        conditions: [{ side: '银行', field: 'FundType', op: '等于', value: 'Ach Return' }],
+        reconFields: [{ seq: 1, gwField: 'currency', bankField: 'Currency' }],
+        assign: { gwField: 'reconciliationid', bankField: 'Payment Detail', mode: 'direct' }
+      }
+    };
+    const featureMatch = {
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 1
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '包含', featureValueId: '1' }
+    };
+    const input = (paymentDetail) => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26',
+        'Payment Detail': paymentDetail
+      })],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'REF-12345678/W' }]
+      }
+    });
+    const gwRow = { reconciliationid: 12345678, currency: 'USD', amount: 100, merchantid: 'M001', TradeType: 'X' };
+    const rewritten = await runReconciliation({
+      ...input(''), gwRows: [gwRow], scenarios: [c3, makeR5RefundScenario({ featureMatch })]
+    });
+    assert.equal(rewritten.modifiedRows.length, 1, 'C3 改写了 Payment Detail');
+    assert.equal(String(rewritten.modifiedRows[0]['Payment Detail']), '12345678');
+    assert.equal(rewritten.refundBackfillRows.length, 0, '改写成的数值写法无从确认显示原文，不参与特征值匹配');
+    // 银行对账单原有的文本 12345678（未被改写）：照常命中
+    const native = await runReconciliation({ ...input('12345678'), gwRows: [], scenarios: [makeR5RefundScenario({ featureMatch })] });
+    assert.equal(native.refundBackfillRows.length, 1);
+  });
+
   test('🔴 数据隔离：场景4 不改 bankRows、不进 modifiedRows、行数守恒不变', async () => {
     const { bankRows, refundOrderRows } = buildRefundHitData();
     const total = bankRows.length;

@@ -14,6 +14,7 @@ const test = require('node:test');
 const XLSX = require('xlsx');
 
 const { buildDetailExportRows, buildLogicValueToken, buildMappedRows } = require('../../../../src/backend/file-service');
+const { buildLogicValueFeatureCandidate } = require('../../../../src/backend/file-service/logic-value');
 
 const ENABLED = Object.freeze({ negativeAmountConversion: true });
 const AMOUNT_AND_NAME = ['Credit Amount', 'Debit Amount', 'Payee Name', 'Drawee Name'];
@@ -782,4 +783,144 @@ test('网页表格 .xls：发生额映射用特征值时按单元格原文取特
   assert.deepEqual(html.on.flagged, [3]);
   assert.deepEqual(csv.on.flagged, [3]);
   assert.deepEqual(html.on.rows[1].map(normalizeAmount), ['1234', '']);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// release/v3.2.28 审查第 2 轮：命中规则的条件格、公式原文、网页表格特征值换边后的另一侧、逻辑取值的特征值候补
+// ---------------------------------------------------------------------------------------------------------------------
+function writeSpreadsheetMlRows(dir, name, rows) {
+  const filePath = path.join(dir, name);
+  fs.writeFileSync(filePath, [
+    '<?xml version="1.0"?>',
+    '<?mso-application progid="Excel.Sheet"?>',
+    '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">',
+    '<Worksheet ss:Name="Sheet1"><Table>',
+    ...rows.map((row) => `<Row>${row.join('')}</Row>`),
+    '</Table></Worksheet></Workbook>'
+  ].join('\n'), 'utf8');
+  return filePath;
+}
+
+test('按字段区分发生额：命中规则的条件格是没有缓存结果、第一遍读成 0 的公式时报错，不按读到的 0 命中规则后换边', (t) => {
+  const dir = createTempDir(t);
+  const text = (value) => `<Cell><Data ss:Type="String">${value}</Data></Cell>`;
+  const flag = (cached) => `<Cell ss:Formula="=1+1"><Data ss:Type="Number">${cached}</Data></Cell>`;
+  const rows = (cached) => [
+    ['日期', '币种', '金额', '收入标志', '标志'].map(text),
+    [text('2026-11-01'), text('USD'), '<Cell><Data ss:Type="Number">-100</Data></Cell>', text('N'), flag(cached)]
+  ];
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    amountSplitByField: {
+      enabled: true,
+      rules: [
+        // 收入规则的条件格是普通文本（可以确认没命中），只有支出规则命中时用到的条件格无法确认
+        { conditionField: '收入标志', conditionValue: 'C', mappedField: '金额', targetField: 'Credit Amount' },
+        { conditionField: '标志', conditionValue: '0', mappedField: '金额', targetField: 'Debit Amount' }
+      ]
+    }
+  };
+  const uncached = buildBoth(writeSpreadsheetMlRows(dir, 'hit-uncached.xls', rows('')), params);
+  assert.equal(uncached.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(uncached.on.message, /第 2 行$/);
+  // 缓存了计算结果 2：两条规则都不命中，收支都为空
+  const cached = buildBoth(writeSpreadsheetMlRows(dir, 'hit-cached.xls', rows('2')), params);
+  assert.equal(cached.on.error, undefined, cached.on.message);
+  assert.deepEqual(cached.on.flagged, []);
+});
+
+test('拆分行的按字段区分发生额：同方向排在首条命中规则之前的条件格是没有缓存结果的公式时报错', (t) => {
+  const dir = createTempDir(t);
+  const header = ['日期', '币种', '交易金额', '手续费', '方向', '手续费标志'];
+  const params = {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    expectedSourceHeaders: header,
+    billSplitMerge: billSplitMerge({
+      billSplitRows: [splitRow(1)],
+      billSplitAmountRules: [
+        { targetField: 'Debit Amount', conditionField: '手续费标志', conditionValue: 'Y', mappedField: '手续费' },
+        { targetField: 'Debit Amount', conditionField: '方向', conditionValue: '支', mappedField: '交易金额' }
+      ]
+    })
+  };
+  // 手续费标志 =IF(…) 没有缓存结果：计算后若为 Y，支出应取手续费 30，不能按交易金额 -100 换成收入
+  const uncached = writeXlsx(dir, 'split-earlier-uncached.xlsx', [header, ['2026-11-01', 'USD', -100, 30, '支', null]], (sheet) => {
+    sheet.F2 = { t: 's', f: 'IF(1=1,"Y","N")' };
+  });
+  const result = buildBoth(uncached, params, SPLIT_COLUMNS);
+  assert.equal(result.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(result.on.message, /第 2 行$/);
+  const blank = writeXlsx(dir, 'split-earlier-blank.xlsx', [header, ['2026-11-01', 'USD', -100, 30, '支', null]]);
+  assert.deepEqual(buildBoth(blank, params, SPLIT_COLUMNS).on, { rows: [['USD', '100', '']], flagged: [2] });
+});
+
+test('分隔符文本：条件格与特征值源格是 Excel 会按公式计算的文本时报错；不是公式写法的文本照常换边', (t) => {
+  const dir = createTempDir(t);
+  const conditionCsv = path.join(dir, 'condition-formula.csv');
+  fs.writeFileSync(conditionCsv, ['日期,币种,收入,支出,收入标志,支出标志', '2026-11-01,USD,80,-100,=1+1,Y'].join('\n'), 'utf8');
+  const condition = buildBoth(conditionCsv, {
+    orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
+    mappingByField: { BillDate: '日期', Currency: '币种' },
+    amountSplitByField: {
+      enabled: true,
+      rules: [
+        { conditionField: '收入标志', conditionValue: '2', mappedField: '收入', targetField: 'Credit Amount' },
+        { conditionField: '支出标志', conditionValue: 'Y', mappedField: '支出', targetField: 'Debit Amount' }
+      ]
+    }
+  });
+  assert.equal(condition.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(condition.on.message, /第 2 行$/);
+
+  const featureParams = {
+    ...DIRECT,
+    mappingByField: { ...DIRECT.mappingByField, 'Debit Amount': '__FEATURE_FILTER__:f1' },
+    featureFilters: { f1: { id: 'f1', name: '金额', sourceField: '支出', separator: 'slash', length: 4 } }
+  };
+  const formulaCsv = path.join(dir, 'feature-formula.csv');
+  fs.writeFileSync(formulaCsv, ['日期,币种,收入,支出', '20261101,USD,,=50/-100'].join('\n'), 'utf8');
+  const formula = buildBoth(formulaCsv, featureParams);
+  assert.equal(formula.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(formula.on.message, /第 2 行$/);
+  const plainCsv = path.join(dir, 'feature-plain.csv');
+  fs.writeFileSync(plainCsv, ['日期,币种,收入,支出', '20261101,USD,,REF/-100'].join('\n'), 'utf8');
+  assert.deepEqual(buildBoth(plainCsv, featureParams).on, { rows: [['100', '']], flagged: [2] });
+});
+
+test('网页表格 .xls：另一侧的特征值按原文取不到、推断值却取得到时，换边后另一侧按原文写空，与 CSV 相同', (t) => {
+  const dir = createTempDir(t);
+  const rows = [['日期', '币种', '收入', '支出'], ['20261101', 'USD', '$1,234', '-50']];
+  const params = {
+    ...DIRECT,
+    mappingByField: { ...DIRECT.mappingByField, 'Credit Amount': '__FEATURE_FILTER__:f1' },
+    featureFilters: { f1: { id: 'f1', name: '收入', sourceField: '收入', separator: '', length: 4 } }
+  };
+  const html = buildBoth(writeHtmlXls(dir, 'counterpart-feature.xls', rows), params);
+  const csvPath = path.join(dir, 'counterpart-feature.csv');
+  fs.writeFileSync(csvPath, rows.map((row) => row.map((cell) => (/[",]/.test(cell) ? `"${cell}"` : cell)).join(',')).join('\n'), 'utf8');
+  const csv = buildBoth(csvPath, params);
+  assert.equal(html.on.error, undefined, html.on.message);
+  assert.deepEqual(html.on.flagged, [2]);
+  assert.deepEqual(html.on.rows.map((row) => row.map(normalizeAmount)), [['50', '']]);
+  assert.deepEqual(csv.on.rows.map((row) => row.map(normalizeAmount)), [['50', '']]);
+});
+
+test('网页表格 .xls（引用外部样式表，原文无法核对）：逻辑取值的特征值候补与直接选用特征值同样报无法确认', (t) => {
+  const dir = createTempDir(t);
+  const filePath = path.join(dir, 'external-style.xls');
+  const body = [['日期', '币种', '收入', '支出', '备用'], ['20261101', 'USD', '', '-$12,34', '']]
+    .map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('\n');
+  fs.writeFileSync(filePath, `<html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"></head><body><table>\n${body}\n</table></body></html>`, 'utf8');
+  const featureFilters = { f1: { id: 'f1', name: '金额', sourceField: '支出', separator: '', length: 5 } };
+  const direct = buildBoth(filePath, { ...DIRECT, mappingByField: { ...DIRECT.mappingByField, 'Debit Amount': '__FEATURE_FILTER__:f1' }, featureFilters });
+  assert.equal(direct.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  const logic = buildBoth(filePath, {
+    ...DIRECT,
+    mappingByField: { ...DIRECT.mappingByField, 'Debit Amount': buildLogicValueToken([buildLogicValueFeatureCandidate('f1'), '备用']) },
+    featureFilters
+  });
+  assert.equal(logic.on.error, 'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE');
+  assert.match(logic.on.message, /第 2 行$/);
 });

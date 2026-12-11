@@ -5,6 +5,7 @@ const zlib = require('node:zlib');
 const XLSX = require('xlsx');
 const JSZip = require('jszip');
 const {
+  EXCEL_ERROR_LITERALS,
   FileValidationError,
   SUPPORTED_EXTENSIONS,
   buildExpectedHeaderCandidates,
@@ -2390,11 +2391,7 @@ function markXlsxSourceEvidence(workbook, sheetName, sheet, range, specials) {
 
 // 文本单元格在 Excel 中会按公式计算：以 =、@ 开头，或以 +、- 开头但不是普通带符号数字（+ROW()、-A1 等）。
 //   普通带符号金额（+100、-1,234.56、-5%）与只有正负号的占位（-、--）照常比较。
-// Excel 的标准错误值（另存为 csv 时按显示文本写出）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
-const EXCEL_ERROR_LITERALS = new Set([
-  '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA', '#SPILL!', '#CALC!', '#FIELD!',
-  '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!', '#EXTERNAL!'
-]);
+// Excel 的标准错误值（EXCEL_ERROR_LITERALS，见 common.js）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
 
 function looksLikeSpreadsheetFormula(value) {
   const text = String(value == null ? '' : value).trim();

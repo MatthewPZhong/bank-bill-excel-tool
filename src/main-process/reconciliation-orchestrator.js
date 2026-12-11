@@ -652,7 +652,9 @@ async function runReconciliation({
         // v3.2.28：「根据特征值匹配」——开关按 === true（老库缺键 = 关闭）；特征值与规则原样透传，引擎负责校验与无效提示。
         featureValueMatchEnabled: refundScenarioConfig.featureValueMatchEnabled === true,
         featureValues: refundScenarioConfig.featureValues,
-        featureValueMatchRule: refundScenarioConfig.featureValueMatchRule
+        featureValueMatchRule: refundScenarioConfig.featureValueMatchRule,
+        // 前序场景按链接表改写的银行取值是数值的标准写法时，显示原文无从确认，特征值匹配按数值单元格处理（见引擎）
+        isRawRewrittenBankValue
       }
     );
     appendWarnings(r5d.warnings); // 不 mergeMods（场景4 不改 bankRows，modifications 恒空）

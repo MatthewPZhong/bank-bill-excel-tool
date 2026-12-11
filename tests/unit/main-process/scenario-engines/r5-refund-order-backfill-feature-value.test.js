@@ -270,6 +270,61 @@ describe('命中与回填', () => {
       .backfillRows.length, 1);
   });
 
+  test('fail-closed：数值单元格按拆分、长度、纯数字等条件取值时同样不参与本层（显示 0012345678 取不到长度 8 的特征值，读入值却取得到）', () => {
+    const split = enabled({}, {
+      featureValues: [{ ...FEATURE, separator: 'slash', length: 8, digitsOnly: true, partialStart: null }]
+    });
+    const deposits = () => [deposit('BIZ-1', 'PAY-1', '12345678')];
+    const numeric = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 12345678 })], [refund('R1', 'PAY-1')], deposits(), split);
+    assert.equal(numeric.backfillRows.length, 0);
+    assert.deepEqual(numeric, runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 12345678 })], [refund('R1', 'PAY-1')], deposits(), {}),
+      '与未勾选结果相同');
+    // 文本单元格（原文可信）照常命中
+    assert.equal(runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'X/12345678' })], [refund('R1', 'PAY-1')], deposits(), split)
+      .backfillRows.length, 1);
+  });
+
+  test('fail-closed：前序场景按链接表改写、是数值标准写法的银行取值按数值单元格处理；改写成的文本编号与未改写的字段照常参与', () => {
+    const contains = enabled({ operator: '包含' }, { featureValues: [{ ...FEATURE, partialStart: 1 }] });
+    const deposits = () => [deposit('BIZ-1', 'PAY-1', 'REF-12345678/W')];
+    const rewritten = (row, column) => column === 'Payment Detail';
+    const run = (cell, isRawRewrittenBankValue) => runRound5RefundOrderBackfill(
+      [bank('b1', { 'Payment Detail': cell })], [refund('R1', 'PAY-1')], deposits(), { ...contains, isRawRewrittenBankValue }
+    ).backfillRows.length;
+    // 链接表里显示 0012345678、读入 12345678 的数值，改写进银行行后成了文本 12345678：显示原文无从确认，不命中
+    assert.equal(run('12345678', rewritten), 0);
+    // 没有被改写（银行对账单原有的文本）、或改写成的不是数值标准写法（文本编号）：照常命中
+    assert.equal(run('12345678', () => false), 1);
+    assert.equal(run('12345678', undefined), 1);
+    const textRef = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'PAY0012345678' })], [refund('R1', 'PAY-1')],
+      [deposit('BIZ-1', 'PAY-1', 'X-PAY0012345678')], { ...contains, isRawRewrittenBankValue: rewritten });
+    assert.equal(textRef.backfillRows.length, 1);
+  });
+
+  test('fail-closed：Excel 错误值的写法（#N/A 等）不作为命中依据；逻辑值单元格不参与本层', () => {
+    // 入金表 CustomerRef 是 =NA() 等公式错误格（落库为 #N/A），银行附言恰好含 #N/A
+    const errorDeposit = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'REF-#N/A' })], [refund('R1', 'PAY-1')],
+      [deposit('BIZ-1', 'PAY-1', '#N/A')], enabled());
+    assert.equal(errorDeposit.backfillRows.length, 0);
+    const whole = enabled({}, { featureValues: [{ ...FEATURE, partialStart: 1 }] });
+    // 银行取值单元格本身是错误值的写法
+    assert.equal(runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': '#N/A' })], [refund('R1', 'PAY-1')],
+      [deposit('BIZ-1', 'PAY-1', '#N/A')], whole).backfillRows.length, 0);
+    assert.equal(runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': '#REF!' })], [refund('R1', 'PAY-1')],
+      [deposit('BIZ-1', 'PAY-1', 'X#REF!')], enabled({ operator: '包含' }, { featureValues: [{ ...FEATURE, partialStart: 1 }] }))
+      .backfillRows.length, 0);
+    // 银行格是逻辑值 TRUE（读入为 true）：同组两张退款单的入金 CustomerRef 为逻辑值 TRUE（落库 TRUE）与文本 true，不按小写命中
+    const refunds = () => [refund('R-BOOL', 'PAY-BOOL'), refund('R-TEXT', 'PAY-TEXT')];
+    const deposits = () => [deposit('BIZ-BOOL', 'PAY-BOOL', 'TRUE'), deposit('BIZ-TEXT', 'PAY-TEXT', 'true')];
+    const bool = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': true })], refunds(), deposits(), whole);
+    assert.equal(bool.backfillRows.length, 0);
+    assert.deepEqual(bool, runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': true })], refunds(), deposits(), {}), '与未勾选结果相同');
+    // 文本 TRUE 照常按原文命中
+    const text = runRound5RefundOrderBackfill([bank('b1', { 'Payment Detail': 'TRUE' })], refunds(), deposits(), whole);
+    assert.equal(text.backfillRows.length, 1);
+    assert.equal(text.backfillRows[0]._bridgeDepositBizId, 'BIZ-BOOL');
+  });
+
   test('命中详情：取值超过 1000 个字符时截断并注明（整份回填文件不因一格超长写不出来），Excel 写不进的字符换成 [U+XXXX]', () => {
     const longValue = 'A'.repeat(16400);
     const options = enabled({}, { featureValues: [{ ...FEATURE, partialStart: 1 }] });

@@ -16,7 +16,7 @@ const { normalizeCellValue, containsOoxmlEscape, precisionLostDigitsOf } = requi
 const { BANK_STATEMENT_FIELDS } = require('../../constants/bank-statement-fields');
 const { REFUND_BACKFILL_FIELD_MAP } = require('../../constants/refund-backfill-fields');
 const { extractFeatureValue, normalizeFeatureFilterRule } = require('../../backend/file-service/feature-filter');
-const { isWorksheetWritableText } = require('../../backend/file-service/common');
+const { isWorksheetWritableText, EXCEL_ERROR_LITERALS } = require('../../backend/file-service/common');
 
 const FV = REFUND_BACKFILL_FIELD_MAP.featureValue;
 
@@ -140,19 +140,24 @@ function resolveEnabledFeatureValueMatch(featureValues, rule) {
 //   先对整个单元格判断能否确认原文（截取、拆分之后转义写法或长数字可能已被切掉，看不出来）。
 function extractRefundFeatureValue(cellValue, featureValue) {
   if (!featureValue || isUnverifiableValue(cellValue)) return '';
+  // 银行单元格本身是 Excel 错误值的写法（#N/A 等）：不是真实取值
+  if (EXCEL_ERROR_LITERALS.has(normalizeCellValue(cellValue))) return '';
   if (featureValue.separator === FV.partialSeparator) {
     return slicePartialFeature(cellValue, featureValue.partialStart);
   }
   return normalizeCellValue(extractFeatureValue(cellValue, featureValue));
 }
 
-// 入金字段值（原值）与特征值按比较方式比对；只去首尾空格、区分大小写。
+// 入金字段值（原值）与特征值按比较方式比对；只去首尾空格、区分大小写。🔴 fail-closed：任一侧是 Excel 错误值的写法（#N/A
+//   等）时不命中——入金表的公式错误格可能落库为这些文本，不是真实取值（release/v3.2.28 审查第 2 轮 P1）。入金表数值单元格
+//   落库不保留数字格式（B136），按读入值比较。
 function matchesFeatureValueRule(depositRaw, operator, featureValue) {
   if (isUnverifiableValue(depositRaw)) return false;
   const depositValue = normalizeCellValue(depositRaw);
   const value = normalizeCellValue(featureValue);
   if (depositValue === '' || value === '') return false;
   if (containsOoxmlEscape(value)) return false;
+  if (EXCEL_ERROR_LITERALS.has(depositValue) || EXCEL_ERROR_LITERALS.has(value)) return false;
   if (operator === '等于') return depositValue === value;
   if (operator === '包含') return depositValue.includes(value);
   return false;

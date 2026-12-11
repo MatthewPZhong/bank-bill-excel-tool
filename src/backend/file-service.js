@@ -1344,7 +1344,9 @@ function buildMappedRows({
     let debitField = '';
     let matchedCredit = false;
     let matchedDebit = false;
-    billSplitAmountRules.forEach((rule) => {
+    let creditOrder;
+    let debitOrder;
+    billSplitAmountRules.forEach((rule, order) => {
       const conditionField = normalizeCell(rule.conditionField);
       const targetField = normalizeCell(rule.targetField);
       const conditionValue = String(rule.conditionValue ?? '');
@@ -1366,15 +1368,17 @@ function buildMappedRows({
         creditRaw = readSourceCell(row, amountField);
         credit = sanitizeAmountValue(creditRaw);
         creditField = amountField;
+        creditOrder = order;
         matchedCredit = true;
       } else if (targetField === 'Debit Amount' && !matchedDebit) {
         debitRaw = readSourceCell(row, amountField);
         debit = sanitizeAmountValue(debitRaw);
         debitField = amountField;
+        debitOrder = order;
         matchedDebit = true;
       }
     });
-    return { credit, debit, creditRaw, debitRaw, creditField, debitField, matchedCredit, matchedDebit };
+    return { credit, debit, creditRaw, debitRaw, creditField, debitField, matchedCredit, matchedDebit, creditOrder, debitOrder };
   }
 
   // 「根据发生额做映射」的户名 / 账号：映射值为对应源字段时只在收入或支出单边取值（Drawee 取收入、Payee 取支出）。
@@ -1492,16 +1496,29 @@ function buildMappedRows({
       return Boolean(mark) && mark.unknownFormula !== undefined
         && normalizeCell(evidenceRow ? evidenceRow[index] : row[index]) === '';
     };
-    // 「按字段区分发生额」判断规则是否命中的条件格：只看计算后可能改变判断的格（Excel 错误值、没有缓存结果的公式、合并区域
-    //   里不是首格的格、数组公式结果区域里读成空白的格）。以 + / - 开头的文本标志（借贷标志写成 +、-）原文可信，不在此列
+    // Excel 会按公式计算的文本（分隔符文本、网页表格里的 =1+1、=50/-100 等；="…" 文本常量除外）：读到的是公式原文，不是计算结果
+    const formulaText = (index) => {
+      const mark = markOf(index);
+      return Boolean(mark) && mark.unknownValue === '公式' && !mark.excelTextConstant;
+    };
+    // 「按字段区分发生额」判断规则是否命中的条件格：只看计算后可能改变判断的格（Excel 错误值、没有缓存结果的公式、Excel 会按
+    //   公式计算的文本、合并区域里不是首格的格、数组公式结果区域里读成空白的格）。只有 + / - 的文本标志（借贷标志写成 +、-）
+    //   读取库不按公式标记，原文可信（release/v3.2.28 审查第 1、2 轮 P1）
     const conditionUnverified = (index) => {
       const physicalColumn = sourceColumnOffset + index;
       if (evidence.mergedAnchorOf(sourceRowNumber, physicalColumn)) return true;
       if (normalizeCell(row[index]) === '' && evidence.arrayAnchorOf(sourceRowNumber, physicalColumn)) return true;
       const mark = markOf(index);
-      return (Boolean(mark) && mark.excelError !== undefined) || formulaUncached(index);
+      return (Boolean(mark) && mark.excelError !== undefined) || formulaUncached(index) || formulaText(index);
     };
-    return { unverified, inferredWithoutText, formulaUncached, conditionUnverified };
+    // 特征值取自 Excel 会按公式计算的文本、又不是整格原文时（=50/-100 按 / 拆分取到 -100，公式结果是 -0.5）：取到的片段不是
+    //   单元格的值。特征值就是整格原文时与直接选用该列相同，按直接取值核对（release/v3.2.28 审查第 2 轮 P1）
+    const featureFromFormulaText = (index, featureValue) => {
+      if (!formulaText(index)) return false;
+      const text = negativeAmountMarkText(markOf(index));
+      return normalizeCell(featureValue) !== normalizeCell(text === null ? row[index] : text);
+    };
+    return { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText };
   }
 
   // 负数另一侧读成空白或 0 时，取值实际查看过的源单元格是否无法确认（不能当成空或 0，代码审查第 1、2 轮）。只在确有负数、
@@ -1534,18 +1551,23 @@ function buildMappedRows({
   //   算出 100 时应按支出 100）。网页表格等推断出的数值核对不了原文时同样无法确认。只在即将换边时调用
   function isNegativeAmountSourceUnverified(row, plan, sourceRowNumber, featureValues) {
     if (!Number.isInteger(sourceRowNumber) || !Array.isArray(plan) || !plan.length) return false;
-    const { unverified, inferredWithoutText, formulaUncached, conditionUnverified } = negativeAmountCellChecker(row, sourceRowNumber);
+    const { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText } = negativeAmountCellChecker(row, sourceRowNumber);
     // 读到了值的格：推断值核对不了原文，或是没有缓存结果、第一遍读成 0 等值的公式（拼接取值里 =20+5 读成 0，-12. 拼成 -12.0）
+    //   特征值（直接选用与逻辑取值的特征值候补同一口径）另核对是否取自公式原文的片段（release/v3.2.28 审查第 2 轮 P1）
     const valueUnverified = (index) => inferredWithoutText(index) || formulaUncached(index);
+    const featureValueOf = (featureFilterId) => (featureValues ? featureValues.get(featureFilterId) ?? '' : '');
+    const takenUnverified = (item, value) => valueUnverified(item.index)
+      || (item.featureFilterId !== undefined && featureFromFormulaText(item.index, value));
     return plan.some((entry) => {
       if (entry.condition) return conditionUnverified(entry.index);
-      if (!entry.logic) return normalizeCell(row[entry.index]) === '' ? unverified(entry.index) : valueUnverified(entry.index);
+      if (!entry.logic) {
+        if (normalizeCell(row[entry.index]) === '') return unverified(entry.index);
+        return takenUnverified(entry, entry.featureFilterId !== undefined ? featureValueOf(entry.featureFilterId) : row[entry.index]);
+      }
       for (const candidate of entry.logic) {
-        const candidateValue = candidate.featureFilterId !== undefined
-          ? (featureValues ? featureValues.get(candidate.featureFilterId) ?? '' : '')
-          : row[candidate.index];
+        const candidateValue = candidate.featureFilterId !== undefined ? featureValueOf(candidate.featureFilterId) : row[candidate.index];
         // 取到值的候补即被采用，其后的候补不看
-        if (normalizeCell(candidateValue) !== '') return candidate.featureFilterId === undefined && valueUnverified(candidate.index);
+        if (normalizeCell(candidateValue) !== '') return takenUnverified(candidate, candidateValue);
         if (unverified(candidate.index)) return true;
       }
       return false;
@@ -1562,7 +1584,11 @@ function buildMappedRows({
       ? resolveMappedPartsByTokens(tokens, row, judgedFeatureValues, (index) => negativeAmountJudgedCell(row, index, sourceRowNumber))
         .filter((value) => normalizeCell(value) !== '')
       : [];
-    return { judged: parts.length === 1 ? parts[0] : parts.join(''), plan: balanceStatementSourcePlan(mappingValue), featureValues: judgedFeatureValues };
+    return {
+      judged: parts.length === 1 ? parts[0] : parts.join(''),
+      plan: balanceStatementSourcePlan(mappingValue, { tagFeatureFilters: true }),
+      featureValues: judgedFeatureValues
+    };
   }
 
   // 判定用的特征值：网页表格等读取库从文本推断数值的文件，特征值按源格原文重新提取（-$12,34 推断成 −1234 后满足「长度 5」，
@@ -1579,13 +1605,14 @@ function buildMappedRows({
     return judged || featureValues;
   }
 
-  // 「按字段区分发生额」没有命中规则的一侧：这一侧各规则的条件格（判定为空白时核对，见 conditionUnverified）。条件格是没有
-  //   缓存结果的公式等时，计算后可能命中这一侧的规则、取到金额，不能把负数换过来（release/v3.2.28 审查第 1 轮 P1）。
+  // 「按字段区分发生额」一侧的规则判断用到的条件格（见 conditionUnverified）：没有命中规则时为这一侧全部规则的条件格；命中时
+  //   为排在首条命中规则之前（含该条）的条件格（throughOrder：首条命中规则在规则表里的位置）。条件格是没有缓存结果的公式等时，
+  //   计算后可能改为命中另一条规则或不命中，取到的金额随之改变，不能据此换边（release/v3.2.28 审查第 1、2 轮 P1）。
   //   requireMappedField：主映射的规则在金额列不存在时整条跳过，条件格不影响结果
-  function amountSplitConditionProbe(rules, targetField, { requireMappedField = false } = {}) {
+  function amountSplitConditionProbe(rules, targetField, { requireMappedField = false, throughOrder = Infinity } = {}) {
     const plan = [];
-    rules.forEach((rule) => {
-      if (normalizeCell(rule.targetField) !== targetField) return;
+    rules.forEach((rule, order) => {
+      if (order > throughOrder || normalizeCell(rule.targetField) !== targetField) return;
       const conditionIndex = sourceIndexByField.get(normalizeCell(rule.conditionField));
       if (conditionIndex === undefined) return;
       if (requireMappedField && sourceIndexByField.get(normalizeCell(rule.mappedField)) === undefined) return;
@@ -1648,8 +1675,10 @@ function buildMappedRows({
       let matchedDebitRule = false;
       let creditRuleIndex;
       let debitRuleIndex;
+      let creditRuleOrder;
+      let debitRuleOrder;
 
-      amountSplitRules.forEach((rule) => {
+      amountSplitRules.forEach((rule, ruleOrder) => {
         const conditionField = normalizeCell(rule.conditionField);
         const mappedField = normalizeCell(rule.mappedField);
         const targetField = normalizeCell(rule.targetField);
@@ -1671,24 +1700,29 @@ function buildMappedRows({
         if (targetField === 'Credit Amount' && !matchedCreditRule) {
           creditRawFromRule = noteSourceCell(mappedField, row[mappedIndex]);
           creditRuleIndex = mappedIndex;
+          creditRuleOrder = ruleOrder;
           matchedCreditRule = true;
         } else if (targetField === 'Debit Amount' && !matchedDebitRule) {
           debitRawFromRule = noteSourceCell(mappedField, row[mappedIndex]);
           debitRuleIndex = mappedIndex;
+          debitRuleOrder = ruleOrder;
           matchedDebitRule = true;
         }
       });
 
       // 「发生额存在负数」：没命中规则的一侧原值为空，转换后按原值取值，与只取命中规则一侧的结果相同
-      const ruleProbe = (matched, index, targetField) => (matched
-        ? { judged: negativeAmountJudgedCell(row, index, sourceRowNumber), plan: [{ index }] }
-        : amountSplitConditionProbe(amountSplitRules, targetField, { requireMappedField: true }));
+      const ruleProbe = (matched, index, targetField, order) => {
+        const conditions = amountSplitConditionProbe(amountSplitRules, targetField, { requireMappedField: true, throughOrder: matched ? order : Infinity });
+        return matched
+          ? { judged: negativeAmountJudgedCell(row, index, sourceRowNumber), plan: [...conditions.plan, { index }] }
+          : conditions;
+      };
       const converted = negativeAmountConversionEnabled
         ? convertNegativeAmountProbes(
           creditRawFromRule,
           debitRawFromRule,
-          ruleProbe(matchedCreditRule, creditRuleIndex, 'Credit Amount'),
-          ruleProbe(matchedDebitRule, debitRuleIndex, 'Debit Amount'),
+          ruleProbe(matchedCreditRule, creditRuleIndex, 'Credit Amount', creditRuleOrder),
+          ruleProbe(matchedDebitRule, debitRuleIndex, 'Debit Amount', debitRuleOrder),
           row,
           sourceRowNumber
         )
@@ -1781,11 +1815,18 @@ function buildMappedRows({
       negativeAmountConverted = true;
       return { credit: sanitizeAmountValue(converted.creditRaw), debit: sanitizeAmountValue(converted.debitRaw) };
     };
+    // 按字段区分发生额的一侧：首条命中规则之前（含该条）的条件格 + 取金额的源字段；没命中时为这一侧全部规则的条件格
+    const ruleSide = (matched, field, targetField, order) => {
+      const conditions = amountSplitConditionProbe(billSplitAmountRules, targetField, { throughOrder: matched ? order : Infinity });
+      if (!matched) return conditions;
+      const probe = resolveNegativeAmountFieldProbe(field, originalRow, sourceRowNumber);
+      return { ...probe, plan: [...conditions.plan, ...probe.plan] };
+    };
     const ruleAmounts = (result) => convertRawAmounts(
       result.creditRaw,
       result.debitRaw,
-      result.matchedCredit ? result.creditField : amountSplitConditionProbe(billSplitAmountRules, 'Credit Amount'),
-      result.matchedDebit ? result.debitField : amountSplitConditionProbe(billSplitAmountRules, 'Debit Amount')
+      ruleSide(result.matchedCredit, result.creditField, 'Credit Amount', result.creditOrder),
+      ruleSide(result.matchedDebit, result.debitField, 'Debit Amount', result.debitOrder)
     ) || { credit: result.credit, debit: result.debit };
 
     if (isFeeBillRow && billSplitFeeFormula) {
@@ -2201,7 +2242,8 @@ function buildMappedRows({
   // v3.2.24 余额账单：四个字段的取值来源，按映射顺序。直接映射的列、特征值的筛选源列每个都会被读取（{ index }）；
   //   逻辑取值按候补顺序取第一个非空的（{ logic: [{ index } | { index, featureFilterId }] }），只有取值时实际查看过的候补
   //   参与核对（第一个候补取到值时，后面候补里的错误值不影响这一行）。
-  function balanceStatementSourcePlan(mappingValue) {
+  // tagFeatureFilters：直接选用的特征值也记下特征值编号（「发生额存在负数」核对取值时用，见 isNegativeAmountSourceUnverified）
+  function balanceStatementSourcePlan(mappingValue, { tagFeatureFilters = false } = {}) {
     const plan = [];
     const fieldIndex = (field) => sourceIndexByField.get(field);
     normalizeMappingTokens(mappingValue).forEach((token) => {
@@ -2209,7 +2251,9 @@ function buildMappedRows({
       const featureFilterId = parseFeatureFilterToken(token);
       if (featureFilterId !== null) {
         const featureFilter = activeFeatureFilterById.get(featureFilterId);
-        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) plan.push({ index: featureFilter.sourceIndex });
+        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) {
+          plan.push(tagFeatureFilters ? { index: featureFilter.sourceIndex, featureFilterId } : { index: featureFilter.sourceIndex });
+        }
         return;
       }
       const logicValueFields = parseLogicValueToken(token);

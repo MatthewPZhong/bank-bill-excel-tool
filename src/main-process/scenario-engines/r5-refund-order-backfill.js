@@ -73,7 +73,8 @@ const {
   resolveFeatureValueMatchConfig,
   extractRefundFeatureValue,
   matchesFeatureValueRule,
-  isUnverifiableValue
+  isUnverifiableValue,
+  FEATURE_VALUE_PARTIAL_SEPARATOR
 } = require('./refund-feature-value');
 
 // 提取 regex 模板（仅当模板用，每次提取前 new RegExp(source,'g') 重建，避免 lastIndex 副作用 —— 同 C1）
@@ -629,13 +630,18 @@ function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
   const { featureValue, depositField, operator } = cfg;
   const sourceField = featureValue.sourceField;
   const cell = bankRow[sourceField];
+  // 🔴 银行取值单元格读到的不是文本时，Excel 显示的原文已丢：数值按数字格式显示（补零格式显示 0012345678，读入 12345678），
+  //   逻辑值显示为 TRUE / FALSE（读入后成了小写的 true）。前序场景按链接表改写过的字段是数值的标准写法时同理（链接表数值
+  //   单元格的读入值，release/v3.2.28 审查第 2 轮 P1）。「包含」比对、截取 / 拆分出来的特征值、长度与纯数字等条件都依赖
+  //   显示原文，无从确认，这条银行行不参与本层（release/v3.2.28 审查第 1、2 轮 P1）。只有数值、按「等于」比较、从第 1 位
+  //   截取（即整格）时与显示原文无关，仍按下面的数值写法护栏判断。
+  if (cell !== null && cell !== undefined && typeof cell !== 'string' && typeof cell !== 'number') return [];
+  const numericRead = typeof cell === 'number'
+    || (typeof cfg.isRawRewrittenBankValue === 'function' && isNumericStandardText(cell) && cfg.isRawRewrittenBankValue(bankRow, sourceField) === true);
+  const wholeCell = featureValue.separator === FEATURE_VALUE_PARTIAL_SEPARATOR && featureValue.partialStart === 1;
+  if (numericRead && !(operator === '等于' && wholeCell)) return [];
   const value = extractRefundFeatureValue(cell, featureValue);
   if (value === '') return [];
-  // 🔴 银行取值单元格读到的是数值（SheetJS 原值）时，补零格式的显示原文已丢（显示 0012345678，读入 12345678）。
-  //   「包含」比对、以及截取 / 拆分出来的特征值都依赖显示原文：入金字段 `REF-12345678/W` 包含读入值，却不一定包含显示值；
-  //   从第 N 位截取时位置整体错开。这两种情况无从确认，这条银行行不参与本层（release/v3.2.28 审查第 1 轮 P1）。
-  //   「等于」且取整格时仍按下面的数值写法护栏判断。
-  if (typeof cell === 'number' && (operator === '包含' || value !== normalizeCellValue(cell))) return [];
   const deps = Array.isArray(depositRows) ? depositRows : [];
   if (bankCellNumericReadAmbiguous(cell, deps, depositField)) return [];
   const context = { sourceField, value, depositField, operator, name: featureValue.name };
@@ -649,6 +655,13 @@ function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
     hits.push(new FeatureValueHit(ro, dep, context));
   }
   return hits;
+}
+
+// 数值的标准写法文本（'123'、'1.5'；不含 '00123'、'123.0'）：可能读自数值单元格
+function isNumericStandardText(value) {
+  if (typeof value !== 'string' || value === '') return false;
+  const n = Number(value);
+  return Number.isFinite(n) && String(n) === value;
 }
 
 // v3.2.28（🔴 资金红线，fail-closed）：退款单按链接表读取，数值单元格不保留数字格式——带补零格式的流水号（显示 00123）
@@ -1039,8 +1052,9 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
         + '请在「退款订单回填设置」中检查【管理】与【匹配规则】后重新保存。'
     });
   }
+  // isRawRewrittenBankValue：银行行某列当前值是否为前序场景按链接表原文改写（编排器传入，见 matchFeatureValue）
   const featureValueMatchConfig = featureValueMatch.enabled && !featureValueMatch.invalidReason
-    ? featureValueMatch
+    ? { ...featureValueMatch, isRawRewrittenBankValue: options.isRawRewrittenBankValue }
     : null;
   const ordinaryUnmatchedEntries = paymentSerialFuzzyEnabled ? [] : null;
   const blockedRefundIds = paymentSerialFuzzyEnabled ? new Set() : null;

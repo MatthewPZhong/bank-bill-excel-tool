@@ -296,11 +296,16 @@ function convertNegativeAmountPair(creditRaw, debitRaw, {
   if (typeof sourceUnverified === 'function' && sourceUnverified()) {
     return { creditRaw, debitRaw, converted: false, conflict: 'unreadable' };
   }
-  // 换到负数原来那一侧的空或 0 同样写成下游能解析的写法（0. → 0），否则生成时按「同时有值」报错（代码审查第 3 轮 P2）
-  const settled = (value) => (typeof value === 'number' ? value : canonicalAmountText(value));
+  // 换到负数原来那一侧的空或 0 同样写成下游能解析的写法（0. → 0），否则生成时按「同时有值」报错（代码审查第 3 轮 P2）。
+  //   另一侧按判定值是空或 0、导出取值却是不为 0 的金额时（网页表格的特征值按原文取不到、推断值取到 1234），按判定值写出，
+  //   不把取不到的值换到负数原来那一侧（release/v3.2.28 审查第 2 轮 P1）
+  const settled = (value, judged) => {
+    const taken = isZeroOrBlankAmount(sanitizeAmountValue(value)) ? value : judged;
+    return typeof taken === 'number' ? taken : canonicalAmountText(taken);
+  };
   return creditAmount !== null
-    ? { creditRaw: settled(debitRaw), debitRaw: creditAmount, converted: true, conflict: null }
-    : { creditRaw: debitAmount, debitRaw: settled(creditRaw), converted: true, conflict: null };
+    ? { creditRaw: settled(debitRaw, debitJudged), debitRaw: creditAmount, converted: true, conflict: null }
+    : { creditRaw: debitAmount, debitRaw: settled(creditRaw, creditJudged), converted: true, conflict: null };
 }
 
 function normalizeCurrencyAlias(value) {
