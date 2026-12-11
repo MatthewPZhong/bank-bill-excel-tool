@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B264（P3 · 已知问题）集成 `renderer-lifecycle` 的「导入模板命名弹框：右下角取消 / 确认，确认为蓝色主按钮，100% 与 150% 不溢出」在本机偶发 `confirmBlue: false`
+
+- **来源**：2026-12-10 `release/v3.2.28` 第三次 `npm run release-check`（`0d5d9d4e`，记录见 `changes/v3.2.28/release.md`「发版 → 验证（发版候选）」）：单测全部通过，集成 106 个脚本中只有该用例失败；单独复跑 `scripts/integration/renderer-lifecycle.js` 两次，一次同样失败、一次通过。失败都在缩放到 150% 之后的那次测量（`scripts/renderer-lifecycle/fixtures/configuration-dialogs.js` 约 427–429 行），100% 的测量通过。`ce8e660c` 以来没有改动渲染层、样式与该脚本，同样内容在第一次 `release-check` 中通过
+- **影响**：用例取【确认】按钮的 `getComputedStyle().backgroundColor` 与 `--primary` 比较；`layout.resize` 之后只等两帧（约 33 ms），按钮背景有 160 ms 的 `transition`，本机测试窗口弹出时若正好在鼠标下还会进入 `:hover`。推测是测量时背景色仍在过渡或处于悬停态，与弹窗版式无关（未取实际色值证实）。`release-check` 随之失败，需人工判断后重跑（同类：B245、B246）
+- **关闭条件**：失败时输出实际背景色以确认原因；按原因让测量避开过渡与悬停（如测量前关闭 `transition`、把鼠标移出窗口，或比较按钮的类名 / 规则而非过渡中的计算值），之后本机多次运行不再复现
+- **目标版本**：未定
+
 ### B263（P3 · 已知问题）退款「匹配特征值管理」的部分值预览与引擎对 Excel 错误值写法的处理不一致
 
 - **来源**：release/v3.2.28 Codex 审查第 3 轮（P2）
