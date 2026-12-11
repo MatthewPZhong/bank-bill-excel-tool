@@ -254,13 +254,13 @@ test('findStale / format：按表头找出失效引用；无表头信息时不�
 });
 
 test('assert：启用的失效引用拒绝生成并列出字段；未启用或有效时不拦截', () => {
-  const template = { name: '招商银行-上海', headers: ['交易日期', '交易金额(元)'] };
+  const template = { name: 'SCB-GB', headers: ['交易日期', '交易金额(元)'] };
   assert.throws(() => tools.assertTemplateFieldReferencesAvailable(template, {
     mappings: [mapping('BillDate', '交易日期'), mapping('Credit Amount', '交易金额'), mapping('Debit Amount', '交易金额')]
   }), (error) => {
     assert.equal(error.name, 'FileValidationError');
     assert.equal(error.code, 'TEMPLATE_MAPPING_FIELD_MISSING');
-    assert.equal(error.message, '模板「招商银行-上海」的映射字段不存在：交易金额，请在模板管理中修改映射关系后重新导入');
+    assert.equal(error.message, '模板「SCB-GB」的映射字段不存在：交易金额，请在模板管理中修改映射关系后重新导入');
     assert.deepEqual(error.detailLines, [
       '以下映射引用的字段已不在模板表头中：',
       'Credit Amount ← 交易金额',

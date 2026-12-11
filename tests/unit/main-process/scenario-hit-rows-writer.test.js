@@ -45,15 +45,15 @@ function makeRow({
   date = '2026-04-01',
   amount = 100,
   customerRef = 'X',
-  hitChannelKey = '工商-上海',
+  hitChannelKey = 'DB-GB',
   matchStatus = '命中',
   matchedChannelId = 2,
   fallbackChannelId = null,
-  // v2.1.9 D16=b：默认命中专属渠道 id=2（工商-上海）
+  // v2.1.9 D16=b：默认命中专属渠道 id=2（DB-GB）
   hitChannelId = 2,
   hitScenarioId = 101,
   hitScenarioDisplayIndex = 1,
-  hitScenarioName = '工行上海对账场景'
+  hitScenarioName = 'DB-GB对账场景'
 } = {}) {
   return {
     _rowId: rowId,
@@ -76,8 +76,8 @@ function makeRow({
 // v2.1.9 D16=b：典型 channels 列表 fixture（与 channelsRepository.listChannels 输出形态一致）
 const TEST_CHANNELS = [
   { id: 1, name: '通用', ownerLocation: '通用', isBuiltin: true, label: '通用' },
-  { id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false, label: '工商-上海' },
-  { id: 3, name: '招商', ownerLocation: '北京', isBuiltin: false, label: '招商-北京' }
+  { id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false, label: 'DB-GB' },
+  { id: 3, name: 'SCB', ownerLocation: 'LU', isBuiltin: false, label: 'SCB-LU' }
 ];
 
 test.beforeEach(() => {
@@ -128,7 +128,7 @@ test.describe('buildHitScenarioLabel', () => {
 
 test.describe('buildOriginalBaseName', () => {
   test('正常路径 + xlsx → basename 无扩展', () => {
-    assert.strictEqual(buildOriginalBaseName('/Users/x/工商-上海-2026-04.xlsx'), '工商-上海-2026-04');
+    assert.strictEqual(buildOriginalBaseName('/Users/x/DB-GB-2026-04.xlsx'), 'DB-GB-2026-04');
   });
 
   test('null / undefined / 空 → "unknown"', () => {
@@ -142,7 +142,7 @@ test.describe('buildOriginalBaseName', () => {
   });
 
   test('csv 扩展也兼容（去扩展）', () => {
-    assert.strictEqual(buildOriginalBaseName('/tmp/工商.csv'), '工商');
+    assert.strictEqual(buildOriginalBaseName('/tmp/DB.csv'), 'DB');
   });
 });
 
@@ -182,35 +182,35 @@ test.describe('normalizeChannelsToLabelMap (D16=b)', () => {
   test('Array<channel> → Map<id, label>', () => {
     const m = normalizeChannelsToLabelMap([
       { id: 1, label: '通用' },
-      { id: 2, label: '工商-上海' }
+      { id: 2, label: 'DB-GB' }
     ]);
     assert.ok(m instanceof Map);
     assert.strictEqual(m.get(1), '通用');
-    assert.strictEqual(m.get(2), '工商-上海');
+    assert.strictEqual(m.get(2), 'DB-GB');
   });
 
   test('Map<id, channel> 入参 → Map<id, label>', () => {
     const input = new Map([
       [1, { id: 1, label: '通用' }],
-      [2, { id: 2, label: '工商-上海' }]
+      [2, { id: 2, label: 'DB-GB' }]
     ]);
     const m = normalizeChannelsToLabelMap(input);
     assert.strictEqual(m.get(1), '通用');
-    assert.strictEqual(m.get(2), '工商-上海');
+    assert.strictEqual(m.get(2), 'DB-GB');
   });
 
   test('Map<id, string> 入参 → 透传 string', () => {
-    const input = new Map([[1, '通用'], [2, '工商-上海']]);
+    const input = new Map([[1, '通用'], [2, 'DB-GB']]);
     const m = normalizeChannelsToLabelMap(input);
     assert.strictEqual(m.get(1), '通用');
-    assert.strictEqual(m.get(2), '工商-上海');
+    assert.strictEqual(m.get(2), 'DB-GB');
   });
 
   test('缺 label 字段 → fallback `${name}-${ownerLocation}`', () => {
     const m = normalizeChannelsToLabelMap([
-      { id: 5, name: '招商', ownerLocation: '北京' }
+      { id: 5, name: 'SCB', ownerLocation: 'LU' }
     ]);
-    assert.strictEqual(m.get(5), '招商-北京');
+    assert.strictEqual(m.get(5), 'SCB-LU');
   });
 
   test('其他非法 input（object 等）→ null', () => {
@@ -222,15 +222,15 @@ test.describe('normalizeChannelsToLabelMap (D16=b)', () => {
 
 // v2.1.9 D16=b 新增：buildHitChannelLabel unit
 test.describe('buildHitChannelLabel (D16=b)', () => {
-  const map = new Map([[1, '通用'], [2, '工商-上海']]);
+  const map = new Map([[1, '通用'], [2, 'DB-GB']]);
 
   test('null row → ""', () => {
     assert.strictEqual(buildHitChannelLabel(null, map), '');
   });
 
   test('channelsLabelMap=null + row 有 _hitChannelKey → 回退 _hitChannelKey', () => {
-    const row = { _hitChannelKey: 'BOSH-CN', _hitChannelId: 1 };
-    assert.strictEqual(buildHitChannelLabel(row, null), 'BOSH-CN');
+    const row = { _hitChannelKey: 'BNP-FR', _hitChannelId: 1 };
+    assert.strictEqual(buildHitChannelLabel(row, null), 'BNP-FR');
   });
 
   test('channelsLabelMap=null + row 无 _hitChannelKey → ""', () => {
@@ -239,22 +239,22 @@ test.describe('buildHitChannelLabel (D16=b)', () => {
   });
 
   test('channelsLabelMap 非空 + _hitChannelId 命中通用 → "通用"', () => {
-    const row = { _hitChannelKey: 'BOSH-CN', _hitChannelId: 1 };
+    const row = { _hitChannelKey: 'BNP-FR', _hitChannelId: 1 };
     assert.strictEqual(buildHitChannelLabel(row, map), '通用');
   });
 
-  test('channelsLabelMap 非空 + _hitChannelId 命中专属 → "工商-上海"', () => {
-    const row = { _hitChannelKey: 'BOSH-CN', _hitChannelId: 2 };
-    assert.strictEqual(buildHitChannelLabel(row, map), '工商-上海');
+  test('channelsLabelMap 非空 + _hitChannelId 命中专属 → "DB-GB"', () => {
+    const row = { _hitChannelKey: 'BNP-FR', _hitChannelId: 2 };
+    assert.strictEqual(buildHitChannelLabel(row, map), 'DB-GB');
   });
 
   test('channelsLabelMap 非空 + _hitChannelId=null（未命中行）→ ""', () => {
-    const row = { _hitChannelKey: 'BOSH-CN', _hitChannelId: null };
+    const row = { _hitChannelKey: 'BNP-FR', _hitChannelId: null };
     assert.strictEqual(buildHitChannelLabel(row, map), '');
   });
 
   test('channelsLabelMap 非空 + _hitChannelId 查不到 → ""', () => {
-    const row = { _hitChannelKey: 'BOSH-CN', _hitChannelId: 999 };
+    const row = { _hitChannelKey: 'BNP-FR', _hitChannelId: 999 };
     assert.strictEqual(buildHitChannelLabel(row, map), '');
   });
 });
@@ -268,17 +268,17 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: '工商-上海',
+        hitChannelKey: 'DB-GB',
         matchStatus: '命中',
         matchedChannelId: 2,
         fallbackChannelId: null,
         hitChannelId: 2,  // v2.1.9 D16=b：命中专属渠道
         hitScenarioDisplayIndex: 1,
-        hitScenarioName: '工行上海对账场景'
+        hitScenarioName: 'DB-GB对账场景'
       })
     ];
 
-    const result = await writeScenarioHitRows(rows, '/tmp/工商-上海-2026-04.xlsx', {
+    const result = await writeScenarioHitRows(rows, '/tmp/DB-GB-2026-04.xlsx', {
       exportRoot: tmpDir,
       timestamp: '20260427T143022',
       headers: TEST_HEADERS,
@@ -288,7 +288,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.rowCount, 1);
     // 文件名规范（D15=a）
-    assert.match(result.fileName, /^命中场景行-工商-上海-2026-04-20260427T143022\.xlsx$/);
+    assert.match(result.fileName, /^命中场景行-DB-GB-2026-04-20260427T143022\.xlsx$/);
     // 落位（D14=a）
     assert.strictEqual(
       result.filePath,
@@ -303,7 +303,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: '工商-上海',  // 行原始渠道 key（仍为审计列保留）
+        hitChannelKey: 'DB-GB',  // 行原始渠道 key（仍为审计列保留）
         matchStatus: '命中',  // 行匹配到专属（spec §2.2 命中渠道）
         matchedChannelId: 2,
         fallbackChannelId: 1,  // 但命中通用 → fallback 标记
@@ -324,7 +324,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     await wb.xlsx.readFile(result.filePath);
     const sheet = wb.getWorksheet(REPORT_SHEET_NAME);
     const dataRow = sheet.getRow(2);
-    // D16=b：命中通用 → '通用'（不是 '工商-上海'）
+    // D16=b：命中通用 → '通用'（不是 'DB-GB'）
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, '通用');
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 2).value, '命中');
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 3).value, '[2] 通用兜底场景');
@@ -334,7 +334,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: '招行-未知',  // 行原始 key（库内无的渠道）
+        hitChannelKey: 'SCBANK-未知',  // 行原始 key（库内无的渠道）
         matchStatus: '兜底',  // 未匹配（spec §2.2）
         matchedChannelId: null,
         fallbackChannelId: null,
@@ -354,18 +354,18 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     await wb.xlsx.readFile(result.filePath);
     const sheet = wb.getWorksheet(REPORT_SHEET_NAME);
     const dataRow = sheet.getRow(2);
-    // D16=b：实际命中通用 → '通用'（不是原始 '招行-未知'）
+    // D16=b：实际命中通用 → '通用'（不是原始 'SCBANK-未知'）
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, '通用');
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 2).value, '兜底');
     assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 3).value, '[5] 通用对账场景');
   });
 
   // v2.1.9 D16=b 新增 case：命中专属（非通用）→ 匹配渠道 = name-ownerLocation
-  test('命中专属（非通用）：D16=b 匹配渠道列 = "工商-上海"', async () => {
+  test('命中专属（非通用）：D16=b 匹配渠道列 = "DB-GB"', async () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: '工商-上海',
+        hitChannelKey: 'DB-GB',
         matchStatus: '命中',
         matchedChannelId: 2,
         fallbackChannelId: null,
@@ -385,7 +385,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     await wb.xlsx.readFile(result.filePath);
     const sheet = wb.getWorksheet(REPORT_SHEET_NAME);
     const dataRow = sheet.getRow(2);
-    assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, '工商-上海');
+    assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, 'DB-GB');
   });
 
   // v2.1.9 D16=b 新增 case：未传 channels opts → 回退 _hitChannelKey（向后兼容）
@@ -393,7 +393,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: 'BOSH-CN',  // 原始 Channel-地区（行原值）
+        hitChannelKey: 'BNP-FR',  // 原始 Channel-地区（行原值）
         matchStatus: '命中',
         matchedChannelId: 2,
         hitChannelId: 1,  // 即使有 hitChannelId，缺 opts.channels 也回退 _hitChannelKey
@@ -413,7 +413,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const sheet = wb.getWorksheet(REPORT_SHEET_NAME);
     const dataRow = sheet.getRow(2);
     // 回退到 _hitChannelKey 原始值
-    assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, 'BOSH-CN');
+    assert.strictEqual(dataRow.getCell(TEST_HEADERS.length + 1).value, 'BNP-FR');
   });
 
   // v2.1.9 D16=b 新增 case：传 channels 但 _hitChannelId 未在 channels 中 → '' 兜底
@@ -421,7 +421,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const rows = [
       makeRow({
         rowId: 'R1',
-        hitChannelKey: '工商-上海',
+        hitChannelKey: 'DB-GB',
         hitChannelId: 999,  // 库中无的 id
         hitScenarioDisplayIndex: 1,
         hitScenarioName: '场景'
@@ -447,7 +447,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
   test('opts.channels 接受 Map 形态（id → channel-obj）', async () => {
     const channelsMap = new Map([
       [1, { id: 1, name: '通用', ownerLocation: '通用', isBuiltin: true, label: '通用' }],
-      [2, { id: 2, name: '工商', ownerLocation: '上海', isBuiltin: false, label: '工商-上海' }]
+      [2, { id: 2, name: 'DB', ownerLocation: 'GB', isBuiltin: false, label: 'DB-GB' }]
     ]);
     const rows = [
       makeRow({ rowId: 'R1', hitChannelId: 2, hitScenarioDisplayIndex: 1, hitScenarioName: '专属' })
@@ -462,7 +462,7 @@ test.describe('writeScenarioHitRows — 正常路径', () => {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.readFile(result.filePath);
     const sheet = wb.getWorksheet(REPORT_SHEET_NAME);
-    assert.strictEqual(sheet.getRow(2).getCell(TEST_HEADERS.length + 1).value, '工商-上海');
+    assert.strictEqual(sheet.getRow(2).getCell(TEST_HEADERS.length + 1).value, 'DB-GB');
   });
 });
 
@@ -492,16 +492,16 @@ test.describe('writeScenarioHitRows — 列结构精确（spec §5.2 + D17=b）'
     // 构造一个带 44 列 + metadata 的 row（仅填几个字段，其余空字符串兜底）
     const row = {
       _rowId: 'R1',
-      Channel: '工商',
-      地区: '上海',
+      Channel: 'DB',
+      地区: 'GB',
       Currency: 'CNY',
       'Credit Amount': 100,
       _modifiedColumns: new Set(),
-      _hitChannelKey: '工商-上海',
+      _hitChannelKey: 'DB-GB',
       _matchStatus: '命中',
       _matchedChannelId: 2,
       _fallbackChannelId: null,
-      // v2.1.9 D16=b：hitChannelId=2 → 经 channels 反查 → '工商-上海'
+      // v2.1.9 D16=b：hitChannelId=2 → 经 channels 反查 → 'DB-GB'
       _hitChannelId: 2,
       _hitScenarioId: 1,
       _hitScenarioDisplayIndex: 1,
@@ -524,7 +524,7 @@ test.describe('writeScenarioHitRows — 列结构精确（spec §5.2 + D17=b）'
     assert.strictEqual(sheet.getRow(1).getCell(lastIdx + 1).value, '匹配状态');
     assert.strictEqual(sheet.getRow(1).getCell(lastIdx + 2).value, '命中场景');
     // 数据行末尾值（D16=b：从 channels 表反查 label）
-    assert.strictEqual(sheet.getRow(2).getCell(lastIdx).value, '工商-上海');
+    assert.strictEqual(sheet.getRow(2).getCell(lastIdx).value, 'DB-GB');
     assert.strictEqual(sheet.getRow(2).getCell(lastIdx + 1).value, '命中');
     assert.strictEqual(sheet.getRow(2).getCell(lastIdx + 2).value, '[1] 场景');
   });
@@ -532,12 +532,12 @@ test.describe('writeScenarioHitRows — 列结构精确（spec §5.2 + D17=b）'
 
 test.describe('writeScenarioHitRows — 文件名规范（D15=a）', () => {
   test('命名格式 命中场景行-{basename}-{timestamp}.xlsx', async () => {
-    const result = await writeScenarioHitRows([], '/tmp/招商银行-北京.xlsx', {
+    const result = await writeScenarioHitRows([], '/tmp/SCB-LU.xlsx', {
       exportRoot: tmpDir,
       timestamp: '20260427T143022',
       headers: TEST_HEADERS
     });
-    assert.strictEqual(result.fileName, '命中场景行-招商银行-北京-20260427T143022.xlsx');
+    assert.strictEqual(result.fileName, '命中场景行-SCB-LU-20260427T143022.xlsx');
   });
 
   test('originalFilePath 无扩展名也兼容', async () => {
@@ -621,7 +621,7 @@ test.describe('writeScenarioHitRows — graceful 兜底', () => {
         Date: '2026-04-02',
         Amount: 200,
         CustomerRef: 'Y',
-        _hitChannelKey: '招商-未知',
+        _hitChannelKey: 'SCB-未知',
         _matchStatus: '兜底',
         // 没有 _hitScenarioId（未命中）— 严格 spec 不该混入，但兜底处理
         _hitScenarioId: null,

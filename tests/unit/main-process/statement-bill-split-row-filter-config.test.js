@@ -80,7 +80,7 @@ const fns = loadMainFunctions([
   'extractFixedMappingValue',
   'resolveStatementFeatureFilters',
   'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive',
-  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled',
+  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled',
   'isCrossSheetBackfillEnabled',
   'buildPreprocessRowFilterRules'
 ], {

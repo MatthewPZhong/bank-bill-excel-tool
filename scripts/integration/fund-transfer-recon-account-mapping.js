@@ -39,7 +39,7 @@
 //   Case N：网关渠道 `BANK\rUS`（Excel 写成 `BANK_x000D_US`）经流式导入整批拒绝；已解码记录的回车渠道映射命中后只回填渠道
 //           相同的银行行（字面 `BANK_x000D_US` 是另一渠道）；旧记录渠道为 `BANK_x000D_US` 时无法确认真实渠道，回车版与字面版
 //           银行行都不回填，告警人工核对（不任选一行）。
-//   Case N2：银行批次只有 `CITI\rHK`，旧记录网关渠道为 `CITI_x000D_HK`、按渠道读池时在池外；账号、币种、金额相符时经真实
+//   Case N2：银行批次只有 `CITI\rAU`，旧记录网关渠道为 `CITI_x000D_AU`、按渠道读池时在池外；账号、币种、金额相符时经真实
 //     读池暂存与按 id 回读的池外诊断告警渠道转义（不回填）。
 //   Case O：同一格既有 XML 字符引用（`&#13;`）又有 Excel 写法的字面 `_x0041_`（`_x005F_x0041_`）的网关对账ID 经流式导入
 //           整批拒绝；已解码记录 `RID\rX_x0041_` 回填后经生产导出入口写出，ExcelJS 与 SheetJS 读回源对账ID。
@@ -734,18 +734,18 @@ async function run() {
     // ===== Case N2：旧记录池外映射网关行的渠道只在解码后与银行渠道相符 → 池外诊断告警渠道转义，不回填 =====
     {
       appDb.upsertLinkedGatewayBill([{
-        Channel: 'CITI_x000D_HK', TradeType: 'FundTransfer-out', merchantid: 'ALIAS-N2', currency: 'USD', amount: '-555',
+        Channel: 'CITI_x000D_AU', TradeType: 'FundTransfer-out', merchantid: 'ALIAS-N2', currency: 'USD', amount: '-555',
         Billdate: '2026-05-04', reconciliationid: 'GW-N2', ReconBillBizId: 'GB-GW-N2', orderid: 'O-GW-N2'
       }], { sourceFileName: 'gateway-escaped-channel-out-of-pool-legacy.xlsx', legacySource: true });
       appDb.saveFundTransferAccountMappings([{ midAccountId: 'ALIAS-N2', clearingAccountId: 'CLR-N2' }]);
       const { result, bankRows, gwRows, diagnosticRows } = await runGatewaySource(appDb, undefined,
-        [transferBank('BN2', 'CLR-N2', 'CITI\rHK', 555)]);
-      assertEq(gwRows.filter((g) => g.reconciliationid === 'GW-N2').length, 0, 'N2: 旧记录渠道 CITI_x000D_HK 不在按银行渠道读的池里');
+        [transferBank('BN2', 'CLR-N2', 'CITI\rAU', 555)]);
+      assertEq(gwRows.filter((g) => g.reconciliationid === 'GW-N2').length, 0, 'N2: 旧记录渠道 CITI_x000D_AU 不在按银行渠道读的池里');
       assertEq(diagnosticRows.map((g) => g.reconciliationid), ['GW-N2'], 'N2: 真实读池暂存、按 id 回读池外诊断行');
       assertEq(bankRows[0].ReconciliationId, '', '🔴 N2: 池外行只读诊断，不回填');
       const warned = result.errorReport.filter((w) => w.code === 'r5-mapped-account-channel-escape-ambiguous');
       assertEq(warned.map((w) => w.rowId), ['BN2'], '🔴 N2: 告警一次，指向账号币种金额相符的银行行');
-      assertTrue(warned.every((w) => w.message.includes('CITI⟨U+000D⟩HK') && !/_x[0-9A-Fa-f]{4}_/i.test(w.message)),
+      assertTrue(warned.every((w) => w.message.includes('CITI⟨U+000D⟩AU') && !/_x[0-9A-Fa-f]{4}_/i.test(w.message)),
         'N2: 渠道里的转义写法按 ⟨U+HHHH⟩ 显示');
       assertEq(result.errorReport.filter((w) => w.code === 'r5-mapped-account-channel-missing').length, 0, 'N2: 不另报缺渠道');
       appDb.saveFundTransferAccountMappings([]);

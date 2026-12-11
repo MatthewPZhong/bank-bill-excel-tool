@@ -77,12 +77,12 @@ function bankRow(rowId, channel, overrides) {
 
 function buildBankRows() {
   return [
-    bankRow('icbc-out', '工商', { FundType: 'FundTransfer-out', 'Payment Detail': `TRF ${FT_A}` }),
-    bankRow('icbc-in', '工商', { FundType: ' FundTransfer-in ', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
-    bankRow('icbc-inbound', '工商', { FundType: 'Inbound', 'Credit Amount': 100, 'Debit Amount': 0, 'Extra Information': `REF ${FT_A}`, ReconciliationId: 'KEEP-1' }),
-    bankRow('icbc-internal', '工商', { FundType: 'InternelFundTransfer-in', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
-    bankRow('icbc-fx', '工商', { FundType: 'FundTransfer-in&FX', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
-    bankRow('icbc-blank', '工商', { FundType: '', 'Payment Detail': FT_A }),
+    bankRow('db-out', 'DB', { FundType: 'FundTransfer-out', 'Payment Detail': `TRF ${FT_A}` }),
+    bankRow('db-in', 'DB', { FundType: ' FundTransfer-in ', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
+    bankRow('db-inbound', 'DB', { FundType: 'Inbound', 'Credit Amount': 100, 'Debit Amount': 0, 'Extra Information': `REF ${FT_A}`, ReconciliationId: 'KEEP-1' }),
+    bankRow('db-internal', 'DB', { FundType: 'InternelFundTransfer-in', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
+    bankRow('db-fx', 'DB', { FundType: 'FundTransfer-in&FX', 'Credit Amount': 100, 'Debit Amount': 0, CustomerRef: FT_B }),
+    bankRow('db-blank', 'DB', { FundType: '', 'Payment Detail': FT_A }),
     // DBS：同一笔调拨的出款行与手续费行，导入时 FundType 都还不是调拨类型
     bankRow('dbs-transfer', 'DBS', { MerchantId: 'M-DBS', FundType: 'outbound', 'Payment Detail': `OUT ${FT_D}` }),
     bankRow('dbs-charge', 'DBS', { MerchantId: 'M-DBS', FundType: 'outbound', 'Debit Amount': 5, 'Payment Detail': `FEE ${FT_D}` })
@@ -127,12 +127,12 @@ async function run() {
     const byId = Object.fromEntries(bankRows.map((row) => [row._rowId, row]));
 
     // Step 1：非 DBS 渠道只认 FundTransfer-in / FundTransfer-out
-    assertEq(byId['icbc-out'].ReconciliationId, FT_A, 'Step1.FundTransfer-out 行提取对账ID');
-    assertEq(byId['icbc-in'].ReconciliationId, FT_B, 'Step1.FundTransfer-in（含首尾空格）行提取对账ID');
-    assertEq(byId['icbc-inbound'].ReconciliationId, 'KEEP-1', 'Step1.Inbound 行备注带 FT 号也不覆盖原对账ID');
-    assertEq(byId['icbc-internal'].ReconciliationId, '', 'Step1.InternelFundTransfer-in 不算调拨');
-    assertEq(byId['icbc-fx'].ReconciliationId, '', 'Step1.FundTransfer-in&FX 不算调拨');
-    assertEq(byId['icbc-blank'].ReconciliationId, '', 'Step1.FundType 为空不提取');
+    assertEq(byId['db-out'].ReconciliationId, FT_A, 'Step1.FundTransfer-out 行提取对账ID');
+    assertEq(byId['db-in'].ReconciliationId, FT_B, 'Step1.FundTransfer-in（含首尾空格）行提取对账ID');
+    assertEq(byId['db-inbound'].ReconciliationId, 'KEEP-1', 'Step1.Inbound 行备注带 FT 号也不覆盖原对账ID');
+    assertEq(byId['db-internal'].ReconciliationId, '', 'Step1.InternelFundTransfer-in 不算调拨');
+    assertEq(byId['db-fx'].ReconciliationId, '', 'Step1.FundTransfer-in&FX 不算调拨');
+    assertEq(byId['db-blank'].ReconciliationId, '', 'Step1.FundType 为空不提取');
 
     // Step 2：DBS 不受限，R3.5 照常归组
     assertEq(byId['dbs-transfer'].ReconciliationId, FT_D, 'Step2.DBS 出款行对账ID');
@@ -145,7 +145,7 @@ async function run() {
       .filter((row) => row._hitScenarioId === extract.id)
       .map((row) => row._rowId)
       .sort();
-    assertEq(r2HitIds, ['dbs-charge', 'dbs-transfer', 'icbc-in', 'icbc-out'], 'Step3.自带提取场景只命中调拨行与 DBS 行');
+    assertEq(r2HitIds, ['db-in', 'db-out', 'dbs-charge', 'dbs-transfer'], 'Step3.自带提取场景只命中调拨行与 DBS 行');
     assertEq(result.modifiedRows.length + result.unmatchedRows.length, bankRows.length, 'Step3.行数守恒');
   } finally {
     appDb.close();

@@ -207,14 +207,14 @@ function manualBalanceArgs(storageRoot, overrides = {}) {
     payload: { billDate: '2026-08-09', endBalance: '20.50' },
     confirmation: null,
     pendingPrompt: {
-      templateName: 'ICBC-境内',
+      templateName: 'DB-境内',
       merchantId: 'M001',
       currency: 'CNY',
       targetBillDate: '2026-08-10',
       queueIndex: 1,
       queueTotal: 1
     },
-    importContext: { template: { name: 'ICBC-境内' } },
+    importContext: { template: { name: 'DB-境内' } },
     generatedExports: { detail: { filePath: '/detail.xlsx' }, balance: null },
     storageRoot,
     session: null,
@@ -254,7 +254,7 @@ test('manual balance 内存会话沿用账单源文件，余额 0 可进入 File
   t.after(() => fs.rmSync(storageRoot, { recursive: true, force: true }));
 
   const importContext = {
-    template: { name: 'ICBC-境内' },
+    template: { name: 'DB-境内' },
     inputFilePaths: [inputPath],
     preparedDetailRows: [['BillDate'], ['2026-08-10']],
     scope: 'current'
@@ -324,22 +324,22 @@ test('manual balance 内存会话沿用账单源文件，余额 0 可进入 File
 
   assert.equal(result.status, 'success');
   assert.equal(harness.calls.filter((name) => name === 'reserve-file').length, 1);
-  assert.equal(readBalanceSeedRecords(storageRoot, 'ICBC')[0].endBalance, 0);
+  assert.equal(readBalanceSeedRecords(storageRoot, 'DB')[0].endBalance, 0);
 });
 
 test('manual balance 覆盖首调与取消不入批次，确认后只 reserve/写入一次', async (t) => {
   const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'manual-balance-confirm-'));
   t.after(() => fs.rmSync(storageRoot, { recursive: true, force: true }));
-  writeBalanceSeedRecords(storageRoot, 'ICBC', [{
+  writeBalanceSeedRecords(storageRoot, 'DB', [{
     merchantId: 'M001',
     currency: 'CNY',
     billDate: '2026-08-09',
     endBalance: 10,
-    templateName: 'ICBC-境内',
+    templateName: 'DB-境内',
     generationMethod: '人工录入',
     updatedAt: '2026-01-01T00:00:00.000Z'
   }]);
-  const seedPath = path.join(storageRoot, 'balance-seeds', 'ICBC.json');
+  const seedPath = path.join(storageRoot, 'balance-seeds', 'DB.json');
   const before = fs.readFileSync(seedPath, 'utf8');
   let freshnessChecks = 0;
   const first = prepareManualBalanceSeedSubmission(manualBalanceArgs(storageRoot, {
@@ -382,7 +382,7 @@ test('manual balance 覆盖首调与取消不入批次，确认后只 reserve/�
   assert.equal(harness.calls.filter((name) => name === 'bor-begin').length, 1);
   assert.equal(harness.calls.filter((name) => name === 'reserve').length, 1);
   assert.equal(writeCount, 1);
-  assert.equal(readBalanceSeedRecords(storageRoot, 'ICBC')[0].endBalance, 20.5);
+  assert.equal(readBalanceSeedRecords(storageRoot, 'DB')[0].endBalance, 20.5);
 });
 
 test('manual balance 确认期证据变化返回结构化 proceed:false 且不进入 lifecycle', async () => {
@@ -412,12 +412,12 @@ test('manual balance 确认期证据变化返回结构化 proceed:false 且不�
 test('manual balance 生产 freshness guard 重读账单 session 与 seed 证据', (t) => {
   const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'balance-freshness-'));
   t.after(() => fs.rmSync(storageRoot, { recursive: true, force: true }));
-  writeBalanceSeedRecords(storageRoot, 'ICBC', [{
+  writeBalanceSeedRecords(storageRoot, 'DB', [{
     merchantId: 'M001',
     currency: 'CNY',
     billDate: '2026-08-09',
     endBalance: 10,
-    templateName: 'ICBC-境内',
+    templateName: 'DB-境内',
     generationMethod: '人工录入',
     updatedAt: '2026-01-01T00:00:00.000Z'
   }]);
@@ -469,10 +469,10 @@ test('manual balance 生产 freshness guard 重读账单 session 与 seed 证据
       balanceSeedRecordsEvidence
     ]
   );
-  const records = readBalanceSeedRecords(storageRoot, 'ICBC');
+  const records = readBalanceSeedRecords(storageRoot, 'DB');
   const plan = {
     storageRoot,
-    bankName: 'ICBC',
+    bankName: 'DB',
     recordsEvidence: balanceSeedRecordsEvidence(records)
   };
   let guard = createGuard({ pendingPrompt, importContext, session, plan }).assertFresh;
@@ -482,7 +482,7 @@ test('manual balance 生产 freshness guard 重读账单 session 与 seed 证据
 
   session.currentBatchId = 'batch-1';
   guard = createGuard({ pendingPrompt, importContext, session, plan }).assertFresh;
-  writeBalanceSeedRecords(storageRoot, 'ICBC', [{
+  writeBalanceSeedRecords(storageRoot, 'DB', [{
     ...records[0],
     endBalance: 99
   }]);

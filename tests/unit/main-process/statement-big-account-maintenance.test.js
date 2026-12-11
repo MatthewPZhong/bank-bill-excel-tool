@@ -472,10 +472,10 @@ test('完成大账号选择：分配后渠道同一账户命中不同余额方�
   };
   const history = { exports: [{ batchId: 'previous' }], importContext: { currentBatchId: 'previous' } };
   const conflictGroups = [{
-    channelName: '招商银行-上海',
-    lines: ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）'],
+    channelName: 'SCB-GB',
+    lines: ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）'],
     accountCount: 1,
-    templateNames: ['招商银行-上海', 'CMB-SH']
+    templateNames: ['SCB-GB', 'STANCHART-UK']
   }];
   const resolvedSubsets = [];
   const h = Function('normalizeCell', 'FileValidationError', 'pending', 'history', 'conflictGroups', 'resolvedSubsets', `
@@ -510,7 +510,7 @@ test('完成大账号选择：分配后渠道同一账户命中不同余额方�
   const prepared = h.complete.prepare(null, { contextId: 'current-context' });
   assert.equal(prepared.proceed, false);
   assert.deepEqual([prepared.result.errorCode, prepared.result.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', conflictGroups[0].lines]);
-  assert.match(prepared.result.message, /^渠道「招商银行-上海」下同一账户命中了余额方式不同的子模板/);
+  assert.match(prepared.result.message, /^渠道「SCB-GB」下同一账户命中了余额方式不同的子模板/);
   assert.deepEqual(resolvedSubsets, [['mixed-1', 'mixed-2'], 2], '只取导入时记下位置的条目，只分配这些条目');
   assert.equal(h.getPending(), null, '释放本次大账号选择');
   assert.deepEqual(h.getHistory(), history, '上一批的导出与会话不变');

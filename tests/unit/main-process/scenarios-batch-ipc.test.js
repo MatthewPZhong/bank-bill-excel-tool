@@ -52,8 +52,8 @@ let channels;
 function createChannelFixtures() {
   return {
     general: { id: 1 }, // 「通用」内置渠道（init 时自动建）
-    icbc_sh: database.createChannel({ name: '工商', ownerLocation: '上海' }),
-    cmb_bj: database.createChannel({ name: '招商', ownerLocation: '北京' })
+    db_gb: database.createChannel({ name: 'DB', ownerLocation: 'GB' }),
+    scb_lu: database.createChannel({ name: 'SCB', ownerLocation: 'LU' })
   };
 }
 
@@ -97,23 +97,23 @@ test.afterEach(() => {
 
 test.describe('scenarios:transfer handler', () => {
   test('单条转移：status=ok + transferredCount=1', () => {
-    const s = createScenarioFixture('s1', channels.icbc_sh.id);
+    const s = createScenarioFixture('s1', channels.db_gb.id);
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [s.id],
-      targetChannelId: channels.cmb_bj.id
+      targetChannelId: channels.scb_lu.id
     });
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.transferredCount, 1);
-    assert.strictEqual(result.targetChannelId, channels.cmb_bj.id);
+    assert.strictEqual(result.targetChannelId, channels.scb_lu.id);
   });
 
   test('批量转移：3 条场景一次搬运到目标渠道', () => {
-    const s1 = createScenarioFixture('s1', channels.icbc_sh.id);
-    const s2 = createScenarioFixture('s2', channels.icbc_sh.id);
-    const s3 = createScenarioFixture('s3', channels.icbc_sh.id);
+    const s1 = createScenarioFixture('s1', channels.db_gb.id);
+    const s2 = createScenarioFixture('s2', channels.db_gb.id);
+    const s3 = createScenarioFixture('s3', channels.db_gb.id);
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [s1.id, s2.id, s3.id],
-      targetChannelId: channels.cmb_bj.id
+      targetChannelId: channels.scb_lu.id
     });
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.transferredCount, 3);
@@ -128,14 +128,14 @@ test.describe('scenarios:transfer handler', () => {
   test('scenarioIds 为空数组 → status=failed', () => {
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [],
-      targetChannelId: channels.cmb_bj.id
+      targetChannelId: channels.scb_lu.id
     });
     assert.strictEqual(result.status, 'failed');
     assert.match(result.message, /scenarioIds 必须是非空数组/);
   });
 
   test('targetChannelId 不存在 → status=failed（事务回滚）', () => {
-    const s = createScenarioFixture('s1', channels.icbc_sh.id);
+    const s = createScenarioFixture('s1', channels.db_gb.id);
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [s.id],
       targetChannelId: 99999
@@ -145,22 +145,22 @@ test.describe('scenarios:transfer handler', () => {
   });
 
   test('其中一条 scenario id 不存在 → status=failed + 整批回滚', () => {
-    const s1 = createScenarioFixture('s1', channels.icbc_sh.id);
+    const s1 = createScenarioFixture('s1', channels.db_gb.id);
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [s1.id, 99999],
-      targetChannelId: channels.cmb_bj.id
+      targetChannelId: channels.scb_lu.id
     });
     assert.strictEqual(result.status, 'failed');
     assert.match(result.message, /场景 id=99999 不存在/);
     // 整批回滚：s1 没被转移
-    const cmbList = database.db
+    const scbList = database.db
       .prepare('SELECT id FROM scenarios WHERE channel_id = ? AND name = ?')
-      .all(channels.cmb_bj.id, 's1');
-    assert.strictEqual(cmbList.length, 0, '事务回滚后 s1 未到 cmb_bj');
+      .all(channels.scb_lu.id, 's1');
+    assert.strictEqual(scbList.length, 0, '事务回滚后 s1 未到 scb_lu');
   });
 
   test('targetChannelId 非数字 → status=failed', () => {
-    const s = createScenarioFixture('s1', channels.icbc_sh.id);
+    const s = createScenarioFixture('s1', channels.db_gb.id);
     const result = handlerScenariosTransfer(database, {
       scenarioIds: [s.id],
       targetChannelId: 'invalid'
@@ -174,7 +174,7 @@ test.describe('scenarios:transfer handler', () => {
 
 test.describe('scenarios:batch-delete handler', () => {
   test('单条删除：status=ok + deletedCount=1', () => {
-    const s = createScenarioFixture('s1', channels.icbc_sh.id);
+    const s = createScenarioFixture('s1', channels.db_gb.id);
     const result = handlerScenariosBatchDelete(database, { scenarioIds: [s.id] });
     assert.strictEqual(result.status, 'ok');
     assert.strictEqual(result.deletedCount, 1);
@@ -182,9 +182,9 @@ test.describe('scenarios:batch-delete handler', () => {
   });
 
   test('批量删除 3 条非内置场景', () => {
-    const s1 = createScenarioFixture('s1', channels.icbc_sh.id);
-    const s2 = createScenarioFixture('s2', channels.icbc_sh.id);
-    const s3 = createScenarioFixture('s3', channels.icbc_sh.id);
+    const s1 = createScenarioFixture('s1', channels.db_gb.id);
+    const s2 = createScenarioFixture('s2', channels.db_gb.id);
+    const s3 = createScenarioFixture('s3', channels.db_gb.id);
     const result = handlerScenariosBatchDelete(database, {
       scenarioIds: [s1.id, s2.id, s3.id]
     });
@@ -196,7 +196,7 @@ test.describe('scenarios:batch-delete handler', () => {
   //   原行为：内置场景阻止删除（与单条 deleteScenario 不一致）
   //   修订后：内置场景可删（与单条 deleteScenario 对齐 + USER_GUIDE 文档一致）
   test('内置场景（is_builtin=1）可删 → status=ok（F3 修订）', () => {
-    const s = createScenarioFixture('builtin-s', channels.icbc_sh.id);
+    const s = createScenarioFixture('builtin-s', channels.db_gb.id);
     database.db.prepare('UPDATE scenarios SET is_builtin = 1 WHERE id = ?').run(s.id);
     const result = handlerScenariosBatchDelete(database, { scenarioIds: [s.id] });
     assert.strictEqual(result.status, 'ok');
@@ -223,8 +223,8 @@ test.describe('scenarios:batch-delete handler', () => {
   });
 
   test('混合内置 + 非内置 → 全部删除 (F3 修订后行为)', () => {
-    const s1 = createScenarioFixture('s1', channels.icbc_sh.id);
-    const s2 = createScenarioFixture('builtin-s', channels.icbc_sh.id);
+    const s1 = createScenarioFixture('s1', channels.db_gb.id);
+    const s2 = createScenarioFixture('builtin-s', channels.db_gb.id);
     database.db.prepare('UPDATE scenarios SET is_builtin = 1 WHERE id = ?').run(s2.id);
 
     const result = handlerScenariosBatchDelete(database, {

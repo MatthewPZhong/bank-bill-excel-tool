@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { runReconciliation } = require('../../../src/main-process/reconciliation-orchestrator');
 
 const CHANNELS = [
-  { id: 1, name: '工商', location: '上海' },
+  { id: 1, name: 'DB', location: 'GB' },
   { id: 2, name: '花旗', location: '纽约' }
 ];
 
@@ -32,8 +32,8 @@ function makeBankRow(overrides = {}) {
     'Credit Amount': overrides['Credit Amount'] ?? 0,
     'Debit Amount': overrides['Debit Amount'] ?? '',
     BillDate: overrides.BillDate ?? '2026-06-01',
-    Channel: overrides.Channel ?? '工商',
-    地区: overrides['地区'] ?? '上海',
+    Channel: overrides.Channel ?? 'DB',
+    地区: overrides['地区'] ?? 'GB',
     ChannelOrderNo: overrides.ChannelOrderNo ?? '',
     CustomerRef: '',
     'Extra Information': '',
@@ -89,12 +89,12 @@ function makeRefundScenario(applicableChannelIds) {
   };
 }
 
-// 三条同构的 AchReturn 银行行：工商-上海、花旗-纽约、未登记渠道（招商-深圳）。
+// 三条同构的 AchReturn 银行行：DB-GB、花旗-纽约、未登记渠道（SCB-SG）。
 function buildR4Data() {
   const bankRows = [
-    makeBankRow({ _rowId: 'icbc', ReconciliationId: 'RC-1', FundType: 'outbound', 'Debit Amount': 100 }),
+    makeBankRow({ _rowId: 'db', ReconciliationId: 'RC-1', FundType: 'outbound', 'Debit Amount': 100 }),
     makeBankRow({ _rowId: 'citi', ReconciliationId: 'RC-2', FundType: 'outbound', 'Debit Amount': 100, Channel: '花旗', 地区: '纽约' }),
-    makeBankRow({ _rowId: 'unknown', ReconciliationId: 'RC-3', FundType: 'outbound', 'Debit Amount': 100, Channel: '招商', 地区: '深圳' })
+    makeBankRow({ _rowId: 'unknown', ReconciliationId: 'RC-3', FundType: 'outbound', 'Debit Amount': 100, Channel: 'SCB', 地区: 'SG' })
   ];
   const gwRows = ['RC-1', 'RC-2', 'RC-3'].map((reconciliationid) => makeGwRow({
     reconciliationid, TradeType: 'AchReturn', amount: 100
@@ -110,8 +110,8 @@ test('R4：只改写适用渠道内银行行的 FundType；排除渠道与未登
   const { bankRows, gwRows } = buildR4Data();
   const result = await runReconciliation({ bankRows, gwRows, scenarios: [makeR4AchReturnScenario([1])], deps: DEPS });
 
-  assert.deepEqual(fundTypes(bankRows), { icbc: 'Ach Return', citi: 'outbound', unknown: 'outbound' });
-  assert.deepEqual(result.modifiedRows.map((row) => row._rowId), ['icbc']);
+  assert.deepEqual(fundTypes(bankRows), { db: 'Ach Return', citi: 'outbound', unknown: 'outbound' });
+  assert.deepEqual(result.modifiedRows.map((row) => row._rowId), ['db']);
   assert.deepEqual(result.unmatchedRows.map((row) => row._rowId), ['citi', 'unknown']);
   assert.equal(result.errorReport.filter((warning) => String(warning.code || '').startsWith('r4-')).length, 0);
 });
@@ -119,19 +119,19 @@ test('R4：只改写适用渠道内银行行的 FundType；排除渠道与未登
 test('R4：适用列表为空 = 全部渠道；只选花旗时只改花旗', async () => {
   const all = buildR4Data();
   await runReconciliation({ ...all, scenarios: [makeR4AchReturnScenario([])], deps: DEPS });
-  assert.deepEqual(fundTypes(all.bankRows), { icbc: 'Ach Return', citi: 'Ach Return', unknown: 'Ach Return' });
+  assert.deepEqual(fundTypes(all.bankRows), { db: 'Ach Return', citi: 'Ach Return', unknown: 'Ach Return' });
 
   const citiOnly = buildR4Data();
   await runReconciliation({ ...citiOnly, scenarios: [makeR4AchReturnScenario([2])], deps: DEPS });
-  assert.deepEqual(fundTypes(citiOnly.bankRows), { icbc: 'outbound', citi: 'Ach Return', unknown: 'outbound' });
+  assert.deepEqual(fundTypes(citiOnly.bankRows), { db: 'outbound', citi: 'Ach Return', unknown: 'outbound' });
 });
 
 test('R4：不同子场景各自按自己的适用渠道生效', async () => {
   const bankRows = [
-    makeBankRow({ _rowId: 'ach-icbc', ReconciliationId: 'RC-A1', FundType: 'outbound', 'Debit Amount': 100 }),
+    makeBankRow({ _rowId: 'ach-db', ReconciliationId: 'RC-A1', FundType: 'outbound', 'Debit Amount': 100 }),
     makeBankRow({ _rowId: 'ach-citi', ReconciliationId: 'RC-A2', FundType: 'outbound', 'Debit Amount': 100, Channel: '花旗', 地区: '纽约' }),
     // Wire Return 按贷方金额匹配。
-    makeBankRow({ _rowId: 'wire-icbc', ReconciliationId: 'RC-W1', FundType: 'inbound', 'Credit Amount': 100, 'Debit Amount': 0 }),
+    makeBankRow({ _rowId: 'wire-db', ReconciliationId: 'RC-W1', FundType: 'inbound', 'Credit Amount': 100, 'Debit Amount': 0 }),
     makeBankRow({ _rowId: 'wire-citi', ReconciliationId: 'RC-W2', FundType: 'inbound', 'Credit Amount': 100, 'Debit Amount': 0, Channel: '花旗', 地区: '纽约' })
   ];
   const gwRows = [
@@ -147,9 +147,9 @@ test('R4：不同子场景各自按自己的适用渠道生效', async () => {
     deps: DEPS
   });
   assert.deepEqual(fundTypes(bankRows), {
-    'ach-icbc': 'Ach Return',
+    'ach-db': 'Ach Return',
     'ach-citi': 'outbound',
-    'wire-icbc': 'inbound',
+    'wire-db': 'inbound',
     'wire-citi': 'Wire Return'
   });
 });
@@ -157,13 +157,13 @@ test('R4：不同子场景各自按自己的适用渠道生效', async () => {
 test('R4：未提供渠道仓储（单维调度）时与 R2 一致不按渠道过滤', async () => {
   const { bankRows, gwRows } = buildR4Data();
   await runReconciliation({ bankRows, gwRows, scenarios: [makeR4AchReturnScenario([1])] });
-  assert.deepEqual(fundTypes(bankRows), { icbc: 'Ach Return', citi: 'Ach Return', unknown: 'Ach Return' });
+  assert.deepEqual(fundTypes(bankRows), { db: 'Ach Return', citi: 'Ach Return', unknown: 'Ach Return' });
 });
 
 // 两条 Ach Return 银行行各对应一条 SUBMITTED 退款订单（S1：ChannelOrderNo ↔ 银行打款流水号）。
 function buildRefundData() {
   const bankRows = [
-    makeBankRow({ _rowId: 'icbc', FundType: 'Ach Return', 'Debit Amount': 100, ChannelOrderNo: 'PAY-1' }),
+    makeBankRow({ _rowId: 'db', FundType: 'Ach Return', 'Debit Amount': 100, ChannelOrderNo: 'PAY-1' }),
     makeBankRow({ _rowId: 'citi', FundType: 'Ach Return', 'Debit Amount': 100, ChannelOrderNo: 'PAY-2', Channel: '花旗', 地区: '纽约' })
   ];
   const refundOrderRows = [

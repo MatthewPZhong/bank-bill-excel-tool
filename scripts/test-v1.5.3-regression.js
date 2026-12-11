@@ -124,7 +124,7 @@ function assertTruthy(value, msg) {
 // R1 辅助：造一个含 filename_fixed_field 的测试模板 + 大账号
 // ---------------------------------------------------------------------------
 
-function createSingleTemplateCtx({ templateName = '中行-北京', bankName = '中行', bigAccounts = [] } = {}) {
+function createSingleTemplateCtx({ templateName = 'CITI-LU', bankName = 'CITI', bigAccounts = [] } = {}) {
   const root = makeTempRoot('v153-regression-');
   const db = newAppDb(root);
   const template = db.upsertTemplate({
@@ -382,26 +382,26 @@ function casesR1() {
     const root = makeTempRoot('v153-all-banks-');
     const db = newAppDb(root);
     try {
-      const t1 = db.upsertTemplate({ name: '中行-北京', sourceFileName: 'a.xlsx', headers: ['h'] });
-      const t2 = db.upsertTemplate({ name: '建行-上海', sourceFileName: 'b.xlsx', headers: ['h'] });
-      const t3 = db.upsertTemplate({ name: '工行-深圳', sourceFileName: 'c.xlsx', headers: ['h'] });
+      const t1 = db.upsertTemplate({ name: 'CITI-LU', sourceFileName: 'a.xlsx', headers: ['h'] });
+      const t2 = db.upsertTemplate({ name: 'HSBC-GB', sourceFileName: 'b.xlsx', headers: ['h'] });
+      const t3 = db.upsertTemplate({ name: 'DB-SG', sourceFileName: 'c.xlsx', headers: ['h'] });
       db.saveMappings(t1.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-        { merchantId: 'BOC_A', currency: 'CNY', accountNature: 'client' }
+        { merchantId: 'CITI_A', currency: 'CNY', accountNature: 'client' }
       ]);
       db.saveMappings(t2.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-        { merchantId: 'CCB_A', currency: 'CNY', accountNature: 'client' }
+        { merchantId: 'HSBC_A', currency: 'CNY', accountNature: 'client' }
       ]);
       db.saveMappings(t3.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
-        { merchantId: 'ICBC_A', currency: 'CNY', accountNature: 'client' }
+        { merchantId: 'DB_A', currency: 'CNY', accountNature: 'client' }
       ]);
-      writeBalanceSeedRecords(root, '中行', [
-        { merchantId: 'BOC_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 1, templateName: '中行-北京', updatedAt: '' }
+      writeBalanceSeedRecords(root, 'CITI', [
+        { merchantId: 'CITI_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 1, templateName: 'CITI-LU', updatedAt: '' }
       ]);
-      writeBalanceSeedRecords(root, '建行', [
-        { merchantId: 'CCB_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 2, templateName: '建行-上海', updatedAt: '' }
+      writeBalanceSeedRecords(root, 'HSBC', [
+        { merchantId: 'HSBC_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 2, templateName: 'HSBC-GB', updatedAt: '' }
       ]);
-      writeBalanceSeedRecords(root, '工行', [
-        { merchantId: 'ICBC_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 3, templateName: '工行-深圳', updatedAt: '' }
+      writeBalanceSeedRecords(root, 'DB', [
+        { merchantId: 'DB_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 3, templateName: 'DB-SG', updatedAt: '' }
       ]);
 
       const result = assembleMonthlyBalance({
@@ -413,10 +413,10 @@ function casesR1() {
       });
       assertEqual(result.stats.templateCount, 3, 'templateCount');
       assertEqual(result.records.length, 3, 'records.length');
-      const bocHit = result.records.find((r) => r.merchantId === 'BOC_A');
-      const ccbHit = result.records.find((r) => r.merchantId === 'CCB_A');
-      const icbcHit = result.records.find((r) => r.merchantId === 'ICBC_A');
-      assertTruthy(bocHit && ccbHit && icbcHit, '3 模板各自的大账号都应出现');
+      const citiHit = result.records.find((r) => r.merchantId === 'CITI_A');
+      const hsbcHit = result.records.find((r) => r.merchantId === 'HSBC_A');
+      const dbHit = result.records.find((r) => r.merchantId === 'DB_A');
+      assertTruthy(citiHit && hsbcHit && dbHit, '3 模板各自的大账号都应出现');
       return `records.length=3, templateCount=3, 3 家银行全部覆盖`;
     } finally {
       try { db.db.close(); } catch (_) {}
@@ -430,7 +430,7 @@ function casesR1() {
     const db = newAppDb(root);
     try {
       const template = db.upsertTemplate({
-        name: '中行-北京',
+        name: 'CITI-LU',
         sourceFileName: 'a.xlsx',
         headers: ['h']
       });
@@ -439,10 +439,10 @@ function casesR1() {
         { merchantId: 'CLIENT_2', currency: 'CNY', accountNature: 'client' },
         { merchantId: 'OWN_1', currency: 'CNY', accountNature: 'own' }
       ]);
-      writeBalanceSeedRecords(root, '中行', [
-        { merchantId: 'CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 11, templateName: '中行-北京', updatedAt: '' },
-        { merchantId: 'CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 22, templateName: '中行-北京', updatedAt: '' },
-        { merchantId: 'OWN_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 33, templateName: '中行-北京', updatedAt: '' }
+      writeBalanceSeedRecords(root, 'CITI', [
+        { merchantId: 'CLIENT_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 11, templateName: 'CITI-LU', updatedAt: '' },
+        { merchantId: 'CLIENT_2', currency: 'CNY', billDate: '2026-03-31', endBalance: 22, templateName: 'CITI-LU', updatedAt: '' },
+        { merchantId: 'OWN_1', currency: 'CNY', billDate: '2026-03-31', endBalance: 33, templateName: 'CITI-LU', updatedAt: '' }
       ]);
 
       // 对照：默认 getTemplateBigAccounts（不含 own）应只返 2 条
@@ -586,25 +586,25 @@ function casesR2Migration() {
   // --- P0-13：迁移成功（多模板全部写入 + orphan bankName 合并验证） ---
   let sharedCtx = null;
   runCase('P0-13', 'P0', '迁移成功（多模板全部写入 + orphan 跳过）', () => {
-    // 主场景：3 模板（中行-北京 / 中行-上海 / 建行），中行 2 条 own + 建行 1 条 own
+    // 主场景：3 模板（CITI-LU / CITI-GB / HSBC），CITI 2 条 own + HSBC 1 条 own
     const root = makeTempRoot('v153-mig-done-');
     const db = newAppDb(root);
     try {
-      const t1 = db.upsertTemplate({ name: '中行-北京', sourceFileName: 'a.xlsx', headers: ['h'] });
-      const t2 = db.upsertTemplate({ name: '中行-上海', sourceFileName: 'b.xlsx', headers: ['h'] });
-      const t3 = db.upsertTemplate({ name: '建行', sourceFileName: 'c.xlsx', headers: ['h'] });
+      const t1 = db.upsertTemplate({ name: 'CITI-LU', sourceFileName: 'a.xlsx', headers: ['h'] });
+      const t2 = db.upsertTemplate({ name: 'CITI-GB', sourceFileName: 'b.xlsx', headers: ['h'] });
+      const t3 = db.upsertTemplate({ name: 'HSBC', sourceFileName: 'c.xlsx', headers: ['h'] });
 
-      // own-accounts/中行.json：2 条 merchant（多模板全部写入 = 2×2 = 4）
-      // own-accounts/建行.json：1 条 merchant（1×1 = 1）
+      // own-accounts/CITI.json：2 条 merchant（多模板全部写入 = 2×2 = 4）
+      // own-accounts/HSBC.json：1 条 merchant（1×1 = 1）
       // 合计 5 条 own
       const ownDir = path.join(root, 'own-accounts');
       fs.mkdirSync(ownDir, { recursive: true });
-      fs.writeFileSync(path.join(ownDir, '中行.json'), JSON.stringify([
-        { merchantId: 'BOC_OWN_A', currencies: ['CNY'] },
-        { merchantId: 'BOC_OWN_B', currencies: ['USD'] }
+      fs.writeFileSync(path.join(ownDir, 'CITI.json'), JSON.stringify([
+        { merchantId: 'CITI_OWN_A', currencies: ['CNY'] },
+        { merchantId: 'CITI_OWN_B', currencies: ['USD'] }
       ], null, 2));
-      fs.writeFileSync(path.join(ownDir, '建行.json'), JSON.stringify([
-        { merchantId: 'CCB_OWN_A', currencies: ['CNY'] }
+      fs.writeFileSync(path.join(ownDir, 'HSBC.json'), JSON.stringify([
+        { merchantId: 'HSBC_OWN_A', currencies: ['CNY'] }
       ], null, 2));
 
       const result = runOwnAccountsMigration(root, db.db);
@@ -614,9 +614,9 @@ function casesR2Migration() {
         "SELECT template_id, merchant_id, currency, account_nature FROM template_big_accounts WHERE account_nature='own' ORDER BY template_id, merchant_id, currency"
       ).all();
       assertEqual(all.length, 5, 'own 记录数');
-      assertEqual(all.filter((r) => r.template_id === t1.id).length, 2, '中行-北京 应有 2 条 own');
-      assertEqual(all.filter((r) => r.template_id === t2.id).length, 2, '中行-上海 应有 2 条 own');
-      assertEqual(all.filter((r) => r.template_id === t3.id).length, 1, '建行 应有 1 条 own');
+      assertEqual(all.filter((r) => r.template_id === t1.id).length, 2, 'CITI-LU 应有 2 条 own');
+      assertEqual(all.filter((r) => r.template_id === t2.id).length, 2, 'CITI-GB 应有 2 条 own');
+      assertEqual(all.filter((r) => r.template_id === t3.id).length, 1, 'HSBC 应有 1 条 own');
 
       const flag = db.db.prepare(
         'SELECT setting_value AS v FROM app_settings WHERE setting_key = ?'
@@ -633,7 +633,7 @@ function casesR2Migration() {
       const orphanRoot = makeTempRoot('v153-mig-orphan-');
       const orphanDb = newAppDb(orphanRoot);
       try {
-        orphanDb.upsertTemplate({ name: '中行-北京', sourceFileName: 'a.xlsx', headers: ['h'] });
+        orphanDb.upsertTemplate({ name: 'CITI-LU', sourceFileName: 'a.xlsx', headers: ['h'] });
         const orphanDir = path.join(orphanRoot, 'own-accounts');
         fs.mkdirSync(orphanDir, { recursive: true });
         fs.writeFileSync(path.join(orphanDir, '不存在行.json'), JSON.stringify([
@@ -656,7 +656,7 @@ function casesR2Migration() {
         fs.rmSync(orphanRoot, { recursive: true, force: true });
       }
 
-      return `主场景 status=done, own 5 条（中行×2模板×2=4 + 建行×1=1）, flag=1, 日志含 [OK]；orphan 场景 status=done, 日志 [WARN], 无 own 插入`;
+      return `主场景 status=done, own 5 条（CITI×2模板×2=4 + HSBC×1=1）, flag=1, 日志含 [OK]；orphan 场景 status=done, 日志 [WARN], 无 own 插入`;
     } catch (err) {
       try { db.db.close(); } catch (_) {}
       fs.rmSync(root, { recursive: true, force: true });
@@ -700,7 +700,7 @@ function casesR2Migration() {
     const db = newAppDb(root);
     try {
       const template = db.upsertTemplate({
-        name: '中行-北京',
+        name: 'CITI-LU',
         sourceFileName: 'a.xlsx',
         headers: ['h']
       });
@@ -712,7 +712,7 @@ function casesR2Migration() {
       const ownDir = path.join(root, 'own-accounts');
       fs.mkdirSync(ownDir, { recursive: true });
       // own-accounts 里也有 CONFLICT_A/CNY（期望：已存在 → 保留 client，不覆盖）
-      fs.writeFileSync(path.join(ownDir, '中行.json'), JSON.stringify([
+      fs.writeFileSync(path.join(ownDir, 'CITI.json'), JSON.stringify([
         { merchantId: 'CONFLICT_A', currencies: ['CNY'] },
         { merchantId: 'NEW_OWN', currencies: ['USD'] }
       ], null, 2));
@@ -960,20 +960,20 @@ function casesR2FilterBundle() {
   // --- P0-F3：迁移 sanitize 双向匹配（Codex Round 2 Finding 2 修复） ---
   // 背景：own-account-store.sanitizeBankName 把空格转 '-' 后写入文件名。
   //       迁移用 path.basename 拿到的是 sanitized 形态，但 getTemplatesByBankName 直接 SQL 比 raw bankName。
-  //       含空格的银行名（"中国 银行"、"BNP Paribas"）→ orphan + 标记完成 → 资金数据永久丢失。
+  //       含空格的银行名（"CITI BANK"、"BNP Paribas"）→ orphan + 标记完成 → 资金数据永久丢失。
   // 修复：迁移入口按 sanitize(splitTemplateName(t.name).bankName) 建索引，file basename 直接 lookup。
   runCase('P0-F3', 'P0', '迁移 sanitize 双向匹配（含空格的 bankName）', () => {
     const root = makeTempRoot('v153-mig-sanitize-');
     const db = newAppDb(root);
     try {
-      // 模板的 bankName 含空格："中国 银行-北京"
-      const t = db.upsertTemplate({ name: '中国 银行-北京', sourceFileName: 'a.xlsx', headers: ['h'] });
+      // 模板的 bankName 含空格："CITI BANK-LU"
+      const t = db.upsertTemplate({ name: 'CITI BANK-LU', sourceFileName: 'a.xlsx', headers: ['h'] });
 
-      // file basename 是 sanitize 后的：'中国-银行.json'（空格变 '-'）
+      // file basename 是 sanitize 后的：'CITI-BANK.json'（空格变 '-'）
       const ownDir = path.join(root, 'own-accounts');
       fs.mkdirSync(ownDir, { recursive: true });
-      fs.writeFileSync(path.join(ownDir, '中国-银行.json'), JSON.stringify([
-        { merchantId: 'BOC_OWN_SP', currencies: ['CNY'] }
+      fs.writeFileSync(path.join(ownDir, 'CITI-BANK.json'), JSON.stringify([
+        { merchantId: 'CITI_OWN_SP', currencies: ['CNY'] }
       ], null, 2));
 
       const result = runOwnAccountsMigration(root, db.db);
@@ -985,8 +985,8 @@ function casesR2FilterBundle() {
         "SELECT merchant_id, currency, account_nature FROM template_big_accounts WHERE template_id = ? AND account_nature='own'"
       ).all(t.id);
       assertEqual(own.length, 1, 'own 记录应为 1 条');
-      assertEqual(own[0].merchant_id, 'BOC_OWN_SP', 'merchant_id 匹配');
-      return `'中国-银行.json' (sanitized) 命中模板 '中国 银行-北京' (raw) → insertedRows=1, orphans=0`;
+      assertEqual(own[0].merchant_id, 'CITI_OWN_SP', 'merchant_id 匹配');
+      return `'CITI-BANK.json' (sanitized) 命中模板 'CITI BANK-LU' (raw) → insertedRows=1, orphans=0`;
     } finally {
       try { db.db.close(); } catch (_) {}
       fs.rmSync(root, { recursive: true, force: true });
@@ -1520,7 +1520,7 @@ function casesR3Font() {
       writeBalanceWorkbook({
         templateFilePath: ASSETS_BALANCE_TEMPLATE,
         records: [
-          ['中行', '北京', 'M_001', 'CNY', '2026-03-31', 1000.00]
+          ['CITI', 'LU', 'M_001', 'CNY', '2026-03-31', 1000.00]
         ],
         templateFields: ['银行名称', '所在地', '银行账号', '币种', '账单日期', '期末余额'],
         outputFilePath: out
@@ -1546,15 +1546,15 @@ function casesR3Font() {
     const out = path.join(root, 'monthly.xlsx');
     try {
       const template = db.upsertTemplate({
-        name: '中行-北京',
+        name: 'CITI-LU',
         sourceFileName: 'a.xlsx',
         headers: ['h']
       });
       db.saveMappings(template.id, [{ templateField: 'MerchantId', mappedField: 'h' }], [
         { merchantId: 'M_A', currency: 'CNY', accountNature: 'client' }
       ]);
-      writeBalanceSeedRecords(root, '中行', [
-        { merchantId: 'M_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 1234.56, templateName: '中行-北京', updatedAt: '' }
+      writeBalanceSeedRecords(root, 'CITI', [
+        { merchantId: 'M_A', currency: 'CNY', billDate: '2026-03-31', endBalance: 1234.56, templateName: 'CITI-LU', updatedAt: '' }
       ]);
       const assembled = assembleMonthlyBalance({
         templateScope: template.name,
@@ -1711,7 +1711,7 @@ function casesR3Font() {
       writeBalanceWorkbook({
         templateFilePath: ASSETS_BALANCE_TEMPLATE,
         records: [
-          ['A行', '北京', 'NEW_M_001', 'CNY', '2026-03-31', 5000.00]
+          ['A行', 'LU', 'NEW_M_001', 'CNY', '2026-03-31', 5000.00]
         ],
         templateFields: ['银行名称', '所在地', '银行账号', '币种', '账单日期', '期末余额'],
         outputFilePath: out

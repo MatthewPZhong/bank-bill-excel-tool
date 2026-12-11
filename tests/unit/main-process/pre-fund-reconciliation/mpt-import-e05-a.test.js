@@ -93,7 +93,7 @@ function inboundRow(overrides = {}) {
     payerAccount: '00000000000000000000000000001',
     valueDate: '2026-07-08',
     bookDate: '2026-07-08',
-    created: '2026-07-08 01:02:03.123+08:00',
+    created: '2026-07-08 01:02:03.123-08:00',
     businessDate: '2026-07-08',
     tradeScope: 'INBOUND',
     realChannel: 'CITI-REAL',
@@ -237,7 +237,9 @@ test('Parser Core与当前parser golden等价：行序、长ID、日期、金额
     inboundRow({ reconId: 'VALID-LONG-00000000000000000000000001' }),
     inboundRow({ reconId: 'BAD-AMOUNT', amount: '1e3' }),
     inboundRow({ reconId: 'BAD-DATE', created: '2026-02-30 00:00:00' }),
-    inboundRow({ reconId: 'VALID-LAST', amount: '-000.0000', created: '2026-07-08T23:59:59Z' })
+    inboundRow({ reconId: 'VALID-LAST', amount: '-000.0000', created: '2026-07-08T23:59:59Z' }),
+    // 合法的正时区偏移同样有效（夹具默认用负偏移）
+    inboundRow({ reconId: 'VALID-PLUS', created: '2026-07-08 01:02:03.123+01:00' })
   ]);
   const legacy = await legacyCollect(filePath);
   const strict = await coreCollect(filePath, 'error');
@@ -249,7 +251,7 @@ test('Parser Core与当前parser golden等价：行序、长ID、日期、金额
   assert.deepEqual(skip.issues.map((entry) => entry.issue), legacy.issues);
   assert.deepEqual(strict.issues.map((entry) => entry.kind), ['error', 'error']);
   assert.deepEqual(skip.issues.map((entry) => entry.kind), ['excluded', 'excluded']);
-  assert.deepEqual(strict.rows.map((row) => row.sourceRowNumber), [2, 5]);
+  assert.deepEqual(strict.rows.map((row) => row.sourceRowNumber), [2, 5, 6]);
   assert.equal(strict.rows[0].merchantId, '000123456789012345678901234567890');
   assert.equal(strict.rows[0].amount, '1.23');
   assert.equal(strict.rows[1].amount, '0');

@@ -27,7 +27,7 @@ function bank(reconciliationId, channel = 'CHANNEL-A', overrides = {}) {
     BillDate: '2026-07-01',
     ValueDate: '2026-07-02',
     Channel: channel,
-    '地区': 'HK',
+    '地区': 'AU',
     MerchantId: 'MID-1',
     Currency: 'USD',
     'Credit Amount': '10.50',

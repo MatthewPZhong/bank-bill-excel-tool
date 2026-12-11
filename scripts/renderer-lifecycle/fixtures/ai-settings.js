@@ -44,9 +44,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         defer() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; },
         clone: (value) => JSON.parse(JSON.stringify(value)) };
       for (const name of ${JSON.stringify(hold)}) ai.hold[name] = ai.defer();
-      ai.channels = [{ id: 1, name: '花旗-香港' }, { id: 2, name: '中行-上海' }];
+      ai.channels = [{ id: 1, name: '花旗-AU' }, { id: 2, name: 'SCB-GB' }];
       ai.templates = [
-        { id: 10, name: '花旗-香港-子模板-1', channelId: 1, channelName: '花旗-香港' },
+        { id: 10, name: '花旗-AU-子模板-1', channelId: 1, channelName: '花旗-AU' },
         { id: 20, name: '汇丰-伦敦', channelId: 0 }
       ];
       ai.api = {
@@ -270,7 +270,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   await test('银行对照：列出已保存的行；渠道下拉分「渠道」「普通模板」两组，属于渠道的子模板不单列', async () => {
     await setup({ enabled: true, bindings: [
-      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-香港' },
+      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-AU' },
       { institutionCode: 'HSBC', ownerKind: 'template', ownerId: 20, ownerName: '汇丰-伦敦' }
     ] });
     await openBindings();
@@ -279,7 +279,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[...ai.dialog().querySelector('.automation-binding-owner-select').children].map((node) => (
       node.tagName === 'OPTGROUP' ? [node.label, [...node.children].map((option) => [option.value, option.textContent])] : [node.value]))`), [
       [''],
-      ['渠道', [['channel:1', '花旗-香港'], ['channel:2', '中行-上海']]],
+      ['渠道', [['channel:1', '花旗-AU'], ['channel:2', 'SCB-GB']]],
       ['普通模板', [['template:20', '汇丰-伦敦']]]
     ]);
     assert.deepEqual(await js(`[...ai.dialog().querySelectorAll('.dialog-actions button')].map((button) => button.textContent)`),
@@ -295,7 +295,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   await test('银行对照：新增、删除行与校验；保存整表提交，成功后关闭并在本页提示', async () => {
-    await setup({ enabled: true, bindings: [{ institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-香港' }] });
+    await setup({ enabled: true, bindings: [{ institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-AU' }] });
     await openBindings();
     await js('ai.click("add-row"); ai.click("add-row"); void 0;');
     assert.equal(await js('ai.bindingRows().length'), 3);
@@ -328,7 +328,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   await test('银行对照：保存提交中不可关闭；【返回】与关闭放弃未保存的修改', async () => {
-    await setup({ enabled: true, bindings: [{ institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-香港' }],
+    await setup({ enabled: true, bindings: [{ institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-AU' }],
       hold: ['saveBindings'] });
     await openBindings();
     await js(`ai.fillRow(0, 'CITI2', 'channel:2'); ai.click("save"); void 0;`);
@@ -804,8 +804,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('生产样式 1080×760 light：银行对照子弹窗在窗口内，表格与按钮可见', async () => {
     await reset();
     await setup({ enabled: true, layoutOptions: { width: 1080, height: 760, theme: 'light' }, bindings: [
-      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-香港' },
-      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 2, ownerName: '中行-上海' },
+      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 1, ownerName: '花旗-AU' },
+      { institutionCode: 'CITI', ownerKind: 'channel', ownerId: 2, ownerName: 'SCB-GB' },
       { institutionCode: 'HSBC', ownerKind: 'template', ownerId: 20, ownerName: '汇丰-伦敦' }
     ] });
     await openBindings();

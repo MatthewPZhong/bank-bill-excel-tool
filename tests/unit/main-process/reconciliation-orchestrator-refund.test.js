@@ -37,8 +37,8 @@ function makeBankRow(overrides = {}) {
     'Credit Amount': overrides['Credit Amount'] ?? '',
     'Debit Amount': overrides['Debit Amount'] ?? '',
     BillDate: overrides.BillDate ?? '2026-06-01',
-    Channel: overrides.Channel ?? '工商',
-    地区: overrides['地区'] ?? '上海',
+    Channel: overrides.Channel ?? 'DB',
+    地区: overrides['地区'] ?? 'GB',
     ChannelOrderNo: overrides.ChannelOrderNo ?? '',
     CustomerRef: overrides.CustomerRef ?? '',
     'Extra Information': overrides['Extra Information'] ?? '',
@@ -61,7 +61,7 @@ function makeRefundRow(overrides = {}) {
 }
 
 // R5 场景4 退款回填场景（默认休眠，但单测里手动 enabled=true 强制启用以测编排管道）
-function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4ToleranceDays } = {}) {
+function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4ToleranceDays, featureMatch } = {}) {
   const config = {
     funcCategory: 'platform-order',
     subCategory: 'refund-order-backfill',
@@ -70,6 +70,8 @@ function makeR5RefundScenario({ enabled = true, fuzzyEnabled = false, s4Toleranc
   };
   // v3.2.27：仅显式传入时写 s4ToleranceDays（缺省 = 老库无此键）。
   if (s4ToleranceDays !== undefined) config.s4ToleranceDays = s4ToleranceDays;
+  // v3.2.28：「根据特征值匹配」三键（缺省 = 老库无这些键）。
+  if (featureMatch) Object.assign(config, featureMatch);
   return {
     id: 504,
     name: '中台退款订单回填',
@@ -303,6 +305,139 @@ test.describe('runReconciliation R5 场景4 集成', () => {
     assert.equal(invalid.refundBackfillRows.length, 0, '无效配置按 21 天');
     assert.ok(invalid.errorReport.some((warning) => warning.code === 'refund-backfill-invalid-s4-tolerance'),
       '无效配置进入错误报告');
+  });
+
+  test('v3.2.28：场景 config 的「根据特征值匹配」传到引擎；老库缺键或开关非 true 不执行；无效配置进入错误报告', async () => {
+    // 只有特征值层能命中：无流水号等值线索，S4 差 25 天超出默认 21 天窗。
+    const input = () => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26',
+        'Payment Detail': 'REF-ZQ7781'
+      })],
+      gwRows: [],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'ZQ7781' }]
+      }
+    });
+    const featureMatch = (overrides = {}) => ({
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 5
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '等于', featureValueId: '1' },
+      ...overrides
+    });
+
+    const legacy = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario()] });
+    assert.equal(legacy.refundBackfillRows.length, 0, '老库缺键：不执行特征值匹配');
+
+    const hit = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch() })] });
+    assert.equal(hit.refundBackfillRows.length, 1);
+    assert.equal(hit.refundBackfillRows[0]['退款单号'], 'REF-FV');
+    assert.equal(hit.refundBackfillRows[0]['命中类型'], '精准命中');
+    assert.match(hit.refundBackfillRows[0]['匹配命中详情'], /^"银行对账单Payment Detail里的特征值ZQ7781"匹配上了/);
+
+    const stringFlag = await runReconciliation({
+      ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch({ featureValueMatchEnabled: 'true' }) })]
+    });
+    assert.equal(stringFlag.refundBackfillRows.length, 0, '开关只认布尔 true');
+
+    const invalid = await runReconciliation({
+      ...input(),
+      scenarios: [makeR5RefundScenario({ featureMatch: featureMatch({ featureValueMatchRule: { depositField: 'CustomerRef', operator: '不等于', featureValueId: '1' } }) })]
+    });
+    assert.equal(invalid.refundBackfillRows.length, 0);
+    assert.ok(invalid.errorReport.some((warning) => warning.code === 'refund-backfill-invalid-feature-value-match'),
+      '无效配置进入错误报告');
+  });
+
+  test('v3.2.28：前序场景（C3）按链接表改写的银行取值是数值的标准写法时，特征值匹配按数值单元格处理（编排器传入改写判定）', async () => {
+    // 网关链接表里显示 0012345678、读入 12345678 的编号被 C3 写进银行 Payment Detail；入金 REF-12345678/W 包含读入值
+    const c3 = {
+      id: 230,
+      name: 'R2-C3改写附言',
+      category: 'gateway-recon-join',
+      priority: 5,
+      enabled: true,
+      displayIndex: 1,
+      config: {
+        conditions: [{ side: '银行', field: 'FundType', op: '等于', value: 'Ach Return' }],
+        reconFields: [{ seq: 1, gwField: 'currency', bankField: 'Currency' }],
+        assign: { gwField: 'reconciliationid', bankField: 'Payment Detail', mode: 'direct' }
+      }
+    };
+    const featureMatch = {
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 1
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '包含', featureValueId: '1' }
+    };
+    const input = (paymentDetail) => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26',
+        'Payment Detail': paymentDetail
+      })],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'REF-12345678/W' }]
+      }
+    });
+    const gwRow = { reconciliationid: 12345678, currency: 'USD', amount: 100, merchantid: 'M001', TradeType: 'X' };
+    const rewritten = await runReconciliation({
+      ...input(''), gwRows: [gwRow], scenarios: [c3, makeR5RefundScenario({ featureMatch })]
+    });
+    assert.equal(rewritten.modifiedRows.length, 1, 'C3 改写了 Payment Detail');
+    assert.equal(String(rewritten.modifiedRows[0]['Payment Detail']), '12345678');
+    assert.equal(rewritten.refundBackfillRows.length, 0, '改写成的数值写法无从确认显示原文，不参与特征值匹配');
+    // 银行对账单原有的文本 12345678（未被改写）：照常命中
+    const native = await runReconciliation({ ...input('12345678'), gwRows: [], scenarios: [makeR5RefundScenario({ featureMatch })] });
+    assert.equal(native.refundBackfillRows.length, 1);
+  });
+
+  test('v3.2.28：C1 从其他字段复制的数值单元格（转成文本、记为已解码）同样按数值单元格处理，不按「包含」命中', async () => {
+    // 银行 CustomerRef 是显示 0012345678、读入 12345678 的数值；C1 复制到 ReconciliationId 后成了文本 12345678
+    const c1 = {
+      id: 231,
+      name: 'R2-C1复制参考号',
+      category: 'extract-recon-id',
+      priority: 5,
+      enabled: true,
+      displayIndex: 1,
+      config: {
+        conditions: [{ field: 'CustomerRef', op: '包含', value: '1234' }],
+        extractByFeature: null,
+        extractByOtherField: { field: 'CustomerRef' }
+      }
+    };
+    const featureMatch = (sourceField) => ({
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField, separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 1
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '包含', featureValueId: '1' }
+    });
+    const input = () => ({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26', CustomerRef: 12345678
+      })],
+      gwRows: [],
+      refundContext: {
+        refundOrderRows: [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })],
+        depositRows: [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'REF-12345678/W' }]
+      }
+    });
+    const copied = await runReconciliation({ ...input(), scenarios: [c1, makeR5RefundScenario({ featureMatch: featureMatch('ReconciliationId') })] });
+    assert.equal(copied.modifiedRows.length, 1, 'C1 改写了 ReconciliationId');
+    assert.equal(copied.modifiedRows[0].ReconciliationId, '12345678');
+    assert.equal(copied.refundBackfillRows.length, 0, '复制来的数值写法无从确认显示原文，不参与「包含」');
+    // 直接选原列（数值单元格）同样不命中
+    const direct = await runReconciliation({ ...input(), scenarios: [makeR5RefundScenario({ featureMatch: featureMatch('CustomerRef') })] });
+    assert.equal(direct.refundBackfillRows.length, 0);
   });
 
   test('🔴 数据隔离：场景4 不改 bankRows、不进 modifiedRows、行数守恒不变', async () => {

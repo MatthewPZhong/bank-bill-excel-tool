@@ -93,8 +93,8 @@ test.beforeEach(() => {
 
   channels = {
     general: channelsRepo.getBuiltinGeneral(db),
-    icbc_sh: channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' }),
-    cmb_bj: channelsRepo.createChannel(db, { name: '招商', ownerLocation: '北京' })
+    db_gb: channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' }),
+    scb_lu: channelsRepo.createChannel(db, { name: 'SCB', ownerLocation: 'LU' })
   };
 });
 
@@ -112,23 +112,23 @@ test.describe('listByChannelIdAndCategory', () => {
 
   test('category 不存在 → 空数组', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
-    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'no-such-category');
+    setScenarioChannel(id, channels.db_gb.id);
+    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'no-such-category');
     assert.deepStrictEqual(list, []);
   });
 
   test('正常匹配 → 返完整 scenario（含 config + channelId + displayIndex）', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 2));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
 
-    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
+    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
     assert.strictEqual(list.length, 1);
     const s = list[0];
     assert.strictEqual(s.id, id);
     assert.strictEqual(s.name, 's1');
     assert.strictEqual(s.priority, 2);
     assert.strictEqual(s.enabled, true);
-    assert.strictEqual(s.channelId, channels.icbc_sh.id);
+    assert.strictEqual(s.channelId, channels.db_gb.id);
     assert.strictEqual(s.displayIndex, 1, '1-based');
     assert.ok(s.config, 'dispatcher 需读 config');
     assert.strictEqual(s.category, 'extract-recon-id');
@@ -141,9 +141,9 @@ test.describe('listByChannelIdAndCategory', () => {
     const r2 = scenariosRepo.createScenario(db, makeC1Payload('s2', 3));
     const r3 = scenariosRepo.createScenario(db, makeC1Payload('s3', 2));
     const r4 = scenariosRepo.createScenario(db, makeC1Payload('s4', 3));
-    [r1, r2, r3, r4].forEach(({ id }) => setScenarioChannel(id, channels.icbc_sh.id));
+    [r1, r2, r3, r4].forEach(({ id }) => setScenarioChannel(id, channels.db_gb.id));
 
-    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
+    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
     assert.strictEqual(list.length, 4);
 
     // 按 priority DESC：3, 3, 2, 1
@@ -161,34 +161,34 @@ test.describe('listByChannelIdAndCategory', () => {
   test('enabled=0 场景被过滤', () => {
     const e1 = scenariosRepo.createScenario(db, makeC1Payload('enabled1', 1, true));
     const d1 = scenariosRepo.createScenario(db, makeC1Payload('disabled1', 2, false));
-    [e1, d1].forEach(({ id }) => setScenarioChannel(id, channels.icbc_sh.id));
+    [e1, d1].forEach(({ id }) => setScenarioChannel(id, channels.db_gb.id));
 
-    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
+    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
     assert.strictEqual(list.length, 1);
     assert.strictEqual(list[0].name, 'enabled1');
   });
 
-  test('channel 隔离：工商-上海下场景不应返回到招商-北京', () => {
-    const sIcbc = scenariosRepo.createScenario(db, makeC1Payload('icbc', 1));
-    const sCmb = scenariosRepo.createScenario(db, makeC1Payload('cmb', 1));
-    setScenarioChannel(sIcbc.id, channels.icbc_sh.id);
-    setScenarioChannel(sCmb.id, channels.cmb_bj.id);
+  test('channel 隔离：DB-GB下场景不应返回到SCB-LU', () => {
+    const sDb = scenariosRepo.createScenario(db, makeC1Payload('db', 1));
+    const sScb = scenariosRepo.createScenario(db, makeC1Payload('scb', 1));
+    setScenarioChannel(sDb.id, channels.db_gb.id);
+    setScenarioChannel(sScb.id, channels.scb_lu.id);
 
-    const icbcList = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    const cmbList = scenariosRepo.listByChannelIdAndCategory(db, channels.cmb_bj.id, 'extract-recon-id');
-    assert.strictEqual(icbcList.length, 1);
-    assert.strictEqual(icbcList[0].name, 'icbc');
-    assert.strictEqual(cmbList.length, 1);
-    assert.strictEqual(cmbList[0].name, 'cmb');
+    const dbList = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    const scbList = scenariosRepo.listByChannelIdAndCategory(db, channels.scb_lu.id, 'extract-recon-id');
+    assert.strictEqual(dbList.length, 1);
+    assert.strictEqual(dbList[0].name, 'db');
+    assert.strictEqual(scbList.length, 1);
+    assert.strictEqual(scbList[0].name, 'scb');
   });
 
   test('category 隔离：extract-recon-id 与 offset-bill-mark 不串', () => {
     const sC1 = scenariosRepo.createScenario(db, makeC1Payload('c1-s', 1));
     const sC2 = scenariosRepo.createScenario(db, makeC2Payload('c2-s', 1));
-    [sC1, sC2].forEach(({ id }) => setScenarioChannel(id, channels.icbc_sh.id));
+    [sC1, sC2].forEach(({ id }) => setScenarioChannel(id, channels.db_gb.id));
 
-    const c1List = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    const c2List = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'offset-bill-mark');
+    const c1List = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    const c2List = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'offset-bill-mark');
     assert.strictEqual(c1List.length, 1);
     assert.strictEqual(c2List.length, 1);
     assert.strictEqual(c1List[0].category, 'extract-recon-id');
@@ -234,37 +234,37 @@ test.describe('listByChannelIdAndCategory 参数校验', () => {
 test.describe('transferScenarios', () => {
   test('单条转移：A 渠道场景搬运到 B 渠道（D4=a 语义）', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
 
-    const result = scenariosRepo.transferScenarios(db, [id], channels.cmb_bj.id);
+    const result = scenariosRepo.transferScenarios(db, [id], channels.scb_lu.id);
     assert.deepStrictEqual(result, {
       transferredCount: 1,
-      targetChannelId: channels.cmb_bj.id
+      targetChannelId: channels.scb_lu.id
     });
     // 验证 D4=a 搬运语义：A 内不再存在；B 内有该场景
-    const icbcList = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    const cmbList = scenariosRepo.listByChannelIdAndCategory(db, channels.cmb_bj.id, 'extract-recon-id');
-    assert.strictEqual(icbcList.length, 0, 'A 内场景应消失');
-    assert.strictEqual(cmbList.length, 1, 'B 内应有该场景');
-    assert.strictEqual(cmbList[0].id, id);
+    const dbList = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    const scbList = scenariosRepo.listByChannelIdAndCategory(db, channels.scb_lu.id, 'extract-recon-id');
+    assert.strictEqual(dbList.length, 0, 'A 内场景应消失');
+    assert.strictEqual(scbList.length, 1, 'B 内应有该场景');
+    assert.strictEqual(scbList[0].id, id);
   });
 
   test('批量转移：多个场景一次搬运到目标渠道', () => {
     const r1 = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
     const r2 = scenariosRepo.createScenario(db, makeC1Payload('s2', 2));
     const r3 = scenariosRepo.createScenario(db, makeC1Payload('s3', 3));
-    [r1, r2, r3].forEach(({ id }) => setScenarioChannel(id, channels.icbc_sh.id));
+    [r1, r2, r3].forEach(({ id }) => setScenarioChannel(id, channels.db_gb.id));
 
-    const result = scenariosRepo.transferScenarios(db, [r1.id, r2.id, r3.id], channels.cmb_bj.id);
+    const result = scenariosRepo.transferScenarios(db, [r1.id, r2.id, r3.id], channels.scb_lu.id);
     assert.strictEqual(result.transferredCount, 3);
 
-    const cmbList = scenariosRepo.listByChannelIdAndCategory(db, channels.cmb_bj.id, 'extract-recon-id');
-    assert.strictEqual(cmbList.length, 3);
+    const scbList = scenariosRepo.listByChannelIdAndCategory(db, channels.scb_lu.id, 'extract-recon-id');
+    assert.strictEqual(scbList.length, 3);
   });
 
   test('转移到「通用」渠道也合法（D2=c 兜底场景维护）', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
 
     // 注意：setupDb → ensureScenariosSupport 会 seed 1 个 builtin extract-recon-id 到通用 channel_id=1
     //   所以通用列表本身就有 1 个 builtin 场景；转移后应是 builtin + 新转入 s1 = 2 个
@@ -279,49 +279,49 @@ test.describe('transferScenarios', () => {
 
   test('空数组 → throw 不动 DB', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
 
     assert.throws(
-      () => scenariosRepo.transferScenarios(db, [], channels.cmb_bj.id),
+      () => scenariosRepo.transferScenarios(db, [], channels.scb_lu.id),
       /scenarioIds 必须是非空数组/
     );
     // 验证 DB 未变（事务未启动 = 数据保持）
-    const icbcList = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    assert.strictEqual(icbcList.length, 1);
+    const dbList = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    assert.strictEqual(dbList.length, 1);
   });
 
   test('targetChannelId 不存在 → throw + 事务回滚', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
 
     assert.throws(
       () => scenariosRepo.transferScenarios(db, [id], 99999),
       /目标渠道 id=99999 不存在/
     );
     // 事务回滚：A 内场景应仍存在
-    const icbcList = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    assert.strictEqual(icbcList.length, 1);
+    const dbList = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    assert.strictEqual(dbList.length, 1);
   });
 
   test('其中一条 scenario id 不存在 → throw + 整批回滚', () => {
     const r1 = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
     const r2 = scenariosRepo.createScenario(db, makeC1Payload('s2', 2));
-    [r1, r2].forEach(({ id }) => setScenarioChannel(id, channels.icbc_sh.id));
+    [r1, r2].forEach(({ id }) => setScenarioChannel(id, channels.db_gb.id));
 
     assert.throws(
-      () => scenariosRepo.transferScenarios(db, [r1.id, r2.id, 99999], channels.cmb_bj.id),
+      () => scenariosRepo.transferScenarios(db, [r1.id, r2.id, 99999], channels.scb_lu.id),
       /场景 id=99999 不存在/
     );
     // 验证整批回滚：r1, r2 都未转移
-    const icbcList = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
-    const cmbList = scenariosRepo.listByChannelIdAndCategory(db, channels.cmb_bj.id, 'extract-recon-id');
-    assert.strictEqual(icbcList.length, 2, '事务回滚后 A 内 2 条仍在');
-    assert.strictEqual(cmbList.length, 0, '事务回滚后 B 内 0 条');
+    const dbList = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
+    const scbList = scenariosRepo.listByChannelIdAndCategory(db, channels.scb_lu.id, 'extract-recon-id');
+    assert.strictEqual(dbList.length, 2, '事务回滚后 A 内 2 条仍在');
+    assert.strictEqual(scbList.length, 0, '事务回滚后 B 内 0 条');
   });
 
   test('targetChannelId 非数字 → throw', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
     assert.throws(
       () => scenariosRepo.transferScenarios(db, [id], 'not-a-number'),
       /targetChannelId 必须是正整数/
@@ -330,7 +330,7 @@ test.describe('transferScenarios', () => {
 
   test('targetChannelId <= 0 → throw', () => {
     const { id } = scenariosRepo.createScenario(db, makeC1Payload('s1', 1));
-    setScenarioChannel(id, channels.icbc_sh.id);
+    setScenarioChannel(id, channels.db_gb.id);
     assert.throws(
       () => scenariosRepo.transferScenarios(db, [id], 0),
       /targetChannelId 必须是正整数/
@@ -339,7 +339,7 @@ test.describe('transferScenarios', () => {
 
   test('scenarioIds 含非数字 → throw', () => {
     assert.throws(
-      () => scenariosRepo.transferScenarios(db, ['abc'], channels.icbc_sh.id),
+      () => scenariosRepo.transferScenarios(db, ['abc'], channels.db_gb.id),
       /scenario id 必须是正整数/
     );
   });
@@ -352,27 +352,27 @@ test.describe('transferScenarios', () => {
     const r = ensureScenariosNameUniqueByChannelId(db);
     assert.ok(['migrated', 'skipped', 'skipped-already-composite'].includes(r.status));
 
-    // setup: icbc_sh 有 name='对账场景' + cmb_bj 也有 name='对账场景'（v2.1.9 SR-FIX-1 后跨 channel 同名允许）
+    // setup: db_gb 有 name='对账场景' + scb_lu 也有 name='对账场景'（v2.1.9 SR-FIX-1 后跨 channel 同名允许）
     //   createScenario 不传 channel_id → DB 默认 NULL；用 setScenarioChannel UPDATE 设定（与 case 13 / R1 模式一致）
     const sA = scenariosRepo.createScenario(db, makeC1Payload('对账场景', 1));
-    setScenarioChannel(sA.id, channels.icbc_sh.id);
+    setScenarioChannel(sA.id, channels.db_gb.id);
     const sB = scenariosRepo.createScenario(db, makeC1Payload('对账场景', 1));
-    setScenarioChannel(sB.id, channels.cmb_bj.id);
+    setScenarioChannel(sB.id, channels.scb_lu.id);
 
-    // 把 cmb_bj 的「对账场景」transfer 到 icbc_sh → 撞 (icbc_sh.id, '对账场景') UNIQUE
+    // 把 scb_lu 的「对账场景」transfer 到 db_gb → 撞 (db_gb.id, '对账场景') UNIQUE
     assert.throws(
-      () => scenariosRepo.transferScenarios(db, [sB.id], channels.icbc_sh.id),
+      () => scenariosRepo.transferScenarios(db, [sB.id], channels.db_gb.id),
       /目标渠道已有同名场景/,
       '抛 friendly error 而不是原始 SQLite UNIQUE 错误'
     );
 
     // 事务回滚验证：双方仍各 1 条同名场景，channel_id 不变
-    const icbcRow = db.prepare('SELECT channel_id, name FROM scenarios WHERE id=?').get(sA.id);
-    const cmbRow = db.prepare('SELECT channel_id, name FROM scenarios WHERE id=?').get(sB.id);
-    assert.strictEqual(icbcRow.channel_id, channels.icbc_sh.id, '事务回滚后 sA 仍在 icbc_sh');
-    assert.strictEqual(cmbRow.channel_id, channels.cmb_bj.id, '事务回滚后 sB 仍在 cmb_bj');
-    assert.strictEqual(icbcRow.name, '对账场景');
-    assert.strictEqual(cmbRow.name, '对账场景');
+    const dbRow = db.prepare('SELECT channel_id, name FROM scenarios WHERE id=?').get(sA.id);
+    const scbRow = db.prepare('SELECT channel_id, name FROM scenarios WHERE id=?').get(sB.id);
+    assert.strictEqual(dbRow.channel_id, channels.db_gb.id, '事务回滚后 sA 仍在 db_gb');
+    assert.strictEqual(scbRow.channel_id, channels.scb_lu.id, '事务回滚后 sB 仍在 scb_lu');
+    assert.strictEqual(dbRow.name, '对账场景');
+    assert.strictEqual(scbRow.name, '对账场景');
   });
 });
 
@@ -454,15 +454,15 @@ test.describe('batchDelete', () => {
 //   - 传 channelId=N → INSERT 落 channel_id=N
 //   - 不传 / 非有限数字 → 兜底落 channel_id=1（通用），最小破坏面
 test.describe('F1 — createScenario 接受 channelId 入参（spec §16.3.2）', () => {
-  test('传 channelId=icbc_sh.id → INSERT 落 channel_id=icbc_sh.id', () => {
+  test('传 channelId=db_gb.id → INSERT 落 channel_id=db_gb.id', () => {
     const { id } = scenariosRepo.createScenario(db, Object.assign(
       makeC1Payload('s-with-channel', 1),
-      { channelId: channels.icbc_sh.id }
+      { channelId: channels.db_gb.id }
     ));
     const row = db.prepare('SELECT channel_id FROM scenarios WHERE id = ?').get(id);
-    assert.strictEqual(row.channel_id, channels.icbc_sh.id, '落对应 channel_id');
+    assert.strictEqual(row.channel_id, channels.db_gb.id, '落对应 channel_id');
     // 验证 dispatcher hot path 能匹配
-    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.icbc_sh.id, 'extract-recon-id');
+    const list = scenariosRepo.listByChannelIdAndCategory(db, channels.db_gb.id, 'extract-recon-id');
     assert.strictEqual(list.length, 1, 'listByChannelIdAndCategory 能查到');
     assert.strictEqual(list[0].id, id);
   });
@@ -491,33 +491,33 @@ test.describe('F1 — createScenario 接受 channelId 入参（spec §16.3.2）'
     assert.strictEqual(row.channel_id, 1, 'NaN channelId 兜底通用');
   });
 
-  test('channelId=cmb_bj.id 跨 channel 创建 → list 查通用应返空', () => {
+  test('channelId=scb_lu.id 跨 channel 创建 → list 查通用应返空', () => {
     scenariosRepo.createScenario(db, Object.assign(
-      makeC1Payload('s-cmb-only', 1),
-      { channelId: channels.cmb_bj.id }
+      makeC1Payload('s-scb-only', 1),
+      { channelId: channels.scb_lu.id }
     ));
     const generalList = scenariosRepo.listByChannelIdAndCategory(db, 1, 'extract-recon-id');
-    // 通用只有 setupDb seed 的 builtin 场景（无新建的 s-cmb-only）
-    assert.ok(!generalList.some((s) => s.name === 's-cmb-only'), '通用渠道不应见到 cmb_bj 专属场景');
-    const cmbList = scenariosRepo.listByChannelIdAndCategory(db, channels.cmb_bj.id, 'extract-recon-id');
-    assert.ok(cmbList.some((s) => s.name === 's-cmb-only'), 'cmb_bj 渠道应能查到');
+    // 通用只有 setupDb seed 的 builtin 场景（无新建的 s-scb-only）
+    assert.ok(!generalList.some((s) => s.name === 's-scb-only'), '通用渠道不应见到 scb_lu 专属场景');
+    const scbList = scenariosRepo.listByChannelIdAndCategory(db, channels.scb_lu.id, 'extract-recon-id');
+    assert.ok(scbList.some((s) => s.name === 's-scb-only'), 'scb_lu 渠道应能查到');
   });
 });
 
 // 2026-05-27 N5 fix（资金红线）：getScenario 必须返 channelId 字段
 // 防回归：dispatcher.groupScenariosByChannelId 依赖 scenario.channelId 切片；缺失会兜底
-// 到 1（通用）导致非通用渠道场景被错应用到其他渠道行（用户报告 BOSH-CN 行被 CITI-HK 场景命中）
+// 到 1（通用）导致非通用渠道场景被错应用到其他渠道行（用户报告：某渠道的行被另一渠道的场景命中；下面渠道名为虚构）
 test.describe('getScenario channelId 字段（N5 资金红线防回归）', () => {
   test('转移到非通用渠道后：getScenario 返回 channelId = 该渠道 id（不是兜底 1）', () => {
-    // 模拟生产路径：create（落通用 1）→ transferScenarios 搬到 CITI-HK
-    // 这是用户实际操作路径（UI 选 CITI-HK 渠道 → 「新增场景」实质创建 + 落 channel_id=NULL/1
+    // 模拟生产路径：create（落通用 1）→ transferScenarios 搬到 CITI-AU
+    // 这是用户实际操作路径（UI 选 CITI-AU 渠道 → 「新增场景」实质创建 + 落 channel_id=NULL/1
     //   → 通过 transferScenarios 落到目标渠道）
-    const ch = channelsRepo.createChannel(db, { name: 'CITI', ownerLocation: 'HK' });
-    const created = scenariosRepo.createScenario(db, makeC1Payload('citi-hk-scenario', 1));
+    const ch = channelsRepo.createChannel(db, { name: 'CITI', ownerLocation: 'AU' });
+    const created = scenariosRepo.createScenario(db, makeC1Payload('citi-au-scenario', 1));
     scenariosRepo.transferScenarios(db, [created.id], ch.id);
     const fetched = scenariosRepo.getScenario(db, created.id);
     assert.ok(fetched, 'getScenario 应返回对象');
-    assert.strictEqual(fetched.channelId, ch.id, `channelId 应为 ${ch.id}（CITI-HK），而非兜底 1（通用）— 若兜底则 dispatcher 错应用到通用`);
+    assert.strictEqual(fetched.channelId, ch.id, `channelId 应为 ${ch.id}（CITI-AU），而非兜底 1（通用）— 若兜底则 dispatcher 错应用到通用`);
   });
 
   test('通用渠道场景：getScenario 返回 channelId = 1', () => {
@@ -547,13 +547,13 @@ test.describe('listScenarios displayIndex 按渠道分组 1-based（N5 防回归
   test('多渠道：每个渠道 displayIndex 都从 1 开始（不是全表 1-N 跨渠道串号）', () => {
     const general = scenariosRepo.createScenario(db, makeC1Payload('g1', 3));
     scenariosRepo.createScenario(db, makeC1Payload('g2', 2));
-    const ch1 = channelsRepo.createChannel(db, { name: 'CITI', ownerLocation: 'HK' });
-    const ch2 = channelsRepo.createChannel(db, { name: 'BOSH', ownerLocation: 'CN' });
+    const ch1 = channelsRepo.createChannel(db, { name: 'CITI', ownerLocation: 'AU' });
+    const ch2 = channelsRepo.createChannel(db, { name: 'BNP', ownerLocation: 'FR' });
     const citi = scenariosRepo.createScenario(db, makeC1Payload('citi-1', 1));
     scenariosRepo.transferScenarios(db, [citi.id], ch1.id);
-    const bosh1 = scenariosRepo.createScenario(db, makeC1Payload('bosh-1', 2));
-    const bosh2 = scenariosRepo.createScenario(db, makeC1Payload('bosh-2', 1));
-    scenariosRepo.transferScenarios(db, [bosh1.id, bosh2.id], ch2.id);
+    const bnp1 = scenariosRepo.createScenario(db, makeC1Payload('bnp-1', 2));
+    const bnp2 = scenariosRepo.createScenario(db, makeC1Payload('bnp-2', 1));
+    scenariosRepo.transferScenarios(db, [bnp1.id, bnp2.id], ch2.id);
 
     const list = scenariosRepo.listScenarios(db);
     const byChannel = {};
@@ -564,9 +564,9 @@ test.describe('listScenarios displayIndex 按渠道分组 1-based（N5 防回归
 
     // 每个渠道内 displayIndex 都从 1 开始
     assert.strictEqual(byChannel[1][0].displayIndex, 1, '通用渠道第 1 个 displayIndex=1');
-    assert.strictEqual(byChannel[ch1.id][0].displayIndex, 1, 'CITI-HK 第 1 个 displayIndex=1（不是续 3 或 4）');
-    assert.strictEqual(byChannel[ch2.id][0].displayIndex, 1, 'BOSH-CN 第 1 个 displayIndex=1');
-    assert.strictEqual(byChannel[ch2.id][1].displayIndex, 2, 'BOSH-CN 第 2 个 displayIndex=2');
+    assert.strictEqual(byChannel[ch1.id][0].displayIndex, 1, 'CITI-AU 第 1 个 displayIndex=1（不是续 3 或 4）');
+    assert.strictEqual(byChannel[ch2.id][0].displayIndex, 1, 'BNP-FR 第 1 个 displayIndex=1');
+    assert.strictEqual(byChannel[ch2.id][1].displayIndex, 2, 'BNP-FR 第 2 个 displayIndex=2');
   });
 });
 
@@ -744,18 +744,18 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — R1/R2/R3 + UNIQUE migration', () 
     const s1 = scenariosRepo.createScenario(db, makeC1Payload('跨渠道场景', 1));
     assert.ok(s1.id);
 
-    // 第二条同名 → 转移到工商-上海
+    // 第二条同名 → 转移到DB-GB
     const s2 = scenariosRepo.createScenario(db, makeC1Payload('跨渠道场景-tmp', 1));
     // 直接 UPDATE 改 channel_id + name（绕开 createScenario 不支持 channel_id 的限制）
     db.prepare('UPDATE scenarios SET channel_id = ?, name = ? WHERE id = ?').run(
-      channels.icbc_sh.id, '跨渠道场景', s2.id
+      channels.db_gb.id, '跨渠道场景', s2.id
     );
 
     const all = scenariosRepo.listScenarios(db);
     const sameName = all.filter((s) => s.name === '跨渠道场景');
     assert.strictEqual(sameName.length, 2, '跨 channel 同名共 2 条全部落库');
     const channelIds = sameName.map((s) => s.channelId).sort();
-    assert.deepStrictEqual(channelIds, [1, channels.icbc_sh.id].sort(), '两条分别在通用 + 工商-上海');
+    assert.deepStrictEqual(channelIds, [1, channels.db_gb.id].sort(), '两条分别在通用 + DB-GB');
   });
 
   test('R3：findByChannelAndName 跨 channel 同名查询仅返回指定 channel 的记录', () => {
@@ -769,7 +769,7 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — R1/R2/R3 + UNIQUE migration', () 
 
     const s2 = scenariosRepo.createScenario(db, makeC1Payload('查询测试-tmp', 1));
     db.prepare('UPDATE scenarios SET channel_id = ?, name = ? WHERE id = ?').run(
-      channels.icbc_sh.id, '查询测试', s2.id
+      channels.db_gb.id, '查询测试', s2.id
     );
 
     // 查通用 → 返回 s1
@@ -778,15 +778,15 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — R1/R2/R3 + UNIQUE migration', () 
     assert.strictEqual(fromGeneral.id, s1.id);
     assert.strictEqual(fromGeneral.channelId, 1);
 
-    // 查 icbc-sh → 返回 s2
-    const fromIcbc = scenariosRepo.findByChannelAndName(db, channels.icbc_sh.id, '查询测试');
-    assert.ok(fromIcbc);
-    assert.strictEqual(fromIcbc.id, s2.id);
-    assert.strictEqual(fromIcbc.channelId, channels.icbc_sh.id);
+    // 查 db-sh → 返回 s2
+    const fromDb = scenariosRepo.findByChannelAndName(db, channels.db_gb.id, '查询测试');
+    assert.ok(fromDb);
+    assert.strictEqual(fromDb.id, s2.id);
+    assert.strictEqual(fromDb.channelId, channels.db_gb.id);
 
-    // 查招商-北京（无此场景）→ null
-    const fromCmb = scenariosRepo.findByChannelAndName(db, channels.cmb_bj.id, '查询测试');
-    assert.strictEqual(fromCmb, null);
+    // 查SCB-LU（无此场景）→ null
+    const fromScb = scenariosRepo.findByChannelAndName(db, channels.scb_lu.id, '查询测试');
+    assert.strictEqual(fromScb, null);
 
     // 参数校验
     assert.throws(() => scenariosRepo.findByChannelAndName(db, 'abc', '查询测试'),

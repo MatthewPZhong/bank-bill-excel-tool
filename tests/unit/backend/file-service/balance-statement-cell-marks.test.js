@@ -89,10 +89,10 @@ test('网页表格 .xls：字符引用、未声明 UTF-8 编码时的非英文�
   assert.equal(reference.account, 'A&#x4e2d;B');
   assert.deepEqual(reference.accountMark, { unknownValue: '网页表格中的字符引用（&#…; 等）无法确认原值' });
   // 没有声明编码：Excel 按系统编码（中文 Windows 为 GBK）打开，同样无法确认
-  const undeclared = read('undeclared', page('', Buffer.from('中行', 'utf8')));
+  const undeclared = read('undeclared', page('', Buffer.from('账户', 'utf8')));
   assert.equal(undeclared.accountMark && undeclared.accountMark.unknownValue, '网页表格没有声明 UTF-8 编码，含中文等非英文字符的单元格编码无法确认');
-  const utf8 = read('utf8', page('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">', Buffer.from('中行', 'utf8')));
-  assert.equal(utf8.account, '中行');
+  const utf8 = read('utf8', page('<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">', Buffer.from('账户', 'utf8')));
+  assert.equal(utf8.account, '账户');
   assert.equal(utf8.accountMark, undefined);
 });
 

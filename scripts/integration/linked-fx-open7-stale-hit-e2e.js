@@ -54,7 +54,7 @@ function bank(overrides = {}) {
     'Credit Amount': 0,
     'Debit Amount': 100,
     Channel: 'CH',
-    '地区': 'HK',
+    '地区': 'AU',
     BillDate: '2026-06-01',
     ReconciliationId: 'RECON-1',
     ChannelOrderNo: '',

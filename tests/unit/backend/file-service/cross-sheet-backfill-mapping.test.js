@@ -455,7 +455,7 @@ test('ISO 日期按原文换算：按字面的年月日时分秒（时区后缀�
   const { isoTextToSerial } = require('../../../../src/backend/file-service/readers');
   assert.equal(isoTextToSerial('2026-09-25', true), 44828);
   assert.equal(isoTextToSerial('2026-09-25T12:00:00Z', true), 44828.5);
-  assert.equal(isoTextToSerial('2026-09-26T06:00:00+08:00', true), 44829.25);
+  assert.equal(isoTextToSerial('2026-09-26T06:00:00-08:00', true), 44829.25);
   assert.equal(isoTextToSerial('2026-09-25'), 46290);
   assert.equal(isoTextToSerial('2026-09-26T15:00:00Z'), 46291.625);
   assert.equal(isoTextToSerial('1900-01-01'), 1, '1900-03-01 之前沿用 Excel 的 1900 序号');
@@ -1641,7 +1641,7 @@ test('xlsx 的 ISO 日期单元格（t="d"）按整串校验：日期后另有�
     '2026-09-25T12:30:00+02:60', '2026-09-25T12:30:00+99:99', '2026-09-25T12:30:00+24:00']) {
     assert.throws(await build(broken), (error) => /账单日期存在无效值/.test(error.message) && error.message.includes(`「${broken}」`), broken);
   }
-  for (const valid of ['2026-09-25T12:30:00Z', '2026-09-25T12:30:00+08:00', '2026-09-25', '2026-09-25T12:30:00-0830',
+  for (const valid of ['2026-09-25T12:30:00Z', '2026-09-25T12:30:00-08:00', '2026-09-25', '2026-09-25T12:30:00-0830',
     '2026-09-25T12:30:00+23:59', '2026-09-25T23:59:59-12']) {
     assert.equal((await build(valid))()[1][0], '2026-09-25', valid);
   }

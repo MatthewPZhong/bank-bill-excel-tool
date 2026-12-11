@@ -415,17 +415,17 @@ test.describe('classifyRows', () => {
 
 test.describe('buildOutputRow', () => {
   test('business 子模式 — 15 列含 SubBizType', () => {
-    const src = { BillDate: '2026-05-22', Bank: 'ICBC', Amount: '100', SubBizType: 'X' };
+    const src = { BillDate: '2026-05-22', Bank: 'DB', Amount: '100', SubBizType: 'X' };
     const out = buildOutputRow(src, { OrderId: 'O-001' }, 'business');
     assert.equal(out.BillDate, '2026-05-22');
-    assert.equal(out.Bank, 'ICBC');
+    assert.equal(out.Bank, 'DB');
     assert.equal(out.Amount, '100');
     assert.equal(out.OrderId, 'O-001'); // override 生效
     assert.equal(out.SubBizType, 'X'); // 15 列含
   });
 
   test('gateway 子模式 — 14 列不含 SubBizType', () => {
-    const src = { BillDate: '2026-05-22', Bank: 'ICBC', SubBizType: 'X' };
+    const src = { BillDate: '2026-05-22', Bank: 'DB', SubBizType: 'X' };
     const out = buildOutputRow(src, {}, 'gateway');
     assert.equal(out.BillDate, '2026-05-22');
     assert.equal('SubBizType' in out, false, 'gateway 模式不含 SubBizType 列');

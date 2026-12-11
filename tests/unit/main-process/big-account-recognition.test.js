@@ -13,7 +13,7 @@ test.describe('resolveRecognizedBigAccount', () => {
       extractedMerchantId: '',
       maintainedBigAccounts: [{ merchantId: 'B002', currencies: ['USD'] }],
       sourceFileName: 'bank.xlsx',
-      templateName: 'DBS-HK'
+      templateName: 'DBS-AU'
     });
 
     assert.equal(result.status, 'failed');
@@ -27,7 +27,7 @@ test.describe('resolveRecognizedBigAccount', () => {
       extractedMerchantId: 'A001',
       maintainedBigAccounts: [{ merchantId: 'B002', currencies: ['USD'] }],
       sourceFileName: 'bank.xlsx',
-      templateName: 'DBS-HK'
+      templateName: 'DBS-AU'
     });
 
     assert.equal(result.status, 'failed');

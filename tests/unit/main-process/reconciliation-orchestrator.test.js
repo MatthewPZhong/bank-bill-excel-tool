@@ -51,8 +51,8 @@ function makeBankRow(overrides = {}) {
     PairKey: overrides.PairKey ?? '',
     // 剔除模板 C~O 拷贝校验用（给几个非空值便于断言拷贝）
     ValueDate: overrides.ValueDate ?? '2026-06-02',
-    Channel: overrides.Channel ?? '工商',
-    地区: overrides['地区'] ?? '上海',
+    Channel: overrides.Channel ?? 'DB',
+    地区: overrides['地区'] ?? 'GB',
     'Transaction Description2': undefined,
     'Extra Information': overrides['Extra Information'] ?? 'extra-x',
     'Payment Detail': overrides['Payment Detail'] ?? 'pay-x'

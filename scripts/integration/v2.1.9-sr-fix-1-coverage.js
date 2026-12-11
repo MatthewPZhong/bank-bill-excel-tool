@@ -135,13 +135,13 @@ async function run() {
   // Case A — C3 真实 44 列 fixture 1v1 红线（spec §16.2 不变量 #1）
   //   目标：dispatcher per-channel batch 在真实银行字段 fixture 下 3 行同金额 bank
   //         严格各拿 1 条 gw Reference（不共费、不漏）。
-  //   构造：通用渠道（id=1，N5 内置）+ 工商-上海（id=2，测试新建）
-  //         工商-上海 下挂 1 个 C3（reconFields Amount + MerchantId + Channel + Currency 严格匹配；
+  //   构造：通用渠道（id=1，N5 内置）+ DB-GB（id=2，测试新建）
+  //         DB-GB 下挂 1 个 C3（reconFields Amount + MerchantId + Channel + Currency 严格匹配；
   //         assign Reference→ReconciliationId）
-  //   bankRows: 3 行 Channel=工商, 地区=上海, MerchantId=M001, Currency=CNY, Credit Amount=100
-  //   gwRows:   3 行 Amount=100, MerchantId=M001, Channel=工商, Currency=CNY, Reference 各不同 (A/B/C)
+  //   bankRows: 3 行 Channel=DB, 地区=GB, MerchantId=M001, Currency=CNY, Credit Amount=100
+  //   gwRows:   3 行 Amount=100, MerchantId=M001, Channel=DB, Currency=CNY, Reference 各不同 (A/B/C)
   //   断言：modifiedRows=3 + 3 行 ReconciliationId 排序 sort 后 === [REF-A, REF-B, REF-C]
-  //         每行 _hitChannelId === 2（专属工商-上海），且严格 1v1，不共费
+  //         每行 _hitChannelId === 2（专属DB-GB），且严格 1v1，不共费
   // ============================================================
   {
     const tmpdir = setupTmpDir('sr-fix-1-caseA-');
@@ -155,15 +155,15 @@ async function run() {
       const n5 = migrations.ensureSchemaV2_1_9_N5(db, (label) => createBackup(db, label, backupDir));
       assertEq(n5.status, 'migrated', 'CaseA.N5 migration status=migrated');
 
-      // 建工商-上海专属渠道 (id 大概率=2)
-      const gsChan = channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' });
-      assertTrue(gsChan && gsChan.id > 1, `CaseA.工商-上海 渠道创建 (id=${gsChan && gsChan.id})`);
+      // 建DB-GB专属渠道 (id 大概率=2)
+      const gsChan = channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' });
+      assertTrue(gsChan && gsChan.id > 1, `CaseA.DB-GB 渠道创建 (id=${gsChan && gsChan.id})`);
 
       // 插 1 条专属 C3 场景：reconFields = Amount + MerchantId + Channel + Currency；assign Reference→ReconciliationId
       //   注意：gw 侧字段是 gw 行任意 column 名（Reference / Amount / MerchantId / Channel / Currency）
       //         bank 侧字段必须是 BANK_STATEMENT_FIELDS 列出的 44 列之一（Credit Amount / MerchantId / Channel / Currency）
       const c3Id = insertC3Scenario(db, {
-        name: 'GS-SH-C3-真实1v1',
+        name: 'DB-GB-C3-真实1v1',
         priority: 2,
         channelId: gsChan.id,
         reconFields: [
@@ -183,18 +183,18 @@ async function run() {
 
       // 构造 3 行真实 44 列银行行 — 同 Channel + 地区 + MerchantId + Currency + 金额
       const bankRows = [
-        buildBankRow('R1', { Channel: '工商', 地区: '上海', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
-        buildBankRow('R2', { Channel: '工商', 地区: '上海', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
-        buildBankRow('R3', { Channel: '工商', 地区: '上海', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
+        buildBankRow('R1', { Channel: 'DB', 地区: 'GB', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
+        buildBankRow('R2', { Channel: 'DB', 地区: 'GB', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
+        buildBankRow('R3', { Channel: 'DB', 地区: 'GB', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100 }),
       ];
       // 验证 buildBankRow 真填了 44 列
       assertEq(Object.keys(bankRows[0]).length, BANK_STATEMENT_FIELDS.length + 1, 'CaseA.bankRow 含 44 列 + _rowId');
 
       // 构造 3 行 gw 行：金额/MerchantId/Channel/Currency 完全相同，Reference 各不同
       const gwRows = [
-        { Amount: 100, MerchantId: 'M001', Channel: '工商', Currency: 'CNY', Reference: 'REF-A' },
-        { Amount: 100, MerchantId: 'M001', Channel: '工商', Currency: 'CNY', Reference: 'REF-B' },
-        { Amount: 100, MerchantId: 'M001', Channel: '工商', Currency: 'CNY', Reference: 'REF-C' },
+        { Amount: 100, MerchantId: 'M001', Channel: 'DB', Currency: 'CNY', Reference: 'REF-A' },
+        { Amount: 100, MerchantId: 'M001', Channel: 'DB', Currency: 'CNY', Reference: 'REF-B' },
+        { Amount: 100, MerchantId: 'M001', Channel: 'DB', Currency: 'CNY', Reference: 'REF-C' },
       ];
 
       // 跑 dispatcher 双维路径（deps 必传 channelsRepo + db）
@@ -208,9 +208,9 @@ async function run() {
       const reconIds = result.modifiedRows.map((r) => r.ReconciliationId).sort();
       assertEq(reconIds, ['REF-A', 'REF-B', 'REF-C'], 'CaseA.3 行 ReconciliationId 严格 1v1 = [REF-A, REF-B, REF-C]');
 
-      // 每行 _hitChannelId === gsChan.id（专属工商-上海命中，非通用兜底）
+      // 每行 _hitChannelId === gsChan.id（专属DB-GB命中，非通用兜底）
       result.modifiedRows.forEach((r, idx) => {
-        assertEq(r._hitChannelId, gsChan.id, `CaseA.modifiedRows[${idx}]._hitChannelId=工商-上海 id`);
+        assertEq(r._hitChannelId, gsChan.id, `CaseA.modifiedRows[${idx}]._hitChannelId=DB-GB id`);
         assertEq(r._matchStatus, '命中', `CaseA.modifiedRows[${idx}]._matchStatus=命中`);
         assertEq(r._fallbackChannelId, null, `CaseA.modifiedRows[${idx}]._fallbackChannelId=null（专属命中无 fallback）`);
         assertEq(r._hitScenarioId, c3Id, `CaseA.modifiedRows[${idx}]._hitScenarioId=本次 C3 id`);
@@ -434,9 +434,9 @@ async function run() {
         /在该渠道下已存在/
       );
 
-      // 1.3 建工商-上海渠道
-      const gsChan = channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' });
-      assertTrue(gsChan && gsChan.id > 1, `CaseC.1.3 工商-上海 建立 (id=${gsChan.id})`);
+      // 1.3 建DB-GB渠道
+      const gsChan = channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' });
+      assertTrue(gsChan && gsChan.id > 1, `CaseC.1.3 DB-GB 建立 (id=${gsChan.id})`);
 
       // 1.4 跨 channel 同名场景 — F1 后直接 createScenario(channelId=gsChan.id) 即可
       //     spec §6.3.2 + D39：复合 UNIQUE (channel_id, name) 允许跨渠道同名
@@ -457,7 +457,7 @@ async function run() {
       const sameName = all.filter((s) => s.name === '对账场景');
       assertEq(sameName.length, 2, 'CaseC.1.5 跨 channel 同名 对账场景 存在 2 条');
       const channelIds = sameName.map((s) => s.channelId).sort();
-      assertEq(channelIds, [1, gsChan.id].sort(), 'CaseC.1.5 跨 channel 同名 channelId 不同（[1, 工商-上海id]）');
+      assertEq(channelIds, [1, gsChan.id].sort(), 'CaseC.1.5 跨 channel 同名 channelId 不同（[1, DB-GBid]）');
 
       // 1.6 findByChannelAndName 跨 channel 同名查询仅返指定 channel 的记录（spec §16.3 R3）
       const findGeneral = scenariosRepo.findByChannelAndName(db, 1, '对账场景');
@@ -465,7 +465,7 @@ async function run() {
         `CaseC.1.6 findByChannelAndName(1, '对账场景') 返通用记录 (id=${createRes1.id})`);
       const findGs = scenariosRepo.findByChannelAndName(db, gsChan.id, '对账场景');
       assertTrue(findGs && findGs.id === createRes2.id,
-        `CaseC.1.6 findByChannelAndName(${gsChan.id}, '对账场景') 返工商-上海记录 (id=${createRes2.id})`);
+        `CaseC.1.6 findByChannelAndName(${gsChan.id}, '对账场景') 返DB-GB记录 (id=${createRes2.id})`);
       assertTrue(findGeneral.id !== findGs.id, 'CaseC.1.6 跨 channel 查询返回不同 id');
 
       // 测试 2：bundle-io serialize + parse + detectBundleType（N7 生产路径契约）
@@ -549,8 +549,8 @@ async function run() {
   // Case D — D16=b writer 列 label 实际渲染（spec §5.2 + §16.5）
   //   验证 writeScenarioHitRows 把 _hitChannelId 反查 channels label 写入「匹配渠道」列。
   //   3 条 modifiedRows：
-  //     row A：_hitChannelId=2（工商-上海，专属命中）→ 期望 '工商-上海'
-  //     row B：_hitChannelId=1（通用兜底）+ _hitChannelKey='招商-北京'（行未匹配渠道但通用命中）→ 期望 '通用'
+  //     row A：_hitChannelId=2（DB-GB，专属命中）→ 期望 'DB-GB'
+  //     row B：_hitChannelId=1（通用兜底）+ _hitChannelKey='SCB-LU'（行未匹配渠道但通用命中）→ 期望 '通用'
   //     row C：_hitChannelId=1（通用本身命中）+ _hitChannelKey='通用' → 期望 '通用'
   //   兼容性：opts.channels 不传 → 「匹配渠道」回退 row._hitChannelKey（老 caller / D16=a 兼容路径）
   // ============================================================
@@ -561,7 +561,7 @@ async function run() {
       // 准备 channels Array（与生产 listChannels 输出结构一致，含 label）
       const channels = [
         { id: 1, name: '通用',     ownerLocation: '通用', isBuiltin: true,  sortOrder: 0, label: '通用' },
-        { id: 2, name: '工商',     ownerLocation: '上海', isBuiltin: false, sortOrder: 1, label: '工商-上海' },
+        { id: 2, name: 'DB',     ownerLocation: 'GB', isBuiltin: false, sortOrder: 1, label: 'DB-GB' },
       ];
 
       // 构造 3 条 modifiedRows（模拟 dispatcher 输出 metadata）
@@ -571,19 +571,19 @@ async function run() {
 
       const rowA = Object.assign({}, baseRow, {
         _rowId: 'A',
-        Channel: '工商', 地区: '上海', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100,
+        Channel: 'DB', 地区: 'GB', MerchantId: 'M001', Currency: 'CNY', 'Credit Amount': 100,
         _hitChannelId: 2,
-        _hitChannelKey: '工商-上海',
+        _hitChannelKey: 'DB-GB',
         _matchStatus: '命中',
         _hitScenarioId: 10,
         _hitScenarioDisplayIndex: 1,
-        _hitScenarioName: '工行 C3',
+        _hitScenarioName: 'DB C3',
       });
       const rowB = Object.assign({}, baseRow, {
         _rowId: 'B',
-        Channel: '招商', 地区: '北京', MerchantId: 'M002', Currency: 'CNY', 'Credit Amount': 200,
+        Channel: 'SCB', 地区: 'LU', MerchantId: 'M002', Currency: 'CNY', 'Credit Amount': 200,
         _hitChannelId: 1,
-        _hitChannelKey: '招商-北京',
+        _hitChannelKey: 'SCB-LU',
         _matchStatus: '兜底',
         _hitScenarioId: 20,
         _hitScenarioDisplayIndex: 1,
@@ -635,11 +635,11 @@ async function run() {
       const lastBase = BANK_STATEMENT_FIELDS.length;
       // 行 A（sheet row 2）
       const row2 = sheet.getRow(2);
-      assertEq(row2.getCell(lastBase + 1).value, '工商-上海', 'CaseD.行A 匹配渠道=工商-上海（_hitChannelId=2 反查）');
+      assertEq(row2.getCell(lastBase + 1).value, 'DB-GB', 'CaseD.行A 匹配渠道=DB-GB（_hitChannelId=2 反查）');
       assertEq(row2.getCell(lastBase + 2).value, '命中', 'CaseD.行A 匹配状态=命中');
-      assertEq(row2.getCell(lastBase + 3).value, '[1] 工行 C3', 'CaseD.行A 命中场景=[1] 工行 C3');
+      assertEq(row2.getCell(lastBase + 3).value, '[1] DB C3', 'CaseD.行A 命中场景=[1] DB C3');
 
-      // 行 B（sheet row 3）— 兜底命中通用：匹配渠道写'通用'（不是原 _hitChannelKey '招商-北京'）
+      // 行 B（sheet row 3）— 兜底命中通用：匹配渠道写'通用'（不是原 _hitChannelKey 'SCB-LU'）
       const row3 = sheet.getRow(3);
       assertEq(row3.getCell(lastBase + 1).value, '通用', 'CaseD.行B 匹配渠道=通用（_hitChannelId=1 反查 label）');
       assertEq(row3.getCell(lastBase + 2).value, '兜底', 'CaseD.行B 匹配状态=兜底');
@@ -669,12 +669,12 @@ async function run() {
       const wb2 = new ExcelJS.Workbook();
       await wb2.xlsx.readFile(wr2.filePath);
       const sheet2 = wb2.getWorksheet(REPORT_SHEET_NAME);
-      // 行 A 回退到 _hitChannelKey='工商-上海'（与 channels label 一致，但走的是回退路径）
-      assertEq(sheet2.getRow(2).getCell(lastBase + 1).value, '工商-上海',
-        'CaseD.compat 行A 匹配渠道=_hitChannelKey 回退（工商-上海）');
-      // 行 B 回退到 _hitChannelKey='招商-北京'（与 D16=b 反查 '通用' 不同 — 验证回退路径生效）
-      assertEq(sheet2.getRow(3).getCell(lastBase + 1).value, '招商-北京',
-        'CaseD.compat 行B 匹配渠道=_hitChannelKey 回退（招商-北京，非通用 label）');
+      // 行 A 回退到 _hitChannelKey='DB-GB'（与 channels label 一致，但走的是回退路径）
+      assertEq(sheet2.getRow(2).getCell(lastBase + 1).value, 'DB-GB',
+        'CaseD.compat 行A 匹配渠道=_hitChannelKey 回退（DB-GB）');
+      // 行 B 回退到 _hitChannelKey='SCB-LU'（与 D16=b 反查 '通用' 不同 — 验证回退路径生效）
+      assertEq(sheet2.getRow(3).getCell(lastBase + 1).value, 'SCB-LU',
+        'CaseD.compat 行B 匹配渠道=_hitChannelKey 回退（SCB-LU，非通用 label）');
       // 行 C 回退到 _hitChannelKey='通用'
       assertEq(sheet2.getRow(4).getCell(lastBase + 1).value, '通用',
         'CaseD.compat 行C 匹配渠道=_hitChannelKey 回退（通用）');
@@ -690,8 +690,8 @@ async function run() {
   //   在 dispatcher 永远不命中（v2.1.9 N5 核心功能完全失效）
   //
   //   测试覆盖：
-  //     E.1 createScenario(channelId=工商-上海.id) → listByChannelIdAndCategory 返 1 条
-  //         + runAllScenarios 调度命中工商-上海 行（_hitChannelId=工商-上海 id）
+  //     E.1 createScenario(channelId=DB-GB.id) → listByChannelIdAndCategory 返 1 条
+  //         + runAllScenarios 调度命中DB-GB 行（_hitChannelId=DB-GB id）
   //     E.2 createScenario(不传 channelId)（兜底通用 id=1）→ 行未 matched 任何 channel
   //         走兜底路径命中通用场景（验证 F1 兜底链路 - 不破坏未 matched 兜底）
   // ============================================================
@@ -707,15 +707,15 @@ async function run() {
       migrations.ensureSchemaV2_1_9_N5(db, (label) => createBackup(db, label, backupDir));
       migrations.ensureScenariosNameUniqueByChannelId(db, (label) => createBackup(db, label, backupDir));
 
-      // E.1：建工商-上海渠道 → createScenario(channelId=gsChan.id) → 验证 list + dispatcher 命中
-      const gsChan = channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' });
-      assertTrue(gsChan && gsChan.id > 1, `CaseE.1.0 工商-上海建立 (id=${gsChan.id})`);
+      // E.1：建DB-GB渠道 → createScenario(channelId=gsChan.id) → 验证 list + dispatcher 命中
+      const gsChan = channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' });
+      assertTrue(gsChan && gsChan.id > 1, `CaseE.1.0 DB-GB建立 (id=${gsChan.id})`);
 
       // F1 修订：createScenario 直接接受 channelId 入参（不再需要 transferScenarios 二次 UPDATE）
-      //   插一个 C1 (extract-recon-id) 场景，仅工商-上海 enabled
+      //   插一个 C1 (extract-recon-id) 场景，仅DB-GB enabled
       const c1Res = scenariosRepo.createScenario(db, {
         category: 'extract-recon-id',
-        name: 'GS-SH-C1-extract',
+        name: 'DB-GB-C1-extract',
         priority: 2,
         enabled: true,
         config: {
@@ -736,9 +736,9 @@ async function run() {
       const matchGs = listByGs.filter((s) => s.id === c1Res.id);
       assertEq(matchGs.length, 1, 'CaseE.1.3 listByChannelIdAndCategory(gsChan.id) 返本场景 1 条');
 
-      // 跑 dispatcher：bankRow Channel=工商, 地区=上海 → 匹配工商-上海 → 阶段 A 命中 C1
+      // 跑 dispatcher：bankRow Channel=DB, 地区=GB → 匹配DB-GB → 阶段 A 命中 C1
       const bankRow = buildBankRow('R1', {
-        Channel: '工商', 地区: '上海', MerchantId: 'M001', Currency: 'CNY', CustomerRef: 'AFT123456789',
+        Channel: 'DB', 地区: 'GB', MerchantId: 'M001', Currency: 'CNY', CustomerRef: 'AFT123456789',
       });
       const scenariosForDispatch = loadEnabledScenariosWithChannel(db);
       const dispatchResult = runAllScenarios([bankRow], null, scenariosForDispatch, { channelsRepo, db });
@@ -769,9 +769,9 @@ async function run() {
       const dbRowGeneral = db.prepare('SELECT channel_id FROM scenarios WHERE id=?').get(c1GeneralRes.id);
       assertEq(dbRowGeneral.channel_id, 1, 'CaseE.2.1 不传 channelId → 兜底落 channel_id=1（通用）');
 
-      // 构造未 matched 渠道的 bank 行（招商-广州 不在 channels 表）
+      // 构造未 matched 渠道的 bank 行（SCB-NZ 不在 channels 表）
       const bankRowGeneral = buildBankRow('R2', {
-        Channel: '招商', 地区: '广州', MerchantId: 'M999', Currency: 'USD', CustomerRef: 'GENFB-001',
+        Channel: 'SCB', 地区: 'NZ', MerchantId: 'M999', Currency: 'USD', CustomerRef: 'GENFB-001',
       });
       const dispatchResultGeneral = runAllScenarios([bankRowGeneral], null, loadEnabledScenariosWithChannel(db), { channelsRepo, db });
       const hitGeneralRow = dispatchResultGeneral.modifiedRows.find((r) => r._hitScenarioId === c1GeneralRes.id);
@@ -794,8 +794,8 @@ async function run() {
   //
   //   覆盖矩阵：
   //     F.0 sanity — scenariosRepo + findByChannelAndName 直查（round 2 既有底层验证保留）
-  //     F.1 核心 — 通用「对账场景」存在 + bundle 导入工商-上海「对账场景」→ importedCount=1 +
-  //                工商-上海 channel_id 正确 + 通用渠道场景不变（round 3 主要 bug 修复路径）
+  //     F.1 核心 — 通用「对账场景」存在 + bundle 导入DB-GB「对账场景」→ importedCount=1 +
+  //                DB-GB channel_id 正确 + 通用渠道场景不变（round 3 主要 bug 修复路径）
   //     F.2 反证 — bundle 导入到通用渠道 + 通用已有同名 → findByChannelAndName 跳过 +
   //                conflicts+1 + importedCount=0
   //     F.3 缺失渠道 + confirmCreateMissingChannels=false → 整 channel 跳过（conflicts reason=channel-missing）
@@ -837,14 +837,14 @@ async function run() {
       });
       assertTrue(sGeneral && sGeneral.id > 0, 'CaseF.0.1 通用渠道「对账场景」创建成功');
 
-      // 建工商-上海渠道
-      const gsChan = channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' });
-      assertTrue(gsChan && gsChan.id > 1, `CaseF.0.2 工商-上海渠道建立 (id=${gsChan.id})`);
+      // 建DB-GB渠道
+      const gsChan = channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' });
+      assertTrue(gsChan && gsChan.id > 1, `CaseF.0.2 DB-GB渠道建立 (id=${gsChan.id})`);
 
-      // findByChannelAndName(gsChan.id, '对账场景') 应返 null（工商-上海下没有同名）
+      // findByChannelAndName(gsChan.id, '对账场景') 应返 null（DB-GB下没有同名）
       const existingInGs = scenariosRepo.findByChannelAndName(db, gsChan.id, '对账场景');
       assertEq(existingInGs, null,
-        'CaseF.0.3 工商-上海无「对账场景」→ findByChannelAndName 返 null（channel 内查重）');
+        'CaseF.0.3 DB-GB无「对账场景」→ findByChannelAndName 返 null（channel 内查重）');
 
       // 反证：通用渠道下查「对账场景」应返 sGeneral
       const existingInGeneral = scenariosRepo.findByChannelAndName(db, 1, '对账场景');
@@ -857,7 +857,7 @@ async function run() {
     }
   }
 
-  // F.1 — round 3 主要 bug 路径：通用已有「对账场景」+ bundle 导入工商-上海「对账场景」
+  // F.1 — round 3 主要 bug 路径：通用已有「对账场景」+ bundle 导入DB-GB「对账场景」
   //   round 2 决策（保留 INSERT + UPDATE 两步走）+ F1 让 createScenario 默认 channel_id=1
   //   → INSERT 撞通用 UNIQUE → friendly error → UPDATE 永远到不了 → importedCount=0（bug）
   //   round 3 修复（createScenario 直接传 channelId + 删 UPDATE）→ importedCount=1
@@ -872,7 +872,7 @@ async function run() {
       migrations.ensureSchemaV2_1_9_N5(db, (label) => createBackup(db, label, backupDir));
       migrations.ensureScenariosNameUniqueByChannelId(db, (label) => createBackup(db, label, backupDir));
 
-      // 前置：通用渠道已有「对账场景」+ 建工商-上海渠道
+      // 前置：通用渠道已有「对账场景」+ 建DB-GB渠道
       const sGeneral = scenariosRepo.createScenario(db, {
         category: 'extract-recon-id',
         name: '对账场景',
@@ -881,16 +881,16 @@ async function run() {
         config: { conditions: [{ field: 'X', op: '等于', value: 'A' }], extractByOtherField: { field: 'X' } },
         channelId: 1,
       });
-      const gsChan = channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' });
+      const gsChan = channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' });
 
-      // 构造 bundle：channels=[{ name:工商, ownerLocation:上海, isBuiltin:0, scenarios:[{ name:对账场景 }] }]
+      // 构造 bundle：channels=[{ name:DB, ownerLocation:GB, isBuiltin:0, scenarios:[{ name:对账场景 }] }]
       const bundle = {
         scenarioBundleVersion: 1,
         appVersion: '2.1.9-test',
         channels: [
           {
-            name: '工商',
-            ownerLocation: '上海',
+            name: 'DB',
+            ownerLocation: 'GB',
             isBuiltin: 0,
             scenarios: [
               {
@@ -911,12 +911,12 @@ async function run() {
       // 关键断言：F1+F2 协同修复后核心断言
       assertEq(result.importedCount, 1, 'CaseF.1.1 importedCount=1（round 2 bug 时此处=0 或抛错）');
       assertEq(result.conflicts, [], 'CaseF.1.1 conflicts=[]（无冲突）');
-      assertEq(result.createdChannels, [], 'CaseF.1.1 createdChannels=[]（工商-上海前置已建）');
+      assertEq(result.createdChannels, [], 'CaseF.1.1 createdChannels=[]（DB-GB前置已建）');
 
-      // 工商-上海下「对账场景」存在 + channel_id 正确
+      // DB-GB下「对账场景」存在 + channel_id 正确
       const gsScenario = scenariosRepo.findByChannelAndName(db, gsChan.id, '对账场景');
-      assertTrue(gsScenario && gsScenario.id > 0, 'CaseF.1.2 工商-上海「对账场景」已落库');
-      assertEq(gsScenario.channelId, gsChan.id, 'CaseF.1.2 工商-上海「对账场景」channel_id=gsChan.id');
+      assertTrue(gsScenario && gsScenario.id > 0, 'CaseF.1.2 DB-GB「对账场景」已落库');
+      assertEq(gsScenario.channelId, gsChan.id, 'CaseF.1.2 DB-GB「对账场景」channel_id=gsChan.id');
 
       // 通用渠道原「对账场景」不变（不被破坏）
       const generalScenario = scenariosRepo.findByChannelAndName(db, 1, '对账场景');
@@ -924,12 +924,12 @@ async function run() {
         'CaseF.1.3 通用渠道原「对账场景」未被破坏');
       assertEq(generalScenario.channelId, 1, 'CaseF.1.3 通用「对账场景」channel_id 仍 = 1');
 
-      // 库内现有 2 条「对账场景」（通用 1 条 + 工商-上海 1 条）
+      // 库内现有 2 条「对账场景」（通用 1 条 + DB-GB 1 条）
       const all = db.prepare('SELECT id, channel_id, name FROM scenarios WHERE name=?').all('对账场景');
       assertEq(all.length, 2, 'CaseF.1.4 库内有 2 条「对账场景」（跨渠道同名）');
       const channelIds = all.map((r) => r.channel_id).sort((a, b) => a - b);
       assertEq(channelIds, [1, gsChan.id].sort((a, b) => a - b),
-        'CaseF.1.4 两条分别在通用 + 工商-上海');
+        'CaseF.1.4 两条分别在通用 + DB-GB');
 
       try { db.close(); } catch (_) {}
     } finally {
@@ -1013,26 +1013,26 @@ async function run() {
       migrations.ensureSchemaV2_1_9_N5(db, (label) => createBackup(db, label, backupDir));
       migrations.ensureScenariosNameUniqueByChannelId(db, (label) => createBackup(db, label, backupDir));
 
-      // 库内无招商-深圳渠道；bundle 含此渠道下 2 个 scenarios
+      // 库内无SCB-SG渠道；bundle 含此渠道下 2 个 scenarios
       const bundle = {
         scenarioBundleVersion: 1,
         appVersion: '2.1.9-test',
         channels: [
           {
-            name: '招商',
-            ownerLocation: '深圳',
+            name: 'SCB',
+            ownerLocation: 'SG',
             isBuiltin: 0,
             scenarios: [
               {
                 category: 'extract-recon-id',
-                name: '招商对账场景-1',
+                name: 'SCB对账场景-1',
                 sortOrder: 0,
                 enabled: 1,
                 configJson: { conditions: [{ field: 'X', op: '等于', value: 'A' }], extractByOtherField: { field: 'X' } },
               },
               {
                 category: 'extract-recon-id',
-                name: '招商对账场景-2',
+                name: 'SCB对账场景-2',
                 sortOrder: 1,
                 enabled: 1,
                 configJson: { conditions: [{ field: 'X', op: '等于', value: 'B' }], extractByOtherField: { field: 'X' } },
@@ -1049,16 +1049,16 @@ async function run() {
       assertEq(result.conflicts.length, 2, 'CaseF.3.1 conflicts.length=2（2 个 scenarios 全跳）');
       result.conflicts.forEach((c, idx) => {
         assertEq(c.reason, 'channel-missing', `CaseF.3.2 conflicts[${idx}].reason=channel-missing`);
-        assertEq(c.channel, '招商-深圳', `CaseF.3.2 conflicts[${idx}].channel=招商-深圳`);
+        assertEq(c.channel, 'SCB-SG', `CaseF.3.2 conflicts[${idx}].channel=SCB-SG`);
       });
 
-      // 库内招商-深圳渠道不存在
-      const noChan = channelsRepo.findByNameAndLocation(db, '招商', '深圳');
-      assertEq(noChan, null, 'CaseF.3.3 库内招商-深圳渠道仍不存在');
+      // 库内SCB-SG渠道不存在
+      const noChan = channelsRepo.findByNameAndLocation(db, 'SCB', 'SG');
+      assertEq(noChan, null, 'CaseF.3.3 库内SCB-SG渠道仍不存在');
 
-      // 库内无招商对账场景
-      const cnt = db.prepare('SELECT COUNT(*) AS cnt FROM scenarios WHERE name LIKE ?').get('招商对账场景-%');
-      assertEq(cnt.cnt, 0, 'CaseF.3.4 库内无招商对账场景');
+      // 库内无SCB对账场景
+      const cnt = db.prepare('SELECT COUNT(*) AS cnt FROM scenarios WHERE name LIKE ?').get('SCB对账场景-%');
+      assertEq(cnt.cnt, 0, 'CaseF.3.4 库内无SCB对账场景');
 
       try { db.close(); } catch (_) {}
     } finally {
@@ -1078,19 +1078,19 @@ async function run() {
       migrations.ensureSchemaV2_1_9_N5(db, (label) => createBackup(db, label, backupDir));
       migrations.ensureScenariosNameUniqueByChannelId(db, (label) => createBackup(db, label, backupDir));
 
-      // 库内无招商-深圳渠道；bundle 含此渠道下 1 个 scenario
+      // 库内无SCB-SG渠道；bundle 含此渠道下 1 个 scenario
       const bundle = {
         scenarioBundleVersion: 1,
         appVersion: '2.1.9-test',
         channels: [
           {
-            name: '招商',
-            ownerLocation: '深圳',
+            name: 'SCB',
+            ownerLocation: 'SG',
             isBuiltin: 0,
             scenarios: [
               {
                 category: 'extract-recon-id',
-                name: '招商-深圳对账',
+                name: 'SCB-SG对账',
                 sortOrder: 0,
                 enabled: 1,
                 configJson: { conditions: [{ field: 'X', op: '等于', value: 'A' }], extractByOtherField: { field: 'X' } },
@@ -1105,20 +1105,20 @@ async function run() {
       assertEq(result.importedCount, 1, 'CaseF.4.1 importedCount=1（确认创建 + scenario 落库）');
       assertEq(result.conflicts, [], 'CaseF.4.1 conflicts=[]');
       assertEq(result.createdChannels.length, 1, 'CaseF.4.1 createdChannels.length=1');
-      assertEq(result.createdChannels[0].name, '招商', 'CaseF.4.2 createdChannels[0].name=招商');
-      assertEq(result.createdChannels[0].ownerLocation, '深圳', 'CaseF.4.2 createdChannels[0].ownerLocation=深圳');
+      assertEq(result.createdChannels[0].name, 'SCB', 'CaseF.4.2 createdChannels[0].name=SCB');
+      assertEq(result.createdChannels[0].ownerLocation, 'SG', 'CaseF.4.2 createdChannels[0].ownerLocation=SG');
       assertTrue(Number.isFinite(result.createdChannels[0].id) && result.createdChannels[0].id > 1,
         `CaseF.4.2 createdChannels[0].id 是正整数 (实际=${result.createdChannels[0].id})`);
 
       // 渠道真在库
-      const newChan = channelsRepo.findByNameAndLocation(db, '招商', '深圳');
+      const newChan = channelsRepo.findByNameAndLocation(db, 'SCB', 'SG');
       assertTrue(newChan && newChan.id === result.createdChannels[0].id,
-        'CaseF.4.3 库内招商-深圳渠道已建（id 与返值一致）');
+        'CaseF.4.3 库内SCB-SG渠道已建（id 与返值一致）');
 
       // 场景落到新渠道下
-      const sc = scenariosRepo.findByChannelAndName(db, newChan.id, '招商-深圳对账');
-      assertTrue(sc && sc.id > 0, 'CaseF.4.4 招商-深圳「招商-深圳对账」已落库');
-      assertEq(sc.channelId, newChan.id, 'CaseF.4.4 招商-深圳场景 channel_id=新渠道 id');
+      const sc = scenariosRepo.findByChannelAndName(db, newChan.id, 'SCB-SG对账');
+      assertTrue(sc && sc.id > 0, 'CaseF.4.4 SCB-SG「SCB-SG对账」已落库');
+      assertEq(sc.channelId, newChan.id, 'CaseF.4.4 SCB-SG场景 channel_id=新渠道 id');
 
       try { db.close(); } catch (_) {}
     } finally {

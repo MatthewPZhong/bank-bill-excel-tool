@@ -110,11 +110,11 @@ test('SafeErrorV1 validator 拒绝额外 stack/cause、非字符串与超量 det
 
 test('finance-safe-v1 唯一文本 gate 覆盖 key/value、分隔符、中英文标签与两类用户目录', () => {
   for (const text of [
-    'rawRow=招商银行,6222021234567890,100.00',
+    'rawRow=SCB,6222021234567890,100.00',
     'orderId: ORD-20260822-001',
     'ReconID=RECON-001',
     'amountDetails: debit=100.00',
-    '原始行：招商银行第 3 行',
+    '原始行：SCB第 3 行',
     '订单号=CN-001',
     '金额明细：借方 100.00',
     'failed at /Users/alice/private/input.xlsx',

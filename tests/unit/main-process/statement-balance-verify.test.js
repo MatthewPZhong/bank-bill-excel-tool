@@ -53,7 +53,7 @@ const {
 const ROOT = path.join(__dirname, '..', '..', '..');
 const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
 const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
-const TEMPLATE_NAME = '中行-上海';
+const TEMPLATE_NAME = 'CITI-GB';
 const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
 const BALANCE_FIELDS = ['银行名称', '所在地', '币种', '银行账号', '账单日期', '期初余额', '期初可用余额', '期末余额', '期末可用余额'];
 
@@ -211,7 +211,7 @@ test('单一余额不符：多组多日一次列全；不一致日以账单余�
     ['M001', '2026-09-01', 'seed', '2026-08-31', 1000, 1100, 9999, 8899],
     ['M001', '2026-09-03', 'statement', '2026-09-02', 10000, 10001, 10005, 4]
   ]);
-  assert.equal(error.context.mismatches[0].key, 'mismatch|中行-上海|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00');
+  assert.equal(error.context.mismatches[0].key, 'mismatch|CITI-GB|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00');
   assert.equal(error.context.mismatches[0].missingFrom, '');
   assert.equal(error.context.mismatches[0].creditAmount, 100);
   assert.equal(error.context.mismatches[0].debitAmount, 0);
@@ -531,8 +531,8 @@ function mismatchPrompt() {
     currency: 'USD',
     targetBillDate: '2026-09-01',
     mismatches: [
-      { key: 'mismatch|中行-上海|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00', merchantId: 'M001', billDate: '2026-09-01' },
-      { key: 'mismatch|中行-上海|M002|EUR|2026-09-01|2026-08-31|500.00|0.00|20.00|470.00', merchantId: 'M002', billDate: '2026-09-01' }
+      { key: 'mismatch|CITI-GB|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00', merchantId: 'M001', billDate: '2026-09-01' },
+      { key: 'mismatch|CITI-GB|M002|EUR|2026-09-01|2026-08-31|500.00|0.00|20.00|470.00', merchantId: 'M002', billDate: '2026-09-01' }
     ]
   };
 }
@@ -566,7 +566,7 @@ test('确认继续：只接受当前 prompt 列出的不一致，不生成种子
 
   for (const payload of [
     { confirmBalanceMismatchKeys: [] },
-    { confirmBalanceMismatchKeys: ['mismatch|中行-上海|M009|USD|2026-09-01|2026-08-31|1.00|0.00|0.00|2.00'] },
+    { confirmBalanceMismatchKeys: ['mismatch|CITI-GB|M009|USD|2026-09-01|2026-08-31|1.00|0.00|0.00|2.00'] },
     { confirmBalanceMismatchKeys: 'not-array' }
   ]) {
     const invalid = prepare(payload).resolution.prepared;
@@ -586,9 +586,9 @@ test('确认继续：只接受当前 prompt 列出的不一致，不生成种子
 });
 
 const SAMPLE_MISMATCH = {
-  key: 'mismatch|中行-上海|M001|USD|2026-09-04|2026-09-01|1100.00|10.00|0.00|1500.00',
+  key: 'mismatch|CITI-GB|M001|USD|2026-09-04|2026-09-01|1100.00|10.00|0.00|1500.00',
   templateName: TEMPLATE_NAME,
-  bankName: '中行',
+  bankName: 'CITI',
   merchantId: 'M001',
   currency: 'USD',
   billDate: '2026-09-04',
@@ -771,7 +771,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
   const storageRoot = path.join(createTempRoot(t), 'storage');
   const generation = createGenerationSeam(storageRoot, { mismatchResults: [] });
   const saveDay = (changes = {}) => writeBalanceSeedRecords(storageRoot, '乙银行', [{
-    merchantId: 'M001', currency: 'USD', billDate: '2026-12-01', endBalance: 1, templateName: '乙银行-上海', generationMethod: '通过发生额计算', ...changes
+    merchantId: 'M001', currency: 'USD', billDate: '2026-12-01', endBalance: 1, templateName: '乙银行-GB', generationMethod: '通过发生额计算', ...changes
   }]);
   saveDay();
   const build = (bankName, droppedRows) => {
@@ -779,7 +779,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
     detailRows.rowMetas = [{ sourceRowNumber: 2 }];
     detailRows.singleDateFilter = { bankName, usesBalance: true, droppedRows };
     return generation.buildPreparedStatementBatchFromEntries({
-      config: { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' },
+      config: { template: { name: TEMPLATE_NAME }, outputName: '乙银行-GB' },
       fileEntries: [{ filePath: '/in/a.xlsx', detailRows }]
     }).detailRows.length;
   };
@@ -795,7 +795,7 @@ test('生成层：去掉旧日期明细之后银行改过，拒绝用去掉后�
   );
   const filtered = { filePath: '/in/a.xlsx', detailRows: rowsOf({ bankName: '乙银行', droppedRows: dropped, keptInFilePaths: ['/in/b.xlsx'] }) };
   const evidence = { filePath: '/in/b.xlsx', detailRows: rowsOf(null) };
-  const config = { template: { name: TEMPLATE_NAME }, outputName: '乙银行-上海' };
+  const config = { template: { name: TEMPLATE_NAME }, outputName: '乙银行-GB' };
   assert.throws(() => generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered] }), /一起重新导入/);
   const merged = generation.buildPreparedStatementBatchFromEntries({ config, fileEntries: [filtered, evidence] }).detailRows;
   assert.equal(merged.singleDateBankName, '乙银行');
@@ -828,8 +828,8 @@ test('生成层：未确认时只出明细，不写余额表和种子，结果�
   assert.ok(generated.detail && fs.existsSync(generated.detail.filePath));
   assert.equal(generated.balance, null);
   assert.deepEqual(generated.warnings.map((warning) => warning.type), ['balance-mismatch-confirm']);
-  assert.equal(generated.warnings[0].mismatches[0].key, 'mismatch|中行-上海|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00');
-  assert.deepEqual(readBalanceSeedRecords(storageRoot, '中行').map((record) => record.billDate), ['2026-08-31']);
+  assert.equal(generated.warnings[0].mismatches[0].key, 'mismatch|CITI-GB|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00');
+  assert.deepEqual(readBalanceSeedRecords(storageRoot, 'CITI').map((record) => record.billDate), ['2026-08-31']);
 
   const importResult = generation.buildImportResultFromGeneratedFiles({
     generatedFiles: generated,
@@ -845,7 +845,7 @@ test('生成层：确认后按账单余额生成余额表、回写种子，并�
   const root = createTempRoot(t);
   const storageRoot = path.join(root, 'storage');
   const generation = createGenerationSeam(storageRoot, {
-    acknowledgedKeys: new Set(['mismatch|中行-上海|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00'])
+    acknowledgedKeys: new Set(['mismatch|CITI-GB|M001|USD|2026-09-01|2026-08-31|1000.00|100.00|0.00|9999.00'])
   });
   seedManual(storageRoot);
   const { config, preparedBatch } = prepareStatementBatch(root, generation);
@@ -858,7 +858,7 @@ test('生成层：确认后按账单余额生成余额表、回写种子，并�
   const balanceIndex = sheetRows[0].indexOf('期末余额');
   assert.deepEqual(sheetRows.slice(1).map((row) => row[balanceIndex]), [9999, 10000]);
   assert.deepEqual(
-    readBalanceSeedRecords(storageRoot, '中行').map((record) => [record.billDate, record.endBalance, record.generationMethod]),
+    readBalanceSeedRecords(storageRoot, 'CITI').map((record) => [record.billDate, record.endBalance, record.generationMethod]),
     [['2026-08-31', 1000, '人工录入'], ['2026-09-01', 9999, '账单里的余额'], ['2026-09-02', 10000, '账单里的余额']]
   );
 });
@@ -914,7 +914,7 @@ test('生成层：已有种子但首日对不上时只出明细，补录提示�
   assert.equal(generated.warnings[0].message, '上一账单日余额与账单对不上，请核对后重新补录');
   assert.deepEqual(generated.warnings[0].prompt, {
     templateName: TEMPLATE_NAME,
-    bankName: '中行',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'VND',
     targetBillDate: '2026-10-01',
@@ -925,7 +925,7 @@ test('生成层：已有种子但首日对不上时只出明细，补录提示�
     seedMismatch: KBANK_SEED_MISMATCH
   });
   assert.deepEqual(
-    readBalanceSeedRecords(storageRoot, '中行').map((record) => [record.billDate, record.endBalance]),
+    readBalanceSeedRecords(storageRoot, 'CITI').map((record) => [record.billDate, record.endBalance]),
     [['2026-09-30', 0]],
     '对不上时不回写生成种子'
   );
@@ -962,7 +962,7 @@ test('主进程：已有余额对不上时补录提示与日志写明原因；�
     [() => {}, null, null, (entry) => logs.push(entry), formatBalanceSeedMismatchLine]
   );
   const basePrompt = {
-    templateName: TEMPLATE_NAME, bankName: '中行', merchantId: 'M001', currency: 'VND',
+    templateName: TEMPLATE_NAME, bankName: 'CITI', merchantId: 'M001', currency: 'VND',
     targetBillDate: '2026-10-01', queueIndex: 1, queueTotal: 1
   };
   const mismatchResult = buildManualBalanceRequiredResult(
@@ -994,7 +994,7 @@ test('主进程：已有余额对不上时补录提示与日志写明原因；�
 // ---------------------------------------------------------------------------
 // ⚠️ 资金红线：确认继续后按账单余额回写种子（spec D6、§6）。
 // 以下用例走真实生成链路：真实 xlsx 映射 → 生成层 → 真实余额表写出 → 主进程真实 storeGeneratedBalanceSeeds
-// → 真实种子文件（balance-seeds/中行.json），逐项证明回写的口径与边界。
+// → 真实种子文件（balance-seeds/CITI.json），逐项证明回写的口径与边界。
 // ---------------------------------------------------------------------------
 
 function generateRows(generation, root, fileName, rows) {
@@ -1026,7 +1026,7 @@ function writeManualSeed(storageRoot, merchantId, currency, billDate, endBalance
 }
 
 function seedRows(storageRoot) {
-  return readBalanceSeedRecords(storageRoot, '中行')
+  return readBalanceSeedRecords(storageRoot, 'CITI')
     .map((record) => [record.merchantId, record.currency, record.billDate, record.endBalance, record.generationMethod]);
 }
 
@@ -1164,7 +1164,7 @@ test('红线-回写4：修正账单后重新导入同一天，以更早的种子
 test('红线-回写5：带余额附加值时，回写种子含附加值；下一次导入先扣回再校验，附加值不重复叠加', (t) => {
   const { root, storageRoot, acknowledgedKeys, generation } = writebackFixture(t);
   writeManualSeed(storageRoot, 'M001', 'USD', '2026-08-31', 1000);
-  writeBalanceAdjustments(storageRoot, '中行', [
+  writeBalanceAdjustments(storageRoot, 'CITI', [
     { merchantId: 'M001', currency: 'USD', effectiveDate: '2026-09-01', adjustmentValue: 10, templateName: TEMPLATE_NAME }
   ]);
   const firstRows = [['2026-09-01', 'M001', 'USD', '100', '', '9999']];
@@ -1289,7 +1289,7 @@ test('红线-回写9：同日人工补录与账单余额相符（按分）时不
   ]);
 });
 
-// v3.2.16 Codex 审查 P1（两轮）：同一银行前缀的模板（中行-A、中行-B、中行-C）共用余额种子。工具按同值回写会把
+// v3.2.16 Codex 审查 P1（两轮）：同一银行前缀的模板（CITI-A、CITI-B、CITI-C）共用余额种子。工具按同值回写会把
 // 人工补录改成工具生成；之后不论处理顺序、同批还是分批、补录或改值发生在何时，与该日余额不同的回写都要先确认替换。
 // 生成层记下本次运行里见过的人工补录（同一个 helpers 实例 = 同一次运行），替换检查按它比对。
 function generateTemplateRows(generation, root, templateName, rows) {
@@ -1320,9 +1320,9 @@ function sharedSeedFixture(t, { manualSeeds = [['2026-08-31', 1000], ['2026-09-0
   const { root, storageRoot, acknowledgedKeys, generation } = writebackFixture(t);
   manualSeeds.forEach(([billDate, endBalance]) => writeManualSeed(storageRoot, 'M001', 'USD', billDate, endBalance));
   const rowsByTemplate = {
-    '中行-A': [['2026-09-01', 'M001', 'USD', '4000', '', '5000']],
-    '中行-B': [['2026-09-01', 'M001', 'USD', '100', '', '1100']],
-    '中行-C': [['2026-09-02', 'M001', 'USD', '100', '', '5100']]
+    'CITI-A': [['2026-09-01', 'M001', 'USD', '4000', '', '5000']],
+    'CITI-B': [['2026-09-01', 'M001', 'USD', '100', '', '1100']],
+    'CITI-C': [['2026-09-02', 'M001', 'USD', '100', '', '5100']]
   };
   // 依次生成各模板组：同批的多组与分批导入在生成层都是先后调用。
   const runBatch = (order, gen = generation) => Object.fromEntries(order.map((templateName) => [
@@ -1335,36 +1335,36 @@ function sharedSeedFixture(t, { manualSeeds = [['2026-08-31', 1000], ['2026-09-0
 
 const warningTypes = (generated) => generated.warnings.map((warning) => warning.type);
 
-for (const order of [['中行-A', '中行-B'], ['中行-B', '中行-A']]) {
+for (const order of [['CITI-A', 'CITI-B'], ['CITI-B', 'CITI-A']]) {
   test(`红线-回写10：两个模板共用种子（${order.join(' → ')}，同批或分批）：B 与同日人工补录不一致时先提醒；返回核查后重算仍提醒，确认后才替换并留痕`, (t) => {
     const { acknowledgedKeys, runBatch, seedOn } = sharedSeedFixture(t);
 
     const first = runBatch(order);
-    assert.deepEqual(first['中行-A'].warnings, [], 'A 与人工补录相符，不提醒');
-    assert.ok(first['中行-A'].balance, 'A 校验通过，独立生成余额表');
-    assert.equal(first['中行-B'].balance, null, 'B 未确认替换时不出余额表');
-    assert.deepEqual(pendingReplacements(first['中行-B']).map((item) => [
+    assert.deepEqual(first['CITI-A'].warnings, [], 'A 与人工补录相符，不提醒');
+    assert.ok(first['CITI-A'].balance, 'A 校验通过，独立生成余额表');
+    assert.equal(first['CITI-B'].balance, null, 'B 未确认替换时不出余额表');
+    assert.deepEqual(pendingReplacements(first['CITI-B']).map((item) => [
       item.templateName, item.merchantId, item.billDate, item.manualBalance, item.balance
-    ]), [['中行-B', 'M001', '2026-09-01', 5000, 1100]], 'B 的替换提醒列出人工补录 5000 与账单余额 1100');
+    ]), [['CITI-B', 'M001', '2026-09-01', 5000, 1100]], 'B 的替换提醒列出人工补录 5000 与账单余额 1100');
     assert.deepEqual(seedOn('2026-09-01').slice(3), [5000, '账单里的余额'], 'A 同值回写：金额不变，生成方式变为工具生成');
 
     // 返回核查后再重算（补录其他组、导出全部、再导入一批）：B 仍按人工补录 5000 提醒，不直接覆盖。
     const again = runBatch(order);
-    assert.deepEqual(pendingReplacements(again['中行-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
+    assert.deepEqual(pendingReplacements(again['CITI-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
     assert.equal(seedOn('2026-09-01')[3], 5000, '未确认前 09-01 不被 B 覆盖');
 
     // 确认替换后重算：B 按账单余额生成，提示带“已确认替换”（列出人工补录 5000）。
-    pendingReplacements(first['中行-B']).forEach((item) => acknowledgedKeys.add(item.key));
+    pendingReplacements(first['CITI-B']).forEach((item) => acknowledgedKeys.add(item.key));
     const confirmed = runBatch(order);
-    assert.deepEqual(balanceSheetRows(confirmed['中行-B'].balance.filePath), [['M001', 'USD', '2026-09-01', 1100]]);
-    assert.deepEqual(warningTypes(confirmed['中行-B']), ['balance-seed-replace-confirmed']);
-    assert.deepEqual(confirmed['中行-B'].warnings[0].replacements.map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
-    assert.deepEqual(confirmed['中行-A'].warnings, []);
+    assert.deepEqual(balanceSheetRows(confirmed['CITI-B'].balance.filePath), [['M001', 'USD', '2026-09-01', 1100]]);
+    assert.deepEqual(warningTypes(confirmed['CITI-B']), ['balance-seed-replace-confirmed']);
+    assert.deepEqual(confirmed['CITI-B'].warnings[0].replacements.map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
+    assert.deepEqual(confirmed['CITI-A'].warnings, []);
     assert.deepEqual(seedOn('2026-08-31').slice(3), [1000, '人工录入']);
   });
 }
 
-for (const order of [['中行-C', '中行-A', '中行-B'], ['中行-C', '中行-B', '中行-A']]) {
+for (const order of [['CITI-C', 'CITI-A', 'CITI-B'], ['CITI-C', 'CITI-B', 'CITI-A']]) {
   test(`红线-回写11：先导入、后补录（${order.join(' → ')}）：之后补录的人工余额同样受保护，B 先提醒`, (t) => {
     const { storageRoot, runBatch, seedOn } = sharedSeedFixture(t, { manualSeeds: [] });
     const first = runBatch(order);
@@ -1373,17 +1373,17 @@ for (const order of [['中行-C', '中行-A', '中行-B'], ['中行-C', '中行-
     // 按 C 的提示补录 09-01=5000：C 可以生成，A、B 仍缺更早的种子。
     writeManualSeed(storageRoot, 'M001', 'USD', '2026-09-01', 5000);
     const second = runBatch(order);
-    assert.deepEqual(second['中行-C'].warnings, []);
-    assert.deepEqual(warningTypes(second['中行-A']), ['balance-seed-required']);
-    assert.deepEqual(warningTypes(second['中行-B']), ['balance-seed-required']);
+    assert.deepEqual(second['CITI-C'].warnings, []);
+    assert.deepEqual(warningTypes(second['CITI-A']), ['balance-seed-required']);
+    assert.deepEqual(warningTypes(second['CITI-B']), ['balance-seed-required']);
 
     // 再补录 08-31=1000 后重算：A 同值回写；B 不论先后都要确认替换人工补录 5000。
     writeManualSeed(storageRoot, 'M001', 'USD', '2026-08-31', 1000);
     const third = runBatch(order);
-    assert.deepEqual(third['中行-A'].warnings, []);
-    assert.deepEqual(pendingReplacements(third['中行-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
+    assert.deepEqual(third['CITI-A'].warnings, []);
+    assert.deepEqual(pendingReplacements(third['CITI-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]]);
     const fourth = runBatch(order);
-    assert.deepEqual(pendingReplacements(fourth['中行-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]],
+    assert.deepEqual(pendingReplacements(fourth['CITI-B']).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]],
       '返回核查后重算仍提醒');
     assert.equal(seedOn('2026-09-01')[3], 5000);
   });
@@ -1391,17 +1391,17 @@ for (const order of [['中行-C', '中行-A', '中行-B'], ['中行-C', '中行-
 
 test('红线-回写12：确认替换后又把同日人工补录改成别的值：旧确认失效，按新的人工值重新提醒', (t) => {
   const { root, storageRoot, acknowledgedKeys, generation, runBatch, seedOn } = sharedSeedFixture(t);
-  const first = runBatch(['中行-A', '中行-B']);
-  pendingReplacements(first['中行-B']).forEach((item) => acknowledgedKeys.add(item.key));
-  runBatch(['中行-A', '中行-B']);
+  const first = runBatch(['CITI-A', 'CITI-B']);
+  pendingReplacements(first['CITI-B']).forEach((item) => acknowledgedKeys.add(item.key));
+  runBatch(['CITI-A', 'CITI-B']);
   assert.deepEqual(seedOn('2026-09-01').slice(3), [1100, '账单里的余额'], '确认后 B 替换为 1100');
 
   // 用户核对后把 09-01 改为人工 6000（如 D7“核对上一账单日余额”覆盖）；A 的新账单余额也是 6000。
   writeManualSeed(storageRoot, 'M001', 'USD', '2026-09-01', 6000);
-  const groupA = generateTemplateRows(generation, root, '中行-A', [['2026-09-01', 'M001', 'USD', '5000', '', '6000']]);
+  const groupA = generateTemplateRows(generation, root, 'CITI-A', [['2026-09-01', 'M001', 'USD', '5000', '', '6000']]);
   assert.deepEqual(groupA.warnings, []);
   assert.deepEqual(seedOn('2026-09-01').slice(3), [6000, '账单里的余额']);
-  const groupB = generateTemplateRows(generation, root, '中行-B', [['2026-09-01', 'M001', 'USD', '100', '', '1100']]);
+  const groupB = generateTemplateRows(generation, root, 'CITI-B', [['2026-09-01', 'M001', 'USD', '100', '', '1100']]);
   assert.equal(groupB.balance, null, '6000 → 1100 从未确认，不得复用 5000 → 1100 的确认');
   assert.deepEqual(warningTypes(groupB), ['balance-seed-replace-confirm']);
   assert.deepEqual(pendingReplacements(groupB).map((item) => [item.manualBalance, item.balance]), [[6000, 1100]]);
@@ -1410,32 +1410,32 @@ test('红线-回写12：确认替换后又把同日人工补录改成别的值�
 
 test('红线-回写13 边界：同一模板自己按同值回写后更正金额也要确认；确认替换写入后、或用户删掉该日种子后不再按旧人工值比对；重启后按 D10 只认人工补录', (t) => {
   const { root, storageRoot, acknowledgedKeys, generation, runBatch, seedOn } = sharedSeedFixture(t);
-  runBatch(['中行-A']);
+  runBatch(['CITI-A']);
   assert.deepEqual(seedOn('2026-09-01').slice(3), [5000, '账单里的余额']);
 
   // 同一模板同值回写后又改成 5100：与人工补录 5000 不同，同样要确认（与人工补录未被改写时一致）。
   const correctedRows = [['2026-09-01', 'M001', 'USD', '4100', '', '5100']];
-  const corrected = generateTemplateRows(generation, root, '中行-A', correctedRows);
+  const corrected = generateTemplateRows(generation, root, 'CITI-A', correctedRows);
   assert.deepEqual(pendingReplacements(corrected).map((item) => [item.manualBalance, item.balance]), [[5000, 5100]]);
   pendingReplacements(corrected).forEach((item) => acknowledgedKeys.add(item.key));
-  const replaced = generateTemplateRows(generation, root, '中行-A', correctedRows);
+  const replaced = generateTemplateRows(generation, root, 'CITI-A', correctedRows);
   assert.deepEqual(warningTypes(replaced), ['balance-seed-replace-confirmed']);
   assert.deepEqual(seedOn('2026-09-01').slice(3), [5100, '账单里的余额']);
   // 确认替换已写入：之后不再按人工 5000 比对（用户已同意替换）。
-  assert.deepEqual(generateTemplateRows(generation, root, '中行-B', [['2026-09-01', 'M001', 'USD', '100', '', '1100']]).warnings, []);
+  assert.deepEqual(generateTemplateRows(generation, root, 'CITI-B', [['2026-09-01', 'M001', 'USD', '100', '', '1100']]).warnings, []);
 
   // 用户删掉该日种子后，A 重新回写、B 再生成：不按已删掉的人工补录误报替换。
   const other = sharedSeedFixture(t);
-  other.runBatch(['中行-A']);
-  writeBalanceSeedRecords(other.storageRoot, '中行', readBalanceSeedRecords(other.storageRoot, '中行').filter((record) => record.billDate !== '2026-09-01'));
-  assert.deepEqual(other.runBatch(['中行-A', '中行-B'])['中行-B'].warnings, []);
+  other.runBatch(['CITI-A']);
+  writeBalanceSeedRecords(other.storageRoot, 'CITI', readBalanceSeedRecords(other.storageRoot, 'CITI').filter((record) => record.billDate !== '2026-09-01'));
+  assert.deepEqual(other.runBatch(['CITI-A', 'CITI-B'])['CITI-B'].warnings, []);
   assert.deepEqual(other.seedOn('2026-09-01').slice(3), [1100, '账单里的余额']);
 
   // 重启（新的生成层实例）：此前工具回写的种子按 D10 不比对（见 spec §3.4、B70）。
   const restarted = sharedSeedFixture(t);
-  restarted.runBatch(['中行-A']);
+  restarted.runBatch(['CITI-A']);
   const afterRestart = createGenerationSeam(restarted.storageRoot);
-  assert.deepEqual(restarted.runBatch(['中行-B'], afterRestart)['中行-B'].warnings, []);
+  assert.deepEqual(restarted.runBatch(['CITI-B'], afterRestart)['CITI-B'].warnings, []);
 });
 
 // v3.2.16 Codex 审查（第三、四轮）：“见过的人工补录”按磁盘上的实际种子文件分组。同一个文件的不同写法（空白、
@@ -1458,24 +1458,24 @@ function seedFileShared(storageRoot, bankA, bankB) {
 
 test('种子文件身份：同一文件同一身份（写法别名、原地覆盖后不变），不同文件不同，文件不存在为 null', (t) => {
   const storageRoot = path.join(createTempRoot(t), 'storage');
-  assert.equal(getBalanceSeedFileIdentity(storageRoot, '中行'), null);
+  assert.equal(getBalanceSeedFileIdentity(storageRoot, 'CITI'), null);
   writeManualSeed(storageRoot, 'M001', 'USD', '2026-08-31', 1000);
-  const identity = getBalanceSeedFileIdentity(storageRoot, '中行');
+  const identity = getBalanceSeedFileIdentity(storageRoot, 'CITI');
   assert.match(identity, /^(file:\d+:\d+|path:.+)$/);
   writeManualSeed(storageRoot, 'M001', 'USD', '2026-09-01', 5000);
-  assert.equal(getBalanceSeedFileIdentity(storageRoot, '中行'), identity, '种子原地覆盖写入后身份不变');
+  assert.equal(getBalanceSeedFileIdentity(storageRoot, 'CITI'), identity, '种子原地覆盖写入后身份不变');
   upsertBalanceSeedRecord(storageRoot, {
-    templateName: '中行  总行-A', merchantId: 'M001', currency: 'USD', billDate: '2026-08-31', endBalance: 1, generationMethod: '人工录入'
+    templateName: 'CITI  总行-A', merchantId: 'M001', currency: 'USD', billDate: '2026-08-31', endBalance: 1, generationMethod: '人工录入'
   });
-  assert.equal(getBalanceSeedFileIdentity(storageRoot, '中行:总行'), getBalanceSeedFileIdentity(storageRoot, ' 中行 总行 '),
+  assert.equal(getBalanceSeedFileIdentity(storageRoot, 'CITI:总行'), getBalanceSeedFileIdentity(storageRoot, ' CITI 总行 '),
     '空白、特殊字符写法解析到同一个文件');
-  assert.notEqual(getBalanceSeedFileIdentity(storageRoot, '中行 总行'), identity, '不同文件身份不同');
+  assert.notEqual(getBalanceSeedFileIdentity(storageRoot, 'CITI 总行'), identity, '不同文件身份不同');
 });
 
 const SEED_ALIAS_CASES = [
-  { label: '空白数量不同', a: '中行  总行-A', b: '中行 总行-B' },
-  { label: '特殊字符', a: '中行 总行-A', b: '中行:总行-B' },
-  { label: '大小写', a: 'HSBC-SG', b: 'hsbc-HK' },
+  { label: '空白数量不同', a: 'CITI  总行-A', b: 'CITI 总行-B' },
+  { label: '特殊字符', a: 'CITI 总行-A', b: 'CITI:总行-B' },
+  { label: '大小写', a: 'HSBC-SG', b: 'hsbc-AU' },
   { label: 'Unicode NFC/NFD', a: `Cr${NFC_E}dit-A`, b: `Cr${NFD_E}dit-B` }
 ];
 
@@ -1566,9 +1566,9 @@ test('红线-回写15：区分大小写时 HSBC 与 hsbc 是两个种子文件�
     const { manual, run } = caseSensitiveFixture(t);
     manual('HSBC-SG', '2026-08-31', 1000);
     manual('HSBC-SG', '2026-09-01', 5000);
-    manual('hsbc-HK', '2026-08-31', 1000);
+    manual('hsbc-AU', '2026-08-31', 1000);
     assert.deepEqual(run('HSBC-SG', 4000, 5000).warnings, []);
-    assert.deepEqual(run('hsbc-HK', 100, 1100).warnings, [], 'B 自己的文件没有 09-01 人工补录');
+    assert.deepEqual(run('hsbc-AU', 100, 1100).warnings, [], 'B 自己的文件没有 09-01 人工补录');
     assert.deepEqual(pendingReplacements(run('HSBC-SG', 100, 1100)).map((item) => [item.manualBalance, item.balance]), [[5000, 1100]],
       'A 的人工 5000 仍受保护');
   }
@@ -1577,10 +1577,10 @@ test('红线-回写15：区分大小写时 HSBC 与 hsbc 是两个种子文件�
     const { manual, run } = caseSensitiveFixture(t);
     manual('HSBC-SG', '2026-08-31', 1000);
     manual('HSBC-SG', '2026-09-01', 5000);
-    manual('hsbc-HK', '2026-08-31', 1000);
-    manual('hsbc-HK', '2026-09-01', 6000);
+    manual('hsbc-AU', '2026-08-31', 1000);
+    manual('hsbc-AU', '2026-09-01', 6000);
     assert.deepEqual(run('HSBC-SG', 4000, 5000).warnings, []);
-    assert.deepEqual(run('hsbc-HK', 5000, 6000).warnings, []);
+    assert.deepEqual(run('hsbc-AU', 5000, 6000).warnings, []);
     assert.deepEqual(pendingReplacements(run('HSBC-SG', 5000, 6000)).map((item) => [item.manualBalance, item.balance]), [[5000, 6000]],
       '按 A 自己的人工 5000 比对');
   }
@@ -1589,13 +1589,13 @@ test('红线-回写15：区分大小写时 HSBC 与 hsbc 是两个种子文件�
     const { acknowledgedKeys, manual, run } = caseSensitiveFixture(t);
     manual('HSBC-SG', '2026-08-31', 1000);
     manual('HSBC-SG', '2026-09-01', 5000);
-    manual('hsbc-HK', '2026-08-31', 1000);
-    manual('hsbc-HK', '2026-09-01', 7000);
+    manual('hsbc-AU', '2026-08-31', 1000);
+    manual('hsbc-AU', '2026-09-01', 7000);
     assert.deepEqual(run('HSBC-SG', 4000, 5000).warnings, []);
-    assert.deepEqual(run('hsbc-HK', 6000, 7000).warnings, []);
+    assert.deepEqual(run('hsbc-AU', 6000, 7000).warnings, []);
     pendingReplacements(run('HSBC-SG', 100, 1100)).forEach((item) => acknowledgedKeys.add(item.key));
     assert.deepEqual(warningTypes(run('HSBC-SG', 100, 1100)), ['balance-seed-replace-confirmed']);
-    assert.deepEqual(pendingReplacements(run('hsbc-HK', 200, 1200)).map((item) => [item.manualBalance, item.balance]), [[7000, 1200]],
+    assert.deepEqual(pendingReplacements(run('hsbc-AU', 200, 1200)).map((item) => [item.manualBalance, item.balance]), [[7000, 1200]],
       'B 的人工 7000 仍受保护');
   }
 });
@@ -1615,7 +1615,7 @@ test('替换提醒：账单里的余额与发生额计算都比对同日人工�
   assert.equal(statementError.code, 'BALANCE_SEED_REPLACE_CONFIRM_REQUIRED');
   assert.deepEqual(statementError.context.replacements.map((item) => [
     item.billDate, item.balanceSource, item.manualBalance, item.balance, item.difference, item.writtenBalance, item.key
-  ]), [['2026-09-01', 'statement', 5000, 1100, -3900, 1100, 'seed-replace|中行-上海|M001|USD|2026-09-01|5000.00|1100.00']]);
+  ]), [['2026-09-01', 'statement', 5000, 1100, -3900, 1100, 'seed-replace|CITI-GB|M001|USD|2026-09-01|5000.00|1100.00']]);
 
   const calculatedError = deriveError(() => derive([
     ['2026-09-01', 'M001', 'USD', '100', '', ''],
@@ -1694,7 +1694,7 @@ function seedReplacePrompt() {
     currency: 'USD',
     targetBillDate: '2026-09-01',
     replacements: [
-      { key: 'seed-replace|中行-上海|M001|USD|2026-09-01|5000.00|1100.00', merchantId: 'M001', billDate: '2026-09-01' }
+      { key: 'seed-replace|CITI-GB|M001|USD|2026-09-01|5000.00|1100.00', merchantId: 'M001', billDate: '2026-09-01' }
     ]
   };
 }
@@ -1710,7 +1710,7 @@ test('确认替换：只接受当前 prompt 列出的替换项，不生成人工
 
   for (const payload of [
     { confirmBalanceSeedReplaceKeys: [] },
-    { confirmBalanceSeedReplaceKeys: ['seed-replace|中行-上海|M009|USD|2026-09-01|1.00|2.00'] }
+    { confirmBalanceSeedReplaceKeys: ['seed-replace|CITI-GB|M009|USD|2026-09-01|1.00|2.00'] }
   ]) {
     const invalid = prepare(payload, seedReplacePrompt()).resolution.prepared;
     assert.equal(invalid.proceed, false);
@@ -1725,9 +1725,9 @@ test('确认替换：只接受当前 prompt 列出的替换项，不生成人工
 });
 
 const SAMPLE_REPLACEMENT = {
-  key: 'seed-replace|中行-上海|M001|USD|2026-09-01|5000.00|1100.00',
+  key: 'seed-replace|CITI-GB|M001|USD|2026-09-01|5000.00|1100.00',
   templateName: TEMPLATE_NAME,
-  bankName: '中行',
+  bankName: 'CITI',
   merchantId: 'M001',
   currency: 'USD',
   billDate: '2026-09-01',

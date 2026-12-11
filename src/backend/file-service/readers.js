@@ -5,6 +5,7 @@ const zlib = require('node:zlib');
 const XLSX = require('xlsx');
 const JSZip = require('jszip');
 const {
+  EXCEL_ERROR_LITERALS,
   FileValidationError,
   SUPPORTED_EXTENSIONS,
   buildExpectedHeaderCandidates,
@@ -2390,11 +2391,7 @@ function markXlsxSourceEvidence(workbook, sheetName, sheet, range, specials) {
 
 // 文本单元格在 Excel 中会按公式计算：以 =、@ 开头，或以 +、- 开头但不是普通带符号数字（+ROW()、-A1 等）。
 //   普通带符号金额（+100、-1,234.56、-5%）与只有正负号的占位（-、--）照常比较。
-// Excel 的标准错误值（另存为 csv 时按显示文本写出）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
-const EXCEL_ERROR_LITERALS = new Set([
-  '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA', '#SPILL!', '#CALC!', '#FIELD!',
-  '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!', '#EXTERNAL!'
-]);
+// Excel 的标准错误值（EXCEL_ERROR_LITERALS，见 common.js）：余额校验读 csv 时这些格按错误值标记（release/v3.2.24 Codex 审查第 6 轮 P1）
 
 function looksLikeSpreadsheetFormula(value) {
   const text = String(value == null ? '' : value).trim();
@@ -2734,7 +2731,11 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
         //   excelTextConstant，余额校验不把解包后的文本当成公式；查重照旧按公式处理（值无法证明）
         const constant = CSV_EXCEL_TEXT_FORMULA.exec(raw.v.trim());
         const unwrapped = constant && typed && typed.v !== undefined && String(typed.v) === constant[1].replace(/""/g, '"');
-        specials.markCell(r, c, unwrapped ? { unknownValue: '公式', excelTextConstant: true } : { unknownValue: '公式' });
+        // formulaText：单元格原文（v3.2.28「发生额存在负数」按原文判定负数与 0：读取库会把 -$12,34 推断成 −1234、-$0.00 推断成 0）；
+        //   其他用途仍只看 unknownValue
+        specials.markCell(r, c, unwrapped
+          ? { unknownValue: '公式', excelTextConstant: true, formulaText: raw.v }
+          : { unknownValue: '公式', formulaText: raw.v });
         continue;
       }
       // 分隔符文本：读取库把引号字段内部的 CRLF 一律改成 LF（REF\r\nA 与 REF\nA 读成同一文本），含换行的单元格无法核对原文
@@ -5389,6 +5390,7 @@ module.exports = {
   conditionalNumberFormatAreas,
   classifyBalanceStatementSource,
   isHtmlWorkbookFile,
+  looksLikeSpreadsheetFormula,
   normalizeOdsContentText,
   normalizeXlsxSharedStringsBuffer,
   odsWorkbookBuffer,

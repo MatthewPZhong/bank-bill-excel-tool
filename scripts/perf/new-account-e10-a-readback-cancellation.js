@@ -72,7 +72,7 @@ function createOptions(dir, scenario, shapes) {
     ));
     return {
       bankName: shape.bankName || `测试银行${accountIndex}`,
-      location: shape.location || '上海',
+      location: shape.location || 'GB',
       bankAccount: shape.bankAccount || `A${accountIndex}`,
       openingDate: isoDateBefore(asOfDate, shape.dayCount),
       isMultiCurrency: currencies.length > 1,

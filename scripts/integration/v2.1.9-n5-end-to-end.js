@@ -3,9 +3,9 @@
 //   复用 dispatcher (scenario-dispatcher.runAllScenarios) + writer (scenario-hit-rows-writer.writeScenarioHitRows)
 //
 // 覆盖 6 个 case：
-//   1. 专属命中 + 通用未触发 — 工商-上海 专属规则命中，不走通用
-//   2. 专属未命中 → 通用兜底命中 — 工商-上海 专属未命中，通用规则命中
-//   3. 未匹配渠道 → 通用兜底 — 库内无的招商-北京，通用规则命中
+//   1. 专属命中 + 通用未触发 — DB-GB 专属规则命中，不走通用
+//   2. 专属未命中 → 通用兜底命中 — DB-GB 专属未命中，通用规则命中
+//   3. 未匹配渠道 → 通用兜底 — 库内无的SCB-LU，通用规则命中
 //   4. 全未命中 → Sheet 2 — 所有规则都不命中，行进 unmatchedRows
 //   5. 独立报表写入 — 3 行 mixed → writer 输出 + readback 验证列结构
 //   6. first-match-wins 不变量 — 1 行同时满足专属 + 通用，仅命中专属（priority 高的）
@@ -48,7 +48,7 @@ function setupTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-// 通用环境构造：bootstrap N5 schema + 建「工商-上海」渠道
+// 通用环境构造：bootstrap N5 schema + 建「DB-GB」渠道
 //   不调用 ensureScenariosSupport 内置 seed —— 测试场景需要纯净起点，由测试函数自己 insert scenarios
 function setupNS5Env() {
   const tmpdir = setupTmpDir('n5-e2e-');
@@ -135,17 +135,17 @@ async function run() {
 
   // ============================================================
   // Case 1：专属命中 + 通用未触发
-  //   建「工商-上海」+ 在其下建 1 个 C1（BillType=A）+ 通用下另建 1 个 C1（BillType=A）
-  //   构造 1 行 Channel='工商' 地区='上海' BillType='A' → 命中专属
-  //   断言：modifiedRows 含 1 行 + _hitChannelKey=工商-上海 + _matchStatus=命中
-  //         + _matchedChannelId=工商上海id + _hitScenarioId=专属场景id（不是通用）
+  //   建「DB-GB」+ 在其下建 1 个 C1（BillType=A）+ 通用下另建 1 个 C1（BillType=A）
+  //   构造 1 行 Channel='DB' 地区='GB' BillType='A' → 命中专属
+  //   断言：modifiedRows 含 1 行 + _hitChannelKey=DB-GB + _matchStatus=命中
+  //         + _matchedChannelId=DB-GBid + _hitScenarioId=专属场景id（不是通用）
   // ============================================================
   {
     const env = setupNS5Env();
     try {
-      const gsChan = channelsRepo.createChannel(env.db, { name: '工商', ownerLocation: '上海' });
+      const gsChan = channelsRepo.createChannel(env.db, { name: 'DB', ownerLocation: 'GB' });
       const dedicatedId = insertScenario(env.db, {
-        name: 'GS-SH-提取业务订单号', priority: 2, channelId: gsChan.id,
+        name: 'DB-GB-提取业务订单号', priority: 2, channelId: gsChan.id,
         conditionField: 'BillType', conditionValue: 'A', extractField: 'BizOrderId',
       });
       const generalId = insertScenario(env.db, {
@@ -155,7 +155,7 @@ async function run() {
 
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const bankRows = [
-        { _rowId: 'R1', Channel: '工商', 地区: '上海', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: 'CUST-001', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'DB', 地区: 'GB', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: 'CUST-001', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });
@@ -164,9 +164,9 @@ async function run() {
       assertEq(result.unmatchedRows.length, 0, 'Case1.unmatchedRows 0 行');
       assertEq(result.modifiedRows.length + result.unmatchedRows.length, bankRows.length, 'Case1.完整性 mod+unmatched=total');
       const row = result.modifiedRows[0];
-      assertEq(row._hitChannelKey, '工商-上海', 'Case1._hitChannelKey=工商-上海');
+      assertEq(row._hitChannelKey, 'DB-GB', 'Case1._hitChannelKey=DB-GB');
       assertEq(row._matchStatus, '命中', 'Case1._matchStatus=命中');
-      assertEq(row._matchedChannelId, gsChan.id, 'Case1._matchedChannelId=工商上海id');
+      assertEq(row._matchedChannelId, gsChan.id, 'Case1._matchedChannelId=DB-GBid');
       assertEq(row._hitScenarioId, dedicatedId, 'Case1._hitScenarioId=专属id（不是通用）');
       assertTrue(row._hitScenarioId !== generalId, 'Case1.专属场景命中而非通用场景');
       assertEq(row._fallbackChannelId, null, 'Case1._fallbackChannelId=null（专属命中无 fallback）');
@@ -179,16 +179,16 @@ async function run() {
 
   // ============================================================
   // Case 2：专属未命中 → 通用兜底命中
-  //   工商-上海 专属规则不命中（BillType=A）+ 通用规则命中（BillType=B）
-  //   构造 1 行 Channel='工商' 地区='上海' BillType='B'
+  //   DB-GB 专属规则不命中（BillType=A）+ 通用规则命中（BillType=B）
+  //   构造 1 行 Channel='DB' 地区='GB' BillType='B'
   //   断言：modifiedRows 含此行 + _matchStatus=命中 + _hitScenarioId=通用场景id
   // ============================================================
   {
     const env = setupNS5Env();
     try {
-      const gsChan = channelsRepo.createChannel(env.db, { name: '工商', ownerLocation: '上海' });
+      const gsChan = channelsRepo.createChannel(env.db, { name: 'DB', ownerLocation: 'GB' });
       const dedicatedId = insertScenario(env.db, {
-        name: 'GS-SH-A', priority: 2, channelId: gsChan.id,
+        name: 'DB-GB-A', priority: 2, channelId: gsChan.id,
         conditionField: 'BillType', conditionValue: 'A', extractField: 'BizOrderId',
       });
       const generalId = insertScenario(env.db, {
@@ -198,7 +198,7 @@ async function run() {
 
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const bankRows = [
-        { _rowId: 'R1', Channel: '工商', 地区: '上海', BillType: 'B', BizOrderId: 'BIZ-002', CustomerRef: 'CUST-002', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'DB', 地区: 'GB', BillType: 'B', BizOrderId: 'BIZ-002', CustomerRef: 'CUST-002', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });
@@ -206,9 +206,9 @@ async function run() {
       assertEq(result.modifiedRows.length, 1, 'Case2.modifiedRows 1 行');
       assertEq(result.unmatchedRows.length, 0, 'Case2.unmatchedRows 0 行');
       const row = result.modifiedRows[0];
-      assertEq(row._hitChannelKey, '工商-上海', 'Case2._hitChannelKey=工商-上海');
+      assertEq(row._hitChannelKey, 'DB-GB', 'Case2._hitChannelKey=DB-GB');
       assertEq(row._matchStatus, '命中', 'Case2._matchStatus=命中（行匹配到了渠道）');
-      assertEq(row._matchedChannelId, gsChan.id, 'Case2._matchedChannelId=工商上海id（行匹配渠道仍是专属）');
+      assertEq(row._matchedChannelId, gsChan.id, 'Case2._matchedChannelId=DB-GBid（行匹配渠道仍是专属）');
       assertEq(row._hitScenarioId, generalId, 'Case2._hitScenarioId=通用场景id（专属未命中走通用兜底）');
       assertTrue(row._hitScenarioId !== dedicatedId, 'Case2.专属场景未命中');
       // _fallbackChannelId 反映：行匹配的是专属但命中了通用 → 记录通用 id
@@ -222,9 +222,9 @@ async function run() {
 
   // ============================================================
   // Case 3：未匹配渠道 → 通用兜底
-  //   库内无招商-北京 + 通用规则命中
-  //   构造 1 行 Channel='招商' 地区='北京' BillType='X'
-  //   断言：_matchStatus='兜底' + _hitChannelKey=招商-北京（保留原值）
+  //   库内无SCB-LU + 通用规则命中
+  //   构造 1 行 Channel='SCB' 地区='LU' BillType='X'
+  //   断言：_matchStatus='兜底' + _hitChannelKey=SCB-LU（保留原值）
   //         + _matchedChannelId=null + _hitScenarioId=通用场景id
   // ============================================================
   {
@@ -237,14 +237,14 @@ async function run() {
 
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const bankRows = [
-        { _rowId: 'R1', Channel: '招商', 地区: '北京', BillType: 'X', BizOrderId: '', CustomerRef: 'CUST-X', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'SCB', 地区: 'LU', BillType: 'X', BizOrderId: '', CustomerRef: 'CUST-X', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });
 
       assertEq(result.modifiedRows.length, 1, 'Case3.modifiedRows 1 行');
       const row = result.modifiedRows[0];
-      assertEq(row._hitChannelKey, '招商-北京', 'Case3._hitChannelKey=招商-北京（保留原值）');
+      assertEq(row._hitChannelKey, 'SCB-LU', 'Case3._hitChannelKey=SCB-LU（保留原值）');
       assertEq(row._matchStatus, '兜底', 'Case3._matchStatus=兜底（行匹配不到渠道）');
       assertEq(row._matchedChannelId, null, 'Case3._matchedChannelId=null');
       assertEq(row._hitScenarioId, generalId, 'Case3._hitScenarioId=通用场景id');
@@ -270,7 +270,7 @@ async function run() {
 
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const bankRows = [
-        { _rowId: 'R1', Channel: '招商', 地区: '北京', BillType: 'Z', BizOrderId: '', CustomerRef: 'CUST-Z', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'SCB', 地区: 'LU', BillType: 'Z', BizOrderId: '', CustomerRef: 'CUST-Z', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });
@@ -279,7 +279,7 @@ async function run() {
       assertEq(result.unmatchedRows.length, 1, 'Case4.unmatchedRows 1 行');
       assertEq(result.modifiedRows.length + result.unmatchedRows.length, bankRows.length, 'Case4.完整性 mod+unmatched=total');
       const row = result.unmatchedRows[0];
-      assertEq(row._hitChannelKey, '招商-北京', 'Case4.unmatched._hitChannelKey=招商-北京');
+      assertEq(row._hitChannelKey, 'SCB-LU', 'Case4.unmatched._hitChannelKey=SCB-LU');
       assertEq(row._matchStatus, '兜底', 'Case4.unmatched._matchStatus=兜底（行无匹配渠道）');
       assertEq(row._matchedChannelId, null, 'Case4.unmatched._matchedChannelId=null');
       // unmatched 行不应有 _hitScenarioId
@@ -295,12 +295,12 @@ async function run() {
   // ============================================================
   // Case 5：独立报表写入 — 3 行 mixed（专属命中 / 通用兜底 / 全未命中）→ dispatcher → writer → readback
   //   v2.1.9 D16=b（2026-05-27 用户拍板）：「匹配渠道」列改用 _hitChannelId 反查 channels.label
-  //     - 行 1（专属命中）：匹配渠道 = '工商-上海'（专属 channel label）
-  //     - 行 2（兜底通用）：匹配渠道 = '通用'（命中通用 → label='通用'，不是原始 '招商-北京'）
+  //     - 行 1（专属命中）：匹配渠道 = 'DB-GB'（专属 channel label）
+  //     - 行 2（兜底通用）：匹配渠道 = '通用'（命中通用 → label='通用'，不是原始 'SCB-LU'）
   //   验证：
   //     - 文件落 opts.reportDir / 命名 `命中场景行-{basename}-{timestamp}.xlsx`
   //     - Sheet 名「命中场景行」+ 列数 = headers + 3
-  //     - 行 1：匹配渠道='工商-上海' / 匹配状态='命中' / 命中场景=`[N] 名`
+  //     - 行 1：匹配渠道='DB-GB' / 匹配状态='命中' / 命中场景=`[N] 名`
   //     - 行 2：匹配渠道='通用' / 匹配状态='兜底' / 命中场景=`[N] 通用名`
   //     - unmatched 行不写本报表
   // ============================================================
@@ -308,9 +308,9 @@ async function run() {
     const env = setupNS5Env();
     const reportDir = path.join(env.tmpdir, 'reports');
     try {
-      const gsChan = channelsRepo.createChannel(env.db, { name: '工商', ownerLocation: '上海' });
+      const gsChan = channelsRepo.createChannel(env.db, { name: 'DB', ownerLocation: 'GB' });
       const dedicatedId = insertScenario(env.db, {
-        name: 'GS-SH-A', priority: 2, channelId: gsChan.id,
+        name: 'DB-GB-A', priority: 2, channelId: gsChan.id,
         conditionField: 'BillType', conditionValue: 'A', extractField: 'BizOrderId',
       });
       const generalId = insertScenario(env.db, {
@@ -321,9 +321,9 @@ async function run() {
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const headers = ['Channel', '地区', 'BillType', 'BizOrderId', 'CustomerRef', 'ReconciliationId'];
       const bankRows = [
-        { _rowId: 'R1', Channel: '工商', 地区: '上海', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: '', ReconciliationId: '' },
-        { _rowId: 'R2', Channel: '招商', 地区: '北京', BillType: 'X', BizOrderId: '', CustomerRef: 'CUST-X', ReconciliationId: '' },
-        { _rowId: 'R3', Channel: '建行', 地区: '深圳', BillType: 'Z', BizOrderId: '', CustomerRef: '', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'DB', 地区: 'GB', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: '', ReconciliationId: '' },
+        { _rowId: 'R2', Channel: 'SCB', 地区: 'LU', BillType: 'X', BizOrderId: '', CustomerRef: 'CUST-X', ReconciliationId: '' },
+        { _rowId: 'R3', Channel: 'HSBC', 地区: 'SG', BillType: 'Z', BizOrderId: '', CustomerRef: '', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });
@@ -333,7 +333,7 @@ async function run() {
       // v2.1.9 D16=b：验证 dispatcher 写入 _hitChannelId
       const r1Modified = result.modifiedRows.find((r) => r._rowId === 'R1');
       const r2Modified = result.modifiedRows.find((r) => r._rowId === 'R2');
-      assertEq(r1Modified._hitChannelId, gsChan.id, 'Case5.R1._hitChannelId=专属（工商-上海）');
+      assertEq(r1Modified._hitChannelId, gsChan.id, 'Case5.R1._hitChannelId=专属（DB-GB）');
       assertEq(r2Modified._hitChannelId, 1, 'Case5.R2._hitChannelId=通用（兜底命中）');
 
       // 找到 displayIndex 用于断言文案
@@ -371,14 +371,14 @@ async function run() {
 
       // 行 2（excel 1-based，row 1 是表头；R1 在数据行 1 = sheet row 2）
       // 由于 modifiedRows 顺序按 dispatcher 处理顺序（保留 bankRows 顺序），R1 是 modifiedRows[0]
-      // v2.1.9 D16=b：R1 命中专属 → 匹配渠道='工商-上海'
+      // v2.1.9 D16=b：R1 命中专属 → 匹配渠道='DB-GB'
       const row2 = sheet.getRow(2);
-      assertEq(row2.getCell(lastBase + 1).value, '工商-上海', 'Case5.row2 匹配渠道=工商-上海（专属 label）');
+      assertEq(row2.getCell(lastBase + 1).value, 'DB-GB', 'Case5.row2 匹配渠道=DB-GB（专属 label）');
       assertEq(row2.getCell(lastBase + 2).value, '命中', 'Case5.row2 匹配状态=命中');
-      assertEq(row2.getCell(lastBase + 3).value, `[${dedicatedDi}] GS-SH-A`, `Case5.row2 命中场景=[${dedicatedDi}] GS-SH-A`);
+      assertEq(row2.getCell(lastBase + 3).value, `[${dedicatedDi}] DB-GB-A`, `Case5.row2 命中场景=[${dedicatedDi}] DB-GB-A`);
 
       // 行 3 = R2 (兜底命中通用)
-      // v2.1.9 D16=b：R2 实际命中通用 → 匹配渠道='通用'（不是原始 '招商-北京'）
+      // v2.1.9 D16=b：R2 实际命中通用 → 匹配渠道='通用'（不是原始 'SCB-LU'）
       const row3 = sheet.getRow(3);
       assertEq(row3.getCell(lastBase + 1).value, '通用', 'Case5.row3 匹配渠道=通用（兜底命中通用 label）');
       assertEq(row3.getCell(lastBase + 2).value, '兜底', 'Case5.row3 匹配状态=兜底');
@@ -411,10 +411,10 @@ async function run() {
   {
     const env = setupNS5Env();
     try {
-      const gsChan = channelsRepo.createChannel(env.db, { name: '工商', ownerLocation: '上海' });
+      const gsChan = channelsRepo.createChannel(env.db, { name: 'DB', ownerLocation: 'GB' });
       // 专属：BillType=A → ReconciliationId 写 BizOrderId
       const dedicatedId = insertScenario(env.db, {
-        name: 'GS-SH-A', priority: 2, channelId: gsChan.id,
+        name: 'DB-GB-A', priority: 2, channelId: gsChan.id,
         conditionField: 'BillType', conditionValue: 'A', extractField: 'BizOrderId',
       });
       // 通用：BillType=A → ReconciliationId 写 CustomerRef
@@ -425,7 +425,7 @@ async function run() {
 
       const scenarios = loadEnabledScenariosWithChannel(env.db);
       const bankRows = [
-        { _rowId: 'R1', Channel: '工商', 地区: '上海', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: 'CUST-001', ReconciliationId: '' },
+        { _rowId: 'R1', Channel: 'DB', 地区: 'GB', BillType: 'A', BizOrderId: 'BIZ-001', CustomerRef: 'CUST-001', ReconciliationId: '' },
       ];
 
       const result = runAllScenarios(bankRows, null, scenarios, { channelsRepo, db: env.db });

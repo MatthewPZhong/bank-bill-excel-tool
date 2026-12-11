@@ -202,7 +202,7 @@ async function run() {
     });
     const lifecycle = createLifecycle(service, controller);
     const policyRegistry = createTaskPolicyRegistry();
-    const templates = [{ id: 7, name: '测试银行-上海' }];
+    const templates = [{ id: 7, name: '测试银行-GB' }];
     // Step 3b 起模板多一个账号含无法写入 Excel 字符的大账号（月度余额的账号取自模板大账号）
     const extraBigAccounts = [];
     const database = {
@@ -228,7 +228,7 @@ async function run() {
         lifecycle, policyRegistry, contracts, taskRunId,
         channel: 'new-account:generate',
         payload: { accounts: [{
-          bankName: '测试银行', location: '上海', bankAccount: '622200009999',
+          bankName: '测试银行', location: 'GB', bankAccount: '622200009999',
           openingDate, isMultiCurrency: false, currency: 'USD', currencies: []
         }] }
       });
@@ -275,8 +275,8 @@ async function run() {
         lifecycle, policyRegistry, contracts, taskRunId,
         channel: 'new-account:generate',
         payload: { accounts: [
-          { bankName: '测试银行', location: '上海', bankAccount: '622200007777', openingDate, isMultiCurrency: false, currency: 'USD', currencies: [] },
-          { bankName: '测试\uFFFF银行', location: '上海', bankAccount: '622200008888', openingDate, isMultiCurrency: false, currency: 'USD', currencies: [] }
+          { bankName: '测试银行', location: 'GB', bankAccount: '622200007777', openingDate, isMultiCurrency: false, currency: 'USD', currencies: [] },
+          { bankName: '测试\uFFFF银行', location: 'GB', bankAccount: '622200008888', openingDate, isMultiCurrency: false, currency: 'USD', currencies: [] }
         ] }
       });
       assertEq(run.result && run.result.status, 'error', `${label}.返回错误`);
@@ -297,13 +297,13 @@ async function run() {
       const label = 'Step3.月度余额装配';
       writeBalanceSeedRecords(storageRoot, '测试银行', [
         { merchantId: '6222000011112222', currency: 'USD', billDate: '2026-09-30', endBalance: 1234.56,
-          templateName: '测试银行-上海' }
+          templateName: '测试银行-GB' }
       ]);
       const taskRunId = 'deferred-monthly-success';
       const run3 = await runDeferred({
         lifecycle, policyRegistry, contracts, taskRunId,
         channel: 'monthly-balance:assemble',
-        payload: { templateScope: 'single', templateName: '测试银行-上海', year: 2026, month: 9 }
+        payload: { templateScope: 'single', templateName: '测试银行-GB', year: 2026, month: 9 }
       });
       assertEq(run3.result && run3.result.status, 'ready', `${label}.业务结果 ready（${run3.result && run3.result.message}）`);
       assertEq(run3.result && run3.result.summary && run3.result.summary.count, 1, `${label}.装配 1 条记录`);
@@ -327,14 +327,14 @@ async function run() {
       const invalid = await runDeferred({
         lifecycle, policyRegistry, contracts, taskRunId: 'deferred-monthly-invalid',
         channel: 'monthly-balance:assemble',
-        payload: { templateScope: 'single', templateName: '测试银行-上海', year: 2026, month: 13 }
+        payload: { templateScope: 'single', templateName: '测试银行-GB', year: 2026, month: 13 }
       });
       assertEq(invalid.result && invalid.result.errorCode, 'MONTHLY_BALANCE_INVALID_INPUT', `${label}.月份无效`);
       assertEq(getExports().monthlyBalance, null, `${label}.不再保留上一期的待导出文件`);
       const again = await runDeferred({
         lifecycle, policyRegistry, contracts, taskRunId: 'deferred-monthly-again',
         channel: 'monthly-balance:assemble',
-        payload: { templateScope: 'single', templateName: '测试银行-上海', year: 2026, month: 9 }
+        payload: { templateScope: 'single', templateName: '测试银行-GB', year: 2026, month: 9 }
       });
       assertEq(again.result && again.result.status, 'ready', `${label}.重新装配成功`);
     }
@@ -347,16 +347,16 @@ async function run() {
       extraBigAccounts.push({ merchantId: '62220000\uFFFF', currency: 'USD' });
       writeBalanceSeedRecords(storageRoot, '测试银行', [
         { merchantId: '6222000011112222', currency: 'USD', billDate: '2026-09-30', endBalance: 1234.56,
-          templateName: '测试银行-上海' },
+          templateName: '测试银行-GB' },
         { merchantId: '62220000\uFFFF', currency: 'USD', billDate: '2026-10-31', endBalance: 1,
-          templateName: '测试银行-上海' }
+          templateName: '测试银行-GB' }
       ]);
       const before = errorResults.length;
       const taskRunId = 'deferred-monthly-unwritable';
       const run = await runDeferred({
         lifecycle, policyRegistry, contracts, taskRunId,
         channel: 'monthly-balance:assemble',
-        payload: { templateScope: 'single', templateName: '测试银行-上海', year: 2026, month: 10 }
+        payload: { templateScope: 'single', templateName: '测试银行-GB', year: 2026, month: 10 }
       });
       const result = run.result || {};
       assertEq(result.status, 'error', `${label}.返回错误`);
@@ -382,7 +382,7 @@ async function run() {
       const run4 = await runDeferred({
         lifecycle, policyRegistry, contracts, taskRunId,
         channel: 'monthly-balance:assemble',
-        payload: { templateScope: 'single', templateName: '测试银行-上海', year: 2026, month: 8 }
+        payload: { templateScope: 'single', templateName: '测试银行-GB', year: 2026, month: 8 }
       });
       assertEq(run4.result && run4.result.status, 'empty', `${label}.返回 empty`);
       assertNoBatch(service, { label, taskRunId, batchContext: run4.batchContext, initialPlan: run4.initialPlan });

@@ -1,5 +1,14 @@
 # 版本功能变更清单
 
+## v3.2.28（2026-12-11）
+
+- **发生额存在负数**（[spec](../changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md) D3–D5、§4.2、§9.1）：模板映射 `amountMappingRules.negativeAmountConversion: true`（只在勾选时多这一个键，未勾选时生成配置逐字不变；勾选的模板写模板包 v15）；`normalizers.js` `convertNegativeAmountPair` 只在一侧是负数、另一侧为空或 0 时换边，主映射、按字段区分发生额（主映射与拆分行）、拆分行 Credit / Debit 映射与合并组同一口径，明细+余额账单核对与 Billflow 共用。`file-service.js` 只在即将换边时另读一次逐格证据（`readNegativeAmountEvidence`）：负数另一侧、负数一侧取值时看过的格、决定收支的条件格（按字段区分发生额到首条命中规则为止、「根据字段值过滤账单」的过滤条件）无法确认时报 `NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE`；网页表格等推断数值的文件按单元格原文判定，特征值按原文重新提取。活动日志按文件记转换行数。
+- **存在特殊日期格式 / 个性化映射设置排序**（同上 spec §4.1、§4.4）：只改名称、Tips 与显示顺序，存储键不变。
+- **模板文件按选择导出**（同上 spec §4.3）：导出 IPC 带所选模板 id 直到写文件；部分导出不能写入 `templates/template-library.json`（`pathsAlias` 比较 realpath 与 inode），模板包版本按所选模板计算。
+- **退款回填「根据特征值匹配」**（[spec](../changes/v3.2.28/feat/refund-feature-value-match/spec.md) §3–§7）：场景 config 新键 `featureValueMatchEnabled`（只认 `true`，缺键为关闭）、`featureValues`、`featureValueMatchRule`；引擎 `r5-refund-order-backfill.js` `matchFeatureValue` 为 L5b 精准层，排在 S3c / S4 之前，沿用同组严格 1↔1 批量裁决；`refund-feature-value.js` 负责配置校验、取值与比较。fail-closed：可能已丢精度的长数字、`_xHHHH_` 写法、Excel 错误值写法、非文本银行取值，数值（含编排器经 `isRewrittenBankValue` 判定的前序场景改写值）只在「等于」整格时参与。无效配置记 `refund-backfill-invalid-feature-value-match`。
+- **测试夹具**：测试与预览样例的银行、地区改用海外银行写法（`chore/test-fixture-overseas-banks`，变基到 v3.2.27 后补齐新增用例）。
+- **Excel 错误值字面量**：`EXCEL_ERROR_LITERALS` 移到 `src/backend/file-service/common.js`，读取器与退款特征值层共用。
+
 ## v3.2.27（2026-12-10）
 
 本轮包含 7 个分支，均以 `v3.2.26` 标签（`5b810633`）为基线，按开始时间先后 `--no-ff` 合入：`feat/statement-dual-template-check`（`e5872365` → `125a67ef`）、`feat/ai-assistant-chat-enhancements`（`f5be309a` → `52cbbd35`）、`feat/archive-storage-change-dialog`（`fb1aec5c` → `674bc95e`）、`feat/dynamic-background-follow`（`3f8493e5` → `e0e625a8`）、`perf/xlsx-sst-spill-batch-io`（`86458ce5` → `44db16cf`）、`feat/refund-backfill-s4-tolerance`（`97e0c9b2` → `c2491a25`）、`perf/toolbox-rows-csv-direct`（`d7e1d0a4` → `9b0a2620`）。`origin/main` 仍为基线，没有需要合入的提交。

@@ -747,7 +747,7 @@ test('operation body gate 冻结 SafeError/cancel ACK，并拒绝 privacy 与 ma
     { userPath: '/Users/alice/input.xlsx' },
     { '用户路径': '/tmp/input.xlsx' },
     { rawRow: { cell: 'private' } },
-    { message: 'rawRow=招商银行第3行' },
+    { message: 'rawRow=SCB第3行' },
     { message: '订单号：CN-PRIVATE-001' },
     { message: '金额明细: 借方100.00' },
     { message: 'ReconID=R-PRIVATE' },

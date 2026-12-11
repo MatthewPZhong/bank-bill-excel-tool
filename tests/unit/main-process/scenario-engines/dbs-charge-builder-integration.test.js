@@ -12,9 +12,9 @@
 //
 // 覆盖 4 种中台行渠道组合（付款渠道→收款渠道，即资金流向）：
 //   ① DBS→DBS：付款渠道=DBS、收款渠道=DBS → in+out 两腿都含 DBS → 两腿都命中并标 FundTransfer-in/out。
-//   ② DBS→外部(ICBC)：付款渠道=DBS、收款渠道=ICBC → 仅出腿（付款侧 DBS）命中标 FundTransfer-out；入腿不命中。
-//   ③ 外部(ICBC)→DBS：付款渠道=ICBC、收款渠道=DBS → 仅入腿（收款侧 DBS）命中标 FundTransfer-in；出腿不命中。
-//   ④ 外部→外部(ICBC→CITI)：付款渠道=ICBC、收款渠道=CITI → 两腿都不含 DBS → 完全不命中。
+//   ② DBS→外部(DB)：付款渠道=DBS、收款渠道=DB → 仅出腿（付款侧 DBS）命中标 FundTransfer-out；入腿不命中。
+//   ③ 外部(DB)→DBS：付款渠道=DB、收款渠道=DBS → 仅入腿（收款侧 DBS）命中标 FundTransfer-in；出腿不命中。
+//   ④ 外部→外部(DB→CITI)：付款渠道=DB、收款渠道=CITI → 两腿都不含 DBS → 完全不命中。
 //
 // 字段名一律经 FT_RECON_FIELD_MAP 常量取（与 builder / 引擎同一真相，含全角括号）；绝不手敲。
 
@@ -112,10 +112,10 @@ test.describe('builder↔DBS-Charge 端到端联测（方向感知门控，🔴 
     assert.ok(findMod(modifications, 'bOut', 'FundType'));
   });
 
-  test('② DBS→外部(ICBC)：付款渠道=DBS、收款渠道=ICBC → 仅出腿命中（标 FundTransfer-out）；入腿不命中', () => {
-    // 资金流向 DBS→外部：付款侧=DBS（out 腿含 DBS）、收款侧=ICBC（in 腿不含 DBS）。
+  test('② DBS→外部(DB)：付款渠道=DBS、收款渠道=DB → 仅出腿命中（标 FundTransfer-out）；入腿不命中', () => {
+    // 资金流向 DBS→外部：付款侧=DBS（out 腿含 DBS）、收款侧=DB（in 腿不含 DBS）。
     const { rows: dispRows } = buildFundTransferReconRows([
-      midRow({ [M.receiveChannel]: 'ICBC' }) // 收款渠道=ICBC（in 腿渠道）；付款渠道仍 DBS（out 腿渠道）
+      midRow({ [M.receiveChannel]: 'DB' }) // 收款渠道=DB（in 腿渠道）；付款渠道仍 DBS（out 腿渠道）
     ]);
     const bIn = bankRow({
       rowId: 'bIn',
@@ -131,17 +131,17 @@ test.describe('builder↔DBS-Charge 端到端联测（方向感知门控，🔴 
     // 出腿命中（付款渠道=DBS）。
     assert.equal(bOut.ReconciliationId, 'SER1', '出腿命中赋 ReconciliationId');
     assert.equal(bOut.FundType, FT_OUT, '出腿标 FundTransfer-out');
-    // 入腿不命中（收款渠道=ICBC，in 腿不进 dispRows）—— 即便 bIn 金额/卡号都齐，也不应被赋值/改写。
+    // 入腿不命中（收款渠道=DB，in 腿不进 dispRows）—— 即便 bIn 金额/卡号都齐，也不应被赋值/改写。
     assert.equal(bIn.ReconciliationId, '', '入腿不命中（收款渠道≠DBS）→ ReconciliationId 不赋');
     assert.equal(bIn.FundType, 'Inbound', '入腿不命中 → FundType 不动');
     assert.equal(findMod(modifications, 'bIn', 'ReconciliationId'), undefined);
     assert.equal(findMod(modifications, 'bIn', 'FundType'), undefined);
   });
 
-  test('③ 外部(ICBC)→DBS：付款渠道=ICBC、收款渠道=DBS → 仅入腿命中（标 FundTransfer-in）；出腿不命中', () => {
-    // 资金流向 外部→DBS：付款侧=ICBC（out 腿不含 DBS）、收款侧=DBS（in 腿含 DBS）。
+  test('③ 外部(DB)→DBS：付款渠道=DB、收款渠道=DBS → 仅入腿命中（标 FundTransfer-in）；出腿不命中', () => {
+    // 资金流向 外部→DBS：付款侧=DB（out 腿不含 DBS）、收款侧=DBS（in 腿含 DBS）。
     const { rows: dispRows } = buildFundTransferReconRows([
-      midRow({ [M.payChannel]: 'ICBC' }) // 付款渠道=ICBC（out 腿渠道）；收款渠道仍 DBS（in 腿渠道）
+      midRow({ [M.payChannel]: 'DB' }) // 付款渠道=DB（out 腿渠道）；收款渠道仍 DBS（in 腿渠道）
     ]);
     const bIn = bankRow({
       rowId: 'bIn',
@@ -157,16 +157,16 @@ test.describe('builder↔DBS-Charge 端到端联测（方向感知门控，🔴 
     // 入腿命中（收款渠道=DBS）。
     assert.equal(bIn.ReconciliationId, 'SER1', '入腿命中赋 ReconciliationId');
     assert.equal(bIn.FundType, FT_IN, '入腿标 FundTransfer-in');
-    // 出腿不命中（付款渠道=ICBC，out 腿不进 dispRows）。
+    // 出腿不命中（付款渠道=DB，out 腿不进 dispRows）。
     assert.equal(bOut.ReconciliationId, '', '出腿不命中（付款渠道≠DBS）→ ReconciliationId 不赋');
     assert.equal(bOut.FundType, 'Outbound', '出腿不命中 → FundType 不动');
     assert.equal(findMod(modifications, 'bOut', 'ReconciliationId'), undefined);
     assert.equal(findMod(modifications, 'bOut', 'FundType'), undefined);
   });
 
-  test('④ 外部→外部(ICBC→CITI)：付款渠道=ICBC、收款渠道=CITI → 两腿都不含 DBS → 完全不命中（零改动）', () => {
+  test('④ 外部→外部(DB→CITI)：付款渠道=DB、收款渠道=CITI → 两腿都不含 DBS → 完全不命中（零改动）', () => {
     const { rows: dispRows } = buildFundTransferReconRows([
-      midRow({ [M.payChannel]: 'ICBC', [M.receiveChannel]: 'CITI' })
+      midRow({ [M.payChannel]: 'DB', [M.receiveChannel]: 'CITI' })
     ]);
     const bIn = bankRow({
       rowId: 'bIn',
@@ -192,11 +192,11 @@ test.describe('builder↔DBS-Charge 端到端联测（方向感知门控，🔴 
       // ① DBS→DBS
       midRow({ [M.channelSerial]: 'S1', [M.payCard]: 'P1', [M.payeeCard]: 'R1', [M.payChannel]: 'DBS', [M.receiveChannel]: 'DBS' }),
       // ② DBS→外部
-      midRow({ [M.channelSerial]: 'S2', [M.payCard]: 'P2', [M.payeeCard]: 'R2', [M.payChannel]: 'DBS', [M.receiveChannel]: 'ICBC' }),
+      midRow({ [M.channelSerial]: 'S2', [M.payCard]: 'P2', [M.payeeCard]: 'R2', [M.payChannel]: 'DBS', [M.receiveChannel]: 'DB' }),
       // ③ 外部→DBS
-      midRow({ [M.channelSerial]: 'S3', [M.payCard]: 'P3', [M.payeeCard]: 'R3', [M.payChannel]: 'ICBC', [M.receiveChannel]: 'DBS' }),
+      midRow({ [M.channelSerial]: 'S3', [M.payCard]: 'P3', [M.payeeCard]: 'R3', [M.payChannel]: 'DB', [M.receiveChannel]: 'DBS' }),
       // ④ 外部→外部
-      midRow({ [M.channelSerial]: 'S4', [M.payCard]: 'P4', [M.payeeCard]: 'R4', [M.payChannel]: 'ICBC', [M.receiveChannel]: 'CITI' })
+      midRow({ [M.channelSerial]: 'S4', [M.payCard]: 'P4', [M.payeeCard]: 'R4', [M.payChannel]: 'DB', [M.receiveChannel]: 'CITI' })
     ];
     const { rows: dispRows } = buildFundTransferReconRows(mids);
 
@@ -222,14 +222,14 @@ test.describe('builder↔DBS-Charge 端到端联测（方向感知门控，🔴 
     assert.equal(byId.out1.FundType, FT_OUT, '① out 腿标 FundTransfer-out');
     assert.equal(byId.out1.ReconciliationId, 'S1');
     // ② DBS→外部：仅出腿命中。
-    assert.equal(byId.in2.FundType, 'Inbound', '② 入腿不命中（收款 ICBC）');
+    assert.equal(byId.in2.FundType, 'Inbound', '② 入腿不命中（收款 DB）');
     assert.equal(byId.in2.ReconciliationId, '');
     assert.equal(byId.out2.FundType, FT_OUT, '② 出腿命中（付款 DBS）');
     assert.equal(byId.out2.ReconciliationId, 'S2');
     // ③ 外部→DBS：仅入腿命中。
     assert.equal(byId.in3.FundType, FT_IN, '③ 入腿命中（收款 DBS）');
     assert.equal(byId.in3.ReconciliationId, 'S3');
-    assert.equal(byId.out3.FundType, 'Outbound', '③ 出腿不命中（付款 ICBC）');
+    assert.equal(byId.out3.FundType, 'Outbound', '③ 出腿不命中（付款 DB）');
     assert.equal(byId.out3.ReconciliationId, '');
     // ④ 外部→外部：全不命中。
     assert.equal(byId.in4.FundType, 'Inbound', '④ 入腿不命中');

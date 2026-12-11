@@ -37,12 +37,12 @@ function listHandler(readBalanceAdjustmentsStrict) {
 
 test('附加值列表读取失败一律报错，不按空列表返回成功；读得到时只给本渠道的记录', () => {
   assert.ok(listCall, '应能在 src/main.js 找到 balance-adjustment:list');
-  const denied = listHandler(() => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); })(null, '工商-上海');
+  const denied = listHandler(() => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }); })(null, 'DB-GB');
   assert.equal(denied.status, 'error');
   assert.equal(denied.errorCode, 'BALANCE_ADJUSTMENT_READ_FAILED');
   assert.match(denied.message, /permission denied/);
-  const unsafe = listHandler(() => { throw new FileValidationError('BALANCE_ADJUSTMENT_FILE_UNSAFE', '附加值文件有读不出来的记录'); })(null, '工商-上海');
+  const unsafe = listHandler(() => { throw new FileValidationError('BALANCE_ADJUSTMENT_FILE_UNSAFE', '附加值文件有读不出来的记录'); })(null, 'DB-GB');
   assert.deepEqual([unsafe.status, unsafe.errorCode], ['error', 'BALANCE_ADJUSTMENT_FILE_UNSAFE']);
-  const ok = listHandler(() => [{ templateName: '工商-上海', adjustmentValue: 10 }, { templateName: '工商-北京', adjustmentValue: 5 }])(null, '工商-上海');
-  assert.deepEqual(ok, { status: 'success', adjustments: [{ templateName: '工商-上海', adjustmentValue: 10 }] });
+  const ok = listHandler(() => [{ templateName: 'DB-GB', adjustmentValue: 10 }, { templateName: 'DB-LU', adjustmentValue: 5 }])(null, 'DB-GB');
+  assert.deepEqual(ok, { status: 'success', adjustments: [{ templateName: 'DB-GB', adjustmentValue: 10 }] });
 });

@@ -127,7 +127,7 @@ async function run() {
     const regularFile = path.join(tmpDir, '银行对账单-常规.xlsx');
     writeBankStatementFile(regularFile, [
       { BizId: 'B1', Channel: 'ADM', '地区': '', 'Credit Amount': '100' },
-      { BizId: 'B2', Channel: 'Other', '地区': 'CN', 'Credit Amount': '200' } // 常规渠道 → 不应吞为入金表
+      { BizId: 'B2', Channel: 'Other', '地区': 'FR', 'Credit Amount': '200' } // 常规渠道 → 不应吞为入金表
     ]);
     const detRegular = await detectTableType(regularFile, ALL_TABLE_SIGNATURES);
     assertEq(detRegular.status, 'matched', '用例1 常规银行对账单 detector status=matched（不 ambiguous，证 UT-D1 不回归）');

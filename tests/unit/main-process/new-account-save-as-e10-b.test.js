@@ -77,7 +77,7 @@ function generationPayload() {
   return {
     accounts: [{
       bankName: '测试银行',
-      location: '上海',
+      location: 'GB',
       bankAccount: '622200001234',
       openingDate: '2026-02-28',
       isMultiCurrency: true,

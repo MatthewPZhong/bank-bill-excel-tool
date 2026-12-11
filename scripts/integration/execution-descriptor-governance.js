@@ -130,7 +130,7 @@ async function inlineScenario() {
   const generationInput = createNewAccountWorkerInput({
     filePlan: filePlan([templatePath], [path.join(dir, 'generation-target.xlsx')], 'new-account:generate'),
     templatePath,
-    payload: { accounts: [{ bankName: '测试银行', location: '上海', bankAccount: '622200001234',
+    payload: { accounts: [{ bankName: '测试银行', location: 'GB', bankAccount: '622200001234',
       openingDate: '2026-02-28', isMultiCurrency: false, currency: 'CNY', currencies: [] }] },
     asOfDate: '2026-03-02', stagingRoot: sourceDir,
     stagingResourceId: path.basename(sourcePath), generationPath: sourcePath

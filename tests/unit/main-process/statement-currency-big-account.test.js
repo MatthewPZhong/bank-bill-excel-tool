@@ -92,7 +92,7 @@ const fns = loadMainFunctions([
   'isMultiBigAccountMapping',
   'classifyCurrencyOnlyEntries',
   'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive',
-  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled',
+  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled',
   'isCrossSheetBackfillEnabled'
 ], {
   ...CONSTANTS,
@@ -124,7 +124,7 @@ const fns = loadMainFunctions([
   path
 });
 
-const TEMPLATE = { id: 7, name: '招商银行-上海', headers: ['日期', '币种', '收入', '支出', '摘要'] };
+const TEMPLATE = { id: 7, name: 'SCB-GB', headers: ['日期', '币种', '收入', '支出', '摘要'] };
 const CODES = ['CNY', 'USD', 'EUR', 'HKD'];
 
 function mappingsWith(overrides = {}) {
@@ -251,15 +251,15 @@ test('读回时存储标记显示为选项文字，不当成「自己输入」�
 
 test('生成配置读取模板的 币种 → 大账号，没有配置时拒绝', () => {
   currencyBigAccountsByTemplateId.set(7, [{ currency: 'USD', merchantId: 'NET1' }, { currency: 'EUR', merchantId: '' }]);
-  assert.deepEqual(fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, '招商银行-上海'), {
-    templateName: '招商银行-上海',
+  assert.deepEqual(fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, 'SCB-GB'), {
+    templateName: 'SCB-GB',
     pairs: [{ currency: 'USD', merchantId: 'NET1' }]
   });
 
   currencyBigAccountsByTemplateId.set(7, []);
   assert.throws(
-    () => fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, '招商银行-上海'),
-    (error) => error.code === 'CURRENCY_BIG_ACCOUNT_CONFIG_MISSING' && /招商银行-上海/.test(error.message)
+    () => fns.buildCurrencyBigAccountMappingConfig(TEMPLATE, 'SCB-GB'),
+    (error) => error.code === 'CURRENCY_BIG_ACCOUNT_CONFIG_MISSING' && /SCB-GB/.test(error.message)
   );
 });
 
@@ -267,8 +267,9 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   // v3.2.18：特征值包升为 v7；v3.2.19：用到拆分账单费用账单的包写 v8；v3.2.21：逻辑取值候补含特征值、用到费用账单字段映射
   //   特殊处理写 v9；用到跨 Sheet 回填的包写 v10；v3.2.24：含余额账单模板的包写 v11；v3.2.25：勾选「优先识读
   //   文件名/sheet名」的包写 v12；v3.2.26：勾选「单一日期文件过滤原始账单」的包写 v13；只用到本模式的包仍写 v6
-  //   v3.2.27：含「明细+余额账单」模板的包写 v14
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 14);
+  //   v3.2.27：含「明细+余额账单」模板的包写 v14；v3.2.28：勾选「发生额存在负数」的包写 v15
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 15);
+  assert.equal(CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION, 15);
   assert.equal(CONSTANTS.SINGLE_DATE_FILTER_BUNDLE_VERSION, 13);
   assert.equal(CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION, 12);
   assert.equal(CONSTANTS.TEMPLATE_TYPE_BUNDLE_VERSION, 11);
@@ -282,7 +283,7 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
     const filePath = path.join(dir, `v${bundleVersion}.json`);
     fs.writeFileSync(filePath, JSON.stringify({
       bundleVersion,
-      templates: [{ name: '招商银行-上海', headers: ['日期'], mappings: [], ...extra }]
+      templates: [{ name: 'SCB-GB', headers: ['日期'], mappings: [], ...extra }]
     }));
     return filePath;
   };
@@ -314,10 +315,10 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   assert.throws(() => readBundle(write(CONSTANTS.SUPPORTED_BUNDLE_VERSION + 1)), /请升级应用后再导入/);
 
   // v3.2.24：模板类型只在 v≥11 且属于渠道的条目上认「余额账单」，其余一律按明细账单
-  assert.equal(readBundle(write(11, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'balance');
+  assert.equal(readBundle(write(11, { channelName: 'SCB', templateType: 'balance' })).templates[0].templateType, 'balance');
   assert.equal(readBundle(write(11, { templateType: 'balance' })).templates[0].templateType, 'detail');
-  assert.equal(readBundle(write(11, { channelName: '招商银行' })).templates[0].templateType, 'detail');
-  assert.equal(readBundle(write(10, { channelName: '招商银行', templateType: 'balance' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(11, { channelName: 'SCB' })).templates[0].templateType, 'detail');
+  assert.equal(readBundle(write(10, { channelName: 'SCB', templateType: 'balance' })).templates[0].templateType, 'detail');
 });
 
 test('按文件名映射导入：识别本模式文件，用于跳过或阻断大账号选择', () => {

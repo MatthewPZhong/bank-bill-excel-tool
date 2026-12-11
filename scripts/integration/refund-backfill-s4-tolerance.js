@@ -63,7 +63,7 @@ function saveRefundConfig(appDb, id, patch, removeKeys = []) {
 
 const bank = (rowId, amount, billDate, extra = {}) => ({
   _rowId: rowId, ReconciliationId: `RID-${rowId}`, FundType: 'Ach Return', MerchantId: 'M001', Currency: 'USD',
-  'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: '工商', 地区: '上海',
+  'Credit Amount': 0, 'Debit Amount': amount, BillDate: billDate, Channel: 'DB', 地区: 'GB',
   ChannelOrderNo: '', CustomerRef: '', 'Extra Information': '', 'Payment Detail': '', 'Drawee Name': '',
   ...extra
 });

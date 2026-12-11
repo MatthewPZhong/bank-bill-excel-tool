@@ -122,11 +122,11 @@ test.beforeEach(() => {
   db.exec('PRAGMA foreign_keys = ON;');
   setupDb();
 
-  // 准备渠道：工商-上海（id=2）/ 招商-北京（id=3）/ 通用-通用（id=1，自动）
+  // 准备渠道：DB-GB（id=2）/ SCB-LU（id=3）/ 通用-通用（id=1，自动）
   channels = {
     general: channelsRepo.getBuiltinGeneral(db),
-    icbc_sh: channelsRepo.createChannel(db, { name: '工商', ownerLocation: '上海' }),
-    cmb_bj: channelsRepo.createChannel(db, { name: '招商', ownerLocation: '北京' })
+    db_gb: channelsRepo.createChannel(db, { name: 'DB', ownerLocation: 'GB' }),
+    scb_lu: channelsRepo.createChannel(db, { name: 'SCB', ownerLocation: 'LU' })
   };
 });
 
@@ -141,8 +141,8 @@ test.afterEach(() => {
 
 test.describe('buildChannelKey', () => {
   test('正常 row → "Channel-地区"', () => {
-    const row = makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'X' });
-    assert.strictEqual(buildChannelKey(row), '工商-上海');
+    const row = makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'X' });
+    assert.strictEqual(buildChannelKey(row), 'DB-GB');
   });
 
   test('空字段 → "-"', () => {
@@ -155,16 +155,16 @@ test.describe('buildChannelKey', () => {
   });
 
   test('字段前后空格 trim', () => {
-    const row = makeBankRow({ rowId: 'r1', channel: '  招商  ', location: '  北京  ', customerRef: 'X' });
-    assert.strictEqual(buildChannelKey(row), '招商-北京');
+    const row = makeBankRow({ rowId: 'r1', channel: '  SCB  ', location: '  LU  ', customerRef: 'X' });
+    assert.strictEqual(buildChannelKey(row), 'SCB-LU');
   });
 });
 
 test.describe('extractChannelName / extractChannelLocation', () => {
   test('正常字段 trim', () => {
-    const row = makeBankRow({ rowId: 'r1', channel: ' 工商 ', location: ' 上海 ', customerRef: 'X' });
-    assert.strictEqual(extractChannelName(row), '工商');
-    assert.strictEqual(extractChannelLocation(row), '上海');
+    const row = makeBankRow({ rowId: 'r1', channel: ' DB ', location: ' GB ', customerRef: 'X' });
+    assert.strictEqual(extractChannelName(row), 'DB');
+    assert.strictEqual(extractChannelLocation(row), 'GB');
   });
 
   test('null / undefined → ""', () => {
@@ -212,11 +212,11 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
   // 矩阵 1：_matchStatus='命中' + hit≠null（专属命中）
   test('矩阵 1：行匹配专属渠道 + 专属场景命中', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, name: '工商专属', channelId: channels.icbc_sh.id }),
+      makeC1Scenario({ id: 10, name: 'DB专属', channelId: channels.db_gb.id }),
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -225,24 +225,24 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
     assert.strictEqual(result.unmatchedRows.length, 0);
     const row = result.modifiedRows[0];
     assert.strictEqual(row._matchStatus, '命中');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id);
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id);
     assert.strictEqual(row._fallbackChannelId, null, '专属命中无 fallback');
-    assert.strictEqual(row._hitChannelKey, '工商-上海');
+    assert.strictEqual(row._hitChannelKey, 'DB-GB');
     // v2.1.9 D16=b：命中专属 → _hitChannelId = 专属渠道 id
-    assert.strictEqual(row._hitChannelId, channels.icbc_sh.id, '_hitChannelId 写入专属渠道 id');
+    assert.strictEqual(row._hitChannelId, channels.db_gb.id, '_hitChannelId 写入专属渠道 id');
     assert.strictEqual(row._hitScenarioId, 10, '专属场景 id=10 命中');
-    assert.strictEqual(row._hitScenarioName, '工商专属');
+    assert.strictEqual(row._hitScenarioName, 'DB专属');
   });
 
   // 矩阵 2：_matchStatus='命中' + hit≠null（通用兜底命中）
   test('矩阵 2：行匹配专属 + 专属无命中 → 通用兜底命中', () => {
     const scenarios = [
       // 专属场景 featureCode='ZZ' 不会命中（CustomerRef 不含 ZZ）
-      makeC1Scenario({ id: 10, name: '工商专属', channelId: channels.icbc_sh.id, featureCode: 'ZZ' }),
+      makeC1Scenario({ id: 10, name: 'DB专属', channelId: channels.db_gb.id, featureCode: 'ZZ' }),
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -250,7 +250,7 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
     assert.strictEqual(result.modifiedRows.length, 1, '通用兜底应命中');
     const row = result.modifiedRows[0];
     assert.strictEqual(row._matchStatus, '命中', '行匹配到专属，状态=命中');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id);
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id);
     assert.strictEqual(row._fallbackChannelId, channels.general.id, '通用兜底命中 → fallback 记录通用 id');
     // v2.1.9 D16=b：实际命中通用 → _hitChannelId = 通用 id（不是专属 id）
     assert.strictEqual(row._hitChannelId, channels.general.id, '_hitChannelId 写入实际命中通用 id');
@@ -261,11 +261,11 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
   // 矩阵 3：_matchStatus='命中' + hit=null（专属+通用都未命中 → Sheet 2）
   test('矩阵 3：行匹配专属 + 专属和通用都未命中 → unmatchedRows（Sheet 2）', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, name: '工商专属', channelId: channels.icbc_sh.id, featureCode: 'ZZ' }),
+      makeC1Scenario({ id: 10, name: 'DB专属', channelId: channels.db_gb.id, featureCode: 'ZZ' }),
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id, featureCode: 'YY' })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -274,9 +274,9 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
     assert.strictEqual(result.unmatchedRows.length, 1);
     const row = result.unmatchedRows[0];
     assert.strictEqual(row._matchStatus, '命中', '行匹配到专属，状态=命中（即使场景未命中）');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id);
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id);
     assert.strictEqual(row._fallbackChannelId, null, '未命中 fallback=null');
-    assert.strictEqual(row._hitChannelKey, '工商-上海');
+    assert.strictEqual(row._hitChannelKey, 'DB-GB');
     // v2.1.9 D16=b：未命中行 _hitChannelId=null
     assert.strictEqual(row._hitChannelId, null, '未命中行 _hitChannelId=null');
   });
@@ -287,8 +287,8 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id })
     ];
     const rows = [
-      // 浦发-深圳 不在 channels 表中
-      makeBankRow({ rowId: 'r1', channel: '浦发', location: '深圳', customerRef: 'AFT123456789012' })
+      // UBS-SG 不在 channels 表中
+      makeBankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -298,7 +298,7 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
     assert.strictEqual(row._matchStatus, '兜底', '未匹配渠道，状态=兜底');
     assert.strictEqual(row._matchedChannelId, null);
     assert.strictEqual(row._fallbackChannelId, null, '兜底直接走通用，不走 fallback 字段（fallback 字段仅在专属命中通用时记录）');
-    assert.strictEqual(row._hitChannelKey, '浦发-深圳', '保留原始 Channel-地区 用于审计');
+    assert.strictEqual(row._hitChannelKey, 'UBS-SG', '保留原始 Channel-地区 用于审计');
     assert.strictEqual(row._hitScenarioId, 11);
     // v2.1.9 D16=b：兜底命中通用 → _hitChannelId = 通用 id
     assert.strictEqual(row._hitChannelId, channels.general.id, '_hitChannelId 写入通用 id');
@@ -310,7 +310,7 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id, featureCode: 'YY' })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '浦发', location: '深圳', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -320,7 +320,7 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
     const row = result.unmatchedRows[0];
     assert.strictEqual(row._matchStatus, '兜底');
     assert.strictEqual(row._matchedChannelId, null);
-    assert.strictEqual(row._hitChannelKey, '浦发-深圳');
+    assert.strictEqual(row._hitChannelKey, 'UBS-SG');
     // v2.1.9 D16=b：未命中行 _hitChannelId=null
     assert.strictEqual(row._hitChannelId, null, '未命中行 _hitChannelId=null');
   });
@@ -332,31 +332,31 @@ test.describe('runAllScenarios 双维调度 — spec §2.2 4 种行结果矩阵'
 test.describe('v2.1.9 D16=b：_hitChannelId 写入语义', () => {
   test('命中专属渠道场景 → _hitChannelId = 专属渠道 id', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id, name: 'icbc-sh' })
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id, name: 'db-sh' })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.modifiedRows.length, 1);
-    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.icbc_sh.id);
+    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.db_gb.id);
   });
 
   test('命中通用渠道场景（行匹配专属，但走 fallback）→ _hitChannelId = 通用 id（不是专属）', () => {
     const scenarios = [
       // 专属不命中（featureCode 不匹配）
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id, featureCode: 'ZZ' }),
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id, featureCode: 'ZZ' }),
       // 通用命中
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.modifiedRows.length, 1);
     const row = result.modifiedRows[0];
     assert.strictEqual(row._hitChannelId, channels.general.id, '命中通用 → _hitChannelId=通用 id（即使行匹配专属）');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id, '_matchedChannelId 仍是行匹配的专属 id');
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id, '_matchedChannelId 仍是行匹配的专属 id');
     assert.notStrictEqual(row._hitChannelId, row._matchedChannelId, '两个字段语义不同：matchedChannelId=行 / hitChannelId=场景');
   });
 
@@ -374,30 +374,30 @@ test.describe('v2.1.9 D16=b：_hitChannelId 写入语义', () => {
 
   test('未命中行（专属+通用都未命中）→ unmatchedRows 行 _hitChannelId=null', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id, featureCode: 'ZZ' }),
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id, featureCode: 'ZZ' }),
       makeC1Scenario({ id: 11, channelId: channels.general.id, featureCode: 'YY' })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.unmatchedRows.length, 1);
     assert.strictEqual(result.unmatchedRows[0]._hitChannelId, null);
   });
 
-  test('用户场景（BOSH-CN → 通用兜底）：_hitChannelId=通用 id（不是 BOSH-CN 行原始 key）', () => {
-    // 复现用户反馈：导入 BOSH-CN 银行账单，库内只有通用渠道
+  test('用户场景（BNP-FR → 通用兜底）：_hitChannelId=通用 id（不是 BNP-FR 行原始 key）', () => {
+    // 复现用户反馈（渠道名为虚构）：导入 BNP-FR 银行账单，库内只有通用渠道
     const scenarios = [
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: 'BOSH', location: 'CN', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'BNP', location: 'FR', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
     assert.strictEqual(result.modifiedRows.length, 1);
     const row = result.modifiedRows[0];
     assert.strictEqual(row._hitChannelId, channels.general.id, 'writer 用此 id 反查 → "通用"');
-    assert.strictEqual(row._hitChannelKey, 'BOSH-CN', '_hitChannelKey 仍保留原始 BOSH-CN 用于审计');
+    assert.strictEqual(row._hitChannelKey, 'BNP-FR', '_hitChannelKey 仍保留原始 BNP-FR 用于审计');
     assert.strictEqual(row._matchStatus, '兜底');
   });
 });
@@ -410,12 +410,12 @@ test.describe('first-match-wins 不变量 + 分阶段执行', () => {
   test('阶段 A 命中 → 不进阶段 B（专属命中后通用不被尝试）', () => {
     const scenarios = [
       // 专属场景（CustomerRef='AFT*' 命中，写 ReconciliationId 为提取的 FT 编码）
-      makeC1Scenario({ id: 10, name: 'icbc-A', channelId: channels.icbc_sh.id }),
+      makeC1Scenario({ id: 10, name: 'db-A', channelId: channels.db_gb.id }),
       // 通用场景（featureCode 不同，理论上也能命中但应被 first-match-wins 拦下）
       makeC1Scenario({ id: 11, name: 'general-B', channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -433,12 +433,12 @@ test.describe('first-match-wins 不变量 + 分阶段执行', () => {
   test('单行最多命中 1 场景（first-match-wins 不变量）', () => {
     // 3 个专属场景全部理论可命中同一行；first-match-wins 应只命中 priority 最高
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id, priority: 1 }),
-      makeC1Scenario({ id: 11, channelId: channels.icbc_sh.id, priority: 3 }), // 最高
-      makeC1Scenario({ id: 12, channelId: channels.icbc_sh.id, priority: 2 })
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id, priority: 1 }),
+      makeC1Scenario({ id: 11, channelId: channels.db_gb.id, priority: 3 }), // 最高
+      makeC1Scenario({ id: 12, channelId: channels.db_gb.id, priority: 2 })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -449,13 +449,13 @@ test.describe('first-match-wins 不变量 + 分阶段执行', () => {
 
   test('modifiedRows + unmatchedRows = bankRows（互斥 + 完整）', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id }),
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id }),
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '浦发', location: '深圳', customerRef: 'no_match' }),  // 通用 featureCode=FT 也命中？customerRef 不含 FT → 未命中
-      makeBankRow({ rowId: 'r3', channel: '招商', location: '北京', customerRef: 'AFT999999999999' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'UBS', location: 'SG', customerRef: 'no_match' }),  // 通用 featureCode=FT 也命中？customerRef 不含 FT → 未命中
+      makeBankRow({ rowId: 'r3', channel: 'SCB', location: 'LU', customerRef: 'AFT999999999999' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
@@ -487,7 +487,7 @@ test.describe('向后兼容：deps 缺省走 v2.1.8 legacy 单维路径', () => 
   test('deps 为 undefined → legacy 路径（无 _hitChannelKey 字段）', () => {
     const scenarios = [makeC1Scenario({ id: 10 })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
 
     const result = runAllScenarios(rows, null, scenarios); // 无 deps
@@ -505,7 +505,7 @@ test.describe('向后兼容：deps 缺省走 v2.1.8 legacy 单维路径', () => 
   test('deps 为 null → legacy 路径', () => {
     const scenarios = [makeC1Scenario({ id: 10 })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, null);
     assert.strictEqual(result.modifiedRows.length, 1);
@@ -515,7 +515,7 @@ test.describe('向后兼容：deps 缺省走 v2.1.8 legacy 单维路径', () => 
   test('deps 缺 channelsRepo → fallback legacy 单维', () => {
     const scenarios = [makeC1Scenario({ id: 10 })];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, { db });
     assert.strictEqual(result.modifiedRows.length, 1);
@@ -530,11 +530,11 @@ test.describe('向后兼容：deps 缺省走 v2.1.8 legacy 单维路径', () => 
 test.describe('v2.1.8 输出契约：hitScenarios / displayIndex / stats', () => {
   test('双维路径 hitScenarios 含 { id, displayIndex, name }', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
     scenarios[0].displayIndex = 3;  // 手工设 displayIndex 验证传透
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -544,8 +544,8 @@ test.describe('v2.1.8 输出契约：hitScenarios / displayIndex / stats', () =>
       id: 10,
       displayIndex: 3,
       name: 'C1-10',
-      channelId: channels.icbc_sh.id,
-      channelName: '工商'
+      channelId: channels.db_gb.id,
+      channelName: 'DB'
     });
   });
 
@@ -554,8 +554,8 @@ test.describe('v2.1.8 输出契约：hitScenarios / displayIndex / stats', () =>
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '浦发', location: '深圳', customerRef: 'AFT111111111111' }),
-      makeBankRow({ rowId: 'r2', channel: '建行', location: '南京', customerRef: 'AFT222222222222' })
+      makeBankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', customerRef: 'AFT111111111111' }),
+      makeBankRow({ rowId: 'r2', channel: 'HSBC', location: 'NL', customerRef: 'AFT222222222222' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -570,11 +570,11 @@ test.describe('v2.1.8 输出契约：hitScenarios / displayIndex / stats', () =>
 
   test('双维路径 stats 字段完整（hitRowCount / unmatchedRowCount / skippedC4/C3Count）', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' }),
-      makeBankRow({ rowId: 'r2', channel: '浦发', location: '深圳', customerRef: 'no_match' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' }),
+      makeBankRow({ rowId: 'r2', channel: 'UBS', location: 'SG', customerRef: 'no_match' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -597,15 +597,15 @@ test.describe('兼容性：旧 scenarios 无 channelId', () => {
     delete scenario.channelId;
 
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, [scenario], makeDeps());
 
     assert.strictEqual(result.modifiedRows.length, 1);
     const row = result.modifiedRows[0];
-    // 行匹配到工商-上海（matchedChannel=icbc_sh），但场景在通用 → 走阶段 B 兜底
-    assert.strictEqual(row._matchStatus, '命中', '行匹配工商-上海');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id);
+    // 行匹配到DB-GB（matchedChannel=db_gb），但场景在通用 → 走阶段 B 兜底
+    assert.strictEqual(row._matchStatus, '命中', '行匹配DB-GB');
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id);
     assert.strictEqual(row._fallbackChannelId, channels.general.id, '场景在通用 → fallback');
     assert.strictEqual(row._hitScenarioId, 10);
   });
@@ -633,13 +633,13 @@ test.describe('runAllScenarios 输入校验', () => {
 
   test('空 scenarios + 双维 → 所有行进 unmatchedRows', () => {
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, [], makeDeps());
     assert.strictEqual(result.modifiedRows.length, 0);
     assert.strictEqual(result.unmatchedRows.length, 1);
-    assert.strictEqual(result.unmatchedRows[0]._hitChannelKey, '工商-上海');
-    assert.strictEqual(result.unmatchedRows[0]._matchStatus, '命中', '行仍匹配到工商-上海渠道');
+    assert.strictEqual(result.unmatchedRows[0]._hitChannelKey, 'DB-GB');
+    assert.strictEqual(result.unmatchedRows[0]._matchStatus, '命中', '行仍匹配到DB-GB渠道');
   });
 });
 
@@ -757,10 +757,10 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
   // case 1：阶段 A 专属 channel C3 命中
   test('case 1：阶段 A 专属 channel C3 命中 + gw 行被消费', () => {
     const scenarios = [
-      makeC3Scenario({ id: 10, name: 'C3-icbc', channelId: channels.icbc_sh.id })
+      makeC3Scenario({ id: 10, name: 'C3-db', channelId: channels.db_gb.id })
     ];
     const rows = [
-      makeC3BankRow({ rowId: 'r1', channel: '工商', location: '上海', creditAmount: 100 })
+      makeC3BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', creditAmount: 100 })
     ];
     const gwRows = [
       { Amount: 100, Reference: 'GW-REF-A' }
@@ -769,20 +769,20 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
 
     assert.strictEqual(result.modifiedRows.length, 1, '阶段 A 应命中');
     assert.strictEqual(result.modifiedRows[0]._hitScenarioId, 10);
-    assert.strictEqual(result.modifiedRows[0]._matchedChannelId, channels.icbc_sh.id);
-    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.icbc_sh.id);
+    assert.strictEqual(result.modifiedRows[0]._matchedChannelId, channels.db_gb.id);
+    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.db_gb.id);
     assert.strictEqual(result.modifiedRows[0].ReconciliationId, 'GW-REF-A', '应写入 gw Reference');
   });
 
   // case 2：C3 阶段 A 同 channel 多行 1v1 — 🔴 资金红线护栏
   test('case 2：阶段 A 同 channel 多 bank 行多 gw 行严格 1v1（C3 资金红线 1v1 不变量）', () => {
     const scenarios = [
-      makeC3Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC3Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
-    // 2 行 bank 都金额=100 + matched 工商-上海
+    // 2 行 bank 都金额=100 + matched DB-GB
     const rows = [
-      makeC3BankRow({ rowId: 'r1', channel: '工商', location: '上海', creditAmount: 100 }),
-      makeC3BankRow({ rowId: 'r2', channel: '工商', location: '上海', creditAmount: 100 })
+      makeC3BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', creditAmount: 100 }),
+      makeC3BankRow({ rowId: 'r2', channel: 'DB', location: 'GB', creditAmount: 100 })
     ];
     // 2 行 gw 都金额=100 但 Reference 不同
     const gwRows = [
@@ -800,11 +800,11 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
   // case 3：C3 阶段 A gw 不够 → 部分 bank 未命中
   test('case 3：阶段 A C3 gw 行不够 → 多余 bank 行 unmatched', () => {
     const scenarios = [
-      makeC3Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC3Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
     const rows = [
-      makeC3BankRow({ rowId: 'r1', channel: '工商', location: '上海', creditAmount: 100 }),
-      makeC3BankRow({ rowId: 'r2', channel: '工商', location: '上海', creditAmount: 100 })
+      makeC3BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', creditAmount: 100 }),
+      makeC3BankRow({ rowId: 'r2', channel: 'DB', location: 'GB', creditAmount: 100 })
     ];
     const gwRows = [
       { Amount: 100, Reference: 'GW-A' }
@@ -821,7 +821,7 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
     const scenarios = [
       // 专属 C3 reconFields 比通用严格（金额必须 200）→ 不会命中 100
       {
-        ...makeC3Scenario({ id: 10, channelId: channels.icbc_sh.id }),
+        ...makeC3Scenario({ id: 10, channelId: channels.db_gb.id }),
         config: {
           reconFields: [
             { seq: 1, gwField: 'Amount', bankField: '发生额绝对值' },
@@ -833,7 +833,7 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
       makeC3Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      makeC3BankRow({ rowId: 'r1', channel: '工商', location: '上海', creditAmount: 100 })
+      makeC3BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', creditAmount: 100 })
     ];
     const gwRows = [
       // 第一个不命中专属（StrictKey 不匹配 OrderId），但命中通用
@@ -854,8 +854,8 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
       makeC3Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      // 浦发-深圳 不在 channels 表
-      makeC3BankRow({ rowId: 'r1', channel: '浦发', location: '深圳', creditAmount: 100 })
+      // UBS-SG 不在 channels 表
+      makeC3BankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', creditAmount: 100 })
     ];
     const gwRows = [
       { Amount: 100, Reference: 'GW-GEN' }
@@ -871,14 +871,14 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
   test('case 6：跨 channel + 跨场景的 gw 行允许多次消费（已知边界，记录不抛错）', () => {
     // 同一个 gwRow 在专属 C3 + 通用 C3 都能匹配（同 reconFields = Amount）
     const scenarios = [
-      makeC3Scenario({ id: 10, channelId: channels.icbc_sh.id }),
+      makeC3Scenario({ id: 10, channelId: channels.db_gb.id }),
       makeC3Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      // r1: matched 工商-上海 → 走阶段 A 专属（消费 gw[0]）
-      makeC3BankRow({ rowId: 'r1', channel: '工商', location: '上海', creditAmount: 100 }),
-      // r2: 未 matched 浦发-深圳 → 走阶段 B 通用（理论能消费 gw[0]，但已被消费 → 红线问题？）
-      makeC3BankRow({ rowId: 'r2', channel: '浦发', location: '深圳', creditAmount: 100 })
+      // r1: matched DB-GB → 走阶段 A 专属（消费 gw[0]）
+      makeC3BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', creditAmount: 100 }),
+      // r2: 未 matched UBS-SG → 走阶段 B 通用（理论能消费 gw[0]，但已被消费 → 红线问题？）
+      makeC3BankRow({ rowId: 'r2', channel: 'UBS', location: 'SG', creditAmount: 100 })
     ];
     const gwRows = [
       { Amount: 100, Reference: 'GW-A' }
@@ -895,7 +895,7 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C3 矩阵 case 1-6', () => {
     // 严格断言：r1 必命中专属
     const r1 = result.modifiedRows.find((r) => r._rowId === 'r1');
     assert.ok(r1, 'r1 应被专属命中');
-    assert.strictEqual(r1._hitChannelId, channels.icbc_sh.id);
+    assert.strictEqual(r1._hitChannelId, channels.db_gb.id);
   });
 });
 
@@ -903,12 +903,12 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C2 矩阵 case 7-10', () => {
   // case 7：阶段 A 专属 C2 笛卡尔配对成功 — 🔴 修复 SR1 #2（per-row 路径 C2 失效）
   test('case 7：阶段 A 专属 C2 leftRow + rightRow 笛卡尔配对成功（修复 SR1 #2）', () => {
     const scenarios = [
-      makeC2Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC2Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
     // 2 行 bank：A 行（type=A，leftType=1） + B 行（type=B，rightType=2）+ 同 channel 同 OrderId
     const rows = [
-      makeC2BankRow({ rowId: 'r1', channel: '工商', location: '上海', type: 'A', orderId: 'O1' }),
-      makeC2BankRow({ rowId: 'r2', channel: '工商', location: '上海', type: 'B', orderId: 'O1' })
+      makeC2BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', type: 'A', orderId: 'O1' }),
+      makeC2BankRow({ rowId: 'r2', channel: 'DB', location: 'GB', type: 'B', orderId: 'O1' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -922,10 +922,10 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C2 矩阵 case 7-10', () => {
   // case 8：阶段 A 专属 C2 单行入参（防御性 — 仅 leftType 一行）
   test('case 8：阶段 A 专属 C2 仅 leftRow 一行 → 无配对 → unmatched（不抛错）', () => {
     const scenarios = [
-      makeC2Scenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC2Scenario({ id: 10, channelId: channels.db_gb.id })
     ];
     const rows = [
-      makeC2BankRow({ rowId: 'r1', channel: '工商', location: '上海', type: 'A', orderId: 'O1' })
+      makeC2BankRow({ rowId: 'r1', channel: 'DB', location: 'GB', type: 'A', orderId: 'O1' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -939,10 +939,10 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C2 矩阵 case 7-10', () => {
       // 通用 C2（无专属）
       makeC2Scenario({ id: 11, channelId: channels.general.id })
     ];
-    // 招商-北京 是已知 channel，但无专属 C2 → 进阶段 B 通用
+    // SCB-LU 是已知 channel，但无专属 C2 → 进阶段 B 通用
     const rows = [
-      makeC2BankRow({ rowId: 'r1', channel: '招商', location: '北京', type: 'A', orderId: 'O1' }),
-      makeC2BankRow({ rowId: 'r2', channel: '招商', location: '北京', type: 'B', orderId: 'O1' })
+      makeC2BankRow({ rowId: 'r1', channel: 'SCB', location: 'LU', type: 'A', orderId: 'O1' }),
+      makeC2BankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', type: 'B', orderId: 'O1' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -956,11 +956,11 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — C2 矩阵 case 7-10', () => {
   // case 10：C2 reconFields=0 衍生方案 A 无条件赋值
   test('case 10：C2 reconFields=0 衍生方案 A — 命中 billType 即写字段（不走笛卡尔）', () => {
     const scenarios = [
-      makeC2NoReconFieldsScenario({ id: 10, channelId: channels.icbc_sh.id })
+      makeC2NoReconFieldsScenario({ id: 10, channelId: channels.db_gb.id })
     ];
     const rows = [
       {
-        _rowId: 'r1', Channel: '工商', 地区: '上海',
+        _rowId: 'r1', Channel: 'DB', 地区: 'GB',
         type: 'X', // 命中 billType seq=1
         'Remark-description': ''
       }
@@ -979,20 +979,20 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
     // C2 想配对 r1 + r2，但 r1 已锁定 → C2 收到 unlocked = [r2] → 无法配对（leftRows 空）
     const scenarios = [
       // C1 priority=3 优先（专属 + 高优先级 → 阶段 A 先跑）
-      makeC1Scenario({ id: 10, channelId: channels.icbc_sh.id, priority: 3 }),
+      makeC1Scenario({ id: 10, channelId: channels.db_gb.id, priority: 3 }),
       // C2 priority=1
-      makeC2Scenario({ id: 11, channelId: channels.icbc_sh.id, priority: 1 })
+      makeC2Scenario({ id: 11, channelId: channels.db_gb.id, priority: 1 })
     ];
     const rows = [
       // r1：C1 能命中（AFT123 含 FT 编码）+ C2 是 leftType A
       {
-        _rowId: 'r1', Channel: '工商', 地区: '上海',
+        _rowId: 'r1', Channel: 'DB', 地区: 'GB',
         CustomerRef: 'AFT123456789012', ReconciliationId: '',
         type: 'A', OrderId: 'O1', 'Remark-description': ''
       },
       // r2：仅 C2 rightType B（CustomerRef 不含 AFT）
       {
-        _rowId: 'r2', Channel: '工商', 地区: '上海',
+        _rowId: 'r2', Channel: 'DB', 地区: 'GB',
         CustomerRef: 'no_match', ReconciliationId: '',
         type: 'B', OrderId: 'O1', 'Remark-description': ''
       }
@@ -1011,20 +1011,20 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
   // case 12：C3 命中行后同行 C2 不再处理
   test('case 12：C3 命中行 → 锁定后 C2 同 channel 同行不再处理', () => {
     const scenarios = [
-      makeC3Scenario({ id: 10, channelId: channels.icbc_sh.id, priority: 3 }),
-      makeC2Scenario({ id: 11, channelId: channels.icbc_sh.id, priority: 1 })
+      makeC3Scenario({ id: 10, channelId: channels.db_gb.id, priority: 3 }),
+      makeC2Scenario({ id: 11, channelId: channels.db_gb.id, priority: 1 })
     ];
-    // r1：C3 能命中（金额 100 + 工商-上海）+ 同时是 C2 leftType A（type=A + OrderId=O1）
+    // r1：C3 能命中（金额 100 + DB-GB）+ 同时是 C2 leftType A（type=A + OrderId=O1）
     // r2: 仅 C2 rightType B（type=B + OrderId=O1）
     const rows = [
       {
-        _rowId: 'r1', Channel: '工商', 地区: '上海',
+        _rowId: 'r1', Channel: 'DB', 地区: 'GB',
         'Credit Amount': 100, 'Debit Amount': 0,
         ReconciliationId: '',
         type: 'A', OrderId: 'O1', 'Remark-description': ''
       },
       {
-        _rowId: 'r2', Channel: '工商', 地区: '上海',
+        _rowId: 'r2', Channel: 'DB', 地区: 'GB',
         'Credit Amount': 0, 'Debit Amount': 0,
         ReconciliationId: '',
         type: 'B', OrderId: 'O1', 'Remark-description': ''
@@ -1062,12 +1062,12 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
         extractByOtherField: null
       }
     }).id;
-    db.prepare('UPDATE scenarios SET channel_id = ? WHERE id = ?').run(channels.icbc_sh.id, s1Id);
+    db.prepare('UPDATE scenarios SET channel_id = ? WHERE id = ?').run(channels.db_gb.id, s1Id);
 
     // 第二个同名场景留在通用渠道（migration 后 UNIQUE (channel_id, name) 允许跨 channel 同名）
     const s2Id = scenariosRepo.createScenario(db, {
       category: 'extract-recon-id',
-      name: '对账场景',  // 同名（不同 channel_id：通用 = 1，s1 = icbc-sh）→ migration 后允许
+      name: '对账场景',  // 同名（不同 channel_id：通用 = 1，s1 = db-sh）→ migration 后允许
       priority: 1,
       enabled: true,
       config: {
@@ -1088,13 +1088,13 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
       ...scenariosRepo.getScenario(db, s.id) // 加 config
     }));
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, detailScenarios, makeDeps());
 
     assert.strictEqual(result.modifiedRows.length, 1, '行命中');
-    // 命中专属（icbc-sh）— 阶段 A 优先于阶段 B 通用
-    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.icbc_sh.id, '命中专属（阶段 A 优先）');
+    // 命中专属（db-sh）— 阶段 A 优先于阶段 B 通用
+    assert.strictEqual(result.modifiedRows[0]._hitChannelId, channels.db_gb.id, '命中专属（阶段 A 优先）');
   });
 
   // case 14：全部场景在通用 + 行 matched 专属 → 阶段 A 空跑 → 阶段 B 兜底命中
@@ -1104,15 +1104,15 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      // 行匹配 工商-上海（专属）
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      // 行匹配 DB-GB（专属）
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
     assert.strictEqual(result.modifiedRows.length, 1);
     const row = result.modifiedRows[0];
     assert.strictEqual(row._hitChannelId, channels.general.id, '阶段 B 命中通用');
-    assert.strictEqual(row._matchedChannelId, channels.icbc_sh.id, '行仍 matched 专属');
+    assert.strictEqual(row._matchedChannelId, channels.db_gb.id, '行仍 matched 专属');
     assert.strictEqual(row._fallbackChannelId, channels.general.id, '专属未命中 + 通用命中 → fallback 通用');
     assert.strictEqual(row._matchStatus, '命中', '行 matched 专属，状态=命中');
   });
@@ -1123,8 +1123,8 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
       makeC1Scenario({ id: 11, channelId: channels.general.id })
     ];
     const rows = [
-      // 浦发-深圳 不在 channels 表
-      makeBankRow({ rowId: 'r1', channel: '浦发', location: '深圳', customerRef: 'AFT123456789012' })
+      // UBS-SG 不在 channels 表
+      makeBankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -1134,7 +1134,7 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
     assert.strictEqual(row._matchedChannelId, null, '未 matched 任何渠道 → matchedChannelId=null');
     assert.strictEqual(row._hitChannelId, channels.general.id, '兜底命中通用');
     assert.strictEqual(row._fallbackChannelId, null, '兜底场景：fallback=null（仅在 matched 专属命中通用时才记录）');
-    assert.strictEqual(row._hitChannelKey, '浦发-深圳', '_hitChannelKey 保留原始审计 key');
+    assert.strictEqual(row._hitChannelKey, 'UBS-SG', '_hitChannelKey 保留原始审计 key');
   });
 });
 
@@ -1151,18 +1151,18 @@ test.describe('v2.1.9 SR-FIX-1 spec §16.4 — 混合 case 11-15', () => {
 test.describe('v3.0.3 PR-E：hitScenarios channelId/channelName + 去重键含 channelId', () => {
   test('双维专属命中 → hitScenarios 附带 channelId/channelName（专属渠道）', () => {
     const scenarios = [
-      makeC1Scenario({ id: 10, name: '工商专属', channelId: channels.icbc_sh.id })
+      makeC1Scenario({ id: 10, name: 'DB专属', channelId: channels.db_gb.id })
     ];
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT123456789012' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
     assert.strictEqual(result.stats.hitScenarios.length, 1);
     const hit = result.stats.hitScenarios[0];
     assert.strictEqual(hit.id, 10);
-    assert.strictEqual(hit.channelId, channels.icbc_sh.id, 'channelId = 专属渠道 id');
-    assert.strictEqual(hit.channelName, '工商', 'channelName = channels.name（专属渠道名）');
+    assert.strictEqual(hit.channelId, channels.db_gb.id, 'channelId = 专属渠道 id');
+    assert.strictEqual(hit.channelName, 'DB', 'channelName = channels.name（专属渠道名）');
   });
 
   test('双维通用兜底命中 → channelName = 「通用」', () => {
@@ -1170,8 +1170,8 @@ test.describe('v3.0.3 PR-E：hitScenarios channelId/channelName + 去重键含 c
       makeC1Scenario({ id: 11, name: '通用', channelId: channels.general.id })
     ];
     const rows = [
-      // 浦发-深圳 未匹配渠道 → 阶段 B 通用兜底命中
-      makeBankRow({ rowId: 'r1', channel: '浦发', location: '深圳', customerRef: 'AFT123456789012' })
+      // UBS-SG 未匹配渠道 → 阶段 B 通用兜底命中
+      makeBankRow({ rowId: 'r1', channel: 'UBS', location: 'SG', customerRef: 'AFT123456789012' })
     ];
     const result = runAllScenarios(rows, null, scenarios, makeDeps());
 
@@ -1183,16 +1183,16 @@ test.describe('v3.0.3 PR-E：hitScenarios channelId/channelName + 去重键含 c
 
   test('同一 scenario.id 在两个渠道各命中 → 去重键含 channelId → 产生两条 hitScenarios', () => {
     // scenarioA / scenarioB 共享 id=10 + displayIndex=3，但 channelId 不同（专属 / 通用）。
-    // r1 匹配工商-上海 → 阶段 A 命中 scenarioA（专属）；
-    // r2 浦发-深圳 未匹配渠道 → 阶段 B 命中 scenarioB（通用兜底）。
+    // r1 匹配DB-GB → 阶段 A 命中 scenarioA（专属）；
+    // r2 UBS-SG 未匹配渠道 → 阶段 B 命中 scenarioB（通用兜底）。
     // 去重键 `${channelId}:10` 不同 → 两条都进 hitScenarios（验证 PR-E 多对多去重语义）。
-    const scenarioA = makeC1Scenario({ id: 10, name: '对账场景', channelId: channels.icbc_sh.id });
+    const scenarioA = makeC1Scenario({ id: 10, name: '对账场景', channelId: channels.db_gb.id });
     scenarioA.displayIndex = 3;
     const scenarioB = makeC1Scenario({ id: 10, name: '对账场景', channelId: channels.general.id });
     scenarioB.displayIndex = 3;
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT111111111111' }),
-      makeBankRow({ rowId: 'r2', channel: '浦发', location: '深圳', customerRef: 'AFT222222222222' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT111111111111' }),
+      makeBankRow({ rowId: 'r2', channel: 'UBS', location: 'SG', customerRef: 'AFT222222222222' })
     ];
     const result = runAllScenarios(rows, null, [scenarioA, scenarioB], makeDeps());
 
@@ -1203,10 +1203,10 @@ test.describe('v3.0.3 PR-E：hitScenarios channelId/channelName + 去重键含 c
     assert.deepStrictEqual(result.stats.hitScenarios.map((h) => h.id), [10, 10]);
     assert.deepStrictEqual(result.stats.hitScenarios.map((h) => h.displayIndex), [3, 3],
       'displayIndex 保持原值（不被 channelId 改键影响）');
-    // 渠道名分别为「工商」（专属，阶段 A 先）/「通用」（阶段 B 后）
+    // 渠道名分别为「DB」（专属，阶段 A 先）/「通用」（阶段 B 后）
     const names = result.stats.hitScenarios.map((h) => h.channelName);
-    assert.ok(names.includes('工商') && names.includes('通用'),
-      `两条 channelName 应含「工商」+「通用」，实际 ${JSON.stringify(names)}`);
+    assert.ok(names.includes('DB') && names.includes('通用'),
+      `两条 channelName 应含「DB」+「通用」，实际 ${JSON.stringify(names)}`);
   });
 
   test('legacy 单维路径：hitScenarios 仍为 {id, displayIndex, name}（无 channelId/channelName）+ 去重键不变', () => {
@@ -1214,8 +1214,8 @@ test.describe('v3.0.3 PR-E：hitScenarios channelId/channelName + 去重键含 c
     const scenarios = [makeC1Scenario({ id: 10, name: 'legacy-C1' })];
     scenarios[0].displayIndex = 5;
     const rows = [
-      makeBankRow({ rowId: 'r1', channel: '工商', location: '上海', customerRef: 'AFT111111111111' }),
-      makeBankRow({ rowId: 'r2', channel: '招商', location: '北京', customerRef: 'AFT222222222222' })
+      makeBankRow({ rowId: 'r1', channel: 'DB', location: 'GB', customerRef: 'AFT111111111111' }),
+      makeBankRow({ rowId: 'r2', channel: 'SCB', location: 'LU', customerRef: 'AFT222222222222' })
     ];
     const result = runAllScenarios(rows, null, scenarios); // 无 deps
 

@@ -5,18 +5,19 @@
 //   1. buildPolicyChecklistSection — 表格生成 + 合计行 + 时间戳注释
 //   2. syncPolicyChecklist — in-place 替换 §七章节（保留其他章节）
 //   3. 边界：policy 文件无 §七 → 跳过；仅耗时 / 时间戳不同 → 不写文件；计数或脚本变化 → 回写
-//   4. formatChinaTimestamp — 东八区 + ISO 格式
+//   4. formatLosAngelesTimestamp — 固定洛杉矶时间 + ISO 格式（随夏令时取 -07:00 / -08:00）
 
 const { test, describe } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const {
   buildPolicyChecklistSection,
   syncPolicyChecklist,
-  formatChinaTimestamp,
+  formatLosAngelesTimestamp,
 } = require('../../../scripts/integration-runner');
 
 function makeResults(rows) {
@@ -37,15 +38,32 @@ function mkTempPolicy(content) {
   return { dir, filePath };
 }
 
-describe('formatChinaTimestamp', () => {
-  test('返回 ISO 格式 + +08:00 后缀', () => {
-    const ts = formatChinaTimestamp(new Date(Date.UTC(2026, 4, 27, 6, 30, 18))); // UTC 06:30:18 → CN 14:30:18
-    assert.strictEqual(ts, '2026-05-27T14:30:18+08:00');
+describe('formatLosAngelesTimestamp', () => {
+  test('夏令时返回 ISO 格式 + -07:00 后缀', () => {
+    const ts = formatLosAngelesTimestamp(new Date(Date.UTC(2026, 4, 27, 6, 30, 18))); // UTC 06:30:18 → PDT 前一天 23:30:18
+    assert.strictEqual(ts, '2026-05-26T23:30:18-07:00');
   });
 
-  test('零填充月日时分秒', () => {
-    const ts = formatChinaTimestamp(new Date(Date.UTC(2026, 0, 1, 0, 0, 0))); // UTC 00:00:00 → CN 08:00:00
-    assert.strictEqual(ts, '2026-01-01T08:00:00+08:00');
+  test('标准时返回 -08:00，跨年且零填充月日时分秒', () => {
+    const ts = formatLosAngelesTimestamp(new Date(Date.UTC(2026, 0, 1, 0, 0, 0))); // UTC 00:00:00 → PST 前一天 16:00:00
+    assert.strictEqual(ts, '2025-12-31T16:00:00-08:00');
+  });
+
+  test('夏令时切换前后偏移各自正确', () => {
+    assert.strictEqual(formatLosAngelesTimestamp(new Date('2026-03-08T09:59:59Z')), '2026-03-08T01:59:59-08:00');
+    assert.strictEqual(formatLosAngelesTimestamp(new Date('2026-03-08T10:00:00Z')), '2026-03-08T03:00:00-07:00');
+    assert.strictEqual(formatLosAngelesTimestamp(new Date('2026-11-01T08:59:59Z')), '2026-11-01T01:59:59-07:00');
+    assert.strictEqual(formatLosAngelesTimestamp(new Date('2026-11-01T09:00:00Z')), '2026-11-01T01:00:00-08:00');
+  });
+
+  test('不随运行机器的时区变化', () => {
+    const modulePath = require.resolve('../../../scripts/integration-runner');
+    const code = `process.stdout.write(require(${JSON.stringify(modulePath)}).formatLosAngelesTimestamp(new Date('2026-05-27T06:30:18Z')));`;
+    for (const tz of ['UTC', 'Asia/Tokyo', 'America/Los_Angeles']) {
+      const result = spawnSync(process.execPath, ['-e', code], { env: { ...process.env, TZ: tz }, encoding: 'utf8' });
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.strictEqual(result.stdout, '2026-05-26T23:30:18-07:00', tz);
+    }
   });
 });
 
@@ -55,7 +73,7 @@ describe('buildPolicyChecklistSection', () => {
       ['acquiring-bill-currency-idle-cleanup', 38, 212],
       ['bank-statement-hit-scenario-report', 44, 210],
     ]);
-    const md = buildPolicyChecklistSection(results, { timestamp: '2026-05-27T14:30:00+08:00' });
+    const md = buildPolicyChecklistSection(results, { timestamp: '2026-05-27T14:30:00-07:00' });
 
     assert.ok(md.includes('## 七、当前集成测试清单（自动同步）'), '应含 §七 章节标题');
     assert.ok(md.includes('| 脚本 | 用例数 | 断言数 | 耗时 (ms) |'), '应含表头');
@@ -66,9 +84,9 @@ describe('buildPolicyChecklistSection', () => {
 
   test('包含时间戳注释 + DO NOT EDIT 警告', () => {
     const md = buildPolicyChecklistSection(makeResults([['x', 1, 10]]), {
-      timestamp: '2026-05-27T14:30:00+08:00',
+      timestamp: '2026-05-27T14:30:00-07:00',
     });
-    assert.ok(md.includes('last-updated: 2026-05-27T14:30:00+08:00'), '应含 last-updated 时间戳');
+    assert.ok(md.includes('last-updated: 2026-05-27T14:30:00-07:00'), '应含 last-updated 时间戳');
     assert.ok(md.includes('DO NOT EDIT MANUALLY'), '应含 DO NOT EDIT 警告');
     assert.ok(md.includes('scripts/integration/*.js'), '应提示用户改源脚本而非清单');
   });
@@ -147,7 +165,7 @@ describe('syncPolicyChecklist', () => {
 
   function mkSyncedPolicy(rows) {
     const section = buildPolicyChecklistSection(makeResults(rows), {
-      timestamp: '2026-05-27T14:30:00+08:00',
+      timestamp: '2026-05-27T14:30:00-07:00',
     });
     return mkTempPolicy(`# 集成测试约定\n\n## 六、门禁\n内容\n\n${section}\n## 八、后续\n后续章节不动\n`);
   }
@@ -180,7 +198,7 @@ describe('syncPolicyChecklist', () => {
       const written = fs.readFileSync(filePath, 'utf8');
       assert.ok(written.includes('| `a.js` | 6 | 6 | 999 |'));
       assert.ok(written.includes('| `b.js` | 3 | 3 | 1 |'), '同次写入的其他行耗时一并刷新');
-      assert.ok(written.includes('last-updated: 2026-10-18T14:00:00+08:00'));
+      assert.ok(written.includes('last-updated: 2026-10-17T23:00:00-07:00'));
       assert.ok(written.includes('后续章节不动'), '后续章节正文保留');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

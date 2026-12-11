@@ -278,7 +278,7 @@ test('production generation seam对双非零真实抛错且零artifact；安全�
   const storageRoot = path.join(root, 'blocked-storage');
   const generation = createProductionGenerationSeam(storageRoot);
   const config = {
-    template: { name: '中行-上海' },
+    template: { name: 'CITI-GB' },
     mappingByTargetField: { MerchantId: 'Account' },
     balanceRequested: false
   };
@@ -310,7 +310,7 @@ test('production generation seam真实执行两batch current/all workbook、命�
   const storageRoot = path.join(root, 'generation-storage');
   const generation = createProductionGenerationSeam(storageRoot);
   const config = {
-    template: { name: '中行-上海' },
+    template: { name: 'CITI-GB' },
     mappingByTargetField: { MerchantId: 'Account' },
     balanceRequested: false
   };
@@ -345,7 +345,7 @@ test('production generation seam真实执行两batch current/all workbook、命�
   });
   let entryId = 0;
   let batchId = 0;
-  const session = createStatementImportSession({ templateId: 1, templateName: '中行-上海' });
+  const session = createStatementImportSession({ templateId: 1, templateName: 'CITI-GB' });
   const cache = { detail: null, balance: null, allDetail: null, allBalance: null };
   for (const [fileName, detailRows] of [['batch-one.xlsx', rows1], ['batch-two.xlsx', rows2]]) {
     const fileEntry = buildStatementFileEntry({
@@ -451,17 +451,17 @@ test('production generation seam覆盖混合币种alias、statement直取与calc
   });
   assert.deepEqual(directRows.slice(1).map((row) => row[2]), ['USD', 'USD', 'EUR']);
   const directConfig = {
-    template: { name: '中行-上海' },
+    template: { name: 'CITI-GB' },
     mappingByTargetField: { MerchantId: 'Account' },
     balanceRequested: true,
     balanceMode: 'statement'
   };
   // v3.2.16 起账单里的余额逐日校验、首日必须有种子：补上与账单首日衔接的人工种子。
   upsertBalanceSeedRecord(storageRoot, {
-    templateName: '中行-上海', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 900
+    templateName: 'CITI-GB', merchantId: 'M001', currency: 'USD', billDate: '2026-07-31', endBalance: 900
   });
   upsertBalanceSeedRecord(storageRoot, {
-    templateName: '中行-上海', merchantId: 'M001', currency: 'EUR', billDate: '2026-08-01', endBalance: 920
+    templateName: 'CITI-GB', merchantId: 'M001', currency: 'EUR', billDate: '2026-08-01', endBalance: 920
   });
   const directPrepared = generation.buildPreparedStatementBatchFromEntries({
     config: directConfig,
@@ -567,7 +567,7 @@ test('production generation seam缺calculated seed时冻结真实queue prompt且
     }
   });
   const config = {
-    template: { name: '中行-上海' },
+    template: { name: 'CITI-GB' },
     mappingByTargetField: { MerchantId: 'Account' },
     balanceRequested: true,
     balanceMode: 'calculated'
@@ -583,8 +583,8 @@ test('production generation seam缺calculated seed时冻结真实queue prompt且
     type: 'balance-seed-required',
     message: '因首次导入余额，请导入上一个账单日余额用于余额校验',
     prompt: {
-      templateName: '中行-上海',
-      bankName: '中行',
+      templateName: 'CITI-GB',
+      bankName: 'CITI',
       merchantId: 'M001',
       currency: 'USD',
       targetBillDate: '2026-08-01',
@@ -603,7 +603,7 @@ test('legacy current/all按真实session batch identity稳定取数，remove后�
   const root = createTempRoot(t);
   let nextEntry = 0;
   let nextBatch = 0;
-  const session = createStatementImportSession({ templateId: 1, templateName: '中行-上海' });
+  const session = createStatementImportSession({ templateId: 1, templateName: 'CITI-GB' });
   const generatedExports = {
     statementSessionKey: session.key,
     allDetail: { fileName: 'stale-detail.xlsx' },
@@ -683,12 +683,12 @@ test('legacy manual seed plan/write/read使用真实production store并冻结文
   const planResult = buildManualBalanceSeedPlan({
     payload: { billDate: '2026-07-31', endBalance: '1,234.56' },
     pendingPrompt: {
-      templateName: '中行-上海',
+      templateName: 'CITI-GB',
       merchantId: 'M001',
       currency: 'USD',
       targetBillDate: '2026-08-01'
     },
-    importContext: { template: { name: '中行-上海' } },
+    importContext: { template: { name: 'CITI-GB' } },
     generatedExports: { detail: { fileName: 'detail.xlsx' } },
     storageRoot
   });
@@ -705,9 +705,9 @@ test('legacy manual seed plan/write/read使用真实production store并冻结文
     .join('/');
   assert.equal(relativeSeedPath, GOLDEN.manualSeed.relativePath);
   assert.equal(fs.readFileSync(written.filePath, 'utf8'), GOLDEN.manualSeed.fileText);
-  assert.deepEqual(readBalanceSeedRecords(storageRoot, '中行'), [GOLDEN.manualSeed.record]);
+  assert.deepEqual(readBalanceSeedRecords(storageRoot, 'CITI'), [GOLDEN.manualSeed.record]);
   assert.deepEqual(findPreviousBalanceSeed(storageRoot, {
-    bankName: '中行',
+    bankName: 'CITI',
     merchantId: 'M001',
     currency: 'USD',
     beforeBillDate: '2026-08-01'

@@ -60,7 +60,7 @@ function bankRow({
     BillDate: '2026-06-07',
     ValueDate: '2026-06-08',
     Channel: 'CH-A',
-    '地区': 'HK',
+    '地区': 'AU',
     MerchantId: 'M001',
     Currency: 'USD',
     'Credit Amount': creditAmount,

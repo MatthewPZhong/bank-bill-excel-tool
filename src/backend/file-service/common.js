@@ -145,8 +145,15 @@ function assertNoUnwritableRowText(found) {
   ));
 }
 
+// Excel 的标准错误值（另存为 csv 时按显示文本写出；部分读取路径把错误格读成这些文本）
+const EXCEL_ERROR_LITERALS = new Set([
+  '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA', '#SPILL!', '#CALC!', '#FIELD!',
+  '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!', '#EXTERNAL!'
+]);
+
 module.exports = {
   detachString,
+  EXCEL_ERROR_LITERALS,
   FEATURE_FILTER_FIELD_TOKEN_PREFIX,
   FileValidationError,
   FIXED_FIELD_VALUE_PREFIX,

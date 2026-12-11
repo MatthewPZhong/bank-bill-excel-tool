@@ -121,6 +121,22 @@ const REFUND_BACKFILL_FIELD_MAP = Object.freeze({
   filter: Object.freeze({
     roStatusField: '状态', roSubmitted: 'SUBMITTED',
     bankFundType: 'FundType', achReturn: 'Ach Return'
+  }),
+  // —— v3.2.28「根据特征值匹配」（场景 config：featureValueMatchEnabled / featureValues / featureValueMatchRule）——
+  //   银行行按特征值取值 → 退款单「银行打款流水号」二跳到入金行（同 jpm.depositKeys）→ 入金字段按比较方式对特征值。
+  //   depositFields：匹配规则可选的入金字段 = 入金表实际保存的 14 列。引擎不 require 仓储，这里放字面量副本，
+  //     单测钉死与 linked-table-repository.js 的 BANK_DEPOSIT_FIELDS 一致；渲染端 scenarios.js 另有一份，单测同样钉死。
+  //   operators：只有「等于」「包含」（用户 2026-12-10 决定不提供「不等于」）。
+  //   partialSeparator：「取筛选字段的部分值作为特征值」存放的分隔符键；partialStartMax 同网银账单特征长度上限 200。
+  featureValue: Object.freeze({
+    roKey: '银行打款流水号',                                      // 二跳起点（入金行键同 jpm.depositKeys）
+    depositFields: Object.freeze([
+      'BizId', 'BillDate', 'ValueDate', 'Channel', '地区', 'MerchantId', 'Currency',
+      'Credit Amount', 'Debit Amount', 'ReconciliationId', 'ChannelOrderNo', 'CustomerRef', 'Payment Detail', 'FundType'
+    ]),
+    operators: Object.freeze(['等于', '包含']),
+    partialSeparator: 'partial',
+    partialStartMax: 200
   })
 });
 
@@ -179,6 +195,15 @@ const __missingRoColumns = REFUND_RO_COLUMNS.filter((f) => !__roSignature.has(f)
 if (__missingRoColumns.length > 0) {
   throw new Error(
     `[refund-backfill-fields] REFUND_RO_COLUMNS 含非 ZHONGTAI_REFUND_ORDER_SIGNATURE 字段（常量漂移）：${__missingRoColumns.join(', ')}`
+  );
+}
+
+// 启动期断言③（v3.2.28）：特征值匹配可选的入金字段全部 ∈ BANK_STATEMENT_FIELDS（与入金表同为内置 46 列名）。
+const __missingDepositFields = REFUND_BACKFILL_FIELD_MAP.featureValue.depositFields
+  .filter((f) => !BANK_STATEMENT_FIELDS.includes(f));
+if (__missingDepositFields.length > 0) {
+  throw new Error(
+    `[refund-backfill-fields] featureValue.depositFields 含非 BANK_STATEMENT_FIELDS 字段（常量漂移）：${__missingDepositFields.join(', ')}`
   );
 }
 

@@ -106,7 +106,7 @@ function loadEvidenceBuilder({ currencyCodes = ['USD', 'EUR', 'JPY'], channelSco
 function buildContext(entries, rows = entries.map((entry, index) => selectionRow(entry, index))) {
   return {
     statementSelectionSessionId: 'name-evidence-session',
-    template: { name: 'Bank-HK' },
+    template: { name: 'Bank-AU' },
     bigAccounts: BIG_ACCOUNTS,
     fileEntries: entries,
     rows,
@@ -360,8 +360,8 @@ test('v3.2.25 Billflow 自动制作：余额方式冲突的回执里，冲突涉
     ],
     [
       () => ({ normalizedAssignments: [] }), () => ({ assignments: [] }), () => [],
-      () => [{ channelName: 'NETABC123-上海', lines: [] }], () => [], () => [],
-      () => [], () => Object.assign(new Error('渠道「NETABC123-上海」下同一账户命中了余额方式不同的子模板'), {
+      () => [{ channelName: 'NETABC123-GB', lines: [] }], () => [], () => [],
+      () => [], () => Object.assign(new Error('渠道「NETABC123-GB」下同一账户命中了余额方式不同的子模板'), {
         code: 'CHANNEL_BALANCE_MODE_MISMATCH', detailLines: ['账户 NETABC123 / USD：子模板 A、子模板 B'], logMaskValues: ['NETABC123']
       }),
       maskAccountLikeTextForLog, () => false, () => {}, () => {}
@@ -372,7 +372,7 @@ test('v3.2.25 Billflow 自动制作：余额方式冲突的回执里，冲突涉
   });
   assert.deepEqual(result, {
     status: 'error',
-    message: '渠道「（9位账号）-上海」下同一账户命中了余额方式不同的子模板',
+    message: '渠道「（9位账号）-GB」下同一账户命中了余额方式不同的子模板',
     errorCode: 'CHANNEL_BALANCE_MODE_MISMATCH',
     detailLines: ['账户 （9位账号） / USD：子模板 A、子模板 B']
   });
@@ -476,7 +476,7 @@ test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整�
     [(entry) => entries.push(entry), normalize, NAME_SOURCE_LABELS, (templateId) => templateId === '__FILENAME_MAPPING__']
   );
   logAssignments({
-    template: { name: 'Bank-HK' },
+    template: { name: 'Bank-AU' },
     recognizedAssignments: [
       { rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' },
       { rowIndex: 1, merchantId: '7654321', currency: 'EUR', source: 'sheet-name', fileName: '12月流水.xlsx' }
@@ -488,21 +488,21 @@ test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整�
     domain: 'statement',
     message: '按文件名 / Sheet 名识别大账号，未弹出确认页',
     details: [
-      '模板名：Bank-HK',
+      '模板名：Bank-AU',
       '文件名：1234567_USD.xlsx；账户号：1234567；币种：USD；来源：文件名',
       '文件名：12月流水.xlsx；账户号：7654321；币种：EUR；来源：Sheet 名'
     ]
   }]);
-  logAssignments({ template: { name: 'Bank-HK' }, recognizedAssignments: null });
+  logAssignments({ template: { name: 'Bank-AU' }, recognizedAssignments: null });
   assert.equal(entries.length, 1);
   // 返回记录是否写入：没有要记的、日志函数未报告失败都算写入；日志函数报告失败（返回 false）时为 false
-  assert.equal(logAssignments({ template: { name: 'Bank-HK' }, recognizedAssignments: null }), true);
+  assert.equal(logAssignments({ template: { name: 'Bank-AU' }, recognizedAssignments: null }), true);
   const failing = loadFunction(
     'logRecognizedBigAccountAssignments',
     ['appendActivityLogEntry', 'normalizeCell', 'BIG_ACCOUNT_NAME_SOURCE_LABELS', 'isFilenameMappingMode'],
     [() => false, normalize, NAME_SOURCE_LABELS, () => false]
   );
-  assert.equal(failing({ template: { name: 'Bank-HK' }, recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: 'a.xlsx' }] }), false);
+  assert.equal(failing({ template: { name: 'Bank-AU' }, recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: 'a.xlsx' }] }), false);
   // 活动日志写入失败时向调用方报告（一般调用方不看返回值）
   const appendEntry = (appendActivityRecord) => Function(
     'activityLogFilePath', 'initializeActivityLog', 'appendActivityRecord',
@@ -519,7 +519,7 @@ test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整�
   // 按文件名映射模板导入：各文件可能命中不同模板，日志用该入口的固定名称
   logAssignments({
     templateId: '__FILENAME_MAPPING__',
-    template: { name: 'Bank-HK' },
+    template: { name: 'Bank-AU' },
     recognizedAssignments: [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' }]
   });
   assert.equal(entries[1].details[0], '模板名：按文件名映射模板');

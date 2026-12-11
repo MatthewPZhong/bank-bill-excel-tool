@@ -240,6 +240,13 @@ test.describe('CAUSE_MAP — v3.2.27 中台退款订单回填', () => {
     assert.match(cause, /退款订单回填设置/);
   });
 
+  test('v3.2.28 特征值匹配配置无效：原因写明本次未执行该层、其余匹配照常，并指向【管理】【匹配规则】', () => {
+    const cause = errorCodeToCause('refund-backfill-invalid-feature-value-match');
+    assert.match(cause, /未执行特征值匹配/);
+    assert.match(cause, /其余匹配照常/);
+    assert.match(cause, /【管理】与【匹配规则】/);
+  });
+
   test('退款回填引擎产出的每个告警码都有中文原因（新增告警码须同步登记）', () => {
     const enginePath = require.resolve('../../../../src/main-process/scenario-engines/r5-refund-order-backfill');
     const source = require('node:fs').readFileSync(enginePath, 'utf8');

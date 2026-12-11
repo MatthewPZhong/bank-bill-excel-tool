@@ -53,6 +53,8 @@ const CAUSE_MAP = Object.freeze({
   // v3.0.26：R5 中台调拨订单回填 Extra Fee 校验（🔴 资金红线）
   // v3.2.27：中台退款订单回填（R5 场景4）—— 报错人工介入的银行行均未回填；配置无效按默认值运行。
   'refund-backfill-invalid-s4-tolerance': '退款订单回填的日期差额边界配置无效，本次已按默认 21 天匹配，请在「退款订单回填设置」中重新保存',
+  // v3.2.28：「根据特征值匹配」已勾选但特征值或匹配规则不可用。
+  'refund-backfill-invalid-feature-value-match': '退款订单回填的特征值匹配配置无效，本次未执行特征值匹配（其余匹配照常），请在「退款订单回填设置」中检查【管理】与【匹配规则】后重新保存',
   'refund-backfill-date-over-tolerance': '金额币种对上了退款订单，但银行账单日期早于退款提交日期或超出日期差额边界，未回填，请人工核对',
   'refund-backfill-multi-match': '一条银行行关联到多条退款订单，无法确定回填哪一条，未回填，请人工核对',
   'refund-backfill-reverse-multi-match': '多条银行行关联到同一条退款订单，无法确定由哪一行回填，未回填，请人工核对',

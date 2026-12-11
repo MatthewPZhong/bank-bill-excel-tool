@@ -52,6 +52,7 @@ const {
   extractHeaders,
   isHtmlWorkbookFile,
   listSheetNames,
+  looksLikeSpreadsheetFormula,
   odsSheetNameEntries,
   loadEnumValues,
   readRows,
@@ -76,8 +77,10 @@ const {
 const {
   calculateEndingBalanceFromAmounts,
   compileRegexLiteral,
+  convertNegativeAmountPair,
   hasEffectiveAmount,
   isDetailExportAmountRow,
+  isZeroAmountText,
   isZeroOrBlankAmount,
   inferDateCellFormat,
   verifyStatementEndingBalance,
@@ -442,6 +445,13 @@ function buildMappedRows({
   const amountSplitRules = amountSplitEnabled && Array.isArray(amountSplitByField.rules)
     ? amountSplitByField.rules
     : [];
+  // v3.2.28「发生额存在负数」（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.2）：
+  //   取自 Credit / Debit 映射字段的负数发生额转到对侧并去掉负号（直接映射、按字段区分发生额、拆分行的行级映射与按字段区分；
+  //   按正负号拆分、费用账单行不转换）。导出目标缺 Credit 或 Debit 列时无处可转，不转换。
+  const negativeAmountConversionEnabled = amountMappingRules.negativeAmountConversion === true
+    && Array.isArray(orderedTargetFields)
+    && orderedTargetFields.includes('Credit Amount')
+    && orderedTargetFields.includes('Debit Amount');
   const billSplitEnabled = Boolean(billSplitMerge && billSplitMerge.enabled);
   // 余额只在取账单余额列时用到 Balance 映射：主映射 Balance 为「无」时生成配置已去掉该映射，为「通过发生额计算」时余额按发生额
   //   推导，两种情况下 Balance 映射的源列（含拆分映射的）都不参与计算、作标识时按原文；Balance 列也不写进明细，
@@ -493,6 +503,15 @@ function buildMappedRows({
   // 非 0 ÷ 0 的源行号：整份读完后一次报错列出（合计行不计入）。
   const feeFormulaDivisionByZeroRowNumbers = [];
   let currentRowFeeFormulaDivisionByZero = false;
+  // v3.2.28「发生额存在负数」：当前源行的子行有负数发生额（含未转换的）、有子行无法确认、有两侧都有值的子行被当成 0 丢弃
+  //   （都在按收支为空或 0 丢弃子行之前记下，见 expandBillSplitForRow）
+  let currentRowNegativeAmountFound = false;
+  let currentRowNegativeAmountUnreadable = false;
+  let currentRowNegativeAmountDroppedBoth = false;
+  // v3.2.28「发生额存在负数」：整份读完后一次报错列出的源行号（合计行不计入，代码审查第 1 轮 P1）——
+  //   负数另一侧的值无法确认（#N/A 等），以及合并账单里负数子行两侧都有值（合并求净额后生成时看不到这一子行）
+  const negativeAmountUnreadableRowNumbers = [];
+  const negativeAmountMergeConflictRowNumbers = [];
   // P1 Fix A (PR #16 review): reuseModuleMapping === false 时非金额字段走弹框 1 的独立 lookup
   const billSplitReuseModuleMapping = billSplitEnabled
     ? billSplitMerge.reuseModuleMapping !== false
@@ -695,6 +714,15 @@ function buildMappedRows({
   const compiledBillSplitRowFilter = billSplitRowFilterRules
     ? compileBillSplitRowFilter(billSplitRowFilterRules, sourceIndexByField)
     : null;
+  // 「发生额存在负数」：「根据字段值过滤账单」决定一行走拆分还是主映射，两套映射取到的收支可以不同。换边前与取值一并核对
+  //   过滤规则用到的条件格（见 conditionUnverified），条件格是没有缓存结果的公式等时无法确认这一行该用哪套映射
+  //   （release/v3.2.28 审查第 3 轮 P1）
+  const billSplitRowFilterConditionPlan = billSplitRowFilterRules
+    ? Array.from(new Set(collectBillSplitRowFilterFields(billSplitRowFilterRules)
+      .map((field) => sourceIndexByField.get(normalizeCell(field)))
+      .filter((index) => Number.isInteger(index))))
+      .map((index) => ({ index, condition: true }))
+    : [];
   // 主映射的币种与发生额只给未命中的行用：命中行按未开过滤时的口径计算底稿（主映射不取币种），
   // 拆分行币种单元格为空时不回落到主映射币种，也不为命中行记主映射的币种提示。
   const mainMappingForBillSplitRows = compiledBillSplitRowFilter
@@ -1145,7 +1173,8 @@ function buildMappedRows({
   }
 
   // featureValues：该行的特征值；默认取主循环当前行（currentRowFeatureValues），其他行须显式传入。
-  function resolveMappedPartsByTokens(mappingTokens, row, featureValues = currentRowFeatureValues) {
+  // readCell：按列下标取源单元格的值，默认取 row 中的值（「发生额存在负数」判定时按单元格原文取，见 negativeAmountJudgedCell）
+  function resolveMappedPartsByTokens(mappingTokens, row, featureValues = currentRowFeatureValues, readCell = (index) => row[index]) {
     return mappingTokens.map((token) => {
       if (token.startsWith(FIXED_FIELD_VALUE_PREFIX)) {
         return token.slice(FIXED_FIELD_VALUE_PREFIX.length);
@@ -1176,12 +1205,12 @@ function buildMappedRows({
             return featureValue;
           }
           const index = sourceIndexByField.get(field);
-          return index === undefined ? '' : noteSourceCell(field, row[index]);
+          return index === undefined ? '' : noteSourceCell(field, readCell(index));
         });
       }
 
       const sourceIndex = sourceIndexByField.get(token);
-      return sourceIndex === undefined ? '' : noteSourceCell(token, row[sourceIndex]);
+      return sourceIndex === undefined ? '' : noteSourceCell(token, readCell(sourceIndex));
     });
   }
 
@@ -1314,12 +1343,20 @@ function buildMappedRows({
 
   // fallbackField：没有 mappedField 的规则命中时取的字段（第一条有 mappedField 的规则的字段）；命中后才读取，
   //   未命中的规则字段不记长数字提示（v3.2.21 B112）。debitOnly：费用账单行只有支出（收入随后清空），不读收入规则
+  //   v3.2.28：同时返回取到的原值（creditRaw / debitRaw，没命中为空），供「发生额存在负数」转换
   function evaluateBillSplitAmountRulesForRow(row, fallbackField, { debitOnly = false } = {}) {
     let credit = '';
     let debit = '';
+    let creditRaw = '';
+    let debitRaw = '';
+    // 取金额的源字段（「发生额存在负数」判定用）
+    let creditField = '';
+    let debitField = '';
     let matchedCredit = false;
     let matchedDebit = false;
-    billSplitAmountRules.forEach((rule) => {
+    let creditOrder;
+    let debitOrder;
+    billSplitAmountRules.forEach((rule, order) => {
       const conditionField = normalizeCell(rule.conditionField);
       const targetField = normalizeCell(rule.targetField);
       const conditionValue = String(rule.conditionValue ?? '');
@@ -1336,16 +1373,22 @@ function buildMappedRows({
       }
       // 每条规则用自己的 mappedField 读取金额；无 mappedField 时回退到 fallbackField
       // 同一方向只取第一条命中规则的金额，取用时才读（只记实际取用的列）
-      const readRuleAmount = () => readSourceCell(row, rule.mappedField || fallbackField);
+      const amountField = rule.mappedField || fallbackField;
       if (targetField === 'Credit Amount' && !matchedCredit) {
-        credit = sanitizeAmountValue(readRuleAmount());
+        creditRaw = readSourceCell(row, amountField);
+        credit = sanitizeAmountValue(creditRaw);
+        creditField = amountField;
+        creditOrder = order;
         matchedCredit = true;
       } else if (targetField === 'Debit Amount' && !matchedDebit) {
-        debit = sanitizeAmountValue(readRuleAmount());
+        debitRaw = readSourceCell(row, amountField);
+        debit = sanitizeAmountValue(debitRaw);
+        debitField = amountField;
+        debitOrder = order;
         matchedDebit = true;
       }
     });
-    return { credit, debit, matchedCredit, matchedDebit };
+    return { credit, debit, creditRaw, debitRaw, creditField, debitField, matchedCredit, matchedDebit, creditOrder, debitOrder };
   }
 
   // 「根据发生额做映射」的户名 / 账号：映射值为对应源字段时只在收入或支出单边取值（Drawee 取收入、Payee 取支出）。
@@ -1380,9 +1423,253 @@ function buildMappedRows({
     return indexes;
   }
 
+  // v3.2.28「发生额存在负数」判定用的读取证据：只在需要时另读一次（同一文件只读一次），行与值仍用上面读到的。与余额校验同一
+  //   读取口径（includeTextSourceMarks）：逐格标记（Excel 错误值、公式、原文无法确认）、网页表格等文本型文件的单元格原文、
+  //   合并区域与数组公式的结果区域（物理坐标）。另记这次读到的值：带逐格标记读取时，没有缓存结果的公式读成空白（SpreadsheetML
+  //   2003 的数值公式在上面的读取里读成 0），与真正缓存了 0 的公式可以区分
+  let negativeAmountEvidence = null;
+  function readNegativeAmountEvidence() {
+    if (!negativeAmountEvidence) {
+      const evidence = readRowsWithMetadata(inputFilePath, expectedSourceHeaders, {
+        ...readOptions, onWorkbookRows: undefined, exactIsoDates: true, exactSourceText: true,
+        includeCellMarks: true, includeTextSourceMarks: true, onlyTargetSheet: true
+      });
+      const evidenceRows = Array.isArray(evidence.rows) ? evidence.rows : [];
+      const evidenceRowNumbers = Array.isArray(evidence.rowNumbers) ? evidence.rowNumbers : [];
+      const rowsByNumber = new Map();
+      evidenceRows.forEach((evidenceRow, index) => {
+        if (index > 0 && Number.isInteger(evidenceRowNumbers[index])) rowsByNumber.set(evidenceRowNumbers[index], evidenceRow);
+      });
+      negativeAmountEvidence = {
+        cellMarks: evidence.cellMarks || new Map(),
+        rowsByNumber,
+        mergedAnchorOf: createRangeAnchorLookup(Array.isArray(evidence.mergedRanges) ? evidence.mergedRanges : [], true),
+        arrayAnchorOf: createRangeAnchorLookup(Array.isArray(evidence.arrayResultRanges) ? evidence.arrayResultRanges : [], true)
+      };
+    }
+    return negativeAmountEvidence;
+  }
+
+  // 判定负数所用的单元格值（D4，代码审查第 1 轮 P1）：网页表格、扩展名为 .xls 的分隔符文本等由读取库从文本推断数值的文件
+  //   （$-123 读成 −123、-1e3 读成 −1000），推断出的数值按单元格原文判定，与 CSV 同一口径；原文核对不了的按读到的值。
+  //   其余文件按读到的值（数值单元格保留数值）。sourceRowNumber 缺省（跨 Sheet 回填前后比较收支）时按读到的值
+  //   被读取库标为疑似公式的格（-$12,34 推断成 −1234）同样按原文（formulaText，代码审查第 4 轮 P1）；原文核对不了的推断值
+  //   不能据此换边，见 negativeAmountCellChecker 的 inferredWithoutText
+  function negativeAmountJudgedCell(row, index, sourceRowNumber) {
+    const value = row[index];
+    if (!textInferredValues || typeof value !== 'number' || !Number.isInteger(sourceRowNumber)) return value;
+    const rowMarks = readNegativeAmountEvidence().cellMarks.get(sourceRowNumber);
+    const text = negativeAmountMarkText(rowMarks ? rowMarks.get(sourceColumnOffset + index) : null);
+    return text === null ? value : text;
+  }
+
+  // 逐格标记里的单元格原文：原文标记（sourceText），或疑似公式标记附带的原文（formulaText）；没有时为 null
+  function negativeAmountMarkText(mark) {
+    if (!mark || typeof mark !== 'object') return null;
+    if (typeof mark.sourceText === 'string') return mark.sourceText;
+    return typeof mark.formulaText === 'string' ? mark.formulaText : null;
+  }
+
+  // 一行的逐格核对（「发生额存在负数」另读一次的证据，见 readNegativeAmountEvidence）：
+  //   unverified(index)：读到的值无法确认（见 isNegativeAmountCounterpartUnverified）；
+  //   inferredWithoutText(index)：网页表格等读取库从文本推断出的数值，却核对不了原文（整份或整行无法核对等），不能据此判断正负与是否为 0
+  function negativeAmountCellChecker(row, sourceRowNumber) {
+    const evidence = readNegativeAmountEvidence();
+    const rowMarks = evidence.cellMarks.get(sourceRowNumber);
+    const evidenceRow = evidence.rowsByNumber.get(sourceRowNumber);
+    const markOf = (index) => {
+      const mark = rowMarks ? rowMarks.get(sourceColumnOffset + index) : null;
+      return mark && typeof mark === 'object' ? mark : null;
+    };
+    const inferredWithoutText = (index) => textInferredValues && typeof row[index] === 'number'
+      && negativeAmountMarkText(markOf(index)) === null;
+    const unverified = (index) => {
+      const physicalColumn = sourceColumnOffset + index;
+      if (evidence.mergedAnchorOf(sourceRowNumber, physicalColumn)) return true;
+      if (normalizeCell(row[index]) === '' && evidence.arrayAnchorOf(sourceRowNumber, physicalColumn)) return true;
+      if (inferredWithoutText(index)) return true;
+      const mark = markOf(index);
+      if (!mark) return false;
+      if (mark.excelError !== undefined) return true;
+      if (mark.unknownFormula !== undefined) return normalizeCell(evidenceRow ? evidenceRow[index] : row[index]) === '';
+      // 分隔符文本、网页表格与文本单元格里以 + / - 开头的值，读取库一律按疑似公式标记；整格原文是金额为 0 的写法（-$0.00、+0）
+      //   时不会是公式，可以确认（代码审查第 3、4 轮 P2）
+      if (mark.unknownValue === '公式') {
+        return !mark.excelTextConstant && !isZeroAmountText(typeof mark.formulaText === 'string' ? mark.formulaText : row[index]);
+      }
+      return mark.unknownValue !== undefined;
+    };
+    // 没有缓存结果的公式（另读一次时读成空白）：第一遍可能读成 0 等值（SpreadsheetML 2003 的 .xls），不能按读到的值使用
+    //   （release/v3.2.28 审查第 1 轮 P1）
+    const formulaUncached = (index) => {
+      const mark = markOf(index);
+      return Boolean(mark) && mark.unknownFormula !== undefined
+        && normalizeCell(evidenceRow ? evidenceRow[index] : row[index]) === '';
+    };
+    // Excel 会按公式计算的文本（分隔符文本、网页表格里的 =1+1、=50/-100 等；="…" 文本常量除外）：读到的是公式原文，不是计算结果。
+    //   整行原文无法核对时（网页表格引用外部样式表等，读取库只记整行标记、没有逐格标记）按读到的文本判断（release/v3.2.28 审查第 3 轮 P1）
+    const rowUnknown = Boolean(rowMarks && rowMarks.get(-1));
+    const formulaText = (index) => {
+      const mark = markOf(index);
+      if (mark) return mark.unknownValue === '公式' && !mark.excelTextConstant;
+      return rowUnknown && typeof row[index] === 'string' && looksLikeSpreadsheetFormula(row[index]);
+    };
+    // 「按字段区分发生额」判断规则是否命中的条件格：只看计算后可能改变判断的格（Excel 错误值、没有缓存结果的公式、Excel 会按
+    //   公式计算的文本、合并区域里不是首格的格、数组公式结果区域里读成空白的格）。只有 + / - 的文本标志（借贷标志写成 +、-）
+    //   读取库不按公式标记，原文可信（release/v3.2.28 审查第 1、2 轮 P1）
+    const conditionUnverified = (index) => {
+      const physicalColumn = sourceColumnOffset + index;
+      if (evidence.mergedAnchorOf(sourceRowNumber, physicalColumn)) return true;
+      if (normalizeCell(row[index]) === '' && evidence.arrayAnchorOf(sourceRowNumber, physicalColumn)) return true;
+      const mark = markOf(index);
+      return (Boolean(mark) && mark.excelError !== undefined) || formulaUncached(index) || formulaText(index);
+    };
+    // 特征值取自 Excel 会按公式计算的文本、又不是整格原文时（=50/-100 按 / 拆分取到 -100，公式结果是 -0.5）：取到的片段不是
+    //   单元格的值。特征值就是整格原文时与直接选用该列相同，按直接取值核对（release/v3.2.28 审查第 2 轮 P1）
+    const featureFromFormulaText = (index, featureValue) => {
+      if (!formulaText(index)) return false;
+      const text = negativeAmountMarkText(markOf(index));
+      return normalizeCell(featureValue) !== normalizeCell(text === null ? row[index] : text);
+    };
+    // 合并区域里不是首格的格
+    const mergedNonAnchor = (index) => Boolean(evidence.mergedAnchorOf(sourceRowNumber, sourceColumnOffset + index));
+    return { unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText, mergedNonAnchor };
+  }
+
+  // 负数另一侧读成空白或 0 时，取值实际查看过的源单元格是否无法确认（不能当成空或 0，代码审查第 1、2 轮）。只在确有负数、
+  //   另一侧读成空白或 0 时调用，此时才另读一次证据。plan 见 balanceStatementSourcePlan（取值用到的源单元格；逻辑取值按候补
+  //   顺序看到第一个取到值的候补为止，其后没用到的候补不看）。与余额账单 reasonOf 同一口径：
+  //   - Excel 错误值；没有缓存结果的公式（带逐格标记读取时读成空白；缓存了 0 的公式可以确认）；
+  //   - 原文无法确认的格（分隔符文本里已解包的 ="…" 文本常量可以确认）；
+  //   - 合并区域里不是首格的格；数组公式结果区域里读成空白的格（没有缓存结果，读取库不建单元格）。
+  //   工作表写法不规范时读取库可能漏格（cellPresenceUnverified）不在此列：漏读对所有取值都一样，不是本功能引入
+  function isNegativeAmountCounterpartUnverified(row, plan, sourceRowNumber, featureValues) {
+    if (!Number.isInteger(sourceRowNumber) || !Array.isArray(plan) || !plan.length) return false;
+    const { unverified, conditionUnverified } = negativeAmountCellChecker(row, sourceRowNumber);
+    return plan.some((entry) => {
+      if (entry.condition) return conditionUnverified(entry.index);
+      if (!entry.logic) return unverified(entry.index);
+      for (const candidate of entry.logic) {
+        if (unverified(candidate.index)) return true;
+        const candidateValue = candidate.featureFilterId !== undefined
+          ? (featureValues ? featureValues.get(candidate.featureFilterId) ?? '' : '')
+          : row[candidate.index];
+        // 取到值的候补即被采用，其后的候补不再查看
+        if (normalizeCell(candidateValue) !== '') return false;
+      }
+      return false;
+    });
+  }
+
+  // 负数那一侧的取值能否确认（代码审查第 4 轮 P1）。负数本身读到了值，不再核对；核对取值时跳过、读成空白的格——逻辑取值在
+  //   取到负数之前看过的候补、拼接取值里读成空白的格：它们若是没有缓存结果的公式等，计算后会取到别的金额（第一个候补 =90+10
+  //   算出 100 时应按支出 100）。网页表格等推断出的数值核对不了原文时同样无法确认。只在即将换边时调用
+  function isNegativeAmountSourceUnverified(row, plan, sourceRowNumber, featureValues) {
+    if (!Number.isInteger(sourceRowNumber) || !Array.isArray(plan) || !plan.length) return false;
+    const {
+      unverified, inferredWithoutText, formulaUncached, conditionUnverified, featureFromFormulaText, mergedNonAnchor
+    } = negativeAmountCellChecker(row, sourceRowNumber);
+    // 读到了值的格：推断值核对不了原文，或是没有缓存结果、第一遍读成 0 等值的公式（拼接取值里 =20+5 读成 0，-12. 拼成 -12.0）
+    //   特征值（直接选用与逻辑取值的特征值候补同一口径）另核对是否取自公式原文的片段（release/v3.2.28 审查第 2 轮 P1）
+    //   合并区域里不是首格的格读到了值（Excel 只显示首格，非首格的值是隐藏的残留）同样无法确认（release/v3.2.28 审查第 3 轮 P2）
+    const valueUnverified = (index) => inferredWithoutText(index) || formulaUncached(index) || mergedNonAnchor(index);
+    const featureValueOf = (featureFilterId) => (featureValues ? featureValues.get(featureFilterId) ?? '' : '');
+    const takenUnverified = (item, value) => valueUnverified(item.index)
+      || (item.featureFilterId !== undefined && featureFromFormulaText(item.index, value));
+    return plan.some((entry) => {
+      if (entry.condition) return conditionUnverified(entry.index);
+      if (!entry.logic) {
+        if (normalizeCell(row[entry.index]) === '') return unverified(entry.index);
+        return takenUnverified(entry, entry.featureFilterId !== undefined ? featureValueOf(entry.featureFilterId) : row[entry.index]);
+      }
+      for (const candidate of entry.logic) {
+        const candidateValue = candidate.featureFilterId !== undefined ? featureValueOf(candidate.featureFilterId) : row[candidate.index];
+        // 取到值的候补即被采用，其后的候补不看
+        if (normalizeCell(candidateValue) !== '') return takenUnverified(candidate, candidateValue);
+        if (unverified(candidate.index)) return true;
+      }
+      return false;
+    });
+  }
+
+  // 一个发生额映射在「发生额存在负数」判定时的取值与取值计划（见 isNegativeAmountCounterpartUnverified）：只取到一个值时保留
+  //   其类型（数值单元格不先拼成文本——-0.0000001 拼成 '-1e-7' 再清洗会变成 17，代码审查第 1 轮 P1），取到多个值时与
+  //   resolveRawValueByMapping 同样拼接
+  function resolveNegativeAmountMappingProbe(mappingValue, row, featureValues, sourceRowNumber) {
+    const tokens = normalizeMappingTokens(mappingValue);
+    const judgedFeatureValues = negativeAmountJudgedFeatureValues(row, featureValues, sourceRowNumber);
+    const parts = tokens.length
+      ? resolveMappedPartsByTokens(tokens, row, judgedFeatureValues, (index) => negativeAmountJudgedCell(row, index, sourceRowNumber))
+        .filter((value) => normalizeCell(value) !== '')
+      : [];
+    return {
+      judged: parts.length === 1 ? parts[0] : parts.join(''),
+      plan: balanceStatementSourcePlan(mappingValue, { tagFeatureFilters: true }),
+      featureValues: judgedFeatureValues
+    };
+  }
+
+  // 判定用的特征值：网页表格等读取库从文本推断数值的文件，特征值按源格原文重新提取（-$12,34 推断成 −1234 后满足「长度 5」，
+  //   原文并不满足），与 CSV 同一口径；直接选用特征值与逻辑取值的特征值候补都用它（release/v3.2.28 审查第 1 轮 P1）
+  function negativeAmountJudgedFeatureValues(row, featureValues, sourceRowNumber) {
+    if (!textInferredValues || !Number.isInteger(sourceRowNumber) || !(featureValues instanceof Map)) return featureValues;
+    let judged = null;
+    activeFeatureFilters.forEach((item) => {
+      const cell = negativeAmountJudgedCell(row, item.sourceIndex, sourceRowNumber);
+      if (cell === row[item.sourceIndex]) return;
+      if (!judged) judged = new Map(featureValues);
+      judged.set(item.id, extractFeatureValue(cell, item.rule));
+    });
+    return judged || featureValues;
+  }
+
+  // 「按字段区分发生额」一侧的规则判断用到的条件格（见 conditionUnverified）：没有命中规则时为这一侧全部规则的条件格；命中时
+  //   为排在首条命中规则之前（含该条）的条件格（throughOrder：首条命中规则在规则表里的位置）。条件格是没有缓存结果的公式等时，
+  //   计算后可能改为命中另一条规则或不命中，取到的金额随之改变，不能据此换边（release/v3.2.28 审查第 1、2 轮 P1）。
+  //   requireMappedField：主映射的规则在金额列不存在时整条跳过，条件格不影响结果
+  function amountSplitConditionProbe(rules, targetField, { requireMappedField = false, throughOrder = Infinity } = {}) {
+    const plan = [];
+    rules.forEach((rule, order) => {
+      if (order > throughOrder || normalizeCell(rule.targetField) !== targetField) return;
+      const conditionIndex = sourceIndexByField.get(normalizeCell(rule.conditionField));
+      if (conditionIndex === undefined) return;
+      if (requireMappedField && sourceIndexByField.get(normalizeCell(rule.mappedField)) === undefined) return;
+      plan.push({ index: conditionIndex, condition: true });
+    });
+    return { judged: '', plan };
+  }
+
+  // 按源字段名读取的单值（按字段区分发生额的规则、拆分行的 Credit / Debit 字段）在判定时的取值与取值计划；固定值没有源列
+  function resolveNegativeAmountFieldProbe(fieldName, row, sourceRowNumber) {
+    const normalized = normalizeCell(fieldName);
+    const index = normalized && !normalized.startsWith(FIXED_FIELD_VALUE_PREFIX) ? sourceIndexByField.get(normalized) : undefined;
+    if (index === undefined) return { judged: readSourceCell(row, fieldName), plan: [] };
+    return { judged: negativeAmountJudgedCell(row, index, sourceRowNumber), plan: [{ index }] };
+  }
+
+  // 按两侧的判定取值转换（见 normalizers.js convertNegativeAmountPair）；未命中规则等没有取值的一侧传 null
+  function convertNegativeAmountProbes(creditRaw, debitRaw, creditProbe, debitProbe, row, sourceRowNumber) {
+    const blankProbe = { judged: '', plan: [] };
+    const credit = creditProbe || blankProbe;
+    const debit = debitProbe || blankProbe;
+    return convertNegativeAmountPair(creditRaw, debitRaw, {
+      creditJudged: credit.judged,
+      debitJudged: debit.judged,
+      creditUnverified: () => isNegativeAmountCounterpartUnverified(row, credit.plan, sourceRowNumber, credit.featureValues),
+      debitUnverified: () => isNegativeAmountCounterpartUnverified(row, debit.plan, sourceRowNumber, debit.featureValues),
+      creditSourceUnverified: () => isNegativeAmountSourceUnverified(
+        row, [...billSplitRowFilterConditionPlan, ...credit.plan], sourceRowNumber, credit.featureValues
+      ),
+      debitSourceUnverified: () => isNegativeAmountSourceUnverified(
+        row, [...billSplitRowFilterConditionPlan, ...debit.plan], sourceRowNumber, debit.featureValues
+      )
+    });
+  }
+
   // 主映射路径的收支（无副作用；主循环处理一行期间按 B112 记下读到的长数字，见 noteSourceCell）：按字段区分发生额 / 按正负号 / Credit、Debit 映射（含特征值等条件取值）。
   //   主循环与跨 Sheet 回填判断跳过行是否带发生额共用（v3.2.21）。
-  function resolveMainRowAmounts(row, featureValues) {
+  //   sourceRowNumber：该行的源文件行号（「发生额存在负数」按逐格标记判定时用；跨 Sheet 回填前后比较收支时缺省）
+  function resolveMainRowAmounts(row, featureValues, sourceRowNumber) {
     // 只读实际生效的发生额取值（按字段区分发生额 > 按正负号拆分 > Credit / Debit 映射；v3.2.21 B112：不记未生效映射的长数字）
     const signedAmountValue = !amountSplitEnabled && signedAmountSourceField
       ? splitSignedAmountValue(resolveRawValueByMapping(signedAmountSourceField, row, featureValues))
@@ -1399,14 +1686,21 @@ function buildMappedRows({
     let debitAmountValue;
     let hasCreditAmount;
     let hasDebitAmount;
+    // v3.2.28「发生额存在负数」：本行的负数发生额是否已转到对侧；没有转换的原因（见 convertNegativeAmountPair 的 conflict）
+    let negativeAmountConverted = false;
+    let negativeAmountConflict = null;
 
     if (amountSplitEnabled) {
       let creditRawFromRule = '';
       let debitRawFromRule = '';
       let matchedCreditRule = false;
       let matchedDebitRule = false;
+      let creditRuleIndex;
+      let debitRuleIndex;
+      let creditRuleOrder;
+      let debitRuleOrder;
 
-      amountSplitRules.forEach((rule) => {
+      amountSplitRules.forEach((rule, ruleOrder) => {
         const conditionField = normalizeCell(rule.conditionField);
         const mappedField = normalizeCell(rule.mappedField);
         const targetField = normalizeCell(rule.targetField);
@@ -1427,38 +1721,88 @@ function buildMappedRows({
         // 同一方向只取第一条命中规则的金额（v3.2.21 B112：只记实际取用的列）
         if (targetField === 'Credit Amount' && !matchedCreditRule) {
           creditRawFromRule = noteSourceCell(mappedField, row[mappedIndex]);
+          creditRuleIndex = mappedIndex;
+          creditRuleOrder = ruleOrder;
           matchedCreditRule = true;
         } else if (targetField === 'Debit Amount' && !matchedDebitRule) {
           debitRawFromRule = noteSourceCell(mappedField, row[mappedIndex]);
+          debitRuleIndex = mappedIndex;
+          debitRuleOrder = ruleOrder;
           matchedDebitRule = true;
         }
       });
 
-      creditAmountValue = matchedCreditRule ? sanitizeAmountValue(creditRawFromRule) : '';
-      debitAmountValue = matchedDebitRule ? sanitizeAmountValue(debitRawFromRule) : '';
-      hasCreditAmount = matchedCreditRule && hasEffectiveAmount(creditRawFromRule);
-      hasDebitAmount = matchedDebitRule && hasEffectiveAmount(debitRawFromRule);
+      // 「发生额存在负数」：没命中规则的一侧原值为空，转换后按原值取值，与只取命中规则一侧的结果相同
+      const ruleProbe = (matched, index, targetField, order) => {
+        const conditions = amountSplitConditionProbe(amountSplitRules, targetField, { requireMappedField: true, throughOrder: matched ? order : Infinity });
+        return matched
+          ? { judged: negativeAmountJudgedCell(row, index, sourceRowNumber), plan: [...conditions.plan, { index }] }
+          : conditions;
+      };
+      const converted = negativeAmountConversionEnabled
+        ? convertNegativeAmountProbes(
+          creditRawFromRule,
+          debitRawFromRule,
+          ruleProbe(matchedCreditRule, creditRuleIndex, 'Credit Amount', creditRuleOrder),
+          ruleProbe(matchedDebitRule, debitRuleIndex, 'Debit Amount', debitRuleOrder),
+          row,
+          sourceRowNumber
+        )
+        : null;
+      if (converted) negativeAmountConflict = converted.conflict;
+      if (converted && converted.converted) {
+        negativeAmountConverted = true;
+        creditAmountValue = sanitizeAmountValue(converted.creditRaw);
+        debitAmountValue = sanitizeAmountValue(converted.debitRaw);
+        hasCreditAmount = hasEffectiveAmount(converted.creditRaw);
+        hasDebitAmount = hasEffectiveAmount(converted.debitRaw);
+      } else {
+        creditAmountValue = matchedCreditRule ? sanitizeAmountValue(creditRawFromRule) : '';
+        debitAmountValue = matchedDebitRule ? sanitizeAmountValue(debitRawFromRule) : '';
+        hasCreditAmount = matchedCreditRule && hasEffectiveAmount(creditRawFromRule);
+        hasDebitAmount = matchedDebitRule && hasEffectiveAmount(debitRawFromRule);
+      }
     } else {
+      // 「发生额存在负数」只转 Credit / Debit 直接映射；按正负号拆分的发生额不转换
+      let creditAmountRaw = directCreditAmountRaw;
+      let debitAmountRaw = directDebitAmountRaw;
+      if (usesDirectAmountMapping && negativeAmountConversionEnabled) {
+        const converted = convertNegativeAmountProbes(
+          directCreditAmountRaw,
+          directDebitAmountRaw,
+          resolveNegativeAmountMappingProbe(mappingByField['Credit Amount'], row, featureValues, sourceRowNumber),
+          resolveNegativeAmountMappingProbe(mappingByField['Debit Amount'], row, featureValues, sourceRowNumber),
+          row,
+          sourceRowNumber
+        );
+        creditAmountRaw = converted.creditRaw;
+        debitAmountRaw = converted.debitRaw;
+        negativeAmountConverted = converted.converted;
+        negativeAmountConflict = converted.conflict;
+      }
       creditAmountValue = signedAmountValue
         ? signedAmountValue.creditAmount
-        : sanitizeAmountValue(directCreditAmountRaw);
+        : sanitizeAmountValue(creditAmountRaw);
       debitAmountValue = signedAmountValue
         ? signedAmountValue.debitAmount
-        : sanitizeAmountValue(directDebitAmountRaw);
+        : sanitizeAmountValue(debitAmountRaw);
       hasCreditAmount = signedAmountValue
         ? signedAmountValue.hasCreditAmount
-        : hasEffectiveAmount(directCreditAmountRaw);
+        : hasEffectiveAmount(creditAmountRaw);
       hasDebitAmount = signedAmountValue
         ? signedAmountValue.hasDebitAmount
-        : hasEffectiveAmount(directDebitAmountRaw);
+        : hasEffectiveAmount(debitAmountRaw);
     }
 
-    return { creditAmountValue, debitAmountValue, hasCreditAmount, hasDebitAmount };
+    return {
+      creditAmountValue, debitAmountValue, hasCreditAmount, hasDebitAmount, negativeAmountConverted, negativeAmountConflict
+    };
   }
 
   // 拆分行的收支（无副作用，不记提示）：费用公式 / 按正负号 / 按字段区分发生额 / 行级 Credit、Debit 映射，费用账单行只有支出。
   //   expandBillSplitForRow 与跨 Sheet 回填判断跳过行是否带发生额共用（v3.2.21）。
-  function resolveBillSplitRowAmounts(originalRow, splitRow) {
+  //   sourceRowNumber：见 resolveMainRowAmounts
+  function resolveBillSplitRowAmounts(originalRow, splitRow, sourceRowNumber) {
     const hasSignedAmount = Boolean(billSplitSignedField);
     const hasAmountRules = billSplitAmountRules.length > 0;
     const useAmountSourceField = hasSignedAmount || hasAmountRules;
@@ -1473,6 +1817,42 @@ function buildMappedRows({
 
     // v3.2.19：费用账单行只有支出；启用特殊取值时 Debit 取公式结果，优先于副区域规则与行级映射。
     const isFeeBillRow = Boolean(splitRow.isFeeBill);
+    // v3.2.28「发生额存在负数」：按字段区分发生额与行级 Credit / Debit 映射取到的原值转换后再清洗；费用账单行不转换。
+    //   creditField / debitField：该侧取金额的源字段（判定取值与源列见 resolveNegativeAmountFieldProbe），没有取值的一侧为 null；
+    //   只在启用时才按源字段判定（不为未勾选的模板另读标记）
+    let negativeAmountConverted = false;
+    let negativeAmountConflict = null;
+    // field：源字段名；没有取值的一侧为 null，或「按字段区分发生额」没命中规则一侧的条件格（amountSplitConditionProbe）
+    const fieldProbe = (field) => {
+      if (field === null) return null;
+      return typeof field === 'object' ? field : resolveNegativeAmountFieldProbe(field, originalRow, sourceRowNumber);
+    };
+    const convertRawAmounts = (creditRaw, debitRaw, creditField, debitField) => {
+      if (!negativeAmountConversionEnabled || isFeeBillRow) return null;
+      const converted = convertNegativeAmountProbes(
+        creditRaw, debitRaw, fieldProbe(creditField), fieldProbe(debitField), originalRow, sourceRowNumber
+      );
+      negativeAmountConflict = converted.conflict;
+      if (!converted.converted) return null;
+      negativeAmountConverted = true;
+      return { credit: sanitizeAmountValue(converted.creditRaw), debit: sanitizeAmountValue(converted.debitRaw) };
+    };
+    // 按字段区分发生额的一侧：首条命中规则之前（含该条）的条件格 + 取金额的源字段；没命中时为这一侧全部规则的条件格
+    const ruleSide = (matched, field, targetField, order) => {
+      const conditions = amountSplitConditionProbe(billSplitAmountRules, targetField, { throughOrder: matched ? order : Infinity });
+      if (!matched) return conditions;
+      const probe = resolveNegativeAmountFieldProbe(field, originalRow, sourceRowNumber);
+      return { ...probe, plan: [...conditions.plan, ...probe.plan] };
+    };
+    //   未勾选或费用账单行不转换：不构造核对数据（构造时会另读一次证据，release/v3.2.28 审查第 3 轮 P2）
+    const ruleAmounts = (result) => ((negativeAmountConversionEnabled && !isFeeBillRow)
+      ? convertRawAmounts(
+        result.creditRaw,
+        result.debitRaw,
+        ruleSide(result.matchedCredit, result.creditField, 'Credit Amount', result.creditOrder),
+        ruleSide(result.matchedDebit, result.debitField, 'Debit Amount', result.debitOrder)
+      )
+      : null) || { credit: result.credit, debit: result.debit };
 
     if (isFeeBillRow && billSplitFeeFormula) {
       const fee = evaluateFeeAmountFormula(billSplitFeeFormula, (field) => readSourceCell(originalRow, field));
@@ -1486,7 +1866,7 @@ function buildMappedRows({
     } else if (isTargetedByField && hasAmountRules) {
       // 该行被"按字段区分发生额"指定，从规则的 mappedField 读取金额
       const firstRule = billSplitAmountRules.find((r) => r.mappedField);
-      const result = evaluateBillSplitAmountRulesForRow(originalRow, firstRule ? firstRule.mappedField : '', { debitOnly: isFeeBillRow });
+      const result = ruleAmounts(evaluateBillSplitAmountRulesForRow(originalRow, firstRule ? firstRule.mappedField : '', { debitOnly: isFeeBillRow }));
       creditValue = result.credit;
       debitValue = result.debit;
     } else if (useAmountSourceField && !hasSignedTargets && !hasByFieldTargets) {
@@ -1497,20 +1877,23 @@ function buildMappedRows({
         debitValue = split.debitAmount;
       } else {
         const firstRule = billSplitAmountRules.find((r) => r.mappedField);
-        const result = evaluateBillSplitAmountRulesForRow(originalRow, firstRule ? firstRule.mappedField : '', { debitOnly: isFeeBillRow });
+        const result = ruleAmounts(evaluateBillSplitAmountRulesForRow(originalRow, firstRule ? firstRule.mappedField : '', { debitOnly: isFeeBillRow }));
         creditValue = result.credit;
         debitValue = result.debit;
       }
     } else {
       // 未被指定的行（有指定但该行不在列表），使用行级 Credit/Debit 直接映射
       // 费用账单行只有支出（下方清空收入），不读收入字段
-      creditValue = isFeeBillRow ? '' : sanitizeAmountValue(readSourceCell(originalRow, splitRow.creditSourceField));
-      debitValue = sanitizeAmountValue(readSourceCell(originalRow, splitRow.debitSourceField));
+      const creditRaw = isFeeBillRow ? '' : readSourceCell(originalRow, splitRow.creditSourceField);
+      const debitRaw = readSourceCell(originalRow, splitRow.debitSourceField);
+      const converted = convertRawAmounts(creditRaw, debitRaw, splitRow.creditSourceField, splitRow.debitSourceField);
+      creditValue = converted ? converted.credit : sanitizeAmountValue(creditRaw);
+      debitValue = converted ? converted.debit : sanitizeAmountValue(debitRaw);
     }
     if (isFeeBillRow) {
       creditValue = '';
     }
-    return { creditValue, debitValue, feeDivisionByZero };
+    return { creditValue, debitValue, feeDivisionByZero, negativeAmountConverted, negativeAmountConflict };
   }
 
   function expandBillSplitForRow(originalRow, baseMappedRow, sourceRowNumber) {
@@ -1581,7 +1964,7 @@ function buildMappedRows({
 
         // v3.2.21 B112：发生额读到的长数字另记（amountCells），合并行汇总组内各子行的发生额来源
         const amountCells = new Map();
-        const splitAmounts = captureCells(amountCells, () => resolveBillSplitRowAmounts(originalRow, splitRow));
+        const splitAmounts = captureCells(amountCells, () => resolveBillSplitRowAmounts(originalRow, splitRow, sourceRowNumber));
         if (currentRowUnverifiedCells) mergeCellMap(amountCells, currentRowUnverifiedCells);
         if (cellsByTarget && amountCells.size) {
           [creditTargetIndex, debitTargetIndex].filter((index) => index >= 0).forEach((index) => {
@@ -1593,12 +1976,18 @@ function buildMappedRows({
         }
         const creditValue = splitAmounts.creditValue;
         const debitValue = splitAmounts.debitValue;
+        // v3.2.28「发生额存在负数」：另一侧无法确认的子行在下面丢弃收支为空或 0 的子行之前记下（100. 等解析不出数值的写法
+        //   会被当成 0 丢弃，冲突随之丢失），主循环排除合计行后报错
+        if (splitAmounts.negativeAmountConflict === 'unreadable') currentRowNegativeAmountUnreadable = true;
+        if (splitAmounts.negativeAmountConverted || splitAmounts.negativeAmountConflict) currentRowNegativeAmountFound = true;
 
         // 静默过滤：credit 和 debit 都为 0（或空）的拆分行直接丢弃，不输出也不报错
         const creditNum = parseNumericValue(creditValue);
         const debitNum = parseNumericValue(debitValue);
         if ((creditNum === 0 || creditNum === null || creditNum === undefined || Number.isNaN(creditNum))
             && (debitNum === 0 || debitNum === null || debitNum === undefined || Number.isNaN(debitNum))) {
+          // 「发生额存在负数」：两侧都有值的负数子行（50. 与 -100. 都解析不出数值）不能当成 0 丢弃，由主循环报错（代码审查第 4 轮 P1）
+          if (splitAmounts.negativeAmountConflict === 'both') currentRowNegativeAmountDroppedBoth = true;
           return null;
         }
 
@@ -1671,6 +2060,9 @@ function buildMappedRows({
           currency: currencyValue,
           creditAmount: creditValue,
           debitAmount: debitValue,
+          // v3.2.28「发生额存在负数」：本子行的负数发生额已转到对侧（只用于活动日志计数）；没有转换的原因（合并前报错用）
+          negativeAmountConverted: Boolean(splitAmounts.negativeAmountConverted),
+          negativeAmountConflict: splitAmounts.negativeAmountConflict || null,
           rowArray: expandedRow,
           sourceRowNumber,
           amountCells,
@@ -1773,6 +2165,13 @@ function buildMappedRows({
         return;
       }
 
+      // v3.2.28「发生额存在负数」：子行有负数、另一侧也有金额（两侧都有值，不转换）时，求净额后生成时的「同时有值」检查看不到
+      //   这一子行（它会与其他子行抵成净额，甚至整组抵成 0 被丢弃）：记下源行号，整份读完后报错（代码审查第 1 轮 P1）
+      if (groupRows.some((member) => member.negativeAmountConflict === 'both')) {
+        negativeAmountMergeConflictRowNumbers.push(groupRows[0].sourceRowNumber);
+        return;
+      }
+
       // AC1-60 / ACI-6: Currency consistency check (保留)
       const distinctCurrencies = new Set(
         groupRows.map((r) => normalizeCell(r.currency)).filter((c) => c !== '')
@@ -1826,6 +2225,8 @@ function buildMappedRows({
         currency: representative.currency,
         creditAmount: net > 0 ? netString : '',
         debitAmount: net < 0 ? netString : '',
+        // v3.2.28：组内任一子行做过「发生额存在负数」转换（各子行先转换再求净额）
+        negativeAmountConverted: groupRows.some((member) => member.negativeAmountConverted === true),
         rowArray: mergedRowArray,
         sourceRowNumber: representative.sourceRowNumber,
         // v3.2.21 B112：合并行的发生额是组内各子行的净额，汇总各子行发生额读到的来源；其余字段沿用代表行
@@ -1866,7 +2267,8 @@ function buildMappedRows({
   // v3.2.24 余额账单：四个字段的取值来源，按映射顺序。直接映射的列、特征值的筛选源列每个都会被读取（{ index }）；
   //   逻辑取值按候补顺序取第一个非空的（{ logic: [{ index } | { index, featureFilterId }] }），只有取值时实际查看过的候补
   //   参与核对（第一个候补取到值时，后面候补里的错误值不影响这一行）。
-  function balanceStatementSourcePlan(mappingValue) {
+  // tagFeatureFilters：直接选用的特征值也记下特征值编号（「发生额存在负数」核对取值时用，见 isNegativeAmountSourceUnverified）
+  function balanceStatementSourcePlan(mappingValue, { tagFeatureFilters = false } = {}) {
     const plan = [];
     const fieldIndex = (field) => sourceIndexByField.get(field);
     normalizeMappingTokens(mappingValue).forEach((token) => {
@@ -1874,7 +2276,9 @@ function buildMappedRows({
       const featureFilterId = parseFeatureFilterToken(token);
       if (featureFilterId !== null) {
         const featureFilter = activeFeatureFilterById.get(featureFilterId);
-        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) plan.push({ index: featureFilter.sourceIndex });
+        if (featureFilter && Number.isInteger(featureFilter.sourceIndex)) {
+          plan.push(tagFeatureFilters ? { index: featureFilter.sourceIndex, featureFilterId } : { index: featureFilter.sourceIndex });
+        }
         return;
       }
       const logicValueFields = parseLogicValueToken(token);
@@ -2120,6 +2524,9 @@ function buildMappedRows({
 
   rows.slice(1).forEach((row, rowIndex) => {
     currentRowFeeFormulaDivisionByZero = false;
+    currentRowNegativeAmountFound = false;
+    currentRowNegativeAmountUnreadable = false;
+    currentRowNegativeAmountDroppedBoth = false;
     if (balanceStatement) restoreBalanceStatementSourceText(row, rowNumbers[rowIndex + 1] || rowIndex + 2);
     // v3.2.21 B112：映射只从本行取值，行内没有无法核对原文的长数字时不跟踪来源（不为各目标列建记录，release 审查）
     const rowHasUnverifiedLongNumber = row.some(isUnverifiedLongNumber);
@@ -2142,14 +2549,15 @@ function buildMappedRows({
     const balanceStatementUnreadableFields = balanceStatement
       ? collectBalanceStatementUnreadableFields(row, rowNumbers[rowIndex + 1] || rowIndex + 2, currentRowFeatureValues)
       : null;
+    const sourceRowNumber = rowNumbers[rowIndex + 1] || rowIndex + 2;
     const {
       creditAmountValue,
       debitAmountValue,
       hasCreditAmount,
-      hasDebitAmount
-    } = resolveMainRowAmounts(row, currentRowFeatureValues);
-
-    const sourceRowNumber = rowNumbers[rowIndex + 1] || rowIndex + 2;
+      hasDebitAmount,
+      negativeAmountConverted,
+      negativeAmountConflict
+    } = resolveMainRowAmounts(row, currentRowFeatureValues, sourceRowNumber);
 
     // 账单自带的合计行：实际生效的账单日期列是合计标签且带金额（金额是全表总额，原本会被判为无效账单日期而整份拒绝）。
     // 不进明细、不计入拆分统计，记入 issues 供导出报错文件核查。无金额的合计标签行仍按收支为空的行过滤，行为不变。
@@ -2183,9 +2591,15 @@ function buildMappedRows({
       }
     };
 
-    if (!rowUsesBillSplit && summaryDateLabel && (hasCreditAmount || hasDebitAmount)) {
+    // 「发生额存在负数」：认出负数却没有转换的行（另一侧无法确认、两侧都有值）同样算带金额，合计行先排除——负数写成 -50. 时
+    //   清洗后解析不出数值（代码审查第 4 轮 P2）
+    if (!rowUsesBillSplit && summaryDateLabel && (hasCreditAmount || hasDebitAmount || negativeAmountConflict !== null)) {
       recordSummaryRow();
       return;
+    }
+    // v3.2.28「发生额存在负数」：负数另一侧的值无法确认，整份读完后报错（拆分行按各子行，见下方拆分分支）
+    if (!rowUsesBillSplit && negativeAmountConflict === 'unreadable') {
+      negativeAmountUnreadableRowNumbers.push(sourceRowNumber);
     }
 
     const mainRowMeta = {
@@ -2193,6 +2607,10 @@ function buildMappedRows({
     };
     if (balanceStatementUnreadableFields && balanceStatementUnreadableFields.length) {
       mainRowMeta.unreadableFields = balanceStatementUnreadableFields;
+    }
+    // v3.2.28「发生额存在负数」：主映射行的负数发生额已转到对侧（只用于活动日志计数；拆分行记在各子行上）
+    if (!rowUsesBillSplit && negativeAmountConverted) {
+      mainRowMeta.negativeAmountConverted = true;
     }
     if (!rowUsesBillSplit) {
       rowMetas.push(mainRowMeta);
@@ -2446,7 +2864,7 @@ function buildMappedRows({
       const expanded = expandBillSplitForRow(row, billSplitBaseRow, sourceRowNumber);
       // 合计行在合并前按展开后的金额判定：合并会校验组内币种、净额为 0 时整组丢弃，放在合并后会误拒或漏记。
       // v3.2.19：费用账单公式非 0 ÷ 0 时被除数有金额、结果留空，同样视为带金额，合计行不计入除零报错。
-      if (summaryDateLabel && (currentRowFeeFormulaDivisionByZero || expanded.some((entry) => (
+      if (summaryDateLabel && (currentRowFeeFormulaDivisionByZero || currentRowNegativeAmountFound || expanded.some((entry) => (
         hasEffectiveAmount(entry.creditAmount) || hasEffectiveAmount(entry.debitAmount)
       )))) {
         // 合计行不产出明细：撤回本行映射时记下的其他提示（如币种未匹配），只留合计行记录。
@@ -2456,6 +2874,12 @@ function buildMappedRows({
       }
       if (currentRowFeeFormulaDivisionByZero) {
         feeFormulaDivisionByZeroRowNumbers.push(sourceRowNumber);
+      }
+      if (currentRowNegativeAmountUnreadable) {
+        negativeAmountUnreadableRowNumbers.push(sourceRowNumber);
+      }
+      if (currentRowNegativeAmountDroppedBoth) {
+        negativeAmountMergeConflictRowNumbers.push(sourceRowNumber);
       }
       const merged = applyBillSplitMergeForRow(expanded);
       // v3.2.21：实际写出的费用账单行（合并时为代表行）先校验取自源列的覆盖原值能否原样写入工作表，再规范化 ValueDate；
@@ -2552,7 +2976,8 @@ function buildMappedRows({
         rowMetas.push({
           sourceRowNumber: entry.sourceRowNumber,
           ...sourceRowKeyMeta,
-          ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry)
+          ...splitEntryAccountTextMeta(row, sourceRowNumber, billSplitBaseMapping, entry),
+          ...(entry.negativeAmountConverted ? { negativeAmountConverted: true } : {})
         });
         mappedRows.push(entry.rowArray);
       });
@@ -2591,6 +3016,28 @@ function buildMappedRows({
       `费用账单发生额公式的除数为 0，请检查原始账单或公式：第 ${shown}${more}`
     );
   }
+
+  // v3.2.28「发生额存在负数」（代码审查第 1 轮 P1）：无法确定收支方向的行整份读完后一次报错，列出源行号
+  const throwNegativeAmountRowsError = (rowNumbers, code, message) => {
+    const uniqueRowNumbers = Array.from(new Set(rowNumbers));
+    if (!uniqueRowNumbers.length) return;
+    const shown = uniqueRowNumbers.slice(0, 20).join('、');
+    const more = uniqueRowNumbers.length > 20 ? ` 等 ${uniqueRowNumbers.length} 行` : ' 行';
+    throw new FileValidationError(code, `${message}：第 ${shown}${more}`);
+  };
+  throwNegativeAmountRowsError(
+    negativeAmountUnreadableRowNumbers,
+    'NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE',
+    '「发生额存在负数」：负数发生额所在行的取值无法确认（如另一侧、逻辑取值先看的候补，或决定收支的条件列是 #N/A 等错误值、'
+      + '没有计算结果的公式），'
+      + '无法确定收支方向。请对照银行原始账单核对这些格，公式请重新计算并保存；确认确实没有金额的格，再改成空白或 0 后重新导入'
+  );
+  throwNegativeAmountRowsError(
+    negativeAmountMergeConflictRowNumbers,
+    'NEGATIVE_AMOUNT_MERGE_CONFLICT',
+    '「发生额存在负数」：拆分 / 合并账单的子行有负数发生额，且 Credit Amount 与 Debit Amount 同时有值，无法确定收支方向，'
+      + '请核对原始账单或拆分合并设置'
+  );
 
   if (!keepInvalidBillDateRows) {
     assertNoInvalidBillDateRows({

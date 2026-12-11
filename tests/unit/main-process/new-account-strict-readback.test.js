@@ -145,7 +145,7 @@ function createFixture(dir, bankAccount) {
     payload: {
       accounts: [{
         bankName: '测试银行',
-        location: '上海',
+        location: 'GB',
         bankAccount,
         openingDate: '2026-03-01',
         isMultiCurrency: false,

@@ -393,6 +393,11 @@ async function runReconciliation({
       }
     }
   };
+  // 银行行该列当前值是否被前序场景改写过（不论是否已解码，退款特征值匹配用：C1 复制数值单元格时转成文本并记为已解码）
+  const isRewrittenBankValue = (row, column) => {
+    const columns = modColsByRowId.get(row && row._rowId);
+    return Boolean(columns && columns.has(column));
+  };
   const isRawRewrittenBankValue = (row, column) => {
     const rowId = row && row._rowId;
     const columns = modColsByRowId.get(rowId);
@@ -648,7 +653,13 @@ async function runReconciliation({
         r4MatchedPairs,
         bankPaymentSerialFuzzyMatchEnabled: refundScenarioConfig.bankPaymentSerialFuzzyMatchEnabled === true,
         // v3.2.27：S4 日期窗上限（原样透传，引擎负责缺省 21 / 无效回退 21 并提示）。
-        s4ToleranceDays: refundScenarioConfig.s4ToleranceDays
+        s4ToleranceDays: refundScenarioConfig.s4ToleranceDays,
+        // v3.2.28：「根据特征值匹配」——开关按 === true（老库缺键 = 关闭）；特征值与规则原样透传，引擎负责校验与无效提示。
+        featureValueMatchEnabled: refundScenarioConfig.featureValueMatchEnabled === true,
+        featureValues: refundScenarioConfig.featureValues,
+        featureValueMatchRule: refundScenarioConfig.featureValueMatchRule,
+        // 前序场景改写的银行取值是数值的标准写法时，显示原文无从确认，特征值匹配按数值单元格处理（见引擎）
+        isRewrittenBankValue
       }
     );
     appendWarnings(r5d.warnings); // 不 mergeMods（场景4 不改 bankRows，modifications 恒空）

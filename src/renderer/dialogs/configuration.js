@@ -16,6 +16,12 @@
     // v3.2.21：模板日期格式（templates.date_format；与 main.js TEMPLATE_DATE_FORMAT_LABELS、跨 Sheet 回填「来源日期格式」同口径）。
     //   映射关系管理「个性化映射设置 → 日期格式」不勾选为 auto，勾选后在【日期格式】弹窗选日在前 / 月在前。
     const TEMPLATE_DATE_FORMAT_LABEL = '日期格式';
+    // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.1）：映射关系管理里这一行显示为
+    //   「存在特殊日期格式」，文字右上角带 Tips；【设置】弹出的窗口标题仍为「日期格式」，存储不变（模板 date_format）。
+    const TEMPLATE_DATE_FORMAT_ROW_LABEL = '存在特殊日期格式';
+    const TEMPLATE_DATE_FORMAT_ROW_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
+    // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」的 Tips（用户原文）
+    const NEGATIVE_AMOUNT_CONVERSION_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -85,11 +91,77 @@
 
     // 标题右侧「Tips」悬停说明：放在 .dialog-title 内，图案按标题字号取 1em 宽、0.5em 高。
     // v3.2.19：inline 用于正文标签（如「候补字段取值」）右侧，图案按正文字号放大，气泡同样式。
-    function titleTipsHtml(text, { hidden = false, inline = false } = {}) {
-      return `<span class="title-tips${inline ? ' title-tips-inline' : ''}"${hidden ? ' hidden' : ''}>`
+    // v3.2.28：floating 用于可滚动表格里的标签（映射关系管理的勾选行）：只输出图案，说明放在 data-floating-tips，
+    //   悬停时由 bindFloatingTips 挂到弹窗遮罩层上显示（原位气泡会被滚动容器裁掉，并撑大滚动区域）。
+    function titleTipsHtml(text, { hidden = false, inline = false, floating = false } = {}) {
+      return `<span class="title-tips${inline ? ' title-tips-inline' : ''}"${hidden ? ' hidden' : ''}`
+        + `${floating ? ` data-floating-tips="${escapeHtml(text)}"` : ''}>`
         + '<svg class="title-tips-mark" viewBox="0 0 40 20" aria-hidden="true" focusable="false">'
         + '<text x="20" y="15.5" text-anchor="middle" textLength="36" lengthAdjust="spacingAndGlyphs">Tips</text></svg>'
-        + `<span class="title-tips-bubble" role="tooltip">${escapeHtml(text)}</span></span>`;
+        + `${floating ? '' : `<span class="title-tips-bubble" role="tooltip">${escapeHtml(text)}</span>`}</span>`;
+    }
+
+    // v3.2.28（spec §4.1）：浮动 Tips。悬停 root 内带 data-floating-tips 的图案时，把说明挂到 overlay 上（position: fixed），
+    //   放在图案下方，下方放不下就放到上方，左右不出视口。离开图案、按下鼠标、滚轮、滚动、按键、窗口变化或弹窗关闭时收起
+    //   （子窗口打开后父层不再收到 mouseleave，靠按下鼠标 / 按键收起）。点标签里的图案不勾选，也就不会打开子窗口。
+    function bindFloatingTips({ overlay, root, scroller = null }) {
+      const MARGIN = 12;
+      const GAP = 8;
+      let active = null;
+      let bubble = null;
+      function hide() {
+        active = null;
+        bubble?.remove();
+        bubble = null;
+      }
+      function show(tips) {
+        hide();
+        active = tips;
+        bubble = document.createElement('div');
+        bubble.className = 'title-tips-bubble title-tips-floating';
+        bubble.setAttribute('role', 'tooltip');
+        bubble.textContent = tips.dataset.floatingTips || '';
+        bubble.style.visibility = 'hidden';
+        overlay.appendChild(bubble);
+        const markRect = (tips.querySelector('.title-tips-mark') || tips).getBoundingClientRect();
+        const width = bubble.offsetWidth;
+        const height = bubble.offsetHeight;
+        const left = Math.min(Math.max(MARGIN, markRect.left), Math.max(MARGIN, window.innerWidth - width - MARGIN));
+        const below = markRect.bottom + GAP;
+        const top = below + height > window.innerHeight - MARGIN
+          ? Math.max(MARGIN, markRect.top - GAP - height)
+          : below;
+        bubble.style.left = `${left}px`;
+        bubble.style.top = `${top}px`;
+        bubble.style.visibility = '';
+      }
+      root.addEventListener('mouseover', (event) => {
+        const tips = event.target.closest?.('.title-tips[data-floating-tips]');
+        if (tips && tips !== active && root.contains(tips)) show(tips);
+      });
+      root.addEventListener('mouseout', (event) => {
+        if (!active || !active.contains(event.target)) return;
+        if (event.relatedTarget && active.contains(event.relatedTarget)) return;
+        hide();
+      });
+      root.addEventListener('click', (event) => {
+        if (event.target.closest?.('label .title-tips')) event.preventDefault();
+      });
+      overlay.addEventListener('pointerdown', hide, true);
+      overlay.addEventListener('wheel', hide, { capture: true, passive: true });
+      if (scroller) scroller.addEventListener('scroll', hide, { passive: true });
+      registerModal(overlay, {
+        onMount: () => {
+          document.addEventListener('keydown', hide, true);
+          window.addEventListener('resize', hide);
+        },
+        onDispose: () => {
+          document.removeEventListener('keydown', hide, true);
+          window.removeEventListener('resize', hide);
+          hide();
+        }
+      });
+      return { hide };
     }
 
 
@@ -4428,6 +4500,40 @@
       return overlay;
     }
 
+    // v3.2.24：模板类型标签；v3.2.27：新增「明细+余额账单」（模板管理与导出模板文件共用）
+    const TEMPLATE_TYPE_LABELS = Object.freeze({ detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' });
+    function resolveTemplateTypeValue(template) {
+      return Object.prototype.hasOwnProperty.call(TEMPLATE_TYPE_LABELS, template && template.templateType)
+        ? template.templateType
+        : 'detail';
+    }
+
+    // v3.2.15（§4.3）：渠道（含空渠道；渠道列表里没有、但有模板指向的渠道补在后面）与各自的子模板（按 id 排序），以及普通模板。
+    //   模板管理与导出模板文件（v3.2.28）共用。
+    function groupTemplatesByChannel() {
+      const allTemplates = services.getTemplates();
+      const childrenByChannel = new Map();
+      allTemplates.forEach((t) => {
+        if (!t.channelId) return;
+        if (!childrenByChannel.has(t.channelId)) childrenByChannel.set(t.channelId, []);
+        childrenByChannel.get(t.channelId).push(t);
+      });
+      const channels = services.getStatementChannels();
+      const knownChannelIds = new Set(channels.map((channel) => channel.id));
+      childrenByChannel.forEach((children, channelId) => {
+        if (!knownChannelIds.has(channelId)) {
+          channels.push({ id: channelId, name: children[0].channelName || '', templateCount: children.length });
+        }
+      });
+      return {
+        channelGroups: channels.map((channel) => ({
+          channel,
+          children: (childrenByChannel.get(channel.id) || []).slice().sort((left, right) => left.id - right.id)
+        })),
+        normalTemplates: allTemplates.filter((t) => !t.channelId)
+      };
+    }
+
     function renderTemplateTableRows(tableBody, { expandChannelId = null } = {}) {
       let mappingRequest = 0;
       let headerUpdating = false;
@@ -4448,9 +4554,8 @@
         const { isChild = false } = options;
         // v3.2.24：「大账号」列改为「模板类型」（明细账单 / 余额账单）；大账号在【修改】→【维护大账号】【映射管理】中查看
         // v3.2.27：新增「明细+余额账单」
-        const templateTypeLabels = { detail: '明细账单', balance: '余额账单', 'detail-balance': '明细+余额账单' };
-        const templateTypeValue = Object.prototype.hasOwnProperty.call(templateTypeLabels, template.templateType) ? template.templateType : 'detail';
-        const templateTypeLabel = templateTypeLabels[templateTypeValue];
+        const templateTypeValue = resolveTemplateTypeValue(template);
+        const templateTypeLabel = TEMPLATE_TYPE_LABELS[templateTypeValue];
         const row = document.createElement('tr');
         if (isChild) {
           row.className = 'template-child-row';
@@ -4637,24 +4742,9 @@
         return row;
       }
 
-      const allTemplates = services.getTemplates();
-      const childrenByChannel = new Map();
-      allTemplates.forEach((t) => {
-        if (!t.channelId) return;
-        if (!childrenByChannel.has(t.channelId)) childrenByChannel.set(t.channelId, []);
-        childrenByChannel.get(t.channelId).push(t);
-      });
-      const channels = services.getStatementChannels();
-      const knownChannelIds = new Set(channels.map((channel) => channel.id));
-      childrenByChannel.forEach((children, channelId) => {
-        if (!knownChannelIds.has(channelId)) {
-          channels.push({ id: channelId, name: children[0].channelName || '', templateCount: children.length });
-        }
-      });
-      const normalTemplates = allTemplates.filter((t) => !t.channelId);
+      const { channelGroups, normalTemplates } = groupTemplatesByChannel();
 
-      channels.forEach((channel) => {
-        const children = (childrenByChannel.get(channel.id) || []).slice().sort((left, right) => left.id - right.id);
+      channelGroups.forEach(({ channel, children }) => {
         const channelRow = createChannelRow(channel, children);
         const nameCell = channelRow.querySelector('td');
         const toggleBtn = document.createElement('span');
@@ -4688,6 +4778,195 @@
       normalTemplates.forEach((template) => {
         tableBody.appendChild(createTemplateRow(template));
       });
+    }
+
+    // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.3、D6）：
+    //   模板管理【导出模板文件】先选导出范围。渠道行勾选整个渠道（部分子模板勾选时为半选），子模板、普通模板可单独勾选，
+    //   表头勾选框全选；默认全选、渠道收起，没有勾选时【导出】不可用。取消保存窗口时保留本窗口，导出成功后关闭。
+    //   提交 { templateIds：勾选的模板, channelIds：整组勾选的渠道（含空渠道） }，主进程导出所选模板及其所属渠道。
+    function createTemplateBundleExportDialog() {
+      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card template-bundle-export-card';
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">导出模板文件</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="table-wrapper">
+          <table class="data-table template-bundle-export-table">
+            <thead>
+              <tr>
+                <th class="template-bundle-export-check-cell"><input type="checkbox" class="new-account-checkbox" data-role="select-all" aria-label="全选" /></th>
+                <th>渠道 / 模板名称</th>
+                <th>模板类型</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="confirm-export">导出</button>
+          <button class="secondary-btn small" type="button" data-action="cancel-export">取消</button>
+        </div>
+      `;
+      const tableBody = dialog.querySelector('tbody');
+      const selectAll = dialog.querySelector('[data-role="select-all"]');
+      const exportBtn = dialog.querySelector('[data-action="confirm-export"]');
+      // 每个渠道：{ id, checkbox, children: [子模板勾选框] }；普通模板勾选框另列
+      const channelEntries = [];
+      const normalCheckboxes = [];
+
+      const createCheckbox = (role, id, name) => {
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'new-account-checkbox';
+        checkbox.dataset.role = role;
+        checkbox.dataset.id = String(id);
+        checkbox.checked = true;
+        checkbox.setAttribute('aria-label', name);
+        return checkbox;
+      };
+      const createRow = ({ className = '', checkbox, nameHtml, typeLabel = '' }) => {
+        const row = document.createElement('tr');
+        if (className) row.className = className;
+        row.innerHTML = `
+          <td class="template-bundle-export-check-cell"></td>
+          <td class="template-bundle-export-name-cell">${nameHtml}</td>
+          <td class="manager-template-type-cell">${escapeHtml(typeLabel)}</td>
+        `;
+        row.querySelector('td').appendChild(checkbox);
+        tableBody.appendChild(row);
+        return row;
+      };
+
+      const { channelGroups, normalTemplates } = groupTemplatesByChannel();
+      channelGroups.forEach(({ channel, children }) => {
+        const checkbox = createCheckbox('channel', channel.id, channel.name);
+        // 有子模板的渠道用原生按钮展开 / 收起（代码审查第 4 轮 P2：只用键盘时也能 Tab 到箭头、按 Enter 或空格展开，再选单个子模板）；
+        //   空渠道没有可展开的内容，箭头只作占位
+        const row = createRow({
+          className: 'template-channel-row',
+          checkbox,
+          nameHtml: children.length
+            ? `<button type="button" class="template-toggle-btn template-bundle-export-toggle" aria-expanded="false"></button>${escapeHtml(channel.name)}`
+            : `<span class="template-toggle-btn"></span>${escapeHtml(channel.name)}`
+        });
+        const toggleBtn = row.querySelector('.template-toggle-btn');
+        const childCheckboxes = children.map((child) => {
+          const childCheckbox = createCheckbox('template', child.id, child.name);
+          const childRow = createRow({
+            className: 'template-child-row',
+            checkbox: childCheckbox,
+            nameHtml: `<span class="child-indent">  └ </span>${escapeHtml(child.name)}`,
+            typeLabel: TEMPLATE_TYPE_LABELS[resolveTemplateTypeValue(child)]
+          });
+          childRow.style.display = 'none';
+          return { checkbox: childCheckbox, row: childRow };
+        });
+        if (childCheckboxes.length) {
+          let expanded = false;
+          const applyExpanded = () => {
+            toggleBtn.textContent = expanded ? '▼ ' : '▶ ';
+            toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+            toggleBtn.setAttribute('aria-label', `${expanded ? '收起' : '展开'}渠道 ${channel.name}`);
+            childCheckboxes.forEach((child) => { child.row.style.display = expanded ? '' : 'none'; });
+          };
+          toggleBtn.addEventListener('click', () => {
+            expanded = !expanded;
+            applyExpanded();
+          });
+          applyExpanded();
+        } else {
+          toggleBtn.textContent = '▶ ';
+          toggleBtn.style.opacity = '0.3';
+        }
+        channelEntries.push({ id: channel.id, checkbox, children: childCheckboxes.map((child) => child.checkbox) });
+      });
+      normalTemplates.forEach((template) => {
+        const checkbox = createCheckbox('template', template.id, template.name);
+        createRow({
+          checkbox,
+          nameHtml: escapeHtml(template.name),
+          typeLabel: TEMPLATE_TYPE_LABELS[resolveTemplateTypeValue(template)]
+        });
+        normalCheckboxes.push(checkbox);
+      });
+      if (!channelEntries.length && !normalCheckboxes.length) {
+        const emptyRow = document.createElement('tr');
+        emptyRow.innerHTML = '<td class="empty-cell" colspan="3">暂无模板</td>';
+        tableBody.appendChild(emptyRow);
+      }
+
+      // 可单独勾选的项：各子模板、普通模板与空渠道（有子模板的渠道由子模板决定）
+      const leafCheckboxes = () => [
+        ...channelEntries.flatMap((entry) => (entry.children.length ? entry.children : [entry.checkbox])),
+        ...normalCheckboxes
+      ];
+      const applyTriState = (checkbox, children) => {
+        const checkedCount = children.filter((child) => child.checked).length;
+        checkbox.checked = children.length > 0 && checkedCount === children.length;
+        checkbox.indeterminate = checkedCount > 0 && checkedCount < children.length;
+      };
+      const collectSelection = () => ({
+        templateIds: [
+          ...channelEntries.flatMap((entry) => entry.children),
+          ...normalCheckboxes
+        ].filter((checkbox) => checkbox.checked).map((checkbox) => Number(checkbox.dataset.id)),
+        channelIds: channelEntries
+          .filter((entry) => entry.checkbox.checked && !entry.checkbox.indeterminate)
+          .map((entry) => Number(entry.id))
+      });
+      const syncSelectionState = () => {
+        channelEntries.forEach((entry) => {
+          if (entry.children.length) applyTriState(entry.checkbox, entry.children);
+        });
+        applyTriState(selectAll, leafCheckboxes());
+        const selection = collectSelection();
+        exportBtn.disabled = !selection.templateIds.length && !selection.channelIds.length;
+      };
+
+      selectAll.addEventListener('change', () => {
+        leafCheckboxes().forEach((checkbox) => { checkbox.checked = selectAll.checked; });
+        syncSelectionState();
+      });
+      channelEntries.forEach((entry) => {
+        entry.checkbox.addEventListener('change', () => {
+          entry.children.forEach((checkbox) => { checkbox.checked = entry.checkbox.checked; });
+          syncSelectionState();
+        });
+        entry.children.forEach((checkbox) => checkbox.addEventListener('change', syncSelectionState));
+      });
+      normalCheckboxes.forEach((checkbox) => checkbox.addEventListener('change', syncSelectionState));
+      syncSelectionState();
+
+      const writeScope = createDialogWriteScope(overlay, dialog);
+      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      dialog.querySelector('[data-action="cancel-export"]').addEventListener('click', () => closeModal(overlay));
+      exportBtn.addEventListener('click', async () => {
+        const selection = collectSelection();
+        if (!selection.templateIds.length && !selection.channelIds.length) return;
+        const handle = writeScope.begin();
+        if (!handle) return;
+        let result;
+        try {
+          result = await api.templates.exportBundle(selection);
+        } catch (error) {
+          result = { status: 'error', message: error.message || '模板文件导出失败' };
+        } finally { writeScope.finish(handle); }
+        // 取消保存窗口：保留本窗口与勾选，可以重新选择
+        if (!result || result.status === 'cancelled') return;
+        setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
+          errorReportReady: Boolean(result.errorReportReady)
+        });
+        if (!writeScope.isCurrent(handle)) return;
+        if (result.status === 'success') closeModal(handle, { status: 'submitted' });
+        else pushAlert(overlay, () => createAlertDialog(result.message));
+      });
+
+      overlay.appendChild(dialog);
+      return overlay;
     }
 
     function createTemplateManagerDialog({ expandChannelId = null } = {}) {
@@ -4727,27 +5006,30 @@
       dialog.querySelector('[data-action="balance-seed-management"]').addEventListener('click', () => {
         if (typeof ui.openBalanceManagement === 'function') ui.openBalanceManagement(overlay);
       });
-      async function runBundleAction(kind) {
+      async function runBundleImport() {
         const handle = writeScope.begin();
         if (!handle) return;
         let result;
         try {
-          result = kind === 'import' ? await api.templates.importBundle() : await api.templates.exportBundle();
+          result = await api.templates.importBundle();
           if (result.status === 'cancelled') return;
           setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
             errorReportReady: Boolean(result.errorReportReady)
           });
-          if (kind === 'import' && result.status === 'success') await refreshTemplates();
+          if (result.status === 'success') await refreshTemplates();
         } catch (error) {
           result = { status: 'error', message: error.message || '模板文件操作失败' };
           setStatus(result.message, 'error');
         } finally { writeScope.finish(handle); }
         if (!writeScope.isCurrent(handle)) return;
-        if (kind === 'import' && result.status === 'success') replaceModal(handle, () => createTemplateManagerDialog());
-        else if (result.status !== 'success') pushAlert(overlay, () => createAlertDialog(result.message));
+        if (result.status === 'success') replaceModal(handle, () => createTemplateManagerDialog());
+        else pushAlert(overlay, () => createAlertDialog(result.message));
       }
-      dialog.querySelector('[data-action="import-bundle"]').addEventListener('click', () => runBundleAction('import'));
-      dialog.querySelector('[data-action="export-bundle"]').addEventListener('click', () => runBundleAction('export'));
+      dialog.querySelector('[data-action="import-bundle"]').addEventListener('click', runBundleImport);
+      // v3.2.28：【导出模板文件】先在叠加的窗口里选择渠道与模板
+      dialog.querySelector('[data-action="export-bundle"]').addEventListener('click', () => {
+        pushModal(overlay, () => createTemplateBundleExportDialog());
+      });
       renderTemplateTableRows(dialog.querySelector('tbody'), { expandChannelId });
       overlay.appendChild(dialog);
       return overlay;
@@ -4938,8 +5220,12 @@
       const DUPLICATE_ROW_FILTER_FIELD = '重复账单过滤';
       // v3.2.21：「跨 Sheet 回填」勾选后显示【规则设置】
       const CROSS_SHEET_BACKFILL_FIELD = '跨 Sheet 回填';
-      // v3.2.25：「个性化映射设置」末行「优先识读文件名/sheet名」只有勾选框（与 main.js 同名常量一致）
+      // v3.2.25：「个性化映射设置 → 优先识读文件名/sheet名」只有勾选框（与 main.js 同名常量一致）
       const FILE_NAME_ACCOUNT_RECOGNITION_FIELD = '优先识读文件名/sheet名';
+      // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」只有勾选框，带 Tips（与 main.js NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD 一致）
+      const NEGATIVE_AMOUNT_CONVERSION_FIELD = '发生额存在负数';
+      // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
+      const FEATURE_FILTER_SETTING_LABEL = '特征值设置';
       const preprocessFields = Array.isArray(payload.preprocessFields) && payload.preprocessFields.length
         ? payload.preprocessFields
         : [PREPROCESS_ROW_FILTER_FIELD, DUPLICATE_ROW_FILTER_FIELD, CROSS_SHEET_BACKFILL_FIELD];
@@ -5144,6 +5430,8 @@
       }
 
       const tbody = dialog.querySelector('tbody');
+      // v3.2.28：勾选行文字右上角的 Tips（「存在特殊日期格式」「发生额存在负数」）用浮动说明
+      bindFloatingTips({ overlay, root: tbody, scroller: dialog.querySelector('.mapping-wrapper') });
       const rowByField = new Map();
       // v3.2.19：各行按当前映射值显示 / 隐藏编辑器（【设置】、拼接选择等）的同步函数；程序清空映射值（如拆分/合并互斥）时调用
       const editorSyncByRow = new Map();
@@ -5156,7 +5444,33 @@
         return `<option value="${value}">${escapedHeader}</option>`;
       });
 
-      payload.targetFields.forEach((fieldName) => {
+      // v3.2.28（spec §4.4）：「个性化映射设置」各行按名称字数从少到多自上而下排列（每个字符算 1 个字，英文字母、符号也算；
+      //   字数相同保持原先后）。「存在特殊日期格式」「特征值设置」不是映射字段，用占位参与排序；整组放在第一个高级字段的位置。
+      //   载荷里没有高级字段（旧载荷）时原样返回：不渲染这一组、日期行和「特征值设置」（同此前）。
+      const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
+      const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
+      function orderPersonalizedMappingFields(targetFields) {
+        const isAdvanced = (field) => advancedMappingFields.includes(field);
+        const firstIndex = targetFields.findIndex(isAdvanced);
+        if (firstIndex < 0) return { fields: targetFields.slice(), head: null };
+        const items = [{ key: PERSONALIZED_DATE_FORMAT_ITEM, label: TEMPLATE_DATE_FORMAT_ROW_LABEL }];
+        targetFields.filter(isAdvanced).forEach((field) => {
+          items.push({ key: field, label: field });
+          // 「特征值设置」只在载荷有「按字段区分发生额」时渲染（v3.2.22 起同此条件）
+          if (field === AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD) {
+            items.push({ key: PERSONALIZED_FEATURE_SETTING_ITEM, label: FEATURE_FILTER_SETTING_LABEL });
+          }
+        });
+        const ordered = items
+          .map((item, index) => ({ key: item.key, index, length: Array.from(item.label).length }))
+          .sort((left, right) => left.length - right.length || left.index - right.index)
+          .map((item) => item.key);
+        const rest = targetFields.filter((field) => !isAdvanced(field));
+        return { fields: [...rest.slice(0, firstIndex), ...ordered, ...rest.slice(firstIndex)], head: ordered[0] };
+      }
+      const personalizedMappingOrder = orderPersonalizedMappingFields(payload.targetFields);
+
+      personalizedMappingOrder.fields.forEach((fieldName) => {
         if (fieldName === preprocessFields[0]) {
           const sectionRow = document.createElement('tr');
           sectionRow.className = 'mapping-section-row';
@@ -5171,12 +5485,21 @@
           return;
         }
 
-        if (fieldName === advancedMappingFields[0]) {
+        if (fieldName === personalizedMappingOrder.head) {
           const sectionRow = document.createElement('tr');
           sectionRow.className = 'mapping-section-row';
           sectionRow.innerHTML = '<td colspan="2"><strong>个性化映射设置</strong></td>';
           tbody.appendChild(sectionRow);
+        }
+
+        if (fieldName === PERSONALIZED_DATE_FORMAT_ITEM) {
           renderDateFormatRow();
+          return;
+        }
+
+        if (fieldName === PERSONALIZED_FEATURE_SETTING_ITEM) {
+          renderFeatureFilterSettingRow();
+          return;
         }
 
         if (fieldName === billSplitGroupFields[0]) {
@@ -5193,13 +5516,23 @@
 
         if (fieldName === AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD) {
           renderAmountSplitToggleRow(fieldName);
-          renderFeatureFilterSettingRow();
           return;
         }
 
         if (fieldName === FILE_NAME_ACCOUNT_RECOGNITION_FIELD) {
           renderMappingToggleRow(fieldName, {
             label: fieldName,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === NEGATIVE_AMOUNT_CONVERSION_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: NEGATIVE_AMOUNT_CONVERSION_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''
@@ -5573,8 +5906,9 @@
       //   右列只放随勾选状态显示的按钮（不传 buttonLabel 时右列为空）。存储值不变，取值见 data-checked-value / data-unchecked-value。
       //   v3.2.21：mappingRow = false 的行（如「日期格式」）不是映射行：不写 data-template-field、不进 rowByField，
       //   collectMappingDraftFromTable 不收集，取值由调用方自行保存。
+      //   v3.2.28：tips 非空时文字右上角加 Tips（浮动说明，见 bindFloatingTips）。
       function renderMappingToggleRow(fieldName, {
-        label, checked, checkedValue, uncheckedValue, buttonClass, buttonLabel, showButtonWhenChecked, onToggle, onButtonClick,
+        label, tips = '', checked, checkedValue, uncheckedValue, buttonClass, buttonLabel, showButtonWhenChecked, onToggle, onButtonClick,
         mappingRow = true
       }) {
         const row = document.createElement('tr');
@@ -5584,7 +5918,7 @@
         row.innerHTML = `
           <td>
             <label class="mapping-toggle-label">
-              <span class="mapping-toggle-text">${escapeHtml(label)}</span>
+              <span class="mapping-toggle-text">${escapeHtml(label)}</span>${tips ? titleTipsHtml(tips, { inline: true, floating: true }) : ''}
               <input class="mapping-toggle-checkbox" type="checkbox"
                 data-checked-value="${escapeHtml(checkedValue)}" data-unchecked-value="${escapeHtml(uncheckedValue)}" />
             </label>
@@ -5610,12 +5944,14 @@
         return row;
       }
 
-      // v3.2.21：「个性化映射设置」第一行「日期格式」——勾选即弹出【日期格式】弹窗，勾选期间右侧显示【设置】与当前选择；
+      // v3.2.21：「个性化映射设置」中的「日期格式」——勾选即弹出【日期格式】弹窗，勾选期间右侧显示【设置】与当前选择；
       //   取消勾选回到 auto。存模板 date_format，不是映射行。
+      //   v3.2.28：行名改为「存在特殊日期格式」并带 Tips（弹窗标题不变）；在这一组里的位置按名称字数排（见 orderPersonalizedMappingFields）。
       function renderDateFormatRow() {
         if (dateFormatRow) return;
         dateFormatRow = renderMappingToggleRow(TEMPLATE_DATE_FORMAT_LABEL, {
-          label: TEMPLATE_DATE_FORMAT_LABEL,
+          label: TEMPLATE_DATE_FORMAT_ROW_LABEL,
+          tips: TEMPLATE_DATE_FORMAT_ROW_TIPS,
           checked: currentDateFormat !== 'auto',
           checkedValue: '',
           uncheckedValue: '',
@@ -5684,14 +6020,15 @@
         });
       }
 
-      // v3.2.22：「个性化映射设置」中「按字段区分发生额」下方的「特征值设置」——右侧【管理】打开特征值管理（原映射行内的【特征值管理】）。
+      // v3.2.22：「个性化映射设置」中的「特征值设置」——右侧【管理】打开特征值管理（原映射行内的【特征值管理】）。
       //   不是映射行：不写 data-template-field，collectMappingDraftFromTable 不收集；载荷没有「按字段区分发生额」（旧载荷）时不渲染。
+      //   v3.2.28：不再紧跟「按字段区分发生额」，位置按名称字数排（见 orderPersonalizedMappingFields）。
       function renderFeatureFilterSettingRow() {
         const row = document.createElement('tr');
         row.className = 'mapping-setting-row';
         row.dataset.role = 'feature-filter-setting';
         row.innerHTML = `
-          <td>特征值设置</td>
+          <td>${escapeHtml(FEATURE_FILTER_SETTING_LABEL)}</td>
           <td>
             <div class="mapping-field-editor">
               <button class="secondary-btn small feature-filter-manage-btn" type="button">管理</button>

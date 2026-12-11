@@ -6,7 +6,7 @@
 // 锁定要点（对齐 PRD v3.0.8 §5.2 + AC2-1..AC2-3；团队 W6 决策：仅前端过滤隐藏，零 migration 改动）：
 //   A. 退役自带 C3：refreshTable 渲染前过滤「category==='gateway-recon-join' 且 isBuiltin」不显示。
 //      v3.0.8 fix（用户拍板）：只隐藏软件自带的 C3，保留用户自建 C3（isBuiltin=false）可见可管理，
-//      不再一刀切隐藏全部 gateway-recon-join（避免误伤用户在 BOSH-CN 等渠道下自建的 C3）。
+//      不再一刀切隐藏全部 gateway-recon-join（避免误伤用户在 BNP-FR 等渠道下自建的 C3）。
 //   B. 分组：两大功能分组「资金性质校验」(fund-nature-check + dbs-charge-fund-check) /
 //      「中台订单数据处理」(platform-order)，组名复用 FUNC_CATEGORY_LABELS。
 //   C. 三角折叠：分组标题行 ▶/▼ + 子场景行按折叠态显隐，两组默认 collapsed；点三角 toggle。

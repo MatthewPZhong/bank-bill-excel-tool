@@ -357,6 +357,8 @@ function createEnvironment(dir, label, overrides = {}) {
     DUPLICATE_ROW_FILTER_ENABLED_OPTION: '是',
     FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD: '优先识读文件名/sheet名',
     FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION: '是',
+    NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD: '发生额存在负数',
+    NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION: '是',
     // v3.2.21：原始账单预处理「跨 Sheet 回填」（本脚本不使用，仅满足生成配置的依赖）
     CROSS_SHEET_BACKFILL_MAPPING_FIELD: '跨 Sheet 回填',
     CROSS_SHEET_BACKFILL_ENABLED_OPTION: '是',
@@ -453,7 +455,7 @@ function createEnvironment(dir, label, overrides = {}) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'resolveStatementFeatureFilters',
     'buildCurrencyBigAccountMappingConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile',
@@ -599,36 +601,36 @@ function verifyChannelOutput(env, result, stepLabel) {
   const files = env.exportFiles();
   assertEq(files.filter((name) => name.startsWith('detail/')).length, 1, `${stepLabel}.只出一份明细`);
   assertEq(files.filter((name) => name.startsWith('balance/')).length, 1, `${stepLabel}.只出一份余额`);
-  assertTrue(files.every((name) => /招商银行-上海-/.test(name)), `${stepLabel}.文件名用渠道名：${files.join(',')}`);
+  assertTrue(files.every((name) => /SCB-GB-/.test(name)), `${stepLabel}.文件名用渠道名：${files.join(',')}`);
   assertEq(readDetailColumns(result.detail.filePath, ['Channel', 'MerchantId', 'Currency']), [
-    ['招商银行', 'M001', 'USD'],
-    ['招商银行', 'M001', 'USD'],
-    ['招商银行', 'M001', 'USD']
+    ['SCB', 'M001', 'USD'],
+    ['SCB', 'M001', 'USD'],
+    ['SCB', 'M001', 'USD']
   ], `${stepLabel}.明细 Channel 列为渠道银行段，账号按渠道映射输出`);
   assertEq(readBalanceRows(result.balance.filePath), [
-    ['招商银行', '上海', 'M001', 'USD', '2026-09-01', 1010],
-    ['招商银行', '上海', 'M001', 'USD', '2026-09-02', 1009],
-    ['招商银行', '上海', 'M001', 'USD', '2026-09-03', 1014]
+    ['SCB', 'GB', 'M001', 'USD', '2026-09-01', 1010],
+    ['SCB', 'GB', 'M001', 'USD', '2026-09-02', 1009],
+    ['SCB', 'GB', 'M001', 'USD', '2026-09-03', 1014]
   ], `${stepLabel}.余额银行名与所在地为渠道，余额跨两个子模板文件连续`);
-  const seeds = readBalanceSeedRecords(env.storageRoot, '招商银行').map((record) => [record.billDate, record.endBalance, record.generationMethod, record.templateName]);
+  const seeds = readBalanceSeedRecords(env.storageRoot, 'SCB').map((record) => [record.billDate, record.endBalance, record.generationMethod, record.templateName]);
   assertEq(seeds, [
-    ['2026-08-31', 1000, '人工录入', '招商银行-上海'],
-    ['2026-09-01', 1010, '通过发生额计算', '招商银行-上海'],
-    ['2026-09-02', 1009, '通过发生额计算', '招商银行-上海'],
-    ['2026-09-03', 1014, '通过发生额计算', '招商银行-上海']
+    ['2026-08-31', 1000, '人工录入', 'SCB-GB'],
+    ['2026-09-01', 1010, '通过发生额计算', 'SCB-GB'],
+    ['2026-09-02', 1009, '通过发生额计算', 'SCB-GB'],
+    ['2026-09-03', 1014, '通过发生额计算', 'SCB-GB']
   ], `${stepLabel}.计算种子写入渠道银行段的种子文件`);
-  assertEq(readBalanceSeedRecords(env.storageRoot, 'CMB').length, 0, `${stepLabel}.子模板自身银行段没有种子文件`);
+  assertEq(readBalanceSeedRecords(env.storageRoot, 'STANCHART').length, 0, `${stepLabel}.子模板自身银行段没有种子文件`);
 }
 
 // ① + ⑦
 function verifyChannelGroup(dir) {
   const env = createEnvironment(dir, 'step1');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'B');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
   env.saveWithChannel(child, { mode: 'join', channelId });
   env.database.saveAccountMappings({ channelId }, [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }]);
-  seed(env, '招商银行-上海', 'M001', 'USD', '2026-08-31', 1000);
+  seed(env, 'SCB-GB', 'M001', 'USD', '2026-08-31', 1000);
   const { fileA, fileB } = prepareChannelFiles(dir, 'step1');
   const result = env.generate([env.entryFor(owner, fileA), env.entryFor(child, fileB)]);
   verifyChannelOutput(env, result, 'Step1');
@@ -662,12 +664,12 @@ function readRowsFromEntry(entry, names) {
 function verifyMixedBalanceModes(dir) {
   // (a) 子模板 A 通过发生额计算（M001），子模板 B 取账单余额列（M002）：一份明细、一份余额，各账户按自己的方式
   const env = createEnvironment(dir, 'step2');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   env.saveWithChannel(child, { mode: 'join', channelId });
-  seed(env, '招商银行-上海', 'M001', 'USD', '2026-08-31', 1000);
-  seed(env, '招商银行-上海', 'M002', 'USD', '2026-08-31', 200);
+  seed(env, 'SCB-GB', 'M001', 'USD', '2026-08-31', 1000);
+  seed(env, 'SCB-GB', 'M002', 'USD', '2026-08-31', 200);
   const fileA = path.join(dir, 'step2-a.xlsx');
   const fileB = path.join(dir, 'step2-b.xlsx');
   writeSource(fileA, 'A', [['2026-09-01', 'M001', 'USD', '10', ''], ['2026-09-02', 'M001', 'USD', '', '1']]);
@@ -681,12 +683,12 @@ function verifyMixedBalanceModes(dir) {
   assertEq([files.filter((name) => name.startsWith('detail/')).length, files.filter((name) => name.startsWith('balance/')).length], [1, 1], 'Step2a.一份明细、一份余额');
   assertEq(readDetailColumns(result.detail.filePath, ['MerchantId', 'Credit Amount', 'Debit Amount']).length, 4, 'Step2a.明细含两个子模板的全部行');
   assertEq(readBalanceRows(result.balance.filePath), [
-    ['招商银行', '上海', 'M001', 'USD', '2026-09-01', 1010],
-    ['招商银行', '上海', 'M001', 'USD', '2026-09-02', 1009],
-    ['招商银行', '上海', 'M002', 'USD', '2026-09-01', 210],
-    ['招商银行', '上海', 'M002', 'USD', '2026-09-02', 205]
+    ['SCB', 'GB', 'M001', 'USD', '2026-09-01', 1010],
+    ['SCB', 'GB', 'M001', 'USD', '2026-09-02', 1009],
+    ['SCB', 'GB', 'M002', 'USD', '2026-09-01', 210],
+    ['SCB', 'GB', 'M002', 'USD', '2026-09-02', 205]
   ], 'Step2a.M001 按种子与发生额推算，M002 取账单余额列');
-  const seeds = readBalanceSeedRecords(env.storageRoot, '招商银行')
+  const seeds = readBalanceSeedRecords(env.storageRoot, 'SCB')
     .filter((record) => record.billDate > '2026-08-31')
     .map((record) => [record.merchantId, record.billDate, record.endBalance, record.generationMethod])
     .sort((left, right) => `${left[0]}${left[1]}`.localeCompare(`${right[0]}${right[1]}`));
@@ -700,11 +702,11 @@ function verifyMixedBalanceModes(dir) {
 
   // (b) 组内第一个子模板不出余额（M101），另一子模板取账单余额列（M102）：只有 M102 出余额，M101 不提示补录
   const envB = createEnvironment(dir, 'step2b');
-  const ownerB = envB.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const ownerB = envB.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelIdB = envB.saveWithChannel(ownerB, { mode: 'create' }).channelId;
-  const childB = envB.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childB = envB.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envB.saveWithChannel(childB, { mode: 'join', channelId: channelIdB });
-  seed(envB, '招商银行-上海', 'M102', 'USD', '2026-08-31', 50);
+  seed(envB, 'SCB-GB', 'M102', 'USD', '2026-08-31', 50);
   const fileC = path.join(dir, 'step2b-a.xlsx');
   const fileD = path.join(dir, 'step2b-b.xlsx');
   writeSource(fileC, 'A', [['2026-09-01', 'M101', 'USD', '7', '']]);
@@ -713,23 +715,23 @@ function verifyMixedBalanceModes(dir) {
   assertEq(readDetailColumns(resultB.detail.filePath, ['MerchantId']).map((row) => row[0]).sort(), ['M101', 'M102'], 'Step2b.明细含不出余额子模板的行');
   assertTrue(Boolean(resultB.balance), 'Step2b.组内首个子模板不出余额时仍生成余额');
   assertEq(resultB.balance ? readBalanceRows(resultB.balance.filePath) : null, [
-    ['招商银行', '上海', 'M102', 'USD', '2026-09-01', 30]
+    ['SCB', 'GB', 'M102', 'USD', '2026-09-01', 30]
   ], 'Step2b.只有取账单余额列的账户出余额');
   assertEq(resultB.warnings.filter((warning) => /balance/.test(warning.type)), [], 'Step2b.不出余额的账户不提示补录');
 
   // (c) 同一账户 M201 同批命中两种余额方式：整批阻断，逐账户列出，不产出文件
   const envC = createEnvironment(dir, 'step2c');
-  const ownerC = envC.defineTemplate('招商银行-上海', 'A');
+  const ownerC = envC.defineTemplate('SCB-GB', 'A');
   const channelIdC = envC.saveWithChannel(ownerC, { mode: 'create' }).channelId;
-  const childC = envC.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childC = envC.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envC.saveWithChannel(childC, { mode: 'join', channelId: channelIdC });
-  seed(envC, '招商银行-上海', 'M201', 'USD', '2026-08-31', 100);
+  seed(envC, 'SCB-GB', 'M201', 'USD', '2026-08-31', 100);
   const fileE = path.join(dir, 'step2c-a.xlsx');
   const fileF = path.join(dir, 'step2c-b.xlsx');
   writeSource(fileE, 'A', [['2026-09-01', 'M201', 'USD', '1', '']]);
   writeSource(fileF, 'D', [['2026-09-02', 'M201', 'USD', '1', '', '102'], ['2026-09-02', 'M202', 'USD', '1', '', '1']]);
   const entriesC = [envC.entryFor(ownerC, fileE), envC.entryFor(childC, fileF)];
-  const expectedLines = ['账户 M201（USD）：CMB-SH（取账单余额列）、招商银行-上海（通过发生额计算）'];
+  const expectedLines = ['账户 M201（USD）：STANCHART-UK（取账单余额列）、SCB-GB（通过发生额计算）'];
   const groupsC = envC.fns.groupStatementEntriesForGeneration(entriesC);
   assertEq(conflictLinesOf(envC, groupsC[0]), expectedLines, 'Step2c.导入预检逐账户列出冲突');
   let thrown = null;
@@ -738,29 +740,29 @@ function verifyMixedBalanceModes(dir) {
   } catch (error) {
     thrown = error;
   }
-  assertEq(thrown && [thrown.code, /招商银行-上海/.test(thrown.message), thrown.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', true, expectedLines], 'Step2c.生成前阻断：错误码、渠道名与逐账户明细');
+  assertEq(thrown && [thrown.code, /SCB-GB/.test(thrown.message), thrown.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', true, expectedLines], 'Step2c.生成前阻断：错误码、渠道名与逐账户明细');
   assertEq(envC.exportFiles(), [], 'Step2c.导出目录没有新文件');
 
   // (d) 组内第一个子模板不出余额且未映射 MerchantId：不按组配置要求 MerchantId，另一子模板的账户照常出余额
   const envD = createEnvironment(dir, 'step2d');
-  const ownerD = envD.defineTemplate('招商银行-上海', 'A', { balance: '无', merchant: '' });
+  const ownerD = envD.defineTemplate('SCB-GB', 'A', { balance: '无', merchant: '' });
   const channelIdD = envD.saveWithChannel(ownerD, { mode: 'create' }).channelId;
-  const childD = envD.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childD = envD.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envD.saveWithChannel(childD, { mode: 'join', channelId: channelIdD });
-  seed(envD, '招商银行-上海', 'M302', 'USD', '2026-08-31', 50);
+  seed(envD, 'SCB-GB', 'M302', 'USD', '2026-08-31', 50);
   const fileG = path.join(dir, 'step2d-a.xlsx');
   const fileH = path.join(dir, 'step2d-b.xlsx');
   writeSource(fileG, 'A', [['2026-09-01', 'IGNORED', 'USD', '7', '']]);
   writeSource(fileH, 'D', [['2026-09-01', 'M302', 'USD', '', '20', '30']]);
   const resultD = envD.generate([envD.entryFor(ownerD, fileG), envD.entryFor(childD, fileH)]);
   assertEq(resultD && resultD.balance ? readBalanceRows(resultD.balance.filePath) : null, [
-    ['招商银行', '上海', 'M302', 'USD', '2026-09-01', 30]
+    ['SCB', 'GB', 'M302', 'USD', '2026-09-01', 30]
   ], 'Step2d.首个子模板不出余额且未映射 MerchantId 时，取账单余额列的账户照常出余额');
   // 反过来，出余额的子模板的账单行没有 MerchantId（未映射）时在生成前拦下，逐行列出，不产出文件
   const envD2 = createEnvironment(dir, 'step2d2');
-  const ownerD2 = envD2.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const ownerD2 = envD2.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelIdD2 = envD2.saveWithChannel(ownerD2, { mode: 'create' }).channelId;
-  const childD2 = envD2.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: '' });
+  const childD2 = envD2.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: '' });
   envD2.saveWithChannel(childD2, { mode: 'join', channelId: channelIdD2 });
   let thrownD2 = null;
   try {
@@ -771,14 +773,14 @@ function verifyMixedBalanceModes(dir) {
   assertEq(thrownD2 && [thrownD2.code, /缺少账单日期或 MerchantId/.test(thrownD2.message), thrownD2.detailLines, thrownD2.persistedDetailLines], [
     'CHANNEL_BALANCE_ROWS_INCOMPLETE',
     true,
-    ['文件「step2d-b.xlsx」（子模板「CMB-SH」）第2行：缺少 MerchantId（账单日期：2026-09-01）'],
-    ['本组第2个文件（子模板「CMB-SH」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
+    ['文件「step2d-b.xlsx」（子模板「STANCHART-UK」）第2行：缺少 MerchantId（账单日期：2026-09-01）'],
+    ['本组第2个文件（子模板「STANCHART-UK」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
   ], 'Step2d.出余额的子模板账单行没有 MerchantId 时生成前拦下，界面写文件名、落盘写文件序号');
   // 出余额的子模板只有收支都为 0 的行：不启动余额生成，明细照常
   const envD3 = createEnvironment(dir, 'step2d3');
-  const ownerD3 = envD3.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const ownerD3 = envD3.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelIdD3 = envD3.saveWithChannel(ownerD3, { mode: 'create' }).channelId;
-  const childD3 = envD3.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childD3 = envD3.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envD3.saveWithChannel(childD3, { mode: 'join', channelId: channelIdD3 });
   const fileZero = path.join(dir, 'step2d3-b.xlsx');
   writeSource(fileZero, 'D', [['2026-09-01', 'M302', 'USD', '0', '', '30']]);
@@ -796,16 +798,16 @@ function verifyMixedBalanceModes(dir) {
   }
   assertEq(thrownUndated && [thrownUndated.code, thrownUndated.detailLines], [
     'CHANNEL_BALANCE_ROWS_INCOMPLETE',
-    ['文件「step2d3-undated.xlsx」（子模板「CMB-SH」）第3行：缺少账单日期']
+    ['文件「step2d3-undated.xlsx」（子模板「STANCHART-UK」）第3行：缺少账单日期']
   ], 'Step2d.出余额的交易缺账单日期时生成前拦下，不静默漏算余额');
   assertEq(envD3.exportFiles().filter((name) => name.startsWith('balance/')), [], 'Step2d.缺账单日期时不写出余额');
   // 同一行缺两项时一并列出；逐行明细有上限，其余汇总为一行
   const issueRows = Object.assign([['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
     ['', '', 'USD', '1', ''], ['2026-09-01', '', 'USD', '1', ''], ['2026-09-01', '', 'USD', '1', '']], { rowMetas: [] });
-  const inspected = envD3.fns.inspectBalanceEntryRows([{ templateName: 'CMB-SH', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: issueRows }], 2);
+  const inspected = envD3.fns.inspectBalanceEntryRows([{ templateName: 'STANCHART-UK', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: issueRows }], 2);
   assertEq([inspected.hasEffectiveRow, inspected.issueCount, inspected.lines], [true, 3, [
-    '文件「x.xlsx」（子模板「CMB-SH」）第2行：缺少账单日期、MerchantId',
-    '文件「x.xlsx」（子模板「CMB-SH」）第3行：缺少 MerchantId（账单日期：2026-09-01）'
+    '文件「x.xlsx」（子模板「STANCHART-UK」）第2行：缺少账单日期、MerchantId',
+    '文件「x.xlsx」（子模板「STANCHART-UK」）第3行：缺少 MerchantId（账单日期：2026-09-01）'
   ]], 'Step2d.同一行缺两项一并列出，逐行明细有上限');
   // 整批共用逐行上限：多个渠道的明细合计不超过上限，只补一行汇总
   const issueGroup = (channelName) => ({ channelName, lines: [`${channelName}-a`, `${channelName}-b`], persistedLines: [`${channelName}-1`, `${channelName}-2`], issueCount: 3 });
@@ -818,9 +820,9 @@ function verifyMixedBalanceModes(dir) {
   const splitRows = Object.assign([['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
     ['2026-09-01', '', 'USD', '1', ''], ['', '', 'USD', '2', ''], ['2026-09-02', '', 'USD', '3', '']],
   { rowMetas: [{ sourceRowNumber: 2 }, { sourceRowNumber: 2 }, { sourceRowNumber: 3 }] });
-  assertEq(envD3.fns.inspectBalanceEntryRows([{ templateName: 'CMB-SH', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: splitRows }], 2).lines, [
-    '文件「x.xlsx」（子模板「CMB-SH」）第2行：缺少账单日期、MerchantId',
-    '文件「x.xlsx」（子模板「CMB-SH」）第3行：缺少 MerchantId（账单日期：2026-09-02）'
+  assertEq(envD3.fns.inspectBalanceEntryRows([{ templateName: 'STANCHART-UK', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: splitRows }], 2).lines, [
+    '文件「x.xlsx」（子模板「STANCHART-UK」）第2行：缺少账单日期、MerchantId',
+    '文件「x.xlsx」（子模板「STANCHART-UK」）第3行：缺少 MerchantId（账单日期：2026-09-02）'
   ], 'Step2d.同一原文件行拆出的交易合并为一行，不占满上限');
   // 整列缺 MerchantId 的大批量：只为展示行保留诊断，总数仍准确
   const bulkRows = Object.assign([['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount']], { rowMetas: [] });
@@ -828,14 +830,14 @@ function verifyMixedBalanceModes(dir) {
     bulkRows.push(['2026-09-01', '', 'USD', '1', '']);
     bulkRows.rowMetas.push({ sourceRowNumber: Math.floor(index / 2) + 2 });
   }
-  const bulk = envD3.fns.inspectBalanceEntryRows([{ templateName: 'CMB-SH', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: bulkRows }], 3);
-  assertEq([bulk.issueCount, bulk.lines.length, bulk.lines[2]], [2500, 3, '文件「x.xlsx」（子模板「CMB-SH」）第4行：缺少 MerchantId（账单日期：2026-09-01）'],
+  const bulk = envD3.fns.inspectBalanceEntryRows([{ templateName: 'STANCHART-UK', fileName: 'x.xlsx', fileOrdinal: 1, detailRows: bulkRows }], 3);
+  assertEq([bulk.issueCount, bulk.lines.length, bulk.lines[2]], [2500, 3, '文件「x.xlsx」（子模板「STANCHART-UK」）第4行：缺少 MerchantId（账单日期：2026-09-01）'],
     'Step2d.大批量缺字段按原文件行计数，只列出上限内的行');
   // 只有两种出余额方式、都只有收支为 0 的行：同样不启动余额生成
   const envD4 = createEnvironment(dir, 'step2d4');
-  const ownerD4 = envD4.defineTemplate('招商银行-上海', 'A');
+  const ownerD4 = envD4.defineTemplate('SCB-GB', 'A');
   const channelIdD4 = envD4.saveWithChannel(ownerD4, { mode: 'create' }).channelId;
-  const childD4 = envD4.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childD4 = envD4.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envD4.saveWithChannel(childD4, { mode: 'join', channelId: channelIdD4 });
   const fileZeroA = path.join(dir, 'step2d4-a.xlsx');
   writeSource(fileZeroA, 'A', [['2026-09-01', 'M303', 'USD', '0', '']]);
@@ -846,13 +848,13 @@ function verifyMixedBalanceModes(dir) {
 
   // (e) 收支都为 0 的行不进明细与余额，不算命中该子模板；两个渠道各有冲突时一并列出
   const envE = createEnvironment(dir, 'step2e');
-  const ownerE = envE.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const ownerE = envE.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelIdE = envE.saveWithChannel(ownerE, { mode: 'create' }).channelId;
-  const childE = envE.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const childE = envE.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   envE.saveWithChannel(childE, { mode: 'join', channelId: channelIdE });
-  const ownerE2 = envE.defineTemplate('工商银行-北京', 'B', { balance: '无' });
+  const ownerE2 = envE.defineTemplate('DB-LU', 'B', { balance: '无' });
   const channelIdE2 = envE.saveWithChannel(ownerE2, { mode: 'create' }).channelId;
-  const childE2 = envE.defineTemplate('ICBC-BJ', 'E', { balance: 'Bl' });
+  const childE2 = envE.defineTemplate('DEUTSCHE-LUX', 'E', { balance: 'Bl' });
   envE.saveWithChannel(childE2, { mode: 'join', channelId: channelIdE2 });
   const fileI = path.join(dir, 'step2e-a.xlsx');
   const fileJ = path.join(dir, 'step2e-b.xlsx');
@@ -868,33 +870,33 @@ function verifyMixedBalanceModes(dir) {
   const fileBoth = path.join(dir, 'step2e-both.xlsx');
   writeSource(fileBoth, 'A', [['2026-09-01', 'M401', 'USD', '2', '3']]);
   const bothGroups = envE.fns.groupStatementEntriesForGeneration([envE.entryFor(ownerE, fileBoth), envE.entryFor(childE, fileJ)]);
-  assertEq(conflictLinesOf(envE, bothGroups[0]), ['账户 M401（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）'], 'Step2e.收支同时有值的行照常参与冲突判断');
+  assertEq(conflictLinesOf(envE, bothGroups[0]), ['账户 M401（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）'], 'Step2e.收支同时有值的行照常参与冲突判断');
   const entriesE = [envE.entryFor(ownerE, fileI), envE.entryFor(childE, fileJ), envE.entryFor(ownerE2, fileK), envE.entryFor(childE2, fileL)];
   const groupsE = envE.fns.groupStatementEntriesForGeneration(entriesE);
   const conflictGroupsE = envE.fns.collectGenerationGroupBalanceModeConflicts(groupsE);
   // groupKey：导入预检据此找出账号由注入改写的渠道（release 审查），不进入错误明细
   assertEq(conflictGroupsE, [{
-    channelName: '工商银行-北京',
-    lines: ['账户 M501（CNY）：工商银行-北京（不出余额）、ICBC-BJ（取账单余额列）'],
+    channelName: 'DB-LU',
+    lines: ['账户 M501（CNY）：DB-LU（不出余额）、DEUTSCHE-LUX（取账单余额列）'],
     accountCount: 1,
-    templateNames: ['工商银行-北京', 'ICBC-BJ'],
+    templateNames: ['DB-LU', 'DEUTSCHE-LUX'],
     accountValues: ['M501'],
     groupKey: groupsE.find((group) => group.entries.includes(entriesE[2])).key
   }], 'Step2e.只有真实交易的冲突账户被列出');
   writeSource(fileI, 'A', [['2026-09-01', 'M401', 'USD', '1', '']]);
   const entriesE2 = [envE.entryFor(ownerE, fileI), envE.entryFor(childE, fileJ), envE.entryFor(ownerE2, fileK), envE.entryFor(childE2, fileL)];
   const expectedLinesE = [
-    '渠道「招商银行-上海」账户 M401（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）',
-    '渠道「工商银行-北京」账户 M501（CNY）：工商银行-北京（不出余额）、ICBC-BJ（取账单余额列）'
+    '渠道「SCB-GB」账户 M401（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）',
+    '渠道「DB-LU」账户 M501（CNY）：DB-LU（不出余额）、DEUTSCHE-LUX（取账单余额列）'
   ];
   const errorE = envE.fns.buildChannelBalanceModeMismatchError(
     envE.fns.collectGenerationGroupBalanceModeConflicts(envE.fns.groupStatementEntriesForGeneration(entriesE2))
   );
-  assertEq([errorE.code, errorE.message.startsWith('渠道「招商银行-上海」、「工商银行-北京」下'), errorE.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', true, expectedLinesE], 'Step2e.导入预检汇总两个渠道的冲突账户');
+  assertEq([errorE.code, errorE.message.startsWith('渠道「SCB-GB」、「DB-LU」下'), errorE.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', true, expectedLinesE], 'Step2e.导入预检汇总两个渠道的冲突账户');
   // 落盘（错误报告、活动日志）只记渠道、冲突账户数与子模板，不含账号
   assertEq(errorE.persistedDetailLines, [
-    '渠道「招商银行-上海」：1 个账户命中余额方式不同的子模板（招商银行-上海、CMB-SH）',
-    '渠道「工商银行-北京」：1 个账户命中余额方式不同的子模板（工商银行-北京、ICBC-BJ）'
+    '渠道「SCB-GB」：1 个账户命中余额方式不同的子模板（SCB-GB、STANCHART-UK）',
+    '渠道「DB-LU」：1 个账户命中余额方式不同的子模板（DB-LU、DEUTSCHE-LUX）'
   ], 'Step2e.落盘明细不含账号');
   let thrownE = null;
   try {
@@ -943,9 +945,9 @@ function verifyMixedBalanceModes(dir) {
   assertEq(brokenMappingErrorE && [brokenMappingErrorE.code, brokenMappingErrorE.detailLines], ['CHANNEL_BALANCE_MODE_MISMATCH', expectedLinesE],
     'Step2e.补录重算：渠道首个子模板映射失效时，该渠道的冲突照常与其他渠道一并列出');
   // 夹在两个冲突渠道之间的渠道有交易缺 MerchantId：不遮住其他渠道的冲突，冲突优先、一次列全
-  const ownerE3 = envE.defineTemplate('中国银行-广州', 'C', { balance: '无' });
+  const ownerE3 = envE.defineTemplate('CITI-NZ', 'C', { balance: '无' });
   const channelIdE3 = envE.saveWithChannel(ownerE3, { mode: 'create' }).channelId;
-  const childE3 = envE.defineTemplate('BOC-GZ', 'F', { merchant: '' });
+  const childE3 = envE.defineTemplate('CITI-NZ-F', 'F', { merchant: '' });
   envE.saveWithChannel(childE3, { mode: 'join', channelId: channelIdE3 });
   const fileP = path.join(dir, 'step2e-e.xlsx');
   const fileQ = path.join(dir, 'step2e-f.xlsx');
@@ -980,8 +982,8 @@ function verifyMixedBalanceModes(dir) {
   }, 'current'));
   assertEq(incompleteError && [incompleteError.code, incompleteError.detailLines, incompleteError.persistedDetailLines], [
     'CHANNEL_BALANCE_ROWS_INCOMPLETE',
-    ['文件「step2e-f.xlsx」（子模板「BOC-GZ」）第2行：缺少 MerchantId（账单日期：2026-09-01）'],
-    ['本组第2个文件（子模板「BOC-GZ」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
+    ['文件「step2e-f.xlsx」（子模板「CITI-NZ-F」）第2行：缺少 MerchantId（账单日期：2026-09-01）'],
+    ['本组第2个文件（子模板「CITI-NZ-F」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
   ], 'Step2e.补录重算：缺字段的行逐行列出，落盘写文件序号');
   // 等待补录期间该渠道首个子模板的映射失效（生成配置报错）：缺字段的行照常按会话明细列出，不只报映射错误
   const ownerE3Mappings = envE.exportMappingsByTemplateId.get(ownerE3.id);
@@ -1006,7 +1008,7 @@ function verifyMixedBalanceModes(dir) {
   ], [
     '当前模板必须映射 BillDate 字段',
     'CHANNEL_BALANCE_ROWS_INCOMPLETE',
-    ['文件「step2e-f.xlsx」（子模板「BOC-GZ」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
+    ['文件「step2e-f.xlsx」（子模板「CITI-NZ-F」）第2行：缺少 MerchantId（账单日期：2026-09-01）']
   ], 'Step2e.补录重算：渠道首个子模板映射失效时，缺字段的行照常按会话明细列出');
   // 多组规划时整批共用逐行诊断额度：额度用完后只计数，不再构造逐行明细
   const incompleteGroup = envE.fns.groupStatementEntriesForGeneration(incompleteEntries)[0];
@@ -1028,11 +1030,11 @@ function verifyMixedBalanceModes(dir) {
   // (f) 账号注入后才确定的冲突（直接生成时自动确定大账号）：多大账号子模板的行注入前没有账号，注入后才与另一子模板同账户。
   //   只把余额方式不同的渠道组的条目交给注入，无关文件不重建
   const envF = createEnvironment(dir, 'step2f');
-  const ownerF = envF.defineTemplate('招商银行-上海', 'A', { balance: '无', merchant: `${FIXED}M601` });
+  const ownerF = envF.defineTemplate('SCB-GB', 'A', { balance: '无', merchant: `${FIXED}M601` });
   const channelIdF = envF.saveWithChannel(ownerF, { mode: 'create' }).channelId;
-  const childF = envF.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
+  const childF = envF.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
   envF.saveWithChannel(childF, { mode: 'join', channelId: channelIdF });
-  const plainF = envF.defineTemplate('工商银行-北京', 'B');
+  const plainF = envF.defineTemplate('DB-LU', 'B');
   const fileM = path.join(dir, 'step2f-a.xlsx');
   const fileN = path.join(dir, 'step2f-b.xlsx');
   const fileO = path.join(dir, 'step2f-c.xlsx');
@@ -1076,13 +1078,13 @@ function verifyMixedBalanceModes(dir) {
   }, usesSelected);
   assertEq([resolvedBatches, predicateConflicts && predicateConflicts.map((item) => item.lines)], [
     [['step2f-b.xlsx']],
-    [['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）']]
+    [['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']]
   ], 'Step2f.直接生成只注入取所选大账号的条目，仍判断出冲突');
   let predicateCalls = 0;
   assertEq([envF.fns.findResolvedEntriesBalanceModeConflicts(mixedEntriesF, () => { predicateCalls += 1; return []; }, () => false), predicateCalls], [null, 0],
     'Step2f.混合渠道里没有需要注入的条目时不重建');
   assertEq(conflictsF && conflictsF.map((item) => [item.channelName, item.lines]), [
-    ['招商银行-上海', ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）']]
+    ['SCB-GB', ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']]
   ], 'Step2f.按注入后的账号判断出冲突');
   let thrownF = null;
   try {
@@ -1107,9 +1109,9 @@ function verifyMixedBalanceModes(dir) {
 //   预检阶段按“未开始”拒绝：返回逐账户明细与 preservesSession，不清除上一批的导出与补录入口、不暂存大账号选择、不进入执行
 async function verifyDirectImportRejectsInjectedConflict(dir) {
   const env = createEnvironment(dir, 'step2g');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { balance: '无', merchant: `${FIXED}M601` });
+  const owner = env.defineTemplate('SCB-GB', 'A', { balance: '无', merchant: `${FIXED}M601` });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
   env.saveWithChannel(child, { mode: 'join', channelId });
   const fileA = path.join(dir, 'step2g-a.xlsx');
   const fileB = path.join(dir, 'step2g-b.xlsx');
@@ -1156,7 +1158,7 @@ async function verifyDirectImportRejectsInjectedConflict(dir) {
   const { result, sideEffects, prepared } = await runPreview();
   assertEq([result && result.errorCode, result && result.detailLines, result && result.preservesSession], [
     'CHANNEL_BALANCE_MODE_MISMATCH',
-    ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）'],
+    ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）'],
     true
   ], 'Step2g.自动确定唯一大账号后按注入的账号判断出冲突，按未开始拒绝');
   assertEq([sideEffects, prepared.statementImportPlan], [[], undefined],
@@ -1168,9 +1170,9 @@ async function verifyDirectImportRejectsInjectedConflict(dir) {
 //   prepare 按未开始拒绝（逐账户明细、preservesSession、清除选择上下文，不进入执行）；分配其他账号时照常放行
 async function verifyBigAccountCompletionRejectsInjectedConflict(dir) {
   const env = createEnvironment(dir, 'step2h');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { balance: '无', merchant: `${FIXED}M601` });
+  const owner = env.defineTemplate('SCB-GB', 'A', { balance: '无', merchant: `${FIXED}M601` });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
   env.saveWithChannel(child, { mode: 'join', channelId });
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }, { merchantId: 'M602', currencies: ['USD'] }]);
   const fileA = path.join(dir, 'step2h-a.xlsx');
@@ -1223,7 +1225,7 @@ async function verifyBigAccountCompletionRejectsInjectedConflict(dir) {
     rejected.outcome.result && rejected.outcome.result.errorCode,
     rejected.outcome.result && rejected.outcome.result.detailLines,
     rejected.outcome.result && rejected.outcome.result.preservesSession
-  ], [false, 'CHANNEL_BALANCE_MODE_MISMATCH', ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）'], true],
+  ], [false, 'CHANNEL_BALANCE_MODE_MISMATCH', ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）'], true],
   'Step2h.分配的账号与另一子模板同账户、余额方式不同时按未开始拒绝');
   assertEq([rejected.pendingAfter, rejected.sideEffects], [null, []], 'Step2h.拒绝时清除选择上下文，不进入执行、不清除上一批');
   const allowed = await runCompletion('M602');
@@ -1261,9 +1263,9 @@ async function watchFsAccess(markers, fn) {
 //   选择结果不带 forceMode / 含空段的行；完成选择后照常生成，整个过程不读取、不改写这些文件
 async function verifyResidualFixedOrderFilesIgnored(dir) {
   const env = createEnvironment(dir, 'step2h2');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { balance: '无', merchant: `${FIXED}M601` });
+  const owner = env.defineTemplate('SCB-GB', 'A', { balance: '无', merchant: `${FIXED}M601` });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
   env.saveWithChannel(child, { mode: 'join', channelId });
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }, { merchantId: 'M602', currencies: ['USD'] }]);
   const fileA = path.join(dir, 'step2h2-a.xlsx');
@@ -1350,7 +1352,7 @@ async function verifyResidualFixedOrderFilesIgnored(dir) {
 //   直接识别与手动选择之前报「没有交易数据」，预检阶段按未开始导入处理（保留上一批界面）；混有交易文件时只为它留选择位置
 async function verifyFilenameMappingHeaderOnlyBatch(dir) {
   const env = createEnvironment(dir, 'step2h3');
-  const template = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
+  const template = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal', merchant: `${FIXED}${MULTI}` });
   env.saveWithChannel(template, { mode: 'create' });
   env.bigAccountsByTemplateId.set(template.id, [{ merchantId: 'M601', currencies: ['USD'] }, { merchantId: 'M602', currencies: ['USD'] }]);
   const emptyA = path.join(dir, 'step2h3-empty-a.xlsx');
@@ -1404,9 +1406,9 @@ async function verifyFilenameMappingHeaderOnlyBatch(dir) {
 //   预检不按原行拒绝（进入选择），完成选择后按分配结果判断：两边分到不同账号时放行，分到同一账号时按未开始拒绝
 async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
   const env = createEnvironment(dir, 'step2i');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const owner = env.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   env.saveWithChannel(child, { mode: 'join', channelId });
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }, { merchantId: 'M602', currencies: ['USD'] }]);
   const fileA = path.join(dir, 'step2i-a.xlsx');
@@ -1460,7 +1462,7 @@ async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
     rejected.outcome && rejected.outcome.proceed,
     rejected.outcome && rejected.outcome.result && rejected.outcome.result.errorCode,
     rejected.outcome && rejected.outcome.result && rejected.outcome.result.detailLines
-  ], [false, 'CHANNEL_BALANCE_MODE_MISMATCH', ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）']],
+  ], [false, 'CHANNEL_BALANCE_MODE_MISMATCH', ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']],
   'Step2i.两边分到同一账号时按分配结果拒绝');
   // 对照：渠道只有一个大账号、不进入选择时，按原行的冲突照常在预检拒绝
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }]);
@@ -1475,9 +1477,9 @@ async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
 //   注入时把它的 MerchantId 改为所选大账号（真实的拆分映射注入见 statement-currency-big-account），其余走真实的导入预检
 async function verifyAutoBigAccountUsesInjectedRows(dir) {
   const env = createEnvironment(dir, 'step2j');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { balance: '无' });
+  const owner = env.defineTemplate('SCB-GB', 'A', { balance: '无' });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'D', { balance: 'Bal' });
+  const child = env.defineTemplate('STANCHART-UK', 'D', { balance: 'Bal' });
   env.saveWithChannel(child, { mode: 'join', channelId });
   const fileA = path.join(dir, 'step2j-a.xlsx');
   const fileB = path.join(dir, 'step2j-b.xlsx');
@@ -1522,7 +1524,7 @@ async function verifyAutoBigAccountUsesInjectedRows(dir) {
   const rejected = await runPreview('M601');
   assertEq([rejected && rejected.errorCode, rejected && rejected.detailLines], [
     'CHANNEL_BALANCE_MODE_MISMATCH',
-    ['账户 M601（USD）：招商银行-上海（不出余额）、CMB-SH（取账单余额列）']
+    ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']
   ], 'Step2j.注入后仍是同一账户时按注入后的条目拒绝（只列一次）');
   assertEq(env.exportFiles(), [], 'Step2j.预检不产出文件');
 }
@@ -1568,7 +1570,7 @@ async function verifyFileNameAccountRecognition(dir) {
     if (setup) {
       setup(env);
     } else {
-      defineNamedTemplate(env, '名称识别-上海', 'A', {
+      defineNamedTemplate(env, '名称识别-GB', 'A', {
         enabled,
         bigAccounts: [
           { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
@@ -1715,8 +1717,8 @@ async function verifyFileNameAccountRecognition(dir) {
   writeNamed(foreignA, ['Sheet1'], [['2026-09-01', '', '', '11', '']]);
   writeNamed(ownB, ['Sheet1'], [['2026-09-01', '', '', '12', '']], 'B');
   const twoChannels = (env) => {
-    defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: [{ merchantId: '1111111', currencies: ['USD'], isMultiCurrency: false }] });
-    defineNamedTemplate(env, '名称识别-北京', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD'], isMultiCurrency: false }] });
+    defineNamedTemplate(env, '名称识别-GB', 'A', { bigAccounts: [{ merchantId: '1111111', currencies: ['USD'], isMultiCurrency: false }] });
+    defineNamedTemplate(env, '名称识别-LU', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD'], isMultiCurrency: false }] });
   };
   const crossOwn = await run('step2k-cross-own', [ownA, ownB], { setup: twoChannels });
   assertEq([crossOwn.preview && crossOwn.preview.autoAssign, (crossOwn.pending.recognizedAssignments || []).map((item) => [item.fileName, item.merchantId, item.currency])],
@@ -1742,8 +1744,8 @@ async function verifyFileNameAccountRecognition(dir) {
       { merchantId: '1234567', currencies: ['USD'], isMultiCurrency: false },
       { merchantId: '7654321', currencies: ['USD', 'EUR'], isMultiCurrency: true }
     ];
-    const { channelId } = defineNamedTemplate(env, '名称识别-上海', 'A', { bigAccounts: accounts });
-    defineNamedTemplate(env, '名称识别-上海源列', 'B', { merchant: null, channelAssignment: { mode: 'join', channelId }, bigAccounts: [] });
+    const { channelId } = defineNamedTemplate(env, '名称识别-GB', 'A', { bigAccounts: accounts });
+    defineNamedTemplate(env, '名称识别-GB源列', 'B', { merchant: null, channelAssignment: { mode: 'join', channelId }, bigAccounts: [] });
   };
   const mixed = await run('step2k-mixed', [byFileName, sourceColumnFile], { setup: mixedMerchant });
   assertEq([mixed.preview && mixed.preview.status, Object.hasOwn(mixed.preview || {}, 'autoAssign'), mixed.pending.recognizedAssignments,
@@ -1798,13 +1800,13 @@ function importChecksPrecedeGeneration() {
 // ③
 function verifyMixedGroups(dir) {
   const env = createEnvironment(dir, 'step3');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'B');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
   env.saveWithChannel(child, { mode: 'join', channelId });
-  const normal = env.defineTemplate('工行-深圳', 'C');
-  seed(env, '招商银行-上海', 'M001', 'USD', '2026-08-31', 1000);
-  seed(env, '工行-深圳', 'M201', 'USD', '2026-08-31', 500);
+  const normal = env.defineTemplate('DB-SG', 'C');
+  seed(env, 'SCB-GB', 'M001', 'USD', '2026-08-31', 1000);
+  seed(env, 'DB-SG', 'M201', 'USD', '2026-08-31', 500);
   const fileA = path.join(dir, 'step3-a.xlsx');
   const fileB = path.join(dir, 'step3-b.xlsx');
   const fileC = path.join(dir, 'step3-c.xlsx');
@@ -1814,19 +1816,19 @@ function verifyMixedGroups(dir) {
   const result = env.generate([env.entryFor(owner, fileA), env.entryFor(normal, fileC), env.entryFor(child, fileB)]);
   assertEq([result.detail.fileName, result.balance.fileName], ['2-COMMON-2026-09-01~2026-09-02.xlsx', '2-BALANCE-2026-09-01~2026-09-02.xlsx'], 'Step3.汇总文件名按渠道计一组');
   assertEq(readBalanceRows(result.balance.filePath).map((row) => [row[0], row[2], row[4], row[5]]).sort(), [
-    ['工行', 'M201', '2026-09-01', 501],
-    ['招商银行', 'M001', '2026-09-01', 1010],
-    ['招商银行', 'M001', '2026-09-02', 1015]
+    ['DB', 'M201', '2026-09-01', 501],
+    ['SCB', 'M001', '2026-09-01', 1010],
+    ['SCB', 'M001', '2026-09-02', 1015]
   ].sort(), 'Step3.回读余额汇总：渠道组与普通模板各自出余额');
-  assertEq(readDetailColumns(result.detail.filePath, ['Channel']).map((row) => row[0]).sort(), ['工行', '招商银行', '招商银行'], 'Step3.明细 Channel 列分别取渠道与普通模板');
+  assertEq(readDetailColumns(result.detail.filePath, ['Channel']).map((row) => row[0]).sort(), ['DB', 'SCB', 'SCB'], 'Step3.明细 Channel 列分别取渠道与普通模板');
 }
 
 // ④
 function verifyCalculatedSeedAndGap(dir) {
   const env = createEnvironment(dir, 'step4');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'B');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
   env.saveWithChannel(child, { mode: 'join', channelId });
   const fileA = path.join(dir, 'step4-a.xlsx');
   const fileB = path.join(dir, 'step4-b.xlsx');
@@ -1837,7 +1839,7 @@ function verifyCalculatedSeedAndGap(dir) {
   const first = env.generate(entries);
   const prompts = first.warnings.filter((warning) => warning.type === 'balance-seed-required');
   assertEq(prompts.map((warning) => [warning.prompt.templateName, warning.prompt.bankName, warning.prompt.merchantId, warning.prompt.queueTotal]), [
-    ['招商银行-上海', '招商银行', 'M001', 1]
+    ['SCB-GB', 'SCB', 'M001', 1]
   ], 'Step4.首次补录按渠道只提示一次，提示用渠道名');
   const plan = buildManualBalanceSeedPlan({
     payload: { billDate: '2026-08-31', endBalance: '100' },
@@ -1846,13 +1848,13 @@ function verifyCalculatedSeedAndGap(dir) {
     storageRoot: env.storageRoot
   });
   assertEq(plan.stopResult, undefined, 'Step4.补录计划有效');
-  assertEq(plan.plan && plan.plan.bankName, '招商银行', 'Step4.补录种子写入渠道银行段');
+  assertEq(plan.plan && plan.plan.bankName, 'SCB', 'Step4.补录种子写入渠道银行段');
   writeManualBalanceSeedPlan(plan.plan);
 
   const second = env.generate(entries);
   const gaps = second.warnings.find((warning) => warning.type === 'balance-gap-confirm')?.gaps || [];
   assertEq(gaps.map((gap) => [gap.templateName, gap.merchantId, gap.anchorDate, gap.targetBillDate]), [
-    ['招商银行-上海', 'M001', '2026-09-01', '2026-09-04']
+    ['SCB-GB', 'M001', '2026-09-01', '2026-09-04']
   ], 'Step4.跨两个子模板文件的断档按渠道一次判定');
   env.acknowledgedKeys.add(gaps[0].key);
   const third = env.generate(entries);
@@ -1865,14 +1867,14 @@ function verifyCalculatedSeedAndGap(dir) {
     importContext: { template: env.database.getTemplate(child.id) },
     storageRoot: env.storageRoot
   });
-  assertEq(fallback.plan && [fallback.plan.bankName, fallback.plan.record.templateName], ['招商银行', '招商银行-上海'], 'Step4.补录兜底按子模板所属渠道');
+  assertEq(fallback.plan && [fallback.plan.bankName, fallback.plan.record.templateName], ['SCB', 'SCB-GB'], 'Step4.补录兜底按子模板所属渠道');
 }
 
 // ⑤
 function verifyLegacyMigration(dir) {
   const env = createEnvironment(dir, 'step5');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
-  const child = env.defineTemplate('CMB-SH', 'B');
+  const owner = env.defineTemplate('SCB-GB', 'A');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
   const raw = env.database.db;
   raw.prepare('UPDATE templates SET is_parent = 1 WHERE id = ?').run(owner.id);
   raw.prepare('UPDATE templates SET parent_template_id = ? WHERE id = ?').run(owner.id, child.id);
@@ -1880,7 +1882,7 @@ function verifyLegacyMigration(dir) {
   env.database.saveAccountMappings({ templateId: child.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }]);
   const migration = env.database.runStatementChannelMigration();
   assertEq([migration.status, migration.channelCount, migration.conflictCount], ['migrated', 1, 0], 'Step5.旧主/子数据迁移为渠道');
-  seed(env, '招商银行-上海', 'M001', 'USD', '2026-08-31', 1000);
+  seed(env, 'SCB-GB', 'M001', 'USD', '2026-08-31', 1000);
   const { fileA, fileB } = prepareChannelFiles(dir, 'step5');
   const result = env.generate([
     env.entryFor(env.database.getTemplate(owner.id), fileA),
@@ -1892,19 +1894,19 @@ function verifyLegacyMigration(dir) {
 // ⑥
 function verifyMixedMerchantMappings(dir) {
   const env = createEnvironment(dir, 'step6');
-  const owner = env.defineTemplate('招商银行-上海', 'A', { merchant: `${FIXED}M009` });
+  const owner = env.defineTemplate('SCB-GB', 'A', { merchant: `${FIXED}M009` });
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  const child = env.defineTemplate('CMB-SH', 'B', { merchant: `${FIXED}${MULTI}` });
+  const child = env.defineTemplate('STANCHART-UK', 'B', { merchant: `${FIXED}${MULTI}` });
   env.saveWithChannel(child, { mode: 'join', channelId });
-  seed(env, '招商银行-上海', 'M009', 'USD', '2026-08-31', 100);
-  seed(env, '招商银行-上海', 'M777', 'USD', '2026-08-31', 700);
+  seed(env, 'SCB-GB', 'M009', 'USD', '2026-08-31', 100);
+  seed(env, 'SCB-GB', 'M777', 'USD', '2026-08-31', 700);
   const fileA = path.join(dir, 'step6-a.xlsx');
   const fileB = path.join(dir, 'step6-b.xlsx');
   writeSource(fileA, 'A', [['2026-09-01', 'IGNORED', 'USD', '1', '']]);
   writeSource(fileB, 'B', [['2026-09-01', 'IGNORED', 'USD', '7', '']]);
   const result = env.generate([env.entryFor(owner, fileA), env.entryFor(child, fileB)], { merchantId: 'M777', currency: 'USD' });
   assertEq(readDetailColumns(result.detail.filePath, ['MerchantId']).map((row) => row[0]).sort(), ['M009', 'M777'], 'Step6.所选大账号只注入多大账号子模板的文件');
-  assertEq([result.detail.fileName, result.balance.fileName], ['招商银行-上海-COMMON-2026-09-01.xlsx', '招商银行-上海-BALANCE-2026-09-01.xlsx'],
+  assertEq([result.detail.fileName, result.balance.fileName], ['SCB-GB-COMMON-2026-09-01.xlsx', 'SCB-GB-BALANCE-2026-09-01.xlsx'],
     'Step6.混有固定账号子模板时，文件名不带所选大账号');
   assertEq(readBalanceRows(result.balance.filePath).map((row) => [row[2], row[5]]).sort(), [['M009', 101], ['M777', 707]], 'Step6.两个账号各自接上种子');
 }
@@ -1912,9 +1914,9 @@ function verifyMixedMerchantMappings(dir) {
 // ⑧
 function verifyConflictBlocksImport(dir) {
   const env = createEnvironment(dir, 'step8');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
-  const child = env.defineTemplate('CMB-SH', 'B');
-  const normal = env.defineTemplate('工行-深圳', 'C');
+  const owner = env.defineTemplate('SCB-GB', 'A');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
+  const normal = env.defineTemplate('DB-SG', 'C');
   const raw = env.database.db;
   raw.prepare('UPDATE templates SET is_parent = 1 WHERE id = ?').run(owner.id);
   raw.prepare('UPDATE templates SET parent_template_id = ? WHERE id = ?').run(owner.id, child.id);
@@ -1922,11 +1924,11 @@ function verifyConflictBlocksImport(dir) {
   env.database.saveAccountMappings({ templateId: child.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'M001-OTHER' }]);
   const migration = env.database.runStatementChannelMigration();
   assertEq(migration.conflictCount, 1, 'Step8.迁移登记一个冲突');
-  const channel = env.database.getStatementChannelByName('招商银行-上海');
+  const channel = env.database.getStatementChannelByName('SCB-GB');
   const pending = env.database.listStatementChannelAccountMappingConflicts(channel.id);
   assertEq(pending.map((item) => item.conflicts.map((conflict) => conflict.bankAccountId)), [['RAW001']], 'Step8.冲突待处理时该渠道被阻断（导入入口按渠道查询冲突）');
-  assertEq(env.database.listStatementChannelAccountMappingConflicts(null).map((item) => item.channelName), ['招商银行-上海'], 'Step8.普通模板不在冲突清单内');
-  seed(env, '工行-深圳', 'M201', 'USD', '2026-08-31', 500);
+  assertEq(env.database.listStatementChannelAccountMappingConflicts(null).map((item) => item.channelName), ['SCB-GB'], 'Step8.普通模板不在冲突清单内');
+  seed(env, 'DB-SG', 'M201', 'USD', '2026-08-31', 500);
   const fileC = path.join(dir, 'step8-c.xlsx');
   writeSource(fileC, 'C', [['2026-09-01', 'M201', 'USD', '1', '']]);
   const normalOnly = env.generate([env.entryFor(normal, fileC), env.entryFor(normal, fileC)]);
@@ -1935,7 +1937,7 @@ function verifyConflictBlocksImport(dir) {
   const candidates = pending[0].conflicts[0].candidates.map((candidate) => candidate.clearingAccountId);
   env.database.resolveStatementChannelAccountMappingConflicts(channel.id, [{ bankAccountId: 'RAW001', candidateIndex: candidates.indexOf('M001-OTHER') }]);
   assertEq(env.database.countStatementChannelAccountMappingConflicts(channel.id), 0, 'Step8.处理后无待处理冲突');
-  seed(env, '招商银行-上海', 'M001-OTHER', 'USD', '2026-08-31', 1000);
+  seed(env, 'SCB-GB', 'M001-OTHER', 'USD', '2026-08-31', 1000);
   const { fileA, fileB } = prepareChannelFiles(dir, 'step8');
   const result = env.generate([
     env.entryFor(env.database.getTemplate(owner.id), fileA),
@@ -1948,10 +1950,10 @@ function verifyConflictBlocksImport(dir) {
 //    Channel 列、余额与种子归属都会重叠；生成前的兜底检查列出冲突，界面入口阻止形成同名。
 function verifyOutputNameConflictGuard(dir) {
   const env = createEnvironment(dir, 'step9');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
-  env.database.renameTemplate(owner.id, 'CMB-A');
-  const ordinary = env.defineTemplate('招商银行-上海', 'C');
+  env.database.renameTemplate(owner.id, 'STANCHART-A');
+  const ordinary = env.defineTemplate('SCB-GB', 'C');
   const fileA = path.join(dir, 'step9-a.xlsx');
   const fileC = path.join(dir, 'step9-c.xlsx');
   writeSource(fileA, 'A', [['2026-09-01', 'M001', 'USD', '10', '']]);
@@ -1960,15 +1962,15 @@ function verifyOutputNameConflictGuard(dir) {
     env.entryFor(env.database.getTemplate(owner.id), fileA),
     env.entryFor(ordinary, fileC)
   ]);
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(groups), ['输出名称「招商银行-上海」：渠道「招商银行-上海」、模板「招商银行-上海」'],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(groups), ['输出名称「SCB-GB」：渠道「SCB-GB」、模板「SCB-GB」'],
     'Step9.普通模板与渠道同名时生成前列出冲突');
   let leaveError = null;
   try { env.saveWithChannel(env.database.getTemplate(owner.id), { mode: 'none' }); } catch (error) { leaveError = error; }
   assertEq(leaveError, null, 'Step9.名称不同的子模板可以移出');
   let renameError = null;
-  try { env.database.renameStatementChannel(channelId, '招商银行-上海'); } catch (error) { renameError = error; }
+  try { env.database.renameStatementChannel(channelId, 'SCB-GB'); } catch (error) { renameError = error; }
   assertEq(renameError && renameError.code, 'CHANNEL_OUTPUT_NAME_CONFLICT', 'Step9.渠道不能改成（或保持）与普通模板相同的名称');
-  env.database.renameTemplate(ordinary.id, '招商银行-上海-普通');
+  env.database.renameTemplate(ordinary.id, 'SCB-GB-普通');
   const renamed = env.fns.groupStatementEntriesForGeneration([env.entryFor(env.database.getTemplate(ordinary.id), fileC)]);
   assertEq(env.fns.findGenerationGroupOutputNameConflicts(renamed), null, 'Step9.改名后无冲突');
 }
@@ -1976,10 +1978,10 @@ function verifyOutputNameConflictGuard(dir) {
 // ⑩ PR #246 审查：模板包导入第一轮被跳过（表头重复、映射校验失败）的模板，第二、三轮不改写其账户映射与渠道归属。
 function verifyBundleSkippedTemplateKeepsChannel(dir) {
   const env = createEnvironment(dir, 'step10');
-  const kept = env.defineTemplate('招商银行-上海', 'A');
+  const kept = env.defineTemplate('SCB-GB', 'A');
   const keptChannelId = env.saveWithChannel(kept, { mode: 'create' }).channelId;
   env.database.saveAccountMappings({ channelId: keptChannelId }, [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }]);
-  const moved = env.defineTemplate('工行-深圳', 'C');
+  const moved = env.defineTemplate('DB-SG', 'C');
   const skippedEntry = { templateKey: kept.templateKey, name: kept.name, channelName: '包内渠道',
     accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'M001-FROM-BUNDLE' }] };
   const succeededEntry = { templateKey: moved.templateKey, name: moved.name, channelName: '包内渠道', accountMappings: [] };
@@ -1990,7 +1992,7 @@ function verifyBundleSkippedTemplateKeepsChannel(dir) {
     importedChannels: [{ name: '包内渠道', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }]
   });
   assertEq(restoreResult.channelCount, 1, 'Step10.包内渠道照常还原');
-  assertEq(env.database.getTemplate(kept.id).channelName, '招商银行-上海', 'Step10.被跳过的模板保留原渠道归属');
+  assertEq(env.database.getTemplate(kept.id).channelName, 'SCB-GB', 'Step10.被跳过的模板保留原渠道归属');
   assertEq(env.database.listAccountMappings({ channelId: keptChannelId }).map((m) => m.clearingAccountId), ['M001'], 'Step10.原渠道映射不变');
   assertEq(env.database.listAccountMappings({ templateId: kept.id }), [], 'Step10.被跳过的模板不写入包内模板级映射');
   assertEq(env.database.getTemplate(moved.id).channelName, '包内渠道', 'Step10.成功导入的模板按包归入渠道');
@@ -2000,11 +2002,11 @@ function verifyBundleSkippedTemplateKeepsChannel(dir) {
 //    本地渠道的生效映射（清结算账号、兜底币种）与待处理冲突都不变；包内有成功模板的渠道照常还原。
 function verifyBundleSkippedSameNameChannelKeepsMappings(dir) {
   const env = createEnvironment(dir, 'step11');
-  const kept = env.defineTemplate('招商银行-上海', 'A');
+  const kept = env.defineTemplate('SCB-GB', 'A');
   const channelId = env.saveWithChannel(kept, { mode: 'create' }).channelId;
   env.database.restoreTemplateBundleStatementChannels({
     channels: [{
-      name: '招商银行-上海',
+      name: 'SCB-GB',
       accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD-ACCOUNT', noCurrency: true, currency: 'USD' }],
       accountMappingConflicts: [{ bankAccountId: 'RAW002', candidates: [{ clearingAccountId: 'M002-A' }, { clearingAccountId: 'M002-B' }] }]
     }]
@@ -2014,24 +2016,24 @@ function verifyBundleSkippedSameNameChannelKeepsMappings(dir) {
   const before = mappingsOf();
   assertEq(before, [['RAW001', 'OLD-ACCOUNT', true, 'USD']], 'Step11.前置：本地渠道映射');
   assertEq(env.database.countStatementChannelAccountMappingConflicts(channelId), 1, 'Step11.前置：本地渠道有 1 个待处理冲突');
-  const other = env.defineTemplate('工行-深圳', 'C');
-  const skippedEntry = { templateKey: kept.templateKey, name: kept.name, channelName: '招商银行-上海', accountMappings: [] };
-  const succeededEntry = { templateKey: other.templateKey, name: other.name, channelName: '工行-深圳', accountMappings: [] };
+  const other = env.defineTemplate('DB-SG', 'C');
+  const skippedEntry = { templateKey: kept.templateKey, name: kept.name, channelName: 'SCB-GB', accountMappings: [] };
+  const succeededEntry = { templateKey: other.templateKey, name: other.name, channelName: 'DB-SG', accountMappings: [] };
   const { channelRestore, restoreResult } = env.fns.restoreBundleFollowUpRounds({
     importedTemplates: [skippedEntry, succeededEntry],
     succeededEntries: new Set([succeededEntry]),
     importedBundleVersion: 5,
     importedChannels: [
-      { name: '招商银行-上海', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'NEW-ACCOUNT', noCurrency: true, currency: 'EUR' }], accountMappingConflicts: [] },
-      { name: '工行-深圳', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }
+      { name: 'SCB-GB', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'NEW-ACCOUNT', noCurrency: true, currency: 'EUR' }], accountMappingConflicts: [] },
+      { name: 'DB-SG', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }
     ]
   });
-  assertEq(channelRestore.channels.map((channel) => channel.name), ['工行-深圳'], 'Step11.只还原有成功模板的包内渠道');
+  assertEq(channelRestore.channels.map((channel) => channel.name), ['DB-SG'], 'Step11.只还原有成功模板的包内渠道');
   assertEq(mappingsOf(), before, 'Step11.被跳过模板所在的同名渠道映射不变');
   assertEq(env.database.countStatementChannelAccountMappingConflicts(channelId), 1, 'Step11.同名渠道的待处理冲突不变');
-  assertEq(env.database.getTemplate(kept.id).channelName, '招商银行-上海', 'Step11.被跳过的模板归属不变');
+  assertEq(env.database.getTemplate(kept.id).channelName, 'SCB-GB', 'Step11.被跳过的模板归属不变');
   assertEq(restoreResult.channelCount, 1, 'Step11.还原 1 个渠道');
-  const restored = env.database.getStatementChannelByName('工行-深圳');
+  const restored = env.database.getStatementChannelByName('DB-SG');
   assertEq(env.database.listAccountMappings({ channelId: restored.id }).map((m) => m.clearingAccountId), ['M009'], 'Step11.成功模板所在渠道写入包内映射');
 }
 
@@ -2039,43 +2041,43 @@ function verifyBundleSkippedSameNameChannelKeepsMappings(dir) {
 //    否则后一批覆盖前一批的明细、余额文件与同键余额种子。
 function verifyOutputNameConflictAcrossBatches(dir) {
   const env = createEnvironment(dir, 'step12');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
+  const owner = env.defineTemplate('SCB-GB', 'A');
   env.saveWithChannel(owner, { mode: 'create' });
-  env.database.renameTemplate(owner.id, 'CMB-A');
-  const ordinary = env.defineTemplate('招商银行-上海', 'C');
+  env.database.renameTemplate(owner.id, 'STANCHART-A');
+  const ordinary = env.defineTemplate('SCB-GB', 'C');
   const fileA = path.join(dir, 'step12-a.xlsx');
   const fileC = path.join(dir, 'step12-c.xlsx');
   writeSource(fileA, 'A', [['2026-09-01', 'M001', 'USD', '10', '']]);
   writeSource(fileC, 'C', [['2026-09-01', 'M001', 'USD', '7', '']]);
   const channelBatch = env.fns.groupStatementEntriesForGeneration([env.entryFor(env.database.getTemplate(owner.id), fileA)]);
   const ordinaryBatch = env.fns.groupStatementEntriesForGeneration([env.entryFor(ordinary, fileC)]);
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatch), ['输出名称「招商银行-上海」：渠道「招商银行-上海」、模板「招商银行-上海」'],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatch), ['输出名称「SCB-GB」：渠道「SCB-GB」、模板「SCB-GB」'],
     'Step12.只导入渠道子模板的文件也按库里同名的普通模板阻断');
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(ordinaryBatch), ['输出名称「招商银行-上海」：模板「招商银行-上海」、渠道「招商银行-上海」'],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(ordinaryBatch), ['输出名称「SCB-GB」：模板「SCB-GB」、渠道「SCB-GB」'],
     'Step12.只导入普通模板的文件也按库里同名的渠道阻断');
-  env.database.renameTemplate(ordinary.id, '招商银行-上海-普通');
+  env.database.renameTemplate(ordinary.id, 'SCB-GB-普通');
   assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatch), null, 'Step12.普通模板改名后渠道一批不再阻断');
   const renamedBatch = env.fns.groupStatementEntriesForGeneration([env.entryFor(env.database.getTemplate(ordinary.id), fileC)]);
   assertEq(env.fns.findGenerationGroupOutputNameConflicts(renamedBatch), null, 'Step12.普通模板改名后普通模板一批不再阻断');
 
   // 输出路径不区分大小写、名称去首尾空格：只差大小写或空格的渠道与普通模板同样阻断（两个方向）。
-  env.database.renameTemplate(ordinary.id, '招商银行-上海'.replace('上海', 'SH').toLowerCase());
+  env.database.renameTemplate(ordinary.id, 'SCB-GB'.replace('GB', 'UK').toLowerCase());
   const lowerName = env.database.getTemplate(ordinary.id).name;
-  env.database.renameStatementChannel(env.database.getTemplate(owner.id).channelId, '招商银行-SH');
+  env.database.renameStatementChannel(env.database.getTemplate(owner.id).channelId, 'SCB-UK');
   const channelBatchUpper = env.fns.groupStatementEntriesForGeneration([env.entryFor(env.database.getTemplate(owner.id), fileA)]);
   const ordinaryBatchLower = env.fns.groupStatementEntriesForGeneration([env.entryFor(env.database.getTemplate(ordinary.id), fileC)]);
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatchUpper), [`输出名称「招商银行-SH」：渠道「招商银行-SH」、模板「${lowerName}」`],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatchUpper), [`输出名称「SCB-UK」：渠道「SCB-UK」、模板「${lowerName}」`],
     'Step12.渠道与只差大小写的普通模板：渠道一批阻断');
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(ordinaryBatchLower), [`输出名称「${lowerName}」：模板「${lowerName}」、渠道「招商银行-SH」`],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(ordinaryBatchLower), [`输出名称「${lowerName}」：模板「${lowerName}」、渠道「SCB-UK」`],
     'Step12.渠道与只差大小写的普通模板：普通模板一批阻断');
-  env.database.renameTemplate(ordinary.id, ' 招商银行-SH ');
-  assertEq(env.database.getTemplate(ordinary.id).name, ' 招商银行-SH ', 'Step12.前置：模板名保留首尾空格');
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatchUpper), ['输出名称「招商银行-SH」：渠道「招商银行-SH」、模板「招商银行-SH」'],
+  env.database.renameTemplate(ordinary.id, ' SCB-UK ');
+  assertEq(env.database.getTemplate(ordinary.id).name, ' SCB-UK ', 'Step12.前置：模板名保留首尾空格');
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(channelBatchUpper), ['输出名称「SCB-UK」：渠道「SCB-UK」、模板「SCB-UK」'],
     'Step12.渠道与只差首尾空格的普通模板：渠道一批阻断');
 
   // 两个普通模板名称只差首尾空格（显示文字相同、模板不同）：同批仍按两个所有者阻断。
-  env.database.renameTemplate(ordinary.id, '工行-深圳');
-  const spaced = env.defineTemplate(' 工行-深圳 ', 'A');
+  env.database.renameTemplate(ordinary.id, 'DB-SG');
+  const spaced = env.defineTemplate(' DB-SG ', 'A');
   const fileSpaced = path.join(dir, 'step12-spaced.xlsx');
   writeSource(fileSpaced, 'A', [['2026-09-01', 'M001', 'USD', '5', '']]);
   const twoTemplates = env.fns.groupStatementEntriesForGeneration([
@@ -2083,7 +2085,7 @@ function verifyOutputNameConflictAcrossBatches(dir) {
     env.entryFor(env.database.getTemplate(spaced.id), fileSpaced)
   ]);
   assertEq(twoTemplates.length, 2, 'Step12.前置：两个普通模板各自成组');
-  assertEq(env.fns.findGenerationGroupOutputNameConflicts(twoTemplates), ['输出名称「工行-深圳」：模板「工行-深圳」、模板「工行-深圳」'],
+  assertEq(env.fns.findGenerationGroupOutputNameConflicts(twoTemplates), ['输出名称「DB-SG」：模板「DB-SG」、模板「DB-SG」'],
     'Step12.名称只差首尾空格的两个普通模板同批阻断');
 }
 
@@ -2091,9 +2093,9 @@ function verifyOutputNameConflictAcrossBatches(dir) {
 //    本地父模板的归属与模板级映射不变，子模板按普通模板导入，带包内自己的映射。
 function verifyLegacyBundleSkippedParent(dir) {
   const env = createEnvironment(dir, 'step13');
-  const parent = env.defineTemplate('招商银行-上海', 'A');
+  const parent = env.defineTemplate('SCB-GB', 'A');
   env.database.saveAccountMappings({ templateId: parent.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD-ACCOUNT', noCurrency: true, currency: 'USD' }]);
-  const child = env.defineTemplate('招商银行-上海-2', 'C');
+  const child = env.defineTemplate('SCB-GB-2', 'C');
   const parentEntry = { templateKey: parent.templateKey, name: parent.name, isParent: true, parentTemplateKey: null,
     accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'FROM-BUNDLE' }] };
   const childEntry = { templateKey: child.templateKey, name: child.name, isParent: false, parentTemplateKey: parent.templateKey,
@@ -2110,7 +2112,7 @@ function verifyLegacyBundleSkippedParent(dir) {
   assertEq(mappingsOf({ templateId: parent.id }), [['RAW001', 'OLD-ACCOUNT', true, 'USD']], 'Step13.被跳过的父模板映射不变');
   assertEq(env.database.getTemplate(child.id).channelId || null, null, 'Step13.子模板按普通模板导入');
   assertEq(mappingsOf({ templateId: child.id }), [['RAW002', 'NEW-ACCOUNT', true, 'EUR']], 'Step13.子模板带包内自己的映射');
-  assertEq(channelRestore.orphanedTemplateNames, ['招商银行-上海-2'], 'Step13.列出按普通模板导入的子模板');
+  assertEq(channelRestore.orphanedTemplateNames, ['SCB-GB-2'], 'Step13.列出按普通模板导入的子模板');
   assertEq([restoreResult.channelCount, restoreResult.conflictCount], [0, 0], 'Step13.不新建渠道、不产生冲突');
   assertEq(env.database.listStatementChannels().length, 0, 'Step13.库里没有渠道');
 }
@@ -2904,7 +2906,7 @@ async function verifyRestoredImportFailureKeepsPreviousBatch(dir) {
     '导出位置有同名的快捷方式（符号链接）或文件夹，无法安全覆盖，请移走后重新导入', { detailLines: [`所在目录：${dir}`] })).error;
   // 各组的业务校验错误在上下文中带该组模板的真实名称；未经回滚的系统异常走另一分支（Codex 第九轮）
   const groupError = new FileValidationError('FILE_READ', '存在1条明细的 Credit Amount 与 Debit Amount 同时有值', {
-    detailLines: ['第2行，Credit Amount="1"，Debit Amount="2"'], context: { templateName: '中行-6222020200012345678' } });
+    detailLines: ['第2行，Credit Amount="1"，Debit Amount="2"'], context: { templateName: 'CITI-6222020200012345678' } });
   // 回读真实写出的报错文件（文件名与正文）和日志：都不含完整账号，报错文件用固定名称
   const assertPersistedMasked = (label) => {
     const files = readPersisted();
@@ -2920,7 +2922,7 @@ async function verifyRestoredImportFailureKeepsPreviousBatch(dir) {
   for (const [label, thrown, expected] of [['还原不完整', incompleteError, '未能自动还原'], ['导出位置不安全', unsafeError, '无法安全覆盖'],
     ['组内业务校验失败', groupError, '同时有值'], ['系统异常', Object.assign(new Error('EIO'), { code: 'EIO' }), '文件转换错误']]) {
     resetPersisted();
-    const named = await runSelectionExecute(thrown, { templateName: '中行-6222020200012345678', multiTemplate: true, realPersistence: true });
+    const named = await runSelectionExecute(thrown, { templateName: 'CITI-6222020200012345678', multiTemplate: true, realPersistence: true });
     assertTrue(named.result.message.includes(expected), `Step20b.前置：完成大账号选择后${label}：${named.result.message}`);
     assertPersistedMasked(`完成大账号选择后${label}`);
   }
@@ -2936,18 +2938,18 @@ async function verifyRestoredImportFailureKeepsPreviousBatch(dir) {
 //    NEW 写入渠道而不在候选里，之后处理冲突被所选候选覆盖、账户血缘丢失。加入前一并核对待处理冲突。
 function verifyJoinChecksPendingConflicts(dir) {
   const env = createEnvironment(dir, 'step18');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
-  const child = env.defineTemplate('CMB-SH', 'B');
+  const owner = env.defineTemplate('SCB-GB', 'A');
+  const child = env.defineTemplate('STANCHART-UK', 'B');
   const raw = env.database.db;
   raw.prepare('UPDATE templates SET is_parent = 1 WHERE id = ?').run(owner.id);
   raw.prepare('UPDATE templates SET parent_template_id = ? WHERE id = ?').run(owner.id, child.id);
   env.database.saveAccountMappings({ templateId: owner.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD1' }]);
   env.database.saveAccountMappings({ templateId: child.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD2' }]);
   assertEq(env.database.runStatementChannelMigration().conflictCount, 1, 'Step18.前置：迁移登记 RAW001 冲突');
-  const channel = env.database.getStatementChannelByName('招商银行-上海');
+  const channel = env.database.getStatementChannelByName('SCB-GB');
   const candidates = () => env.database.listStatementChannelAccountMappingConflicts(channel.id)
     .flatMap((item) => item.conflicts.flatMap((conflict) => conflict.candidates.map((candidate) => candidate.clearingAccountId))).sort();
-  const joiner = env.defineTemplate('招行-浦东', 'C');
+  const joiner = env.defineTemplate('SCBANK-IE', 'C');
   env.database.saveAccountMappings({ templateId: joiner.id }, [{ bankAccountId: 'RAW001', clearingAccountId: 'NEW' }]);
   const tryJoin = () => {
     try {
@@ -2977,21 +2979,21 @@ function verifyJoinChecksPendingConflicts(dir) {
 //    主、子模板维护同一账号时同一余额输出两次；迁移完成前网银账单导入（两个入口）与月度余额装配都被阻断，重试成功后解除。
 function verifyMigrationFailureBlocksStatementOperations(dir) {
   const env = createEnvironment(dir, 'step19');
-  const owner = env.defineTemplate('招商银行-上海', 'A');
-  const child = env.defineTemplate('招商银行-上海-B', 'B');
+  const owner = env.defineTemplate('SCB-GB', 'A');
+  const child = env.defineTemplate('SCB-GB-B', 'B');
   for (const template of [owner, child]) {
     env.database.saveMappings(template.id, env.exportMappingsByTemplateId.get(template.id), [{ merchantId: 'M001', currency: 'USD' }]);
   }
   const raw = env.database.db;
   raw.prepare('UPDATE templates SET is_parent = 1 WHERE id = ?').run(owner.id);
   raw.prepare('UPDATE templates SET parent_template_id = ? WHERE id = ?').run(owner.id, child.id);
-  seed(env, '招商银行-上海', 'M001', 'USD', '2026-08-31', 1000);
+  seed(env, 'SCB-GB', 'M001', 'USD', '2026-08-31', 1000);
   env.database.createBackup = () => { throw new Error('backup directory not writable'); };
   assertEq(env.database.runStatementChannelMigration().status, 'backup-failed', 'Step19.前置：备份失败，迁移未执行');
   const assemble = () => assembleMonthlyBalance({
     templateScope: ALL_BANKS_TEMPLATE_SCOPE, year: 2026, month: 8, db: env.database, storageRoot: env.storageRoot
   }).records.map((record) => [record.templateName, record.merchantId, record.endBalance]).sort();
-  assertEq(assemble(), [['招商银行-上海', 'M001', 1000], ['招商银行-上海-B', 'M001', 1000]],
+  assertEq(assemble(), [['SCB-GB', 'M001', 1000], ['SCB-GB-B', 'M001', 1000]],
     'Step19.风险前提：迁移未完成时按渠道模型装配，同一账号余额输出两次');
   const gate = loadMainFunctions(['getStatementChannelMigrationPendingMessage'], { database: env.database }).getStatementChannelMigrationPendingMessage;
   assertTrue(/数据迁移尚未完成/.test(gate()), 'Step19.迁移未完成：阻断提示');

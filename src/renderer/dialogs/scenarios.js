@@ -1763,6 +1763,874 @@
     const REFUND_S4_TOLERANCE_MIN_DAYS = 0;
     const REFUND_S4_TOLERANCE_MAX_DAYS = 999;
 
+    // ==================== v3.2.28 退款订单回填「精准命中设置 · 根据特征值匹配」 ====================
+    // 入金字段、比较方式、起始位上限与 src/constants/refund-backfill-fields.js 的 featureValue 一致；分隔符、条件上限、
+    //   名称上限与网银账单特征值（src/backend/file-service/feature-filter.js）一致。renderer 不 require 主进程常量，
+    //   tests/unit/renderer-dialogs-refund-fuzzy.test.js 钉死两边一致。取值与校验口径同引擎
+    //   src/main-process/scenario-engines/refund-feature-value.js，改规则时两边一起改。
+    const REFUND_FEATURE_DEPOSIT_FIELDS = Object.freeze([
+      'BizId', 'BillDate', 'ValueDate', 'Channel', '地区', 'MerchantId', 'Currency',
+      'Credit Amount', 'Debit Amount', 'ReconciliationId', 'ChannelOrderNo', 'CustomerRef', 'Payment Detail', 'FundType'
+    ]);
+    const REFUND_FEATURE_OPERATORS = Object.freeze(['等于', '包含']);
+    const REFUND_FEATURE_PARTIAL_SEPARATOR = 'partial';
+    const REFUND_FEATURE_PARTIAL_START_MAX = 200;
+    const REFUND_FEATURE_COUNT_MAX = 200;
+    const REFUND_FEATURE_NAME_MAX_LENGTH = 30;
+    const REFUND_FEATURE_SPLITTERS = Object.freeze({
+      '': null, space: /\s+/u, slash: '/', comma: ',', dot: '.', backslash: '\\', hyphen: '-', underscore: '_', dollar: '$'
+    });
+    const REFUND_FEATURE_SEPARATOR_OPTIONS = Object.freeze([
+      { value: '', label: '不拆分（整格匹配）' },
+      { value: 'space', label: '空格' },
+      { value: 'slash', label: '/' },
+      { value: 'comma', label: ',' },
+      { value: 'dot', label: '.' },
+      { value: 'backslash', label: '\\' },
+      { value: 'hyphen', label: '-' },
+      { value: 'underscore', label: '_' },
+      { value: 'dollar', label: '$' },
+      { value: REFUND_FEATURE_PARTIAL_SEPARATOR, label: '取筛选字段的部分值作为特征值' }
+    ]);
+    const REFUND_FEATURE_UNCERTAIN_MESSAGE = '特征值设置的保存结果未能确认，请关闭「退款订单回填设置」后重新打开再操作';
+
+    // 界面输入与列表显示用：去首尾空格；对象、数组等不转文本（库被手改成含非函数 toString 的对象时转换会抛错）。
+    function refundFeatureText(value) {
+      if (value === undefined || value === null || typeof value === 'object') return '';
+      return String(value).trim();
+    }
+
+    // 能原样写入 Excel 工作表的文本（同 src/backend/file-service/common.js isWorksheetWritableText）：未配对的代理项、
+    //   U+FFFE / U+FFFF 不行（特征值名写进回填文件的命中详情，原样写出整份文件读不回来）。
+    function isRefundFeatureWritableText(value) {
+      return typeof value === 'string' && value.isWellFormed() && !/[\uFFFE\uFFFF]/.test(value);
+    }
+
+    // 库中配置的文本（父弹窗保存前按引擎口径检查）：字符串去首尾空格，缺省为 ''，其他类型或含 Excel 写不进的字符为 null
+    //   （格式不正确，不强转——数组 ['等于'] 强转后会变成合法值），同引擎 refund-feature-value.js configText。
+    function refundFeatureConfigText(value) {
+      if (value === undefined || value === null) return '';
+      return isRefundFeatureWritableText(value) ? value.trim() : null;
+    }
+
+    function isRefundFeaturePlainObject(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    // 库中特征值的原值写库时会变的那一项：非有限数（库中 1e400 读出即为 Infinity）经 JSON 写成 null，null 按「未填」处理——
+    //   原本按格式不正确跳过的特征值会随一次无关的写入静默生效。两个子弹窗写库前检查，有这样的项时提示修改或删除，不写库。
+    function findRefundFeatureLossyItem(list) {
+      const lossy = (value) => (typeof value === 'number' && !Number.isFinite(value))
+        || (Array.isArray(value) && value.some(lossy))
+        || (isRefundFeaturePlainObject(value) && Object.values(value).some(lossy));
+      return (Array.isArray(list) ? list : []).find((item) => isRefundFeaturePlainObject(item) && lossy(item)) || null;
+    }
+
+    function describeRefundFeatureLossyItem(item, action) {
+      const label = refundFeatureText(item.name) || refundFeatureText(item.id);
+      return `特征值「${label}」的设置含无法保存的数值（只可能来自手改数据库），请先${action}`;
+    }
+
+    // 校验与删除保护的提示含用户输入的样例或特征值名（可能是真实参考号），活动日志只记固定文案。
+    const REFUND_FEATURE_INVALID_LOG = '匹配特征值管理：特征值设置未通过校验或含无法保存的值，未写库';
+
+    // 库中列表的浅拷贝，各项保留原值：保存时未修改的项原样写回，只有本次修改的那一项按界面口径规范化。原值类型不对
+    //   （只可能来自手改数据库）时引擎按无效处理，若转成文本写回，无效的配置会随一次无关的保存静默生效。显示一律经 refundFeatureText。
+    function cloneRefundFeatureValues(list) {
+      return Array.isArray(list) ? list.filter(isRefundFeaturePlainObject).map((item) => ({ ...item })) : [];
+    }
+
+    function splitRefundFeatureText(text, separator) {
+      const value = refundFeatureText(text);
+      if (!value) return [];
+      const splitter = REFUND_FEATURE_SPLITTERS[separator];
+      if (!splitter) return [value];
+      return value.split(splitter).map((part) => part.trim()).filter((part) => part !== '');
+    }
+
+    function refundFeatureTokenMatches(token, rule) {
+      const chars = Array.from(String(token ?? ''));
+      if (!chars.length) return false;
+      if (rule.length !== null && chars.length !== rule.length) return false;
+      const prefixCount = rule.letterPrefixCount || 0;
+      if (prefixCount > 0 && (chars.length < prefixCount || !chars.slice(0, prefixCount).every((c) => /^[A-Za-z]$/.test(c)))) {
+        return false;
+      }
+      if (rule.digitsOnly) {
+        const rest = chars.slice(prefixCount);
+        if (!rest.length || !rest.every((c) => /^[0-9]$/.test(c))) return false;
+      }
+      return true;
+    }
+
+    // 输入特征值后推导条件（拆分模式，同网银账单）：长度、开头连续英文位数、其余是否全为数字。
+    function deriveRefundFeatureFromSample(sample) {
+      const chars = Array.from(refundFeatureText(sample));
+      if (!chars.length) return null;
+      let prefixCount = 0;
+      while (prefixCount < chars.length && /^[A-Za-z]$/.test(chars[prefixCount])) prefixCount += 1;
+      const rest = chars.slice(prefixCount);
+      return {
+        length: chars.length,
+        letterPrefixCount: prefixCount > 0 ? prefixCount : null,
+        digitsOnly: rest.length > 0 && rest.every((c) => /^[0-9]$/.test(c))
+      };
+    }
+
+    // 部分值：去首尾空格后从左往右第 start 位（含，按字符计）取到末尾，再去首尾空格（同引擎）。
+    function sliceRefundFeaturePartial(text, start) {
+      return Array.from(refundFeatureText(text)).slice(start - 1).join('').trim();
+    }
+
+    // 银行单元格的值无法确认原文时引擎整格不取值（同引擎 refund-feature-value.js isUnverifiableValue 的文本部分）：含 `_xHHHH_`
+    //   写法，或是数值的 JS 标准写法、16 位及以上且大于 9007199254740991 或第 16 位起全为 0（可能已丢精度的长数字）。
+    function isRefundFeatureUnverifiableText(text) {
+      if (/_x[0-9A-Fa-f]{4}_/i.test(text)) return true;
+      const n = Number(text);
+      if (text === '' || !Number.isInteger(n) || String(n) !== text) return false;
+      const plain = String(Math.abs(n));
+      const exponent = /^(\d)(?:\.(\d+))?e\+(\d+)$/.exec(plain);
+      const digits = exponent ? (exponent[1] + (exponent[2] || '')).padEnd(Number(exponent[3]) + 1, '0') : plain;
+      return digits.length > 15 && (Math.abs(n) > Number.MAX_SAFE_INTEGER || /^0+$/.test(digits.slice(15)));
+    }
+
+    function parseRefundFeatureCount(rawValue, label, errors, { allowZero = false } = {}) {
+      const text = refundFeatureText(rawValue);
+      if (text === '') return null;
+      if (!/^\d+$/.test(text)) {
+        errors.push(`${label}须为整数`);
+        return null;
+      }
+      const count = Number(text);
+      if (count === 0 && allowZero) return null;
+      if (count < 1 || count > REFUND_FEATURE_COUNT_MAX) {
+        errors.push(`${label}须在 1–${REFUND_FEATURE_COUNT_MAX} 之间`);
+        return null;
+      }
+      return count;
+    }
+
+    // 起始位：界面为文本、库中为数字，都须为 1–200 的整数；无效时记错误并返回 null。
+    function parseRefundFeaturePartialStart(rawValue, errors = []) {
+      const text = refundFeatureText(rawValue);
+      if (text === '') {
+        errors.push('请填写选取的起始位');
+        return null;
+      }
+      const start = /^\d+$/.test(text) ? Number(text) : NaN;
+      if (!Number.isInteger(start) || start < 1 || start > REFUND_FEATURE_PARTIAL_START_MAX) {
+        errors.push(`起始位须为 1–${REFUND_FEATURE_PARTIAL_START_MAX} 的整数`);
+        return null;
+      }
+      return start;
+    }
+
+    // 校验一条特征值（管理弹窗草稿，或库中已存的一条），返回 { errors, featureValue }；文案同引擎与网银账单。
+    //   others：其他特征值（名称不能重复）；checkName=false 只看取值规则（父弹窗保存前的检查）。
+    function validateRefundFeatureValueDraft(draft, others = [], { checkName = true } = {}) {
+      const errors = [];
+      const name = refundFeatureText(draft.name);
+      if (checkName) {
+        if (!name) {
+          errors.push('请输入特征值名');
+        } else if (!isRefundFeatureWritableText(name)) {
+          errors.push('特征值名含无法写入 Excel 的字符，请重新输入');
+        } else if (Array.from(name).length > REFUND_FEATURE_NAME_MAX_LENGTH) {
+          errors.push(`特征值名「${name}」超过 ${REFUND_FEATURE_NAME_MAX_LENGTH} 个字`);
+        } else if ((others || []).some((item) => refundFeatureText(item.name) === name)) {
+          errors.push(`特征值名「${name}」已存在`);
+        }
+      }
+      const ruleErrors = [];
+      const sourceField = refundFeatureText(draft.sourceField);
+      if (!sourceField) {
+        ruleErrors.push('请选择筛选字段');
+      } else if (!BANK_STATEMENT_FIELDS.includes(sourceField)) {
+        ruleErrors.push(`筛选字段不存在：${sourceField}`);
+      }
+      const separator = refundFeatureText(draft.separator);
+      const sample = refundFeatureText(draft.sample);
+      if (sample && !isRefundFeatureWritableText(sample)) ruleErrors.push('输入特征值含无法写入 Excel 的字符，请重新输入');
+      if (separator === REFUND_FEATURE_PARTIAL_SEPARATOR) {
+        // D3：部分值模式只按位置截取，三项条件不存；输入特征值只用于预览，填了须不少于 N 位（A7）
+        const partialStart = parseRefundFeaturePartialStart(draft.partialStart, ruleErrors);
+        if (!ruleErrors.length && sample && Array.from(sample).length < partialStart) {
+          ruleErrors.push(`输入特征值「${sample}」不足 ${partialStart} 位，取不到特征值`);
+        }
+        return {
+          errors: errors.concat(ruleErrors),
+          featureValue: { name, sourceField, separator, length: null, letterPrefixCount: null, digitsOnly: false, sample, partialStart }
+        };
+      }
+      if (!Object.prototype.hasOwnProperty.call(REFUND_FEATURE_SPLITTERS, separator)) {
+        ruleErrors.push(`不支持的分隔符：${separator}`);
+      }
+      const length = parseRefundFeatureCount(draft.length, '特征长度', ruleErrors);
+      const letterPrefixCount = parseRefundFeatureCount(draft.letterPrefixCount, '前几位英文', ruleErrors, { allowZero: true });
+      const digitsOnly = draft.digitsOnly === true;
+      if (!ruleErrors.length) {
+        if (length === null && letterPrefixCount === null && !digitsOnly) {
+          ruleErrors.push('特征长度、前几位英文、纯数字至少设置一项');
+        } else if (length !== null && letterPrefixCount !== null && letterPrefixCount > length) {
+          ruleErrors.push('前几位英文不能大于特征长度');
+        } else if (length !== null && letterPrefixCount !== null && digitsOnly && letterPrefixCount === length) {
+          ruleErrors.push('勾选纯数字时，特征长度须大于前几位英文');
+        }
+      }
+      const featureValue = { name, sourceField, separator, length, letterPrefixCount, digitsOnly, sample, partialStart: null };
+      if (!ruleErrors.length && sample) {
+        const tokens = splitRefundFeatureText(sample, separator);
+        if (tokens.length !== 1 || tokens[0] !== sample) {
+          ruleErrors.push(`输入特征值「${sample}」不能包含所选分隔符`);
+        } else if (!refundFeatureTokenMatches(sample, featureValue)) {
+          ruleErrors.push(`输入特征值「${sample}」不符合当前筛选条件`);
+        }
+      }
+      return { errors: errors.concat(ruleErrors), featureValue };
+    }
+
+    // 库中已存的一条特征值的取值类型（同引擎 normalizeRefundFeatureValue）：文本字段只认字符串；部分值模式起始位只认
+    //   数值（输入框草稿可以是文本，落库后不是数值的引擎不认）；拆分模式特征长度、前几位英文为缺省、数值或文本。
+    //   有问题时返回原因，否则 ''。
+    function describeStoredRefundFeatureValueType(item) {
+      const texts = ['id', 'name', 'sourceField', 'separator', 'sample'].map((key) => refundFeatureConfigText(item[key]));
+      if (texts.includes(null)) return '设置格式不正确';
+      if (texts[3] === REFUND_FEATURE_PARTIAL_SEPARATOR) {
+        return typeof item.partialStart === 'number' ? '' : `起始位须为 1–${REFUND_FEATURE_PARTIAL_START_MAX} 的整数`;
+      }
+      const isCountScalar = (value) => value === undefined || value === null || typeof value === 'number' || typeof value === 'string';
+      return isCountScalar(item.length) && isCountScalar(item.letterPrefixCount) ? '' : '设置格式不正确';
+    }
+
+    // 父弹窗勾选「根据特征值匹配」后【保存】前的检查（A1，口径同引擎 resolveFeatureValueMatchConfig）；可用时返回 ''。
+    function describeRefundFeatureMatchProblem(config) {
+      const rule = config ? config.featureValueMatchRule : null;
+      if (rule === undefined || rule === null) return '已勾选「根据特征值匹配」，请先在【匹配规则】中设置并保存匹配规则';
+      if (!isRefundFeaturePlainObject(rule)) return '特征值匹配规则格式不正确，请在【匹配规则】中重新设置';
+      const depositField = refundFeatureConfigText(rule.depositField);
+      const operator = refundFeatureConfigText(rule.operator);
+      const featureValueId = refundFeatureConfigText(rule.featureValueId);
+      if (depositField === null || operator === null || featureValueId === null) {
+        return '特征值匹配规则格式不正确，请在【匹配规则】中重新设置';
+      }
+      if (!depositField || !operator || !featureValueId) return '特征值匹配规则不完整，请在【匹配规则】中补全';
+      if (!REFUND_FEATURE_DEPOSIT_FIELDS.includes(depositField)) {
+        return `匹配规则的入金字段「${depositField}」不在入金银行对账单字段中，请在【匹配规则】中重新选择`;
+      }
+      if (!REFUND_FEATURE_OPERATORS.includes(operator)) {
+        return `匹配规则的比较方式「${operator}」不受支持，请在【匹配规则】中重新选择`;
+      }
+      // 编号须恰好对应一项（同引擎：重复时取哪一项取决于数组顺序）。
+      const list = Array.isArray(config.featureValues) ? config.featureValues : [];
+      const selected = list.filter((item) => isRefundFeaturePlainObject(item) && refundFeatureConfigText(item.id) === featureValueId);
+      if (!selected.length) return '匹配规则选用的特征值不存在，请在【匹配规则】中重新选择';
+      if (selected.length > 1) {
+        return `匹配规则选用的特征值编号「${featureValueId}」对应 ${selected.length} 项特征值，无法确定用哪一项，`
+          + '请清空匹配规则后在【管理】中删除重复的特征值';
+      }
+      const item = selected[0];
+      const label = refundFeatureConfigText(item.name) || featureValueId;
+      const typeProblem = describeStoredRefundFeatureValueType(item);
+      if (typeProblem) return `特征值「${label}」：${typeProblem}，请在【管理】中修改`;
+      const { errors } = validateRefundFeatureValueDraft(item, [], { checkName: false });
+      if (errors.length) return `特征值「${label}」：${errors[0]}，请在【管理】中修改`;
+      return '';
+    }
+
+    // 新特征值的 id：现有 id 与匹配规则选用的 id 中最大的数字 + 1（BigInt 比较，同网银账单 reservedIds 口径），
+    //   规则选用的 id 即使对应的特征值已不在列表里，也不会被新特征值复用、让规则静默改指。
+    function nextRefundFeatureValueId(list, rule) {
+      let max = BigInt(0);
+      const track = (value) => {
+        const id = refundFeatureText(value);
+        if (/^\d+$/.test(id) && BigInt(id) > max) max = BigInt(id);
+      };
+      (list || []).forEach((item) => track(item && item.id));
+      if (isRefundFeaturePlainObject(rule)) track(rule.featureValueId);
+      return String(max + BigInt(1));
+    }
+
+    // 标题右侧「Tips」悬停说明（同 configuration.js titleTipsHtml）。
+    function refundFeatureTitleTipsHtml(text) {
+      return '<span class="title-tips">'
+        + '<svg class="title-tips-mark" viewBox="0 0 40 20" aria-hidden="true" focusable="false">'
+        + '<text x="20" y="15.5" text-anchor="middle" textLength="36" lengthAdjust="spacingAndGlyphs">Tips</text></svg>'
+        + `<span class="title-tips-bubble" role="tooltip">${escapeHtml(text)}</span></span>`;
+    }
+
+    // 子弹窗写库的生命周期（同 configuration.js createDialogWriteScope）：一次只提交一次，写入期间锁定控件、不能关闭。
+    function createRefundFeatureWriteScope(overlay, dialog) {
+      let busy = false;
+      let disabledBefore = [];
+      registerModal(overlay, { canClose: () => !busy });
+      return {
+        begin() {
+          const handle = modalBridge.host.getHandle(overlay);
+          if (busy || !handle?.isTop()) return null;
+          busy = true;
+          disabledBefore = Array.from(dialog.querySelectorAll('button, input, select, textarea')).map((element) => [element, element.disabled]);
+          disabledBefore.forEach(([element]) => { element.disabled = true; });
+          return handle;
+        },
+        finish(handle) {
+          busy = false;
+          if (handle?.isOpen()) disabledBefore.forEach(([element, disabled]) => { element.disabled = disabled; });
+          disabledBefore = [];
+        },
+        isCurrent: (handle) => Boolean(handle?.isOpen() && handle.isTop())
+      };
+    }
+
+    // 子弹窗写库：以父弹窗当前 config 为基底浅合并 patch，只传 { config }（不动优先级、适用渠道）。
+    //   成功 → 新 config 交回父弹窗（父弹窗随后【保存】以它为基底，不会用打开时的旧快照覆盖）；
+    //   失败 → 重读一次场景，以库中 config 为准交回（库已写、回包失败时也不丢）；重读也失败 → 通知父弹窗需重开。
+    async function writeRefundFeatureConfig({ scenarioId, getConfig, onConfigSaved, onWriteUncertain }, patch) {
+      const nextConfig = { ...(getConfig() || {}), ...patch };
+      let result;
+      try {
+        result = await scenarioCommands.scenarios.update(scenarioId, { config: nextConfig });
+      } catch (error) {
+        result = { status: 'failed', message: error && error.message ? error.message : String(error) };
+      }
+      if (result && result.status === 'ok') {
+        onConfigSaved(nextConfig);
+        return { ok: true, config: nextConfig, message: '' };
+      }
+      const message = (result && result.message) || '未知错误';
+      try {
+        const reread = await scenarioCommands.scenarios.get(scenarioId);
+        const config = reread && reread.status === 'ok' && reread.scenario ? reread.scenario.config : null;
+        if (isRefundFeaturePlainObject(config)) {
+          onConfigSaved(config);
+          return { ok: false, config, message };
+        }
+      } catch (_error) { /* 重读失败：按下方「需重开」处理 */ }
+      onWriteUncertain();
+      return { ok: false, config: null, message, uncertain: true };
+    }
+
+    function describeRefundFeatureWriteFailure(prefix, outcome) {
+      return `${prefix}：${outcome.message}${outcome.uncertain ? `。${REFUND_FEATURE_UNCERTAIN_MESSAGE}` : ''}`;
+    }
+
+    // v3.2.28「匹配特征值管理」：结构同网银账单「特征值管理」（configuration.js createFeatureFilterManagerDialog）；
+    //   分隔符多「取筛选字段的部分值作为特征值」——选中后分隔符下方出现起始位行，隐藏三项条件（D3）。【保存】与确认删除即落库。
+    function createRefundFeatureValueManagerDialog(options) {
+      const { getConfig } = options;
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card feature-filter-card refund-fv-manager-card';
+      let currentList = cloneRefundFeatureValues((getConfig() || {}).featureValues);
+      // 按列表下标定位正在修改的特征值（库中编号重复时，按编号定位会把两项一起改掉或删掉）
+      let editingIndex = null;   // null：设置区隐藏；-1：新增；其他：正在修改 currentList 中这一下标的特征值
+      let formSnapshot = null;   // 回显已有特征值时的控件值，用来判断是否改动
+      let writeBlocked = false;  // 写库失败且重读也失败：库中结果不确定，本弹窗不再写库
+      const sourceOptions = ['<option value=""></option>']
+        .concat(BANK_STATEMENT_FIELDS.map((field) => {
+          const safe = escapeHtml(String(field));
+          return `<option value="${safe}">${safe}</option>`;
+        }))
+        .join('');
+      const separatorOptions = REFUND_FEATURE_SEPARATOR_OPTIONS
+        .map((option) => `<option value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</option>`)
+        .join('');
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">匹配特征值管理${refundFeatureTitleTipsHtml('每个特征值是一套取值规则：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时该银行行不参与特征值匹配。特征值在【匹配规则】中选用；保存与删除立即生效。')}</div>
+          <div class="feature-filter-toolbar">
+            <button class="secondary-btn small" type="button" data-action="add">新增</button>
+            <label class="feature-filter-toolbar-label" for="refund-fv-pick">特征值</label>
+            <select id="refund-fv-pick" class="mapping-select feature-filter-pick"></select>
+            <button class="secondary-btn small" type="button" data-action="delete">删除</button>
+          </div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="feature-filter-body" hidden>
+          <div class="feature-filter-grid refund-fv-grid">
+            <label class="feature-filter-label" for="refund-fv-name">特征值名</label>
+            <input id="refund-fv-name" class="mapping-text-input feature-filter-name" type="text" maxlength="${REFUND_FEATURE_NAME_MAX_LENGTH}" placeholder="如 参考号" spellcheck="false" />
+            <label class="feature-filter-label" for="refund-fv-source">筛选字段</label>
+            <select id="refund-fv-source" class="mapping-select feature-filter-source">${sourceOptions}</select>
+            <label class="feature-filter-label" for="refund-fv-sample">输入特征值</label>
+            <input id="refund-fv-sample" class="mapping-text-input feature-filter-sample" type="text" spellcheck="false" />
+            <label class="feature-filter-label" for="refund-fv-separator">分隔符</label>
+            <select id="refund-fv-separator" class="mapping-select feature-filter-separator">${separatorOptions}</select>
+            <div class="refund-fv-partial-row" data-role="partial-row" hidden>
+              <span class="refund-fv-partial-text">选取从左往右数第</span>
+              <input id="refund-fv-partial-start" class="mapping-text-input refund-fv-partial-start" type="text" inputmode="numeric" aria-label="选取的起始位" spellcheck="false" />
+              <span class="refund-fv-partial-text">位开始往后的值作为特征值</span>
+              <span class="refund-fv-partial-text refund-fv-partial-sample-label">选取特征值样例</span>
+              <span class="refund-fv-partial-preview" data-role="partial-preview"></span>
+            </div>
+            <label class="feature-filter-label" data-role="condition" for="refund-fv-length">特征长度</label>
+            <input id="refund-fv-length" class="mapping-text-input feature-filter-length" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <label class="feature-filter-label" data-role="condition" for="refund-fv-prefix">前几位是英文字母</label>
+            <input id="refund-fv-prefix" class="mapping-text-input feature-filter-prefix" data-role="condition" type="text" inputmode="numeric" placeholder="不限" spellcheck="false" />
+            <span class="feature-filter-label" data-role="condition">纯数字</span>
+            <label class="feature-filter-check" data-role="condition">
+              <input class="feature-filter-digits" type="checkbox" />
+              <span class="feature-filter-digits-label"></span>
+            </label>
+          </div>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="save">保存</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
+        </div>
+      `;
+
+      const pickSelect = dialog.querySelector('.feature-filter-pick');
+      const body = dialog.querySelector('.feature-filter-body');
+      const nameInput = dialog.querySelector('.feature-filter-name');
+      const sourceSelect = dialog.querySelector('.feature-filter-source');
+      const sampleInput = dialog.querySelector('.feature-filter-sample');
+      const separatorSelect = dialog.querySelector('.feature-filter-separator');
+      const partialRow = dialog.querySelector('[data-role="partial-row"]');
+      const partialStartInput = dialog.querySelector('.refund-fv-partial-start');
+      const partialPreview = dialog.querySelector('[data-role="partial-preview"]');
+      const conditionNodes = Array.from(dialog.querySelectorAll('[data-role="condition"]'));
+      const lengthInput = dialog.querySelector('.feature-filter-length');
+      const prefixInput = dialog.querySelector('.feature-filter-prefix');
+      const digitsInput = dialog.querySelector('.feature-filter-digits');
+      const digitsLabel = dialog.querySelector('.feature-filter-digits-label');
+      const writeScope = createRefundFeatureWriteScope(overlay, dialog);
+
+      function isPartialMode() {
+        return separatorSelect.value === REFUND_FEATURE_PARTIAL_SEPARATOR;
+      }
+
+      function syncDigitsLabel() {
+        const prefixText = refundFeatureText(prefixInput.value);
+        digitsLabel.textContent = /^[1-9]\d*$/.test(prefixText)
+          ? `前 ${prefixText} 位之后全是数字`
+          : '整段都是数字';
+      }
+
+      // 「选取特征值样例」右侧：样例与起始位都有效时显示截取结果，取不到时显示「（取不到值）」（A7）；样例是引擎整格不取值的
+      //   写法时注明原因（与实际匹配同口径）。
+      function syncPartialPreview() {
+        const sample = refundFeatureText(sampleInput.value);
+        const start = refundFeatureText(partialStartInput.value) ? parseRefundFeaturePartialStart(partialStartInput.value) : null;
+        let text = '';
+        if (sample && start !== null) {
+          text = isRefundFeatureUnverifiableText(sample)
+            ? '（取不到值：含 _xHHHH_ 写法或是可能已丢精度的长数字）'
+            : (sliceRefundFeaturePartial(sample, start) || '（取不到值）');
+        }
+        partialPreview.textContent = text;
+        partialPreview.title = text;
+      }
+
+      function syncSeparatorMode() {
+        const partial = isPartialMode();
+        partialRow.hidden = !partial;
+        conditionNodes.forEach((node) => { node.hidden = partial; });
+        sampleInput.placeholder = partial
+          ? '如 FT24123456，用于预览选取结果'
+          : '如 FT24123456，输入后自动填写下面的条件';
+        syncPartialPreview();
+      }
+
+      function readDraft() {
+        return {
+          name: nameInput.value,
+          sourceField: sourceSelect.value,
+          separator: separatorSelect.value,
+          length: lengthInput.value,
+          letterPrefixCount: prefixInput.value,
+          digitsOnly: digitsInput.checked,
+          sample: sampleInput.value,
+          partialStart: partialStartInput.value
+        };
+      }
+
+      // 回显一律经 refundFeatureText：库被手改成含非函数 toString 的对象时 String() 会抛错，弹窗打不开、也就无从修改或删除。
+      function showForm(item) {
+        nameInput.value = item ? refundFeatureText(item.name) : '';
+        // 库中筛选字段不在银行对账单字段中（只可能来自手改数据库）：显示为「X（不存在）」，保存时按校验提示
+        sourceSelect.querySelectorAll('option[data-stale="true"]').forEach((option) => option.remove());
+        const sourceField = item ? refundFeatureText(item.sourceField) : '';
+        sourceSelect.value = sourceField;
+        if (sourceField && sourceSelect.value !== sourceField) {
+          const option = document.createElement('option');
+          option.value = sourceField;
+          option.textContent = `${sourceField}（不存在）`;
+          option.dataset.stale = 'true';
+          sourceSelect.appendChild(option);
+          sourceSelect.value = sourceField;
+        }
+        separatorSelect.value = item ? refundFeatureText(item.separator) : 'space';
+        lengthInput.value = item && item.length ? refundFeatureText(item.length) : '';
+        prefixInput.value = item && item.letterPrefixCount ? refundFeatureText(item.letterPrefixCount) : '';
+        digitsInput.checked = Boolean(item && item.digitsOnly === true);
+        sampleInput.value = item ? refundFeatureText(item.sample) : '';
+        partialStartInput.value = item ? refundFeatureText(item.partialStart) : '';
+        syncDigitsLabel();
+        syncSeparatorMode();
+        body.hidden = false;
+        formSnapshot = item ? readDraft() : null;
+      }
+
+      function hideForm() {
+        editingIndex = null;
+        formSnapshot = null;
+        body.hidden = true;
+      }
+
+      // 「特征值」下拉：空白 + 全部特征值（选项值为列表下标）；selectedIndex 不在列表中时回到空白。
+      function renderPick(selectedIndex) {
+        pickSelect.replaceChildren();
+        const blank = document.createElement('option');
+        blank.value = '';
+        blank.textContent = '';
+        pickSelect.appendChild(blank);
+        currentList.forEach((item, index) => {
+          const option = document.createElement('option');
+          option.value = String(index);
+          option.textContent = refundFeatureText(item.name);
+          pickSelect.appendChild(option);
+        });
+        pickSelect.value = currentList[selectedIndex] ? String(selectedIndex) : '';
+      }
+
+      // 「特征值」下拉当前选中项的下标；空白为 null。
+      function pickedIndex() {
+        const index = pickSelect.value === '' ? -1 : Number(pickSelect.value);
+        return currentList[index] ? index : null;
+      }
+
+      // 打开时默认选中最早新增的一个并回显（列表即新增顺序）；没有特征值时设置区隐藏。
+      function applyDefaultSelection() {
+        renderPick(currentList.length ? 0 : null);
+        if (!currentList.length) {
+          hideForm();
+          return;
+        }
+        editingIndex = 0;
+        showForm(currentList[0]);
+      }
+
+      function isDraftUnchanged(draft) {
+        if (!formSnapshot) return false;
+        return Object.keys(formSnapshot).every((key) => formSnapshot[key] === draft[key]);
+      }
+
+      // 写库失败后以重读到的库中列表为准：正在修改的特征值已不在库中时回到默认选中，否则只刷新下拉、保留设置区草稿；
+      //   草稿不再按打开时的快照判断「未改动」（库中可能已是新值），之后的【保存】一律提交。
+      //   submitted：本次提交的那一项。新增时库中已有内容相同的这一项（已写入、回包失败）→ 改为修改该项，
+      //   再次【保存】不会报「特征值名已存在」，改名重试也不会另建一项。
+      //   正在修改的那一项按原下标、编号对得上为准，下标变了按编号找回。
+      function applyFailedWrite(outcome, submitted = null) {
+        if (outcome.uncertain) {
+          writeBlocked = true;
+          return;
+        }
+        if (!outcome.config) return;
+        const edited = editingIndex !== null && currentList[editingIndex] ? refundFeatureText(currentList[editingIndex].id) : null;
+        currentList = cloneRefundFeatureValues(outcome.config.featureValues);
+        if (editingIndex === -1 && submitted) {
+          const landed = currentList.findIndex((item) => Object.keys(submitted).every((key) => item[key] === submitted[key]));
+          if (landed >= 0) editingIndex = landed;
+        } else if (edited !== null && !(currentList[editingIndex] && refundFeatureText(currentList[editingIndex].id) === edited)) {
+          const moved = currentList.findIndex((item) => refundFeatureText(item.id) === edited);
+          if (moved < 0) {
+            applyDefaultSelection();
+            return;
+          }
+          editingIndex = moved;
+        }
+        formSnapshot = null;
+        renderPick(editingIndex);
+      }
+
+      // logMessage：提示含用户输入时传固定文案，活动日志不记界面文案。
+      function alertOn(parent, message, logMessage = null) {
+        pushAlert(parent, () => createAlertDialog(escapeHtml(message || '保存失败'),
+          logMessage ? { onConfirm: null, logMessage } : { onConfirm: null }));
+      }
+
+      applyDefaultSelection();
+
+      pickSelect.addEventListener('change', () => {
+        const index = pickedIndex();
+        if (index === null) {
+          hideForm();
+          return;
+        }
+        editingIndex = index;
+        showForm(currentList[index]);
+      });
+
+      dialog.querySelector('[data-action="add"]').addEventListener('click', () => {
+        renderPick(null);
+        editingIndex = -1;
+        showForm(null);
+        nameInput.focus();
+      });
+
+      prefixInput.addEventListener('input', syncDigitsLabel);
+      separatorSelect.addEventListener('change', syncSeparatorMode);
+      partialStartInput.addEventListener('input', syncPartialPreview);
+      sampleInput.addEventListener('input', () => {
+        // D3：部分值模式下输入特征值只用于预览，不反推条件
+        if (isPartialMode()) {
+          syncPartialPreview();
+          return;
+        }
+        const derived = deriveRefundFeatureFromSample(sampleInput.value);
+        if (!derived) return;
+        lengthInput.value = String(derived.length);
+        prefixInput.value = derived.letterPrefixCount ? String(derived.letterPrefixCount) : '';
+        digitsInput.checked = derived.digitsOnly;
+        syncDigitsLabel();
+      });
+
+      dialog.querySelector('[data-action="delete"]').addEventListener('click', () => {
+        const targetIndex = pickedIndex();
+        if (targetIndex === null) {
+          alertOn(overlay, '请选择要删除的特征值');
+          return;
+        }
+        const target = currentList[targetIndex];
+        const targetName = refundFeatureText(target.name);
+        if (writeBlocked) {
+          alertOn(overlay, REFUND_FEATURE_UNCERTAIN_MESSAGE);
+          return;
+        }
+        const rule = (getConfig() || {}).featureValueMatchRule;
+        if (isRefundFeaturePlainObject(rule) && refundFeatureText(rule.featureValueId) === refundFeatureText(target.id)) {
+          alertOn(overlay, `特征值「${targetName}」正被「特征值匹配规则」使用，请先在【匹配规则】中改选其他特征值后再删除`,
+            '匹配特征值管理：特征值正被匹配规则选用，未删除');
+          return;
+        }
+        // 确认框按打开时的列表下标删除：写库失败重读后列表已换（如库中其实已删掉这一项），同一下标指向别的特征值，不能再删。
+        const listAtOpen = currentList;
+        pushModal(overlay, () => {
+          let confirmScope;
+          const confirmation = createConfirmDialog({
+            message: `确定删除特征值「${escapeHtml(targetName)}」？`,
+            confirmText: '确定删除',
+            cancelText: '取消',
+            onConfirm: async () => {
+              if (writeBlocked) {
+                alertOn(confirmation, REFUND_FEATURE_UNCERTAIN_MESSAGE);
+                return;
+              }
+              if (currentList !== listAtOpen) {
+                alertOn(confirmation, '特征值列表已按库中内容刷新，请取消后重新选择要删除的特征值');
+                return;
+              }
+              // 只删选中的这一项（按下标；编号重复时其余同编号的项保留）
+              const nextList = currentList.filter((_item, index) => index !== targetIndex);
+              const lossyItem = findRefundFeatureLossyItem(nextList);
+              if (lossyItem) {
+                alertOn(confirmation, describeRefundFeatureLossyItem(lossyItem, '修改或删除该特征值'), REFUND_FEATURE_INVALID_LOG);
+                return;
+              }
+              const handle = confirmScope.begin();
+              if (!handle) return;
+              let outcome;
+              try {
+                outcome = await writeRefundFeatureConfig(options, { featureValues: nextList });
+              } finally { confirmScope.finish(handle); }
+              if (!outcome.ok) applyFailedWrite(outcome);
+              if (!confirmScope.isCurrent(handle)) return;
+              if (!outcome.ok) {
+                alertOn(confirmation, describeRefundFeatureWriteFailure('删除特征值失败', outcome));
+                return;
+              }
+              const closed = closeModal(handle, { status: 'submitted' });
+              if (closed.status !== 'closed') return;
+              currentList = cloneRefundFeatureValues(outcome.config.featureValues);
+              applyDefaultSelection();
+            }
+          });
+          confirmScope = createRefundFeatureWriteScope(confirmation, confirmation);
+          return confirmation;
+        });
+      });
+
+      function closeManager(status) {
+        closeModal(overlay, status === 'cancelled' ? { status, reason: 'cancel' } : { status });
+      }
+
+      dialog.querySelector('.icon-close').addEventListener('click', () => closeManager('cancelled'));
+      dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => closeManager('cancelled'));
+      dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
+        // 空选（设置区隐藏）或已有特征值未改动：直接关闭、不写库
+        const draft = editingIndex === null ? null : readDraft();
+        if (editingIndex === null || (editingIndex >= 0 && isDraftUnchanged(draft))) {
+          closeManager('submitted');
+          return;
+        }
+        if (writeBlocked) {
+          alertOn(overlay, REFUND_FEATURE_UNCERTAIN_MESSAGE);
+          return;
+        }
+        const others = currentList.filter((_item, index) => index !== editingIndex);
+        const { errors, featureValue } = validateRefundFeatureValueDraft(draft, others);
+        if (errors.length) {
+          pushAlert(overlay, () => createAlertDialog(errors.map((error) => escapeHtml(error)).join('<br/>'),
+            { onConfirm: null, logMessage: REFUND_FEATURE_INVALID_LOG }));
+          return;
+        }
+        // 修改已有特征值时沿用其编号（规则按编号选用；库中是数值等非文本时转成文本）；编号为空或含 Excel 写不进的字符时另分配
+        const editing = editingIndex >= 0 ? currentList[editingIndex] : null;
+        const keptId = editing ? refundFeatureText(editing.id) : '';
+        const id = isRefundFeatureWritableText(keptId) && keptId !== ''
+          ? keptId
+          : nextRefundFeatureValueId(currentList, (getConfig() || {}).featureValueMatchRule);
+        const saved = { id, ...featureValue };
+        const nextList = editing
+          ? currentList.map((item, index) => (index === editingIndex ? saved : item))
+          : currentList.concat([saved]);
+        const lossyItem = findRefundFeatureLossyItem(nextList);
+        if (lossyItem) {
+          alertOn(overlay, describeRefundFeatureLossyItem(lossyItem, '修改或删除该特征值后再保存'), REFUND_FEATURE_INVALID_LOG);
+          return;
+        }
+        const handle = writeScope.begin();
+        if (!handle) return;
+        let outcome;
+        try {
+          outcome = await writeRefundFeatureConfig(options, { featureValues: nextList });
+        } finally { writeScope.finish(handle); }
+        if (!outcome.ok) applyFailedWrite(outcome, saved);
+        if (!writeScope.isCurrent(handle)) return;
+        if (!outcome.ok) {
+          alertOn(overlay, describeRefundFeatureWriteFailure('保存特征值失败', outcome));
+          return;
+        }
+        currentList = cloneRefundFeatureValues(outcome.config.featureValues);
+        closeManager('submitted');
+      });
+
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
+    // v3.2.28「特征值匹配规则」：页面中间一行「入金银行对账单 [字段][等于/包含] 特征值 [特征值]」，右下【保存】【返回】；
+    //   【保存】即落库。三项全选才算规则；入金字段与特征值都留空表示不设置（A8，存 null）。
+    function createRefundFeatureMatchRuleDialog(options) {
+      const { getConfig } = options;
+      const overlay = createOverlay();
+      const dialog = document.createElement('div');
+      dialog.className = 'modal-card refund-fv-rule-card';
+      const config = getConfig() || {};
+      const featureValues = cloneRefundFeatureValues(config.featureValues);
+      const savedRule = isRefundFeaturePlainObject(config.featureValueMatchRule) ? config.featureValueMatchRule : null;
+      const option = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+      const depositOptions = option('', '') + REFUND_FEATURE_DEPOSIT_FIELDS.map((field) => option(field, field)).join('');
+      const operatorOptions = REFUND_FEATURE_OPERATORS.map((operator) => option(operator, operator)).join('');
+      const featureOptions = option('', '') + featureValues.map((item) => option(refundFeatureText(item.id), refundFeatureText(item.name))).join('');
+      dialog.innerHTML = `
+        <div class="dialog-header">
+          <div class="dialog-title">特征值匹配规则${refundFeatureTitleTipsHtml('Ach Return 银行行按所选特征值取值；退款单「银行打款流水号」与入金银行对账单的 ReconciliationId 或 ChannelOrderNo 相同时，取该入金行的所选字段与特征值比较，满足即按「精准命中」回填（只在大账号、币种、金额相同的分组内）。保存立即生效。')}</div>
+          <button class="icon-close" type="button">×</button>
+        </div>
+        <div class="dialog-body refund-fv-rule-body">
+          <div class="refund-fv-rule-row">
+            <span class="refund-fv-rule-text">入金银行对账单</span>
+            <select class="mapping-select refund-fv-rule-select refund-fv-rule-deposit" data-field="deposit-field" aria-label="入金银行对账单字段">${depositOptions}</select>
+            <select class="mapping-select refund-fv-rule-select refund-fv-rule-operator" data-field="operator" aria-label="比较方式">${operatorOptions}</select>
+            <span class="refund-fv-rule-text">特征值</span>
+            <select class="mapping-select refund-fv-rule-select refund-fv-rule-feature" data-field="feature-value" aria-label="特征值">${featureOptions}</select>
+          </div>
+          <div class="refund-fv-rule-hint" data-role="empty-hint"${featureValues.length ? ' hidden' : ''}>尚未设置特征值，请先在【管理】中新增</div>
+          <div class="builtin-fixed-payment-error refund-fv-rule-error" data-role="rule-error" hidden></div>
+        </div>
+        <div class="dialog-actions right">
+          <button class="primary-btn small" type="button" data-action="save">保存</button>
+          <button class="secondary-btn small" type="button" data-action="back">返回</button>
+        </div>
+      `;
+
+      const depositSelect = dialog.querySelector('[data-field="deposit-field"]');
+      const operatorSelect = dialog.querySelector('[data-field="operator"]');
+      const featureSelect = dialog.querySelector('[data-field="feature-value"]');
+      const ruleError = dialog.querySelector('[data-role="rule-error"]');
+      const writeScope = createRefundFeatureWriteScope(overlay, dialog);
+      let writeBlocked = false;
+
+      // 回显：库中值不在选项中（手改数据库或已删除的特征值）时显示空白；比较方式默认「等于」（A2）
+      const pick = (select, value, fallback) => {
+        select.value = value;
+        if (select.value !== value) select.value = fallback;
+      };
+      pick(depositSelect, savedRule ? refundFeatureText(savedRule.depositField) : '', '');
+      pick(operatorSelect, savedRule ? refundFeatureText(savedRule.operator) : REFUND_FEATURE_OPERATORS[0], REFUND_FEATURE_OPERATORS[0]);
+      pick(featureSelect, savedRule ? refundFeatureText(savedRule.featureValueId) : '', '');
+      // 判断「未改动」的基线：库中已存的规则；写库失败后改用重读到的库中规则。
+      let storedRule = config.featureValueMatchRule;
+
+      [depositSelect, operatorSelect, featureSelect].forEach((select) => {
+        select.addEventListener('change', () => { ruleError.hidden = true; });
+      });
+
+      function closeRuleDialog(status) {
+        closeModal(overlay, status === 'cancelled' ? { status, reason: 'cancel' } : { status });
+      }
+
+      dialog.querySelector('.icon-close').addEventListener('click', () => closeRuleDialog('cancelled'));
+      dialog.querySelector('[data-action="back"]').addEventListener('click', () => closeRuleDialog('cancelled'));
+      dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
+        const depositField = depositSelect.value;
+        const operator = operatorSelect.value;
+        const featureValueId = featureSelect.value;
+        let rule = null;
+        if (depositField || featureValueId) {
+          if (!depositField || !operator || !featureValueId) {
+            ruleError.textContent = '请完整选择入金字段、比较方式和特征值；全部留空表示不设置规则';
+            ruleError.hidden = false;
+            return;
+          }
+          rule = { depositField, operator, featureValueId };
+        }
+        ruleError.hidden = true;
+        // 与库中已存的规则相同：直接关闭、不写库（库中值无效时回显已换成空白 / 「等于」，视为改动，保存即修正）。
+        //   按引擎口径比较库中值：类型不对的（如编号是数值 1）回显与选项相同，也视为改动，重新保存即写成文本。
+        const unchanged = rule
+          ? isRefundFeaturePlainObject(storedRule)
+            && refundFeatureConfigText(storedRule.depositField) === depositField
+            && refundFeatureConfigText(storedRule.operator) === operator
+            && refundFeatureConfigText(storedRule.featureValueId) === featureValueId
+          : storedRule === null || storedRule === undefined;
+        if (unchanged) {
+          closeRuleDialog('submitted');
+          return;
+        }
+        if (writeBlocked) {
+          ruleError.textContent = REFUND_FEATURE_UNCERTAIN_MESSAGE;
+          ruleError.hidden = false;
+          return;
+        }
+        // 写库带上库中的全部特征值：有写回会变的项时不写（见 findRefundFeatureLossyItem）
+        const lossyItem = findRefundFeatureLossyItem((getConfig() || {}).featureValues);
+        if (lossyItem) {
+          ruleError.textContent = describeRefundFeatureLossyItem(lossyItem, '在【管理】中修改或删除该特征值');
+          ruleError.hidden = false;
+          return;
+        }
+        const handle = writeScope.begin();
+        if (!handle) return;
+        let outcome;
+        try {
+          outcome = await writeRefundFeatureConfig(options, { featureValueMatchRule: rule });
+        } finally { writeScope.finish(handle); }
+        if (outcome.uncertain) writeBlocked = true;
+        if (!outcome.ok && outcome.config) storedRule = outcome.config.featureValueMatchRule;
+        if (!writeScope.isCurrent(handle)) return;
+        if (!outcome.ok) {
+          pushAlert(overlay, () => createAlertDialog(escapeHtml(describeRefundFeatureWriteFailure('保存匹配规则失败', outcome)), { onConfirm: null }));
+          return;
+        }
+        closeRuleDialog('submitted');
+      });
+
+      overlay.appendChild(dialog);
+      return overlay;
+    }
+
     // v2.1.13 D-3：自带写死场景「管理」→ 适用银行渠道多选弹窗（PRD 2.2.2.1）
     //   v3.2.27：退款回填场景标题改为「退款订单回填设置」，并在模糊匹配勾选框左侧配置 S4 日期差额边界。
     //   左上「请选择适用银行渠道」；中间多选下拉（左「银行渠道」label，枚举=channels.list，默认全选）；
@@ -1859,6 +2727,22 @@
             </label>
           </div>
           <div class="builtin-fixed-payment-error builtin-fixed-refund-tolerance-error" data-role="refund-s4-tolerance-error" hidden></div>
+          <!-- v3.2.28：精准命中设置（仅退款场景显示）——勾选「根据特征值匹配」后出现【管理】【匹配规则】（【管理】在左）；
+               两个子弹窗保存即落库，勾选状态随本弹窗【保存】落库。 -->
+          <div class="builtin-fixed-refund-precise-section" data-role="refund-precise-section" hidden>
+            <div class="builtin-fixed-refund-precise-title">精准命中设置</div>
+            <div class="builtin-fixed-refund-precise-row">
+              <label class="builtin-fixed-payment-check">
+                <input type="checkbox" data-field="refund-feature-match-enabled">
+                根据特征值匹配
+              </label>
+              <div class="builtin-fixed-refund-precise-actions" data-role="refund-feature-actions" hidden>
+                <button class="secondary-btn small" type="button" data-action="refund-feature-manage">管理</button>
+                <button class="secondary-btn small" type="button" data-action="refund-feature-rule">匹配规则</button>
+              </div>
+            </div>
+            <div class="builtin-fixed-payment-error builtin-fixed-refund-feature-error" data-role="refund-feature-error" hidden></div>
+          </div>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="save">保存</button>
@@ -1896,6 +2780,11 @@
       if (refundS4ToleranceInput && refundS4ToleranceError) {
         refundS4ToleranceInput.addEventListener('input', () => { refundS4ToleranceError.hidden = true; });
       }
+      // v3.2.28：精准命中设置——「根据特征值匹配」勾选框 +【管理】【匹配规则】（仅退款场景显示）
+      const refundPreciseSection = dialog.querySelector('[data-role="refund-precise-section"]');
+      const refundFeatureCheck = dialog.querySelector('input[data-field="refund-feature-match-enabled"]');
+      const refundFeatureActions = dialog.querySelector('[data-role="refund-feature-actions"]');
+      const refundFeatureError = dialog.querySelector('[data-role="refund-feature-error"]');
       const saveButton = dialog.querySelector('[data-action="save"]');
       const floatingPanel = document.createElement('div');
       floatingPanel.className = 'new-account-currency-dropdown-panel builtin-fixed-channel-floating-panel';
@@ -1911,6 +2800,47 @@
       let isRefundScenario = false;  // config.subCategory==='refund-order-backfill' 才显示退款模糊匹配开关
       let isCanonicalFundTransferOwner = false;
       let configLoaded = false;      // 加载 IIFE 完成标记；未完成禁用保存
+      // v3.2.28：保存进行中（不重复提交，也不能打开特征值子弹窗）；子弹窗写库结果未能确认（需关闭重开，不再写库）
+      let saveInFlight = false;
+      let refundFeatureConfigStale = false;
+      // 保存进行中不能关闭本弹窗（【返回】、×、Esc 都不生效）：否则可在保存未返回时关闭、重开本场景并在子弹窗写入特征值，
+      //   本次保存随后以旧 cachedConfig 浅合并写库，会覆盖刚写入的内容。保存成功后的关闭在结束保存之后进行。
+      registerModal(overlay, { canClose: () => !saveInFlight });
+
+      function showRefundFeatureError(message) {
+        if (!refundFeatureError) return;
+        refundFeatureError.textContent = message;
+        refundFeatureError.hidden = !message;
+      }
+      function syncRefundFeatureActions() {
+        if (refundFeatureActions && refundFeatureCheck) refundFeatureActions.hidden = !refundFeatureCheck.checked;
+        showRefundFeatureError('');
+      }
+      if (refundFeatureCheck) {
+        refundFeatureCheck.addEventListener('change', syncRefundFeatureActions);
+      }
+      // 子弹窗压在本弹窗上：写库以本弹窗当前 cachedConfig 为基底，成功后回写 cachedConfig（本弹窗随后【保存】不覆盖子弹窗写入）。
+      function openRefundFeatureChild(factory) {
+        if (!configLoaded || saveInFlight) return;
+        if (refundFeatureConfigStale) {
+          showRefundFeatureError(REFUND_FEATURE_UNCERTAIN_MESSAGE);
+          return;
+        }
+        closePanel();
+        pushModal(overlay, () => factory({
+          scenarioId,
+          getConfig: () => cachedConfig || {},
+          onConfigSaved: (config) => {
+            cachedConfig = config;
+            showRefundFeatureError('');
+          },
+          onWriteUncertain: () => { refundFeatureConfigStale = true; }
+        }));
+      }
+      dialog.querySelector('[data-action="refund-feature-manage"]')
+        .addEventListener('click', () => openRefundFeatureChild(createRefundFeatureValueManagerDialog));
+      dialog.querySelector('[data-action="refund-feature-rule"]')
+        .addEventListener('click', () => openRefundFeatureChild(createRefundFeatureMatchRuleDialog));
 
       function syncDatePolicyInputState() {
         if (!dateMatchEnabledCheck || !dateToleranceDaysInput) return;
@@ -2099,6 +3029,12 @@
                   : REFUND_S4_TOLERANCE_DEFAULT_DAYS
               );
             }
+            // v3.2.28：精准命中设置——老配置无此键视为未勾选
+            if (refundPreciseSection) refundPreciseSection.hidden = false;
+            if (refundFeatureCheck) {
+              refundFeatureCheck.checked = cachedConfig.featureValueMatchEnabled === true;
+              syncRefundFeatureActions();
+            }
           }
           // 加载完成 → 允许保存
           configLoaded = true;
@@ -2133,7 +3069,20 @@
 
       dialog.querySelector('.icon-close').addEventListener('click', teardownAndReopen);
       dialog.querySelector('[data-action="back"]').addEventListener('click', teardownAndReopen);
+      // v3.2.28：保存进行中不重复提交，也不能打开特征值子弹窗（子弹窗写库会与本次浅合并互相覆盖）。
       dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
+        if (saveInFlight) return;
+        saveInFlight = true;
+        let saved = false;
+        try {
+          saved = await saveSettings();
+        } finally {
+          saveInFlight = false;
+        }
+        if (saved) teardownAndReopen();
+      });
+      // 写库成功返回 true（由调用方关闭弹窗）；校验不通过或保存失败时留在本弹窗。
+      async function saveSettings() {
         // v3.0.4 块 F · F2：config 未加载完成不允许保存（双保险，saveButton 已 disabled）。
         //   防止 cachedConfig 仍为 null 时浅合并基底为空 → 写空 config 丢 seed 字段（资金红线）。
         if (!configLoaded) return;
@@ -2178,6 +3127,22 @@
           }
           if (refundS4ToleranceError) refundS4ToleranceError.hidden = true;
           refundS4ToleranceDays = days;
+        }
+        // v3.2.28：「根据特征值匹配」——勾选时库中须已有可用的特征值与匹配规则（A1，口径同引擎），
+        //   不满足或子弹窗写库结果未能确认时弹窗内提示，不发任何保存请求（同上，保留草稿）。
+        let refundFeatureMatchEnabled = null;
+        if (isRefundScenario && refundFeatureCheck) {
+          if (refundFeatureConfigStale) {
+            showRefundFeatureError(REFUND_FEATURE_UNCERTAIN_MESSAGE);
+            return;
+          }
+          refundFeatureMatchEnabled = refundFeatureCheck.checked === true;
+          const problem = refundFeatureMatchEnabled ? describeRefundFeatureMatchProblem(cachedConfig || {}) : '';
+          if (problem) {
+            showRefundFeatureError(problem);
+            return;
+          }
+          showRefundFeatureError('');
         }
         // v2.1.13 PR#58 review P2-C：阻止 0 选项保存。后端定义「空数组 = 适用全部」，
         //   若允许取消全部勾选后保存空数组，会与用户"不适用任何渠道"的直觉相反（反向变全渠道生效）。
@@ -2264,14 +3229,16 @@
           updateFields.config = { ...(cachedConfig || {}) };
           updateFields.config.bankPaymentSerialFuzzyMatchEnabled = bankPaymentSerialFuzzyMatchEnabled;
           if (refundS4ToleranceDays !== null) updateFields.config.s4ToleranceDays = refundS4ToleranceDays;
+          // v3.2.28：基底 cachedConfig 已含子弹窗写入的特征值与匹配规则，这里只覆盖勾选状态
+          if (refundFeatureMatchEnabled !== null) updateFields.config.featureValueMatchEnabled = refundFeatureMatchEnabled;
         }
         const priorityResult = await scenarioCommands.scenarios.update(scenarioId, updateFields);
         if (!priorityResult || priorityResult.status !== 'ok') {
           pushAlert(overlay, () => createAlertDialog(`保存失败：${priorityResult?.message || '未知错误'}`));
           return;
         }
-        teardownAndReopen();
-      });
+        return true;
+      }
 
       overlay.appendChild(dialog);
       return overlay;

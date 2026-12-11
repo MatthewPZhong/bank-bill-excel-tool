@@ -48,7 +48,7 @@ function newAccountInput() {
   return {
     schemaVersion: 1,
     accounts: [{
-      bankName: '测试银行', location: '上海', bankAccount: '测试账号',
+      bankName: '测试银行', location: 'GB', bankAccount: '测试账号',
       openingDate: '2026-02-27', currencies: ['CNY', 'USD']
     }],
     asOfDate: '2026-03-01',

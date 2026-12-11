@@ -1,0 +1,632 @@
+// 网银账单：模板管理【导出模板文件】按所选渠道与模板导出（v3.2.28）e2e 集成验证
+//   spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md（D6、A7、§4.3）
+//   覆盖：真实主库（仓储）+ main.js 中真实的 template:export-bundle / template:import-bundle 处理器（按片段加载，
+//         保存 / 打开对话框、模板库文件同步与活动日志替换为桩）、导出范围规范化、模板包写读与渠道还原
+//   ① 不传范围：导出全部（模板库文件同步等调用方不变）
+//   ② 范围无效或没有选择：弹出保存窗口之前返回，不写文件
+//   ③ 只选渠道子模板 / 只选空渠道 / 只选普通模板 / 整组渠道：只带所选模板与其所属渠道（渠道账户映射随渠道），
+//      普通模板带模板级账户映射；包版本按所选模板计算
+//   ④ 所选模板或渠道在选择之后被删除：报错且不写文件；取消保存窗口：不写文件、不记日志
+//   ⑤ 日志只记范围、个数、包版本与路径，不写模板名、渠道名与账号
+//   ⑥ 导入到另一台电脑（新库）：子模板归入原渠道并还原渠道账户映射；空渠道照常建立；同名渠道的账户映射按包替换；
+//      未导出的渠道与模板不受影响
+//   ⑦ 部分导出不能存到工具自动维护的模板库文件（之后会被改写成全部模板，代码审查第 1 轮 P2）：报错、不改该文件、
+//      不记日志；全部导出照常。界面默认全选时同样传所选 id：覆盖全部模板与渠道的按整库导出（代码审查第 2 轮 P2）
+//   界面（三态勾选、全选、忙碌锁定）由 renderer lifecycle 覆盖。
+//
+// 用法：node scripts/integration/statement-template-bundle-export-selection.js
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const acorn = require('acorn');
+
+const { AppDatabase } = require('../../src/backend/database');
+const {
+  buildFeatureFilterToken,
+  buildLogicValueFeatureCandidate,
+  buildLogicValueToken,
+  buildMappedRows,
+  extractHeaders,
+  FileValidationError,
+  FIXED_FIELD_VALUE_PREFIX,
+  getFeatureFilterRef,
+  isFeeFieldMappingTemplateFieldExcluded,
+  LEGACY_FEATURE_FILTER_ID,
+  loadCurrencyMappings,
+  LOGIC_VALUE_MIN_FIELDS,
+  MERCHANT_ID_CURRENCY_ONLY_MARKER,
+  normalizeBillSplitRowFilterRules,
+  normalizeCell,
+  normalizeFeatureFilterList,
+  normalizeFeeAmountFormula,
+  normalizeFeeFieldMappings,
+  normalizeLogicValueFields,
+  normalizeRowFilterRules,
+  parseFeatureFilterToken,
+  parseLogicValueFeatureFilterRef,
+  parseLogicValueToken,
+  PREPROCESS_ROW_FILTER_MISSING_MESSAGE,
+  hasCrossSheetBackfillSettings,
+  normalizeCrossSheetBackfillRule,
+  validateCrossSheetBackfillRule,
+  resolveUsedFeatureFilters,
+  upgradeLegacyFeatureFilter,
+  validateBillSplitRowFilterRules,
+  validateFeeAmountFormula,
+  validateFeeFieldMappings,
+  validateRowFilterRules
+} = require('../../src/backend/file-service');
+const {
+  createTemplateHeaderUpdateTools,
+  diffTemplateHeaders
+} = require('../../src/main-process/template-header-update');
+const { splitTemplateName } = require('../../src/backend/balance-seed-store');
+const channelIdentity = require('../../src/main-process/statement-channel-identity');
+const { pathsAlias } = require('../../src/main-process/toolbox-target-identity');
+
+const ROOT = path.join(__dirname, '..', '..');
+const MAIN_SOURCE = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
+const MAIN_AST = acorn.parse(MAIN_SOURCE, { ecmaVersion: 'latest', sourceType: 'script' });
+const BASE_HEADERS = ['交易日期', '账号', '币种', '收入', '支出', '摘要'];
+const ENUM_VALUES = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Remark', 'Balance'];
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function assertEq(actual, expected, label) {
+  const aJson = JSON.stringify(actual);
+  const eJson = JSON.stringify(expected);
+  if (aJson === eJson) { passed++; return; }
+  failed++; failures.push({ label, actual, expected });
+}
+function assertTrue(cond, label) {
+  if (cond) { passed++; return; }
+  failed++; failures.push({ label, actual: cond, expected: true });
+}
+
+function loadMainConstants(names) {
+  const wanted = new Set(names);
+  const sources = MAIN_AST.body
+    .filter((node) => node.type === 'VariableDeclaration'
+      && node.declarations.some((declarator) => declarator.id && wanted.has(declarator.id.name)))
+    .map((node) => MAIN_SOURCE.slice(node.start, node.end));
+  return Function(`${sources.join('\n')}\nreturn { ${names.join(', ')} };`)();
+}
+
+function loadMainFunctions(names, deps = {}) {
+  const sources = names.map((name) => {
+    const node = MAIN_AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === name);
+    if (!node) throw new Error(`未找到 main.js 函数：${name}`);
+    return MAIN_SOURCE.slice(node.start, node.end);
+  });
+  const depNames = Object.keys(deps);
+  return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
+}
+
+const TEMPLATE_TYPE_DEPS = (() => {
+  const { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType } = require('../../src/backend/database/utils');
+  return { BALANCE_TEMPLATE_FIELDS, TEMPLATE_TYPES, normalizeTemplateType };
+})();
+
+const CONSTANTS = loadMainConstants([
+  'BALANCE_DISABLED_OPTION', 'BALANCE_CALCULATED_OPTION', 'MERCHANT_ID_SELF_INPUT_OPTION', 'MERCHANT_ID_MULTI_ACCOUNT_MARKER',
+  'MERCHANT_ID_CURRENCY_ONLY_OPTION',
+  'CONCAT_FIELDS_MAPPING_FIELD', 'FEATURE_FILTER_MAPPING_FIELD', 'LOGIC_VALUE_MAPPING_FIELD', 'CUSTOM_INPUT_TARGET_FIELDS',
+  'SIGNED_AMOUNT_MAPPING_FIELD', 'AMOUNT_BASED_NAME_MAPPING_FIELD', 'AMOUNT_BASED_ACCOUNT_MAPPING_FIELD',
+  'AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD', 'AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION',
+  'BILL_SPLIT_MERGE_MAPPING_FIELD', 'BILL_SPLIT_MERGE_ENABLED_OPTION', 'REUSE_MODULE_MAPPING_FIELD', 'REUSE_MODULE_DEFAULT_OPTION',
+  'BILL_SPLIT_ROW_FILTER_MAPPING_FIELD', 'BILL_SPLIT_ROW_FILTER_ENABLED_OPTION',
+  'PREPROCESS_ROW_FILTER_MAPPING_FIELD', 'PREPROCESS_ROW_FILTER_ENABLED_OPTION', 'DUPLICATE_ROW_FILTER_MAPPING_FIELD',
+  'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION',
+  'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION',
+  'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
+  'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS', 'FILENAME_MAPPING_TEMPLATE_ID', 'MISSING_ENUM_MESSAGE',
+  'LEGACY_ORIENTED_MAPPINGS_MESSAGE',
+  'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION',
+  'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION',
+  'TEMPLATE_DATE_FORMAT_LABELS', 'CROSS_SHEET_BACKFILL_PROTECTED_MAPPING_TARGETS', 'CROSS_SHEET_BACKFILL_PROTECTED_AREAS'
+]);
+const TOGGLE = CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD;
+// 工具自动维护的模板库文件（真实为 文档/网银账单生成小助手/templates/template-library.json），run() 里指到临时目录
+let managedLibraryPath = '';
+
+function createMain(database) {
+  return loadMainFunctions([
+    'validateTemplateConfiguration', 'validateFeatureFiltersPayload', 'collectFeatureFilterRefs', 'buildExportTargetFields',
+    'buildMappingTargetFields', 'buildManagedMappingFields', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled',
+    'isCrossSheetBackfillEnabled', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'getPrimaryMappedField',
+    'getMappingFieldValues', 'normalizeMappedFields', 'resolveCurrentMappings', 'decodeCustomInputMappingValue',
+    'normalizeMappingRows', 'normalizeExportMappingRows', 'buildCompatibleBigAccounts', 'isFilenameMappingMode',
+    'getTemplateMappingConfig', 'buildMappedFieldLookup', 'normalizeLookupMappingValue',
+    'buildCrossSheetBackfillRule', 'collectCrossSheetBackfillExcludedTargets', 'validateBillSplitMappingsPayload', 'validateCurrencyBigAccountConfiguration',
+    'isCurrencyOnlyMerchantMapping', 'normalizeBundleTemplateHeaders',
+    'normalizeBundleBillSplitMeta', 'isLegacyOrientedTemplateMappings',
+    'readTemplateBundleFile', 'resolveBundleEntryTemplateType', 'resolveTemplateBundleVersion', 'upgradeLegacyBundleFeatureFilterRefs', 'collectReferencedFeatureFilterIds',
+    'maskAccountLikeTextForLog', 'collectTemplateAccountValuesForLog', 'readTemplateAccountValuesForLog', 'extractFixedMappingValue',
+    'normalizeTemplateDateFormat', 'getAvailableCurrencyCodes',
+    'pickBalanceTemplateMappings', 'validateBalanceTemplateMappings',
+    'findConflictingTemplateByHeaders', 'buildBundleImportDraftTemplate', 'applyBundleBillSplitConfig',
+    // 本功能：导出范围规范化与按范围组包（模板库文件同步与【导出模板文件】共用）
+    'normalizeTemplateBundleExportSelection', 'isEmptyTemplateBundleExportSelection', 'isTemplateLibraryFilePath',
+    'isWholeTemplateLibrarySelection', 'createTemplateLibraryManagedPathError',
+    'writeTemplateBundleFile', 'buildTemplateLibraryPayload', 'toBundleAccountMapping', 'normalizeBundleAccountMappings',
+    // 导入的第二、三轮：模板级账户映射、渠道与归属还原（真实实现）
+    'restoreBundleFollowUpRounds', 'buildBundleV5ChannelRestore', 'buildLegacyBundleChannelRestore'
+  ], {
+    ...CONSTANTS,
+    ...TEMPLATE_TYPE_DEPS,
+    templateHeaderUpdateTools: createTemplateHeaderUpdateTools(CONSTANTS),
+    diffTemplateHeaders,
+    extractHeaders,
+    database,
+    resolveGenerationGroupKey: channelIdentity.resolveGenerationGroupKey,
+    fs,
+    path,
+    normalizeCell,
+    normalizeFeeAmountFormula,
+    normalizeFeeFieldMappings,
+    normalizeBillSplitRowFilterRules,
+    normalizeRowFilterRules,
+    validateFeeAmountFormula,
+    validateFeeFieldMappings,
+    isFeeFieldMappingTemplateFieldExcluded,
+    validateBillSplitRowFilterRules,
+    validateRowFilterRules,
+    PREPROCESS_ROW_FILTER_MISSING_MESSAGE,
+    hasCrossSheetBackfillSettings,
+    normalizeCrossSheetBackfillRule,
+    validateCrossSheetBackfillRule,
+    FileValidationError,
+    FIXED_FIELD_VALUE_PREFIX,
+    MERCHANT_ID_CURRENCY_ONLY_MARKER,
+    buildFeatureFilterToken,
+    buildLogicValueToken,
+    buildLogicValueFeatureCandidate,
+    parseLogicValueToken,
+    parseLogicValueFeatureFilterRef,
+    normalizeLogicValueFields,
+    LOGIC_VALUE_MIN_FIELDS,
+    getFeatureFilterRef,
+    LEGACY_FEATURE_FILTER_ID,
+    normalizeFeatureFilterList,
+    parseFeatureFilterToken,
+    resolveUsedFeatureFilters,
+    upgradeLegacyFeatureFilter,
+    buildMappedRows,
+    loadCurrencyMappings,
+    splitTemplateName,
+    resolveStatementOutputName: channelIdentity.resolveStatementOutputName,
+    getCurrencyMappingTablePath: () => path.join(ROOT, 'assets', '币种映射表.xlsx'),
+    getEnumConfig: () => ({ filePath: 'COMMON枚举.xlsx' }),
+    loadEnumValues: () => ENUM_VALUES.slice(),
+    expandBigAccountConfigurations: require('../../src/main-process/big-account-recognition').normalizeMaintainedBigAccounts,
+    ensureStorageRoot: () => '',
+    pathsAlias,
+    getTemplateLibraryFilePath: () => managedLibraryPath
+  });
+}
+
+// main.js 中真实的处理器片段（registerTemplateHandlers 内：【导出模板文件】与【导入模板文件】相邻）
+function mainSection(startText, endText) {
+  const start = MAIN_SOURCE.indexOf(startText);
+  const end = MAIN_SOURCE.indexOf(endText, start);
+  if (start < 0 || end <= start) throw new Error(`main.js 片段边界缺失：${startText}`);
+  return MAIN_SOURCE.slice(start, end);
+}
+const HANDLER_SOURCE = mainSection("  trackedIpcHandle('template:export-bundle'", "  ipcMain.handle('template:get-amount-split-rules'");
+
+// 加载处理器：库、规范化、组包与渠道还原用真实实现；对话框、模板库文件同步与活动日志用桩
+function loadTemplateHandlers(database, main) {
+  const handlers = new Map();
+  const activity = [];
+  const errorResults = [];
+  const dialogCalls = [];
+  let saveDialogResult = { canceled: false, filePath: '' };
+  let importPath = '';
+  const toErrorResult = (options) => {
+    errorResults.push(options);
+    return { status: 'error', message: options.message, errorReportReady: true, errorReportFileName: 'stub-error-report.xlsx' };
+  };
+  const scope = {
+    ...CONSTANTS,
+    ...TEMPLATE_TYPE_DEPS,
+    ...main,
+    database,
+    normalizeCell,
+    normalizeFeatureFilterList,
+    FileValidationError,
+    trackedIpcHandle: (channel, _moduleKey, _functionKey, handler) => handlers.set(channel, handler),
+    getEnumConfig: () => ({ filePath: 'COMMON枚举.xlsx' }),
+    loadEnumValues: () => ENUM_VALUES.slice(),
+    createErrorResult: toErrorResult,
+    createPreflightErrorResult: toErrorResult,
+    syncTemplateLibraryFile: () => {},
+    clearLastErrorReport: () => {},
+    appendActivityLogEntry: (entry) => activity.push(entry),
+    showImportOpenDialog: async () => ({ canceled: false, filePaths: [importPath] }),
+    createPreviewSourceFreshnessGuard: () => () => {},
+    dialog: {
+      showSaveDialog: async (_window, options) => {
+        dialogCalls.push(options.defaultPath);
+        return saveDialogResult;
+      },
+      showMessageBox: async () => ({ response: 1 })
+    },
+    mainWindow: null
+  };
+  Function(...Object.keys(scope), `${HANDLER_SOURCE}\nreturn null;`)(...Object.values(scope));
+  const taskContextFor = (prepared) => ({
+    fileEvidence: { filePlan: prepared.filePlan },
+    settleArtifacts: async () => {}
+  });
+  return {
+    activity,
+    errorResults,
+    dialogCalls,
+    lastErrorCode: () => (errorResults.length ? errorResults[errorResults.length - 1].errorCode : ''),
+    setSaveDialogResult(result) { saveDialogResult = result; },
+    // 与任务运行器相同：prepare 不继续时直接返回其结果；否则执行（可在两步之间插入操作）
+    async exportBundle(selection, { betweenPrepareAndExecute = null } = {}) {
+      const contract = handlers.get('template:export-bundle');
+      const prepared = await contract.prepare(null, selection);
+      if (!prepared.proceed) return prepared.result;
+      if (betweenPrepareAndExecute) betweenPrepareAndExecute();
+      return contract.execute(null, prepared, taskContextFor(prepared));
+    },
+    async exportBundleWithoutArgument() {
+      const contract = handlers.get('template:export-bundle');
+      const prepared = await contract.prepare(null);
+      if (!prepared.proceed) return prepared.result;
+      return contract.execute(null, prepared, taskContextFor(prepared));
+    },
+    async importBundle(filePath) {
+      importPath = filePath;
+      const contract = handlers.get('template:import-bundle');
+      const prepared = await contract.prepare();
+      if (!prepared.proceed) return prepared.result;
+      prepared.beforeStart();
+      return contract.execute(null, prepared, { fileEvidence: { filePlan: prepared.filePlan } });
+    }
+  };
+}
+
+const openedDatabases = [];
+function openDatabase(filePath) {
+  const database = new AppDatabase(filePath);
+  openedDatabases.push(database);
+  database.init();
+  return database;
+}
+
+function draftMappings(extraHeader, { negative = false } = {}) {
+  return [
+    { templateField: 'BillDate', mappedField: '交易日期', mappedFields: [] },
+    { templateField: 'MerchantId', mappedField: '账号', mappedFields: [] },
+    { templateField: 'Currency', mappedField: '币种', mappedFields: [] },
+    { templateField: 'Credit Amount', mappedField: '收入', mappedFields: [] },
+    { templateField: 'Debit Amount', mappedField: '支出', mappedFields: [] },
+    { templateField: 'Remark', mappedField: extraHeader, mappedFields: [] },
+    { templateField: TOGGLE, mappedField: negative ? '是' : '', mappedFields: [] }
+  ];
+}
+
+// 每个模板多一列不同的附言，表头互不相同（导入时按表头查重）
+function defineTemplate(database, main, name, extraHeader, { channelAssignment = null, negative = false } = {}) {
+  const template = database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: BASE_HEADERS.concat(extraHeader) });
+  const validated = main.validateTemplateConfiguration({
+    template: database.getTemplate(template.id),
+    mappings: draftMappings(extraHeader, { negative }),
+    bigAccounts: [],
+    enumValues: ENUM_VALUES
+  });
+  database.saveMappings(template.id, validated.mappings, [], [], 'auto', null, channelAssignment ? { channelAssignment } : {});
+  return database.getTemplate(template.id);
+}
+
+function channelMappingsOf(database, channelName) {
+  const channel = database.getStatementChannelByName(channelName);
+  return channel
+    ? database.listAccountMappings({ channelId: channel.id }).map((mapping) => [mapping.bankAccountId, mapping.clearingAccountId])
+    : null;
+}
+
+function readBundle(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+// 按码点排序（不用 localeCompare：「一」「二」的先后随运行环境的语言变化，中文环境会把正确的包判为失败）
+const byName = (left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0);
+
+function summarizeBundle(bundle) {
+  return {
+    bundleVersion: bundle.bundleVersion,
+    templates: bundle.templates.map((entry) => [entry.name, entry.channelName || '', (entry.accountMappings || []).map((mapping) => mapping.bankAccountId)])
+      .sort(byName),
+    channels: bundle.channels.map((channel) => [channel.name, channel.accountMappings.map((mapping) => `${mapping.bankAccountId}→${mapping.clearingAccountId}`)])
+      .sort(byName)
+  };
+}
+
+// 本机库：渠道「SCB-GB」（子模板一、二；二勾选「发生额存在负数」）、空渠道「CITI-空」、普通模板「DB-SG」
+function seedSourceLibrary(database, main) {
+  database.restoreTemplateBundleStatementChannels({
+    channels: [
+      { name: 'SCB-GB', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'M001' }], accountMappingConflicts: [] },
+      { name: 'CITI-空', accountMappings: [{ bankAccountId: 'RAW009', clearingAccountId: 'M009' }], accountMappingConflicts: [] }
+    ]
+  });
+  const channelId = database.getStatementChannelByName('SCB-GB').id;
+  const childOne = defineTemplate(database, main, 'SCB-GB-一', '附言一', { channelAssignment: { mode: 'join', channelId } });
+  const childTwo = defineTemplate(database, main, 'SCB-GB-二', '附言二', { channelAssignment: { mode: 'join', channelId }, negative: true });
+  const ordinary = defineTemplate(database, main, 'DB-SG', '附言三');
+  database.saveAccountMappings({ templateId: ordinary.id }, [{ bankAccountId: 'RAW003', clearingAccountId: 'M003' }]);
+  return {
+    childOne,
+    childTwo,
+    ordinary,
+    channelId,
+    emptyChannelId: database.getStatementChannelByName('CITI-空').id
+  };
+}
+
+async function verifyExport(dir, database, main, seed) {
+  const handlers = loadTemplateHandlers(database, main);
+  let sequence = 0;
+  const nextPath = () => {
+    sequence += 1;
+    const filePath = path.join(dir, 'out', `bundle-${sequence}.json`);
+    handlers.setSaveDialogResult({ canceled: false, filePath });
+    return filePath;
+  };
+  const exportOf = async (selection, options) => {
+    const filePath = nextPath();
+    const result = await handlers.exportBundle(selection, options);
+    return { filePath, result };
+  };
+
+  // ① 不传范围：导出全部
+  const allPath = nextPath();
+  const all = await handlers.exportBundleWithoutArgument();
+  assertEq(all.status, 'success', '① 不传范围：导出成功');
+  assertEq(summarizeBundle(readBundle(allPath)), {
+    bundleVersion: 15,
+    templates: [['DB-SG', '', ['RAW003']], ['SCB-GB-一', 'SCB-GB', []], ['SCB-GB-二', 'SCB-GB', []]],
+    channels: [['CITI-空', ['RAW009→M009']], ['SCB-GB', ['RAW001→M001']]]
+  }, '① 不传范围：全部模板与渠道（含空渠道），渠道子模板的账户映射在渠道层');
+  assertEq(handlers.activity.pop().details.slice(0, 4), ['导出范围：全部', '模板数：3', '渠道数：2', '模板文件版本：15'], '① 日志记为全部');
+  const viaFunction = main.buildTemplateLibraryPayload();
+  assertEq([viaFunction.templates.length, viaFunction.channels.length], [3, 2], '① 模板库文件同步（不带范围）仍为整库');
+
+  // ② 范围无效或没有选择：不弹保存窗口、不写文件
+  const dialogsBefore = handlers.dialogCalls.length;
+  const filesBefore = fs.readdirSync(path.join(dir, 'out')).length;
+  const rejected = [];
+  for (const selection of [
+    { templateIds: [], channelIds: [] },
+    {}
+  ]) {
+    const result = await handlers.exportBundle(selection);
+    rejected.push([result.status, handlers.lastErrorCode()]);
+  }
+  assertEq(rejected, [['error', 'TEMPLATE_BUNDLE_EXPORT_EMPTY_SELECTION'], ['error', 'TEMPLATE_BUNDLE_EXPORT_EMPTY_SELECTION']],
+    '② 没有选择：提示至少选择一个渠道或模板');
+  const invalid = [];
+  for (const selection of [
+    [seed.ordinary.id],
+    'all',
+    { templateIds: [String(seed.ordinary.id)] },
+    { templateIds: [0] },
+    { templateIds: [1.5] },
+    { templateIds: [Number.MAX_SAFE_INTEGER + 1] },
+    { channelIds: null },
+    { templateIds: seed.ordinary.id }
+  ]) {
+    const result = await handlers.exportBundle(selection);
+    invalid.push([result.status, handlers.lastErrorCode()]);
+  }
+  assertEq(invalid, Array.from({ length: 8 }, () => ['error', 'TEMPLATE_BUNDLE_EXPORT_SELECTION_INVALID']),
+    '② 范围写法无效（非对象、字符串 id、0、小数、超出安全整数、null、非数组）：整体拒绝，不按部分范围导出');
+  assertEq([handlers.dialogCalls.length - dialogsBefore, fs.readdirSync(path.join(dir, 'out')).length - filesBefore, handlers.activity.length],
+    [0, 0, 0], '② 都在弹出保存窗口之前返回：不写文件、不记成功日志');
+
+  // ③ 按范围导出
+  const childOnly = await exportOf({ templateIds: [seed.childOne.id], channelIds: [] });
+  assertEq(childOnly.result.status, 'success', '③ 只选渠道子模板：导出成功');
+  assertEq(summarizeBundle(readBundle(childOnly.filePath)), {
+    bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
+    templates: [['SCB-GB-一', 'SCB-GB', []]],
+    channels: [['SCB-GB', ['RAW001→M001']]]
+  }, '③ 只选渠道子模板：只带该模板与其所属渠道（渠道账户映射随渠道），包版本按所选模板（未勾选「发生额存在负数」写 v5）');
+
+  const emptyChannelOnly = await exportOf({ templateIds: [], channelIds: [seed.emptyChannelId] });
+  assertEq(summarizeBundle(readBundle(emptyChannelOnly.filePath)), {
+    bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
+    templates: [],
+    channels: [['CITI-空', ['RAW009→M009']]]
+  }, '③ 只选空渠道：只带该渠道与其账户映射');
+
+  const ordinaryOnly = await exportOf({ templateIds: [seed.ordinary.id] });
+  assertEq(summarizeBundle(readBundle(ordinaryOnly.filePath)), {
+    bundleVersion: CONSTANTS.BASE_BUNDLE_VERSION,
+    templates: [['DB-SG', '', ['RAW003']]],
+    channels: []
+  }, '③ 只选普通模板（只传 templateIds）：带模板级账户映射，不带渠道');
+
+  const wholeChannel = await exportOf({ templateIds: [seed.childOne.id, seed.childTwo.id, seed.childTwo.id], channelIds: [seed.channelId] });
+  assertEq(summarizeBundle(readBundle(wholeChannel.filePath)), {
+    bundleVersion: 15,
+    templates: [['SCB-GB-一', 'SCB-GB', []], ['SCB-GB-二', 'SCB-GB', []]],
+    channels: [['SCB-GB', ['RAW001→M001']]]
+  }, '③ 整组勾选渠道（重复 id 去重）：所选模板中有勾选「发生额存在负数」的写 v15');
+  assertEq(handlers.activity.pop().details, [
+    '导出范围：所选渠道与模板', '模板数：2', '渠道数：1', '模板文件版本：15', `导出路径：${wholeChannel.filePath}`
+  ], '⑤ 日志只记范围、个数、包版本与路径');
+  assertTrue(!JSON.stringify(handlers.activity.concat(handlers.errorResults.map((item) => item.message)))
+    .match(/SCB-GB|DB-SG|CITI-空|BNP-LU|RAW0|M00/), '⑤ 日志与报错都不写模板名、渠道名与账号');
+
+  // ④ 失效范围：报错且不写文件
+  const staleTemplate = await exportOf({ templateIds: [seed.ordinary.id + 1000] });
+  assertEq([staleTemplate.result.status, handlers.lastErrorCode(), fs.existsSync(staleTemplate.filePath)],
+    ['error', 'TEMPLATE_BUNDLE_EXPORT_SELECTION_STALE', false], '④ 所选模板已不存在：报错且不写文件');
+  const staleChannel = await exportOf({ templateIds: [seed.ordinary.id], channelIds: [seed.channelId + 1000] });
+  assertEq([staleChannel.result.status, handlers.lastErrorCode(), fs.existsSync(staleChannel.filePath)],
+    ['error', 'TEMPLATE_BUNDLE_EXPORT_SELECTION_STALE', false], '④ 所选渠道已不存在：报错且不写文件（不少导出一部分）');
+  const scratch = defineTemplate(database, main, '临时模板', '附言九');
+  const deletedMeanwhile = await exportOf({ templateIds: [seed.ordinary.id, scratch.id] }, {
+    betweenPrepareAndExecute: () => database.deleteTemplate(scratch.id)
+  });
+  assertEq([deletedMeanwhile.result.status, handlers.lastErrorCode(), fs.existsSync(deletedMeanwhile.filePath)],
+    ['error', 'TEMPLATE_BUNDLE_EXPORT_SELECTION_STALE', false], '④ 选好之后模板被删除：报错且不写文件');
+
+  const activityBeforeCancel = handlers.activity.length;
+  handlers.setSaveDialogResult({ canceled: true, filePath: '' });
+  const cancelled = await handlers.exportBundle({ templateIds: [seed.ordinary.id] });
+  assertEq([cancelled.status, handlers.activity.length - activityBeforeCancel], ['cancelled', 0], '④ 取消保存窗口：不写文件、不记日志');
+
+  // ⑦ 部分导出存到模板库文件：报错、不改该文件、不记日志（大小写不同的同一文件同样拒绝）；全部导出照常
+  const libraryContent = fs.readFileSync(managedLibraryPath, 'utf8');
+  const activityBeforeManaged = handlers.activity.length;
+  const managedTargets = [managedLibraryPath];
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    managedTargets.push(path.join(path.dirname(managedLibraryPath), 'TEMPLATE-LIBRARY.JSON'));
+  }
+  for (const target of managedTargets) {
+    handlers.setSaveDialogResult({ canceled: false, filePath: target });
+    const managed = await handlers.exportBundle({ templateIds: [seed.ordinary.id] });
+    assertEq([managed.status, handlers.lastErrorCode(), fs.readFileSync(managedLibraryPath, 'utf8') === libraryContent,
+      handlers.activity.length - activityBeforeManaged],
+    ['error', 'TEMPLATE_BUNDLE_EXPORT_MANAGED_PATH', true, 0], `⑦ 部分导出存到模板库文件被拒绝：${path.basename(target)}`);
+  }
+  handlers.setSaveDialogResult({ canceled: false, filePath: managedLibraryPath });
+  const managedAll = await handlers.exportBundleWithoutArgument();
+  assertEq([managedAll.status, readBundle(managedLibraryPath).templates.length], ['success', readBundle(allPath).templates.length],
+    '⑦ 全部导出可以存到模板库文件（内容与同步结果相同）');
+  // 界面默认全选：传的是全部模板与渠道的 id，按整库导出——可以存到模板库文件，内容与不传范围时相同，日志记「全部」
+  fs.writeFileSync(managedLibraryPath, libraryContent, 'utf8');
+  const wholeSelection = {
+    templateIds: database.listTemplates().map((template) => Number(template.id)),
+    channelIds: database.listStatementChannels().map((channel) => Number(channel.id))
+  };
+  const activityBeforeWhole = handlers.activity.length;
+  handlers.setSaveDialogResult({ canceled: false, filePath: managedLibraryPath });
+  const whole = await handlers.exportBundle(wholeSelection);
+  const wholeLog = handlers.activity[activityBeforeWhole] || { details: [] };
+  assertEq([whole.status, summarizeBundle(readBundle(managedLibraryPath)), wholeLog.details[0]],
+    ['success', summarizeBundle(readBundle(allPath)), '导出范围：全部'],
+    '⑦ 界面全选（覆盖全部模板与渠道）按整库导出：可以存到模板库文件，内容与不传范围时相同，日志记「全部」');
+  // 少选一个模板仍是部分导出：存到模板库文件被拒绝
+  handlers.setSaveDialogResult({ canceled: false, filePath: managedLibraryPath });
+  const almostWhole = await handlers.exportBundle({ ...wholeSelection, templateIds: wholeSelection.templateIds.slice(1) });
+  assertEq([almostWhole.status, handlers.lastErrorCode()], ['error', 'TEMPLATE_BUNDLE_EXPORT_MANAGED_PATH'],
+    '⑦ 少选一个模板仍按部分导出：存到模板库文件被拒绝');
+  // 全选后、写文件前库有增删：所选 id 照旧核对。新增的模板不带进包，此时已不是全部——存到模板库文件被拒绝，存到别处按所选导出
+  fs.writeFileSync(managedLibraryPath, libraryContent, 'utf8');
+  let added = null;
+  const addTemplate = () => { added = defineTemplate(database, main, '新增模板', '附言十'); };
+  const activityBeforeAdded = handlers.activity.length;
+  handlers.setSaveDialogResult({ canceled: false, filePath: managedLibraryPath });
+  const addedToManaged = await handlers.exportBundle(wholeSelection, { betweenPrepareAndExecute: addTemplate });
+  assertEq([addedToManaged.status, handlers.lastErrorCode(), fs.readFileSync(managedLibraryPath, 'utf8') === libraryContent,
+    handlers.activity.length - activityBeforeAdded],
+  ['error', 'TEMPLATE_BUNDLE_EXPORT_MANAGED_PATH', true, 0], '⑦ 全选后新增模板再存到模板库文件：按部分导出被拒绝，不改该文件');
+  const addedElsewhere = await exportOf(wholeSelection);
+  assertEq([addedElsewhere.result.status, summarizeBundle(readBundle(addedElsewhere.filePath)),
+    handlers.activity[handlers.activity.length - 1].details[0]],
+  ['success', summarizeBundle(readBundle(allPath)), '导出范围：所选渠道与模板'],
+  '⑦ 全选后新增模板再存到别处：只导出所选（不带新增的模板），日志记「所选」');
+  database.deleteTemplate(added.id);
+  // 全选后删掉其中一个模板：所选 id 已不存在，报错且不改模板库文件（不当成整库导出）
+  const scratchWhole = defineTemplate(database, main, '临时模板二', '附言十一');
+  const wholeWithScratch = {
+    templateIds: database.listTemplates().map((template) => Number(template.id)),
+    channelIds: database.listStatementChannels().map((channel) => Number(channel.id))
+  };
+  handlers.setSaveDialogResult({ canceled: false, filePath: managedLibraryPath });
+  const deletedFromWhole = await handlers.exportBundle(wholeWithScratch, {
+    betweenPrepareAndExecute: () => database.deleteTemplate(scratchWhole.id)
+  });
+  assertEq([deletedFromWhole.status, handlers.lastErrorCode(), fs.readFileSync(managedLibraryPath, 'utf8') === libraryContent],
+    ['error', 'TEMPLATE_BUNDLE_EXPORT_SELECTION_STALE', true], '⑦ 全选后删掉其中一个模板：报错，不按整库导出、不改模板库文件');
+
+  return { childOnly: childOnly.filePath, emptyChannelOnly: emptyChannelOnly.filePath, ordinaryOnly: ordinaryOnly.filePath, wholeChannel: wholeChannel.filePath };
+}
+
+// ⑥ 导入到另一台电脑：对方库已有渠道「BNP-LU」（含子模板）与同名渠道「SCB-GB」（映射不同）
+async function verifyImport(dir, bundles) {
+  const database = openDatabase(path.join(dir, 'target.sqlite'));
+  const main = createMain(database);
+  database.restoreTemplateBundleStatementChannels({
+    channels: [
+      { name: 'BNP-LU', accountMappings: [{ bankAccountId: 'RAW777', clearingAccountId: 'M777' }], accountMappingConflicts: [] },
+      { name: 'SCB-GB', accountMappings: [{ bankAccountId: 'RAW001', clearingAccountId: 'OLD001' }, { bankAccountId: 'RAW002', clearingAccountId: 'M002' }], accountMappingConflicts: [] }
+    ]
+  });
+  const localChild = defineTemplate(database, main, 'BNP-LU-一', '附言七', {
+    channelAssignment: { mode: 'join', channelId: database.getStatementChannelByName('BNP-LU').id }
+  });
+  const handlers = loadTemplateHandlers(database, main);
+  const templateNamed = (name) => database.listTemplates().find((item) => item.name === name) || null;
+
+  const childResult = await handlers.importBundle(bundles.childOnly);
+  assertEq(childResult.status, 'success', '⑥ 导入只含渠道子模板的包：成功');
+  assertEq([templateNamed('SCB-GB-一') && templateNamed('SCB-GB-一').channelName, channelMappingsOf(database, 'SCB-GB')],
+    ['SCB-GB', [['RAW001', 'M001']]], '⑥ 子模板归入原渠道；同名渠道的账户映射按包替换（D6，与整库导出相同）');
+  assertEq([templateNamed('SCB-GB-二'), templateNamed('DB-SG'), database.getStatementChannelByName('CITI-空')], [null, null, null],
+    '⑥ 未导出的模板与渠道不会出现在对方库');
+  assertEq([database.getTemplate(localChild.id).channelName, channelMappingsOf(database, 'BNP-LU')], ['BNP-LU', [['RAW777', 'M777']]],
+    '⑥ 对方库里未涉及的渠道与其子模板不受影响');
+
+  await handlers.importBundle(bundles.emptyChannelOnly);
+  const emptyChannel = database.getStatementChannelByName('CITI-空');
+  assertEq([Boolean(emptyChannel), channelMappingsOf(database, 'CITI-空'), emptyChannel ? database.listStatementChannelTemplates(emptyChannel.id).length : -1],
+    [true, [['RAW009', 'M009']], 0], '⑥ 只含空渠道的包：建立该渠道并写入账户映射');
+
+  await handlers.importBundle(bundles.ordinaryOnly);
+  const ordinary = templateNamed('DB-SG');
+  assertEq([ordinary && ordinary.channelName || '', ordinary ? database.listAccountMappings({ templateId: ordinary.id }).map((mapping) => mapping.clearingAccountId) : null],
+    ['', ['M003']], '⑥ 普通模板按普通模板导入并还原模板级账户映射');
+
+  await handlers.importBundle(bundles.wholeChannel);
+  const childTwo = templateNamed('SCB-GB-二');
+  const toggle = childTwo ? database.getTemplateMappings(childTwo.id).mappings.find((mapping) => mapping.templateField === TOGGLE) : null;
+  assertEq([childTwo && childTwo.channelName, toggle && toggle.mappedField], ['SCB-GB', '是'],
+    '⑥ v15 包导入后子模板归入渠道，「发生额存在负数」保持勾选');
+}
+
+async function run() {
+  console.log('==== 网银账单 · 导出模板文件按选择导出 集成验证 ====');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-template-bundle-export-selection-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'out'), { recursive: true });
+    managedLibraryPath = path.join(dir, 'templates', 'template-library.json');
+    fs.mkdirSync(path.dirname(managedLibraryPath), { recursive: true });
+    fs.writeFileSync(managedLibraryPath, '{"bundleVersion":1,"templates":[],"channels":[]}\n', 'utf8');
+    const database = openDatabase(path.join(dir, 'source.sqlite'));
+    const main = createMain(database);
+    const seed = seedSourceLibrary(database, main);
+    const bundles = await verifyExport(dir, database, main, seed);
+    await verifyImport(dir, bundles);
+  } finally {
+    openedDatabases.splice(0).forEach((database) => {
+      try { database.close(); } catch (_error) { /* 已关闭 */ }
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const total = passed + failed;
+  console.log(`\n==== ${passed}/${total} PASS ====`);
+  if (failed > 0) {
+    console.error('FAILURES:');
+    failures.forEach((failure) => {
+      console.error(`  - ${failure.label}\n      actual:   ${JSON.stringify(failure.actual)}\n      expected: ${JSON.stringify(failure.expected)}`);
+    });
+    process.exit(1);
+  }
+}
+
+run().catch((error) => {
+  console.error('FATAL', error);
+  process.exit(1);
+});

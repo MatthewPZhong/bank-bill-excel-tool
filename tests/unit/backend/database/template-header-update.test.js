@@ -51,7 +51,7 @@ function snapshot(appDb, templateId) {
 
 function seedFullTemplate(appDb) {
   const template = appDb.upsertTemplate({
-    name: '招商银行-上海',
+    name: 'SCB-GB',
     sourceFileName: 'old.xlsx',
     headers: ['交易日期', '交易金额', '借贷标志', '摘要', '对方户名']
   });
@@ -89,7 +89,7 @@ function seedFullTemplate(appDb) {
 test('更新表头只改 headers_json / source_file_name / updated_at，其余配置逐表不变', (t) => {
   const appDb = createDatabase(t);
   const template = seedFullTemplate(appDb);
-  const other = appDb.upsertTemplate({ name: '工商银行-北京', sourceFileName: 'icbc.xlsx', headers: ['日期', '金额'] });
+  const other = appDb.upsertTemplate({ name: 'DB-LU', sourceFileName: 'db.xlsx', headers: ['日期', '金额'] });
   appDb.saveMappings(other.id, [
     { templateField: 'MerchantId', mappedField: MERCHANT_ID_CURRENCY_ONLY_MARKER, mappedFields: [] },
     { templateField: 'Currency', mappedField: '币种', mappedFields: [] }

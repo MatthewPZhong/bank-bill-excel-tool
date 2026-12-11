@@ -251,7 +251,7 @@ const mutations = {
   reconResync: async f => { assert.equal((await f.service.scenarios.toggleEnabled(f.reconId, false)).status, 'ok'); assert.equal(f.events.at(-1).kind, 'scenarios-resync-required'); return [true, false]; },
   closed: async f => { f.service.closed(); return [true, true]; },
   failed: async f => { assert.equal((await f.service.scenarios.update(f.bankId, { priority: 9 })).status, 'failed'); return [true, true]; },
-  channels: async f => { assert.equal((await f.service.channels.create({ name: '仅改渠道', ownerLocation: 'HK' })).status, 'ok'); return [true, true]; }
+  channels: async f => { assert.equal((await f.service.channels.create({ name: '仅改渠道', ownerLocation: 'AU' })).status, 'ok'); return [true, true]; }
 };
 for (const hidden of ['bank', 'recon']) {
   for (const [name, mutate] of Object.entries(mutations)) {

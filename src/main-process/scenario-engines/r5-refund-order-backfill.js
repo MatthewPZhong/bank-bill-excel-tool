@@ -13,6 +13,8 @@
 //     L3 S2b  附言包含入金 CustomerRef（限 JPM，等值层后）(R2)             [精准]
 //     L4 S3   付款人/卡号/虚拟卡号按位等值                                  [精准]
 //     L5 S3b  Drawee Name + 附言 DESC DATE ↔ 入金 ValueDate 二跳(R5)        [精准]
+//     L5b     v3.2.28「根据特征值匹配」（场景勾选且配置有效时才有）：银行行按特征值规则取值 ↔
+//             入金表二跳行的所选字段「等于/包含」（refund-feature-value.js）    [精准]
 //     L6 S3c  附言原单日期(DTD)+金额(FOR)+币种 ↔ 入金表二跳(R6)             [模糊]
 //   S4（链后）：单向 0 ≤ bank.BillDate − ro.valueDate ≤ 上限(R4；默认 21，v3.2.27 起可配 0–999)   [模糊]
 //   产出独立的回填模板行集合 + 未匹配/报错行集合（不改 bankRows）。
@@ -47,7 +49,9 @@
 const {
   makeWarningCollector,
   normalizeCellValue,
-  parseNumber
+  numericReadAccountAmbiguous,
+  parseNumber,
+  precisionFingerprintsOf
 } = require('./engine-utils');
 const { toDate, sameDay, signedDayDiff } = require('./engine-date-utils');
 const { buildFeatureRegex } = require('./c1-extract-recon-id');
@@ -65,6 +69,14 @@ const {
   MTX_FEATURE,
   T54_REFUND_RE
 } = require('../../constants/refund-backfill-fields');
+const {
+  resolveFeatureValueMatchConfig,
+  extractRefundFeatureValue,
+  matchesFeatureValueRule,
+  isUnverifiableValue,
+  FEATURE_VALUE_PARTIAL_SEPARATOR
+} = require('./refund-feature-value');
+const { EXCEL_ERROR_LITERALS } = require('../../backend/file-service/common');
 
 // 提取 regex 模板（仅当模板用，每次提取前 new RegExp(source,'g') 重建，避免 lastIndex 副作用 —— 同 C1）
 const MTX_RE = buildFeatureRegex(MTX_FEATURE);          // /MTX\d{19}/g
@@ -127,6 +139,29 @@ function detailBankToRo(bankField, bankVal, roField, roVal) {
 function detailBankToDeposit(bankField, bankVal, depField, depVal) {
   return `"银行对账单${bankField}里的${normalizeCellValue(bankVal)}"匹配上了"银行对账单入金表${depField}的${normalizeCellValue(depVal)}"`;
 }
+// v3.2.28：特征值匹配层的命中详情——两句式后注明所用特征值与规则（规则由用户配置，人工复核时须看得出依据）。
+//   特征值、入金字段值、特征值名按 featureValueDetailText 写入；筛选字段、入金字段、比较方式已校验为固定选项。
+function detailFeatureValueHit(sourceField, featureValue, depField, depVal, featureValueName, operator) {
+  return `"银行对账单${sourceField}里的特征值${featureValueDetailText(featureValue)}"`
+    + `匹配上了"银行对账单入金表${depField}的${featureValueDetailText(depVal)}"`
+    + `（特征值「${featureValueDetailText(featureValueName)}」，规则：入金银行对账单${depField}${operator}特征值）`;
+}
+// v3.2.28：命中详情里的取值超过 1000 个字符时截断并注明总字符数（「等于」命中时同一段长值写两份，两格各自在 Excel 上限内，
+//   详情却可能超过单元格 32767 个字符的上限，整份回填文件写不出来；完整取值在回填页的银行列与入金表里），Excel 写不进的
+//   字符（未配对的代理项、U+FFFE / U+FFFF）换成 [U+XXXX] 写法（同余额校验结果表 capCellText）。
+const FEATURE_VALUE_DETAIL_TEXT_LIMIT = 1000;
+const DETAIL_UNWRITABLE_CHARACTER = /[\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function featureValueDetailText(value) {
+  const text = normalizeCellValue(value);
+  const chars = Array.from(text);
+  const clipped = chars.length <= FEATURE_VALUE_DETAIL_TEXT_LIMIT
+    ? text
+    : `${chars.slice(0, FEATURE_VALUE_DETAIL_TEXT_LIMIT).join('')}…（已截断，共 ${chars.length} 个字符）`;
+  return clipped.replace(DETAIL_UNWRITABLE_CHARACTER,
+    (character) => `[U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+}
+// v3.2.28：特征值匹配层多笔报错时，报错文字末尾加此标注，便于定位是用户配置的规则引起（告警码不变）。
+const FEATURE_VALUE_ERROR_NOTE = '（特征值匹配）';
 
 // —— OPEN-7（T5b-1）跨期重复命中：BizId 归一 + 提醒文案 + 跨期判定纯函数（与 detailBankToDeposit 同文件，文案/口径单一真相）——
 //   引擎严守纯函数：绝不 require DB/仓储；归一口径 = String().trim()，与 linked-table-repository.js normalizeKey 字节一致。
@@ -583,6 +618,130 @@ function matchMemoDateAmount(bankRow, refundCands, depositRows, depIndex) {
   return hits;
 }
 
+// v3.2.28 L5b（精准）：「根据特征值匹配」。cfg = resolveFeatureValueMatchConfig 解析出的有效配置。
+//   银行行按特征值规则取值（取不到 → 本层不命中，继续后续层）→ 逐候选退款单「银行打款流水号」二跳到入金行
+//   （ReconciliationId / ChannelOrderNo，同其他二跳层取入金表行序第一条）→ 入金行所选字段按比较方式对特征值。
+//   逐退款单遍历，每张退款单至多一条 hit；标黄只标银行侧取值列（入金侧字段不在回填页）；OPEN-7 附入金行 BizId。
+//   ⚠️ 资金红线：仍限同组严格 1↔1（批量解析在 runStrategiesForGroup）；空值、无法确认原文的值不命中（matchesFeatureValueRule），
+//   打款流水号无法确认原文时不二跳：可能已丢精度的长数字写法（isUnverifiableValue），或按数值读入、与入金表某个键按数值
+//   相同而写法不同（payNoNumericReadAmbiguous）——这两种都可能对上另一张退款单的入金行。银行取值单元格同理
+//   （bankCellNumericReadAmbiguous）。其他二跳层（L2 / L3 / L5）的同类问题未改，见 backlog B116、B248。
+function matchFeatureValue(bankRow, refundCands, depositRows, depIndex, cfg) {
+  if (!cfg || !cfg.featureValue) return [];
+  const { featureValue, depositField, operator } = cfg;
+  const sourceField = featureValue.sourceField;
+  const cell = bankRow[sourceField];
+  // 🔴 银行取值单元格读到的不是文本时，Excel 显示的原文已丢：数值按数字格式显示（补零格式显示 0012345678，读入 12345678），
+  //   逻辑值显示为 TRUE / FALSE（读入后成了小写的 true）。前序场景按链接表改写过的字段是数值的标准写法时同理（链接表数值
+  //   单元格的读入值，release/v3.2.28 审查第 2 轮 P1）。「包含」比对、截取 / 拆分出来的特征值、长度与纯数字等条件都依赖
+  //   显示原文，无从确认，这条银行行不参与本层（release/v3.2.28 审查第 1、2 轮 P1）。只有数值、按「等于」比较、从第 1 位
+  //   截取（即整格）时与显示原文无关，仍按下面的数值写法护栏判断。改写含 C1 从其他字段复制（复制数值单元格时转成文本、
+  //   记为已解码，release/v3.2.28 审查第 3 轮 P1）。
+  if (cell !== null && cell !== undefined && typeof cell !== 'string' && typeof cell !== 'number') return [];
+  const numericRead = typeof cell === 'number'
+    || (typeof cfg.isRewrittenBankValue === 'function' && isNumericStandardText(cell) && cfg.isRewrittenBankValue(bankRow, sourceField) === true);
+  const wholeCell = featureValue.separator === FEATURE_VALUE_PARTIAL_SEPARATOR && featureValue.partialStart === 1;
+  if (numericRead && !(operator === '等于' && wholeCell)) return [];
+  const value = extractRefundFeatureValue(cell, featureValue);
+  if (value === '') return [];
+  const deps = Array.isArray(depositRows) ? depositRows : [];
+  if (bankCellNumericReadAmbiguous(cell, deps, depositField)) return [];
+  const context = { sourceField, value, depositField, operator, name: featureValue.name };
+  const hits = [];
+  for (const ro of refundCands) {
+    const payNo = normalizeCellValue(ro[M.featureValue.roKey]);
+    // 打款流水号是 Excel 错误值的写法（#N/A 等，退款单与入金表的公式错误格）：不是真实流水号，不按它二跳到无关的入金行
+    //   （release/v3.2.28 审查第 3 轮 P1）
+    if (payNo === '' || EXCEL_ERROR_LITERALS.has(payNo) || isUnverifiableValue(payNo)
+      || payNoNumericReadAmbiguous(payNo, deps, depIndex)) continue;
+    const dep = lookupDepositByKeys(payNo, deps, depIndex);
+    if (!dep) continue;
+    if (!matchesFeatureValueRule(dep[depositField], operator, value)) continue;
+    hits.push(new FeatureValueHit(ro, dep, context));
+  }
+  return hits;
+}
+
+// 数值的标准写法文本（'123'、'1.5'；不含 '00123'、'123.0'）：可能读自数值单元格
+function isNumericStandardText(value) {
+  if (typeof value !== 'string' || value === '') return false;
+  const n = Number(value);
+  return Number.isFinite(n) && String(n) === value;
+}
+
+// v3.2.28（🔴 资金红线，fail-closed）：退款单按链接表读取，数值单元格不保留数字格式——带补零格式的流水号（显示 00123）
+//   读入即为 '123'，与入金表真正的 '123' 无从区分。打款流水号是数值的标准写法（可能读自数值单元格）、且与入金表
+//   ReconciliationId / ChannelOrderNo 中某个键按数值相同而写法不同（如 00123、123.0），或按 Excel 15 位截断后相同时，
+//   分不清对应哪一笔入金，不二跳。判据同 v3.2.22 链接表数值写法护栏（engine-utils numericReadAccountAmbiguous）；
+//   不是标准写法的流水号（如 00123、带字母）只能读自文本单元格，原文可信，不在此列。入金键指纹按入金索引缓存，同一轮共用。
+const DEPOSIT_KEY_FINGERPRINTS = new WeakMap();
+function* depositKeysOf(deps, depIndex) {
+  if (depIndex && depIndex.byReconId && depIndex.byChannelOrderNo) {
+    yield* depIndex.byReconId.keys();
+    yield* depIndex.byChannelOrderNo.keys();
+    return;
+  }
+  for (const dep of deps) {
+    for (const key of M.jpm.depositKeys) yield normalizeCellValue(dep[key]);
+  }
+}
+// v3.2.28（🔴 资金红线，fail-closed）：银行对账单按 SheetJS 原值读取，数值单元格同样不保留数字格式（补零格式显示
+//   00123，读入即为 123）。取值单元格是数值、或数值的标准写法（被前序场景按链接表改写过的字段可能是），且入金表规则
+//   所选字段中有按数值与它相同而写法不同的值（如 00123、123.0），或与某个超过 15 位的值按 Excel 截断后相同时，分不清
+//   银行单上显示的是哪一个，这条银行行不参与本层（判据同打款流水号）。指纹按入金表与字段缓存，同一轮共用。
+const DEPOSIT_FIELD_FINGERPRINTS = new WeakMap();
+function bankCellNumericReadAmbiguous(cellValue, deps, depositField) {
+  const value = typeof cellValue === 'number' ? cellValue : normalizeCellValue(cellValue);
+  const n = Number(value);
+  if (value === '' || !Number.isFinite(n) || (typeof value === 'string' && String(n) !== value)) return false;
+  let byField = DEPOSIT_FIELD_FINGERPRINTS.get(deps);
+  if (!byField) {
+    byField = new Map();
+    DEPOSIT_FIELD_FINGERPRINTS.set(deps, byField);
+  }
+  let fingerprints = byField.get(depositField);
+  if (!fingerprints) {
+    fingerprints = precisionFingerprintsOf(deps.map((dep) => normalizeCellValue(dep[depositField])));
+    byField.set(depositField, fingerprints);
+  }
+  return numericReadAccountAmbiguous(value, fingerprints);
+}
+function payNoNumericReadAmbiguous(payNo, deps, depIndex) {
+  const n = Number(payNo);
+  if (!Number.isFinite(n) || String(n) !== payNo) return false;
+  const owner = depIndex && depIndex.byReconId && depIndex.byChannelOrderNo ? depIndex : null;
+  let fingerprints = owner ? DEPOSIT_KEY_FINGERPRINTS.get(owner) : null;
+  if (!fingerprints) {
+    fingerprints = precisionFingerprintsOf(depositKeysOf(deps, depIndex));
+    if (owner) DEPOSIT_KEY_FINGERPRINTS.set(owner, fingerprints);
+  }
+  return numericReadAccountAmbiguous(payNo, fingerprints);
+}
+
+// v3.2.28：特征值匹配层的 hit。规则配宽时（如「包含」配短特征值）同组命中组合可达「银行行数 × 退款单数」，组合只存
+//   退款单、入金行与本银行行共用的取值上下文；命中详情、标黄列与入金 BizId 只在最终 1↔1 回填时（consumeAndBackfill）
+//   读取才生成，多笔报错只用到 refundRow。
+class FeatureValueHit {
+  constructor(refundRow, depositRow, context) {
+    this.refundRow = refundRow;
+    this.depositRow = depositRow;
+    this.context = context;
+  }
+
+  get detail() {
+    const { sourceField, value, depositField, name, operator } = this.context;
+    return detailFeatureValueHit(sourceField, value, depositField, this.depositRow[depositField], name, operator);
+  }
+
+  get _matchedColumns() {
+    return [this.context.sourceField];
+  }
+
+  get _depositBizId() {
+    return normalizeBizIdKey(this.depositRow.BizId);
+  }
+}
+
 // S4：bank BillDate vs refund valueDate（R4：单向容差 0 ≤ bank.BillDate − ro.valueDate ≤ toleranceDays）。
 //   命中 = 该 bank 行在候选 refund 里找到「窗内（diff∈[0,toleranceDays]）」最近的一条（按 diff 升序；窗外不算命中）。
 //   v3.2.27：toleranceDays 由调用方传入（resolveS4ToleranceDays 解析后的场景配置值）；缺省为默认 21。
@@ -883,6 +1042,25 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
         + `已按默认 ${M.s4.toleranceDays} 天处理。允许范围为 ${M.s4.minToleranceDays}–${M.s4.maxToleranceDays} 的整数，请在「退款订单回填设置」中重新保存。`
     });
   }
+  // v3.2.28：「根据特征值匹配」（场景 config 三键原样透传，引擎负责校验）。未勾选/老库缺键 → 不插入本层，策略链与原来相同；
+  //   勾选但配置不可用 → 本次跳过本层、其余层照常，并在错误报告提示重新设置（与 S4 告警同样在空池早退之前发出）。
+  const featureValueMatch = resolveFeatureValueMatchConfig({
+    enabled: options.featureValueMatchEnabled === true,
+    featureValues: options.featureValues,
+    rule: options.featureValueMatchRule
+  });
+  if (featureValueMatch.invalidReason) {
+    warn.push({
+      rowId: null,
+      code: 'refund-backfill-invalid-feature-value-match',
+      message: `已勾选「根据特征值匹配」，但${featureValueMatch.invalidReason}，本次未执行特征值匹配，其余匹配照常进行。`
+        + '请在「退款订单回填设置」中检查【管理】与【匹配规则】后重新保存。'
+    });
+  }
+  // isRewrittenBankValue：银行行某列当前值是否被前序场景改写过（含 C1 已解码的改写；编排器传入，见 matchFeatureValue）
+  const featureValueMatchConfig = featureValueMatch.enabled && !featureValueMatch.invalidReason
+    ? { ...featureValueMatch, isRewrittenBankValue: options.isRewrittenBankValue }
+    : null;
   const ordinaryUnmatchedEntries = paymentSerialFuzzyEnabled ? [] : null;
   const blockedRefundIds = paymentSerialFuzzyEnabled ? new Set() : null;
   const pushOrdinaryUnmatched = (bankRow) => {
@@ -1005,7 +1183,8 @@ function runRound5RefundOrderBackfill(bankRows, refundOrderRows, depositRows, op
       hitDepositBizIdSet, // OPEN-7（T5b-1）：透传命中 BizId 收集集合（consumeAndBackfill 收集桥接 BizId）
       blockedRefundIds,
       pushOrdinaryUnmatched,
-      s4ToleranceDays
+      s4ToleranceDays,
+      featureValueMatch: featureValueMatchConfig // v3.2.28：null = 不插入特征值匹配层
     });
   }
 
@@ -1046,7 +1225,8 @@ function runStrategiesForGroup(ctx) {
     hitDepositBizIdSet, // OPEN-7（T5b-1）：命中 BizId 收集集合，透传给 consumeAndBackfill
     blockedRefundIds,
     pushOrdinaryUnmatched,
-    s4ToleranceDays = M.s4.toleranceDays // v3.2.27：S4 单向日期窗上限（已解析的场景配置值）
+    s4ToleranceDays = M.s4.toleranceDays, // v3.2.27：S4 单向日期窗上限（已解析的场景配置值）
+    featureValueMatch = null // v3.2.28：特征值匹配有效配置（resolveFeatureValueMatchConfig）；null = 不插入该层
   } = ctx;
 
   // bank 行按 BillDate 升序（早→晚；无法解析日期排最后，保持原序稳定）。
@@ -1078,11 +1258,21 @@ function runStrategiesForGroup(ctx) {
     { run: (bankRow, cands) => matchMemoContainsDepositRef(bankRow, cands, depositRows, depIndex), hitType: HIT_TYPE_PRECISE }, // L3 S2b（R2）
     { run: (bankRow, cands) => matchS3(bankRow, cands), hitType: HIT_TYPE_PRECISE },                                  // L4 S3
     { run: (bankRow, cands) => matchDraweeNameDate(bankRow, cands, depositRows, depIndex), hitType: HIT_TYPE_PRECISE }, // L5 S3b（R5）
+    // v3.2.28 L5b：「根据特征值匹配」——精准层的最后一层；仅勾选且配置有效时插入（否则链与 v3.2.27 完全相同）。
+    //   errorNote：本层多笔报错文字末尾的标注（其他层无此字段，文字不变）。
+    ...(featureValueMatch
+      ? [{
+        run: (bankRow, cands) => matchFeatureValue(bankRow, cands, depositRows, depIndex, featureValueMatch),
+        hitType: HIT_TYPE_PRECISE,
+        errorNote: FEATURE_VALUE_ERROR_NOTE
+      }]
+      : []),
     { run: (bankRow, cands) => matchMemoDateAmount(bankRow, cands, depositRows, depIndex), hitType: HIT_TYPE_FUZZY }    // L6 S3c（R6，模糊）
   ];
 
   for (const layer of strategyChain) {
     const strat = layer.run;
+    const errorNote = layer.errorNote || ''; // v3.2.28：仅特征值匹配层有，其他层报错文字不变
     // 未 settle 的 bank（保持 BillDate 升序）。
     const unsettledBanks = orderedBank.filter((b) => !settledBankRowId.has(b._rowId));
     if (unsettledBanks.length === 0) break;
@@ -1116,8 +1306,8 @@ function runStrategiesForGroup(ctx) {
         // 正向多笔：一条 bank 命中多条 refund → 报错（resolveHits 正向分支语义，SPEC 明令保留）。
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-multi-match',
-          `关联到 ${deg} 条退款订单，无法消歧，请人工介入`,
-          `银行行关联到 ${deg} 条退款订单，报错人工介入`
+          `关联到 ${deg} 条退款订单，无法消歧，请人工介入${errorNote}`,
+          `银行行关联到 ${deg} 条退款订单，报错人工介入${errorNote}`
         );
         settledBankRowId.add(bankRow._rowId);
         for (const h of hits) toLockRefunds.set(refundIdOf(h.refundRow), h.refundRow);
@@ -1132,8 +1322,8 @@ function runStrategiesForGroup(ctx) {
         // 反向多笔（Q14）：r 被多条 bank 命中 → 本 bank 报错、不回填；r 锁定。
         pushBankError(
           bankRow, unmatchedRows, warn, 'refund-backfill-reverse-multi-match',
-          `与其他银行行同时关联到同一退款订单，无法消歧，请人工介入`,
-          '银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入'
+          `与其他银行行同时关联到同一退款订单，无法消歧，请人工介入${errorNote}`,
+          `银行行与其他行同时命中同一退款订单（反向多笔），报错人工介入${errorNote}`
         );
         settledBankRowId.add(bankRow._rowId);
         toLockRefunds.set(rid, r);
@@ -1282,6 +1472,10 @@ module.exports = {
   // R5/R6：S3b/S3c 二跳匹配器 + 附言提取 helper（单测精确覆盖）
   matchDraweeNameDate,
   matchMemoDateAmount,
+  // v3.2.28：特征值匹配层（L5b）匹配器 + 命中详情 + 多笔报错标注（单测精确覆盖）
+  matchFeatureValue,
+  detailFeatureValueHit,
+  FEATURE_VALUE_ERROR_NOTE,
   extractFirstCapture,
   yymmddToDateStr,
   matchS4,

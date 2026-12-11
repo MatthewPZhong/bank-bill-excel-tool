@@ -62,7 +62,7 @@ test('坏配置写入被拒绝，读取使用新默认；相同时刻不解释�
 test('同一时刻按本机时区判断，而非按 UTC 判断', () => {
   const modulePath = require.resolve('../../../src/shared/dark-mode-schedule');
   const code = `const {resolveEffectiveTheme}=require(${JSON.stringify(modulePath)}); process.stdout.write(resolveEffectiveTheme(${JSON.stringify(enabled)},new Date('2026-09-12T11:00:00Z')));`;
-  for (const [tz, expected] of [['Asia/Shanghai', 'dark'], ['UTC', 'light']]) {
+  for (const [tz, expected] of [['America/Los_Angeles', 'dark'], ['UTC', 'light']]) {
     const result = spawnSync(process.execPath, ['-e', code], { env: { ...process.env, TZ: tz }, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, expected);

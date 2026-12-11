@@ -98,7 +98,7 @@ function record(additions = {}) {
     currency: 'CNY',
     billDate: '2026-08-01',
     endBalance: 1234.56,
-    templateName: '中行-上海',
+    templateName: 'CITI-GB',
     generationMethod: BALANCE_SEED_GENERATION_METHODS.manual,
     updatedAt: NOW,
     ...additions
@@ -197,7 +197,7 @@ function settlementInput(overrides = {}) {
     sessionRevision: overrides.sessionRevision ?? 3,
     plan: overrides.plan || {
       storageRoot: overrides.storageRoot || '',
-      bankName: overrides.bankName || '中行',
+      bankName: overrides.bankName || 'CITI',
       records: sourceRecords,
       recordsEvidence: balanceSeedRecordsEvidence(sourceRecords),
       existingIndex,
@@ -222,13 +222,13 @@ test('legacy与atomic共享唯一serializer，字段/排序/中文生成方式/�
     record({ merchantId: 'B', currency: 'USD', billDate: '2026-08-02', endBalance: 2 }),
     record({ merchantId: 'A', currency: 'CNY', billDate: '2026-08-01', endBalance: 1 })
   ];
-  const filePath = writeBalanceSeedRecords(root, '中行', records);
+  const filePath = writeBalanceSeedRecords(root, 'CITI', records);
   const legacy = fs.readFileSync(filePath, 'utf8');
   assert.equal(legacy, serializeBalanceSeedRecords(records));
   assert.equal(legacy.endsWith('\n'), true);
   assert.deepEqual(JSON.parse(legacy).map((item) => item.merchantId), ['A', 'B']);
   assert.equal(JSON.parse(legacy)[0]['生成方式'], '人工录入');
-  assert.deepEqual(readBalanceSeedRecords(root, '中行'), [
+  assert.deepEqual(readBalanceSeedRecords(root, 'CITI'), [
     record({ merchantId: 'A', currency: 'CNY', billDate: '2026-08-01', endBalance: 1 }),
     record({ merchantId: 'B', currency: 'USD', billDate: '2026-08-02', endBalance: 2 })
   ]);
@@ -380,7 +380,7 @@ test('awaited admission后noop target漂移由final preimage复核fail closed', 
     now: () => new Date(NOW)
   });
   await assert.rejects(coordinator.settle(input), { code: 'MANUAL_BALANCE_PREIMAGE_STALE' });
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].endBalance, 9999);
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].endBalance, 9999);
   assert.deepEqual(h.readRepository.listOpenCriticalIntents(), []);
 });
 
@@ -392,7 +392,7 @@ test('canonical freshness gate拒绝stale plan并守恒并发新增seed record',
       await Promise.resolve();
       if (injected) return;
       injected = true;
-      writeBalanceSeedRecords(h.root, '中行', [
+      writeBalanceSeedRecords(h.root, 'CITI', [
         record({ endBalance: 10 }),
         record({
           merchantId: 'concurrent-account',
@@ -402,13 +402,13 @@ test('canonical freshness gate拒绝stale plan并守恒并发新增seed record',
       ]);
     }
   });
-  writeBalanceSeedRecords(h.root, '中行', [record({ endBalance: 10 })]);
+  writeBalanceSeedRecords(h.root, 'CITI', [record({ endBalance: 10 })]);
   const input = settlementInput({
     storageRoot: h.root,
     records: [record({ endBalance: 10 }), record({ endBalance: 20 })]
   });
   await assert.rejects(h.coordinator.settle(input), { code: 'MANUAL_BALANCE_PLAN_STALE' });
-  const records = readBalanceSeedRecords(h.root, '中行');
+  const records = readBalanceSeedRecords(h.root, 'CITI');
   assert.equal(records.length, 2);
   assert.equal(records.some((item) => item.merchantId === 'concurrent-account'), true);
   assert.equal(records.find((item) => item.merchantId !== 'concurrent-account').endBalance, 10);
@@ -434,7 +434,7 @@ test('updatedAt只在await admission与final preimage后按commit attempt时钟m
   const intent = h.readRepository.getCriticalIntentById(result.intentId);
   assert.equal(nowCalls, 1);
   assert.equal(intent.boundedEvidence.commitUpdatedAt, delayedNow);
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].updatedAt, delayedNow);
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].updatedAt, delayedNow);
 });
 
 test('async preCommit stale gate与persistent prepared request conflict均在no-op前fail closed', async (t) => {
@@ -509,7 +509,7 @@ test('non-noop只走Main-owned prepared/acked，durable post inspection后commit
   const intent = h.readRepository.getCriticalIntentById(result.intentId);
   assert.equal(intent.coordinationKind, 'main-owned-settlement');
   assert.equal(intent.state, 'closed');
-  assert.deepEqual(readBalanceSeedRecords(h.root, '中行'), expectedRecords(input));
+  assert.deepEqual(readBalanceSeedRecords(h.root, 'CITI'), expectedRecords(input));
   const events = h.readRepository.listRecoveryEvents(input.taskRunId);
   assert.deepEqual(events.filter((item) => item.nextState !== null).map((item) => item.nextState), [
     'prepared', 'acked', 'committed', 'closed'
@@ -520,8 +520,8 @@ test('non-noop只走Main-owned prepared/acked，durable post inspection后commit
 
 test('temp/rename前失败保持pre并以not-committed recovered关闭；可用新ordinal重试', async (t) => {
   const h = createHarness(t);
-  const target = getBalanceSeedFilePath(h.root, '中行');
-  writeBalanceSeedRecords(h.root, '中行', [record({ endBalance: 10 })]);
+  const target = getBalanceSeedFilePath(h.root, 'CITI');
+  writeBalanceSeedRecords(h.root, 'CITI', [record({ endBalance: 10 })]);
   const original = fs.readFileSync(target);
   const input = settlementInput({
     storageRoot: h.root,
@@ -549,7 +549,7 @@ test('temp/rename前失败保持pre并以not-committed recovered关闭；可用�
     records: [record({ endBalance: 10 }), record({ endBalance: 20 })]
   }));
   assert.equal(retry.status, 'committed');
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].endBalance, 20);
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].endBalance, 20);
 });
 
 test('directory fsync unsupported保持acked Intent并建立DURABILITY_BARRIER_UNAVAILABLE Hold', async (t) => {
@@ -565,7 +565,7 @@ test('directory fsync unsupported保持acked Intent并建立DURABILITY_BARRIER_U
   const holds = h.readRepository.listActiveRecoveryHolds();
   assert.equal(holds.length, 1);
   assert.equal(holds[0].reasonCode, 'DURABILITY_BARRIER_UNAVAILABLE');
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].endBalance, 1201);
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].endBalance, 1201);
 });
 
 test('active durability Hold经canonical gate阻止后续operation提交或覆盖target', async (t) => {
@@ -677,7 +677,7 @@ test('rename后的directory fsync error不能把exact post误报为durable commi
   assert.equal(h.readRepository.getCriticalIntentById(intentId).state, 'acked');
   assert.equal(h.readRepository.listActiveRecoveryHolds()[0].reasonCode,
     'DURABILITY_BARRIER_UNAVAILABLE');
-  assert.deepEqual(readBalanceSeedRecords(h.root, '中行'), expectedRecords(input));
+  assert.deepEqual(readBalanceSeedRecords(h.root, 'CITI'), expectedRecords(input));
 });
 
 test('target写入前parent-directory fsync error持久Hold且清理新目录，startup不得source-missing', async (t) => {
@@ -714,7 +714,7 @@ test('target写入前parent-directory fsync error持久Hold且清理新目录，
 
 test('Inspector重读target，exact post/pre/neither分别committed/not-committed/unknown且证据有界', async (t) => {
   const h = createHarness(t);
-  const alias = createManualBalanceTargetAlias('中行');
+  const alias = createManualBalanceTargetAlias('CITI');
   const target = h.resolveTargetPath(alias);
   const preBytes = Buffer.from(serializeBalanceSeedRecords([record({ endBalance: 10 })]));
   const postBytes = Buffer.from(serializeBalanceSeedRecords([record({ endBalance: 20 })]));
@@ -782,7 +782,7 @@ test('COMMIT后reply前crash已由canonical observation+Intent同事务收口，
   })), (error) => error === crash);
   const open = h.readRepository.listOpenCriticalIntents();
   assert.equal(open.length, 0);
-  const target = getBalanceSeedFilePath(h.root, '中行');
+  const target = getBalanceSeedFilePath(h.root, 'CITI');
   const committedBytes = fs.readFileSync(target);
 
   const inspectorRegistry = createInspectorRegistry();
@@ -829,7 +829,7 @@ test('rename/dir-fsync完成与canonical observation之间crash时startup仅unkn
   await assert.rejects(h.coordinator.settle(input), (error) => error === crash);
   const intent = h.readRepository.listOpenCriticalIntents()[0];
   assert.equal(intent.state, 'acked');
-  assert.deepEqual(readBalanceSeedRecords(h.root, '中行'), expectedRecords(input));
+  assert.deepEqual(readBalanceSeedRecords(h.root, 'CITI'), expectedRecords(input));
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const summary = await createStartupForHarness(h).scanAndRecover();
     assert.equal(summary.sourceCount, 1);
@@ -858,7 +858,7 @@ test('post-image neither/rename后异常进入Hold，后续自动settlement不�
   });
   assert.equal(h.readRepository.getCriticalIntentById(intentId).state, 'acked');
   assert.equal(h.readRepository.listActiveRecoveryHolds().length, 1);
-  assert.equal(fs.readFileSync(getBalanceSeedFilePath(h.root, '中行'), 'utf8'), '{"foreign":true}\n');
+  assert.equal(fs.readFileSync(getBalanceSeedFilePath(h.root, 'CITI'), 'utf8'), '{"foreign":true}\n');
 });
 
 test('hold与业务preCommit阻断均发生在prepared前，不留下Intent或文件写入', async (t) => {
@@ -938,13 +938,13 @@ test('settlement只接受同一legacy plan绑定并以commit-time updatedAt生�
     ...input,
     plan: {
       ...input.plan,
-      bankName: '工行'
+      bankName: 'DB'
     }
   }), { code: 'BALANCE_SEED_PLAN_BINDING_INVALID' });
   assert.deepEqual(h.readRepository.listRecoveryEvents(input.taskRunId), []);
 
   const result = await h.coordinator.settle(input);
-  const persisted = readBalanceSeedRecords(h.root, '中行');
+  const persisted = readBalanceSeedRecords(h.root, 'CITI');
   assert.equal(persisted[0].updatedAt, NOW);
   assert.equal(
     fs.readFileSync(h.resolveTargetPath(targetAlias(input)), 'utf8'),
@@ -954,8 +954,12 @@ test('settlement只接受同一legacy plan绑定并以commit-time updatedAt生�
   const intent = h.readRepository.getCriticalIntentById(result.intentId);
   assert.equal(intent.boundedEvidence.commitUpdatedAt, NOW);
   assert.equal(intent.boundedEvidence.planBindingHash.length, 64);
-  assert.equal(JSON.stringify(intent.boundedEvidence).includes('6222'), false,
-    'intent不得持久化原始账号');
+  // 按完整账号检查：只查前缀「6222」会被十六进制哈希里的巧合片段误伤。
+  const evidenceText = JSON.stringify(intent.boundedEvidence);
+  const rawAccount = record().merchantId;
+  for (const accountText of [rawAccount, rawAccount.replace(/\s+/g, '')]) {
+    assert.equal(evidenceText.includes(accountText), false, 'intent不得持久化原始账号');
+  }
 });
 
 test('async admission期间调用方篡改plan不能改变已绑定post-image', async (t) => {
@@ -980,8 +984,8 @@ test('async admission期间调用方篡改plan不能改变已绑定post-image', 
   const result = await coordinator.settle(input);
   assert.equal(result.status, 'committed');
   assert.equal(fs.readFileSync(h.resolveTargetPath(targetAlias(input)), 'utf8'), expected);
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].currency, 'CNY');
-  assert.equal(readBalanceSeedRecords(h.root, '中行')[0].endBalance, 1201);
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].currency, 'CNY');
+  assert.equal(readBalanceSeedRecords(h.root, 'CITI')[0].endBalance, 1201);
 });
 
 test('物理target alias可逆，Darwin同物理拼写共享scope，Windows名称不被identity改写', async (t) => {
@@ -1025,15 +1029,15 @@ test('物理target alias可逆，Darwin同物理拼写共享scope，Windows名�
     const first = settlementInput({
       storageRoot: h.root,
       bankName: composed,
-      records: [record({ templateName: `${composed}-上海`, endBalance: 10 })]
+      records: [record({ templateName: `${composed}-GB`, endBalance: 10 })]
     });
     const second = settlementInput({
       storageRoot: h.root,
       taskRunId: 'task-alias-second',
       bankName: decomposed,
       records: [
-        record({ templateName: `${composed}-上海`, endBalance: 10 }),
-        record({ templateName: `${decomposed}-上海`, endBalance: 20 })
+        record({ templateName: `${composed}-GB`, endBalance: 10 }),
+        record({ templateName: `${decomposed}-GB`, endBalance: 20 })
       ]
     });
     const firstResult = await h.coordinator.settle(first);
@@ -1058,7 +1062,7 @@ test('物理target alias可逆，Darwin同物理拼写共享scope，Windows名�
   const input = settlementInput({
     storageRoot: unsafe.root,
     bankName: 'straße',
-    records: [record({ templateName: 'straße-上海', endBalance: 20 })]
+    records: [record({ templateName: 'straße-GB', endBalance: 20 })]
   });
   const target = unsafe.resolveTargetPath(targetAlias(input));
   await assert.rejects(unsafe.coordinator.settle(input), {
@@ -1075,12 +1079,12 @@ test('startup binding不复制production policy authority且target alias不携�
   const recoveryBinding = manualBalanceRecoveryPolicy();
   assert.equal(Object.hasOwn(recoveryBinding, 'production'), false);
   assert.equal(recoveryBinding.commit.settlementKey, MANUAL_BALANCE_SETTLEMENT_KEY);
-  const alias = createManualBalanceTargetAlias('中行');
+  const alias = createManualBalanceTargetAlias('CITI');
   assert.equal(alias.includes('/'), false);
   assert.equal(alias.includes('6222'), false);
   assert.equal(
     resolveManualBalanceTargetAlias('/storage', alias),
-    path.join('/storage', 'balance-seeds', '中行.json')
+    path.join('/storage', 'balance-seeds', 'CITI.json')
   );
   assert.equal(
     createManualBalanceTargetAlias('A/B'),

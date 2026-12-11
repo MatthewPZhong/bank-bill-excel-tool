@@ -455,7 +455,8 @@ contextBridge.exposeInMainWorld('desktopApi', {
     previewHeaderUpdate: (templateId) => ipcRenderer.invoke('template:preview-header-update', templateId),
     updateHeaders: (payload) => ipcRenderer.invoke('template:update-headers', payload),
     saveFilenameFixedField: (payload) => ipcRenderer.invoke('template:save-filename-fixed-field', payload),
-    exportBundle: () => ipcRenderer.invoke('template:export-bundle'),
+    // v3.2.28：selection = { templateIds, channelIds }，导出所选渠道与模板；不传时导出全部
+    exportBundle: (selection) => ipcRenderer.invoke('template:export-bundle', selection),
     importBundle: () => ipcRenderer.invoke('template:import-bundle'),
     getAmountSplitRules: (templateId) => ipcRenderer.invoke('template:get-amount-split-rules', templateId),
     saveAmountSplitRules: (payload) => ipcRenderer.invoke('template:save-amount-split-rules', payload),
