@@ -409,3 +409,105 @@ test('v3.2.27：退款回填日期差额边界为超大整数时不阻断快照�
     legacySnapshot.close();
   }
 });
+
+test('v3.2.28：退款回填「根据特征值匹配」三键含过不了签名的值时不阻断快照，只改写坏值，引擎结论与主路径一致', () => {
+  const { runRound5RefundOrderBackfill } = require('../../../src/main-process/scenario-engines/r5-refund-order-backfill');
+  const refundScenario = (extra) => ({
+    id: 7,
+    category: 'builtin-fixed',
+    enabled: 1,
+    config: { funcCategory: 'platform-order', subCategory: 'refund-order-backfill', ...extra }
+  });
+  const snapshotConfig = (config) => {
+    const { provider } = providerHarness({ scenarios: [refundScenario(config)] });
+    const snapshot = provider.openRunSnapshot({ databasePath: '/tmp/fake.sqlite', bankRows: [{ Channel: 'JPM' }] });
+    try {
+      assert.equal(typeof snapshot.evidenceSignature, 'string');
+      return snapshot.scenarios[0].config;
+    } finally {
+      snapshot.close();
+    }
+  };
+  const engineOptions = (config) => ({
+    featureValueMatchEnabled: config.featureValueMatchEnabled === true,
+    featureValues: config.featureValues,
+    featureValueMatchRule: config.featureValueMatchRule
+  });
+  const feature = (partialStart) => ({
+    id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+    length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart
+  });
+  const rule = { depositField: 'CustomerRef', operator: '等于', featureValueId: '1' };
+
+  // 起始位写成 1e400（解析为 Infinity）：只改写该值（→ -1），其余结构保留；主路径与 worker 都按「起始位须为 1–200 的整数」告警。
+  const raw = { featureValueMatchEnabled: true, featureValues: [feature(JSON.parse('1e400'))], featureValueMatchRule: rule };
+  const signed = snapshotConfig(raw);
+  assert.deepEqual(signed.featureValues, [feature(-1)]);
+  assert.deepEqual(signed.featureValueMatchRule, rule);
+  const mainResult = runRound5RefundOrderBackfill([], [], [], engineOptions(raw));
+  const workerResult = runRound5RefundOrderBackfill([], [], [], engineOptions(signed));
+  assert.deepEqual(workerResult, mainResult);
+  assert.match(mainResult.warnings[0].message, /起始位须为 1–200 的整数/);
+
+  // 坏数值在文本字段：改写后仍是数值，两边都按「设置格式不正确」跳过（改写成文本会让 worker 得出不同结论，
+  //   如起始位 9、输入特征值 1e400：写成 8 个字符的 'Infinity' 会因不足 9 位被拒，写成空又会被当成没填）。
+  for (const bad of [{ sample: JSON.parse('1e400') }, { name: JSON.parse('10000000000000000') }]) {
+    const rawText = { featureValueMatchEnabled: true, featureValues: [{ ...feature(9), ...bad }], featureValueMatchRule: rule };
+    const mainText = runRound5RefundOrderBackfill([], [], [], engineOptions(rawText));
+    assert.deepEqual(runRound5RefundOrderBackfill([], [], [], engineOptions(snapshotConfig(rawText))), mainText);
+    assert.match(mainText.warnings[0].message, /设置格式不正确/, JSON.stringify(Object.keys(bad)));
+  }
+
+  // 开关为超大整数：改写为 -1；两边都视为未勾选。
+  const unsafeFlag = { featureValueMatchEnabled: JSON.parse('10000000000000000'), featureValues: [feature(3)], featureValueMatchRule: rule };
+  const signedFlag = snapshotConfig(unsafeFlag);
+  assert.equal(signedFlag.featureValueMatchEnabled, -1);
+  assert.deepEqual(runRound5RefundOrderBackfill([], [], [], engineOptions(signedFlag)),
+    runRound5RefundOrderBackfill([], [], [], engineOptions(unsafeFlag)));
+
+  // 含未配对代理项的文本改写为 -1（主路径把这类文本同样按格式不正确处理）；键名为 __proto__ 时仍保留为自有属性。
+  const oddRule = JSON.parse('{"depositField":"CustomerRef","operator":"\\ud800","featureValueId":"1","__proto__":{"x":1}}');
+  const signedOdd = snapshotConfig({ featureValueMatchEnabled: true, featureValues: [feature(3)], featureValueMatchRule: oddRule });
+  assert.equal(signedOdd.featureValueMatchRule.operator, -1);
+  assert.ok(Object.prototype.hasOwnProperty.call(signedOdd.featureValueMatchRule, '__proto__'));
+  assert.deepEqual(signedOdd.featureValueMatchRule.__proto__, { x: 1 });
+
+  // 不改写成替换字符：规则编号是未配对的 \ud800、库中另有编号为 U+FFFD 的特征值时，主路径选不中，worker 也不能选中它。
+  //   其余文本字段含未配对代理项时同样两边都按无效跳过。
+  const surrogateCases = [
+    { featureValues: [{ ...feature(5), id: '\uFFFD' }], featureValueMatchRule: JSON.parse('{"depositField":"CustomerRef","operator":"等于","featureValueId":"\\ud800"}') },
+    { featureValues: [{ ...feature(5), id: JSON.parse('"\\ud800"') }], featureValueMatchRule: JSON.parse('{"depositField":"CustomerRef","operator":"等于","featureValueId":"\\ud800"}') },
+    { featureValues: [{ ...feature(5), name: JSON.parse('"参考\\udc00"') }], featureValueMatchRule: rule },
+    { featureValues: [{ ...feature(5), sample: JSON.parse('"ABC\\ud800"') }], featureValueMatchRule: rule }
+  ];
+  const bankRows = [{ _rowId: 'b1', FundType: 'Ach Return', MerchantId: 'M1', Currency: 'USD', 'Credit Amount': '0', 'Debit Amount': '100',
+    Channel: 'CH', BillDate: '2026-07-16', ReconciliationId: 'RECON-b1', ChannelOrderNo: 'CO-b1', CustomerRef: '', 'Payment Detail': 'REF-ZQ7781' }];
+  const refundRows = [{ '流水号': 'R1', '状态': 'SUBMITTED', '银行大账号': 'M1', '币种': 'USD', '退款金额': '100', '银行打款流水号': 'PAY-1', valueDate: '2026-01-01' }];
+  const depositRows = [{ BizId: 'BIZ-1', ReconciliationId: 'PAY-1', ChannelOrderNo: '', CustomerRef: 'ZQ7781' }];
+  for (const extra of surrogateCases) {
+    const rawCase = { featureValueMatchEnabled: true, ...extra };
+    const mainCase = runRound5RefundOrderBackfill(bankRows, refundRows, depositRows, engineOptions(rawCase));
+    const workerCase = runRound5RefundOrderBackfill(bankRows, refundRows, depositRows, engineOptions(snapshotConfig(rawCase)));
+    assert.deepEqual(workerCase, mainCase);
+    assert.equal(mainCase.backfillRows.length, 0);
+    assert.equal(mainCase.warnings[0].code, 'refund-backfill-invalid-feature-value-match');
+  }
+
+  // 规则、特征值带名为 toJSON 的键（签名禁止）：worker 去掉该键，与主路径一样按有效配置命中，不把整条规则判为格式不正确。
+  const withToJson = { featureValueMatchEnabled: true,
+    featureValues: [JSON.parse(JSON.stringify({ ...feature(5), toJSON: { x: 1 } }))],
+    featureValueMatchRule: JSON.parse('{"depositField":"CustomerRef","operator":"等于","featureValueId":"1","toJSON":17}') };
+  const signedToJson = snapshotConfig(withToJson);
+  assert.equal(Object.prototype.hasOwnProperty.call(signedToJson.featureValueMatchRule, 'toJSON'), false);
+  const mainToJson = runRound5RefundOrderBackfill(bankRows, refundRows, depositRows, engineOptions(withToJson));
+  assert.equal(mainToJson.backfillRows.length, 1);
+  assert.deepEqual(runRound5RefundOrderBackfill(bankRows, refundRows, depositRows, engineOptions(signedToJson)), mainToJson);
+
+  // 能签名的值原样保留；老库缺键不补键。
+  const fine = { featureValueMatchEnabled: true, featureValues: [feature(3)], featureValueMatchRule: rule };
+  assert.deepEqual(snapshotConfig(fine), { funcCategory: 'platform-order', subCategory: 'refund-order-backfill', ...fine });
+  const legacy = snapshotConfig({});
+  for (const key of ['featureValueMatchEnabled', 'featureValues', 'featureValueMatchRule']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(legacy, key), false, `老库缺键不补键：${key}`);
+  }
+});

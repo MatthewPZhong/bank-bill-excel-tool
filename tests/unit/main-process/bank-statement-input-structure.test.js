@@ -92,19 +92,30 @@ test('识别：同一表保留内置与当前版本两条签名，不判为命�
   assert.equal(row['合并单号'], '合并-1');
 });
 
-test('场景引用的银行字段：C1 / C2 / 内置固定场景的字段键与 C3 银行侧；C3 网关侧与 C4 不计入', () => {
+test('场景引用的银行字段：C1 / C2 / 内置固定场景的字段键（含退款回填特征值的筛选字段）与 C3 银行侧；C3 网关侧与 C4 不计入', () => {
   const { bankFields } = collectScenarioReferences([
     { category: 'extract-recon-id', config: { conditions: [{ field: '合并单号', op: '包含', value: 'X' }],
       featureBlock: { searchFields: ['Payment Detail', '分类人'] }, extractByOtherField: { field: 'Remark-BU' } } },
     { category: 'offset-bill-mark', config: { billTypes: [{ field: 'FundType' }], reconFields: [{ leftField: 'CustomerRef', rightField: 'Datasource' }],
       markValue: { field: 'FundType' } } },
     { category: 'builtin-fixed', config: { requireBankZeroField: 'Credit Amount' } },
+    { category: 'builtin-fixed', config: { subCategory: 'refund-order-backfill', featureValueMatchEnabled: false,
+      featureValues: [{ id: '1', name: '参考号', sourceField: 'Extra Information', separator: 'partial', partialStart: 3 }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '等于', featureValueId: '1' } } },
     { category: 'gateway-recon-join', config: { reconFields: [{ gwField: 'Channel', bankField: '发生额绝对值' }, { gwField: 'x', bankField: 'tradeChannel' }],
       conditions: [{ side: '网关', field: 'Channel' }, { side: '银行', field: '地区' }], assign: { gwField: 'r', bankField: 'ReconciliationId' } } },
     { category: 'recon-id-fix', config: { billTypes: [{ side: 'main', conditions: [{ field: '回填方式' }] }] } }
   ]);
-  assert.deepEqual([...bankFields].sort(), ['CustomerRef', 'Credit Amount', 'Datasource', 'FundType', 'Payment Detail', 'ReconciliationId',
-    'Remark-BU', 'tradeChannel', '分类人', '合并单号', '地区'].sort());
+  assert.deepEqual([...bankFields].sort(), ['CustomerRef', 'Credit Amount', 'Datasource', 'Extra Information', 'FundType', 'Payment Detail',
+    'ReconciliationId', 'Remark-BU', 'tradeChannel', '分类人', '合并单号', '地区'].sort());
+
+  // 库被手改成含非函数 toString 的对象（转换会抛错）：忽略该值，不中止其余引用的收集（导入预检对所有模板都会收集）
+  const odd = collectScenarioReferences([
+    { category: 'builtin-fixed', config: { subCategory: 'refund-order-backfill',
+      featureValues: [{ id: '1', sourceField: { toString: 0 } }, { id: '2', sourceField: 'Payment Detail' }] } },
+    { category: 'gateway-recon-join', config: { assign: { gwField: 'r', bankField: { toString: 0 } }, reconFields: [{ gwField: 'x', bankField: 'CustomerRef' }] } }
+  ]);
+  assert.deepEqual([...odd.bankFields].sort(), ['CustomerRef', 'Payment Detail']);
 });
 
 function templates(t, scenarios = []) {

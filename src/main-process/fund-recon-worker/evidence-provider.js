@@ -88,20 +88,64 @@ function signableToleranceText(raw) {
   }
 }
 
-function normalizeUnsafeRefundS4Tolerance(scenario) {
+// v3.2.28：退款回填「根据特征值匹配」的三个键同理（界面只写布尔、1–200 的整数与普通文本，坏值只可能来自手改数据库）。
+//   值过不了校验时保留对象 / 数组结构，只改写坏值：超出安全整数范围的整数、非有限数与含未配对代理项的文本 → -1。
+//   改写后引擎与主路径得出相同的有效 / 无效结论：-1 仍是数值，在本功能任何字段都与原值同样无效（开关只认 true，
+//   起始位、特征长度、前几位英文须为 1–200 的整数，文本字段只认能写入 Excel 的字符串——主路径把含未配对代理项的文本
+//   同样按格式不正确处理，见 refund-feature-value.js configText）。不改写成替换字符：会与库中别的文本撞上（规则编号
+//   `\uD800` 改写后选中编号为 U+FFFD 的特征值，主路径则是选不中）。键名里的未配对代理项改为替换字符：引擎不认识的键
+//   改写后仍不认识。名为 toJSON 的键（签名禁止对象自带 toJSON）直接去掉：引擎不读这个键，去掉后结论不变；留着会让
+//   整个值回退成文本，worker 把有效的规则判为格式不正确。
+const REFUND_FEATURE_VALUE_CONFIG_KEYS = Object.freeze(['featureValueMatchEnabled', 'featureValues', 'featureValueMatchRule']);
+function signableConfigValue(raw) {
+  const unsafeNumber = (value) => typeof value === 'number'
+    && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)));
+  const walk = (value) => {
+    if (typeof value === 'string') return value.isWellFormed() ? value : -1;
+    if (typeof value === 'number') return unsafeNumber(value) ? -1 : value;
+    if (Array.isArray(value)) return value.map(walk);
+    if (value && typeof value === 'object') {
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        if (key === 'toJSON') continue;
+        // defineProperty：键为 "__proto__" 时也保留为自有属性（直接赋值会改原型）。
+        Object.defineProperty(out, key.toWellFormed(), {
+          value: walk(item), enumerable: true, writable: true, configurable: true
+        });
+      }
+      return out;
+    }
+    return value;
+  };
+  try {
+    const signable = walk(raw);
+    canonicalizeJson(signable);
+    return signable;
+  } catch (_error) {
+    return signableToleranceText(raw);
+  }
+}
+
+function normalizeUnsafeRefundBackfillConfig(scenario) {
   const config = scenario && scenario.config;
   if (!config || scenario.category !== 'builtin-fixed' || config.funcCategory !== 'platform-order'
     || config.subCategory !== 'refund-order-backfill') {
     return scenario;
   }
-  const raw = config.s4ToleranceDays;
-  if (raw === undefined) return scenario;
-  try {
-    canonicalizeJson(raw);
-    return scenario;
-  } catch (_error) {
-    return { ...scenario, config: { ...config, s4ToleranceDays: signableToleranceText(raw) } };
-  }
+  let next = null;
+  const rewrite = (key, toSignable) => {
+    const raw = config[key];
+    if (raw === undefined) return; // 缺键（老库）不补键
+    try {
+      canonicalizeJson(raw);
+    } catch (_error) {
+      next = next || { ...config };
+      next[key] = toSignable(raw);
+    }
+  };
+  rewrite('s4ToleranceDays', signableToleranceText);
+  for (const key of REFUND_FEATURE_VALUE_CONFIG_KEYS) rewrite(key, signableConfigValue);
+  return next ? { ...scenario, config: next } : scenario;
 }
 
 function enabledConsumerFlags(scenarios, fundTransferDatePolicy) {
@@ -208,7 +252,7 @@ function createFundReconEvidenceProvider(options = {}) {
       const enabled = allScenarios.filter((scenario) => scenario.enabled === 1 || scenario.enabled === true);
       const scenarios = enabled
         .filter((scenario) => !C4_CATEGORIES.includes(scenario.category))
-        .map(normalizeUnsafeRefundS4Tolerance);
+        .map(normalizeUnsafeRefundBackfillConfig);
       const resolution = resolveFundTransferDatePolicy(allScenarios);
       const flags = enabledConsumerFlags(scenarios, resolution.policy);
       const linkedMeta = linkedRepo === linkedTableRepository
