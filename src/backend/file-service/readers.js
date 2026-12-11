@@ -2734,7 +2734,11 @@ function markTextSourceCells(filePath, sheetName, sheet, range, specials, { stri
         //   excelTextConstant，余额校验不把解包后的文本当成公式；查重照旧按公式处理（值无法证明）
         const constant = CSV_EXCEL_TEXT_FORMULA.exec(raw.v.trim());
         const unwrapped = constant && typed && typed.v !== undefined && String(typed.v) === constant[1].replace(/""/g, '"');
-        specials.markCell(r, c, unwrapped ? { unknownValue: '公式', excelTextConstant: true } : { unknownValue: '公式' });
+        // formulaText：单元格原文（v3.2.28「发生额存在负数」按原文判定负数与 0：读取库会把 -$12,34 推断成 −1234、-$0.00 推断成 0）；
+        //   其他用途仍只看 unknownValue
+        specials.markCell(r, c, unwrapped
+          ? { unknownValue: '公式', excelTextConstant: true, formulaText: raw.v }
+          : { unknownValue: '公式', formulaText: raw.v });
         continue;
       }
       // 分隔符文本：读取库把引号字段内部的 CRLF 一律改成 LF（REF\r\nA 与 REF\nA 读成同一文本），含换行的单元格无法核对原文

@@ -1534,6 +1534,11 @@ const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
 //   statement-filename-account-recognition/spec.md）。开关存为映射行，没有规则。
 const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
 const FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION = '是';
+// v3.2.28：个性化映射设置「发生额存在负数」——勾选时，取自 Credit / Debit 映射字段的负数发生额转到对侧并去掉负号
+//   （spec changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.2；判定与转换见 normalizers.js
+//   convertNegativeAmountPair）。开关存为映射行，没有规则。
+const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
+const NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1578,7 +1583,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   再做一次账单）；未勾选时按上面的规则写 v5～v12。
 // v3.2.27：含「明细+余额账单」模板（条目 templateType 为 detail-balance，带 balanceCheckField）时写 v14，v3.2.26 及更早版本
 //   整包拒绝（旧版会忽略类型与校验字段，把它当成普通明细模板且不核对）；未用到时按上面的规则写 v5～v13。
-const SUPPORTED_BUNDLE_VERSION = 14;
+// v3.2.28：有模板勾选个性化映射设置「发生额存在负数」时写 v15，v3.2.27 及更早版本整包拒绝（旧版不认识这一映射行，
+//   规范映射时会丢掉它、当作未勾选，照旧去掉负号，静默输出反方向的发生额）；未勾选时按上面的规则写 v5～v14。
+const SUPPORTED_BUNDLE_VERSION = 15;
+const NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION = 15;
 const DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION = 14;
 const SINGLE_DATE_FILTER_BUNDLE_VERSION = 13;
 const FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION = 12;
@@ -1604,12 +1612,15 @@ const FILENAME_MAPPING_TEMPLATE_ID = '__FILENAME_MAPPING__';
 function isFilenameMappingMode(templateId) {
   return templateId === FILENAME_MAPPING_TEMPLATE_ID;
 }
+// v3.2.28：映射关系管理里这一组按名称字数排序（renderer/dialogs/configuration.js orderPersonalizedMappingFields），
+//   数组顺序不决定界面顺序
 const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
   AMOUNT_BASED_NAME_MAPPING_FIELD,
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
-  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
+  FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1633,6 +1644,7 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
   BILL_SPLIT_MERGE_ENABLED_OPTION,
   REUSE_MODULE_MAPPING_FIELD,
@@ -4220,9 +4232,76 @@ function expandBigAccountConfigurations(bigAccounts = []) {
   return normalizeMaintainedBigAccounts(bigAccounts);
 }
 
-function buildTemplateLibraryPayload() {
-  const templates = database.listTemplateBundleEntries().map((entry) => {
+// v3.2.28：模板管理【导出模板文件】按所选渠道与模板导出（spec changes/v3.2.28/feat/statement-negative-amount-template-export/
+//   spec.md §4.3、D6）。不传（undefined / null）时导出全部：同步模板库文件等调用方不变。
+//   templateIds：勾选的模板（渠道子模板、普通模板）；channelIds：整组勾选的渠道（含没有子模板的空渠道）。
+//   只认正整数 id，其他写法整体拒绝（不静默丢掉一部分后导出更少的模板）。
+function normalizeTemplateBundleExportSelection(selection) {
+  if (selection === undefined || selection === null) return null;
+  const invalid = () => new FileValidationError(
+    'TEMPLATE_BUNDLE_EXPORT_SELECTION_INVALID',
+    '导出范围无效，请重新打开导出窗口后再选择'
+  );
+  if (typeof selection !== 'object' || Array.isArray(selection)) throw invalid();
+  const readIds = (value) => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every((id) => Number.isSafeInteger(id) && id > 0)) throw invalid();
+    return Array.from(new Set(value));
+  };
+  return { templateIds: readIds(selection.templateIds), channelIds: readIds(selection.channelIds) };
+}
+
+function isEmptyTemplateBundleExportSelection(selection) {
+  return Boolean(selection) && !selection.templateIds.length && !selection.channelIds.length;
+}
+
+// v3.2.28：所选覆盖当前全部模板与渠道（界面默认全选时同样传所选 id）：按整库处理——可以保存到模板库文件，日志记「全部」
+//   （代码审查第 2 轮 P2）。界面列出的就是 listTemplates 与 listStatementChannels 的全部条目。只用于这两项判断：所选 id 照旧
+//   带到写文件时核对，选好之后被删除的照常报错，新增的不会被带进包（代码审查第 3 轮 P2）
+function isWholeTemplateLibrarySelection(selection) {
+  const templateIds = new Set(selection.templateIds);
+  const channelIds = new Set(selection.channelIds);
+  return database.listTemplates().every((template) => templateIds.has(Number(template.id)))
+    && database.listStatementChannels().every((channel) => channelIds.has(Number(channel.id)));
+}
+
+// v3.2.28：所选路径就是工具自动维护的模板库文件（templates/template-library.json）。部分导出不能存到这里：之后同步模板库
+//   （启动、保存模板等）会把它改写成全部模板，按原路径交接就会带出未选的渠道与账户映射（代码审查第 1 轮 P2）。
+//   按同一文件判断（大小写、符号链接、硬链接，见 toolbox-target-identity pathsAlias）；判断不了时按路径文字比较
+function createTemplateLibraryManagedPathError() {
+  return new FileValidationError(
+    'TEMPLATE_BUNDLE_EXPORT_MANAGED_PATH',
+    '这个位置是工具自动维护的模板库文件，之后会被改写成全部模板，不能保存所选的部分模板；请另选位置或文件名'
+  );
+}
+
+function isTemplateLibraryFilePath(filePath) {
+  const libraryPath = getTemplateLibraryFilePath();
+  try {
+    return pathsAlias(fs, filePath, libraryPath);
+  } catch (_error) {
+    const left = path.resolve(String(filePath));
+    const right = path.resolve(libraryPath);
+    return process.platform === 'darwin' || process.platform === 'win32'
+      ? left.toLowerCase() === right.toLowerCase()
+      : left === right;
+  }
+}
+
+// selection：normalizeTemplateBundleExportSelection 的结果；null 为全部。
+//   有选择时只带所选模板，渠道保留被整组勾选的与所选模板所属的（渠道账户映射与待处理冲突随渠道导出，
+//   对方导入时替换该渠道的账户映射与冲突，与整库导出相同）；包版本按所选模板计算。
+//   所选 id 已不存在时整体拒绝，不导出少了的包。
+function buildTemplateLibraryPayload(selection = null) {
+  const selectedTemplateIds = selection ? new Set(selection.templateIds) : null;
+  const foundTemplateIds = new Set();
+  const templates = [];
+  database.listTemplateBundleEntries().forEach((entry) => {
     const template = database.getTemplateByKey(entry.templateKey) || database.getTemplateByName(entry.name);
+    if (selectedTemplateIds) {
+      if (!template || !selectedTemplateIds.has(Number(template.id))) return;
+      foundTemplateIds.add(Number(template.id));
+    }
     if (template) {
       // v3.2.22：账号顺序固定已去掉，模板包不再带大账号解析模式（bigAccountMode）与记住的顺序（bigAccountOrderConfig）。
       // v1.5.1: 导出账户映射；v3.2.15：渠道子模板的账户映射在渠道层，条目不带。
@@ -4230,11 +4309,27 @@ function buildTemplateLibraryPayload() {
         entry.accountMappings = database.listAccountMappings({ templateId: template.id }).map(toBundleAccountMapping);
       }
     }
-    return entry;
+    templates.push(entry);
   });
 
+  const allChannels = database.listStatementChannels();
+  let includeChannel = () => true;
+  if (selection) {
+    const knownChannelIds = new Set(allChannels.map((channel) => Number(channel.id)));
+    if (selection.templateIds.some((id) => !foundTemplateIds.has(id))
+      || selection.channelIds.some((id) => !knownChannelIds.has(id))) {
+      throw new FileValidationError(
+        'TEMPLATE_BUNDLE_EXPORT_SELECTION_STALE',
+        '所选的渠道或模板已不存在，请重新打开导出窗口后再选择'
+      );
+    }
+    const selectedChannelIds = new Set(selection.channelIds);
+    const templateChannelNames = new Set(templates.map((entry) => entry.channelName).filter(Boolean));
+    includeChannel = (channel) => selectedChannelIds.has(Number(channel.id)) || templateChannelNames.has(channel.name);
+  }
+
   // v3.2.15（§5.3）：渠道列表（保留空渠道）、渠道账户映射与未处理的冲突。
-  const channels = database.listStatementChannels().map((channel) => {
+  const channels = allChannels.filter(includeChannel).map((channel) => {
     const conflictGroup = database.listStatementChannelAccountMappingConflicts(channel.id)[0];
     return {
       name: channel.name,
@@ -4242,6 +4337,9 @@ function buildTemplateLibraryPayload() {
       accountMappingConflicts: conflictGroup ? conflictGroup.conflicts : []
     };
   });
+  if (selection && !templates.length && !channels.length) {
+    throw new FileValidationError('TEMPLATE_BUNDLE_EXPORT_EMPTY_SELECTION', '请至少选择一个渠道或模板');
+  }
 
   return {
     bundleVersion: resolveTemplateBundleVersion(templates),
@@ -4257,6 +4355,10 @@ function buildTemplateLibraryPayload() {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // v3.2.28：发生额存在负数（v15，开关是映射行）
+  if (entries.some((entry) => isNegativeAmountConversionEnabled(entry && entry.mappings))) {
+    return NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION;
+  }
   // 明细+余额账单模板（v14）
   if (entries.some((entry) => normalizeTemplateType(entry && entry.templateType) === TEMPLATE_TYPES.detailBalance)) {
     return DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION;
@@ -4354,8 +4456,9 @@ function normalizeBundleAccountMappings(list) {
   })).filter((m) => m.bankAccountId);
 }
 
-function writeTemplateBundleFile(filePath) {
-  const payload = buildTemplateLibraryPayload();
+// selection（v3.2.28）：见 buildTemplateLibraryPayload；不传为全部
+function writeTemplateBundleFile(filePath, selection = null) {
+  const payload = buildTemplateLibraryPayload(selection);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   return payload;
@@ -4784,6 +4887,14 @@ function isFileNameAccountRecognitionEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
     normalizeCell(mapping && mapping.templateField) === FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION
+  ));
+}
+
+// v3.2.28：个性化映射设置「发生额存在负数」是否勾选（开关是映射行）
+function isNegativeAmountConversionEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
   ));
 }
 
@@ -9745,6 +9856,18 @@ function validateTemplateConfiguration({
       return;
     }
 
+    // v3.2.28：发生额存在负数（只有勾选状态，不引用源字段）
+    if (targetField === NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
+          ? NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
     if (targetField === BILL_SPLIT_MERGE_MAPPING_FIELD) {
       cleanedMappings.push({
         templateField: targetField,
@@ -11427,8 +11550,26 @@ function registerTemplateHandlers() {
     }
   });
 
+  // v3.2.28：selection 为所选渠道与模板（见 normalizeTemplateBundleExportSelection）；不传时导出全部。
+  //   范围无效或没有选择时在弹出保存窗口之前返回，不写文件。
   trackedIpcHandle('template:export-bundle', '生成网银账单', '模板管理', {
-    async prepare() {
+    async prepare(_event, selection) {
+      let exportSelection;
+      try {
+        exportSelection = normalizeTemplateBundleExportSelection(selection);
+      } catch (error) {
+        if (!(error instanceof FileValidationError)) throw error;
+        return { proceed: false, result: createPreflightErrorResult({ message: error.message, errorCode: error.code }) };
+      }
+      if (isEmptyTemplateBundleExportSelection(exportSelection)) {
+        return {
+          proceed: false,
+          result: createPreflightErrorResult({
+            message: '请至少选择一个渠道或模板',
+            errorCode: 'TEMPLATE_BUNDLE_EXPORT_EMPTY_SELECTION'
+          })
+        };
+      }
       const saveResult = await dialog.showSaveDialog(mainWindow, {
         defaultPath: 'template-library.json',
         filters: [
@@ -11442,8 +11583,16 @@ function registerTemplateHandlers() {
       if (saveResult.canceled || !saveResult.filePath) {
         return { proceed: false, result: { status: 'cancelled' } };
       }
+      if (exportSelection && !isWholeTemplateLibrarySelection(exportSelection) && isTemplateLibraryFilePath(saveResult.filePath)) {
+        const managedPathError = createTemplateLibraryManagedPathError();
+        return {
+          proceed: false,
+          result: createPreflightErrorResult({ message: managedPathError.message, errorCode: managedPathError.code })
+        };
+      }
       return {
         proceed: true,
+        selection: exportSelection,
         filePlan: {
           version: 1,
           allocation: 'eager',
@@ -11459,16 +11608,28 @@ function registerTemplateHandlers() {
     async execute(_event, prepared, taskContext) {
     try {
       const outputPath = taskContext.fileEvidence.filePlan.outputs[0].filePath;
-      writeTemplateBundleFile(outputPath);
+      const selection = prepared && prepared.selection ? prepared.selection : null;
+      // 保存窗口打开期间模板或渠道有增删时按此刻的库判断：所选已不覆盖全部（有新增）时按部分导出——不能存到模板库文件，
+      //   日志记「所选」；所选 id 已不存在时由 buildTemplateLibraryPayload 报错，不写文件
+      const wholeLibrary = !selection || isWholeTemplateLibrarySelection(selection);
+      if (!wholeLibrary && isTemplateLibraryFilePath(outputPath)) throw createTemplateLibraryManagedPathError();
+      const payload = writeTemplateBundleFile(outputPath, selection);
       await taskContext.settleArtifacts({
         files: taskContext.fileEvidence.filePlan.outputs
           .map((item) => ({ artifactKey: item.artifactKey }))
       });
       clearLastErrorReport();
+      // v3.2.28：只记范围、个数与包版本（模板名、渠道名可能就是账号，不写）
       appendActivityLogEntry({
         level: 'info',
         message: '导出模板文件成功',
-        details: [`导出路径：${outputPath}`]
+        details: [
+          `导出范围：${wholeLibrary ? '全部' : '所选渠道与模板'}`,
+          `模板数：${payload.templates.length}`,
+          `渠道数：${payload.channels.length}`,
+          `模板文件版本：${payload.bundleVersion}`,
+          `导出路径：${outputPath}`
+        ]
       });
       return {
         status: 'success',
@@ -11476,6 +11637,15 @@ function registerTemplateHandlers() {
         filePath: outputPath
       };
     } catch (error) {
+      // v3.2.28：所选渠道或模板在选择之后被删除等，包还没写出
+      if (error instanceof FileValidationError) {
+        return createErrorResult({
+          step: '导出模板文件',
+          message: error.message,
+          errorCode: error.code,
+          originalError: error
+        });
+      }
       return createErrorResult({
         step: '导出模板文件',
         message: '模板文件导出失败，请导出报错文件查看详情',
@@ -13050,7 +13220,9 @@ function buildStatementGenerationConfig({
     amountMappingRules: {
       signedAmountSourceField: mappingByTargetField[SIGNED_AMOUNT_MAPPING_FIELD],
       nameSourceField: mappingByTargetField[AMOUNT_BASED_NAME_MAPPING_FIELD],
-      accountSourceField: mappingByTargetField[AMOUNT_BASED_ACCOUNT_MAPPING_FIELD]
+      accountSourceField: mappingByTargetField[AMOUNT_BASED_ACCOUNT_MAPPING_FIELD],
+      // v3.2.28：个性化映射设置「发生额存在负数」——只在勾选时下发，未勾选时生成配置与此前逐字相同（配置戳不变）
+      ...(isNegativeAmountConversionEnabled(selectedMappings) ? { negativeAmountConversion: true } : {})
     },
     amountSplitByField: amountSplitByFieldConfig,
     billSplitMerge: billSplitMergeConfig,
@@ -14012,6 +14184,18 @@ function logSingleDateFilter(filteredEntries, { template = null, ...options } = 
 }
 
 const SINGLE_DATE_LOG_FAILED_MESSAGE = '去除旧日期明细的记录无法写入日志，未生成账单；请检查「文档/网银账单生成小助手/logs」能否写入后重新导入';
+
+// v3.2.28「发生额存在负数」：Billflow 任务按明细文件记下负数发生额转到对侧的源行数（界面导入在
+//   statement-generation.js buildImportResultFromGeneratedFiles 里记）。转换不去掉交易、明细照常输出，写不进日志不拦生成。
+function logAutomationNegativeAmountConversions(fileEntries) {
+  const lines = statementGenerationHelpers.buildNegativeAmountConversionLogLines(fileEntries, { fileLabel: '明细文件' });
+  if (!lines.length) return;
+  appendActivityLogEntry({
+    level: 'info',
+    message: 'Billflow 任务：发生额存在负数，负数发生额已转到对侧并去掉负号',
+    details: [`转换行数：${statementGenerationHelpers.countNegativeAmountConvertedRows(fileEntries)}`, ...lines]
+  });
+}
 
 function previewDuplicateRows(sourceEntries, prepared, templateName) {
   const entries = applySingleDateFilter(sourceEntries);
@@ -18084,6 +18268,8 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
         inputFilePaths: plan.selectionResult.filePaths,
         externalOutputJournal: outputJournal
       });
+      // v3.2.28「发生额存在负数」：任务没有人工确认，生成后按明细文件记下转换的源行数（同界面导入，只写序号、模板编号与行数）
+      logAutomationNegativeAmountConversions(entries);
       // 一组：交付该组明细，文件名用对外文件名（账号只留末 4 位）；多组：合并为一份汇总（文件名不含账号）
       let detail = null;
       if (generated.detailPaths.length === 1) {

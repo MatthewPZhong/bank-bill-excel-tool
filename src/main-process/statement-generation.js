@@ -20,6 +20,54 @@ const {
   normalizeCell: normalizeBillDateCell
 } = require('../backend/file-service/common');
 
+// v3.2.28「发生额存在负数」（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.2）：
+//   各文件把负数发生额转到对侧的源行数（rowMetas 的 negativeAmountConverted；拆分出的多行按源行计一次；
+//   去重、去除旧日期明细时 rowMetas 随行一起去掉，计的是留在明细里的行）。
+//   templateId：指定模板导入的条目没有 matchedTemplateId，用导入时的模板编号。
+//   inputFilePaths：本次所选文件（文件序号按它的顺序，见 resolveEntryInputIndexes）；不传时按条目顺序
+function collectNegativeAmountConversions(fileEntries, templateId = 0, { inputFilePaths } = {}) {
+  const entries = Array.isArray(fileEntries) ? fileEntries : [];
+  const inputIndexes = resolveEntryInputIndexes(entries, inputFilePaths);
+  return entries.map((entry, entryIndex) => {
+    const metas = entry && entry.detailRows && Array.isArray(entry.detailRows.rowMetas) ? entry.detailRows.rowMetas : [];
+    const rowNumbers = new Set(metas.filter((meta) => meta && meta.negativeAmountConverted === true)
+      .map((meta) => meta.sourceRowNumber));
+    const id = Number(entry && entry.matchedTemplateId || 0) || Number(templateId || 0);
+    return { fileIndex: inputIndexes[entryIndex], templateId: id > 0 ? id : 0, rowCount: rowNumbers.size };
+  }).filter((item) => item.rowCount > 0).sort((left, right) => left.fileIndex - right.fileIndex);
+}
+
+// 各条目在本次所选文件中的序号（从 0 起）。按文件名映射多个模板时条目按渠道 / 模板分组排列，序号仍按所选文件的顺序，与同次
+//   导入的其他记录（去除旧日期明细等按所选顺序编号）一致（代码审查第 1 轮 P2）。同一路径选了多次时按出现顺序依次对应；
+//   没有所选文件或对不上时按条目顺序
+function resolveEntryInputIndexes(entries, inputFilePaths) {
+  const positions = new Map();
+  (Array.isArray(inputFilePaths) ? inputFilePaths : [])
+    .map((filePath) => String(filePath || '').trim())
+    .filter((filePath) => filePath !== '')
+    .forEach((filePath, index) => {
+      const key = path.resolve(filePath);
+      if (!positions.has(key)) positions.set(key, []);
+      positions.get(key).push(index);
+    });
+  return entries.map((entry, index) => {
+    const queue = entry && entry.filePath ? positions.get(path.resolve(String(entry.filePath))) : null;
+    return queue && queue.length ? queue.shift() : index;
+  });
+}
+
+function countNegativeAmountConvertedRows(fileEntries) {
+  return collectNegativeAmountConversions(fileEntries).reduce((sum, item) => sum + item.rowCount, 0);
+}
+
+// 活动日志与 Billflow：不写文件名、金额与账号（文件名、模板名可能就是账号），只写文件序号、模板编号与行数。
+//   fileLabel：Billflow 任务里序号只数明细文件，写成「第 N 个明细文件」。inputFilePaths：见 collectNegativeAmountConversions
+function buildNegativeAmountConversionLogLines(fileEntries, { fileLabel = '文件', templateId = 0, inputFilePaths } = {}) {
+  return collectNegativeAmountConversions(fileEntries, templateId, { inputFilePaths }).map((item) => (
+    `第 ${item.fileIndex + 1} 个${fileLabel}${item.templateId ? `（模板编号 ${item.templateId}）` : ''}：${item.rowCount} 行`
+  ));
+}
+
 // 账单日期的必填口径（parseRequiredBillDates 与写出前的只读校验共用）：表头须有 BillDate 列；
 //   单元格为空时跳过，有值但无法解析时报错；整批没有任何有效日期时报错。
 function requireBillDateIndex(headerRow) {
@@ -972,6 +1020,17 @@ function createStatementGenerationHelpers(deps) {
     return result;
   }
 
+  // v3.2.28「发生额存在负数」：按文件记下负数发生额转到对侧的源行数；没有转换时不记
+  function logNegativeAmountConversions(fileEntries, options = {}) {
+    const lines = buildNegativeAmountConversionLogLines(fileEntries, options);
+    if (!lines.length || typeof appendActivityLogEntry !== 'function') return;
+    appendActivityLogEntry({
+      level: 'info',
+      message: '发生额存在负数：负数发生额已转到对侧并去掉负号',
+      details: [`转换行数：${countNegativeAmountConvertedRows(fileEntries)}`, ...lines]
+    });
+  }
+
   function buildImportResultFromGeneratedFiles({
     generatedFiles,
     templateId,
@@ -979,6 +1038,13 @@ function createStatementGenerationHelpers(deps) {
     inputFilePath,
     inputFilePaths
   }) {
+    // v3.2.28「发生额存在负数」：导入时（generatedFiles 带 fileEntries）记下转换的行数，成功、提示与等待余额处理的结果都记；
+    //   补录余额后重新生成不带 fileEntries，转换已在导入时记过，不重复记。文件序号按所选文件的顺序
+    const selectedFilePaths = inputFilePaths || inputFilePath;
+    logNegativeAmountConversions(generatedFiles.fileEntries, {
+      templateId,
+      inputFilePaths: Array.isArray(selectedFilePaths) ? selectedFilePaths : (selectedFilePaths ? [selectedFilePaths] : [])
+    });
     // 补录余额后重新生成时 generatedFiles 不带 fileEntries，由调用方按会话条目算好传入 duplicateDroppedRowCount
     const duplicateDroppedRowCount = Number.isInteger(generatedFiles.duplicateDroppedRowCount)
       ? generatedFiles.duplicateDroppedRowCount
@@ -1328,6 +1394,7 @@ function createStatementGenerationHelpers(deps) {
     attachCrossSheetBackfillSkipped,
     attachDuplicateDropped,
     buildImportResultFromGeneratedFiles,
+    buildNegativeAmountConversionLogLines,
     buildPreparedBatchFromStatementSession,
     buildPreparedStatementBatchFromEntries,
     buildPreparedStatementBatchFromFilePaths,
@@ -1338,6 +1405,7 @@ function createStatementGenerationHelpers(deps) {
     countDuplicateDroppedRows,
     countSingleDateDroppedRows,
     countDuplicateUncheckedRows,
+    countNegativeAmountConvertedRows,
     createGenerationContext,
     extractManualBalancePromptWarning,
     extractBalanceGapConfirmGaps,
@@ -1353,6 +1421,8 @@ function createStatementGenerationHelpers(deps) {
 
 module.exports = {
   balanceAccountKey,
+  buildNegativeAmountConversionLogLines,
+  countNegativeAmountConvertedRows,
   createStatementGenerationHelpers,
   noValidBillDateError,
   parseRequiredBillDateCell,
