@@ -106,6 +106,7 @@ const OOXML_ERROR_VALUES = new Set([
 const EXCEL_FORMULA_MAX_UTF16_UNITS = 8192;
 // 快路径只接管短文本；更长的缓存值交回逐事件路径，保证分段计长与报错 context 不变。
 const FAST_CELL_TEXT_MAX = 4096;
+const FAST_PRESERVE_SPACE = ' xml:space="preserve">';
 const MAX_LEXICAL_CELL_XML_UTF16_UNITS = 16 * 1024 * 1024;
 
 class ToolboxXlsxFormatError extends Error {
@@ -1124,15 +1125,43 @@ async function scanXlsxSheet(options = {}) {
     }
   }
 
-  // 单元格快路径：只认 `<c r s t/>` 与 `<c r s t><v>文本</v></c>` 两种形态（属性仅限精确小写的
-  // r/s/t、各至多一次、值为 ASCII 字母数字；文本不含 `<`、`&` 且不超过 FAST_CELL_TEXT_MAX）。
-  // 这些形态在逐事件路径上只会触发 beginCell → beginValue → appendValueText → finalizeCell，
+  // `</t>`：还原 _xHHHH_ 转义并累计到单元格的内联文本（父元素与命名空间已由调用方保证）。
+  function appendInlineText(rawText) {
+    try {
+      const decodedText = decodeExcelStXstring(rawText);
+      currentCell.inlineSemanticLength += decodedText.length;
+      if (currentCell.inlineSemanticLength > EXCEL_CELL_TEXT_MAX_UTF16_UNITS) {
+        throw new Error(
+          `内联字符串超过 ${EXCEL_CELL_TEXT_MAX_UTF16_UNITS} 个 UTF-16 code unit`
+        );
+      }
+      currentCell.inlineText += decodedText;
+    } catch (error) {
+      throw new ToolboxXlsxFormatError(
+        '内联字符串包含无效的 ST_Xstring/UTF-16 文本',
+        {
+          sourceFile,
+          sheetName,
+          rowIndex: currentRow && currentRow.rowIndex,
+          columnIndex: currentCell.columnIndex,
+          cause: error.message
+        }
+      );
+    }
+  }
+
+  // 单元格快路径：只认下列形态（属性仅限精确小写的 r/s/t、各至多一次、值为 ASCII 字母数字；
+  // 文本不含 `<`、`&` 且不超过 FAST_CELL_TEXT_MAX）：
+  //   `<c r s t/>`、`<c r s t><v>文本</v></c>`、
+  //   `<c r s t="inlineStr"><is><t>文本</t></is></c>`（<t> 可带 xml:space="preserve"）。
+  // 这些形态在逐事件路径上只会触发 beginCell →（beginValue → appendValueText 或 appendInlineText）→ finalizeCell，
   // 大小写、命名空间、父子结构校验必然通过；其他任何形态或状态都返回 -1 交回通用路径。
   let fastNamespaceScope = null;
   let fastReference;
   let fastStyle;
   let fastType;
   let fastText = null;
+  let fastTextInline = false;
 
   // 无前缀元素的 URI 取法与分词器 _emitOpenTag 一致；同一作用域对象的结果不变，按身份缓存。
   function fastNamespaceAllowed(nsScope) {
@@ -1302,22 +1331,34 @@ async function scanXlsxSheet(options = {}) {
         fastPathHooks.openTagName = null;
         return index + 2;
       }
-      if (code !== 62 || buf.charCodeAt(index + 1) !== 60 || buf.charCodeAt(index + 2) !== 118 ||
-          buf.charCodeAt(index + 3) !== 62) {
-        return -1;
+      if (code !== 62 || buf.charCodeAt(index + 1) !== 60) return -1;
+      const bodyStart = index + 1;
+      const lead = buf.charCodeAt(bodyStart + 1);
+      let textStart;
+      let closing;
+      if (lead === 118) {
+        if (buf.charCodeAt(bodyStart + 2) !== 62) return -1;
+        textStart = bodyStart + 3;
+        closing = '</v></c>';
+      } else {
+        if (lead !== 105 || type !== 'inlineStr' || !buf.startsWith('<is><t', bodyStart)) return -1;
+        if (buf.charCodeAt(bodyStart + 6) === 62) textStart = bodyStart + 7;
+        else if (buf.startsWith(FAST_PRESERVE_SPACE, bodyStart + 6)) textStart = bodyStart + 6 + FAST_PRESERVE_SPACE.length;
+        else return -1;
+        closing = '</t></is></c>';
       }
-      const textStart = index + 4;
       const textEnd = buf.indexOf('<', textStart);
-      if (textEnd < 0 || textEnd - textStart > FAST_CELL_TEXT_MAX || !buf.startsWith('</v></c>', textEnd)) return -1;
+      if (textEnd < 0 || textEnd - textStart > FAST_CELL_TEXT_MAX || !buf.startsWith(closing, textEnd)) return -1;
       const text = buf.slice(textStart, textEnd);
       if (text.indexOf('&') >= 0) return -1;
       fastReference = reference;
       fastStyle = style;
       fastType = type;
       fastText = text;
-      fastPathHooks.lastTagStart = textEnd + 4;
+      fastTextInline = lead === 105;
+      fastPathHooks.lastTagStart = textEnd + closing.length - 4;
       fastPathHooks.openTagName = null;
-      return textEnd + 8;
+      return textEnd + closing.length;
     }
   }
 
@@ -1332,7 +1373,12 @@ async function scanXlsxSheet(options = {}) {
 
   function applyFastCell() {
     beginCell(fastReference, fastStyle, fastType, fastText === null);
-    if (fastText !== null) {
+    if (fastText !== null && fastTextInline) {
+      currentCell.inlineStringSeen = true;
+      currentCell.inlineStringMode = 'plain';
+      currentCell.plainInlineTextSeen = true;
+      appendInlineText(fastText);
+    } else if (fastText !== null) {
       beginValue();
       if (fastText !== '') appendValueText(fastText);
       collectingValue = false;
@@ -1728,29 +1774,7 @@ async function scanXlsxSheet(options = {}) {
     if (name === 'v') collectingValue = false;
     else if (name === 'f') collectingFormula = false;
     else if (name === 't') {
-      if (collectingInlineText && currentCell) {
-        try {
-          const decodedText = decodeExcelStXstring(currentInlineText);
-          currentCell.inlineSemanticLength += decodedText.length;
-          if (currentCell.inlineSemanticLength > EXCEL_CELL_TEXT_MAX_UTF16_UNITS) {
-            throw new Error(
-              `内联字符串超过 ${EXCEL_CELL_TEXT_MAX_UTF16_UNITS} 个 UTF-16 code unit`
-            );
-          }
-          currentCell.inlineText += decodedText;
-        } catch (error) {
-          throw new ToolboxXlsxFormatError(
-            '内联字符串包含无效的 ST_Xstring/UTF-16 文本',
-            {
-              sourceFile,
-              sheetName,
-              rowIndex: currentRow && currentRow.rowIndex,
-              columnIndex: currentCell.columnIndex,
-              cause: error.message
-            }
-          );
-        }
-      }
+      if (collectingInlineText && currentCell) appendInlineText(currentInlineText);
       currentInlineText = '';
       collectingInlineText = false;
     }

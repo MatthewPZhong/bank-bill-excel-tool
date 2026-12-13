@@ -469,6 +469,11 @@ class AdaptiveSharedStringsProvider {
     if (!Number.isSafeInteger(index) || index < 0 || index >= this.count) return undefined;
     if (this.mode === 'memory') return this.values[index];
     const directCache = this.directReadCacheBytes !== undefined;
+    if (directCache && index >= this.windowFirst && index < this.windowFirst + this.windowCount) {
+      // 窗口里的值从不进随机读缓存，先看窗口可省去两次注定落空的查找。
+      this.cacheMisses += 1;
+      return this._readWindowed(index);
+    }
     const cached = directCache ? this._recallDirect(index) : this.cache.get(index);
     if (cached !== undefined && directCache) {
       this.cacheHits += 1;

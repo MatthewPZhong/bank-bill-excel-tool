@@ -66,7 +66,7 @@ function comparablePlan(value) {
 const cellsOf = (values) => values.map((value, columnIndex) => {
   if (value === null) return { columnIndex, cellType: 'blank' };
   if (typeof value === 'number') return { columnIndex, cellType: 'number', rawLexicalValue: String(value), decodedSemanticValue: value };
-  return { columnIndex, cellType: 'string', decodedSemanticValue: value };
+  return { columnIndex, cellType: 'text', decodedSemanticValue: value };
 });
 
 test('表头预筛只跳过一定不是表头的行：内置结构、用户结构和极短结构下都与逐行识别一致', () => {
