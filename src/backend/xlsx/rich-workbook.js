@@ -62,10 +62,12 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
       stylesXml: styles ? await metadata(styles, 'styles.xml', limits.styles) : '',
       themeXml: theme ? await metadata(theme, 'theme', limits.theme) : '',
       requireStylesXml: !!styles, requireThemeXml: !!theme });
-    sharedStrings = await loadSharedStringsProvider(zip, related('sharedStrings', 'xl/sharedStrings.xml'), {
+    const sharedStringsEntry = related('sharedStrings', 'xl/sharedStrings.xml');
+    sharedStrings = await loadSharedStringsProvider(zip, sharedStringsEntry, {
       sourceFile, tempRoot: options.sstTempRoot ?? path.join(os.tmpdir(), `rich-xlsx-sst-${randomUUID()}`),
       memoryBudgetBytes: options.memoryBudgetBytes,
       lruMaxEntries: options.lruMaxEntries, cacheMaxBytes: options.cacheMaxBytes,
+      directReadCacheBytes: options.directReadCacheBytes,
       strictClose: true, cancelToken: options.cancelToken
     });
     let scanning = false;
@@ -79,6 +81,7 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
       finally { scanning = false; }
     }
     return Object.freeze({ sheet, sheets: Object.freeze(sheets), date1904: workbook.date1904, sharedStrings, close,
+      sharedStringsEntryPath: sharedStringsEntry ? sharedStringsEntry.fileName : null,
       getCellStyle(cell) {
         if (cell?.effectiveStyleRef?.sourceRegistryId !== registry.registry.sourceRegistryId) throw invalid('单元格样式不属于当前工作簿');
         return registry.registry.get(cell.effectiveStyleRef.styleRef);
