@@ -130,6 +130,7 @@
 | D4 | 把两个通道加进 `ipcOwnsAdmission` | 申请前撤下自己的活动登记 | 通道内除了导入还有归档、校验等步骤，整条通道免登记会让这些步骤不受观察 |
 | D5 | 申请只等极短时间 | 到下一轮事件循环还没启动就撤回 | 很短的定时器可能提前不到 1 毫秒触发，申请会滞留到资源管理器下一次复查 |
 | D6 | 内联快速解析顺带处理空单元格 | 只处理计划里的文字形态 | 空单元格写法加快路径后只快 4%，不值得多一段代码 |
+| D7 | 更新 `production-memory-qualification.js`、`shared-xlsx-boundary.js`、`carrier-inventory.json` | 没有改 | 前一个只核对已写进清单的档位，登记 VCC 档位时再改；后两个没有新增读取载体，现有断言不变 |
 
 ### 5.2 实施中发现的问题
 
@@ -188,7 +189,15 @@
 
 ### 6.6 自动检查
 
-<!-- CHECKS -->
+2026-12-13 在 `ff17a404` 上运行 `npm run release-check`（本机 macOS），退出码 0：
+
+| 检查 | 结果 |
+|---|---|
+| `lint`、`check:architecture`、`smoke` | 通过；架构检查解析 681/681 个文件，对比 719 个历史提交 |
+| `test:unit` | 11031 项：通过 11027，按条件跳过 4（其中 3 项只在 Windows 运行），失败 0 |
+| `test:integration` | 108 个脚本、4702 项全部通过；新增 `vcc-financial-op-import-admission.js` 48 项、`vcc-financial-op-memory-acceptance.js` 14 项 |
+
+没有在 Windows 上运行过：没有推送，Windows CI 未执行；验收包只在 macOS 上用同版本 Electron 跑通，`start.cmd` 没有实际执行过。
 
 ## 七、对账专项核对
 

@@ -64,6 +64,17 @@ node scripts/verify-vcc-import-memory-profiles.js --month 2026-11 --dir <放原�
 
 「没有验收到」表示这个档位没跑到（例如当时可用内存不够、文件数不足），不算通过，需要补跑。
 
+## 压缩包怎么做
+
+| 内容 | 说明 |
+|---|---|
+| `runtime/` | Electron 官方 win32-x64 包，版本与 `package-lock.json` 相同 |
+| `app/` | `package.json`、`package-lock.json`、`src/`、`assets/`、`scripts/verify-vcc-import-memory-profiles.js`、`scripts/lib/vcc-import-acceptance.js`，以及从 `dependencies` 逐层收集的生产依赖 |
+| `start.cmd` | GBK 编码、CRLF 换行；先读账期和文件夹，再切到 UTF-8，设 `ELECTRON_RUN_AS_NODE=1` 后运行脚本 |
+| `README.txt` | 带 BOM 的 UTF-8 使用说明 |
+
+文件名要带 UTF-8 标记（`assets/` 里有中文文件名）。做好后先在项目外解压运行一次，确认没有缺依赖。
+
 ## 验收之后
 
 确认通过后告诉我，我再把通过的档位写进 `memory-qualification.json`，每个档位单独记录本次确认的日期和版本。只要档位的额度有改动，摘要就会变化，需要重新验收。
