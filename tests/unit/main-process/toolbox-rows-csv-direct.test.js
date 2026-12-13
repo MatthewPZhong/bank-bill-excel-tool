@@ -1,6 +1,8 @@
 'use strict';
 
 // 按行拆分的 CSV 直通路径：与缓存路径逐份对照输出，核对边界、失败语义与回退条件。
+// 须最先加载：资源检查不读本机真实空闲内存
+require('../../helpers/controlled-free-memory');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');

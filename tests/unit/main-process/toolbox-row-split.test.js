@@ -1,5 +1,7 @@
 'use strict';
 
+// 须最先加载：资源检查不读本机真实空闲内存
+const { withFreeMemory } = require('../../helpers/controlled-free-memory');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -8,6 +10,7 @@ const crypto = require('node:crypto');
 const test = require('node:test');
 const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
+const { Worker } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const { sourceSnapshotFromStat } = require('../../../src/main-process/archive-center/source-snapshot');
 const { normalizeFilePlanV1 } = require('../../../src/main-process/archive-center/file-plan');
@@ -112,6 +115,26 @@ test('样式 LRU 多次淘汰后从 SQLite 重载保持一致，缓存始终受�
     assert.ok(reader.styleCacheStats().peakStyleCacheBytes <= 4096);
   } finally { reader.close(); }
   assert.equal(reader.styleCacheStats().styleCacheBytes, 0);
+});
+
+test('空闲内存由用例控制，本进程与 Worker 读到同一个值；低于安全余量时缓存仍按内存保护停止', async (t) => {
+  const directory = fixture(t), source = path.join(directory, 'input.csv');
+  fs.writeFileSync(source, 'A\n1\n');
+  const freeMemoryInWorker = () => new Promise((resolve, reject) => {
+    const worker = new Worker("require('node:worker_threads').parentPort.postMessage(require('node:os').freemem())", { eval: true });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+  });
+  const seal = () => createSealedCache(directInput(makePlan(directory, source, 1, 1)).plan, null, undefined, undefined, profile('rows-generation', 'normal'));
+  const reserveBytes = profile('rows-generation', 'normal').systemReserveBytes / 4;
+  await withFreeMemory(reserveBytes - 1, async () => {
+    assert.equal(await freeMemoryInWorker(), reserveBytes - 1);
+    await assert.rejects(seal(), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' });
+  });
+  await withFreeMemory(reserveBytes, async () => {
+    assert.equal(await freeMemoryInWorker(), reserveBytes);
+    assert.ok((await seal()).seal);
+  });
 });
 
 test('严格行数和安全整数边界；1001 份在分配路径前拒绝', () => {

@@ -70,11 +70,23 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         templates: { async list() { ai.calls.push(['templates.list']); return ai.clone(ai.templates); } },
         statementChannels: { async list() { ai.calls.push(['channels.list']); return ai.clone(ai.channels); } }
       };
-      // AI助手 接口替身；提醒的停留时长（3000ms）缩到 150ms，免得用例空等
+      // AI助手 接口替身；提醒的停留计时（3000ms）不走真实时间，由用例调 ai.elapseLinger() 到期。
+      //   不能只把它缩短：用例要隔一到两次 executeJavaScript 往返才读提醒，机器卡顿超过缩短后的时长就读到空。
       ai.as = ${JSON.stringify(assistant ? { ...ASSISTANT_DEFAULTS, ...assistant } : null)};
       if (ai.as) {
         const realSetTimeout = window.setTimeout.bind(window);
-        window.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay === 3000 ? 150 : delay, ...rest);
+        const realClearTimeout = window.clearTimeout.bind(window);
+        ai.lingers = new Map();
+        let lingerSeq = 0;
+        window.setTimeout = (callback, delay, ...rest) => {
+          if (delay !== 3000) return realSetTimeout(callback, delay, ...rest);
+          const id = 'linger-' + (lingerSeq += 1);
+          ai.lingers.set(id, callback);
+          return id;
+        };
+        window.clearTimeout = (id) => { if (!ai.lingers.delete(id)) realClearTimeout(id); };
+        // 让正在计时的提醒全部到期，返回到期的个数
+        ai.elapseLinger = () => { const due = [...ai.lingers.values()]; ai.lingers.clear(); due.forEach((callback) => callback()); return due.length; };
         ai.asModels = ${JSON.stringify(models)};
         ai.asResults = { getSettings: [], setEnabled: [], saveSettings: [], setGatewayKey: [], newSession: [] };
         ai.keyBaseUrls = [];
@@ -482,14 +494,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     // 鼠标不在框上：自动消失
     await js('ai.asCommit("idleSeconds", "abc"); void 0;');
     assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
-    await waitFor('ai.asBubble("idleSeconds") === ""', '提醒自动消失');
+    assert.equal(await js('ai.elapseLinger()'), 1, '鼠标不在框上：提醒已开始计时');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '', '提醒自动消失');
     assert.equal(await js('ai.asField("idleSeconds").value'), '', '提醒消失后仍为空白');
     // 鼠标停在框上：不消失；移开后消失
     await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseenter')); ai.asCommit("idleSeconds", "xyz"); void 0;`);
-    await js('new Promise((resolve) => setTimeout(resolve, 400))');
+    assert.equal(await js('ai.elapseLinger()'), 0, '鼠标停在框上：不计时');
     assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
     await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseleave')); void 0;`);
-    await waitFor('ai.asBubble("idleSeconds") === ""', '移开后消失');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数', '移开后先保留一会儿');
+    assert.equal(await js('ai.elapseLinger()'), 1, '移开后开始计时');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '', '移开后消失');
     // 重新输入：立即消失
     await js('ai.asCommit("idleSeconds", "abc"); void 0;');
     await js(`ai.asField("idleSeconds").value = '3'; ai.asField("idleSeconds").dispatchEvent(new Event('input', { bubbles: true })); void 0;`);
