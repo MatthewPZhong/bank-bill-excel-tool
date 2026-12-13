@@ -20,6 +20,20 @@
 
 ## 未实施
 
+### B266（P3 · 已知问题）单测 `archive-storage-root-migration` 的「迁移发出 done 后收尾期间快照仍为 done；下一次迁移首个进度发出前报告准备中」在 Windows 偶发「应已进入等待在途存档操作」
+
+- **来源**：2026-12-11 v3.2.28 发布流程（run 48834295413 第 1 次，`55aa9b0e`）的 `release-check`：单测 10929 项，通过 10873、失败 1、跳过 55，集成、打包与发布步骤因此没有执行。同一代码树的单测在 PR #271 两个 head 与 main 的 Windows CI 上都通过；v3.2.27 以来存档中心的实现与该用例没有改动。记录见 `changes/v3.2.28/release.md`「合并、标签与发布」
+- **影响**：用例最多让出 200 次 `setImmediate` 等第二次迁移走到 `waitForArchiveOperations`，按次数而不是按时间等待：本机只需 6–8 次，200 次合计约 2.5 ms。推测 Windows runner 上迁移前的文件检查慢于这个窗口时断言失败（断言没有区分「还没走到」与「第二次迁移提前返回失败」，日志不能证实）。同文件约 450 行有同样的等待写法。发布流程随之失败（同类：B245、B246、B264、B265）
+- **关闭条件**：两处改为按时间上限等待，且迁移提前返回时直接报出其结果；之后 Windows 上多次运行不再复现
+- **目标版本**：未定
+
+### B265（P3 · 已知问题）集成 `renderer-lifecycle` 的「AI助手：数字框点框外即保存；非数字或越界时清空并弹出红色提醒，已保存的值不变」在 Windows CI 偶发读到红色提醒为空
+
+- **来源**：2026-12-11 v3.2.28 合并后 main 的 CI（`55aa9b0e`，run 48740618705 第 1 次）：集成 1/2 分片中 `renderer-lifecycle` 666/667，该用例第一个输入「abc」时输入框已清空，但 `ai.asBubble("idleSeconds")` 读到 `''`（应为「请输入 5–600 的整数」），`smoke-test` 汇总随之失败、`build` 跳过。同一代码树在 PR #271 两个 head（`c7cdb7b0`、`31c3d3a0`）上各 11 项全部通过；只重跑失败的作业（第 2 次）全部通过。记录见 `changes/v3.2.28/release.md`「合并、标签与发布」
+- **影响**：`src/renderer/dialogs/ai-settings.js` 在 `change` 里同步显示提醒，鼠标不在框上时 `ASSISTANT_BUBBLE_LINGER_MS`（3000 ms）后自动隐藏；用例在 `asCommit` 之后隔两次 `executeJavaScript` 往返才读提醒。该脚本在 Windows runner 上用时约 150 s（本机约 114 s），推测渲染进程卡顿超过 3 s 时提醒已自动隐藏（CI 日志没有逐步时间，未证实）。与产品行为无关；CI 随之失败、需人工判断后重跑（同类：B264、B245、B246）
+- **关闭条件**：用例读提醒前不依赖 3 s 窗口（如测试里注入更长的停留时间、先模拟鼠标停在框上，或在 `change` 同一次执行里取提醒文本），之后 Windows CI 多次运行不再复现
+- **目标版本**：未定
+
 ### B264（P3 · 已知问题）集成 `renderer-lifecycle` 的「导入模板命名弹框：右下角取消 / 确认，确认为蓝色主按钮，100% 与 150% 不溢出」在本机偶发 `confirmBlue: false`
 
 - **来源**：2026-12-10 `release/v3.2.28` 第三次 `npm run release-check`（`0d5d9d4e`，记录见 `changes/v3.2.28/release.md`「发版 → 验证（发版候选）」）：单测全部通过，集成 106 个脚本中只有该用例失败；单独复跑 `scripts/integration/renderer-lifecycle.js` 两次，一次同样失败、一次通过。失败都在缩放到 150% 之后的那次测量（`scripts/renderer-lifecycle/fixtures/configuration-dialogs.js` 约 427–429 行），100% 的测量通过。`ce8e660c` 以来没有改动渲染层、样式与该脚本，同样内容在第一次 `release-check` 中通过
