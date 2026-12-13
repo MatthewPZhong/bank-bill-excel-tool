@@ -11,10 +11,10 @@
 | `xlsx-sheet-scanner.js` 的 `rowCallbackLimit` | 只把前 N 行交给 `onRow`；之后的行照常严格解析、解码、校验样式并计数，在无 `onCellLexical` 与行字节预算时不构造冻结行 / 单元格对象 | 只看前几行的调用方使用（写后复核只取表头）；需要逐行模型的调用方不得设置 |
 | `xlsx-sheet-scanner.js` 的 `afterBatch` | 提供时把解压块分成 1024 字节的小段喂给解析器，每段之后调用一次（不提供时整块一次写入）；返回 Promise 时暂停解压流到它完成（拒绝或同步抛错使扫描以该错误失败），返回空值时不暂停；钩子未完成时流的 `end` 等它，扫描不会先于钩子结束。`onRow` 仍必须同步 | 写出端需要让读取等待落盘时使用（工具箱导出 / 合并的写出反压）；不提供时行为不变 |
 | `rich-workbook.js` | `openRichWorkbook` 支持声明页（含隐藏页），默认 maxSheets=4096；`openSingleSheetRichWorkbook` 在 styles/SST 前拒绝非单声明页 | 保留 date1904、styles 与 lexical；onRow/onCellLexical 必须同步，thenable 拒绝；禁止并发 scan 和关闭后 scan |
-| `shared-strings-provider.js` | Memory/Adaptive provider；公共缺省 64 MiB、LRU 8192；缺 entry 返回空内存 provider | 业务显式传入有效预算与 tempRoot，null/undefined 差异保持原合同 |
+| `shared-strings-provider.js` | Memory/Adaptive provider；公共缺省 64 MiB、LRU 8192；缺 entry 返回空内存 provider。可选 `directReadCacheBytes`：落盘后只缓存随机读到的值（见下文），不传时行为不变 | 业务显式传入有效预算与 tempRoot，null/undefined 差异保持原合同；`directReadCacheBytes` 与 `cacheMaxBytes` 不能同时指定 |
 | `zip-reader.js`、`workbook-parts.js` | ZIP entry、workbook/relationships/metadata/SST 解析及原有限额；`openZipEntryReadStream` 复刻 yauzl 3.x 的 deflate 读取管线（错误转发、解压字节数断言及其报错数值），只把解压输出分块调到 64KB，供工作表扫描与 SST 流式读取 | Toolbox 任务装配保留在 `../toolbox-format/xlsx-pass.js`；升级 yauzl 时须重跑 `tests/unit/backend/xlsx/zip-entry-stream.test.js` 的对照 |
 | `excel-text.js`、`ooxml-namespaces.js`、`number-date.js`、`model.js`、`style-registry.js`、`xlsx-sheet-scanner.js` | 文本、OOXML、日期/数字、模型、样式与 worksheet 扫描；Source/OutputStyleRegistry 均保留 | 不包含业务列映射、数据库、归档或发布策略 |
-| `strict-xml-tokenizer.js` | worksheet 扫描与 `loadToolboxSharedStrings` 的 XML 词法层；事件、命名空间、实体表与严格错误文案对齐 `sax.createStream(true, { xmlns: true })`（v3.2.16 起替换 sax 以提速），差异见文件头。可选快路径钩子让调用方整段接管能证明与逐事件处理等价的标记（工作表的 `<row …>`、简单 `<c>`，共享字符串的简单 `<si><t>`），其余一律回退逐事件路径 | 仅供上述两处热路径；改动须通过 `tests/unit/backend/xlsx/strict-xml-tokenizer.test.js` 的 sax 对照；扩大快路径接管范围须同步 `xlsx-sheet-scanner-fast-path.test.js` 的开 / 关对照（`scanXlsxSheet` 内部选项 `fastPath: false` 仅供该测试） |
+| `strict-xml-tokenizer.js` | worksheet 扫描与 `loadToolboxSharedStrings` 的 XML 词法层；事件、命名空间、实体表与严格错误文案对齐 `sax.createStream(true, { xmlns: true })`（v3.2.16 起替换 sax 以提速），差异见文件头。可选快路径钩子让调用方整段接管能证明与逐事件处理等价的标记（工作表的 `<row …>`、简单 `<c>`，含 `<is><t>文本</t></is>` 这种内联文字；共享字符串的简单 `<si><t>`），其余一律回退逐事件路径 | 仅供上述两处热路径；改动须通过 `tests/unit/backend/xlsx/strict-xml-tokenizer.test.js` 的 sax 对照；扩大快路径接管范围须同步 `xlsx-sheet-scanner-fast-path.test.js` 的开 / 关对照（`scanXlsxSheet` 内部选项 `fastPath: false` 仅供该测试） |
 
 允许依赖本目录、Node 标准库、既有 yauzl/sax/jszip；legacy 预检额外允许 `../file-service/common.js` 的错误类。不允许依赖 Toolbox、VCC 等业务目录、main-process、数据库或业务 writer/session。不要在本目录增加业务聚合 index。
 
@@ -22,11 +22,15 @@
 
 模板文件表头读取（`main-process/template-resources/xlsx-header-reader.js`，v3.2.26 从已删的平盘导入逐字迁入）的 adaptive 由该文件常量显式传 64 MiB/8192，保留 preserveSstOnClose，strictClose=false；VCC workbook adaptive 64 MiB/8192、strictClose=false。它们未设置 cacheMaxBytes，不继承 rich 的严格关闭。
 
-VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、system-op-importer、dataset-writer、review-validator 四点为 64 MiB/8192，未提供 cacheMaxBytes；均由 rich 固定 strictClose=true。覆盖参数及 tempRoot 沿用各业务 adapter，精确配置合同见 [G4 Spec §4](../../../changes/v3.2.10/codex/v3.2.10-shared-xlsx-infrastructure/spec.md)。
+VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、system-op-importer、dataset-writer、review-validator 四点为 64 MiB/8192，未提供 cacheMaxBytes；均由 rich 固定 strictClose=true。VCC 导入的三处读取（workbook-import-plan、system-op-importer、workbook-reader 的明细读取）另开 32 MiB 随机读缓存，数值集中在 `../vcc-financial-op/reader-budgets.js`。覆盖参数及 tempRoot 沿用各业务 adapter，精确配置合同见 [G4 Spec §4](../../../changes/v3.2.10/codex/v3.2.10-shared-xlsx-infrastructure/spec.md)。
 
 未跨预算不创建 spill。需要 spill 时必须提供非空目录，目录以独占 mkdir 创建，文件以 wx+ 创建并保存 dev/inode；不能接管既存目录、符号链接或其他任务目录。close 先关句柄，再核对登记文件和目录身份，仅 unlink 自有文件、rmdir 空目录；不递归删除。preserveOnClose 和 strictClose 保持不同语义。严格关闭失败保留资源和错误；重复关闭仍返回原错误。rich close 缓存 Promise，按 SST → ZIP 尝试全部关闭并汇总失败，构建失败也沿原链收口。
 
 spill 读写按固定缓冲批量进行（v3.2.27 起，文件格式不变；[spec](../../../changes/v3.2.27/perf/xlsx-sst-spill-batch-io/spec.md)）：追加先进写缓冲，缓冲满或首次读盘前才写出，所以写盘错误在写出的时点报出；经 loadSharedStringsProvider 载入时，载入结束前写出全部缓冲（经 loadToolboxSharedStrings 的 onComplete，错误映射与 onValue 相同），打开成功即已全部落盘。顺序读取按块预读，随机读取只读一条；已预读的记录按预读时的内容返回，预读本身读不出来时退回只读被请求的那一条。每个落盘实例另占约 0.6 MiB 固定缓冲，不计入 memoryBudgetBytes 与 cacheMaxBytes。不保留的 close 直接丢弃未写出的缓冲；preserveOnClose 的 close 先写出，写不出时报错。
+
+随机读缓存（`directReadCacheBytes`，缺省不开启）：共享字符串按首次出现的顺序存放，逐行读表时新值总是顺序出现，回头取的才是反复使用的旧值。开启后只有随机读到的值进缓存，预读窗口里的值不进，所以旧值不会被每行只出现一次的新值挤掉；跳过不多于 64 条仍按向前读处理，只读部分列时也能预读。容量按内容字节计费，分两代各占一半：当前代满了就整代变成上一代，上一代里命中的搬回当前代。取值、报错、落盘时机与文件格式都与缺省模式相同，`diskReads` / `cacheHits` / `cacheMisses` 供诊断使用。
+
+载入共享字符串途中，取消标记的读取（`cancelToken.cancelled`）可以抛错来中止，例如执行期内存检查；这类错误原样透出，不包装成「不是完整有效的 XML」。
 
 公共 provider 只拥有自己登记的资源。强制 worker terminate 后的任务级回收仍归原任务所有者；不能扫描删除缺少任务归属证明的目录。资源收口不改变既有业务取消重检或真实退出屏障。
 

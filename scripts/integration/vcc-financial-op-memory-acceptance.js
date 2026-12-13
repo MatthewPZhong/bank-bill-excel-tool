@@ -1,0 +1,129 @@
+// VCC财务OP校验「导入内存档位的 Windows 验收脚本」集成测试
+//   覆盖：
+//   1. 用 4 个小工作簿从命令行跑完整套验收：原来的方式、各内存档位、取消、正式导入
+//   2. 各档位没有未通过的项；单线程预检档与正式导入档取得目标档位，结果与原来的方式一致
+//   3. 结果文件只有数量、耗时、内存和摘要，不含文件名、路径、主体和单元格内容
+//   4. 跑完没有残留临时文件；结果文件已存在时拒绝覆盖
+//   5. 原表打不开时照样写出结果文件，出错说明只显示在窗口里，不写进结果文件
+//
+// 脚本要交给用户在 Windows 实机上运行，这里先保证它在 macOS 和 Windows CI 上能跑通。
+//   不读取真实可用内存（开发机和 CI 常低于档位要求），所以整体结论按设计不会是“通过”。
+// 用法：node scripts/integration/vcc-financial-op-memory-acceptance.js
+
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const XLSX = require('xlsx');
+
+const ROOT = path.resolve(__dirname, '../..');
+const { SOURCE_TYPES, getSourceDefinition } = require(path.join(ROOT, 'src/backend/vcc-financial-op/definitions'));
+const { vccInspectThreadLimit } = require(path.join(ROOT, 'src/main-process/execution-descriptors/vcc-memory-profiles'));
+
+const SCRIPT = path.join(ROOT, 'scripts/verify-vcc-import-memory-profiles.js');
+const MONTH = '2026-06';
+const ROWS = 3000;
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function check(actual, expected, label) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  if (ok) passed += 1;
+  else {
+    failed += 1;
+    failures.push({ label, actual, expected });
+  }
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${label}`);
+}
+
+function writeWorkbook(filePath, sourceType, build, bookSST) {
+  const headers = getSourceDefinition(sourceType).headers;
+  const rows = [headers, ...Array.from({ length: ROWS }, (_item, index) => {
+    const values = build(index);
+    return headers.map((header) => values[header] ?? '');
+  })];
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), '机密工作表');
+  XLSX.writeFile(book, filePath, { bookSST });
+}
+
+const channelRow = (prefix) => (index) => ({
+  账单日期: '2026-06-10', 通道名称: 'XPAY', 借贷方向: index % 40 === 3 ? '' : 'in', billdate: '2026-06-20',
+  结算币种: 'USD', 实际到账金额: String(index + 1), 渠道订单号: `机密订单-${prefix}-${index}`
+});
+const rechargeRow = (prefix) => (index) => ({
+  订单号: `机密订单-${prefix}-${index}`, BillDate: '2026-06-09', 业务部门: 'VCC', 对手部门: 'OPS', 业务子类型: '充值',
+  出入方向: index % 2 ? 'in' : 'out', 公司主体: '机密主体', 我方币种: 'USD', 我方到账金额: `${index}.25`
+});
+
+function runAcceptance(args) {
+  const outcome = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 300000 });
+  return { status: outcome.status, text: `${outcome.stdout}\n${outcome.stderr}` };
+}
+
+function run() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcc-memory-acceptance-'));
+  try {
+    const sources = path.join(dir, '原表 文件夹');
+    const work = path.join(dir, 'work');
+    const output = path.join(dir, 'result.json');
+    fs.mkdirSync(sources);
+    fs.mkdirSync(work);
+    writeWorkbook(path.join(sources, '机密通道一.xlsx'), SOURCE_TYPES.CHANNEL, channelRow('A'), true);
+    writeWorkbook(path.join(sources, '机密通道二.xlsx'), SOURCE_TYPES.CHANNEL, channelRow('B'), false);
+    writeWorkbook(path.join(sources, '机密充值一.xlsx'), SOURCE_TYPES.RECHARGE, rechargeRow('C'), true);
+    writeWorkbook(path.join(sources, '机密充值二.xlsx'), SOURCE_TYPES.RECHARGE, rechargeRow('D'), true);
+    const args = ['--month', MONTH, '--dir', sources, '--output', output, '--work-dir', work, '--real-memory', 'false'];
+
+    const { status, text } = runAcceptance(args);
+    if (!fs.existsSync(output)) throw new Error(`验收脚本没有写出结果（退出码 ${status}）：${text}`);
+    const content = fs.readFileSync(output, 'utf8');
+    const result = JSON.parse(content);
+    const verdicts = Object.fromEntries(result.verdicts.map((item) => [item.profileId, item]));
+    const threads = vccInspectThreadLimit(4, os.availableParallelism());
+
+    check([status, result.passed, result.realMemory], [1, false, false], '没有读取真实可用内存时不给出“通过”的整体结论');
+    check(result.verdicts.filter((item) => item.verdict === 'FAIL'), [], '各档位没有未通过的项');
+    check(verdicts['vcc-import-x1-v1'], { ...verdicts['vcc-import-x1-v1'], verdict: 'PASS', notes: [] }, '正式导入档取得额度，业务表内容与原来的方式一致');
+    for (const [profileId, needed] of [['vcc-inspect-x1-v1', 1], ['vcc-inspect-x2-v1', 2], ['vcc-inspect-x4-v1', 4]]) {
+      const reports = result.reports.filter((item) => item.action === 'inspect' && item.profileId === profileId);
+      const baseline = result.reports.find((item) => item.action === 'inspect' && item.profileId === null);
+      check(reports.map((item) => [item.status, item.rows, item.digest === baseline.digest, item.admissions.map((entry) => entry.threads)]),
+        needed <= threads ? [['completed', 4 * (ROWS + 1), true, [needed]]] : [],
+        needed <= threads ? `${needed} 线程预检取得额度，计划与原来的方式一致` : `核心数不足时不运行 ${needed} 线程档`);
+    }
+    const cancel = result.reports.find((item) => item.action === 'cancel');
+    check(Boolean(cancel) && ['cancelled', 'completed'].includes(cancel.status), true, '取消场景正常结束');
+    check(result.reports.map((item) => [item.unreleasedLeases, item.leftoverTemporaryItems]), result.reports.map(() => [0, 0]), '每个场景都归还了内存额度，没有残留临时文件');
+    check(fs.readdirSync(work), [], '结束后工作目录已清空');
+    check(['机密', '验收主体', path.basename(sources), '.xlsx'].filter((word) => content.includes(word)), [], '结果文件不含文件名、路径、主体和单元格内容');
+    check(result.files, Array.from({ length: 4 }, (_item, index) => ({ ...result.files[index], sheetCount: 1, rows: ROWS + 1 })), '结果文件给出每个文件的大小、工作表数和行数');
+
+    const brokenSources = path.join(dir, '损坏的原表');
+    const brokenOutput = path.join(dir, 'broken.json');
+    fs.mkdirSync(brokenSources);
+    fs.writeFileSync(path.join(brokenSources, '机密损坏.xlsx'), '不是工作簿');
+    const broken = runAcceptance(['--month', MONTH, '--dir', brokenSources, '--output', brokenOutput, '--work-dir', work, '--real-memory', 'false']);
+    const brokenContent = fs.readFileSync(brokenOutput, 'utf8');
+    check([broken.status, JSON.parse(brokenContent).reports.map((item) => item.status)], [1, ['failed']], '原来的方式都读不了时停止，不再跑后面的档位');
+    check([/原因：.+/.test(broken.text), /机密|损坏|message/.test(brokenContent)], [true, false], '出错说明只显示在窗口里，不写进结果文件');
+
+    const again = runAcceptance(args);
+    check([again.status, again.text.includes('结果文件已存在'), fs.readFileSync(output, 'utf8') === content], [1, true, true], '结果文件已存在时拒绝覆盖');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+  for (const failure of failures) console.error('FAILED', JSON.stringify(failure, null, 2).slice(0, 4000));
+  console.log(`==== ${passed}/${passed + failed} PASS ====`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
+
+try {
+  run();
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
+}

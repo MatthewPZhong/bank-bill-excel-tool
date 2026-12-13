@@ -1,6 +1,6 @@
 # VCC 纯 hash 与映射血缘合同
 
-本页记录已经落地的纯合同入口；VCC 文件读取、数据存储、行映射和导出仍由各自模块负责。设计与阶段证据分别见 [G6 Spec](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/spec.md)、[TechDoc](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/techdoc.md) 和[实施记录](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/implementation-notes.md)。
+本页前半部分记录已经落地的纯合同入口，末节记录原表预检与正式导入的读取、线程和内存准入；VCC 文件读取、数据存储、行映射和导出仍由各自模块负责。设计与阶段证据分别见 [G6 Spec](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/spec.md)、[TechDoc](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/techdoc.md) 和[实施记录](../../../changes/v3.2.10/codex/v3.2.10-storage-execution-separation/implementation-notes.md)。
 
 ## 当前入口与边界
 
@@ -29,3 +29,25 @@ row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用
 本分支尚未集成 G8，`architecture/boundaries.json` 与 `legacy-allowlist.json` 尚不存在；当前冷加载检查已经约束纯模块的实际依赖。G8 集成时由其维护者登记已落地的两纯模块及传递依赖，不将本页作为机器规则已激活的证据。
 
 G4 并行改动由 XLSX 公共入口负责读取机制及资源/预算；G6 负责 hash/lineage 函数及其 imports。合并两个分支时同时保留上述改动，并针对合并内容重跑相关管线；本分支没有预先合入 G4。
+
+## 原表预检与正式导入（v3.2.29 暂定）
+
+设计、实测与验收见 [spec](../../../changes/v3.2.29/perf/vcc-finop-import-speed/spec.md)、[TechDoc](../../../changes/v3.2.29/perf/vcc-finop-import-speed/techdoc.md)、[Windows 验收说明](../../../changes/v3.2.29/perf/vcc-finop-import-speed/windows-acceptance.md)。
+
+| 入口 | 职责与边界 |
+| --- | --- |
+| [workbook-import-plan.js](workbook-import-plan.js) | 逐行检查整张表，产出导入计划。`inspectWorkbook` 检查一个文件，`assembleImportPlan` 按文件顺序合并；逐个处理与线程池共用这两个函数，所以计划相同。明显不是表头的数据行先按词表筛掉，不做完整识别；补录检查只解码判定用到的列，遇到疑似重复表头的行改为整行重读。 |
+| [reader-budgets.js](reader-budgets.js) | 读取预算的唯一来源：共享字符串留在内存的上限和随机读缓存。预检、正式导入都从这里取。 |
+| [inspect-worker-entry.js](inspect-worker-entry.js) | 预检线程池的 Worker，一次检查一个文件；不加载导入、计算和导出模块。 |
+| [import-metrics.js](import-metrics.js) | 各阶段耗时、行数、读盘次数与内存峰值，写入活动日志；不收文件名、工作表名和单元格内容。 |
+| [vcc-financial-op-import-pool.js](../../main-process/vcc-financial-op-import-pool.js) | 多个文件同时预检。出错时报选择顺序最靠前的文件；所有线程退出后才归还内存额度。 |
+| [vcc-financial-op-import-admission.js](../../main-process/vcc-financial-op-import-admission.js) | 按可用内存申请档位。排不上时每秒重试并可取消，满 60 秒改用原来的单线程方式。 |
+| [vcc-memory-profiles.js](../../main-process/execution-descriptors/vcc-memory-profiles.js) | 档位额度：预检 4 / 2 / 1 线程与正式导入。改动额度会改变摘要，须重新验收。 |
+
+约定：
+
+- 档位写进 `memory-qualification.json` 之前不申请内存，按原来的单线程方式运行；只有用户确认 Windows 验收通过后才能登记。
+- 正式导入始终是一个线程，写库、去重、校验、补录应用和内容哈希与档位无关。内存只在读取阶段检查，开始写正式表后不因内存中止，也不设堆上限。
+- 读取途中内存不足与取消的处理相同：整次导入中止，未完成的原表不进入有效数据集，已完成的原表保留。预检超额自动改用原来的方式重来；正式导入超额不自动重来，重新导入时改用原来的方式。
+
+验证入口：[预检](../../../tests/unit/backend/vcc-financial-op/preflight-scan.test.js)、[线程池](../../../tests/unit/main-process/vcc-financial-op-import-pool.test.js)、[准入](../../../tests/unit/main-process/vcc-financial-op-import-admission.test.js)、[服务接入](../../../tests/unit/main-process/vcc-financial-op-inspection-admission.test.js)、[档位](../../../tests/unit/main-process/vcc-memory-profiles.test.js)、[集成](../../../scripts/integration/vcc-financial-op-import-admission.js)、[Windows 验收脚本](../../../scripts/verify-vcc-import-memory-profiles.js)。
