@@ -1,12 +1,13 @@
 'use strict';
 
-// 选文件预检：按可用内存选档后多线程进行，以及等待、取消、退回原来单线程方式的全过程（经 Service 入口）。
+// 选文件预检与正式导入：按可用内存选档后运行，以及等待、取消、退回原来单线程方式的全过程（经 Service 入口）。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { DatabaseSync } = require('node:sqlite');
 const { ensureVccFinancialOpTablesSupport } = require('../../../src/backend/vcc-financial-op-db/migrations');
+const repository = require('../../../src/backend/vcc-financial-op-db/repository');
 const { createVccFinancialOpService } = require('../../../src/main-process/vcc-financial-op-service');
 const { createVccImportAdmission } = require('../../../src/main-process/vcc-financial-op-import-admission');
 const { ADMISSION_OPERATION } = require('../../../src/main-process/vcc-financial-op-diagnostics');
@@ -90,7 +91,14 @@ function fixture(t, { availableBytes = 8 * GIB, admissionOptions = {}, ...servic
   });
   const reasons = () => diagnostics.filter((event) => event.operation === ADMISSION_OPERATION).map((event) => event.reason);
   const inspect = (files = FILES) => service.inspectSelectedFiles([...files], (event) => progress.push(event), null, '2026-11');
-  return { service, governor, admission, workers, diagnostics, progress, reasons, inspect };
+  const importOne = (taskRunId = 'import-task-1') => {
+    const files = [{ filePath: '/数据/充值.xlsx', sourceType: 'recharge_refund' }];
+    return service.importSelectedFiles({ targetMonth: '2026-11', files }, (event) => progress.push(event), {
+      batchId: 1, batchNumber: 'VCCFINOP-1', taskRunId, taskKey: 'vccFinancialOp:import:apply',
+      moduleId: 'vcc-financial-op', parentRunId: taskRunId, operationKey: taskRunId
+    }, [{ ...files[0], sourceOrdinal: 1, sha256: 'a'.repeat(64), sizeBytes: 1, taskRunId, archiveArtifactId: 1 }]);
+  };
+  return { db, service, governor, admission, workers, diagnostics, progress, reasons, inspect, importOne };
 }
 
 const tick = (milliseconds = 0) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -300,6 +308,71 @@ test('独占的低内存拆分正在运行时，原来的方式先等它结束�
   await until(() => f.workers.length === 1);
   f.workers[0].finish({ planId: '计划' });
   assert.deepEqual(await inspecting, { planId: '计划' });
+});
+
+// ---- 正式导入 ----
+
+test('正式导入取得档位后仍是一个线程，只多了读取预算和读取阶段的内存份额，不设堆上限', async (t) => {
+  const f = fixture(t);
+  const importing = f.importOne();
+  await until(() => f.workers.length === 1);
+  const [worker] = f.workers;
+  assert.deepEqual([worker.entry, worker.action, worker.payload.batchId], ['worker-entry.js', 'import', 'import-task-1']);
+  assert.equal(Object.hasOwn(worker.options, 'resourceLimits'), false);
+  assert.equal(worker.payload.memoryLimits.phaseMemoryBytes, GIB);
+  assert.equal(worker.payload.readerBudgets.directReadCacheBytes, 32 * 1024 ** 2);
+  worker.finish({ status: 'success', batchId: 'import-task-1', records: [] });
+  assert.equal((await importing).status, 'success');
+  assert.deepEqual(f.reasons(), ['admitted']);
+  assert.equal(f.governor.snapshot().activeLeaseCount, 0);
+});
+
+test('正式导入排队时取消：不启动线程，也不留下导入批次', async (t) => {
+  const f = fixture(t);
+  const release = occupy();
+  const rejected = assert.rejects(f.importOne(), { code: 'vcc-import-cancelled', message: 'VCC 财务OP导入已取消，数据未进入有效数据集' });
+  await until(() => f.progress.length > 0);
+  assert.equal(f.progress[0].phase, 'waiting');
+  assert.deepEqual(await f.service.cancelActiveTask(), { status: 'cancelled', forced: false });
+  await rejected;
+  assert.equal(f.workers.length, 0);
+  assert.equal(repository.getImportBatch(f.db, 'import-task-1') ?? null, null);
+  await release();
+});
+
+test('正式导入读取途中超过额度：批次记为失败、不自动重来；再次导入改用原来的方式', async (t) => {
+  const f = fixture(t);
+  const importing = f.importOne();
+  const rejected = assert.rejects(importing, (error) => /超过后台线程的额度/.test(error.message) && /重新导入/.test(error.detailLines[0]));
+  await until(() => f.workers.length === 1);
+  repository.createImportBatch(f.db, { id: 'import-task-1', targetMonth: '2026-11', fileCount: 1 });
+  f.workers[0].fail('当前阶段内存超出获批额度', 'EXECUTION_MEMORY_LIMIT_EXCEEDED');
+  await rejected;
+  assert.equal(f.workers.length, 1);
+  assert.equal(repository.getImportBatch(f.db, 'import-task-1').status, 'failed');
+
+  const next = f.importOne('import-task-2');
+  assert.equal(f.workers.length, 2);
+  assert.equal(Object.hasOwn(f.workers[1].payload, 'memoryLimits'), false);
+  f.workers[1].finish({ status: 'success', batchId: 'import-task-2', records: [] });
+  await next;
+  assert.deepEqual(f.reasons(), ['admitted', 'limit-exceeded']);
+});
+
+test('正式导入没有设堆上限，线程仍内存不足时按原来的错误处理，不提示换一种方式重来', async (t) => {
+  const f = fixture(t);
+  const rejected = assert.rejects(f.importOne(), (error) => error.code === 'ERR_WORKER_OUT_OF_MEMORY' && error.message === 'heap' && !error.detailLines);
+  await until(() => f.workers.length === 1);
+  repository.createImportBatch(f.db, { id: 'import-task-1', targetMonth: '2026-11', fileCount: 1 });
+  f.workers[0].emit('error', Object.assign(new Error('heap'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+  f.workers[0].emit('exit', 1);
+  await rejected;
+  assert.equal(repository.getImportBatch(f.db, 'import-task-1').status, 'failed');
+  const next = f.importOne('import-task-2');
+  await until(() => f.workers.length === 2);
+  assert.ok(f.workers[1].payload.memoryLimits, '下一次仍可申请内存档位');
+  f.workers[1].finish({ status: 'success', batchId: 'import-task-2', records: [] });
+  await next;
 });
 
 test('退出时先关闭准入：等待中的预检结束，任务位释放', async (t) => {

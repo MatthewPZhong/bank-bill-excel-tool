@@ -49,7 +49,7 @@ const {
 } = require('./vcc-financial-op-archive-lineage');
 const { resolveInspectionPaths, assembleImportPlan } = require('../backend/vcc-financial-op/workbook-import-plan');
 const { startInspectionPool } = require('./vcc-financial-op-import-pool');
-const { vccInspectAction, vccInspectThreadLimit } = require('./execution-descriptors/vcc-memory-profiles');
+const { VCC_IMPORT_ACTION, vccInspectAction, vccInspectThreadLimit } = require('./execution-descriptors/vcc-memory-profiles');
 const { ADMISSION_OPERATION } = require('./vcc-financial-op-diagnostics');
 
 const WORKER_PATH = path.join(__dirname, '../backend/vcc-financial-op/worker-entry.js');
@@ -86,12 +86,15 @@ const IMPORT_STATUS_TEXT = Object.freeze({
 
 const RESULT_STATUS_TEXT = Object.freeze({ calculated: '待确认', archived: '已归档' });
 
-// 超出内存档位额度的错误：堆达到上限时由 Node 结束线程，或读取途中自行检查出超额。
-const MEMORY_LIMIT_CODES = new Set(['ERR_WORKER_OUT_OF_MEMORY', 'EXECUTION_MEMORY_LIMIT_EXCEEDED']);
+// 超出内存档位额度：读取途中自行检查出超额；或档位设了堆上限，到上限时由 Node 结束线程（没有设上限时属于原来就有的内存不足，换回原来的方式也不会好转）。
+function exceedsMemoryBudget(error, budget) {
+  if (!error || !budget) return false;
+  return error.code === 'EXECUTION_MEMORY_LIMIT_EXCEEDED' || (error.code === 'ERR_WORKER_OUT_OF_MEMORY' && Boolean(budget.resourceLimits));
+}
 
 function explainMemoryLimit(error) {
-  error.message = '导入所需内存超过后台线程的额度，任务已停止，未完成的数据没有进入有效数据集';
-  error.detailLines = ['请重新导入：本次启动内会改用原来不限内存的单线程方式。'];
+  error.message = '读取原表所需内存超过后台线程的额度，导入已停止，未完成的原表没有进入有效数据集';
+  error.detailLines = ['请重新导入：本次启动内会改用原来不限内存的方式。'];
   return error;
 }
 
@@ -603,6 +606,7 @@ function createVccFinancialOpService({
     const controller = new AbortController();
     const { signal } = controller;
     let carrier = null;
+    let grantedBudget = null;
     task.control = {
       cancel: () => controller.abort(),
       terminate: () => (carrier ? carrier.terminate() : undefined)
@@ -642,12 +646,13 @@ function createVccFinancialOpService({
           onWaiting: ({ waitedMs, maxWaitMs }) => reportWaiting(waitedMs, maxWaitMs),
           start: ({ budget, waitedMs }) => {
             reportAdmission(action, 'admitted', { profileId: budget.profileId, threads: budget.threads, waitedMs });
+            grantedBudget = budget;
             carrier = start(budget, task);
             return carrier;
           }
         });
       } catch (error) {
-        if (!MEMORY_LIMIT_CODES.has(error && error.code)) throw error;
+        if (!exceedsMemoryBudget(error, grantedBudget)) throw error;
         limitExceededTasks.add(action);
         if (!retryOriginal) throw explainMemoryLimit(error);
         return { status: 'fallback', reason: 'limit-exceeded', waitedMs: 0 };
@@ -717,15 +722,27 @@ function createVccFinancialOpService({
       importBatchId
     );
     const targetMonth = normalizeYearMonth(payload && payload.targetMonth);
-    return runWorker('import', {
+    const importPayload = {
       ...payload,
       provenance: { appVersion, buildSha },
       batchId: importBatchId,
       batchContext,
       archiveHandoffFiles: frozenArchiveHandoffFiles
-    }, onProgress, {
-      recoverImportBatchId: importBatchId,
-      recoverImportTargetMonth: targetMonth
+    };
+    const recovery = { recoverImportBatchId: importBatchId, recoverImportTargetMonth: targetMonth };
+    const admission = importAdmissionFor('import', VCC_IMPORT_ACTION);
+    if (!admission) return runWorker('import', importPayload, onProgress, recovery);
+    // 仍是一个线程，写库逻辑不变；取得档位只是先确认有足够的可用内存，并在读取阶段检查用量，开始写正式表后不因内存中止。
+    //   等待期间批次还没有建立，取消不会留下导入记录；读取途中超额时不自动重来（批次已建、可能已有原表写入）。
+    return runAdmittedTask('import', {
+      admission,
+      actionKey: VCC_IMPORT_ACTION,
+      onProgress,
+      cancelMessage: 'VCC 财务OP导入已取消，数据未进入有效数据集',
+      start: (budget, task) => startWorker('import',
+        { ...importPayload, readerBudgets: budget.readerBudgets, memoryLimits: budget.memoryLimits },
+        onProgress, { ...recovery, task }),
+      startOriginal: (task) => startWorker('import', importPayload, onProgress, { ...recovery, task })
     });
   }
 

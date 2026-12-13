@@ -9,9 +9,11 @@ const { validateExecutionMemoryConfig } = require('../background-execution/execu
 const MIB = 1024 ** 2;
 
 // 单位 MiB。预检实测：100 万行、共享字符串写到临时文件时，一个线程的堆与 external 合计约 270 MiB，
-//   堆上限压到 256 MiB 仍能完成且不变慢；正式导入约 295 MiB。下面的上限都留了余量。
+//   堆上限压到 256 MiB 仍能完成且不变慢，下面的上限留了余量。
 const INSPECT_THREAD = Object.freeze({ total: 512, oldHeap: 384, youngHeap: 32, sharedStrings: 64, stringCache: 32, styles: 32, sqliteCache: 0, connections: 0 });
-const IMPORT_THREAD = Object.freeze({ total: 1024, oldHeap: 640, youngHeap: 32, sharedStrings: 64, stringCache: 32, styles: 0, sqliteCache: 64, connections: 1 });
+// 正式导入不设堆上限：堆到上限时 Node 直接结束线程，而开始写正式表之后不能中止。额度只覆盖读取阶段（实测约 295 MiB），由读取途中的检查保证；
+//   写库阶段的 SQLite 另占约 100 MiB、不随行数增长，但大量幂等冲突时比对会把冲突行整批读进内存（实测 100 万行冲突约 1.7 GiB），与原来相同。
+const IMPORT_THREAD = Object.freeze({ total: 1024, oldHeap: null, youngHeap: null, sharedStrings: 64, stringCache: 32, styles: 0, sqliteCache: 64, connections: 1 });
 const SYSTEM_RESERVE_MIB = 192;
 
 const DEFINITIONS = Object.freeze({
@@ -56,7 +58,8 @@ function vccMemoryProfile(profileId, evidenceId = null) {
     maxOpenConnections: thread.connections,
     // 0 表示不设上限：原来能导入的超长单元格和超宽行，换成这条路径后也要能导入。
     maxInFlightBytes: 0, maxSingleRecordBytes: 0,
-    workerLimits: { maxOldGenerationSizeMb: thread.oldHeap, maxYoungGenerationSizeMb: thread.youngHeap },
+    workerLimits: thread.oldHeap === null ? null
+      : { maxOldGenerationSizeMb: thread.oldHeap, maxYoungGenerationSizeMb: thread.youngHeap },
     validatedEvidenceId: evidenceId
   };
   const policyDigest = createHash('sha256').update(JSON.stringify({ ...config, validatedEvidenceId: null })).digest('hex');
@@ -70,7 +73,7 @@ function vccThreadBudget(config) {
   return Object.freeze({
     profileId: config.profileId,
     threads,
-    resourceLimits: config.workerLimits,
+    resourceLimits: config.workerLimits || undefined,
     readerBudgets: Object.freeze({
       memoryBudgetBytes: config.sstMemoryBytes / threads,
       directReadCacheBytes: config.sstCacheBytes / threads,

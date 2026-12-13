@@ -5,7 +5,7 @@ const path = require('node:path');
 const sax = require('sax');
 const XLSX = require('xlsx');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
-const { throwIfCancelled } = require('./detail-importer');
+const { stopsWholeImport, throwIfCancelled } = require('./detail-importer');
 const { canonicalizeVccAmount } = require('./amount-rules');
 const { normalizeWorksheetTarget } = require('../xlsx/zip-reader');
 const {
@@ -859,7 +859,7 @@ async function readSystemOpSheetCandidates(file, selectedSheet, targetMonth, wor
 }
 
 async function importSystemOpWorkbookGroup(options) {
-  const { metrics = null } = options;
+  const { checkMemory = null, metrics = null } = options;
   const prepared = [];
   let actualRows = 0;
   for (const file of options.files) {
@@ -875,6 +875,7 @@ async function importSystemOpWorkbookGroup(options) {
       for (const selectedSheet of file.sheets) {
         const rowsBeforeSheet = actualRows;
         try {
+          if (checkMemory) checkMemory();
           const candidates = await measureStage(metrics, 'read', () => readSystemOpSheetCandidates(file, selectedSheet, options.targetMonth, workbook, {
             onReadProgress(sheetRows) {
               actualRows = rowsBeforeSheet + sheetRows;
@@ -886,11 +887,13 @@ async function importSystemOpWorkbookGroup(options) {
           prepared.push({ ...file, ...selectedSheet, snapshotCandidates: candidates });
         } catch (error) {
           if (options.shouldCancel?.()) { error.code = 'vcc-import-cancelled'; throw error; }
+          if (stopsWholeImport(error)) throw error;
           prepared.push({ ...file, ...selectedSheet, snapshotReadError: error });
         }
       }
     } catch (error) {
       if (options.shouldCancel?.()) { error.code = 'vcc-import-cancelled'; throw error; }
+      if (stopsWholeImport(error)) throw error;
       prepared.push({ ...file, snapshotReadError: error });
     } finally {
       if (workbook) {

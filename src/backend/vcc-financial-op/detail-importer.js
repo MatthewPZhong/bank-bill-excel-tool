@@ -32,6 +32,8 @@ const DETAIL_SOURCE_TYPES = new Set([
   SOURCE_TYPES.PENDING
 ]);
 const IMPORT_CANCELLED_CODE = 'vcc-import-cancelled';
+// 停止整次导入的错误：用户取消，或内存不足（接着读下一张原表只会再次中止）。其余读取错误只把当前原表记为失败。
+const IMPORT_STOP_CODES = new Set([IMPORT_CANCELLED_CODE, 'EXECUTION_MEMORY_LIMIT_EXCEEDED', 'EXECUTION_SYSTEM_MEMORY_PRESSURE']);
 const STAGING_COMMIT_INTERVAL = 50000;
 const MEMORY_SAMPLE_INTERVAL = 10000;
 
@@ -40,6 +42,10 @@ function throwIfCancelled(shouldCancel) {
   const error = new Error('VCC 财务OP导入已取消，已读取数据未进入有效数据集');
   error.code = IMPORT_CANCELLED_CODE;
   throw error;
+}
+
+function stopsWholeImport(error) {
+  return Boolean(error) && IMPORT_STOP_CODES.has(error.code);
 }
 
 function commitStagingProgress(db, recordId, rawCount) {
@@ -581,6 +587,8 @@ async function importDetailGroup({
   corrections = null,
   provenance = null,
   readerBudgets = undefined,
+  // 只在读取阶段调用；开始去重和写正式表之后不再因内存中止。
+  checkMemory = null,
   metrics = null
 }) {
   if (!DETAIL_SOURCE_TYPES.has(sourceType)) throw new Error(`不是明细原表类型：${sourceType}`);
@@ -638,6 +646,7 @@ async function importDetailGroup({
           sourceHeaders: selectedSheet.sourceHeaders,
           onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType }) => {
             throwIfCancelled(shouldCancel);
+            if (checkMemory) checkMemory();
             const correction = sheetCorrections ? sheetCorrections.get(rowR) : null;
             const rowValues = correction ? applyChannelCorrection(values, correction, sheetName, rowR) : values;
             if (correction) {
@@ -713,7 +722,6 @@ async function importDetailGroup({
     db.exec('COMMIT');
   } catch (error) {
     describeDiskFull(error);
-    const wasCancelled = error && error.code === IMPORT_CANCELLED_CODE;
     try {
       db.prepare(`
         UPDATE vcc_fin_op_import_staging_rows
@@ -763,7 +771,7 @@ async function importDetailGroup({
         throw fallbackError;
       }
     }
-    if (wasCancelled) throw error;
+    if (stopsWholeImport(error)) throw error;
     return recordResult(db, recordId);
   }
 
@@ -880,6 +888,7 @@ module.exports = {
   DETAIL_SOURCE_TYPES,
   IMPORT_CANCELLED_CODE,
   STAGING_COMMIT_INTERVAL,
+  stopsWholeImport,
   throwIfCancelled,
   diffFieldNames,
   classifyAndPromote,

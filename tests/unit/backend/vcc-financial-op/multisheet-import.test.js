@@ -135,6 +135,32 @@ test('系统 OP 异步关闭期间收到取消：不提交当前组，保留前�
   }
 });
 
+test('读取阶段内存不足时中止整次导入：已写入的原表保留，当前和后面的原表都不写入', async (t) => {
+  const channel = { name: '通道', type: T.CHANNEL, rows: [{ 渠道订单号: 'channel-1',
+    账单日期: '2026-06-10', 通道名称: 'CITI', 交易金额: '100', 交易币种: 'USD', 借贷方向: 'in' }] };
+  const systemOp = { name: '系统', type: T.SYSTEM_OP, rows: system('甲') };
+  for (const code of ['EXECUTION_MEMORY_LIMIT_EXCEEDED', 'EXECUTION_SYSTEM_MEMORY_PRESSURE']) {
+    for (const rest of [[channel, systemOp], [systemOp, channel]]) {
+      await t.test(`${code} 发生在${rest[0].name}`, async (t) => {
+        const f = fixture(t);
+        const request = await prepare(f, [write(f.dir, [{ name: '充值', type: T.RECHARGE, rows: [detail()] }, ...rest])]);
+        let checks = 0;
+        request.checkMemory = () => {
+          checks += 1;
+          if (checks > 1) throw Object.assign(new Error('内存不足'), { code });
+        };
+        await assert.rejects(importFiles(request), (error) => error.code === code
+          && error.partialResult.partialCommitted === true
+          && error.partialResult.records.map((record) => record.status).join() === 'success,failed_validation,failed_validation');
+        assert.equal(checks, 2, '中止后不再读取后面的原表');
+        assert.deepEqual(f.db.prepare('SELECT source_type FROM vcc_fin_op_effective_rows').all().map((row) => row.source_type), [T.RECHARGE]);
+        assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 0);
+        assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_import_batches').get().status, 'failed');
+      });
+    }
+  }
+});
+
 test('系统 OP 最后一次读取进度同步取消，仍先完成 Reader 关闭再收口', async (t) => {
   const f = fixture(t), file = write(f.dir, [{ name: '系统', type: T.SYSTEM_OP, rows: system('甲') }]);
   const request = await prepare(f, [file]), events = [];

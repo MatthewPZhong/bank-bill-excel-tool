@@ -7,6 +7,7 @@ const { inspectFiles, importFiles } = require('./import-service');
 const { inspectWorkbookImportPlan, revalidateImportPlan } = require('./workbook-import-plan');
 const { measureStage, runMeasured } = require('./import-metrics');
 const { calculateMonth } = require('./calculator');
+const { checkExecutionMemory } = require('../../main-process/background-execution/execution-memory-options');
 const { writeDatasetWorkbook } = require('../../main-process/vcc-financial-op-dataset-writer');
 const { serializeError } = require('../../main-process/serialize-error');
 const {
@@ -94,11 +95,14 @@ async function run() {
       return await inspectFiles(payload.filePaths);
     }
     if (action === 'import') {
+      // 取得内存档位时给出本线程的份额；没有时（原来的方式）不检查。
+      const { memoryLimits = null, ...importPayload } = payload;
       return await runMeasured(action, post, async (metrics) => {
         try {
           return await importFiles({
             db,
-            ...payload,
+            ...importPayload,
+            checkMemory: memoryLimits ? () => { checkExecutionMemory(memoryLimits); } : null,
             shouldCancel: () => cancelRequested,
             onProgress: (progress) => parentPort.postMessage({ type: 'progress', progress }),
             metrics

@@ -81,6 +81,10 @@ test('阶段额度等于各线程份额之和，16 GB 机器的四线程档在�
     assert.equal(budget.memoryLimits.phaseMemoryBytes * budget.threads, config.phaseMemoryBytes);
     assert.equal(budget.readerBudgets.memoryBudgetBytes * budget.threads, config.sstMemoryBytes);
     assert.equal(budget.readerBudgets.directReadCacheBytes * budget.threads, config.sstCacheBytes);
+    if (profileId === 'vcc-import-x1-v1') {
+      assert.equal(budget.resourceLimits, undefined, '正式导入不设堆上限：到上限时线程会被直接结束，而写正式表期间不能中止');
+      continue;
+    }
     const heapBytes = (budget.resourceLimits.maxOldGenerationSizeMb + budget.resourceLimits.maxYoungGenerationSizeMb) * MIB;
     assert.ok(heapBytes < budget.memoryLimits.phaseMemoryBytes, '堆上限要小于份额，留出共享字符串等堆外占用');
   }

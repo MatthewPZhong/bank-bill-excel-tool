@@ -228,6 +228,7 @@ async function importFiles({
   channelCorrections = [],
   provenance = null,
   readerBudgets = undefined,
+  checkMemory = null,
   metrics = null
 }) {
   const normalizedBatchId = normalizeImportBatchId(batchId);
@@ -343,6 +344,7 @@ async function importFiles({
           corrections: sourceType === SOURCE_TYPES.CHANNEL ? correctionIndex : null,
           provenance,
           readerBudgets,
+          checkMemory,
           metrics
         });
         records.push(detailRecordResult(record, db));
@@ -356,6 +358,7 @@ async function importFiles({
           onProgress: reportProgress,
           shouldCancel,
           readerBudgets,
+          checkMemory,
           metrics
         })), db));
       } else {

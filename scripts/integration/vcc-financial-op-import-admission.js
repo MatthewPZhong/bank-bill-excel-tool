@@ -1,4 +1,4 @@
-// VCC财务OP校验「多线程预检」集成测试
+// VCC财务OP校验「按可用内存选档的预检与正式导入」集成测试
 //   覆盖：
 //   1. 真实 Worker 按 4 / 2 / 1 线程档预检，与原来的单线程方式得到同一份计划（随机标识除外）
 //      样本含多 Sheet、空 Sheet、未识别 Sheet、可补录的通道行、共享字符串与内联文字两种写法
@@ -6,12 +6,16 @@
 //   3. 多个文件有问题时，报的仍是最先选择的那个文件的错误
 //   4. 预检中途取消：全部线程退出，内存额度归还，随后可以重新预检
 //   5. 线程内存超过额度时自动改用原来的方式，计划不变
+//   6. 正式导入取得档位后，全部业务表内容（含补录记录）与原来的方式逐表一致
+//   7. 正式导入读取途中超过额度：批次记为失败、没有写入有效数据；重新导入改用原来的方式，有效行一致
+//   8. 正式导入中途取消：没有写入有效数据，内存额度归还
 //
 // 档位由实验策略启用，不改变生产资格清单。
-// 用法：node scripts/integration/vcc-financial-op-parallel-inspection.js
+// 用法：node scripts/integration/vcc-financial-op-import-admission.js
 
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -21,7 +25,10 @@ const XLSX = require('xlsx');
 
 const ROOT = path.resolve(__dirname, '../..');
 const { ensureVccFinancialOpTablesSupport } = require(path.join(ROOT, 'src/backend/vcc-financial-op-db/migrations'));
+const { createArchiveRepository } = require(path.join(ROOT, 'src/backend/database/archive-repository'));
 const { SOURCE_TYPES, getSourceDefinition } = require(path.join(ROOT, 'src/backend/vcc-financial-op/definitions'));
+const { buildMemberFiles, handoffMetadata } = require(path.join(ROOT, 'src/backend/vcc-financial-op/import-handoff'));
+const { resolveImportPlan, collectChannelCorrections } = require(path.join(ROOT, 'src/backend/vcc-financial-op/workbook-import-plan'));
 const { createVccFinancialOpService } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-service'));
 const { createVccImportAdmission } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-import-admission'));
 const { ADMISSION_OPERATION } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-diagnostics'));
@@ -92,8 +99,8 @@ function writeSamples(dir) {
 }
 
 // 一套 Service：availableBytes 决定能用到几线程的档位；null 表示没有准入对象，走原来的单线程方式。
-//   memoryLimitBytes 覆盖单个线程的内存份额，用于触发“超过额度”。
-function createFixture(dir, { availableBytes, memoryLimitBytes = null }) {
+//   memoryLimitBytes 覆盖单个线程的内存份额，用于触发“超过额度”；onWorker 在线程创建后立即调用。
+function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker = null }) {
   const dbPath = path.join(fs.mkdtempSync(path.join(dir, 'db-')), 'tool-data.sqlite');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL');
@@ -120,6 +127,7 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null }) {
       running.add(worker);
       state.peakWorkers = Math.max(state.peakWorkers, running.size);
       worker.once('exit', () => running.delete(worker));
+      onWorker?.(options.workerData.action, service);
       return worker;
     },
     importAdmissionProvider: availableBytes === null ? null : () => admission,
@@ -127,7 +135,7 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null }) {
       if (event.operation === ADMISSION_OPERATION) state.admissions.push([event.reason, event.profileId, event.threads]);
     }
   });
-  return { service, governor, state, running,
+  return { db, service, governor, state, running,
     inspect: (files, onProgress) => service.inspectSelectedFiles(files, onProgress, null, MONTH),
     async close() {
       await admission.close();
@@ -135,6 +143,63 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null }) {
       db.close();
     } };
 }
+
+// 与正式流程相同：先把原件登记为已归档，再经 Service 导入；每张通道表补录前三行空金额。
+async function importPlan({ db, service }, plan, taskRunId) {
+  const archive = createArchiveRepository(db);
+  archive.ensureSchema();
+  const resolved = resolveImportPlan(plan, {
+    planId: plan.planId,
+    targetMonth: MONTH,
+    subjectBySourceId: Object.fromEntries(plan.sources.filter((source) => source.requiresSubject).map((source) => [source.sourceId, '甲'])),
+    excludedSheetIds: plan.sources.filter((source) => source.status === 'unrecognized').map((source) => source.sourceId),
+    channelCorrections: plan.sources.flatMap((source) => (source.channelCorrectionCandidates?.candidates || [])
+      .filter((candidate) => candidate.fields['实际到账金额'] === '').slice(0, 3)
+      .map((candidate) => ({ sourceId: source.sourceId, sourceRow: candidate.sourceRow, fields: { 实际到账金额: '8.80', 借贷方向: 'in' } })))
+  });
+  const files = buildMemberFiles(resolved);
+  const batch = archive.createBatch({ moduleId: 'vcc-financial-op', moduleCode: 'VCCFINOP', moduleName: 'VCC',
+    operationKey: taskRunId, taskKey: 'vccFinancialOp:import:apply', taskRunId, parentRunId: taskRunId,
+    localDate: '2026-12-13', retentionUntil: '2027-02-11' }).batch;
+  db.prepare('UPDATE archive_batches SET task_run_id = ?, task_key = ? WHERE id = ?').run(taskRunId, 'vccFinancialOp:import:apply', batch.id);
+  for (const [index, file] of files.entries()) {
+    const artifact = archive.addArtifact(batch.id, { artifactKey: `input:${index}`, direction: 'input', role: 'input',
+      sourceOperation: 'vccFinancialOp:import:apply', originalName: file.fileName, sourcePath: file.filePath, metadata: handoffMetadata(file, taskRunId) });
+    archive.startArtifactAttempt(artifact.id);
+    archive.completeArtifact(artifact.id, { sha256: file.sha256, sizeBytes: file.sizeBytes, relativePath: `blobs/${file.sha256}`,
+      fingerprint: { sizeBytes: file.sizeBytes, mtimeMs: 1, ctimeMs: 1, ino: '1' } });
+    file.archiveArtifactId = artifact.id;
+  }
+  return service.importSelectedFiles({ targetMonth: MONTH, files, channelCorrections: collectChannelCorrections(resolved) }, null, {
+    batchId: batch.id, batchNumber: batch.batchNumber, taskRunId, taskKey: 'vccFinancialOp:import:apply',
+    moduleId: 'vcc-financial-op', parentRunId: taskRunId, operationKey: taskRunId
+  }, { version: 2, taskRunId, files });
+}
+
+function digestRows(rows) {
+  const hash = crypto.createHash('sha256');
+  for (const row of rows) hash.update(JSON.stringify(row));
+  return hash.digest('hex');
+}
+
+// 全部 VCC 业务表：行数与内容摘要（不含时间列）。
+function businessTables(db) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'vcc_fin_op_%' ORDER BY name").all().map(({ name }) => {
+    const columns = db.prepare(`PRAGMA table_info(${name})`).all().map((item) => item.name).filter((item) => !item.endsWith('_at'));
+    const rows = db.prepare(`SELECT ${columns.map((item) => `"${item}"`).join(', ')} FROM ${name} ORDER BY rowid`).all();
+    return [name, rows.length, digestRows(rows)];
+  }).filter(([, rows]) => rows > 0);
+}
+
+// 有效行的业务内容，不含随导入次数变化的自增标识。
+function effectiveRows(db) {
+  return digestRows(db.prepare(`
+    SELECT source_type, idempotency_key, content_hash, hash_version, target_month, subject, stat_currency, signed_amount, sheet_name, source_row
+    FROM vcc_fin_op_effective_rows ORDER BY source_type, idempotency_key
+  `).all());
+}
+
+const countRows = (db, table) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
 
 async function errorOf(promise) {
   try {
@@ -146,7 +211,7 @@ async function errorOf(promise) {
 }
 
 async function run() {
-  console.log('==== VCC 财务OP多线程预检集成验证 ====');
+  console.log('==== VCC 财务OP按可用内存选档的预检与正式导入集成验证 ====');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcc-parallel-inspection-'));
   const fixtures = [];
   const open = (options) => {
@@ -157,7 +222,8 @@ async function run() {
   try {
     const files = writeSamples(dir);
     const original = open({ availableBytes: null });
-    const expected = comparable(await original.inspect(files));
+    const originalPlan = await original.inspect(files);
+    const expected = comparable(originalPlan);
     check(original.state.entries, ['worker-entry.js'], '没有准入对象时仍是一个线程');
     check(expected.physicalFiles.map((file) => file.fileName), files.map((file) => path.basename(file)), '样本全部被识别，顺序与选择一致');
     check(expected.sources.filter((source) => source.status === 'unrecognized').length, 1, '样本含未识别的工作表');
@@ -211,6 +277,40 @@ async function run() {
     check(comparable(await limited.inspect(files)), expected, '线程内存超过额度时改用原来的方式，计划不变');
     check(limited.state.admissions.map(([reason]) => reason), ['admitted', 'limit-exceeded'], '日志写明改用原因');
     check(limited.state.entries.at(-1), 'worker-entry.js', '重来时使用原来的单线程入口');
+
+    // ---- 正式导入 ----
+    const recordsOf = (result) => result.records.map((record) => [record.sourceType, record.status, record.rawCount,
+      record.insertedCount, record.skippedCount, record.formatErrorCount, record.conflictCount, record.correctedRowCount]);
+    const importedRecords = recordsOf(await importPlan(original, originalPlan, 'import-1'));
+    const importedTables = businessTables(original.db);
+    const importedEffective = effectiveRows(original.db);
+    check(importedRecords.map(([sourceType, status]) => [sourceType, status]),
+      [[SOURCE_TYPES.CHANNEL, 'success_with_skips'], [SOURCE_TYPES.RECHARGE, 'success']], '样本按原来的方式导入成功');
+    check(countRows(original.db, 'vcc_fin_op_channel_corrections') > 0, true, '样本含补录记录');
+
+    const admitted = open({ availableBytes: 8 * GIB });
+    check(recordsOf(await importPlan(admitted, await admitted.inspect(files), 'import-1')), importedRecords, '取得档位后导入，各原表的行数统计一致');
+    check(businessTables(admitted.db), importedTables, '取得档位后导入，全部业务表内容一致');
+    check(admitted.state.admissions.at(-1), ['admitted', 'vcc-import-x1-v1', 1], '正式导入使用单线程档');
+    check([admitted.running.size, admitted.governor.snapshot().activeLeaseCount], [0, 0], '导入结束后线程已退出、额度已归还');
+
+    const limitedPlan = await limited.inspect(files);
+    const limitError = await errorOf(importPlan(limited, limitedPlan, 'import-1'));
+    check([limitError.code, limitError.message.includes('超过后台线程的额度')], ['EXECUTION_MEMORY_LIMIT_EXCEEDED', true], '读取途中超过额度时停止导入并说明原因');
+    check([countRows(limited.db, 'vcc_fin_op_effective_rows'), countRows(limited.db, 'vcc_fin_op_channel_corrections')], [0, 0], '停止后没有写入有效数据和补录记录');
+    check(limited.db.prepare('SELECT status FROM vcc_fin_op_import_batches').all().map((row) => row.status), ['failed'], '停止的批次记为失败');
+    check(recordsOf(await importPlan(limited, limitedPlan, 'import-2')), importedRecords, '重新导入改用原来的方式，行数统计一致');
+    check(effectiveRows(limited.db), importedEffective, '重新导入后的有效行与一次成功时一致');
+    check(limited.state.admissions.slice(-2).map(([reason]) => reason), ['admitted', 'limit-exceeded'], '日志写明正式导入改用原因');
+
+    let stopping = null;
+    const stopped = open({ availableBytes: 8 * GIB, onWorker(action, service) {
+      if (action === 'import') stopping = Promise.resolve().then(() => service.cancelActiveTask());
+    } });
+    check((await errorOf(importPlan(stopped, await stopped.inspect(files), 'import-1')) || {}).code, 'vcc-import-cancelled', '正式导入中途取消');
+    check(await stopping, { status: 'cancelled', forced: false }, '取消导入后线程自行退出，没有强制结束');
+    check([countRows(stopped.db, 'vcc_fin_op_effective_rows'), stopped.running.size, stopped.governor.snapshot().activeLeaseCount], [0, 0, 0],
+      '取消后没有写入有效数据，线程已退出、额度已归还');
   } finally {
     for (const fixture of fixtures) await fixture.close();
     fs.rmSync(dir, { recursive: true, force: true });
