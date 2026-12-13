@@ -67,6 +67,12 @@ async function runMemoryActivity(work, { timeoutMs = 5000, startedAt = Date.now(
   try { return await activityContext.run(entry, work); } finally { activities.delete(entry); }
 }
 
+// 已登记的活动改为自行申请内存额度时，先撤下自己“增长未知”的登记，否则会挡住自己的申请。
+// 只影响调用方所在的活动；撤下之后由取得的租约，或重新登记的活动计量。
+function releaseCurrentMemoryActivity() {
+  return activities.delete(activityContext.getStore());
+}
+
 // 能力仅绑定当前仍存活的 Main 活动。快照的来源身份保存在进程内，
 // Renderer 字段、复制的对象或已结束作用域都不能证明队列依赖。
 function captureLegacyMemoryContinuation() {
@@ -104,7 +110,7 @@ function inventoryForGovernor(current) {
   return result;
 }
 
-module.exports = { memoryCarrierAdmission, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity,
+module.exports = { memoryCarrierAdmission, observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity, releaseCurrentMemoryActivity,
   memoryActivitySnapshot, inventoryForGovernor, captureLegacyMemoryContinuation, isLegacyMemoryContinuationBlocking,
   hasLegacyMemoryActivity: () => activities.has(activityContext.getStore()),
   sealMemoryActivityInventory: () => { entrypointsSealed = true; } };

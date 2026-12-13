@@ -190,7 +190,8 @@ async function inspectWorkbookFile(filePath, {
   try {
     if (workbook.date1904) throw planError('vcc-workbook-invalid', `${before.fileName}：暂不支持 1904 日期系统`);
     for (const sheet of workbook.sheets) {
-      onProgress?.({ phase: 'preflight', fileName: before.fileName, sheetName: sheet.name, rows: 0 });
+      const reportRows = (rows) => onProgress?.({ phase: 'preflight', stage: 'scan', fileName: before.fileName, sheetName: sheet.name, rows });
+      reportRows(0);
       let meaningfulRows = 0;
       let headerCount = 0;
       let firstHeader = null;
@@ -212,14 +213,14 @@ async function inspectWorkbookFile(filePath, {
         }
         if (meaningfulRows % 10000 === 0) {
           metrics?.sampleMemory();
-          onProgress?.({ phase: 'preflight', fileName: before.fileName, sheetName: sheet.name, rows: meaningfulRows });
+          reportRows(meaningfulRows);
         }
       }));
       metrics?.add('sheets', 1);
       metrics?.add('rows', meaningfulRows);
       const status = diagnostics.length || (firstHeader && firstHeader.status !== 'ready') ? 'invalid'
         : firstHeader ? 'ready' : meaningfulRows ? 'unrecognized' : 'empty';
-      onProgress?.({ phase: 'preflight', fileName: before.fileName, sheetName: sheet.name, rows: meaningfulRows });
+      reportRows(meaningfulRows);
       if (status === 'unrecognized') diagnostics.push({ code: 'vcc-sheet-unrecognized', message: '非空且无法识别；如为说明页，需明确排除' });
       sources.push({ sourceId: randomUUID(), physicalFileId, fileName: before.fileName,
         sheetName: sheet.name, sheetIndex: sheet.sheetIndex, visibility: sheet.state,
@@ -282,7 +283,7 @@ async function detectChannelCorrections(file, sources, {
         scanned += 1;
         if (scanned % 10000 === 0) {
           metrics?.sampleMemory();
-          onProgress?.({ phase: 'preflight', fileName: file.fileName, sheetName: source.sheetName, rows: scanned });
+          onProgress?.({ phase: 'preflight', stage: 'corrections', fileName: file.fileName, sheetName: source.sheetName, rows: scanned });
         }
         const candidate = inspectChannelCorrectionCandidate({
           values, targetMonth, keyCellType, sourceRow: rowR
@@ -326,9 +327,11 @@ function resolveInspectionPaths(filePaths) {
 async function inspectWorkbookImportPlan(filePaths, options = {}) {
   const paths = resolveInspectionPaths(filePaths);
   const physicalFiles = [];
-  for (const filePath of paths) {
-    options.onProgress?.({ phase: 'preflight', fileName: path.basename(filePath), rows: 0 });
-    physicalFiles.push(await inspectWorkbook(filePath, options));
+  for (const [index, filePath] of paths.entries()) {
+    const onProgress = options.onProgress
+      && ((progress) => options.onProgress({ ...progress, fileIndex: index + 1, fileCount: paths.length }));
+    onProgress?.({ phase: 'preflight', stage: 'scan', fileName: path.basename(filePath), rows: 0 });
+    physicalFiles.push(await inspectWorkbook(filePath, { ...options, onProgress }));
   }
   return assembleImportPlan(physicalFiles, options);
 }

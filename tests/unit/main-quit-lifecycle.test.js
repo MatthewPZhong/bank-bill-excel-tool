@@ -8,8 +8,9 @@ const test = require('node:test');
 const espree = require('espree');
 
 const source = fs.readFileSync(path.resolve(__dirname, '../../src/main.js'), 'utf8');
-const declaration = espree.parse(source, { ecmaVersion: 'latest', range: true }).body
-  .find((node) => node.type === 'FunctionDeclaration' && node.id.name === 'prepareApplicationForQuit');
+const functionNamed = (name) => espree.parse(source, { ecmaVersion: 'latest', range: true }).body
+  .find((node) => node.type === 'FunctionDeclaration' && node.id.name === name);
+const declaration = functionNamed('prepareApplicationForQuit');
 assert.ok(declaration, '必须执行生产退出函数');
 
 function deferred() {
@@ -96,4 +97,47 @@ test('升级退出失败只释放持有的 updater token；非法 token 不开�
   await assert.rejects(context.prepareApplicationForQuit({ transitionOwner: 'app-updater', transitionToken: 'updater-token' }),
     (error) => error === failure);
   assert.deepEqual(events, ['assistant-stopped', 'business-idle', 'updater-released']);
+});
+
+// VCC 选文件预检不在业务登记的等待范围内，却可能持有本 runtime 的内存额度。
+function shutdownHarness(close) {
+  const events = [];
+  const runtime = {};
+  const shutdownDeclaration = functionNamed('shutdownBackgroundExecutionRuntimeGracefully');
+  const context = vm.createContext({
+    toolboxSplitReadOwners: new WeakMap(),
+    vccImportAdmissions: new WeakMap(close ? [[runtime, { close: () => close(events) }]] : []),
+    backgroundExecutionRuntimeManager: {
+      peek: () => runtime,
+      async shutdown() { events.push('runtime-closed'); return { leakedTransports: [], errors: [] }; }
+    }
+  });
+  vm.runInContext(source.slice(...shutdownDeclaration.range), context);
+  return { shutdown: () => context.shutdownBackgroundExecutionRuntimeGracefully(), events };
+}
+
+test('关闭后台 runtime 之前先等 VCC 预检线程全部退出', async () => {
+  const exit = deferred();
+  const { shutdown, events } = shutdownHarness(async (log) => {
+    log.push('vcc-closing');
+    await exit.promise;
+    log.push('vcc-closed');
+    return { closed: true, unclosedCount: 0 };
+  });
+  const closing = shutdown();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ['vcc-closing'], '线程未退出时不关闭 runtime');
+  exit.resolve();
+  await closing;
+  assert.deepEqual(events, ['vcc-closing', 'vcc-closed', 'runtime-closed']);
+
+  const unused = shutdownHarness(null);
+  await unused.shutdown();
+  assert.deepEqual(unused.events, ['runtime-closed'], '没有用过 VCC 准入时直接关闭');
+});
+
+test('VCC 预检线程关闭未确认时不继续关闭 runtime', async () => {
+  const { shutdown, events } = shutdownHarness(async () => ({ closed: false, unclosedCount: 1 }));
+  await assert.rejects(shutdown(), { code: 'VCC_IMPORT_CLOSE_UNCONFIRMED' });
+  assert.deepEqual(events, []);
 });

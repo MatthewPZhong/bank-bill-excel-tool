@@ -265,6 +265,21 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     );
     assert.deepEqual(formatter({ phase: 'preflight', fileName: '混合.xlsx', sheetName: '隐藏费用', rows: 22 }, false),
       { message: '正在预检 混合.xlsx / 隐藏费用：22 行', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'preflight', stage: 'scan', fileName: '混合.xlsx', sheetName: '费用', rows: 22, fileIndex: 1, fileCount: 1 }, false),
+      { message: '正在预检 混合.xlsx / 费用：22 行', tone: 'info' }, '只有一个文件时不写序号');
+    assert.deepEqual(formatter({ phase: 'preflight', stage: 'scan', fileName: '混合.xlsx', sheetName: '费用', rows: 22, fileIndex: 2, fileCount: 12 }, false),
+      { message: '正在预检 第 2/12 个文件 混合.xlsx / 费用：22 行', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'preflight', stage: 'corrections', fileName: '通道.xlsx', sheetName: 'S1', rows: 30000, fileIndex: 2, fileCount: 12 }, false),
+      { message: '正在检查可补录的行：第 2/12 个文件 通道.xlsx / S1：30,000 行', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'preflight', fileCount: 4, completedFiles: 0, rows: 120000, correctionRows: 0 }, false),
+      { message: '正在预检：已完成 0/4 个文件，已读取 120,000 行', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'preflight', fileCount: 4, completedFiles: 3, rows: 1200000, correctionRows: 50000 }, false),
+      { message: '正在预检：已完成 3/4 个文件，已读取 1,200,000 行，补录检查 50,000 行', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'waiting', waitedMs: 12400, maxWaitMs: 60000 }, false),
+      { message: '正在等待其他后台任务结束或内存空出（已等待 12 秒，满 60 秒后直接开始）…', tone: 'info' });
+    assert.deepEqual(formatter({ phase: 'waiting', waitedMs: null, maxWaitMs: null }, false),
+      { message: '正在等待其他后台任务结束或内存空出…', tone: 'info' });
+    assert.equal(formatter({ phase: 'waiting', waitedMs: 1, maxWaitMs: 2 }, true), null, '已点取消时保持取消提示');
     assert.deepEqual(formatter({ phase: 'reading', sourceType: 'recharge_refund', sourceFile: '混合.xlsx', sheetName: '充值二', rows: 2 }, false),
       { message: '正在导入 VCC充值清退明细（混合.xlsx / 充值二）：2 行', tone: 'info' });
     assert.deepEqual(formatter({ phase: 'summarizing', physicalFileCount: 1, businessSheetCount: 6, rows: 26 }, false),

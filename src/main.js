@@ -492,6 +492,7 @@ const {
 //   路由只决定临时目录位置与发布 kind；普通文件分支的生成同样走 dispatchLargeSplit。回传契约逐字节一致（前端零改动）。
 const { shouldUseLargeChannel } = require('./main-process/toolbox-large-split-router');
 const { dispatchLargeSplit } = require('./main-process/toolbox-large-split-dispatch');
+const { createVccImportAdmission } = require('./main-process/vcc-financial-op-import-admission');
 const { createToolboxSplitReadOwner } = require('./main-process/toolbox-split-read-owner');
 const { recoverToolboxScanResources } = require('./main-process/toolbox-scan-resources');
 // v2.1.9 N5 T26（spec §5.4 🔴 对外契约破坏性变更）：场景命中行独立报表 writer
@@ -1220,6 +1221,16 @@ const vccOpCalcSession = createVccOpCalcSession({
   getDb: () => database && database.db
 });
 
+// 每代后台 runtime 各有一个：退出失败后恢复运行时会换新的 runtime，旧的准入对象已关闭，不再使用。
+const vccImportAdmissions = new WeakMap();
+function getVccImportAdmission() {
+  const runtime = backgroundExecutionRuntimeManager.get();
+  if (!vccImportAdmissions.has(runtime)) {
+    vccImportAdmissions.set(runtime, createVccImportAdmission({ governor: runtime.resourceGovernor }));
+  }
+  return vccImportAdmissions.get(runtime);
+}
+
 function getVccFinancialOpService() {
   if (!database || !database.db) throw new Error('数据库未初始化');
   if (!vccFinancialOpService) {
@@ -1262,6 +1273,7 @@ function getVccFinancialOpService() {
       operationDiagnosticLogger: (diagnostic) => {
         appendActivityLogEntry({ ...describeVccDiagnostic(diagnostic), source: 'main', domain: 'vcc-financial-op' });
       },
+      importAdmissionProvider: getVccImportAdmission,
       archiveRepositoryProvider: () => (
         archiveCenterService
         && archiveCenterService.service
@@ -27325,6 +27337,11 @@ async function shutdownBackgroundExecutionRuntimeGracefully() {
         details: pending.cleanupFailures.map((item) => `${item.code || 'PENDING'}: ${item.message || '清理待重试'}`) });
       } catch (error) { console.warn('扫描补偿诊断写入日志失败，责任记录继续保留', error); }
     }
+  }
+  // VCC 选文件预检不在业务登记的等待范围内，可能正持有本 runtime 的内存额度：先取消并等线程全部退出。
+  const vccImportAdmission = runtime && vccImportAdmissions.get(runtime);
+  if (vccImportAdmission && !(await vccImportAdmission.close()).closed) {
+    throw Object.assign(new Error('VCC 财务OP预检线程尚未关闭'), { code: 'VCC_IMPORT_CLOSE_UNCONFIRMED' });
   }
   const report = await backgroundExecutionRuntimeManager.shutdown({ timeoutMs: 5000 });
   const leakedTransports = Array.isArray(report && report.leakedTransports)

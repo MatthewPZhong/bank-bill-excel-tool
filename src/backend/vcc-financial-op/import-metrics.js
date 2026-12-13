@@ -70,4 +70,31 @@ function measureStage(metrics, stage, work) {
   return metrics ? metrics.measure(stage, work) : work();
 }
 
-module.exports = { PERFORMANCE_OPERATION, createImportMetrics, measureStage };
+// 执行一个动作；无论成功、失败还是取消，结束时都回传一条性能诊断。post 是 Worker 的 postMessage。
+async function runMeasured(action, post, work) {
+  const metrics = createImportMetrics();
+  let completed = false;
+  try {
+    const result = await work(metrics);
+    completed = true;
+    return result;
+  } finally {
+    post({ type: 'diagnostic', diagnostic: { operation: PERFORMANCE_OPERATION, action, completed, ...metrics.snapshot() } });
+  }
+}
+
+// 多个线程各自的性能诊断 → 整批合计。数量相加，内存取最大；总耗时与线程数由调用方给出。
+//   不合计分阶段耗时：各线程同时进行，相加后会超过总耗时，反而看不出快慢。
+function combineMetrics(diagnostics, { action, completed, threads, totalMs }) {
+  const sum = (read) => diagnostics.reduce((total, item) => total + count(read(item)), 0);
+  const highest = (read) => diagnostics.reduce((peak, item) => Math.max(peak, count(read(item))), 0);
+  return Object.freeze({
+    operation: PERFORMANCE_OPERATION, action, completed, threads, totalMs: Math.round(totalMs), stageMs: Object.freeze({}),
+    ...Object.fromEntries(COUNTER_NAMES.map((name) => [name, sum((item) => item[name])])),
+    sharedStrings: Object.freeze(Object.fromEntries(SHARED_STRING_NAMES.map((name) => [name, sum((item) => item.sharedStrings?.[name])]))),
+    peakIsolateBytes: highest((item) => item.peakIsolateBytes),
+    peakRssBytes: highest((item) => item.peakRssBytes)
+  });
+}
+
+module.exports = { PERFORMANCE_OPERATION, combineMetrics, createImportMetrics, measureStage, runMeasured };

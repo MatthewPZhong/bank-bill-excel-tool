@@ -331,3 +331,25 @@ test('预检 Worker 在成功、失败和取消时都先回传性能记录再给
   assert.deepEqual([checked.at(-2).diagnostic.action, checked.at(-2).diagnostic.files, Object.keys(checked.at(-2).diagnostic.stageMs)],
     ['revalidate-plan', 1, ['hash']]);
 });
+
+// ---- 进度 ----
+
+test('进度写明阶段与第几个文件：扫描与补录检查分开，文件序号从 1 起，重复选择只算一个', async (t) => {
+  const dir = temporary(t);
+  const first = writeBook(dir, '通道.xlsx', [{ name: '通道', rows: [CHANNEL_HEADERS, ...Array.from({ length: 10001 }, (_item, index) => channelRow(`P-${index}`))] }]);
+  const second = writeBook(dir, '充值.xlsx', [{ name: '充值', rows: [RECHARGE_HEADERS, RECHARGE_HEADERS.map(() => '1')] }]);
+  const events = [];
+  await plan.inspectWorkbookImportPlan([first, second, first], { targetMonth: MONTH, onProgress: (event) => events.push(event) });
+  assert.ok(events.every((event) => event.phase === 'preflight' && event.fileCount === 2));
+  const steps = events.map((event) => [event.stage, event.fileIndex, event.fileName, event.sheetName || null, event.rows]);
+  assert.deepEqual(steps, [
+    ['scan', 1, '通道.xlsx', null, 0],
+    ['scan', 1, '通道.xlsx', '通道', 0],
+    ['scan', 1, '通道.xlsx', '通道', 10000],
+    ['scan', 1, '通道.xlsx', '通道', 10002],
+    ['corrections', 1, '通道.xlsx', '通道', 10000],
+    ['scan', 2, '充值.xlsx', null, 0],
+    ['scan', 2, '充值.xlsx', '充值', 0],
+    ['scan', 2, '充值.xlsx', '充值', 2]
+  ], '行数含表头行，与原来的口径相同');
+});

@@ -1,0 +1,88 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { validateExecutionMemoryConfig } = require('../background-execution/execution-memory-config');
+
+// VCC 财务OP 导入的内存档位。与工具箱拆分的 PHASES 分开维护，改这里不影响工具箱已验收档位的摘要。
+//   预检一档含多个线程，每个线程额度相同；正式导入固定一个线程。
+//   额度只用来按可用内存选档，不是对任意文件的最低配置承诺；档位写进 memory-qualification.json 之前不会被使用。
+const MIB = 1024 ** 2;
+
+// 单位 MiB。预检实测：100 万行、共享字符串写到临时文件时，一个线程的堆与 external 合计约 270 MiB，
+//   堆上限压到 256 MiB 仍能完成且不变慢；正式导入约 295 MiB。下面的上限都留了余量。
+const INSPECT_THREAD = Object.freeze({ total: 512, oldHeap: 384, youngHeap: 32, sharedStrings: 64, stringCache: 32, styles: 32, sqliteCache: 0, connections: 0 });
+const IMPORT_THREAD = Object.freeze({ total: 1024, oldHeap: 640, youngHeap: 32, sharedStrings: 64, stringCache: 32, styles: 0, sqliteCache: 64, connections: 1 });
+const SYSTEM_RESERVE_MIB = 192;
+
+const DEFINITIONS = Object.freeze({
+  'vcc-inspect-x4-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 4, thread: INSPECT_THREAD }),
+  'vcc-inspect-x2-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 2, thread: INSPECT_THREAD }),
+  'vcc-inspect-x1-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 1, thread: INSPECT_THREAD }),
+  'vcc-import-x1-v1': Object.freeze({ phaseKey: 'vcc-import', threads: 1, thread: IMPORT_THREAD })
+});
+const VCC_MEMORY_PROFILE_IDS = Object.freeze(Object.keys(DEFINITIONS));
+
+const VCC_IMPORT_ACTION = 'vcc-financial-op:import';
+// 动作名同时表达本次最多用几个线程；候选按线程数从多到少依次尝试。
+const VCC_MEMORY_ACTIONS = Object.freeze({
+  'vcc-financial-op:inspect:x4': Object.freeze(['vcc-inspect-x4-v1', 'vcc-inspect-x2-v1', 'vcc-inspect-x1-v1']),
+  'vcc-financial-op:inspect:x2': Object.freeze(['vcc-inspect-x2-v1', 'vcc-inspect-x1-v1']),
+  'vcc-financial-op:inspect:x1': Object.freeze(['vcc-inspect-x1-v1']),
+  [VCC_IMPORT_ACTION]: Object.freeze(['vcc-import-x1-v1'])
+});
+
+// 线程数不超过文件数与 CPU 核数 − 2（留给界面和系统）。
+function vccInspectThreadLimit(fileCount, parallelism) {
+  return Math.max(1, Math.min(4, Math.floor(fileCount) || 1, (Math.floor(parallelism) || 1) - 2));
+}
+
+function vccInspectAction(threadLimit) {
+  if (threadLimit >= 3) return 'vcc-financial-op:inspect:x4';
+  return threadLimit === 2 ? 'vcc-financial-op:inspect:x2' : 'vcc-financial-op:inspect:x1';
+}
+
+function vccMemoryProfile(profileId, evidenceId = null) {
+  if (!Object.hasOwn(DEFINITIONS, profileId)) throw new TypeError('VCC 内存档位无效');
+  const { phaseKey, threads, thread } = DEFINITIONS[profileId];
+  const total = (mebibytes) => mebibytes * threads * MIB;
+  const config = {
+    version: 1, profileId, phaseKey,
+    phaseMemoryBytes: total(thread.total),
+    systemReserveBytes: SYSTEM_RESERVE_MIB * MIB,
+    sstMemoryBytes: total(thread.sharedStrings),
+    sstCacheBytes: total(thread.stringCache),
+    styleCacheBytes: total(thread.styles),
+    sqliteAggregateCacheBytes: total(thread.sqliteCache),
+    maxOpenConnections: thread.connections,
+    // 0 表示不设上限：原来能导入的超长单元格和超宽行，换成这条路径后也要能导入。
+    maxInFlightBytes: 0, maxSingleRecordBytes: 0,
+    workerLimits: { maxOldGenerationSizeMb: thread.oldHeap, maxYoungGenerationSizeMb: thread.youngHeap },
+    validatedEvidenceId: evidenceId
+  };
+  const policyDigest = createHash('sha256').update(JSON.stringify({ ...config, validatedEvidenceId: null })).digest('hex');
+  return validateExecutionMemoryConfig({ ...config, policyDigest });
+}
+
+// 档位 → 每个 Worker 的额度。config 为空（没有取得档位）时按原来的单线程方式：一个线程、不设限制。
+function vccThreadBudget(config) {
+  if (!config) return Object.freeze({ profileId: null, threads: 1, resourceLimits: undefined, readerBudgets: undefined, memoryLimits: null });
+  const { threads } = DEFINITIONS[config.profileId];
+  return Object.freeze({
+    profileId: config.profileId,
+    threads,
+    resourceLimits: config.workerLimits,
+    readerBudgets: Object.freeze({
+      memoryBudgetBytes: config.sstMemoryBytes / threads,
+      directReadCacheBytes: config.sstCacheBytes / threads,
+      lruMaxEntries: 8192
+    }),
+    // checkExecutionMemory 只读这两项：本线程用量不超过自己的份额，系统可用内存不低于余量的 1/4。
+    memoryLimits: Object.freeze({
+      phaseMemoryBytes: config.phaseMemoryBytes / threads,
+      systemReserveBytes: config.systemReserveBytes
+    })
+  });
+}
+
+module.exports = { VCC_IMPORT_ACTION, VCC_MEMORY_ACTIONS, VCC_MEMORY_PROFILE_IDS,
+  vccInspectAction, vccInspectThreadLimit, vccMemoryProfile, vccThreadBudget };

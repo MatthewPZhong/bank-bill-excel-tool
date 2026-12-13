@@ -25,7 +25,11 @@ const STAGE_LABELS = Object.freeze({
 const ADMISSION_REASONS = Object.freeze({
   unqualified: '没有通过验收的内存档位，按原来的单线程方式运行',
   admitted: '已按可用内存选定档位',
-  'wait-timeout': '等待其他后台任务超时，按原来的单线程方式运行'
+  'wait-timeout': '等待其他后台任务或可用内存超时，按原来的单线程方式运行',
+  'budget-unavailable': '本机内存总量不足以使用任何档位，按原来的单线程方式运行',
+  'sample-unavailable': '读不到系统可用内存，按原来的单线程方式运行',
+  'limit-exceeded': '所需内存超过档位额度，改用原来不限内存的单线程方式',
+  'admission-failed': '内存准入不可用，按原来的单线程方式运行'
 });
 
 function token(value) {
@@ -57,11 +61,12 @@ function describePerformance(diagnostic) {
     message: `VCC 财务OP${action}性能记录${diagnostic.completed === false ? '（未完成）' : ''}`,
     details: [
       `数据量：文件 ${number(diagnostic.files)} 个，${megabytes(diagnostic.sourceBytes)} MB；工作表 ${number(diagnostic.sheets)} 张；${rows} 行`,
-      `耗时：${seconds(totalMs)} 秒${totalMs > 0 && rows > 0 ? `，约 ${Math.round(rows / (totalMs / 1000))} 行/秒` : ''}`,
+      `耗时：${seconds(totalMs)} 秒${totalMs > 0 && rows > 0 ? `，约 ${Math.round(rows / (totalMs / 1000))} 行/秒` : ''}`
+        + `${number(diagnostic.threads) > 0 ? `，同时检查 ${number(diagnostic.threads)} 个文件` : ''}`,
       ...(stages.length ? [`分阶段：${stages.join('；')}`] : []),
       `共享字符串：${number(strings.strings)} 条，写到临时文件的工作簿 ${number(strings.spilledWorkbooks)}/${number(strings.workbooks)} 个；`
         + `读盘 ${number(strings.diskReads)} 次，缓存命中 ${number(strings.cacheHits)} 次，未命中 ${number(strings.cacheMisses)} 次`,
-      `内存峰值：本线程 ${megabytes(diagnostic.peakIsolateBytes)} MB，整个进程 ${megabytes(diagnostic.peakRssBytes)} MB`
+      `内存峰值：单个线程 ${megabytes(diagnostic.peakIsolateBytes)} MB，整个进程 ${megabytes(diagnostic.peakRssBytes)} MB`
     ]
   };
 }
