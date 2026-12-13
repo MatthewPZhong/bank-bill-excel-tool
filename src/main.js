@@ -328,6 +328,7 @@ const {
 } = require('./main-process/vcc-op-calc/save-run-lifecycle');
 // v3.1.6：VCC财务OP校验（四类明细幂等、逐币种计算、系统OP比较与归档）。
 const { createVccFinancialOpService } = require('./main-process/vcc-financial-op-service');
+const { describeVccDiagnostic } = require('./main-process/vcc-financial-op-diagnostics');
 const { resolveVccSourceStructures } = require('./main-process/vcc-financial-op-source-structures');
 const { resolveFlowStatementStructure } = require('./main-process/flow-statement-structure');
 const { bankStatementSourceHeaders, resolveBankStatementStructure } = require('./main-process/bank-statement-structure');
@@ -1257,6 +1258,9 @@ function getVccFinancialOpService() {
           source: 'main',
           domain: 'vcc-financial-op'
         });
+      },
+      operationDiagnosticLogger: (diagnostic) => {
+        appendActivityLogEntry({ ...describeVccDiagnostic(diagnostic), source: 'main', domain: 'vcc-financial-op' });
       },
       archiveRepositoryProvider: () => (
         archiveCenterService

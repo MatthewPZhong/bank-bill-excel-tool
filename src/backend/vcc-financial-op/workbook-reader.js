@@ -23,6 +23,7 @@ const {
   headersEqual,
   isLegacyPendingHeaders,
   isSystemOpHeaders,
+  normalizeHeader,
   normalizeHeaderRow
 } = require('./definitions');
 const { createSourceProjection } = require('./source-structure');
@@ -46,10 +47,18 @@ function openReadStream(zip, entry) {
   });
 }
 
+const SHARED_STRINGS_ENTRY_NAME = 'xl/sharedStrings.xml';
+
+// options.reusableSharedStrings = { provider, entryPath }：同一文件已由另一个读取器载入的共享字符串。
+//   仅当它来自同一个 ZIP 条目时才直接使用（两处载入走同一个解析函数，取值相同），由原读取器负责关闭；否则照常自行载入。
 async function openWorkbookSheets(filePath, options = {}) {
   const sourceFile = path.basename(filePath);
   const opened = await openZipWithEntries(sourceFile, filePath, { rejectDuplicateEntries: true });
   let sharedStrings = null;
+  let ownsSharedStrings = true;
+  const closeSharedStrings = async () => {
+    if (sharedStrings && ownsSharedStrings) await sharedStrings.close();
+  };
   const sstTempRoot = options.sstTempRoot || path.join(
     os.tmpdir(),
     `vcc-fin-op-sst-${crypto.randomUUID()}`
@@ -79,14 +88,20 @@ async function openWorkbookSheets(filePath, options = {}) {
     if (resolved.length === 0) {
       throw new BigTableImportError(`${sourceFile}：未找到可读取的数据 sheet`, []);
     }
-    const sharedStringsEntry = opened.entries.get('xl/sharedStrings.xml') || null;
-    sharedStrings = await loadSharedStringsProvider(opened.zip, sharedStringsEntry, {
+    const sharedStringsEntry = opened.entries.get(SHARED_STRINGS_ENTRY_NAME) || null;
+    const reusable = options.reusableSharedStrings;
+    if (reusable && reusable.provider && reusable.entryPath === (sharedStringsEntry ? SHARED_STRINGS_ENTRY_NAME : null)) {
+      sharedStrings = reusable.provider;
+      ownsSharedStrings = false;
+    } else sharedStrings = await loadSharedStringsProvider(opened.zip, sharedStringsEntry, {
       sourceFile,
       tempRoot: sstTempRoot,
       memoryBudgetBytes: options.sstMemoryBudgetBytes === undefined
         ? SST_MEMORY_BUDGET_BYTES : options.sstMemoryBudgetBytes,
       lruMaxEntries: options.sstLruMaxEntries === undefined
-        ? SST_LRU_MAX_ENTRIES : options.sstLruMaxEntries
+        ? SST_LRU_MAX_ENTRIES : options.sstLruMaxEntries,
+      directReadCacheBytes: options.sstDirectReadCacheBytes,
+      cancelToken: options.cancelToken
     });
     let closed = false;
     return {
@@ -100,16 +115,14 @@ async function openWorkbookSheets(filePath, options = {}) {
         if (closed) return;
         closed = true;
         try {
-          if (sharedStrings) await sharedStrings.close();
+          await closeSharedStrings();
         } finally {
           try { opened.zip.close(); } catch (_error) { /* ignore */ }
         }
       }
     };
   } catch (error) {
-    if (sharedStrings) {
-      try { await sharedStrings.close(); } catch (_closeError) { /* ignore */ }
-    }
+    try { await closeSharedStrings(); } catch (_closeError) { /* ignore */ }
     try { opened.zip.close(); } catch (_closeError) { /* ignore */ }
     throw error;
   }
@@ -440,10 +453,21 @@ async function streamStoredDetailRows(filePath, sourceType, rawContractVersion, 
     indexes: Object.fromEntries(headers.map((header, index) => [header, index])) });
 }
 
+// 只读部分列时，某行的这些列都等于表头文字：可能是重复表头，须整行解码才能确认。
+class PartialHeaderRowError extends Error {
+  constructor(rowR) {
+    super(`第 ${rowR} 行需要整行读取后才能判断是否为重复表头`);
+    this.name = 'PartialHeaderRowError';
+    this.code = 'vcc-partial-header-row';
+  }
+}
+
 // sourceHeaders：导入时结构（用户版本，见 source-structure.js）。表头定位、业务键单元格类型按它取，
 //   读出的行立即对应回 definition.headers 的内置列序，onDataRow 收到的 values 始终为内置列序。
+// onlyHeaders：数据行只解码这些内置列（其余列为空串），用于只判断少数字段的预检；
+//   遇到疑似重复表头的行抛 PartialHeaderRowError，由调用方改为整行读取重来。
 async function streamRowsWithDefinition(filePath, sourceType, {
-  onDataRow, onProgress, workbook: sharedWorkbook, sourceHeaders, ...selection
+  onDataRow, onProgress, workbook: sharedWorkbook, sourceHeaders, onlyHeaders = null, ...selection
 } = {}, canonicalDefinition) {
   if (!canonicalDefinition) throw new Error(`不支持的明细原表类型：${sourceType}`);
   const projection = createSourceProjection(canonicalDefinition.headers, sourceHeaders);
@@ -451,6 +475,15 @@ async function streamRowsWithDefinition(filePath, sourceType, {
     ? { ...canonicalDefinition, headers: projection.headers,
       indexes: Object.fromEntries(projection.headers.map((header, index) => [header, index])) }
     : canonicalDefinition;
+  const onlyIndexes = onlyHeaders
+    ? [...new Set(onlyHeaders.map((header) => projection.sourceIndexOfCanonical(header)).filter((index) => index >= 0))]
+    : null;
+  if (onlyIndexes && onlyIndexes.length === 0) throw new TypeError('只读部分列时至少需要一个有效列');
+  // 整行等于表头时首列（只读部分列时为所选各列）必然等于表头文字：先比这几列，绝大多数数据行不必整行规范化。
+  const headerProbeIndexes = onlyIndexes || [0];
+  const looksLikeHeader = (values) => headerProbeIndexes.every((index) => (
+    normalizeHeader(values[index]) === definition.headers[index]
+  ));
   const workbook = sharedWorkbook || await openWorkbookSheets(filePath);
   try {
     const found = await findDetailSheet(workbook, definition, selection);
@@ -463,7 +496,7 @@ async function streamRowsWithDefinition(filePath, sourceType, {
       stream,
       expectedHeaders: definition.headers,
       sharedStrings: workbook.sharedStrings,
-      valueColumnWhitelist: null,
+      valueColumnWhitelist: onlyIndexes ? new Set(onlyIndexes) : null,
       cellTypeColumnWhitelist: new Set([definition.indexes[definition.keyHeader]]),
       collectAllColumns: (rowR) => rowR === found.headerRow,
       onRow: ({ rowR, values, hasAnyCellText, cellTypes }) => {
@@ -487,7 +520,9 @@ async function streamRowsWithDefinition(filePath, sourceType, {
           return;
         }
         if (rowR < found.headerRow || !hasAnyCellText) return;
-        if (headersEqual(values, definition.headers)) {
+        const suspect = looksLikeHeader(values);
+        if (suspect && onlyIndexes) throw new PartialHeaderRowError(rowR);
+        if (suspect && headersEqual(values, definition.headers)) {
           const error = new BigTableImportError(`${workbook.sourceFile} / ${found.sheet.name}：第 ${rowR} 行存在重复业务表头`, []);
           error.code = 'vcc-sheet-ambiguous';
           throw error;
@@ -513,6 +548,7 @@ async function streamRowsWithDefinition(filePath, sourceType, {
 }
 
 module.exports = {
+  PartialHeaderRowError,
   streamStoredDetailRows,
   PREVIEW_COLUMN_COUNT,
   PREVIEW_MEANINGFUL_ROWS,

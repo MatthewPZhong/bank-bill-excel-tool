@@ -29,6 +29,8 @@ const {
   systemHeaderCandidate,
   systemHeaderMismatchDetails
 } = require('./workbook-reader');
+const { richReaderOptions } = require('./reader-budgets');
+const { measureStage } = require('./import-metrics');
 const repository = require('../vcc-financial-op-db/repository');
 const {
   attachSourceIdentity,
@@ -857,24 +859,30 @@ async function readSystemOpSheetCandidates(file, selectedSheet, targetMonth, wor
 }
 
 async function importSystemOpWorkbookGroup(options) {
+  const { metrics = null } = options;
   const prepared = [];
   let actualRows = 0;
   for (const file of options.files) {
     if (!file.sheets) { prepared.push(file); continue; }
     let workbook;
     try {
-      workbook = await openRichWorkbook(file.filePath, { memoryBudgetBytes: 64 * 1024 * 1024, lruMaxEntries: 8192,
-        cancelToken: { get cancelled() { return !!options.shouldCancel?.(); } } });
+      workbook = await measureStage(metrics, 'open', () => openRichWorkbook(file.filePath, {
+        ...richReaderOptions(options.readerBudgets),
+        cancelToken: { get cancelled() { return !!options.shouldCancel?.(); } }
+      }));
+      metrics?.add('files', 1);
+      metrics?.add('sourceBytes', file.sizeBytes);
       for (const selectedSheet of file.sheets) {
         const rowsBeforeSheet = actualRows;
         try {
-          const candidates = await readSystemOpSheetCandidates(file, selectedSheet, options.targetMonth, workbook, {
+          const candidates = await measureStage(metrics, 'read', () => readSystemOpSheetCandidates(file, selectedSheet, options.targetMonth, workbook, {
             onReadProgress(sheetRows) {
               actualRows = rowsBeforeSheet + sheetRows;
               options.onProgress?.({ phase: 'reading', sourceType: SOURCE_TYPES.SYSTEM_OP,
                 sourceFile: file.fileName, sheetName: selectedSheet.sheetName, rows: actualRows });
             }
-          });
+          }));
+          metrics?.add('sheets', 1);
           prepared.push({ ...file, ...selectedSheet, snapshotCandidates: candidates });
         } catch (error) {
           if (options.shouldCancel?.()) { error.code = 'vcc-import-cancelled'; throw error; }
@@ -884,11 +892,17 @@ async function importSystemOpWorkbookGroup(options) {
     } catch (error) {
       if (options.shouldCancel?.()) { error.code = 'vcc-import-cancelled'; throw error; }
       prepared.push({ ...file, snapshotReadError: error });
-    } finally { if (workbook) await workbook.close(); }
+    } finally {
+      if (workbook) {
+        metrics?.addSharedStrings(workbook.sharedStrings);
+        await workbook.close();
+      }
+    }
     // 关闭会让出事件循环；继续读取下一文件或同步提交前复核取消。
     throwIfCancelled(options.shouldCancel);
   }
-  return importSystemOpGroup({ ...options, files: prepared });
+  metrics?.add('rows', actualRows);
+  return measureStage(metrics, 'promote', () => importSystemOpGroup({ ...options, files: prepared }));
 }
 
 function readSystemOpSnapshots(filePath, targetMonth, preferredSheetName = '') {

@@ -147,11 +147,11 @@ function baseMappedRow({
   sheetName,
   sourceRow,
   keyCellType
-}) {
+}, withContentHash) {
   const definition = getSourceDefinition(sourceType);
   if (!definition) throw new Error(`不支持的 VCC 财务OP原表类型：${sourceType}`);
   const normalizedValues = definition.headers.map((_header, index) => rawText(values[index]));
-  const rawJson = JSON.stringify(normalizedValues);
+  const rawJson = withContentHash ? JSON.stringify(normalizedValues) : null;
   const keyRaw = rowValue(normalizedValues, definition, definition.keyHeader);
   const key = text(keyRaw);
   return {
@@ -159,9 +159,9 @@ function baseMappedRow({
     targetMonth,
     idempotencyKeyRaw: rawText(keyRaw),
     idempotencyKey: key,
-    contentHash: sourceType === SOURCE_TYPES.PENDING
+    contentHash: !withContentHash ? null : (sourceType === SOURCE_TYPES.PENDING
       ? pendingContentHash(normalizedValues, PENDING_RAW_CONTRACT_V2)
-      : contentHash(sourceType, rawJson, assignedSubject),
+      : contentHash(sourceType, rawJson, assignedSubject)),
     hashVersion: sourceType === SOURCE_TYPES.PENDING ? PENDING_HASH_VERSION : HASH_VERSION,
     rawContractVersion: sourceType === SOURCE_TYPES.PENDING
       ? PENDING_RAW_CONTRACT_V2
@@ -393,6 +393,14 @@ function channelCorrectionProblems(fieldValue, targetMonth) {
     .filter((problem) => problem.message);
 }
 
+// 补录判定用到的列：业务键、账单日期与可补录字段。预检只解码这些列；
+//   validateCommon / mapChannel 的校验若改用其他列，须同步加入（channel-correction 用例逐行对照整行读取）。
+const CHANNEL_CORRECTION_HEADERS = Object.freeze([
+  getSourceDefinition(SOURCE_TYPES.CHANNEL).keyHeader,
+  getSourceDefinition(SOURCE_TYPES.CHANNEL).monthHeader,
+  ...CHANNEL_CORRECTABLE_FIELDS
+]);
+
 function channelFieldValueGetter(values, definition) {
   return (field) => rowValue(values, definition, field);
 }
@@ -401,7 +409,8 @@ function channelFieldValueGetter(values, definition) {
 function inspectChannelCorrectionCandidate({ values, targetMonth, keyCellType, sourceRow }) {
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) return null;
-  const mapped = mapDetailRow({
+  // 与正式导入同一套校验和映射；内容哈希不参与判定，不计算（每行两次 SHA-256 占预检的相当一部分）。
+  const mapped = mapRow({
     sourceType: SOURCE_TYPES.CHANNEL,
     values,
     targetMonth: normalizedMonth,
@@ -410,7 +419,7 @@ function inspectChannelCorrectionCandidate({ values, targetMonth, keyCellType, s
     sheetName: '',
     sourceRow,
     keyCellType
-  });
+  }, { withContentHash: false });
   if (mapped.disposition !== 'format_error') return null;
   const definition = getSourceDefinition(SOURCE_TYPES.CHANNEL);
   if (mapped.validationField === definition.monthHeader) return null;
@@ -431,9 +440,10 @@ function inspectChannelCorrectionCandidate({ values, targetMonth, keyCellType, s
 }
 
 function mapDetailRow(input) {
-  const targetMonth = normalizeYearMonth(input && input.targetMonth);
-  if (!targetMonth) throw new Error(`导入账期格式无效：${input && input.targetMonth}`);
-  let row = baseMappedRow({ ...input, targetMonth });
+  return mapRow(input, { withContentHash: true });
+}
+
+function applyContentHash(row, input) {
   if (row.sourceType === SOURCE_TYPES.RECHARGE || row.sourceType === SOURCE_TYPES.FEE_FX) {
     applyCanonicalCurrencyHash(row, ['我方币种']);
   } else if (row.sourceType === SOURCE_TYPES.PENDING) {
@@ -442,6 +452,14 @@ function mapDetailRow(input) {
     const currencyHeader = channelCurrencyHeaderForHash(row);
     if (currencyHeader) applyCanonicalCurrencyHash(row, [currencyHeader], input.assignedSubject);
   }
+}
+
+// withContentHash=false 只用于预检的补录判定：rawJson 与 contentHash 为 null，其余字段与校验结果不变。
+function mapRow(input, { withContentHash }) {
+  const targetMonth = normalizeYearMonth(input && input.targetMonth);
+  if (!targetMonth) throw new Error(`导入账期格式无效：${input && input.targetMonth}`);
+  let row = baseMappedRow({ ...input, targetMonth }, withContentHash);
+  if (withContentHash) applyContentHash(row, input);
   row = validateCommon(row, input.assignedSubject);
   if (row.disposition) return row;
 
@@ -502,6 +520,7 @@ module.exports = {
   mapDetailRow,
   mappedRowToInsertParams,
   CHANNEL_CORRECTABLE_FIELDS,
+  CHANNEL_CORRECTION_HEADERS,
   channelAmountGroup,
   channelRequiredFields,
   channelCorrectionProblems,

@@ -226,7 +226,9 @@ async function importFiles({
   batchId,
   archiveHandoffFiles,
   channelCorrections = [],
-  provenance = null
+  provenance = null,
+  readerBudgets = undefined,
+  metrics = null
 }) {
   const normalizedBatchId = normalizeImportBatchId(batchId);
   const correctionIndex = indexChannelCorrections(channelCorrections);
@@ -339,7 +341,9 @@ async function importFiles({
           onProgress: reportProgress,
           shouldCancel,
           corrections: sourceType === SOURCE_TYPES.CHANNEL ? correctionIndex : null,
-          provenance
+          provenance,
+          readerBudgets,
+          metrics
         });
         records.push(detailRecordResult(record, db));
       } else if (sourceType === SOURCE_TYPES.SYSTEM_OP) {
@@ -350,7 +354,9 @@ async function importFiles({
           files: sourceFiles,
           recordId: recordIds.get(sourceType),
           onProgress: reportProgress,
-          shouldCancel
+          shouldCancel,
+          readerBudgets,
+          metrics
         })), db));
       } else {
         throw new Error(`不支持的 VCC 财务OP原表类型：${sourceType}`);

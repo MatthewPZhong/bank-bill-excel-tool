@@ -21,6 +21,8 @@ const {
   hashSourceFiles,
   sourceIdentityFromError
 } = require('./source-lineage');
+const { sheetReaderOptions } = require('./reader-budgets');
+const { measureStage } = require('./import-metrics');
 const repository = require('../vcc-financial-op-db/repository');
 
 const DETAIL_SOURCE_TYPES = new Set([
@@ -31,6 +33,7 @@ const DETAIL_SOURCE_TYPES = new Set([
 ]);
 const IMPORT_CANCELLED_CODE = 'vcc-import-cancelled';
 const STAGING_COMMIT_INTERVAL = 50000;
+const MEMORY_SAMPLE_INTERVAL = 10000;
 
 function throwIfCancelled(shouldCancel) {
   if (typeof shouldCancel !== 'function' || !shouldCancel()) return;
@@ -576,7 +579,9 @@ async function importDetailGroup({
   onProgress,
   shouldCancel,
   corrections = null,
-  provenance = null
+  provenance = null,
+  readerBudgets = undefined,
+  metrics = null
 }) {
   if (!DETAIL_SOURCE_TYPES.has(sourceType)) throw new Error(`不是明细原表类型：${sourceType}`);
   const normalizedMonth = normalizeYearMonth(targetMonth);
@@ -613,14 +618,18 @@ async function importDetailGroup({
       throwIfCancelled(shouldCancel);
       let workbook;
       try {
-        workbook = await openWorkbookSheets(file.filePath);
+        workbook = await measureStage(metrics, 'open', () => (
+          openWorkbookSheets(file.filePath, sheetReaderOptions(readerBudgets))
+        ));
+        metrics?.add('files', 1);
+        metrics?.add('sourceBytes', file.sizeBytes);
         for (const selectedSheet of file.sheets || [file]) {
           throwIfCancelled(shouldCancel);
           const sheetCorrections = sourceType === SOURCE_TYPES.CHANNEL && corrections
             ? corrections.get(channelCorrectionSheetKey(file.physicalFileId, selectedSheet.sheetIndex)) || null
             : null;
           const appliedRows = new Set();
-          const fileResult = await streamDetailRows(file.filePath, sourceType, {
+          const fileResult = await measureStage(metrics, 'read', () => streamDetailRows(file.filePath, sourceType, {
           workbook,
           sheetName: selectedSheet.sheetName,
           sheetIndex: selectedSheet.sheetIndex,
@@ -658,6 +667,7 @@ async function importDetailGroup({
             const params = mappedRowToInsertParams(recordId, mapped);
             insert.run(params[0], Number(file.importSourceId), ...params.slice(1));
             rawCount += 1;
+            if (metrics && rawCount % MEMORY_SAMPLE_INTERVAL === 0) metrics.sampleMemory();
             if (rawCount % STAGING_COMMIT_INTERVAL === 0) {
               commitStagingProgress(db, recordId, rawCount);
             }
@@ -674,7 +684,9 @@ async function importDetailGroup({
               });
             }
           }
-          });
+          }));
+          metrics?.add('sheets', 1);
+          metrics?.add('rows', fileResult.rowCount);
           if (fileResult.rowCount === 0) {
             const error = new Error(`${fileResult.sourceFile} / ${selectedSheet.sheetName || fileResult.sheetName}：${SOURCE_LABELS[sourceType]}没有数据行`);
             error.code = 'empty-source-shard';
@@ -687,11 +699,14 @@ async function importDetailGroup({
       } catch (error) {
         throw attachSourceIdentity(error, file);
       } finally {
-        if (workbook) await workbook.close();
+        if (workbook) {
+          metrics?.addSharedStrings(workbook.sharedStrings);
+          await workbook.close();
+        }
       }
       // 首次 SHA 记录与实际解析必须属于同一份字节内容。解析完成后、任何
       // effective 提升前再次全量核对；不一致只会留下文件级失败事件。
-      assertSourceFileMatchesSync(file);
+      await measureStage(metrics, 'hash', () => assertSourceFileMatchesSync(file));
     }
     throwIfCancelled(shouldCancel);
     if (rawCount === 0) throw new Error(`${SOURCE_LABELS[sourceType]}没有有效数据行`);
@@ -760,7 +775,9 @@ async function importDetailGroup({
       rows: rawCount
     });
   }
-  return classifyAndPromote(db, recordId, normalizedMonth, sourceType, { appliedCorrections, provenance });
+  return measureStage(metrics, 'promote', () => (
+    classifyAndPromote(db, recordId, normalizedMonth, sourceType, { appliedCorrections, provenance })
+  ));
 }
 
 async function importDetailBatch({
