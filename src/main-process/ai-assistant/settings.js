@@ -9,7 +9,8 @@
 const { DEFAULT_COLOR, normalizeColor } = require('./appearance');
 
 const LIMITS = Object.freeze({
-  idleSeconds: Object.freeze({ min: 5, max: 600, defaultValue: 20 }),
+  // v3.2.29：默认 20 → 5（范围不变）
+  idleSeconds: Object.freeze({ min: 5, max: 600, defaultValue: 5 }),
   dotDiameter: Object.freeze({ min: 32, max: 96, defaultValue: 48 }),
   // v3.2.27：默认 420 → 280（范围不变）
   capsuleWidth: Object.freeze({ min: 280, max: 720, defaultValue: 280 }),

@@ -91,6 +91,9 @@ test('必用列缺少、与旧 48 列 Pending 模板相同、表头含布尔值�
   const missing = await prepare(env.service, 'vcc-channel', env.write('通道-缺列.xlsx',
     getSourceDefinition(T.CHANNEL).headers.filter((header) => header !== '实际到账金额')));
   assert.equal(check(missing, '必用列').detail, '缺少 实际到账金额（程序按列名读取，区分大小写）');
+  const unmatched = await prepare(env.service, 'vcc-channel', env.write('通道-缺主对账id.xlsx',
+    getSourceDefinition(T.CHANNEL).headers.filter((header) => header !== '主对账id')));
+  assert.equal(check(unmatched, '必用列').detail, '缺少 主对账id（程序按列名读取，区分大小写）', '没有这一列就无法匹配拒付明细');
 
   const legacy = await prepare(env.service, 'vcc-removed-pending', env.write('Pending-旧48列.xlsx', PENDING_V1_HEADERS));
   assert.equal(legacy.verdict, 'fail');

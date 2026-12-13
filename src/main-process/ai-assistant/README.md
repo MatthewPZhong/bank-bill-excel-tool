@@ -20,7 +20,7 @@ v3.2.26 起，「设置 → AI设置 → AI助手」可启用一个常驻桌面�
 | 项 | 键 | 取值 |
 | --- | --- | --- |
 | 启用 | `ai_assistant_enabled` | 缺省关闭；托盘「AI助手」勾选项是同一个状态 |
-| 缩回时间（s）| `ai_assistant_idle_seconds` | 5–600，默认 20 |
+| 缩回时间（s）| `ai_assistant_idle_seconds` | 5–600，默认 5（v3.2.28 及以前为 20；保存过的保持原值）|
 | 圆点直径（px）| `ai_assistant_dot_diameter` | 32–96，默认 48 |
 | 胶囊宽度（px）| `ai_assistant_capsule_width` | 280–720，默认 280（v3.2.26 为 420）|
 | 对话框高度（px）| `ai_assistant_reply_height` | 160–960，默认 320；实际高度再收进所在屏幕的工作区（工作区高 − 圆点 − 间隔）|

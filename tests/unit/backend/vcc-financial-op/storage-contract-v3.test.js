@@ -13,6 +13,7 @@ const {
   assertVccStorageContract, getVccStorageContractVersion, registerVccStorageWriteCapability
 } = require('../../../../src/backend/vcc-financial-op-db/storage-contract');
 const { upgradeVccStorageFile } = require('../../../../src/backend/vcc-financial-op-db/storage-upgrade');
+const { downgradeToV3228 } = require('../../../helpers/vcc-legacy-storage');
 
 const root = path.resolve(__dirname, '../../../..');
 const legacyPath = path.join(root, 'src/backend/vcc-financial-op-db/storage-contract.js');
@@ -89,6 +90,33 @@ test('真实 v2 增量迁移保留全部业务行、来源 ID 与精度，支持
   assert.deepEqual(upgradeVccStorageFile(file), { upgraded: false, fromVersion: 3, toVersion: 3 });
 });
 
+test('没有补录、拒付相关表的 v2 库：升级到 v3 时一并补齐，中断后可重试', (t) => {
+  const { file, open } = fixture(t);
+  const old = open();
+  legacy.registerVccStorageWriteCapability(old);
+  downgradeToV3228(old, { dropCorrections: true });
+  const before = contents(old);
+  old.close();
+  assert.throws(() => upgradeVccStorageFile(file, {
+    faultInjector: (at) => { if (at.startsWith('after-widen:')) throw new Error(at); }
+  }), /after-widen/);
+  const untouched = open({ readOnly: true });
+  assert.deepEqual([contents(untouched), getVccStorageContractVersion(untouched)], [before, 2]);
+  untouched.close();
+
+  assert.deepEqual(upgradeVccStorageFile(file), { upgraded: true, fromVersion: 2, toVersion: 3 });
+  const db = open();
+  registerVccStorageWriteCapability(db);
+  assert.equal(assertVccStorageContract(db).tableCount, 27);
+  const after = new Map(contents(db));
+  for (const [tableName, rows] of before) {
+    const kept = after.get(tableName).map(({ preprocess_json: _json, ...row }) => row);
+    assert.deepEqual(kept.map((row) => ({ ...row })), rows.map((row) => ({ ...row })), tableName);
+  }
+  db.exec(`INSERT INTO vcc_fin_op_import_records (batch_id, target_month, source_type, source_files_json)
+    VALUES ('batch', '2026-08', 'dispute', '[]')`);
+});
+
 test('v3 迁移各持久断点均完整回滚，关闭连接后可以安全重试', (t) => {
   for (const phase of ['after-indexes', 'after-guards', 'after-marker', 'before-commit']) {
     const { file, open } = fixture(t);
@@ -158,7 +186,7 @@ test('v3.2.17 升级：v3 库缺少通道补录记录表时先建表与写保护
     db.exec('DROP TABLE vcc_fin_op_channel_corrections');
     assert.throws(() => contract.assertVccStorageContract(db), /受保护表集合不一致/);
     migrations.ensureVccFinancialOpTablesSupport(db);
-    assert.equal(contract.assertVccStorageContract(db).tableCount, 24);
+    assert.equal(contract.assertVccStorageContract(db).tableCount, 27);
     assert.equal(db.prepare(`
       SELECT COUNT(*) AS n FROM sqlite_master
       WHERE type = 'trigger' AND tbl_name = 'vcc_fin_op_channel_corrections'
@@ -184,7 +212,7 @@ test('v3.2.17 启动：v3.2.16 的 v3 库（无补录记录表）在合同检查
   db.close();
   assert.deepEqual(upgradeVccStorageFile(file), { upgraded: false, fromVersion: 3, toVersion: 3 });
   db = open({ readOnly: true });
-  assert.equal(assertVccStorageContract(db).tableCount, 24);
+  assert.equal(assertVccStorageContract(db).tableCount, 27);
   assert.deepEqual(correctionsSchema(db).filter((item) => item.startsWith('trigger:')), [
     'trigger:vcc_storage_contract_v3_guard_vcc_fin_op_channel_corrections_delete',
     'trigger:vcc_storage_contract_v3_guard_vcc_fin_op_channel_corrections_insert',
@@ -202,7 +230,7 @@ test('v3.2.17 启动：无补录记录表的 v2 库先补表再增量升级到 v
   db.close();
   assert.deepEqual(upgradeVccStorageFile(file), { upgraded: true, fromVersion: 2, toVersion: 3 });
   db = open({ readOnly: true });
-  assert.equal(assertVccStorageContract(db).tableCount, 24);
+  assert.equal(assertVccStorageContract(db).tableCount, 27);
   assert.equal(correctionsSchema(db).filter((item) => item.includes('_v3_guard_')).length, 3);
 });
 
@@ -231,7 +259,7 @@ test('v3.2.17 启动：AppDatabase.init 可打开无补录记录表的旧库', (
   appDb = new AppDatabase(dbPath);
   try {
     appDb.init();
-    assert.equal(assertVccStorageContract(appDb.db).tableCount, 24);
+    assert.equal(assertVccStorageContract(appDb.db).tableCount, 27);
     assert.equal(correctionsSchema(appDb.db).filter((item) => item.startsWith('trigger:')).length, 3);
   } finally {
     appDb.close();

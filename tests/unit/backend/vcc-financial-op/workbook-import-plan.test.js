@@ -91,7 +91,7 @@ test('五类表头精确匹配优先，缺列、错序和额外列均无说明�
   assert.equal(classifyHeaderRow(['这是一张说明页']), null);
 });
 
-test('多 Sheet 计划包括隐藏、空白和说明页，按 Sheet 补主体且 public DTO 不泄露路径和 hash', async (t) => {
+test('多 Sheet 计划包括隐藏、空白和说明页，拒绝人工主体与补录，public DTO 不泄露路径和 hash', async (t) => {
   const file = workbookFile(t, [
     { name: '通道甲', rows: [channel, ['data']], hidden: 1 },
     { name: '说明', rows: [['读取说明']] },
@@ -106,15 +106,17 @@ test('多 Sheet 计划包括隐藏、空白和说明页，按 Sheet 补主体且
   const dto = JSON.stringify(publicImportPlan(plan));
   assert.equal(dto.includes(path.dirname(file)), false);
   assert.equal(dto.includes(plan.physicalFiles[0].sha256), false);
-  const request = { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] };
+  const request = { planId: plan.planId, excludedSheetIds: [] };
   assert.throws(() => resolveImportPlan(plan, request), { code: 'vcc-sheet-unrecognized' });
   request.excludedSheetIds.push(plan.sources[1].sourceId);
-  assert.throws(() => resolveImportPlan(plan, request), { code: 'vcc-sheet-subject-required' });
-  request.subjectBySourceId[plan.sources[0].sourceId] = '甲';
-  request.subjectBySourceId[plan.sources[3].sourceId] = '乙';
+  assert.throws(() => resolveImportPlan(plan, { ...request, subjectBySourceId: { [plan.sources[0].sourceId]: '甲' } }),
+    { code: 'vcc-import-plan-invalid' });
+  assert.throws(() => resolveImportPlan(plan, { ...request, channelCorrections: [{ sourceId: plan.sources[0].sourceId, sourceRow: 2, fields: { 实际到账金额: '1' } }] }),
+    { code: 'vcc-import-plan-invalid' });
   const files = resolveImportPlan(plan, request);
   assert.equal(files.length, 1);
-  assert.deepEqual(files[0].sheets.map((s) => s.subject), ['甲', '乙', undefined]);
+  assert.deepEqual(files[0].sheets.map((s) => s.sheetName), ['通道甲', '通道乙', '充值']);
+  assert.ok(files[0].sheets.every((s) => s.subject === undefined));
   assert.throws(() => resolveImportPlan(plan, { ...request, excludedSheetIds: [plan.sources[0].sourceId] }), { code: 'vcc-import-plan-invalid' });
   await revalidateImportPlan(plan);
   fs.appendFileSync(file, 'changed');
@@ -128,8 +130,8 @@ test('预览范围之后的第二表块也在提交前被发现，坏表不能�
   assert.equal(plan.sources[0].status, 'invalid');
   assert.equal(plan.sources[0].diagnostics[0].code, 'vcc-sheet-ambiguous');
   assert.equal(plan.sources[0].diagnostics[0].row, 252);
-  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }), { code: 'vcc-sheet-ambiguous' });
-  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [plan.sources[0].sourceId] }), { code: 'vcc-import-plan-invalid' });
+  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }), { code: 'vcc-sheet-ambiguous' });
+  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [plan.sources[0].sourceId] }), { code: 'vcc-import-plan-invalid' });
 });
 
 // v3.2.15 B42：两张原表的当前结构完全相同（如 v3.2.14 恢复默认未核对同组冲突时留下的状态），
@@ -151,14 +153,14 @@ test('多张原表当前结构与表头完全相同时拒绝识别，不静默�
   assert.equal(plan.sources[0].status, 'invalid');
   assert.equal(plan.sources[0].sourceType, undefined);
   assert.equal(plan.sources[0].diagnostics[0].code, 'vcc-sheet-header-ambiguous');
-  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }), (error) => {
+  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }), (error) => {
     assert.equal(error.code, 'vcc-sheet-header-ambiguous');
     assert.ok(error.detailLines.some((line) => /当前版本 V2/.test(line)), JSON.stringify(error.detailLines));
     return true;
   });
 });
 
-test('内置五类原表的表头两两不同，内置结构下不会多重命中', () => {
+test('内置六类原表的表头两两不同，内置结构下不会多重命中', () => {
   for (const rule of HEADER_RULES) {
     assert.equal(classifyHeaderRow(rule.headers).status, 'ready', rule.sourceType);
   }
@@ -170,8 +172,7 @@ test('同名物理文件不合并，排除说明后没有业务 Sheet 时不创�
   const plan = await inspectWorkbookImportPlan([first, second]);
   assert.equal(plan.physicalFiles.length, 2);
   assert.notEqual(plan.physicalFiles[0].physicalFileId, plan.physicalFiles[1].physicalFileId);
-  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {},
-    excludedSheetIds: [plan.sources[0].sourceId] }), { code: 'vcc-import-plan-empty' });
+  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [plan.sources[0].sourceId] }), { code: 'vcc-import-plan-empty' });
 });
 
 test('显式 Sheet 定位可共用读取上下文，保留真实行号且不读取另一张同类型表', async (t) => {

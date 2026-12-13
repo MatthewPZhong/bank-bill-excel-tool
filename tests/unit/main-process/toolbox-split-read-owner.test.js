@@ -117,3 +117,80 @@ test('窗口销毁与取消等待实际关闭，私有目录和额度在关闭�
   assert.equal(fs.existsSync(directory), false);
   assert.equal(f.owner.snapshot().activeCount, 0);
 });
+
+// 记录派发的扫描，用来确认续接不启动新扫描。
+function fixtureCountingScans(t) {
+  const { dispatchLargeSplit } = require('../../../src/main-process/toolbox-large-split-dispatch');
+  const ops = [];
+  const f = fixture(t, { dispatch(input) { ops.push(input.op); return dispatchLargeSplit(input); } });
+  const resume = (splitReadToken, requestId = 'resume-1', sender = f.sender) => f.owner.read(sender,
+    { version: 2, scanKind: 'resume', requestId, splitReadToken }, async () => { throw new Error('续接不得打开选文件框'); });
+  return { ...f, ops, resume };
+}
+
+test('续接返回与首次读取相同的结果，不重新扫描、不打开选文件框，可反复续接', async (t) => {
+  const f = fixtureCountingScans(t);
+  const metadata = await f.read();
+  for (const requestId of ['resume-1', 'resume-2', 'resume-2']) {
+    assert.deepEqual(await f.resume(metadata.splitReadToken, requestId), { ...metadata, requestId });
+  }
+  const values = await f.owner.readValues(f.sender, { version: 2, requestId: 'values', splitReadToken: metadata.splitReadToken, field: '字段' });
+  assert.deepEqual(values.values, ['甲', '乙']);
+  assert.deepEqual(f.ops, ['scanMetadata']);
+});
+
+test('续接核对请求键、token 与窗口，不符时不影响原会话', async (t) => {
+  const f = fixtureCountingScans(t);
+  const metadata = await f.read();
+  const stale = { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE', message: /已失效，请重新选择/ };
+  await assert.rejects(f.resume('other-token'), stale);
+  await assert.rejects(f.resume(metadata.splitReadToken, 'resume-1', Object.assign(new EventEmitter(), { id: 2 })), stale);
+  await assert.rejects(f.owner.read(f.sender, { version: 2, scanKind: 'resume', requestId: 'resume-1' }), { code: 'TOOLBOX_SPLIT_READ_INVALID' });
+  await assert.rejects(f.owner.read(f.sender, { version: 2, scanKind: 'resume', requestId: 'resume-1',
+    splitReadToken: metadata.splitReadToken, sourceFilePath: '/other' }), { code: 'TOOLBOX_SPLIT_READ_INVALID' });
+  assert.equal((await f.resume(metadata.splitReadToken)).status, 'success');
+});
+
+test('续接时源文件已变化或删除：返回原因并释放会话', async (t) => {
+  for (const [change, message] of [
+    [(file) => fs.appendFileSync(file, '丙,\n'), /源文件已变化/],
+    [(file) => fs.rmSync(file), /源文件已不存在或无法访问/]
+  ]) {
+    const f = fixtureCountingScans(t);
+    const metadata = await f.read();
+    change(f.filePath);
+    await assert.rejects(f.resume(metadata.splitReadToken), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE', message });
+    await assert.rejects(f.resume(metadata.splitReadToken), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE', message: /准备信息已失效/ });
+  }
+});
+
+test('导出成功清除会话后不能续接', async (t) => {
+  const f = fixtureCountingScans(t);
+  const metadata = await f.read();
+  f.owner.clear(f.owner.requireContext(f.sender, metadata));
+  await assert.rejects(f.resume(metadata.splitReadToken), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
+});
+
+test('重新选择文件时取消则保留原会话，选定文件后原会话立即失效', async (t) => {
+  const f = fixtureCountingScans(t);
+  const metadata = await f.read();
+  const reselect = (requestId, choose) => f.owner.read(f.sender, { version: 2, scanKind: 'metadata', requestId }, choose);
+  assert.deepEqual(await reselect('cancelled', async () => undefined), { status: 'cancelled' });
+  assert.equal((await f.resume(metadata.splitReadToken)).status, 'success');
+  await assert.rejects(reselect('missing', async () => path.join(f.root, 'missing.csv')), { code: 'ENOENT' });
+  await assert.rejects(f.resume(metadata.splitReadToken), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
+  const next = await reselect('next', async () => f.filePath);
+  assert.notEqual(next.splitReadToken, metadata.splitReadToken);
+  assert.equal((await f.resume(next.splitReadToken, 'resume-next')).splitReadToken, next.splitReadToken);
+});
+
+test('选文件框打开时窗口关闭：晚到的选择不再扫描', async (t) => {
+  const f = fixtureCountingScans(t);
+  let choose;
+  const reading = f.owner.read(f.sender, { version: 2, scanKind: 'metadata', requestId: 'late' },
+    () => new Promise((resolve) => { choose = resolve; }));
+  f.sender.emit('destroyed');
+  choose(f.filePath);
+  assert.deepEqual(await reading, { status: 'cancelled' });
+  assert.deepEqual(f.ops, []);
+});

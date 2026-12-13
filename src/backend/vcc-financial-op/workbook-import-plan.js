@@ -16,7 +16,8 @@ const HEADER_RULES = Object.freeze([
   [SOURCE_TYPES.FEE_FX, ['穿透节点ID', '订单号', '我方金额']],
   [SOURCE_TYPES.CHANNEL, ['通道名称', '渠道订单号', '清算净金额']],
   [SOURCE_TYPES.PENDING, ['pending类型', 'PendingBizId', '流水_对账金额']],
-  [SOURCE_TYPES.SYSTEM_OP, ['OP发生额', '财务余额', '财务主体余额']]
+  [SOURCE_TYPES.SYSTEM_OP, ['OP发生额', '财务余额', '财务主体余额']],
+  [SOURCE_TYPES.DISPUTE, ['主对账ID', '核对流水类型', '汇兑损益币种']]
 ].map(([sourceType, features], order) => {
   const headers = sourceType === SOURCE_TYPES.SYSTEM_OP ? SYSTEM_OP_HEADERS : SOURCE_DEFINITIONS[sourceType].headers;
   return Object.freeze({ sourceType, features, order, headers, headerSet: new Set(headers) });
@@ -107,7 +108,7 @@ function inputFileIdentity(filePath) {
   return Object.fromEntries(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].map((key) => [key, String(stat[key])]));
 }
 async function inspectWorkbook(filePath, {
-  physicalFileId = randomUUID(), onProgress, shouldCancel, sourceStructures = null, targetMonth = null
+  physicalFileId = randomUUID(), onProgress, shouldCancel, sourceStructures = null, disputeKeys = new Map()
 } = {}) {
   const rules = headerRulesFor(sourceStructures);
   const fileIdentity = inputFileIdentity(filePath);
@@ -153,12 +154,10 @@ async function inspectWorkbook(filePath, {
         headerRow: firstHeader?.headerRow,
         rawContractVersion: firstHeader?.sourceType === SOURCE_TYPES.PENDING ? PENDING_RAW_CONTRACT_V2 : 1,
         ...(firstHeader?.status === 'ready' && firstHeader.sourceHeaders ? { sourceHeaders: [...firstHeader.sourceHeaders] } : {}),
-        requiresSubject: firstHeader?.sourceType === SOURCE_TYPES.CHANNEL, meaningfulRows, diagnostics });
+        meaningfulRows, diagnostics });
     }
   } finally { await workbook.close(); }
-  if (targetMonth) {
-    await detectChannelCorrections(before, sources, { targetMonth, onProgress, shouldCancel });
-  }
+  await validateDisputeSources(before, sources, { disputeKeys, onProgress, shouldCancel });
   const after = await hashSourceFile(before.filePath);
   if (after.sha256 !== before.sha256 || after.sizeBytes !== before.sizeBytes
       || JSON.stringify(inputFileIdentity(filePath)) !== JSON.stringify(fileIdentity)) {
@@ -167,24 +166,28 @@ async function inspectWorkbook(filePath, {
   return { ...before, fileIdentity, physicalFileId, sheetCount: sources.length, sources };
 }
 
-// v3.2.17 通道明细补录：用正式导入同一读取与映射链路逐行判定，列出业务键与账单日期有效、
-// 仅参与计算的字段为空或不合规的行，供预检弹窗补录。每个 Sheet 最多保留 MAX 条明细。
-const CHANNEL_CORRECTION_CANDIDATE_LIMIT = 2000;
+// v3.2.29 拒付明细整组成功或整组不入库：预检就用正式导入同一读取与校验规则逐行核对，
+// 任一行不合规或同批同键不同内容，该 Sheet 置为 invalid（整个计划不能提交），并列出行号。
+const DISPUTE_DIAGNOSTIC_LIMIT = 50;
 
-async function detectChannelCorrections(file, sources, { targetMonth, onProgress, shouldCancel }) {
-  const channelSources = sources.filter((source) => (
-    source.sourceType === SOURCE_TYPES.CHANNEL && source.status === 'ready'
+async function validateDisputeSources(file, sources, { disputeKeys, onProgress, shouldCancel }) {
+  const disputeSources = sources.filter((source) => (
+    source.sourceType === SOURCE_TYPES.DISPUTE && source.status === 'ready'
   ));
-  if (channelSources.length === 0) return;
+  if (disputeSources.length === 0) return;
   const { openWorkbookSheets, streamDetailRows } = require('./workbook-reader');
-  const { inspectChannelCorrectionCandidate } = require('./row-mapper');
+  const { mapDisputeRow } = require('./dispute-rows');
   const workbook = await openWorkbookSheets(file.filePath);
   try {
-    for (const source of channelSources) {
-      const candidates = [];
-      let total = 0;
+    for (const source of disputeSources) {
+      const problems = [];
+      let problemRows = 0;
       let scanned = 0;
-      await streamDetailRows(file.filePath, SOURCE_TYPES.CHANNEL, {
+      const report = (sourceRow, message) => {
+        problemRows += 1;
+        if (problems.length < DISPUTE_DIAGNOSTIC_LIMIT) problems.push(`第 ${sourceRow} 行：${message}`);
+      };
+      await streamDetailRows(file.filePath, SOURCE_TYPES.DISPUTE, {
         workbook,
         sheetName: source.sheetName,
         sheetIndex: source.sheetIndex,
@@ -196,19 +199,27 @@ async function detectChannelCorrections(file, sources, { targetMonth, onProgress
           if (scanned % 10000 === 0) {
             onProgress?.({ phase: 'preflight', fileName: file.fileName, sheetName: source.sheetName, rows: scanned });
           }
-          const candidate = inspectChannelCorrectionCandidate({
-            values, targetMonth, keyCellType, sourceRow: rowR
-          });
-          if (!candidate) return;
-          total += 1;
-          if (candidates.length < CHANNEL_CORRECTION_CANDIDATE_LIMIT) candidates.push(candidate);
+          const row = mapDisputeRow({ values, keyCellType, sheetName: source.sheetName, sourceRow: rowR });
+          if (row.problems.length > 0) {
+            report(rowR, row.problems.map((problem) => problem.message).join('；'));
+            return;
+          }
+          const first = disputeKeys.get(row.mainReconId);
+          if (!first) {
+            disputeKeys.set(row.mainReconId, { contentHash: row.contentHash,
+              location: `${file.fileName} / ${source.sheetName} 第 ${rowR} 行` });
+          } else if (first.contentHash !== row.contentHash) {
+            report(rowR, `主对账ID“${row.mainReconId}”与 ${first.location} 相同，但主体、日期、币种或金额不一致`);
+          }
         }
       });
-      source.channelCorrectionCandidates = Object.freeze({
-        total,
-        truncated: total > candidates.length,
-        candidates: Object.freeze(candidates)
-      });
+      if (scanned === 0) report(source.headerRow, '表头下没有数据行；当月确实没有拒付时，请不要选择该文件，并在预检弹窗勾选「本月无拒付明细」');
+      source.disputeRowCount = scanned;
+      if (problemRows === 0) continue;
+      source.status = 'invalid';
+      source.diagnostics.push({ code: 'vcc-dispute-rows-invalid',
+        message: `${source.sheetName}：拒付明细有 ${problemRows} 行不合规，请修正后重新选择文件`,
+        detailLines: problemRows > problems.length ? [...problems, `另有 ${problemRows - problems.length} 行未列出`] : problems });
     }
   } finally {
     await workbook.close();
@@ -219,9 +230,10 @@ async function inspectWorkbookImportPlan(filePaths, options = {}) {
   const paths = [...new Set((filePaths || []).map((filePath) => path.resolve(filePath)))];
   if (!paths.length) throw planError('vcc-import-plan-empty', '请选择至少一个 XLSX 文件');
   const physicalFiles = [];
+  const disputeKeys = new Map();
   for (const filePath of paths) {
     options.onProgress?.({ phase: 'preflight', fileName: path.basename(filePath), rows: 0 });
-    physicalFiles.push(await inspectWorkbook(filePath, options));
+    physicalFiles.push(await inspectWorkbook(filePath, { ...options, disputeKeys }));
   }
   // 本次预检所用的当前结构冻结在计划中：重新预检沿用它，预检后切换模板版本不影响本次导入。
   return { planId: randomUUID(), sourceStructures: options.sourceStructures || null,
@@ -231,77 +243,9 @@ async function inspectWorkbookImportPlan(filePaths, options = {}) {
 }
 
 function publicImportPlan(plan) {
-  return { planId: plan.planId, targetMonth: plan.targetMonth || null,
+  return { planId: plan.planId, targetMonth: plan.targetMonth || null, disputeStatus: plan.disputeStatus || null,
     physicalFiles: plan.physicalFiles.map(({ physicalFileId, fileName, sheetCount }) => ({ physicalFileId, fileName, sheetCount })),
     sources: plan.sources.map(({ entryPath: _entryPath, ...source }) => source) };
-}
-
-const MAX_CORRECTION_VALUE_LENGTH = 200;
-
-// 校验预检弹窗提交的通道明细补录：只能改预检列出的行与可改字段，改后须满足通道发生额计算规则。
-function resolveChannelCorrections(plan, request, readySourceIds) {
-  const { CHANNEL_CORRECTABLE_FIELDS, channelCorrectionProblems } = require('./row-mapper');
-  const editable = new Set(CHANNEL_CORRECTABLE_FIELDS);
-  const raw = request.channelCorrections === undefined ? [] : request.channelCorrections;
-  if (!Array.isArray(raw)) throw planError('vcc-import-plan-invalid', '通道明细补录参数格式无效');
-  const sources = new Map(plan.sources.map((source) => [source.sourceId, source]));
-  const bySource = new Map();
-  const seen = new Set();
-  const errors = [];
-  for (const item of raw) {
-    const source = item && sources.get(item.sourceId);
-    if (!source || !readySourceIds.has(source.sourceId) || source.sourceType !== SOURCE_TYPES.CHANNEL) {
-      throw planError('vcc-import-plan-invalid', '补录只能针对当前计划中的通道明细 Sheet');
-    }
-    const sourceRow = Number(item.sourceRow);
-    const candidate = (source.channelCorrectionCandidates?.candidates || [])
-      .find((entry) => entry.sourceRow === sourceRow);
-    if (!candidate) throw planError('vcc-import-plan-invalid', `${source.sheetName} 第 ${item.sourceRow} 行不在待补录清单中`);
-    const identity = `${source.sourceId}\u0000${sourceRow}`;
-    if (seen.has(identity)) throw planError('vcc-import-plan-invalid', `${source.sheetName} 第 ${sourceRow} 行重复提交`);
-    seen.add(identity);
-    const fields = item.fields;
-    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-      throw planError('vcc-import-plan-invalid', '通道明细补录字段格式无效');
-    }
-    const corrected = {};
-    for (const [field, value] of Object.entries(fields)) {
-      if (!editable.has(field)) throw planError('vcc-import-plan-invalid', `字段“${field}”不允许补录`);
-      if (typeof value !== 'string' || value.length > MAX_CORRECTION_VALUE_LENGTH) {
-        throw planError('vcc-import-plan-invalid', `字段“${field}”的补录值无效`);
-      }
-      const normalized = value.trim();
-      if (normalized !== candidate.fields[field]) corrected[field] = normalized;
-    }
-    if (Object.keys(corrected).length === 0) continue;
-    const merged = { ...candidate.fields, ...corrected };
-    const problems = channelCorrectionProblems((field) => merged[field], plan.targetMonth);
-    if (problems.length > 0) {
-      errors.push(`${source.fileName} / ${source.sheetName} 第 ${sourceRow} 行：${problems.map((problem) => problem.message).join('；')}`);
-      continue;
-    }
-    if (!bySource.has(source.sourceId)) bySource.set(source.sourceId, []);
-    bySource.get(source.sourceId).push(Object.freeze({
-      sourceRow,
-      idempotencyKey: candidate.idempotencyKey,
-      original: Object.freeze(Object.fromEntries(Object.keys(corrected).map((field) => [field, candidate.fields[field]]))),
-      corrected: Object.freeze(corrected)
-    }));
-  }
-  if (errors.length > 0) {
-    throw planError('vcc-channel-correction-invalid', '补录内容仍不合规，请修改后再导入', errors.slice(0, 50));
-  }
-  return bySource;
-}
-
-// 汇总已解析计划中各 Sheet 的补录，供导入 worker 按 物理文件 + Sheet 序号 + 行号 应用。
-function collectChannelCorrections(inspectedFiles) {
-  return Object.freeze((inspectedFiles || []).flatMap((file) => (file.sheets || [])
-    .flatMap((sheet) => (sheet.channelCorrections || []).map((correction) => Object.freeze({
-      physicalFileId: file.physicalFileId,
-      sheetIndex: sheet.sheetIndex,
-      ...correction
-    })))));
 }
 
 function resolveImportPlan(plan, request = {}) {
@@ -309,16 +253,14 @@ function resolveImportPlan(plan, request = {}) {
   if (plan.targetMonth && request.targetMonth !== undefined && request.targetMonth !== plan.targetMonth) {
     throw planError('vcc-import-plan-stale', '导入账期与预检账期不一致，请重新预检');
   }
-  const subjects = request.subjectBySourceId;
-  if (!subjects || typeof subjects !== 'object' || Array.isArray(subjects) || !Array.isArray(request.excludedSheetIds)) {
-    throw planError('vcc-import-plan-invalid', '主体和说明页排除参数格式无效');
+  // 通道主体与空值由拒付明细匹配和自动回填确定，不再接受人工填写。
+  if (Object.keys(request.subjectBySourceId || {}).length > 0 || (request.channelCorrections || []).length > 0) {
+    throw planError('vcc-import-plan-invalid', '通道明细的主体与空值由软件自动回填，不接受人工填写');
+  }
+  if (!Array.isArray(request.excludedSheetIds)) {
+    throw planError('vcc-import-plan-invalid', '说明页排除参数格式无效');
   }
   const sources = new Map(plan.sources.map((source) => [source.sourceId, source]));
-  for (const id of Object.keys(subjects)) {
-    if (!sources.has(id) || !sources.get(id).requiresSubject || typeof subjects[id] !== 'string') {
-      throw planError('vcc-import-plan-invalid', '补充主体只能指定当前计划中的通道 Sheet');
-    }
-  }
   const excluded = new Set(request.excludedSheetIds);
   if (excluded.size !== request.excludedSheetIds.length) throw planError('vcc-import-plan-invalid', '排除 Sheet 重复');
   for (const id of excluded) {
@@ -328,26 +270,19 @@ function resolveImportPlan(plan, request = {}) {
   }
   const bad = plan.sources.filter((source) => source.status === 'invalid');
   if (bad.length) throw planError(bad[0].diagnostics[0]?.code || 'vcc-sheet-header-invalid',
-    '原表结构错误，整个导入计划未提交', bad.flatMap((source) => source.diagnostics.flatMap((d) => [
+    bad.some((source) => source.diagnostics[0]?.code !== 'vcc-dispute-rows-invalid')
+      ? '原表结构错误，整个导入计划未提交' : 'VCC拒付明细有不合规的行，整个导入计划未提交', bad.flatMap((source) => source.diagnostics.flatMap((d) => [
       `${source.fileName} / ${d.message}`, ...(Array.isArray(d.detailLines) ? d.detailLines : [])
     ])));
   const unknown = plan.sources.filter((source) => source.status === 'unrecognized' && !excluded.has(source.sourceId));
   if (unknown.length) throw planError('vcc-sheet-unrecognized', '请明确排除说明页或更换输入', unknown.map((s) => `${s.fileName} / ${s.sheetName}`));
   const ready = plan.sources.filter((source) => source.status === 'ready');
   if (!ready.length) throw planError('vcc-import-plan-empty', '没有可导入的业务 Sheet');
-  for (const source of ready) {
-    if (source.requiresSubject && !subjects[source.sourceId]?.trim()) {
-      throw planError('vcc-sheet-subject-required', `${source.fileName} / ${source.sheetName}：请补充公司主体`);
-    }
+  if (request.noDisputeDeclared === true && ready.some((source) => source.sourceType === SOURCE_TYPES.DISPUTE)) {
+    throw planError('vcc-no-dispute-declaration-conflict', '本批已选择 VCC拒付明细，不能同时勾选「本月无拒付明细」');
   }
-  const corrections = resolveChannelCorrections(plan, request, new Set(ready.map((source) => source.sourceId)));
   return plan.physicalFiles.map((file) => ({ ...file, sheets: ready
     .filter((source) => source.physicalFileId === file.physicalFileId)
-    .map(({ channelCorrectionCandidates: _candidates, ...source }) => ({
-      ...source,
-      ...(source.requiresSubject ? { subject: subjects[source.sourceId].trim() } : {}),
-      ...(corrections.has(source.sourceId) ? { channelCorrections: corrections.get(source.sourceId) } : {})
-    }))
   })).filter((file) => file.sheets.length);
 }
 
@@ -378,6 +313,5 @@ async function revalidateImportPlan(plan, options = {}) {
   assertNotCancelled();
 }
 
-module.exports = { CHANNEL_CORRECTION_CANDIDATE_LIMIT, collectChannelCorrections,
-  HEADER_RULES, headerRulesFor, classifyHeaderRow, cellValue, rowValues, inspectWorkbook,
+module.exports = { HEADER_RULES, headerRulesFor, classifyHeaderRow, cellValue, rowValues, inspectWorkbook,
   inspectWorkbookImportPlan, publicImportPlan, resolveImportPlan, revalidateImportPlan, planError, inputFileIdentity };

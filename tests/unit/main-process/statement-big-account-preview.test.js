@@ -2164,6 +2164,47 @@ test('v3.2.22 直接识别大账号：混合批次中原表只有表头的文件
     'BIG_ACCOUNT_NOT_RECOGNIZED');
 });
 
+test('v3.2.29 表头上方识别账号：带空格的映射须整个出现在单元格里，不带空格的映射仍按双向子串', () => {
+  const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const buildBasis = loadFunction(
+    'buildBigAccountRecognitionBasis',
+    ['findHeaderRowNumbersInRawRows', 'normalizeCell', 'matchMerchantIds'],
+    [loadFunction('findHeaderRowNumbersInRawRows', ['normalizeCell', 'buildExpectedHeaderCandidates'], [normalize, buildExpectedHeaderCandidates]),
+      normalize, matchMerchantIds]
+  );
+  const finalizeBasis = loadFunction(
+    'finalizeBigAccountRecognitionBasis',
+    ['identifyAccountBlocks', 'normalizeCell'],
+    [loadFunction('identifyAccountBlocks', ['normalizeCell'], [normalize]), normalize]
+  );
+  const bridge = (cellsAboveHeader, accountMappingByBankId) => {
+    const rows = [['Credit Amount', 'Debit Amount'], ['1', '']];
+    rows.rowMetas = [{ sourceRowNumber: cellsAboveHeader.length + 2 }];
+    rows.headerBreaks = [];
+    return finalizeBasis(buildBasis({
+      rawRows: [...cellsAboveHeader.map((cell) => [cell]), ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
+      expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
+      accountMappingByBankId
+    }), rows).bridgeClearingIdsByBlock;
+  };
+  const spaced = { 'NGN wallet': { clearingAccountId: 'M001' } };
+  assert.deepEqual(bridge(['NGN wallet'], spaced), ['M001']);
+  assert.deepEqual(bridge(['Account: NGN\u00a0wallet (NGN)'], spaced), ['M001']);
+  assert.deepEqual(bridge(['Currency', 'NGN', 'wallet', 'N'], spaced), [''], '单独写着币种、wallet 的单元格不是账号');
+  // 离表头更近的单元格只写着币种：不归到另一个带空格的账号，仍取更远处写着的完整账号
+  assert.deepEqual(bridge(['Account: USD wallet', 'NGN'], { ...spaced, 'USD wallet': { clearingAccountId: 'M002' } }), ['M002']);
+  assert.deepEqual(bridge(['7890'], { 1234567890: { clearingAccountId: 'M003' } }), ['M003']);
+  // 一个账号是另一个的开头：单元格写着较长的账号时取较长的，与映射的先后无关
+  const numbered = [['NGN wallet', { clearingAccountId: 'M001' }], ['NGN wallet 2', { clearingAccountId: 'M004' }]];
+  for (const mappings of [numbered, [...numbered].reverse()].map((entries) => Object.fromEntries(entries))) {
+    for (const cell of ['NGN wallet 2', 'NGN  wallet 2', 'NGN\u00a0wallet\u00a02', 'Account: NGN wallet 2']) {
+      assert.deepEqual(bridge([cell], mappings), ['M004'], cell);
+    }
+    for (const cell of ['NGN wallet', 'NGN  wallet', 'Account: NGN wallet']) assert.deepEqual(bridge([cell], mappings), ['M001'], cell);
+  }
+});
+
 test('v3.2.19 原始账单预处理：上一段被过滤掉的交易行不作为下一段的账号桥接候选', () => {
   const normalize = (value) => String(value == null ? '' : value).trim();
   const match = (cell, merchantId) => normalize(cell) === normalize(merchantId) ? 'exact' : 'none';

@@ -4,6 +4,7 @@ const {
   diagnoseFirstMonthFacts,
   readFirstMonthFacts
 } = require('./state-model');
+const { clearPreprocessScratch } = require('./dispute-repository');
 
 const IMPORT_ROW_INSERT_SQL = `
   INSERT INTO vcc_fin_op_import_rows (
@@ -102,57 +103,6 @@ function ensureImportStagingScratch(db) {
   db.exec('PRAGMA temp_store = FILE');
   db.exec(SCRATCH_STAGING_TABLE_SQL);
   return true;
-}
-
-// v3.2.17 通道明细补录：每个被改字段一行（原值、新值、时间、程序版本），与导入同事务写入。
-function insertChannelCorrections(db, { recordId, targetMonth, corrections, provenance = null }) {
-  const insert = db.prepare(`
-    INSERT INTO vcc_fin_op_channel_corrections (
-      import_record_id, import_source_id, target_month, sheet_name, source_row,
-      idempotency_key, field_name, original_value, corrected_value,
-      created_app_version, created_build_sha
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  let inserted = 0;
-  for (const correction of corrections) {
-    for (const [field, correctedValue] of Object.entries(correction.corrected)) {
-      insert.run(
-        Number(recordId),
-        Number(correction.importSourceId),
-        targetMonth,
-        String(correction.sheetName),
-        Number(correction.sourceRow),
-        String(correction.idempotencyKey),
-        field,
-        String(correction.original[field] ?? ''),
-        String(correctedValue),
-        provenance && provenance.appVersion != null ? String(provenance.appVersion) : null,
-        provenance && provenance.buildSha != null ? String(provenance.buildSha) : null
-      );
-      inserted += 1;
-    }
-  }
-  return inserted;
-}
-
-function countCorrectedRows(db, recordId) {
-  const exists = db.prepare(`
-    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vcc_fin_op_channel_corrections'
-  `).get();
-  if (!exists) return 0;
-  // 只统计补录后成为本次有效数据的行；幂等跳过或冲突的补录行仍在【导出明细】中可见。
-  return Number(db.prepare(`
-    SELECT COUNT(*) AS row_count FROM (
-      SELECT DISTINCT correction.import_source_id, correction.sheet_name, correction.source_row
-      FROM vcc_fin_op_channel_corrections AS correction
-      JOIN vcc_fin_op_effective_rows AS effective
-        ON effective.import_source_id = correction.import_source_id
-       AND effective.sheet_name = correction.sheet_name
-       AND effective.source_row = correction.source_row
-       AND effective.import_record_id = correction.import_record_id
-      WHERE correction.import_record_id = ?
-    )
-  `).get(Number(recordId)).row_count) || 0;
 }
 
 function createImportBatch(db, { id, targetMonth, fileCount }) {
@@ -488,7 +438,41 @@ function addImportAnomaly(db, recordId, payload = {}) {
   return count;
 }
 
+// 整组逐行异常一次写入，条数只回写一次。
+function addImportAnomalies(db, recordId, anomalies) {
+  const record = getImportRecord(db, recordId);
+  if (!record) throw new Error(`导入记录不存在：${recordId}`);
+  const insert = db.prepare(`
+    INSERT INTO vcc_fin_op_import_anomalies (
+      import_record_id, import_source_id, source_type, target_month, idempotency_key,
+      source_file_name, sheet_name, source_row, category,
+      abnormal_fields_json, description, incoming_content_hash, existing_content_hash, diff_fields_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+  `);
+  for (const anomaly of anomalies) {
+    if (!IMPORT_ANOMALY_CATEGORIES.has(anomaly.category)) {
+      throw new TypeError(`VCC 导入异常分类非法：${anomaly.category}`);
+    }
+    insert.run(
+      recordId,
+      anomaly.importSourceId,
+      record.source_type,
+      record.target_month,
+      anomaly.idempotencyKey || null,
+      String(anomaly.sourceFile || ''),
+      anomaly.sheetName,
+      anomaly.sourceRow,
+      anomaly.category,
+      JSON.stringify(anomaly.abnormalFields || []),
+      String(anomaly.description || '导入异常'),
+      anomaly.incomingContentHash || null,
+      anomaly.existingContentHash || null
+    );
+  }
+}
+
 function clearImportStagingRows(db, recordId) {
+  clearPreprocessScratch(db, recordId);
   return Number(db.prepare(`
     DELETE FROM vcc_fin_op_import_staging_rows WHERE import_record_id = ?
   `).run(recordId).changes) || 0;
@@ -695,11 +679,13 @@ function* iterateChannelCorrectionAuditRows(db, recordId) {
     SELECT correction.idempotency_key,
            COALESCE(source.source_file_name, '') AS source_file_name,
            correction.source_row,
-           'channel_correction' AS category,
+           CASE WHEN correction.origin = 'auto' THEN 'channel_backfill' ELSE 'channel_correction' END AS category,
            json_array(correction.field_name) AS abnormal_fields_json,
            '[]' AS diff_fields_json,
            '原值 ' || CASE WHEN correction.original_value = '' THEN '（空）' ELSE correction.original_value END
-             || ' → 新值 ' || correction.corrected_value AS description
+             || ' → 新值 ' || correction.corrected_value
+             || CASE WHEN COALESCE(correction.value_source, '') = '' THEN ''
+                     ELSE '；取值来源：' || correction.value_source END AS description
     FROM vcc_fin_op_channel_corrections AS correction
     LEFT JOIN vcc_fin_op_import_sources AS source ON source.id = correction.import_source_id
     WHERE correction.import_record_id = ?
@@ -717,7 +703,7 @@ function countChannelCorrectionAuditRows(db, recordId) {
   `).get(Number(recordId)).row_count) || 0;
 }
 
-// 导出明细：真正异常之后追加“人工补录”记录（v3.2.17，每个被修改字段一行）。
+// 导出明细：真正异常之后追加“自动回填”（v3.2.29）与历史“人工补录”（v3.2.17）记录，每个被修改字段一行。
 function* iterateExportableImportAnomalies(db, recordId) {
   yield* iterateImportAnomalyRows(db, recordId);
   yield* iterateChannelCorrectionAuditRows(db, recordId);
@@ -1119,8 +1105,6 @@ module.exports = {
   IMPORT_ROW_INSERT_SQL,
   STAGING_ROW_INSERT_SQL,
   ensureImportStagingScratch,
-  insertChannelCorrections,
-  countCorrectedRows,
   createImportBatch,
   finishImportBatch,
   createImportRecord,
@@ -1129,6 +1113,7 @@ module.exports = {
   persistStagingAnomalies,
   addFileFailureAnomaly,
   addImportAnomaly,
+  addImportAnomalies,
   clearImportStagingRows,
   addImportError,
   getImportBatch,

@@ -199,6 +199,15 @@ function assertCurrentCalculatedEvidence(evidence, normalizedPayload, action) {
         { subjects: gate.nextOpeningSubjects }
       );
     }
+    const archivedSubjects = new Set(validation.effectiveBalances.map((balance) => balance.subject));
+    const overlappingSubjects = gate.nextSubjectOpeningSubjects.filter((subject) => archivedSubjects.has(subject));
+    if (overlappingSubjects.length > 0) {
+      throw resultWriteError(
+        'next-subject-opening-exists',
+        `下月已为 ${overlappingSubjects.join('、')} 录入新主体期初，禁止归档当前月份；请先在【删除】删除下月的新主体期初。`,
+        { subjects: overlappingSubjects }
+      );
+    }
   }
   return Object.freeze({ run, validation });
 }

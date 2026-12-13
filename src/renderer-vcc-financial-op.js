@@ -34,6 +34,7 @@
       recharge_refund: 'VCC充值清退明细',
       fee_fx: 'VCC费用及换汇明细',
       channel: 'VCC通道明细',
+      dispute: 'VCC拒付明细',
       pending_archive_removal: 'VCC_移除归档Pending账单',
       system_op: '系统财务OP'
     });
@@ -41,12 +42,14 @@
       recharge_refund: 'VCC充值清退明细_校验表',
       fee_fx: 'VCC费用及换汇明细_校验表',
       channel: 'VCC通道明细_校验表',
+      dispute: 'VCC拒付明细_校验表',
       pending_archive_removal: '移除归档Pending账单_校验表',
       system_op: '系统财务OP'
     });
     const DELETE_TARGET_LABELS = Object.freeze({
       ...SOURCE_LABELS,
       opening_initialization: '首月期初初始化数据',
+      subject_opening: '新主体期初数据',
       result: '财务OP校验结果表'
     });
     const elements = {
@@ -144,7 +147,9 @@
       const completed = requireImportCompletionResult(result);
       const records = completed.records;
       const systemRecords = records.filter((record) => record.sourceType === 'system_op');
-      const detailRecords = records.filter((record) => record.sourceType !== 'system_op');
+      const disputeRecords = records.filter((record) => record.sourceType === 'dispute');
+      const detailRecords = records.filter((record) => !['system_op', 'dispute'].includes(record.sourceType));
+      const channelSummary = detailRecords.find((record) => record.sourceType === 'channel' && record.preprocess)?.preprocess || null;
       const detailTotals = detailRecords.reduce((summary, record) => ({
         inserted: summary.inserted + (Number(record.insertedCount) || 0),
         skipped: summary.skipped + (Number(record.skippedCount) || 0),
@@ -162,21 +167,40 @@
         + (Number(record.formatErrorCount) || 0)
       }), { inserted: 0, skipped: 0, filtered: 0 });
       const failedRecordCount = records.filter((record) => String(record.status).startsWith('failed')).length;
-      const filteredCount = detailTotals.filtered + systemTotals.filtered;
+      const disputeRejectedCount = disputeRecords.reduce((sum, record) => sum
+        + (Number(record.invalidKeyCount) || 0) + (Number(record.conflictCount) || 0) + (Number(record.formatErrorCount) || 0), 0);
+      const filteredCount = detailTotals.filtered + systemTotals.filtered + disputeRejectedCount;
       const month = String(completed.targetMonth || fallbackMonth || '当前账期');
+      let disputeFromOtherMonths = false;
       const details = [];
       if (Number.isSafeInteger(completed.physicalFileCount) && Number.isSafeInteger(completed.businessSheetCount)) {
         details.push(`${formatInteger(completed.physicalFileCount)} 个文件 / ${formatInteger(completed.businessSheetCount)} 张业务 Sheet`);
         if (Number.isSafeInteger(completed.readRowCount)) details.push(`读取 ${formatInteger(completed.readRowCount)} 行原始数据`);
       }
-      const correctedRows = records.reduce((sum, record) => sum + (Number(record.correctedRowCount) || 0), 0);
+      for (const record of disputeRecords) {
+        details.push(`拒付明细新增 ${formatInteger(Number(record.insertedCount) || 0)} 行`);
+        details.push(`拒付明细幂等跳过 ${formatInteger(Number(record.skippedCount) || 0)} 行`);
+        if (disputeRejectedCount > 0) details.push(`拒付明细异常 ${formatInteger(disputeRejectedCount)} 行（整组未导入）`);
+        const crossMonthSkips = Object.entries(record.preprocess?.crossMonthSkips || {});
+        const crossMonthRows = crossMonthSkips.reduce((sum, [, count]) => sum + (Number(count) || 0), 0);
+        if (record.status === 'all_skipped' && crossMonthRows > 0 && crossMonthRows === Number(record.skippedCount)) {
+          disputeFromOtherMonths = true;
+          const channelHeld = detailRecords.some((item) => item.sourceType === 'channel' && String(item.status).startsWith('failed'));
+          details.push(`本批拒付明细全部已随 ${crossMonthSkips.map(([other]) => other).sort().join('、')} 导入，${channelHeld ? '通道明细未导入，' : ''}请确认是否选错文件`);
+        }
+      }
       if (detailRecords.length > 0) {
-        const prefix = systemRecords.length > 0 ? '明细' : '';
+        const prefix = systemRecords.length > 0 || disputeRecords.length > 0 ? '明细' : '';
         details.push(`${prefix}新增 ${formatInteger(detailTotals.inserted)} 行`);
-        if (correctedRows > 0) details.push(`其中人工补录 ${formatInteger(correctedRows)} 行`);
         details.push(`${prefix}幂等跳过 ${formatInteger(detailTotals.skipped)} 行`);
         if (detailTotals.filtered > 0) {
           details.push(`${prefix}过滤异常 ${formatInteger(detailTotals.filtered)} 行`);
+        }
+        if (channelSummary) {
+          details.push(`通道明细匹配拒付 ${formatInteger(channelSummary.matchedRowCount)} 行`);
+          details.push(`填 PPHK ${formatInteger(channelSummary.fallbackRowCount)} 行`);
+          details.push(`自动回填空值 ${formatInteger(channelSummary.backfilledRowCount)} 行`);
+          details.push(`${month} 拒付未匹配 ${formatInteger(channelSummary.unmatchedDisputeCount)} 行`);
         }
       }
       if (systemRecords.length > 0) {
@@ -195,7 +219,7 @@
       }
       return {
         message: `${month} 导入完成：${details.join('，')}`,
-        tone: failedRecordCount > 0 || filteredCount > 0 ? 'warning' : 'success'
+        tone: failedRecordCount > 0 || filteredCount > 0 || disputeFromOtherMonths ? 'warning' : 'success'
       };
     }
 
@@ -479,89 +503,64 @@
       });
     }
 
-    // v3.2.17 通道明细预检补录：列出对账字段为空或不合规的行，可修改参与计算的字段。
-    const CHANNEL_CORRECTION_LIMIT = 2000;
-    const channelCorrection = globalThis.__vccChannelCorrection;
-
-    // 补录上限按单张 Sheet 计：超限的 Sheet 只提示、按异常过滤，不影响其他 Sheet 补录。
-    function correctionSourceOverLimit(source) {
-      const info = source.channelCorrectionCandidates;
-      return Boolean(info) && (info.truncated === true || (Number(info.total) || 0) > CHANNEL_CORRECTION_LIMIT);
-    }
-
-    function correctionCandidatesOf(sources) {
-      return sources.flatMap((source) => (
-        source.status === 'ready' && source.channelCorrectionCandidates && !correctionSourceOverLimit(source)
-          ? (source.channelCorrectionCandidates.candidates || []).map((candidate) => ({ source, candidate }))
-          : []
-      ));
-    }
-
-    function correctionRequiredFields(entry, values, targetMonth) {
-      const { candidate } = entry;
-      if (values['通道名称'] === candidate.fields['通道名称'] && values.billdate === candidate.fields.billdate) {
-        return candidate.requiredFields;
+    // 通道明细的主体来自拒付明细：预检先说明本次按哪份拒付明细匹配；确实没有时由用户声明。
+    function disputeRequirement(plan) {
+      const ready = (plan.sources || []).filter((source) => source.status === 'ready');
+      const disputes = ready.filter((source) => source.sourceType === 'dispute');
+      const invalidDispute = (plan.sources || []).some((source) => source.status === 'invalid' && source.sourceType === 'dispute');
+      const hasChannel = ready.some((source) => source.sourceType === 'channel');
+      const status = plan.disputeStatus || {};
+      const month = plan.targetMonth || '本月';
+      if (invalidDispute) {
+        return { tone: 'warning', needsDeclaration: false, message: '拒付明细有不合规的行（见上方列表），请修正后重新选择文件。' };
       }
-      const isoBilldate = values.billdate === candidate.fields.billdate
-        ? candidate.normalizedBilldate
-        : channelCorrection.parseIsoDate(values.billdate);
-      const group = channelCorrection.amountGroupFor(values['通道名称'], isoBilldate, targetMonth);
-      return channelCorrection.requiredFieldsFor(values['通道名称'], group);
-    }
-
-    function renderCorrectionFields(entry, index, values, targetMonth) {
-      const problemFields = new Set((entry.candidate.problems || []).map((problem) => problem.field));
-      return correctionRequiredFields(entry, values, targetMonth).map((field) => `
-        <label class="vcc-fin-op-correction-field${problemFields.has(field) ? ' is-invalid' : ''}">
-          <span>${escapeHtml(field)}</span>
-          <input class="vcc-fin-op-input" type="text" autocomplete="off" maxlength="200"
-            data-correction-index="${index}" data-correction-field="${escapeHtml(field)}" value="${escapeHtml(values[field] || '')}">
-        </label>
-      `).join('');
-    }
-
-    function correctionSectionHtml(sources, targetMonth) {
-      const total = sources.reduce((sum, source) => sum + (source.status === 'ready' && source.channelCorrectionCandidates
-        ? Number(source.channelCorrectionCandidates.total) || 0 : 0), 0);
-      if (total === 0 || !channelCorrection) return { html: '', editable: false, total };
-      const overLimit = sources.filter((source) => source.status === 'ready' && correctionSourceOverLimit(source));
-      const intro = `
-        <p class="vcc-fin-op-correction-title">需要确认的通道明细行（${formatInteger(total)} 行）</p>
-        <p class="vcc-fin-op-correction-hint">这些行的对账字段为空或格式不合规。不修改的行按异常过滤、不参与计算；修改后的行按新值导入，原值与新值记入导入记录的【导出明细】。</p>`;
-      const overLimitHint = overLimit.length ? `
-        <p class="vcc-fin-op-correction-hint">以下 Sheet 待补录超过单张上限 ${formatInteger(CHANNEL_CORRECTION_LIMIT)} 行，请在原表中修正后重新导入；本次继续导入时这些行按异常过滤：${overLimit.map((source) => escapeHtml(`${source.fileName} / ${source.sheetName}`)).join('、')}</p>` : '';
-      const entries = correctionCandidatesOf(sources);
-      if (entries.length === 0) {
-        return { html: `<section class="vcc-fin-op-correction-section">${intro}${overLimitHint}</section>`, editable: false, total };
+      if (disputes.length > 0) {
+        const rows = disputes.reduce((sum, source) => sum + (Number(source.disputeRowCount) || 0), 0);
+        if (status.archived) {
+          return { tone: 'warning', needsDeclaration: false,
+            message: `${month} 已归档，拒付明细有新增行时会整组拒绝；需要补录请先在【数据管理】解归档并删除该月通道明细，再一起导入。` };
+        }
+        if (status.hasChannelRows) {
+          return { tone: 'warning', needsDeclaration: false,
+            message: `${month} 已有 VCC通道明细，拒付明细有新增行时会整组拒绝；请先在【数据管理】删除该月通道明细，再与拒付明细一起导入。` };
+        }
+        return { tone: 'info', needsDeclaration: false,
+          message: `本批拒付明细 ${formatInteger(rows)} 行，先于通道明细导入；拒付明细有异常时通道明细不导入。` };
       }
-      const rows = entries.map((entry, index) => `
-        <div class="vcc-fin-op-correction-row">
-          <div class="vcc-fin-op-correction-meta">
-            <strong>${escapeHtml(entry.source.fileName)} / ${escapeHtml(entry.source.sheetName)} 第 ${entry.candidate.sourceRow} 行</strong>
-            <span>渠道订单号 ${escapeHtml(entry.candidate.idempotencyKey)}</span>
-            <span>${(entry.candidate.problems || []).map((problem) => escapeHtml(problem.message)).join('；')}</span>
-          </div>
-          <div class="vcc-fin-op-correction-fields" data-correction-fields="${index}">
-            ${renderCorrectionFields(entry, index, { ...entry.candidate.fields }, targetMonth)}
-          </div>
-        </div>
-      `).join('');
-      return {
-        html: `<section class="vcc-fin-op-correction-section">${intro}${overLimitHint}<div class="vcc-fin-op-correction-list">${rows}</div></section>`,
-        editable: true,
-        total
-      };
+      if (!hasChannel) return null;
+      if (status.state === 'stale') {
+        return { tone: 'warning', needsDeclaration: false, blocked: true,
+          message: `${month} 导入拒付明细时跳过的部分行，已随 ${status.lostMonths.join('、')} 的拒付明细一起删除，不能导入通道明细。请取消后一起选择 ${month} 的拒付明细文件重新导入。` };
+      }
+      if (status.state === 'ready' && !(Number(status.disputeRowCount) > 0)) {
+        return { tone: 'warning', needsDeclaration: false,
+          message: `${month} 导入过的拒付明细全部已随 ${status.skippedMonths.join('、')} 导入，本月没有单独的拒付行。请先确认当时没有选错文件；继续导入时，通道明细按软件里全部拒付明细匹配主体。` };
+      }
+      if (status.state === 'ready') {
+        return { tone: 'info', needsDeclaration: false,
+          message: `${month} 已有拒付明细 ${formatInteger(status.disputeRowCount)} 行，通道明细按软件里全部拒付明细匹配主体。` };
+      }
+      return { tone: 'warning', needsDeclaration: true,
+        message: `${month} 还没有 VCC拒付明细，不能导入通道明细。请取消后一起选择拒付明细文件；确实没有时勾选下方选项，未匹配的通道明细主体填 PPHK。` };
+    }
+
+    function disputeSectionHtml(requirement) {
+      if (!requirement) return '';
+      return `
+          <section class="vcc-fin-op-dispute-section">
+            <p class="vcc-fin-op-dispute-title">拒付明细与通道主体</p>
+            <p class="vcc-fin-op-dispute-hint" data-tone="${requirement.tone}">${escapeHtml(requirement.message)}</p>
+            ${requirement.needsDeclaration
+    ? '<label class="vcc-fin-op-confirm-check"><input type="checkbox" data-field="no-dispute-declared">本月无拒付明细</label>' : ''}
+          </section>`;
     }
 
     function confirmImportPlan(plan) {
       return new Promise((resolve) => {
         let result = null;
         const sources = plan.sources || [];
-        const targetMonth = plan.targetMonth || '';
-        const correctionEntries = correctionCandidatesOf(sources);
-        const correctionValues = correctionEntries.map((entry) => ({ ...entry.candidate.fields }));
-        const correctionSection = correctionSectionHtml(sources, targetMonth);
-        const statusText = { ready: '可导入', empty: '空白，自动跳过', unrecognized: '无法识别，需明确排除', invalid: '结构错误，不能导入' };
+        const requirement = disputeRequirement(plan);
+        const statusText = { ready: '可导入', empty: '空白，自动跳过', unrecognized: '无法识别，需明确排除', invalid: '不合规，不能导入' };
         const rows = sources.map((source, index) => `
         <div class="vcc-fin-op-file-row">
           <div class="vcc-fin-op-file-meta">
@@ -572,18 +571,17 @@
     ? `<span style="font-size:12px;color:var(--muted);">${item.detailLines.map(escapeHtml).join('<br>')}</span>`
     : ''}`).join('')}
           </div>
-          ${source.status === 'ready' && source.requiresSubject
-    ? `<label class="vcc-fin-op-inline-field"><span>公司主体</span><input class="vcc-fin-op-input" data-subject-index="${index}" type="text" autocomplete="off"></label>`
-    : source.status === 'unrecognized'
-      ? `<label><input type="checkbox" data-exclude-index="${index}">排除此说明页</label>`
-      : source.status === 'ready' ? '<span class="vcc-fin-op-subject-from-file">主体取自原表</span>' : ''}
+          ${source.status === 'unrecognized'
+    ? `<label><input type="checkbox" data-exclude-index="${index}">排除此说明页</label>`
+    : source.status === 'ready'
+      ? `<span class="vcc-fin-op-subject-from-file">${source.sourceType === 'channel' ? '主体按拒付明细自动回填' : '主体取自原表'}</span>` : ''}
         </div>
       `).join('');
         const modal = mountDialog({ title: '确认工作簿与业务 Sheet', className: 'vcc-fin-op-subject-dialog',
           onClose: () => resolve(result), bodyHtml: `
           <p>${plan.physicalFiles.length} 个文件，${sources.length} 张 Sheet；隐藏业务 Sheet 也会导入。</p>
           <div class="vcc-fin-op-file-list">${rows}</div>
-          ${correctionSection.html}
+          ${disputeSectionHtml(requirement)}
           <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
           <div class="dialog-actions right">
             <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
@@ -591,74 +589,28 @@
           </div>` });
         if (!modal) return null;
         const error = modal.dialog.querySelector('[data-role="error"]');
-        if (correctionSection.editable) {
-          modal.dialog.addEventListener('input', (event) => {
-            const input = event.target;
-            if (!input || !input.dataset || input.dataset.correctionIndex === undefined) return;
-            correctionValues[Number(input.dataset.correctionIndex)][input.dataset.correctionField] = input.value;
-          });
-          // 改了通道名称或 billdate 后，本行需要填写的币种/金额字段随之切换。
-          modal.dialog.addEventListener('change', (event) => {
-            const input = event.target;
-            if (!input || !input.dataset || input.dataset.correctionIndex === undefined) return;
-            if (!['通道名称', 'billdate'].includes(input.dataset.correctionField)) return;
-            const index = Number(input.dataset.correctionIndex);
-            const container = modal.dialog.querySelector(`[data-correction-fields="${index}"]`);
-            if (container) container.innerHTML = renderCorrectionFields(correctionEntries[index], index, correctionValues[index], targetMonth);
-          });
-        }
-        const collectCorrections = () => {
-          if (!correctionSection.editable) return { corrections: [], message: '' };
-          const corrections = [];
-          for (let index = 0; index < correctionEntries.length; index += 1) {
-            const entry = correctionEntries[index];
-            const values = correctionValues[index];
-            const changed = {};
-            for (const field of channelCorrection.CORRECTABLE_FIELDS) {
-              if (String(values[field] ?? '').trim() !== String(entry.candidate.fields[field] ?? '').trim()) {
-                changed[field] = String(values[field] ?? '').trim();
-              }
-            }
-            if (Object.keys(changed).length === 0) continue;
-            const problemFields = new Set((entry.candidate.problems || []).map((problem) => problem.field));
-            for (const field of correctionRequiredFields(entry, values, targetMonth)) {
-              if (!Object.hasOwn(changed, field) && !problemFields.has(field)) continue;
-              const fieldError = channelCorrection.validateField(field, values[field]);
-              if (fieldError) {
-                return {
-                  corrections: [],
-                  message: `${entry.source.sheetName} 第 ${entry.candidate.sourceRow} 行：${fieldError}`
-                };
-              }
-            }
-            corrections.push({ sourceId: entry.source.sourceId, sourceRow: entry.candidate.sourceRow, fields: changed });
-          }
-          return { corrections, message: '' };
-        };
         modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', modal.close);
         modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => {
-          const subjectBySourceId = {}, excludedSheetIds = [];
-          let message = sources.some((source) => source.status === 'invalid') ? '存在结构错误，请修正文件后重新预检' : '';
+          const excludedSheetIds = [];
+          let message = sources.some((source) => source.status === 'invalid') ? '存在不能导入的 Sheet，请按提示修正文件后重新预检' : '';
           sources.forEach((source, index) => {
-            if (source.requiresSubject && source.status === 'ready') {
-              const value = modal.dialog.querySelector(`[data-subject-index="${index}"]`).value.trim();
-              subjectBySourceId[source.sourceId] = value;
-              if (!value) message ||= `${source.fileName} / ${source.sheetName}：请填写公司主体`;
-            }
             if (source.status === 'unrecognized') {
               if (modal.dialog.querySelector(`[data-exclude-index="${index}"]`).checked) excludedSheetIds.push(source.sourceId);
               else message ||= '请明确排除无法识别的说明页，或取消后更换文件';
             }
           });
           if (!sources.some((source) => source.status === 'ready')) message ||= '没有可导入的业务 Sheet';
-          const correctionResult = collectCorrections();
-          message ||= correctionResult.message;
+          const noDisputeDeclared = Boolean(requirement?.needsDeclaration
+            && modal.dialog.querySelector('[data-field="no-dispute-declared"]').checked);
+          if (requirement?.needsDeclaration && !noDisputeDeclared) {
+            message ||= '还没有 VCC拒付明细：请取消后一起选择拒付明细文件，或勾选「本月无拒付明细」';
+          }
+          if (requirement?.blocked) message ||= '本月拒付明细需要重新导入：请取消后一起选择拒付明细文件';
           if (message) { error.textContent = message; error.hidden = false; return; }
           result = {
             planId: plan.planId,
-            subjectBySourceId,
             excludedSheetIds,
-            channelCorrections: correctionResult.corrections
+            noDisputeDeclared
           };
           modal.close({ status: 'submitted', value: result });
         });
@@ -742,6 +694,11 @@
       }
     }
 
+    // 首月之后新出现的主体：上月已归档，只是该主体没有可结转的期初。
+    function isSubjectOpeningRequired(result) {
+      return Boolean(result && result.openingState && result.openingState.status === 'subject-opening-required');
+    }
+
     function blockedCalculationMessage(result) {
       const issueMessages = Array.isArray(result.issues)
         ? result.issues
@@ -757,6 +714,9 @@
       }
       if (result.code === 'month-already-archived') {
         return `${result.targetMonth} 已归档，原表和结果均不可再次计算或改写。`;
+      }
+      if (isSubjectOpeningRequired(result)) {
+        return `${(result.missingOpeningSubjects || []).join('、')} 在以往归档中没有出现过，需要补录 ${result.targetMonth} 期初财务OP余额，系统不会按 0 或系统财务OP代替。`;
       }
       if (result.code === 'missing-opening-balance') {
         return `缺少上月 ${result.previousMonth || ''} 的归档财务OP余额，涉及主体：${(result.missingOpeningSubjects || []).join('、')}。需要人工初始化首月期初余额，系统不会按 0 或系统财务OP代替。`;
@@ -798,12 +758,16 @@
           </div>
         </section>
       `).join('');
+        const subjectOpening = isSubjectOpeningRequired(result);
+        const intro = subjectOpening
+          ? `${subjects.join('、')} 在以往归档中没有出现过，没有可结转的期初。请按已核对的账务依据填写固定九币种期初余额；保存后不可修改，录错时可在归档前从【数据管理】→【删除】删除「${DELETE_TARGET_LABELS.subject_opening}」后重录。`
+          : `${result.previousMonth || '上月'} 没有已归档余额。请按已核对的账务依据填写固定九币种期初余额；保存后不可修改。`;
         const modal = mountDialog({
-          title: `初始化 ${result.targetMonth} 期初财务OP`,
+          title: subjectOpening ? `补录 ${result.targetMonth} 新主体期初财务OP` : `初始化 ${result.targetMonth} 期初财务OP`,
           className: 'vcc-fin-op-opening-dialog',
           onClose: () => resolve(payload),
           bodyHtml: `
-          <p class="vcc-fin-op-message" data-tone="warning">${escapeHtml(result.previousMonth || '上月')} 没有已归档余额。请按已核对的账务依据填写固定九币种期初余额；保存后不可修改。</p>
+          <p class="vcc-fin-op-message" data-tone="warning">${escapeHtml(intro)}</p>
           <div class="vcc-fin-op-opening-scroll">${sections}</div>
           <label class="vcc-fin-op-field vcc-fin-op-opening-note">
             <span>核对说明</span>
@@ -2552,10 +2516,18 @@
         const targetType = result.targetType || targetSelect.value;
         if (Object.hasOwn(SOURCE_LABELS, targetType)) {
           const invalidated = Number(result.calculatedRunCount) || 0;
-          return `当前有效数据 ${formatInteger(result.dataCount || result.count)} 条${invalidated > 0 ? `，将同步作废 ${formatInteger(invalidated)} 份未归档结果` : ''}`;
+          const reimport = (result.reimportMonths || []).length > 0
+            ? `；${result.reimportMonths.join('、')} 的拒付明细有行依赖本次删除的数据，删除后须重新导入那边的拒付明细，才能再导入那边的通道明细` : '';
+          if (targetType === 'dispute' && !(Number(result.dataCount) > 0)) {
+            return `该月拒付明细全部因其他账期已有而跳过，没有单独的有效数据；将删除该月的拒付导入登记${reimport}。`;
+          }
+          return `当前有效数据 ${formatInteger(result.dataCount || result.count)} 条${invalidated > 0 ? `，将同步作废 ${formatInteger(invalidated)} 份未归档结果` : ''}${reimport}`;
         }
         if (targetType === 'opening_initialization') {
           return `将删除 ${formatInteger(result.count)} 条主体期初初始化数据，并删除 ${formatInteger(result.calculatedRunCount)} 份未归档结果；导入事实保留。`;
+        }
+        if (targetType === 'subject_opening') {
+          return `将删除 ${(result.subjects || []).join('、')} 的新主体期初 ${formatInteger(result.count)} 条，并删除 ${formatInteger(result.calculatedRunCount)} 份未归档结果；导入事实保留，再次运行时可重录。`;
         }
         return `将删除该月全部 ${formatInteger(result.calculatedRunCount || result.count)} 份未归档财务OP校验结果；原表和导入审计保留。`;
       }
@@ -2745,6 +2717,8 @@
         let successMessage;
         if (targetType === 'opening_initialization') {
           successMessage = `已删除 ${result.targetMonth} 首月期初初始化数据 ${formatInteger(result.deletedOpeningCount)} 条，并删除 ${formatInteger(result.deletedRunCount)} 份未归档结果。`;
+        } else if (targetType === 'subject_opening') {
+          successMessage = `已删除 ${result.targetMonth} 新主体期初 ${formatInteger(result.deletedOpeningCount)} 条，并删除 ${formatInteger(result.deletedRunCount)} 份未归档结果。`;
         } else if (targetType === 'result') {
           successMessage = `已删除 ${result.targetMonth} 全部 ${formatInteger(result.deletedRunCount)} 份未归档财务OP校验结果；原表和导入审计均已保留。`;
         } else {

@@ -36,14 +36,68 @@ async function runBrowserCase(caseIndex) {
       const dialog = document.createElement('div'); dialog.className = 'modal-card alert-card';
       dialog.innerHTML = `<div>${html}</div><button data-action="confirm">确认</button>`;
       overlay.appendChild(dialog);
-      query(dialog, 'button').addEventListener('click', () => bridge.closeModal(overlay, { status: 'submitted', value: true }));
+      query(dialog, 'button').addEventListener('click', () => {
+        if (bridge.closeModal(overlay, { status: 'submitted', value: true }).status === 'closed') options.onConfirm?.();
+      });
       bridge.registerModal(overlay, { dialog });
       return overlay;
     }
-    const dialogs = createToolboxDialogs({ api, modalBridge: bridge, ui: { createAlertDialog, escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') } });
+    // 与 renderer-dialogs.js 的合同一致：message 按 innerHTML 渲染；取消自行关闭，确认与中间按钮由回调关闭。
+    function createConfirmDialog({ message, confirmText, middleText, cancelText, onConfirm, onMiddle, onCancel }) {
+      const overlay = document.createElement('div'); overlay.className = 'modal-overlay';
+      const dialog = document.createElement('div'); dialog.className = 'modal-card alert-card confirm-card';
+      dialog.innerHTML = `<div class="alert-message">${message}</div><button data-action="confirm">${confirmText}</button>`
+        + `<button data-action="middle">${middleText}</button><button data-action="cancel">${cancelText}</button>`;
+      overlay.appendChild(dialog);
+      query(dialog, '[data-action="confirm"]').addEventListener('click', async () => { await onConfirm(); });
+      query(dialog, '[data-action="middle"]').addEventListener('click', async () => { await onMiddle(); });
+      query(dialog, '[data-action="cancel"]').addEventListener('click', () => {
+        if (bridge.closeModal(overlay, { status: 'cancelled', reason: 'cancel' }).status === 'closed') onCancel?.();
+      });
+      bridge.registerModal(overlay, { dialog });
+      return overlay;
+    }
+    const dialogs = createToolboxDialogs({ api, modalBridge: bridge, ui: { createAlertDialog, createConfirmDialog, escapeHtml: (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') } });
     const parent = dialogs.createToolboxDialog();
     const handle = bridge.openModal(() => parent, { owner: 'toolbox' }).handle;
     return { root, host, bridge, calls, errors, parent, handle, dialogs, dispose() { host.dispose(); root.remove(); } };
+  }
+
+  // 续接用例：Main 替身只记住最近一次读取的 token，choices 依次给出每次选文件的结果（缺省选中同名文件）。
+  function setupResumable({ choices = [], ...overrides } = {}) {
+    const values = { Currency: ['USD', 'EUR', 'JPY'], Account: ['A', 'B'] };
+    const reads = [], loads = [];
+    let token = null, nextToken = 0, source = {};
+    const metadata = () => readResult({ version: 2, valuesState: 'not-requested', valuesByField: undefined, splitReadToken: token, ...source });
+    const env = setup({
+      splitRead: async (request) => {
+        reads.push(request);
+        if (request.scanKind === 'resume') return request.splitReadToken === token ? metadata()
+          : { status: 'failed', code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE', message: '拆分源文件准备信息已失效，请重新选择', detailLines: [] };
+        const choice = choices.shift() || {};
+        if (choice.status === 'cancelled') return choice;
+        token = `token-${++nextToken}`;
+        source = choice;
+        return metadata();
+      },
+      splitReadValues: async (request) => { loads.push(request.field); return { ...request, status: 'success', valuesState: 'complete', values: values[request.field] }; },
+      ...overrides
+    });
+    const top = () => env.root.lastElementChild;
+    const importFile = async (parent = env.parent) => { click(query(parent, '[data-action="split-import"]')); await tick(); };
+    const pickValue = async (section, picker, value) => {
+      query(section, '.toolbox-split-values-dropdown-btn').click(); await tick();
+      const option = [...picker.querySelectorAll('.new-account-currency-option')].find((item) => item.textContent === value);
+      change(query(option, 'input'), true);
+      query(section, '.toolbox-split-values-dropdown-btn').click();
+    };
+    const selectField = (section, index) => {
+      const field = query(section, '.toolbox-split-picker-field');
+      field.value = String(index); field.dispatchEvent(new Event('change'));
+    };
+    const choose = async (action) => { click(query(top(), `[data-action="${action}"]`)); await tick(); };
+    return { ...env, reads, loads, top, importFile, pickValue, selectField, choose,
+      asksToResume: () => !!top().querySelector('.confirm-card'), expireSession() { token = null; } };
   }
 
   if (caseIndex === 0) {
@@ -582,11 +636,222 @@ async function runBrowserCase(caseIndex) {
     } finally { env.dispose(); }
   }
 
+  if (caseIndex === 24) {
+    const env = setupResumable({ choices: [{ sourceFilePath: 'C:\\账单\\<b>源表.xlsx' }] });
+    await env.importFile();
+    const picker = env.top();
+    env.selectField(picker, 1); await env.pickValue(picker, picker, 'B');
+    click(picker);
+    assert(env.handle.isTop(), '误点空白关闭字段页');
+    equal(query(env.parent, '.status-box-text').textContent, '拆分未完成，再次点【导入文件】可继续', '状态框提示可以继续');
+    click(env.parent);
+    equal(env.root.children.length, 0, '第二次误点关闭工具箱主弹窗');
+    const reopened = env.dialogs.createToolboxDialog();
+    env.bridge.openModal(() => reopened, { owner: 'toolbox' });
+    await env.importFile(reopened);
+    assert(env.asksToResume() && env.reads.length === 1, '重新打开工具箱后先询问，不直接选文件');
+    assert(env.top().textContent.includes('「<b>源表.xlsx」') && !env.top().textContent.includes('账单\\'), '只显示文件名并转义');
+    equal([...env.top().querySelectorAll('button')].map((button) => button.textContent), ['继续拆分', '重新选择文件', '取消'], '三个选择');
+    const confirm = query(env.top(), '[data-action="confirm"]');
+    confirm.click(); confirm.click(); await tick();
+    equal(env.reads.length, 2, '连续点击只续接一次');
+    equal([env.reads[1].scanKind, env.reads[1].splitReadToken, env.reads[1].version], ['resume', 'token-1', 2], '续接带原 token');
+    const restored = env.top();
+    equal([query(restored, '.toolbox-split-picker-field').value, query(restored, '.toolbox-split-values-dropdown-btn').textContent], ['1', 'B'], '恢复字段与已选值');
+    assert(restored.querySelector('.toolbox-split-values-floating-panel').hidden, '恢复后不自动展开值面板');
+    click(query(restored, '[data-action="complete"]')); await tick();
+    equal(env.calls.exports, [{ sourceFilePath: 'C:\\账单\\<b>源表.xlsx', splitReadToken: 'token-1', field: 'Account', values: ['B'] }], '恢复的选择可直接导出');
+    equal(env.errors, [], '没有宿主生命周期错误');
+    env.dispose(); passed.push('续接：误点空白并关闭工具箱后恢复单文件字段与值');
+  }
+
+  if (caseIndex === 25) {
+    const env = setupResumable();
+    await env.importFile();
+    let picker = env.top();
+    env.selectField(picker, 1); await env.pickValue(picker, picker, 'B');
+    env.loads.length = 0;
+    change(query(picker, '[data-field="split-by-rows"]'), true);
+    input(query(picker, '[data-field="rows-per-file"]'), '10');
+    click(query(picker, '.icon-close'));
+    await env.importFile(); await env.choose('confirm');
+    picker = env.top();
+    assert(query(picker, '[data-field="split-by-rows"]').checked && !query(picker, '.toolbox-split-row-count-wrap').hidden, '恢复按行拆分');
+    equal(query(picker, '[data-field="rows-per-file"]').value, '10', '恢复每个文件的行数');
+    equal(env.loads, [], '按行拆分不读取字段值');
+    change(query(picker, '[data-field="split-by-rows"]'), false); await tick();
+    equal([env.loads, query(picker, '.toolbox-split-values-dropdown-btn').textContent], [['Account'], 'B'], '取消按行拆分后直接显示原来选的值');
+    change(query(picker, '[data-field="split-by-rows"]'), true);
+    click(query(picker, '[data-action="complete"]')); await tick();
+    equal(env.calls.exports[0], { sourceFilePath: '/fixture/source.xlsx', splitReadToken: 'token-1', mode: 'rows', rowsPerFile: 10 }, '恢复后按行导出');
+    env.dispose(); passed.push('续接：恢复按行拆分的行数与原来选的值');
+  }
+
+  if (caseIndex === 26) {
+    const env = setupResumable();
+    const describe = () => [...env.top().querySelectorAll('.toolbox-split-group')].map((group) => [
+      query(group, '.toolbox-split-file-name-input').value, query(group, '.toolbox-split-picker-field').value,
+      query(group, '[data-role="values-button"]').textContent]);
+    await env.importFile();
+    change(query(env.top(), '[data-field="multiple-files-enabled"]'), true);
+    let picker = env.top();
+    assert(env.handle.isOpen() && picker.dataset.previewModal.endsWith('multiple'), '切换模式不算关闭，不询问');
+    input(query(picker, '.toolbox-split-file-name-input'), '美元');
+    await env.pickValue(picker, picker, 'USD');
+    click(query(picker, '[data-action="add-group"]'));
+    env.selectField(picker.querySelectorAll('.toolbox-split-group')[1], 1);
+    input(query(picker.querySelectorAll('.toolbox-split-group')[1], '.toolbox-split-file-name-input'), '账户 A');
+    await env.pickValue(picker.querySelectorAll('.toolbox-split-group')[1], picker, 'A');
+    const filled = [['美元', '0', 'USD'], ['账户 A', '1', 'A']];
+    equal(describe(), filled, '关闭前的两组设置');
+    click(query(picker, '[data-action="cancel"]'));
+    for (let round = 0; round < 2; round += 1) {
+      await env.importFile(); await env.choose('confirm');
+      equal(describe(), filled, `第 ${round + 1} 次续接恢复各组文件名、字段和值`);
+      if (round === 0) click(env.top());
+    }
+    picker = env.top();
+    click(query(picker, '.toolbox-split-delete-group'));
+    click(query(picker, '[data-action="cancel"]'));
+    await env.importFile(); await env.choose('confirm');
+    equal(describe(), filled.slice(1), '续接后再改，保留的是最新设置');
+    click(query(env.top(), '[data-action="complete"]')); await tick();
+    equal(env.calls.exports[0].groups, [{ fileName: '账户 A.xlsx', field: 'Account', values: ['A'] }], '恢复后按多文件导出');
+    equal(env.reads.map((request) => request.scanKind), ['metadata', 'resume', 'resume', 'resume'], '全程只读取一次文件');
+    equal(env.errors, [], '没有宿主生命周期错误');
+    env.dispose(); passed.push('续接：可反复恢复多文件各组的文件名、字段和值');
+  }
+
+  if (caseIndex === 27) {
+    const env = setupResumable({ choices: [{}, { status: 'cancelled' }, { sourceFilePath: '/fixture/next.xlsx' }] });
+    await env.importFile(); click(env.top());
+    await env.importFile(); await env.choose('cancel');
+    assert(env.handle.isTop() && env.reads.length === 1, '取消询问不读取');
+    await env.importFile();
+    assert(env.asksToResume(), '取消询问后仍可续接');
+    await env.choose('middle');
+    equal(env.reads.at(-1).scanKind, 'metadata', '重新选择文件走选文件流程');
+    equal(query(env.parent, '.status-box-text').textContent, '已取消拆分', '取消选择文件');
+    await env.importFile();
+    assert(env.asksToResume(), '取消选择文件不丢失上次的拆分');
+    const middle = query(env.top(), '[data-action="middle"]');
+    middle.click(); middle.click(); await tick();
+    equal(env.reads.length, 3, '连续点击只选一次文件');
+    equal([query(env.top(), '.toolbox-split-picker-field').value, query(env.top(), '.toolbox-split-values-dropdown-btn').textContent], ['0', '点击读取'], '新文件不带入旧设置');
+    click(env.top());
+    await env.importFile();
+    assert(env.top().textContent.includes('「next.xlsx」'), '改为询问新导入的文件');
+    env.dispose(); passed.push('续接：取消询问、重新选择文件与取消选择文件');
+  }
+
+  if (caseIndex === 28) {
+    const env = setupResumable({ choices: [{}, { status: 'cancelled' }, {}] });
+    await env.importFile(); click(env.top());
+    env.expireSession();
+    await env.importFile(); await env.choose('confirm');
+    assert(env.top().textContent.includes('上次的拆分不能继续：拆分源文件准备信息已失效，请重新选择'), '说明不能继续的原因');
+    equal(query(env.parent, '.status-box-text').textContent, '上次的拆分不能继续', '状态框同步提示');
+    equal(env.calls.alerts[0].options.logDetails[0], '错误代码：TOOLBOX_SPLIT_READ_CONTEXT_STALE', '日志只留固定原因与错误代码');
+    equal(env.reads.length, 2, '确认前不打开选文件框');
+    await env.choose('confirm');
+    equal(env.reads.map((request) => request.scanKind), ['metadata', 'resume', 'metadata'], '确认后直接重新选择文件');
+    await env.importFile();
+    assert(!env.asksToResume() && env.reads.length === 4, '已失效的拆分不再询问');
+    assert(env.top().querySelector('.toolbox-split-picker-card'), '重新选择后正常进入字段页');
+    env.dispose(); passed.push('续接：源文件已变化时说明原因并转为重新选择文件');
+  }
+
+  if (caseIndex === 29) {
+    const outcomes = [
+      { status: 'cancelled' },
+      { status: 'failed', message: '目标文件被占用', detailLines: [] },
+      new Error('通道中断'),
+      { status: 'success', filePath: '/fixture/out.xlsx' },
+      { status: 'failed', code: 'ARCHIVE_INPUT_CHANGED', message: '源文件已变化', detailLines: [] }
+    ];
+    const env = setupResumable({ splitExport: async (payload) => {
+      env.calls.exports.push(payload);
+      const outcome = outcomes.shift();
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    } });
+    await env.importFile();
+    const picker = env.top();
+    await env.pickValue(picker, picker, 'EUR');
+    for (const label of ['保存时取消', '导出失败', '导出调用异常']) {
+      click(query(env.top(), '[data-action="complete"]')); await tick();
+      if (!env.handle.isTop()) await env.choose('confirm');
+      await env.importFile();
+      assert(env.asksToResume(), `${label}后可以续接`);
+      await env.choose('confirm');
+      equal(query(env.top(), '.toolbox-split-values-dropdown-btn').textContent, 'EUR', `${label}后恢复已选值`);
+    }
+    click(query(env.top(), '[data-action="complete"]')); await tick();
+    assert(env.top().textContent.includes('/fixture/out.xlsx'), '导出成功');
+    await env.choose('confirm');
+    await env.importFile();
+    assert(!env.asksToResume() && env.reads.at(-1).scanKind === 'metadata', '导出成功后不再询问');
+    await env.pickValue(env.top(), env.top(), 'EUR');
+    click(query(env.top(), '[data-action="complete"]')); await tick();
+    await env.choose('confirm');
+    await env.importFile();
+    assert(!env.asksToResume() && env.reads.at(-1).scanKind === 'metadata', '源文件已变化的导出失败不再询问');
+    equal(env.errors, [], '没有宿主生命周期错误');
+    env.dispose(); passed.push('续接：保存取消与导出失败后保留，导出成功或源文件已变化后清除');
+  }
+
+  if (caseIndex === 30) {
+    const pending = deferred();
+    const env = setupResumable({ splitExport: () => pending.promise });
+    await env.importFile();
+    await env.pickValue(env.top(), env.top(), 'JPY');
+    // 其他入口替换根弹窗时字段页与工具箱一起关闭，不经过【取消】。
+    const openOther = () => env.bridge.openModal(() => { const overlay = document.createElement('div'); overlay.appendChild(document.createElement('div')); return overlay; });
+    const reopen = async () => {
+      const parent = env.dialogs.createToolboxDialog();
+      const { handle } = env.bridge.openModal(() => parent, { owner: 'toolbox' });
+      await env.importFile(parent);
+      return handle;
+    };
+    openOther();
+    const handle = await reopen();
+    assert(env.asksToResume(), '字段页被其他弹窗替换后仍可续接');
+    await env.choose('confirm');
+    equal(query(env.top(), '.toolbox-split-values-dropdown-btn').textContent, 'JPY', '恢复被替换前的选择');
+    click(query(env.top(), '[data-action="complete"]'));
+    handle.dispose();
+    pending.resolve({ status: 'success', filePath: '/fixture/out.xlsx' }); await tick();
+    await reopen();
+    assert(!env.asksToResume() && env.reads.at(-1).scanKind === 'metadata', '工具箱被强制关闭后导出仍成功时不再询问');
+    equal(env.errors, [], '没有宿主生命周期错误');
+    env.dispose(); passed.push('续接：字段页被替换后保留，强制关闭期间导出成功则清除');
+  }
+
+  if (caseIndex === 31) {
+    let failing = false;
+    const env = setupResumable({ splitReadValues: async (request) => (failing
+      ? { status: 'failed', message: '后台资源不足' }
+      : { ...request, status: 'success', valuesState: 'complete', values: ['USD', 'EUR'] }) });
+    await env.importFile();
+    await env.pickValue(env.top(), env.top(), 'EUR');
+    click(env.top());
+    failing = true;
+    await env.importFile(); await env.choose('confirm');
+    assert(env.top().textContent.includes('后台资源不足') && query(env.top(), '[data-action="complete"]').disabled, '可选值读不回时提示重试，不能直接提交');
+    click(env.top());
+    await env.importFile(); await env.choose('confirm');
+    failing = false;
+    query(env.top(), '.toolbox-split-values-dropdown-btn').click(); await tick();
+    equal(query(env.top(), '.toolbox-split-values-dropdown-btn').textContent, 'EUR', '重试后恢复原选择');
+    assert(!query(env.top(), '[data-action="complete"]').disabled, '恢复后可以提交');
+    env.dispose(); passed.push('续接：可选值暂时读不回时保留选择，重试后恢复');
+  }
+
   return passed;
 }
 
 module.exports = async ({ js, load, reset, assert, test }) => {
-  const labels = ["读取锁、父子会话、单多模式替换、草稿转换、取消", "按行拆分、原 token、重复提交拒绝、busy、结果告警返回", "单字段选值导出与保存取消", "多文件合法命名、token 与重复提交拒绝", "按行计数与最大文件数校验", "强制销毁后的读取晚到无效", "强制销毁后的导出晚到无效", "Main stale 错误原样反馈、不重试旧 token", "空字段、空选、切字段重置不发导出", "多文件非法名、重复名、字段继承和一至八组边界", "缺读取身份先失败，预提交拒绝恢复可操作态", "合并成功取消失败、路径转义和二十条格式提示", "v2 默认首字段首次加载、失败重试、空列与 rows 独立", "v2 切列取消、迟到隔离、多组去重及独立选中项", "v2 单列加载中单文件切多文件", "v2 单列加载中多文件切单文件", "v2 双向切模式后失败可重试", "v2 删除共享请求发起组后其余组可选值提交", "v2 发起组改字段后其余组接纳原字段结果", "v2 模式交接后关闭取消共享请求且隔离迟到结果", "v2 迟到读取不覆盖其他分组缓存面板", "v2 两组乱序返回只打开最近请求的面板", "v2 旧请求先完成仍等待最近请求的面板", "v2 关闭面板使迟到打开意图失效且缓存可复用"];
+  const labels = ["读取锁、父子会话、单多模式替换、草稿转换、取消", "按行拆分、原 token、重复提交拒绝、busy、结果告警返回", "单字段选值导出与保存取消", "多文件合法命名、token 与重复提交拒绝", "按行计数与最大文件数校验", "强制销毁后的读取晚到无效", "强制销毁后的导出晚到无效", "Main stale 错误原样反馈、不重试旧 token", "空字段、空选、切字段重置不发导出", "多文件非法名、重复名、字段继承和一至八组边界", "缺读取身份先失败，预提交拒绝恢复可操作态", "合并成功取消失败、路径转义和二十条格式提示", "v2 默认首字段首次加载、失败重试、空列与 rows 独立", "v2 切列取消、迟到隔离、多组去重及独立选中项", "v2 单列加载中单文件切多文件", "v2 单列加载中多文件切单文件", "v2 双向切模式后失败可重试", "v2 删除共享请求发起组后其余组可选值提交", "v2 发起组改字段后其余组接纳原字段结果", "v2 模式交接后关闭取消共享请求且隔离迟到结果", "v2 迟到读取不覆盖其他分组缓存面板", "v2 两组乱序返回只打开最近请求的面板", "v2 旧请求先完成仍等待最近请求的面板", "v2 关闭面板使迟到打开意图失效且缓存可复用", "续接：误点空白并关闭工具箱后恢复单文件字段与值", "续接：恢复按行拆分的行数与原来选的值", "续接：可反复恢复多文件各组的文件名、字段和值", "续接：取消询问、重新选择文件与取消选择文件", "续接：源文件已变化时说明原因并转为重新选择文件", "续接：保存取消与导出失败后保留，导出成功或源文件已变化后清除", "续接：字段页被替换后保留，强制关闭期间导出成功则清除", "续接：可选值暂时读不回时保留选择，重试后恢复"];
   for (let index = 0; index < labels.length; index += 1) {
     await test(labels[index], async () => {
       await reset();

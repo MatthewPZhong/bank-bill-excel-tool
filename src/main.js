@@ -762,6 +762,7 @@ const {
   normalizeMaintainedBigAccounts,
   resolveRecognizedBigAccount
 } = require('./main-process/big-account-recognition');
+const { validateAccountMappings } = require('./main-process/account-mapping-validation');
 const {
   NAME_SOURCE_LABELS: BIG_ACCOUNT_NAME_SOURCE_LABELS,
   buildBigAccountNameSources,
@@ -2866,8 +2867,10 @@ function readTemplateAccountValuesForLog(template) {
 //   其余连续 4 位以上的数字（数字之间可夹空格、连字符、点，如按四位一组书写的号码；含全角数字）一律只写位数
 function maskAccountLikeTextForLog(text, accountValues = []) {
   let masked = String(text == null ? '' : text);
+  // v3.2.29：带空格的账号（NGN wallet）另按去掉空格的写法（NGNwallet）替换，账单明细与文件名里可能是这种写法
   Array.from(new Set((Array.isArray(accountValues) ? accountValues : [])
     .map((value) => String(value == null ? '' : value).trim())
+    .flatMap((value) => [value, value.replace(/\s+/g, '')])
     .filter((value) => value !== '')))
     .sort((left, right) => right.length - left.length)
     .forEach((value) => {
@@ -3204,6 +3207,11 @@ function buildBigAccountRecognitionBasis({
       clearingAccountId: normalizeCell(mapping && mapping.clearingAccountId)
     }))
     .filter((mapping) => mapping.bankId && mapping.clearingAccountId);
+  const containsFullBankId = (text, bankId) => matchMerchantIds(text, bankId, { requireFullMerchantId: true }) !== 'none';
+  // v3.2.29：单元格写着更长的账户号（NGN wallet 2）时，其中较短的带空格账户号（NGN wallet）不算，不按账户映射的枚举顺序取
+  const isCoveredByLongerBankId = (cellText, bankId) => bridgeMappings.some((other) => (
+    containsFullBankId(cellText, other.bankId) && containsFullBankId(other.bankId, bankId) && !containsFullBankId(bankId, other.bankId)
+  ));
   const bridgeCandidatesByBlock = [];
   const headerWindows = headerRowNumbers.map((headerRowNumber, index) => {
     const previousBoundary = index === 0 ? 0 : headerRowNumbers[index - 1];
@@ -3241,8 +3249,11 @@ function buildBigAccountRecognitionBasis({
       const candidateRow = candidateRowsWithSource[rowIndex];
       for (const cellText of candidateRow.cells) {
         for (const mapping of bridgeMappings) {
-          const matchType = matchMerchantIds(cellText, mapping.bankId);
+          // v3.2.29：带空格的网银账户号（NGN wallet）须完整出现在单元格里，只写着其中一段（NGN、wallet）的单元格不算
+          const spacedBankId = /\s/.test(mapping.bankId);
+          const matchType = matchMerchantIds(cellText, mapping.bankId, { requireFullMerchantId: spacedBankId });
           if (matchType === 'none') continue;
+          if (spacedBankId && matchType === 'fuzzy' && isCoveredByLongerBankId(cellText, mapping.bankId)) continue;
           const candidateKey = `${candidateRow.sourceRow}\u0000${mapping.clearingAccountId}\u0000${matchType}`;
           if (seenBridgeCandidates.has(candidateKey)) continue;
           seenBridgeCandidates.add(candidateKey);
@@ -9149,78 +9160,6 @@ function registerBackgroundHandlers() {
   });
 }
 
-function validateAccountMappings(mappings) {
-  const cleanedMappings = [];
-  const bankAccountSeen = new Set();
-
-  for (const mapping of mappings) {
-    const bankAccountId = String(mapping.bankAccountId || '').trim();
-    const clearingAccountId = String(mapping.clearingAccountId || '').trim();
-
-    if (!bankAccountId && !clearingAccountId) {
-      continue;
-    }
-
-    if (!bankAccountId || !clearingAccountId) {
-      return {
-        status: 'error',
-        message: '账户映射存在未填写完整的行，请补全后再保存'
-      };
-    }
-
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(bankAccountId)) {
-      return {
-        status: 'error',
-        message: '网银大账号ID仅支持1-64位字母、数字、下划线、中划线'
-      };
-    }
-
-    if (bankAccountSeen.has(bankAccountId)) {
-      return {
-        status: 'error',
-        message: '网银大账号ID不可重复，请重新确认'
-      };
-    }
-
-    if (clearingAccountId.length > 128) {
-      return {
-        status: 'error',
-        message: '清结算系统大账户ID长度不能超过128位'
-      };
-    }
-
-    const noCurrency = Boolean(mapping.noCurrency);
-    const currency = String(mapping.currency || '').trim();
-
-    if (noCurrency && !currency) {
-      return {
-        status: 'error',
-        message: '请填写币种'
-      };
-    }
-
-    if (noCurrency && !/^[A-Z]{3,5}$/i.test(currency)) {
-      return {
-        status: 'error',
-        message: '币种代码无效'
-      };
-    }
-
-    bankAccountSeen.add(bankAccountId);
-    cleanedMappings.push({
-      bankAccountId,
-      clearingAccountId,
-      noCurrency,
-      currency: noCurrency ? currency.toUpperCase() : currency
-    });
-  }
-
-  return {
-    status: 'success',
-    mappings: cleanedMappings
-  };
-}
-
 // v3.2.15（D7）：账户映射的作用范围 —— { channelId } 为渠道层，{ templateId } 或数字为模板（兼容旧调用）。
 function normalizeAccountMappingScopeArg(scope) {
   if (scope && typeof scope === 'object') {
@@ -9281,6 +9220,10 @@ function registerAccountMappingHandlers() {
           message: validationResult.message,
           errorCode: 'ACCOUNT_MAPPING_VALIDATE',
           detailLines: ['账户映射存在格式或完整性问题，未执行保存。'],
+          ...(validationResult.logMaskValues ? {
+            persistedDetailLines: ['账户映射存在格式或完整性问题，未执行保存。'],
+            logMaskValues: validationResult.logMaskValues
+          } : {}),
           context: { ...scope, mappings }
         });
       }
@@ -18143,6 +18086,8 @@ async function previewAutomationStatementImport(inputFilePaths) {
   return {
     status: 'error',
     message: (result && result.message) || '明细账单导入失败',
+    // 消息里带账号时另给的脱敏摘要：交给 Billflow 的结果与自动化日志用它，原文只进本机的报错文件
+    ...(result && typeof result.logMessage === 'string' ? { logMessage: result.logMessage } : {}),
     errorCode: (result && result.errorCode) || 'FILE_IMPORT_RUNTIME',
     detailLines: result && Array.isArray(result.detailLines) ? result.detailLines : []
   };
@@ -22286,7 +22231,7 @@ function registerNewAccountHandlers() {
   const vccImportPlans = new Map();
   const vccImportPlanOwners = new WeakSet();
   const {
-    publicImportPlan, resolveImportPlan, collectChannelCorrections, planError: vccPlanError
+    publicImportPlan, resolveImportPlan, planError: vccPlanError
   } = require('./backend/vcc-financial-op/workbook-import-plan');
   ipcMain.handle('vccFinancialOp:import:pick-files', async (event, payload = {}) => {
     const owner = event.sender;
@@ -22328,6 +22273,10 @@ function registerNewAccountHandlers() {
     prepare: async (event, payload = {}) => {
       const plan = vccImportPlans.get(event.sender.id);
       const inspectedFiles = resolveImportPlan(plan, payload);
+      const noDisputeDeclared = payload.noDisputeDeclared === true;
+      getVccFinancialOpService().assertImportDisputeRequirement({
+        targetMonth: payload.targetMonth, inspectedFiles, noDisputeDeclared
+      });
       await getVccFinancialOpService().validateImportPlan(plan, (progress) => {
         if (!event.sender.isDestroyed()) event.sender.send('vccFinancialOp:import:progress', progress);
       });
@@ -22339,7 +22288,7 @@ function registerNewAccountHandlers() {
       return {
         proceed: true,
         fileDescriptors,
-        channelCorrections: collectChannelCorrections(inspectedFiles),
+        noDisputeDeclared,
         filePlan: {
           version: 1,
           allocation: 'eager',
@@ -22399,7 +22348,7 @@ function registerNewAccountHandlers() {
         const businessPayload = {
           targetMonth: payload.targetMonth,
           files: frozenFiles,
-          channelCorrections: prepared.channelCorrections || []
+          noDisputeDeclared: prepared.noDisputeDeclared
         };
         const result = await service.importSelectedFiles(businessPayload, (progress) => {
           if (event && event.sender && !event.sender.isDestroyed()) {
@@ -25294,19 +25243,21 @@ function clearToolboxSplitReadContext(context) {
 }
 
 function assertToolboxSplitSourceFresh(context, sourceEvidence) {
+  // 会话已清除，带上错误码让界面不再询问续接；不带时会被任务生命周期记成通用的证据采集失败。
+  const stale = (message) => Object.assign(new Error(message), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
   let stat;
   try {
     stat = fs.statSync(context.sourceFilePath, { bigint: true });
   } catch (_error) {
     clearToolboxSplitReadContext(context);
-    throw new Error('拆分源文件已不存在，请重新选择');
+    throw stale('拆分源文件已不存在，请重新选择');
   }
   if (!sourceEvidence
       || sourceEvidence.filePath !== context.sourceFilePath
       || !sourceSnapshotMatchesStat(context.snapshot, stat)
       || !sourceSnapshotMatchesStat(sourceEvidence.sourceSnapshot, stat)) {
     clearToolboxSplitReadContext(context);
-    throw new Error('拆分源文件在读取后已变化，请重新选择');
+    throw stale('拆分源文件在读取后已变化，请重新选择');
   }
 }
 

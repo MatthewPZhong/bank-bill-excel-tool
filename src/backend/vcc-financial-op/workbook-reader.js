@@ -458,13 +458,15 @@ async function streamRowsWithDefinition(filePath, sourceType, {
       throw new BigTableImportError(`${workbook.sourceFile}：未找到 ${sourceType} 对应的原表 sheet`, []);
     }
     const stream = await openReadStream(workbook.zip, found.sheet.entry);
+    const keyIndex = definition.indexes[definition.keyHeader];
+    const matchIndex = definition.matchHeader ? definition.indexes[definition.matchHeader] : undefined;
     let rowCount = 0;
     await scanSheetRows({
       stream,
       expectedHeaders: definition.headers,
       sharedStrings: workbook.sharedStrings,
       valueColumnWhitelist: null,
-      cellTypeColumnWhitelist: new Set([definition.indexes[definition.keyHeader]]),
+      cellTypeColumnWhitelist: new Set(matchIndex === undefined ? [keyIndex] : [keyIndex, matchIndex]),
       collectAllColumns: (rowR) => rowR === found.headerRow,
       onRow: ({ rowR, values, hasAnyCellText, cellTypes }) => {
         if (rowR === found.headerRow) {
@@ -498,7 +500,8 @@ async function streamRowsWithDefinition(filePath, sourceType, {
           values: projection.project(values),
           sourceFile: workbook.sourceFile,
           sheetName: found.sheet.name,
-          keyCellType: cellTypes && cellTypes[definition.indexes[definition.keyHeader]]
+          keyCellType: cellTypes && cellTypes[keyIndex],
+          matchCellType: matchIndex === undefined ? undefined : cellTypes && cellTypes[matchIndex]
         });
         if (rowCount % 10000 === 0 && typeof onProgress === 'function') {
           onProgress({ sourceFile: workbook.sourceFile, sheetName: found.sheet.name, rowCount });

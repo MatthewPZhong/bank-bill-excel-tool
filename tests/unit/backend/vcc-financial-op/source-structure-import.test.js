@@ -69,7 +69,7 @@ const systemRows = (subject) => SUPPORTED_CURRENCIES.map((币种) => ({ 账单�
 
 async function prepare(f, paths, { sourceStructures = STRUCTURES, taskRunId = 'structure-task' } = {}) {
   const plan = await inspectWorkbookImportPlan(paths, { sourceStructures });
-  const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }));
+  const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }));
   const batch = f.archive.createBatch({ moduleId: 'vcc-financial-op', moduleCode: 'VCCFINOP', moduleName: 'VCC',
     operationKey: taskRunId, taskKey: 'vccFinancialOp:import:apply', taskRunId, parentRunId: taskRunId,
     localDate: '2026-09-18', retentionUntil: '2026-11-17' }).batch;
@@ -118,7 +118,7 @@ test('预检按当前结构识别并记录导入时表头；内置结构的文�
   assert.equal(lines[0], '最接近：VCC充值清退明细（当前版本 V2，49 列；文件 49 列）');
   assert.ok(lines.includes('缺少列：业务场景、新增列'), lines.join('\n'));
   assert.equal(lines.at(-1), '如系统导出结构已变更，请在「设置 → 模板文件」导入新版本');
-  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }), (error) => {
+  assert.throws(() => resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }), (error) => {
     assert.ok(error.detailLines.includes('缺少列：业务场景、新增列'), error.detailLines.join('\n'));
     return true;
   });

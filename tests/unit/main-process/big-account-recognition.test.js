@@ -107,4 +107,13 @@ test.describe('matchMerchantIds', () => {
   test('默认 fuzzy 仍保留子串匹配，供既有顺序提示路径使用', () => {
     assert.equal(matchMerchantIds('NET0011', 'NET001'), 'fuzzy');
   });
+
+  test('requireFullMerchantId：单元格须包含完整账号（忽略空格与分隔符），只写着其中一段的单元格不命中', () => {
+    const match = (cell) => matchMerchantIds(cell, 'NGN wallet', { requireFullMerchantId: true });
+    assert.equal(match('NGN wallet'), 'exact');
+    for (const cell of ['NGNwallet', 'NGN  wallet', 'NGN-wallet', 'Account: NGN wallet (main)']) assert.equal(match(cell), 'fuzzy', cell);
+    for (const cell of ['NGN', 'wallet', 'N', 'NGN wall', 'USD wallet']) assert.equal(match(cell), 'none', cell);
+    // 缺省仍是双向子串
+    assert.equal(matchMerchantIds('NGN', 'NGN wallet'), 'fuzzy');
+  });
 });

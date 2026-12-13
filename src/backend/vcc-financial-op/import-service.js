@@ -13,7 +13,6 @@ const { freezeHandoffV2, buildMemberFiles, membersDigest, assertArtifactMember, 
 const { createArchiveRepository } = require('../database/archive-repository');
 const {
   DETAIL_SOURCE_TYPES,
-  channelCorrectionSheetKey,
   importDetailGroup,
   throwIfCancelled
 } = require('./detail-importer');
@@ -21,7 +20,14 @@ const {
   importSystemOpWorkbookGroup,
   systemRecordResult
 } = require('./system-op-importer');
+const { importDisputeGroup } = require('./dispute-importer');
 const repository = require('../vcc-financial-op-db/repository');
+const {
+  countDisputeRows,
+  disputeGapMessage,
+  getDisputeImportState,
+  parseImportRecordPreprocess
+} = require('../vcc-financial-op-db/dispute-repository');
 const { hashSourceFiles, sourceIdentityFromError } = require('./source-lineage');
 
 const IMPORT_BATCH_ID_MAX_LENGTH = 256;
@@ -158,32 +164,52 @@ function statVerifiedArchiveFiles(files, archiveHandoffFiles) {
   }));
 }
 
-// 预检补录按 物理文件 + Sheet 序号 + 行号 定位（与存档成员清单中的稳定标识一致）。
-function indexChannelCorrections(channelCorrections) {
-  if (!Array.isArray(channelCorrections)) throw new Error('通道明细补录参数格式无效');
-  const index = new Map();
-  for (const correction of channelCorrections) {
-    const key = channelCorrectionSheetKey(correction.physicalFileId, correction.sheetIndex);
-    if (!index.has(key)) index.set(key, new Map());
-    const rows = index.get(key);
-    const sourceRow = Number(correction.sourceRow);
-    if (!Number.isSafeInteger(sourceRow) || sourceRow < 1 || rows.has(sourceRow)) {
-      throw new Error('通道明细补录行号无效或重复');
-    }
-    rows.set(sourceRow, Object.freeze({
-      idempotencyKey: String(correction.idempotencyKey),
-      original: Object.freeze({ ...correction.original }),
-      corrected: Object.freeze({ ...correction.corrected })
-    }));
+// 同一批里拒付明细固定最先处理：通道明细的主体与空值回填依赖它。其余原表保持所选文件的顺序。
+function orderSourceGroups(grouped) {
+  return new Map([...grouped].sort(([left], [right]) => (
+    Number(right === SOURCE_TYPES.DISPUTE) - Number(left === SOURCE_TYPES.DISPUTE)
+  )));
+}
+
+// 通道明细必须在本月拒付明细之后导入；确实没有拒付的月份由用户声明。返回拒绝原因，允许时返回空串。
+function channelGateMessage(db, { targetMonth, disputeRecord, noDisputeDeclared }) {
+  if (disputeRecord && disputeRecord.status.startsWith('failed')) {
+    return `本批 VCC拒付明细未导入成功，通道明细未导入。拒付明细的原因：${disputeRecord.errorMessage}`;
   }
-  return index;
+  // 本批拒付一行都没新增、该月也没有自己的拒付行：多半是选错了月份的文件，先不动千万行的通道明细。
+  // 用户确认无误后单独重新导入通道明细即可（预检会再次提示）。
+  if (disputeRecord && disputeRecord.insertedCount === 0 && countDisputeRows(db, targetMonth) === 0) {
+    const months = Object.keys(disputeRecord.preprocess?.crossMonthSkips || {}).sort();
+    return `本批 VCC拒付明细全部已随 ${months.join('、')} 导入，${targetMonth} 没有新增拒付行，通道明细未导入。请确认是否选错文件；确认无误时，单独重新导入通道明细即可`;
+  }
+  return noDisputeDeclared ? '' : disputeGapMessage({ targetMonth, ...getDisputeImportState(db, targetMonth) });
+}
+
+function assertNoDisputeDeclaration(db, { targetMonth, noDisputeDeclared, hasDisputeFiles }) {
+  if (!noDisputeDeclared) return;
+  if (hasDisputeFiles || getDisputeImportState(db, targetMonth).state !== 'none') {
+    const error = new Error(`${targetMonth} 已有 VCC拒付明细，不能同时声明「本月无拒付明细」`);
+    error.code = 'vcc-no-dispute-declaration-conflict';
+    throw error;
+  }
+}
+
+function failRecordBeforeReading(db, recordId, message) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    repository.addFileFailureAnomaly(db, recordId, { message });
+    repository.finishImportRecord(db, recordId, { status: 'failed_validation', errorMessage: message });
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 保留主错误 */ }
+    throw error;
+  }
 }
 
 function detailRecordResult(record, db) {
   const sourceFiles = repository.listImportSources(db, record.recordId);
   return {
     ...record,
-    correctedRowCount: repository.countCorrectedRows(db, record.recordId),
     sourceLabel: SOURCE_LABELS[record.sourceType],
     anomalyCount: Number(record.anomalyCount) || 0,
     archiveState: repository.refreshImportRecordArchiveState(db, record.recordId),
@@ -209,6 +235,7 @@ function storedRecordResult(record, db) {
     anomalyCount: Number(record.anomaly_count) || 0,
     archiveState: repository.refreshImportRecordArchiveState(db, Number(record.id)),
     sourceFiles: repository.listImportSources(db, Number(record.id)),
+    preprocess: parseImportRecordPreprocess(record),
     errorMessage: record.error_message || ''
   };
 }
@@ -225,11 +252,10 @@ async function importFiles({
   shouldCancel,
   batchId,
   archiveHandoffFiles,
-  channelCorrections = [],
+  noDisputeDeclared = false,
   provenance = null
 }) {
   const normalizedBatchId = normalizeImportBatchId(batchId);
-  const correctionIndex = indexChannelCorrections(channelCorrections);
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) throw new Error(`导入账期格式无效：${targetMonth}`);
   if (!Array.isArray(files) || files.length === 0) throw new Error('请选择至少一个原表文件');
@@ -263,7 +289,7 @@ async function importFiles({
     const descriptors = assertImportArchiveHandoffMatches(hashedFiles, archiveHandoffFiles, normalizedBatchId);
     exactFiles = hashedFiles.map((file, index) => ({ ...file, archiveArtifactId: descriptors[index].archiveArtifactId }));
   }
-  const grouped = new Map();
+  let grouped = new Map();
   for (const file of exactFiles) {
     const members = isWorkbookPlan ? [...file.members].sort((a, b) => a.sheets[0].sheetIndex - b.sheets[0].sheetIndex)
       : [{ sourceType: file.sourceType }];
@@ -273,6 +299,10 @@ async function importFiles({
         ...(isWorkbookPlan ? { sheets: member.sheets, sourceOrdinal: member.sourceOrdinal } : {}) });
     }
   }
+  grouped = orderSourceGroups(grouped);
+  assertNoDisputeDeclaration(db, {
+    targetMonth: normalizedMonth, noDisputeDeclared, hasDisputeFiles: grouped.has(SOURCE_TYPES.DISPUTE)
+  });
 
   const records = [];
   const recordIds = new Map();
@@ -328,6 +358,27 @@ async function importFiles({
     repository.ensureImportStagingScratch(db);
     for (const [sourceType, sourceFiles] of grouped) {
       throwIfCancelled(shouldCancel);
+      if (sourceType === SOURCE_TYPES.DISPUTE) {
+        const recordId = recordIds.get(sourceType);
+        await importDisputeGroup({
+          db, targetMonth: normalizedMonth, files: sourceFiles, recordId, onProgress: reportProgress, shouldCancel
+        });
+        records.push(storedRecordResult(repository.getImportRecord(db, recordId), db));
+        continue;
+      }
+      if (sourceType === SOURCE_TYPES.CHANNEL) {
+        const recordId = recordIds.get(sourceType);
+        const message = channelGateMessage(db, {
+          targetMonth: normalizedMonth,
+          disputeRecord: records.find((record) => record.sourceType === SOURCE_TYPES.DISPUTE),
+          noDisputeDeclared
+        });
+        if (message) {
+          failRecordBeforeReading(db, recordId, message);
+          records.push(storedRecordResult(repository.getImportRecord(db, recordId), db));
+          continue;
+        }
+      }
       if (DETAIL_SOURCE_TYPES.has(sourceType)) {
         const record = await importDetailGroup({
           db,
@@ -338,8 +389,7 @@ async function importFiles({
           recordId: recordIds.get(sourceType),
           onProgress: reportProgress,
           shouldCancel,
-          corrections: sourceType === SOURCE_TYPES.CHANNEL ? correctionIndex : null,
-          provenance
+          channelPreprocessing: sourceType === SOURCE_TYPES.CHANNEL ? { noDisputeDeclared, provenance } : null
         });
         records.push(detailRecordResult(record, db));
       } else if (sourceType === SOURCE_TYPES.SYSTEM_OP) {

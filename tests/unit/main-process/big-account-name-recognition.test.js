@@ -119,6 +119,18 @@ test('v3.2.25 名称识别：经账户映射的网银账单账户号换成清结
   }), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' });
 });
 
+test('v3.2.29 名称识别：带空格的网银账单账户号按原写法命中文件名，其中的币种代码不当成币种', () => {
+  const recognizeFile = (fileName, account) => recognizeBigAccountFromNameSources({
+    nameSources: buildBigAccountNameSources({
+      filePath: `/tmp/in/${fileName}`, sheetNames: null, accountMappingByBankId: { 'EUR wallet': { clearingAccountId: account.merchantId } }
+    }),
+    maintainedBigAccounts: [account],
+    currencyCodes: CODES
+  });
+  assert.deepEqual(recognizeFile('EUR wallet_20261210.xlsx', SINGLE), { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+  assert.deepEqual(recognizeFile('EUR wallet_20261210.xlsx', MULTI), { status: 'ambiguous', reason: 'currency-missing', source: 'file-name' });
+});
+
 test('v3.2.25 名称识别：先文件名后 Sheet 名，只有一个 Sheet 时才用 Sheet 名，csv 没有 Sheet 名', () => {
   const bySheet = buildBigAccountNameSources({ filePath: '/tmp/in/11月流水.xlsx', sheetNames: ['7654321 EUR'] });
   assert.deepEqual(recognizeBigAccountFromNameSources({

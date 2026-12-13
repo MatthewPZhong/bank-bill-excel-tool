@@ -104,8 +104,8 @@ test('mutation runtime probe 验证 session、trigger、total_changes 与关闭�
 
 test('table policy 与 migrated schema exact-match，四张大表不创建 session', (t) => {
   const db = createDb(t);
-  // v3.2.17 新增 vcc_fin_op_channel_corrections（受保护审计表）。
-  assert.equal(Object.keys(VCC_TABLE_POLICY_REGISTRY).length, 24);
+  // v3.2.17 新增补录记录表；v3.2.29 新增拒付有效行、通道匹配关系、新主体期初三张表。
+  assert.equal(Object.keys(VCC_TABLE_POLICY_REGISTRY).length, 27);
   assert.deepEqual(
     Object.entries(VCC_TABLE_POLICY_REGISTRY)
       .filter(([, policy]) => policy.protection === 'large-table-scope-proof')
@@ -113,7 +113,7 @@ test('table policy 与 migrated schema exact-match，四张大表不创建 sessi
       .sort(),
     [...LARGE_TABLE_SCOPE_PROOF_TABLES].sort()
   );
-  assert.deepEqual(assertVccMutationSchema(db), { ready: true, tableCount: 24 });
+  assert.deepEqual(assertVccMutationSchema(db), { ready: true, tableCount: 27 });
 
   const sessionTables = [];
   db.exec('BEGIN IMMEDIATE');
@@ -125,7 +125,7 @@ test('table policy 与 migrated schema exact-match，四张大表不创建 sessi
   });
   db.exec('ROLLBACK');
   closeMutationGuard(guard);
-  assert.equal(sessionTables.length, 18);
+  assert.equal(sessionTables.length, 21);
   for (const tableName of LARGE_TABLE_SCOPE_PROOF_TABLES) {
     assert.equal(sessionTables.includes(tableName), false);
   }
@@ -217,8 +217,10 @@ test('registry 保持 C1 adjustment 预算为 2 且 C1 operation 零大表 step'
     new Set(Object.values(MUTATION_SQL_STEP_REGISTRY).map((step) => step.tableName)),
     new Set([
       'vcc_fin_op_archives',
+      'vcc_fin_op_channel_dispute_matches',
       'vcc_fin_op_dataset_deletions',
       'vcc_fin_op_datasets',
+      'vcc_fin_op_dispute_rows',
       'vcc_fin_op_effective_rows',
       'vcc_fin_op_effective_raw_fallback',
       'vcc_fin_op_import_anomalies',
@@ -232,6 +234,7 @@ test('registry 保持 C1 adjustment 预算为 2 且 C1 operation 零大表 step'
       'vcc_fin_op_run_balances',
       'vcc_fin_op_run_rows',
       'vcc_fin_op_runs',
+      'vcc_fin_op_subject_openings',
       'vcc_fin_op_system_snapshot_attempts',
       'vcc_fin_op_system_snapshots'
     ])

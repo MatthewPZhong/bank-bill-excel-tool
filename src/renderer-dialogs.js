@@ -1688,11 +1688,12 @@
     //   IPC 契约（preload dialogApis.toolbox → main.js trackedIpcHandle）：
     //     merge()       → {status:'success',filePath} / {status:'cancelled'} / {status:'failed',message,detailLines}
     //     splitRead()   → {status:'success',sourceFilePath,splitReadToken,headers,valuesByField} / {status:'cancelled'} / {status:'failed',message,detailLines}
+    //     splitRead({version:2,scanKind:'resume',requestId,splitReadToken}) → 续接上次未完成的拆分，返回同上，不重新扫描
     //     splitExport({sourceFilePath,splitReadToken,field,values} | {sourceFilePath,splitReadToken,mode:'multiple',groups}) → 单文件或多文件结果契约
     //   合表「导入文件」一气呵成；拆表在选字段弹框完成后直接进入单文件另存为或多文件目录导出。
     const { createToolboxDialog, createSplitFieldPickerDialog, createMultipleSplitFieldPickerDialog } =
       window.__toolboxDialogs.createToolboxDialogs({
-        api: dialogApis?.toolbox, modalBridge, ui: { createAlertDialog, escapeHtml }
+        api: dialogApis?.toolbox, modalBridge, ui: { createAlertDialog, createConfirmDialog, escapeHtml }
       });
 
     function createGatewayReconScenarioPickerDialog({ scenarios = [], onPick = null } = {}) {

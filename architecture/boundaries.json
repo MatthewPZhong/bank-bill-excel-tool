@@ -4497,6 +4497,7 @@
         ],
         "ui": [
           "createAlertDialog",
+          "createConfirmDialog",
           "escapeHtml"
         ]
       },
@@ -37672,6 +37673,73 @@
       },
       "reason": "release/v3.2.27 在 feat/archive-storage-change-dialog 之后合入 perf/toolbox-rows-csv-direct：该分支从 v3.2.26 出发（头提交 d7e1d0a4），仍持有 v3.2.26 的 renderer-dialog-app-settings.allowedApiFields，按该提交补登 feat/archive-storage-change-dialog 两次登记合起来的变更（from 为 v3.2.26 的值，to 为合入后的当前值，即 5b810633 与 65020bc6 两条登记的终值）。原登记理由：①（5b810633）v3.2.27 存档中心移除 ⚙ 与「存档设置」子页，“文件总大小”左侧新增【变更地址】弹窗：【变更】经 archiveCenter.selectStorageLocation 只打开系统选文件夹框并返回路径，【保存】再以该路径调用 archiveCenter.changeStorageLocation 迁移；不新增其他接口。②（65020bc6）v3.2.27 Codex 审查第 2 轮：【变更地址】弹窗【取消】或关闭时经 archiveCenter.discardStorageSelection 撤销 Main 中尚未提交的一次性选择凭证（只清内存，不写设置或目录记忆）；【保存】仍只提交凭证。",
       "designDoc": "changes/v3.2.27/feat/archive-storage-change-dialog/spec.md"
+    },
+    {
+      "sourceCommit": "55aa9b0e9a7edc66dfd8d7422bc7d228240fa5ce",
+      "sourcePolicyBlob": "0d974f3c4b8d0f8624856194cae5863d4ef3a890",
+      "boundaryId": "renderer-dialog-toolbox",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "reason": "v3.2.29 工具箱拆分流程保留：字段页关闭、保存取消或导出失败后再次点【导入文件】，先用公共确认框询问继续拆分、重新选择文件或取消，故放开 ui.createConfirmDialog；续接沿用 splitRead 通道，不新增 api 方法。",
+      "designDoc": "changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md"
     }
   ]
 }

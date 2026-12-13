@@ -5,7 +5,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { ensureVccFinancialOpTablesSupport } = require('../vcc-financial-op-db/migrations');
 const { inspectFiles, importFiles } = require('./import-service');
 const { inspectWorkbookImportPlan, revalidateImportPlan } = require('./workbook-import-plan');
-const { calculateMonth } = require('./calculator');
+const { calculateMonth, initializeOpeningBalances } = require('./calculator');
 const { writeDatasetWorkbook } = require('../../main-process/vcc-financial-op-dataset-writer');
 const { serializeError } = require('../../main-process/serialize-error');
 const {
@@ -62,7 +62,7 @@ async function run() {
         ...rawPayload,
         batchContext: freezeWorkerBatchContext(rawPayload.batchContext, { required: true })
       }
-    : action === 'calculate'
+    : ['calculate', 'initialize-opening'].includes(action)
       ? {
           ...rawPayload,
           operationContext: freezeWorkerOperationContext(
@@ -100,6 +100,9 @@ async function run() {
     }
     if (action === 'calculate') {
       return calculateMonth({ db, ...payload });
+    }
+    if (action === 'initialize-opening') {
+      return initializeOpeningBalances({ db, ...payload });
     }
     if (action === 'export-dataset') {
       return await writeDatasetWorkbook({

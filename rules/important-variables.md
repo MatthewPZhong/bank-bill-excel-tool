@@ -10,6 +10,7 @@
 | 字段 | 值 |
 |---|---|
 | 当前清单版本 | v38（app v3.1.12 — 网银源文件身份、启动 admission/VCC hold、CNY/CNH 新导入与 Archive 指纹/首次进入维护） |
+| v3.2.29 VCC 拒付预处理 | 2026-12-13（分支 `feat/vcc-dispute-backfill`，基线标签 `v3.2.28` `55aa9b0e`）：新增 `vcc_fin_op_dispute_rows` / `vcc_fin_op_channel_dispute_matches` / `vcc_fin_op_subject_openings` 三张受保护表与 `createChannelPreprocessor`（见第 4 节对应条目）；通道主体与空值由人工填写改为按拒付明细自动回填。依据 `changes/v3.2.29/feat/vcc-dispute-backfill/{spec,techdoc}.md`；资金红线项待人工复核。清单版本号随正式发版评估 |
 | v3.2.26 平盘后端清空 | 2026-12-03（分支 `feat/position-backend-reset`，基线 v3.2.25 合并提交 `35cba8c6`）：清空平盘对账数据处理的后端，模块 id 仍是有效主模块、前端只留主面板占位；移出 `POSITION_RULESET_VERSION`、`POSITION_SIDE_DB_*`、`SOURCE_DISPLAY_ORDER`、`PositionReconciliationStore`、`runPositionSideDbMutation`、`POSITION_SCHEMA_VERSION`、`POSITION_BANK_ROW_FIELDS`、`runPositionFundNatureCheck`；`POSITION_BANK_HEADERS` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS` 改归模板文件；新增 `BACKEND_RESET_MODULE_IDS` / `ARCHIVE_HIDDEN_MODULE_IDS` 与启动清理。依据 `changes/v3.2.26/feat/position-backend-reset/{spec,techdoc}.md`；资金红线项待人工复核。 |
 | v3.2.20 模块下线 | 2026-11-18（分支 `feat/retire-recon-modules`，基线 v3.2.19 合并提交 `466bb6fa`）：下线业务OP数据核对、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验，移出 31 条只属于这些模块的变量；`FLOW_HEADERS` / `VALID_DIRECTION_*` 改归 VCC业务OP计算；`ALL_MODULE_IDS` 补已下线 id 保留规则；空闲定时器、per-月侧库条目按现状更新。已下线模块的主库表、侧库与设置保留不动，见 `changes/v3.2.20/feat/retire-recon-modules/techdoc.md`。清单版本号随正式发版评估 |
 | v38 本轮 review | 2026-08-20（以 `origin/main@ccfa71ffc92bb26bbf47c05efa87740d972cf209` 为基线，覆盖 PR1—PR5 的 25 个生产文件；复核 FilePlan/reader 连续身份、启动 fail-closed、一次 VCC lineage/hold、CNH→CNY 新哈希、Archive 迁移/删除 owner 与 entry maintenance；发布负责人已确认人工验收完成并授权合并） |
@@ -85,7 +86,7 @@
 
 ### `VCC_STORAGE_CONTRACT_VERSION` / `registerVccStorageWriteCapability` / `installVccStorageWriteGuards` / `setVccStorageContractVersion`（v3.1.10 新增 Critical）
 - 定义：`src/backend/vcc-financial-op-db/storage-contract.js`；当前持久合同版本为 `3`，连接能力函数为 `vcc_storage_write_capability_v3()`，guard trigger 前缀为 `vcc_storage_contract_v3_guard_`（v3.2.9：v2→v3 使用专用迁移连接，成功或失败均关闭；业务连接仅注册 v3，v1 COW 保留显式 v2 中间阶段）
-- 关联功能：v3.1.10 精简 VCC 表结构、旧版降级写阻断、generic/dedicated worker 首写能力、候选库 marker 与 23 张 `vcc_fin_op_*` 表 I/U/D 保护
+- 关联功能：v3.1.10 精简 VCC 表结构、旧版降级写阻断、generic/dedicated worker 首写能力、候选库 marker 与全部 `vcc_fin_op_*` 表 I/U/D 保护（v3.2.29 起 27 张，清单以 `VCC_TABLE_POLICY_REGISTRY` 为准）
 - 变更 review 要点：
   - marker 与 exact trigger 安装必须在同一 SAVEPOINT 原子边界；任何表缺 trigger、错表或非 canonical SQL 都必须失败关闭
   - 每个新版写连接必须在 VCC DML 前显式注册 connection-local capability；不得默认放行、不得依赖进程全局布尔值
@@ -645,6 +646,19 @@
   - v1 source 只允许按持久 artifactId 直查，并复核 artifact 所属 batch.taskRunId/sourceOperation/SHA/size；不得仅凭 path、metadata、文件名或 ordinal 换绑；只有 null-ID 历史 v0 可走命名 legacy 兼容
   - source/artifact/hold 重放必须幂等，禁止按月份、文件名或 latest 猜身份；SQLite 不存完整 Excel 字节
   - 必跑：archive-lineage 真实 SQLite+FS、actual worker A→B、crash双启动、hold manual/retention、dataset artifact corruption、TaskLifecycle/outbox 与 `npm run smoke`
+
+### `createChannelPreprocessor` / `FALLBACK_CHANNEL_SUBJECT` / `mapDisputeRow` / `ensureVccStorageCompletion`（v3.2.29 新增 Risk-sensitive ⚠️🔴 资金口径与迁移）
+- 定义：`src/backend/vcc-financial-op/{channel-dispute-match,dispute-rows,dispute-importer,definitions}.js`、`src/backend/vcc-financial-op-db/{storage-completion,dispute-repository}.js`
+- 关联功能：通道明细主体（匹配拒付明细，否则 `PPHK`）、billdate / 结算币种 / 实际到账金额空值回填、拒付明细校验表、新主体期初、v3.2.28 → v3.2.29 存储补齐
+- 变更 review 要点：
+  - 主体与回填值进入通道 `content_hash`，改匹配或取值规则会让重导旧文件变成幂等冲突，须先定历史兼容
+  - 拒付明细不写 `effective_rows`（会计入发生额）和 `datasets`（归档合同恰好五类）；新增读取这两张表的功能不能假定它们包含拒付
+  - 同批固定先拒付后通道；拒付整组成功或不入库；该月已有通道明细时不能新增或删除该月拒付；其他账期跳过过的行随删除失效后，由 `getDisputeImportState` 推导为 `stale`，门禁不得改为只看“有没有导入过”
+  - 只补空字段；币种与金额拼不上时按异常过滤，不得放宽为“先补上再说”；一条拒付只对应一条通道行，其他渠道订单号再匹配到时整行过滤，不论金额是否为空；「主对账id」读不准（非文本且不是 15 位内整数）时同样过滤，不得当作未匹配填 PPHK
+  - 回填记录复用 `vcc_fin_op_channel_corrections`（`origin='auto'` + `value_source`），原件重放依赖它；历史 `origin='manual'` 必须继续可读可导出
+  - 新主体期初只能写 `vcc_fin_op_subject_openings`，写进 `vcc_fin_op_opening_balances` 会在启动时锁住整个模块
+  - `ensureVccStorageCompletion` 必须幂等、单事务、失败整体回滚；不得对 `effective_rows` 做全库外键检查或整表重建
+  - 必跑：`tests/unit/backend/vcc-financial-op/{channel-dispute-match,dispute-import,dispute-delete,subject-opening,storage-completion}.test.js`、`tests/unit/main-process/vcc-financial-op-dispute-export.test.js`、`scripts/integration/vcc-financial-op-{dispute-backfill,channel-correction}.js` 与 `npm run smoke`
 
 ### `lastUserActivityTs` + `reportUserActivity`（v2.1.8 N1' v0.7 新增 Runtime-state）
 - 定义：

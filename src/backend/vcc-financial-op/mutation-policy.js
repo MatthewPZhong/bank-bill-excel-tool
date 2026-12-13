@@ -47,6 +47,10 @@ const VCC_TABLE_POLICY_REGISTRY = Object.freeze({
   ]),
   // 通道明细补录记录只由导入写入，解归档、删除等受保护写操作一律不得改动。
   vcc_fin_op_channel_corrections: tablePolicy('vcc_fin_op_channel_corrections', ['id'], 'audit'),
+  // v3.2.29：通道有效行与拒付有效行的匹配关系，随该月通道明细一起删除。
+  vcc_fin_op_channel_dispute_matches: tablePolicy('vcc_fin_op_channel_dispute_matches', ['id'], 'business', [
+    VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
+  ]),
   vcc_fin_op_dataset_deletions: tablePolicy('vcc_fin_op_dataset_deletions', ['id'], 'audit', [
     VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
   ]),
@@ -55,6 +59,9 @@ const VCC_TABLE_POLICY_REGISTRY = Object.freeze({
     VCC_MUTATION_OPERATIONS.UNARCHIVE_MONTH,
     VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET,
     VCC_MUTATION_OPERATIONS.UNARCHIVE_CASCADE
+  ]),
+  vcc_fin_op_dispute_rows: tablePolicy('vcc_fin_op_dispute_rows', ['id'], 'business', [
+    VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
   ]),
   vcc_fin_op_effective_rows: tablePolicy('vcc_fin_op_effective_rows', ['id'], 'business', [
     VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
@@ -125,6 +132,9 @@ const VCC_TABLE_POLICY_REGISTRY = Object.freeze({
     VCC_MUTATION_OPERATIONS.UNARCHIVE_MONTH,
     VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET,
     VCC_MUTATION_OPERATIONS.UNARCHIVE_CASCADE
+  ]),
+  vcc_fin_op_subject_openings: tablePolicy('vcc_fin_op_subject_openings', ['target_month', 'subject'], 'business', [
+    VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
   ]),
   vcc_fin_op_system_snapshot_attempts: tablePolicy(
     'vcc_fin_op_system_snapshot_attempts',
@@ -392,6 +402,21 @@ const MUTATION_SQL_STEP_REGISTRY = Object.freeze({
     tableName: 'vcc_fin_op_opening_balances',
     mutation: 'delete',
     sql: `DELETE FROM vcc_fin_op_opening_balances WHERE target_month = ?`
+  }),
+  'delete.subject-openings': step({
+    tableName: 'vcc_fin_op_subject_openings',
+    mutation: 'delete',
+    sql: `DELETE FROM vcc_fin_op_subject_openings WHERE target_month = ?`
+  }),
+  'delete.channel-dispute-matches': step({
+    tableName: 'vcc_fin_op_channel_dispute_matches',
+    mutation: 'delete',
+    sql: `DELETE FROM vcc_fin_op_channel_dispute_matches WHERE target_month = ?`
+  }),
+  'delete.dispute-rows': step({
+    tableName: 'vcc_fin_op_dispute_rows',
+    mutation: 'delete',
+    sql: `DELETE FROM vcc_fin_op_dispute_rows WHERE target_month = ?`
   }),
   'delete.detail-snapshot': step({
     tableName: 'vcc_fin_op_import_rows',

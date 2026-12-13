@@ -137,6 +137,35 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.deepEqual(
       formatter({
         status: 'success',
+        targetMonth: '2026-06',
+        records: [
+          { sourceType: 'dispute', status: 'success', insertedCount: 20, skippedCount: 1 },
+          { sourceType: 'channel', status: 'success', insertedCount: 100, skippedCount: 0,
+            preprocess: { matchedRowCount: 18, fallbackRowCount: 82, backfilledRowCount: 7, unmatchedDisputeCount: 3 } }
+        ]
+      }),
+      {
+        message: '2026-06 导入完成：拒付明细新增 20 行，拒付明细幂等跳过 1 行，明细新增 100 行，明细幂等跳过 0 行，'
+          + '通道明细匹配拒付 18 行，填 PPHK 82 行，自动回填空值 7 行，2026-06 拒付未匹配 3 行',
+        tone: 'success'
+      }
+    );
+    const overlapped = (skippedCount, others = []) => formatter({
+      status: 'success',
+      targetMonth: '2026-07',
+      records: [{ sourceType: 'dispute', status: 'all_skipped', insertedCount: 0, skippedCount,
+        preprocess: { crossMonthSkips: { '2026-06': 5 } } }, ...others]
+    });
+    assert.match(overlapped(5, [{ sourceType: 'channel', status: 'failed_validation', insertedCount: 0, skippedCount: 0 }]).message,
+      /全部已随 2026-06 导入，通道明细未导入，请确认是否选错文件/);
+    assert.deepEqual(overlapped(5), {
+      message: '2026-07 导入完成：拒付明细新增 0 行，拒付明细幂等跳过 5 行，本批拒付明细全部已随 2026-06 导入，请确认是否选错文件',
+      tone: 'warning'
+    });
+    assert.equal(overlapped(8).tone, 'success', '本月自己的文件重导不提示选错');
+    assert.deepEqual(
+      formatter({
+        status: 'success',
         targetMonth: '2026-05',
         records: [{
           sourceType: 'system_op',
@@ -325,7 +354,7 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
       assert.equal(main.includes(removedChannel), false, `main 不应保留 ${removedChannel}`);
     }
     assert.match(main, /await vccFinancialOpService\.terminate\(\)/);
-    assert.match(vccService, /return runWorker\('inspect-plan', \{ filePaths, sourceStructures, targetMonth \}/);
+    assert.match(vccService, /await runWorker\('inspect-plan', \{ filePaths, sourceStructures, targetMonth \}/);
     assert.match(vccService, /return runResultWriteWorker\(VCC_MUTATION_OPERATIONS\.DELETE_DATA_TARGET/);
     for (const serviceCall of [
       'listArchivedResultMonths', 'previewUnarchive', 'listImportMonths',
@@ -1284,50 +1313,40 @@ test.describe('VCC 正式结果提交状态未知反馈', () => {
   });
 });
 
-test('通道明细补录上限按单张 Sheet 计：超限 Sheet 只提示，其他 Sheet 仍可补录', () => {
-  const start = moduleRenderer.indexOf('const CHANNEL_CORRECTION_LIMIT');
+test('预检说明本次按哪份拒付明细匹配；没有拒付明细时才出现「本月无拒付明细」', () => {
+  const start = moduleRenderer.indexOf('function disputeRequirement(');
   const end = moduleRenderer.indexOf('function confirmImportPlan', start);
   assert.ok(start >= 0 && end > start);
-  const shared = require('../../src/shared/vcc-channel-correction');
-  const build = Function(
-    'globalThis',
-    'escapeHtml',
-    'formatInteger',
-    `'use strict'; ${moduleRenderer.slice(start, end)}; return { correctionCandidatesOf, correctionSectionHtml };`
-  );
-  const { correctionCandidatesOf, correctionSectionHtml } = build(
-    { __vccChannelCorrection: shared },
-    (value) => String(value),
-    (value) => String(value)
-  );
-  const candidate = (sourceRow) => ({
-    sourceRow,
-    idempotencyKey: `channel-${sourceRow}`,
-    fields: { 借贷方向: 'in', 通道名称: 'CITI', 交易币种: 'USD', 交易金额: '' },
-    requiredFields: ['借贷方向', '通道名称', '交易币种', '交易金额'],
-    problems: [{ field: '交易金额', message: '交易金额不能为空' }]
-  });
-  const sheet = (sheetName, total, rows, truncated = false) => ({
-    status: 'ready', fileName: '通道.xlsx', sheetName,
-    channelCorrectionCandidates: { total, truncated, candidates: rows.map(candidate) }
-  });
-  const big = sheet('超限', 2001, [2, 3], true);
-  const small = sheet('少量', 1, [5]);
-  const bothUnderLimit = [sheet('A', 1000, [2]), sheet('B', 1001, [3])];
+  const { disputeRequirement, disputeSectionHtml } = Function('escapeHtml', 'formatInteger',
+    `'use strict'; ${moduleRenderer.slice(start, end)}; return { disputeRequirement, disputeSectionHtml };`
+  )((value) => String(value), (value) => String(value));
+  const channel = { status: 'ready', sourceType: 'channel' };
+  const dispute = { status: 'ready', sourceType: 'dispute', disputeRowCount: 120 };
+  const plan = (sources, disputeStatus = {}) => ({ targetMonth: '2026-06', sources, disputeStatus });
 
-  assert.deepEqual(correctionCandidatesOf([big, small]).map((entry) => entry.source.sheetName), ['少量']);
-  const mixed = correctionSectionHtml([big, small], '2026-06');
-  assert.equal(mixed.editable, true);
-  assert.match(mixed.html, /单张上限 2000 行[\s\S]*通道\.xlsx \/ 超限/);
-  assert.match(mixed.html, /data-correction-index="0"/);
-  assert.doesNotMatch(mixed.html, /data-correction-index="1"/);
+  assert.equal(disputeRequirement(plan([{ status: 'ready', sourceType: 'fee_fx' }])), null);
+  assert.equal(disputeSectionHtml(null), '');
+  const missing = disputeRequirement(plan([channel]));
+  assert.deepEqual([missing.tone, missing.needsDeclaration], ['warning', true]);
+  assert.match(disputeSectionHtml(missing), /2026-06 还没有 VCC拒付明细[\s\S]*data-field="no-dispute-declared">本月无拒付明细/);
+  const existing = disputeRequirement(plan([channel], { state: 'ready', disputeRowCount: 88, skippedMonths: [] }));
+  assert.deepEqual([existing.tone, existing.needsDeclaration], ['info', false]);
+  assert.match(disputeSectionHtml(existing), /已有拒付明细 88 行/);
+  assert.doesNotMatch(disputeSectionHtml(existing), /no-dispute-declared/);
+  assert.match(disputeRequirement(plan([channel, dispute])).message, /本批拒付明细 120 行，先于通道明细导入/);
+  assert.match(disputeRequirement(plan([dispute], { hasChannelRows: true })).message, /请先在【数据管理】删除该月通道明细/);
+  assert.match(disputeRequirement(plan([dispute], { hasChannelRows: true, archived: true })).message, /2026-06 已归档.*解归档/);
+  const overlapped = disputeRequirement(plan([channel], { state: 'ready', disputeRowCount: 0, skippedMonths: ['2026-05'] }));
+  assert.equal(overlapped.tone, 'warning');
+  assert.match(overlapped.message, /全部已随 2026-05 导入.*确认当时没有选错文件/);
+  const stale = disputeRequirement(plan([channel], { state: 'stale', disputeRowCount: 3, lostMonths: ['2026-05'] }));
+  assert.deepEqual([stale.needsDeclaration, stale.blocked], [false, true], '须重导拒付，不能用声明绕过');
+  assert.match(stale.message, /已随 2026-05 的拒付明细一起删除.*重新导入/);
+  const invalid = disputeRequirement(plan([channel, { ...dispute, status: 'invalid' }]));
+  assert.deepEqual([invalid.needsDeclaration, /不合规/.test(invalid.message)], [false, true]);
+});
 
-  const combined = correctionSectionHtml(bothUnderLimit, '2026-06');
-  assert.equal(combined.editable, true, '两张 Sheet 各自未超限，合计超过 2000 行仍可补录');
-  assert.equal(correctionCandidatesOf(bothUnderLimit).length, 2);
-  assert.doesNotMatch(combined.html, /单张上限/);
-
-  const onlyBig = correctionSectionHtml([big], '2026-06');
-  assert.equal(onlyBig.editable, false);
-  assert.match(onlyBig.html, /单张上限 2000 行/);
+test('预检弹窗不再提供通道主体输入与空值补录入口', () => {
+  assert.doesNotMatch(moduleRenderer, /subjectBySourceId|channelCorrection|data-subject-index/);
+  assert.match(moduleRenderer, /主体按拒付明细自动回填/);
 });

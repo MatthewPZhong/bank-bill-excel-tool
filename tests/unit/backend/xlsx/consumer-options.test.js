@@ -181,14 +181,17 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
         assert.equal(call.options.cacheMaxBytes, isReview ? 64 * MiB : undefined);
         assert.equal(Object.hasOwn(call.options, 'cancelToken'), consumer !== 'vcc-financial-op-dataset-writer.js');
       }
-      const entries = observations.slice(before).filter((entry) => entry.caller.includes(consumer));
+      const opened = observations.slice(before).filter((entry) => entry.caller.includes(consumer));
+      assert.equal(opened.every((entry) => entry.provider.closed), true, `${consumer} 打开的读取器都已关闭`);
+      // 预检逐行校验拒付明细时用与正式导入相同的 VCC S1 读取器，其合同见上面的子用例；这里只核对 rich 读取器。
+      const entries = opened.filter((entry) => !entry.caller.includes('workbook-reader.js'));
+      assert.equal(opened.length - entries.length, consumer === 'workbook-import-plan.js' ? 1 : 0, `${consumer} 使用 VCC S1 读取器的次数`);
       assert.ok(entries.length > 0);
       for (const entry of entries) {
         assertEffective(entry.effective, { memoryBudgetBytes: 64 * MiB, lruMaxEntries: 8192,
           cacheMaxBytes: isReview ? 64 * MiB : undefined, strictClose: true, preserveOnClose: false });
         assert.match(path.basename(entry.effective.tempRoot), /^rich-xlsx-sst-/);
         assert.equal(path.dirname(entry.effective.tempRoot), os.tmpdir());
-        assert.equal(entry.provider.closed, true);
       }
     }
     controller.abort();

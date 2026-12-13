@@ -14,6 +14,7 @@ const {
   normalizeYearMonth,
   pendingCanonicalValues
 } = require('./row-mapper');
+const { mappedContentHashForStoredVersion } = require('./mapped-lineage-contract');
 const { inspectSourceFiles, streamDetailRows, openWorkbookSheets } = require('./workbook-reader');
 const {
   attachSourceIdentity,
@@ -22,6 +23,14 @@ const {
   sourceIdentityFromError
 } = require('./source-lineage');
 const repository = require('../vcc-financial-op-db/repository');
+const { createChannelPreprocessor } = require('./channel-dispute-match');
+const {
+  createDisputeLookup,
+  createPreprocessScratchWriter,
+  ensurePreprocessScratch,
+  parseImportRecordPreprocess,
+  promoteChannelPreprocess
+} = require('../vcc-financial-op-db/dispute-repository');
 
 const DETAIL_SOURCE_TYPES = new Set([
   SOURCE_TYPES.RECHARGE,
@@ -56,33 +65,6 @@ function describeDiskFull(error) {
     error.message = `磁盘空间不足，导入已中止，请清理磁盘后重试（${error.message}）`;
   }
   return error;
-}
-
-function channelCorrectionSheetKey(physicalFileId, sheetIndex) {
-  return `${physicalFileId}\u0000${Number(sheetIndex)}`;
-}
-
-function correctionStaleError(detail) {
-  const error = new Error(`导入计划已失效：${detail}，请重新预检`);
-  error.code = 'vcc-import-plan-stale';
-  return error;
-}
-
-// 预检补录：先核对本行业务键与被改字段的原值与预检时一致，再用修改后的值映射（内容哈希按修改后整行计算）。
-function applyChannelCorrection(values, correction, sheetName, sourceRow) {
-  const definition = getSourceDefinition(SOURCE_TYPES.CHANNEL);
-  const valueText = (field) => String(values[definition.indexes[field]] == null ? '' : values[definition.indexes[field]]);
-  if (valueText(definition.keyHeader).trim() !== correction.idempotencyKey) {
-    throw correctionStaleError(`${sheetName} 第 ${sourceRow} 行渠道订单号与预检不一致`);
-  }
-  const corrected = [...values];
-  for (const [field, original] of Object.entries(correction.original)) {
-    if (valueText(field) !== original) {
-      throw correctionStaleError(`${sheetName} 第 ${sourceRow} 行“${field}”与预检不一致`);
-    }
-    corrected[definition.indexes[field]] = correction.corrected[field];
-  }
-  return corrected;
 }
 
 function safeRollback(db) {
@@ -131,7 +113,7 @@ function diffFieldNames(
     String(left.values[index] ?? '') !== String(right.values[index] ?? '')
   ));
   if (sourceType === SOURCE_TYPES.CHANNEL && String(leftSubject) !== String(rightSubject)) {
-    fields.push('公司主体（导入指定）');
+    fields.push('公司主体');
   }
   return fields;
 }
@@ -154,6 +136,7 @@ function recordResult(db, recordId) {
     anomalyCount: Number(row.anomaly_count) || 0,
     archiveState: row.archive_state || repository.refreshImportRecordArchiveState(db, recordId),
     sourceFiles: repository.listImportSources(db, recordId),
+    preprocess: parseImportRecordPreprocess(row),
     errorMessage: row.error_message || ''
   };
 }
@@ -163,10 +146,24 @@ function hasEffectiveRawJson(db) {
     .some((row) => row.name === 'raw_json');
 }
 
+// 有效行只留内容哈希：把本次的行按旧主体重算一次，与旧哈希相同才说明只有主体变了。
+function onlySubjectChanged(incoming, existing) {
+  const mapped = mapDetailRow({
+    sourceType: existing.source_type,
+    targetMonth: incoming.target_month,
+    values: parseRawJson(incoming.raw_json),
+    assignedSubject: existing.subject,
+    sourceFile: '',
+    sheetName: '',
+    sourceRow: existing.source_row
+  });
+  return mappedContentHashForStoredVersion(existing, mapped) === existing.content_hash;
+}
+
 function updateConflictComparisons(db, recordId, sourceType) {
   if (!hasEffectiveRawJson(db)) {
     const conflictRows = db.prepare(`
-      SELECT id, idempotency_key, content_hash, raw_json, raw_contract_version,
+      SELECT id, target_month, idempotency_key, content_hash, raw_json, raw_contract_version,
              subject, existing_effective_id
       FROM vcc_fin_op_import_staging_rows
       WHERE import_record_id = ? AND disposition = 'idempotent_conflict'
@@ -179,6 +176,13 @@ function updateConflictComparisons(db, recordId, sourceType) {
       ORDER BY id
       LIMIT 1
     `);
+    const findExisting = db.prepare(`
+      SELECT source_type, subject, content_hash, hash_version, import_record_id, source_row
+      FROM vcc_fin_op_effective_rows WHERE id = ?
+    `);
+    const appendMessage = db.prepare(`
+      UPDATE vcc_fin_op_import_staging_rows SET validation_message = validation_message || ? WHERE id = ?
+    `);
     const update = db.prepare(`
       UPDATE vcc_fin_op_import_staging_rows
       SET comparison_import_row_id = ?, diff_fields_json = ?
@@ -186,7 +190,13 @@ function updateConflictComparisons(db, recordId, sourceType) {
     `);
     for (const row of conflictRows) {
       if (row.existing_effective_id !== null) {
-        update.run(null, '["业务内容"]', row.id);
+        const existing = sourceType === SOURCE_TYPES.CHANNEL ? findExisting.get(row.existing_effective_id) : null;
+        const subjectChanged = Boolean(existing) && existing.subject !== row.subject;
+        const contentChanged = !subjectChanged || !onlySubjectChanged(row, existing);
+        update.run(null, JSON.stringify([
+          ...(subjectChanged ? ['公司主体'] : []), ...(contentChanged ? ['业务内容'] : [])
+        ]), row.id);
+        if (subjectChanged && contentChanged) appendMessage.run('；其他业务内容（含自动回填的值）也有变化', row.id);
         continue;
       }
       const peer = findPeer.get(recordId, row.idempotency_key, row.content_hash);
@@ -338,6 +348,9 @@ function markRowsAgainstEffective(db, recordId) {
                                 THEN incoming.validation_field ELSE 'idempotency_key' END,
         validation_message = CASE WHEN effective.content_hash = incoming.content_hash
                                   THEN '同键同内容，幂等跳过，未参与重复计算'
+                                  WHEN incoming.source_type = '${SOURCE_TYPES.CHANNEL}' AND effective.subject <> incoming.subject
+                                  THEN '主体由“' || effective.subject || '”变为“' || incoming.subject
+                                    || '”（通道主体按拒付明细自动确定），已保留旧行；要按新主体计算，请删除该月通道明细后与拒付明细一起重新导入'
                                   ELSE '同一业务键对应的原始业务内容不一致' END
     FROM vcc_fin_op_effective_rows AS effective
     WHERE incoming.import_record_id = ?
@@ -376,7 +389,7 @@ function filteredRowMessage(sourceType, counts) {
     : '';
 }
 
-function promoteRows(db, recordId, targetMonth, sourceType) {
+function promoteRows(db, recordId, targetMonth, sourceType, channelPreprocessing) {
   db.prepare(`
     UPDATE vcc_fin_op_import_staging_rows
     SET disposition = 'accepted'
@@ -504,6 +517,11 @@ function promoteRows(db, recordId, targetMonth, sourceType) {
     })
   });
 
+  // 匹配关系、自动回填记录与有效行同一事务写入，只含本次成为有效数据的行。
+  if (channelPreprocessing) {
+    promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, ...channelPreprocessing });
+  }
+
   if (insertedCount > 0) {
     db.prepare(`
       INSERT INTO vcc_fin_op_datasets (
@@ -526,21 +544,9 @@ function promoteRows(db, recordId, targetMonth, sourceType) {
   repository.clearImportStagingRows(db, recordId);
 }
 
-function classifyAndPromote(db, recordId, targetMonth, sourceType, {
-  appliedCorrections = [],
-  provenance = null
-} = {}) {
+function classifyAndPromote(db, recordId, targetMonth, sourceType, { channelPreprocessing = null } = {}) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    // 补录记录与本次导入在同一事务提交：逐字段保存原值、新值、时间与程序版本（spec 3.4）。
-    if (appliedCorrections.length > 0) {
-      repository.insertChannelCorrections(db, {
-        recordId,
-        targetMonth,
-        corrections: appliedCorrections,
-        provenance
-      });
-    }
     markRowsAgainstEffective(db, recordId);
     markMixedBatchKeys(db, recordId);
 
@@ -557,7 +563,7 @@ function classifyAndPromote(db, recordId, targetMonth, sourceType, {
     }
 
     updateConflictComparisons(db, recordId, sourceType);
-    promoteRows(db, recordId, targetMonth, sourceType);
+    promoteRows(db, recordId, targetMonth, sourceType, channelPreprocessing);
     db.exec('COMMIT');
     return recordResult(db, recordId);
   } catch (error) {
@@ -575,8 +581,9 @@ async function importDetailGroup({
   recordId: preparedRecordId,
   onProgress,
   shouldCancel,
-  corrections = null,
-  provenance = null
+  // 通道明细的自动主体与空值回填：{ noDisputeDeclared, provenance }。生产导入必传；
+  // 未传时按 Sheet 已带的主体导入（重放旧交接清单与底层用例）。
+  channelPreprocessing = null
 }) {
   if (!DETAIL_SOURCE_TYPES.has(sourceType)) throw new Error(`不是明细原表类型：${sourceType}`);
   const normalizedMonth = normalizeYearMonth(targetMonth);
@@ -606,7 +613,14 @@ async function importDetailGroup({
   }
   const insert = db.prepare(repository.STAGING_ROW_INSERT_SQL);
   let rawCount = 0;
-  const appliedCorrections = [];
+  let preprocessor = null;
+  let writePreprocess = null;
+  if (channelPreprocessing) {
+    if (sourceType !== SOURCE_TYPES.CHANNEL) throw new Error('只有通道明细需要预处理');
+    ensurePreprocessScratch(db);
+    preprocessor = createChannelPreprocessor({ targetMonth: normalizedMonth, ...createDisputeLookup(db) });
+    writePreprocess = createPreprocessScratchWriter(db, recordId);
+  }
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const file of importFiles) {
@@ -616,10 +630,6 @@ async function importDetailGroup({
         workbook = await openWorkbookSheets(file.filePath);
         for (const selectedSheet of file.sheets || [file]) {
           throwIfCancelled(shouldCancel);
-          const sheetCorrections = sourceType === SOURCE_TYPES.CHANNEL && corrections
-            ? corrections.get(channelCorrectionSheetKey(file.physicalFileId, selectedSheet.sheetIndex)) || null
-            : null;
-          const appliedRows = new Set();
           const fileResult = await streamDetailRows(file.filePath, sourceType, {
           workbook,
           sheetName: selectedSheet.sheetName,
@@ -627,26 +637,15 @@ async function importDetailGroup({
           headerRow: selectedSheet.headerRow,
           // 导入时结构（设置 → 模板文件用户版本，见 source-structure.js）：读出的 values 已对应回内置列序。
           sourceHeaders: selectedSheet.sourceHeaders,
-          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType }) => {
+          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType, matchCellType }) => {
             throwIfCancelled(shouldCancel);
-            const correction = sheetCorrections ? sheetCorrections.get(rowR) : null;
-            const rowValues = correction ? applyChannelCorrection(values, correction, sheetName, rowR) : values;
-            if (correction) {
-              appliedRows.add(rowR);
-              appliedCorrections.push(Object.freeze({
-                importSourceId: Number(file.importSourceId),
-                sheetName,
-                sourceRow: rowR,
-                idempotencyKey: correction.idempotencyKey,
-                original: correction.original,
-                corrected: correction.corrected
-              }));
-            }
+            const processed = preprocessor ? preprocessor.process(values, matchCellType) : null;
             const mapped = mapDetailRow({
               sourceType,
-              values: rowValues,
+              values: processed ? processed.values : values,
               targetMonth: normalizedMonth,
-              assignedSubject: selectedSheet.subject,
+              assignedSubject: processed ? processed.subject : selectedSheet.subject,
+              preprocessProblem: processed ? processed.problem : null,
               sourceFile: file.fileName || sourceFile,
               sheetName,
               sourceRow: rowR,
@@ -656,7 +655,13 @@ async function importDetailGroup({
               throw new Error(`VCC 导入来源未登记：${path.basename(file.filePath)}`);
             }
             const params = mappedRowToInsertParams(recordId, mapped);
-            insert.run(params[0], Number(file.importSourceId), ...params.slice(1));
+            const inserted = insert.run(params[0], Number(file.importSourceId), ...params.slice(1));
+            if (processed && mapped.disposition === null) {
+              preprocessor.confirm(processed, mapped.idempotencyKey);
+              if (processed.dispute || processed.backfills.length > 0) {
+                writePreprocess(Number(inserted.lastInsertRowid), processed);
+              }
+            }
             rawCount += 1;
             if (rawCount % STAGING_COMMIT_INTERVAL === 0) {
               commitStagingProgress(db, recordId, rawCount);
@@ -679,9 +684,6 @@ async function importDetailGroup({
             const error = new Error(`${fileResult.sourceFile} / ${selectedSheet.sheetName || fileResult.sheetName}：${SOURCE_LABELS[sourceType]}没有数据行`);
             error.code = 'empty-source-shard';
             throw error;
-          }
-          if (sheetCorrections && appliedRows.size !== sheetCorrections.size) {
-            throw correctionStaleError(`${selectedSheet.sheetName}：部分补录行在原表中未找到`);
           }
         }
       } catch (error) {
@@ -760,7 +762,7 @@ async function importDetailGroup({
       rows: rawCount
     });
   }
-  return classifyAndPromote(db, recordId, normalizedMonth, sourceType, { appliedCorrections, provenance });
+  return classifyAndPromote(db, recordId, normalizedMonth, sourceType, { channelPreprocessing });
 }
 
 async function importDetailBatch({
@@ -859,7 +861,6 @@ async function inspectAndPrepareFiles(filePaths, subjectByPath = {}) {
 }
 
 module.exports = {
-  channelCorrectionSheetKey,
   DETAIL_SOURCE_TYPES,
   IMPORT_CANCELLED_CODE,
   STAGING_COMMIT_INTERVAL,

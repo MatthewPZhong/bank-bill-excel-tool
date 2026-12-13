@@ -17,8 +17,7 @@ const { systemAmountRead, systemOpCellValues } = require('./system-op-importer')
 const { cellValueFromBody } = require('../big-table-import/row-scanner');
 const { assertMappedLineage } = require('./mapped-lineage-contract');
 const {
-  loadChannelCorrectionIndex,
-  channelCorrectionsFor,
+  createChannelCorrectionLookup,
   applyChannelCorrections
 } = require('./channel-correction-lineage');
 const { hashSourceFile } = require('./source-lineage');
@@ -145,11 +144,7 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       JOIN vcc_fin_op_import_sources s ON s.archive_artifact_id=a.id
       JOIN vcc_fin_op_import_records r ON r.id=s.import_record_id
       WHERE r.target_month=? AND a.source_path<>''`).all(effective.run.targetMonth).map((row) => row.source_path));
-    const correctionIndexes = new Map();
-    const correctionIndexFor = (sourceId) => {
-      if (!correctionIndexes.has(sourceId)) correctionIndexes.set(sourceId, loadChannelCorrectionIndex(business, sourceId));
-      return correctionIndexes.get(sourceId);
-    };
+    const findChannelCorrections = createChannelCorrectionLookup(business);
     const sourceFor = (fact, type) => {
       const record = business.prepare('SELECT * FROM vcc_fin_op_import_records WHERE id=?').get(fact.import_record_id);
       if (!record || record.source_type !== type || record.target_month !== effective.run.targetMonth
@@ -203,7 +198,8 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       const descriptor = sourceFor(fact, type);
       const sheet = descriptor.member?.sheets.find((s) => s.sheetName === fact.sheet_name);
       if (descriptor.member && (!sheet || sheet.rawContractVersion !== version
-          || (type === SOURCE_TYPES.CHANNEL && sheet.subject !== fact.subject))) throw unavailable(`来源 ${fact.import_source_id} 的 Sheet 或主体不在冻结成员中`);
+          // 旧清单的通道 Sheet 带导入时填写的主体，须与有效行一致；v3.2.29 起主体逐行确定，由内容哈希核验。
+          || (type === SOURCE_TYPES.CHANNEL && sheet.subject !== undefined && sheet.subject !== fact.subject))) throw unavailable(`来源 ${fact.import_source_id} 的 Sheet 或主体不在冻结成员中`);
       const sourceRow = extra.sourceRow ?? Number(fact.source_row);
       if (!Number.isSafeInteger(sourceRow) || sourceRow < 1 || typeof fact.sheet_name !== 'string' || !fact.sheet_name) throw unavailable(`事实 ${identity} 原始坐标无效`);
       let historical = null;
@@ -219,7 +215,7 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       // 导入时为用户结构的原件：按导入时表头定位与输出原表页（按表头指纹分组），核验时对应回内置列（source-structure.js）。
       const sourceHeaders = sheet?.sourceHeaders || null;
       const channelCorrections = type === SOURCE_TYPES.CHANNEL && descriptor.source
-        ? channelCorrectionsFor(correctionIndexFor(descriptor.source.id), fact.sheet_name, sourceRow)
+        ? findChannelCorrections(descriptor.source.id, fact.sheet_name, sourceRow)
         : null;
       const payload = { ...fact, source_type: type, headers: sourceHeaders || headers, canonicalHeaders: headers, sourceHeaders, raw_contract_version: version,
         ...(channelCorrections ? { channelCorrections } : {}),
