@@ -20,12 +20,43 @@
 
 ## 未实施
 
+### B268（P3 · 待核验）渲染层版式用例会显示并聚焦真实窗口，真实的键盘输入可能进入用例（推测）
+
+- **来源**：2026-12-13 处理 B264 时（分支 `fix/flaky-release-tests`）：本机诊断运行 `configuration-dialogs` 时，「特征值管理：映射行与弹窗在最小窗口内完整可见、可点保存」失败 1 次，应提示「请输入特征值名」，实际提示「请选择筛选字段」，即特征值名输入框里有内容
+- **影响**：推测是测试窗口显示并取得焦点后，机器上正在打的字进了自动聚焦的输入框；没有记录到当时的键盘事件，未证实。B264 的修复只拦鼠标，不拦键盘。只影响有人同时使用的本机，CI 没有出现过
+- **关闭条件**：证实后在 `layout-driver.cjs` 用 `before-input-event` 同样只放行驱动发出的键盘事件，并补自检；或证伪并查明该次失败的原因
+- **目标版本**：未定
+
+### B267（P3 · 已知问题）8 个集成脚本的资源检查读真实的系统空闲内存，本机内存紧张时会失败
+
+- **来源**：2026-12-13 处理 B246 时（分支 `fix/flaky-release-tests`）：本机模拟空闲内存只剩 16 MiB 逐个运行，`toolbox-csv-admission`、`toolbox-rows-csv-admission`、`toolbox-biff8-admission`、`toolbox-csv-streaming`、`toolbox-split-csv-scope`、`toolbox-split-read-compatibility`、`publication-memory-compatibility`、`production-memory-qualification` 都失败，正常内存下都通过
+- **影响**：与 B246 同因（`os.freemem()` 低于安全余量即按生产的内存保护停止）。集成脚本串行运行，负载低于全量单测，目前没有因此失败的记录；一旦出现，`release-check` 会随之失败、需人工判断后重跑
+- **关闭条件**：先逐个确认脚本是否有意验证真实内存，其余改用 `tests/helpers/controlled-free-memory.js`，改后在模拟低内存下通过
+- **目标版本**：未定
+
+### B266（P3 · 已知问题）单测 `archive-storage-root-migration` 的「迁移发出 done 后收尾期间快照仍为 done；下一次迁移首个进度发出前报告准备中」在 Windows 偶发「应已进入等待在途存档操作」
+
+- **来源**：2026-12-11 v3.2.28 发布流程（run 48834295413 第 1 次，`55aa9b0e`）的 `release-check`：单测 10929 项，通过 10873、失败 1、跳过 55，集成、打包与发布步骤因此没有执行。同一代码树的单测在 PR #271 两个 head 与 main 的 Windows CI 上都通过；v3.2.27 以来存档中心的实现与该用例没有改动。记录见 `changes/v3.2.28/release.md`「合并、标签与发布」
+- **影响**：用例最多让出 200 次 `setImmediate` 等第二次迁移走到 `waitForArchiveOperations`，按次数而不是按时间等待：本机只需 6–8 次，200 次合计约 2.5 ms。推测 Windows runner 上迁移前的文件检查慢于这个窗口时断言失败（断言没有区分「还没走到」与「第二次迁移提前返回失败」，日志不能证实）。同文件约 450 行有同样的等待写法。发布流程随之失败（同类：B245、B246、B264、B265）
+- **修复（2026-12-13）**：机制已证实：本机让 `fs.promises.realpath` 每次慢 20 ms，两处用例都以同样的断言失败；Windows 那次是否就是目录检查慢，日志仍不能区分。两处改为最多等 30 秒，迁移提前结束时直接报出其返回值或异常，改后在同样的延迟下通过；该文件连续运行 10 次（空载、满载各一组）全部通过。修复在分支 `fix/flaky-release-tests`，待 Windows CI
+- **关闭条件**：两处改为按时间上限等待，且迁移提前返回时直接报出其结果；之后 Windows 上多次运行不再复现
+- **目标版本**：v3.2.29
+
+### B265（P3 · 已知问题）集成 `renderer-lifecycle` 的「AI助手：数字框点框外即保存；非数字或越界时清空并弹出红色提醒，已保存的值不变」在 Windows CI 偶发读到红色提醒为空
+
+- **来源**：2026-12-11 v3.2.28 合并后 main 的 CI（`55aa9b0e`，run 48740618705 第 1 次）：集成 1/2 分片中 `renderer-lifecycle` 666/667，该用例第一个输入「abc」时输入框已清空，但 `ai.asBubble("idleSeconds")` 读到 `''`（应为「请输入 5–600 的整数」），`smoke-test` 汇总随之失败、`build` 跳过。同一代码树在 PR #271 两个 head（`c7cdb7b0`、`31c3d3a0`）上各 11 项全部通过；只重跑失败的作业（第 2 次）全部通过。记录见 `changes/v3.2.28/release.md`「合并、标签与发布」
+- **影响**：`src/renderer/dialogs/ai-settings.js` 在 `change` 里同步显示提醒，鼠标不在框上时 `ASSISTANT_BUBBLE_LINGER_MS`（3000 ms）后自动隐藏；用例在 `asCommit` 之后隔两次 `executeJavaScript` 往返才读提醒。**原因更正**：不是产品的 3 s 自动隐藏，而是 fixture 的 `setup()` 把这个 3000 ms 计时缩成了 150 ms，渲染进程卡顿超过 150 ms 就读到空（原登记推测为「卡顿超过 3 s」，已证实不对）。与产品行为无关；CI 随之失败、需人工判断后重跑（同类：B264、B245、B246）
+- **修复（2026-12-13）**：已证实：本机让每次 `executeJavaScript` 往返多等 200 ms，该用例以与 CI 相同的报错失败，同一窗口共影响 8 个用例。改为由用例控制提醒何时到期，不走真实时间；改后在同样的延迟下 34/34 通过，`ai-settings` 连续运行 10 次全部通过。修复在分支 `fix/flaky-release-tests`，待 Windows CI
+- **关闭条件**：用例读提醒前不依赖 3 s 窗口（如测试里注入更长的停留时间、先模拟鼠标停在框上，或在 `change` 同一次执行里取提醒文本），之后 Windows CI 多次运行不再复现
+- **目标版本**：v3.2.29
+
 ### B264（P3 · 已知问题）集成 `renderer-lifecycle` 的「导入模板命名弹框：右下角取消 / 确认，确认为蓝色主按钮，100% 与 150% 不溢出」在本机偶发 `confirmBlue: false`
 
 - **来源**：2026-12-10 `release/v3.2.28` 第三次 `npm run release-check`（`0d5d9d4e`，记录见 `changes/v3.2.28/release.md`「发版 → 验证（发版候选）」）：单测全部通过，集成 106 个脚本中只有该用例失败；单独复跑 `scripts/integration/renderer-lifecycle.js` 两次，一次同样失败、一次通过。失败都在缩放到 150% 之后的那次测量（`scripts/renderer-lifecycle/fixtures/configuration-dialogs.js` 约 427–429 行），100% 的测量通过。`ce8e660c` 以来没有改动渲染层、样式与该脚本，同样内容在第一次 `release-check` 中通过
-- **影响**：用例取【确认】按钮的 `getComputedStyle().backgroundColor` 与 `--primary` 比较；`layout.resize` 之后只等两帧（约 33 ms），按钮背景有 160 ms 的 `transition`，本机测试窗口弹出时若正好在鼠标下还会进入 `:hover`。推测是测量时背景色仍在过渡或处于悬停态，与弹窗版式无关（未取实际色值证实）。`release-check` 随之失败，需人工判断后重跑（同类：B245、B246）
+- **影响**：用例取【确认】按钮的 `getComputedStyle().backgroundColor` 与 `--primary` 比较；`layout.resize` 之后只等两帧（约 33 ms），按钮背景有 160 ms 的 `transition`，本机测试窗口弹出时若正好在鼠标下还会进入 `:hover`。已证实是系统光标落在测试窗口里，按钮进入悬停态并开始过渡，与弹窗版式无关：失败时实测 `rgb(10, 83, 199)`（主色 `rgb(11, 87, 208)`，悬停色 `rgb(8, 73, 180)`）。`release-check` 随之失败，需人工判断后重跑（同类：B245、B246）
+- **修复（2026-12-13）**：`layout-driver.cjs` 用 `before-mouse-event` 拦下真实鼠标，只放行驱动自己发出的事件（`setIgnoreMouseEvents` 在 macOS 上拦不住悬停与移动）；用例失败时输出实际背景色、是否悬停与过渡数；新增 `fixtures/layout-driver.js` 自检。模拟光标停在按钮上：改前 5 次失败 3 次，改后 5 次全过；`configuration-dialogs` 连续运行 10 次全部通过。诊断时两个「个性化映射设置的 Tips」用例也在光标位于窗口内时失败过，隔离后未再出现（未单独证实同因）。修复在分支 `fix/flaky-release-tests`，待 Windows CI
 - **关闭条件**：失败时输出实际背景色以确认原因；按原因让测量避开过渡与悬停（如测量前关闭 `transition`、把鼠标移出窗口，或比较按钮的类名 / 规则而非过渡中的计算值），之后本机多次运行不再复现
-- **目标版本**：未定
+- **目标版本**：v3.2.29
 
 ### B263（P3 · 已知问题）退款「匹配特征值管理」的部分值预览与引擎对 Excel 错误值写法的处理不一致
 
@@ -144,15 +175,17 @@
 - **来源**：2026-12-10 `release/v3.2.27` 第六次 `npm run release-check`（`d1b2c495`，记录见 `changes/v3.2.27/release.md`「发版 → 验证（发版候选）」）：该用例报「系统可用内存已降至安全余量以下，本阶段已停止」。v3.2.24 发版时（`da5802ce`）同一文件也出现过一次（`changes/v3.2.24/release.md`）。该用例与 `src/main-process/toolbox-row-split/cache.js` 本轮没有改动（本轮只改了同一文件里的 shutdown 用例），单独复跑该文件 3 次都通过，同一提交第七次 `release-check` 通过
 - **影响**：用例经 `cache.js` 的资源检查读真实的 `os.freemem()`，低于 `min(64 MiB, systemReserveBytes / 4)` 即按生产的内存保护停止；全量单测并发、本机（macOS）同时开着其他程序时，空闲内存会短暂低于这条线，`release-check` 随之失败，需人工判断后重跑。内存保护本身按设计生效，与业务代码无关（同类：B245）
 - **v3.2.28 补记**：2026-12-10 `release/v3.2.28` 第二次 `npm run release-check`（`b86616d4`）同一文件的另一用例「9 份真实 rows 输出、发布、归档 ready 和恢复清理；注入内存=512」报同一错误（发布 worker 的 `checkExecutionMemory`）。本轮没有改动工具箱与后台执行代码，单独复跑该文件 23/23 通过。关闭时两个用例一并处理
+- **修复（2026-12-13）**：已证实，范围比登记的大：本机模拟空闲内存只剩 16 MiB，`toolbox-row-split` 有 5 个用例、`toolbox-rows-csv-direct.test.js` 有 4 个用例报同一错误。新增 `tests/helpers/controlled-free-memory.js`，把测试进程与它起的 Worker 读到的空闲内存换成可控值，两个文件都最先加载它，产品代码没有改动；新增用例确认低于安全余量时内存保护照常生效。改后在同样的低内存条件下全部通过，两个文件连续运行 10 次（空载、满载各一组）全部通过。集成脚本的同类问题另记 B267。修复在分支 `fix/flaky-release-tests`，待 Windows CI
 - **关闭条件**：用例给资源检查注入可控的系统余量（不读真实 `os.freemem()`），之后全量单测多次不再复现
-- **目标版本**：未定
+- **目标版本**：v3.2.29
 
 ### B245（P3 · 已知问题）单测 `vcc-review-performance-rss-sampler` 的「stop握手超时有界拒绝、终止线程且失败Promise幂等」在全量单测负载下偶发失败
 
 - **来源**：2026-12-10 `release/v3.2.27` 第四次 `npm run release-check`（`4057291f`，记录见 `changes/v3.2.27/release.md`「验证记录」）：该用例报 `RSS_SAMPLER_CLEANUP_FAILED`（停止握手超时之后，终止线程也超时），用例期望 `RSS_SAMPLER_STOP_TIMEOUT`。用例与 `scripts/vcc-financial-op/performance-rss-sampler.js` 自 v3.2.26 起没有改动，单独复跑 5 次都通过
 - **影响**：用例的 `quickTimeouts` 把采样器的所有超时（含终止线程的 2 秒）都压到 200 ms，全量单测并发、机器负载高时，终止卡在 `Atomics.wait` 的线程会超过 200 ms，`release-check` 随之失败，需人工判断后重跑；与业务代码无关（同类：B76、B91、B207）
+- **修复（2026-12-13）**：已证实：让终止线程慢 300 ms，该用例与「启动超时有界拒绝并terminate真实挂起线程」都报 `RSS_SAMPLER_CLEANUP_FAILED`；让线程启动慢 300 ms，启动握手同样被压到 200 ms，该用例报 `RSS_SAMPLER_START_TIMEOUT`。改为只压缩要触发的那个握手时限，终止线程的时限放宽到 30 秒；改后两种延迟下都通过，该文件连续运行 10 次（空载、满载各一组）全部通过。修复在分支 `fix/flaky-release-tests`，待 Windows CI
 - **关闭条件**：用例只压缩停止握手的超时、终止线程保留足够的超时（或断言接受停止超时之后的清理失败并核对其 cause），之后全量单测多次不再复现
-- **目标版本**：未定
+- **目标版本**：v3.2.29
 
 ### B244（P3 · 已知问题）明细+余额账单的自动核对：跨 Sheet 回填的日期按主表空格的标记判断，看不到来源格的原文问题
 

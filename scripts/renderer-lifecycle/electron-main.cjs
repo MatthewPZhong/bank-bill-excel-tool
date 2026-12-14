@@ -31,6 +31,7 @@ const failures = [];
       layoutMode = Boolean(options.layout);
       const previous = win;
       win = createWindow(layoutMode);
+      if (layoutMode) layout.isolateMouse(win);
       previous.destroy();
     }
     if (layoutMode) await layout.prepare(html, options.layout);
