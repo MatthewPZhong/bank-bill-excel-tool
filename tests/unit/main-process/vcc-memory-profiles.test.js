@@ -98,13 +98,13 @@ test('没有取得档位时按原来的方式：一个线程，不设任何限�
     { profileId: null, threads: 1, resourceLimits: undefined, readerBudgets: undefined, memoryLimits: null });
 });
 
-test('线程数不超过文件数与核数减二，并据此选择动作', () => {
-  for (const [files, parallelism, threads, actionKey] of [
+test('线程数不超过工作表总数与核数减二，并据此选择动作', () => {
+  for (const [sheets, parallelism, threads, actionKey] of [
     [1, 20, 1, 'vcc-financial-op:inspect:x1'], [2, 20, 2, 'vcc-financial-op:inspect:x2'],
     [3, 20, 3, 'vcc-financial-op:inspect:x4'], [9, 20, 4, 'vcc-financial-op:inspect:x4'],
     [9, 4, 2, 'vcc-financial-op:inspect:x2'], [9, 2, 1, 'vcc-financial-op:inspect:x1'], [9, 1, 1, 'vcc-financial-op:inspect:x1']
   ]) {
-    assert.equal(vccInspectThreadLimit(files, parallelism), threads);
+    assert.equal(vccInspectThreadLimit(sheets, parallelism), threads);
     assert.equal(vccInspectAction(threads), actionKey);
     assert.ok(Object.hasOwn(VCC_MEMORY_ACTIONS, actionKey));
   }

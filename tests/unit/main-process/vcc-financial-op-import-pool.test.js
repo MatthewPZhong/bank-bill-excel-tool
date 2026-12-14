@@ -2,10 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { INSPECT_WORKER_PATH, startInspectionPool } = require('../../../src/main-process/vcc-financial-op-import-pool');
+const { INSPECT_WORKER_PATH, inspectionThreadLimit, startInspectionPool } = require('../../../src/main-process/vcc-financial-op-import-pool');
+const { openSheetClaims } = require('../../../src/backend/vcc-financial-op/sheet-claims');
 const { serializeError } = require('../../../src/main-process/serialize-error');
+const { writeFixture } = require('../../helpers/shared-xlsx-fixture');
 
 class FakeWorker extends EventEmitter {
   constructor(filename, options) {
@@ -36,6 +39,30 @@ class FakeWorker extends EventEmitter {
     this.emit('message', { type: 'error', error: serializeError(Object.assign(new Error(message), { code })) });
     this.emit('exit', 0);
   }
+
+  // 主线程打开文件后公布工作表；sheetBytes 为各表解压后的字节数。
+  open(sheetBytes) {
+    this.sheets = sheetBytes.length;
+    this.emit('message', { type: 'opened', task: { fileName: this.file, sheetBytes } });
+  }
+
+  // 领取一张工作表并报出第一条进度。
+  claim() {
+    const payload = this.options.workerData.payload;
+    const claims = openSheetClaims(payload.claimsBuffer, (payload.task || { sheetBytes: { length: this.sheets } }).sheetBytes.length);
+    const index = claims.next();
+    if (index >= 0) this.progress({ stage: 'scan', sheetName: `S${index}`, rows: 0 });
+    return index;
+  }
+
+  finish(result) {
+    this.emit('message', { type: 'result', result });
+    this.emit('exit', 0);
+  }
+
+  get action() { return this.options.workerData.action; }
+
+  get helpersDone() { return this.sent.filter((message) => message.type === 'helpers-done'); }
 
   get cancelled() { return this.sent.some((message) => message.type === 'cancel'); }
 }
@@ -230,4 +257,99 @@ test('terminate 结束全部仍在运行的线程', async () => {
   await f.settled;
   assert.deepEqual(f.workers.map((worker) => worker.terminateCount), [1, 1]);
   assert.deepEqual(f.names(), ['甲.xlsx', '乙.xlsx']);
+});
+
+test('文件派完后，空闲线程去帮剩余工作表最多的文件；每张没领取的表最多派一个线程', async () => {
+  const f = fixture(['甲.xlsx', '乙.xlsx'], 4, { payload: { targetMonth: '2026-11' } });
+  const [first, second] = f.workers;
+  first.open([10, 10]);
+  assert.deepEqual(f.workers.slice(2).map((worker) => [worker.action, worker.file]), [['inspect-sheets', '甲.xlsx'], ['inspect-sheets', '甲.xlsx']]);
+  const [, , helperA, helperB] = f.workers;
+  assert.deepEqual([helperA.options.workerData.payload.targetMonth, helperA.options.workerData.payload.task.sheetBytes], ['2026-11', [10, 10]]);
+  // 两张表都被领走，后到的线程无事可做，退出后改帮另一个文件。
+  assert.deepEqual([first.claim(), helperA.claim(), helperB.claim()], [0, 1, -1]);
+  helperB.finish({ sources: [], failures: [] });
+  assert.equal(f.workers.length, 4, '乙还没打开，没有可帮的');
+  second.open([5, 5, 5]);
+  second.claim();
+  assert.equal(f.workers.length, 5);
+  assert.deepEqual([f.workers[4].action, f.workers[4].file], ['inspect-sheets', '乙.xlsx']);
+  f.workers[4].claim();
+  assert.equal(f.workers.length, 5, '线程已用满');
+  helperA.finish({ sources: ['甲-1'], failures: [] });
+  assert.equal(f.workers.length, 6, '空出的线程继续帮乙领最后一张');
+  f.workers[5].claim();
+
+  // 主线程先做完：等帮忙的线程都退出，才收到它们的结果。
+  first.emit('message', { type: 'waiting' });
+  assert.deepEqual(first.helpersDone, [{ type: 'helpers-done', parts: [{ sources: [], failures: [] }, { sources: ['甲-1'], failures: [] }] }]);
+  first.succeed();
+  second.emit('message', { type: 'waiting' });
+  f.workers[4].finish({ sources: ['乙-1'], failures: [] });
+  f.workers[5].emit('message', { type: 'result', result: { sources: ['乙-2'], failures: [] } });
+  assert.equal(second.helpersDone.length, 0, '有结果但还没退出，仍算在用');
+  f.workers[5].emit('exit', 0);
+  assert.deepEqual(second.helpersDone[0].parts.map((part) => part.sources), [['乙-1'], ['乙-2']]);
+  assert.equal(f.outcome.state, 'running');
+  second.succeed();
+  await f.settled;
+  assert.deepEqual(f.outcome.value.map((item) => item.fileName), ['甲.xlsx', '乙.xlsx']);
+  assert.equal(f.progress.at(-1).completedFiles, 2, '帮忙的线程不计入已完成的文件');
+});
+
+test('还有没派出的文件时，空闲线程先打开新文件', async () => {
+  const f = fixture(['甲.xlsx', '乙.xlsx', '丙.xlsx'], 2);
+  f.workers[0].open([9, 9, 9]);
+  assert.deepEqual(f.workers.map((worker) => worker.action), ['inspect-file', 'inspect-file']);
+  f.workers[1].succeed();
+  assert.deepEqual([f.workers[2].action, f.workers[2].file], ['inspect-file', '丙.xlsx']);
+  f.workers[2].succeed();
+  assert.deepEqual([f.workers[3].action, f.workers[3].file], ['inspect-sheets', '甲.xlsx']);
+  await f.pool.terminate();
+  await f.settled;
+});
+
+test('帮忙的线程异常退出时，按它所帮的文件报错，同一文件的其他线程一并取消', async () => {
+  const f = fixture(['甲.xlsx', '乙.xlsx'], 4);
+  f.workers[1].open([9, 9, 9]);
+  const [first, second, helperA, helperB] = f.workers;
+  helperA.emit('error', Object.assign(new Error('heap'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+  helperA.emit('exit', 1);
+  assert.deepEqual([first.cancelled, second.cancelled, helperB.cancelled], [false, true, true]);
+  assert.equal(f.workers.length, 4, '出错后不再派发');
+  second.emit('message', { type: 'waiting' });
+  assert.equal(second.helpersDone.length, 0);
+  helperB.fail('已取消预检', 'vcc-import-cancelled');
+  assert.equal(second.helpersDone.length, 1, '主线程不会一直等下去');
+  second.fail('已取消预检', 'vcc-import-cancelled');
+  first.succeed();
+  await f.settled;
+  assert.equal(f.outcome.error.code, 'ERR_WORKER_OUT_OF_MEMORY');
+});
+
+test('用户取消时帮忙的线程也收到通知，全部退出后才结束', async () => {
+  const f = fixture(['甲.xlsx'], 3);
+  f.workers[0].open([9, 9, 9]);
+  f.pool.cancel();
+  assert.deepEqual(f.workers.map((worker) => worker.cancelled), [true, true, true]);
+  f.workers[0].emit('message', { type: 'waiting' });
+  f.workers[1].fail('已取消预检', 'vcc-import-cancelled');
+  f.workers[2].fail('已取消预检', 'vcc-import-cancelled');
+  assert.equal(f.workers[0].helpersDone.length, 1);
+  await tick();
+  assert.equal(f.outcome.state, 'running');
+  f.workers[0].fail('已取消预检', 'vcc-import-cancelled');
+  await f.settled;
+  assert.equal(f.outcome.error.code, 'vcc-import-cancelled');
+});
+
+test('线程数按工作表总数与 CPU 核数计算；读不出来的文件按 1 张算', async (t) => {
+  const { file } = await writeFixture(t, { sheets: [{ name: '一' }, { name: '二' }, { name: '三' }] });
+  const broken = path.join(path.dirname(file), '坏文件.xlsx');
+  fs.writeFileSync(broken, '不是 ZIP');
+  const missing = path.join(path.dirname(file), '不存在.xlsx');
+  for (const [files, parallelism, expected] of [
+    [[file], 16, 3], [[file, broken], 16, 4], [[broken, missing], 16, 2], [[file, file], 16, 4],
+    [[file, file], 5, 3], [[file], 4, 2], [[file, file], 2, 1], [[missing], 16, 1]
+  ]) assert.equal(await inspectionThreadLimit(files, parallelism), expected, JSON.stringify([files.map((item) => path.basename(item)), parallelism]));
 });

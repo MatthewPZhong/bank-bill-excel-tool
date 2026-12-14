@@ -12,6 +12,7 @@ const { describeHeaderMismatch } = require('../file-service/header-structure-dif
 const { hashSourceFile } = require('./source-lineage');
 const { richReaderOptions, sheetReaderOptions } = require('./reader-budgets');
 const { measureStage } = require('./import-metrics');
+const { STAGES, SheetWorkObsoleteError, earliestFailure, openSheetClaims } = require('./sheet-claims');
 
 const HEADER_RULES = Object.freeze([
   [SOURCE_TYPES.RECHARGE, ['穿透节点ID', '订单号', '我方金额']],
@@ -153,13 +154,18 @@ function inputFileIdentity(filePath) {
 }
 const PREFLIGHT_CANCEL_CODES = new Set(['TOOLBOX_XLSX_CANCELLED', 'vcc-import-cancelled']);
 
-// 单个文件的预检。options 另有三项供线程池使用，缺省时行为不变：
-//   metrics 收集各阶段耗时；readerBudgets 为获批内存档位的读取预算；checkMemory 在读取途中检查内存，不足时抛错中止。
+// 单个文件的预检。options 另有四项供线程池使用，缺省时行为不变：
+//   metrics 收集各阶段耗时；readerBudgets 为获批内存档位的读取预算；checkMemory 在读取途中检查内存，不足时抛错中止；
+//   team 让其他线程一起检查本文件的工作表，见 inspectSheetsWithTeam。
 async function inspectWorkbook(filePath, options = {}) {
+  return withCancelledCode(options, () => inspectWorkbookFile(filePath, options));
+}
+
+// 读取器、文件校验与补录检查各有自己的取消错误码：统一成业务取消码，界面才显示「已取消」而不是出错。
+async function withCancelledCode(options, work) {
   try {
-    return await inspectWorkbookFile(filePath, options);
+    return await work();
   } catch (error) {
-    // 读取器、文件校验与补录检查各有自己的取消错误码：统一成业务取消码，界面才显示「已取消」而不是出错。
     if (options.shouldCancel?.() && PREFLIGHT_CANCEL_CODES.has(error && error.code)) {
       throw planError('vcc-import-cancelled', '已取消预检');
     }
@@ -167,18 +173,22 @@ async function inspectWorkbook(filePath, options = {}) {
   }
 }
 
-async function inspectWorkbookFile(filePath, {
-  physicalFileId = randomUUID(), onProgress, shouldCancel, sourceStructures = null, targetMonth = null,
-  metrics = null, readerBudgets = undefined, checkMemory = null
-} = {}) {
-  const rules = headerRulesFor(sourceStructures);
-  const mayBeHeaderRow = createHeaderPrefilter(rules);
-  const cancelToken = {
+// 读取途中反复查询的取消标记；查询时先做执行期检查，检查不过直接抛错中止。
+function createCancelToken(shouldCancel, check) {
+  return {
     get cancelled() {
-      if (checkMemory) checkMemory();
+      if (check) check();
       return Boolean(shouldCancel && shouldCancel());
     }
   };
+}
+
+async function inspectWorkbookFile(filePath, {
+  physicalFileId = randomUUID(), onProgress, shouldCancel, sourceStructures = null, targetMonth = null,
+  metrics = null, readerBudgets = undefined, checkMemory = null, team = null
+} = {}) {
+  const useful = createUsefulCheck(checkMemory);
+  const cancelToken = createCancelToken(shouldCancel, useful.check);
   const fileIdentity = inputFileIdentity(filePath);
   const before = await measureStage(metrics, 'hash', () => hashSourceFile(filePath, { shouldCancel }));
   const workbook = await measureStage(metrics, 'open', () => openRichWorkbook(before.filePath, {
@@ -186,99 +196,215 @@ async function inspectWorkbookFile(filePath, {
   }));
   metrics?.add('files', 1);
   metrics?.add('sourceBytes', before.sizeBytes);
-  const sources = [];
+  const context = { file: before, workbook, physicalFileId, sourceStructures, targetMonth, onProgress, shouldCancel, cancelToken,
+    useful, metrics, readerBudgets };
+  let sources;
   try {
     if (workbook.date1904) throw planError('vcc-workbook-invalid', `${before.fileName}：暂不支持 1904 日期系统`);
-    for (const sheet of workbook.sheets) {
-      const reportRows = (rows) => onProgress?.({ phase: 'preflight', stage: 'scan', fileName: before.fileName, sheetName: sheet.name, rows });
-      reportRows(0);
-      let meaningfulRows = 0;
-      let headerCount = 0;
-      let firstHeader = null;
-      const diagnostics = [];
-      await measureStage(metrics, 'scan', () => workbook.scanSheet(sheet.sheetIndex, (row) => {
-        if (!row.cells.some((cell) => cell.hasFormula || cell.cellType === 'error' || cellValue(cell) !== '')) return;
-        meaningfulRows++;
-        const evidence = mayBeHeaderRow(row.cells) ? classifyHeaderRow(rowValues(row), rules) : null;
-        if (evidence) {
-          headerCount++;
-          if (!firstHeader) firstHeader = { ...evidence, headerRow: row.rowIndex };
-          if (evidence.status !== 'ready' || headerCount > 1 || row.cells.some((cell) => cell.hasFormula)) {
-            const code = headerCount > 1 ? 'vcc-sheet-ambiguous' : (evidence.code || 'vcc-sheet-header-invalid');
-            if (diagnostics.length < 20) diagnostics.push({ code, row: row.rowIndex,
-              message: `${sheet.name} 第 ${row.rowIndex} 行：${headerCount > 1 ? '存在第二个独立业务表头' : evidence.message || '表头不能含公式'}`,
-              candidates: evidence.candidates,
-              ...(headerCount === 1 && evidence.detailLines ? { detailLines: evidence.detailLines } : {}) });
-          }
-        }
-        if (meaningfulRows % 10000 === 0) {
-          metrics?.sampleMemory();
-          reportRows(meaningfulRows);
-        }
-      }));
-      metrics?.add('sheets', 1);
-      metrics?.add('rows', meaningfulRows);
-      const status = diagnostics.length || (firstHeader && firstHeader.status !== 'ready') ? 'invalid'
-        : firstHeader ? 'ready' : meaningfulRows ? 'unrecognized' : 'empty';
-      reportRows(meaningfulRows);
-      if (status === 'unrecognized') diagnostics.push({ code: 'vcc-sheet-unrecognized', message: '非空且无法识别；如为说明页，需明确排除' });
-      sources.push({ sourceId: randomUUID(), physicalFileId, fileName: before.fileName,
-        sheetName: sheet.name, sheetIndex: sheet.sheetIndex, visibility: sheet.state,
-        entryPath: sheet.entryPath, status, sourceType: firstHeader?.sourceType,
-        headerRow: firstHeader?.headerRow,
-        rawContractVersion: firstHeader?.sourceType === SOURCE_TYPES.PENDING ? PENDING_RAW_CONTRACT_V2 : 1,
-        ...(firstHeader?.status === 'ready' && firstHeader.sourceHeaders ? { sourceHeaders: [...firstHeader.sourceHeaders] } : {}),
-        requiresSubject: firstHeader?.sourceType === SOURCE_TYPES.CHANNEL, meaningfulRows, diagnostics });
-    }
-    // 补录检查再读一遍通道明细，直接使用本次已载入的共享字符串，因此在关闭工作簿之前进行。
-    if (targetMonth) {
-      await measureStage(metrics, 'corrections', () => detectChannelCorrections(before, sources, {
-        targetMonth, onProgress, shouldCancel, cancelToken, checkMemory, metrics, readerBudgets,
-        reusableSharedStrings: { provider: workbook.sharedStrings, entryPath: workbook.sharedStringsEntryPath }
-      }));
-    }
+    sources = team ? await inspectSheetsWithTeam(context, fileIdentity, team) : await inspectAllSheets(context);
   } finally {
     metrics?.addSharedStrings(workbook.sharedStrings);
     await workbook.close();
   }
   const after = await measureStage(metrics, 'hash', () => hashSourceFile(before.filePath, { shouldCancel }));
-  if (after.sha256 !== before.sha256 || after.sizeBytes !== before.sizeBytes
-      || JSON.stringify(inputFileIdentity(filePath)) !== JSON.stringify(fileIdentity)) {
-    throw planError('vcc-import-plan-stale', `${before.fileName}：预检期间文件发生变化，请重新选择`);
+  if (after.sha256 !== before.sha256 || after.sizeBytes !== before.sizeBytes || !sameFileIdentity(filePath, fileIdentity)) {
+    throw fileChangedError(before.fileName);
   }
   return { ...before, fileIdentity, physicalFileId, sheetCount: sources.length, sources };
+}
+
+function sameFileIdentity(filePath, identity) {
+  return JSON.stringify(inputFileIdentity(filePath)) === JSON.stringify(identity);
+}
+
+function fileChangedError(fileName) {
+  return planError('vcc-import-plan-stale', `${fileName}：预检期间文件发生变化，请重新选择`);
+}
+
+// 一个线程检查全部工作表：先全部扫描，再逐表做补录检查。
+async function inspectAllSheets(context) {
+  const scanSheet = createSheetScanner(context);
+  const sources = [];
+  for (const sheet of context.workbook.sheets) sources.push(await scanSheet(sheet));
+  const channelSources = sources.filter((source) => needsCorrectionCheck(source, context.targetMonth));
+  if (channelSources.length > 0) {
+    const corrections = createCorrectionDetector(context);
+    try {
+      for (const source of channelSources) await corrections.detect(source);
+    } finally {
+      await corrections.close();
+    }
+  }
+  return sources;
+}
+
+// 由几个线程一起检查一个文件。本线程打开文件、载入共享字符串后公布出去，其他线程从同一个 claims 领取工作表；
+//   全部线程读完并关闭之后，本线程才能清理共享字符串的临时文件、复核文件没有变化。
+//   team: { claimsBuffer, publish(task), waitForHelpers() → [{ sources, failures }] }
+async function inspectSheetsWithTeam(context, fileIdentity, team) {
+  const { file, workbook, physicalFileId } = context;
+  const sheetCount = workbook.sheets.length;
+  team.publish({ filePath: file.filePath, fileName: file.fileName, physicalFileId, fileIdentity,
+    sheetBytes: [...workbook.sheetBytes], spilledSharedStrings: workbook.describeSharedStringsSpill() });
+  const parts = [];
+  try {
+    parts.push(await inspectClaimedSheets(context, openSheetClaims(team.claimsBuffer, sheetCount)));
+  } finally {
+    parts.push(...await team.waitForHelpers());
+  }
+  const failure = earliestFailure(parts.flatMap((part) => part.failures));
+  if (failure) throw failure.error;
+  const sources = parts.flatMap((part) => part.sources).sort((left, right) => left.sheetIndex - right.sheetIndex);
+  if (sources.length !== sheetCount || sources.some((source, index) => source.sheetIndex !== index)) {
+    throw new Error(`${file.fileName}：预检线程返回的工作表不完整`);
+  }
+  return sources;
+}
+
+// 协助检查另一个线程已打开的文件。task 为该线程 publish 的内容，claimsBuffer 与它相同。
+async function inspectWorkbookSheets(task, options = {}) {
+  return withCancelledCode(options, () => inspectPublishedSheets(task, options));
+}
+
+async function inspectPublishedSheets(task, {
+  claimsBuffer, onProgress, shouldCancel, sourceStructures = null, targetMonth = null, metrics = null, readerBudgets = undefined, checkMemory = null
+}) {
+  const claims = openSheetClaims(claimsBuffer, task.sheetBytes.length);
+  // 线程启动期间工作表可能已被领完。
+  if (claims.position() === task.sheetBytes.length) return { sources: [], failures: [] };
+  if (!sameFileIdentity(task.filePath, task.fileIdentity)) throw fileChangedError(task.fileName);
+  const useful = createUsefulCheck(checkMemory);
+  const cancelToken = createCancelToken(shouldCancel, useful.check);
+  const workbook = await measureStage(metrics, 'open', () => openRichWorkbook(task.filePath, {
+    ...richReaderOptions(readerBudgets), cancelToken, spilledSharedStrings: task.spilledSharedStrings
+  }));
+  try {
+    return await inspectClaimedSheets({ file: task, workbook, physicalFileId: task.physicalFileId, sourceStructures, targetMonth,
+      onProgress, shouldCancel, cancelToken, useful, metrics, readerBudgets }, claims);
+  } finally {
+    metrics?.addSharedStrings(workbook.sharedStrings, { shared: true });
+    await workbook.close();
+  }
+}
+
+// 执行期检查：内存，以及（分线程时）正在做的工作是否还有意义。
+function createUsefulCheck(checkMemory) {
+  let assertUseful = null;
+  return {
+    check() {
+      if (assertUseful) assertUseful();
+      if (checkMemory) checkMemory();
+    },
+    during(assertion) { assertUseful = assertion; }
+  };
+}
+
+// 逐张领取工作表，扫描后接着做这张表的补录检查。出错不立即抛出：由打开文件的线程汇总各线程的错误，选出该报的一个。
+async function inspectClaimedSheets(context, claims) {
+  const scanSheet = createSheetScanner(context);
+  const corrections = createCorrectionDetector(context);
+  const sources = [];
+  const failures = [];
+  try {
+    for (let sheetIndex = claims.next(); sheetIndex >= 0; sheetIndex = claims.next()) {
+      let stage = STAGES.SCAN;
+      context.useful.during(() => claims.assertUseful(stage, sheetIndex));
+      try {
+        const source = await scanSheet(context.workbook.sheets[sheetIndex]);
+        sources.push(source);
+        if (!needsCorrectionCheck(source, context.targetMonth) || claims.isObsolete(STAGES.CORRECTIONS, sheetIndex)) continue;
+        stage = STAGES.CORRECTIONS;
+        await corrections.detect(source);
+      } catch (error) {
+        if (error instanceof SheetWorkObsoleteError) continue;
+        if (context.shouldCancel?.()) throw error;
+        claims.fail(stage, sheetIndex);
+        failures.push({ stage, sheetIndex, error });
+      }
+    }
+  } finally {
+    context.useful.during(null);
+    await corrections.close();
+  }
+  return { sources, failures };
+}
+
+// 返回扫描一张工作表的函数：识别表头、统计行数、给出该表在导入计划中的条目。
+function createSheetScanner({ file, workbook, physicalFileId, sourceStructures, onProgress, metrics }) {
+  const rules = headerRulesFor(sourceStructures);
+  const mayBeHeaderRow = createHeaderPrefilter(rules);
+  return async (sheet) => {
+    const reportRows = (rows) => onProgress?.({ phase: 'preflight', stage: 'scan', fileName: file.fileName, sheetName: sheet.name, rows });
+    reportRows(0);
+    let meaningfulRows = 0;
+    let headerCount = 0;
+    let firstHeader = null;
+    const diagnostics = [];
+    await measureStage(metrics, 'scan', () => workbook.scanSheet(sheet.sheetIndex, (row) => {
+      if (!row.cells.some((cell) => cell.hasFormula || cell.cellType === 'error' || cellValue(cell) !== '')) return;
+      meaningfulRows++;
+      const evidence = mayBeHeaderRow(row.cells) ? classifyHeaderRow(rowValues(row), rules) : null;
+      if (evidence) {
+        headerCount++;
+        if (!firstHeader) firstHeader = { ...evidence, headerRow: row.rowIndex };
+        if (evidence.status !== 'ready' || headerCount > 1 || row.cells.some((cell) => cell.hasFormula)) {
+          const code = headerCount > 1 ? 'vcc-sheet-ambiguous' : (evidence.code || 'vcc-sheet-header-invalid');
+          if (diagnostics.length < 20) diagnostics.push({ code, row: row.rowIndex,
+            message: `${sheet.name} 第 ${row.rowIndex} 行：${headerCount > 1 ? '存在第二个独立业务表头' : evidence.message || '表头不能含公式'}`,
+            candidates: evidence.candidates,
+            ...(headerCount === 1 && evidence.detailLines ? { detailLines: evidence.detailLines } : {}) });
+        }
+      }
+      if (meaningfulRows % 10000 === 0) {
+        metrics?.sampleMemory();
+        reportRows(meaningfulRows);
+      }
+    }));
+    metrics?.add('sheets', 1);
+    metrics?.add('rows', meaningfulRows);
+    const status = diagnostics.length || (firstHeader && firstHeader.status !== 'ready') ? 'invalid'
+      : firstHeader ? 'ready' : meaningfulRows ? 'unrecognized' : 'empty';
+    reportRows(meaningfulRows);
+    if (status === 'unrecognized') diagnostics.push({ code: 'vcc-sheet-unrecognized', message: '非空且无法识别；如为说明页，需明确排除' });
+    return { sourceId: randomUUID(), physicalFileId, fileName: file.fileName,
+      sheetName: sheet.name, sheetIndex: sheet.sheetIndex, visibility: sheet.state,
+      entryPath: sheet.entryPath, status, sourceType: firstHeader?.sourceType,
+      headerRow: firstHeader?.headerRow,
+      rawContractVersion: firstHeader?.sourceType === SOURCE_TYPES.PENDING ? PENDING_RAW_CONTRACT_V2 : 1,
+      ...(firstHeader?.status === 'ready' && firstHeader.sourceHeaders ? { sourceHeaders: [...firstHeader.sourceHeaders] } : {}),
+      requiresSubject: firstHeader?.sourceType === SOURCE_TYPES.CHANNEL, meaningfulRows, diagnostics };
+  };
 }
 
 // v3.2.17 通道明细补录：用正式导入同一读取与映射链路逐行判定，列出业务键与账单日期有效、
 // 仅参与计算的字段为空或不合规的行，供预检弹窗补录。每个 Sheet 最多保留 MAX 条明细。
 const CHANNEL_CORRECTION_CANDIDATE_LIMIT = 2000;
 
-async function detectChannelCorrections(file, sources, {
-  targetMonth, onProgress, shouldCancel, cancelToken, checkMemory = null, metrics = null, readerBudgets, reusableSharedStrings
-}) {
-  const channelSources = sources.filter((source) => (
-    source.sourceType === SOURCE_TYPES.CHANNEL && source.status === 'ready'
-  ));
-  if (channelSources.length === 0) return;
+function needsCorrectionCheck(source, targetMonth) {
+  return Boolean(targetMonth) && source.sourceType === SOURCE_TYPES.CHANNEL && source.status === 'ready';
+}
+
+// 补录检查再读一遍通道明细，直接使用 workbook 已载入的共享字符串，因此要在 workbook 关闭之前关闭。
+//   detect(source) 把候选写进该条目；读取器在第一次用到时才打开。
+function createCorrectionDetector({ file, workbook, targetMonth, onProgress, shouldCancel, cancelToken, useful, metrics, readerBudgets }) {
   const { PartialHeaderRowError, openWorkbookSheets, streamDetailRows } = require('./workbook-reader');
   const { CHANNEL_CORRECTION_HEADERS, inspectChannelCorrectionCandidate } = require('./row-mapper');
-  const workbook = await openWorkbookSheets(file.filePath, {
-    ...sheetReaderOptions(readerBudgets), reusableSharedStrings, cancelToken
-  });
+  const reusableSharedStrings = { provider: workbook.sharedStrings, entryPath: workbook.sharedStringsEntryPath };
+  let reader = null;
   // onlyHeaders 为空时整行读取。
   const scanSource = async (source, onlyHeaders) => {
     const candidates = [];
     let total = 0;
     let scanned = 0;
     await streamDetailRows(file.filePath, SOURCE_TYPES.CHANNEL, {
-      workbook,
+      workbook: reader,
       sheetName: source.sheetName,
       sheetIndex: source.sheetIndex,
       headerRow: source.headerRow,
       sourceHeaders: source.sourceHeaders,
       onlyHeaders,
       onDataRow: ({ rowR, values, keyCellType }) => {
-        if (checkMemory) checkMemory();
+        useful.check();
         if (shouldCancel && shouldCancel()) throw planError('vcc-import-cancelled', '已取消预检');
         scanned += 1;
         if (scanned % 10000 === 0) {
@@ -295,26 +421,32 @@ async function detectChannelCorrections(file, sources, {
     });
     return { candidates, total };
   };
-  try {
-    for (const source of channelSources) {
-      let result;
-      try {
-        result = await scanSource(source, CHANNEL_CORRECTION_HEADERS);
-      } catch (error) {
-        if (!(error instanceof PartialHeaderRowError)) throw error;
-        // 某行的判定列全部等于表头文字：改为整行读取重来，确认是重复表头时按原来的文案报错，否则结果与整行读取一致。
-        result = await scanSource(source, null);
-      }
-      source.channelCorrectionCandidates = Object.freeze({
-        total: result.total,
-        truncated: result.total > result.candidates.length,
-        candidates: Object.freeze(result.candidates)
-      });
+
+  async function detect(source) {
+    if (!reader) reader = await openWorkbookSheets(file.filePath, { ...sheetReaderOptions(readerBudgets), reusableSharedStrings, cancelToken });
+    let result;
+    try {
+      result = await scanSource(source, CHANNEL_CORRECTION_HEADERS);
+    } catch (error) {
+      if (!(error instanceof PartialHeaderRowError)) throw error;
+      // 某行的判定列全部等于表头文字：改为整行读取重来，确认是重复表头时按原来的文案报错，否则结果与整行读取一致。
+      result = await scanSource(source, null);
     }
-  } finally {
-    if (workbook.sharedStrings !== reusableSharedStrings?.provider) metrics?.addSharedStrings(workbook.sharedStrings);
-    await workbook.close();
+    source.channelCorrectionCandidates = Object.freeze({
+      total: result.total,
+      truncated: result.total > result.candidates.length,
+      candidates: Object.freeze(result.candidates)
+    });
   }
+
+  return Object.freeze({
+    detect: (source) => measureStage(metrics, 'corrections', () => detect(source)),
+    async close() {
+      if (!reader) return;
+      if (reader.sharedStrings !== workbook.sharedStrings) metrics?.addSharedStrings(reader.sharedStrings);
+      await reader.close();
+    }
+  });
 }
 
 // 预检输入：按绝对路径去重并保持选择顺序。
@@ -497,5 +629,5 @@ async function revalidateImportPlan(plan, options = {}) {
 }
 
 module.exports = { CHANNEL_CORRECTION_CANDIDATE_LIMIT, collectChannelCorrections,
-  HEADER_RULES, headerRulesFor, classifyHeaderRow, createHeaderPrefilter, cellValue, rowValues, inspectWorkbook,
+  HEADER_RULES, headerRulesFor, classifyHeaderRow, createHeaderPrefilter, cellValue, rowValues, inspectWorkbook, inspectWorkbookSheets,
   resolveInspectionPaths, assembleImportPlan, inspectWorkbookImportPlan, publicImportPlan, resolveImportPlan, revalidateImportPlan, planError, inputFileIdentity };

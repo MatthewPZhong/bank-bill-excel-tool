@@ -112,7 +112,7 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker 
   });
   const admission = createVccImportAdmission({ governor, isActionQualified: () => true });
   const running = new Set();
-  const state = { peakWorkers: 0, entries: [], admissions: [] };
+  const state = { peakWorkers: 0, entries: [], actions: [], admissions: [] };
   const service = createVccFinancialOpService({
     database: { db, dbPath },
     assetsDir: path.join(ROOT, 'assets'),
@@ -124,6 +124,7 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker 
         ...(memoryLimitBytes ? { phaseMemoryBytes: memoryLimitBytes } : {}) };
       const worker = new Worker(filename, { ...options, workerData: { ...options.workerData, payload: { ...payload, memoryLimits } } });
       state.entries.push(path.basename(filename));
+      state.actions.push(options.workerData.action);
       running.add(worker);
       state.peakWorkers = Math.max(state.peakWorkers, running.size);
       worker.once('exit', () => running.delete(worker));
@@ -239,7 +240,8 @@ async function run() {
       const plan = await fixture.inspect(files, (event) => progress.push(event));
       check(comparable(plan), expected, `${threads} 线程档与单线程的计划逐项一致`);
       check(fixture.state.admissions, [['admitted', profileId, threads]], `${threads} 线程档按可用内存选中`);
-      check([fixture.state.entries.length, fixture.state.peakWorkers], [files.length, threads], `${threads} 线程档每个文件一个线程，同时最多 ${threads} 个`);
+      check([fixture.state.actions.filter((action) => action === 'inspect-file').length, fixture.state.peakWorkers], [files.length, threads],
+        `${threads} 线程档每个文件由一个线程打开，同时最多 ${threads} 个`);
       check([progress.at(-1).completedFiles, progress.at(-1).fileCount, progress.at(-1).rows],
         [files.length, files.length, expected.sources.reduce((sum, source) => sum + source.meaningfulRows, 0)], `${threads} 线程档的进度合计等于实际行数`);
       check([fixture.running.size, fixture.governor.snapshot().activeLeaseCount], [0, 0], `${threads} 线程档结束时线程已退出、额度已归还`);
@@ -248,6 +250,15 @@ async function run() {
         check(await errorOf(fixture.service.validateImportPlan(plan)), null, '多线程得到的计划通过提交前复核');
       }
     }
+
+    // 一个文件含多张表：空闲线程协助检查其余工作表，线程数按工作表数计算。
+    const single = writeWorkbook(path.join(dir, '多表.xlsx'), [['通道一', channelRows('M1', 2500)], ['充值', rechargeRows('M2', 2000)],
+      ['通道二', channelRows('M3', 2200)], ['通道三', channelRows('M4', 1800)]], { bookSST: true });
+    const shared = open({ availableBytes: 8 * GIB });
+    check(comparable(await shared.inspect([single])), comparable(await original.inspect([single])), '一个文件多张表：分给几个线程与单线程的计划逐项一致');
+    check([shared.state.admissions.at(-1), shared.state.actions[0], shared.state.actions.includes('inspect-sheets')],
+      [['admitted', 'vcc-inspect-x4-v1', 4], 'inspect-file', true], '一个文件多张表：按工作表数取得 4 线程档，并有线程协助');
+    check([shared.running.size, shared.governor.snapshot().activeLeaseCount], [0, 0], '一个文件多张表：结束时线程已退出、额度已归还');
 
     const broken = [
       writeWorkbook(path.join(dir, '重复表头.xlsx'), [['充值', [...rechargeRows('DUP', 1500), getSourceDefinition(SOURCE_TYPES.RECHARGE).headers]]], { bookSST: true }),

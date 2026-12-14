@@ -54,7 +54,7 @@ test('性能记录写成可读日志：行速、分阶段耗时、读盘次数�
   assert.equal(partial.details.some((line) => line.startsWith('分阶段')), false);
 });
 
-test('多个线程的性能记录合并为整批合计：数量相加、内存取最大，写明同时检查的文件数', () => {
+test('多个线程的性能记录合并为整批合计：数量相加、内存取最大，写明线程数', () => {
   const thread = (rows, peak) => ({ operation: PERFORMANCE_OPERATION, action: 'inspect-file', completed: true, totalMs: 9000, stageMs: { scan: 8000 },
     files: 1, sheets: 2, rows, sourceBytes: 10 * MIB, sharedStrings: { workbooks: 1, spilledWorkbooks: 1, strings: 100, diskReads: 7, cacheHits: 1, cacheMisses: 2 },
     peakIsolateBytes: peak, peakRssBytes: 800 * MIB });
@@ -64,7 +64,7 @@ test('多个线程的性能记录合并为整批合计：数量相加、内存�
     message: 'VCC 财务OP预检性能记录',
     details: [
       '数据量：文件 2 个，20 MB；工作表 4 张；400000 行',
-      '耗时：10.0 秒，约 40000 行/秒，同时检查 2 个文件',
+      '耗时：10.0 秒，约 40000 行/秒，最多同时用 2 个线程',
       '共享字符串：200 条，写到临时文件的工作簿 2/2 个；读盘 14 次，缓存命中 2 次，未命中 4 次',
       '内存峰值：单个线程 240 MB，整个进程 800 MB'
     ]

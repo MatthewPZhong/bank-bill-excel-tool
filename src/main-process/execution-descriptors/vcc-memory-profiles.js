@@ -33,9 +33,9 @@ const VCC_MEMORY_ACTIONS = Object.freeze({
   [VCC_IMPORT_ACTION]: Object.freeze(['vcc-import-x1-v1'])
 });
 
-// 线程数不超过文件数与 CPU 核数 − 2（留给界面和系统）。
-function vccInspectThreadLimit(fileCount, parallelism) {
-  return Math.max(1, Math.min(4, Math.floor(fileCount) || 1, (Math.floor(parallelism) || 1) - 2));
+// 线程数不超过工作表总数与 CPU 核数 − 2（留给界面和系统）。
+function vccInspectThreadLimit(sheetCount, parallelism) {
+  return Math.max(1, Math.min(4, Math.floor(sheetCount) || 1, (Math.floor(parallelism) || 1) - 2));
 }
 
 function vccInspectAction(threadLimit) {

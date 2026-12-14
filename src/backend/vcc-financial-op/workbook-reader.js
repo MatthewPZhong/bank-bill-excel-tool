@@ -49,6 +49,16 @@ function openReadStream(zip, entry) {
 
 const SHARED_STRINGS_ENTRY_NAME = 'xl/sharedStrings.xml';
 
+// 只读 ZIP 目录，数出工作表文件的个数，供预检决定用几个线程；不作为有哪些工作表的依据。
+async function countWorksheets(filePath) {
+  const { zip, entries } = await openZipWithEntries(path.basename(filePath), filePath);
+  try {
+    return [...entries.keys()].filter((name) => /^xl\/worksheets\/[^/]+\.xml$/i.test(name)).length;
+  } finally {
+    zip.close();
+  }
+}
+
 // options.reusableSharedStrings = { provider, entryPath }：同一文件已由另一个读取器载入的共享字符串。
 //   仅当它来自同一个 ZIP 条目时才直接使用（两处载入走同一个解析函数，取值相同），由原读取器负责关闭；否则照常自行载入。
 async function openWorkbookSheets(filePath, options = {}) {
@@ -552,6 +562,7 @@ module.exports = {
   streamStoredDetailRows,
   PREVIEW_COLUMN_COUNT,
   PREVIEW_MEANINGFUL_ROWS,
+  countWorksheets,
   openWorkbookSheets,
   findSystemOpHeaders,
   systemHeaderCandidate,

@@ -49,11 +49,14 @@ function createImportMetrics({ now = () => performance.now(), memoryUsage = () =
       if (!Object.hasOwn(counters, name)) throw new TypeError(`未知的导入统计项：${name}`);
       counters[name] += count(value);
     },
-    addSharedStrings(provider) {
+    // shared：同一个文件由几个线程一起读时，其他线程只计读盘与缓存，文件数和条数只计一次。
+    addSharedStrings(provider, { shared = false } = {}) {
       if (!provider) return;
-      sharedStrings.workbooks += 1;
-      if (provider.mode === 'disk') sharedStrings.spilledWorkbooks += 1;
-      sharedStrings.strings += count(provider.count);
+      if (!shared) {
+        sharedStrings.workbooks += 1;
+        if (provider.mode === 'disk') sharedStrings.spilledWorkbooks += 1;
+        sharedStrings.strings += count(provider.count);
+      }
       for (const name of ['diskReads', 'cacheHits', 'cacheMisses']) sharedStrings[name] += count(provider[name]);
     },
     snapshot() {

@@ -48,8 +48,8 @@ const {
   reconcileVccImportArchiveLineage
 } = require('./vcc-financial-op-archive-lineage');
 const { resolveInspectionPaths, assembleImportPlan } = require('../backend/vcc-financial-op/workbook-import-plan');
-const { startInspectionPool } = require('./vcc-financial-op-import-pool');
-const { VCC_IMPORT_ACTION, vccInspectAction, vccInspectThreadLimit } = require('./execution-descriptors/vcc-memory-profiles');
+const { inspectionThreadLimit, startInspectionPool } = require('./vcc-financial-op-import-pool');
+const { VCC_IMPORT_ACTION, vccInspectAction } = require('./execution-descriptors/vcc-memory-profiles');
 const { ADMISSION_OPERATION } = require('./vcc-financial-op-diagnostics');
 
 const WORKER_PATH = path.join(__dirname, '../backend/vcc-financial-op/worker-entry.js');
@@ -598,10 +598,11 @@ function createVccFinancialOpService({
   }
 
   // 先占住任务位，再按可用内存选档；等待和运行期间都能取消。
+  //   chooseActionKey()：占住任务位之后决定申请哪个动作，可以是异步的。
   //   start(budget, task)：取得额度后同步启动，返回 { promise, closed, cancel, terminate }。
   //   startOriginal(task)：按原来的单线程方式启动，用于排不上或额度不适用时；retryOriginal 表示运行中超出额度也可以这样重来
   //   （只限没有写入任何数据的任务）。
-  async function runAdmittedTask(action, { admission, actionKey, onProgress, cancelMessage, start, startOriginal, retryOriginal = false }) {
+  async function runAdmittedTask(action, { admission, chooseActionKey, onProgress, cancelMessage, start, startOriginal, retryOriginal = false }) {
     const task = acquireTask(action);
     const controller = new AbortController();
     const { signal } = controller;
@@ -637,6 +638,7 @@ function createVccFinancialOpService({
     };
 
     const runWithinBudget = async () => {
+      const actionKey = await chooseActionKey();
       // 本次 IPC 已登记为“增长未知”的活动，不先撤下会挡住自己的申请。
       releaseCurrentMemoryActivity();
       try {
@@ -674,18 +676,21 @@ function createVccFinancialOpService({
 
   // sourceStructures：设置 → 模板文件当前启用的用户结构 { [sourceType]: { headers, versionLabel } }，冻结进导入计划。
   // targetMonth：导入账期，用于预检阶段找出可补录的通道明细行（v3.2.17）。
-  //   有合格的内存档位时，按可用内存同时检查多个文件；否则一个线程逐个检查。两种方式得到同一份计划。
+  //   有合格的内存档位时，按可用内存用多个线程同时检查；否则一个线程逐个检查。两种方式得到同一份计划。
   async function inspectSelectedFiles(filePaths, onProgress, sourceStructures = null, targetMonth = null) {
     const paths = resolveInspectionPaths(filePaths);
-    const threadLimit = vccInspectThreadLimit(paths.length, availableParallelism);
-    const actionKey = vccInspectAction(threadLimit);
-    const admission = importAdmissionFor('inspect-plan', actionKey);
+    // 最高一档的候选包含全部预检档位：都不合格时，不必去数工作表。
+    const admission = importAdmissionFor('inspect-plan', vccInspectAction(Infinity));
     if (!admission) {
       return runWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress);
     }
+    let threadLimit = 1;
     return runAdmittedTask('inspect-plan', {
       admission,
-      actionKey,
+      chooseActionKey: async () => {
+        threadLimit = await inspectionThreadLimit(paths, availableParallelism);
+        return vccInspectAction(threadLimit);
+      },
       onProgress,
       cancelMessage: '已取消预检',
       retryOriginal: true,
@@ -736,7 +741,7 @@ function createVccFinancialOpService({
     //   等待期间批次还没有建立，取消不会留下导入记录；读取途中超额时不自动重来（批次已建、可能已有原表写入）。
     return runAdmittedTask('import', {
       admission,
-      actionKey: VCC_IMPORT_ACTION,
+      chooseActionKey: () => VCC_IMPORT_ACTION,
       onProgress,
       cancelMessage: 'VCC 财务OP导入已取消，数据未进入有效数据集',
       start: (budget, task) => startWorker('import',

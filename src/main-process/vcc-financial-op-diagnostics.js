@@ -10,6 +10,7 @@ const ADMISSION_OPERATION = 'vcc-import-admission';
 const ACTION_LABELS = Object.freeze({
   'inspect-plan': '预检',
   'inspect-file': '预检（单个文件）',
+  'inspect-sheets': '预检（协助线程）',
   'revalidate-plan': '提交前复核',
   import: '正式导入'
 });
@@ -67,7 +68,7 @@ function describePerformance(diagnostic) {
     details: [
       `数据量：文件 ${number(diagnostic.files)} 个，${megabytes(diagnostic.sourceBytes)} MB；工作表 ${number(diagnostic.sheets)} 张；${rows} 行`,
       `耗时：${seconds(totalMs)} 秒${totalMs > 0 && rows > 0 ? `，约 ${Math.round(rows / (totalMs / 1000))} 行/秒` : ''}`
-        + `${number(diagnostic.threads) > 0 ? `，同时检查 ${number(diagnostic.threads)} 个文件` : ''}`,
+        + `${number(diagnostic.threads) > 0 ? `，最多同时用 ${number(diagnostic.threads)} 个线程` : ''}`,
       ...(stages.length ? [`分阶段：${stages.join('；')}`] : []),
       `共享字符串：${number(strings.strings)} 条，写到临时文件的工作簿 ${number(strings.spilledWorkbooks)}/${number(strings.workbooks)} 个；`
         + `读盘 ${number(strings.diskReads)} 次，缓存命中 ${number(strings.cacheHits)} 次，未命中 ${number(strings.cacheMisses)} 次`,
