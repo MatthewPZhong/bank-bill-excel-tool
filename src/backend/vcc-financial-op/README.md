@@ -38,9 +38,10 @@ G4 并行改动由 XLSX 公共入口负责读取机制及资源/预算；G6 负�
 | --- | --- |
 | [workbook-import-plan.js](workbook-import-plan.js) | 逐行检查整张表，产出导入计划。`inspectWorkbook` 检查一个文件，`assembleImportPlan` 按文件顺序合并；逐个处理与线程池共用这两个函数，所以计划相同。明显不是表头的数据行先按词表筛掉，不做完整识别；补录检查只解码判定用到的列，遇到疑似重复表头的行改为整行重读。 |
 | [reader-budgets.js](reader-budgets.js) | 读取预算的唯一来源：共享字符串留在内存的上限和随机读缓存。预检、正式导入都从这里取。 |
-| [inspect-worker-entry.js](inspect-worker-entry.js) | 预检线程池的 Worker，一次检查一个文件；不加载导入、计算和导出模块。 |
+| [inspect-worker-entry.js](inspect-worker-entry.js) | 预检线程池的 Worker：`inspect-file` 检查一个文件，`inspect-sheets` 协助检查另一个线程已打开的文件；不加载导入、计算和导出模块。 |
+| [sheet-claims.js](sheet-claims.js) | 几个线程分着检查一个文件时，按次序领取工作表，并保证报出的错误与逐个检查相同。 |
 | [import-metrics.js](import-metrics.js) | 各阶段耗时、行数、读盘次数与内存峰值，写入活动日志；不收文件名、工作表名和单元格内容。 |
-| [vcc-financial-op-import-pool.js](../../main-process/vcc-financial-op-import-pool.js) | 多个文件同时预检。出错时报选择顺序最靠前的文件；所有线程退出后才归还内存额度。 |
+| [vcc-financial-op-import-pool.js](../../main-process/vcc-financial-op-import-pool.js) | 多个线程同时预检：每个文件一个主线程，空闲线程协助剩余工作表最多的文件。出错时报选择顺序最靠前的文件；所有线程退出后才归还内存额度。 |
 | [vcc-financial-op-import-admission.js](../../main-process/vcc-financial-op-import-admission.js) | 按可用内存申请档位。排不上时每秒重试并可取消，满 60 秒改用原来的单线程方式。 |
 | [vcc-memory-profiles.js](../../main-process/execution-descriptors/vcc-memory-profiles.js) | 档位额度：预检 4 / 2 / 1 线程与正式导入。改动额度会改变摘要，须重新验收。 |
 
@@ -48,6 +49,8 @@ G4 并行改动由 XLSX 公共入口负责读取机制及资源/预算；G6 负�
 
 - 档位写进 `memory-qualification.json` 之前不申请内存，按原来的单线程方式运行；只有用户确认 Windows 验收通过后才能登记。
 - 正式导入始终是一个线程，写库、去重、校验、补录应用和内容哈希与档位无关。内存只在读取阶段检查，开始写正式表后不因内存中止，也不设堆上限。
+- 正式导入的中转行只存在导入线程自己连接的临时表里（`repository.js` 的 `prepareImportStaging`），原文另存一次性附加库；两者只能在事务外建立和丢弃。主库的 `vcc_fin_op_import_staging_rows` 只供恢复旧版本中断的导入，新导入不写它。
+- 判定从「默认写入」出发：`disposition IS NULL` 的中转行就是要写入正式表的行，跳过、冲突和异常的行必须先标记。新增判定时要放在写入之前，并保证写入、跳过、冲突与异常的合计等于读取行数，否则整组回滚。
 - 读取途中内存不足与取消的处理相同：整次导入中止，未完成的原表不进入有效数据集，已完成的原表保留。预检超额自动改用原来的方式重来；正式导入超额不自动重来，重新导入时改用原来的方式。
 
-验证入口：[预检](../../../tests/unit/backend/vcc-financial-op/preflight-scan.test.js)、[线程池](../../../tests/unit/main-process/vcc-financial-op-import-pool.test.js)、[准入](../../../tests/unit/main-process/vcc-financial-op-import-admission.test.js)、[服务接入](../../../tests/unit/main-process/vcc-financial-op-inspection-admission.test.js)、[档位](../../../tests/unit/main-process/vcc-memory-profiles.test.js)、[集成](../../../scripts/integration/vcc-financial-op-import-admission.js)、[Windows 验收脚本](../../../scripts/verify-vcc-import-memory-profiles.js)。
+验证入口：[预检](../../../tests/unit/backend/vcc-financial-op/preflight-scan.test.js)、[分工作表](../../../tests/unit/backend/vcc-financial-op/sheet-threads.test.js)、[线程池](../../../tests/unit/main-process/vcc-financial-op-import-pool.test.js)、[去重与写入](../../../tests/unit/backend/vcc-financial-op/detail-importer.test.js)、[准入](../../../tests/unit/main-process/vcc-financial-op-import-admission.test.js)、[服务接入](../../../tests/unit/main-process/vcc-financial-op-inspection-admission.test.js)、[档位](../../../tests/unit/main-process/vcc-memory-profiles.test.js)、[集成](../../../scripts/integration/vcc-financial-op-import-admission.js)、[Windows 验收脚本](../../../scripts/verify-vcc-import-memory-profiles.js)。
