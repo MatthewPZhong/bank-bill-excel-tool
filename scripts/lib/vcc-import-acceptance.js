@@ -205,7 +205,7 @@ async function runScenario({ action, profileId = null, files, month, realMemory 
 
 const MIB = 1024 ** 2;
 const mebibytes = (value) => `${Math.round(value / MIB)} MB`;
-const INSPECT_THREADS = { 'vcc-inspect-x1-v1': 1, 'vcc-inspect-x2-v1': 2, 'vcc-inspect-x4-v1': 4 };
+const INSPECT_THREADS = { 'vcc-inspect-x1-v2': 1, 'vcc-inspect-x2-v2': 2, 'vcc-inspect-x4-v2': 4 };
 // 没有取得档位的原因。其余原因码（如读不到可用内存）在实机上不该出现，原样给出便于排查。
 const NOT_ADMITTED_REASONS = { 'wait-timeout': '可用内存不够', 'budget-unavailable': '本机内存总量不够', 'limit-exceeded': '线程内存超过档位额度' };
 

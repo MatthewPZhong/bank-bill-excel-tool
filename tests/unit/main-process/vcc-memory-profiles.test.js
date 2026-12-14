@@ -43,15 +43,15 @@ test('VCC 档位没有写进清单之前一律不合格，导入保持原来的�
 
 test('VCC 档位单独验收：只启用写进清单的档位，确认记录不完整时不生效', () => {
   const approval = { ...qualification.approval, reference: 'manual-vcc-import-test', releaseVersion: '3.2.29' };
-  const manifest = manifestWith([entryFor('vcc-inspect-x2-v1', { approval })]);
-  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x2-v1'), IDENTITY), 'manual-vcc-import-test');
-  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x4-v1'), IDENTITY), null);
+  const manifest = manifestWith([entryFor('vcc-inspect-x2-v2', { approval })]);
+  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x2-v2'), IDENTITY), 'manual-vcc-import-test');
+  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x4-v2'), IDENTITY), null);
   assert.equal(qualifiedProfile(manifest, profile('split-prepare', 'low'), IDENTITY), qualification.approval.reference);
   for (const broken of [null, {}, { ...approval, result: 'FAIL' }, { ...approval, confirmedAt: '' }, { ...approval, kind: 'runtime-option' }]) {
-    assert.equal(qualifiedProfile(manifestWith([entryFor('vcc-inspect-x2-v1', { approval: broken })]),
-      vccMemoryProfile('vcc-inspect-x2-v1'), IDENTITY), null);
+    assert.equal(qualifiedProfile(manifestWith([entryFor('vcc-inspect-x2-v2', { approval: broken })]),
+      vccMemoryProfile('vcc-inspect-x2-v2'), IDENTITY), null);
   }
-  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x2-v1'), { ...IDENTITY, platform: 'darwin' }), null);
+  assert.equal(qualifiedProfile(manifest, vccMemoryProfile('vcc-inspect-x2-v2'), { ...IDENTITY, platform: 'darwin' }), null);
 
   const production = loadProductionMemoryProfiles({ qualification: manifest, runtime: WINDOWS });
   assert.equal(production.hasQualifiedVccProfile('vcc-financial-op:inspect:x4'), true, '4 线程档未验收时可以用 2 线程档');
@@ -60,7 +60,7 @@ test('VCC 档位单独验收：只启用写进清单的档位，确认记录不�
   assert.equal(production.hasQualifiedVccProfile('toolbox:split:prepare'), false, '只回答 VCC 动作');
   const policy = production.createProductionMemoryPolicy({ compatibilityMemoryBytes: 0, getGovernor: () => null });
   const prepared = policy.prepare({ kind: 'phase', actionKey: 'vcc-financial-op:inspect:x4', ownerKey: 'vcc-financial-op-import' }, RESOURCES);
-  assert.deepEqual(prepared.candidates.map((candidate) => candidate.config.profileId), ['vcc-inspect-x2-v1']);
+  assert.deepEqual(prepared.candidates.map((candidate) => candidate.config.profileId), ['vcc-inspect-x2-v2']);
 });
 
 test('候选按线程数从多到少排列，全部是普通档：预检期间其他模块不会被独占屏障挡住', () => {
@@ -81,15 +81,15 @@ test('阶段额度等于各线程份额之和，16 GB 机器的四线程档在�
     assert.equal(budget.memoryLimits.phaseMemoryBytes * budget.threads, config.phaseMemoryBytes);
     assert.equal(budget.readerBudgets.memoryBudgetBytes * budget.threads, config.sstMemoryBytes);
     assert.equal(budget.readerBudgets.directReadCacheBytes * budget.threads, config.sstCacheBytes);
-    if (profileId === 'vcc-import-x1-v1') {
+    if (profileId === 'vcc-import-x1-v2') {
       assert.equal(budget.resourceLimits, undefined, '正式导入不设堆上限：到上限时线程会被直接结束，而写正式表期间不能中止');
       continue;
     }
     const heapBytes = (budget.resourceLimits.maxOldGenerationSizeMb + budget.resourceLimits.maxYoungGenerationSizeMb) * MIB;
     assert.ok(heapBytes < budget.memoryLimits.phaseMemoryBytes, '堆上限要小于份额，留出共享字符串等堆外占用');
   }
-  assert.equal(vccThreadBudget(vccMemoryProfile('vcc-inspect-x4-v1')).threads, 4);
-  assert.ok(vccMemoryProfile('vcc-inspect-x4-v1').phaseMemoryBytes <= 16 * 1024 ** 3 / 4);
+  assert.equal(vccThreadBudget(vccMemoryProfile('vcc-inspect-x4-v2')).threads, 4);
+  assert.ok(vccMemoryProfile('vcc-inspect-x4-v2').phaseMemoryBytes <= 16 * 1024 ** 3 / 4);
   assert.throws(() => vccMemoryProfile('vcc-inspect-x8-v1'), TypeError);
 });
 

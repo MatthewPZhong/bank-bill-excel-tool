@@ -137,7 +137,7 @@ async function main() {
     { action: 'inspect', profileId: null, planPath },
     ...inspectProfiles.map((profileId) => ({ action: 'inspect', profileId })),
     { action: 'cancel' },
-    ...(skipImport ? [] : [{ action: 'import', profileId: null, planPath }, { action: 'import', profileId: 'vcc-import-x1-v1', planPath }])
+    ...(skipImport ? [] : [{ action: 'import', profileId: null, planPath }, { action: 'import', profileId: 'vcc-import-x1-v2', planPath }])
   ];
   process.stdout.write(`共 ${files.length} 个文件，账期 ${month}；依次运行 ${scenarios.length} 项，请不要同时在应用里导入 VCC 原表。\n`);
   const reports = [];

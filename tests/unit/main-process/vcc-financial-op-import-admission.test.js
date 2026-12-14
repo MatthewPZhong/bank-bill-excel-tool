@@ -47,11 +47,11 @@ function activeLeases(governor) {
 
 test('按启动时的可用内存选择线程数最多的档位', async (t) => {
   for (const [availableBytes, profileId, threads] of [
-    [2 * GIB + 192 * MIB, 'vcc-inspect-x4-v1', 4],
-    [2 * GIB + 191 * MIB, 'vcc-inspect-x2-v1', 2],
-    [GIB + 192 * MIB, 'vcc-inspect-x2-v1', 2],
-    [GIB + 191 * MIB, 'vcc-inspect-x1-v1', 1],
-    [512 * MIB + 192 * MIB, 'vcc-inspect-x1-v1', 1]
+    [2 * GIB + 192 * MIB, 'vcc-inspect-x4-v2', 4],
+    [2 * GIB + 191 * MIB, 'vcc-inspect-x2-v2', 2],
+    [GIB + 192 * MIB, 'vcc-inspect-x2-v2', 2],
+    [GIB + 191 * MIB, 'vcc-inspect-x1-v2', 1],
+    [512 * MIB + 192 * MIB, 'vcc-inspect-x1-v2', 1]
   ]) {
     const { run, governor } = fixture(t, { availableBytes });
     const outcome = await run(({ budget }) => completed({ profileId: budget.profileId, threads: budget.threads }));
@@ -63,7 +63,7 @@ test('按启动时的可用内存选择线程数最多的档位', async (t) => {
 test('总预算放不下的大档位直接跳过；连最小档也放不下时立即按原来的方式运行', async (t) => {
   const small = fixture(t, { memoryBytes: GIB });
   const outcome = await small.run(({ budget }) => completed(budget.profileId));
-  assert.equal(outcome.value, 'vcc-inspect-x2-v1');
+  assert.equal(outcome.value, 'vcc-inspect-x2-v2');
 
   const tiny = fixture(t, { memoryBytes: 256 * MIB });
   let started = 0;
@@ -85,7 +85,7 @@ test('有其他后台任务时每隔一段时间重试并回报已等待时间�
   const { run, system, waits } = fixture(t, { blockers: [BUSY] });
   setTimeout(() => { system.blockers = []; }, 40);
   const outcome = await run(({ budget, waitedMs }) => completed({ profileId: budget.profileId, waited: waitedMs > 0 }));
-  assert.deepEqual(outcome.value, { profileId: 'vcc-inspect-x4-v1', waited: true });
+  assert.deepEqual(outcome.value, { profileId: 'vcc-inspect-x4-v2', waited: true });
   assert.ok(waits.length >= 2);
   assert.ok(waits.every((state, index) => state.maxWaitMs === 200 && (index === 0 || state.waitedMs >= waits[index - 1].waitedMs)));
 });

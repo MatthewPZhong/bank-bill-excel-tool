@@ -92,9 +92,9 @@ test('每种退回原来方式的原因都有中文说明', () => {
 
 test('内存档位记录写明选档原因、线程数与等待时间', () => {
   const entry = describeVccDiagnostic({ operation: ADMISSION_OPERATION, action: 'inspect-plan', reason: 'admitted',
-    profileId: 'vcc-inspect-x4-v1', threads: 4, waitedMs: 1500, availableBytes: 9 * 1024 * MIB });
+    profileId: 'vcc-inspect-x4-v2', threads: 4, waitedMs: 1500, availableBytes: 9 * 1024 * MIB });
   assert.deepEqual(entry, { level: 'info', message: 'VCC 财务OP预检内存档位',
-    details: ['已按可用内存选定档位', '档位：vcc-inspect-x4-v1', '线程数：4；等待 1.5 秒；当时可用内存 9216 MB'] });
+    details: ['已按可用内存选定档位', '档位：vcc-inspect-x4-v2', '线程数：4；等待 1.5 秒；当时可用内存 9216 MB'] });
 });
 
 test('其余诊断只写步骤与代码；非标识符文本一律写作「未知」，不把路径与内容带进日志', () => {

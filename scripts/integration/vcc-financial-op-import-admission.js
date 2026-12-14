@@ -231,9 +231,9 @@ async function run() {
     check(expected.sources.map((source) => source.channelCorrectionCandidates?.total || 0).filter(Boolean).length, 3, '三张通道表都含可补录的行');
 
     for (const [availableBytes, profileId, threads] of [
-      [8 * GIB, 'vcc-inspect-x4-v1', 4],
-      [GIB + 300 * MIB, 'vcc-inspect-x2-v1', 2],
-      [800 * MIB, 'vcc-inspect-x1-v1', 1]
+      [8 * GIB, 'vcc-inspect-x4-v2', 4],
+      [GIB + 300 * MIB, 'vcc-inspect-x2-v2', 2],
+      [800 * MIB, 'vcc-inspect-x1-v2', 1]
     ]) {
       const fixture = open({ availableBytes });
       const progress = [];
@@ -257,7 +257,7 @@ async function run() {
     const shared = open({ availableBytes: 8 * GIB });
     check(comparable(await shared.inspect([single])), comparable(await original.inspect([single])), '一个文件多张表：分给几个线程与单线程的计划逐项一致');
     check([shared.state.admissions.at(-1), shared.state.actions[0], shared.state.actions.includes('inspect-sheets')],
-      [['admitted', 'vcc-inspect-x4-v1', 4], 'inspect-file', true], '一个文件多张表：按工作表数取得 4 线程档，并有线程协助');
+      [['admitted', 'vcc-inspect-x4-v2', 4], 'inspect-file', true], '一个文件多张表：按工作表数取得 4 线程档，并有线程协助');
     check([shared.running.size, shared.governor.snapshot().activeLeaseCount], [0, 0], '一个文件多张表：结束时线程已退出、额度已归还');
 
     const broken = [
@@ -302,7 +302,7 @@ async function run() {
     const admitted = open({ availableBytes: 8 * GIB });
     check(recordsOf(await importPlan(admitted, await admitted.inspect(files), 'import-1')), importedRecords, '取得档位后导入，各原表的行数统计一致');
     check(businessTables(admitted.db), importedTables, '取得档位后导入，全部业务表内容一致');
-    check(admitted.state.admissions.at(-1), ['admitted', 'vcc-import-x1-v1', 1], '正式导入使用单线程档');
+    check(admitted.state.admissions.at(-1), ['admitted', 'vcc-import-x1-v2', 1], '正式导入使用单线程档');
     check([admitted.running.size, admitted.governor.snapshot().activeLeaseCount], [0, 0], '导入结束后线程已退出、额度已归还');
 
     const limitedPlan = await limited.inspect(files);

@@ -8,8 +8,8 @@ const { vccMemoryProfile } = require('../../../src/main-process/execution-descri
 // 验收结论决定是否向用户建议启用档位：任何一项没有达到都不能算通过，没有跑到的也不能算通过。
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
-const X2 = 'vcc-inspect-x2-v1';
-const IMPORT = 'vcc-import-x1-v1';
+const X2 = 'vcc-inspect-x2-v2';
+const IMPORT = 'vcc-import-x1-v2';
 
 function run(action, profileId, overrides = {}) {
   return {
@@ -34,7 +34,7 @@ for (const [name, report, expected] of [
   ['运行失败', { status: 'failed', code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' }, /EXECUTION_SYSTEM_MEMORY_PRESSURE/],
   ['验收进程异常退出', { status: 'crashed', exitStatus: 'code 134', admissions: [], memory: undefined }, /验收进程异常退出（code 134）/],
   ['没有按档位运行', { admissions: [] }, /实际使用的档位是 无/],
-  ['实际用了别的档位', { admissions: [{ reason: 'admitted', profileId: 'vcc-inspect-x1-v1', threads: 1 }] }, /vcc-inspect-x1-v1/],
+  ['实际用了别的档位', { admissions: [{ reason: 'admitted', profileId: 'vcc-inspect-x1-v2', threads: 1 }] }, /vcc-inspect-x1-v2/],
   ['系统可用内存低于余量', { memory: { ...run('inspect', X2).memory, minAvailableBytes: 191 * MIB } }, /低于余量 192 MB/],
   ['进程内存增量超过档位额度', { memory: { ...run('inspect', X2).memory, peakRssBytes: (80 + 1025) * MIB } }, /增加 1025 MB，超过档位额度 1024 MB/],
   ['额度没有归还', { unreleasedLeases: 1 }, /没有归还/],

@@ -87,8 +87,8 @@ function run() {
 
     check([status, result.passed, result.realMemory], [1, false, false], '没有读取真实可用内存时不给出“通过”的整体结论');
     check(result.verdicts.filter((item) => item.verdict === 'FAIL'), [], '各档位没有未通过的项');
-    check(verdicts['vcc-import-x1-v1'], { ...verdicts['vcc-import-x1-v1'], verdict: 'PASS', notes: [] }, '正式导入档取得额度，业务表内容与原来的方式一致');
-    for (const [profileId, needed] of [['vcc-inspect-x1-v1', 1], ['vcc-inspect-x2-v1', 2], ['vcc-inspect-x4-v1', 4]]) {
+    check(verdicts['vcc-import-x1-v2'], { ...verdicts['vcc-import-x1-v2'], verdict: 'PASS', notes: [] }, '正式导入档取得额度，业务表内容与原来的方式一致');
+    for (const [profileId, needed] of [['vcc-inspect-x1-v2', 1], ['vcc-inspect-x2-v2', 2], ['vcc-inspect-x4-v2', 4]]) {
       const reports = result.reports.filter((item) => item.action === 'inspect' && item.profileId === profileId);
       const baseline = result.reports.find((item) => item.action === 'inspect' && item.profileId === null);
       check(reports.map((item) => [item.status, item.rows, item.digest === baseline.digest, item.admissions.map((entry) => entry.threads)]),

@@ -150,7 +150,7 @@ test('重复选择的文件只检查一次；线程数不超过文件数', async
   await until(() => f.workers.length === 1);
   f.workers[0].finish(inspected('甲'));
   assert.equal((await inspecting).physicalFiles.length, 1);
-  assert.equal(f.diagnostics.find((event) => event.operation === ADMISSION_OPERATION).profileId, 'vcc-inspect-x1-v1');
+  assert.equal(f.diagnostics.find((event) => event.operation === ADMISSION_OPERATION).profileId, 'vcc-inspect-x1-v2');
 });
 
 test('本次 IPC 自己的活动登记不会挡住自己的申请', async (t) => {

@@ -11,26 +11,28 @@ const MIB = 1024 ** 2;
 // 单位 MiB。预检实测：100 万行、共享字符串写到临时文件时，一个线程的堆与 external 合计约 270 MiB，
 //   堆上限压到 256 MiB 仍能完成且不变慢，下面的上限留了余量。
 const INSPECT_THREAD = Object.freeze({ total: 512, oldHeap: 384, youngHeap: 32, sharedStrings: 64, stringCache: 32, styles: 32, sqliteCache: 0, connections: 0 });
-// 正式导入不设堆上限：堆到上限时 Node 直接结束线程，而开始写正式表之后不能中止。额度只覆盖读取阶段（实测约 295 MiB），由读取途中的检查保证；
-//   写库阶段的 SQLite 另占约 100 MiB、不随行数增长，但大量幂等冲突时比对会把冲突行整批读进内存（实测 100 万行冲突约 1.7 GiB），与原来相同。
-const IMPORT_THREAD = Object.freeze({ total: 1024, oldHeap: null, youngHeap: null, sharedStrings: 64, stringCache: 32, styles: 0, sqliteCache: 64, connections: 1 });
+// 正式导入不设堆上限：堆到上限时 Node 直接结束线程，而开始写正式表之后不能中止。用量在读取途中检查。
+//   SQLite 缓存：主库与临时库各 64 MiB。写正式表时另按可用内存超出 1 GiB 的部分临时加大主库缓存（最多 512 MiB，见 detail-importer），
+//   可用内存不足时不加大；实测 784 万～1000 万行时整个进程的峰值约 870 MiB，在额度之内，且不随行数增长。
+const IMPORT_THREAD = Object.freeze({ total: 1024, oldHeap: null, youngHeap: null, sharedStrings: 64, stringCache: 32, styles: 0, sqliteCache: 128, connections: 1 });
 const SYSTEM_RESERVE_MIB = 192;
 
+// v2：导入改用连接内的临时表、预检按工作表分线程之后的档位；v1 没有启用过，验收结果不能沿用。
 const DEFINITIONS = Object.freeze({
-  'vcc-inspect-x4-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 4, thread: INSPECT_THREAD }),
-  'vcc-inspect-x2-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 2, thread: INSPECT_THREAD }),
-  'vcc-inspect-x1-v1': Object.freeze({ phaseKey: 'vcc-inspect', threads: 1, thread: INSPECT_THREAD }),
-  'vcc-import-x1-v1': Object.freeze({ phaseKey: 'vcc-import', threads: 1, thread: IMPORT_THREAD })
+  'vcc-inspect-x4-v2': Object.freeze({ phaseKey: 'vcc-inspect', threads: 4, thread: INSPECT_THREAD }),
+  'vcc-inspect-x2-v2': Object.freeze({ phaseKey: 'vcc-inspect', threads: 2, thread: INSPECT_THREAD }),
+  'vcc-inspect-x1-v2': Object.freeze({ phaseKey: 'vcc-inspect', threads: 1, thread: INSPECT_THREAD }),
+  'vcc-import-x1-v2': Object.freeze({ phaseKey: 'vcc-import', threads: 1, thread: IMPORT_THREAD })
 });
 const VCC_MEMORY_PROFILE_IDS = Object.freeze(Object.keys(DEFINITIONS));
 
 const VCC_IMPORT_ACTION = 'vcc-financial-op:import';
 // 动作名同时表达本次最多用几个线程；候选按线程数从多到少依次尝试。
 const VCC_MEMORY_ACTIONS = Object.freeze({
-  'vcc-financial-op:inspect:x4': Object.freeze(['vcc-inspect-x4-v1', 'vcc-inspect-x2-v1', 'vcc-inspect-x1-v1']),
-  'vcc-financial-op:inspect:x2': Object.freeze(['vcc-inspect-x2-v1', 'vcc-inspect-x1-v1']),
-  'vcc-financial-op:inspect:x1': Object.freeze(['vcc-inspect-x1-v1']),
-  [VCC_IMPORT_ACTION]: Object.freeze(['vcc-import-x1-v1'])
+  'vcc-financial-op:inspect:x4': Object.freeze(['vcc-inspect-x4-v2', 'vcc-inspect-x2-v2', 'vcc-inspect-x1-v2']),
+  'vcc-financial-op:inspect:x2': Object.freeze(['vcc-inspect-x2-v2', 'vcc-inspect-x1-v2']),
+  'vcc-financial-op:inspect:x1': Object.freeze(['vcc-inspect-x1-v2']),
+  [VCC_IMPORT_ACTION]: Object.freeze(['vcc-import-x1-v2'])
 });
 
 // 线程数不超过工作表总数与 CPU 核数 − 2（留给界面和系统）。
