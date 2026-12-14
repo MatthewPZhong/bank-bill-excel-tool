@@ -131,3 +131,10 @@
 - `docs/USER_GUIDE.md`：版本改为 v3.2.29，新增版本说明；§1.5.3 补充候选单据很多时的告警。其余章节由功能分支写入，审查修复时同步。
 - `release-notes.json` 新增 3.2.29 条目（5 条要点）。
 - 两份 spec 的状态改为已合入 release。
+
+### 验证（发版候选）
+
+| 时间点 | 命令 / 检查 | 结果 |
+| --- | --- | --- |
+| 升版与发布文档后（提交前） | 读取发布文档的 25 个单测文件（`CHANGELOG`、用户手册、版本功能历史、`release-notes.json`、backlog、`package.json`） | 196 项，通过 194、失败 0、跳过 2 |
+| `2dc1e1d9` | `npm run release-check`（第二次） | PASS：lint、架构检查（756 个提交）、smoke 通过；单测 11197 项，通过 11193、失败 0、跳过 4；集成 109 个脚本、4750 项全部通过。回写「七」单独提交：`vcc-financial-op-import-admission` 51 → 56、`vcc-financial-op-memory-acceptance` 21 → 24，其余只有耗时变化。之后的提交只改「七」与本记录 |
