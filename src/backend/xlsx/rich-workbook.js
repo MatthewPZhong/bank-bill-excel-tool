@@ -8,7 +8,7 @@ const { TOOLBOX_XLSX_METADATA_LIMITS, findRelationshipEntry, parseWorkbookRelati
   parseWorkbookXml, relationshipTypeAllowed, readToolboxMetadataEntryAsString } = require('./workbook-parts');
 const { createSourceStyleRegistryFromOoxml } = require('./style-registry');
 const { scanXlsxSheet } = require('./xlsx-sheet-scanner');
-const { loadSharedStringsProvider } = require('./shared-strings-provider');
+const { loadSharedStringsProvider, openSpilledSharedStrings } = require('./shared-strings-provider');
 const { closeZip } = require('./zip-lifecycle');
 
 function invalid(message) { const error = new Error(message); error.code = 'RICH_XLSX_WORKBOOK_INVALID'; return error; }
@@ -63,13 +63,16 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
       themeXml: theme ? await metadata(theme, 'theme', limits.theme) : '',
       requireStylesXml: !!styles, requireThemeXml: !!theme });
     const sharedStringsEntry = related('sharedStrings', 'xl/sharedStrings.xml');
-    sharedStrings = await loadSharedStringsProvider(zip, sharedStringsEntry, {
-      sourceFile, tempRoot: options.sstTempRoot ?? path.join(os.tmpdir(), `rich-xlsx-sst-${randomUUID()}`),
-      memoryBudgetBytes: options.memoryBudgetBytes,
-      lruMaxEntries: options.lruMaxEntries, cacheMaxBytes: options.cacheMaxBytes,
-      directReadCacheBytes: options.directReadCacheBytes,
-      strictClose: true, cancelToken: options.cancelToken
-    });
+    // options.spilledSharedStrings：同一文件已由另一个线程载入并写到临时文件的共享字符串（见 describeSharedStringsSpill）。
+    const spilled = options.spilledSharedStrings;
+    if (spilled && spilled.entryPath !== sharedStringsEntry?.fileName) throw invalid('共享字符串与工作簿不对应');
+    const readBudgets = { lruMaxEntries: options.lruMaxEntries, cacheMaxBytes: options.cacheMaxBytes,
+      directReadCacheBytes: options.directReadCacheBytes, strictClose: true };
+    sharedStrings = spilled ? openSpilledSharedStrings(spilled, readBudgets)
+      : await loadSharedStringsProvider(zip, sharedStringsEntry, {
+        sourceFile, tempRoot: options.sstTempRoot ?? path.join(os.tmpdir(), `rich-xlsx-sst-${randomUUID()}`),
+        memoryBudgetBytes: options.memoryBudgetBytes, cancelToken: options.cancelToken, ...readBudgets
+      });
     let scanning = false;
     async function scanSheet(index, onRow, onSheetMeta, onCellLexical) {
       if (scanning || closePromise || !sheets[index]) throw invalid('读取已关闭、并发扫描或页索引无效');
@@ -82,6 +85,13 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
     }
     return Object.freeze({ sheet, sheets: Object.freeze(sheets), date1904: workbook.date1904, sharedStrings, close,
       sharedStringsEntryPath: sharedStringsEntry ? sharedStringsEntry.fileName : null,
+      // 各工作表解压后的字节数，用来比较大小。
+      sheetBytes: Object.freeze(sheets.map(({ entryPath }) => entries.get(entryPath).uncompressedSize)),
+      // 共享字符串已写到临时文件时，返回可传给另一个线程的只读打开信息；仍在内存里时为 null。
+      describeSharedStringsSpill() {
+        const spill = typeof sharedStrings.describeSpill === 'function' ? sharedStrings.describeSpill() : null;
+        return spill && Object.freeze({ ...spill, entryPath: sharedStringsEntry.fileName });
+      },
       getCellStyle(cell) {
         if (cell?.effectiveStyleRef?.sourceRegistryId !== registry.registry.sourceRegistryId) throw invalid('单元格样式不属于当前工作簿');
         return registry.registry.get(cell.effectiveStyleRef.styleRef);

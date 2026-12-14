@@ -130,6 +130,7 @@ class AdaptiveSharedStringsProvider {
     this.olderDirectBytes = 0;
     this.diskReads = 0;
     this.closed = false;
+    this.readOnly = false;
     // 写缓冲：尚未写出的 sst.bin / sst.idx 字节；binOffset 与 count 始终是逻辑末尾。
     this.binWrite = null;
     this.binWriteLength = 0;
@@ -234,6 +235,7 @@ class AdaptiveSharedStringsProvider {
 
   append(value) {
     this._assertOpen();
+    if (this.readOnly) throw new PositionSharedStringsError('只读打开的 shared strings 不能写入');
     const normalized = String(value == null ? '' : value);
     assertExcelCellTextLength(normalized);
     if (this.mode === 'disk') {
@@ -251,6 +253,15 @@ class AdaptiveSharedStringsProvider {
     this.estimatedMemoryBytes += estimate;
     this.peakMemoryBytes = Math.max(this.peakMemoryBytes, this.estimatedMemoryBytes);
     this.count = this.values.length;
+  }
+
+  // 已写到临时文件的内容所在位置，供其他线程用 openSpilledSharedStrings 只读打开；仍在内存里时返回 null。
+  //   文件仍归本实例所有：其他线程全部关闭之后才能关闭本实例（Windows 上打开着的文件删不干净）。
+  describeSpill() {
+    this._assertOpen();
+    if (this.mode !== 'disk') return null;
+    this._flushDisk();
+    return Object.freeze({ binPath: this.binPath, idxPath: this.idxPath, binBytes: this.binOffset, count: this.count });
   }
 
   _charge(value) {
@@ -612,6 +623,35 @@ class AdaptiveSharedStringsProvider {
   }
 }
 
+// 以只读方式打开另一个实例已写完的临时文件（describeSpill 的返回值），各自有独立的文件句柄、预读窗口与缓存。
+//   关闭时只关句柄，不删除文件。
+function openSpilledSharedStrings({ binPath, idxPath, binBytes, count }, options = {}) {
+  const provider = new AdaptiveSharedStringsProvider({
+    lruMaxEntries: options.lruMaxEntries,
+    cacheMaxBytes: options.cacheMaxBytes,
+    directReadCacheBytes: options.directReadCacheBytes,
+    strictClose: options.strictClose
+  });
+  provider.readOnly = true;
+  provider.mode = 'disk';
+  provider.count = count;
+  provider.binOffset = binBytes;
+  try {
+    provider.binFd = fs.openSync(binPath, 'r');
+    provider.idxFd = fs.openSync(idxPath, 'r');
+    if (fs.fstatSync(provider.binFd).size !== binBytes || fs.fstatSync(provider.idxFd).size !== count * INDEX_RECORD_BYTES) {
+      throw new PositionSharedStringsError('shared strings 临时文件不完整');
+    }
+    return provider;
+  } catch (error) {
+    for (const fd of [provider.binFd, provider.idxFd]) {
+      if (fd === null) continue;
+      try { fs.closeSync(fd); } catch (_error) { /* 保留原错误 */ }
+    }
+    throw error;
+  }
+}
+
 async function loadSharedStringsProvider(zip, entry, options = {}) {
   if (!entry) return new MemorySharedStringsProvider();
   const provider = new AdaptiveSharedStringsProvider(options);
@@ -651,5 +691,6 @@ module.exports = {
   PositionSharedStringsError,
   MemorySharedStringsProvider,
   AdaptiveSharedStringsProvider,
-  loadSharedStringsProvider
+  loadSharedStringsProvider,
+  openSpilledSharedStrings
 };

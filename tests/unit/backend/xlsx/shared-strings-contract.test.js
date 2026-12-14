@@ -843,3 +843,35 @@ test('写盘失败在写出缓冲的时点以原错误类型报出；保留模�
     assert.equal(preserved.binFd, null);
   }
 });
+
+test('另一个线程只读打开已落盘的共享字符串：逐值相同，不能写入，关闭不删文件；内存模式没有可共用的文件', async (t) => {
+  const tempRoot = fixture(t);
+  const options = { memoryBudgetBytes: 64, lruMaxEntries: 8192, directReadCacheBytes: 4096 };
+  const owner = new current.AdaptiveSharedStringsProvider({ ...options, tempRoot });
+  owner.append('还在内存里');
+  assert.equal(owner.describeSpill(), null);
+  const values = ['还在内存里'];
+  for (let index = 1; index < 3000; index += 1) {
+    values.push(index % 7 === 0 ? '' : `值${index}${'长'.repeat(index % 40)}`);
+    owner.append(values[index]);
+  }
+  // 写缓冲里还有没写出的记录：取得位置之前必须全部写出。
+  const spill = structuredClone(owner.describeSpill());
+  assert.equal(spill.count, values.length);
+  const readers = [current.openSpilledSharedStrings(spill, options), current.openSpilledSharedStrings(spill)];
+  for (const reader of readers) {
+    for (let index = 0; index < values.length; index += 1) assert.equal(reader.get(index), values[index]);
+    for (let index = values.length - 1; index >= 0; index -= 13) assert.equal(reader.get(index), values[index]);
+    assert.equal(reader.get(values.length), undefined);
+    assert.throws(() => reader.append('不能写'), current.PositionSharedStringsError);
+    await reader.close();
+    assert.throws(() => reader.get(0), current.PositionSharedStringsError);
+  }
+  assert.equal(owner.get(2999), values[2999], '只读方关闭后，文件仍归原实例使用');
+  fs.truncateSync(spill.idxPath, spill.count * current.INDEX_RECORD_BYTES - 1);
+  assert.throws(() => current.openSpilledSharedStrings(spill), /不完整/);
+  await owner.close();
+  assert.equal(fs.existsSync(tempRoot), false);
+  assert.throws(() => owner.describeSpill(), current.PositionSharedStringsError);
+  assert.throws(() => current.openSpilledSharedStrings(spill), { code: 'ENOENT' });
+});
