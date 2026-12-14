@@ -171,6 +171,25 @@ test('协助线程正在检查时取消：全部线程退出，临时文件清�
   assert.deepEqual(leftovers(), []);
 });
 
+test('读取途中强制结束全部线程：共享字符串的临时文件由主进程清掉', async (t) => {
+  const { files, leftovers } = useOwnTempRoot(t);
+  const file = await writeBook(files, '大.xlsx', [['通道一', channelRows('A', 3000)], ['通道二', channelRows('B', 3000)]]);
+  let spilled = [];
+  const { pool } = startPool([file], 1, SPILLED, {
+    onWorker(worker) {
+      worker.on('message', (message) => {
+        if (message.type !== 'progress' || spilled.length) return;
+        spilled = leftovers().flatMap((name) => fs.readdirSync(path.join(files, '..', 'temp', name)));
+        pool.terminate();
+      });
+    }
+  });
+  await assert.rejects(pool.promise, /预检线程退出但未返回结果/);
+  await pool.closed;
+  assert.equal(spilled.length, 1, '结束时共享字符串已写到临时文件');
+  assert.deepEqual(leftovers(), []);
+});
+
 // 在同一个线程里模拟几个线程：便于让指定工作表的补录检查出错，并打乱谁领到哪张表。
 async function inTeam(filePath, helpers, options) {
   const claimsBuffer = createSheetClaimsBuffer();

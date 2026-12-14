@@ -3,9 +3,12 @@
 // 选文件预检与正式导入：按可用内存选档后运行，以及等待、取消、退回原来单线程方式的全过程（经 Service 入口）。
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { DatabaseSync } = require('node:sqlite');
+const yauzl = require('yauzl');
 const { ensureVccFinancialOpTablesSupport } = require('../../../src/backend/vcc-financial-op-db/migrations');
 const repository = require('../../../src/backend/vcc-financial-op-db/repository');
 const { createVccFinancialOpService } = require('../../../src/main-process/vcc-financial-op-service');
@@ -179,6 +182,42 @@ test('排队时占住任务位、回报等待时间，可以随时取消', async
   assert.equal(f.workers.length, 0);
   assert.equal(f.service._taskStateForTests().active, false);
   await release();
+});
+
+test('申请内存之前数工作表卡住时也能取消，并立即让出任务位', async (t) => {
+  t.mock.method(yauzl, 'open', () => {});
+  const f = fixture(t, { cancelTimeoutMs: 5000 });
+  const rejected = assert.rejects(f.inspect(), { code: 'vcc-import-cancelled', message: '已取消预检' });
+  await tick(10);
+  assert.equal(f.service._taskStateForTests().action, 'inspect-plan');
+  assert.deepEqual(await f.service.cancelActiveTask(), { status: 'cancelled', forced: false });
+  await rejected;
+  assert.equal(f.workers.length, 0);
+  assert.equal(f.service._taskStateForTests().active, false);
+  assert.deepEqual(f.reasons(), [], '还没有申请内存');
+});
+
+test('单线程预检与正式导入也在专用的临时目录里读取，线程退出后整个删除', async (t) => {
+  const f = fixture(t, { importAdmissionProvider: null });
+  for (const start of [f.inspect, f.importOne]) {
+    const running = start().then(() => null, () => null);
+    await until(() => f.workers.at(-1)?.listenerCount('exit') > 0);
+    const worker = f.workers.at(-1);
+    const { TMPDIR, TEMP, TMP } = worker.options.env;
+    assert.deepEqual([TEMP, TMP, path.dirname(TMPDIR)], [TMPDIR, TMPDIR, os.tmpdir()]);
+    fs.mkdirSync(path.join(TMPDIR, 'sst'));
+    fs.writeFileSync(path.join(TMPDIR, 'sst', 'sst.bin'), '原表文字');
+    await worker.terminate();
+    assert.equal(fs.existsSync(TMPDIR), false, '强制结束返回时已经删完');
+    await running;
+  }
+  const finishing = f.inspect();
+  await until(() => f.workers.length === 3);
+  const { TMPDIR } = f.workers[2].options.env;
+  f.workers[2].emit('message', { type: 'result', result: { planId: '计划' } });
+  await finishing;
+  assert.equal(fs.existsSync(TMPDIR), false, '交回结果后不等线程退出就删除');
+  assert.deepEqual(f.workers.map((worker) => worker.action), ['inspect-plan', 'import', 'inspect-plan']);
 });
 
 test('多个线程运行时取消：逐个通知，全部退出后才报已取消', async (t) => {

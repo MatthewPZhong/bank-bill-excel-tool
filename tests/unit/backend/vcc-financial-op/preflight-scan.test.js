@@ -276,6 +276,33 @@ test('预检在哈希、载入、扫描和补录检查任一阶段取消都返�
   }
 });
 
+test('未压缩的工作表：扫描途中任何一次检查内存不足都按原错误中止，不会变成未捕获异常', async (t) => {
+  const dir = temporary(t);
+  const sheets = ['一', '二'].map((name) => ({ name, rows: [CHANNEL_HEADERS,
+    ...Array.from({ length: 1200 }, (_item, index) => channelRow(`${name}-${index}`))] }));
+  const book = XLSX.utils.book_new();
+  for (const { name, rows } of sheets) XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), name);
+  const file = path.join(dir, 'stored.xlsx');
+  // 不压缩时，读到每一块数据都直接在文件流的回调里检查，抛错最容易漏出去。
+  XLSX.writeFile(book, file, { bookSST: true, compression: false });
+  const scanned = (checkMemory) => plan.inspectWorkbookImportPlan([file], { checkMemory });
+  let checks = 0;
+  await scanned(() => { checks += 1; });
+  assert.ok(checks > 20, `实际检查 ${checks} 次`);
+  let fromStream = 0;
+  for (let at = 1; at <= checks; at += 1) {
+    const pressure = Object.assign(new Error('系统可用内存已降至安全余量以下'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' });
+    let calls = 0;
+    await assert.rejects(scanned(() => {
+      calls += 1;
+      if (calls !== at) return;
+      if (/ReadStream|Readable|emit/.test(new Error().stack)) fromStream += 1;
+      throw pressure;
+    }), (error) => error === pressure, `第 ${at} 次检查时内存不足`);
+  }
+  assert.ok(fromStream > 0, '应当覆盖到在数据流回调里检查的情形');
+});
+
 // ---- 性能记录 ----
 
 test('性能记录包含各阶段耗时与数量，不含文件名、工作表名和单元格内容，且不影响预检计划', async (t) => {

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
+const yauzl = require('yauzl');
 const { INSPECT_WORKER_PATH, inspectionThreadLimit, startInspectionPool } = require('../../../src/main-process/vcc-financial-op-import-pool');
 const { openSheetClaims } = require('../../../src/backend/vcc-financial-op/sheet-claims');
 const { serializeError } = require('../../../src/main-process/serialize-error');
@@ -352,4 +353,18 @@ test('线程数按工作表总数与 CPU 核数计算；读不出来的文件按
     [[file], 16, 3], [[file, broken], 16, 4], [[broken, missing], 16, 2], [[file, file], 16, 4],
     [[file, file], 5, 3], [[file], 4, 2], [[file, file], 2, 1], [[missing], 16, 1]
   ]) assert.equal(await inspectionThreadLimit(files, parallelism), expected, JSON.stringify([files.map((item) => path.basename(item)), parallelism]));
+});
+
+test('数工作表时文件一直读不动：取消后立即返回，超时后按已经数到的张数继续', async (t) => {
+  const { file } = await writeFixture(t, { sheets: [{ name: '一' }, { name: '二' }] });
+  const open = yauzl.open;
+  t.mock.method(yauzl, 'open', (filePath, ...rest) => { if (filePath === file) open(filePath, ...rest); });
+  const stuck = '/网络盘/读不动.xlsx';
+  const controller = new AbortController();
+  const counting = inspectionThreadLimit([file, stuck], 16, { signal: controller.signal, timeoutMs: 60000 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  controller.abort();
+  assert.equal(await counting, 3);
+  assert.equal(await inspectionThreadLimit([file, stuck, file], 16, { timeoutMs: 30 }), 4, '超时前只数到第一个文件的 2 张，其余按 1 张算');
+  assert.equal(await inspectionThreadLimit([file, stuck], 16, { signal: AbortSignal.abort() }), 2);
 });

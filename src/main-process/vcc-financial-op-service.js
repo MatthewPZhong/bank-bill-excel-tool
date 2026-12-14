@@ -51,6 +51,7 @@ const { resolveInspectionPaths, assembleImportPlan } = require('../backend/vcc-f
 const { inspectionThreadLimit, startInspectionPool } = require('./vcc-financial-op-import-pool');
 const { VCC_IMPORT_ACTION, vccInspectAction } = require('./execution-descriptors/vcc-memory-profiles');
 const { ADMISSION_OPERATION } = require('./vcc-financial-op-diagnostics');
+const { createWorkerTempDirectory } = require('./vcc-financial-op-worker-temp');
 
 const WORKER_PATH = path.join(__dirname, '../backend/vcc-financial-op/worker-entry.js');
 const READ_WORKER_PATH = path.join(__dirname, 'vcc-financial-op-read-worker.js');
@@ -62,6 +63,8 @@ const READ_ONLY_TASKS = new Set([
   'inspect-plan', 'revalidate-plan', 'export-review',
   'export-dataset', 'export-result', 'export-import-audit', 'export-read-only'
 ]);
+// 会打开原表的任务：给线程单独的临时目录，线程退出后统一清理。
+const SOURCE_READING_ACTIONS = new Set(['inspect-plan', 'import']);
 // 只有会改变 VCC 业务数据的任务结束后才推进任务计数，使已打开的预览失效（spec D4）；
 // 选文件预检与各类导出不改数据，结束后预览仍有效。
 const WRITE_TASK_ACTIONS = new Set([
@@ -348,6 +351,7 @@ function createVccFinancialOpService({
       ...taskOptions
     } = options;
     const task = heldTask || acquireTask(action, taskOptions);
+    const temporaryFiles = SOURCE_READING_ACTIONS.has(action) ? createWorkerTempDirectory() : null;
     let worker = null;
     let resolveClosed;
     const closed = new Promise((resolve) => { resolveClosed = resolve; });
@@ -364,10 +368,12 @@ function createVccFinancialOpService({
             },
             dbPath: database.dbPath
           },
+          ...(temporaryFiles ? { env: temporaryFiles.env } : {}),
           ...(resourceLimits ? { resourceLimits } : {})
         });
         task.worker = worker;
       } catch (error) {
+        temporaryFiles?.remove();
         resolveClosed();
         releaseTask(task, { type: 'error', error });
         reject(error);
@@ -377,6 +383,8 @@ function createVccFinancialOpService({
       const finish = (error, result) => {
         if (settled) return;
         settled = true;
+        // 线程交回结果时已经关闭全部原表；没有交回结果的，在退出时删除。
+        temporaryFiles?.remove();
         if (error) {
           if (action === 'import' && recoverImportBatchId) {
             try {
@@ -442,6 +450,7 @@ function createVccFinancialOpService({
       });
       worker.on('error', (error) => finish(error));
       worker.on('exit', (code) => {
+        temporaryFiles?.remove();
         resolveClosed();
         if (!settled) finish(new Error(`VCC 财务OP后台任务退出但未返回结果（code ${code}）`));
       });
@@ -598,7 +607,7 @@ function createVccFinancialOpService({
   }
 
   // 先占住任务位，再按可用内存选档；等待和运行期间都能取消。
-  //   chooseActionKey()：占住任务位之后决定申请哪个动作，可以是异步的。
+  //   chooseActionKey(signal)：占住任务位之后决定申请哪个动作，可以是异步的；signal 中止后必须尽快返回。
   //   start(budget, task)：取得额度后同步启动，返回 { promise, closed, cancel, terminate }。
   //   startOriginal(task)：按原来的单线程方式启动，用于排不上或额度不适用时；retryOriginal 表示运行中超出额度也可以这样重来
   //   （只限没有写入任何数据的任务）。
@@ -638,7 +647,8 @@ function createVccFinancialOpService({
     };
 
     const runWithinBudget = async () => {
-      const actionKey = await chooseActionKey();
+      const actionKey = await chooseActionKey(signal);
+      if (signal.aborted) throw cancelled();
       // 本次 IPC 已登记为“增长未知”的活动，不先撤下会挡住自己的申请。
       releaseCurrentMemoryActivity();
       try {
@@ -687,8 +697,8 @@ function createVccFinancialOpService({
     let threadLimit = 1;
     return runAdmittedTask('inspect-plan', {
       admission,
-      chooseActionKey: async () => {
-        threadLimit = await inspectionThreadLimit(paths, availableParallelism);
+      chooseActionKey: async (signal) => {
+        threadLimit = await inspectionThreadLimit(paths, availableParallelism, { signal });
         return vccInspectAction(threadLimit);
       },
       onProgress,

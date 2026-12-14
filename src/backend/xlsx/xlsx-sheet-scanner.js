@@ -1930,7 +1930,15 @@ async function scanXlsxSheet(options = {}) {
     };
     stream.on('data', (chunk) => {
       if (settled) return;
-      if (cancelToken && cancelToken.cancelled) {
+      // 读取取消标记时的执行期检查（如内存不足）可以抛错来中止；在流的回调里必须接住，否则会成为未捕获异常、直接结束线程。
+      let cancelled;
+      try {
+        cancelled = Boolean(cancelToken && cancelToken.cancelled);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      if (cancelled) {
         fail(new ToolboxXlsxCancelledError());
         return;
       }
