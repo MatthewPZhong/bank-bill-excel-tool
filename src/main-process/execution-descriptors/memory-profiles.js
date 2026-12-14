@@ -7,6 +7,7 @@ const { createMemorySampler } = require('../background-execution/memory-telemetr
 const qualification = require('./memory-qualification.json');
 const { inventoryForGovernor, isLegacyMemoryContinuationBlocking } = require('../memory-activity');
 const { sourceIdentity, qualifiedProfile } = require('./memory-evidence');
+const { VCC_MEMORY_ACTIONS, vccMemoryProfile } = require('./vcc-memory-profiles');
 
 const MiB = 1024 ** 2;
 // v3.2.20：业务OP数据核对（BizOP v327）下线，其 bizop-* 内存阶段随之移除。
@@ -46,21 +47,27 @@ function profile(phaseKey, mode, evidenceId = null) {
 function createRegisteredMemoryPolicy({ compatibilityMemoryBytes, sampleMemory, evidenceFor, inventory }) {
   const registered = new Map();
   const evidence = new Set();
-  for (const phaseKey of Object.keys(PHASES)) {
+  function register(key, proposals) {
     const candidates = [];
-    for (const mode of ['normal', 'low']) {
-      const proposed = profile(phaseKey, mode);
-      const evidenceId = evidenceFor(proposed, mode);
+    for (const { mode, build } of proposals) {
+      const evidenceId = evidenceFor(build(null), mode);
       if (!evidenceId) continue;
-      const config = profile(phaseKey, mode, evidenceId);
+      const config = build(evidenceId);
       evidence.add(`${config.profileId}:${config.policyDigest}:${evidenceId}`);
       candidates.push({ mode, config });
     }
-    if (candidates.length) registered.set(phaseKey, candidates);
+    if (candidates.length) registered.set(key, candidates);
+  }
+  for (const phaseKey of Object.keys(PHASES)) {
+    register(phaseKey, ['normal', 'low'].map((mode) => ({ mode, build: (evidenceId) => profile(phaseKey, mode, evidenceId) })));
+  }
+  // VCC 财务OP 导入按动作登记：一个动作的候选是线程数从多到少的几档，都是普通档，不设独占的低内存档。
+  for (const [actionKey, profileIds] of Object.entries(VCC_MEMORY_ACTIONS)) {
+    register(actionKey, profileIds.map((profileId) => ({ mode: 'normal', build: (evidenceId) => vccMemoryProfile(profileId, evidenceId) })));
   }
   return createMemoryAdmissionPolicy({ compatibilityMemoryBytes, sampleMemory,
     resolveRequest(request) {
-      const phaseKey = phaseFor(request);
+      const phaseKey = Object.hasOwn(VCC_MEMORY_ACTIONS, request.actionKey) ? request.actionKey : phaseFor(request);
       if (!phaseKey) return null;
       // 目标 job 的零资源 base 尚未创建载体，不与自己的 phase 形成重型互斥。
       if (request.kind === 'base') return { migrated: false, heavy: false, maxGrowthBytes: 0 };
@@ -75,7 +82,7 @@ function createRegisteredMemoryPolicy({ compatibilityMemoryBytes, sampleMemory, 
   });
 }
 
-function createProductionMemoryPolicy({ compatibilityMemoryBytes, getGovernor }) {
+function productionEvidence() {
   // 人工确认由随包静态清单授予，不提供 Renderer、环境变量或 runtime options 放行开关。
   // v2 不依赖构建/压力报告摘要；v1 历史证据仍按原规则核验。活动覆盖在每次准入时检查。
   let identity = null;
@@ -84,12 +91,21 @@ function createProductionMemoryPolicy({ compatibilityMemoryBytes, getGovernor })
       ? { platform: process.platform, arch: process.arch, electronVersion: process.versions.electron || null }
       : sourceIdentity();
   } catch (_error) { /* 历史构建身份不可读时保留兼容准入，不中断应用启动。 */ }
+  return (config) => identity ? qualifiedProfile(qualification, config, identity) : null;
+}
+
+function createProductionMemoryPolicy({ compatibilityMemoryBytes, getGovernor }) {
   return createRegisteredMemoryPolicy({ compatibilityMemoryBytes, sampleMemory: createMemorySampler(),
-    evidenceFor(config) {
-      return identity ? qualifiedProfile(qualification, config, identity) : null;
-    },
+    evidenceFor: productionEvidence(),
     inventory: () => inventoryForGovernor(getGovernor)
   });
+}
+
+// VCC 导入在没有合格档位时不申请额度、直接按原来的方式运行；判断与生产策略用同一份资格核验。
+function hasQualifiedVccProfile(actionKey) {
+  if (!Object.hasOwn(VCC_MEMORY_ACTIONS, actionKey)) return false;
+  const evidenceFor = productionEvidence();
+  return VCC_MEMORY_ACTIONS[actionKey].some((profileId) => Boolean(evidenceFor(vccMemoryProfile(profileId))));
 }
 
 // 只能装配到显式 non-production runtime 的 Governor；测试通过不改变 production manifest。
@@ -100,4 +116,4 @@ function createExperimentalMemoryPolicy({ compatibilityMemoryBytes = 0, sampleMe
     evidenceFor: (_config, mode) => modes.includes(mode) ? 'non-production-capacity-experiment' : null });
 }
 
-module.exports = { PHASES, profile, phaseFor, createProductionMemoryPolicy, createExperimentalMemoryPolicy };
+module.exports = { PHASES, profile, phaseFor, createProductionMemoryPolicy, createExperimentalMemoryPolicy, hasQualifiedVccProfile };

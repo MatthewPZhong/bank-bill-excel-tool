@@ -85,6 +85,7 @@ function shutdown(f, logFailure = false) {
   const runtime = {};
   const fn = productionFunction('shutdownBackgroundExecutionRuntimeGracefully', {
     toolboxSplitReadOwners: new WeakMap([[runtime, f.owner]]),
+    vccImportAdmissions: new WeakMap(),
     backgroundExecutionRuntimeManager: { peek: () => runtime,
       async shutdown() { events.push('runtime-closed'); return { leakedTransports: [], errors: [] }; } },
     appendActivityLogEntry(entry) { if (logFailure) throw denied(); events.push(entry); },

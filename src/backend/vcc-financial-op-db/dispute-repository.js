@@ -8,6 +8,8 @@ const ACTIVE_DISPUTE_IMPORT_SQL = `record.source_type = '${DISPUTE_SOURCE_TYPE}'
       AND record.status IN ('success', 'success_with_skips', 'all_skipped') AND record.dataset_deleted_at IS NULL`;
 
 // 匹配与回填先写连接级 TEMP 表，提升事务内只把成为有效数据的行写入正式表：回填行数不受内存限制。
+//   按中转行 id 关联，随中转区一起丢弃，见 repository.js 的 discardImportStaging。
+const PREPROCESS_SCRATCH_TABLES = Object.freeze(['vcc_preprocess_matches', 'vcc_preprocess_backfills']);
 const PREPROCESS_SCRATCH_SQL = `
   CREATE TEMP TABLE IF NOT EXISTS vcc_preprocess_matches (
     staging_row_id INTEGER PRIMARY KEY,
@@ -29,15 +31,6 @@ const PREPROCESS_SCRATCH_SQL = `
 function ensurePreprocessScratch(db) {
   if (db.isTransaction) throw new Error('VCC 通道预处理暂存区必须在事务外创建');
   db.exec(PREPROCESS_SCRATCH_SQL);
-}
-
-function clearPreprocessScratch(db, recordId) {
-  const exists = db.prepare(`
-    SELECT 1 FROM temp.sqlite_master WHERE type = 'table' AND name = 'vcc_preprocess_matches'
-  `).get();
-  if (!exists) return;
-  db.prepare('DELETE FROM temp.vcc_preprocess_matches WHERE import_record_id = ?').run(recordId);
-  db.prepare('DELETE FROM temp.vcc_preprocess_backfills WHERE import_record_id = ?').run(recordId);
 }
 
 function createPreprocessScratchWriter(db, recordId) {
@@ -108,7 +101,9 @@ function rejectDuplicateDisputeClaims(db, recordId) {
   }
 }
 
-// 在导入提升事务内调用（暂存行的处置结果已定、尚未清理）。返回写入导入记录的预处理摘要。
+// 在导入提升事务内、暂存行的处置结果全部判定之后调用：没有处置结果的暂存行（disposition IS NULL）就是写入有效数据的行，
+// 批内重复行也必须已标记，否则会多写匹配与回填。CROSS JOIN 固定连接顺序，只从本批匹配与回填出发按 id 取暂存行。
+// 返回写入导入记录的预处理摘要。
 function promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, noDisputeDeclared, provenance }) {
   const matchedRowCount = Number(db.prepare(`
     INSERT INTO vcc_fin_op_channel_dispute_matches (
@@ -119,8 +114,8 @@ function promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, no
            staging.import_record_id, staging.import_source_id,
            staging.sheet_name, staging.source_row
     FROM temp.vcc_preprocess_matches AS matched
-    JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = matched.staging_row_id
-    WHERE matched.import_record_id = ? AND staging.disposition = 'accepted'
+    CROSS JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = matched.staging_row_id
+    WHERE matched.import_record_id = ? AND staging.disposition IS NULL
     ORDER BY matched.staging_row_id
   `).run(recordId).changes) || 0;
   db.prepare(`
@@ -134,8 +129,8 @@ function promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, no
            backfill.field_name, backfill.original_value, backfill.corrected_value,
            ?, ?, 'auto', backfill.value_source
     FROM temp.vcc_preprocess_backfills AS backfill
-    JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = backfill.staging_row_id
-    WHERE backfill.import_record_id = ? AND staging.disposition = 'accepted'
+    CROSS JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = backfill.staging_row_id
+    WHERE backfill.import_record_id = ? AND staging.disposition IS NULL
     ORDER BY backfill.id
   `).run(
     provenance && provenance.appVersion != null ? String(provenance.appVersion) : null,
@@ -145,8 +140,8 @@ function promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, no
   const backfilledRowCount = Number(db.prepare(`
     SELECT COUNT(DISTINCT backfill.staging_row_id) AS count
     FROM temp.vcc_preprocess_backfills AS backfill
-    JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = backfill.staging_row_id
-    WHERE backfill.import_record_id = ? AND staging.disposition = 'accepted'
+    CROSS JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = backfill.staging_row_id
+    WHERE backfill.import_record_id = ? AND staging.disposition IS NULL
   `).get(recordId).count) || 0;
   const preprocess = {
     version: 1,
@@ -321,7 +316,7 @@ function createDisputeLookup(db) {
 }
 
 module.exports = {
-  clearPreprocessScratch,
+  PREPROCESS_SCRATCH_TABLES,
   countDisputeRows,
   countUnmatchedDisputes,
   createDisputeLookup,

@@ -4,7 +4,7 @@ const {
   diagnoseFirstMonthFacts,
   readFirstMonthFacts
 } = require('./state-model');
-const { clearPreprocessScratch } = require('./dispute-repository');
+const { PREPROCESS_SCRATCH_TABLES } = require('./dispute-repository');
 
 const IMPORT_ROW_INSERT_SQL = `
   INSERT INTO vcc_fin_op_import_rows (
@@ -21,28 +21,24 @@ const IMPORT_ROW_INSERT_SQL = `
   )
 `;
 
-const STAGING_ROW_INSERT_SQL = `
-  INSERT INTO vcc_fin_op_import_staging_rows (
-    import_record_id, import_source_id, source_type, target_month,
-    idempotency_key_raw, idempotency_key, content_hash, hash_version, raw_contract_version,
-    subject, stat_currency, signed_amount,
-    business_department, counterparty_department, business_sub_type,
-    channel_name, mid, recon_type,
-    pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
-    source_file, sheet_name, source_row, raw_json,
-    disposition, validation_field, validation_message
-  ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-  )
-`;
-
-// 导入中转行（含每行原始 JSON）只在单次导入期间存在。生产导入在本连接建同名 TEMP 表，
-// 未限定库名的中转 SQL 自动落到 TEMP 表（SQLite 名称解析 temp 优先于 main），
-// 数据写入 SQLite 临时文件、连接关闭即删除，不再撑大主库与 WAL。
-// 列与约束须与主库 vcc_fin_op_import_staging_rows 保持一致（外键除外：TEMP 表不能引用 main 表）。
-const SCRATCH_STAGING_TABLE_SQL = `
+// 导入中转行只在单次导入期间存在，一次只放一个导入记录的行。生产导入在本连接建同名 TEMP 表，
+// 未限定库名的中转 SQL 自动落到 TEMP 表（SQLite 名称解析 temp 优先于 main），数据不进主库与 WAL。
+//   每行原始 JSON 另放一个一次性临时库：正常行用不到它，分开后去重和写正式表不再反复读过整行原文，用完整个丢弃。
+//   主库同名表（含 raw_json）保留，只用于收口旧版本中断的导入。
+//   列须与主库 vcc_fin_op_import_staging_rows 一致，少两列：raw_json 在 STAGING_RAW_TABLE，created_at 没有用到。
+//   读取期间只维护异常行的小索引；业务键索引读完后由 indexImportStaging 一次建成，乱序的键才不会逐行随机写盘。
+const STAGING_RAW_SCHEMA = 'vcc_fin_op_import_scratch';
+const STAGING_RAW_TABLE = `${STAGING_RAW_SCHEMA}.vcc_fin_op_import_staging_raw`;
+const STAGING_TEMP_TABLES = Object.freeze([
+  // 通道预处理的匹配与回填按中转行 id 关联，跟中转行一起丢弃：id 每个导入记录都从 1 起，不能留到下一个记录。
+  ...PREPROCESS_SCRATCH_TABLES,
+  'vcc_fin_op_import_staging_matches',
+  'vcc_fin_op_import_staging_repeats',
+  'vcc_fin_op_import_staging_rows'
+]);
+const STAGING_TEMP_SQL = `
   CREATE TEMP TABLE vcc_fin_op_import_staging_rows (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     import_record_id INTEGER NOT NULL,
     import_source_id INTEGER NOT NULL,
     source_type TEXT NOT NULL,
@@ -69,7 +65,6 @@ const SCRATCH_STAGING_TABLE_SQL = `
     source_file TEXT NOT NULL,
     sheet_name TEXT NOT NULL,
     source_row INTEGER NOT NULL,
-    raw_json TEXT NOT NULL,
     disposition TEXT CHECK (disposition IS NULL OR disposition IN (
       'accepted', 'idempotent_skip', 'idempotent_conflict',
       'invalid_key', 'format_error', 'rolled_back'
@@ -78,31 +73,77 @@ const SCRATCH_STAGING_TABLE_SQL = `
     validation_message TEXT,
     existing_effective_id INTEGER,
     comparison_import_row_id INTEGER,
-    diff_fields_json TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    diff_fields_json TEXT
   );
-  CREATE INDEX temp.idx_vcc_fin_op_staging_record_disposition
-    ON vcc_fin_op_import_staging_rows(import_record_id, disposition, id);
-  CREATE INDEX temp.idx_vcc_fin_op_staging_record_key
-    ON vcc_fin_op_import_staging_rows(import_record_id, idempotency_key, content_hash, id);
-  CREATE INDEX temp.idx_vcc_fin_op_staging_comparison
-    ON vcc_fin_op_import_staging_rows(comparison_import_row_id)
-    WHERE comparison_import_row_id IS NOT NULL;
+  CREATE INDEX temp.idx_vcc_fin_op_staging_marked
+    ON vcc_fin_op_import_staging_rows(disposition) WHERE disposition IS NOT NULL;
+  -- 与已有有效行同键的中转行；批内出现不止一次的业务键。
+  CREATE TEMP TABLE vcc_fin_op_import_staging_matches (
+    staging_id INTEGER PRIMARY KEY,
+    effective_id INTEGER NOT NULL
+  );
+  CREATE TEMP TABLE vcc_fin_op_import_staging_repeats (
+    idempotency_key TEXT PRIMARY KEY
+  ) WITHOUT ROWID;
+`;
+const STAGING_TEMP_CACHE_KIB = 64 * 1024;
+
+const STAGING_ROW_INSERT_SQL = `
+  INSERT INTO temp.vcc_fin_op_import_staging_rows (
+    id, import_source_id, import_record_id, source_type, target_month,
+    idempotency_key_raw, idempotency_key, content_hash, hash_version, raw_contract_version,
+    subject, stat_currency, signed_amount,
+    business_department, counterparty_department, business_sub_type,
+    channel_name, mid, recon_type,
+    pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
+    source_file, sheet_name, source_row,
+    disposition, validation_field, validation_message
+  ) VALUES (
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+  )
 `;
 
-function ensureImportStagingScratch(db) {
-  const existing = db.prepare(`
-    SELECT 1 AS present FROM temp.sqlite_master
-    WHERE type = 'table' AND name = 'vcc_fin_op_import_staging_rows'
-  `).get();
-  if (existing) return false;
-  if (db.isTransaction) {
-    throw new Error('VCC 导入暂存区必须在事务外创建');
-  }
+// 丢弃本连接的中转数据。只能在事务外调用：连同临时库一起丢弃后无法回滚。
+function discardImportStaging(db) {
+  if (db.isTransaction) throw new Error('VCC 导入暂存区必须在事务外清理');
+  db.exec(STAGING_TEMP_TABLES.map((name) => `DROP TABLE IF EXISTS temp.${name};`).join(' '));
+  const attached = db.prepare('PRAGMA database_list').all().some((row) => row.name === STAGING_RAW_SCHEMA);
+  if (attached) db.exec(`DETACH DATABASE ${STAGING_RAW_SCHEMA}`);
+}
+
+// 为下一个导入记录准备空的中转区；上一次的残留一并清掉。
+function prepareImportStaging(db) {
+  if (db.isTransaction) throw new Error('VCC 导入暂存区必须在事务外创建');
   // TEMP 表落在 SQLite 临时文件而非内存，百万行暂存不占用 worker 内存。
+  //   这项与下面的 temp.cache_size 是导入连接的固定设置，只影响临时表，导入后不恢复。
   db.exec('PRAGMA temp_store = FILE');
-  db.exec(SCRATCH_STAGING_TABLE_SQL);
-  return true;
+  discardImportStaging(db);
+  db.exec(`PRAGMA temp.cache_size = -${STAGING_TEMP_CACHE_KIB}`);
+  db.exec(STAGING_TEMP_SQL);
+  // 空文件名表示一次性临时库：DETACH 或连接关闭时文件随即删除。
+  db.exec(`ATTACH DATABASE '' AS ${STAGING_RAW_SCHEMA}`);
+  db.exec(`CREATE TABLE ${STAGING_RAW_TABLE} (id INTEGER PRIMARY KEY, raw_json TEXT NOT NULL)`);
+}
+
+// 返回逐行写入函数：rowParams 取自 mappedRowToInsertParams，返回该行的中转行 id（从 1 起，与读取顺序一致）。
+function createStagingRowWriter(db) {
+  const insertRow = db.prepare(STAGING_ROW_INSERT_SQL);
+  const insertRaw = db.prepare(`INSERT INTO ${STAGING_RAW_TABLE} (id, raw_json) VALUES (?, ?)`);
+  let rowId = 0;
+  return (importSourceId, rowParams, rawJson) => {
+    rowId += 1;
+    insertRaw.run(rowId, rawJson);
+    insertRow.run(rowId, importSourceId, ...rowParams);
+    return rowId;
+  };
+}
+
+// 全部行读完后一次建成业务键索引：建索引先排序再顺序写，比逐行插入少大量随机读写。
+function indexImportStaging(db) {
+  db.exec(`
+    CREATE INDEX temp.idx_vcc_fin_op_staging_key
+      ON vcc_fin_op_import_staging_rows(idempotency_key, content_hash)
+  `);
 }
 
 function createImportBatch(db, { id, targetMonth, fileCount }) {
@@ -336,6 +377,7 @@ function persistStagingAnomalies(db, recordId) {
           AND anomaly.source_row = staging.source_row
           AND anomaly.category = staging.disposition
       )
+    ORDER BY staging.disposition, staging.id
   `).run(recordId);
   const count = Number(db.prepare(`
     SELECT COUNT(*) AS count FROM vcc_fin_op_import_anomalies WHERE import_record_id = ?
@@ -472,7 +514,6 @@ function addImportAnomalies(db, recordId, anomalies) {
 }
 
 function clearImportStagingRows(db, recordId) {
-  clearPreprocessScratch(db, recordId);
   return Number(db.prepare(`
     DELETE FROM vcc_fin_op_import_staging_rows WHERE import_record_id = ?
   `).run(recordId).changes) || 0;
@@ -890,21 +931,16 @@ function finalizeImportingRecords(db, records, {
   recordMessage,
   auditMessage
 }) {
-  const markRows = db.prepare(`
-    UPDATE vcc_fin_op_import_staging_rows
-    SET disposition = 'rolled_back',
-        validation_message = COALESCE(validation_message, ?)
-    WHERE import_record_id = ? AND disposition IS NULL
-  `);
   for (const record of records) {
-    markRows.run(rowMessage, record.id);
     db.prepare(`
       UPDATE vcc_fin_op_import_rows
       SET disposition = 'rolled_back',
           validation_message = COALESCE(validation_message, ?)
       WHERE import_record_id = ? AND disposition IS NULL
     `).run(rowMessage, record.id);
-    const stagingCounts = countImportRowsByDisposition(db, record.id);
+    // 中转行随后整批清掉，尚未判定的行直接计为回滚，不逐行改标记。
+    const { pending: undecidedCount = 0, ...stagingCounts } = countImportRowsByDisposition(db, record.id);
+    stagingCounts.rolled_back = (stagingCounts.rolled_back || 0) + undecidedCount;
     const legacyCounts = countLegacyImportRowsByDisposition(db, record.id);
     const counts = {};
     for (const disposition of [
@@ -1028,6 +1064,8 @@ function failImportBatch(db, batchId, {
       WHERE id = ? AND status = 'importing'
     `).run(normalizedMessage, batchId);
     db.exec('COMMIT');
+    // 失败记录已收口，本连接的中转数据不再需要。清不掉不影响收口：下次导入前会再清一次，连接关闭时临时文件也会删除。
+    try { discardImportStaging(db); } catch (_discardError) { /* 见上 */ }
     return records.length;
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* ignore */ }
@@ -1103,8 +1141,11 @@ function claimVccFinancialOpFirstMonth(db, targetMonth) {
 
 module.exports = {
   IMPORT_ROW_INSERT_SQL,
-  STAGING_ROW_INSERT_SQL,
-  ensureImportStagingScratch,
+  STAGING_RAW_TABLE,
+  prepareImportStaging,
+  discardImportStaging,
+  createStagingRowWriter,
+  indexImportStaging,
   createImportBatch,
   finishImportBatch,
   createImportRecord,

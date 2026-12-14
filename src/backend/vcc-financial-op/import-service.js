@@ -253,7 +253,10 @@ async function importFiles({
   batchId,
   archiveHandoffFiles,
   noDisputeDeclared = false,
-  provenance = null
+  provenance = null,
+  readerBudgets = undefined,
+  checkMemory = null,
+  metrics = null
 }) {
   const normalizedBatchId = normalizeImportBatchId(batchId);
   const normalizedMonth = normalizeYearMonth(targetMonth);
@@ -355,13 +358,15 @@ async function importFiles({
       recordIds.clear();
       throw error;
     }
-    repository.ensureImportStagingScratch(db);
+    // 百万行的临时数据放在文件里，不占用 worker 内存；明细导入在此基础上建自己的中转区。
+    db.exec('PRAGMA temp_store = FILE');
     for (const [sourceType, sourceFiles] of grouped) {
       throwIfCancelled(shouldCancel);
       if (sourceType === SOURCE_TYPES.DISPUTE) {
         const recordId = recordIds.get(sourceType);
         await importDisputeGroup({
-          db, targetMonth: normalizedMonth, files: sourceFiles, recordId, onProgress: reportProgress, shouldCancel
+          db, targetMonth: normalizedMonth, files: sourceFiles, recordId, onProgress: reportProgress, shouldCancel,
+          readerBudgets, checkMemory, metrics
         });
         records.push(storedRecordResult(repository.getImportRecord(db, recordId), db));
         continue;
@@ -390,7 +395,10 @@ async function importFiles({
           recordId: recordIds.get(sourceType),
           onProgress: reportProgress,
           shouldCancel,
-          channelPreprocessing: sourceType === SOURCE_TYPES.CHANNEL ? { noDisputeDeclared, provenance } : null
+          channelPreprocessing: sourceType === SOURCE_TYPES.CHANNEL ? { noDisputeDeclared, provenance } : null,
+          readerBudgets,
+          checkMemory,
+          metrics
         });
         records.push(detailRecordResult(record, db));
       } else if (sourceType === SOURCE_TYPES.SYSTEM_OP) {
@@ -401,7 +409,10 @@ async function importFiles({
           files: sourceFiles,
           recordId: recordIds.get(sourceType),
           onProgress: reportProgress,
-          shouldCancel
+          shouldCancel,
+          readerBudgets,
+          checkMemory,
+          metrics
         })), db));
       } else {
         throw new Error(`不支持的 VCC 财务OP原表类型：${sourceType}`);

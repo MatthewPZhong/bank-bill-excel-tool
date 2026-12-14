@@ -23,6 +23,7 @@ const {
   headersEqual,
   isLegacyPendingHeaders,
   isSystemOpHeaders,
+  normalizeHeader,
   normalizeHeaderRow
 } = require('./definitions');
 const { createSourceProjection } = require('./source-structure');
@@ -46,10 +47,28 @@ function openReadStream(zip, entry) {
   });
 }
 
+const SHARED_STRINGS_ENTRY_NAME = 'xl/sharedStrings.xml';
+
+// 只读 ZIP 目录，数出工作表文件的个数，供预检决定用几个线程；不作为有哪些工作表的依据。
+async function countWorksheets(filePath) {
+  const { zip, entries } = await openZipWithEntries(path.basename(filePath), filePath);
+  try {
+    return [...entries.keys()].filter((name) => /^xl\/worksheets\/[^/]+\.xml$/i.test(name)).length;
+  } finally {
+    zip.close();
+  }
+}
+
+// options.reusableSharedStrings = { provider, entryPath }：同一文件已由另一个读取器载入的共享字符串。
+//   仅当它来自同一个 ZIP 条目时才直接使用（两处载入走同一个解析函数，取值相同），由原读取器负责关闭；否则照常自行载入。
 async function openWorkbookSheets(filePath, options = {}) {
   const sourceFile = path.basename(filePath);
   const opened = await openZipWithEntries(sourceFile, filePath, { rejectDuplicateEntries: true });
   let sharedStrings = null;
+  let ownsSharedStrings = true;
+  const closeSharedStrings = async () => {
+    if (sharedStrings && ownsSharedStrings) await sharedStrings.close();
+  };
   const sstTempRoot = options.sstTempRoot || path.join(
     os.tmpdir(),
     `vcc-fin-op-sst-${crypto.randomUUID()}`
@@ -79,14 +98,20 @@ async function openWorkbookSheets(filePath, options = {}) {
     if (resolved.length === 0) {
       throw new BigTableImportError(`${sourceFile}：未找到可读取的数据 sheet`, []);
     }
-    const sharedStringsEntry = opened.entries.get('xl/sharedStrings.xml') || null;
-    sharedStrings = await loadSharedStringsProvider(opened.zip, sharedStringsEntry, {
+    const sharedStringsEntry = opened.entries.get(SHARED_STRINGS_ENTRY_NAME) || null;
+    const reusable = options.reusableSharedStrings;
+    if (reusable && reusable.provider && reusable.entryPath === (sharedStringsEntry ? SHARED_STRINGS_ENTRY_NAME : null)) {
+      sharedStrings = reusable.provider;
+      ownsSharedStrings = false;
+    } else sharedStrings = await loadSharedStringsProvider(opened.zip, sharedStringsEntry, {
       sourceFile,
       tempRoot: sstTempRoot,
       memoryBudgetBytes: options.sstMemoryBudgetBytes === undefined
         ? SST_MEMORY_BUDGET_BYTES : options.sstMemoryBudgetBytes,
       lruMaxEntries: options.sstLruMaxEntries === undefined
-        ? SST_LRU_MAX_ENTRIES : options.sstLruMaxEntries
+        ? SST_LRU_MAX_ENTRIES : options.sstLruMaxEntries,
+      directReadCacheBytes: options.sstDirectReadCacheBytes,
+      cancelToken: options.cancelToken
     });
     let closed = false;
     return {
@@ -100,16 +125,14 @@ async function openWorkbookSheets(filePath, options = {}) {
         if (closed) return;
         closed = true;
         try {
-          if (sharedStrings) await sharedStrings.close();
+          await closeSharedStrings();
         } finally {
           try { opened.zip.close(); } catch (_error) { /* ignore */ }
         }
       }
     };
   } catch (error) {
-    if (sharedStrings) {
-      try { await sharedStrings.close(); } catch (_closeError) { /* ignore */ }
-    }
+    try { await closeSharedStrings(); } catch (_closeError) { /* ignore */ }
     try { opened.zip.close(); } catch (_closeError) { /* ignore */ }
     throw error;
   }
@@ -501,7 +524,8 @@ async function streamRowsWithDefinition(filePath, sourceType, {
         if (rowR < found.headerRow) return;
         // 整行只有没有计算结果的公式、或读不完整的分段文字时不能当空行略过：交给逐行校验报出。
         if (!hasAnyCellText && !(typeIndexes.size > 0 && hasUnreadableCell)) return;
-        if (headersEqual(values, definition.headers)) {
+        // 整行等于表头时首列必然等于表头文字：先比首列，绝大多数数据行不必整行规范化。
+        if (normalizeHeader(values[0]) === definition.headers[0] && headersEqual(values, definition.headers)) {
           const error = new BigTableImportError(`${workbook.sourceFile} / ${found.sheet.name}：第 ${rowR} 行存在重复业务表头`, []);
           error.code = 'vcc-sheet-ambiguous';
           throw error;
@@ -532,6 +556,7 @@ module.exports = {
   streamStoredDetailRows,
   PREVIEW_COLUMN_COUNT,
   PREVIEW_MEANINGFUL_ROWS,
+  countWorksheets,
   openWorkbookSheets,
   findSystemOpHeaders,
   systemHeaderCandidate,

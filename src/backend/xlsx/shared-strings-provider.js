@@ -25,6 +25,11 @@ const SPILL_BIN_BUFFER_BYTES = Math.max(256 * 1024, LENGTH_PREFIX_BYTES + MAX_SS
 const SPILL_IDX_BUFFER_RECORDS = 4096;
 const READ_AHEAD_MIN_RECORDS = 16;
 const READ_AHEAD_MIN_BYTES = 4096;
+// 随机读缓存模式下，跳过不多于这么多条仍算向前读：只读取部分列时，一行里的新值在共享字符串表中隔几条才取一条。
+//   取大于原表最大列数的值。扩大预读的条件与它一致：上一窗口平均每这么多条至少用到一条。
+const FORWARD_GAP_RECORDS = 64;
+// 窗口之后又直读了这么多条仍没再用到窗口，就当它已作废（例如从头再读一遍工作表），允许在别处重新建立。
+const STALE_WINDOW_DIRECT_READS = 64;
 const UINT32_RANGE = 0x100000000;
 const MAX_SAFE_OFFSET_HIGH = 0x1FFFFF;
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -70,6 +75,7 @@ class AdaptiveSharedStringsProvider {
     lruMaxEntries = DEFAULT_SST_LRU_MAX_ENTRIES,
     preserveOnClose = false,
     cacheMaxBytes,
+    directReadCacheBytes,
     strictClose = false
   } = {}) {
     const budget = Number(memoryBudgetBytes);
@@ -83,6 +89,12 @@ class AdaptiveSharedStringsProvider {
     if (cacheMaxBytes !== undefined && (!Number.isSafeInteger(cacheMaxBytes) || cacheMaxBytes < 1)) {
       throw new TypeError('SST 字节缓存上限必须是正安全整数');
     }
+    if (directReadCacheBytes !== undefined) {
+      if (!Number.isSafeInteger(directReadCacheBytes) || directReadCacheBytes < 2) {
+        throw new TypeError('SST 随机读缓存上限必须是正安全整数');
+      }
+      if (cacheMaxBytes !== undefined) throw new TypeError('SST 随机读缓存与字节缓存上限不能同时指定');
+    }
     // 缺省路径不能解析为 cwd；只有本实例独占创建的目录才能清理。
     this.tempRoot = typeof tempRoot === 'string' && tempRoot.trim() ? path.resolve(tempRoot) : '';
     this.tempRootIdentity = null;
@@ -91,6 +103,7 @@ class AdaptiveSharedStringsProvider {
     this.lruMaxEntries = lruSize;
     this.preserveOnClose = preserveOnClose === true;
     this.cacheMaxBytes = cacheMaxBytes;
+    this.directReadCacheBytes = directReadCacheBytes;
     this.strictClose = strictClose === true;
     this.cacheBytes = 0;
     this.peakCacheBytes = 0;
@@ -110,7 +123,14 @@ class AdaptiveSharedStringsProvider {
     this.cache = new Map();
     this.evictionOrder = null;
     this.hitsSinceEviction = 0;
+    // 随机读缓存（directReadCacheBytes）：两代各占一半预算，见 _rememberDirect。
+    this.recentDirect = new Map();
+    this.olderDirect = new Map();
+    this.recentDirectBytes = 0;
+    this.olderDirectBytes = 0;
+    this.diskReads = 0;
     this.closed = false;
+    this.readOnly = false;
     // 写缓冲：尚未写出的 sst.bin / sst.idx 字节；binOffset 与 count 始终是逻辑末尾。
     this.binWrite = null;
     this.binWriteLength = 0;
@@ -127,6 +147,7 @@ class AdaptiveSharedStringsProvider {
     this.readAheadRecords = READ_AHEAD_MIN_RECORDS;
     this.readAheadBytes = READ_AHEAD_MIN_BYTES;
     this.windowServed = 0;
+    this.directReadsSinceWindow = 0;
     this.lastDirectIndex = -2;
     this.directIdx = null;
   }
@@ -214,6 +235,7 @@ class AdaptiveSharedStringsProvider {
 
   append(value) {
     this._assertOpen();
+    if (this.readOnly) throw new PositionSharedStringsError('只读打开的 shared strings 不能写入');
     const normalized = String(value == null ? '' : value);
     assertExcelCellTextLength(normalized);
     if (this.mode === 'disk') {
@@ -231,6 +253,15 @@ class AdaptiveSharedStringsProvider {
     this.estimatedMemoryBytes += estimate;
     this.peakMemoryBytes = Math.max(this.peakMemoryBytes, this.estimatedMemoryBytes);
     this.count = this.values.length;
+  }
+
+  // 已写到临时文件的内容所在位置，供其他线程用 openSpilledSharedStrings 只读打开；仍在内存里时返回 null。
+  //   文件仍归本实例所有：其他线程全部关闭之后才能关闭本实例（Windows 上打开着的文件删不干净）。
+  describeSpill() {
+    this._assertOpen();
+    if (this.mode !== 'disk') return null;
+    this._flushDisk();
+    return Object.freeze({ binPath: this.binPath, idxPath: this.idxPath, binBytes: this.binOffset, count: this.count });
   }
 
   _charge(value) {
@@ -270,6 +301,33 @@ class AdaptiveSharedStringsProvider {
     return next.value;
   }
 
+  // 随机读缓存：共享字符串按首次出现的顺序存放，逐行读表时新值总是顺序出现（走预读窗口），回头取的才是会再用到的旧值。
+  //   所以只缓存随机读到的值；预读窗口里的值不进缓存，不会把旧值挤掉。
+  //   新值进当前代，当前代满一半预算就整代变成上一代、原上一代整体丢弃；上一代里命中的搬回当前代。
+  //   命中不重排、淘汰不逐条进行，条目数多时开销也不随之增长。
+  _rememberDirect(index, value) {
+    const chargedBytes = this._charge(value);
+    const generationBytes = Math.floor(this.directReadCacheBytes / 2);
+    if (chargedBytes > generationBytes) return;
+    if (this.recentDirectBytes + chargedBytes > generationBytes) {
+      this.olderDirect = this.recentDirect;
+      this.olderDirectBytes = this.recentDirectBytes;
+      this.recentDirect = new Map();
+      this.recentDirectBytes = 0;
+    }
+    this.recentDirect.set(index, value);
+    this.recentDirectBytes += chargedBytes;
+    this.peakCacheBytes = Math.max(this.peakCacheBytes, this.recentDirectBytes + this.olderDirectBytes);
+  }
+
+  _recallDirect(index) {
+    const recent = this.recentDirect.get(index);
+    if (recent !== undefined) return recent;
+    const older = this.olderDirect.get(index);
+    if (older !== undefined) this._rememberDirect(index, older);
+    return older;
+  }
+
   _writeExact(fd, buffer, position, label) {
     let offset = 0;
     while (offset < buffer.length) {
@@ -290,6 +348,7 @@ class AdaptiveSharedStringsProvider {
   _readExact(fd, buffer, position, label) {
     let offset = 0;
     while (offset < buffer.length) {
+      this.diskReads += 1;
       const bytesRead = fs.readSync(
         fd,
         buffer,
@@ -310,6 +369,7 @@ class AdaptiveSharedStringsProvider {
     try {
       let offset = 0;
       while (offset < length) {
+        this.diskReads += 1;
         const bytesRead = fs.readSync(fd, buffer, offset, length - offset, position + offset);
         if (bytesRead <= 0) return false;
         offset += bytesRead;
@@ -370,11 +430,32 @@ class AdaptiveSharedStringsProvider {
 
   _readWindowed(index) {
     this.windowServed += 1;
+    this.directReadsSinceWindow = 0;
     const at = (index - this.windowFirst) * INDEX_RECORD_BYTES;
     const length = this.windowIdx.readUInt32LE(at + 8);
     const start = indexedOffset(this.windowIdx, at) - this.windowBinStart;
     if (this.windowBin.readUInt32LE(start - LENGTH_PREFIX_BYTES) !== length) return this._readRecord(index);
     return this._decodePayload(this.windowBin.subarray(start, start + length));
+  }
+
+  // 本次未命中该不该预读：'continue' 为紧接上一窗口、扩大预读；'start' 为刚出现向前读的迹象、从最小段开始；null 为只读这一条。
+  //   预读与只读一条同样是两次读盘，因此判断失误只会多读几 KB，不会增加读盘次数。
+  _readAheadMode(index) {
+    const pastWindow = this.windowCount > 0 ? index - this.windowFirst - this.windowCount : -1;
+    const pastDirect = index - this.lastDirectIndex;
+    if (this.directReadCacheBytes !== undefined) {
+      if (pastWindow >= 0 && pastWindow <= FORWARD_GAP_RECORDS) {
+        return this.windowServed * FORWARD_GAP_RECORDS >= this.windowCount ? 'continue' : 'start';
+      }
+      // 回头取旧值时，两条旧值恰好挨得近不算向前读：否则会丢掉正在使用的窗口。
+      const replaceable = this.windowCount === 0 || pastWindow > 0 ||
+        this.directReadsSinceWindow >= STALE_WINDOW_DIRECT_READS;
+      return replaceable && pastDirect > 0 && pastDirect <= FORWARD_GAP_RECORDS ? 'start' : null;
+    }
+    // 缺省模式只认严格相邻：紧接窗口末尾、且上一窗口至少一半的记录确实被取用过，才算顺序读取；
+    //   只是恰好落在窗口末尾的跳读按随机读取处理。
+    if (pastWindow === 0 && this.windowServed * 2 >= this.windowCount) return 'continue';
+    return pastDirect === 1 ? 'start' : null;
   }
 
   // 只读这一条：索引一次，长度前缀与内容合并一次。任何异常迹象都退回逐条路径。
@@ -398,7 +479,17 @@ class AdaptiveSharedStringsProvider {
     this._assertOpen();
     if (!Number.isSafeInteger(index) || index < 0 || index >= this.count) return undefined;
     if (this.mode === 'memory') return this.values[index];
-    const cached = this.cache.get(index);
+    const directCache = this.directReadCacheBytes !== undefined;
+    if (directCache && index >= this.windowFirst && index < this.windowFirst + this.windowCount) {
+      // 窗口里的值从不进随机读缓存，先看窗口可省去两次注定落空的查找。
+      this.cacheMisses += 1;
+      return this._readWindowed(index);
+    }
+    const cached = directCache ? this._recallDirect(index) : this.cache.get(index);
+    if (cached !== undefined && directCache) {
+      this.cacheHits += 1;
+      return cached;
+    }
     if (cached !== undefined) {
       // 命中只调整最近使用顺序：缓存内容与计费字节数不变，无需重新计费或淘汰。
       this.cacheHits += 1;
@@ -418,15 +509,13 @@ class AdaptiveSharedStringsProvider {
     if (inWindow >= 0 && inWindow < this.windowCount) {
       value = this._readWindowed(index);
     } else {
-      // 只有顺序访问才预读：紧接上一次直读时从最小段（16 条且 4 KiB）开始；紧接窗口末尾、且上一窗口至少一半的记录确实被取用过，
-      //   才算顺序读取并把条数与字节上限各加倍。只是恰好落在窗口末尾的跳读按随机读取处理。
-      const continuesWindow = this.windowCount > 0 && inWindow === this.windowCount &&
-        this.windowServed * 2 >= this.windowCount;
+      // 只有顺序访问才预读：刚开始时从最小段（16 条且 4 KiB）读起，紧接上一窗口时把条数与字节上限各加倍。
+      const readAhead = this._readAheadMode(index);
       let filled = false;
-      if (continuesWindow || index === this.lastDirectIndex + 1) {
-        this.readAheadRecords = continuesWindow
+      if (readAhead) {
+        this.readAheadRecords = readAhead === 'continue'
           ? Math.min(SPILL_IDX_BUFFER_RECORDS, this.readAheadRecords * 2) : READ_AHEAD_MIN_RECORDS;
-        this.readAheadBytes = continuesWindow
+        this.readAheadBytes = readAhead === 'continue'
           ? Math.min(SPILL_BIN_BUFFER_BYTES, this.readAheadBytes * 2) : READ_AHEAD_MIN_BYTES;
         filled = this._fillWindow(index);
       }
@@ -435,9 +524,11 @@ class AdaptiveSharedStringsProvider {
       } else {
         value = this._readDirect(index);
         this.lastDirectIndex = index;
+        this.directReadsSinceWindow += 1;
+        if (directCache) this._rememberDirect(index, value);
       }
     }
-    this._remember(index, value);
+    if (!directCache) this._remember(index, value);
     return value;
   }
 
@@ -495,6 +586,10 @@ class AdaptiveSharedStringsProvider {
     }
     this.values.length = 0;
     this.cache.clear();
+    this.recentDirect.clear();
+    this.olderDirect.clear();
+    this.recentDirectBytes = 0;
+    this.olderDirectBytes = 0;
     this.evictionOrder = null;
     this.cacheBytes = 0;
     this.estimatedMemoryBytes = 0;
@@ -525,6 +620,35 @@ class AdaptiveSharedStringsProvider {
         throw error;
       }
     }
+  }
+}
+
+// 以只读方式打开另一个实例已写完的临时文件（describeSpill 的返回值），各自有独立的文件句柄、预读窗口与缓存。
+//   关闭时只关句柄，不删除文件。
+function openSpilledSharedStrings({ binPath, idxPath, binBytes, count }, options = {}) {
+  const provider = new AdaptiveSharedStringsProvider({
+    lruMaxEntries: options.lruMaxEntries,
+    cacheMaxBytes: options.cacheMaxBytes,
+    directReadCacheBytes: options.directReadCacheBytes,
+    strictClose: options.strictClose
+  });
+  provider.readOnly = true;
+  provider.mode = 'disk';
+  provider.count = count;
+  provider.binOffset = binBytes;
+  try {
+    provider.binFd = fs.openSync(binPath, 'r');
+    provider.idxFd = fs.openSync(idxPath, 'r');
+    if (fs.fstatSync(provider.binFd).size !== binBytes || fs.fstatSync(provider.idxFd).size !== count * INDEX_RECORD_BYTES) {
+      throw new PositionSharedStringsError('shared strings 临时文件不完整');
+    }
+    return provider;
+  } catch (error) {
+    for (const fd of [provider.binFd, provider.idxFd]) {
+      if (fd === null) continue;
+      try { fs.closeSync(fd); } catch (_error) { /* 保留原错误 */ }
+    }
+    throw error;
   }
 }
 
@@ -567,5 +691,6 @@ module.exports = {
   PositionSharedStringsError,
   MemorySharedStringsProvider,
   AdaptiveSharedStringsProvider,
-  loadSharedStringsProvider
+  loadSharedStringsProvider,
+  openSpilledSharedStrings
 };

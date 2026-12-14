@@ -67,7 +67,7 @@ test('同批固定先拒付后通道；主体、发生额、匹配关系、回�
     ['channel_backfill', 'CH-2', '原值 （空） → 新值 2026-06-12；取值来源：拒付明细·BillDate']
   ]);
   assert.equal(repository.countExportableImportAnomalies(env.db, result.byType[T.CHANNEL].recordId), audit.length);
-  assert.equal(env.db.prepare("SELECT COUNT(*) AS n FROM temp.vcc_preprocess_backfills").get().n, 0, '导入结束清空预处理暂存');
+  assert.deepEqual(env.rows("SELECT name FROM temp.sqlite_master WHERE type = 'table'"), [], '导入结束后中转表与预处理临时表都已丢弃');
 });
 
 test('重导幂等：拒付与通道都全部跳过，不重复写匹配与回填', async (t) => {
@@ -257,6 +257,51 @@ const effectiveChannels = (env) => env.rows(`SELECT effective.idempotency_key AS
   .map((row) => [row.order_no, row.subject, row.amount, row.dispute].join('/'));
 const order = (渠道订单号, 主对账id, overrides = {}) => channelRow({ 渠道订单号, 主对账id, ...overrides });
 const EMPTY_AMOUNT = Object.freeze({ 结算币种: '', 结算金额: '', 实际到账金额: '' });
+
+test('重复的通道行只写一份匹配与回填：同批、跨表、再次导入都按实际写入的行计', async (t) => {
+  const env = environment(t);
+  const written = () => [
+    env.rows('SELECT channel_order_no, main_recon_id, sheet_name, source_row FROM vcc_fin_op_channel_dispute_matches ORDER BY id').map((row) => Object.values(row).join('/')),
+    env.rows('SELECT idempotency_key, field_name, sheet_name, source_row FROM vcc_fin_op_channel_corrections ORDER BY id').map((row) => Object.values(row).join('/'))
+  ];
+  const summary = (record) => [...counts(record), record.preprocess.matchedRowCount, record.preprocess.fallbackRowCount, record.preprocess.backfilledRowCount];
+  const matched = order('CH-1', 'R-1', EMPTY_AMOUNT);
+  const first = await importSheets(env, [
+    dispute([disputeRow()]), channel([matched, matched, order('CH-2', 'X', EMPTY_AMOUNT)]), channel([matched], '通道二')
+  ]);
+  const expected = [['CH-1/R-1/通道/2'],
+    ['CH-1/结算币种/通道/2', 'CH-1/实际到账金额/通道/2', 'CH-1/结算金额/通道/2', 'CH-2/结算币种/通道/4', 'CH-2/实际到账金额/通道/4']];
+  assert.deepEqual(summary(first.byType[T.CHANNEL]), ['success_with_skips', 4, 2, 2, 0, 0, 1, 1, 2]);
+  assert.deepEqual(written(), expected);
+
+  const again = await importSheets(env, [channel([matched, order('CH-3', 'X', EMPTY_AMOUNT), order('CH-4', 'X', { 借贷方向: '', ...EMPTY_AMOUNT })])]);
+  assert.deepEqual(summary(again.byType[T.CHANNEL]), ['success_with_skips', 3, 1, 1, 1, 0, 0, 1, 1], '跳过与过滤的行算好了回填，但不计入摘要');
+  assert.deepEqual(written(), [expected[0], [...expected[1], 'CH-3/结算币种/通道/3', 'CH-3/实际到账金额/通道/3']]);
+});
+
+test('读取途中内存不足停止整次导入：读拒付时两类都不写入，读通道时保留已入库的拒付；临时表都已丢弃，可以重新导入', async (t) => {
+  const sheets = [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([channelRow({ 结算金额: '', 实际到账金额: '' })])];
+  let total = 0;
+  const probe = environment(t);
+  await importSheets(probe, sheets, { checkMemory: () => { total += 1; } });
+  const stoppedWhile = { [T.DISPUTE]: 0, [T.CHANNEL]: 0 };
+  for (let at = 1; at <= total; at += 1) {
+    const env = environment(t);
+    const pressure = Object.assign(new Error('系统可用内存已降至安全余量以下'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' });
+    let calls = 0;
+    await assert.rejects(importSheets(env, sheets, { checkMemory: () => { calls += 1; if (calls === at) throw pressure; } }),
+      { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' }, `第 ${at} 次检查`);
+    assert.equal(calls, at, '停止后不再读取其他原表');
+    const disputes = env.count('vcc_fin_op_dispute_rows');
+    stoppedWhile[disputes ? T.CHANNEL : T.DISPUTE] += 1;
+    assert.ok([0, 2].includes(disputes), '拒付明细整组写入或整组不写入');
+    assert.deepEqual(['vcc_fin_op_effective_rows', 'vcc_fin_op_channel_dispute_matches', 'vcc_fin_op_channel_corrections'].map(env.count), [0, 0, 0]);
+    assert.deepEqual(env.rows("SELECT name FROM temp.sqlite_master WHERE type = 'table'"), []);
+    const retried = await importSheets(env, sheets);
+    assert.deepEqual([retried.byType[T.DISPUTE].status, retried.byType[T.CHANNEL].insertedCount], [disputes ? 'all_skipped' : 'success', 1]);
+  }
+  assert.ok(stoppedWhile[T.DISPUTE] > 2 && stoppedWhile[T.CHANNEL] > 1, JSON.stringify(stoppedWhile));
+});
 
 test('幂等冲突的行不占用拒付：同批真正对应的通道行照常入库，与行序无关', async (t) => {
   for (const reversed of [false, true]) {

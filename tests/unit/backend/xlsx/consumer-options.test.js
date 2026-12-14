@@ -19,7 +19,7 @@ function temporary(t, prefix) {
   return root;
 }
 function snapshot(provider) {
-  return Object.fromEntries(['memoryBudgetBytes', 'lruMaxEntries', 'cacheMaxBytes', 'strictClose',
+  return Object.fromEntries(['memoryBudgetBytes', 'lruMaxEntries', 'cacheMaxBytes', 'directReadCacheBytes', 'strictClose',
     'preserveOnClose', 'tempRoot'].map((key) => [key, provider[key]]));
 }
 function assertEffective(actual, expected) {
@@ -131,7 +131,7 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
           assertEffective(snapshot(workbook.sharedStrings), {
             memoryBudgetBytes: options.sstMemoryBudgetBytes === '1024' ? 1024 : 64 * MiB,
             lruMaxEntries: options.sstLruMaxEntries === '3' ? 3 : 8192,
-            cacheMaxBytes: undefined, strictClose: false, preserveOnClose: preserves, tempRoot
+            cacheMaxBytes: undefined, directReadCacheBytes: undefined, strictClose: false, preserveOnClose: preserves, tempRoot
           });
           assert.equal(workbook.sharedStrings.get(0), '表头');
           assert.equal(fs.existsSync(tempRoot), false, '未落盘不创建目录');
@@ -176,9 +176,12 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
       const calls = richCalls.slice(callBefore).filter((entry) => entry.caller.includes(consumer));
       assert.ok(calls.length > 0, `${consumer} 真实路径已调用`);
       const isReview = consumer === 'review-export-plan.js';
+      // v3.2.29：只有预检与正式导入启用随机读缓存，导出与校验仍按原来的方式读取。
+      const directReadCacheBytes = ['workbook-import-plan.js', 'system-op-importer.js'].includes(consumer) ? 32 * MiB : undefined;
       for (const call of calls) {
         assert.equal(Object.hasOwn(call.options, 'cacheMaxBytes'), isReview, `${consumer} cache 显式性`);
         assert.equal(call.options.cacheMaxBytes, isReview ? 64 * MiB : undefined);
+        assert.equal(call.options.directReadCacheBytes, directReadCacheBytes, `${consumer} 随机读缓存`);
         assert.equal(Object.hasOwn(call.options, 'cancelToken'), consumer !== 'vcc-financial-op-dataset-writer.js');
       }
       const opened = observations.slice(before).filter((entry) => entry.caller.includes(consumer));
@@ -189,7 +192,7 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
       assert.ok(entries.length > 0);
       for (const entry of entries) {
         assertEffective(entry.effective, { memoryBudgetBytes: 64 * MiB, lruMaxEntries: 8192,
-          cacheMaxBytes: isReview ? 64 * MiB : undefined, strictClose: true, preserveOnClose: false });
+          cacheMaxBytes: isReview ? 64 * MiB : undefined, directReadCacheBytes, strictClose: true, preserveOnClose: false });
         assert.match(path.basename(entry.effective.tempRoot), /^rich-xlsx-sst-/);
         assert.equal(path.dirname(entry.effective.tempRoot), os.tmpdir());
       }

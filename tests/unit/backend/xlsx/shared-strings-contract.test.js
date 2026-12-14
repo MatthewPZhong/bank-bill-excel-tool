@@ -381,6 +381,147 @@ for (const limits of [{ lruMaxEntries: 7 }, { lruMaxEntries: 50, cacheMaxBytes: 
   });
 }
 
+// ---- v3.2.29：随机读缓存（directReadCacheBytes），逐行读表时反复出现的旧值不再每行读盘 ----
+
+const directCharge = (value) => Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2) + 64;
+
+test('随机读缓存的参数校验；不指定时仍用原缓存', async (t) => {
+  for (const options of [{ directReadCacheBytes: '32' }, { directReadCacheBytes: null }, { directReadCacheBytes: 0 },
+    { directReadCacheBytes: 1 }, { directReadCacheBytes: 1024, cacheMaxBytes: 1024 }]) {
+    assert.throws(() => new current.AdaptiveSharedStringsProvider(options), TypeError, JSON.stringify(options));
+  }
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1 });
+  assert.equal(provider.directReadCacheBytes, undefined);
+  for (const value of ['甲', '乙', '丙']) provider.append(value);
+  assert.equal(provider.get(2), '丙');
+  assert.deepEqual([provider.cache.size, provider.recentDirect.size, provider.olderDirect.size], [1, 0, 0]);
+  await provider.close();
+});
+
+for (const directReadCacheBytes of [2, 600, 20000, 64 * 1024 * 1024]) {
+  test(`随机读缓存各种容量下读取结果与原文一致，缓存字节不超过上限 ${directReadCacheBytes}`, async (t) => {
+    const tempRoot = fixture(t), next = random(77);
+    const values = mixedValues(5000, 1213);
+    const provider = new current.AdaptiveSharedStringsProvider({ tempRoot, memoryBudgetBytes: 1, directReadCacheBytes });
+    const cached = () => [...provider.recentDirect.values(), ...provider.olderDirect.values()];
+    values.forEach((value, index) => {
+      provider.append(value);
+      if (index % 37 === 0) assert.equal(provider.get(index), value);
+      if (index % 53 === 0) {
+        const earlier = Math.floor(next() * (index + 1));
+        assert.equal(provider.get(earlier), values[earlier]);
+      }
+    });
+    for (let round = 0; round < 20000; round += 1) {
+      const index = next() < 0.7 ? Math.floor(next() * 40) : Math.floor(next() * values.length);
+      assert.equal(provider.get(index), values[index], `随机读取 ${index}`);
+      if (round % 100 === 0) {
+        for (let step = 1; step <= 40 && index + step < values.length; step += 1) {
+          assert.equal(provider.get(index + step), values[index + step]);
+        }
+      }
+      if (round % 500 === 0) {
+        assert.ok(provider.recentDirectBytes + provider.olderDirectBytes <= directReadCacheBytes);
+        assert.equal([...provider.recentDirect.values()].reduce((sum, value) => sum + directCharge(value), 0), provider.recentDirectBytes);
+      }
+    }
+    assert.ok(provider.peakCacheBytes <= directReadCacheBytes);
+    assert.equal(provider.cache.size, 0, '开启后不再写原缓存');
+    assert.ok(cached().every((value) => directCharge(value) <= directReadCacheBytes / 2), '超过一代容量的单条不入缓存');
+    assert.equal(provider.get(values.length), undefined);
+    await provider.close();
+    assert.deepEqual([provider.recentDirect.size, provider.olderDirect.size], [0, 0]);
+    assert.equal(fs.existsSync(tempRoot), false);
+  });
+}
+
+test('逐行读表：顺序出现的新值不占缓存，反复出现的旧值只在首次回读时读盘', async (t) => {
+  const rows = 4000, repeated = 300;
+  // 前 repeated 条是反复出现的旧值，其后每行追加 5 个只出现一次的新值；原缓存只有 1024 条，会被新值挤掉旧值。
+  const values = [];
+  for (let index = 0; index < repeated; index += 1) values.push(`通道-${index}`);
+  for (let row = 0; row < rows; row += 1) for (let column = 0; column < 5; column += 1) values.push(`订单-${row}-${column}`);
+  const readRows = (provider) => {
+    const next = random(9);
+    for (let row = 0; row < rows; row += 1) {
+      for (let column = 0; column < 5; column += 1) {
+        const fresh = repeated + row * 5 + column, old = Math.floor(next() * repeated);
+        assert.equal(provider.get(fresh), values[fresh]);
+        assert.equal(provider.get(old), values[old]);
+      }
+    }
+  };
+  const open = (options) => {
+    const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 1024, ...options });
+    for (const value of values) provider.append(value);
+    return provider;
+  };
+  const before = open({});
+  readRows(before);
+  const after = open({ directReadCacheBytes: 1024 * 1024 });
+  const reads = countSync(t, 'readSync');
+  readRows(after);
+  assert.equal(after.diskReads, reads.calls, '读盘统计与实际 readSync 次数一致');
+  // 开头旧值多数还没进缓存，新值与旧值的直读交替出现，顺序窗口要晚几行才建立：容许少量新值走直读。
+  assert.ok(after.recentDirect.size <= repeated + 60, `缓存条数 ${after.recentDirect.size}`);
+  // 旧值每条至多直读一次（两次读盘），其余是顺序窗口的预读。
+  assert.ok(after.diskReads <= repeated * 2 + 200, `读盘 ${after.diskReads} 次`);
+  assert.ok(before.diskReads > after.diskReads * 5, `原缓存读盘 ${before.diskReads} 次`);
+  await before.close();
+  await after.close();
+});
+
+test('只取部分列：每隔几条取一条仍按顺序预读；从头再读一遍时重新建立预读', async (t) => {
+  const rows = 6000, width = 9, repeated = 200;
+  const values = Array.from({ length: repeated }, (_, index) => `旧值-${index}`);
+  for (let row = 0; row < rows; row += 1) for (let column = 0; column < width; column += 1) values.push(`新值-${row}-${column}`);
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, directReadCacheBytes: 1024 * 1024 });
+  for (const value of values) provider.append(value);
+  const next = random(31);
+  // 每行只取一个新值（其余列不读），并回头取两个旧值；两个旧值常常挨得很近。
+  const readColumn = (column) => {
+    const before = provider.diskReads;
+    for (let row = 0; row < rows; row += 1) {
+      const fresh = repeated + row * width + column, old = Math.floor(next() * repeated);
+      assert.equal(provider.get(fresh), values[fresh]);
+      assert.equal(provider.get(old), values[old]);
+      assert.equal(provider.get((old + 3) % repeated), values[(old + 3) % repeated]);
+    }
+    return provider.diskReads - before;
+  };
+  const first = readColumn(2);
+  assert.ok(first <= repeated * 2 + 200, `首遍读盘 ${first} 次`);
+  const second = readColumn(7);
+  assert.ok(second <= 400, `从头再读一遍读盘 ${second} 次`);
+  await provider.close();
+});
+
+test('随机读缓存整代轮换：仍在使用的旧值搬回当前代，不再使用的随上一代丢弃', async (t) => {
+  const values = Array.from({ length: 400 }, (_, index) => `值${String(index).padStart(4, '0')}`);
+  const one = directCharge(values[0]);
+  const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, directReadCacheBytes: one * 8 });
+  for (const value of values) provider.append(value);
+  // 倒着隔条读取，避免形成顺序预读：每代容纳 4 条。
+  const visit = (index) => assert.equal(provider.get(index), values[index]);
+  [399, 396, 393, 390].forEach(visit);
+  assert.deepEqual([...provider.recentDirect.keys()], [399, 396, 393, 390]);
+  visit(387);
+  assert.deepEqual([[...provider.olderDirect.keys()], [...provider.recentDirect.keys()]], [[399, 396, 393, 390], [387]]);
+  const reads = provider.diskReads;
+  visit(399);
+  assert.equal(provider.diskReads, reads, '上一代命中不读盘');
+  [384, 381].forEach(visit);
+  assert.deepEqual([...provider.recentDirect.keys()], [387, 399, 384, 381]);
+  visit(378);
+  assert.deepEqual([[...provider.olderDirect.keys()], [...provider.recentDirect.keys()]], [[387, 399, 384, 381], [378]]);
+  const again = provider.diskReads;
+  visit(399);
+  assert.equal(provider.diskReads, again);
+  visit(396);
+  assert.equal(provider.diskReads, again + 2, '随上一代丢弃的值重新直读');
+  await provider.close();
+});
+
 test('发生过淘汰后连续命中不长期持有淘汰迭代器，随后的淘汰仍按最近最少使用进行', async (t) => {
   const provider = new current.AdaptiveSharedStringsProvider({ tempRoot: fixture(t), memoryBudgetBytes: 1, lruMaxEntries: 4 });
   for (let index = 0; index < 12; index += 1) provider.append(`值${index}`);
@@ -610,6 +751,27 @@ test('经载入函数打开工作簿：写盘失败在打开阶段报出并清�
   assert.equal(fs.existsSync(tempRoot), false);
 });
 
+test('载入途中执行期检查主动中止时原样透出，不当作 XML 无效，并清理私有目录（B231）', async (t) => {
+  const XLSX = require('xlsx');
+  const { openRichWorkbook } = require('../../../../src/backend/xlsx/rich-workbook');
+  const tempRoot = fixture(t), file = path.join(path.dirname(tempRoot), 'source.xlsx');
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(Array.from({ length: 20000 }, (_, index) => [`第${index}行`])), '数据');
+  XLSX.writeFile(book, file, { bookSST: true });
+  for (const passes of [0, 2]) {
+    const aborted = Object.assign(new Error('系统可用内存已降至安全余量以下'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' });
+    let checks = 0;
+    const cancelToken = { get cancelled() { checks += 1; if (checks > passes) throw aborted; return false; } };
+    await assert.rejects(openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1, cancelToken }), (error) => error === aborted);
+    assert.equal(checks, passes + 1, '中止后不再继续检查');
+    assert.equal(fs.existsSync(tempRoot), false);
+  }
+  // 主动取消仍是原来的取消错误。
+  await assert.rejects(openRichWorkbook(file, { sstTempRoot: tempRoot, memoryBudgetBytes: 1, cancelToken: { cancelled: true } }),
+    (error) => error.code === 'TOOLBOX_XLSX_CANCELLED' && /读取已取消/.test(error.message));
+  assert.equal(fs.existsSync(tempRoot), false);
+});
+
 // 落盘文件被外部改动时，报错与逐条读取时相同；顺序（预读窗口）与单条直读两条路径都要覆盖。
 const CORRUPTIONS = [
   ['索引偏移为 0', /sst\.idx offset 非法/, (p) => fs.writeSync(p.idxFd, Buffer.alloc(8), 0, 8, 5 * 12)],
@@ -680,4 +842,36 @@ test('写盘失败在写出缓冲的时点以原错误类型报出；保留模�
     await assert.rejects(preserved.close(), (error) => error === failure);
     assert.equal(preserved.binFd, null);
   }
+});
+
+test('另一个线程只读打开已落盘的共享字符串：逐值相同，不能写入，关闭不删文件；内存模式没有可共用的文件', async (t) => {
+  const tempRoot = fixture(t);
+  const options = { memoryBudgetBytes: 64, lruMaxEntries: 8192, directReadCacheBytes: 4096 };
+  const owner = new current.AdaptiveSharedStringsProvider({ ...options, tempRoot });
+  owner.append('还在内存里');
+  assert.equal(owner.describeSpill(), null);
+  const values = ['还在内存里'];
+  for (let index = 1; index < 3000; index += 1) {
+    values.push(index % 7 === 0 ? '' : `值${index}${'长'.repeat(index % 40)}`);
+    owner.append(values[index]);
+  }
+  // 写缓冲里还有没写出的记录：取得位置之前必须全部写出。
+  const spill = structuredClone(owner.describeSpill());
+  assert.equal(spill.count, values.length);
+  const readers = [current.openSpilledSharedStrings(spill, options), current.openSpilledSharedStrings(spill)];
+  for (const reader of readers) {
+    for (let index = 0; index < values.length; index += 1) assert.equal(reader.get(index), values[index]);
+    for (let index = values.length - 1; index >= 0; index -= 13) assert.equal(reader.get(index), values[index]);
+    assert.equal(reader.get(values.length), undefined);
+    assert.throws(() => reader.append('不能写'), current.PositionSharedStringsError);
+    await reader.close();
+    assert.throws(() => reader.get(0), current.PositionSharedStringsError);
+  }
+  assert.equal(owner.get(2999), values[2999], '只读方关闭后，文件仍归原实例使用');
+  fs.truncateSync(spill.idxPath, spill.count * current.INDEX_RECORD_BYTES - 1);
+  assert.throws(() => current.openSpilledSharedStrings(spill), /不完整/);
+  await owner.close();
+  assert.equal(fs.existsSync(tempRoot), false);
+  assert.throws(() => owner.describeSpill(), current.PositionSharedStringsError);
+  assert.throws(() => current.openSpilledSharedStrings(spill), { code: 'ENOENT' });
 });

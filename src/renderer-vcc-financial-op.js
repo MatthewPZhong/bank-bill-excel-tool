@@ -92,7 +92,24 @@
       const label = SOURCE_LABELS[progress.sourceType] || '原表';
       const rows = formatInteger(progress.rows);
       const location = [progress.fileName || progress.sourceFile, progress.sheetName].filter(Boolean).join(' / ');
-      if (progress.phase === 'preflight') return { message: `正在预检 ${location || '工作簿'}：${rows} 行`, tone: 'info' };
+      if (progress.phase === 'waiting') {
+        const waited = Number.isFinite(progress.waitedMs) && Number.isFinite(progress.maxWaitMs)
+          ? `（已等待 ${formatInteger(Math.floor(progress.waitedMs / 1000))} 秒，满 ${formatInteger(progress.maxWaitMs / 1000)} 秒后直接开始）` : '';
+        return { message: `正在等待其他后台任务结束或内存空出${waited}…`, tone: 'info' };
+      }
+      // 多个文件同时预检时只报合计：逐个文件的行数会来回跳。
+      if (progress.phase === 'preflight' && Number.isSafeInteger(progress.completedFiles)) {
+        const disputes = progress.disputeRows > 0 ? `，核对拒付明细 ${formatInteger(progress.disputeRows)} 行` : '';
+        return {
+          message: `正在预检：已完成 ${formatInteger(progress.completedFiles)}/${formatInteger(progress.fileCount)} 个文件，已读取 ${rows} 行${disputes}`,
+          tone: 'info'
+        };
+      }
+      if (progress.phase === 'preflight') {
+        const order = progress.fileCount > 1 ? `第 ${formatInteger(progress.fileIndex)}/${formatInteger(progress.fileCount)} 个文件 ` : '';
+        const doing = progress.stage === 'disputes' ? '正在核对拒付明细：' : '正在预检 ';
+        return { message: `${doing}${order}${location || '工作簿'}：${rows} 行`, tone: 'info' };
+      }
       if (progress.phase === 'summarizing') return {
         message: `正在汇总导入结果：${formatInteger(progress.physicalFileCount)} 个文件，${formatInteger(progress.businessSheetCount)} 张业务 Sheet，读取 ${rows} 行`, tone: 'info'
       };

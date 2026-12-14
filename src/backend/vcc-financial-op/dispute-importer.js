@@ -2,9 +2,11 @@
 
 const { SOURCE_TYPES, SOURCE_LABELS } = require('./definitions');
 const { normalizeYearMonth } = require('./row-mapper');
-const { IMPORT_CANCELLED_CODE, throwIfCancelled } = require('./detail-importer');
+const { createOpeningToken, stopsWholeImport, throwIfCancelled } = require('./detail-importer');
 const { mapDisputeRow } = require('./dispute-rows');
 const { streamDetailRows, openWorkbookSheets } = require('./workbook-reader');
+const { sheetReaderOptions } = require('./reader-budgets');
+const { measureStage, measureStageSync } = require('./import-metrics');
 const { attachSourceIdentity, assertSourceFileMatchesSync, sourceIdentityFromError } = require('./source-lineage');
 const repository = require('../vcc-financial-op-db/repository');
 const {
@@ -16,15 +18,22 @@ const {
 const LABEL = SOURCE_LABELS[SOURCE_TYPES.DISPUTE];
 const MAX_MESSAGE_ROWS = 20;
 
-async function readDisputeRows({ files, targetMonth, recordId, onProgress, shouldCancel }) {
+async function readDisputeRows({
+  files, targetMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
+}) {
   const rows = [];
+  const openingToken = createOpeningToken({ shouldCancel, checkMemory });
   for (const file of files) {
     throwIfCancelled(shouldCancel);
     let workbook;
     try {
-      workbook = await openWorkbookSheets(file.filePath);
+      workbook = await measureStage(metrics, 'open', () => (
+        openWorkbookSheets(file.filePath, { ...sheetReaderOptions(readerBudgets), cancelToken: openingToken })
+      ));
+      metrics?.add('files', 1);
+      metrics?.add('sourceBytes', file.sizeBytes);
       for (const sheet of file.sheets || [file]) {
-        const result = await streamDetailRows(file.filePath, SOURCE_TYPES.DISPUTE, {
+        const result = await measureStage(metrics, 'read', () => streamDetailRows(file.filePath, SOURCE_TYPES.DISPUTE, {
           workbook,
           sheetName: sheet.sheetName,
           sheetIndex: sheet.sheetIndex,
@@ -32,6 +41,7 @@ async function readDisputeRows({ files, targetMonth, recordId, onProgress, shoul
           sourceHeaders: sheet.sourceHeaders,
           onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType, cellTypeOf }) => {
             throwIfCancelled(shouldCancel);
+            if (checkMemory) checkMemory();
             rows.push({
               ...mapDisputeRow({
                 values, keyCellType, cellTypeOf, sheetName, sourceRow: rowR, sourceFile: file.fileName || sourceFile
@@ -46,7 +56,9 @@ async function readDisputeRows({ files, targetMonth, recordId, onProgress, shoul
               sourceFile: file.fileName || progress.sourceFile, sheetName: progress.sheetName, rows: rows.length
             });
           }
-        });
+        }));
+        metrics?.add('sheets', 1);
+        metrics?.add('rows', result.rowCount);
         if (result.rowCount === 0) {
           throw Object.assign(new Error(`${result.sourceFile} / ${sheet.sheetName || result.sheetName}：${LABEL}没有数据行`), {
             code: 'empty-source-shard'
@@ -56,12 +68,17 @@ async function readDisputeRows({ files, targetMonth, recordId, onProgress, shoul
     } catch (error) {
       throw attachSourceIdentity(error, file);
     } finally {
-      if (workbook) await workbook.close();
+      if (workbook) {
+        metrics?.addSharedStrings(workbook.sharedStrings);
+        await workbook.close();
+      }
     }
     // 首次登记的 SHA-256 与实际解析必须是同一份内容。
-    assertSourceFileMatchesSync(file);
+    await measureStage(metrics, 'hash', () => assertSourceFileMatchesSync(file));
   }
   throwIfCancelled(shouldCancel);
+  // 最后一次检查内存：之后写正式表，不再因内存中止。
+  if (checkMemory) checkMemory();
   return rows.map((row) => ({ ...row, targetMonth }));
 }
 
@@ -186,7 +203,8 @@ function writeDisputeRows(db, { recordId, targetMonth, rows }) {
 
 // 整组成功或整组不入库：月约 2 万行，读入内存后在单个事务里一次写入。
 async function importDisputeGroup({
-  db, targetMonth, files, recordId, onProgress, shouldCancel
+  db, targetMonth, files, recordId, onProgress, shouldCancel,
+  readerBudgets = undefined, checkMemory = null, metrics = null
 }) {
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) throw new Error(`导入账期格式无效：${targetMonth}`);
@@ -194,7 +212,9 @@ async function importDisputeGroup({
   let rows;
   let failure = null;
   try {
-    rows = await readDisputeRows({ files, targetMonth: normalizedMonth, recordId, onProgress, shouldCancel });
+    rows = await readDisputeRows({
+      files, targetMonth: normalizedMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
+    });
   } catch (error) { failure = error; }
   if (!failure && typeof onProgress === 'function') {
     onProgress({ phase: 'committing', recordId, sourceType: SOURCE_TYPES.DISPUTE, rows: rows.length });
@@ -205,14 +225,15 @@ async function importDisputeGroup({
       repository.addFileFailureAnomaly(db, recordId, { ...sourceIdentityFromError(failure), message: failure.message });
       repository.finishImportRecord(db, recordId, { status: 'failed_validation', errorMessage: failure.message });
     } else {
-      writeDisputeRows(db, { recordId, targetMonth: normalizedMonth, rows });
+      measureStageSync(metrics, 'write', () => writeDisputeRows(db, { recordId, targetMonth: normalizedMonth, rows }));
     }
     db.exec('COMMIT');
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 保留主错误 */ }
     throw error;
   }
-  if (failure && failure.code === IMPORT_CANCELLED_CODE) throw failure;
+  // 取消与内存不足停止整次导入，其余读取错误只把拒付明细记为失败（通道明细随后由门禁拦下）。
+  if (stopsWholeImport(failure)) throw failure;
 }
 
 module.exports = { classifyDisputeRows, importDisputeGroup };

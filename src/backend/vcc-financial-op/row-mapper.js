@@ -396,6 +396,7 @@ function mapDetailRow(input) {
   return failRow(row, 'format_error', '', `不支持的原表类型：${row.sourceType}`);
 }
 
+// 中转行各列的取值，次序见 repository 的 STAGING_ROW_INSERT_SQL；整行原文（rawJson）另存，不在其中。
 function mappedRowToInsertParams(recordId, row) {
   return [
     recordId,
@@ -423,7 +424,6 @@ function mappedRowToInsertParams(recordId, row) {
     row.sourceFile,
     row.sheetName,
     row.sourceRow,
-    row.rawJson,
     row.disposition,
     row.validationField,
     row.validationMessage
