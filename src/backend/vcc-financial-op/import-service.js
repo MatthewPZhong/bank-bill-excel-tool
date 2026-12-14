@@ -328,7 +328,8 @@ async function importFiles({
       recordIds.clear();
       throw error;
     }
-    repository.ensureImportStagingScratch(db);
+    // 百万行的临时数据放在文件里，不占用 worker 内存；明细导入在此基础上建自己的中转区。
+    db.exec('PRAGMA temp_store = FILE');
     for (const [sourceType, sourceFiles] of grouped) {
       throwIfCancelled(shouldCancel);
       if (DETAIL_SOURCE_TYPES.has(sourceType)) {

@@ -19,7 +19,12 @@ const STAGE_LABELS = Object.freeze({
   scan: '识别表头',
   corrections: '补录检查',
   read: '读取与暂存',
-  promote: '去重与写入正式表',
+  index: '暂存建索引',
+  dedupe: '去重与冲突判定',
+  write: '写入正式表',
+  commit: '提交',
+  cleanup: '清理暂存',
+  promote: '系统财务OP写入',
   checkpoint: '日志截断'
 });
 const ADMISSION_REASONS = Object.freeze({

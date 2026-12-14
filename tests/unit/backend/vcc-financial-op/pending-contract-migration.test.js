@@ -64,6 +64,13 @@ function frozenPendingV2Hash(rawValues, rawContractVersion) {
     .digest('hex');
 }
 
+// 把一行写入中转区并走正式导入的判定与写入。
+function promoteSingleRow(db, recordId, sourceId, mapped) {
+  repository.prepareImportStaging(db);
+  repository.createStagingRowWriter(db)(sourceId, mappedRowToInsertParams(recordId, mapped), mapped.rawJson);
+  return classifyAndPromote(db, recordId, '2026-06', SOURCE_TYPES.PENDING, { rawCount: 1 });
+}
+
 function seedRecord(db, batchId = 'legacy-batch') {
   repository.createImportBatch(db, { id: batchId, targetMonth: '2026-06', fileCount: 1 });
   return repository.createImportRecord(db, {
@@ -138,15 +145,7 @@ test('历史 48 列 Pending 保留 raw_json，迁为 v2 hash 后可被 46 列精
     keyCellType: 's'
   });
   assert.equal(mapped.hashVersion, 3);
-  const replayParams = mappedRowToInsertParams(replayRecordId, mapped);
-  db.prepare(repository.STAGING_ROW_INSERT_SQL)
-    .run(replayParams[0], replaySourceId, ...replayParams.slice(1));
-  const replay = classifyAndPromote(
-    db,
-    replayRecordId,
-    '2026-06',
-    SOURCE_TYPES.PENDING
-  );
+  const replay = promoteSingleRow(db, replayRecordId, replaySourceId, mapped);
   assert.equal(replay.status, 'all_skipped');
   assert.equal(replay.skippedCount, 1);
   assert.equal(db.prepare(`
@@ -231,9 +230,7 @@ test('3.1.12 新导入 Pending CNH 写 hash v3，后续启动不降级或重算'
     sourceRow: 2,
     keyCellType: 's'
   });
-  const params = mappedRowToInsertParams(recordId, mapped);
-  db.prepare(repository.STAGING_ROW_INSERT_SQL).run(params[0], sourceId, ...params.slice(1));
-  const imported = classifyAndPromote(db, recordId, '2026-06', SOURCE_TYPES.PENDING);
+  const imported = promoteSingleRow(db, recordId, sourceId, mapped);
   assert.equal(imported.insertedCount, 1);
   const before = db.prepare(`
     SELECT content_hash, hash_version, pending_currency, flow_currency, raw_json

@@ -28,17 +28,22 @@ function createImportMetrics({ now = () => performance.now(), memoryUsage = () =
     peakRssBytes = Math.max(peakRssBytes, count(usage.rss));
   }
 
+  function record(stage, from) {
+    stages.set(stage, (stages.get(stage) || 0) + (now() - from));
+    sampleMemory();
+  }
+
   return Object.freeze({
     sampleMemory,
     // 累计一个阶段的耗时；阶段名由调用方以字面量给出。
     async measure(stage, work) {
       const from = now();
-      try {
-        return await work();
-      } finally {
-        stages.set(stage, (stages.get(stage) || 0) + (now() - from));
-        sampleMemory();
-      }
+      try { return await work(); } finally { record(stage, from); }
+    },
+    // 同步的一步，例如数据库事务中途不能让出执行的语句。
+    measureSync(stage, work) {
+      const from = now();
+      try { return work(); } finally { record(stage, from); }
     },
     add(name, value) {
       if (!Object.hasOwn(counters, name)) throw new TypeError(`未知的导入统计项：${name}`);
@@ -70,6 +75,10 @@ function measureStage(metrics, stage, work) {
   return metrics ? metrics.measure(stage, work) : work();
 }
 
+function measureStageSync(metrics, stage, work) {
+  return metrics ? metrics.measureSync(stage, work) : work();
+}
+
 // 执行一个动作；无论成功、失败还是取消，结束时都回传一条性能诊断。post 是 Worker 的 postMessage。
 async function runMeasured(action, post, work) {
   const metrics = createImportMetrics();
@@ -97,4 +106,4 @@ function combineMetrics(diagnostics, { action, completed, threads, totalMs }) {
   });
 }
 
-module.exports = { PERFORMANCE_OPERATION, combineMetrics, createImportMetrics, measureStage, runMeasured };
+module.exports = { PERFORMANCE_OPERATION, combineMetrics, createImportMetrics, measureStage, measureStageSync, runMeasured };

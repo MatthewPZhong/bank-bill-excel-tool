@@ -24,10 +24,12 @@ const {
   getSourceDefinition
 } = require('../../../../src/backend/vcc-financial-op/definitions');
 const {
+  classifyAndPromote,
+  enlargeWriteCache,
   importDetailGroup,
   importDetailBatch
 } = require('../../../../src/backend/vcc-financial-op/detail-importer');
-const { mapDetailRow } = require('../../../../src/backend/vcc-financial-op/row-mapper');
+const { mapDetailRow, mappedRowToInsertParams } = require('../../../../src/backend/vcc-financial-op/row-mapper');
 const {
   importFiles,
   normalizeImportBatchId
@@ -1485,12 +1487,11 @@ test('TEMP 暂存随 worker 连接消失后，中断恢复保留检查点已持�
   const sourceId = repository.createImportSource(worker, recordId, {
     sourceOrdinal: 1, fileName: 'x.xlsx', sha256: 'a'.repeat(64), sizeBytes: 1
   });
-  repository.ensureImportStagingScratch(worker);
+  repository.prepareImportStaging(worker);
   const insert = worker.prepare(`
     INSERT INTO vcc_fin_op_import_staging_rows (
-      import_record_id, import_source_id, source_type, target_month, source_file, sheet_name, source_row,
-      raw_json, disposition, validation_field, validation_message
-    ) VALUES (?, ?, ?, '2026-06', 'x.xlsx', 'sheet1', ?, '[]', NULL, NULL, NULL)
+      import_record_id, import_source_id, source_type, target_month, source_file, sheet_name, source_row
+    ) VALUES (?, ?, ?, '2026-06', 'x.xlsx', 'sheet1', ?)
   `);
   for (const row of [2, 3, 4]) insert.run(recordId, sourceId, SOURCE_TYPES.RECHARGE, row);
   // 检查点：暂存行已提交到 TEMP 表，读取行数持久化到主库导入记录。
@@ -1740,20 +1741,25 @@ test('导入记录可导出异常数按账期批量统计与逐条口径一致',
   assert.deepEqual(recordIds.map((recordId) => batched.get(recordId)), [0, 2]);
 });
 
-test('导入暂存区 TEMP 表与主库中转表列定义一致', (t) => {
+test('导入暂存区 TEMP 表与主库中转表列定义一致，整行原文另存于一次性临时库', (t) => {
   const db = createDb();
   t.after(() => db.close());
-  assert.equal(repository.ensureImportStagingScratch(db), true);
-  assert.equal(repository.ensureImportStagingScratch(db), false);
+  repository.prepareImportStaging(db);
   const shape = (schema) => db.prepare(`PRAGMA ${schema}.table_info(vcc_fin_op_import_staging_rows)`).all()
     .map((column) => [column.name, column.type, column.notnull, column.dflt_value, column.pk]);
-  assert.deepEqual(shape('temp'), shape('main'));
-  const indexes = (schema) => db.prepare(`
-    SELECT name FROM ${schema}.sqlite_master
-    WHERE type = 'index' AND tbl_name = 'vcc_fin_op_import_staging_rows' AND sql IS NOT NULL
-    ORDER BY name
-  `).all().map((row) => row.name);
-  assert.deepEqual(indexes('temp'), indexes('main'));
+  assert.deepEqual(shape('temp'), shape('main').filter(([name]) => !['raw_json', 'created_at'].includes(name)));
+  db.prepare(`INSERT INTO ${repository.STAGING_RAW_TABLE} (id, raw_json) VALUES (1, '[]')`).run();
+  // 再次准备得到空的中转区；清理后本连接不留临时表与临时库，可以重复清理。
+  repository.prepareImportStaging(db);
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${repository.STAGING_RAW_TABLE}`).get().n, 0);
+  repository.discardImportStaging(db);
+  repository.discardImportStaging(db);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM temp.sqlite_master WHERE name LIKE '%staging%'").get().n, 0);
+  assert.deepEqual(db.prepare('PRAGMA database_list').all().map((row) => row.name).filter((name) => name !== 'temp'), ['main']);
+  db.exec('BEGIN');
+  assert.throws(() => repository.prepareImportStaging(db), /事务外/);
+  assert.throws(() => repository.discardImportStaging(db), /事务外/);
+  db.exec('ROLLBACK');
 });
 
 test('生产导入的中转行只写入连接级 TEMP 暂存区，不进入主库', async (t) => {
@@ -1765,21 +1771,154 @@ test('生产导入的中转行只写入连接级 TEMP 暂存区，不进入主�
     rechargeRow({ 订单号: 'scratch-2' })
   ]);
   const files = [fileEntry(recharge, SOURCE_TYPES.RECHARGE)];
+  const staged = [];
   const result = await importFiles({
     db,
     batchId: 'scratch-staging',
     targetMonth: '2026-06',
     files,
-    archiveHandoffFiles: await archiveHandoffForFiles(files, 'scratch-staging')
+    archiveHandoffFiles: await archiveHandoffForFiles(files, 'scratch-staging'),
+    onProgress: ({ phase }) => {
+      if (phase !== 'committing') return;
+      staged.push([
+        db.prepare('SELECT COUNT(*) AS n FROM temp.vcc_fin_op_import_staging_rows').get().n,
+        db.prepare(`SELECT COUNT(*) AS n FROM ${repository.STAGING_RAW_TABLE}`).get().n,
+        db.prepare('SELECT COUNT(*) AS n FROM main.vcc_fin_op_import_staging_rows').get().n
+      ]);
+    }
   });
   assert.equal(result.status, 'success');
+  assert.deepEqual(staged, [[2, 2, 0]], '两行中转数据与原文都在临时区，主库中转表为空');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 2);
-  const tempSequence = db.prepare(`
-    SELECT seq FROM temp.sqlite_sequence WHERE name = 'vcc_fin_op_import_staging_rows'
-  `).get();
-  assert.equal(Number(tempSequence.seq), 2, '两行中转数据写入了 TEMP 暂存区');
   assert.equal(db.prepare(`
     SELECT COUNT(*) AS n FROM main.sqlite_sequence WHERE name = 'vcc_fin_op_import_staging_rows'
   `).get().n, 0, '主库中转表从未写入');
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM temp.vcc_fin_op_import_staging_rows').get().n, 0);
+  assert.deepEqual(db.prepare('PRAGMA database_list').all().map((row) => row.name).filter((name) => name !== 'temp'), ['main']);
+});
+
+test('乱序业务键：重复只留最早一行，冲突整键过滤，有效行按读取顺序入库，去向与读取行数守恒', async (t) => {
+  for (const slim of [false, true]) {
+    const db = createDb();
+    t.after(() => db.close());
+    if (slim) replaceEmptyEffectiveRowsWithSlimSchema(db);
+    const dir = tempDir(t);
+    await importDetailBatch({
+      db, targetMonth: '2026-06', batchId: 'existing',
+      files: [fileEntry(writeSourceFile(dir, SOURCE_TYPES.RECHARGE, 'existing.xlsx', [
+        rechargeRow({ 订单号: 'old-same' }), rechargeRow({ 订单号: 'old-diff' })
+      ]), SOURCE_TYPES.RECHARGE)]
+    });
+    const result = await importDetailBatch({
+      db, targetMonth: '2026-06', batchId: 'mixed',
+      files: [fileEntry(writeSourceFile(dir, SOURCE_TYPES.RECHARGE, 'mixed.xlsx', [
+        rechargeRow({ 订单号: 'z' }),
+        rechargeRow({ 订单号: 'mixed', 我方到账金额: '坏金额' }),
+        rechargeRow({ 订单号: 'a' }),
+        rechargeRow({ 订单号: 'mixed', 我方到账金额: '1' }),
+        rechargeRow({ 订单号: 'z' }),
+        rechargeRow({ 订单号: 'old-same' }),
+        rechargeRow({ 订单号: 'm' }),
+        rechargeRow({ 订单号: 'old-diff', 我方到账金额: '9' }),
+        rechargeRow({ 订单号: 'mixed', 我方到账金额: '2' }),
+        rechargeRow({ 订单号: '' }),
+        rechargeRow({ 订单号: 'z' }),
+        rechargeRow({ 订单号: 'only-bad', 我方到账金额: '坏金额' }),
+        rechargeRow({ 订单号: 'only-bad' })
+      ]), SOURCE_TYPES.RECHARGE)]
+    });
+    const [record] = result.records;
+    assert.equal(record.status, 'success_with_skips');
+    assert.deepEqual([record.rawCount, record.insertedCount, record.skippedCount, record.conflictCount, record.invalidKeyCount, record.formatErrorCount, record.rolledBackCount],
+      [13, 4, 3, 3, 1, 2, 0]);
+    assert.deepEqual(db.prepare(`
+      SELECT idempotency_key, source_row FROM vcc_fin_op_effective_rows WHERE import_record_id = ? ORDER BY id
+    `).all(record.recordId).map((row) => [row.idempotency_key, row.source_row]), [['z', 2], ['a', 4], ['m', 8], ['only-bad', 14]]);
+    const conflicts = db.prepare(`
+      SELECT source_row, idempotency_key, diff_fields_json, incoming_content_hash <> existing_content_hash AS differs
+      FROM vcc_fin_op_import_anomalies WHERE import_record_id = ? AND category = 'idempotent_conflict' ORDER BY id
+    `).all(record.recordId).map((row) => ({ ...row }));
+    assert.deepEqual(conflicts, [
+      // 对端是同键中最早、内容不同的一行，格式异常的行也算。
+      { source_row: 5, idempotency_key: 'mixed', diff_fields_json: '["我方到账金额"]', differs: 1 },
+      { source_row: 9, idempotency_key: 'old-diff', diff_fields_json: slim ? '["业务内容"]' : '["我方到账金额"]', differs: 1 },
+      { source_row: 10, idempotency_key: 'mixed', diff_fields_json: '["我方到账金额"]', differs: 1 }
+    ]);
+  }
+});
+
+test('冲突行多于一批时逐批比对，每行都有对端与差异字段', async (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const rows = [];
+  for (let index = 0; index < 230; index += 1) {
+    rows.push(rechargeRow({ 订单号: `c-${index}`, 我方到账金额: '1' }), rechargeRow({ 订单号: `c-${index}`, 我方到账金额: '2' }));
+  }
+  const result = await importDetailBatch({
+    db, targetMonth: '2026-06',
+    files: [fileEntry(writeSourceFile(tempDir(t), SOURCE_TYPES.RECHARGE, 'conflicts.xlsx', rows), SOURCE_TYPES.RECHARGE)]
+  });
+  assert.equal(result.records[0].conflictCount, 460);
+  assert.equal(db.prepare(`
+    SELECT COUNT(*) AS n FROM vcc_fin_op_import_anomalies
+    WHERE category = 'idempotent_conflict' AND diff_fields_json = '["我方到账金额"]'
+      AND existing_content_hash IS NOT NULL AND existing_content_hash <> incoming_content_hash
+  `).get().n, 460);
+});
+
+function stageRechargeRows(db, batchId, rows) {
+  repository.createImportBatch(db, { id: batchId, targetMonth: '2026-06', fileCount: 1 });
+  const recordId = repository.createImportRecord(db, {
+    batchId, targetMonth: '2026-06', sourceType: SOURCE_TYPES.RECHARGE, sourceFiles: ['x.xlsx']
+  });
+  const sourceId = repository.createImportSource(db, recordId, { sourceOrdinal: 1, fileName: 'x.xlsx', sha256: 'a'.repeat(64), sizeBytes: 1 });
+  repository.prepareImportStaging(db);
+  const write = repository.createStagingRowWriter(db);
+  const { headers } = getSourceDefinition(SOURCE_TYPES.RECHARGE);
+  for (const [index, fields] of rows.entries()) {
+    const mapped = mapDetailRow({
+      sourceType: SOURCE_TYPES.RECHARGE, values: headers.map((header) => fields[header] ?? ''), targetMonth: '2026-06',
+      sourceFile: 'x.xlsx', sheetName: 'sheet1', sourceRow: index + 2, keyCellType: 's'
+    });
+    write(sourceId, mappedRowToInsertParams(recordId, mapped), mapped.rawJson);
+  }
+  return recordId;
+}
+
+test('行数不守恒时整组回滚，中转行保留到失败收口，读取行数全部有去向', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const recordId = stageRechargeRows(db, 'lost-row', [rechargeRow({ 订单号: 'a' }), rechargeRow({ 订单号: 'b' }), rechargeRow({ 订单号: '' })]);
+  db.prepare('UPDATE vcc_fin_op_import_records SET raw_count = 4 WHERE id = ?').run(recordId);
+  assert.throws(
+    () => classifyAndPromote(db, recordId, '2026-06', SOURCE_TYPES.RECHARGE, { rawCount: 4 }),
+    /行数不守恒：读取 4 行，去向合计 3 行/
+  );
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_datasets').get().n, 0);
+  repository.failImportBatch(db, 'lost-row', { message: '行数不守恒' });
+  const record = repository.getImportRecord(db, recordId);
+  assert.deepEqual([record.status, record.raw_count, record.invalid_key_count, record.rolled_back_count], ['failed_validation', 4, 1, 3]);
+});
+
+test('写正式表时按可用内存加大缓存，写完恢复；可用内存不多时保持原样', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const gib = 1024 ** 3;
+  const size = () => Number(db.prepare('PRAGMA main.cache_size').get().cache_size);
+  db.exec('PRAGMA main.cache_size = -65536');
+  const restore = enlargeWriteCache(db, 8 * gib);
+  assert.equal(size(), -512 * 1024);
+  restore();
+  assert.equal(size(), -65536);
+  enlargeWriteCache(db, 1.5 * gib)();
+  assert.equal(size(), -65536);
+  for (const available of [0, gib, 1.1 * gib]) {
+    enlargeWriteCache(db, available);
+    assert.equal(size(), -65536);
+  }
+  db.exec('PRAGMA main.cache_size = 2000');
+  const restorePages = enlargeWriteCache(db, 1.5 * gib);
+  assert.equal(size(), -256 * 1024);
+  restorePages();
+  assert.equal(size(), 2000);
 });

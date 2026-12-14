@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const os = require('node:os');
 const path = require('node:path');
 const {
   SOURCE_TYPES,
@@ -22,7 +23,7 @@ const {
   sourceIdentityFromError
 } = require('./source-lineage');
 const { sheetReaderOptions } = require('./reader-budgets');
-const { measureStage } = require('./import-metrics');
+const { measureStage, measureStageSync } = require('./import-metrics');
 const repository = require('../vcc-financial-op-db/repository');
 
 const DETAIL_SOURCE_TYPES = new Set([
@@ -36,6 +37,18 @@ const IMPORT_CANCELLED_CODE = 'vcc-import-cancelled';
 const IMPORT_STOP_CODES = new Set([IMPORT_CANCELLED_CODE, 'EXECUTION_MEMORY_LIMIT_EXCEEDED', 'EXECUTION_SYSTEM_MEMORY_PRESSURE']);
 const STAGING_COMMIT_INTERVAL = 50000;
 const MEMORY_SAMPLE_INTERVAL = 10000;
+const CONFLICT_BATCH_ROWS = 200;
+const GIB = 1024 ** 3;
+const WRITE_CACHE_MAX_BYTES = GIB / 2;
+// 有效行中取自中转行的列；旧存储契约（v1）的有效行还保存业务键原值、来源文件与整行原文。
+const EFFECTIVE_COLUMNS = `
+  source_type, idempotency_key, content_hash, hash_version, raw_contract_version,
+  target_month, subject, stat_currency, signed_amount,
+  business_department, counterparty_department, business_sub_type,
+  channel_name, mid, recon_type,
+  pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
+  import_record_id, import_source_id, sheet_name, source_row`;
+const LEGACY_EFFECTIVE_COLUMNS = `${EFFECTIVE_COLUMNS}, idempotency_key_raw, source_file, raw_json`;
 
 function throwIfCancelled(shouldCancel) {
   if (typeof shouldCancel !== 'function' || !shouldCancel()) return;
@@ -172,66 +185,37 @@ function hasEffectiveRawJson(db) {
     .some((row) => row.name === 'raw_json');
 }
 
-function updateConflictComparisons(db, recordId, sourceType) {
-  if (!hasEffectiveRawJson(db)) {
-    const conflictRows = db.prepare(`
-      SELECT id, idempotency_key, content_hash, raw_json, raw_contract_version,
-             subject, existing_effective_id
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND disposition = 'idempotent_conflict'
-      ORDER BY id
-    `).all(recordId);
-    const findPeer = db.prepare(`
-      SELECT id, raw_json, raw_contract_version, subject
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND idempotency_key = ? AND content_hash <> ?
-      ORDER BY id
-      LIMIT 1
-    `);
-    const update = db.prepare(`
+// 为冲突行记下对端与不同的字段。分批处理，冲突再多也不会整批读进内存。
+function updateConflictComparisons(db, sourceType) {
+  const effectiveHasRaw = hasEffectiveRawJson(db);
+  if (!effectiveHasRaw) {
+    // 有效行不保存原文，与已有有效行冲突时只能说明业务内容不同。
+    db.prepare(`
       UPDATE vcc_fin_op_import_staging_rows
-      SET comparison_import_row_id = ?, diff_fields_json = ?
-      WHERE id = ?
-    `);
-    for (const row of conflictRows) {
-      if (row.existing_effective_id !== null) {
-        update.run(null, '["业务内容"]', row.id);
-        continue;
-      }
-      const peer = findPeer.get(recordId, row.idempotency_key, row.content_hash);
-      update.run(
-        peer ? peer.id : null,
-        JSON.stringify(peer
-          ? diffFieldNames(
-              sourceType,
-              row.raw_json,
-              peer.raw_json,
-              row.subject,
-              peer.subject,
-              row.raw_contract_version,
-              peer.raw_contract_version
-            )
-          : ['业务内容']),
-        row.id
-      );
-    }
-    return;
+      SET diff_fields_json = '["业务内容"]'
+      WHERE disposition = 'idempotent_conflict' AND existing_effective_id IS NOT NULL
+    `).run();
   }
-  const conflictRows = db.prepare(`
-    SELECT i.id, i.idempotency_key, i.content_hash, i.raw_json, i.raw_contract_version, i.subject,
-           i.existing_effective_id, e.raw_json AS existing_raw_json,
-           e.raw_contract_version AS existing_raw_contract_version,
-           e.subject AS existing_subject
-    FROM vcc_fin_op_import_staging_rows i
-    LEFT JOIN vcc_fin_op_effective_rows e ON e.id = i.existing_effective_id
-    WHERE i.import_record_id = ? AND i.disposition = 'idempotent_conflict'
-    ORDER BY i.id
-  `).all(recordId);
+  const nextConflictRows = db.prepare(`
+    SELECT incoming.id, incoming.idempotency_key, incoming.content_hash, incoming.raw_contract_version,
+           incoming.subject, raw.raw_json,
+           ${effectiveHasRaw
+    ? 'effective.raw_json AS existing_raw_json, effective.raw_contract_version AS existing_raw_contract_version, effective.subject AS existing_subject'
+    : 'NULL AS existing_raw_json'}
+    FROM vcc_fin_op_import_staging_rows AS incoming
+    JOIN ${repository.STAGING_RAW_TABLE} AS raw ON raw.id = incoming.id
+    ${effectiveHasRaw ? 'LEFT JOIN vcc_fin_op_effective_rows AS effective ON effective.id = incoming.existing_effective_id' : ''}
+    WHERE incoming.disposition = 'idempotent_conflict' AND incoming.id > ?
+      ${effectiveHasRaw ? '' : 'AND incoming.existing_effective_id IS NULL'}
+    ORDER BY incoming.id
+    LIMIT ${CONFLICT_BATCH_ROWS}
+  `);
   const findPeer = db.prepare(`
-    SELECT id, raw_json, raw_contract_version, subject
-    FROM vcc_fin_op_import_staging_rows
-    WHERE import_record_id = ? AND idempotency_key = ? AND content_hash <> ?
-    ORDER BY id
+    SELECT peer.id, peer.raw_contract_version, peer.subject, raw.raw_json
+    FROM vcc_fin_op_import_staging_rows AS peer
+    JOIN ${repository.STAGING_RAW_TABLE} AS raw ON raw.id = peer.id
+    WHERE peer.idempotency_key = ? AND peer.content_hash <> ?
+    ORDER BY peer.id
     LIMIT 1
   `);
   const update = db.prepare(`
@@ -239,53 +223,41 @@ function updateConflictComparisons(db, recordId, sourceType) {
     SET comparison_import_row_id = ?, diff_fields_json = ?
     WHERE id = ?
   `);
-  for (const row of conflictRows) {
-    let comparisonId = null;
-    let comparisonRaw = row.existing_raw_json;
-    let comparisonRawContractVersion = row.existing_raw_contract_version;
-    let comparisonSubject = row.existing_subject;
-    if (!comparisonRaw) {
-      const peer = findPeer.get(recordId, row.idempotency_key, row.content_hash);
-      if (peer) {
-        comparisonId = peer.id;
-        comparisonRaw = peer.raw_json;
-        comparisonRawContractVersion = peer.raw_contract_version;
-        comparisonSubject = peer.subject;
-      }
+  let rows = nextConflictRows.all(0);
+  while (rows.length > 0) {
+    for (const row of rows) {
+      const peer = row.existing_raw_json
+        ? { id: null, raw_json: row.existing_raw_json, raw_contract_version: row.existing_raw_contract_version, subject: row.existing_subject }
+        : findPeer.get(row.idempotency_key, row.content_hash);
+      update.run(
+        peer ? peer.id : null,
+        JSON.stringify(peer
+          ? diffFieldNames(sourceType, row.raw_json, peer.raw_json, row.subject, peer.subject,
+            row.raw_contract_version, peer.raw_contract_version)
+          : ['业务内容']),
+        row.id
+      );
     }
-    update.run(
-      comparisonId,
-      JSON.stringify(diffFieldNames(
-        sourceType,
-        row.raw_json,
-        comparisonRaw || '[]',
-        row.subject,
-        comparisonSubject,
-        row.raw_contract_version,
-        comparisonRawContractVersion
-      )),
-      row.id
-    );
+    rows = nextConflictRows.all(rows.at(-1).id);
   }
 }
 
-// 一次按处置结果分组计数，代替逐类 COUNT（暂存行百万级时省去多次全量扫描）。
-function countDispositions(db, recordId) {
+// 已判定去向的行数；未判定（disposition 为空）的行不在其中。只扫异常行的小索引，不扫全部中转行。
+function countDispositions(db) {
   const counts = {
-    accepted: 0,
     idempotent_skip: 0,
     idempotent_conflict: 0,
     invalid_key: 0,
-    format_error: 0,
-    rolled_back: 0
+    format_error: 0
   };
   for (const row of db.prepare(`
     SELECT disposition, COUNT(*) AS row_count
     FROM vcc_fin_op_import_staging_rows
-    WHERE import_record_id = ? AND disposition IS NOT NULL
+    WHERE disposition IS NOT NULL
     GROUP BY disposition
-  `).all(recordId)) {
-    if (Object.hasOwn(counts, row.disposition)) counts[row.disposition] = Number(row.row_count) || 0;
+  `).all()) {
+    if (!Object.hasOwn(counts, row.disposition)) throw new Error(`VCC 导入中转行去向未知：${row.disposition}`);
+    counts[row.disposition] = Number(row.row_count) || 0;
   }
   return counts;
 }
@@ -303,21 +275,16 @@ function hasArchivedDataset(db, targetMonth, sourceType) {
   `).get(targetMonth, targetMonth, sourceType));
 }
 
-function finalizeFailedRows(db, recordId, sourceType, message) {
-  db.prepare(`
-    UPDATE vcc_fin_op_import_staging_rows
-    SET disposition = 'rolled_back', validation_message = COALESCE(validation_message, ?)
-    WHERE import_record_id = ? AND disposition IS NULL
-  `).run(message, recordId);
-  updateConflictComparisons(db, recordId, sourceType);
+// 整表未导入：尚未判定的行全部计为回滚。中转行随后丢弃，不逐行改标记。
+function finalizeFailedRows(db, recordId, sourceType, rawCount, message) {
+  updateConflictComparisons(db, sourceType);
 
-  const counts = countDispositions(db, recordId);
+  const counts = countDispositions(db);
   const invalidKeyCount = counts.invalid_key;
   const conflictCount = counts.idempotent_conflict;
   const formatErrorCount = counts.format_error;
-  const rolledBackCount = counts.rolled_back;
   const skippedCount = counts.idempotent_skip;
-  const rawCount = invalidKeyCount + conflictCount + formatErrorCount + rolledBackCount + skippedCount;
+  const rolledBackCount = rawCount - invalidKeyCount - conflictCount - formatErrorCount - skippedCount;
   const status = conflictCount > 0 ? 'failed_conflict' : 'failed_validation';
   repository.persistStagingAnomalies(db, recordId);
   const anomalyCount = repository.addFileFailureAnomaly(db, recordId, { message });
@@ -332,12 +299,21 @@ function finalizeFailedRows(db, recordId, sourceType, message) {
     anomalyCount,
     errorMessage: message
   });
-  repository.clearImportStagingRows(db, recordId);
 }
 
-// 与已有有效行同键的暂存行一遍判定：内容相同为幂等跳过，不同为幂等冲突。
-// 有效行在 (source_type, idempotency_key) 上唯一，因此与原先两次带子查询的 UPDATE 等价。
-function markRowsAgainstEffective(db, recordId) {
+// 与已有有效行同键的中转行：内容相同为幂等跳过，不同为幂等冲突。有效行在 (source_type, idempotency_key) 上唯一。
+//   先按业务键次序同时走两边的索引找出同键的行，再按中转行次序更新：业务键乱序时也不会每行随机读一次。
+function markRowsAgainstEffective(db, sourceType) {
+  const matched = Number(db.prepare(`
+    INSERT INTO temp.vcc_fin_op_import_staging_matches (staging_id, effective_id)
+    SELECT incoming.id, effective.id
+    FROM temp.vcc_fin_op_import_staging_rows AS incoming INDEXED BY idx_vcc_fin_op_staging_key
+    CROSS JOIN vcc_fin_op_effective_rows AS effective
+      ON effective.source_type = ? AND effective.idempotency_key = incoming.idempotency_key
+    WHERE incoming.idempotency_key IS NOT NULL
+    ORDER BY incoming.id
+  `).run(sourceType).changes);
+  if (matched === 0) return;
   db.prepare(`
     UPDATE vcc_fin_op_import_staging_rows AS incoming
     SET disposition = CASE WHEN effective.content_hash = incoming.content_hash
@@ -348,31 +324,79 @@ function markRowsAgainstEffective(db, recordId) {
         validation_message = CASE WHEN effective.content_hash = incoming.content_hash
                                   THEN '同键同内容，幂等跳过，未参与重复计算'
                                   ELSE '同一业务键对应的原始业务内容不一致' END
-    FROM vcc_fin_op_effective_rows AS effective
-    WHERE incoming.import_record_id = ?
-      AND incoming.disposition IS NULL
-      AND effective.source_type = incoming.source_type
-      AND effective.idempotency_key = incoming.idempotency_key
-  `).run(recordId);
+    FROM temp.vcc_fin_op_import_staging_matches AS matched
+    CROSS JOIN vcc_fin_op_effective_rows AS effective ON effective.id = matched.effective_id
+    WHERE incoming.id = matched.staging_id AND incoming.disposition IS NULL
+  `).run();
+}
+
+// 批内出现不止一次的业务键：一遍索引扫描得出。其中可能含已判定的行，使用时再按 disposition 排除。
+function collectRepeatedKeys(db) {
+  return Number(db.prepare(`
+    INSERT INTO temp.vcc_fin_op_import_staging_repeats (idempotency_key)
+    SELECT idempotency_key
+    FROM temp.vcc_fin_op_import_staging_rows INDEXED BY idx_vcc_fin_op_staging_key
+    WHERE idempotency_key IS NOT NULL
+    GROUP BY idempotency_key
+    HAVING COUNT(*) > 1
+  `).run().changes);
 }
 
 // 同一导入批次内同键异内容：全部标为冲突（与已有有效行的比较已在 markRowsAgainstEffective 完成）。
-function markMixedBatchKeys(db, recordId) {
-  const mixedKeys = db.prepare(`
-    SELECT idempotency_key
-    FROM vcc_fin_op_import_staging_rows
-    WHERE import_record_id = ? AND disposition IS NULL
-    GROUP BY idempotency_key
-    HAVING COUNT(DISTINCT content_hash) > 1
-  `).all(recordId).map((row) => row.idempotency_key);
-  const markMixed = db.prepare(`
+function markMixedBatchKeys(db) {
+  db.prepare(`
     UPDATE vcc_fin_op_import_staging_rows
     SET disposition = 'idempotent_conflict',
         validation_field = 'idempotency_key',
         validation_message = '同一导入批次内业务键相同但原始业务内容不一致'
-    WHERE import_record_id = ? AND idempotency_key = ? AND disposition IS NULL
-  `);
-  for (const key of mixedKeys) markMixed.run(recordId, key);
+    WHERE disposition IS NULL AND id IN (
+      SELECT member.id
+      FROM (
+        SELECT incoming.idempotency_key
+        FROM temp.vcc_fin_op_import_staging_repeats AS repeated
+        CROSS JOIN temp.vcc_fin_op_import_staging_rows AS incoming INDEXED BY idx_vcc_fin_op_staging_key
+          ON incoming.idempotency_key = repeated.idempotency_key
+        WHERE incoming.disposition IS NULL
+        GROUP BY incoming.idempotency_key
+        HAVING COUNT(DISTINCT incoming.content_hash) > 1
+      ) AS mixed
+      CROSS JOIN temp.vcc_fin_op_import_staging_rows AS member INDEXED BY idx_vcc_fin_op_staging_key
+        ON member.idempotency_key = mixed.idempotency_key
+    )
+  `).run();
+}
+
+// 同一导入批次内同键同内容：读取顺序最早的一行留待写入，其余幂等跳过。
+function markDuplicateBatchRows(db) {
+  db.prepare(`
+    UPDATE vcc_fin_op_import_staging_rows
+    SET disposition = 'idempotent_skip',
+        validation_message = '同键同内容，幂等跳过，未参与重复计算'
+    WHERE id IN (
+      SELECT id
+      FROM (
+        SELECT incoming.id,
+               ROW_NUMBER() OVER (PARTITION BY incoming.idempotency_key ORDER BY incoming.id) AS position
+        FROM temp.vcc_fin_op_import_staging_repeats AS repeated
+        CROSS JOIN temp.vcc_fin_op_import_staging_rows AS incoming INDEXED BY idx_vcc_fin_op_staging_key
+          ON incoming.idempotency_key = repeated.idempotency_key
+        WHERE incoming.disposition IS NULL
+      )
+      WHERE position > 1
+    )
+  `).run();
+}
+
+// 写正式表时，业务键唯一索引按乱序的位置插入；缓存放得下大部分索引页，才不会几乎每行都读写一次磁盘。
+//   只影响速度。取可用内存超出 1 GiB 部分的一半，最多 512 MiB；不比连接原有的缓存大时不调整。返回恢复函数。
+function enlargeWriteCache(db, availableBytes = os.freemem()) {
+  const previous = Number(db.prepare('PRAGMA main.cache_size').get().cache_size);
+  const pageSize = Number(db.prepare('PRAGMA main.page_size').get().page_size);
+  const previousBytes = previous < 0 ? -previous * 1024 : previous * pageSize;
+  const bytes = Math.min(WRITE_CACHE_MAX_BYTES, (availableBytes - GIB) / 2);
+  if (bytes <= previousBytes) return () => {};
+  db.exec(`PRAGMA main.cache_size = -${Math.floor(bytes / 1024)}`);
+  return () => { db.exec(`PRAGMA main.cache_size = ${previous}`); };
 }
 
 function filteredRowMessage(sourceType, counts) {
@@ -385,109 +409,60 @@ function filteredRowMessage(sourceType, counts) {
     : '';
 }
 
-function promoteRows(db, recordId, targetMonth, sourceType) {
-  db.prepare(`
-    UPDATE vcc_fin_op_import_staging_rows
-    SET disposition = 'accepted'
-    WHERE id IN (
-      SELECT MIN(id)
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND disposition IS NULL
-      GROUP BY idempotency_key
-    )
-  `).run(recordId);
+// 把没有判定为异常、冲突或重复的中转行写入正式表。rawCount 是读取阶段数出的行数，用来核对行数守恒。
+function promoteRows(db, recordId, targetMonth, sourceType, rawCount) {
+  markDuplicateBatchRows(db);
 
-  if (hasEffectiveRawJson(db)) {
-    db.prepare(`
-      INSERT INTO vcc_fin_op_effective_rows (
-        source_type, idempotency_key_raw, idempotency_key, content_hash, hash_version,
-        raw_contract_version,
-        target_month, subject, stat_currency, signed_amount,
-        business_department, counterparty_department, business_sub_type,
-        channel_name, mid, recon_type,
-        pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
-        source_file, sheet_name, source_row, raw_json, import_record_id, import_source_id
-      )
-      SELECT
-        source_type, idempotency_key_raw, idempotency_key, content_hash, hash_version,
-        raw_contract_version,
-        target_month, subject, stat_currency, signed_amount,
-        business_department, counterparty_department, business_sub_type,
-        channel_name, mid, recon_type,
-        pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
-        source_file, sheet_name, source_row, raw_json, import_record_id, import_source_id
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND disposition = 'accepted'
-      ORDER BY id
-    `).run(recordId);
-  } else {
-    db.prepare(`
-      INSERT INTO vcc_fin_op_effective_rows (
-        source_type, idempotency_key, content_hash, hash_version, raw_contract_version,
-        target_month, subject, stat_currency, signed_amount,
-        business_department, counterparty_department, business_sub_type,
-        channel_name, mid, recon_type,
-        pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
-        import_record_id, import_source_id, sheet_name, source_row
-      )
-      SELECT
-        source_type, idempotency_key, content_hash, hash_version, raw_contract_version,
-        target_month, subject, stat_currency, signed_amount,
-        business_department, counterparty_department, business_sub_type,
-        channel_name, mid, recon_type,
-        pending_currency, pending_amount, flow_currency, flow_amount, currency_mismatch,
-        import_record_id, import_source_id, sheet_name, source_row
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND disposition = 'accepted'
-      ORDER BY id
-    `).run(recordId);
-  }
+  const effectiveHasRaw = hasEffectiveRawJson(db);
+  const columns = effectiveHasRaw ? LEGACY_EFFECTIVE_COLUMNS : EFFECTIVE_COLUMNS;
+  const insertedCount = Number(db.prepare(`
+    INSERT INTO vcc_fin_op_effective_rows (${columns})
+    SELECT ${columns}
+    FROM vcc_fin_op_import_staging_rows AS incoming
+    ${effectiveHasRaw ? `CROSS JOIN ${repository.STAGING_RAW_TABLE} AS raw ON raw.id = incoming.id` : ''}
+    WHERE incoming.disposition IS NULL
+    ORDER BY incoming.id
+  `).run().changes);
 
   // fallback 只给尚未绑定存档原件的来源兜底；生产导入在写入前已绑定 ready 原件，
   // 读取方（dataset writer / review export）对已绑定来源只走原件，写入即是死数据。
-  db.prepare(`
-    INSERT INTO vcc_fin_op_effective_raw_fallback (
-      effective_row_id, import_source_id, raw_contract_version, raw_json
-    )
-    SELECT effective.id, staging.import_source_id,
-           staging.raw_contract_version, staging.raw_json
-    FROM vcc_fin_op_import_staging_rows staging
-    JOIN vcc_fin_op_import_sources source
-      ON source.id = staging.import_source_id
-    JOIN vcc_fin_op_effective_rows effective
-      ON effective.source_type = staging.source_type
-     AND effective.idempotency_key = staging.idempotency_key
-    WHERE staging.import_record_id = ? AND staging.disposition = 'accepted'
-      AND source.archive_artifact_id IS NULL
-    ON CONFLICT(effective_row_id) DO UPDATE SET
-      import_source_id = excluded.import_source_id,
-      raw_contract_version = excluded.raw_contract_version,
-      raw_json = excluded.raw_json
-  `).run(recordId);
+  const hasUnboundSource = Boolean(db.prepare(`
+    SELECT 1 FROM vcc_fin_op_import_sources
+    WHERE import_record_id = ? AND archive_artifact_id IS NULL
+    LIMIT 1
+  `).get(recordId));
+  if (hasUnboundSource) {
+    db.prepare(`
+      INSERT INTO vcc_fin_op_effective_raw_fallback (
+        effective_row_id, import_source_id, raw_contract_version, raw_json
+      )
+      SELECT effective.id, staging.import_source_id,
+             staging.raw_contract_version, raw.raw_json
+      FROM vcc_fin_op_import_staging_rows staging
+      JOIN ${repository.STAGING_RAW_TABLE} raw ON raw.id = staging.id
+      JOIN vcc_fin_op_import_sources source
+        ON source.id = staging.import_source_id
+      JOIN vcc_fin_op_effective_rows effective
+        ON effective.source_type = staging.source_type
+       AND effective.idempotency_key = staging.idempotency_key
+      WHERE staging.disposition IS NULL
+        AND source.archive_artifact_id IS NULL
+      ON CONFLICT(effective_row_id) DO UPDATE SET
+        import_source_id = excluded.import_source_id,
+        raw_contract_version = excluded.raw_contract_version,
+        raw_json = excluded.raw_json
+    `).run();
+  }
 
-  db.prepare(`
-    UPDATE vcc_fin_op_import_staging_rows AS incoming
-    SET disposition = 'idempotent_skip',
-        existing_effective_id = (
-          SELECT effective.id
-          FROM vcc_fin_op_effective_rows effective
-          WHERE effective.source_type = incoming.source_type
-            AND effective.idempotency_key = incoming.idempotency_key
-          LIMIT 1
-        ),
-        validation_message = '同键同内容，幂等跳过，未参与重复计算'
-    WHERE incoming.import_record_id = ? AND incoming.disposition IS NULL
-  `).run(recordId);
-
-  const counts = countDispositions(db, recordId);
-  const insertedCount = counts.accepted;
+  const counts = countDispositions(db);
   const skippedCount = counts.idempotent_skip;
   const invalidKeyCount = counts.invalid_key;
   const conflictCount = counts.idempotent_conflict;
   const formatErrorCount = counts.format_error;
-  const rolledBackCount = counts.rolled_back;
-  const rawCount = insertedCount + skippedCount + invalidKeyCount
-    + conflictCount + formatErrorCount + rolledBackCount;
+  const accountedCount = insertedCount + skippedCount + invalidKeyCount + conflictCount + formatErrorCount;
+  if (accountedCount !== rawCount) {
+    throw new Error(`${SOURCE_LABELS[sourceType]}行数不守恒：读取 ${rawCount} 行，去向合计 ${accountedCount} 行，整表未导入`);
+  }
   const filteredCount = invalidKeyCount + conflictCount + formatErrorCount;
   const status = insertedCount === 0
     ? (filteredCount > 0
@@ -504,7 +479,6 @@ function promoteRows(db, recordId, targetMonth, sourceType) {
     invalidKeyCount,
     conflictCount,
     formatErrorCount,
-    rolledBackCount,
     anomalyCount,
     errorMessage: filteredRowMessage(sourceType, {
       invalidKeyCount,
@@ -531,16 +505,27 @@ function promoteRows(db, recordId, targetMonth, sourceType) {
         updated_at = datetime('now', 'localtime')
     `).run(targetMonth, sourceType, recordId);
   }
-
-  repository.clearImportStagingRows(db, recordId);
 }
 
-function classifyAndPromote(db, recordId, targetMonth, sourceType, {
-  appliedCorrections = [],
-  provenance = null
-} = {}) {
-  db.exec('BEGIN IMMEDIATE');
+// 业务数据已提交，清理失败不影响结果：下一个导入记录开始前会再清一次，连接关闭时临时文件也会删除。
+function releaseStaging(db, metrics) {
   try {
+    measureStageSync(metrics, 'cleanup', () => repository.discardImportStaging(db));
+  } catch (_error) { /* 见上 */ }
+}
+
+// 判定中转行的去向并写入正式表。rawCount 为读取阶段写入中转区的行数。
+function classifyAndPromote(db, recordId, targetMonth, sourceType, {
+  rawCount,
+  appliedCorrections = [],
+  provenance = null,
+  metrics = null
+}) {
+  let restoreCache = () => {};
+  try {
+    // 只写临时文件，放在事务之前，不占用主库的写锁。
+    measureStageSync(metrics, 'index', () => repository.indexImportStaging(db));
+    db.exec('BEGIN IMMEDIATE');
     // 补录记录与本次导入在同一事务提交：逐字段保存原值、新值、时间与程序版本（spec 3.4）。
     if (appliedCorrections.length > 0) {
       repository.insertChannelCorrections(db, {
@@ -550,29 +535,31 @@ function classifyAndPromote(db, recordId, targetMonth, sourceType, {
         provenance
       });
     }
-    markRowsAgainstEffective(db, recordId);
-    markMixedBatchKeys(db, recordId);
+    measureStageSync(metrics, 'dedupe', () => {
+      markRowsAgainstEffective(db, sourceType);
+      if (collectRepeatedKeys(db) > 0) markMixedBatchKeys(db);
+    });
 
-    const candidateCount = Number(db.prepare(`
-      SELECT COUNT(*) AS row_count
-      FROM vcc_fin_op_import_staging_rows
-      WHERE import_record_id = ? AND disposition IS NULL
-    `).get(recordId).row_count) || 0;
-    if (candidateCount > 0 && hasArchivedDataset(db, targetMonth, sourceType)) {
+    const hasCandidates = () => Boolean(db.prepare(`
+      SELECT 1 FROM vcc_fin_op_import_staging_rows WHERE disposition IS NULL LIMIT 1
+    `).get());
+    if (hasArchivedDataset(db, targetMonth, sourceType) && hasCandidates()) {
       const message = `${targetMonth} 已归档，禁止向 ${SOURCE_LABELS[sourceType]} 新增有效数据`;
-      finalizeFailedRows(db, recordId, sourceType, message);
-      db.exec('COMMIT');
-      return recordResult(db, recordId);
+      finalizeFailedRows(db, recordId, sourceType, rawCount, message);
+    } else {
+      updateConflictComparisons(db, sourceType);
+      restoreCache = enlargeWriteCache(db);
+      measureStageSync(metrics, 'write', () => promoteRows(db, recordId, targetMonth, sourceType, rawCount));
     }
-
-    updateConflictComparisons(db, recordId, sourceType);
-    promoteRows(db, recordId, targetMonth, sourceType);
-    db.exec('COMMIT');
-    return recordResult(db, recordId);
+    measureStageSync(metrics, 'commit', () => db.exec('COMMIT'));
   } catch (error) {
     safeRollback(db);
-    throw error;
+    throw describeDiskFull(error);
+  } finally {
+    restoreCache();
   }
+  releaseStaging(db, metrics);
+  return recordResult(db, recordId);
 }
 
 async function importDetailGroup({
@@ -617,7 +604,8 @@ async function importDetailGroup({
       })
     }));
   }
-  const insert = db.prepare(repository.STAGING_ROW_INSERT_SQL);
+  repository.prepareImportStaging(db);
+  const writeStagingRow = repository.createStagingRowWriter(db);
   let rawCount = 0;
   const appliedCorrections = [];
   db.exec('BEGIN IMMEDIATE');
@@ -673,8 +661,7 @@ async function importDetailGroup({
             if (!Number.isSafeInteger(Number(file.importSourceId))) {
               throw new Error(`VCC 导入来源未登记：${path.basename(file.filePath)}`);
             }
-            const params = mappedRowToInsertParams(recordId, mapped);
-            insert.run(params[0], Number(file.importSourceId), ...params.slice(1));
+            writeStagingRow(Number(file.importSourceId), mappedRowToInsertParams(recordId, mapped), mapped.rawJson);
             rawCount += 1;
             if (metrics && rawCount % MEMORY_SAMPLE_INTERVAL === 0) metrics.sampleMemory();
             if (rawCount % STAGING_COMMIT_INTERVAL === 0) {
@@ -723,16 +710,11 @@ async function importDetailGroup({
   } catch (error) {
     describeDiskFull(error);
     try {
-      db.prepare(`
-        UPDATE vcc_fin_op_import_staging_rows
-        SET disposition = 'rolled_back',
-            validation_message = COALESCE(validation_message, '原表读取未完成，整表未导入')
-        WHERE import_record_id = ? AND disposition IS NULL
-      `).run(recordId);
-      const counts = countDispositions(db, recordId);
+      // 已读取、未判定为异常的行全部计为回滚；中转行随后丢弃，不逐行改标记。
+      const counts = countDispositions(db);
       const invalidKeyCount = counts.invalid_key;
       const formatErrorCount = counts.format_error;
-      const rolledBackCount = counts.rolled_back;
+      const rolledBackCount = rawCount - invalidKeyCount - formatErrorCount;
       repository.persistStagingAnomalies(db, recordId);
       const anomalyCount = repository.addFileFailureAnomaly(db, recordId, {
         ...sourceIdentityFromError(error),
@@ -747,7 +729,6 @@ async function importDetailGroup({
         anomalyCount,
         errorMessage: error.message
       });
-      repository.clearImportStagingRows(db, recordId);
       db.exec('COMMIT');
     } catch (persistError) {
       safeRollback(db);
@@ -764,13 +745,13 @@ async function importDetailGroup({
           anomalyCount,
           errorMessage: error.message
         });
-        repository.clearImportStagingRows(db, recordId);
         db.exec('COMMIT');
       } catch (fallbackError) {
         safeRollback(db);
         throw fallbackError;
       }
     }
+    releaseStaging(db, metrics);
     if (stopsWholeImport(error)) throw error;
     return recordResult(db, recordId);
   }
@@ -783,9 +764,7 @@ async function importDetailGroup({
       rows: rawCount
     });
   }
-  return measureStage(metrics, 'promote', () => (
-    classifyAndPromote(db, recordId, normalizedMonth, sourceType, { appliedCorrections, provenance })
-  ));
+  return classifyAndPromote(db, recordId, normalizedMonth, sourceType, { rawCount, appliedCorrections, provenance, metrics });
 }
 
 async function importDetailBatch({
@@ -892,6 +871,7 @@ module.exports = {
   throwIfCancelled,
   diffFieldNames,
   classifyAndPromote,
+  enlargeWriteCache,
   importDetailGroup,
   importDetailBatch,
   inspectAndPrepareFiles
