@@ -67,31 +67,33 @@ describe('需求3：bank-statement:run handler 进度转发器内联（not-defin
 });
 
 describe('需求6 修复1（🔴 资金红线）：bank-deposit 门控谓词 + 与编排器 r5s4 逐字同源', () => {
-  test('handler 定义 refundBackfillEnabled 谓词，三个条件子句齐全', () => {
-    assert.ok(
-      mainSrc.includes('const refundBackfillEnabled = dispatchScenarios.some('),
-      'handler 必须有 refundBackfillEnabled 门控谓词'
-    );
-    assert.ok(mainSrc.includes("s.category === 'builtin-fixed'"), "门控谓词须含 category==='builtin-fixed' 子句");
-    assert.ok(
-      mainSrc.includes("s.config.funcCategory === 'platform-order'"),
-      "门控谓词须含 funcCategory==='platform-order' 子句"
-    );
-    assert.ok(
-      mainSrc.includes("s.config.subCategory === 'refund-order-backfill'"),
-      "门控谓词须含 subCategory==='refund-order-backfill' 子句"
+  // 取出以 `const <名字> = ` 开头的整条语句（到第一个分号为止，不跨语句），空白归一后逐字比较。
+  //   只查「全文包含某个子句」会放过多加一个条件、或在别的分支里再读一次全表这类改动。
+  const statementOf = (name) => {
+    const match = mainSrc.match(new RegExp(`const ${name} = ([^;]*);`));
+    assert.ok(match, `handler 必须有 const ${name} = …; 语句`);
+    return match[1].replace(/\s+/g, ' ').trim();
+  };
+
+  test('handler 定义 refundBackfillEnabled 谓词：恰为三个条件子句，不多不少', () => {
+    assert.equal(
+      statementOf('refundBackfillEnabled'),
+      "dispatchScenarios.some( (s) => s && s.category === 'builtin-fixed' && s.config "
+        + "&& s.config.funcCategory === 'platform-order' && s.config.subCategory === 'refund-order-backfill' )",
+      '门控谓词须与编排器 r5s4 分桶条件一致；多加或少写一个子句都会让退款回填漏读或多读入金表'
     );
   });
 
   test('bank-deposit 仅在门控开启时才读全表，否则注入 []（防 65.7 万行 ~1.2GB 无谓尖峰）', () => {
-    assert.ok(mainSrc.includes('const workingDepositRows = refundBackfillEnabled'), 'workingDepositRows 必须受 refundBackfillEnabled 门控');
-    assert.ok(
-      mainSrc.includes("? structuredClone(database.readLinkedTableRows('bank-deposit') || [])"),
-      '门控开启分支才 structuredClone 读 bank-deposit 全表'
+    assert.equal(
+      statementOf('workingDepositRows'),
+      "refundBackfillEnabled && refundBackfillHasRefundRows "
+        + "? structuredClone(database.readLinkedTableRows('bank-deposit') || []) : []",
+      '门控开启分支才 structuredClone 读 bank-deposit 全表，关闭分支注入 []'
     );
-    assert.ok(
-      /refundBackfillEnabled && refundBackfillHasRefundRows\s*\n\s*\?[^]*?\n\s*:\s*\[\];/.test(mainSrc),
-      '门控关闭分支必须注入 [] 而非读全表'
+    assert.equal(
+      mainSrc.split("readLinkedTableRows('bank-deposit')").length - 1, 1,
+      'main.js 里整表读 bank-deposit 只能有这一处调用（多出一处即绕过门控）'
     );
   });
 
