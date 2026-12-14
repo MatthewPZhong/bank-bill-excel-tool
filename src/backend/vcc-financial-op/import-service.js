@@ -375,7 +375,8 @@ async function importFiles({
         });
         if (message) {
           failRecordBeforeReading(db, recordId, message);
-          records.push(storedRecordResult(repository.getImportRecord(db, recordId), db));
+          // 供完成提示区分：没有读表就被拦下，还是读过表后因自身原因失败
+          records.push({ ...storedRecordResult(repository.getImportRecord(db, recordId), db), heldByDispute: true });
           continue;
         }
       }

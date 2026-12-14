@@ -27,6 +27,21 @@ function text(value) {
   return String(value == null ? '' : value).trim();
 }
 
+// 单元格显示的文字：还原 OOXML 转义（Excel 把文字里的回车存成 _x000D_，读取层按原文给出），去掉零宽空格等看不见的
+//   格式字符（从网页、聊天里粘贴时会带上），再去首尾空白。已入库明细的原始列值与内容哈希不变，只在比较和判断时用。
+//   共享字符串（cellType 为 s）在读取共享字符串表时已还原过转义，再还原会把字面的 _x000D_ 当成回车。
+function cellText(value, cellType) {
+  const raw = text(value);
+  const decoded = cellType === 's' || raw.indexOf('_') < 0 ? raw
+    : raw.replace(/_x([0-9a-f]{4})_/gi, (_match, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return text(decoded.replace(/\p{Cf}/gu, ''));
+}
+
+// 文字中间有换行等控制字符：看上去可能与没有换行的内容一样，也可能是两段内容，不能替用户合并或当成另一个编号。
+function hasInnerControlChar(value) {
+  return /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 function rawText(value) {
   return String(value == null ? '' : value);
 }
@@ -47,14 +62,19 @@ function formatDate(date) {
   ].join('-');
 }
 
-function normalizeDate(value) {
+// strict：不存在的日期（06/31/2026）不滚入下月，返回 null。
+function normalizeDate(value, { strict = false } = {}) {
   const raw = text(value);
   const normalizedValue = typeof value === 'string'
     && /^\d{1,7}(?:\.\d+)?$/.test(raw)
     && !/^\d{6}$/.test(raw)
     ? Number(raw)
     : value;
-  return formatDate(normalizeDateExportValue(normalizedValue).date);
+  // 严格解析只认紧跟在时间后面的时区；“08:05:09 +0800”“08:05:09 UTC”中间的空格不影响日期，去掉时区再解析。
+  const dated = strict && typeof normalizedValue === 'string'
+    ? raw.replace(/(:\d{2}(?:\.\d+)?)\s+(?:UTC|GMT|Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/i, '$1')
+    : normalizedValue;
+  return formatDate(normalizeDateExportValue(dated, { looseFallback: !strict }).date);
 }
 
 function monthOfDate(value) {
@@ -414,6 +434,8 @@ module.exports = {
   HASH_VERSION,
   PENDING_HASH_VERSION,
   TEXT_CELL_TYPES,
+  cellText,
+  hasInnerControlChar,
   normalizeYearMonth,
   normalizeDate,
   monthOfDate,

@@ -29,7 +29,8 @@ const {
   createPreprocessScratchWriter,
   ensurePreprocessScratch,
   parseImportRecordPreprocess,
-  promoteChannelPreprocess
+  promoteChannelPreprocess,
+  rejectDuplicateDisputeClaims
 } = require('../vcc-financial-op-db/dispute-repository');
 
 const DETAIL_SOURCE_TYPES = new Set([
@@ -549,6 +550,8 @@ function classifyAndPromote(db, recordId, targetMonth, sourceType, { channelPrep
   try {
     markRowsAgainstEffective(db, recordId);
     markMixedBatchKeys(db, recordId);
+    // 须在幂等判定之后：被过滤的行不占用拒付；须在候选行计数之前。
+    if (channelPreprocessing) rejectDuplicateDisputeClaims(db, recordId);
 
     const candidateCount = Number(db.prepare(`
       SELECT COUNT(*) AS row_count
@@ -637,9 +640,9 @@ async function importDetailGroup({
           headerRow: selectedSheet.headerRow,
           // 导入时结构（设置 → 模板文件用户版本，见 source-structure.js）：读出的 values 已对应回内置列序。
           sourceHeaders: selectedSheet.sourceHeaders,
-          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType, matchCellType }) => {
+          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType, cellTypeOf }) => {
             throwIfCancelled(shouldCancel);
-            const processed = preprocessor ? preprocessor.process(values, matchCellType) : null;
+            const processed = preprocessor ? preprocessor.process(values, cellTypeOf) : null;
             const mapped = mapDetailRow({
               sourceType,
               values: processed ? processed.values : values,
@@ -656,11 +659,8 @@ async function importDetailGroup({
             }
             const params = mappedRowToInsertParams(recordId, mapped);
             const inserted = insert.run(params[0], Number(file.importSourceId), ...params.slice(1));
-            if (processed && mapped.disposition === null) {
-              preprocessor.confirm(processed, mapped.idempotencyKey);
-              if (processed.dispute || processed.backfills.length > 0) {
-                writePreprocess(Number(inserted.lastInsertRowid), processed);
-              }
+            if (processed && mapped.disposition === null && (processed.dispute || processed.backfills.length > 0)) {
+              writePreprocess(Number(inserted.lastInsertRowid), processed);
             }
             rawCount += 1;
             if (rawCount % STAGING_COMMIT_INTERVAL === 0) {

@@ -130,6 +130,61 @@ test.describe('big-table-import row-scanner 单元', () => {
     assert.equal(cellTypes[2], undefined);
   });
 
+  test('取类型的列里，没有计算结果的公式单独标出；算出空串的公式与空单元格不算', async () => {
+    const cells = ['<c r="A2"><f>1+1</f></c>', '<c r="B2"><f>1+1</f><v></v></c>', '<c r="C2" t="str"><f>""</f><v></v></c>',
+      '<c r="D2" t="str"><f>"x"</f></c>', '<c r="E2" s="1"/>', '<c r="F2"><f>1+1</f><v>2</v></c>', '<c r="G2"><f>1+1</f></c>'].join('');
+    const expected = { 0: 'formula-uncached', 1: 'formula-uncached', 2: 'str', 3: 'formula-uncached', 4: 'n', 5: 'n' };
+    const typed = new Set([0, 1, 2, 3, 4, 5]);
+    const b = buf(cells);
+    const direct = rs.rowBytesToValues(b, 0, b.length, 7, [], null, false, typed);
+    assert.deepEqual({ ...direct.cellTypes }, expected);
+    assert.deepEqual(direct.values, ['', '', '', '', '', '2', '']);
+    const rows = [];
+    await rs.scanSheetRows({
+      stream: Readable.from([Buffer.from(`<worksheet><sheetData><row r="2">${cells}</row></sheetData></worksheet>`)]),
+      expectedHeaders: ['a', 'b', 'c', 'd', 'e', 'f', 'g'], sharedStrings: [], cellTypeColumnWhitelist: typed,
+      onRow: (row) => rows.push(row)
+    });
+    assert.deepEqual([{ ...rows[0].cellTypes }, rows[0].values], [expected, direct.values]);
+  });
+
+  test('取类型的列里，内联文本分段（含注音）单独标出，取值口径不变；不取类型时不判断', async () => {
+    const cells = ['<c r="A2" t="inlineStr"><is><r><rPr><b/></rPr><t>AB</t></r><r><t>C</t></r></is></c>',
+      '<c r="B2" t="inlineStr"><is><t xml:space="preserve">整段</t></is></c>',
+      '<c r="C2" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>トウ</t></rPh></is></c>',
+      '<c r="D2" t="inlineStr"><is><r><t>x</t></r><r><t/></r></is></c>', '<c r="E2" t="s"><v>0</v></c>'].join('');
+    const expected = { 0: 'inlineStr-partial', 1: 'inlineStr', 2: 'inlineStr-partial', 3: 'inlineStr-partial', 4: 's' };
+    const typed = new Set([0, 1, 2, 3, 4]);
+    const b = buf(cells);
+    const direct = rs.rowBytesToValues(b, 0, b.length, 5, ['共享'], null, false, typed);
+    assert.deepEqual([{ ...direct.cellTypes }, direct.values], [expected, ['C', '整段', 'トウ', 'x', '共享']]);
+    const rows = [];
+    await rs.scanSheetRows({
+      stream: Readable.from([Buffer.from(`<worksheet><sheetData><row r="2">${cells}</row></sheetData></worksheet>`)]),
+      expectedHeaders: ['a', 'b', 'c', 'd', 'e'], sharedStrings: ['共享'], cellTypeColumnWhitelist: typed, onRow: (row) => rows.push(row)
+    });
+    assert.deepEqual([{ ...rows[0].cellTypes }, rows[0].values], [expected, direct.values]);
+    assert.equal(rs.rowBytesToValues(b, 0, b.length, 5, ['共享'], null, false).cellTypes, null);
+  });
+
+  test('整行没有文字时给出行内有没有未计算的公式，不限取类型的列', async () => {
+    const flags = async (cells, cellTypeColumnWhitelist = new Set([0])) => {
+      const b = buf(cells);
+      const rows = [];
+      await rs.scanSheetRows({
+        stream: Readable.from([Buffer.from(`<worksheet><sheetData><row r="2">${cells}</row></sheetData></worksheet>`)]),
+        expectedHeaders: ['a', 'b'], sharedStrings: [], cellTypeColumnWhitelist, onRow: (row) => rows.push(row)
+      });
+      const direct = rs.rowBytesToValues(b, 0, b.length, 2, [], null, false, cellTypeColumnWhitelist);
+      assert.deepEqual([rows[0].hasAnyCellText, rows[0].hasUnreadableCell], [direct.hasAnyCellText, direct.hasUnreadableCell]);
+      return [rows[0].hasAnyCellText, rows[0].hasUnreadableCell];
+    };
+    assert.deepEqual(await flags('<c r="A2"/><c r="B2"><f>5+5</f></c>'), [false, true]);
+    assert.deepEqual(await flags('<c r="A2" s="1"/><c r="B2" t="str"><f>""</f><v></v></c>'), [false, false], '算出空文本的公式仍是空行');
+    assert.deepEqual(await flags('<c r="A2"/><c r="B2"><f>5+5</f></c>', null), [false, false], '不取类型时不判断');
+    assert.deepEqual(await flags('<c r="A2" t="inlineStr"><is><r><rPr><family val="2"/></rPr><t></t></r></is></c>'), [false, false], '字体的 <family> 不是公式');
+  });
+
   test('scanSheetRows：非首行候选表头可稀疏收集到 XFD，不分配中间 16382 个空串', async () => {
     const xml = [
       '<worksheet><sheetData><row r="25">',

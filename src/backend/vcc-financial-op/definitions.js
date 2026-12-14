@@ -114,6 +114,18 @@ const REQUIRED_HEADERS = Object.freeze({
   [SOURCE_TYPES.DISPUTE]: Object.freeze(['主对账ID', '公司主体', 'BillDate', '结算币种', '结算金额', '实际到账金额'])
 });
 
+// 软件自己导出、末尾加了列的原表与校验表：不能再导入，也不能当作新模板（识别与模板检查共用，导出表头由此生成）。
+//   其余校验表缺必需列，本来就不能导入。
+const CHANNEL_EXPORT_SUBJECT_HEADER = '主体';
+const DISPUTE_CHECK_HEADERS = Object.freeze(['主对账ID', 'BillDate', '公司主体', '结算币种', '结算金额', '实际到账金额']);
+const DISPUTE_CHECK_DERIVED_HEADERS = Object.freeze(['是否匹配', '渠道订单号']);
+const EXPORT_ONLY_STRUCTURES = Object.freeze([
+  Object.freeze({ sourceType: SOURCE_TYPES.CHANNEL, name: '软件导出的 VCC通道明细校验原表（末尾带「主体」）',
+    headers: Object.freeze([...CHANNEL_HEADERS, CHANNEL_EXPORT_SUBJECT_HEADER]) }),
+  Object.freeze({ sourceType: SOURCE_TYPES.DISPUTE, name: '软件导出的 VCC拒付明细校验表',
+    headers: Object.freeze([...DISPUTE_CHECK_HEADERS, ...DISPUTE_CHECK_DERIVED_HEADERS]) })
+]);
+
 function buildDefinition(sourceType, headers, fields) {
   const indexes = Object.freeze(Object.fromEntries(headers.map((header, index) => [header, index])));
   return Object.freeze({ sourceType, headers, indexes, ...fields });
@@ -129,13 +141,18 @@ const SOURCE_DEFINITIONS = Object.freeze({
   [SOURCE_TYPES.CHANNEL]: buildDefinition(SOURCE_TYPES.CHANNEL, CHANNEL_HEADERS, {
     keyHeader: '渠道订单号', monthHeader: '账单日期', subjectHeader: null, requiresFileSubject: true,
     // 与拒付明细「主对账ID」匹配的列；读取时一并取单元格类型。
-    matchHeader: '主对账id'
+    matchHeader: '主对账id',
+    // 读取时取单元格类型的列：匹配键、通道名称，以及参与计算或作为回填来源的日期、币种和金额
+    //   （识别没有计算结果的公式、只读到一段的文字）。
+    typedHeaders: Object.freeze(['主对账id', '通道名称', 'billdate', '账单日期',
+      '交易币种', '交易金额', '清算币种', '清算金额', '结算币种', '实际到账金额'])
   }),
   [SOURCE_TYPES.PENDING]: buildDefinition(SOURCE_TYPES.PENDING, PENDING_HEADERS, {
     keyHeader: 'PendingBizId', monthHeader: '平账账期', subjectHeader: '主体'
   }),
   [SOURCE_TYPES.DISPUTE]: buildDefinition(SOURCE_TYPES.DISPUTE, DISPUTE_HEADERS, {
-    keyHeader: '主对账ID', monthHeader: null, subjectHeader: '公司主体'
+    keyHeader: '主对账ID', monthHeader: null, subjectHeader: '公司主体',
+    typedHeaders: REQUIRED_HEADERS[SOURCE_TYPES.DISPUTE]
   })
 });
 
@@ -209,6 +226,10 @@ module.exports = {
   SYSTEM_OP_HEADERS,
   DISPUTE_HEADERS,
   REQUIRED_HEADERS,
+  CHANNEL_EXPORT_SUBJECT_HEADER,
+  DISPUTE_CHECK_HEADERS,
+  DISPUTE_CHECK_DERIVED_HEADERS,
+  EXPORT_ONLY_STRUCTURES,
   SOURCE_DEFINITIONS,
   SYSTEM_OP_DEFINITION,
   normalizeHeader,

@@ -7,7 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { setImmediate: yieldMessages } = require('node:timers/promises');
 const { createArchiveRepository } = require('../database/archive-repository');
 const { SOURCE_TYPES, SOURCE_LABELS, SUPPORTED_CURRENCIES, SYSTEM_OP_HEADERS, SYSTEM_OP_DEFINITION,
-  getRawContractHeaders, normalizeLegacyStoredCurrency, headersEqual } = require('./definitions');
+  getRawContractHeaders, normalizeLegacyStoredCurrency, headersEqual, REQUIRED_HEADERS } = require('./definitions');
 const { assertArtifactMember, readHandoffMetadata } = require('./import-handoff');
 const { createSourceProjection } = require('./source-structure');
 const { projectReview } = require('../../shared/vcc-review-projection');
@@ -371,13 +371,16 @@ async function extractReviewSources({ manifestPath, signal, onProgress }) {
         const corrections = Object.entries(expected.channelCorrections || {});
         const projection = corrections.length
           ? createSourceProjection(expected.canonicalHeaders || expected.headers, expected.sourceHeaders) : null;
-        const correctedByIndex = new Map(corrections.map(([field, correction]) => {
+        const correctedByIndex = new Map();
+        for (const [field, correction] of corrections) {
           const index = projection.sourceIndexOfCanonical(field);
+          // 用户结构可以没有非必需列（自动回填的「结算金额」）：值已在上面的哈希核验中还原，附页没有这一列可写。
+          if (index < 0 && !REQUIRED_HEADERS[SOURCE_TYPES.CHANNEL].includes(field)) continue;
           if (index < 0 || index >= expected.headers.length) {
             throw mismatch(`${fact.identity} 补录字段“${field}”在导入时结构中没有对应列`);
           }
-          return [index, correction.corrected];
-        }));
+          correctedByIndex.set(index, correction.corrected);
+        }
         const output = cells
           ? expected.headers.map((header, index) => (correctedByIndex.has(index)
             ? historicCell(correctedByIndex.get(index)) : rawCell(cells[index], header)))

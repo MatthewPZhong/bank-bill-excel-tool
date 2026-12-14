@@ -10,7 +10,7 @@ const {
   readEntryAsString,
   WORKBOOK_ENTRY_NAME
 } = require('../xlsx/zip-reader');
-const { scanSheetRows } = require('../big-table-import/row-scanner');
+const { PARTIAL_INLINE_CELL_TYPE, scanSheetRows } = require('../big-table-import/row-scanner');
 const {
   loadSharedStringsProvider
 } = require('../xlsx/shared-strings-provider');
@@ -459,16 +459,26 @@ async function streamRowsWithDefinition(filePath, sourceType, {
     }
     const stream = await openReadStream(workbook.zip, found.sheet.entry);
     const keyIndex = definition.indexes[definition.keyHeader];
-    const matchIndex = definition.matchHeader ? definition.indexes[definition.matchHeader] : undefined;
+    // 按内置列名取单元格类型（用户模板改名、换序后仍能定位）；只有业务键与 typedHeaders 列取类型。
+    const typeIndexes = new Map((canonicalDefinition.typedHeaders || [])
+      .map((header) => [header, projection.sourceIndexOfCanonical(header)]).filter(([, index]) => index >= 0));
+    const readsKeyInFull = typeIndexes.has(canonicalDefinition.keyHeader);
+    let rowCellTypes = null;
+    // 业务键不在 typedHeaders 里的原表按原口径读分段文本（取最后一段，按文本键处理），不改变已入库数据的判重。
+    const keyCellTypeOf = (cellTypes) => {
+      const type = cellTypes && cellTypes[keyIndex];
+      return type === PARTIAL_INLINE_CELL_TYPE && !readsKeyInFull ? 'inlineStr' : type;
+    };
+    const cellTypeOf = (header) => (rowCellTypes ? rowCellTypes[typeIndexes.get(header)] : undefined);
     let rowCount = 0;
     await scanSheetRows({
       stream,
       expectedHeaders: definition.headers,
       sharedStrings: workbook.sharedStrings,
       valueColumnWhitelist: null,
-      cellTypeColumnWhitelist: new Set(matchIndex === undefined ? [keyIndex] : [keyIndex, matchIndex]),
+      cellTypeColumnWhitelist: new Set([keyIndex, ...typeIndexes.values()]),
       collectAllColumns: (rowR) => rowR === found.headerRow,
-      onRow: ({ rowR, values, hasAnyCellText, cellTypes }) => {
+      onRow: ({ rowR, values, hasAnyCellText, hasUnreadableCell, cellTypes }) => {
         if (rowR === found.headerRow) {
           if (!headersEqual(values, definition.headers)) {
             if (sourceType === SOURCE_TYPES.PENDING && !projection.custom) {
@@ -488,20 +498,23 @@ async function streamRowsWithDefinition(filePath, sourceType, {
           }
           return;
         }
-        if (rowR < found.headerRow || !hasAnyCellText) return;
+        if (rowR < found.headerRow) return;
+        // 整行只有没有计算结果的公式、或读不完整的分段文字时不能当空行略过：交给逐行校验报出。
+        if (!hasAnyCellText && !(typeIndexes.size > 0 && hasUnreadableCell)) return;
         if (headersEqual(values, definition.headers)) {
           const error = new BigTableImportError(`${workbook.sourceFile} / ${found.sheet.name}：第 ${rowR} 行存在重复业务表头`, []);
           error.code = 'vcc-sheet-ambiguous';
           throw error;
         }
         rowCount += 1;
+        rowCellTypes = cellTypes;
         onDataRow({
           rowR,
           values: projection.project(values),
           sourceFile: workbook.sourceFile,
           sheetName: found.sheet.name,
-          keyCellType: cellTypes && cellTypes[keyIndex],
-          matchCellType: matchIndex === undefined ? undefined : cellTypes && cellTypes[matchIndex]
+          keyCellType: keyCellTypeOf(cellTypes),
+          cellTypeOf
         });
         if (rowCount % 10000 === 0 && typeof onProgress === 'function') {
           onProgress({ sourceFile: workbook.sourceFile, sheetName: found.sheet.name, rowCount });

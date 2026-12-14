@@ -61,6 +61,53 @@ function createPreprocessScratchWriter(db, recordId) {
   };
 }
 
+// 一条拒付只对应一条通道行。每条拒付按以下次序定归属，其余仍可入库的行改判格式异常：
+//   0 库中已有的匹配关系；
+//   1 本批行对应的库中旧行（幂等跳过或冲突）：旧行没有匹配记录，无法证明不是这条拒付，宁可提示核对也不重复计入；
+//     旧行已匹配另一条拒付的除外；
+//   2 本批幂等判定后仍可入库的行，按读取顺序取第一条。
+// 只从本批匹配行（每月约 2 万）出发按 id 取暂存行；CROSS JOIN 固定连接顺序，避免规划器改扫全部暂存行。
+const DUPLICATE_CLAIMS_SQL = `
+  SELECT staging_row_id, main_recon_id, holder_order_no, holder_rank
+  FROM (
+    SELECT staging_row_id, main_recon_id, order_no, claim_rank,
+           FIRST_VALUE(order_no) OVER claims AS holder_order_no,
+           FIRST_VALUE(claim_rank) OVER claims AS holder_rank
+    FROM (
+      SELECT matched.staging_row_id, matched.main_recon_id, matched.dispute_row_id,
+             staging.idempotency_key AS order_no,
+             CASE WHEN staging.disposition IS NULL THEN 2 ELSE 1 END AS claim_rank
+      FROM temp.vcc_preprocess_matches AS matched
+      CROSS JOIN vcc_fin_op_import_staging_rows AS staging ON staging.id = matched.staging_row_id
+      WHERE matched.import_record_id = ?
+        AND (staging.disposition IS NULL OR (
+          staging.existing_effective_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM vcc_fin_op_channel_dispute_matches AS own
+            WHERE own.channel_order_no = staging.idempotency_key AND own.dispute_row_id <> matched.dispute_row_id
+          )
+        ))
+      UNION ALL
+      SELECT 0, existing.main_recon_id, existing.dispute_row_id, existing.channel_order_no, 0
+      FROM (SELECT DISTINCT dispute_row_id FROM temp.vcc_preprocess_matches WHERE import_record_id = ?) AS batch
+      CROSS JOIN vcc_fin_op_channel_dispute_matches AS existing ON existing.dispute_row_id = batch.dispute_row_id
+    )
+    WINDOW claims AS (PARTITION BY dispute_row_id ORDER BY claim_rank, staging_row_id)
+  )
+  WHERE claim_rank = 2 AND order_no <> holder_order_no
+`;
+
+function rejectDuplicateDisputeClaims(db, recordId) {
+  const reject = db.prepare(`
+    UPDATE vcc_fin_op_import_staging_rows
+    SET disposition = 'format_error', validation_field = '主对账id', validation_message = ? WHERE id = ?
+  `);
+  for (const row of db.prepare(DUPLICATE_CLAIMS_SQL).all(recordId, recordId)) {
+    const holder = `渠道订单号“${row.holder_order_no}”`;
+    const reason = [`已匹配已导入的${holder}`, `在本批还对应此前已导入的${holder}`, `已匹配同批${holder}`][Number(row.holder_rank)];
+    reject.run(`一条拒付明细只能对应一条通道明细：拒付明细“${row.main_recon_id}”${reason}，本行未导入，请核对是否重复`, row.staging_row_id);
+  }
+}
+
 // 在导入提升事务内调用（暂存行的处置结果已定、尚未清理）。返回写入导入记录的预处理摘要。
 function promoteChannelPreprocess(db, { recordId, targetMonth, insertedCount, noDisputeDeclared, provenance }) {
   const matchedRowCount = Number(db.prepare(`
@@ -254,10 +301,6 @@ function createDisputeLookup(db) {
     SELECT id, main_recon_id, subject, bill_date, settlement_currency, settlement_amount, received_amount
     FROM vcc_fin_op_dispute_rows WHERE id = ?
   `);
-  const selectClaim = db.prepare(`
-    SELECT channel_order_no FROM vcc_fin_op_channel_dispute_matches
-    WHERE dispute_row_id = ? ORDER BY id LIMIT 1
-  `);
   return Object.freeze({
     size: ids.size,
     findDispute(mainReconId) {
@@ -273,10 +316,6 @@ function createDisputeLookup(db) {
         settlementAmount: row.settlement_amount,
         receivedAmount: row.received_amount
       };
-    },
-    findMatchedOrder(disputeId) {
-      const row = selectClaim.get(disputeId);
-      return row ? row.channel_order_no : null;
     }
   });
 }
@@ -296,5 +335,6 @@ module.exports = {
   monthIsArchived,
   parseImportRecordPreprocess,
   promoteChannelPreprocess,
+  rejectDuplicateDisputeClaims,
   saveImportRecordPreprocess
 };

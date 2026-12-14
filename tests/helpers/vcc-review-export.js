@@ -34,11 +34,11 @@ async function createReviewFixture(t, { subjects = ['甲', '乙'], pendingSameCu
   add('费用', T.FEE_FX, subjects.map((subject) => ({ 订单号: `fee-${subject}`, BillDate: '2026-06-01', 公司主体: subject,
     业务部门: 'VCC', 对手部门: 'OPS', 业务子类型: '手续费', 出入方向: 'out', 我方币种: 'USD', 我方到账金额: '2' })));
   // 通道主体由拒付明细按「主对账id」回填。backfillChannelAmount：实际到账金额留空，由拒付明细补为 3；
-  // 'formula' 时为无缓存值的公式（导入视为空）。
+  // 'formula' 时改为结算金额是无缓存值的公式，由拒付明细补为 3（实际到账金额等计算列是这种公式时整行过滤，不回填）。
   for (const subject of subjects) add(subject, T.CHANNEL, [{ 渠道订单号: `channel-${subject}`, 账单日期: '2026-06-01',
     主对账id: `recon-${subject}`, MID: '000009876543210', 借贷方向: 'in',
-    ...(backfillChannelAmount ? { 通道名称: 'XPAY', billdate: '2026-06-02', 结算币种: 'EUR', 结算金额: '3',
-      实际到账金额: backfillChannelAmount === 'formula' ? { t: 'n', f: '1+2' } : '' }
+    ...(backfillChannelAmount ? { 通道名称: 'XPAY', billdate: '2026-06-02', 结算币种: 'EUR',
+      ...(backfillChannelAmount === 'formula' ? { 结算金额: { t: 'n', f: '1+2' }, 实际到账金额: '3' } : { 结算金额: '3', 实际到账金额: '' }) }
       : { 通道名称: 'CITI', 交易金额: '3', 交易币种: 'EUR' }) }]);
   add('Pending', T.PENDING, subjects.map((subject) => ({ PendingBizId: `pending-${subject}`, 平账账期: '2026-06', 主体: subject,
     对账类型: 'VCC_clearing_credit', 金额: '5', 币种: 'USD', 流水_币种: pendingSameCurrency ? 'USD' : 'EUR', 流水_对账金额: '5',

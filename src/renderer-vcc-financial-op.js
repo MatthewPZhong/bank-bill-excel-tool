@@ -185,7 +185,8 @@
         const crossMonthRows = crossMonthSkips.reduce((sum, [, count]) => sum + (Number(count) || 0), 0);
         if (record.status === 'all_skipped' && crossMonthRows > 0 && crossMonthRows === Number(record.skippedCount)) {
           disputeFromOtherMonths = true;
-          const channelHeld = detailRecords.some((item) => item.sourceType === 'channel' && String(item.status).startsWith('failed'));
+          // 只有被拒付门禁拦下的通道才归因到拒付文件；通道因自身原因失败时另有异常行数与待处理提示
+          const channelHeld = detailRecords.some((item) => item.sourceType === 'channel' && item.heldByDispute === true);
           details.push(`本批拒付明细全部已随 ${crossMonthSkips.map(([other]) => other).sort().join('、')} 导入，${channelHeld ? '通道明细未导入，' : ''}请确认是否选错文件`);
         }
       }

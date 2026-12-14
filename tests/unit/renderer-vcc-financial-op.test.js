@@ -156,8 +156,15 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
       records: [{ sourceType: 'dispute', status: 'all_skipped', insertedCount: 0, skippedCount,
         preprocess: { crossMonthSkips: { '2026-06': 5 } } }, ...others]
     });
-    assert.match(overlapped(5, [{ sourceType: 'channel', status: 'failed_validation', insertedCount: 0, skippedCount: 0 }]).message,
+    assert.match(overlapped(5, [{ sourceType: 'channel', status: 'failed_validation', insertedCount: 0, skippedCount: 0, heldByDispute: true }]).message,
       /全部已随 2026-06 导入，通道明细未导入，请确认是否选错文件/);
+    // 通道因自身原因失败（过滤异常，或只有表头）时不归因到拒付文件
+    assert.doesNotMatch(overlapped(5, [{ sourceType: 'channel', status: 'failed_validation', insertedCount: 0, skippedCount: 0, rawCount: 0 }]).message,
+      /通道明细未导入/);
+    const channelFailed = overlapped(5, [{ sourceType: 'channel', status: 'failed_validation', insertedCount: 0, skippedCount: 0,
+      rawCount: 2, formatErrorCount: 2 }]).message;
+    assert.match(channelFailed, /全部已随 2026-06 导入，请确认是否选错文件.*异常 2 行/);
+    assert.doesNotMatch(channelFailed, /通道明细未导入/);
     assert.deepEqual(overlapped(5), {
       message: '2026-07 导入完成：拒付明细新增 0 行，拒付明细幂等跳过 5 行，本批拒付明细全部已随 2026-06 导入，请确认是否选错文件',
       tone: 'warning'

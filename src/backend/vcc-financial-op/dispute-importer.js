@@ -30,11 +30,11 @@ async function readDisputeRows({ files, targetMonth, recordId, onProgress, shoul
           sheetIndex: sheet.sheetIndex,
           headerRow: sheet.headerRow,
           sourceHeaders: sheet.sourceHeaders,
-          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType }) => {
+          onDataRow: ({ rowR, values, sourceFile, sheetName, keyCellType, cellTypeOf }) => {
             throwIfCancelled(shouldCancel);
             rows.push({
               ...mapDisputeRow({
-                values, keyCellType, sheetName, sourceRow: rowR, sourceFile: file.fileName || sourceFile
+                values, keyCellType, cellTypeOf, sheetName, sourceRow: rowR, sourceFile: file.fileName || sourceFile
               }),
               importSourceId: Number(file.importSourceId)
             });

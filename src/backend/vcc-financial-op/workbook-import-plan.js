@@ -6,7 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const {
   SOURCE_TYPES, SOURCE_LABELS, SOURCE_DEFINITIONS, SYSTEM_OP_HEADERS,
-  PENDING_RAW_CONTRACT_V2, headersEqual, isLegacyPendingHeaders, normalizeHeaderRow
+  EXPORT_ONLY_STRUCTURES, PENDING_RAW_CONTRACT_V2, headersEqual, isLegacyPendingHeaders, normalizeHeaderRow
 } = require('./definitions');
 const { describeHeaderMismatch } = require('../file-service/header-structure-diff');
 const { hashSourceFile } = require('./source-lineage');
@@ -82,6 +82,12 @@ function classifyHeaderRow(values, rules = HEADER_RULES) {
   if (isLegacyPendingHeaders(actual)) {
     return { status: 'invalid', sourceType: SOURCE_TYPES.PENDING, code: 'pending-template-contract-mismatch',
       message: '旧 48 列 Pending 模板不能重新导入，请使用当前 46 列模板', candidates: [] };
+  }
+  // 不附“在模板文件导入新版本”的指引：按它启用后重新导入，主体与回填记录会丢失。先比长度：每个非空行都会走到这里。
+  const exported = EXPORT_ONLY_STRUCTURES.find((item) => item.headers.length === actual.length && headersEqual(actual, item.headers));
+  if (exported) {
+    return { status: 'invalid', sourceType: exported.sourceType, code: 'vcc-exported-structure',
+      message: `${exported.name}不能重新导入，请使用源系统导出的原表`, candidates: [] };
   }
   const actualSet = new Set(actual.filter(Boolean));
   const candidates = rules.map((rule) => {
@@ -169,6 +175,9 @@ async function inspectWorkbook(filePath, {
 // v3.2.29 拒付明细整组成功或整组不入库：预检就用正式导入同一读取与校验规则逐行核对，
 // 任一行不合规或同批同键不同内容，该 Sheet 置为 invalid（整个计划不能提交），并列出行号。
 const DISPUTE_DIAGNOSTIC_LIMIT = 50;
+// 两个数在前、年在后的日期文本先按日/月/年读（全软件同一规则）。同一张表里有只能读成月/日/年的日期时，
+// 其余月、日分不清的行会被读反，不能继续。
+const DAY_OR_MONTH_FIRST = /^(\d{1,2})[-/.](\d{1,2})[-/.](?:\d{4}|\d{2})(?!\d)/;
 
 async function validateDisputeSources(file, sources, { disputeKeys, onProgress, shouldCancel }) {
   const disputeSources = sources.filter((source) => (
@@ -177,6 +186,8 @@ async function validateDisputeSources(file, sources, { disputeKeys, onProgress, 
   if (disputeSources.length === 0) return;
   const { openWorkbookSheets, streamDetailRows } = require('./workbook-reader');
   const { mapDisputeRow } = require('./dispute-rows');
+  const { cellText } = require('./row-mapper');
+  const { indexes } = SOURCE_DEFINITIONS[SOURCE_TYPES.DISPUTE];
   const workbook = await openWorkbookSheets(file.filePath);
   try {
     for (const source of disputeSources) {
@@ -187,23 +198,29 @@ async function validateDisputeSources(file, sources, { disputeKeys, onProgress, 
         problemRows += 1;
         if (problems.length < DISPUTE_DIAGNOSTIC_LIMIT) problems.push(`第 ${sourceRow} 行：${message}`);
       };
+      let monthFirst = null;
+      const ambiguousDates = [];
       await streamDetailRows(file.filePath, SOURCE_TYPES.DISPUTE, {
         workbook,
         sheetName: source.sheetName,
         sheetIndex: source.sheetIndex,
         headerRow: source.headerRow,
         sourceHeaders: source.sourceHeaders,
-        onDataRow: ({ rowR, values, keyCellType }) => {
+        onDataRow: ({ rowR, values, keyCellType, cellTypeOf }) => {
           if (shouldCancel && shouldCancel()) throw planError('vcc-import-cancelled', '已取消预检');
           scanned += 1;
           if (scanned % 10000 === 0) {
             onProgress?.({ phase: 'preflight', fileName: file.fileName, sheetName: source.sheetName, rows: scanned });
           }
-          const row = mapDisputeRow({ values, keyCellType, sheetName: source.sheetName, sourceRow: rowR });
+          const row = mapDisputeRow({ values, keyCellType, cellTypeOf, sheetName: source.sheetName, sourceRow: rowR });
+          const billDate = cellText(values[indexes.BillDate], cellTypeOf('BillDate'));
+          const [leading, following] = (billDate.match(DAY_OR_MONTH_FIRST) || []).slice(1).map(Number);
+          if (leading <= 12 && following > 12) monthFirst ||= { rowR, billDate };
           if (row.problems.length > 0) {
             report(rowR, row.problems.map((problem) => problem.message).join('；'));
             return;
           }
+          if (leading <= 12 && following <= 12 && leading !== following) ambiguousDates.push({ rowR, billDate });
           const first = disputeKeys.get(row.mainReconId);
           if (!first) {
             disputeKeys.set(row.mainReconId, { contentHash: row.contentHash,
@@ -214,6 +231,11 @@ async function validateDisputeSources(file, sources, { disputeKeys, onProgress, 
         }
       });
       if (scanned === 0) report(source.headerRow, '表头下没有数据行；当月确实没有拒付时，请不要选择该文件，并在预检弹窗勾选「本月无拒付明细」');
+      if (monthFirst) {
+        for (const item of ambiguousDates) {
+          report(item.rowR, `BillDate“${item.billDate}”分不清月和日（第 ${monthFirst.rowR} 行“${monthFirst.billDate}”是月/日/年），请把该列改为 2026-06-12 这类写法`);
+        }
+      }
       source.disputeRowCount = scanned;
       if (problemRows === 0) continue;
       source.status = 'invalid';

@@ -25,6 +25,7 @@
 - `vcc_fin_op_channel_corrections` 加 `origin TEXT NOT NULL DEFAULT 'manual'`（manual / auto）、`value_source TEXT`。
 - `vcc_fin_op_import_records` 加 `preprocess_json TEXT`，`source_type` CHECK 加 `dispute`；`vcc_fin_op_dataset_deletions.source_type` CHECK 加 `dispute`。
 - 放宽 CHECK 用整表重建：取 `sqlite_master` 原 SQL 替换枚举 → 建新表 → `INSERT … SELECT *` → 双向 EXCEPT 核对 → DROP → RENAME → 重建索引、触发器、自增序号。须关外键并在单事务内完成；`effective_rows` 不动。
+- 缺表的 v2 库（v3.2.16 及更早）：补齐与 v2 → v3 在 `storage-upgrade.js` 的同一事务内完成，任一步失败，结构、数据与合同标记都回到升级前。
 - `ensureVccStorageCompletion(db)` 统一完成“缺任一就补齐全部”；由 `storage-upgrade.js`（专用连接、断言前）、`migrations.js`、`MP/vcc-financial-op-storage-rebuild.js`（v1 候选库）调用，幂等。
 
 `preprocess_json`：
@@ -47,10 +48,13 @@
 - **选文件返回**：计划附 `disputeStatus`（拒付导入状态、行数、是否已有通道明细、是否已归档）。
 - **交接**：通道成员可不带 `subject`；旧清单带 `subject` 的摘要不变。
 - **编排**（`import-service.js`）：拒付组排第一。`dispute-importer.js` 在内存里映射整组（月约 2 万行），单事务全部写入或全部不写。
-- **通道门禁**：同批拒付失败、同批拒付没有给本月带来任何行且本月没有自己的拒付行、状态为 `none` 且未声明、状态为 `stale` → 通道记录直接 `failed_validation`，不读原表。
-- **预处理**（`channel-dispute-match.js`，纯函数）：`createChannelPreprocessor({targetMonth, findDispute, findMatchedOrder}).process(values, matchCellType)` → `{values, subject, dispute, backfills, problem}`。一条拒付只认一条通道行：行映射通过后由 `confirm` 占用，库中已有的匹配关系按 `dispute_row_id` 索引查。`detail-importer.js` 在 `mapDetailRow` 前调用；`problem` 使该行成为 `format_error`。
-- **匹配键类型**：通道定义的 `matchHeader`（主对账id）与幂等键一起进入 `cellTypeColumnWhitelist`，读取时取单元格类型。
-- **拒付金额**（`dispute-rows.js` `amountText`）：有效数字超过 15 位、且 15 位写法与原值是同一个双精度数时按 15 位取值。
+- **通道门禁**：同批拒付失败、同批拒付没有给本月带来任何行且本月没有自己的拒付行、状态为 `none` 且未声明、状态为 `stale` → 通道记录直接 `failed_validation`，不读原表；本次返回的记录带 `heldByDispute: true`，完成提示只看这个标记归因，通道因自身原因失败时不算。
+- **预处理**（`channel-dispute-match.js`，纯函数）：`createChannelPreprocessor({targetMonth, findDispute}).process(values, cellTypeOf)` → `{values, subject, dispute, backfills, problem}`。`detail-importer.js` 在 `mapDetailRow` 前调用；`problem` 使该行成为 `format_error`。
+- **一条拒付只认一条通道行**（`dispute-repository.js` `rejectDuplicateDisputeClaims`）：在提升事务内、幂等判定（`markRowsAgainstEffective`、`markMixedBatchKeys`）之后用一条 SQL 定归属，其余行改判 `format_error`。逐行处理时还不知道哪些行最终入库，不能在那时占用。只从本批匹配行出发按主键取暂存行，2 万匹配行、400 万暂存行约 0.03–0.8 秒。
+- **单元格类型**：通道、拒付定义的 `typedHeaders`（通道为主对账id、通道名称，以及参与计算或作为回填来源的日期、币种、金额共 10 列；拒付为 6 个必填列）进入 `cellTypeColumnWhitelist`，读取时按内置列名取类型，用户模板改名换序后仍然对应。`row-scanner.js` 对取类型的列，把有公式、没有缓存值的单元格标为 `formula-uncached`；公式算出空文本（`t="str"` 带空 `<v>`）仍是空值。内联文本分成多段（含注音）时标为 `inlineStr-partial`：取值仍是最后一段，因为已入库明细的内容哈希按它计算，不能改；由 `channel-dispute-match.js`、`dispute-rows.js` 对实际用到的列拒绝。业务键不在 `typedHeaders` 里的原表把它还原为 `inlineStr`，判重不变。整行无文字，但有未计算公式或末段为空的分段文字时 `hasUnreadableCell` 为真，通道、拒付不当空行略过；各段都没有文字的仍是空单元格。
+- **看得见的文字**（`row-mapper.js` `cellText(value, cellType)`）：还原 `_xHHHH_` 转义，去掉 Unicode 格式字符（`\p{Cf}`，如零宽空格），再去首尾空白。共享字符串（类型 `s`）在 `workbook-parts.js` 已还原过，不再还原。中间仍有控制字符的由 `hasInnerControlChar` 查出并拒绝。只用于拒付取值、匹配键、判空和通道名称判断；原始列值与内容哈希不变。
+- **日期**：拒付 BillDate、通道由账单日期补 billdate 用 `normalizeDate(value, {strict: true})`，不存在的日期返回空，不滚入次月；时间与时区之间有空格时先去掉时区。通道 billdate、账期等原有列仍按宽松规则（登记 backlog B287）。月/日/年判断在 `workbook-import-plan.js` `validateDisputeSources` 按整张 Sheet 做。
+- **拒付金额**（`dispute-rows.js` `amountText`）：只还原 Excel 另存写出的浮点尾数——小数超过 2 位、恰好等于该双精度数按自身位数写出的结果，且 15 位写法是同一个双精度数；其余交给金额校验拒绝。
 - **留痕**：匹配与回填先写 TEMP 表（按暂存行 id），提升事务内只把 `accepted` 的行写入正式表，再清暂存。回填行数不受内存限制。
 - **冲突说明**（`detail-importer.js` `onlySubjectChanged`）：有效行不留原始列值，主体不同时把本次的行按旧主体重算哈希，与库中一致才说明只有主体变了；否则差异字段加「业务内容」，说明写明其他内容也有变化。
 - **哈希**：通道 `content_hash` 仍为 `{raw（回填后）, assignedSubject（匹配主体）}`，算法不变。
@@ -68,9 +72,11 @@
 ## 5. VCC：导出与血缘
 
 - 明细重建：`channel_corrections`（含自动回填）由 `channel-correction-lineage.js` 重放，主体取有效行；按（来源、Sheet、行号）逐行走唯一索引查询，不整份读进内存。
-- `review-export-plan.js`：成员带 `subject` 时才核对与行主体一致。
+- `review-export-plan.js`：成员带 `subject` 时才核对与行主体一致；回填字段在导入时的用户结构里没有对应列、且不是必需列（结算金额）时不写该格。
+- `definitions.js` `EXPORT_ONLY_STRUCTURES`：软件自己导出的通道校验原表、拒付校验表的表头；预检返回 `vcc-exported-structure`，模板文件按识别冲突拒绝。导出与识别共用同一份常量。
 - `vcc-financial-op-archive-lineage.js`、`storage-rebuild.js`：原件引用判断加入 `dispute_rows`；重建候选库时先补齐新表再核对原件引用。
 - 审计导出分类 `channel_backfill` → 「自动回填」；在主进程写出，每 2000 行让出一次事件循环。
+- 拒付校验表（`emitReconstructedDisputeRows`）逐行重新映射存档原件并核对内容哈希，直接输出映射后的规范值；校验原表输出原值。
 
 ## 6. 工具箱
 
@@ -86,7 +92,8 @@
 
 - `src/main-process/account-mapping-validation.js`（从 `src/main.js` 抽出）`validateAccountMappings`：网银大账号ID空白归一后校验、查重；清结算账号只去首尾空白。
 - `src/backend/file-service/account-mapping-lookup.js`：带空格的映射键另建忽略空格的索引，`file-service.js` 的 MerchantId、无币种兜底、跨 Sheet 回填共用；只差空格而设置不同的两条在账单用到时报错。
-- `matchMerchantIds`：带空格的键要求单元格包含完整键。
+- `src/main.js` `buildBigAccountRecognitionBasis`：有带空格的映射时，按单元格里完整写着的最长账户号取（`isWrittenInFull`），单元格完整写着某个带空格账户号时，不带空格的账户号之间也这样比较；候选按“整格一致 → 完整写出 → 只写着一段”拼接，去重键带上是否完整写出。`matchMerchantIds` 加 `requireFullMerchantId`。
+- `big-account-name-recognition.js` `findAccountIdHitsIgnoringSpaces`：带空格的账户号在文件名、Sheet 名里忽略空格匹配。命中末位是数字、后面像日期时带 `dateTail`，`dropCoveredHits` 不让它盖掉较短的账号，于是得到 `multiple-accounts`。较短的账号不带空格、按原文找不到时，由 `findHitsInsideDatedHits` 只在这种命中里面忽略空格补查；大账号库直接命中同一段文字时沿用 `dateTail`。
 
 ## 9. 测试
 
@@ -101,4 +108,5 @@
 | 合计 | 42.3 秒 | 33.2 秒 |
 | 峰值内存 | 317 MB | 336 MB |
 
-- 本机门禁（2026-12-13）：`npm run release-check` 通过，单测 11007 通过、4 跳过（仅 Windows），集成 107 个脚本 4667 通过。Windows 未验证。
+- Codex 只读审查（gpt-6.3-astra）共 3 轮：P1 依次为 3、3、1 条，均已修复并补回归。第 2 轮修复后另做独立核查（随机对照：导入链路 2000 + 1600 + 400 组、账号识别约 7 万组），没有 P1；本分支引入的问题已修，原有问题登记 backlog B281–B287。第 3 轮的 P2 7 条、P3 1 条也已修复；这一轮的修复没有再经 Codex 复审，由新增用例（在修复前的代码上确认会失败）和随机对照验证：通道金额 3600 行静默错入账 0、误过滤 0，纯不带空格映射 3 万组与 v3.2.28 差异 0。
+- 门禁（2026-12-13）：三轮审查修复后的代码 `npm run release-check` 通过，单测 11035 通过、4 跳过，集成 107 个脚本 4668 通过。此前两次未完成：一次 `renderer-lifecycle` 673/676（偶发，见 backlog B264），一次运行中进程被终止、没有失败用例，原因未查明。Windows 未验证。

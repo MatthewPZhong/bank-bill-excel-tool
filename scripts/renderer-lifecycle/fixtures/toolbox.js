@@ -847,11 +847,46 @@ async function runBrowserCase(caseIndex) {
     env.dispose(); passed.push('续接：可选值暂时读不回时保留选择，重试后恢复');
   }
 
+  if (caseIndex === 32) {
+    let respond = null;
+    const complete = (request) => ({ ...request, status: 'success', valuesState: 'complete', values: ['USD', 'EUR'] });
+    const env = setupResumable({ splitReadValues: (request) => (respond ? respond(request) : Promise.resolve(complete(request))) });
+    const valuesText = () => query(env.top(), '.toolbox-split-values-dropdown-btn').textContent;
+    const toMultiple = () => change(query(env.top(), '[data-field="multiple-files-enabled"]'), true);
+    await env.importFile();
+    await env.pickValue(env.top(), env.top(), 'EUR');
+    click(env.top());
+
+    let release = null, reads = 0;
+    respond = (request) => { reads += 1; return new Promise((resolve) => { release = () => resolve(complete(request)); }); };
+    await env.importFile(); await env.choose('confirm');
+    toMultiple();
+    release(); await tick();
+    equal([valuesText(), reads], ['EUR', 1], '读回前切到多文件：第一组仍是原来选的值，不重复读取');
+    click(query(env.top(), '[data-action="cancel"]'));
+
+    await env.importFile(); await env.choose('middle');
+    respond = null;
+    await env.pickValue(env.top(), env.top(), 'EUR');
+    click(env.top());
+    respond = () => Promise.resolve({ status: 'failed', message: '后台资源不足' });
+    await env.importFile(); await env.choose('confirm');
+    toMultiple();
+    respond = null;
+    query(env.top(), '.toolbox-split-values-dropdown-btn').click(); await tick();
+    equal(valuesText(), 'EUR', '读取失败后切到多文件，重试成功仍是原来选的值');
+    query(env.top(), '.toolbox-split-values-dropdown-btn').click();
+    input(query(env.top(), '.toolbox-split-file-name-input'), '欧元');
+    click(query(env.top(), '[data-action="complete"]')); await tick();
+    equal(env.calls.exports[0].groups, [{ fileName: '欧元.xlsx', field: 'Currency', values: ['EUR'] }], '按原来选的值导出');
+    env.dispose(); passed.push('续接：可选值读回前或读取失败时切换到多文件，保留原来选的值');
+  }
+
   return passed;
 }
 
 module.exports = async ({ js, load, reset, assert, test }) => {
-  const labels = ["读取锁、父子会话、单多模式替换、草稿转换、取消", "按行拆分、原 token、重复提交拒绝、busy、结果告警返回", "单字段选值导出与保存取消", "多文件合法命名、token 与重复提交拒绝", "按行计数与最大文件数校验", "强制销毁后的读取晚到无效", "强制销毁后的导出晚到无效", "Main stale 错误原样反馈、不重试旧 token", "空字段、空选、切字段重置不发导出", "多文件非法名、重复名、字段继承和一至八组边界", "缺读取身份先失败，预提交拒绝恢复可操作态", "合并成功取消失败、路径转义和二十条格式提示", "v2 默认首字段首次加载、失败重试、空列与 rows 独立", "v2 切列取消、迟到隔离、多组去重及独立选中项", "v2 单列加载中单文件切多文件", "v2 单列加载中多文件切单文件", "v2 双向切模式后失败可重试", "v2 删除共享请求发起组后其余组可选值提交", "v2 发起组改字段后其余组接纳原字段结果", "v2 模式交接后关闭取消共享请求且隔离迟到结果", "v2 迟到读取不覆盖其他分组缓存面板", "v2 两组乱序返回只打开最近请求的面板", "v2 旧请求先完成仍等待最近请求的面板", "v2 关闭面板使迟到打开意图失效且缓存可复用", "续接：误点空白并关闭工具箱后恢复单文件字段与值", "续接：恢复按行拆分的行数与原来选的值", "续接：可反复恢复多文件各组的文件名、字段和值", "续接：取消询问、重新选择文件与取消选择文件", "续接：源文件已变化时说明原因并转为重新选择文件", "续接：保存取消与导出失败后保留，导出成功或源文件已变化后清除", "续接：字段页被替换后保留，强制关闭期间导出成功则清除", "续接：可选值暂时读不回时保留选择，重试后恢复"];
+  const labels = ["读取锁、父子会话、单多模式替换、草稿转换、取消", "按行拆分、原 token、重复提交拒绝、busy、结果告警返回", "单字段选值导出与保存取消", "多文件合法命名、token 与重复提交拒绝", "按行计数与最大文件数校验", "强制销毁后的读取晚到无效", "强制销毁后的导出晚到无效", "Main stale 错误原样反馈、不重试旧 token", "空字段、空选、切字段重置不发导出", "多文件非法名、重复名、字段继承和一至八组边界", "缺读取身份先失败，预提交拒绝恢复可操作态", "合并成功取消失败、路径转义和二十条格式提示", "v2 默认首字段首次加载、失败重试、空列与 rows 独立", "v2 切列取消、迟到隔离、多组去重及独立选中项", "v2 单列加载中单文件切多文件", "v2 单列加载中多文件切单文件", "v2 双向切模式后失败可重试", "v2 删除共享请求发起组后其余组可选值提交", "v2 发起组改字段后其余组接纳原字段结果", "v2 模式交接后关闭取消共享请求且隔离迟到结果", "v2 迟到读取不覆盖其他分组缓存面板", "v2 两组乱序返回只打开最近请求的面板", "v2 旧请求先完成仍等待最近请求的面板", "v2 关闭面板使迟到打开意图失效且缓存可复用", "续接：误点空白并关闭工具箱后恢复单文件字段与值", "续接：恢复按行拆分的行数与原来选的值", "续接：可反复恢复多文件各组的文件名、字段和值", "续接：取消询问、重新选择文件与取消选择文件", "续接：源文件已变化时说明原因并转为重新选择文件", "续接：保存取消与导出失败后保留，导出成功或源文件已变化后清除", "续接：字段页被替换后保留，强制关闭期间导出成功则清除", "续接：可选值暂时读不回时保留选择，重试后恢复", "续接：可选值读回前或读取失败时切换到多文件，保留原来选的值"];
   for (let index = 0; index < labels.length; index += 1) {
     await test(labels[index], async () => {
       await reset();

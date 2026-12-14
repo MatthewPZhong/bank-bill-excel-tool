@@ -816,7 +816,7 @@
           headers: safeHeaders,
           valuesByField: safeValuesByField,
           splitReadToken, dataRowCount, maxRowSplitFiles,
-          initialGroup: { field: currentFieldName(), values: getSelectedValues() },
+          initialGroup: { field: currentFieldName(), values: [...selectedValues] },
           _session,
           onComplete,
           onCancel
@@ -950,9 +950,10 @@
       // 缓存可接纳迟到结果，共享面板只响应最近一次打开意图。
       let panelIntentGeneration = 0;
       let busy = false;
+      const initialEntry = fieldState(_session, safeValuesByField, safeHeaders[initialFieldIndex]);
       const initialValues = new Set(
         (initialGroup && Array.isArray(initialGroup.values) ? initialGroup.values : [])
-          .filter((value) => fieldState(_session, safeValuesByField, safeHeaders[initialFieldIndex]).values.includes(value))
+          .filter((value) => initialEntry.state !== 'complete' || initialEntry.values.includes(value))
       );
       const groups = initialDraft
         ? initialDraft.groups.map((group) => ({

@@ -33,14 +33,19 @@ function upgradeVccStorageFile(dbPath, { faultInjector } = {}) {
     completionRequired = version >= 2 && vccStorageCompletionRequired(inspector);
     if (version >= 2 && !completionRequired) assertVccStorageContract(inspector, version);
   } finally { inspector.close(); }
-  if (completionRequired) completeVccStorageFile(dbPath, version, faultInjector);
-  if (version !== 2) return { upgraded: false, fromVersion: version, toVersion: version };
+  if (version !== 2) {
+    if (completionRequired) completeVccStorageFile(dbPath, version, faultInjector);
+    return { upgraded: false, fromVersion: version, toVersion: version };
+  }
 
+  // 缺表的 v2 库：补齐与 v2 → v3 放在同一事务，后半段失败时结构也回到升级前，旧版程序仍能打开。
   const migrationDb = new DatabaseSync(dbPath);
   let result;
   let failure;
   try {
-    migrationDb.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE');
+    // 补齐要重建带外键的表，须在开事务前关闭外键；提交前由 migrateVccStorageContractV3 做 foreign_key_check
+    migrationDb.exec(`PRAGMA foreign_keys = ${completionRequired ? 'OFF' : 'ON'}; PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE`);
+    if (completionRequired) ensureVccStorageCompletion(migrationDb, { faultInjector });
     result = migrateVccStorageContractV3(migrationDb, { faultInjector });
     migrationDb.exec('COMMIT');
     if (faultInjector) faultInjector('after-commit');
@@ -55,7 +60,8 @@ function upgradeVccStorageFile(dbPath, { faultInjector } = {}) {
   inspector = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const persistedVersion = getVccStorageContractVersion(inspector);
-    assertVccStorageContract(inspector, persistedVersion);
+    // 缺表的 v2 库回滚后仍缺表，不符合当前版本的表集合，不做这项断言
+    if (!(failure && completionRequired && persistedVersion === 2)) assertVccStorageContract(inspector, persistedVersion);
     if (failure) {
       failure.persistedContractVersion = persistedVersion;
       failure.migrationCommitted = persistedVersion === 3;

@@ -2202,7 +2202,80 @@ test('v3.2.29 表头上方识别账号：带空格的映射须整个出现在单
       assert.deepEqual(bridge([cell], mappings), ['M004'], cell);
     }
     for (const cell of ['NGN wallet', 'NGN  wallet', 'Account: NGN wallet']) assert.deepEqual(bridge([cell], mappings), ['M001'], cell);
+    // 账户号后面跟着以 2 开头的日期：不是 NGN wallet 2
+    for (const cell of ['NGN wallet 20261210', 'NGN wallet 2026-12-01']) assert.deepEqual(bridge([cell], mappings), ['M001'], cell);
   }
+});
+
+test('v3.2.29 表头上方识别账号：带空格与不带空格的映射互为前缀时取单元格里完整写着的账号，与映射先后无关', () => {
+  const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const buildBasis = loadFunction(
+    'buildBigAccountRecognitionBasis',
+    ['findHeaderRowNumbersInRawRows', 'normalizeCell', 'matchMerchantIds'],
+    [loadFunction('findHeaderRowNumbersInRawRows', ['normalizeCell', 'buildExpectedHeaderCandidates'], [normalize, buildExpectedHeaderCandidates]),
+      normalize, matchMerchantIds]
+  );
+  const first = (cells, entries) => buildBasis({
+    rawRows: [...cells.map((cell) => [cell]), ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
+    expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
+    accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+  }).bridgeCandidatesByBlock[0][0]?.clearingAccountId;
+  const cases = [
+    [[['NGNwallet', 'M001'], ['NGN wallet 2', 'M002']], {
+      M002: ['NGNwallet2', 'NGN  wallet  2', 'NGN\u00a0wallet\u00a02', 'NGN-wallet-2', 'Account: NGN wallet 2', 'Account: NGNwallet2'],
+      M001: ['NGNwallet', 'NGN wallet', 'Account: NGN wallet', 'NGN wallet 20261210', 'NGNwallet 2月', 'NGNwallet 2月28日']
+    }],
+    [[['NGN wallet', 'M001'], ['NGNwallet2', 'M002']], {
+      M001: ['NGNwallet', 'NGN\u00a0wallet', 'NGN-wallet'], M002: ['NGNwallet2', 'Account: NGN wallet 2']
+    }],
+    [[['NGN wallet', 'M001'], ['NGNwallet2', 'M002']], {
+      M001: ['NGN wallet 20261210', 'NGN wallet 2026-12-01', 'Account: NGN wallet (20261210)'], M002: ['NGN wallet 2', 'NGN wallet 2 20261210']
+    }],
+    [[['NGN', 'M001'], ['NGN wallet', 'M002']], { M002: ['Account: NGN wallet', 'NGNwallet'], M001: ['NGN'] }],
+    // 三条依次包含，较长的两条都不带空格
+    [[['NGN wallet', 'M001'], ['NGNwallet2', 'M002'], ['NGNwallet2-01', 'M003']], {
+      M003: ['Account: NGN wallet 2-01', 'NGN wallet 2-01', 'NGNwallet2-01'], M002: ['Account: NGN wallet 2', 'NGNwallet2'], M001: ['Account: NGN wallet']
+    }],
+    [[['NGN wallet', 'M001'], ['NGNwalletA', 'M002'], ['NGNwalletAB', 'M003']], {
+      M003: ['Account: NGN wallet AB'], M002: ['Account: NGN wallet A'], M001: ['Account: NGN wallet']
+    }]
+  ];
+  for (const [entries, expected] of cases) {
+    for (const mappings of [entries, [...entries].reverse()]) {
+      for (const [merchantId, cells] of Object.entries(expected)) {
+        for (const cell of cells) assert.equal(first([cell], mappings), merchantId, `${JSON.stringify(mappings)} ${cell}`);
+      }
+    }
+  }
+  // 较远一行写着完整账号（不换行空格），离表头较近一行只写币种：不被只靠反向子串命中的不带空格映射抢先
+  for (const entries of [[['NGN001', 'M009'], ['NGN wallet', 'M002']], [['NGN wallet', 'M002'], ['NGN001', 'M009']]]) {
+    assert.equal(first(['NGN\u00a0wallet', 'NGN'], entries), 'M002');
+  }
+  // 有带空格的映射时，近处的笔数、页码、币种不抢先：它们只是某条账号的一部分
+  for (const near of [['期初余额', 0], ['页码', 1], ['币种', 'NGN']]) {
+    const entries = [['6222 0001 0001', 'M001'], ['622200010002', 'M002'], ['NGN001', 'M009']];
+    for (const mappings of [entries, [...entries].reverse()]) {
+      const basis = buildBasis({
+        rawRows: [['账号：6222 0001 0001'], near, ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
+        expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
+        accountMappingByBankId: Object.fromEntries(mappings.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+      });
+      assert.equal(basis.bridgeCandidatesByBlock[0][0].clearingAccountId, 'M001', near.join(' '));
+    }
+  }
+  // 同一行先有短单元格、后有完整账号时，仍取这一行的完整账号
+  for (const entries of [[['NGN001', 'M009'], ['NGN wallet', 'M002']], [['NGN wallet', 'M002'], ['NGN001', 'M009']]]) {
+    const basis = buildBasis({
+      rawRows: [['付款方：NGN wallet'], ['币种', 'NGN', '账号：NGN001 活期'], ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
+      expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
+      accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+    });
+    assert.equal(basis.bridgeCandidatesByBlock[0][0].clearingAccountId, 'M009');
+  }
+  // 纯不带空格的映射保持原有结果（按先后取第一条）
+  assert.equal(first(['A/C A12345'], [['A1234', 'M001'], ['A12345', 'M002']]), 'M001');
+  assert.equal(first(['A/C A12345'], [['A12345', 'M002'], ['A1234', 'M001']]), 'M002');
 });
 
 test('v3.2.19 原始账单预处理：上一段被过滤掉的交易行不作为下一段的账号桥接候选', () => {

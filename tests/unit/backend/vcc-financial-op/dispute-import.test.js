@@ -3,6 +3,7 @@
 // v3.2.29 拒付明细导入、通道门禁、匹配与回填入库（真实 XLSX → 预检 → 存档交接 → importFiles）。
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const repository = require('../../../../src/backend/vcc-financial-op-db/repository');
 const { inspectWorkbookImportPlan, resolveImportPlan } = require('../../../../src/backend/vcc-financial-op/workbook-import-plan');
 const {
@@ -154,7 +155,7 @@ test('跨账期：次月文件里的重复拒付跳过并登记归属账期，�
     channel([channelRow({ 账单日期: '2026-07-01', billdate: '2026-07-02' })])
   ], { month: '2026-07' });
   assert.deepEqual(july.byType[T.DISPUTE].preprocess, { version: 1, crossMonthSkips: { '2026-06': 1 } });
-  // 本批拒付一行都没给 7 月带来：可能选错文件，先不导通道；确认后单独导入通道即可。
+  // 本批拒付一行都没给 7 月带来：可能选错文件，先不导通道（结果带 heldByDispute 供完成提示归因）；确认后单独导入通道即可。
   assert.equal(july.byType[T.CHANNEL].status, 'failed_validation');
   assert.match(july.byType[T.CHANNEL].errorMessage, /全部已随 2026-06 导入，2026-07 没有新增拒付行.*单独重新导入通道明细/);
   const alone = await importSheets(env, [
@@ -239,6 +240,274 @@ test('一条拒付只对应一条通道行：同批第二条、后续批次均�
   assert.match(messages[2].description, /拒付明细“R-1”已匹配已导入的渠道订单号“CH-1”/);
   assert.deepEqual(env.rows("SELECT idempotency_key, signed_amount FROM vcc_fin_op_effective_rows WHERE source_type = 'channel'"),
     [{ idempotency_key: 'CH-1', signed_amount: '10' }]);
+});
+
+// 各行只给渠道订单号、主对账id 与差异列；返回本次通道记录与按订单号列出的异常说明。
+async function importChannel(env, rows, options) {
+  const record = (await importSheets(env, [channel(rows)], options)).byType[T.CHANNEL];
+  const anomalies = env.rows(`SELECT category, idempotency_key, description FROM vcc_fin_op_import_anomalies
+    WHERE import_record_id = ? AND category IN ('format_error', 'idempotent_conflict') ORDER BY idempotency_key, id`, record.recordId);
+  return { record, counts: counts(record).slice(2), of: (key) => anomalies.filter((row) => row.idempotency_key === key) };
+}
+const effectiveChannels = (env) => env.rows(`SELECT effective.idempotency_key AS order_no, effective.subject, effective.signed_amount AS amount,
+    matched.main_recon_id AS dispute
+  FROM vcc_fin_op_effective_rows AS effective
+  LEFT JOIN vcc_fin_op_channel_dispute_matches AS matched ON matched.channel_order_no = effective.idempotency_key
+  WHERE effective.source_type = 'channel' ORDER BY effective.idempotency_key`)
+  .map((row) => [row.order_no, row.subject, row.amount, row.dispute].join('/'));
+const order = (渠道订单号, 主对账id, overrides = {}) => channelRow({ 渠道订单号, 主对账id, ...overrides });
+const EMPTY_AMOUNT = Object.freeze({ 结算币种: '', 结算金额: '', 实际到账金额: '' });
+
+test('幂等冲突的行不占用拒付：同批真正对应的通道行照常入库，与行序无关', async (t) => {
+  for (const reversed of [false, true]) {
+    const env = environment(t);
+    await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2', 公司主体: 'PPUS' }), disputeRow({ 主对账ID: 'R-3', 公司主体: 'PPUS' })]),
+      channel([order('CH-1', 'R-1')])]);
+    const rows = [order('CH-1', 'R-2'), order('CH-2', 'R-2', EMPTY_AMOUNT), order('CH-3', 'R-3')];
+    const first = await importChannel(env, reversed ? [...rows].reverse() : rows);
+    assert.deepEqual(first.counts, [2, 0, 0, 1], `reversed=${reversed}`);
+    assert.match(first.of('CH-1')[0].description, /主体由“PPUK”变为“PPUS”/);
+    assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-2/PPUS/10/R-2', 'CH-3/PPUS/10/R-3']);
+    assert.equal(env.rows("SELECT * FROM vcc_fin_op_channel_corrections WHERE idempotency_key = 'CH-2'").length, 3);
+    assert.deepEqual((await importChannel(env, rows)).counts, [0, 2, 0, 1], '重导结果稳定');
+  }
+});
+
+test('同批同键不同内容互相冲突时都不占用拒付', async (t) => {
+  const cases = [
+    { name: '都指向同一条拒付', rows: [order('CH-1', 'R-1'), order('CH-1', 'R-1', { MID: '9' }), order('CH-2', 'R-1')], expected: ['CH-2/PPUK/10/R-1'], counts: [1, 0, 0, 2] },
+    { name: '分别指向两条拒付', rows: [order('CH-1', 'R-1'), order('CH-1', 'R-2'), order('CH-2', 'R-1'), order('CH-3', 'R-2')],
+      expected: ['CH-2/PPUK/10/R-1', 'CH-3/PPUS/10/R-2'], counts: [2, 0, 0, 2] }
+  ];
+  for (const item of cases) {
+    for (const reversed of [false, true]) {
+      const env = environment(t);
+      await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2', 公司主体: 'PPUS' })])]);
+      const result = await importChannel(env, reversed ? [...item.rows].reverse() : item.rows);
+      assert.deepEqual([result.counts, effectiveChannels(env)], [item.counts, item.expected], `${item.name} reversed=${reversed}`);
+    }
+  }
+});
+
+test('同一条拒付：重复行只跳过，另一渠道订单号的每一行都过滤且不留回填；重导时已入库的行不受影响', async (t) => {
+  const env = environment(t);
+  await importSheets(env, [dispute([disputeRow()])]);
+  const first = await importChannel(env, [order('CH-1', 'R-1', EMPTY_AMOUNT), order('CH-1', 'R-1', EMPTY_AMOUNT),
+    order('CH-2', 'R-1', EMPTY_AMOUNT), order('CH-2', 'R-1', EMPTY_AMOUNT)]);
+  assert.deepEqual(first.counts, [1, 1, 2, 0]);
+  assert.match(first.of('CH-2')[0].description, /拒付明细“R-1”已匹配同批渠道订单号“CH-1”/);
+  assert.deepEqual(env.rows('SELECT DISTINCT idempotency_key FROM vcc_fin_op_channel_corrections'), [{ idempotency_key: 'CH-1' }]);
+  // 另一渠道订单号排在前面：已入库的 CH-1 仍是幂等跳过，不会被写成“未导入”。
+  const again = await importChannel(env, [order('CH-2', 'R-1'), order('CH-1', 'R-1', EMPTY_AMOUNT)]);
+  assert.deepEqual(again.counts, [0, 1, 1, 0]);
+  assert.match(again.of('CH-2')[0].description, /拒付明细“R-1”已匹配已导入的渠道订单号“CH-1”/);
+  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1']);
+});
+
+test('库中旧行没有匹配记录、本批又指向该拒付：另一渠道订单号不入库，避免与旧行重复计入', async (t) => {
+  for (const reversed of [false, true]) {
+    const env = environment(t);
+    await importSheets(env, [channel([order('CH-1', 'R-1')])], { noDisputeDeclared: true });
+    await importSheets(env, [dispute([disputeRow()])], { month: '2026-07' });
+    const rows = [order('CH-1', 'R-1'), order('CH-2', 'R-1')];
+    const result = await importChannel(env, reversed ? [...rows].reverse() : rows, { noDisputeDeclared: true });
+    assert.deepEqual(result.counts, [0, 0, 1, 1], `reversed=${reversed}`);
+    assert.match(result.of('CH-2')[0].description, /拒付明细“R-1”在本批还对应此前已导入的渠道订单号“CH-1”，本行未导入，请核对是否重复/);
+    assert.deepEqual(effectiveChannels(env), ['CH-1/PPHK/10/']);
+  }
+});
+
+test('通道明细里没有计算结果的公式：逐行过滤，不填 PPHK 也不改取其他金额；有结果的照常', async (t) => {
+  const env = environment(t);
+  await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })])]);
+  const formula = (f) => ({ t: 'n', f });
+  const result = await importChannel(env, [
+    order('CH-1', { t: 's', f: '"R-1"', v: 'R-1' }, EMPTY_AMOUNT),
+    order('CH-2', formula('"R-2"'), EMPTY_AMOUNT),
+    order('CH-3', formula('"R-2"'), { 通道名称: 'CITI', 交易币种: 'USD', 交易金额: '7' }),
+    order('CH-4', 'X', { billdate: formula('DATE(2026,7,2)') }),
+    order('CH-5', 'X', { 实际到账金额: formula('30+10') }),
+    order('CH-6', 'X', { 结算币种: formula('"USD"') }),
+    order('CH-7', 'X', { 主对账id: { t: 's', f: 'IF(1,"","")', v: '' } })
+  ]);
+  assert.deepEqual(result.counts, [2, 0, 5, 0]);
+  for (const [key, field] of [['CH-2', '主对账id'], ['CH-3', '主对账id'], ['CH-4', 'billdate'], ['CH-5', '实际到账金额'], ['CH-6', '结算币种']]) {
+    assert.match(result.of(key)[0].description, new RegExp(`^${field}是没有计算结果的公式`), key);
+  }
+  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-7/PPHK/10/']);
+});
+
+test('拒付预检：逻辑值、错误值、没有结果的公式、超精度金额都判不合规并给出行号', async (t) => {
+  const env = environment(t);
+  const detailOf = async (overrides) => {
+    const plan = await inspectWorkbookImportPlan([writeSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2', ...overrides })])])]);
+    const [source] = plan.sources;
+    return [source.status, (source.diagnostics[0]?.detailLines || []).join('|')];
+  };
+  const bool = (v, f) => ({ t: 'b', v, ...(f ? { f } : {}) });
+  for (const [overrides, message] of [
+    [{ 实际到账金额: bool(false) }, /^第 3 行：实际到账金额是逻辑值/],
+    [{ 实际到账金额: bool(true, '1=1') }, /^第 3 行：实际到账金额是逻辑值/],
+    [{ 结算金额: bool(true) }, /结算金额是逻辑值/],
+    [{ 公司主体: bool(true) }, /公司主体是逻辑值/],
+    [{ BillDate: bool(true) }, /BillDate是逻辑值/],
+    [{ 公司主体: { t: 'e', v: 43, w: '#GETTING_DATA' } }, /公司主体.*是 Excel 错误值/],
+    [{ 公司主体: '#GETTING_DATA' }, /公司主体“#GETTING_DATA”是 Excel 错误值/],
+    [{ 主对账ID: { t: 'n', f: '"R-2"' } }, /主对账ID是没有计算结果的公式/],
+    [{ 公司主体: { t: 'n', f: '"PPUK"' } }, /公司主体是没有计算结果的公式/],
+    [{ 实际到账金额: { t: 'n', f: '5+5' } }, /实际到账金额是没有计算结果的公式/],
+    [{ 主对账ID: '#N/A' }, /主对账ID“#N\/A”是 Excel 错误值/],
+    [{ 主对账ID: { t: 'e', v: 23, w: '#REF!' } }, /主对账ID“#REF!”是 Excel 错误值/],
+    [{ BillDate: '06/31/2026' }, /BillDate“06\/31\/2026”无法解析为有效日期/],
+    [{ BillDate: '2026年6月31日' }, /BillDate“2026年6月31日”无法解析为有效日期/],
+    [{ 实际到账金额: '900000000000000.01' }, /实际到账金额超过 Excel 15 位有效数字限制/],
+    [{ 实际到账金额: '4.350000000000000001' }, /实际到账金额最多支持 2 位小数/]
+  ]) {
+    const [status, detail] = await detailOf(overrides);
+    assert.equal(status, 'invalid', JSON.stringify(overrides));
+    assert.match(detail, message);
+  }
+  assert.deepEqual(await detailOf({ 实际到账金额: { t: 'n', f: '5+5', v: 10 } }), ['ready', ''], '有计算结果的公式照常');
+
+  for (const BillDate of ['2026-06-12 00:00:00.0', '2026/6/12 8:00', '20260612', '2026年6月12日', { t: 'n', v: 46185.5 }, '2026-06-12T08:00:00+08:00']) {
+    assert.deepEqual(await detailOf({ BillDate }), ['ready', ''], `合法写法 ${JSON.stringify(BillDate)}`);
+  }
+
+  // 整行都是没有结果的公式：不能当空行略过（否则对应通道行会静默填 PPHK）。
+  const headers = ['主对账ID', '公司主体', 'BillDate', '结算币种', '结算金额', '实际到账金额', '渠道手续费'];
+  const [status, detail] = await detailOf(Object.fromEntries(headers.map((header) => [header, { t: 'n', f: '"x"' }])));
+  assert.equal(status, 'invalid');
+  assert.match(detail, /^第 3 行：/);
+  // 公式在非必填列也一样；算出空文本的公式仍按空行略过
+  const onlyFee = (渠道手续费) => detailOf({ ...Object.fromEntries(headers.map((header) => [header, ''])), 渠道手续费 });
+  assert.match((await onlyFee({ t: 'n', f: '5+5' }))[1], /^第 3 行：主对账ID不能为空/);
+  assert.deepEqual(await onlyFee({ t: 's', f: 'IF(1,"","")', v: '' }), ['ready', '']);
+});
+
+test('主对账ID 末尾带回车换行时仍是同一个编号：不能绕过一对一，也不能重复导入拒付', async (t) => {
+  const ID = '20260612#A#00000000000001';
+  const env = environment(t);
+  const result = await importSheets(env, [dispute([disputeRow({ 主对账ID: ID })]),
+    channel([order('CH-1', ID, EMPTY_AMOUNT), order('CH-2', `${ID}\r\n`, EMPTY_AMOUNT)])]);
+  assert.deepEqual(counts(result.byType[T.CHANNEL]).slice(2), [1, 0, 1, 0]);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/${ID}`]);
+  const again = await importSheets(env, [dispute([disputeRow({ 主对账ID: `${ID}\r\n`, 公司主体: 'PPUK\r\n', 结算币种: 'USD\r\n' })])]);
+  assert.equal(again.byType[T.DISPUTE].status, 'all_skipped');
+  const plan = await inspectWorkbookImportPlan([writeSheets(env, [dispute([disputeRow({ 主对账ID: ID }), disputeRow({ 主对账ID: `${ID}\r\n`, 公司主体: 'PPUS' })])])]);
+  assert.equal(plan.sources[0].status, 'invalid', '同批同键不同内容');
+});
+
+test('内联分段文本：拒付预检拒绝，通道主对账id 过滤；不把其中一段当成金额或编号', async (t) => {
+  const ExcelJS = require('exceljs');
+  const env = environment(t);
+  const { SOURCE_TYPES, getSourceDefinition } = require('../../../../src/backend/vcc-financial-op/definitions');
+  const rich = (...parts) => ({ richText: parts.map((text, index) => ({ text, font: { bold: index === 0 } })) });
+  const write = async (name, type, row) => {
+    const filePath = path.join(env.dir, name);
+    const book = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: filePath, useSharedStrings: false });
+    const sheet = book.addWorksheet('Sheet1');
+    const { headers } = getSourceDefinition(type);
+    sheet.addRow([...headers]).commit();
+    sheet.addRow(headers.map((header) => row[header] ?? '')).commit();
+    await book.commit();
+    return filePath;
+  };
+  const plan = await inspectWorkbookImportPlan([await write('拒付分段.xlsx', SOURCE_TYPES.DISPUTE, disputeRow({ 实际到账金额: rich('12', '3.45') }))]);
+  assert.equal(plan.sources[0].status, 'invalid');
+  assert.match(plan.sources[0].diagnostics[0].detailLines[0], /实际到账金额的文字分段设置了格式/);
+  await importSheets(env, [dispute([disputeRow()])]);
+  const channelFile = await write('通道分段.xlsx', SOURCE_TYPES.CHANNEL, channelRow({ 主对账id: rich('R', '-1') }));
+  const record = (await importPaths(env, [channelFile])).byType[T.CHANNEL];
+  assert.deepEqual(counts(record).slice(2), [0, 0, 1, 0]);
+  // 回填来源只读到一段：123.45 不能按 3.45 计入
+  const sourceFile = await write('清算分段.xlsx', SOURCE_TYPES.CHANNEL,
+    channelRow({ 渠道订单号: 'CH-2', 主对账id: 'X', ...EMPTY_AMOUNT, 清算金额: rich('12', '3.45') }));
+  assert.deepEqual(counts((await importPaths(env, [sourceFile])).byType[T.CHANNEL]).slice(2), [0, 0, 1, 0]);
+  assert.deepEqual(effectiveChannels(env), []);
+  // 字体里的 <family> 不是公式：空的富文本单元格按空值回填
+  const emptyRich = { richText: [{ text: '', font: { name: 'Calibri', family: 2 } }] };
+  const emptyFile = await write('空富文本.xlsx', SOURCE_TYPES.CHANNEL, channelRow({ 渠道订单号: 'CH-3', ...EMPTY_AMOUNT, 实际到账金额: emptyRich }));
+  assert.deepEqual(counts((await importPaths(env, [emptyFile])).byType[T.CHANNEL]).slice(2), [1, 0, 0, 0]);
+  assert.deepEqual(effectiveChannels(env), ['CH-3/PPUK/10/R-1']);
+
+  // 账单日期只读到后半段：12 月的行不能混进 2 月
+  const december = await write('账单日期分段.xlsx', SOURCE_TYPES.CHANNEL,
+    channelRow({ 渠道订单号: 'CH-4', 主对账id: '', 账单日期: rich('1', '2/25/2026'), billdate: '2026-12-25' }));
+  const february = environment(t);
+  assert.deepEqual(counts((await importPaths(february, [december], { targetMonth: '2026-02', noDisputeDeclared: true })).byType[T.CHANNEL]).slice(2), [0, 0, 1, 0]);
+});
+
+test('整行都是末段为空的分段文字：拒付预检列出该行，不当空行略过；各段都空的行仍是空行', async (t) => {
+  const ExcelJS = require('exceljs');
+  const env = environment(t);
+  const { getSourceDefinition } = require('../../../../src/backend/vcc-financial-op/definitions');
+  const { headers } = getSourceDefinition(T.DISPUTE);
+  const inspect = async (name, wrap) => {
+    const filePath = path.join(env.dir, name);
+    const book = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: filePath, useSharedStrings: false });
+    const sheet = book.addWorksheet('Sheet1');
+    sheet.addRow([...headers]).commit();
+    sheet.addRow(headers.map((header) => disputeRow()[header] ?? '')).commit();
+    const second = disputeRow({ 主对账ID: 'R-2', 公司主体: 'PPUS' });
+    sheet.addRow(headers.map((header) => (second[header] ? { richText: wrap(second[header]).map((text, index) => ({ text, font: { bold: index === 0 } })) } : null))).commit();
+    await book.commit();
+    return (await inspectWorkbookImportPlan([filePath])).sources[0];
+  };
+  const hidden = await inspect('末段为空.xlsx', (text) => [text, '']);
+  assert.equal(hidden.status, 'invalid');
+  assert.match(hidden.diagnostics[0].detailLines[0], /^第 3 行：主对账ID的文字分段设置了格式/);
+  const blank = await inspect('各段都空.xlsx', () => ['', '']);
+  assert.deepEqual([blank.status, blank.disputeRowCount], ['ready', 1]);
+});
+
+test('主对账ID：中间换行时拒付不能提交、通道过滤；共享字符串里字面的 _x000D_ 是另一个编号', async (t) => {
+  const XLSX = require('xlsx');
+  const { getSourceDefinition } = require('../../../../src/backend/vcc-financial-op/definitions');
+  const env = environment(t);
+  const ID = '20260612#A#00000000000001';
+  const broken = ID.replace('#A#', '#A#\n');
+  const plan = await inspectWorkbookImportPlan([writeSheets(env, [dispute([disputeRow({ 主对账ID: ID }), disputeRow({ 主对账ID: broken })])])]);
+  assert.match(plan.sources[0].diagnostics[0].detailLines[0], /^第 3 行：主对账ID中间带有换行等看不见的字符/);
+  const result = await importSheets(env, [dispute([disputeRow({ 主对账ID: ID })]),
+    channel([order('CH-1', ID, EMPTY_AMOUNT), order('CH-2', broken, EMPTY_AMOUNT), order('CH-3', ID.replace('#A#', '#A#\r'), EMPTY_AMOUNT)])]);
+  assert.deepEqual(counts(result.byType[T.CHANNEL]).slice(2), [1, 0, 2, 0]);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/${ID}`]);
+
+  // 共享字符串里字面的 _x000D_ 按 Excel 的写法存成 _x005F_x000D_（SheetJS 写出时不转义下划线，直接写转义后的文字）
+  const { headers } = getSourceDefinition(T.CHANNEL);
+  const row = order('CH-4', `${ID}_x005F_x000D_`);
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([headers, headers.map((header) => row[header] ?? '')]), '通道');
+  const shared = path.join(env.dir, '共享字符串.xlsx');
+  XLSX.writeFile(book, shared, { bookSST: true });
+  const record = (await importPaths(env, [shared])).byType[T.CHANNEL];
+  assert.deepEqual([record.insertedCount, record.preprocess.matchedRowCount, record.preprocess.fallbackRowCount], [1, 0, 1], record.errorMessage);
+});
+
+test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，月日分不清的行列出行号并拒绝', async (t) => {
+  const env = environment(t);
+  const inspect = async (...dates) => (await inspectWorkbookImportPlan([writeSheets(env, [dispute(
+    dates.map((BillDate, index) => disputeRow({ 主对账ID: `R-${index}`, BillDate })))])])).sources[0];
+  const mixed = await inspect('06/12/2026', '2026-06-01', '06/13/2026', '06/06/2026', '7/1/2026');
+  assert.equal(mixed.status, 'invalid');
+  assert.deepEqual(mixed.diagnostics[0].detailLines.map((line) => line.slice(0, 31)),
+    ['第 2 行：BillDate“06/12/2026”分不清月和日', '第 6 行：BillDate“7/1/2026”分不清月和日（'].map((line) => line.slice(0, 31)));
+  assert.match(mixed.diagnostics[0].detailLines[0], /第 4 行“06\/13\/2026”是月\/日\/年/);
+  for (const dates of [['12/06/2026', '13/06/2026'], ['06/13/2026', '06/30/2026'], ['06/12/2026', '2026-06-13'],
+    ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 UTC']]) {
+    assert.equal((await inspect(...dates)).status, 'ready', dates.join('、'));
+  }
+});
+
+test('拒付明细里带零宽字符的编号、主体、币种与金额按看得见的文字入库', async (t) => {
+  const env = environment(t);
+  const zw = '\u200b';
+  const result = await importSheets(env, [
+    dispute([disputeRow({ 主对账ID: `R-1${zw}`, 公司主体: `PPUK${zw}`, 结算币种: `USD${zw}`, 实际到账金额: `10${zw}` })]),
+    channel([order('CH-1', `${zw}R-1`, EMPTY_AMOUNT)])
+  ]);
+  assert.equal(result.byType[T.CHANNEL].preprocess.matchedRowCount, 1);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/R-1`]);
 });
 
 test('模板的主对账ID 写法（带 # 的文本）照常匹配', async (t) => {

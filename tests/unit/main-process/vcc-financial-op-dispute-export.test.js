@@ -14,6 +14,8 @@ const {
 const {
   readVccDatasetSourceSnapshotFromDb
 } = require('../../../src/main-process/read-only-exports/vcc-financial-op/query');
+const { EXPORT_ONLY_STRUCTURES } = require('../../../src/backend/vcc-financial-op/definitions');
+const { inspectWorkbookImportPlan } = require('../../../src/backend/vcc-financial-op/workbook-import-plan');
 const {
   MONTH, T, archiveSourcesFor, channelRow, createEnvironment, disputeRow, importSheets
 } = require('../../helpers/vcc-dispute-import');
@@ -61,6 +63,27 @@ test('拒付明细校验原表为 37 列原值；校验表末尾给出是否匹�
     [['R-1', '是', 'CH-1'], ['R-2', '否', ''], ['R-4', '是', 'CH-2'], ['R-3', '是', 'CH-3']]);
 });
 
+test('拒付明细校验表显示入库并用于回填的值：日期不显示序列号，金额不带浮点尾数，CNH 记为 CNY', async (t) => {
+  const env = createEnvironment();
+  t.after(() => env.close());
+  await importSheets(env, [{ name: '拒付', type: T.DISPUTE, rows: [disputeRow({
+    BillDate: { t: 'n', v: 46185, z: 'yyyy-mm-dd' }, 结算币种: 'CNH', 结算金额: '1,200.50', 实际到账金额: { t: 'n', v: 4.35 }
+  })] }]);
+  const outputPath = path.join(env.dir, 'out.xlsx');
+  const read = async (targetKind) => {
+    await writeDatasetWorkbook({ db: env.db, targetMonth: MONTH, sourceType: T.DISPUTE, targetKind, outputPath,
+      archiveSources: archiveSourcesFor(env, T.DISPUTE) });
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(outputPath);
+    const [headers, values] = [1, 2].map((index) => book.worksheets[0].getRow(index).values.slice(1));
+    return Object.fromEntries(headers.map((header, index) => [header, String(values[index] ?? '')]));
+  };
+  const fields = ['主对账ID', '公司主体', 'BillDate', '结算币种', '结算金额', '实际到账金额'];
+  const pick = (row) => fields.map((field) => row[field]);
+  assert.deepEqual(pick(await read(EXPORT_KINDS.CHECK)), ['R-1', 'PPUK', '2026-06-12', 'CNY', '1200.5', '4.35']);
+  assert.deepEqual(pick(await read(EXPORT_KINDS.RAW)), ['R-1', 'PPUK', '46185', 'CNH', '1,200.50', '4.35'], '校验原表仍是原值');
+});
+
 test('通道明细校验原表末尾带主体，回填后的值与校验表一致', async (t) => {
   const env = await environment(t);
   const raw = await env.export(T.CHANNEL, EXPORT_KINDS.RAW);
@@ -73,6 +96,20 @@ test('通道明细校验原表末尾带主体，回填后的值与校验表一�
   assert.deepEqual(check.records.map((row) => [row.渠道订单号, row.公司主体, row.统计币种, row.发生额]), [
     ['CH-1', 'PPUK', 'USD', '10'], ['CH-2', 'PPUK', 'USD', '10'], ['CH-3', 'PPUS', 'CNY', '3'], ['CH-4', 'PPHK', 'USD', '10']
   ]);
+});
+
+test('软件导出的通道校验原表、拒付校验表不能重新导入，提示不指向模板文件', async (t) => {
+  const env = await environment(t);
+  for (const [sourceType, targetKind] of [[T.CHANNEL, EXPORT_KINDS.RAW], [T.DISPUTE, EXPORT_KINDS.CHECK]]) {
+    const exported = await env.export(sourceType, targetKind);
+    assert.ok(EXPORT_ONLY_STRUCTURES.some((item) => item.sourceType === sourceType
+      && JSON.stringify(item.headers) === JSON.stringify(exported.headers)), '禁止导入的结构与实际导出表头一致');
+    const plan = await inspectWorkbookImportPlan([path.join(env.dir, `out-${sourceType}-${targetKind}.xlsx`)]);
+    const [diagnostic] = plan.sources[0].diagnostics;
+    assert.deepEqual([plan.sources[0].status, diagnostic.code], ['invalid', 'vcc-exported-structure']);
+    assert.match(JSON.stringify(diagnostic), /不能重新导入，请使用源系统导出的原表/);
+    assert.doesNotMatch(JSON.stringify(diagnostic), /模板文件/);
+  }
 });
 
 test('存档原件被改动或缺失时拒付导出失败，不生成文件', async (t) => {

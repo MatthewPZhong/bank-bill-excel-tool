@@ -3208,10 +3208,29 @@ function buildBigAccountRecognitionBasis({
     }))
     .filter((mapping) => mapping.bankId && mapping.clearingAccountId);
   const containsFullBankId = (text, bankId) => matchMerchantIds(text, bankId, { requireFullMerchantId: true }) !== 'none';
-  // v3.2.29：单元格写着更长的账户号（NGN wallet 2）时，其中较短的带空格账户号（NGN wallet）不算，不按账户映射的枚举顺序取
-  const isCoveredByLongerBankId = (cellText, bankId) => bridgeMappings.some((other) => (
-    containsFullBankId(cellText, other.bankId) && containsFullBankId(other.bankId, bankId) && !containsFullBankId(bankId, other.bankId)
-  ));
+  // v3.2.29：以下规则只在账户映射里有带空格的账户号（NGN wallet）时生效，纯不带空格的映射仍按原有的双向子串识别。
+  const compactSpaces = (text) => text.replace(/\s+/g, '');
+  const spacedMappings = bridgeMappings.filter((mapping) => /\s/.test(mapping.bankId));
+  // 单元格里完整写着该账户号（字符之间可夹分隔符）；账户号以数字开头 / 结尾时，紧挨着的不能还是数字或年月日：
+  //   「NGN wallet 20261210」「NGNwallet 2月」是 NGN wallet 加日期，不是 NGN wallet 2
+  const bankIdPatterns = new Map();
+  const isWrittenInFull = (cellText, bankId) => {
+    if (!containsFullBankId(cellText, bankId)) return false;
+    if (!bankIdPatterns.has(bankId)) {
+      const chars = Array.from(bankId.replace(/[\s\-_()（）[\]【】]/g, ''));
+      const body = chars.map((char) => char.replace(/[.*+?^${}|\\/]/g, '\\$&')).join('[\\s\\-_()（）[\\]【】]*');
+      bankIdPatterns.set(bankId, new RegExp(`${/[0-9]/.test(chars[0]) ? '(?<![0-9])' : ''}${body}${
+        /[0-9]/.test(chars[chars.length - 1]) ? '(?![0-9年月日])' : ''}`));
+    }
+    return bankIdPatterns.get(bankId).test(cellText);
+  };
+  const isStrictlyLonger = (longer, bankId) => containsFullBankId(longer, bankId) && !containsFullBankId(bankId, longer);
+  // 单元格写着更长的账户号（NGN wallet 2）时，其中较短的（NGN wallet、NGNwallet）不算，不按账户映射的枚举顺序取。
+  //   不带空格的账户号只在单元格里完整写着某个带空格账户号时才这样判断，并排除没有完整写出的：只靠反向子串命中
+  //   （单元格写 NGNwallet，映射里是 NGNwallet2），或把后面日期的首位当成自己的末位（单元格写 NGN wallet 20261210）
+  const isCoveredInCell = (cellText, bankId, spacedInCell) => (/\s/.test(bankId) || spacedInCell.length > 0)
+    && (!isWrittenInFull(cellText, bankId)
+      || bridgeMappings.some((other) => isStrictlyLonger(other.bankId, bankId) && isWrittenInFull(cellText, other.bankId)));
   const bridgeCandidatesByBlock = [];
   const headerWindows = headerRowNumbers.map((headerRowNumber, index) => {
     const previousBoundary = index === 0 ? 0 : headerRowNumbers[index - 1];
@@ -3242,29 +3261,36 @@ function buildBigAccountRecognitionBasis({
       });
     // v3.2.21 B112：精确命中的候选排在模糊命中之前（与 findBigAccountMatchInRows 同一口径）。长账号按原文读取后，
     //   完整账号与其较短后缀可能同时命中，不能按账户映射的枚举顺序取。各自仍按离表头由近到远排列
+    //   v3.2.29：有带空格的账户号时，没有完整写出的模糊命中（「期初余额 0」里的 0 也是 622200010002 的一部分）再往后排
     const exactBridgeCandidates = [];
     const fuzzyBridgeCandidates = [];
+    const partialBridgeCandidates = [];
     const seenBridgeCandidates = new Set();
     for (let rowIndex = unverifiedLongNumber ? -1 : candidateRowsWithSource.length - 1; rowIndex >= 0; rowIndex -= 1) {
       const candidateRow = candidateRowsWithSource[rowIndex];
       for (const cellText of candidateRow.cells) {
+        const spacedInCell = spacedMappings.filter((mapping) => isWrittenInFull(cellText, mapping.bankId));
         for (const mapping of bridgeMappings) {
           // v3.2.29：带空格的网银账户号（NGN wallet）须完整出现在单元格里，只写着其中一段（NGN、wallet）的单元格不算
           const spacedBankId = /\s/.test(mapping.bankId);
-          const matchType = matchMerchantIds(cellText, mapping.bankId, { requireFullMerchantId: spacedBankId });
+          let matchType = matchMerchantIds(cellText, mapping.bankId, { requireFullMerchantId: spacedBankId });
           if (matchType === 'none') continue;
-          if (spacedBankId && matchType === 'fuzzy' && isCoveredByLongerBankId(cellText, mapping.bankId)) continue;
-          const candidateKey = `${candidateRow.sourceRow}\u0000${mapping.clearingAccountId}\u0000${matchType}`;
+          // 整个单元格只差空格（NGNwallet 2）按精确命中，与明细取值忽略空格的口径一致
+          if (spacedBankId && compactSpaces(cellText) === compactSpaces(mapping.bankId)) matchType = 'exact';
+          if (matchType === 'fuzzy' && ((spacedBankId && !spacedInCell.includes(mapping))
+            || isCoveredInCell(cellText, mapping.bankId, spacedInCell))) continue;
+          const partial = matchType === 'fuzzy' && spacedMappings.length > 0 && !isWrittenInFull(cellText, mapping.bankId);
+          const candidateKey = `${candidateRow.sourceRow}\u0000${mapping.clearingAccountId}\u0000${matchType}\u0000${partial}`;
           if (seenBridgeCandidates.has(candidateKey)) continue;
           seenBridgeCandidates.add(candidateKey);
-          (matchType === 'exact' ? exactBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
+          (matchType === 'exact' ? exactBridgeCandidates : partial ? partialBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
             sourceRow: candidateRow.sourceRow,
             clearingAccountId: mapping.clearingAccountId
           }));
         }
       }
     }
-    bridgeCandidatesByBlock.push(Object.freeze(exactBridgeCandidates.concat(fuzzyBridgeCandidates)));
+    bridgeCandidatesByBlock.push(Object.freeze(exactBridgeCandidates.concat(fuzzyBridgeCandidates, partialBridgeCandidates)));
     return Object.freeze({
       headerRowNumber: headerRowNumber + rowNumberOffset,
       candidateRows: Object.freeze(candidateRowsWithSource.map(

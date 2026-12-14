@@ -9,6 +9,9 @@ const {
   normalizeLegacyStoredCurrency,
   SYSTEM_OP_HEADERS,
   SYSTEM_OP_DEFINITION,
+  CHANNEL_EXPORT_SUBJECT_HEADER,
+  DISPUTE_CHECK_HEADERS,
+  DISPUTE_CHECK_DERIVED_HEADERS,
   getSourceDefinition,
   headersEqual
 } = require('../backend/vcc-financial-op/definitions');
@@ -39,8 +42,6 @@ const MAX_DATA_ROWS_PER_SHEET = 1048575;
 const WORKBOOK_ABORT_TIMEOUT_MS = 2000;
 const EXPORT_KINDS = Object.freeze({ RAW: 'raw', CHECK: 'check' });
 const ALLOWED_SOURCE_TYPES = new Set(Object.values(SOURCE_TYPES));
-// 通道明细原表没有主体列，主体由拒付明细匹配得出；导出校验原表时追加在最后一列。
-const CHANNEL_RAW_SUBJECT_HEADER = '主体';
 
 const CHECK_EXPORT_DEFINITIONS = Object.freeze({
   [SOURCE_TYPES.RECHARGE]: Object.freeze({
@@ -78,10 +79,8 @@ const CHECK_EXPORT_DEFINITIONS = Object.freeze({
   }),
   [SOURCE_TYPES.DISPUTE]: Object.freeze({
     label: 'VCC拒付明细_校验表',
-    sourceHeaders: Object.freeze([
-      '主对账ID', 'BillDate', '公司主体', '结算币种', '结算金额', '实际到账金额'
-    ]),
-    derivedHeaders: Object.freeze(['是否匹配', '渠道订单号'])
+    sourceHeaders: DISPUTE_CHECK_HEADERS,
+    derivedHeaders: DISPUTE_CHECK_DERIVED_HEADERS
   }),
   [SOURCE_TYPES.SYSTEM_OP]: Object.freeze({
     label: SOURCE_LABELS[SOURCE_TYPES.SYSTEM_OP],
@@ -365,7 +364,8 @@ function exportHeaders(scope) {
   if (scope.sourceType === SOURCE_TYPES.SYSTEM_OP) return [...SYSTEM_OP_HEADERS];
   if (scope.targetKind === EXPORT_KINDS.RAW) {
     const { headers } = getSourceDefinition(scope.sourceType);
-    return scope.sourceType === SOURCE_TYPES.CHANNEL ? [...headers, CHANNEL_RAW_SUBJECT_HEADER] : [...headers];
+    // 通道明细原表没有主体列，主体由拒付明细匹配得出：追加在最后一列（带此列的文件不能再导入，见 EXPORT_ONLY_STRUCTURES）。
+    return scope.sourceType === SOURCE_TYPES.CHANNEL ? [...headers, CHANNEL_EXPORT_SUBJECT_HEADER] : [...headers];
   }
   const definition = CHECK_EXPORT_DEFINITIONS[scope.sourceType];
   return [...definition.sourceHeaders, ...definition.derivedHeaders];
@@ -941,10 +941,10 @@ async function emitReconstructedDisputeRows(db, scope, archiveSources, emit) {
       for (const [sheetName, expectedRows] of sheets) {
         await streamStoredDetailRows(source.filePath, SOURCE_TYPES.DISPUTE, 1, {
           workbook, ...storedSheetSelection(member, sheetName, 1),
-          onDataRow: ({ values, rowR, keyCellType }) => {
+          onDataRow: ({ values, rowR, keyCellType, cellTypeOf }) => {
             const expected = expectedRows.get(Number(rowR));
             if (!expected) return;
-            const mapped = mapDisputeRow({ values, keyCellType, sheetName, sourceRow: rowR });
+            const mapped = mapDisputeRow({ values, keyCellType, cellTypeOf, sheetName, sourceRow: rowR });
             if (mapped.mainReconId !== expected.main_recon_id || mapped.contentHash !== expected.content_hash) {
               throw exportError(
                 'archive-row-integrity-failure',
@@ -952,14 +952,15 @@ async function emitReconstructedDisputeRows(db, scope, archiveSources, emit) {
               );
             }
             expectedRows.delete(Number(rowR));
-            const rawValues = values.map((value) => (value == null ? '' : String(value)));
             if (scope.targetKind === EXPORT_KINDS.RAW) {
-              emit(rawValues);
+              emit(values.map((value) => (value == null ? '' : String(value))));
               return;
             }
+            // 按 DISPUTE_CHECK_HEADERS 的列序给出入库并用于匹配、回填的值：日期单元格的原文是序列号，
+            //   金额可能带浮点尾数，CNH 已按 CNY 入库；照原文输出就对不上通道明细里回填的值。
             emit([
-              ...selectedValues(SOURCE_TYPES.DISPUTE, rawValues,
-                CHECK_EXPORT_DEFINITIONS[SOURCE_TYPES.DISPUTE].sourceHeaders),
+              mapped.mainReconId, mapped.billDate, mapped.subject,
+              mapped.settlementCurrency, mapped.settlementAmount, mapped.receivedAmount,
               expected.channel_order_no === null ? '否' : '是',
               expected.channel_order_no || ''
             ]);

@@ -96,13 +96,18 @@ test('没有补录、拒付相关表的 v2 库：升级到 v3 时一并补齐，
   legacy.registerVccStorageWriteCapability(old);
   downgradeToV3228(old, { dropCorrections: true });
   const before = contents(old);
+  const schemaOf = (db) => db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all().map((row) => ({ ...row }));
+  const schema = schemaOf(old);
   old.close();
-  assert.throws(() => upgradeVccStorageFile(file, {
-    faultInjector: (at) => { if (at.startsWith('after-widen:')) throw new Error(at); }
-  }), /after-widen/);
-  const untouched = open({ readOnly: true });
-  assert.deepEqual([contents(untouched), getVccStorageContractVersion(untouched)], [before, 2]);
-  untouched.close();
+  // 补表与 v2 → v3 在同一事务：任一阶段失败，结构、数据与合同标记都回到升级前
+  for (const phase of ['after-widen:vcc_fin_op_import_records', 'after-tables', 'after-indexes', 'after-guards', 'after-marker', 'before-commit']) {
+    assert.throws(() => upgradeVccStorageFile(file, {
+      faultInjector: (at) => { if (at === phase) throw new Error(at); }
+    }), (error) => error.message === phase && error.persistedContractVersion === 2 && !error.migrationCommitted && !error.verificationError, phase);
+    const untouched = open({ readOnly: true });
+    assert.deepEqual([contents(untouched), getVccStorageContractVersion(untouched), schemaOf(untouched)], [before, 2, schema], phase);
+    untouched.close();
+  }
 
   assert.deepEqual(upgradeVccStorageFile(file), { upgraded: true, fromVersion: 2, toVersion: 3 });
   const db = open();
