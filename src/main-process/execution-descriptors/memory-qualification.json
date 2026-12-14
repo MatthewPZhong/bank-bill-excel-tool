@@ -43,6 +43,54 @@
     {
       "profileId": "publication-io-low-v1",
       "policyDigest": "0f9dae6707ddce3aa0d3d4834cb4016d312c2f8108e78e5173408027833d9a39"
+    },
+    {
+      "profileId": "vcc-inspect-x4-v2",
+      "policyDigest": "af1b4e919c3ed22186a90d12569f83b78a344412bb79375de464babff8342fb5",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-vcc-import-v3.2.29-2026-12-14",
+        "releaseVersion": "3.2.29",
+        "confirmedAt": "2026-12-14",
+        "note": "用户决定不再做 Windows 验收，直接启用。依据：本机（macOS）合成数据与 v3.2.28 对照一致；同额度的 v1 档位用第一轮代码在 Windows 上用真实原表跑过，结果一致。v2 档位对应的代码没有在 Windows 上运行过。"
+      }
+    },
+    {
+      "profileId": "vcc-inspect-x2-v2",
+      "policyDigest": "3d44ba8687b9bb10cba567675f709f763f8aa3002d2c7d322979adbba8a49298",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-vcc-import-v3.2.29-2026-12-14",
+        "releaseVersion": "3.2.29",
+        "confirmedAt": "2026-12-14",
+        "note": "用户决定不再做 Windows 验收，直接启用。依据：本机（macOS）合成数据与 v3.2.28 对照一致；同额度的 v1 档位用第一轮代码在 Windows 上用真实原表跑过，结果一致。v2 档位对应的代码没有在 Windows 上运行过。"
+      }
+    },
+    {
+      "profileId": "vcc-inspect-x1-v2",
+      "policyDigest": "b9e5cc7765d4221109cb1233694779734c8cbf3dd9d44d0fdafc1c457cfcec4c",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-vcc-import-v3.2.29-2026-12-14",
+        "releaseVersion": "3.2.29",
+        "confirmedAt": "2026-12-14",
+        "note": "用户决定不再做 Windows 验收，直接启用。依据：本机（macOS）合成数据与 v3.2.28 对照一致；同额度的 v1 档位用第一轮代码在 Windows 上用真实原表跑过，结果一致。v2 档位对应的代码没有在 Windows 上运行过。"
+      }
+    },
+    {
+      "profileId": "vcc-import-x1-v2",
+      "policyDigest": "ec36ad89cc0a2b622e1632a36cc592bd4ae0ee9724bc7205fe2e94eb8ec032af",
+      "approval": {
+        "kind": "manual-acceptance",
+        "result": "PASS",
+        "reference": "manual-vcc-import-v3.2.29-2026-12-14",
+        "releaseVersion": "3.2.29",
+        "confirmedAt": "2026-12-14",
+        "note": "用户决定不再做 Windows 验收，直接启用。依据：本机（macOS）合成数据与 v3.2.28 对照一致；同额度的 v1 档位用第一轮代码在 Windows 上用真实原表跑过，结果一致。v2 档位对应的代码没有在 Windows 上运行过。"
+      }
     }
   ]
 }

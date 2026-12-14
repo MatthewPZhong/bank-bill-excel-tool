@@ -1,6 +1,6 @@
 # Spec — v3.2.29 VCC财务OP 导入预检与正式导入提速
 
-> status: apply（第二轮已实现，本地提交；未推送、未合入 release。Windows 验收与真实数据核对待用户，见 §8）
+> status: apply（第二轮已实现，四个内存档位已启用，本地提交；未推送、未合入 release。没有在 Windows 上验收第二轮代码，真实数据核对待用户，见 §8）
 > owner: pzhong1212
 > created: 2026-12-13
 > updated: 2026-12-14
@@ -60,7 +60,7 @@
 
 - 正式导入不并行（写同一个主库）。
 - 不改数据库结构、导出、归档和对账口径。
-- 不把新档位写进 `memory-qualification.json`，直到用户确认 Windows 验收通过。
+- 档位没有经用户确认就写进 `memory-qualification.json`（用户已于 2026-12-14 确认，见 U8）。
 
 ## 4. 用户已定的决策
 
@@ -72,7 +72,8 @@
 | U4 | 与工具箱拆分的三处差异 | 随计划一并批准 |
 | U5 | 新档位在用户确认 Windows 验收通过后才登记 | 随计划一并批准 |
 | U6 | 正式导入改临时表、预检按工作表分线程 | 2026-12-14 用户选「两项都改」，并批准第二轮计划 |
-| U7 | 验收包附带 v3.2.28 源码，用同一批真实原表核对新旧结果 | 随第二轮计划一并批准 |
+| U7 | 验收包附带 v3.2.28 源码，用同一批真实原表核对新旧结果 | 随第二轮计划一并批准；包不再制作（U8），脚本保留 |
+| U8 | 不做第二轮 Windows 验收包，四个档位直接启用，取代 U5 | 2026-12-14 用户：「这回不用打验收包啦，直接提交就好，直接启用」 |
 
 三处差异：
 
@@ -95,7 +96,7 @@
 - **对账专项**：正式导入按 `reconciliation-blindspot-pass` 核对。
 - **自动检查**：`npm run lint`、`npm run check:architecture`、`npm run test:unit`、`npm run test:integration`，最后 `npm run release-check`。
 - **性能**：真实应用内从选择文件跑到导入，记录改动前后的耗时与内存峰值。
-- **Windows 实机验收**：由用户执行 `scripts/verify-vcc-import-memory-profiles.js`，确认后才登记档位。
+- **Windows 实机验收**：原定由用户执行 `scripts/verify-vcc-import-memory-profiles.js`，确认后才登记档位；用户决定跳过，直接启用（U8）。
 
 ## 7. 结果
 
@@ -134,6 +135,6 @@ Windows 上同一批 1135 万行的估算：预检约 9～13 分钟，正式导�
 
 ## 8. 待澄清 / 需实机
 
-- Windows 上的实际提速、各档位的内存峰值：按 [windows-acceptance.md](windows-acceptance.md) 验收，登记 backlog B275。
+- Windows 上的实际提速、各档位的内存峰值：第二轮代码没有在 Windows 上跑过，登记 backlog B275。上线后看活动日志里的耗时与档位；需要逐项核对时按 [windows-acceptance.md](windows-acceptance.md) 运行脚本。
 - 一个月真实原表的导入条数与三类结果金额核对（⚠️ 资金红线，请人工复核，B275）。
 - 与拒付预处理分支合并时的处理见 techdoc.md 八，其中一处是资金红线。

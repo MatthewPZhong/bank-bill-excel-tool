@@ -4,9 +4,11 @@
 > 适用分支：`perf/vcc-finop-import-speed`
 > 依据：[spec.md](spec.md) §6、[techdoc.md](techdoc.md) 三
 
-## 为什么要验收
+> 状态：用户 2026-12-14 决定不做第二轮验收，四个档位已直接启用，也没有重新制作压缩包。本文与脚本保留，供以后核对结果、排查速度或调整档位时使用。
 
-多线程预检和正式导入前的内存申请，只有在 Windows 上验收通过、写进 `src/main-process/execution-descriptors/memory-qualification.json` 之后才会启用。没有写进清单时，应用仍用一个线程处理，读取方式的提速照常生效。
+## 用途
+
+在 Windows 上确认各档位的结果、内存与耗时，并可与 v3.2.28 逐项核对。只有写进 `src/main-process/execution-descriptors/memory-qualification.json` 的档位才会启用；没有写进清单时，应用用一个线程处理。
 
 ## 准备
 
@@ -85,6 +87,6 @@ node scripts/verify-vcc-import-memory-profiles.js --month 2026-11 --dir <放原�
 
 ## 验收之后
 
-第一轮（档位 `-v1`，2026-12-14）的结果见 [techdoc.md](techdoc.md) 6.7。代码和档位编号都已变化，需要按新压缩包重新跑一次。
+第一轮（档位 `-v1`，2026-12-14）的结果见 [techdoc.md](techdoc.md) 6.7。`-v2` 档位没有经过验收就已启用（见文首）。如果结果不通过，从 `memory-qualification.json` 删掉对应条目即可停用。
 
-确认通过后告诉我，我再把通过的档位写进 `memory-qualification.json`，每个档位单独记录本次确认的日期和版本。只要档位的额度有改动，摘要就会变化，需要重新验收。
+只要档位的额度有改动，摘要就会变化，清单里的条目随之失效，需要重新确认后登记；每个档位单独记录确认的日期和版本。

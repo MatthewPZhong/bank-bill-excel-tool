@@ -43,11 +43,11 @@ G4 并行改动由 XLSX 公共入口负责读取机制及资源/预算；G6 负�
 | [import-metrics.js](import-metrics.js) | 各阶段耗时、行数、读盘次数与内存峰值，写入活动日志；不收文件名、工作表名和单元格内容。 |
 | [vcc-financial-op-import-pool.js](../../main-process/vcc-financial-op-import-pool.js) | 多个线程同时预检：每个文件一个主线程，空闲线程协助剩余工作表最多的文件。出错时报选择顺序最靠前的文件；所有线程退出后才归还内存额度。 |
 | [vcc-financial-op-import-admission.js](../../main-process/vcc-financial-op-import-admission.js) | 按可用内存申请档位。排不上时每秒重试并可取消，满 60 秒改用原来的单线程方式。 |
-| [vcc-memory-profiles.js](../../main-process/execution-descriptors/vcc-memory-profiles.js) | 档位额度：预检 4 / 2 / 1 线程与正式导入。改动额度会改变摘要，须重新验收。 |
+| [vcc-memory-profiles.js](../../main-process/execution-descriptors/vcc-memory-profiles.js) | 档位额度：预检 4 / 2 / 1 线程与正式导入。改动额度会改变摘要，清单里的条目随之失效，须重新确认后登记。 |
 
 约定：
 
-- 档位写进 `memory-qualification.json` 之前不申请内存，按原来的单线程方式运行；只有用户确认 Windows 验收通过后才能登记。
+- 只有写进 `memory-qualification.json` 的档位会使用，且只在 Windows x64 生效；其他平台与没有登记的档位不申请内存，按原来的单线程方式运行。四个 `-v2` 档位由用户决定于 2026-12-14 直接启用，没有在 Windows 上验收过（backlog B275）。档位额度或导入代码的内存用量改变后，须由用户确认才能重新登记。
 - 正式导入始终是一个线程，写库、去重、校验、补录应用和内容哈希与档位无关。内存只在读取阶段检查，开始写正式表后不因内存中止，也不设堆上限。
 - 正式导入的中转行只存在导入线程自己连接的临时表里（`repository.js` 的 `prepareImportStaging`），原文另存一次性附加库；两者只能在事务外建立和丢弃。主库的 `vcc_fin_op_import_staging_rows` 只供恢复旧版本中断的导入，新导入不写它。
 - 判定从「默认写入」出发：`disposition IS NULL` 的中转行就是要写入正式表的行，跳过、冲突和异常的行必须先标记。新增判定时要放在写入之前，并保证写入、跳过、冲突与异常的合计等于读取行数，否则整组回滚。

@@ -5,7 +5,8 @@ const { validateExecutionMemoryConfig } = require('../background-execution/execu
 
 // VCC 财务OP 导入的内存档位。与工具箱拆分的 PHASES 分开维护，改这里不影响工具箱已验收档位的摘要。
 //   预检一档含多个线程，每个线程额度相同；正式导入固定一个线程。
-//   额度只用来按可用内存选档，不是对任意文件的最低配置承诺；档位写进 memory-qualification.json 之前不会被使用。
+//   额度只用来按可用内存选档，不是对任意文件的最低配置承诺。写进 memory-qualification.json 的档位才会使用；
+//   改动额度会改变摘要，清单里的条目随之失效，须重新确认后登记。
 const MIB = 1024 ** 2;
 
 // 单位 MiB。预检实测：100 万行、共享字符串写到临时文件时，一个线程的堆与 external 合计约 270 MiB，

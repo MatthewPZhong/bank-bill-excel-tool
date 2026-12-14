@@ -10,7 +10,7 @@
 //   7. 正式导入读取途中超过额度：批次记为失败、没有写入有效数据；重新导入改用原来的方式，有效行一致
 //   8. 正式导入中途取消：没有写入有效数据，内存额度归还
 //
-// 档位由实验策略启用，不改变生产资格清单。
+// 档位由随包资格清单启用；Windows 平台事实与可用内存是注入的，不代表 Windows 实机验收。
 // 用法：node scripts/integration/vcc-financial-op-import-admission.js
 
 'use strict';
@@ -33,7 +33,10 @@ const { createVccFinancialOpService } = require(path.join(ROOT, 'src/main-proces
 const { createVccImportAdmission } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-import-admission'));
 const { ADMISSION_OPERATION } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-diagnostics'));
 const { createResourceGovernor } = require(path.join(ROOT, 'src/main-process/background-execution/resource-governor'));
-const { createExperimentalMemoryPolicy } = require(path.join(ROOT, 'src/main-process/execution-descriptors/memory-profiles'));
+const { registerMemoryGovernor, sealMemoryActivityInventory } = require(path.join(ROOT, 'src/main-process/memory-activity'));
+const { loadProductionMemoryProfiles } = require(path.join(ROOT, 'tests/helpers/production-memory-policy'));
+
+sealMemoryActivityInventory();
 
 const MONTH = '2026-06';
 const GIB = 1024 ** 3;
@@ -98,7 +101,8 @@ function writeSamples(dir) {
   ];
 }
 
-// 一套 Service：availableBytes 决定能用到几线程的档位；null 表示没有准入对象，走原来的单线程方式。
+// 一套 Service：生产策略与随包资格清单，只注入 Windows 平台事实和可用内存。
+//   availableBytes 决定能用到几线程的档位；null 表示没有准入对象，走原来的单线程方式。
 //   memoryLimitBytes 覆盖单个线程的内存份额，用于触发“超过额度”；onWorker 在线程创建后立即调用。
 function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker = null }) {
   const dbPath = path.join(fs.mkdtempSync(path.join(dir, 'db-')), 'tool-data.sqlite');
@@ -106,11 +110,16 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker 
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL');
   db.exec("CREATE TABLE app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT, updated_at TEXT DEFAULT (datetime('now')))");
   ensureVccFinancialOpTablesSupport(db, { autoUpgradeEmptyV1: true });
+  const { createProductionMemoryPolicy, hasQualifiedVccProfile } = loadProductionMemoryProfiles({
+    runtime: { platform: 'win32', arch: 'x64', versions: { electron: '36.9.5' } },
+    sampleMemory: () => ({ availableBytes, sampledAt: Date.now() })
+  });
   const governor = createResourceGovernor({
     budgets: { cpuSlots: 4, workerThreadSlots: 5, utilityProcessSlots: 1, ioHeavySlots: 2, memoryBytes: 4 * GIB },
-    memoryAdmission: createExperimentalMemoryPolicy({ sampleMemory: () => ({ availableBytes, sampledAt: Date.now() }) })
+    memoryAdmission: createProductionMemoryPolicy({ compatibilityMemoryBytes: 0, getGovernor: () => governor })
   });
-  const admission = createVccImportAdmission({ governor, isActionQualified: () => true });
+  const unregisterGovernor = registerMemoryGovernor(governor);
+  const admission = createVccImportAdmission({ governor, isActionQualified: hasQualifiedVccProfile });
   const running = new Set();
   const state = { peakWorkers: 0, entries: [], actions: [], admissions: [] };
   const service = createVccFinancialOpService({
@@ -141,6 +150,7 @@ function createFixture(dir, { availableBytes, memoryLimitBytes = null, onWorker 
     async close() {
       await admission.close();
       await service.terminate();
+      unregisterGovernor();
       db.close();
     } };
 }

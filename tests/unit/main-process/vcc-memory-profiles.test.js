@@ -16,9 +16,10 @@ const WINDOWS = { platform: 'win32', arch: 'x64', versions: { electron: '36.9.5'
 const IDENTITY = { platform: 'win32', arch: 'x64', electronVersion: '36.9.5' };
 const RESOURCES = { cpuSlots: 1, workerThreadSlots: 1, utilityProcessSlots: 0, ioHeavySlots: 1, memoryBytes: 0 };
 
-// 已验收的工具箱清单，加上调用方指定的 VCC 档位条目。
+// 工具箱的 8 个档位，加上调用方指定的 VCC 档位条目（不含随包清单里的 VCC 条目）。
 function manifestWith(entries) {
-  return { ...structuredClone(qualification), profiles: [...structuredClone(qualification.profiles), ...entries] };
+  const toolbox = qualification.profiles.filter(({ profileId }) => !VCC_MEMORY_PROFILE_IDS.includes(profileId));
+  return { ...structuredClone(qualification), profiles: [...structuredClone(toolbox), ...entries] };
 }
 
 function entryFor(profileId, extra = {}) {
@@ -33,12 +34,30 @@ test('新增 VCC 档位不改变工具箱 8 个档位的摘要，已验收资格
   }
 });
 
-test('VCC 档位没有写进清单之前一律不合格，导入保持原来的单线程方式', () => {
+test('VCC 档位没有写进清单时一律不合格，导入按原来的单线程方式', () => {
+  const manifest = manifestWith([]);
   for (const profileId of VCC_MEMORY_PROFILE_IDS) {
-    assert.equal(qualifiedProfile(qualification, vccMemoryProfile(profileId), IDENTITY), null);
+    assert.equal(qualifiedProfile(manifest, vccMemoryProfile(profileId), IDENTITY), null);
   }
-  const { hasQualifiedVccProfile } = loadProductionMemoryProfiles({ runtime: WINDOWS });
+  const { hasQualifiedVccProfile } = loadProductionMemoryProfiles({ qualification: manifest, runtime: WINDOWS });
   for (const actionKey of Object.keys(VCC_MEMORY_ACTIONS)) assert.equal(hasQualifiedVccProfile(actionKey), false);
+});
+
+test('随包清单启用全部 VCC 档位：只在 Windows x64 生效，各自记录确认，不沿用工具箱的确认', () => {
+  for (const profileId of VCC_MEMORY_PROFILE_IDS) {
+    const { approval } = qualification.profiles.find((item) => item.profileId === profileId);
+    assert.notEqual(approval.reference, qualification.approval.reference);
+    assert.equal(qualifiedProfile(qualification, vccMemoryProfile(profileId), IDENTITY), approval.reference);
+  }
+  const windows = loadProductionMemoryProfiles({ runtime: WINDOWS });
+  const mac = loadProductionMemoryProfiles({ runtime: { ...WINDOWS, platform: 'darwin', arch: 'arm64' } });
+  const policy = windows.createProductionMemoryPolicy({ compatibilityMemoryBytes: 0, getGovernor: () => null });
+  for (const [actionKey, profileIds] of Object.entries(VCC_MEMORY_ACTIONS)) {
+    assert.equal(windows.hasQualifiedVccProfile(actionKey), true);
+    assert.equal(mac.hasQualifiedVccProfile(actionKey), false);
+    const prepared = policy.prepare({ kind: 'phase', actionKey, ownerKey: 'vcc-financial-op-import' }, RESOURCES);
+    assert.deepEqual(prepared.candidates.map((candidate) => candidate.config.profileId), [...profileIds]);
+  }
 });
 
 test('VCC 档位单独验收：只启用写进清单的档位，确认记录不完整时不生效', () => {
