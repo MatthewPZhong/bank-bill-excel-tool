@@ -142,10 +142,10 @@ const SOURCE_DEFINITIONS = Object.freeze({
     keyHeader: '渠道订单号', monthHeader: '账单日期', subjectHeader: null, requiresFileSubject: true,
     // 与拒付明细「主对账ID」匹配的列；读取时一并取单元格类型。
     matchHeader: '主对账id',
-    // 读取时取单元格类型的列：匹配键、通道名称，以及参与计算或作为回填来源的日期、币种和金额
+    // 读取时取单元格类型的列：匹配键、通道名称，参与计算或作为回填来源的日期、币种和金额，以及会回填的结算金额
     //   （识别没有计算结果的公式、只读到一段的文字）。
     typedHeaders: Object.freeze(['主对账id', '通道名称', 'billdate', '账单日期',
-      '交易币种', '交易金额', '清算币种', '清算金额', '结算币种', '实际到账金额'])
+      '交易币种', '交易金额', '清算币种', '清算金额', '结算币种', '结算金额', '实际到账金额'])
   }),
   [SOURCE_TYPES.PENDING]: buildDefinition(SOURCE_TYPES.PENDING, PENDING_HEADERS, {
     keyHeader: 'PendingBizId', monthHeader: '平账账期', subjectHeader: '主体'

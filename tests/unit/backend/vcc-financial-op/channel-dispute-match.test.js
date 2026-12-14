@@ -16,7 +16,8 @@ const DISPUTE = Object.freeze({
 function preprocessor({ dispute = DISPUTE, targetMonth = '2026-06' } = {}) {
   return createChannelPreprocessor({
     targetMonth,
-    findDispute: (key) => (dispute && key === dispute.mainReconId ? dispute : null)
+    findDispute: (key) => (dispute && key === dispute.mainReconId ? dispute : null),
+    hasDisputeNumber: (number) => Boolean(dispute) && Number(dispute.mainReconId) === number
   });
 }
 
@@ -121,17 +122,29 @@ test('有值但格式不对不自动改，由行映射过滤', () => {
   }
 });
 
-test('主对账id 不是文本单元格时，只有能无损还原的整数参与匹配', () => {
+test('主对账id 不是文本单元格时不参与匹配：看不出原编号的过滤，拒付明细里没有同一个数的整数按没匹配上处理', () => {
   const dispute = { ...DISPUTE, mainReconId: '20260612001' };
   for (const type of ['s', 'inlineStr', 'str', undefined]) {
     assert.equal(run({ 主对账id: 'X' }, { matchCellType: type }).problem, null, String(type));
   }
   const at = (value, matchCellType) => run({ 主对账id: value }, { dispute, matchCellType });
-  assert.deepEqual([at('20260612001', 'n').subject, at('20260612001', 'n').problem], ['PPUK', null]);
+  assert.deepEqual([at('20260612001', 's').subject, at('20260612001', 's').problem], ['PPUK', null]);
   assert.equal(at('', 'n').problem, null, '空单元格按没有匹配处理');
+  // 数值单元格只存数字本身，Excel 里可能按 000000 等格式显示成另一个编号：有同一个数的拒付时不能认定是它，也不能当作没有
+  for (const mainReconId of ['20260612001', '00020260612001']) {
+    for (const value of ['20260612001', '20260612001.0', '2.0260612001E+10']) {
+      const row = run({ 主对账id: value, 实际到账金额: '' }, { dispute: { ...DISPUTE, mainReconId }, matchCellType: 'n' });
+      assert.match(String(row.problem?.message), /存成了数值，拒付明细里有数字相同的编号.*从源系统重新导出/, `${mainReconId} ${value}`);
+      assert.deepEqual([row.problem.field, row.dispute, row.backfills.length], ['主对账id', null, 0]);
+    }
+  }
+  for (const value of ['20260612002', '123.0', '0', '123456789012345']) {
+    const row = at(value, 'n');
+    assert.deepEqual([row.subject, row.dispute, row.problem], ['PPHK', null, null], value);
+  }
   const asNumber = /从源系统重新导出.*不要在 Excel 里直接改成文本/;
   for (const [value, type, message] of [
-    ['1234567890123456', 'n', asNumber], ['1.2345678901234E+18', 'n', asNumber], ['12.5', 'n', asNumber], ['20260612', 'd', asNumber],
+    ['1234567890123456', 'n', asNumber], ['1.2345678901234E+18', 'n', asNumber], ['12.5', 'n', asNumber], ['-5', 'n', asNumber], ['20260612', 'd', asNumber],
     ['#N/A', 'e', /是错误值“#N\/A”/], ['#N/A', 's', /是错误值“#N\/A”/], ['#GETTING_DATA', 's', /是错误值/], ['1', 'b', /是逻辑值（TRUE\/FALSE）/]
   ]) {
     const { problem } = at(value, type);
@@ -159,6 +172,15 @@ test('分段设置了格式的文字读不完整：主对账id 不参与匹配�
   for (const 主对账id of ['R-1', '1', '']) assert.equal(partial('主对账id', { 主对账id }).problem?.field, '主对账id', 主对账id);
   assert.match(partial('主对账id').problem.message, /分段设置了格式.*另存为/);
   for (const field of ['billdate', '结算币种', '实际到账金额']) assert.equal(partial(field, { [field]: '' }).problem?.field, field, field);
+});
+
+test('结算金额有内容但读不出来时不补、不留回填记录，照常计算；公式算出的空文本仍按空值补', () => {
+  const at = (type, 结算金额) => run({ 结算金额 }, { cellTypes: { 结算金额: type } });
+  for (const [type, value] of [['formula-uncached', ''], ['inlineStr-partial', ' '], ['inlineStr-partial', '']]) {
+    const row = at(type, value);
+    assert.deepEqual([row.problem, row.backfills.length, row.at('结算金额'), row.subject], [null, 0, value, 'PPUK'], `${type} ${JSON.stringify(value)}`);
+  }
+  assert.deepEqual([at('str', '').filled, at('inlineStr-partial', '900').backfills.length], [{ 结算金额: '12' }, 0]);
 });
 
 test('只读到一段的文字不参与计算，也不作回填来源；本行用不到的列不拦', () => {
@@ -256,7 +278,7 @@ test('没有计算结果的公式不是空值：主对账id 不填 PPHK，参与
     }
   }
   assert.equal(uncached('实际到账金额', { billdate: '2026-07-01' }).problem, null, '不参与本行计算的列不拦');
-  assert.deepEqual(uncached('结算金额').filled, { 结算金额: '12' }, '结算金额不参与计算，仍按拒付明细补');
+  assert.deepEqual([uncached('结算金额').problem, uncached('结算金额').backfills.length], [null, 0], '结算金额不参与计算：不拦，也不补');
 });
 
 test('结算金额仅在币种与到账金额都和拒付一致时补', () => {

@@ -390,8 +390,14 @@ function createSheetScanner({ file, workbook, physicalFileId, sourceStructures, 
 // 任一行不合规或同批同键不同内容，该 Sheet 置为 invalid（整个计划不能提交），并列出行号。
 const DISPUTE_DIAGNOSTIC_LIMIT = 50;
 // 两个数在前、年在后的日期文本先按日/月/年读（全软件同一规则）。同一张表里有只能读成月/日/年的日期时，
-// 其余月、日分不清的行会被读反，不能继续。
-const DAY_OR_MONTH_FIRST = /^(\d{1,2})[-/.](\d{1,2})[-/.](?:\d{4}|\d{2})(?!\d)/;
+// 其余月、日分不清的行会被读反，不能继续。不带分隔符的八位写法（06122026）末四位是 19xx、20xx 时，按年份在前一定读不通，同样先按日/月/年读。
+const DAY_OR_MONTH_FIRST = [/^(\d{1,2})[-/.](\d{1,2})[-/.](?:\d{4}|\d{2})(?!\d)/, /^(\d{2})(\d{2})(?:19|20)\d{2}(?!\d)/];
+
+// 排在年份前面的两个数；不是这类写法时为空数组。
+function numbersBeforeYear(dateText) {
+  const match = DAY_OR_MONTH_FIRST.map((pattern) => pattern.exec(dateText)).find(Boolean);
+  return match ? [Number(match[1]), Number(match[2])] : [];
+}
 
 function needsDisputeCheck(source) {
   return source.sourceType === SOURCE_TYPES.DISPUTE && source.status === 'ready';
@@ -447,7 +453,7 @@ function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancel
         }
         const row = mapDisputeRow({ values, keyCellType, cellTypeOf, sheetName: source.sheetName, sourceRow: rowR });
         const billDate = cellText(values[indexes.BillDate], cellTypeOf('BillDate'));
-        const [leading, following] = (billDate.match(DAY_OR_MONTH_FIRST) || []).slice(1).map(Number);
+        const [leading, following] = numbersBeforeYear(billDate);
         if (leading <= 12 && following > 12) monthFirst ||= { rowR, billDate };
         if (row.problems.length > 0) {
           rowProblems.add({ order: rowCount, line: `第 ${rowR} 行：${row.problems.map((problem) => problem.message).join('；')}` });
@@ -544,9 +550,11 @@ function publicImportPlan(plan) {
     sources: plan.sources.map(({ entryPath: _entryPath, ...source }) => source) };
 }
 
-// 已取消的人工参数只允许不传或为空（null、[]、{}）；带内容、或根本不是列表 / 对象的一律拒绝，避免调用方以为已经生效。
+// 已取消的人工参数只允许不传或为空（null、[]、{}）；带内容、或不是普通列表 / 对象的（Map、Set、日期等）一律拒绝，避免调用方以为已经生效。
 function isBlankRetiredField(value) {
-  return value == null || (typeof value === 'object' && Object.keys(value).length === 0);
+  if (value == null) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  return Object.prototype.toString.call(value) === '[object Object]' && Reflect.ownKeys(value).length === 0;
 }
 
 function resolveImportPlan(plan, request = {}) {

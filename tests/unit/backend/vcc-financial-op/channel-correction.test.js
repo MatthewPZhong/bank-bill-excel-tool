@@ -57,11 +57,12 @@ test('不再接受人工主体与补录：非空参数直接拒绝', async (t) =
   const request = { planId: plan.planId, targetMonth: MONTH, excludedSheetIds: [] };
   const [{ sourceId }] = plan.sources;
   for (const [field, values] of Object.entries({
-    subjectBySourceId: [{ [sourceId]: 'PPUK' }, ['PPUK'], 'PPUK', 1, true],
-    channelCorrections: [[{ sourceId, sourceRow: 3, fields: { 交易金额: '1' } }], { [sourceId]: { billdate: '2026-06-11' } }, '2026-06-11', 1, true]
+    subjectBySourceId: [{ [sourceId]: 'PPUK' }, ['PPUK'], 'PPUK', 1, true, new Map([[sourceId, 'PPUK']]), new Set(['PPUK']), new Array(2), new Date(0)],
+    channelCorrections: [[{ sourceId, sourceRow: 3, fields: { 交易金额: '1' } }], { [sourceId]: { billdate: '2026-06-11' } }, '2026-06-11', 1, true,
+      new Map([[sourceId, { billdate: '2026-06-11' }]]), new Set([1]), new Array(2), new Date(0)]
   })) {
     for (const value of values) {
-      assert.throws(() => resolveImportPlan(plan, { ...request, [field]: value }), { code: 'vcc-import-plan-invalid' }, `${field} ${JSON.stringify(value)}`);
+      assert.throws(() => resolveImportPlan(plan, { ...request, [field]: value }), { code: 'vcc-import-plan-invalid' }, `${field} ${Object.prototype.toString.call(value)} ${JSON.stringify(value)}`);
     }
     for (const blank of [undefined, null, [], {}]) assert.equal(resolveImportPlan(plan, { ...request, [field]: blank }).length, 1);
   }

@@ -55,10 +55,32 @@ function compactSpaces(value) {
   return value.replace(/\s+/g, '');
 }
 
-// 账号末尾的数字后面跟着这些内容时，可能是日期、期间或期数的一部分，不一定属于账号（NGN wallet 2）：
-//   量词（2月、2号、2季度、2期），或隔着符号、“至 / 到”等又是一两位数字（2-01、2 - 01、2.1-2.28、2_28、2～3月、2至3月），
-//   符号不分全角半角，两侧有没有空格都一样。只隔空格的（2 12月、2 结单）是另起一段，括号里的（2 (1)）是重复下载的序号，都不算
-const DATE_TAIL_PATTERN = /^\s*(?:[年月日号季周旬期批次份]|[\p{Pd}\p{Pc}\p{Po}\p{Sm}至到和与及]+\s*\d{1,2}(?!\d))/u;
+// 账号末尾的数字后面跟着这些内容时，可能是日期、期间、计数或金额的一部分，不一定属于账号（NGN wallet 2）：
+//   · 数字还没完：2,000，或后面是全角数字；
+//   · 单位：2月、2 日、2季度、2个月；
+//   · 隔着符号、空格或「至、到、to」等又是一两位数字：2-28、2~3月、2→3月、2 . 1、2 28；
+//   · 英文月份、序数与季度：2 Feb、2-Feb-2026、2nd、2Q2026；
+//   · 月份在前、年份在后：2.2026、2.2026-3.2026。年份后面又是月份的（2 - 2026-12）是另一段日期，不算。
+// 只隔空格的月份和文字（2 12月、2 1-3月、2 结单）是另起一段，括号里的（2 (1)）是重复下载的序号，都不算
+const TAIL_MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])';
+const TAIL_YEAR = '-(?:19|20)\\d{2}(?![\\d年])';
+const TAIL_MONTH_AFTER_YEAR = `[- ]?(?:\\d{1,2}(?!\\d)|${TAIL_MONTH}|[qh]\\d)`;
+const DATE_TAIL_PATTERN = new RegExp([
+  '^(?:\\d|,\\d{3}(?!\\d))',
+  '^(?: ?[年月日号號季周週旬期批次份]|[个個天页頁张張笔筆])',
+  '^(?:-\\d{1,2}(?!\\d)| \\d{1,2}(?!\\d|(?:-\\d{1,2})?月))',
+  `^[- ]?${TAIL_MONTH}`,
+  '^(?:st|nd|rd|th|[qh])(?![a-z])',
+  `^${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR}(?!${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR})))`
+].join('|'), 'u');
+// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举；「ー」「一」是输入法常打成横线的字
+const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{S}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
+
+// 先统一写法再判断：全角转半角，去掉看不见的字符，连接符号连同两侧空格都记成「-」（千分位逗号保留）
+function isDateTail(tail) {
+  const text = tail.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase();
+  return DATE_TAIL_PATTERN.test(/^,\d{3}(?!\d)/.test(text) ? text : text.replace(TAIL_JOINER_PATTERN, '-').replace(/\s+/g, ' '));
+}
 
 // v3.2.29 带空格的网银账单账户号：名称里的空格按有无、位置都不区分（NGN wallet 2、NGNwallet2、NGN wallet2 是同一个账号），
 //   与明细取值忽略空格的口径一致；两侧边界规则不变。否则 NGN wallet 2 会命中另一条较短的 NGN wallet，识别成别的账户
@@ -70,7 +92,7 @@ function findAccountIdHitsIgnoringSpaces(text, id) {
     const start = match.index;
     const end = start + match[0].length;
     if (isBoundary(id[0], source[start - 1]) && isBoundary(id[id.length - 1], source[end])) {
-      hits.push({ start, end, id, dateTail: isAsciiDigit(id[id.length - 1]) && DATE_TAIL_PATTERN.test(source.slice(end)) });
+      hits.push({ start, end, id, dateTail: isAsciiDigit(id[id.length - 1]) && isDateTail(source.slice(end)) });
     }
     pattern.lastIndex = start + 1;
   }

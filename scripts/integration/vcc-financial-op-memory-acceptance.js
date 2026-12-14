@@ -1,7 +1,7 @@
 // VCC财务OP校验「导入内存档位的 Windows 验收脚本」集成测试
 //   覆盖：
 //   1. 用 5 个小工作簿（通道、拒付、充值）从命令行跑完整套验收：原来的方式、各内存档位、取消、正式导入
-//   2. 各档位没有未通过的项；单线程预检档与正式导入档取得目标档位，结果与原来的方式一致
+//   2. 各档位没有未通过的项；单线程预检档与正式导入档取得目标档位，结果与原来的方式一致；各类原表写入、异常、回填的行数与原表相符
 //   3. 结果文件只有数量、耗时、内存和摘要，不含文件名、路径、主体和单元格内容
 //   4. 跑完没有残留临时文件；结果文件已存在时拒绝覆盖
 //   5. 原表打不开时照样写出结果文件，出错说明只显示在窗口里，不写进结果文件
@@ -68,6 +68,17 @@ const rechargeRow = (prefix) => (index) => ({
   出入方向: index % 2 ? 'in' : 'out', 公司主体: '机密主体', 我方币种: 'USD', 我方到账金额: `${index}.25`
 });
 
+// 按上面的生成规则逐行数出来的预期：借贷方向为空的行按格式异常过滤；对上拒付的行补结算金额（原表没有填），
+//   其余行只有实际到账金额为空时才补。
+const indexes = Array.from({ length: ROWS }, (_item, index) => index);
+const isValid = (index) => index % 40 !== 3;
+const isReceivedEmpty = (index) => index % 50 === 7;
+const VALID_PER_CHANNEL_FILE = indexes.filter(isValid).length;
+const BACKFILLED_WITHOUT_DISPUTE = indexes.filter((index) => isValid(index) && isReceivedEmpty(index)).length;
+// 通道一的编号能对上拒付，通道二的对不上
+const BACKFILLED_WITH_DISPUTE = indexes.filter((index) => isValid(index) && (index % 3 === 0 || isReceivedEmpty(index))).length;
+const recordLine = (record) => [record.sourceType, record.status, record.rawCount, record.insertedCount, record.anomalyCount, record.backfilledRowCount].join('/');
+
 function runAcceptance(args) {
   const outcome = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 300000 });
   return { status: outcome.status, text: `${outcome.stdout}\n${outcome.stderr}` };
@@ -108,8 +119,13 @@ function run() {
     check(result.comparison.map((item) => [item.action, item.verdict]), [['inspect', 'PASS'], ['import', 'PASS']], '对照流程：用指定的源码目录再跑预检与正式导入，逐项核对后给出结论');
     check([result.comparisonFinished, text.includes('接下来用旧版本核对')], [true, true], '对照之前先写一次结果');
     check(['机密通道一.xlsx', `共 ${FILE_COUNT} 个文件`, '分阶段：', '核对拒付明细'].filter((word) => !text.includes(word)), [], '窗口里列出文件名、文件数和各步骤耗时');
-    const importRows = result.reports.filter((item) => item.action === 'import').map((item) => item.rows);
-    check(importRows, importRows.map(() => FILE_COUNT * ROWS), '正式导入处理了通道、拒付和充值的全部行');
+    const imports = result.reports.filter((item) => item.action === 'import');
+    check(imports.map((item) => [item.profileId, item.baseline, item.rows]),
+      [[null, false, FILE_COUNT * ROWS], ['vcc-import-x1-v2', false, FILE_COUNT * ROWS], [null, true, FILE_COUNT * ROWS]], '正式导入共三份结果，都处理了通道、拒付和充值的全部行');
+    check(imports.map((item) => item.records.map(recordLine).sort()), imports.map(() => [
+      `${SOURCE_TYPES.CHANNEL}/success_with_skips/${2 * ROWS}/${2 * VALID_PER_CHANNEL_FILE}/${2 * (ROWS - VALID_PER_CHANNEL_FILE)}/${BACKFILLED_WITH_DISPUTE + BACKFILLED_WITHOUT_DISPUTE}`,
+      `${SOURCE_TYPES.DISPUTE}/success/${ROWS}/${ROWS}/0/0`, `${SOURCE_TYPES.RECHARGE}/success/${2 * ROWS}/${2 * ROWS}/0/0`
+    ]), '三类原表写入、异常、回填的行数与原表相符');
     const cancel = result.reports.find((item) => item.action === 'cancel');
     check(Boolean(cancel) && ['cancelled', 'completed'].includes(cancel.status), true, '取消场景正常结束');
     check(result.reports.map((item) => [item.unreleasedLeases, item.leftoverTemporaryItems]), result.reports.map(() => [0, 0]), '每个场景都归还了内存额度，没有残留临时文件');
@@ -123,7 +139,9 @@ function run() {
     fs.copyFileSync(path.join(sources, '机密通道一.xlsx'), path.join(channelOnly, '机密通道一.xlsx'));
     const declared = runAcceptance(['--month', MONTH, '--dir', channelOnly, '--output', channelOutput, '--work-dir', work, '--real-memory', 'false']);
     const declaredImports = JSON.parse(fs.readFileSync(channelOutput, 'utf8')).reports.filter((item) => item.action === 'import');
-    check(declaredImports.map((item) => [item.status, item.rows]), [['completed', ROWS], ['completed', ROWS]], `没有拒付明细时按「本月无拒付明细」导入（退出码 ${declared.status}）`);
+    const declaredRecord = `${SOURCE_TYPES.CHANNEL}/success_with_skips/${ROWS}/${VALID_PER_CHANNEL_FILE}/${ROWS - VALID_PER_CHANNEL_FILE}/${BACKFILLED_WITHOUT_DISPUTE}`;
+    check(declaredImports.map((item) => [item.status, ...item.records.map(recordLine)]), Array(2).fill(['completed', declaredRecord]),
+      `没有拒付明细时按「本月无拒付明细」导入（退出码 ${declared.status}）`);
 
     const brokenSources = path.join(dir, '损坏的原表');
     const brokenOutput = path.join(dir, 'broken.json');

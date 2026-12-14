@@ -14,7 +14,7 @@ const { validateReviewWorkbook } = require('../../../src/main-process/vcc-financ
 const { getEffectiveRunResult, listAdjustmentOptions, addRunAdjustment } = require('../../../src/backend/vcc-financial-op/result-adjustments');
 const JSZip = require('jszip');
 const { PENDING_V1_HEADERS, PENDING_HEADERS } = require('../../../src/backend/vcc-financial-op/definitions');
-const { pendingContentHash } = require('../../../src/backend/vcc-financial-op/row-mapper');
+const { mapDetailRow, pendingContentHash } = require('../../../src/backend/vcc-financial-op/row-mapper');
 
 test('真实导入和计算 → 同快照 E/A/P → 全主体 Sheet1 与关联原表；业务库只读且原件只扫描一次', async (t) => {
   const f = await createReviewFixture(t);
@@ -374,10 +374,20 @@ test('通道明细自动回填：待确认表按回填记录核验原件血缘�
   assert.equal(channel.getCell(2, headers.indexOf('渠道订单号')).value, 'channel-甲');
 });
 
-test('通道明细自动回填：原金额为无缓存值公式时，待确认表直接写回填值，不因原公式失败', async (t) => {
+test('历史人工补录的原金额为无缓存值公式时，待确认表直接写补录值，不因原公式失败', async (t) => {
   const f = await createReviewFixture(t, { subjects: ['甲'], backfillChannelAmount: 'formula' });
-  const correction = f.db.prepare('SELECT field_name, original_value, corrected_value FROM vcc_fin_op_channel_corrections').all();
-  assert.deepEqual(correction.map((row) => ({ ...row })), [{ field_name: '结算金额', original_value: '', corrected_value: '3' }]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_channel_corrections').get().n, 0, '自动回填不补读不出来的单元格');
+  // 还原成旧版本人工补录后的库：补录记录标为人工，该行按补录后的内容取哈希。
+  const { SOURCE_TYPES: TYPES, getSourceDefinition } = require('../../../src/backend/vcc-financial-op/definitions');
+  const row = f.db.prepare('SELECT * FROM vcc_fin_op_effective_rows WHERE source_type = ?').get(TYPES.CHANNEL);
+  const values = XLSX.utils.sheet_to_json(XLSX.readFile(f.filePath).Sheets[row.sheet_name], { header: 1, defval: '' })[1];
+  values[getSourceDefinition(TYPES.CHANNEL).indexes.结算金额] = '3';
+  const { contentHash } = mapDetailRow({ sourceType: TYPES.CHANNEL, values, targetMonth: row.target_month, assignedSubject: row.subject,
+    sourceFile: '', sheetName: row.sheet_name, sourceRow: row.source_row });
+  f.db.prepare('UPDATE vcc_fin_op_effective_rows SET content_hash = ? WHERE id = ?').run(contentHash, row.id);
+  f.db.prepare(`INSERT INTO vcc_fin_op_channel_corrections (import_record_id, import_source_id, target_month, sheet_name, source_row,
+      idempotency_key, field_name, original_value, corrected_value, origin) VALUES (?, ?, ?, ?, ?, ?, '结算金额', '', '3', 'manual')`)
+    .run(row.import_record_id, row.import_source_id, row.target_month, row.sheet_name, row.source_row, row.idempotency_key);
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
   await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });

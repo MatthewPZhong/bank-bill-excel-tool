@@ -54,6 +54,16 @@ test('没有错误码时，结论里不带可能含文件名的出错说明', ()
   assert.deepEqual(verdict.notes, ['运行失败：原因见运行窗口']);
 });
 
+test('有原表没有导入成功时不算通过：两边都没有写入，摘要一样也说明不了问题', () => {
+  const records = (status) => [{ sourceType: 'dispute', status: 'success' }, { sourceType: 'channel', status }];
+  const verdictWith = (status) => verdictOf(IMPORT, [run('import', null, { records: records(status) }), run('import', IMPORT, { records: records(status) })]);
+  for (const status of ['success', 'success_with_skips', 'all_skipped']) assert.equal(verdictWith(status).verdict, 'PASS', status);
+  for (const status of ['failed_conflict', 'failed_validation']) {
+    const { verdict, notes } = verdictWith(status);
+    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入成功：VCC通道明细，写入部分没有验收到']], status);
+  }
+});
+
 test('取消太慢或被强制结束时判为未通过', () => {
   for (const cancellation of [{ status: 'cancelled', elapsedMs: 10001 }, { status: 'error', elapsedMs: 5 }]) {
     assert.equal(verdictOf(X2, [run('inspect', null), run('inspect', X2), cancelled({ cancellation })]).verdict, 'FAIL');

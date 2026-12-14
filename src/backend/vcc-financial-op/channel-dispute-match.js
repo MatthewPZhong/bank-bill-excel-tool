@@ -14,8 +14,8 @@ const {
   TEXT_CELL_TYPES, cellText, channelAmountGroup, hasInnerControlChar, normalizeDate, normalizeIncomingVccCurrency
 } = require('./row-mapper');
 
-// 数值单元格只有 15 位以内的整数能无损还原成拒付明细里的文本；更长的已丢尾数，科学计数法、#N/A 等也匹配不上。
-const LOSSLESS_NUMERIC_KEY = /^[1-9]\d{0,14}$/;
+// 数值单元格只存数字本身：超过 15 位的已丢末尾位数，负数和小数不会是编号。
+const MAX_INTACT_INTEGER = 1e15;
 // 读出来可能是空的或只有一段，不能当作空值或完整内容
 const UNREADABLE = Object.freeze({
   [UNCACHED_FORMULA_CELL_TYPE]: '是没有计算结果的公式，软件读不到它的值；请用 Excel 打开原表、重新计算并保存后再导入',
@@ -44,7 +44,8 @@ function amountOf(value, field) {
 }
 
 // findDispute(主对账ID) → { id, mainReconId, subject, billDate, settlementCurrency, settlementAmount, receivedAmount } | null
-function createChannelPreprocessor({ targetMonth, findDispute }) {
+// hasDisputeNumber(整数) → 拒付明细里有没有数字部分相同的编号；只在主对账id 是数值单元格时用到
+function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber }) {
   const definition = getSourceDefinition(SOURCE_TYPES.CHANNEL);
   const { indexes, matchHeader } = definition;
   return Object.freeze({
@@ -53,7 +54,9 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
     process(sourceValues, cellTypeOf = () => undefined) {
       const matchCellType = cellTypeOf(matchHeader);
       const matchKey = cellText(sourceValues[indexes[matchHeader]], matchCellType);
-      const dispute = findDispute(matchKey) || null;
+      // 数值单元格不用来匹配：读到的 123 在 Excel 里可能按 000000 的格式显示成 000123，是另一条拒付的编号。
+      const storedAsNumber = matchKey !== '' && matchCellType !== undefined && !TEXT_CELL_TYPES.has(matchCellType);
+      const dispute = (storedAsNumber ? null : findDispute(matchKey)) || null;
       const result = {
         values: sourceValues,
         subject: dispute ? dispute.subject : FALLBACK_CHANNEL_SUBJECT,
@@ -93,10 +96,12 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
       if (matchKey && matchCellType === 'b') {
         return reject(matchHeader, `${matchHeader}是逻辑值（TRUE/FALSE），无法匹配拒付明细；请填入正确的${matchHeader}后重新导入`);
       }
-      if (matchKey && matchCellType !== undefined && !TEXT_CELL_TYPES.has(matchCellType)
-          && !(matchCellType === 'n' && LOSSLESS_NUMERIC_KEY.test(matchKey))) {
-        // 不能提示“在 Excel 里改成文本”：位数已丢失，改完会成为合法却匹配不上的键，静默填成 PPHK。
-        return reject(matchHeader, `${matchHeader}“${matchKey}”存成了数值，末尾位数可能已丢失，无法可靠匹配拒付明细；请从源系统重新导出并保持该列为文本，不要在 Excel 里直接改成文本`);
+      if (storedAsNumber) {
+        // 不能提示“在 Excel 里改成文本”：丢掉的末尾位数、前导零补不回来，改完会成为合法却匹配不上的键，静默填成 PPHK。
+        const rejectNumber = (reason) => reject(matchHeader, `${matchHeader}“${matchKey}”存成了数值，${reason}；请从源系统重新导出并保持该列为文本，不要在 Excel 里直接改成文本`);
+        const number = matchCellType === 'n' ? Number(matchKey) : NaN;
+        if (!Number.isInteger(number) || number < 0 || number >= MAX_INTACT_INTEGER) return rejectNumber('末尾位数可能已丢失，无法可靠匹配拒付明细');
+        if (hasDisputeNumber(number)) return rejectNumber('拒付明细里有数字相同的编号，分不清是不是同一条');
       }
 
       if (hasInnerControlChar(matchKey)) {
@@ -180,8 +185,8 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
           fill('实际到账金额', sourceReceivedRaw, dispute ? VALUE_SOURCES.disputeReceived : VALUE_SOURCES.rowReceived);
         }
       }
-      // 结算金额不参与计算：只在币种与到账金额都与拒付明细一致时补，对不上就留空。
-      if (dispute && !negativeDispute && !channelUnknown && isEmpty('结算金额')
+      // 结算金额不参与计算：只在币种与到账金额都与拒付明细一致时补，对不上、或原表有内容但读不出来时都不补。
+      if (dispute && !negativeDispute && !channelUnknown && !unreadable('结算金额') && isEmpty('结算金额')
           && currencyOf(valueOf('结算币种'), '币种') === dispute.settlementCurrency
           && amountOf(valueOf('实际到账金额'), '金额') === dispute.receivedAmount) {
         fill('结算金额', dispute.settlementAmount, VALUE_SOURCES.disputeSettlement);

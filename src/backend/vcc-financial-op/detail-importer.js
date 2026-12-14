@@ -915,6 +915,7 @@ module.exports = {
   IMPORT_CANCELLED_CODE,
   STAGING_COMMIT_INTERVAL,
   createOpeningToken,
+  saveRawCount,
   stopsWholeImport,
   throwIfCancelled,
   diffFieldNames,

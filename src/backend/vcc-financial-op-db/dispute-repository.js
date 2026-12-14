@@ -296,8 +296,21 @@ function createDisputeLookup(db) {
     SELECT id, main_recon_id, subject, bill_date, settlement_currency, settlement_amount, received_amount
     FROM vcc_fin_op_dispute_rows WHERE id = ?
   `);
+  let numbers = null;
   return Object.freeze({
     size: ids.size,
+    // 通道「主对账id」存成数值时用：有没有编号只看数字部分时与它相同（000123、R-0123 都算 123）。
+    //   极少用到，第一次用到才整理；超过 15 位的数值已由调用方拒绝，这样的编号不放进来。
+    hasDisputeNumber(number) {
+      if (!numbers) {
+        numbers = new Set();
+        for (const mainReconId of ids.keys()) {
+          const digits = mainReconId.replace(/\D+/g, '');
+          if (digits && Number(digits) < 1e15) numbers.add(Number(digits));
+        }
+      }
+      return numbers.has(number);
+    },
     findDispute(mainReconId) {
       const id = mainReconId ? ids.get(mainReconId) : undefined;
       if (id === undefined) return null;

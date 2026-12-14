@@ -2,7 +2,7 @@
 
 const { SOURCE_TYPES, SOURCE_LABELS } = require('./definitions');
 const { normalizeYearMonth } = require('./row-mapper');
-const { createOpeningToken, stopsWholeImport, throwIfCancelled } = require('./detail-importer');
+const { createOpeningToken, saveRawCount, stopsWholeImport, throwIfCancelled } = require('./detail-importer');
 const { mapDisputeRow } = require('./dispute-rows');
 const { streamDetailRows, openWorkbookSheets } = require('./workbook-reader');
 const { sheetReaderOptions } = require('./reader-budgets');
@@ -216,8 +216,10 @@ async function importDisputeGroup({
       rows, files, targetMonth: normalizedMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
     });
   } catch (error) { failure = error; }
-  if (!failure && typeof onProgress === 'function') {
-    onProgress({ phase: 'committing', recordId, sourceType: SOURCE_TYPES.DISPUTE, rows: rows.length });
+  if (!failure) {
+    // 先记下读取行数：随后写入失败时整个事务回滚，由失败收口按它计为回滚。
+    saveRawCount(db, recordId, rows.length);
+    if (typeof onProgress === 'function') onProgress({ phase: 'committing', recordId, sourceType: SOURCE_TYPES.DISPUTE, rows: rows.length });
   }
   db.exec('BEGIN IMMEDIATE');
   try {

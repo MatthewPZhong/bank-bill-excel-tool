@@ -193,26 +193,61 @@ test('重导时主体与金额同时变化：差异字段和说明都写出业�
   assert.deepEqual(await diff({ 结算币种: 'CNH', 实际到账金额: '99' }), [['公司主体', '业务内容'], true]);
 });
 
-test('通道主对账id 为数值单元格：15 位内整数照常匹配，更长、科学计数法、错误值按异常过滤，不填 PPHK', async (t) => {
+test('通道主对账id 为数值单元格时不用来匹配：拒付里有数字相同的编号、超过 15 位、错误值都过滤，不认错主体也不填 PPHK', async (t) => {
   const env = environment(t);
+  // 数值 123 按 000000 格式显示成 000123：拒付明细里 000123 与 123 是两个主体的两条；456 按 "R-"0000 显示成 R-0456
+  const numeric = (v, z) => ({ t: 'n', v, ...(z ? { z } : {}) });
   const result = await importSheets(env, [
-    dispute([disputeRow({ 主对账ID: '123456789012345' }), disputeRow({ 主对账ID: '1234567890123456789' })]),
+    dispute([disputeRow({ 主对账ID: '000123' }), disputeRow({ 主对账ID: '123', 公司主体: 'PPUS', 实际到账金额: '80' }),
+      disputeRow({ 主对账ID: 'R-0456' }), disputeRow({ 主对账ID: '1234567890123456789' })]),
     channel([
-      channelRow({ 渠道订单号: 'CH-1', 主对账id: { t: 'n', v: 123456789012345 } }),
-      channelRow({ 渠道订单号: 'CH-2', 主对账id: { t: 'n', v: 1234567890123456789 } }),
+      channelRow({ 渠道订单号: 'CH-1', 主对账id: numeric(123, '000000'), ...EMPTY_AMOUNT }),
+      channelRow({ 渠道订单号: 'CH-2', 主对账id: numeric(1234567890123456789) }),
       channelRow({ 渠道订单号: 'CH-3', 主对账id: { t: 'e', v: 42, w: '#N/A' } }),
-      channelRow({ 渠道订单号: 'CH-4', 主对账id: '' })
+      channelRow({ 渠道订单号: 'CH-4', 主对账id: '' }),
+      channelRow({ 渠道订单号: 'CH-5', 主对账id: numeric(456, '"R-"0000') }),
+      channelRow({ 渠道订单号: 'CH-6', 主对账id: numeric(789) }),
+      channelRow({ 渠道订单号: 'CH-7', 主对账id: '000123', ...EMPTY_AMOUNT })
     ])
   ]);
-  assert.deepEqual(counts(result.byType[T.CHANNEL]), ['success_with_skips', 4, 2, 0, 2, 0]);
-  assert.deepEqual(env.rows('SELECT idempotency_key, subject FROM vcc_fin_op_effective_rows ORDER BY 1'), [
-    { idempotency_key: 'CH-1', subject: 'PPUK' }, { idempotency_key: 'CH-4', subject: 'PPHK' }
+  assert.deepEqual(counts(result.byType[T.CHANNEL]), ['success_with_skips', 7, 3, 0, 4, 0]);
+  assert.deepEqual(env.rows('SELECT idempotency_key, subject, signed_amount FROM vcc_fin_op_effective_rows ORDER BY 1'), [
+    { idempotency_key: 'CH-4', subject: 'PPHK', signed_amount: '10' }, { idempotency_key: 'CH-6', subject: 'PPHK', signed_amount: '10' },
+    { idempotency_key: 'CH-7', subject: 'PPUK', signed_amount: '10' }
   ]);
   const anomalies = env.rows('SELECT idempotency_key, abnormal_fields_json, description FROM vcc_fin_op_import_anomalies ORDER BY id');
   assert.deepEqual(anomalies.map((row) => [row.idempotency_key, JSON.parse(row.abnormal_fields_json)]),
-    [['CH-2', ['主对账id']], ['CH-3', ['主对账id']]]);
-  assert.match(anomalies[0].description, /存成了数值，末尾位数可能已丢失.*从源系统重新导出/);
-  assert.match(anomalies[1].description, /是错误值/);
+    ['CH-1', 'CH-2', 'CH-3', 'CH-5'].map((key) => [key, ['主对账id']]));
+  for (const index of [0, 3]) assert.match(anomalies[index].description, /存成了数值，拒付明细里有数字相同的编号.*从源系统重新导出/);
+  assert.match(anomalies[1].description, /存成了数值，末尾位数可能已丢失.*从源系统重新导出/);
+  assert.match(anomalies[2].description, /是错误值/);
+});
+
+test('结算金额是没有计算结果的公式时不当作空值：照常计入，不留回填记录；公式算出空文本的照常补', async (t) => {
+  const env = environment(t);
+  const { byType } = await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([
+    channelRow({ 渠道订单号: 'CH-1', 主对账id: 'R-1', 结算金额: { t: 'n', f: '1+2' } }),
+    channelRow({ 渠道订单号: 'CH-2', 主对账id: 'R-2', 结算金额: { t: 's', f: '""', v: '' } })
+  ])]);
+  assert.deepEqual([...counts(byType[T.CHANNEL]).slice(2), byType[T.CHANNEL].preprocess.backfilledRowCount], [2, 0, 0, 0, 1]);
+  assert.deepEqual(env.rows('SELECT idempotency_key, field_name, corrected_value FROM vcc_fin_op_channel_corrections'),
+    [{ idempotency_key: 'CH-2', field_name: '结算金额', corrected_value: '12' }]);
+});
+
+test('拒付明细读完后写入失败：整组回滚，导入记录写明读取与回滚的行数；排除原因后可以重新导入', async (t) => {
+  const env = environment(t);
+  const sheets = [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([channelRow()])];
+  env.db.exec(`CREATE TRIGGER fail_second_dispute BEFORE INSERT ON vcc_fin_op_dispute_rows
+    WHEN NEW.main_recon_id = 'R-2' BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END`);
+  await assert.rejects(importSheets(env, sheets), /模拟写入失败/);
+  assert.equal(env.count('vcc_fin_op_dispute_rows'), 0);
+  assert.deepEqual(env.rows('SELECT source_type, status, raw_count, inserted_count, rolled_back_count FROM vcc_fin_op_import_records ORDER BY id'), [
+    { source_type: T.DISPUTE, status: 'failed_validation', raw_count: 2, inserted_count: 0, rolled_back_count: 2 },
+    { source_type: T.CHANNEL, status: 'failed_validation', raw_count: 0, inserted_count: 0, rolled_back_count: 0 }
+  ]);
+  env.db.exec('DROP TRIGGER fail_second_dispute');
+  const { byType } = await importSheets(env, sheets);
+  assert.deepEqual([counts(byType[T.DISPUTE]).slice(0, 3), counts(byType[T.CHANNEL]).slice(0, 3)], [['success', 2, 2], ['success', 1, 1]]);
 });
 
 test('拒付金额经 Excel 另存带上浮点尾数：预检通过且重导全部跳过；真正超精度仍拒绝', async (t) => {
@@ -493,6 +528,13 @@ test('内联分段文本：拒付预检拒绝，通道主对账id 过滤；不�
   assert.deepEqual(counts((await importPaths(env, [emptyFile])).byType[T.CHANNEL]).slice(2), [1, 0, 0, 0]);
   assert.deepEqual(effectiveChannels(env), ['CH-3/PPUK/10/R-1']);
 
+  // 结算金额只读到末段的空格：原表有内容，不当作空值补，也不留回填记录
+  const kept = environment(t);
+  await importSheets(kept, [dispute([disputeRow()])]);
+  const settlementFile = await write('结算分段.xlsx', SOURCE_TYPES.CHANNEL, channelRow({ 结算金额: rich('900', ' ') }));
+  assert.deepEqual(counts((await importPaths(kept, [settlementFile])).byType[T.CHANNEL]).slice(2), [1, 0, 0, 0]);
+  assert.equal(kept.count('vcc_fin_op_channel_corrections'), 0);
+
   // 账单日期只读到后半段：12 月的行不能混进 2 月
   const december = await write('账单日期分段.xlsx', SOURCE_TYPES.CHANNEL,
     channelRow({ 渠道订单号: 'CH-4', 主对账id: '', 账单日期: rich('1', '2/25/2026'), billdate: '2026-12-25' }));
@@ -558,11 +600,17 @@ test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，
   assert.match(mixed.diagnostics[0].detailLines[0], /第 4 行“06\/13\/2026”是月\/日\/年/);
   // 分不清月日的行内容也不可靠：不再与同编号的行比对，同一行只算一次；其余行照常比对
   const repeated = async (...rows) => (await inspectWorkbookImportPlan([writeSheets(env, [dispute(rows.map(([主对账ID, BillDate]) => disputeRow({ 主对账ID, BillDate })))])])).sources[0].diagnostics[0];
-  for (const rows of [[['R-1', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '2026-06-13']], [['R-2', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '2026-06-01']]]) {
-    const { message, detailLines } = await repeated(...rows);
-    assert.match(message, /拒付明细有 1 行不合规/);
-    assert.deepEqual(detailLines.map((line) => line.slice(0, 28)), ['第 3 行：BillDate“06/12/2026”分不清月和日'.slice(0, 28)]);
+  // 不带分隔符的八位写法（06122026）按年份在前读不通时同样先按日/月/年读，一样分不清
+  for (const ambiguous of ['06/12/2026', '06.12.26', '06122026', '06122026 08:00:00']) {
+    for (const rows of [[['R-1', '06/13/2026'], ['R-1', ambiguous], ['R-1', '2026-06-13']], [['R-2', '06/13/2026'], ['R-1', ambiguous], ['R-1', '2026-06-01']]]) {
+      const { message, detailLines } = await repeated(...rows);
+      assert.match(message, /拒付明细有 1 行不合规/, ambiguous);
+      assert.deepEqual(detailLines.map((line) => line.split('（')[0]), [`第 3 行：BillDate“${ambiguous}”分不清月和日`]);
+    }
   }
+  const compact = await repeated(['R-1', '06/12/2026'], ['R-2', '06132026'], ['R-3', '20260612']);
+  assert.match(compact.message, /拒付明细有 2 行不合规/, '只能读成月/日/年的八位日期也说明这张表是月在前；年份在前的不受影响');
+  assert.deepEqual(compact.detailLines.map((line) => line.split('（')[0]), ['第 3 行：BillDate“06132026”无法解析为有效日期', '第 2 行：BillDate“06/12/2026”分不清月和日']);
   const conflicting = await repeated(['R-1', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '06/14/2026']);
   assert.match(conflicting.message, /拒付明细有 2 行不合规/);
   assert.match(conflicting.detailLines[0], /^第 4 行：主对账ID“R-1”与 .* 第 2 行 相同，但主体、日期、币种或金额不一致/);
@@ -570,7 +618,7 @@ test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，
   const dayFirst = await repeated(['R-1', '12/06/2026'], ['R-1', '11/06/2026'], ['R-2', '10/06/2026']);
   assert.match(dayFirst.message, /拒付明细有 1 行不合规/);
   assert.match(dayFirst.detailLines[0], /^第 3 行：主对账ID“R-1”与 .* 第 2 行 相同，但主体、日期、币种或金额不一致/);
-  for (const dates of [['12/06/2026', '13/06/2026'], ['06/13/2026', '06/30/2026'], ['06/12/2026', '2026-06-13'],
+  for (const dates of [['12/06/2026', '13/06/2026'], ['06/13/2026', '06/30/2026'], ['06/12/2026', '2026-06-13'], ['12062026', '13062026'], ['06/13/2026', '20260612'],
     ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 UTC']]) {
     assert.equal((await inspect(...dates)).status, 'ready', dates.join('、'));
   }

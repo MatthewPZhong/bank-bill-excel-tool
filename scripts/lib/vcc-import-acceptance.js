@@ -20,7 +20,7 @@ const { vccMemoryProfile } = load('main-process/execution-descriptors/vcc-memory
 const { createVccImportAdmission } = load('main-process/vcc-financial-op-import-admission');
 const { ADMISSION_OPERATION } = load('main-process/vcc-financial-op-diagnostics');
 const { PERFORMANCE_OPERATION } = load('backend/vcc-financial-op/import-metrics');
-const { SOURCE_TYPES } = load('backend/vcc-financial-op/definitions');
+const { SOURCE_LABELS, SOURCE_TYPES } = load('backend/vcc-financial-op/definitions');
 
 const ADMISSION_WAIT_MS = 5000;
 // 取消后最迟多久应当停下。
@@ -30,7 +30,8 @@ const TASK_KEY = 'vccFinancialOp:import:apply';
 const RANDOM_KEYS = new Set(['planId', 'sourceId', 'physicalFileId']);
 
 // 被验收的业务代码。root 缺省为本仓库；与旧版本对照时换成旧版本的源码目录，业务代码全部取自那里，只有计时、摘要和判定用本仓库的。
-//   旧版本的业务口径必须与本仓库相同：v3.2.28 及以前没有拒付明细，通道的主体和空值处理不同，不能用来对照。
+//   旧版本的业务口径必须与本仓库相同：v3.2.28 及以前没有拒付明细，通道的主体和空值处理不同，不能用来对照；
+//   口径后来又有过修正的，差异见 changes/v3.2.29/perf/vcc-finop-import-speed/windows-acceptance.md。
 function loadApplication(root = ROOT) {
   const from = (name) => require(path.join(root, 'src', name));
   return {
@@ -177,6 +178,8 @@ async function runScenario({ action, profileId = null, files, month, realMemory 
       const result = await runImport(harness, v8.deserialize(fs.readFileSync(planPath)), month, onProgress);
       report.elapsedMs = Math.round(performance.now() - started);
       report.rows = result.records.reduce((sum, record) => sum + (record.rawCount || 0), 0);
+      report.records = result.records.map((record) => ({ sourceType: record.sourceType, status: record.status, rawCount: record.rawCount || 0,
+        insertedCount: record.insertedCount || 0, anomalyCount: record.anomalyCount || 0, backfilledRowCount: record.preprocess?.backfilledRowCount || 0 }));
     } else {
       const timer = action === 'cancel' ? setTimeout(() => {
         const from = performance.now();
@@ -223,6 +226,7 @@ async function runScenario({ action, profileId = null, files, month, realMemory 
 const MIB = 1024 ** 2;
 const mebibytes = (value) => `${Math.round(value / MIB)} MB`;
 const INSPECT_THREADS = { 'vcc-inspect-x1-v2': 1, 'vcc-inspect-x2-v2': 2, 'vcc-inspect-x4-v2': 4 };
+const IMPORTED_STATUSES = new Set(['success', 'success_with_skips', 'all_skipped']);
 // 没有取得档位的原因。其余原因码（如读不到可用内存）在实机上不该出现，原样给出便于排查。
 const NOT_ADMITTED_REASONS = { 'wait-timeout': '可用内存不够', 'budget-unavailable': '本机内存总量不够', 'limit-exceeded': '线程内存超过档位额度' };
 
@@ -275,6 +279,9 @@ function judgeProfile(profileId, reports, baselines) {
     const baseline = baselines.find((item) => item.action === main.action);
     if (baseline?.status !== 'completed') uncovered.push('原来的单线程方式没有完成，无法对照结果');
     else if (baseline.digest !== main.digest) problems.push('结果与原来的单线程方式不一致');
+    // 两边都没有写入时结果也会一致，不能据此算通过。
+    const failed = (main.records || []).filter((record) => !IMPORTED_STATUSES.has(record.status));
+    if (failed.length) uncovered.push(`没有导入成功：${failed.map((record) => SOURCE_LABELS[record.sourceType] || record.sourceType).join('、')}，写入部分没有验收到`);
   }
   if (cancel?.status === 'completed') uncovered.push('取消：文件太小，取消前已经完成');
   else if (cancel?.status === 'cancelled' && (cancel.cancellation.status !== 'cancelled' || cancel.cancellation.elapsedMs > CANCEL_LIMIT_MS)) {
