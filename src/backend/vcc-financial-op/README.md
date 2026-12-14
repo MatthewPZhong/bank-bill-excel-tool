@@ -42,6 +42,7 @@ G4 并行改动由 XLSX 公共入口负责读取机制及资源/预算；G6 负�
 | [sheet-claims.js](sheet-claims.js) | 几个线程分着检查一个文件时，按次序领取工作表，并保证报出的错误与逐个检查相同。 |
 | [import-metrics.js](import-metrics.js) | 各阶段耗时、行数、读盘次数与内存峰值，写入活动日志；不收文件名、工作表名和单元格内容。 |
 | [vcc-financial-op-import-pool.js](../../main-process/vcc-financial-op-import-pool.js) | 多个线程同时预检：每个文件一个主线程，空闲线程协助剩余工作表最多的文件。出错时报选择顺序最靠前的文件；所有线程退出后才归还内存额度。 |
+| [vcc-financial-op-worker-temp.js](../../main-process/vcc-financial-op-worker-temp.js) | 读取原表的线程专用的临时目录，线程退出后由主进程整个删除。新增会打开原表的任务时，要加进 `vcc-financial-op-service.js` 的 `SOURCE_READING_ACTIONS`。 |
 | [vcc-financial-op-import-admission.js](../../main-process/vcc-financial-op-import-admission.js) | 按可用内存申请档位。排不上时每秒重试并可取消，满 60 秒改用原来的单线程方式。 |
 | [vcc-memory-profiles.js](../../main-process/execution-descriptors/vcc-memory-profiles.js) | 档位额度：预检 4 / 2 / 1 线程与正式导入。改动额度会改变摘要，清单里的条目随之失效，须重新确认后登记。 |
 
