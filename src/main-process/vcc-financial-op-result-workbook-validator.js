@@ -288,6 +288,8 @@ async function validateResultWorkbook({ filePath, sheetPlan, loadExpectedSheet, 
     for (const descriptor of sheetPlan.sheets) {
       check(signal);
       const expected = loadExpectedSheet(descriptor), source = expected.sheet;
+      // 期望 Sheet 已定型：列数按表只取一次（ExcelJS 4.4.0 的 columnCount 每次读取都遍历全部行）。取自独立加载的期望表，不用输出文件声明的宽度。
+      const columnCount = source.columnCount;
       const actualSheet = workbook.sheets[descriptor.ordinal];
       const raw = metadataParser({ expected, signal });
       const parsers = [raw.parser];
@@ -300,17 +302,17 @@ async function validateResultWorkbook({ filePath, sheetPlan, loadExpectedSheet, 
       await workbook.scanSheet(descriptor.ordinal, (row) => {
         check(signal); count += 1; rowCount += 1;
         if (rowCount > limits.maxWorkbookRows || row.rowIndex !== count || row.rowIndex > source.rowCount
-            || row.cells.some((cell) => cell.columnIndex >= source.columnCount)) throw failure(`${source.name} 行列边界不符`);
+            || row.cells.some((cell) => cell.columnIndex >= columnCount)) throw failure(`${source.name} 行列边界不符`);
         const original = source.getRow(row.rowIndex);
         equal([row.height, row.hidden, row.outlineLevel], [original.height ?? null, !!original.hidden, original.outlineLevel || 0], `${source.name} 行高或行布局不符`);
         const cells = new Map(row.cells.map((cell) => [cell.columnIndex, cell]));
-        for (let column = 1; column <= source.columnCount; column += 1) {
+        for (let column = 1; column <= columnCount; column += 1) {
           const cell = original.getCell(column);
           assertCell(cells.get(column - 1), cell, expected.encodedCells.has(cell.address), workbook, styles, `${source.name}!${cell.address}`, styleCache);
         }
       }, (meta) => {
-        if (meta.defaultRowHidden || meta.columns.some((column) => column.maxColumnIndex >= source.columnCount)) throw failure(`${source.name} 存在额外列或默认隐藏行`);
-        for (let column = 1; column <= source.columnCount; column += 1) {
+        if (meta.defaultRowHidden || meta.columns.some((column) => column.maxColumnIndex >= columnCount)) throw failure(`${source.name} 存在额外列或默认隐藏行`);
+        for (let column = 1; column <= columnCount; column += 1) {
           const actual = meta.columns.find((entry) => entry.minColumnIndex <= column - 1 && entry.maxColumnIndex >= column - 1);
           const wanted = source.getColumn(column);
           equal([actual?.width ?? null, !!actual?.hidden, actual?.outlineLevel || 0],
