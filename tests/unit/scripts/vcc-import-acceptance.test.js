@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { judge } = require('../../../scripts/lib/vcc-import-acceptance');
+const { compareWithBaseline, judge } = require('../../../scripts/lib/vcc-import-acceptance');
 const { vccMemoryProfile } = require('../../../src/main-process/execution-descriptors/vcc-memory-profiles');
 
 // 验收结论决定是否向用户建议启用档位：任何一项没有达到都不能算通过，没有跑到的也不能算通过。
@@ -60,7 +60,7 @@ test('取消太慢或被强制结束时判为未通过', () => {
 });
 
 for (const [name, reports, expected] of [
-  ['没有运行', [run('inspect', null)], /没有运行：需要至少 2 个文件和 4 个逻辑核心/],
+  ['没有运行', [run('inspect', null)], /没有运行：需要至少 2 张工作表和 4 个逻辑核心/],
   ['原来的方式中途崩溃', [run('inspect', null, { status: 'crashed' })], /没有运行：原来的单线程方式没有完成/],
   ['可用内存不够、没有取得档位', [run('inspect', null), run('inspect', X2, { status: 'not-admitted', admissions: [{ reason: 'wait-timeout', profileId: null }] })], /没有取得档位：可用内存不够，开始时可用内存 6144 MB，需要 1216 MB/],
   ['取消时还没有取得档位', [run('inspect', null), run('inspect', X2), cancelled({ admissions: [] })], /取消时仍在等待/],
@@ -77,4 +77,18 @@ for (const [name, reports, expected] of [
 test('没有读取真实可用内存时不按可用内存下结论', () => {
   const report = run('inspect', X2, { realMemory: false, memory: { ...run('inspect', X2).memory, minAvailableBytes: 0 } });
   assert.equal(verdictOf(X2, [run('inspect', null), report]).verdict, 'PASS');
+});
+
+test('与旧版本对照：按同一动作比较摘要；旧版本的结果不参与档位判定，没跑完的不算一致', () => {
+  const current = [run('inspect', null, { elapsedMs: 5 }), run('inspect', X2), cancelled(), run('import', null, { elapsedMs: 7 })];
+  const old = (action, overrides) => run(action, null, { baseline: true, elapsedMs: 100, ...overrides });
+  assert.deepEqual(compareWithBaseline(current), []);
+  assert.deepEqual(compareWithBaseline([...current, old('inspect'), old('import', { digest: 'other' })]), [
+    { action: 'inspect', verdict: 'PASS', elapsedMs: 5, baselineElapsedMs: 100 },
+    { action: 'import', verdict: 'FAIL', elapsedMs: 7, baselineElapsedMs: 100 }
+  ]);
+  for (const broken of [{ status: 'failed' }, { status: 'crashed' }]) {
+    assert.equal(compareWithBaseline([...current, old('import', broken)])[0].verdict, 'NOT_COVERED');
+  }
+  assert.equal(judge([X2], [...current, old('inspect', { digest: 'other' })])[0].verdict, 'PASS');
 });

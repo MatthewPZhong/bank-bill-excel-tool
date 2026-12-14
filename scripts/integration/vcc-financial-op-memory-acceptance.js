@@ -5,6 +5,8 @@
 //   3. 结果文件只有数量、耗时、内存和摘要，不含文件名、路径、主体和单元格内容
 //   4. 跑完没有残留临时文件；结果文件已存在时拒绝覆盖
 //   5. 原表打不开时照样写出结果文件，出错说明只显示在窗口里，不写进结果文件
+//   6. 指定旧版本源码目录时，用它再跑预检和正式导入并逐项核对（这里以本仓库自己充当旧版本）
+//   7. 拖进窗口的是原表文件、几个文件或不存在的路径时，分别使用所在文件夹、给出中文提示
 //
 // 脚本要交给用户在 Windows 实机上运行，这里先保证它在 macOS 和 Windows CI 上能跑通。
 //   不读取真实可用内存（开发机和 CI 常低于档位要求），所以整体结论按设计不会是“通过”。
@@ -76,7 +78,7 @@ function run() {
     writeWorkbook(path.join(sources, '机密通道二.xlsx'), SOURCE_TYPES.CHANNEL, channelRow('B'), false);
     writeWorkbook(path.join(sources, '机密充值一.xlsx'), SOURCE_TYPES.RECHARGE, rechargeRow('C'), true);
     writeWorkbook(path.join(sources, '机密充值二.xlsx'), SOURCE_TYPES.RECHARGE, rechargeRow('D'), true);
-    const args = ['--month', MONTH, '--dir', sources, '--output', output, '--work-dir', work, '--real-memory', 'false'];
+    const args = ['--month', MONTH, '--dir', sources, '--output', output, '--work-dir', work, '--real-memory', 'false', '--baseline', ROOT];
 
     const { status, text } = runAcceptance(args);
     if (!fs.existsSync(output)) throw new Error(`验收脚本没有写出结果（退出码 ${status}）：${text}`);
@@ -95,6 +97,9 @@ function run() {
         needed <= threads ? [['completed', 4 * (ROWS + 1), true, [needed]]] : [],
         needed <= threads ? `${needed} 线程预检取得额度，计划与原来的方式一致` : `核心数不足时不运行 ${needed} 线程档`);
     }
+    check(result.comparison.map((item) => [item.action, item.verdict]), [['inspect', 'PASS'], ['import', 'PASS']], '与旧版本对照：预检计划与业务表逐项核对');
+    check([result.comparisonFinished, text.includes('接下来用旧版本核对')], [true, true], '与旧版本对照之前先写一次结果');
+    check(['机密通道一.xlsx', '共 4 个文件', '分阶段：'].filter((word) => !text.includes(word)), [], '窗口里列出文件名、文件数和各步骤耗时');
     const cancel = result.reports.find((item) => item.action === 'cancel');
     check(Boolean(cancel) && ['cancelled', 'completed'].includes(cancel.status), true, '取消场景正常结束');
     check(result.reports.map((item) => [item.unreleasedLeases, item.leftoverTemporaryItems]), result.reports.map(() => [0, 0]), '每个场景都归还了内存额度，没有残留临时文件');
@@ -110,6 +115,15 @@ function run() {
     const brokenContent = fs.readFileSync(brokenOutput, 'utf8');
     check([broken.status, JSON.parse(brokenContent).reports.map((item) => item.status)], [1, ['failed']], '原来的方式都读不了时停止，不再跑后面的档位');
     check([/原因：.+/.test(broken.text), /机密|损坏|message/.test(brokenContent)], [true, false], '出错说明只显示在窗口里，不写进结果文件');
+
+    // 拖进来的是文件：损坏的原表让它很快结束，只看用的是不是所在文件夹。
+    const brokenFile = path.join(brokenSources, '机密损坏.xlsx');
+    for (const [index, dropped] of [brokenFile, `${brokenFile}${path.sep}.`, `"${brokenFile}" "${path.join(sources, '机密通道一.xlsx')}"`].entries()) {
+      const outcome = runAcceptance(['--month', MONTH, '--dir', dropped, '--output', path.join(dir, `dropped-${index}.json`), '--work-dir', work, '--real-memory', 'false']);
+      check(outcome.text.includes(`文件夹：${brokenSources}`), true, `拖进来的是${['一个原表文件', '带末尾分隔符的原表文件', '几个原表文件'][index]}时，使用它所在的文件夹`);
+    }
+    const missing = runAcceptance(['--month', MONTH, '--dir', path.join(dir, '没有这个文件夹'), '--output', path.join(dir, 'missing.json')]);
+    check([missing.status, missing.text.includes('找不到这个文件夹'), /ENOENT|ENOTDIR/.test(missing.text)], [1, true, false], '路径不存在时给出中文提示');
 
     const again = runAcceptance(args);
     check([again.status, again.text.includes('结果文件已存在'), fs.readFileSync(output, 'utf8') === content], [1, true, true], '结果文件已存在时拒绝覆盖');

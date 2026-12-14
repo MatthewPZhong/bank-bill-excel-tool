@@ -18,13 +18,8 @@ const { createResourceGovernor } = load('main-process/background-execution/resou
 const { createExperimentalMemoryPolicy } = load('main-process/execution-descriptors/memory-profiles');
 const { vccMemoryProfile } = load('main-process/execution-descriptors/vcc-memory-profiles');
 const { createVccImportAdmission } = load('main-process/vcc-financial-op-import-admission');
-const { createVccFinancialOpService } = load('main-process/vcc-financial-op-service');
 const { ADMISSION_OPERATION } = load('main-process/vcc-financial-op-diagnostics');
 const { PERFORMANCE_OPERATION } = load('backend/vcc-financial-op/import-metrics');
-const { buildMemberFiles, handoffMetadata } = load('backend/vcc-financial-op/import-handoff');
-const { resolveImportPlan } = load('backend/vcc-financial-op/workbook-import-plan');
-const { createArchiveRepository } = load('backend/database/archive-repository');
-const { ensureVccFinancialOpTablesSupport } = load('backend/vcc-financial-op-db/migrations');
 
 const ADMISSION_WAIT_MS = 5000;
 // 取消后最迟多久应当停下。
@@ -32,6 +27,19 @@ const CANCEL_LIMIT_MS = 10000;
 const TASK_RUN_ID = 'vcc-import-acceptance';
 const TASK_KEY = 'vccFinancialOp:import:apply';
 const RANDOM_KEYS = new Set(['planId', 'sourceId', 'physicalFileId']);
+
+// 被验收的业务代码。root 缺省为本仓库；与旧版本对照时换成旧版本的源码目录，业务代码全部取自那里，只有计时、摘要和判定用本仓库的。
+function loadApplication(root = ROOT) {
+  const from = (name) => require(path.join(root, 'src', name));
+  return {
+    assetsDir: path.join(root, 'assets'),
+    ...from('main-process/vcc-financial-op-service'),
+    ...from('backend/vcc-financial-op/import-handoff'),
+    ...from('backend/vcc-financial-op/workbook-import-plan'),
+    ...from('backend/database/archive-repository'),
+    ...from('backend/vcc-financial-op-db/migrations')
+  };
+}
 
 // 随机标识换成按出现顺序的编号，再取摘要；引用关系错位仍会暴露。
 function planDigest(plan) {
@@ -66,18 +74,18 @@ function watchMemory() {
   return () => { clearInterval(timer); sample(); return state; };
 }
 
-function openDatabase(directory) {
+function openDatabase(directory, application) {
   const dbPath = path.join(directory, 'tool-data.sqlite');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL');
   db.exec("CREATE TABLE app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT, updated_at TEXT DEFAULT (datetime('now')))");
-  ensureVccFinancialOpTablesSupport(db, { autoUpgradeEmptyV1: true });
+  application.ensureVccFinancialOpTablesSupport(db, { autoUpgradeEmptyV1: true });
   return { db, dbPath };
 }
 
 // profileId 为空时不提供准入对象，走原来的单线程方式。
-function createHarness(directory, { profileId, realMemory }, onAdmission) {
-  const database = openDatabase(directory);
+function createHarness(directory, { profileId, realMemory, application }, onAdmission) {
+  const database = openDatabase(directory, application);
   const target = profileId && vccMemoryProfile(profileId);
   const neededBytes = target ? target.phaseMemoryBytes + target.systemReserveBytes : 0;
   const sampler = createMemorySampler();
@@ -93,9 +101,9 @@ function createHarness(directory, { profileId, realMemory }, onAdmission) {
   });
   const admission = createVccImportAdmission({ governor, isActionQualified: () => true, maxWaitMs: ADMISSION_WAIT_MS });
   const measured = [];
-  const service = createVccFinancialOpService({
+  const service = application.createVccFinancialOpService({
     database,
-    assetsDir: path.join(ROOT, 'assets'),
+    assetsDir: application.assetsDir,
     // 试跑脚本（realMemory 为 false）时不检查系统可用内存，其余与生产相同。
     workerFactory(filename, options) {
       const { payload } = options.workerData;
@@ -108,7 +116,7 @@ function createHarness(directory, { profileId, realMemory }, onAdmission) {
       else if (event.operation === ADMISSION_OPERATION && target) onAdmission(event, service);
     }
   });
-  return { ...database, service, governor, measured,
+  return { ...database, application, service, governor, measured,
     async close() {
       await admission.close();
       await service.terminate();
@@ -118,7 +126,8 @@ function createHarness(directory, { profileId, realMemory }, onAdmission) {
 }
 
 // 与正式流程相同：原件先登记为已存档，再经 Service 导入。通道表的公司主体由用户在弹窗里选，这里统一用占位主体；不补录。
-function runImport({ db, service }, plan, month, onProgress) {
+function runImport({ application, db, service }, plan, month, onProgress) {
+  const { buildMemberFiles, createArchiveRepository, handoffMetadata, resolveImportPlan } = application;
   const archive = createArchiveRepository(db);
   archive.ensureSchema();
   const files = buildMemberFiles(resolveImportPlan(plan, {
@@ -145,18 +154,19 @@ function runImport({ db, service }, plan, month, onProgress) {
   }, { version: 2, taskRunId: TASK_RUN_ID, files });
 }
 
-// options：{ action: 'inspect' | 'cancel' | 'import', profileId, files, month, realMemory, planPath, cancelAfterMs }
+// options：{ action: 'inspect' | 'cancel' | 'import', profileId, files, month, realMemory, planPath, cancelAfterMs, baselineRoot }
+//   baselineRoot 为旧版本的源码目录，只用于没有档位的场景。
 //   返回值只含数量、耗时、内存与摘要；只有 message（出错说明）可能带文件名，只在窗口里显示，不写进结果文件。
-async function runScenario({ action, profileId = null, files, month, realMemory = true, planPath, cancelAfterMs = 0 }, onProgress = null) {
+async function runScenario({ action, profileId = null, files, month, realMemory = true, planPath, cancelAfterMs = 0, baselineRoot }, onProgress = null) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'database-'));
   const admissions = [];
-  const harness = createHarness(directory, { profileId, realMemory }, (event, service) => {
+  const harness = createHarness(directory, { profileId, realMemory, application: loadApplication(baselineRoot) }, (event, service) => {
     admissions.push({ reason: event.reason, profileId: event.profileId, threads: event.threads });
     // 没有取得目标档位时不必再按原来的方式跑一遍。
     if (event.reason !== 'admitted') setImmediate(() => { service.cancelActiveTask().catch(() => {}); });
   });
   const stopWatching = watchMemory();
-  const report = { action, profileId, realMemory, status: 'completed' };
+  const report = { action, profileId, baseline: Boolean(baselineRoot), realMemory, status: 'completed' };
   let cancellation = null;
   const started = performance.now();
   try {
@@ -190,9 +200,13 @@ async function runScenario({ action, profileId = null, files, month, realMemory 
   if (cancellation) report.cancellation = await cancellation;
   report.memory = stopWatching();
   report.admissions = admissions;
-  // 预检线程池另有一条整批合计（带线程数），排在各文件之后。
+  // 预检线程池的最后一条是整批合计；前面每个线程各一条，用来看各线程忙了多久、慢在哪一步。
   const total = harness.measured.at(-1);
   if (total) report.performance = { stageMs: total.stageMs, sharedStrings: total.sharedStrings, peakIsolateBytes: total.peakIsolateBytes };
+  if (harness.measured.length > 1) {
+    report.threads = harness.measured.slice(0, -1).map((item) => ({ action: item.action, totalMs: item.totalMs, stageMs: item.stageMs,
+      sheets: item.sheets, rows: item.rows, peakIsolateBytes: item.peakIsolateBytes }));
+  }
   if (action === 'import' && report.status === 'completed') report.digest = businessTablesDigest(harness.db);
   report.unreleasedLeases = await harness.close();
   // 删不掉（例如被安全软件占用）时不中断，按残留文件计入结论。
@@ -224,7 +238,7 @@ function judgeProfile(profileId, reports, baselines) {
   if (!main) {
     const threads = INSPECT_THREADS[profileId];
     uncovered.push(baselines.some((item) => item.status !== 'completed') ? '没有运行：原来的单线程方式没有完成'
-      : threads > 1 ? `没有运行：需要至少 ${threads} 个文件和 ${threads + 2} 个逻辑核心` : '没有运行');
+      : threads > 1 ? `没有运行：需要至少 ${threads} 张工作表和 ${threads + 2} 个逻辑核心` : '没有运行');
   }
   for (const report of [main, cancel].filter(Boolean)) {
     const label = report.action === 'cancel' ? '取消：' : '';
@@ -263,8 +277,19 @@ function judgeProfile(profileId, reports, baselines) {
 }
 
 function judge(profileIds, reports) {
-  const baselines = reports.filter((item) => item.profileId === null);
-  return profileIds.map((profileId) => judgeProfile(profileId, reports, baselines));
+  const current = reports.filter((item) => !item.baseline);
+  const baselines = current.filter((item) => item.profileId === null);
+  return profileIds.map((profileId) => judgeProfile(profileId, current, baselines));
 }
 
-module.exports = { INSPECT_THREADS, describeNotAdmitted, judge, runScenario };
+// 同一批文件：新代码按单线程方式得到的结果，与旧版本逐项对照。没有跑旧版本时返回空数组。
+function compareWithBaseline(reports) {
+  return reports.filter((item) => item.baseline).map((previous) => {
+    const current = reports.find((item) => !item.baseline && item.profileId === null && item.action === previous.action);
+    const finished = previous.status === 'completed' && current?.status === 'completed';
+    return { action: previous.action, verdict: !finished ? 'NOT_COVERED' : previous.digest === current.digest ? 'PASS' : 'FAIL',
+      elapsedMs: current?.elapsedMs ?? null, baselineElapsedMs: previous.elapsedMs ?? null };
+  });
+}
+
+module.exports = { INSPECT_THREADS, compareWithBaseline, describeNotAdmitted, judge, runScenario };
