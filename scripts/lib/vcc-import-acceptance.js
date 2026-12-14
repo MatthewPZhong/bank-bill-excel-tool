@@ -262,6 +262,11 @@ function judgeProfile(profileId, reports, baselines) {
     }
     const growth = report.memory.peakRssBytes - report.memory.baseRssBytes;
     if (growth > profile.phaseMemoryBytes) problems.push(`${label}进程内存增加 ${mebibytes(growth)}，超过档位额度 ${mebibytes(profile.phaseMemoryBytes)}`);
+    // 合计没有超过，也可能是一个线程超出自己的份额、其他线程用得少。
+    const threadLimit = profile.phaseMemoryBytes / (INSPECT_THREADS[profileId] || 1);
+    const threadPeak = report.performance?.peakIsolateBytes;
+    if (threadPeak > threadLimit) problems.push(`${label}单个线程内存最高 ${mebibytes(threadPeak)}，超过每个线程的份额 ${mebibytes(threadLimit)}`);
+    else if (report.status === 'completed' && !(threadPeak > 0)) uncovered.push(`${label}没有取得单个线程的内存峰值`);
   }
   if (main?.status === 'completed') {
     const baseline = baselines.find((item) => item.action === main.action);
@@ -292,4 +297,15 @@ function compareWithBaseline(reports) {
   });
 }
 
-module.exports = { INSPECT_THREADS, compareWithBaseline, describeNotAdmitted, judge, runScenario };
+// 整批结论。comparing 表示本次要求与旧版本对照：对照没有跑完之前，整体不算通过；profilesPassed 只看内存档位。
+function conclude(profileIds, reports, { realMemory, comparing }) {
+  const verdicts = judge(profileIds, reports);
+  const comparison = compareWithBaseline(reports);
+  const expected = comparing ? new Set(reports.filter((item) => !item.baseline && item.profileId === null).map((item) => item.action)).size : 0;
+  const comparisonFinished = comparison.length === expected;
+  const allPassed = (items) => items.every((item) => item.verdict === 'PASS');
+  const profilesPassed = realMemory && allPassed(verdicts);
+  return { verdicts, comparison, comparisonFinished, profilesPassed, passed: profilesPassed && comparisonFinished && allPassed(comparison) };
+}
+
+module.exports = { INSPECT_THREADS, compareWithBaseline, conclude, describeNotAdmitted, judge, runScenario };

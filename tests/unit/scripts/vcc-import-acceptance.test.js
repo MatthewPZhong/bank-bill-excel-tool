@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { compareWithBaseline, judge } = require('../../../scripts/lib/vcc-import-acceptance');
+const { compareWithBaseline, conclude, judge } = require('../../../scripts/lib/vcc-import-acceptance');
 const { vccMemoryProfile } = require('../../../src/main-process/execution-descriptors/vcc-memory-profiles');
 
 // 验收结论决定是否向用户建议启用档位：任何一项没有达到都不能算通过，没有跑到的也不能算通过。
@@ -16,7 +16,7 @@ function run(action, profileId, overrides = {}) {
     action, profileId, realMemory: true, status: 'completed', digest: `${action}-digest`,
     admissions: profileId ? [{ reason: 'admitted', profileId, threads: 2 }] : [],
     memory: { baseRssBytes: 80 * MIB, peakRssBytes: 600 * MIB, availableAtStartBytes: 6 * GIB, minAvailableBytes: 5 * GIB },
-    unreleasedLeases: 0, leftoverTemporaryItems: 0, ...overrides
+    performance: { peakIsolateBytes: 200 * MIB }, unreleasedLeases: 0, leftoverTemporaryItems: 0, ...overrides
   };
 }
 const cancelled = (overrides = {}) => run('cancel', X2, { status: 'cancelled', digest: undefined, cancellation: { status: 'cancelled', elapsedMs: 30 }, ...overrides });
@@ -37,6 +37,7 @@ for (const [name, report, expected] of [
   ['实际用了别的档位', { admissions: [{ reason: 'admitted', profileId: 'vcc-inspect-x1-v2', threads: 1 }] }, /vcc-inspect-x1-v2/],
   ['系统可用内存低于余量', { memory: { ...run('inspect', X2).memory, minAvailableBytes: 191 * MIB } }, /低于余量 192 MB/],
   ['进程内存增量超过档位额度', { memory: { ...run('inspect', X2).memory, peakRssBytes: (80 + 1025) * MIB } }, /增加 1025 MB，超过档位额度 1024 MB/],
+  ['合计没有超过、但有一个线程超出自己的份额', { performance: { peakIsolateBytes: 513 * MIB } }, /单个线程内存最高 513 MB，超过每个线程的份额 512 MB/],
   ['额度没有归还', { unreleasedLeases: 1 }, /没有归还/],
   ['残留临时文件', { leftoverTemporaryItems: 2 }, /残留临时文件 2 个/]
 ]) {
@@ -65,6 +66,7 @@ for (const [name, reports, expected] of [
   ['可用内存不够、没有取得档位', [run('inspect', null), run('inspect', X2, { status: 'not-admitted', admissions: [{ reason: 'wait-timeout', profileId: null }] })], /没有取得档位：可用内存不够，开始时可用内存 6144 MB，需要 1216 MB/],
   ['取消时还没有取得档位', [run('inspect', null), run('inspect', X2), cancelled({ admissions: [] })], /取消时仍在等待/],
   ['取消前已经完成', [run('inspect', null), run('inspect', X2), cancelled({ status: 'completed' })], /文件太小/],
+  ['没有取得单个线程的内存峰值', [run('inspect', null), run('inspect', X2, { performance: undefined }), cancelled()], /没有取得单个线程的内存峰值/],
   ['没有可对照的原方式结果', [run('inspect', null, { status: 'failed' }), run('inspect', X2)], /无法对照/]
 ]) {
   test(`${name}时判为没有验收到，不算通过`, () => {
@@ -91,4 +93,20 @@ test('与旧版本对照：按同一动作比较摘要；旧版本的结果不�
     assert.equal(compareWithBaseline([...current, old('import', broken)])[0].verdict, 'NOT_COVERED');
   }
   assert.equal(judge([X2], [...current, old('inspect', { digest: 'other' })])[0].verdict, 'PASS');
+});
+
+test('要求与旧版本对照时，对照没有全部跑完之前整体不算通过；内存档位的结论单独给出', () => {
+  const profiles = [X2, IMPORT];
+  const current = [run('inspect', null), run('inspect', X2), cancelled(), run('import', null), run('import', IMPORT)];
+  const old = (action, overrides) => run(action, null, { baseline: true, ...overrides });
+  const summary = (reports, options) => {
+    const { passed, profilesPassed, comparisonFinished } = conclude(profiles, reports, { realMemory: true, comparing: true, ...options });
+    return [passed, profilesPassed, comparisonFinished];
+  };
+  assert.deepEqual(summary(current), [false, true, false]);
+  assert.deepEqual(summary([...current, old('inspect')]), [false, true, false]);
+  assert.deepEqual(summary([...current, old('inspect'), old('import')]), [true, true, true]);
+  assert.deepEqual(summary([...current, old('inspect'), old('import', { digest: 'other' })]), [false, true, true]);
+  assert.deepEqual(summary(current, { comparing: false }), [true, true, true]);
+  assert.deepEqual(summary(current, { comparing: false, realMemory: false }), [false, false, true]);
 });

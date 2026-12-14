@@ -13,7 +13,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { fork } = require('node:child_process');
-const { INSPECT_THREADS, compareWithBaseline, describeNotAdmitted, judge, runScenario } = require('./lib/vcc-import-acceptance');
+const { INSPECT_THREADS, conclude, describeNotAdmitted, runScenario } = require('./lib/vcc-import-acceptance');
 const { PERFORMANCE_OPERATION } = require('../src/backend/vcc-financial-op/import-metrics');
 const { sourceIdentity } = require('../src/main-process/execution-descriptors/memory-evidence');
 const { VCC_MEMORY_PROFILE_IDS } = require('../src/main-process/execution-descriptors/vcc-memory-profiles');
@@ -135,21 +135,19 @@ function runChild(scenario, temporaryDirectory, execPath) {
 }
 
 function writeResult({ output, reports, month, realMemory, comparing }) {
-  const verdicts = judge(VCC_MEMORY_PROFILE_IDS, reports);
-  const comparison = compareWithBaseline(reports);
-  const expectedComparisons = comparing ? new Set(reports.filter((item) => !item.baseline && item.profileId === null).map((item) => item.action)).size : 0;
-  const passed = realMemory && [...verdicts, ...comparison].every((item) => item.verdict === 'PASS');
+  const conclusion = conclude(VCC_MEMORY_PROFILE_IDS, reports, { realMemory, comparing });
+  const { passed, comparisonFinished, verdicts, comparison } = conclusion;
   const cpus = os.cpus();
   const inspected = reports.find((item) => item.files);
   fs.writeFileSync(output, `${JSON.stringify({
-    schemaVersion: 2, createdAt: new Date().toISOString(), passed, comparisonFinished: comparison.length === expectedComparisons,
+    schemaVersion: 2, createdAt: new Date().toISOString(), passed, comparisonFinished,
     realMemory, month, sourceIdentity: sourceIdentity(),
     machine: { platform: process.platform, arch: process.arch, release: os.release(), cpu: cpus[0]?.model || null, logicalCores: cpus.length,
       totalMemoryBytes: os.totalmem() },
     files: inspected ? inspected.files : [], verdicts, comparison,
     reports: reports.map(({ files: _files, message: _message, ...report }) => report)
   }, null, 2)}\n`);
-  return { passed, verdicts, comparison };
+  return conclusion;
 }
 
 async function child() {
@@ -211,8 +209,8 @@ async function main() {
   try {
     for (const [index, scenario] of scenarios.entries()) {
       if (scenario.baselineRoot && !scenarios[index - 1].baselineRoot) {
-        const { passed } = save();
-        process.stdout.write(`\n内存档位的结果已写入 ${output}（${passed ? '全部通过' : '没有全部通过'}）。接下来用旧版本核对，耗时很长；不想等可以直接关闭窗口。\n`);
+        const { profilesPassed } = save();
+        process.stdout.write(`\n内存档位的结果已写入 ${output}（${profilesPassed ? '全部通过' : '没有全部通过'}）。接下来用旧版本核对，耗时很长；不想等可以直接关闭窗口。\n`);
       }
       // 取消用刚才实际跑成的、线程最多的一档；要落在读取途中，按那一档的耗时取三分之一，最多 2 秒。
       if (scenario.action === 'cancel') {
