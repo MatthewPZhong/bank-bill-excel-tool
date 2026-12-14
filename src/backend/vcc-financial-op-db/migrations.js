@@ -21,13 +21,13 @@ const {
   assertEmptyVccStorageForUpgrade,
   assertVccStorageContract,
   ensureVccStorageSideTables,
-  ensureVccChannelCorrectionsTable,
   getVccStorageContractVersion,
   installVccStorageWriteGuards,
   registerVccStorageWriteCapability,
   upgradeEmptyVccStorageContract,
   vccStorageGuardTriggerDefinition
 } = require('./storage-contract');
+const { ensureVccStorageCompletion } = require('./storage-completion');
 
 const LEGACY_VCC_CURRENCY = 'CNH';
 const CURRENT_VCC_CURRENCY = 'CNY';
@@ -733,8 +733,8 @@ function ensureVccFinancialOpTablesSupport(db, options = {}) {
     });
   }
   if (storageContractVersion === 3) {
-    // v3.2.17 新增的补录记录表须先建好（含写保护），再做表集合严格一致的合同断言。
-    ensureVccChannelCorrectionsTable(db);
+    // 各版本新增的受保护表须先补齐（含写保护），再做表集合严格一致的合同断言。
+    ensureVccStorageCompletion(db);
     assertVccStorageContract(db);
   }
   registerVccStorageWriteCapability(db);
@@ -761,7 +761,7 @@ function ensureVccFinancialOpTablesSupport(db, options = {}) {
       batch_id TEXT NOT NULL,
       target_month TEXT NOT NULL,
       source_type TEXT NOT NULL
-        CHECK (source_type IN ('recharge_refund', 'fee_fx', 'channel', 'pending_archive_removal', 'system_op')),
+        CHECK (source_type IN ('recharge_refund', 'fee_fx', 'channel', 'pending_archive_removal', 'system_op', 'dispute')),
       source_files_json TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'importing'
         CHECK (status IN ('importing', 'success', 'success_with_skips', 'all_skipped', 'failed_conflict', 'failed_validation')),
@@ -1030,7 +1030,7 @@ function ensureVccFinancialOpTablesSupport(db, options = {}) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       target_month TEXT NOT NULL,
       source_type TEXT NOT NULL
-        CHECK (source_type IN ('recharge_refund', 'fee_fx', 'channel', 'pending_archive_removal', 'system_op')),
+        CHECK (source_type IN ('recharge_refund', 'fee_fx', 'channel', 'pending_archive_removal', 'system_op', 'dispute')),
       dataset_revision INTEGER,
       deleted_data_count INTEGER NOT NULL DEFAULT 0,
       invalidated_run_count INTEGER NOT NULL DEFAULT 0,
@@ -1154,6 +1154,7 @@ function ensureVccFinancialOpTablesSupport(db, options = {}) {
     skipEffectiveRawMigration: storageContractVersion >= 2
   });
   ensureVccStorageSideTables(db);
+  ensureVccStorageCompletion(db);
   const stateDiagnostic = ensureVccFinancialOpStateModelSupport(db);
   const currencyMigration = ensureVccCurrencyContractSupport(db);
   db.exec(`

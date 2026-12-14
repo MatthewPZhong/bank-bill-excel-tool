@@ -139,7 +139,8 @@ function canonicalResultMutationGateEvidence(gateEvidence) {
     taskGeneration: Number(gateEvidence.taskGeneration),
     activeBatchIds: [...gateEvidence.activeBatchIds].map(String).sort(),
     importingRecordIds: [...gateEvidence.importingRecordIds].map(Number).sort((a, b) => a - b),
-    nextOpeningSubjects: [...gateEvidence.nextOpeningSubjects].map(String).sort()
+    nextOpeningSubjects: [...gateEvidence.nextOpeningSubjects].map(String).sort(),
+    nextSubjectOpeningSubjects: [...(gateEvidence.nextSubjectOpeningSubjects || [])].map(String).sort()
   };
 }
 

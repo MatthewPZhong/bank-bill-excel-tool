@@ -13,8 +13,9 @@ function stripSpecialCharsForMatch(value) {
   return String(value || '').replace(/[\s\-_()（）[\]【】]/g, '');
 }
 
+// requireFullMerchantId：子串匹配只认单元格包含完整的 merchantId，不认 merchantId 包含单元格
 function matchMerchantIds(cellValue, merchantId, options = {}) {
-  const { allowSubstring = true } = options;
+  const { allowSubstring = true, requireFullMerchantId = false } = options;
   const a = normalizeCell(cellValue);
   const b = normalizeCell(merchantId);
   if (!a || !b) return 'none';
@@ -22,7 +23,7 @@ function matchMerchantIds(cellValue, merchantId, options = {}) {
   const sa = stripSpecialCharsForMatch(a);
   const sb = stripSpecialCharsForMatch(b);
   if (sa && sb && sa === sb) return 'fuzzy';
-  if (allowSubstring && sa && sb && (sa.includes(sb) || sb.includes(sa))) return 'fuzzy';
+  if (allowSubstring && sa && sb && (sa.includes(sb) || (!requireFullMerchantId && sb.includes(sa)))) return 'fuzzy';
   return 'none';
 }
 

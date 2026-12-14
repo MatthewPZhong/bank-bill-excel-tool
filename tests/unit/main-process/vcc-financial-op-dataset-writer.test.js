@@ -482,7 +482,8 @@ async function openLegacyHashExportFixture(t, { sourceType, currency, lineage })
 test('五类校验原表和校验表按固定表头导出当前有效数据', async (t) => {
   const { db, dir } = openFixture(t);
   seedAllSources(db);
-  for (const sourceType of Object.values(SOURCE_TYPES)) {
+  // 拒付明细只能从存档原件导出，见 vcc-financial-op-dispute-export.test.js。
+  for (const sourceType of Object.values(SOURCE_TYPES).filter((type) => type !== SOURCE_TYPES.DISPUTE)) {
     for (const targetKind of Object.values(EXPORT_KINDS)) {
       const outputPath = path.join(dir, `${sourceType}-${targetKind}.xlsx`);
       const result = await writeDatasetWorkbook({ db, targetMonth: '2026-06', sourceType, targetKind, outputPath });
@@ -492,7 +493,7 @@ test('五类校验原表和校验表按固定表头导出当前有效数据', as
       const expectedHeaders = sourceType === SOURCE_TYPES.SYSTEM_OP
         ? [...SYSTEM_OP_HEADERS]
         : (targetKind === EXPORT_KINDS.RAW
-          ? [...getSourceDefinition(sourceType).headers]
+          ? [...getSourceDefinition(sourceType).headers, ...(sourceType === SOURCE_TYPES.CHANNEL ? ['主体'] : [])]
           : [
               ...CHECK_EXPORT_DEFINITIONS[sourceType].sourceHeaders,
               ...CHECK_EXPORT_DEFINITIONS[sourceType].derivedHeaders
@@ -508,6 +509,8 @@ test('五类校验原表和校验表按固定表头导出当前有效数据', as
   const recharge = await readSheet(path.join(dir, `${SOURCE_TYPES.RECHARGE}-check.xlsx`));
   assert.equal(recharge.sheet.getCell('A2').value, '000001');
   assert.equal(recharge.sheet.getCell('J2').value, '12.34');
+  const channelRaw = await readSheet(path.join(dir, `${SOURCE_TYPES.CHANNEL}-raw.xlsx`));
+  assert.equal(channelRaw.sheet.getCell('AM2').value, 'PPHK');
   const channel = await readSheet(path.join(dir, `${SOURCE_TYPES.CHANNEL}-check.xlsx`));
   assert.equal(channel.sheet.getCell('N2').value, 'PPHK');
   assert.equal(channel.sheet.getCell('O2').value, 'USD');

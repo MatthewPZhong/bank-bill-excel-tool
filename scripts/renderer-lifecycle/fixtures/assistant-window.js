@@ -552,7 +552,7 @@ module.exports = async ({ js, reset, assert, test }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('首次读取配置失败时先按默认值显示，之后重读到为止：读到后按设置的缩回时间计时，不沿用默认的 20 秒', async () => {
+  await test('首次读取配置失败时先按默认值显示，之后重读到为止：读到后按设置的缩回时间计时，不沿用默认的 5 秒', async () => {
     await setup({ config: { idleSeconds: 600, dotDiameter: 64 }, configFailures: 2 });
     // 页面已就绪（失败不挡显示）
     assert.equal(await js('aw.stage.classList.contains("is-ready")'), true);
@@ -560,6 +560,10 @@ module.exports = async ({ js, reset, assert, test }) => {
     await waitFor(`getComputedStyle(document.documentElement).getPropertyValue('--dot').trim() === '64px'`);
     await settle(150);
     assert.equal(await js('aw.count("getConfig")'), 3, '读到后不再重读');
+    // 一直读不到时按默认的 5 秒缩回（5000ms 在这里缩到 40ms）
+    await setup({ config: { idleSeconds: 600 }, configFailures: 50 });
+    await js(`{ const schedule = aw.view.setTimeout; aw.view.setTimeout = (callback, delay) => schedule(callback, delay === 5000 ? 40 : delay); } aw.clickDot(); void 0;`);
+    await waitFor('aw.count("collapse") === 1 && aw.snap().mode === "dot"', '按默认的 5 秒缩回');
     // 主进程在页面加载完成时也会直接推一次：同样生效
     await setup({ config: { idleSeconds: 600 }, configFailures: 50 });
     await js(`aw.emit({ type: 'config', idleSeconds: 0.2 }); aw.clickDot(); void 0;`);

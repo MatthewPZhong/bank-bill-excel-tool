@@ -67,7 +67,7 @@ function seedsOf(storageRoot, merchantId = null) {
 
 // transactions：[[billDate, merchantId, currency, credit]]；balances：[[merchantId, billDate, endBalance]]（生成流程写入的余额）；
 //   不给 balances 时按“上一日余额 + 当天收入”逐账号逐日计算（模拟「通过发生额计算」）。
-function setup(t, { balanceRows = null, noBalance = false, balanceError = null, balanceThrow = null, pipelineOptions = {} } = {}) {
+function setup(t, { balanceRows = null, noBalance = false, balanceError = null, balanceThrow = null, preview = null, pipelineOptions = {} } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-pipeline-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const storageRoot = path.join(base, 'storage');
@@ -88,7 +88,7 @@ function setup(t, { balanceRows = null, noBalance = false, balanceError = null, 
       ownerKey: 'channel:7',
       ownerName: CHANNEL
     }],
-    previewDetailImport: async () => ({ status: 'ready', prepared: {} }),
+    previewDetailImport: async () => preview || { status: 'ready', prepared: {} },
     generateDetail: ({ outputJournal, outputRoot }) => {
       state.generated += 1;
       state.seenBeforeGenerate = seedsOf(storageRoot);
@@ -647,6 +647,20 @@ test('读取银行余额账单时抛出的错误：按错误带着的账号脱�
       && failure.detailLines.join('\n').includes('CLIENT20261234BRANCH')
   );
   assert.deepEqual(seedsOf(context.storageRoot), before);
+});
+
+test('明细预检失败的消息里带账号（如账户映射里只差空格的两个账号）：结果用脱敏摘要，原文只进报错文件', async (t) => {
+  const context = setup(t, {
+    preview: {
+      status: 'error', errorCode: 'ACCOUNT_MAPPING_SPACE_CONFLICT',
+      message: '「NGN wallet」与「NGNwallet」只差空格', logMessage: '「（10位账号）」与「（9位账号）」只差空格'
+    }
+  });
+  await assert.rejects(
+    context.run({ startDate: '2026-11-21', transactions: [['2026-11-21', A1, 'CNY', 10]] }),
+    (failure) => failure.code === 'ACCOUNT_MAPPING_SPACE_CONFLICT' && failure.message === '「（10位账号）」与「（9位账号）」只差空格'
+      && failure.detailLines.join('\n').includes('NGN wallet')
+  );
 });
 
 test('余额账单超过一张工作表能写出的行数：不交付被截断的文件，任务失败并还原', async (t) => {

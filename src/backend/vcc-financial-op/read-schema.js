@@ -36,10 +36,16 @@ const REQUIRED_TABLE_COLUMNS = Object.freeze({
   ]),
   vcc_fin_op_system_snapshots: Object.freeze(['target_month', 'subject']),
   vcc_fin_op_opening_balances: Object.freeze(['target_month', 'subject']),
-  vcc_fin_op_module_state: Object.freeze(['singleton_id', 'first_month'])
+  vcc_fin_op_module_state: Object.freeze(['singleton_id', 'first_month']),
+  vcc_fin_op_dispute_rows: Object.freeze(['id', 'main_recon_id', 'target_month', 'import_record_id']),
+  vcc_fin_op_channel_dispute_matches: Object.freeze(['id', 'target_month', 'channel_order_no', 'dispute_row_id']),
+  vcc_fin_op_subject_openings: Object.freeze(['target_month', 'subject', 'balances_json', 'content_hash'])
 });
 
 const REQUIRED_PRIMARY_KEYS = Object.freeze({
+  vcc_fin_op_dispute_rows: Object.freeze(['id']),
+  vcc_fin_op_channel_dispute_matches: Object.freeze(['id']),
+  vcc_fin_op_subject_openings: Object.freeze(['target_month', 'subject']),
   vcc_fin_op_runs: Object.freeze(['id']),
   vcc_fin_op_datasets: Object.freeze(['target_month', 'dataset_type']),
   vcc_fin_op_archives: Object.freeze(['target_month', 'subject']),

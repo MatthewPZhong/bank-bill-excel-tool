@@ -12,7 +12,6 @@ const {
 } = require('../backend/vcc-financial-op/definitions');
 const {
   isValidInputFingerprint,
-  initializeOpeningBalances,
   preflightRequiredResult
 } = require('../backend/vcc-financial-op/calculator');
 const {
@@ -20,6 +19,9 @@ const {
 } = require('../backend/vcc-financial-op/result-adjustments');
 const { normalizeYearMonth } = require('../backend/vcc-financial-op/row-mapper');
 const repository = require('../backend/vcc-financial-op-db/repository');
+const {
+  disputeGapMessage, getDisputeImportState, getDisputeStatus, parseImportRecordPreprocess
+} = require('../backend/vcc-financial-op-db/dispute-repository');
 const {
   IMPORT_CANCELLED_CODE
 } = require('../backend/vcc-financial-op/detail-importer');
@@ -150,7 +152,8 @@ function detailRecordShape(record, db) {
         ? repository.countExportableImportAnomalies(db, record.id)
         : (Number(record.anomaly_count) || 0)),
     archiveState: record.archive_state || 'pending',
-    errorMessage: record.error_message || ''
+    errorMessage: record.error_message || '',
+    preprocess: record.source_type === SOURCE_TYPES.CHANNEL ? parseImportRecordPreprocess(record) : null
   };
 }
 
@@ -524,9 +527,26 @@ function createVccFinancialOpService({
   }
 
   // sourceStructures：设置 → 模板文件当前启用的用户结构 { [sourceType]: { headers, versionLabel } }，冻结进导入计划。
-  // targetMonth：导入账期，用于预检阶段找出可补录的通道明细行（v3.2.17）。
+  // targetMonth：导入账期；计划附带该账期的拒付明细状态，供预检弹窗提示与「本月无拒付明细」勾选。
   async function inspectSelectedFiles(filePaths, onProgress, sourceStructures = null, targetMonth = null) {
-    return runWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress);
+    const plan = await runWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress);
+    const month = normalizeYearMonth(targetMonth);
+    return month ? { ...plan, disputeStatus: getDisputeStatus(database.db, month) } : plan;
+  }
+
+  // 提交前拦下缺少拒付明细、声明矛盾的导入，不生成批次与存档；导入 worker 内另有同一规则兜底。
+  function assertImportDisputeRequirement({ targetMonth, inspectedFiles, noDisputeDeclared }) {
+    const month = normalizeYearMonth(targetMonth);
+    if (!month) throw new Error(`导入账期格式无效：${targetMonth || ''}`);
+    const sourceTypes = new Set(inspectedFiles.flatMap((file) => file.sheets.map((sheet) => sheet.sourceType)));
+    const disputeState = getDisputeImportState(database.db, month);
+    if (noDisputeDeclared && (disputeState.state !== 'none' || sourceTypes.has(SOURCE_TYPES.DISPUTE))) {
+      throw operationError('vcc-no-dispute-declaration-conflict', `${month} 已有 VCC拒付明细，不能同时勾选「本月无拒付明细」，请重新预检`);
+    }
+    const gap = disputeGapMessage({ targetMonth: month, ...disputeState });
+    if (sourceTypes.has(SOURCE_TYPES.CHANNEL) && !sourceTypes.has(SOURCE_TYPES.DISPUTE) && gap && !noDisputeDeclared) {
+      throw operationError('vcc-dispute-required', gap);
+    }
   }
 
   async function validateImportPlan(plan, onProgress) {
@@ -693,15 +713,14 @@ function createVccFinancialOpService({
     };
   }
 
+  // 录入前要重新核对全月原表（千万行），在 worker 里执行，不占用主进程。
   function initializeOpening(payload, operationContext) {
-    return runDirectTask('initialize-opening', () => (
-      initializeOpeningBalances({
-        db: database.db,
-        targetMonth: payload && payload.targetMonth,
-        entries: payload && payload.entries,
-        note: payload && payload.note
-      })
-    ));
+    return runWorker('initialize-opening', {
+      targetMonth: payload && payload.targetMonth,
+      entries: payload && payload.entries,
+      note: payload && payload.note,
+      operationContext
+    });
   }
 
   async function listImportMonths() {
@@ -837,20 +856,22 @@ function createVccFinancialOpService({
   }
 
   async function resolveDatasetArchiveSources(payload = {}) {
-    const tableName = payload.sourceType === SOURCE_TYPES.SYSTEM_OP
-      ? 'vcc_fin_op_system_snapshots'
-      : 'vcc_fin_op_effective_rows';
+    const monthTable = {
+      [SOURCE_TYPES.SYSTEM_OP]: 'vcc_fin_op_system_snapshots',
+      [SOURCE_TYPES.DISPUTE]: 'vcc_fin_op_dispute_rows'
+    }[payload.sourceType];
+    const tableName = monthTable || 'vcc_fin_op_effective_rows';
     const columns = database.db.prepare(`PRAGMA table_info(${tableName})`).all();
     if (!columns.some((column) => column.name === 'import_source_id')) return [];
     const archiveService = typeof archiveServiceProvider === 'function'
       ? archiveServiceProvider()
       : null;
-    const rows = payload.sourceType === SOURCE_TYPES.SYSTEM_OP
+    const rows = monthTable
       ? database.db.prepare(`
           SELECT DISTINCT snapshot.import_source_id AS referenced_source_id,
                  s.id, s.archive_artifact_id, s.archive_state, s.bound_at,
                  s.source_file_name, s.source_sha256, s.source_size_bytes
-          FROM vcc_fin_op_system_snapshots AS snapshot
+          FROM ${monthTable} AS snapshot
           LEFT JOIN vcc_fin_op_import_sources AS s ON s.id = snapshot.import_source_id
           WHERE snapshot.target_month = ? AND snapshot.import_source_id IS NOT NULL
           ORDER BY snapshot.import_source_id
@@ -962,6 +983,21 @@ function createVccFinancialOpService({
     const datasets = database.db.prepare(`
       SELECT * FROM vcc_fin_op_datasets WHERE target_month = ? ORDER BY dataset_type
     `).all(yearMonth);
+    // 拒付明细没有 datasets 登记（归档合同固定五类）：有行即列出，状态随该月归档结果。
+    const dispute = database.db.prepare(`
+      SELECT COUNT(*) AS row_count, MAX(first_imported_at) AS generated_at
+      FROM vcc_fin_op_dispute_rows WHERE target_month = ?
+    `).get(yearMonth);
+    if (Number(dispute.row_count) > 0) {
+      const archived = database.db.prepare(`
+        SELECT 1 FROM vcc_fin_op_runs WHERE target_month = ? AND status = 'archived' LIMIT 1
+      `).get(yearMonth);
+      datasets.push({
+        dataset_type: SOURCE_TYPES.DISPUTE,
+        data_status: archived ? 'archived' : 'unprocessed',
+        generated_at: dispute.generated_at
+      });
+    }
     const raw = datasets.map((row) => ({
       tableName: SOURCE_LABELS[row.dataset_type] || row.dataset_type,
       sourceType: row.dataset_type,
@@ -1269,6 +1305,7 @@ function createVccFinancialOpService({
 
   return {
     inspectSelectedFiles,
+    assertImportDisputeRequirement,
     validateImportPlan,
     importSelectedFiles,
     calculate,

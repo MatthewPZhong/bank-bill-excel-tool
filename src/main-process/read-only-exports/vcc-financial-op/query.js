@@ -3,6 +3,7 @@
 const { canonicalSha256 } = require('../../background-execution/canonical-json-v1');
 const { openVccReadDatabase } = require('../../../backend/vcc-financial-op/read-schema');
 const repository = require('../../../backend/vcc-financial-op-db/repository');
+const { SOURCE_TYPES } = require('../../../backend/vcc-financial-op/definitions');
 const {
   exportInspectionEvidence,
   inspectDatasetExport
@@ -111,7 +112,30 @@ function anomalyEnvelope(row) {
   });
 }
 
+// 拒付明细没有 datasets 登记：行与匹配关系只增删不改写，自增 id 的最大值与行数足以识别变化。
+function readDisputeRevisionEnvelope(db, targetMonth) {
+  const row = db.prepare(`
+    SELECT COUNT(*) AS row_count, COALESCE(MAX(id), 0) AS max_id
+    FROM vcc_fin_op_dispute_rows WHERE target_month = ?
+  `).get(targetMonth);
+  const matched = db.prepare(`
+    SELECT COUNT(*) AS row_count, COALESCE(MAX(matched.id), 0) AS max_id
+    FROM vcc_fin_op_dispute_rows AS dispute
+    JOIN vcc_fin_op_channel_dispute_matches AS matched ON matched.dispute_row_id = dispute.id
+    WHERE dispute.target_month = ?
+  `).get(targetMonth);
+  return Object.freeze({
+    targetMonth,
+    sourceType: SOURCE_TYPES.DISPUTE,
+    disputeRowCount: Number(row.row_count),
+    maxDisputeRowId: Number(row.max_id),
+    matchCount: Number(matched.row_count),
+    maxMatchId: Number(matched.max_id)
+  });
+}
+
 function readDatasetRevisionEnvelope(db, targetMonth, sourceType) {
+  if (sourceType === SOURCE_TYPES.DISPUTE) return readDisputeRevisionEnvelope(db, targetMonth);
   const row = db.prepare(`
     SELECT target_month, dataset_type, data_status, archived_run_id,
            revision, generated_at, updated_at

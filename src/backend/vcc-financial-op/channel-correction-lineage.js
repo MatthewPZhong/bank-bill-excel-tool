@@ -10,32 +10,32 @@ function correctionsTableExists(db) {
   `).get());
 }
 
-function rowKey(sheetName, sourceRow) {
-  return `${sheetName}\u0000${Number(sourceRow)}`;
-}
-
-// 返回 Map：`${sheet}\0${row}` → { field: { original, corrected } }。
-function loadChannelCorrectionIndex(db, importSourceId) {
-  const index = new Map();
-  if (!importSourceId || !correctionsTableExists(db)) return index;
-  for (const row of db.prepare(`
-    SELECT sheet_name, source_row, field_name, original_value, corrected_value
+// 返回按原件坐标查补录记录的函数：(importSourceId, sheetName, sourceRow) → { field: { original, corrected } } 或 null。
+// 自动回填可达几十万条，逐行走唯一索引查询，不整份读进内存。
+function createChannelCorrectionLookup(db) {
+  if (!correctionsTableExists(db)) return () => null;
+  const hasCorrections = db.prepare(`
+    SELECT 1 FROM vcc_fin_op_channel_corrections WHERE import_source_id = ? LIMIT 1
+  `);
+  const findRow = db.prepare(`
+    SELECT field_name, original_value, corrected_value
     FROM vcc_fin_op_channel_corrections
-    WHERE import_source_id = ?
+    WHERE import_source_id = ? AND sheet_name = ? AND source_row = ?
     ORDER BY id
-  `).iterate(Number(importSourceId))) {
-    const key = rowKey(row.sheet_name, row.source_row);
-    if (!index.has(key)) index.set(key, {});
-    index.get(key)[row.field_name] = Object.freeze({
+  `);
+  const correctedSources = new Map();
+  return (importSourceId, sheetName, sourceRow) => {
+    const sourceId = Number(importSourceId);
+    if (!sourceId) return null;
+    if (!correctedSources.has(sourceId)) correctedSources.set(sourceId, Boolean(hasCorrections.get(sourceId)));
+    if (!correctedSources.get(sourceId)) return null;
+    const rows = findRow.all(sourceId, String(sheetName), Number(sourceRow));
+    if (rows.length === 0) return null;
+    return Object.fromEntries(rows.map((row) => [row.field_name, Object.freeze({
       original: String(row.original_value),
       corrected: String(row.corrected_value)
-    });
-  }
-  return index;
-}
-
-function channelCorrectionsFor(index, sheetName, sourceRow) {
-  return index.get(rowKey(sheetName, sourceRow)) || null;
+    })]));
+  };
 }
 
 // values 为内置列序。原件中的值必须等于补录原值（存档原件）或已等于补录新值（导入时保存的 fallback），
@@ -62,7 +62,6 @@ function applyChannelCorrections(values, corrections, onMismatch) {
 }
 
 module.exports = {
-  loadChannelCorrectionIndex,
-  channelCorrectionsFor,
+  createChannelCorrectionLookup,
   applyChannelCorrections
 };

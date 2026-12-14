@@ -45,13 +45,16 @@ async function createPerformanceFixture(directory, name, buildSha) {
     await add('费用', T.FEE_FX, subjects.length, (n) => ({ 订单号: `fee-${n}`, BillDate: '2026-06-01', 公司主体: subjects[n],
       业务部门: 'VCC', 对手部门: 'OPS', 业务子类型: '手续费', 出入方向: 'out', 我方币种: 'USD', 我方到账金额: '2' }));
     for (let n = 0; n < subjects.length; n += 1) await add(`C${n}`, T.CHANNEL, 1, () => ({ 渠道订单号: `channel-${n}`,
-      账单日期: '2026-06-01', 通道名称: 'CITI', MID: '000009876543210', 交易金额: '3', 交易币种: 'EUR', 借贷方向: 'in' }));
+      账单日期: '2026-06-01', 主对账id: `recon-${n}`, 通道名称: 'CITI', MID: '000009876543210', 交易金额: '3', 交易币种: 'EUR', 借贷方向: 'in' }));
     await add('Pending', T.PENDING, spec.pending, (n) => ({ PendingBizId: `0000000000000000000000P${String(n).padStart(10, '0')}`,
       平账账期: '2026-06', 主体: subjects[n % subjects.length], 对账类型: 'VCC_clearing_credit', 金额: '5', 币种: 'USD',
       流水_币种: 'EUR', 流水_对账金额: '5', channel: 'CITI', 备注: `=1+1 唯一长文本 ${n} ${'文本'.repeat(20)}`, merchant_id: `00000000000000000${n}` }));
     await add('系统OP', T.SYSTEM_OP, subjects.length * CURRENCIES.length, (n) => ({ 账单日期: '2026-06-30',
       主体: subjects[Math.floor(n / CURRENCIES.length)], 业务部门: 'VCC', 币种: CURRENCIES[n % CURRENCIES.length],
       财务余额: '0', 财务主体余额: '0', 创建时间: '2026-07-01 00:00:00' }));
+    // 通道主体由拒付明细按主对账ID 回填。
+    await add('拒付', T.DISPUTE, subjects.length, (n) => ({ 主对账ID: `recon-${n}`, 公司主体: subjects[n], BillDate: '2026-06-01',
+      结算币种: 'EUR', 结算金额: '3', 实际到账金额: '3' }));
     return {};
   });
   const db = new DatabaseSync(dbPath);
@@ -60,8 +63,7 @@ async function createPerformanceFixture(directory, name, buildSha) {
     ensureVccFinancialOpTablesSupport(db, { autoUpgradeEmptyV1: true });
     const archive = createArchiveRepository(db); archive.ensureSchema();
     const plan = await inspectWorkbookImportPlan([filePath]);
-    const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [], subjectBySourceId:
-      Object.fromEntries(plan.sources.filter((s) => s.requiresSubject).map((s) => [s.sourceId, subjects[Number(/^C(\d+)-/.exec(s.sheetName)[1])]])) }));
+    const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }));
     const taskRunId = 'performance-synthetic-input';
     const batch = archive.createBatch({ moduleId: 'vcc-financial-op', moduleCode: 'VCCFINOP', moduleName: 'VCC',
       operationKey: taskRunId, taskKey: 'vccFinancialOp:import:apply', taskRunId, parentRunId: taskRunId,

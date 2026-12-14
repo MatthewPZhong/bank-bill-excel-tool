@@ -19,7 +19,23 @@
 
 row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用新模块函数对象，保留现有生产、测试和脚本调用兼容。迁移前先清点这些消费者；没有完成调用方迁移与兼容评估时不能删除。纯合同没有第二份兼容函数正文，也不会通过兼容导出重复校验。
 
+## 通道主体与空值回填（v3.2.29）
+
+设计与口径见 [spec](../../../changes/v3.2.29/feat/vcc-dispute-backfill/spec.md)、[TechDoc](../../../changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md)。
+
+| 入口 | 职责 | 限制 |
+| --- | --- | --- |
+| [dispute-rows.js](dispute-rows.js) | 拒付明细逐行校验与规范化、内容哈希；预检、导入、导出复核共用。 | 纯函数；比对内容只含主对账ID、主体、BillDate、结算币种、结算金额、实际到账金额。 |
+| [channel-dispute-match.js](channel-dispute-match.js) | 通道行定主体、补空值；匹配与取值规则只在这里。 | 纯函数；读库由调用方注入。有值但不合规的字段不改。 |
+| [dispute-importer.js](dispute-importer.js) | 拒付明细整组入库或整组不入库。 | 不写 `effective_rows` 与 `datasets`。 |
+| [dispute-repository.js](../vcc-financial-op-db/dispute-repository.js) | 拒付行、匹配关系、导入状态（none / stale / ready）与删除证据。 | 写入须经受保护连接；导入状态按跳过的主对账ID 是否还在库中判断，不改写其他账期的记录。 |
+| [storage-completion.js](../vcc-financial-op-db/storage-completion.js) | 把 v3 存储补齐到当前表集合。 | 幂等、单事务；不动百万级的有效行表。 |
+
+回填记录写入 `vcc_fin_op_channel_corrections`，`origin` 为 `auto`；v3.2.17 至 v3.2.28 的人工补录为 `manual`，入口已移除，数据继续可读可导出。
+
 ## 验证与后续维护
+
+- [匹配规则](../../../tests/unit/backend/vcc-financial-op/channel-dispute-match.test.js)、[拒付导入](../../../tests/unit/backend/vcc-financial-op/dispute-import.test.js)、[拒付删除](../../../tests/unit/backend/vcc-financial-op/dispute-delete.test.js)、[新主体期初](../../../tests/unit/backend/vcc-financial-op/subject-opening.test.js)、[存储补齐](../../../tests/unit/backend/vcc-financial-op/storage-completion.test.js)单测，以及[端到端集成](../../../scripts/integration/vcc-financial-op-dispute-backfill.js)、[历史人工补录](../../../scripts/integration/vcc-financial-op-channel-correction.js)。
 
 - [固定 hash/lineage 合同测试](../../../tests/unit/backend/vcc-financial-op/mapped-lineage-contract.test.js)：固定基线输出、所有旧新版本、Pending 字段错误、异常优先级、兼容对象 identity、纯依赖冷加载，以及 review plan 不加载 writer。
 - [row mapper 测试](../../../tests/unit/backend/vcc-financial-op/row-mapper.test.js)、[Pending 历史迁移测试](../../../tests/unit/backend/vcc-financial-op/pending-contract-migration.test.js)：验证既有映射及历史兼容路径。

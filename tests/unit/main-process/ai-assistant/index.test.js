@@ -103,7 +103,7 @@ test('默认未启用；设置页读到的内容不含 API Key（明文或密文
   assert.deepEqual(
     [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.replyHeight, settings.color, settings.defaultColor,
       settings.provider, settings.backgroundActive, settings.encryptionAvailable],
-    [false, 20, 48, 280, 320, '#ffffff', '#ffffff', 'workbuddy', true, true]
+    [false, 5, 48, 280, 320, '#ffffff', '#ffffff', 'workbuddy', true, true]
   );
   assert.equal(settings.hasGatewayApiKey, true);
   const serialized = JSON.stringify(settings);
@@ -179,7 +179,7 @@ test('保存设置：非法值整次不写并指出字段；尺寸变化重新�
   const { assistant, state } = createHarness({ stored: { [KEYS.enabled]: '1' } });
   assistant.start();
   const invalid = assistant.saveSettings({ idleSeconds: 30, dotDiameter: 500 });
-  assert.deepEqual([invalid.status, invalid.field, invalid.idleSeconds, invalid.dotDiameter], ['error', 'dotDiameter', 20, 48]);
+  assert.deepEqual([invalid.status, invalid.field, invalid.idleSeconds, invalid.dotDiameter], ['error', 'dotDiameter', 5, 48]);
   assert.equal(state.values.has(KEYS.idleSeconds), false);
   assert.equal(state.window.refreshes, 0);
   const saved = assistant.saveSettings({ dotDiameter: 64 });

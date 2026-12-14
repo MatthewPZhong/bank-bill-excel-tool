@@ -1,5 +1,5 @@
 // 公共拆分扫描的生产兼容回归：真实生产策略配 pending 清单夹具、Main 读取 IPC、Worker、按字段导出和回读。
-// 覆盖：零/512/1536 MiB 兼容预算、静态不足/争用/超时、低档互斥和获批阶段替换。
+// 覆盖：零/512/1536 MiB 兼容预算、静态不足/争用/超时、低档互斥和获批阶段替换；未完成拆分的续接。
 // 内存数值为注入夹具，不代表 Windows 真压力或完整 Electron/归档验收。
 // 用法：node scripts/integration/toolbox-split-read-compatibility.js
 'use strict';
@@ -77,7 +77,7 @@ async function withHarness(options, run) {
   registerWithMemoryActivity(ipcMain, () => vm.runInNewContext(
     mainSource.slice(failureStart, failureEnd) + '\n' + mainSource.slice(readStart, readEnd), {
       ipcMain, getToolboxSplitReadOwner: () => owner,
-      showImportOpenDialog: async () => ({ canceled: false, filePaths: [input] }),
+      showImportOpenDialog: async () => options.choices?.shift() || { canceled: false, filePaths: [input] },
       statementFileDialogFilters: () => []
     }));
   const event = { sender: Object.assign(new EventEmitter(), { id: 1 }) };
@@ -199,6 +199,29 @@ for (const mode of ['normal', 'low']) test(`实验 ${mode} 获批候选仍替换
   assert.equal(fact.config.phaseKey, 'split-prepare');
   assert.equal(fact.lease.resources.memoryBytes, (mode === 'normal' ? 768 : 256) * MiB);
   assert.equal(fact.closed, true);
+}));
+
+test('续接未完成的拆分：取消重新选文件后仍可继续，不重新扫描；源文件被改写后返回原因', () => withHarness({
+  withoutPrefetch: true, choices: [undefined, { canceled: true, filePaths: [] }]
+}, async (h) => {
+  const metadata = await h.read();
+  const values = (requestId) => h.invoke('toolbox:split:read-values', { version: 2, requestId,
+    splitReadToken: metadata.splitReadToken, field: '类别' });
+  const resume = () => h.invoke('toolbox:split:read', { version: 2, scanKind: 'resume', requestId: 'resume',
+    splitReadToken: metadata.splitReadToken });
+  assert.deepEqual((await values('before')).values, ['A', 'B']);
+  assert.equal((await h.read()).status, 'cancelled');
+  for (let round = 0; round < 2; round += 1) assert.deepEqual(await resume(), { ...metadata, requestId: 'resume' });
+  assert.deepEqual((await values('after')).values, ['A', 'B']);
+  assert.deepEqual(h.facts.map((fact) => fact.op), ['scanMetadata', 'scanValues'], '续接与已读过的字段值都不再启动 Worker');
+  // 内容相同但文件已被改写：与导出前的核对口径一致，仍要求重新选择。
+  fs.writeFileSync(h.input, h.original);
+  fs.utimesSync(h.input, new Date(), new Date(Date.now() + 5000));
+  const stale = await resume();
+  assert.equal(stale.status, 'failed');
+  assert.equal(stale.code, 'TOOLBOX_SPLIT_READ_CONTEXT_STALE');
+  assert.match(stale.message, /源文件已变化，请重新选择/);
+  assert.equal(h.facts.length, 2);
 }));
 
 (async () => {

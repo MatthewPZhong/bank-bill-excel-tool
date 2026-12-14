@@ -9,6 +9,8 @@
 //   ⑤ 旧主/子数据迁移后导入，结果与 ① 相同口径
 //   ⑥ 子模板 MerchantId 映射不同（固定账号 / 多大账号）：所选大账号只注入多大账号子模板的文件
 //   ⑦ 渠道账户映射：两个子模板的文件都按渠道映射输出清结算账号与兜底币种（回读明细）
+//   ⑦b（v3.2.29）账户号带空格（NGN wallet）：经真实保存入口归一入库；两个子模板文件里的各种空格写法都映射到同一账户，
+//      明细、兜底币种与余额连续；只差空格的两条保存时拒绝，已在库里且设置不同时生成报错
 //   ⑧ 迁移账户映射冲突：未处理时该渠道导入阻断、普通模板照常；处理后导入成功且回读账号为所选候选
 //   ⑱ 加入渠道前核对目标渠道待处理冲突：模板维护了冲突账户号时阻断，模板映射与冲突候选不变
 //   ⑲ 渠道迁移备份失败：网银账单导入与月度余额装配被阻断（否则主、子模板同一账号的月度余额重复输出），重试成功后解除
@@ -647,6 +649,62 @@ function verifyChannelGroup(dir) {
     [['M009', 'HKD']],
     [['M009', 'HKD']]
   ], 'Step7.两个子模板的文件都按渠道映射输出清结算账号与兜底币种');
+}
+
+// ⑦b 账户号带空格（v3.2.29）
+function verifySpacedAccountMapping(dir) {
+  const env = createEnvironment(dir, 'step7b');
+  const owner = env.defineTemplate('SCB-GB', 'A');
+  const channelId = env.saveWithChannel(owner, { mode: 'create' }).channelId;
+  const child = env.defineTemplate('STANCHART-UK', 'B');
+  env.saveWithChannel(child, { mode: 'join', channelId });
+  const handlers = new Map();
+  const reports = [];
+  const logs = [];
+  createMainScope({
+    database: env.database,
+    ipcMain: { handle: () => {} },
+    trackedIpcHandle: (channel, _moduleName, _label, handler) => handlers.set(channel, handler),
+    archiveOperationContext: { getStore: () => null },
+    createErrorReport: (report) => { reports.push(report); return { fileName: 'error.xlsx' }; },
+    lastErrorReport: null,
+    clearLastErrorReport: () => {},
+    appendActivityLogEntry: (entry) => { logs.push(entry); }
+  }).registerAccountMappingHandlers();
+  const save = (mappings) => handlers.get('account-mapping:save')(null, { channelId }, mappings);
+  const storedAccounts = () => env.database.listAccountMappings({ channelId }).map((item) => [item.bankAccountId, item.clearingAccountId]);
+
+  const mapping = { bankAccountId: ' NGN\u3000 wallet ', clearingAccountId: 'M010', noCurrency: true, currency: 'ngn' };
+  assertEq(save([mapping]).status, 'success', 'Step7b.带空格的账户号可以保存');
+  assertEq(storedAccounts(), [['NGN wallet', 'M010']], 'Step7b.首尾空白去掉，全角与连续空格统一为一个半角空格');
+
+  seed(env, 'SCB-GB', 'M010', 'NGN', '2026-08-31', 1000);
+  const fileA = path.join(dir, 'step7b-a.xlsx');
+  const fileB = path.join(dir, 'step7b-b.xlsx');
+  writeSource(fileA, 'A', [['2026-09-01', 'NGN wallet', '', '10', ''], ['2026-09-02', 'NGN  wallet', '', '', '1']]);
+  writeSource(fileB, 'B', [['2026-09-03', 'NGN\u00a0wallet', '', '5', ''], ['2026-09-04', 'NGNwallet', '', '', '4']]);
+  const result = env.generate([env.entryFor(owner, fileA), env.entryFor(child, fileB)]);
+  assertEq(readDetailColumns(result.detail.filePath, ['Channel', 'MerchantId', 'Currency']),
+    Array.from({ length: 4 }, () => ['SCB', 'M010', 'NGN']), 'Step7b.各种空格写法都按映射输出清结算账号与兜底币种');
+  assertEq(readBalanceRows(result.balance.filePath), [
+    ['SCB', 'GB', 'M010', 'NGN', '2026-09-01', 1010],
+    ['SCB', 'GB', 'M010', 'NGN', '2026-09-02', 1009],
+    ['SCB', 'GB', 'M010', 'NGN', '2026-09-03', 1014],
+    ['SCB', 'GB', 'M010', 'NGN', '2026-09-04', 1010]
+  ], 'Step7b.余额归到同一账户并跨两个文件连续');
+
+  const rejected = save([mapping, { bankAccountId: 'NGNwallet', clearingAccountId: 'M011' }]);
+  assertEq([rejected.status, /「NGN wallet」与「NGNwallet」只差空格/.test(rejected.message)], ['error', true], 'Step7b.只差空格的两条拒绝保存并写明账号');
+  assertEq([reports.at(-1).errorCode, storedAccounts()], ['ACCOUNT_MAPPING_VALIDATE', [['NGN wallet', 'M010']]], 'Step7b.拒绝后原映射不变');
+  assertTrue(logs.length > 0 && !/wallet/.test(JSON.stringify([logs, reports.at(-1).message, rejected.logMessage])), 'Step7b.日志与报错摘要不写账号');
+
+  // 模板包、渠道合并可能带入只差空格的两条：设置不同时不取其中一条，生成报错
+  env.database.saveAccountMappings({ channelId }, [
+    { bankAccountId: 'NGN wallet', clearingAccountId: 'M010' }, { bankAccountId: 'NGNwallet', clearingAccountId: 'M011' }
+  ]);
+  let conflictError = null;
+  try { env.entryFor(owner, fileA); } catch (error) { conflictError = error; }
+  assertEq(conflictError && conflictError.code, 'ACCOUNT_MAPPING_SPACE_CONFLICT', 'Step7b.库里有只差空格、设置不同的两条时读取账单报错');
 }
 
 // 单个生成分组的逐账户冲突明细（没有冲突时 null）
@@ -3026,6 +3084,7 @@ async function run() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stmt-channel-'));
   try {
     verifyChannelGroup(dir);
+    verifySpacedAccountMapping(dir);
     verifyMixedBalanceModes(dir);
     await verifyDirectImportRejectsInjectedConflict(dir);
     await verifyBigAccountCompletionRejectsInjectedConflict(dir);

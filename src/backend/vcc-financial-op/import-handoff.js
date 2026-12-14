@@ -56,8 +56,11 @@ function canonicalMembers(value) {
       if (sheet.sourceHeaders !== undefined && sheet.sourceHeaders !== null) {
         result.sourceHeaders = canonicalSourceHeaders(sheet.sourceHeaders);
       }
-      if (member.sourceType === SOURCE_TYPES.CHANNEL) result.subject = nonempty(sheet.subject, '通道主体缺失');
-      else if (sheet.subject !== undefined) throw handoffError('非通道成员不接受补充主体');
+      // 通道主体：v3.2.29 前由用户按 Sheet 填写并写进清单，之后由拒付明细逐行确定、清单不带。
+      // 旧清单照常带着它参与摘要，摘要不变。
+      if (member.sourceType === SOURCE_TYPES.CHANNEL) {
+        if (sheet.subject !== undefined) result.subject = nonempty(sheet.subject, '通道主体无效');
+      } else if (sheet.subject !== undefined) throw handoffError('非通道成员不接受补充主体');
       return Object.freeze(result);
     }).sort((a, b) => a.sheetIndex - b.sheetIndex);
     return Object.freeze({ sourceType: member.sourceType, sourceOrdinal: member.sourceOrdinal, sheets: Object.freeze(sheets) });

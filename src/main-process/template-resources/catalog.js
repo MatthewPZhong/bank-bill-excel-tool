@@ -201,6 +201,7 @@ const TEMPLATE_RESOURCES = Object.freeze([
   resource({ id: 'vcc-recharge-refund', path: 'assets/VCC财务OP校验/VCC充值清退明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   resource({ id: 'vcc-fee-fx', path: 'assets/VCC财务OP校验/VCC费用及换汇明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   resource({ id: 'vcc-channel', path: 'assets/VCC财务OP校验/VCC通道明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
+  resource({ id: 'vcc-dispute', path: 'assets/VCC财务OP校验/VCC拒付明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   resource({ id: 'vcc-system-op', path: 'assets/VCC财务OP校验/系统财务OP.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   // 链接表
   resource({ id: 'position-payment-link', path: 'assets/中台测试付款对账单.xlsx', type: 'link', readMode: 'generated',

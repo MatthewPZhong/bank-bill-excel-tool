@@ -74,9 +74,9 @@ function assertSettingsError(fn, field) {
   });
 }
 
-test('LIMITS：四个数字项的范围与默认值，且默认值落在范围内（v3.2.27 胶囊宽度默认 280、新增对话框高度）', () => {
+test('LIMITS：四个数字项的范围与默认值，且默认值落在范围内（v3.2.27 胶囊宽度默认 280、新增对话框高度；v3.2.29 缩回时间默认 5）', () => {
   assert.deepEqual(LIMITS, {
-    idleSeconds: { min: 5, max: 600, defaultValue: 20 },
+    idleSeconds: { min: 5, max: 600, defaultValue: 5 },
     dotDiameter: { min: 32, max: 96, defaultValue: 48 },
     capsuleWidth: { min: 280, max: 720, defaultValue: 280 },
     replyHeight: { min: 160, max: 960, defaultValue: 320 }
@@ -92,7 +92,7 @@ test('空库读出默认值：未启用、WorkBuddy 接入、未设置 Key、无
   const { settings } = createHarness();
   assert.deepEqual(settings.read(), {
     enabled: false,
-    idleSeconds: 20,
+    idleSeconds: 5,
     dotDiameter: 48,
     capsuleWidth: 280,
     replyHeight: 320,
@@ -106,6 +106,17 @@ test('空库读出默认值：未启用、WorkBuddy 接入、未设置 Key、无
     hasGatewayApiKey: false,
     windowPosition: null
   });
+});
+
+test('缩回时间默认值改为 5 秒：没保存过的读到 5（改其他项不会顺带存下它），保存过 20 的仍是 20', () => {
+  const unsaved = createHarness({ initial: { [KEYS.enabled]: '1' } });
+  assert.equal(unsaved.settings.read().idleSeconds, 5);
+  assert.equal(unsaved.settings.savePatch({ dotDiameter: '64' }).idleSeconds, 5);
+  assert.equal(unsaved.database.store.has(KEYS.idleSeconds), false);
+  const saved = createHarness({ initial: { [KEYS.idleSeconds]: '20' } });
+  assert.equal(saved.settings.read().idleSeconds, 20);
+  assert.equal(saved.settings.savePatch({ dotDiameter: '64' }).idleSeconds, 20);
+  assert.equal(saved.database.store.get(KEYS.idleSeconds), '20');
 });
 
 test('库里的值越界或不认识时按默认值读出，不抛错', () => {
@@ -122,7 +133,7 @@ test('库里的值越界或不认识时按默认值读出，不抛错', () => {
     }
   });
   const current = settings.read();
-  assert.equal(current.idleSeconds, 20);
+  assert.equal(current.idleSeconds, 5);
   assert.equal(current.dotDiameter, 48);
   assert.equal(current.capsuleWidth, 280);
   assert.equal(current.replyHeight, 320);

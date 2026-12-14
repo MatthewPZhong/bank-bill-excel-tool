@@ -51,10 +51,45 @@ function findAccountIdHits(text, ids = []) {
   return hits;
 }
 
-// 一个命中被另一个更长的命中完整覆盖时只留更长的（如同时维护了 1234567 与 1234567-01，名称里是 1234567-01）
+function compactSpaces(value) {
+  return value.replace(/\s+/g, '');
+}
+
+// 账号末尾的数字后面跟着这些文字时，可能是日期的一部分：「NGNwallet 2月」「NGNwallet 2.1-2.28」的 2 不一定属于 NGN wallet 2
+const DATE_TAIL_PATTERN = /^(?:\s*[年月日号]|[./-]\d{1,2}(?!\d))/;
+
+// v3.2.29 带空格的网银账单账户号：名称里的空格按有无、位置都不区分（NGN wallet 2、NGNwallet2、NGN wallet2 是同一个账号），
+//   与明细取值忽略空格的口径一致；两侧边界规则不变。否则 NGN wallet 2 会命中另一条较短的 NGN wallet，识别成别的账户
+function findAccountIdHitsIgnoringSpaces(text, id) {
+  const source = normalizeText(text);
+  const pattern = new RegExp(Array.from(compactSpaces(id), (char) => char.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('\\s*'), 'g');
+  const hits = [];
+  for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isBoundary(id[0], source[start - 1]) && isBoundary(id[id.length - 1], source[end])) {
+      hits.push({ start, end, id, dateTail: isAsciiDigit(id[id.length - 1]) && DATE_TAIL_PATTERN.test(source.slice(end)) });
+    }
+    pattern.lastIndex = start + 1;
+  }
+  return hits;
+}
+
+// 落在末位像日期的较长命中里面的较短账号（忽略空格）：映射写 NGNwallet，名称写「NGN wallet 2月」时按原文找不到它，
+//   只剩较长的 NGN wallet 2，会不经确认选错。平时不这样找，不带空格的账户号仍按原文精确匹配
+function findHitsInsideDatedHits(text, ids, hits) {
+  const dated = hits.filter((hit) => hit.dateTail);
+  if (!dated.length) return [];
+  return ids.flatMap((id) => findAccountIdHitsIgnoringSpaces(text, id)).filter((hit) => dated.some((other) => (
+    other.start <= hit.start && other.end >= hit.end && (other.end - other.start) > (hit.end - hit.start)
+  )));
+}
+
+// 一个命中被另一个更长的命中完整覆盖时只留更长的（如同时维护了 1234567 与 1234567-01，名称里是 1234567-01）。
+//   更长的那个末位可能是日期（dateTail）时两个都留，按多个账号交给确认页，不替用户选
 function dropCoveredHits(hits) {
   return hits.filter((hit) => !hits.some((other) => (
-    other !== hit
+    other !== hit && other.dateTail !== true
       && other.start <= hit.start && other.end >= hit.end
       && (other.end - other.start) > (hit.end - hit.start)
   )));
@@ -85,10 +120,17 @@ function findBridgeHits(text, accountMappingByBankId = {}) {
     const clearingAccountId = normalizeText(mapping && mapping.clearingAccountId);
     if (normalizedBankId && clearingAccountId) clearingByBankId.set(normalizedBankId, clearingAccountId);
   });
-  return findAccountIdHits(text, Array.from(clearingByBankId.keys())).map((hit) => Object.freeze({
+  const bankIds = Array.from(clearingByBankId.keys());
+  const spacedIds = bankIds.filter((bankId) => /\s/.test(bankId)).map(compactSpaces);
+  // 不带空格的账户号照原文精确匹配；其中包含某个带空格账户号的（NGNwallet2 与 NGN wallet）也忽略空格，较短的才不会抢先
+  const ignoresSpaces = (bankId) => spacedIds.some((spacedId) => compactSpaces(bankId).includes(spacedId));
+  const hits = findAccountIdHits(text, bankIds.filter((bankId) => !ignoresSpaces(bankId)))
+    .concat(bankIds.filter(ignoresSpaces).flatMap((bankId) => findAccountIdHitsIgnoringSpaces(text, bankId)));
+  return hits.concat(findHitsInsideDatedHits(text, bankIds, hits)).map((hit) => Object.freeze({
     start: hit.start,
     end: hit.end,
-    clearingAccountId: clearingByBankId.get(hit.id)
+    clearingAccountId: clearingByBankId.get(hit.id),
+    ...(hit.dateTail ? { dateTail: true } : {})
   }));
 }
 
@@ -202,13 +244,15 @@ function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccou
   const options = normalizeMaintainedBigAccounts(maintainedBigAccounts);
   const maintainedIds = Array.from(new Set(options.map((option) => option.merchantId)));
   const maintainedIdSet = new Set(maintainedIds);
-  const hits = findAccountIdHits(text, maintainedIds)
-    .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id }))
+  const datedHits = (Array.isArray(bridgeHits) ? bridgeHits : []).filter((hit) => hit && hit.dateTail);
+  const hits = findAccountIdHits(text, maintainedIds).concat(findHitsInsideDatedHits(text, maintainedIds, datedHits))
+    .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id,
+      dateTail: datedHits.some((other) => other.start === hit.start && other.end === hit.end) }))
     // 账户映射换出的清结算账号没有维护（原文不在大账号库里）的命中也留下参与覆盖判断：映射表已说明这段名称是哪个账户，
     //   不能当它不存在而退回到它里面较短的已维护账号（如 1234567-01 → 9999999 未维护，库里只有 1234567）
     .concat((Array.isArray(bridgeHits) ? bridgeHits : [])
       .filter((hit) => hit && normalizeText(hit.clearingAccountId) !== '')
-      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId) })));
+      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId), dateTail: hit.dateTail })));
   const keptHits = dropCoveredHits(hits);
   const merchantIds = Array.from(new Set(keptHits.map((hit) => hit.merchantId)));
   if (!merchantIds.length) return { status: 'none' };

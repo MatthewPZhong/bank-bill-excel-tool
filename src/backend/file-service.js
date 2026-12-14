@@ -33,6 +33,7 @@ const {
   parseLogicValueToken,
   resolveLogicValue
 } = require('./file-service/logic-value');
+const { createAccountMappingLookup } = require('./file-service/account-mapping-lookup');
 const {
   buildSourceRowKey,
   describeDuplicateKeeperReplacementConflicts,
@@ -432,6 +433,7 @@ function buildMappedRows({
     });
   }
   const sourceIndexByField = new Map();
+  const findAccountMapping = createAccountMappingLookup(accountMappingByBankId);
   const issues = [];
   const rowMetas = [];
   // 源行号 → 有值但无法识别为日期的 BillDate 原值（如 2026-11-31），映射完成后按行金额判定是否整份拒绝。
@@ -1045,7 +1047,7 @@ function buildMappedRows({
       resolveAccountCurrencyStatus: (row, sheetCurrency) => {
         const merchantIdText = normalizeCell(resolveRawValueByMapping(mainMapping.MerchantId, row, extractRowFeatureValues(row)));
         const accountOf = (key) => {
-          const mapping = key && Object.prototype.hasOwnProperty.call(accountMappingByBankId, key) ? accountMappingByBankId[key] : null;
+          const mapping = key ? findAccountMapping(key) : null;
           return mapping && typeof mapping === 'object' && mapping.noCurrency && mapping.currency ? mapping : null;
         };
         // 兜底按只去首尾空白的账户号查找；MerchantId 解析去掉全部空白（如 `12 34` → `1234`），两种键都核对冲突
@@ -2726,11 +2728,9 @@ function buildMappedRows({
             const merchantIdNormalized = balanceStatement
               ? normalizeCell(merchantIdValue).replace(/\s+/g, '')
               : normalizeCell(merchantIdValue);
-            if (merchantIdNormalized && Object.prototype.hasOwnProperty.call(accountMappingByBankId, merchantIdNormalized)) {
-              const accountMapping = accountMappingByBankId[merchantIdNormalized];
-              if (typeof accountMapping === 'object' && accountMapping.noCurrency && accountMapping.currency) {
-                return accountMapping.currency;
-              }
+            const accountMapping = merchantIdNormalized ? findAccountMapping(merchantIdNormalized) : undefined;
+            if (typeof accountMapping === 'object' && accountMapping.noCurrency && accountMapping.currency) {
+              return accountMapping.currency;
             }
           }
 
@@ -2773,8 +2773,8 @@ function buildMappedRows({
             mainRowMeta.sourceMerchantIdText = normalizeCell(rawValue);
           }
 
-          if (Object.prototype.hasOwnProperty.call(accountMappingByBankId, originalValue)) {
-            const accountMapping = accountMappingByBankId[originalValue];
+          const accountMapping = findAccountMapping(originalValue);
+          if (accountMapping !== undefined) {
             return typeof accountMapping === 'object' ? accountMapping.clearingAccountId : String(accountMapping);
           }
 

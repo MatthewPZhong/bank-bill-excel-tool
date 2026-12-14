@@ -228,7 +228,7 @@ async function run() {
       const settings = runtime.assistant.getSettings();
       assert.deepEqual(
         [settings.enabled, settings.idleSeconds, settings.dotDiameter, settings.capsuleWidth, settings.replyHeight, settings.color, settings.backgroundActive],
-        [false, 20, 48, 280, 320, '#ffffff', true]
+        [false, 5, 48, 280, 320, '#ffffff', true]
       );
       assert.deepEqual(runtime.assistant.getWindowConfig().theme, themeForColor('#ffffff'));
       assert.equal(runtime.state.windowAlive, false);

@@ -98,7 +98,7 @@ async function run() {
       const plan = await inspect();
       assert.deepEqual(plan.sourceStructures, { [T.RECHARGE]: { headers: RECHARGE_V2, versionLabel: 'V2' } });
       assert.deepEqual(plan.sources[0].sourceHeaders, RECHARGE_V2);
-      const planFiles = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }));
+      const planFiles = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }));
       const taskRunId = 'integration-vcc-structure';
       const batch = archive.createBatch({ moduleId: 'vcc-financial-op', moduleCode: 'VCCFINOP', moduleName: 'VCC',
         operationKey: taskRunId, taskKey: 'vccFinancialOp:import:apply', taskRunId, parentRunId: taskRunId,
@@ -166,7 +166,7 @@ async function run() {
       const conflicted = await inspectWorkbookImportPlan([feeFile], { sourceStructures: legacyState });
       assert.equal(conflicted.sources[0].status, 'invalid');
       assert.equal(conflicted.sources[0].sourceType, undefined);
-      assert.throws(() => resolveImportPlan(conflicted, { planId: conflicted.planId, subjectBySourceId: {}, excludedSheetIds: [] }),
+      assert.throws(() => resolveImportPlan(conflicted, { planId: conflicted.planId, excludedSheetIds: [] }),
         { code: 'vcc-sheet-header-ambiguous' });
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_import_sources').get().n, before);
     }],
@@ -194,7 +194,7 @@ async function run() {
         const handoff = async (filePath) => {
           const plan = await inspectWorkbookImportPlan([filePath], { sourceStructures: structures });
           assert.equal(plan.sources[0].status, 'ready', JSON.stringify(plan.sources[0].diagnostics));
-          return buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId: {}, excludedSheetIds: [] }));
+          return buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }));
         };
         const feeHeaders = getSourceDefinition(T.FEE_FX).headers;
         const feeFile = writeWorkbook(path.join(files, 'VCC费用及换汇明细-升级后.xlsx'), feeHeaders,

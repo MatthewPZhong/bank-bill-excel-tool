@@ -7,7 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { setImmediate: yieldMessages } = require('node:timers/promises');
 const { createArchiveRepository } = require('../database/archive-repository');
 const { SOURCE_TYPES, SOURCE_LABELS, SUPPORTED_CURRENCIES, SYSTEM_OP_HEADERS, SYSTEM_OP_DEFINITION,
-  getRawContractHeaders, normalizeLegacyStoredCurrency, headersEqual } = require('./definitions');
+  getRawContractHeaders, normalizeLegacyStoredCurrency, headersEqual, REQUIRED_HEADERS } = require('./definitions');
 const { assertArtifactMember, readHandoffMetadata } = require('./import-handoff');
 const { createSourceProjection } = require('./source-structure');
 const { projectReview } = require('../../shared/vcc-review-projection');
@@ -17,8 +17,7 @@ const { systemAmountRead, systemOpCellValues } = require('./system-op-importer')
 const { cellValueFromBody } = require('../big-table-import/row-scanner');
 const { assertMappedLineage } = require('./mapped-lineage-contract');
 const {
-  loadChannelCorrectionIndex,
-  channelCorrectionsFor,
+  createChannelCorrectionLookup,
   applyChannelCorrections
 } = require('./channel-correction-lineage');
 const { hashSourceFile } = require('./source-lineage');
@@ -145,11 +144,7 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       JOIN vcc_fin_op_import_sources s ON s.archive_artifact_id=a.id
       JOIN vcc_fin_op_import_records r ON r.id=s.import_record_id
       WHERE r.target_month=? AND a.source_path<>''`).all(effective.run.targetMonth).map((row) => row.source_path));
-    const correctionIndexes = new Map();
-    const correctionIndexFor = (sourceId) => {
-      if (!correctionIndexes.has(sourceId)) correctionIndexes.set(sourceId, loadChannelCorrectionIndex(business, sourceId));
-      return correctionIndexes.get(sourceId);
-    };
+    const findChannelCorrections = createChannelCorrectionLookup(business);
     const sourceFor = (fact, type) => {
       const record = business.prepare('SELECT * FROM vcc_fin_op_import_records WHERE id=?').get(fact.import_record_id);
       if (!record || record.source_type !== type || record.target_month !== effective.run.targetMonth
@@ -203,7 +198,8 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       const descriptor = sourceFor(fact, type);
       const sheet = descriptor.member?.sheets.find((s) => s.sheetName === fact.sheet_name);
       if (descriptor.member && (!sheet || sheet.rawContractVersion !== version
-          || (type === SOURCE_TYPES.CHANNEL && sheet.subject !== fact.subject))) throw unavailable(`来源 ${fact.import_source_id} 的 Sheet 或主体不在冻结成员中`);
+          // 旧清单的通道 Sheet 带导入时填写的主体，须与有效行一致；v3.2.29 起主体逐行确定，由内容哈希核验。
+          || (type === SOURCE_TYPES.CHANNEL && sheet.subject !== undefined && sheet.subject !== fact.subject))) throw unavailable(`来源 ${fact.import_source_id} 的 Sheet 或主体不在冻结成员中`);
       const sourceRow = extra.sourceRow ?? Number(fact.source_row);
       if (!Number.isSafeInteger(sourceRow) || sourceRow < 1 || typeof fact.sheet_name !== 'string' || !fact.sheet_name) throw unavailable(`事实 ${identity} 原始坐标无效`);
       let historical = null;
@@ -219,7 +215,7 @@ async function prepareReviewManifest({ dbPath, manifestPath, request, archiveRoo
       // 导入时为用户结构的原件：按导入时表头定位与输出原表页（按表头指纹分组），核验时对应回内置列（source-structure.js）。
       const sourceHeaders = sheet?.sourceHeaders || null;
       const channelCorrections = type === SOURCE_TYPES.CHANNEL && descriptor.source
-        ? channelCorrectionsFor(correctionIndexFor(descriptor.source.id), fact.sheet_name, sourceRow)
+        ? findChannelCorrections(descriptor.source.id, fact.sheet_name, sourceRow)
         : null;
       const payload = { ...fact, source_type: type, headers: sourceHeaders || headers, canonicalHeaders: headers, sourceHeaders, raw_contract_version: version,
         ...(channelCorrections ? { channelCorrections } : {}),
@@ -375,13 +371,16 @@ async function extractReviewSources({ manifestPath, signal, onProgress }) {
         const corrections = Object.entries(expected.channelCorrections || {});
         const projection = corrections.length
           ? createSourceProjection(expected.canonicalHeaders || expected.headers, expected.sourceHeaders) : null;
-        const correctedByIndex = new Map(corrections.map(([field, correction]) => {
+        const correctedByIndex = new Map();
+        for (const [field, correction] of corrections) {
           const index = projection.sourceIndexOfCanonical(field);
+          // 用户结构可以没有非必需列（自动回填的「结算金额」）：值已在上面的哈希核验中还原，附页没有这一列可写。
+          if (index < 0 && !REQUIRED_HEADERS[SOURCE_TYPES.CHANNEL].includes(field)) continue;
           if (index < 0 || index >= expected.headers.length) {
             throw mismatch(`${fact.identity} 补录字段“${field}”在导入时结构中没有对应列`);
           }
-          return [index, correction.corrected];
-        }));
+          correctedByIndex.set(index, correction.corrected);
+        }
         const output = cells
           ? expected.headers.map((header, index) => (correctedByIndex.has(index)
             ? historicCell(correctedByIndex.get(index)) : rawCell(cells[index], header)))

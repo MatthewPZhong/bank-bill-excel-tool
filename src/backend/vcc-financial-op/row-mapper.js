@@ -27,6 +27,21 @@ function text(value) {
   return String(value == null ? '' : value).trim();
 }
 
+// 单元格显示的文字：还原 OOXML 转义（Excel 把文字里的回车存成 _x000D_，读取层按原文给出），去掉零宽空格等看不见的
+//   格式字符（从网页、聊天里粘贴时会带上），再去首尾空白。已入库明细的原始列值与内容哈希不变，只在比较和判断时用。
+//   共享字符串（cellType 为 s）在读取共享字符串表时已还原过转义，再还原会把字面的 _x000D_ 当成回车。
+function cellText(value, cellType) {
+  const raw = text(value);
+  const decoded = cellType === 's' || raw.indexOf('_') < 0 ? raw
+    : raw.replace(/_x([0-9a-f]{4})_/gi, (_match, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return text(decoded.replace(/\p{Cf}/gu, ''));
+}
+
+// 文字中间有换行等控制字符：看上去可能与没有换行的内容一样，也可能是两段内容，不能替用户合并或当成另一个编号。
+function hasInnerControlChar(value) {
+  return /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 function rawText(value) {
   return String(value == null ? '' : value);
 }
@@ -47,14 +62,19 @@ function formatDate(date) {
   ].join('-');
 }
 
-function normalizeDate(value) {
+// strict：不存在的日期（06/31/2026）不滚入下月，返回 null。
+function normalizeDate(value, { strict = false } = {}) {
   const raw = text(value);
   const normalizedValue = typeof value === 'string'
     && /^\d{1,7}(?:\.\d+)?$/.test(raw)
     && !/^\d{6}$/.test(raw)
     ? Number(raw)
     : value;
-  return formatDate(normalizeDateExportValue(normalizedValue).date);
+  // 严格解析只认紧跟在时间后面的时区；“08:05:09 +0800”“08:05:09 UTC”中间的空格不影响日期，去掉时区再解析。
+  const dated = strict && typeof normalizedValue === 'string'
+    ? raw.replace(/(:\d{2}(?:\.\d+)?)\s+(?:UTC|GMT|Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/i, '$1')
+    : normalizedValue;
+  return formatDate(normalizeDateExportValue(dated, { looseFallback: !strict }).date);
 }
 
 function monthOfDate(value) {
@@ -339,13 +359,6 @@ function mapPending(row) {
   }
 }
 
-// v3.2.17 通道明细补录：可在导入预检时修改的字段（只含参与计算的字段；渠道订单号、账单日期不可改）。
-// 字段清单与分组和预检弹窗共用 src/shared/vcc-channel-correction.js。
-const {
-  CORRECTABLE_FIELDS: CHANNEL_CORRECTABLE_FIELDS,
-  GROUP_FIELDS: CHANNEL_GROUP_FIELDS
-} = require('../../shared/vcc-channel-correction');
-
 // 与 mapChannel 同一规则：CITI 用交易币种/金额；其他通道按 billdate 是否晚于账期月末取清算或结算/实际到账。
 function channelAmountGroup(fieldValue, targetMonth) {
   const channelName = text(fieldValue('通道名称'));
@@ -354,80 +367,6 @@ function channelAmountGroup(fieldValue, targetMonth) {
   const billDate = normalizeDate(fieldValue('billdate'));
   if (!billDate) return null;
   return billDate > monthEndIso(targetMonth) ? 'clearing' : 'settlement';
-}
-
-function channelRequiredFields(fieldValue, targetMonth) {
-  const fields = ['借贷方向', '通道名称'];
-  const channelName = text(fieldValue('通道名称'));
-  if (channelName && channelName !== 'CITI') fields.push('billdate');
-  const group = channelAmountGroup(fieldValue, targetMonth);
-  return group ? [...fields, ...CHANNEL_GROUP_FIELDS[group]] : fields;
-}
-
-function channelFieldProblem(field, value) {
-  try {
-    if (field === '借贷方向') {
-      const direction = requireText(value, field);
-      if (direction !== 'in' && direction !== 'out') {
-        throw new Error(`借贷方向仅允许 in 或 out，实际为“${direction}”`);
-      }
-    } else if (field === '通道名称') {
-      requireText(value, field);
-    } else if (field === 'billdate') {
-      if (!normalizeDate(value)) throw new Error('billdate无法解析为有效日期');
-    } else if (field.endsWith('币种')) {
-      normalizeIncomingVccCurrency(value, field);
-    } else {
-      parseAmount(value, field);
-    }
-    return null;
-  } catch (error) {
-    return error.message;
-  }
-}
-
-// 返回导致通道发生额无法计算的可改字段问题；为空表示这些字段已满足 mapChannel。
-function channelCorrectionProblems(fieldValue, targetMonth) {
-  return channelRequiredFields(fieldValue, targetMonth)
-    .map((field) => ({ field, message: channelFieldProblem(field, fieldValue(field)) }))
-    .filter((problem) => problem.message);
-}
-
-function channelFieldValueGetter(values, definition) {
-  return (field) => rowValue(values, definition, field);
-}
-
-// 预检：判定通道明细行是否为可补录行（业务键与账单日期有效，仅可改字段为空或不合规）。
-function inspectChannelCorrectionCandidate({ values, targetMonth, keyCellType, sourceRow }) {
-  const normalizedMonth = normalizeYearMonth(targetMonth);
-  if (!normalizedMonth) return null;
-  const mapped = mapDetailRow({
-    sourceType: SOURCE_TYPES.CHANNEL,
-    values,
-    targetMonth: normalizedMonth,
-    assignedSubject: '预检',
-    sourceFile: '',
-    sheetName: '',
-    sourceRow,
-    keyCellType
-  });
-  if (mapped.disposition !== 'format_error') return null;
-  const definition = getSourceDefinition(SOURCE_TYPES.CHANNEL);
-  if (mapped.validationField === definition.monthHeader) return null;
-  const fieldValue = channelFieldValueGetter(mapped.values, definition);
-  const problems = channelCorrectionProblems(fieldValue, normalizedMonth);
-  if (problems.length === 0) return null;
-  return Object.freeze({
-    sourceRow,
-    idempotencyKey: mapped.idempotencyKey,
-    fields: Object.freeze(Object.fromEntries(CHANNEL_CORRECTABLE_FIELDS.map((field) => [
-      field, rawText(fieldValue(field))
-    ]))),
-    amountGroup: channelAmountGroup(fieldValue, normalizedMonth),
-    normalizedBilldate: normalizeDate(fieldValue('billdate')) || null,
-    requiredFields: Object.freeze(channelRequiredFields(fieldValue, normalizedMonth)),
-    problems: Object.freeze(problems.map((problem) => Object.freeze(problem)))
-  });
 }
 
 function mapDetailRow(input) {
@@ -444,6 +383,10 @@ function mapDetailRow(input) {
   }
   row = validateCommon(row, input.assignedSubject);
   if (row.disposition) return row;
+  // 通道预处理判定无法自动回填的行：业务键与账单日期有效后，按预处理给出的原因过滤。
+  if (input.preprocessProblem) {
+    return failRow(row, 'format_error', input.preprocessProblem.field, input.preprocessProblem.message);
+  }
 
   if (row.sourceType === SOURCE_TYPES.RECHARGE || row.sourceType === SOURCE_TYPES.FEE_FX) {
     return mapNonChannel(row);
@@ -491,6 +434,8 @@ module.exports = {
   HASH_VERSION,
   PENDING_HASH_VERSION,
   TEXT_CELL_TYPES,
+  cellText,
+  hasInnerControlChar,
   normalizeYearMonth,
   normalizeDate,
   monthOfDate,
@@ -501,9 +446,5 @@ module.exports = {
   normalizeIncomingVccCurrency,
   mapDetailRow,
   mappedRowToInsertParams,
-  CHANNEL_CORRECTABLE_FIELDS,
-  channelAmountGroup,
-  channelRequiredFields,
-  channelCorrectionProblems,
-  inspectChannelCorrectionCandidate
+  channelAmountGroup
 };

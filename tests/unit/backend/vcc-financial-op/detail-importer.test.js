@@ -827,7 +827,7 @@ test('通道明细同键改填公司主体时冲突明细明确标识主体差�
     SELECT diff_fields_json FROM vcc_fin_op_import_anomalies
     WHERE import_record_id = ? AND category = 'idempotent_conflict'
   `).get(conflict.records[0].recordId);
-  assert.deepEqual(JSON.parse(row.diff_fields_json), ['公司主体（导入指定）']);
+  assert.deepEqual(JSON.parse(row.diff_fields_json), ['公司主体']);
 });
 
 test('空键只过滤异常行，正常行落库并满足行数守恒', async (t) => {

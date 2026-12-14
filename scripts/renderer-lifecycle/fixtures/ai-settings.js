@@ -9,13 +9,14 @@ const acorn = require('acorn');
 // v3.2.26「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
 //   setup({ assistant: {...} }) 时才装配 AI助手 接口替身；不装配时页面与 v3.2.25 完全一致。
 // v3.2.27 胶囊宽度默认 280，新增「对话框高度」「浮窗颜色」（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
+// v3.2.29 缩回时间默认 5 秒。
 const ASSISTANT_DEFAULTS = Object.freeze({
-  enabled: false, idleSeconds: 20, dotDiameter: 48, capsuleWidth: 280, replyHeight: 320, color: '#ffffff', defaultColor: '#ffffff', provider: 'workbuddy',
+  enabled: false, idleSeconds: 5, dotDiameter: 48, capsuleWidth: 280, replyHeight: 320, color: '#ffffff', defaultColor: '#ffffff', provider: 'workbuddy',
   workbuddyModel: '', workbuddySessionId: '', workbuddyCliPath: '', gatewayBaseUrl: '', gatewayModel: '',
   hasGatewayApiKey: false, backgroundActive: true, encryptionAvailable: true
 });
 const ASSISTANT_LIMITS = Object.freeze({
-  idleSeconds: { min: 5, max: 600, defaultValue: 20 },
+  idleSeconds: { min: 5, max: 600, defaultValue: 5 },
   dotDiameter: { min: 32, max: 96, defaultValue: 48 },
   capsuleWidth: { min: 280, max: 720, defaultValue: 280 },
   replyHeight: { min: 160, max: 960, defaultValue: 320 }
@@ -429,7 +430,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('ai.asToggle().checked'), false);
     assert.equal(await js('ai.asToggle().disabled'), false);
     assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '对话框高度', '浮窗颜色', '接入方式', '默认模型', '指定会话', '命令行路径']);
-    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight'].map((field) => ai.asField(field).value)`), ['20', '48', '280', '320']);
+    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight'].map((field) => ai.asField(field).value)`), ['5', '48', '280', '320']);
     // 颜色一行的单位位置留空，让色块与数字框右缘对齐
     assert.deepEqual(await js(`[...ai.asSection().querySelectorAll('.ai-assistant-unit')].map((item) => item.textContent)`), ['s', 'px', 'px', 'px', '']);
     assert.deepEqual(await js(`[ai.asField('color').type, ai.asField('color').value, ai.q('[data-action="ai-assistant-reset-color"]').hidden]`), ['color', '#ffffff', true],

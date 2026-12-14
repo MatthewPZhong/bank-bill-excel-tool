@@ -202,7 +202,7 @@ test('活动引用按表集合聚合，null 忽略且 system-only 来源仍建�
   const aggregate = sql.filter((statement) => /SUM\(reference_count\)/.test(statement));
   assert.equal(aggregate.length, 1);
   assert.doesNotMatch(aggregate[0], /import_source_id\s*=\s*\?/);
-  assert.equal((aggregate[0].match(/GROUP BY import_source_id/g) || []).length, 4);
+  assert.equal((aggregate[0].match(/GROUP BY import_source_id/g) || []).length, 5, '四张引用表各一次，外层合计一次');
 });
 
 test('ready artifact 精确绑定后清 fallback、建立不可绕过业务锁，删除有效行后自动释放', (t) => {
