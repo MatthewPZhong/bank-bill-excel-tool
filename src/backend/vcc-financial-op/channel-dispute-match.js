@@ -8,14 +8,13 @@
 // 一条拒付只对应一条通道行不在这里判：逐行时还不知道哪些行会被幂等判定过滤，见 dispute-repository.js 的 rejectDuplicateDisputeClaims。
 const { PARTIAL_INLINE_CELL_TYPE, UNCACHED_FORMULA_CELL_TYPE } = require('../big-table-import/row-scanner');
 const { EXCEL_ERROR_LITERALS } = require('../file-service/common');
+const { canonicalizeDecimal } = require('../../main-process/financial-decimal');
 const { canonicalizeVccAmount } = require('./amount-rules');
 const { SOURCE_TYPES, FALLBACK_CHANNEL_SUBJECT, getSourceDefinition } = require('./definitions');
 const {
   TEXT_CELL_TYPES, cellText, channelAmountGroup, hasInnerControlChar, normalizeDate, normalizeIncomingVccCurrency
 } = require('./row-mapper');
 
-// 数值单元格只存数字本身：超过 15 位的已丢末尾位数，负数和小数不会是编号。
-const MAX_INTACT_INTEGER = 1e15;
 // 读出来可能是空的或只有一段，不能当作空值或完整内容
 const UNREADABLE = Object.freeze({
   [UNCACHED_FORMULA_CELL_TYPE]: '是没有计算结果的公式，软件读不到它的值；请用 Excel 打开原表、重新计算并保存后再导入',
@@ -41,6 +40,15 @@ function currencyOf(value, field) {
 
 function amountOf(value, field) {
   try { return canonicalizeVccAmount(value, field); } catch (_error) { return null; }
+}
+
+// 数值单元格只存数字本身：超过 15 位的已丢末尾位数，负数和小数不会是编号，都返回 null。
+// 按原文判断：先转成双精度数，1.0000000000000001 会变成 1。
+function intactInteger(raw) {
+  try {
+    const digits = canonicalizeDecimal(raw);
+    return !raw.startsWith('-') && /^\d{1,15}$/.test(digits) ? Number(digits) : null;
+  } catch (_error) { return null; }
 }
 
 // findDispute(主对账ID) → { id, mainReconId, subject, billDate, settlementCurrency, settlementAmount, receivedAmount } | null
@@ -99,8 +107,8 @@ function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber 
       if (storedAsNumber) {
         // 不能提示“在 Excel 里改成文本”：丢掉的末尾位数、前导零补不回来，改完会成为合法却匹配不上的键，静默填成 PPHK。
         const rejectNumber = (reason) => reject(matchHeader, `${matchHeader}“${matchKey}”存成了数值，${reason}；请从源系统重新导出并保持该列为文本，不要在 Excel 里直接改成文本`);
-        const number = matchCellType === 'n' ? Number(matchKey) : NaN;
-        if (!Number.isInteger(number) || number < 0 || number >= MAX_INTACT_INTEGER) return rejectNumber('末尾位数可能已丢失，无法可靠匹配拒付明细');
+        const number = matchCellType === 'n' ? intactInteger(matchKey) : null;
+        if (number === null) return rejectNumber('末尾位数可能已丢失，无法可靠匹配拒付明细');
         if (hasDisputeNumber(number)) return rejectNumber('拒付明细里有数字相同的编号，分不清是不是同一条');
       }
 

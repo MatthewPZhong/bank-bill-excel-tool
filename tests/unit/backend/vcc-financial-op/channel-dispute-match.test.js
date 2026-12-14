@@ -138,13 +138,15 @@ test('主对账id 不是文本单元格时不参与匹配：看不出原编号�
       assert.deepEqual([row.problem.field, row.dispute, row.backfills.length], ['主对账id', null, 0]);
     }
   }
-  for (const value of ['20260612002', '123.0', '0', '123456789012345']) {
+  for (const value of ['20260612002', '123.0', '1.23E+2', '0', '123456789012345']) {
     const row = at(value, 'n');
     assert.deepEqual([row.subject, row.dispute, row.problem], ['PPHK', null, null], value);
   }
   const asNumber = /从源系统重新导出.*不要在 Excel 里直接改成文本/;
   for (const [value, type, message] of [
     ['1234567890123456', 'n', asNumber], ['1.2345678901234E+18', 'n', asNumber], ['12.5', 'n', asNumber], ['-5', 'n', asNumber], ['20260612', 'd', asNumber],
+    // 先转成双精度数就看不出小数和负号了
+    ['123456789012345.001', 'n', asNumber], ['1.0000000000000001', 'n', asNumber], ['-0', 'n', asNumber],
     ['#N/A', 'e', /是错误值“#N\/A”/], ['#N/A', 's', /是错误值“#N\/A”/], ['#GETTING_DATA', 's', /是错误值/], ['1', 'b', /是逻辑值（TRUE\/FALSE）/]
   ]) {
     const { problem } = at(value, type);
@@ -245,8 +247,8 @@ test('清算金额是逻辑值时不当成 1 去回填', () => {
   assert.deepEqual([row.problem?.field, row.backfills.length], ['清算金额', 0]);
 });
 
-test('零宽空格等看不见的格式字符不影响匹配、判空和 CITI 判断', () => {
-  for (const hidden of ['\u200b', '\u200e', '\u2060', '\u2066', '\ufeff', '\u00ad']) {
+test('零宽空格、变体选择符等看不见的字符不影响匹配、判空和 CITI 判断', () => {
+  for (const hidden of ['\u200b', '\u200e', '\u2060', '\u2066', '\ufeff', '\u00ad', '\ufe0f', '\u034f']) {
     const label = hidden.charCodeAt(0).toString(16);
     for (const key of [`R-1${hidden}`, `${hidden}R-1`, `R${hidden}-1`]) {
       const row = run({ 主对账id: key, 结算币种: hidden, 实际到账金额: '' });

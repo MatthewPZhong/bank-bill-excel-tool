@@ -16,7 +16,8 @@ function run(action, profileId, overrides = {}) {
     action, profileId, realMemory: true, status: 'completed', digest: `${action}-digest`,
     admissions: profileId ? [{ reason: 'admitted', profileId, threads: 2 }] : [],
     memory: { baseRssBytes: 80 * MIB, peakRssBytes: 600 * MIB, availableAtStartBytes: 6 * GIB, minAvailableBytes: 5 * GIB },
-    performance: { peakIsolateBytes: 200 * MIB }, unreleasedLeases: 0, leftoverTemporaryItems: 0, ...overrides
+    performance: { peakIsolateBytes: 200 * MIB }, unreleasedLeases: 0, leftoverTemporaryItems: 0,
+    ...(action === 'import' ? { records: [{ sourceType: 'channel', status: 'success', rawCount: 3, insertedCount: 3, anomalyCount: 0, backfilledRowCount: 1 }] } : {}), ...overrides
   };
 }
 const cancelled = (overrides = {}) => run('cancel', X2, { status: 'cancelled', digest: undefined, cancellation: { status: 'cancelled', elapsedMs: 30 }, ...overrides });
@@ -61,6 +62,10 @@ test('有原表没有导入成功时不算通过：两边都没有写入，摘�
   for (const status of ['failed_conflict', 'failed_validation']) {
     const { verdict, notes } = verdictWith(status);
     assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入成功：VCC通道明细，写入部分没有验收到']], status);
+  }
+  for (const missing of [undefined, []]) {
+    const { verdict, notes } = verdictOf(IMPORT, [run('import', null, { records: missing }), run('import', IMPORT, { records: missing })]);
+    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入记录，写入部分没有验收到']], JSON.stringify(missing));
   }
 });
 

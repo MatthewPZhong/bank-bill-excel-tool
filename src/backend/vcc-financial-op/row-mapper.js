@@ -27,14 +27,14 @@ function text(value) {
   return String(value == null ? '' : value).trim();
 }
 
-// 单元格显示的文字：还原 OOXML 转义（Excel 把文字里的回车存成 _x000D_，读取层按原文给出），去掉零宽空格等看不见的
-//   格式字符（从网页、聊天里粘贴时会带上），再去首尾空白。已入库明细的原始列值与内容哈希不变，只在比较和判断时用。
+// 单元格显示的文字：还原 OOXML 转义（Excel 把文字里的回车存成 _x000D_，读取层按原文给出），去掉零宽空格、变体选择符等
+//   看不见的字符（从网页、聊天里粘贴时会带上），再去首尾空白。已入库明细的原始列值与内容哈希不变，只在比较和判断时用。
 //   共享字符串（cellType 为 s）在读取共享字符串表时已还原过转义，再还原会把字面的 _x000D_ 当成回车。
 function cellText(value, cellType) {
   const raw = text(value);
   const decoded = cellType === 's' || raw.indexOf('_') < 0 ? raw
     : raw.replace(/_x([0-9a-f]{4})_/gi, (_match, hex) => String.fromCharCode(parseInt(hex, 16)));
-  return text(decoded.replace(/\p{Cf}/gu, ''));
+  return text(decoded.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, ''));
 }
 
 // 文字中间有换行等控制字符：看上去可能与没有换行的内容一样，也可能是两段内容，不能替用户合并或当成另一个编号。
@@ -62,7 +62,8 @@ function formatDate(date) {
   ].join('-');
 }
 
-// strict：不存在的日期（06/31/2026）不滚入下月，返回 null。
+// strict：不存在的日期（06/31/2026）不滚入下月，返回 null。不是 2000～2099 年的也返回 null：八位日期存成数值会丢掉前导零，
+//   1122026（显示成 01122026）会按日期序号读成 4971 年。
 function normalizeDate(value, { strict = false } = {}) {
   const raw = text(value);
   const normalizedValue = typeof value === 'string'
@@ -74,7 +75,8 @@ function normalizeDate(value, { strict = false } = {}) {
   const dated = strict && typeof normalizedValue === 'string'
     ? raw.replace(/(:\d{2}(?:\.\d+)?)\s+(?:UTC|GMT|Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/i, '$1')
     : normalizedValue;
-  return formatDate(normalizeDateExportValue(dated, { looseFallback: !strict }).date);
+  const date = formatDate(normalizeDateExportValue(dated, { looseFallback: !strict }).date);
+  return strict && date !== null && !date.startsWith('20') ? null : date;
 }
 
 function monthOfDate(value) {

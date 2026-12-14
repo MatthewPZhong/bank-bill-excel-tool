@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
@@ -14,7 +15,7 @@ const { validateReviewWorkbook } = require('../../../src/main-process/vcc-financ
 const { getEffectiveRunResult, listAdjustmentOptions, addRunAdjustment } = require('../../../src/backend/vcc-financial-op/result-adjustments');
 const JSZip = require('jszip');
 const { PENDING_V1_HEADERS, PENDING_HEADERS } = require('../../../src/backend/vcc-financial-op/definitions');
-const { mapDetailRow, pendingContentHash } = require('../../../src/backend/vcc-financial-op/row-mapper');
+const { pendingContentHash } = require('../../../src/backend/vcc-financial-op/row-mapper');
 
 test('真实导入和计算 → 同快照 E/A/P → 全主体 Sheet1 与关联原表；业务库只读且原件只扫描一次', async (t) => {
   const f = await createReviewFixture(t);
@@ -375,19 +376,19 @@ test('通道明细自动回填：待确认表按回填记录核验原件血缘�
 });
 
 test('历史人工补录的原金额为无缓存值公式时，待确认表直接写补录值，不因原公式失败', async (t) => {
-  const f = await createReviewFixture(t, { subjects: ['甲'], backfillChannelAmount: 'formula' });
-  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_channel_corrections').get().n, 0, '自动回填不补读不出来的单元格');
-  // 还原成旧版本人工补录后的库：补录记录标为人工，该行按补录后的内容取哈希。
+  const f = await createReviewFixture(t, { subjects: ['甲'], backfillChannelAmount: true });
+  // 旧版本把没有计算结果的公式当成空值、由人工补录；现在这样的行直接过滤，造不出旧库。所以先按空单元格导入，
+  // 再把补录记录标为人工，并把归档原件换成同一份、但这一格是公式的文件。
+  assert.equal(f.db.prepare("UPDATE vcc_fin_op_channel_corrections SET origin = 'manual', value_source = NULL WHERE field_name = '实际到账金额'").run().changes, 1);
   const { SOURCE_TYPES: TYPES, getSourceDefinition } = require('../../../src/backend/vcc-financial-op/definitions');
-  const row = f.db.prepare('SELECT * FROM vcc_fin_op_effective_rows WHERE source_type = ?').get(TYPES.CHANNEL);
-  const values = XLSX.utils.sheet_to_json(XLSX.readFile(f.filePath).Sheets[row.sheet_name], { header: 1, defval: '' })[1];
-  values[getSourceDefinition(TYPES.CHANNEL).indexes.结算金额] = '3';
-  const { contentHash } = mapDetailRow({ sourceType: TYPES.CHANNEL, values, targetMonth: row.target_month, assignedSubject: row.subject,
-    sourceFile: '', sheetName: row.sheet_name, sourceRow: row.source_row });
-  f.db.prepare('UPDATE vcc_fin_op_effective_rows SET content_hash = ? WHERE id = ?').run(contentHash, row.id);
-  f.db.prepare(`INSERT INTO vcc_fin_op_channel_corrections (import_record_id, import_source_id, target_month, sheet_name, source_row,
-      idempotency_key, field_name, original_value, corrected_value, origin) VALUES (?, ?, ?, ?, ?, ?, '结算金额', '', '3', 'manual')`)
-    .run(row.import_record_id, row.import_source_id, row.target_month, row.sheet_name, row.source_row, row.idempotency_key);
+  const original = XLSX.readFile(f.filePath);
+  original.Sheets['甲'][XLSX.utils.encode_cell({ r: 1, c: getSourceDefinition(TYPES.CHANNEL).indexes.实际到账金额 })] = { t: 'n', f: '1+2' };
+  XLSX.writeFile(original, f.filePath);
+  const bytes = fs.readFileSync(f.filePath), sha256 = createHash('sha256').update(bytes).digest('hex');
+  fs.copyFileSync(f.filePath, path.join(f.archiveRoot, 'blobs', sha256));
+  f.db.prepare('UPDATE archive_blobs SET sha256 = ?, size_bytes = ?, relative_path = ?').run(sha256, bytes.length, `blobs/${sha256}`);
+  f.db.prepare("UPDATE archive_artifacts SET metadata_json = json_set(metadata_json, '$.vccSourceSha256', ?, '$.vccSourceSizeBytes', ?)").run(sha256, bytes.length);
+  f.db.prepare('UPDATE vcc_fin_op_import_sources SET source_sha256 = ?, source_size_bytes = ?').run(sha256, bytes.length);
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
   await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });
@@ -396,7 +397,7 @@ test('历史人工补录的原金额为无缓存值公式时，待确认表直�
   const book = new ExcelJS.Workbook(); await book.xlsx.readFile(outputPath);
   const channel = book.worksheets.find((sheet) => sheet.getRow(1).values.includes('渠道订单号'));
   const headers = channel.getRow(1).values;
-  for (const header of ['实际到账金额', '结算金额']) assert.equal(String(channel.getCell(2, headers.indexOf(header)).value), '3', header);
+  assert.equal(String(channel.getCell(2, headers.indexOf('实际到账金额')).value), '3');
 });
 
 test('通道明细自动回填：用户模板没有「结算金额」列时待确认表照常导出', async (t) => {

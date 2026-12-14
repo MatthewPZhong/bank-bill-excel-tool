@@ -63,18 +63,18 @@ function compactSpaces(value) {
 //   · 月份在前、年份在后：2.2026、2.2026-3.2026。年份后面又是月份的（2 - 2026-12）是另一段日期，不算。
 // 只隔空格的月份和文字（2 12月、2 1-3月、2 结单）是另起一段，括号里的（2 (1)）是重复下载的序号，都不算
 const TAIL_MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])';
-const TAIL_YEAR = '-(?:19|20)\\d{2}(?![\\d年])';
+const TAIL_YEAR = '-(?:19|20)\\d{2}(?!\\d| ?年)';
 const TAIL_MONTH_AFTER_YEAR = `[- ]?(?:\\d{1,2}(?!\\d)|${TAIL_MONTH}|[qh]\\d)`;
 const DATE_TAIL_PATTERN = new RegExp([
   '^(?:\\d|,\\d{3}(?!\\d))',
   '^(?: ?[年月日号號季周週旬期批次份]|[个個天页頁张張笔筆])',
-  '^(?:-\\d{1,2}(?!\\d)| \\d{1,2}(?!\\d|(?:-\\d{1,2})?月))',
+  '^(?:-\\d{1,2}(?!\\d)| \\d{1,2}(?!\\d|(?:-\\d{1,2})? ?月))',
   `^[- ]?${TAIL_MONTH}`,
   '^(?:st|nd|rd|th|[qh])(?![a-z])',
   `^${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR}(?!${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR})))`
 ].join('|'), 'u');
-// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举；「ー」「一」是输入法常打成横线的字
-const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{S}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
+// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举，括号除外；「ー」「一」是输入法常打成横线的字
+const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{Pi}\p{Pf}\p{S}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
 
 // 先统一写法再判断：全角转半角，去掉看不见的字符，连接符号连同两侧空格都记成「-」（千分位逗号保留）
 function isDateTail(tail) {

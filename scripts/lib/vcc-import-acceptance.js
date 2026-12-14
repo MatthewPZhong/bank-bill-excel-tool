@@ -280,7 +280,9 @@ function judgeProfile(profileId, reports, baselines) {
     if (baseline?.status !== 'completed') uncovered.push('原来的单线程方式没有完成，无法对照结果');
     else if (baseline.digest !== main.digest) problems.push('结果与原来的单线程方式不一致');
     // 两边都没有写入时结果也会一致，不能据此算通过。
-    const failed = (main.records || []).filter((record) => !IMPORTED_STATUSES.has(record.status));
+    const records = main.records || [];
+    const failed = records.filter((record) => !IMPORTED_STATUSES.has(record.status));
+    if (main.action === 'import' && !records.length) uncovered.push('没有导入记录，写入部分没有验收到');
     if (failed.length) uncovered.push(`没有导入成功：${failed.map((record) => SOURCE_LABELS[record.sourceType] || record.sourceType).join('、')}，写入部分没有验收到`);
   }
   if (cancel?.status === 'completed') uncovered.push('取消：文件太小，取消前已经完成');

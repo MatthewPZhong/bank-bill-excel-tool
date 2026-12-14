@@ -75,7 +75,7 @@ function mapDisputeRow({ values, keyCellType, cellTypeOf = () => undefined, shee
     subject: read('公司主体', (value) => value),
     billDate: read('BillDate', (value) => {
       const billDate = normalizeDate(value, { strict: true });
-      if (!billDate) throw new Error(`BillDate“${value}”无法解析为有效日期`);
+      if (!billDate) throw new Error(`BillDate“${value}”无法解析为有效日期（须是 2000～2099 年的日期）`);
       return billDate;
     }),
     settlementCurrency: read('结算币种', (value) => normalizeIncomingVccCurrency(value, '结算币种').businessCurrency),
