@@ -37740,6 +37740,140 @@
       },
       "reason": "v3.2.29 工具箱拆分流程保留：字段页关闭、保存取消或导出失败后再次点【导入文件】，先用公共确认框询问继续拆分、重新选择文件或取消，故放开 ui.createConfirmDialog；续接沿用 splitRead 通道，不新增 api 方法。",
       "designDoc": "changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md"
+    },
+    {
+      "sourceCommit": "ad779bb3260c27b1cf8604588af3a716ac284a52",
+      "sourcePolicyBlob": "0d974f3c4b8d0f8624856194cae5863d4ef3a890",
+      "boundaryId": "renderer-dialog-toolbox",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "reason": "release/v3.2.29 合入 feat/vcc-dispute-backfill 时补登：release 侧合入前的提交 ad779bb3（此前已合入 fix/flaky-release-tests、perf/hotspot-quick-fixes 与 origin/main 的 072a08b4，都从 v3.2.28 出发）仍持有 v3.2.28 的 renderer-dialog-toolbox.allowedApiFields，按该提交补登 feat/vcc-dispute-backfill 在 55aa9b0e 上的登记（from、to 相同）。原登记理由：v3.2.29 工具箱拆分流程保留：字段页关闭、保存取消或导出失败后再次点【导入文件】，先用公共确认框询问继续拆分、重新选择文件或取消，故放开 ui.createConfirmDialog；续接沿用 splitRead 通道，不新增 api 方法。",
+      "designDoc": "changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md"
+    },
+    {
+      "sourceCommit": "29219432a124df1036b96225e47a959e2b13468c",
+      "sourcePolicyBlob": "0d974f3c4b8d0f8624856194cae5863d4ef3a890",
+      "boundaryId": "renderer-dialog-toolbox",
+      "field": "allowedApiFields",
+      "from": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "escapeHtml"
+        ]
+      },
+      "to": {
+        "api": [
+          "merge",
+          "splitExport",
+          "splitRead",
+          "splitReadValues",
+          "splitCancelRead"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "createAlertDialog",
+          "createConfirmDialog",
+          "escapeHtml"
+        ]
+      },
+      "reason": "release/v3.2.29 在 feat/vcc-dispute-backfill 之后合入 perf/vcc-finop-import-speed：该分支从 v3.2.28 出发（头提交 29219432），仍持有 v3.2.28 的 renderer-dialog-toolbox.allowedApiFields，按该提交补登 feat/vcc-dispute-backfill 在 55aa9b0e 上的登记（from、to 相同）。原登记理由：v3.2.29 工具箱拆分流程保留：字段页关闭、保存取消或导出失败后再次点【导入文件】，先用公共确认框询问继续拆分、重新选择文件或取消，故放开 ui.createConfirmDialog；续接沿用 splitRead 通道，不新增 api 方法。",
+      "designDoc": "changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md"
     }
   ]
 }
