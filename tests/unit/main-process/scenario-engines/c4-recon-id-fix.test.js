@@ -245,6 +245,8 @@ test.describe('findBestAmountSubset — 性能护栏（spec.md F5-D5）', () => 
     let warnCount = 0;
     let warnPayload = null;
     logger.appendModuleLog = (payload) => {
+      // v3.2.29：本样本同时触及访问上限，另有一条「提前结束」日志（见下方「搜索截断可观测」），此处只数性能护栏
+      if (payload && /提前结束/.test(String(payload.message || ''))) return;
       if (payload && (payload.level === 'warning' || payload.level === 'warn')) {
         warnCount++;
         warnPayload = payload;
@@ -262,6 +264,171 @@ test.describe('findBestAmountSubset — 性能护栏（spec.md F5-D5）', () => 
     } finally {
       logger.appendModuleLog = originalAppend;
     }
+  });
+});
+
+// ========================================================================
+// v3.2.29 — 搜索截断可观测（🔴 资金红线·只告警，不改配对）
+//   池子大于 25 笔时最多选 8 笔，另有 500 万次访问上限；到上限后函数返回「截断前见到的最好一组」。
+//   反例：30 笔 1 元 + 2 笔 4 元凑 8 元，全局最优是两笔 4 元（笔数最少），默认上限下选到 1+1+1+1+4。
+//   本版不改这个结果，只把「搜索没跑完」透出给调用方、日志与运行告警；处置口径见 backlog B288。
+// ========================================================================
+
+const TRUNCATION_CENTS = [...Array(30).fill(100), 400, 400];
+
+test.describe('findBestAmountSubset — 搜索截断可观测（v3.2.29）', () => {
+  test('默认上限下截断：report.aborted=true，返回组合与原行为相同（1+1+1+1+4）', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', { silent: true, report });
+    assert.equal(report.aborted, true);
+    assert.equal(report.visits, 5000000);
+    assert.deepEqual(rows.map((r) => r._rowIdx), ['opp_0', 'opp_1', 'opp_2', 'opp_3', 'opp_30']);
+  });
+
+  test('放宽上限后搜索跑完：report.aborted=false，选中两笔 4 元', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', {
+      silent: true, report, hardCeiling: 20000000
+    });
+    assert.equal(report.aborted, false);
+    assert.ok(report.visits > 5000000 && report.visits <= 20000000);
+    assert.deepEqual(rows.map((r) => r._rowIdx), ['opp_30', 'opp_31']);
+  });
+
+  test('找到任何组合之前就截断：返回 null 且 report.aborted=true（不能当作已证明无解）', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates([100, 200, 300, 400]), 700, '2026-05-22', {
+      silent: true, report, hardCeiling: 2
+    });
+    assert.equal(rows, null);
+    assert.equal(report.aborted, true);
+    // 同一输入不设上限时有解
+    assert.ok(findBestAmountSubset(makeCandidates([100, 200, 300, 400]), 700, '2026-05-22', { silent: true }));
+  });
+
+  test('未截断与提前返回的输入：report.aborted=false；不传 report 时返回值不变', () => {
+    const report = { aborted: true, visits: 99 };
+    const cands = makeCandidates([100, 200, 300]);
+    const rows = findBestAmountSubset(cands, 300, '2026-05-22', { report });
+    assert.equal(report.aborted, false);
+    assert.deepEqual(rows, findBestAmountSubset(cands, 300, '2026-05-22'));
+    const early = { aborted: true, visits: 99 };
+    assert.equal(findBestAmountSubset(makeCandidates([100]), 100, '2026-05-22', { report: early }), null);
+    assert.deepEqual(early, { aborted: false, visits: 0 });
+  });
+
+  test('截断且未 silent 时写一条 warning 日志（含候选数、上限与是否已有组合）', () => {
+    const logger = require('../../../../src/backend/logger');
+    const originalAppend = logger.appendModuleLog;
+    const truncated = [];
+    logger.appendModuleLog = (payload) => {
+      if (payload && /提前结束/.test(String(payload.message || ''))) truncated.push(payload);
+    };
+    try {
+      findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22');
+      findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', { silent: true });
+      findBestAmountSubset(makeCandidates([100, 200, 300]), 300, '2026-05-22');
+    } finally {
+      logger.appendModuleLog = originalAppend;
+    }
+    assert.equal(truncated.length, 1, '只有截断且未 silent 的那次写日志');
+    assert.equal(truncated[0].level, 'warning');
+    const details = truncated[0].details.join(' ');
+    assert.match(details, /candidates=32/);
+    assert.match(details, /hardCeiling=5000000/);
+    assert.match(details, /foundSubset=true/);
+  });
+});
+
+test.describe('runReconIdFix — 池子搜索截断时追加 subset-search-truncated 告警（v3.2.29）', () => {
+  const { runReconIdFix } = require('../../../../src/main-process/recon-id-fix-engine');
+  const { BUSINESS_BILL_FIELDS, OPPONENT_BILL_FIELDS } = require('../../../../src/constants/recon-id-fix-fields');
+  const makeRow = (fields, overrides) => {
+    const row = {};
+    fields.forEach((f) => { row[f] = ''; });
+    return Object.assign(row, { BillDate: '2026-04-09', BillType: 'biz', BizType: 'X' }, overrides);
+  };
+  // 金额单位为元：30 笔 1 元 + 2 笔 4 元
+  const manySide = (fields, prefix) => TRUNCATION_CENTS.map((cents, i) => makeRow(fields, {
+    OrderId: `${prefix}${i}`, Amount: cents / 100, reconId: `RID-${prefix}${i}`
+  }));
+  const scenarioOf = (matchRules, output) => ({
+    id: 1, category: 'recon-id-fix', name: '池子截断', priority: 0, enabled: true,
+    config: {
+      matchRules,
+      billTypes: [
+        { seq: 1, side: 'main', conditions: [{ field: 'BillType', op: '等于', value: 'biz' }] },
+        { seq: 2, side: 'opp', conditions: [{ field: 'BillType', op: '等于', value: 'biz' }] }
+      ],
+      reconGroups: [{
+        leftTypeSeq: 1, rightTypeSeq: 2,
+        fieldPairs: [{ leftField: 'Amount', rightField: 'Amount', locked: true }, { leftField: 'BizType', rightField: 'BizType' }]
+      }],
+      output
+    }
+  });
+  const truncatedWarnings = (result) => (result.warnings || []).filter((w) => w.code === 'subset-search-truncated');
+  // 日志走真实 logger 会落盘，这里换成空实现
+  const withSilentLogger = (fn) => {
+    const logger = require('../../../../src/backend/logger');
+    const originalAppend = logger.appendModuleLog;
+    logger.appendModuleLog = () => {};
+    try { return fn(); } finally { logger.appendModuleLog = originalAppend; }
+  };
+
+  test('一对多：告警指向发起配对的主单，选中的 5 笔与原行为相同', () => {
+    const result = withSilentLogger(() => runReconIdFix(
+      scenarioOf({ oneToOne: true, oneToMany: true, manyToOne: false },
+        { mode: 'opp', subBizType: { mode: 'manualOpp', oppValue: 'SBT' } }),
+      {
+        reconResult: [],
+        businessBills: [makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M', Amount: 8, reconId: 'RID-M' })],
+        opponentBills: manySide(OPPONENT_BILL_FIELDS, 'S')
+      }
+    ));
+    assert.deepEqual(result.fixedRows.map((r) => r.OrderId).sort(), ['S0', 'S1', 'S2', 'S3', 'S30']);
+    const warnings = truncatedWarnings(result);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].sourceSide, 'main');
+    assert.equal(warnings[0].sourceRowOrderId, 'M');
+    assert.equal(warnings[0].step, 'step3.1');
+    assert.match(warnings[0].message, /一对多配对的候选有 32 笔.*提前结束.*选中的 5 笔未必是最优组合.*人工复核/);
+  });
+
+  test('多对一：告警指向发起配对的对手单，选中的 5 笔与原行为相同', () => {
+    const result = withSilentLogger(() => runReconIdFix(
+      scenarioOf({ oneToOne: true, oneToMany: false, manyToOne: true },
+        { mode: 'main', subBizType: { mode: 'manualMain', mainValue: 'SBT' } }),
+      {
+        reconResult: [],
+        businessBills: manySide(BUSINESS_BILL_FIELDS, 'M'),
+        opponentBills: [makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S', Amount: 8, reconId: 'RID-S' })]
+      }
+    ));
+    assert.deepEqual(result.fixedRows.map((r) => r.OrderId).sort(), ['M0', 'M1', 'M2', 'M3', 'M30']);
+    const warnings = truncatedWarnings(result);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].sourceSide, 'opp');
+    assert.equal(warnings[0].sourceRowOrderId, 'S');
+    assert.equal(warnings[0].step, "step3'.1");
+    assert.match(warnings[0].message, /多对一配对的候选有 32 笔.*选中的 5 笔未必是最优组合/);
+  });
+
+  test('搜索跑完的普通池子不产生该告警', () => {
+    const result = withSilentLogger(() => runReconIdFix(
+      scenarioOf({ oneToOne: true, oneToMany: true, manyToOne: false },
+        { mode: 'opp', subBizType: { mode: 'manualOpp', oppValue: 'SBT' } }),
+      {
+        reconResult: [],
+        businessBills: [makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M', Amount: 300, reconId: 'RID-M' })],
+        opponentBills: [
+          makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S1', Amount: 100, reconId: 'RID-S1' }),
+          makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S2', Amount: 200, reconId: 'RID-S2' })
+        ]
+      }
+    ));
+    assert.equal(result.fixedRows.length, 2);
+    assert.equal(truncatedWarnings(result).length, 0);
   });
 });
 
