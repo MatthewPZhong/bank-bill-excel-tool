@@ -1,5 +1,26 @@
 # 版本功能变更清单
 
+## v3.2.29（2026-12-14）
+
+本轮包含 4 个分支，均以 `v3.2.28` 标签（`55aa9b0e`）为基线，依次 `--no-ff` 合入：`fix/flaky-release-tests`（`a96b122d` → `405b3dd5`，带入 `origin/main` `072a08b4`）、`perf/hotspot-quick-fixes`（`ab227dab` → `ad779bb3`）、`feat/vcc-dispute-backfill`（`94b585f9` → `4a5977b1`）、`perf/vcc-finop-import-speed`（`29219432` → `0a4301db`）。
+
+- **VCC 拒付明细与通道预处理**（[spec](../changes/v3.2.29/feat/vcc-dispute-backfill/spec.md) D1–D9、§3；[techdoc](../changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md)）：新增 `SOURCE_TYPES.DISPUTE`（37 列，随包模板 `VCC拒付明细.xlsx`），整组成功或整组不入库，不进 `effective_rows` 与 `datasets`；BillDate 分不清月日或不是 2000～2099 年时预检不通过。`channel-dispute-match.js` 按主对账ID 定主体（未匹配 `PPHK`）、补 billdate / 结算币种 / 实际到账金额，值读不准（无缓存值公式、错误值、分段文字等）按格式异常过滤，存成数值的主对账id 不用来匹配（拒付里有数字相同的编号时过滤）；一条拒付只认一条通道行（`rejectDuplicateDisputeClaims`）。回填写 `vcc_fin_op_channel_corrections`（`origin='auto'`、`value_source`），匹配写 `vcc_fin_op_channel_dispute_matches`，与有效行同一事务。通道须先有当月拒付或声明「本月无拒付明细」。
+- **存储**：合同版本仍为 3，表由 24 张增至 27 张（`dispute_rows`、`channel_dispute_matches`、`subject_openings`），`ensureVccStorageCompletion` 幂等补齐、单事务重建 CHECK；旧版程序不能打开升级后的库。
+- **新主体期初**（同上 spec §3.5）：上月已归档且主体从未归档过时录入九币种期初，写 `vcc_fin_op_subject_openings`；下月已录同一主体时阻止重新归档。
+- **VCC 导入提速**（[spec](../changes/v3.2.29/perf/vcc-finop-import-speed/spec.md) U1–U8；[techdoc](../changes/v3.2.29/perf/vcc-finop-import-speed/techdoc.md)）：共享字符串随机值单独缓存（`directReadCacheBytes`）、表头预筛、内联文字快速解析；预检按文件与工作表分给最多 4 个线程（`vcc-financial-op-import-pool.js`、`sheet-claims.js`），按可用内存选档（`vcc-memory-profiles.js` 四个 `-v2` 档位，写入 `memory-qualification.json`，仅 Windows x64 生效），排不上时等待 60 秒后转单线程。正式导入的中转行与原文分开放在连接级临时库，读完一次建索引，`disposition IS NULL` 即写入行。结果不变，诊断日志不含文件名与单元格内容。
+- **两条 VCC 分支的合并**（techdoc 8.1）：拒付逐行核对并入单表检查，跨表、跨文件的主对账ID 比对统一在 `assembleImportPlan`；匹配、回填三处查询改按 `disposition IS NULL` 选行；预处理临时表随中转区丢弃；拒付读取接入内存检查。与拒付分支随机对照 2250 组、7861 个批次一致。
+- **工具箱拆分流程保留**（拒付 spec §3.6）：`toolbox-split-read-owner.js` 新增 `scanKind: 'resume'`，核对源文件身份后续接；`architecture/boundaries.json` 为 `renderer-dialog-toolbox` 放开 `createConfirmDialog`。
+- **网银账户号带空格**（同上 §3.7）：`account-mapping-validation.js` 归一并查重，`account-mapping-lookup.js` 为带空格的映射另建忽略空格的索引，表头上方、文件名与 Sheet 名识别同口径；不带空格的映射行为不变。账号末尾的数字像日期、期间、计数或金额的一部分时（`NGNwallet 2月`、`NGNwallet 2.1-2.28`）转确认页。
+- **AI助手**：`ai_assistant_idle_seconds` 默认 20 → 5，已保存的不变。
+- **C4 截断告警与热点**：`findBestAmountSubset` 达到搜索上限时报 `subset-search-truncated`（配对、锁定与输出行不变）；退款场景启用但本批没有退款行时不载入 bank-deposit 全表；VCC 结果表写出与回读按表只取一次 `columnCount`。
+- **测试**：修复 5 个偶发失败的用例（B245、B246、B264、B265、B266），只改测试代码。
+
+合入处理：VCC 导入 11 个文件冲突，处理见提速 techdoc 第八节；`knowledge/backlog.md` 各分支预留了不同号段，没有重号；架构策略历史补登 2 条（`00ac3363`）。详见 `changes/v3.2.29/release.md`。
+
+审查：release 集成后 3 轮 Codex 审查，P1 依次 2、0、0 条，P2 5、6、6 条，P3 2、3、3 条，全部修复（`4aa950ba`、`5d206b6a`、`ddcb285e`）；第 3 轮的修复没有再复审。
+
+已知限制与顺延：见 `changes/v3.2.29/release.md`「遗留项处置」。
+
 ## v3.2.28（2026-12-11）
 
 - **发生额存在负数**（[spec](../changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md) D3–D5、§4.2、§9.1）：模板映射 `amountMappingRules.negativeAmountConversion: true`（只在勾选时多这一个键，未勾选时生成配置逐字不变；勾选的模板写模板包 v15）；`normalizers.js` `convertNegativeAmountPair` 只在一侧是负数、另一侧为空或 0 时换边，主映射、按字段区分发生额（主映射与拆分行）、拆分行 Credit / Debit 映射与合并组同一口径，明细+余额账单核对与 Billflow 共用。`file-service.js` 只在即将换边时另读一次逐格证据（`readNegativeAmountEvidence`）：负数另一侧、负数一侧取值时看过的格、决定收支的条件格（按字段区分发生额到首条命中规则为止、「根据字段值过滤账单」的过滤条件）无法确认时报 `NEGATIVE_AMOUNT_COUNTERPART_UNREADABLE`；网页表格等推断数值的文件按单元格原文判定，特征值按原文重新提取。活动日志按文件记转换行数。

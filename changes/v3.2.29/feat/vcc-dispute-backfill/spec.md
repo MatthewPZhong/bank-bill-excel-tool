@@ -1,8 +1,8 @@
 # Spec — v3.2.29 VCC 拒付预处理与自动回填、拆分流程保留、AI助手 5 秒缩回、账户号带空格
 
-> status: implemented（功能分支本地提交，已通过本机 `npm run release-check`；未推送、未合入 release；合并前须人工复核第 6 节资金口径）
+> status: implemented（已合入 `release/v3.2.29`，合并提交 `4a5977b1`；第 6 节资金口径须人工复核，见 backlog B271）
 > created: 2026-12-13
-> 目标版本：v3.2.29（暂定，发版时按 weekly-release 调整）
+> 目标版本：v3.2.29
 > 适用分支：`feat/vcc-dispute-backfill`
 > 分支基线：标签 `v3.2.28`（`55aa9b0e`）
 > 依据：2026-12-13 用户需求原文与 4 项确认；已批准的实施计划

@@ -1,6 +1,6 @@
 # VCC财务OP 导入提速：Windows 实机验收
 
-> 目标版本：v3.2.29（暂定）
+> 目标版本：v3.2.29
 > 适用分支：`perf/vcc-finop-import-speed`
 > 依据：[spec.md](spec.md) §6、[techdoc.md](techdoc.md) 三
 
