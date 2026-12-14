@@ -89,7 +89,23 @@ describe('需求6 修复1（🔴 资金红线）：bank-deposit 门控谓词 + �
       mainSrc.includes("? structuredClone(database.readLinkedTableRows('bank-deposit') || [])"),
       '门控开启分支才 structuredClone 读 bank-deposit 全表'
     );
-    assert.ok(/refundBackfillEnabled\s*\n\s*\?[^]*?\n\s*:\s*\[\];/.test(mainSrc), '门控关闭分支必须注入 [] 而非读全表');
+    assert.ok(
+      /refundBackfillEnabled && refundBackfillHasRefundRows\s*\n\s*\?[^]*?\n\s*:\s*\[\];/.test(mainSrc),
+      '门控关闭分支必须注入 [] 而非读全表'
+    );
+  });
+
+  test('v3.2.29：本批没有退款行时也不读 bank-deposit 全表（退款引擎空池早退，入金行无人消费）', () => {
+    const refundRowsAt = mainSrc.indexOf('const workingRefundOrderRows = refundOrderSession ? structuredClone(refundOrderSession.rows) : [];');
+    const hasRowsAt = mainSrc.indexOf('const refundBackfillHasRefundRows = workingRefundOrderRows.length > 0;');
+    const depositAt = mainSrc.indexOf('const workingDepositRows = refundBackfillEnabled && refundBackfillHasRefundRows');
+    assert.ok(refundRowsAt >= 0 && hasRowsAt >= 0 && depositAt >= 0, '门控须同时看退款场景开关与本批退款行是否为空');
+    assert.ok(refundRowsAt < hasRowsAt && hasRowsAt < depositAt, '须先取得本批退款行，再决定是否读入金表');
+    // 传给编排器的仍是同一份退款行与入金行（门控只决定入金行是否为空数组）
+    assert.ok(
+      mainSrc.includes('refundContext: { refundOrderRows: workingRefundOrderRows, depositRows: workingDepositRows }'),
+      '编排器入参须沿用门控后的两份工作副本'
+    );
   });
 
   test('🔴 跨文件同源：编排器 r5s4 分桶用相同字面值三元组（任一侧改字面 → 本测试红）', () => {

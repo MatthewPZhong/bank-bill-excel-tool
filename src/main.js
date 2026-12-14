@@ -7774,10 +7774,14 @@ function registerAppHandlers() {
           && s.config && s.config.funcCategory === 'platform-order'
           && s.config.subCategory === 'refund-order-backfill'
       );
-      const workingDepositRows = refundBackfillEnabled
+      const workingRefundOrderRows = refundOrderSession ? structuredClone(refundOrderSession.rows) : []; // 已导退款表→真实行；未导→[]
+      // v3.2.29：退款场景启用但本批没有退款行（未导入退款表，或导入的表没有数据行）时同样不读入金表。
+      //   退款引擎在退款池为空处直接返回（r5-refund-order-backfill.js「空入参防御」，早于入金索引构建），
+      //   入金行此时无人消费；注入 [] 与读全表的对账结果相同（reconciliation-orchestrator-refund 单测钉死）。
+      const refundBackfillHasRefundRows = workingRefundOrderRows.length > 0;
+      const workingDepositRows = refundBackfillEnabled && refundBackfillHasRefundRows
         ? structuredClone(database.readLinkedTableRows('bank-deposit') || [])
         : [];
-      const workingRefundOrderRows = refundOrderSession ? structuredClone(refundOrderSession.rows) : []; // 已导退款表→真实行；未导→[]
       // v3.1.7（🔴 资金红线）：Payment 与 R5s2-recon 统一读取调拨对账单派生工作副本。
       //   此处只判定 Payment 开关；不再单独读取 mid-allocation 原始订单交给 Payment。
       const r5s2Scenario = dispatchScenarios.find(

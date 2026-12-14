@@ -587,4 +587,39 @@ test.describe('v3.0.7 需求6：bank-deposit 门控谓词与 r5s4 分桶同源',
       assert.equal(gate, r5s4NonEmpty, '门控谓词必须与 bucketScenarios(...).r5s4.length>0 完全一致（同源）');
     });
   }
+
+  // v3.2.29：main.js 的门控追加「本批退款行非空」——退款场景启用但没有退款行时不读入金表。
+  //   依据是退款行为空时入金行无人消费；本用例钉住这一点，引擎若改为在空退款池下也读入金行，这里先红。
+  test('v3.2.29：本批没有退款行时，入金行传全表与传 [] 的对账结果相同；有退款行时入金行仍决定命中', async () => {
+    const depositRows = [{ BizId: 'BIZ-FV', ReconciliationId: 'PAY-FV', ChannelOrderNo: '', CustomerRef: 'ZQ7781' }];
+    const featureMatch = {
+      featureValueMatchEnabled: true,
+      featureValues: [{
+        id: '1', name: '参考号', sourceField: 'Payment Detail', separator: 'partial',
+        length: null, letterPrefixCount: null, digitsOnly: false, sample: '', partialStart: 5
+      }],
+      featureValueMatchRule: { depositField: 'CustomerRef', operator: '等于', featureValueId: '1' }
+    };
+    const run = (refundOrderRows, deposits) => runReconciliation({
+      bankRows: [makeBankRow({
+        _rowId: 'fv', FundType: 'Ach Return', 'Debit Amount': 100, 'Credit Amount': 0, BillDate: '2026-06-26',
+        'Payment Detail': 'REF-ZQ7781'
+      })],
+      gwRows: [],
+      scenarios: [makeR5RefundScenario({ featureMatch })],
+      refundContext: { refundOrderRows, depositRows: deposits }
+    });
+
+    const emptyRefundWithDeposits = await run([], structuredClone(depositRows));
+    const emptyRefundWithoutDeposits = await run([], []);
+    assert.deepEqual(emptyRefundWithoutDeposits, emptyRefundWithDeposits, '退款行为空：入金行是否载入不影响任何输出');
+    assert.equal(emptyRefundWithDeposits.refundBackfillRows.length, 0);
+
+    // 对照：有退款行时入金行确实被消费（只有特征值层能命中，依赖入金表 CustomerRef）
+    const refundRows = () => [makeRefundRow({ 流水号: 'REF-FV', 银行打款流水号: 'PAY-FV', valueDate: '2026-06-01' })];
+    const hit = await run(refundRows(), structuredClone(depositRows));
+    assert.equal(hit.refundBackfillRows.length, 1, '有退款行且入金行在场 → 命中');
+    const miss = await run(refundRows(), []);
+    assert.equal(miss.refundBackfillRows.length, 0, '有退款行但入金行缺失 → 不命中（所以有退款行时必须读入金表）');
+  });
 });
