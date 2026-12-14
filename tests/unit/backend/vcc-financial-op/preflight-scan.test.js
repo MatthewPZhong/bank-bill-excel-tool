@@ -182,6 +182,19 @@ test('核对拒付明细直接使用第一遍已载入的共享字符串；来�
   await none.close();
 });
 
+// ---- 进度 ----
+
+test('每张拒付表核对完都报出实际行数，不满一万行的也不漏', async (t) => {
+  const dir = temporary(t);
+  const rowsOf = (prefix, count) => [DISPUTE_HEADERS, ...Array.from({ length: count }, (_, index) => disputeRow(`${prefix}-${index}`))];
+  const file = writeBook(dir, 'dispute.xlsx', [{ name: '甲', rows: rowsOf('A', 3) }, { name: '充值', rows: [RECHARGE_HEADERS] }, { name: '乙', rows: rowsOf('B', 5) }]);
+  const last = new Map();
+  const result = await plan.inspectWorkbookImportPlan([file], { targetMonth: MONTH,
+    onProgress: (event) => { if (event.stage === 'disputes') last.set(event.sheetName, [event.phase, event.fileName, event.rows]); } });
+  assert.deepEqual([...last], [['甲', ['preflight', 'dispute.xlsx', 3]], ['乙', ['preflight', 'dispute.xlsx', 5]]]);
+  assert.deepEqual(result.sources.map((source) => source.disputeRowCount), [3, undefined, 5]);
+});
+
 // ---- 取消与执行期检查 ----
 
 test('预检在哈希、载入、扫描和核对拒付明细任一阶段取消都返回「已取消」；执行期检查的错误原样透出', async (t) => {
@@ -315,8 +328,9 @@ test('进度写明阶段与第几个文件：扫描与核对拒付明细分开�
     ['scan', 1, '拒付.xlsx', '拒付', 10000],
     ['scan', 1, '拒付.xlsx', '拒付', 10002],
     ['disputes', 1, '拒付.xlsx', '拒付', 10000],
+    ['disputes', 1, '拒付.xlsx', '拒付', 10001],
     ['scan', 2, '充值.xlsx', null, 0],
     ['scan', 2, '充值.xlsx', '充值', 0],
     ['scan', 2, '充值.xlsx', '充值', 2]
-  ], '行数含表头行，与原来的口径相同');
+  ], '扫描的行数含表头行，核对的行数只算拒付明细；各自结束时都报一次实际行数');
 });

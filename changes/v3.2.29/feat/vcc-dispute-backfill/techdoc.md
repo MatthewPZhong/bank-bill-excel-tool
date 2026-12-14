@@ -44,14 +44,14 @@
 
 ## 3. VCC：导入
 
-- **预检**（`workbook-import-plan.js`）：拒付 Sheet 用 `streamDetailRows` + `mapDisputeRow` 逐行校验，问题写入 `diagnostics` 并置 `invalid`（`vcc-dispute-rows-invalid`）；不再做通道补录检测。`resolveImportPlan` 请求为 `{planId, targetMonth, excludedSheetIds, noDisputeDeclared}`；收到非空的 `subjectBySourceId` / `channelCorrections` 一律拒绝。
+- **预检**（`workbook-import-plan.js`）：拒付 Sheet 用 `streamDetailRows` + `mapDisputeRow` 逐行校验，问题写入 `diagnostics` 并置 `invalid`（`vcc-dispute-rows-invalid`）；不再做通道补录检测。`resolveImportPlan` 请求为 `{planId, targetMonth, excludedSheetIds, noDisputeDeclared}`；`subjectBySourceId` / `channelCorrections` 只允许不传或为空（null、[]、{}），其余一律拒绝。
 - **选文件返回**：计划附 `disputeStatus`（拒付导入状态、行数、是否已有通道明细、是否已归档）。
 - **交接**：通道成员可不带 `subject`；旧清单带 `subject` 的摘要不变。
-- **编排**（`import-service.js`）：拒付组排第一。`dispute-importer.js` 在内存里映射整组（月约 2 万行），单事务全部写入或全部不写。
+- **编排**（`import-service.js`）：拒付组排第一。`dispute-importer.js` 在内存里映射整组（月约 2 万行），单事务全部写入或全部不写；读取中途取消或失败时不逐行判定，已读取的行全部计为回滚。
 - **通道门禁**：同批拒付失败、同批拒付没有给本月带来任何行且本月没有自己的拒付行、状态为 `none` 且未声明、状态为 `stale` → 通道记录直接 `failed_validation`，不读原表；本次返回的记录带 `heldByDispute: true`，完成提示只看这个标记归因，通道因自身原因失败时不算。
 - **预处理**（`channel-dispute-match.js`，纯函数）：`createChannelPreprocessor({targetMonth, findDispute}).process(values, cellTypeOf)` → `{values, subject, dispute, backfills, problem}`。`detail-importer.js` 在 `mapDetailRow` 前调用；`problem` 使该行成为 `format_error`。
 - **一条拒付只认一条通道行**（`dispute-repository.js` `rejectDuplicateDisputeClaims`）：在提升事务内、幂等判定（`markRowsAgainstEffective`、`markMixedBatchKeys`）之后用一条 SQL 定归属，其余行改判 `format_error`。逐行处理时还不知道哪些行最终入库，不能在那时占用。只从本批匹配行出发按主键取暂存行，2 万匹配行、400 万暂存行约 0.03–0.8 秒。
-- **单元格类型**：通道、拒付定义的 `typedHeaders`（通道为主对账id、通道名称，以及参与计算或作为回填来源的日期、币种、金额共 10 列；拒付为 6 个必填列）进入 `cellTypeColumnWhitelist`，读取时按内置列名取类型，用户模板改名换序后仍然对应。`row-scanner.js` 对取类型的列，把有公式、没有缓存值的单元格标为 `formula-uncached`；公式算出空文本（`t="str"` 带空 `<v>`）仍是空值。内联文本分成多段（含注音）时标为 `inlineStr-partial`：取值仍是最后一段，因为已入库明细的内容哈希按它计算，不能改；由 `channel-dispute-match.js`、`dispute-rows.js` 对实际用到的列拒绝。业务键不在 `typedHeaders` 里的原表把它还原为 `inlineStr`，判重不变。整行无文字，但有未计算公式或末段为空的分段文字时 `hasUnreadableCell` 为真，通道、拒付不当空行略过；各段都没有文字的仍是空单元格。
+- **单元格类型**：通道、拒付定义的 `typedHeaders`（通道为主对账id、通道名称，以及参与计算或作为回填来源的日期、币种、金额共 10 列；拒付为 6 个必填列）进入 `cellTypeColumnWhitelist`，读取时按内置列名取类型，用户模板改名换序后仍然对应。`row-scanner.js` 对取类型的列，把有公式、没有缓存值的单元格标为 `formula-uncached`；公式算出空文本（`t="str"` 带空 `<v>`，写成 `<v></v>` 或 `<v/>` 都算）仍是空值。内联文本分成多段（含注音）时标为 `inlineStr-partial`：取值仍是最后一段，因为已入库明细的内容哈希按它计算，不能改；由 `channel-dispute-match.js`、`dispute-rows.js` 对实际用到的列拒绝。业务键不在 `typedHeaders` 里的原表把它还原为 `inlineStr`，判重不变。整行无文字，但有未计算公式或末段为空的分段文字时 `hasUnreadableCell` 为真，通道、拒付不当空行略过；各段都没有文字的仍是空单元格。
 - **看得见的文字**（`row-mapper.js` `cellText(value, cellType)`）：还原 `_xHHHH_` 转义，去掉 Unicode 格式字符（`\p{Cf}`，如零宽空格），再去首尾空白。共享字符串（类型 `s`）在 `workbook-parts.js` 已还原过，不再还原。中间仍有控制字符的由 `hasInnerControlChar` 查出并拒绝。只用于拒付取值、匹配键、判空和通道名称判断；原始列值与内容哈希不变。
 - **日期**：拒付 BillDate、通道由账单日期补 billdate 用 `normalizeDate(value, {strict: true})`，不存在的日期返回空，不滚入次月；时间与时区之间有空格时先去掉时区。通道 billdate、账期等原有列仍按宽松规则（登记 backlog B287）。月/日/年判断在 `workbook-import-plan.js` `validateDisputeSources` 按整张 Sheet 做。
 - **拒付金额**（`dispute-rows.js` `amountText`）：只还原 Excel 另存写出的浮点尾数——小数超过 2 位、恰好等于该双精度数按自身位数写出的结果，且 15 位写法是同一个双精度数；其余交给金额校验拒绝。
@@ -93,7 +93,7 @@
 - `src/main-process/account-mapping-validation.js`（从 `src/main.js` 抽出）`validateAccountMappings`：网银大账号ID空白归一后校验、查重；清结算账号只去首尾空白。
 - `src/backend/file-service/account-mapping-lookup.js`：带空格的映射键另建忽略空格的索引，`file-service.js` 的 MerchantId、无币种兜底、跨 Sheet 回填共用；只差空格而设置不同的两条在账单用到时报错。
 - `src/main.js` `buildBigAccountRecognitionBasis`：有带空格的映射时，按单元格里完整写着的最长账户号取（`isWrittenInFull`），单元格完整写着某个带空格账户号时，不带空格的账户号之间也这样比较；候选按“整格一致 → 完整写出 → 只写着一段”拼接，去重键带上是否完整写出。`matchMerchantIds` 加 `requireFullMerchantId`。
-- `big-account-name-recognition.js` `findAccountIdHitsIgnoringSpaces`：带空格的账户号在文件名、Sheet 名里忽略空格匹配。命中末位是数字、后面像日期时带 `dateTail`，`dropCoveredHits` 不让它盖掉较短的账号，于是得到 `multiple-accounts`。较短的账号不带空格、按原文找不到时，由 `findHitsInsideDatedHits` 只在这种命中里面忽略空格补查；大账号库直接命中同一段文字时沿用 `dateTail`。
+- `big-account-name-recognition.js` `findAccountIdHitsIgnoringSpaces`：带空格的账户号在文件名、Sheet 名里忽略空格匹配。命中末位是数字、后面像日期、期间或期数时（`DATE_TAIL_PATTERN`，见 spec §3.7）带 `dateTail`，`dropCoveredHits` 不让它盖掉较短的账号，于是得到 `multiple-accounts`。较短的账号不带空格、按原文找不到时，由 `findHitsInsideDatedHits` 只在这种命中里面忽略空格补查；大账号库直接命中同一段文字时沿用 `dateTail`。
 
 ## 9. 测试
 

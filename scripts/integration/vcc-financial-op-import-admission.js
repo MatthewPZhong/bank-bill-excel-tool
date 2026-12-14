@@ -265,8 +265,9 @@ async function run() {
       check(fixture.state.admissions, [['admitted', profileId, threads]], `${threads} 线程档按可用内存选中`);
       check([fixture.state.actions.filter((action) => action === 'inspect-file').length, fixture.state.peakWorkers], [files.length, threads],
         `${threads} 线程档每个文件由一个线程打开，同时最多 ${threads} 个`);
-      check([progress.at(-1).completedFiles, progress.at(-1).fileCount, progress.at(-1).rows],
-        [files.length, files.length, expected.sources.reduce((sum, source) => sum + source.meaningfulRows, 0)], `${threads} 线程档的进度合计等于实际行数`);
+      const total = (field) => expected.sources.reduce((sum, source) => sum + (source[field] || 0), 0);
+      check([progress.at(-1).completedFiles, progress.at(-1).fileCount, progress.at(-1).rows, progress.at(-1).disputeRows],
+        [files.length, files.length, total('meaningfulRows'), total('disputeRowCount')], `${threads} 线程档的进度合计等于实际行数，核对拒付明细的行数也是`);
       check([fixture.running.size, fixture.governor.snapshot().activeLeaseCount], [0, 0], `${threads} 线程档结束时线程已退出、额度已归还`);
       if (threads === 4) {
         // 没有另一个线程同时写库时，复核只重读文件；计划里的标识必须前后一致。

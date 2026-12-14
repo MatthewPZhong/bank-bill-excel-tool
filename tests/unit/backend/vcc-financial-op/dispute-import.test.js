@@ -258,6 +258,18 @@ const effectiveChannels = (env) => env.rows(`SELECT effective.idempotency_key AS
 const order = (渠道订单号, 主对账id, overrides = {}) => channelRow({ 渠道订单号, 主对账id, ...overrides });
 const EMPTY_AMOUNT = Object.freeze({ 结算币种: '', 结算金额: '', 实际到账金额: '' });
 
+test('匹配的拒付金额为负数：只缺日期的通道行也过滤，不计入发生额、不占用这条拒付，也不留匹配与回填', async (t) => {
+  const env = environment(t);
+  const negative = { 借贷方向: 'out', 实际到账金额: '-10', 结算金额: '' };
+  const { byType } = await importSheets(env, [dispute([disputeRow({ 结算金额: '-12', 实际到账金额: '-10' })]),
+    channel([order('CH-1', 'R-1', { ...negative, billdate: '' }), order('CH-2', 'R-1', negative)])]);
+  assert.deepEqual(counts(byType[T.CHANNEL]), ['success_with_skips', 2, 1, 0, 1, 0]);
+  assert.deepEqual(effectiveChannels(env), ['CH-2/PPUK/10/R-1'], '字段完整的行仍按自己的金额和方向计算');
+  assert.equal(env.count('vcc_fin_op_channel_corrections'), 0);
+  assert.deepEqual([...repository.iterateExportableImportAnomalies(env.db, byType[T.CHANNEL].recordId)].map((row) => [row.idempotency_key, row.description]),
+    [['CH-1', 'billdate为空，匹配的拒付明细实际到账金额为负数（-10），无法判断方向，未自动回填']]);
+});
+
 test('重复的通道行只写一份匹配与回填：同批、跨表、再次导入都按实际写入的行计', async (t) => {
   const env = environment(t);
   const written = () => [
@@ -285,6 +297,7 @@ test('读取途中内存不足停止整次导入：读拒付时两类都不写�
   const probe = environment(t);
   await importSheets(probe, sheets, { checkMemory: () => { total += 1; } });
   const stoppedWhile = { [T.DISPUTE]: 0, [T.CHANNEL]: 0 };
+  const disputeRowsRead = new Set();
   for (let at = 1; at <= total; at += 1) {
     const env = environment(t);
     const pressure = Object.assign(new Error('系统可用内存已降至安全余量以下'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' });
@@ -295,12 +308,17 @@ test('读取途中内存不足停止整次导入：读拒付时两类都不写�
     const disputes = env.count('vcc_fin_op_dispute_rows');
     stoppedWhile[disputes ? T.CHANNEL : T.DISPUTE] += 1;
     assert.ok([0, 2].includes(disputes), '拒付明细整组写入或整组不写入');
+    const [{ raw, inserted, rolledBack }] = env.rows(`SELECT raw_count AS raw, inserted_count AS inserted, rolled_back_count AS rolledBack
+      FROM vcc_fin_op_import_records WHERE source_type = '${T.DISPUTE}'`);
+    assert.deepEqual([inserted, rolledBack], disputes ? [2, 0] : [0, raw], '已读取的行全部计为写入或回滚');
+    disputeRowsRead.add(raw);
     assert.deepEqual(['vcc_fin_op_effective_rows', 'vcc_fin_op_channel_dispute_matches', 'vcc_fin_op_channel_corrections'].map(env.count), [0, 0, 0]);
     assert.deepEqual(env.rows("SELECT name FROM temp.sqlite_master WHERE type = 'table'"), []);
     const retried = await importSheets(env, sheets);
     assert.deepEqual([retried.byType[T.DISPUTE].status, retried.byType[T.CHANNEL].insertedCount], [disputes ? 'all_skipped' : 'success', 1]);
   }
   assert.ok(stoppedWhile[T.DISPUTE] > 2 && stoppedWhile[T.CHANNEL] > 1, JSON.stringify(stoppedWhile));
+  assert.deepEqual([...disputeRowsRead].sort(), [0, 1, 2], '停在第几行就记录读取了几行');
 });
 
 test('幂等冲突的行不占用拒付：同批真正对应的通道行照常入库，与行序无关', async (t) => {
@@ -538,6 +556,20 @@ test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，
   assert.deepEqual(mixed.diagnostics[0].detailLines.map((line) => line.slice(0, 31)),
     ['第 2 行：BillDate“06/12/2026”分不清月和日', '第 6 行：BillDate“7/1/2026”分不清月和日（'].map((line) => line.slice(0, 31)));
   assert.match(mixed.diagnostics[0].detailLines[0], /第 4 行“06\/13\/2026”是月\/日\/年/);
+  // 分不清月日的行内容也不可靠：不再与同编号的行比对，同一行只算一次；其余行照常比对
+  const repeated = async (...rows) => (await inspectWorkbookImportPlan([writeSheets(env, [dispute(rows.map(([主对账ID, BillDate]) => disputeRow({ 主对账ID, BillDate })))])])).sources[0].diagnostics[0];
+  for (const rows of [[['R-1', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '2026-06-13']], [['R-2', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '2026-06-01']]]) {
+    const { message, detailLines } = await repeated(...rows);
+    assert.match(message, /拒付明细有 1 行不合规/);
+    assert.deepEqual(detailLines.map((line) => line.slice(0, 28)), ['第 3 行：BillDate“06/12/2026”分不清月和日'.slice(0, 28)]);
+  }
+  const conflicting = await repeated(['R-1', '06/13/2026'], ['R-1', '06/12/2026'], ['R-1', '06/14/2026']);
+  assert.match(conflicting.message, /拒付明细有 2 行不合规/);
+  assert.match(conflicting.detailLines[0], /^第 4 行：主对账ID“R-1”与 .* 第 2 行 相同，但主体、日期、币种或金额不一致/);
+  // 整张表都能按日/月/年读时没有分不清的行：同编号、日期不同仍然报冲突
+  const dayFirst = await repeated(['R-1', '12/06/2026'], ['R-1', '11/06/2026'], ['R-2', '10/06/2026']);
+  assert.match(dayFirst.message, /拒付明细有 1 行不合规/);
+  assert.match(dayFirst.detailLines[0], /^第 3 行：主对账ID“R-1”与 .* 第 2 行 相同，但主体、日期、币种或金额不一致/);
   for (const dates of [['12/06/2026', '13/06/2026'], ['06/13/2026', '06/30/2026'], ['06/12/2026', '2026-06-13'],
     ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 UTC']]) {
     assert.equal((await inspect(...dates)).status, 'ready', dates.join('、'));
@@ -607,7 +639,8 @@ test('读取拒付时取消：不入库、通道不执行、批次记为失败',
     onProgress: (progress) => { if (progress.sourceType === T.DISPUTE) cancelled = true; }
   }), { code: 'vcc-import-cancelled' });
   assert.deepEqual([env.count('vcc_fin_op_dispute_rows'), env.count('vcc_fin_op_effective_rows')], [0, 0]);
-  assert.deepEqual(env.rows('SELECT source_type, status FROM vcc_fin_op_import_records ORDER BY id'), [
-    { source_type: T.DISPUTE, status: 'failed_validation' }, { source_type: T.CHANNEL, status: 'failed_validation' }
+  assert.deepEqual(env.rows('SELECT source_type, status, raw_count, rolled_back_count FROM vcc_fin_op_import_records ORDER BY id'), [
+    { source_type: T.DISPUTE, status: 'failed_validation', raw_count: 1, rolled_back_count: 1 },
+    { source_type: T.CHANNEL, status: 'failed_validation', raw_count: 0, rolled_back_count: 0 }
   ]);
 });

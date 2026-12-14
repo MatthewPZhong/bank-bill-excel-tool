@@ -178,6 +178,26 @@ test('v3.2.29 名称识别：带空格的网银账单账户号命中文件名（
       assert.deepEqual(recognize(name), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' }, name);
     }
   }
+  // 月份、日期范围和期数的其他写法一样分不清：符号两侧有没有空格、全角半角、用什么符号都不影响；Sheet 名同样处理
+  const tails = [' 2 - 01 至 2 - 28', ' 2- 01', ' 2 -01', ' 2 . 1', ' 2－01', ' 2．1－2．28', ' 2／1', ' 2–28', ' 2—28', ' 2~3月', ' 2～3月', ' 2 ～ 3月',
+    ' 2至3月', ' 2到3月', ' 2、3月', ' 2_28', ' 2_1-2_28', ' 2季度', ' 2周流水', ' 2期', '2 - 01'];
+  // 后面是完整日期、带年份的月份、文字说明或重复下载的序号时，末尾的数字属于账号
+  const settled = [' 2 - 20261210', ' 2_20261210', ' 2 - 2026-12', ' 2 12月', ' 2 结单', ' 2-USD', ' 2(1)', ' 2 (1)', ' 2 - 副本'];
+  for (const items of [dated, [...dated].reverse()]) {
+    for (const spelled of ['EURwallet', 'EUR wallet']) {
+      for (const tail of [...tails, ...settled]) {
+        const name = `${spelled}${tail}`;
+        for (const source of [{ filePath: `/tmp/in/${name}.xlsx`, sheetNames: null }, { filePath: '/tmp/in/a.xlsx', sheetNames: [name] }]) {
+          const recognizeWith = (pairs, accounts) => recognizeBigAccountFromNameSources({
+            nameSources: buildBigAccountNameSources({ ...source, accountMappingByBankId: Object.fromEntries(pairs) }), maintainedBigAccounts: accounts, currencyCodes: CODES
+          });
+          const result = recognizeWith(items, [SINGLE, OTHER]);
+          assert.equal(result.reason ?? result.merchantId, tails.includes(tail) ? 'multiple-accounts' : SINGLE.merchantId, name);
+          assert.equal(recognizeWith([dated[1]], [SINGLE]).merchantId, SINGLE.merchantId, `${name}：没有较短的账号时不必确认`);
+        }
+      }
+    }
+  }
   // 清结算账号本身就写作「EURwallet 2」（大账号库里直接命中同一段文字），或较短的账号只在大账号库里：一样转确认页
   const LONG = { ...SINGLE, merchantId: 'EURwallet 2' };
   const SHORT = { ...SINGLE, merchantId: 'EURwallet' };

@@ -123,10 +123,16 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
         || EXCEL_ERROR_LITERALS.has(visibleName.toUpperCase());
       const rejectUnknownChannel = (field) => reject(field, `${field}为空，且通道名称“${visibleName}”不是有效的通道名称，无法确定使用哪一组币种和金额，未自动回填`);
 
+      // 匹配的拒付明细实际到账金额为负数时看不出方向，不从它取任何值：要补的是计算用的字段时过滤，只缺结算金额时留空。
+      const disputeReceived = dispute ? amountOf(dispute.receivedAmount, '金额') : null;
+      const negativeDispute = disputeReceived !== null && disputeReceived.startsWith('-');
+      const rejectNegativeDispute = (field, missing) => reject(field, `${missing}为空，匹配的拒付明细实际到账金额为负数（${disputeReceived}），无法判断方向，未自动回填`);
+
       if (partialOf('billdate')) return rejectUnreadable('billdate');
       if (isEmpty('billdate')) {
         if (unreadable('billdate')) return rejectUnreadable('billdate');
         if (channelUnknown) return rejectUnknownChannel('billdate');
+        if (negativeDispute) return rejectNegativeDispute('billdate', 'billdate');
         if (!dispute && unreadable('账单日期')) return rejectUnreadable('账单日期');
         const billDate = dispute ? dispute.billDate : normalizeDate(valueOf('账单日期'), { strict: true });
         if (!billDate) return reject('billdate', 'billdate为空，且本行账单日期无法解析为具体日期，无法自动回填');
@@ -159,9 +165,7 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
         if (sourceCurrency === null || sourceReceived === null) {
           return reject(field, `${missing}为空，且${origin}币种或金额为空或不合规，无法自动回填`);
         }
-        if (dispute && sourceReceived.startsWith('-')) {
-          return reject(field, `${missing}为空，匹配的拒付明细实际到账金额为负数（${sourceReceived}），无法判断方向，未自动回填`);
-        }
+        if (negativeDispute) return rejectNegativeDispute(field, missing);
         // 只缺一个时，已有的那个必须与来源一致，避免拼出错误的“币种＋金额”。
         if (!currencyEmpty && currencyOf(valueOf('结算币种'), '币种') !== sourceCurrency) {
           return reject(field, `实际到账金额为空，已有结算币种“${text(valueOf('结算币种'))}”与${origin}币种“${sourceCurrencyRaw}”不一致，未自动回填`);
@@ -177,7 +181,7 @@ function createChannelPreprocessor({ targetMonth, findDispute }) {
         }
       }
       // 结算金额不参与计算：只在币种与到账金额都与拒付明细一致时补，对不上就留空。
-      if (dispute && !channelUnknown && isEmpty('结算金额')
+      if (dispute && !negativeDispute && !channelUnknown && isEmpty('结算金额')
           && currencyOf(valueOf('结算币种'), '币种') === dispute.settlementCurrency
           && amountOf(valueOf('实际到账金额'), '金额') === dispute.receivedAmount) {
         fill('结算金额', dispute.settlementAmount, VALUE_SOURCES.disputeSettlement);

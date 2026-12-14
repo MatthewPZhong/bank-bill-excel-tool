@@ -5,7 +5,8 @@
 //   3. 结果文件只有数量、耗时、内存和摘要，不含文件名、路径、主体和单元格内容
 //   4. 跑完没有残留临时文件；结果文件已存在时拒绝覆盖
 //   5. 原表打不开时照样写出结果文件，出错说明只显示在窗口里，不写进结果文件
-//   6. 指定旧版本源码目录时，用它再跑预检和正式导入并逐项核对（这里以本仓库自己充当旧版本）
+//   6. 指定旧版本源码目录时，用它再跑预检和正式导入并逐项核对。这里以本仓库自己充当旧版本，只验证对照流程能跑通，
+//      不能证明业务结果与旧版本一致；与旧版本的实际对照由验收时指定旧版本源码目录完成（见 backlog B275）
 //      文件夹里没有拒付明细时，按「本月无拒付明细」导入通道明细
 //   7. 拖进窗口的是原表文件、几个文件或不存在的路径时，分别使用所在文件夹、给出中文提示
 //
@@ -104,8 +105,8 @@ function run() {
         needed <= threads ? [['completed', FILE_COUNT * (ROWS + 1), true, [needed]]] : [],
         needed <= threads ? `${needed} 线程预检取得额度，计划与原来的方式一致` : `核心数不足时不运行 ${needed} 线程档`);
     }
-    check(result.comparison.map((item) => [item.action, item.verdict]), [['inspect', 'PASS'], ['import', 'PASS']], '与旧版本对照：预检计划与业务表逐项核对');
-    check([result.comparisonFinished, text.includes('接下来用旧版本核对')], [true, true], '与旧版本对照之前先写一次结果');
+    check(result.comparison.map((item) => [item.action, item.verdict]), [['inspect', 'PASS'], ['import', 'PASS']], '对照流程：用指定的源码目录再跑预检与正式导入，逐项核对后给出结论');
+    check([result.comparisonFinished, text.includes('接下来用旧版本核对')], [true, true], '对照之前先写一次结果');
     check(['机密通道一.xlsx', `共 ${FILE_COUNT} 个文件`, '分阶段：', '核对拒付明细'].filter((word) => !text.includes(word)), [], '窗口里列出文件名、文件数和各步骤耗时');
     const importRows = result.reports.filter((item) => item.action === 'import').map((item) => item.rows);
     check(importRows, importRows.map(() => FILE_COUNT * ROWS), '正式导入处理了通道、拒付和充值的全部行');

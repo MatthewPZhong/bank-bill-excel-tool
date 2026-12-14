@@ -154,11 +154,11 @@ function cellHasText(body, type, sharedStrings) {
 }
 
 // 取值为空的单元格是否为“没有计算结果的公式”：有 <f>，且没有 <v>，或非文本公式的 <v> 为空。
-//   t="str" 的空 <v> 是公式确实算出的空串（Excel 里也显示空白），按空单元格处理。仅在读取要求取类型、且取值为空时调用。
+//   t="str" 的空 <v> 是公式确实算出的空串（Excel 里也显示空白），写成 <v></v> 或 <v/> 都按空单元格处理。仅在读取要求取类型、且取值为空时调用。
 const UNCACHED_FORMULA_CELL_TYPE = 'formula-uncached';
 function isUncachedFormula(body, type) {
   if (!/<f[\s/>]/.test(body)) return false;
-  return type !== 'str' || lastCollectedText(body, false) === null;
+  return type !== 'str' || !/<v[\s/>]/.test(body);
 }
 
 // 内联文本分成多段（局部加粗、变色，或带注音）时，cellValueFromBody 只取最后一段。已入库明细的内容哈希按这个取值计算，

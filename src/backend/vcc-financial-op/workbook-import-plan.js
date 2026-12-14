@@ -413,7 +413,7 @@ function createProblemList() {
 // 再读一遍拒付明细，直接使用 workbook 已载入的共享字符串，因此要在 workbook 关闭之前关闭。读取器在第一次用到时才打开。
 //   check(source) 把这张表自己能判断的结果写进 disputeEvidence。同一主对账ID 是否还出现在别的表或别的文件里，
 //   几个线程同时检查时互相看不到：只带出合规行的键与内容哈希，由 settleDisputeSources 统一比对。
-//   order 为该行在表内的读取次序，比对后按它排回原来的先后。
+//   order 为该行在表内的读取次序，比对后按它排回原来的先后。月日分不清的行内容不可靠，已单独列为问题，不参与比对。
 function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancelToken, useful, metrics, readerBudgets }) {
   const { openWorkbookSheets, streamDetailRows } = require('./workbook-reader');
   const { mapDisputeRow } = require('./dispute-rows');
@@ -428,6 +428,7 @@ function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancel
     const rowProblems = createProblemList();
     const sheetProblems = createProblemList();
     const ambiguousDates = [];
+    const reportRows = () => onProgress?.({ phase: 'preflight', stage: 'disputes', fileName: file.fileName, sheetName: source.sheetName, rows: rowCount });
     let monthFirst = null;
     let rowCount = 0;
     await streamDetailRows(file.filePath, SOURCE_TYPES.DISPUTE, {
@@ -442,7 +443,7 @@ function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancel
         rowCount += 1;
         if (rowCount % 10000 === 0) {
           metrics?.sampleMemory();
-          onProgress?.({ phase: 'preflight', stage: 'disputes', fileName: file.fileName, sheetName: source.sheetName, rows: rowCount });
+          reportRows();
         }
         const row = mapDisputeRow({ values, keyCellType, cellTypeOf, sheetName: source.sheetName, sourceRow: rowR });
         const billDate = cellText(values[indexes.BillDate], cellTypeOf('BillDate'));
@@ -456,6 +457,7 @@ function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancel
         rows.push({ order: rowCount, rowR, mainReconId: row.mainReconId, contentHash: row.contentHash });
       }
     });
+    reportRows();
     if (rowCount === 0) {
       sheetProblems.add({ line: `第 ${source.headerRow} 行：表头下没有数据行；当月确实没有拒付时，请不要选择该文件，并在预检弹窗勾选「本月无拒付明细」` });
     }
@@ -464,7 +466,9 @@ function createDisputeChecker({ file, workbook, onProgress, shouldCancel, cancel
         sheetProblems.add({ line: `第 ${item.rowR} 行：BillDate“${item.billDate}”分不清月和日（第 ${monthFirst.rowR} 行“${monthFirst.billDate}”是月/日/年），请把该列改为 2026-06-12 这类写法` });
       }
     }
-    source.disputeEvidence = { rowCount, rows, rowProblems: rowProblems.result(), sheetProblems: sheetProblems.result() };
+    const ambiguousRows = new Set(monthFirst ? ambiguousDates.map((item) => item.rowR) : []);
+    source.disputeEvidence = { rowCount, rows: rows.filter((row) => !ambiguousRows.has(row.rowR)),
+      rowProblems: rowProblems.result(), sheetProblems: sheetProblems.result() };
   }
 
   return Object.freeze({
@@ -540,13 +544,18 @@ function publicImportPlan(plan) {
     sources: plan.sources.map(({ entryPath: _entryPath, ...source }) => source) };
 }
 
+// 已取消的人工参数只允许不传或为空（null、[]、{}）；带内容、或根本不是列表 / 对象的一律拒绝，避免调用方以为已经生效。
+function isBlankRetiredField(value) {
+  return value == null || (typeof value === 'object' && Object.keys(value).length === 0);
+}
+
 function resolveImportPlan(plan, request = {}) {
   if (!plan || request.planId !== plan.planId) throw planError('vcc-import-plan-stale', '导入计划已失效，请重新预检');
   if (plan.targetMonth && request.targetMonth !== undefined && request.targetMonth !== plan.targetMonth) {
     throw planError('vcc-import-plan-stale', '导入账期与预检账期不一致，请重新预检');
   }
   // 通道主体与空值由拒付明细匹配和自动回填确定，不再接受人工填写。
-  if (Object.keys(request.subjectBySourceId || {}).length > 0 || (request.channelCorrections || []).length > 0) {
+  if (!isBlankRetiredField(request.subjectBySourceId) || !isBlankRetiredField(request.channelCorrections)) {
     throw planError('vcc-import-plan-invalid', '通道明细的主体与空值由软件自动回填，不接受人工填写');
   }
   if (!Array.isArray(request.excludedSheetIds)) {

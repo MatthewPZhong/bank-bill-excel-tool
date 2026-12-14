@@ -97,6 +97,23 @@ test('来源为空、不合规或拒付金额为负时不补', () => {
   assert.match(run({ 主对账id: 'X', billdate: '', 账单日期: '2026-06' }).problem.message, /账单日期无法解析为具体日期/);
 });
 
+test('匹配的拒付实际到账金额为负数时不从它取任何值：缺计算字段的行过滤，只缺结算金额的留空、照常计算', () => {
+  const dispute = { ...DISPUTE, settlementAmount: '-12', receivedAmount: '-10' };
+  const at = (overrides) => run({ 实际到账金额: '-10', ...overrides }, { dispute });
+  for (const overrides of [{ billdate: '' }, { billdate: '', 结算金额: '' }, { billdate: '', 结算币种: '', 实际到账金额: '' },
+    { 结算币种: '' }, { 实际到账金额: '' }]) {
+    const row = at(overrides);
+    assert.match(String(row.problem?.message), /为空，匹配的拒付明细实际到账金额为负数（-10），无法判断方向，未自动回填/, JSON.stringify(overrides));
+    assert.deepEqual([row.backfills.length, row.values === row.sourceValues], [0, true], '不留半截回填');
+  }
+  const settlementOnly = at({ 结算金额: '' });
+  assert.deepEqual([settlementOnly.problem, settlementOnly.backfills.length, settlementOnly.at('结算金额')], [null, 0, '']);
+  // 字段完整，或本行不用结算列、不需要补值时，与拒付金额的正负无关
+  for (const overrides of [{}, { 通道名称: 'CITI', billdate: '' }, { billdate: '2026-07-01', 结算币种: '' }]) {
+    assert.deepEqual([at(overrides).problem, at(overrides).backfills.length], [null, 0], JSON.stringify(overrides));
+  }
+});
+
 test('有值但格式不对不自动改，由行映射过滤', () => {
   for (const overrides of [{ billdate: '日期' }, { 结算币种: 'usd' }, { 实际到账金额: 'abc' }]) {
     const row = run(overrides);

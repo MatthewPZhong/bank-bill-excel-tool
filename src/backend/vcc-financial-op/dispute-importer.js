@@ -18,10 +18,10 @@ const {
 const LABEL = SOURCE_LABELS[SOURCE_TYPES.DISPUTE];
 const MAX_MESSAGE_ROWS = 20;
 
+// 读到的行依次放进 rows：中途失败时，调用方仍知道已经读取了多少行。
 async function readDisputeRows({
-  files, targetMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
+  rows, files, targetMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
 }) {
-  const rows = [];
   const openingToken = createOpeningToken({ shouldCancel, checkMemory });
   for (const file of files) {
     throwIfCancelled(shouldCancel);
@@ -46,7 +46,8 @@ async function readDisputeRows({
               ...mapDisputeRow({
                 values, keyCellType, cellTypeOf, sheetName, sourceRow: rowR, sourceFile: file.fileName || sourceFile
               }),
-              importSourceId: Number(file.importSourceId)
+              importSourceId: Number(file.importSourceId),
+              targetMonth
             });
           },
           onProgress: (progress) => {
@@ -79,7 +80,6 @@ async function readDisputeRows({
   throwIfCancelled(shouldCancel);
   // 最后一次检查内存：之后写正式表，不再因内存中止。
   if (checkMemory) checkMemory();
-  return rows.map((row) => ({ ...row, targetMonth }));
 }
 
 // 逐行定处置：不合规 → 异常；同键同内容 → 跳过；同键不同内容（库内或同批）→ 冲突，保留旧行。
@@ -209,11 +209,11 @@ async function importDisputeGroup({
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) throw new Error(`导入账期格式无效：${targetMonth}`);
   if (!Array.isArray(files) || files.length === 0) throw new Error('逻辑原表至少需要一个文件');
-  let rows;
+  const rows = [];
   let failure = null;
   try {
-    rows = await readDisputeRows({
-      files, targetMonth: normalizedMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
+    await readDisputeRows({
+      rows, files, targetMonth: normalizedMonth, recordId, onProgress, shouldCancel, readerBudgets, checkMemory, metrics
     });
   } catch (error) { failure = error; }
   if (!failure && typeof onProgress === 'function') {
@@ -223,7 +223,10 @@ async function importDisputeGroup({
   try {
     if (failure) {
       repository.addFileFailureAnomaly(db, recordId, { ...sourceIdentityFromError(failure), message: failure.message });
-      repository.finishImportRecord(db, recordId, { status: 'failed_validation', errorMessage: failure.message });
+      // 没有读完就不逐行判定：已读取的行全部计为回滚。
+      repository.finishImportRecord(db, recordId, {
+        status: 'failed_validation', rawCount: rows.length, rolledBackCount: rows.length, errorMessage: failure.message
+      });
     } else {
       measureStageSync(metrics, 'write', () => writeDisputeRows(db, { recordId, targetMonth: normalizedMonth, rows }));
     }

@@ -56,8 +56,14 @@ test('不再接受人工主体与补录：非空参数直接拒绝', async (t) =
   assert.equal(Object.hasOwn(plan.sources[0], 'channelCorrectionCandidates'), false);
   const request = { planId: plan.planId, targetMonth: MONTH, excludedSheetIds: [] };
   const [{ sourceId }] = plan.sources;
-  assert.throws(() => resolveImportPlan(plan, { ...request, subjectBySourceId: { [sourceId]: 'PPUK' } }), { code: 'vcc-import-plan-invalid' });
-  assert.throws(() => resolveImportPlan(plan, { ...request,
-    channelCorrections: [{ sourceId, sourceRow: 3, fields: { 交易金额: '1' } }] }), { code: 'vcc-import-plan-invalid' });
+  for (const [field, values] of Object.entries({
+    subjectBySourceId: [{ [sourceId]: 'PPUK' }, ['PPUK'], 'PPUK', 1, true],
+    channelCorrections: [[{ sourceId, sourceRow: 3, fields: { 交易金额: '1' } }], { [sourceId]: { billdate: '2026-06-11' } }, '2026-06-11', 1, true]
+  })) {
+    for (const value of values) {
+      assert.throws(() => resolveImportPlan(plan, { ...request, [field]: value }), { code: 'vcc-import-plan-invalid' }, `${field} ${JSON.stringify(value)}`);
+    }
+    for (const blank of [undefined, null, [], {}]) assert.equal(resolveImportPlan(plan, { ...request, [field]: blank }).length, 1);
+  }
   assert.equal(resolveImportPlan(plan, request).length, 1);
 });
