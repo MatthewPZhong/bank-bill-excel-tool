@@ -190,10 +190,12 @@ async function writeExpectedSheet(session, expected, descriptor) {
     outlineLevel: column.outlineLevel, style: clone(column.style) }));
   sheet.autoFilter = clone(source.autoFilter);
   for (const range of canonicalMergeRanges(source)) sheet.mergeCells(range);
+  // ExcelJS 4.4.0 的 columnCount 每次读取都遍历全部行；源 Sheet 此时已定型，按表只取一次。
+  const columnCount = source.columnCount;
   for (let rowNumber = 1; rowNumber <= source.rowCount; rowNumber += 1) {
     const original = source.getRow(rowNumber), row = sheet.getRow(rowNumber);
     row.height = original.height; row.hidden = original.hidden; row.outlineLevel = original.outlineLevel;
-    for (let column = 1; column <= source.columnCount; column += 1) {
+    for (let column = 1; column <= columnCount; column += 1) {
       const originalCell = original.getCell(column), target = row.getCell(column);
       // 合并从格不得再次写入主格值，否则会覆盖完整主体身份或分类。
       if (!originalCell.isMerged || originalCell.master.address === originalCell.address) {

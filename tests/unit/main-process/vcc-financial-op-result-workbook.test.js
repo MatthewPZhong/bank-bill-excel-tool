@@ -387,3 +387,33 @@ test('Pending 模板版本字节与 SHA-256 不一致时拒绝写出，不生成
   );
   assert.equal(fs.existsSync(data.outputPath), false);
 });
+
+test('写出与正式回读按表只取一次列数：Pending 汇总行增多不增加 columnCount 读取次数', async (t) => {
+  // ExcelJS 4.4.0 的 Worksheet#columnCount 每次读取都遍历全部行；放在逐行、逐格的循环条件里会随行数平方增长。
+  const Worksheet = require('exceljs/lib/doc/worksheet');
+  const descriptor = Object.getOwnPropertyDescriptor(Worksheet.prototype, 'columnCount');
+  let reads = 0;
+  Object.defineProperty(Worksheet.prototype, 'columnCount', {
+    ...descriptor, get() { reads += 1; return descriptor.get.call(this); }
+  });
+  t.after(() => Object.defineProperty(Worksheet.prototype, 'columnCount', descriptor));
+  const measure = async (extraSummaryRows) => {
+    const data = fixture(t);
+    const insert = data.db.prepare('INSERT INTO vcc_fin_op_pending_summary_rows(run_id,subject,channel_name,currency_mismatch,flow_currency,pending_currency,recon_type,flow_amount,pending_amount) VALUES(?,?,?,?,?,?,?,?,?)');
+    for (let index = 0; index < extraSummaryRows; index += 1) {
+      insert.run(data.runId, 'A主体', `EXTRA-${String(index).padStart(3, '0')}`, 0, 'USD', 'USD', 'VCC_clearing_credit', '1', '0');
+    }
+    reads = 0;
+    const result = await runWriter(data);
+    assert.ok(result.validation.sha256, '须经过正式回读校验');
+    const book = new ExcelJS.Workbook(); await book.xlsx.readFile(data.outputPath);
+    return { reads, pendingRows: book.worksheets[2].rowCount, sheetCount: result.sheetCount };
+  };
+  const small = await measure(0), large = await measure(60);
+  assert.ok(large.pendingRows >= small.pendingRows + 60, `样本须真的多出汇总行（${small.pendingRows} → ${large.pendingRows}）`);
+  // 上限按 Sheet 数给（模板核对、写出、回读各取若干次）；放在循环条件里时 60 余行 × 14 列就是上千次。
+  for (const sample of [small, large]) {
+    assert.ok(sample.reads <= sample.sheetCount * 8,
+      `列数读取次数只与 Sheet 数有关（${sample.pendingRows} 行时实际 ${sample.reads} 次 / ${sample.sheetCount} 张表）`);
+  }
+});

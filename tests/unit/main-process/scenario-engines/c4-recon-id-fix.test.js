@@ -245,6 +245,8 @@ test.describe('findBestAmountSubset — 性能护栏（spec.md F5-D5）', () => 
     let warnCount = 0;
     let warnPayload = null;
     logger.appendModuleLog = (payload) => {
+      // v3.2.29：本样本同时触及访问上限，另有一条「提前结束」日志（见下方「搜索截断可观测」），此处只数性能护栏
+      if (payload && /提前结束/.test(String(payload.message || ''))) return;
       if (payload && (payload.level === 'warning' || payload.level === 'warn')) {
         warnCount++;
         warnPayload = payload;
@@ -262,6 +264,267 @@ test.describe('findBestAmountSubset — 性能护栏（spec.md F5-D5）', () => 
     } finally {
       logger.appendModuleLog = originalAppend;
     }
+  });
+});
+
+// ========================================================================
+// v3.2.29 — 搜索截断可观测（🔴 资金红线·只告警，不改配对）
+//   池子大于 25 笔时最多选 8 笔，另有 500 万次访问上限；到上限后函数返回「截断前见到的最好一组」。
+//   反例：30 笔 1 元 + 2 笔 4 元凑 8 元，全局最优是两笔 4 元（笔数最少），默认上限下选到 1+1+1+1+4。
+//   本版不改这个结果，只把「搜索没跑完」透出给调用方、日志与运行告警；处置口径见 backlog B288。
+// ========================================================================
+
+const TRUNCATION_CENTS = [...Array(30).fill(100), 400, 400];
+
+test.describe('findBestAmountSubset — 搜索截断可观测（v3.2.29）', () => {
+  test('默认上限下截断：report.aborted=true，返回组合与原行为相同（1+1+1+1+4）', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', { silent: true, report });
+    assert.equal(report.aborted, true);
+    assert.equal(report.visits, 5000000);
+    assert.deepEqual(rows.map((r) => r._rowIdx), ['opp_0', 'opp_1', 'opp_2', 'opp_3', 'opp_30']);
+  });
+
+  test('放宽上限后搜索跑完：report.aborted=false，选中两笔 4 元', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', {
+      silent: true, report, hardCeiling: 20000000
+    });
+    assert.equal(report.aborted, false);
+    assert.ok(report.visits > 5000000 && report.visits <= 20000000);
+    assert.deepEqual(rows.map((r) => r._rowIdx), ['opp_30', 'opp_31']);
+  });
+
+  test('找到任何组合之前就截断：返回 null 且 report.aborted=true（不能当作已证明无解）', () => {
+    const report = {};
+    const rows = findBestAmountSubset(makeCandidates([100, 200, 300, 400]), 700, '2026-05-22', {
+      silent: true, report, hardCeiling: 2
+    });
+    assert.equal(rows, null);
+    assert.equal(report.aborted, true);
+    assert.equal(report.visits, 2, 'visits 是实际完成的访问次数');
+    // 上限不是正整数时，visits 仍是完成的访问次数（整数、不为负）
+    for (const hardCeiling of [-1, 0, 1.5]) {
+      const odd = {};
+      findBestAmountSubset(makeCandidates([100, 200, 300, 400]), 700, '2026-05-22', { silent: true, report: odd, hardCeiling });
+      assert.equal(odd.aborted, true);
+      assert.ok(Number.isInteger(odd.visits) && odd.visits >= 0, `hardCeiling=${hardCeiling} → visits=${odd.visits}`);
+    }
+    // 同一输入不设上限时有解
+    assert.ok(findBestAmountSubset(makeCandidates([100, 200, 300, 400]), 700, '2026-05-22', { silent: true }));
+  });
+
+  test('未截断与提前返回的输入：report.aborted=false；不传 report 时返回值不变', () => {
+    const report = { aborted: true, visits: 99 };
+    const cands = makeCandidates([100, 200, 300]);
+    const rows = findBestAmountSubset(cands, 300, '2026-05-22', { report });
+    assert.equal(report.aborted, false);
+    assert.deepEqual(rows, findBestAmountSubset(cands, 300, '2026-05-22'));
+    const early = { aborted: true, visits: 99 };
+    assert.equal(findBestAmountSubset(makeCandidates([100]), 100, '2026-05-22', { report: early }), null);
+    assert.deepEqual(early, { aborted: false, visits: 0 });
+    // options 显式传 null、候选不足：与原行为一样返回 null，不因读取 report 抛错
+    assert.equal(findBestAmountSubset([], 100, '2026-05-22', null), null);
+  });
+
+  test('截断且未 silent 时写一条 warning 日志（含候选数、上限与是否已有组合）', () => {
+    const logger = require('../../../../src/backend/logger');
+    const originalAppend = logger.appendModuleLog;
+    const truncated = [];
+    logger.appendModuleLog = (payload) => {
+      if (payload && /提前结束/.test(String(payload.message || ''))) truncated.push(payload);
+    };
+    try {
+      findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22');
+      findBestAmountSubset(makeCandidates(TRUNCATION_CENTS), 800, '2026-05-22', { silent: true });
+      findBestAmountSubset(makeCandidates([100, 200, 300]), 300, '2026-05-22');
+    } finally {
+      logger.appendModuleLog = originalAppend;
+    }
+    assert.equal(truncated.length, 1, '只有截断且未 silent 的那次写日志');
+    assert.equal(truncated[0].level, 'warning');
+    const details = truncated[0].details.join(' ');
+    assert.match(details, /candidates=32/);
+    assert.match(details, /hardCeiling=5000000/);
+    assert.match(details, /foundSubset=true/);
+  });
+});
+
+test.describe('runReconIdFix — 池子搜索截断时追加 subset-search-truncated 告警（v3.2.29）', () => {
+  const { runReconIdFix } = require('../../../../src/main-process/recon-id-fix-engine');
+  const { BUSINESS_BILL_FIELDS, OPPONENT_BILL_FIELDS } = require('../../../../src/constants/recon-id-fix-fields');
+  const { GATEWAY_BILL_FIELDS, CHANNEL_BILL_FIELDS } = require('../../../../src/constants/gateway-bill-recon-fields');
+  const makeRow = (fields, overrides) => {
+    const row = {};
+    fields.forEach((f) => { row[f] = ''; });
+    return Object.assign(row, { BillDate: '2026-04-09', BillType: 'biz', BizType: 'X' }, overrides);
+  };
+  // 金额单位为元：30 笔 1 元 + 2 笔 4 元（下标 30、31）
+  const manySide = (fields, prefix) => TRUNCATION_CENTS.map((cents, i) => makeRow(fields, {
+    OrderId: `${prefix}${i}`, Amount: cents / 100, reconId: `RID-${prefix}${i}`
+  }));
+  const scenarioOf = (matchRules, output) => ({
+    id: 1, category: 'recon-id-fix', name: '池子截断', priority: 0, enabled: true,
+    config: {
+      matchRules,
+      billTypes: [
+        { seq: 1, side: 'main', conditions: [{ field: 'BillType', op: '等于', value: 'biz' }] },
+        { seq: 2, side: 'opp', conditions: [{ field: 'BillType', op: '等于', value: 'biz' }] }
+      ],
+      reconGroups: [{
+        leftTypeSeq: 1, rightTypeSeq: 2,
+        fieldPairs: [{ leftField: 'Amount', rightField: 'Amount', locked: true }, { leftField: 'BizType', rightField: 'BizType' }]
+      }],
+      output
+    }
+  });
+  const ONE_TO_MANY = [{ oneToOne: true, oneToMany: true, manyToOne: false },
+    { mode: 'opp', subBizType: { mode: 'manualOpp', oppValue: 'SBT' } }];
+  const MANY_TO_ONE = [{ oneToOne: true, oneToMany: false, manyToOne: true },
+    { mode: 'main', subBizType: { mode: 'manualMain', mainValue: 'SBT' } }];
+  const truncatedWarnings = (result) => (result.warnings || []).filter((w) => w.code === 'subset-search-truncated');
+  // 日志走真实 logger 会落盘，这里换成空实现
+  const withSilentLogger = (fn) => {
+    const logger = require('../../../../src/backend/logger');
+    const originalAppend = logger.appendModuleLog;
+    logger.appendModuleLog = () => {};
+    try { return fn(); } finally { logger.appendModuleLog = originalAppend; }
+  };
+  const sumOf = (rows) => Math.round(rows.reduce((sum, row) => sum + Number(row.Amount) * 100, 0));
+  const idsOf = (prefix, indexes) => indexes.map((i) => `${prefix}${i}`);
+  const REST = [...Array(32).keys()].filter((i) => ![0, 1, 2, 3, 30].includes(i)); // 未被选中的 27 笔，按原序
+
+  test('一对多：告警指向发起配对的主单；选中、锁定与未匹配行都和原行为相同', () => {
+    const result = withSilentLogger(() => runReconIdFix(scenarioOf(...ONE_TO_MANY), {
+      reconResult: [],
+      businessBills: [makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M', Amount: 8, reconId: 'RID-M' })],
+      opponentBills: manySide(OPPONENT_BILL_FIELDS, 'S')
+    }));
+    // 选中的 5 笔：身份、顺序、逐笔金额、Type、Reference
+    assert.deepEqual(result.fixedRows.map((r) => r.OrderId), idsOf('S', [0, 1, 2, 3, 30]));
+    assert.deepEqual(result.fixedRows.map((r) => r.Amount), [1, 1, 1, 1, 4]);
+    assert.equal(sumOf(result.fixedRows), 800);
+    result.fixedRows.forEach((r) => { assert.equal(r.Type, 0); assert.equal(r.Reference, 'RID-M'); });
+    // 未匹配：只有没被选中的 27 笔对手单，按原序；主单与已选中的 5 笔不在其中（已锁定）
+    assert.deepEqual(result.unmatchedRows.map((r) => `${r.单据来源}:${r.OrderId}`), idsOf('从:S', REST));
+    assert.equal(sumOf(result.unmatchedRows), 3000);
+    assert.equal(result.stats.fixedRowCount + result.stats.unmatchedRowCount, 32, '对手单 32 笔全部有去向且不重复');
+    const warnings = truncatedWarnings(result);
+    assert.equal(warnings.length, 1);
+    assert.equal(result.warnings.length, 1, '没有其他告警');
+    assert.equal(warnings[0].sourceSide, 'main');
+    assert.equal(warnings[0].sourceRowOrderId, 'M');
+    assert.equal(warnings[0].sourceRowIdx, 'main_0');
+    assert.equal(warnings[0].step, 'step3.1');
+    assert.equal(warnings[0].message,
+      '一对多配对（主单 M，该侧第 1 条数据行，同日）的候选有 32 笔，组合搜索达到上限提前结束：本次选中的 5 笔未必是最优组合，请人工复核');
+  });
+
+  test('多对一：告警指向发起配对的对手单；选中、锁定与未匹配行都和原行为相同', () => {
+    const result = withSilentLogger(() => runReconIdFix(scenarioOf(...MANY_TO_ONE), {
+      reconResult: [],
+      businessBills: manySide(BUSINESS_BILL_FIELDS, 'M'),
+      opponentBills: [makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S', Amount: 8, reconId: 'RID-S' })]
+    }));
+    assert.deepEqual(result.fixedRows.map((r) => r.OrderId), idsOf('M', [0, 1, 2, 3, 30]));
+    assert.deepEqual(result.fixedRows.map((r) => r.Amount), [1, 1, 1, 1, 4]);
+    result.fixedRows.forEach((r) => { assert.equal(r.Type, 2); assert.equal(r.Reference, 'RID-S'); });
+    assert.deepEqual(result.unmatchedRows.map((r) => `${r.单据来源}:${r.OrderId}`), idsOf('主:M', REST));
+    assert.equal(sumOf(result.unmatchedRows), 3000);
+    const warnings = truncatedWarnings(result);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].sourceSide, 'opp');
+    assert.equal(warnings[0].sourceRowOrderId, 'S');
+    assert.equal(warnings[0].step, "step3'.1");
+    assert.match(warnings[0].message, /^多对一配对（对手单 S，该侧第 1 条数据行，同日）的候选有 32 笔.*选中的 5 笔未必是最优组合/);
+  });
+
+  test('截断后选中的行已锁定：第二笔主单不能再用它们，对手单每笔只有一个去向', () => {
+    const result = withSilentLogger(() => runReconIdFix(scenarioOf(...ONE_TO_MANY), {
+      reconResult: [],
+      businessBills: [
+        makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M1', Amount: 8, reconId: 'RID-M1' }),
+        makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M2', Amount: 8, reconId: 'RID-M2' })
+      ],
+      opponentBills: manySide(OPPONENT_BILL_FIELDS, 'S')
+    }));
+    const byReference = (reference) => result.fixedRows.filter((r) => r.Reference === reference);
+    assert.deepEqual(byReference('RID-M1').map((r) => r.OrderId), idsOf('S', [0, 1, 2, 3, 30]));
+    assert.equal(sumOf(byReference('RID-M1')), 800);
+    assert.equal(sumOf(byReference('RID-M2')), 800, '第二笔主单用剩下的行另凑 8 元');
+    const fixedIds = result.fixedRows.map((r) => r.OrderId);
+    const unmatchedOppIds = result.unmatchedRows.filter((r) => r.单据来源 === '从').map((r) => r.OrderId);
+    assert.equal(new Set(fixedIds).size, fixedIds.length, '同一笔对手单不会被两笔主单各用一次');
+    assert.deepEqual([...fixedIds, ...unmatchedOppIds].sort(), idsOf('S', [...Array(32).keys()]).sort(),
+      '32 笔对手单不重不漏：要么被选中，要么未匹配');
+    assert.equal(result.unmatchedRows.filter((r) => r.单据来源 === '主').length, 0);
+  });
+
+  test('截断时还没找到组合：不锁定任何行，两步各告警一次，全部进未匹配', () => {
+    // 35 笔 1 元凑 7.5 元：不存在金额相等的组合，但 35 选 8 的搜索空间超过访问上限
+    const result = withSilentLogger(() => runReconIdFix(scenarioOf(...ONE_TO_MANY), {
+      reconResult: [],
+      businessBills: [makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M', Amount: 7.5, reconId: 'RID-M' })],
+      opponentBills: Array.from({ length: 35 }, (_unused, i) => makeRow(OPPONENT_BILL_FIELDS, {
+        OrderId: `S${i}`, Amount: 1, reconId: `RID-S${i}`
+      }))
+    }));
+    assert.equal(result.fixedRows.length, 0);
+    assert.equal(result.unmatchedRows.length, 36, '1 笔主单 + 35 笔对手单都未匹配');
+    const warnings = truncatedWarnings(result);
+    assert.deepEqual(warnings.map((w) => w.step), ['step3.1', 'step3.2']);
+    assert.match(warnings[0].message, /同日）的候选有 35 笔.*未找到金额相等的组合，但不能确定不存在/);
+    assert.match(warnings[1].message, /放宽日期）的候选有 35 笔.*未找到金额相等的组合，但不能确定不存在/);
+  });
+
+  test('网关子模式多对一：发起配对的是渠道账单，单号取 channelOrderNo（渠道账单没有 OrderId 列）', () => {
+    const gatewayRow = (overrides) => {
+      const row = {};
+      GATEWAY_BILL_FIELDS.forEach((f) => { row[f] = ''; });
+      return Object.assign(row, { BillDate: '2026-04-09', BillType: 'gw' }, overrides);
+    };
+    const channelRow = (overrides) => {
+      const row = {};
+      CHANNEL_BILL_FIELDS.forEach((f) => { row[f] = ''; });
+      return Object.assign(row, { createTime: '2026-04-09', channelName: 'ch' }, overrides);
+    };
+    const result = withSilentLogger(() => runReconIdFix({
+      id: 1, category: 'gateway-recon-id-fix', name: '网关池子截断', priority: 0, enabled: true,
+      config: {
+        matchRules: { oneToOne: false, oneToMany: false, manyToOne: true },
+        billTypes: [
+          { seq: 1, side: 'main', conditions: [{ field: 'BillType', op: '等于', value: 'gw' }] },
+          { seq: 2, side: 'opp', conditions: [{ field: 'channelName', op: '等于', value: 'ch' }] }
+        ],
+        reconGroups: [{ leftTypeSeq: 1, rightTypeSeq: 2, fieldPairs: [{ leftField: 'Amount', rightField: 'receiveAmount', locked: true }] }],
+        output: { mode: 'opp', commonId: { source: 'main', suffix: '' } }
+      }
+    }, {
+      reconResult: [],
+      businessBills: TRUNCATION_CENTS.map((cents, i) => gatewayRow({
+        OrderId: `GW${i}`, Amount: cents / 100, reconciliationId: `GW-RECON-${i}`
+      })),
+      opponentBills: [channelRow({ receiveAmount: 8, requestAmount: 8, channelOrderNo: 'CH0', reconciliationId: 'CH-RECON-0' })]
+    }));
+    assert.deepEqual(result.fixedRows.map((r) => r.OrderId), idsOf('GW', [0, 1, 2, 3, 30]));
+    const warnings = truncatedWarnings(result);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].sourceSide, 'opp');
+    assert.equal(warnings[0].sourceRowOrderId, 'CH0');
+    assert.match(warnings[0].message, /^多对一配对（对手单 CH0，该侧第 1 条数据行，同日）/);
+  });
+
+  test('搜索跑完的普通池子不产生该告警', () => {
+    const result = withSilentLogger(() => runReconIdFix(scenarioOf(...ONE_TO_MANY), {
+      reconResult: [],
+      businessBills: [makeRow(BUSINESS_BILL_FIELDS, { OrderId: 'M', Amount: 300, reconId: 'RID-M' })],
+      opponentBills: [
+        makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S1', Amount: 100, reconId: 'RID-S1' }),
+        makeRow(OPPONENT_BILL_FIELDS, { OrderId: 'S2', Amount: 200, reconId: 'RID-S2' })
+      ]
+    }));
+    assert.equal(result.fixedRows.length, 2);
+    assert.equal(truncatedWarnings(result).length, 0);
   });
 });
 
