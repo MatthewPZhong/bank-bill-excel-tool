@@ -61,13 +61,17 @@ function stopsWholeImport(error) {
   return Boolean(error) && IMPORT_STOP_CODES.has(error.code);
 }
 
-function commitStagingProgress(db, recordId, rawCount) {
-  db.exec('COMMIT');
+function saveRawCount(db, recordId, rawCount) {
   db.prepare(`
     UPDATE vcc_fin_op_import_records
     SET raw_count = ?
     WHERE id = ? AND status = 'importing'
   `).run(rawCount, recordId);
+}
+
+function commitStagingProgress(db, recordId, rawCount) {
+  db.exec('COMMIT');
+  saveRawCount(db, recordId, rawCount);
   db.exec('BEGIN IMMEDIATE');
 }
 
@@ -606,6 +610,14 @@ async function importDetailGroup({
   }
   repository.prepareImportStaging(db);
   const writeStagingRow = repository.createStagingRowWriter(db);
+  // 载入共享字符串可能要几十秒，期间也响应取消和内存检查；两者都以抛错中止，错误原样透出。
+  const openingToken = {
+    get cancelled() {
+      throwIfCancelled(shouldCancel);
+      if (checkMemory) checkMemory();
+      return false;
+    }
+  };
   let rawCount = 0;
   const appliedCorrections = [];
   db.exec('BEGIN IMMEDIATE');
@@ -615,7 +627,7 @@ async function importDetailGroup({
       let workbook;
       try {
         workbook = await measureStage(metrics, 'open', () => (
-          openWorkbookSheets(file.filePath, sheetReaderOptions(readerBudgets))
+          openWorkbookSheets(file.filePath, { ...sheetReaderOptions(readerBudgets), cancelToken: openingToken })
         ));
         metrics?.add('files', 1);
         metrics?.add('sourceBytes', file.sizeBytes);
@@ -705,7 +717,11 @@ async function importDetailGroup({
       await measureStage(metrics, 'hash', () => assertSourceFileMatchesSync(file));
     }
     throwIfCancelled(shouldCancel);
+    // 最后一次检查内存：之后开始写正式表，不再因内存中止。
+    if (checkMemory) checkMemory();
     if (rawCount === 0) throw new Error(`${SOURCE_LABELS[sourceType]}没有有效数据行`);
+    // 失败收口以这里保存的读取行数为准：中转行少了也不会少算。
+    saveRawCount(db, recordId, rawCount);
     db.exec('COMMIT');
   } catch (error) {
     describeDiskFull(error);

@@ -144,21 +144,64 @@ test('读取阶段内存不足时中止整次导入：已写入的原表保留�
       await t.test(`${code} 发生在${rest[0].name}`, async (t) => {
         const f = fixture(t);
         const request = await prepare(f, [write(f.dir, [{ name: '充值', type: T.RECHARGE, rows: [detail()] }, ...rest])]);
-        let checks = 0;
+        let failures = 0;
+        const rechargeStored = f.db.prepare("SELECT COUNT(*) AS n FROM vcc_fin_op_import_records WHERE source_type = ? AND status = 'success'");
         request.checkMemory = () => {
-          checks += 1;
-          if (checks > 1) throw Object.assign(new Error('内存不足'), { code });
+          if (rechargeStored.get(T.RECHARGE).n === 0) return;
+          failures += 1;
+          throw Object.assign(new Error('内存不足'), { code });
         };
         await assert.rejects(importFiles(request), (error) => error.code === code
           && error.partialResult.partialCommitted === true
           && error.partialResult.records.map((record) => record.status).join() === 'success,failed_validation,failed_validation');
-        assert.equal(checks, 2, '中止后不再读取后面的原表');
+        assert.equal(failures, 1, '中止后不再读取后面的原表');
         assert.deepEqual(f.db.prepare('SELECT source_type FROM vcc_fin_op_effective_rows').all().map((row) => row.source_type), [T.RECHARGE]);
         assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 0);
         assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_import_batches').get().status, 'failed');
       });
     }
   }
+});
+
+test('载入共享字符串、逐行读取和开始写入之前都检查内存；开始写入之后不再检查', async (t) => {
+  // 共享字符串与行数都大到要分多块读取，读取途中必须检查不止一次。
+  const many = Array.from({ length: 1500 }, (_item, index) => detail(`K-${index}-${'长文本'.repeat(20)}`));
+  const padded = [...system('甲'), ...Array.from({ length: 200 }, () => ({}))];
+  for (const [type, sheet, minimum] of [[T.RECHARGE, { name: '充值', type: T.RECHARGE, rows: many }, 1500], [T.SYSTEM_OP, { name: '系统', type: T.SYSTEM_OP, rows: padded }, 4]]) {
+    const attempt = async (checkMemory) => {
+      const f = fixture(t);
+      const request = await prepare(f, [write(f.dir, [sheet], 'shared.xlsx', { bookSST: true })]);
+      const writing = () => f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_datasets').get().n > 0;
+      return { f, outcome: await importFiles({ ...request, checkMemory: () => { assert.equal(writing(), false); checkMemory(); } }).then(
+        (result) => ({ result }), (error) => ({ error })) };
+    };
+    let checks = 0;
+    const complete = await attempt(() => { checks += 1; });
+    assert.equal(complete.outcome.result.status, 'success');
+    assert.ok(checks >= minimum, `${type} 检查了 ${checks} 次`);
+    for (const at of [1, 2, Math.floor(checks / 2), checks]) {
+      let calls = 0;
+      const { f, outcome } = await attempt(() => { calls += 1; if (calls === at) throw Object.assign(new Error('内存不足'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' }); });
+      assert.equal(outcome.error?.code, 'EXECUTION_SYSTEM_MEMORY_PRESSURE', `${type} 第 ${at} 次`);
+      assert.equal(outcome.error.partialResult.partialCommitted, false);
+      assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_datasets').get().n, 0);
+      assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_import_batches').get().status, 'failed');
+    }
+  }
+});
+
+test('载入共享字符串途中也能取消正式导入', async (t) => {
+  const f = fixture(t);
+  const request = await prepare(f, [write(f.dir, [{ name: '充值', type: T.RECHARGE, rows: [detail()] }], 'shared.xlsx', { bookSST: true })]);
+  const opening = [];
+  request.shouldCancel = () => {
+    const inside = /workbook-parts/.test(new Error().stack);
+    if (inside) opening.push(true);
+    return inside;
+  };
+  await assert.rejects(importFiles(request), { code: 'vcc-import-cancelled' });
+  assert.ok(opening.length > 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 0);
 });
 
 test('系统 OP 最后一次读取进度同步取消，仍先完成 Reader 关闭再收口', async (t) => {

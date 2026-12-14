@@ -112,6 +112,7 @@ function discardImportStaging(db) {
 function prepareImportStaging(db) {
   if (db.isTransaction) throw new Error('VCC 导入暂存区必须在事务外创建');
   // TEMP 表落在 SQLite 临时文件而非内存，百万行暂存不占用 worker 内存。
+  //   这项与下面的 temp.cache_size 是导入连接的固定设置，只影响临时表，导入后不恢复。
   db.exec('PRAGMA temp_store = FILE');
   discardImportStaging(db);
   db.exec(`PRAGMA temp.cache_size = -${STAGING_TEMP_CACHE_KIB}`);
@@ -1076,6 +1077,8 @@ function failImportBatch(db, batchId, {
       WHERE id = ? AND status = 'importing'
     `).run(normalizedMessage, batchId);
     db.exec('COMMIT');
+    // 失败记录已收口，本连接的中转数据不再需要。清不掉不影响收口：下次导入前会再清一次，连接关闭时临时文件也会删除。
+    try { discardImportStaging(db); } catch (_discardError) { /* 见上 */ }
     return records.length;
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* ignore */ }

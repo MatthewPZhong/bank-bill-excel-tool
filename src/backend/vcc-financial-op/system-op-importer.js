@@ -862,20 +862,26 @@ async function importSystemOpWorkbookGroup(options) {
   const { checkMemory = null, metrics = null } = options;
   const prepared = [];
   let actualRows = 0;
+  // 载入共享字符串和逐行读取途中都会查询；内存检查不过时抛错中止。
+  const cancelToken = {
+    get cancelled() {
+      if (checkMemory) checkMemory();
+      return !!options.shouldCancel?.();
+    }
+  };
   for (const file of options.files) {
     if (!file.sheets) { prepared.push(file); continue; }
     let workbook;
     try {
       workbook = await measureStage(metrics, 'open', () => openRichWorkbook(file.filePath, {
         ...richReaderOptions(options.readerBudgets),
-        cancelToken: { get cancelled() { return !!options.shouldCancel?.(); } }
+        cancelToken
       }));
       metrics?.add('files', 1);
       metrics?.add('sourceBytes', file.sizeBytes);
       for (const selectedSheet of file.sheets) {
         const rowsBeforeSheet = actualRows;
         try {
-          if (checkMemory) checkMemory();
           const candidates = await measureStage(metrics, 'read', () => readSystemOpSheetCandidates(file, selectedSheet, options.targetMonth, workbook, {
             onReadProgress(sheetRows) {
               actualRows = rowsBeforeSheet + sheetRows;
@@ -904,6 +910,8 @@ async function importSystemOpWorkbookGroup(options) {
     // 关闭会让出事件循环；继续读取下一文件或同步提交前复核取消。
     throwIfCancelled(options.shouldCancel);
   }
+  // 最后一次检查内存：之后写正式表，不再因内存中止。
+  if (checkMemory) checkMemory();
   metrics?.add('rows', actualRows);
   return measureStage(metrics, 'promote', () => importSystemOpGroup({ ...options, files: prepared }));
 }

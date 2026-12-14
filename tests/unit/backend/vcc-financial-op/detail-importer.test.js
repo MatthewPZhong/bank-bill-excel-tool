@@ -1900,6 +1900,30 @@ test('行数不守恒时整组回滚，中转行保留到失败收口，读取�
   assert.deepEqual([record.status, record.raw_count, record.invalid_key_count, record.rolled_back_count], ['failed_validation', 4, 1, 3]);
 });
 
+test('写正式表时发现中转行少了：整组回滚，失败记录按实际读取行数计，中转数据随即清掉', async (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const dir = tempDir(t);
+  // 不到一次中途保存的行数：失败记录只能依赖读完时保存的总行数。
+  const filePath = writeSourceFile(dir, SOURCE_TYPES.RECHARGE, 'lost.xlsx', [
+    ...['a', 'b', 'c'].map((key) => rechargeRow({ 订单号: key })), rechargeRow({ 订单号: '' })
+  ]);
+  const files = [fileEntry(filePath, SOURCE_TYPES.RECHARGE)];
+  await assert.rejects(importFiles({
+    db, batchId: 'lost-in-staging', targetMonth: '2026-06', files,
+    archiveHandoffFiles: await archiveHandoffForFiles(files, 'lost-in-staging'),
+    onProgress({ phase }) {
+      if (phase === 'committing') db.exec("DELETE FROM temp.vcc_fin_op_import_staging_rows WHERE idempotency_key = 'b'");
+    }
+  }), /行数不守恒：读取 4 行，去向合计 3 行/);
+  const record = db.prepare("SELECT * FROM vcc_fin_op_import_records WHERE batch_id = 'lost-in-staging'").get();
+  assert.deepEqual([record.status, record.raw_count, record.invalid_key_count, record.rolled_back_count, record.inserted_count],
+    ['failed_validation', 4, 1, 3, 0]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 0);
+  assert.deepEqual(db.prepare("SELECT name FROM temp.sqlite_master WHERE type = 'table' AND name LIKE 'vcc_fin_op_%'").all(), []);
+  assert.deepEqual(db.prepare('PRAGMA database_list').all().map((row) => row.name).filter((name) => name !== 'temp'), ['main']);
+});
+
 test('写正式表时按可用内存加大缓存，写完恢复；可用内存不多时保持原样', (t) => {
   const db = createDb();
   t.after(() => db.close());
