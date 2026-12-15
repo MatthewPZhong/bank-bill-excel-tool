@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { createAccountMappingLookup } = require('../../../src/backend/file-service/account-mapping-lookup');
 const {
   findAccountIdHits,
   buildBigAccountNameSources: buildNameSources,
@@ -117,6 +118,120 @@ test('v3.2.25 名称识别：经账户映射的网银账单账户号换成清结
   assert.deepEqual(recognizeBigAccountFromNameSources({
     nameSources: conflict, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES
   }), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' });
+});
+
+test('v3.2.29 名称识别：带空格的网银账单账户号命中文件名（忽略空格），其中的币种代码不当成币种', () => {
+  const recognizeFile = (fileName, account) => recognizeBigAccountFromNameSources({
+    nameSources: buildBigAccountNameSources({
+      filePath: `/tmp/in/${fileName}`, sheetNames: null, accountMappingByBankId: { 'EUR wallet': { clearingAccountId: account.merchantId } }
+    }),
+    maintainedBigAccounts: [account],
+    currencyCodes: CODES
+  });
+  assert.deepEqual(recognizeFile('EUR wallet_20261210.xlsx', SINGLE), { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+  assert.deepEqual(recognizeFile('EUR wallet_20261210.xlsx', MULTI), { status: 'ambiguous', reason: 'currency-missing', source: 'file-name' });
+  assert.deepEqual(recognizeFile('EURwallet_20261210.xlsx', SINGLE), { status: 'ok', merchantId: '1234567', currency: 'USD', source: 'file-name' });
+  assert.deepEqual(recognizeFile('EUR wallets.xlsx', SINGLE), { status: 'none' }, '两侧仍须是完整的一段');
+
+  // 另有一条较短、不带空格的映射：名称写的是较长的账号时取较长的，与映射先后无关
+  const OTHER = { ...SINGLE, merchantId: '7777777' };
+  const entries = [['EURwallet', { clearingAccountId: OTHER.merchantId }], ['EUR wallet 2', { clearingAccountId: SINGLE.merchantId }]];
+  for (const mapping of [entries, [...entries].reverse()].map((items) => Object.fromEntries(items))) {
+    const merchantOf = (fileName) => recognizeBigAccountFromNameSources({
+      nameSources: buildBigAccountNameSources({ filePath: `/tmp/in/${fileName}`, sheetNames: null, accountMappingByBankId: mapping }),
+      maintainedBigAccounts: [SINGLE, OTHER], currencyCodes: CODES
+    }).merchantId;
+    for (const name of ['EURwallet2_20261210.xlsx', 'EUR wallet 2.xlsx', 'EUR wallet2 12月.xlsx']) assert.equal(merchantOf(name), SINGLE.merchantId, name);
+    for (const name of ['EURwallet_2.xlsx', 'EURwallet 20261210.xlsx']) assert.equal(merchantOf(name), OTHER.merchantId, name);
+  }
+
+  // 空格写在别的位置、或较长的账号在映射里不带空格：与明细按账号查映射的结果一致
+  for (const longer of ['EUR wallet2', 'EURwallet2', 'EURw allet 2']) {
+    const pairs = [['EUR wallet', { clearingAccountId: OTHER.merchantId }], [longer, { clearingAccountId: SINGLE.merchantId }]];
+    for (const items of [pairs, [...pairs].reverse()]) {
+      const mapping = Object.fromEntries(items);
+      const lookup = createAccountMappingLookup(mapping);
+      for (const name of ['EUR wallet2', 'EUR wallet 2', 'EURwallet 2', 'EURwallet2', 'EUR wallet', 'EURwallet']) {
+        for (const sources of [{ filePath: `/tmp/in/${name}.xlsx`, sheetNames: null }, { filePath: '/tmp/in/a.xlsx', sheetNames: [name], ooxmlWorkbook: true }]) {
+          const result = recognizeBigAccountFromNameSources({
+            nameSources: buildBigAccountNameSources({ ...sources, accountMappingByBankId: mapping }), maintainedBigAccounts: [SINGLE, OTHER], currencyCodes: CODES
+          });
+          assert.equal(result.merchantId, lookup(name.replace(/\s+/g, '')).clearingAccountId, `${longer} ${name}`);
+        }
+      }
+    }
+  }
+  // 账号末尾的数字也可能是月份、日期：不替用户选，按多个账号转确认页
+  const dated = [['EURwallet', { clearingAccountId: OTHER.merchantId }], ['EUR wallet 2', { clearingAccountId: SINGLE.merchantId }]];
+  for (const items of [dated, [...dated].reverse()]) {
+    const recognize = (name) => recognizeBigAccountFromNameSources({
+      nameSources: buildBigAccountNameSources({ filePath: `/tmp/in/${name}.xlsx`, sheetNames: null, accountMappingByBankId: Object.fromEntries(items) }),
+      maintainedBigAccounts: [SINGLE, OTHER], currencyCodes: CODES
+    });
+    for (const name of ['EURwallet 2月', 'EURwallet 2月28日', 'EURwallet 2.1-2.28', 'EURwallet 2-01']) {
+      assert.deepEqual(recognize(name), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' }, name);
+    }
+    for (const name of ['EUR wallet 2 12月', 'EUR wallet 2', 'EUR wallet 2 结单']) assert.equal(recognize(name).merchantId, SINGLE.merchantId, name);
+    assert.equal(recognize('EURwallet 12月').merchantId, OTHER.merchantId);
+    // 较短的账号在映射里不带空格、名称里写了空格：同样分不清，不能只剩较长的
+    for (const name of ['EUR wallet 2月', 'EUR wallet 2月28日', 'EUR wallet 2.1-2.28', 'EUR wallet 2 月结单', 'EUR wallet 2号账户']) {
+      assert.deepEqual(recognize(name), { status: 'ambiguous', reason: 'multiple-accounts', source: 'file-name' }, name);
+    }
+  }
+  // 月份、日期范围和期数的其他写法一样分不清：符号两侧有没有空格、全角半角、用什么符号都不影响；Sheet 名同样处理
+  const tails = [' 2 - 01 至 2 - 28', ' 2- 01', ' 2 -01', ' 2 . 1', ' 2－01', ' 2．1－2．28', ' 2／1', ' 2–28', ' 2—28', ' 2~3月', ' 2～3月', ' 2 ～ 3月',
+    ' 2至3月', ' 2到3月', ' 2、3月', ' 2_28', ' 2_1-2_28', ' 2季度', ' 2周流水', ' 2期', '2 - 01',
+    // 数字是全角、符号是箭头或输入法打出的其他横线，中间夹着看不见的字符
+    ' 2－２８', ' 2２日', ' 2➡3月', ' 2➡️3月', ' 2→28', ' 2 ＋ 3月', ' 2ー28', ' 2一28', ' 2 - - 28', ' 2\u200e-\u200e28', ' 2 to 28',
+    ' 2 28', ' 2 28日', ' 2 28 日', ' 2 28 2026', ' 2’26', ' 2‘28', ' 2”28', ' 2 ’ 28', ' 2 - 12 月',
+    // 兼容转换后不再是符号的连接符：№ 转成 No，℅ 转成 c/o；修饰字母撇号 ʼ（U+02BC）
+    ' 2№28', ' 2℅28', ' 2ʼ26', ' 2 № 28',
+    // 英文月份与序数，季度、半年
+    ' 2 Feb', ' 2 FEB 2026', ' 2-Feb-2026', ' 2Feb2026', ' 2 February', ' 2nd Feb', ' 2Q2026', ' 2H26',
+    // 月份在前、年份在后；计数；金额
+    ' 2.2026', ' 2-2026', ' 2.2026-3.2026', ' 2.2026至3.2026', ' 2个月', ' 2笔', ' 2,000', ' 2，000，000.00'];
+  // 后面是完整日期、带年份的月份、文字说明或重复下载的序号时，末尾的数字属于账号
+  const settled = [' 2 - 20261210', ' 2_20261210', ' 2 - 2026-12', ' 2 12月', ' 2 结单', ' 2-USD', ' 2(1)', ' 2 (1)', ' 2 - 副本',
+    ' 2_20261210153000', ' 2_1765432100000', ' 2-202612', ' 2-2026年12月', ' 2_2026.1-2026.3', ' 2 - 2026-12~2027-01', ' 2 - 2026-12-01至2026-12-31',
+    ' 2_2026Q1', ' 2 - 2026 Dec', ' 2 - ２０２６１２１０', ' 2 Q3', ' 2 USD 12月', ' 2 Market', ' 2 回单', '2-一般户', ' 2【2月】', ' 2_001',
+    ' 2 _ 2026年', ' 2-2026年一季度', ' 2-2026年上半年', ' 2 个人户', ' 2 天津分行', ' 2USD', ' 2 Toto 28', ' 2和平支行', ' 2 1-3月', ' 2 1月-12月', ' 2 2026', ' 2 2026-12',
+    // 数字与「月」「年」之间有没有空格都一样
+    ' 2 12 月', ' 2 1 - 3 月', ' 2 1 月 - 12 月', ' 2 - 2026 年 12 月', ' 2 - 2026 年', ' 2_2026 年 1 月至 2026 年 3 月'];
+  for (const items of [dated, [...dated].reverse()]) {
+    for (const spelled of ['EURwallet', 'EUR wallet']) {
+      for (const tail of [...tails, ...settled]) {
+        const name = `${spelled}${tail}`;
+        for (const source of [{ filePath: `/tmp/in/${name}.xlsx`, sheetNames: null }, { filePath: '/tmp/in/a.xlsx', sheetNames: [name] }]) {
+          const recognizeWith = (pairs, accounts) => recognizeBigAccountFromNameSources({
+            nameSources: buildBigAccountNameSources({ ...source, accountMappingByBankId: Object.fromEntries(pairs) }), maintainedBigAccounts: accounts, currencyCodes: CODES
+          });
+          const result = recognizeWith(items, [SINGLE, OTHER]);
+          assert.equal(result.reason ?? result.merchantId, tails.includes(tail) ? 'multiple-accounts' : SINGLE.merchantId, name);
+          assert.equal(recognizeWith([dated[1]], [SINGLE]).merchantId, SINGLE.merchantId, `${name}：没有较短的账号时不必确认`);
+        }
+      }
+    }
+  }
+  // 清结算账号本身就写作「EURwallet 2」（大账号库里直接命中同一段文字），或较短的账号只在大账号库里：一样转确认页
+  const LONG = { ...SINGLE, merchantId: 'EURwallet 2' };
+  const SHORT = { ...SINGLE, merchantId: 'EURwallet' };
+  for (const [mapping, accounts] of [
+    [{ 'EUR wallet': { clearingAccountId: OTHER.merchantId }, 'EUR wallet 2': { clearingAccountId: LONG.merchantId } }, [LONG, OTHER]],
+    [{ 'EUR wallet 2': { clearingAccountId: SINGLE.merchantId } }, [SINGLE, SHORT]]
+  ]) {
+    const recognize = (name) => recognizeBigAccountFromNameSources({
+      nameSources: buildBigAccountNameSources({ filePath: `/tmp/in/${name}.xlsx`, sheetNames: null, accountMappingByBankId: mapping }),
+      maintainedBigAccounts: accounts, currencyCodes: CODES
+    });
+    for (const name of ['EURwallet 2月', 'EUR wallet 2月28日'].slice(accounts.includes(SHORT) ? 1 : 0)) {
+      assert.equal(recognize(name).reason, 'multiple-accounts', name);
+    }
+    assert.equal(recognize('EUR wallet 2').merchantId, accounts[0].merchantId);
+  }
+  // 映射都不带空格时仍按原文精确匹配
+  const plain = buildBigAccountNameSources({ filePath: '/tmp/in/EUR wallet 2.xlsx', sheetNames: null,
+    accountMappingByBankId: { EURwallet: { clearingAccountId: OTHER.merchantId }, EURwallet2: { clearingAccountId: SINGLE.merchantId } } });
+  assert.equal(recognizeBigAccountFromNameSources({ nameSources: plain, maintainedBigAccounts: [SINGLE, OTHER], currencyCodes: CODES }).status, 'none');
 });
 
 test('v3.2.25 名称识别：先文件名后 Sheet 名，只有一个 Sheet 时才用 Sheet 名，csv 没有 Sheet 名', () => {

@@ -205,6 +205,22 @@ test('fixture 与生产 manager 使用相同的 native canonical path identity',
   }
 });
 
+// 等迁移走到 waitForArchiveOperations（测试在那里挂起它）。走到之前要做多次目录检查，耗时随机器与磁盘变化，
+//   所以按时间上限等待，不按事件循环圈数；迁移提前结束时直接报出其结果，不与「还没走到」混在一起。
+async function waitForMigrationGate(pending, reached, timeoutMs = 30000) {
+  let ended = null;
+  pending.then(
+    (result) => { ended = `已返回 ${JSON.stringify(result)}`; },
+    (error) => { ended = `已抛出 ${error && error.stack || error}`; }
+  );
+  const deadline = Date.now() + timeoutMs;
+  while (!reached()) {
+    assert.equal(ended, null, `应进入等待在途存档操作，但迁移提前结束：${ended}`);
+    assert.ok(Date.now() < deadline, `${timeoutMs} ms 内未进入等待在途存档操作，迁移仍在进行`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 function createManagerForFixture(current, options = {}) {
   const runtime = options.runtime || createArchiveRuntimeDelegate({
     repository: current.repository,
@@ -447,10 +463,7 @@ test('迁移等待在途操作期间目录被替换：首次写目标前复核�
     fs.mkdirSync(current.targetRoot, { recursive: true });
     const selected = await wrapped.manager.selectStorageLocation();
     const pending = wrapped.manager.commitStorageSelection(selected.selectionToken);
-    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    await waitForMigrationGate(pending, () => typeof releaseWait === 'function');
     const state = wrapped.manager.getMigrationState();
     assert.equal(state.status, 'running');
     assert.equal(state.phase, 'prepared');
@@ -566,10 +579,7 @@ test('迁移发出 done 后收尾期间快照仍为 done；下一次迁移首个
     const nextRoot = path.join(path.dirname(current.targetRoot), 'next-root');
     fs.mkdirSync(nextRoot, { recursive: true });
     const pending = current.manager.changeStorageLocation(nextRoot);
-    for (let i = 0; i < 200 && typeof releaseWait !== 'function'; i += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    assert.equal(typeof releaseWait, 'function', '应已进入等待在途存档操作');
+    await waitForMigrationGate(pending, () => typeof releaseWait === 'function');
     const preparing = current.manager.getMigrationState();
     assert.deepEqual([preparing.status, preparing.phase], ['running', 'prepared']);
     releaseWait();

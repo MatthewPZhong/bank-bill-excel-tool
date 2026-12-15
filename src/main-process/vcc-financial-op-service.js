@@ -1,8 +1,9 @@
 'use strict';
-const { memoryCarrierAdmission } = require('./memory-activity');
+const { memoryCarrierAdmission, releaseCurrentMemoryActivity, runMemoryActivity } = require('./memory-activity');
 
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { Worker } = require('node:worker_threads');
 const { deserializeError } = require('./serialize-error');
@@ -12,7 +13,6 @@ const {
 } = require('../backend/vcc-financial-op/definitions');
 const {
   isValidInputFingerprint,
-  initializeOpeningBalances,
   preflightRequiredResult
 } = require('../backend/vcc-financial-op/calculator');
 const {
@@ -20,6 +20,9 @@ const {
 } = require('../backend/vcc-financial-op/result-adjustments');
 const { normalizeYearMonth } = require('../backend/vcc-financial-op/row-mapper');
 const repository = require('../backend/vcc-financial-op-db/repository');
+const {
+  disputeGapMessage, getDisputeImportState, getDisputeStatus, parseImportRecordPreprocess
+} = require('../backend/vcc-financial-op-db/dispute-repository');
 const {
   IMPORT_CANCELLED_CODE
 } = require('../backend/vcc-financial-op/detail-importer');
@@ -46,6 +49,11 @@ const {
 const {
   reconcileVccImportArchiveLineage
 } = require('./vcc-financial-op-archive-lineage');
+const { resolveInspectionPaths, assembleImportPlan } = require('../backend/vcc-financial-op/workbook-import-plan');
+const { inspectionThreadLimit, startInspectionPool } = require('./vcc-financial-op-import-pool');
+const { VCC_IMPORT_ACTION, vccInspectAction } = require('./execution-descriptors/vcc-memory-profiles');
+const { ADMISSION_OPERATION } = require('./vcc-financial-op-diagnostics');
+const { createWorkerTempDirectory } = require('./vcc-financial-op-worker-temp');
 
 const WORKER_PATH = path.join(__dirname, '../backend/vcc-financial-op/worker-entry.js');
 const READ_WORKER_PATH = path.join(__dirname, 'vcc-financial-op-read-worker.js');
@@ -57,6 +65,8 @@ const READ_ONLY_TASKS = new Set([
   'inspect-plan', 'revalidate-plan', 'export-review',
   'export-dataset', 'export-result', 'export-import-audit', 'export-read-only'
 ]);
+// 会打开原表的任务：给线程单独的临时目录，线程退出后统一清理。
+const SOURCE_READING_ACTIONS = new Set(['inspect-plan', 'import']);
 // 只有会改变 VCC 业务数据的任务结束后才推进任务计数，使已打开的预览失效（spec D4）；
 // 选文件预检与各类导出不改数据，结束后预览仍有效。
 const WRITE_TASK_ACTIONS = new Set([
@@ -80,6 +90,18 @@ const IMPORT_STATUS_TEXT = Object.freeze({
 });
 
 const RESULT_STATUS_TEXT = Object.freeze({ calculated: '待确认', archived: '已归档' });
+
+// 超出内存档位额度：读取途中自行检查出超额；或档位设了堆上限，到上限时由 Node 结束线程（没有设上限时属于原来就有的内存不足，换回原来的方式也不会好转）。
+function exceedsMemoryBudget(error, budget) {
+  if (!error || !budget) return false;
+  return error.code === 'EXECUTION_MEMORY_LIMIT_EXCEEDED' || (error.code === 'ERR_WORKER_OUT_OF_MEMORY' && Boolean(budget.resourceLimits));
+}
+
+function explainMemoryLimit(error) {
+  error.message = '读取原表所需内存超过后台线程的额度，导入已停止，未完成的原表没有进入有效数据集';
+  error.detailLines = ['请重新导入：本次启动内会改用原来不限内存的方式。'];
+  return error;
+}
 
 const DATA_STATUS_TEXT = Object.freeze({
   unprocessed: '未处理',
@@ -150,7 +172,8 @@ function detailRecordShape(record, db) {
         ? repository.countExportableImportAnomalies(db, record.id)
         : (Number(record.anomaly_count) || 0)),
     archiveState: record.archive_state || 'pending',
-    errorMessage: record.error_message || ''
+    errorMessage: record.error_message || '',
+    preprocess: record.source_type === SOURCE_TYPES.CHANNEL ? parseImportRecordPreprocess(record) : null
   };
 }
 
@@ -197,6 +220,9 @@ function createVccFinancialOpService({
   operationDiagnosticLogger = null,
   archiveRepositoryProvider = null,
   archiveServiceProvider = null,
+  // () => 按可用内存选档的准入对象（见 vcc-financial-op-import-admission）；不提供时一律按原来的单线程方式运行。
+  importAdmissionProvider = null,
+  availableParallelism = os.availableParallelism(),
   cancelTimeoutMs = 120000
 }) {
   let activeTask = null;
@@ -205,6 +231,8 @@ function createVccFinancialOpService({
   let activeMonthsCache = null;
   let archivedMonthsCache = null;
   const activeReadWorkers = new Set();
+  // 按档位限额运行时内存不够用的任务类型：本次启动内改用原来不限额的方式，避免同一批文件反复失败。
+  const limitExceededTasks = new Set();
   repository.recoverInterruptedImports(database.db);
 
   function syncImportArchiveLineage() {
@@ -273,6 +301,8 @@ function createVccFinancialOpService({
       phase: kind === 'worker' ? 'pretransaction' : 'direct',
       cancelRequested: false,
       worker: null,
+      // 先等内存额度再启动线程的任务：{ cancel, terminate }，等待中和多线程运行时都能取消。
+      control: null,
       completion,
       complete,
       released: false
@@ -308,16 +338,27 @@ function createVccFinancialOpService({
   }
 
   function runWorker(action, payload, onProgress, options = {}) {
+    return startWorker(action, payload, onProgress, options).promise;
+  }
+
+  // 启动一个 Worker 并返回 { promise, closed, cancel, terminate }；closed 在线程真正退出后完成。
+  //   options.task 沿用已经占住的任务位；resourceLimits 为获批内存档位的堆上限。
+  function startWorker(action, payload, onProgress, options = {}) {
     const {
       workerPath = WORKER_PATH,
       createWorker = workerFactory,
       recoverImportBatchId = null,
       recoverImportTargetMonth = null,
+      task: heldTask = null,
+      resourceLimits = null,
       ...taskOptions
     } = options;
-    const task = acquireTask(action, taskOptions);
-    return new Promise((resolve, reject) => {
-      let worker;
+    const task = heldTask || acquireTask(action, taskOptions);
+    const temporaryFiles = SOURCE_READING_ACTIONS.has(action) ? createWorkerTempDirectory() : null;
+    let worker = null;
+    let resolveClosed;
+    const closed = new Promise((resolve) => { resolveClosed = resolve; });
+    const promise = new Promise((resolve, reject) => {
       try {
         worker = createWorker(workerPath, {
           workerData: {
@@ -329,10 +370,14 @@ function createVccFinancialOpService({
               buildSha
             },
             dbPath: database.dbPath
-          }
+          },
+          ...(temporaryFiles ? { env: temporaryFiles.env } : {}),
+          ...(resourceLimits ? { resourceLimits } : {})
         });
         task.worker = worker;
       } catch (error) {
+        temporaryFiles?.remove();
+        resolveClosed();
         releaseTask(task, { type: 'error', error });
         reject(error);
         return;
@@ -341,6 +386,8 @@ function createVccFinancialOpService({
       const finish = (error, result) => {
         if (settled) return;
         settled = true;
+        // 线程交回结果时已经关闭全部原表；没有交回结果的，在退出时删除。
+        temporaryFiles?.remove();
         if (error) {
           if (action === 'import' && recoverImportBatchId) {
             try {
@@ -406,9 +453,19 @@ function createVccFinancialOpService({
       });
       worker.on('error', (error) => finish(error));
       worker.on('exit', (code) => {
+        temporaryFiles?.remove();
+        resolveClosed();
         if (!settled) finish(new Error(`VCC 财务OP后台任务退出但未返回结果（code ${code}）`));
       });
     });
+    return {
+      promise,
+      closed,
+      cancel() {
+        try { if (worker) worker.postMessage({ type: 'cancel' }); } catch (_error) { /* exit 事件收口 */ }
+      },
+      async terminate() { if (worker) await worker.terminate(); }
+    };
   }
 
   function normalizeResultWritePayload(action, payload = {}) {
@@ -523,10 +580,168 @@ function createVccFinancialOpService({
     });
   }
 
+  function reportDiagnostic(diagnostic) {
+    if (!operationDiagnosticLogger) return;
+    try { operationDiagnosticLogger(diagnostic); } catch (_error) { /* 诊断不可阻断业务 */ }
+  }
+
+  function reportAdmission(action, reason, { profileId = null, threads = 1, waitedMs = 0 } = {}) {
+    reportDiagnostic({ operation: ADMISSION_OPERATION, action, reason, profileId, threads, waitedMs, availableBytes: os.freemem() });
+  }
+
+  // 返回可以申请该动作的准入对象；没有合格档位或本次启动内已证明额度不够用时返回 null，按原来的方式运行。
+  function importAdmissionFor(action, actionKey) {
+    if (typeof importAdmissionProvider !== 'function') return null;
+    if (limitExceededTasks.has(action)) {
+      reportAdmission(action, 'limit-exceeded');
+      return null;
+    }
+    let admission;
+    try {
+      admission = importAdmissionProvider();
+    } catch (_error) {
+      // 后台 runtime 正在关闭或无法创建：不影响导入本身。
+      reportAdmission(action, 'admission-failed');
+      return null;
+    }
+    if (admission && admission.isAvailable(actionKey)) return admission;
+    reportAdmission(action, 'unqualified');
+    return null;
+  }
+
+  // 先占住任务位，再按可用内存选档；等待和运行期间都能取消。
+  //   chooseActionKey(signal)：占住任务位之后决定申请哪个动作，可以是异步的；signal 中止后必须尽快返回。
+  //   start(budget, task)：取得额度后同步启动，返回 { promise, closed, cancel, terminate }。
+  //   startOriginal(task)：按原来的单线程方式启动，用于排不上或额度不适用时；retryOriginal 表示运行中超出额度也可以这样重来
+  //   （只限没有写入任何数据的任务）。
+  async function runAdmittedTask(action, { admission, chooseActionKey, onProgress, cancelMessage, start, startOriginal, retryOriginal = false }) {
+    const task = acquireTask(action);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let carrier = null;
+    let grantedBudget = null;
+    task.control = {
+      cancel: () => controller.abort(),
+      terminate: () => (carrier ? carrier.terminate() : undefined)
+    };
+    const cancelled = () => operationError(IMPORT_CANCELLED_CODE, cancelMessage);
+    const reportWaiting = (waitedMs, maxWaitMs) => {
+      if (typeof onProgress === 'function') onProgress({ phase: 'waiting', waitedMs, maxWaitMs });
+    };
+
+    // 低内存档的拆分是独占的，正在运行时先等它结束。已经占住任务位，可以随时取消，所以一直等，不报忙。
+    const runOriginal = async () => {
+      for (;;) {
+        if (signal.aborted) throw cancelled();
+        let launched = false;
+        try {
+          return await runMemoryActivity(() => {
+            launched = true;
+            if (signal.aborted) throw cancelled();
+            carrier = startOriginal(task);
+            signal.addEventListener('abort', () => carrier.cancel(), { once: true });
+            return carrier.promise;
+          }, { timeoutMs: 1000 });
+        } catch (error) {
+          if (launched || error.code !== 'RESOURCE_MEMORY_ACTIVITY_BUSY') throw error;
+          reportWaiting(null, null);
+        }
+      }
+    };
+
+    const runWithinBudget = async () => {
+      const actionKey = await chooseActionKey(signal);
+      if (signal.aborted) throw cancelled();
+      // 本次 IPC 已登记为“增长未知”的活动，不先撤下会挡住自己的申请。
+      releaseCurrentMemoryActivity();
+      try {
+        return await admission.run({
+          actionKey,
+          signal,
+          onWaiting: ({ waitedMs, maxWaitMs }) => reportWaiting(waitedMs, maxWaitMs),
+          start: ({ budget, waitedMs }) => {
+            reportAdmission(action, 'admitted', { profileId: budget.profileId, threads: budget.threads, waitedMs });
+            grantedBudget = budget;
+            carrier = start(budget, task);
+            return carrier;
+          }
+        });
+      } catch (error) {
+        if (!exceedsMemoryBudget(error, grantedBudget)) throw error;
+        limitExceededTasks.add(action);
+        if (!retryOriginal) throw explainMemoryLimit(error);
+        return { status: 'fallback', reason: 'limit-exceeded', waitedMs: 0 };
+      }
+    };
+
+    try {
+      const outcome = await runWithinBudget();
+      if (outcome.status === 'cancelled') throw cancelled();
+      if (outcome.status === 'fallback') reportAdmission(action, outcome.reason, { waitedMs: outcome.waitedMs });
+      const result = outcome.status === 'completed' ? outcome.value : await runOriginal();
+      releaseTask(task, { type: 'result', result });
+      return result;
+    } catch (error) {
+      releaseTask(task, { type: 'error', error });
+      throw error;
+    }
+  }
+
   // sourceStructures：设置 → 模板文件当前启用的用户结构 { [sourceType]: { headers, versionLabel } }，冻结进导入计划。
-  // targetMonth：导入账期，用于预检阶段找出可补录的通道明细行（v3.2.17）。
+  // targetMonth：导入账期；计划附带该账期的拒付明细状态，供预检弹窗提示与「本月无拒付明细」勾选。
   async function inspectSelectedFiles(filePaths, onProgress, sourceStructures = null, targetMonth = null) {
-    return runWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress);
+    const plan = await inspectImportPlan(filePaths, onProgress, sourceStructures, targetMonth);
+    const month = normalizeYearMonth(targetMonth);
+    return month ? { ...plan, disputeStatus: getDisputeStatus(database.db, month) } : plan;
+  }
+
+  // 有合格的内存档位时，按可用内存用多个线程同时检查；否则一个线程逐个检查。两种方式得到同一份计划。
+  async function inspectImportPlan(filePaths, onProgress, sourceStructures, targetMonth) {
+    const paths = resolveInspectionPaths(filePaths);
+    // 最高一档的候选包含全部预检档位：都不合格时，不必去数工作表。
+    const admission = importAdmissionFor('inspect-plan', vccInspectAction(Infinity));
+    if (!admission) {
+      return runWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress);
+    }
+    let threadLimit = 1;
+    return runAdmittedTask('inspect-plan', {
+      admission,
+      chooseActionKey: async (signal) => {
+        threadLimit = await inspectionThreadLimit(paths, availableParallelism, { signal });
+        return vccInspectAction(threadLimit);
+      },
+      onProgress,
+      cancelMessage: '已取消预检',
+      retryOriginal: true,
+      start: (budget) => {
+        const pool = startInspectionPool({
+          filePaths: paths,
+          threads: Math.min(budget.threads, threadLimit),
+          createWorker: workerFactory,
+          resourceLimits: budget.resourceLimits,
+          payload: { sourceStructures, readerBudgets: budget.readerBudgets, memoryLimits: budget.memoryLimits },
+          onProgress,
+          onDiagnostic: reportDiagnostic
+        });
+        return { ...pool, promise: pool.promise.then((files) => assembleImportPlan(files, { sourceStructures, targetMonth })) };
+      },
+      startOriginal: (task) => startWorker('inspect-plan', { filePaths, sourceStructures, targetMonth }, onProgress, { task })
+    });
+  }
+
+  // 提交前拦下缺少拒付明细、声明矛盾的导入，不生成批次与存档；导入 worker 内另有同一规则兜底。
+  function assertImportDisputeRequirement({ targetMonth, inspectedFiles, noDisputeDeclared }) {
+    const month = normalizeYearMonth(targetMonth);
+    if (!month) throw new Error(`导入账期格式无效：${targetMonth || ''}`);
+    const sourceTypes = new Set(inspectedFiles.flatMap((file) => file.sheets.map((sheet) => sheet.sourceType)));
+    const disputeState = getDisputeImportState(database.db, month);
+    if (noDisputeDeclared && (disputeState.state !== 'none' || sourceTypes.has(SOURCE_TYPES.DISPUTE))) {
+      throw operationError('vcc-no-dispute-declaration-conflict', `${month} 已有 VCC拒付明细，不能同时勾选「本月无拒付明细」，请重新预检`);
+    }
+    const gap = disputeGapMessage({ targetMonth: month, ...disputeState });
+    if (sourceTypes.has(SOURCE_TYPES.CHANNEL) && !sourceTypes.has(SOURCE_TYPES.DISPUTE) && gap && !noDisputeDeclared) {
+      throw operationError('vcc-dispute-required', gap);
+    }
   }
 
   async function validateImportPlan(plan, onProgress) {
@@ -546,15 +761,27 @@ function createVccFinancialOpService({
       importBatchId
     );
     const targetMonth = normalizeYearMonth(payload && payload.targetMonth);
-    return runWorker('import', {
+    const importPayload = {
       ...payload,
       provenance: { appVersion, buildSha },
       batchId: importBatchId,
       batchContext,
       archiveHandoffFiles: frozenArchiveHandoffFiles
-    }, onProgress, {
-      recoverImportBatchId: importBatchId,
-      recoverImportTargetMonth: targetMonth
+    };
+    const recovery = { recoverImportBatchId: importBatchId, recoverImportTargetMonth: targetMonth };
+    const admission = importAdmissionFor('import', VCC_IMPORT_ACTION);
+    if (!admission) return runWorker('import', importPayload, onProgress, recovery);
+    // 仍是一个线程，写库逻辑不变；取得档位只是先确认有足够的可用内存，并在读取阶段检查用量，开始写正式表后不因内存中止。
+    //   等待期间批次还没有建立，取消不会留下导入记录；读取途中超额时不自动重来（批次已建、可能已有原表写入）。
+    return runAdmittedTask('import', {
+      admission,
+      chooseActionKey: () => VCC_IMPORT_ACTION,
+      onProgress,
+      cancelMessage: 'VCC 财务OP导入已取消，数据未进入有效数据集',
+      start: (budget, task) => startWorker('import',
+        { ...importPayload, readerBudgets: budget.readerBudgets, memoryLimits: budget.memoryLimits },
+        onProgress, { ...recovery, task }),
+      startOriginal: (task) => startWorker('import', importPayload, onProgress, { ...recovery, task })
     });
   }
 
@@ -592,8 +819,9 @@ function createVccFinancialOpService({
     if (!task) return { status: 'idle' };
     if (task.action === 'export-review') return task.cancelReview();
     const worker = task.worker;
+    const control = task.control;
     const completion = task.completion;
-    if (task.kind === 'direct' || task.protected || !worker) {
+    if (task.kind === 'direct' || task.protected || (!worker && !control)) {
       const outcome = await completion;
       if (outcome.type === 'result') {
         return { status: 'completed', protected: task.protected || task.kind === 'direct' };
@@ -611,7 +839,8 @@ function createVccFinancialOpService({
       await onCancellationAccepted();
     }
     try {
-      worker.postMessage({ type: 'cancel' });
+      if (control) control.cancel();
+      else worker.postMessage({ type: 'cancel' });
     } catch (_error) {
       const outcome = await completion;
       if (task.action !== 'import' && !READ_ONLY_TASKS.has(task.action)) repository.recoverInterruptedImports(database.db);
@@ -645,7 +874,7 @@ function createVccFinancialOpService({
             : '任务执行失败'
         };
       }
-      if (activeTask === task) await worker.terminate();
+      if (activeTask === task) await (control || worker).terminate();
       if (task.action !== 'import' && !READ_ONLY_TASKS.has(task.action)) repository.recoverInterruptedImports(database.db);
       return { status: 'cancelled', forced: true };
     }
@@ -693,15 +922,14 @@ function createVccFinancialOpService({
     };
   }
 
+  // 录入前要重新核对全月原表（千万行），在 worker 里执行，不占用主进程。
   function initializeOpening(payload, operationContext) {
-    return runDirectTask('initialize-opening', () => (
-      initializeOpeningBalances({
-        db: database.db,
-        targetMonth: payload && payload.targetMonth,
-        entries: payload && payload.entries,
-        note: payload && payload.note
-      })
-    ));
+    return runWorker('initialize-opening', {
+      targetMonth: payload && payload.targetMonth,
+      entries: payload && payload.entries,
+      note: payload && payload.note,
+      operationContext
+    });
   }
 
   async function listImportMonths() {
@@ -837,20 +1065,22 @@ function createVccFinancialOpService({
   }
 
   async function resolveDatasetArchiveSources(payload = {}) {
-    const tableName = payload.sourceType === SOURCE_TYPES.SYSTEM_OP
-      ? 'vcc_fin_op_system_snapshots'
-      : 'vcc_fin_op_effective_rows';
+    const monthTable = {
+      [SOURCE_TYPES.SYSTEM_OP]: 'vcc_fin_op_system_snapshots',
+      [SOURCE_TYPES.DISPUTE]: 'vcc_fin_op_dispute_rows'
+    }[payload.sourceType];
+    const tableName = monthTable || 'vcc_fin_op_effective_rows';
     const columns = database.db.prepare(`PRAGMA table_info(${tableName})`).all();
     if (!columns.some((column) => column.name === 'import_source_id')) return [];
     const archiveService = typeof archiveServiceProvider === 'function'
       ? archiveServiceProvider()
       : null;
-    const rows = payload.sourceType === SOURCE_TYPES.SYSTEM_OP
+    const rows = monthTable
       ? database.db.prepare(`
           SELECT DISTINCT snapshot.import_source_id AS referenced_source_id,
                  s.id, s.archive_artifact_id, s.archive_state, s.bound_at,
                  s.source_file_name, s.source_sha256, s.source_size_bytes
-          FROM vcc_fin_op_system_snapshots AS snapshot
+          FROM ${monthTable} AS snapshot
           LEFT JOIN vcc_fin_op_import_sources AS s ON s.id = snapshot.import_source_id
           WHERE snapshot.target_month = ? AND snapshot.import_source_id IS NOT NULL
           ORDER BY snapshot.import_source_id
@@ -962,6 +1192,21 @@ function createVccFinancialOpService({
     const datasets = database.db.prepare(`
       SELECT * FROM vcc_fin_op_datasets WHERE target_month = ? ORDER BY dataset_type
     `).all(yearMonth);
+    // 拒付明细没有 datasets 登记（归档合同固定五类）：有行即列出，状态随该月归档结果。
+    const dispute = database.db.prepare(`
+      SELECT COUNT(*) AS row_count, MAX(first_imported_at) AS generated_at
+      FROM vcc_fin_op_dispute_rows WHERE target_month = ?
+    `).get(yearMonth);
+    if (Number(dispute.row_count) > 0) {
+      const archived = database.db.prepare(`
+        SELECT 1 FROM vcc_fin_op_runs WHERE target_month = ? AND status = 'archived' LIMIT 1
+      `).get(yearMonth);
+      datasets.push({
+        dataset_type: SOURCE_TYPES.DISPUTE,
+        data_status: archived ? 'archived' : 'unprocessed',
+        generated_at: dispute.generated_at
+      });
+    }
     const raw = datasets.map((row) => ({
       tableName: SOURCE_LABELS[row.dataset_type] || row.dataset_type,
       sourceType: row.dataset_type,
@@ -1269,6 +1514,7 @@ function createVccFinancialOpService({
 
   return {
     inspectSelectedFiles,
+    assertImportDisputeRequirement,
     validateImportPlan,
     importSelectedFiles,
     calculate,

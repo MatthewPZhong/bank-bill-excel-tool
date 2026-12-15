@@ -10,6 +10,12 @@ const {
 const VCC_ARCHIVE_MODULE_ID = 'vcc-financial-op';
 const VCC_IMPORT_SOURCE_OPERATION = 'vccFinancialOp:import:apply';
 const VCC_IMPORT_HOLD_TYPE = 'vcc-import-source';
+// 仍引用导入来源的业务表；少列一张，对应原件就会被存档中心当作无人使用而清理。
+const BUSINESS_REFERENCE_TABLES = Object.freeze([
+  'vcc_fin_op_effective_rows',
+  'vcc_fin_op_system_snapshots',
+  'vcc_fin_op_dispute_rows'
+]);
 function payloadFromArgs(args) {
   if (Array.isArray(args)) return args[0] && typeof args[0] === 'object' ? args[0] : {};
   return args && typeof args === 'object' ? args : {};
@@ -89,11 +95,7 @@ function tableHasColumn(db, tableName, columnName) {
 
 function activeReferenceCounts(db) {
   const branches = [];
-  for (const tableName of [
-    'vcc_fin_op_effective_raw_fallback',
-    'vcc_fin_op_effective_rows',
-    'vcc_fin_op_system_snapshots'
-  ]) {
+  for (const tableName of ['vcc_fin_op_effective_raw_fallback', ...BUSINESS_REFERENCE_TABLES]) {
     if (!tableHasColumn(db, tableName, 'import_source_id')) continue;
     branches.push(`
       SELECT import_source_id, COUNT(*) AS reference_count
@@ -117,10 +119,7 @@ function activeReferenceCounts(db) {
 // 逐来源判断“是否仍被引用”，走 import_source_id 前导索引，代价随来源数而非有效行数增长。
 // activeReferenceCounts 的全表聚合保留给需要精确计数的调用方。
 function createReferenceProbe(db) {
-  const businessStatements = [
-    'vcc_fin_op_effective_rows',
-    'vcc_fin_op_system_snapshots'
-  ].filter((tableName) => tableHasColumn(db, tableName, 'import_source_id'))
+  const businessStatements = BUSINESS_REFERENCE_TABLES.filter((tableName) => tableHasColumn(db, tableName, 'import_source_id'))
     .map((tableName) => db.prepare(`
       SELECT 1 AS present FROM ${tableName} WHERE import_source_id = ? LIMIT 1
     `));
@@ -239,7 +238,7 @@ function bindReadyArtifact(db, archiveRepository, source, artifact, options = {}
 
   const sourceId = Number(source.id);
   const probe = options.referenceProbe || createReferenceProbe(db);
-  // fallback 绑定后会被删除，hold 只取决于有效行 / 系统快照是否仍引用该来源。
+  // fallback 绑定后会被删除，hold 只取决于有效行 / 系统快照 / 拒付明细是否仍引用该来源。
   const stillReferenced = probe.hasBusinessReferences(sourceId);
   const holdExists = options.holdOwners instanceof Map
     ? options.holdOwners.get(sourceId)?.has(Number(artifact.id)) === true

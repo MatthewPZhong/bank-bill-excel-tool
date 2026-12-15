@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
 
 const { createArchiveRepository } = require('../../../src/backend/database/archive-repository');
+const { NEW_TABLES, downgradeToV3228 } = require('../../helpers/vcc-legacy-storage');
 const {
   ensureVccFinancialOpTablesSupport
 } = require('../../../src/backend/vcc-financial-op-db/migrations');
@@ -802,6 +803,33 @@ test('历史来源仅在 flow identity、文件名、artifact、SHA 和大小唯
       WHERE artifact_id = ? AND owner_module = 'vcc-financial-op'
         AND owner_type = 'vcc-import-source' AND owner_id = ?
     `).get(artifactId, String(source.id)).count, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('v3.2.29：没有拒付相关表的旧 v1 库带存档引用时仍能保留数据重建，并补齐新表', (t) => {
+  const directory = tempDir(t);
+  const archiveRootDir = path.join(directory, 'archive-root');
+  const sourcePath = path.join(directory, 'tool-data.sqlite');
+  const targetPath = path.join(directory, 'tool-data.sqlite.vcc-next');
+  const { recordId } = createLegacyDatabase(sourcePath);
+  const { artifactId } = seedExactHistoricalArchive(sourcePath, recordId, { archiveRootDir });
+  const legacy = new DatabaseSync(sourcePath);
+  downgradeToV3228(legacy);
+  legacy.close();
+
+  const result = buildVccStorageCandidate({ sourcePath, targetPath, archiveRootDir, availableBytes: 1024 ** 4 });
+  assert.equal(result.historicalLineage.boundSources, 1);
+  const db = new DatabaseSync(targetPath, { readOnly: true });
+  try {
+    assert.equal(storageContractVersion(db), 3);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM archive_artifact_holds WHERE artifact_id = ? AND owner_type = 'vcc-import-source'")
+      .get(artifactId).n, 1);
+    for (const tableName of NEW_TABLES) {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?").get(tableName).n, 3, tableName);
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 1);
   } finally {
     db.close();
   }

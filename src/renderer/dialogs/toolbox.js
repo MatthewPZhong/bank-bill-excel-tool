@@ -2,12 +2,17 @@
   'use strict';
 
   function createToolboxDialogs({ api, modalBridge, ui }) {
-    const { createAlertDialog, escapeHtml } = ui;
-    const { host, registerModal, pushModal, replaceModal } = modalBridge;
+    const { createAlertDialog, createConfirmDialog, escapeHtml } = ui;
+    const { host, registerModal, pushModal, replaceModal, closeModal } = modalBridge;
     const document = global.document;
     const window = global;
     let nextReadId = 0;
     const readId = () => `split-${Date.now()}-${++nextReadId}`;
+    // 上次未导出成功的拆分：{ sourceFilePath, splitReadToken, draft }。放在工厂里，关闭工具箱后再打开仍可续接；
+    //   Main 的读取会话是否还有效、源文件有没有变化，在续接时由 Main 核对。
+    let unfinishedSplit = null;
+    // 源文件已变化时 Main 已释放会话，没有可续接的内容。
+    const SPLIT_SOURCE_CHANGED_CODES = ['TOOLBOX_SPLIT_READ_CONTEXT_STALE', 'ARCHIVE_INPUT_CHANGED'];
 
     function createFieldValuesSession(session) {
       const fields = new Map();
@@ -190,8 +195,12 @@
         return !destroyed && handle?.isOpen() && generation === requestGeneration;
       }
 
-      function releaseSession(session) {
+      // keep：没有导出成功就结束时，留下来源、token 与已填选择，供下次点【导入文件】时续接。
+      function releaseSession(session, { keep = false } = {}) {
         if (!session) return;
+        if (keep && session.splitReadToken) {
+          unfinishedSplit = { sourceFilePath: session.sourceFilePath, splitReadToken: session.splitReadToken, draft: session.draft };
+        }
         session.fieldValues?.dispose();
         session.headers = [];
         session.valuesByField = {};
@@ -210,7 +219,7 @@
         onDispose() {
           destroyed = true;
           requestGeneration += 1;
-          releaseSession(splitSession);
+          releaseSession(splitSession, { keep: true });
           if (metadataRequestId) Promise.resolve(api.splitCancelRead({ version: 2, requestId: metadataRequestId })).catch(() => {});
         }
       });
@@ -252,16 +261,16 @@
         };
       }
 
-      function showToolboxAlert(message, { lines = [], scrollable = false, logReport = null } = {}) {
+      function showToolboxAlert(message, { lines = [], scrollable = false, logReport = null, onConfirm = null } = {}) {
         if (!live() || !handle.isTop()) return;
         const safeLines = Array.isArray(lines) ? lines.filter((line) => line != null && String(line) !== '') : [];
         const html = [escapeHtml(String(message || ''))]
           .concat(safeLines.map((line) => escapeHtml(String(line))))
           .join('<br>');
         return pushModal(handle, () => {
-          const alert = createAlertDialog(html, logReport
+          const alert = createAlertDialog(html, { onConfirm, ...(logReport
             ? { logDomain: 'toolbox', logMessage: String(logReport.message), logDetails: logReport.details }
-            : { skipLogReport: true });
+            : { skipLogReport: true }) });
           if (scrollable) alert.querySelector('.alert-card').classList.add('toolbox-split-rows-result');
           return alert;
         });
@@ -366,8 +375,10 @@
         const payload = session.payload;
         const isRows = payload.mode === 'rows';
         const isMultiple = payload.mode === 'multiple';
+        let keep = true;
         try {
           const result = await api.splitExport(payload);
+          keep = result?.status !== 'success' && !SPLIT_SOURCE_CHANGED_CODES.includes(result?.code);
           if (!live(session.generation) || splitSession !== session) return;
           if (!result || result.status === 'cancelled') {
             setToolboxStatus('已取消拆分');
@@ -399,22 +410,62 @@
         } finally {
           splitExportInFlight = false;
           if (live(session.generation)) syncToolboxRunningUi();
-          releaseSession(session);
+          releaseSession(session, { keep });
+          // 导出期间工具箱被强制关闭时已先留下续接信息，导出成功后一并清除。
+          if (!keep && unfinishedSplit?.splitReadToken === payload.splitReadToken) unfinishedSplit = null;
         }
       }
 
-      splitImportBtn.addEventListener('click', async () => {
+      splitImportBtn.addEventListener('click', () => {
+        if (!live() || !handle.isTop() || isToolboxRunning()) return;
+        if (unfinishedSplit) askUnfinishedSplit(unfinishedSplit);
+        else importSplitSource();
+      });
+
+      function askUnfinishedSplit(unfinished) {
+        const fileName = unfinished.sourceFilePath.split(/[\\/]/).pop();
+        pushModal(handle, () => {
+          // 弹窗只能成功关闭一次，连续点击不会重复执行。
+          const closeThen = (next) => () => {
+            if (closeModal(confirm, { status: 'submitted' }).status === 'closed') next();
+          };
+          const confirm = createConfirmDialog({
+            message: `上次导入的「${escapeHtml(fileName)}」还没有拆分完成，是否继续拆分？<br>继续会恢复已填的设置，无需重新读取。`,
+            confirmText: '继续拆分',
+            middleText: '重新选择文件',
+            cancelText: '取消',
+            onConfirm: closeThen(() => importSplitSource(unfinished)),
+            onMiddle: closeThen(() => importSplitSource())
+          });
+          return confirm;
+        });
+      }
+
+      // unfinished：续接上次未完成的拆分，由 Main 核对源文件后直接返回原读取结果；不传则选择新文件。
+      async function importSplitSource(unfinished = null) {
         if (!live() || !handle.isTop() || isToolboxRunning()) return;
         releaseSession(splitSession);
         const generation = ++requestGeneration;
         splitImportInFlight = true;
-        setToolboxStatus('正在读取表头与数据行数');
+        setToolboxStatus(unfinished ? '正在恢复上次的拆分' : '正在读取表头与数据行数');
         syncToolboxRunningUi();
         try {
           metadataRequestId = readId();
-          const result = await api.splitRead({ version: 2, scanKind: 'metadata', requestId: metadataRequestId });
+          const result = await api.splitRead({ version: 2, requestId: metadataRequestId,
+            ...(unfinished ? { scanKind: 'resume', splitReadToken: unfinished.splitReadToken } : { scanKind: 'metadata' }) });
           metadataRequestId = null;
+          // 取消选择文件时 Main 仍保留上次的会话，可继续续接；其余结果表示它已被替换或失效。
+          if (result && result.status !== 'cancelled') unfinishedSplit = null;
           if (!live(generation) || !handle.isTop()) return;
+          if (unfinished && result?.status !== 'success') {
+            unfinishedSplit = null;
+            setToolboxStatus('上次的拆分不能继续', 'error');
+            showToolboxAlert(`上次的拆分不能继续：${result?.message || '读取信息已失效，请重新选择'}`, {
+              lines: result?.detailLines, logReport: toolboxFailureLog('续接上次拆分失败', result),
+              onConfirm: () => importSplitSource()
+            });
+            return;
+          }
           if (!result || result.status === 'cancelled') {
             setToolboxStatus('已取消拆分');
             return;
@@ -450,13 +501,21 @@
           splitImportInFlight = false;
           setToolboxStatus(result.executionMode === 'low' ? '已完成低内存读取，等待拆分设置；低内存模式可能需要更多磁盘读写。' : '等待拆分设置');
           syncToolboxRunningUi();
-          pushModal(handle, () => createSplitFieldPickerDialog({
+          const draft = unfinished?.draft || null;
+          const createPicker = draft?.mode === 'multiple' ? createMultipleSplitFieldPickerDialog : createSplitFieldPickerDialog;
+          pushModal(handle, () => createPicker({
             ...session,
             _session: session,
+            initialDraft: draft,
             onComplete: () => submitSplit(session),
-            onCancel: () => { if (splitSession === session) releaseSession(session); }
+            onCancel: () => {
+              if (splitSession !== session) return;
+              releaseSession(session, { keep: true });
+              setToolboxStatus('拆分未完成，再次点【导入文件】可继续');
+            }
           }));
         } catch (error) {
+          unfinishedSplit = null;
           if (!live(generation)) return;
           releaseSession(splitSession);
           setToolboxStatus('读取失败', 'error');
@@ -465,7 +524,7 @@
           splitImportInFlight = false;
           if (live(generation)) syncToolboxRunningUi();
         }
-      });
+      }
 
       return overlay;
     }
@@ -485,7 +544,7 @@
     }
 
     function createSplitFieldPickerDialog({ headers = [], valuesByField = {}, splitReadToken = '',
-      dataRowCount, maxRowSplitFiles, onComplete = null, onCancel = null, _session = { draft: null } } = {}) {
+      dataRowCount, maxRowSplitFiles, initialDraft = null, onComplete = null, onCancel = null, _session = { draft: null } } = {}) {
       let safeHeaders = Array.isArray(headers) ? headers : [];
       let safeValuesByField = (valuesByField && typeof valuesByField === 'object') ? valuesByField : {};
 
@@ -707,7 +766,8 @@
         _session.draft = {
           mode: rowsCheck.checked ? 'rows' : 'single',
           fieldIndex: fieldSelect.value,
-          values: getSelectedValues(),
+          // 续接时可选值可能还没读回，不能按当前列表过滤掉已恢复的选择。
+          values: [...selectedValues],
           rowsPerFile: rowsInput.value
         };
         const byRows = rowsCheck.checked;
@@ -734,6 +794,8 @@
         valuesGeneration += 1;
         fieldSubscription?.update(rowsCheck.checked ? [] : [currentFieldName()]);
         if (rowsCheck.checked) multipleFilesCheck.checked = false;
+        // 续接后从按行拆分改回按字段拆分：已恢复的选择要读回可选值才能显示和提交。
+        else if (selectedValues.size > 0) _session.fieldValues?.load(currentFieldName());
         updateCompleteState();
         if (rowsCheck.checked && !rowsInput.disabled) rowsInput.focus();
       });
@@ -754,7 +816,7 @@
           headers: safeHeaders,
           valuesByField: safeValuesByField,
           splitReadToken, dataRowCount, maxRowSplitFiles,
-          initialGroup: { field: currentFieldName(), values: getSelectedValues() },
+          initialGroup: { field: currentFieldName(), values: [...selectedValues] },
           _session,
           onComplete,
           onCancel
@@ -807,6 +869,7 @@
         }
       });
 
+      if (initialDraft) fieldSelect.value = initialDraft.fieldIndex;
       fieldSubscription = _session.fieldValues?.subscribe([currentFieldName()], (field) => {
         if (!lifecycle.isActive() || rowsCheck.checked || currentFieldName() !== field) return;
         currentValuesList = fieldState(_session, safeValuesByField, field).values;
@@ -814,6 +877,14 @@
       });
       // 初始只展示默认首字段；首次点击值入口才扫描。
       refreshValues();
+      if (initialDraft) {
+        selectedValues = new Set(initialDraft.values);
+        rowsInput.value = initialDraft.rowsPerFile;
+        rowsCheck.checked = initialDraft.mode === 'rows';
+        if (rowsCheck.checked) fieldSubscription?.update([]);
+        else if (selectedValues.size > 0) _session.fieldValues?.load(currentFieldName());
+        updateCompleteState();
+      }
       return overlay;
     }
 
@@ -821,6 +892,7 @@
       headers = [],
       valuesByField = {},
       initialGroup = null,
+      initialDraft = null,
       splitReadToken = '', dataRowCount, maxRowSplitFiles,
       onComplete = null,
       onCancel = null,
@@ -878,19 +950,23 @@
       // 缓存可接纳迟到结果，共享面板只响应最近一次打开意图。
       let panelIntentGeneration = 0;
       let busy = false;
+      const initialEntry = fieldState(_session, safeValuesByField, safeHeaders[initialFieldIndex]);
       const initialValues = new Set(
         (initialGroup && Array.isArray(initialGroup.values) ? initialGroup.values : [])
-          .filter((value) => fieldState(_session, safeValuesByField, safeHeaders[initialFieldIndex]).values.includes(value))
+          .filter((value) => initialEntry.state !== 'complete' || initialEntry.values.includes(value))
       );
-      const groups = [{
-        id: nextGroupId++,
-        fileName: '',
-        fieldIndex: initialFieldIndex,
-        selectedValues: initialValues
-      }];
+      const groups = initialDraft
+        ? initialDraft.groups.map((group) => ({
+          id: nextGroupId++, fileName: group.fileName, fieldIndex: group.fieldIndex, selectedValues: new Set(group.values)
+        }))
+        : [{
+          id: nextGroupId++,
+          fileName: '',
+          fieldIndex: initialFieldIndex,
+          selectedValues: initialValues
+        }];
 
       let fieldSubscription = null;
-      _session.draft = { mode: 'multiple', groups };
       const lifecycle = bindPicker(overlay, dialog, { onComplete, onCancel, beforeSubmit: _session.prepareSubmit }, () => {
         fieldSubscription?.dispose();
         closeValuesPanel();
@@ -949,6 +1025,10 @@
       }
 
       function updateCompleteState() {
+        // 关闭视图会清空 groups，草稿必须是独立副本。
+        _session.draft = { mode: 'multiple', groups: groups.map((group) => ({
+          fileName: group.fileName, fieldIndex: group.fieldIndex, values: [...group.selectedValues]
+        })) };
         completeButton.disabled = busy || groups.some((group) => (
           String(group.fileName || '').trim() === ''
           || fieldNameOf(group) === ''
@@ -1209,6 +1289,9 @@
         updateCompleteState();
         hintEl.textContent = valuesHint(fieldState(_session, safeValuesByField, field));
       });
+      if (initialDraft) {
+        for (const group of groups) if (group.selectedValues.size > 0) _session.fieldValues?.load(fieldNameOf(group));
+      }
       renderGroups();
       return overlay;
     }

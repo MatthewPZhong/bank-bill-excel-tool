@@ -961,7 +961,17 @@ function loadToolboxSharedStrings(zip, entry, sourceFile = '', options = {}) {
       });
       stream.on('data', (chunk) => {
         if (settled) return;
-        if (cancelToken && cancelToken.cancelled) {
+        let cancelled;
+        try {
+          cancelled = Boolean(cancelToken && cancelToken.cancelled);
+        } catch (error) {
+          // 取消标记里的执行期检查（如内存不足）主动中止，与文件内容无关：原样透出，不包装成 XML 无效。
+          settled = true;
+          try { stream.destroy(); } catch (_destroyError) {}
+          reject(error);
+          return;
+        }
+        if (cancelled) {
           const error = new ToolboxXlsxFormatError(
             `${sourceFile || '该文件'}：sharedStrings.xml 读取已取消`,
             { sourceFile }

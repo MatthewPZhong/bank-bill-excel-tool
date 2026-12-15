@@ -12,9 +12,9 @@ const {
   VCC_STORAGE_GUARD_TRIGGER_PREFIX,
   assertVccStorageContract,
   createSlimEffectiveRowsTable,
-  ensureVccChannelCorrectionsTable,
   setVccStorageContractVersion
 } = require('../backend/vcc-financial-op-db/storage-contract');
+const { ensureVccStorageCompletion } = require('../backend/vcc-financial-op-db/storage-completion');
 
 const PRE_SWITCH_PHASES = new Set(['prepared', 'copying', 'verifying']);
 const JOURNAL_SCHEMA_VERSION = 1;
@@ -950,6 +950,8 @@ function activeSourceReferenceSql(alias = 'source') {
                WHERE fallback.import_source_id = ${alias}.id)
     OR EXISTS (SELECT 1 FROM main.vcc_fin_op_system_snapshots snapshot
                WHERE snapshot.import_source_id = ${alias}.id)
+    OR EXISTS (SELECT 1 FROM main.vcc_fin_op_dispute_rows dispute
+               WHERE dispute.import_source_id = ${alias}.id)
   )`;
 }
 
@@ -1599,10 +1601,7 @@ function buildVccStorageCandidate(options) {
           boundArtifactEvidence: boundHistoricalArtifacts
         });
     const removedReadyFallbacks = resetVccData ? 0 : removeVerifiedReadyFallbacks(targetDb);
-    if (!resetVccData) {
-      refreshImportRecordSummaries(targetDb);
-      reconcileVccHolds(targetDb);
-    }
+    if (!resetVccData) refreshImportRecordSummaries(targetDb);
     processed += 1;
     emitProgress(
       onProgress,
@@ -1612,9 +1611,11 @@ function buildVccStorageCandidate(options) {
       resetVccData ? '保留非 VCC 与 Archive 证据' : '刷新血缘状态'
     );
     createSecondarySchema(sourceDb, targetDb);
-    // v3.2.17 新增受保护表（通道补录记录）：旧 v1 源库没有，按当前结构在候选库补建空表，
+    // 各版本新增的受保护表与列：旧 v1 源库没有，按当前结构在候选库补齐，
     // 写保护由下面的合同安装器随其他受保护表一并安装；源库不变。
-    ensureVccChannelCorrectionsTable(targetDb);
+    ensureVccStorageCompletion(targetDb);
+    // 原件引用要查全部受保护表（含上一步补齐的表）。
+    if (!resetVccData) reconcileVccHolds(targetDb);
     // 保留旧 COW 的 v1 → v2 中间步骤，由合同安装器继续升级至 v3。
     setVccStorageContractVersion(targetDb, VCC_STORAGE_CONTRACT_VERSION);
     const userVersion = pragmaValue(sourceDb, 'user_version');

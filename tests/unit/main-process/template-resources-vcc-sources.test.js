@@ -13,7 +13,7 @@ const { createTemplateResourceService } = require('../../../src/main-process/tem
 const { runTemplateInspection } = require('../../../src/main-process/template-resources/inspection-runner');
 const { resolveVccSourceStructures } = require('../../../src/main-process/vcc-financial-op-source-structures');
 const {
-  PENDING_V1_HEADERS, REQUIRED_HEADERS, SOURCE_TYPES: T, SYSTEM_OP_HEADERS, getSourceDefinition
+  EXPORT_ONLY_STRUCTURES, PENDING_V1_HEADERS, REQUIRED_HEADERS, SOURCE_TYPES: T, SYSTEM_OP_HEADERS, getSourceDefinition
 } = require('../../../src/backend/vcc-financial-op/definitions');
 const { createTemplateResourceStore } = require('../../helpers/template-resource-store');
 
@@ -91,10 +91,21 @@ test('必用列缺少、与旧 48 列 Pending 模板相同、表头含布尔值�
   const missing = await prepare(env.service, 'vcc-channel', env.write('通道-缺列.xlsx',
     getSourceDefinition(T.CHANNEL).headers.filter((header) => header !== '实际到账金额')));
   assert.equal(check(missing, '必用列').detail, '缺少 实际到账金额（程序按列名读取，区分大小写）');
+  const unmatched = await prepare(env.service, 'vcc-channel', env.write('通道-缺主对账id.xlsx',
+    getSourceDefinition(T.CHANNEL).headers.filter((header) => header !== '主对账id')));
+  assert.equal(check(unmatched, '必用列').detail, '缺少 主对账id（程序按列名读取，区分大小写）', '没有这一列就无法匹配拒付明细');
 
   const legacy = await prepare(env.service, 'vcc-removed-pending', env.write('Pending-旧48列.xlsx', PENDING_V1_HEADERS));
   assert.equal(legacy.verdict, 'fail');
   assert.equal(check(legacy, '识别冲突').detail, '与「旧 48 列 VCC Pending 模板」当前结构相同，导入时无法区分');
+
+  // 软件自己导出的文件（末尾加了列）：启用后能把导出文件再导回来，主体与回填记录会丢失。
+  for (const { sourceType, name, headers } of EXPORT_ONLY_STRUCTURES) {
+    const exported = await prepare(env.service, sourceType === T.CHANNEL ? 'vcc-channel' : 'vcc-dispute', env.write(`导出-${sourceType}.xlsx`, headers));
+    assert.equal(exported.verdict, 'fail', name);
+    assert.equal(check(exported, '识别冲突').detail, `与「${name}」当前结构相同，导入时无法区分`);
+    assert.equal((await env.service.commitImport({ importToken: exported.importToken, enable: true })).status, 'failed', name);
+  }
 
   // 明细：导入预检（富工作簿）读作 true，明细流式读取读作 1，启用后会在读取时判为表头变化。
   const boolean = await prepare(env.service, 'vcc-recharge-refund', env.write('充值-布尔表头.xlsx', [...RECHARGE, true]));

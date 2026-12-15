@@ -12,6 +12,7 @@ const { getMainFileMatchers, copyFiles } = require('app-builder-lib/out/fileMatc
 const { computeFileSets } = require('app-builder-lib/out/util/appFileCopier');
 const asar = require('@electron/asar');
 const { PHASES, profile } = require('../../src/main-process/execution-descriptors/memory-profiles');
+const { VCC_MEMORY_PROFILE_IDS, vccMemoryProfile } = require('../../src/main-process/execution-descriptors/vcc-memory-profiles');
 const repo = path.resolve(__dirname, '../..');
 const modulePath = 'src/main-process/execution-descriptors/memory-evidence.js';
 
@@ -29,7 +30,8 @@ function identity(root) {
 
 
 function manualApproval(root) {
-  const configs = Object.keys(PHASES).flatMap((phase) => ['normal', 'low'].map((mode) => profile(phase, mode)));
+  const configs = [...Object.keys(PHASES).flatMap((phase) => ['normal', 'low'].map((mode) => profile(phase, mode))),
+    ...VCC_MEMORY_PROFILE_IDS.map((profileId) => vccMemoryProfile(profileId))];
   // Electron 实际读取 ASAR；仅 Windows 平台事实为测试注入，不宣称运行了 Windows 安装包。
   const code = `const { qualifiedProfile } = require(${JSON.stringify(path.join(root, modulePath))});
     const manifest = require(${JSON.stringify(path.join(root, 'src/main-process/execution-descriptors/memory-qualification.json'))});
@@ -100,11 +102,11 @@ function manualApproval(root) {
     const manifest = JSON.parse(fs.readFileSync(path.join(repo, qualificationPath), 'utf8'));
     assert.equal(manifest.schemaVersion, 2);
     for (const file of [archive, missing]) {
-      // v3.2.20：业务OP数据核对下线，资格清单删除 10 个 bizop-* 配置，剩余 8 个；数量取自清单本身。
-      assert.equal(manifest.profiles.length, 8);
-      assert.deepEqual(manualApproval(file), Array(manifest.profiles.length).fill(manifest.approval.reference));
+      // 工具箱 8 个配置沿用清单的确认记录；VCC 导入 4 个档位（v3.2.29 起）各自带确认记录。
+      assert.equal(manifest.profiles.length, 12);
+      assert.deepEqual(manualApproval(file), manifest.profiles.map((item) => (item.approval || manifest.approval).reference));
     }
-    pass('Electron 包内人工确认可批准全部 8 个配置，缺少 lock 不再阻断人工启用');
+    pass('Electron 包内人工确认可批准全部 12 个配置，缺少 lock 不再阻断人工启用');
     console.log(`==== ${passed}/7 PASS ====`);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 })().catch((error) => { console.error('FAILURES', error); process.exitCode = 1; });

@@ -328,6 +328,7 @@ const {
 } = require('./main-process/vcc-op-calc/save-run-lifecycle');
 // v3.1.6：VCC财务OP校验（四类明细幂等、逐币种计算、系统OP比较与归档）。
 const { createVccFinancialOpService } = require('./main-process/vcc-financial-op-service');
+const { describeVccDiagnostic } = require('./main-process/vcc-financial-op-diagnostics');
 const { resolveVccSourceStructures } = require('./main-process/vcc-financial-op-source-structures');
 const { resolveFlowStatementStructure } = require('./main-process/flow-statement-structure');
 const { bankStatementSourceHeaders, resolveBankStatementStructure } = require('./main-process/bank-statement-structure');
@@ -491,6 +492,7 @@ const {
 //   路由只决定临时目录位置与发布 kind；普通文件分支的生成同样走 dispatchLargeSplit。回传契约逐字节一致（前端零改动）。
 const { shouldUseLargeChannel } = require('./main-process/toolbox-large-split-router');
 const { dispatchLargeSplit } = require('./main-process/toolbox-large-split-dispatch');
+const { createVccImportAdmission } = require('./main-process/vcc-financial-op-import-admission');
 const { createToolboxSplitReadOwner } = require('./main-process/toolbox-split-read-owner');
 const { recoverToolboxScanResources } = require('./main-process/toolbox-scan-resources');
 // v2.1.9 N5 T26（spec §5.4 🔴 对外契约破坏性变更）：场景命中行独立报表 writer
@@ -762,6 +764,7 @@ const {
   normalizeMaintainedBigAccounts,
   resolveRecognizedBigAccount
 } = require('./main-process/big-account-recognition');
+const { validateAccountMappings } = require('./main-process/account-mapping-validation');
 const {
   NAME_SOURCE_LABELS: BIG_ACCOUNT_NAME_SOURCE_LABELS,
   buildBigAccountNameSources,
@@ -1219,6 +1222,16 @@ const vccOpCalcSession = createVccOpCalcSession({
   getDb: () => database && database.db
 });
 
+// 每代后台 runtime 各有一个：退出失败后恢复运行时会换新的 runtime，旧的准入对象已关闭，不再使用。
+const vccImportAdmissions = new WeakMap();
+function getVccImportAdmission() {
+  const runtime = backgroundExecutionRuntimeManager.get();
+  if (!vccImportAdmissions.has(runtime)) {
+    vccImportAdmissions.set(runtime, createVccImportAdmission({ governor: runtime.resourceGovernor }));
+  }
+  return vccImportAdmissions.get(runtime);
+}
+
 function getVccFinancialOpService() {
   if (!database || !database.db) throw new Error('数据库未初始化');
   if (!vccFinancialOpService) {
@@ -1258,6 +1271,10 @@ function getVccFinancialOpService() {
           domain: 'vcc-financial-op'
         });
       },
+      operationDiagnosticLogger: (diagnostic) => {
+        appendActivityLogEntry({ ...describeVccDiagnostic(diagnostic), source: 'main', domain: 'vcc-financial-op' });
+      },
+      importAdmissionProvider: getVccImportAdmission,
       archiveRepositoryProvider: () => (
         archiveCenterService
         && archiveCenterService.service
@@ -2866,8 +2883,10 @@ function readTemplateAccountValuesForLog(template) {
 //   其余连续 4 位以上的数字（数字之间可夹空格、连字符、点，如按四位一组书写的号码；含全角数字）一律只写位数
 function maskAccountLikeTextForLog(text, accountValues = []) {
   let masked = String(text == null ? '' : text);
+  // v3.2.29：带空格的账号（NGN wallet）另按去掉空格的写法（NGNwallet）替换，账单明细与文件名里可能是这种写法
   Array.from(new Set((Array.isArray(accountValues) ? accountValues : [])
     .map((value) => String(value == null ? '' : value).trim())
+    .flatMap((value) => [value, value.replace(/\s+/g, '')])
     .filter((value) => value !== '')))
     .sort((left, right) => right.length - left.length)
     .forEach((value) => {
@@ -3204,6 +3223,30 @@ function buildBigAccountRecognitionBasis({
       clearingAccountId: normalizeCell(mapping && mapping.clearingAccountId)
     }))
     .filter((mapping) => mapping.bankId && mapping.clearingAccountId);
+  const containsFullBankId = (text, bankId) => matchMerchantIds(text, bankId, { requireFullMerchantId: true }) !== 'none';
+  // v3.2.29：以下规则只在账户映射里有带空格的账户号（NGN wallet）时生效，纯不带空格的映射仍按原有的双向子串识别。
+  const compactSpaces = (text) => text.replace(/\s+/g, '');
+  const spacedMappings = bridgeMappings.filter((mapping) => /\s/.test(mapping.bankId));
+  // 单元格里完整写着该账户号（字符之间可夹分隔符）；账户号以数字开头 / 结尾时，紧挨着的不能还是数字或年月日：
+  //   「NGN wallet 20261210」「NGNwallet 2月」是 NGN wallet 加日期，不是 NGN wallet 2
+  const bankIdPatterns = new Map();
+  const isWrittenInFull = (cellText, bankId) => {
+    if (!containsFullBankId(cellText, bankId)) return false;
+    if (!bankIdPatterns.has(bankId)) {
+      const chars = Array.from(bankId.replace(/[\s\-_()（）[\]【】]/g, ''));
+      const body = chars.map((char) => char.replace(/[.*+?^${}|\\/]/g, '\\$&')).join('[\\s\\-_()（）[\\]【】]*');
+      bankIdPatterns.set(bankId, new RegExp(`${/[0-9]/.test(chars[0]) ? '(?<![0-9])' : ''}${body}${
+        /[0-9]/.test(chars[chars.length - 1]) ? '(?![0-9年月日])' : ''}`));
+    }
+    return bankIdPatterns.get(bankId).test(cellText);
+  };
+  const isStrictlyLonger = (longer, bankId) => containsFullBankId(longer, bankId) && !containsFullBankId(bankId, longer);
+  // 单元格写着更长的账户号（NGN wallet 2）时，其中较短的（NGN wallet、NGNwallet）不算，不按账户映射的枚举顺序取。
+  //   不带空格的账户号只在单元格里完整写着某个带空格账户号时才这样判断，并排除没有完整写出的：只靠反向子串命中
+  //   （单元格写 NGNwallet，映射里是 NGNwallet2），或把后面日期的首位当成自己的末位（单元格写 NGN wallet 20261210）
+  const isCoveredInCell = (cellText, bankId, spacedInCell) => (/\s/.test(bankId) || spacedInCell.length > 0)
+    && (!isWrittenInFull(cellText, bankId)
+      || bridgeMappings.some((other) => isStrictlyLonger(other.bankId, bankId) && isWrittenInFull(cellText, other.bankId)));
   const bridgeCandidatesByBlock = [];
   const headerWindows = headerRowNumbers.map((headerRowNumber, index) => {
     const previousBoundary = index === 0 ? 0 : headerRowNumbers[index - 1];
@@ -3234,26 +3277,36 @@ function buildBigAccountRecognitionBasis({
       });
     // v3.2.21 B112：精确命中的候选排在模糊命中之前（与 findBigAccountMatchInRows 同一口径）。长账号按原文读取后，
     //   完整账号与其较短后缀可能同时命中，不能按账户映射的枚举顺序取。各自仍按离表头由近到远排列
+    //   v3.2.29：有带空格的账户号时，没有完整写出的模糊命中（「期初余额 0」里的 0 也是 622200010002 的一部分）再往后排
     const exactBridgeCandidates = [];
     const fuzzyBridgeCandidates = [];
+    const partialBridgeCandidates = [];
     const seenBridgeCandidates = new Set();
     for (let rowIndex = unverifiedLongNumber ? -1 : candidateRowsWithSource.length - 1; rowIndex >= 0; rowIndex -= 1) {
       const candidateRow = candidateRowsWithSource[rowIndex];
       for (const cellText of candidateRow.cells) {
+        const spacedInCell = spacedMappings.filter((mapping) => isWrittenInFull(cellText, mapping.bankId));
         for (const mapping of bridgeMappings) {
-          const matchType = matchMerchantIds(cellText, mapping.bankId);
+          // v3.2.29：带空格的网银账户号（NGN wallet）须完整出现在单元格里，只写着其中一段（NGN、wallet）的单元格不算
+          const spacedBankId = /\s/.test(mapping.bankId);
+          let matchType = matchMerchantIds(cellText, mapping.bankId, { requireFullMerchantId: spacedBankId });
           if (matchType === 'none') continue;
-          const candidateKey = `${candidateRow.sourceRow}\u0000${mapping.clearingAccountId}\u0000${matchType}`;
+          // 整个单元格只差空格（NGNwallet 2）按精确命中，与明细取值忽略空格的口径一致
+          if (spacedBankId && compactSpaces(cellText) === compactSpaces(mapping.bankId)) matchType = 'exact';
+          if (matchType === 'fuzzy' && ((spacedBankId && !spacedInCell.includes(mapping))
+            || isCoveredInCell(cellText, mapping.bankId, spacedInCell))) continue;
+          const partial = matchType === 'fuzzy' && spacedMappings.length > 0 && !isWrittenInFull(cellText, mapping.bankId);
+          const candidateKey = `${candidateRow.sourceRow}\u0000${mapping.clearingAccountId}\u0000${matchType}\u0000${partial}`;
           if (seenBridgeCandidates.has(candidateKey)) continue;
           seenBridgeCandidates.add(candidateKey);
-          (matchType === 'exact' ? exactBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
+          (matchType === 'exact' ? exactBridgeCandidates : partial ? partialBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
             sourceRow: candidateRow.sourceRow,
             clearingAccountId: mapping.clearingAccountId
           }));
         }
       }
     }
-    bridgeCandidatesByBlock.push(Object.freeze(exactBridgeCandidates.concat(fuzzyBridgeCandidates)));
+    bridgeCandidatesByBlock.push(Object.freeze(exactBridgeCandidates.concat(fuzzyBridgeCandidates, partialBridgeCandidates)));
     return Object.freeze({
       headerRowNumber: headerRowNumber + rowNumberOffset,
       candidateRows: Object.freeze(candidateRowsWithSource.map(
@@ -7774,10 +7827,14 @@ function registerAppHandlers() {
           && s.config && s.config.funcCategory === 'platform-order'
           && s.config.subCategory === 'refund-order-backfill'
       );
-      const workingDepositRows = refundBackfillEnabled
+      const workingRefundOrderRows = refundOrderSession ? structuredClone(refundOrderSession.rows) : []; // 已导退款表→真实行；未导→[]
+      // v3.2.29：退款场景启用但本批没有退款行（未导入退款表，或导入的表没有数据行）时同样不读入金表。
+      //   退款引擎在退款池为空处直接返回（r5-refund-order-backfill.js「空入参防御」，早于入金索引构建），
+      //   入金行此时无人消费；注入 [] 与读全表的对账结果相同（reconciliation-orchestrator-refund 单测钉死）。
+      const refundBackfillHasRefundRows = workingRefundOrderRows.length > 0;
+      const workingDepositRows = refundBackfillEnabled && refundBackfillHasRefundRows
         ? structuredClone(database.readLinkedTableRows('bank-deposit') || [])
         : [];
-      const workingRefundOrderRows = refundOrderSession ? structuredClone(refundOrderSession.rows) : []; // 已导退款表→真实行；未导→[]
       // v3.1.7（🔴 资金红线）：Payment 与 R5s2-recon 统一读取调拨对账单派生工作副本。
       //   此处只判定 Payment 开关；不再单独读取 mid-allocation 原始订单交给 Payment。
       const r5s2Scenario = dispatchScenarios.find(
@@ -9149,78 +9206,6 @@ function registerBackgroundHandlers() {
   });
 }
 
-function validateAccountMappings(mappings) {
-  const cleanedMappings = [];
-  const bankAccountSeen = new Set();
-
-  for (const mapping of mappings) {
-    const bankAccountId = String(mapping.bankAccountId || '').trim();
-    const clearingAccountId = String(mapping.clearingAccountId || '').trim();
-
-    if (!bankAccountId && !clearingAccountId) {
-      continue;
-    }
-
-    if (!bankAccountId || !clearingAccountId) {
-      return {
-        status: 'error',
-        message: '账户映射存在未填写完整的行，请补全后再保存'
-      };
-    }
-
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(bankAccountId)) {
-      return {
-        status: 'error',
-        message: '网银大账号ID仅支持1-64位字母、数字、下划线、中划线'
-      };
-    }
-
-    if (bankAccountSeen.has(bankAccountId)) {
-      return {
-        status: 'error',
-        message: '网银大账号ID不可重复，请重新确认'
-      };
-    }
-
-    if (clearingAccountId.length > 128) {
-      return {
-        status: 'error',
-        message: '清结算系统大账户ID长度不能超过128位'
-      };
-    }
-
-    const noCurrency = Boolean(mapping.noCurrency);
-    const currency = String(mapping.currency || '').trim();
-
-    if (noCurrency && !currency) {
-      return {
-        status: 'error',
-        message: '请填写币种'
-      };
-    }
-
-    if (noCurrency && !/^[A-Z]{3,5}$/i.test(currency)) {
-      return {
-        status: 'error',
-        message: '币种代码无效'
-      };
-    }
-
-    bankAccountSeen.add(bankAccountId);
-    cleanedMappings.push({
-      bankAccountId,
-      clearingAccountId,
-      noCurrency,
-      currency: noCurrency ? currency.toUpperCase() : currency
-    });
-  }
-
-  return {
-    status: 'success',
-    mappings: cleanedMappings
-  };
-}
-
 // v3.2.15（D7）：账户映射的作用范围 —— { channelId } 为渠道层，{ templateId } 或数字为模板（兼容旧调用）。
 function normalizeAccountMappingScopeArg(scope) {
   if (scope && typeof scope === 'object') {
@@ -9281,6 +9266,10 @@ function registerAccountMappingHandlers() {
           message: validationResult.message,
           errorCode: 'ACCOUNT_MAPPING_VALIDATE',
           detailLines: ['账户映射存在格式或完整性问题，未执行保存。'],
+          ...(validationResult.logMaskValues ? {
+            persistedDetailLines: ['账户映射存在格式或完整性问题，未执行保存。'],
+            logMaskValues: validationResult.logMaskValues
+          } : {}),
           context: { ...scope, mappings }
         });
       }
@@ -18143,6 +18132,8 @@ async function previewAutomationStatementImport(inputFilePaths) {
   return {
     status: 'error',
     message: (result && result.message) || '明细账单导入失败',
+    // 消息里带账号时另给的脱敏摘要：交给 Billflow 的结果与自动化日志用它，原文只进本机的报错文件
+    ...(result && typeof result.logMessage === 'string' ? { logMessage: result.logMessage } : {}),
     errorCode: (result && result.errorCode) || 'FILE_IMPORT_RUNTIME',
     detailLines: result && Array.isArray(result.detailLines) ? result.detailLines : []
   };
@@ -22286,7 +22277,7 @@ function registerNewAccountHandlers() {
   const vccImportPlans = new Map();
   const vccImportPlanOwners = new WeakSet();
   const {
-    publicImportPlan, resolveImportPlan, collectChannelCorrections, planError: vccPlanError
+    publicImportPlan, resolveImportPlan, planError: vccPlanError
   } = require('./backend/vcc-financial-op/workbook-import-plan');
   ipcMain.handle('vccFinancialOp:import:pick-files', async (event, payload = {}) => {
     const owner = event.sender;
@@ -22328,6 +22319,10 @@ function registerNewAccountHandlers() {
     prepare: async (event, payload = {}) => {
       const plan = vccImportPlans.get(event.sender.id);
       const inspectedFiles = resolveImportPlan(plan, payload);
+      const noDisputeDeclared = payload.noDisputeDeclared === true;
+      getVccFinancialOpService().assertImportDisputeRequirement({
+        targetMonth: payload.targetMonth, inspectedFiles, noDisputeDeclared
+      });
       await getVccFinancialOpService().validateImportPlan(plan, (progress) => {
         if (!event.sender.isDestroyed()) event.sender.send('vccFinancialOp:import:progress', progress);
       });
@@ -22339,7 +22334,7 @@ function registerNewAccountHandlers() {
       return {
         proceed: true,
         fileDescriptors,
-        channelCorrections: collectChannelCorrections(inspectedFiles),
+        noDisputeDeclared,
         filePlan: {
           version: 1,
           allocation: 'eager',
@@ -22399,7 +22394,7 @@ function registerNewAccountHandlers() {
         const businessPayload = {
           targetMonth: payload.targetMonth,
           files: frozenFiles,
-          channelCorrections: prepared.channelCorrections || []
+          noDisputeDeclared: prepared.noDisputeDeclared
         };
         const result = await service.importSelectedFiles(businessPayload, (progress) => {
           if (event && event.sender && !event.sender.isDestroyed()) {
@@ -25294,19 +25289,21 @@ function clearToolboxSplitReadContext(context) {
 }
 
 function assertToolboxSplitSourceFresh(context, sourceEvidence) {
+  // 会话已清除，带上错误码让界面不再询问续接；不带时会被任务生命周期记成通用的证据采集失败。
+  const stale = (message) => Object.assign(new Error(message), { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE' });
   let stat;
   try {
     stat = fs.statSync(context.sourceFilePath, { bigint: true });
   } catch (_error) {
     clearToolboxSplitReadContext(context);
-    throw new Error('拆分源文件已不存在，请重新选择');
+    throw stale('拆分源文件已不存在，请重新选择');
   }
   if (!sourceEvidence
       || sourceEvidence.filePath !== context.sourceFilePath
       || !sourceSnapshotMatchesStat(context.snapshot, stat)
       || !sourceSnapshotMatchesStat(sourceEvidence.sourceSnapshot, stat)) {
     clearToolboxSplitReadContext(context);
-    throw new Error('拆分源文件在读取后已变化，请重新选择');
+    throw stale('拆分源文件在读取后已变化，请重新选择');
   }
 }
 
@@ -27321,6 +27318,11 @@ async function shutdownBackgroundExecutionRuntimeGracefully() {
         details: pending.cleanupFailures.map((item) => `${item.code || 'PENDING'}: ${item.message || '清理待重试'}`) });
       } catch (error) { console.warn('扫描补偿诊断写入日志失败，责任记录继续保留', error); }
     }
+  }
+  // VCC 选文件预检不在业务登记的等待范围内，可能正持有本 runtime 的内存额度：先取消并等线程全部退出。
+  const vccImportAdmission = runtime && vccImportAdmissions.get(runtime);
+  if (vccImportAdmission && !(await vccImportAdmission.close()).closed) {
+    throw Object.assign(new Error('VCC 财务OP预检线程尚未关闭'), { code: 'VCC_IMPORT_CLOSE_UNCONFIRMED' });
   }
   const report = await backgroundExecutionRuntimeManager.shutdown({ timeoutMs: 5000 });
   const leakedTransports = Array.isArray(report && report.leakedTransports)

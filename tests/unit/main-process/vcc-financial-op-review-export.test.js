@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
@@ -18,8 +19,8 @@ const { pendingContentHash } = require('../../../src/backend/vcc-financial-op/ro
 
 test('真实导入和计算 → 同快照 E/A/P → 全主体 Sheet1 与关联原表；业务库只读且原件只扫描一次', async (t) => {
   const f = await createReviewFixture(t);
-  assert.equal(f.imported.physicalFileCount, 1); assert.equal(f.imported.businessSheetCount, 6);
-  assert.equal(f.imported.readRowCount, 26, '系统 OP 统计 18 行原表数据，而非 2 个快照');
+  assert.equal(f.imported.physicalFileCount, 1); assert.equal(f.imported.businessSheetCount, 7);
+  assert.equal(f.imported.readRowCount, 28, '系统 OP 统计 18 行原表数据，而非 2 个快照');
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
   const before = f.db.prepare('SELECT total_changes() n').get().n;
   const prepared = await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.9' });
@@ -359,53 +360,83 @@ test('导入时为用户结构的原件：原表页按导入时结构输出，�
   assert.equal(rechargeSheet.getRow(1).values.includes('fee'), false);
 });
 
-test('通道明细预检补录：待确认表按补录记录核验原件血缘，并在原表行显示补录后的值', async (t) => {
-  const f = await createReviewFixture(t, { subjects: ['甲'], correctChannelAmount: true });
+test('通道明细自动回填：待确认表按回填记录核验原件血缘，并在原表行显示回填后的值', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'], backfillChannelAmount: true });
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_channel_corrections').get().n, 1);
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
-  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.17' });
+  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });
   await writeReviewWorkbook({ filePath: outputPath, manifestPath, assetsDir: f.assetsDir });
   await validateReviewWorkbook({ filePath: outputPath, manifestPath });
   const book = new ExcelJS.Workbook(); await book.xlsx.readFile(outputPath);
   const channel = book.worksheets.find((sheet) => sheet.getRow(1).values.includes('渠道订单号'));
   const headers = channel.getRow(1).values;
-  assert.equal(String(channel.getCell(2, headers.indexOf('交易金额')).value), '3');
+  assert.equal(String(channel.getCell(2, headers.indexOf('实际到账金额')).value), '3');
   assert.equal(channel.getCell(2, headers.indexOf('渠道订单号')).value, 'channel-甲');
 });
 
-test('通道明细预检补录：原金额为无缓存值公式时，待确认表直接写补录值，不因原公式失败', async (t) => {
-  const f = await createReviewFixture(t, { subjects: ['甲'], correctChannelAmount: 'formula' });
-  const correction = f.db.prepare('SELECT field_name, original_value, corrected_value FROM vcc_fin_op_channel_corrections').all();
-  assert.deepEqual(correction.map((row) => ({ ...row })), [{ field_name: '交易金额', original_value: '', corrected_value: '3' }]);
+test('历史人工补录的原金额为无缓存值公式时，待确认表直接写补录值，不因原公式失败', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'], backfillChannelAmount: true });
+  // 旧版本把没有计算结果的公式当成空值、由人工补录；现在这样的行直接过滤，造不出旧库。所以先按空单元格导入，
+  // 再把补录记录标为人工，并把归档原件换成同一份、但这一格是公式的文件。
+  assert.equal(f.db.prepare("UPDATE vcc_fin_op_channel_corrections SET origin = 'manual', value_source = NULL WHERE field_name = '实际到账金额'").run().changes, 1);
+  const { SOURCE_TYPES: TYPES, getSourceDefinition } = require('../../../src/backend/vcc-financial-op/definitions');
+  const original = XLSX.readFile(f.filePath);
+  original.Sheets['甲'][XLSX.utils.encode_cell({ r: 1, c: getSourceDefinition(TYPES.CHANNEL).indexes.实际到账金额 })] = { t: 'n', f: '1+2' };
+  XLSX.writeFile(original, f.filePath);
+  const bytes = fs.readFileSync(f.filePath), sha256 = createHash('sha256').update(bytes).digest('hex');
+  fs.copyFileSync(f.filePath, path.join(f.archiveRoot, 'blobs', sha256));
+  f.db.prepare('UPDATE archive_blobs SET sha256 = ?, size_bytes = ?, relative_path = ?').run(sha256, bytes.length, `blobs/${sha256}`);
+  f.db.prepare("UPDATE archive_artifacts SET metadata_json = json_set(metadata_json, '$.vccSourceSha256', ?, '$.vccSourceSizeBytes', ?)").run(sha256, bytes.length);
+  f.db.prepare('UPDATE vcc_fin_op_import_sources SET source_sha256 = ?, source_size_bytes = ?').run(sha256, bytes.length);
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
-  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.17' });
+  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });
   await writeReviewWorkbook({ filePath: outputPath, manifestPath, assetsDir: f.assetsDir });
   await validateReviewWorkbook({ filePath: outputPath, manifestPath });
   const book = new ExcelJS.Workbook(); await book.xlsx.readFile(outputPath);
   const channel = book.worksheets.find((sheet) => sheet.getRow(1).values.includes('渠道订单号'));
   const headers = channel.getRow(1).values;
-  assert.equal(String(channel.getCell(2, headers.indexOf('交易金额')).value), '3');
+  assert.equal(String(channel.getCell(2, headers.indexOf('实际到账金额')).value), '3');
 });
 
-test('通道明细预检补录：用户模板改名“交易金额”时，待确认表按导入时列映射显示补录值', async (t) => {
+test('通道明细自动回填：用户模板没有「结算金额」列时待确认表照常导出', async (t) => {
   const { SOURCE_TYPES: TYPES, getSourceDefinition } = require('../../../src/backend/vcc-financial-op/definitions');
-  const channelHeaders = getSourceDefinition(TYPES.CHANNEL).headers.map((h) => (h === '交易金额' ? '新交易金额' : h));
+  const headers = getSourceDefinition(TYPES.CHANNEL).headers.filter((header) => header !== '结算金额');
+  const f = await createReviewFixture(t, {
+    subjects: ['甲'], backfillChannelAmount: true, sourceStructures: { [TYPES.CHANNEL]: { headers, versionLabel: 'V2' } }
+  });
+  assert.deepEqual(f.db.prepare('SELECT field_name FROM vcc_fin_op_channel_corrections ORDER BY id').all().map((row) => row.field_name),
+    ['实际到账金额'], '结算金额不参与计算，不补');
+  const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
+  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
+  await extractReviewSources({ manifestPath });
+  await writeReviewWorkbook({ filePath: outputPath, manifestPath, assetsDir: f.assetsDir });
+  await validateReviewWorkbook({ filePath: outputPath, manifestPath });
+  const book = new ExcelJS.Workbook(); await book.xlsx.readFile(outputPath);
+  const channel = book.worksheets.find((sheet) => sheet.getRow(1).values.includes('渠道订单号'));
+  const written = channel.getRow(1).values;
+  assert.equal(written.includes('结算金额'), false, '附页按导入时的表头输出');
+  assert.equal(String(channel.getCell(2, written.indexOf('实际到账金额')).value), '3');
+});
+
+test('通道明细自动回填：用户模板改名“实际到账金额”时，待确认表按导入时列映射显示回填值', async (t) => {
+  const { SOURCE_TYPES: TYPES, getSourceDefinition } = require('../../../src/backend/vcc-financial-op/definitions');
+  const channelHeaders = getSourceDefinition(TYPES.CHANNEL).headers.map((h) => (h === '实际到账金额' ? '新实际到账金额' : h));
   const f = await createReviewFixture(t, {
     subjects: ['甲'],
-    correctChannelAmount: true,
+    backfillChannelAmount: true,
     sourceStructures: { [TYPES.CHANNEL]: { headers: channelHeaders, versionLabel: 'V2' } }
   });
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_channel_corrections').get().n, 1);
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
-  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.17' });
+  await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });
   await writeReviewWorkbook({ filePath: outputPath, manifestPath, assetsDir: f.assetsDir });
   await validateReviewWorkbook({ filePath: outputPath, manifestPath });
   const book = new ExcelJS.Workbook(); await book.xlsx.readFile(outputPath);
   const channel = book.worksheets.find((sheet) => sheet.getRow(1).values.includes('渠道订单号'));
   const headers = channel.getRow(1).values;
-  assert.equal(headers.includes('交易金额'), false);
-  assert.equal(String(channel.getCell(2, headers.indexOf('新交易金额')).value), '3');
+  assert.equal(headers.includes('实际到账金额'), false);
+  assert.equal(String(channel.getCell(2, headers.indexOf('新实际到账金额')).value), '3');
 });

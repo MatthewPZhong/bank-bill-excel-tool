@@ -4,28 +4,21 @@ const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 const {
   assertVccStorageContract,
-  ensureVccChannelCorrectionsTable,
   getVccStorageContractVersion,
   migrateVccStorageContractV3
 } = require('./storage-contract');
+const { ensureVccStorageCompletion, vccStorageCompletionRequired } = require('./storage-completion');
 
-const CHANNEL_CORRECTIONS_TABLE = 'vcc_fin_op_channel_corrections';
-
-// v3.2.17 新增受保护表 vcc_fin_op_channel_corrections。v3.2.16 及更早的 v2/v3 库没有这张表，
-// 而合同断言要求表集合严格一致，所以在断言前用专用连接补齐（建表＋写保护），
-// 并在同一事务内做合同断言：库在其他方面不合规时整体回滚，不修改任何内容。
-function addMissingChannelCorrectionsTable(dbPath, version) {
+// 合同版本不变、随程序版本新增的受保护表与列，旧的 v2/v3 库都没有，而合同断言要求表集合严格一致，
+// 所以在断言前用专用连接一次补齐，并在同一事务内做合同断言：库在其他方面不合规时整体回滚，不修改任何内容。
+function completeVccStorageFile(dbPath, version, faultInjector) {
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec('PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE');
-    ensureVccChannelCorrectionsTable(db);
-    assertVccStorageContract(db, version);
-    db.exec('COMMIT');
-  } catch (error) {
-    if (db.isTransaction) {
-      try { db.exec('ROLLBACK'); } catch (rollbackError) { error.rollbackError = rollbackError; }
-    }
-    throw error;
+    db.exec('PRAGMA busy_timeout = 30000');
+    ensureVccStorageCompletion(db, {
+      faultInjector,
+      beforeCommit: () => assertVccStorageContract(db, version)
+    });
   } finally { db.close(); }
 }
 
@@ -34,22 +27,25 @@ function upgradeVccStorageFile(dbPath, { faultInjector } = {}) {
   if (!fs.existsSync(dbPath)) return { upgraded: false, fromVersion: 1, toVersion: 1 };
   let inspector = new DatabaseSync(dbPath, { readOnly: true });
   let version;
-  let missingCorrectionsTable = false;
+  let completionRequired = false;
   try {
     version = getVccStorageContractVersion(inspector);
-    missingCorrectionsTable = version >= 2 && !inspector.prepare(`
-      SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?
-    `).get(CHANNEL_CORRECTIONS_TABLE);
-    if (version >= 2 && !missingCorrectionsTable) assertVccStorageContract(inspector, version);
+    completionRequired = version >= 2 && vccStorageCompletionRequired(inspector);
+    if (version >= 2 && !completionRequired) assertVccStorageContract(inspector, version);
   } finally { inspector.close(); }
-  if (missingCorrectionsTable) addMissingChannelCorrectionsTable(dbPath, version);
-  if (version !== 2) return { upgraded: false, fromVersion: version, toVersion: version };
+  if (version !== 2) {
+    if (completionRequired) completeVccStorageFile(dbPath, version, faultInjector);
+    return { upgraded: false, fromVersion: version, toVersion: version };
+  }
 
+  // 缺表的 v2 库：补齐与 v2 → v3 放在同一事务，后半段失败时结构也回到升级前，旧版程序仍能打开。
   const migrationDb = new DatabaseSync(dbPath);
   let result;
   let failure;
   try {
-    migrationDb.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE');
+    // 补齐要重建带外键的表，须在开事务前关闭外键；提交前由 migrateVccStorageContractV3 做 foreign_key_check
+    migrationDb.exec(`PRAGMA foreign_keys = ${completionRequired ? 'OFF' : 'ON'}; PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE`);
+    if (completionRequired) ensureVccStorageCompletion(migrationDb, { faultInjector });
     result = migrateVccStorageContractV3(migrationDb, { faultInjector });
     migrationDb.exec('COMMIT');
     if (faultInjector) faultInjector('after-commit');
@@ -64,7 +60,8 @@ function upgradeVccStorageFile(dbPath, { faultInjector } = {}) {
   inspector = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const persistedVersion = getVccStorageContractVersion(inspector);
-    assertVccStorageContract(inspector, persistedVersion);
+    // 缺表的 v2 库回滚后仍缺表，不符合当前版本的表集合，不做这项断言
+    if (!(failure && completionRequired && persistedVersion === 2)) assertVccStorageContract(inspector, persistedVersion);
     if (failure) {
       failure.persistedContractVersion = persistedVersion;
       failure.migrationCommitted = persistedVersion === 3;

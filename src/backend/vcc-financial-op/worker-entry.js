@@ -5,7 +5,9 @@ const { DatabaseSync } = require('node:sqlite');
 const { ensureVccFinancialOpTablesSupport } = require('../vcc-financial-op-db/migrations');
 const { inspectFiles, importFiles } = require('./import-service');
 const { inspectWorkbookImportPlan, revalidateImportPlan } = require('./workbook-import-plan');
-const { calculateMonth } = require('./calculator');
+const { measureStage, runMeasured } = require('./import-metrics');
+const { calculateMonth, initializeOpeningBalances } = require('./calculator');
+const { checkExecutionMemory } = require('../../main-process/background-execution/execution-memory-options');
 const { writeDatasetWorkbook } = require('../../main-process/vcc-financial-op-dataset-writer');
 const { serializeError } = require('../../main-process/serialize-error');
 const {
@@ -54,6 +56,8 @@ function truncateWal(db) {
   }
 }
 
+const post = (message) => parentPort.postMessage(message);
+
 async function run() {
   const action = workerData.action;
   const rawPayload = workerData.payload || {};
@@ -62,7 +66,7 @@ async function run() {
         ...rawPayload,
         batchContext: freezeWorkerBatchContext(rawPayload.batchContext, { required: true })
       }
-    : action === 'calculate'
+    : ['calculate', 'initialize-opening'].includes(action)
       ? {
           ...rawPayload,
           operationContext: freezeWorkerOperationContext(
@@ -74,32 +78,45 @@ async function run() {
   const inspectionOptions = { shouldCancel: () => cancelRequested,
     onProgress: (progress) => parentPort.postMessage({ type: 'progress', progress }) };
   if (action === 'inspect-plan') {
-    return inspectWorkbookImportPlan(payload.filePaths, {
+    return runMeasured(action, post, (metrics) => inspectWorkbookImportPlan(payload.filePaths, {
       ...inspectionOptions,
       sourceStructures: payload.sourceStructures || null,
-      targetMonth: payload.targetMonth || null
-    });
+      targetMonth: payload.targetMonth || null,
+      metrics
+    }));
   }
-  if (action === 'revalidate-plan') { await revalidateImportPlan(payload.plan, inspectionOptions); return { valid: true }; }
+  if (action === 'revalidate-plan') {
+    await runMeasured(action, post, (metrics) => revalidateImportPlan(payload.plan, { ...inspectionOptions, metrics }));
+    return { valid: true };
+  }
   const db = openDb(workerData.dbPath);
   try {
     if (action === 'inspect') {
       return await inspectFiles(payload.filePaths);
     }
     if (action === 'import') {
-      try {
-        return await importFiles({
-          db,
-          ...payload,
-          shouldCancel: () => cancelRequested,
-          onProgress: (progress) => parentPort.postMessage({ type: 'progress', progress })
-        });
-      } finally {
-        truncateWal(db);
-      }
+      // 取得内存档位时给出本线程的份额；没有时（原来的方式）不检查。
+      const { memoryLimits = null, ...importPayload } = payload;
+      return await runMeasured(action, post, async (metrics) => {
+        try {
+          return await importFiles({
+            db,
+            ...importPayload,
+            checkMemory: memoryLimits ? () => { checkExecutionMemory(memoryLimits); } : null,
+            shouldCancel: () => cancelRequested,
+            onProgress: (progress) => parentPort.postMessage({ type: 'progress', progress }),
+            metrics
+          });
+        } finally {
+          await measureStage(metrics, 'checkpoint', () => truncateWal(db));
+        }
+      });
     }
     if (action === 'calculate') {
       return calculateMonth({ db, ...payload });
+    }
+    if (action === 'initialize-opening') {
+      return initializeOpeningBalances({ db, ...payload });
     }
     if (action === 'export-dataset') {
       return await writeDatasetWorkbook({

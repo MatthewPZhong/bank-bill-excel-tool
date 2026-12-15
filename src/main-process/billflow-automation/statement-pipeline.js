@@ -927,7 +927,7 @@ function createStatementPipeline({
       if (preview.status !== 'ready') {
         throw new AutomationTaskError(
           normalizeCell(preview.errorCode) || 'AUTOMATION_IMPORT_FAILED',
-          mask(preview.message || '明细账单导入失败'),
+          mask(preview.logMessage || preview.message || '明细账单导入失败'),
           { detailLines: [String(preview.message || ''), ...(Array.isArray(preview.detailLines) ? preview.detailLines : [])] }
         );
       }

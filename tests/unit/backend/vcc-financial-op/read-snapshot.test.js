@@ -445,7 +445,7 @@ test('B-05 active months 保留 orphan/失败审计可见性，并使用既有 e
   db.close();
 });
 
-test('B-06 delete targets 单次九查询派生完整 preview，单目标刷新 token 完全相同', () => {
+test('B-06 delete targets 固定查询次数派生完整 preview，单目标刷新 token 完全相同', () => {
   const db = createMigratedDb();
   repository.createImportBatch(db, {
     id: 'delete-batch', targetMonth: '2026-06', fileCount: 1
@@ -473,8 +473,8 @@ test('B-06 delete targets 单次九查询派生完整 preview，单目标刷新 
     taskGeneration: 11,
     trace: (entry) => listTrace.push(entry)
   });
-  assert.equal(listTrace.length, 9);
-  assert.equal(listed.targets.length, 5);
+  assert.equal(listTrace.length, 10);
+  assert.equal(listed.targets.length, 6);
   const recharge = listed.targets.find((target) => target.targetType === SOURCE_TYPES.RECHARGE);
   assert.equal(recharge.dataCount, 1);
   assert.equal(recharge.deletable, true);
@@ -487,7 +487,7 @@ test('B-06 delete targets 单次九查询派生完整 preview，单目标刷新 
     taskGeneration: 11,
     trace: (entry) => refreshTrace.push(entry)
   });
-  assert.equal(refreshTrace.length, 9);
+  assert.equal(refreshTrace.length, 10);
   assert.equal(refreshed.previewToken, recharge.previewToken);
   const effectivePlan = db.prepare(`
     EXPLAIN QUERY PLAN

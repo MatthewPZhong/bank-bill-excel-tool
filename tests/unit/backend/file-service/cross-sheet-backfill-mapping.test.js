@@ -869,6 +869,36 @@ test('账户冲突检查按 MerchantId 的账户键（去掉内部空白）：`1
     .map((issue) => [issue.rowNumber, issue.reason]), [[3, 'currency-conflicts-account']]);
 });
 
+// v3.2.29（带空格的网银账户号）：回填判断账户兜底币种与映射同一口径——带空格的映射键按忽略空格匹配
+test('账户管理的账户号带空格（NGN wallet）：币种与本表推断不同按冲突跳过，相同则由账户兜底给出币种、不补本表写法', (t) => {
+  const dir = makeTempDir(t);
+  const headers = ['Date', 'Acct', 'Ccy', 'In', 'Desc'];
+  const run = (account, currency) => {
+    const filePath = path.join(dir, `${account.length}-${account.codePointAt(3)}-${currency}.xlsx`);
+    writeWorkbook(filePath, {
+      main: [headers, ['2026-09-25', 'A', 'USD', 10, 'x'], ['', account, '', 2, 'Trade - $65.45']],
+      source: [['Date', 'Credit'], ['2026-09-26', 65.45]]
+    });
+    return buildMappedRows({
+      inputFilePath: filePath,
+      orderedTargetFields: ['BillDate', 'MerchantId', 'Currency', 'Credit Amount'],
+      mappingByField: { BillDate: 'Date', MerchantId: 'Acct', Currency: 'Ccy', 'Credit Amount': 'In' },
+      expectedSourceHeaders: headers,
+      currencyMappings: [{ englishCode: 'USD', aliases: [] }, { englishCode: 'EUR', aliases: [] }],
+      accountMappingByBankId: { A: { clearingAccountId: 'CA' }, 'NGN wallet': { clearingAccountId: 'CB', noCurrency: true, currency } },
+      crossSheetBackfillRule: rule()
+    });
+  };
+  for (const account of ['NGN wallet', 'NGN  wallet', 'NGN\u00a0wallet', 'NGNwallet']) {
+    const conflict = run(account, 'EUR');
+    assert.deepEqual(conflict.issues.filter((issue) => String(issue.type).startsWith('cross-sheet'))
+      .map((issue) => [issue.rowNumber, issue.reason]), [[3, 'currency-conflicts-account']], account);
+    const filled = run(account, 'USD');
+    assert.deepEqual(filled[2].slice(0, 3), ['2026-09-26', 'CB', 'USD'], account);
+    assert.deepEqual(filled.crossSheetBackfillPatches.map((patch) => patch.cells.map((cell) => cell.field)), [['Date']], account);
+  }
+});
+
 test('没有缓存结果的布尔公式按空值读取：命中待回填条件，按「没有结果的公式」跳过，不输出 false', async (t) => {
   const JSZip = require('jszip');
   const dir = makeTempDir(t);

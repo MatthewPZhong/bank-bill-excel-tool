@@ -6,6 +6,7 @@ const {
 } = require('./definitions');
 const { normalizeYearMonth } = require('./row-mapper');
 const repository = require('../vcc-financial-op-db/repository');
+const { getDisputeDeleteEvidence } = require('../vcc-financial-op-db/dispute-repository');
 const { preflightCalculation } = require('./calculator');
 const { buildArchiveEvidenceV2 } = require('./archive-evidence');
 const {
@@ -55,6 +56,7 @@ const ACTIVE_MONTHS_SQL = `
   UNION SELECT target_month FROM vcc_fin_op_runs
   UNION SELECT target_month FROM vcc_fin_op_archives
   UNION SELECT target_month FROM vcc_fin_op_opening_balances
+  UNION SELECT target_month FROM vcc_fin_op_subject_openings
   UNION SELECT target_month FROM vcc_fin_op_import_batches WHERE status = 'importing'
   UNION
   SELECT target_month FROM vcc_fin_op_import_records
@@ -74,16 +76,19 @@ const SOURCE_TARGET_TYPES = Object.freeze([
   SOURCE_TYPES.FEE_FX,
   SOURCE_TYPES.CHANNEL,
   SOURCE_TYPES.PENDING,
-  SOURCE_TYPES.SYSTEM_OP
+  SOURCE_TYPES.SYSTEM_OP,
+  SOURCE_TYPES.DISPUTE
 ]);
 
 const DELETE_TARGET_TYPES = Object.freeze({
   OPENING: 'opening_initialization',
+  SUBJECT_OPENING: 'subject_opening',
   RESULT: 'result'
 });
 
 const DELETE_TARGET_LABELS = Object.freeze({
   [DELETE_TARGET_TYPES.OPENING]: '首月期初初始化数据',
+  [DELETE_TARGET_TYPES.SUBJECT_OPENING]: '新主体期初数据',
   [DELETE_TARGET_TYPES.RESULT]: '财务OP校验结果表'
 });
 
@@ -574,6 +579,12 @@ function loadDeleteEvidenceV2(db, {
     GROUP BY target_month
     ORDER BY target_month
   `);
+  const subjectOpeningRows = executeQuery(db, trace, 'delete-subject-openings', `
+    SELECT subject, content_hash
+    FROM vcc_fin_op_subject_openings WHERE target_month = ?
+    ORDER BY subject
+  `, [month]).map((row) => ({ subject: row.subject, contentHash: row.content_hash }));
+  const dispute = getDisputeDeleteEvidence(db, month);
   const effectiveRows = executeQuery(db, trace, 'delete-effective-counts', `
     SELECT source_type, COUNT(*) AS row_count
     FROM vcc_fin_op_effective_rows WHERE target_month = ?
@@ -599,6 +610,7 @@ function loadDeleteEvidenceV2(db, {
   const effectiveCounts = Object.fromEntries(SOURCE_TARGET_TYPES.map((type) => [type, 0]));
   for (const row of effectiveRows) effectiveCounts[row.source_type] = Number(row.row_count);
   effectiveCounts[SOURCE_TYPES.SYSTEM_OP] = Number(systemRow.row_count);
+  effectiveCounts[SOURCE_TYPES.DISPUTE] = dispute.rowCount;
   const openingMonths = Object.freeze(openingRows.map((row) => String(row.target_month)));
   const openingRow = openingRows.find((row) => String(row.target_month) === month) || null;
   const firstMonth = moduleState.first_month === null ? null : String(moduleState.first_month);
@@ -620,12 +632,33 @@ function loadDeleteEvidenceV2(db, {
       firstMonth,
       openingMonths
     }),
+    subjectOpenings: Object.freeze(subjectOpeningRows),
+    dispute: Object.freeze(dispute),
     effectiveCounts: Object.freeze(effectiveCounts),
     systemSnapshotCount: Number(systemRow.row_count),
     activeBatchIds: Object.freeze(activeBatches.map((row) => String(row.id))),
     importingRecordIds: Object.freeze(importRecords.map((row) => Number(row.id))),
     firstMonth
   });
+}
+
+// 通道明细导入时按拒付明细确定主体：仍被依赖时不能先删（spec §3.3）。
+function disputeDeleteBlock(evidence) {
+  const { matchedMonths } = evidence.dispute;
+  const label = SOURCE_LABELS[SOURCE_TYPES.DISPUTE];
+  if (evidence.effectiveCounts[SOURCE_TYPES.CHANNEL] > 0) {
+    return {
+      code: 'dispute-channel-exists',
+      message: `${evidence.targetMonth} 已有${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}，导入时已按${label}确定主体；请先删除该月${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}`
+    };
+  }
+  if (matchedMonths.length > 0) {
+    return {
+      code: 'dispute-matched-by-other-month',
+      message: `该月${label}已被 ${matchedMonths.join('、')} 的${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}匹配，请先删除这些月份的${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}`
+    };
+  }
+  return null;
 }
 
 function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {}) {
@@ -640,6 +673,10 @@ function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {
   let preview;
   if (SOURCE_TARGET_TYPES.includes(targetType)) {
     const dataCount = Number(evidence.effectiveCounts[targetType]) || 0;
+    const isDispute = targetType === SOURCE_TYPES.DISPUTE;
+    // 拒付明细可能全部因其他账期已有而跳过：没有行，但导入记录仍使该月视为“已有拒付明细”，须能删除。
+    const hasTarget = dataCount > 0 || (isDispute && evidence.dispute.importRecordCount > 0);
+    const disputeBlock = isDispute && hasTarget ? disputeDeleteBlock(evidence) : null;
     let code = '';
     let message = '';
     if (archivedExists || (dataset && dataset.dataStatus === 'archived')) {
@@ -648,9 +685,11 @@ function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {
     } else if (activeExists) {
       code = 'active-vcc-task';
       message = '当前仍有 VCC 财务OP任务或原表导入进行中，禁止删除';
-    } else if (dataCount === 0) {
+    } else if (!hasTarget) {
       code = 'no-data';
       message = '当前选择没有可删除的有效数据';
+    } else if (disputeBlock) {
+      ({ code, message } = disputeBlock);
     }
     preview = {
       targetType,
@@ -661,6 +700,8 @@ function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {
       dataCount,
       count: dataCount,
       calculatedRunCount: calculatedRuns.length,
+      // 这些账期导入拒付时跳过了该月已有的行，删除后须重新导入那边的拒付才能再导入通道明细。
+      ...(isDispute ? { reimportMonths: evidence.dispute.reimportMonths } : {}),
       available: !code,
       deletable: !code,
       code,
@@ -698,6 +739,31 @@ function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {
       targetType,
       targetLabel: DELETE_TARGET_LABELS[targetType],
       count: evidence.openingCount,
+      calculatedRunCount: calculatedRuns.length,
+      available: !code,
+      deletable: !code,
+      code,
+      disabledReason: message,
+      message
+    };
+  } else if (targetType === DELETE_TARGET_TYPES.SUBJECT_OPENING) {
+    let code = '';
+    let message = '';
+    if (evidence.subjectOpenings.length === 0) {
+      code = 'no-opening-data';
+      message = '该月没有新主体期初数据。';
+    } else if (archivedExists) {
+      code = 'opening-archived';
+      message = '该月财务OP校验结果已归档，请先解归档后再删除新主体期初数据。';
+    } else if (activeExists) {
+      code = 'active-vcc-task';
+      message = '已有 VCC 财务OP任务正在运行，请完成后重试。';
+    }
+    preview = {
+      targetType,
+      targetLabel: DELETE_TARGET_LABELS[targetType],
+      count: evidence.subjectOpenings.length,
+      subjects: evidence.subjectOpenings.map((row) => row.subject),
       calculatedRunCount: calculatedRuns.length,
       available: !code,
       deletable: !code,
@@ -751,6 +817,7 @@ function listDeleteTargetsSnapshot(db, {
   const evidence = loadDeleteEvidenceV2(db, { targetMonth, taskGeneration, trace });
   const targetTypes = [...SOURCE_TARGET_TYPES];
   if (evidence.firstMonth === evidence.targetMonth) targetTypes.push(DELETE_TARGET_TYPES.OPENING);
+  if (evidence.subjectOpenings.length > 0) targetTypes.push(DELETE_TARGET_TYPES.SUBJECT_OPENING);
   if (evidence.runs.length > 0) targetTypes.push(DELETE_TARGET_TYPES.RESULT);
   return Object.freeze({
     targetMonth: evidence.targetMonth,
@@ -805,11 +872,18 @@ function loadResultMutationGateEvidence(db, targetMonth, {
     WHERE target_month = ?
     ORDER BY subject
   `, [nextMonth]);
+  // 下月已按“新主体”录过期初的主体（v3.2.29）；只有与本次归档主体重合时才阻止归档。
+  const nextSubjectOpeningRows = executeQuery(db, trace, 'result-write-next-subject-opening', `
+    SELECT subject FROM vcc_fin_op_subject_openings
+    WHERE target_month = ?
+    ORDER BY subject
+  `, [nextMonth]);
   return Object.freeze({
     taskGeneration: Number(taskGeneration),
     activeBatchIds: Object.freeze(activeBatches.map((row) => String(row.id))),
     importingRecordIds: Object.freeze(importRecords.map((row) => Number(row.id))),
-    nextOpeningSubjects: Object.freeze(nextOpeningRows.map((row) => String(row.subject)))
+    nextOpeningSubjects: Object.freeze(nextOpeningRows.map((row) => String(row.subject))),
+    nextSubjectOpeningSubjects: Object.freeze(nextSubjectOpeningRows.map((row) => String(row.subject)))
   });
 }
 

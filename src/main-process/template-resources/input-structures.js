@@ -48,6 +48,7 @@ const {
   FLOW_REQUIRED_HEADERS
 } = require('../../backend/vcc-op-calc-db/columns');
 const {
+  EXPORT_ONLY_STRUCTURES: VCC_EXPORT_ONLY_STRUCTURES,
   PENDING_V1_HEADERS,
   REQUIRED_HEADERS: VCC_REQUIRED_HEADERS,
   SOURCE_DEFINITIONS: VCC_SOURCE_DEFINITIONS,
@@ -250,8 +251,9 @@ function vccSource(sourceType, builtinHeaders) {
       builtinHeaders: () => [...builtinHeaders],
       required: () => [...VCC_REQUIRED_HEADERS[sourceType]]
     })]),
-    // 旧 48 列 Pending 模板不再接受导入，新结构不能与它相同。
-    fixedPeers: () => [{ name: '旧 48 列 VCC Pending 模板', headers: [...PENDING_V1_HEADERS] }],
+    // 旧 48 列 Pending 模板、软件自己导出的文件（末尾加了列）不接受导入，新结构不能与它们相同。
+    fixedPeers: () => [{ name: '旧 48 列 VCC Pending 模板', headers: [...PENDING_V1_HEADERS] },
+      ...VCC_EXPORT_ONLY_STRUCTURES.map(({ name, headers }) => ({ name, headers: [...headers] }))],
     runtimeHeaders: vccRuntimeHeaders(sourceType)
   });
 }
@@ -306,6 +308,7 @@ const INPUT_STRUCTURES = Object.freeze({
   'vcc-fee-fx': vccSource(VCC_SOURCE_TYPES.FEE_FX, VCC_SOURCE_DEFINITIONS[VCC_SOURCE_TYPES.FEE_FX].headers),
   'vcc-channel': vccSource(VCC_SOURCE_TYPES.CHANNEL, VCC_SOURCE_DEFINITIONS[VCC_SOURCE_TYPES.CHANNEL].headers),
   'vcc-removed-pending': vccSource(VCC_SOURCE_TYPES.PENDING, VCC_SOURCE_DEFINITIONS[VCC_SOURCE_TYPES.PENDING].headers),
+  'vcc-dispute': vccSource(VCC_SOURCE_TYPES.DISPUTE, VCC_SOURCE_DEFINITIONS[VCC_SOURCE_TYPES.DISPUTE].headers),
   'vcc-system-op': vccSource(VCC_SOURCE_TYPES.SYSTEM_OP, VCC_SYSTEM_OP_HEADERS),
   // 银行对账单：启用后同时接受内置 46 列（D17）；读出的行对应回内置 46 列。场景引用的银行字段受保护（bankFields），
   //   取值快照为对应后实际可用的内置列名，导入预检与切换版本按同一口径比较。

@@ -37,6 +37,11 @@ test('maskAccountLikeTextForLog：已知账号不论写法整体替换；其余�
   assert.equal(maskAccountLikeTextForLog('映射字段不存在：Transaction Description'), '映射字段不存在：Transaction Description');
   assert.equal(maskAccountLikeTextForLog('特征值「流水号」：筛选字段不存在：ABC123（第 12 行）'), '特征值「流水号」：筛选字段不存在：ABC123（第 12 行）');
   assert.equal(maskAccountLikeTextForLog(undefined), '');
+  // v3.2.29：已知账号带空格时，去掉空格的写法（账单明细、文件名里可能是这种写法）同样替换
+  assert.equal(
+    maskAccountLikeTextForLog('「NGN wallet」与文件「NGNwallet_12.xlsx」', ['NGN wallet']),
+    '「（10位账号）」与文件「（9位账号）_12.xlsx」'
+  );
 });
 
 test('模板包导入跳过模板时，活动日志的原因经 maskAccountLikeTextForLog 脱敏', () => {

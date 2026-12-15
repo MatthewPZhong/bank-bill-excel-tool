@@ -128,6 +128,16 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(await js(`document.getElementById('modalRoot').children.length`), 2);
     await js(`document.getElementById('modalRoot').lastElementChild.querySelector('[data-action="cancel"]').click();`); await flush();
     assert.equal(await js(`shellToolbox.isTop()`), true);
+    // 再次导入先用生产确认框询问，继续时向 Main 续接原 token。
+    await js(`document.querySelector('[data-action="split-import"]').click();`); await flush();
+    assert.match(await js(`document.querySelector('#modalRoot .feedback-dialog-card .alert-message').textContent`), /source\.xlsx.*是否继续拆分/);
+    assert.deepEqual(await js(`[...document.querySelectorAll('#modalRoot .feedback-dialog-card button')].map(button=>button.textContent)`), ['继续拆分', '重新选择文件', '取消']);
+    await js(`document.querySelector('#modalRoot .feedback-dialog-card [data-action="confirm"]').click();`); await flush();
+    assert.deepEqual(await js(`(({version,scanKind,splitReadToken})=>({version,scanKind,splitReadToken}))(shellCalls.filter(call=>call.channel==='toolbox:split:read').at(-1).args[0])`),
+      { version: 2, scanKind: 'resume', splitReadToken: 'fixture-token' });
+    assert.equal(await js(`!!document.getElementById('modalRoot').lastElementChild.querySelector('.toolbox-split-picker-card')`), true);
+    await js(`document.getElementById('modalRoot').lastElementChild.querySelector('[data-action="cancel"]').click();`); await flush();
+    assert.equal(await js(`shellToolbox.isTop()`), true);
     await js(`modalHost.closeTop();document.getElementById('manageTemplateBtn').click();`); await flush();
     assert.equal(await js(`document.getElementById('modalRoot').children.length`), 1);
     assert.match(await js(`document.getElementById('modalRoot').textContent`), /模板/);

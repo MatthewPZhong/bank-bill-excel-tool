@@ -10,7 +10,7 @@ const { ensureVccFinancialOpTablesSupport } = require('../../../../src/backend/v
 const { createArchiveRepository } = require('../../../../src/backend/database/archive-repository');
 const { SOURCE_TYPES: T, SUPPORTED_CURRENCIES, SYSTEM_OP_HEADERS, getSourceDefinition } = require('../../../../src/backend/vcc-financial-op/definitions');
 const { inspectWorkbookImportPlan, resolveImportPlan } = require('../../../../src/backend/vcc-financial-op/workbook-import-plan');
-const { buildMemberFiles, handoffMetadata } = require('../../../../src/backend/vcc-financial-op/import-handoff');
+const { buildMemberFiles, handoffMetadata, readHandoffMetadata } = require('../../../../src/backend/vcc-financial-op/import-handoff');
 const { importFiles } = require('../../../../src/backend/vcc-financial-op/import-service');
 const { reconcileVccImportArchiveLineage } = require('../../../../src/main-process/vcc-financial-op-archive-lineage');
 
@@ -42,8 +42,7 @@ function write(dir, sheets, name = 'mixed.xlsx', options = {}) {
 }
 async function prepare(f, paths, taskRunId = 'multi-task') {
   const plan = await inspectWorkbookImportPlan(paths);
-  const subjectBySourceId = Object.fromEntries(plan.sources.filter((s) => s.requiresSubject).map((s) => [s.sourceId, s.sheetName]));
-  const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, subjectBySourceId, excludedSheetIds: [] }));
+  const files = buildMemberFiles(resolveImportPlan(plan, { planId: plan.planId, excludedSheetIds: [] }));
   const batch = f.archive.createBatch({ moduleId: 'vcc-financial-op', moduleCode: 'VCCFINOP', moduleName: 'VCC',
     operationKey: taskRunId, taskKey: 'vccFinancialOp:import:apply', taskRunId, parentRunId: taskRunId,
     localDate: '2026-09-18', retentionUntil: '2026-11-17' }).batch;
@@ -57,7 +56,7 @@ async function prepare(f, paths, taskRunId = 'multi-task') {
       relativePath: `blobs/${file.sha256}`, fingerprint: { sizeBytes: file.sizeBytes, mtimeMs: 1, ctimeMs: 1, ino: '1' } });
     file.archiveArtifactId = artifact.id;
   }
-  return { db: f.db, targetMonth: '2026-06', batchId: taskRunId, files,
+  return { db: f.db, targetMonth: '2026-06', batchId: taskRunId, files, noDisputeDeclared: true,
     archiveHandoffFiles: { version: 2, taskRunId, files } };
 }
 
@@ -135,6 +134,75 @@ test('系统 OP 异步关闭期间收到取消：不提交当前组，保留前�
   }
 });
 
+test('读取阶段内存不足时中止整次导入：已写入的原表保留，当前和后面的原表都不写入', async (t) => {
+  const channel = { name: '通道', type: T.CHANNEL, rows: [{ 渠道订单号: 'channel-1',
+    账单日期: '2026-06-10', 通道名称: 'CITI', 交易金额: '100', 交易币种: 'USD', 借贷方向: 'in' }] };
+  const systemOp = { name: '系统', type: T.SYSTEM_OP, rows: system('甲') };
+  for (const code of ['EXECUTION_MEMORY_LIMIT_EXCEEDED', 'EXECUTION_SYSTEM_MEMORY_PRESSURE']) {
+    for (const rest of [[channel, systemOp], [systemOp, channel]]) {
+      await t.test(`${code} 发生在${rest[0].name}`, async (t) => {
+        const f = fixture(t);
+        const request = await prepare(f, [write(f.dir, [{ name: '充值', type: T.RECHARGE, rows: [detail()] }, ...rest])]);
+        let failures = 0;
+        const rechargeStored = f.db.prepare("SELECT COUNT(*) AS n FROM vcc_fin_op_import_records WHERE source_type = ? AND status = 'success'");
+        request.checkMemory = () => {
+          if (rechargeStored.get(T.RECHARGE).n === 0) return;
+          failures += 1;
+          throw Object.assign(new Error('内存不足'), { code });
+        };
+        await assert.rejects(importFiles(request), (error) => error.code === code
+          && error.partialResult.partialCommitted === true
+          && error.partialResult.records.map((record) => record.status).join() === 'success,failed_validation,failed_validation');
+        assert.equal(failures, 1, '中止后不再读取后面的原表');
+        assert.deepEqual(f.db.prepare('SELECT source_type FROM vcc_fin_op_effective_rows').all().map((row) => row.source_type), [T.RECHARGE]);
+        assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 0);
+        assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_import_batches').get().status, 'failed');
+      });
+    }
+  }
+});
+
+test('载入共享字符串、逐行读取和开始写入之前都检查内存；开始写入之后不再检查', async (t) => {
+  // 共享字符串与行数都大到要分多块读取，读取途中必须检查不止一次。
+  const many = Array.from({ length: 1500 }, (_item, index) => detail(`K-${index}-${'长文本'.repeat(20)}`));
+  const padded = [...system('甲'), ...Array.from({ length: 200 }, () => ({}))];
+  for (const [type, sheet, minimum] of [[T.RECHARGE, { name: '充值', type: T.RECHARGE, rows: many }, 1500], [T.SYSTEM_OP, { name: '系统', type: T.SYSTEM_OP, rows: padded }, 4]]) {
+    const attempt = async (checkMemory) => {
+      const f = fixture(t);
+      const request = await prepare(f, [write(f.dir, [sheet], 'shared.xlsx', { bookSST: true })]);
+      const writing = () => f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_datasets').get().n > 0;
+      return { f, outcome: await importFiles({ ...request, checkMemory: () => { assert.equal(writing(), false); checkMemory(); } }).then(
+        (result) => ({ result }), (error) => ({ error })) };
+    };
+    let checks = 0;
+    const complete = await attempt(() => { checks += 1; });
+    assert.equal(complete.outcome.result.status, 'success');
+    assert.ok(checks >= minimum, `${type} 检查了 ${checks} 次`);
+    for (const at of [1, 2, Math.floor(checks / 2), checks]) {
+      let calls = 0;
+      const { f, outcome } = await attempt(() => { calls += 1; if (calls === at) throw Object.assign(new Error('内存不足'), { code: 'EXECUTION_SYSTEM_MEMORY_PRESSURE' }); });
+      assert.equal(outcome.error?.code, 'EXECUTION_SYSTEM_MEMORY_PRESSURE', `${type} 第 ${at} 次`);
+      assert.equal(outcome.error.partialResult.partialCommitted, false);
+      assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_datasets').get().n, 0);
+      assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_import_batches').get().status, 'failed');
+    }
+  }
+});
+
+test('载入共享字符串途中也能取消正式导入', async (t) => {
+  const f = fixture(t);
+  const request = await prepare(f, [write(f.dir, [{ name: '充值', type: T.RECHARGE, rows: [detail()] }], 'shared.xlsx', { bookSST: true })]);
+  const opening = [];
+  request.shouldCancel = () => {
+    const inside = /workbook-parts/.test(new Error().stack);
+    if (inside) opening.push(true);
+    return inside;
+  };
+  await assert.rejects(importFiles(request), { code: 'vcc-import-cancelled' });
+  assert.ok(opening.length > 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows').get().n, 0);
+});
+
 test('系统 OP 最后一次读取进度同步取消，仍先完成 Reader 关闭再收口', async (t) => {
   const f = fixture(t), file = write(f.dir, [{ name: '系统', type: T.SYSTEM_OP, rows: system('甲') }]);
   const request = await prepare(f, [file]), events = [];
@@ -147,7 +215,7 @@ test('系统 OP 最后一次读取进度同步取消，仍先完成 Reader 关�
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_system_snapshots').get().n, 0);
 });
 
-test('同类型跨 Sheet 幂等、多主体通道及混合原件共享；来源 hold 在首行读取前已齐全', async (t) => {
+test('同类型跨 Sheet 幂等、多 Sheet 通道及混合原件共享；来源 hold 在首行读取前已齐全', async (t) => {
   const f = fixture(t);
   const channel = { 渠道订单号: 'channel-1', 账单日期: '2026-06-10', 通道名称: 'CITI', 交易金额: '100', 交易币种: 'USD', 借贷方向: 'in' };
   const file = write(f.dir, [
@@ -166,7 +234,7 @@ test('同类型跨 Sheet 幂等、多主体通道及混合原件共享；来源 
   assert.deepEqual(result.records.map((r) => [r.sourceType, r.insertedCount, r.skippedCount]), [[T.RECHARGE, 2, 1], [T.CHANNEL, 2, 0]]);
   const sources = f.db.prepare('SELECT archive_artifact_id FROM vcc_fin_op_import_sources').all();
   assert.equal(sources.length, 2); assert.equal(sources[0].archive_artifact_id, sources[1].archive_artifact_id);
-  assert.deepEqual(f.db.prepare('SELECT subject, sheet_name FROM vcc_fin_op_effective_rows WHERE source_type = ? ORDER BY id').all(T.CHANNEL).map((r) => [r.subject, r.sheet_name]), [['甲', '甲'], ['乙', '乙']]);
+  assert.deepEqual(f.db.prepare('SELECT subject, sheet_name FROM vcc_fin_op_effective_rows WHERE source_type = ? ORDER BY id').all(T.CHANNEL).map((r) => [r.subject, r.sheet_name]), [['PPHK', '甲'], ['PPHK', '乙']]);
   assert.equal(f.db.prepare('SELECT source_row FROM vcc_fin_op_effective_rows WHERE idempotency_key = ?').get('002').source_row, 4);
   assert.equal(reconcileVccImportArchiveLineage({ db: f.db, archiveRepository: f.archive }).failed, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM archive_artifact_holds').get().n, 2);
@@ -263,6 +331,22 @@ test('未知主体按 Sheet 计数；主体成员或持久 metadata 损坏时来
   await assert.rejects(importFiles(second), { code: 'vcc-import-handoff-mismatch' });
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM vcc_fin_op_import_batches WHERE id = ?').get('corrupt-task').n, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM archive_artifact_holds WHERE artifact_id = ?').get(second.files[0].archiveArtifactId).n, 0);
+});
+
+test('v3.2.28 及以前带通道主体的成员清单：摘要按当时的算法核对通过，主体原样读出', () => {
+  // 摘要由 v3.2.28 的 membersDigest 生成；改动清单规范化会使历史月份的存档原件全部无法使用。
+  const members = [
+    { sourceType: T.RECHARGE, sourceOrdinal: 1, sheets: [{ sheetName: '充值', sheetIndex: 1, headerRow: 1, rawContractVersion: 1 }] },
+    { sourceType: T.CHANNEL, sourceOrdinal: 1, sheets: [
+      { sheetName: '通道A', sheetIndex: 0, headerRow: 1, rawContractVersion: 1, subject: 'PPHK' },
+      { sheetName: '通道B', sheetIndex: 2, headerRow: 3, rawContractVersion: 1, subject: 'PPUK' }
+    ] }
+  ];
+  const metadata = { vccImportHandoffVersion: 2, vccTaskRunId: 'task', vccImportBatchId: 'task', vccPhysicalFileId: 'file',
+    vccSourceSha256: 'a'.repeat(64), vccSourceSizeBytes: 10, vccSourceMembers: members,
+    vccMembersDigest: '45105ba0eed45090689c01bc4976f5edacbbe30f631a9076d78bb82471c16e9f' };
+  const channel = readHandoffMetadata(metadata).vccSourceMembers.find((member) => member.sourceType === T.CHANNEL);
+  assert.deepEqual(channel.sheets.map((sheet) => sheet.subject), ['PPHK', 'PPUK']);
 });
 
 test('不同输入文件同名同内容：存档共用 Blob 后仍按两个物理来源导入和幂等', async (t) => {

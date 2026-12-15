@@ -153,6 +153,34 @@ function cellHasText(body, type, sharedStrings) {
   return cellValueFromBody(body, type, sharedStrings) !== '';
 }
 
+// 取值为空的单元格是否为“没有计算结果的公式”：有 <f>，且没有 <v>，或非文本公式的 <v> 为空。
+//   t="str" 的空 <v> 是公式确实算出的空串（Excel 里也显示空白），写成 <v></v> 或 <v/> 都按空单元格处理。仅在读取要求取类型、且取值为空时调用。
+const UNCACHED_FORMULA_CELL_TYPE = 'formula-uncached';
+function isUncachedFormula(body, type) {
+  if (!/<f[\s/>]/.test(body)) return false;
+  return type !== 'str' || !/<v[\s/>]/.test(body);
+}
+
+// 内联文本分成多段（局部加粗、变色，或带注音）时，cellValueFromBody 只取最后一段。已入库明细的内容哈希按这个取值计算，
+//   不能改；取类型的列另行标出，由需要完整文字的调用方拒绝。
+const PARTIAL_INLINE_CELL_TYPE = 'inlineStr-partial';
+function isPartialInlineText(body) {
+  const first = body.search(/<t[\s/>]/);
+  // 各段都没有文字时就是空单元格
+  return first >= 0 && /<t[\s/>]/.test(body.slice(first + 2)) && /<t(?:\s[^>]*)?>[^<]/.test(body);
+}
+
+// 取值为空、但单元格其实有内容：没有计算结果的公式，或末段为空的分段文字。整行只有这类单元格时不是空行。
+function isUnreadableEmptyCell(body, type) {
+  return isUncachedFormula(body, type) || (type === 'inlineStr' && isPartialInlineText(body));
+}
+
+// 取类型的列：读出的值不是单元格完整内容时，用上面两种标记代替 OOXML 类型。
+function trackedCellType(body, type, value) {
+  if (value === '' && isUncachedFormula(body, type)) return UNCACHED_FORMULA_CELL_TYPE;
+  return type === 'inlineStr' && isPartialInlineText(body) ? PARTIAL_INLINE_CELL_TYPE : type || 'n';
+}
+
 // ──────────────────────── ASCII 字节常量 ────────────────────────
 const LT = 0x3c;        // '<'
 const GT = 0x3e;        // '>'
@@ -161,7 +189,9 @@ const QUOTE = 0x22;     // '"'
 
 // ──────────────────────── 单行解析（在「整行字节 + 列字母→type→body 区间」上跑取值；供单测直接驱动）────────────────────────
 // rowBytesToValues：给定一行的字节 Buffer（[rowStart,rowEnd) 已切好，含 <row..> 起始与 </row> 或不含均可——
-//   本函数只扫 <c> cell，不依赖行边界标签），白名单 / 全列解析出 { values, hasAnyCellText, cellTypes }。
+//   本函数只扫 <c> cell，不依赖行边界标签），白名单 / 全列解析出 { values, hasAnyCellText, hasUnreadableCell, cellTypes }。
+//   hasUnreadableCell：到第一个有文字的单元格为止见过没有计算结果的公式（任意列，仅在要求取类型时判断），
+//   供调用方把整行只有这种公式的行与真正的空行区分开。
 //   ⚠️ 本函数是「行内 cell 状态机」的纯函数版（不跨 chunk）；流式主循环 scanSheetRows 用同款 cell 解析逻辑
 //   但内联进逐字节循环以支持跨 chunk。两者语义必须一致（四方 harness 锁）。
 //
@@ -181,6 +211,7 @@ function rowBytesToValues(
   const values = isHeaderRow ? [] : new Array(expectedLen).fill('');
   const cellTypes = cellTypeWhitelist ? Object.create(null) : null;
   let hasAnyCellText = false;
+  let hasUnreadableCell = false;
 
   let i = start;
   while (i < end) {
@@ -238,16 +269,18 @@ function rowBytesToValues(
         const v = cellValueFromBody(bodyStr, type, sharedStrings);
         if (isHeaderRow) ensureIndex(values, colIdx);
         values[colIdx] = v;
+        if (cellTypes && cellTypeWhitelist.has(colIdx)) cellTypes[colIdx] = trackedCellType(bodyStr, type, v);
         if (!hasAnyCellText && v !== '') hasAnyCellText = true;
       } else {
         // 白名单外列：不取值（values 保持 ''），但探测 hasAnyCellText（与全列解码判空等价）。
         if (!hasAnyCellText && cellHasText(bodyStr, type, sharedStrings)) hasAnyCellText = true;
       }
+      if (cellTypes && !hasAnyCellText && !hasUnreadableCell) hasUnreadableCell = isUnreadableEmptyCell(bodyStr, type);
     }
     // else：白名单外列 且 hasAnyCellText 已 true → 完全跳过该 cell（不 toString、不取值）。
     i = nextI;
   }
-  return { values, hasAnyCellText, cellTypes };
+  return { values, hasAnyCellText, hasUnreadableCell, cellTypes };
 }
 
 // 🔴 单遍行解析（性能核心）：从 cellsStart 逐字节扫描，**同时**解析每个 <c> cell 取值 + 检测 </row> 行尾，
@@ -272,6 +305,7 @@ function parseRowInline(
   const values = isFullWidth ? [] : new Array(expectedLen).fill('');
   const cellTypes = cellTypeWhitelist ? Object.create(null) : null;
   let hasAnyCellText = false;
+  let hasUnreadableCell = false;
 
   let i = cellsStart;
   while (i < limit) {
@@ -281,7 +315,7 @@ function parseRowInline(
     if (b1 === SLASH) {
       // 可能是 </c>（理论已被 cell 内部消费）/ </row>。比对 </row>。
       if (buf[i + 2] === 0x72 && buf[i + 3] === 0x6f && buf[i + 4] === 0x77 && buf[i + 5] === GT) {
-        return { values, hasAnyCellText, cellTypes, endPos: i + 6 };
+        return { values, hasAnyCellText, hasUnreadableCell, cellTypes, endPos: i + 6 };
       }
       i++;
       continue;
@@ -294,7 +328,7 @@ function parseRowInline(
     const tagStart = i;
     let p = i + 2;
     while (p < limit && buf[p] !== GT) p++;
-    if (p >= limit) return { values, hasAnyCellText, cellTypes, endPos: -1 };   // 标签跨界 → 需更多字节
+    if (p >= limit) return { values, hasAnyCellText, hasUnreadableCell, cellTypes, endPos: -1 };   // 标签跨界 → 需更多字节
     const tagEnd = p;
     const selfClose = buf[tagEnd - 1] === SLASH;
     // 仅取列号（决定白名单/越界）；type 推迟到确实需要取 body 时再解析（省 44/48 非取值 cell 的 type 扫描 + latin1Slice）。
@@ -319,7 +353,7 @@ function parseRowInline(
       if (buf[q] === LT && buf[q + 1] === SLASH && buf[q + 2] === 0x63 /* c */ && buf[q + 3] === GT) { foundClose = true; break; }
       q++;
     }
-    if (!foundClose) return { values, hasAnyCellText, cellTypes, endPos: -1 };   // </c> 跨界 → 需更多字节
+    if (!foundClose) return { values, hasAnyCellText, hasUnreadableCell, cellTypes, endPos: -1 };   // </c> 跨界 → 需更多字节
     const bodyEnd = q;
     const nextI = q + 4;
 
@@ -339,16 +373,18 @@ function parseRowInline(
             if (isFullWidth && !sparseFullWidth) ensureIndex(values, colIdx);
             values[colIdx] = v;
           }
+          if (trackCellType) cellTypes[colIdx] = trackedCellType(bodyStr, type, v);
           if (!hasAnyCellText && v !== '') hasAnyCellText = true;
         } else if (!hasAnyCellText && cellHasText(bodyStr, type, sharedStrings)) {
           hasAnyCellText = true;
         }
+        if (cellTypes && !hasAnyCellText && !hasUnreadableCell) hasUnreadableCell = isUnreadableEmptyCell(bodyStr, type);
       }
     }
     i = nextI;
   }
   // 扫到 limit 仍无 </row> → 行跨界（需更多字节）。
-  return { values, hasAnyCellText, cellTypes, endPos: -1 };
+  return { values, hasAnyCellText, hasUnreadableCell, cellTypes, endPos: -1 };
 }
 
 // 表头行动态数组扩容：保证 idx 处可写（中间空洞填 ''，对齐 sax sparse array 写入后 .map 产 '' 的语义）。
@@ -506,6 +542,7 @@ function scanSheetRows({
           rowR: theRowR,
           values: parsed.values,
           hasAnyCellText: parsed.hasAnyCellText,
+          hasUnreadableCell: parsed.hasUnreadableCell,
           cellTypes: parsed.cellTypes
         });
         return true;
@@ -527,6 +564,7 @@ function scanSheetRows({
           rowR: theRowR,
           values,
           hasAnyCellText: false,
+          hasUnreadableCell: false,
           cellTypes: cellTypeColumnWhitelist ? Object.create(null) : null
         });
         return true;
@@ -692,6 +730,8 @@ function matchAt(buf, at, needle) {
 }
 
 module.exports = {
+  UNCACHED_FORMULA_CELL_TYPE,
+  PARTIAL_INLINE_CELL_TYPE,
   scanSheetRows,
   // 以下 helper 导出供单测 / 四方 harness 直接驱动单行解析对比
   rowBytesToValues,

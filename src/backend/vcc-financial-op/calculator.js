@@ -50,6 +50,11 @@ const REQUIRED_DATASET_TYPES = Object.freeze([
 const REPLACE_CALCULATED_RESULT_OPERATION = 'replace_calculated_result';
 const ARCHIVE_RESULT_OPERATION = 'archive_result';
 const INPUT_FINGERPRINT_RE = /^[0-9a-f]{64}$/;
+// 缺期初但可以人工录入的两种状态：首月初始化；首月之后新出现的主体（v3.2.29）。
+const OPENING_REQUIRED_STATUSES = Object.freeze([
+  'first-month-initialization-required',
+  'subject-opening-required'
+]);
 
 function previousYearMonth(yearMonth) {
   const normalized = normalizeYearMonth(yearMonth);
@@ -118,7 +123,9 @@ function classifyOpeningState({
   moduleState,
   manualOpeningRows,
   previousArchiveRows,
-  expectedSubjects
+  expectedSubjects,
+  subjectOpeningRows = [],
+  earlierArchivedSubjects = []
 }) {
   if (moduleState.migrationDiagnostic) {
     return {
@@ -135,6 +142,7 @@ function classifyOpeningState({
   const firstMonth = moduleState.firstMonth;
   const manualSubjects = manualOpeningRows.map((row) => row.subject);
   const archiveSubjects = previousArchiveRows.map((row) => row.subject);
+  const openedSubjects = subjectOpeningRows.map((row) => row.subject);
   if (firstMonth === null) {
     if (manualSubjects.length > 0 || archiveSubjects.length > 0) {
       return {
@@ -163,6 +171,22 @@ function classifyOpeningState({
       message: `目标账期 ${targetMonth} 早于模块首月 ${firstMonth}，已阻止运行`,
       firstMonth,
       previousMonth
+    };
+  }
+
+  // 新主体期初只属于首月之后的账期，且该主体不能另有归档余额；同时存在说明状态已被改动，不取任何一方。
+  const archivedSubjectSet = new Set([...archiveSubjects, ...earlierArchivedSubjects]);
+  const conflictingSubjects = targetMonth === firstMonth
+    ? openedSubjects
+    : openedSubjects.filter((subject) => archivedSubjectSet.has(subject));
+  if (conflictingSubjects.length > 0) {
+    return {
+      status: 'blocked',
+      code: 'subject-opening-conflict',
+      message: `${conflictingSubjects.join('、')} 在 ${targetMonth} 录过新主体期初，但已有归档或首月期初，已阻止运行；请先在【删除】删除本月新主体期初`,
+      firstMonth,
+      previousMonth,
+      conflictingSubjects
     };
   }
 
@@ -208,15 +232,32 @@ function classifyOpeningState({
     };
   }
   const archiveSet = new Set(archiveSubjects);
-  const missingArchiveSubjects = expectedSubjects.filter((subject) => !archiveSet.has(subject));
-  if (missingArchiveSubjects.length > 0) {
+  const unarchivedSubjects = expectedSubjects.filter((subject) => !archiveSet.has(subject));
+  const openedSet = new Set(openedSubjects);
+  const missingArchiveSubjects = unarchivedSubjects.filter((subject) => !openedSet.has(subject));
+  // 上月已归档、缺的全是从未归档过的主体：允许逐主体补录期初（v3.2.29）。上月整体没有归档时一律不放行。
+  const archiveMissing = archiveSubjects.length === 0 && unarchivedSubjects.length > 0;
+  if (
+    !archiveMissing
+    && missingArchiveSubjects.length > 0
+    && missingArchiveSubjects.every((subject) => !archivedSubjectSet.has(subject))
+  ) {
+    return {
+      status: 'subject-opening-required',
+      code: 'missing-opening-balance',
+      firstMonth,
+      previousMonth,
+      missingOpeningSubjects: missingArchiveSubjects
+    };
+  }
+  if (archiveMissing || missingArchiveSubjects.length > 0) {
     return {
       status: 'blocked',
       code: 'missing-previous-archive',
       message: `${targetMonth} 缺少 ${previousMonth} 的完整归档余额，禁止人工期初绕过`,
       firstMonth,
       previousMonth,
-      missingArchiveSubjects
+      missingArchiveSubjects: archiveMissing ? unarchivedSubjects : missingArchiveSubjects
     };
   }
   return {
@@ -224,7 +265,8 @@ function classifyOpeningState({
     source: 'previous_archive',
     firstMonth,
     previousMonth,
-    subjects: archiveSubjects
+    subjects: archiveSubjects,
+    ...(openedSubjects.length > 0 ? { openedSubjects } : {})
   };
 }
 
@@ -326,9 +368,22 @@ function preflightCalculation(db, targetMonth) {
     WHERE target_month = ?
     ORDER BY subject
   `).all(targetMonth);
+  const subjectOpeningRows = db.prepare(`
+    SELECT subject, balances_json, content_hash
+    FROM vcc_fin_op_subject_openings
+    WHERE target_month = ?
+    ORDER BY subject
+  `).all(targetMonth);
+  const earlierArchivedSubjects = db.prepare(`
+    SELECT DISTINCT subject
+    FROM vcc_fin_op_archives
+    WHERE target_month < ?
+    ORDER BY subject
+  `).all(targetMonth).map((row) => row.subject);
   const openingSubjects = [...new Set([
     ...previousArchiveRows.map((row) => row.subject),
-    ...manualOpeningRows.map((row) => row.subject)
+    ...manualOpeningRows.map((row) => row.subject),
+    ...subjectOpeningRows.map((row) => row.subject)
   ])].sort();
   const expectedSubjects = [...new Set([...detailSubjects, ...openingSubjects])].sort();
   const systemSubjectSet = new Set(systemSubjects);
@@ -341,7 +396,9 @@ function preflightCalculation(db, targetMonth) {
     moduleState,
     manualOpeningRows,
     previousArchiveRows,
-    expectedSubjects
+    expectedSubjects,
+    subjectOpeningRows,
+    earlierArchivedSubjects
   });
   const inputFingerprint = crypto.createHash('sha256').update(JSON.stringify({
     targetMonth,
@@ -358,7 +415,11 @@ function preflightCalculation(db, targetMonth) {
       row.subject,
       Number(row.run_id),
       crypto.createHash('sha256').update(String(row.balances_json), 'utf8').digest('hex')
-    ])
+    ]),
+    // 只在有新主体期初时加入，既有待确认结果的指纹不变。
+    ...(subjectOpeningRows.length > 0
+      ? { subjectOpenings: subjectOpeningRows.map((row) => [row.subject, row.content_hash]) }
+      : {})
   }), 'utf8').digest('hex');
   const issues = [];
   if (moduleState.migrationDiagnostic) {
@@ -640,6 +701,16 @@ function loadOpeningBalances(db, targetMonth) {
     balances.set(row.subject, parseBalancesJson(row.balances_json, `${targetMonth} ${row.subject} 人工期初OP`));
     sources.set(row.subject, 'manual_initialization');
   }
+  for (const row of db.prepare(`
+    SELECT subject, balances_json FROM vcc_fin_op_subject_openings
+    WHERE target_month = ? ORDER BY subject
+  `).all(targetMonth)) {
+    if (balances.has(row.subject)) {
+      throw new Error(`${targetMonth} ${row.subject} 的新主体期初与其他期初来源重复，数据状态异常`);
+    }
+    balances.set(row.subject, parseBalancesJson(row.balances_json, `${targetMonth} ${row.subject} 新主体期初OP`));
+    sources.set(row.subject, 'subject_opening');
+  }
   return {
     previousMonth,
     balances,
@@ -746,7 +817,55 @@ function normalizeOpeningEntries(entries) {
   });
 }
 
-function initializeOpeningBalances({ db, targetMonth, entries, note }) {
+// 首月之后新出现主体的期初。预检已确认：上月已归档，待录主体从未归档过，系统财务OP 齐全。
+function insertSubjectOpenings(db, { targetMonth, openingState, entries, note, appVersion, buildSha }) {
+  const required = openingState.missingOpeningSubjects || [];
+  const existing = new Map(db.prepare(`
+    SELECT subject, content_hash FROM vcc_fin_op_subject_openings WHERE target_month = ?
+  `).all(targetMonth).map((row) => [row.subject, row.content_hash]));
+  const entrySubjects = new Set(entries.map((entry) => entry.subject));
+  const omitted = required.filter((subject) => !entrySubjects.has(subject));
+  if (omitted.length > 0) throw new Error(`以下主体仍缺少期初财务OP：${omitted.join('、')}`);
+
+  const initializedSubjects = [];
+  const skippedSubjects = [];
+  const insert = db.prepare(`
+    INSERT INTO vcc_fin_op_subject_openings (
+      target_month, subject, balances_json, content_hash, initialization_note,
+      created_app_version, created_build_sha
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const entry of entries) {
+    if (existing.has(entry.subject)) {
+      if (existing.get(entry.subject) !== entry.contentHash) {
+        throw new Error(`${targetMonth} ${entry.subject} 期初财务OP已经录入，禁止改写；如需更正请先在【删除】删除本月新主体期初`);
+      }
+      skippedSubjects.push(entry.subject);
+      continue;
+    }
+    if (!required.includes(entry.subject)) {
+      throw new Error(`${entry.subject} 不是 ${targetMonth} 新出现的主体，不允许人工录入期初`);
+    }
+    insert.run(targetMonth, entry.subject, entry.balancesJson, entry.contentHash, note, appVersion, buildSha);
+    initializedSubjects.push(entry.subject);
+  }
+  return {
+    status: initializedSubjects.length > 0 ? 'initialized' : 'all_skipped',
+    targetMonth,
+    firstMonth: openingState.firstMonth,
+    initializedSubjects,
+    skippedSubjects
+  };
+}
+
+function initializeOpeningBalances({
+  db,
+  targetMonth,
+  entries,
+  note,
+  appVersion = null,
+  buildSha = null
+}) {
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) throw new Error(`期初财务OP账期格式无效：${targetMonth}`);
   const normalizedNote = String(note == null ? '' : note).trim();
@@ -769,6 +888,21 @@ function initializeOpeningBalances({ db, targetMonth, entries, note }) {
     const idempotentReplay = openingState.status === 'ready'
       && openingState.source === 'manual_initialization'
       && openingState.firstMonth === normalizedMonth;
+    if (
+      openingState.status === 'subject-opening-required'
+      || (openingState.status === 'ready' && openingState.openedSubjects)
+    ) {
+      const result = insertSubjectOpenings(db, {
+        targetMonth: normalizedMonth,
+        openingState,
+        entries: normalizedEntries,
+        note: normalizedNote,
+        appVersion,
+        buildSha
+      });
+      db.exec('COMMIT');
+      return result;
+    }
     if (!initializationRequired && !idempotentReplay) {
       throw createVccStateError(
         'not-first-month',
@@ -1184,6 +1318,21 @@ function calculateMonth({
         inputFingerprint: preflight.inputFingerprint
       };
     }
+    // 预检已确定要先录期初：直接返回，不白算一遍全月发生额（千万行要几十秒）。
+    if (OPENING_REQUIRED_STATUSES.includes(preflight.openingState.status)) {
+      db.exec('ROLLBACK');
+      transactionStarted = false;
+      return {
+        status: 'blocked',
+        code: 'missing-opening-balance',
+        targetMonth: normalizedMonth,
+        previousMonth: previousYearMonth(normalizedMonth),
+        openingState: preflight.openingState,
+        canInitializeOpening: true,
+        missingSystemSubjects: [],
+        missingOpeningSubjects: [...preflight.openingState.missingOpeningSubjects].sort()
+      };
+    }
     const aggregate = aggregateEffectiveRows(db, normalizedMonth);
     const systemSnapshots = loadSystemSnapshots(db, normalizedMonth);
     const openingBalances = loadOpeningBalances(db, normalizedMonth);
@@ -1199,7 +1348,7 @@ function calculateMonth({
         targetMonth: normalizedMonth,
         previousMonth: openingBalances.previousMonth,
         openingState: preflight.openingState,
-        canInitializeOpening: preflight.openingState.status === 'first-month-initialization-required',
+        canInitializeOpening: false,
         ...balanceResult
       };
     }
@@ -1451,7 +1600,11 @@ function archiveRun({
         SELECT 1 FROM vcc_fin_op_opening_balances
         WHERE target_month = ? AND subject = ?
       `).get(nextMonth, subject);
-      if (nextOpening) {
+      const nextSubjectOpening = db.prepare(`
+        SELECT 1 FROM vcc_fin_op_subject_openings
+        WHERE target_month = ? AND subject = ?
+      `).get(nextMonth, subject);
+      if (nextOpening || nextSubjectOpening) {
         throw new Error(`${nextMonth} ${subject} 已人工初始化期初余额，禁止再归档 ${targetMonth}`);
       }
       insertArchive.run(

@@ -10,6 +10,7 @@ const { Readable } = require('node:stream');
 
 const { scanXlsxSheet } = require('../../../../src/backend/xlsx/xlsx-sheet-scanner');
 const { SourceStyleRegistry } = require('../../../../src/backend/xlsx/style-registry');
+const { StrictXmlTokenizer } = require('../../../../src/backend/xlsx/strict-xml-tokenizer');
 
 const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 
@@ -88,7 +89,37 @@ const CASES = [
   '<row r="1" xmlns="urn:other"><c r="A1"><v>1</v></c></row>',
   '<row r="2"><c r="A2"><v>1</v></c></row><row r="1"><c r="A1"><v>1</v></c></row>',
   '<row r="1"><c r="A1"><v>1</v></c><row r="2"></row></row>',
-  '<row r="1"/><row r="2"><c r="XFD2"><v>1</v></c><c><v>2</v></c></row>'
+  '<row r="1"/><row r="2"><c r="XFD2"><v>1</v></c><c><v>2</v></c></row>',
+  // 内联文字：普通写法、保留空白、空文本、转义、无坐标与后续单元格
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>订单 0001</t></is></c><c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve"> 首尾空格 \n换行\t制表 </t></is></c>' +
+    '<c t="inlineStr"><is><t></t></is></c><c r="D1" t="inlineStr"><is><t>_x0041_a_b_x000D__</t></is></c><c r="E1"><v>5</v></c></row>' +
+    "<row r='2'><c t='inlineStr' r='A2'><is><t>😀 Zürich</t></is></c><c r='B2' t='inlineStr'><is><t>]]> \r\n</t></is></c></row>",
+  // 内联文字的近邻形态：须回退或报错
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>a&amp;b&#65;</t></is></c><c r="B1" t="inlineStr"><is><t><![CDATA[x<y]]></t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲</t><phoneticPr fontId="1"/></is></c><c r="B1" t="inlineStr"><is><r><t>富</t></r><r><t>文本</t></r></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲</t><t>乙</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲</t></is><is><t>乙</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲</t></is><v>1</v></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t/></is></c><c r="B1" t="inlineStr"><is/></c><c r="C1" t="inlineStr"></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is> <t>甲</t>\n</is> </c><c r="B1" t="inlineStr"><is ><t >乙</t ></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t xml:space=\'preserve\'> 甲 </t></is></c><c r="B1" t="inlineStr"><is><t xml:space="default"> 乙 </t></is></c></row>',
+  '<row r="1"><c r="A1" t="s"><is><t>甲</t></is></c></row>',
+  '<row r="1"><c r="A1"><is><t>甲</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlinestr"><is><t>甲</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><T>甲</T></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><IS><t>甲</t></IS></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t xml:SPACE="preserve">甲</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t z:space="preserve">甲</t></is></c></row>',
+  `<row r="1"><c r="A1" t="inlineStr"><is xmlns="${NS}"><t>甲</t></is></c></row>`,
+  '<row r="1"><c r="A1" t="inlineStr"><is><t xmlns="urn:other">甲</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>_xD800_</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>\uFFFE</t></is></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲</is></t></c></row>',
+  '<row r="1"><c r="A1" t="inlineStr"><is><t>甲<b>乙</b></t></is></c></row>',
+  '<row r="1"><c r="B1" t="inlineStr"><is><t>甲</t></is></c><c r="B1" t="inlineStr"><is><t>乙</t></is></c></row>',
+  '<row r="1"><c r="A1" s="9" t="inlineStr"><is><t>甲</t></is></c></row>',
+  `<row r="1"><c r="A1" t="inlineStr"><is><t>${'长'.repeat(4096)}</t></is></c><c r="B1" t="inlineStr"><is><t>${'长'.repeat(4097)}</t></is></c></row>`,
+  `<row r="1"><c r="A1" t="inlineStr"><is><t>${'x'.repeat(32768)}</t></is></c></row>`
 ];
 
 test('快路径开启 / 关闭对常见与近邻形态的结果一致（含任意切块）', async () => {
@@ -100,6 +131,29 @@ test('快路径开启 / 关闭对常见与近邻形态的结果一致（含任�
       '</x:sheetData></x:worksheet>',
     'prefixed'
   );
+  await assertSameWithAndWithoutFastPath(sheet('<row r="1"><c r="A1" t="inlineStr"><is><t>截断'), 'truncated');
+});
+
+test('内联文字的普通写法走快路径，取值与原文一致', async (t) => {
+  const inline = '<c r="A1" t="inlineStr"><is><t>订单 0001</t></is></c>' +
+    '<c r="B1" t="inlineStr"><is><t xml:space="preserve"> 保留空白 </t></is></c><c r="C1" t="inlineStr"><is><t>_x0041_</t></is></c>';
+  // 逐事件路径每遇到一个标签就调用一次 _markup；快路径整格跳过。
+  const { _markup } = StrictXmlTokenizer.prototype;
+  let tags = 0;
+  t.mock.method(StrictXmlTokenizer.prototype, '_markup', function (position) { tags += 1; return _markup.call(this, position); });
+  const counted = async (cells, options) => {
+    tags = 0;
+    const { rows } = await scan(sheet(`<row r="1">${cells}</row>`), { chunkSize: Number.MAX_SAFE_INTEGER, ...options });
+    return { tags, cells: rows[0].cells };
+  };
+  const empty = await counted('');
+  const fast = await counted(inline);
+  const slow = await counted(inline, { fastPath: false });
+  assert.deepEqual(fast.cells.map((cell) => [cell.cellType, cell.rawLexicalValue, cell.decodedSemanticValue]),
+    [['text', '订单 0001', '订单 0001'], ['text', ' 保留空白 ', ' 保留空白 '], ['text', 'A', 'A']]);
+  assert.equal(fast.tags, empty.tags, '普通写法不产生逐个标签的解析');
+  assert.equal(slow.tags, empty.tags + 1 + 3 * 6, '关闭快路径时行开标签与每个单元格的 6 个标签都逐个解析');
+  assert.deepEqual(fast.cells, slow.cells);
 });
 
 test('快路径开启 / 关闭对固定种子随机工作表的结果一致', async () => {
@@ -122,6 +176,8 @@ test('快路径开启 / 关闭对固定种子随机工作表的结果一致', as
           `<c r="${ref}" s="${pick(['0', '1', '2', '5'])}"><v>${pick(['46023', '3134.16', '-0.5', '1E-7', '123456789012345678', 'x'])}</v></c>`,
           `<c r="${ref}" t="str"><v>${pick(['abc', '中文', '_x0041_', ''])}</v></c>`,
           `<c r="${ref}" s="1"/>`,
+          `<c r="${ref}" t="inlineStr"><is><t${pick(['', '', ' xml:space="preserve"', " xml:space='preserve'", ' '])}>${pick(['abc', ' 中文 ', '_x0041_', '', 'a&lt;b', '_xDC00_', '😀'])}</t></is></c>`,
+          `<c r="${ref}" t="${pick(['inlineStr', 'inlineStr', 's', 'str'])}"><is>${pick(['<t>甲</t>', '<r><t>甲</t></r>', '<t>甲</t><t>乙</t>', '<t/>', ''])}</is></c>`,
           `<c r="${ref}" t="${pick(['b', 'e', 'd'])}"><v>${pick(['1', '#N/A', '2026-01-02'])}</v></c>`
         ]);
       }

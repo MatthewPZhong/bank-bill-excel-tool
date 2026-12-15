@@ -56,6 +56,7 @@ const DESTRUCTIVE_OPERATION_TYPES = Object.freeze({
 const DELETE_SUCCESS_OPERATION_TYPES = Object.freeze({
   [DELETE_TARGET_TYPES.RESULT]: 'delete_unarchived_result',
   [DELETE_TARGET_TYPES.OPENING]: 'delete_opening_initialization',
+  [DELETE_TARGET_TYPES.SUBJECT_OPENING]: 'delete_subject_opening',
   source: 'delete-source-dataset'
 });
 const DETAIL_SOURCE_TYPES = new Set([
@@ -67,8 +68,18 @@ const DETAIL_SOURCE_TYPES = new Set([
 const DELETE_TARGET_TYPE_SET = new Set([
   ...SOURCE_TARGET_TYPES,
   DELETE_TARGET_TYPES.OPENING,
+  DELETE_TARGET_TYPES.SUBJECT_OPENING,
   DELETE_TARGET_TYPES.RESULT
 ]);
+// 期初类目标：随结果一起删除的期初表与登记步骤。
+const OPENING_DELETE_SCOPES = Object.freeze({
+  [DELETE_TARGET_TYPES.OPENING]: Object.freeze({
+    tableName: 'vcc_fin_op_opening_balances', stepId: 'delete.openings'
+  }),
+  [DELETE_TARGET_TYPES.SUBJECT_OPENING]: Object.freeze({
+    tableName: 'vcc_fin_op_subject_openings', stepId: 'delete.subject-openings'
+  })
+});
 const RUN_CHILD_SCOPES = Object.freeze([{
   stepId: 'delete.run-adjustments',
   tableName: 'vcc_fin_op_run_adjustments',
@@ -685,9 +696,9 @@ function baseDeletePostState(db, evidence, runScope, transactionTimestamp, prove
 
 function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, provenance) {
   const runScope = loadRunDeletionScope(db, evidence.targetMonth);
-  const opening = evidence.targetType === DELETE_TARGET_TYPES.OPENING;
+  const opening = OPENING_DELETE_SCOPES[evidence.targetType] || null;
   const openingRows = opening ? db.prepare(`
-    SELECT * FROM vcc_fin_op_opening_balances
+    SELECT * FROM ${opening.tableName}
     WHERE target_month = ? ORDER BY subject
   `).all(evidence.targetMonth).map((row) => ({ ...row })) : [];
   const moduleState = opening
@@ -701,6 +712,16 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
     ...runScope.childCounts,
     O
   });
+  // 期初录入后不能改，删掉重录是唯一的改值途径，且金额会结转到以后每个月：被删的内容须留在审计里。
+  const deletedOpenings = openingRows.map((row) => ({
+    subject: row.subject,
+    balances: JSON.parse(row.balances_json),
+    note: row.initialization_note,
+    initializedAt: row.initialized_at,
+    ...(row.created_app_version === undefined ? {} : {
+      createdAppVersion: row.created_app_version, createdBuildSha: row.created_build_sha
+    })
+  }));
   const auditEvidence = Object.freeze({
     evidenceVersion: 2,
     operation: operationType,
@@ -709,6 +730,7 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
     reason: evidence.reason,
     runIds: runScope.runIds,
     symbols,
+    ...(opening ? { deletedOpenings } : {}),
     lockedPreviewTokenDigest: sha256(evidence.previewToken),
     expectedTotalChanges
   });
@@ -725,7 +747,7 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
   }, ...runDeletionSteps(evidence.targetMonth, runScope)];
   if (opening) {
     steps.push({
-      stepId: 'delete.openings',
+      stepId: opening.stepId,
       expectedChanges: O,
       bindings: [evidence.targetMonth]
     });
@@ -740,7 +762,7 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
       vcc_fin_op_operation_audit: { inserts: 1, updates: 0, deletes: 0, protection: 'planned-scope' },
       ...runDeletionTableBudgets(runScope),
       ...(opening ? {
-        vcc_fin_op_opening_balances: { inserts: 0, updates: 0, deletes: O, protection: 'planned-scope' }
+        [opening.tableName]: { inserts: 0, updates: 0, deletes: O, protection: 'planned-scope' }
       } : {})
     },
     steps,
@@ -797,7 +819,17 @@ function detailSourceScope(db, targetMonth, sourceType) {
     JOIN vcc_fin_op_effective_rows AS effective ON effective.id = anomaly.effective_row_id
     WHERE effective.target_month = ? AND effective.source_type = ?
   `, [targetMonth, sourceType]);
-  return Object.freeze({ E, Q, F, A, legacyRaw });
+  // 通道有效行与拒付行的匹配关系随该月通道明细一起删除，这些拒付明细不再被占用（一条拒付只对应一条通道行）。
+  const X = sourceType === SOURCE_TYPES.CHANNEL ? countRows(db, `
+    SELECT COUNT(*) AS row_count FROM vcc_fin_op_channel_dispute_matches WHERE target_month = ?
+  `, [targetMonth]) : 0;
+  return Object.freeze({ E, Q, F, A, X, legacyRaw });
+}
+
+function disputeSourceScope(db, targetMonth) {
+  return Object.freeze({ P: countRows(db, `
+    SELECT COUNT(*) AS row_count FROM vcc_fin_op_dispute_rows WHERE target_month = ?
+  `, [targetMonth]) });
 }
 
 function semanticAcceptedCondition() {
@@ -909,27 +941,43 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
     SELECT COALESCE(MAX(id), 0) AS max_id FROM vcc_fin_op_dataset_deletions
   `).get().max_id);
   const detail = DETAIL_SOURCE_TYPES.has(sourceType);
-  const sourceScope = detail
-    ? detailSourceScope(db, evidence.targetMonth, sourceType)
-    : systemSourceScope(db, evidence.targetMonth);
-  const expectedDataCount = detail ? sourceScope.E : sourceScope.S;
+  const dispute = sourceType === SOURCE_TYPES.DISPUTE;
+  const channel = sourceType === SOURCE_TYPES.CHANNEL;
+  let sourceScope;
+  let expectedDataCount;
+  let sourceChanges;
+  let sourceSymbols;
+  if (detail) {
+    sourceScope = detailSourceScope(db, evidence.targetMonth, sourceType);
+    expectedDataCount = sourceScope.E;
+    sourceChanges = (2 * sourceScope.Q) + sourceScope.A + sourceScope.F + sourceScope.X + sourceScope.E;
+    sourceSymbols = {
+      Q: sourceScope.Q, A_anomaly: sourceScope.A, F: sourceScope.F, E: sourceScope.E,
+      ...(channel ? { X_match: sourceScope.X } : {})
+    };
+  } else if (dispute) {
+    sourceScope = disputeSourceScope(db, evidence.targetMonth);
+    expectedDataCount = sourceScope.P;
+    sourceChanges = sourceScope.P;
+    sourceSymbols = { P: sourceScope.P };
+  } else {
+    sourceScope = systemSourceScope(db, evidence.targetMonth);
+    expectedDataCount = sourceScope.S;
+    sourceChanges = sourceScope.B + (2 * sourceScope.A) + sourceScope.S;
+    sourceSymbols = { B: sourceScope.B, A: sourceScope.A, S: sourceScope.S };
+  }
   if (expectedDataCount !== Number(evidence.preview.dataCount)) {
     throw destructiveWriteError(STATE_CHANGED_CODE, STATE_CHANGED_MESSAGE, {
       expectedDataCount: evidence.preview.dataCount,
       actualDataCount: expectedDataCount
     });
   }
-  const sourceChanges = detail
-    ? (2 * sourceScope.Q) + sourceScope.A + sourceScope.F + sourceScope.E
-    : sourceScope.B + (2 * sourceScope.A) + sourceScope.S;
   const expectedTotalChanges = 2 + runScope.R + runScope.childTotal + sourceChanges + D + M;
   const operationType = DELETE_SUCCESS_OPERATION_TYPES.source;
   const symbols = Object.freeze({
     R: runScope.R,
     ...runScope.childCounts,
-    ...(detail
-      ? { Q: sourceScope.Q, A_anomaly: sourceScope.A, F: sourceScope.F, E: sourceScope.E }
-      : { B: sourceScope.B, A: sourceScope.A, S: sourceScope.S }),
+    ...sourceSymbols,
     D,
     M
   });
@@ -941,7 +989,9 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
     sourceLabel: SOURCE_LABELS[sourceType],
     reason: evidence.reason,
     datasetRevision: dataset ? Number(dataset.revision) : null,
-    orphanDataset: D === 0,
+    // 拒付明细本来就没有数据集登记，不是缺失。
+    orphanDataset: !dispute && D === 0,
+    ...(dispute ? { reimportMonths: evidence.preview.reimportMonths } : {}),
     runIds: runScope.runIds,
     symbols,
     lockedPreviewTokenDigest: sha256(evidence.previewToken),
@@ -986,6 +1036,11 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
         expectedChanges: sourceScope.F,
         bindings: [evidence.targetMonth, sourceType]
       },
+      ...(channel ? [{
+        stepId: 'delete.channel-dispute-matches',
+        expectedChanges: sourceScope.X,
+        bindings: [evidence.targetMonth]
+      }] : []),
       largeStep(
         'delete.detail-effective',
         sourceScope.E,
@@ -993,6 +1048,12 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
         'detail-month-source'
       )
     );
+  } else if (dispute) {
+    steps.push({
+      stepId: 'delete.dispute-rows',
+      expectedChanges: sourceScope.P,
+      bindings: [evidence.targetMonth]
+    });
   } else {
     steps.push(
       largeStep(
@@ -1049,6 +1110,40 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
       sourceType
     ]
   });
+  let sourceBudgets;
+  if (detail) {
+    sourceBudgets = {
+      ...(sourceScope.legacyRaw ? {
+        vcc_fin_op_import_rows: { inserts: 0, updates: 2 * sourceScope.Q, deletes: 0, protection: 'planned-scope' }
+      } : {}),
+      vcc_fin_op_import_anomalies: {
+        inserts: 0, updates: sourceScope.A, deletes: 0, protection: 'planned-scope'
+      },
+      vcc_fin_op_effective_raw_fallback: {
+        inserts: 0, updates: 0, deletes: sourceScope.F, protection: 'planned-scope'
+      },
+      ...(channel ? {
+        vcc_fin_op_channel_dispute_matches: {
+          inserts: 0, updates: 0, deletes: sourceScope.X, protection: 'planned-scope'
+        }
+      } : {}),
+      vcc_fin_op_effective_rows: { inserts: 0, updates: 0, deletes: sourceScope.E, protection: 'planned-scope' }
+    };
+  } else if (dispute) {
+    sourceBudgets = {
+      vcc_fin_op_dispute_rows: { inserts: 0, updates: 0, deletes: sourceScope.P, protection: 'planned-scope' }
+    };
+  } else {
+    sourceBudgets = {
+      vcc_fin_op_system_snapshot_attempts: {
+        inserts: sourceScope.B,
+        updates: 2 * sourceScope.A,
+        deletes: 0,
+        protection: 'planned-scope'
+      },
+      vcc_fin_op_system_snapshots: { inserts: 0, updates: 0, deletes: sourceScope.S, protection: 'planned-scope' }
+    };
+  }
   return freezePlan({
     operation: VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET,
     targetMonth: evidence.targetMonth,
@@ -1058,26 +1153,7 @@ function buildSourceDeletePlan(db, evidence, transactionTimestamp, provenance) {
     tableBudgets: {
       vcc_fin_op_operation_audit: { inserts: 1, updates: 0, deletes: 0, protection: 'planned-scope' },
       ...runDeletionTableBudgets(runScope),
-      ...(detail ? {
-        ...(sourceScope.legacyRaw ? {
-          vcc_fin_op_import_rows: { inserts: 0, updates: 2 * sourceScope.Q, deletes: 0, protection: 'planned-scope' }
-        } : {}),
-        vcc_fin_op_import_anomalies: {
-          inserts: 0, updates: sourceScope.A, deletes: 0, protection: 'planned-scope'
-        },
-        vcc_fin_op_effective_raw_fallback: {
-          inserts: 0, updates: 0, deletes: sourceScope.F, protection: 'planned-scope'
-        },
-        vcc_fin_op_effective_rows: { inserts: 0, updates: 0, deletes: sourceScope.E, protection: 'planned-scope' }
-      } : {
-        vcc_fin_op_system_snapshot_attempts: {
-          inserts: sourceScope.B,
-          updates: 2 * sourceScope.A,
-          deletes: 0,
-          protection: 'planned-scope'
-        },
-        vcc_fin_op_system_snapshots: { inserts: 0, updates: 0, deletes: sourceScope.S, protection: 'planned-scope' }
-      }),
+      ...sourceBudgets,
       vcc_fin_op_datasets: { inserts: 0, updates: 0, deletes: D, protection: 'planned-scope' },
       vcc_fin_op_dataset_deletions: { inserts: 1, updates: 0, deletes: 0, protection: 'planned-scope' },
       vcc_fin_op_import_records: { inserts: 0, updates: M, deletes: 0, protection: 'planned-scope' }
@@ -1248,10 +1324,11 @@ function assertRunDeletionPostconditions(db, plan) {
 
 function assertResultOrOpeningDeletePostconditions(db, plan, stepResults) {
   const post = plan.expectedPostState;
+  const opening = OPENING_DELETE_SCOPES[post.targetType] || null;
   assertRunDeletionPostconditions(db, plan);
-  if (post.targetType === DELETE_TARGET_TYPES.OPENING) {
+  if (opening) {
     const remainingOpening = countRows(db, `
-      SELECT COUNT(*) AS row_count FROM vcc_fin_op_opening_balances
+      SELECT COUNT(*) AS row_count FROM ${opening.tableName}
       WHERE target_month = ?
     `, [plan.targetMonth]);
     const moduleState = fullRow(db, 'vcc_fin_op_module_state', 'singleton_id = 1', []);
@@ -1259,7 +1336,7 @@ function assertResultOrOpeningDeletePostconditions(db, plan, stepResults) {
       remainingOpening !== 0
       || stableStringify(moduleState) !== stableStringify(post.moduleState)
       || !moduleState
-      || moduleState.first_month !== plan.targetMonth
+      || (post.targetType === DELETE_TARGET_TYPES.OPENING && moduleState.first_month !== plan.targetMonth)
     ) {
       throw destructiveWriteError(
         'delete-invariant-failed',
@@ -1268,7 +1345,7 @@ function assertResultOrOpeningDeletePostconditions(db, plan, stepResults) {
     }
   }
   const auditId = assertDeleteSuccessAudit(db, plan, stepResults);
-  if (post.targetType === DELETE_TARGET_TYPES.OPENING) {
+  if (opening) {
     return Object.freeze({
       status: 'deleted',
       targetMonth: plan.targetMonth,
@@ -1429,15 +1506,24 @@ function runInterStepPostcondition(db, plan, stepId) {
 function assertSourceDeletePostconditions(db, plan, stepResults) {
   const post = plan.expectedPostState;
   assertRunDeletionPostconditions(db, plan);
-  const remainingData = DETAIL_SOURCE_TYPES.has(post.sourceType)
-    ? countRows(db, `
-        SELECT COUNT(*) AS row_count FROM vcc_fin_op_effective_rows
-        WHERE target_month = ? AND source_type = ?
-      `, [plan.targetMonth, post.sourceType])
-    : countRows(db, `
-        SELECT COUNT(*) AS row_count FROM vcc_fin_op_system_snapshots
-        WHERE target_month = ?
-      `, [plan.targetMonth]);
+  const dispute = post.sourceType === SOURCE_TYPES.DISPUTE;
+  let remainingData;
+  if (DETAIL_SOURCE_TYPES.has(post.sourceType)) {
+    remainingData = countRows(db, `
+      SELECT COUNT(*) AS row_count FROM vcc_fin_op_effective_rows
+      WHERE target_month = ? AND source_type = ?
+    `, [plan.targetMonth, post.sourceType]);
+  } else {
+    remainingData = countRows(db, `
+      SELECT COUNT(*) AS row_count FROM ${dispute ? 'vcc_fin_op_dispute_rows' : 'vcc_fin_op_system_snapshots'}
+      WHERE target_month = ?
+    `, [plan.targetMonth]);
+  }
+  if (post.sourceType === SOURCE_TYPES.CHANNEL) {
+    remainingData += countRows(db, `
+      SELECT COUNT(*) AS row_count FROM vcc_fin_op_channel_dispute_matches WHERE target_month = ?
+    `, [plan.targetMonth]);
+  }
   const remainingDataset = countRows(db, `
     SELECT COUNT(*) AS row_count FROM vcc_fin_op_datasets
     WHERE target_month = ? AND dataset_type = ?
@@ -1485,7 +1571,7 @@ function assertSourceDeletePostconditions(db, plan, stepResults) {
       { remainingData, remainingDataset, deletionId, newDeletionCount, recordsValid }
     );
   }
-  if (!DETAIL_SOURCE_TYPES.has(post.sourceType)) {
+  if (post.sourceType === SOURCE_TYPES.SYSTEM_OP) {
     const scope = post.sourceScope;
     const newAttempts = db.prepare(`
       SELECT id, existing_snapshot_id, created_at

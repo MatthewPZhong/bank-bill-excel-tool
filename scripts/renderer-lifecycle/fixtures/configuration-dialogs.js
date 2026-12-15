@@ -417,16 +417,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const buttons=[...card.querySelectorAll('.dialog-actions button')];const rects=buttons.map(button=>button.getBoundingClientRect());
       const primary=getComputedStyle(document.documentElement).getPropertyValue('--primary').trim();
       const toRgb=value=>{const probe=document.createElement('span');probe.style.color=value;document.body.appendChild(probe);const rgb=getComputedStyle(probe).color;probe.remove();return rgb;};
-      return {labels:buttons.map(button=>button.textContent),confirmBlue:getComputedStyle(buttons[1]).backgroundColor===toRgb(primary),
+      const confirmColor=getComputedStyle(buttons[1]).backgroundColor;
+      return {labels:buttons.map(button=>button.textContent),confirmBlue:confirmColor===toRgb(primary),
+        raw:{confirmColor,primary:toRgb(primary),hovered:buttons[1].matches(':hover'),transitions:buttons[1].getAnimations().length},
         rightmost:rects[1].left>rects[0].right&&cardRect.right-rects[1].right<60&&cardRect.bottom-rects[1].bottom<60,
         fits:card.scrollWidth<=card.clientWidth+1&&[...card.querySelectorAll('input')].every(input=>input.getBoundingClientRect().right<=cardRect.right)};})()`);
     await layout.settle();
-    const normal = await measure();
-    assert.deepEqual(normal, { labels: ['取消', '确认'], confirmBlue: true, rightmost: true, fits: true });
+    const { raw: normalRaw, ...normal } = await measure();
+    assert.deepEqual(normal, { labels: ['取消', '确认'], confirmBlue: true, rightmost: true, fits: true }, JSON.stringify({ normal, normalRaw }));
     await layout.evidence('template-import-name-100', { normal });
     await layout.resize(1080, 760, 1.5);
-    const zoomed = await measure();
-    assert.deepEqual(zoomed, { labels: ['取消', '确认'], confirmBlue: true, rightmost: true, fits: true });
+    const { raw: zoomedRaw, ...zoomed } = await measure();
+    assert.deepEqual(zoomed, { labels: ['取消', '确认'], confirmBlue: true, rightmost: true, fits: true }, JSON.stringify({ zoomed, zoomedRaw }));
     await layout.evidence('template-import-name-150', { zoomed });
   });
   await test('账户映射下拉为渠道与普通模板，从子模板进入默认选中渠道，保存按渠道范围', async () => {

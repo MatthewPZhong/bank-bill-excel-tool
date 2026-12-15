@@ -9,6 +9,9 @@ const {
   normalizeLegacyStoredCurrency,
   SYSTEM_OP_HEADERS,
   SYSTEM_OP_DEFINITION,
+  CHANNEL_EXPORT_SUBJECT_HEADER,
+  DISPUTE_CHECK_HEADERS,
+  DISPUTE_CHECK_DERIVED_HEADERS,
   getSourceDefinition,
   headersEqual
 } = require('../backend/vcc-financial-op/definitions');
@@ -20,13 +23,14 @@ const {
 } = require('../backend/vcc-financial-op/row-mapper');
 const { assertMappedLineage } = require('../backend/vcc-financial-op/mapped-lineage-contract');
 const {
-  loadChannelCorrectionIndex,
-  channelCorrectionsFor,
+  createChannelCorrectionLookup,
   applyChannelCorrections
 } = require('../backend/vcc-financial-op/channel-correction-lineage');
+const { mapDisputeRow } = require('../backend/vcc-financial-op/dispute-rows');
 const { streamStoredDetailRows, openWorkbookSheets } = require('../backend/vcc-financial-op/workbook-reader');
 const { openRichWorkbook } = require('../backend/xlsx/rich-workbook');
 const { hashSourceFile } = require('../backend/vcc-financial-op/source-lineage');
+const { countDisputeRows } = require('../backend/vcc-financial-op-db/dispute-repository');
 const { createArchiveRepository } = require('../backend/database/archive-repository');
 const { assertArtifactMember } = require('../backend/vcc-financial-op/import-handoff');
 const {
@@ -72,6 +76,11 @@ const CHECK_EXPORT_DEFINITIONS = Object.freeze({
       '流水_币种', '流水_对账金额'
     ]),
     derivedHeaders: Object.freeze(['Pending发生额', '流水_发生额', '是否错币'])
+  }),
+  [SOURCE_TYPES.DISPUTE]: Object.freeze({
+    label: 'VCC拒付明细_校验表',
+    sourceHeaders: DISPUTE_CHECK_HEADERS,
+    derivedHeaders: DISPUTE_CHECK_DERIVED_HEADERS
   }),
   [SOURCE_TYPES.SYSTEM_OP]: Object.freeze({
     label: SOURCE_LABELS[SOURCE_TYPES.SYSTEM_OP],
@@ -354,7 +363,9 @@ function systemSnapshotRows(snapshot) {
 function exportHeaders(scope) {
   if (scope.sourceType === SOURCE_TYPES.SYSTEM_OP) return [...SYSTEM_OP_HEADERS];
   if (scope.targetKind === EXPORT_KINDS.RAW) {
-    return [...getSourceDefinition(scope.sourceType).headers];
+    const { headers } = getSourceDefinition(scope.sourceType);
+    // 通道明细原表没有主体列，主体由拒付明细匹配得出：追加在最后一列（带此列的文件不能再导入，见 EXPORT_ONLY_STRUCTURES）。
+    return scope.sourceType === SOURCE_TYPES.CHANNEL ? [...headers, CHANNEL_EXPORT_SUBJECT_HEADER] : [...headers];
   }
   const definition = CHECK_EXPORT_DEFINITIONS[scope.sourceType];
   return [...definition.sourceHeaders, ...definition.derivedHeaders];
@@ -397,14 +408,12 @@ function *iterateLegacyDatasetRows(db, scope) {
     ORDER BY id
   `).iterate(scope.targetMonth, scope.sourceType);
   for (const row of rows) {
-    const rawValues = detailRawValues(row);
-    yield scope.targetKind === EXPORT_KINDS.RAW
-      ? rawValues
-      : detailCheckValues(row, rawValues);
+    yield detailRowValuesFromRaw(row, detailRawValues(row), scope);
   }
 }
 
 function countDatasetRows(db, scope) {
+  if (scope.sourceType === SOURCE_TYPES.DISPUTE) return countDisputeRows(db, scope.targetMonth);
   if (scope.sourceType !== SOURCE_TYPES.SYSTEM_OP) {
     return Number(db.prepare(`
       SELECT COUNT(*) AS row_count
@@ -417,6 +426,41 @@ function countDatasetRows(db, scope) {
     FROM vcc_fin_op_system_snapshots
     WHERE target_month = ?
   `).get(scope.targetMonth).row_count) || 0) * SUPPORTED_CURRENCIES.length;
+}
+
+// 拒付明细导入前必须已绑定存档原件，没有临时 fallback：未绑定即缺失。
+function disputeLineageInspection(db, scope) {
+  const groups = db.prepare(`
+    SELECT dispute.import_record_id, dispute.import_source_id, COUNT(*) AS row_count,
+           source.id AS source_id, source.archive_state, source.archive_artifact_id, source.bound_at
+    FROM vcc_fin_op_dispute_rows AS dispute
+    LEFT JOIN vcc_fin_op_import_sources AS source ON source.id = dispute.import_source_id
+    WHERE dispute.target_month = ?
+    GROUP BY dispute.import_record_id, dispute.import_source_id
+    ORDER BY dispute.import_record_id, dispute.import_source_id
+  `).all(scope.targetMonth);
+  const inspection = {
+    totalRows: 0, exportableRows: 0, missingRows: 0, missingByImportRecord: [],
+    integrityFailureRows: 0, integrityFailureSourceIds: []
+  };
+  for (const group of groups) {
+    const rowCount = Number(group.row_count);
+    const importRecordId = Number(group.import_record_id);
+    inspection.totalRows += rowCount;
+    if (group.archive_state === 'ready' && group.archive_artifact_id != null) {
+      inspection.exportableRows += rowCount;
+    } else if (group.source_id == null || group.archive_artifact_id != null
+        || group.bound_at != null || group.archive_state === 'ready') {
+      inspection.integrityFailureRows += rowCount;
+      inspection.integrityFailureSourceIds.push(Number(group.import_source_id));
+    } else {
+      inspection.missingRows += rowCount;
+      const last = inspection.missingByImportRecord.at(-1);
+      if (last && last.importRecordId === importRecordId) last.missingRows += rowCount;
+      else inspection.missingByImportRecord.push({ importRecordId, missingRows: rowCount });
+    }
+  }
+  return inspection;
 }
 
 function detailLineageInspection(db, scope) {
@@ -594,9 +638,11 @@ function inspectDatasetExport(db, targetMonth, sourceType, targetKind, { taskAct
     ORDER BY started_at, id
     LIMIT 1
   `).get() || null;
-  const lineage = scope.sourceType === SOURCE_TYPES.SYSTEM_OP
-    ? systemLineageInspection(db, scope)
-    : detailLineageInspection(db, scope);
+  const inspectLineage = {
+    [SOURCE_TYPES.SYSTEM_OP]: systemLineageInspection,
+    [SOURCE_TYPES.DISPUTE]: disputeLineageInspection
+  }[scope.sourceType] || detailLineageInspection;
+  const lineage = inspectLineage(db, scope);
   let code = '';
   let message = '';
   if (taskActive || activeBatch) {
@@ -654,9 +700,8 @@ function assertExportInspectionEvidence(inspection, expectedInspection) {
 }
 
 function detailRowValuesFromRaw(expected, rawValues, scope) {
-  return scope.targetKind === EXPORT_KINDS.RAW
-    ? rawValues
-    : detailCheckValues(expected, rawValues);
+  if (scope.targetKind === EXPORT_KINDS.CHECK) return detailCheckValues(expected, rawValues);
+  return scope.sourceType === SOURCE_TYPES.CHANNEL ? [...rawValues, expected.subject || ''] : rawValues;
 }
 
 function mapStoredRaw(expected, rawJson) {
@@ -751,18 +796,13 @@ async function emitReconstructedDetailRows(db, scope, archiveSources, emit) {
     ORDER BY e.source_row, e.id
   `;
 
+  const findChannelCorrections = scope.sourceType === SOURCE_TYPES.CHANNEL
+    ? createChannelCorrectionLookup(db)
+    : () => null;
   for (const group of sourceGroups) {
     const sourceId = Number(group.source_id);
     const expectedCount = Number(group.row_count) || 0;
-    const source = sourceById.get(sourceId);
-    if (!source) {
-      throw exportError('archive-lineage-unavailable', `导入来源 ${sourceId} 缺少已核验的存档文件`);
-    }
-    const actual = await hashSourceFile(source.filePath);
-    if (actual.sha256 !== String(source.sha256).toLowerCase()
-        || actual.sizeBytes !== Number(source.sizeBytes)) {
-      throw exportError('archive-integrity-failure', `导入来源 ${sourceId} 的存档文件 SHA-256 或大小不一致`);
-    }
+    const source = await verifiedArchiveSource(sourceById, sourceId);
     const duplicateCoordinate = db.prepare(`
       SELECT sheet_name, source_row, COUNT(*) AS row_count
       FROM vcc_fin_op_effective_rows
@@ -802,9 +842,6 @@ async function emitReconstructedDetailRows(db, scope, archiveSources, emit) {
     }));
     let seenCount = 0;
     const member = storedSourceMember(db, sourceId);
-    const correctionIndex = scope.sourceType === SOURCE_TYPES.CHANNEL
-      ? loadChannelCorrectionIndex(db, sourceId)
-      : new Map();
     const workbook = await openWorkbookSheets(source.filePath);
     try {
     for (const expectedSheet of expectedSheets) {
@@ -821,14 +858,14 @@ async function emitReconstructedDetailRows(db, scope, archiveSources, emit) {
             `导入来源 ${sourceId} 缺少 ${input.sheetName} 第 ${expected.source_row} 行`
           );
         }
-        // 预检补录行：原件取值先还原为导入时的补录值再比对血缘，导出显示补录后的值。
+        // 回填（含历史人工补录）的行：原件取值先还原为导入时的新值再比对血缘，导出显示回填后的值。
         const sourceValues = applyChannelCorrections(
           input.values,
-          channelCorrectionsFor(correctionIndex, input.sheetName, input.rowR),
+          findChannelCorrections(sourceId, input.sheetName, input.rowR),
           (field) => {
             throw exportError(
               'archive-row-integrity-failure',
-              `导入来源 ${sourceId} 的 ${input.sheetName} 第 ${input.rowR} 行“${field}”与补录原值不一致`
+              `导入来源 ${sourceId} 的 ${input.sheetName} 第 ${input.rowR} 行“${field}”与回填记录的原值不一致`
             );
           }
         );
@@ -863,6 +900,81 @@ async function emitReconstructedDetailRows(db, scope, archiveSources, emit) {
         'archive-row-integrity-failure',
         `导入来源 ${sourceId} 缺少 ${Math.max(0, expectedCount - seenCount)} 条当前有效行的原表位置`
       );
+    }
+  }
+}
+
+async function verifiedArchiveSource(sourceById, sourceId) {
+  const source = sourceById.get(sourceId);
+  if (!source) {
+    throw exportError('archive-lineage-unavailable', `导入来源 ${sourceId} 缺少已核验的存档文件`);
+  }
+  const actual = await hashSourceFile(source.filePath);
+  if (actual.sha256 !== String(source.sha256).toLowerCase() || actual.sizeBytes !== Number(source.sizeBytes)) {
+    throw exportError('archive-integrity-failure', `导入来源 ${sourceId} 的存档文件 SHA-256 或大小不一致`);
+  }
+  return source;
+}
+
+// 按存档原件重读拒付行并核对内容哈希；匹配到的渠道订单号可能来自其他账期的通道明细。
+async function emitReconstructedDisputeRows(db, scope, archiveSources, emit) {
+  // 源文件 → Sheet → 行号 → 有效行。
+  const sources = new Map();
+  for (const row of db.prepare(`
+    SELECT dispute.main_recon_id, dispute.content_hash, dispute.import_source_id, dispute.sheet_name, dispute.source_row,
+           (SELECT channel_order_no FROM vcc_fin_op_channel_dispute_matches WHERE dispute_row_id = dispute.id) AS channel_order_no
+    FROM vcc_fin_op_dispute_rows AS dispute WHERE dispute.target_month = ?
+    ORDER BY dispute.import_source_id, dispute.sheet_name, dispute.source_row
+  `).iterate(scope.targetMonth)) {
+    const sourceId = Number(row.import_source_id);
+    if (!sources.has(sourceId)) sources.set(sourceId, new Map());
+    const sheets = sources.get(sourceId);
+    if (!sheets.has(row.sheet_name)) sheets.set(row.sheet_name, new Map());
+    sheets.get(row.sheet_name).set(Number(row.source_row), row);
+  }
+  const sourceById = new Map((archiveSources || []).map((source) => [Number(source.sourceId), source]));
+  for (const [sourceId, sheets] of sources) {
+    const source = await verifiedArchiveSource(sourceById, sourceId);
+    const member = storedSourceMember(db, sourceId);
+    const workbook = await openWorkbookSheets(source.filePath);
+    try {
+      for (const [sheetName, expectedRows] of sheets) {
+        await streamStoredDetailRows(source.filePath, SOURCE_TYPES.DISPUTE, 1, {
+          workbook, ...storedSheetSelection(member, sheetName, 1),
+          onDataRow: ({ values, rowR, keyCellType, cellTypeOf }) => {
+            const expected = expectedRows.get(Number(rowR));
+            if (!expected) return;
+            const mapped = mapDisputeRow({ values, keyCellType, cellTypeOf, sheetName, sourceRow: rowR });
+            if (mapped.mainReconId !== expected.main_recon_id || mapped.contentHash !== expected.content_hash) {
+              throw exportError(
+                'archive-row-integrity-failure',
+                `导入来源 ${sourceId} 的 ${sheetName} 第 ${rowR} 行与已导入的拒付明细不一致`
+              );
+            }
+            expectedRows.delete(Number(rowR));
+            if (scope.targetKind === EXPORT_KINDS.RAW) {
+              emit(values.map((value) => (value == null ? '' : String(value))));
+              return;
+            }
+            // 按 DISPUTE_CHECK_HEADERS 的列序给出入库的值（匹配与跨账期比对用）：日期单元格的原文是序列号，
+            //   金额可能带浮点尾数，CNH 已按 CNY 入库；照原文输出就与入库的值对不上。通道行自动回填的值以导入记录为准。
+            emit([
+              mapped.mainReconId, mapped.billDate, mapped.subject,
+              mapped.settlementCurrency, mapped.settlementAmount, mapped.receivedAmount,
+              expected.channel_order_no === null ? '否' : '是',
+              expected.channel_order_no || ''
+            ]);
+          }
+        });
+        if (expectedRows.size > 0) {
+          throw exportError(
+            'archive-row-integrity-failure',
+            `导入来源 ${sourceId} 的 ${sheetName} 缺少 ${expectedRows.size} 条拒付明细的原表位置`
+          );
+        }
+      }
+    } finally {
+      await workbook.close();
     }
   }
 }
@@ -1117,11 +1229,11 @@ async function writeDatasetWorkbook({
             }
           };
           if (inspection.exportableRows > 0) {
-            if (inspection.sourceType === SOURCE_TYPES.SYSTEM_OP) {
-              await emitReconstructedSystemRows(db, inspection, archiveSources, writeValues);
-            } else {
-              await emitReconstructedDetailRows(db, inspection, archiveSources, writeValues);
-            }
+            const emitRows = {
+              [SOURCE_TYPES.SYSTEM_OP]: emitReconstructedSystemRows,
+              [SOURCE_TYPES.DISPUTE]: emitReconstructedDisputeRows
+            }[inspection.sourceType] || emitReconstructedDetailRows;
+            await emitRows(db, inspection, archiveSources, writeValues);
             sheet.commit();
           }
           if (writtenRows !== inspection.exportableRows) {

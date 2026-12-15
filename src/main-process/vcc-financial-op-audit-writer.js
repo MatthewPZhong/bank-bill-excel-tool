@@ -1,11 +1,14 @@
 'use strict';
 
 const path = require('node:path');
+const { setImmediate: yieldToEventLoop } = require('node:timers/promises');
 const ExcelJS = require('exceljs');
 const repository = require('../backend/vcc-financial-op-db/repository');
 const { writeXlsxAtomically } = require('./vcc-financial-op-output-publication');
 
 const MAX_DATA_ROWS_PER_SHEET = 1048575;
+// 导出在主进程执行；自动回填可达几十万行，定期让出事件循环，避免界面无响应。
+const YIELD_EVERY_ROWS = 2000;
 const ANOMALY_HEADERS = Object.freeze([
   '幂等键', '文件名', '原表行号', '分类', '异常字段', '说明'
 ]);
@@ -15,6 +18,7 @@ const ANOMALY_CATEGORY_TEXT = Object.freeze({
   idempotent_conflict: '幂等冲突',
   system_subject_error: '系统主体异常',
   file_failure: '文件级失败',
+  channel_backfill: '自动回填',
   channel_correction: '人工补录'
 });
 
@@ -107,6 +111,7 @@ async function writeImportAuditWorkbook({
         sheet.addRow(anomalyValues(row)).commit();
         rowsInSheet += 1;
         rowCount += 1;
+        if (rowCount % YIELD_EVERY_ROWS === 0) await yieldToEventLoop();
       }
       sheet.commit();
       if (rowCount !== anomalyCount) {

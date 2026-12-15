@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const qualification = require('../../src/main-process/execution-descriptors/memory-qualification.json');
 const { PHASES, profile } = require('../../src/main-process/execution-descriptors/memory-profiles');
+const { VCC_IMPORT_ACTION, VCC_MEMORY_PROFILE_IDS, vccMemoryProfile } = require('../../src/main-process/execution-descriptors/vcc-memory-profiles');
 const { createResourceGovernor, closeResourceGovernor } = require('../../src/main-process/background-execution/resource-governor');
 const { registerMemoryGovernor, sealMemoryActivityInventory, memoryActivitySnapshot,
   observeMemoryCarrier } = require('../../src/main-process/memory-activity');
@@ -41,17 +42,20 @@ async function withGovernor(options, run) {
   }
 }
 
-test('随包清单为人工确认 PASS，并列出四阶段的普通与低内存配置', async () => {
+test('随包清单为人工确认 PASS，并列出工具箱四阶段的普通与低内存配置和 VCC 导入的四个档位', async () => {
   assert.equal(qualification.schemaVersion, 2); assert.equal(qualification.status, 'qualified');
   assert.equal(qualification.approval.kind, 'manual-acceptance'); assert.equal(qualification.approval.result, 'PASS');
-  assert.equal(qualification.profiles.length, 8);
+  assert.deepEqual(qualification.profiles.map(({ profileId }) => profileId).sort(), [
+    ...Object.keys(PHASES).flatMap((phase) => ['normal', 'low'].map((mode) => profile(phase, mode).profileId)),
+    ...VCC_MEMORY_PROFILE_IDS
+  ].sort());
   assert.deepEqual(Object.keys(requests).sort(), Object.keys(PHASES).sort());
 });
 test('人工确认不会绕过实际活动覆盖未闭合的保护', () => withGovernor({}, async ({ acquire }) => {
   await assert.rejects(acquire('split-prepare'), { code: 'ADMISSION_TIMEOUT' });
   sealMemoryActivityInventory();
 }));
-test('零兼容预算下生产策略按实时内存选择全部八个获批配置', () => withGovernor({}, async ({ state, acquire }) => {
+test('零兼容预算下生产策略按实时内存选择工具箱全部八个获批配置', () => withGovernor({}, async ({ state, acquire }) => {
   for (const phase of Object.keys(requests)) for (const mode of ['normal', 'low']) {
     const config = profile(phase, mode);
     state.availableMiB = mode === 'normal' ? 4096 : (config.phaseMemoryBytes + config.systemReserveBytes) / MiB;
@@ -63,6 +67,25 @@ test('零兼容预算下生产策略按实时内存选择全部八个获批配�
       assert.equal(lease.resources.cpuSlots, 1); assert.equal(lease.resources.workerThreadSlots, 1);
       assert.equal(lease.resources.ioHeavySlots, 1);
     } finally { lease.release(); }
+  }
+}));
+test('VCC 导入按实时内存选档：内存够用 4 线程，不够时依次降到 2 线程、1 线程，再不够就排不上', () => withGovernor({}, async ({ state, governor }) => {
+  const acquire = (actionKey) => governor.acquirePhaseLease({ actionKey, ownerKey: 'vcc-financial-op-import',
+    resources: { ...resources, memoryBytes: 0 }, timeoutMs: 40, lowMemoryBehavior: 'queue' });
+  const needed = (profileId) => {
+    const config = vccMemoryProfile(profileId);
+    return (config.phaseMemoryBytes + config.systemReserveBytes) / MiB;
+  };
+  for (const [actionKey, profileIds] of [['vcc-financial-op:inspect:x4', ['vcc-inspect-x4-v2', 'vcc-inspect-x2-v2', 'vcc-inspect-x1-v2']],
+    [VCC_IMPORT_ACTION, ['vcc-import-x1-v2']]]) {
+    for (const profileId of profileIds) {
+      state.availableMiB = needed(profileId);
+      const lease = await acquire(actionKey);
+      try { assert.equal(lease.memoryConfig.profileId, profileId); assert.equal(lease.memoryMode, 'normal'); }
+      finally { lease.release(); }
+    }
+    state.availableMiB = needed(profileIds.at(-1)) - 1;
+    await assert.rejects(acquire(actionKey), { code: 'ADMISSION_TIMEOUT' });
   }
 }));
 test('待定清单仍走兼容路径，零预算公共读取保留原能力', () => withGovernor({

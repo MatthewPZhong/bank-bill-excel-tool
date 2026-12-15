@@ -106,9 +106,9 @@ function createToolboxSplitReadOwner({ governor, dispatch = dispatchLargeSplit,
     }
     return sender.id;
   }
-  function invalidate(id) {
+  function invalidate(id, keep = null) {
     sessions.delete(id);
-    for (const request of requests.values()) if (request.senderId === id) request.controller.abort();
+    for (const request of requests.values()) if (request.senderId === id && request !== keep) request.controller.abort();
   }
   function keyOf(id, requestId) { return `${id}:${requestId}`; }
   function begin(id, requestId) {
@@ -123,7 +123,8 @@ function createToolboxSplitReadOwner({ governor, dispatch = dispatchLargeSplit,
     try { stat = fs.statSync(context.sourceFilePath, { bigint: true }); } catch (_error) { /* 下方统一失效 */ }
     if (!stat || !sourceSnapshotMatchesStat(context.snapshot, stat)) {
       invalidate(context.senderId);
-      throw failure('TOOLBOX_SPLIT_READ_CONTEXT_STALE', '拆分源文件已变化，请重新选择');
+      throw failure('TOOLBOX_SPLIT_READ_CONTEXT_STALE', stat
+        ? '拆分源文件已变化，请重新选择' : '拆分源文件已不存在或无法访问，请重新选择');
     }
   }
   function requireContext(sender, payload) {
@@ -135,15 +136,26 @@ function createToolboxSplitReadOwner({ governor, dispatch = dispatchLargeSplit,
     assertFresh(context);
     return context;
   }
+  function metadataResult(context, requestId) {
+    return { status: 'success', version: 2, requestId, valuesState: 'not-requested',
+      sourceFilePath: context.sourceFilePath, splitReadToken: context.token, headers: context.headers,
+      dataRowCount: context.dataRowCount, maxRowSplitFiles: MAX_ROW_SPLIT_FILES, executionMode: context.executionMode };
+  }
   async function read(sender, request, chooseSource) {
+    if (request?.scanKind === 'resume') {
+      // 续接未完成的拆分：核对窗口、token 与源文件后返回原读取结果，不重新扫描；token 不失效，可反复续接。
+      validateRequest(request, ['version', 'scanKind', 'requestId', 'splitReadToken']);
+      return metadataResult(requireContext(sender, request), request.requestId);
+    }
     validateRequest(request, ['version', 'scanKind', 'requestId']);
     if (request.scanKind !== 'metadata') throw failure('TOOLBOX_SPLIT_READ_INVALID', '基础读取类型无效');
     const id = senderId(sender);
-    invalidate(id);
     const record = begin(id, request.requestId);
     try {
       const selected = await chooseSource();
       if (!selected || record.controller.signal.aborted) return { status: 'cancelled' };
+      // 选定新文件后才释放旧会话：取消选择时，上次未完成的拆分仍可续接。
+      invalidate(id, record);
       const sourceFilePath = path.resolve(selected);
       const snapshot = sourceSnapshotFromStat(fs.statSync(sourceFilePath, { bigint: true }));
       if (!snapshot) throw failure('TOOLBOX_SPLIT_READ_INVALID', '拆分源文件不可读');
@@ -152,14 +164,12 @@ function createToolboxSplitReadOwner({ governor, dispatch = dispatchLargeSplit,
       { operationKey: request.requestId, signal: record.controller.signal });
       const headers = Object.freeze([...result.headers]);
       const context = { token: randomUUID(), senderId: id, sourceFilePath, snapshot: Object.freeze(snapshot),
-        dataRowCount: result.dataRowCount, headers, fields: new Map(),
+        dataRowCount: result.dataRowCount, executionMode: result.executionMode, headers, fields: new Map(),
         prefetched: prefetchedFieldValues(result, headers) };
       assertFresh(context);
       if (record.controller.signal.aborted) return { status: 'cancelled' };
       sessions.set(id, context);
-      return { status: 'success', version: 2, requestId: request.requestId, valuesState: 'not-requested',
-        sourceFilePath, splitReadToken: context.token, headers: context.headers,
-        dataRowCount: context.dataRowCount, maxRowSplitFiles: MAX_ROW_SPLIT_FILES, executionMode: result.executionMode };
+      return metadataResult(context, request.requestId);
     } finally { requests.delete(record.key); }
   }
   async function readValues(sender, request) {

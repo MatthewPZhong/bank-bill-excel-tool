@@ -9,13 +9,14 @@ const acorn = require('acorn');
 // v3.2.26「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
 //   setup({ assistant: {...} }) 时才装配 AI助手 接口替身；不装配时页面与 v3.2.25 完全一致。
 // v3.2.27 胶囊宽度默认 280，新增「对话框高度」「浮窗颜色」（spec：changes/v3.2.27/feat/ai-assistant-chat-enhancements/spec.md）。
+// v3.2.29 缩回时间默认 5 秒。
 const ASSISTANT_DEFAULTS = Object.freeze({
-  enabled: false, idleSeconds: 20, dotDiameter: 48, capsuleWidth: 280, replyHeight: 320, color: '#ffffff', defaultColor: '#ffffff', provider: 'workbuddy',
+  enabled: false, idleSeconds: 5, dotDiameter: 48, capsuleWidth: 280, replyHeight: 320, color: '#ffffff', defaultColor: '#ffffff', provider: 'workbuddy',
   workbuddyModel: '', workbuddySessionId: '', workbuddyCliPath: '', gatewayBaseUrl: '', gatewayModel: '',
   hasGatewayApiKey: false, backgroundActive: true, encryptionAvailable: true
 });
 const ASSISTANT_LIMITS = Object.freeze({
-  idleSeconds: { min: 5, max: 600, defaultValue: 20 },
+  idleSeconds: { min: 5, max: 600, defaultValue: 5 },
   dotDiameter: { min: 32, max: 96, defaultValue: 48 },
   capsuleWidth: { min: 280, max: 720, defaultValue: 280 },
   replyHeight: { min: 160, max: 960, defaultValue: 320 }
@@ -70,11 +71,23 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         templates: { async list() { ai.calls.push(['templates.list']); return ai.clone(ai.templates); } },
         statementChannels: { async list() { ai.calls.push(['channels.list']); return ai.clone(ai.channels); } }
       };
-      // AI助手 接口替身；提醒的停留时长（3000ms）缩到 150ms，免得用例空等
+      // AI助手 接口替身；提醒的停留计时（3000ms）不走真实时间，由用例调 ai.elapseLinger() 到期。
+      //   不能只把它缩短：用例要隔一到两次 executeJavaScript 往返才读提醒，机器卡顿超过缩短后的时长就读到空。
       ai.as = ${JSON.stringify(assistant ? { ...ASSISTANT_DEFAULTS, ...assistant } : null)};
       if (ai.as) {
         const realSetTimeout = window.setTimeout.bind(window);
-        window.setTimeout = (callback, delay, ...rest) => realSetTimeout(callback, delay === 3000 ? 150 : delay, ...rest);
+        const realClearTimeout = window.clearTimeout.bind(window);
+        ai.lingers = new Map();
+        let lingerSeq = 0;
+        window.setTimeout = (callback, delay, ...rest) => {
+          if (delay !== 3000) return realSetTimeout(callback, delay, ...rest);
+          const id = 'linger-' + (lingerSeq += 1);
+          ai.lingers.set(id, callback);
+          return id;
+        };
+        window.clearTimeout = (id) => { if (!ai.lingers.delete(id)) realClearTimeout(id); };
+        // 让正在计时的提醒全部到期，返回到期的个数
+        ai.elapseLinger = () => { const due = [...ai.lingers.values()]; ai.lingers.clear(); due.forEach((callback) => callback()); return due.length; };
         ai.asModels = ${JSON.stringify(models)};
         ai.asResults = { getSettings: [], setEnabled: [], saveSettings: [], setGatewayKey: [], newSession: [] };
         ai.keyBaseUrls = [];
@@ -417,7 +430,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('ai.asToggle().checked'), false);
     assert.equal(await js('ai.asToggle().disabled'), false);
     assert.deepEqual(await js('ai.asRows()'), ['启用', '缩回时间', '圆点直径', '胶囊宽度', '对话框高度', '浮窗颜色', '接入方式', '默认模型', '指定会话', '命令行路径']);
-    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight'].map((field) => ai.asField(field).value)`), ['20', '48', '280', '320']);
+    assert.deepEqual(await js(`['idleSeconds', 'dotDiameter', 'capsuleWidth', 'replyHeight'].map((field) => ai.asField(field).value)`), ['5', '48', '280', '320']);
     // 颜色一行的单位位置留空，让色块与数字框右缘对齐
     assert.deepEqual(await js(`[...ai.asSection().querySelectorAll('.ai-assistant-unit')].map((item) => item.textContent)`), ['s', 'px', 'px', 'px', '']);
     assert.deepEqual(await js(`[ai.asField('color').type, ai.asField('color').value, ai.q('[data-action="ai-assistant-reset-color"]').hidden]`), ['color', '#ffffff', true],
@@ -482,14 +495,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     // 鼠标不在框上：自动消失
     await js('ai.asCommit("idleSeconds", "abc"); void 0;');
     assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
-    await waitFor('ai.asBubble("idleSeconds") === ""', '提醒自动消失');
+    assert.equal(await js('ai.elapseLinger()'), 1, '鼠标不在框上：提醒已开始计时');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '', '提醒自动消失');
     assert.equal(await js('ai.asField("idleSeconds").value'), '', '提醒消失后仍为空白');
     // 鼠标停在框上：不消失；移开后消失
     await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseenter')); ai.asCommit("idleSeconds", "xyz"); void 0;`);
-    await js('new Promise((resolve) => setTimeout(resolve, 400))');
+    assert.equal(await js('ai.elapseLinger()'), 0, '鼠标停在框上：不计时');
     assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数');
     await js(`ai.asField("idleSeconds").dispatchEvent(new MouseEvent('mouseleave')); void 0;`);
-    await waitFor('ai.asBubble("idleSeconds") === ""', '移开后消失');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '请输入 5–600 的整数', '移开后先保留一会儿');
+    assert.equal(await js('ai.elapseLinger()'), 1, '移开后开始计时');
+    assert.equal(await js('ai.asBubble("idleSeconds")'), '', '移开后消失');
     // 重新输入：立即消失
     await js('ai.asCommit("idleSeconds", "abc"); void 0;');
     await js(`ai.asField("idleSeconds").value = '3'; ai.asField("idleSeconds").dispatchEvent(new Event('input', { bubbles: true })); void 0;`);

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { createResourceGovernor } = require('../../../src/main-process/background-execution/resource-governor');
 const { createExperimentalMemoryPolicy } = require('../../../src/main-process/execution-descriptors/memory-profiles');
-const { observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity, memoryActivitySnapshot,
+const { observeMemoryCarrier, registerMemoryGovernor, runMemoryActivity, releaseCurrentMemoryActivity, memoryActivitySnapshot,
   inventoryForGovernor, registerWithMemoryActivity, sealMemoryActivityInventory } = require('../../../src/main-process/memory-activity');
 const MiB = 1024 ** 2;
 const resources = { cpuSlots: 1, workerThreadSlots: 1, utilityProcessSlots: 0, ioHeavySlots: 1, memoryBytes: 1024 * MiB };
@@ -51,6 +51,27 @@ test('Main 增长未知工作与上一 runtime 活动都参与排他；新 runti
   const lease = await first.acquirePhaseLease(request);
   await assert.rejects(second.acquirePhaseLease(request), { code: 'ADMISSION_TIMEOUT' });
   lease.release(); const next = await second.acquirePhaseLease(request); next.release();
+});
+
+test('活动改为自行申请额度时只撤下自己的登记：其他活动仍然挡住，之后可以重新登记', async (t) => {
+  const g = governor(t);
+  assert.equal(releaseCurrentMemoryActivity(), false, '不在活动中调用没有作用');
+  let endOther;
+  const other = runMemoryActivity(() => new Promise((resolve) => { endOther = resolve; }));
+  await runMemoryActivity(async () => {
+    assert.equal(memoryActivitySnapshot().blockers.length, 2);
+    await null;
+    assert.equal(releaseCurrentMemoryActivity(), true);
+    assert.equal(releaseCurrentMemoryActivity(), false, '只能撤下一次');
+    assert.equal(memoryActivitySnapshot().blockers.length, 1);
+    await assert.rejects(g.acquirePhaseLease(request), { code: 'ADMISSION_TIMEOUT' });
+    endOther();
+    await other;
+    const lease = await g.acquirePhaseLease(request);
+    lease.release();
+    await runMemoryActivity(() => assert.equal(memoryActivitySnapshot().blockers.length, 1));
+  });
+  assert.deepEqual(memoryActivitySnapshot().blockers, []);
 });
 
 test('所有 IPC 默认观察，目标新路径自身准入；控制和取消不被旧活动锁住', async () => {

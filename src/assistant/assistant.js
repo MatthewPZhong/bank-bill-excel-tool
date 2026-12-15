@@ -43,7 +43,7 @@
         capsuleWidth: 280,
         replyHeight: 320,
         maxReplyHeight: 320,
-        idleSeconds: 20,
+        idleSeconds: 5,
         hoverCloseMs: DEFAULT_HOVER_CLOSE_MS
       },
       generating: false,

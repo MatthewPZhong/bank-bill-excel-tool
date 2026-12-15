@@ -5,7 +5,9 @@ const SOURCE_TYPES = Object.freeze({
   FEE_FX: 'fee_fx',
   CHANNEL: 'channel',
   PENDING: 'pending_archive_removal',
-  SYSTEM_OP: 'system_op'
+  SYSTEM_OP: 'system_op',
+  // 只追加在末尾：导入交接清单按本顺序计算成员摘要，改变旧类型的相对顺序会使旧存档摘要失配。
+  DISPUTE: 'dispute'
 });
 
 const SOURCE_LABELS = Object.freeze({
@@ -13,8 +15,12 @@ const SOURCE_LABELS = Object.freeze({
   [SOURCE_TYPES.FEE_FX]: 'VCC费用及换汇明细',
   [SOURCE_TYPES.CHANNEL]: 'VCC通道明细',
   [SOURCE_TYPES.PENDING]: 'VCC_移除归档Pending账单',
-  [SOURCE_TYPES.SYSTEM_OP]: '系统财务OP'
+  [SOURCE_TYPES.SYSTEM_OP]: '系统财务OP',
+  [SOURCE_TYPES.DISPUTE]: 'VCC拒付明细'
 });
+
+// 通道明细没有匹配上拒付明细时的主体。
+const FALLBACK_CHANNEL_SUBJECT = 'PPHK';
 
 const SUPPORTED_CURRENCIES = Object.freeze([
   'AUD', 'CAD', 'CNY', 'EUR', 'GBP', 'HKD', 'JPY', 'SGD', 'USD'
@@ -84,6 +90,15 @@ const SYSTEM_OP_HEADERS = Object.freeze([
   '主体变动发生额', '财务主体余额', '创建时间'
 ]);
 
+// v3.2.29 拒付明细：只用于给通道明细定主体（空值从通道本行补，不取拒付明细的值），不参与发生额计算，也不计入归档所需的五类原表。
+const DISPUTE_HEADERS = Object.freeze([
+  '穿透节点ID', '对账单ID', 'BillDate', '业务部门', '对手部门', '渠道', '交易类型', '交易订单号',
+  '批次号', '主对账ID', '业务订单号', '原始币种', '原始金额', '结算币种', '结算金额', '渠道手续费',
+  '实际到账金额', '授信金额', '非授信金额', '账户类型', '账户号', '账户借贷记标识', '客户编号',
+  '场景', '汇率', '汇兑损益币种', '汇兑损益金额', '换算金额', '公司主体', '创建时间', '完成时间',
+  '流水对账ID', '原始对账ID', '核对流水类型', '卡组', '系统创建时间', '系统更新时间'
+]);
+
 // 设置 → 模板文件：各原表中程序按列名读取的列（键 / 账期 / 主体与 row-mapper、系统财务OP 解析读取的列），
 //   新结构须同名保留；其余列可改名、增删（导入时对应回内置列序，见 source-structure.js）。
 const REQUIRED_HEADERS = Object.freeze({
@@ -91,12 +106,25 @@ const REQUIRED_HEADERS = Object.freeze({
     '业务部门', '对手部门', '业务子类型']),
   [SOURCE_TYPES.FEE_FX]: Object.freeze(['订单号', 'BillDate', '公司主体', '出入方向', '我方到账金额', '我方币种',
     '业务部门', '业务子类型']),
-  [SOURCE_TYPES.CHANNEL]: Object.freeze(['渠道订单号', '账单日期', '借贷方向', '通道名称', 'MID', '部门', '交易币种',
-    '交易金额', 'billdate', '清算币种', '清算金额', '结算币种', '实际到账金额']),
+  [SOURCE_TYPES.CHANNEL]: Object.freeze(['渠道订单号', '账单日期', '主对账id', '借贷方向', '通道名称', 'MID', '部门',
+    '交易币种', '交易金额', 'billdate', '清算币种', '清算金额', '结算币种', '实际到账金额']),
   [SOURCE_TYPES.PENDING]: Object.freeze(['PendingBizId', '平账账期', '主体', '对账类型', 'channel', '币种', '流水_币种',
     '金额', '流水_对账金额']),
-  [SOURCE_TYPES.SYSTEM_OP]: Object.freeze(['账单日期', '主体', '业务部门', '币种', '财务余额'])
+  [SOURCE_TYPES.SYSTEM_OP]: Object.freeze(['账单日期', '主体', '业务部门', '币种', '财务余额']),
+  [SOURCE_TYPES.DISPUTE]: Object.freeze(['主对账ID', '公司主体', 'BillDate', '结算币种', '结算金额', '实际到账金额'])
 });
+
+// 软件自己导出、末尾加了列的原表与校验表：不能再导入，也不能当作新模板（识别与模板检查共用，导出表头由此生成）。
+//   其余校验表缺必需列，本来就不能导入。
+const CHANNEL_EXPORT_SUBJECT_HEADER = '主体';
+const DISPUTE_CHECK_HEADERS = Object.freeze(['主对账ID', 'BillDate', '公司主体', '结算币种', '结算金额', '实际到账金额']);
+const DISPUTE_CHECK_DERIVED_HEADERS = Object.freeze(['是否匹配', '渠道订单号']);
+const EXPORT_ONLY_STRUCTURES = Object.freeze([
+  Object.freeze({ sourceType: SOURCE_TYPES.CHANNEL, name: '软件导出的 VCC通道明细校验原表（末尾带「主体」）',
+    headers: Object.freeze([...CHANNEL_HEADERS, CHANNEL_EXPORT_SUBJECT_HEADER]) }),
+  Object.freeze({ sourceType: SOURCE_TYPES.DISPUTE, name: '软件导出的 VCC拒付明细校验表',
+    headers: Object.freeze([...DISPUTE_CHECK_HEADERS, ...DISPUTE_CHECK_DERIVED_HEADERS]) })
+]);
 
 function buildDefinition(sourceType, headers, fields) {
   const indexes = Object.freeze(Object.fromEntries(headers.map((header, index) => [header, index])));
@@ -111,10 +139,20 @@ const SOURCE_DEFINITIONS = Object.freeze({
     keyHeader: '订单号', monthHeader: 'BillDate', subjectHeader: '公司主体'
   }),
   [SOURCE_TYPES.CHANNEL]: buildDefinition(SOURCE_TYPES.CHANNEL, CHANNEL_HEADERS, {
-    keyHeader: '渠道订单号', monthHeader: '账单日期', subjectHeader: null, requiresFileSubject: true
+    keyHeader: '渠道订单号', monthHeader: '账单日期', subjectHeader: null, requiresFileSubject: true,
+    // 与拒付明细「主对账ID」匹配的列；读取时一并取单元格类型。
+    matchHeader: '主对账id',
+    // 读取时取单元格类型的列：匹配键、通道名称，参与计算或作为回填来源的日期、币种和金额（识别没有计算结果的公式、
+    //   只读到一段的文字）。结算金额不参与计算，2026-12-14 起也不回填，仍取类型，本版不改读取范围。
+    typedHeaders: Object.freeze(['主对账id', '通道名称', 'billdate', '账单日期',
+      '交易币种', '交易金额', '清算币种', '清算金额', '结算币种', '结算金额', '实际到账金额'])
   }),
   [SOURCE_TYPES.PENDING]: buildDefinition(SOURCE_TYPES.PENDING, PENDING_HEADERS, {
     keyHeader: 'PendingBizId', monthHeader: '平账账期', subjectHeader: '主体'
+  }),
+  [SOURCE_TYPES.DISPUTE]: buildDefinition(SOURCE_TYPES.DISPUTE, DISPUTE_HEADERS, {
+    keyHeader: '主对账ID', monthHeader: null, subjectHeader: '公司主体',
+    typedHeaders: REQUIRED_HEADERS[SOURCE_TYPES.DISPUTE]
   })
 });
 
@@ -175,6 +213,7 @@ function getSourceDefinition(sourceType) {
 module.exports = {
   SOURCE_TYPES,
   SOURCE_LABELS,
+  FALLBACK_CHANNEL_SUBJECT,
   SUPPORTED_CURRENCIES,
   normalizeLegacyStoredCurrency,
   RECHARGE_HEADERS,
@@ -185,7 +224,12 @@ module.exports = {
   PENDING_RAW_CONTRACT_V1,
   PENDING_RAW_CONTRACT_V2,
   SYSTEM_OP_HEADERS,
+  DISPUTE_HEADERS,
   REQUIRED_HEADERS,
+  CHANNEL_EXPORT_SUBJECT_HEADER,
+  DISPUTE_CHECK_HEADERS,
+  DISPUTE_CHECK_DERIVED_HEADERS,
+  EXPORT_ONLY_STRUCTURES,
   SOURCE_DEFINITIONS,
   SYSTEM_OP_DEFINITION,
   normalizeHeader,

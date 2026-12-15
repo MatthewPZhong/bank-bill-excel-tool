@@ -320,7 +320,14 @@ function enumerateAmountSubsets(candidates, targetCents, maxSize = 8, maxSolutio
 // 返回 Array<row>（最优子集，按 row._origIdx 升序）；无解返回 null
 //
 // candidates 形如 [{row, cents}, ...]；mainBillDate 用于 distToMain 计算
+//
+// v3.2.29：options.report（可选出参对象）——返回前写入 { aborted, visits }。
+//   aborted=true 表示搜索达到 hardCeiling 提前结束：返回的子集只是「截断前见到的最好一组」，未必是全局最优；
+//   返回 null 时也只说明截断前没找到，不能当作已证明无解。返回值与配对行为不变，仅供调用方告警。
 function findBestAmountSubset(candidates, targetCents, mainBillDate, options = {}) {
+  // options 为 null 等非对象时，下面两个提前返回的行为保持不变（此处不因读 report 抛错）
+  const report = options && options.report && typeof options.report === 'object' ? options.report : null;
+  if (report) { report.aborted = false; report.visits = 0; }
   if (!Array.isArray(candidates) || candidates.length < 2) return null;
   if (!Number.isFinite(targetCents) || targetCents <= 0) return null;
   // v2.1.8 F5 T09：maxSize 动态档位（spec.md F5-D1）+ 性能护栏（F5-D5）
@@ -472,6 +479,22 @@ function findBestAmountSubset(candidates, targetCents, mainBillDate, options = {
     }
   }
   dfs(0, targetCents, 0);
+  // 截断那一次访问没有执行（计数加一后即返回），不计入已完成的访问次数
+  if (report) { report.aborted = aborted; report.visits = aborted ? visits - 1 : visits; }
+  if (aborted && !options.silent) {
+    logger.appendModuleLog({
+      level: 'warning',
+      source: 'main',
+      domain: 'c4-recon-id-fix',
+      message: '[c4-recon-id-fix] findBestAmountSubset 搜索达到访问上限提前结束',
+      details: [
+        `candidates=${candidates.length}`,
+        `maxSize=${maxSize}`,
+        `hardCeiling=${hardCeiling}`,
+        `foundSubset=${best !== null}`
+      ]
+    });
+  }
   if (best === null) return null;
   // best.rows 按 _origIdx 升序输出 row（保证子集行顺序稳定）
   return best.rows
@@ -760,6 +783,38 @@ function tryOneToOne(leftRows, rightRows, fieldPairs, billDateMode,
   }
 }
 
+// v3.2.29（🔴 资金红线·可观测）：池子组合搜索达到访问上限提前结束时追加一条告警。
+//   只告警，不改配对：已选中的组合照常锁定与赋值（金额合计仍等于目标），但未必是 tieBreak 意义上的最优组合；
+//   未选中时也不能当作已证明没有金额相等的组合。截断后的处置口径待定（backlog B288）。
+//   side：发起配对的单侧（一对多 = main，多对一 = opp），与 resolveSubBizType 告警的 sourceSide 同口径。
+//   单号：网关子模式的 opp 侧是渠道账单，没有 OrderId 列，单号在 channelOrderNo；其余取 OrderId。
+//   文字里带单号、日期口径与行号：网关运行结果弹框只显示 message，人工复核靠它定位。
+function pushSubsetSearchTruncatedWarning(warningCollector, {
+  side, row, cfg, poolLabel, stepLabel, billDateMode, candidateCount, chosenCount
+}) {
+  const orderIdField = cfg && cfg._subMode === 'gateway' && side === 'opp' ? 'channelOrderNo' : 'OrderId';
+  const orderId = normalizeCellValue(row && row[orderIdField]);
+  const rowIdx = row && row._rowIdx !== undefined && row._rowIdx !== null ? String(row._rowIdx) : '';
+  // _rowIdx 形如 main_0 / opp_12，数字是该侧账单数据行的 0 基序号；解析不出时不写行号
+  const rowIdxNum = parseRowIdxNum(rowIdx);
+  const rowNumber = rowIdxNum < Number.MAX_SAFE_INTEGER ? `，该侧第 ${rowIdxNum + 1} 条数据行` : '';
+  const sideLabel = side === 'main' ? '主单' : '对手单';
+  const who = `${sideLabel}${orderId ? ` ${orderId}` : '（单号为空）'}${rowNumber}`;
+  const dateLabel = billDateMode === 'strict' ? '同日' : '放宽日期';
+  const outcome = chosenCount > 0
+    ? `本次选中的 ${chosenCount} 笔未必是最优组合`
+    : '未找到金额相等的组合，但不能确定不存在';
+  warningCollector.push({
+    sourceSide: side,
+    sourceRowOrderId: orderId,
+    sourceRowIdx: rowIdx,
+    // 同一行在同日池未配上时还会进放宽日期的池，两步各自可能截断；step 标明是哪一步
+    step: stepLabel,
+    code: 'subset-search-truncated',
+    message: `${poolLabel}配对（${who}，${dateLabel}）的候选有 ${candidateCount} 笔，组合搜索达到上限提前结束：${outcome}，请人工复核`
+  });
+}
+
 // Round 4：池子 1v多 — subset-sum(候选从.Amount) === 主.Amount
 // 候选过滤：BillDate（按 mode）+ 除 Amount 外其他 fieldPairs AND 全等
 // 找到唯一/最优子集（size >= 2）→ 锁定主+子集；多解 tieBreak 决出唯一最优解
@@ -803,9 +858,16 @@ function tryOneToManyPool(leftRows, rightRows, fieldPairs, billDateMode,
     // PR #36 round 2 P2 修复：DFS 全遍历维护全局 best（取代旧 enumerate→tieBreak 二段式）
     // v2.1.8 F5 T12 调试入口：cfg._maxSizeOverride 显式传 maxSize 覆盖 spec F5-D1 默认动态档位
     //   仅用于 T12 fixture smoke 调试 / spec 二次 Reverse Sync 评估
+    const searchReport = {};
     const fbOptions = (cfg && Number.isFinite(cfg._maxSizeOverride))
-      ? { maxSize: cfg._maxSizeOverride, silent: true } : undefined;
+      ? { maxSize: cfg._maxSizeOverride, silent: true, report: searchReport } : { report: searchReport };
     const chosen = findBestAmountSubset(candidatesWithCents, targetCents, leftRow.BillDate, fbOptions);
+    if (searchReport.aborted) {
+      pushSubsetSearchTruncatedWarning(warningCollector, {
+        side: 'main', row: leftRow, cfg, poolLabel: '一对多', stepLabel, billDateMode,
+        candidateCount: candidatesWithCents.length, chosenCount: chosen ? chosen.length : 0
+      });
+    }
     if (!chosen || chosen.length < 2) {
       candidates.forEach((r) => lastStepByRight.set(r._rowIdx, stepLabel));
       continue;
@@ -921,9 +983,16 @@ function tryManyToOnePool(leftRows, rightRows, fieldPairs, billDateMode,
       .filter((c) => c.cents !== null);
     // PR #36 round 2 P2 修复：DFS 全遍历维护全局 best（取代旧 enumerate→tieBreak 二段式）
     // v2.1.8 F5 T12 调试入口：cfg._maxSizeOverride 显式传 maxSize 覆盖 spec F5-D1 默认动态档位
+    const searchReport = {};
     const fbOptions = (cfg && Number.isFinite(cfg._maxSizeOverride))
-      ? { maxSize: cfg._maxSizeOverride, silent: true } : undefined;
+      ? { maxSize: cfg._maxSizeOverride, silent: true, report: searchReport } : { report: searchReport };
     const chosen = findBestAmountSubset(candidatesWithCents, targetCents, rightRow.BillDate, fbOptions);
+    if (searchReport.aborted) {
+      pushSubsetSearchTruncatedWarning(warningCollector, {
+        side: 'opp', row: rightRow, cfg, poolLabel: '多对一', stepLabel, billDateMode,
+        candidateCount: candidatesWithCents.length, chosenCount: chosen ? chosen.length : 0
+      });
+    }
     if (!chosen || chosen.length < 2) {
       candidates.forEach((l) => lastStepByLeft.set(l._rowIdx, stepLabel));
       continue;

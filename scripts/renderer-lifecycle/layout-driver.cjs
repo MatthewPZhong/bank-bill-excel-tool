@@ -8,6 +8,14 @@ const { screen } = require('electron');
 
 module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
   const js = source => getWindow().webContents.executeJavaScript(source, true);
+  // 版式用例会真正显示窗口：系统光标恰好在窗口内时，真实的移动、悬停与离开会混进用例（按钮变成悬停色、Tips 提前弹出或收起）。
+  //   在主进程入口拦下它们，只放行本驱动发出的鼠标事件。不用 setIgnoreMouseEvents：macOS 上悬停与移动仍会送到页面。
+  let sendingMouse = false;
+  const isolateMouse = win => win.webContents.on('before-mouse-event', event => { if (!sendingMouse) event.preventDefault(); });
+  const sendMouse = event => {
+    sendingMouse = true;
+    try { getWindow().webContents.sendInputEvent(event); } finally { sendingMouse = false; }
+  };
   const settle = () => js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   const prepare = async (html, options) => {
     const win = getWindow();
@@ -48,9 +56,9 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     win.focus();
     win.webContents.focus();
     const position = await point(selector);
-    win.webContents.sendInputEvent({ type: 'mouseMove', ...position });
-    win.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...position });
-    win.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...position });
+    sendMouse({ type: 'mouseMove', ...position });
+    sendMouse({ type: 'mouseDown', button: 'left', clickCount: 1, ...position });
+    sendMouse({ type: 'mouseUp', button: 'left', clickCount: 1, ...position });
     await settle();
   };
   const key = async (keyCode, modifiers = []) => {
@@ -66,16 +74,14 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     await settle();
   };
   const wheel = async (selector, deltaY = -450) => {
-    const contents = getWindow().webContents;
     const position = await point(selector);
-    contents.sendInputEvent({ type: 'mouseMove', ...position });
-    contents.sendInputEvent({ type: 'mouseWheel', ...position, deltaX: 0, deltaY });
+    sendMouse({ type: 'mouseMove', ...position });
+    sendMouse({ type: 'mouseWheel', ...position, deltaX: 0, deltaY });
     await settle();
   };
   // 真实鼠标悬停：把指针移到目标中心（v3.2.28 浮动 Tips）
   const hover = async selector => {
-    const contents = getWindow().webContents;
-    contents.sendInputEvent({ type: 'mouseMove', ...(await point(selector)) });
+    sendMouse({ type: 'mouseMove', ...(await point(selector)) });
     await settle();
   };
   const resize = async (width, height, zoom = 1) => {
@@ -100,5 +106,5 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     fs.writeFileSync(path.join(directory, `${name}.png`), screenshot.toPNG());
     fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ environment: await inspect(), screenshotPixels: screenshot.getSize(), ...details }, null, 2) + '\n');
   };
-  return { prepare, click, key, wheel, hover, resize, inspect, evidence, settle };
+  return { prepare, isolateMouse, click, key, wheel, hover, resize, inspect, evidence, settle };
 };

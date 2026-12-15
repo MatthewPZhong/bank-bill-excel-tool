@@ -24,8 +24,12 @@ function fixture(t) {
   return { directory, outputPath: path.join(directory, 'rss.jsonl'), workers };
 }
 
+const HANDSHAKE_TIMEOUT_MS = 5000;
+const TERMINATE_TIMEOUT_MS = 2000;
+
 // 仅测试加载器注入真实 Worker 的 preload；产品 API 不暴露故障注入参数。
-function controlledSampler(f, { preload = '', quickTimeouts = false } = {}) {
+//   timeouts：{ 采样器里的时限: 测试用的时限 }，未列出的照原值；对象可在启动后再改，只影响之后设的时限。
+function controlledSampler(f, { preload = '', timeouts = {} } = {}) {
   const preludeFile = path.join(f.directory, 'worker-preload.cjs');
   if (preload) fs.writeFileSync(preludeFile, preload);
   class ObservedWorker extends threads.Worker {
@@ -41,7 +45,7 @@ function controlledSampler(f, { preload = '', quickTimeouts = false } = {}) {
     module, exports: module.exports, __filename: samplerFile, __dirname: path.dirname(samplerFile),
     require: name => name === 'node:worker_threads' ? { ...threads, Worker: ObservedWorker } : localRequire(name),
     process, Buffer, console,
-    setTimeout: quickTimeouts ? (callback, ms) => setTimeout(callback, Math.min(ms, 200)) : setTimeout,
+    setTimeout: (callback, ms) => setTimeout(callback, timeouts[ms] ?? ms),
     clearTimeout, setInterval, clearInterval
   }, { filename: samplerFile });
   return module.exports.startRssSampler;
@@ -197,15 +201,20 @@ test('ready之后没有complete便退出0，stop仍不能PASS', async t => {
 
 test('启动超时有界拒绝并terminate真实挂起线程', async t => {
   const f = fixture(t);
-  const start = controlledSampler(f, { preload: `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);`, quickTimeouts: true });
+  // 只压缩要触发的握手时限；终止挂起线程的时限放宽，机器负载高时终止慢不应变成清理失败
+  const start = controlledSampler(f, { preload: `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);`,
+    timeouts: { [HANDSHAKE_TIMEOUT_MS]: 200, [TERMINATE_TIMEOUT_MS]: 30000 } });
   await assert.rejects(start({ outputPath: f.outputPath }), error => error.code === 'RSS_SAMPLER_START_TIMEOUT');
   assert.equal(f.workers[0].threadId, -1);
 });
 
 test('stop握手超时有界拒绝、终止线程且失败Promise幂等', async t => {
   const f = fixture(t);
-  const start = controlledSampler(f, { preload: `require('node:worker_threads').parentPort.on('message',()=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0));`, quickTimeouts: true });
+  const timeouts = { [TERMINATE_TIMEOUT_MS]: 30000 };
+  const start = controlledSampler(f, { preload: `require('node:worker_threads').parentPort.on('message',()=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0));`, timeouts });
   const sampler = await start({ outputPath: f.outputPath });
+  // 启动握手同为 5 秒时限，启动完成后才压缩，只让停止握手超时
+  timeouts[HANDSHAKE_TIMEOUT_MS] = 200;
   const p = sampler.stop();
   assert.equal(sampler.stop(), p);
   await assert.rejects(p, error => error.code === 'RSS_SAMPLER_STOP_TIMEOUT');

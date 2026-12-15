@@ -42,8 +42,8 @@ function registerStorageWriteCapability(db, version) {
   );
 }
 
-function registerVccStorageWriteCapability(db) {
-  registerStorageWriteCapability(db, VCC_STORAGE_CONTRACT_VERSION);
+function registerVccStorageWriteCapability(db, version = VCC_STORAGE_CONTRACT_VERSION) {
+  registerStorageWriteCapability(db, version);
 }
 
 function vccTableNames(db) {

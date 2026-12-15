@@ -69,6 +69,24 @@ test('多文件拆分：覆盖确认期间源文件被改写时报源文件已�
   assert.equal(calls.publication, 0);
 });
 
+// 选择保存位置期间源文件被改写：冻结的计划已是改写后的版本，只有与读取时的快照比对才能发现；错误码须能让界面不再询问续接（v3.2.29）
+for (const kind of ['single', 'multiple']) {
+  test(`${kind}：选择保存位置期间源文件被改写时返回会话失效码，并清除拆分读取会话`, async (t) => {
+    const env = setup(t);
+    const rewriteThen = (choice) => async () => { fs.appendFileSync(env.source, 'C,3\n'); return choice; };
+    const { calls, run } = loadHandlers(env, {
+      showSaveDialog: rewriteThen({ canceled: false, filePath: path.join(env.output, 'result.xlsx') }),
+      showImportOpenDialog: rewriteThen({ canceled: false, filePaths: [env.output] })
+    });
+    const { prepared } = await run(CASES[kind].channel, casePayload(env, kind), { prepareOnly: true });
+    assert.equal(prepared.proceed, true);
+    assertFilePlanFresh(prepared.filePlan);
+    assert.throws(() => prepared.beforeStart({}, { inputFiles: prepared.filePlan.inputs }),
+      { code: 'TOOLBOX_SPLIT_READ_CONTEXT_STALE', message: /读取后已变化/ });
+    assert.equal(calls.clearedReadContexts.length, 1);
+  });
+}
+
 test('多文件拆分：确认后沿用确认前冻结的同一 FilePlan，prepare 之后新建目标由生命周期核对拒绝（B57）', async (t) => {
   const env = setup(t);
   fs.writeFileSync(path.join(env.output, 'A.xlsx'), 'old-A');

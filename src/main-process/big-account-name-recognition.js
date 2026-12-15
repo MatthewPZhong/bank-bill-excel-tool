@@ -51,10 +51,73 @@ function findAccountIdHits(text, ids = []) {
   return hits;
 }
 
-// 一个命中被另一个更长的命中完整覆盖时只留更长的（如同时维护了 1234567 与 1234567-01，名称里是 1234567-01）
+function compactSpaces(value) {
+  return value.replace(/\s+/g, '');
+}
+
+// 账号末尾的数字后面跟着这些内容时，可能是日期、期间、计数或金额的一部分，不一定属于账号（NGN wallet 2）：
+//   · 数字还没完：2,000，或后面是全角数字；
+//   · 单位：2月、2 日、2季度、2个月；
+//   · 隔着符号、空格或「至、到、to」等又是一两位数字：2-28、2~3月、2→3月、2 . 1、2 28；
+//   · 英文月份、序数与季度：2 Feb、2-Feb-2026、2nd、2Q2026；
+//   · 月份在前、年份在后：2.2026、2.2026-3.2026。年份后面又是月份的（2 - 2026-12）是另一段日期，不算。
+// 只隔空格的月份和文字（2 12月、2 1-3月、2 结单）是另起一段，括号里的（2 (1)）是重复下载的序号，都不算
+const TAIL_MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])';
+const TAIL_YEAR = '-(?:19|20)\\d{2}(?!\\d| ?年)';
+const TAIL_MONTH_AFTER_YEAR = `[- ]?(?:\\d{1,2}(?!\\d)|${TAIL_MONTH}|[qh]\\d)`;
+const DATE_TAIL_PATTERN = new RegExp([
+  '^(?:\\d|,\\d{3}(?!\\d))',
+  '^(?: ?[年月日号號季周週旬期批次份]|[个個天页頁张張笔筆])',
+  '^(?:-\\d{1,2}(?!\\d)| \\d{1,2}(?!\\d|(?:-\\d{1,2})? ?月))',
+  `^[- ]?${TAIL_MONTH}`,
+  '^(?:st|nd|rd|th|[qh])(?![a-z])',
+  `^${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR}(?!${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR})))`
+].join('|'), 'u');
+// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举，括号除外；修饰字母（撇号 ʼ 等）看上去也是符号；
+//   「ー」「一」是输入法常打成横线的字
+const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{Pi}\p{Pf}\p{S}\p{Lm}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
+
+// 先统一写法再判断：全角转半角，去掉看不见的字符，连接符号连同两侧空格都记成「-」（千分位逗号保留）。
+//   连接符号在兼容转换前后各认一次：№、℅ 转换后成了字母（No、c/o），只在转换后认会漏掉；哪一次像日期都算
+function isDateTail(tail) {
+  const visible = tail.replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  const unify = (text) => (/^,\d{3}(?!\d)/.test(text) ? text : text.replace(TAIL_JOINER_PATTERN, '-').replace(/\s+/g, ' '));
+  return DATE_TAIL_PATTERN.test(unify(visible.normalize('NFKC').toLowerCase()))
+    || DATE_TAIL_PATTERN.test(unify(visible.replace(TAIL_JOINER_PATTERN, '-').normalize('NFKC').toLowerCase()));
+}
+
+// v3.2.29 带空格的网银账单账户号：名称里的空格按有无、位置都不区分（NGN wallet 2、NGNwallet2、NGN wallet2 是同一个账号），
+//   与明细取值忽略空格的口径一致；两侧边界规则不变。否则 NGN wallet 2 会命中另一条较短的 NGN wallet，识别成别的账户
+function findAccountIdHitsIgnoringSpaces(text, id) {
+  const source = normalizeText(text);
+  const pattern = new RegExp(Array.from(compactSpaces(id), (char) => char.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('\\s*'), 'g');
+  const hits = [];
+  for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isBoundary(id[0], source[start - 1]) && isBoundary(id[id.length - 1], source[end])) {
+      hits.push({ start, end, id, dateTail: isAsciiDigit(id[id.length - 1]) && isDateTail(source.slice(end)) });
+    }
+    pattern.lastIndex = start + 1;
+  }
+  return hits;
+}
+
+// 落在末位像日期的较长命中里面的较短账号（忽略空格）：映射写 NGNwallet，名称写「NGN wallet 2月」时按原文找不到它，
+//   只剩较长的 NGN wallet 2，会不经确认选错。平时不这样找，不带空格的账户号仍按原文精确匹配
+function findHitsInsideDatedHits(text, ids, hits) {
+  const dated = hits.filter((hit) => hit.dateTail);
+  if (!dated.length) return [];
+  return ids.flatMap((id) => findAccountIdHitsIgnoringSpaces(text, id)).filter((hit) => dated.some((other) => (
+    other.start <= hit.start && other.end >= hit.end && (other.end - other.start) > (hit.end - hit.start)
+  )));
+}
+
+// 一个命中被另一个更长的命中完整覆盖时只留更长的（如同时维护了 1234567 与 1234567-01，名称里是 1234567-01）。
+//   更长的那个末位可能是日期（dateTail）时两个都留，按多个账号交给确认页，不替用户选
 function dropCoveredHits(hits) {
   return hits.filter((hit) => !hits.some((other) => (
-    other !== hit
+    other !== hit && other.dateTail !== true
       && other.start <= hit.start && other.end >= hit.end
       && (other.end - other.start) > (hit.end - hit.start)
   )));
@@ -85,10 +148,17 @@ function findBridgeHits(text, accountMappingByBankId = {}) {
     const clearingAccountId = normalizeText(mapping && mapping.clearingAccountId);
     if (normalizedBankId && clearingAccountId) clearingByBankId.set(normalizedBankId, clearingAccountId);
   });
-  return findAccountIdHits(text, Array.from(clearingByBankId.keys())).map((hit) => Object.freeze({
+  const bankIds = Array.from(clearingByBankId.keys());
+  const spacedIds = bankIds.filter((bankId) => /\s/.test(bankId)).map(compactSpaces);
+  // 不带空格的账户号照原文精确匹配；其中包含某个带空格账户号的（NGNwallet2 与 NGN wallet）也忽略空格，较短的才不会抢先
+  const ignoresSpaces = (bankId) => spacedIds.some((spacedId) => compactSpaces(bankId).includes(spacedId));
+  const hits = findAccountIdHits(text, bankIds.filter((bankId) => !ignoresSpaces(bankId)))
+    .concat(bankIds.filter(ignoresSpaces).flatMap((bankId) => findAccountIdHitsIgnoringSpaces(text, bankId)));
+  return hits.concat(findHitsInsideDatedHits(text, bankIds, hits)).map((hit) => Object.freeze({
     start: hit.start,
     end: hit.end,
-    clearingAccountId: clearingByBankId.get(hit.id)
+    clearingAccountId: clearingByBankId.get(hit.id),
+    ...(hit.dateTail ? { dateTail: true } : {})
   }));
 }
 
@@ -202,13 +272,15 @@ function recognizeBigAccountFromText({ text, bridgeHits = [], maintainedBigAccou
   const options = normalizeMaintainedBigAccounts(maintainedBigAccounts);
   const maintainedIds = Array.from(new Set(options.map((option) => option.merchantId)));
   const maintainedIdSet = new Set(maintainedIds);
-  const hits = findAccountIdHits(text, maintainedIds)
-    .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id }))
+  const datedHits = (Array.isArray(bridgeHits) ? bridgeHits : []).filter((hit) => hit && hit.dateTail);
+  const hits = findAccountIdHits(text, maintainedIds).concat(findHitsInsideDatedHits(text, maintainedIds, datedHits))
+    .map((hit) => ({ start: hit.start, end: hit.end, merchantId: hit.id,
+      dateTail: datedHits.some((other) => other.start === hit.start && other.end === hit.end) }))
     // 账户映射换出的清结算账号没有维护（原文不在大账号库里）的命中也留下参与覆盖判断：映射表已说明这段名称是哪个账户，
     //   不能当它不存在而退回到它里面较短的已维护账号（如 1234567-01 → 9999999 未维护，库里只有 1234567）
     .concat((Array.isArray(bridgeHits) ? bridgeHits : [])
       .filter((hit) => hit && normalizeText(hit.clearingAccountId) !== '')
-      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId) })));
+      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId), dateTail: hit.dateTail })));
   const keptHits = dropCoveredHits(hits);
   const merchantIds = Array.from(new Set(keptHits.map((hit) => hit.merchantId)));
   if (!merchantIds.length) return { status: 'none' };

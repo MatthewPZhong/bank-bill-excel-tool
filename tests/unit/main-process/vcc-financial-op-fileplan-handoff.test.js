@@ -38,7 +38,7 @@ async function fixture(t, fileCount = 1) {
     const file = path.join(dir, `${index}.xlsx`); XLSX.writeFile(workbook, file); paths.push(file);
   }
   const inspected = await inspectWorkbookImportPlan(paths);
-  const files = resolveImportPlan(inspected, { planId: inspected.planId, subjectBySourceId: {}, excludedSheetIds: [] });
+  const files = resolveImportPlan(inspected, { planId: inspected.planId, excludedSheetIds: [] });
   const filePlan = normalizeFilePlanV1({ version: 1, allocation: 'eager', inputs: files.map((file) => ({
     filePath: file.filePath, role: 'input', sourceOperation: 'vccFinancialOp:import:apply',
     expectedSha256: file.sha256, expectedSizeBytes: file.sizeBytes
