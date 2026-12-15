@@ -4323,7 +4323,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板文件先选渠道与模板（D6）
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
   const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '按正负号拆分的发生额',
-    '根据发生额做映射的户名', '根据发生额做映射的账户号', '优先识读文件名/sheet名'];
+    '根据发生额做映射的户名', '根据发生额做映射的账户号', '优先识读文件名/sheet名', '采用双向子串识别账户号'];
+  // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
+  const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
   // 与主进程 buildManagedMappingFields 同序：映射字段 → 原始账单预处理 → 个性化映射设置 → 账单拆分合并设置
   const PREPROCESS_FIELDS = ['过滤账单', '重复账单过滤', '跨 Sheet 回填'];
   async function openPersonalizedMapping({ advanced = MAIN_ADVANCED_FIELDS, mappings = [], layoutOptions = null } = {}) {
@@ -4344,13 +4346,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
-  await test('个性化映射设置：主进程的六个高级字段与两行设置按名称字数从少到多排列，字数相同保持原先后；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
+  await test('个性化映射设置：主进程的七个高级字段与两行设置按名称字数从少到多排列，字数相同保持原先后，「采用双向子串识别账户号」固定在最后；余额账单模板这一组只显示「存在特殊日期格式」；载荷没有「按字段区分发生额」时不渲染「特征值设置」', async () => {
     assert.deepEqual([...MAIN_ADVANCED_FIELDS].sort(), PERSONALIZED_ORDER.filter(name => !['特征值设置', '存在特殊日期格式'].includes(name)).sort());
     await openPersonalizedMapping();
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 10, 11, 12, 14]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 10, 11, 12, 14, 11]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4373,6 +4375,26 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.negBox().checked'), true);
     await js(`cfg.setNeg(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedNegative()'), [['']]);
+  });
+
+  await test('采用双向子串识别账户号：勾选行带 Tips，默认不勾选、没有按钮；勾选保存「是」，已勾选的模板打开为勾选，取消勾选保存空', async () => {
+    const FIELD = '采用双向子串识别账户号';
+    const prepare = `cfg.biRow=()=>cfg.overlay.querySelector('tr[data-template-field="${FIELD}"]');
+      cfg.biBox=()=>cfg.biRow().querySelector('.mapping-toggle-checkbox');
+      cfg.setBi=checked=>{const box=cfg.biBox();box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.savedBi=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings.filter(m=>m.templateField==='${FIELD}').map(m=>m.mappedField));void 0;`;
+    await openPersonalizedMapping(); await js(prepare);
+    assert.deepEqual(await js(`(()=>{const row=cfg.biRow(),tips=row.querySelector('.title-tips');
+      return {name:cfg.rowName(row),checked:cfg.biBox().checked,tips:tips.dataset.floatingTips,inLabel:tips.parentElement.classList.contains('mapping-toggle-label'),
+        bubbleInRow:Boolean(row.querySelector('.title-tips-bubble')),textHasTips:row.textContent.includes('完全相同'),
+        values:[cfg.biBox().dataset.checkedValue,cfg.biBox().dataset.uncheckedValue],button:Boolean(row.querySelector('.mapping-field-editor button'))};})()`),
+      { name: FIELD, checked: false, tips: BIDIRECTIONAL_ACCOUNT_MATCH_TIPS, inLabel: true, bubbleInRow: false, textHasTips: false, values: ['是', ''], button: false });
+    await js(`cfg.setBi(true);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedBi()'), [['是']]);
+    await openPersonalizedMapping({ mappings: [{ templateField: FIELD, mappedField: '是', mappedFields: [] }] }); await js(prepare);
+    assert.equal(await js('cfg.biBox().checked'), true);
+    await js(`cfg.setBi(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.savedBi()'), [['']]);
   });
 
   for (const theme of ['light', 'dark']) await test(`个性化映射设置的 Tips（${theme}）：行名单行、图案在行名右上方；悬停时说明浮在弹窗上、不出视口、不撑大滚动区域且只有一个；靠底时朝上；滚轮与按下鼠标收起；点图案不勾选、不打开子窗口`, async () => {

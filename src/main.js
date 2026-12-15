@@ -1556,6 +1556,11 @@ const FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION = '是';
 //   convertNegativeAmountPair）。开关存为映射行，没有规则。
 const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
 const NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION = '是';
+// v3.2.30：个性化映射设置「采用双向子串识别账户号」——【提取大账号顺序】默认只认与大账号、账户映射里的网银账单账户号
+//   完全相同的单元格；勾选后找不到完全相同的才用模糊结果（去分隔符后相同、互相包含），排在两档精确结果之后
+//   （spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4）。开关存为映射行，没有规则。
+const BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD = '采用双向子串识别账户号';
+const BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1602,7 +1607,10 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   整包拒绝（旧版会忽略类型与校验字段，把它当成普通明细模板且不核对）；未用到时按上面的规则写 v5～v13。
 // v3.2.28：有模板勾选个性化映射设置「发生额存在负数」时写 v15，v3.2.27 及更早版本整包拒绝（旧版不认识这一映射行，
 //   规范映射时会丢掉它、当作未勾选，照旧去掉负号，静默输出反方向的发生额）；未勾选时按上面的规则写 v5～v14。
-const SUPPORTED_BUNDLE_VERSION = 15;
+// v3.2.30：有模板勾选个性化映射设置「采用双向子串识别账户号」时写 v16，v3.2.29 及更早版本整包拒绝（旧版不认识这一
+//   映射行，规范映射时会丢掉它；再导出、升级后就成了只认完全相同的默认口径）；未勾选时按上面的规则写 v5～v15。
+const SUPPORTED_BUNDLE_VERSION = 16;
+const BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION = 16;
 const NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION = 15;
 const DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION = 14;
 const SINGLE_DATE_FILTER_BUNDLE_VERSION = 13;
@@ -1637,7 +1645,8 @@ const ADVANCED_MAPPING_FIELDS = [
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
-  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
+  BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1662,6 +1671,7 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
+  BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
   BILL_SPLIT_MERGE_ENABLED_OPTION,
   REUSE_MODULE_MAPPING_FIELD,
@@ -3200,7 +3210,9 @@ function buildBigAccountRecognitionBasis({
   rawRows,
   expectedSourceHeaders,
   accountMappingByBankId = {},
-  matchedHeaderRowNumbers = []
+  matchedHeaderRowNumbers = [],
+  // v3.2.30：模板勾选了个性化映射设置「采用双向子串识别账户号」。未勾选（默认）时账户映射只留精确命中的候选
+  bidirectionalSubstring = false
 }) {
   const rows = Array.isArray(rawRows) ? rawRows : [];
   // v3.2.21 B112：表头按读取库的值定位（同上），窗口内各行的长整数换成文件原文（rawRows.sourceText，见 readers.js）
@@ -3293,6 +3305,8 @@ function buildBigAccountRecognitionBasis({
           if (matchType === 'none') continue;
           // 整个单元格只差空格（NGNwallet 2）按精确命中，与明细取值忽略空格的口径一致
           if (spacedBankId && compactSpaces(cellText) === compactSpaces(mapping.bankId)) matchType = 'exact';
+          // v3.2.30：未勾选「采用双向子串识别账户号」时只认精确命中（单元格与账户号完全相同，带空格的只差空格也算）
+          if (!bidirectionalSubstring && matchType !== 'exact') continue;
           if (matchType === 'fuzzy' && ((spacedBankId && !spacedInCell.includes(mapping))
             || isCoveredInCell(cellText, mapping.bankId, spacedInCell))) continue;
           const partial = matchType === 'fuzzy' && spacedMappings.length > 0 && !isWrittenInFull(cellText, mapping.bankId);
@@ -3301,7 +3315,9 @@ function buildBigAccountRecognitionBasis({
           seenBridgeCandidates.add(candidateKey);
           (matchType === 'exact' ? exactBridgeCandidates : partial ? partialBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
             sourceRow: candidateRow.sourceRow,
-            clearingAccountId: mapping.clearingAccountId
+            clearingAccountId: mapping.clearingAccountId,
+            // v3.2.30：取值顺序里精确的账户映射结果排在大账号的模糊结果之前，候选记下自己是哪一种
+            matchType
           }));
         }
       }
@@ -3321,7 +3337,8 @@ function buildBigAccountRecognitionBasis({
   return Object.freeze({
     version: 1,
     headerWindows: Object.freeze(headerWindows),
-    bridgeCandidatesByBlock: Object.freeze(bridgeCandidatesByBlock)
+    bridgeCandidatesByBlock: Object.freeze(bridgeCandidatesByBlock),
+    ...(bidirectionalSubstring ? { bidirectionalSubstring: true } : {})
   });
 }
 
@@ -3368,23 +3385,23 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
     ), 0);
   };
 
-  const bridgeClearingIdsByBlock = headerWindows.map((window, blockOrdinal) => {
+  const ownedBridgeCandidatesByBlock = headerWindows.map((window, blockOrdinal) => {
     const currentHeaderRow = Number(window && window.headerRowNumber);
-    if (!Number.isInteger(currentHeaderRow) || currentHeaderRow <= 0) return '';
+    if (!Number.isInteger(currentHeaderRow) || currentHeaderRow <= 0) return null;
 
     let lowerExclusive = 0;
     if (blockOrdinal > 0) {
       const previousHeaderRow = Number(headerWindows[blockOrdinal - 1]?.headerRowNumber);
       const previousBlock = blockByOrdinal.get(blockOrdinal - 1);
       if (!Number.isInteger(previousHeaderRow) || previousHeaderRow <= 0 || !previousBlock) {
-        return '';
+        return null;
       }
       if (previousBlock.startIndex <= previousBlock.endIndex) {
         const lastTransactionSourceRow = Number(
           rowMetas[previousBlock.endIndex] && rowMetas[previousBlock.endIndex].sourceRowNumber
         );
         if (!Number.isInteger(lastTransactionSourceRow) || lastTransactionSourceRow <= previousHeaderRow) {
-          return '';
+          return null;
         }
         lowerExclusive = lastTransactionSourceRow;
       } else {
@@ -3405,7 +3422,16 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
         && sourceRow > lowerExclusive
         && sourceRow < currentHeaderRow;
     });
-    return normalizeCell(ownedCandidate && ownedCandidate.clearingAccountId);
+    return ownedCandidate || null;
+  });
+  const bridgeClearingIdsByBlock = ownedBridgeCandidatesByBlock.map(
+    (candidate) => normalizeCell(candidate && candidate.clearingAccountId)
+  );
+  // v3.2.30：各段选中的账户映射候选是精确还是模糊命中（与 bridgeClearingIdsByBlock 同序；没有候选为空）。没有记下命中
+  //   类型的候选按模糊处理：取值时不排到大账号的模糊结果之前
+  const bridgeMatchTypesByBlock = ownedBridgeCandidatesByBlock.map((candidate, blockOrdinal) => {
+    if (!bridgeClearingIdsByBlock[blockOrdinal]) return '';
+    return candidate.matchType === 'exact' ? 'exact' : 'fuzzy';
   });
 
   // v3.2.21：直接匹配窗口同样不含上一段被过滤 / 跳过的交易行及其之前的行，其中的账号不当成本段账号；只以带发生额的
@@ -3425,14 +3451,18 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
   return Object.freeze({
     version: 1,
     headerWindows: Object.freeze(directWindows),
-    bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIdsByBlock)
+    bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIdsByBlock),
+    bridgeMatchTypesByBlock: Object.freeze(bridgeMatchTypesByBlock),
+    ...(basis && basis.bidirectionalSubstring === true ? { bidirectionalSubstring: true } : {})
   });
 }
 
 function identifyAccountsFromRecognitionBasis({
   basis,
   allMerchantIds,
-  allowSubstringMatch = true
+  allowSubstringMatch = true,
+  // v3.2.30：只认与大账号完全相同的单元格（【提取大账号顺序】在模板未勾选「采用双向子串识别账户号」时使用）
+  exactOnly = false
 }) {
   const headerWindows = basis && Array.isArray(basis.headerWindows)
     ? basis.headerWindows
@@ -3443,7 +3473,8 @@ function identifyAccountsFromRecognitionBasis({
       0,
       window.candidateRows.length - 1,
       allMerchantIds,
-      allowSubstringMatch
+      allowSubstringMatch,
+      exactOnly
     )));
   return {
     accounts: matches.filter(Boolean),
@@ -4408,6 +4439,10 @@ function buildTemplateLibraryPayload(selection = null) {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // v3.2.30：采用双向子串识别账户号（v16，开关是映射行）
+  if (entries.some((entry) => isBidirectionalAccountMatchEnabled(entry && entry.mappings))) {
+    return BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION;
+  }
   // v3.2.28：发生额存在负数（v15，开关是映射行）
   if (entries.some((entry) => isNegativeAmountConversionEnabled(entry && entry.mappings))) {
     return NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION;
@@ -4948,6 +4983,14 @@ function isNegativeAmountConversionEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
     normalizeCell(mapping && mapping.templateField) === NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
       && normalizeCell(mapping && mapping.mappedField) === NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
+  ));
+}
+
+// v3.2.30：个性化映射设置「采用双向子串识别账户号」是否勾选（开关是映射行）
+function isBidirectionalAccountMatchEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
   ));
 }
 
@@ -9857,6 +9900,18 @@ function validateTemplateConfiguration({
       return;
     }
 
+    // v3.2.30：采用双向子串识别账户号（只有勾选状态，不引用源字段）
+    if (targetField === BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
+          ? BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
     if (targetField === BILL_SPLIT_MERGE_MAPPING_FIELD) {
       cleanedMappings.push({
         templateField: targetField,
@@ -13229,6 +13284,8 @@ function buildStatementGenerationConfig({
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
     //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
     fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate && isFileNameAccountRecognitionEnabled(selectedMappings),
+    // v3.2.30：个性化映射设置「采用双向子串识别账户号」——只在勾选时下发，未勾选时生成配置与此前逐字相同（配置戳不变）
+    ...(isBidirectionalAccountMatchEnabled(selectedMappings) ? { bidirectionalAccountMatchEnabled: true } : {}),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -13649,7 +13706,8 @@ function buildMappedRowsForFile({
           rawRows,
           expectedSourceHeaders: config.template.headers,
           accountMappingByBankId: config.accountMappingByBankId,
-          matchedHeaderRowNumbers: headerRowNumbers
+          matchedHeaderRowNumbers: headerRowNumbers,
+          bidirectionalSubstring: config.bidirectionalAccountMatchEnabled === true
         });
       }
     }
@@ -18593,7 +18651,9 @@ function findBigAccountMatchInRows(
   startIndex,
   endIndex,
   merchantIds,
-  allowSubstringMatch = true
+  allowSubstringMatch = true,
+  // v3.2.30：只返回与大账号完全相同的单元格，不记模糊命中
+  exactOnly = false
 ) {
   let bestMatch = null;
   for (let rowIndex = Math.min(endIndex, rawRows.length - 1); rowIndex >= startIndex; rowIndex -= 1) {
@@ -18607,7 +18667,7 @@ function findBigAccountMatchInRows(
           allowSubstring: allowSubstringMatch
         });
         if (matchType === 'exact') return { merchantId, matchType };
-        if (matchType === 'fuzzy') bestMatch = { merchantId, matchType };
+        if (matchType === 'fuzzy' && !exactOnly) bestMatch = { merchantId, matchType };
       }
     }
   }
@@ -18695,9 +18755,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
       (row) => path.resolve(row.filePath || '') === resolvedPath
     );
     const recognitionBasis = entry.detailRows && entry.detailRows.bigAccountRecognitionBasis;
+    // v3.2.30：模板未勾选个性化映射设置「采用双向子串识别账户号」（默认）时只认与大账号完全相同的单元格
     const recognition = identifyAccountsFromRecognitionBasis({
       basis: recognitionBasis,
-      allMerchantIds
+      allMerchantIds,
+      exactOnly: !(recognitionBasis && recognitionBasis.bidirectionalSubstring === true)
     });
     // 维护检查覆盖整份文件，独立于待提取行和已匹配的 accountKey。
     // 桥接值必须在查询维护列表之前保留，未维护不能退化为“未识别”。
@@ -18805,15 +18867,21 @@ function buildBigAccountOrderEvidence(pendingContext) {
           nameSource: nameRecognition.source
         });
       }
-      let identified = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
+      // v3.2.30 取值顺序（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4.1）：与大账号完全相同的单元格 →
+      //   账户映射的精确结果 → 大账号的模糊结果 → 账户映射的模糊结果。后两档只在模板勾选「采用双向子串识别账户号」时
+      //   才会有（未勾选时识别依据里没有模糊候选，直接识别也只认完全相同）
+      const directMatch = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
         ? recognition.matches[blockOrdinal]
         : null;
-      if (!identified && entry.selfInputMerchant) {
-        identified = findSelfInputBigAccountBridge(
-          recognitionBasis,
-          expandedOptions,
-          blockOrdinal
-        );
+      const bridgeMatch = entry.selfInputMerchant
+        ? findSelfInputBigAccountBridge(recognitionBasis, expandedOptions, blockOrdinal)
+        : null;
+      const bridgeExact = Boolean(bridgeMatch)
+        && Array.isArray(recognitionBasis && recognitionBasis.bridgeMatchTypesByBlock)
+        && recognitionBasis.bridgeMatchTypesByBlock[blockOrdinal] === 'exact';
+      let identified = directMatch || bridgeMatch;
+      if (!(directMatch && directMatch.matchType === 'exact') && bridgeExact) {
+        identified = bridgeMatch;
       }
       // 直接识别和桥接返回的都是维护列表里的账号，按账号精确取其币种选项；
       // 子串匹配会把相互包含的其他维护账号也算进来。
