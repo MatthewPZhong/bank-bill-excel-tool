@@ -49,7 +49,7 @@ async function environment(t, { archive = { PPHK: { USD: '100' } }, month = MONT
   return env;
 }
 
-test('补录新主体期初不提供核对说明：存空说明，删除后的审计照常可读', async (t) => {
+test('补录新主体期初不提供核对说明：存空说明，照常可删除', async (t) => {
   const env = await environment(t);
   env.initialize([{ subject: 'PPUK', balances: zeroBalances() }], null);
   assert.equal(env.db.prepare('SELECT initialization_note FROM vcc_fin_op_subject_openings').get().initialization_note, '');

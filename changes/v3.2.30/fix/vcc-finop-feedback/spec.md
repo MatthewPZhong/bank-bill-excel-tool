@@ -28,6 +28,8 @@
 - 原来导出期间有 4 次检查，每次统计整月行数，其中 3 次在主进程。
 - 现在主进程只比对结果版本、输入指纹和各数据集版本（`assertReviewCurrent`）；整月行数统计（`assertReviewFresh`）只在后台线程执行。
 - 依据：`vcc_fin_op_effective_rows` 的写入与数据集版本号在同一事务内更新；删除原表时连带删除结果；导出持有 VCC 任务期间其他写入被挡。
+- 已知边界：后台检查完成到发布之间，绕过软件直接改数据库而不更新版本号，或改写任务私有临时目录里的 `manifest.json`，发布前查不出来。正常操作不会出现，不为此恢复主进程的整月统计。
+- 覆盖保护：另存目标除了按路径，还按导入时记下的文件指纹核对，原始输入文件改名、移动或存档关系丢失后仍不能被覆盖。
 
 ## 页面
 - 调整原因列：表头和横杆靠右，与其他列一致（含期初、当月计算、系统、差异四行）；填写的原因文字靠左换行。导出的 Excel 版式不变。
@@ -43,8 +45,8 @@
 ## 随功能删除
 - `system-op-importer.js` 的 `legacySheetJsDisplay` 参数，只有附页使用。
 - 只验证附页的用例：`vcc-financial-op-review-legacy-error.test.js`、`vcc-financial-op-review-sst-budget.test.js`。
-- v3.2.9 的附页性能验收工具：`scripts/vcc-financial-op/` 下的 `performance-*.js`、`collect-performance-disk.ps1`、`verify-review-performance.js`，以及对应 4 个单测。
-- 架构登记中三条已不存在的依赖：`review-export-plan.js` → `mapped-lineage-contract.js`、`rich-workbook.js`，`review-export-contract.js` → `number-date.js`。明细血缘核验仍由 `vcc-financial-op-dataset-writer.js` 等消费者使用。
+- v3.2.9 的附页性能验收工具：`scripts/vcc-financial-op/` 下的 `performance-*.js`、`collect-performance-disk.ps1`、`verify-review-performance.js`，以及对应 4 个单测和夹具 `tests/fixtures/vcc-disk-collector-contract.ps1`。
+- 架构登记中两条已不存在的依赖：`review-export-plan.js` → `mapped-lineage-contract.js`、`rich-workbook.js`；`review-export-contract.js` → `number-date.js` 只剩 `classifyNumericOutput`。明细血缘核验仍由 `vcc-financial-op-dataset-writer.js` 等消费者使用。
 
 ## 实测（本机 Mac，合成数据 770 万行、3.1 GB）
 - 待确认表总耗时 1.4–2.4 秒，主进程最长卡顿 1 毫秒。

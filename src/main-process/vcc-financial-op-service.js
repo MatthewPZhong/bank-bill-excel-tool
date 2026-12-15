@@ -1471,6 +1471,9 @@ function createVccFinancialOpService({
       const plan = await runReviewWorker('prepare', base);
       check();
       assertTargetAllowed(snapshot.target, { ...guards, knownInputPaths: plan.knownInputPaths });
+      if (snapshot.sha256 && plan.knownInputHashes.includes(snapshot.sha256)) {
+        throw reviewError('vcc-review-target-protected', '不能覆盖当前结果使用的原始输入文件');
+      }
       stagedPath = path.join(snapshot.parentPath, `.vcc-review-${randomUUID()}.xlsx`);
       progress({ phase: 'writing' });
       const written = await runReviewWorker('write', { ...base, filePath: stagedPath });

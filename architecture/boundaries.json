@@ -2016,6 +2016,14 @@
           "importedNames": []
         },
         {
+          "from": "src/backend/vcc-financial-op/review-export-contract.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "classifyNumericOutput"
+          ]
+        },
+        {
           "from": "src/main-process/vcc-financial-op-review-validator.js",
           "to": "src/backend/xlsx/number-date.js",
           "kind": "require",
@@ -38751,6 +38759,14 @@
           "importedNames": []
         },
         {
+          "from": "src/backend/vcc-financial-op/review-export-contract.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "classifyNumericOutput"
+          ]
+        },
+        {
           "from": "src/main-process/vcc-financial-op-review-validator.js",
           "to": "src/backend/xlsx/number-date.js",
           "kind": "require",
@@ -38936,7 +38952,7 @@
           ]
         }
       ],
-      "reason": "v3.2.30 待确认表只导出确认页，不再读取存档原件、核验并写出原表明细，review-export-plan.js / review-export-contract.js 对本边界的生产调用随附页代码一并删除；其余消费者与入口不变。",
+      "reason": "v3.2.30 待确认表只导出确认页，不再读取存档原件、核验并写出原表明细：review-export-plan.js 对 rich-workbook 的调用随附页代码删除；review-export-contract.js 仍用 classifyNumericOutput 判断金额写数值还是文本，只去掉 decimalComparable。其余消费者与入口不变。",
       "designDoc": "changes/v3.2.30/fix/vcc-finop-feedback/spec.md"
     }
   ]

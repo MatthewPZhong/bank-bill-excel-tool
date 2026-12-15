@@ -10,6 +10,7 @@ const { prepareReviewManifest, readReviewManifest } = require('../../../src/back
 const { assertReviewCurrent } = require('../../../src/backend/vcc-financial-op/review-export-contract');
 const { writeReviewWorkbook } = require('../../../src/main-process/vcc-financial-op-review-writer');
 const { validateReviewWorkbook } = require('../../../src/main-process/vcc-financial-op-review-validator');
+const { encodeAdjustmentLineageName } = require('../../../src/backend/vcc-financial-op/adjustment-lineage');
 const { getEffectiveRunResult, listAdjustmentOptions, addRunAdjustment } = require('../../../src/backend/vcc-financial-op/result-adjustments');
 
 const optionsFor = (f, name, overrides = {}) => ({ ...f, appVersion: '3.2.30',
@@ -70,11 +71,15 @@ test('结果版本、数据集版本或明细行数变化都拒绝导出；行�
 test('已保存的调整写入确认页，调整引用名称跨主体偏移正确', async (t) => {
   const f = await createReviewFixture(t);
   let revision = f.request.expectedResultRevision;
+  const added = [];
   for (const subject of getEffectiveRunResult(f.db, f.run.id).review.subjects) {
     for (const currency of ['EUR', 'USD']) {
       const option = listAdjustmentOptions(f.db, f.run.id).options.find((o) => o.subject === subject.subject && o.sourceType === 'recharge_refund');
+      // 原因写明主体与币种、金额各不相同：引用错行、错主体或错币种都能看出来。
+      const entry = { name: encodeAdjustmentLineageName(option.rowKey, currency), amount: `${added.length + 1}.25`, reason: `复核 ${subject.subject} ${currency}` };
       addRunAdjustment({ db: f.db, runId: f.run.id, rowKey: option.rowKey, currency,
-        adjustmentAmount: subject.summaries.effectiveDifference[currency], reason: `复核 ${subject.subject} ${currency}`, expectedResultRevision: revision++ });
+        adjustmentAmount: entry.amount, reason: entry.reason, expectedResultRevision: revision++ });
+      added.push(entry);
     }
   }
   const { book } = await exportReview(optionsFor(f, 'adjusted', { request: { ...f.request, expectedResultRevision: revision } }));
@@ -84,6 +89,13 @@ test('已保存的调整写入确认页，调整引用名称跨主体偏移正�
   assert.ok(book.definedNames.model.filter((n) => !n.name.startsWith('_xlnm')).every((n) => n.ranges.every((r) => /待确认表.*\$M\$/.test(r))));
   const reasons = book.worksheets[0].getColumn(14).values.filter((value) => /^复核/.test(String(value)));
   assert.deepEqual(reasons.sort(), ['复核 乙 EUR', '复核 乙 USD', '复核 甲 EUR', '复核 甲 USD'].sort());
+  for (const { name, amount, reason } of added) {
+    const { ranges } = book.definedNames.model.find((item) => item.name === name);
+    assert.equal(ranges.length, 1, name);
+    const row = book.worksheets[0].getRow(Number(/\$M\$(\d+)$/.exec(ranges[0])[1]));
+    assert.equal(Number(row.getCell(13).value), Number(amount), `${name} 指向的调整金额`);
+    assert.equal(row.getCell(14).value, reason, `${name} 指向的主体与币种`);
+  }
 });
 
 test('写出后的文件被改动时校验不通过：金额、差异底色、额外 Sheet', async (t) => {

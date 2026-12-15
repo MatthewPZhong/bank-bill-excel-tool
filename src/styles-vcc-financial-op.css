@@ -243,6 +243,11 @@ select.vcc-fin-op-input:disabled {
   font-size: 13px;
 }
 
+/* 主体多时正文要滚动，必填提示放在固定的底栏里。 */
+.vcc-fin-op-opening-dialog .dialog-actions .vcc-fin-op-field-error {
+  margin: 0 auto 0 0;
+}
+
 .vcc-fin-op-file-list {
   border-top: 1px solid var(--line, #e5e8ec);
 }
@@ -697,6 +702,14 @@ select.vcc-fin-op-input:disabled {
   min-height: 0;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong, #d9d9d9) transparent;
+}
+
+/* 错误信息很长时自己滚动，【重试】仍能够到。 */
+.vcc-fin-op-manager-content > .vcc-fin-op-manager-load-error {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .vcc-fin-op-manager-skeleton {

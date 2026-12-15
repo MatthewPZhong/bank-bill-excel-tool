@@ -789,8 +789,8 @@
           bodyHtml: `
           <p class="vcc-fin-op-message" data-tone="warning">${escapeHtml(intro)}</p>
           <div class="vcc-fin-op-opening-scroll">${sections}</div>
-          <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
           <div class="dialog-actions right">
+            <p class="vcc-fin-op-field-error" data-role="error" role="alert" hidden></p>
             <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
             <button class="primary-btn small" type="button" data-action="initialize">确认初始化</button>
           </div>
@@ -811,10 +811,11 @@
             }
             return { subject, balances };
           });
-          const hasBlank = entries.some((entry) => CURRENCIES.some((currency) => entry.balances[currency] === ''));
-          if (hasBlank) {
+          const blankInput = [...modal.dialog.querySelectorAll('[data-opening-currency]')].find((input) => !input.value.trim());
+          if (blankInput) {
             error.textContent = '九个币种余额均需填写，零余额请填写 0';
             error.hidden = false;
+            blankInput.focus();
             return;
           }
           payload = { targetMonth: result.targetMonth, entries };

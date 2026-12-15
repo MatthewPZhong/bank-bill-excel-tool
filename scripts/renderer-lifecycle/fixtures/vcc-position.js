@@ -217,4 +217,18 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     });
   }
 
+  await test('期初余额漏填：必填提示在固定底栏里，焦点落到第一个空的币种', async () => {
+    await setup();
+    const result = await js(`(async()=>{
+      window.__vccFinancialOpPreview.openOpening();
+      const dialog=document.querySelector('.vcc-fin-op-opening-dialog'),inputs=[...dialog.querySelectorAll('[data-opening-currency]')];
+      inputs.forEach((input,index)=>{input.value=index===4?' ':'0';});
+      const error=dialog.querySelector('[data-role="error"]'),before=error.hidden;
+      dialog.querySelector('[data-action="initialize"]').click();await fixture.tick();
+      return {before,hidden:error.hidden,text:error.textContent,inFooter:error.parentElement.parentElement===dialog&&error.parentElement.classList.contains('dialog-actions'),
+        focused:inputs.indexOf(document.activeElement),open:dialog.isConnected,errors:window.__testErrors};
+    })()`);
+    assert.deepEqual(result,{before:true,hidden:false,text:'九个币种余额均需填写，零余额请填写 0',inFooter:true,focused:4,open:true,errors:[]});
+  });
+
 };

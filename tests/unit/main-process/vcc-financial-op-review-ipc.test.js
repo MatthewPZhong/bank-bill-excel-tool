@@ -110,6 +110,13 @@ test('拒绝原始输入、受管目录和任意 renderer 输出路径', async (
     s.state.choose = () => ({ filePath });
     assert.equal((await s.handler()).code, 'vcc-review-target-protected');
   }
+  // 存档关系丢失、原件又被改名：按路径认不出来，仍按导入时的内容指纹拦下。
+  f.db.prepare('UPDATE vcc_fin_op_import_sources SET archive_artifact_id=NULL,bound_at=NULL').run();
+  const renamed = path.join(path.dirname(s.output), '改名后的原表.xlsx'); fs.renameSync(f.filePath, renamed);
+  const before = fs.readFileSync(renamed);
+  s.state.choose = () => ({ filePath: renamed });
+  assert.equal((await s.handler()).code, 'vcc-review-target-protected');
+  assert.deepEqual(fs.readFileSync(renamed), before);
 });
 
 test('取消后的清理失败必须显示错误与残留路径，不能返回已取消掩盖残留文件', async (t) => {
