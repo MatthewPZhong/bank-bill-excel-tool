@@ -85,7 +85,10 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
   // 启动清理：清空 staging；删除目录表没有登记的文件；目录表登记了但文件已丢失的行删除并记日志。
   function initialize() {
     if (initialized) return;
-    fs.rmSync(dirs.staging, { recursive: true, force: true });
+    // 上次残留的暂存文件删不掉（占用、权限）时只记警告：每个任务用自己的子目录，不影响本次使用。
+    try { fs.rmSync(dirs.staging, { recursive: true, force: true }); } catch (_error) {
+      log({ level: 'warning', message: `${MODULE_NAME}：上次的临时文件暂时无法删除，下次启动时再清理` });
+    }
     for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true });
     const entries = catalog.listFiles();
     const known = new Set(entries.map((entry) => entry.fileRelPath));

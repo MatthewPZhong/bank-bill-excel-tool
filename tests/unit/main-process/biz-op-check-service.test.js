@@ -211,3 +211,17 @@ test('取消导入：后台线程收尾时、读取流水模板期间点取消�
   const report = await readSheet(rejected.reportPath, 4);
   assert.ok(report.rows[1][3].length < 2100, String(report.rows[1][3].length));
 });
+
+test('上次残留的临时文件删不掉时只记警告，模块照常可用', async (t) => {
+  const { make, file, root, logs } = await setup(t);
+  const staging = path.join(root, 'staging');
+  const rmSync = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === staging) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return rmSync(target, options);
+  });
+  const service = make();
+  assert.equal(service.getState().status, 'success');
+  assert.ok(logs.some((entry) => entry.level === 'warning' && /临时文件暂时无法删除/.test(entry.message)));
+  assert.equal((await service.importFiles({ filePaths: await writeBaseInputs(file) })).status, 'success');
+});

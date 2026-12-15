@@ -287,7 +287,13 @@
       applyButtons();
       setStatus('正在取消导入…', 'warning');
       try {
-        await api.cancel();
+        const outcome = await api.cancel();
+        // 主进程还没受理导入（文件选择框尚未弹出）：这次取消没有生效，恢复按钮，选好文件后可以再取消。
+        if (outcome && outcome.status === 'idle' && state.busy === 'import' && live()) {
+          state.cancelling = false;
+          applyButtons();
+          setStatus('尚未开始读取文件，选好文件后可再点【取消导入】', 'info');
+        }
       } catch (_error) {
         state.cancelling = false;
         if (live()) applyButtons();

@@ -37,8 +37,9 @@ function amountText(cell) {
 function dateText(cell) {
   if (!cell) reject('日期不能为空');
   if (cell.cellType === 'number') {
-    // 只认带日期部分的格式：纯时间（hh:mm）与累计时长（[h]:mm:ss）不是账单日期。
-    const { kind } = classifyExcelNumberFormat(cell.sourceFormat || 'General');
+    // 只认带日期部分的格式：纯时间（hh:mm、h:mm AM/PM）与累计时长（[h]:mm:ss）不是账单日期。
+    //   共享分类器会把 AM/PM 里的 M 当成月份，先去掉 AM/PM 标记再分类。
+    const { kind } = classifyExcelNumberFormat(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''));
     if (kind !== 'date' && kind !== 'datetime') reject('数值日期必须有明确日期格式，不能猜测普通数字或时间');
     const token = canonicalizeDecimal(cell.rawLexicalValue);
     if (!/^\d{1,7}(?:\.\d+)?$/.test(token)) reject('Excel 日期序号无效');

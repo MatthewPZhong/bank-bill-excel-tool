@@ -77,6 +77,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       const importing = bo.controller.commands.import();
       await bo.settle();
       out.busy = { label: document.getElementById('bizOpCheckImportBtn').textContent, disabled: bo.disabled(), leave: bo.controller.leave().status };
+      bo.results.cancel = [{ status: 'idle' }];
+      document.getElementById('bizOpCheckImportBtn').click();
+      await bo.settle();
+      out.notAccepted = { status: bo.status(), label: document.getElementById('bizOpCheckImportBtn').textContent, disabled: bo.disabled()[0] };
       document.getElementById('bizOpCheckImportBtn').click();
       await bo.settle();
       out.cancelling = { calls: bo.count('cancel'), status: bo.status(), disabled: bo.disabled()[0] };
@@ -100,7 +104,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.welcome, '欢迎使用小助手');
     assert.deepEqual(result.initial, [false, false, false, false]);
     assert.deepEqual(result.busy, { label: '取消导入', disabled: [false, true, true, true], leave: 'blocked' });
-    assert.deepEqual(result.cancelling, { calls: 1, status: '正在取消导入…', disabled: true });
+    assert.deepEqual(result.notAccepted, { status: '尚未开始读取文件，选好文件后可再点【取消导入】', label: '取消导入', disabled: false });
+    assert.deepEqual(result.cancelling, { calls: 2, status: '正在取消导入…', disabled: true });
     assert.deepEqual(result.cancelled, { status: '已取消导入，本次未导入任何数据', label: '导入文件', disabled: [false, false, false, false] });
     assert.equal(result.rejected.tone, 'error');
     assert.match(result.rejected.status, /^导入未通过校验：25 处不合格，整批未导入。失败报告：\/fixture\/error-reports\//);

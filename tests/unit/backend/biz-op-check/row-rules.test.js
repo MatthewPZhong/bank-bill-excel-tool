@@ -66,6 +66,8 @@ const rowCases = [
   ['不带日期格式的数字不当日期', 'OP', opValues({ 0: 46242 }), [/^Billdate：数值日期必须有明确日期格式/]],
   ['只有时间的格式不当日期', 'OP', opValues({ 0: { n: 46242.5, f: 'hh:mm' } }), [/^Billdate：数值日期必须有明确日期格式/]],
   ['累计时长格式不当日期', 'OP', opValues({ 0: { n: 1.5, f: '[h]:mm:ss' } }), [/^Billdate：数值日期必须有明确日期格式/]],
+  ['Excel 内置的 h:mm:ss AM/PM 不当日期', 'OP', opValues({ 0: { n: 46242.5, f: 'h:mm:ss AM/PM' } }), [/^Billdate：数值日期必须有明确日期格式/]],
+  ['日期加 AM/PM 时间仍是日期', 'OP', opValues({ 0: { n: 46242.5, f: 'yyyy-mm-dd h:mm AM/PM' } }), [], { date: '2026-08-08' }],
   ['含空字符的账户整行不合格', 'OP', opValues({ 4: '000\u0000123' }), [/^第 5 列含空字符（U\+0000）/]],
   ['虚构的 1900-02-29', 'OP', opValues({ 0: { n: 60, f: 'yyyy-mm-dd' } }), [/^Billdate：Excel 日期越界/]],
   ['月日在前的歧义日期', 'OP', opValues({ 0: '08/08/2026' }), [/^Billdate：日期须为年在前/]],
