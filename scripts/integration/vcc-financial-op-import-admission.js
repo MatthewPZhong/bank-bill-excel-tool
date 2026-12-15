@@ -75,7 +75,7 @@ function rowsFor(sourceType, count, build) {
   })];
 }
 
-// 每三行有一行对应拒付明细；每 50 行缺一个到账金额，第 7 行由本行清算金额补，第 57 行由拒付明细补。
+// 每三行有一行对应拒付明细；每 50 行缺一个到账金额，都由本行清算金额补（第 57 行对应拒付明细，也一样）。
 const channelRows = (prefix, count) => rowsFor(SOURCE_TYPES.CHANNEL, count, (index) => ({
   账单日期: '2026-06-10', 主对账id: index % 3 === 0 ? `拒付-${prefix}-${index}` : '', 通道名称: 'XPAY', 借贷方向: index % 40 === 3 ? '' : 'in',
   billdate: '2026-06-20', 清算币种: 'USD', 清算金额: String(index + 1), 结算币种: 'USD',
@@ -340,7 +340,10 @@ async function run() {
     check([countRows(original.db, 'vcc_fin_op_dispute_rows'), countRows(original.db, 'vcc_fin_op_channel_dispute_matches') === matchedRowCount, matchedRowCount > 900, backfilledRowCount > 0],
       [1100, true, true, true], '样本含拒付明细、匹配关系与自动回填');
     check(original.db.prepare('SELECT DISTINCT value_source FROM vcc_fin_op_channel_corrections ORDER BY value_source').all().map((row) => row.value_source).filter((item) => item.includes('到账金额') || item.includes('清算金额')),
-      ['拒付明细·实际到账金额', '本行·清算金额'], '到账金额分别由拒付明细和本行清算金额补上');
+      ['本行·清算金额'], '到账金额都由本行清算金额补上');
+    check(original.db.prepare(`SELECT COUNT(*) AS n FROM vcc_fin_op_channel_corrections AS correction
+      JOIN vcc_fin_op_channel_dispute_matches AS matched ON matched.channel_order_no = correction.idempotency_key`).get().n > 0,
+    true, '对应拒付明细的行同样从本行补');
 
     const admitted = open({ availableBytes: 8 * GIB });
     check(recordsOf(await importPlan(admitted, await admitted.inspect(files), 'import-1')), importedRecords, '取得档位后导入，各原表的行数统计一致');

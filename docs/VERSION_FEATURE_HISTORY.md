@@ -4,7 +4,7 @@
 
 本轮包含 4 个分支，均以 `v3.2.28` 标签（`55aa9b0e`）为基线，依次 `--no-ff` 合入：`fix/flaky-release-tests`（`a96b122d` → `405b3dd5`，带入 `origin/main` `072a08b4`）、`perf/hotspot-quick-fixes`（`ab227dab` → `ad779bb3`）、`feat/vcc-dispute-backfill`（`94b585f9` → `4a5977b1`）、`perf/vcc-finop-import-speed`（`29219432` → `0a4301db`）。
 
-- **VCC 拒付明细与通道预处理**（[spec](../changes/v3.2.29/feat/vcc-dispute-backfill/spec.md) D1–D9、§3；[techdoc](../changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md)）：新增 `SOURCE_TYPES.DISPUTE`（37 列，随包模板 `VCC拒付明细.xlsx`），整组成功或整组不入库，不进 `effective_rows` 与 `datasets`；BillDate 分不清月日或不是 2000～2099 年时预检不通过。`channel-dispute-match.js` 按主对账ID 定主体（未匹配 `PPHK`）、补 billdate / 结算币种 / 实际到账金额，值读不准（无缓存值公式、错误值、分段文字等）按格式异常过滤，存成数值的主对账id 不用来匹配（拒付里有数字相同的编号时过滤）；一条拒付只认一条通道行（`rejectDuplicateDisputeClaims`）。回填写 `vcc_fin_op_channel_corrections`（`origin='auto'`、`value_source`），匹配写 `vcc_fin_op_channel_dispute_matches`，与有效行同一事务。通道须先有当月拒付或声明「本月无拒付明细」。
+- **VCC 拒付明细与通道预处理**（[spec](../changes/v3.2.29/feat/vcc-dispute-backfill/spec.md) D1–D9、§3；[techdoc](../changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md)）：新增 `SOURCE_TYPES.DISPUTE`（37 列，随包模板 `VCC拒付明细.xlsx`），整组成功或整组不入库，不进 `effective_rows` 与 `datasets`；BillDate 分不清月日或不是 2000～2099 年时预检不通过。`channel-dispute-match.js` 按主对账ID 定主体（未匹配 `PPHK`），匹配上与否都从本行补 billdate / 结算币种 / 实际到账金额（D5：拒付明细只定主体，结算金额不补，2026-12-14 用户决定），值读不准（无缓存值公式、错误值、分段文字等）按格式异常过滤，存成数值的主对账id 不用来匹配（拒付里有数字相同的编号时过滤）；一条拒付只认一条通道行（`rejectDuplicateDisputeClaims`）。回填写 `vcc_fin_op_channel_corrections`（`origin='auto'`、`value_source`），匹配写 `vcc_fin_op_channel_dispute_matches`，与有效行同一事务。通道须先有当月拒付或声明「本月无拒付明细」。
 - **存储**：合同版本仍为 3，表由 24 张增至 27 张（`dispute_rows`、`channel_dispute_matches`、`subject_openings`），`ensureVccStorageCompletion` 幂等补齐、单事务重建 CHECK；旧版程序不能打开升级后的库。
 - **新主体期初**（同上 spec §3.5）：上月已归档且主体从未归档过时录入九币种期初，写 `vcc_fin_op_subject_openings`；下月已录同一主体时阻止重新归档。
 - **VCC 导入提速**（[spec](../changes/v3.2.29/perf/vcc-finop-import-speed/spec.md) U1–U8；[techdoc](../changes/v3.2.29/perf/vcc-finop-import-speed/techdoc.md)）：共享字符串随机值单独缓存（`directReadCacheBytes`）、表头预筛、内联文字快速解析；预检按文件与工作表分给最多 4 个线程（`vcc-financial-op-import-pool.js`、`sheet-claims.js`），按可用内存选档（`vcc-memory-profiles.js` 四个 `-v2` 档位，写入 `memory-qualification.json`，仅 Windows x64 生效），排不上时等待 60 秒后转单线程。正式导入的中转行与原文分开放在连接级临时库，读完一次建索引，`disposition IS NULL` 即写入行。结果不变，诊断日志不含文件名与单元格内容。
@@ -17,7 +17,7 @@
 
 合入处理：VCC 导入 11 个文件冲突，处理见提速 techdoc 第八节；`knowledge/backlog.md` 各分支预留了不同号段，没有重号；架构策略历史补登 2 条（`00ac3363`）。详见 `changes/v3.2.29/release.md`。
 
-审查：release 集成后 3 轮 Codex 审查，P1 依次 2、0、0 条，P2 5、6、6 条，P3 2、3、3 条，全部修复（`4aa950ba`、`5d206b6a`、`ddcb285e`）；第 3 轮的修复没有再复审。
+审查：release 集成后 3 轮 Codex 审查，P1 依次 2、0、0 条，P2 5、6、6 条，P3 2、3、3 条，全部修复（`4aa950ba`、`5d206b6a`、`ddcb285e`）；第 3 轮的修复没有再复审。发版前按用户决定改为拒付明细只定主体，同样没有复审（见 `changes/v3.2.29/release.md`）。
 
 已知限制与顺延：见 `changes/v3.2.29/release.md`「遗留项处置」。
 

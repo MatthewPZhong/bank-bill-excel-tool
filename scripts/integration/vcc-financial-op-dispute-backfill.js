@@ -1,7 +1,7 @@
 // VCC财务OP校验「拒付明细匹配与自动回填」集成测试
 //   真实 XLSX + 真实导入 worker + 真实读写 worker，走完 预检 → 导入 → 期初 → 运行 → 导出 → 删除 → 重导：
 //   1. 缺少拒付明细时拦下通道明细；拒付明细有不合规的行时整个计划不能提交
-//   2. 匹配上的取拒付主体，没匹配上的填 PPHK；空值按两种来源回填；币种与金额拼不上的按异常过滤
+//   2. 匹配上的取拒付主体，没匹配上的填 PPHK；空值都从本行补（拒付明细只定主体）；币种与金额拼不上的按异常过滤
 //   3. 新主体补录期初后按主体、币种计算发生额
 //   4. 通道原表带主体列，拒付校验表带是否匹配与渠道订单号，导出明细列出自动回填
 //   5. 已有通道明细时不能删拒付；先删通道再删拒付后重导，结果与首次一致；重复导入全部幂等跳过
@@ -58,14 +58,14 @@ const SUBJECTS = ['PPHK', 'PPUK', 'PPUS'];
 const DISPUTES = [
   disputeRow({ 主对账ID: 'R-UK', 公司主体: 'PPUK', 结算币种: 'GBP', 结算金额: '22', 实际到账金额: '20' }),
   disputeRow({ 主对账ID: 'R-US', 公司主体: 'PPUS', BillDate: '2026-06-15' }),
-  // 次月初的拒付：对应账单日期在月末的通道行。
+  // 次月初的拒付：对应账单日期在月末的通道行。拒付的 BillDate、币种和金额都不用来补通道行。
   disputeRow({ 主对账ID: 'R-LATE', 公司主体: 'PPUS', BillDate: '2026-07-02' }),
   disputeRow({ 主对账ID: 'R-UNUSED', 公司主体: 'PPUK' })
 ];
 const CHANNELS = [
-  channelRow({ 渠道订单号: 'C1-匹配补币种金额', 主对账id: 'R-UK', 结算币种: '', 结算金额: '', 实际到账金额: '' }),
+  channelRow({ 渠道订单号: 'C1-匹配也用本行补', 主对账id: 'R-UK', billdate: '', 结算币种: '', 结算金额: '', 实际到账金额: '' }),
   channelRow({ 渠道订单号: 'C2-匹配不补', 主对账id: 'R-US', 实际到账金额: '7' }),
-  channelRow({ 渠道订单号: 'C3-匹配补日期走清算', 主对账id: 'R-LATE', 账单日期: '2026-06-30', billdate: '' }),
+  channelRow({ 渠道订单号: 'C3-匹配次月走清算', 主对账id: 'R-LATE', 账单日期: '2026-06-30', billdate: '2026-07-02' }),
   channelRow({ 渠道订单号: 'C4-未匹配用本行补', 主对账id: '', billdate: '', 结算币种: '', 实际到账金额: '', 清算币种: 'HKD', 清算金额: '30' }),
   channelRow({ 渠道订单号: 'C5-CITI', 主对账id: '', 通道名称: 'CITI', 交易币种: 'EUR', 交易金额: '5', 借贷方向: 'out' }),
   channelRow({ 渠道订单号: 'C6-拼不上', 主对账id: '', 结算币种: 'USD', 实际到账金额: '', 清算币种: 'HKD' })
@@ -83,7 +83,7 @@ async function run() {
     WHERE source_type = 'channel' ORDER BY idempotency_key
   `).all().map((row) => [row.idempotency_key.slice(0, 2), row.subject, row.stat_currency, row.signed_amount]);
   const expectedAmounts = [
-    ['C1', 'PPUK', 'GBP', '20'], ['C2', 'PPUS', 'USD', '7'], ['C3', 'PPUS', 'GBP', '8'],
+    ['C1', 'PPUK', 'GBP', '8'], ['C2', 'PPUS', 'USD', '7'], ['C3', 'PPUS', 'GBP', '8'],
     ['C4', 'PPHK', 'HKD', '30'], ['C5', 'PPHK', 'EUR', '-5']
   ];
   const operationContext = (taskKey) => ({
@@ -118,7 +118,7 @@ async function run() {
     assertEq([first.byType.dispute.insertedCount, channelRecord.insertedCount, channelRecord.formatErrorCount], [4, 5, 1],
       '拒付先入库，通道五行有效、一行按异常过滤');
     assertEq([channelRecord.preprocess.matchedRowCount, channelRecord.preprocess.fallbackRowCount,
-      channelRecord.preprocess.backfilledRowCount, channelRecord.preprocess.unmatchedDisputeCount], [3, 2, 3, 1], '导入记录带匹配与回填行数');
+      channelRecord.preprocess.backfilledRowCount, channelRecord.preprocess.unmatchedDisputeCount], [3, 2, 2, 1], '导入记录带匹配与回填行数');
     assertEq(amounts(), expectedAmounts, '主体、币种、发生额符合匹配与取数规则');
 
     // Step 3：新主体期初与计算
@@ -138,7 +138,7 @@ async function run() {
       return [row.openingBalance, row.periodAmount, row.calculatedBalance];
     };
     assertEq([balance('PPUK', 'GBP'), balance('PPUS', 'GBP'), balance('PPHK', 'HKD')],
-      [['1', '20', '21'], ['0', '8', '8'], ['0', '30', '30']], '各主体期初、发生额、计算余额正确');
+      [['1', '8', '9'], ['0', '8', '8'], ['0', '30', '30']], '各主体期初、发生额、计算余额正确');
 
     // Step 4：导出
     const exportDataset = async (sourceType, targetKind) => {
@@ -158,7 +158,7 @@ async function run() {
     await writeImportAuditWorkbook({ db: env.db, recordId: channelRecord.recordId, outputPath: auditPath });
     const backfills = (await readSheetRows(auditPath)).rows.filter((row) => row['分类'] === '自动回填');
     assertEq(backfills.map((row) => `${String(row['幂等键']).slice(0, 2)}/${row['异常字段']}`), [
-      'C1/结算币种', 'C1/实际到账金额', 'C1/结算金额', 'C3/billdate', 'C4/billdate', 'C4/结算币种', 'C4/实际到账金额'
+      'C1/billdate', 'C1/结算币种', 'C1/实际到账金额', 'C4/billdate', 'C4/结算币种', 'C4/实际到账金额'
     ], '导出明细逐字段列出自动回填');
 
     // Step 5：删除与重导

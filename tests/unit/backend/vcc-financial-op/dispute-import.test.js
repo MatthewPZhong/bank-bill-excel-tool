@@ -44,7 +44,8 @@ test('同批固定先拒付后通道；主体、发生额、匹配关系、回�
   assert.deepEqual(env.rows(`SELECT idempotency_key, subject, stat_currency, signed_amount
     FROM vcc_fin_op_effective_rows ORDER BY idempotency_key`), [
     { idempotency_key: 'CH-1', subject: 'PPUK', stat_currency: 'USD', signed_amount: '10' },
-    { idempotency_key: 'CH-2', subject: 'PPUS', stat_currency: 'EUR', signed_amount: '33.5' },
+    // 匹配上的 CH-2 主体取拒付的 PPUS，空值与没匹配上的行一样从本行补，不取拒付的 EUR 33.5
+    { idempotency_key: 'CH-2', subject: 'PPUS', stat_currency: 'GBP', signed_amount: '8' },
     { idempotency_key: 'CH-3', subject: 'PPHK', stat_currency: 'GBP', signed_amount: '-8' }
   ], '拒付明细不进入有效行，不计入发生额');
   assert.deepEqual(env.rows('SELECT dataset_type FROM vcc_fin_op_datasets'), [{ dataset_type: T.CHANNEL }], '拒付明细不写数据集');
@@ -55,17 +56,16 @@ test('同批固定先拒付后通道；主体、发生额、匹配关系、回�
   ]);
   assert.deepEqual(env.rows(`SELECT idempotency_key, field_name, original_value, corrected_value, origin, value_source, created_app_version
     FROM vcc_fin_op_channel_corrections ORDER BY id`).map((row) => Object.values(row)), [
-    ['CH-2', 'billdate', '', '2026-06-12', 'auto', '拒付明细·BillDate', '3.2.29'],
-    ['CH-2', '结算币种', '', 'EUR', 'auto', '拒付明细·结算币种', '3.2.29'],
-    ['CH-2', '实际到账金额', '', '33.5', 'auto', '拒付明细·实际到账金额', '3.2.29'],
-    ['CH-2', '结算金额', '', '35', 'auto', '拒付明细·结算金额', '3.2.29'],
+    ['CH-2', 'billdate', '', '2026-06-10', 'auto', '本行·账单日期', '3.2.29'],
+    ['CH-2', '结算币种', '', 'GBP', 'auto', '本行·清算币种', '3.2.29'],
+    ['CH-2', '实际到账金额', '', '8', 'auto', '本行·清算金额', '3.2.29'],
     ['CH-3', '结算币种', '', 'GBP', 'auto', '本行·清算币种', '3.2.29'],
     ['CH-3', '实际到账金额', '', '8', 'auto', '本行·清算金额', '3.2.29']
   ], '被过滤的 CH-4 不留回填记录');
   const audit = [...repository.iterateExportableImportAnomalies(env.db, result.byType[T.CHANNEL].recordId)];
   assert.deepEqual(audit.map((row) => [row.category, row.idempotency_key, row.description]).slice(0, 2), [
     ['format_error', 'CH-4', '实际到账金额为空，且本行清算币种或金额为空或不合规，无法自动回填'],
-    ['channel_backfill', 'CH-2', '原值 （空） → 新值 2026-06-12；取值来源：拒付明细·BillDate']
+    ['channel_backfill', 'CH-2', '原值 （空） → 新值 2026-06-10；取值来源：本行·账单日期']
   ]);
   assert.equal(repository.countExportableImportAnomalies(env.db, result.byType[T.CHANNEL].recordId), audit.length);
   assert.deepEqual(env.rows("SELECT name FROM temp.sqlite_master WHERE type = 'table'"), [], '导入结束后中转表与预处理临时表都已丢弃');
@@ -82,7 +82,7 @@ test('重导幂等：拒付与通道都全部跳过，不重复写匹配与回�
   assert.equal(again.byType[T.DISPUTE].status, 'all_skipped');
   assert.equal(again.byType[T.CHANNEL].status, 'all_skipped');
   assert.deepEqual([env.count('vcc_fin_op_channel_dispute_matches'), env.count('vcc_fin_op_channel_corrections'),
-    env.count('vcc_fin_op_dispute_rows'), env.count('vcc_fin_op_effective_rows')], [1, 3, 1, 1]);
+    env.count('vcc_fin_op_dispute_rows'), env.count('vcc_fin_op_effective_rows')], [1, 2, 1, 1]);
 });
 
 test('没有拒付明细且未声明时通道不导入，其余原表照常；声明后全部填 PPHK', async (t) => {
@@ -216,7 +216,7 @@ test('通道主对账id 为数值单元格时不用来匹配：拒付里有数�
   assert.deepEqual(counts(result.byType[T.CHANNEL]), ['success_with_skips', 9, 4, 0, 5, 0]);
   assert.deepEqual(env.rows('SELECT idempotency_key, subject, signed_amount FROM vcc_fin_op_effective_rows ORDER BY 1'), [
     { idempotency_key: 'CH-4', subject: 'PPHK', signed_amount: '10' }, { idempotency_key: 'CH-6', subject: 'PPHK', signed_amount: '10' },
-    { idempotency_key: 'CH-7', subject: 'PPUK', signed_amount: '10' }, { idempotency_key: 'CH-9', subject: 'PPHK', signed_amount: '10' }
+    { idempotency_key: 'CH-7', subject: 'PPUK', signed_amount: '8' }, { idempotency_key: 'CH-9', subject: 'PPHK', signed_amount: '10' }
   ]);
   const anomalies = env.rows('SELECT idempotency_key, abnormal_fields_json, description FROM vcc_fin_op_import_anomalies ORDER BY id');
   assert.deepEqual(anomalies.map((row) => [row.idempotency_key, JSON.parse(row.abnormal_fields_json)]),
@@ -226,15 +226,14 @@ test('通道主对账id 为数值单元格时不用来匹配：拒付里有数�
   assert.match(anomalies[2].description, /是错误值/);
 });
 
-test('结算金额是没有计算结果的公式时不当作空值：照常计入，不留回填记录；公式算出空文本的照常补', async (t) => {
+test('结算金额不参与计算：没有计算结果的公式、算出空文本的都照常计入，不补也不留回填记录', async (t) => {
   const env = environment(t);
   const { byType } = await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([
     channelRow({ 渠道订单号: 'CH-1', 主对账id: 'R-1', 结算金额: { t: 'n', f: '1+2' } }),
     channelRow({ 渠道订单号: 'CH-2', 主对账id: 'R-2', 结算金额: { t: 's', f: '""', v: '' } })
   ])]);
-  assert.deepEqual([...counts(byType[T.CHANNEL]).slice(2), byType[T.CHANNEL].preprocess.backfilledRowCount], [2, 0, 0, 0, 1]);
-  assert.deepEqual(env.rows('SELECT idempotency_key, field_name, corrected_value FROM vcc_fin_op_channel_corrections'),
-    [{ idempotency_key: 'CH-2', field_name: '结算金额', corrected_value: '12' }]);
+  assert.deepEqual([...counts(byType[T.CHANNEL]).slice(2), byType[T.CHANNEL].preprocess.backfilledRowCount], [2, 0, 0, 0, 0]);
+  assert.equal(env.count('vcc_fin_op_channel_corrections'), 0);
 });
 
 test('拒付明细读完后写入失败：整组回滚，导入记录写明读取与回滚的行数；排除原因后可以重新导入', async (t) => {
@@ -265,7 +264,7 @@ test('拒付金额经 Excel 另存带上浮点尾数：预检通过且重导全�
 
 test('一条拒付只对应一条通道行：同批第二条、后续批次均过滤，自带金额的也不重复计入', async (t) => {
   const env = environment(t);
-  const blank = (orderNo) => channelRow({ 渠道订单号: orderNo, 结算金额: '', 实际到账金额: '' });
+  const blank = (orderNo) => channelRow({ 渠道订单号: orderNo, 结算币种: '', 结算金额: '', 实际到账金额: '' });
   const first = await importSheets(env, [dispute([disputeRow()]), channel([
     channelRow({ 渠道订单号: 'CH-0', 借贷方向: '' }), channelRow(), blank('CH-2')
   ])]);
@@ -296,16 +295,17 @@ const effectiveChannels = (env) => env.rows(`SELECT effective.idempotency_key AS
 const order = (渠道订单号, 主对账id, overrides = {}) => channelRow({ 渠道订单号, 主对账id, ...overrides });
 const EMPTY_AMOUNT = Object.freeze({ 结算币种: '', 结算金额: '', 实际到账金额: '' });
 
-test('匹配的拒付金额为负数：只缺日期的通道行也过滤，不计入发生额、不占用这条拒付，也不留匹配与回填', async (t) => {
+test('拒付明细只用来定主体：日期、币种、金额（含负数、次月日期）都不用于补值，缺的从本行补', async (t) => {
   const env = environment(t);
-  const negative = { 借贷方向: 'out', 实际到账金额: '-10', 结算金额: '' };
-  const { byType } = await importSheets(env, [dispute([disputeRow({ 结算金额: '-12', 实际到账金额: '-10' })]),
-    channel([order('CH-1', 'R-1', { ...negative, billdate: '' }), order('CH-2', 'R-1', negative)])]);
-  assert.deepEqual(counts(byType[T.CHANNEL]), ['success_with_skips', 2, 1, 0, 1, 0]);
-  assert.deepEqual(effectiveChannels(env), ['CH-2/PPUK/10/R-1'], '字段完整的行仍按自己的金额和方向计算');
-  assert.equal(env.count('vcc_fin_op_channel_corrections'), 0);
-  assert.deepEqual([...repository.iterateExportableImportAnomalies(env.db, byType[T.CHANNEL].recordId)].map((row) => [row.idempotency_key, row.description]),
-    [['CH-1', 'billdate为空，匹配的拒付明细实际到账金额为负数（-10），无法判断方向，未自动回填']]);
+  const { byType } = await importSheets(env, [
+    dispute([disputeRow({ BillDate: '2026-07-02', 结算币种: 'EUR', 结算金额: '-12', 实际到账金额: '-10' }), disputeRow({ 主对账ID: 'R-2', 公司主体: 'PPUS' })]),
+    channel([order('CH-1', 'R-1', { billdate: '' }), order('CH-2', 'R-2', EMPTY_AMOUNT)])]);
+  assert.deepEqual(counts(byType[T.CHANNEL]), ['success', 2, 2, 0, 0, 0]);
+  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-2/PPUS/8/R-2']);
+  assert.deepEqual(env.rows('SELECT idempotency_key, field_name, corrected_value, value_source FROM vcc_fin_op_channel_corrections ORDER BY id')
+    .map((row) => Object.values(row)), [
+    ['CH-1', 'billdate', '2026-06-10', '本行·账单日期'], ['CH-2', '结算币种', 'GBP', '本行·清算币种'], ['CH-2', '实际到账金额', '8', '本行·清算金额']
+  ]);
 });
 
 test('重复的通道行只写一份匹配与回填：同批、跨表、再次导入都按实际写入的行计', async (t) => {
@@ -320,7 +320,7 @@ test('重复的通道行只写一份匹配与回填：同批、跨表、再次�
     dispute([disputeRow()]), channel([matched, matched, order('CH-2', 'X', EMPTY_AMOUNT)]), channel([matched], '通道二')
   ]);
   const expected = [['CH-1/R-1/通道/2'],
-    ['CH-1/结算币种/通道/2', 'CH-1/实际到账金额/通道/2', 'CH-1/结算金额/通道/2', 'CH-2/结算币种/通道/4', 'CH-2/实际到账金额/通道/4']];
+    ['CH-1/结算币种/通道/2', 'CH-1/实际到账金额/通道/2', 'CH-2/结算币种/通道/4', 'CH-2/实际到账金额/通道/4']];
   assert.deepEqual(summary(first.byType[T.CHANNEL]), ['success_with_skips', 4, 2, 2, 0, 0, 1, 1, 2]);
   assert.deepEqual(written(), expected);
 
@@ -330,7 +330,7 @@ test('重复的通道行只写一份匹配与回填：同批、跨表、再次�
 });
 
 test('读取途中内存不足停止整次导入：读拒付时两类都不写入，读通道时保留已入库的拒付；临时表都已丢弃，可以重新导入', async (t) => {
-  const sheets = [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([channelRow({ 结算金额: '', 实际到账金额: '' })])];
+  const sheets = [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([channelRow(EMPTY_AMOUNT)])];
   let total = 0;
   const probe = environment(t);
   await importSheets(probe, sheets, { checkMemory: () => { total += 1; } });
@@ -368,8 +368,8 @@ test('幂等冲突的行不占用拒付：同批真正对应的通道行照常�
     const first = await importChannel(env, reversed ? [...rows].reverse() : rows);
     assert.deepEqual(first.counts, [2, 0, 0, 1], `reversed=${reversed}`);
     assert.match(first.of('CH-1')[0].description, /主体由“PPUK”变为“PPUS”/);
-    assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-2/PPUS/10/R-2', 'CH-3/PPUS/10/R-3']);
-    assert.equal(env.rows("SELECT * FROM vcc_fin_op_channel_corrections WHERE idempotency_key = 'CH-2'").length, 3);
+    assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-2/PPUS/8/R-2', 'CH-3/PPUS/10/R-3']);
+    assert.equal(env.rows("SELECT * FROM vcc_fin_op_channel_corrections WHERE idempotency_key = 'CH-2'").length, 2);
     assert.deepEqual((await importChannel(env, rows)).counts, [0, 2, 0, 1], '重导结果稳定');
   }
 });
@@ -402,7 +402,7 @@ test('同一条拒付：重复行只跳过，另一渠道订单号的每一行�
   const again = await importChannel(env, [order('CH-2', 'R-1'), order('CH-1', 'R-1', EMPTY_AMOUNT)]);
   assert.deepEqual(again.counts, [0, 1, 1, 0]);
   assert.match(again.of('CH-2')[0].description, /拒付明细“R-1”已匹配已导入的渠道订单号“CH-1”/);
-  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1']);
+  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/8/R-1']);
 });
 
 test('库中旧行没有匹配记录、本批又指向该拒付：另一渠道订单号不入库，避免与旧行重复计入', async (t) => {
@@ -435,7 +435,7 @@ test('通道明细里没有计算结果的公式：逐行过滤，不填 PPHK �
   for (const [key, field] of [['CH-2', '主对账id'], ['CH-3', '主对账id'], ['CH-4', 'billdate'], ['CH-5', '实际到账金额'], ['CH-6', '结算币种']]) {
     assert.match(result.of(key)[0].description, new RegExp(`^${field}是没有计算结果的公式`), key);
   }
-  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/10/R-1', 'CH-7/PPHK/10/']);
+  assert.deepEqual(effectiveChannels(env), ['CH-1/PPUK/8/R-1', 'CH-7/PPHK/10/']);
 });
 
 test('拒付预检：逻辑值、错误值、没有结果的公式、超精度金额都判不合规并给出行号', async (t) => {
@@ -491,7 +491,7 @@ test('主对账ID 末尾带回车换行时仍是同一个编号：不能绕过�
   const result = await importSheets(env, [dispute([disputeRow({ 主对账ID: ID })]),
     channel([order('CH-1', ID, EMPTY_AMOUNT), order('CH-2', `${ID}\r\n`, EMPTY_AMOUNT)])]);
   assert.deepEqual(counts(result.byType[T.CHANNEL]).slice(2), [1, 0, 1, 0]);
-  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/${ID}`]);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/8/${ID}`]);
   const again = await importSheets(env, [dispute([disputeRow({ 主对账ID: `${ID}\r\n`, 公司主体: 'PPUK\r\n', 结算币种: 'USD\r\n' })])]);
   assert.equal(again.byType[T.DISPUTE].status, 'all_skipped');
   const plan = await inspectWorkbookImportPlan([writeSheets(env, [dispute([disputeRow({ 主对账ID: ID }), disputeRow({ 主对账ID: `${ID}\r\n`, 公司主体: 'PPUS' })])])]);
@@ -529,9 +529,9 @@ test('内联分段文本：拒付预检拒绝，通道主对账id 过滤；不�
   const emptyRich = { richText: [{ text: '', font: { name: 'Calibri', family: 2 } }] };
   const emptyFile = await write('空富文本.xlsx', SOURCE_TYPES.CHANNEL, channelRow({ 渠道订单号: 'CH-3', ...EMPTY_AMOUNT, 实际到账金额: emptyRich }));
   assert.deepEqual(counts((await importPaths(env, [emptyFile])).byType[T.CHANNEL]).slice(2), [1, 0, 0, 0]);
-  assert.deepEqual(effectiveChannels(env), ['CH-3/PPUK/10/R-1']);
+  assert.deepEqual(effectiveChannels(env), ['CH-3/PPUK/8/R-1']);
 
-  // 结算金额只读到末段的空格：原表有内容，不当作空值补，也不留回填记录
+  // 结算金额只读到末段的空格：不参与计算，照常计入，不补也不留回填记录
   const kept = environment(t);
   await importSheets(kept, [dispute([disputeRow()])]);
   const settlementFile = await write('结算分段.xlsx', SOURCE_TYPES.CHANNEL, channelRow({ 结算金额: rich('900', ' ') }));
@@ -579,7 +579,7 @@ test('主对账ID：中间换行时拒付不能提交、通道过滤；共享字
   const result = await importSheets(env, [dispute([disputeRow({ 主对账ID: ID })]),
     channel([order('CH-1', ID, EMPTY_AMOUNT), order('CH-2', broken, EMPTY_AMOUNT), order('CH-3', ID.replace('#A#', '#A#\r'), EMPTY_AMOUNT)])]);
   assert.deepEqual(counts(result.byType[T.CHANNEL]).slice(2), [1, 0, 2, 0]);
-  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/${ID}`]);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/8/${ID}`]);
 
   // 共享字符串里字面的 _x000D_ 按 Excel 的写法存成 _x005F_x000D_（SheetJS 写出时不转义下划线，直接写转义后的文字）
   const { headers } = getSourceDefinition(T.CHANNEL);
@@ -648,7 +648,9 @@ test('拒付明细里带零宽字符的编号、主体、币种与金额按看�
     channel([order('CH-1', `${zw}R-1`, EMPTY_AMOUNT)])
   ]);
   assert.equal(result.byType[T.CHANNEL].preprocess.matchedRowCount, 1);
-  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/10/R-1`]);
+  assert.deepEqual(effectiveChannels(env), [`CH-1/PPUK/8/R-1`]);
+  assert.deepEqual(env.rows('SELECT main_recon_id, subject, settlement_currency, received_amount FROM vcc_fin_op_dispute_rows'),
+    [{ main_recon_id: 'R-1', subject: 'PPUK', settlement_currency: 'USD', received_amount: '10' }]);
 });
 
 test('模板的主对账ID 写法（带 # 的文本）照常匹配', async (t) => {

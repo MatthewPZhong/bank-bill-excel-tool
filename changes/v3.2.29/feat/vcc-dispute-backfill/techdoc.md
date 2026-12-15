@@ -49,9 +49,9 @@
 - **交接**：通道成员可不带 `subject`；旧清单带 `subject` 的摘要不变。
 - **编排**（`import-service.js`）：拒付组排第一。`dispute-importer.js` 在内存里映射整组（月约 2 万行），单事务全部写入或全部不写；读取中途取消或失败时不逐行判定，已读取的行全部计为回滚；读完后先用 `saveRawCount` 记下行数再写入，写入失败时由失败收口按它计为回滚。
 - **通道门禁**：同批拒付失败、同批拒付没有给本月带来任何行且本月没有自己的拒付行、状态为 `none` 且未声明、状态为 `stale` → 通道记录直接 `failed_validation`，不读原表；本次返回的记录带 `heldByDispute: true`，完成提示只看这个标记归因，通道因自身原因失败时不算。
-- **预处理**（`channel-dispute-match.js`，纯函数）：`createChannelPreprocessor({targetMonth, findDispute, hasDisputeNumber}).process(values, cellTypeOf)` → `{values, subject, dispute, backfills, problem}`。`detail-importer.js` 在 `mapDetailRow` 前调用；`problem` 使该行成为 `format_error`。主对账id 是数值单元格时不调 `findDispute`，按十进制原文确认是 15 位以内的非负整数后（`intactInteger`），只用 `hasDisputeNumber` 查有没有数字部分相同的编号；这份数字集合第一次用到才整理。
+- **预处理**（`channel-dispute-match.js`，纯函数）：`createChannelPreprocessor({targetMonth, findDispute, hasDisputeNumber}).process(values, cellTypeOf)` → `{values, subject, dispute, backfills, problem}`。`detail-importer.js` 在 `mapDetailRow` 前调用；`problem` 使该行成为 `format_error`。`dispute` 只用其 `subject` 定主体，再交给匹配记录；补值一律取本行，取值来源只有「本行·账单日期 / 清算币种 / 清算金额」三种（spec D5，2026-12-14）。主对账id 是数值单元格时不调 `findDispute`，按十进制原文确认是 15 位以内的非负整数后（`intactInteger`），只用 `hasDisputeNumber` 查有没有数字部分相同的编号；这份数字集合第一次用到才整理。
 - **一条拒付只认一条通道行**（`dispute-repository.js` `rejectDuplicateDisputeClaims`）：在提升事务内、幂等判定（`markRowsAgainstEffective`、`markMixedBatchKeys`）之后用一条 SQL 定归属，其余行改判 `format_error`。逐行处理时还不知道哪些行最终入库，不能在那时占用。只从本批匹配行出发按主键取暂存行，2 万匹配行、400 万暂存行约 0.03–0.8 秒。
-- **单元格类型**：通道、拒付定义的 `typedHeaders`（通道为主对账id、通道名称，参与计算或作为回填来源的日期、币种、金额，以及会回填的结算金额，共 11 列；拒付为 6 个必填列）进入 `cellTypeColumnWhitelist`，读取时按内置列名取类型，用户模板改名换序后仍然对应。`row-scanner.js` 对取类型的列，把有公式、没有缓存值的单元格标为 `formula-uncached`；公式算出空文本（`t="str"` 带空 `<v>`，写成 `<v></v>` 或 `<v/>` 都算）仍是空值。内联文本分成多段（含注音）时标为 `inlineStr-partial`：取值仍是最后一段，因为已入库明细的内容哈希按它计算，不能改；由 `channel-dispute-match.js`、`dispute-rows.js` 对实际用到的列拒绝。业务键不在 `typedHeaders` 里的原表把它还原为 `inlineStr`，判重不变。整行无文字，但有未计算公式或末段为空的分段文字时 `hasUnreadableCell` 为真，通道、拒付不当空行略过；各段都没有文字的仍是空单元格。
+- **单元格类型**：通道、拒付定义的 `typedHeaders`（通道为主对账id、通道名称，参与计算或作为回填来源的日期、币种、金额，以及结算金额（2026-12-14 起不再回填，读取范围本版不改），共 11 列；拒付为 6 个必填列）进入 `cellTypeColumnWhitelist`，读取时按内置列名取类型，用户模板改名换序后仍然对应。`row-scanner.js` 对取类型的列，把有公式、没有缓存值的单元格标为 `formula-uncached`；公式算出空文本（`t="str"` 带空 `<v>`，写成 `<v></v>` 或 `<v/>` 都算）仍是空值。内联文本分成多段（含注音）时标为 `inlineStr-partial`：取值仍是最后一段，因为已入库明细的内容哈希按它计算，不能改；由 `channel-dispute-match.js`、`dispute-rows.js` 对实际用到的列拒绝。业务键不在 `typedHeaders` 里的原表把它还原为 `inlineStr`，判重不变。整行无文字，但有未计算公式或末段为空的分段文字时 `hasUnreadableCell` 为真，通道、拒付不当空行略过；各段都没有文字的仍是空单元格。
 - **看得见的文字**（`row-mapper.js` `cellText(value, cellType)`）：还原 `_xHHHH_` 转义，去掉看不见的字符（`\p{Cf}` 与 `\p{Default_Ignorable_Code_Point}`，如零宽空格、变体选择符），再去首尾空白。共享字符串（类型 `s`）在 `workbook-parts.js` 已还原过，不再还原。中间仍有控制字符的由 `hasInnerControlChar` 查出并拒绝。只用于拒付取值、匹配键、判空和通道名称判断；原始列值与内容哈希不变。
 - **日期**：拒付 BillDate、通道由账单日期补 billdate 用 `normalizeDate(value, {strict: true})`，不存在的日期、不是 2000～2099 年的日期返回空，不滚入次月；时间与时区之间有空格时先去掉时区。通道 billdate、账期等原有列仍按宽松规则（登记 backlog B287）。月/日/年判断在 `workbook-import-plan.js` `createDisputeChecker` 按整张 Sheet 做；同一主对账ID 在别的 Sheet、别的文件里是否重复，由 `settleDisputeSources` 在全部 Sheet 核对后统一比对。
 - **拒付金额**（`dispute-rows.js` `amountText`）：只还原 Excel 另存写出的浮点尾数——小数超过 2 位、恰好等于该双精度数按自身位数写出的结果，且 15 位写法是同一个双精度数；其余交给金额校验拒绝。
@@ -72,7 +72,7 @@
 ## 5. VCC：导出与血缘
 
 - 明细重建：`channel_corrections`（含自动回填）由 `channel-correction-lineage.js` 重放，主体取有效行；按（来源、Sheet、行号）逐行走唯一索引查询，不整份读进内存。
-- `review-export-plan.js`：成员带 `subject` 时才核对与行主体一致；回填字段在导入时的用户结构里没有对应列、且不是必需列（结算金额）时不写该格。
+- `review-export-plan.js`：成员带 `subject` 时才核对与行主体一致；回填字段在导入时的用户结构里没有对应列、且不是必需列时不写该格（2026-12-14 起只回填必需列，这里只作防御）。
 - `definitions.js` `EXPORT_ONLY_STRUCTURES`：软件自己导出的通道校验原表、拒付校验表的表头；预检返回 `vcc-exported-structure`，模板文件按识别冲突拒绝。导出与识别共用同一份常量。
 - `vcc-financial-op-archive-lineage.js`、`storage-rebuild.js`：原件引用判断加入 `dispute_rows`；重建候选库时先补齐新表再核对原件引用。
 - 审计导出分类 `channel_backfill` → 「自动回填」；在主进程写出，每 2000 行让出一次事件循环。

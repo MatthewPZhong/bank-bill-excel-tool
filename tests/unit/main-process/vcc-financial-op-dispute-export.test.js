@@ -63,7 +63,7 @@ test('拒付明细校验原表为 37 列原值；校验表末尾给出是否匹�
     [['R-1', '是', 'CH-1'], ['R-2', '否', ''], ['R-4', '是', 'CH-2'], ['R-3', '是', 'CH-3']]);
 });
 
-test('拒付明细校验表显示入库并用于回填的值：日期不显示序列号，金额不带浮点尾数，CNH 记为 CNY', async (t) => {
+test('拒付明细校验表显示入库的值：日期不显示序列号，金额不带浮点尾数，CNH 记为 CNY', async (t) => {
   const env = createEnvironment();
   t.after(() => env.close());
   await importSheets(env, [{ name: '拒付', type: T.DISPUTE, rows: [disputeRow({
@@ -89,12 +89,12 @@ test('通道明细校验原表末尾带主体，回填后的值与校验表一�
   const raw = await env.export(T.CHANNEL, EXPORT_KINDS.RAW);
   assert.deepEqual([raw.headers.length, raw.headers.at(-1)], [39, '主体']);
   assert.deepEqual(raw.records.map((row) => [row.渠道订单号, row.主体, row.结算币种, row.实际到账金额, row.billdate]), [
-    ['CH-1', 'PPUK', 'USD', '10', '2026-06-12'], ['CH-2', 'PPUK', 'USD', '10', '2026-06-12'],
+    ['CH-1', 'PPUK', 'GBP', '8', '2026-06-12'], ['CH-2', 'PPUK', 'USD', '10', '2026-06-12'],
     ['CH-3', 'PPUS', 'CNY', '3', '2026-06-12'], ['CH-4', 'PPHK', 'USD', '10', '2026-06-10']
   ]);
   const check = await env.export(T.CHANNEL, EXPORT_KINDS.CHECK);
   assert.deepEqual(check.records.map((row) => [row.渠道订单号, row.公司主体, row.统计币种, row.发生额]), [
-    ['CH-1', 'PPUK', 'USD', '10'], ['CH-2', 'PPUK', 'USD', '10'], ['CH-3', 'PPUS', 'CNY', '3'], ['CH-4', 'PPHK', 'USD', '10']
+    ['CH-1', 'PPUK', 'GBP', '8'], ['CH-2', 'PPUK', 'USD', '10'], ['CH-3', 'PPUS', 'CNY', '3'], ['CH-4', 'PPHK', 'USD', '10']
   ]);
 });
 
@@ -131,10 +131,9 @@ test('导出明细把自动回填单列一类，写明原值、新值与取值�
   const rows = [];
   book.worksheets[0].eachRow((row, number) => { if (number > 1) rows.push(row.values.slice(1)); });
   assert.deepEqual(rows.map((row) => [row[0], row[3], row[4]]), [
-    ['CH-1', '自动回填', '结算币种'], ['CH-1', '自动回填', '实际到账金额'], ['CH-1', '自动回填', '结算金额'],
-    ['CH-4', '自动回填', 'billdate']
+    ['CH-1', '自动回填', '结算币种'], ['CH-1', '自动回填', '实际到账金额'], ['CH-4', '自动回填', 'billdate']
   ]);
-  assert.match(rows[1][5], /原值 （空） → 新值 10；取值来源：/);
+  assert.match(rows[1][5], /原值 （空） → 新值 8；取值来源：本行·清算金额/);
 });
 
 test('导出来源快照随拒付行与匹配关系变化；原件在拒付行存续期间保持引用', async (t) => {

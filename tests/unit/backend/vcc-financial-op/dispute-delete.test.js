@@ -38,7 +38,7 @@ test('先删通道再删拒付：匹配关系随通道删除，之后可更正�
   const removedChannel = env.remove(T.CHANNEL);
   assert.deepEqual([removedChannel.status, removedChannel.deletedDataCount], ['deleted', 2]);
   assert.deepEqual([env.count('vcc_fin_op_channel_dispute_matches'), env.count('vcc_fin_op_dispute_rows')], [0, 2]);
-  assert.equal(env.count('vcc_fin_op_channel_corrections'), 3, '回填记录是审计，保留');
+  assert.equal(env.count('vcc_fin_op_channel_corrections'), 2, '回填记录是审计，保留');
 
   const removedDispute = env.remove(T.DISPUTE);
   assert.deepEqual([removedDispute.deletedDataCount, removedDispute.sourceLabel, removedDispute.deletedImportRecordCount], [2, 'VCC拒付明细', 1]);
@@ -48,7 +48,7 @@ test('先删通道再删拒付：匹配关系随通道删除，之后可更正�
 
   const again = await importSheets(env, [dispute([disputeRow({ 公司主体: 'PPUS' })]), channel([channelRow(blank)])]);
   assert.equal(again.status, 'success');
-  assert.deepEqual({ ...env.db.prepare('SELECT subject, signed_amount FROM vcc_fin_op_effective_rows').get() }, { subject: 'PPUS', signed_amount: '10' });
+  assert.deepEqual({ ...env.db.prepare('SELECT subject, signed_amount FROM vcc_fin_op_effective_rows').get() }, { subject: 'PPUS', signed_amount: '8' });
 });
 
 test('被其他账期通道明细匹配的拒付不能删，删掉对方通道后可删', async (t) => {

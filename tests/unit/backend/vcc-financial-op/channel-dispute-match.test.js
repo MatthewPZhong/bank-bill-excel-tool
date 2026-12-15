@@ -49,12 +49,16 @@ test('没有空值时原样返回，不产生回填', () => {
   assert.deepEqual([row.backfills.length, row.problem], [0, null]);
 });
 
-test('匹配上的空值取拒付明细同名列', () => {
+test('匹配上拒付也只取主体：空值和没匹配上一样用本行其他列补，结算金额不补', () => {
   const row = run({ billdate: ' ', 结算币种: '', 结算金额: '', 实际到账金额: '' });
-  assert.deepEqual(row.filled, { billdate: '2026-06-12', 结算币种: 'USD', 实际到账金额: '10', 结算金额: '12' });
-  assert.deepEqual(row.sources, ['拒付明细·BillDate', '拒付明细·结算币种', '拒付明细·实际到账金额', '拒付明细·结算金额']);
+  assert.deepEqual([row.subject, row.dispute], ['PPUK', DISPUTE]);
+  assert.deepEqual(row.filled, { billdate: '2026-06-10', 结算币种: 'GBP', 实际到账金额: '8' });
+  assert.deepEqual(row.sources, ['本行·账单日期', '本行·清算币种', '本行·清算金额']);
+  assert.equal(row.at('结算金额'), '');
   assert.equal(row.backfills[0].original, ' ', '记录保留原始空白');
   assert.equal(row.sourceValues[definition.indexes['实际到账金额']], '', '不改动传入的原始行');
+  const unmatched = run({ 主对账id: 'X', billdate: ' ', 结算币种: '', 结算金额: '', 实际到账金额: '' });
+  assert.deepEqual([unmatched.subject, unmatched.backfills], ['PPHK', row.backfills], '回填与没匹配上的行相同');
 });
 
 test('没匹配上的空值用本行其他列补，结算金额不补', () => {
@@ -70,48 +74,43 @@ test('只补参与本行计算的列：CITI 不补，billdate 晚于月末不补
   assert.deepEqual([citi.subject, citi.backfills.length, citi.problem], ['PPUK', 0, null]);
   const late = run({ billdate: '2026-07-01', 结算币种: '', 实际到账金额: '' });
   assert.equal(late.backfills.length, 0);
-  // billdate 先补，再按补后的日期判断取哪一组。
-  const lateByDispute = run({ billdate: '', 结算币种: '', 实际到账金额: '' },
-    { dispute: { ...DISPUTE, billDate: '2026-07-02' } });
-  assert.deepEqual(lateByDispute.filled, { billdate: '2026-07-02' });
-  assert.equal(run({ billdate: '2026-06-30', 实际到账金额: '' }).at('实际到账金额'), '10', '月末当天仍用结算列');
+  // billdate 先补，再按补后的日期判断取哪一组；拒付的 BillDate 不参与。
+  const lateByRow = run({ 账单日期: '2026-07-02', billdate: '', 结算币种: '', 实际到账金额: '' });
+  assert.deepEqual(lateByRow.filled, { billdate: '2026-07-02' });
+  const disputeLate = run({ billdate: '', 结算币种: '', 实际到账金额: '' }, { dispute: { ...DISPUTE, billDate: '2026-07-02' } });
+  assert.deepEqual(disputeLate.filled, { billdate: '2026-06-10', 结算币种: 'GBP', 实际到账金额: '8' });
+  assert.equal(run({ billdate: '2026-06-30', 结算币种: '', 实际到账金额: '' }).at('实际到账金额'), '8', '月末当天仍用结算列');
 });
 
-test('币种和金额只缺一个时，已有的那个须与来源一致', () => {
-  assert.deepEqual(run({ 实际到账金额: '' }).filled, { 实际到账金额: '10' });
-  assert.deepEqual(run({ 结算币种: '', 实际到账金额: '10.00' }).filled, { 结算币种: 'USD' });
+test('币种和金额只缺一个时，已有的那个须与本行清算列一致', () => {
+  assert.deepEqual(run({ 结算币种: 'GBP', 实际到账金额: '' }).filled, { 实际到账金额: '8' });
+  assert.deepEqual(run({ 结算币种: '', 实际到账金额: '8.00' }).filled, { 结算币种: 'GBP' });
   const currency = run({ 结算币种: 'EUR', 实际到账金额: '' });
-  assert.match(currency.problem.message, /结算币种“EUR”与拒付明细币种“USD”不一致/);
+  assert.match(currency.problem.message, /结算币种“EUR”与本行清算币种“GBP”不一致/);
   assert.equal(currency.values, currency.sourceValues, '判为异常时不保留半截回填');
   const amount = run({ billdate: '', 结算币种: '', 实际到账金额: '9' });
-  assert.match(amount.problem.message, /实际到账金额“9”与拒付明细金额“10”不一致/);
+  assert.match(amount.problem.message, /实际到账金额“9”与本行清算金额“8”不一致/);
   assert.equal(amount.backfills.length, 0);
   assert.match(run({ 主对账id: 'X', 结算币种: 'USD', 实际到账金额: '' }).problem.message, /与本行清算币种“GBP”不一致/);
-  assert.equal(run({ 结算币种: 'CNH', 实际到账金额: '' }, { dispute: { ...DISPUTE, settlementCurrency: 'CNY' } })
-    .at('实际到账金额'), '10', 'CNH 与 CNY 视为同一币种');
+  assert.match(run({ 结算币种: 'USD', 实际到账金额: '' }).problem.message, /与本行清算币种“GBP”不一致/, '与拒付的结算币种相同也不行');
+  assert.equal(run({ 清算币种: 'CNH', 结算币种: 'CNY', 实际到账金额: '' }).at('实际到账金额'), '8', 'CNH 与 CNY 视为同一币种');
 });
 
-test('来源为空、不合规或拒付金额为负时不补', () => {
-  assert.match(run({ 主对账id: 'X', 清算币种: '', 实际到账金额: '', 结算币种: '' }).problem.message, /本行清算币种或金额为空或不合规/);
-  assert.match(run({ 主对账id: 'X', 清算金额: 'abc', 实际到账金额: '', 结算币种: '' }).problem.message, /为空或不合规/);
-  assert.match(run({ 实际到账金额: '' }, { dispute: { ...DISPUTE, receivedAmount: '-10' } }).problem.message, /负数/);
-  assert.match(run({ 主对账id: 'X', billdate: '', 账单日期: '2026-06' }).problem.message, /账单日期无法解析为具体日期/);
-});
-
-test('匹配的拒付实际到账金额为负数时不从它取任何值：缺计算字段的行过滤，只缺结算金额的留空、照常计算', () => {
-  const dispute = { ...DISPUTE, settlementAmount: '-12', receivedAmount: '-10' };
-  const at = (overrides) => run({ 实际到账金额: '-10', ...overrides }, { dispute });
-  for (const overrides of [{ billdate: '' }, { billdate: '', 结算金额: '' }, { billdate: '', 结算币种: '', 实际到账金额: '' },
-    { 结算币种: '' }, { 实际到账金额: '' }]) {
-    const row = at(overrides);
-    assert.match(String(row.problem?.message), /为空，匹配的拒付明细实际到账金额为负数（-10），无法判断方向，未自动回填/, JSON.stringify(overrides));
-    assert.deepEqual([row.backfills.length, row.values === row.sourceValues], [0, true], '不留半截回填');
+test('来源为空或不合规时不补，匹配上与否都一样', () => {
+  for (const 主对账id of ['X', 'R-1']) {
+    assert.match(run({ 主对账id, 清算币种: '', 实际到账金额: '', 结算币种: '' }).problem.message, /本行清算币种或金额为空或不合规/, 主对账id);
+    assert.match(run({ 主对账id, 清算金额: 'abc', 实际到账金额: '', 结算币种: '' }).problem.message, /为空或不合规/, 主对账id);
+    assert.match(run({ 主对账id, billdate: '', 账单日期: '2026-06' }).problem.message, /账单日期无法解析为具体日期/, 主对账id);
   }
-  const settlementOnly = at({ 结算金额: '' });
-  assert.deepEqual([settlementOnly.problem, settlementOnly.backfills.length, settlementOnly.at('结算金额')], [null, 0, '']);
-  // 字段完整，或本行不用结算列、不需要补值时，与拒付金额的正负无关
-  for (const overrides of [{}, { 通道名称: 'CITI', billdate: '' }, { billdate: '2026-07-01', 结算币种: '' }]) {
-    assert.deepEqual([at(overrides).problem, at(overrides).backfills.length], [null, 0], JSON.stringify(overrides));
+});
+
+test('拒付明细的日期、币种和金额不参与补值：为负数、在次月、为空或与本行不同都不影响', () => {
+  const empty = { billdate: '', 结算币种: '', 结算金额: '', 实际到账金额: '' };
+  const expected = run({ 主对账id: 'X', ...empty }).backfills;
+  for (const dispute of [{ ...DISPUTE, settlementAmount: '-12', receivedAmount: '-10' }, { ...DISPUTE, billDate: '2026-07-02' },
+    { ...DISPUTE, settlementCurrency: 'EUR', settlementAmount: '', receivedAmount: '' }]) {
+    const row = run(empty, { dispute });
+    assert.deepEqual([row.problem, row.subject, row.backfills], [null, 'PPUK', expected], JSON.stringify(dispute));
   }
 });
 
@@ -159,7 +158,7 @@ test('主对账id 不是文本单元格时不参与匹配：看不出原编号�
 test('主对账id 与空值按 Excel 显示的文字判断：末尾回车（_x000D_）不影响匹配，只有回车的单元格算空', () => {
   for (const key of ['R-1_x000D_', 'R-1_x000d_\n', ' R-1 _x000D__x000A_']) {
     const row = run({ 主对账id: key, 结算币种: '', 实际到账金额: '_x000D_\n', 结算金额: '' });
-    assert.deepEqual([row.problem, row.subject, row.filled], [null, 'PPUK', { 结算币种: 'USD', 实际到账金额: '10', 结算金额: '12' }], key);
+    assert.deepEqual([row.problem, row.subject, row.filled], [null, 'PPUK', { 结算币种: 'GBP', 实际到账金额: '8' }], key);
     assert.equal(row.backfills.find((item) => item.field === '实际到账金额').original, '_x000D_\n', '原值按原文留痕');
   }
   assert.equal(run({ 主对账id: 'R-1_x005F_x000D_' }).subject, 'PPHK', '字面的 _x000D_ 是另一个编号');
@@ -176,13 +175,13 @@ test('分段设置了格式的文字读不完整：主对账id 不参与匹配�
   for (const field of ['billdate', '结算币种', '实际到账金额']) assert.equal(partial(field, { [field]: '' }).problem?.field, field, field);
 });
 
-test('结算金额有内容但读不出来时不补、不留回填记录，照常计算；公式算出的空文本仍按空值补', () => {
+test('结算金额不参与计算：空着不补，有内容但读不出来也不拦，照常计算', () => {
   const at = (type, 结算金额) => run({ 结算金额 }, { cellTypes: { 结算金额: type } });
-  for (const [type, value] of [['formula-uncached', ''], ['inlineStr-partial', ' '], ['inlineStr-partial', '']]) {
+  for (const [type, value] of [['formula-uncached', ''], ['inlineStr-partial', ' '], ['inlineStr-partial', ''], ['inlineStr-partial', '900'],
+    ['str', ''], [undefined, '']]) {
     const row = at(type, value);
     assert.deepEqual([row.problem, row.backfills.length, row.at('结算金额'), row.subject], [null, 0, value, 'PPUK'], `${type} ${JSON.stringify(value)}`);
   }
-  assert.deepEqual([at('str', '').filled, at('inlineStr-partial', '900').backfills.length], [{ 结算金额: '12' }, 0]);
 });
 
 test('只读到一段的文字不参与计算，也不作回填来源；本行用不到的列不拦', () => {
@@ -193,6 +192,8 @@ test('只读到一段的文字不参与计算，也不作回填来源；本行�
     ['通道名称', { 通道名称: 'TI' }], ['billdate', {}], ['结算币种', {}], ['实际到账金额', {}],
     ['清算币种', late], ['清算金额', late], ['交易币种', citi], ['交易金额', citi],
     ['清算币种', empty], ['清算金额', empty], ['账单日期', { 主对账id: 'X', billdate: '' }],
+    // 匹配上拒付的行同样从本行清算列补
+    ['清算币种', { 结算币种: '', 实际到账金额: '' }], ['清算金额', { 结算币种: '', 实际到账金额: '' }],
     // 每一行都按账单日期核对账期，不管 billdate 有没有值、是不是 CITI
     ['账单日期', {}], ['账单日期', { billdate: '' }], ['账单日期', citi],
     // 只有 billdate 为空：补上之后用到的那一组同样要核对
@@ -202,8 +203,7 @@ test('只读到一段的文字不参与计算，也不作回填来源；本行�
     const row = run(overrides, { cellTypes: { [field]: 'inlineStr-partial' } });
     assert.deepEqual([row.problem?.field, row.backfills.length, row.values === row.sourceValues], [field, 0, true], `${field} ${JSON.stringify(overrides)}`);
   }
-  for (const [field, overrides] of [['清算金额', {}], ['交易金额', {}], ['实际到账金额', late], ['实际到账金额', citi],
-    ['清算金额', { 结算币种: '', 实际到账金额: '' }]]) {
+  for (const [field, overrides] of [['清算金额', {}], ['交易金额', {}], ['实际到账金额', late], ['实际到账金额', citi]]) {
     assert.equal(run(overrides, { cellTypes: { [field]: 'inlineStr-partial' } }).problem, null, `${field} ${JSON.stringify(overrides)}`);
   }
 });
@@ -242,9 +242,11 @@ test('共享字符串读取时已还原过转义，字面的 _x000D_ 不再当�
   for (const cellType of ['str', 'inlineStr', undefined]) assert.equal(at(cellType).subject, 'PPUK', String(cellType));
 });
 
-test('清算金额是逻辑值时不当成 1 去回填', () => {
-  const row = run({ 主对账id: 'X', 结算币种: '', 实际到账金额: '', 清算金额: '1' }, { cellTypes: { 清算金额: 'b' } });
-  assert.deepEqual([row.problem?.field, row.backfills.length], ['清算金额', 0]);
+test('清算金额是逻辑值时不当成 1 去回填，匹配上与否都一样', () => {
+  for (const 主对账id of ['X', 'R-1']) {
+    const row = run({ 主对账id, 结算币种: '', 实际到账金额: '', 清算金额: '1' }, { cellTypes: { 清算金额: 'b' } });
+    assert.deepEqual([row.problem?.field, row.backfills.length], ['清算金额', 0], 主对账id);
+  }
 });
 
 test('零宽空格、变体选择符等看不见的字符不影响匹配、判空和 CITI 判断', () => {
@@ -252,7 +254,7 @@ test('零宽空格、变体选择符等看不见的字符不影响匹配、判�
     const label = hidden.charCodeAt(0).toString(16);
     for (const key of [`R-1${hidden}`, `${hidden}R-1`, `R${hidden}-1`]) {
       const row = run({ 主对账id: key, 结算币种: hidden, 实际到账金额: '' });
-      assert.deepEqual([row.subject, row.filled], ['PPUK', { 结算币种: 'USD', 实际到账金额: '10' }], label);
+      assert.deepEqual([row.subject, row.filled], ['PPUK', { 结算币种: 'GBP', 实际到账金额: '8' }], label);
     }
     // U+FEFF 在首尾时 trim 会去掉，仍按 CITI 处理（不需要 billdate）
     assert.equal(run({ 通道名称: `CITI${hidden}`, billdate: '' }).problem?.field, hidden === '\ufeff' ? undefined : '通道名称', label);
@@ -278,13 +280,10 @@ test('没有计算结果的公式不是空值：主对账id 不填 PPHK，参与
       const row = uncached(field, { 主对账id });
       assert.deepEqual([row.problem?.field, row.backfills.length, row.values === row.sourceValues], [field, 0, true], `${主对账id} ${field}`);
     }
+    // 要用账单日期补 billdate 时，账单日期本身读不出来
+    const source = uncached('账单日期', { 主对账id, billdate: '' });
+    assert.deepEqual([source.problem?.field, source.backfills.length], ['账单日期', 0], `${主对账id} 账单日期`);
   }
   assert.equal(uncached('实际到账金额', { billdate: '2026-07-01' }).problem, null, '不参与本行计算的列不拦');
   assert.deepEqual([uncached('结算金额').problem, uncached('结算金额').backfills.length], [null, 0], '结算金额不参与计算：不拦，也不补');
-});
-
-test('结算金额仅在币种与到账金额都和拒付一致时补', () => {
-  assert.deepEqual(run({ 结算金额: '' }).filled, { 结算金额: '12' });
-  assert.equal(run({ 结算金额: '', 实际到账金额: '9' }).backfills.length, 0);
-  assert.equal(run({ 结算金额: '', 结算币种: 'EUR' }).backfills.length, 0);
 });

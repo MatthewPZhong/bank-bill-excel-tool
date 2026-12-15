@@ -2,7 +2,7 @@
 
 // v3.2.29 通道明细预处理（纯函数，不读库、不写文件）：
 //   1. 主体：通道「主对账id」匹配上拒付明细取其公司主体，否则填 PPHK；
-//   2. 空值：只补参与本行计算的空字段。匹配上取拒付明细同名列；没匹配上取本行其他列。
+//   2. 空值：只补参与本行计算的空字段，匹配上与否都取本行其他列。拒付明细只用来定主体（2026-12-14 用户决定）。
 // 有值但格式不合规的字段不改，由行映射按格式异常过滤；没有计算结果的公式、分段设置了格式的文字读出来可能是空的，
 // 但不是空值，同样过滤。
 // 一条拒付只对应一条通道行不在这里判：逐行时还不知道哪些行会被幂等判定过滤，见 dispute-repository.js 的 rejectDuplicateDisputeClaims。
@@ -21,10 +21,6 @@ const UNREADABLE = Object.freeze({
   [PARTIAL_INLINE_CELL_TYPE]: '的文字分段设置了格式，软件无法完整读取；请用 Excel 打开原表、另存为 .xlsx 后再导入'
 });
 const VALUE_SOURCES = Object.freeze({
-  disputeBillDate: '拒付明细·BillDate',
-  disputeCurrency: '拒付明细·结算币种',
-  disputeReceived: '拒付明细·实际到账金额',
-  disputeSettlement: '拒付明细·结算金额',
   rowBillDate: '本行·账单日期',
   rowCurrency: '本行·清算币种',
   rowReceived: '本行·清算金额'
@@ -51,7 +47,7 @@ function intactInteger(raw) {
   } catch (_error) { return null; }
 }
 
-// findDispute(主对账ID) → { id, mainReconId, subject, billDate, settlementCurrency, settlementAmount, receivedAmount } | null
+// findDispute(主对账ID) → 拒付明细行 | null，这里只用其公司主体 subject；整行随结果交给导入记录匹配
 // hasDisputeNumber(整数) → 拒付明细里有没有数字部分相同的编号；只在主对账id 是数值单元格时用到
 function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber }) {
   const definition = getSourceDefinition(SOURCE_TYPES.CHANNEL);
@@ -136,20 +132,14 @@ function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber 
         || EXCEL_ERROR_LITERALS.has(visibleName.toUpperCase());
       const rejectUnknownChannel = (field) => reject(field, `${field}为空，且通道名称“${visibleName}”不是有效的通道名称，无法确定使用哪一组币种和金额，未自动回填`);
 
-      // 匹配的拒付明细实际到账金额为负数时看不出方向，不从它取任何值：要补的是计算用的字段时过滤，只缺结算金额时留空。
-      const disputeReceived = dispute ? amountOf(dispute.receivedAmount, '金额') : null;
-      const negativeDispute = disputeReceived !== null && disputeReceived.startsWith('-');
-      const rejectNegativeDispute = (field, missing) => reject(field, `${missing}为空，匹配的拒付明细实际到账金额为负数（${disputeReceived}），无法判断方向，未自动回填`);
-
       if (partialOf('billdate')) return rejectUnreadable('billdate');
       if (isEmpty('billdate')) {
         if (unreadable('billdate')) return rejectUnreadable('billdate');
         if (channelUnknown) return rejectUnknownChannel('billdate');
-        if (negativeDispute) return rejectNegativeDispute('billdate', 'billdate');
-        if (!dispute && unreadable('账单日期')) return rejectUnreadable('账单日期');
-        const billDate = dispute ? dispute.billDate : normalizeDate(valueOf('账单日期'), { strict: true });
+        if (unreadable('账单日期')) return rejectUnreadable('账单日期');
+        const billDate = normalizeDate(valueOf('账单日期'), { strict: true });
         if (!billDate) return reject('billdate', 'billdate为空，且本行账单日期无法解析为具体日期，无法自动回填');
-        fill('billdate', billDate, dispute ? VALUE_SOURCES.disputeBillDate : VALUE_SOURCES.rowBillDate);
+        fill('billdate', billDate, VALUE_SOURCES.rowBillDate);
       }
       // billdate 晚于账期月末时用清算币种/金额计算，结算列不参与，不补。
       const group = channelAmountGroup(valueOf, targetMonth);
@@ -164,40 +154,26 @@ function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber 
         if (receivedEmpty && unreadable('实际到账金额')) return rejectUnreadable('实际到账金额');
         const missing = [currencyEmpty ? '结算币种' : '', receivedEmpty ? '实际到账金额' : ''].filter(Boolean).join('、');
         if (channelUnknown) return rejectUnknownChannel(missing);
-        if (!dispute) {
-          const unreadableSource = ['清算币种', '清算金额'].find(unreadable);
-          if (unreadableSource) return rejectUnreadable(unreadableSource);
-          if (cellTypeOf('清算金额') === 'b') return reject('清算金额', `${missing}为空，且清算金额是逻辑值（TRUE/FALSE），无法自动回填`);
-        }
+        const unreadableSource = ['清算币种', '清算金额'].find(unreadable);
+        if (unreadableSource) return rejectUnreadable(unreadableSource);
+        if (cellTypeOf('清算金额') === 'b') return reject('清算金额', `${missing}为空，且清算金额是逻辑值（TRUE/FALSE），无法自动回填`);
         const field = currencyEmpty ? '统计币种' : '通道金额';
-        const origin = dispute ? '拒付明细' : '本行清算';
-        const sourceCurrencyRaw = dispute ? dispute.settlementCurrency : text(valueOf('清算币种'));
-        const sourceReceivedRaw = dispute ? dispute.receivedAmount : text(valueOf('清算金额'));
+        const sourceCurrencyRaw = text(valueOf('清算币种'));
+        const sourceReceivedRaw = text(valueOf('清算金额'));
         const sourceCurrency = currencyOf(sourceCurrencyRaw, '币种');
         const sourceReceived = amountOf(sourceReceivedRaw, '金额');
         if (sourceCurrency === null || sourceReceived === null) {
-          return reject(field, `${missing}为空，且${origin}币种或金额为空或不合规，无法自动回填`);
+          return reject(field, `${missing}为空，且本行清算币种或金额为空或不合规，无法自动回填`);
         }
-        if (negativeDispute) return rejectNegativeDispute(field, missing);
         // 只缺一个时，已有的那个必须与来源一致，避免拼出错误的“币种＋金额”。
         if (!currencyEmpty && currencyOf(valueOf('结算币种'), '币种') !== sourceCurrency) {
-          return reject(field, `实际到账金额为空，已有结算币种“${text(valueOf('结算币种'))}”与${origin}币种“${sourceCurrencyRaw}”不一致，未自动回填`);
+          return reject(field, `实际到账金额为空，已有结算币种“${text(valueOf('结算币种'))}”与本行清算币种“${sourceCurrencyRaw}”不一致，未自动回填`);
         }
         if (!receivedEmpty && amountOf(valueOf('实际到账金额'), '金额') !== sourceReceived) {
-          return reject(field, `结算币种为空，已有实际到账金额“${text(valueOf('实际到账金额'))}”与${origin}金额“${sourceReceivedRaw}”不一致，未自动回填`);
+          return reject(field, `结算币种为空，已有实际到账金额“${text(valueOf('实际到账金额'))}”与本行清算金额“${sourceReceivedRaw}”不一致，未自动回填`);
         }
-        if (currencyEmpty) {
-          fill('结算币种', sourceCurrencyRaw, dispute ? VALUE_SOURCES.disputeCurrency : VALUE_SOURCES.rowCurrency);
-        }
-        if (receivedEmpty) {
-          fill('实际到账金额', sourceReceivedRaw, dispute ? VALUE_SOURCES.disputeReceived : VALUE_SOURCES.rowReceived);
-        }
-      }
-      // 结算金额不参与计算：只在币种与到账金额都与拒付明细一致时补，对不上、或原表有内容但读不出来时都不补。
-      if (dispute && !negativeDispute && !channelUnknown && !unreadable('结算金额') && isEmpty('结算金额')
-          && currencyOf(valueOf('结算币种'), '币种') === dispute.settlementCurrency
-          && amountOf(valueOf('实际到账金额'), '金额') === dispute.receivedAmount) {
-        fill('结算金额', dispute.settlementAmount, VALUE_SOURCES.disputeSettlement);
+        if (currencyEmpty) fill('结算币种', sourceCurrencyRaw, VALUE_SOURCES.rowCurrency);
+        if (receivedEmpty) fill('实际到账金额', sourceReceivedRaw, VALUE_SOURCES.rowReceived);
       }
       return result;
     }

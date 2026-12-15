@@ -68,15 +68,14 @@ const rechargeRow = (prefix) => (index) => ({
   出入方向: index % 2 ? 'in' : 'out', 公司主体: '机密主体', 我方币种: 'USD', 我方到账金额: `${index}.25`
 });
 
-// 按上面的生成规则逐行数出来的预期：借贷方向为空的行按格式异常过滤；对上拒付的行补结算金额（原表没有填），
-//   其余行只有实际到账金额为空时才补。
+// 按上面的生成规则逐行数出来的预期：借贷方向为空的行按格式异常过滤；只有实际到账金额为空的行要补，
+//   对上拒付的行也一样（拒付明细只定主体，结算金额不补）。
 const indexes = Array.from({ length: ROWS }, (_item, index) => index);
 const isValid = (index) => index % 40 !== 3;
 const isReceivedEmpty = (index) => index % 50 === 7;
 const VALID_PER_CHANNEL_FILE = indexes.filter(isValid).length;
-const BACKFILLED_WITHOUT_DISPUTE = indexes.filter((index) => isValid(index) && isReceivedEmpty(index)).length;
-// 通道一的编号能对上拒付，通道二的对不上
-const BACKFILLED_WITH_DISPUTE = indexes.filter((index) => isValid(index) && (index % 3 === 0 || isReceivedEmpty(index))).length;
+// 通道一的编号能对上拒付，通道二的对不上；两份要补的行数相同
+const BACKFILLED_PER_CHANNEL_FILE = indexes.filter((index) => isValid(index) && isReceivedEmpty(index)).length;
 const recordLine = (record) => [record.sourceType, record.status, record.rawCount, record.insertedCount, record.anomalyCount, record.backfilledRowCount].join('/');
 
 function runAcceptance(args) {
@@ -123,7 +122,7 @@ function run() {
     check(imports.map((item) => [item.profileId, item.baseline, item.rows]),
       [[null, false, FILE_COUNT * ROWS], ['vcc-import-x1-v2', false, FILE_COUNT * ROWS], [null, true, FILE_COUNT * ROWS]], '正式导入共三份结果，都处理了通道、拒付和充值的全部行');
     check(imports.map((item) => item.records.map(recordLine).sort()), imports.map(() => [
-      `${SOURCE_TYPES.CHANNEL}/success_with_skips/${2 * ROWS}/${2 * VALID_PER_CHANNEL_FILE}/${2 * (ROWS - VALID_PER_CHANNEL_FILE)}/${BACKFILLED_WITH_DISPUTE + BACKFILLED_WITHOUT_DISPUTE}`,
+      `${SOURCE_TYPES.CHANNEL}/success_with_skips/${2 * ROWS}/${2 * VALID_PER_CHANNEL_FILE}/${2 * (ROWS - VALID_PER_CHANNEL_FILE)}/${2 * BACKFILLED_PER_CHANNEL_FILE}`,
       `${SOURCE_TYPES.DISPUTE}/success/${ROWS}/${ROWS}/0/0`, `${SOURCE_TYPES.RECHARGE}/success/${2 * ROWS}/${2 * ROWS}/0/0`
     ]), '三类原表写入、异常、回填的行数与原表相符');
     const cancel = result.reports.find((item) => item.action === 'cancel');
@@ -139,7 +138,7 @@ function run() {
     fs.copyFileSync(path.join(sources, '机密通道一.xlsx'), path.join(channelOnly, '机密通道一.xlsx'));
     const declared = runAcceptance(['--month', MONTH, '--dir', channelOnly, '--output', channelOutput, '--work-dir', work, '--real-memory', 'false']);
     const declaredImports = JSON.parse(fs.readFileSync(channelOutput, 'utf8')).reports.filter((item) => item.action === 'import');
-    const declaredRecord = `${SOURCE_TYPES.CHANNEL}/success_with_skips/${ROWS}/${VALID_PER_CHANNEL_FILE}/${ROWS - VALID_PER_CHANNEL_FILE}/${BACKFILLED_WITHOUT_DISPUTE}`;
+    const declaredRecord = `${SOURCE_TYPES.CHANNEL}/success_with_skips/${ROWS}/${VALID_PER_CHANNEL_FILE}/${ROWS - VALID_PER_CHANNEL_FILE}/${BACKFILLED_PER_CHANNEL_FILE}`;
     check(declaredImports.map((item) => [item.status, ...item.records.map(recordLine)]), Array(2).fill(['completed', declaredRecord]),
       `没有拒付明细时按「本月无拒付明细」导入（退出码 ${declared.status}）`);
 

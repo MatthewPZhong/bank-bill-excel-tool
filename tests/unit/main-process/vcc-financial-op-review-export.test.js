@@ -407,7 +407,7 @@ test('通道明细自动回填：用户模板没有「结算金额」列时待�
     subjects: ['甲'], backfillChannelAmount: true, sourceStructures: { [TYPES.CHANNEL]: { headers, versionLabel: 'V2' } }
   });
   assert.deepEqual(f.db.prepare('SELECT field_name FROM vcc_fin_op_channel_corrections ORDER BY id').all().map((row) => row.field_name),
-    ['实际到账金额', '结算金额']);
+    ['实际到账金额'], '结算金额不参与计算，不补');
   const manifestPath = path.join(f.dir, 'manifest.sqlite'), outputPath = path.join(f.dir, 'review.xlsx');
   await prepareReviewManifest({ ...f, manifestPath, appVersion: '3.2.29' });
   await extractReviewSources({ manifestPath });

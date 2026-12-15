@@ -374,7 +374,8 @@ async function extractReviewSources({ manifestPath, signal, onProgress }) {
         const correctedByIndex = new Map();
         for (const [field, correction] of corrections) {
           const index = projection.sourceIndexOfCanonical(field);
-          // 用户结构可以没有非必需列（自动回填的「结算金额」）：值已在上面的哈希核验中还原，附页没有这一列可写。
+          // 用户结构可以没有非必需列：值已在上面的哈希核验中还原，附页没有这一列可写。自动回填只写 billdate、
+          // 结算币种、实际到账金额，都是必需列，这里只作防御。
           if (index < 0 && !REQUIRED_HEADERS[SOURCE_TYPES.CHANNEL].includes(field)) continue;
           if (index < 0 || index >= expected.headers.length) {
             throw mismatch(`${fact.identity} 补录字段“${field}”在导入时结构中没有对应列`);
