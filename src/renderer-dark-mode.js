@@ -160,9 +160,9 @@
             <label for="dynamicBackgroundEnabled"><strong>动态背景特效</strong></label>
             <input id="dynamicBackgroundEnabled" data-role="dark-mode-dynamic-background" type="checkbox" role="switch" aria-label="动态背景特效" />
           </div>
-          <p class="appearance-hint">仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。</p>
+          <p class="appearance-hint notice-box">仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。</p>
         </fieldset>
-        <p class="appearance-feedback" data-role="dark-mode-feedback" role="alert" hidden></p>
+        <p class="appearance-feedback notice-box" data-tone="error" data-role="dark-mode-feedback" role="alert" hidden></p>
       </div>`;
     const enabled = host.querySelector('[data-role="dark-mode-enabled"]');
     const start = host.querySelector('[data-role="dark-mode-start"]');

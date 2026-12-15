@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { projectionCell, rawCell, historicCell } = require('../../../../src/backend/vcc-financial-op/review-export-contract');
+const { projectionCell } = require('../../../../src/backend/vcc-financial-op/review-export-contract');
 const { projectReview, formatAmount, CURRENCIES } = require('../../../../src/shared/vcc-review-projection');
 
 test('金额输出坚持精确往返和页面显示：15 位、16 位、极小数、正负零、尾零及科学计数法', () => {
@@ -30,11 +30,4 @@ test('所有主体按页面行序展开；四个汇总位于明细与调整之�
   assert.equal(projection.rows[3].cells[2].display, '明细\nVCC通道明细\n人工调整');
   assert.equal(projection.rows[7].cells[11].display, '-');
   assert.equal(projection.rows[4].cells[11].display, '0');
-});
-test('原表文本不推断类型；公式缺缓存或历史值类型不可验证时拒绝', () => {
-  for (const value of ['00001', '1234567890123456789', '=1+1', '+cmd', '1.0000']) {
-    assert.deepEqual(rawCell({ cellType: 'text', decodedSemanticValue: value }, '金额'), { t: 'text', v: value, f: '@' });
-  }
-  assert.throws(() => rawCell({ cellType: 'blank', hasFormula: true }), { code: 'vcc-review-source-unavailable' });
-  assert.throws(() => historicCell({ formula: '1+1' }), { code: 'vcc-review-source-unavailable' });
 });

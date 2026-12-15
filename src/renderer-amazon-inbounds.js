@@ -286,7 +286,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           <div class="amazon-inbounds-dialog-body">
             <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}</p>
             <p class="amazon-inbounds-fx-confirm">INR/USD = <strong data-role="fx-value"></strong></p>
-            <p class="amazon-inbounds-fx-note">确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Ref 取今天的日期。</p>
+            <p class="amazon-inbounds-fx-note notice-box">确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Ref 取今天的日期。</p>
           </div>
           <div class="dialog-actions right">
             <button class="primary-btn small" type="button" data-action="confirm">确认</button>

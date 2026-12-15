@@ -50,8 +50,8 @@ async function electronRun(configPath) {
       nodeIntegration: false, preload: path.join(root, 'src/preload.js') } });
     await window.loadURL('data:text/html,<html><body>VCC isolated acceptance</body></html>');
     const exported = await window.webContents.executeJavaScript(`window.desktopApi.vccFinancialOp.exportReviewTable(${JSON.stringify(config.request)})`);
-    assert.equal(exported.status, 'success', JSON.stringify(exported)); assert.equal(exported.sheetCount, 15);
-    assert.equal(exported.subjectCount, 2); assert.equal(exported.sourceRowCount, 14);
+    assert.equal(exported.status, 'success', JSON.stringify(exported)); assert.equal(exported.sheetCount, 1);
+    assert.equal(exported.subjectCount, 2);
     assert.equal(db.prepare('SELECT status FROM vcc_fin_op_runs WHERE id=?').get(config.request.runId).status, 'calculated');
     require('../../src/backend/vcc-financial-op/calculator').archiveRun({
       db, runId: config.request.runId, expectedResultRevision: config.request.expectedResultRevision, appVersion: '3.2.9'

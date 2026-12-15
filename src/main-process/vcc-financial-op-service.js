@@ -59,7 +59,7 @@ const WORKER_PATH = path.join(__dirname, '../backend/vcc-financial-op/worker-ent
 const READ_WORKER_PATH = path.join(__dirname, 'vcc-financial-op-read-worker.js');
 const RESULT_WRITE_WORKER_PATH = path.join(__dirname, 'vcc-financial-op-write-worker.js');
 const REVIEW_WORKER_PATH = path.join(__dirname, 'vcc-financial-op-review-worker.js');
-const { validateReviewRequest, assertReviewFresh, reviewError } = require('../backend/vcc-financial-op/review-export-contract');
+const { validateReviewRequest, assertReviewCurrent, reviewError } = require('../backend/vcc-financial-op/review-export-contract');
 const { assertTargetAllowed, captureTarget, publishReviewFile } = require('./vcc-financial-op-review-target');
 const READ_ONLY_TASKS = new Set([
   'inspect-plan', 'revalidate-plan', 'export-review',
@@ -1398,7 +1398,7 @@ function createVccFinancialOpService({
     if (closing) throw reviewError('service-closing', '服务正在关闭');
     if (activeTask) throw reviewError('active-vcc-task', '已有 VCC 任务正在运行，请稍后重试');
     const generation = taskGeneration;
-    const run = assertReviewFresh(database.db, request);
+    const run = assertReviewCurrent(database.db, request);
     if (typeof chooseTarget !== 'function') throw new TypeError('待确认表缺少原生另存为入口');
     // No task lease or DB transaction is retained across the native dialog.
     const choice = await chooseTarget({ targetMonth: run.target_month });
@@ -1457,7 +1457,7 @@ function createVccFinancialOpService({
       });
     });
     try {
-      check(); assertReviewFresh(database.db, request);
+      check(); assertReviewCurrent(database.db, request);
       const archiveRoot = archiveServiceProvider?.()?.rootDir;
       const guards = { protectedRoots: [...protectedRoots, archiveRoot, assetsDir, tempRoot].filter(Boolean) };
       const snapshot = await captureTarget(choice.filePath, guards, check);
@@ -1465,21 +1465,21 @@ function createVccFinancialOpService({
       if (!tempRoot || !path.isAbsolute(tempRoot)) throw reviewError('vcc-review-temp-invalid', '导出临时目录未配置');
       fs.mkdirSync(tempRoot, { recursive: true });
       directory = fs.mkdtempSync(path.join(tempRoot, 'review-'));
-      const manifestPath = path.join(directory, 'manifest.sqlite');
-      const base = { dbPath: database.dbPath, manifestPath, request, archiveRoot, assetsDir, appVersion };
+      const manifestPath = path.join(directory, 'manifest.json');
+      const base = { dbPath: database.dbPath, manifestPath, request, assetsDir, appVersion };
       progress({ phase: 'preparing-result' });
       const plan = await runReviewWorker('prepare', base);
       check();
       assertTargetAllowed(snapshot.target, { ...guards, knownInputPaths: plan.knownInputPaths });
       stagedPath = path.join(snapshot.parentPath, `.vcc-review-${randomUUID()}.xlsx`);
-      progress({ phase: 'extracting-sources' });
+      progress({ phase: 'writing' });
       const written = await runReviewWorker('write', { ...base, filePath: stagedPath });
       check();
       task.protected = true; progress({ phase: 'publishing' });
       const published = publishReviewFile({ stagedPath, evidence: written.evidence, snapshot,
-        assertFresh: () => { check(); assertReviewFresh(database.db, request); } });
+        assertFresh: () => { check(); assertReviewCurrent(database.db, request); } });
       result = { status: 'success', ...published, resultRevision: written.resultRevision,
-        subjectCount: written.subjectCount, sheetCount: written.sheetCount, sourceRowCount: written.sourceRowCount };
+        subjectCount: written.subjectCount, sheetCount: written.sheetCount };
     } catch (error) {
       failure = error;
       if (error.code === 'vcc-review-cancelled') result = { status: 'cancelled' };

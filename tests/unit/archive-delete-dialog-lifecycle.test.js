@@ -58,7 +58,7 @@ function harness() {
         if (selector === '[data-action="confirm"]') return confirmButton;
         if (selector === '[data-action="cancel"]') return cancelButton;
         if (selector === '[data-role="archive-delete-error"]') return body.firstChild;
-        if (selector === '.alert-body') return body;
+        if (selector === '.alert-message') return body;
         return null;
       },
       cancel() {

@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B297（P3 · 已知问题）单测 `statement-service-e09-a` 的「grant 后 adoption timeout reject 保留旧 session…」在全量单测负载下偶发失败
+
+- **来源**：2026-12-15 分支 `fix/vcc-finop-feedback` 的全量单测（macOS，分片 1/4）：用例期望 `failed`，实际 `completed`；随后单独复跑该文件 5 次都通过。本分支没有改动该用例和网银账单服务
+- **影响**：偶发挡住本机或 CI 的检查，需人工判断后重跑；用例依赖真实计时先后，负载高时接管先于超时完成
+- **关闭条件**：改用可控计时，或让接管在超时之前确定不会完成；之后全量单测多次运行不再出现
+- **目标版本**：未定
+
 ### B296（P3 · 已知问题）单测 `workbuddy-cli` 的「启动器自己先退出」用例在整套单测负载下偶发读到空的记录文件，连带下一个用例失败
 
 - **来源**：2026-12-14 v3.2.29 发版，`97d9f617` 的本机 `release-check`（macOS，Node 24）
@@ -108,15 +115,9 @@
 ### B284（P3 · 已知问题）VCC 待确认表里的原表附页可以当原表重新导入
 
 - **来源**：v3.2.29 `feat/vcc-dispute-backfill` 独立核查；v3.2.28 起就可以，附页表头与原表相同
+- **现状**：v3.2.30（暂定）起新导出的待确认表不再有附页，只剩 v3.2.9～v3.2.29 导出的旧文件受影响
 - **影响**：删掉该月数据（或换空库）、选中待确认表并手动排除说明页后，附页会按原表导入：只含有差异的行，人工补录、自动回填的值被当成原值，留痕丢失。该月数据还在时全部幂等跳过
 - **关闭条件**：同一工作簿有「待确认表」页、且 Sheet 名符合附页命名时拒绝，提示使用源系统导出的原表；不能只按 Sheet 名前缀判断
-- **目标版本**：未定
-
-### B283（P2 · 已知问题）VCC 原表右侧无表头的列有内容，或不参与计算的列是未计算公式时，待确认表整份导不出
-
-- **来源**：v3.2.29 `feat/vcc-dispute-backfill` 独立核查；v3.2.28 相同。`src/backend/vcc-financial-op/review-export-plan.js` 的 `extractReviewSources`（报“原始行包含合同外数据列”）、`review-export-contract.js` 的 `rawCell`（报“原始公式缺少可核验缓存值”，v3.2.9 TechDoc §8.3.1 的约定）
-- **影响**：充值清退、费用换汇、通道、Pending 的有差异主体与币种里，只要有一行右侧写了备注（哪怕一个空格），导入和计算都正常，但该月待确认表导不出，也不说是哪个文件哪一行；去掉备注后要先删除该月这类数据再重新导入。通道明细的结算金额也是不参与计算的列：是未计算公式时不自动回填，待确认表同样导不出。不影响金额
-- **关闭条件**：四类明细忽略表头以外的列（系统财务OP 保持现有检查）；未计算公式的报错补上文件名、Sheet、行号与处理办法
 - **目标版本**：未定
 
 ### B282（P2 · 已知问题）网银账单的工作表名含全角空格或不换行空格时，整份账单不能导入
@@ -655,13 +656,6 @@
   3. 确认本地崩溃转储在安装版与便携版下能生成（人为结束进程后下次启动日志有「上次运行未正常结束」），启动耗时无明显变化
   4. 读取期间 Excel / WPS 打开着同一 CSV、杀毒软件扫描时的表现（分块读取期间持有只读句柄）
 - **目标版本**：v3.2.26 发布后（用户 2026-12-08 发版时决定：本机为 macOS，发布后在 Windows 安装包上进行，取证取决于同事；原定「v3.2.26 发布验收」）
-
-### B207（P3 · 已知问题）单测 `vcc-review-performance-disk-baseline` 的「Windows PowerShell 采集器使用原始 CIM 枚举并完整遍历真实文件祖先」在 Windows CI 偶发超时
-
-- **来源**：v3.2.25 合并后 main（`35cba8c6`）的 Build Windows Packages run 46793518788 第 1 次：`release-check-unit (1/6)` 中该用例 `spawnSync powershell.exe ETIMEDOUT`（`execFileSync` 的 `timeout: 25000`），`smoke-test` 汇总随之失败、`build` 跳过。同一代码树在 PR #265 的 3 次 CI 中该用例各用 4.8–6.1 秒通过；只重跑失败 job（第 2 次）全部通过。记录见 `changes/v3.2.25/release.md`「合并、标签与发布」
-- **影响**：CI 偶发失败会挡住 main 检查与正式标签，需人工判断后重跑；与业务代码无关（同类：B76、B91）
-- **关闭条件**：查明 runner 上 CIM 查询偶发变慢的原因，放宽超时或拆分 `tests/fixtures/vcc-disk-collector-contract.ps1` 的查询，之后连续多次 Windows CI 不再复现
-- **目标版本**：未定
 
 ### B206（P2 · 已知问题）按名称识别大账号：识别记录写不进日志时，界面把上一批账单的导出与补录入口当作失效清掉
 
@@ -1622,7 +1616,7 @@
 
 - **来源**：v3.2.12 发布（[PR #242](https://github.com/MatthewPZhong/bank-bill-excel-tool/pull/242)「已知限制」：未改动的 v3.2.11 上同样报错）；2026-10-19 在 `f83d5ee1` 上复现
 - **影响**：脚本在每个视口都以 `Error: createAppUpdateSettingsDialog is not defined` 退出，设置页布局的自动核对实际不可用。脚本在页面中直接调用全局 `createAppUpdateSettingsDialog`，而 `611af431`（Renderer 边界整理）后该函数只作为 `createAppSettingsDialogs` 工厂的返回值存在。产品界面本身不受影响，`renderer-lifecycle` 的设置页夹具仍走工厂入口
-- **现状**：`scripts/verify-dark-mode-ui.js` 也直接调用该全局函数，可能同样失效（未运行）；v3.2.18 起输入/输出文件保留期限移到「设置 → 数据管理」，修复脚本时保留期限相关步骤需改为进入数据管理页（存档设置只剩存档位置）；v3.2.27 起 ⚙ 与存档设置子页移除（`feat/archive-storage-change-dialog`），脚本中打开存档设置、核对存档位置两行布局的步骤需改为核对【变更地址】弹窗。数据管理页的控件宽度、对齐与溢出暂由 `scripts/renderer-lifecycle/fixtures/app-settings.js` 的生产样式用例核对
+- **现状**：`scripts/verify-dark-mode-ui.js` 也直接调用该全局函数，可能同样失效（2026-12-15 实跑已失效：v3.2.29 报 `Cannot access 'moduleRouter' before initialization`，各组都不通过）；v3.2.18 起输入/输出文件保留期限移到「设置 → 数据管理」，修复脚本时保留期限相关步骤需改为进入数据管理页（存档设置只剩存档位置）；v3.2.27 起 ⚙ 与存档设置子页移除（`feat/archive-storage-change-dialog`），脚本中打开存档设置、核对存档位置两行布局的步骤需改为核对【变更地址】弹窗。数据管理页的控件宽度、对齐与溢出暂由 `scripts/renderer-lifecycle/fixtures/app-settings.js` 的生产样式用例核对
 - **关闭条件**：两个脚本改为经工厂取得对话框，`npm run verify:app-settings-layout` 在 macOS 与 Windows 上通过
 - **目标版本**：未定
 
@@ -1837,6 +1831,22 @@
 - **触发实施**：下次新增场景算法（C4 / C5 等新场景类）时一并加
 
 ## 已完成
+
+### B283（P2 · 已知问题）VCC 原表右侧无表头的列有内容，或不参与计算的列是未计算公式时，待确认表整份导不出
+
+- **来源**：v3.2.29 `feat/vcc-dispute-backfill` 独立核查；v3.2.28 相同。`src/backend/vcc-financial-op/review-export-plan.js` 的 `extractReviewSources`（报“原始行包含合同外数据列”）、`review-export-contract.js` 的 `rawCell`（报“原始公式缺少可核验缓存值”，v3.2.9 TechDoc §8.3.1 的约定）
+- **影响**：充值清退、费用换汇、通道、Pending 的有差异主体与币种里，只要有一行右侧写了备注（哪怕一个空格），导入和计算都正常，但该月待确认表导不出，也不说是哪个文件哪一行；去掉备注后要先删除该月这类数据再重新导入。通道明细的结算金额也是不参与计算的列：是未计算公式时不自动回填，待确认表同样导不出。不影响金额
+- **关闭条件**：四类明细忽略表头以外的列（系统财务OP 保持现有检查）；未计算公式的报错补上文件名、Sheet、行号与处理办法
+- **目标版本**：未定
+- **关闭**：v3.2.30（暂定）。分支 `fix/vcc-finop-feedback`：待确认表只导出确认页，不再读取存档原件，这两种原表内容不再影响导出。按用户决定改变内容，未按原关闭条件修提取逻辑。回归用例见 `tests/unit/main-process/vcc-financial-op-review-export.test.js`；依据 `changes/v3.2.30/fix/vcc-finop-feedback/spec.md`
+
+### B207（P3 · 已知问题）单测 `vcc-review-performance-disk-baseline` 的「Windows PowerShell 采集器使用原始 CIM 枚举并完整遍历真实文件祖先」在 Windows CI 偶发超时
+
+- **来源**：v3.2.25 合并后 main（`35cba8c6`）的 Build Windows Packages run 46793518788 第 1 次：`release-check-unit (1/6)` 中该用例 `spawnSync powershell.exe ETIMEDOUT`（`execFileSync` 的 `timeout: 25000`），`smoke-test` 汇总随之失败、`build` 跳过。同一代码树在 PR #265 的 3 次 CI 中该用例各用 4.8–6.1 秒通过；只重跑失败 job（第 2 次）全部通过。记录见 `changes/v3.2.25/release.md`「合并、标签与发布」
+- **影响**：CI 偶发失败会挡住 main 检查与正式标签，需人工判断后重跑；与业务代码无关（同类：B76、B91）
+- **关闭条件**：查明 runner 上 CIM 查询偶发变慢的原因，放宽超时或拆分 `tests/fixtures/vcc-disk-collector-contract.ps1` 的查询，之后连续多次 Windows CI 不再复现
+- **目标版本**：未定
+- **关闭**：v3.2.30（暂定）。分支 `fix/vcc-finop-feedback`：附页性能验收工具随附页功能删除，该用例与采集脚本一并移除
 
 ### B277（P3 · 已知问题）VCC 正式导入：冲突行很多时，比对阶段把冲突行整批读进内存
 

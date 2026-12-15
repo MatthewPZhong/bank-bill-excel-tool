@@ -5,6 +5,18 @@ const { EventEmitter } = require('node:events');
 const { runResultWorkbookWorker, acquireResultExportLease, RESULT_EXPORT_RESOURCES } =
   require('../../../src/main-process/vcc-financial-op-result-workbook-runner');
 const { createResourceGovernor } = require('../../../src/main-process/background-execution/resource-governor');
+const { createPlatformResourceEnvelope } = require('../../../src/main-process/background-execution/resource-budget');
+const { createProductionMemoryPolicy } = require('../../../src/main-process/execution-descriptors/memory-profiles');
+
+const GiB = 1024 ** 3;
+// 与 runtime.js 相同的装配：总预算取硬件上限，未登记内存档的任务另受启动时空闲内存算出的上限约束。
+function productionGovernor(freeMemoryBytes) {
+  const envelope = createPlatformResourceEnvelope({ availableParallelism: 8, totalMemoryBytes: 16 * GiB, freeMemoryBytes });
+  let governor;
+  governor = createResourceGovernor({ budgets: envelope.hardBudgets, memoryAdmission: createProductionMemoryPolicy({
+    compatibilityMemoryBytes: envelope.compatibilityBudgets.memoryBytes, getGovernor: () => governor }) });
+  return governor;
+}
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -42,18 +54,65 @@ test('重复结果、缺少结果和 Worker error 均在 exit 后失败并释放
   }
 });
 
-test('资源预算不足和排队超时均启动零 Worker', async () => {
-  const small = createResourceGovernor({ budgets: { ...RESULT_EXPORT_RESOURCES, memoryBytes: 1024 } });
-  let spawned = 0;
-  await assert.rejects(runResultWorkbookWorker({ workerFactory: () => { spawned += 1; },
-    acquireLease: () => acquireResultExportLease(small, 'test') }), { code: 'vcc-result-resource-limit' });
-  await assert.rejects(runResultWorkbookWorker({ workerFactory: () => { spawned += 1; },
-    acquireLease: () => acquireResultExportLease({ snapshot: () => ({ accepting: true, budgets: RESULT_EXPORT_RESOURCES }),
-      acquirePhaseLease: async (request) => {
+test('应用启动时空闲内存不足 2.5 GiB 也能取得导出资源；改前申报 512 MiB 会一直超限', async () => {
+  for (const freeMemoryBytes of [1 * GiB, 2 * GiB, 2.25 * GiB]) {
+    const governor = productionGovernor(freeMemoryBytes);
+    await assert.rejects(governor.acquirePhaseLease({ ownerKey: 'old', actionKey: 'vccFinancialOp:export:result',
+      resources: { ...RESULT_EXPORT_RESOURCES, memoryBytes: 512 * 1024 * 1024 }, lowMemoryBehavior: 'queue', timeoutMs: 5000 }),
+    { code: 'RESOURCE_BUDGET_UNAVAILABLE', message: 'Resource budget is unavailable for phase' });
+    const lease = await acquireResultExportLease(governor, 'low-memory-start');
+    assert.equal(governor.snapshot().activeLeases.length, 1);
+    lease.release('done');
+    assert.equal(governor.snapshot().activeLeases.length, 0);
+  }
+});
+
+test('取不到资源时不启动 Worker，并以中文说明原因与处理办法，不露出英文原文', async () => {
+  for (const [governorCode, code, message] of [
+    ['ADMISSION_TIMEOUT', 'vcc-result-resource-timeout', /请等待其他任务结束后重试/],
+    ['RESOURCE_GOVERNOR_CLOSED', 'vcc-result-resource-unavailable', /请重新打开应用后再导出/],
+    ['ADMISSION_QUEUE_CLOSED', 'vcc-result-resource-unavailable', /请重新打开应用后再导出/],
+    ['RESOURCE_BUDGET_UNAVAILABLE', 'vcc-result-resource-unavailable', /后台资源暂时不可用/]
+  ]) {
+    let spawned = 0;
+    const cause = Object.assign(new Error('Resource budget is unavailable for phase'), { code: governorCode });
+    await assert.rejects(runResultWorkbookWorker({ workerFactory: () => { spawned += 1; },
+      acquireLease: () => acquireResultExportLease({ acquirePhaseLease: async (request) => {
         assert.equal(request.timeoutMs, 5000);
-        throw Object.assign(new Error('timeout'), { code: 'ADMISSION_TIMEOUT' });
-      } }, 'test') }), { code: 'vcc-result-resource-timeout' });
-  assert.equal(spawned, 0);
+        throw cause;
+      } }, 'test') }), (error) => {
+      assert.equal(error.code, code); assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /Resource|budget/i); assert.equal(error.cause, cause);
+      return true;
+    });
+    assert.equal(spawned, 0);
+  }
+});
+
+test('名额被占满时排队 5 秒仍取不到，给出中文提示', async () => {
+  let now = 0; const timers = [];
+  const governor = createResourceGovernor({ budgets: RESULT_EXPORT_RESOURCES, now: () => now,
+    setTimer: (callback, delay) => { timers.push({ callback, delay }); return timers.length; }, clearTimer() {} });
+  const held = await acquireResultExportLease(governor, 'first');
+  const waiting = assert.rejects(acquireResultExportLease(governor, 'second'), { code: 'vcc-result-resource-timeout' });
+  await tick();
+  const timeout = timers.find((timer) => timer.delay === 5000);
+  assert.ok(timeout, '排队上限 5 秒');
+  now = 5000; timeout.callback();
+  await waiting; held.release('done');
+});
+
+test('Worker 内存耗尽时给出中文说明，原错误保留在 cause', async () => {
+  const worker = new EventEmitter(); let released = false;
+  const heap = Object.assign(new Error('Worker terminated due to reaching memory limit: JS heap out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' });
+  const rejection = assert.rejects(runResultWorkbookWorker({ workerFactory: () => worker,
+    acquireLease: async () => ({ release: () => { released = true; } }) }), (error) => {
+    assert.equal(error.code, 'vcc-result-worker-memory'); assert.match(error.message, /^导出时内存不足/); assert.equal(error.cause, heap);
+    return true;
+  });
+  await tick();
+  worker.emit('error', heap); worker.emit('exit', 1);
+  await rejection; assert.equal(released, true);
 });
 
 test('构造 Worker 失败也释放已获资源；共享 Governor 真实授予和释放', async () => {
@@ -62,7 +121,7 @@ test('构造 Worker 失败也释放已获资源；共享 Governor 真实授予�
     acquireLease: () => acquireResultExportLease(governor, 'construct-failed'),
     workerFactory() { throw new Error('cannot spawn'); }
   }), /cannot spawn/);
-  assert.equal(governor.snapshot().available.memoryBytes, RESULT_EXPORT_RESOURCES.memoryBytes);
+  assert.equal(governor.snapshot().activeLeases.length, 0);
 });
 
 

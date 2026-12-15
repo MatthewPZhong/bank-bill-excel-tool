@@ -1,18 +1,16 @@
 'use strict';
 
-// VCC 结果导出弹窗：用固定基线与当前工厂/真实样式对比尺寸，验证状态和交互。
+// VCC 结果导出弹窗：核对年月控件的统一规格（与解归档弹窗共用），验证状态和交互。
 // 仅加载 Renderer、modal host 和合成内存 API；不加载产品 Main、不访问业务数据。
 // 用法：node scripts/test-vcc-financial-op-export-ui.js [证据目录]
-// 可用 VCC_EXPORT_UI_BASELINE 指定基线提交；默认取本功能的 v3.2.10 固定基线。
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { createHash } = require('node:crypto');
 const ROOT = path.resolve(__dirname, '..');
-const BASELINE = process.env.VCC_EXPORT_UI_BASELINE || '18b82b4328cf5e00c1b2549d373a5b2f2677215c';
 
 async function verify() {
   const { app, BrowserWindow } = require('electron');
@@ -26,14 +24,11 @@ async function verify() {
   await app.whenReady();
   const output = path.resolve(process.argv[2] || path.join(ROOT, 'outputs/vcc-financial-op-export-ui'));
   fs.mkdirSync(output, { recursive: true });
-  const baselineCommit = execFileSync('git', ['rev-parse', BASELINE], { cwd: ROOT, encoding: 'utf8' }).trim();
-  const read = (file, baseline) => baseline
-    ? execFileSync('git', ['show', `${baselineCommit}:${file}`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
-    : fs.readFileSync(path.join(ROOT, file), 'utf8');
-  const evidence = { baselineCommit, platform: process.platform, versions: process.versions, measurements: [], cases: [], sourceHashes: {},
+  const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
+  const evidence = { platform: process.platform, versions: process.versions, measurements: [], cases: [], sourceHashes: {},
     notVerified: ['macOS 原生下拉菜单的方向键/Enter 选择提交无法由 webContents 注入稳定驱动，待人工验证；未为测试修改控件行为。', 'Windows 及其他操作系统的原生控件表现待对应平台验收。'] };
   for (const file of ['src/renderer-vcc-financial-op.js', 'src/styles-vcc-financial-op.css']) {
-    evidence.sourceHashes[file] = createHash('sha256').update(read(file, false)).digest('hex');
+    evidence.sourceHashes[file] = createHash('sha256').update(read(file)).digest('hex');
   }
   let win;
   let serial = 0;
@@ -46,16 +41,16 @@ async function verify() {
     try { await run(); passed += 1; evidence.cases.push({ label, passed: true }); console.log(`PASS ${label}`); }
     catch (error) { failures.push({ label, error: error.stack }); evidence.cases.push({ label, passed: false, error: error.stack }); console.error(`FAIL ${label}: ${error.stack}`); }
   }
-  async function setup({ baseline = false, width = 1080, height = 760, theme = 'light', zoom = 1 } = {}) {
+  async function setup({ width = 1080, height = 760, theme = 'light', zoom = 1 } = {}) {
     if (win) win.destroy();
     win = new BrowserWindow({ show: false, frame: false, width, height,
       webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, backgroundThrottling: false, zoomFactor: zoom }
     });
     const folder = path.join(temporary, `fixture-${++serial}`);
     fs.mkdirSync(folder, { recursive: true });
-    const styles = [...read('index.html', baseline).matchAll(/<link\b[^>]*href="([^\"]+\.css)"[^>]*>/g)].map(match => match[1]);
+    const styles = [...read('index.html').matchAll(/<link\b[^>]*href="([^\"]+\.css)"[^>]*>/g)].map(match => match[1]);
     const links = styles.map((relative, index) => {
-      const source = read(relative.replace(/^\.\//, ''), baseline).replace(/url\(["']?(\.\.\/[^)'"\s]+)["']?\)/g, (_match, asset) => {
+      const source = read(relative.replace(/^\.\//, '')).replace(/url\(["']?(\.\.\/[^)'"\s]+)["']?\)/g, (_match, asset) => {
         return `url("${pathToFileURL(path.resolve(ROOT, path.dirname(relative), asset)).href}")`;
       });
       const css = path.join(folder, `${index}.css`);
@@ -70,7 +65,7 @@ async function verify() {
       <div id="vccFinancialOpStatusBox" class="status-box"><span class="status-box-text"></span></div></section><div id="modalRoot"></div></body></html>`);
     await win.loadFile(file);
     for (const source of ['src/renderer/modal-host.js', 'src/shared/vcc-review-projection.js', 'src/shared/vcc-financial-op-difference.js', 'src/renderer-vcc-financial-op.js']) {
-      await js(read(source, baseline) + '\n;void 0;');
+      await js(read(source) + '\n;void 0;');
     }
     await js(`(async () => {
       window.fixture = {
@@ -111,7 +106,7 @@ async function verify() {
     await paint();
     return js(`(() => {
       const dialog=document.querySelector('.vcc-fin-op-archive-picker-dialog');
-      const fields=dialog.querySelector('.vcc-fin-op-archive-picker-fields');
+      const fields=dialog.querySelector('.vcc-fin-op-month-fields');
       const controls=[...fields.querySelectorAll('select')].map(node => {
         const rect=node.getBoundingClientRect(), style=getComputedStyle(node), canvas=document.createElement('canvas');
         const context=canvas.getContext('2d'); context.font=style.font;
@@ -122,7 +117,7 @@ async function verify() {
           appearance:style.appearance, value:node.value };
       });
       return {viewport:{width:innerWidth,height:innerHeight,ratio:devicePixelRatio},dialogWidth:dialog.getBoundingClientRect().width,
-        grid:getComputedStyle(fields).gridTemplateColumns,controls,...fixture.snapshot()};
+        labelLeft:fields.getBoundingClientRect().left,titleLeft:dialog.querySelector('.dialog-title').getBoundingClientRect().left,controls,...fixture.snapshot()};
     })()`);
   }
   try {
@@ -131,31 +126,28 @@ async function verify() {
       for (const theme of ['light', 'dark']) {
         for (const zoom of [1, 1.25]) {
           await check(`真实尺寸 ${width}×${height} ${theme} zoom=${zoom}`, async () => {
-            await setup({ baseline: true, width, height, theme, zoom });
-            await js('fixture.open()');
-            const before = await metrics();
-            if (width === 1080 && zoom === 1) await screenshot(`baseline-export-${theme}`);
-            await js('fixture.host.closeTop(); fixture.controller.preview.openUnarchive();');
-            const unarchiveBefore = await metrics();
             await setup({ width, height, theme, zoom });
             await js('fixture.open()');
-            const after = await metrics();
-            assert.equal(after.hidden, true); assert.equal(after.height, 0); assert.equal(after.message, ''); assert.equal(after.disabled, false);
-            assert.equal(after.dialogWidth, before.dialogWidth); assert.equal(after.grid, before.grid);
-            for (let index = 0; index < 2; index += 1) {
-              const oldControl = before.controls[index], control = after.controls[index];
-              assert.ok(Math.abs(control.width - oldControl.width * 0.4) <= 1, JSON.stringify({ oldControl, control }));
-              assert.equal(control.height, oldControl.height); assert.equal(control.font, oldControl.font); assert.equal(control.left, oldControl.left);
-              assert.equal(control.hit, true); assert.equal(control.appearance, oldControl.appearance);
-              assert.ok(control.width - control.paddingLeft - control.paddingRight - 2 - 18 >= control.textWidth,
-                `文字与原生箭头空间不足：${JSON.stringify(control)}`);
-            }
+            const exportPicker = await metrics();
+            assert.equal(exportPicker.hidden, true); assert.equal(exportPicker.height, 0); assert.equal(exportPicker.message, ''); assert.equal(exportPicker.disabled, false);
             await screenshot(`export-${width}-${theme}-${zoom}`);
             await js('fixture.host.closeTop(); fixture.controller.preview.openUnarchive();');
-            const unarchiveAfter = await metrics();
-            assert.deepEqual(unarchiveAfter.controls, unarchiveBefore.controls);
-            assert.equal(unarchiveAfter.message, unarchiveBefore.message); assert.equal(unarchiveAfter.hidden, false); assert.ok(unarchiveAfter.height > 0);
-            evidence.measurements.push({width,height,theme,zoom,before,after,unarchiveBefore,unarchiveAfter});
+            const unarchive = await metrics();
+            assert.equal(unarchive.hidden, false); assert.ok(unarchive.height > 0);
+            // 导出结果与解归档共用同一组年月控件规格；像素按缩放取整，允许 1px 误差。
+            for (const picker of [exportPicker, unarchive]) {
+              const [year, month] = picker.controls;
+              for (const [control, expectedWidth] of [[year, 112], [month, 92]]) {
+                assert.ok(Math.abs(control.width - expectedWidth) <= 1, JSON.stringify(control));
+                assert.ok(Math.abs(control.height - 40) <= 1, JSON.stringify(control));
+                assert.equal(control.hit, true);
+                assert.ok(control.width - control.paddingLeft - control.paddingRight - 2 >= control.textWidth,
+                  `文字与下拉箭头空间不足：${JSON.stringify(control)}`);
+              }
+              assert.ok(Math.abs(month.left - year.left - year.width - 12) <= 1, JSON.stringify(picker.controls));
+              assert.ok(Math.abs(picker.labelLeft - picker.titleLeft) <= 1, '年月控件应与标题左对齐');
+            }
+            evidence.measurements.push({ width, height, theme, zoom, exportPicker, unarchive });
           });
         }
       }

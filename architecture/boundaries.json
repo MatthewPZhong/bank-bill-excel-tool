@@ -87,14 +87,6 @@
       ],
       "requiredConsumers": [
         {
-          "from": "src/backend/vcc-financial-op/review-export-plan.js",
-          "to": "src/backend/vcc-financial-op/mapped-lineage-contract.js",
-          "kind": "require",
-          "importedNames": [
-            "assertMappedLineage"
-          ]
-        },
-        {
           "from": "src/main-process/vcc-financial-op-dataset-writer.js",
           "to": "src/backend/vcc-financial-op/mapped-lineage-contract.js",
           "kind": "require",
@@ -1765,14 +1757,6 @@
           "importedNames": []
         },
         {
-          "from": "src/backend/vcc-financial-op/review-export-plan.js",
-          "to": "src/backend/xlsx/rich-workbook.js",
-          "kind": "require",
-          "importedNames": [
-            "openRichWorkbook"
-          ]
-        },
-        {
           "from": "src/backend/vcc-financial-op/system-op-importer.js",
           "to": "src/backend/xlsx/rich-workbook.js",
           "kind": "require",
@@ -2030,15 +2014,6 @@
           "to": "src/backend/xlsx/number-date.js",
           "kind": "require",
           "importedNames": []
-        },
-        {
-          "from": "src/backend/vcc-financial-op/review-export-contract.js",
-          "to": "src/backend/xlsx/number-date.js",
-          "kind": "require",
-          "importedNames": [
-            "classifyNumericOutput",
-            "decimalComparable"
-          ]
         },
         {
           "from": "src/main-process/vcc-financial-op-review-validator.js",
@@ -37874,6 +37849,1095 @@
       },
       "reason": "release/v3.2.29 在 feat/vcc-dispute-backfill 之后合入 perf/vcc-finop-import-speed：该分支从 v3.2.28 出发（头提交 29219432），仍持有 v3.2.28 的 renderer-dialog-toolbox.allowedApiFields，按该提交补登 feat/vcc-dispute-backfill 在 55aa9b0e 上的登记（from、to 相同）。原登记理由：v3.2.29 工具箱拆分流程保留：字段页关闭、保存取消或导出失败后再次点【导入文件】，先用公共确认框询问继续拆分、重新选择文件或取消，故放开 ui.createConfirmDialog；续接沿用 splitRead 通道，不新增 api 方法。",
       "designDoc": "changes/v3.2.29/feat/vcc-dispute-backfill/techdoc.md"
+    },
+    {
+      "sourceCommit": "a855b3a17e0d35e7368ff8c0e90c5a15ff5fce0e",
+      "sourcePolicyBlob": "37ff1fbbf1db1230fa86c7c6ab8d2c11e8f76148",
+      "boundaryId": "vcc-mapped-lineage",
+      "field": "requiredConsumers",
+      "from": [
+        {
+          "from": "src/backend/vcc-financial-op/review-export-plan.js",
+          "to": "src/backend/vcc-financial-op/mapped-lineage-contract.js",
+          "kind": "require",
+          "importedNames": [
+            "assertMappedLineage"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-dataset-writer.js",
+          "to": "src/backend/vcc-financial-op/mapped-lineage-contract.js",
+          "kind": "require",
+          "importedNames": [
+            "assertMappedLineage"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/row-mapper.js",
+          "to": "src/backend/vcc-financial-op/content-hash-contract.js",
+          "kind": "require",
+          "importedNames": [
+            "HASH_VERSION",
+            "PENDING_HASH_VERSION",
+            "contentHash",
+            "pendingCanonicalValues",
+            "pendingContentHash"
+          ]
+        }
+      ],
+      "to": [
+        {
+          "from": "src/main-process/vcc-financial-op-dataset-writer.js",
+          "to": "src/backend/vcc-financial-op/mapped-lineage-contract.js",
+          "kind": "require",
+          "importedNames": [
+            "assertMappedLineage"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/row-mapper.js",
+          "to": "src/backend/vcc-financial-op/content-hash-contract.js",
+          "kind": "require",
+          "importedNames": [
+            "HASH_VERSION",
+            "PENDING_HASH_VERSION",
+            "contentHash",
+            "pendingCanonicalValues",
+            "pendingContentHash"
+          ]
+        }
+      ],
+      "reason": "v3.2.30 待确认表只导出确认页，不再读取存档原件、核验并写出原表明细，review-export-plan.js / review-export-contract.js 对本边界的生产调用随附页代码一并删除；其余消费者与入口不变。",
+      "designDoc": "changes/v3.2.30/fix/vcc-finop-feedback/spec.md"
+    },
+    {
+      "sourceCommit": "a855b3a17e0d35e7368ff8c0e90c5a15ff5fce0e",
+      "sourcePolicyBlob": "37ff1fbbf1db1230fa86c7c6ab8d2c11e8f76148",
+      "boundaryId": "shared-xlsx",
+      "field": "requiredConsumers",
+      "from": [
+        {
+          "from": "src/backend/file-service/readers.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-op-calc-import/reader.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "lettersToIndex",
+            "parseRowXml",
+            "readSharedStrings"
+          ]
+        },
+        {
+          "from": "src/main-process/linked-table-stream-source.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-stream-io.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-xlsx-stream/large-split-worker.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": [
+            "collectEntrySizes"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-op-calc-import/reader.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": [
+            "assertXlsxEntriesUnderLimit"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/vcc-financial-op/review-export-plan.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/system-op-importer.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-import-plan.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-dataset-writer.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/shared-strings-provider.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStringsProvider"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/shared-strings-provider.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStringsProvider"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "WORKBOOK_RELS_ENTRY_NAME",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "WORKBOOK_RELS_ENTRY_NAME",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-xlsx-stream/multi-sheet-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStrings",
+            "locateSheets",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/system-op-importer.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeWorksheetTarget"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "BigTableImportError",
+            "WORKBOOK_ENTRY_NAME",
+            "locateSheets",
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/duplicate-inbound-match/document-statement-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "locateSheets"
+          ]
+        },
+        {
+          "from": "src/main-process/new-account/generation-core.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "locateSheets",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/main-process/recon-id-fix-service/artifact-evidence.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/xlsx/workbook-parts.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "assertExcelCellTextLength",
+            "assertExcelStXstringRawLength",
+            "decodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/review-export-contract.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "assertExcelCellTextLength"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxExcelTextError",
+            "assertExcelCellTextLength",
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "decodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/backend/xlsx/workbook-parts.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "OFFICE_RELATIONSHIP_NAMESPACES",
+            "PACKAGE_RELATIONSHIP_NAMESPACES",
+            "SPREADSHEETML_NAMESPACES",
+            "exactSaxLocalName",
+            "namespaceAllowed",
+            "normalizedSaxAttributes",
+            "saxAttributeIdentity"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "OFFICE_RELATIONSHIP_NAMESPACES",
+            "PACKAGE_RELATIONSHIP_NAMESPACES",
+            "SPREADSHEETML_NAMESPACES",
+            "namespaceAllowed",
+            "saxAttributeValue"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-writer.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "SPREADSHEETML_NAMESPACES",
+            "exactSaxLocalName",
+            "namespaceAllowed",
+            "normalizedSaxAttributes"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-records.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "BUILTIN_NUMBER_FORMATS"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/vcc-financial-op/review-export-contract.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "classifyNumericOutput",
+            "decimalComparable"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "decimalComparable"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-pass.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/csv-pass.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/main-process/toolbox-background/route-db-contract.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeCell"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "projectOutputCell"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "createSourceStyleRegistryFromOoxml"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "SourceStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/csv-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "SourceStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "createSourceStyleRegistryFromOoxml"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-background/route-db-contract.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeStaticStyle"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "OutputStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeStaticStyle",
+            "resolveColorSpec",
+            "stableSignature"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxXlsxFormatError"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxXlsxCancelledError",
+            "ToolboxXlsxFormatError",
+            "scanXlsxSheet"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "TOOLBOX_XLSX_METADATA_LIMITS",
+            "findRelationshipEntry",
+            "parseWorkbookRelationships",
+            "parseWorkbookXml",
+            "readToolboxMetadataEntryAsString"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "parseWorkbookXml"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "findRelationshipEntry",
+            "parseWorkbookRelationships",
+            "parseWorkbookXml",
+            "readToolboxMetadataEntryAsString"
+          ]
+        }
+      ],
+      "to": [
+        {
+          "from": "src/backend/file-service/readers.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-op-calc-import/reader.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "lettersToIndex",
+            "parseRowXml",
+            "readSharedStrings"
+          ]
+        },
+        {
+          "from": "src/main-process/linked-table-stream-source.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-stream-io.js",
+          "to": "src/backend/xlsx/legacy/streaming-xlsx-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "readXlsxStreamed"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-xlsx-stream/large-split-worker.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": [
+            "collectEntrySizes"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-op-calc-import/reader.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": [
+            "assertXlsxEntriesUnderLimit"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/legacy/entry-size-preflight.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/vcc-financial-op/system-op-importer.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-import-plan.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-dataset-writer.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/rich-workbook.js",
+          "kind": "require",
+          "importedNames": [
+            "openRichWorkbook"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/shared-strings-provider.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStringsProvider"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/shared-strings-provider.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStringsProvider"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "WORKBOOK_RELS_ENTRY_NAME",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "WORKBOOK_RELS_ENTRY_NAME",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-xlsx-stream/multi-sheet-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "loadSharedStrings",
+            "locateSheets",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/system-op-importer.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeWorksheetTarget"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "BigTableImportError",
+            "WORKBOOK_ENTRY_NAME",
+            "locateSheets",
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/duplicate-inbound-match/document-statement-reader.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "WORKBOOK_ENTRY_NAME",
+            "locateSheets"
+          ]
+        },
+        {
+          "from": "src/main-process/new-account/generation-core.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "locateSheets",
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/main-process/recon-id-fix-service/artifact-evidence.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries",
+            "readEntryAsString"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/zip-reader.js",
+          "kind": "require",
+          "importedNames": [
+            "openZipWithEntries"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/xlsx/workbook-parts.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "assertExcelCellTextLength",
+            "assertExcelStXstringRawLength",
+            "decodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/backend/vcc-financial-op/review-export-contract.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "assertExcelCellTextLength"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxExcelTextError",
+            "assertExcelCellTextLength",
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "decodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-writer.js",
+          "to": "src/backend/xlsx/excel-text.js",
+          "kind": "require",
+          "importedNames": [
+            "encodeExcelStXstring"
+          ]
+        },
+        {
+          "from": "src/backend/xlsx/workbook-parts.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "OFFICE_RELATIONSHIP_NAMESPACES",
+            "PACKAGE_RELATIONSHIP_NAMESPACES",
+            "SPREADSHEETML_NAMESPACES",
+            "exactSaxLocalName",
+            "namespaceAllowed",
+            "normalizedSaxAttributes",
+            "saxAttributeIdentity"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "OFFICE_RELATIONSHIP_NAMESPACES",
+            "PACKAGE_RELATIONSHIP_NAMESPACES",
+            "SPREADSHEETML_NAMESPACES",
+            "namespaceAllowed",
+            "saxAttributeValue"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-writer.js",
+          "to": "src/backend/xlsx/ooxml-namespaces.js",
+          "kind": "require",
+          "importedNames": [
+            "SPREADSHEETML_NAMESPACES",
+            "exactSaxLocalName",
+            "namespaceAllowed",
+            "normalizedSaxAttributes"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-records.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "BUILTIN_NUMBER_FORMATS"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/number-date.js",
+          "kind": "require",
+          "importedNames": [
+            "decimalComparable"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-pass.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/csv-pass.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/main-process/toolbox-background/route-db-contract.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "createToolboxCell",
+            "createToolboxRow",
+            "createToolboxSheetMeta"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeCell"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/model.js",
+          "kind": "require",
+          "importedNames": [
+            "projectOutputCell"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "createSourceStyleRegistryFromOoxml"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/biff8-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "SourceStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/csv-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "SourceStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "createSourceStyleRegistryFromOoxml"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-background/route-db-contract.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeStaticStyle"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-output-writer.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "OutputStyleRegistry"
+          ]
+        },
+        {
+          "from": "src/main-process/vcc-financial-op-review-validator.js",
+          "to": "src/backend/xlsx/style-registry.js",
+          "kind": "require",
+          "importedNames": [
+            "normalizeStaticStyle",
+            "resolveColorSpec",
+            "stableSignature"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxXlsxFormatError"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/toolbox-format/xlsx-pass.js",
+          "to": "src/backend/xlsx/xlsx-sheet-scanner.js",
+          "kind": "require",
+          "importedNames": [
+            "ToolboxXlsxCancelledError",
+            "ToolboxXlsxFormatError",
+            "scanXlsxSheet"
+          ]
+        },
+        {
+          "from": "src/main-process/template-resources/xlsx-header-reader.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "TOOLBOX_XLSX_METADATA_LIMITS",
+            "findRelationshipEntry",
+            "parseWorkbookRelationships",
+            "parseWorkbookXml",
+            "readToolboxMetadataEntryAsString"
+          ]
+        },
+        {
+          "from": "src/backend/toolbox-format/index.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": []
+        },
+        {
+          "from": "src/backend/vcc-financial-op/workbook-reader.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "parseWorkbookXml"
+          ]
+        },
+        {
+          "from": "src/main-process/toolbox-large-split-router.js",
+          "to": "src/backend/xlsx/workbook-parts.js",
+          "kind": "require",
+          "importedNames": [
+            "findRelationshipEntry",
+            "parseWorkbookRelationships",
+            "parseWorkbookXml",
+            "readToolboxMetadataEntryAsString"
+          ]
+        }
+      ],
+      "reason": "v3.2.30 待确认表只导出确认页，不再读取存档原件、核验并写出原表明细，review-export-plan.js / review-export-contract.js 对本边界的生产调用随附页代码一并删除；其余消费者与入口不变。",
+      "designDoc": "changes/v3.2.30/fix/vcc-finop-feedback/spec.md"
     }
   ]
 }

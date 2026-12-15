@@ -86,10 +86,6 @@
   color: var(--success, #207342);
 }
 
-.amazon-inbounds-message[data-tone="warning"] {
-  color: var(--warning, #946000);
-}
-
 /* 明细（文件、行号、要点）：内容多时在框内滚动，不把弹窗撑出窗口。 */
 .amazon-inbounds-detail-list {
   max-height: 240px;
@@ -108,13 +104,6 @@
 
 .amazon-inbounds-warning {
   margin: 0 0 14px;
-  padding: 10px 16px;
-  border: 1px solid var(--warning-border, #efdcad);
-  border-radius: var(--radius-md, 16px);
-  background: var(--warning-soft, #fff7e6);
-  color: var(--warning, #946000);
-  font-size: 13px;
-  line-height: 1.6;
 }
 
 .amazon-inbounds-input {
@@ -149,8 +138,11 @@
 }
 
 /* —— 置入汇率 / 请确认汇率 —— */
+.amazon-inbounds-fx-note {
+  margin: 0 0 16px;
+}
+
 .amazon-inbounds-fx-summary,
-.amazon-inbounds-fx-note,
 .amazon-inbounds-view-note {
   margin: 0 0 16px;
   color: var(--muted, #5f6368);

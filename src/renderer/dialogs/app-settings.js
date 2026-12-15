@@ -487,7 +487,7 @@ function createAppUpdateSettingsDialog(options = {}) {
               </div>
               <progress class="app-update-progress" data-role="download-progress" max="100" value="0" aria-label="更新下载进度" hidden></progress>
             </div>
-            <p class="app-update-settings-note" data-role="update-note"></p>
+            <p class="app-update-settings-note notice-box" data-role="update-note"></p>
           </div>
         </section>
 
@@ -1830,10 +1830,11 @@ function createAppUpdateSettingsDialog(options = {}) {
           let feedback = confirmOverlay.querySelector('[data-role="archive-delete-error"]');
           if (!feedback) {
             feedback = document.createElement('div');
-            feedback.className = 'archive-delete-confirm-error';
+            feedback.className = 'archive-delete-confirm-error notice-box';
+            feedback.dataset.tone = 'error';
             feedback.dataset.role = 'archive-delete-error';
             feedback.setAttribute('role', 'alert');
-            confirmOverlay.querySelector('.alert-body')?.appendChild(feedback);
+            confirmOverlay.querySelector('.alert-message')?.appendChild(feedback);
           }
           feedback.textContent = `永久删除失败：${archiveCenterErrorText(error, '未知错误')}`;
           deleteBusy = false;
