@@ -73,8 +73,31 @@ test('通道匹配到其他账期的拒付时，那份拒付原件也在待确�
   assert.ok(july.knownInputPaths.includes(june.knownInputPaths[0]) && july.knownInputHashes.includes(june.knownInputHashes[0]));
   assert.equal(july.knownInputHashes.length, 2);
   env.db.prepare('UPDATE vcc_fin_op_import_sources SET archive_artifact_id=NULL,bound_at=NULL').run();
-  assert.deepEqual(listKnownInputs(env.db, '2026-07'), { knownInputPaths: [], knownInputHashes: july.knownInputHashes });
+  const unbound = listKnownInputs(env.db, '2026-07');
+  assert.deepEqual([...unbound.knownInputHashes].sort(), [...july.knownInputHashes].sort(), '存档关系丢失仍有指纹');
   assert.deepEqual(listKnownInputs(env.db, MONTH).knownInputHashes, june.knownInputHashes, '6 月不受 7 月影响');
+});
+
+test('旧版升级后没有来源记录的导入，从存档批次找回全部候选原件用于防覆盖', async (t) => {
+  for (const link of ['task', 'anchor']) {
+    const env = environment(t);
+    await importSheets(env, [dispute([disputeRow()]), channel([channelRow()])]);
+    const before = listKnownInputs(env.db, MONTH);
+    assert.deepEqual([before.knownInputPaths.length, before.knownInputHashes.length], [1, 1]);
+    // 与存储升级时“同名多份、无法唯一绑定”的结果一致：来源记录为零，事实行的来源为空。
+    env.db.exec('PRAGMA foreign_keys=OFF; UPDATE vcc_fin_op_effective_rows SET import_source_id=NULL; DELETE FROM vcc_fin_op_import_sources');
+    if (link === 'anchor') {
+      const batchId = env.db.prepare('SELECT id FROM archive_batches').get().id;
+      env.db.prepare("UPDATE archive_batches SET task_run_id='历史任务'").run();
+      assert.deepEqual(listKnownInputs(env.db, MONTH), { knownInputPaths: [], knownInputHashes: [] });
+      const insert = env.db.prepare(`INSERT OR REPLACE INTO archive_flow_anchors
+        (module_id,identity_type,identity_value,parent_run_id,source_batch_id,created_at,updated_at)
+        VALUES ('vcc-financial-op','vcc-financial-op-import-record',?,'历史任务',?,'','')`);
+      for (const { id } of env.db.prepare('SELECT id FROM vcc_fin_op_import_records').all()) insert.run(String(id), batchId);
+    }
+    assert.deepEqual(listKnownInputs(env.db, MONTH), before, link);
+    assert.deepEqual(listKnownInputs(env.db, '2026-08'), { knownInputPaths: [], knownInputHashes: [] });
+  }
 });
 
 test('全部重复的账期没有自有行，也能单独删除其导入登记', async (t) => {

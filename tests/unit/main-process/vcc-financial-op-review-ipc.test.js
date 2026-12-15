@@ -116,7 +116,12 @@ test('拒绝原始输入、受管目录和任意 renderer 输出路径', async (
   const before = fs.readFileSync(renamed);
   s.state.choose = () => ({ filePath: renamed });
   assert.equal((await s.handler()).code, 'vcc-review-target-protected');
+  // 旧版升级后连来源记录都没有：仍从存档批次取得指纹拦下。
+  f.db.exec('PRAGMA foreign_keys=OFF; UPDATE vcc_fin_op_effective_rows SET import_source_id=NULL; DELETE FROM vcc_fin_op_import_sources; PRAGMA foreign_keys=ON');
+  assert.equal((await s.handler()).code, 'vcc-review-target-protected');
   assert.deepEqual(fs.readFileSync(renamed), before);
+  s.state.choose = () => ({ filePath: s.output });
+  assert.equal((await s.handler()).status, 'success');
 });
 
 test('取消后的清理失败必须显示错误与残留路径，不能返回已取消掩盖残留文件', async (t) => {

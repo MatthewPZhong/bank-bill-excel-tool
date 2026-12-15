@@ -172,7 +172,8 @@
   text-wrap: pretty;
 }
 
-.vcc-fin-op-summary-line {
+.vcc-fin-op-summary-line,
+.vcc-fin-op-loading-dialog .vcc-fin-op-message:not([data-tone]) {
   color: var(--muted, #4c535d);
 }
 

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { captureTarget, publishReviewFile } = require('../../../src/main-process/vcc-financial-op-review-target');
+const { assertTargetAllowed, captureTarget, publishReviewFile } = require('../../../src/main-process/vcc-financial-op-review-target');
 const { hashClosedFile } = require('../../../src/main-process/vcc-financial-op-output/file-evidence');
 
 async function fixture(t) {
@@ -64,4 +64,32 @@ test('最后 freshness 检查与 rename 不让出微任务；异步检查、候�
     }
     await Promise.resolve();
   }
+});
+
+test('原件所在目录没有权限或已变成文件时，不挡无关的保存位置，同一路径仍拒绝', async (t) => {
+  const f = await fixture(t);
+  const blocked = path.join(f.directory, '共享目录'); fs.writeFileSync(blocked, '原目录位置现在是文件');
+  const other = path.join(f.directory, '新文件.xlsx');
+  const realpath = fs.realpathSync;
+  for (const code of ['ENOTDIR', 'EACCES', 'EPERM', 'ETIMEDOUT', 'UNKNOWN']) {
+    const denied = path.join(f.directory, `断开-${code}`);
+    const mocked = t.mock.method(fs, 'realpathSync', (value, ...rest) => {
+      if (String(value).startsWith(denied)) throw Object.assign(new Error(`injected ${code}`), { code });
+      return realpath(value, ...rest);
+    });
+    const knownInputPaths = [path.join(blocked, '拒付.xlsx'), path.join(denied, '拒付.xlsx')];
+    assert.doesNotThrow(() => assertTargetAllowed(other, { knownInputPaths }), code);
+    assert.doesNotThrow(() => assertTargetAllowed(f.target, { knownInputPaths }), code);
+    // 其中一份解析不了，不影响其余原件的检查。
+    assert.throws(() => assertTargetAllowed(f.target, { knownInputPaths: [...knownInputPaths, f.target] }), { code: 'vcc-review-target-protected' });
+    mocked.mock.restore();
+  }
+  // 目标能解析、核对原件时才失败（如核对期间断开）：按字面路径仍能认出同一份文件。
+  const stat = fs.lstatSync;
+  const alias = path.join(f.directory, '用户文件.XLSX');
+  t.mock.method(fs, 'lstatSync', (value, ...rest) => {
+    if (String(value) === alias) throw Object.assign(new Error('injected'), { code: 'EACCES' });
+    return stat(value, ...rest);
+  });
+  assert.throws(() => assertTargetAllowed(f.target, { knownInputPaths: [alias] }), { code: 'vcc-review-target-protected' });
 });

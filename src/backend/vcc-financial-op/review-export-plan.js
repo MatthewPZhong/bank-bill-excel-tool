@@ -11,22 +11,36 @@ const { assertReviewFresh, reviewError } = require('./review-export-contract');
 const MAX_SHEET_ROWS = 1048576;
 function safePoint(signal) { if (signal?.aborted) throw signal.reason || reviewError('vcc-review-cancelled', '已取消导出'); }
 
-// 该月结果用到的原始输入，导出时不能覆盖：本月导入的文件，以及本月通道明细匹配到的、其他账期导入的拒付明细。
-// 存档关系丢失或原件被移动、改名后按路径认不出来，所以同时给出导入时记下的内容指纹。
+// 该月结果用到的原始输入，导出时不能覆盖。宁可多拦，来源有三处：
+//   1. 本月导入记录的来源文件；
+//   2. 本月通道明细匹配到的、其他账期导入的拒付明细；
+//   3. 本月导入记录所在存档批次的全部输入原件——旧版数据升级时，同名多份或存档副本校验不过的记录没有建立来源记录，
+//      只能从存档批次找到候选原件。这里只用来防覆盖，不据此补绑定。
+// 原件被移动、改名后按路径认不出来，所以同时给出导入时记下的内容指纹。
 function listKnownInputs(db, targetMonth) {
   const rows = db.prepare(`
-    WITH used(id) AS (
-      SELECT s.id FROM vcc_fin_op_import_sources s
-      JOIN vcc_fin_op_import_records r ON r.id=s.import_record_id WHERE r.target_month=?
+    WITH records(id, batch_id) AS (
+      SELECT id, batch_id FROM vcc_fin_op_import_records WHERE target_month=?
+    ), used(id) AS (
+      SELECT s.id FROM records r JOIN vcc_fin_op_import_sources s ON s.import_record_id=r.id
       UNION
       SELECT d.import_source_id FROM vcc_fin_op_channel_dispute_matches m
       JOIN vcc_fin_op_dispute_rows d ON d.id=m.dispute_row_id WHERE m.target_month=?
+    ), batches(id) AS (
+      SELECT f.source_batch_id FROM records r JOIN archive_flow_anchors f ON f.module_id='vcc-financial-op'
+        AND f.identity_type='vcc-financial-op-import-record' AND f.identity_value=CAST(r.id AS TEXT)
+      UNION
+      SELECT b.id FROM records r JOIN archive_batches b ON b.module_id='vcc-financial-op' AND b.task_run_id=r.batch_id
     )
-    SELECT s.source_sha256, a.source_path FROM used
+    SELECT s.source_sha256 AS sha256, a.source_path FROM used
     JOIN vcc_fin_op_import_sources s ON s.id=used.id
-    LEFT JOIN archive_artifacts a ON a.id=s.archive_artifact_id`).all(targetMonth, targetMonth);
-  return { knownInputPaths: [...new Set(rows.map((row) => row.source_path).filter(Boolean))],
-    knownInputHashes: [...new Set(rows.map((row) => row.source_sha256))] };
+    LEFT JOIN archive_artifacts a ON a.id=s.archive_artifact_id
+    UNION
+    SELECT blob.sha256, a.source_path FROM batches
+    JOIN archive_artifacts a ON a.batch_id=batches.id AND a.direction='input'
+    LEFT JOIN archive_blobs blob ON blob.id=a.blob_id`).all(targetMonth, targetMonth);
+  const distinct = (key) => [...new Set(rows.map((row) => row[key]).filter(Boolean))];
+  return { knownInputPaths: distinct('source_path'), knownInputHashes: distinct('sha256') };
 }
 
 // 在一个只读快照里做全量检查并取出确认页，写成任务私有的清单文件；写出和回读校验都以这份清单为准。
