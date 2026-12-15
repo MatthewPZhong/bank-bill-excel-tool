@@ -355,6 +355,9 @@
             return;
           }
           const version = ++checkVersion;
+          // 重新检查时先作废上一次的结论，只有这一次成功才能运行。
+          ready = null;
+          confirmButton.disabled = true;
           checkButton.disabled = true;
           preflight.innerHTML = '<p class="biz-op-check-note">正在检查…</p>';
           let check;

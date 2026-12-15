@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { Worker } = require('node:worker_threads');
 const ExcelJS = require('exceljs');
 const { ensureBizOpCheckSupport } = require('../../../src/backend/database/migrations');
 const { createBizOpCheckRepository } = require('../../../src/backend/database/biz-op-check-repository');
@@ -45,8 +46,8 @@ async function setup(t) {
   const db = new DatabaseSync(':memory:');
   ensureBizOpCheckSupport(db);
   const logs = [];
-  const make = () => createBizOpCheckService({ catalog: createBizOpCheckRepository(db), userDataDir: path.join(dir, 'user'),
-    storageRoot: () => path.join(dir, 'docs'), log: (entry) => logs.push(entry) });
+  const make = (overrides = {}) => createBizOpCheckService({ catalog: createBizOpCheckRepository(db), userDataDir: path.join(dir, 'user'),
+    storageRoot: () => path.join(dir, 'docs'), log: (entry) => logs.push(entry), ...overrides });
   const files = path.join(dir, 'files');
   fs.mkdirSync(files);
   const file = (name) => path.join(files, name);
@@ -96,7 +97,7 @@ test('导入 → 运行 → 导出：差异表与完整结果按 19 列写出，
 });
 
 test('同一原件不重复导入；按（类型，日期，BU）替换，其他 BU 保留；输入变了的结果标出，相同输入沿用结果', async (t) => {
-  const { make, file, root } = await setup(t);
+  const { make, file, root, dir } = await setup(t);
   const service = make();
   const inputs = await writeBaseInputs(file);
   await service.importFiles({ filePaths: inputs });
@@ -119,6 +120,14 @@ test('同一原件不重复导入；按（类型，日期，BU）替换，其他
   const results = service.getState().results;
   assert.equal(results.find((item) => item.id === first.result.id).stale, true);
   assert.equal(service.resolveExport({ resultId: first.result.id, mode: 'full' }).stale, true);
+  // 另存为之后、真正导出前也复核：没带 confirmStale 不写文件。
+  const target = path.join(dir, 'stale.xlsx');
+  assert.deepEqual(await service.exportResult({ resultId: first.result.id, mode: 'full', targetPath: target }),
+    { status: 'confirm-stale', version: first.result.version });
+  assert.equal(fs.existsSync(target), false);
+  assert.equal((await service.exportResult({ resultId: first.result.id, mode: 'full', targetPath: target, confirmStale: true })).status, 'success');
+  // 模板用户版本与内置 28 列相同：同一原件仍是同一份数据。
+  assert.equal((await make({ resolveFlowHeaders: async () => [...FLOW_HEADERS] }).importFiles({ filePaths: [inputs[2]] })).status, 'unchanged');
   const second = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
   assert.deepEqual([second.status, second.result.version, second.result.stale, second.result.buCount], ['success', 2, false, 2]);
 });
@@ -165,8 +174,40 @@ test('删除数据不删结果；结果单独删除；启动时清理孤儿文�
   assert.equal(fs.existsSync(path.join(datasets, 'orphan.sqlite')), false);
   assert.equal(data.op.length + data.flow.length, 2);
   assert.ok(logs.some((entry) => entry.level === 'warning' && /文件已丢失/.test(entry.message)));
+  assert.ok(logs.every((entry) => Array.isArray(entry.details) && entry.details.every((line) => typeof line === 'string')), '日志明细为字符串数组');
 
   await restarted.deleteData({ resultIds: [ran.result.id] });
   assert.deepEqual(restarted.getState().results, []);
   assert.deepEqual(fs.readdirSync(path.join(root, 'results')), []);
+});
+
+test('取消导入：后台线程收尾时、读取流水模板期间点取消都不提交；失败原因很长时截短仍出报告', async (t) => {
+  const { make, file, root } = await setup(t);
+  const inputs = await writeBaseInputs(file);
+  let service = null;
+  const workerFactory = (filename, options) => {
+    const worker = new Worker(filename, options);
+    worker.on('message', (message) => { if (message.type === 'done') service.cancel(); });
+    return worker;
+  };
+  service = make({ workerFactory });
+  assert.equal((await service.importFiles({ filePaths: inputs })).status, 'cancelled');
+  assert.deepEqual(service.listData().op, []);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'datasets')), []);
+
+  let release = null;
+  const slow = make({ resolveFlowHeaders: () => new Promise((resolve) => { release = resolve; }) });
+  const pending = slow.importFiles({ filePaths: inputs });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slow.cancel().status, 'success');
+  release(null);
+  assert.equal((await pending).status, 'cancelled');
+  assert.deepEqual(slow.listData().flow, []);
+  assert.equal(slow.cancel().status, 'idle');
+
+  const long = await writeSheet(file('op-long.xlsx'), OP_HEADERS, [opRow('2026-08-08', 'BU-A', '001', `${'9'.repeat(20000)}x`)]);
+  const rejected = await make().importFiles({ filePaths: [long] });
+  assert.equal(rejected.status, 'rejected');
+  const report = await readSheet(rejected.reportPath, 4);
+  assert.ok(report.rows[1][3].length < 2100, String(report.rows[1][3].length));
 });

@@ -180,7 +180,9 @@ async function run() {
       assert.deepEqual([replaced.status, replaced.replaced, replaced.imported.length], ['success', 1, 1]);
       assert.equal(service.listData().op.length, 4, '同日其他 BU 的 OP 保留');
       assert.equal(service.resolveExport({ resultId: firstResult.id, mode: 'diff' }).stale, true);
-      const oldExport = await service.exportResult({ resultId: firstResult.id, mode: 'diff', targetPath: path.join(outputs, 'v1-again.xlsx') });
+      const unconfirmed = await service.exportResult({ resultId: firstResult.id, mode: 'diff', targetPath: path.join(outputs, 'v1-again.xlsx') });
+      assert.equal(unconfirmed.status, 'confirm-stale', '未确认时不导出');
+      const oldExport = await service.exportResult({ resultId: firstResult.id, mode: 'diff', targetPath: path.join(outputs, 'v1-again.xlsx'), confirmStale: true });
       assert.equal(oldExport.rows, 2, '旧结果是独立快照');
       const rerun = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
       assert.deepEqual([rerun.status, rerun.result.version, rerun.result.diffRows, rerun.result.stale], ['success', 2, 1, false]);

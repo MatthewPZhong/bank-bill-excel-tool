@@ -24,7 +24,7 @@
     },
     {
       "file": "src/main-process/biz-op-check/service.js",
-      "line": 67,
+      "line": 72,
       "carrier": "new Worker(WORKER_PATH, options)"
     },
     {

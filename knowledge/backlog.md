@@ -20,6 +20,16 @@
 
 ## 未实施
 
+### B300（P3 · 已知问题）业务OP校验 Codex 审查第 1 轮未修的三项：导出转义组合边界、远期日期逐日展开、启动清理延后
+
+- **来源**：2026-12-15 `feat/biz-op-check`（v3.2.30 暂定）Codex 审查第 1 轮，[TechDoc](../changes/v3.2.30/feat/biz-op-check/techdoc.md) §9.2
+- **影响**：
+  - 导出文本：`src/main-process/biz-op-check/export-task.js` 用共享的 `encodeExcelStXstring`。原值同时含字面 `_xHHHH` 与紧跟的控制字符（如 `K_x0041` 加回车加 `Z`）时，读回会把前半段解成字符，账户号与核对用的不一致（⚠️ 资金红线，需人工复核）。真实账户号不含控制字符，导入也已拒绝空字符。问题在共享的 `src/backend/xlsx/excel-text.js`（`encodeExcelStXstring` 只在 `_xHHHH_` 时转义开头下划线），VCC财务OP、工具箱、Amazon Inbounds、跨表回填等 8 处写出同样受影响，应在共享层修；`src/main-process/exceljs-writer.js` 的 `encodeDecodedExcelJsCellText` 已处理这种组合，可作参照
+  - 远期日期：导入日期为 9999 年等远期占位的 OP 并选作区间端点时，运行前检查与运行会逐日展开数百万天，主进程和界面可能长时间无响应
+  - 启动清理：`initialize()` 在首次访问模块时执行，不在应用启动阶段；只读 IPC 首次调用时可能删孤儿文件。只影响磁盘占用的时机
+- **关闭条件**：导出文本改用能处理组合边界的编码并补回读用例；区间跨度设上限或缺失日期按段聚合；清理挪到应用初始化阶段
+- **目标版本**：未定
+
 ### B299（P3 · 改进）业务OP校验导入替换已有数据时，提示只写「替换 N 份」，不写被替换的日期、BU 与新旧行数
 
 - **来源**：2026-12-15 `feat/biz-op-check`（v3.2.30 暂定）对账专项审查；用户当天决定暂不做

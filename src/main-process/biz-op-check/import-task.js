@@ -11,12 +11,27 @@ const { detectHeader, createRowReader } = require('../../backend/biz-op-check/ro
 const { DecimalSum } = require('../../backend/biz-op-check/decimal');
 const { compareUtf8 } = require('../../backend/biz-op-check/compute');
 const { DDL, createFile, writeMeta, fsyncFile } = require('../../backend/biz-op-check/files');
+const { FLOW_HEADERS } = require('../../backend/biz-op-check/definitions');
 
 const MIB = 1024 * 1024;
 const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192 });
 const COMMIT_EVERY = 20000;
 const REPORT_LIMIT = 10000;
 const RULE_VERSION = 'biz-op-check-v1';
+const MESSAGE_LIMIT = 2000;
+
+// 失败原因可能带着很长的原值；报告单元格有 32,767 字符上限，每条截到 MESSAGE_LIMIT，不拆开代理对。
+function clip(message) {
+  const text = String(message);
+  if (text.length <= MESSAGE_LIMIT) return text;
+  const end = /[\uD800-\uDBFF]/.test(text[MESSAGE_LIMIT - 1]) ? MESSAGE_LIMIT - 1 : MESSAGE_LIMIT;
+  return `${text.slice(0, end)}…（共 ${text.length} 字）`;
+}
+// 模板用户版本的表头与内置 28 列完全相同时按内置版本处理，同一原件的来源摘要不因此改变。
+function effectiveFlowHeaders(headers) {
+  if (!Array.isArray(headers) || !headers.length) return null;
+  return headers.length === FLOW_HEADERS.length && headers.every((header, index) => header === FLOW_HEADERS[index]) ? null : headers;
+}
 
 async function sha256File(filePath, checkCancel) {
   const hash = createHash('sha256');
@@ -38,7 +53,8 @@ function openStaging(filePath) {
 
 // files：[{ path, name }]；flowHeaders：流水模板当前用户版本表头（内置版本为 null）；
 // existingDigests：{ 'kind|date|buKey': sourceDigest }，来源完全相同的分组不重新生成（保持原数据 id 不变）。
-async function runImport({ files, flowHeaders = null, stagingDir, existingDigests = {} }, { checkCancel, progress = () => {} }) {
+async function runImport({ files, flowHeaders: requestedHeaders = null, stagingDir, existingDigests = {} }, { checkCancel, progress = () => {} }) {
+  const flowHeaders = effectiveFlowHeaders(requestedHeaders);
   const staging = openStaging(path.join(stagingDir, 'import.sqlite'));
   const insertOp = staging.prepare(`INSERT INTO op_raw (file_index, data_date, bu_key, bu_display, account, currency, entity,
     customer_no, account_type, end_balance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -47,7 +63,7 @@ async function runImport({ files, flowHeaders = null, stagingDir, existingDigest
   const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
   const errors = [];
   let errorCount = 0;
-  const addError = (entry) => { errorCount += 1; if (errors.length < REPORT_LIMIT) errors.push(entry); };
+  const addError = (entry) => { errorCount += 1; if (errors.length < REPORT_LIMIT) errors.push({ ...entry, message: clip(entry.message) }); };
   const summaries = [];
   try {
     staging.exec('BEGIN');
@@ -88,7 +104,10 @@ async function runImport({ files, flowHeaders = null, stagingDir, existingDigest
           }
           if (++pending >= COMMIT_EVERY) { staging.exec('COMMIT; BEGIN'); pending = 0; }
         });
-        if (!reader) addError({ file: file.name, row: null, kind: null, message: '文件是空的，没有表头' });
+        // 摘要与读到的内容须是同一份文件：读取期间文件被替换（如另存、同步）时整批不导入。
+        if (await sha256File(file.path, checkCancel) !== summary.sha256) {
+          addError({ file: file.name, row: null, kind: summary.kind, message: '文件在导入过程中被修改，请确认后重新导入' });
+        } else if (!reader) addError({ file: file.name, row: null, kind: null, message: '文件是空的，没有表头' });
         else if (!summary.rows) addError({ file: file.name, row: null, kind: summary.kind, message: '文件没有数据行' });
       } catch (error) {
         if (error && error.code === 'BIZOP_CANCELLED') throw error;
@@ -102,6 +121,7 @@ async function runImport({ files, flowHeaders = null, stagingDir, existingDigest
     if (errorCount) return { status: 'rejected', errorCount, errors, files: summaries };
     progress({ phase: 'building' });
     const groups = buildGroups(staging, { files: summaries, flowHeaders, existingDigests, stagingDir, checkCancel });
+    checkCancel();
     return { status: 'success', files: summaries, groups };
   } finally {
     staging.close();
@@ -133,7 +153,7 @@ function buildGroups(staging, { files, flowHeaders, existingDigests, stagingDir,
       }
       const fileName = `${randomUUID()}.sqlite`;
       const filePath = path.join(stagingDir, fileName);
-      entry.keyCount = kind === 'OP' ? writeOpDataset(staging, filePath, entry) : writeFlowDataset(staging, filePath, entry);
+      entry.keyCount = kind === 'OP' ? writeOpDataset(staging, filePath, entry, checkCancel) : writeFlowDataset(staging, filePath, entry, checkCancel);
       fsyncFile(filePath);
       groups.push({ ...entry, fileName });
     }
@@ -148,7 +168,7 @@ function attachDataset(staging, filePath) {
 }
 function detachDataset(staging) { staging.exec('COMMIT; DETACH DATABASE ds'); }
 
-function writeOpDataset(staging, filePath, entry) {
+function writeOpDataset(staging, filePath, entry, checkCancel) {
   attachDataset(staging, filePath);
   try {
     staging.exec(`${DDL.meta('ds')}; ${DDL.OP('ds')}`);
@@ -156,6 +176,7 @@ function writeOpDataset(staging, filePath, entry) {
     staging.prepare(`INSERT INTO ds.op_rows SELECT account, currency, seq, bu_display, entity, customer_no, account_type, end_balance
       FROM op_raw WHERE data_date = ? AND bu_key = ? ORDER BY account, currency, seq`).run(entry.dataDate, entry.buKey);
     const { keys } = staging.prepare('SELECT COUNT(*) AS keys FROM (SELECT 1 FROM ds.op_rows GROUP BY account, currency)').get();
+    checkCancel();
     detachDataset(staging);
     return keys;
   } catch (error) {
@@ -166,7 +187,7 @@ function writeOpDataset(staging, filePath, entry) {
 }
 
 // 流水按键汇总当日入、出合计（精确十进制），BU 显示值取 UTF-8 字节序最小的一个（同 SQLite MIN）。
-function writeFlowDataset(staging, filePath, entry) {
+function writeFlowDataset(staging, filePath, entry, checkCancel) {
   attachDataset(staging, filePath);
   try {
     staging.exec(`${DDL.meta('ds')}; ${DDL.FLOW('ds')}`);
@@ -174,6 +195,7 @@ function writeFlowDataset(staging, filePath, entry) {
     const insert = staging.prepare('INSERT INTO ds.flow_sums VALUES (?, ?, ?, ?, ?, ?)');
     let current = null;
     let keys = 0;
+    let scanned = 0;
     const flush = () => {
       if (!current) return;
       insert.run(current.account, current.currency, current.bu, current.incoming.toString(), current.outgoing.toString(), current.rows);
@@ -188,8 +210,10 @@ function writeFlowDataset(staging, filePath, entry) {
       } else if (compareUtf8(row.bu, current.bu) < 0) current.bu = row.bu;
       (row.direction === '入' ? current.incoming : current.outgoing).add(row.amount);
       current.rows += 1;
+      if (++scanned % 1024 === 0) checkCancel();
     }
     flush();
+    checkCancel();
     detachDataset(staging);
     return keys;
   } catch (error) {

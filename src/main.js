@@ -6783,7 +6783,7 @@ function registerBizOpCheckHandlers() {
       filters: [{ name: 'Excel', extensions: ['xlsx'] }]
     });
     if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
-    return service.exportResult({ ...request, targetPath: choice.filePath });
+    return service.exportResult({ ...request, targetPath: choice.filePath, confirmStale: payload && payload.confirmStale === true });
   });
   supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
     datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds

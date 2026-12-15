@@ -37,7 +37,9 @@ function amountText(cell) {
 function dateText(cell) {
   if (!cell) reject('日期不能为空');
   if (cell.cellType === 'number') {
-    if (!classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike) reject('数值日期必须有明确日期格式，不能猜测普通数字');
+    // 只认带日期部分的格式：纯时间（hh:mm）与累计时长（[h]:mm:ss）不是账单日期。
+    const { kind } = classifyExcelNumberFormat(cell.sourceFormat || 'General');
+    if (kind !== 'date' && kind !== 'datetime') reject('数值日期必须有明确日期格式，不能猜测普通数字或时间');
     const token = canonicalizeDecimal(cell.rawLexicalValue);
     if (!/^\d{1,7}(?:\.\d+)?$/.test(token)) reject('Excel 日期序号无效');
     const day = Number(token.split('.')[0]);
@@ -62,6 +64,8 @@ function structuralErrors(cells, width) {
   for (const cell of cells) {
     if (cell.hasFormula) errors.push(`第 ${cell.columnIndex + 1} 列含公式，请提供原始值`);
     if (cell.cellType === 'error') errors.push(`第 ${cell.columnIndex + 1} 列含 Excel 错误值`);
+    // 空字符存进 SQLite 后读回会在该处截断，不同的账户、BU 可能被当成同一个。
+    else if (cellText(cell).includes('\u0000')) errors.push(`第 ${cell.columnIndex + 1} 列含空字符（U+0000），请删除后再导入`);
     if (cell.columnIndex >= width && (cell.hasFormula || cellText(cell) !== '')) errors.push(`第 ${cell.columnIndex + 1} 列超出原表模板`);
   }
   return errors;

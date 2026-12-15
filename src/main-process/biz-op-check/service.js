@@ -62,13 +62,19 @@ function defaultFileName(result, mode) {
   return `业务OP校验${mode === 'full' ? '结果原表' : '结果表'}_${result.startDate}~${end}_v${result.version}.xlsx`;
 }
 
+// 正式日志的 details 是字符串数组；这里把统计对象写成「键=值」。
+function detailLines(details) {
+  return Array.isArray(details) ? details : Object.entries(details || {}).map(([key, value]) => `${key}=${value}`);
+}
+
 function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlowHeaders = async () => null,
-  log = () => {}, now = () => new Date(),
+  log: writeLog = () => {}, now = () => new Date(),
   workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options)) }) {
   const root = path.join(userDataDir, 'run-data', 'biz-op-check');
   const dirs = { datasets: path.join(root, 'datasets'), results: path.join(root, 'results'), staging: path.join(root, 'staging') };
   let active = null;
   let initialized = false;
+  const log = (entry) => writeLog({ ...entry, details: detailLines(entry.details) });
 
   const resolveRel = (rel) => {
     if (!REL_PATH.test(rel)) throw Object.assign(new Error('数据文件路径无效'), { code: 'BIZOP_DATA_FILE_INVALID' });
@@ -86,7 +92,17 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
     for (const sub of ['datasets', 'results']) {
       for (const name of fs.readdirSync(dirs[sub])) if (!known.has(`${sub}/${name}`)) removeQuietly(path.join(dirs[sub], name));
     }
-    const lost = entries.filter((entry) => !REL_PATH.test(entry.fileRelPath) || !fs.existsSync(resolveRel(entry.fileRelPath)));
+    // 只有确实不存在（ENOENT）的才算丢失；暂时读不到（权限、IO 异常）的保留目录行，记警告。
+    const lost = [];
+    let unreadable = 0;
+    for (const entry of entries) {
+      if (!REL_PATH.test(entry.fileRelPath)) { lost.push(entry); continue; }
+      try { fs.statSync(resolveRel(entry.fileRelPath)); } catch (error) {
+        if (error && error.code === 'ENOENT') lost.push(entry);
+        else unreadable += 1;
+      }
+    }
+    if (unreadable) log({ level: 'warning', message: `${MODULE_NAME}：${unreadable} 份数据或结果的文件暂时无法读取，已保留` });
     if (lost.length) {
       catalog.removeEntries({ datasetIds: lost.filter((entry) => entry.kind === 'dataset').map((entry) => entry.id),
         resultIds: lost.filter((entry) => entry.kind === 'result').map((entry) => entry.id) });
@@ -99,7 +115,7 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
   // 同一时间只做一件事；task 内的异常转成 { status: 'error' }。
   async function exclusive(kind, work) {
     if (active) return { status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` };
-    active = { kind, cancel: null };
+    active = { kind, cancel: null, cancelRequested: false };
     try {
       initialize();
       return await work();
@@ -114,6 +130,7 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
   function runWorker(task, payload) {
     const cancelBuffer = new SharedArrayBuffer(4);
     active.cancel = () => Atomics.store(new Int32Array(cancelBuffer), 0, 1);
+    if (active.cancelRequested) active.cancel();
     return new Promise((resolve, reject) => {
       let outcome = null;
       const worker = workerFactory(WORKER_PATH, { workerData: { task, payload, cancelBuffer },
@@ -133,7 +150,12 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
   async function withStaging(work) {
     const dir = path.join(dirs.staging, randomUUID());
     fs.mkdirSync(dir, { recursive: true });
-    try { return await work(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    try { return await work(dir); } finally {
+      // 清理失败不改变已提交的结果；剩下的留到下次启动清空 staging。
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_error) {
+        log({ level: 'warning', message: `${MODULE_NAME}：临时目录清理失败，下次启动时清理` });
+      }
+    }
   }
 
   function resultView(result, datasets) {
@@ -176,6 +198,8 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
       const reportPath = path.join(storageRoot(), 'error-reports', localDate(stamp),
         `${MODULE_NAME}失败报告_${compact(localDate(stamp))}_${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}.xlsx`);
       const outcome = await runWorker('import', { files, flowHeaders, stagingDir, existingDigests, reportPath });
+      // 后台线程收尾时点了取消：不提交。此后到返回都是同步执行，取消不会再插进来。
+      if (active.cancelRequested) return { status: 'cancelled', message: '已取消导入，本次未导入任何数据' };
       if (outcome.status === 'rejected') {
         log({ level: 'warning', message: `${MODULE_NAME}：导入未通过校验，整批未导入`, details: { files: files.length, errors: outcome.errorCount } });
         return { status: 'rejected', errorCount: outcome.errorCount, errors: outcome.errors, reportPath: outcome.reportPath,
@@ -268,10 +292,12 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
     return { status: 'success', stale: view.stale, version: result.version, defaultFileName: defaultFileName(result, mode) };
   }
 
-  function exportResult({ resultId, mode, targetPath }) {
+  function exportResult({ resultId, mode, targetPath, confirmStale = false }) {
     return exclusive('export', async () => {
       const result = catalog.getResult(Number(resultId));
       if (!result) return { status: 'error', message: '结果不存在或已删除' };
+      // 另存为对话框打开期间数据可能已变：拿到执行权后再看一次，变了就先请用户确认。
+      if (!confirmStale && resultView(result, catalog.listDatasets()).stale) return { status: 'confirm-stale', version: result.version };
       const started = Date.now();
       const outcome = await runWorker('export', { resultPath: resolveRel(result.fileRelPath), targetPath, mode,
         startDate: result.startDate, endDate: result.endDate, sheetName: `${compact(result.startDate)} VS ${compact(result.endDate)}` });
@@ -294,9 +320,12 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
     });
   }
 
+  // 只有导入可以取消。从受理导入起就记下取消，后台线程启动时立即带上。
   function cancel() {
-    if (active && active.cancel) { active.cancel(); return { status: 'success' }; }
-    return { status: 'idle' };
+    if (!active || active.kind !== 'import') return { status: 'idle' };
+    active.cancelRequested = true;
+    if (active.cancel) active.cancel();
+    return { status: 'success' };
   }
 
   return Object.freeze({ getState, listData, importFiles, preflightRun, run, resolveExport, exportResult, deleteData, cancel });
