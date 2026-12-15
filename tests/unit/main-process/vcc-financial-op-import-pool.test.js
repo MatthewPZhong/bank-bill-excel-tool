@@ -174,8 +174,15 @@ test('用户取消时全部通知，等线程退出后报“已取消”，不�
 
 test('取消后迟迟不退出的线程到时直接结束', async () => {
   const f = fixture(['甲.xlsx'], 1, { cancelGraceMs: 10 });
-  f.pool.cancel();
-  await f.settled;
+  // 宽限计时器不占事件循环，真实线程退出前会一直占着。假线程不占，这里自己占住：
+  //   否则 Node 22 的测试运行器等不到计时器到期，就按事件循环已空结束整个文件。
+  const keepAlive = setTimeout(() => {}, 10_000);
+  try {
+    f.pool.cancel();
+    await f.settled;
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.equal(f.workers[0].terminateCount, 1);
   assert.equal(f.outcome.error.code, 'vcc-import-cancelled');
 });

@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B294（P3 · 已知问题）本机 `release-check` 用 Node 24，Windows CI 与产品用 Node 22，只在 Node 22 下失败的用例本地发现不了
+
+- **来源**：2026-12-14 v3.2.29 release PR #274 第一次 Windows CI（run 49421528507）
+- **影响**：项目没有固定 Node 版本（没有 `.nvmrc`、`engines`）。本机门禁用 Node 24.21，CI 的 `node-version: 22`，Electron 36 内置 Node 22.19。这次 `vcc-financial-op-import-pool.test.js` 的一个用例在等只有 `unref` 计时器能完成的 Promise，Node 24 的测试运行器会等到计时器到期，Node 22 判定事件循环已空，该文件其余 11 个用例都被取消。本地 `release-check` 两次都通过，CI 才发现，多花了一轮 CI。已改用例（用例自己占住事件循环），产品代码不受影响
+- **关闭条件**：本地门禁与 CI 用同一主版本的 Node（如加 `.nvmrc` 或 `engines` 并让 `release-check` 检查），或在 `release-check` 里另用 Electron 内置的 Node（`ELECTRON_RUN_AS_NODE=1`）跑单测；改后用这次的用例验证能发现
+- **目标版本**：未定
+
 ### B293（P3 · 已知问题）VCC 正式导入中途失败时，弹窗没有列出已经写入的原表类型
 
 - **来源**：2026-12-14 分支 `perf/vcc-finop-import-speed` 的 Codex 审查；v3.2.28 及以前已有。编号避开其他分支已占用的 B279–B291（B292 同）
