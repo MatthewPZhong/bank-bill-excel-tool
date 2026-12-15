@@ -22,6 +22,7 @@ const TARGET_STATUS_IDS = [
   'vccOpCalcStatusBox',
   'vccFinancialOpStatusBox',
   'amazonInboundsStatusBox',
+  'bizOpCheckStatusBox',
   'bankStatementStatusBox',
   'preFundReconciliationStatusBox',
   'reconIdFixStatusBox',
@@ -166,7 +167,7 @@ test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
     assert.match(geometryVerifier, /const SCALE_FACTORS = \[1, 1\.25, 1\.5\]/);
     assert.match(geometryVerifier, /Emulation\.setDeviceMetricsOverride/);
     assert.match(geometryVerifier, /device scale factor: expected \$\{expectedScaleFactor\}, got \$\{window\.devicePixelRatio\}/);
-    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*positionReconciliationStatusBox/);
+    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*bizOpCheckStatusBox[\s\S]*positionReconciliationStatusBox/);
     assert.doesNotMatch(geometryVerifier, /pendingStatusBox|bizOpReconStatusBox|bankBuReconStatusBox|acquiringBillCurrencyStatusBox|bizOpReconBuSelect/);
     assert.match(geometryVerifier, /box\.querySelector\('svg'\)/);
     assert.match(geometryVerifier, /unexpected status SVG/);

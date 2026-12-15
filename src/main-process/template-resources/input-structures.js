@@ -235,7 +235,7 @@ async function bankStatementRuntimeHeaders(filePath) {
   ])].join(' / ')))];
 }
 
-// 流水对账单：与 VCC OP 发生额计算相同的读法（JSZip 流式解析首行）。
+// 流水对账单：与 VCC OP 发生额计算相同的读法（JSZip 流式解析首行）；业务OP校验导入时同样按此结构识别。
 async function flowStatementRuntimeHeaders(filePath) {
   const { readFirstWorksheetHeaderRow } = require('../../backend/vcc-op-calc-import/reader');
   return [await readFirstWorksheetHeaderRow(filePath)];

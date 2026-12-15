@@ -158,6 +158,28 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'amazonInbounds:data:export',
     kind: 'support-action',
     reason: 'user-document-export'
+  }),
+  // v3.2.30 业务OP校验：导入（选文件后整批校验入库）、运行、删除数据（主库目录表与 run-data/biz-op-check/ 下的数据文件）；
+  //   导出结果为用户另存的 Excel。
+  Object.freeze({
+    channel: 'bizOpCheck:import',
+    kind: 'support-action',
+    reason: 'biz-op-check-data'
+  }),
+  Object.freeze({
+    channel: 'bizOpCheck:run',
+    kind: 'support-action',
+    reason: 'biz-op-check-data'
+  }),
+  Object.freeze({
+    channel: 'bizOpCheck:data:delete',
+    kind: 'support-action',
+    reason: 'biz-op-check-data'
+  }),
+  Object.freeze({
+    channel: 'bizOpCheck:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -390,7 +412,9 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'amazonInbounds:data:list-results',
     'amazonInbounds:data:list-links',
     'amazonInbounds:data:list-raw-files',
-    'amazonInbounds:data:get-raw-file'
+    'amazonInbounds:data:get-raw-file',
+    'bizOpCheck:state',
+    'bizOpCheck:data:list'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -425,13 +449,15 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:data-manager:export-preview',
     'vccFinancialOp:run:preflight',
     'vccFinancialOp:run:unarchive-preview',
-    'amazonInbounds:run:preflight'
+    'amazonInbounds:run:preflight',
+    'bizOpCheck:run:preflight'
   ]),
   'cancel-active-task': Object.freeze([
     'toolbox:split:cancel-read',
     'file:cancel-big-account-selection',
     'vccFinancialOp:task:cancel',
-    'assistant-window:cancel'
+    'assistant-window:cancel',
+    'bizOpCheck:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',

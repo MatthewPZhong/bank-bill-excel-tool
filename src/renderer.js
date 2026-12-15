@@ -100,6 +100,11 @@ const MODULES = Object.freeze({
   amazonInbounds: {
     id: 'amazon-inbounds',
     name: 'Amazon Inbounds单管理'
+  },
+  // v3.2.30：业务OP校验（由 v3.2.20 下线的「业务OP数据核对」重做；id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  bizOpCheck: {
+    id: 'biz-op-check',
+    name: '业务OP校验'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -358,6 +363,7 @@ const elements = {
   vccOpCalcStatusBox: document.getElementById('vccOpCalcStatusBox'),
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
   amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
+  bizOpCheckModulePanel: document.getElementById('bizOpCheckModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -522,6 +528,9 @@ function initializeDomainControllers(info) {
   });
   domainControllers.amazonInbounds = window.__amazonInboundsController.createAmazonInboundsController({
     api: window.desktopApi.amazonInbounds, panel: elements.amazonInboundsModulePanel, modalHost
+  });
+  domainControllers.bizOpCheck = window.__bizOpCheckController.createBizOpCheckController({
+    api: window.desktopApi.bizOpCheck, panel: elements.bizOpCheckModulePanel, modalHost
   });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
@@ -939,7 +948,8 @@ function getModuleRouter() {
       entry(MODULES.vccOpCalc, elements.vccOpCalcModulePanel,
         domainControllers.vccOpCalc),
       entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
-      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds)
+      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds),
+      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;

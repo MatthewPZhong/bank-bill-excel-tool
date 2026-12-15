@@ -177,12 +177,15 @@ const TEMPLATE_RESOURCES = Object.freeze([
     bindings: [binding('bank-statement-process', '链接表 · 导入未启用')], twin: 'fx-option-order' }),
   resource({ id: 'fx-option-order', path: 'assets/外汇期权订单.xlsx', type: 'input', readMode: 'disabled', headerRow: 2,
     bindings: [binding('bank-statement-process', '链接表 · 导入未启用')], twin: 'fx-option' }),
-  // 流水对账单：VCC OP 发生额计算每次扫描时按当前版本识别。计算与导出仍按内置 28 列。
+  // v3.2.30 业务OP校验：OP 账单固定 23 列，模板仅作导入结构参考。
+  resource({ id: 'biz-op-bill', path: 'assets/业务OP账单.xlsx', type: 'input', readMode: 'sample',
+    bindings: [binding('biz-op-check', '导入结构参考')] }),
+  // 流水对账单：VCC OP 发生额计算每次扫描时、业务OP校验每次导入时按当前版本识别。计算、入库与导出仍按内置 28 列。
   resource({ id: 'flow-statement', path: 'assets/流水对账单.xlsx', type: 'input', readMode: 'runtime',
-    bindings: [binding('vcc-op-calc', '导入扫描 · 识别结构', 'runtime')],
-    replace: REPLACEABLE, cache: '不缓存，每次扫描时读取',
-    failure: '当前版本缺失、被修改或不兼容时扫描中止，提示恢复默认或重新导入',
-    effect: '下次扫描；计算与导出仍按内置 28 列' }),
+    bindings: [binding('vcc-op-calc', '导入扫描 · 识别结构', 'runtime'), binding('biz-op-check', '导入 · 识别结构', 'runtime')],
+    replace: REPLACEABLE, cache: '不缓存，每次导入或扫描时读取',
+    failure: '当前版本缺失、被修改或不兼容时导入 / 扫描中止，提示恢复默认或重新导入',
+    effect: '下次导入或扫描；已导入的业务OP校验数据不受影响，计算、入库与导出仍按内置 28 列' }),
   // 单据对账（C4 单据模式）：导入时按当前版本 4 张工作表的表头识别；场景配置的主 / 从字段下拉随当前版本。
   resource({ id: 'doc-recon-unbalanced', path: 'assets/单据对账导出不平.xlsx', type: 'input', readMode: 'runtime',
     bindings: [binding('recon-id-fix', '导入识别结构 · 4 张 Sheet；场景字段下拉', 'runtime')],

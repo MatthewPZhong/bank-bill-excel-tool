@@ -50,7 +50,8 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
   const declared = [...new Set(TEMPLATE_RESOURCES.map((item) => item.path)), ...EXCLUDED_TEMPLATE_FILES.map((item) => item.path)].sort();
   assert.deepEqual(declared, packaged);
   assert.equal(new Set(TEMPLATE_RESOURCES.map((item) => item.id)).size, TEMPLATE_RESOURCES.length);
-  assert.equal(TEMPLATE_RESOURCES.length, 37);
+  // v3.2.30：恢复「业务OP账单」（业务OP校验的导入结构参考），37 → 38。
+  assert.equal(TEMPLATE_RESOURCES.length, 38);
   // 银行对账单随包文件：重复入账匹配输出样式与导入识别结构（D18），各自独立版本。
   const shared = TEMPLATE_RESOURCES.filter((item) => TEMPLATE_RESOURCES.some((other) => other !== item && other.path === item.path));
   assert.deepEqual(shared.map((item) => item.id).sort(), ['bank-statement', 'bank-statement-input']);
@@ -59,8 +60,10 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
 
 test('清单的类型、读取方式与使用模块均为已知取值', () => {
   // v3.2.26：平盘后端清空后不在存档范围内，但仍是有效主模块，其模板资源保留（D5）。
+  // v3.2.30：业务OP校验不接存档中心，同样按主模块清单认定。
   const moduleIds = new Set([
-    ...PRIMARY_ARCHIVE_SCOPES.map((scope) => scope.id), ...BACKEND_RESET_MODULE_IDS, ...SETTINGS_CONSUMER_IDS
+    ...PRIMARY_ARCHIVE_SCOPES.map((scope) => scope.id), ...BACKEND_RESET_MODULE_IDS, ...SETTINGS_CONSUMER_IDS,
+    ...require('../../../src/backend/database/settings-repository').ALL_MODULE_IDS
   ]);
   const ids = new Set(TEMPLATE_RESOURCES.map((item) => item.id));
   for (const item of TEMPLATE_RESOURCES) {

@@ -4587,6 +4587,81 @@
       },
       "deprecatedEntrypoints": [],
       "directory": null
+    },
+    {
+      "id": "renderer-biz-op-check",
+      "governance": "G3",
+      "owner": "feat/biz-op-check",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer-biz-op-check.js"
+      ],
+      "allowedLocal": [
+        "src/renderer-biz-op-check.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer-biz-op-check.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__bizOpCheckController"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer-biz-op-check.js",
+          "exportsGlobal": [
+            "__bizOpCheckController"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer-biz-op-check.js",
+        "name": "createBizOpCheckController",
+        "parameters": [
+          "api",
+          "panel",
+          "modalHost"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "cancel",
+          "deleteData",
+          "exportResult",
+          "getState",
+          "importFiles",
+          "listData",
+          "preflightRun",
+          "run"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
     }
   ],
   "generatedModules": [

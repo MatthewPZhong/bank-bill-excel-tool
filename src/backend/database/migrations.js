@@ -3755,6 +3755,49 @@ function ensureAmazonInboundsSupport(db) {
   `);
 }
 
+// v3.2.30：业务OP校验的目录表。主库只存目录，每份数据（类型 + 日期 + BU）与每个结果版本的批量数据
+//   在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件里（rules/run-scoped-data-policy.md）。
+//   id 不复用；biz_op_check_versions 让同一区间的结果版本号只增不减。纯新增表，幂等。
+function ensureBizOpCheckSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS biz_op_check_datasets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (kind IN ('OP', 'FLOW')),
+      data_date TEXT NOT NULL,
+      bu_key TEXT NOT NULL,
+      bu_display TEXT NOT NULL,
+      row_count INTEGER NOT NULL,
+      key_count INTEGER NOT NULL,
+      sources_json TEXT NOT NULL,
+      source_digest TEXT NOT NULL,
+      file_rel_path TEXT NOT NULL UNIQUE,
+      imported_at TEXT NOT NULL,
+      UNIQUE (kind, data_date, bu_key)
+    );
+    CREATE TABLE IF NOT EXISTS biz_op_check_results (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      inputs_json TEXT NOT NULL,
+      bu_count INTEGER NOT NULL,
+      full_rows INTEGER NOT NULL,
+      diff_rows INTEGER NOT NULL,
+      reason_counts_json TEXT NOT NULL,
+      file_rel_path TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      UNIQUE (start_date, end_date, version)
+    );
+    CREATE TABLE IF NOT EXISTS biz_op_check_versions (
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      last_version INTEGER NOT NULL,
+      PRIMARY KEY (start_date, end_date)
+    );
+  `);
+}
+
 function ensureAutomationInstitutionBindingSupport(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS automation_institution_bindings (
@@ -3773,6 +3816,7 @@ function ensureAutomationInstitutionBindingSupport(db) {
 
 module.exports = {
   ensureAmazonInboundsSupport,
+  ensureBizOpCheckSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,

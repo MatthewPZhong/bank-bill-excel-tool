@@ -1,0 +1,156 @@
+# TechDoc — 业务OP校验
+
+| 项目 | 内容 |
+| --- | --- |
+| 目标版本 | v3.2.30（暂定） |
+| 功能分支 | `feat/biz-op-check`，基于正式标签 `v3.2.29`（`a855b3a1`） |
+| 日期 | 2026-12-15 |
+| 依据 | [spec.md](spec.md) |
+
+## 1. 旧版证据（v3.2.7，macOS arm64）
+
+| 项 | 实测 | 出处 |
+| --- | --- | --- |
+| 导入 10 万行流水 | 21.6 秒（100 万行 192 秒） | `changes/v3.2.7/pr2/validation.md` |
+| 计算 30 万行输入 | 13.7 秒，结果文件 351 MB，说明行 50 万 | `changes/v3.2.7/pr3/validation.md` |
+| 导出 10 万行 | 66 秒，其中写出 10.8 秒、回读复核 34.4 秒 | `changes/v3.2.7/pr4/validation.md` |
+| 测试 | 业务OP 272 项 188 秒；`biz-op-v327.test.js` 单文件约 14 分钟 | `changes/v3.2.7/release/implementation-notes.md`、backlog「CI 耗时」 |
+
+旧版每次计算都对原件重算 SHA-256，把全部观测复制进工作库，每条 OP 写一行来源说明，并且先写 JSONL 再复制一遍。导出时先算一遍预期值，写完再整表回读复核。本次重做把这几项都去掉。
+
+## 2. 文件与职责
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/backend/biz-op-check/definitions.js` | 模块 id 与名称，OP 23 列 / 流水 28 列 / 结果 19 列表头，原因码顺序，描述字段 |
+| `src/backend/biz-op-check/decimal.js` | 十进制解析为（BigInt，小数位）及加减、比较、输出；语法与 `financial-decimal.js` 的 `canonicalizeDecimal` 相同，只解析一次 |
+| `src/backend/biz-op-check/row-rules.js` | 表头识别、逐行校验与取值（E01–E03 单元格规则、两道核对、出入方向） |
+| `src/backend/biz-op-check/compute.js` | 按业务键分组：观察两端 OP 与流水汇总，产出 19 列、是否差异、原因码；纯函数 |
+| `src/backend/biz-op-check/files.js` | 数据集 / 结果 SQLite 文件的表结构、打开方式与路径；UTF-8 字节序比较 |
+| `src/backend/database/biz-op-check-repository.js` | 主库目录表（数据集、结果、版本计数器）的建表与读写 |
+| `src/main-process/biz-op-check/import-task.js` | 读取所选文件、校验、写临时库、按（类型，日期，BU）生成数据集文件 |
+| `src/main-process/biz-op-check/compute-task.js` | 按 BU 逐个有序归并两端 OP 与区间内各日流水汇总，写结果文件 |
+| `src/main-process/biz-op-check/export-task.js` | 读结果文件，流式写出差异 / 完整结果 xlsx；写失败报告 |
+| `src/main-process/biz-op-check/worker.js` | 后台线程入口：按消息分派以上三个任务，传回进度与结果 |
+| `src/main-process/biz-op-check/service.js` | 编排：起线程、主库事务内切换、文件改名与清理、启动清理、IPC 返回值 |
+| `src/renderer-biz-op-check.js`、`src/styles-biz-op-check.css` | 主面板与弹窗 |
+
+## 3. 存储
+
+根目录 `{userData}/run-data/biz-op-check/`（模块自管目录，不登记到 `run-data-store.js` 的按月侧库白名单；规则文档的例外说明见 `rules/run-scoped-data-policy.md` §三、§四）：
+
+- `datasets/<uuid>.sqlite`：一份数据（类型 + 日期 + BU）一个文件。
+  - OP：`op_rows(account, currency, seq, bu_display, entity, customer_no, account_type, end_balance)`，主键 `(account, currency, seq)`、`WITHOUT ROWID`，按主键顺序读，不另建索引。只存计算用到的列。
+  - 流水：`flow_sums(account, currency, bu_display, incoming, outgoing, row_count)`，主键为 `(account, currency)`。导入时就已汇总成当日每个键的入、出合计。
+- `results/<uuid>.sqlite`：一个结果版本一个文件：`result_rows(seq, is_diff, c01…c19)`。
+- `staging/`：导入、计算的临时目录。启动时整体清空。
+
+主库表（`ensureBizOpCheckSupport`，`CREATE TABLE IF NOT EXISTS`，每次启动幂等执行）：
+
+| 表 | 内容 |
+| --- | --- |
+| `biz_op_check_datasets` | id（AUTOINCREMENT，不复用）、kind、data_date、bu_key、bu_display、row_count、key_count、source_digest、sources_json（文件名、SHA-256、行数）、file_rel_path、imported_at；`UNIQUE(kind, data_date, bu_key)`，只保留当前数据 |
+| `biz_op_check_results` | id、start_date、end_date、version、input_fingerprint、inputs_json（所用数据的 id、类型、日期、BU、来源文件名）、bu_count、full_rows、diff_rows、reason_counts_json、file_rel_path、created_at |
+| `biz_op_check_versions` | (start_date, end_date) → last_version，版本号只增不减 |
+
+**写入顺序**：
+1. 后台线程把文件写进 `staging/`，写完 fsync。
+2. 主进程把文件改名到 `datasets/` 或 `results/`。
+3. 在一个主库事务内删掉被替换的旧行、插入新行。
+4. 提交后删除旧文件。
+
+任何一步失败都会删除已改名的新文件，旧数据保持不变。
+
+**启动清理**：清空 `staging/`；删除没有目录行的文件；删除文件已丢失的目录行，并写警告日志。
+
+**输入指纹**：把区间所需输入（S 的全部 OP、E 的全部 OP、(S,E] 每天的全部流水）的数据集 id 排序后求 SHA-256。
+- 运行时，如果已有同区间、同指纹的结果，直接复用。
+- 结果的指纹与当前不同，就标「输入已变更」。数据集 id 不复用，所以重新导入一定会改变指纹。
+
+## 4. 数据流
+
+### 4.1 导入（后台线程）
+1. 逐个文件：计算 SHA-256，用 `openSingleSheetRichWorkbook` 读取（共享字符串在内存最多 64 MiB，超出落盘，随机读缓存 16 MiB）。
+2. 第 1 行识别类型：OP 23 列，或流水当前模板版本（`resolveFlowStatementStructure`），用户版本经 `canonicalHeaderMapping` 对应回内置 28 列。
+3. 逐行用 `row-rules` 校验：
+   - 有错误时继续扫描，以便报告完整（报告最多 10,000 行，总数照计），但不再写入。
+   - 合格行写入临时库：OP 写 `op_raw`，流水写 `flow_raw`。每 20,000 行提交一次事务；临时库 `journal_mode=OFF`、`synchronous=OFF`。
+4. 全部合格后，按（日期，BU）分组：
+   - OP 组：`ATTACH` 新文件，`INSERT … SELECT … ORDER BY account, currency` 一次写入并建索引。
+   - 流水组：按 `(account, currency)` 有序扫描，用 BigInt 累加入、出合计，每个键写一行。
+5. 返回各组元数据（类型、日期、BU、行数、键数、来源文件），由主进程提交。
+
+### 4.2 运行（后台线程）
+1. 输入按 BU 分组，BU 按 UTF-8 字节序排列。
+2. 每个 BU 只读打开：S 的 OP、E 的 OP、区间内各日流水汇总，最多「天数 + 2」个游标。
+3. 各游标都按 `(account, currency)` 有序，逐键归并，每个键调用一次 `compute.js`。内存只与单个键的行数有关。
+4. 结果直接写入结果文件。
+
+### 4.3 导出（后台线程）
+1. 用 `withBoundedWorkbook` 流式写出：先写到目标目录下的临时文件，完成后改名为目标文件。
+2. 单元格写法：
+   - 金额列（8、10–15）能无损写成 Excel 数值时写数值，否则写文本（`classifyNumericOutput`）。
+   - 日期列写文本；其余文本按 `encodeExcelStXstring` 转义。
+3. 每张工作表最多 1,048,575 行数据，超出时续页。
+
+### 4.4 并发与取消
+- 同一时间只运行一个任务，其他请求返回忙碌。
+- 取消通过共享内存标记，后台线程每 1,024 行检查一次。取消、出错或线程退出时清理 staging。
+- 线程堆上限 384 MiB；超出报「内存不足」，不影响主进程。
+
+## 5. IPC（前缀 `bizOpCheck:`，preload 命名空间 `bizOpCheck`）
+
+| 登记 | channel |
+| --- | --- |
+| exclude · read-only-query | `state`、`data:list` |
+| exclude · preview-only | `run:preflight` |
+| exclude · cancel-active-task | `cancel`（只设置取消标记） |
+| support-action · biz-op-check-data | `import`、`run`、`data:delete` |
+| support-action · user-document-export | `export` |
+
+选择文件与另存为的系统对话框都在主进程弹出，渲染层不传路径。选择框的目录记忆 scope 为 `biz-op-check`。
+
+## 6. 性能目标与基准
+
+`scripts/perf/biz-op-check-bench.js`：合成 OP 16.7 万行 × 2 天、流水 5.5 万行 × 30 天，分别记录导入、计算（相邻两天 / 整月）、导出 10 万行的耗时与后台线程 RSS。
+
+| 环节 | 目标 |
+| --- | --- |
+| 导入 OP 16.7 万行 | ≤ 8 秒 |
+| 计算：相邻两天 / 整月 | ≤ 3 秒 / ≤ 10 秒 |
+| 导出 10 万行 | ≤ 12 秒 |
+| 后台线程内存 | ≤ 256 MB |
+
+## 7. 测试
+
+- 单测：`tests/unit/backend/biz-op-check/compute.test.js`（17 组样例、精确金额、键序与归并、区间）、`row-rules.test.js`（表头与行规则用例表）、`tests/unit/main-process/biz-op-check-service.test.js`（真实后台线程；替换、复用、输入已变更、整批拒绝、启动清理、忙碌）、`tests/unit/renderer-biz-op-check.test.js`（接线合同）。
+- 渲染行为：`scripts/renderer-lifecycle/fixtures/biz-op-check.js`（导入 / 取消、运行前检查、输入已变更二次确认、数据管理对齐与换行）。
+- smoke：`scripts/smoke/biz-op-check.js`；集成：`scripts/integration/biz-op-check-pipeline.js`（真实 AppDatabase、真实 xlsx，SheetJS 独立回读）。
+
+## 8. 兼容与回滚
+
+- `biz-op-recon` 继续在 `retired-modules.js` 中，旧数据、旧存档与升级兼容逻辑不动。新模块使用新的 id 和新目录，与旧数据互不读写。
+- 回滚：删除本模块代码即可。主库的 `biz_op_check_*` 三张表与 `run-data/biz-op-check/` 目录会遗留，但不影响其他模块。
+
+## 9. 实施补记
+
+与方案（plan）或本文初稿不同的地方：
+
+| 项 | 实际做法 | 原因 |
+| --- | --- | --- |
+| 侧库入口 | 不扩展 `run-data-store.js`，由 `service.js` 自管 `run-data/biz-op-check/`；DDL 唯一真相在 `src/backend/biz-op-check/files.js` | run-data-store 的文件名、白名单与孤儿扫描都按 `month-{key}` 设计；本模块生命周期键是单份数据 / 单个结果版本（uuid），硬塞进去要改它的公共约定。已在规则文档登记为例外 |
+| OP 数据文件 | `op_rows` 用 `WITHOUT ROWID` 与 `seq` 主键，按主键顺序读 | 少建一个索引，导入更快；归并本来就按 `(account, currency)` 顺序读 |
+| 同批重复文件 | 同一批里两个文件内容完全相同（SHA-256 相同）时整批拒绝 | 否则同一份 OP 会被合并两次，产生「多个OP」或流水翻倍 |
+| 未变化的数据 | 来源摘要与当前数据相同的组保持原 id、不重建文件，提示「与已有数据相同」 | 避免无意义地让已有结果变成「输入已变更」 |
+| BU 级缺口 | 运行前检查只提示、不阻止运行；整日缺 OP 或缺流水才阻止 | 与 v3.2.7 一致：缺端的账户在结果里标原因 |
+| `store.test.js` | 不单独建，场景并入 `biz-op-check-service.test.js` | 目录表与文件的替换、清理只有在 service 编排下才有意义 |
+| 取消 | 只给导入提供【取消导入】；运行（秒级）与导出不提供 | 相邻两天运行 < 1 秒，整月 < 2 秒；导出 10 万行 < 3 秒 |
+| 后台线程创建 | `memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, …))`，路径为模块常量 | 架构检查要求 worker 目标可静态解析，不新增动态加载登记 |
+| 存档中心 | 本模块不出现在存档中心的模块筛选与期限清单；与 Amazon Inbounds单管理共用 `ARCHIVE_UNUSED_MODULE_IDS` | 不接存档中心（D2、D10） |
+| 模板文件 | 恢复 `assets/业务OP账单.xlsx`（与 `71b7cc24^` 逐字节相同，readMode `sample`）；「流水对账单」增加本模块的导入绑定 | OP 23 列固定，模板只作结构参考；流水按当前模板版本识别 |
+| 结果栏「输入状态」 | 胶囊文字为「当前」/「输入已变更」 | spec §4.5 |
+
+### 9.1 验证记录（macOS arm64，本机）
+
+- 基准 `node scripts/perf/biz-op-check-bench.js`（30 天；OP 每天 16.7 万行、流水每天 5.5 万行；约 2/3 账户差 5 分）：导入 OP 16.7 万行 1.53 秒（RSS 增量 90 MB）、流水 5.5 万行 0.60 秒；运行相邻两天 0.84 秒、30 天 1.90 秒（全部 167,000 行、差异 111,333 行，RSS 增量 28 MB）；导出差异 111,333 行 2.96 秒、完整 167,000 行 4.33 秒。全部达到 §6 目标。
+- 未在 Windows 上实测，也未用真实数据与 v3.2.7 结果对照（B297）；导出续页没有在 1,048,575 行边界上实测（B298）。
