@@ -3149,7 +3149,7 @@
           if (!live(actionGeneration)) { needsRefresh = true; return null; }
 
           if (modal.handle.isOpen() && currentVersion === renderVersion) {
-            content.innerHTML = `<div class="vcc-fin-op-empty">${escapeHtml(error.message || String(error))}</div>`;
+            content.innerHTML = `<div class="vcc-fin-op-manager-load-error"><p>${escapeHtml(error.message || String(error))}</p></div>`;
             content.setAttribute('aria-busy', 'false');
           }
         }

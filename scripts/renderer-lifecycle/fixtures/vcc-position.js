@@ -231,4 +231,18 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result,{before:true,hidden:false,text:'九个币种余额均需填写，零余额请填写 0',inFooter:true,focused:4,open:true,errors:[]});
   });
 
+  await test('数据管理栏目读取失败：错误放进可滚动的错误区，不按空状态显示', async () => {
+    await setup();
+    const result = await js(`(async()=>{
+      window.desktopApi.vccFinancialOp.listImportMonths=async()=>['2026-06'];
+      window.desktopApi.vccFinancialOp.listImportRecords=async()=>{throw new Error('读取失败 '+'长路径/'.repeat(200));};
+      window.desktopApi.vccFinancialOp.dataManagerOverview=async()=>({status:'error',message:'读取失败 '+'长路径/'.repeat(200)});
+      document.getElementById('vccFinancialOpDataManagerBtn').click();
+      for(let i=0;i<20&&!document.querySelector('.vcc-fin-op-manager-load-error');i++)await fixture.tick();
+      const box=document.querySelector('.vcc-fin-op-manager-content > .vcc-fin-op-manager-load-error');
+      return {shown:Boolean(box&&box.textContent.includes('读取失败')),empty:Boolean(document.querySelector('.vcc-fin-op-manager-content > .vcc-fin-op-empty')),errors:window.__testErrors};
+    })()`);
+    assert.deepEqual(result,{shown:true,empty:false,errors:[]});
+  });
+
 };

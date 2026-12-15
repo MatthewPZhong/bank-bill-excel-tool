@@ -71,6 +71,8 @@ function publishReviewFile({ stagedPath, evidence, snapshot, assertFresh, fsImpl
   assertTargetUnchanged(snapshot);
   const check = assertFresh();
   if (check && typeof check.then === 'function') throw reviewError('vcc-review-publish-contract', '发布前检查必须同步完成');
+  // 业务检查要读库，期间别的程序可能新建或改动目标文件；改名前再核对一次。
+  assertTargetUnchanged(snapshot);
   const backupPath = path.join(snapshot.parentPath, `.vcc-review-backup-${randomUUID()}.xlsx`);
   let backedUp = false;
   try {

@@ -5,7 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const ExcelJS = require('exceljs');
 const JSZip = require('jszip');
-const { createReviewFixture } = require('../../helpers/vcc-review-export');
+const { createReviewFixture, CURRENCIES } = require('../../helpers/vcc-review-export');
 const { prepareReviewManifest, readReviewManifest } = require('../../../src/backend/vcc-financial-op/review-export-plan');
 const { assertReviewCurrent } = require('../../../src/backend/vcc-financial-op/review-export-contract');
 const { writeReviewWorkbook } = require('../../../src/main-process/vcc-financial-op-review-writer');
@@ -53,7 +53,7 @@ test('不读取存档原件：原件损坏、缺失或来源绑定丢失都不�
 });
 
 test('结果版本、数据集版本或明细行数变化都拒绝导出；行数只有后台全量检查能发现', async (t) => {
-  const f = await createReviewFixture(t, { subjects: ['甲'] });
+  const f = await createReviewFixture(t);
   f.db.exec('BEGIN');
   f.db.prepare('UPDATE vcc_fin_op_runs SET result_revision=result_revision+1 WHERE id=?').run(f.run.id);
   assert.throws(() => assertReviewCurrent(f.db, f.request), { code: 'result-revision-changed' });
@@ -61,7 +61,9 @@ test('结果版本、数据集版本或明细行数变化都拒绝导出；行�
   f.db.prepare("UPDATE vcc_fin_op_datasets SET revision=revision+1 WHERE target_month='2026-06'").run();
   assert.throws(() => assertReviewCurrent(f.db, f.request), { code: 'state-changed' });
   f.db.exec('ROLLBACK');
-  f.db.prepare("DELETE FROM vcc_fin_op_effective_rows WHERE source_type='fee_fx'").run();
+  // 两个主体各有一条费用，只删一条：数据集不为空，只有重新计算的输入指纹能发现。
+  assert.equal(f.db.prepare("DELETE FROM vcc_fin_op_effective_rows WHERE id=(SELECT MIN(id) FROM vcc_fin_op_effective_rows WHERE source_type='fee_fx')").run().changes, 1);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM vcc_fin_op_effective_rows WHERE source_type='fee_fx'").get().n, 1);
   assert.equal(assertReviewCurrent(f.db, f.request).target_month, '2026-06');
   const options = optionsFor(f, 'stale');
   await assert.rejects(prepareReviewManifest(options), { code: 'state-changed' });
@@ -76,7 +78,7 @@ test('已保存的调整写入确认页，调整引用名称跨主体偏移正�
     for (const currency of ['EUR', 'USD']) {
       const option = listAdjustmentOptions(f.db, f.run.id).options.find((o) => o.subject === subject.subject && o.sourceType === 'recharge_refund');
       // 原因写明主体与币种、金额各不相同：引用错行、错主体或错币种都能看出来。
-      const entry = { name: encodeAdjustmentLineageName(option.rowKey, currency), amount: `${added.length + 1}.25`, reason: `复核 ${subject.subject} ${currency}` };
+      const entry = { name: encodeAdjustmentLineageName(option.rowKey, currency), amount: `${added.length + 1}.25`, currency, subject: subject.subject, reason: `复核 ${subject.subject} ${currency}` };
       addRunAdjustment({ db: f.db, runId: f.run.id, rowKey: option.rowKey, currency,
         adjustmentAmount: entry.amount, reason: entry.reason, expectedResultRevision: revision++ });
       added.push(entry);
@@ -89,12 +91,16 @@ test('已保存的调整写入确认页，调整引用名称跨主体偏移正�
   assert.ok(book.definedNames.model.filter((n) => !n.name.startsWith('_xlnm')).every((n) => n.ranges.every((r) => /待确认表.*\$M\$/.test(r))));
   const reasons = book.worksheets[0].getColumn(14).values.filter((value) => /^复核/.test(String(value)));
   assert.deepEqual(reasons.sort(), ['复核 乙 EUR', '复核 乙 USD', '复核 甲 EUR', '复核 甲 USD'].sort());
-  for (const { name, amount, reason } of added) {
+  const sheet = book.worksheets[0];
+  for (const { name, amount, currency, subject, reason } of added) {
     const { ranges } = book.definedNames.model.find((item) => item.name === name);
     assert.equal(ranges.length, 1, name);
-    const row = book.worksheets[0].getRow(Number(/\$M\$(\d+)$/.exec(ranges[0])[1]));
+    const row = sheet.getRow(Number(/\$M\$(\d+)$/.exec(ranges[0])[1]));
     assert.equal(Number(row.getCell(13).value), Number(amount), `${name} 指向的调整金额`);
-    assert.equal(row.getCell(14).value, reason, `${name} 指向的主体与币种`);
+    assert.equal(row.getCell(14).value, reason, `${name} 指向的原因`);
+    assert.equal(row.getCell(1).value, subject, `${name} 所在的主体`);
+    assert.deepEqual(CURRENCIES.map((_item, index) => row.getCell(4 + index).value),
+      CURRENCIES.map((item) => (item === currency ? Number(amount) : '-')), `${name} 的币种列`);
   }
 });
 

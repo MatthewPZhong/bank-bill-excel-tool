@@ -44,11 +44,12 @@ test('发布失败恢复旧目标；恢复失败保留两份文件并给出恢�
 });
 
 test('最后 freshness 检查与 rename 不让出微任务；异步检查、候选或目标变化不能发布', async (t) => {
-  for (const mode of ['synchronous', 'async-check', 'candidate-changed', 'target-changed']) {
+  for (const mode of ['synchronous', 'async-check', 'candidate-changed', 'target-changed', 'target-changed-during-check']) {
     const f = await fixture(t); let microtaskRan = false;
     const options = { ...f, assertFresh() {
       queueMicrotask(() => { microtaskRan = true; });
       if (mode === 'async-check') return Promise.resolve();
+      if (mode === 'target-changed-during-check') fs.writeFileSync(f.target, 'external update');
     }, fsImpl: { ...fs, renameSync(from, to) { assert.equal(microtaskRan, false); fs.renameSync(from, to); } } };
     if (mode === 'candidate-changed') fs.appendFileSync(f.stagedPath, 'tampered');
     if (mode === 'target-changed') fs.writeFileSync(f.target, 'external update');
@@ -57,9 +58,9 @@ test('最后 freshness 检查与 rename 不让出微任务；异步检查、候�
       assert.equal(fs.readFileSync(f.target, 'utf8'), 'verified candidate');
     } else {
       assert.throws(() => publishReviewFile(options), { code: {
-        'async-check': 'vcc-review-publish-contract', 'candidate-changed': 'vcc-review-output-changed', 'target-changed': 'vcc-review-target-changed'
+        'async-check': 'vcc-review-publish-contract', 'candidate-changed': 'vcc-review-output-changed', 'target-changed': 'vcc-review-target-changed', 'target-changed-during-check': 'vcc-review-target-changed'
       }[mode] });
-      assert.equal(fs.readFileSync(f.target, 'utf8'), mode === 'target-changed' ? 'external update' : 'old result');
+      assert.equal(fs.readFileSync(f.target, 'utf8'), mode.startsWith('target-changed') ? 'external update' : 'old result');
     }
     await Promise.resolve();
   }

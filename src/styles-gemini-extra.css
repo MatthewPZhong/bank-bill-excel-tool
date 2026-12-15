@@ -1055,11 +1055,16 @@ td .muted { color: var(--muted); }
   text-align: center;
 }
 .archive-center-warning { margin-top: 12px; }
-/* 待完成删除：每条一行，编号 + 原因 + 重试按钮 */
+/* 待完成删除：每条一行，编号 + 原因 + 重试按钮；超过两条时自己滚动，给批次列表留出位置 */
 .archive-center-warning[data-role="archive-delete-cleanup-jobs"]:not([hidden]) {
   display: grid;
+  flex: 0 0 auto;
   gap: 6px;
+  max-height: 102px;
   margin: 0 24px 12px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
 }
 [data-delete-cleanup-job-id] {
   display: flex;

@@ -7,6 +7,7 @@ const { listDeleteTargetsSnapshot } = require('../../../../src/backend/vcc-finan
 const { VCC_MUTATION_OPERATIONS } = require('../../../../src/backend/vcc-financial-op/mutation-policy');
 const { executeDestructiveMutationWithSafeAudit } = require('../../../../src/backend/vcc-financial-op/destructive-write');
 const { getDisputeStatus } = require('../../../../src/backend/vcc-financial-op-db/dispute-repository');
+const { listKnownInputs } = require('../../../../src/backend/vcc-financial-op/review-export-plan');
 const { MONTH, T, channelRow, createEnvironment, disputeRow, importSheets } = require('../../../helpers/vcc-dispute-import');
 
 const dispute = (rows) => ({ name: '拒付', type: T.DISPUTE, rows });
@@ -60,6 +61,20 @@ test('被其他账期通道明细匹配的拒付不能删，删掉对方通道�
   env.remove(T.CHANNEL, '2026-07');
   assert.equal(env.target(T.DISPUTE).deletable, true);
   assert.equal(env.remove(T.DISPUTE).deletedDataCount, 1);
+});
+
+test('通道匹配到其他账期的拒付时，那份拒付原件也在待确认表的防覆盖名单里', async (t) => {
+  const env = environment(t);
+  await importSheets(env, [dispute([disputeRow()])]);
+  const june = listKnownInputs(env.db, MONTH);
+  assert.deepEqual([june.knownInputPaths.length, june.knownInputHashes.length], [1, 1]);
+  await importSheets(env, [dispute([disputeRow({ 主对账ID: 'R-7' })]), channel([channelRow({ 账单日期: '2026-07-01' })])], { month: '2026-07' });
+  const july = listKnownInputs(env.db, '2026-07');
+  assert.ok(july.knownInputPaths.includes(june.knownInputPaths[0]) && july.knownInputHashes.includes(june.knownInputHashes[0]));
+  assert.equal(july.knownInputHashes.length, 2);
+  env.db.prepare('UPDATE vcc_fin_op_import_sources SET archive_artifact_id=NULL,bound_at=NULL').run();
+  assert.deepEqual(listKnownInputs(env.db, '2026-07'), { knownInputPaths: [], knownInputHashes: july.knownInputHashes });
+  assert.deepEqual(listKnownInputs(env.db, MONTH).knownInputHashes, june.knownInputHashes, '6 月不受 7 月影响');
 });
 
 test('全部重复的账期没有自有行，也能单独删除其导入登记', async (t) => {
