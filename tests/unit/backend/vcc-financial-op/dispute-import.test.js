@@ -226,6 +226,35 @@ test('通道主对账id 为数值单元格时不用来匹配：拒付里有数�
   assert.match(anomalies[2].description, /是错误值/);
 });
 
+test('通道主对账id 为数值时，拒付编号只按其中的十进制数字比对：㎡ 这类符号不添数字，其他文字的十进制数字也算', async (t) => {
+  const env = environment(t);
+  const numeric = (v) => ({ t: 'n', v });
+  // R-12㎡ 的数字是 12（㎡ 兼容展开成 m2 也不算）；R-６٥４ 中间是阿拉伯文数字 5，数字是 654；
+  //   R-𝟠𝟡 是数学双线体数字（几套数字连在一起编码），数字是 89
+  const result = await importSheets(env, [dispute([disputeRow({ 主对账ID: 'R-12㎡' }), disputeRow({ 主对账ID: 'R-６\u0665４' }),
+    disputeRow({ 主对账ID: 'R-\u{1D7E0}\u{1D7E1}' })]), channel([
+    channelRow({ 渠道订单号: 'CH-1', 主对账id: numeric(12) }), channelRow({ 渠道订单号: 'CH-2', 主对账id: numeric(122) }),
+    channelRow({ 渠道订单号: 'CH-3', 主对账id: numeric(654) }), channelRow({ 渠道订单号: 'CH-4', 主对账id: numeric(64) }),
+    channelRow({ 渠道订单号: 'CH-5', 主对账id: numeric(89) })
+  ])]);
+  assert.deepEqual(counts(result.byType[T.CHANNEL]), ['success_with_skips', 5, 2, 0, 3, 0]);
+  assert.deepEqual(env.rows('SELECT idempotency_key, subject FROM vcc_fin_op_effective_rows ORDER BY 1').map((row) => `${row.idempotency_key}/${row.subject}`),
+    ['CH-2/PPHK', 'CH-4/PPHK']);
+  assert.deepEqual(env.rows('SELECT idempotency_key FROM vcc_fin_op_import_anomalies ORDER BY id').map((row) => row.idempotency_key), ['CH-1', 'CH-3', 'CH-5']);
+});
+
+test('通道名称是 CITI 夹着换行一类字符的行过滤，不占用拒付：同一拒付的另一行照常按 CITI 计算', async (t) => {
+  const citi = (渠道订单号, 通道名称) => channelRow({ 渠道订单号, 通道名称, 交易币种: 'USD', 交易金额: '71', billdate: '', 结算币种: '', 实际到账金额: '' });
+  for (const name of ['CITI \u0085', 'CI\u2028TI']) {
+    const env = environment(t);
+    const { byType } = await importSheets(env, [dispute([disputeRow()]), channel([citi('CH-A', name), citi('CH-B', 'CITI')])]);
+    assert.deepEqual(counts(byType[T.CHANNEL]).slice(2), [1, 0, 1, 0], JSON.stringify(name));
+    assert.deepEqual(effectiveChannels(env), ['CH-B/PPUK/71/R-1'], JSON.stringify(name));
+    assert.deepEqual(env.rows('SELECT idempotency_key FROM vcc_fin_op_import_anomalies').map((row) => row.idempotency_key), ['CH-A']);
+    assert.equal(env.count('vcc_fin_op_channel_corrections'), 0, 'CITI 不补值');
+  }
+});
+
 test('结算金额不参与计算：没有计算结果的公式、算出空文本的都照常计入，不补也不留回填记录', async (t) => {
   const env = environment(t);
   const { byType } = await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([
@@ -618,6 +647,12 @@ test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，
     assert.match(message, /拒付明细有 1 行不合规/, shown);
     assert.deepEqual(detailLines, [`第 2 行：BillDate“${shown}”无法解析为有效日期（须是 2000～2099 年的日期）`]);
   }
+  // 写了年、月、日的只认「2026年6月12日」：06月12日-2026 不能按日/月/年读成 12 月 6 日，13月06日-2026 也不能换成 6 月 13 日
+  for (const date of ['06月12日-2026', '13月06日-2026', '6月12日', '2026年6月12号', '12日06月2026年', '2026 年 6 月 12 日']) {
+    const { message, detailLines } = await repeated(['R-1', date], ['R-2', '06/13/2026']);
+    assert.match(message, /拒付明细有 1 行不合规/, date);
+    assert.deepEqual(detailLines, [`第 2 行：BillDate“${date}”无法解析为有效日期（写了年、月、日的只认 2026年6月12日 这种写法，请改为 2026-06-12）`]);
+  }
   const compact = await repeated(['R-1', '06/12/2026'], ['R-2', '06132026'], ['R-3', '20260612']);
   assert.match(compact.message, /拒付明细有 2 行不合规/, '只能读成月/日/年的八位日期也说明这张表是月在前；年份在前的不受影响');
   assert.deepEqual(compact.detailLines.map((line) => line.split('（')[0]), ['第 3 行：BillDate“06132026”无法解析为有效日期', '第 2 行：BillDate“06/12/2026”分不清月和日']);
@@ -629,15 +664,16 @@ test('拒付 BillDate：同一张表里有只能读成月/日/年的日期时，
   assert.match(dayFirst.message, /拒付明细有 1 行不合规/);
   assert.match(dayFirst.detailLines[0], /^第 3 行：主对账ID“R-1”与 .* 第 2 行 相同，但主体、日期、币种或金额不一致/);
   for (const dates of [['12/06/2026', '13/06/2026'], [{ t: 'n', v: 46034 }, { t: 'n', v: 46035.5 }], ['2000-01-01', '2099-12-31'], ['06/13/2026', '06/30/2026'], ['06/12/2026', '2026-06-13'], ['12062026', '13062026'], ['06/13/2026', '20260612'],
-    ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 UTC']]) {
+    ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 UTC'], ['2026年6月12日', '2026年06月13日']]) {
     assert.equal((await inspect(...dates)).status, 'ready', dates.join('、'));
   }
 });
 
 test('拒付 BillDate 的严格解析不影响原有日期列：不存在的日期、其他年份照旧读出，已导入数据的重导判重不变', () => {
-  for (const [value, loose] of [['06/31/2026', '2026-07-01'], ['2100-01-01', '2100-01-01'], ['1122026', '4971-12-31']]) {
+  for (const [value, loose] of [['06/31/2026', '2026-07-01'], ['2100-01-01', '2100-01-01'], ['1122026', '4971-12-31'], ['06月12日-2026', '2026-12-06']]) {
     assert.deepEqual([normalizeDate(value), normalizeDate(value, { strict: true })], [loose, null], value);
   }
+  assert.equal(normalizeDate('2026年6月12日', { strict: true }), '2026-06-12');
 });
 
 test('拒付明细里带零宽字符的编号、主体、币种与金额按看得见的文字入库', async (t) => {

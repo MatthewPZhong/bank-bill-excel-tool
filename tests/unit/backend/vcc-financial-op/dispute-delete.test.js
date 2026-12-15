@@ -31,7 +31,7 @@ test('先删通道再删拒付：匹配关系随通道删除，之后可更正�
   await importSheets(env, [dispute([disputeRow(), disputeRow({ 主对账ID: 'R-2' })]), channel([channelRow(blank), channelRow({ 渠道订单号: 'CH-2', 主对账id: '' })])]);
   const blocked = env.target(T.DISPUTE);
   assert.deepEqual([blocked.dataCount, blocked.deletable, blocked.code], [2, false, 'dispute-channel-exists']);
-  assert.match(blocked.message, /请先删除该月VCC通道明细/);
+  assert.match(blocked.message, /导入时已按VCC拒付明细确定主体；请先删除该月VCC通道明细/);
   assert.throws(() => env.remove(T.DISPUTE), { code: 'dispute-channel-exists' });
 
   assert.equal(env.target(T.CHANNEL).dataCount, 2);

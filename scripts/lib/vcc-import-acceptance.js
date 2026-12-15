@@ -230,6 +230,21 @@ const IMPORTED_STATUSES = new Set(['success', 'success_with_skips', 'all_skipped
 // 没有取得档位的原因。其余原因码（如读不到可用内存）在实机上不该出现，原样给出便于排查。
 const NOT_ADMITTED_REASONS = { 'wait-timeout': '可用内存不够', 'budget-unavailable': '本机内存总量不够', 'limit-exceeded': '线程内存超过档位额度' };
 
+const sourceNames = (types) => types.map((type) => SOURCE_LABELS[type] || type).join('、');
+// 几份导入结果里出现过的原表类型
+const sourceTypesOf = (...recordLists) => [...new Set(recordLists.flatMap((records) => (records || []).map((record) => record.sourceType)))];
+
+// 导入结果能不能拿来对照：要有导入记录、都导入成功，并含有对照各方出现过的每一类原表。摘要取自业务表，与导入记录分开得出：
+//   两边都没写入、或都少了同一类时摘要也会一致，不能据此算通过。返回缺的部分，齐全时返回空字符串。
+function importGap(records, expectedTypes) {
+  const list = records || [];
+  if (!list.length) return '没有导入记录';
+  const failed = list.filter((record) => !IMPORTED_STATUSES.has(record.status));
+  if (failed.length) return `没有导入成功：${sourceNames(failed.map((record) => record.sourceType))}`;
+  const missing = expectedTypes.filter((type) => !list.some((record) => record.sourceType === type));
+  return missing.length ? `缺少导入记录：${sourceNames(missing)}` : '';
+}
+
 function describeNotAdmitted(report) {
   const reason = report.admissions.at(-1)?.reason;
   return reason && reason !== 'admitted' ? NOT_ADMITTED_REASONS[reason] || reason : '取消时仍在等待';
@@ -279,11 +294,14 @@ function judgeProfile(profileId, reports, baselines) {
     const baseline = baselines.find((item) => item.action === main.action);
     if (baseline?.status !== 'completed') uncovered.push('原来的单线程方式没有完成，无法对照结果');
     else if (baseline.digest !== main.digest) problems.push('结果与原来的单线程方式不一致');
-    // 两边都没有写入时结果也会一致，不能据此算通过。
-    const records = main.records || [];
-    const failed = records.filter((record) => !IMPORTED_STATUSES.has(record.status));
-    if (main.action === 'import' && !records.length) uncovered.push('没有导入记录，写入部分没有验收到');
-    if (failed.length) uncovered.push(`没有导入成功：${failed.map((record) => SOURCE_LABELS[record.sourceType] || record.sourceType).join('、')}，写入部分没有验收到`);
+    if (main.action === 'import') {
+      const compared = baseline?.status === 'completed';
+      const expected = sourceTypesOf(main.records, compared ? baseline.records : []);
+      const gap = importGap(main.records, expected);
+      if (gap) uncovered.push(`${gap}，写入部分没有验收到`);
+      const baselineGap = compared ? importGap(baseline.records, expected) : '';
+      if (baselineGap) uncovered.push(`原来的单线程方式${baselineGap}，无法对照写入结果`);
+    }
   }
   if (cancel?.status === 'completed') uncovered.push('取消：文件太小，取消前已经完成');
   else if (cancel?.status === 'cancelled' && (cancel.cancellation.status !== 'cancelled' || cancel.cancellation.elapsedMs > CANCEL_LIMIT_MS)) {
@@ -304,7 +322,9 @@ function compareWithBaseline(reports) {
   return reports.filter((item) => item.baseline).map((previous) => {
     const current = reports.find((item) => !item.baseline && item.profileId === null && item.action === previous.action);
     const finished = previous.status === 'completed' && current?.status === 'completed';
-    return { action: previous.action, verdict: !finished ? 'NOT_COVERED' : previous.digest === current.digest ? 'PASS' : 'FAIL',
+    const expected = finished ? sourceTypesOf(previous.records, current.records) : [];
+    const covered = previous.action !== 'import' || (finished && !importGap(previous.records, expected) && !importGap(current.records, expected));
+    return { action: previous.action, verdict: !finished || !covered ? 'NOT_COVERED' : previous.digest === current.digest ? 'PASS' : 'FAIL',
       elapsedMs: current?.elapsedMs ?? null, baselineElapsedMs: previous.elapsedMs ?? null };
   });
 }

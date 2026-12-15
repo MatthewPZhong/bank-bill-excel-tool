@@ -55,18 +55,44 @@ test('没有错误码时，结论里不带可能含文件名的出错说明', ()
   assert.deepEqual(verdict.notes, ['运行失败：原因见运行窗口']);
 });
 
-test('有原表没有导入成功时不算通过：两边都没有写入，摘要一样也说明不了问题', () => {
+test('有原表没有导入成功时不算通过：两边都没有写入，摘要一样也说明不了问题；对照组同样的情况一并写明', () => {
   const records = (status) => [{ sourceType: 'dispute', status: 'success' }, { sourceType: 'channel', status }];
   const verdictWith = (status) => verdictOf(IMPORT, [run('import', null, { records: records(status) }), run('import', IMPORT, { records: records(status) })]);
   for (const status of ['success', 'success_with_skips', 'all_skipped']) assert.equal(verdictWith(status).verdict, 'PASS', status);
   for (const status of ['failed_conflict', 'failed_validation']) {
     const { verdict, notes } = verdictWith(status);
-    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入成功：VCC通道明细，写入部分没有验收到']], status);
+    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入成功：VCC通道明细，写入部分没有验收到',
+      '原来的单线程方式没有导入成功：VCC通道明细，无法对照写入结果']], status);
   }
   for (const missing of [undefined, []]) {
     const { verdict, notes } = verdictOf(IMPORT, [run('import', null, { records: missing }), run('import', IMPORT, { records: missing })]);
-    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入记录，写入部分没有验收到']], JSON.stringify(missing));
+    assert.deepEqual([verdict, notes], ['NOT_COVERED', ['没有导入记录，写入部分没有验收到', '原来的单线程方式没有导入记录，无法对照写入结果']],
+      JSON.stringify(missing));
   }
+});
+
+test('对照组与旧版本的导入记录同样要齐全：没有记录、少一类原表都算没有验收到', () => {
+  const both = [{ sourceType: 'channel', status: 'success' }, { sourceType: 'dispute', status: 'success' }];
+  const disputeOnly = [{ sourceType: 'dispute', status: 'success' }];
+  const verdictWith = (baselineRecords, mainRecords) => verdictOf(IMPORT, [run('import', null, { records: baselineRecords }), run('import', IMPORT, { records: mainRecords })]);
+  assert.deepEqual(verdictWith(both, both).verdict, 'PASS');
+  for (const [baselineRecords, mainRecords, expected] of [
+    [[], both, ['原来的单线程方式没有导入记录，无法对照写入结果']],
+    [undefined, both, ['原来的单线程方式没有导入记录，无法对照写入结果']],
+    [both, disputeOnly, ['缺少导入记录：VCC通道明细，写入部分没有验收到']],
+    [disputeOnly, both, ['原来的单线程方式缺少导入记录：VCC通道明细，无法对照写入结果']],
+    [[{ sourceType: 'channel', status: 'failed' }, both[1]], both, ['原来的单线程方式没有导入成功：VCC通道明细，无法对照写入结果']]
+  ]) {
+    const { verdict, notes } = verdictWith(baselineRecords, mainRecords);
+    assert.deepEqual([verdict, notes], ['NOT_COVERED', expected], JSON.stringify([baselineRecords, mainRecords]));
+  }
+  const current = [run('import', null, { records: both, elapsedMs: 7 })];
+  const old = (records) => run('import', null, { baseline: true, elapsedMs: 100, records });
+  assert.equal(compareWithBaseline([...current, old(both)])[0].verdict, 'PASS');
+  for (const records of [[], undefined, disputeOnly, [{ sourceType: 'channel', status: 'failed' }, both[1]]]) {
+    assert.equal(compareWithBaseline([...current, old(records)])[0].verdict, 'NOT_COVERED', JSON.stringify(records));
+  }
+  assert.equal(compareWithBaseline([run('import', null, { records: disputeOnly }), old(both)])[0].verdict, 'NOT_COVERED', '新代码少一类');
 });
 
 test('取消太慢或被强制结束时判为未通过', () => {

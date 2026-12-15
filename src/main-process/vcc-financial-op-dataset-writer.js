@@ -956,8 +956,8 @@ async function emitReconstructedDisputeRows(db, scope, archiveSources, emit) {
               emit(values.map((value) => (value == null ? '' : String(value))));
               return;
             }
-            // 按 DISPUTE_CHECK_HEADERS 的列序给出入库并用于匹配、回填的值：日期单元格的原文是序列号，
-            //   金额可能带浮点尾数，CNH 已按 CNY 入库；照原文输出就对不上通道明细里回填的值。
+            // 按 DISPUTE_CHECK_HEADERS 的列序给出入库的值（匹配与跨账期比对用）：日期单元格的原文是序列号，
+            //   金额可能带浮点尾数，CNH 已按 CNY 入库；照原文输出就与入库的值对不上。通道行自动回填的值以导入记录为准。
             emit([
               mapped.mainReconId, mapped.billDate, mapped.subject,
               mapped.settlementCurrency, mapped.settlementAmount, mapped.receivedAmount,

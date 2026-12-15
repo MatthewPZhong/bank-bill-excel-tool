@@ -117,8 +117,9 @@ function createChannelPreprocessor({ targetMonth, findDispute, hasDisputeNumber 
       if (unreadable('通道名称')) return rejectUnreadable('通道名称');
       const channelName = text(valueOf('通道名称'));
       const visibleName = cellText(valueOf('通道名称'), cellTypeOf('通道名称'));
-      // 行映射按原文认 CITI；带着看不见的字符时会被当成别的通道，改用另一组币种、金额。
-      if (channelName !== 'CITI' && visibleName.replace(/\p{Cc}/gu, '') === 'CITI') {
+      // 行映射按原文认 CITI；带着看不见的字符时会被当成别的通道，改用另一组币种、金额。换行一类的字符与
+      //   hasInnerControlChar 同一范围（含 U+0085、行分隔符、段分隔符），去掉后再去首尾空白。
+      if (channelName !== 'CITI' && text(visibleName.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, '')) === 'CITI') {
         return reject('通道名称', '通道名称“CITI”前后带有换行等看不见的字符，无法确定使用哪一组币种和金额；请在原表中改为 CITI 后重新导入');
       }
       if (!channelName) return result;

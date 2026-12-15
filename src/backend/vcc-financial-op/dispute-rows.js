@@ -7,7 +7,7 @@ const { EXCEL_ERROR_LITERALS } = require('../file-service/common');
 const { canonicalizeDecimal } = require('../../main-process/financial-decimal');
 const { MAX_FRACTION_DIGITS, MAX_EXCEL_SIGNIFICANT_DIGITS, canonicalizeVccAmount, decimalMetrics } = require('./amount-rules');
 const { SOURCE_TYPES, getSourceDefinition } = require('./definitions');
-const { TEXT_CELL_TYPES, cellText, hasInnerControlChar, normalizeDate, normalizeIncomingVccCurrency } = require('./row-mapper');
+const { TEXT_CELL_TYPES, cellText, hasInnerControlChar, isUnsupportedChineseDate, normalizeDate, normalizeIncomingVccCurrency } = require('./row-mapper');
 
 const DISPUTE_HASH_VERSION = 1;
 
@@ -26,7 +26,7 @@ function amountText(raw) {
   return Number(rounded) === parsed ? rounded : raw;
 }
 
-// 比对内容只含匹配与回填用到的列；其余列（如系统更新时间）变化不算内容变化。
+// 比对内容只含必填的六列（主对账ID、主体、BillDate、结算币种、结算金额、实际到账金额）；其余列（如系统更新时间）变化不算内容变化。
 function disputeContentHash(row) {
   return crypto.createHash('sha256').update(JSON.stringify([
     row.mainReconId, row.subject, row.billDate, row.settlementCurrency, row.settlementAmount, row.receivedAmount
@@ -75,8 +75,10 @@ function mapDisputeRow({ values, keyCellType, cellTypeOf = () => undefined, shee
     subject: read('公司主体', (value) => value),
     billDate: read('BillDate', (value) => {
       const billDate = normalizeDate(value, { strict: true });
-      if (!billDate) throw new Error(`BillDate“${value}”无法解析为有效日期（须是 2000～2099 年的日期）`);
-      return billDate;
+      if (billDate) return billDate;
+      throw new Error(isUnsupportedChineseDate(value)
+        ? `BillDate“${value}”无法解析为有效日期（写了年、月、日的只认 2026年6月12日 这种写法，请改为 2026-06-12）`
+        : `BillDate“${value}”无法解析为有效日期（须是 2000～2099 年的日期）`);
     }),
     settlementCurrency: read('结算币种', (value) => normalizeIncomingVccCurrency(value, '结算币种').businessCurrency),
     settlementAmount: read('结算金额', (value) => canonicalizeVccAmount(amountText(value), '结算金额')),

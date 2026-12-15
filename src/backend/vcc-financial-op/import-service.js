@@ -164,7 +164,7 @@ function statVerifiedArchiveFiles(files, archiveHandoffFiles) {
   }));
 }
 
-// 同一批里拒付明细固定最先处理：通道明细的主体与空值回填依赖它。其余原表保持所选文件的顺序。
+// 同一批里拒付明细固定最先处理：通道明细的主体依赖它。其余原表保持所选文件的顺序。
 function orderSourceGroups(grouped) {
   return new Map([...grouped].sort(([left], [right]) => (
     Number(right === SOURCE_TYPES.DISPUTE) - Number(left === SOURCE_TYPES.DISPUTE)

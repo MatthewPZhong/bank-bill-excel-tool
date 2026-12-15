@@ -287,6 +287,20 @@ function getDisputeDeleteEvidence(db, targetMonth) {
 }
 
 // 匹配范围是库中全部拒付明细：内存里只放 主对账ID → 行 id，命中后再按 id 取内容。
+// 十进制数字的数值：Unicode 把每种文字的 0～9 连续编码，几套数字相邻时也按 10 个一组，从这一段的开头数起即可。
+function digitValue(char) {
+  const code = char.codePointAt(0);
+  if (code <= 0x39) return code - 0x30;
+  let start = code;
+  while (/\p{Nd}/u.test(String.fromCodePoint(start - 1))) start -= 1;
+  return (code - start) % 10;
+}
+
+// 编号里的十进制数字（含全角和其他文字的数字）依次取出；㎡ 这类符号不经兼容展开，不会多出数字。
+function decimalDigitsOf(text) {
+  return Array.from(text, (char) => (/\p{Nd}/u.test(char) ? String(digitValue(char)) : '')).join('');
+}
+
 function createDisputeLookup(db) {
   const ids = new Map();
   for (const row of db.prepare('SELECT id, main_recon_id FROM vcc_fin_op_dispute_rows').iterate()) {
@@ -299,13 +313,14 @@ function createDisputeLookup(db) {
   let numbers = null;
   return Object.freeze({
     size: ids.size,
-    // 通道「主对账id」存成数值时用：有没有编号只看数字部分时与它相同（000123、R-0123 都算 123，全角数字也算）。
+    // 通道「主对账id」存成数值时用：有没有编号只看数字部分时与它相同（000123、R-0123 都算 123，全角数字和其他文字的
+    //   十进制数字也算，㎡ 这类符号不算）。
     //   极少用到，第一次用到才整理；超过 15 位的数值已由调用方拒绝，这样的编号不放进来。
     hasDisputeNumber(number) {
       if (!numbers) {
         numbers = new Set();
         for (const mainReconId of ids.keys()) {
-          const digits = mainReconId.normalize('NFKC').replace(/\D+/g, '');
+          const digits = decimalDigitsOf(mainReconId);
           if (digits && Number(digits) < 1e15) numbers.add(Number(digits));
         }
       }

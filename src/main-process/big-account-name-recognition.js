@@ -73,13 +73,17 @@ const DATE_TAIL_PATTERN = new RegExp([
   '^(?:st|nd|rd|th|[qh])(?![a-z])',
   `^${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR}(?!${TAIL_YEAR}(?!${TAIL_MONTH_AFTER_YEAR})))`
 ].join('|'), 'u');
-// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举，括号除外；「ー」「一」是输入法常打成横线的字
-const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{Pi}\p{Pf}\p{S}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
+// 连接两个数字的符号和文字。符号按 Unicode 类别认，不逐个列举，括号除外；修饰字母（撇号 ʼ 等）看上去也是符号；
+//   「ー」「一」是输入法常打成横线的字
+const TAIL_JOINER_PATTERN = /\s*(?:(?:[\p{Pd}\p{Pc}\p{Po}\p{Pi}\p{Pf}\p{S}\p{Lm}ー一至到和與与及]|(?<![a-z])(?:to|and)(?![a-z]))\s*)+/gu;
 
-// 先统一写法再判断：全角转半角，去掉看不见的字符，连接符号连同两侧空格都记成「-」（千分位逗号保留）
+// 先统一写法再判断：全角转半角，去掉看不见的字符，连接符号连同两侧空格都记成「-」（千分位逗号保留）。
+//   连接符号在兼容转换前后各认一次：№、℅ 转换后成了字母（No、c/o），只在转换后认会漏掉；哪一次像日期都算
 function isDateTail(tail) {
-  const text = tail.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase();
-  return DATE_TAIL_PATTERN.test(/^,\d{3}(?!\d)/.test(text) ? text : text.replace(TAIL_JOINER_PATTERN, '-').replace(/\s+/g, ' '));
+  const visible = tail.replace(/\p{Default_Ignorable_Code_Point}/gu, '');
+  const unify = (text) => (/^,\d{3}(?!\d)/.test(text) ? text : text.replace(TAIL_JOINER_PATTERN, '-').replace(/\s+/g, ' '));
+  return DATE_TAIL_PATTERN.test(unify(visible.normalize('NFKC').toLowerCase()))
+    || DATE_TAIL_PATTERN.test(unify(visible.replace(TAIL_JOINER_PATTERN, '-').normalize('NFKC').toLowerCase()));
 }
 
 // v3.2.29 带空格的网银账单账户号：名称里的空格按有无、位置都不区分（NGN wallet 2、NGNwallet2、NGN wallet2 是同一个账号），

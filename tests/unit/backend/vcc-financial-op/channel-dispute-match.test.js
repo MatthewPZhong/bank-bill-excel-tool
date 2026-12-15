@@ -259,11 +259,26 @@ test('零宽空格、变体选择符等看不见的字符不影响匹配、判�
     // U+FEFF 在首尾时 trim 会去掉，仍按 CITI 处理（不需要 billdate）
     assert.equal(run({ 通道名称: `CITI${hidden}`, billdate: '' }).problem?.field, hidden === '\ufeff' ? undefined : '通道名称', label);
   }
+  // 换行一类的字符（含 U+0085、行分隔符 U+2028、段分隔符 U+2029）去掉后是 CITI，或去掉后首尾只剩空格：同样不猜用哪一组
+  for (const 通道名称 of ['CITI \u0085', '\u0085 CITI', 'CI\u2028TI', 'CI\u2029TI', 'CI\nTI']) {
+    for (const 主对账id of ['R-1', 'X']) {
+      const row = run({ 主对账id, 通道名称, billdate: '', 结算币种: '', 实际到账金额: '' });
+      assert.deepEqual([row.problem?.field, row.backfills.length], ['通道名称', 0], `${JSON.stringify(通道名称)} ${主对账id}`);
+    }
+  }
+  // 首尾的行分隔符、空格会被去掉，行映射也按 CITI 计算，两边一致，不拦
+  assert.equal(run({ 通道名称: 'CITI\u2028 ', billdate: '' }).problem, null);
 });
 
 test('没匹配上时不存在的账单日期不滚入下月去补 billdate', () => {
   const row = run({ 主对账id: 'X', billdate: '', 账单日期: '06/31/2026' }, { targetMonth: '2026-07' });
   assert.deepEqual([row.problem?.field, row.backfills.length], ['billdate', 0]);
+  // 写了年、月、日的只认「2026年6月12日」：06月12日-2026 不能按日/月/年读成 12 月 6 日
+  for (const 主对账id of ['R-1', 'X']) {
+    const chinese = run({ 主对账id, billdate: '', 账单日期: '06月12日-2026' });
+    assert.deepEqual([chinese.problem?.field, chinese.backfills.length], ['billdate', 0], 主对账id);
+    assert.equal(run({ 主对账id, billdate: '', 账单日期: '2026年6月12日' }).at('billdate'), '2026-06-12', 主对账id);
+  }
   for (const 账单日期 of ['2026-06-12 08:05:09 +0800', '2026-06-12 08:05:09 +08:00', '2026-06-12 08:05:09 UTC', '2026-06-12 08:05 Z']) {
     assert.equal(run({ 主对账id: 'X', billdate: '', 账单日期 }).at('billdate'), '2026-06-12', `时间与时区之间有空格：${账单日期}`);
   }

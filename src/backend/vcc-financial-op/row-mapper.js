@@ -62,10 +62,22 @@ function formatDate(date) {
   ].join('-');
 }
 
+// 写了年、月、日的日期只认「2026年6月12日」这种写法：公共解析把「月」换成横线、去掉「日」，06月12日-2026 会按日/月/年
+//   读成 12 月 6 日，13月06日-2026 会把月、日换过来；同表月日核对也认不出这类写法。原有日期列不受影响。
+const CHINESE_UNIT = /[年月日号]/;
+const CHINESE_FULL_DATE = /^\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/;
+// 只看单元格原文：日期单元格读出的是数值或日期对象，日期对象转成的文字可能带「日本標準時」这类时区名。
+function isUnsupportedChineseDate(value) {
+  if (typeof value !== 'string') return false;
+  const raw = text(value);
+  return CHINESE_UNIT.test(raw) && !CHINESE_FULL_DATE.test(raw);
+}
+
 // strict：不存在的日期（06/31/2026）不滚入下月，返回 null。不是 2000～2099 年的也返回 null：八位日期存成数值会丢掉前导零，
-//   1122026（显示成 01122026）会按日期序号读成 4971 年。
+//   1122026（显示成 01122026）会按日期序号读成 4971 年。写了年、月、日却不是「2026年6月12日」写法的也返回 null。
 function normalizeDate(value, { strict = false } = {}) {
   const raw = text(value);
+  if (strict && isUnsupportedChineseDate(value)) return null;
   const normalizedValue = typeof value === 'string'
     && /^\d{1,7}(?:\.\d+)?$/.test(raw)
     && !/^\d{6}$/.test(raw)
@@ -438,6 +450,7 @@ module.exports = {
   TEXT_CELL_TYPES,
   cellText,
   hasInnerControlChar,
+  isUnsupportedChineseDate,
   normalizeYearMonth,
   normalizeDate,
   monthOfDate,

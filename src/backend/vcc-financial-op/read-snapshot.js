@@ -642,14 +642,14 @@ function loadDeleteEvidenceV2(db, {
   });
 }
 
-// 拒付明细决定通道明细的主体与回填值：仍被依赖时不能先删（spec §3.3）。
+// 通道明细导入时按拒付明细确定主体：仍被依赖时不能先删（spec §3.3）。
 function disputeDeleteBlock(evidence) {
   const { matchedMonths } = evidence.dispute;
   const label = SOURCE_LABELS[SOURCE_TYPES.DISPUTE];
   if (evidence.effectiveCounts[SOURCE_TYPES.CHANNEL] > 0) {
     return {
       code: 'dispute-channel-exists',
-      message: `${evidence.targetMonth} 已有${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}，其主体与回填值来自${label}；请先删除该月${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}`
+      message: `${evidence.targetMonth} 已有${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}，导入时已按${label}确定主体；请先删除该月${SOURCE_LABELS[SOURCE_TYPES.CHANNEL]}`
     };
   }
   if (matchedMonths.length > 0) {

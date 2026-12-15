@@ -819,7 +819,7 @@ function detailSourceScope(db, targetMonth, sourceType) {
     JOIN vcc_fin_op_effective_rows AS effective ON effective.id = anomaly.effective_row_id
     WHERE effective.target_month = ? AND effective.source_type = ?
   `, [targetMonth, sourceType]);
-  // 通道有效行与拒付行的匹配关系随该月通道明细一起删除，释放已占用的拒付金额。
+  // 通道有效行与拒付行的匹配关系随该月通道明细一起删除，这些拒付明细不再被占用（一条拒付只对应一条通道行）。
   const X = sourceType === SOURCE_TYPES.CHANNEL ? countRows(db, `
     SELECT COUNT(*) AS row_count FROM vcc_fin_op_channel_dispute_matches WHERE target_month = ?
   `, [targetMonth]) : 0;
