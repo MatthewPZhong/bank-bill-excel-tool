@@ -183,3 +183,26 @@
 | `renderer-lifecycle` 的 AI助手浮窗 2 条（等待区与胶囊等宽、关闭键透明度） | 测试窗口不显示，Windows CI 上不出帧，CSS 过渡停在起始值；用例按固定 320ms 等过渡结束 | 测试页注入样式关掉 CSS 过渡（只核对结束状态；`assistant.js` 不依赖 `transitionend`；关键帧动画保留） |
 
 `feat/position-backend-reset`、`feat/ai-assistant-floating-window` 上的同名测试文件未改，两个分支继续开发时需同步。
+
+## 合并、标签与发布（清单 E–F）
+
+时间均为 PST。
+
+| 项目 | 结果 |
+| --- | --- |
+| PR CI | `049ea85b`（run 48250620437，2026-12-08 23:16–23:33）通过，11 项（静态、单测 6 片、集成 2 片、`smoke-test`、`build`）。被取代的 `11943589`（run 48250565714）已取消 |
+| 评审 | PR 23:16 转为可合并，Codex 自动审查在 `049ea85b` 上完成（23:21），没有发现问题；无评审对话，PR 为 `CLEAN` |
+| 合并 | PR #267 以 merge commit 合并（2026-12-08 23:38），`M` = `5b810633bddaf53b58db0b16ff82a3f01b570d6e`，父提交 `b5d49722`、`049ea85b`；合并时指定 PR 头为 `049ea85b`，合并前核对远端 main 仍为 `b5d49722`、已在 release 历史中；合并后 `origin/main` = `M`，`M` 中版本号为 3.2.26，代码树与 `049ea85b` 相同（`ddb2854f`）；策略历史的来源提交（`8833019b`、`b5d49722` 等）在 main 上可达 |
+| main CI | `M`（main push，run 48253716191，23:38–23:58）11 项全部通过 |
+| 正式标签 | 附注标签 `v3.2.26`（对象 `bbc1ddc6754ae36386bf59505689a6d386836e96`）→ `5b810633`，2026-12-09 00:10 推送；推送前核对远端 main 仍为 `M`、本地与远端均无该标签，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程 | run 48258445434，推送后触发；`production-release` 审批：用户 2026-12-09 授权后经 `gh` 批准（00:11）；21 个步骤全部成功（00:10–01:10，含审批等待）。Windows 上 `release-check`：lint、架构检查（644 个提交）、smoke 通过；单测 10476 个用例，10421 通过、55 跳过、0 失败；集成 101 个脚本全部通过；之后的启动进程语义、打包内容、后台执行 canary、更新产物与已发布 Release 回读均通过 |
+| Release | [v3.2.26](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.26)，2026-12-09 01:09 发布，非 draft、非 prerelease，为 Latest |
+| 产物 | `bank-bill-excel-tool-setup-3.2.26.exe`（107039972 字节）、`bank-bill-excel-tool-setup-3.2.26.exe.blockmap`（112062）、`bank-bill-excel-tool-portable-3.2.26.exe`（106543102）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.26`，`path` 与 `files[0].url` 均为安装包，`size` 与安装包附件一致；本机下载安装包重算 SHA512（base64）与 `latest.yml` 一致，sha256 与 GitHub 附件摘要一致（`a827fc6f…5e63`）；`latest.yml` 本身的 sha256 与附件摘要一致 |
+| 未做 | Windows 实机安装、升级与各模块验收（B208、B215、B218、B224）；WorkBuddy 真实联调（B214）；均在发布后进行 |
+
+## 结论
+
+v3.2.26 已发布并完成自动核验：Amazon Inbounds单管理（默认不启用）、通用设置（托盘 / 开机自启动，「开启应用后台」升级后默认生效）与 AI助手浮窗（默认不启用）、单一日期文件过滤原始账单、平盘对账数据处理后端清空（升级后首次启动删除平盘历史数据）、工具箱加固、动态背景特效随本版发出。合并前资金口径人工复核均已通过（B223 关闭；B227 第 1 项、B221、B222 接受现状），B213 按收窄口径关闭。发布后待补 B208、B214、B215、B218、B224；顺延至 v3.2.27 的见上「遗留项处置」。本轮没有新登记 backlog 条目：首轮 Windows CI 的 4 处失败都在测试，已在 `11943589` 修正。
+
+分支清理：用户 2026-12-09 授权后，删除已被 `v3.2.26` 标签包含的分支：`release/v3.2.26`（本地与远端，远端删除前核对仍为 `049ea85b`）；`feat/position-backend-reset`、`fix/toolbox-worker-hardening`、`feat/single-date-statement-filter`、`feat/dynamic-background-effect`、`feat/amazon-inbounds-management`、`feat/ai-assistant-floating-window`（只有本地分支）。删除前逐个核对分支是 `v3.2.26` 的祖先，用 `git branch -d` 删除；平盘、工具箱、动态背景、AI助手四个工作树没有未提交改动，先用 `git worktree remove` 移除；主检出删除时已由另一会话切到 `feat/statement-dual-template-check`，未改动。`chore/test-fixture-overseas-banks` 未被任何正式标签包含，不删，去向待定；`docs/v3.2.23-release-record`（PR #262）尚未合并，不受本版影响。
