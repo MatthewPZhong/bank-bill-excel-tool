@@ -579,8 +579,10 @@ test('币种取自账单内容：待选择上下文整批勾选才进只选账�
     ['normalizeCell', 'buildBigAccountOrderEvidence', 'buildRecognizedBigAccountAssignments', 'createRowCurrencyFromContentMixedSelectionError'],
     [normalize, loadEvidenceBuilder(), buildAssignments, loadFunction(
       'createRowCurrencyFromContentMixedSelectionError',
-      ['path', 'FileValidationError', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD'],
-      [path, FileValidationError, '币种取自账单内容']
+      ['path', 'FileValidationError', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'isFilenameMappingMode', 'readTemplateAccountValuesForLog',
+        'database', 'maskAccountLikeTextForLog'],
+      [path, FileValidationError, '币种取自账单内容', () => false, (template) => (template ? ['7654321'] : []),
+        { getTemplate: (templateId) => ({ id: templateId }) }, loadFunction('maskAccountLikeTextForLog', [], [])]
     )]
   );
   const prepared = { previewOnly: true, statementSelectionSessionId: 'name-evidence-session' };
@@ -596,6 +598,8 @@ test('币种取自账单内容：待选择上下文整批勾选才进只选账�
     (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
       && /分开导入/.test(error.message)
       && error.detailLines.join('\n') === '文件「7654321.xlsx」'
+      // 文件名里的账号只在界面显示，落盘的明细按模板的已知账号脱敏（Codex 审查第 1 轮 P2）
+      && !error.persistedDetailLines.join('\n').includes('7654321')
   );
 });
 

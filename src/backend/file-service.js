@@ -298,6 +298,9 @@ function buildMappedRows({
   readOptions = {},
   // v3.2.16：MerchantId「原始账单仅有币种无账户号」时为 { templateName, pairs: [{ currency, merchantId }] }
   currencyBigAccountMapping = null,
+  // v3.2.31「币种取自账单内容」：币种只取账单内容，不用账户映射「无币种时的币种」兜底（含拆分行的底稿），
+  //   空币种由生成前核对拦下（spec D5、D6；Codex 审查第 1 轮 P1 ⚠️ 资金口径）
+  rowCurrencyFromContent = false,
   // v3.2.19：原始账单预处理「过滤账单」的过滤规则（main.js 只在勾选且规则有效时下发，否则为 null）
   preprocessRowFilterRules = null,
   // v3.2.19：原始账单预处理「重复账单过滤」——为 true 时每个源行的内容指纹写入 rowMetas[i].sourceRowKey，
@@ -1045,6 +1048,8 @@ function buildMappedRows({
       //   'conflict'（补上本表币种会让兜底不再执行、静默改变该行的币种与余额分组，按冲突跳过）；一致且兜底会生效时返回
       //   'account'（不补本表写法，如 usd，由兜底给出与同账户其他空币种行完全相同的值，余额分组不拆开）
       resolveAccountCurrencyStatus: (row, sheetCurrency) => {
+        // 「币种取自账单内容」没有账户映射的兜底币种：按普通行补本表币种
+        if (rowCurrencyFromContent) return '';
         const merchantIdText = normalizeCell(resolveRawValueByMapping(mainMapping.MerchantId, row, extractRowFeatureValues(row)));
         const accountOf = (key) => {
           const mapping = key ? findAccountMapping(key) : null;
@@ -2722,7 +2727,7 @@ function buildMappedRows({
             allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement
           });
 
-          if (!currencyResult.value || currencyResult.value === '') {
+          if ((!currencyResult.value || currencyResult.value === '') && !rowCurrencyFromContent) {
             const merchantIdValue = resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row);
             // v3.2.24 余额账单：与 MerchantId 查账户映射同一个键（去掉账号中间的空白），兜底币种取自同一条账户映射
             const merchantIdNormalized = balanceStatement

@@ -2363,17 +2363,21 @@ function resolvePendingReplacePaths(pendingContext) {
 
 // 「币种取自账单内容」：确认页对勾选的模板只选账号，与要选“账号 + 币种”的文件选法不同，不能同批进入确认页
 function createRowCurrencyFromContentMixedSelectionError(fileEntries) {
-  const fileNames = fileEntries
-    .filter((entry) => entry && entry.rowCurrencyFromContent === true)
-    .map((entry) => path.basename(entry.filePath || ''));
-  return new FileValidationError(
+  const flaggedEntries = fileEntries.filter((entry) => entry && entry.rowCurrencyFromContent === true);
+  const fileNames = flaggedEntries.map((entry) => path.basename(entry.filePath || ''));
+  const detailLines = fileNames.map((fileName) => `文件「${fileName}」`);
+  const error = new FileValidationError(
     'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION',
     `以下文件的模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，不能与需要选择大账号币种的文件同批导入，请分开导入。已取消本次导入。`,
-    {
-      detailLines: fileNames.map((fileName) => `文件「${fileName}」`),
-      context: { fileNames }
-    }
+    { detailLines }
   );
+  // 文件名里常带原始银行账号：落盘的明细按相关模板的已知账号脱敏（Codex 审查第 1 轮 P2）
+  const templateIds = Array.from(new Set(flaggedEntries.map((entry) => Number(entry.matchedTemplateId || 0)).filter(Boolean)));
+  error.logMaskValues = Array.from(new Set(templateIds.flatMap((templateId) => (
+    isFilenameMappingMode(templateId) ? [] : readTemplateAccountValuesForLog(database.getTemplate(templateId))
+  ))));
+  error.persistedDetailLines = detailLines.map((line) => maskAccountLikeTextForLog(line, error.logMaskValues));
+  return error;
 }
 
 function createPendingBigAccountSelectionContext(prepared, context) {
@@ -5504,6 +5508,8 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
   const merchantIdSavedValue = getPrimaryMappedField(savedMap.get('MerchantId')) || '';
   const merchantIdCustomInput = decodeCustomInputMappingValue(merchantIdSavedValue);
   const merchantIdManagedByBigAccounts = merchantIdCustomInput.isCustomInput;
+  // 「自己输入」时币种由大账号决定、Currency 映射清空；勾选「币种取自账单内容」时照常读回（与保存同一口径，Codex 审查第 1 轮 P1）
+  const currencyClearedByBigAccounts = merchantIdManagedByBigAccounts && !isRowCurrencyFromContentEnabled(currentMappings);
 
   return targetFields.map((fieldName) => {
     const savedMapping = savedMap.get(fieldName) || null;
@@ -5548,7 +5554,7 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
           ? savedValue || BALANCE_DISABLED_OPTION
           : fieldName === 'MerchantId' && merchantIdManagedByBigAccounts
             ? MERCHANT_ID_SELF_INPUT_OPTION
-            : fieldName === 'Currency' && merchantIdManagedByBigAccounts
+            : fieldName === 'Currency' && currencyClearedByBigAccounts
               ? ''
               : fieldName === 'Currency' && savedValue.startsWith(FIXED_FIELD_VALUE_PREFIX)
                 ? ''
@@ -5560,7 +5566,7 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
       mappedFields:
         fieldName === 'Balance' ||
         fieldName === 'MerchantId' ||
-        fieldName === 'Currency' && merchantIdManagedByBigAccounts ||
+        fieldName === 'Currency' && currencyClearedByBigAccounts ||
         (customInputMapping && customInputMapping.isCustomInput)
           ? []
           : isConcatMode
@@ -13757,6 +13763,8 @@ function buildMappedRowsForFile({
       currency: config.selectedCurrency
     },
     currencyBigAccountMapping: config.currencyBigAccountMapping || null,
+    // 「币种取自账单内容」：不用账户映射的兜底币种（D6），空币种留给生成前核对拦下
+    rowCurrencyFromContent: Boolean(config.rowCurrencyFromContent),
     preprocessRowFilterRules: config.preprocessRowFilterRules || null,
     crossSheetBackfillRule: config.crossSheetBackfillRule || null,
     crossSheetBackfillCurrencyCodes: config.crossSheetBackfillCurrencyCodes || null,
@@ -14514,39 +14522,61 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
 });
 
 // 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.2，D5）：勾选模板的条目里
-//   会进入明细的行（收入或支出有非 0 值），币种不能为空，且须在该行 MerchantId 所属大账号维护的币种里（取该文件所属渠道
-//   各子模板维护的币种并集，不分大小写）。不满足时整批不生成，按文件、账号、币种列出行号。
-//   要核对的条目：导入时标了 rowCurrencyFromContent 的，或没有记下模板 / 模板就是组配置模板、而组配置勾选了的
-//   （指定模板导入只有一个候选大账号时直接生成的条目不带标记）
+//   会进入明细的行（收入或支出有非 0 值）须已分配大账号（MerchantId 不为空），币种不能为空，且须在该行 MerchantId 所属大账号
+//   维护的币种里（取该文件所属渠道各子模板维护的币种并集，不分大小写）。不满足时整批不生成，按文件、账号、币种列出行号。
+//   要核对的条目：导入时标了 rowCurrencyFromContent 的；没有标记的按条目自己的模板判断（会话里的条目不带标记，
+//   Codex 审查第 1 轮 P2），没有记下模板 / 模板就是组配置模板时按组配置。
+//   本次核对内按模板、渠道缓存，只读主库，不解析枚举表（同轮 P2：每个子模板各读一遍整个渠道的配置）。
 function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
-  const configTemplateId = Number(config && config.template && config.template.id || 0);
+  const configTemplate = config && config.template ? config.template : null;
+  const configTemplateId = Number(configTemplate && configTemplate.id || 0);
+  const payloadCache = new Map();
+  const templatePayload = (templateId) => {
+    if (!templateId || isFilenameMappingMode(templateId)) return null;
+    if (!payloadCache.has(templateId)) payloadCache.set(templateId, database.getTemplateMappings(templateId) || null);
+    return payloadCache.get(templateId);
+  };
   const entries = (Array.isArray(fileEntries) ? fileEntries : []).filter((entry) => {
     if (!entry || !Array.isArray(entry.detailRows)) return false;
     if (entry.rowCurrencyFromContent === true) return true;
     const templateId = Number(entry.matchedTemplateId || 0);
-    return Boolean(config && config.rowCurrencyFromContent) && (!templateId || templateId === configTemplateId);
+    if (!templateId || templateId === configTemplateId) return Boolean(config && config.rowCurrencyFromContent);
+    const payload = templatePayload(templateId);
+    return Boolean(payload) && isRowCurrencyFromContentEnabled(payload.mappings);
   });
   if (!entries.length) return;
-  const currenciesByTemplate = new Map();
+  const currenciesByScope = new Map();
+  const involvedTemplates = new Map();
   const maintainedCurrenciesFor = (entry) => {
     const templateId = Number(entry.matchedTemplateId || 0) || configTemplateId;
-    if (!currenciesByTemplate.has(templateId)) {
-      const templateConfig = templateId ? getTemplateMappingConfig(templateId) : null;
+    const payload = templatePayload(templateId);
+    const template = payload ? payload.template : configTemplate;
+    if (template && template.id) involvedTemplates.set(Number(template.id), template);
+    const channelId = Number(template && template.channelId || 0);
+    const scopeKey = channelId ? `channel:${channelId}` : `template:${templateId}`;
+    if (!currenciesByScope.has(scopeKey)) {
+      const templateIds = channelId
+        ? database.listStatementChannelTemplates(channelId).map((sibling) => Number(sibling.id))
+        : [templateId];
+      if (templateId && !templateIds.includes(templateId)) templateIds.push(templateId);
+      const scoped = [];
+      templateIds.forEach((id) => {
+        const item = templatePayload(id);
+        if (item) mergeBigAccountConfigurationsInto(scoped, buildCompatibleBigAccounts({ mappings: item.mappings, bigAccounts: item.bigAccounts }));
+      });
       const byMerchant = new Map();
-      if (templateConfig) {
-        resolveChannelScopedBigAccounts(templateConfig.template, templateConfig.bigAccounts).forEach((account) => {
-          const merchantId = normalizeCell(account && account.merchantId);
-          if (!merchantId) return;
-          if (!byMerchant.has(merchantId)) byMerchant.set(merchantId, new Set());
-          (Array.isArray(account.currencies) ? account.currencies : []).forEach((currency) => {
-            const code = normalizeCell(currency).toUpperCase();
-            if (code) byMerchant.get(merchantId).add(code);
-          });
+      scoped.forEach((account) => {
+        const merchantId = normalizeCell(account && account.merchantId);
+        if (!merchantId) return;
+        if (!byMerchant.has(merchantId)) byMerchant.set(merchantId, new Set());
+        (Array.isArray(account.currencies) ? account.currencies : []).forEach((currency) => {
+          const code = normalizeCell(currency).toUpperCase();
+          if (code) byMerchant.get(merchantId).add(code);
         });
-      }
-      currenciesByTemplate.set(templateId, byMerchant);
+      });
+      currenciesByScope.set(scopeKey, byMerchant);
     }
-    return currenciesByTemplate.get(templateId);
+    return currenciesByScope.get(scopeKey);
   };
   const groups = new Map();
   const merchantIds = new Set();
@@ -14565,17 +14595,19 @@ function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
       // 与明细输出同一口径：收入、支出两列都在且都为空或 0 的行不进明细，不核对
       if (creditIndex >= 0 && debitIndex >= 0 && isZeroOrBlank(row[creditIndex]) && isZeroOrBlank(row[debitIndex])) return;
       const merchantId = normalizeCell(row[merchantIdIndex]);
-      if (!merchantId) return;
       const currency = normalizeCell(row[currencyIndex]).toUpperCase();
-      const accountCurrencies = maintained.get(merchantId);
-      if (currency && accountCurrencies && accountCurrencies.has(currency)) return;
-      const key = JSON.stringify([entry.filePath || '', merchantId, currency]);
+      // 没有分配大账号的交易同样拦下（Codex 审查第 1 轮 P1 ⚠️ 资金口径：只维护了自有账号时没有候选、直接生成，MerchantId 为空）
+      if (merchantId) {
+        const accountCurrencies = maintained.get(merchantId);
+        if (currency && accountCurrencies && accountCurrencies.has(currency)) return;
+        merchantIds.add(merchantId);
+      }
+      const key = JSON.stringify([entry.filePath || '', merchantId, merchantId ? currency : '']);
       if (!groups.has(key)) {
-        groups.set(key, { fileName: path.basename(entry.filePath || ''), merchantId, currency, rowNumbers: [] });
+        groups.set(key, { fileName: path.basename(entry.filePath || ''), merchantId, currency: merchantId ? currency : '', rowNumbers: [] });
       }
       const rowNumber = Number(rowMetas[index] && rowMetas[index].sourceRowNumber) || index + 2;
       groups.get(key).rowNumbers.push(rowNumber);
-      merchantIds.add(merchantId);
     });
   });
   if (!groups.size) return;
@@ -14585,18 +14617,24 @@ function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
     const shown = unique.slice(0, ROW_LIMIT).join('、');
     return unique.length > ROW_LIMIT ? `第 ${shown} 等 ${unique.length} 行` : `第 ${shown} 行`;
   };
-  const detailLines = Array.from(groups.values()).map((group) => (
-    `文件「${group.fileName}」大账号「${group.merchantId}」${group.currency ? `币种「${group.currency}」未维护` : '币种为空'}：${describeRows(group.rowNumbers)}`
-  ));
+  const describeGroup = (group) => {
+    if (!group.merchantId) return `文件「${group.fileName}」没有分配大账号`;
+    return `文件「${group.fileName}」大账号「${group.merchantId}」${group.currency ? `币种「${group.currency}」未维护` : '币种为空'}`;
+  };
+  const detailLines = Array.from(groups.values()).map((group) => `${describeGroup(group)}：${describeRows(group.rowNumbers)}`);
   const rowCount = Array.from(groups.values()).reduce((sum, group) => sum + new Set(group.rowNumbers).size, 0);
   const error = new FileValidationError(
     'ROW_CURRENCY_NOT_MAINTAINED',
-    `模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，有 ${rowCount} 行的币种为空或不在所分配大账号维护的币种里，未生成账单；`
-      + '请在【维护大账号】中补充币种，或核对原始账单后重新导入',
+    `模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，有 ${rowCount} 行没有分配大账号，或币种为空、不在所分配大账号维护的币种里，未生成账单；`
+      + '请在【维护大账号】中补充账号或币种，或核对原始账单后重新导入',
     { detailLines }
   );
-  // 账号只在界面显示：落盘的明细与摘要按已知账号脱敏（与渠道余额方式冲突同一口径）
-  error.logMaskValues = Array.from(merchantIds);
+  // 账号只在界面显示：落盘的明细与摘要按已知账号脱敏——所分配的大账号，以及相关模板的账户映射原账号等
+  //   （文件名里常带原始银行账号，如 A123.xlsx；Codex 审查第 1 轮 P2）
+  error.logMaskValues = Array.from(new Set([
+    ...merchantIds,
+    ...Array.from(involvedTemplates.values()).flatMap((template) => readTemplateAccountValuesForLog(template))
+  ]));
   error.persistedDetailLines = detailLines.map((line) => maskAccountLikeTextForLog(line, error.logMaskValues));
   throw error;
 }
@@ -20077,6 +20115,7 @@ async function handleFilenameMappingImport(prepared) {
       const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
         || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
         || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+        || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
         ? createDetailedErrorResult
         : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
       return buildResult({
@@ -20916,6 +20955,7 @@ function registerFileHandlers() {
         const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
           ? createDetailedErrorResult
           : createErrorResult;
         return buildResult({
@@ -21351,6 +21391,7 @@ function registerFileHandlers() {
         const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
           ? createDetailedErrorResult
           : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
         // v3.2.22 B45（Codex 第七、八轮）：多模板分组生成的错误（还原不完整、导出位置不安全、写出期间被改动等）报错文件名、
@@ -21669,6 +21710,7 @@ function registerFileHandlers() {
           clearPendingManualBalancePrompt();
           // v3.2.21：渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId 时带回明细供弹窗列出
           const buildResult = error.code === 'CHANNEL_BALANCE_MODE_MISMATCH' || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+            || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
             ? createDetailedErrorResult
             : createErrorResult;
           return buildResult({

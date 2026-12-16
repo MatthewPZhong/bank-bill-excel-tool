@@ -294,15 +294,34 @@ function createEnvironment(dir, label, overrides = {}) {
   }));
   // 「币种取自账单内容」：与 main.js 相同，批次构建前用真实的逐行币种核对（大账号取所属渠道范围）
   const rowCurrencyCheck = loadMainFunctions(
-    ['assertRowCurrenciesFromContent', 'resolveChannelScopedBigAccounts', 'mergeBigAccountConfigurationsInto', 'maskAccountLikeTextForLog'],
+    ['assertRowCurrenciesFromContent', 'resolveChannelScopedBigAccounts', 'mergeBigAccountConfigurationsInto', 'maskAccountLikeTextForLog',
+      'isFilenameMappingMode', 'isRowCurrencyFromContentEnabled', 'buildCompatibleBigAccounts', 'decodeCustomInputMappingValue',
+      'readTemplateAccountValuesForLog', 'collectTemplateAccountValuesForLog'],
     {
       path,
       normalizeCell,
       parseNumericValue: require('../../src/backend/file-service/normalizers').parseNumericValue,
       FileValidationError,
       ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: '币种取自账单内容',
+      ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION: '是',
+      FILENAME_MAPPING_TEMPLATE_ID: '__FILENAME_MAPPING__',
+      FIXED_FIELD_VALUE_PREFIX: FIXED,
+      MERCHANT_ID_MULTI_ACCOUNT_MARKER: MULTI,
+      MERCHANT_ID_CURRENCY_ONLY_MARKER: require('../../src/backend/file-service/common').MERCHANT_ID_CURRENCY_ONLY_MARKER,
+      MERCHANT_ID_CURRENCY_ONLY_OPTION: '原始账单仅有币种无账户号',
+      MERCHANT_ID_SELF_INPUT_OPTION: '自己输入',
       getTemplateMappingConfig,
-      database
+      // 本装置的映射与大账号放在内存表里（见 getTemplateMappingConfig），核对读主库的模板配置时从这里取
+      database: Object.assign(Object.create(database), {
+        getTemplateMappings: (templateId) => {
+          const template = database.getTemplate(templateId);
+          return template ? {
+            template,
+            mappings: exportMappingsByTemplateId.get(Number(templateId)) || [],
+            bigAccounts: bigAccountsByTemplateId.get(Number(templateId)) || []
+          } : null;
+        }
+      })
     }
   );
   const realMerchantLookupFlags = loadMainFunctions(['buildManagedMerchantLookupFlags', 'isRowCurrencyFromContentEnabled'], {
@@ -1933,9 +1952,9 @@ async function verifyFileNameAccountRecognition(dir) {
   // 与要选“账号 + 币种”的文件同批：整批拒绝，提示分开导入
   const mixedSelection = await run('step2k-row-currency-mixed', [fileA, ownB], { setup: (env) => rowCurrencyTemplate(env, { withLegacy: true }) });
   assertEq([mixedSelection.preview && mixedSelection.preview.status, mixedSelection.preview && mixedSelection.preview.errorCode,
-    mixedSelection.pending, mixedSelection.env.exportFiles()],
-  ['error', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION', null, []],
-  'Step2k.币种取自账单内容：与需要选币种的文件同批导入时整批拒绝');
+    mixedSelection.preview && mixedSelection.preview.detailLines, mixedSelection.pending, mixedSelection.env.exportFiles()],
+  ['error', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION', ['文件「A123.xlsx」'], null, []],
+  'Step2k.币种取自账单内容：与需要选币种的文件同批导入时整批拒绝，结果带回勾选了开关的文件（界面弹窗列出）');
 
   // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
   const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });
