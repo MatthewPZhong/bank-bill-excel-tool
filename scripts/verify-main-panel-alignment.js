@@ -81,6 +81,7 @@ function measurePage(expectedScaleFactor) {
     ['vccOpCalcModulePanel', 'vccOpCalcStatusBox'],
     ['vccFinancialOpModulePanel', 'vccFinancialOpStatusBox'],
     ['amazonInboundsModulePanel', 'amazonInboundsStatusBox'],
+    ['bizOpCheckModulePanel', 'bizOpCheckStatusBox'],
     ['bankStatementModulePanel', 'bankStatementStatusBox'],
     ['preFundReconciliationModulePanel', 'preFundReconciliationStatusBox'],
     ['reconIdFixModulePanel', 'reconIdFixStatusBox'],
@@ -98,6 +99,7 @@ function measurePage(expectedScaleFactor) {
     'duplicateInboundMatchStatusBox',
     'vccFinancialOpStatusBox',
     'amazonInboundsStatusBox',
+    'bizOpCheckStatusBox',
     'reconIdFixStatusBox',
     'positionReconciliationStatusBox'
   ]);

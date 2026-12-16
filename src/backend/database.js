@@ -3,6 +3,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
   ensureAmazonInboundsSupport,
+  ensureBizOpCheckSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
@@ -106,6 +107,7 @@ const templateResourceRepository = require('./database/template-resource-reposit
 const bankAccountRepository = require('./database/bank-account-repository');
 const automationBindingRepository = require('./database/automation-binding-repository');
 const amazonInboundsRepository = require('./database/amazon-inbounds-repository');
+const { createBizOpCheckRepository } = require('./database/biz-op-check-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
@@ -490,6 +492,8 @@ class AppDatabase {
       this.ensureAutomationInstitutionBindingSupport();
       // v3.2.26：Amazon Inbounds单管理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureAmazonInboundsSupport();
+      // v3.2.30：业务OP校验的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureBizOpCheckSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -1661,6 +1665,15 @@ class AppDatabase {
 
   ensureAmazonInboundsSupport() {
     return ensureAmazonInboundsSupport(this.db);
+  }
+
+  ensureBizOpCheckSupport() {
+    return ensureBizOpCheckSupport(this.db);
+  }
+
+  // v3.2.30：业务OP校验目录表仓储（数据与结果文件在 run-data/biz-op-check/，见 biz-op-check-repository.js）
+  bizOpCheckCatalog() {
+    return createBizOpCheckRepository(this.db);
   }
 
   // v3.2.26：Amazon Inbounds单管理仓储 facade（原始表、制单运行、关联表；结果表由关联表派生）

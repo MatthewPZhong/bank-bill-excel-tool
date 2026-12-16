@@ -169,6 +169,12 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('amazonInbounds:data:link-import:prepare', 'staging-preflight-only'),
   createExcludePolicy('amazonInbounds:data:link-import:discard', 'staging-preflight-only'),
   createExcludePolicy('amazonInbounds:run:preflight', 'preview-only'),
+  // v3.2.30 业务OP校验：状态与数据管理查询（只读）、运行前检查所需数据（只读）、取消进行中的任务（只设取消标记）。
+  //   导入、运行、删除与导出走 support action
+  createExcludePolicy('bizOpCheck:state', 'read-only-query'),
+  createExcludePolicy('bizOpCheck:data:list', 'read-only-query'),
+  createExcludePolicy('bizOpCheck:run:preflight', 'preview-only'),
+  createExcludePolicy('bizOpCheck:cancel', 'cancel-active-task'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

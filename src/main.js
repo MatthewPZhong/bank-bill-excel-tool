@@ -104,6 +104,7 @@ const {
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
+const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -6722,6 +6723,71 @@ function registerAmazonInboundsHandlers() {
   supportIpcHandle('amazonInbounds:data:link-import:commit', '导入 Amazon Inbounds单关联表', (_event, payload) => (
     getAmazonInboundsService().commitLinkImport(payload || {})
   ));
+}
+
+let bizOpCheckService = null;
+
+// 业务OP校验：主库只存目录表，数据与结果在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件；
+//   导入、运行、导出都在后台线程里做，同一时间只做一件事。
+function getBizOpCheckService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!bizOpCheckService) {
+    bizOpCheckService = createBizOpCheckService({
+      catalog: database.bizOpCheckCatalog(),
+      userDataDir: path.dirname(database.dbPath),
+      storageRoot: getStorageRoot,
+      resolveFlowHeaders: async () => {
+        const structure = await resolveFlowStatementStructure(getTemplateResourceService());
+        return structure ? structure.headers : null;
+      },
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return bizOpCheckService;
+}
+
+// 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerBizOpCheckHandlers() {
+  ipcMain.handle('bizOpCheck:state', () => getBizOpCheckService().getState());
+  ipcMain.handle('bizOpCheck:data:list', () => getBizOpCheckService().listData());
+  ipcMain.handle('bizOpCheck:run:preflight', (_event, payload) => getBizOpCheckService().preflightRun({
+    startDate: payload && payload.startDate, endDate: payload && payload.endDate
+  }));
+  ipcMain.handle('bizOpCheck:cancel', () => getBizOpCheckService().cancel());
+  supportIpcHandle('bizOpCheck:import', '导入业务OP校验数据', async () => {
+    const service = getBizOpCheckService();
+    const choice = await showImportOpenDialog('biz-op-check', {
+      title: '选择业务 OP 账单或流水对账单',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'cancelled' };
+    return service.importFiles({ filePaths });
+  });
+  supportIpcHandle('bizOpCheck:run', '运行业务OP校验', (_event, payload) => getBizOpCheckService().run({
+    startDate: payload && payload.startDate, endDate: payload && payload.endDate
+  }));
+  // 所用输入已变更的结果先返回 confirm-stale，由界面二次确认后带 confirmStale 再调用。
+  supportIpcHandle('bizOpCheck:export', '导出业务OP校验结果', async (_event, payload) => {
+    const service = getBizOpCheckService();
+    const request = { resultId: payload && payload.resultId, mode: payload && payload.mode };
+    const target = service.resolveExport(request);
+    if (target.status !== 'success') return target;
+    if (target.stale && !(payload && payload.confirmStale === true)) {
+      return { status: 'confirm-stale', version: target.version };
+    }
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出结果',
+      defaultPath: path.join(app.getPath('documents'), target.defaultFileName),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
+    return service.exportResult({ ...request, targetPath: choice.filePath, confirmStale: payload && payload.confirmStale === true });
+  });
+  supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
+    datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds
+  }));
 }
 
 function readToolboxRecoveryBatchIds(userDataDir) {
@@ -26599,6 +26665,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerTemplateResourceHandlers();
   registerBankAccountHandlers();
   registerAmazonInboundsHandlers();
+  registerBizOpCheckHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();

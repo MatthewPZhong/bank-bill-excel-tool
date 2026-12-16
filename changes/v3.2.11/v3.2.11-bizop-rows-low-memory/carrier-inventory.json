@@ -23,6 +23,11 @@
       "carrier": "new Worker(WORKER_PATH, { workerData: input })"
     },
     {
+      "file": "src/main-process/biz-op-check/service.js",
+      "line": 72,
+      "carrier": "new Worker(WORKER_PATH, options)"
+    },
+    {
       "file": "src/main-process/database-compaction/idle-compaction.js",
       "line": 69,
       "carrier": "utility.fork(PROCESS_SCRIPT, [request], { stdio: 'pipe', serviceName: 'database-compaction' })"

@@ -44,7 +44,9 @@ const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
 const MODULE_NAMES = new Map([
   ...PRIMARY_ARCHIVE_SCOPES.map((scope) => [scope.id, scope.name]),
   // v3.2.26：平盘后端清空后移出存档范围，但其模板资源保留，用途说明仍显示模块名。
-  ['position-reconciliation-process', '平盘对账数据处理']
+  ['position-reconciliation-process', '平盘对账数据处理'],
+  // v3.2.30：业务OP校验不接存档中心，名称在此补充。
+  ['biz-op-check', '业务OP校验']
 ]);
 // 与 vcc-financial-op-writer buildPendingSheet 写入的表头一致（H、I 为间隔列）。
 const VCC_PENDING_HEADERS = Object.freeze([

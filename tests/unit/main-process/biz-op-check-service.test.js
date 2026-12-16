@@ -1,0 +1,227 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { Worker } = require('node:worker_threads');
+const ExcelJS = require('exceljs');
+const { ensureBizOpCheckSupport } = require('../../../src/backend/database/migrations');
+const { createBizOpCheckRepository } = require('../../../src/backend/database/biz-op-check-repository');
+const { createBizOpCheckService } = require('../../../src/main-process/biz-op-check/service');
+const { OP_HEADERS, FLOW_HEADERS, RESULT_HEADERS } = require('../../../src/backend/biz-op-check/definitions');
+
+// 合成数据：BU-A 两个日期的 OP 与中间两天的流水；金额、账户均为虚构。
+async function writeSheet(filePath, headers, rows) {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Sheet1');
+  sheet.addRow(headers);
+  for (const row of rows) sheet.addRow(row);
+  await workbook.xlsx.writeFile(filePath);
+  return filePath;
+}
+const opRow = (date, bu, account, end, extra = {}) => {
+  const row = Array(23).fill(null);
+  Object.assign(row, { 0: date, 1: bu, 2: 'C1', 3: extra.entity || '主体A', 4: account, 5: '客资', 6: 'USD', 7: end, 8: '0', 9: '0', 10: '0', 11: end });
+  return row;
+};
+const flowRow = (date, bu, account, direction, amount) => {
+  const row = Array(28).fill(null);
+  Object.assign(row, { 1: date, 6: bu, 8: direction, 11: account, 13: amount, 14: 'USD' });
+  return row;
+};
+async function readSheet(filePath, width) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(filePath);
+  const sheet = workbook.worksheets[0];
+  const rows = [];
+  sheet.eachRow((row) => rows.push(Array.from({ length: width }, (_, index) => row.values[index + 1] ?? null)));
+  return { name: sheet.name, rows, sheetCount: workbook.worksheets.length };
+}
+
+async function setup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'biz-op-check-service-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = new DatabaseSync(':memory:');
+  ensureBizOpCheckSupport(db);
+  const logs = [];
+  const make = (overrides = {}) => createBizOpCheckService({ catalog: createBizOpCheckRepository(db), userDataDir: path.join(dir, 'user'),
+    storageRoot: () => path.join(dir, 'docs'), log: (entry) => logs.push(entry), ...overrides });
+  const files = path.join(dir, 'files');
+  fs.mkdirSync(files);
+  const file = (name) => path.join(files, name);
+  const root = path.join(dir, 'user', 'run-data', 'biz-op-check');
+  return { dir, db, make, file, root, logs };
+}
+
+async function writeBaseInputs(file) {
+  return [
+    await writeSheet(file('op-0808-a.xlsx'), OP_HEADERS, [opRow('2026-08-08', 'BU-A', '001', '1000'), opRow('2026-08-08', 'BU-A', '002', '500')]),
+    await writeSheet(file('op-0810-a.xlsx'), OP_HEADERS, [opRow('2026-08-10', 'BU-A', '001', '1100'), opRow('2026-08-10', 'BU-A', '003', '10')]),
+    await writeSheet(file('flow-a.xlsx'), FLOW_HEADERS, [flowRow('2026-08-09', 'BU-A', '001', '入', '200'),
+      flowRow('2026-08-10', 'BU-A', '001', '出', '100'), flowRow('2026-08-10', 'bu-a', '002', '入', '5')])
+  ];
+}
+
+test('导入 → 运行 → 导出：差异表与完整结果按 19 列写出，金额写成数值', async (t) => {
+  const { make, file, dir } = await setup(t);
+  const service = make();
+  const imported = await service.importFiles({ filePaths: await writeBaseInputs(file) });
+  assert.equal(imported.status, 'success', imported.message);
+  assert.equal(imported.imported.length, 4);
+  const preflight = service.preflightRun({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  assert.equal(preflight.status, 'ready');
+  assert.deepEqual(preflight.missing, []);
+  const ran = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  assert.equal(ran.status, 'success', ran.message);
+  assert.deepEqual([ran.result.version, ran.result.fullRows, ran.result.diffRows], [1, 3, 2]);
+  assert.deepEqual(ran.result.reasons, [{ label: '缺起始OP', count: 1 }, { label: '缺终止OP', count: 1 }]);
+
+  const target = service.resolveExport({ resultId: ran.result.id, mode: 'diff' });
+  assert.equal(target.defaultFileName, '业务OP校验结果表_2026-08-08~08-10_v1.xlsx');
+  const diffPath = path.join(dir, target.defaultFileName);
+  assert.equal((await service.exportResult({ resultId: ran.result.id, mode: 'diff', targetPath: diffPath })).rows, 2);
+  const diff = await readSheet(diffPath, 19);
+  assert.equal(diff.name, '20260808 VS 20260810');
+  assert.deepEqual(diff.rows[0], RESULT_HEADERS);
+  assert.deepEqual(diff.rows[1].slice(3, 19), ['002', '客资', 'USD', '2026-08-08', 500, '2026-08-10', null, 5, 0, 5, null,
+    null, '2026-08-08有，2026-08-10无', '否', '无法计算；缺终止OP', '缺终止OP']);
+  const fullPath = path.join(dir, 'full.xlsx');
+  await service.exportResult({ resultId: ran.result.id, mode: 'full', targetPath: fullPath });
+  const full = await readSheet(fullPath, 19);
+  assert.equal(full.rows.length, 4);
+  assert.deepEqual(full.rows[1].slice(0, 18), ['BU-A', '主体A', 'C1', '001', '客资', 'USD', '2026-08-08', 1000, '2026-08-10', 1100,
+    200, 100, 100, 1000, 0, null, '否', '金额相等']);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('同一原件不重复导入；按（类型，日期，BU）替换，其他 BU 保留；输入变了的结果标出，相同输入沿用结果', async (t) => {
+  const { make, file, root, dir } = await setup(t);
+  const service = make();
+  const inputs = await writeBaseInputs(file);
+  await service.importFiles({ filePaths: inputs });
+  const first = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  assert.equal((await service.importFiles({ filePaths: [inputs[0]] })).status, 'unchanged');
+  assert.equal((await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' })).status, 'reused');
+
+  await service.importFiles({ filePaths: [await writeSheet(file('op-0808-b.xlsx'), OP_HEADERS, [opRow('2026-08-08', 'BU-B', '001', '7')])] });
+  const before = service.listData().op.filter((item) => item.dataDate === '2026-08-08');
+  assert.deepEqual(before.map((item) => item.buDisplay).sort(), ['BU-A', 'BU-B']);
+  const oldFiles = fs.readdirSync(path.join(root, 'datasets'));
+  const replaced = await service.importFiles({ filePaths: [await writeSheet(file('op-0808-a2.xlsx'), OP_HEADERS,
+    [opRow('2026-08-08', 'bu-a', '001', '1000.00'), opRow('2026-08-08', 'BU-A', '002', '501')])] });
+  assert.equal(replaced.replaced, 1);
+  const after = service.listData().op.filter((item) => item.dataDate === '2026-08-08');
+  assert.equal(after.length, 2);
+  assert.equal(after.find((item) => item.buDisplay === 'BU-B').id, before.find((item) => item.buDisplay === 'BU-B').id);
+  assert.equal(fs.readdirSync(path.join(root, 'datasets')).length, oldFiles.length, '旧文件在替换后删除');
+
+  const results = service.getState().results;
+  assert.equal(results.find((item) => item.id === first.result.id).stale, true);
+  assert.equal(service.resolveExport({ resultId: first.result.id, mode: 'full' }).stale, true);
+  // 另存为之后、真正导出前也复核：没带 confirmStale 不写文件。
+  const target = path.join(dir, 'stale.xlsx');
+  assert.deepEqual(await service.exportResult({ resultId: first.result.id, mode: 'full', targetPath: target }),
+    { status: 'confirm-stale', version: first.result.version });
+  assert.equal(fs.existsSync(target), false);
+  assert.equal((await service.exportResult({ resultId: first.result.id, mode: 'full', targetPath: target, confirmStale: true })).status, 'success');
+  // 模板用户版本与内置 28 列相同：同一原件仍是同一份数据。
+  assert.equal((await make({ resolveFlowHeaders: async () => [...FLOW_HEADERS] }).importFiles({ filePaths: [inputs[2]] })).status, 'unchanged');
+  const second = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  assert.deepEqual([second.status, second.result.version, second.result.stale, second.result.buCount], ['success', 2, false, 2]);
+});
+
+test('任一行不合格整批不导入：生成失败报告，已有数据与目录不变', async (t) => {
+  const { make, file, dir, root } = await setup(t);
+  const service = make();
+  const [opFile] = await writeBaseInputs(file);
+  const bad = await writeSheet(file('flow-bad.xlsx'), FLOW_HEADERS, [flowRow('2026-08-09', 'BU-A', '001', '转入', '1'),
+    flowRow('2026-08-09', 'BU-A', '', '入', 'x')]);
+  const result = await service.importFiles({ filePaths: [opFile, bad, opFile] });
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.errorCount, 3);
+  assert.ok(result.reportPath.startsWith(path.join(dir, 'docs', 'error-reports')));
+  const report = await readSheet(result.reportPath, 4);
+  assert.deepEqual(report.rows[0], ['文件名', '行号', '类型', '失败原因']);
+  assert.deepEqual(report.rows.slice(1).map((row) => [row[0], row[1], row[2]]),
+    [['flow-bad.xlsx', 2, '流水'], ['flow-bad.xlsx', 3, '流水'], ['op-0808-a.xlsx', null, null]]);
+  assert.match(report.rows[3][3], /与本批第 1 个文件（op-0808-a.xlsx）内容完全相同/);
+  assert.deepEqual(service.listData().op, []);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'datasets')), []);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'staging')), []);
+});
+
+test('删除数据不删结果；结果单独删除；启动时清理孤儿文件与文件已丢失的目录行；同一时间只做一件事', async (t) => {
+  const { make, file, root, logs } = await setup(t);
+  const service = make();
+  const importing = service.importFiles({ filePaths: await writeBaseInputs(file) });
+  assert.equal((await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' })).status, 'busy');
+  await importing;
+  const ran = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  const flow = service.listData().flow[0];
+  await service.deleteData({ datasetIds: [flow.id] });
+  const state = service.getState();
+  assert.equal(state.results[0].stale, true);
+  assert.equal(service.preflightRun({ startDate: '2026-08-08', endDate: '2026-08-10' }).status, 'missing');
+
+  const datasets = path.join(root, 'datasets');
+  fs.writeFileSync(path.join(datasets, 'orphan.sqlite'), '');
+  const registered = fs.readdirSync(datasets).filter((name) => name !== 'orphan.sqlite');
+  fs.rmSync(path.join(datasets, registered[0]));
+  const restarted = make();
+  const data = restarted.listData();
+  assert.equal(fs.existsSync(path.join(datasets, 'orphan.sqlite')), false);
+  assert.equal(data.op.length + data.flow.length, 2);
+  assert.ok(logs.some((entry) => entry.level === 'warning' && /文件已丢失/.test(entry.message)));
+  assert.ok(logs.every((entry) => Array.isArray(entry.details) && entry.details.every((line) => typeof line === 'string')), '日志明细为字符串数组');
+
+  await restarted.deleteData({ resultIds: [ran.result.id] });
+  assert.deepEqual(restarted.getState().results, []);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'results')), []);
+});
+
+test('取消导入：后台线程收尾时、读取流水模板期间点取消都不提交；失败原因很长时截短仍出报告', async (t) => {
+  const { make, file, root } = await setup(t);
+  const inputs = await writeBaseInputs(file);
+  let service = null;
+  const workerFactory = (filename, options) => {
+    const worker = new Worker(filename, options);
+    worker.on('message', (message) => { if (message.type === 'done') service.cancel(); });
+    return worker;
+  };
+  service = make({ workerFactory });
+  assert.equal((await service.importFiles({ filePaths: inputs })).status, 'cancelled');
+  assert.deepEqual(service.listData().op, []);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'datasets')), []);
+
+  let release = null;
+  const slow = make({ resolveFlowHeaders: () => new Promise((resolve) => { release = resolve; }) });
+  const pending = slow.importFiles({ filePaths: inputs });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slow.cancel().status, 'success');
+  release(null);
+  assert.equal((await pending).status, 'cancelled');
+  assert.deepEqual(slow.listData().flow, []);
+  assert.equal(slow.cancel().status, 'idle');
+
+  const long = await writeSheet(file('op-long.xlsx'), OP_HEADERS, [opRow('2026-08-08', 'BU-A', '001', `${'9'.repeat(20000)}x`)]);
+  const rejected = await make().importFiles({ filePaths: [long] });
+  assert.equal(rejected.status, 'rejected');
+  const report = await readSheet(rejected.reportPath, 4);
+  assert.ok(report.rows[1][3].length < 2100, String(report.rows[1][3].length));
+});
+
+test('上次残留的临时文件删不掉时只记警告，模块照常可用', async (t) => {
+  const { make, file, root, logs } = await setup(t);
+  const staging = path.join(root, 'staging');
+  const rmSync = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === staging) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return rmSync(target, options);
+  });
+  const service = make();
+  assert.equal(service.getState().status, 'success');
+  assert.ok(logs.some((entry) => entry.level === 'warning' && /临时文件暂时无法删除/.test(entry.message)));
+  assert.equal((await service.importFiles({ filePaths: await writeBaseInputs(file) })).status, 'success');
+});
