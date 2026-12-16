@@ -27,7 +27,7 @@
 - **两项个性化映射设置**：`feat/statement-filename-account-row-currency` 与 `fix/big-account-exact-match` 有 24 个文件冲突，都是「采用双向子串识别账户号」与「币种取自账单内容」并存，两边保留。两项同一版本首次出现，模板包共用 v16（用户 2026-12-15 确认，依据 v3.2.21 两项共用 v9 的先例）；「采用双向子串识别账户号」固定在个性化映射设置最后一行。`statement-big-account-exact-match` 集成脚本补上新常量与函数依赖。
 - `knowledge/backlog.md`：本轮在 release 上未提交的 B305、B306 让给合入的分支，改为 B309、B310（techdoc 引用同步）；合入 `origin/main` 时两侧都在「已完成」顶部插入条目，两边保留。`20a52cc4` 与 release 上 B305 的目标版本冲突，按分支的影响与关闭条件、release 的目标版本合并。
 - 「币种取自账单内容」spec 与 `20a52cc4` 冲突：D7 一行取分支的 D8 写法，固定币种一行保留 release 第 5 轮 F2 的补充。
-- 架构策略历史：`fix/vcc-finop-feedback` 收窄 `vcc-mapped-lineage`、`shared-xlsx` 的 `requiredConsumers`，只登记在 `v3.2.29` 上。先合入的两条分支与之后合入的分支仍是旧值，分两次补登：`061a4f8e`（以 `97509407` 为 sourceCommit）、`fd90c9d4`（以 `c704012d` 为 sourceCommit），值不再放宽。
+- 架构策略历史：`fix/vcc-finop-feedback` 收窄 `vcc-mapped-lineage`、`shared-xlsx` 的 `requiredConsumers`，只登记在 `v3.2.29` 上。先合入的两条分支与之后合入的分支仍是旧值，分两次补登：`061a4f8e`（以 `97509407` 为 sourceCommit）、`fd90c9d4`（以 `c704012d` 为 sourceCommit）；发版时合入 origin/main、补合 `20a52cc4` 后又补登一次（`7a3491d4`，以 `363be462`、`20a52cc4` 为 sourceCommit），值不再放宽。
 
 ## 集成后修正
 
@@ -39,6 +39,9 @@
 | `7baeb060` | 集成测试清单回写：111 个脚本、4833 项 |
 | `2ed30d9a` | 合入 `origin/main`（v3.2.29 发布记录补记） |
 | `65c0e642` | 补合 `20a52cc4`（见上节） |
+| `9f0e3463` | 升版与发布文档、backlog 遗留项处置、本记录 |
+| `7a3491d4` | 架构策略历史补登：发版时合入的 origin/main（头提交 `363be462`）与补合的 `20a52cc4` 仍是旧值，各补登一条 |
+| `75546928` | 集成测试清单回写：111 个脚本、4834 项 |
 
 ## Codex 审查
 
@@ -103,3 +106,5 @@
 | 第 5 轮修复（提交前） | 新用例先在修复前的代码上运行 | F1：Codex 的三种输入在两种设置下修复前认成 `913468 / USD`，修复后转人工；F2：集成新用例在去掉修复的副本上 38/39，修复后 39/39 |
 | `65c0e642`（补合 `20a52cc4`） | 改动文件 lint；`tests/unit/backend/file-service/*` 与币种单测；集成 `statement-filename-account-recognition`、`statement-channel`、`statement-big-account-exact-match`、`billflow-automation` | lint 通过；单测 910 项全部通过；集成 39/39、339/339、37/37、95/95 |
 | 升版与发布文档后（提交前） | 读取发布文档的 25 个单测文件 | 196 项，通过 194、失败 0、跳过 2 |
+| `9f0e3463` | 分步 `release-check` | lint、smoke 通过；架构检查 FAIL：ARCH-POLICY-HISTORY 6 条（见上方「合入处理」），由 `7a3491d4` 补登；单测 11086 项，通过 11083、失败 0、跳过 3；集成 111 个脚本、4834 项全部通过，回写「七」（`75546928`：`statement-channel` 338 → 339） |
+| `75546928` | `npm run check:architecture`；读取 `architecture/` 的 31 个单测文件 | 架构检查通过（702 个文件、798 个提交）；单测 685 项全部通过。`9f0e3463` 之后的提交只改 `architecture/boundaries.json`、`rules/integration-test-policy.md` 与本记录，lint、smoke、其余单测与集成的结果沿用 `9f0e3463` |
