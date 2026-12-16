@@ -1939,8 +1939,9 @@ function buildMappedRows({
       }
       const key = `${sourceField}\u0000${rawCurrency}`;
       if (!resolvedCurrencyByKey.has(key)) {
+        // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
         const currencyResult = resolveCurrencyValue(rawCurrency, currencyMappings, {
-          allowFuzzy: !merchantIdUsesCurrencyMapping
+          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent
         });
         if (currencyResult.issue) {
           issues.push({
@@ -2740,8 +2741,10 @@ function buildMappedRows({
           // v3.2.16：按币种取大账号时币种直接决定账号，只认代码与精确名称，模糊命中按未维护阻断
           // v3.2.24 余额账单同样只认代码与精确名称（release/v3.2.24 Codex 审查第 7 轮 P1 ⚠️ 资金口径）：模糊匹配把
           //   「人民币（离岸）」认成 CNY，离岸余额会与 CNY 记录比对、补到 CNY 名下
+          // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15 ⚠️ 资金口径）：每行币种决定记到大账号的哪个币种，
+          //   模糊命中按原文输出，由生成前逐行核对按未维护拦下
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent
           });
 
           if ((!currencyResult.value || currencyResult.value === '') && !rowCurrencyFromContent) {

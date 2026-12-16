@@ -43,6 +43,21 @@ test('币种取自账单内容：账单币种为空时不用账户映射的兜�
   assert.deepEqual(mapRows(t, rows, { rowCurrencyFromContent: true }), [['A456', ''], ['A456', 'EUR']]);
 });
 
+// 用户决定（2026-12-15）⚠️ 资金口径：本模式只认币种代码与币种映射表里的精确名称，模糊命中（「人民币（离岸）」含「人民币」）
+//   按原文输出，交给生成前逐行核对按未维护拦下；未勾选时仍按原口径模糊匹配
+test('币种取自账单内容：币种名称只认精确匹配，模糊命中按原文输出', (t) => {
+  const currencyMappings = [
+    { englishCode: 'USD', aliases: ['美元'] },
+    { englishCode: 'CNY', aliases: ['人民币'] },
+    { englishCode: 'CNH', aliases: ['离岸人民币'] }
+  ];
+  const accountMappingByBankId = {};
+  const rows = [['A456', '人民币（离岸）'], ['A456', '美元'], ['A456', '离岸人民币'], ['A456', 'usd']];
+  assert.deepEqual(mapRows(t, rows, { currencyMappings, accountMappingByBankId }).map((row) => row[1]), ['CNY', 'USD', 'CNH', 'usd']);
+  assert.deepEqual(mapRows(t, rows, { currencyMappings, accountMappingByBankId, rowCurrencyFromContent: true }).map((row) => row[1]),
+    ['人民币（离岸）', 'USD', 'CNH', 'usd']);
+});
+
 // Codex 审查第 2、3 轮 P1 ⚠️ 资金口径：合并组里有发生额的子行，实际输出的币种（拆分行读到的，没有时为主映射底稿）
 //   为空或彼此不同时，不求净额、也不按 0 净额静默丢弃，整份读完后列出源行号报错；组内币种一致时照常合并
 function mapMergeGroup(t, rows, { mainCurrency = '', rowCurrencyFromContent = true } = {}) {

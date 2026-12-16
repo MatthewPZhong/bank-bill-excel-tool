@@ -527,6 +527,19 @@ function verifyRowCurrencyFromContent(dir, database, main) {
   const at = (field) => rows[0].indexOf(field);
   assertEq(rows.slice(1).map((row) => [row[at('MerchantId')], row[at('Currency')]]), [['7654321', 'USD'], ['7654321', 'EUR']],
     '⑥ 真实读取：MerchantId 为所选大账号，Currency 保留每行的币种（经币种映射表规范）');
+  // 用户决定（2026-12-15）⚠️ 资金口径：只认币种代码与币种映射表里的精确名称，「人民币（离岸）」不再模糊认成 CNY，按原文输出
+  const fuzzyFile = path.join(dir, 'row-currency', 'fuzzy', 'A123.xlsx');
+  fs.mkdirSync(path.dirname(fuzzyFile), { recursive: true });
+  const fuzzyWorkbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(fuzzyWorkbook, XLSX.utils.aoa_to_sheet([
+    HEADERS,
+    ['2026-11-01', '', '交易', '人民币（离岸）', '100', '', '货款'],
+    ['2026-11-02', '', '交易', '离岸人民币', '', '5', '手续费']
+  ]), 'Sheet1');
+  XLSX.writeFile(fuzzyWorkbook, fuzzyFile);
+  const fuzzyRows = main.buildMappedRowsForFile({ config: selectedConfig, inputFilePath: fuzzyFile });
+  assertEq(fuzzyRows.slice(1).map((row) => row[at('Currency')]), ['人民币（离岸）', 'CNH'],
+    '⑥ 真实读取：币种名称只认精确匹配，模糊命中按原文输出（交给生成前核对拦下）');
   assertEq(stored('Currency'), '币种', '⑥ 勾选：「自己输入」模板的 Currency 映射照常保存');
   // Codex 审查第 3 轮 P1：拆分行（不经过映射关系管理的保存校验，模板包也可带入）的币种用固定值时，生成配置构建即拒绝
   database.saveBillSplitRowCount(template.id, 1);
