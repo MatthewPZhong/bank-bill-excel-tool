@@ -50,7 +50,7 @@
 | 表 | 内容 |
 | --- | --- |
 | `biz_op_check_datasets` | id（AUTOINCREMENT，不复用）、kind、data_date、bu_key、bu_display、row_count、key_count、source_digest、sources_json（文件名、SHA-256、行数）、file_rel_path、imported_at；`UNIQUE(kind, data_date, bu_key)`，只保留当前数据 |
-| `biz_op_check_results` | id、start_date、end_date、version、input_fingerprint、inputs_json（所用数据的 id、类型、日期、BU、来源文件名）、bu_count、full_rows、diff_rows、reason_counts_json、file_rel_path、created_at |
+| `biz_op_check_results` | id、start_date、end_date、version、input_fingerprint、inputs_json（所用数据的 id、类型、日期、BU、行数、来源摘要，以及各来源原件的文件名、SHA-256、行数）、bu_count、full_rows、diff_rows、reason_counts_json、file_rel_path、created_at |
 | `biz_op_check_versions` | (start_date, end_date) → last_version，版本号只增不减 |
 
 **写入顺序**：
@@ -61,7 +61,7 @@
 
 任何一步失败都会删除已改名的新文件，旧数据保持不变。
 
-**启动清理**：清空 `staging/`；删除没有目录行的文件；删除文件已丢失的目录行，并写警告日志。
+**启动清理**：清空 `staging/`；删除没有目录行、且是本模块命名（小写 UUID v4 加 `.sqlite`）的文件，其他文件保留并写警告日志；删除文件已丢失的目录行，并写警告日志。
 
 **输入指纹**：把区间所需输入（S 的全部 OP、E 的全部 OP、(S,E] 每天的全部流水）的数据集 id 排序后求 SHA-256。
 - 运行时，如果已有同区间、同指纹的结果，直接复用。
@@ -87,7 +87,7 @@
 4. 结果直接写入结果文件。
 
 ### 4.3 导出（后台线程）
-1. 用 `withBoundedWorkbook` 流式写出：先写到目标目录下的临时文件，完成后改名为目标文件。
+1. 用 `withBoundedWorkbook` 流式写出：先写到目标目录下的临时文件，完成后改名为目标文件。另存为对话框返回后，主进程立即调用导出；忙碌时直接返回、不碰保存位置，拿到执行权后立即记下目标的身份（`target-identity.js`：不存在，或用 `lstat` 按 bigint 取 dev、ino、大小、修改时间、变更时间），后台线程开始写之前、改名之前各核对一次：其间目标位置新出现了同名文件、或要替换的文件被改动或删除时不覆盖，报「请重新导出」；已有的同名项不是普通文件（文件夹、链接）时不导出。目标不能在 `run-data/biz-op-check/` 之内（按目标所在目录的真实路径与平台大小写规则判断，复用 `toolbox-target-identity`；只看所在目录，新文件名本身不做大小写推断）。
 2. 单元格写法：
    - 金额列（8、10–15）能无损写成 Excel 数值时写数值，否则写文本（`classifyNumericOutput`）。
    - 日期列写文本；其余文本按 `encodeExcelStXstring` 转义。
@@ -187,3 +187,23 @@
 | P2 主进程受理导入前点【取消导入】被静默忽略 | `cancel()` 返回 `idle` 时恢复按钮并提示「选好文件后可再取消」 |
 
 其余七条 P2 与两条 P3 未改，登记在 `knowledge/backlog.md`（B301）。
+
+### 9.4 release/v3.2.30 合入后的 Codex 审查（第 1 轮 P0=0 P1=1 P2=3 P3=5，P1 在大账号模块）
+
+本模块的三条 P2 在 release 上修复，回归用例在 `tests/unit/main-process/biz-op-check-service.test.js`：
+
+| 发现 | 处理 |
+| --- | --- |
+| P2 导出在整个写出期间不保护目标，写出时别的程序新建或改动的同名文件会被覆盖 | 见 §4.3：以选择保存位置时的目标身份为准，写出前、改名前核对，不一致不覆盖；只剩核对与改名之间的瞬间（同 B304） |
+| P2 同名修订文件替换后，历史结果查不到当时用的是哪一份原件 | `inputs_json` 另记各来源原件的 SHA-256 与行数、数据集的行数与来源摘要 |
+| P2 启动清理会删除数据目录里不是本模块生成的文件（如另存到这里的结果表） | 只删小写 UUID v4 命名的 `.sqlite`；导出目标不能选在模块数据目录内（按真实路径判断） |
+
+五条 P3（导入期间移入闲置区、历史列表重复计算、提示框样式未统一、失败报告截断文案、用户指南的模板影响范围）未在本轮处理。
+
+第 2 轮（审查上述修复，P0=0 P1=1 P2=4 P3=1；P1 在大账号模块）指出本模块的修复不完整，当轮补上：目标身份改在主进程选完保存位置时就记下（原先后台线程开始时才记，之间出现的同名文件会被当作已确认）；身份比较补上设备号、变更时间并按 bigint 取值（大小与修改时间都不变的改动、64 位文件标识精度）；用 `lstat`，写出期间出现的链接不当作「仍不存在」；数据目录按真实路径判断（目录链接、大小写不同的写法）；清理只认 UUID v4 文件名。回归用例同在 `biz-op-check-service.test.js`。
+
+第 3 轮（审查上述修复，P0=0 P1=1 P2=3 P3=2；P1 在大账号模块）：本模块两条 P3 当轮修复——导出在忙碌时先返回「忙碌」，不再先检查保存位置（原先位置有问题时报位置错误、并在无法受理时同步访问网络盘）；数据目录判断改为只看目标所在目录，Windows 上含 ß 等大写会变成多个字符的新文件名不再被拒。三条 P2 都需刻意构造（选位置后父目录链接被改指、Windows 扩展路径混用、无独立变更时间的卷上等长保时改写），经用户确认登记 B310，本轮不修。
+
+第 4 轮（P0=0 P1=4 P2=1 P3=0；P1 都在大账号模块）：确认第 3 轮两条 P3 已修好。本模块另报一条 P2：macOS 上经 `/System/Volumes/Data/…` 写法访问同一目录时，数据目录判断按路径字符串比较会漏判（需保存对话框原样返回这种写法），登记 B310。
+
+第 5 轮（合入 `feat/statement-filename-account-row-currency` 后，P0=0 P1=1 P2=1 P3=0；两项都不在本模块）：本模块无 Finding，第 3 轮两条 P3 的修复无回归（忙碌时先返回「忙碌」；Windows 路径规则下 `Straße.xlsx` 在数据目录外允许、目录内拒绝）。

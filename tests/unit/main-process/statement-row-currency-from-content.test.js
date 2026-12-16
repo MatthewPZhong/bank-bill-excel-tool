@@ -80,6 +80,21 @@ test('币种取自账单内容：生成配置里 Currency 映射或生效的拆�
     (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID' && /Currency 映射使用了固定值/.test(error.message));
   assert.throws(() => assertSources({ template, currencyMappingValue: '', billSplitMergeConfig: split([[1, '币种'], [2, `${FIXED}USD`], [3, `${FIXED}EUR`]]) }),
     (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID' && /拆分\/合并账单第 2、3 行的币种使用了固定值/.test(error.message));
+
+  // release/v3.2.30 Codex 审查第 5 轮 F2：不复用模块字段的映射关系时，弹框 1 的 Currency（只能经模板包带进来）是拆分行的底稿，
+  //   用固定值同样拒绝；复用时弹框 1 不参与生成，不拦
+  const withLookup = (reuseModuleMapping, currency) => ({
+    ...split([[1, 'Ccy'], [2, 'FeeCcy']]),
+    reuseModuleMapping,
+    billSplitMappingByTargetField: { 'Drawee Name': '户名', Currency: currency }
+  });
+  assert.throws(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: withLookup(false, `${FIXED}EUR`) }),
+    (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID'
+      && /拆分\/合并账单的字段映射（不复用模块字段的映射关系）里的币种使用了固定值/.test(error.message));
+  assert.throws(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: withLookup(false, ['币种', `${FIXED}EUR`]) }),
+    (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID');
+  assert.doesNotThrow(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: withLookup(false, '币种') }));
+  assert.doesNotThrow(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: withLookup(true, `${FIXED}EUR`) }));
 });
 
 test('币种取自账单内容：只有「自己输入」（多大账号）模板的条目带标记', () => {

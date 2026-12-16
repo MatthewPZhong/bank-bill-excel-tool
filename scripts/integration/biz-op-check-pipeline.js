@@ -1,7 +1,7 @@
 // 业务OP校验 集成验证（真实 AppDatabase 完整启动迁移 + 真实 xlsx 读写 + 真实后台线程）
 //   覆盖：首次启动建表且重启可重复迁移；OP 与流水一次多选导入；任一行不合格整批不导入并生成失败报告；
 //         区间运行后导出差异 / 完整结果，用另一套读取器回读，逐行与独立写定的期望一致（账户前导零、金额为数值、容差边界）；
-//         重启后结果仍在、孤儿文件与暂存目录被清理；按（类型，日期，BU）重新导入后旧结果标「输入已变更」、旧结果仍可导出、
+//         重启后结果仍在、孤儿文件与暂存目录被清理（不是本模块生成的文件保留）；按（类型，日期，BU）重新导入后旧结果标「输入已变更」、旧结果仍可导出、
 //         重新运行得 v2；相同文件再次导入不建新数据；删除某天流水后运行前检查提示缺数据；活动日志不含账户号与金额。
 //
 // 目录表在主库 biz_op_check_*，数据与结果在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件；全部数据为临时合成数据。
@@ -160,16 +160,21 @@ async function run() {
       assert.equal(diff.sheet.D2.t, 's', '账户号写为文本');
       assert.equal(diff.sheet.L2.t, 'n', '金额写为数值');
     }],
-    ['重启后结果仍在；孤儿文件与暂存目录被清理', async () => {
+    ['重启后结果仍在；孤儿文件与暂存目录被清理，不是本模块生成的文件保留', async () => {
       database.close();
-      fs.writeFileSync(path.join(dataRoot, 'datasets', 'orphan.sqlite'), 'x');
+      const orphan = '5f0e9c1a-2b3d-4e5f-8a7b-6c5d4e3f2a10.sqlite';
+      fs.writeFileSync(path.join(dataRoot, 'datasets', orphan), 'x');
+      // v3.2.30 release 审查：用户放进来或另存到这里的文件不删
+      fs.writeFileSync(path.join(dataRoot, 'results', '业务OP校验结果表.xlsx'), 'user');
       fs.mkdirSync(path.join(dataRoot, 'staging', 'left-over'), { recursive: true });
       database = new AppDatabase(dbPath);
       database.init();
       service = makeService();
       const state = service.getState();
       assert.deepEqual(state.results.map((item) => [item.id, item.version, item.stale]), [[firstResult.id, 1, false]]);
-      assert.equal(fs.existsSync(path.join(dataRoot, 'datasets', 'orphan.sqlite')), false);
+      assert.equal(fs.existsSync(path.join(dataRoot, 'datasets', orphan)), false);
+      assert.equal(fs.readFileSync(path.join(dataRoot, 'results', '业务OP校验结果表.xlsx'), 'utf8'), 'user');
+      fs.rmSync(path.join(dataRoot, 'results', '业务OP校验结果表.xlsx'));
       assert.deepEqual(fs.readdirSync(path.join(dataRoot, 'staging')), []);
       assert.equal(fs.readdirSync(path.join(dataRoot, 'datasets')).length, 8);
     }],

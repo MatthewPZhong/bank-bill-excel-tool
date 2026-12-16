@@ -166,12 +166,26 @@ test('删除数据不删结果；结果单独删除；启动时清理孤儿文�
   assert.equal(service.preflightRun({ startDate: '2026-08-08', endDate: '2026-08-10' }).status, 'missing');
 
   const datasets = path.join(root, 'datasets');
-  fs.writeFileSync(path.join(datasets, 'orphan.sqlite'), '');
-  const registered = fs.readdirSync(datasets).filter((name) => name !== 'orphan.sqlite');
+  const registered = fs.readdirSync(datasets);
+  const orphan = '0b7c2a4e-1d3f-4c5b-9a8e-7f6d5c4b3a21.sqlite';
+  fs.writeFileSync(path.join(datasets, orphan), '');
+  // v3.2.30 release 审查：不是本模块命名的文件（用户手工放进来或另存到这里的）不删
+  fs.writeFileSync(path.join(datasets, 'memo.txt'), 'keep');
+  fs.writeFileSync(path.join(root, 'results', 'report.xlsx'), 'keep');
+  // 只认小写 UUID v4：长度相同但不是 randomUUID 写法的不删（Codex 第 2 轮 F5）
+  const lookalikes = [`${'a'.repeat(36)}.sqlite`, '12345678-1234-1234-1234-123456789abc.sqlite'];
+  for (const name of lookalikes) fs.writeFileSync(path.join(datasets, name), 'keep');
   fs.rmSync(path.join(datasets, registered[0]));
   const restarted = make();
   const data = restarted.listData();
-  assert.equal(fs.existsSync(path.join(datasets, 'orphan.sqlite')), false);
+  assert.equal(fs.existsSync(path.join(datasets, orphan)), false);
+  assert.equal(fs.readFileSync(path.join(datasets, 'memo.txt'), 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(path.join(root, 'results', 'report.xlsx'), 'utf8'), 'keep');
+  for (const name of lookalikes) assert.equal(fs.readFileSync(path.join(datasets, name), 'utf8'), 'keep');
+  assert.ok(logs.some((entry) => entry.level === 'warning' && /4 个不是本模块生成的文件，已保留/.test(entry.message)));
+  for (const name of lookalikes) fs.rmSync(path.join(datasets, name));
+  fs.rmSync(path.join(datasets, 'memo.txt'));
+  fs.rmSync(path.join(root, 'results', 'report.xlsx'));
   assert.equal(data.op.length + data.flow.length, 2);
   assert.ok(logs.some((entry) => entry.level === 'warning' && /文件已丢失/.test(entry.message)));
   assert.ok(logs.every((entry) => Array.isArray(entry.details) && entry.details.every((line) => typeof line === 'string')), '日志明细为字符串数组');
@@ -224,4 +238,123 @@ test('上次残留的临时文件删不掉时只记警告，模块照常可用',
   assert.equal(service.getState().status, 'success');
   assert.ok(logs.some((entry) => entry.level === 'warning' && /临时文件暂时无法删除/.test(entry.message)));
   assert.equal((await service.importFiles({ filePaths: await writeBaseInputs(file) })).status, 'success');
+});
+
+test('v3.2.30 release 审查：导出期间目标位置出现同名文件或要替换的文件被改动时不覆盖；不能保存到模块数据目录', async (t) => {
+  const { make, file, root, dir, db } = await setup(t);
+  const { runExport } = require('../../../src/main-process/biz-op-check/export-task');
+  const service = make();
+  await service.importFiles({ filePaths: await writeBaseInputs(file) });
+  const ran = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  const stored = createBizOpCheckRepository(db).getResult(ran.result.id);
+  const payload = (targetPath) => ({ resultPath: path.join(root, ...stored.fileRelPath.split('/')), targetPath, mode: 'full',
+    startDate: '2026-08-08', endDate: '2026-08-10', sheetName: '20260808 VS 20260810' });
+  // 写出过程中（safePoint）别的程序动了目标位置
+  const exportWhile = (targetPath, touch) => {
+    let touched = false;
+    return runExport(payload(targetPath), { checkCancel: () => { if (!touched) { touched = true; touch(); } } });
+  };
+
+  const appeared = path.join(dir, 'appeared.xlsx');
+  await assert.rejects(exportWhile(appeared, () => fs.writeFileSync(appeared, 'colleague')),
+    (error) => error.code === 'BIZOP_TARGET_CHANGED' && /出现了同名文件/.test(error.message));
+  assert.equal(fs.readFileSync(appeared, 'utf8'), 'colleague');
+
+  // 大小不变、修改时间被改回原值（毫秒精度）的改动也不覆盖（Codex 第 2 轮 F3）
+  const sameSize = path.join(dir, 'same-size.xlsx');
+  fs.writeFileSync(sameSize, 'original');
+  const before = fs.statSync(sameSize);
+  await assert.rejects(exportWhile(sameSize, () => {
+    fs.writeFileSync(sameSize, 'modified');
+    fs.utimesSync(sameSize, before.atime, before.mtime);
+  }), (error) => error.code === 'BIZOP_TARGET_CHANGED');
+  assert.equal(fs.readFileSync(sameSize, 'utf8'), 'modified');
+
+  // 写出期间出现指向不存在文件的链接：不当作「仍不存在」去覆盖（Codex 第 2 轮 F6）
+  const canLink = (() => {
+    const probe = path.join(dir, 'probe-link');
+    try { fs.symlinkSync(path.join(dir, 'missing'), probe); fs.unlinkSync(probe); return true; } catch (_error) { return false; }
+  })();
+  if (canLink) { // 系统不允许建链接（如未开开发者模式的 Windows）时跳过
+    const linkTarget = path.join(dir, 'link.xlsx');
+    await assert.rejects(exportWhile(linkTarget, () => fs.symlinkSync(path.join(dir, 'missing.xlsx'), linkTarget)),
+      (error) => error.code === 'BIZOP_TARGET_NOT_FILE');
+    assert.equal(fs.lstatSync(linkTarget).isSymbolicLink(), true);
+  }
+
+  // 选好保存位置之后、后台线程开始写之前出现的同名文件也不覆盖（Codex 第 2 轮 F2）
+  const early = path.join(dir, 'early.xlsx');
+  const racing = make({ workerFactory: (filename, options) => {
+    if (options.workerData.task === 'export') fs.writeFileSync(early, 'colleague');
+    return new Worker(filename, options);
+  } });
+  const raced = await racing.exportResult({ resultId: ran.result.id, mode: 'full', targetPath: early });
+  assert.equal(raced.status, 'error');
+  assert.match(raced.message, /出现了同名文件/);
+  assert.equal(fs.readFileSync(early, 'utf8'), 'colleague');
+
+  const replaced = path.join(dir, 'replaced.xlsx');
+  fs.writeFileSync(replaced, 'old');
+  await assert.rejects(exportWhile(replaced, () => fs.writeFileSync(replaced, 'edited meanwhile')),
+    (error) => error.code === 'BIZOP_TARGET_CHANGED' && /被改动或删除/.test(error.message));
+  assert.equal(fs.readFileSync(replaced, 'utf8'), 'edited meanwhile');
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
+
+  // 另存为时已确认替换、写出期间没变的文件照常覆盖
+  assert.equal((await service.exportResult({ resultId: ran.result.id, mode: 'full', targetPath: replaced })).status, 'success');
+  assert.equal((await readSheet(replaced, 19)).rows.length, 4);
+
+  const insideTargets = [path.join(root, 'results', 'report.xlsx'), path.join(root, 'report.xlsx')];
+  // 经目录链接、或大小写不同的写法指到数据目录里，也按真实位置拦下（Codex 第 2 轮 F4）
+  const alias = path.join(dir, 'reports-alias');
+  if (canLink || process.platform === 'win32') { // Windows 的目录联接（junction）不需要额外权限
+    fs.symlinkSync(path.join(root, 'staging'), alias, process.platform === 'win32' ? 'junction' : 'dir');
+    insideTargets.push(path.join(alias, 'report.xlsx'));
+  }
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    insideTargets.push(path.join(root.replace(/biz-op-check$/, 'BIZ-OP-CHECK'), 'Results', 'report.xlsx'));
+  }
+  for (const inside of insideTargets) {
+    assert.deepEqual(await service.exportResult({ resultId: ran.result.id, mode: 'full', targetPath: inside }),
+      { status: 'error', message: '不能保存到业务OP校验的数据目录，请另选保存位置' }, inside);
+    assert.equal(fs.existsSync(inside), false);
+  }
+
+  // 正在导出时再导出：先返回忙碌，不检查（也不报）保存位置的问题（Codex 第 3 轮）
+  const first = service.exportResult({ resultId: ran.result.id, mode: 'diff', targetPath: path.join(dir, 'first.xlsx') });
+  for (const targetPath of [insideTargets[0], path.join(dir, 'missing-folder', 'second.xlsx')]) {
+    assert.equal((await service.exportResult({ resultId: ran.result.id, mode: 'full', targetPath })).status, 'busy', targetPath);
+  }
+  assert.equal((await first).status, 'success');
+
+  // 新文件名本身的大写会变成多个字符（如 ß）时照常导出：只按所在目录判断是否在数据目录内（Codex 第 3 轮）
+  const { isInsideDirectory } = require('../../../src/main-process/biz-op-check/target-identity');
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    assert.equal(isInsideDirectory(path.join(dir, 'Straße.xlsx'), root, { platform }), false, platform);
+    assert.equal(isInsideDirectory(path.join(root, 'results', 'Straße.xlsx'), root, { platform }), true, platform);
+  }
+  const german = path.join(dir, 'Straße.xlsx');
+  assert.equal((await service.exportResult({ resultId: ran.result.id, mode: 'full', targetPath: german })).status, 'success');
+  assert.equal(fs.existsSync(german), true);
+});
+
+test('v3.2.30 release 审查：历史结果记下所用数据的来源原件指纹，数据被替换后仍可追溯', async (t) => {
+  const { make, file, db } = await setup(t);
+  const service = make();
+  const inputs = await writeBaseInputs(file);
+  await service.importFiles({ filePaths: inputs });
+  const sha256 = (filePath) => require('node:crypto').createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  const first = await service.run({ startDate: '2026-08-08', endDate: '2026-08-10' });
+  const repository = createBizOpCheckRepository(db);
+  const startInput = repository.getResult(first.result.id).inputs.find((item) => item.kind === 'OP' && item.date === '2026-08-08');
+  assert.deepEqual(startInput.files, [{ name: 'op-0808-a.xlsx', sha256: sha256(inputs[0]), rows: 2 }]);
+  assert.equal(startInput.rowCount, 2);
+  assert.match(startInput.sourceDigest, /^[0-9a-f]{64}$/);
+
+  // 同名修订版重新导入：旧数据集被替换删除，旧结果仍记着当时那一份原件
+  const revised = await writeSheet(file('op-0808-a.xlsx'), OP_HEADERS, [opRow('2026-08-08', 'BU-A', '001', '1000')]);
+  assert.equal((await service.importFiles({ filePaths: [revised] })).replaced, 1);
+  assert.notEqual(sha256(revised), startInput.files[0].sha256);
+  const kept = repository.getResult(first.result.id).inputs.find((item) => item.kind === 'OP' && item.date === '2026-08-08');
+  assert.deepEqual(kept.files, startInput.files);
 });

@@ -47,6 +47,11 @@ function loadFunction(name, names = [], values = []) {
   if (name === 'identifyAccountBlocks' && !names.includes('isHeaderOnlyDetailRows')) {
     return loadFunction(name, [...names, 'isHeaderOnlyDetailRows'], [...values, loadFunction('isHeaderOnlyDetailRows')]);
   }
+  // v3.2.30：识别依据定稿时按明细导出的零值口径找上一段带发生额的最后一行，统一注入
+  if (name === 'finalizeBigAccountRecognitionBasis' && !names.includes('isZeroOrBlankAmount')) {
+    const { isZeroOrBlankAmount } = require('../../../src/backend/file-service/normalizers');
+    return loadFunction(name, [...names, 'isZeroOrBlankAmount'], [...values, isZeroOrBlankAmount]);
+  }
   return Function(...names, `return (${functionSource(name)});`)(...values);
 }
 
@@ -530,6 +535,123 @@ test('self-input 后块不得把前块交易行中的 bankId 误归为 bridge', 
     status: 'error',
     failedRows: [{ index: 1, fileName: 'self-input-missing-second-bridge.xlsx' }]
   });
+});
+
+test('v3.2.30 release 审查：直接识别窗口不含上一段保留下来的交易行，对方账户里的另一个大账号不认作下一段账号', () => {
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const match = (cell, merchantId) => {
+    const left = normalize(cell);
+    const right = normalize(merchantId);
+    if (left === right) return 'exact';
+    return left.includes(right) ? 'fuzzy' : 'none';
+  };
+  const findHeaders = loadFunction(
+    'findHeaderRowNumbersInRawRows',
+    ['normalizeCell', 'buildExpectedHeaderCandidates'],
+    [normalize, buildExpectedHeaderCandidates]
+  );
+  const buildBasis = loadFunction(
+    'buildBigAccountRecognitionBasis',
+    ['findHeaderRowNumbersInRawRows', 'normalizeCell', 'matchMerchantIds'],
+    [findHeaders, normalize, match]
+  );
+  const identifyBlocks = loadFunction('identifyAccountBlocks', ['normalizeCell'], [normalize]);
+  const finalizeBasis = loadFunction(
+    'finalizeBigAccountRecognitionBasis',
+    ['identifyAccountBlocks', 'normalizeCell'],
+    [identifyBlocks, normalize]
+  );
+  const findMatch = loadFunction(
+    'findBigAccountMatchInRows',
+    ['normalizeCell', 'matchMerchantIds'],
+    [normalize, (cell, merchantId) => match(cell, merchantId)]
+  );
+  const identify = loadFunction('identifyAccountsFromRecognitionBasis', ['findBigAccountMatchInRows'], [findMatch]);
+  const detailRows = [
+    ['Credit Amount', 'Debit Amount'],
+    ['15', ''],
+    ['30', '']
+  ];
+  detailRows.rowMetas = [{ sourceRowNumber: 3 }, { sourceRowNumber: 6 }];
+  detailRows.headerBreaks = [5];
+  const recognize = (secondAccountCell) => {
+    const provisional = buildBasis({
+      rawRows: [
+        ['M001'],
+        ['Date', 'Amount', 'Counterparty'],
+        ['2026-08-01', '15', 'M003'],
+        [secondAccountCell],
+        ['Date', 'Amount', 'Counterparty'],
+        ['2026-08-02', '30', '']
+      ],
+      expectedSourceHeaders: ['Date', 'Amount', 'Counterparty'],
+      accountMappingByBankId: { ACCT7654: { clearingAccountId: 'M002' } }
+    });
+    // 定稿前的窗口仍从上一段表头之后开始（含上一段的交易行 3）
+    assert.deepEqual([...provisional.headerWindows[1].candidateSourceRows], [3, 4]);
+    const basis = finalizeBasis(provisional, detailRows);
+    return {
+      basis,
+      matches: identify({ basis, allMerchantIds: ['M001', 'M002', 'M003'], exactOnly: true }).matches
+    };
+  };
+
+  // 下一段账号写在带文字的单元格里（默认只认完全相同，不出账户映射候选）：第二段认不出、转人工，不能认成 M003
+  const withText = recognize('账号：ACCT7654');
+  assert.deepEqual([...withText.basis.headerWindows[1].candidateSourceRows], [4]);
+  assert.deepEqual(withText.basis.headerWindows[1].candidateRows.map((row) => [...row]), [['账号：ACCT7654']]);
+  assert.deepEqual(withText.matches, [{ merchantId: 'M001', matchType: 'exact' }, null]);
+  assert.deepEqual([...withText.basis.bridgeClearingIdsByBlock], ['', '']);
+
+  // 下一段账号与映射完全相同：第二段取账户映射的 M002，不被上一段交易里的 M003 抢先
+  const exact = recognize('ACCT7654');
+  assert.deepEqual(exact.matches, [{ merchantId: 'M001', matchType: 'exact' }, null]);
+  assert.deepEqual([...exact.basis.bridgeClearingIdsByBlock], ['', 'M002']);
+  assert.deepEqual([...exact.basis.bridgeMatchTypesByBlock], ['', 'exact']);
+});
+
+test('v3.2.30 release 审查第 5 轮：下一段窗口里去掉的无日期带发生额行有另一个大账号时，本段直接识别结果不同就不采用', () => {
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const match = (cell, merchantId) => {
+    const left = normalize(cell);
+    const right = normalize(merchantId);
+    if (left === right) return 'exact';
+    return right.includes(left) || left.includes(right) ? 'fuzzy' : 'none';
+  };
+  const findMatch = loadFunction(
+    'findBigAccountMatchInRows',
+    ['normalizeCell', 'matchMerchantIds'],
+    [normalize, (cell, merchantId, options) => {
+      const type = match(cell, merchantId);
+      return type === 'fuzzy' && !(options && options.allowSubstring) ? 'none' : type;
+    }]
+  );
+  const identify = loadFunction('identifyAccountsFromRecognitionBasis', ['findBigAccountMatchInRows'], [findMatch]);
+  const window = (candidateRows, undatedAmountRows) => ({
+    candidateRows,
+    ...(undatedAmountRows ? { undatedAmountRows } : {})
+  });
+  const run = (second, options = {}) => identify({
+    basis: { headerWindows: [window([['M001']]), second] },
+    allMerchantIds: ['M001', '913468', '0702003002'],
+    ...options
+  });
+
+  // 去掉的行里是本段账号 0702003002，剩下的笔数 1 模糊命中 913468：不采用，转人工
+  const countRow = run(window([['Total Number of Transactions', '1']], [['', '', 'Account No', '0702003002']]));
+  assert.deepEqual(countRow.matches, [{ merchantId: 'M001', matchType: 'exact' }, null]);
+  assert.deepEqual(countRow.ambiguousMerchantIds, ['', '0702003002']);
+  // 剩下的主账号 913468 完全相同也不采用
+  assert.deepEqual(run(window([['Master Account', '913468']], [['', '', 'Sub Account', '0702003002']]), { exactOnly: true }).matches[1], null);
+  // 与去掉的行里的账号相同时照常采用
+  assert.deepEqual(run(window([['0702003002']], [['', '', 'Account No', '0702003002']])).matches[1],
+    { merchantId: '0702003002', matchType: 'exact' });
+  // 去掉的行里只有模糊命中（如笔数 1）时不算另一个账号，剩下的照常识别
+  const fuzzyOnly = run(window([['Account No', '0702003002']], [['', '', 'Number of Credit Transaction(s)', '1']]));
+  assert.deepEqual(fuzzyOnly.ambiguousMerchantIds, ['', '']);
+  assert.deepEqual(fuzzyOnly.matches[1], { merchantId: '0702003002', matchType: 'exact' });
+  // 没有去掉的行时不变
+  assert.deepEqual(run(window([['0702003002']])).ambiguousMerchantIds, ['', '']);
 });
 
 test('冻结顺序 evidence 按 session + file block ordinal 提取，失败行和币种歧义可观测', () => {

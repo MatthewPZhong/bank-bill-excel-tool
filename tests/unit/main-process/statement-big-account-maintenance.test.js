@@ -17,7 +17,8 @@ const deps = {
   buildExpectedHeaderCandidates,
   normalizeCell,
   matchMerchantIds,
-  expandBigAccountConfigurations: normalizeMaintainedBigAccounts
+  expandBigAccountConfigurations: normalizeMaintainedBigAccounts,
+  isZeroOrBlankAmount: require('../../../src/backend/file-service/normalizers').isZeroOrBlankAmount
 };
 function load(name) {
   const node = ast.body.find((n) => n.type === 'FunctionDeclaration' && n.id.name === name);

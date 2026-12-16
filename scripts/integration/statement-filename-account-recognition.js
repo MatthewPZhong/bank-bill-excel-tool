@@ -6,7 +6,8 @@
 //   ④ 模板【更新】不把开关值当作源字段引用，生成前的失效引用拦截不误报
 //   ⑤ 识别日志：真实写入 logs/<年-月>/<月-日>/info.log，含文件名、完整账户号、币种与来源（spec D4）
 //   ⑥ 「币种取自账单内容」（v3.2.30）：保存校验（只用于「自己输入」、Currency 须映射到源列）、生成配置不用所选大账号的币种、
-//      真实读取时每行币种保留、模板包写 v16 且旧版整包拒绝、模板【更新】不把开关值当作源字段
+//      真实读取时每行币种保留、模板包写 v16 且旧版整包拒绝、模板【更新】不把开关值当作源字段；拆分行或不复用模块映射时
+//      弹框 1 的币种用固定值时拒绝生成
 //   导入预检 → 自动分配 → 完成选择 → 生成的整条链路由 scripts/integration/statement-channel.js Step2k 覆盖；
 //   识别规则由 tests/unit/main-process/big-account-name-recognition.test.js 覆盖。
 //
@@ -333,7 +334,8 @@ function verifyContentBasis(dir, database, template) {
   const basisFns = loadMainFunctions(
     ['buildBigAccountRecognitionBasis', 'finalizeBigAccountRecognitionBasis', 'identifyAccountBlocks', 'isHeaderOnlyDetailRows'],
     // 表头行号由正式映射提供（matchedHeaderRowNumbers），不走按原值另找表头
-    { normalizeCell, matchMerchantIds, findHeaderRowNumbersInRawRows: () => [] }
+    { normalizeCell, matchMerchantIds, findHeaderRowNumbersInRawRows: () => [],
+      isZeroOrBlankAmount: require('../../src/backend/file-service/normalizers').isZeroOrBlankAmount }
   );
   const main = createMain(database, {
     buildBigAccountRecognitionBasis: basisFns.buildBigAccountRecognitionBasis,
@@ -563,6 +565,20 @@ function verifyRowCurrencyFromContent(dir, database, main) {
     template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
   }));
   assertEq(splitFromContentError, null, '⑥ 拆分行的币种取自源列：照常构建');
+  // release/v3.2.30 Codex 审查第 5 轮 F2：不复用模块字段的映射关系时，弹框 1 的 Currency 是拆分行读不到币种时的底稿；
+  //   界面不允许配置，模板包导入可带入（与导入同样直接写库），用固定值时生成配置构建即拒绝
+  database.saveBillSplitMappings(template.id, [{ templateField: 'Currency', mappedField: `${FIXED_FIELD_VALUE_PREFIX}EUR`, mappedFields: [], rowIndex: 0 }]);
+  const noReuseMappings = splitMappings.concat([{ templateField: CONSTANTS.REUSE_MODULE_MAPPING_FIELD, mappedField: '否', mappedFields: [] }]);
+  const fixedLookupError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: noReuseMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq([fixedLookupError && fixedLookupError.code, /字段映射（不复用模块字段的映射关系）里的币种使用了固定值/.test(fixedLookupError && fixedLookupError.message)],
+    ['ROW_CURRENCY_FROM_CONTENT_INVALID', true], '⑥ 不复用模块映射、弹框 1 的 Currency 为固定值（模板包带入）：生成配置构建时拒绝');
+  const reuseLookupError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq(reuseLookupError, null, '⑥ 复用模块映射时弹框 1 不参与生成：同一份拆分映射照常构建');
+  database.saveBillSplitMappings(template.id, []);
   database.saveBillSplitRowCount(template.id, 0);
   // Codex 审查第 1 轮 P1：映射关系管理打开时读回的配置同样保留 Currency，原样再保存通过
   const currencyOf = (mappings) => (mappings.find((mapping) => mapping.templateField === 'Currency') || {}).mappedField;

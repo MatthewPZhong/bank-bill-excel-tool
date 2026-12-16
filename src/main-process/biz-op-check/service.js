@@ -10,10 +10,13 @@ const { Worker } = require('node:worker_threads');
 const { memoryCarrierAdmission } = require('../memory-activity');
 const { MODULE_NAME, REASONS } = require('../../backend/biz-op-check/definitions');
 const { intervalDates, compareUtf8 } = require('../../backend/biz-op-check/compute');
+const { targetIdentity, isInsideDirectory } = require('./target-identity');
 
 const WORKER_PATH = path.join(__dirname, 'worker.js');
 const WORKER_HEAP_MB = 384;
 const REL_PATH = /^(datasets|results)\/[0-9a-f-]{36}\.sqlite$/;
+// 启动清理只删本模块生成的文件名：小写 UUID v4（randomUUID）加 .sqlite
+const MODULE_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.sqlite$/;
 const TASK_LABELS = Object.freeze({ import: '导入文件', compute: '运行', export: '导出结果', delete: '删除数据' });
 const WARNING_LIMIT = 20;
 
@@ -92,9 +95,16 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
     for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true });
     const entries = catalog.listFiles();
     const known = new Set(entries.map((entry) => entry.fileRelPath));
+    // 只删本模块自己命名的数据文件（<uuid v4>.sqlite）；其他文件（如用户手工放进来或另存到这里的表格）保留，记警告。
+    let foreign = 0;
     for (const sub of ['datasets', 'results']) {
-      for (const name of fs.readdirSync(dirs[sub])) if (!known.has(`${sub}/${name}`)) removeQuietly(path.join(dirs[sub], name));
+      for (const name of fs.readdirSync(dirs[sub])) {
+        if (known.has(`${sub}/${name}`)) continue;
+        if (MODULE_FILE_NAME.test(name)) removeQuietly(path.join(dirs[sub], name));
+        else foreign += 1;
+      }
     }
+    if (foreign) log({ level: 'warning', message: `${MODULE_NAME}：数据目录里有 ${foreign} 个不是本模块生成的文件，已保留未删除` });
     // 只有确实不存在（ENOENT）的才算丢失；暂时读不到（权限、IO 异常）的保留目录行，记警告。
     const lost = [];
     let unreadable = 0;
@@ -271,8 +281,10 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
         let saved;
         try {
           saved = catalog.insertResult({ startDate, endDate, inputFingerprint: needed.fingerprint, fileRelPath, ...summary,
+            // 记下所用数据的来源原件指纹：数据日后被替换或删除，仍能核对手头的原件是不是当时参与计算的那一份
             inputs: [...needed.start, ...needed.end, ...needed.flows].map((item) => ({ id: item.id, kind: item.kind, date: item.dataDate,
-              bu: item.buDisplay, files: item.sources.map((source) => source.name) })) }, now().toISOString());
+              bu: item.buDisplay, rowCount: item.rowCount, sourceDigest: item.sourceDigest,
+              files: item.sources.map(({ name, sha256, rows }) => ({ name, sha256, rows })) })) }, now().toISOString());
         } catch (error) {
           removeQuietly(resolveRel(fileRelPath));
           throw error;
@@ -295,14 +307,28 @@ function createBizOpCheckService({ catalog, userDataDir, storageRoot, resolveFlo
     return { status: 'success', stale: view.stale, version: result.version, defaultFileName: defaultFileName(result, mode) };
   }
 
+  // 在另存为对话框返回后立即调用。忙碌时直接返回、不碰保存位置；拿到执行权后、进入任何等待之前（仍在本次调用内）
+  //   记下目标的身份（尚不存在，或用户已确认替换的那个文件），后台线程写出前、改名前都与它核对，其间新出现或被改动的
+  //   同名文件不覆盖。
   function exportResult({ resultId, mode, targetPath, confirmStale = false }) {
     return exclusive('export', async () => {
+      let expectedTarget;
+      let insideData;
+      try {
+        expectedTarget = targetIdentity(targetPath);
+        // 结果表不存进本模块自己管理的数据目录（按所在目录的真实路径判断，含符号链接、目录别名与大小写不同的写法）
+        insideData = isInsideDirectory(targetPath, root);
+      } catch (error) {
+        if (error && error.code === 'BIZOP_TARGET_NOT_FILE') throw error;
+        return { status: 'error', message: `无法确认保存位置，请另选：${error && error.message ? error.message : String(error)}` };
+      }
+      if (insideData) return { status: 'error', message: '不能保存到业务OP校验的数据目录，请另选保存位置' };
       const result = catalog.getResult(Number(resultId));
       if (!result) return { status: 'error', message: '结果不存在或已删除' };
       // 另存为对话框打开期间数据可能已变：拿到执行权后再看一次，变了就先请用户确认。
       if (!confirmStale && resultView(result, catalog.listDatasets()).stale) return { status: 'confirm-stale', version: result.version };
       const started = Date.now();
-      const outcome = await runWorker('export', { resultPath: resolveRel(result.fileRelPath), targetPath, mode,
+      const outcome = await runWorker('export', { resultPath: resolveRel(result.fileRelPath), targetPath, expectedTarget, mode,
         startDate: result.startDate, endDate: result.endDate, sheetName: `${compact(result.startDate)} VS ${compact(result.endDate)}` });
       log({ level: 'info', message: `${MODULE_NAME}：导出${mode === 'full' ? '完整' : '差异'}结果`, details: {
         startDate: result.startDate, endDate: result.endDate, version: result.version, rows: outcome.rows, elapsedMs: Date.now() - started } });

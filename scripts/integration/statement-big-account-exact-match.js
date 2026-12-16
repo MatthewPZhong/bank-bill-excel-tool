@@ -6,6 +6,10 @@
 //   ③ 账号与文字写在同一格：未勾选提取不到，勾选后按模糊结果提取；单元格与大账号完全相同时两种设置都按精确提取
 //   ④ 模板包：勾选时写 v16，读包保留开关，只支持到 v15 的旧版整包拒绝；未勾选时版本不变
 //   ⑤ 模板【更新】不把开关值当作源字段引用
+//   ⑥ 两段账单：第一段交易里写着的另一个大账号不被直接识别当成第二段的账号；第二段表头上方的期初余额、笔数等说明行
+//      （收支为 0，或数值落在收入列但没有日期）不当成第一段的交易，不截掉它上面的第二段账号；带发生额的行（含没写日期的交易、
+//      数值落在收入列的钱包名行）不作第二段的账号候选；这类没写日期的行里有另一个大账号（如落在收入列的第二段账号）、
+//      与第二段取到的账号不同或没取到时转人工，相同时照常认出（v3.2.30 release 审查）
 //   取值顺序的各档组合由 tests/unit/main-process/statement-big-account-preview.test.js 覆盖。
 //
 // 用法：node scripts/integration/statement-big-account-exact-match.js
@@ -295,7 +299,8 @@ function createExtractor(database) {
     ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION: CONSTANTS.ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION,
     buildExpectedHeaderCandidates: require('../../src/backend/file-service/common').buildExpectedHeaderCandidates,
     matchMerchantIds: recognitionModule.matchMerchantIds,
-    expandBigAccountConfigurations: recognitionModule.normalizeMaintainedBigAccounts
+    expandBigAccountConfigurations: recognitionModule.normalizeMaintainedBigAccounts,
+    isZeroOrBlankAmount: require('../../src/backend/file-service/normalizers').isZeroOrBlankAmount
   });
   const main = createMain(database, {
     buildBigAccountRecognitionBasis: recognitionFns.buildBigAccountRecognitionBasis,
@@ -411,6 +416,118 @@ function verifyBundleAndReferences(dir, database, main, template) {
     '⑤ 勾选开关不会被生成前的失效引用拦截');
 }
 
+// v3.2.30 release 审查：两段账单的第一段末笔交易备注里写着另一个已维护大账号（913468），离第二段表头不到 10 行。
+//   直接识别不能把它当成第二段的账号：第二段账号写在带文字的单元格里时认不出、转人工；与账户映射完全相同时取映射结果
+function verifySegmentBoundary(dir, database, extractor, template) {
+  const writeSegments = (filePath, secondAccountRow) => {
+    const rows = [
+      ['Account No', '1002003001'],
+      WALLET_HEADERS,
+      ['06:19:17', '24/09/2026', 'TX-0001', '100', '', '3100.25', '913468'],
+      secondAccountRow,
+      WALLET_HEADERS,
+      ['07:00:00', '25/09/2026', 'TX-0002', '', '50', '2950.25', 'P_TEST_0002']
+    ];
+    fs.writeFileSync(filePath, `${rows.map((row) => row.join(',')).join('\n')}\n`, 'utf8');
+  };
+  const labelled = path.join(dir, 'segments-labelled.csv');
+  const exact = path.join(dir, 'segments-exact.csv');
+  writeSegments(labelled, ['Wallet Name: NGN Wallet 1']);
+  writeSegments(exact, ['Wallet Name', 'NGN Wallet 1']);
+  database.saveAccountMappings({ templateId: template.id }, WALLET_ACCOUNT_MAPPINGS);
+  saveTemplate(database, extractor.main, '');
+  assertEq(extractor.extract(template.id, labelled), ['error', 1],
+    '⑥ 未勾选：第二段账号写在带文字的单元格里时认不出（转人工），不把第一段交易备注里的 913468 认作第二段账号');
+  assertEq(extractor.extract(template.id, exact), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+    '⑥ 未勾选：第二段钱包名与账户映射完全相同时取映射结果，不被第一段交易备注里的 913468 抢先');
+
+  // Codex 第 2 轮 F1：第二段表头上方的「期初余额 0.00 0.00」行被归在第一段末尾，收支都是 0，不能当作第一段的交易截掉
+  //   它上面的第二段账号（否则未勾选认不出，勾选后被笔数 1 带到 913468）
+  const zeroBalance = path.join(dir, 'segments-zero-balance.csv');
+  fs.writeFileSync(zeroBalance, `${[
+    ['Account No', '1002003001'],
+    WALLET_HEADERS,
+    ['06:19:17', '24/09/2026', 'TX-0001', '100', '', '3100.25', 'P_TEST_0001'],
+    ['Account No', '0702003002'],
+    ['', '', 'Opening Balance', '0.00', '0.00', '3000.25', ''],
+    ['Total Number of Transactions', '1'],
+    WALLET_HEADERS,
+    ['07:00:00', '25/09/2026', 'TX-0002', '', '50', '2950.25', 'P_TEST_0002']
+  ].map((row) => row.join(',')).join('\n')}\n`, 'utf8');
+  assertEq(extractor.extract(template.id, zeroBalance), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+    '⑥ 未勾选：第二段表头上方有收支都为 0 的期初余额行时，仍认出它上面的第二段账号');
+  saveTemplate(database, extractor.main, '是');
+  assertEq(extractor.extract(template.id, zeroBalance), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+    '⑥ 勾选：同上，不被笔数 1 模糊带到 913468');
+
+  // Codex 第 3 轮：期初余额、笔数等说明行的数值正好落在收入列（映射后带发生额）、日期列为空，不是上一段的交易
+  for (const [label, summaryRow] of [
+    ['期初余额落在收入列', ['', '', 'Period Opening Balance', '3000.25']],
+    ['笔数落在收入列', ['', '', 'Number of Credit Transaction(s)', '1', 'Number of Debit Transaction(s)', '0']]
+  ]) {
+    const filePath = path.join(dir, `segments-${label}.csv`);
+    fs.writeFileSync(filePath, `${[
+      ['Account No', '1002003001'],
+      WALLET_HEADERS,
+      ['06:19:17', '24/09/2026', 'TX-0001', '100', '', '3100.25', 'P_TEST_0001'],
+      ['Account No', '0702003002'],
+      summaryRow,
+      ['Total Number of Transactions', '1'],
+      WALLET_HEADERS,
+      ['07:00:00', '25/09/2026', 'TX-0002', '', '50', '2950.25', 'P_TEST_0002']
+    ].map((row) => row.join(',')).join('\n')}\n`, 'utf8');
+    for (const [toggle, toggleLabel] of [['', '未勾选'], ['是', '勾选']]) {
+      saveTemplate(database, extractor.main, toggle);
+      assertEq(extractor.extract(template.id, filePath), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+        `⑥ ${toggleLabel}：第二段表头上方的说明行${label}、日期列为空时，仍认出它上面的第二段账号`);
+    }
+  }
+
+  // Codex 第 4 轮：带发生额的行不论有没有日期，都不作第二段的账号候选；带账期日期但不带发生额的行仍可作候选（v3.2.21 口径）
+  const writeBetween = (name, betweenRows) => {
+    const filePath = path.join(dir, `segments-${name}.csv`);
+    fs.writeFileSync(filePath, `${[
+      ['Account No', '1002003001'],
+      WALLET_HEADERS,
+      ['06:19:17', '24/09/2026', 'TX-0001', '100', '', '3100.25', 'P_TEST_0001'],
+      ...betweenRows,
+      WALLET_HEADERS,
+      ['07:00:00', '25/09/2026', 'TX-0002', '', '50', '2950.25', 'P_TEST_0002']
+    ].map((row) => row.join(',')).join('\n')}\n`, 'utf8');
+    return filePath;
+  };
+  const sameDay = writeBetween('same-day-no-date', [
+    ['06:30:00', '', 'TX-0003', '75', '', '3175.25', '913468'],
+    ['Wallet Name', 'NGN Wallet 1']
+  ]);
+  const walletAndCount = writeBetween('wallet-and-count', [['', '', 'Wallet Name', 'NGN Wallet 1', 'Total Number of Transactions', '1']]);
+  const periodAndAccount = writeBetween('period-and-account', [
+    ['', '24/09/2026', 'Statement Period', '', '', '', ''],
+    ['Account No', '0702003002']
+  ]);
+  // Codex 第 5 轮 F1：第二段的账号正好落在上一段模板的收入列（清洗后带发生额）、日期列为空时，与上面「没写日期的交易」分不清；
+  //   去掉后不能改取窗口里剩下的笔数、主账号，其中有与大账号完全相同的账号、与取到的账号不同（或没取到）时转人工，相同时照常采用
+  const accountInCredit = writeBetween('account-in-credit', [['', '', 'Account No', '0702003002'], ['Total Number of Transactions', '1']]);
+  const masterAndSub = writeBetween('master-and-sub', [['Master Account', '913468'], ['', '', 'Sub Account', '0702003002']]);
+  const accountAndWallet = writeBetween('account-and-wallet', [['', '', 'Account No', '0702003002'], ['Wallet Name', 'NGN Wallet 1']]);
+  for (const [toggle, toggleLabel] of [['', '未勾选'], ['是', '勾选']]) {
+    saveTemplate(database, extractor.main, toggle);
+    assertEq(extractor.extract(template.id, sameDay), ['error', 1],
+      `⑥ ${toggleLabel}：第一段同一天的第二笔交易没写日期、备注是 913468 时转人工（分不清是交易还是第二段账号行），不认作 913468`);
+    assertEq(extractor.extract(template.id, accountInCredit), ['error', 1],
+      `⑥ ${toggleLabel}：第二段账号落在收入列、日期为空时转人工，不被下面笔数行的 1 带到 913468`);
+    assertEq(extractor.extract(template.id, masterAndSub), ['error', 1],
+      `⑥ ${toggleLabel}：子账号落在收入列、上面是主账号 913468 时转人工，不改认主账号`);
+    assertEq(extractor.extract(template.id, accountAndWallet), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+      `⑥ ${toggleLabel}：落在收入列的账号与钱包名映射的账号相同时照常认出`);
+    assertEq(extractor.extract(template.id, walletAndCount), ['error', 1],
+      `⑥ ${toggleLabel}：钱包名落在收入列（清洗后带发生额）、与笔数同一行时转人工，不被笔数 1 带到别的大账号`);
+    assertEq(extractor.extract(template.id, periodAndAccount), [['1002003001', 'NGN', 'exact'], ['0702003002', 'NGN', 'exact']],
+      `⑥ ${toggleLabel}：带账期日期、不带发生额的行不是界线，其下的第二段账号照常认出`);
+  }
+  saveTemplate(database, extractor.main, '');
+}
+
 async function run() {
   console.log('==== 网银账单 · 提取大账号只认完全相同 / 采用双向子串识别账户号 集成验证 ====');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-big-account-exact-match-'));
@@ -421,6 +538,7 @@ async function run() {
     verifyWalletStatement(dir, database, extractor, template);
     verifyAccountInText(dir, database, extractor, template);
     verifyBundleAndReferences(dir, database, extractor.main, template);
+    verifySegmentBoundary(dir, database, extractor, template);
     closeDatabase(database);
   } finally {
     openedDatabases.splice(0).forEach((database) => {

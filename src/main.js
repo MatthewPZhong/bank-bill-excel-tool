@@ -3522,17 +3522,62 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
     return candidate.matchType === 'exact' ? 'exact' : 'fuzzy';
   });
 
+  // v3.2.30（release 审查）：上一段保留下来的行在下一段直接识别中的处理，两条规则：
+  //   1. 带发生额的行（收支不全为空或 0；按明细导出的口径 isZeroOrBlankAmount，与被过滤行的 droppedAmountRowNumbers 同一口径）
+  //      不论有没有日期，都不作下一段的账号候选：它可能是上一段的交易（如同一天只在第一笔写日期），也可能是数值落在收支列的
+  //      期初余额、笔数、钱包名等说明行，分不清时宁可少一个候选（转人工），不让其中的对方账号或笔数被认作下一段的账号
+  //   2. 上一段最后一笔既有账单日期、又带发生额的行是界线，它及其之前的行都不作候选（其间不带发生额的说明行也不算本段）。
+  //      只看金额会把数值落在收支列的说明行当作界线，连同其上的本段账号一起截掉（Codex 第 3 轮）；收支都是 0 的行
+  //      （如「期初余额 0.00 0.00」）、带账期日期但不带发生额的行都不是界线，仍可作为下一段账号的候选（Codex 第 2 轮 F1、v3.2.21 口径）。
+  //      模板没有 BillDate 列时只看金额；账单日期不是逐行取值（如固定值）、或说明行的日期列也写了日期时，仍按金额判断（B122）
+  //   3. （Codex 第 5 轮 F1）界线之后按规则 1 去掉的行都没有日期，分不清是上一段没写日期的交易，还是本段账号落在收支列的
+  //      账号行：去掉后若改取窗口里剩下的笔数、主账号等，会把本段认成别的账号。这些行记在窗口的 undatedAmountRows，识别时
+  //      其中有与大账号完全相同的单元格、且与本段取到的账号不同（或本段没取到）时，本段转人工
+  //      （identifyAccountsFromRecognitionBasis、buildBigAccountOrderEvidence）
+  const detailHeader =Array.isArray(mappedRows && mappedRows[0]) ? mappedRows[0] : [];
+  const amountColumns = ['Credit Amount', 'Debit Amount']
+    .map((field) => detailHeader.indexOf(field)).filter((index) => index >= 0);
+  const billDateColumn = detailHeader.indexOf('BillDate');
+  const hasMappedAmount = (dataRow) => Array.isArray(dataRow)
+    && !amountColumns.every((column) => isZeroOrBlankAmount(dataRow[column]));
+  const amountSourceRows = new Set();
+  mappedRows.slice(1).forEach((dataRow, index) => {
+    const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
+    if (hasMappedAmount(dataRow) && Number.isInteger(sourceRow) && sourceRow > 0) amountSourceRows.add(sourceRow);
+  });
+  const lastRetainedTransactionRowBefore = (blockOrdinal) => {
+    if (blockOrdinal <= 0) return 0;
+    const previousBlock = blockByOrdinal.get(blockOrdinal - 1);
+    if (!previousBlock || previousBlock.startIndex > previousBlock.endIndex) return 0;
+    for (let index = previousBlock.endIndex; index >= previousBlock.startIndex; index -= 1) {
+      const dataRow = mappedRows[index + 1];
+      if (!hasMappedAmount(dataRow)) continue;
+      if (billDateColumn >= 0 && normalizeCell(dataRow[billDateColumn]) === '') continue;
+      const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
+      return Number.isInteger(sourceRow) && sourceRow > 0 ? sourceRow : 0;
+    }
+    return 0;
+  };
+
   // v3.2.21：直接匹配窗口同样不含上一段被过滤 / 跳过的交易行及其之前的行，其中的账号不当成本段账号；只以带发生额的
   //   交易行为界（不带发生额的说明行仍可作为本段账号的候选）。没有这类行时窗口不变（不带行号的旧窗口也不变）。
+  // v3.2.30（release 审查）：再按上面两条规则去掉上一段保留下来的行。上一段末尾几笔交易离下一段表头不到 10 行时，
+  //   其中写着另一个已维护大账号（如对方账户）的单元格曾被当成下一段的精确命中，认错账号与币种
   const directWindows = headerWindows.map((window, blockOrdinal) => {
-    const boundary = lastDroppedTransactionRowBefore(blockOrdinal, droppedAmountRowNumbers);
+    const boundary = Math.max(
+      lastDroppedTransactionRowBefore(blockOrdinal, droppedAmountRowNumbers),
+      lastRetainedTransactionRowBefore(blockOrdinal)
+    );
     const sourceRows = window && Array.isArray(window.candidateSourceRows) ? window.candidateSourceRows : null;
-    if (!boundary || !sourceRows || !Array.isArray(window.candidateRows)) return window;
-    const keep = sourceRows.map((sourceRow) => Number(sourceRow) > boundary);
+    if (blockOrdinal <= 0 || !sourceRows || !Array.isArray(window.candidateRows)) return window;
+    const keep = sourceRows.map((sourceRow) => Number(sourceRow) > boundary && !amountSourceRows.has(Number(sourceRow)));
+    if (keep.every(Boolean)) return window;
+    const undatedAmountRows = window.candidateRows.filter((_row, index) => !keep[index] && Number(sourceRows[index]) > boundary);
     return Object.freeze({
       ...window,
       candidateRows: Object.freeze(window.candidateRows.filter((_row, index) => keep[index])),
-      candidateSourceRows: Object.freeze(sourceRows.filter((_row, index) => keep[index]))
+      candidateSourceRows: Object.freeze(sourceRows.filter((_row, index) => keep[index])),
+      ...(undatedAmountRows.length ? { undatedAmountRows: Object.freeze(undatedAmountRows) } : {})
     });
   });
 
@@ -3555,19 +3600,32 @@ function identifyAccountsFromRecognitionBasis({
   const headerWindows = basis && Array.isArray(basis.headerWindows)
     ? basis.headerWindows
     : [];
+  // （Codex 第 5 轮 F1）各段识别窗口里被去掉的无日期带发生额行（见 finalizeBigAccountRecognitionBasis 规则 3）中，与大账号
+  //   完全相同的单元格：不论模板是否勾选「采用双向子串识别账户号」都只认完全相同，笔数等短数字的模糊命中不算
+  const ambiguousMerchantIds = headerWindows.map((window) => {
+    const rows = window && Array.isArray(window.undatedAmountRows) ? window.undatedAmountRows : [];
+    const match = rows.length ? findBigAccountMatchInRows(rows, 0, rows.length - 1, allMerchantIds, false, true) : null;
+    return match ? match.merchantId : '';
+  });
   // v3.2.22（B133 审查）：窗口里有无法核对原值的长整数时该段不自动识别（见 applyBigAccountRecognitionSourceText）
-  const matches = headerWindows.map((window) => (window.unverifiedLongNumber ? null : findBigAccountMatchInRows(
+  const matches = headerWindows.map((window, blockOrdinal) => {
+    if (window.unverifiedLongNumber) return null;
+    const match = findBigAccountMatchInRows(
       window.candidateRows,
       0,
       window.candidateRows.length - 1,
       allMerchantIds,
       allowSubstringMatch,
       exactOnly
-    )));
+    );
+    // 与被去掉的行里的账号不同时分不清哪个是本段账号，本段不自动识别
+    return match && ambiguousMerchantIds[blockOrdinal] && match.merchantId !== ambiguousMerchantIds[blockOrdinal] ? null : match;
+  });
   return {
     accounts: matches.filter(Boolean),
     isSingleAccount: headerWindows.length <= 1,
     matches,
+    ambiguousMerchantIds,
     hasUnverifiedLongNumber: headerWindows.some((window) => window.unverifiedLongNumber === true)
   };
 }
@@ -10602,8 +10660,20 @@ function assertRowCurrencyFromContentSources({ template, currencyMappingValue, b
   const fixedSplitRows = billSplitMergeConfig && billSplitMergeConfig.enabled && Array.isArray(billSplitMergeConfig.billSplitRows)
     ? billSplitMergeConfig.billSplitRows.filter((row) => isFixed(row && row.currencySourceField)).map((row) => row.seqNo)
     : [];
-  if (!isFixed(currencyMappingValue) && !fixedSplitRows.length) return;
-  const where = isFixed(currencyMappingValue) ? 'Currency 映射' : `拆分/合并账单第 ${fixedSplitRows.join('、')} 行的币种`;
+  // （Codex 第 5 轮 F2）不复用模块字段的映射关系时，拆分 / 合并的字段映射（弹框 1）是各拆分行的底稿，拆分行读不到币种时
+  //   用底稿的 Currency。界面不允许在弹框 1 配 Currency，模板包导入不经过这项保存校验，可能带进固定币种，同样拒绝
+  const splitLookupCurrency = billSplitMergeConfig && billSplitMergeConfig.enabled && billSplitMergeConfig.reuseModuleMapping === false
+    && billSplitMergeConfig.billSplitMappingByTargetField
+    ? billSplitMergeConfig.billSplitMappingByTargetField.Currency
+    : '';
+  const fixedSplitLookupCurrency = (Array.isArray(splitLookupCurrency) ? splitLookupCurrency : [splitLookupCurrency])
+    .some((value) => typeof value === 'string' && isFixed(value));
+  if (!isFixed(currencyMappingValue) && !fixedSplitRows.length && !fixedSplitLookupCurrency) return;
+  const where = isFixed(currencyMappingValue)
+    ? 'Currency 映射'
+    : (fixedSplitRows.length
+      ? `拆分/合并账单第 ${fixedSplitRows.join('、')} 行的币种`
+      : '拆分/合并账单的字段映射（不复用模块字段的映射关系）里的币种');
   throw new FileValidationError(
     'ROW_CURRENCY_FROM_CONTENT_INVALID',
     `模板「${normalizeCell(template && template.name)}」勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，${where}使用了固定值，`
@@ -19295,6 +19365,15 @@ function buildBigAccountOrderEvidence(pendingContext) {
       let identified = directMatch || bridgeMatch;
       if (!(directMatch && directMatch.matchType === 'exact') && bridgeExact) {
         identified = bridgeMatch;
+      }
+      // （Codex 第 5 轮 F1）本段识别窗口里被去掉的无日期带发生额行有另一个大账号（可能是落在收支列的本段账号行）时，
+      //   直接识别或账户映射取到的账号与它不同就分不清，本段转人工；相同时照常采用。不查直接识别的模板不看这些行
+      const ambiguousMerchantId = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
+        && Array.isArray(recognition.ambiguousMerchantIds)
+        ? normalizeCell(recognition.ambiguousMerchantIds[blockOrdinal])
+        : '';
+      if (ambiguousMerchantId && identified && normalizeCell(identified.merchantId) !== ambiguousMerchantId) {
+        identified = null;
       }
       // 直接识别和桥接返回的都是维护列表里的账号，按账号精确取其币种选项；
       // 子串匹配会把相互包含的其他维护账号也算进来。
