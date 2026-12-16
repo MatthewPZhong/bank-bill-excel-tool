@@ -452,6 +452,23 @@ function buildMappedRows({
   const accountMappingByPlaceholder = new Map();
   const mapsAccountByCurrency = sharesLocations || Object.values(accountMappingByBankId || {}).some((mapping) => mapping && mapping.byCurrency);
   const usesFallbackCurrency = !rowCurrencyFromContent && !sharesLocations;
+  // 由账户映射「缺币种时填」补上币种的明细行：账号取币种留空的那一行，不按补上的币种去找别的行
+  const rowsWithFilledCurrency = new WeakSet();
+  let currentRowCurrencyFilled = false;
+  // 币种留空的行只承接认得出的币种（或空币种）：「人民币（离岸）」这类认不出的写法不能落到它名下（⚠️ 资金口径）。
+  //   所选大账号的币种、映射里写死的币种不是从账单读的，算认得出
+  const currencyMappingTokens = normalizeMappingTokens(mappingByField.Currency);
+  const knownCurrencyCodes = new Set(currencyMappings.map((mapping) => mapping && mapping.englishCode)
+    .concat(selectedBigAccount && selectedBigAccount.currency, currencyMappingTokens
+      .filter((token) => token.startsWith(FIXED_FIELD_VALUE_PREFIX)).map((token) => token.slice(FIXED_FIELD_VALUE_PREFIX.length)))
+    .map((code) => normalizeCell(code).toUpperCase()).filter(Boolean));
+  // 明细行的 MerchantId 是占位值时，它按币种换出的清结算账号（换不出为空串）；不是占位值时返回 null
+  const resolvePlaceholderAccount = (row, currency) => {
+    const pending = accountMappingByPlaceholder.get(row[orderedTargetFields.indexOf('MerchantId')]);
+    if (!pending) return null;
+    if (rowsWithFilledCurrency.has(row) && pending.mapping.clearingAccountId) return String(pending.mapping.clearingAccountId);
+    return resolveClearingAccountByCurrency(pending.mapping, currency, { knownCurrencyCodes });
+  };
   const accountPlaceholder = (bankId, mapping) => {
     const placeholder = `\u0000account-by-currency:${bankId}`;
     accountMappingByPlaceholder.set(placeholder, { bankId, mapping });
@@ -534,6 +551,8 @@ function buildMappedRows({
   const negativeAmountMergeConflictRowNumbers = [];
   // 「币种取自账单内容」：合并组内有发生额的子行币种为空或不一致的源行号，整份读完后一次报错（Codex 审查第 3 轮 P1）
   const rowCurrencyMergeUnresolvedRowNumbers = [];
+  // v3.2.31：账户映射按币种维护或共用地区时，同一合并组的子行币种、账号不同的源行号
+  const accountMergeUnresolvedRowNumbers = [];
   // P1 Fix A (PR #16 review): reuseModuleMapping === false 时非金额字段走弹框 1 的独立 lookup
   const billSplitReuseModuleMapping = billSplitEnabled
     ? billSplitMerge.reuseModuleMapping !== false
@@ -1951,7 +1970,8 @@ function buildMappedRows({
     const resolveSplitRowCurrency = (rawCurrency, sourceField) => {
       if (!rawCurrency) return rawCurrency;
       // 未开字段值过滤时拆分行的币种不查表、原样输出（原口径）；「币种取自账单内容」只把 usd 这类写法转成大写代码（用户决定，2026-12-15）
-      if (!compiledBillSplitRowFilter) {
+      //   账户映射按币种维护、或勾选了共用地区时币种决定账号，「美元」也要认成 USD，按下面的口径查表（v3.2.31）
+      if (!compiledBillSplitRowFilter && !mapsAccountByCurrency) {
         return rowCurrencyFromContent ? toKnownCurrencyCode(rawCurrency, currencyMappings) : rawCurrency;
       }
       const key = `${sourceField}\u0000${rawCurrency}`;
@@ -2024,6 +2044,8 @@ function buildMappedRows({
         const currencyValue = resolveSplitRowCurrency(rawCurrencyValue, normalizeCell(splitRow.currencySourceField));
         if (currencyTargetIndex >= 0 && currencyValue) {
           expandedRow[currencyTargetIndex] = currencyValue;
+        } else if (currencyTargetIndex >= 0 && rowsWithFilledCurrency.has(baseMappedRow)) {
+          rowsWithFilledCurrency.add(expandedRow);
         }
         if (creditTargetIndex >= 0) {
           expandedRow[creditTargetIndex] = creditValue;
@@ -2216,6 +2238,22 @@ function buildMappedRows({
         }
       }
 
+      // v3.2.31 ⚠️ 资金口径：账户映射按币种维护、或勾选了共用地区时，各子行按自己的币种定账号。币种或账号不同的子行不能相抵
+      //   （求净额后只剩一个账号，净额为 0 时整组丢弃），同样记下源行号，整份读完后报错
+      if (mapsAccountByCurrency && !rowCurrencyMergeUnresolvedRowNumbers.includes(groupRows[0].sourceRowNumber)) {
+        const currencyIndex = orderedTargetFields.indexOf('Currency');
+        const accounts = new Set(groupRows
+          .filter((member) => !isZeroOrBlankAmount(member.creditAmount) || !isZeroOrBlankAmount(member.debitAmount))
+          .map((member) => {
+            const currency = currencyIndex < 0 ? '' : normalizeCell(member.rowArray[currencyIndex]);
+            return JSON.stringify([currency, resolvePlaceholderAccount(member.rowArray, currency)]);
+          }));
+        if (accounts.size > 1) {
+          accountMergeUnresolvedRowNumbers.push(groupRows[0].sourceRowNumber);
+          return;
+        }
+      }
+
       // AC1-60 / ACI-6: Currency consistency check (保留)
       const distinctCurrencies = new Set(
         groupRows.map((r) => normalizeCell(r.currency)).filter((c) => c !== '')
@@ -2245,6 +2283,7 @@ function buildMappedRows({
       const representative = groupRows.find((r) => Number(r.seqNo) === Number(r.mergedGroupSeq))
         || groupRows[0];
       const mergedRowArray = representative.rowArray.slice();
+      if (rowsWithFilledCurrency.has(representative.rowArray)) rowsWithFilledCurrency.add(mergedRowArray);
       const creditTargetIndex = orderedTargetFields.indexOf('Credit Amount');
       const debitTargetIndex = orderedTargetFields.indexOf('Debit Amount');
       // 各子行币种列读到的长数字（release/v3.2.26 集成审查第 3 轮）：合并要求组内币种一致，任一子行的币种读不准，
@@ -2781,6 +2820,7 @@ function buildMappedRows({
               : normalizeCell(merchantIdValue);
             const accountMapping = merchantIdNormalized ? findAccountMapping(merchantIdNormalized) : undefined;
             if (typeof accountMapping === 'object' && accountMapping.noCurrency && accountMapping.currency) {
+              currentRowCurrencyFilled = true;
               return accountMapping.currency;
             }
           }
@@ -2827,14 +2867,8 @@ function buildMappedRows({
           const accountMapping = findAccountMapping(originalValue);
           if (accountMapping !== undefined) {
             if (accountMapping && accountMapping.byCurrency) {
-              // 账单没有币种、由币种留空那一行的「缺币种时填」补上时，账号也取那一行，不按补上的币种去找别的行。
-              //   拆分行的币种另取，仍按各行最终的币种换
-              const currencyMapping = mappingByFieldParam['Currency'];
-              const usesBlankRow = !rowUsesBillSplit && !selectedCurrency && (usesFallbackCurrency || balanceStatement)
-                && accountMapping.noCurrency && accountMapping.currency && accountMapping.clearingAccountId
-                && !normalizeCell(Array.isArray(currencyMapping) ? currencyMapping[0] : currencyMapping).startsWith(FIXED_FIELD_VALUE_PREFIX)
-                && normalizeCell(resolveRawValueByMapping(currencyMapping, row)) === '';
-              return usesBlankRow ? accountMapping.clearingAccountId : accountPlaceholder(originalValue, accountMapping);
+              // 全部行生成后按各行最终的币种换（见 resolvePlaceholderAccount）
+              return accountPlaceholder(originalValue, accountMapping);
             }
             return typeof accountMapping === 'object' ? accountMapping.clearingAccountId : String(accountMapping);
           }
@@ -2892,12 +2926,14 @@ function buildMappedRows({
     // 按目标列分别记长数字：拆分底稿汇总时跳过被子行覆盖的列；主映射行记下各源字段写进了哪些目标列
     const preMappedFields = new Set(currentRowUnverifiedCells ? currentRowUnverifiedCells.keys() : []);
     const baseCellsByTarget = new Map();
+    currentRowCurrencyFilled = false;
     const mappedRow = rowUsesBillSplit
       ? computeMappedRow(mainMappingForBillSplitRows, {
         skipTargetIndexes: billSplitDirectionalTargetIndexes(billSplitReuseModuleMapping ? mappingByField : billSplitMappingByField),
         cellsByTarget: billSplitReuseModuleMapping ? baseCellsByTarget : null
       })
       : computeMappedRow(mappingByField, { cellsByTarget: baseCellsByTarget });
+    if (currentRowCurrencyFilled) rowsWithFilledCurrency.add(mappedRow);
 
     if (rowUsesBillSplit) {
       // P1 Fix A (PR #16 review): 当 reuseModuleMapping === false 时用弹框 1 的独立 lookup
@@ -2914,10 +2950,12 @@ function buildMappedRows({
       if (!billSplitReuseModuleMapping) {
         // 不复用模块映射时主映射算出的底稿不输出（v3.2.21 B112：其中读到的长数字不提示）
         if (rowHasUnverifiedLongNumber) currentRowUnverifiedCells = new Map();
+        currentRowCurrencyFilled = false;
         billSplitBaseRow = computeMappedRow(billSplitMappingByField, {
           skipTargetIndexes: billSplitDirectionalTargetIndexes(billSplitMappingByField),
           cellsByTarget: baseCellsByTarget
         });
+        if (currentRowCurrencyFilled) rowsWithFilledCurrency.add(billSplitBaseRow);
         billSplitEffectiveMappingByField = billSplitMappingByField;
       } else {
         billSplitEffectiveMappingByField = mappingByField;
@@ -3100,6 +3138,12 @@ function buildMappedRows({
       + '请核对原始账单的币种列或拆分合并设置'
   );
   throwNegativeAmountRowsError(
+    accountMergeUnresolvedRowNumbers,
+    'ROW_ACCOUNT_MERGE_UNRESOLVED',
+    '拆分 / 合并账单同一合并组里有发生额的子行币种不一致，或对应不同的清结算账号，不能合并成一笔净额，未生成账单；'
+      + '请核对原始账单的币种列、账户映射或拆分合并设置'
+  );
+  throwNegativeAmountRowsError(
     negativeAmountMergeConflictRowNumbers,
     'NEGATIVE_AMOUNT_MERGE_CONFLICT',
     '「发生额存在负数」：拆分 / 合并账单的子行有负数发生额，且 Credit Amount 与 Debit Amount 同时有值，无法确定收支方向，'
@@ -3141,7 +3185,7 @@ function buildMappedRows({
       const pending = Array.isArray(mappedRow) ? accountMappingByPlaceholder.get(mappedRow[merchantIdIndex]) : null;
       if (!pending) return;
       const currency = currencyIndex < 0 ? '' : normalizeCell(mappedRow[currencyIndex]);
-      const clearingAccountId = resolveClearingAccountByCurrency(pending.mapping, currency);
+      const clearingAccountId = resolvePlaceholderAccount(mappedRow, currency);
       mappedRow[merchantIdIndex] = clearingAccountId;
       if (clearingAccountId) return;
       rowMetas[index] = { ...rowMetas[index], unmappedAccount: { bankId: pending.bankId, currency } };

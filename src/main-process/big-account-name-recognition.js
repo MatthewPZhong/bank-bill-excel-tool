@@ -149,10 +149,12 @@ function clearingTargetOf(bankId, mapping) {
 // 账户映射（网银账单账户号 → 清结算系统银行账号）在名称中的命中，映射时预先算好，识别时不再需要账户映射
 function findBridgeHits(text, accountMappingByBankId = {}) {
   const clearingByBankId = new Map();
+  const currencyMappedIds = new Set();
   Object.entries(accountMappingByBankId || {}).forEach(([bankId, mapping]) => {
     const normalizedBankId = normalizeText(bankId);
     const clearingAccountId = clearingTargetOf(bankId, mapping);
     if (normalizedBankId && clearingAccountId) clearingByBankId.set(normalizedBankId, clearingAccountId);
+    if (mapping && mapping.byCurrency) currencyMappedIds.add(normalizedBankId);
   });
   const bankIds = Array.from(clearingByBankId.keys());
   const spacedIds = bankIds.filter((bankId) => /\s/.test(bankId)).map(compactSpaces);
@@ -164,6 +166,7 @@ function findBridgeHits(text, accountMappingByBankId = {}) {
     start: hit.start,
     end: hit.end,
     clearingAccountId: clearingByBankId.get(hit.id),
+    ...(currencyMappedIds.has(hit.id) ? { byCurrency: true } : {}),
     ...(hit.dateTail ? { dateTail: true } : {})
   }));
 }
@@ -290,7 +293,8 @@ function recognizeBigAccountFromText({
     //   不能当它不存在而退回到它里面较短的已维护账号（如 1234567-01 → 9999999 未维护，库里只有 1234567）
     .concat((Array.isArray(bridgeHits) ? bridgeHits : [])
       .filter((hit) => hit && normalizeText(hit.clearingAccountId) !== '')
-      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId), dateTail: hit.dateTail })));
+      .map((hit) => ({ start: hit.start, end: hit.end, merchantId: normalizeText(hit.clearingAccountId), dateTail: hit.dateTail,
+        converted: hit.byCurrency !== true })));
   const keptHits = dropCoveredHits(hits);
   const merchantIds = Array.from(new Set(keptHits.map((hit) => hit.merchantId)));
   if (!merchantIds.length) return { status: 'none' };
@@ -303,6 +307,11 @@ function recognizeBigAccountFromText({
   //   （确认页选的仍是这个账户号，改变不了结果）；名称里写的币种照常核对
   const currencyMapped = (Array.isArray(maintainedBigAccounts) ? maintainedBigAccounts : [])
     .some((account) => account && account.accountMapping && normalizeText(account.merchantId) === merchantId);
+  // 不分币种的映射换出的清结算账号，恰好与另一个按币种维护的网银账单账户号同名：按识别结果分配会再按币种换一次、记到别的
+  //   账号，转确认页
+  if (currencyMapped && keptHits.some((hit) => hit.converted && hit.merchantId === merchantId)) {
+    return { status: 'ambiguous', reason: 'account-id-collision' };
+  }
   const accountCurrencies = Array.from(new Set(options
     .filter((option) => option.merchantId === merchantId)
     .map((option) => option.currency)

@@ -683,9 +683,12 @@ function deleteChannel(db, channelId) {
     const channelMappings = listChannelAccountMappings(db, channel.id);
     const conflictCount = countChannelAccountMappingConflicts(db, channel.id);
     const templates = listTemplateIdsByChannel(db, channel.id);
-    // v3.2.31：只有一个子模板时共用地区随它保留；多个子模板各自独立输出，同一地区不能由多个模板共用，不保留
+    // v3.2.31：只有一个子模板、且它的名称是同一银行的「银行渠道名-地区」时共用地区随它保留；多个子模板各自独立输出，同一地区
+    //   不能由多个模板共用，名称不是这种形式的也不能共用，不保留（随结果返回，由界面说明）
     const channelSharedLocations = sharedLocations.readSharedLocations(db, 'channel', channel.id);
-    if (templates.length === 1) sharedLocations.writeSharedLocations(db, 'template', templates[0].id, channelSharedLocations);
+    const keepsSharedLocations = templates.length === 1
+      && sharedLocations.canInheritSharedLocations(channel.name, templates[0].name, channelSharedLocations);
+    if (keepsSharedLocations) sharedLocations.writeSharedLocations(db, 'template', templates[0].id, channelSharedLocations);
     for (const template of templates) {
       writeTemplateAccountMappingRows(db, template.id, channelMappings, now);
     }
@@ -706,7 +709,7 @@ function deleteChannel(db, channelId) {
       channel,
       releasedTemplates: templates,
       conflictCount,
-      droppedSharedLocations: templates.length > 1 ? channelSharedLocations : []
+      droppedSharedLocations: keepsSharedLocations ? [] : channelSharedLocations
     };
   });
 }

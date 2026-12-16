@@ -58,7 +58,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       bm.currencyBigAccounts = {};
       bm.api = {
         templates: { list: () => bm.invoke('templates', [], bm.templates),
-          getMappings: (id) => bm.invoke('getMappings', [id], { status: 'success', bigAccounts: bm.bigAccounts[id] || [],
+          getMappings: (id) => bm.invoke('getMappings', [id], { status: 'success', balanceAccounts: bm.bigAccounts[id] || [],
             currencyBigAccounts: bm.currencyBigAccounts[id] || [] }) },
         statementChannels: { list: () => bm.invoke('channels', [], bm.channels) },
         balanceSeeds: { list: (owner) => bm.invoke('seedList', [owner], bm.seedList(owner)),
@@ -403,7 +403,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     // 页内控件已锁定，但设置导航仍可切换：父弹窗始终在最上层
     await js(`bm.overlay.querySelector('[data-tab="appearance"]').click(); void 0;`); await tick();
     assert.equal(await js(`bm.pane().hidden || getComputedStyle(bm.pane()).display === 'none'`), true);
-    await js(`bm.read.resolve({ status: 'success', bigAccounts: [{ merchantId: 'M001', currencies: ['USD'] }] }); void 0;`); await tick(); await tick();
+    await js(`bm.read.resolve({ status: 'success', balanceAccounts: [{ merchantId: 'M001', currencies: ['USD'] }] }); void 0;`); await tick(); await tick();
     assert.deepEqual(await js('[Boolean(document.querySelector(".balance-addon-card")), bm.handle.isTop(), bm.count("addonList")]'), [false, true, 0]);
     // 即使读取期间离开后又回到本页，上一次点击也不再弹出
     await js(`bm.overlay.querySelector('[data-tab="balances"]').click(); void 0;`); await tick();

@@ -518,6 +518,12 @@ function previewSeedImport({ database, storageRoot, owner = null, records, skipp
     candidates.get(key).push({ record, target });
   });
 
+  const outputNameResolvers = new Map();
+  const outputNameResolverOf = (target) => {
+    if (!outputNameResolvers.has(target.key)) outputNameResolvers.set(target.key, createSeedOutputNameResolver(database, target));
+    return outputNameResolvers.get(target.key);
+  };
+
   const rows = [];
   candidates.forEach((sameKey, key) => {
     const { record: first, target } = sameKey[0];
@@ -555,6 +561,14 @@ function previewSeedImport({ database, storageRoot, owner = null, records, skipp
       return;
     }
     const row = { ...base, target, rowNumber: first.rowNumber, endBalance: first.endBalance };
+    // 共用地区的渠道 / 模板：账户表里该账号属于别的地区，或已有的余额记在别的地区时，不能按文件的开户地新增或替换
+    const belongsTo = outputNameResolverOf(target.owner)({
+      ...first, templateName: current.length ? current[0].templateName : target.outputName
+    });
+    if (belongsTo !== target.outputName) {
+      blocked.push({ ...base, reason: `这一账号的余额属于「${belongsTo}」，与文件的开户地不同，请核对文件、账户管理的银行账户信息表或余额管理里的记录` });
+      return;
+    }
     if (!current.length) {
       rows.push({ ...row, status: IMPORT_ROW_STATUS.add });
       return;

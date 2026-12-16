@@ -22,6 +22,10 @@
 - 账单账号列（`file-service.js`）：取 MerchantId 时带上该行币种查映射；已按币种维护但取不到时 MerchantId 留空，并在 `rowMetas[].unmappedAccount = { bankId, currency }` 记下，由生成前核对拦下。
 - 账户号带 `byCurrency` 或模板勾选共用地区（`sharesLocations`）时 `resolveCurrencyValue` 关闭模糊匹配；勾选共用地区时另关闭「缺币种时填」兜底。
 - 「币种取自账单内容」模板：已按币种维护的网银账单账户号作为一个候选账号进入名称识别与确认页，带 `currencyMerchantIds` 与 `defaultMerchantId`；分配时逐行换成清结算账号，换不出的行同样记 `unmappedAccount`。
+- 只要映射里有 `byCurrency`，生成配置就加载币种映射表，拆分行的币种名称先认成代码再换账号。行的币种来自账单还是「缺币种时填」记在 `rowsWithFilledCurrency`，后者取留空行的账号。
+- 合并组在求净额之前核对各子行「币种 + 账号」，不同则报 `ROW_ACCOUNT_MERGE_UNRESOLVED`。
+- 账号取自账单列的条目带 `accountFromSource`，确认页跳过、分配时原样保留；只标 MerchantId 映射到账单列的模板，固定值单账号模板行为不变。要选大账号的文件都只有表头时报 `BIG_ACCOUNT_FILES_HEADER_ONLY`。
+- 名称识别的映射命中带 `byCurrency`，换出的账号与按币种维护的账户号同名时返回 `ambiguous / account-id-collision`。
 
 ## T4 生成前核对
 
@@ -43,21 +47,22 @@
 
 余额校验与双模板核对：余额账单的行按账号定地区，定不出的按「无法校验」处理，不默认归到模板自己的地区；同一份银行文件含多个地区时，各组只核对本组账户（`excludeBankAccount`）。
 
-【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。
+【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。账号在账户表或已有记录里属于别的地区时该行阻断。
 
 ## T7 Billflow
 
-见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位。
+见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响。
 
 ## T8 模板包 v17
 
 含非空共用地区或带 `billCurrency` 的账户映射时写 17；字段 `sharedLocations`（普通模板条目、渠道条目）与映射行的 `billCurrency`，没有用到时都不写，包内容与旧版一致。
 
-导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。
+导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
 
 ## T9 界面与接口
 
 - 银行渠道名、地区下拉取自 IPC `channel:list-account-banks`；导入模板与重命名共用 `createBankRegionPicker`。
+- `template:get-mappings` 另返回 `balanceAccounts`（清结算账号，含自有），供余额附加值使用；`bigAccounts` 仍含网银账单账户号，供大账号选择。
 - 显示名 `displayName`（`ZXC-US/EU/AU`）由仓储的 `listTemplates` / `getTemplate` / 渠道列表给出，读写一律用 `name`。
 - 旧「维护大账号」弹窗组件与 `big-account:*` 通道没有入口，暂未删除。
 

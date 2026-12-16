@@ -104,6 +104,14 @@ function describeSharedLocationConflicts(owners, { name, sharedLocations = [], o
   return Array.from(new Set(lines));
 }
 
+// 渠道的共用地区能否交给这个子模板：同一银行、带地区，且子模板自己的地区不在其中
+function canInheritSharedLocations(channelName, templateName, locations) {
+  const channel = splitName(channelName);
+  const template = splitName(templateName);
+  return template.location !== '' && identityKey(template.bankName, '') === identityKey(channel.bankName, '')
+    && !normalizeLocations(locations).some((item) => identityKey('', item) === identityKey('', template.location));
+}
+
 function assertNoSharedLocationConflict(db, options) {
   const lines = findSharedLocationConflicts(db, options);
   if (lines.length) {
@@ -137,6 +145,7 @@ function saveTemplateSharedLocations(db, templateId, sharedLocations) {
 
 module.exports = {
   assertNoSharedLocationConflict,
+  canInheritSharedLocations,
   describeSharedLocationConflicts,
   findSharedLocationConflicts,
   formatSharedOutputName,

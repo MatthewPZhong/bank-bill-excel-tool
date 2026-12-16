@@ -164,6 +164,22 @@ test('分渠道交付：个别渠道只有收支为 0 的行时不交付它的�
   await assert.rejects(empty.run({ billType: 'B', splitByChannel: true }), (error) => error.code === 'AUTOMATION_DETAIL_EMPTY');
 });
 
+test('分渠道自检按渠道比较：不同银行同号同币种的账户互不影响', () => {
+  const source = fs.readFileSync(path.join(ROOT, 'src/main-process/billflow-automation/statement-pipeline.js'), 'utf8');
+  const start = source.indexOf('  function assertChannelOutputs(');
+  const body = source.slice(start, source.indexOf('\n  }\n', start) + 5);
+  const assertChannelOutputs = Function('AutomationTaskError', 'summarizeAccounts', 'formatRowNumbers', `${body}; return assertChannelOutputs;`)(
+    class extends Error { constructor(code, message) { super(message); this.code = code; } }, () => '', () => ''
+  );
+  const row = (channel) => ({ channel, merchantId: '1001', currency: 'USD', billDate: DAY });
+  const input = (detailChannel) => ({
+    details: [{ channel: detailChannel, transactions: [row('')] }], transactions: [row('')],
+    balance: { rows: [row('AAA-US'), row('BBB-US')] }, balanceOutputs: [{ rows: 1 }, { rows: 1 }]
+  });
+  ['AAA-US', 'BBB-US'].forEach((channel) => assertChannelOutputs(input(channel)));
+  assert.throws(() => assertChannelOutputs(input('CCC-US')), { code: 'AUTOMATION_CHANNEL_ACCOUNT_MISMATCH' });
+});
+
 test('分渠道交付：明细里的账号余额在另一渠道时整个任务失败，余额还原', async (t) => {
   const { state, seed, run, seedWriters } = setup(t);
   seed('U1', 'USD', 'ZXC-US');

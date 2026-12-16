@@ -1559,7 +1559,9 @@ async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
   // 原行两边都是 M601：按原行判断是冲突
   writeSource(fileA, 'A', [['2026-09-01', 'M601', 'USD', '1', '']]);
   writeSource(fileB, 'D', [['2026-09-01', 'M601', 'USD', '2', '', '12']]);
-  const runCompletion = async (childMerchantId) => {
+  // needsSelection：以桩表示两个文件的账号都要由所选大账号决定（真实情形是拆分映射暂时从源列读出账号）；
+  //   v3.2.31 起 MerchantId 取自账单列的文件不参与选择，按账单里的账号判断
+  const runCompletion = async (childMerchantId, { needsSelection = true } = {}) => {
     const sideEffects = [];
     const record = (name) => () => {
       sideEffects.push(name);
@@ -1578,7 +1580,8 @@ async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
       executeFilenameMappingImportPlan: record('executeFilenameMappingImportPlan'),
       ensureStorageRoot: () => env.storageRoot,
       createErrorResult: (payload) => ({ status: 'error', ...payload }),
-      appendActivityLogEntry: () => {}
+      appendActivityLogEntry: () => {},
+      ...(needsSelection ? { markAccountFromSourceEntries: (entries) => entries } : {})
     });
     const prepared = { previewOnly: true, inputFilePaths: [fileA, fileB], selectionResult: { filePaths: [fileA, fileB] } };
     const preview = await scope.handleFilenameMappingImport(prepared);
@@ -1607,6 +1610,10 @@ async function verifyBigAccountSelectionDefersProvisionalConflict(dir) {
     rejected.outcome && rejected.outcome.result && rejected.outcome.result.detailLines
   ], [false, 'CHANNEL_BALANCE_MODE_MISMATCH', ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']],
   'Step2i.两边分到同一账号时按分配结果拒绝');
+  // v3.2.31：账号取自账单列的文件不进入选择（候选大账号有两个也一样），按账单里的账号判断冲突
+  const fromSource = await runCompletion('M602', { needsSelection: false });
+  assertEq([fromSource.preview && fromSource.preview.errorCode, fromSource.rows.length], ['CHANNEL_BALANCE_MODE_MISMATCH', 0],
+    'Step2i.账号取自账单列：不进入大账号选择，按账单里的账号在预检拒绝');
   // 对照：渠道只有一个大账号、不进入选择时，按原行的冲突照常在预检拒绝
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }]);
   const single = await runCompletion('M601');
@@ -1653,6 +1660,7 @@ async function verifyAutoBigAccountUsesInjectedRows(dir) {
       ensureStorageRoot: () => env.storageRoot,
       createErrorResult: (payload) => ({ status: 'error', ...payload }),
       appendActivityLogEntry: () => {},
+      markAccountFromSourceEntries: (entries) => entries,
       entryUsesSelectedBigAccount: (entry) => entry.matchedTemplateId === child.id,
       resolveFilenameMappingFinalEntries: (plan) => plan.trimmedProvisionalEntries.map((entry) => (
         entry.matchedTemplateId === child.id ? injectMerchant(entry, plan.selectedBigAccount.merchantId) : entry
@@ -1877,7 +1885,8 @@ async function verifyFileNameAccountRecognition(dir) {
     `Step2k.跨渠道${automation ? '（自动化）' : ''}：文件名写着别的渠道的大账号时不按名称识别，照常要求选择`);
   }
 
-  // ⑥ 同一渠道里 MerchantId 取自源列的子模板：即使勾选也不按名称识别（确认页会覆盖它已映射出的账号与币种，不能无人确认）
+  // ⑥ 同一渠道里 MerchantId 取自源列的子模板：即使勾选也不按名称识别；v3.2.31 起它不参与大账号选择，账号与币种按账单保留，
+  //   不影响其余文件按名称识别（此前确认页会覆盖它的账号，所以整批都要人工确认）
   const mixedDir = path.join(dir, 'step2k-mixed');
   fs.mkdirSync(mixedDir, { recursive: true });
   const sourceColumnFile = path.join(mixedDir, '7654321_EUR.xlsx');
@@ -1893,9 +1902,12 @@ async function verifyFileNameAccountRecognition(dir) {
   const mixed = await run('step2k-mixed', [byFileName, sourceColumnFile], { setup: mixedMerchant });
   assertEq([mixed.preview && mixed.preview.status, Object.hasOwn(mixed.preview || {}, 'autoAssign'), mixed.pending.recognizedAssignments,
     mixed.pending.fileEntries.map((entry) => Boolean(entry.detailRows.bigAccountRecognitionBasis && entry.detailRows.bigAccountRecognitionBasis.nameSources)),
-    mixed.outcome.proceed, mixed.env.exportFiles()],
-  ['select-big-account', false, null, [true, false], false, []],
-  'Step2k.同批有 MerchantId 取自源列的模板：该文件不带名称来源，整批不自动分配、不生成');
+    mixed.outcome.proceed],
+  ['select-big-account', true, [{ rowIndex: 0, merchantId: '1234567', currency: 'USD', source: 'file-name', fileName: '1234567_USD.xlsx' }], [true, false], true],
+  'Step2k.同批有 MerchantId 取自源列的模板：该文件不带名称来源、不进确认页，其余文件照常按名称识别');
+  assertEq(detailAccounts(mixed.env).sort(), [
+    ['1234567', 'USD', '', '3'], ['1234567', 'USD', '10', ''], ['3333333', 'JPY', '13', '']
+  ].sort(), 'Step2k.取自源列的文件保留账单里的账号与币种，不按文件名改写');
 
   // ⑦ 账单内容与名称不一致：行里读出的币种不是名称里的币种（表头上方另有账号等情形由单测覆盖：本装置不构建表头上方的识别依据）
   const contentDir = path.join(dir, 'step2k-content');

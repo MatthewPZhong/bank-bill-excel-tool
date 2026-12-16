@@ -44,13 +44,14 @@ function buildAccountMappingByBankId(mappings = []) {
   return result;
 }
 
-// 按账单币种取清结算账号：先找该币种的行，再用币种留空的行；都没有时返回空串，由调用方拦下，不按原账户号输出
-function resolveClearingAccountByCurrency(mapping, currency) {
+// 按账单币种取清结算账号：先找该币种的行，再用币种留空的行；都没有时返回空串，由调用方拦下，不按原账户号输出。
+//   knownCurrencyCodes（Set，空集不核对）：币种留空的行只承接其中的币种，认不出的写法同样返回空串
+function resolveClearingAccountByCurrency(mapping, currency, { knownCurrencyCodes = null } = {}) {
   const code = String(currency || '').trim().toUpperCase();
   const byCurrency = (mapping && mapping.byCurrency) || {};
-  return code && Object.prototype.hasOwnProperty.call(byCurrency, code)
-    ? String(byCurrency[code])
-    : String((mapping && mapping.clearingAccountId) || '');
+  if (code && Object.prototype.hasOwnProperty.call(byCurrency, code)) return String(byCurrency[code]);
+  if (code && knownCurrencyCodes && knownCurrencyCodes.size && !knownCurrencyCodes.has(code)) return '';
+  return String((mapping && mapping.clearingAccountId) || '');
 }
 
 // 账户号只写在界面提示里：落盘明细不写，落盘摘要与上下文按 logMaskValues 遮盖（见 main.js createErrorResult）

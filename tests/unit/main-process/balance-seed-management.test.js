@@ -30,8 +30,11 @@ const DEFAULT_TEMPLATES = [
   { id: 4, name: '汇丰-US', channelId: null, channelName: null }
 ];
 
-function createFakeDatabase({ channels = DEFAULT_CHANNELS, templates = DEFAULT_TEMPLATES } = {}) {
+// accountLocations：{ 账号: 账户表里的地区 }，没有列出的账号不在账户表里
+function createFakeDatabase({ channels = DEFAULT_CHANNELS, templates = DEFAULT_TEMPLATES, accountLocations = {} } = {}) {
   return {
+    resolveStatementAccountLocation: (_template, merchantId) => (accountLocations[merchantId]
+      ? { status: 'ok', location: accountLocations[merchantId] } : { status: 'account-not-found' }),
     getStatementChannel: (id) => channels.find((channel) => channel.id === Number(id)) || null,
     listStatementChannels: () => channels.map((channel) => ({ ...channel })),
     listTemplates: () => templates.map((template) => ({ ...template })),
@@ -710,6 +713,20 @@ test.describe('导入余额（v3.2.25）', () => {
     assert.equal(listOwnerSeeds({ database, storageRoot, owner: { kind: 'template', id: 3 } }).records.some((record) => record.merchantId === 'A1'), false);
     const updated = updateOwnerSeed({ database, storageRoot, payload: { owner: channelOwner, key: listed, expected: listed, endBalance: 9 } });
     assert.equal(updated.record.templateName, 'SCB-AU');
+  });
+
+  test('v3.2.31 共用地区：账户表里的地区或已有余额的归属与文件的开户地不同时不能新增、替换', (t) => {
+    const storageRoot = setupStorage(t, { SCB: [seed('OLD', 'CNY', '2026-10-03', 1, 'SCB-GB'), seed('A2', 'CNY', '2026-10-03', 1, 'SCB-GB')] });
+    const database = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-GB', sharedLocations: ['AU'] }], accountLocations: { G1: 'GB', A2: 'AU' } });
+    const { preview } = previewSeedImport({ database, storageRoot, records: [
+      fileRow(2, 'G1', 'CNY', '2026-10-03', 2, { location: 'AU' }),
+      fileRow(3, 'OLD', 'CNY', '2026-10-03', 2, { location: 'AU' }),
+      // 升级前按 SCB-GB 写入、账户表里属于 AU：以账户表为准，可以替换
+      fileRow(4, 'A2', 'CNY', '2026-10-03', 2, { location: 'AU' }),
+      fileRow(5, 'NEW', 'CNY', '2026-10-03', 2, { location: 'AU' })
+    ], currencyCodes: CODES });
+    assert.deepEqual(preview.rows.map((row) => [row.merchantId, row.channel, row.status]), [['A2', 'SCB-AU', 'replace'], ['NEW', 'SCB-AU', 'add']]);
+    assert.deepEqual(preview.blocked.map((row) => [row.merchantId, /属于「SCB-GB」/.test(row.reason)]), [['G1', true], ['OLD', true]]);
   });
 
   test('v3.2.31 同一「银行名-开户地」对应多个模板时按当前选中的归属；没有选中其中之一时拦下', (t) => {

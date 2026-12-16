@@ -862,9 +862,10 @@ function createStatementPipeline({
     if (balanceRowCount !== balance.rows.length || details.reduce((total, item) => total + item.transactions.length, 0) !== transactions.length) {
       throw new AutomationTaskError('AUTOMATION_CHANNEL_ROW_COUNT', '分渠道导出的各份账单行数之和与总行数不一致，未交付');
     }
-    const channelByKey = new Map(balance.rows.map((row) => [JSON.stringify([row.merchantId, row.currency, row.billDate]), row.channel]));
+    // 不同银行可以有同号同币种的账户，按渠道分别比较，不能只按账号建索引（后一家会盖掉前一家）
+    const balanceKeys = new Set(balance.rows.map((row) => JSON.stringify([row.channel, row.merchantId, row.currency, row.billDate])));
     details.forEach(({ channel, transactions: rows }) => {
-      const misplaced = rows.filter((row) => channelByKey.get(JSON.stringify([row.merchantId, row.currency, row.billDate])) !== channel);
+      const misplaced = rows.filter((row) => !balanceKeys.has(JSON.stringify([channel, row.merchantId, row.currency, row.billDate])));
       if (!misplaced.length) return;
       throw new AutomationTaskError(
         'AUTOMATION_CHANNEL_ACCOUNT_MISMATCH',

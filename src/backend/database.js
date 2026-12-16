@@ -115,6 +115,7 @@ const { createBackup: createBackupImpl } = require('./database/backup');
 const statementAccountSource = require('./database/statement-account-source');
 const statementSharedLocationRepository = require('./database/statement-shared-location-repository');
 const { groupBigAccountRows } = require('./database/utils');
+const { BILL_CURRENCY_TABLES, hasBillCurrencyColumn } = require('./database/account-mapping-schema');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
 const {
@@ -1039,6 +1040,11 @@ class AppDatabase {
       this.getStatementAccountIndex(), this.getStatementAccountScope(owner), { includeOwn: true }
     );
     return Array.from(new Set(rows.map((row) => row.merchantId)));
+  }
+
+  // 两张账户映射表是否都已有账单币种列（升级推迟时没有）
+  supportsAccountMappingBillCurrency() {
+    return BILL_CURRENCY_TABLES.every((table) => hasBillCurrencyColumn(this.db, table));
   }
 
   // 账户表里可作模板名的银行与地区：[{ bankName, locations }]

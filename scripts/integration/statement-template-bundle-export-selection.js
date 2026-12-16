@@ -656,6 +656,14 @@ async function verifySharedLocations(dir) {
   assertEq([mappingsOf(fresh.database, { templateId: freshZxc.id }), fresh.database.getStoredTemplateBigAccounts(freshZxc.id).map((item) => item.merchantId)],
     [[['88001', 'USD', '7001'], ['88001', 'EUR', '7002']], ['7001']], '⑧ 按币种的账户映射与原来维护的大账号原样带过去');
 
+  // 本机的映射表还没有升级：含按币种映射的包整包拒绝，不留下新配置配旧映射；不含的照常导入
+  const pending = openTarget('shared-pending-upgrade');
+  pending.database.supportsAccountMappingBillCurrency = () => false;
+  const blockedImport = await pending.handlers.importBundle(whole);
+  assertEq([blockedImport.status, pending.handlers.lastErrorCode(), pending.database.listTemplates().length, pending.database.listStatementChannels().length],
+    ['error', 'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE', 0, 0], '⑧ 映射表未升级：整包拒绝，没有写入任何模板与渠道');
+  assertEq((await pending.handlers.importBundle(unused)).status, 'success', '⑧ 映射表未升级：不含按币种映射的包照常导入');
+
   // 包里没有共用地区（旧版本导出的包）：保留本机已勾选的；包里有时以包为准
   const rewrite = (filePath, name, change) => {
     const bundle = readBundle(filePath);

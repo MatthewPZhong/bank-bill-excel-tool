@@ -2308,6 +2308,7 @@ function rememberPendingBigAccountSelection(context = null) {
               selfInputMerchant: Boolean(entry.selfInputMerchant),
               skipDirectMerchantLookup: Boolean(entry.skipDirectMerchantLookup),
               ...(entry.rowCurrencyFromContent === true ? { rowCurrencyFromContent: true } : {}),
+              ...(entry.accountFromSource === true ? { accountFromSource: true } : {}),
               matchedTemplateId: entry.matchedTemplateId || null
             }))
           : [],
@@ -3828,6 +3829,21 @@ function isCurrencyOnlyMerchantMapping(mappings = []) {
 }
 
 // v3.2.16（spec §4.4）：按文件名映射导入时，找出 MerchantId 为本模式的文件（按各文件命中的模板判断）。
+// v3.2.31 ⚠️ 资金口径：MerchantId 取自账单列的文件，账号与币种由账单（经账户映射）定出，不参与同批的大账号选择：不列进
+//   确认页，分配时原样保留。账户表的候选比原来维护的大账号多，不这样处理时，同渠道其他模板的候选会让这些文件也进确认页，
+//   整块改成所选账号。标记 accountFromSource 随条目进入选择上下文
+function markAccountFromSourceEntries(fileEntries = [], templateConfigById = new Map()) {
+  return fileEntries.map((entry) => {
+    const entryConfig = templateConfigById.get(entry.matchedTemplateId);
+    const merchantField = (((entryConfig && entryConfig.exportMappings) || [])
+      .filter((mapping) => normalizeCell(mapping && mapping.templateField) === 'MerchantId')
+      .map((mapping) => normalizeCell(mapping.mappedField)))[0] || '';
+    const fromSource = merchantField !== '' && merchantField !== MERCHANT_ID_SELF_INPUT_OPTION
+      && merchantField !== MERCHANT_ID_CURRENCY_ONLY_MARKER && !merchantField.startsWith(FIXED_FIELD_VALUE_PREFIX);
+    return fromSource ? Object.assign(entry, { accountFromSource: true }) : entry;
+  });
+}
+
 function classifyCurrencyOnlyEntries(fileEntries = [], templateConfigById = new Map()) {
   const entries = Array.isArray(fileEntries) ? fileEntries : [];
   const currencyOnlyFileNames = entries
@@ -4004,6 +4020,7 @@ function buildBigAccountSelectionRows(fileEntries = [], options = {}) {
   // v1.5.2 需求 2（决策 ①B）：每 row 追加 fileIndex（可视化辅助字段，同文件多 block 聚合渲染用）；
   // 注意：fileIndex 不作为 M:1 状态机 key；状态机 key 统一使用 rows[i].index（即 rowIndex）。
   fileEntries.forEach((entry, fileIndex) => {
+    if (entry.accountFromSource === true) return;
     const blocks = identifyAccountBlocks(entry.detailRows, { includeEmptyBlocks });
 
     blocks.forEach((block) => {
@@ -4050,6 +4067,10 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
   let globalBlockIndex = 0;
 
   const assignedEntries = fileEntries.map((entry) => {
+    // 账号取自账单列的条目不占确认页的位置（见 buildBigAccountSelectionRows），账号与币种原样保留
+    if (entry.accountFromSource === true) {
+      return onlyEntries && !onlyEntries.has(entry) ? null : { ...entry, detailRows: cloneRowsWithMetadata(entry.detailRows) };
+    }
     if (onlyEntries && !onlyEntries.has(entry)) {
       globalBlockIndex += blockCounts
         ? (blockCounts.get(entry.filePath) || 0)
@@ -11413,7 +11434,11 @@ function registerTemplateHandlers() {
 
   supportIpcHandle('channel:delete', '删除渠道', (_event, channelId) => {
     try {
-      const { channel, releasedTemplates, conflictCount } = database.deleteStatementChannel(channelId);
+      const { channel, releasedTemplates, conflictCount, droppedSharedLocations } = database.deleteStatementChannel(channelId);
+      // v3.2.31：没有随子模板保留的共用地区：这些地区的账单之后没有模板处理，须重新勾选
+      const droppedLocationsNote = droppedSharedLocations.length
+        ? `渠道共用的地区 ${droppedSharedLocations.join('、')} 没有保留，需要时请在映射关系管理重新勾选「不同地区共用该模板」`
+        : '';
       syncTemplateLibraryFile();
       clearGeneratedExports();
       clearPendingManualBalancePrompt();
@@ -11427,14 +11452,17 @@ function registerTemplateHandlers() {
         details: [
           `渠道名：${channel.name}`,
           `恢复为普通模板：${releasedTemplates.map((item) => item.name).join('、') || '（无）'}`,
-          ...(conflictCount > 0 ? [`未处理的账户映射冲突 ${conflictCount} 个已随渠道清除，请为这些模板重新检查账户映射`] : [])
+          ...(conflictCount > 0 ? [`未处理的账户映射冲突 ${conflictCount} 个已随渠道清除，请为这些模板重新检查账户映射`] : []),
+          ...(droppedLocationsNote ? [droppedLocationsNote] : [])
         ]
       });
       return {
         status: 'success',
-        message: conflictCount > 0
-          ? `渠道已删除，${releasedTemplates.length} 个子模板恢复为普通模板；有 ${conflictCount} 个未处理的账户映射冲突随渠道清除，请为这些模板重新检查账户映射`
-          : `渠道已删除，${releasedTemplates.length} 个子模板恢复为普通模板`,
+        message: [
+          `渠道已删除，${releasedTemplates.length} 个子模板恢复为普通模板`,
+          ...(conflictCount > 0 ? [`有 ${conflictCount} 个未处理的账户映射冲突随渠道清除，请为这些模板重新检查账户映射`] : []),
+          ...(droppedLocationsNote ? [droppedLocationsNote] : [])
+        ].join('；'),
         releasedTemplateCount: releasedTemplates.length,
         clearedConflictCount: conflictCount
       };
@@ -11571,6 +11599,8 @@ function registerTemplateHandlers() {
         exportTargetFields: mappingConfig.exportTargetFields,
         mappings: mappingConfig.mappings,
         bigAccounts: mappingConfig.bigAccounts,
+        // v3.2.31：余额按清结算账号存，余额附加值的候选只列清结算账号（不含按币种维护的网银账单账户号），并含自有账户
+        balanceAccounts: groupBigAccountRows(database.getTemplateBigAccounts(templateId, { includeOwn: true })),
         fixedAssignments: mappingConfig.fixedAssignments,
         amountSplitRules: mappingConfig.amountSplitRules,
         billSplitMappings: mappingConfig.billSplitMappings,
@@ -12252,6 +12282,15 @@ function registerTemplateHandlers() {
     const importedChannels = Array.isArray(prepared.importedChannels) ? prepared.importedChannels : [];
     const selectedPath = taskContext.fileEvidence.filePlan.inputs[0].filePath;
     try {
+      // v3.2.31：账户映射表还没有升级（启动时备份失败等）时写不进按币种维护的映射。先整包拒绝，不能导入了新配置、留着旧映射
+      const bundleMappings = [...importedTemplates, ...importedChannels]
+        .flatMap((item) => (Array.isArray(item.accountMappings) ? item.accountMappings : []));
+      if (!database.supportsAccountMappingBillCurrency() && bundleMappings.some((mapping) => normalizeCell(mapping && mapping.billCurrency))) {
+        throw new FileValidationError(
+          'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE',
+          '模板文件里有按币种维护的账户映射，本机的账户映射表尚未完成升级，没有导入任何模板。请重启应用后再导入'
+        );
+      }
       let createdCount = 0;
       let updatedCount = 0;
       let skippedCount = 0;
@@ -13672,8 +13711,12 @@ function buildStatementGenerationConfig({
     && Array.isArray(billSplitMergeConfig.rowFilterRules)
     && billSplitMergeConfig.rowFilterRules.length > 0);
 
+  // v3.2.31：账户映射按币种维护或勾选了共用地区时，币种决定账号：拆分行的币种、币种留空的行都要按币种映射表认
+  const mapsAccountByCurrency = Boolean(Array.isArray(template.sharedLocations) && template.sharedLocations.length)
+    || Object.values(accountMappingByBankId).some((mapping) => mapping.byCurrency);
+
   // 「币种取自账单内容」：拆分行的币种（未开字段值过滤、主映射没有 Currency 时）也要按映射表把 usd 转成 USD，同样加载
-  if (usesBillSplitRowFilter || rowCurrencyFromContent || (
+  if (usesBillSplitRowFilter || rowCurrencyFromContent || mapsAccountByCurrency || (
     (Array.isArray(mappingByTargetField.Currency) ? mappingByTargetField.Currency.length > 0 : Boolean(currencyMappingValue)) &&
     !selectedCurrency &&
     !currencyMappingValue.startsWith(FIXED_FIELD_VALUE_PREFIX)
@@ -13756,7 +13799,7 @@ function buildStatementGenerationConfig({
     singleDateFilterEnabled: isSingleDateFilterActive(template, selectedMappings),
     // v3.2.25：个性化映射设置「优先识读文件名/sheet名」——映射时记下文件名与单一 Sheet 的 Sheet 名供大账号识别
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
-    //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
+    //   取自源列的文件不参与大账号选择，账号按账单保留（v3.2.31，见 markAccountFromSourceEntries）
     fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate && isFileNameAccountRecognitionEnabled(selectedMappings),
     // v3.2.30：个性化映射设置「采用双向子串识别账户号」——只在勾选时下发，未勾选时生成配置与此前逐字相同（配置戳不变）
     ...(isBidirectionalAccountMatchEnabled(selectedMappings) ? { bidirectionalAccountMatchEnabled: true } : {}),
@@ -20383,7 +20426,10 @@ async function handleFilenameMappingImport(prepared) {
 
     // resolveImportFileSelection 可能剔除重复文件 → 同步裁剪 parentProvisionalEntries
     const acceptedPathSet = new Set(selectionResult.filePaths);
-    const trimmedProvisionalEntries = parentProvisionalEntries.filter((entry) => acceptedPathSet.has(entry.filePath));
+    const trimmedProvisionalEntries = markAccountFromSourceEntries(
+      parentProvisionalEntries.filter((entry) => acceptedPathSet.has(entry.filePath)),
+      perTemplateConfigCache
+    );
     // v3.2.21（D3）：余额方式不同的渠道组的条目位置（复用步骤 3.5 的分组），注入大账号后的复核只看这些条目
     const balanceModeMixedEntryIndexes = listBalanceModeMixedEntryIndexes(
       importGenerationGroups,
@@ -20404,11 +20450,13 @@ async function handleFilenameMappingImport(prepared) {
     // ===== 步骤 7：大账号选择流程 =====
     // v3.2.16（spec §4.4）：「原始账单仅有币种无账户号」的文件逐行按币种回填，不参与选择。
     //   全部文件都是本模式时跳过选择（渠道兄弟子模板的大账号不应触发选择）；与需要选择的文件混在一起时阻断。
+    //   账号取自账单列的文件同样不参与选择（v3.2.31）：其余文件都不需要选时也跳过
     const { currencyOnlyFileNames, allCurrencyOnly } = classifyCurrencyOnlyEntries(
-      trimmedProvisionalEntries,
+      trimmedProvisionalEntries.filter((entry) => entry.accountFromSource !== true),
       perTemplateConfigCache
     );
-    const bigAccountOptions = allCurrencyOnly ? [] : expandBigAccountConfigurations(aggregatedBigAccounts);
+    const skipsBigAccountSelection = allCurrencyOnly || trimmedProvisionalEntries.every((entry) => entry.accountFromSource === true);
+    const bigAccountOptions = skipsBigAccountSelection ? [] : expandBigAccountConfigurations(aggregatedBigAccounts);
 
     // v3.2.22：MerchantId 由大账号决定的导入（命中的模板有「自己输入」/ 多大账号映射，或候选大账号多于一个）整批原表
     //   只有表头时没有需要识别或分配大账号的交易：在混合模式检查、直接识别与手动选择之前统一拒绝（预检阶段按未开始导入
@@ -20427,6 +20475,21 @@ async function handleFilenameMappingImport(prepared) {
 
     if (bigAccountOptions.length > 1) {
       const selectionRows = buildBigAccountSelectionRows(trimmedProvisionalEntries);
+      // 要选大账号的文件都只有表头、账号取自账单列的文件有交易：没有可分配的内容，指出要去掉的文件
+      if (!selectionRows.length && trimmedProvisionalEntries.some((entry) => (
+        entry.accountFromSource === true && !isHeaderOnlyDetailRows(entry.detailRows)
+      ))) {
+        const headerOnlyFileNames = trimmedProvisionalEntries.filter((entry) => entry.accountFromSource !== true)
+          .map((entry) => path.basename(entry.filePath || ''));
+        return createDetailedErrorResult({
+          step: '导入网银明细文件',
+          message: '以下文件需要选择大账号，但只有表头、没有交易，请去掉后重新导入。已取消本次导入。',
+          errorCode: 'BIG_ACCOUNT_FILES_HEADER_ONLY',
+          detailLines: headerOnlyFileNames.map((fileName) => `文件「${fileName}」`),
+          context: { fileNames: headerOnlyFileNames },
+          templateName: virtualTemplateName
+        });
+      }
       if (!selectionRows.length || isAllTransactionsSkippedByBackfill(trimmedProvisionalEntries)) {
         return createNoTransactionDataResult(virtualTemplateName, prepared, trimmedProvisionalEntries);
       }

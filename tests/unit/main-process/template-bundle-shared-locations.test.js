@@ -1,0 +1,34 @@
+'use strict';
+
+// v3.2.31 模板包导入时「不同地区共用该模板」的逐条核对：结果不受包内条目顺序影响，不静默丢掉本机已勾选的地区
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { createBundleSharedLocationPlan } = require('../../../src/main-process/template-bundle-shared-locations');
+const { splitName } = require('../../../src/backend/database/statement-shared-location-repository');
+
+const owner = (ownerType, id, name, sharedLocations = []) => ({ ownerType, id, name, ...splitName(name), sharedLocations });
+
+test('本包先导入的归属参与后面条目的冲突核对，先后顺序不影响结论', () => {
+  const shared = { name: 'ZXC-US', channelName: '', sharedLocations: ['EU'] };
+  const separate = { name: 'ZXC-EU', channelName: '' };
+  for (const [first, second] of [[shared, separate], [separate, shared]]) {
+    const plan = createBundleSharedLocationPlan({ templates: [first, second] });
+    assert.deepEqual(plan.check(first), []);
+    plan.commit(first, 1);
+    assert.equal(plan.check(second).length, 1, `${first.name} 先导入`);
+  }
+});
+
+test('本机共用了其他地区的普通模板被包归入没有共用地区的渠道：不导入；包里写明了渠道的共用地区时以包为准', () => {
+  const locals = new Map([['ZXC-US-2', { id: 5, channelName: '' }], ['ZXC-US', { id: 4, channelName: '' }]]);
+  const templates = [{ name: 'ZXC-US', channelName: 'ZXC-US' }, { name: 'ZXC-US-2', channelName: 'ZXC-US' }];
+  const plan = (channels) => createBundleSharedLocationPlan({
+    owners: [owner('template', 4, 'ZXC-US'), owner('template', 5, 'ZXC-US-2', ['EU'])], templates, channels,
+    findTemplate: (entry) => locals.get(entry.name) || null
+  });
+  const older = plan([{ name: 'ZXC-US' }]);
+  assert.deepEqual(older.check(templates[0]), []);
+  older.commit(templates[0], 4);
+  assert.match(older.check(templates[1]).join(''), /「ZXC-US-2」共用了 EU/);
+  assert.deepEqual(plan([{ name: 'ZXC-US', sharedLocations: ['EU'] }]).check(templates[1]), []);
+});

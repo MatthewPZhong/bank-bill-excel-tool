@@ -21,8 +21,11 @@ const PREFIX = 'STATEMENT_ACCOUNT_TABLE_RESULT=';
 const STORAGE_DIR_NAME = '网银账单生成小助手';
 const BANK_ID = '88001234';
 const OTHER_ID = '88005678';
-const ACCOUNTS = { US: '7001000000000001', EU: '7002000000000002', AU: '7003000000000003', CA: '7004000000000004', US2: '7001000000000005', Q_US: '8001000000000001', Q_HK: '8002000000000002' };
+const ACCOUNTS = { US: '7001000000000001', EU: '7002000000000002', AU: '7003000000000003', CA: '7004000000000004', US2: '7001000000000005', Q_US: '8001000000000001', Q_HK: '8002000000000002',
+  R_A: '9001000000000001', R_B: '9001000000000002', R_C: '9001000000000003', R_OWN: '9001000000000004' };
 const HEADERS = ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'];
+const RTY_HEADERS = ['Txn Date', 'Txn Ccy', 'Paid In', 'Paid Out'];
+const RTY_COLUMN_HEADERS = ['Txn Date', 'Txn Account', 'Txn Ccy', 'Paid In', 'Paid Out'];
 const QWE_HEADERS = ['Value Date', 'Account No', 'Ccy', 'In', 'Out', 'Closing'];
 
 let passed = 0;
@@ -106,15 +109,27 @@ function parent() {
     database.saveAccountMappings({ channelId: database.getTemplate(columnTemplateId).channelId }, [
       { bankAccountId: ACCOUNTS.Q_US, clearingAccountId: ACCOUNTS.Q_US, noCurrency: true, currency: 'USD' }
     ]);
+    // 同一渠道的两个子模板：一个取账户表（要在确认页选），一个账号取自账单列
+    const rtyTemplateId = database.upsertTemplate({ name: 'RTY-US', sourceFileName: 'RTY.xlsx', headers: RTY_HEADERS }).id;
+    const rtyMappings = (merchantId) => [
+      map('BillDate', 'Txn Date'), map('MerchantId', merchantId), map('Currency', 'Txn Ccy'),
+      map('Credit Amount', 'Paid In'), map('Debit Amount', 'Paid Out'), map('Balance', '通过发生额计算')
+    ];
+    database.saveMappings(rtyTemplateId, rtyMappings('__FIXED__:__MULTI_BIG_ACCOUNT__'), [], [], undefined, null, { channelAssignment: { mode: 'create' } });
+    const rtyChannelId = database.getTemplate(rtyTemplateId).channelId;
+    const rtyColumnTemplateId = database.upsertTemplate({ name: 'RTY-US-column', sourceFileName: 'RTY2.xlsx', headers: RTY_COLUMN_HEADERS }).id;
+    database.saveMappings(rtyColumnTemplateId, rtyMappings('Txn Account'), [], [], undefined, null, { channelAssignment: { mode: 'join', channelId: rtyChannelId } });
+    database.saveAccountMappings({ channelId: rtyChannelId }, [{ bankAccountId: 'R-PORTAL', clearingAccountId: ACCOUNTS.R_C }]);
     database.replaceAutomationInstitutionBindings([{ institutionCode: 'ZXC', ownerKind: 'template', ownerId: templateId }]);
     database.close();
 
     const accountHeaders = [...SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers];
     const accountFile = writeXlsx(path.join(sources, '银行账户信息.xlsx'), [accountHeaders, ...[
       ['ZXC', 'US', ACCOUNTS.US, 'USD'], ['ZXC', 'EU', ACCOUNTS.EU, 'EUR'], ['ZXC', 'AU', ACCOUNTS.AU, 'AUD'], ['ZXC', 'CA', ACCOUNTS.CA, 'CAD'],
-      ['ZXC', 'US', ACCOUNTS.US2, 'USD'], ['QWE', 'US', ACCOUNTS.Q_US, 'USD'], ['QWE', 'HK', ACCOUNTS.Q_HK, 'HKD']
-    ].map(([bankName, location, account, currency]) => accountHeaders.map((header) => ({
-      '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: '客资', 账户状态: '正常', 是否参与对账: '是'
+      ['ZXC', 'US', ACCOUNTS.US2, 'USD'], ['QWE', 'US', ACCOUNTS.Q_US, 'USD'], ['QWE', 'HK', ACCOUNTS.Q_HK, 'HKD'],
+      ['RTY', 'US', ACCOUNTS.R_A, 'USD'], ['RTY', 'US', ACCOUNTS.R_B, 'USD'], ['RTY', 'US', ACCOUNTS.R_C, 'USD'], ['RTY', 'US', ACCOUNTS.R_OWN, 'USD', '自有']
+    ].map(([bankName, location, account, currency, nature = '客资']) => accountHeaders.map((header) => ({
+      '银行/通道简称': bankName, 开户地: location, 银行账号: account, 币种: currency, 账户性质: nature, 账户状态: '正常', 是否参与对账: '是'
     })[header] ?? ''))]);
 
     // ===== 余额：各账户补到 12-01 =====
@@ -127,6 +142,8 @@ function parent() {
     seed('ZXC-US', ACCOUNTS.US2, 'USD', 500, '2026-12-03');
     seed('QWE-US-2', ACCOUNTS.Q_US, 'USD', 10);
     seed('QWE-HK', ACCOUNTS.Q_HK, 'HKD', 20);
+    seed('RTY-US', ACCOUNTS.R_A, 'USD', 10);
+    seed('RTY-US', ACCOUNTS.R_C, 'USD', 10);
 
     // ===== 账单 =====
     const mixed = statement(`Statement-${BANK_ID}.xlsx`, [
@@ -140,6 +157,9 @@ function parent() {
     const columnAccounts = writeXlsx(path.join(sources, 'QWE-daily.xlsx'), [QWE_HEADERS,
       ['2026-12-02', ACCOUNTS.Q_US, 'USD', 1, '', 11], ['2026-12-02', ACCOUNTS.Q_HK, 'HKD', '', 2, 18]]);
     const blankCurrency = writeXlsx(path.join(sources, 'QWE-blank.xlsx'), [QWE_HEADERS, ['2026-12-03', ACCOUNTS.Q_US, '', 1, '', 12]]);
+
+    const rtyPlain = writeXlsx(path.join(sources, 'RTY-plain.xlsx'), [RTY_HEADERS, ['2026-12-02', 'USD', 7, '']]);
+    const rtyColumn = writeXlsx(path.join(sources, 'RTY-column.xlsx'), [RTY_COLUMN_HEADERS, ['2026-12-02', 'R-PORTAL', 'USD', 9, '']]);
 
     // ===== Billflow 任务 =====
     const stageTask = (folder, { billType, date, file = null }) => {
@@ -200,6 +220,15 @@ function parent() {
       { op: 'import', id: 'column', file: columnAccounts, templateId: columnTemplateId },
       { op: 'tree', id: 'afterColumn' },
       { op: 'import', id: 'blankCurrency', file: blankCurrency, templateId: columnTemplateId },
+      // 要选大账号的文件与账号取自账单列的文件同批导入：只有前者进确认页；后者单独导入时不进确认页
+      { op: 'import', id: 'mixedSources', files: [rtyColumn, rtyPlain], templateId: '__FILENAME_MAPPING__' },
+      { op: 'call', id: 'mixedSourcesDone', api: 'files.completeBigAccountSelection', args: [{
+        contextId: { $ref: 'mixedSources.contextId' }, assignments: [{ rowIndex: 0, merchantId: ACCOUNTS.R_A, currency: 'USD' }]
+      }] },
+      { op: 'tree', id: 'afterMixedSources' },
+      { op: 'import', id: 'columnOnly', file: rtyColumn, templateId: '__FILENAME_MAPPING__' },
+      { op: 'call', id: 'zxcMappings', api: 'templates.getMappings', args: [templateId] },
+      { op: 'call', id: 'rtyMappings', api: 'templates.getMappings', args: [rtyTemplateId] },
       // Billflow：默认合并交付
       { op: 'call', id: 'enable', api: 'automation.setEnabled', args: [true] },
       ready(tasks.mergedB), ready(tasks.mergedD),
@@ -281,6 +310,21 @@ function parent() {
 
     equal((state.column.message.match(/1 个账户、1 天发生额与余额一致/g) || []).length, 2, '明细+余额账单模板：各地区只核对自己的账户，不误报');
     equal([state.blankCurrency.status, state.blankCurrency.errorCode], ['error', 'ROW_CURRENCY_NOT_MAINTAINED'], '共用地区的模板：币种为空的交易行不用「缺币种时填」补，整批不生成');
+
+    // ===== 同批里账号取自账单列的文件 =====
+    equal([state.mixedSources.status, state.mixedSources.rows.map((row) => row.fileName)], ['select-big-account', ['RTY-plain.xlsx']],
+      '只有需要选大账号的文件进确认页');
+    equal(state.mixedSourcesDone.status, 'success', `选定大账号后生成 ${state.mixedSourcesDone.message || ''}`);
+    equal(detailRows(path.join(storageRoot, state.afterMixedSources.exports.find((file) => /^RTY-US.*COMMON/.test(path.basename(file))))).sort(), [
+      ['RTY', ACCOUNTS.R_A, 'USD', 7, 0], ['RTY', ACCOUNTS.R_C, 'USD', 9, 0]
+    ], '账号取自账单列的文件保留账单（经账户映射）的账号，不被所选账号覆盖');
+    check(state.columnOnly.status !== 'select-big-account', '全部文件的账号都取自账单列：不进确认页', state.columnOnly);
+
+    // ===== 余额附加值的账号候选 =====
+    equal([state.zxcMappings.bigAccounts.some((item) => item.merchantId === BANK_ID), state.zxcMappings.balanceAccounts.map((item) => item.merchantId).sort()],
+      [true, [ACCOUNTS.US, ACCOUNTS.US2, ACCOUNTS.EU, ACCOUNTS.AU].sort()], '余额附加值只列清结算账号，不含网银账单账户号');
+    check(state.rtyMappings.balanceAccounts.some((item) => item.merchantId === ACCOUNTS.R_OWN)
+      && !state.rtyMappings.bigAccounts.some((item) => item.merchantId === ACCOUNTS.R_OWN), '余额附加值含自有账户，大账号候选不含', state.rtyMappings);
 
     // ===== Billflow =====
     const mergedB = readResult(outbox(tasks.mergedB));
@@ -369,8 +413,8 @@ function child() {
           state[id] = await web.executeJavaScript(`(async () => window.desktopApi.${api}(...${JSON.stringify(resolveRefs(args))}))()`);
         },
         // 同界面：按文件名识别出大账号（autoAssign）时不进确认页，直接按识别结果完成
-        import: async ({ id, file, templateId }) => {
-          openPaths = [file];
+        import: async ({ id, file, files = [file], templateId }) => {
+          openPaths = files;
           const call = (api, args) => web.executeJavaScript(`(async () => window.desktopApi.${api}(...${JSON.stringify(args)}))()`);
           const first = await call('files.importFile', [templateId]);
           state[id] = first.status === 'select-big-account' && first.autoAssign

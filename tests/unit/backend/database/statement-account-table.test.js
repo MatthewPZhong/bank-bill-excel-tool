@@ -226,6 +226,14 @@ test('共用地区：渠道有多个子模板时删除渠道不保留；名称�
   appDb.createChildTemplate(channelId, { sourceFileName: 'b.xlsx', headers: ['b'] });
   assert.deepEqual(appDb.deleteStatementChannel(channelId).droppedSharedLocations, ['EU']);
   assert.deepEqual(appDb.getTemplate(us.id).sharedLocations, []);
+  // 只有一个子模板、但名称不能共用地区（没有地区，或是另一家银行）：同样不保留，不会留下之后打不开设置的模板
+  for (const name of ['YUI子表', 'OTHER-US']) {
+    const child = template(name);
+    const created = save(child.id, { channelAssignment: { mode: 'create' } }).channelAssignment;
+    appDb.db.prepare('UPDATE statement_channels SET name = ?, shared_locations_json = ? WHERE id = ?').run(`YUI-US-${child.id}`, '["EU"]', created.channelId);
+    assert.deepEqual(appDb.deleteStatementChannel(created.channelId).droppedSharedLocations, ['EU']);
+    assert.deepEqual(appDb.getTemplate(child.id).sharedLocations, []);
+  }
   const odd = template('只有银行');
   assert.throws(() => save(odd.id, { sharedLocations: ['EU'] }), { code: 'STATEMENT_SHARED_LOCATION_CONFLICT' });
 });
