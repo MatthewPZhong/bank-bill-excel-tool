@@ -340,7 +340,7 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     ensureStorageRoot: () => '/storage'
   }).forEach(([name, value]) => scope.set(name, value));
   Object.entries(overrides).forEach(([name, value]) => scope.set(name, value));
-  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isBidirectionalAccountMatchEnabled', 'applySingleDateFilter', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
+  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled', 'applySingleDateFilter', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
     'scopeDuplicateEntries', 'unscopeDuplicateEntries', 'buildTemplateCatalogStamp', 'isImportConfigStampCurrent', 'checkImportConfigGuard',
     'resolveReusedSingleTemplateEntries', 'buildDuplicateReviewConfigStamp', 'isDuplicateReviewConfigCurrent',
     // v3.2.22：需要识别或分配大账号且全部文件只有表头时的拦截

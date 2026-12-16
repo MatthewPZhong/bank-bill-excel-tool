@@ -551,3 +551,119 @@ test('v3.2.25 识别日志（D4）：info 级逐文件记录文件名、完整�
   });
   assert.equal(entries[1].details[0], '模板名：按文件名映射模板');
 });
+
+// 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.3、§3.4）：整批条目都勾选时
+//   证据只有账号（币种为空），名称不带币种也能识别多币种账号，内容各行币种须在该账号维护的币种里
+function createRowCurrencyEntry(filePath, rowCurrencies, options = {}) {
+  const entry = createEntry(filePath, options);
+  rowCurrencies.forEach((currency, index) => { entry.detailRows[index + 1][1] = currency; });
+  entry.rowCurrencyFromContent = true;
+  return entry;
+}
+
+test('币种取自账单内容：证据只有账号，名称识别出多币种账号，自动分配的币种为空', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const named = createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'EUR']);
+  const contentOnly = createRowCurrencyEntry('/private/in2/流水.xlsx', ['USD', 'EUR'], { contentWindows: [['7654321']] });
+  const context = { ...buildContext([named, contentOnly]), rowCurrencyFromContent: true };
+  const evidence = buildEvidence(context);
+  assert.deepEqual(evidence.files.map((file) => [file.nameRecognized === true, file.rows[0].accountKey, file.rows[0].currency, file.rows[0].ambiguityCode]), [
+    [true, '7654321\u0000', '', null],
+    // 按内容识别出的多币种账号同样只有账号，不提示多币种待核对
+    [false, '7654321\u0000', '', null]
+  ]);
+  const allNamed = { ...buildContext([named]), rowCurrencyFromContent: true };
+  assert.deepEqual(buildAssignments(allNamed, buildEvidence(allNamed)), [
+    { rowIndex: 0, merchantId: '7654321', currency: '', source: 'file-name', fileName: '7654321.xlsx' }
+  ]);
+  // 未勾选时同一份文件按原口径：名称没有币种、账号多币种 → 不按名称识别
+  const legacy = createEntry('/private/in/7654321.xlsx');
+  assert.equal(buildEvidence(buildContext([legacy])).files[0].nameRecognized, undefined);
+});
+
+test('币种取自账单内容：内容里有未维护的币种、或与名称里的币种不一致时不按名称识别，整批不自动分配', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  for (const [label, entry] of [
+    ['未维护的币种', createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'JPY'])],
+    ['与名称币种不一致', createRowCurrencyEntry('/private/in/7654321_EUR.xlsx', ['EUR', 'USD'])]
+  ]) {
+    const context = { ...buildContext([entry]), rowCurrencyFromContent: true };
+    const evidence = buildEvidence(context);
+    assert.equal(evidence.files[0].nameRecognized, undefined, label);
+    assert.equal(buildAssignments(context, evidence), null, label);
+  }
+  const agreeing = createRowCurrencyEntry('/private/in/7654321_EUR.xlsx', ['EUR', 'eur']);
+  const context = { ...buildContext([agreeing]), rowCurrencyFromContent: true };
+  assert.deepEqual(buildAssignments(context, buildEvidence(context)).map((item) => [item.merchantId, item.currency]), [['7654321', '']]);
+});
+
+test('币种取自账单内容：待选择上下文整批勾选才进只选账号模式，与要选币种的文件同批时拒绝', () => {
+  class FileValidationError extends Error {
+    constructor(code, message, options = {}) { super(message); this.code = code; this.detailLines = options.detailLines || []; }
+  }
+  const createContext = loadFunction(
+    'createPendingBigAccountSelectionContext',
+    ['normalizeCell', 'buildBigAccountOrderEvidence', 'buildRecognizedBigAccountAssignments', 'createRowCurrencyFromContentMixedSelectionError'],
+    [normalize, loadEvidenceBuilder(), buildAssignments, loadFunction(
+      'createRowCurrencyFromContentMixedSelectionError',
+      ['path', 'FileValidationError', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'isFilenameMappingMode', 'readTemplateAccountValuesForLog',
+        'database', 'maskAccountsIgnoringSpacesForLog'],
+      [path, FileValidationError, '币种取自账单内容', () => false, (template) => (template ? ['7654321'] : []),
+        { getTemplate: (templateId) => ({ id: templateId }) },
+        loadFunction('maskAccountsIgnoringSpacesForLog', ['maskAccountLikeTextForLog'], [loadFunction('maskAccountLikeTextForLog', [], [])])]
+    )]
+  );
+  const prepared = { previewOnly: true, statementSelectionSessionId: 'name-evidence-session' };
+  const staged = createContext(prepared, buildContext([createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'EUR'])]));
+  assert.equal(staged.rowCurrencyFromContent, true);
+  assert.deepEqual(staged.recognizedAssignments.map((item) => [item.merchantId, item.currency]), [['7654321', '']]);
+  assert.equal(Object.hasOwn(createContext(prepared, buildContext([createEntry('/private/in/1234567_USD.xlsx')])), 'rowCurrencyFromContent'), false);
+  assert.throws(
+    () => createContext(prepared, buildContext([
+      createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'EUR']),
+      createEntry('/private/in/1234567_USD.xlsx')
+    ])),
+    (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
+      && /分开导入/.test(error.message)
+      && error.detailLines.join('\n') === '文件「7654321.xlsx」'
+      // 文件名里的账号只在界面显示，落盘的明细按模板的已知账号脱敏（Codex 审查第 1 轮 P2）
+      && !error.persistedDetailLines.join('\n').includes('7654321')
+  );
+  // 只有表头、确认页里没有账号块的文件不参与选择，不算混批；生成仍用完整的文件清单（Codex 审查第 3 轮 P2）
+  const rowCurrencyEntry = createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'EUR']);
+  const headerOnlyEntry = createEntry('/private/in/1234567_USD.xlsx');
+  const withFileIndex = (entry, index) => ({ ...selectionRow(entry, index), fileIndex: index });
+  const withHeaderOnly = createContext(prepared, buildContext([rowCurrencyEntry, headerOnlyEntry], [withFileIndex(rowCurrencyEntry, 0)]));
+  assert.equal(withHeaderOnly.rowCurrencyFromContent, true);
+  assert.deepEqual(withHeaderOnly.fileEntries, [rowCurrencyEntry, headerOnlyEntry]);
+  // 两份文件都有账号块时仍拒绝
+  assert.throws(() => createContext(prepared, buildContext([rowCurrencyEntry, headerOnlyEntry], [
+    withFileIndex(rowCurrencyEntry, 0), withFileIndex(headerOnlyEntry, 1)
+  ])), (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION');
+});
+
+test('币种取自账单内容：完成选择只校验账号，币种为空；确认页每个账号只列一次', () => {
+  class FileValidationError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+  const normalizeSelection = loadFunction('normalizePendingBigAccountSelection', ['normalizeCell', 'FileValidationError'], [normalize, FileValidationError]);
+  const pendingContext = { bigAccounts: BIG_ACCOUNTS, rows: [{ index: 0 }, { index: 1 }], rowCurrencyFromContent: true };
+  assert.deepEqual(normalizeSelection(pendingContext, { assignments: [
+    { rowIndex: 0, merchantId: '7654321', currency: '' },
+    { rowIndex: 1, merchantId: '1234567', currency: 'EUR' }
+  ] }).normalizedAssignments, [
+    { merchantId: '7654321', currency: '', rowIndex: 0 },
+    // 只选账号：请求里带的币种不采用
+    { merchantId: '1234567', currency: '', rowIndex: 1 }
+  ]);
+  assert.throws(() => normalizeSelection(pendingContext, { assignments: [
+    { rowIndex: 0, merchantId: 'NOT-MAINTAINED', currency: '' },
+    { rowIndex: 1, merchantId: '1234567', currency: '' }
+  ] }), (error) => error.code === 'BIG_ACCOUNT_SELECTION_INVALID');
+
+  const listOptions = loadFunction('listAccountOnlyBigAccountOptions', ['expandBigAccountConfigurations', 'normalizeCell'], [normalizeMaintainedBigAccounts, normalize]);
+  assert.deepEqual(listOptions([
+    ...BIG_ACCOUNTS,
+    { merchantId: '555', currencies: [], isMultiCurrency: false }
+  ]).map((option) => [option.merchantId, option.currency]), [['1234567', ''], ['7654321', '']]);
+});

@@ -4335,7 +4335,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // v3.2.28（spec：changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md）
   // 「个性化映射设置」按名称字数排列（D7）、「发生额存在负数」勾选行（D2）、两处浮动 Tips（§4.1）、导出模板文件先选渠道与模板（D6）
   const MAIN_ADVANCED_FIELDS = readMainAdvancedMappingFields();
-  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '按正负号拆分的发生额',
+  const PERSONALIZED_ORDER = ['特征值设置', '发生额存在负数', '存在特殊日期格式', '按字段区分发生额', '币种取自账单内容', '按正负号拆分的发生额',
     '根据发生额做映射的户名', '根据发生额做映射的账户号', '优先识读文件名/sheet名', '采用双向子串识别账户号'];
   // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「采用双向子串识别账户号」的 Tips
   const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
@@ -4365,7 +4365,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const names = await js('cfg.group().map(cfg.rowName)');
     assert.deepEqual(names, PERSONALIZED_ORDER);
     const lengths = names.map(name => Array.from(name).length);
-    assert.deepEqual(lengths, [5, 7, 8, 8, 10, 11, 12, 14, 11]);
+    assert.deepEqual(lengths, [5, 7, 8, 8, 8, 10, 11, 12, 14, 11]);
     // 余额账单模板：按 data-role / data-template-field 判定，与顺序无关
     await js(`{const flip=(role,checked)=>{const box=cfg.overlay.querySelector('[data-role="'+role+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
       flip('is-child',true);const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='balance';type.dispatchEvent(new Event('change'));}void 0;`);
@@ -4408,6 +4408,27 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('cfg.biBox().checked'), true);
     await js(`cfg.setBi(false);cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js('cfg.savedBi()'), [['']]);
+  });
+
+  // 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
+  await test('币种取自账单内容：勾选行带 Tips、默认不勾选；MerchantId 为「自己输入」时勾选才显示 Currency 行，随映射保存「是」与 Currency', async () => {
+    await openPersonalizedMapping({ mappings: [{ templateField: 'MerchantId', mappedField: '自己输入', mappedFields: [] }] });
+    await js(`cfg.rcRow=()=>cfg.overlay.querySelector('tr[data-template-field="币种取自账单内容"]');cfg.rcBox=()=>cfg.rcRow().querySelector('.mapping-toggle-checkbox');
+      cfg.setRc=checked=>{const box=cfg.rcBox();box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.currencyRow=()=>cfg.overlay.querySelector('tr[data-template-field="Currency"]');void 0;`);
+    assert.deepEqual(await js(`({name:cfg.rowName(cfg.rcRow()),checked:cfg.rcBox().checked,tips:Boolean(cfg.rcRow().querySelector('.title-tips')),
+      values:[cfg.rcBox().dataset.checkedValue,cfg.rcBox().dataset.uncheckedValue],currencyHidden:cfg.currencyRow().hidden})`),
+    { name: '币种取自账单内容', checked: false, tips: true, values: ['是', ''], currencyHidden: true });
+    await js('cfg.setRc(true);');
+    assert.equal(await js('cfg.currencyRow().hidden'), false);
+    await js(`{const select=cfg.currencyRow().querySelector('.mapping-select');select.value='币种';select.dispatchEvent(new Event('change'));}
+      cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings
+      .filter(m=>['币种取自账单内容','Currency'].includes(m.templateField)).map(m=>[m.templateField,m.mappedField]))`),
+    [[['Currency', '币种'], ['币种取自账单内容', '是']]]);
+    // 取消勾选：「自己输入」的 Currency 行重新隐藏（币种由大账号决定）
+    await js('cfg.setRc(false);');
+    assert.equal(await js('cfg.currencyRow().hidden'), true);
   });
 
   for (const theme of ['light', 'dark']) await test(`个性化映射设置的 Tips（${theme}）：行名单行、图案在行名右上方；悬停时说明浮在弹窗上、不出视口、不撑大滚动区域且只有一个；靠底时朝上；滚轮与按下鼠标收起；点图案不勾选、不打开子窗口`, async () => {

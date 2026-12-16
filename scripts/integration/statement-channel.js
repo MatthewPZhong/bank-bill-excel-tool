@@ -292,8 +292,49 @@ function createEnvironment(dir, label, overrides = {}) {
   Object.assign(fns, loadMainFunctions(['buildOutputFilePath', 'buildStatementOutputFilePath', 'scopedMergedOutputFileName'], {
     getToday: () => TODAY, path, ensureStorageRoot: () => storageRoot, sanitizeFileName
   }));
+  // 「币种取自账单内容」：与 main.js 相同，批次构建前用真实的逐行币种核对（大账号取所属渠道范围）
+  const rowCurrencyCheck = loadMainFunctions(
+    ['assertRowCurrenciesFromContent', 'resolveChannelScopedBigAccounts', 'mergeBigAccountConfigurationsInto', 'maskAccountLikeTextForLog',
+      'isFilenameMappingMode', 'isRowCurrencyFromContentEnabled', 'buildCompatibleBigAccounts', 'decodeCustomInputMappingValue',
+      'readTemplateAccountValuesForLog', 'collectTemplateAccountValuesForLog', 'createRowCurrencyNotMaintainedError', 'maskAccountsIgnoringSpacesForLog'],
+    {
+      path,
+      normalizeCell,
+      parseNumericValue: require('../../src/backend/file-service/normalizers').parseNumericValue,
+      FileValidationError,
+      ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: '币种取自账单内容',
+      ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION: '是',
+      FILENAME_MAPPING_TEMPLATE_ID: '__FILENAME_MAPPING__',
+      FIXED_FIELD_VALUE_PREFIX: FIXED,
+      MERCHANT_ID_MULTI_ACCOUNT_MARKER: MULTI,
+      MERCHANT_ID_CURRENCY_ONLY_MARKER: require('../../src/backend/file-service/common').MERCHANT_ID_CURRENCY_ONLY_MARKER,
+      MERCHANT_ID_CURRENCY_ONLY_OPTION: '原始账单仅有币种无账户号',
+      MERCHANT_ID_SELF_INPUT_OPTION: '自己输入',
+      getTemplateMappingConfig,
+      // 本装置的映射与大账号放在内存表里（见 getTemplateMappingConfig），核对读主库的模板配置时从这里取
+      database: Object.assign(Object.create(database), {
+        getTemplateMappings: (templateId) => {
+          const template = database.getTemplate(templateId);
+          return template ? {
+            template,
+            mappings: exportMappingsByTemplateId.get(Number(templateId)) || [],
+            bigAccounts: bigAccountsByTemplateId.get(Number(templateId)) || []
+          } : null;
+        }
+      })
+    }
+  );
+  const realMerchantLookupFlags = loadMainFunctions(['buildManagedMerchantLookupFlags', 'isRowCurrencyFromContentEnabled'], {
+    normalizeCell,
+    MERCHANT_ID_SELF_INPUT_OPTION: '自己输入',
+    FIXED_FIELD_VALUE_PREFIX: FIXED,
+    MERCHANT_ID_MULTI_ACCOUNT_MARKER: MULTI,
+    ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: '币种取自账单内容',
+    ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION: '是'
+  });
   const generation = createStatementGenerationHelpers({
     appendLog: overrides.appendLog || ((_root, error) => { throw error; }),
+    assertEntryRowCurrencies: (options) => rowCurrencyCheck.assertRowCurrenciesFromContent(options),
     buildDateRangeLabel,
     buildDetailExportRows,
     buildFieldIndexMap,
@@ -363,6 +404,9 @@ function createEnvironment(dir, label, overrides = {}) {
     NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION: '是',
     BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD: '采用双向子串识别账户号',
     BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION: '是',
+    // 「币种取自账单内容」（Step2k ⑨ 使用）
+    ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: '币种取自账单内容',
+    ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION: '是',
     // v3.2.21：原始账单预处理「跨 Sheet 回填」（本脚本不使用，仅满足生成配置的依赖）
     CROSS_SHEET_BACKFILL_MAPPING_FIELD: '跨 Sheet 回填',
     CROSS_SHEET_BACKFILL_ENABLED_OPTION: '是',
@@ -377,6 +421,7 @@ function createEnvironment(dir, label, overrides = {}) {
       BALANCE_DISABLED_OPTION: '无',
       BALANCE_CALCULATED_OPTION: '通过发生额计算',
       FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD: '优先识读文件名/sheet名',
+      ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: '币种取自账单内容',
       CONCAT_FIELDS_MAPPING_FIELD: '__CONCAT__',
       FEATURE_FILTER_MAPPING_FIELD: '__FEATURE_FILTER_MAPPING__',
       SIGNED_AMOUNT_MAPPING_FIELD: '__SIGNED_AMOUNT__',
@@ -413,7 +458,12 @@ function createEnvironment(dir, label, overrides = {}) {
     rememberDualTemplateSourceFile: () => {},
     cloneRowsWithMetadata,
     buildFieldIndexMap,
-    buildManagedMerchantLookupFlags: () => ({ selfInputMerchant: false, skipDirectMerchantLookup: false }),
+    // 本脚本不区分「自己输入」（selfInputMerchant 恒为 false）；「币种取自账单内容」的条目标记按真实判断（Step2k ⑨）
+    buildManagedMerchantLookupFlags: (mappings) => ({
+      selfInputMerchant: false,
+      skipDirectMerchantLookup: false,
+      ...(realMerchantLookupFlags.buildManagedMerchantLookupFlags(mappings).rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})
+    }),
     resolveGenerationGroupKey: channelIdentity.resolveGenerationGroupKey,
     resolveStatementOutputName: channelIdentity.resolveStatementOutputName,
     resolveTemplateBalanceMode: channelIdentity.resolveTemplateBalanceMode,
@@ -459,7 +509,7 @@ function createEnvironment(dir, label, overrides = {}) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isBidirectionalAccountMatchEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'assertRowCurrencyFromContentSources', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'resolveStatementFeatureFilters',
     'buildCurrencyBigAccountMappingConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile',
@@ -1834,6 +1884,79 @@ async function verifyFileNameAccountRecognition(dir) {
     fs.existsSync(path.join(dir, 'step2k-log-fail-automation-out')) ? fs.readdirSync(path.join(dir, 'step2k-log-fail-automation-out')) : []],
   ['ready', null, 'BIG_ACCOUNT_RECOGNITION_LOG_FAILED', []],
   'Step2k.识别记录写不进日志（自动化）：生成前失败，不写出产物');
+
+  // ⑨ 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md）：文件名经账户映射
+  //   定账号（A123 → A456、B123 → B456），一份文件多个币种，币种按每行取值；行币种须在该账号维护的币种里
+  const rowCurrencyDir = path.join(dir, 'step2k-row-currency');
+  fs.mkdirSync(rowCurrencyDir, { recursive: true });
+  const fileA = path.join(rowCurrencyDir, 'A123.xlsx');
+  const fileB = path.join(rowCurrencyDir, 'B123.xlsx');
+  const fileAWithJpy = path.join(rowCurrencyDir, 'jpy', 'A123.xlsx');
+  fs.mkdirSync(path.dirname(fileAWithJpy), { recursive: true });
+  writeNamed(fileA, ['Sheet1'], [['2026-09-01', '', 'USD', '10', ''], ['2026-09-02', '', 'EUR', '', '3']]);
+  writeNamed(fileB, ['Sheet1'], [['2026-09-01', '', 'EUR', '5', '']]);
+  writeNamed(fileAWithJpy, ['Sheet1'], [['2026-09-01', '', 'USD', '10', ''], ['2026-09-02', '', 'JPY', '', '4']]);
+  const rowCurrencyTemplate = (env, { withLegacy = false } = {}) => {
+    const { template, channelId } = defineNamedTemplate(env, '名称识别-GB', 'A', {
+      bigAccounts: [
+        { merchantId: 'A456', currencies: ['USD', 'EUR'], isMultiCurrency: true },
+        { merchantId: 'B456', currencies: ['USD', 'EUR'], isMultiCurrency: true }
+      ]
+    });
+    env.exportMappingsByTemplateId.get(template.id).push({ templateField: '币种取自账单内容', mappedField: '是', mappedFields: [] });
+    env.database.saveAccountMappings({ channelId }, [
+      { bankAccountId: 'A123', clearingAccountId: 'A456' },
+      { bankAccountId: 'B123', clearingAccountId: 'B456' }
+    ]);
+    if (withLegacy) {
+      defineNamedTemplate(env, '名称识别-LU', 'B', { bigAccounts: [{ merchantId: '2222222', currencies: ['USD', 'EUR'], isMultiCurrency: true }] });
+    }
+  };
+  const rowCurrencyAuto = await run('step2k-row-currency', [fileA, fileB], { setup: rowCurrencyTemplate });
+  assertEq([rowCurrencyAuto.preview && rowCurrencyAuto.preview.autoAssign, rowCurrencyAuto.preview && rowCurrencyAuto.preview.rowCurrencyFromContent,
+    (rowCurrencyAuto.preview && rowCurrencyAuto.preview.expandedBigAccountOptions || []).map((option) => [option.merchantId, option.currency]),
+    (rowCurrencyAuto.pending.recognizedAssignments || []).map((item) => [item.fileName, item.merchantId, item.currency])],
+  [true, true, [['A456', ''], ['B456', '']], [['A123.xlsx', 'A456', ''], ['B123.xlsx', 'B456', '']]],
+  'Step2k.币种取自账单内容：文件名经账户映射识别出账号，确认页只列账号，分配不带币种');
+  assertEq([rowCurrencyAuto.outcome.proceed, rowCurrencyAuto.generated && rowCurrencyAuto.generated.status], [true, 'captured'],
+    'Step2k.币种取自账单内容：按识别结果完成选择并生成');
+  assertEq(detailAccounts(rowCurrencyAuto.env).sort(), [
+    ['A456', 'USD', '10', ''], ['A456', 'EUR', '', '3'], ['B456', 'EUR', '5', '']
+  ].sort(), 'Step2k.币种取自账单内容：明细 MerchantId 按文件，Currency 保留每行的币种');
+  assertEq(recognitionLogs(rowCurrencyAuto.logEntries).map((entry) => entry.details), [[
+    '模板名：按文件名映射模板',
+    '文件名：A123.xlsx；账户号：A456；币种：币种取自账单；来源：文件名',
+    '文件名：B123.xlsx；账户号：B456；币种：币种取自账单；来源：文件名'
+  ]], 'Step2k.币种取自账单内容：识别日志的币种写「币种取自账单」');
+
+  const rowCurrencyAutomation = await run('step2k-row-currency-automation', [fileA, fileB], { setup: rowCurrencyTemplate, automation: true });
+  assertEq([rowCurrencyAutomation.preview.status,
+    rowCurrencyAutomation.generated && readDetailColumns(rowCurrencyAutomation.generated.detail.filePath, ['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'])
+      .map((row) => row.map((cell) => (cell === undefined ? '' : String(cell)))).sort()],
+  ['ready', [['A456', 'USD', '10', ''], ['A456', 'EUR', '', '3'], ['B456', 'EUR', '5', '']].sort()],
+  'Step2k.币种取自账单内容（自动化）：无人值守生成，MerchantId 按文件、Currency 按行');
+
+  // 行里有该账号没维护的币种：名称识别判冲突（自动化失败）；界面手动只选账号后，生成前逐行核对拦下，不产出文件
+  const jpyAutomation = await run('step2k-row-currency-jpy-automation', [fileAWithJpy, fileB], { setup: rowCurrencyTemplate, automation: true });
+  assertEq([jpyAutomation.preview.status, jpyAutomation.env.exportFiles()], ['needs-big-account-selection', []],
+    'Step2k.币种取自账单内容（自动化）：行币种未维护时不按名称识别，按需要手动选择失败');
+  const jpyManual = await run('step2k-row-currency-jpy', [fileAWithJpy, fileB], {
+    setup: rowCurrencyTemplate,
+    manualAssignments: [{ merchantId: 'A456', currency: '' }, { merchantId: 'B456', currency: '' }]
+  });
+  // 本装置完成选择时没有源文件快照（filePlan.inputs 不带路径），明细里的文件名由单测覆盖，这里只核对其余部分
+  assertEq([Object.hasOwn(jpyManual.preview || {}, 'autoAssign'), jpyManual.outcome.proceed,
+    jpyManual.generated && jpyManual.generated.status, jpyManual.generated && jpyManual.generated.errorCode,
+    (jpyManual.generated && jpyManual.generated.detailLines || []).map((line) => line.replace(/^文件「[^」]*」/, '')), jpyManual.env.exportFiles()],
+  [false, true, 'error', 'ROW_CURRENCY_NOT_MAINTAINED', ['大账号「A456」币种「JPY」未维护：第 3 行'], []],
+  'Step2k.币种取自账单内容：手动只选账号后，行币种未维护时生成前拦下并列出文件、账号、币种与行号');
+
+  // 与要选“账号 + 币种”的文件同批：整批拒绝，提示分开导入
+  const mixedSelection = await run('step2k-row-currency-mixed', [fileA, ownB], { setup: (env) => rowCurrencyTemplate(env, { withLegacy: true }) });
+  assertEq([mixedSelection.preview && mixedSelection.preview.status, mixedSelection.preview && mixedSelection.preview.errorCode,
+    mixedSelection.preview && mixedSelection.preview.detailLines, mixedSelection.pending, mixedSelection.env.exportFiles()],
+  ['error', 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION', ['文件「A123.xlsx」'], null, []],
+  'Step2k.币种取自账单内容：与需要选币种的文件同批导入时整批拒绝，结果带回勾选了开关的文件（界面弹窗列出）');
 
   // ③ 未勾选：同样的文件照常进入手动选择，不识别名称
   const disabled = await run('step2k-off', [byFileName, bySheetName], { enabled: false });

@@ -101,7 +101,8 @@ const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
-  return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE')
+  return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+    || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }

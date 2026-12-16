@@ -210,7 +210,10 @@ function createStatementGenerationHelpers(deps) {
     appendLog,
     // v3.2.27：生成完成后的回调（明细+余额账单模板的自动核对，spec：changes/v3.2.27/feat/statement-dual-template-check/
     //   spec.md §3.3）。只读比对，结论追加到 result.warnings；不影响已写出的文件，回调自身兜住异常。缺省不调用。
-    afterStatementFilesGenerated = null
+    afterStatementFilesGenerated = null,
+    // 「币种取自账单内容」：构建批次前核对勾选模板的条目每行币种在所分配账号维护的币种里，不满足时抛错（spec
+    //   changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.2）。缺省不核对
+    assertEntryRowCurrencies = null
   } = deps;
 
   // 本次运行里见过的人工补录（v3.2.16 Codex 审查 P1）：种子文件身份 → 账号@@币种@@日期 → 最近一次读到的人工补录。
@@ -805,6 +808,7 @@ function createStatementGenerationHelpers(deps) {
   }
 
   function buildPreparedStatementBatchFromEntries({ config, fileEntries = [] }) {
+    if (typeof assertEntryRowCurrencies === 'function') assertEntryRowCurrencies({ config, fileEntries });
     const unmatchedFiles = collectUnmatchedAmountSplitFiles(fileEntries);
     const unmatchedBillSplitFiles = collectUnmatchedBillSplitFiles(fileEntries);
     const emptyPreprocessedFiles = collectEmptyPreprocessedFiles(fileEntries);

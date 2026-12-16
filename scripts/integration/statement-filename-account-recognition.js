@@ -5,6 +5,8 @@
 //   ③ 模板包：勾选时写 v12，读包保留开关，只支持到 v11 的旧版整包拒绝；未勾选时版本不变
 //   ④ 模板【更新】不把开关值当作源字段引用，生成前的失效引用拦截不误报
 //   ⑤ 识别日志：真实写入 logs/<年-月>/<月-日>/info.log，含文件名、完整账户号、币种与来源（spec D4）
+//   ⑥ 「币种取自账单内容」（v3.2.30）：保存校验（只用于「自己输入」、Currency 须映射到源列）、生成配置不用所选大账号的币种、
+//      真实读取时每行币种保留、模板包写 v16 且旧版整包拒绝、模板【更新】不把开关值当作源字段
 //   导入预检 → 自动分配 → 完成选择 → 生成的整条链路由 scripts/integration/statement-channel.js Step2k 覆盖；
 //   识别规则由 tests/unit/main-process/big-account-name-recognition.test.js 覆盖。
 //
@@ -115,21 +117,21 @@ const CONSTANTS = loadMainConstants([
   'BILL_SPLIT_MERGE_MAPPING_FIELD', 'BILL_SPLIT_MERGE_ENABLED_OPTION', 'REUSE_MODULE_MAPPING_FIELD', 'REUSE_MODULE_DEFAULT_OPTION',
   'BILL_SPLIT_ROW_FILTER_MAPPING_FIELD', 'BILL_SPLIT_ROW_FILTER_ENABLED_OPTION',
   'PREPROCESS_ROW_FILTER_MAPPING_FIELD', 'PREPROCESS_ROW_FILTER_ENABLED_OPTION', 'DUPLICATE_ROW_FILTER_MAPPING_FIELD',
-  'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION', 'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION', 'BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD', 'BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION', 'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
+  'DUPLICATE_ROW_FILTER_ENABLED_OPTION', 'FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD', 'FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION', 'NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD', 'NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION', 'BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD', 'BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION', 'CROSS_SHEET_BACKFILL_MAPPING_FIELD', 'CROSS_SHEET_BACKFILL_ENABLED_OPTION', 'PREPROCESS_FIELDS',
   'ADVANCED_MAPPING_FIELDS', 'BILL_SPLIT_GROUP_FIELDS', 'FILENAME_MAPPING_TEMPLATE_ID', 'MISSING_ENUM_MESSAGE',
   'LEGACY_ORIENTED_MAPPINGS_MESSAGE',
-  'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION'
+  'SUPPORTED_BUNDLE_VERSION', 'NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION', 'ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION', 'BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION', 'SINGLE_DATE_FILTER_BUNDLE_VERSION', 'FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION', 'TEMPLATE_TYPE_BUNDLE_VERSION', 'LOGIC_VALUE_FEATURE_BUNDLE_VERSION', 'FEE_FIELD_MAPPING_BUNDLE_VERSION', 'CROSS_SHEET_BACKFILL_BUNDLE_VERSION', 'LOGIC_VALUE_BUNDLE_VERSION', 'FEATURE_FILTER_BUNDLE_VERSION', 'CURRENCY_ONLY_BUNDLE_VERSION', 'BASE_BUNDLE_VERSION'
 ]);
 const TOGGLE = CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD;
 
 function createMain(database, overrides = {}) {
   return loadMainFunctions([
-    'validateTemplateConfiguration', 'validateFeatureFiltersPayload', 'collectFeatureFilterRefs', 'buildExportTargetFields',
-    'buildMappingTargetFields', 'buildManagedMappingFields', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isBidirectionalAccountMatchEnabled', 'isCrossSheetBackfillEnabled',
+    'validateTemplateConfiguration', 'validateRowCurrencyFromContentConfiguration', 'validateFeatureFiltersPayload', 'collectFeatureFilterRefs', 'buildExportTargetFields',
+    'buildMappingTargetFields', 'buildManagedMappingFields', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled', 'isCrossSheetBackfillEnabled',
     'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'getPrimaryMappedField',
     'getMappingFieldValues', 'normalizeMappedFields', 'resolveCurrentMappings', 'decodeCustomInputMappingValue',
     'normalizeMappingRows', 'normalizeExportMappingRows', 'buildCompatibleBigAccounts', 'isFilenameMappingMode',
-    'getTemplateMappingConfig', 'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig',
+    'getTemplateMappingConfig', 'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig', 'assertRowCurrencyFromContentSources',
     'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'resolveStatementFeatureFilters', 'buildBillSplitMergeConfig', 'buildAmountSplitByFieldConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload', 'validateCurrencyBigAccountConfiguration',
     'buildCurrencyBigAccountMappingConfig', 'isCurrencyOnlyMerchantMapping', 'normalizeBundleTemplateHeaders',
@@ -476,6 +478,146 @@ function verifyRecognitionLog(dir) {
   ]], '⑤ 日志逐文件记录文件名、完整账户号、币种与来源');
 }
 
+const ROW_CURRENCY_TOGGLE = CONSTANTS.ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD;
+
+function verifyRowCurrencyFromContent(dir, database, main) {
+  const name = '币种取自账单模板';
+  const existing = () => database.listTemplates().find((item) => item.name === name);
+  const template = existing() || database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: HEADERS });
+  const save = (overrides = {}) => {
+    const mappings = draftMappings().map((mapping) => (Object.hasOwn(overrides, mapping.templateField)
+      ? { ...mapping, mappedField: overrides[mapping.templateField] } : mapping))
+      .concat([{ templateField: ROW_CURRENCY_TOGGLE, mappedField: overrides[ROW_CURRENCY_TOGGLE] ?? '是', mappedFields: [] }]);
+    const validated = main.validateTemplateConfiguration({
+      template: database.getTemplate(template.id), mappings, bigAccounts: TEMPLATE_BIG_ACCOUNTS, enumValues: ENUM_VALUES
+    });
+    const bigAccountRows = TEMPLATE_BIG_ACCOUNTS.flatMap((item) => item.currencies.map((currency) => ({ merchantId: item.merchantId, currency })));
+    database.saveMappings(template.id, validated.mappings, bigAccountRows, [], 'auto', null, {});
+    return validated;
+  };
+  const stored = (field = ROW_CURRENCY_TOGGLE) => (database.getTemplateMappings(template.id).mappings.find((mapping) => mapping.templateField === field) || {}).mappedField;
+  for (const [label, overrides] of [
+    ['MerchantId 取自源列', { MerchantId: '账号' }],
+    ['Currency 为固定值', { Currency: `${FIXED_FIELD_VALUE_PREFIX}USD` }]
+  ]) {
+    const rejected = captureError(() => save(overrides));
+    assertEq([rejected && rejected.code, stored()], ['ROW_CURRENCY_FROM_CONTENT_INVALID', undefined], `⑥ 保存校验：${label}时不能勾选，未写库`);
+  }
+  save();
+  const config = main.getTemplateMappingConfig(template.id);
+  const selectedConfig = main.buildStatementGenerationConfig({
+    template: config.template,
+    mappings: config.exportMappings,
+    orderedTargetFields: ORDERED_FIELDS,
+    selectedBigAccount: { merchantId: '7654321', currency: 'USD' },
+    allowManagedMerchantWithoutSelection: true
+  });
+  assertEq([stored(), selectedConfig.rowCurrencyFromContent, selectedConfig.selectedCurrency, selectedConfig.exportTargetFields.includes(ROW_CURRENCY_TOGGLE)],
+    ['是', true, '', false], '⑥ 勾选：开关存为映射行；生成配置不用所选大账号的币种；开关不作为导出字段');
+  const sourceFile = path.join(dir, 'row-currency', 'A123.xlsx');
+  fs.mkdirSync(path.dirname(sourceFile), { recursive: true });
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+    HEADERS,
+    ['2026-11-01', '', '交易', 'USD', '100', '', '货款'],
+    ['2026-11-02', '', '交易', '欧元', '', '5', '手续费']
+  ]), 'Sheet1');
+  XLSX.writeFile(workbook, sourceFile);
+  const rows = main.buildMappedRowsForFile({ config: selectedConfig, inputFilePath: sourceFile });
+  const at = (field) => rows[0].indexOf(field);
+  assertEq(rows.slice(1).map((row) => [row[at('MerchantId')], row[at('Currency')]]), [['7654321', 'USD'], ['7654321', 'EUR']],
+    '⑥ 真实读取：MerchantId 为所选大账号，Currency 保留每行的币种（经币种映射表规范）');
+  // 用户决定（2026-12-15）⚠️ 资金口径：只认币种代码与币种映射表里的精确名称，「人民币（离岸）」不再模糊认成 CNY，按原文输出
+  const fuzzyFile = path.join(dir, 'row-currency', 'fuzzy', 'A123.xlsx');
+  fs.mkdirSync(path.dirname(fuzzyFile), { recursive: true });
+  const fuzzyWorkbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(fuzzyWorkbook, XLSX.utils.aoa_to_sheet([
+    HEADERS,
+    ['2026-11-01', '', '交易', '人民币（离岸）', '100', '', '货款'],
+    ['2026-11-02', '', '交易', '离岸人民币', '', '5', '手续费']
+  ]), 'Sheet1');
+  XLSX.writeFile(fuzzyWorkbook, fuzzyFile);
+  const fuzzyRows = main.buildMappedRowsForFile({ config: selectedConfig, inputFilePath: fuzzyFile });
+  assertEq(fuzzyRows.slice(1).map((row) => row[at('Currency')]), ['人民币（离岸）', 'CNH'],
+    '⑥ 真实读取：币种名称只认精确匹配，模糊命中按原文输出（交给生成前核对拦下）');
+  assertEq(stored('Currency'), '币种', '⑥ 勾选：「自己输入」模板的 Currency 映射照常保存');
+  // Codex 审查第 3 轮 P1：拆分行（不经过映射关系管理的保存校验，模板包也可带入）的币种用固定值时，生成配置构建即拒绝
+  database.saveBillSplitRowCount(template.id, 1);
+  database.saveBillSplitRow(template.id, {
+    seqNo: 1, currencySourceField: `${FIXED_FIELD_VALUE_PREFIX}USD`, creditSourceField: '收入', debitSourceField: '支出', amountSourceField: '',
+    rowStatus: 'completed', mergedGroupSeq: null, isFeeBill: false
+  });
+  const splitMappings = config.exportMappings.concat([
+    { templateField: CONSTANTS.BILL_SPLIT_MERGE_MAPPING_FIELD, mappedField: CONSTANTS.BILL_SPLIT_MERGE_ENABLED_OPTION, mappedFields: [] }
+  ]);
+  const fixedSplitError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq([fixedSplitError && fixedSplitError.code, /拆分\/合并账单第 1 行的币种使用了固定值/.test(fixedSplitError && fixedSplitError.message)],
+    ['ROW_CURRENCY_FROM_CONTENT_INVALID', true], '⑥ 拆分行的币种为固定值：生成配置构建时拒绝');
+  database.saveBillSplitRow(template.id, {
+    seqNo: 1, currencySourceField: '币种', creditSourceField: '收入', debitSourceField: '支出', amountSourceField: '',
+    rowStatus: 'completed', mergedGroupSeq: null, isFeeBill: false
+  });
+  const splitFromContentError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq(splitFromContentError, null, '⑥ 拆分行的币种取自源列：照常构建');
+  database.saveBillSplitRowCount(template.id, 0);
+  // Codex 审查第 1 轮 P1：映射关系管理打开时读回的配置同样保留 Currency，原样再保存通过
+  const currencyOf = (mappings) => (mappings.find((mapping) => mapping.templateField === 'Currency') || {}).mappedField;
+  let resaved = null;
+  const resaveError = captureError(() => {
+    resaved = main.validateTemplateConfiguration({
+      template: database.getTemplate(template.id), mappings: config.mappings, bigAccounts: TEMPLATE_BIG_ACCOUNTS, enumValues: ENUM_VALUES
+    });
+  });
+  assertEq([currencyOf(config.mappings), resaveError && resaveError.code, resaved && currencyOf(resaved.mappings)], ['币种', undefined, '币种'],
+    '⑥ 读回：勾选时 Currency 映射照常显示，原样再保存通过并保留');
+  saveTemplate(database, main, name, { recognition: '是' });
+  assertEq(stored('Currency'), '', '⑥ 未勾选：「自己输入」模板的 Currency 仍由大账号决定，不保存映射（原口径）');
+  const legacyConfig = main.getTemplateMappingConfig(template.id);
+  const legacySelected = main.buildStatementGenerationConfig({
+    template: legacyConfig.template, mappings: legacyConfig.exportMappings, orderedTargetFields: ORDERED_FIELDS,
+    selectedBigAccount: { merchantId: '7654321', currency: 'USD' }, allowManagedMerchantWithoutSelection: true
+  });
+  assertEq([legacySelected.rowCurrencyFromContent, legacySelected.selectedCurrency], [undefined, 'USD'], '⑥ 未勾选：仍按所选大账号的币种');
+  save();
+
+  const entry = database.listTemplateBundleEntries().find((item) => item.name === name);
+  assertEq([
+    main.resolveTemplateBundleVersion([{ mappings: [{ templateField: ROW_CURRENCY_TOGGLE, mappedField: '' }] }]),
+    main.resolveTemplateBundleVersion([entry]),
+    CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION,
+    CONSTANTS.SUPPORTED_BUNDLE_VERSION
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16], '⑥ 模板包：勾选时写 v16，未勾选时版本不变');
+  const bundlePath = path.join(dir, 'row-currency-bundle.json');
+  fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
+  assertEq(main.readTemplateBundleFile(bundlePath).templates[0].mappings.find((mapping) => mapping.templateField === ROW_CURRENCY_TOGGLE).mappedField,
+    '是', '⑥ 读包保留开关');
+  // 导入模板包与 importTemplateBundle 同一步骤：包内映射先归一化（normalizeMappingRows）再按保存规则校验
+  const bundleEntry = main.readTemplateBundleFile(bundlePath).templates[0];
+  let imported = null;
+  const importError = captureError(() => {
+    const draftTemplate = database.getTemplate(template.id);
+    imported = main.validateTemplateConfiguration({
+      template: draftTemplate,
+      mappings: main.normalizeMappingRows({ template: draftTemplate, mappings: bundleEntry.mappings, enumValues: ENUM_VALUES }),
+      enumValues: ENUM_VALUES,
+      bigAccounts: bundleEntry.bigAccounts
+    });
+  });
+  assertEq([importError && importError.code, imported && currencyOf(imported.mappings),
+    imported && (imported.mappings.find((mapping) => mapping.templateField === ROW_CURRENCY_TOGGLE) || {}).mappedField],
+  [undefined, '币种', '是'], '⑥ 导入 v16 模板包：归一化后校验通过，Currency 映射与开关保留（Codex 审查第 1 轮 P1）');
+  const rejected = captureError(() => createMain(database, { SUPPORTED_BUNDLE_VERSION: 15 }).readTemplateBundleFile(bundlePath));
+  assertEq(/请升级应用后再导入/.test(String(rejected && rejected.message)), true, '⑥ 只支持到 v15 的旧版整包拒绝并提示升级');
+  const tools = createTemplateHeaderUpdateTools(CONSTANTS);
+  const input = main.buildTemplateFieldReferenceInput(main.getTemplateMappingConfig(template.id));
+  assertEq(captureError(() => tools.assertTemplateFieldReferencesAvailable({ name, headers: HEADERS }, input)), null,
+    '⑥ 模板【更新】与生成前的失效引用拦截不把开关值当作源字段');
+}
+
 async function run() {
   console.log('==== 网银账单 · 优先识读文件名/sheet名 集成验证 ====');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-filename-account-recognition-'));
@@ -493,6 +635,7 @@ async function run() {
     verifyContentBasis(dir, database, template);
     verifyBundleAndReferences(dir, database, main, template);
     verifyRecognitionLog(dir);
+    verifyRowCurrencyFromContent(dir, database, main);
     closeDatabase(database);
   } finally {
     openedDatabases.splice(0).forEach((database) => {

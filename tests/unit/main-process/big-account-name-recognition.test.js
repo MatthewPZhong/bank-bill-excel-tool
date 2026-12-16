@@ -439,3 +439,74 @@ test('v3.2.25 名称识别：读成数字的单元格可能丢了前导零，同
   assert.equal(statusOf(aliasSources('987654321'), aliasMaintained, ['CLEAR001', '765432'], { extractedMerchantIds: ['765432'] }), 'ok');
   assert.equal(statusOf(aliasSources('765432'), aliasMaintained, ['CLEAR001', '765432'], { extractedMerchantIds: ['765432'] }), 'content-other-account');
 });
+
+// 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.3）：名称只确定账号，
+//   币种按账单每行取值；名称写了币种时内容各行须都是这个币种（D3）
+test('币种取自账单内容：名称只确定账号，不带币种也算识别出；名称里的币种只用来核对内容', () => {
+  const accountOnly = (text, accounts) => recognize(text, accounts, { accountOnly: true });
+  assert.deepEqual(accountOnly('statement 7654321', [SINGLE, MULTI]),
+    { status: 'ok', merchantId: '7654321', currency: '', accountCurrencies: ['USD', 'EUR'] });
+  assert.deepEqual(accountOnly('7654321_EUR', [SINGLE, MULTI]),
+    { status: 'ok', merchantId: '7654321', currency: '', nameCurrency: 'EUR', accountCurrencies: ['USD', 'EUR'] });
+  // 其余判断与原口径相同：名称币种不在维护币种里、多个币种、没有维护币种、多个账号都识别不出
+  assert.deepEqual(accountOnly('7654321_HKD', [MULTI]), { status: 'ambiguous', reason: 'currency-mismatch' });
+  assert.deepEqual(accountOnly('7654321_USD_EUR', [MULTI]), { status: 'ambiguous', reason: 'multiple-currencies' });
+  assert.deepEqual(accountOnly('statement 555', [{ merchantId: '555', currencies: [], isMultiCurrency: false }]),
+    { status: 'ambiguous', reason: 'currency-missing' });
+  assert.deepEqual(accountOnly('1234567_7654321', [SINGLE, MULTI]), { status: 'ambiguous', reason: 'multiple-accounts' });
+});
+
+test('币种取自账单内容：内容各行币种须在该账号维护的币种里，名称写了币种时各行须都是它', () => {
+  const content = (currencies) => ({ cells: [], numericCells: [], merchantIds: [], rowMerchantIds: [], extractedMerchantIds: [], currencies });
+  const result = { merchantId: '7654321', currency: '', accountCurrencies: ['USD', 'EUR'] };
+  assert.equal(findNameRecognitionContentConflict(result, content(['USD', 'eur', 'USD'])), '');
+  assert.equal(findNameRecognitionContentConflict(result, content(['USD', 'JPY'])), 'content-currency');
+  assert.equal(findNameRecognitionContentConflict({ ...result, nameCurrency: 'EUR' }, content(['EUR', 'EUR'])), '');
+  assert.equal(findNameRecognitionContentConflict({ ...result, nameCurrency: 'EUR' }, content(['EUR', 'USD'])), 'content-currency');
+  // 其余口径不变：多段表头无法核对、行里另有账号
+  assert.equal(findNameRecognitionContentConflict(result, { ...content(['USD']), unverifiable: true }), 'content-unverifiable');
+  assert.equal(findNameRecognitionContentConflict(result, { ...content(['USD']), rowMerchantIds: ['7654321'] }), 'content-row-account');
+});
+
+test('币种取自账单内容：账户映射把文件名里的网银账号换成大账号，多币种内容照常识别出账号', () => {
+  const nameSources = buildBigAccountNameSources({
+    filePath: '/tmp/in/A123.xlsx', sheetNames: ['Sheet1'], accountMappingByBankId: { A123: { clearingAccountId: '7654321' } }
+  });
+  const content = { cells: [], numericCells: [], merchantIds: [], rowMerchantIds: [], extractedMerchantIds: [], currencies: ['USD', 'EUR'] };
+  const recognized = recognizeBigAccountFromNameSources({
+    nameSources, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content, accountOnly: true
+  });
+  assert.deepEqual([recognized.status, recognized.merchantId, recognized.currency, recognized.source], ['ok', '7654321', '', 'file-name']);
+  // 未勾选时同一份多币种内容按原口径：名称没有币种、账号多币种 → 识别不出
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content
+  }), { status: 'ambiguous', reason: 'currency-missing', source: 'file-name' });
+  // 内容里有该账号没维护的币种 → 冲突
+  assert.deepEqual(recognizeBigAccountFromNameSources({
+    nameSources, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content: { ...content, currencies: ['USD', 'JPY'] }, accountOnly: true
+  }), { status: 'conflict', reason: 'content-currency', source: 'file-name' });
+});
+
+// Codex 审查第 2 轮 P1 ⚠️ 资金口径：文件名没有账号、只写了币种（statement_USD），账号由 Sheet 名确定时文件名的币种照样核对
+test('币种取自账单内容：账号由后面的名称来源确定时，前面来源里写的币种同样作数', () => {
+  const sources = (fileName, sheetName) => ({ sources: [
+    { kind: 'file-name', text: fileName, bridgeHits: [] },
+    { kind: 'sheet-name', text: sheetName, bridgeHits: [] }
+  ] });
+  const content = (currencies) => ({ cells: [], numericCells: [], merchantIds: [], rowMerchantIds: [], extractedMerchantIds: [], currencies });
+  const recognize = (fileName, sheetName, currencies, options = { accountOnly: true }) => recognizeBigAccountFromNameSources({
+    nameSources: sources(fileName, sheetName), maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content: content(currencies), ...options
+  });
+  // 内容还有其他币种：冲突，不自动采用
+  assert.deepEqual(recognize('statement_USD', '7654321', ['USD', 'EUR']), { status: 'conflict', reason: 'content-currency', source: 'sheet-name' });
+  const agreeing = recognize('statement_USD', '7654321', ['USD', 'usd']);
+  assert.deepEqual([agreeing.status, agreeing.merchantId, agreeing.currency, agreeing.nameCurrency, agreeing.source], ['ok', '7654321', '', 'USD', 'sheet-name']);
+  // 两个来源写了不同币种、或写了多个币种：识别不出；写的币种该账号没有维护：识别不出
+  assert.deepEqual(recognize('statement_USD', '7654321_EUR', ['EUR']), { status: 'ambiguous', reason: 'multiple-currencies', source: 'sheet-name' });
+  assert.deepEqual(recognize('statement_USD_EUR', '7654321', ['USD']), { status: 'ambiguous', reason: 'multiple-currencies', source: 'sheet-name' });
+  assert.deepEqual(recognize('statement_JPY', '7654321', ['JPY']), { status: 'ambiguous', reason: 'currency-mismatch', source: 'sheet-name' });
+  // 文件名没有币种：照常只定账号
+  assert.equal(recognize('statement', '7654321', ['USD', 'EUR']).status, 'ok');
+  // 未勾选：原口径不变（多币种账号名称没有币种 → 识别不出）
+  assert.deepEqual(recognize('statement_USD', '7654321', ['USD'], {}), { status: 'ambiguous', reason: 'currency-missing', source: 'sheet-name' });
+});

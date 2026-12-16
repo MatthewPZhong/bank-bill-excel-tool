@@ -298,6 +298,9 @@ function buildMappedRows({
   readOptions = {},
   // v3.2.16：MerchantId「原始账单仅有币种无账户号」时为 { templateName, pairs: [{ currency, merchantId }] }
   currencyBigAccountMapping = null,
+  // v3.2.30「币种取自账单内容」：币种只取账单内容，不用账户映射「无币种时的币种」兜底（含拆分行的底稿），
+  //   空币种由生成前核对拦下（spec D5、D6；Codex 审查第 1 轮 P1 ⚠️ 资金口径）
+  rowCurrencyFromContent = false,
   // v3.2.19：原始账单预处理「过滤账单」的过滤规则（main.js 只在勾选且规则有效时下发，否则为 null）
   preprocessRowFilterRules = null,
   // v3.2.19：原始账单预处理「重复账单过滤」——为 true 时每个源行的内容指纹写入 rowMetas[i].sourceRowKey，
@@ -514,6 +517,8 @@ function buildMappedRows({
   //   负数另一侧的值无法确认（#N/A 等），以及合并账单里负数子行两侧都有值（合并求净额后生成时看不到这一子行）
   const negativeAmountUnreadableRowNumbers = [];
   const negativeAmountMergeConflictRowNumbers = [];
+  // 「币种取自账单内容」：合并组内有发生额的子行币种为空或不一致的源行号，整份读完后一次报错（Codex 审查第 3 轮 P1）
+  const rowCurrencyMergeUnresolvedRowNumbers = [];
   // P1 Fix A (PR #16 review): reuseModuleMapping === false 时非金额字段走弹框 1 的独立 lookup
   const billSplitReuseModuleMapping = billSplitEnabled
     ? billSplitMerge.reuseModuleMapping !== false
@@ -1045,6 +1050,8 @@ function buildMappedRows({
       //   'conflict'（补上本表币种会让兜底不再执行、静默改变该行的币种与余额分组，按冲突跳过）；一致且兜底会生效时返回
       //   'account'（不补本表写法，如 usd，由兜底给出与同账户其他空币种行完全相同的值，余额分组不拆开）
       resolveAccountCurrencyStatus: (row, sheetCurrency) => {
+        // 「币种取自账单内容」没有账户映射的兜底币种：按普通行补本表币种
+        if (rowCurrencyFromContent) return '';
         const merchantIdText = normalizeCell(resolveRawValueByMapping(mainMapping.MerchantId, row, extractRowFeatureValues(row)));
         const accountOf = (key) => {
           const mapping = key ? findAccountMapping(key) : null;
@@ -1932,8 +1939,9 @@ function buildMappedRows({
       }
       const key = `${sourceField}\u0000${rawCurrency}`;
       if (!resolvedCurrencyByKey.has(key)) {
+        // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
         const currencyResult = resolveCurrencyValue(rawCurrency, currencyMappings, {
-          allowFuzzy: !merchantIdUsesCurrencyMapping
+          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent
         });
         if (currencyResult.issue) {
           issues.push({
@@ -2172,6 +2180,21 @@ function buildMappedRows({
       if (groupRows.some((member) => member.negativeAmountConflict === 'both')) {
         negativeAmountMergeConflictRowNumbers.push(groupRows[0].sourceRowNumber);
         return;
+      }
+
+      // 「币种取自账单内容」（Codex 审查第 2、3 轮 P1 ⚠️ 资金口径）：在求净额、丢弃 0 净额组之前，按各子行实际输出的币种
+      //   （拆分行读到的币种；拆分行没有时为主映射的底稿）核对有发生额的子行：有一行为空或彼此不同，就不能确定这些金额能否相抵、
+      //   净额记到哪个币种（下面的一致性检查只看拆分行读到的币种，底稿不同或为空时看不出）。记下源行号，整份读完后报错
+      if (rowCurrencyFromContent) {
+        const currencyIndex = orderedTargetFields.indexOf('Currency');
+        const effectiveCurrencies = groupRows
+          .filter((member) => !isZeroOrBlankAmount(member.creditAmount) || !isZeroOrBlankAmount(member.debitAmount))
+          .map((member) => normalizeCell(member.currency)
+            || normalizeCell(currencyIndex >= 0 && Array.isArray(member.rowArray) ? member.rowArray[currencyIndex] : ''));
+        if (currencyIndex < 0 || effectiveCurrencies.some((currency) => currency === '') || new Set(effectiveCurrencies).size > 1) {
+          rowCurrencyMergeUnresolvedRowNumbers.push(groupRows[0].sourceRowNumber);
+          return;
+        }
       }
 
       // AC1-60 / ACI-6: Currency consistency check (保留)
@@ -2718,11 +2741,13 @@ function buildMappedRows({
           // v3.2.16：按币种取大账号时币种直接决定账号，只认代码与精确名称，模糊命中按未维护阻断
           // v3.2.24 余额账单同样只认代码与精确名称（release/v3.2.24 Codex 审查第 7 轮 P1 ⚠️ 资金口径）：模糊匹配把
           //   「人民币（离岸）」认成 CNY，离岸余额会与 CNY 记录比对、补到 CNY 名下
+          // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15 ⚠️ 资金口径）：每行币种决定记到大账号的哪个币种，
+          //   模糊命中按原文输出，由生成前逐行核对按未维护拦下
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent
           });
 
-          if (!currencyResult.value || currencyResult.value === '') {
+          if ((!currencyResult.value || currencyResult.value === '') && !rowCurrencyFromContent) {
             const merchantIdValue = resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row);
             // v3.2.24 余额账单：与 MerchantId 查账户映射同一个键（去掉账号中间的空白），兜底币种取自同一条账户映射
             const merchantIdNormalized = balanceStatement
@@ -3031,6 +3056,12 @@ function buildMappedRows({
     '「发生额存在负数」：负数发生额所在行的取值无法确认（如另一侧、逻辑取值先看的候补，或决定收支的条件列是 #N/A 等错误值、'
       + '没有计算结果的公式），'
       + '无法确定收支方向。请对照银行原始账单核对这些格，公式请重新计算并保存；确认确实没有金额的格，再改成空白或 0 后重新导入'
+  );
+  throwNegativeAmountRowsError(
+    rowCurrencyMergeUnresolvedRowNumbers,
+    'ROW_CURRENCY_MERGE_UNRESOLVED',
+    `模板勾选了「币种取自账单内容」，拆分 / 合并账单同一合并组里有发生额的子行币种为空或不一致，无法确定净额的币种，未生成账单；`
+      + '请核对原始账单的币种列或拆分合并设置'
   );
   throwNegativeAmountRowsError(
     negativeAmountMergeConflictRowNumbers,
