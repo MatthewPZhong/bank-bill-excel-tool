@@ -131,7 +131,7 @@ function createMain(database, overrides = {}) {
     'usesLogicValueMapping', 'isLegacyLogicValueDirectReference', 'getPrimaryMappedField',
     'getMappingFieldValues', 'normalizeMappedFields', 'resolveCurrentMappings', 'decodeCustomInputMappingValue',
     'normalizeMappingRows', 'normalizeExportMappingRows', 'buildCompatibleBigAccounts', 'isFilenameMappingMode',
-    'getTemplateMappingConfig', 'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig',
+    'getTemplateMappingConfig', 'buildMappedFieldLookup', 'normalizeLookupMappingValue', 'buildStatementGenerationConfig', 'assertRowCurrencyFromContentSources',
     'buildPreprocessRowFilterRules', 'buildCrossSheetBackfillRule', 'resolveStatementFeatureFilters', 'buildBillSplitMergeConfig', 'buildAmountSplitByFieldConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile', 'validateBillSplitMappingsPayload', 'validateCurrencyBigAccountConfiguration',
     'buildCurrencyBigAccountMappingConfig', 'isCurrencyOnlyMerchantMapping', 'normalizeBundleTemplateHeaders',
@@ -528,6 +528,29 @@ function verifyRowCurrencyFromContent(dir, database, main) {
   assertEq(rows.slice(1).map((row) => [row[at('MerchantId')], row[at('Currency')]]), [['7654321', 'USD'], ['7654321', 'EUR']],
     '⑥ 真实读取：MerchantId 为所选大账号，Currency 保留每行的币种（经币种映射表规范）');
   assertEq(stored('Currency'), '币种', '⑥ 勾选：「自己输入」模板的 Currency 映射照常保存');
+  // Codex 审查第 3 轮 P1：拆分行（不经过映射关系管理的保存校验，模板包也可带入）的币种用固定值时，生成配置构建即拒绝
+  database.saveBillSplitRowCount(template.id, 1);
+  database.saveBillSplitRow(template.id, {
+    seqNo: 1, currencySourceField: `${FIXED_FIELD_VALUE_PREFIX}USD`, creditSourceField: '收入', debitSourceField: '支出', amountSourceField: '',
+    rowStatus: 'completed', mergedGroupSeq: null, isFeeBill: false
+  });
+  const splitMappings = config.exportMappings.concat([
+    { templateField: CONSTANTS.BILL_SPLIT_MERGE_MAPPING_FIELD, mappedField: CONSTANTS.BILL_SPLIT_MERGE_ENABLED_OPTION, mappedFields: [] }
+  ]);
+  const fixedSplitError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq([fixedSplitError && fixedSplitError.code, /拆分\/合并账单第 1 行的币种使用了固定值/.test(fixedSplitError && fixedSplitError.message)],
+    ['ROW_CURRENCY_FROM_CONTENT_INVALID', true], '⑥ 拆分行的币种为固定值：生成配置构建时拒绝');
+  database.saveBillSplitRow(template.id, {
+    seqNo: 1, currencySourceField: '币种', creditSourceField: '收入', debitSourceField: '支出', amountSourceField: '',
+    rowStatus: 'completed', mergedGroupSeq: null, isFeeBill: false
+  });
+  const splitFromContentError = captureError(() => main.buildStatementGenerationConfig({
+    template: config.template, mappings: splitMappings, orderedTargetFields: ORDERED_FIELDS, allowManagedMerchantWithoutSelection: true
+  }));
+  assertEq(splitFromContentError, null, '⑥ 拆分行的币种取自源列：照常构建');
+  database.saveBillSplitRowCount(template.id, 0);
   // Codex 审查第 1 轮 P1：映射关系管理打开时读回的配置同样保留 Currency，原样再保存通过
   const currencyOf = (mappings) => (mappings.find((mapping) => mapping.templateField === 'Currency') || {}).mappedField;
   let resaved = null;

@@ -43,29 +43,26 @@ test('币种取自账单内容：账单币种为空时不用账户映射的兜�
   assert.deepEqual(mapRows(t, rows, { rowCurrencyFromContent: true }), [['A456', ''], ['A456', 'EUR']]);
 });
 
-// Codex 审查第 2 轮 P1 ⚠️ 资金口径：合并组里有子行读不到币种时，不按其他子行的币种求净额
-test('币种取自账单内容：拆分合并组内有子行币种为空时净额行的币种留空，组内币种齐全时照常', (t) => {
+// Codex 审查第 2、3 轮 P1 ⚠️ 资金口径：合并组里有发生额的子行，实际输出的币种（拆分行读到的，没有时为主映射底稿）
+//   为空或彼此不同时，不求净额、也不按 0 净额静默丢弃，整份读完后列出源行号报错；组内币种一致时照常合并
+function mapMergeGroup(t, rows, { mainCurrency = '', rowCurrencyFromContent = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'row-currency-merge-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, 'merge.xlsx');
-  const headers = ['日期', '币种', '交易金额', '手续费币种', '手续费'];
+  const headers = ['日期', '币种', '交易金额', '手续费币种', '手续费', '账户币种'];
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
-    headers,
-    ['2026-12-01', 'USD', 100, '', 5],
-    ['2026-12-02', 'USD', 200, 'USD', 10]
-  ]), 'Sheet1');
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([headers, ...rows]), 'Sheet1');
   XLSX.writeFile(workbook, filePath);
   const splitRow = (seqNo, overrides) => ({
     seqNo, rowStatus: 'completed', currencySourceField: '', creditSourceField: '', debitSourceField: '', amountSourceField: '',
     mergedGroupSeq: 1, isFeeBill: false, ...overrides
   });
-  const map = (rowCurrencyFromContent) => buildMappedRows({
+  return () => buildMappedRows({
     inputFilePath: filePath,
     orderedTargetFields: ['BillDate', 'Currency', 'Credit Amount', 'Debit Amount'],
-    mappingByField: { BillDate: '日期' },
+    mappingByField: { BillDate: '日期', ...(mainCurrency ? { Currency: mainCurrency } : {}) },
     expectedSourceHeaders: headers,
-    currencyMappings: [{ englishCode: 'USD', aliases: [] }],
+    currencyMappings: [{ englishCode: 'USD', aliases: [] }, { englishCode: 'EUR', aliases: [] }],
     rowCurrencyFromContent,
     billSplitMerge: {
       enabled: true,
@@ -82,6 +79,38 @@ test('币种取自账单内容：拆分合并组内有子行币种为空时净�
       feeAmountFormula: null
     }
   }).slice(1).map((row) => [row[1], row[2], row[3]]);
-  assert.deepEqual(map(false), [['USD', '95', ''], ['USD', '190', '']]);
-  assert.deepEqual(map(true), [['', '95', ''], ['USD', '190', '']]);
+}
+
+test('币种取自账单内容：合并组内有发生额的子行币种为空时报错列出源行号，不求净额', (t) => {
+  const rows = [['2026-12-01', 'USD', 100, '', 5], ['2026-12-02', 'USD', 200, 'USD', 10]];
+  // 未勾选：原口径不变（按组内首行的币种求净额）
+  assert.deepEqual(mapMergeGroup(t, rows, { rowCurrencyFromContent: false })(), [['USD', '95', ''], ['USD', '190', '']]);
+  assert.throws(mapMergeGroup(t, rows), (error) => {
+    assert.equal(error.code, 'ROW_CURRENCY_MERGE_UNRESOLVED');
+    assert.match(error.message, /第 2 行/);
+    assert.doesNotMatch(error.message, /第 2、3/);
+    return true;
+  });
+  // 组内币种齐全时照常合并
+  assert.deepEqual(mapMergeGroup(t, [['2026-12-02', 'USD', 200, 'USD', 10]])(), [['USD', '190', '']]);
+});
+
+test('币种取自账单内容：净额为 0 的合并组子行币种为空时同样报错，不静默丢弃', (t) => {
+  const rows = [['2026-12-01', 'EUR', 100, '', 100], ['2026-12-02', 'USD', 50, 'USD', 10]];
+  assert.deepEqual(mapMergeGroup(t, rows, { rowCurrencyFromContent: false })(), [['USD', '40', '']]);
+  assert.throws(mapMergeGroup(t, rows), (error) => error.code === 'ROW_CURRENCY_MERGE_UNRESOLVED' && /第 2 行/.test(error.message));
+  // 币种一致、净额为 0：照常不输出
+  assert.deepEqual(mapMergeGroup(t, [['2026-12-01', 'EUR', 100, 'EUR', 100]])(), []);
+});
+
+test('币种取自账单内容：子行没读到币种时按主映射底稿核对，底稿与其他子行不同则报错', (t) => {
+  // 主映射取「手续费币种」列作底稿：收入子行 USD（拆分行读到），手续费子行拆分行的币种单元格为空、底稿也为空 → 报错
+  assert.throws(mapMergeGroup(t, [['2026-12-01', 'USD', 100, '', 5]], { mainCurrency: '手续费币种' }),
+    (error) => error.code === 'ROW_CURRENCY_MERGE_UNRESOLVED');
+  // 主映射取「账户币种」列：手续费子行没读到币种时用底稿 EUR，收入子行 USD → 不一致，报错（此前只看拆分行读到的币种，生成 95 USD）
+  const mismatched = [['2026-12-01', 'USD', 100, '', 5, 'EUR']];
+  assert.deepEqual(mapMergeGroup(t, mismatched, { mainCurrency: '账户币种', rowCurrencyFromContent: false })(), [['USD', '95', '']]);
+  assert.throws(mapMergeGroup(t, mismatched, { mainCurrency: '账户币种' }), (error) => error.code === 'ROW_CURRENCY_MERGE_UNRESOLVED');
+  // 底稿与拆分行读到的币种一致：照常合并
+  assert.deepEqual(mapMergeGroup(t, [['2026-12-01', 'USD', 100, '', 5, 'USD']], { mainCurrency: '账户币种' })(), [['USD', '95', '']]);
 });

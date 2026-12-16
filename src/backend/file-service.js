@@ -517,6 +517,8 @@ function buildMappedRows({
   //   负数另一侧的值无法确认（#N/A 等），以及合并账单里负数子行两侧都有值（合并求净额后生成时看不到这一子行）
   const negativeAmountUnreadableRowNumbers = [];
   const negativeAmountMergeConflictRowNumbers = [];
+  // 「币种取自账单内容」：合并组内有发生额的子行币种为空或不一致的源行号，整份读完后一次报错（Codex 审查第 3 轮 P1）
+  const rowCurrencyMergeUnresolvedRowNumbers = [];
   // P1 Fix A (PR #16 review): reuseModuleMapping === false 时非金额字段走弹框 1 的独立 lookup
   const billSplitReuseModuleMapping = billSplitEnabled
     ? billSplitMerge.reuseModuleMapping !== false
@@ -2179,6 +2181,21 @@ function buildMappedRows({
         return;
       }
 
+      // 「币种取自账单内容」（Codex 审查第 2、3 轮 P1 ⚠️ 资金口径）：在求净额、丢弃 0 净额组之前，按各子行实际输出的币种
+      //   （拆分行读到的币种；拆分行没有时为主映射的底稿）核对有发生额的子行：有一行为空或彼此不同，就不能确定这些金额能否相抵、
+      //   净额记到哪个币种（下面的一致性检查只看拆分行读到的币种，底稿不同或为空时看不出）。记下源行号，整份读完后报错
+      if (rowCurrencyFromContent) {
+        const currencyIndex = orderedTargetFields.indexOf('Currency');
+        const effectiveCurrencies = groupRows
+          .filter((member) => !isZeroOrBlankAmount(member.creditAmount) || !isZeroOrBlankAmount(member.debitAmount))
+          .map((member) => normalizeCell(member.currency)
+            || normalizeCell(currencyIndex >= 0 && Array.isArray(member.rowArray) ? member.rowArray[currencyIndex] : ''));
+        if (currencyIndex < 0 || effectiveCurrencies.some((currency) => currency === '') || new Set(effectiveCurrencies).size > 1) {
+          rowCurrencyMergeUnresolvedRowNumbers.push(groupRows[0].sourceRowNumber);
+          return;
+        }
+      }
+
       // AC1-60 / ACI-6: Currency consistency check (保留)
       const distinctCurrencies = new Set(
         groupRows.map((r) => normalizeCell(r.currency)).filter((c) => c !== '')
@@ -2217,12 +2234,6 @@ function buildMappedRows({
         ? member.cellsByTarget.get(currencyTargetIndex)
         : null);
       const netString = sanitizeAmountValue(String(Math.abs(net)));
-      // 「币种取自账单内容」：组内有子行读不到币种（拆分行与底稿都为空）时不按其他子行的币种求净额，净额行的币种留空，
-      //   由生成前逐行核对按源行拦下（Codex 审查第 2 轮 P1 ⚠️ 资金口径：手续费子行没有币种时被计入收入子行的币种）
-      const memberCurrencyMissing = rowCurrencyFromContent && currencyTargetIndex >= 0 && groupRows.some((member) => (
-        normalizeCell(member.currency) === '' && normalizeCell(Array.isArray(member.rowArray) ? member.rowArray[currencyTargetIndex] : '') === ''
-      ));
-      if (memberCurrencyMissing) mergedRowArray[currencyTargetIndex] = '';
       if (creditTargetIndex >= 0) {
         mergedRowArray[creditTargetIndex] = net > 0 ? netString : '';
       }
@@ -2235,7 +2246,7 @@ function buildMappedRows({
         mergedGroupSeq: representative.mergedGroupSeq,
         isFeeBill: Boolean(representative.isFeeBill),
         feeFieldRawValues: representative.feeFieldRawValues,
-        currency: memberCurrencyMissing ? '' : representative.currency,
+        currency: representative.currency,
         creditAmount: net > 0 ? netString : '',
         debitAmount: net < 0 ? netString : '',
         // v3.2.28：组内任一子行做过「发生额存在负数」转换（各子行先转换再求净额）
@@ -3042,6 +3053,12 @@ function buildMappedRows({
     '「发生额存在负数」：负数发生额所在行的取值无法确认（如另一侧、逻辑取值先看的候补，或决定收支的条件列是 #N/A 等错误值、'
       + '没有计算结果的公式），'
       + '无法确定收支方向。请对照银行原始账单核对这些格，公式请重新计算并保存；确认确实没有金额的格，再改成空白或 0 后重新导入'
+  );
+  throwNegativeAmountRowsError(
+    rowCurrencyMergeUnresolvedRowNumbers,
+    'ROW_CURRENCY_MERGE_UNRESOLVED',
+    `模板勾选了「币种取自账单内容」，拆分 / 合并账单同一合并组里有发生额的子行币种为空或不一致，无法确定净额的币种，未生成账单；`
+      + '请核对原始账单的币种列或拆分合并设置'
   );
   throwNegativeAmountRowsError(
     negativeAmountMergeConflictRowNumbers,

@@ -2386,9 +2386,18 @@ function createPendingBigAccountSelectionContext(prepared, context) {
     ? prepared.selectionResult.replacePaths
     : [];
   const contextFileEntries = Array.isArray(context && context.fileEntries) ? context.fileEntries : [];
-  const rowCurrencyEntryCount = contextFileEntries.filter((entry) => entry && entry.rowCurrencyFromContent === true).length;
-  if (rowCurrencyEntryCount && rowCurrencyEntryCount !== contextFileEntries.length) {
-    throw createRowCurrencyFromContentMixedSelectionError(contextFileEntries);
+  // 只看确认页里有账号块的文件（context.rows 的 fileIndex）：只有表头、没有交易的文件不参与选择，不算混批（Codex 审查第 3 轮 P2）。
+  //   后续生成仍用完整的文件清单；行上没有 fileIndex 时按全部文件判断
+  const selectionRows = Array.isArray(context && context.rows) ? context.rows : null;
+  const selectionFileIndexes = selectionRows && selectionRows.every((row) => row && Number.isInteger(row.fileIndex))
+    ? new Set(selectionRows.map((row) => row.fileIndex))
+    : null;
+  const selectionEntries = selectionFileIndexes
+    ? contextFileEntries.filter((entry, fileIndex) => selectionFileIndexes.has(fileIndex))
+    : contextFileEntries;
+  const rowCurrencyEntryCount = selectionEntries.filter((entry) => entry && entry.rowCurrencyFromContent === true).length;
+  if (rowCurrencyEntryCount && rowCurrencyEntryCount !== selectionEntries.length) {
+    throw createRowCurrencyFromContentMixedSelectionError(selectionEntries);
   }
   const pendingContext = {
     ...context,
@@ -10464,6 +10473,23 @@ function validateRowCurrencyFromContentConfiguration({ cleanedMappings, merchant
   }
 }
 
+// 「币种取自账单内容」生成前的配置核对（Codex 审查第 3 轮 P1 ⚠️ 资金口径）：币种须取自账单，主映射与生效的拆分行都不能用固定值。
+//   拆分行与模板包里的拆分配置不经过映射关系管理的保存校验，这里按将要生成的配置拦下，否则固定币种会让原始账单的其他币种
+//   记成该币种、还能通过逐行核对
+function assertRowCurrencyFromContentSources({ template, currencyMappingValue, billSplitMergeConfig }) {
+  const isFixed = (value) => normalizeCell(value).startsWith(FIXED_FIELD_VALUE_PREFIX);
+  const fixedSplitRows = billSplitMergeConfig && billSplitMergeConfig.enabled && Array.isArray(billSplitMergeConfig.billSplitRows)
+    ? billSplitMergeConfig.billSplitRows.filter((row) => isFixed(row && row.currencySourceField)).map((row) => row.seqNo)
+    : [];
+  if (!isFixed(currencyMappingValue) && !fixedSplitRows.length) return;
+  const where = isFixed(currencyMappingValue) ? 'Currency 映射' : `拆分/合并账单第 ${fixedSplitRows.join('、')} 行的币种`;
+  throw new FileValidationError(
+    'ROW_CURRENCY_FROM_CONTENT_INVALID',
+    `模板「${normalizeCell(template && template.name)}」勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，${where}使用了固定值，`
+      + '币种须取自原始账单，未生成账单；请在【模板管理】中改为原始账单的币种列后重新导入'
+  );
+}
+
 // v3.2.15：旧的主/子模板通道只保留注册（冻结登记），调用一律拒绝且不写数据。
 function createRetiredParentTemplateResult(step) {
   return {
@@ -13269,6 +13295,9 @@ function buildStatementGenerationConfig({
   const amountSplitByFieldConfig = buildAmountSplitByFieldConfig(template, selectedMappings);
   // v3.2.21：字段映射特殊处理只保留本次会导出的模板字段（枚举表变化后已不导出的旧设置不参与校验、失效引用拦截与生成）
   const billSplitMergeConfig = buildBillSplitMergeConfig(template, selectedMappings, { exportTargetFields: orderedTargetFields });
+  if (rowCurrencyFromContent) {
+    assertRowCurrencyFromContentSources({ template, currencyMappingValue, billSplitMergeConfig });
+  }
 
   let currencyMappings = [];
   const readCurrencyMappingTable = () => {
@@ -14595,11 +14624,12 @@ function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
       // 与明细输出同一口径：收入、支出两列都在且都为空或 0 的行不进明细，不核对
       if (creditIndex >= 0 && debitIndex >= 0 && isZeroOrBlank(row[creditIndex]) && isZeroOrBlank(row[debitIndex])) return;
       const merchantId = normalizeCell(row[merchantIdIndex]);
-      const currency = normalizeCell(row[currencyIndex]).toUpperCase();
+      // 只在比较时转大写：明细按账单原文列出，落盘脱敏才认得出写进币种列的已知账号（Codex 审查第 3 轮 P2）
+      const currency = normalizeCell(row[currencyIndex]);
       // 没有分配大账号的交易同样拦下（Codex 审查第 1 轮 P1 ⚠️ 资金口径：只维护了自有账号时没有候选、直接生成，MerchantId 为空）
       if (merchantId) {
         const accountCurrencies = maintained.get(merchantId);
-        if (currency && accountCurrencies && accountCurrencies.has(currency)) return;
+        if (currency && accountCurrencies && accountCurrencies.has(currency.toUpperCase())) return;
         merchantIds.add(merchantId);
       }
       const key = JSON.stringify([entry.filePath || '', merchantId, merchantId ? currency : '']);

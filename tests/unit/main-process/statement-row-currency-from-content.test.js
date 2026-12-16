@@ -66,6 +66,22 @@ test('币种取自账单内容：保存校验只允许「自己输入」且 Curr
   assert.doesNotThrow(() => validate({ cleanedMappings: mappings(''), merchantIdManagedByBigAccounts: true, usesBillSplitMerge: true }));
 });
 
+test('币种取自账单内容：生成配置里 Currency 映射或生效的拆分行用固定值时拒绝生成（Codex 审查第 3 轮 P1）', () => {
+  const assertSources = loadFunction('assertRowCurrencyFromContentSources', {
+    FileValidationError, normalizeCell, FIXED_FIELD_VALUE_PREFIX: FIXED, ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: FIELD
+  });
+  const template = { name: 'Bank-AU' };
+  const split = (rows) => ({ enabled: true, billSplitRows: rows.map(([seqNo, currencySourceField]) => ({ seqNo, currencySourceField })) });
+  assert.doesNotThrow(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: { enabled: false } }));
+  assert.doesNotThrow(() => assertSources({ template, currencyMappingValue: '', billSplitMergeConfig: split([[1, '币种'], [2, '']]) }));
+  // 未启用拆分 / 合并时拆分行不生效
+  assert.doesNotThrow(() => assertSources({ template, currencyMappingValue: '币种', billSplitMergeConfig: { enabled: false, billSplitRows: [{ seqNo: 1, currencySourceField: `${FIXED}USD` }] } }));
+  assert.throws(() => assertSources({ template, currencyMappingValue: `${FIXED}USD`, billSplitMergeConfig: { enabled: false } }),
+    (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID' && /Currency 映射使用了固定值/.test(error.message));
+  assert.throws(() => assertSources({ template, currencyMappingValue: '', billSplitMergeConfig: split([[1, '币种'], [2, `${FIXED}USD`], [3, `${FIXED}EUR`]]) }),
+    (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_INVALID' && /拆分\/合并账单第 2、3 行的币种使用了固定值/.test(error.message));
+});
+
 test('币种取自账单内容：只有「自己输入」（多大账号）模板的条目带标记', () => {
   const flags = loadFunction('buildManagedMerchantLookupFlags', {
     normalizeCell,
@@ -285,6 +301,24 @@ test('币种取自账单内容：落盘明细不论空格写在哪里都遮盖�
   );
   assert.deepEqual(error.detailLines, ['文件「NGN wallet2.xlsx」大账号「M001」币种「EUR」未维护：第 3 行']);
   assert.equal(/wallet|M001/.test(error.persistedDetailLines.join('')), false);
+});
+
+test('币种取自账单内容：明细按账单原文列出币种，只在比较时不分大小写，落盘脱敏认得出写进币种列的已知账号（Codex 审查第 3 轮 P2）', () => {
+  const check = loadRowCurrencyCheck({
+    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } },
+    accountValuesByTemplate: { 7: ['NGN wallet 2'] }
+  });
+  // 小写 usd 与维护的 USD 比较时相同，放行
+  assert.doesNotThrow(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
+    detailEntry('/private/in/A123.xlsx', [['2026-12-01', 'A456', 'usd', '1', '']])
+  ] }));
+  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
+    detailEntry('/private/in/A123.xlsx', [['2026-12-01', 'A456', 'NGN wallet 2', '1', '']])
+  ] }), (error) => {
+    assert.deepEqual(error.detailLines, ['文件「A123.xlsx」大账号「A456」币种「NGN wallet 2」未维护：第 5 行']);
+    assert.equal(/wallet|WALLET/.test(error.persistedDetailLines.join('')), false);
+    return true;
+  });
 });
 
 test('币种取自账单内容：按记下的明细重新生成（没有源文件）时明细不写文件名', () => {

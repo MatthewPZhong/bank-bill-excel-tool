@@ -507,7 +507,7 @@ function createEnvironment(dir, label, overrides = {}) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'assertRowCurrencyFromContentSources', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'resolveStatementFeatureFilters',
     'buildCurrencyBigAccountMappingConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile',

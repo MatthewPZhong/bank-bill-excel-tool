@@ -602,6 +602,17 @@ test('币种取自账单内容：待选择上下文整批勾选才进只选账�
       // 文件名里的账号只在界面显示，落盘的明细按模板的已知账号脱敏（Codex 审查第 1 轮 P2）
       && !error.persistedDetailLines.join('\n').includes('7654321')
   );
+  // 只有表头、确认页里没有账号块的文件不参与选择，不算混批；生成仍用完整的文件清单（Codex 审查第 3 轮 P2）
+  const rowCurrencyEntry = createRowCurrencyEntry('/private/in/7654321.xlsx', ['USD', 'EUR']);
+  const headerOnlyEntry = createEntry('/private/in/1234567_USD.xlsx');
+  const withFileIndex = (entry, index) => ({ ...selectionRow(entry, index), fileIndex: index });
+  const withHeaderOnly = createContext(prepared, buildContext([rowCurrencyEntry, headerOnlyEntry], [withFileIndex(rowCurrencyEntry, 0)]));
+  assert.equal(withHeaderOnly.rowCurrencyFromContent, true);
+  assert.deepEqual(withHeaderOnly.fileEntries, [rowCurrencyEntry, headerOnlyEntry]);
+  // 两份文件都有账号块时仍拒绝
+  assert.throws(() => createContext(prepared, buildContext([rowCurrencyEntry, headerOnlyEntry], [
+    withFileIndex(rowCurrencyEntry, 0), withFileIndex(headerOnlyEntry, 1)
+  ])), (error) => error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION');
 });
 
 test('币种取自账单内容：完成选择只校验账号，币种为空；确认页每个账号只列一次', () => {
