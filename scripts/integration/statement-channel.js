@@ -296,7 +296,7 @@ function createEnvironment(dir, label, overrides = {}) {
   const rowCurrencyCheck = loadMainFunctions(
     ['assertRowCurrenciesFromContent', 'resolveChannelScopedBigAccounts', 'mergeBigAccountConfigurationsInto', 'maskAccountLikeTextForLog',
       'isFilenameMappingMode', 'isRowCurrencyFromContentEnabled', 'buildCompatibleBigAccounts', 'decodeCustomInputMappingValue',
-      'readTemplateAccountValuesForLog', 'collectTemplateAccountValuesForLog'],
+      'readTemplateAccountValuesForLog', 'collectTemplateAccountValuesForLog', 'createRowCurrencyNotMaintainedError', 'maskAccountsIgnoringSpacesForLog'],
     {
       path,
       normalizeCell,

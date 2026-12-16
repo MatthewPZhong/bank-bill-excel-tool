@@ -2376,7 +2376,7 @@ function createRowCurrencyFromContentMixedSelectionError(fileEntries) {
   error.logMaskValues = Array.from(new Set(templateIds.flatMap((templateId) => (
     isFilenameMappingMode(templateId) ? [] : readTemplateAccountValuesForLog(database.getTemplate(templateId))
   ))));
-  error.persistedDetailLines = detailLines.map((line) => maskAccountLikeTextForLog(line, error.logMaskValues));
+  error.persistedDetailLines = detailLines.map((line) => maskAccountsIgnoringSpacesForLog(line, error.logMaskValues));
   return error;
 }
 
@@ -14604,13 +14604,27 @@ function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
       }
       const key = JSON.stringify([entry.filePath || '', merchantId, merchantId ? currency : '']);
       if (!groups.has(key)) {
-        groups.set(key, { fileName: path.basename(entry.filePath || ''), merchantId, currency: merchantId ? currency : '', rowNumbers: [] });
+        // 按记下的明细重新生成时条目没有源文件（'__cached__'），不写文件名
+        const fileName = entry.filePath && entry.filePath !== '__cached__' ? path.basename(entry.filePath) : '';
+        groups.set(key, { fileName, merchantId, currency: merchantId ? currency : '', rowNumbers: [] });
       }
       const rowNumber = Number(rowMetas[index] && rowMetas[index].sourceRowNumber) || index + 2;
       groups.get(key).rowNumbers.push(rowNumber);
     });
   });
   if (!groups.size) return;
+  // 账号只在界面显示：落盘的明细与摘要按已知账号脱敏——所分配的大账号，以及相关模板的账户映射原账号等
+  //   （文件名里常带原始银行账号，如 A123.xlsx；Codex 审查第 1 轮 P2）
+  throw createRowCurrencyNotMaintainedError(Array.from(groups.values()), [
+    ...merchantIds,
+    ...Array.from(involvedTemplates.values()).flatMap((template) => readTemplateAccountValuesForLog(template))
+  ]);
+}
+
+// 「币种取自账单内容」生成前核对的整批阻断。groups：[{ fileName, merchantId, currency, rowNumbers }]（merchantId 为空 =
+//   没有分配大账号；fileName 为空 = 按记下的明细重新生成，没有源文件）。多个生成组的分组在 generateMultiTemplateGroupFiles
+//   汇总后再构造一次（Codex 审查第 2 轮 P2），错误对象带 rowCurrencyGroups 与 logMaskValues 供汇总
+function createRowCurrencyNotMaintainedError(groups, maskValues = []) {
   const ROW_LIMIT = 10;
   const describeRows = (rowNumbers) => {
     const unique = Array.from(new Set(rowNumbers)).sort((a, b) => a - b);
@@ -14618,25 +14632,48 @@ function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
     return unique.length > ROW_LIMIT ? `第 ${shown} 等 ${unique.length} 行` : `第 ${shown} 行`;
   };
   const describeGroup = (group) => {
-    if (!group.merchantId) return `文件「${group.fileName}」没有分配大账号`;
-    return `文件「${group.fileName}」大账号「${group.merchantId}」${group.currency ? `币种「${group.currency}」未维护` : '币种为空'}`;
+    const file = group.fileName ? `文件「${group.fileName}」` : '';
+    if (!group.merchantId) return `${file}没有分配大账号`;
+    return `${file}大账号「${group.merchantId}」${group.currency ? `币种「${group.currency}」未维护` : '币种为空'}`;
   };
-  const detailLines = Array.from(groups.values()).map((group) => `${describeGroup(group)}：${describeRows(group.rowNumbers)}`);
-  const rowCount = Array.from(groups.values()).reduce((sum, group) => sum + new Set(group.rowNumbers).size, 0);
+  const detailLines = groups.map((group) => `${describeGroup(group)}：${describeRows(group.rowNumbers)}`);
+  const rowCount = groups.reduce((sum, group) => sum + new Set(group.rowNumbers).size, 0);
   const error = new FileValidationError(
     'ROW_CURRENCY_NOT_MAINTAINED',
     `模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，有 ${rowCount} 行没有分配大账号，或币种为空、不在所分配大账号维护的币种里，未生成账单；`
       + '请在【维护大账号】中补充账号或币种，或核对原始账单后重新导入',
     { detailLines }
   );
-  // 账号只在界面显示：落盘的明细与摘要按已知账号脱敏——所分配的大账号，以及相关模板的账户映射原账号等
-  //   （文件名里常带原始银行账号，如 A123.xlsx；Codex 审查第 1 轮 P2）
-  error.logMaskValues = Array.from(new Set([
-    ...merchantIds,
-    ...Array.from(involvedTemplates.values()).flatMap((template) => readTemplateAccountValuesForLog(template))
-  ]));
-  error.persistedDetailLines = detailLines.map((line) => maskAccountLikeTextForLog(line, error.logMaskValues));
-  throw error;
+  error.rowCurrencyGroups = groups;
+  error.logMaskValues = Array.from(new Set(maskValues.map((value) => normalizeCell(value)).filter(Boolean)));
+  error.persistedDetailLines = detailLines.map((line) => maskAccountsIgnoringSpacesForLog(line, error.logMaskValues));
+  return error;
+}
+
+// 落盘文字里的已知账号不论空格写在哪里都遮盖（与按名称识别账号的忽略空格同一口径：账户映射 NGN wallet 2 能命中
+//   文件名 NGN wallet2.xlsx），其余同 maskAccountLikeTextForLog（Codex 审查第 2 轮 P2）
+function maskAccountsIgnoringSpacesForLog(text, accountValues = []) {
+  let masked = String(text == null ? '' : text);
+  Array.from(new Set((Array.isArray(accountValues) ? accountValues : [])
+    .map((value) => String(value == null ? '' : value).replace(/\s+/g, ''))
+    .filter((value) => value !== '')))
+    .sort((left, right) => right.length - left.length)
+    .forEach((compact) => {
+      const pattern = new RegExp(Array.from(compact).map((char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'g');
+      masked = masked.replace(pattern, `（${compact.length}位账号）`);
+    });
+  return maskAccountLikeTextForLog(masked, accountValues);
+}
+
+// 「币种取自账单内容」：补录余额写入种子、登记确认之前，先按记下的明细与当前维护的币种核对，不通过时不留下新的余额记录
+//   （Codex 审查第 2 轮 P2 ⚠️ 资金口径：等待补录期间取消了某个币种的维护）
+function assertRememberedContextRowCurrencies(context) {
+  if (!context || !Array.isArray(context.preparedDetailRows) || !context.template) return;
+  if (!isRowCurrencyFromContentEnabled(context.mappings)) return;
+  assertRowCurrenciesFromContent({
+    config: { template: context.template, rowCurrencyFromContent: true },
+    fileEntries: [{ id: 'cached-context', filePath: '__cached__', detailRows: context.preparedDetailRows }]
+  });
 }
 
 // balancePlan：同一阶段已用 resolveEntryBalancePlan 校验过的方案（null 表示不需要按账户分方式），给出时不再重复解析。
@@ -15681,6 +15718,8 @@ function generateMultiTemplateGroupFiles({
   const groupPlans = [];
   const balanceModeConflictGroups = [];
   const balanceRowIssueGroups = [];
+  // 「币种取自账单内容」各组的行币种问题：不阻止后续组的规划，汇总后一并报出（Codex 审查第 2 轮 P2）
+  const rowCurrencyErrors = [];
   const issueLineBudget = { remaining: 200 };
 
   const multiBigAccountMarker = `${FIXED_FIELD_VALUE_PREFIX}${MERCHANT_ID_MULTI_ACCOUNT_MARKER}`;
@@ -15784,6 +15823,10 @@ function generateMultiTemplateGroupFiles({
         balanceRowIssueGroups.push(...error.rowIssueGroups);
         continue;
       }
+      if (error && error.code === 'ROW_CURRENCY_NOT_MAINTAINED' && Array.isArray(error.rowCurrencyGroups)) {
+        rowCurrencyErrors.push(error);
+        continue;
+      }
       // 只暂存业务校验错误；其他错误（如源文件在确认期间变化、系统异常）立即抛出，按原路径交给任务归档与重新选择源文件的提示
       if (!(error instanceof FileValidationError)) throw error;
       if (!otherError) otherError = error;
@@ -15811,6 +15854,14 @@ function generateMultiTemplateGroupFiles({
     );
   }
 
+  if (rowCurrencyErrors.length) {
+    throw rowCurrencyErrors.length === 1
+      ? rowCurrencyErrors[0]
+      : createRowCurrencyNotMaintainedError(
+        rowCurrencyErrors.flatMap((error) => error.rowCurrencyGroups),
+        rowCurrencyErrors.flatMap((error) => error.logMaskValues || [])
+      );
+  }
   if (otherError) throw otherError;
   assertNoCollectedUnwritableText(unwritableText);
 
@@ -21560,6 +21611,7 @@ function registerFileHandlers() {
         } else {
           assertGenerationOutputNameUnique(importContext.template);
           assertSingleDateBankUnchanged(importContext);
+          assertRememberedContextRowCurrencies(importContext);
         }
         if (skipBalanceGapKeys) {
           // 登记在真实会话（或原 importContext）上，execute 内的 importContext 只是副本。

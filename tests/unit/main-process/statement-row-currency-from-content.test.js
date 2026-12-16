@@ -111,6 +111,13 @@ test('币种取自账单内容：确认页结果每个账号一项、币种为�
 
 // templates：{ [id]: { template: { id, channelId }, mappings, bigAccounts } }，同 channelId 的模板属于同一渠道；
 //   accountValuesByTemplate：readTemplateAccountValuesForLog 的替身（相关模板的已知账号，含账户映射的原账号）
+const maskAccountsIgnoringSpacesForLog = loadFunction('maskAccountsIgnoringSpacesForLog', {
+  maskAccountLikeTextForLog: loadFunction('maskAccountLikeTextForLog')
+});
+const createRowCurrencyNotMaintainedError = loadFunction('createRowCurrencyNotMaintainedError', {
+  FileValidationError, normalizeCell, ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: FIELD, maskAccountsIgnoringSpacesForLog
+});
+
 function loadRowCurrencyCheck({ templates, accountValuesByTemplate = {}, reads = null }) {
   const database = {
     getTemplateMappings: (templateId) => {
@@ -133,7 +140,7 @@ function loadRowCurrencyCheck({ templates, accountValuesByTemplate = {}, reads =
     buildCompatibleBigAccounts: ({ bigAccounts }) => bigAccounts || [],
     mergeBigAccountConfigurationsInto: loadFunction('mergeBigAccountConfigurationsInto', { normalizeCell }),
     readTemplateAccountValuesForLog: (template) => accountValuesByTemplate[template.id] || [],
-    maskAccountLikeTextForLog: loadFunction('maskAccountLikeTextForLog')
+    createRowCurrencyNotMaintainedError
   });
 }
 
@@ -268,6 +275,52 @@ test('币种取自账单内容：落盘明细按相关模板的已知账号脱�
   });
   // 每个模板的配置在本次核对内只读一次（不随子模板数平方增长）
   assert.equal(reads.length, new Set(reads).size);
+});
+
+// Codex 审查第 2 轮：落盘明细忽略空格遮盖已知账号；按记下的明细重新生成时没有文件名；多组的问题汇总；补录前先核对
+test('币种取自账单内容：落盘明细不论空格写在哪里都遮盖已知账号', () => {
+  const error = createRowCurrencyNotMaintainedError(
+    [{ fileName: 'NGN wallet2.xlsx', merchantId: 'M001', currency: 'EUR', rowNumbers: [3] }],
+    ['NGN wallet 2', 'M001']
+  );
+  assert.deepEqual(error.detailLines, ['文件「NGN wallet2.xlsx」大账号「M001」币种「EUR」未维护：第 3 行']);
+  assert.equal(/wallet|M001/.test(error.persistedDetailLines.join('')), false);
+});
+
+test('币种取自账单内容：按记下的明细重新生成（没有源文件）时明细不写文件名', () => {
+  const check = loadRowCurrencyCheck({
+    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } }
+  });
+  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
+    { ...detailEntry('__cached__', [['2026-12-01', 'A456', 'EUR', '1', '']]), matchedTemplateId: undefined }
+  ] }), (error) => {
+    assert.deepEqual(error.detailLines, ['大账号「A456」币种「EUR」未维护：第 5 行']);
+    return true;
+  });
+});
+
+test('币种取自账单内容：多个生成组的问题汇总成一个错误，行数与脱敏账号合并', () => {
+  const first = createRowCurrencyNotMaintainedError([{ fileName: 'A123.xlsx', merchantId: 'A456', currency: 'EUR', rowNumbers: [2, 3] }], ['A123', 'A456']);
+  const second = createRowCurrencyNotMaintainedError([{ fileName: 'C123.xlsx', merchantId: '', currency: '', rowNumbers: [4] }], ['C123']);
+  const merged = createRowCurrencyNotMaintainedError([...first.rowCurrencyGroups, ...second.rowCurrencyGroups], [...first.logMaskValues, ...second.logMaskValues]);
+  assert.match(merged.message, /有 3 行没有分配大账号/);
+  assert.deepEqual(merged.detailLines, ['文件「A123.xlsx」大账号「A456」币种「EUR」未维护：第 2、3 行', '文件「C123.xlsx」没有分配大账号：第 4 行']);
+  assert.deepEqual(merged.logMaskValues, ['A123', 'A456', 'C123']);
+});
+
+test('币种取自账单内容：补录写种子前按记下的明细核对，只在勾选的模板上核对', () => {
+  const calls = [];
+  const assertRemembered = loadFunction('assertRememberedContextRowCurrencies', {
+    isRowCurrencyFromContentEnabled: isEnabled,
+    assertRowCurrenciesFromContent: (options) => calls.push(options)
+  });
+  const detailRows = [['MerchantId', 'Currency']];
+  assertRemembered({ template: { id: 7 }, mappings: [], preparedDetailRows: detailRows });
+  assertRemembered({ template: { id: 7 }, mappings: enabledMappings });
+  assert.equal(calls.length, 0);
+  assertRemembered({ template: { id: 7 }, mappings: enabledMappings, preparedDetailRows: detailRows });
+  assert.deepEqual(calls.map((call) => [call.config.template.id, call.config.rowCurrencyFromContent, call.fileEntries[0].filePath, call.fileEntries[0].detailRows]),
+    [[7, true, '__cached__', detailRows]]);
 });
 
 test('币种取自账单内容：批次构建前调用注入的核对，未注入时不核对', () => {

@@ -417,11 +417,14 @@ function findNameRecognitionContentConflict({ merchantId, currency, nameCurrency
 // 先文件名、后 Sheet 名；前一个来源里有账号但不能唯一确定时即判为识别不出，不再看后一个来源。
 //   给了 content 时，名称唯一确定的结果还须与账单内容一致，否则返回 status: 'conflict'（见 findNameRecognitionContentConflict）；
 //   名称来源里记下的表头之前的内容与账户映射一并参与核对
-// accountOnly：见 recognizeBigAccountFromText
+// accountOnly：见 recognizeBigAccountFromText。前面没有账号的来源（如文件名 statement_USD）里写的币种同样算名称里的币种：
+//   账号由后面的来源（Sheet 名）确定时一并核对（与后一来源的币种不同、有多个、或不是该账号维护的币种即识别不出；
+//   内容各行须都是这个币种，见 findNameRecognitionContentConflict），不因换了来源丢掉（Codex 审查第 2 轮 P1 ⚠️ 资金口径）
 function recognizeBigAccountFromNameSources({
   nameSources, maintainedBigAccounts = [], currencyCodes = [], content = null, accountOnly = false
 } = {}) {
   const sources = nameSources && Array.isArray(nameSources.sources) ? nameSources.sources : [];
+  const skippedCurrencyTokens = new Set();
   for (const source of sources) {
     const result = recognizeBigAccountFromText({
       text: source && source.text,
@@ -430,10 +433,26 @@ function recognizeBigAccountFromNameSources({
       currencyCodes,
       accountOnly
     });
-    if (result.status === 'none') continue;
+    if (result.status === 'none') {
+      if (accountOnly) {
+        findNameCurrencyTokens(source && source.text, maintainedBigAccounts, currencyCodes).forEach((code) => skippedCurrencyTokens.add(code));
+      }
+      continue;
+    }
     if (result.status !== 'ok') return { ...result, source: source.kind };
+    let recognized = result;
+    if (accountOnly && skippedCurrencyTokens.size) {
+      const tokens = new Set(skippedCurrencyTokens);
+      if (result.nameCurrency) tokens.add(normalizeText(result.nameCurrency).toUpperCase());
+      if (tokens.size > 1) return { status: 'ambiguous', reason: 'multiple-currencies', source: source.kind };
+      const [token] = Array.from(tokens);
+      const nameCurrency = (Array.isArray(result.accountCurrencies) ? result.accountCurrencies : [])
+        .find((item) => normalizeText(item).toUpperCase() === token);
+      if (!nameCurrency) return { status: 'ambiguous', reason: 'currency-mismatch', source: source.kind };
+      recognized = { ...result, nameCurrency };
+    }
     const recorded = nameSources.content || null;
-    const conflict = findNameRecognitionContentConflict(result, content ? {
+    const conflict = findNameRecognitionContentConflict(recognized, content ? {
       ...content,
       unverifiable: Boolean(content.unverifiable || (recorded && recorded.unverifiable)),
       cells: (Array.isArray(content.cells) ? content.cells : []).concat(recorded && Array.isArray(recorded.cells) ? recorded.cells : []),
@@ -443,9 +462,18 @@ function recognizeBigAccountFromNameSources({
     } : null);
     return conflict
       ? { status: 'conflict', reason: conflict, source: source.kind }
-      : { ...result, source: source.kind };
+      : { ...recognized, source: source.kind };
   }
   return { status: 'none' };
+}
+
+// 名称文本里写的币种代码（币种映射表的代码与大账号维护的币种），用于没有账号的名称来源
+function findNameCurrencyTokens(text, maintainedBigAccounts = [], currencyCodes = []) {
+  const knownCodes = new Set((Array.isArray(currencyCodes) ? currencyCodes : [])
+    .concat(normalizeMaintainedBigAccounts(maintainedBigAccounts).map((option) => option.currency))
+    .map((code) => normalizeText(code).toUpperCase())
+    .filter((code) => code !== ''));
+  return findCurrencyTokens(text, knownCodes, []);
 }
 
 module.exports = {

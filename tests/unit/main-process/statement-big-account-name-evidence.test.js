@@ -580,9 +580,10 @@ test('币种取自账单内容：待选择上下文整批勾选才进只选账�
     [normalize, loadEvidenceBuilder(), buildAssignments, loadFunction(
       'createRowCurrencyFromContentMixedSelectionError',
       ['path', 'FileValidationError', 'ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD', 'isFilenameMappingMode', 'readTemplateAccountValuesForLog',
-        'database', 'maskAccountLikeTextForLog'],
+        'database', 'maskAccountsIgnoringSpacesForLog'],
       [path, FileValidationError, '币种取自账单内容', () => false, (template) => (template ? ['7654321'] : []),
-        { getTemplate: (templateId) => ({ id: templateId }) }, loadFunction('maskAccountLikeTextForLog', [], [])]
+        { getTemplate: (templateId) => ({ id: templateId }) },
+        loadFunction('maskAccountsIgnoringSpacesForLog', ['maskAccountLikeTextForLog'], [loadFunction('maskAccountLikeTextForLog', [], [])])]
     )]
   );
   const prepared = { previewOnly: true, statementSelectionSessionId: 'name-evidence-session' };

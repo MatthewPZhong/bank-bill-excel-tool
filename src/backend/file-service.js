@@ -2217,6 +2217,12 @@ function buildMappedRows({
         ? member.cellsByTarget.get(currencyTargetIndex)
         : null);
       const netString = sanitizeAmountValue(String(Math.abs(net)));
+      // 「币种取自账单内容」：组内有子行读不到币种（拆分行与底稿都为空）时不按其他子行的币种求净额，净额行的币种留空，
+      //   由生成前逐行核对按源行拦下（Codex 审查第 2 轮 P1 ⚠️ 资金口径：手续费子行没有币种时被计入收入子行的币种）
+      const memberCurrencyMissing = rowCurrencyFromContent && currencyTargetIndex >= 0 && groupRows.some((member) => (
+        normalizeCell(member.currency) === '' && normalizeCell(Array.isArray(member.rowArray) ? member.rowArray[currencyTargetIndex] : '') === ''
+      ));
+      if (memberCurrencyMissing) mergedRowArray[currencyTargetIndex] = '';
       if (creditTargetIndex >= 0) {
         mergedRowArray[creditTargetIndex] = net > 0 ? netString : '';
       }
@@ -2229,7 +2235,7 @@ function buildMappedRows({
         mergedGroupSeq: representative.mergedGroupSeq,
         isFeeBill: Boolean(representative.isFeeBill),
         feeFieldRawValues: representative.feeFieldRawValues,
-        currency: representative.currency,
+        currency: memberCurrencyMissing ? '' : representative.currency,
         creditAmount: net > 0 ? netString : '',
         debitAmount: net < 0 ? netString : '',
         // v3.2.28：组内任一子行做过「发生额存在负数」转换（各子行先转换再求净额）

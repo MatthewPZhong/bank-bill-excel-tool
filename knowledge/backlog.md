@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B306（P3 · 改进）「币种取自账单内容」保存时不核对拆分行的币种来源
+
+- **来源**：2026-12-15 `feat/statement-filename-account-row-currency` Codex 审查第 2 轮 P2（spec `changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md` §7）
+- **影响**：启用拆分 / 合并且未开字段值过滤时，保存校验不要求拆分行配置币种来源（与「原始账单仅有币种无账户号」的保存豁免同一口径）。没有可用的币种来源时各行币种为空，生成前逐行核对整批拦下，不会生成到错误币种，只是要到导入时才发现
+- **关闭条件**：保存时对拆分行的币种来源做与生成同口径的检查（两种模式一起改），或确认维持导入时拦下
+- **目标版本**：未定
+
 ### B305（P2 · 未做）「币种取自账单内容」未用真实原始账单与界面人工核对，模糊匹配与小写币种口径待用户确认
 
 - **来源**：2026-12-15 `feat/statement-filename-account-row-currency`（spec `changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md` §7）；编号跳过 `release/v3.2.30` 已用的 B297–B304，合入时如仍冲突按惯例改号

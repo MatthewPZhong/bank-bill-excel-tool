@@ -486,3 +486,27 @@ test('币种取自账单内容：账户映射把文件名里的网银账号换�
     nameSources, maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content: { ...content, currencies: ['USD', 'JPY'] }, accountOnly: true
   }), { status: 'conflict', reason: 'content-currency', source: 'file-name' });
 });
+
+// Codex 审查第 2 轮 P1 ⚠️ 资金口径：文件名没有账号、只写了币种（statement_USD），账号由 Sheet 名确定时文件名的币种照样核对
+test('币种取自账单内容：账号由后面的名称来源确定时，前面来源里写的币种同样作数', () => {
+  const sources = (fileName, sheetName) => ({ sources: [
+    { kind: 'file-name', text: fileName, bridgeHits: [] },
+    { kind: 'sheet-name', text: sheetName, bridgeHits: [] }
+  ] });
+  const content = (currencies) => ({ cells: [], numericCells: [], merchantIds: [], rowMerchantIds: [], extractedMerchantIds: [], currencies });
+  const recognize = (fileName, sheetName, currencies, options = { accountOnly: true }) => recognizeBigAccountFromNameSources({
+    nameSources: sources(fileName, sheetName), maintainedBigAccounts: [SINGLE, MULTI], currencyCodes: CODES, content: content(currencies), ...options
+  });
+  // 内容还有其他币种：冲突，不自动采用
+  assert.deepEqual(recognize('statement_USD', '7654321', ['USD', 'EUR']), { status: 'conflict', reason: 'content-currency', source: 'sheet-name' });
+  const agreeing = recognize('statement_USD', '7654321', ['USD', 'usd']);
+  assert.deepEqual([agreeing.status, agreeing.merchantId, agreeing.currency, agreeing.nameCurrency, agreeing.source], ['ok', '7654321', '', 'USD', 'sheet-name']);
+  // 两个来源写了不同币种、或写了多个币种：识别不出；写的币种该账号没有维护：识别不出
+  assert.deepEqual(recognize('statement_USD', '7654321_EUR', ['EUR']), { status: 'ambiguous', reason: 'multiple-currencies', source: 'sheet-name' });
+  assert.deepEqual(recognize('statement_USD_EUR', '7654321', ['USD']), { status: 'ambiguous', reason: 'multiple-currencies', source: 'sheet-name' });
+  assert.deepEqual(recognize('statement_JPY', '7654321', ['JPY']), { status: 'ambiguous', reason: 'currency-mismatch', source: 'sheet-name' });
+  // 文件名没有币种：照常只定账号
+  assert.equal(recognize('statement', '7654321', ['USD', 'EUR']).status, 'ok');
+  // 未勾选：原口径不变（多币种账号名称没有币种 → 识别不出）
+  assert.deepEqual(recognize('statement_USD', '7654321', ['USD'], {}), { status: 'ambiguous', reason: 'currency-missing', source: 'sheet-name' });
+});
