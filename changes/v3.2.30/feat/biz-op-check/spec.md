@@ -1,10 +1,10 @@
 # Spec — 业务OP校验（由下线的「业务OP数据核对」精简重做后重新上线）
 
-> status: apply（实现中）
+> status: 已合入 release/v3.2.30（Windows 与真实数据核对见 backlog B297）
 > owner: pzhong1212
 > created: 2026-12-15
 > updated: 2026-12-15
-> 目标版本：v3.2.30（暂定，发版时按 weekly-release 调整）
+> 目标版本：v3.2.30
 > 适用分支：`feat/biz-op-check`
 > 分支基线：正式标签 `v3.2.29`（`a855b3a1`）
 > 依据：2026-12-15 用户需求（对话）与决策；v3.2.7 口径与 17 组批准样例（`git show 71b7cc24^:tests/fixtures/biz-op-v327-acceptance-cases.json`、`…/biz-op-v327-net-flow-expected.json`）；v3.2.20 下线 spec `changes/v3.2.20/feat/retire-recon-modules/spec.md`

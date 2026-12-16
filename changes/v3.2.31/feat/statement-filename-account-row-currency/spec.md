@@ -1,6 +1,6 @@
 # Spec — 网银账单：币种取自账单内容（文件名定账号、多币种原始账单）
 
-> status: implemented（未提交；待真实数据核对，见 §7 与 backlog B305）
+> status: 已合入 release/v3.2.30（待真实数据核对，见 §7 与 backlog B305）
 > created: 2026-12-15
 > 目标版本：v3.2.30（2026-12-15 按用户要求合入 `release/v3.2.30`；本目录仍放在 `changes/v3.2.31/` 下，未搬移，避免代码与测试里的引用路径失效）
 > 适用分支：`feat/statement-filename-account-row-currency`
