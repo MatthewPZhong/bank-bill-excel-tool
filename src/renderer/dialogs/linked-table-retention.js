@@ -75,7 +75,7 @@
             </select>
           </label>
         </div>
-        <p class="archive-center-settings-note">按数据日期计算；软件空闲时自动删除过期行，删除后不可恢复。</p>
+        <p class="archive-center-settings-note notice-box" data-tone="warning">按数据日期计算；软件空闲时自动删除过期行，删除后不可恢复。</p>
       `;
       const tableSelect = container.querySelector('[data-role="linked-retention-table"]');
       const daysSelect = container.querySelector('[data-role="linked-retention-days"]');

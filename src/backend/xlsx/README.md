@@ -22,7 +22,7 @@
 
 模板文件表头读取（`main-process/template-resources/xlsx-header-reader.js`，v3.2.26 从已删的平盘导入逐字迁入）的 adaptive 由该文件常量显式传 64 MiB/8192，保留 preserveSstOnClose，strictClose=false；VCC workbook adaptive 64 MiB/8192、strictClose=false。它们未设置 cacheMaxBytes，不继承 rich 的严格关闭。
 
-VCC review plan 为 64 MiB/8192、64 MiB 字节缓存；workbook-import-plan、system-op-importer、dataset-writer、review-validator 四点为 64 MiB/8192，未提供 cacheMaxBytes；均由 rich 固定 strictClose=true。VCC 导入的三处读取（workbook-import-plan、system-op-importer、workbook-reader 的明细读取）另开 32 MiB 随机读缓存，数值集中在 `../vcc-financial-op/reader-budgets.js`。覆盖参数及 tempRoot 沿用各业务 adapter，精确配置合同见 [G4 Spec §4](../../../changes/v3.2.10/codex/v3.2.10-shared-xlsx-infrastructure/spec.md)。
+workbook-import-plan、system-op-importer、dataset-writer、review-validator 四点为 64 MiB/8192，未提供 cacheMaxBytes；均由 rich 固定 strictClose=true。VCC 导入的三处读取（workbook-import-plan、system-op-importer、workbook-reader 的明细读取）另开 32 MiB 随机读缓存，数值集中在 `../vcc-financial-op/reader-budgets.js`。覆盖参数及 tempRoot 沿用各业务 adapter，精确配置合同见 [G4 Spec §4](../../../changes/v3.2.10/codex/v3.2.10-shared-xlsx-infrastructure/spec.md)。
 
 未跨预算不创建 spill。需要 spill 时必须提供非空目录，目录以独占 mkdir 创建，文件以 wx+ 创建并保存 dev/inode；不能接管既存目录、符号链接或其他任务目录。close 先关句柄，再核对登记文件和目录身份，仅 unlink 自有文件、rmdir 空目录；不递归删除。preserveOnClose 和 strictClose 保持不同语义。严格关闭失败保留资源和错误；重复关闭仍返回原错误。rich close 缓存 Promise，按 SST → ZIP 尝试全部关闭并汇总失败，构建失败也沿原链收口。
 

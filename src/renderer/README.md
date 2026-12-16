@@ -26,6 +26,10 @@ VCC OP 每次实际 scan 前撤销旧保存资格，以独立扫描对象及跨�
 
 Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已确认的 Main 命令结果；后台成功恢复按钮/反馈，等待选择的结果只保存原 context，用户再次点击原按钮继续，不自动复活旧弹窗、不再发一次导入。未新增恢复 IPC 或猜测磁盘结果。
 
+## 提示框
+
+弹窗与设置页里成段的提示统一用 [styles-gemini-extra.css](../styles-gemini-extra.css) 末尾的「公用提示框」：`.notice-box` 默认浅蓝（说明），`data-tone="warning"` 浅黄（需留意），`error` / `success` 同形状换色，`is-inline` 为与开关同一行的紧凑版。间距由使用处自己写，不再单独写边框、底色或文字颜色；深色模式随语义变量切换。
+
 ## 弹窗入口与权限
 
 - 根创建窗口内唯一 [modal-host.js](modal-host.js) 与 [modal-bridge.js](modal-bridge.js)。host 独占 `#modalRoot` 栈、挂载/移除、owner、关闭资格、焦点与释放；业务不得清空 modalRoot 或直接移除 overlay。

@@ -293,6 +293,8 @@
         </div>
         <div class="vcc-fin-op-dialog-body">${bodyHtml}</div>
       `;
+        // 按钮栏固定在正文之外：正文单独滚动，按钮始终可见。
+        dialog.append(...dialog.querySelectorAll(':scope > .vcc-fin-op-dialog-body > .dialog-actions'));
         overlay.appendChild(dialog);
         if (typeof onDispose === 'function') scope.onDispose(onDispose);
         modal = { overlay, dialog, body: dialog.querySelector('.vcc-fin-op-dialog-body'),
@@ -329,7 +331,7 @@
       const actionGeneration = renderGeneration;
       if (!live(actionGeneration)) return null;
 
-      const modal = mountDialog({ title, className: 'vcc-fin-op-loading-dialog', bodyHtml: '<p>正在读取…</p>' });
+      const modal = mountDialog({ title, className: 'vcc-fin-op-loading-dialog', bodyHtml: '<p class="vcc-fin-op-message">正在读取…</p>' });
       if (!modal) return null;
       try {
         const value = await read();
@@ -433,23 +435,23 @@
         }).join('');
         const modal = mountDialog({
           title,
-          className: 'vcc-fin-op-import-month-dialog',
+          className: 'vcc-fin-op-compact-dialog',
           parent: null,
           initialFocusSelector: '[data-field="import-year"]',
           onClose: () => resolve(value),
           bodyHtml: `
-          <div class="monthly-balance-time-picker pending-import-month-picker biz-op-recon-date-picker vcc-fin-op-import-month-picker">
-            <select class="monthly-balance-year-select mapping-text-input biz-op-recon-date-year" data-field="import-year" aria-label="年份">
+          <div class="vcc-fin-op-month-fields">
+            <select class="vcc-fin-op-input vcc-fin-op-year-select" data-field="import-year" aria-label="年份">
               ${selectedYear ? '' : '<option value="" selected disabled>年份</option>'}
               ${yearOptions}
             </select>
-            <select class="monthly-balance-month-select mapping-text-input biz-op-recon-date-month" data-field="import-month" aria-label="月份">
+            <select class="vcc-fin-op-input vcc-fin-op-month-select" data-field="import-month" aria-label="月份">
               ${selectedMonth ? '' : '<option value="" selected disabled>月份</option>'}
               ${monthOptions}
             </select>
           </div>
           <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
-          <div class="dialog-actions center vcc-fin-op-import-month-actions">
+          <div class="dialog-actions right">
             <button class="primary-btn small" type="button" data-action="confirm">确定</button>
             <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
           </div>
@@ -492,9 +494,9 @@
           parent: null,
           onClose: () => resolve(value),
           bodyHtml: `
-          <select class="vcc-fin-op-input vcc-fin-op-run-month-input" data-field="month" aria-label="月份账期"${months.length === 0 ? ' disabled' : ''}>${options}</select>
+          <select class="vcc-fin-op-input vcc-fin-op-period-select" data-field="month" aria-label="月份账期"${months.length === 0 ? ' disabled' : ''}>${options}</select>
           <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
-          <div class="dialog-actions right vcc-fin-op-run-month-actions">
+          <div class="dialog-actions right">
             <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
             <button class="primary-btn small" type="button" data-action="confirm"${months.length === 0 ? ' disabled' : ''}>确定</button>
           </div>
@@ -590,14 +592,14 @@
     : ''}`).join('')}
           </div>
           ${source.status === 'unrecognized'
-    ? `<label><input type="checkbox" data-exclude-index="${index}">排除此说明页</label>`
+    ? `<label class="vcc-fin-op-confirm-check"><input type="checkbox" data-exclude-index="${index}">排除此说明页</label>`
     : source.status === 'ready'
       ? `<span class="vcc-fin-op-subject-from-file">${source.sourceType === 'channel' ? '主体按拒付明细自动回填' : '主体取自原表'}</span>` : ''}
         </div>
       `).join('');
         const modal = mountDialog({ title: '确认工作簿与业务 Sheet', className: 'vcc-fin-op-subject-dialog',
           onClose: () => resolve(result), bodyHtml: `
-          <p>${plan.physicalFiles.length} 个文件，${sources.length} 张 Sheet；隐藏业务 Sheet 也会导入。</p>
+          <p class="vcc-fin-op-summary-line">${plan.physicalFiles.length} 个文件，${sources.length} 张 Sheet；隐藏业务 Sheet 也会导入。</p>
           <div class="vcc-fin-op-file-list">${rows}</div>
           ${disputeSectionHtml(requirement)}
           <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
@@ -787,26 +789,18 @@
           bodyHtml: `
           <p class="vcc-fin-op-message" data-tone="warning">${escapeHtml(intro)}</p>
           <div class="vcc-fin-op-opening-scroll">${sections}</div>
-          <label class="vcc-fin-op-field vcc-fin-op-opening-note">
-            <span>核对说明</span>
-            <textarea class="vcc-fin-op-input vcc-fin-op-textarea" data-field="opening-note" rows="3" maxlength="500" placeholder="填写余额来源和核对结论"></textarea>
-          </label>
-          <label class="vcc-fin-op-confirm-check"><input type="checkbox" data-field="opening-confirm">已逐主体核对九币种期初余额，确认一次性初始化</label>
-          <p class="vcc-fin-op-field-error" data-role="error" hidden></p>
           <div class="dialog-actions right">
+            <p class="vcc-fin-op-field-error" data-role="error" role="alert" hidden></p>
             <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
-            <button class="primary-btn small" type="button" data-action="initialize" disabled>确认初始化</button>
+            <button class="primary-btn small" type="button" data-action="initialize">确认初始化</button>
           </div>
         `
         });
         if (!modal) return null;
-        const checkbox = modal.dialog.querySelector('[data-field="opening-confirm"]');
         const confirmButton = modal.dialog.querySelector('[data-action="initialize"]');
         const error = modal.dialog.querySelector('[data-role="error"]');
-        checkbox.addEventListener('change', () => { confirmButton.disabled = !checkbox.checked; });
         modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', modal.close);
         confirmButton.addEventListener('click', () => {
-          const note = modal.dialog.querySelector('[data-field="opening-note"]').value.trim();
           const entries = subjects.map((subject) => {
             const balances = {};
             for (const currency of CURRENCIES) {
@@ -817,13 +811,14 @@
             }
             return { subject, balances };
           });
-          const hasBlank = entries.some((entry) => CURRENCIES.some((currency) => entry.balances[currency] === ''));
-          if (hasBlank || !note) {
-            error.textContent = hasBlank ? '九个币种余额均需填写，零余额请填写 0' : '请填写核对说明';
+          const blankInput = [...modal.dialog.querySelectorAll('[data-opening-currency]')].find((input) => !input.value.trim());
+          if (blankInput) {
+            error.textContent = '九个币种余额均需填写，零余额请填写 0';
             error.hidden = false;
+            blankInput.focus();
             return;
           }
-          payload = { targetMonth: result.targetMonth, entries, note };
+          payload = { targetMonth: result.targetMonth, entries };
           modal.close({ status: 'submitted', value: payload });
         });
       });
@@ -907,13 +902,13 @@
           <td>${escapeHtml(row.cells[0].display)}</td><td>${escapeHtml(row.cells[1].display)}</td>
           <td><span>${escapeHtml(row.categoryMinor)}</span><small class="vcc-fin-op-source-label">${escapeHtml(row.sourceLabel)}</small>
             ${row.kind === 'adjustment' ? '<span class="vcc-fin-op-adjustment-badge">人工调整</span>' : ''}</td>
-          ${row.cells.slice(3).map((cell, index) => `<td class="${index === 10 ? 'vcc-fin-op-adjustment-reason' : 'number vcc-fin-op-stat-cell'}">${escapeHtml(cell.display)}</td>`).join('')}
+          ${row.cells.slice(3).map((cell, index) => `<td class="${index === 10 && cell.display !== '-' ? 'vcc-fin-op-adjustment-reason' : 'number vcc-fin-op-stat-cell'}">${escapeHtml(cell.display)}</td>`).join('')}
         </tr>`;
         }).join('');
         return `<section class="vcc-fin-op-result-section" data-subject="${escapeHtml(block.subject)}">
         <h3>${escapeHtml(block.subject)}</h3><div class="vcc-fin-op-table-wrap">
           <table class="vcc-fin-op-table vcc-fin-op-full-result-table"><thead><tr>
-            ${projection.headers.map((header, index) => `<th${index >= 3 && index <= 11 ? ` class="vcc-fin-op-stat-heading ${block.balanced[index - 3] ? 'balanced' : 'unbalanced'}"` : index === 12 ? ' class="vcc-fin-op-stat-heading"' : ''}>${escapeHtml(header)}</th>`).join('')}
+            ${projection.headers.map((header, index) => `<th${index >= 3 && index <= 11 ? ` class="vcc-fin-op-stat-heading ${block.balanced[index - 3] ? 'balanced' : 'unbalanced'}"` : index >= 12 ? ' class="vcc-fin-op-stat-heading"' : ''}>${escapeHtml(header)}</th>`).join('')}
           </tr></thead><tbody>${body}</tbody></table>
         </div></section>`;
       }).join('');
@@ -1403,7 +1398,7 @@
           }
           if (!operationCancellable) return;
           setReviewCancellable(false);
-          setReviewState('正在取消操作并清理临时文件…', 'warning');
+          setReviewState('正在取消操作并清理临时文件…');
           try {
             await api.cancelTask();
             if (!live(actionGeneration)) { needsRefresh = true; return null; }
@@ -1421,11 +1416,11 @@
           if (exportReviewBtn.disabled || runStatusOf(currentResult) !== 'calculated') return;
           setReviewLocked(true);
           setReviewState('请选择待确认表的保存位置。', 'neutral');
-          const labels = { 'preparing-result': '准备结果', 'extracting-sources': '提取原表', writing: '写入', validating: '校验', publishing: '保存' };
+          const labels = { 'preparing-result': '准备结果', writing: '写入', validating: '校验', publishing: '保存' };
           const stopProgress = modal.onDispose(api.onOperationProgress?.((progress) => {
             if (progress?.action !== 'export-review') return;
             setReviewCancellable(progress.cancellable === true);
-            setReviewState(`正在${labels[progress.phase] || '导出待确认表'}…`, 'warning');
+            setReviewState(`正在${labels[progress.phase] || '导出待确认表'}…`);
           }));
           try {
             if (typeof api.exportReviewTable !== 'function') throw new Error('当前环境不支持待确认表导出');
@@ -1456,7 +1451,7 @@
 
           if (modifyBtn.disabled || runStatusOf(currentResult) !== 'calculated') return;
           setReviewLocked(true);
-          setReviewState('正在读取当前 run 的可调整坐标…', 'warning');
+          setReviewState('正在读取当前 run 的可调整坐标…');
           try {
             const adjustmentOutcome = await requestRunAdjustment(currentResult);
             if (!live(actionGeneration)) { needsRefresh = true; return null; }
@@ -1511,12 +1506,12 @@
 
           if (archiveBtn.disabled || runStatusOf(currentResult) !== 'calculated') return;
           setReviewLocked(true);
-          setReviewState('正在按当前结果版本重新核对并归档…', 'warning');
+          setReviewState('正在按当前结果版本重新核对并归档…');
           const stopProgress = modal.onDispose(typeof api.onOperationProgress === 'function'
             ? api.onOperationProgress((progress) => {
               if (!progress || progress.action !== 'archive') return;
               setReviewCancellable(progress.cancellable === true);
-              setReviewState(resultOperationProgressMessage(progress), 'warning');
+              setReviewState(resultOperationProgressMessage(progress));
             })
             : null);
           try {
@@ -1848,16 +1843,16 @@
       let operationCancellable = false;
       const modal = mountDialog({
         title: actionLabel === '导出' ? '请选择要导出的月份' : '请选择月份',
-        className: `vcc-fin-op-archive-picker-dialog${presentation === 'result-export' ? ' vcc-fin-op-archive-picker-dialog--export' : ''}`,
+        className: 'vcc-fin-op-archive-picker-dialog',
         initialFocusSelector: '[data-field="archive-year"]',
         canClose: () => !executing,
         bodyHtml: `
-        <div class="vcc-fin-op-archive-picker-fields">
+        <div class="vcc-fin-op-month-fields">
           <span>月份</span>
-          <select class="vcc-fin-op-input" data-field="archive-year" aria-label="年份">
+          <select class="vcc-fin-op-input vcc-fin-op-year-select" data-field="archive-year" aria-label="年份">
             ${years.map((year) => `<option value="${escapeHtml(year)}">${escapeHtml(year)}年</option>`).join('')}
           </select>
-          <select class="vcc-fin-op-input" data-field="archive-month" aria-label="月份"></select>
+          <select class="vcc-fin-op-input vcc-fin-op-month-select" data-field="archive-month" aria-label="月份"></select>
         </div>
         <p class="vcc-fin-op-delete-state" data-role="archive-picker-state" data-tone="neutral"></p>
         ${confirmationLabel || typeof previewConfirmation === 'function' ? `
@@ -1997,7 +1992,7 @@
               ? `${entry.targetMonth} 已归档，可${actionLabel}`
               : `${entry.targetMonth} 可解归档；基础结果和调整记录将保留，每个结果行的每个币种可再调整一次。`
           );
-          const tone = result.tone || (Object.hasOwn(result, 'canExecute') ? 'success' : 'warning');
+          const tone = result.tone || (Object.hasOwn(result, 'canExecute') ? 'success' : 'neutral');
           const phase = Object.hasOwn(result, 'canExecute') && tone === 'success' ? 'ready' : 'feedback';
           setPickerState(successMessage, tone, phase);
           applyPreviewConfirmation(result);
@@ -2095,7 +2090,7 @@
         }
         if (!operationCancellable) return;
         setOperationCancellable(false);
-        setPickerState(`正在取消${actionLabel}…`, 'warning');
+        setPickerState(`正在取消${actionLabel}…`);
         try {
           await api.cancelTask();
           if (!live(actionGeneration)) { needsRefresh = true; return null; }
@@ -2114,7 +2109,7 @@
         executing = true;
         operationCancellable = false;
         setExecutionLocked(true);
-        setPickerState(runningText, 'warning');
+        setPickerState(runningText);
         const execution = await runArchivedPickerExecution({
           entry,
           preview: latestPreview,
@@ -2408,7 +2403,7 @@
             <tr>
               <td>${escapeHtml(row.tableName)}</td>
               <td><span class="vcc-fin-op-state" data-state="${escapeHtml(row.dataStatus)}">${escapeHtml(row.dataStatusText)}</span></td>
-              <td>${escapeHtml(formatDateTime(row.generatedAt || row.createdAt || row.archivedAt))}</td>
+              <td class="vcc-fin-op-nowrap">${escapeHtml(formatDateTime(row.generatedAt || row.createdAt || row.archivedAt))}</td>
             </tr>
           `).join('')}</tbody>
         </table>
@@ -2429,7 +2424,7 @@
               <td>${escapeHtml(row.tableName)}</td>
               <td><span class="vcc-fin-op-state" data-state="${escapeHtml(row.dataStatus)}">${escapeHtml(row.dataStatusText)}</span></td>
               <td>${escapeHtml(row.resultRevision == null ? '0' : row.resultRevision)}</td>
-              <td>${escapeHtml(formatDateTime(row.updatedAt || row.archivedAt || row.createdAt))}</td>
+              <td class="vcc-fin-op-nowrap">${escapeHtml(formatDateTime(row.updatedAt || row.archivedAt || row.createdAt))}</td>
               <td><button class="vcc-fin-op-link-btn" type="button" data-result-run-id="${escapeHtml(row.runId)}">查看结果</button></td>
             </tr>
           `).join('')}</tbody>
@@ -2441,8 +2436,8 @@
     function rawRecordsTable(records) {
       if (!records.length) return '<div class="vcc-fin-op-empty">当前账期暂无导入记录</div>';
       return `
-      <div class="vcc-fin-op-table-wrap vcc-fin-op-record-table-wrap">
-        <table class="vcc-fin-op-table">
+      <div class="vcc-fin-op-table-wrap">
+        <table class="vcc-fin-op-table vcc-fin-op-record-table">
           <thead>
             <tr><th>账期</th><th>导入批次</th><th>原表类型</th><th>来源文件</th><th>导入时间</th><th>导入状态</th><th>操作</th></tr>
           </thead>
@@ -2451,11 +2446,11 @@
     const canExportAnomalies = Number(record.anomalyCount) > 0;
     return `
               <tr>
-                <td>${escapeHtml(record.targetMonth)}</td>
-                <td title="${escapeHtml(record.batchId || '')}">${escapeHtml(batchDisplay)}</td>
+                <td class="vcc-fin-op-nowrap">${escapeHtml(record.targetMonth)}</td>
+                <td class="vcc-fin-op-nowrap" title="${escapeHtml(record.batchId || '')}">${escapeHtml(batchDisplay)}</td>
                 <td>${escapeHtml(record.sourceLabel)}</td>
                 <td title="${escapeHtml((record.sourceFiles || []).join('\n'))}">${escapeHtml(record.sourceFileDisplay || '-')}</td>
-                <td>${escapeHtml(formatDateTime(record.finishedAt || record.startedAt))}</td>
+                <td class="vcc-fin-op-nowrap">${escapeHtml(formatDateTime(record.finishedAt || record.startedAt))}</td>
                 <td>
                   <span class="vcc-fin-op-state" data-state="${statusTone(record.status)}">${escapeHtml(record.statusText)}</span>
                 </td>
@@ -2651,7 +2646,7 @@
         }
         if (!operationCancellable) return;
         setDeleteCancellable(false);
-        setDeleteState('正在取消删除…', 'warning');
+        setDeleteState('正在取消删除…');
         try {
           await api.cancelTask();
           if (!live(actionGeneration)) { needsRefresh = true; return null; }
@@ -2677,14 +2672,14 @@
         closeButton.disabled = true;
         targetSelect.disabled = true;
         monthSelect.disabled = true;
-        setDeleteState('正在删除数据…', 'warning');
+        setDeleteState('正在删除数据…');
         const targetLabel = latestPreview.targetLabel || DELETE_TARGET_LABELS[targetType] || targetType;
         setStatus(`正在删除 ${targetMonth} ${targetLabel}…`, 'info');
         const stopProgress = modal.onDispose(typeof api.onOperationProgress === 'function'
           ? api.onOperationProgress((progress) => {
             if (!progress || progress.action !== 'delete') return;
             setDeleteCancellable(progress.cancellable === true);
-            setDeleteState(resultOperationProgressMessage(progress), 'warning');
+            setDeleteState(resultOperationProgressMessage(progress));
           })
           : () => {});
         let result;
@@ -2890,7 +2885,7 @@
         closeButton.disabled = true;
         monthSelect.disabled = true;
         targetSelect.disabled = true;
-        setExportState('正在导出数据…', 'warning');
+        setExportState('正在导出数据…');
         setStatus(`正在导出 ${targetMonth} 数据…`, 'info');
         try {
           const result = await api.exportDataset({ targetMonth, sourceType, targetKind });
@@ -2960,30 +2955,28 @@
         initialFocusSelector: '[data-field="manager-month"]:not(:disabled)',
         onDispose: clearManagerSkeletonTimer,
         bodyHtml: `
-        <div class="vcc-fin-op-manager-shell">
-          <div class="position-manager-layout vcc-fin-op-manager-layout">
-            <nav class="position-manager-nav vcc-fin-op-manager-nav" aria-label="数据分类">
-              <button class="position-nav-item" type="button" data-section="results">结果表</button>
-              <button class="position-nav-item" type="button" data-section="checks">校验表</button>
-              <button class="position-nav-item" type="button" data-section="raw">校验原表</button>
-            </nav>
-            <section class="position-manager-pane vcc-fin-op-manager-pane">
-              <div class="vcc-fin-op-manager-toolbar">
-                <h3 data-role="manager-title">${escapeHtml(titles[managerState.section])}</h3>
-                <label><span>月份账期</span><select class="vcc-fin-op-input" data-field="manager-month" disabled><option value="">正在读取…</option></select></label>
-              </div>
-              <div class="vcc-fin-op-manager-content" data-role="manager-content" aria-busy="true"></div>
-            </section>
+        <div class="position-manager-layout vcc-fin-op-manager-layout">
+          <nav class="position-manager-nav vcc-fin-op-manager-nav" aria-label="数据分类">
+            <button class="position-nav-item" type="button" data-section="results">结果表</button>
+            <button class="position-nav-item" type="button" data-section="checks">校验表</button>
+            <button class="position-nav-item" type="button" data-section="raw">校验原表</button>
+          </nav>
+          <section class="position-manager-pane vcc-fin-op-manager-pane">
+            <div class="vcc-fin-op-manager-toolbar">
+              <h3 data-role="manager-title">${escapeHtml(titles[managerState.section])}</h3>
+              <label><span>月份账期</span><select class="vcc-fin-op-input vcc-fin-op-period-select" data-field="manager-month" disabled><option value="">正在读取…</option></select></label>
+            </div>
+            <div class="vcc-fin-op-manager-content" data-role="manager-content" aria-busy="true"></div>
+          </section>
+        </div>
+        <div class="dialog-actions split vcc-fin-op-manager-footer">
+          <div class="vcc-fin-op-manager-footer-left">
+            <button class="secondary-btn small is-loading" type="button" data-action="unarchive" disabled title="正在读取已归档结果">正在读取归档…</button>
           </div>
-          <div class="dialog-actions split vcc-fin-op-manager-footer">
-            <div class="vcc-fin-op-manager-footer-left">
-              <button class="secondary-btn small is-loading" type="button" data-action="unarchive" disabled title="正在读取已归档结果">正在读取归档…</button>
-            </div>
-            <div class="vcc-fin-op-manager-footer-right">
-              <button class="secondary-btn small" type="button" data-action="delete-dataset" disabled>删除</button>
-              <button class="secondary-btn small" type="button" data-action="export-dataset" disabled>导出</button>
-              <button class="secondary-btn small" type="button" data-action="return">返回</button>
-            </div>
+          <div class="vcc-fin-op-manager-footer-right">
+            <button class="secondary-btn small" type="button" data-action="delete-dataset" disabled>删除</button>
+            <button class="secondary-btn small" type="button" data-action="export-dataset" disabled>导出</button>
+            <button class="secondary-btn small" type="button" data-action="return">返回</button>
           </div>
         </div>
       `
@@ -3156,7 +3149,7 @@
           if (!live(actionGeneration)) { needsRefresh = true; return null; }
 
           if (modal.handle.isOpen() && currentVersion === renderVersion) {
-            content.innerHTML = `<div class="vcc-fin-op-empty">${escapeHtml(error.message || String(error))}</div>`;
+            content.innerHTML = `<div class="vcc-fin-op-manager-load-error"><p>${escapeHtml(error.message || String(error))}</p></div>`;
             content.setAttribute('aria-busy', 'false');
           }
         }
@@ -3806,7 +3799,7 @@
         return waitForArchivedPickerPreview(modal, {
           expectedYear: '2026',
           expectedMonth: '2026-06',
-          expectedConfirmDisabled: true,
+          expectedConfirmDisabled: false,
           stateMessageIncludes: '可解归档'
         });
       },

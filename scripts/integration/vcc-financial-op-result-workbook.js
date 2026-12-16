@@ -103,7 +103,7 @@ async function run() {
       assert.equal(result.layout, 'subject-sheets-v1'); assert.equal(result.ownedGenerationDirectory, undefined);
       assert.equal(prepared.vccOutputPublicationTaskIds.length, 1);
       assert.equal(handoffCalls, 1); assert.equal(ackCalls, 0);
-      assert.equal(governor.snapshot().available.memoryBytes, RESULT_EXPORT_RESOURCES.memoryBytes);
+      assert.equal(governor.snapshot().activeLeases.length, 0);
     });
     const book = new ExcelJS.Workbook(); await book.xlsx.readFile(targetPath);
     check('真实工作簿包含全部主体主表、Pending 及独立调整引用', () => {

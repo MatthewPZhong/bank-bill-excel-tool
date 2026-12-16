@@ -42,7 +42,7 @@
             <div class="app-update-settings-row">
               <span class="app-update-settings-label" id="launchAtLoginLabel">开机自启动</span>
               <span class="general-settings-control">
-                <span class="general-settings-note" data-role="launch-at-login-note" hidden></span>
+                <span class="general-settings-note notice-box is-inline" data-tone="warning" data-role="launch-at-login-note" hidden></span>
                 <label class="app-update-toggle">
                   <input type="checkbox" data-role="launch-at-login" aria-labelledby="launchAtLoginLabel" disabled />
                 </label>

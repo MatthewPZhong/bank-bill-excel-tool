@@ -868,8 +868,8 @@ function initializeOpeningBalances({
 }) {
   const normalizedMonth = normalizeYearMonth(targetMonth);
   if (!normalizedMonth) throw new Error(`期初财务OP账期格式无效：${targetMonth}`);
+  // v3.2.30 起界面不再填写核对说明，未提供时存空字符串；已保存的旧说明保留。
   const normalizedNote = String(note == null ? '' : note).trim();
-  if (!normalizedNote) throw new Error('期初财务OP核对说明不能为空');
   if (normalizedNote.length > 500) throw new Error('期初财务OP核对说明不能超过 500 个字符');
   const normalizedEntries = normalizeOpeningEntries(entries);
 

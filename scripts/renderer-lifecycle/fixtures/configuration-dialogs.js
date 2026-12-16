@@ -442,6 +442,19 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='save').map(call=>call.args[0])`), [{channelId:7}]);
   });
+  // v3.2.30 公用提示框：提醒为圆角浅底 + 正文色文字，左右与弹窗正文对齐，不再是左竖条。
+  await test('账户映射冲突提醒用公用提示框（浅色、深色）', async () => {
+    for (const theme of ['light', 'dark']) {
+      await setup({ theme });
+      await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A'),conflictCount:2})).handle;void 0;`);
+      await layout.settle();
+      assert.deepEqual(await js(`(()=>{const box=cfg.top().querySelector('[data-role="conflict-notice"]'),style=getComputedStyle(box),icon=getComputedStyle(box,'::before'),
+        probe=document.createElement('i');probe.style.cssText='color:var(--warning);background:var(--warning-soft);outline-color:var(--text)';box.after(probe);const expected=getComputedStyle(probe);
+        const result={background:style.backgroundColor===expected.backgroundColor,text:style.color===expected.outlineColor,icon:icon.backgroundColor===expected.color&&icon.width==='16px',
+          rounded:parseFloat(style.borderTopLeftRadius)>=12,bar:style.borderLeftWidth,inset:box.offsetLeft>=24};probe.remove();return result})()`),
+      {background:true,text:true,icon:true,rounded:true,bar:'0px',inset:true}, theme);
+    }
+  });
   await test('渠道账户映射冲突：全部选定才能确认，确认按渠道提交选中的候选', async () => {
     await setup();
     await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createChannelAccountMappingConflictDialog({channels:[{channelId:7,channelName:'渠道 A',conflicts:[
@@ -615,25 +628,25 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         date: visible('.manual-balance-date-input'), amount: visible('.manual-balance-amount-input'), done: visible('[data-action="done"]') };
     })()`);
     assert.deepEqual(geometry, { fits: true, contextScrolls: true, cardScrolls: false, date: true, amount: true, done: true });
-    // v3.2.18：说明与「第 X 个账号」同为 14px；每句一行；金额为正文色（与进度行同色），其余文字保持提示棕色。
+    // v3.2.18：说明与「第 X 个账号」同为 14px；每句一行。v3.2.30：提示框内全部为正文色，金额加粗区分。
     const styleJs = `(() => { const card=cfg.top().querySelector('.manual-balance-card'), cs=(selector)=>getComputedStyle(card.querySelector(selector));
       const progress=cs('.manual-balance-progress'), warning=cs('.manual-balance-seed-mismatch'), line=cs('.manual-balance-seed-mismatch-line'), amount=cs('.manual-balance-seed-mismatch-amount');
       return { progressSize: progress.fontSize, warningSize: warning.fontSize, lineDisplay: line.display,
-        amountIsText: amount.color===progress.color, lineIsWarning: line.color===warning.color && line.color!==progress.color }; })()`;
+        allText: [warning,line,amount].every((item)=>item.color===progress.color), amountBold: Number(amount.fontWeight)>Number(line.fontWeight), boxed: warning.backgroundColor!==cs('.manual-balance-context').backgroundColor }; })()`;
     const style = await js(styleJs);
-    assert.deepEqual(style, { progressSize: '14px', warningSize: '14px', lineDisplay: 'block', amountIsText: true, lineIsWarning: true });
+    assert.deepEqual(style, { progressSize: '14px', warningSize: '14px', lineDisplay: 'block', allText: true, amountBold: true, boxed: true });
     await layout.evidence('manual-balance-seed-mismatch-150', { geometry, style });
     await js(`cfg.next.seed={status:'success',message:'余额账单可导出'};void 0;`);
     await layout.click('.manual-balance-card [data-action="done"]'); await tick();
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='seed').map(call=>call.args[0])`), [{billDate:'2026-10-27',endBalance:'2000000.11',merchantId:'M001',currency:'SGD',templateName:'模板 A'}]);
 
-    // 100% 浅色 / 深色：深色模式下金额随正文色变浅，仍与提示文字区分。
+    // 100% 浅色 / 深色：深色模式下文字随正文色变浅，金额仍靠加粗区分。
     for (const theme of ['light', 'dark']) {
       await setup({ theme });
       await js(`${SEED_MISMATCH_GAP_JS}cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createManualBalanceSeedDialog(cfg.seedMismatchGapPrompt)).handle;void 0;`);
       await layout.settle();
       const themeStyle = await js(styleJs);
-      assert.deepEqual(themeStyle, { progressSize: '14px', warningSize: '14px', lineDisplay: 'block', amountIsText: true, lineIsWarning: true }, theme);
+      assert.deepEqual(themeStyle, { progressSize: '14px', warningSize: '14px', lineDisplay: 'block', allText: true, amountBold: true, boxed: true }, theme);
       await layout.evidence(`manual-balance-seed-mismatch-${theme}`, { style: themeStyle });
     }
   });

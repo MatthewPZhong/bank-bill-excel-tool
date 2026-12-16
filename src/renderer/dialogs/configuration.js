@@ -1134,7 +1134,7 @@
         <div class="manual-balance-view manual-balance-confirm-view" data-view="confirm" hidden>
           <div class="balance-gap-body manual-balance-confirm-body">
             <p class="manual-balance-confirm-summary" data-role="confirm-summary"></p>
-            <p class="balance-gap-detail">余额按人工补录的原值保存（不含余额附加值）。标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
+            <p class="notice-box">余额按人工补录的原值保存（不含余额附加值）。标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
             <div class="table-wrapper manual-balance-confirm-table-wrap">
               <table class="data-table manual-balance-confirm-table">
                 <thead>
@@ -4362,7 +4362,7 @@
       const identical = Boolean(diff.identical);
       const affectedHtml = affected.length
         ? `<ul class="template-header-update-mappings">${affected.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>
-          <div class="template-header-update-note">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
+          <div class="template-header-update-note notice-box" data-tone="warning">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
         : '<span class="template-header-update-none">无</span>';
       dialog.innerHTML = `
         <div class="dialog-header">
@@ -4371,7 +4371,7 @@
         </div>
         <div class="template-header-update-body">
           <div class="template-header-update-source">模板「${escapeHtml(preview.templateName || '')}」← 文件「${escapeHtml(preview.sourceFileName || '')}」</div>
-          ${identical ? '<div class="template-header-update-identical">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
+          ${identical ? '<div class="template-header-update-identical notice-box">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
           <div class="template-header-update-row" data-role="added">
             <span class="template-header-update-label">新增字段（${added.length}）</span>
             ${headerChipsHtml(added, 'is-added', '+')}
@@ -4388,7 +4388,7 @@
             <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
-          <div class="template-header-update-note">更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。</div>
+          <div class="template-header-update-note notice-box">更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。</div>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
@@ -7664,7 +7664,7 @@
               <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
               <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}</span>
             </label>
-            <div class="single-date-filter-hint">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
+            <div class="single-date-filter-hint notice-box">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
           </div>` : ''}
         </div>
         <div class="dialog-actions right">
@@ -7822,7 +7822,7 @@
               )).join('')}
             </select>
           </div>
-          <ul class="date-format-hint" data-role="date-format-hint">
+          <ul class="date-format-hint notice-box" data-role="date-format-hint">
             ${TEMPLATE_DATE_FORMAT_HINTS.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
           </ul>
         </div>
@@ -9607,7 +9607,7 @@
           </div>
           <button class="icon-close" type="button">×</button>
         </div>
-        <div class="account-mapping-conflict-notice" data-role="conflict-notice" hidden>
+        <div class="account-mapping-conflict-notice notice-box" data-tone="warning" data-role="conflict-notice" hidden>
           <span data-role="conflict-text"></span>
           <button class="text-action" type="button" data-action="resolve-conflicts">处理冲突</button>
         </div>

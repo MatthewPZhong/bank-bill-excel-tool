@@ -1,7 +1,6 @@
 'use strict';
 const path = require('node:path');
 const sax = require('sax');
-const { DatabaseSync } = require('node:sqlite');
 const { openRichWorkbook } = require('../backend/xlsx/rich-workbook');
 const { openZipWithEntries } = require('../backend/xlsx/zip-reader');
 const { decodeExcelStXstring } = require('../backend/xlsx/excel-text');
@@ -9,9 +8,9 @@ const { decimalComparable } = require('../backend/xlsx/number-date');
 const { hashClosedFile } = require('./vcc-financial-op-output/file-evidence');
 const { normalizeStaticStyle, stableSignature, resolveColorSpec } = require('../backend/xlsx/style-registry');
 const { loadResultTemplateContract, RESULT_TEMPLATE_FILE_NAME } = require('../backend/vcc-financial-op/result-template-contract');
-const { getMeta, pageRows, safePoint } = require('../backend/vcc-financial-op/review-export-plan');
-const { outputProjectionCells, expectedDefinedNames, noteForPage } = require('./vcc-financial-op-review-writer');
-const { framedDigest, comparableCell, textCell, reviewError } = require('../backend/vcc-financial-op/review-export-contract');
+const { readReviewManifest, safePoint } = require('../backend/vcc-financial-op/review-export-plan');
+const { outputProjectionCells, expectedDefinedNames } = require('./vcc-financial-op-review-writer');
+const { reviewError } = require('../backend/vcc-financial-op/review-export-contract');
 
 const failure = (message) => reviewError('vcc-review-validation-failed', message);
 function normalizedTemplateStyle(style) {
@@ -80,7 +79,7 @@ function expandLineage(value) {
     return Array.from({ length: last - first + 1 }, (_, index) => `待确认表!M${first + index}`);
   });
 }
-async function validateMetadata(filePath, sheets, projection, provenance, pages, signal) {
+async function validateMetadata(filePath, sheet, projection, provenance, signal) {
   const opened = await openZipWithEntries(path.basename(filePath), filePath, { rejectDuplicateEntries: true });
   try {
     const names = []; let currentName = null;
@@ -101,43 +100,39 @@ async function validateMetadata(filePath, sheets, projection, provenance, pages,
       }
     }
     if (printAreas !== 1 || expectedNames.size) throw failure('打印范围或调整血缘引用缺失');
-    const commentsUsed = new Set();
-    for (let index = 0; index < sheets.length; index += 1) {
-      const sheet = sheets[index]; const merges = [];
-      await xml(opened, sheet.entryPath, { open(name, a) {
-        if (name === 'mergeCell') merges.push(a.ref);
-        if (['f', 'hyperlink', 'externalLink'].includes(name)) throw failure(`${sheet.name} 包含非预期公式或链接`);
-      } }, signal);
-      const expectedMerges = index === 0 ? projection.rows.filter((r) => ['title', 'summary'].includes(r.kind)).map((r) =>
-        r.kind === 'title' ? `A${r.rowNumber}:N${r.rowNumber}` : `B${r.rowNumber}:C${r.rowNumber}`) : [];
-      if (JSON.stringify(merges.sort()) !== JSON.stringify(expectedMerges.sort())) throw failure(`${sheet.name} 合并区域不符`);
-      const relPath = path.posix.join(path.posix.dirname(sheet.entryPath), '_rels', `${path.posix.basename(sheet.entryPath)}.rels`);
-      let commentPath = null;
-      await xml(opened, relPath, { open(name, a) {
-        if (name !== 'Relationship') return;
-        if (a.TargetMode === 'External' || /(?:hyperlink|externalLink)/i.test(a.Type || '')) throw failure('工作簿包含非预期外链');
-        if (a.Type?.endsWith('/comments')) {
-          if (commentPath) throw failure('批注关系重复');
-          commentPath = path.posix.normalize(path.posix.join(path.posix.dirname(sheet.entryPath), a.Target));
-        }
-      } }, signal, 1024 * 1024);
-      if (!commentPath || commentsUsed.has(commentPath)) throw failure('版本/附页批注缺失或被错误共享');
-      commentsUsed.add(commentPath);
-      const comments = []; let current = null, collecting = false;
-      await xml(opened, commentPath, { open(name, a) {
-        if (name === 'comment') current = { ref: a.ref, text: '' };
-        if (name === 't' && current) collecting = true;
-      }, text(value) { if (current && collecting) current.text += value; }, close(name) {
-        if (name === 't') collecting = false;
-        if (name === 'comment') { comments.push(current); current = null; }
-      } }, signal, 16 * 1024 * 1024);
-      const wanted = index === 0 ? `VCC Review Export\n${JSON.stringify(provenance)}` : noteForPage(pages[index - 1], JSON.parse(pages[index - 1].descriptor));
-      if (comments.length !== 1 || comments[0].ref !== 'A1' || decodeExcelStXstring(comments[0].text) !== wanted) throw failure(`${sheet.name} 批注与冻结版本不符`);
-    }
+    const merges = [];
+    await xml(opened, sheet.entryPath, { open(name, a) {
+      if (name === 'mergeCell') merges.push(a.ref);
+      if (['f', 'hyperlink', 'externalLink'].includes(name)) throw failure(`${sheet.name} 包含非预期公式或链接`);
+    } }, signal);
+    const expectedMerges = projection.rows.filter((r) => ['title', 'summary'].includes(r.kind)).map((r) =>
+      r.kind === 'title' ? `A${r.rowNumber}:N${r.rowNumber}` : `B${r.rowNumber}:C${r.rowNumber}`);
+    if (JSON.stringify(merges.sort()) !== JSON.stringify(expectedMerges.sort())) throw failure(`${sheet.name} 合并区域不符`);
+    const relPath = path.posix.join(path.posix.dirname(sheet.entryPath), '_rels', `${path.posix.basename(sheet.entryPath)}.rels`);
+    let commentPath = null;
+    await xml(opened, relPath, { open(name, a) {
+      if (name !== 'Relationship') return;
+      if (a.TargetMode === 'External' || /(?:hyperlink|externalLink)/i.test(a.Type || '')) throw failure('工作簿包含非预期外链');
+      if (a.Type?.endsWith('/comments')) {
+        if (commentPath) throw failure('批注关系重复');
+        commentPath = path.posix.normalize(path.posix.join(path.posix.dirname(sheet.entryPath), a.Target));
+      }
+    } }, signal, 1024 * 1024);
+    if (!commentPath) throw failure('版本批注缺失');
+    const comments = []; let current = null, collecting = false;
+    await xml(opened, commentPath, { open(name, a) {
+      if (name === 'comment') current = { ref: a.ref, text: '' };
+      if (name === 't' && current) collecting = true;
+    }, text(value) { if (current && collecting) current.text += value; }, close(name) {
+      if (name === 't') collecting = false;
+      if (name === 'comment') { comments.push(current); current = null; }
+    } }, signal, 16 * 1024 * 1024);
+    const wanted = `VCC Review Export\n${JSON.stringify(provenance)}`;
+    if (comments.length !== 1 || comments[0].ref !== 'A1' || decodeExcelStXstring(comments[0].text) !== wanted) throw failure(`${sheet.name} 批注与冻结版本不符`);
     for (const name of opened.entries.keys()) {
-      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name) && !sheets.some((sheet) => sheet.entryPath === name)) throw failure('工作簿存在未声明数据 Sheet');
+      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name) && name !== sheet.entryPath) throw failure('工作簿存在未声明数据 Sheet');
       if (/^xl\/(?:externalLinks|embeddings|vba)/i.test(name)) throw failure('工作簿存在非预期外部内容');
-      if (/^xl\/comments[^/]*\.xml$/i.test(name) && !commentsUsed.has(name)) throw failure('工作簿存在未声明批注');
+      if (/^xl\/comments[^/]*\.xml$/i.test(name) && name !== commentPath) throw failure('工作簿存在未声明批注');
       if (name.endsWith('.rels') && !/^xl\/worksheets\/_rels\//.test(name)) {
         await xml(opened, name, { open(tag, a) { if (tag === 'Relationship' && a.TargetMode === 'External') throw failure('工作簿存在外部关系'); } }, signal, 16 * 1024 * 1024);
       }
@@ -147,14 +142,11 @@ async function validateMetadata(filePath, sheets, projection, provenance, pages,
 
 async function validateReviewWorkbook({ filePath, manifestPath, assetsDir = path.resolve(__dirname, '../../assets'), signal, onProgress }) {
   const template = await loadResultTemplateContract({ templatePath: path.join(assetsDir, 'VCC财务OP校验', RESULT_TEMPLATE_FILE_NAME) });
-  const db = new DatabaseSync(manifestPath, { readOnly: true }); let workbook;
+  const { projection, provenance } = readReviewManifest(manifestPath); let workbook;
   try {
-    const projection = getMeta(db, 'projection'), provenance = getMeta(db, 'provenance');
-    const pages = db.prepare('SELECT p.*,g.descriptor,a.content_digest FROM pages p JOIN groups g USING(group_key) JOIN page_actual a ON a.page_id=p.id ORDER BY p.id').all();
     workbook = await openRichWorkbook(filePath, { memoryBudgetBytes: 64 * 1024 * 1024, lruMaxEntries: 8192, cancelToken: { get cancelled() { return !!signal?.aborted; } } });
-    if (workbook.date1904 || workbook.sheets.length !== pages.length + 1
-        || JSON.stringify(workbook.sheets.map((s) => s.name)) !== JSON.stringify(['待确认表', ...pages.map((p) => p.name)])
-        || workbook.sheets.some((s) => s.state !== 'visible')) throw failure('工作簿 Sheet 名称、顺序、可见性或日期系统不符');
+    if (workbook.date1904 || workbook.sheets.length !== 1
+        || workbook.sheets[0].name !== '待确认表' || workbook.sheets[0].state !== 'visible') throw failure('工作簿 Sheet 名称、数量、可见性或日期系统不符');
     const expectedRows = projection.rows.filter((row) => row.kind !== 'spacer'); let current = 0;
     await workbook.scanSheet(0, (row) => {
       safePoint(signal); const expected = expectedRows[current++];
@@ -174,32 +166,12 @@ async function validateReviewWorkbook({ filePath, manifestPath, assetsDir = path
       }
     }, (meta) => { if (meta.defaultRowHidden || meta.columns.some((c) => c.hidden)) throw failure('待确认表存在隐藏行列'); });
     if (current !== expectedRows.length) throw failure('待确认表主体或行缺失');
-    let sourceRowCount = 0;
-    for (let index = 0; index < pages.length; index += 1) {
-      const page = pages[index], group = JSON.parse(page.descriptor), iterator = pageRows(db, page);
-      const digest = framedDigest(); let count = 0, headerSeen = false;
-      try {
-        await workbook.scanSheet(index + 1, (row) => {
-          safePoint(signal);
-          if (row.hidden || row.cells.some((cell) => cell.columnIndex >= group.headers.length)) throw failure(`${page.name} 出现隐藏行或额外列`);
-          const byColumn = new Map(row.cells.map((cell) => [cell.columnIndex, cell]));
-          const actual = group.headers.map((_header, column) => actualCell(byColumn.get(column)));
-          if (row.rowIndex === 1) { assertCells(actual, group.headers.map(textCell), `${page.name} 表头`); headerSeen = true; return; }
-          const expected = iterator.next();
-          if (!headerSeen || expected.done || row.rowIndex !== count + 2) throw failure(`${page.name} 原始行缺失、重复或顺序不符`);
-          assertCells(actual, JSON.parse(expected.value.cells), `${page.name} 第 ${row.rowIndex} 行`);
-          digest.add([page.group_key, expected.value.ordinal, actual.map(comparableCell)]); count += 1;
-        }, (meta) => { if (meta.defaultRowHidden || meta.columns.some((c) => c.hidden)) throw failure(`${page.name} 存在隐藏行列`); });
-        if (!iterator.next().done || count !== page.row_count || digest.finish() !== page.content_digest) throw failure(`${page.name} 行数或内容摘要不符`);
-      } finally { iterator.return?.(); }
-      sourceRowCount += count; onProgress?.({ phase: 'validating', sheets: index + 2, sourceRowCount });
-    }
-    const sheets = workbook.sheets;
+    const [sheet] = workbook.sheets;
     await workbook.close(); workbook = null;
-    await validateMetadata(filePath, sheets, projection, provenance, pages, signal);
+    onProgress?.({ phase: 'validating', sheets: 1 });
+    await validateMetadata(filePath, sheet, projection, provenance, signal);
     const evidence = await hashClosedFile(filePath, () => safePoint(signal));
-    return { ...evidence, sourceRowCount, sheetCount: pages.length + 1, subjectCount: projection.blocks.length,
-      resultRevision: provenance.resultRevision };
-  } finally { if (workbook) await workbook.close(); db.close(); }
+    return { ...evidence, sheetCount: 1, subjectCount: projection.blocks.length, resultRevision: provenance.resultRevision };
+  } finally { if (workbook) await workbook.close(); }
 }
 module.exports = { validateReviewWorkbook, validateMetadata, actualCell, assertCells };

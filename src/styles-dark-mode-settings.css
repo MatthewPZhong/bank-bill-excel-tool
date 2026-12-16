@@ -15,13 +15,12 @@
 .appearance-time-grid label { display: flex; flex-direction: column; gap: 10px; min-width: 0; font-size: 13px; color: var(--muted); }
 .appearance-time-grid input { width: 100%; min-width: 0; height: 44px; padding: 8px; color: var(--text); background: var(--input); border: 1px solid var(--line); border-radius: 9px; font: inherit; font-size: 14px; font-variant-numeric: tabular-nums; }
 .appearance-time-separator { align-self: end; line-height: 44px; text-align: center; color: var(--muted); }
-.appearance-feedback { color: var(--danger); background: var(--danger-soft); border: 1px solid var(--danger-border); padding: 12px; border-radius: 9px; font-size: 13px; line-height: 1.8; }
 .appearance-pane-scroll input:focus { outline: 2px solid var(--primary); outline-offset: 3px; }
 /* v3.2.17 深浅度调节：入口位于开始时间下方；调节页为透明全屏层，露出主界面并在底部居中放调节条。 */
 .appearance-lightness-row { display: flex; align-items: center; gap: 16px; margin: 0 0 24px; }
 .appearance-lightness-label { font-size: 13px; color: var(--muted); }
 /* v3.2.26 动态背景特效：开关行沿用 .appearance-enable-row，下方一行说明。 */
-.appearance-hint { margin: 10px 0 0; font-size: 13px; line-height: 1.6; color: var(--muted); }
+.appearance-hint { width: fit-content; max-width: 100%; margin: 12px 0 0; }
 #modalRoot:has(> .dark-lightness-overlay) > :not(.dark-lightness-overlay) { visibility: hidden; }
 .dark-lightness-overlay { position: fixed; inset: 0; z-index: 50; display: flex; align-items: flex-end; justify-content: center; padding: 0 24px 32px; background: transparent; }
 /* 两侧各让出左下角工具按钮的宽度，最小窗口下调节条也不压住按钮。 */

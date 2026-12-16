@@ -6,23 +6,40 @@ const { randomUUID } = require('node:crypto');
 const { Worker } = require('node:worker_threads');
 const { deserializeError } = require('./serialize-error');
 const { memoryCarrierAdmission } = require('./memory-activity');
-const { fitsWithin } = require('./background-execution/resource-lease');
 
 const WORKER_PATH = path.join(__dirname, 'vcc-financial-op-result-workbook-worker.js');
+// 只占线程与读写名额，不申报内存：未登记内存档的任务按应用启动时的空闲内存算上限且不再更新，
+// 启动时空闲内存不到 2.5 GiB，申报 512 MiB 的导出在重启前会一直失败（v3.2.30 修复）。
+// 实际占用由 Worker 384 MiB 堆上限、单主体行数与字节预算，以及和低内存任务的互斥控制。
 const RESULT_EXPORT_RESOURCES = Object.freeze({
   cpuSlots: 1, workerThreadSlots: 1, utilityProcessSlots: 0,
-  ioHeavySlots: 1, memoryBytes: 512 * 1024 * 1024
+  ioHeavySlots: 1, memoryBytes: 0
 });
+const GOVERNOR_STOPPED_CODES = new Set(['RESOURCE_GOVERNOR_CLOSED', 'ADMISSION_QUEUE_CLOSED', 'ADMISSION_CANCELLED']);
 
-function exportError(code, message) { return Object.assign(new Error(message), { code }); }
+function exportError(code, message, cause) { return Object.assign(new Error(message, cause ? { cause } : undefined), { code }); }
+
+// 资源管理器与 Node 的英文错误不直接给用户；其余错误原样返回。
+function admissionError(error) {
+  if (error?.code === 'ADMISSION_TIMEOUT') {
+    return exportError('vcc-result-resource-timeout', '结果导出等待后台资源超过 5 秒，请等待其他任务结束后重试', error);
+  }
+  if (GOVERNOR_STOPPED_CODES.has(error?.code)) {
+    return exportError('vcc-result-resource-unavailable', '应用正在退出或后台任务已停止，请重新打开应用后再导出', error);
+  }
+  if (/^(?:RESOURCE|ADMISSION)_/.test(error?.code || '')) {
+    return exportError('vcc-result-resource-unavailable', '后台资源暂时不可用，结果表未导出；请稍后重试，仍失败时重新打开应用', error);
+  }
+  return error;
+}
+function workerError(error) {
+  if (error?.code !== 'ERR_WORKER_OUT_OF_MEMORY') return error;
+  return exportError('vcc-result-worker-memory', '导出时内存不足，结果表未生成；请关闭其他占用内存较多的程序后重试，仍失败时请反馈账期与主体数量', error);
+}
 
 async function acquireResultExportLease(governor, operationKey) {
   if (!governor || typeof governor.acquirePhaseLease !== 'function') {
     throw exportError('vcc-result-resource-unavailable', '结果导出的资源管理服务尚未就绪，请稍后重试');
-  }
-  const snapshot = governor.snapshot();
-  if (snapshot.accepting && !fitsWithin(RESULT_EXPORT_RESOURCES, snapshot.budgets)) {
-    throw exportError('vcc-result-resource-limit', '结果导出所需资源超过本次应用预算，请释放内存后重新启动应用');
   }
   try {
     return await governor.acquirePhaseLease({
@@ -31,10 +48,7 @@ async function acquireResultExportLease(governor, operationKey) {
       resources: RESULT_EXPORT_RESOURCES, lowMemoryBehavior: 'queue', timeoutMs: 5000
     });
   } catch (error) {
-    if (error.code === 'ADMISSION_TIMEOUT') {
-      throw exportError('vcc-result-resource-timeout', '结果导出等待后台资源超过 5 秒，请等待其他任务结束后重试');
-    }
-    throw error;
+    throw admissionError(error);
   }
 }
 
@@ -68,7 +82,7 @@ async function runResultWorkbookWorker({ dbPath, runId, outputPaths, assetsDir, 
           }
         } else failure ||= exportError('vcc-result-worker-protocol', '结果导出 Worker 返回了未知消息');
       });
-      worker.once('error', (error) => { failure ||= error; });
+      worker.once('error', (error) => { failure ||= workerError(error); });
       // 收到结果并不代表 SQLite、ZIP 和输出句柄已退出，必须等待真实 exit。
       worker.once('exit', (code) => {
         if (failure) reject(failure);
