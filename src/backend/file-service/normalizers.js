@@ -379,9 +379,21 @@ function loadCurrencyMappings(filePath, { readRows }) {
   return mappings;
 }
 
+// 纯字母写法只是大小写与币种映射表的英文代码不同（如 usd、Usd）时返回该代码，否则原样返回（不去首尾空白以外的字符）。
+//   「币种取自账单内容」用（用户决定，2026-12-15）：不拦、转成大写代码生成，避免 usd 与 USD 在明细与余额里各成一个账户
+function toKnownCurrencyCode(rawValue, currencyMappings = []) {
+  const normalizedValue = normalizeCell(rawValue);
+  if (!/^[A-Za-z]+$/.test(normalizedValue)) return rawValue ?? '';
+  const upperValue = normalizedValue.toUpperCase();
+  const matched = (Array.isArray(currencyMappings) ? currencyMappings : [])
+    .find((mapping) => mapping && normalizeCell(mapping.englishCode) === upperValue);
+  return matched ? upperValue : (rawValue ?? '');
+}
+
 // allowFuzzy=false（v3.2.16「原始账单仅有币种无账户号」）：只认币种代码与币种映射表中的精确名称，
 // 不做“包含”式模糊匹配（如「人民币离岸」会被模糊认成 CNY）；未精确命中时原样返回并记 currency-unmapped。
-function resolveCurrencyValue(rawValue, currencyMappings = [], { allowFuzzy = true } = {}) {
+// knownCodeCase=true（「币种取自账单内容」）：纯字母写法与映射表英文代码只差大小写时转成该代码（见 toKnownCurrencyCode）
+function resolveCurrencyValue(rawValue, currencyMappings = [], { allowFuzzy = true, knownCodeCase = false } = {}) {
   const normalizedValue = normalizeCell(rawValue);
 
   if (!normalizedValue) {
@@ -393,7 +405,7 @@ function resolveCurrencyValue(rawValue, currencyMappings = [], { allowFuzzy = tr
 
   if (/^[A-Za-z][A-Za-z\s-]*$/.test(normalizedValue)) {
     return {
-      value: normalizedValue,
+      value: knownCodeCase ? toKnownCurrencyCode(normalizedValue, currencyMappings) : normalizedValue,
       issue: null
     };
   }
@@ -926,6 +938,7 @@ module.exports = {
   parseNumericValue,
   readNegativeAmount,
   resolveCurrencyValue,
+  toKnownCurrencyCode,
   roundAmount,
   roundAmountHighPrecision,
   sanitizeAmountValue,

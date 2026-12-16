@@ -444,7 +444,7 @@ function createEnvironment(dir, label, overrides = {}) {
     AMOUNT_BASED_NAME_MAPPING_FIELD: '__AMOUNT_NAME__',
     AMOUNT_BASED_ACCOUNT_MAPPING_FIELD: '__AMOUNT_ACCOUNT__',
     getCurrencyMappingTablePath: () => path.join(ROOT, 'assets', '币种映射表.xlsx'),
-    loadCurrencyMappings: () => [],
+    loadCurrencyMappings: require('../../src/backend/file-service').loadCurrencyMappings,
     fs,
     path,
     buildAmountSplitByFieldConfig: () => ({ enabled: false }),
@@ -1935,6 +1935,17 @@ async function verifyFileNameAccountRecognition(dir) {
       .map((row) => row.map((cell) => (cell === undefined ? '' : String(cell)))).sort()],
   ['ready', [['A456', 'USD', '10', ''], ['A456', 'EUR', '', '3'], ['B456', 'EUR', '5', '']].sort()],
   'Step2k.币种取自账单内容（自动化）：无人值守生成，MerchantId 按文件、Currency 按行');
+
+  // 小写 usd 这类写法转成币种映射表的大写代码 USD 后照常生成，不另成一个账户（用户决定，2026-12-15）
+  const fileBLower = path.join(rowCurrencyDir, 'lower', 'B123.xlsx');
+  fs.mkdirSync(path.dirname(fileBLower), { recursive: true });
+  writeNamed(fileBLower, ['Sheet1'], [['2026-09-01', '', 'usd', '5', ''], ['2026-09-02', '', 'Eur', '', '2']]);
+  const lowerAutomation = await run('step2k-row-currency-lower-automation', [fileA, fileBLower], { setup: rowCurrencyTemplate, automation: true });
+  assertEq([lowerAutomation.preview.status,
+    lowerAutomation.generated && readDetailColumns(lowerAutomation.generated.detail.filePath, ['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'])
+      .map((row) => row.map((cell) => (cell === undefined ? '' : String(cell)))).sort()],
+  ['ready', [['A456', 'USD', '10', ''], ['A456', 'EUR', '', '3'], ['B456', 'USD', '5', ''], ['B456', 'EUR', '', '2']].sort()],
+  'Step2k.币种取自账单内容（自动化）：小写币种代码转成大写后照常生成');
 
   // 行里有该账号没维护的币种：名称识别判冲突（自动化失败）；界面手动只选账号后，生成前逐行核对拦下，不产出文件
   const jpyAutomation = await run('step2k-row-currency-jpy-automation', [fileAWithJpy, fileB], { setup: rowCurrencyTemplate, automation: true });

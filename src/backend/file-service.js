@@ -92,6 +92,7 @@ const {
   parseDateValue,
   parseNumericValue,
   resolveCurrencyValue,
+  toKnownCurrencyCode,
   roundAmount,
   roundAmountHighPrecision,
   sanitizeAmountValue,
@@ -1934,14 +1935,17 @@ function buildMappedRows({
     //   未开启过滤的拆分模板保持取原值。同一源行内同一字段同一原值只规范化、只记提示一次。
     const resolvedCurrencyByKey = new Map();
     const resolveSplitRowCurrency = (rawCurrency, sourceField) => {
-      if (!compiledBillSplitRowFilter || !rawCurrency) {
-        return rawCurrency;
+      if (!rawCurrency) return rawCurrency;
+      // 未开字段值过滤时拆分行的币种不查表、原样输出（原口径）；「币种取自账单内容」只把 usd 这类写法转成大写代码（用户决定，2026-12-15）
+      if (!compiledBillSplitRowFilter) {
+        return rowCurrencyFromContent ? toKnownCurrencyCode(rawCurrency, currencyMappings) : rawCurrency;
       }
       const key = `${sourceField}\u0000${rawCurrency}`;
       if (!resolvedCurrencyByKey.has(key)) {
         // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
         const currencyResult = resolveCurrencyValue(rawCurrency, currencyMappings, {
-          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent
+          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent,
+          knownCodeCase: rowCurrencyFromContent
         });
         if (currencyResult.issue) {
           issues.push({
@@ -2743,8 +2747,10 @@ function buildMappedRows({
           //   「人民币（离岸）」认成 CNY，离岸余额会与 CNY 记录比对、补到 CNY 名下
           // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15 ⚠️ 资金口径）：每行币种决定记到大账号的哪个币种，
           //   模糊命中按原文输出，由生成前逐行核对按未维护拦下
+          //   小写 usd 这类写法转成大写代码 USD 后照常生成（用户决定，2026-12-15，不拦）
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent,
+            knownCodeCase: rowCurrencyFromContent
           });
 
           if ((!currencyResult.value || currencyResult.value === '') && !rowCurrencyFromContent) {
