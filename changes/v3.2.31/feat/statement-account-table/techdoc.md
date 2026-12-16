@@ -1,0 +1,66 @@
+# TechDoc — 网银账单打通账户管理
+
+> 对应 `spec.md`；目标版本 v3.2.31；适用分支 `feat/statement-account-table`；基线 `v3.2.30`
+
+## T1 数据层
+
+- `account_mappings`、`statement_channel_account_mappings` 加列 `bill_currency TEXT NOT NULL DEFAULT ''`，唯一键改为（归属, `bank_account_id`, `bill_currency`）。SQLite 不能改唯一约束，按“新表 → 复制 → 换名”在一个事务内重建；判断依据是列是否存在，重复启动为空操作。有数据时先备份（`pre-account-mapping-currency`），备份失败则不迁移、下次启动重试。
+- 迁移未完成时读取以空币种代替，写入带币种的映射会报错，存量行为不受影响。
+- 共用地区存 `templates.shared_locations_json`、`statement_channels.shared_locations_json`（方案写的是新表；一个归属只有一份、随归属删除，用列更简单，不需要外键与清理）。值为地区名数组，空为未勾选。
+- 冲突处理：`mergeAccountMappingSources` 与冲突表仍按账户号（`bank_account_id`）判断。一个账户号的设置是它的全部行（币种 → 账号、缺币种时填），两个来源的整组设置不同才算冲突，候选为整组行；旧候选（单行）照常读取。
+
+## T2 账户来源
+
+- `src/backend/database/statement-account-source.js`：从 `bank_account_snapshot` / `bank_account_rows` 建索引（按 `snapshot_no` 缓存），给出：按输出身份（银行 + 地区集合）列可用账户、按账号查渠道、银行与地区下拉选项、没有可用账户时的原因。
+- `AppDatabase.getTemplateMappings` / `getTemplateBigAccounts` 对 MerchantId 为 `__FIXED__:__MULTI_BIG_ACCOUNT__` 的模板返回账户表里的账户，识别、确认页、行币种核对、月度余额、余额附加值因此同一来源；仓储层函数与模板包导出仍读 `template_big_accounts`。保存这类模板的映射不改动已存的大账号。
+- 月度余额另传 `includeInactive`，停用账户带 `inactive: true`；去重键为银行、地区、账号、币种（`monthly-balance.js`）。
+- 放在数据层而不是方案里的 `src/main-process/statement-accounts/`：调用方都经 `AppDatabase` 取大账号，在门面替换只有一处。
+
+## T3 按 ID + 币种取账号
+
+- 生成配置里的 `accountMappingByBankId[bankId]` 增加 `byCurrency: { USD: { clearingAccountId } }`；没有留空行时 `clearingAccountId` 为空。
+- 账单账号列（`file-service.js`）：取 MerchantId 时带上该行币种查映射；已按币种维护但取不到时 MerchantId 留空，并在 `rowMetas[].unmappedAccount = { bankId, currency }` 记下，由生成前核对拦下。
+- 账户号带 `byCurrency` 或模板勾选共用地区（`sharesLocations`）时 `resolveCurrencyValue` 关闭模糊匹配；勾选共用地区时另关闭「缺币种时填」兜底。
+- 「币种取自账单内容」模板：已按币种维护的网银账单账户号作为一个候选账号进入名称识别与确认页，带 `currencyMerchantIds` 与 `defaultMerchantId`；分配时逐行换成清结算账号，换不出的行同样记 `unmappedAccount`。
+
+## T4 生成前核对
+
+核对逻辑独立为 `src/main-process/statement-account-check.js`（`createStatementAccountCheck`），取代 `assertRowCurrenciesFromContent` 的实现，核对三类行：带 `unmappedAccount` 的行（所有模板）；MerchantId 取账户表的模板；勾选共用地区的模板。账号 + 币种须在账户表可用，且渠道属于模板输出身份或共用地区。错误码沿用 `ROW_CURRENCY_NOT_MAINTAINED`，多组汇总与脱敏机制不变。
+
+## T5 按地区输出
+
+- `groupStatementEntriesForGeneration` 对勾选共用地区的归属，先把每个条目按行的账号拆成各地区的条目，再以 `channel:<id>@<地区>` / `template:<id>@<地区>` 分组；组配置的模板带 `outputNameOverride`，`resolveStatementOutputName` 优先取它，文件名、余额银行名与所在地、种子、余额调整、补录提示由此都按地区。
+- 模板自己的地区用输出名称原样（可能带第三段），共用地区用「银行段-地区」（`createLocationOutputNameResolver`）；同批拆出的全部名称 `batchOutputNames` 随组配置带到生成，供双模板核对排除别组的账户。
+- 「导出全部」的核对在任何一组写出之前做完。
+- 账号未确定或查不到地区的行留在模板自己的地区，由 T4 拦下。
+- 会话里保存拆分前的条目，重新生成时再拆。
+- 拆分为纯函数 `src/main-process/statement-location-split.js`。收支都为空或 0 的行跟随同一文件里前一笔交易，不单独成组；文件级提示与统计只留在第一份，按行的提示随行。
+- 指定勾选共用地区的模板导入时走多组生成流程（匹配范围固定为该模板），不新增第二套输出代码；只有一个文件、一个模板时也分组（`entriesShareLocations`）。
+
+## T6 余额归属
+
+一个归属（模板 / 渠道）可对应多个输出名称：`ZXC-US` 加各共用地区。余额管理的可见性、归属判断、导入与导出按名称集合判断；写入时记录的 `templateName` 用该行地区的名称。一条余额属于哪个地区先按账户表，账户已停用或不在表里的按写入时的名称，都定不出时按归属自己的名称（`outputNameOf`）。
+
+余额校验与双模板核对：余额账单的行按账号定地区，定不出的按「无法校验」处理，不默认归到模板自己的地区；同一份银行文件含多个地区时，各组只核对本组账户（`excludeBankAccount`）。
+
+【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。
+
+## T7 Billflow
+
+见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位。
+
+## T8 模板包 v17
+
+含非空共用地区或带 `billCurrency` 的账户映射时写 17；字段 `sharedLocations`（普通模板条目、渠道条目）与映射行的 `billCurrency`，没有用到时都不写，包内容与旧版一致。
+
+导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。
+
+## T9 界面与接口
+
+- 银行渠道名、地区下拉取自 IPC `channel:list-account-banks`；导入模板与重命名共用 `createBankRegionPicker`。
+- 显示名 `displayName`（`ZXC-US/EU/AU`）由仓储的 `listTemplates` / `getTemplate` / 渠道列表给出，读写一律用 `name`。
+- 旧「维护大账号」弹窗组件与 `big-account:*` 通道没有入口，暂未删除。
+
+## T10 回退
+
+降级到 v3.2.30：两张映射表多一列、唯一键更宽，旧版按列名读写，可以启动；已按币种维护的多行会被旧版当成同一账户号的多条设置（取最后一条），降级前须清掉按币种的映射。升级前的备份可直接恢复。

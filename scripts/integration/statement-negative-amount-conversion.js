@@ -21,6 +21,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -144,6 +145,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -468,7 +470,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 15, 15, 15, 16], '④ 勾选时写 v15（v3.2.30 起可读最高版本为 16），未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 15, 15, 15, 17], '④ 勾选时写 v15（v3.2.31 起可读最高版本为 17），未勾选时版本不变');
   // 与其他新功能同时勾选时取最高版本：v15 判断在最前
   assertEq(main.resolveTemplateBundleVersion([{ mappings: [
     { templateField: CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD, mappedField: '是' },

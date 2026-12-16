@@ -345,6 +345,7 @@ const RESERVE_CHANNELS_BY_SCOPE = Object.freeze({
 const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
   'read-only-query': Object.freeze([
     'channel:list',
+    'channel:list-account-banks',
     'channel-account-mapping:list-conflicts',
     'account-mapping:check-migration-pending',
     'account-mapping:get-migration-data',
@@ -485,6 +486,7 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'assistant-window:send',
     'automation:open-log',
     'automation:set-enabled',
+    'automation:set-split-by-channel',
     'general-settings:set-background-enabled',
     'general-settings:set-launch-at-login',
     'background:reset',

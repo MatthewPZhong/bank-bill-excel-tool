@@ -9,7 +9,8 @@
 //     种子文件的记录，在同一银行段的所有选项下都可见，避免生成仍按账号读取、界面却看不到的种子。
 //     “同一文件”按实际文件名判断（与 getBalanceSeedFilePath 同一规范化，再忽略大小写，Windows / macOS 默认不区分）。
 //     渠道名、普通模板名是当前输出身份，优先认领；子模板名只认领迁移前的旧记录，与某个输出名重名时让给该输出名。
-//   - 修改只改余额：生成方式改为「人工录入」，templateName 改为渠道 / 模板的输出名（与补录一致）。
+//     v3.2.31：渠道 / 模板勾选「不同地区共用该模板」后，按共用地区输出（银行段-该地区）写入的记录同样归它。
+//   - 修改只改余额：生成方式改为「人工录入」，templateName 改为渠道 / 模板的输出名（与补录一致）；共用地区写入的保留原名。
 //   - 修改、删除都先重新读文件，按渲染层带回的原值核对（乐观并发），不一致时不写文件，返回 conflict。
 
 const path = require('node:path');
@@ -29,6 +30,7 @@ const { readBalanceAdjustmentsStrict } = require('../backend/balance-adjustment-
 const { BALANCE_IMPORT_COLUMNS } = require('../backend/balance-seed-import');
 const { originalBalanceOf } = require('./billflow-automation/balance-carry-forward');
 const { bankBalanceMatchesSeed } = require('./balance-check');
+const { createStatementOutputJournal } = require('./statement-output-rollback');
 
 const OWNER_KINDS = Object.freeze({ channel: 'channel', template: 'template' });
 const CONFLICT_MESSAGE = '余额种子已变化，请刷新后重试';
@@ -51,6 +53,12 @@ function seedFileIdentity(bankName) {
   return path.basename(getBalanceSeedFilePath('', bankName)).normalize('NFC').toLowerCase();
 }
 
+// 渠道 / 普通模板勾选「不同地区共用该模板」后，各共用地区的输出名称（银行段-地区）
+function sharedOutputNames(item) {
+  const locations = Array.isArray(item && item.sharedLocations) ? item.sharedLocations : [];
+  return locations.map((location) => `${splitTemplateName(item.name).bankName}-${location}`);
+}
+
 // 写入者名称 → 现有归属 { key, outputName }。渠道名、普通模板名先认领；子模板名只在未被认领时归所属渠道。
 function buildWriterClaims(database, templates) {
   const claims = new Map();
@@ -58,19 +66,22 @@ function buildWriterClaims(database, templates) {
     const writer = normalizeCell(name);
     if (writer && !claims.has(writer)) claims.set(writer, { key, outputName: normalizeCell(outputName) });
   };
-  (database.listStatementChannels() || []).forEach((channel) => {
-    claim(channel.name, `channel:${Number(channel.id)}`, channel.name);
-  });
-  templates.filter((template) => !(Number(template.channelId) > 0)).forEach((template) => {
-    claim(template.name, `template:${Number(template.id)}`, template.name);
-  });
+  const channels = database.listStatementChannels() || [];
+  const freeTemplates = templates.filter((template) => !(Number(template.channelId) > 0));
+  channels.forEach((channel) => claim(channel.name, `channel:${Number(channel.id)}`, channel.name));
+  freeTemplates.forEach((template) => claim(template.name, `template:${Number(template.id)}`, template.name));
+  // v3.2.31：共用地区的输出名称
+  channels.forEach((channel) => sharedOutputNames(channel)
+    .forEach((name) => claim(name, `channel:${Number(channel.id)}`, channel.name)));
+  freeTemplates.forEach((template) => sharedOutputNames(template)
+    .forEach((name) => claim(name, `template:${Number(template.id)}`, template.name)));
   templates.filter((template) => Number(template.channelId) > 0).forEach((template) => {
     claim(template.name, `channel:${Number(template.channelId)}`, template.channelName || template.name);
   });
   return claims;
 }
 
-function buildOwner(database, { kind, id, outputName, templates }) {
+function buildOwner(database, { kind, id, outputName, templates, sharedNames = [], claims = null }) {
   const bankName = splitTemplateName(outputName).bankName;
   return {
     kind,
@@ -78,8 +89,9 @@ function buildOwner(database, { kind, id, outputName, templates }) {
     key: `${kind}:${id}`,
     outputName,
     bankName,
+    sharedNames,
     fileIdentity: seedFileIdentity(bankName),
-    claims: buildWriterClaims(database, templates)
+    claims: claims || buildWriterClaims(database, templates)
   };
 }
 
@@ -97,7 +109,9 @@ function resolveSeedOwner(database, owner) {
     if (!outputName) {
       throw new BalanceSeedManagementError('BALANCE_SEED_OWNER_NOT_FOUND', '未找到对应渠道，请刷新后重试', { owner });
     }
-    return buildOwner(database, { kind, id, outputName, templates: database.listTemplates() || [] });
+    return buildOwner(database, {
+      kind, id, outputName, templates: database.listTemplates() || [], sharedNames: sharedOutputNames(channel)
+    });
   }
 
   const template = database.getTemplate(id);
@@ -112,7 +126,9 @@ function resolveSeedOwner(database, owner) {
       { owner }
     );
   }
-  return buildOwner(database, { kind, id, outputName, templates: database.listTemplates() || [] });
+  return buildOwner(database, {
+    kind, id, outputName, templates: database.listTemplates() || [], sharedNames: sharedOutputNames(template)
+  });
 }
 
 function isVisibleToOwner(record, owner) {
@@ -165,8 +181,27 @@ function listOwnerSeeds({ database, storageRoot, owner }) {
   return { owner: describeOwner(resolved, storageRoot), records };
 }
 
+// 与别的地区共用的渠道 / 模板：一条余额属于哪个地区先按账户表里账号 + 币种的地区；账户表里已经没有或停用的账户（只剩历史
+//   余额）按写入时记下的名称，都定不出时按渠道 / 模板自己的名称。没有共用地区时就是渠道 / 模板的名称。
+function createSeedOutputNameResolver(database, owner) {
+  if (!owner.sharedNames.length) return () => owner.outputName;
+  const { bankName, location: homeLocation } = splitTemplateName(owner.outputName);
+  const template = { name: owner.outputName, sharedLocations: owner.sharedNames.map((name) => splitTemplateName(name).location) };
+  const cache = new Map();
+  return (record) => {
+    const key = seedKeyOf({ ...record, billDate: '' });
+    if (!cache.has(key)) cache.set(key, database.resolveStatementAccountLocation(template, record.merchantId, record.currency));
+    const resolved = cache.get(key);
+    if (resolved.status === 'ok') return resolved.location === homeLocation ? owner.outputName : `${bankName}-${resolved.location}`;
+    const writtenAs = normalizeCell(record.templateName);
+    return owner.sharedNames.includes(writtenAs) ? writtenAs : owner.outputName;
+  };
+}
+
+
 // v3.2.25 Billflow 自动化（无交易结转、余额账单合成）：按与余额管理页相同的归属口径（isVisibleToOwner）取出该渠道 / 模板
 //   的记录，返回文件里的原始记录（含 carryForward 标记）。无损读取：文件里有读不出来的记录时报错，不据残缺的记录结转。
+//   outputNameOf(record)：该条余额的输出名称（渠道 / 模板与别的地区共用时按账户自己的地区，v3.2.31）。
 function readOwnerSeedRecords({ database, storageRoot, owner }) {
   const resolved = resolveSeedOwner(database, owner);
   const records = readBalanceSeedRecordsStrict(storageRoot, resolved.bankName)
@@ -180,7 +215,8 @@ function readOwnerSeedRecords({ database, storageRoot, owner }) {
       bankName: resolved.bankName,
       fileIdentity: resolved.fileIdentity
     },
-    records
+    records,
+    outputNameOf: createSeedOutputNameResolver(database, resolved)
   };
 }
 
@@ -272,7 +308,7 @@ function updateOwnerSeed({ database, storageRoot, payload, now = new Date() }) {
     currency: record.currency,
     billDate: record.billDate,
     endBalance,
-    templateName: owner.outputName,
+    templateName: owner.sharedNames.includes(normalizeCell(record.templateName)) ? record.templateName : owner.outputName,
     generationMethod: BALANCE_SEED_GENERATION_METHODS.manual,
     updatedAt: now.toISOString()
   };
@@ -341,11 +377,13 @@ function buildBalanceSeedActivityLog(action, result) {
   };
 }
 
-// ---- v3.2.25【导入余额】（spec：changes/v3.2.25/feat/billflow-automation/spec.md §10）----
-//   文件为「银行原始日终余额信息」（读取与逐行解析见 backend/balance-seed-import.js）。按所选渠道 / 模板的银行名、开户地
-//   （输出名称「银行名-所在地」拆分，与补录页【导入余额文件】同口径）取出属于本渠道的行，账号与账期不限；
+// ---- v3.2.25【导入余额】（spec：changes/v3.2.25/feat/billflow-automation/spec.md §10；v3.2.31 起不限所选渠道，
+//   spec：changes/v3.2.31/feat/statement-account-table/spec.md）----
+//   文件为「银行原始日终余额信息」（读取与逐行解析见 backend/balance-seed-import.js）。每行按银行名、开户地找到对应的渠道 /
+//   普通模板（输出名称「银行名-所在地」，含「不同地区共用该模板」的地区），账号与账期不限；找不到的不导入，按渠道列出行数。
 //   每行与余额管理里同一 账号 + 币种 + 日期 的记录比对：没有 → 新增；有且银行原值口径下余额不同 → 替换；相同 → 不动。
-//   导入的余额按银行原值使用（生成方式「人工录入」）。本模块只做预检与写入，文件选择、预检结果的暂存在 main.js。
+//   导入的余额按银行原值使用（生成方式「人工录入」），写入者记该行的「银行名-开户地」。多个银行的余额文件要么全部写成，要么
+//   全部还原。本模块只做预检与写入，文件选择、预检结果的暂存在 main.js。
 
 const IMPORT_ROW_STATUS = Object.freeze({ add: 'add', replace: 'replace', same: 'same' });
 const IMPORT_CONFLICT_MESSAGE = '余额管理里的记录在确认期间已变化，本次没有导入，请重新导入';
@@ -365,63 +403,106 @@ function maskAccountForLog(merchantId) {
   return text.length > 4 ? `****${text.slice(-4)}` : `（${text.length} 位）`;
 }
 
+const importChannelKey = (bankName, location) => JSON.stringify([identityKey(bankName), identityKey(location)]);
+
+// 银行名 + 开户地 → 能接收导入的归属：[{ owner, outputName }]。同一「银行-地区」可能有多个（名称第三段不同的模板）
+function buildSeedImportTargets(database) {
+  const templates = database.listTemplates() || [];
+  const claims = buildWriterClaims(database, templates);
+  const targets = new Map();
+  const add = (kind, item) => {
+    const outputName = normalizeCell(item.name);
+    if (!outputName) return;
+    const sharedNames = sharedOutputNames(item);
+    const owner = buildOwner(database, { kind, id: Number(item.id), outputName, templates, sharedNames, claims });
+    [outputName, ...sharedNames].forEach((name) => {
+      const { bankName, location } = splitTemplateName(name);
+      const key = importChannelKey(bankName, location);
+      if (!targets.has(key)) targets.set(key, []);
+      targets.get(key).push({ owner, outputName: name });
+    });
+  };
+  (database.listStatementChannels() || []).forEach((channel) => add(OWNER_KINDS.channel, channel));
+  templates.filter((template) => !(Number(template.channelId) > 0)).forEach((template) => add(OWNER_KINDS.template, template));
+  return targets;
+}
+
 // records：parseBalanceSeedImportRows 的结果。currencyCodes：币种映射表的英文代码（传入时币种须是其中之一）。
+// owner：余额管理当前选中的渠道（可空），只在同一「银行名 + 开户地」对应多个渠道 / 模板时用来确定是哪一个。
 // 返回 { preview, plan }：preview 给界面展示；plan 留在主进程，确认时只按它写入（界面只带回要导入的行号）。
-function previewOwnerSeedImport({ database, storageRoot, owner, records, skippedRowCount = 0, currencyCodes = null, now = new Date() }) {
-  const resolved = resolveSeedOwner(database, owner);
+function previewSeedImport({ database, storageRoot, owner = null, records, skippedRowCount = 0, currencyCodes = null, now = new Date() }) {
+  const targets = buildSeedImportTargets(database);
+  const selectedKey = owner && owner.kind ? `${normalizeCell(owner.kind)}:${Number(owner.id)}` : '';
   // 日终余额不会晚于今天（本机日期）：账期写错成将来的日期时，导入后会成为该账号最新的一条余额
   const pad = (value) => String(value).padStart(2, '0');
   const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  const group = splitTemplateName(resolved.outputName);
-  const groupBankKey = identityKey(group.bankName);
-  const groupLocationKey = identityKey(group.location);
   const codeLookup = Array.isArray(currencyCodes)
     ? new Set(currencyCodes.map((code) => normalizeCell(code).toUpperCase()).filter(Boolean))
     : null;
-  const existing = readBalanceSeedRecordsStrict(storageRoot, resolved.bankName);
-  const adjustments = readBalanceAdjustmentsStrict(storageRoot, resolved.bankName);
-  const existingByKey = new Map();
-  existing.forEach((record) => {
-    const key = seedKeyOf(record);
-    if (!existingByKey.has(key)) existingByKey.set(key, []);
-    existingByKey.get(key).push(record);
-  });
+  // 各银行的余额文件只读一次；无损读取，读不出来时整次导入报错
+  const banks = new Map();
+  const bankOf = (target) => {
+    const { bankName, fileIdentity } = target.owner;
+    if (!banks.has(fileIdentity)) {
+      const recordsByKey = new Map();
+      readBalanceSeedRecordsStrict(storageRoot, bankName).forEach((record) => {
+        const key = seedKeyOf(record);
+        if (!recordsByKey.has(key)) recordsByKey.set(key, []);
+        recordsByKey.get(key).push(record);
+      });
+      banks.set(fileIdentity, { recordsByKey, adjustments: readBalanceAdjustmentsStrict(storageRoot, bankName) });
+    }
+    return banks.get(fileIdentity);
+  };
 
   const blocked = [];
-  let foreignRowCount = 0;
+  const unmatched = new Map();
   const candidates = new Map();
   const unreadableBalanceRowsByKey = new Map();
   (Array.isArray(records) ? records : []).forEach((record) => {
     if (!record) return;
     const unreadable = { ...(record.unreadableFields || {}) };
-    // 本渠道的银行名 / 开户地不为空、文件行的为空：可能是漏填或没读到，不能断定是另一开户地，按读不出处理
-    if (groupBankKey && !unreadable.bankName && normalizeCell(record.bankName) === '') unreadable.bankName = '为空';
-    if (groupLocationKey && !unreadable.location && normalizeCell(record.location) === '') unreadable.location = '为空';
-    const bankDiffers = !unreadable.bankName && identityKey(record.bankName) !== groupBankKey;
-    const locationDiffers = !unreadable.location && identityKey(record.location) !== groupLocationKey;
-    // 能确认不是本渠道的行：不导入、不逐行列出，只计数
-    if (bankDiffers || locationDiffers) {
-      foreignRowCount += 1;
-      return;
+    const bankName = normalizeCell(record.bankName);
+    const location = normalizeCell(record.location);
+    const matches = unreadable.bankName || unreadable.location ? [] : (targets.get(importChannelKey(bankName, location)) || []);
+    // 银行名 / 开户地为空、又没有这样命名的渠道：可能是漏填或没读到，按读不出处理
+    if (!matches.length) {
+      if (!unreadable.bankName && bankName === '') unreadable.bankName = '为空';
+      if (!unreadable.location && location === '') unreadable.location = '为空';
     }
+    const channel = [bankName, location].filter(Boolean).join('-');
     const base = {
       rowNumbers: [record.rowNumber],
+      channel,
       billDate: record.billDate || '',
       merchantId: record.merchantId || '',
       currency: record.currency || ''
     };
+    if (!matches.length && !unreadable.bankName && !unreadable.location) {
+      if (!unmatched.has(channel)) unmatched.set(channel, []);
+      unmatched.get(channel).push(record.rowNumber);
+      return;
+    }
+    const target = matches.length > 1 ? matches.find((item) => item.owner.key === selectedKey) : matches[0];
+    if (matches.length > 1 && !target) {
+      blocked.push({
+        ...base,
+        reason: `对应多个渠道或模板（${matches.map((item) => `「${item.outputName}」`).join('、')}），请在余额管理里选中其中一个后再导入`
+      });
+      return;
+    }
+    const key = target ? JSON.stringify([target.owner.fileIdentity, seedKeyOf(record)]) : '';
     const unreadableKeys = Object.keys(unreadable);
     if (unreadableKeys.length) {
       // 只有余额读不出、账号 + 币种 + 账期都读得出的行：记下它的键。同一键的其他行也不能导入——这一行的余额没读出来，
       //   不知道与它们是否相同（口径同余额校验 consolidateBalanceStatementRows）
       if (unreadableKeys.every((name) => name === 'endBalance') && record.merchantId && record.currency && record.billDate) {
-        const key = seedKeyOf(record);
         if (!unreadableBalanceRowsByKey.has(key)) unreadableBalanceRowsByKey.set(key, []);
         unreadableBalanceRowsByKey.get(key).push(record.rowNumber);
       }
       blocked.push({
         ...base,
-        reason: unreadableKeys.map((key) => `${BALANCE_IMPORT_COLUMNS[key] || key}读不出（${unreadable[key]}）`).join('、')
+        reason: unreadableKeys.map((name) => `${BALANCE_IMPORT_COLUMNS[name] || name}读不出（${unreadable[name]}）`).join('、')
       });
       return;
     }
@@ -433,20 +514,26 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       blocked.push({ ...base, reason: `账期 ${record.billDate} 晚于今天，请核对文件里的账单日期` });
       return;
     }
-    const key = seedKeyOf(record);
     if (!candidates.has(key)) candidates.set(key, []);
-    candidates.get(key).push(record);
+    candidates.get(key).push({ record, target });
   });
 
   const rows = [];
   candidates.forEach((sameKey, key) => {
-    const [first] = sameKey;
+    const { record: first, target } = sameKey[0];
     const base = {
-      rowNumbers: sameKey.map((record) => record.rowNumber),
+      rowNumbers: sameKey.map((item) => item.record.rowNumber),
+      channel: target.outputName,
       billDate: first.billDate,
       merchantId: first.merchantId,
       currency: first.currency
     };
+    // 同一银行的余额按 账号 + 币种 + 日期 存一条：文件把它写在不同开户地下时不能替用户选
+    const channels = new Set(sameKey.map((item) => item.target.outputName));
+    if (channels.size > 1) {
+      blocked.push({ ...base, channel: '', reason: `文件里这一天的余额分别写在 ${[...channels].map((name) => `「${name}」`).join('、')} 下，请修正文件后重新导入` });
+      return;
+    }
     const unreadableRows = unreadableBalanceRowsByKey.get(key);
     if (unreadableRows) {
       blocked.push({
@@ -456,36 +543,36 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       return;
     }
     // 同一键的多行按文件里的原值比较（不先取整）：差一点也算不同余额，不替用户选，也不让结果取决于行的先后
-    const amounts = new Set(sameKey.map((record) => record.endBalance));
+    const amounts = new Set(sameKey.map((item) => item.record.endBalance));
     if (amounts.size > 1) {
       blocked.push({ ...base, reason: `文件里这一天有 ${amounts.size} 个不同的余额，请修正文件后重新导入` });
       return;
     }
-    const current = existingByKey.get(key) || [];
+    const { recordsByKey, adjustments } = bankOf(target);
+    const current = recordsByKey.get(seedKeyOf(first)) || [];
     if (current.length > 1) {
       blocked.push({ ...base, reason: '余额管理里这一天有多条记录，请先检查余额种子文件' });
       return;
     }
-    const row = { ...base, rowNumber: first.rowNumber, endBalance: first.endBalance };
+    const row = { ...base, target, rowNumber: first.rowNumber, endBalance: first.endBalance };
     if (!current.length) {
       rows.push({ ...row, status: IMPORT_ROW_STATUS.add });
       return;
     }
     const [record] = current;
-    if (!isVisibleToOwner(record, resolved)) {
-      const claim = resolved.claims.get(normalizeCell(record.templateName));
+    if (!isVisibleToOwner(record, target.owner)) {
+      const claim = target.owner.claims.get(normalizeCell(record.templateName));
       blocked.push({
         ...base,
-        reason: `余额管理里这一天的余额属于「${(claim && claim.outputName) || record.templateName}」，请在对应的渠道下处理`
+        reason: `余额管理里这一天的余额属于「${(claim && claim.outputName) || record.templateName}」，与文件的开户地不同，请核对后在余额管理里处理`
       });
       return;
     }
     // 文件的余额是银行原值：与已有记录的银行原值比较（生成的记录先扣回截至其日期的余额附加值）。是否相同用余额校验的
     //   同一个函数判断（十进制精确差额，|差额| < 0.005），两处对同一组数字的结论一致
-    const original = originalBalanceOf(record, adjustments);
     const previous = {
       endBalance: record.endBalance,
-      originalBalance: original,
+      originalBalance: originalBalanceOf(record, adjustments),
       generationMethod: record.generationMethod,
       generationMethodLabel: formatBalanceSeedRecordMethod(record),
       templateName: record.templateName,
@@ -498,17 +585,15 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
     });
   });
 
-  rows.sort(compareForDisplay);
+  rows.sort((left, right) => left.channel.localeCompare(right.channel) || compareForDisplay(left, right));
   rows.forEach((row, index) => { row.id = index + 1; });
   blocked.sort((left, right) => left.rowNumbers[0] - right.rowNumbers[0]);
   const count = (status) => rows.filter((row) => row.status === status).length;
   const preview = {
-    owner: describeOwner(resolved, storageRoot),
-    bankName: group.bankName,
-    location: group.location,
     rows: rows.map((row) => ({
       id: row.id,
       rowNumber: row.rowNumber,
+      channel: row.channel,
       billDate: row.billDate,
       merchantId: row.merchantId,
       currency: row.currency,
@@ -523,22 +608,24 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
       } : {})
     })),
     blocked,
+    // 没有对应渠道 / 模板的行：不导入，按「银行名-开户地」列出行数与前几行的行号
+    unmatched: [...unmatched].map(([channel, rowNumbers]) => ({ channel, rowCount: rowNumbers.length, rowNumbers: rowNumbers.slice(0, 5) })),
     addCount: count(IMPORT_ROW_STATUS.add),
     replaceCount: count(IMPORT_ROW_STATUS.replace),
     sameCount: count(IMPORT_ROW_STATUS.same),
-    foreignRowCount,
     skippedRowCount: Number(skippedRowCount) || 0
   };
   const plan = {
-    // 文件里读到的全部账号（含未导入、未勾选的行）：活动日志里的文件名、所属名称按它们脱敏
+    // 文件里读到的全部账号（含未导入、未勾选的行）：活动日志里的文件名、渠道名称按它们脱敏
     fileAccounts: [...new Set((Array.isArray(records) ? records : [])
       .map((record) => normalizeCell(record && record.merchantId)).filter(Boolean))],
-    ownerKey: resolved.key,
-    outputName: resolved.outputName,
-    fileIdentity: resolved.fileIdentity,
     rows: new Map(rows
       .filter((row) => row.status !== IMPORT_ROW_STATUS.same)
       .map((row) => [row.id, {
+        ownerKey: row.target.owner.key,
+        bankName: row.target.owner.bankName,
+        fileIdentity: row.target.owner.fileIdentity,
+        outputName: row.target.outputName,
         merchantId: row.merchantId,
         currency: row.currency,
         billDate: row.billDate,
@@ -557,41 +644,68 @@ function previewOwnerSeedImport({ database, storageRoot, owner, records, skipped
 }
 
 // rowIds：用户确认要导入的行（预检里「新增」「替换」行的 id）。只写 plan 里有的行；渠道 / 模板在确认期间改名、换了
-//   余额文件，或任何一条要写的记录已变化时整批不写。
-function applyOwnerSeedImport({ database, storageRoot, owner, plan, rowIds, now = new Date() }) {
-  const resolved = resolveSeedOwner(database, owner);
-  if (!plan || plan.ownerKey !== resolved.key || plan.outputName !== resolved.outputName
-    || plan.fileIdentity !== resolved.fileIdentity) {
-    return { status: 'conflict', message: IMPORT_CONFLICT_MESSAGE, owner: describeOwner(resolved, storageRoot) };
-  }
+//   余额文件、不再共用该地区，或任何一条要写的记录已变化时整批不写。多个银行的余额文件中途失败时，已写的全部还原后再报错。
+function applySeedImport({ database, storageRoot, plan, rowIds, now = new Date(), createJournal = createStatementOutputJournal }) {
+  const conflict = { status: 'conflict', message: IMPORT_CONFLICT_MESSAGE };
+  if (!plan) return conflict;
   const ids = [...new Set((Array.isArray(rowIds) ? rowIds : []).map((id) => Number(id)))];
   if (!ids.length || ids.some((id) => !plan.rows.has(id))) {
     throw new BalanceSeedManagementError('BALANCE_SEED_IMPORT_SELECTION_INVALID', '请选择要导入的余额', { rowIds });
   }
-  const entries = ids.map((id) => ({ ...plan.rows.get(id), templateName: resolved.outputName }));
-  const result = importBalanceSeedRecords(storageRoot, resolved.bankName, entries, {
-    generationMethod: BALANCE_SEED_GENERATION_METHODS.manual,
-    now
+  const targets = buildSeedImportTargets(database);
+  const isCurrent = (row) => {
+    const { bankName, location } = splitTemplateName(row.outputName);
+    return (targets.get(importChannelKey(bankName, location)) || []).some((target) => (
+      target.owner.key === row.ownerKey && target.outputName === row.outputName && target.owner.fileIdentity === row.fileIdentity
+    ));
+  };
+  const entries = ids.map((id) => plan.rows.get(id));
+  if (!entries.every(isCurrent)) return conflict;
+  const files = new Map();
+  entries.forEach((row) => {
+    if (!files.has(row.fileIdentity)) files.set(row.fileIdentity, { bankName: row.bankName, entries: [] });
+    files.get(row.fileIdentity).entries.push({ ...row, templateName: row.outputName });
   });
-  if (result.conflicts.length) {
-    return { status: 'conflict', message: IMPORT_CONFLICT_MESSAGE, owner: describeOwner(resolved, storageRoot) };
+
+  const journal = createJournal();
+  const results = [];
+  let conflicted = false;
+  try {
+    for (const file of files.values()) {
+      const result = journal.write(getBalanceSeedFilePath(storageRoot, file.bankName), () => (
+        importBalanceSeedRecords(storageRoot, file.bankName, file.entries, { generationMethod: BALANCE_SEED_GENERATION_METHODS.manual, now })
+      ));
+      if (result.conflicts.length) {
+        conflicted = true;
+        throw new Error(IMPORT_CONFLICT_MESSAGE);
+      }
+      results.push(result);
+    }
+  } catch (error) {
+    const { error: failure, outcome } = journal.failBatch(error);
+    // 记录已变化：已写的文件都已还原，按冲突返回；还原不完整时照常报错（列出恢复清单）
+    if (conflicted && outcome.restored) return conflict;
+    throw failure;
   }
-  const written = [...result.added, ...result.replaced.map((item) => item.record)];
+  journal.commit();
+
+  const added = results.flatMap((result) => result.added);
+  const replaced = results.flatMap((result) => result.replaced);
+  const written = [...added, ...replaced.map((item) => item.record)];
   const dates = written.map((record) => record.billDate).sort();
   return {
     status: 'success',
-    message: `已导入 ${written.length} 条余额（新增 ${result.added.length} 条，替换 ${result.replaced.length} 条）`,
-    owner: describeOwner(resolved, storageRoot),
-    ownerLabel: ownerLabel(resolved),
-    filePath: result.filePath,
-    backupLeftPath: result.backupLeftPath,
-    addedCount: result.added.length,
-    replacedCount: result.replaced.length,
+    message: `已导入 ${written.length} 条余额（新增 ${added.length} 条，替换 ${replaced.length} 条）`,
+    channels: [...new Set(entries.map((row) => row.outputName))],
+    filePaths: results.map((result) => result.filePath),
+    backupLeftPath: results.map((result) => result.backupLeftPath).filter(Boolean).join('、'),
+    addedCount: added.length,
+    replacedCount: replaced.length,
     dateFrom: dates[0] || '',
     dateTo: dates[dates.length - 1] || '',
     accounts: [...new Set(written.map((record) => JSON.stringify([record.merchantId, record.currency])))]
       .map((key) => JSON.parse(key)).map(([merchantId, currency]) => ({ merchantId, currency })),
-    replaced: result.replaced.map(({ previous, record }) => ({
+    replaced: replaced.map(({ previous, record }) => ({
       merchantId: record.merchantId,
       currency: record.currency,
       billDate: record.billDate,
@@ -612,7 +726,7 @@ function buildBalanceSeedImportActivityLog(result, { fileName = '', maskText = (
   return {
     message: '导入余额成功',
     details: [
-      `所属：${maskText(result.ownerLabel)}`,
+      `渠道：${maskText(result.channels.join('、'))}`,
       ...(fileName ? [`文件：${maskText(fileName)}`] : []),
       `新增：${result.addedCount} 条`,
       `替换：${result.replacedCount} 条`,
@@ -632,12 +746,12 @@ module.exports = {
   CONFLICT_MESSAGE,
   IMPORT_CONFLICT_MESSAGE,
   IMPORT_ROW_STATUS,
-  applyOwnerSeedImport,
+  applySeedImport,
   buildBalanceSeedActivityLog,
   buildBalanceSeedImportActivityLog,
   deleteOwnerSeed,
   listOwnerSeeds,
-  previewOwnerSeedImport,
+  previewSeedImport,
   readOwnerSeedRecords,
   resolveSeedOwner,
   updateOwnerSeed

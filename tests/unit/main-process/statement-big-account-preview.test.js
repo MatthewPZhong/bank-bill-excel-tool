@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const acorn = require('acorn');
+const { withStatementMainDefaults } = require('../../helpers/statement-main-defaults');
 const {
   buildExpectedHeaderCandidates,
   hasDetailExportRow,
@@ -52,7 +53,8 @@ function loadFunction(name, names = [], values = []) {
     const { isZeroOrBlankAmount } = require('../../../src/backend/file-service/normalizers');
     return loadFunction(name, [...names, 'isZeroOrBlankAmount'], [...values, isZeroOrBlankAmount]);
   }
-  return Function(...names, `return (${functionSource(name)});`)(...values);
+  const [allNames, allValues] = withStatementMainDefaults(name, names, values, functionSource);
+  return Function(...allNames, `return (${functionSource(name)});`)(...allValues);
 }
 
 function loadEvidenceBuilder(names = [], values = []) {
@@ -1950,6 +1952,7 @@ function loadDesignatedImportExecute({ templateConfig, logs, overrides = {} }) {
     MERCHANT_ID_MULTI_ACCOUNT_MARKER: constValue('MERCHANT_ID_MULTI_ACCOUNT_MARKER'),
     FIXED_FIELD_VALUE_PREFIX: require('../../../src/backend/file-service').FIXED_FIELD_VALUE_PREFIX,
     STATEMENT_IMPORT_PREVIEW_READY: constValue('STATEMENT_IMPORT_PREVIEW_READY'),
+    statementAccountCheck: () => ({ describeUnavailableAccounts: () => null }),
     // 只探测原表是否有数据行时（probeSourceFilesHeaderOnly）用真实读取；文件变更检查由各用例按需替换
     readRowsWithMetadata: require('../../../src/backend/file-service').readRowsWithMetadata,
     normalizeInputFilePaths: require('../../../src/main-process/statement-session').normalizeInputFilePaths,
@@ -2041,7 +2044,7 @@ test('v3.2.22 指定模板入口：多个大账号时即使自定义输入 Merch
     { merchantId: 'A001', currencies: ['USD'], isMultiCurrency: false },
     { merchantId: 'B001', currencies: ['USD'], isMultiCurrency: false }
   ];
-  const execute = loadDesignatedImportExecute({ templateConfig: designatedTemplateConfig(bigAccounts, '自己输入'), logs });
+  const execute = loadDesignatedImportExecute({ templateConfig: designatedTemplateConfig(bigAccounts, '取清结算系统银行账户信息表'), logs });
   const basis = Object.freeze({
     version: 1,
     headerWindows: [{ headerRowNumber: 2, candidateRows: [] }, { headerRowNumber: 10, candidateRows: [] }],
@@ -2091,8 +2094,8 @@ test('v3.2.22 指定模板入口：整批只有表头时各分流都报「没有
   const cases = [
     ['多大账号映射、一个候选账号（直接识别前拦截，不误报未识别到大账号）', single, MULTI, [headerOnlyEntry('a.xls')]],
     ['多大账号映射、没有候选账号（只维护了自有账号）', [], MULTI, [headerOnlyEntry('a.xls')]],
-    ['自己输入 MerchantId、一个候选账号', single, '自己输入', [headerOnlyEntry('a.xls', { selfInput: true })]],
-    ['自己输入 MerchantId、两个文件都只有表头', single, '自己输入',
+    ['取账户表 MerchantId、一个候选账号', single, '取清结算系统银行账户信息表', [headerOnlyEntry('a.xls', { selfInput: true })]],
+    ['取账户表 MerchantId、两个文件都只有表头', single, '取清结算系统银行账户信息表',
       [headerOnlyEntry('a.xls', { selfInput: true }), headerOnlyEntry('b.xls', { selfInput: true })]],
     ['多个候选账号', multiple, 'Account', [headerOnlyEntry('a.xls'), headerOnlyEntry('b.xls')]]
   ];
@@ -2236,7 +2239,7 @@ test('v3.2.22 按文件名映射入口：混合模式检查、直接识别与手
   assert.doesNotMatch(ownBuilders.reduce((text, name) => text.replace(functionSource(name), ''), mainSource), /errorCode: 'NO_TRANSACTION_DATA'/);
 });
 
-test('v3.2.22 MerchantId 由大账号决定的映射：保存的多大账号标记与「自己输入」都算，源列与仅有币种不算', () => {
+test('v3.2.22 MerchantId 由大账号决定的映射：保存的多大账号标记与「取清结算系统银行账户信息表」都算，源列与仅有币种不算', () => {
   const normalize = (value) => String(value == null ? '' : value).trim();
   const isMulti = loadFunction('isMultiBigAccountMapping', ['normalizeCell', 'FIXED_FIELD_VALUE_PREFIX', 'MERCHANT_ID_MULTI_ACCOUNT_MARKER'],
     [normalize, '__FIXED__:', constValue('MERCHANT_ID_MULTI_ACCOUNT_MARKER')]);
@@ -2244,7 +2247,7 @@ test('v3.2.22 MerchantId 由大账号决定的映射：保存的多大账号标�
     [isMulti, normalize, constValue('MERCHANT_ID_SELF_INPUT_OPTION')]);
   const merchant = (mappedField) => [{ templateField: 'Currency', mappedField: 'Curr' }, { templateField: 'MerchantId', mappedField }];
   assert.equal(uses(merchant('__FIXED__:__MULTI_BIG_ACCOUNT__')), true);
-  assert.equal(uses(merchant('自己输入')), true);
+  assert.equal(uses(merchant('取清结算系统银行账户信息表')), true);
   assert.equal(uses(merchant('Account')), false);
   assert.equal(uses(merchant(require('../../../src/backend/file-service').MERCHANT_ID_CURRENCY_ONLY_MARKER)), false);
   assert.equal(uses(merchant('__FIXED__:M001')), false);

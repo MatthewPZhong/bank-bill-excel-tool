@@ -1,0 +1,124 @@
+'use strict';
+
+// v3.2.31「不同地区共用该模板」：生成前把一组文件条目按各行账号所属地区拆开，每个地区各自成组输出（明细、余额各一份，
+//   余额归该地区）。纯函数，账号属于哪个地区由调用方的 locate 给出。
+//   - 只有会进入明细的行（收入或支出不为 0）决定有哪些地区；收支都为空或 0 的行跟随同一文件里前一笔交易，不单独成组。
+//   - 查不到地区的交易留在原地区，由生成前核对（assertRowCurrenciesFromContent）整批拦下，不会记到原地区名下。
+//   - 会话里始终保存拆分前的条目：拆出的条目带 splitSource 指回原条目，重新生成时按当时的账户表与勾选重新拆。
+
+const { isZeroOrBlankAmount } = require('../backend/file-service/normalizers');
+
+function normalizeText(value) {
+  return value === null || value === undefined ? '' : String(value).trim();
+}
+
+const locationKey = (location) => normalizeText(location).normalize('NFC').toLowerCase();
+
+// 返回各数据行的地区（与 detailRows.slice(1) 同序）；没有交易的文件全部为 ''
+function resolveRowLocations(detailRows, { homeLocation, locate }) {
+  const header = Array.isArray(detailRows[0]) ? detailRows[0] : [];
+  const indexOf = (field) => header.findIndex((name) => normalizeText(name) === field);
+  const merchantIdIndex = indexOf('MerchantId');
+  const currencyIndex = indexOf('Currency');
+  const creditIndex = indexOf('Credit Amount');
+  const debitIndex = indexOf('Debit Amount');
+  let previous = '';
+  const locations = detailRows.slice(1).map((row) => {
+    const cells = Array.isArray(row) ? row : [];
+    const skipped = creditIndex >= 0 && debitIndex >= 0
+      && isZeroOrBlankAmount(cells[creditIndex]) && isZeroOrBlankAmount(cells[debitIndex]);
+    if (skipped) return previous;
+    previous = locate(
+      merchantIdIndex < 0 ? '' : normalizeText(cells[merchantIdIndex]),
+      currencyIndex < 0 ? '' : normalizeText(cells[currencyIndex])
+    ) || homeLocation;
+    return previous;
+  });
+  const first = locations.find((location) => location !== '') || '';
+  return locations.map((location) => location || first);
+}
+
+// 取条目里的部分行。文件级的提示与统计只留在第一份（primary），避免同一提示按地区重复；按行号的提示随行走
+function pickEntryRows(entry, locations, location, { primary, locate, homeLocation }) {
+  const source = entry.detailRows;
+  const rows = [source[0]];
+  const rowMetas = [];
+  const ownRowNumbers = new Set();
+  const otherRowNumbers = new Set();
+  source.slice(1).forEach((row, index) => {
+    const meta = Array.isArray(source.rowMetas) ? source.rowMetas[index] : null;
+    const own = locations[index] === location;
+    if (meta && meta.sourceRowNumber !== undefined) (own ? ownRowNumbers : otherRowNumbers).add(meta.sourceRowNumber);
+    if (!own) return;
+    rows.push(row);
+    rowMetas.push(meta);
+  });
+  Object.keys(source).forEach((key) => {
+    if (/^\d+$/.test(key) || key === 'rowMetas' || key === 'issues' || key === 'singleDateFilter') return;
+    const fileLevel = /Stats$|^crossSheetBackfill|^skippedRows$|^simultaneousRows$/.test(key);
+    if (!fileLevel || primary) rows[key] = source[key];
+  });
+  if (Array.isArray(source.rowMetas)) rows.rowMetas = rowMetas;
+  if (Array.isArray(source.issues)) {
+    rows.issues = source.issues.filter((issue) => (issue && ownRowNumbers.has(issue.rowNumber) && (primary || !otherRowNumbers.has(issue.rowNumber)))
+      || (primary && !(issue && otherRowNumbers.has(issue.rowNumber))));
+  }
+  if (Number.isInteger(source.sourceDataRowCount)) {
+    Object.defineProperty(rows, 'sourceDataRowCount', {
+      value: source.sourceDataRowCount, enumerable: false, writable: true, configurable: true
+    });
+  }
+  // 去掉的旧日期明细按账号归到各自地区
+  if (source.singleDateFilter) {
+    rows.singleDateFilter = {
+      ...source.singleDateFilter,
+      droppedRows: (source.singleDateFilter.droppedRows || []).filter((row) => {
+        const located = locate(normalizeText(row.merchantId), normalizeText(row.currency)) || homeLocation;
+        return locationKey(located) === locationKey(location) || (primary && !locations.includes(located));
+      })
+    };
+  }
+  return { ...entry, detailRows: rows, splitSource: entry };
+}
+
+// entries：同一归属（普通模板或渠道）的条目；locations：[原地区, ...共用地区]；locate(merchantId, currency) → 地区（locations 之一）
+//   或 ''。返回 [{ location, entries }]，按 locations 的顺序，只含有行的地区；没有任何交易时全部归原地区
+function splitEntriesByLocation({ entries, locations, locate }) {
+  const homeLocation = locations[0];
+  const cache = new Map();
+  const cachedLocate = (merchantId, currency) => {
+    const key = JSON.stringify([merchantId, currency]);
+    if (!cache.has(key)) cache.set(key, locate(merchantId, currency) || '');
+    return cache.get(key);
+  };
+  const groupFilePaths = new Set(entries.map((entry) => entry && entry.filePath));
+  const rowLocations = entries.map((entry) => (
+    entry && Array.isArray(entry.detailRows) ? resolveRowLocations(entry.detailRows, { homeLocation, locate: cachedLocate }) : []
+  ));
+  const fallback = rowLocations.flatMap((items) => items.slice(0, 1)).find(Boolean) || homeLocation;
+  const byLocation = new Map(locations.map((location) => [location, []]));
+  entries.forEach((entry, index) => {
+    const present = locations.filter((location) => rowLocations[index].includes(location));
+    if (!present.length) {
+      byLocation.get(fallback).push({ ...entry, splitSource: entry });
+      return;
+    }
+    present.forEach((location, order) => {
+      const piece = pickEntryRows(entry, rowLocations[index], location, { primary: order === 0, locate: cachedLocate, homeLocation });
+      // 旧日期明细所依据的另一个文件：在拆分前的整组里核对，都在时不再按地区核对（那个文件可能没有本地区的行）
+      const info = piece.detailRows.singleDateFilter;
+      if (info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.every((filePath) => groupFilePaths.has(filePath))) {
+        piece.detailRows.singleDateFilter = { ...info, keptInFilePaths: [] };
+      }
+      byLocation.get(location).push(piece);
+    });
+  });
+  return Array.from(byLocation, ([location, items]) => ({ location, entries: items })).filter((group) => group.entries.length > 0);
+}
+
+// 拆分后的条目换回会话要保存的原条目，同一原条目只留一份；没有拆分的条目原样
+function restoreSplitEntries(entries) {
+  return Array.from(new Set((Array.isArray(entries) ? entries : []).map((entry) => (entry && entry.splitSource) || entry)));
+}
+
+module.exports = { resolveRowLocations, restoreSplitEntries, splitEntriesByLocation };

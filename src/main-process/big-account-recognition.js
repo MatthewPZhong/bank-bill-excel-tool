@@ -82,7 +82,7 @@ function resolveRecognizedBigAccount({
     return {
       status: 'failed',
       code: 'BIG_ACCOUNT_NOT_RECOGNIZED',
-      message: '未识别到大账号，请检查导入文件或先在“维护大账号”中维护后重新导入。',
+      message: '未识别到大账号，请检查导入文件，或核对「设置 → 账户管理」的银行账户信息表与模板的账户映射后重新导入。',
       detailLines: buildDetailLines({ sourceFileName, templateName, extractedMerchantId: merchantId })
     };
   }
@@ -94,7 +94,7 @@ function resolveRecognizedBigAccount({
     return {
       status: 'failed',
       code: 'BIG_ACCOUNT_NOT_MAINTAINED',
-      message: `识别到大账号「${merchantId}」，但当前模板的大账号库未维护该账号，请先维护后重新导入。`,
+      message: `识别到大账号「${merchantId}」，但它不在当前模板可用的清结算银行账户里，请核对「设置 → 账户管理」的银行账户信息表后重新导入。`,
       detailLines: buildDetailLines({ sourceFileName, templateName, extractedMerchantId: merchantId })
     };
   }

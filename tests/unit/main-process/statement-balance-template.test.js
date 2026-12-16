@@ -198,6 +198,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
   const makeRows = (beyondRangeRowNumbers = []) => Object.assign([['MerchantId']], { beyondRangeRowNumbers, sourceDataRowCount: 1 });
   let reads = [];
   const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'], {
+    createSharedLocationOwnerResolver: () => null, formatSharedOutputName: (name) => name,
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: { listStatementChannelAccountMappingConflicts: () => [] },
     assertGenerationOutputNameUnique: () => {},
@@ -232,6 +233,7 @@ test('余额校验导入：读取中途抛异常时带出已读到的账号；�
 test('余额校验导入：工作表写法无法核对时整份拒绝；生成配置抛错前已收集账户映射里的账号', () => {
   const pathModule = require('node:path');
   const deps = (overrides) => ({
+    createSharedLocationOwnerResolver: () => null, formatSharedOutputName: (name) => name,
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: {
       listStatementChannelAccountMappingConflicts: () => [],
@@ -315,6 +317,7 @@ test('余额校验导入：输出名称与其他模板或渠道相同时阻断�
   const checked = [];
   let reads = 0;
   const session = loadMainFunctions(['buildBalanceCheckSession', 'balanceCheckSessionAccounts', 'balanceCheckSourceNames'], {
+    createSharedLocationOwnerResolver: () => null, formatSharedOutputName: (name) => name,
     ...CONSTANTS, FileValidationError, path: pathModule, fs: { existsSync: () => true },
     database: { listStatementChannelAccountMappingConflicts: () => [] },
     assertGenerationOutputNameUnique: (templates) => {
@@ -536,7 +539,7 @@ test('明细+余额账单：模板包 v14 起才有该类型；含该类型的�
   });
   assert.equal(CONSTANTS.DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION, 14);
   // v3.2.28：勾选「发生额存在负数」的包写 v15；v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16，可读最高版本随之为 16
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 16);
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 17);
   const entry = (templateType, channelName = '渠道') => ({ templateType, channelName });
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 14), 'detail-balance');
   assert.equal(resolveBundleEntryTemplateType(entry('detail-balance'), 13), 'detail');

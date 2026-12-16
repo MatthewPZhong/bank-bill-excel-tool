@@ -9,10 +9,13 @@ const { createAutomationLog, getAutomationDirectory } = require('./automation-lo
 const { createExchangeIo } = require('./exchange-io');
 const { createExchangeWatcher } = require('./exchange-watcher');
 const { STAGING_DIR_NAME, createJobRunner } = require('./job-runner');
+const { DELIVERY_MODES } = require('./exchange-protocol');
 const { createStatementPipeline } = require('./statement-pipeline');
 const { createSeedRestoreStore, createTaskLedger } = require('./task-ledger');
 
 const AUTOMATION_ENABLED_SETTING = 'automation_enabled';
+// v3.2.31「单批次多渠道分开导出明细/余额账单」：默认不勾选（明细、余额各合并为一份）
+const AUTOMATION_SPLIT_CHANNELS_SETTING = 'automation_split_channels';
 const DEFAULT_EXCHANGE_ROOT = 'C:\\BillFlow\\exchange';
 const AUTOMATION_OPERATION_META = Object.freeze({
   channel: 'automation:process-task',
@@ -53,6 +56,7 @@ function createBillflowAutomation({
         log,
         getStagingRoot: () => path.join(automationDirectory(), STAGING_DIR_NAME),
         getRuleVersion: getAppVersion,
+        getDeliveryMode: () => (isSplitByChannel() ? DELIVERY_MODES.byChannel : DELIVERY_MODES.merged),
         writeErrorReport,
         reportSystemError
       });
@@ -62,6 +66,10 @@ function createBillflowAutomation({
 
   function isEnabled() {
     return database.getSetting(AUTOMATION_ENABLED_SETTING) === 'true';
+  }
+
+  function isSplitByChannel() {
+    return database.getSetting(AUTOMATION_SPLIT_CHANNELS_SETTING) === 'true';
   }
 
   async function processFolder(folderName, root) {
@@ -128,7 +136,17 @@ function createBillflowAutomation({
   }
 
   function getSettings() {
-    return { status: 'success', enabled: isEnabled() };
+    return { status: 'success', enabled: isEnabled(), splitByChannel: isSplitByChannel() };
+  }
+
+  // 勾选后下一个任务起按渠道分开交付；正在处理的任务仍按它开始时的设置
+  function setSplitByChannel(splitByChannel) {
+    const next = splitByChannel === true;
+    if (next !== isSplitByChannel()) {
+      database.setSetting(AUTOMATION_SPLIT_CHANNELS_SETTING, next ? 'true' : 'false');
+      log.append({ level: 'info', event: next ? '启用分渠道导出' : '停用分渠道导出', details: ['单批次多渠道分开导出明细/余额账单'] });
+    }
+    return { status: 'success', splitByChannel: next };
   }
 
   // 勾选即开始、取消即停止；取消时正在处理的任务跑完（或回滚）后才返回。
@@ -213,6 +231,7 @@ function createBillflowAutomation({
     openLog,
     saveBindings,
     setEnabled,
+    setSplitByChannel,
     startIfEnabled
   });
 }
@@ -220,6 +239,7 @@ function createBillflowAutomation({
 module.exports = {
   AUTOMATION_ENABLED_SETTING,
   AUTOMATION_OPERATION_META,
+  AUTOMATION_SPLIT_CHANNELS_SETTING,
   DEFAULT_EXCHANGE_ROOT,
   createBillflowAutomation
 };

@@ -1,0 +1,184 @@
+'use strict';
+
+// v3.2.31 Billflow 自动化：模板与别的地区共用时的余额账单所在地、结转归属，以及「单批次多渠道分开导出明细/余额账单」的分渠道交付。
+//   余额文件、结转、写出记录与余额账单都是真实实现；明细生成（main.js 的接缝）用替身。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const XLSX = require('xlsx');
+const { createStatementPipeline } = require('../../../../src/main-process/billflow-automation/statement-pipeline');
+const { decideDelivery } = require('../../../../src/main-process/billflow-automation/exchange-protocol');
+const { getBalanceSeedFilePath, readBalanceSeedRecordsStrict, upsertBalanceSeedRecord } = require('../../../../src/backend/balance-seed-store');
+const { readRows } = require('../../../../src/backend/file-service');
+
+const ROOT = path.join(__dirname, '../../../..');
+const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
+const LOCATIONS = { 'U1|USD': 'US', 'E1|EUR': 'EU', 'A1|AUD': 'AU' };
+const DAY = '2026-12-02';
+
+function setup(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-channels-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const storageRoot = path.join(base, 'storage');
+  fs.mkdirSync(storageRoot, { recursive: true });
+  const template = { id: 1, name: 'ZXC-US', channelId: null, channelName: null, sharedLocations: ['EU', 'AU'] };
+  const state = { details: [] };
+  const seed = (merchantId, currency, templateName, endBalance = 10, billDate = '2026-12-01') => upsertBalanceSeedRecord(storageRoot, {
+    templateName, merchantId, currency, billDate, endBalance, generationMethod: '人工录入', overwrite: true
+  });
+  const writeDetail = (filePath, transactions) => {
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
+      // 与实际写出一致：收支为 0 的行不写入明细
+      HEADER, ...transactions.filter(([, , credit]) => credit !== 0).map(([merchantId, currency, credit]) => [DAY, merchantId, currency, credit, 0, ''])
+    ]), 'Sheet1');
+    XLSX.writeFile(book, filePath);
+  };
+  const runtime = {
+    database: {
+      getStatementChannel: () => null,
+      listStatementChannels: () => [],
+      listTemplates: () => [{ ...template }],
+      getTemplate: () => ({ ...template }),
+      listAutomationInstitutionBindings: () => [{ institutionCode: 'ZXC', ownerKind: 'template', ownerId: 1, ownerName: 'ZXC-US', valid: true }],
+      resolveStatementAccountLocation: (_template, merchantId, currency) => {
+        const location = LOCATIONS[`${merchantId}|${currency}`];
+        return location ? { status: 'ok', location } : { status: 'account-not-found' };
+      }
+    },
+    getStorageRoot: () => storageRoot,
+    getBalanceTemplatePath: () => path.join(ROOT, 'assets', '余额账单模版.xlsx'),
+    getBlockingMessage: () => '',
+    getCurrencyCodes: () => ['USD', 'EUR', 'AUD'],
+    sanitizeFileName: (value) => String(value),
+    identifyInputFile: () => [{ id: 1, name: 'ZXC-US', templateType: 'detail', ownerKey: 'template:1', ownerName: 'ZXC-US' }],
+    previewDetailImport: async () => ({ status: 'ready', prepared: {} }),
+    // state.details：[[渠道, [[账号, 币种, 收入]]]]
+    generateDetail: ({ outputJournal, outputRoot, splitByChannel }) => {
+      state.details.forEach(([channel, transactions]) => transactions.forEach(([merchantId, currency, credit]) => {
+        outputJournal.write(getBalanceSeedFilePath(storageRoot, 'ZXC'), () => upsertBalanceSeedRecord(storageRoot, {
+          templateName: channel, merchantId, currency, billDate: DAY, endBalance: 10 + credit, generationMethod: '通过发生额计算', overwrite: true
+        }));
+      }));
+      if (!splitByChannel) {
+        const filePath = path.join(outputRoot, 'merged.xlsx');
+        writeDetail(filePath, state.details.flatMap(([, transactions]) => transactions));
+        return { detail: { filePath, fileName: `${state.details.length}-COMMON-${DAY}.xlsx` }, warnings: [] };
+      }
+      return {
+        details: state.details.map(([channel, transactions]) => {
+          const filePath = path.join(outputRoot, `${channel}.xlsx`);
+          writeDetail(filePath, transactions);
+          return { filePath, fileName: `${channel}-COMMON-${DAY}.xlsx`, channel };
+        }),
+        warnings: []
+      };
+    }
+  };
+  const run = async ({ billType, splitByChannel = false }) => {
+    const stagingDirectory = fs.mkdtempSync(path.join(base, 'staging-'));
+    const { outputs } = await createStatementPipeline({ runtime }).runTask({
+      request: { institutionCode: 'ZXC', billType, startDate: DAY, endDate: DAY, files: [] },
+      stagedFiles: billType === 'D' ? [] : [{ name: 'U9.csv', filePath: path.join(base, 'U9.csv'), rows: null }],
+      stagingDirectory, splitByChannel, deliver: (items) => items
+    });
+    return outputs.map((item) => ({
+      name: item.name, billType: item.billType, rows: item.rows, ...(item.channel ? { channel: item.channel } : {}),
+      content: readRows(item.sourcePath)
+    }));
+  };
+  const seedWriters = () => Object.fromEntries(readBalanceSeedRecordsStrict(storageRoot, 'ZXC')
+    .filter((record) => record.billDate === DAY).map((record) => [record.merchantId, record.templateName]));
+  return { state, seed, run, seedWriters };
+}
+
+// 余额账单各行：[银行名称, 所在地, 银行账号]
+function balanceLocations(rows) {
+  const header = rows[0].map((cell) => String(cell).trim());
+  const index = (name) => header.indexOf(name);
+  return rows.slice(1).map((row) => [row[index('银行名称')], row[index('所在地')], row[index('银行账号')]]);
+}
+
+test('合并交付：一份余额账单按账户自己的地区写所在地，文件名用实际有余额的地区数；结转记录记在账户的地区名下', async (t) => {
+  const { seed, run, seedWriters } = setup(t);
+  seed('U1', 'USD', 'ZXC-US');
+  seed('E1', 'EUR', 'ZXC-EU');
+  // 升级前按 ZXC-US 写入、账户表里属于 AU 的余额：按账户表
+  seed('A1', 'AUD', 'ZXC-US');
+  // 账户表里已经没有的账户：按写入时记下的地区
+  seed('OLD', 'EUR', 'ZXC-EU');
+  const outputs = await run({ billType: 'D' });
+  assert.deepEqual(outputs.map((item) => [item.name, item.rows, item.channel]), [['3-BALANCE-2026-12-02.xlsx', 4, undefined]]);
+  assert.deepEqual(balanceLocations(outputs[0].content), [
+    ['ZXC', 'AU', 'A1'], ['ZXC', 'EU', 'E1'], ['ZXC', 'EU', 'OLD'], ['ZXC', 'US', 'U1']
+  ]);
+  assert.deepEqual(seedWriters(), { A1: 'ZXC-AU', E1: 'ZXC-EU', OLD: 'ZXC-EU', U1: 'ZXC-US' });
+});
+
+test('合并交付：只有一个地区有余额时用该地区的名称', async (t) => {
+  const { seed, run } = setup(t);
+  seed('A1', 'AUD', 'ZXC-AU');
+  assert.deepEqual((await run({ billType: 'D' })).map((item) => item.name), ['ZXC-AU-BALANCE-2026-12-02.xlsx']);
+});
+
+test('分渠道交付：有交易的渠道各一份明细，有余额的渠道各一份余额，产物带 channel；D 类只有余额', async (t) => {
+  const { state, seed, run } = setup(t);
+  seed('U1', 'USD', 'ZXC-US');
+  seed('E1', 'EUR', 'ZXC-EU');
+  seed('A1', 'AUD', 'ZXC-AU');
+  state.details = [['ZXC-US', [['U1', 'USD', 1], ['U1', 'USD', 2]]], ['ZXC-AU', [['A1', 'AUD', 5]]]];
+  const outputs = await run({ billType: 'B', splitByChannel: true });
+  assert.deepEqual(outputs.map(({ name, billType, rows, channel }) => [name, billType, rows, channel]), [
+    ['ZXC-US-COMMON-2026-12-02.xlsx', 'TRANSACTION', 2, 'ZXC-US'],
+    ['ZXC-AU-COMMON-2026-12-02.xlsx', 'TRANSACTION', 1, 'ZXC-AU'],
+    ['ZXC-AU-BALANCE-2026-12-02.xlsx', 'BALANCE', 1, 'ZXC-AU'],
+    // 没有交易的渠道只有余额
+    ['ZXC-EU-BALANCE-2026-12-02.xlsx', 'BALANCE', 1, 'ZXC-EU'],
+    ['ZXC-US-BALANCE-2026-12-02.xlsx', 'BALANCE', 1, 'ZXC-US']
+  ]);
+  outputs.filter((item) => item.billType === 'BALANCE').forEach((item) => {
+    assert.deepEqual(balanceLocations(item.content).map(([bank, location]) => `${bank}-${location}`), [item.channel]);
+  });
+
+  const other = setup(t);
+  other.seed('U1', 'USD', 'ZXC-US');
+  other.seed('E1', 'EUR', 'ZXC-EU');
+  assert.deepEqual((await other.run({ billType: 'D', splitByChannel: true })).map((item) => item.name),
+    ['ZXC-EU-BALANCE-2026-12-02.xlsx', 'ZXC-US-BALANCE-2026-12-02.xlsx']);
+});
+
+test('分渠道交付：个别渠道只有收支为 0 的行时不交付它的明细，余额照出；全部渠道都没有交易时失败', async (t) => {
+  const { state, seed, run } = setup(t);
+  seed('U1', 'USD', 'ZXC-US');
+  seed('A1', 'AUD', 'ZXC-AU');
+  state.details = [['ZXC-US', [['U1', 'USD', 1]]], ['ZXC-AU', [['A1', 'AUD', 0]]]];
+  assert.deepEqual((await run({ billType: 'B', splitByChannel: true })).map((item) => item.name),
+    ['ZXC-US-COMMON-2026-12-02.xlsx', 'ZXC-AU-BALANCE-2026-12-02.xlsx', 'ZXC-US-BALANCE-2026-12-02.xlsx']);
+
+  const empty = setup(t);
+  empty.seed('U1', 'USD', 'ZXC-US');
+  empty.seed('A1', 'AUD', 'ZXC-AU');
+  empty.state.details = [['ZXC-US', [['U1', 'USD', 0]]], ['ZXC-AU', [['A1', 'AUD', 0]]]];
+  await assert.rejects(empty.run({ billType: 'B', splitByChannel: true }), (error) => error.code === 'AUTOMATION_DETAIL_EMPTY');
+});
+
+test('分渠道交付：明细里的账号余额在另一渠道时整个任务失败，余额还原', async (t) => {
+  const { state, seed, run, seedWriters } = setup(t);
+  seed('U1', 'USD', 'ZXC-US');
+  seed('A1', 'AUD', 'ZXC-AU');
+  state.details = [['ZXC-US', [['U1', 'USD', 1], ['A1', 'AUD', 5]]]];
+  await assert.rejects(run({ billType: 'B', splitByChannel: true }), { code: 'AUTOMATION_CHANNEL_ACCOUNT_MISMATCH' });
+  assert.deepEqual(seedWriters(), {});
+});
+
+test('重新投递相同内容：交付方式变了要重新生成；只是补写同一次投递的回执时仍按原产物', () => {
+  const entry = { status: 'ok', readyMtimeMs: 1, fingerprint: 'f' };
+  const decide = (extra, override = {}) => decideDelivery({ entry: { ...entry, ...override }, readyMtimeMs: 2, fingerprint: 'f', outputsIntact: true, ...extra });
+  assert.equal(decide({}), 'reissue');
+  assert.equal(decide({ deliveryMode: 'by-channel' }), 'process');
+  assert.equal(decide({ deliveryMode: 'by-channel' }, { deliveryMode: 'by-channel' }), 'reissue');
+  assert.equal(decide({}, { deliveryMode: 'by-channel' }), 'process');
+  assert.equal(decide({ readyMtimeMs: 1, deliveryMode: 'by-channel' }, { resultPending: true }), 'reissue');
+});

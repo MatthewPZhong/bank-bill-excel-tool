@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { normalizeText } = require('./utils');
 const statementChannelRepository = require('./statement-channel-repository');
+const { BILL_CURRENCY_TABLES, hasBillCurrencyColumn } = require('./account-mapping-schema');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 // v2.1.16-beta.5 需求4：JPM 调拨订单修复写死场景默认商户号（与引擎从 scenario.config.merchantId 读同源）。
@@ -420,6 +421,71 @@ function ensureParentTemplateSupport(db) {
   }
   if (!hasColumn(db, 'templates', 'is_parent')) {
     db.exec('ALTER TABLE templates ADD COLUMN is_parent INTEGER NOT NULL DEFAULT 0;');
+  }
+}
+
+// v3.2.31：账户映射按“网银账单账户号 + 账单币种”匹配。两张映射表加 bill_currency 列，唯一键改为（归属, 账户号, 账单币种）；
+//   SQLite 不能改唯一约束，在一个事务内建新表、复制、换名。幂等：两张表都有该列时为空操作。有数据时先备份（事务外）。
+//   返回 { status: 'skipped' | 'migrated' | 'backup-failed' | 'migration-failed', ... }；失败时旧表不变，读写按没有该列处理。
+const ACCOUNT_MAPPING_OWNERS = Object.freeze({
+  account_mappings: ['template_id', 'templates(id)'],
+  statement_channel_account_mappings: ['channel_id', 'statement_channels(id)']
+});
+
+function ensureAccountMappingBillCurrencySupport(db, createBackupFn) {
+  const pending = BILL_CURRENCY_TABLES.filter((table) => !hasBillCurrencyColumn(db, table));
+  if (!pending.length) return { status: 'skipped' };
+  const rowCounts = new Map(pending.map((table) => [table, Number(db.prepare(`SELECT COUNT(1) AS cnt FROM ${table}`).get().cnt)]));
+  const rowCount = Array.from(rowCounts.values()).reduce((sum, count) => sum + count, 0);
+  let backupPath = null;
+  if (rowCount > 0 && typeof createBackupFn === 'function') {
+    try {
+      backupPath = createBackupFn('pre-account-mapping-currency');
+    } catch (error) {
+      return { status: 'backup-failed', error };
+    }
+  }
+  const columns = 'id, bank_account_id, clearing_account_id, no_currency, currency, row_index, created_at, updated_at';
+  try {
+    db.exec('BEGIN');
+    for (const table of pending) {
+      const [ownerColumn, ownerReference] = ACCOUNT_MAPPING_OWNERS[table];
+      db.exec(`
+        DROP TABLE IF EXISTS ${table}_bill_currency;
+        CREATE TABLE ${table}_bill_currency (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ${ownerColumn} INTEGER NOT NULL REFERENCES ${ownerReference} ON DELETE CASCADE,
+          bank_account_id TEXT NOT NULL,
+          clearing_account_id TEXT NOT NULL,
+          no_currency INTEGER NOT NULL DEFAULT 0,
+          currency TEXT NOT NULL DEFAULT '',
+          row_index INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          bill_currency TEXT NOT NULL DEFAULT '',
+          UNIQUE(${ownerColumn}, bank_account_id, bill_currency)
+        );
+        INSERT INTO ${table}_bill_currency (${ownerColumn}, ${columns})
+        SELECT ${ownerColumn}, ${columns} FROM ${table} ORDER BY id ASC;
+      `);
+      const copied = Number(db.prepare(`SELECT COUNT(1) AS cnt FROM ${table}_bill_currency`).get().cnt);
+      if (copied !== rowCounts.get(table)) throw new Error(`账户映射复制行数不一致：${table} 原 ${rowCounts.get(table)} 行，复制 ${copied} 行`);
+      db.exec(`DROP TABLE ${table}; ALTER TABLE ${table}_bill_currency RENAME TO ${table};`);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 事务可能未开启 */ }
+    return { status: 'migration-failed', backupPath, error };
+  }
+  return { status: 'migrated', backupPath, rowCount };
+}
+
+// v3.2.31：「不同地区共用该模板」——普通模板与渠道各自的共用地区（JSON 数组；'' 表示未勾选）。幂等：列已存在则跳过。
+function ensureStatementSharedLocationSupport(db) {
+  for (const table of ['templates', 'statement_channels']) {
+    if (!hasColumn(db, table, 'shared_locations_json')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN shared_locations_json TEXT NOT NULL DEFAULT '';`);
+    }
   }
 }
 
@@ -3821,6 +3887,8 @@ module.exports = {
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
   ensureAccountMappingTemplateSupport,
+  ensureAccountMappingBillCurrencySupport,
+  ensureStatementSharedLocationSupport,
   ensureAmountSplitRulesSupport,
   // v2.1.12 需求1 T-vcc-1：VCC业务OP计算模块 2 张表 + 2 索引
   ensureVccOpCalcTablesSupport,

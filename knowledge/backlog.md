@@ -20,6 +20,27 @@
 
 ## 未实施
 
+### B314（P3 · 改进）删除没有入口的旧「维护大账号」弹窗与 `big-account:*` 通道
+
+- **来源**：v3.2.31 `feat/statement-account-table`（`changes/v3.2.31/feat/statement-account-table/spec.md` §3.1）：MerchantId 改取账户管理的账户表后，【维护大账号】入口已去掉，弹窗组件、预览状态、`big-account:*` IPC 与 `template_big_accounts` 的写入代码保留
+- **影响**：不影响功能，多一段不可达的代码；`template_big_accounts` 的原数据仍随模板包导出
+- **推荐**：确认一个版本内不需要回退后删除组件、通道登记与相关测试；表与数据是否清理另行决定
+- **触发实施时机**：v3.2.31 发布后一个版本，没有回退需求时
+
+### B313（P2 · 待核验）Billflow 分渠道交付与多渠道账单未与对方联调
+
+- **来源**：v3.2.31 `feat/statement-account-table`（`docs/BILLFLOW_INTEGRATION.md`「分渠道交付」、第八节第 8 条）
+- **影响**：勾选「单批次多渠道分开导出明细/余额账单」后一个任务交回多份明细、多份余额，`files[]` 多 `channel`。对方改造前勾选会被判不通过；默认不勾选时不受影响
+- **关闭条件**：Billflow 侧完成改造并联调：合并与分渠道各跑通一个 ZXC 任务、D 类任务、重新投递一次
+- **目标版本**：未定（取决于 Billflow 改造）
+
+### B312（P1 · 待核验）共用地区模板与按 ID + 币种取账号未用真实 ZXC 账单人工复核（资金口径）
+
+- **来源**：v3.2.31 `feat/statement-account-table`（spec §5）：自动测试与集成均用虚构数据；Windows 打包版也未实测
+- **影响**：账号归属由「文件名 ID + 币种」与账户表决定，余额归属由账户表开户地决定，口径有误会把交易或余额记到另一个账号或地区
+- **关闭条件**：用一份真实的 ZXC-US Portal 账单制作，逐个账号核对三个地区的明细、余额账单与余额管理；在 Windows 打包版上跑一遍导入账户表、制作、余额导入
+- **目标版本**：v3.2.31（合并前）
+
 ### B311（P3 · 已知问题）集成 `renderer-lifecycle` 的「个性化映射设置的 Tips（light）」用例偶发在说明还没出现时读取位置
 
 - **来源**：2026-12-15 `release/v3.2.30` 分步 `release-check`（`e494d8a1` + 第 1–3 轮审查修复，记录见 `changes/v3.2.30/release.md`「发版 → 验证」）：`renderer-lifecycle` 684/685，报 `TypeError: Cannot read properties of undefined (reading '3')`；之后两次完整集成都通过

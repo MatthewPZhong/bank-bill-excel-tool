@@ -138,3 +138,24 @@ test('币种取自账单内容：拆分行读到的小写币种代码转成大�
   assert.throws(mapMergeGroup(t, rows, { rowCurrencyFromContent: false }), (error) => error.code === 'BILL_MERGE_CURRENCY_MISMATCH');
   assert.deepEqual(mapMergeGroup(t, rows)(), [['USD', '95', '']]);
 });
+
+// v3.2.31 ⚠️ 资金口径：账户映射按币种维护时币种决定记到哪个清结算账号，同样只认代码与精确名称，认不出的账号留空、由生成前核对拦下
+test('账户映射按币种维护：币种名称不做模糊匹配；账单没有币种时按币种留空那一行取账号与币种', (t) => {
+  const currencyMappings = [{ englishCode: 'USD', aliases: ['美元'] }, { englishCode: 'CNY', aliases: ['人民币'] }];
+  const byCurrency = { USD: 'C-USD', CNY: 'C-CNY' };
+  const strict = { A123: { clearingAccountId: '', noCurrency: false, currency: '', byCurrency } };
+  assert.deepEqual(mapRows(t, [['A123', '人民币'], ['A123', '人民币（离岸）'], ['A123', 'usd'], ['A123', '']], { currencyMappings, accountMappingByBankId: strict }),
+    [['C-CNY', 'CNY'], ['', '人民币（离岸）'], ['C-USD', 'USD'], ['', '']]);
+  // 其他没有按币种维护的账户号保持原口径
+  assert.deepEqual(mapRows(t, [['B9', '人民币（离岸）']], { currencyMappings, accountMappingByBankId: { ...strict, B9: { clearingAccountId: 'C-B9' } } }),
+    [['C-B9', 'CNY']]);
+  const withBlankRow = { A123: { clearingAccountId: 'C-OTHER', noCurrency: true, currency: 'USD', byCurrency } };
+  assert.deepEqual(mapRows(t, [['A123', ''], ['A123', 'USD'], ['A123', 'EUR']], { currencyMappings, accountMappingByBankId: withBlankRow }),
+    [['C-OTHER', 'USD'], ['C-USD', 'USD'], ['C-OTHER', 'EUR']]);
+});
+
+test('勾选不同地区共用：币种为空的行不用「缺币种时填」补，币种名称不做模糊匹配', (t) => {
+  const currencyMappings = [{ englishCode: 'USD', aliases: ['美元'] }, { englishCode: 'CNY', aliases: ['人民币'] }];
+  assert.deepEqual(mapRows(t, [['A123', ''], ['A123', '美元'], ['A123', '人民币（离岸）']], { currencyMappings, sharesLocations: true }),
+    [['A456', ''], ['A456', 'USD'], ['A456', '人民币（离岸）']]);
+});

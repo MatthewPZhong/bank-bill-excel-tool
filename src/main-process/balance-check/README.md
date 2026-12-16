@@ -21,6 +21,7 @@ v3.2.24 新增。用银行给的余额账单核对「设置 → 余额管理」�
 - 工作表声明范围之后仍有内容的行号记在 `mappedRows.beyondRangeRowNumbers`，主进程整份拒绝（`BALANCE_CHECK_ROWS_OUTSIDE_RANGE`）；xlsx 工作表写法无法核对（`isCanonicalSheetData` 不通过）时 `mappedRows.cellPresenceUnverified`，同样整份拒绝（`BALANCE_CHECK_SHEET_UNVERIFIED`）；xlsx 文本格逐格按原文解码核对（`markXlsxTextCellFacts`）；读取侧的残留风险见 backlog B173；
 - 只有错误值、公式、编码有损单元格的行不按空行略过（读取层 `keepCellMarkedRows`），汇总行之后出现时算「还有内容」；只解析第一个工作表（`onlyTargetSheet`）；
 - 没有币种列时兜底币种与 MerchantId 按同一个键（去掉账号中间的空白）查账户映射；
+- 模板或所属渠道勾选「不同地区共用该模板」时（v3.2.31），每行按账号 + 币种在银行账户信息表里的开户地定归属（`resolveOwner`）；查不到或地区没有勾选的行记「无法校验」，不比对也不补入，不默认归到模板自己的地区。
 - MerchantId 按币种取大账号时，币种没有维护大账号的行逐行提示（`currency-big-account-unmapped`），不整批阻断。
 
 币种须是币种映射表里的英文代码（`extractBalanceStatementRows` 的 `currencyCodes`，主进程总是读取映射表）：只由字母组成的写法在行映射里不查表，这里不放行；中文名称只认精确名称，不做模糊匹配（`buildMappedRows` 的 `balanceStatement`，第 7 轮）；命中的按大写代码查重、比对；补入沿用余额文件里该账号已有的币种写法（按写入前重读到的文件确定，制作网银账单按写法区分账户），没有已有记录时写大写代码，已有多种写法时不补入（release/v3.2.24 Codex 审查第 4、5 轮；冲突同样只按写入前重读判定，第 7 轮）。余额文件里日期不是 `YYYY-MM-DD` 的记录（`irregularSeedDateOf`）：换算后是同一天的不比对也不再补一条，换算不了的不补入，提示改正（第 7 轮）。

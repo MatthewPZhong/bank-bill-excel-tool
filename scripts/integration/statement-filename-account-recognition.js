@@ -5,7 +5,7 @@
 //   ③ 模板包：勾选时写 v12，读包保留开关，只支持到 v11 的旧版整包拒绝；未勾选时版本不变
 //   ④ 模板【更新】不把开关值当作源字段引用，生成前的失效引用拦截不误报
 //   ⑤ 识别日志：真实写入 logs/<年-月>/<月-日>/info.log，含文件名、完整账户号、币种与来源（spec D4）
-//   ⑥ 「币种取自账单内容」（v3.2.30）：保存校验（只用于「自己输入」、Currency 须映射到源列）、生成配置不用所选大账号的币种、
+//   ⑥ 「币种取自账单内容」（v3.2.30）：保存校验（只用于「取清结算系统银行账户信息表」、Currency 须映射到源列）、生成配置不用所选大账号的币种、
 //      真实读取时每行币种保留、模板包写 v16 且旧版整包拒绝、模板【更新】不把开关值当作源字段；拆分行或不复用模块映射时
 //      弹框 1 的币种用固定值时拒绝生成
 //   导入预检 → 自动分配 → 完成选择 → 生成的整条链路由 scripts/integration/statement-channel.js Step2k 覆盖；
@@ -18,6 +18,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -99,6 +100,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -221,8 +223,8 @@ function closeDatabase(database) {
 const { buildBigAccountNameSources, recognizeBigAccountFromNameSources, NAME_SOURCE_LABELS } = require('../../src/main-process/big-account-name-recognition');
 const { appendActivityRecord } = require('../../src/backend/logger');
 
-// merchantId：默认「自己输入」（MerchantId 由大账号决定，按名称识别只对这种模板生效）；传源列名即 MerchantId 取自源列
-function draftMappings({ recognition = '是', merchantId = '自己输入' } = {}) {
+// merchantId：默认「取清结算系统银行账户信息表」（MerchantId 由大账号决定，按名称识别只对这种模板生效）；传源列名即 MerchantId 取自源列
+function draftMappings({ recognition = '是', merchantId = '取清结算系统银行账户信息表' } = {}) {
   return [
     { templateField: 'BillDate', mappedField: '交易日期', mappedFields: [] },
     { templateField: 'MerchantId', mappedField: merchantId, mappedFields: [] },
@@ -414,7 +416,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([{ mappings: [{ templateField: TOGGLE, mappedField: '是' }] }]),
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 12, 12, 16], '③ 勾选时写 v12，未勾选时版本不变（v3.2.30 起可读到 v16）');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 12, 12, 17], '③ 勾选时写 v12，未勾选时版本不变（v3.2.31 起可读到 v17）');
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
@@ -544,7 +546,7 @@ function verifyRowCurrencyFromContent(dir, database, main) {
   const fuzzyRows = main.buildMappedRowsForFile({ config: selectedConfig, inputFilePath: fuzzyFile });
   assertEq(fuzzyRows.slice(1).map((row) => row[at('Currency')]), ['人民币（离岸）', 'CNH', 'USD'],
     '⑥ 真实读取：币种名称只认精确匹配，模糊命中按原文输出（交给生成前核对拦下）；小写 usd 转成 USD');
-  assertEq(stored('Currency'), '币种', '⑥ 勾选：「自己输入」模板的 Currency 映射照常保存');
+  assertEq(stored('Currency'), '币种', '⑥ 勾选：「取清结算系统银行账户信息表」模板的 Currency 映射照常保存');
   // Codex 审查第 3 轮 P1：拆分行（不经过映射关系管理的保存校验，模板包也可带入）的币种用固定值时，生成配置构建即拒绝
   database.saveBillSplitRowCount(template.id, 1);
   database.saveBillSplitRow(template.id, {
@@ -593,7 +595,7 @@ function verifyRowCurrencyFromContent(dir, database, main) {
   assertEq([currencyOf(config.mappings), resaveError && resaveError.code, resaved && currencyOf(resaved.mappings)], ['币种', undefined, '币种'],
     '⑥ 读回：勾选时 Currency 映射照常显示，原样再保存通过并保留');
   saveTemplate(database, main, name, { recognition: '是' });
-  assertEq(stored('Currency'), '', '⑥ 未勾选：「自己输入」模板的 Currency 仍由大账号决定，不保存映射（原口径）');
+  assertEq(stored('Currency'), '', '⑥ 未勾选：「取清结算系统银行账户信息表」模板的 Currency 仍由大账号决定，不保存映射（原口径）');
   const legacyConfig = main.getTemplateMappingConfig(template.id);
   const legacySelected = main.buildStatementGenerationConfig({
     template: legacyConfig.template, mappings: legacyConfig.exportMappings, orderedTargetFields: ORDERED_FIELDS,
@@ -608,7 +610,7 @@ function verifyRowCurrencyFromContent(dir, database, main) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16], '⑥ 模板包：勾选时写 v16，未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 17], '⑥ 模板包：勾选时写 v16，未勾选时版本不变');
   const bundlePath = path.join(dir, 'row-currency-bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   assertEq(main.readTemplateBundleFile(bundlePath).templates[0].mappings.find((mapping) => mapping.templateField === ROW_CURRENCY_TOGGLE).mappedField,

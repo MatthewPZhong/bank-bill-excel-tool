@@ -109,7 +109,8 @@ function parent() {
       row('2026-11-22', 'GB', 'CNY', A3, 10),       // 第 7、8 行：同一天两个不同余额
       row('2026-11-22', 'GB', 'CNY', A3, 11),
       row('2026-11-22', 'GB', '人民币', A4, 5),      // 第 9 行：币种不是英文代码
-      row('2026-11-20', 'LU', 'CNY', B1, 600)       // 第 10 行：另一开户地
+      row('2026-11-20', 'LU', 'CNY', B1, 600),      // 第 10 行：另一开户地的模板（v3.2.31 起一并导入），替换 500
+      row('2026-11-20', 'HK', 'CNY', B1, 700)       // 第 11 行：没有「导入行-HK」这个渠道或模板
     ]);
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, sheet, 'Sheet1');
@@ -156,19 +157,20 @@ function parent() {
     // ===== ① 界面 =====
     equal(result.footerButtons, ['导入余额', '余额附加值'], '底栏：【导入余额】在【余额附加值】左侧');
     equal(result.dialog.title, '导入余额', '确认弹窗标题');
-    equal(result.dialog.headers, ['', '账期', '账户号', '币种', '余额', '状态'], '确认弹窗列：账期、账户号、币种、余额、状态');
+    equal(result.dialog.headers, ['', '渠道', '账期', '账户号', '币种', '余额', '状态'], '确认弹窗列：渠道、账期、账户号、币种、余额、状态');
     equal(result.dialog.rows, [
-      ['2026-11-22', A1, 'CNY', '1300', '新增', true],
-      ['2026-11-22', A2, 'USD', '88.5', '新增', true],
-      ['2026-11-21', A1, 'CNY', '1200', '替换：原余额 1100，人工录入', true],
-      ['2026-11-20', A1, 'CNY', '950', '相同，不导入', null]
-    ], '确认弹窗逐行：账期由近到远，新增 / 替换默认勾选，相同的行不可选');
+      [CHANNEL, '2026-11-22', A1, 'CNY', '1300', '新增', true],
+      [CHANNEL, '2026-11-22', A2, 'USD', '88.5', '新增', true],
+      [CHANNEL, '2026-11-21', A1, 'CNY', '1200', '替换：原余额 1100，人工录入', true],
+      [CHANNEL, '2026-11-20', A1, 'CNY', '950', '相同，不导入', null],
+      [OTHER_TEMPLATE, '2026-11-20', B1, 'CNY', '600', '替换：原余额 500，人工录入', true]
+    ], '确认弹窗逐行：按渠道、账期由近到远，新增 / 替换默认勾选，相同的行不可选');
     check(/第 7、8 行 .*2 个不同的余额/.test(result.dialog.blockedText), '未导入：同一天两个不同余额', result.dialog.blockedText);
     check(/第 9 行 .*币种「人民币」不是币种映射表里的英文代码/.test(result.dialog.blockedText), '未导入：币种不是英文代码', result.dialog.blockedText);
-    check(/1 行的银行名 \/ 开户地不是「导入行 \/ GB」/.test(result.dialog.blockedText), '未导入：另一开户地的行只计数', result.dialog.blockedText);
-    check(/将导入 3 条：新增 2 条，替换 1 条/.test(result.dialog.summaryBefore), '汇总：默认导入 3 条', result.dialog.summaryBefore);
-    check(/将导入 2 条：新增 1 条，替换 1 条/.test(result.dialog.summaryAfterUncheck), '汇总：取消一行后导入 2 条', result.dialog.summaryAfterUncheck);
-    check(/已导入 2 条余额（新增 1 条，替换 1 条）/.test(result.feedbackAfterImport), '导入后本页提示', result.feedbackAfterImport);
+    check(/第 11 行：没有「导入行-HK」这个渠道或模板/.test(result.dialog.blockedText), '未导入：找不到渠道的行列出', result.dialog.blockedText);
+    check(/将导入 4 条：新增 2 条，替换 2 条/.test(result.dialog.summaryBefore), '汇总：默认导入 4 条', result.dialog.summaryBefore);
+    check(/将导入 3 条：新增 1 条，替换 2 条/.test(result.dialog.summaryAfterUncheck), '汇总：取消一行后导入 3 条', result.dialog.summaryAfterUncheck);
+    check(/已导入 3 条余额（新增 1 条，替换 2 条）/.test(result.feedbackAfterImport), '导入后本页提示', result.feedbackAfterImport);
     equal(result.tableAfterImport, [
       ['2026-11-22', A1, 'CNY', '1300', '人工录入'],
       ['2026-11-21', A1, 'CNY', '1200', '人工录入'],
@@ -184,12 +186,12 @@ function parent() {
     equal(['endBalance', 'generationMethod', 'templateName'].map((key) => find(after, A1, '2026-11-22')[key]), [1300, '人工录入', CHANNEL], '新增记录：人工录入、写入者为渠道名');
     equal(['endBalance', 'generationMethod', 'templateName'].map((key) => find(after, A1, '2026-11-21')[key]), [1200, '人工录入', CHANNEL], '替换记录：余额改为文件里的值');
     equal(find(after, A1, '2026-11-20'), find(before, A1, '2026-11-20'), '银行原值相同的记录原样（仍是生成的记录）');
-    equal(find(after, B1, '2026-11-20'), find(before, B1, '2026-11-20'), '另一开户地的记录不受影响');
+    equal(['endBalance', 'templateName'].map((key) => find(after, B1, '2026-11-20')[key]), [600, OTHER_TEMPLATE], '另一开户地的行导入到自己的模板名下');
     check(!after.some((record) => [A3, A4].includes(record.merchantId)), '不能导入的行没有写入');
 
     // ===== ③ 再次导入、冲突、token 一次性 =====
     equal(result.reused, { status: 'conflict', message: '余额管理里的记录在确认期间已变化，本次没有导入，请重新导入' }, '用过的 token 不能再次确认');
-    equal(result.second.statuses, [['2026-11-22', A1, 'same'], ['2026-11-22', A2, 'add'], ['2026-11-21', A1, 'same'], ['2026-11-20', A1, 'same']], '再次导入：已导入的行全部相同');
+    equal(result.second.statuses, [['2026-11-22', A1, 'same'], ['2026-11-22', A2, 'add'], ['2026-11-21', A1, 'same'], ['2026-11-20', A1, 'same'], ['2026-11-20', B1, 'same']], '再次导入：已导入的行全部相同');
     equal(result.conflict.status, 'conflict', '预检后余额被改动：确认返回 conflict');
     check(result.conflict.fileUnchanged, 'conflict 时余额文件不变');
     equal(result.cancelled, { status: 'cancelled' }, '取消选择文件：不做任何事');
@@ -209,8 +211,8 @@ function parent() {
     const importLines = logText.split(/\r?\n/).filter((item) => item.includes('导入余额成功'));
     equal(importLines.length, 1, '活动日志：成功导入记一条（conflict 不记）');
     const entryText = importLines[0];
-    check(/新增：1 条/.test(entryText) && /替换：1 条/.test(entryText), '活动日志：新增 / 替换条数', entryText);
-    check(/账期：2026-11-21 ~ 2026-11-22/.test(entryText), '活动日志：账期范围', entryText);
+    check(/新增：1 条/.test(entryText) && /替换：2 条/.test(entryText) && /渠道：导入行-GB、导入行-LU/.test(entryText), '活动日志：新增 / 替换条数', entryText);
+    check(/账期：2026-11-20 ~ 2026-11-22/.test(entryText), '活动日志：账期范围', entryText);
     check(/\*\*\*\*0001 CNY/.test(entryText), '活动日志：账号只留末 4 位', entryText);
     check(![A1, A2, A3, A4, B1].some((account) => logText.includes(account)), '活动日志不出现完整账号');
     check(!/1300|1200(?!\d)/.test(entryText), '活动日志不写余额', entryText);
@@ -322,7 +324,7 @@ function child() {
         records.push({ merchantId: A2, currency: 'USD', billDate: '2026-11-22', endBalance: 1, templateName: CHANNEL, '生成方式': '人工录入', updatedAt: '2026-11-29T00:00:00.000Z' });
         fs.writeFileSync(seedFile, `${JSON.stringify(records, null, 2)}\n`, 'utf8');
         const changed = fs.readFileSync(seedFile, 'utf8');
-        const payload = JSON.stringify({ token: first.token, owner, rowIds: addIds });
+        const payload = JSON.stringify({ token: first.token, rowIds: addIds });
         const conflict = await invoke(`window.desktopApi.balanceSeeds.importApply(${payload})`);
         const reusedRaw = await invoke(`window.desktopApi.balanceSeeds.importApply(${payload})`);
         cancelNext = true;

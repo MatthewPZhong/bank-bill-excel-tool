@@ -38,16 +38,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       bm.seedRecords = [];
       bm.seedList = (owner) => ({ status: 'success', owner: { kind: owner.kind, id: owner.id, seedFileName: '渠道.json' },
         records: owner.kind === 'channel' ? bm.seedRecords : [] });
-      bm.importPreview = { status: 'success', token: 'tok-1', fileName: '银行原始日终余额信息.xlsx', bankName: '渠道', location: 'A',
+      bm.importPreview = { status: 'success', token: 'tok-1', fileName: '银行原始日终余额信息.xlsx',
         rows: [
-          { id: 1, rowNumber: 3, billDate: '2026-09-03', merchantId: 'M001', currency: 'USD', endBalance: 1300, status: 'add' },
-          { id: 2, rowNumber: 4, billDate: '2026-09-02', merchantId: 'M001', currency: 'USD', endBalance: 1200, status: 'replace',
+          { id: 1, rowNumber: 3, channel: '渠道-A', billDate: '2026-09-03', merchantId: 'M001', currency: 'USD', endBalance: 1300, status: 'add' },
+          { id: 2, rowNumber: 4, channel: '渠道-A', billDate: '2026-09-02', merchantId: 'M001', currency: 'USD', endBalance: 1200, status: 'replace',
             previous: { endBalance: 1010, originalBalance: 960, generationMethodLabel: '明细账单里的余额' } },
-          { id: 3, rowNumber: 5, billDate: '2026-09-01', merchantId: 'M001', currency: 'USD', endBalance: 1000, status: 'same',
+          { id: 3, rowNumber: 5, channel: '渠道-B', billDate: '2026-09-01', merchantId: 'M001', currency: 'USD', endBalance: 1000, status: 'same',
             previous: { endBalance: 1000, originalBalance: 1000, generationMethodLabel: '人工录入' } }
         ],
-        blocked: [{ rowNumbers: [6, 7], billDate: '2026-09-03', merchantId: 'M009', currency: 'HKD', reason: '文件里这一天有 2 个不同的余额，请修正文件后重新导入' }],
-        addCount: 1, replaceCount: 1, sameCount: 1, foreignRowCount: 2, skippedRowCount: 1 };
+        unmatched: [{ channel: '甲行-HK', rowCount: 2, rowNumbers: [8, 9] }],
+        blocked: [{ rowNumbers: [6, 7], channel: '渠道-A', billDate: '2026-09-03', merchantId: 'M009', currency: 'HKD', reason: '文件里这一天有 2 个不同的余额，请修正文件后重新导入' }],
+        addCount: 1, replaceCount: 1, sameCount: 1, skippedRowCount: 1 };
       bm.importCard = () => bm.top().querySelector('.balance-import-card');
       bm.importRows = () => [...bm.importCard().querySelectorAll('tbody tr')].map((row) => { const box = row.cells[0].querySelector('input');
         return [...[...row.cells].slice(1).map((cell) => cell.textContent.trim()), box ? box.checked : null]; });
@@ -464,18 +465,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await waitFor('bm.importCard()');
     assert.deepEqual(await js('bm.argsOf("importPreview")'), [{ kind: 'channel', id: 7 }, { kind: 'channel', id: 7 }]);
     assert.deepEqual(await js(`[bm.importCard().querySelector('.dialog-title').textContent, [...bm.importCard().querySelectorAll('thead th')].map((cell) => cell.textContent.trim())]`),
-      ['导入余额', ['', '账期', '账户号', '币种', '余额', '状态']]);
+      ['导入余额', ['', '渠道', '账期', '账户号', '币种', '余额', '状态']]);
     assert.deepEqual(await js('bm.importRows()'), [
-      ['2026-09-03', 'M001', 'USD', '1300', '新增', true],
-      ['2026-09-02', 'M001', 'USD', '1200', '替换：原余额 1010（银行原值 960），明细账单里的余额', true],
-      ['2026-09-01', 'M001', 'USD', '1000', '相同，不导入', null]
+      ['渠道-A', '2026-09-03', 'M001', 'USD', '1300', '新增', true],
+      ['渠道-A', '2026-09-02', 'M001', 'USD', '1200', '替换：原余额 1010（银行原值 960），明细账单里的余额', true],
+      ['渠道-B', '2026-09-01', 'M001', 'USD', '1000', '相同，不导入', null]
     ]);
-    assert.match(await js('bm.importCard().querySelector(".balance-import-meta").textContent'), /渠道：渠道 A[\s\S]*文件：银行原始日终余额信息\.xlsx/);
+    assert.match(await js('bm.importCard().querySelector(".balance-import-meta").textContent'), /文件：银行原始日终余额信息\.xlsx/);
     assert.match(await js('bm.importSummary()'), /将导入 2 条：新增 1 条，替换 1 条（文件中可新增 1 条、可替换 1 条，相同 1 条不导入）。导入的余额按银行原值使用，生成方式为「人工录入」。/);
     const blockedText = await js(`bm.importCard().querySelector('[data-role="balance-import-blocked"]').textContent.replace(/\\s+/g, ' ')`);
-    assert.match(blockedText, /未导入（1 项需处理）/);
-    assert.match(blockedText, /第 6、7 行 2026-09-03 M009 HKD：文件里这一天有 2 个不同的余额/);
-    assert.match(blockedText, /2 行的银行名 \/ 开户地不是「渠道 \/ A」，未导入/);
+    assert.match(blockedText, /未导入（2 项需处理）/);
+    assert.match(blockedText, /第 6、7 行 渠道-A 2026-09-03 M009 HKD：文件里这一天有 2 个不同的余额/);
+    assert.match(blockedText, /第 8、9 行：没有「甲行-HK」这个渠道或模板/);
     assert.match(blockedText, /1 行缺银行账户号、账单日期或期末余额，已跳过/);
     // 逐行取消、全选
     await js(`bm.boxes = [...bm.importCard().querySelectorAll('[data-role="balance-import-check"]')]; bm.all = bm.importCard().querySelector('[data-role="balance-import-check-all"]');
@@ -490,7 +491,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     // 写入中不能关闭确认弹窗与设置；重复点击只提交一次
     await js(`bm.importHandle = bm.host.getHandle(bm.top()); bm.write = bm.defer(); bm.next.importApply = bm.write; bm.confirm.click(); bm.confirm.dispatchEvent(new Event('click')); void 0;`);
     assert.equal(await js('bm.count("importApply")'), 1);
-    assert.deepEqual(await js('bm.argsOf("importApply")'), [{ token: 'tok-1', owner: { kind: 'channel', id: 7 }, rowIds: [2] }]);
+    assert.deepEqual(await js('bm.argsOf("importApply")'), [{ token: 'tok-1', rowIds: [2] }]);
     assert.deepEqual(await js('[bm.importHandle.close().status, bm.handle.close().status]'), ['blocked', 'blocked']);
     const listsBefore = await js('bm.count("seedList")');
     await js(`bm.write.resolve({ status: 'success', message: '已导入 1 条余额（新增 0 条，替换 1 条）', addedCount: 0, replacedCount: 1 }); void 0;`);
@@ -513,12 +514,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js(`bm.importCard().querySelector('[data-action="cancel"]').click(); void 0;`); await tick();
     assert.deepEqual(await js('[bm.importHandle.isOpen(), bm.handle.isTop()]'), [false, true]);
     // 文件里没有可导入到本渠道的余额
-    await js(`bm.next.importPreview = { status: 'success', token: '', fileName: '空.xlsx', bankName: '渠道', location: 'A', rows: [], blocked: [],
-      addCount: 0, replaceCount: 0, sameCount: 0, foreignRowCount: 4, skippedRowCount: 0 }; bm.q('[data-action="balance-import"]').click(); void 0;`);
+    await js(`bm.next.importPreview = { status: 'success', token: '', fileName: '空.xlsx', rows: [], blocked: [],
+      unmatched: [{ channel: '甲行-HK', rowCount: 12, rowNumbers: [2, 3, 4, 5, 6] }],
+      addCount: 0, replaceCount: 0, sameCount: 0, skippedRowCount: 0 }; bm.q('[data-action="balance-import"]').click(); void 0;`);
     await waitFor('bm.importCard()');
-    assert.match(await js('bm.importCard().querySelector("tbody").textContent'), /文件里没有可导入到本渠道的余额/);
+    assert.match(await js('bm.importCard().querySelector("tbody").textContent'), /文件里没有可导入的余额/);
     assert.deepEqual(await js(`[bm.importCard().querySelector('[data-action="confirm-import"]').disabled, bm.importCard().querySelector('[data-role="balance-import-check-all"]').disabled]`), [true, true]);
-    assert.match(await js(`bm.importCard().querySelector('[data-role="balance-import-blocked"]').textContent`), /4 行的银行名 \/ 开户地不是「渠道 \/ A」，未导入/);
+    assert.match(await js(`bm.importCard().querySelector('[data-role="balance-import-blocked"]').textContent`), /第 2、3、4、5、6 等 12 行：没有「甲行-HK」这个渠道或模板/);
     assert.deepEqual(await js('bm.errors'), []);
   });
 

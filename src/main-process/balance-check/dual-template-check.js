@@ -110,7 +110,8 @@ function differenceOf(leftValues, rightValues) {
 // 按 账号 + 币种 + 日期 汇总一侧的行。
 //   exportedOnly（明细侧）：只算会导出的行（收入、支出恰有一个不为 0），与写出的明细账单同一口径；
 //   银行侧算全部行，笔数只数收入、支出不都为 0 的行。
-function summarizeRows(rows, { exportedOnly }) {
+//   excludeAccount（可选，v3.2.31）：银行文件含多个地区的账户、本次按地区分组核对时，跳过归别的组核对的账户。
+function summarizeRows(rows, { exportedOnly, excludeAccount = null }) {
   const list = Array.isArray(rows) ? rows : [];
   const indexes = fieldIndexes(list[0]);
   const merchantIndex = indexes.get('MerchantId');
@@ -133,6 +134,7 @@ function summarizeRows(rows, { exportedOnly }) {
   let balanceRowsUnattributed = 0;
   // 有发生额、有账号却没有币种的行：核对按 账号 + 币种 + 日期，缺币种时不同币种的金额会混在一起相互抵消
   let rowsWithoutCurrency = 0;
+  const excluded = new Map();
 
   for (let rowIndex = 1; rowIndex < list.length; rowIndex += 1) {
     const row = list[rowIndex];
@@ -168,6 +170,11 @@ function summarizeRows(rows, { exportedOnly }) {
       if (hasAmount) rowsWithoutCurrency += 1;
       else if (hasBalance) balanceRowsUnattributed += 1;
       continue;
+    }
+    if (excludeAccount) {
+      const accountKey = accountKeyOf(merchantId, currency);
+      if (!excluded.has(accountKey)) excluded.set(accountKey, Boolean(excludeAccount(merchantId, currency)));
+      if (excluded.get(accountKey)) continue;
     }
     const dateLabel = dateLabelOf(cell(row, dateIndex));
     if (!dateLabel) {
@@ -272,9 +279,10 @@ function countRows(rowsByCurrency) {
 function runDualTemplateCheck({
   bankRows, detailRows, balanceDetailRows = null, balanceSeeds = null, balanceAdjustments = [],
   // 银行文件有内容没有读取时为 true：找不到相等的余额时记未比，不判余额不一致
-  bankBalancesIncomplete = false
+  bankBalancesIncomplete = false,
+  excludeBankAccount = null
 } = {}) {
-  const bank = summarizeRows(bankRows, { exportedOnly: false });
+  const bank = summarizeRows(bankRows, { exportedOnly: false, excludeAccount: excludeBankAccount });
   const detail = summarizeRows(detailRows, { exportedOnly: true });
   // 有只记余额却归不到账户或日期的行：相等的余额可能就在其中，找不到相等的余额时记未比
   const balancesIncomplete = Boolean(bankBalancesIncomplete) || bank.balanceRowsUnattributed > 0;

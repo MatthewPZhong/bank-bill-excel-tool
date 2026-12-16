@@ -649,7 +649,7 @@ function createStatementPipeline({
     let addedCount = 0;
     let hasLaterRecords = false;
     scope.owners.forEach((owner) => {
-      const { owner: resolved, records } = ownerSeeds(owner);
+      const { owner: resolved, records, outputNameOf } = ownerSeeds(owner);
       const adjustments = readBalanceAdjustmentsStrict(storageRoot(), resolved.bankName);
       if (records.some((record) => record.billDate > request.endDate)) hasLaterRecords = true;
       const plan = planCarryForward({
@@ -658,7 +658,7 @@ function createStatementPipeline({
         adjustments,
         startDate: request.startDate,
         endDate: request.endDate,
-        templateName: resolved.outputName,
+        templateName: outputNameOf,
         checkStartDate
       });
       // 逐项追加（账号很多时展开成函数实参会超过引擎的上限）
@@ -811,27 +811,31 @@ function createStatementPipeline({
 
   // 余额账单（§4.4 第 7 步）：范围内各渠道在区间内的全部余额记录（本次生成、结转、补入，以及此前已有的）。
   //   多个渠道共用同一份余额文件、都能看到的记录只写一次。各行都是输出值（银行原值 + 截至当日的余额附加值）。
+  //   v3.2.31：银行名称、所在地按账户自己的地区（渠道 / 模板与别的地区共用时）；channels 为有余额的各渠道，按出现的先后。
   function composeBalanceRows({ scope, request }) {
     const rows = [];
     const seen = new Set();
-    const ownersWithRows = new Set();
+    const channels = new Set();
     scope.owners.forEach((owner) => {
-      const { owner: resolved, records } = ownerSeeds(owner);
-      const bank = splitTemplateName(resolved.outputName);
+      const { owner: resolved, records, outputNameOf } = ownerSeeds(owner);
       const adjustments = readBalanceAdjustmentsStrict(storageRoot(), resolved.bankName);
       records
         .filter((record) => record.billDate >= request.startDate && record.billDate <= request.endDate)
-        .sort((left, right) => (
-          left.merchantId.localeCompare(right.merchantId)
+        .map((record) => ({ record, channel: outputNameOf(record) }))
+        .sort(({ record: left, channel: leftChannel }, { record: right, channel: rightChannel }) => (
+          leftChannel.localeCompare(rightChannel)
+          || left.merchantId.localeCompare(right.merchantId)
           || left.currency.localeCompare(right.currency)
           || left.billDate.localeCompare(right.billDate)
         ))
-        .forEach((record) => {
+        .forEach(({ record, channel }) => {
           const key = JSON.stringify([resolved.fileIdentity, record.merchantId, record.currency, record.billDate]);
           if (seen.has(key)) return;
           seen.add(key);
-          ownersWithRows.add(resolved.key);
+          channels.add(channel);
+          const bank = splitTemplateName(channel);
           rows.push({
+            channel,
             bankName: bank.bankName,
             location: bank.location,
             merchantId: record.merchantId,
@@ -843,7 +847,35 @@ function createStatementPipeline({
           });
         });
     });
-    return { rows, ownerCount: ownersWithRows.size };
+    return { rows, channels: [...channels] };
+  }
+
+  const dateRangeLabelOf = (rows) => formatMissingRange(
+    rows.reduce((min, row) => (row.billDate < min ? row.billDate : min), rows[0].billDate),
+    rows.reduce((max, row) => (row.billDate > max ? row.billDate : max), rows[0].billDate)
+  );
+
+  // 分渠道交付的自检（v3.2.31）：各份行数之和等于合并口径的行数；每份明细只含本渠道的账户——每笔交易当天的余额都在同一渠道
+  //   的余额账单里（有交易的账号当天必有余额，见 assertTransactionsHaveBalance）
+  function assertChannelOutputs({ details, transactions, balance, balanceOutputs }) {
+    const balanceRowCount = balanceOutputs.reduce((total, item) => total + item.rows, 0);
+    if (balanceRowCount !== balance.rows.length || details.reduce((total, item) => total + item.transactions.length, 0) !== transactions.length) {
+      throw new AutomationTaskError('AUTOMATION_CHANNEL_ROW_COUNT', '分渠道导出的各份账单行数之和与总行数不一致，未交付');
+    }
+    const channelByKey = new Map(balance.rows.map((row) => [JSON.stringify([row.merchantId, row.currency, row.billDate]), row.channel]));
+    details.forEach(({ channel, transactions: rows }) => {
+      const misplaced = rows.filter((row) => channelByKey.get(JSON.stringify([row.merchantId, row.currency, row.billDate])) !== channel);
+      if (!misplaced.length) return;
+      throw new AutomationTaskError(
+        'AUTOMATION_CHANNEL_ACCOUNT_MISMATCH',
+        `「${channel}」的明细里有 ${misplaced.length} 行的账号，余额不在同一渠道的余额账单里（${summarizeAccounts(misplaced)}），未交付；`
+          + '请核对银行账户信息表与余额管理里这些账号的归属',
+        {
+          detailLines: misplaced.map((row) => `渠道不一致：「${channel}」明细第 ${row.rowNumber} 行，账号 ${row.merchantId} / ${row.currency} / ${row.billDate}`),
+          logLines: [`渠道不一致：「${channel}」明细第 ${formatRowNumbers(misplaced.map((row) => row.rowNumber))} 行`]
+        }
+      );
+    });
   }
 
   function writeBalanceStatement({ rows, outputFilePath }) {
@@ -874,8 +906,9 @@ function createStatementPipeline({
   //   deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes })：把产物写进 outbox 并把可恢复的任务状态记下来
   //   （在提交前调用，失败则整体回滚）。previousSeedMarks / previousSeedRestores：同一任务上一次成功投递留下的标记与
   //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage }；失败抛 AutomationTaskError。
+  //   splitByChannel（v3.2.31，「单批次多渠道分开导出明细/余额账单」）：每个渠道各交付一份明细（有交易时）与一份余额，产物带 channel。
   async function runTask({
-    request, stagedFiles, stagingDirectory, deliver,
+    request, stagedFiles, stagingDirectory, deliver, splitByChannel = false,
     previousSeedMarks = [], previousSeedRestores = [], previousSeedRestoreMarks = []
   }) {
     const notes = [];
@@ -963,13 +996,15 @@ function createStatementPipeline({
       //   ③ 任务首日已有生成的记录而前一天缺记录时同样报断档（checkStartDate）。
       let carried = carryForward({ scope, request, journal, checkStartDate: true });
 
-      let detail = null;
+      // 要交付的明细：合并交付时一份；分渠道交付时每个有交易的渠道一份
+      let details = [];
       let transactions = null;
       if (prepared) {
         const generated = runtime.generateDetail({
           prepared,
           outputJournal: journal,
           outputRoot,
+          splitByChannel,
           onSingleDateFiltered: ({ droppedRowCount, templateIds, lines }) => {
             auditNotes.push(`旧日期明细已自动去除：${droppedRowCount} 行，模板编号：${templateIds}`);
             lines.forEach((line) => auditNotes.push(`去除旧日期明细 · ${line}`));
@@ -986,11 +1021,16 @@ function createStatementPipeline({
         }
         const otherWarnings = summarizeNonBlockingWarnings(generated.warnings);
         if (otherWarnings.length) notes.push(`导入提示：${otherWarnings.join('，')}`);
-        if (!generated.detail || !fsImpl.existsSync(generated.detail.filePath)) {
+        details = splitByChannel ? (generated.details || []) : [generated.detail].filter(Boolean);
+        if (!details.length || details.some((item) => !fsImpl.existsSync(item.filePath))) {
           throw new AutomationTaskError('AUTOMATION_DETAIL_MISSING', '明细账单没有生成');
         }
-        detail = generated.detail;
-        transactions = readDetailTransactions(detail.filePath);
+        details = details.map((item) => ({ ...item, transactions: readDetailTransactions(item.filePath) }));
+        // 分渠道交付：某个渠道只有收支为 0 的行时没有明细可交付，只出余额；全部渠道都没有交易时按下面的规则失败
+        if (splitByChannel && details.some((item) => item.transactions.length)) {
+          details = details.filter((item) => item.transactions.length);
+        }
+        transactions = details.length === 1 ? details[0].transactions : details.flatMap((item) => item.transactions);
         // 输入有文件、明细却没有一行：不当作成功交付
         if (!transactions.length) {
           throw new AutomationTaskError('AUTOMATION_DETAIL_EMPTY', '明细账单里没有可输出的交易行（收支都为空或 0 的行不写入明细）');
@@ -999,7 +1039,7 @@ function createStatementPipeline({
         if (Array.isArray(currencyCodes) && !currencyCodes.length) {
           throw new AutomationTaskError('AUTOMATION_CURRENCY_TABLE_MISSING', '未找到币种映射表，无法核对交易币种');
         }
-        assertDetailTransactions(transactions, { request, currencyCodes });
+        details.forEach((item) => assertDetailTransactions(item.transactions, { request, currencyCodes }));
 
         // 按生成后的余额重新结转（生成覆盖了有交易那几天的记录）
         const removedExisting = removeTaskCarryForwards({ scope, request, marksBefore: before.marks, journal, transactions });
@@ -1093,44 +1133,46 @@ function createStatementPipeline({
       if (carried.hasLaterRecords) {
         notes.push('余额管理里已有晚于任务日期的余额记录，这些记录不会按本次结果重算，请人工核对');
       }
-      const dateRangeLabel = formatMissingRange(
-        balance.rows.reduce((min, row) => (row.billDate < min ? row.billDate : min), balance.rows[0].billDate),
-        balance.rows.reduce((max, row) => (row.billDate > max ? row.billDate : max), balance.rows[0].billDate)
-      );
-      const balanceBaseName = balance.ownerCount === 1 && scope.owners.length === 1
-        ? scope.owners[0].name
-        : String(balance.ownerCount);
-      const balanceFileName = runtime.sanitizeFileName(`${balanceBaseName}-BALANCE-${dateRangeLabel}.xlsx`);
-      const balanceFilePath = path.join(outputRoot, 'automation-balance', balanceFileName);
-      writeBalanceStatement({ rows: balance.rows, outputFilePath: balanceFilePath });
+      // 合并交付：一份余额账单，只有一个渠道时用渠道名，多个时用实际有余额的渠道数；分渠道交付：每个渠道一份
+      const balanceGroups = splitByChannel
+        ? balance.channels.map((channel) => ({ baseName: channel, channel, rows: balance.rows.filter((row) => row.channel === channel) }))
+        : [{
+          baseName: balance.channels.length === 1 && scope.owners.length === 1 ? balance.channels[0] : String(balance.channels.length),
+          rows: balance.rows
+        }];
+      const balanceOutputs = balanceGroups.map(({ baseName, channel, rows }) => {
+        const name = runtime.sanitizeFileName(`${baseName}-BALANCE-${dateRangeLabelOf(rows)}.xlsx`);
+        const sourcePath = path.join(outputRoot, 'automation-balance', name);
+        writeBalanceStatement({ rows, outputFilePath: sourcePath });
+        return { sourcePath, name, billType: OUTPUT_BILL_TYPES.balance, rows: rows.length, ...(channel ? { channel } : {}) };
+      });
 
       outputs = [];
-      if (detail) {
+      if (details.length) {
         const detailRows = transactions.length;
         const declaredRows = classified.detailFiles.reduce((total, file) => total + (Number.isInteger(file.rows) ? file.rows : 0), 0);
         if (declaredRows && declaredRows !== detailRows) {
           notes.push(`明细账单 ${detailRows} 行，request.json 声明的明细文件共 ${declaredRows} 行（零金额行、重复账单、拆分合并会使行数不同）`);
         }
-        outputs.push({
-          sourcePath: detail.filePath,
-          name: runtime.sanitizeFileName(detail.fileName),
+        details.forEach((item) => outputs.push({
+          sourcePath: item.filePath,
+          name: runtime.sanitizeFileName(item.fileName),
           billType: OUTPUT_BILL_TYPES.transaction,
-          rows: detailRows
-        });
+          rows: item.transactions.length,
+          ...(splitByChannel ? { channel: item.channel } : {})
+        }));
       }
-      outputs.push({
-        sourcePath: balanceFilePath,
-        name: balanceFileName,
-        billType: OUTPUT_BILL_TYPES.balance,
-        rows: balance.rows.length
-      });
+      balanceOutputs.forEach((item) => outputs.push(item));
+      if (splitByChannel) assertChannelOutputs({ details, transactions: transactions || [], balance, balanceOutputs });
       // 自检（A7）：份数
-      const expectedCount = request.billType === BILL_TYPES.D ? 1 : 2;
+      const expectedCount = splitByChannel
+        ? details.length + balance.channels.length
+        : (request.billType === BILL_TYPES.D ? 1 : 2);
       if (outputs.length !== expectedCount) {
         throw new AutomationTaskError('AUTOMATION_OUTPUT_COUNT', `产物份数应为 ${expectedCount}，实际为 ${outputs.length}`);
       }
       const carriedRows = balance.rows.filter((row) => row.carryForward).length;
-      notes.push(`余额账单 ${balance.rows.length} 行（其中自动结转 ${carriedRows} 行）`);
+      notes.push(`余额账单 ${splitByChannel ? `${balanceOutputs.length} 份共 ` : ''}${balance.rows.length} 行（其中自动结转 ${carriedRows} 行）`);
       // 本次任务写入的余额记录（任务结束时仍在、任务开始时没有的）：记下标记，供同一任务重新投递时撤回；
       //   其中覆盖了任务开始时已有记录的，另记下原记录，撤回时放回去
       const after = snapshotSeeds(scope);

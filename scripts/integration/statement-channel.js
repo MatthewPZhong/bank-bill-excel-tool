@@ -23,8 +23,10 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
+const { replaceStatementBankAccounts } = require('../../tests/helpers/statement-bank-accounts');
 const {
   buildDetailExportRows,
   buildMappedRows,
@@ -113,6 +115,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -271,7 +274,32 @@ function createEnvironment(dir, label, overrides = {}) {
   database.init();
   const exportMappingsByTemplateId = new Map();
   // 模板维护的大账号（导入入口聚合大账号用；默认没有）
+  // v3.2.31：候选大账号取自账户表——用例为模板指定的大账号同步写成其输出名称（渠道名或模板名）下的账户
   const bigAccountsByTemplateId = new Map();
+  const extraBankAccounts = [];
+  const syncBankAccounts = () => {
+    const accounts = Array.from(bigAccountsByTemplateId).flatMap(([id, list]) => {
+      const template = database.getTemplate(id);
+      const [bankName, location = ''] = template ? String(template.channelName || template.name).split('-') : ['', ''];
+      // 没有候选大账号：账户表里该渠道只有自有账号
+      return list.length
+        ? list.map((account) => ({ bankName, location, merchantId: account.merchantId, currencies: account.currencies }))
+        : [{ bankName, location, merchantId: 'OWN1', currency: 'USD', nature: '自有' }];
+    }).concat(extraBankAccounts);
+    if (accounts.length) replaceStatementBankAccounts(database, accounts);
+  };
+  const setBigAccounts = bigAccountsByTemplateId.set.bind(bigAccountsByTemplateId);
+  bigAccountsByTemplateId.set = (templateId, accounts) => {
+    setBigAccounts(templateId, accounts);
+    syncBankAccounts();
+    return bigAccountsByTemplateId;
+  };
+  // 用例直接分配而没有列为候选的账号：登记到「银行-地区」名下
+  const addBankAccounts = (name, merchantIds, currencies = ['USD']) => {
+    const [bankName, location] = name.split('-');
+    merchantIds.forEach((merchantId) => extraBankAccounts.push({ bankName, location, merchantId, currencies }));
+    syncBankAccounts();
+  };
   const acknowledgedKeys = new Set();
   const imported = [];
   const lastGeneratedExports = { detail: null, balance: null, allDetail: null, allBalance: null };
@@ -613,6 +641,7 @@ function createEnvironment(dir, label, overrides = {}) {
     acknowledgedKeys,
     exportMappingsByTemplateId,
     bigAccountsByTemplateId,
+    addBankAccounts,
     lastGeneratedExports,
     imported,
     mainDeps,
@@ -1197,6 +1226,7 @@ function verifyMixedBalanceModes(dir) {
     ['SCB-GB', ['账户 M601（USD）：SCB-GB（不出余额）、STANCHART-UK（取账单余额列）']]
   ], 'Step2f.按注入后的账号判断出冲突');
   let thrownF = null;
+  envF.addBankAccounts('SCB-GB', [selectedF.merchantId], [selectedF.currency]);
   try {
     envF.generate(entriesF, selectedF);
   } catch (error) {
@@ -1260,10 +1290,10 @@ async function verifyDirectImportRejectsInjectedConflict(dir) {
     const result = await handler(prepared);
     return { result, sideEffects, prepared };
   };
-  // 对照：没有维护大账号时不自动确定账号，注入前的行没有账号，预检放行（步骤 3.5 判断不出这类冲突）
+  // v3.2.31（D3）：账户表里没有该渠道的账户时在预检拦下，不产生副作用
   const control = await runPreview();
-  assertEq([control.result && control.result.status, control.sideEffects], ['statement-import-preview-ready', []],
-    'Step2g.对照：未自动确定大账号时预检放行');
+  assertEq([control.result && control.result.errorCode, control.sideEffects], ['STATEMENT_ACCOUNT_TABLE_UNAVAILABLE', []],
+    'Step2g.账户表没有该渠道的账户时预检拦下，不清上一批、不写入');
   env.bigAccountsByTemplateId.set(child.id, [{ merchantId: 'M601', currencies: ['USD'] }]);
   const { result, sideEffects, prepared } = await runPreview();
   assertEq([result && result.errorCode, result && result.detailLines, result && result.preservesSession], [
@@ -1499,12 +1529,15 @@ async function verifyFilenameMappingHeaderOnlyBatch(dir) {
     headerOnly.result && headerOnly.result.preservesSession,
     headerOnly.prepared.pendingBigAccountSelection || null
   ], ['error', 'NO_TRANSACTION_DATA', '导入文件中没有账号存在交易数据', true, null], 'Step2h3.整批只有表头：报没有交易数据，按未开始导入处理，不进入大账号选择');
-  // 一个候选大账号（直接识别）、没有候选大账号（只维护了自有账号）：同样在识别前拦截，不误报未识别到大账号
-  for (const [label, bigAccounts] of [['一个候选大账号', [{ merchantId: 'M601', currencies: ['USD'] }]], ['没有候选大账号', []]]) {
-    env.bigAccountsByTemplateId.set(template.id, bigAccounts);
-    const { result } = await run([emptyA, emptyB]);
-    assertEq([result && result.errorCode, result && result.preservesSession], ['NO_TRANSACTION_DATA', true], `Step2h3.整批只有表头（${label}）`);
-  }
+  // 一个候选大账号（直接识别）：同样在识别前拦截，不误报未识别到大账号
+  env.bigAccountsByTemplateId.set(template.id, [{ merchantId: 'M601', currencies: ['USD'] }]);
+  const single = await run([emptyA, emptyB]);
+  assertEq([single.result && single.result.errorCode, single.result && single.result.preservesSession], ['NO_TRANSACTION_DATA', true], 'Step2h3.整批只有表头（一个候选大账号）');
+  // v3.2.31（D3）：账户表里该渠道只有自有账号（没有可用账户）时先按账户表拦下
+  env.bigAccountsByTemplateId.set(template.id, []);
+  const unavailable = await run([emptyA, emptyB]);
+  assertEq([unavailable.result && unavailable.result.errorCode, /没有可用账户/.test(unavailable.result && unavailable.result.message)],
+    ['STATEMENT_ACCOUNT_TABLE_UNAVAILABLE', true], 'Step2h3.账户表里没有可用账户：拦下并提示核对账户状态');
   env.bigAccountsByTemplateId.set(template.id, [{ merchantId: 'M601', currencies: ['USD'] }, { merchantId: 'M602', currencies: ['USD'] }]);
   const mixed = await run([emptyA, withRows]);
   assertEq([mixed.result && mixed.result.status, (mixed.result && mixed.result.rows || []).map((row) => row.fileName)],
@@ -1959,7 +1992,7 @@ async function verifyFileNameAccountRecognition(dir) {
   assertEq([Object.hasOwn(jpyManual.preview || {}, 'autoAssign'), jpyManual.outcome.proceed,
     jpyManual.generated && jpyManual.generated.status, jpyManual.generated && jpyManual.generated.errorCode,
     (jpyManual.generated && jpyManual.generated.detailLines || []).map((line) => line.replace(/^文件「[^」]*」/, '')), jpyManual.env.exportFiles()],
-  [false, true, 'error', 'ROW_CURRENCY_NOT_MAINTAINED', ['大账号「A456」币种「JPY」未维护：第 3 行'], []],
+  [false, true, 'error', 'ROW_CURRENCY_NOT_MAINTAINED', ['账号「A456」在银行账户信息表里没有币种「JPY」：第 3 行'], []],
   'Step2k.币种取自账单内容：手动只选账号后，行币种未维护时生成前拦下并列出文件、账号、币种与行号');
 
   // 与要选“账号 + 币种”的文件同批：整批拒绝，提示分开导入
@@ -2094,6 +2127,7 @@ function verifyMixedMerchantMappings(dir) {
   env.saveWithChannel(child, { mode: 'join', channelId });
   seed(env, 'SCB-GB', 'M009', 'USD', '2026-08-31', 100);
   seed(env, 'SCB-GB', 'M777', 'USD', '2026-08-31', 700);
+  env.addBankAccounts('SCB-GB', ['M777']);
   const fileA = path.join(dir, 'step6-a.xlsx');
   const fileB = path.join(dir, 'step6-b.xlsx');
   writeSource(fileA, 'A', [['2026-09-01', 'IGNORED', 'USD', '1', '']]);
@@ -3170,7 +3204,7 @@ function verifyJoinChecksPendingConflicts(dir) {
 }
 
 // ⑲ PR #246 审查：渠道迁移备份失败（或事务回滚）后旧主/子标记保留、模板未归入渠道。月度余额只按 channelId 排除渠道模板，
-//    主、子模板维护同一账号时同一余额输出两次；迁移完成前网银账单导入（两个入口）与月度余额装配都被阻断，重试成功后解除。
+//    主、子模板仍按普通模板列出（v3.2.31 前同一余额会输出两次）；迁移完成前网银账单导入（两个入口）与月度余额装配都被阻断，重试成功后解除。
 function verifyMigrationFailureBlocksStatementOperations(dir) {
   const env = createEnvironment(dir, 'step19');
   const owner = env.defineTemplate('SCB-GB', 'A');
@@ -3187,8 +3221,9 @@ function verifyMigrationFailureBlocksStatementOperations(dir) {
   const assemble = () => assembleMonthlyBalance({
     templateScope: ALL_BANKS_TEMPLATE_SCOPE, year: 2026, month: 8, db: env.database, storageRoot: env.storageRoot
   }).records.map((record) => [record.templateName, record.merchantId, record.endBalance]).sort();
-  assertEq(assemble(), [['SCB-GB', 'M001', 1000], ['SCB-GB-B', 'M001', 1000]],
-    'Step19.风险前提：迁移未完成时按渠道模型装配，同一账号余额输出两次');
+  // v3.2.31 起同一「银行-地区」的多个模板取到同一账户时只列一次，原来会输出两次；迁移未完成时仍按下面的核对阻断
+  assertEq(assemble().map((record) => record.slice(1)), [['M001', 1000]],
+    'Step19.迁移未完成时按渠道模型装配：同一账号余额只输出一次');
   const gate = loadMainFunctions(['getStatementChannelMigrationPendingMessage'], { database: env.database }).getStatementChannelMigrationPendingMessage;
   assertTrue(/数据迁移尚未完成/.test(gate()), 'Step19.迁移未完成：阻断提示');
   assertTrue(statementOperationsGatedByChannelMigration(), 'Step19.两个导入入口与月度余额装配在实际处理前核对迁移状态');

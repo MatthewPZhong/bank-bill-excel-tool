@@ -25,7 +25,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         modal(title){const overlay=document.createElement('div');overlay.className='modal-overlay';overlay.innerHTML='<div class="modal-card"><div class="dialog-title">'+title+'</div><button>关闭</button></div>';return overlay;}
       };
       const f=statementFixture;
-      f.api={templates:{list:()=>f.invoke('templatesList',[],[{id:21,name:'测试模板',headers:['Currency']}]),prepareImport:()=>f.invoke('prepareImport',[],{status:'ready',importToken:'tok-1',sourceFileName:'样本.xlsx'}),
+      f.bankOptions=[{bankName:'METACOMP',locations:['AU','SG']},{bankName:'DBS',locations:['SG']}];
+      f.pick=(field,value)=>{const select=f.top().querySelector('[data-field="'+field+'"]');select.value=value;select.dispatchEvent(new Event('change'));};
+      f.api={templates:{list:()=>f.invoke('templatesList',[],[{id:21,name:'测试模板',headers:['Currency']}]),prepareImport:()=>f.invoke('prepareImport',[],{status:'ready',importToken:'tok-1',sourceFileName:'样本.xlsx',bankOptions:f.bankOptions}),
           discardImport:token=>f.invoke('discardImport',[token],{status:'success'}),
           importTemplate:payload=>f.invoke('templateImport',[payload],{status:'success',message:'模板已导入'})},
         files:{importFile:id=>f.invoke('import',[id],{status:'success',message:'导入成功',detailReady:true,balanceReady:true}),
@@ -91,8 +93,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
 
-  // v3.2.18【导入模板】命名：预检识别新模板 → 命名弹框（只保留英文字母、数字、空格）→ 名称类错误保留弹框，其他结果关闭。
-  await test('导入模板：取消选文件与预检报错不弹框；命名弹框过滤输入、按钮顺序与蓝色确认、重名保留弹框、成功后刷新模板', async () => {
+  // v3.2.18【导入模板】命名：预检识别新模板 → 命名弹框（v3.2.31 起按账户表选银行渠道名、地区）→ 名称类错误保留弹框，其他结果关闭。
+  await test('导入模板：取消选文件与预检报错不弹框，账户表为空时弹窗提醒；命名弹框按账户表下拉联动、按钮顺序与蓝色确认、重名保留弹框、成功后刷新模板', async () => {
     await setup();
     await js(`statementFixture.next.prepareImport={status:'cancelled'};statementFixture.controller.commands.importTemplate()`);
     await tick();
@@ -102,6 +104,12 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,text:statementFixture.text(),tone:document.getElementById('statusBox').dataset.tone})`),
       { count: 0, text: '该文件的表头与已有模板「X」完全相同', tone: 'error' });
 
+    await js(`statementFixture.next.prepareImport={status:'error',errorCode:'TEMPLATE_NAME_ACCOUNT_BANKS_MISSING',message:'请先点击【导入银行账户信息】'};statementFixture.controller.commands.importTemplate()`);
+    await tick();
+    assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,alert:statementFixture.top().textContent.includes('请先点击【导入银行账户信息】')})`), { count: 1, alert: true });
+    await js(`statementFixture.host.closeTop();void 0;`);
+    await tick();
+
     await js(`statementFixture.controller.commands.importTemplate()`);
     await tick();
     assert.deepEqual(await js(`(()=>{const top=statementFixture.top();const buttons=[...top.querySelectorAll('.dialog-actions button')];
@@ -109,19 +117,20 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         buttons:buttons.map(button=>button.textContent),primary:buttons.map(button=>button.classList.contains('primary-btn')),
         rightAligned:top.querySelector('.dialog-actions').classList.contains('right'),focused:document.activeElement?.dataset.field||''};})()`),
       { title: '导入模板', file: '样本.xlsx', buttons: ['取消', '确认'], primary: [false, true], rightAligned: true, focused: 'bankName' });
-    await js(`{const top=statementFixture.top();const bank=top.querySelector('[data-field="bankName"]');
-      bank.value='meta-中文comp!';bank.dispatchEvent(new InputEvent('input',{bubbles:true}));
-      const region=top.querySelector('[data-field="region"]');region.value='ＳＧ';region.dispatchEvent(new InputEvent('input',{bubbles:true}));}void 0;`);
-    assert.deepEqual(await js(`({bank:statementFixture.top().querySelector('[data-field="bankName"]').value,region:statementFixture.top().querySelector('[data-field="region"]').value})`),
-      { bank: 'metacomp', region: '' }, '中文、「-」、符号与全角字母即时去掉');
+    const options = (field) => js(`[...statementFixture.top().querySelector('[data-field="${field}"]').options].map(option=>option.value)`);
+    assert.deepEqual([await options('bankName'), await options('region')], [['', 'METACOMP', 'DBS'], ['']]);
+    await js(`statementFixture.pick('bankName','DBS');`);
+    assert.deepEqual(await options('region'), ['', 'SG']);
+    await js(`statementFixture.pick('bankName','METACOMP');`);
+    assert.deepEqual(await options('region'), ['', 'AU', 'SG'], '地区随银行联动');
     await js(`statementFixture.top().querySelector('[data-action="confirm"]').click()`);
     await tick();
-    assert.match(await js(`statementFixture.top().textContent`), /请填写地区/);
+    assert.match(await js(`statementFixture.top().textContent`), /请选择地区/);
     assert.equal(await js(`statementFixture.calls.filter(call=>call.name==='templateImport').length`), 0);
     await js(`statementFixture.host.closeTop();void 0;`);
     await tick();
 
-    await js(`{const f=statementFixture;const region=f.top().querySelector('[data-field="region"]');region.value='sg';region.dispatchEvent(new InputEvent('input',{bubbles:true}));
+    await js(`{const f=statementFixture;f.pick('region','SG');
       f.pending=f.defer();f.next.templateImport=f.pending;f.top().querySelector('[data-action="confirm"]').click();}void 0;`);
     assert.deepEqual(await js(`({disabled:statementFixture.top().querySelector('[data-action="confirm"]').disabled,closed:statementFixture.host.getTop().close().status})`),
       { disabled: true, closed: 'blocked' }, '提交期间锁定');
@@ -129,10 +138,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await tick(); await tick();
     assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,alert:statementFixture.top().textContent.includes('已有同名模板「METACOMP-SG」'),
       args:statementFixture.calls.find(call=>call.name==='templateImport').args[0]})`),
-      { count: 2, alert: true, args: { importToken: 'tok-1', bankName: 'metacomp', region: 'sg' } }, '重名时弹框保留并提示');
+      { count: 2, alert: true, args: { importToken: 'tok-1', bankName: 'METACOMP', region: 'SG' } }, '重名时弹框保留并提示');
     await js(`statementFixture.host.closeTop();void 0;`);
     await tick();
-    await js(`{const f=statementFixture;const region=f.top().querySelector('[data-field="region"]');region.value='au';region.dispatchEvent(new InputEvent('input',{bubbles:true}));
+    await js(`{const f=statementFixture;f.pick('region','AU');
       f.next.templateImport={status:'success',message:'已导入模板「METACOMP-AU」，请在模板管理中维护映射关系'};f.top().querySelector('[data-action="confirm"]').click();}void 0;`);
     await tick(); await tick();
     assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,text:statementFixture.text(),
@@ -141,7 +150,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('statementFixture.errors'), []);
   });
 
-  await test('导入模板：取消、× 与非名称类失败都会丢弃待确认文件，Enter 等同确认', async () => {
+  await test('导入模板：取消、× 与非名称类失败都会丢弃待确认文件', async () => {
     await setup();
     await js(`statementFixture.next.prepareImport={status:'ready',importToken:'tok-cancel',sourceFileName:'a.xlsx'};statementFixture.controller.commands.importTemplate()`);
     await tick();
@@ -151,16 +160,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await tick();
     await js(`statementFixture.top().querySelector('.icon-close').click()`);
     await tick();
-    await js(`statementFixture.next.prepareImport={status:'ready',importToken:'tok-fail',sourceFileName:'c.xlsx'};statementFixture.controller.commands.importTemplate()`);
+    await js(`statementFixture.next.prepareImport={status:'ready',importToken:'tok-fail',sourceFileName:'c.xlsx',bankOptions:statementFixture.bankOptions};statementFixture.controller.commands.importTemplate()`);
     await tick();
-    // 输入法组合期间不过滤（否则打断拼音输入），组合结束后去掉中文。
-    assert.deepEqual(await js(`(()=>{const input=statementFixture.top().querySelector('[data-field="bankName"]');
-      input.value='db中';input.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));const composing=input.value;
-      input.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'中'}));return {composing,ended:input.value};})()`),
-      { composing: 'db中', ended: 'db' });
-    await js(`{const f=statementFixture;const top=f.top();for(const [field,value] of [['bankName','dbs'],['region','sg']]){const input=top.querySelector('[data-field="'+field+'"]');input.value=value;input.dispatchEvent(new InputEvent('input',{bubbles:true}));}
+    await js(`{const f=statementFixture;const top=f.top();f.pick('bankName','DBS');f.pick('region','SG');
       f.next.templateImport={status:'error',message:'模板文件在确认期间已变化，请重新点击【导入模板】选择文件',errorReportReady:true};
-      top.querySelector('[data-field="region"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));}void 0;`);
+      top.querySelector('[data-action="confirm"]').click();}void 0;`);
     await tick(); await tick();
     assert.deepEqual(await js(`({count:statementFixture.root.childElementCount,text:statementFixture.text(),
       discards:statementFixture.calls.filter(call=>call.name==='discardImport').map(call=>call.args[0]),

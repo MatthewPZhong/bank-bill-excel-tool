@@ -140,12 +140,18 @@ function findCurrencyTokens(text, knownCodes, accountHits = []) {
   return Array.from(new Set(tokens));
 }
 
+// v3.2.31：按账单币种维护的网银账单账户号（byCurrency）对应几个清结算账号，名称只能确定到网银账单账户号本身：以它作为
+//   识别出的账号，分配后按各行币种换成清结算账号
+function clearingTargetOf(bankId, mapping) {
+  return mapping && mapping.byCurrency ? normalizeText(bankId) : normalizeText(mapping && mapping.clearingAccountId);
+}
+
 // 账户映射（网银账单账户号 → 清结算系统银行账号）在名称中的命中，映射时预先算好，识别时不再需要账户映射
 function findBridgeHits(text, accountMappingByBankId = {}) {
   const clearingByBankId = new Map();
   Object.entries(accountMappingByBankId || {}).forEach(([bankId, mapping]) => {
     const normalizedBankId = normalizeText(bankId);
-    const clearingAccountId = normalizeText(mapping && mapping.clearingAccountId);
+    const clearingAccountId = clearingTargetOf(bankId, mapping);
     if (normalizedBankId && clearingAccountId) clearingByBankId.set(normalizedBankId, clearingAccountId);
   });
   const bankIds = Array.from(clearingByBankId.keys());
@@ -256,7 +262,7 @@ function buildBigAccountNameSources({
       accountMappings: Object.freeze(Object.entries(accountMappingByBankId || {})
         .map(([bankId, mapping]) => Object.freeze({
           bankId: normalizeText(bankId),
-          clearingAccountId: normalizeText(mapping && mapping.clearingAccountId)
+          clearingAccountId: clearingTargetOf(bankId, mapping)
         }))
         .filter((mapping) => mapping.bankId && mapping.clearingAccountId))
     } : {})
@@ -293,6 +299,10 @@ function recognizeBigAccountFromText({
   if (!maintainedIdSet.has(merchantIds[0])) return { status: 'ambiguous', reason: 'unmaintained-account' };
 
   const merchantId = merchantIds[0];
+  // v3.2.31：按币种维护的网银账单账户号，账单里没有维护的币种由生成前核对按文件、币种、行号列出，这里不因它转确认页
+  //   （确认页选的仍是这个账户号，改变不了结果）；名称里写的币种照常核对
+  const currencyMapped = (Array.isArray(maintainedBigAccounts) ? maintainedBigAccounts : [])
+    .some((account) => account && account.accountMapping && normalizeText(account.merchantId) === merchantId);
   const accountCurrencies = Array.from(new Set(options
     .filter((option) => option.merchantId === merchantId)
     .map((option) => option.currency)
@@ -309,10 +319,12 @@ function recognizeBigAccountFromText({
   if (tokens.length === 1) {
     const currency = accountCurrencies.find((item) => item.toUpperCase() === tokens[0]);
     if (!currency) return { status: 'ambiguous', reason: 'currency-mismatch' };
-    if (accountOnly) return { status: 'ok', merchantId, currency: '', nameCurrency: currency, accountCurrencies };
+    if (accountOnly) {
+      return { status: 'ok', merchantId, currency: '', nameCurrency: currency, accountCurrencies, ...(currencyMapped ? { currencyMapped } : {}) };
+    }
     return { status: 'ok', merchantId, currency };
   }
-  if (accountOnly) return { status: 'ok', merchantId, currency: '', accountCurrencies };
+  if (accountOnly) return { status: 'ok', merchantId, currency: '', accountCurrencies, ...(currencyMapped ? { currencyMapped } : {}) };
   if (accountCurrencies.length === 1) return { status: 'ok', merchantId, currency: accountCurrencies[0] };
   return { status: 'ambiguous', reason: 'currency-missing' };
 }
@@ -358,7 +370,9 @@ function mentionsOtherAccount(text, owns, others) {
 //   各账号的先后顺序。
 //   只确定账号的识别结果（accountOnly，currency 为空）：各行币种须都在该账号维护的币种（accountCurrencies）里，名称里写了
 //   币种（nameCurrency）时各行须都是这个币种，否则同样是 content-currency
-function findNameRecognitionContentConflict({ merchantId, currency, nameCurrency = '', accountCurrencies = null } = {}, content = null) {
+function findNameRecognitionContentConflict({
+  merchantId, currency, nameCurrency = '', accountCurrencies = null, currencyMapped = false
+} = {}, content = null) {
   if (!content) return '';
   if (content.unverifiable) return 'content-unverifiable';
   const recognizedId = normalizeText(merchantId);
@@ -370,7 +384,7 @@ function findNameRecognitionContentConflict({ merchantId, currency, nameCurrency
     const allowed = new Set(listOf(accountCurrencies).map((code) => code.toUpperCase()));
     const expected = normalizeText(nameCurrency).toUpperCase();
     if (listOf(content.currencies).some((code) => (
-      !allowed.has(code.toUpperCase()) || (expected !== '' && code.toUpperCase() !== expected)
+      (!currencyMapped && !allowed.has(code.toUpperCase())) || (expected !== '' && code.toUpperCase() !== expected)
     ))) return 'content-currency';
   } else if (listOf(content.currencies).some((code) => code.toUpperCase() !== recognizedCurrency)) {
     return 'content-currency';

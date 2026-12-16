@@ -19,7 +19,7 @@ function sha256(content) {
   return createHash('sha256').update(content).digest('hex');
 }
 
-function setup(t, { runTask, appendLog = null } = {}) {
+function setup(t, { runTask, appendLog = null, deliveryModes = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-job-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'exchange');
@@ -53,6 +53,7 @@ function setup(t, { runTask, appendLog = null } = {}) {
     log: { append: (entry) => (appendLog ? appendLog(entry, logs) : logs.push(entry)) },
     getStagingRoot: () => stagingRoot,
     getRuleVersion: () => '3.2.25',
+    ...(deliveryModes ? { getDeliveryMode: () => deliveryModes.current } : {}),
     writeErrorReport: (payload) => { reports.push(payload); return { fileName: 'report.txt' }; },
     reportSystemError: () => '/logs/2026-11-25.log'
   });
@@ -836,4 +837,37 @@ test('去掉旧日期明细的说明写不进任务记录：不交付，按失�
   assert.equal((await context.runner.processFolder(FOLDER, context.root)).status, 'error');
   assert.equal(outbox(context.root).includes('b.xlsx'), false);
   assert.match(readResult(context.root).message, /没有交付/);
+});
+
+test('v3.2.31 分渠道交付：回执与账本带 channel；改了勾选后重新投递相同内容重新生成，没改时只重写回执', async (t) => {
+  const deliveryModes = { current: 'by-channel' };
+  const context = setup(t, {
+    deliveryModes,
+    runTask: async ({ stagingDirectory, splitByChannel, deliver: write }) => {
+      const file = path.join(stagingDirectory, 'balance.xlsx');
+      fs.writeFileSync(file, 'balance');
+      const outputs = write(splitByChannel
+        ? ['EU', 'US'].map((location) => ({
+          sourcePath: file, name: `ZXC-${location}-BALANCE-2026-11-25.xlsx`, billType: 'BALANCE', rows: 1, channel: `ZXC-${location}`
+        }))
+        : [{ sourcePath: file, name: '2-BALANCE-2026-11-25.xlsx', billType: 'BALANCE', rows: 2 }]);
+      return { outputs, notes: [] };
+    }
+  });
+  deliver(context.root);
+  assert.equal((await context.runner.processFolder(FOLDER, context.root)).status, 'ok');
+  const files = [
+    { name: 'ZXC-EU-BALANCE-2026-11-25.xlsx', billType: 'BALANCE', rows: 1, channel: 'ZXC-EU' },
+    { name: 'ZXC-US-BALANCE-2026-11-25.xlsx', billType: 'BALANCE', rows: 1, channel: 'ZXC-US' }
+  ];
+  assert.deepEqual(readResult(context.root).files, files);
+  redeliver(context.root, 1);
+  assert.equal((await context.runner.processFolder(FOLDER, context.root)).status, 'reissued');
+  assert.deepEqual(readResult(context.root).files, files);
+
+  deliveryModes.current = 'merged';
+  redeliver(context.root, 2);
+  assert.equal((await context.runner.processFolder(FOLDER, context.root)).status, 'ok');
+  assert.deepEqual(readResult(context.root).files, [{ name: '2-BALANCE-2026-11-25.xlsx', billType: 'BALANCE', rows: 2 }]);
+  assert.deepEqual(outbox(context.root), ['2-BALANCE-2026-11-25.xlsx', 'DONE', 'result.json']);
 });

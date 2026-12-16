@@ -111,6 +111,7 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'automation:list-bindings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:open-log', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'automation:set-enabled', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'automation:set-split-by-channel', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.24「余额校验」模式【导入文件】：选余额账单并解析进内存的只读预检
   { batchPolicy: 'exclude', channel: 'balance-check:import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.16 模板管理【余额管理】：余额种子只读查询
@@ -129,6 +130,7 @@ const newPreparationPolicies = [
   // v3.2.15：网银账单渠道只读查询
   { batchPolicy: 'exclude', channel: 'channel-account-mapping:list-conflicts', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'channel:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'channel:list-account-banks', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17：补录余额「导入余额文件」只读预检
   { batchPolicy: 'exclude', channel: 'file:import-balance-seed-file', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.26「设置 → 通用设置」：开机自启动、开启应用后台
@@ -310,7 +312,7 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 223 项（167 + 基线后新增 56）。
   // v3.2.30 业务OP校验新增 4 个 exclude 通道（223 → 227）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 227);
+  assert.equal(policies.length, 229);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

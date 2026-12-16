@@ -33,7 +33,7 @@ const {
   parseLogicValueToken,
   resolveLogicValue
 } = require('./file-service/logic-value');
-const { createAccountMappingLookup } = require('./file-service/account-mapping-lookup');
+const { createAccountMappingLookup, resolveClearingAccountByCurrency } = require('./file-service/account-mapping-lookup');
 const {
   buildSourceRowKey,
   describeDuplicateKeeperReplacementConflicts,
@@ -302,6 +302,8 @@ function buildMappedRows({
   // v3.2.30「币种取自账单内容」：币种只取账单内容，不用账户映射「无币种时的币种」兜底（含拆分行的底稿），
   //   空币种由生成前核对拦下（spec D5、D6；Codex 审查第 1 轮 P1 ⚠️ 资金口径）
   rowCurrencyFromContent = false,
+  // v3.2.31：勾选「不同地区共用该模板」——账户归哪个地区按账号 + 币种核对，同样不用兜底币种补空币种，由生成前核对拦下
+  sharesLocations = false,
   // v3.2.19：原始账单预处理「过滤账单」的过滤规则（main.js 只在勾选且规则有效时下发，否则为 null）
   preprocessRowFilterRules = null,
   // v3.2.19：原始账单预处理「重复账单过滤」——为 true 时每个源行的内容指纹写入 rowMetas[i].sourceRowKey，
@@ -445,7 +447,19 @@ function buildMappedRows({
   const nameSourceField = normalizeCell(amountMappingRules.nameSourceField);
   const accountSourceField = normalizeCell(amountMappingRules.accountSourceField);
   const signedAmountSourceField = normalizeCell(amountMappingRules.signedAmountSourceField);
-  const selectedMerchantId = normalizeCell(selectedBigAccount?.merchantId);
+  // v3.2.31：按账单币种维护的网银账户号要等该行币种确定后才知道清结算账号。映射时 MerchantId 先写占位值（拆分、费用账单行
+  //   照常沿用），全部行生成后按各行币种换成清结算账号（见 applyAccountMappingByCurrency 处）。所选大账号是网银账户号时同样处理
+  const accountMappingByPlaceholder = new Map();
+  const mapsAccountByCurrency = sharesLocations || Object.values(accountMappingByBankId || {}).some((mapping) => mapping && mapping.byCurrency);
+  const usesFallbackCurrency = !rowCurrencyFromContent && !sharesLocations;
+  const accountPlaceholder = (bankId, mapping) => {
+    const placeholder = `\u0000account-by-currency:${bankId}`;
+    accountMappingByPlaceholder.set(placeholder, { bankId, mapping });
+    return placeholder;
+  };
+  const selectedMerchantId = selectedBigAccount?.accountMapping?.byCurrency
+    ? accountPlaceholder(normalizeCell(selectedBigAccount.merchantId), selectedBigAccount.accountMapping)
+    : normalizeCell(selectedBigAccount?.merchantId);
   const selectedCurrency = normalizeCell(selectedBigAccount?.currency);
   const amountSplitEnabled = Boolean(amountSplitByField && amountSplitByField.enabled);
   const amountSplitRules = amountSplitEnabled && Array.isArray(amountSplitByField.rules)
@@ -1943,9 +1957,10 @@ function buildMappedRows({
       const key = `${sourceField}\u0000${rawCurrency}`;
       if (!resolvedCurrencyByKey.has(key)) {
         // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15，见下方主映射处）
+        // 账户映射按币种维护时币种也决定账号，同一口径（v3.2.31）
         const currencyResult = resolveCurrencyValue(rawCurrency, currencyMappings, {
-          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent,
-          knownCodeCase: rowCurrencyFromContent
+          allowFuzzy: !merchantIdUsesCurrencyMapping && !rowCurrencyFromContent && !mapsAccountByCurrency,
+          knownCodeCase: rowCurrencyFromContent || mapsAccountByCurrency
         });
         if (currencyResult.issue) {
           issues.push({
@@ -2748,12 +2763,17 @@ function buildMappedRows({
           // 「币种取自账单内容」同样只认代码与精确名称（用户决定，2026-12-15 ⚠️ 资金口径）：每行币种决定记到大账号的哪个币种，
           //   模糊命中按原文输出，由生成前逐行核对按未维护拦下
           //   小写 usd 这类写法转成大写代码 USD 后照常生成（用户决定，2026-12-15，不拦）
+          // v3.2.31 账户映射按币种维护的账户号同样如此（⚠️ 资金口径）：模糊匹配把「人民币（离岸）」认成 CNY 会记到在岸的清结算账号
+          const rowBankId = mapsAccountByCurrency ? normalizeCell(resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row)).replace(/\s+/g, '') : '';
+          //   勾选共用地区的模板按账号 + 币种定地区，也只认代码与精确名称
+          const accountByCurrency = sharesLocations || Boolean(selectedBigAccount?.accountMapping?.byCurrency)
+            || Boolean(rowBankId && findAccountMapping(rowBankId)?.byCurrency);
           const currencyResult = resolveCurrencyValue(rawValue, currencyMappings, {
-            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent,
-            knownCodeCase: rowCurrencyFromContent
+            allowFuzzy: !merchantIdUsesCurrencyMapping && !balanceStatement && !rowCurrencyFromContent && !accountByCurrency,
+            knownCodeCase: rowCurrencyFromContent || accountByCurrency
           });
 
-          if ((!currencyResult.value || currencyResult.value === '') && !rowCurrencyFromContent) {
+          if ((!currencyResult.value || currencyResult.value === '') && (usesFallbackCurrency || balanceStatement)) {
             const merchantIdValue = resolveRawValueByMapping(mappingByFieldParam['MerchantId'], row);
             // v3.2.24 余额账单：与 MerchantId 查账户映射同一个键（去掉账号中间的空白），兜底币种取自同一条账户映射
             const merchantIdNormalized = balanceStatement
@@ -2806,6 +2826,16 @@ function buildMappedRows({
 
           const accountMapping = findAccountMapping(originalValue);
           if (accountMapping !== undefined) {
+            if (accountMapping && accountMapping.byCurrency) {
+              // 账单没有币种、由币种留空那一行的「缺币种时填」补上时，账号也取那一行，不按补上的币种去找别的行。
+              //   拆分行的币种另取，仍按各行最终的币种换
+              const currencyMapping = mappingByFieldParam['Currency'];
+              const usesBlankRow = !rowUsesBillSplit && !selectedCurrency && (usesFallbackCurrency || balanceStatement)
+                && accountMapping.noCurrency && accountMapping.currency && accountMapping.clearingAccountId
+                && !normalizeCell(Array.isArray(currencyMapping) ? currencyMapping[0] : currencyMapping).startsWith(FIXED_FIELD_VALUE_PREFIX)
+                && normalizeCell(resolveRawValueByMapping(currencyMapping, row)) === '';
+              return usesBlankRow ? accountMapping.clearingAccountId : accountPlaceholder(originalValue, accountMapping);
+            }
             return typeof accountMapping === 'object' ? accountMapping.clearingAccountId : String(accountMapping);
           }
 
@@ -3099,6 +3129,29 @@ function buildMappedRows({
           issues.push({ type: 'currency-big-account-unmapped', rowNumber, rawValue: maskRestoredLongIntegers(currency) });
         }
       } : {})
+    });
+  }
+
+  // v3.2.31 applyAccountMappingByCurrency：按各行币种换成清结算账号。该账户号没有维护这个币种、也没有币种留空的行时账号留空，
+  //   明细记 rowMetas[].unmappedAccount 由生成前核对整批拦下（不按原账户号输出）；余额账单逐行提示、记为无法校验
+  if (accountMappingByPlaceholder.size) {
+    const merchantIdIndex = orderedTargetFields.indexOf('MerchantId');
+    const currencyIndex = orderedTargetFields.indexOf('Currency');
+    mappedRows.slice(1).forEach((mappedRow, index) => {
+      const pending = Array.isArray(mappedRow) ? accountMappingByPlaceholder.get(mappedRow[merchantIdIndex]) : null;
+      if (!pending) return;
+      const currency = currencyIndex < 0 ? '' : normalizeCell(mappedRow[currencyIndex]);
+      const clearingAccountId = resolveClearingAccountByCurrency(pending.mapping, currency);
+      mappedRow[merchantIdIndex] = clearingAccountId;
+      if (clearingAccountId) return;
+      rowMetas[index] = { ...rowMetas[index], unmappedAccount: { bankId: pending.bankId, currency } };
+      if (balanceStatement || collectCurrencyBigAccountUnmapped) {
+        issues.push({
+          type: 'account-mapping-currency-unmapped',
+          rowNumber: (rowMetas[index] && rowMetas[index].sourceRowNumber) || index + 2,
+          rawValue: maskRestoredLongIntegers(currency)
+        });
+      }
     });
   }
 

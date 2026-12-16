@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const acorn = require('acorn');
+const { withStatementMainDefaults } = require('../../helpers/statement-main-defaults');
 const XLSX = require('xlsx');
 const { buildMappedRows } = require('../../../src/backend/file-service');
 const { buildExpectedHeaderCandidates, normalizeCell } = require('../../../src/backend/file-service/common');
@@ -23,7 +24,12 @@ const deps = {
 function load(name) {
   const node = ast.body.find((n) => n.type === 'FunctionDeclaration' && n.id.name === name);
   assert.ok(node, name);
-  return Function(...Object.keys(deps), `return (${source.slice(node.start, node.end)});`)(...Object.values(deps));
+  const functionSource = (key) => {
+    const found = ast.body.find((n) => n.type === 'FunctionDeclaration' && n.id.name === key);
+    return found ? source.slice(found.start, found.end) : '';
+  };
+  const [names, values] = withStatementMainDefaults(name, Object.keys(deps), Object.values(deps), functionSource);
+  return Function(...names, `return (${functionSource(name)});`)(...values);
 }
 for (const name of ['findBigAccountMatchInRows', 'identifyAccountsFromRecognitionBasis',
   'findSelfInputBigAccountBridge', 'selectPendingBigAccountRows', 'isHeaderOnlyDetailRows', 'identifyAccountBlocks',

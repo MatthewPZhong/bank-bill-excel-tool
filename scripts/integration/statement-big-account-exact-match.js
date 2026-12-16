@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -98,6 +99,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -244,8 +246,8 @@ const WALLET_SUMMARY_ROWS = [
 function draftMappings(toggle) {
   return [
     { templateField: 'BillDate', mappedField: 'Date', mappedFields: [] },
-    // MerchantId 由大账号决定（界面上的「自己输入」+ 维护多个大账号）
-    { templateField: 'MerchantId', mappedField: '自己输入', mappedFields: [] },
+    // MerchantId 由大账号决定（界面上的「取清结算系统银行账户信息表」）
+    { templateField: 'MerchantId', mappedField: '取清结算系统银行账户信息表', mappedFields: [] },
     { templateField: 'Credit Amount', mappedField: 'Credit', mappedFields: [] },
     { templateField: 'Debit Amount', mappedField: 'Debit', mappedFields: [] },
     { templateField: TOGGLE, mappedField: toggle, mappedFields: [] }
@@ -398,7 +400,7 @@ function verifyBundleAndReferences(dir, database, main, template) {
     main.resolveTemplateBundleVersion([entry]),
     CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION,
     CONSTANTS.SUPPORTED_BUNDLE_VERSION
-  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16, 16], '④ 勾选时写 v16（可读最高版本同为 16），未勾选时版本不变');
+  ], [CONSTANTS.BASE_BUNDLE_VERSION, CONSTANTS.BASE_BUNDLE_VERSION, 16, 16, 16, 17], '④ 勾选时写 v16（可读最高版本为 17），未勾选时版本不变');
   const bundlePath = path.join(dir, 'bundle.json');
   fs.writeFileSync(bundlePath, JSON.stringify({ bundleVersion: main.resolveTemplateBundleVersion([entry]), channels: [], templates: [entry] }), 'utf8');
   const readEntry = main.readTemplateBundleFile(bundlePath).templates[0];
