@@ -41,10 +41,11 @@ const BIG_ACCOUNTS = [
 //   unverifiedWindows：表头上方有无法核对原值的长数字的段；matchedTemplateId：按文件名映射模板导入时命中的模板
 //   longNumberWindows：表头上方有没有原文的 16 位及以上数字的段；mappedAccount：[MerchantId, Currency]，行里已映射出的值
 //   preHeaderRows / accountMappingByBankId：首个表头之前的原表内容与账户映射（读取时记入名称来源）
+//   bidirectionalSubstring：模板勾选了「采用双向子串识别账户号」（v3.2.30；识别依据带同名标记）
 function createEntry(filePath, {
   contentWindows = [[]], named = true, sheetNames = ['Sheet1'], bridgeClearingIds = null, skipDirect = false,
   unverifiedWindows = [], matchedTemplateId = null, longNumberWindows = [], mappedAccount = ['', ''], preHeaderRows = [],
-  accountMappingByBankId = {}, issues = null
+  accountMappingByBankId = {}, issues = null, bidirectionalSubstring = false
 } = {}) {
   const detailRows = [['MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ['', '', '', '100'], [...mappedAccount, '10', '']];
   detailRows.rowMetas = [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }];
@@ -60,6 +61,7 @@ function createEntry(filePath, {
         ...(longNumberWindows.includes(index) ? { longNumberWithoutSourceText: true } : {})
       }))),
       bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIds ? bridgeClearingIds.slice() : contentWindows.map(() => '')),
+      ...(bidirectionalSubstring ? { bidirectionalSubstring: true } : {}),
       ...(named ? {
         nameSources: buildBigAccountNameSources({
           filePath, sheetNames, accountMappingByBankId, ooxmlWorkbook: true,
@@ -163,6 +165,31 @@ test('v3.2.25 顺序证据（D5）：内容里识别出的账号与名称不一�
   const agreed = buildContext([clean, agreeing]);
   assert.deepEqual(buildAssignments(agreed, buildEvidence(agreed)).map((item) => [item.merchantId, item.currency]),
     [['7654321', 'EUR'], ['1234567', 'USD']]);
+});
+
+// v3.2.30（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §7.3）：按内容直接识别默认只认完全相同，名称识别
+//   与内容是否一致的判断随之变化——内容里只有另一个账号的一段（尾号、笔数这类短数字）不再算冲突；完整写出另一个账号
+//   （单独一格或与文字同格）照旧算。模板勾选「采用双向子串识别账户号」后片段也算冲突（与 v3.2.29 相同）
+test('v3.2.30 顺序证据：内容里只有另一个账号的一段时，未勾选双向子串按名称识别，勾选后算冲突；完整写出另一个账号两种设置都算冲突', () => {
+  const buildEvidence = loadEvidenceBuilder();
+  const check = (options) => {
+    const entry = createEntry('/private/in/1234567_USD.xlsx', options);
+    const context = buildContext([entry]);
+    const evidence = buildEvidence(context);
+    const assignments = buildAssignments(context, evidence);
+    return [evidence.files[0].nameRecognized === true, evidence.files[0].rows[0].accountKey, evidence.files[0].rows[0].matchKind,
+      assignments ? assignments.map((item) => item.merchantId) : null];
+  };
+  // 4321 是 7654321 的尾号，不是 1234567 的一段
+  assert.deepEqual(check({ contentWindows: [['4321']] }), [true, '1234567\u0000USD', 'exact', ['1234567']]);
+  assert.deepEqual(check({ contentWindows: [['4321']], bidirectionalSubstring: true }), [false, '7654321\u0000USD', 'fuzzy', null]);
+  for (const bidirectionalSubstring of [false, true]) {
+    // 账号与文字写在同一格：按内容提取只在勾选后给出结果，名称识别两种设置都不采用
+    assert.deepEqual(check({ contentWindows: [['Account No: 7654321']], bidirectionalSubstring }),
+      [false, bidirectionalSubstring ? '7654321\u0000USD' : '', bidirectionalSubstring ? 'fuzzy' : '', null], String(bidirectionalSubstring));
+    assert.deepEqual(check({ contentWindows: [['7654321']], bidirectionalSubstring }), [false, '7654321\u0000USD', 'exact', null],
+      String(bidirectionalSubstring));
+  }
 });
 
 test('v3.2.25 顺序证据：名称识别不出时沿用内容识别；Sheet 名可识别；一个文件多段账户时不按名称识别', () => {

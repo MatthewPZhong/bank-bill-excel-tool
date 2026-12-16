@@ -22,6 +22,8 @@
     const TEMPLATE_DATE_FORMAT_ROW_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
     // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」的 Tips（用户原文）
     const NEGATIVE_AMOUNT_CONVERSION_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
+    // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「个性化映射设置 → 采用双向子串识别账户号」的 Tips
+    const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -5224,6 +5226,8 @@
       const FILE_NAME_ACCOUNT_RECOGNITION_FIELD = '优先识读文件名/sheet名';
       // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」只有勾选框，带 Tips（与 main.js NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD 一致）
       const NEGATIVE_AMOUNT_CONVERSION_FIELD = '发生额存在负数';
+      // v3.2.30：「个性化映射设置 → 采用双向子串识别账户号」只有勾选框，带 Tips（与 main.js BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD 一致）
+      const BIDIRECTIONAL_ACCOUNT_MATCH_FIELD = '采用双向子串识别账户号';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
       const FEATURE_FILTER_SETTING_LABEL = '特征值设置';
       const preprocessFields = Array.isArray(payload.preprocessFields) && payload.preprocessFields.length
@@ -5447,6 +5451,7 @@
       // v3.2.28（spec §4.4）：「个性化映射设置」各行按名称字数从少到多自上而下排列（每个字符算 1 个字，英文字母、符号也算；
       //   字数相同保持原先后）。「存在特殊日期格式」「特征值设置」不是映射字段，用占位参与排序；整组放在第一个高级字段的位置。
       //   载荷里没有高级字段（旧载荷）时原样返回：不渲染这一组、日期行和「特征值设置」（同此前）。
+      //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在这一组的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
       const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
       const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
       function orderPersonalizedMappingFields(targetFields) {
@@ -5461,10 +5466,13 @@
             items.push({ key: PERSONALIZED_FEATURE_SETTING_ITEM, label: FEATURE_FILTER_SETTING_LABEL });
           }
         });
+        const pinnedLast = items.filter((item) => item.key === BIDIRECTIONAL_ACCOUNT_MATCH_FIELD).map((item) => item.key);
         const ordered = items
+          .filter((item) => item.key !== BIDIRECTIONAL_ACCOUNT_MATCH_FIELD)
           .map((item, index) => ({ key: item.key, index, length: Array.from(item.label).length }))
           .sort((left, right) => left.length - right.length || left.index - right.index)
-          .map((item) => item.key);
+          .map((item) => item.key)
+          .concat(pinnedLast);
         const rest = targetFields.filter((field) => !isAdvanced(field));
         return { fields: [...rest.slice(0, firstIndex), ...ordered, ...rest.slice(firstIndex)], head: ordered[0] };
       }
@@ -5533,6 +5541,17 @@
           renderMappingToggleRow(fieldName, {
             label: fieldName,
             tips: NEGATIVE_AMOUNT_CONVERSION_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === BIDIRECTIONAL_ACCOUNT_MATCH_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: BIDIRECTIONAL_ACCOUNT_MATCH_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''

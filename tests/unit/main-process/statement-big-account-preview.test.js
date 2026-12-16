@@ -218,8 +218,8 @@ test('self-input 单文件多 block 按 ordinal 独立桥接，未识别 block f
     }
   });
   assert.deepEqual(provisionalBasis.bridgeCandidatesByBlock, [
-    [{ sourceRow: 1, clearingAccountId: 'M001' }],
-    [{ sourceRow: 4, clearingAccountId: 'M002' }]
+    [{ sourceRow: 1, clearingAccountId: 'M001', matchType: 'exact' }],
+    [{ sourceRow: 4, clearingAccountId: 'M002', matchType: 'exact' }]
   ]);
   assert.equal(Object.hasOwn(provisionalBasis, 'rawRows'), false);
 
@@ -446,11 +446,13 @@ test('self-input 后块不得把前块交易行中的 bankId 误归为 bridge', 
     expectedSourceHeaders: ['Date', 'Amount'],
     accountMappingByBankId: {
       BANK1: { clearingAccountId: 'M001' }
-    }
+    },
+    // v3.2.30：模糊候选只在勾选「采用双向子串识别账户号」时才有
+    bidirectionalSubstring: true
   });
   assert.deepEqual(provisionalBasis.bridgeCandidatesByBlock, [
-    [{ sourceRow: 1, clearingAccountId: 'M001' }],
-    [{ sourceRow: 3, clearingAccountId: 'M001' }]
+    [{ sourceRow: 1, clearingAccountId: 'M001', matchType: 'exact' }],
+    [{ sourceRow: 3, clearingAccountId: 'M001', matchType: 'fuzzy' }]
   ]);
   const detailRows = [
     ['Credit Amount', 'Debit Amount'],
@@ -2164,7 +2166,7 @@ test('v3.2.22 直接识别大账号：混合批次中原表只有表头的文件
     'BIG_ACCOUNT_NOT_RECOGNIZED');
 });
 
-test('v3.2.29 表头上方识别账号：带空格的映射须整个出现在单元格里，不带空格的映射仍按双向子串', () => {
+test('v3.2.29 表头上方识别账号（v3.2.30 起为勾选「采用双向子串识别账户号」时的口径）：带空格的映射须整个出现在单元格里，不带空格的映射仍按双向子串', () => {
   const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
   const normalize = (value) => String(value == null ? '' : value).trim();
   const buildBasis = loadFunction(
@@ -2185,7 +2187,8 @@ test('v3.2.29 表头上方识别账号：带空格的映射须整个出现在单
     return finalizeBasis(buildBasis({
       rawRows: [...cellsAboveHeader.map((cell) => [cell]), ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
       expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
-      accountMappingByBankId
+      accountMappingByBankId,
+      bidirectionalSubstring: true
     }), rows).bridgeClearingIdsByBlock;
   };
   const spaced = { 'NGN wallet': { clearingAccountId: 'M001' } };
@@ -2207,7 +2210,7 @@ test('v3.2.29 表头上方识别账号：带空格的映射须整个出现在单
   }
 });
 
-test('v3.2.29 表头上方识别账号：带空格与不带空格的映射互为前缀时取单元格里完整写着的账号，与映射先后无关', () => {
+test('v3.2.29 表头上方识别账号（v3.2.30 起为勾选「采用双向子串识别账户号」时的口径）：带空格与不带空格的映射互为前缀时取单元格里完整写着的账号，与映射先后无关', () => {
   const { matchMerchantIds } = require('../../../src/main-process/big-account-recognition');
   const normalize = (value) => String(value == null ? '' : value).trim();
   const buildBasis = loadFunction(
@@ -2219,7 +2222,8 @@ test('v3.2.29 表头上方识别账号：带空格与不带空格的映射互为
   const first = (cells, entries) => buildBasis({
     rawRows: [...cells.map((cell) => [cell]), ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
     expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
-    accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+    accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }])),
+    bidirectionalSubstring: true
   }).bridgeCandidatesByBlock[0][0]?.clearingAccountId;
   const cases = [
     [[['NGNwallet', 'M001'], ['NGN wallet 2', 'M002']], {
@@ -2259,7 +2263,8 @@ test('v3.2.29 表头上方识别账号：带空格与不带空格的映射互为
       const basis = buildBasis({
         rawRows: [['账号：6222 0001 0001'], near, ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
         expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
-        accountMappingByBankId: Object.fromEntries(mappings.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+        accountMappingByBankId: Object.fromEntries(mappings.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }])),
+        bidirectionalSubstring: true
       });
       assert.equal(basis.bridgeCandidatesByBlock[0][0].clearingAccountId, 'M001', near.join(' '));
     }
@@ -2269,7 +2274,8 @@ test('v3.2.29 表头上方识别账号：带空格与不带空格的映射互为
     const basis = buildBasis({
       rawRows: [['付款方：NGN wallet'], ['币种', 'NGN', '账号：NGN001 活期'], ['Date', 'Amount', 'Desc'], ['2026-12-01', '1', 'x']],
       expectedSourceHeaders: ['Date', 'Amount', 'Desc'],
-      accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }]))
+      accountMappingByBankId: Object.fromEntries(entries.map(([bankId, clearingAccountId]) => [bankId, { clearingAccountId }])),
+      bidirectionalSubstring: true
     });
     assert.equal(basis.bridgeCandidatesByBlock[0][0].clearingAccountId, 'M009');
   }
@@ -2977,4 +2983,158 @@ test('指定模板补录余额后重新生成：银行在导入之后改过就�
   assert.throws(() => check('乙银行-GB', '甲银行'));
   assert.throws(() => check('', '甲银行'));
   assert.doesNotThrow(() => check('乙银行-GB', ''));
+});
+
+// v3.2.30（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4.1）：【提取大账号顺序】的取值顺序。
+//   用真实的匹配函数走完 识别依据 → 定稿 → 顺序证据，返回首个账号块的识别结果
+function recognizeFirstBlockForExactMatchSpec({
+  cellsAboveHeader, bigAccounts, accountMappings = {}, bidirectional = false, skipDirect = false
+}) {
+  const recognitionModule = require('../../../src/main-process/big-account-recognition');
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const findHeaders = loadFunction('findHeaderRowNumbersInRawRows',
+    ['normalizeCell', 'buildExpectedHeaderCandidates'], [normalize, buildExpectedHeaderCandidates]);
+  const buildBasis = loadFunction('buildBigAccountRecognitionBasis',
+    ['findHeaderRowNumbersInRawRows', 'normalizeCell', 'matchMerchantIds'], [findHeaders, normalize, recognitionModule.matchMerchantIds]);
+  const finalizeBasis = loadFunction('finalizeBigAccountRecognitionBasis',
+    ['identifyAccountBlocks', 'normalizeCell'], [loadFunction('identifyAccountBlocks', ['normalizeCell'], [normalize]), normalize]);
+  const identifyFromBasis = loadFunction('identifyAccountsFromRecognitionBasis', ['findBigAccountMatchInRows'],
+    [loadFunction('findBigAccountMatchInRows', ['normalizeCell', 'matchMerchantIds'], [normalize, recognitionModule.matchMerchantIds])]);
+  const findBridge = loadFunction('findSelfInputBigAccountBridge',
+    ['normalizeCell', 'matchMerchantIds'], [normalize, recognitionModule.matchMerchantIds]);
+  const buildEvidence = loadEvidenceBuilder(
+    ['path', 'normalizeCell', 'expandBigAccountConfigurations', 'identifyAccountsFromRecognitionBasis', 'findSelfInputBigAccountBridge', 'matchMerchantIds'],
+    [path, normalize, recognitionModule.normalizeMaintainedBigAccounts, identifyFromBasis, findBridge, recognitionModule.matchMerchantIds]
+  );
+
+  const headers = ['Time', 'Date', 'Credit', 'Debit'];
+  const headerRowNumber = cellsAboveHeader.length + 1;
+  const detailRows = [['Credit Amount', 'Debit Amount'], ['', '5000.5']];
+  detailRows.rowMetas = [{ sourceRowNumber: headerRowNumber + 1 }];
+  detailRows.headerBreaks = [];
+  const basis = finalizeBasis(buildBasis({
+    rawRows: [...cellsAboveHeader, headers, ['06:19:17', '24/09/2026', '', '5000.5']],
+    expectedSourceHeaders: headers,
+    accountMappingByBankId: accountMappings,
+    matchedHeaderRowNumbers: [headerRowNumber],
+    bidirectionalSubstring: bidirectional
+  }), detailRows);
+  Object.defineProperty(detailRows, 'bigAccountRecognitionBasis', { enumerable: false, value: basis });
+  const filePath = path.resolve('/private/exact-match/statement.csv');
+  const evidence = buildEvidence({
+    statementSelectionSessionId: 'exact-match-session',
+    bigAccounts,
+    // 模板 MerchantId 为多大账号标记：先直接识别、再用账户映射；「自己输入」不做直接识别
+    fileEntries: [{ filePath, detailRows, selfInputMerchant: true, skipDirectMerchantLookup: skipDirect }],
+    rows: [{ index: 0, filePath, fileName: 'statement.csv', fileBlockOrdinal: 0, sourceRowNumber: headerRowNumber + 1 }]
+  });
+  const row = evidence.files[0].rows[0];
+  return { merchantId: row.merchantId, currency: row.currency, matchKind: row.matchKind, basis };
+}
+
+// 与出问题的钱包账单同结构：表头上方只有笔数、合计、钱包名，没有任何单元格写着大账号
+const EXACT_MATCH_WALLET_ROWS = [
+  [],
+  ['', '', 'Currency', 'NGN', 'Transaction Type', 'All'],
+  ['', '', 'Number of Credit Transaction(s)', '0', 'Number of Debit Transaction(s)', '1'],
+  ['', '', 'Total Credit Amount', '0', 'Total Debit Amount', '5000.5'],
+  ['', '', 'Wallet Name', 'NGN Wallet 1', 'Total Number of Transactions', '1'],
+  []
+];
+const EXACT_MATCH_BIG_ACCOUNTS = [
+  { merchantId: '1002003001', currencies: ['NGN'] },
+  { merchantId: '0702003002', currencies: ['NGN'] },
+  { merchantId: '913468', currencies: ['USD'] }
+];
+const EXACT_MATCH_WALLET_MAPPINGS = {
+  'Default NGN Wallet': { clearingAccountId: '1002003001' },
+  'NGN Wallet 1': { clearingAccountId: '0702003002' }
+};
+
+test('v3.2.30 提取大账号：表头上方的笔数 1、0 不再被当成账号，钱包名按账户映射换出账号（勾选与否结果相同）', () => {
+  const recognize = (bidirectional, accountMappings = EXACT_MATCH_WALLET_MAPPINGS) => recognizeFirstBlockForExactMatchSpec({
+    cellsAboveHeader: EXACT_MATCH_WALLET_ROWS, bigAccounts: EXACT_MATCH_BIG_ACCOUNTS, accountMappings, bidirectional
+  });
+  const unchecked = recognize(false);
+  assert.deepEqual([unchecked.merchantId, unchecked.currency, unchecked.matchKind], ['0702003002', 'NGN', 'exact']);
+  assert.deepEqual(unchecked.basis.bridgeMatchTypesByBlock, ['exact']);
+  assert.equal(Object.hasOwn(unchecked.basis, 'bidirectionalSubstring'), false, '未勾选时识别依据不带标记');
+
+  // 勾选后大账号的模糊结果仍会有（笔数 1 是 913468 的一段），但排在账户映射的精确结果之后
+  const checked = recognize(true);
+  assert.equal(checked.basis.bidirectionalSubstring, true);
+  assert.deepEqual([checked.merchantId, checked.currency, checked.matchKind], ['0702003002', 'NGN', 'exact']);
+
+  // 没有账户映射：未勾选识别不到；勾选后沿用原来的模糊识别（同一档取最后一个）
+  assert.deepEqual([recognize(false, {}).merchantId, recognize(false, {}).matchKind], ['', '']);
+  const fuzzyOnly = recognize(true, {});
+  assert.deepEqual([fuzzyOnly.merchantId, fuzzyOnly.currency, fuzzyOnly.matchKind], ['913468', 'USD', 'fuzzy']);
+});
+
+test('v3.2.30 提取大账号：未勾选时只认完全相同的单元格', () => {
+  const recognize = (cells, options = {}) => {
+    const result = recognizeFirstBlockForExactMatchSpec({
+      cellsAboveHeader: cells.map((cell) => [cell]), bigAccounts: EXACT_MATCH_BIG_ACCOUNTS, ...options
+    });
+    return `${result.merchantId}|${result.matchKind}`;
+  };
+  // 与大账号完全相同（首尾空格不计）
+  assert.equal(recognize(['0702003002']), '0702003002|exact');
+  assert.equal(recognize(['  0702003002  ']), '0702003002|exact');
+  // 账号与别的字写在同一格、只差分隔符、只是账号的一段、数字丢了前导 0：都不算
+  for (const cell of ['账号：0702003002', 'NGN-0702003002', '0702-003-002', '003002', 702003002]) {
+    assert.equal(recognize([cell]), '|', String(cell));
+    assert.equal(recognize([cell], { accountMappings: { '0702003002': { clearingAccountId: '1002003001' } } }), '|', `账户映射：${cell}`);
+  }
+  // 与账户映射完全相同；带空格的网银账单账户号只差空格也算（沿用 v3.2.29）
+  assert.equal(recognize(['NGN Wallet 1'], { accountMappings: EXACT_MATCH_WALLET_MAPPINGS }), '0702003002|exact');
+  assert.equal(recognize(['NGNWallet1'], { accountMappings: EXACT_MATCH_WALLET_MAPPINGS }), '0702003002|exact');
+  assert.equal(recognize(['Wallet: NGN Wallet 1'], { accountMappings: EXACT_MATCH_WALLET_MAPPINGS }), '|');
+  // 两个完全相同的结果指向不同账号：取大账号（与两行的先后无关）
+  for (const cells of [['913468', 'NGN Wallet 1'], ['NGN Wallet 1', '913468']]) {
+    assert.equal(recognize(cells, { accountMappings: EXACT_MATCH_WALLET_MAPPINGS }), '913468|exact', cells.join(' / '));
+  }
+  // MerchantId 为「自己输入」的模板不做直接识别，只用账户映射的精确结果
+  assert.equal(recognize(['913468', 'NGN Wallet 1'], { accountMappings: EXACT_MATCH_WALLET_MAPPINGS, skipDirect: true }), '0702003002|exact');
+  assert.equal(recognize(['913468'], { accountMappings: EXACT_MATCH_WALLET_MAPPINGS, skipDirect: true }), '|');
+});
+
+test('v3.2.30 提取大账号：勾选「采用双向子串识别账户号」后模糊结果排在两档精确结果之后', () => {
+  const recognize = (cells, accountMappings = EXACT_MATCH_WALLET_MAPPINGS) => {
+    const result = recognizeFirstBlockForExactMatchSpec({
+      cellsAboveHeader: cells.map((cell) => [cell]), bigAccounts: EXACT_MATCH_BIG_ACCOUNTS, accountMappings, bidirectional: true
+    });
+    return `${result.merchantId}|${result.matchKind}`;
+  };
+  // ① 与大账号完全相同 ＞ ② 账户映射精确
+  assert.equal(recognize(['913468', 'NGN Wallet 1']), '913468|exact');
+  // ② 账户映射精确 ＞ ③ 大账号模糊（离表头更近也不抢先）
+  assert.equal(recognize(['NGN Wallet 1', 'Account: 913468']), '0702003002|exact');
+  assert.equal(recognize(['Account: 913468', 'NGN Wallet 1']), '0702003002|exact');
+  // ③ 大账号模糊 ＞ ④ 账户映射模糊
+  assert.equal(recognize(['Wallet: NGN Wallet 1', 'Account: 913468']), '913468|fuzzy');
+  assert.equal(recognize(['Account: 913468', 'Wallet: NGN Wallet 1']), '913468|fuzzy');
+  // ④ 只有账户映射的模糊结果（经账户映射的命中类型沿用 exact）
+  assert.equal(recognize(['Wallet: NGN Wallet 1']), '0702003002|exact');
+  // 模糊结果沿用原口径：去分隔符后相同、账号的一段都算，同一档取最后一个
+  assert.equal(recognize(['0702-003-002'], {}), '0702003002|fuzzy');
+  assert.equal(recognize(['003002'], {}), '0702003002|fuzzy');
+});
+
+test('v3.2.30 提取大账号：没有记下命中类型的账户映射候选按模糊处理，不排到大账号的模糊结果之前', () => {
+  const normalize = (value) => String(value == null ? '' : value).trim();
+  const finalizeBasis = loadFunction('finalizeBigAccountRecognitionBasis',
+    ['identifyAccountBlocks', 'normalizeCell'], [loadFunction('identifyAccountBlocks', ['normalizeCell'], [normalize]), normalize]);
+  const detailRows = [['Credit Amount', 'Debit Amount'], ['1', '']];
+  detailRows.rowMetas = [{ sourceRowNumber: 4 }];
+  detailRows.headerBreaks = [];
+  const finalize = (candidates) => finalizeBasis({
+    version: 1,
+    headerWindows: [{ headerRowNumber: 3, candidateRows: [['x']], candidateSourceRows: [1] }],
+    bridgeCandidatesByBlock: [candidates]
+  }, detailRows);
+  assert.deepEqual(finalize([{ sourceRow: 1, clearingAccountId: 'M001' }]).bridgeMatchTypesByBlock, ['fuzzy']);
+  assert.deepEqual(finalize([{ sourceRow: 1, clearingAccountId: 'M001', matchType: 'exact' }]).bridgeMatchTypesByBlock, ['exact']);
+  assert.deepEqual(finalize([]).bridgeMatchTypesByBlock, ['']);
+  assert.deepEqual(finalize([]).bridgeClearingIdsByBlock, ['']);
 });

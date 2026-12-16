@@ -361,6 +361,8 @@ function createEnvironment(dir, label, overrides = {}) {
     FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION: '是',
     NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD: '发生额存在负数',
     NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION: '是',
+    BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD: '采用双向子串识别账户号',
+    BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION: '是',
     // v3.2.21：原始账单预处理「跨 Sheet 回填」（本脚本不使用，仅满足生成配置的依赖）
     CROSS_SHEET_BACKFILL_MAPPING_FIELD: '跨 Sheet 回填',
     CROSS_SHEET_BACKFILL_ENABLED_OPTION: '是',
@@ -457,7 +459,7 @@ function createEnvironment(dir, label, overrides = {}) {
     'normalizeMappedFields',
     'getMappingFieldValues',
     'getPrimaryMappedField',
-    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
+    'buildStatementGenerationConfig', 'buildPreprocessRowFilterRules', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isBidirectionalAccountMatchEnabled', 'isCrossSheetBackfillEnabled', 'buildCrossSheetBackfillRule', 'usesLogicValueMapping', 'isLegacyLogicValueDirectReference',
     'resolveStatementFeatureFilters',
     'buildCurrencyBigAccountMappingConfig',
     'isSingleDateFilterUsedInGroup', 'buildMappedRowsForFile',
