@@ -7,6 +7,8 @@
 //     当前接入：前置资金对账（临时 MPT / 运行结果）、重复入金匹配。
 //     v3.2.20：收单单据币种校验 / 业务OP数据核对 / 月度银行对账单BU回填校验下线，
 //       其历史侧库目录不再登记、不读写、不删除。
+//     v3.2.30：业务OP校验（biz-op-check）的数据集与结果按 uuid 单文件存放在 run-data/biz-op-check/，
+//       由 src/main-process/biz-op-check/service.js 自管，不在此登记（见 rules/run-scoped-data-policy.md §三 例外）。
 //
 //   生命周期语义：删整月 = 删侧库文件（原子、零碎片、零 VACUUM、零百万行 DELETE 阻塞）。
 //

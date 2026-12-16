@@ -17,7 +17,8 @@ const deps = {
   buildExpectedHeaderCandidates,
   normalizeCell,
   matchMerchantIds,
-  expandBigAccountConfigurations: normalizeMaintainedBigAccounts
+  expandBigAccountConfigurations: normalizeMaintainedBigAccounts,
+  isZeroOrBlankAmount: require('../../../src/backend/file-service/normalizers').isZeroOrBlankAmount
 };
 function load(name) {
   const node = ast.body.find((n) => n.type === 'FunctionDeclaration' && n.id.name === name);
@@ -690,4 +691,32 @@ test('大账号识别：首段表头含原生日期、第二段同一列直接�
   assert.deepEqual(detailRows.headerBreaks, [5]);
   assert.deepEqual(recognitionBasis.headerWindows.map((window) => window.headerRowNumber), [2, 5]);
   assert.deepEqual(deps.finalizeBigAccountRecognitionBasis(recognitionBasis, detailRows).bridgeClearingIdsByBlock, ['CLEAR1001', 'CLEAR2002']);
+});
+
+// 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.2）：分配大账号只写 MerchantId，
+//   Currency 保留每行映射出的值；未勾选的条目仍整块写所选币种
+test('币种取自账单内容：分配大账号只写 MerchantId，每行币种不变，长数字提示口径只按 MerchantId', () => {
+  const { cloneRowsWithMetadata } = require('../../../src/main-process/statement-session');
+  deps.cloneRowsWithMetadata = cloneRowsWithMetadata;
+  deps.buildFieldIndexMap = load('buildFieldIndexMap');
+  deps.withoutOverriddenAccountFlags = load('withoutOverriddenAccountFlags');
+  const assign = load('applyBigAccountAssignmentsToFileEntries');
+  const entry = (name, extra = {}) => ({
+    filePath: `/synthetic/${name}.xlsx`,
+    matchedTemplateId: 1,
+    detailRows: Object.assign([
+      ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'],
+      ['2026-09-01', '', 'USD', '1', ''],
+      ['2026-09-01', '', 'EUR', '', '2']
+    ], { rowMetas: [{ sourceRowNumber: 2 }, { sourceRowNumber: 3 }] }),
+    ...extra
+  });
+  const [rowCurrency, legacy] = assign(
+    [entry('a123', { rowCurrencyFromContent: true }), entry('b123')],
+    [{ merchantId: 'A456', currency: '', rowIndex: 0 }, { merchantId: 'B456', currency: 'USD', rowIndex: 1 }]
+  );
+  assert.deepEqual(rowCurrency.detailRows.slice(1).map((row) => [row[1], row[2]]), [['A456', 'USD'], ['A456', 'EUR']]);
+  assert.equal(rowCurrency.rowCurrencyFromContent, true);
+  assert.deepEqual(legacy.detailRows.slice(1).map((row) => [row[1], row[2]]), [['B456', 'USD'], ['B456', 'USD']]);
+  assert.equal(Object.hasOwn(legacy, 'rowCurrencyFromContent'), false);
 });

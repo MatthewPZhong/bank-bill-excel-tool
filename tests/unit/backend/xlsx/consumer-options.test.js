@@ -168,27 +168,25 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
     const raw = await writeDatasetWorkbook({ db: f.db, targetMonth: '2026-06', sourceType: T.SYSTEM_OP,
       targetKind: EXPORT_KINDS.RAW, outputPath: path.join(f.dir, 'system.xlsx'), archiveSources });
     assert.equal(raw.dataCount, CURRENCIES.length);
-    const { prepareReviewManifest, extractReviewSources } = source('backend/vcc-financial-op/review-export-plan');
+    const { prepareReviewManifest } = source('backend/vcc-financial-op/review-export-plan');
     const { writeReviewWorkbook } = source('main-process/vcc-financial-op-review-writer');
     const { validateReviewWorkbook } = source('main-process/vcc-financial-op-review-validator');
     const controller = new AbortController();
-    const options = { ...f, appVersion: '3.2.9', manifestPath: path.join(f.dir, 'manifest.sqlite'),
+    const options = { ...f, appVersion: '3.2.9', manifestPath: path.join(f.dir, 'manifest.json'),
       filePath: path.join(f.dir, 'review.xlsx'), signal: controller.signal };
-    await prepareReviewManifest(options); await extractReviewSources(options);
+    await prepareReviewManifest(options);
     await writeReviewWorkbook(options);
     await addUnreferencedSst(options.filePath);
     const result = await validateReviewWorkbook(options);
-    assert.ok(result.sheetCount > 1);
+    assert.equal(result.sheetCount, 1);
     for (const consumer of ['workbook-import-plan.js', 'system-op-importer.js',
-      'vcc-financial-op-dataset-writer.js', 'vcc-financial-op-review-validator.js', 'review-export-plan.js']) {
+      'vcc-financial-op-dataset-writer.js', 'vcc-financial-op-review-validator.js']) {
       const calls = richCalls.slice(callBefore).filter((entry) => entry.caller.includes(consumer));
       assert.ok(calls.length > 0, `${consumer} 真实路径已调用`);
-      const isReview = consumer === 'review-export-plan.js';
       // v3.2.29：只有预检与正式导入启用随机读缓存，导出与校验仍按原来的方式读取。
       const directReadCacheBytes = ['workbook-import-plan.js', 'system-op-importer.js'].includes(consumer) ? 32 * MiB : undefined;
       for (const call of calls) {
-        assert.equal(Object.hasOwn(call.options, 'cacheMaxBytes'), isReview, `${consumer} cache 显式性`);
-        assert.equal(call.options.cacheMaxBytes, isReview ? 64 * MiB : undefined);
+        assert.equal(Object.hasOwn(call.options, 'cacheMaxBytes'), false, `${consumer} cache 显式性`);
         assert.equal(call.options.directReadCacheBytes, directReadCacheBytes, `${consumer} 随机读缓存`);
         assert.equal(Object.hasOwn(call.options, 'cancelToken'), consumer !== 'vcc-financial-op-dataset-writer.js');
       }
@@ -201,16 +199,14 @@ test('消费方有效预算、覆盖规则和 R3/R4 差异保持固定基线合�
       assert.equal(sheetReaders.every((sheet) => entries.some((entry) => entry.provider === sheet.provider)), true, `${consumer} 复用已载入的共享字符串`);
       for (const entry of entries) {
         assertEffective(entry.effective, { memoryBudgetBytes: 64 * MiB, lruMaxEntries: 8192,
-          cacheMaxBytes: isReview ? 64 * MiB : undefined, directReadCacheBytes, strictClose: true, preserveOnClose: false });
+          cacheMaxBytes: undefined, directReadCacheBytes, strictClose: true, preserveOnClose: false });
         assert.match(path.basename(entry.effective.tempRoot), /^rich-xlsx-sst-/);
         assert.equal(path.dirname(entry.effective.tempRoot), os.tmpdir());
         assert.equal(entry.provider.closed, true);
       }
     }
     controller.abort();
-    for (const consumer of ['review-export-plan.js', 'vcc-financial-op-review-validator.js']) {
-      const call = richCalls.slice(callBefore).find((entry) => entry.caller.includes(consumer));
-      assert.equal(call.options.cancelToken.cancelled, true, `${consumer} 保留实时 signal 桥接`);
-    }
+    const call = richCalls.slice(callBefore).find((entry) => entry.caller.includes('vcc-financial-op-review-validator.js'));
+    assert.equal(call.options.cancelToken.cancelled, true, '保留实时 signal 桥接');
   });
 });

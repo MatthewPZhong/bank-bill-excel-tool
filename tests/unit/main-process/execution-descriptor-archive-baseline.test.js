@@ -121,6 +121,11 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'bank-accounts:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'bank-accounts:pick-import-file', excludeReason: 'file-picker-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'bank-accounts:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.30 业务OP校验：状态与数据管理查询、运行前检查所需数据、取消进行中的任务
+  { batchPolicy: 'exclude', channel: 'bizOpCheck:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'bizOpCheck:data:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'bizOpCheck:run:preflight', excludeReason: 'preview-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'bizOpCheck:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.15：网银账单渠道只读查询
   { batchPolicy: 'exclude', channel: 'channel-account-mapping:list-conflicts', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'channel:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -183,7 +188,12 @@ const newSupportActions = [
   { channel: 'amazonInbounds:data:link-import:commit', kind: 'support-action', reason: 'amazon-inbounds-data' },
   { channel: 'amazonInbounds:export:result', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'amazonInbounds:data:save-raw-file', kind: 'support-action', reason: 'user-document-export' },
-  { channel: 'amazonInbounds:data:export', kind: 'support-action', reason: 'user-document-export' }
+  { channel: 'amazonInbounds:data:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.30 业务OP校验：导入、运行、删除数据（主库目录表与 run-data/biz-op-check/ 下的数据文件）；导出结果为用户另存
+  { channel: 'bizOpCheck:import', kind: 'support-action', reason: 'biz-op-check-data' },
+  { channel: 'bizOpCheck:run', kind: 'support-action', reason: 'biz-op-check-data' },
+  { channel: 'bizOpCheck:data:delete', kind: 'support-action', reason: 'biz-op-check-data' },
+  { channel: 'bizOpCheck:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -298,8 +308,9 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   assert.equal(baseline.baselineCommit, '11086a3cbf632a30adbcfa796e4cd81810c5aef9');
   assert.equal(baseline.policies.length, 268);
   // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 223 项（167 + 基线后新增 56）。
+  // v3.2.30 业务OP校验新增 4 个 exclude 通道（223 → 227）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 223);
+  assert.equal(policies.length, 227);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

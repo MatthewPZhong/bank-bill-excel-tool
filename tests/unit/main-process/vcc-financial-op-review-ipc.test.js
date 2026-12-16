@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
-const XLSX = require('xlsx');
 const { createReviewFixture } = require('../../helpers/vcc-review-export');
 const { createVccFinancialOpService } = require('../../../src/main-process/vcc-financial-op-service');
 const { createReviewExportHandler } = require('../../../src/main-process/vcc-financial-op-review-ipc');
@@ -35,75 +34,15 @@ test('IPC handler → Service → 两阶段真实 Worker → 原子保存；无�
   const old = Buffer.from('original target'); fs.writeFileSync(s.output, old);
   const response = await s.handler();
   assert.equal(response.status, 'success', JSON.stringify(response)); assert.equal(response.subjectCount, 2);
-  assert.equal(response.sheetCount, 15); assert.equal(response.filePath, fs.realpathSync(s.output));
+  assert.equal(response.sheetCount, 1); assert.equal(response.filePath, fs.realpathSync(s.output));
   assert.equal(path.basename(s.state.options.defaultPath), '2026-06_VCC财务OP校验待确认表.xlsx');
   assert.ok(s.state.options.properties.includes('showOverwriteConfirmation'));
-  assert.deepEqual([...new Set(s.state.progress.map((p) => p.phase))], ['preparing-result','extracting-sources','writing','validating','publishing']);
+  assert.deepEqual([...new Set(s.state.progress.map((p) => p.phase))], ['preparing-result','writing','validating','publishing']);
   assert.equal(s.state.progress.at(-1).cancellable, false);
   assert.deepEqual(fs.readdirSync(path.dirname(s.output)), ['结果.xlsx']);
   assert.deepEqual(fs.readdirSync(path.join(f.dir, 'tasks')), []);
   assert.equal(s.service._taskStateForTests().active, false);
   assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_runs WHERE id=?').get(f.run.id).status, 'calculated');
-});
-
-test('主体与系统 OP 显示值按导入合同核验，真实 IPC 导出保留原始值和格式', async (t) => {
-  for (const item of [
-    { name: '数值主体的前导零', subjects: ['000123'], formattedSubject: true },
-    { name: 'CNH 与 CNY 是两个独立主体', subjects: ['CNH', 'CNY'] },
-    { name: '部门和币种使用显示值', subjects: ['甲'], formattedCoordinates: true }
-  ]) await t.test(item.name, async (t) => {
-    const f = await createReviewFixture(t, { subjects: item.subjects, beforeImport(filePath) {
-      const book = XLSX.readFile(filePath), sheet = book.Sheets['系统 OP'];
-      for (let row = 2; row <= item.subjects.length * 9 + 1; row++) {
-        if (item.formattedSubject) sheet['B' + row] = { t: 'n', v: 123, z: '000000' };
-        if (item.formattedCoordinates) {
-          sheet['C' + row] = { t: 'n', v: 1, z: '"VCC"' };
-          sheet['D' + row] = { t: 'n', v: 1, z: '"' + sheet['D' + row].v + '"' };
-        }
-      }
-      XLSX.writeFile(book, filePath);
-    } });
-    assert.ok(f.imported.records.every((record) => record.status === 'success'));
-    const snapshots = f.db.prepare('SELECT * FROM vcc_fin_op_system_snapshots').all();
-    const before = f.db.prepare('SELECT total_changes() n').get().n;
-    const s = setup(f); forbidDml(f.db);
-    try {
-      const result = await s.handler(); assert.equal(result.status, 'success', JSON.stringify(result));
-      assert.equal(result.subjectCount, item.subjects.length); assert.equal(result.sourceRowCount, 7 * item.subjects.length);
-      const book = XLSX.readFile(s.output, { cellNF: true });
-      assert.deepEqual(item.subjects.map((_subject, index) => book.Sheets['待确认表']['A' + (index * 11 + 1)].v), item.subjects);
-      const pages = book.SheetNames.slice(1).map((name) => book.Sheets[name]).filter((sheet) => sheet.E1?.v === 'OP发生额');
-      assert.equal(pages.length, 2 * item.subjects.length);
-      for (const page of pages) {
-        if (item.formattedSubject) assert.deepEqual([page.B2.t, page.B2.v, page.B2.z, page.B2.w], ['n', 123, '000000', '000123']);
-        else assert.ok(item.subjects.includes(page.B2.v));
-        if (item.formattedCoordinates) {
-          assert.deepEqual([page.C2.t, page.C2.v, page.C2.w], ['n', 1, 'VCC']);
-          assert.equal(page.D2.t, 'n'); assert.equal(page.D2.v, 1); assert.ok(['EUR', 'USD'].includes(page.D2.w));
-        }
-      }
-      assert.deepEqual(f.db.prepare('SELECT * FROM vcc_fin_op_system_snapshots').all(), snapshots);
-      assert.equal(f.db.prepare('SELECT total_changes() n').get().n, before);
-      assert.equal(f.db.prepare('SELECT status FROM vcc_fin_op_runs WHERE id=?').get(f.run.id).status, 'calculated');
-    } finally { await s.service.terminate(); }
-  });
-});
-
-test('格式化主体可导出仍须核对原始数值，错误审计不能替换既有目标', async (t) => {
-  const f = await createReviewFixture(t, { subjects: ['000123'], beforeImport(filePath) {
-    const book = XLSX.readFile(filePath);
-    for (let row = 2; row <= 10; row++) book.Sheets['系统 OP']['B' + row] = { t: 'n', v: 123, z: '000000' };
-    XLSX.writeFile(book, filePath);
-  } });
-  const snapshot = f.db.prepare('SELECT * FROM vcc_fin_op_system_snapshots').get();
-  const audit = JSON.parse(snapshot.raw_json); audit.rows[0].rawValues[1] = 999;
-  f.db.prepare('UPDATE vcc_fin_op_system_snapshots SET raw_json=? WHERE id=?').run(JSON.stringify(audit), snapshot.id);
-  const s = setup(f); forbidDml(f.db); fs.writeFileSync(s.output, 'previous target');
-  try {
-    const result = await s.handler(); assert.equal(result.code, 'vcc-review-validation-failed');
-    assert.match(result.message, /原始列 2 不符/);
-    assert.equal(fs.readFileSync(s.output, 'utf8'), 'previous target');
-  } finally { await s.service.terminate(); }
 });
 
 test('取消另存为不启动 Worker；保存期间修改结果会拦截旧 revision', async (t) => {
@@ -135,6 +74,15 @@ test('Worker 后结果过期或目标发生变化，不替换目标', async (t) 
   }
 });
 
+test('主进程只核对版本，全月明细统计只在后台线程执行', async (t) => {
+  const f = await createReviewFixture(t); const s = setup(f);
+  const prepared = []; const prepare = f.db.prepare.bind(f.db);
+  t.mock.method(f.db, 'prepare', (sql) => { prepared.push(sql); return prepare(sql); });
+  assert.equal((await s.handler()).status, 'success');
+  assert.ok(prepared.some((sql) => /vcc_fin_op_datasets/.test(sql)), '主进程核对数据集版本');
+  assert.deepEqual(prepared.filter((sql) => /vcc_fin_op_effective_rows/.test(sql)), []);
+});
+
 test('取消、强制退出及服务关闭均等待 Worker 退出和清理，不执行导入恢复', async (t) => {
   for (const force of [false, true]) {
     const f = await createReviewFixture(t);
@@ -162,6 +110,18 @@ test('拒绝原始输入、受管目录和任意 renderer 输出路径', async (
     s.state.choose = () => ({ filePath });
     assert.equal((await s.handler()).code, 'vcc-review-target-protected');
   }
+  // 存档关系丢失、原件又被改名：按路径认不出来，仍按导入时的内容指纹拦下。
+  f.db.prepare('UPDATE vcc_fin_op_import_sources SET archive_artifact_id=NULL,bound_at=NULL').run();
+  const renamed = path.join(path.dirname(s.output), '改名后的原表.xlsx'); fs.renameSync(f.filePath, renamed);
+  const before = fs.readFileSync(renamed);
+  s.state.choose = () => ({ filePath: renamed });
+  assert.equal((await s.handler()).code, 'vcc-review-target-protected');
+  // 旧版升级后连来源记录都没有：仍从存档批次取得指纹拦下。
+  f.db.exec('PRAGMA foreign_keys=OFF; UPDATE vcc_fin_op_effective_rows SET import_source_id=NULL; DELETE FROM vcc_fin_op_import_sources; PRAGMA foreign_keys=ON');
+  assert.equal((await s.handler()).code, 'vcc-review-target-protected');
+  assert.deepEqual(fs.readFileSync(renamed), before);
+  s.state.choose = () => ({ filePath: s.output });
+  assert.equal((await s.handler()).status, 'success');
 });
 
 test('取消后的清理失败必须显示错误与残留路径，不能返回已取消掩盖残留文件', async (t) => {

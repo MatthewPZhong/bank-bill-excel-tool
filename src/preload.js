@@ -227,6 +227,17 @@ contextBridge.exposeInMainWorld('desktopApi', {
     discardLinkImport: (token) => ipcRenderer.invoke('amazonInbounds:data:link-import:discard', token),
     commitLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:commit', payload)
   },
+  // v3.2.30 业务OP校验：导入文件 → 选区间运行 → 导出差异 / 完整结果；数据管理三栏（OP、流水、结果）。
+  bizOpCheck: {
+    getState: () => ipcRenderer.invoke('bizOpCheck:state'),
+    importFiles: () => ipcRenderer.invoke('bizOpCheck:import'),
+    preflightRun: (payload) => ipcRenderer.invoke('bizOpCheck:run:preflight', payload),
+    run: (payload) => ipcRenderer.invoke('bizOpCheck:run', payload),
+    exportResult: (payload) => ipcRenderer.invoke('bizOpCheck:export', payload),
+    listData: () => ipcRenderer.invoke('bizOpCheck:data:list'),
+    deleteData: (payload) => ipcRenderer.invoke('bizOpCheck:data:delete', payload),
+    cancel: () => ipcRenderer.invoke('bizOpCheck:cancel')
+  },
   errors: {
     exportLast: () => ipcRenderer.invoke('error:export-last')
   },

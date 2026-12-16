@@ -36,6 +36,10 @@ const AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION = '是';
 const FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD = '优先识读文件名/sheet名';
 // v3.2.28：个性化映射设置「发生额存在负数」，与 main.js 同名常量保持一致
 const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
+// v3.2.30：个性化映射设置「采用双向子串识别账户号」，与 main.js 同名常量保持一致
+const BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD = '采用双向子串识别账户号';
+// 个性化映射设置「币种取自账单内容」，与 main.js 同名常量保持一致
+const ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD = '币种取自账单内容';
 // v3.2.28：映射关系管理里这一组按名称字数排序（configuration.js orderPersonalizedMappingFields），数组顺序不决定界面顺序
 const ADVANCED_MAPPING_FIELDS = [
   SIGNED_AMOUNT_MAPPING_FIELD,
@@ -43,7 +47,9 @@ const ADVANCED_MAPPING_FIELDS = [
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
-  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
+  BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
+  ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD
 ];
 const CONCAT_FIELDS_MAPPING_FIELD = '需要拼接字段';
 // v3.2.16：映射值「字段筛选特征值」，与 main.js 同名常量保持一致
@@ -100,6 +106,11 @@ const MODULES = Object.freeze({
   amazonInbounds: {
     id: 'amazon-inbounds',
     name: 'Amazon Inbounds单管理'
+  },
+  // v3.2.30：业务OP校验（由 v3.2.20 下线的「业务OP数据核对」重做；id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  bizOpCheck: {
+    id: 'biz-op-check',
+    name: '业务OP校验'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -358,6 +369,7 @@ const elements = {
   vccOpCalcStatusBox: document.getElementById('vccOpCalcStatusBox'),
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
   amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
+  bizOpCheckModulePanel: document.getElementById('bizOpCheckModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -522,6 +534,9 @@ function initializeDomainControllers(info) {
   });
   domainControllers.amazonInbounds = window.__amazonInboundsController.createAmazonInboundsController({
     api: window.desktopApi.amazonInbounds, panel: elements.amazonInboundsModulePanel, modalHost
+  });
+  domainControllers.bizOpCheck = window.__bizOpCheckController.createBizOpCheckController({
+    api: window.desktopApi.bizOpCheck, panel: elements.bizOpCheckModulePanel, modalHost
   });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
@@ -939,7 +954,8 @@ function getModuleRouter() {
       entry(MODULES.vccOpCalc, elements.vccOpCalcModulePanel,
         domainControllers.vccOpCalc),
       entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
-      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds)
+      entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds),
+      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;

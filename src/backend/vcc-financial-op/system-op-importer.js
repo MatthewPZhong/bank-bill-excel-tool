@@ -784,7 +784,7 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
 }
 
 
-function systemOpCellValues(cell, { legacySheetJsDisplay = false } = {}) {
+function systemOpCellValues(cell) {
   let raw = cell.cellType === 'number' ? Number(cell.rawLexicalValue)
     : cell.cellType === 'boolean' ? cell.decodedSemanticValue === true : cell.decodedSemanticValue ?? '';
   if (cell.cellType === 'date') {
@@ -797,7 +797,7 @@ function systemOpCellValues(cell, { legacySheetJsDisplay = false } = {}) {
   }
   const display = cell.cellType === 'number' || cell.cellType === 'date'
     ? XLSX.utils.format_cell({ t: 'n', v: raw, z: cell.sourceFormat || 'General' })
-    : cell.cellType === 'boolean' && legacySheetJsDisplay ? XLSX.utils.format_cell({ t: 'b', v: raw }) : String(raw);
+    : String(raw);
   return { raw, display };
 }
 

@@ -22,6 +22,10 @@
     const TEMPLATE_DATE_FORMAT_ROW_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
     // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」的 Tips（用户原文）
     const NEGATIVE_AMOUNT_CONVERSION_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
+    // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「个性化映射设置 → 采用双向子串识别账户号」的 Tips
+    const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
+    // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
+    const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「自己输入」、一份原始账单里有多个币种时勾选：大账号（手动选择或按文件名识别）只决定账户号，币种取原始账单每一行的币种。每行币种须在该大账号维护的币种里，否则不生成账单。Currency 须映射到原始账单的币种列。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -1132,7 +1136,7 @@
         <div class="manual-balance-view manual-balance-confirm-view" data-view="confirm" hidden>
           <div class="balance-gap-body manual-balance-confirm-body">
             <p class="manual-balance-confirm-summary" data-role="confirm-summary"></p>
-            <p class="balance-gap-detail">余额按人工补录的原值保存（不含余额附加值）。标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
+            <p class="notice-box">余额按人工补录的原值保存（不含余额附加值）。标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
             <div class="table-wrapper manual-balance-confirm-table-wrap">
               <table class="data-table manual-balance-confirm-table">
                 <thead>
@@ -2537,7 +2541,8 @@
     //   补录、断档、余额不一致与种子替换窗口不再重复弹出摘要，并关闭已失效的窗口（主进程已清除待补录提示）
     function statementErrorDetailsAlerted(result) {
       const code = String(result && result.errorCode || '');
-      return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE')
+      return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+        || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
         && Array.isArray(result.detailLines)
         && result.detailLines.length > 0;
     }
@@ -2785,6 +2790,11 @@
       const rows = Array.isArray(payload?.rows) ? payload.rows : [];
       const expandedOptions = Array.isArray(payload?.expandedBigAccountOptions) ? payload.expandedBigAccountOptions : [];
       const templateId = payload?.templateId;
+      // 「币种取自账单内容」：每个大账号一项（币种为空），只选账号；币种按原始账单每行取值
+      const rowCurrencyFromContent = payload?.rowCurrencyFromContent === true;
+      const formatBigAccountLabel = (merchantId, currency) => (
+        rowCurrencyFromContent ? `${merchantId}（币种取自账单）` : `${merchantId} ${currency}`
+      );
 
       const overlay = createOverlay();
       const dialog = document.createElement('div');
@@ -3045,7 +3055,7 @@
             const meta = document.createElement('span');
             meta.className = 'big-account-file-meta ba-file-name';
             meta.title = fullMeta;
-            meta.textContent = group ? `${displayName} → ${group.rightAccount.merchantId} ${group.rightAccount.currency}` : displayName;
+            meta.textContent = group ? `${displayName} → ${formatBigAccountLabel(group.rightAccount.merchantId, group.rightAccount.currency)}` : displayName;
             item.append(markerSpan, letterSpan, meta);
           } else if (multiMode) {
             // multiMode 但未入组：字母列留空 + 数字序号
@@ -3081,7 +3091,7 @@
           item.className = 'big-account-order-item ba-order-row';
           item.dataset.merchantId = option.merchantId;
           item.dataset.currency = option.currency;
-          const label = `${option.merchantId} ${option.currency}`;
+          const label = formatBigAccountLabel(option.merchantId, option.currency);
           const checkbox = document.createElement('input');
           checkbox.type = 'checkbox';
           checkbox.className = 'new-account-checkbox big-account-order-checkbox';
@@ -3586,7 +3596,7 @@
 
               const textSpan = document.createElement('span');
               textSpan.className = 'eo-name';
-              textSpan.textContent = `${accountRow.merchantId} ${accountRow.currency}`;
+              textSpan.textContent = formatBigAccountLabel(accountRow.merchantId, accountRow.currency);
 
               const editBtn = document.createElement('button');
               editBtn.className = 'text-action eo-edit';
@@ -3598,7 +3608,7 @@
               editContainer.hidden = true;
               editContainer.innerHTML = `
                 <input class="mapping-text-input extract-edit-input extract-edit-merchant" type="text" placeholder="账户号" value="${escapeHtml(accountRow.merchantId)}" />
-                <input class="mapping-text-input extract-edit-input extract-edit-currency" type="text" placeholder="币种" value="${escapeHtml(accountRow.currency)}" />
+                <input class="mapping-text-input extract-edit-input extract-edit-currency" type="text" placeholder="币种" value="${escapeHtml(accountRow.currency)}"${rowCurrencyFromContent ? ' hidden' : ''} />
                 <button class="secondary-btn small extract-edit-done" type="button">完成</button>
               `;
 
@@ -3623,7 +3633,7 @@
                 rightCell.dataset.merchantId = newMerchantId;
                 rightCell.dataset.currency = newCurrency;
                 extractedAccounts[i] = { merchantId: newMerchantId, currency: newCurrency, matchType: 'exact' };
-                textSpan.textContent = `${newMerchantId} ${newCurrency}`;
+                textSpan.textContent = formatBigAccountLabel(newMerchantId, newCurrency);
                 textSpan.hidden = false;
                 editBtn.hidden = false;
                 editContainer.hidden = true;
@@ -4360,7 +4370,7 @@
       const identical = Boolean(diff.identical);
       const affectedHtml = affected.length
         ? `<ul class="template-header-update-mappings">${affected.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>
-          <div class="template-header-update-note">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
+          <div class="template-header-update-note notice-box" data-tone="warning">更新后这些映射原样保留，请点击【修改映射关系】改为新的字段；修改前用该模板生成账单会提示映射字段不存在。</div>`
         : '<span class="template-header-update-none">无</span>';
       dialog.innerHTML = `
         <div class="dialog-header">
@@ -4369,7 +4379,7 @@
         </div>
         <div class="template-header-update-body">
           <div class="template-header-update-source">模板「${escapeHtml(preview.templateName || '')}」← 文件「${escapeHtml(preview.sourceFileName || '')}」</div>
-          ${identical ? '<div class="template-header-update-identical">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
+          ${identical ? '<div class="template-header-update-identical notice-box">所选文件的表头与当前模板一致，字段无变化。</div>' : ''}
           <div class="template-header-update-row" data-role="added">
             <span class="template-header-update-label">新增字段（${added.length}）</span>
             ${headerChipsHtml(added, 'is-added', '+')}
@@ -4386,7 +4396,7 @@
             <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
-          <div class="template-header-update-note">更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。</div>
+          <div class="template-header-update-note notice-box">更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。</div>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
@@ -5224,6 +5234,10 @@
       const FILE_NAME_ACCOUNT_RECOGNITION_FIELD = '优先识读文件名/sheet名';
       // v3.2.28（spec §4.2）：「个性化映射设置 → 发生额存在负数」只有勾选框，带 Tips（与 main.js NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD 一致）
       const NEGATIVE_AMOUNT_CONVERSION_FIELD = '发生额存在负数';
+      // v3.2.30：「个性化映射设置 → 采用双向子串识别账户号」只有勾选框，带 Tips（与 main.js BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD 一致）
+      const BIDIRECTIONAL_ACCOUNT_MATCH_FIELD = '采用双向子串识别账户号';
+      // 「个性化映射设置 → 币种取自账单内容」只有勾选框，带 Tips（与 main.js ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD 一致）
+      const ROW_CURRENCY_FROM_CONTENT_FIELD = '币种取自账单内容';
       // v3.2.22：「个性化映射设置」中打开特征值管理的行（不是映射行）
       const FEATURE_FILTER_SETTING_LABEL = '特征值设置';
       const preprocessFields = Array.isArray(payload.preprocessFields) && payload.preprocessFields.length
@@ -5447,6 +5461,7 @@
       // v3.2.28（spec §4.4）：「个性化映射设置」各行按名称字数从少到多自上而下排列（每个字符算 1 个字，英文字母、符号也算；
       //   字数相同保持原先后）。「存在特殊日期格式」「特征值设置」不是映射字段，用占位参与排序；整组放在第一个高级字段的位置。
       //   载荷里没有高级字段（旧载荷）时原样返回：不渲染这一组、日期行和「特征值设置」（同此前）。
+      //   v3.2.30：「采用双向子串识别账户号」不按字数排，固定在这一组的最后（紧跟「优先识读文件名/sheet名」，两行都管账号识别）。
       const PERSONALIZED_DATE_FORMAT_ITEM = Symbol(TEMPLATE_DATE_FORMAT_ROW_LABEL);
       const PERSONALIZED_FEATURE_SETTING_ITEM = Symbol(FEATURE_FILTER_SETTING_LABEL);
       function orderPersonalizedMappingFields(targetFields) {
@@ -5461,10 +5476,13 @@
             items.push({ key: PERSONALIZED_FEATURE_SETTING_ITEM, label: FEATURE_FILTER_SETTING_LABEL });
           }
         });
+        const pinnedLast = items.filter((item) => item.key === BIDIRECTIONAL_ACCOUNT_MATCH_FIELD).map((item) => item.key);
         const ordered = items
+          .filter((item) => item.key !== BIDIRECTIONAL_ACCOUNT_MATCH_FIELD)
           .map((item, index) => ({ key: item.key, index, length: Array.from(item.label).length }))
           .sort((left, right) => left.length - right.length || left.index - right.index)
-          .map((item) => item.key);
+          .map((item) => item.key)
+          .concat(pinnedLast);
         const rest = targetFields.filter((field) => !isAdvanced(field));
         return { fields: [...rest.slice(0, firstIndex), ...ordered, ...rest.slice(firstIndex)], head: ordered[0] };
       }
@@ -5533,6 +5551,28 @@
           renderMappingToggleRow(fieldName, {
             label: fieldName,
             tips: NEGATIVE_AMOUNT_CONVERSION_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === BIDIRECTIONAL_ACCOUNT_MATCH_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: BIDIRECTIONAL_ACCOUNT_MATCH_TIPS,
+            checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
+            checkedValue: '是',
+            uncheckedValue: ''
+          });
+          return;
+        }
+
+        if (fieldName === ROW_CURRENCY_FROM_CONTENT_FIELD) {
+          renderMappingToggleRow(fieldName, {
+            label: fieldName,
+            tips: ROW_CURRENCY_FROM_CONTENT_TIPS,
             checked: String(savedMap.get(fieldName)?.mappedField || '') === '是',
             checkedValue: '是',
             uncheckedValue: ''
@@ -6535,6 +6575,8 @@
         applyBillSplitMergeMutualExclusion(true);
       }
 
+      // 「币种取自账单内容」勾选时 Currency 按每行取值，「自己输入」也要映射 Currency（不勾选时由大账号决定，隐藏）
+      const rowCurrencyToggle = () => rowByField.get(ROW_CURRENCY_FROM_CONTENT_FIELD)?.querySelector('.mapping-toggle-checkbox');
       function syncMerchantIdDependentRows() {
         const merchantRow = rowByField.get('MerchantId');
         const currencyRow = rowByField.get('Currency');
@@ -6542,12 +6584,13 @@
         const isManagedByBigAccount = getSelectValues(merchantSelect)[0] === MERCHANT_ID_SELF_INPUT_OPTION;
 
         if (currencyRow) {
-          currencyRow.hidden = Boolean(isManagedByBigAccount);
+          currencyRow.hidden = Boolean(isManagedByBigAccount) && !rowCurrencyToggle()?.checked;
         }
       }
 
       const merchantSelect = rowByField.get('MerchantId')?.querySelector('.mapping-select');
       merchantSelect?.addEventListener('change', syncMerchantIdDependentRows);
+      rowCurrencyToggle()?.addEventListener('change', syncMerchantIdDependentRows);
       syncMerchantIdDependentRows();
       syncBalanceTemplateRows();
 
@@ -7645,7 +7688,7 @@
               <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
               <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}</span>
             </label>
-            <div class="single-date-filter-hint">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
+            <div class="single-date-filter-hint notice-box">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
           </div>` : ''}
         </div>
         <div class="dialog-actions right">
@@ -7803,7 +7846,7 @@
               )).join('')}
             </select>
           </div>
-          <ul class="date-format-hint" data-role="date-format-hint">
+          <ul class="date-format-hint notice-box" data-role="date-format-hint">
             ${TEMPLATE_DATE_FORMAT_HINTS.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
           </ul>
         </div>
@@ -9588,7 +9631,7 @@
           </div>
           <button class="icon-close" type="button">×</button>
         </div>
-        <div class="account-mapping-conflict-notice" data-role="conflict-notice" hidden>
+        <div class="account-mapping-conflict-notice notice-box" data-tone="warning" data-role="conflict-notice" hidden>
           <span data-role="conflict-text"></span>
           <button class="text-action" type="button" data-action="resolve-conflicts">处理冲突</button>
         </div>

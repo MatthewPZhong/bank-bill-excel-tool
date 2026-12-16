@@ -524,6 +524,18 @@ test('上月归档主体即使本月无发生额也必须延续并校验系统�
   assert.equal(extraUsd.difference, '0');
 });
 
+test('首月期初不提供核对说明也能初始化，存空说明；提供时仍限 500 字', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  seedCompleteMonth(db, { includeOpening: false });
+  const request = { db, targetMonth: '2026-06', entries: [{ subject: 'PPHK', balances: fixedBalances('100') }] };
+
+  assert.throws(() => initializeOpeningBalances({ ...request, note: '长'.repeat(501) }), /不能超过 500 个字符/);
+  assert.equal(initializeOpeningBalances(request).status, 'initialized');
+  assert.equal(db.prepare('SELECT initialization_note FROM vcc_fin_op_opening_balances').get().initialization_note, '');
+  assert.equal(calculateCurrent(db).status, 'calculated');
+});
+
 test('首月期初逐主体九币种一次性初始化，同值重试跳过且异值禁止改写', (t) => {
   const db = createDb();
   t.after(() => db.close());

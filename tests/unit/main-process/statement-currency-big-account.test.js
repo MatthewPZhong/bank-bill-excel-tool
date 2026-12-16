@@ -72,7 +72,7 @@ function loadMainFunctions(names, deps) {
 const CONSTANTS = readTopLevelLiteralConstants();
 const currencyBigAccountsByTemplateId = new Map();
 const fns = loadMainFunctions([
-  'validateTemplateConfiguration',
+  'validateTemplateConfiguration', 'validateRowCurrencyFromContentConfiguration',
   'isLegacyLogicValueDirectReference',
   'validateCurrencyBigAccountConfiguration',
   'collectFeatureFilterRefs',
@@ -92,7 +92,7 @@ const fns = loadMainFunctions([
   'isMultiBigAccountMapping',
   'classifyCurrencyOnlyEntries',
   'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive',
-  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled',
+  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled',
   'isCrossSheetBackfillEnabled'
 ], {
   ...CONSTANTS,
@@ -268,7 +268,10 @@ test('模板包：v6 读取 currencyBigAccounts，v5 读为空，高于支持版
   //   特殊处理写 v9；用到跨 Sheet 回填的包写 v10；v3.2.24：含余额账单模板的包写 v11；v3.2.25：勾选「优先识读
   //   文件名/sheet名」的包写 v12；v3.2.26：勾选「单一日期文件过滤原始账单」的包写 v13；只用到本模式的包仍写 v6
   //   v3.2.27：含「明细+余额账单」模板的包写 v14；v3.2.28：勾选「发生额存在负数」的包写 v15
-  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 15);
+  //   v3.2.30：勾选「采用双向子串识别账户号」或「币种取自账单内容」的包写 v16
+  assert.equal(CONSTANTS.SUPPORTED_BUNDLE_VERSION, 16);
+  assert.equal(CONSTANTS.BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION, 16);
+  assert.equal(CONSTANTS.ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION, 16);
   assert.equal(CONSTANTS.NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION, 15);
   assert.equal(CONSTANTS.SINGLE_DATE_FILTER_BUNDLE_VERSION, 13);
   assert.equal(CONSTANTS.FILE_NAME_ACCOUNT_RECOGNITION_BUNDLE_VERSION, 12);

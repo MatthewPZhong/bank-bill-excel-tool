@@ -267,6 +267,8 @@ async function verifyBigAccountRecognitionRead(dir) {
     matchMerchantIds
   });
   let basis = null;
+  // v3.2.30：模糊命中的候选只在模板勾选「采用双向子串识别账户号」时保留；未勾选时只留精确命中
+  let exactOnlyBasis = null;
   const mapped = buildMappedRows({
     inputFilePath: filePath,
     orderedTargetFields: TARGETS,
@@ -281,6 +283,15 @@ async function verifyBigAccountRecognitionRead(dir) {
           accountMappingByBankId: {
             67890123: { clearingAccountId: 'ACC-SUFFIX' },
             [CARD]: { clearingAccountId: 'ACC-CARD' }
+          },
+          bidirectionalSubstring: true
+        });
+        exactOnlyBasis = buildBigAccountRecognitionBasis({
+          rawRows,
+          expectedSourceHeaders: templateHeaders,
+          accountMappingByBankId: {
+            67890123: { clearingAccountId: 'ACC-SUFFIX' },
+            [CARD]: { clearingAccountId: 'ACC-CARD' }
           }
         });
       }
@@ -289,10 +300,12 @@ async function verifyBigAccountRecognitionRead(dir) {
   assertEq(mapped.length, 2, '⑤ 映射按读取值定位表头');
   assertEq(basis && basis.headerWindows.map((window) => [window.headerRowNumber, window.candidateRows]),
     [[3, [['账号', CARD], []]]], '⑤ 生成时的识别窗口：表头按读取值定位，账户信息行为原文');
-  assertEq(basis && basis.bridgeCandidatesByBlock, [[
-    { sourceRow: 1, clearingAccountId: 'ACC-CARD' },
-    { sourceRow: 1, clearingAccountId: 'ACC-SUFFIX' }
-  ]], '⑤ 账户映射按原文命中，精确命中排在后缀的模糊命中之前');
+  assertEq([basis && basis.bridgeCandidatesByBlock, exactOnlyBasis && exactOnlyBasis.bridgeCandidatesByBlock], [[[
+    { sourceRow: 1, clearingAccountId: 'ACC-CARD', matchType: 'exact' },
+    { sourceRow: 1, clearingAccountId: 'ACC-SUFFIX', matchType: 'fuzzy' }
+  ]], [[
+    { sourceRow: 1, clearingAccountId: 'ACC-CARD', matchType: 'exact' }
+  ]]], '⑤ 账户映射按原文命中，精确命中排在后缀的模糊命中之前');
 
   // v3.2.22（B133 审查）：工作表原文无法核对（如含注释掉的标签）时不还原，表头上方的长账号只剩近似值（9007199254740993 读成
   //   9007199254740992）。该段无法排除它就是本段的账号：不精确命中近似值相同的另一个账号，也不改用同窗口其他单元格

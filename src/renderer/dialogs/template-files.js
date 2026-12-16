@@ -523,7 +523,7 @@
             </tr>`;
         }).join('');
         const note = !caps.importVersion && caps.importReason
-          ? `<p class="template-center-note">${escapeHtml(caps.importReason)}</p>`
+          ? `<p class="template-center-note notice-box">${escapeHtml(caps.importReason)}</p>`
           : '';
         return `
           <div class="template-center-table-wrap">
@@ -762,7 +762,8 @@
               let feedback = overlay.querySelector('.template-confirm-error');
               if (!feedback) {
                 feedback = document.createElement('div');
-                feedback.className = 'template-confirm-error';
+                feedback.className = 'template-confirm-error notice-box';
+                feedback.dataset.tone = 'error';
                 feedback.setAttribute('role', 'alert');
                 overlay.querySelector('.alert-message')?.appendChild(feedback);
               }
@@ -856,7 +857,7 @@
               <ul class="template-excluded-list">${state.excluded.map((item) => (
                 `<li><strong>${escapeHtml(item.fileName)}</strong><span>${escapeHtml((item.modules || []).map(moduleName).join('、'))}</span></li>`
               )).join('')}</ul>
-              <p class="template-center-note">由原模块维护，不在此替换。</p>
+              <p class="template-center-note notice-box">由原模块维护，不在此替换。</p>
             </div>`,
           footerHtml: '<button class="secondary-btn small" type="button" data-action="close">知道了</button>'
         });

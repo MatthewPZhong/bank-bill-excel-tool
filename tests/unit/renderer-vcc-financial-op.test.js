@@ -55,17 +55,17 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(styles, /\.vcc-financial-op-board \.pending-action-pair > button\s*\{[\s\S]*width:\s*140px;[\s\S]*flex:\s*0 0 140px;/);
   });
 
-  test('导入账期沿用业务OP日期弹窗的年月双下拉结构并对调确定取消按钮', () => {
+  test('导入账期使用共用的年月双下拉，右上角可关闭，确定在左、取消在右', () => {
     assert.match(moduleRenderer, /function chooseImportMonth\(\{ title, initial = '' \}\)/);
     assert.match(moduleRenderer, /const availableYears = \[currentYear - 1, currentYear, currentYear \+ 1\]/);
     assert.match(moduleRenderer, /const canReuseInitial = Boolean\(initialMatch && availableYears\.includes\(Number\(initialMatch\[1\]\)\)\)/);
     assert.match(moduleRenderer, /Array\.from\(\{ length: 12 \}/);
     assert.match(
       moduleRenderer,
-      /class="monthly-balance-time-picker pending-import-month-picker biz-op-recon-date-picker vcc-fin-op-import-month-picker"[\s\S]*data-field="import-year" aria-label="年份"[\s\S]*data-field="import-month" aria-label="月份"/
+      /class="vcc-fin-op-month-fields"[\s\S]*class="vcc-fin-op-input vcc-fin-op-year-select" data-field="import-year" aria-label="年份"[\s\S]*class="vcc-fin-op-input vcc-fin-op-month-select" data-field="import-month" aria-label="月份"/
     );
     assert.doesNotMatch(moduleRenderer, /data-field="import-day"|type="month"/);
-    const actionsStart = moduleRenderer.indexOf('class="dialog-actions center vcc-fin-op-import-month-actions"');
+    const actionsStart = moduleRenderer.indexOf('class="dialog-actions right"', moduleRenderer.indexOf('function chooseImportMonth('));
     const actionsEnd = moduleRenderer.indexOf('</div>', actionsStart);
     const actions = moduleRenderer.slice(actionsStart, actionsEnd);
     assert.ok(actionsStart >= 0 && actionsEnd > actionsStart);
@@ -77,28 +77,21 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /openImportMonth\(\)\s*\{\s*return chooseImportMonth\(\{ title: '选择导入账期' \}\);/);
     assert.match(renderer, /'vcc-financial-op-import-month': Object\.freeze\(\{ method: 'openImportMonth', strategy: 'lifecycle' \}\)/);
     assert.match(renderer, /info\.previewModal\.startsWith\('vcc-financial-op-'\)[\s\S]*registerVccPreviewCaptureReadiness\(info\.previewModal\)/);
-    assert.match(styles, /\.vcc-fin-op-import-month-dialog\s*\{[\s\S]*width:\s*min\(100%, 420px\);[\s\S]*padding:\s*24px 28px;/);
-    assert.match(styles, /\.vcc-fin-op-import-month-dialog \.icon-close\s*\{[\s\S]*display:\s*none;/);
-    assert.match(styles, /\.vcc-fin-op-import-month-actions\s*\{[\s\S]*justify-content:\s*center;/);
+    assert.doesNotMatch(styles, /\.icon-close\s*\{[^}]*display:\s*none/, '所有弹窗都保留右上角关闭按钮');
   });
 
-  test('运行账期移除可见标签并将下拉框缩至整行四分之一且与标题左对齐', () => {
+  test('运行账期只显示一个账期下拉，不加可见标签', () => {
     const start = moduleRenderer.indexOf('function chooseMonth(');
     const end = moduleRenderer.indexOf('function confirmImportPlan', start);
     assert.ok(start >= 0 && end > start);
     const chooser = moduleRenderer.slice(start, end);
     assert.match(
       chooser,
-      /<select class="vcc-fin-op-input vcc-fin-op-run-month-input" data-field="month" aria-label="月份账期"/
+      /<select class="vcc-fin-op-input vcc-fin-op-period-select" data-field="month" aria-label="月份账期"/
     );
-    assert.match(chooser, /class="dialog-actions right vcc-fin-op-run-month-actions"/);
+    assert.match(chooser, /class="dialog-actions right"/);
     assert.doesNotMatch(chooser, /<span>月份账期<\/span>|<label class="vcc-fin-op-field">/);
     assert.match(chooser, /<option value="">暂无账期<\/option>/);
-    assert.match(
-      styles,
-      /\.vcc-fin-op-input\.vcc-fin-op-run-month-input\s*\{[\s\S]*width:\s*25%;[\s\S]*margin-left:\s*28px;/
-    );
-    assert.match(styles, /\.vcc-fin-op-dialog \.vcc-fin-op-run-month-actions\s*\{[\s\S]*margin-top:\s*15px;/);
     assert.match(moduleRenderer, /chooseExistingMonth\('选择运行账期'\)/);
     assert.match(moduleRenderer, /openRunMonth\(\)\s*\{[\s\S]*title: '选择运行账期'/);
     assert.match(renderer, /'vcc-financial-op-run-month': Object\.freeze\(\{ method: 'openRunMonth', strategy: 'lifecycle' \}\)/);
@@ -395,7 +388,7 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
       4
     );
     assert.match(moduleRenderer, /progress\.action !== 'unarchive'[\s\S]*?resultOperationProgressMessage\(progress\)[\s\S]*?finally \{\s*stopProgress\(\)/);
-    assert.match(moduleRenderer, /progress\.action !== 'delete'[\s\S]*?setDeleteState\(resultOperationProgressMessage\(progress\), 'warning'\)[\s\S]*?finally \{\s*stopProgress\(\)/);
+    assert.match(moduleRenderer, /progress\.action !== 'delete'[\s\S]*?setDeleteState\(resultOperationProgressMessage\(progress\)\)[\s\S]*?finally \{\s*stopProgress\(\)/);
     assert.match(vccService, /function archive\(payload = \{\}, onProgress, operationContext\)[\s\S]*VCC_MUTATION_OPERATIONS\.ARCHIVE_RESULT/);
     assert.match(vccService, /function addRunAdjustment\(payload = \{\}, onProgress, operationContext\)[\s\S]*VCC_MUTATION_OPERATIONS\.ADD_ADJUSTMENT/);
     assert.doesNotMatch(vccService, /archiveRun\(|addRunAdjustmentToDb\(/);
@@ -450,7 +443,7 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     );
   });
 
-  test('数据管理标题和左侧导航沿用平盘对账数据管理契约', () => {
+  test('数据管理标题、左侧导航与圆润版式契约', () => {
     assert.match(moduleRenderer, /title: '数据管理'/);
     assert.doesNotMatch(moduleRenderer, /title: 'VCC财务OP校验 · 数据管理'/);
     assert.match(moduleRenderer, /initialFocusSelector: '\[data-field="manager-month"\]:not\(:disabled\)'/);
@@ -469,12 +462,16 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /const currentVersion = \+\+renderVersion;/);
     assert.match(moduleRenderer, /if \([^\n]*currentVersion !== renderVersion[^\n]*\) return;/);
     assert.match(moduleRenderer, /row\.generatedAt \|\| row\.createdAt \|\| row\.archivedAt/);
-    assert.match(sharedStyles, /\.position-manager-layout\s*\{[\s\S]*grid-template-columns:\s*156px minmax\(0, 1fr\);/);
-    assert.match(sharedStyles, /\.position-manager-nav\s*\{[\s\S]*padding:\s*12px 8px;[\s\S]*background:\s*var\(--bg-soft, #f8f9fa\);/);
-    assert.match(sharedStyles, /\.position-nav-item\s*\{[\s\S]*height:\s*42px;[\s\S]*border-radius:\s*6px;/);
+    assert.match(sharedStyles, /\.position-nav-item\s*\{[^}]*height:\s*42px;/);
     assert.match(sharedStyles, /\.position-nav-item\.active\s*\{[\s\S]*background:\s*var\(--primary-soft, #e8f0fe\);[\s\S]*font-weight:\s*600;/);
-    assert.match(styles, /\.vcc-fin-op-manager-toolbar h3\s*\{[\s\S]*transform:\s*translateX\(11px\);/);
-    assert.match(styles, /\.vcc-fin-op-manager-nav \.position-nav-item\s*\{[\s\S]*padding-left:\s*20px;/);
+    // 外框沿用通用骨架，不再单独写方角、标题字号和下拉外观。
+    assert.doesNotMatch(styles, /\.vcc-fin-op-manager-dialog\s*\{[^}]*border-radius/);
+    assert.doesNotMatch(styles, /\.vcc-fin-op-manager-dialog \.(?:dialog-title|vcc-fin-op-input|vcc-fin-op-table-wrap)/);
+    assert.match(moduleRenderer, /class="vcc-fin-op-input vcc-fin-op-period-select" data-field="manager-month"/);
+    assert.match(styles, /\.vcc-fin-op-manager-nav \.position-nav-item\s*\{[^}]*border-radius:\s*var\(--pill, 999px\);/);
+    // 栏目名与表格第一列文字对齐：外框 1px + 首列左内边距 16px。
+    assert.match(styles, /\.vcc-fin-op-manager-toolbar h3\s*\{[^}]*margin:\s*0 0 0 17px;/);
+    assert.match(styles, /\.vcc-fin-op-manager-content \.vcc-fin-op-table td:first-child\s*\{\s*padding-left:\s*16px;/);
   });
 
   test('数据管理左侧解归档、右侧删除导出返回，删除页使用动态统一目标与 token', () => {
@@ -520,10 +517,9 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /let successMessage;/);
     assert.match(moduleRenderer, /数据管理刷新失败/);
     assert.match(moduleRenderer, /onDeleted: async \(result\)/);
-    assert.match(styles, /\.vcc-fin-op-delete-dialog\s*\{[\s\S]*width:\s*min\(100%, 470px\);/);
-    assert.match(styles, /\.vcc-fin-op-delete-form\s*\{[\s\S]*margin-left:\s*20px;[\s\S]*padding:\s*4px 8px 0;/);
-    assert.match(styles, /\.vcc-fin-op-delete-fields\s*\{[\s\S]*grid-template-columns:\s*25% 40%;[\s\S]*column-gap:\s*10px;/);
-    assert.match(styles, /\.vcc-fin-op-manager-shell\s*\{[\s\S]*display:\s*flex;[\s\S]*flex-direction:\s*column;/);
+    assert.match(styles, /\.vcc-fin-op-delete-fields\s*\{[^}]*grid-template-columns:\s*140px minmax\(0, 1fr\);[^}]*column-gap:\s*12px;/);
+    assert.match(styles, /\.vcc-fin-op-manager-dialog \.vcc-fin-op-dialog-body\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/);
+    assert.doesNotMatch(moduleRenderer, /vcc-fin-op-manager-shell/);
     assert.match(moduleRenderer, /data-field="manager-month" disabled><option value="">正在读取…<\/option>/);
     assert.match(moduleRenderer, /modal\.trackPreviewState\(refreshManagerData\(\{ preferredMonth: initialMonth \}\)\)/);
     assert.match(moduleRenderer, /unarchiveButton\.textContent = loadingManagerData \? '正在读取归档…' : '解归档'/);
@@ -623,7 +619,6 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /catch \(error\) \{[\s\S]*\$\{entry\.targetMonth\} 解归档失败：[\s\S]*throw error/);
     assert.match(moduleRenderer, /await refreshArchivedState\(\)/);
     assert.match(moduleRenderer, /managerState\.section = 'results'/);
-    assert.match(styles, /\.vcc-fin-op-archive-picker-fields\s*\{[\s\S]*grid-template-columns:/);
   });
 
   test('四类结果写操作呈现审计保全阶段并按 worker cancellable 控制取消', () => {
@@ -833,7 +828,6 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /canClose: \(\) => !exporting/);
     assert.match(moduleRenderer, /setBusy\(true, 'export-data'\)/);
     assert.match(styles, /\.vcc-fin-op-export-dialog\s*\{[\s\S]*width:\s*min\(100%, 680px\);/);
-    assert.match(styles, /\.vcc-fin-op-export-dialog \.vcc-fin-op-delete-fields\s*\{[\s\S]*grid-template-columns:\s*25% minmax\(0, 1fr\);/);
     assert.match(moduleRenderer, /openExport\(\)\s*\{[\s\S]*openDatasetExportDialog/);
     assert.match(renderer, /'vcc-financial-op-export': Object\.freeze\(\{ method: 'openExport', strategy: 'state' \}\)/);
     for (const label of Object.values({
@@ -909,7 +903,7 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /projection\.headers\.map/);
     assert.match(
       styles,
-      /\.dialog-actions\.split\.vcc-fin-op-review-actions\s*\{[\s\S]*?align-items:\s*center;[\s\S]*?margin-top:\s*26px;/
+      /\.dialog-actions\.split\.vcc-fin-op-review-actions\s*\{[^}]*align-items:\s*center;/
     );
     assert.match(
       styles,
@@ -988,11 +982,21 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(output, /人工核对/);
     assert.match(output, /class="number vcc-fin-op-stat-cell">-<\/td>/);
     assert.match(output, /class="number vcc-fin-op-stat-cell">-2<\/td>/);
-    assert.match(output, /class="number vcc-fin-op-stat-cell">-<\/td><td class="vcc-fin-op-adjustment-reason">-<\/td>/);
+    // 调整原因列：横杆与其他列一样靠右，只有真正填写的原因文字靠左换行。
+    const reasonCells = [...output.matchAll(/<tr class="([^"]+)">([\s\S]*?)<\/tr>/g)]
+      .map(([, rowClass, cells]) => [rowClass, cells.match(/<td class="[^"]*">[^<]*<\/td>(?=\s*$)/)[0]]);
+    assert.deepEqual(reasonCells, [
+      ['vcc-fin-op-base-row', '<td class="number vcc-fin-op-stat-cell">-</td>'],
+      ['vcc-fin-op-adjustment-row', '<td class="vcc-fin-op-adjustment-reason">人工核对</td>'],
+      ['vcc-fin-op-summary-row', '<td class="number vcc-fin-op-stat-cell">-</td>'],
+      ['vcc-fin-op-summary-row', '<td class="number vcc-fin-op-stat-cell">-</td>'],
+      ['vcc-fin-op-summary-row', '<td class="number vcc-fin-op-stat-cell">-</td>'],
+      ['vcc-fin-op-summary-row difference-row', '<td class="number vcc-fin-op-stat-cell">-</td>']
+    ]);
     assert.doesNotMatch(output, /<td class="number (?:balanced|unbalanced)">/);
     assert.match(output, /<th class="vcc-fin-op-stat-heading balanced">AUD<\/th>/);
     assert.match(output, /<th class="vcc-fin-op-stat-heading unbalanced">EUR<\/th>/);
-    assert.match(output, /<th class="vcc-fin-op-stat-heading">调整值<\/th><th>调整原因<\/th>/);
+    assert.match(output, /<th class="vcc-fin-op-stat-heading">调整值<\/th><th class="vcc-fin-op-stat-heading">调整原因<\/th>/);
 
     const badCurrencies = JSON.parse(JSON.stringify(dto));
     badCurrencies.review.currencies = currencies.slice(0, 8);
@@ -1217,8 +1221,8 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(moduleRenderer, /result\.code === 'missing-opening-balance'/);
     assert.match(moduleRenderer, /系统不会按 0 或系统财务OP代替/);
     assert.match(moduleRenderer, /data-opening-currency=/);
-    assert.match(moduleRenderer, /data-field="opening-note"/);
-    assert.match(moduleRenderer, /data-field="opening-confirm"/);
+    assert.doesNotMatch(moduleRenderer, /data-field="opening-(?:note|confirm)"|核对说明/, '不再填写核对说明和勾选确认');
+    assert.match(moduleRenderer, /data-action="initialize">确认初始化/, '【确认初始化】直接可点');
     assert.match(moduleRenderer, /api\.initializeOpening\(openingPayload\)/);
     const initializedStart = moduleRenderer.indexOf('const initialized = await api.initializeOpening(openingPayload)');
     const initializedEnd = moduleRenderer.indexOf("if (result.status === 'blocked')", initializedStart);
@@ -1232,14 +1236,28 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
       '期初初始化成功后不得在同一次点击中继续预检、计算或归档'
     );
     assert.match(moduleRenderer, /零余额请填写 0/);
-    assert.match(moduleRenderer, /确认一次性初始化/);
     assert.match(projectionSource, /\['openingBalance', '期初财务OP'\]/);
     assert.doesNotMatch(moduleRenderer, /overview\.openingBalances|function renderOpeningAudit/);
     assert.doesNotMatch(vccService, /openingBalances/);
   });
 
+  test('弹窗提醒用浅黄圆角框加正文色文字，进度与普通说明不进框', () => {
+    // 外观由全软件共用的提示框提供（styles-gemini-extra.css「公用提示框」），本模块样式不再单独写一份。
+    const boxed = sharedStyles.match(/\.notice-box,[^{]*\{([^}]*)\}/);
+    assert.ok(boxed);
+    assert.match(boxed[0], /\.vcc-fin-op-message\[data-tone="warning"\]/);
+    assert.match(sharedStyles, /\[data-tone="warning"\],[^{]*\{[^}]*--notice-bg:\s*var\(--warning-soft\)/);
+    assert.match(boxed[0], /\.vcc-fin-op-dispute-hint\[data-tone="warning"\]/);
+    assert.match(boxed[0], /\.vcc-fin-op-review-state\[data-tone="warning"\]:not\(:empty\)/);
+    assert.match(boxed[0], /\.vcc-fin-op-delete-state\[data-tone="warning"\]:not\(:empty\)/);
+    assert.match(boxed[1], /background:\s*var\(--notice-bg/);
+    assert.match(boxed[1], /(?:^|\s)color:\s*var\(--text/);
+    assert.doesNotMatch(moduleRenderer, /set(?:Review|Picker|Delete|Export)State\((?:'正在|`正在|runningText|resultOperationProgressMessage)[^\n]*'warning'\)/);
+    assert.match(moduleRenderer, /setDeleteState\(previewSummary\(result\), 'warning'\)/);
+  });
+
   test('宽表和低分辨率弹框具备稳定尺寸及滚动约束', () => {
-    assert.match(styles, /\.vcc-fin-op-dialog\s*\{[\s\S]*max-height:\s*calc\(100vh - 48px\);[\s\S]*overflow:\s*hidden;/);
+    assert.match(styles, /\.vcc-fin-op-dialog\s*\{[^}]*flex-direction:\s*column;[^}]*overflow:\s*hidden;/);
     assert.match(styles, /\.vcc-fin-op-table-wrap\s*\{[\s\S]*overflow:\s*auto;/);
     assert.match(styles, /\.vcc-fin-op-balance-table\s*\{[\s\S]*min-width:\s*1080px;/);
     assert.match(styles, /\.vcc-fin-op-manager-dialog\s*\.vcc-fin-op-dialog-body\s*\{[\s\S]*overflow:\s*hidden;/);

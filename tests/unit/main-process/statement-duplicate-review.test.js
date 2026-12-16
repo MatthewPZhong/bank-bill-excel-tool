@@ -277,6 +277,8 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION: '是',
     NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD: '发生额存在负数',
     NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION: '是',
+    BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD: '采用双向子串识别账户号',
+    BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION: '是',
     STATEMENT_IMPORT_PREVIEW_READY: 'statement-import-preview-ready',
     MERCHANT_ID_SELF_INPUT_OPTION: '自己输入',
     FIXED_FIELD_VALUE_PREFIX: '__FIXED__:',
@@ -338,7 +340,7 @@ function loadPlainImportHandler({ entries, calls, overrides = {} }) {
     ensureStorageRoot: () => '/storage'
   }).forEach(([name, value]) => scope.set(name, value));
   Object.entries(overrides).forEach(([name, value]) => scope.set(name, value));
-  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'applySingleDateFilter', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
+  ['statementImportPreviewReady', 'isDuplicateRowFilterEnabled', 'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled', 'applySingleDateFilter', 'previewDuplicateRows', 'applyConfirmedDuplicateRowFilter',
     'scopeDuplicateEntries', 'unscopeDuplicateEntries', 'buildTemplateCatalogStamp', 'isImportConfigStampCurrent', 'checkImportConfigGuard',
     'resolveReusedSingleTemplateEntries', 'buildDuplicateReviewConfigStamp', 'isDuplicateReviewConfigCurrent',
     // v3.2.22：需要识别或分配大账号且全部文件只有表头时的拦截

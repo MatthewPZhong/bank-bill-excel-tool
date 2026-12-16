@@ -104,6 +104,7 @@ const {
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
+const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -1556,6 +1557,16 @@ const FILE_NAME_ACCOUNT_RECOGNITION_ENABLED_OPTION = '是';
 //   convertNegativeAmountPair）。开关存为映射行，没有规则。
 const NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD = '发生额存在负数';
 const NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION = '是';
+// v3.2.30：个性化映射设置「采用双向子串识别账户号」——【提取大账号顺序】默认只认与大账号、账户映射里的网银账单账户号
+//   完全相同的单元格；勾选后找不到完全相同的才用模糊结果（去分隔符后相同、互相包含），排在两档精确结果之后
+//   （spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4）。开关存为映射行，没有规则。
+const BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD = '采用双向子串识别账户号';
+const BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION = '是';
+// 个性化映射设置「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md）：
+//   MerchantId 为「自己输入」的模板勾选时，大账号分配只决定 MerchantId，Currency 保留每行从账单映射出的值，
+//   生成前核对每行币种在所分配账号维护的币种里。开关存为映射行，没有规则。
+const ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD = '币种取自账单内容';
+const ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION = '是';
 const BILL_SPLIT_MERGE_MAPPING_FIELD = '是否拆分/合并明细账单';
 const BILL_SPLIT_MERGE_ENABLED_OPTION = '是';
 const REUSE_MODULE_MAPPING_FIELD = '复用模块字段的映射关系';
@@ -1602,7 +1613,13 @@ const CROSS_SHEET_BACKFILL_ENABLED_OPTION = '是';
 //   整包拒绝（旧版会忽略类型与校验字段，把它当成普通明细模板且不核对）；未用到时按上面的规则写 v5～v13。
 // v3.2.28：有模板勾选个性化映射设置「发生额存在负数」时写 v15，v3.2.27 及更早版本整包拒绝（旧版不认识这一映射行，
 //   规范映射时会丢掉它、当作未勾选，照旧去掉负号，静默输出反方向的发生额）；未勾选时按上面的规则写 v5～v14。
-const SUPPORTED_BUNDLE_VERSION = 15;
+// v3.2.30：有模板勾选个性化映射设置「采用双向子串识别账户号」或「币种取自账单内容」时写 v16，v3.2.29 及更早版本整包拒绝
+//   （旧版不认识这两个映射行：前者规范映射时会丢掉，再导出、升级后就成了只认完全相同的默认口径；后者会把整个账号块的币种
+//   改成所选大账号的币种）。两项在同一版本首次出现，共用 v16（同 v3.2.21 的 LOGIC_VALUE_FEATURE / FEE_FIELD_MAPPING 共用 v9）；
+//   未勾选时按上面的规则写 v5～v15。
+const SUPPORTED_BUNDLE_VERSION = 16;
+const BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION = 16;
+const ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION = 16;
 const NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION = 15;
 const DETAIL_BALANCE_TEMPLATE_BUNDLE_VERSION = 14;
 const SINGLE_DATE_FILTER_BUNDLE_VERSION = 13;
@@ -1637,7 +1654,9 @@ const ADVANCED_MAPPING_FIELDS = [
   AMOUNT_BASED_ACCOUNT_MAPPING_FIELD,
   AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
-  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD
+  NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
+  BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
+  ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD
 ];
 // v3.2.21：映射关系管理中自上而下为 拆分/合并明细账单、根据字段值过滤账单、复用模块字段的映射关系（映射按字段名读写，顺序只影响展示）
 const BILL_SPLIT_GROUP_FIELDS = [
@@ -1662,6 +1681,8 @@ const templateHeaderUpdateTools = createTemplateHeaderUpdateTools({
   AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION,
   FILE_NAME_ACCOUNT_RECOGNITION_MAPPING_FIELD,
   NEGATIVE_AMOUNT_CONVERSION_MAPPING_FIELD,
+  BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD,
+  ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD,
   BILL_SPLIT_MERGE_MAPPING_FIELD,
   BILL_SPLIT_MERGE_ENABLED_OPTION,
   REUSE_MODULE_MAPPING_FIELD,
@@ -2276,6 +2297,7 @@ function rememberPendingBigAccountSelection(context = null) {
               matchedHeaders: Array.isArray(entry.matchedHeaders) ? entry.matchedHeaders.slice() : null,
               selfInputMerchant: Boolean(entry.selfInputMerchant),
               skipDirectMerchantLookup: Boolean(entry.skipDirectMerchantLookup),
+              ...(entry.rowCurrencyFromContent === true ? { rowCurrencyFromContent: true } : {}),
               matchedTemplateId: entry.matchedTemplateId || null
             }))
           : [],
@@ -2316,6 +2338,8 @@ function rememberPendingBigAccountSelection(context = null) {
         recognizedAssignments: Array.isArray(context.recognizedAssignments)
           ? Object.freeze(context.recognizedAssignments.map((item) => Object.freeze({ ...item })))
           : null,
+        // 「币种取自账单内容」：整批条目都勾选时为 true，确认页只选账号（见 createPendingBigAccountSelectionContext）
+        ...(context.rowCurrencyFromContent === true ? { rowCurrencyFromContent: true } : {}),
         // v3.2.19：重复账单过滤——映射这些条目时的模板配置指纹（见 buildDuplicateReviewConfigStamp）
         ...(context.duplicateReviewConfig ? {
           duplicateReviewConfig: Object.freeze({
@@ -2348,13 +2372,47 @@ function resolvePendingReplacePaths(pendingContext) {
   ]));
 }
 
+// 「币种取自账单内容」：确认页对勾选的模板只选账号，与要选“账号 + 币种”的文件选法不同，不能同批进入确认页
+function createRowCurrencyFromContentMixedSelectionError(fileEntries) {
+  const flaggedEntries = fileEntries.filter((entry) => entry && entry.rowCurrencyFromContent === true);
+  const fileNames = flaggedEntries.map((entry) => path.basename(entry.filePath || ''));
+  const detailLines = fileNames.map((fileName) => `文件「${fileName}」`);
+  const error = new FileValidationError(
+    'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION',
+    `以下文件的模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，不能与需要选择大账号币种的文件同批导入，请分开导入。已取消本次导入。`,
+    { detailLines }
+  );
+  // 文件名里常带原始银行账号：落盘的明细按相关模板的已知账号脱敏（Codex 审查第 1 轮 P2）
+  const templateIds = Array.from(new Set(flaggedEntries.map((entry) => Number(entry.matchedTemplateId || 0)).filter(Boolean)));
+  error.logMaskValues = Array.from(new Set(templateIds.flatMap((templateId) => (
+    isFilenameMappingMode(templateId) ? [] : readTemplateAccountValuesForLog(database.getTemplate(templateId))
+  ))));
+  error.persistedDetailLines = detailLines.map((line) => maskAccountsIgnoringSpacesForLog(line, error.logMaskValues));
+  return error;
+}
+
 function createPendingBigAccountSelectionContext(prepared, context) {
   const selectionReplacePaths = prepared && prepared.selectionResult
     && Array.isArray(prepared.selectionResult.replacePaths)
     ? prepared.selectionResult.replacePaths
     : [];
+  const contextFileEntries = Array.isArray(context && context.fileEntries) ? context.fileEntries : [];
+  // 只看确认页里有账号块的文件（context.rows 的 fileIndex）：只有表头、没有交易的文件不参与选择，不算混批（Codex 审查第 3 轮 P2）。
+  //   后续生成仍用完整的文件清单；行上没有 fileIndex 时按全部文件判断
+  const selectionRows = Array.isArray(context && context.rows) ? context.rows : null;
+  const selectionFileIndexes = selectionRows && selectionRows.every((row) => row && Number.isInteger(row.fileIndex))
+    ? new Set(selectionRows.map((row) => row.fileIndex))
+    : null;
+  const selectionEntries = selectionFileIndexes
+    ? contextFileEntries.filter((entry, fileIndex) => selectionFileIndexes.has(fileIndex))
+    : contextFileEntries;
+  const rowCurrencyEntryCount = selectionEntries.filter((entry) => entry && entry.rowCurrencyFromContent === true).length;
+  if (rowCurrencyEntryCount && rowCurrencyEntryCount !== selectionEntries.length) {
+    throw createRowCurrencyFromContentMixedSelectionError(selectionEntries);
+  }
   const pendingContext = {
     ...context,
+    ...(rowCurrencyEntryCount ? { rowCurrencyFromContent: true } : {}),
     replacePaths: selectionReplacePaths.slice(),
     statementSelectionSessionId: normalizeCell(prepared && prepared.statementSelectionSessionId),
     sourceSelections: prepared && Array.isArray(prepared.sourceSelections)
@@ -2398,7 +2456,9 @@ function buildRecognizedBigAccountAssignments(pendingContext, evidence) {
     const rowEvidence = fileEvidence && fileEvidence.nameRecognized === true
       ? fileEvidence.rows.find((item) => item.blockOrdinal === Number(row.fileBlockOrdinal))
       : null;
-    if (!rowEvidence || !rowEvidence.nameSource || !rowEvidence.merchantId || !rowEvidence.currency) return null;
+    // 「币种取自账单内容」的分配只有账号（币种按每行映射取值）
+    if (!rowEvidence || !rowEvidence.nameSource || !rowEvidence.merchantId
+      || (!rowEvidence.currency && pendingContext.rowCurrencyFromContent !== true)) return null;
     assignments.push({
       rowIndex: Number.isInteger(row.index) ? row.index : position,
       merchantId: rowEvidence.merchantId,
@@ -2608,7 +2668,10 @@ function buildBalanceMismatchConfirmResult(mismatches, generatedFiles) {
 
 // autoAssign（v3.2.25）：整批都已按文件名 / Sheet 名唯一识别出大账号，界面不弹确认页，直接以 useRecognizedAssignments
 //   请求完成选择（账号分配由主进程保存，结果里不带）
-function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], fixedAssignments = [], templateId, autoAssign = false } = {}) {
+// rowCurrencyFromContent：「币种取自账单内容」——每个大账号只列一次（币种为空），确认页只选账号
+function buildBigAccountSelectionRequiredResult({
+  rows = [], bigAccounts = [], fixedAssignments = [], templateId, autoAssign = false, rowCurrencyFromContent = false
+} = {}) {
   const mapRow = (row, index) => ({
     index: Number.isInteger(row.index) ? row.index : index,
     label: `${index + 1}.`,
@@ -2617,9 +2680,10 @@ function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], f
   });
   return {
     status: 'select-big-account',
-    message: '请选择本次使用的大账号 / 币种',
+    message: rowCurrencyFromContent ? '请选择本次使用的大账号（币种取自账单）' : '请选择本次使用的大账号 / 币种',
     selectionMode: 'multi-row',
     ...(autoAssign ? { autoAssign: true } : {}),
+    ...(rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {}),
     templateId,
     rows: rows.map(mapRow),
     bigAccounts: bigAccounts.map((item) => ({
@@ -2629,13 +2693,28 @@ function buildBigAccountSelectionRequiredResult({ rows = [], bigAccounts = [], f
         : [],
       isMultiCurrency: Boolean(item.isMultiCurrency)
     })),
-    expandedBigAccountOptions: expandBigAccountConfigurations(bigAccounts),
+    expandedBigAccountOptions: rowCurrencyFromContent
+      ? listAccountOnlyBigAccountOptions(bigAccounts)
+      : expandBigAccountConfigurations(bigAccounts),
     fixedAssignments: fixedAssignments.map((item) => ({
       merchantId: normalizeCell(item.merchantId),
       currency: normalizeCell(item.currency),
       rowIndex: Number(item.rowIndex || 0)
     }))
   };
+}
+
+// 「币种取自账单内容」的确认页选项：每个维护了币种的大账号一项，币种为空（按维护顺序，同一账号只列一次）
+function listAccountOnlyBigAccountOptions(bigAccounts = []) {
+  const seen = new Set();
+  return expandBigAccountConfigurations(bigAccounts)
+    .filter((option) => normalizeCell(option.currency) !== '')
+    .filter((option) => {
+      if (seen.has(option.merchantId)) return false;
+      seen.add(option.merchantId);
+      return true;
+    })
+    .map((option) => ({ ...option, currency: '' }));
 }
 
 function buildBigAccountPreviewResult(result, contextId) {
@@ -2700,6 +2779,16 @@ function normalizePendingBigAccountSelection(pendingContext, payload = {}) {
     const availableCurrencies = Array.isArray(matchedAccount.currencies)
       ? matchedAccount.currencies
       : [];
+    // 「币种取自账单内容」：只选账号，币种按每行映射取值（生成前再核对每行币种在该账号维护的币种里）
+    if (pendingContext.rowCurrencyFromContent === true) {
+      if (!availableCurrencies.some((currency) => normalizeCell(currency) !== '')) {
+        throw new FileValidationError(
+          'BIG_ACCOUNT_SELECTION_INVALID',
+          '所选大账号没有维护币种，请先在【维护大账号】中维护后重新导入'
+        );
+      }
+      return { merchantId: matchedAccount.merchantId, currency: '', rowIndex: assignment.rowIndex };
+    }
     const normalizedCurrency = matchedAccount.isMultiCurrency
       ? normalizeCell(assignment.currency)
       : normalizeCell(availableCurrencies[0] || assignment.currency);
@@ -2760,7 +2849,7 @@ function logRecognizedBigAccountAssignments(pendingContext, { automation = false
         ? '按文件名映射模板'
         : (normalizeCell(pendingContext.template && pendingContext.template.name) || 'N/A')}`,
       ...recognized.map((item) => (
-        `文件名：${normalizeCell(item.fileName) || 'N/A'}；账户号：${item.merchantId}；币种：${item.currency}；`
+        `文件名：${normalizeCell(item.fileName) || 'N/A'}；账户号：${item.merchantId}；币种：${item.currency || '币种取自账单'}；`
           + `来源：${BIG_ACCOUNT_NAME_SOURCE_LABELS[item.source] || item.source}`
       ))
     ]
@@ -2806,10 +2895,14 @@ function buildManagedMerchantLookupFlags(mappings = []) {
   const mappedField = normalizeCell(merchantIdMapping?.mappedField);
   const isManagedMerchant = mappedField === MERCHANT_ID_SELF_INPUT_OPTION
     || mappedField.startsWith(FIXED_FIELD_VALUE_PREFIX);
+  // 「币种取自账单内容」：只对「自己输入」（多大账号）模板生效；分配大账号时不改该条目的 Currency
+  const rowCurrencyFromContent = mappedField === `${FIXED_FIELD_VALUE_PREFIX}${MERCHANT_ID_MULTI_ACCOUNT_MARKER}`
+    && isRowCurrencyFromContentEnabled(mappings);
 
   return {
     selfInputMerchant: isManagedMerchant,
-    skipDirectMerchantLookup: mappedField === MERCHANT_ID_SELF_INPUT_OPTION
+    skipDirectMerchantLookup: mappedField === MERCHANT_ID_SELF_INPUT_OPTION,
+    ...(rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})
   };
 }
 
@@ -2900,9 +2993,10 @@ function maskAccountLikeTextForLog(text, accountValues = []) {
 // 改选大账号后复用已生成的明细：大账号 / 币种列被所选大账号覆盖（overriddenTargetFields），去掉币种未匹配提示；
 //   v3.2.21 B112：长数字提示中只写进这些列的源字段（cells[].targetFields，见 buildMappedRows）也去掉，其余提示不变
 //   （手动分配大账号按行复用这一口径，见 applyBigAccountAssignmentsToFileEntries）
+//   「币种取自账单内容」只覆盖 MerchantId（overriddenTargetFields 不含 Currency）：每行币种照常输出，币种未匹配提示保留
 function dropIssuesOverriddenBySelectedBigAccount(issues, overriddenTargetFields) {
   return issues.reduce((kept, issue) => {
-    if (issue && issue.type === 'currency-unmapped') return kept;
+    if (issue && issue.type === 'currency-unmapped' && overriddenTargetFields.has('Currency')) return kept;
     if (issue && issue.type === 'long-number-unverified' && Array.isArray(issue.cells)) {
       const cells = issue.cells.filter((cell) => !(
         cell && Array.isArray(cell.targetFields) && cell.targetFields.length
@@ -2974,14 +3068,16 @@ function rebuildMatchedTemplateFileEntries({
         const currencyIndex = fieldIndexMap.get('Currency');
         const merchantId = normalizeCell(entrySelectedBigAccount.merchantId);
         const currency = normalizeCell(entrySelectedBigAccount.currency);
+        // 「币种取自账单内容」：只写 MerchantId，Currency 保留每行映射出的值
+        const keepsRowCurrency = Boolean(config && config.rowCurrencyFromContent);
         detailRows.slice(1).forEach((row) => {
           if (!Array.isArray(row)) return;
           if (merchantIdIndex !== undefined) row[merchantIdIndex] = merchantId;
-          if (currencyIndex !== undefined) row[currencyIndex] = currency;
+          if (currencyIndex !== undefined && !keepsRowCurrency) row[currencyIndex] = currency;
         });
         const overriddenTargetFields = new Set([
           ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-          ...(currencyIndex !== undefined ? ['Currency'] : [])
+          ...(currencyIndex !== undefined && !keepsRowCurrency ? ['Currency'] : [])
         ]);
         if (Array.isArray(detailRows.rowMetas)) {
           detailRows.rowMetas = detailRows.rowMetas.map((meta) => withoutOverriddenAccountFlags(meta, overriddenTargetFields));
@@ -3003,7 +3099,8 @@ function rebuildMatchedTemplateFileEntries({
         selfInputMerchant: Boolean(entry.selfInputMerchant || merchantLookupFlags.selfInputMerchant),
         skipDirectMerchantLookup: Boolean(
           entry.skipDirectMerchantLookup || merchantLookupFlags.skipDirectMerchantLookup
-        )
+        ),
+        ...(merchantLookupFlags.rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})
       };
     }
     const merchantLookupFlags = buildManagedMerchantLookupFlags(entryTemplateConfig.exportMappings);
@@ -3022,7 +3119,8 @@ function rebuildMatchedTemplateFileEntries({
       selfInputMerchant: Boolean(entry.selfInputMerchant || merchantLookupFlags.selfInputMerchant),
       skipDirectMerchantLookup: Boolean(
         entry.skipDirectMerchantLookup || merchantLookupFlags.skipDirectMerchantLookup
-      )
+      ),
+      ...(merchantLookupFlags.rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})
     };
   });
 }
@@ -3200,7 +3298,9 @@ function buildBigAccountRecognitionBasis({
   rawRows,
   expectedSourceHeaders,
   accountMappingByBankId = {},
-  matchedHeaderRowNumbers = []
+  matchedHeaderRowNumbers = [],
+  // v3.2.30：模板勾选了个性化映射设置「采用双向子串识别账户号」。未勾选（默认）时账户映射只留精确命中的候选
+  bidirectionalSubstring = false
 }) {
   const rows = Array.isArray(rawRows) ? rawRows : [];
   // v3.2.21 B112：表头按读取库的值定位（同上），窗口内各行的长整数换成文件原文（rawRows.sourceText，见 readers.js）
@@ -3293,6 +3393,8 @@ function buildBigAccountRecognitionBasis({
           if (matchType === 'none') continue;
           // 整个单元格只差空格（NGNwallet 2）按精确命中，与明细取值忽略空格的口径一致
           if (spacedBankId && compactSpaces(cellText) === compactSpaces(mapping.bankId)) matchType = 'exact';
+          // v3.2.30：未勾选「采用双向子串识别账户号」时只认精确命中（单元格与账户号完全相同，带空格的只差空格也算）
+          if (!bidirectionalSubstring && matchType !== 'exact') continue;
           if (matchType === 'fuzzy' && ((spacedBankId && !spacedInCell.includes(mapping))
             || isCoveredInCell(cellText, mapping.bankId, spacedInCell))) continue;
           const partial = matchType === 'fuzzy' && spacedMappings.length > 0 && !isWrittenInFull(cellText, mapping.bankId);
@@ -3301,7 +3403,9 @@ function buildBigAccountRecognitionBasis({
           seenBridgeCandidates.add(candidateKey);
           (matchType === 'exact' ? exactBridgeCandidates : partial ? partialBridgeCandidates : fuzzyBridgeCandidates).push(Object.freeze({
             sourceRow: candidateRow.sourceRow,
-            clearingAccountId: mapping.clearingAccountId
+            clearingAccountId: mapping.clearingAccountId,
+            // v3.2.30：取值顺序里精确的账户映射结果排在大账号的模糊结果之前，候选记下自己是哪一种
+            matchType
           }));
         }
       }
@@ -3321,7 +3425,8 @@ function buildBigAccountRecognitionBasis({
   return Object.freeze({
     version: 1,
     headerWindows: Object.freeze(headerWindows),
-    bridgeCandidatesByBlock: Object.freeze(bridgeCandidatesByBlock)
+    bridgeCandidatesByBlock: Object.freeze(bridgeCandidatesByBlock),
+    ...(bidirectionalSubstring ? { bidirectionalSubstring: true } : {})
   });
 }
 
@@ -3368,23 +3473,23 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
     ), 0);
   };
 
-  const bridgeClearingIdsByBlock = headerWindows.map((window, blockOrdinal) => {
+  const ownedBridgeCandidatesByBlock = headerWindows.map((window, blockOrdinal) => {
     const currentHeaderRow = Number(window && window.headerRowNumber);
-    if (!Number.isInteger(currentHeaderRow) || currentHeaderRow <= 0) return '';
+    if (!Number.isInteger(currentHeaderRow) || currentHeaderRow <= 0) return null;
 
     let lowerExclusive = 0;
     if (blockOrdinal > 0) {
       const previousHeaderRow = Number(headerWindows[blockOrdinal - 1]?.headerRowNumber);
       const previousBlock = blockByOrdinal.get(blockOrdinal - 1);
       if (!Number.isInteger(previousHeaderRow) || previousHeaderRow <= 0 || !previousBlock) {
-        return '';
+        return null;
       }
       if (previousBlock.startIndex <= previousBlock.endIndex) {
         const lastTransactionSourceRow = Number(
           rowMetas[previousBlock.endIndex] && rowMetas[previousBlock.endIndex].sourceRowNumber
         );
         if (!Number.isInteger(lastTransactionSourceRow) || lastTransactionSourceRow <= previousHeaderRow) {
-          return '';
+          return null;
         }
         lowerExclusive = lastTransactionSourceRow;
       } else {
@@ -3405,50 +3510,122 @@ function finalizeBigAccountRecognitionBasis(basis, mappedRows) {
         && sourceRow > lowerExclusive
         && sourceRow < currentHeaderRow;
     });
-    return normalizeCell(ownedCandidate && ownedCandidate.clearingAccountId);
+    return ownedCandidate || null;
   });
+  const bridgeClearingIdsByBlock = ownedBridgeCandidatesByBlock.map(
+    (candidate) => normalizeCell(candidate && candidate.clearingAccountId)
+  );
+  // v3.2.30：各段选中的账户映射候选是精确还是模糊命中（与 bridgeClearingIdsByBlock 同序；没有候选为空）。没有记下命中
+  //   类型的候选按模糊处理：取值时不排到大账号的模糊结果之前
+  const bridgeMatchTypesByBlock = ownedBridgeCandidatesByBlock.map((candidate, blockOrdinal) => {
+    if (!bridgeClearingIdsByBlock[blockOrdinal]) return '';
+    return candidate.matchType === 'exact' ? 'exact' : 'fuzzy';
+  });
+
+  // v3.2.30（release 审查）：上一段保留下来的行在下一段直接识别中的处理，两条规则：
+  //   1. 带发生额的行（收支不全为空或 0；按明细导出的口径 isZeroOrBlankAmount，与被过滤行的 droppedAmountRowNumbers 同一口径）
+  //      不论有没有日期，都不作下一段的账号候选：它可能是上一段的交易（如同一天只在第一笔写日期），也可能是数值落在收支列的
+  //      期初余额、笔数、钱包名等说明行，分不清时宁可少一个候选（转人工），不让其中的对方账号或笔数被认作下一段的账号
+  //   2. 上一段最后一笔既有账单日期、又带发生额的行是界线，它及其之前的行都不作候选（其间不带发生额的说明行也不算本段）。
+  //      只看金额会把数值落在收支列的说明行当作界线，连同其上的本段账号一起截掉（Codex 第 3 轮）；收支都是 0 的行
+  //      （如「期初余额 0.00 0.00」）、带账期日期但不带发生额的行都不是界线，仍可作为下一段账号的候选（Codex 第 2 轮 F1、v3.2.21 口径）。
+  //      模板没有 BillDate 列时只看金额；账单日期不是逐行取值（如固定值）、或说明行的日期列也写了日期时，仍按金额判断（B122）
+  //   3. （Codex 第 5 轮 F1）界线之后按规则 1 去掉的行都没有日期，分不清是上一段没写日期的交易，还是本段账号落在收支列的
+  //      账号行：去掉后若改取窗口里剩下的笔数、主账号等，会把本段认成别的账号。这些行记在窗口的 undatedAmountRows，识别时
+  //      其中有与大账号完全相同的单元格、且与本段取到的账号不同（或本段没取到）时，本段转人工
+  //      （identifyAccountsFromRecognitionBasis、buildBigAccountOrderEvidence）
+  const detailHeader =Array.isArray(mappedRows && mappedRows[0]) ? mappedRows[0] : [];
+  const amountColumns = ['Credit Amount', 'Debit Amount']
+    .map((field) => detailHeader.indexOf(field)).filter((index) => index >= 0);
+  const billDateColumn = detailHeader.indexOf('BillDate');
+  const hasMappedAmount = (dataRow) => Array.isArray(dataRow)
+    && !amountColumns.every((column) => isZeroOrBlankAmount(dataRow[column]));
+  const amountSourceRows = new Set();
+  mappedRows.slice(1).forEach((dataRow, index) => {
+    const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
+    if (hasMappedAmount(dataRow) && Number.isInteger(sourceRow) && sourceRow > 0) amountSourceRows.add(sourceRow);
+  });
+  const lastRetainedTransactionRowBefore = (blockOrdinal) => {
+    if (blockOrdinal <= 0) return 0;
+    const previousBlock = blockByOrdinal.get(blockOrdinal - 1);
+    if (!previousBlock || previousBlock.startIndex > previousBlock.endIndex) return 0;
+    for (let index = previousBlock.endIndex; index >= previousBlock.startIndex; index -= 1) {
+      const dataRow = mappedRows[index + 1];
+      if (!hasMappedAmount(dataRow)) continue;
+      if (billDateColumn >= 0 && normalizeCell(dataRow[billDateColumn]) === '') continue;
+      const sourceRow = Number(rowMetas[index] && rowMetas[index].sourceRowNumber);
+      return Number.isInteger(sourceRow) && sourceRow > 0 ? sourceRow : 0;
+    }
+    return 0;
+  };
 
   // v3.2.21：直接匹配窗口同样不含上一段被过滤 / 跳过的交易行及其之前的行，其中的账号不当成本段账号；只以带发生额的
   //   交易行为界（不带发生额的说明行仍可作为本段账号的候选）。没有这类行时窗口不变（不带行号的旧窗口也不变）。
+  // v3.2.30（release 审查）：再按上面两条规则去掉上一段保留下来的行。上一段末尾几笔交易离下一段表头不到 10 行时，
+  //   其中写着另一个已维护大账号（如对方账户）的单元格曾被当成下一段的精确命中，认错账号与币种
   const directWindows = headerWindows.map((window, blockOrdinal) => {
-    const boundary = lastDroppedTransactionRowBefore(blockOrdinal, droppedAmountRowNumbers);
+    const boundary = Math.max(
+      lastDroppedTransactionRowBefore(blockOrdinal, droppedAmountRowNumbers),
+      lastRetainedTransactionRowBefore(blockOrdinal)
+    );
     const sourceRows = window && Array.isArray(window.candidateSourceRows) ? window.candidateSourceRows : null;
-    if (!boundary || !sourceRows || !Array.isArray(window.candidateRows)) return window;
-    const keep = sourceRows.map((sourceRow) => Number(sourceRow) > boundary);
+    if (blockOrdinal <= 0 || !sourceRows || !Array.isArray(window.candidateRows)) return window;
+    const keep = sourceRows.map((sourceRow) => Number(sourceRow) > boundary && !amountSourceRows.has(Number(sourceRow)));
+    if (keep.every(Boolean)) return window;
+    const undatedAmountRows = window.candidateRows.filter((_row, index) => !keep[index] && Number(sourceRows[index]) > boundary);
     return Object.freeze({
       ...window,
       candidateRows: Object.freeze(window.candidateRows.filter((_row, index) => keep[index])),
-      candidateSourceRows: Object.freeze(sourceRows.filter((_row, index) => keep[index]))
+      candidateSourceRows: Object.freeze(sourceRows.filter((_row, index) => keep[index])),
+      ...(undatedAmountRows.length ? { undatedAmountRows: Object.freeze(undatedAmountRows) } : {})
     });
   });
 
   return Object.freeze({
     version: 1,
     headerWindows: Object.freeze(directWindows),
-    bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIdsByBlock)
+    bridgeClearingIdsByBlock: Object.freeze(bridgeClearingIdsByBlock),
+    bridgeMatchTypesByBlock: Object.freeze(bridgeMatchTypesByBlock),
+    ...(basis && basis.bidirectionalSubstring === true ? { bidirectionalSubstring: true } : {})
   });
 }
 
 function identifyAccountsFromRecognitionBasis({
   basis,
   allMerchantIds,
-  allowSubstringMatch = true
+  allowSubstringMatch = true,
+  // v3.2.30：只认与大账号完全相同的单元格（【提取大账号顺序】在模板未勾选「采用双向子串识别账户号」时使用）
+  exactOnly = false
 }) {
   const headerWindows = basis && Array.isArray(basis.headerWindows)
     ? basis.headerWindows
     : [];
+  // （Codex 第 5 轮 F1）各段识别窗口里被去掉的无日期带发生额行（见 finalizeBigAccountRecognitionBasis 规则 3）中，与大账号
+  //   完全相同的单元格：不论模板是否勾选「采用双向子串识别账户号」都只认完全相同，笔数等短数字的模糊命中不算
+  const ambiguousMerchantIds = headerWindows.map((window) => {
+    const rows = window && Array.isArray(window.undatedAmountRows) ? window.undatedAmountRows : [];
+    const match = rows.length ? findBigAccountMatchInRows(rows, 0, rows.length - 1, allMerchantIds, false, true) : null;
+    return match ? match.merchantId : '';
+  });
   // v3.2.22（B133 审查）：窗口里有无法核对原值的长整数时该段不自动识别（见 applyBigAccountRecognitionSourceText）
-  const matches = headerWindows.map((window) => (window.unverifiedLongNumber ? null : findBigAccountMatchInRows(
+  const matches = headerWindows.map((window, blockOrdinal) => {
+    if (window.unverifiedLongNumber) return null;
+    const match = findBigAccountMatchInRows(
       window.candidateRows,
       0,
       window.candidateRows.length - 1,
       allMerchantIds,
-      allowSubstringMatch
-    )));
+      allowSubstringMatch,
+      exactOnly
+    );
+    // 与被去掉的行里的账号不同时分不清哪个是本段账号，本段不自动识别
+    return match && ambiguousMerchantIds[blockOrdinal] && match.merchantId !== ambiguousMerchantIds[blockOrdinal] ? null : match;
+  });
   return {
     accounts: matches.filter(Boolean),
     isSingleAccount: headerWindows.length <= 1,
     matches,
+    ambiguousMerchantIds,
     hasUnverifiedLongNumber: headerWindows.some((window) => window.unverifiedLongNumber === true)
   };
 }
@@ -3810,6 +3987,8 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
     const assignedSourceRows = new Set();
     const unassignedSourceRows = new Set();
 
+    // 「币种取自账单内容」的条目只写 MerchantId，Currency 保留每行映射出的值
+    const keepsRowCurrency = entry.rowCurrencyFromContent === true;
     blocks.forEach((block) => {
       const assignment = assignmentByRowIndex.get(globalBlockIndex);
 
@@ -3823,7 +4002,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
           if (merchantIdIndex !== undefined) {
             row[merchantIdIndex] = assignment.merchantId;
           }
-          if (currencyIndex !== undefined) {
+          if (currencyIndex !== undefined && !keepsRowCurrency) {
             row[currencyIndex] = assignment.currency;
           }
         }
@@ -3834,7 +4013,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
 
     const overriddenTargetFields = new Set([
       ...(merchantIdIndex !== undefined ? ['MerchantId'] : []),
-      ...(currencyIndex !== undefined ? ['Currency'] : [])
+      ...(currencyIndex !== undefined && !keepsRowCurrency ? ['Currency'] : [])
     ]);
     const filteredRows = [nextRows[0]];
     const filteredRowMetas = [];
@@ -3878,6 +4057,7 @@ function applyBigAccountAssignmentsToFileEntries(fileEntries = [], assignments =
       matchedHeaders: Array.isArray(entry.matchedHeaders) ? entry.matchedHeaders.slice() : null,
       selfInputMerchant: Boolean(entry.selfInputMerchant),
       skipDirectMerchantLookup: Boolean(entry.skipDirectMerchantLookup),
+      ...(keepsRowCurrency ? { rowCurrencyFromContent: true } : {}),
       matchedTemplateId: entry.matchedTemplateId || null
     };
   });
@@ -4408,6 +4588,14 @@ function buildTemplateLibraryPayload(selection = null) {
 //   只用到「原始账单仅有币种无账户号」时写 v6；都未用到时写 v5（见 SUPPORTED_BUNDLE_VERSION 注释）。
 function resolveTemplateBundleVersion(templates) {
   const entries = Array.isArray(templates) ? templates : [];
+  // v3.2.30：采用双向子串识别账户号（v16，开关是映射行）
+  if (entries.some((entry) => isBidirectionalAccountMatchEnabled(entry && entry.mappings))) {
+    return BIDIRECTIONAL_ACCOUNT_MATCH_BUNDLE_VERSION;
+  }
+  // 币种取自账单内容（v16，开关是映射行）
+  if (entries.some((entry) => isRowCurrencyFromContentEnabled(entry && entry.mappings))) {
+    return ROW_CURRENCY_FROM_CONTENT_BUNDLE_VERSION;
+  }
   // v3.2.28：发生额存在负数（v15，开关是映射行）
   if (entries.some((entry) => isNegativeAmountConversionEnabled(entry && entry.mappings))) {
     return NEGATIVE_AMOUNT_CONVERSION_BUNDLE_VERSION;
@@ -4951,6 +5139,22 @@ function isNegativeAmountConversionEnabled(mappings) {
   ));
 }
 
+// v3.2.30：个性化映射设置「采用双向子串识别账户号」是否勾选（开关是映射行）
+function isBidirectionalAccountMatchEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
+  ));
+}
+
+// 个性化映射设置「币种取自账单内容」是否勾选（开关是映射行；只对 MerchantId 为「自己输入」的模板生效）
+function isRowCurrencyFromContentEnabled(mappings) {
+  return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
+    normalizeCell(mapping && mapping.templateField) === ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD
+      && normalizeCell(mapping && mapping.mappedField) === ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION
+  ));
+}
+
 // v3.2.19：原始账单预处理「重复账单过滤」是否勾选（开关是映射行）
 function isDuplicateRowFilterEnabled(mappings) {
   return (Array.isArray(mappings) ? mappings : []).some((mapping) => (
@@ -5415,6 +5619,8 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
   const merchantIdSavedValue = getPrimaryMappedField(savedMap.get('MerchantId')) || '';
   const merchantIdCustomInput = decodeCustomInputMappingValue(merchantIdSavedValue);
   const merchantIdManagedByBigAccounts = merchantIdCustomInput.isCustomInput;
+  // 「自己输入」时币种由大账号决定、Currency 映射清空；勾选「币种取自账单内容」时照常读回（与保存同一口径，Codex 审查第 1 轮 P1）
+  const currencyClearedByBigAccounts = merchantIdManagedByBigAccounts && !isRowCurrencyFromContentEnabled(currentMappings);
 
   return targetFields.map((fieldName) => {
     const savedMapping = savedMap.get(fieldName) || null;
@@ -5459,7 +5665,7 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
           ? savedValue || BALANCE_DISABLED_OPTION
           : fieldName === 'MerchantId' && merchantIdManagedByBigAccounts
             ? MERCHANT_ID_SELF_INPUT_OPTION
-            : fieldName === 'Currency' && merchantIdManagedByBigAccounts
+            : fieldName === 'Currency' && currencyClearedByBigAccounts
               ? ''
               : fieldName === 'Currency' && savedValue.startsWith(FIXED_FIELD_VALUE_PREFIX)
                 ? ''
@@ -5471,7 +5677,7 @@ function normalizeMappingRows({ template, mappings, enumValues, bigAccounts = []
       mappedFields:
         fieldName === 'Balance' ||
         fieldName === 'MerchantId' ||
-        fieldName === 'Currency' && merchantIdManagedByBigAccounts ||
+        fieldName === 'Currency' && currencyClearedByBigAccounts ||
         (customInputMapping && customInputMapping.isCustomInput)
           ? []
           : isConcatMode
@@ -6722,6 +6928,71 @@ function registerAmazonInboundsHandlers() {
   supportIpcHandle('amazonInbounds:data:link-import:commit', '导入 Amazon Inbounds单关联表', (_event, payload) => (
     getAmazonInboundsService().commitLinkImport(payload || {})
   ));
+}
+
+let bizOpCheckService = null;
+
+// 业务OP校验：主库只存目录表，数据与结果在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件；
+//   导入、运行、导出都在后台线程里做，同一时间只做一件事。
+function getBizOpCheckService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!bizOpCheckService) {
+    bizOpCheckService = createBizOpCheckService({
+      catalog: database.bizOpCheckCatalog(),
+      userDataDir: path.dirname(database.dbPath),
+      storageRoot: getStorageRoot,
+      resolveFlowHeaders: async () => {
+        const structure = await resolveFlowStatementStructure(getTemplateResourceService());
+        return structure ? structure.headers : null;
+      },
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return bizOpCheckService;
+}
+
+// 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerBizOpCheckHandlers() {
+  ipcMain.handle('bizOpCheck:state', () => getBizOpCheckService().getState());
+  ipcMain.handle('bizOpCheck:data:list', () => getBizOpCheckService().listData());
+  ipcMain.handle('bizOpCheck:run:preflight', (_event, payload) => getBizOpCheckService().preflightRun({
+    startDate: payload && payload.startDate, endDate: payload && payload.endDate
+  }));
+  ipcMain.handle('bizOpCheck:cancel', () => getBizOpCheckService().cancel());
+  supportIpcHandle('bizOpCheck:import', '导入业务OP校验数据', async () => {
+    const service = getBizOpCheckService();
+    const choice = await showImportOpenDialog('biz-op-check', {
+      title: '选择业务 OP 账单或流水对账单',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'cancelled' };
+    return service.importFiles({ filePaths });
+  });
+  supportIpcHandle('bizOpCheck:run', '运行业务OP校验', (_event, payload) => getBizOpCheckService().run({
+    startDate: payload && payload.startDate, endDate: payload && payload.endDate
+  }));
+  // 所用输入已变更的结果先返回 confirm-stale，由界面二次确认后带 confirmStale 再调用。
+  supportIpcHandle('bizOpCheck:export', '导出业务OP校验结果', async (_event, payload) => {
+    const service = getBizOpCheckService();
+    const request = { resultId: payload && payload.resultId, mode: payload && payload.mode };
+    const target = service.resolveExport(request);
+    if (target.status !== 'success') return target;
+    if (target.stale && !(payload && payload.confirmStale === true)) {
+      return { status: 'confirm-stale', version: target.version };
+    }
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出结果',
+      defaultPath: path.join(app.getPath('documents'), target.defaultFileName),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
+    return service.exportResult({ ...request, targetPath: choice.filePath, confirmStale: payload && payload.confirmStale === true });
+  });
+  supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
+    datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds
+  }));
 }
 
 function readToolboxRecoveryBatchIds(userDataDir) {
@@ -9686,6 +9957,9 @@ function validateTemplateConfiguration({
     isMultiBigAccount: false
   };
   const merchantIdManagedByBigAccounts = merchantIdMapping.mappedField === MERCHANT_ID_SELF_INPUT_OPTION;
+  // 与下方保存规范化同一口径：只有「是」算勾选
+  const rowCurrencyFromContentRequested = normalizeCell(mappingByTarget.get(ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD)?.mappedField)
+    === ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION;
   const merchantIdManagedByCurrency = merchantIdMapping.mappedField === MERCHANT_ID_CURRENCY_ONLY_OPTION
     || merchantIdMapping.mappedField === MERCHANT_ID_CURRENCY_ONLY_MARKER;
   const signedAmountSourceField = normalizeCell(mappingByTarget.get(SIGNED_AMOUNT_MAPPING_FIELD)?.mappedField);
@@ -9814,7 +10088,8 @@ function validateTemplateConfiguration({
       return;
     }
 
-    if (merchantIdManagedByBigAccounts && targetField === 'Currency') {
+    // 「自己输入」的 Currency 由所选大账号决定、不保存映射；勾选「币种取自账单内容」时按每行取值，照常保存（下方校验须映射到源列）
+    if (merchantIdManagedByBigAccounts && targetField === 'Currency' && !rowCurrencyFromContentRequested) {
       cleanedMappings.push({
         templateField: targetField,
         mappedField: '',
@@ -9851,6 +10126,30 @@ function validateTemplateConfiguration({
         templateField: targetField,
         mappedField: normalizedSourceField === NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
           ? NEGATIVE_AMOUNT_CONVERSION_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
+    // v3.2.30：采用双向子串识别账户号（只有勾选状态，不引用源字段）
+    if (targetField === BIDIRECTIONAL_ACCOUNT_MATCH_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
+          ? BIDIRECTIONAL_ACCOUNT_MATCH_ENABLED_OPTION
+          : '',
+        mappedFields: []
+      });
+      return;
+    }
+
+    // 币种取自账单内容（只有勾选状态，不引用源字段）
+    if (targetField === ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD) {
+      cleanedMappings.push({
+        templateField: targetField,
+        mappedField: normalizedSourceField === ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION
+          ? ROW_CURRENCY_FROM_CONTENT_ENABLED_OPTION
           : '',
         mappedFields: []
       });
@@ -10185,6 +10484,13 @@ function validateTemplateConfiguration({
         usesBillSplitMerge: usesBillSplitMerge && !usesBillSplitRowFilter
       })
     : [];
+  if (isRowCurrencyFromContentEnabled(cleanedMappings)) {
+    validateRowCurrencyFromContentConfiguration({
+      cleanedMappings,
+      merchantIdManagedByBigAccounts,
+      usesBillSplitMerge: usesBillSplitMerge && !usesBillSplitRowFilter
+    });
+  }
 
   return {
     mappings: cleanedMappings,
@@ -10329,6 +10635,50 @@ function validateCurrencyBigAccountConfiguration({
   });
 
   return pairs.map(({ currency, merchantId }) => ({ currency, merchantId }));
+}
+
+// 个性化映射设置「币种取自账单内容」：只能用于 MerchantId 为「自己输入」（维护大账号）的模板；币种须取自原始账单——
+//   不拆分时 Currency 须有映射且不是固定值，启用拆分 / 合并明细账单（未开根据字段值过滤账单）时币种取自各拆分行
+function validateRowCurrencyFromContentConfiguration({ cleanedMappings, merchantIdManagedByBigAccounts, usesBillSplitMerge = false }) {
+  const invalid = (message) => new FileValidationError('ROW_CURRENCY_FROM_CONTENT_INVALID', message);
+  if (!merchantIdManagedByBigAccounts) {
+    throw invalid(`「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」只能用于 MerchantId 为「${MERCHANT_ID_SELF_INPUT_OPTION}」（维护大账号）的模板，请取消勾选或修改 MerchantId`);
+  }
+  if (usesBillSplitMerge) return;
+  const currencyMapping = cleanedMappings.find((mapping) => mapping.templateField === 'Currency');
+  const currencySource = normalizeCell(currencyMapping && currencyMapping.mappedField);
+  if (!currencySource || currencySource.startsWith(FIXED_FIELD_VALUE_PREFIX)) {
+    throw invalid(`已勾选「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，Currency 必须映射到原始账单中的币种`);
+  }
+}
+
+// 「币种取自账单内容」生成前的配置核对（Codex 审查第 3 轮 P1 ⚠️ 资金口径）：币种须取自账单，主映射与生效的拆分行都不能用固定值。
+//   拆分行与模板包里的拆分配置不经过映射关系管理的保存校验，这里按将要生成的配置拦下，否则固定币种会让原始账单的其他币种
+//   记成该币种、还能通过逐行核对
+function assertRowCurrencyFromContentSources({ template, currencyMappingValue, billSplitMergeConfig }) {
+  const isFixed = (value) => normalizeCell(value).startsWith(FIXED_FIELD_VALUE_PREFIX);
+  const fixedSplitRows = billSplitMergeConfig && billSplitMergeConfig.enabled && Array.isArray(billSplitMergeConfig.billSplitRows)
+    ? billSplitMergeConfig.billSplitRows.filter((row) => isFixed(row && row.currencySourceField)).map((row) => row.seqNo)
+    : [];
+  // （Codex 第 5 轮 F2）不复用模块字段的映射关系时，拆分 / 合并的字段映射（弹框 1）是各拆分行的底稿，拆分行读不到币种时
+  //   用底稿的 Currency。界面不允许在弹框 1 配 Currency，模板包导入不经过这项保存校验，可能带进固定币种，同样拒绝
+  const splitLookupCurrency = billSplitMergeConfig && billSplitMergeConfig.enabled && billSplitMergeConfig.reuseModuleMapping === false
+    && billSplitMergeConfig.billSplitMappingByTargetField
+    ? billSplitMergeConfig.billSplitMappingByTargetField.Currency
+    : '';
+  const fixedSplitLookupCurrency = (Array.isArray(splitLookupCurrency) ? splitLookupCurrency : [splitLookupCurrency])
+    .some((value) => typeof value === 'string' && isFixed(value));
+  if (!isFixed(currencyMappingValue) && !fixedSplitRows.length && !fixedSplitLookupCurrency) return;
+  const where = isFixed(currencyMappingValue)
+    ? 'Currency 映射'
+    : (fixedSplitRows.length
+      ? `拆分/合并账单第 ${fixedSplitRows.join('、')} 行的币种`
+      : '拆分/合并账单的字段映射（不复用模块字段的映射关系）里的币种');
+  throw new FileValidationError(
+    'ROW_CURRENCY_FROM_CONTENT_INVALID',
+    `模板「${normalizeCell(template && template.name)}」勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，${where}使用了固定值，`
+      + '币种须取自原始账单，未生成账单；请在【模板管理】中改为原始账单的币种列后重新导入'
+  );
 }
 
 // v3.2.15：旧的主/子模板通道只保留注册（冻结登记），调用一律拒绝且不写数据。
@@ -13095,11 +13445,13 @@ function buildStatementGenerationConfig({
   const merchantIdMappingValue = normalizeLookupMappingValue(mappingByTargetField.MerchantId);
   // v3.2.16：按币种取大账号的模板逐行回填 MerchantId，不使用选择的大账号（防御：即便传入也忽略）。
   const isCurrencyOnlyTemplate = merchantIdMappingValue === MERCHANT_ID_CURRENCY_ONLY_MARKER;
-  const selectedMerchantId = isCurrencyOnlyTemplate ? '' : normalizeCell(selectedBigAccount?.merchantId);
-  const selectedCurrency = isCurrencyOnlyTemplate ? '' : normalizeCell(selectedBigAccount?.currency);
-  const currencyMappingValue = normalizeLookupMappingValue(mappingByTargetField.Currency);
   const isMultiBigAccountTemplate = merchantIdMappingValue
     === `${FIXED_FIELD_VALUE_PREFIX}${MERCHANT_ID_MULTI_ACCOUNT_MARKER}`;
+  // 「币种取自账单内容」：大账号只决定 MerchantId，Currency 按每行映射取值（不使用所选大账号的币种）
+  const rowCurrencyFromContent = isMultiBigAccountTemplate && isRowCurrencyFromContentEnabled(selectedMappings);
+  const selectedMerchantId = isCurrencyOnlyTemplate ? '' : normalizeCell(selectedBigAccount?.merchantId);
+  const selectedCurrency = isCurrencyOnlyTemplate || rowCurrencyFromContent ? '' : normalizeCell(selectedBigAccount?.currency);
+  const currencyMappingValue = normalizeLookupMappingValue(mappingByTargetField.Currency);
 
   if (orderedTargetFields.includes('Channel')) {
     mappingByTargetField.Channel = `${FIXED_FIELD_VALUE_PREFIX}${templateNameParts.bankName}`;
@@ -13134,6 +13486,9 @@ function buildStatementGenerationConfig({
   const amountSplitByFieldConfig = buildAmountSplitByFieldConfig(template, selectedMappings);
   // v3.2.21：字段映射特殊处理只保留本次会导出的模板字段（枚举表变化后已不导出的旧设置不参与校验、失效引用拦截与生成）
   const billSplitMergeConfig = buildBillSplitMergeConfig(template, selectedMappings, { exportTargetFields: orderedTargetFields });
+  if (rowCurrencyFromContent) {
+    assertRowCurrencyFromContentSources({ template, currencyMappingValue, billSplitMergeConfig });
+  }
 
   let currencyMappings = [];
   const readCurrencyMappingTable = () => {
@@ -13148,7 +13503,8 @@ function buildStatementGenerationConfig({
     && Array.isArray(billSplitMergeConfig.rowFilterRules)
     && billSplitMergeConfig.rowFilterRules.length > 0);
 
-  if (usesBillSplitRowFilter || (
+  // 「币种取自账单内容」：拆分行的币种（未开字段值过滤、主映射没有 Currency 时）也要按映射表把 usd 转成 USD，同样加载
+  if (usesBillSplitRowFilter || rowCurrencyFromContent || (
     (Array.isArray(mappingByTargetField.Currency) ? mappingByTargetField.Currency.length > 0 : Boolean(currencyMappingValue)) &&
     !selectedCurrency &&
     !currencyMappingValue.startsWith(FIXED_FIELD_VALUE_PREFIX)
@@ -13229,6 +13585,10 @@ function buildStatementGenerationConfig({
     //   只对 MerchantId 由大账号决定（多大账号标记）的模板生效：MerchantId 取自源列或固定值的模板即使勾选也不按名称识别，
     //   同批进入大账号确认时照常由用户确认（确认页会覆盖这些文件已映射出的账号与币种，不能无人确认地覆盖）
     fileNameAccountRecognitionEnabled: isMultiBigAccountTemplate && isFileNameAccountRecognitionEnabled(selectedMappings),
+    // v3.2.30：个性化映射设置「采用双向子串识别账户号」——只在勾选时下发，未勾选时生成配置与此前逐字相同（配置戳不变）
+    ...(isBidirectionalAccountMatchEnabled(selectedMappings) ? { bidirectionalAccountMatchEnabled: true } : {}),
+    // 「币种取自账单内容」：只在勾选时下发，未勾选时生成配置与此前逐字相同
+    ...(rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {}),
     dateParseOrder: template.dateFormat || 'auto'
   };
 }
@@ -13626,6 +13986,8 @@ function buildMappedRowsForFile({
       currency: config.selectedCurrency
     },
     currencyBigAccountMapping: config.currencyBigAccountMapping || null,
+    // 「币种取自账单内容」：不用账户映射的兜底币种（D6），空币种留给生成前核对拦下
+    rowCurrencyFromContent: Boolean(config.rowCurrencyFromContent),
     preprocessRowFilterRules: config.preprocessRowFilterRules || null,
     crossSheetBackfillRule: config.crossSheetBackfillRule || null,
     crossSheetBackfillCurrencyCodes: config.crossSheetBackfillCurrencyCodes || null,
@@ -13649,7 +14011,8 @@ function buildMappedRowsForFile({
           rawRows,
           expectedSourceHeaders: config.template.headers,
           accountMappingByBankId: config.accountMappingByBankId,
-          matchedHeaderRowNumbers: headerRowNumbers
+          matchedHeaderRowNumbers: headerRowNumbers,
+          bidirectionalSubstring: config.bidirectionalAccountMatchEnabled === true
         });
       }
     }
@@ -14352,6 +14715,8 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
   buildStatementGenerationConfig,
   // v3.2.27：生成完成后自动核对明细+余额账单模板（只读，结论追加到提示）
   afterStatementFilesGenerated: (options) => runStatementDualTemplateCheck(options),
+  // 「币种取自账单内容」：每次构建批次前核对勾选模板的条目每行币种（界面导入、确认后生成、Billflow 自动制作同一入口）
+  assertEntryRowCurrencies: (options) => assertRowCurrenciesFromContent(options),
   // v3.2.25：自动化生成时各组的明细 / 余额写到任务暂存目录
   buildStatementOutputFilePath: (options) => redirectAutomationStatementOutput(
     buildStatementOutputFilePath(options), options.kind
@@ -14379,6 +14744,162 @@ const statementGenerationHelpers = createStatementGenerationHelpers({
   writeBalanceWorkbook,
   writeWorkbookRows
 });
+
+// 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.2，D5）：勾选模板的条目里
+//   会进入明细的行（收入或支出有非 0 值）须已分配大账号（MerchantId 不为空），币种不能为空，且须在该行 MerchantId 所属大账号
+//   维护的币种里（取该文件所属渠道各子模板维护的币种并集，不分大小写）。不满足时整批不生成，按文件、账号、币种列出行号。
+//   要核对的条目：导入时标了 rowCurrencyFromContent 的；没有标记的按条目自己的模板判断（会话里的条目不带标记，
+//   Codex 审查第 1 轮 P2），没有记下模板 / 模板就是组配置模板时按组配置。
+//   本次核对内按模板、渠道缓存，只读主库，不解析枚举表（同轮 P2：每个子模板各读一遍整个渠道的配置）。
+function assertRowCurrenciesFromContent({ config, fileEntries = [] } = {}) {
+  const configTemplate = config && config.template ? config.template : null;
+  const configTemplateId = Number(configTemplate && configTemplate.id || 0);
+  const payloadCache = new Map();
+  const templatePayload = (templateId) => {
+    if (!templateId || isFilenameMappingMode(templateId)) return null;
+    if (!payloadCache.has(templateId)) payloadCache.set(templateId, database.getTemplateMappings(templateId) || null);
+    return payloadCache.get(templateId);
+  };
+  const entries = (Array.isArray(fileEntries) ? fileEntries : []).filter((entry) => {
+    if (!entry || !Array.isArray(entry.detailRows)) return false;
+    if (entry.rowCurrencyFromContent === true) return true;
+    const templateId = Number(entry.matchedTemplateId || 0);
+    if (!templateId || templateId === configTemplateId) return Boolean(config && config.rowCurrencyFromContent);
+    const payload = templatePayload(templateId);
+    return Boolean(payload) && isRowCurrencyFromContentEnabled(payload.mappings);
+  });
+  if (!entries.length) return;
+  const currenciesByScope = new Map();
+  const involvedTemplates = new Map();
+  const maintainedCurrenciesFor = (entry) => {
+    const templateId = Number(entry.matchedTemplateId || 0) || configTemplateId;
+    const payload = templatePayload(templateId);
+    const template = payload ? payload.template : configTemplate;
+    if (template && template.id) involvedTemplates.set(Number(template.id), template);
+    const channelId = Number(template && template.channelId || 0);
+    const scopeKey = channelId ? `channel:${channelId}` : `template:${templateId}`;
+    if (!currenciesByScope.has(scopeKey)) {
+      const templateIds = channelId
+        ? database.listStatementChannelTemplates(channelId).map((sibling) => Number(sibling.id))
+        : [templateId];
+      if (templateId && !templateIds.includes(templateId)) templateIds.push(templateId);
+      const scoped = [];
+      templateIds.forEach((id) => {
+        const item = templatePayload(id);
+        if (item) mergeBigAccountConfigurationsInto(scoped, buildCompatibleBigAccounts({ mappings: item.mappings, bigAccounts: item.bigAccounts }));
+      });
+      const byMerchant = new Map();
+      scoped.forEach((account) => {
+        const merchantId = normalizeCell(account && account.merchantId);
+        if (!merchantId) return;
+        if (!byMerchant.has(merchantId)) byMerchant.set(merchantId, new Set());
+        (Array.isArray(account.currencies) ? account.currencies : []).forEach((currency) => {
+          const code = normalizeCell(currency).toUpperCase();
+          if (code) byMerchant.get(merchantId).add(code);
+        });
+      });
+      currenciesByScope.set(scopeKey, byMerchant);
+    }
+    return currenciesByScope.get(scopeKey);
+  };
+  const groups = new Map();
+  const merchantIds = new Set();
+  const isZeroOrBlank = (value) => normalizeCell(value) === '' || parseNumericValue(value) === 0;
+  entries.forEach((entry) => {
+    const header = Array.isArray(entry.detailRows[0]) ? entry.detailRows[0] : [];
+    const merchantIdIndex = header.indexOf('MerchantId');
+    const currencyIndex = header.indexOf('Currency');
+    if (merchantIdIndex < 0 || currencyIndex < 0) return;
+    const creditIndex = header.indexOf('Credit Amount');
+    const debitIndex = header.indexOf('Debit Amount');
+    const rowMetas = Array.isArray(entry.detailRows.rowMetas) ? entry.detailRows.rowMetas : [];
+    const maintained = maintainedCurrenciesFor(entry);
+    entry.detailRows.slice(1).forEach((row, index) => {
+      if (!Array.isArray(row)) return;
+      // 与明细输出同一口径：收入、支出两列都在且都为空或 0 的行不进明细，不核对
+      if (creditIndex >= 0 && debitIndex >= 0 && isZeroOrBlank(row[creditIndex]) && isZeroOrBlank(row[debitIndex])) return;
+      const merchantId = normalizeCell(row[merchantIdIndex]);
+      // 只在比较时转大写：明细按账单原文列出，落盘脱敏才认得出写进币种列的已知账号（Codex 审查第 3 轮 P2）
+      const currency = normalizeCell(row[currencyIndex]);
+      // 没有分配大账号的交易同样拦下（Codex 审查第 1 轮 P1 ⚠️ 资金口径：只维护了自有账号时没有候选、直接生成，MerchantId 为空）
+      if (merchantId) {
+        const accountCurrencies = maintained.get(merchantId);
+        if (currency && accountCurrencies && accountCurrencies.has(currency.toUpperCase())) return;
+        merchantIds.add(merchantId);
+      }
+      const key = JSON.stringify([entry.filePath || '', merchantId, merchantId ? currency : '']);
+      if (!groups.has(key)) {
+        // 按记下的明细重新生成时条目没有源文件（'__cached__'），不写文件名
+        const fileName = entry.filePath && entry.filePath !== '__cached__' ? path.basename(entry.filePath) : '';
+        groups.set(key, { fileName, merchantId, currency: merchantId ? currency : '', rowNumbers: [] });
+      }
+      const rowNumber = Number(rowMetas[index] && rowMetas[index].sourceRowNumber) || index + 2;
+      groups.get(key).rowNumbers.push(rowNumber);
+    });
+  });
+  if (!groups.size) return;
+  // 账号只在界面显示：落盘的明细与摘要按已知账号脱敏——所分配的大账号，以及相关模板的账户映射原账号等
+  //   （文件名里常带原始银行账号，如 A123.xlsx；Codex 审查第 1 轮 P2）
+  throw createRowCurrencyNotMaintainedError(Array.from(groups.values()), [
+    ...merchantIds,
+    ...Array.from(involvedTemplates.values()).flatMap((template) => readTemplateAccountValuesForLog(template))
+  ]);
+}
+
+// 「币种取自账单内容」生成前核对的整批阻断。groups：[{ fileName, merchantId, currency, rowNumbers }]（merchantId 为空 =
+//   没有分配大账号；fileName 为空 = 按记下的明细重新生成，没有源文件）。多个生成组的分组在 generateMultiTemplateGroupFiles
+//   汇总后再构造一次（Codex 审查第 2 轮 P2），错误对象带 rowCurrencyGroups 与 logMaskValues 供汇总
+function createRowCurrencyNotMaintainedError(groups, maskValues = []) {
+  const ROW_LIMIT = 10;
+  const describeRows = (rowNumbers) => {
+    const unique = Array.from(new Set(rowNumbers)).sort((a, b) => a - b);
+    const shown = unique.slice(0, ROW_LIMIT).join('、');
+    return unique.length > ROW_LIMIT ? `第 ${shown} 等 ${unique.length} 行` : `第 ${shown} 行`;
+  };
+  const describeGroup = (group) => {
+    const file = group.fileName ? `文件「${group.fileName}」` : '';
+    if (!group.merchantId) return `${file}没有分配大账号`;
+    return `${file}大账号「${group.merchantId}」${group.currency ? `币种「${group.currency}」未维护` : '币种为空'}`;
+  };
+  const detailLines = groups.map((group) => `${describeGroup(group)}：${describeRows(group.rowNumbers)}`);
+  const rowCount = groups.reduce((sum, group) => sum + new Set(group.rowNumbers).size, 0);
+  const error = new FileValidationError(
+    'ROW_CURRENCY_NOT_MAINTAINED',
+    `模板勾选了「${ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD}」，有 ${rowCount} 行没有分配大账号，或币种为空、不在所分配大账号维护的币种里，未生成账单；`
+      + '请在【维护大账号】中补充账号或币种，或核对原始账单后重新导入',
+    { detailLines }
+  );
+  error.rowCurrencyGroups = groups;
+  error.logMaskValues = Array.from(new Set(maskValues.map((value) => normalizeCell(value)).filter(Boolean)));
+  error.persistedDetailLines = detailLines.map((line) => maskAccountsIgnoringSpacesForLog(line, error.logMaskValues));
+  return error;
+}
+
+// 落盘文字里的已知账号不论空格写在哪里都遮盖（与按名称识别账号的忽略空格同一口径：账户映射 NGN wallet 2 能命中
+//   文件名 NGN wallet2.xlsx），其余同 maskAccountLikeTextForLog（Codex 审查第 2 轮 P2）
+function maskAccountsIgnoringSpacesForLog(text, accountValues = []) {
+  let masked = String(text == null ? '' : text);
+  Array.from(new Set((Array.isArray(accountValues) ? accountValues : [])
+    .map((value) => String(value == null ? '' : value).replace(/\s+/g, ''))
+    .filter((value) => value !== '')))
+    .sort((left, right) => right.length - left.length)
+    .forEach((compact) => {
+      const pattern = new RegExp(Array.from(compact).map((char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'g');
+      masked = masked.replace(pattern, `（${compact.length}位账号）`);
+    });
+  return maskAccountLikeTextForLog(masked, accountValues);
+}
+
+// 「币种取自账单内容」：补录余额写入种子、登记确认之前，先按记下的明细与当前维护的币种核对，不通过时不留下新的余额记录
+//   （Codex 审查第 2 轮 P2 ⚠️ 资金口径：等待补录期间取消了某个币种的维护）
+function assertRememberedContextRowCurrencies(context) {
+  if (!context || !Array.isArray(context.preparedDetailRows) || !context.template) return;
+  if (!isRowCurrencyFromContentEnabled(context.mappings)) return;
+  assertRowCurrenciesFromContent({
+    config: { template: context.template, rowCurrencyFromContent: true },
+    fileEntries: [{ id: 'cached-context', filePath: '__cached__', detailRows: context.preparedDetailRows }]
+  });
+}
 
 // balancePlan：同一阶段已用 resolveEntryBalancePlan 校验过的方案（null 表示不需要按账户分方式），给出时不再重复解析。
 // issueLineBudget：多组规划时整批共用的缺字段逐行诊断额度（见 resolveEntryBalancePlan）。
@@ -15422,6 +15943,8 @@ function generateMultiTemplateGroupFiles({
   const groupPlans = [];
   const balanceModeConflictGroups = [];
   const balanceRowIssueGroups = [];
+  // 「币种取自账单内容」各组的行币种问题：不阻止后续组的规划，汇总后一并报出（Codex 审查第 2 轮 P2）
+  const rowCurrencyErrors = [];
   const issueLineBudget = { remaining: 200 };
 
   const multiBigAccountMarker = `${FIXED_FIELD_VALUE_PREFIX}${MERCHANT_ID_MULTI_ACCOUNT_MARKER}`;
@@ -15525,6 +16048,10 @@ function generateMultiTemplateGroupFiles({
         balanceRowIssueGroups.push(...error.rowIssueGroups);
         continue;
       }
+      if (error && error.code === 'ROW_CURRENCY_NOT_MAINTAINED' && Array.isArray(error.rowCurrencyGroups)) {
+        rowCurrencyErrors.push(error);
+        continue;
+      }
       // 只暂存业务校验错误；其他错误（如源文件在确认期间变化、系统异常）立即抛出，按原路径交给任务归档与重新选择源文件的提示
       if (!(error instanceof FileValidationError)) throw error;
       if (!otherError) otherError = error;
@@ -15552,6 +16079,14 @@ function generateMultiTemplateGroupFiles({
     );
   }
 
+  if (rowCurrencyErrors.length) {
+    throw rowCurrencyErrors.length === 1
+      ? rowCurrencyErrors[0]
+      : createRowCurrencyNotMaintainedError(
+        rowCurrencyErrors.flatMap((error) => error.rowCurrencyGroups),
+        rowCurrencyErrors.flatMap((error) => error.logMaskValues || [])
+      );
+  }
   if (otherError) throw otherError;
   assertNoCollectedUnwritableText(unwritableText);
 
@@ -18593,7 +19128,9 @@ function findBigAccountMatchInRows(
   startIndex,
   endIndex,
   merchantIds,
-  allowSubstringMatch = true
+  allowSubstringMatch = true,
+  // v3.2.30：只返回与大账号完全相同的单元格，不记模糊命中
+  exactOnly = false
 ) {
   let bestMatch = null;
   for (let rowIndex = Math.min(endIndex, rawRows.length - 1); rowIndex >= startIndex; rowIndex -= 1) {
@@ -18607,7 +19144,7 @@ function findBigAccountMatchInRows(
           allowSubstring: allowSubstringMatch
         });
         if (matchType === 'exact') return { merchantId, matchType };
-        if (matchType === 'fuzzy') bestMatch = { merchantId, matchType };
+        if (matchType === 'fuzzy' && !exactOnly) bestMatch = { merchantId, matchType };
       }
     }
   }
@@ -18666,6 +19203,8 @@ function resolveChannelScopedBigAccounts(template, ownBigAccounts) {
 
 function buildBigAccountOrderEvidence(pendingContext) {
   const fileEntries = Array.isArray(pendingContext.fileEntries) ? pendingContext.fileEntries : [];
+  // 「币种取自账单内容」（整批条目都勾选，见 createPendingBigAccountSelectionContext）：证据只有账号，币种为空
+  const accountOnly = pendingContext.rowCurrencyFromContent === true;
   const allMerchantIds = (pendingContext.bigAccounts || [])
     .map((ba) => normalizeCell(ba.merchantId))
     .filter((id) => id !== '');
@@ -18695,9 +19234,11 @@ function buildBigAccountOrderEvidence(pendingContext) {
       (row) => path.resolve(row.filePath || '') === resolvedPath
     );
     const recognitionBasis = entry.detailRows && entry.detailRows.bigAccountRecognitionBasis;
+    // v3.2.30：模板未勾选个性化映射设置「采用双向子串识别账户号」（默认）时只认与大账号完全相同的单元格
     const recognition = identifyAccountsFromRecognitionBasis({
       basis: recognitionBasis,
-      allMerchantIds
+      allMerchantIds,
+      exactOnly: !(recognitionBasis && recognitionBasis.bidirectionalSubstring === true)
     });
     // 维护检查覆盖整份文件，独立于待提取行和已匹配的 accountKey。
     // 桥接值必须在查询维护列表之前保留，未维护不能退化为“未识别”。
@@ -18779,16 +19320,21 @@ function buildBigAccountOrderEvidence(pendingContext) {
           nameSources: recognitionBasis.nameSources,
           maintainedBigAccounts: getNameRecognitionBigAccounts(),
           currencyCodes: getNameRecognitionCurrencyCodes(),
-          content: buildNameRecognitionContent()
+          content: buildNameRecognitionContent(),
+          // 「币种取自账单内容」：名称只确定账号，内容各行币种须在该账号维护的币种里
+          accountOnly
         })
       : null;
     // 识别出的账号与币种须原样在确认页的候选里（名称识别按所属渠道的候选范围，可能比确认页的候选多）：完成选择时对
     //   单币种账号会改用它唯一的币种，不精确一致就不采用，避免生成用的币种与识别、日志记录的不同
+    //   只确定账号时，账号在确认页的候选里且维护了币种即可
     const nameRecognized = Boolean(nameRecognition && nameRecognition.status === 'ok')
       && (pendingContext.bigAccounts || []).some((account) => (
         normalizeCell(account && account.merchantId) === nameRecognition.merchantId
           && Array.isArray(account.currencies)
-          && account.currencies.some((currency) => normalizeCell(currency) === nameRecognition.currency)
+          && (accountOnly
+            ? account.currencies.some((currency) => normalizeCell(currency) !== '')
+            : account.currencies.some((currency) => normalizeCell(currency) === nameRecognition.currency))
       ));
     const rows = fileRows.map((previewRow) => {
       const blockOrdinal = Number(previewRow.fileBlockOrdinal);
@@ -18805,15 +19351,30 @@ function buildBigAccountOrderEvidence(pendingContext) {
           nameSource: nameRecognition.source
         });
       }
-      let identified = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
+      // v3.2.30 取值顺序（spec changes/v3.2.30/fix/big-account-exact-match/spec.md §4.1）：与大账号完全相同的单元格 →
+      //   账户映射的精确结果 → 大账号的模糊结果 → 账户映射的模糊结果。后两档只在模板勾选「采用双向子串识别账户号」时
+      //   才会有（未勾选时识别依据里没有模糊候选，直接识别也只认完全相同）
+      const directMatch = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
         ? recognition.matches[blockOrdinal]
         : null;
-      if (!identified && entry.selfInputMerchant) {
-        identified = findSelfInputBigAccountBridge(
-          recognitionBasis,
-          expandedOptions,
-          blockOrdinal
-        );
+      const bridgeMatch = entry.selfInputMerchant
+        ? findSelfInputBigAccountBridge(recognitionBasis, expandedOptions, blockOrdinal)
+        : null;
+      const bridgeExact = Boolean(bridgeMatch)
+        && Array.isArray(recognitionBasis && recognitionBasis.bridgeMatchTypesByBlock)
+        && recognitionBasis.bridgeMatchTypesByBlock[blockOrdinal] === 'exact';
+      let identified = directMatch || bridgeMatch;
+      if (!(directMatch && directMatch.matchType === 'exact') && bridgeExact) {
+        identified = bridgeMatch;
+      }
+      // （Codex 第 5 轮 F1）本段识别窗口里被去掉的无日期带发生额行有另一个大账号（可能是落在收支列的本段账号行）时，
+      //   直接识别或账户映射取到的账号与它不同就分不清，本段转人工；相同时照常采用。不查直接识别的模板不看这些行
+      const ambiguousMerchantId = !entry.skipDirectMerchantLookup && Number.isInteger(blockOrdinal)
+        && Array.isArray(recognition.ambiguousMerchantIds)
+        ? normalizeCell(recognition.ambiguousMerchantIds[blockOrdinal])
+        : '';
+      if (ambiguousMerchantId && identified && normalizeCell(identified.merchantId) !== ambiguousMerchantId) {
+        identified = null;
       }
       // 直接识别和桥接返回的都是维护列表里的账号，按账号精确取其币种选项；
       // 子串匹配会把相互包含的其他维护账号也算进来。
@@ -18823,9 +19384,10 @@ function buildBigAccountOrderEvidence(pendingContext) {
         : [];
       const matched = accountOptions[0];
       const merchantId = matched ? matched.merchantId : '';
-      const currency = matched ? matched.currency : '';
+      // 「币种取自账单内容」：只提取账号（确认页每个账号一项、币种为空），币种按每行取值，不提示多币种
+      const currency = matched && !accountOnly ? matched.currency : '';
       // 提取不读取账单里的币种，维护了多个币种时默认取首个币种；无论直接识别还是桥接都须提醒用户核对。
-      const ambiguityCode = new Set(
+      const ambiguityCode = !accountOnly && new Set(
         accountOptions.map((option) => normalizeCell(option.currency))
       ).size > 1
         ? 'MULTI_CURRENCY'
@@ -19524,7 +20086,8 @@ async function handleFilenameMappingImport(prepared) {
         matchedTemplateId: matchedId,
         matchedHeaders: matchedConfig.template.headers || [],
         selfInputMerchant: merchantLookupFlags.selfInputMerchant,
-        skipDirectMerchantLookup: merchantLookupFlags.skipDirectMerchantLookup
+        skipDirectMerchantLookup: merchantLookupFlags.skipDirectMerchantLookup,
+        ...(merchantLookupFlags.rowCurrencyFromContent ? { rowCurrencyFromContent: true } : {})
       });
     }
 
@@ -19684,6 +20247,7 @@ async function handleFilenameMappingImport(prepared) {
       });
       return buildBigAccountSelectionRequiredResult({
         autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
+        rowCurrencyFromContent: Boolean(stagedSelection && stagedSelection.rowCurrencyFromContent),
         rows: selectionRows,
         bigAccounts: aggregatedBigAccounts,
         fixedAssignments: [],
@@ -19739,6 +20303,7 @@ async function handleFilenameMappingImport(prepared) {
         });
         return buildBigAccountSelectionRequiredResult({
           autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
+          rowCurrencyFromContent: Boolean(stagedSelection && stagedSelection.rowCurrencyFromContent),
           rows: selectionRows,
           bigAccounts: aggregatedBigAccounts,
           fixedAssignments: [],
@@ -19845,6 +20410,7 @@ async function handleFilenameMappingImport(prepared) {
       const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
         || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
         || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+        || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
         ? createDetailedErrorResult
         : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
       return buildResult({
@@ -20380,6 +20946,7 @@ function registerFileHandlers() {
         });
         return buildBigAccountSelectionRequiredResult({
           autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
+          rowCurrencyFromContent: Boolean(stagedSelection && stagedSelection.rowCurrencyFromContent),
           rows: selectionRows,
           bigAccounts: effectiveBigAccounts,
           fixedAssignments: templateConfig.fixedAssignments,
@@ -20439,6 +21006,7 @@ function registerFileHandlers() {
           });
           return buildBigAccountSelectionRequiredResult({
             autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
+            rowCurrencyFromContent: Boolean(stagedSelection && stagedSelection.rowCurrencyFromContent),
             rows: selectionRows,
             bigAccounts: effectiveBigAccounts,
             fixedAssignments: templateConfig.fixedAssignments,
@@ -20506,6 +21074,7 @@ function registerFileHandlers() {
           });
           return buildBigAccountSelectionRequiredResult({
             autoAssign: Boolean(stagedSelection && stagedSelection.recognizedAssignments),
+            rowCurrencyFromContent: Boolean(stagedSelection && stagedSelection.rowCurrencyFromContent),
             rows: selectionRows,
             bigAccounts: effectiveBigAccounts,
             fixedAssignments: templateConfig.fixedAssignments,
@@ -20681,6 +21250,7 @@ function registerFileHandlers() {
         const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
           ? createDetailedErrorResult
           : createErrorResult;
         return buildResult({
@@ -21116,6 +21686,7 @@ function registerFileHandlers() {
         const buildResult = String(error.code || '').startsWith('CURRENCY_BIG_ACCOUNT_')
           || error.code === 'CHANNEL_BALANCE_MODE_MISMATCH'
           || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+          || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
           ? createDetailedErrorResult
           : (error.code === 'STATEMENT_OUTPUT_ROLLBACK_INCOMPLETE' ? createRollbackIncompleteErrorResult : createErrorResult);
         // v3.2.22 B45（Codex 第七、八轮）：多模板分组生成的错误（还原不完整、导出位置不安全、写出期间被改动等）报错文件名、
@@ -21284,6 +21855,7 @@ function registerFileHandlers() {
         } else {
           assertGenerationOutputNameUnique(importContext.template);
           assertSingleDateBankUnchanged(importContext);
+          assertRememberedContextRowCurrencies(importContext);
         }
         if (skipBalanceGapKeys) {
           // 登记在真实会话（或原 importContext）上，execute 内的 importContext 只是副本。
@@ -21434,6 +22006,7 @@ function registerFileHandlers() {
           clearPendingManualBalancePrompt();
           // v3.2.21：渠道余额方式冲突、出余额的交易缺账单日期或 MerchantId 时带回明细供弹窗列出
           const buildResult = error.code === 'CHANNEL_BALANCE_MODE_MISMATCH' || error.code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
+            || error.code === 'ROW_CURRENCY_NOT_MAINTAINED' || error.code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION'
             ? createDetailedErrorResult
             : createErrorResult;
           return buildResult({
@@ -26599,6 +27172,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerTemplateResourceHandlers();
   registerBankAccountHandlers();
   registerAmazonInboundsHandlers();
+  registerBizOpCheckHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();

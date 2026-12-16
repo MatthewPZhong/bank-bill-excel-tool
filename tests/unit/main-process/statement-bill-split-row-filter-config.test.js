@@ -68,7 +68,7 @@ function loadMainFunctions(names, deps) {
 
 const CONSTANTS = readTopLevelLiteralConstants();
 const fns = loadMainFunctions([
-  'validateTemplateConfiguration',
+  'validateTemplateConfiguration', 'validateRowCurrencyFromContentConfiguration',
   'isLegacyLogicValueDirectReference',
   'validateCurrencyBigAccountConfiguration',
   'collectFeatureFilterRefs',
@@ -80,7 +80,7 @@ const fns = loadMainFunctions([
   'extractFixedMappingValue',
   'resolveStatementFeatureFilters',
   'isPreprocessRowFilterEnabled', 'isSingleDateFilterActive',
-  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled',
+  'isDuplicateRowFilterEnabled', 'isFileNameAccountRecognitionEnabled', 'isNegativeAmountConversionEnabled', 'isRowCurrencyFromContentEnabled', 'isBidirectionalAccountMatchEnabled',
   'isCrossSheetBackfillEnabled',
   'buildPreprocessRowFilterRules'
 ], {

@@ -98,11 +98,13 @@ test('不接存档中心：不在存档范围内，也不出现在存档中心�
   const start = appSettings.indexOf('const archiveModules = new Map(');
   const source = appSettings.slice(start, appSettings.indexOf('const archiveState = {', start));
   // release/v3.2.26：平盘清空后模块筛选改由 listArchiveVisibleModules() 构造（已排除平盘），Amazon 在其上再排除。
-  assert.match(source, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => module\.id !== 'amazon-inbounds'\)/);
+  //   v3.2.30：不接存档中心的模块改为同一份清单 ARCHIVE_UNUSED_MODULE_IDS。
+  assert.match(appSettings, /const ARCHIVE_UNUSED_MODULE_IDS = Object\.freeze\(\[[^\]]*'amazon-inbounds'[^\]]*\]\);/);
+  assert.match(source, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => !ARCHIVE_UNUSED_MODULE_IDS\.includes\(module\.id\)\)/);
   // 存档设置预览的期限模块清单与正式后端一致，同样不列（release/v3.2.26 Codex 第 1 轮）
   const previewStart = appSettings.indexOf('retentionModules: [');
   const preview = appSettings.slice(previewStart, appSettings.indexOf("{ id: 'toolbox', name: '工具箱' }", previewStart));
-  assert.match(preview, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => module\.id !== 'amazon-inbounds'\)/);
+  assert.match(preview, /listArchiveVisibleModules\(\)\s*\.filter\(\(module\) => !ARCHIVE_UNUSED_MODULE_IDS\.includes\(module\.id\)\)/);
 });
 
 test('preload 的 17 个方法与主进程 channel 一一对应，渲染层不传文件路径', () => {

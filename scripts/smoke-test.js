@@ -27,6 +27,8 @@ const { runRenderStatusBoxSmokeTests } = require('./smoke/render-status-box');
 const { runScenarioC1DefaultsSmokeTests } = require('./smoke/scenario-c1-defaults');
 // v3.2.26：Amazon Inbounds单管理 — 资金口径与最短主链路
 const { runAmazonInboundsSmokeTests } = require('./smoke/amazon-inbounds');
+// v3.2.30：业务OP校验 — 容差边界、区间端点、精确金额与替换粒度
+const { runBizOpCheckSmokeTests } = require('./smoke/biz-op-check');
 
 async function run() {
   const context = createSmokeContext();
@@ -54,6 +56,8 @@ async function run() {
   runScenarioC1DefaultsSmokeTests();
   // v3.2.26：Amazon Inbounds单管理 USD 舍入、汇率校验、Batch # 续号与导入 → 制单 → 结果表
   await runAmazonInboundsSmokeTests();
+  // v3.2.30：业务OP校验容差边界、区间 (S,E]、精确金额与按（类型，日期，BU）替换
+  runBizOpCheckSmokeTests();
   console.log('smoke test passed');
 }
 

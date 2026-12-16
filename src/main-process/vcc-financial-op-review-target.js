@@ -15,6 +15,15 @@ function maybeStat(filePath) {
   try { return fs.lstatSync(filePath, { bigint: true }); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+// 原件可能在已断开或没有权限的共享目录里，解析不了它的真实位置时不能挡住无关的保存位置：
+// 退回按字面路径比较（忽略大小写和 Unicode 写法差异，宁可多拦）；目标已有内容时，调用方还会核对内容指纹。
+function isKnownInput(filePath, input) {
+  try { return pathsAlias(fs, filePath, input, { allowMissingParentLexicalFallback: true }); }
+  catch (_error) {
+    const lexical = (value) => path.resolve(value).normalize('NFC').toLowerCase();
+    return lexical(filePath) === lexical(input);
+  }
+}
 function assertTargetAllowed(filePath, { protectedRoots = [], knownInputPaths = [] } = {}) {
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || path.extname(filePath).toLowerCase() !== '.xlsx') {
     throw reviewError('vcc-review-target-invalid', '请选择完整的 .xlsx 文件路径');
@@ -27,7 +36,7 @@ function assertTargetAllowed(filePath, { protectedRoots = [], knownInputPaths = 
     }
   }
   for (const input of knownInputPaths.filter(Boolean)) {
-    if (pathsAlias(fs, filePath, input, { allowMissingParentLexicalFallback: true })) {
+    if (isKnownInput(filePath, input)) {
       throw reviewError('vcc-review-target-protected', '不能覆盖当前结果使用的原始输入文件');
     }
   }
@@ -71,6 +80,8 @@ function publishReviewFile({ stagedPath, evidence, snapshot, assertFresh, fsImpl
   assertTargetUnchanged(snapshot);
   const check = assertFresh();
   if (check && typeof check.then === 'function') throw reviewError('vcc-review-publish-contract', '发布前检查必须同步完成');
+  // 业务检查要读库，期间别的程序可能新建或改动目标文件；改名前再核对一次。
+  assertTargetUnchanged(snapshot);
   const backupPath = path.join(snapshot.parentPath, `.vcc-review-backup-${randomUUID()}.xlsx`);
   let backedUp = false;
   try {

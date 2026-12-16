@@ -189,6 +189,26 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(await js('window.__testErrors'), []);
   });
 
+  // 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md D4）：确认页只选账号，
+  //   每个账号一项、显示「（币种取自账单）」，提交的币种为空
+  await test('币种取自账单内容：确认页每个账号一项并标明币种取自账单，提交的分配不带币种', async () => {
+    await setup();
+    await js(`legacy.complete=legacy.deferred();legacy.open(()=>legacy.dialogs.createBigAccountSelectionDialog({contextId:'selection-fixture-token',templateId:7,templateName:'测试模板',
+        rowCurrencyFromContent:true,
+        rows:[{index:0,fileIndex:0,fileName:'A123.xlsx',sourceRowNumber:1},{index:1,fileIndex:1,fileName:'B123.xlsx',sourceRowNumber:1}],
+        rowsWithEmptyBlocks:[{index:0,fileIndex:0,fileName:'A123.xlsx',sourceRowNumber:1},{index:1,fileIndex:1,fileName:'B123.xlsx',sourceRowNumber:1}],
+        expandedBigAccountOptions:[{merchantId:'A456',currency:''},{merchantId:'B456',currency:''}]}));void 0;`);
+    await settle(); await settle();
+    assert.deepEqual(await js(`[...legacy.overlay.querySelectorAll('.big-account-order-item')].map((item)=>item.querySelector('.big-account-order-text').textContent.trim())`),
+      ['A456（币种取自账单）', 'B456（币种取自账单）']);
+    await js(`const boxes=legacy.overlay.querySelectorAll('.big-account-order-checkbox');boxes[0].click();boxes[1].click();
+      legacy.overlay.querySelector('[data-action="done"]').click();void 0;`);
+    await settle();
+    assert.deepEqual(await js(`legacy.calls.complete.map((payload)=>(payload.assignments||[]).map((item)=>[item.merchantId,item.currency]))`),
+      [[['A456', ''], ['B456', '']]]);
+    assert.deepEqual(await js('window.__testErrors'), []);
+  });
+
   // v3.2.22：去掉账号顺序固定——确认页没有解析模式下拉与记住顺序，带旧字段（forceMode、含空段的行）的 payload 也只按 rows 选择。
   await test('大账号确认页无模式下拉与记住顺序，旧 payload 字段被忽略', async () => {
     await setup();

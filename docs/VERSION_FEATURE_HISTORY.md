@@ -1,5 +1,23 @@
 # 版本功能变更清单
 
+## v3.2.30（2026-12-15）
+
+本轮包含 4 个分支，均以 `v3.2.29` 标签（`a855b3a1`）为基线，依次 `--no-ff` 合入：`feat/biz-op-check`（`88bf4278` → `45fc28fd`）、`fix/big-account-exact-match`（`8085a490` → `97509407`）、`fix/vcc-finop-feedback`（`0a238be9` → `4fc20a10`）、`feat/statement-filename-account-row-currency`（`c704012d` → `22a0d955`；分支随后的 `20a52cc4` → `65c0e642`）。
+
+- **提取大账号默认只认完全相同**（[spec](../changes/v3.2.30/fix/big-account-exact-match/spec.md) D1–D5、§4）：取值顺序为大账号完全相同 → 账户映射精确 →（勾选时）大账号模糊 → 账户映射模糊；开关为映射行「采用双向子串识别账户号」（勾选存 `是`），只在勾选时下发 `bidirectionalSubstring` 标记，未勾选时生成配置逐字不变；账户映射候选随 `bridgeMatchTypesByBlock` 带出命中类型。自动放行路径 `resolveDirectBigAccountRecognition` 本来就只认完全相同，未改。
+- **多账户分段的直接识别窗口**（同上 spec §9.3）：`finalizeBigAccountRecognitionBasis` 对下一段去掉上一段带发生额的行、以及最后一笔有日期且带发生额的交易及其之前的行；去掉的无日期带发生额行记在 `undatedAmountRows`，其中有完全相同的大账号、与本段结果不同（或本段没有结果）时本段置空转人工（`identifyAccountsFromRecognitionBasis`、`buildBigAccountOrderEvidence`）。账户映射候选的界线不变。
+- **币种取自账单内容**（[spec](../changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md) D1–D8、§3；spec 目录未搬移）：映射行 `币种取自账单内容`；大账号分配只写 MerchantId；生成前逐行核对（`ROW_CURRENCY_NOT_MAINTAINED`）、合并组子行币种核对（`ROW_CURRENCY_MERGE_UNRESOLVED`）、同批混用拒绝（`ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION`）、币种来源不能是固定值（`ROW_CURRENCY_FROM_CONTENT_INVALID`，含不复用模块映射时弹框 1 的 Currency）；文件名识别只定账号；本模式不用账户映射的兜底币种，币种名称只认精确名称，与英文代码只差大小写的转成该代码（D8，`normalizers.js` `toKnownCurrencyCode`）。
+- **模板包 v16**：两项开关同一版本首次出现、共用 v16（`SUPPORTED_BUNDLE_VERSION=16`），都不勾选时仍按原规则写 v5～v15。
+- **业务OP校验**（[spec](../changes/v3.2.30/feat/biz-op-check/spec.md)、[techdoc](../changes/v3.2.30/feat/biz-op-check/techdoc.md)）：模块 id `biz-op-check`，默认不启用；主库新增 `biz_op_check_datasets`、`biz_op_check_results`、`biz_op_check_versions` 三张目录表（纯新增、幂等），每份数据与每个结果版本各一个 SQLite 文件，放在 `{userData}/run-data/biz-op-check/`；下线的 `biz-op-recon` 旧数据不读不写。
+- **VCC财务OP 反馈修复**（[spec](../changes/v3.2.30/fix/vcc-finop-feedback/spec.md)）：待确认表去掉原表明细附页，不再读取存档原件；结果导出申请资源时 `memoryBytes` 为 0；整月行数统计只在后台线程执行；期初核对说明可空（表结构不变）；公用提示框 `.notice-box` / `data-tone` 定义在 `src/styles-gemini-extra.css`。
+- **测试**：新增 `statement-big-account-exact-match`、`biz-op-check-pipeline` 等集成脚本；删除只验证待确认表附页的用例与 v3.2.9 附页性能验收工具。
+
+合入处理：`feat/statement-filename-account-row-currency` 与 `fix/big-account-exact-match` 有 24 个文件冲突，都是两项个性化映射设置并存，两边保留，模板包共用 v16；`knowledge/backlog.md` 本轮自己未提交的编号让给分支（B305→B309、B306→B310）；架构策略历史补登两次（`061a4f8e`、`fd90c9d4`）。详见 `changes/v3.2.30/release.md`。
+
+审查：release 集成后 5 轮 Codex 审查，P1 依次 1、1、1、4、1 条，修复 5 条，3 条既有口径登记 B307、B308；P2 共 12 条、P3 共 8 条，未修的登记 B309、B310。第 5 轮的修复没有再复审。
+
+已知限制与顺延：见 `changes/v3.2.30/release.md`「遗留项处置」。
+
 ## v3.2.29（2026-12-14）
 
 本轮包含 4 个分支，均以 `v3.2.28` 标签（`55aa9b0e`）为基线，依次 `--no-ff` 合入：`fix/flaky-release-tests`（`a96b122d` → `405b3dd5`，带入 `origin/main` `072a08b4`）、`perf/hotspot-quick-fixes`（`ab227dab` → `ad779bb3`）、`feat/vcc-dispute-backfill`（`94b585f9` → `4a5977b1`）、`perf/vcc-finop-import-speed`（`29219432` → `0a4301db`）。

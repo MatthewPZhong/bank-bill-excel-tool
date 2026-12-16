@@ -49,6 +49,13 @@ async function environment(t, { archive = { PPHK: { USD: '100' } }, month = MONT
   return env;
 }
 
+test('补录新主体期初不提供核对说明：存空说明，照常可删除', async (t) => {
+  const env = await environment(t);
+  env.initialize([{ subject: 'PPUK', balances: zeroBalances() }], null);
+  assert.equal(env.db.prepare('SELECT initialization_note FROM vcc_fin_op_subject_openings').get().initialization_note, '');
+  assert.equal(env.remove('subject_opening').status, 'deleted');
+});
+
 test('上月已归档而某主体从未归档：预检放行、运行提示补期初；录入后按期初计算，旧主体仍取上月归档', async (t) => {
   const env = await environment(t);
   const before = preflightCalculation(env.db, MONTH);
@@ -183,7 +190,7 @@ test('跨账期链路：新主体期初逐月结转；级联解归档后上月�
     assert.equal(result.status, 'success', month);
   };
   const initialize = (month, subject, usd) => initializeOpeningBalances({
-    db: env.db, targetMonth: month, entries: [{ subject, balances: zeroBalances({ USD: usd }) }], note: '核对'
+    db: env.db, targetMonth: month, entries: [{ subject, balances: zeroBalances({ USD: usd }) }]
   });
   const status = (month) => {
     const { ok, code, openingState } = preflightCalculation(env.db, month);

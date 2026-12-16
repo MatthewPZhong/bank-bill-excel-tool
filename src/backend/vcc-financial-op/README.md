@@ -9,7 +9,8 @@
 | [content-hash-contract.js](content-hash-contract.js) | 导出 `HASH_VERSION`、`PENDING_HASH_VERSION`、`contentHash`、`pendingCanonicalValues`、`pendingContentHash`；只依赖 `node:crypto` 与 [definitions.js](definitions.js)。 | 输入值计算与复制；不得依赖 row-mapper、文件系统、数据库、worker、Electron、Excel 库。 |
 | [mapped-lineage-contract.js](mapped-lineage-contract.js) | 导出 `assertMappedLineage(expected, mapped)` 与 `mappedContentHashForStoredVersion(expected, mapped)`；只依赖 content-hash-contract 与 definitions。 | 不写入状态、不重算或更新存储中的 hash；不读取原文件，不打开数据库，不执行导出。 |
 | [row-mapper.js](row-mapper.js) | 保留日期、币种、金额映射及业务行构造，使用并直接重导出 hash 合同函数和常量。 | 此模块仍可能通过日期规范化加载 Excel 库；只需纯 hash 的新调用方应直接引用 content-hash-contract。 |
-| [dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) / [review-export-plan.js](review-export-plan.js) | 原路径负责读取/重建及导出编排，直接调用同一个 assertMappedLineage。 | IO/DB 权限仍属于原编排模块；纯校验不获得读取、发布、存储或资源关闭权限。review plan 不再为校验加载 writer。 |
+| [dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) | 原路径负责读取/重建及导出编排，直接调用 assertMappedLineage。 | IO/DB 权限仍属于原编排模块；纯校验不获得读取、发布、存储或资源关闭权限。 |
+| [review-export-plan.js](review-export-plan.js) / [review-export-contract.js](review-export-contract.js) | 生成待确认表的数据清单与版本信息（v3.2.30 起只有确认页，不附原表明细）。 | 不读取存档原件。主进程只用 `assertReviewCurrent` 比对版本；整月行数统计的 `assertReviewFresh` 只在后台线程执行，避免卡住界面。 |
 
 ## 保持的行为与兼容
 
@@ -39,7 +40,8 @@ row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用
 
 - [固定 hash/lineage 合同测试](../../../tests/unit/backend/vcc-financial-op/mapped-lineage-contract.test.js)：固定基线输出、所有旧新版本、Pending 字段错误、异常优先级、兼容对象 identity、纯依赖冷加载，以及 review plan 不加载 writer。
 - [row mapper 测试](../../../tests/unit/backend/vcc-financial-op/row-mapper.test.js)、[Pending 历史迁移测试](../../../tests/unit/backend/vcc-financial-op/pending-contract-migration.test.js)：验证既有映射及历史兼容路径。
-- [dataset writer 测试](../../../tests/unit/main-process/vcc-financial-op-dataset-writer.test.js)、[review export 测试](../../../tests/unit/main-process/vcc-financial-op-review-export.test.js)：真实临时 SQLite/XLSX 的导出、原件血缘、旧版本和异常路径。
+- [dataset writer 测试](../../../tests/unit/main-process/vcc-financial-op-dataset-writer.test.js)：真实临时 SQLite/XLSX 的导出、原件血缘、旧版本和异常路径。
+- [review export 测试](../../../tests/unit/main-process/vcc-financial-op-review-export.test.js)：待确认表只有确认页、原件缺失不影响导出、结果过期与取消。
 - [调整及归档链集成测试](../../../scripts/integration/vcc-financial-op-adjustment-archive-chain.js)：保留真实导入、归档和 dataset 导出管线；实际执行结果见实施记录。
 
 本分支尚未集成 G8，`architecture/boundaries.json` 与 `legacy-allowlist.json` 尚不存在；当前冷加载检查已经约束纯模块的实际依赖。G8 集成时由其维护者登记已落地的两纯模块及传递依赖，不将本页作为机器规则已激活的证据。

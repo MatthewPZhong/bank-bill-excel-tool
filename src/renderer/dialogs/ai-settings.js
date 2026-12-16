@@ -76,7 +76,7 @@
           <div id="automationBindingsTitle" class="dialog-title">银行对照</div>
           <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
         </div>
-        <p class="automation-bindings-note">Billflow 任务里的银行代码对应哪些渠道。一个银行代码可以对应多行；任务会处理该银行代码下的全部渠道。</p>
+        <p class="automation-bindings-note notice-box">Billflow 任务里的银行代码对应哪些渠道。一个银行代码可以对应多行；任务会处理该银行代码下的全部渠道。</p>
         <div class="template-center-feedback automation-bindings-feedback" data-role="automation-bindings-feedback" role="alert" hidden></div>
         <div class="table-wrapper">
           <table class="data-table automation-bindings-table">
@@ -289,7 +289,7 @@
             <div class="app-update-settings-row">
               <span class="app-update-settings-label" id="aiAssistantEnabledLabel">启用</span>
               <span class="ai-assistant-control">
-                <span class="ai-assistant-note" data-role="ai-assistant-enabled-note" hidden>需先在 通用设置 勾选「开启应用后台」</span>
+                <span class="ai-assistant-note notice-box is-inline" data-role="ai-assistant-enabled-note" hidden>需先在 通用设置 勾选「开启应用后台」</span>
                 <label class="app-update-toggle">
                   <input type="checkbox" data-role="ai-assistant-enabled" aria-labelledby="aiAssistantEnabledLabel" disabled />
                 </label>

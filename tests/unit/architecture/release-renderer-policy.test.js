@@ -35,7 +35,8 @@ test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和�
   // v3.2.25：新增「设置 → AI设置」的 renderer-dialog-ai-settings（25 → 26）。
   // v3.2.26：新增「Amazon Inbounds单管理」的 renderer-amazon-inbounds（26 → 27）。
   // v3.2.26：新增「设置 → 通用设置」的 renderer-dialog-general-settings（27 → 28）。
-  assert.equal(all.length, 28);
+  // v3.2.30：新增「业务OP校验」的 renderer-biz-op-check（28 → 29）。
+  assert.equal(all.length, 29);
   // v3.2.20：四个对账模块下线，其 5 个 Renderer 子边界退役（保留登记，不再参与常规规则）。
   assert.deepEqual(all.filter(b => b.state === 'retired').map(b => b.id).sort(), ['renderer-acquiring', 'renderer-bank-bu',
     'renderer-biz-op-legacy', 'renderer-biz-op-v327', 'renderer-pending']);
@@ -44,7 +45,8 @@ test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和�
   config.boundaries = renderer;
   const result = evaluateRules(scan(root, config), config, JSON.parse(fs.readFileSync(path.join(root, 'architecture/legacy-allowlist.json'))), { root });
   clean(result);
-  assert.equal(result.activeBoundaries.length, 23);
+  // v3.2.30：renderer-biz-op-check 激活（23 → 24）。
+  assert.equal(result.activeBoundaries.length, 24);
   assert.deepEqual(result.partialBoundaries, []);
 });
 

@@ -16,12 +16,10 @@
   background: rgba(24, 29, 37, 0.5);
 }
 
+/* 弹窗沿用通用骨架（.modal-card / .dialog-header / .dialog-actions），观感与「链接表管理」一致：
+   标题栏、可滚动正文、通栏按钮栏三段，左右内边距同为 28px。 */
 .vcc-fin-op-dialog {
   width: min(100%, 760px);
-  max-height: calc(100vh - 48px);
-  padding: 20px;
-  border-radius: 8px;
-  border-color: var(--line, #d7dce2);
   background: var(--panel, #ffffff);
   color: var(--text, #20242b);
   display: flex;
@@ -29,60 +27,44 @@
   overflow: hidden;
 }
 
-.vcc-fin-op-dialog .dialog-header {
+.vcc-fin-op-dialog > .dialog-header,
+.vcc-fin-op-dialog > .dialog-actions {
   flex: 0 0 auto;
-  margin-bottom: 14px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line, #e5e8ec);
 }
 
 .vcc-fin-op-dialog .dialog-title {
+  flex: 1 1 auto;
   min-width: 0;
-  font-size: 19px;
   line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.vcc-fin-op-dialog .icon-close {
+  flex: 0 0 auto;
 }
 
 .vcc-fin-op-dialog-body {
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  padding: 20px 28px 22px;
   overflow: auto;
+  font-size: 13px;
+  line-height: 1.6;
 }
 
-.vcc-fin-op-compact-dialog {
-  width: min(100%, 500px);
+.vcc-fin-op-dialog-body > :last-child {
+  margin-bottom: 0;
 }
 
-.vcc-fin-op-import-month-dialog {
+/* 按钮栏底色与不可用按钮底色相同，补一圈细边让按钮轮廓可见。 */
+.vcc-fin-op-dialog > .dialog-actions button:disabled {
+  box-shadow: inset 0 0 0 1px var(--line, #d5d9df);
+}
+
+.vcc-fin-op-compact-dialog,
+.vcc-fin-op-loading-dialog {
   width: min(100%, 420px);
-  padding: 24px 28px;
-}
-
-.vcc-fin-op-import-month-dialog .dialog-header {
-  margin-bottom: 20px;
-  padding: 0;
-  border-bottom: 0;
-}
-
-.vcc-fin-op-import-month-dialog .dialog-title {
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.vcc-fin-op-import-month-dialog .icon-close {
-  display: none;
-}
-
-.vcc-fin-op-import-month-dialog .vcc-fin-op-dialog-body {
-  overflow: visible;
-}
-
-.vcc-fin-op-import-month-picker {
-  justify-content: flex-start;
-  margin-bottom: 20px;
-}
-
-.vcc-fin-op-import-month-actions {
-  justify-content: center;
 }
 
 .vcc-fin-op-subject-dialog {
@@ -99,27 +81,32 @@
   max-height: min(88vh, 860px);
 }
 
+/* 结果确认：说明与勾选行留在原位，只滚动中间的结果区。 */
+.vcc-fin-op-review-dialog .vcc-fin-op-dialog-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.vcc-fin-op-review-dialog .vcc-fin-op-dialog-body > * {
+  flex: 0 0 auto;
+}
+
+.vcc-fin-op-review-dialog .vcc-fin-op-result-scroll {
+  flex: 1 1 auto;
+  min-height: 160px;
+}
+
 .vcc-fin-op-detail-dialog,
 .vcc-fin-op-manager-dialog {
   width: min(96vw, 1400px);
   height: min(88vh, 900px);
 }
 
-.vcc-fin-op-manager-dialog {
-  padding: 0;
-}
-
-.vcc-fin-op-manager-dialog .dialog-header {
-  margin-bottom: 0;
-  padding: 22px 28px 16px;
-}
-
-.vcc-fin-op-manager-dialog .dialog-title {
-  font-size: 20px;
-}
-
+/* 数据管理：左侧三栏导航，右侧账期与表格，底栏通栏。导航文字、账期下拉、底栏按钮都落在 28px 的左右边线上。 */
 .vcc-fin-op-manager-dialog .vcc-fin-op-dialog-body {
-  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -132,7 +119,7 @@
 }
 
 .vcc-fin-op-delete-dialog {
-  width: min(100%, 470px);
+  width: min(100%, 520px);
 }
 
 .vcc-fin-op-archive-picker-dialog {
@@ -145,28 +132,34 @@
   color: var(--dim, #858c96);
   border-color: var(--line, #d5d9df);
   cursor: not-allowed;
-  box-shadow: none;
   transform: none;
   opacity: 1;
 }
 
-.vcc-fin-op-archive-picker-fields {
-  display: grid;
-  grid-template-columns: auto minmax(110px, 1fr) minmax(110px, 1fr);
-  gap: 10px;
+/* 年份、月份、「2026-06」式账期下拉在各弹窗共用同一组宽度和间距。 */
+.vcc-fin-op-month-fields {
+  display: flex;
   align-items: center;
-  margin: 4px 20px 14px;
+  gap: 12px;
   color: var(--muted, #4c535d);
-  font-size: 13px;
 }
 
-/* 仅收窄结果导出的两个控件，保留原 Grid 轨道、字体及高度。 */
-.vcc-fin-op-archive-picker-dialog--export
-.vcc-fin-op-archive-picker-fields > select.vcc-fin-op-input {
-  width: 40%;
-  min-width: 0;
-  justify-self: start;
-  padding-inline: 2px;
+.vcc-fin-op-month-fields + .vcc-fin-op-delete-state {
+  margin-top: 12px;
+}
+
+.vcc-fin-op-input.vcc-fin-op-year-select {
+  flex: 0 0 112px;
+  width: 112px;
+}
+
+.vcc-fin-op-input.vcc-fin-op-month-select {
+  flex: 0 0 92px;
+  width: 92px;
+}
+
+.vcc-fin-op-input.vcc-fin-op-period-select {
+  width: 140px;
 }
 
 .vcc-fin-op-export-dialog {
@@ -175,8 +168,13 @@
 
 .vcc-fin-op-message,
 .vcc-fin-op-summary-line {
-  margin: 0 0 16px;
-  line-height: 1.65;
+  margin: 0 0 14px;
+  text-wrap: pretty;
+}
+
+.vcc-fin-op-summary-line,
+.vcc-fin-op-loading-dialog .vcc-fin-op-message:not([data-tone]) {
+  color: var(--muted, #4c535d);
 }
 
 .vcc-fin-op-message {
@@ -186,10 +184,6 @@
 
 .vcc-fin-op-message[data-tone="error"] {
   color: var(--danger, #a12b20);
-}
-
-.vcc-fin-op-message[data-tone="warning"] {
-  color: var(--warning, #805200);
 }
 
 .vcc-fin-op-message[data-tone="success"] {
@@ -206,23 +200,29 @@
 .vcc-fin-op-input {
   width: 100%;
   min-width: 0;
-  min-height: 38px;
-  padding: 7px 10px;
+  height: 40px;
+  padding: 0 14px;
   border: 1px solid var(--line-strong, #c9cfd7);
-  border-radius: 6px;
+  border-radius: var(--radius-md, 16px);
   background: var(--panel, #fff);
   color: var(--text, #20242b);
   font: inherit;
+  font-size: 14px;
   letter-spacing: 0;
 }
 
-.vcc-fin-op-input.vcc-fin-op-run-month-input {
-  width: 25%;
-  margin-left: 28px;
+select.vcc-fin-op-input {
+  padding-right: 34px;
+  background-image: var(--select-arrow);
+  background-position: right 12px center;
+  background-repeat: no-repeat;
+  background-size: 12px;
+  appearance: none;
+  cursor: pointer;
 }
 
-.vcc-fin-op-dialog .vcc-fin-op-run-month-actions {
-  margin-top: 15px;
+select.vcc-fin-op-input:disabled {
+  cursor: not-allowed;
 }
 
 .vcc-fin-op-input:focus {
@@ -231,14 +231,22 @@
 }
 
 .vcc-fin-op-textarea {
+  height: auto;
   min-height: 92px;
+  padding: 10px 14px;
+  line-height: 1.6;
   resize: vertical;
 }
 
 .vcc-fin-op-field-error {
-  margin: 8px 0 0;
+  margin: 12px 0 0;
   color: var(--danger, #a12b20);
   font-size: 13px;
+}
+
+/* 主体多时正文要滚动，必填提示放在固定的底栏里。 */
+.vcc-fin-op-opening-dialog .dialog-actions .vcc-fin-op-field-error {
+  margin: 0 auto 0 0;
 }
 
 .vcc-fin-op-file-list {
@@ -250,7 +258,7 @@
   grid-template-columns: minmax(240px, 1fr) minmax(260px, auto);
   align-items: center;
   gap: 20px;
-  padding: 13px 4px;
+  padding: 13px 0;
   border-bottom: 1px solid var(--line, #e5e8ec);
 }
 
@@ -291,10 +299,6 @@
   line-height: 1.6;
 }
 
-.vcc-fin-op-dispute-hint[data-tone="warning"] {
-  color: var(--warning, #805200);
-}
-
 .vcc-fin-op-dispute-section .vcc-fin-op-confirm-check {
   margin-top: 4px;
 }
@@ -303,7 +307,7 @@
   width: 100%;
   overflow: auto;
   border: 1px solid var(--line, #dfe3e8);
-  border-radius: 6px;
+  border-radius: var(--radius-md, 16px);
   background: var(--panel, #fff);
 }
 
@@ -373,14 +377,16 @@
 
 .vcc-fin-op-result-scroll {
   display: grid;
+  align-content: start;
   gap: 18px;
-  max-height: calc(88vh - 230px);
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
 }
 
 .vcc-fin-op-review-state {
   min-height: 20px;
-  margin: -8px 0 10px;
+  margin: -8px 0 12px;
   color: var(--muted, #68717d);
   font-size: 13px;
 }
@@ -389,8 +395,8 @@
   color: var(--danger, #a12b20);
 }
 
-.vcc-fin-op-review-state[data-tone="warning"] {
-  color: var(--warning, #805200);
+.vcc-fin-op-review-state[data-tone="warning"]:not(:empty) {
+  margin-top: 0;
 }
 
 .vcc-fin-op-review-state[data-tone="success"] {
@@ -448,7 +454,6 @@
 
 .dialog-actions.split.vcc-fin-op-review-actions {
   align-items: center;
-  margin-top: 26px;
 }
 
 .vcc-fin-op-review-actions-left,
@@ -484,13 +489,17 @@
   text-align: left;
 }
 
-.vcc-fin-op-manager-result-table .vcc-fin-op-link-btn {
-  padding: 0;
+/* 窗口窄时九个币种横向滚动；留出 4px 让输入框的焦点外框不被裁掉。 */
+.vcc-fin-op-opening-scroll {
+  margin: -4px;
+  padding: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
 }
 
-.vcc-fin-op-opening-scroll {
-  max-height: calc(88vh - 390px);
-  overflow: auto;
+.vcc-fin-op-opening-section:last-child {
+  margin-bottom: 0;
 }
 
 .vcc-fin-op-opening-section {
@@ -507,10 +516,6 @@
   grid-template-columns: repeat(9, minmax(105px, 1fr));
   gap: 8px;
   min-width: 1040px;
-}
-
-.vcc-fin-op-opening-note {
-  margin-top: 16px;
 }
 
 .vcc-fin-op-result-section h3 {
@@ -531,6 +536,11 @@
 .vcc-fin-op-confirm-check input {
   width: 17px;
   height: 17px;
+  margin: 0;
+}
+
+.vcc-fin-op-file-row .vcc-fin-op-confirm-check {
+  margin-top: 0;
 }
 
 .vcc-fin-op-manager-toolbar {
@@ -541,39 +551,27 @@
   margin-bottom: 12px;
 }
 
+/* 栏目名与下方表格第一列的文字左对齐：表格外框 1px + 单元格左内边距 16px。 */
 .vcc-fin-op-manager-toolbar h3 {
-  margin: 0;
-  font-size: 15px;
+  margin: 0 0 0 17px;
+  font-size: 16px;
   line-height: 1.35;
-  transform: translateX(11px);
 }
 
 .vcc-fin-op-manager-toolbar label {
   display: grid;
-  grid-template-columns: auto 150px;
+  grid-template-columns: auto auto;
   align-items: center;
-  gap: 9px;
+  gap: 12px;
   color: var(--muted, #4c535d);
   font-size: 13px;
 }
 
-.vcc-fin-op-manager-shell {
-  height: 100%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .vcc-fin-op-manager-layout {
   flex: 1 1 auto;
+  grid-template-columns: 176px minmax(0, 1fr);
   min-height: 0;
-  height: auto;
   overflow: hidden;
-}
-
-.vcc-fin-op-manager-footer {
-  min-height: 72px;
-  margin: 0;
 }
 
 .vcc-fin-op-manager-footer-left,
@@ -583,30 +581,33 @@
   gap: 12px;
 }
 
+.vcc-fin-op-manager-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 12px;
+}
+
 .vcc-fin-op-manager-nav .position-nav-item {
-  padding-left: 20px;
+  flex: 0 0 auto;
+  padding: 0 16px;
+  border-radius: var(--pill, 999px);
 }
 
 .vcc-fin-op-delete-form {
   display: grid;
   gap: 14px;
-  margin-left: 20px;
-  padding: 4px 8px 0;
 }
 
 .vcc-fin-op-delete-fields {
   display: grid;
-  grid-template-columns: 25% 40%;
+  grid-template-columns: 140px minmax(0, 1fr);
   align-items: start;
-  column-gap: 10px;
+  column-gap: 12px;
 }
 
 .vcc-fin-op-delete-fields .vcc-fin-op-field {
   min-width: 0;
-}
-
-.vcc-fin-op-export-dialog .vcc-fin-op-delete-fields {
-  grid-template-columns: 25% minmax(0, 1fr);
 }
 
 .vcc-fin-op-delete-state {
@@ -615,10 +616,6 @@
   color: var(--muted, #68717d);
   font-size: 13px;
   line-height: 20px;
-}
-
-.vcc-fin-op-delete-state[data-tone="warning"] {
-  color: var(--warning, #805200);
 }
 
 .vcc-fin-op-delete-state[data-tone="error"] {
@@ -648,11 +645,72 @@
 .vcc-fin-op-manager-pane {
   display: flex;
   flex-direction: column;
+  padding: 18px 28px 20px 24px;
+}
+
+.vcc-fin-op-manager-content .vcc-fin-op-table {
+  min-width: 600px;
+}
+
+.vcc-fin-op-manager-content .vcc-fin-op-record-table {
+  min-width: 780px;
+}
+
+.vcc-fin-op-manager-content .vcc-fin-op-table th,
+.vcc-fin-op-manager-content .vcc-fin-op-table td {
+  padding: 12px 10px;
+}
+
+.vcc-fin-op-manager-content .vcc-fin-op-table th:first-child,
+.vcc-fin-op-manager-content .vcc-fin-op-table td:first-child {
+  padding-left: 16px;
+}
+
+.vcc-fin-op-manager-content .vcc-fin-op-table th:last-child,
+.vcc-fin-op-manager-content .vcc-fin-op-table td:last-child {
+  padding-right: 16px;
+}
+
+/* 账期、批次号、时间不拆行，宽度不够时先折类型和文件名。 */
+.vcc-fin-op-manager-content .vcc-fin-op-nowrap {
+  white-space: nowrap;
+}
+
+/* 操作列的链接与表头、占位横杆左对齐。 */
+.vcc-fin-op-manager-content .vcc-fin-op-link-btn {
+  padding: 0;
+}
+
+.vcc-fin-op-manager-content > .vcc-fin-op-empty,
+.vcc-fin-op-manager-content > .vcc-fin-op-manager-load-error {
+  border: 1px dashed var(--line, #dfe3e8);
+  border-radius: var(--radius-md, 16px);
 }
 
 .vcc-fin-op-manager-content {
   flex: 1 1 auto;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 记录多时只有表格自己滚动，表头留在原位。 */
+.vcc-fin-op-manager-content > * {
+  flex: 0 0 auto;
+}
+
+.vcc-fin-op-manager-content > .vcc-fin-op-table-wrap {
+  flex: 0 1 auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong, #d9d9d9) transparent;
+}
+
+/* 错误信息很长时自己滚动，【重试】仍能够到。 */
+.vcc-fin-op-manager-content > .vcc-fin-op-manager-load-error {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .vcc-fin-op-manager-skeleton {
@@ -663,7 +721,7 @@
 
 .vcc-fin-op-manager-skeleton span {
   height: 38px;
-  border-radius: 6px;
+  border-radius: var(--pill, 999px);
   background: linear-gradient(90deg, var(--bg-soft, #eef1f4) 20%, var(--panel-strong, #f8f9fa) 50%, var(--bg-soft, #eef1f4) 80%);
   background-size: 200% 100%;
   animation: vcc-fin-op-skeleton-pulse 1.2s ease-in-out infinite;
@@ -722,10 +780,6 @@
 .vcc-fin-op-record-heading > div {
   display: grid;
   gap: 4px;
-}
-
-.vcc-fin-op-record-table-wrap {
-  max-height: calc(88vh - 205px);
 }
 
 .vcc-fin-op-state {
@@ -932,7 +986,10 @@
     padding: 10px;
   }
 
-  .vcc-fin-op-dialog,
+  .vcc-fin-op-dialog {
+    max-height: calc(100vh - 20px);
+  }
+
   .vcc-fin-op-review-dialog,
   .vcc-fin-op-opening-dialog,
   .vcc-fin-op-detail-dialog,
@@ -940,11 +997,6 @@
     width: 100%;
     height: auto;
     max-height: calc(100vh - 20px);
-    padding: 14px;
-  }
-
-  .vcc-fin-op-manager-dialog {
-    padding: 0;
   }
 
   .vcc-fin-op-file-row,
@@ -953,21 +1005,29 @@
     grid-template-columns: 1fr;
   }
 
+  .vcc-fin-op-manager-dialog {
+    height: calc(100vh - 20px);
+  }
+
   .vcc-fin-op-manager-layout {
-    height: min(72vh, 680px);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .vcc-fin-op-manager-nav {
-    display: flex;
     flex-direction: row;
+    padding: 8px 12px;
     overflow-x: auto;
     border-right: 0;
     border-bottom: 1px solid var(--line-soft);
   }
 
-  .vcc-fin-op-manager-nav button {
-    flex: 0 0 auto;
-    text-align: center;
+  .vcc-fin-op-manager-nav .position-nav-item {
+    width: auto;
+    height: 36px;
+  }
+
+  .vcc-fin-op-manager-pane {
+    padding: 14px 28px 16px;
   }
 
   .vcc-fin-op-metric-grid {

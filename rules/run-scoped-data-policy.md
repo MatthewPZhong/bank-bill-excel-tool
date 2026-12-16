@@ -39,6 +39,8 @@
 - retention 文件级：删整生命周期 = 删文件（原子、零碎片、零 VACUUM、零百万行 DELETE）。
 - 孤儿双向兜底：`reconcileOrphans`（以侧库文件存在性为准）。
 
+**例外：业务OP校验（v3.2.30，`biz-op-check`）**。生命周期键不是月份，而是单份数据（类型 + 日期 + BU）与单个结果版本，文件按 uuid 命名，不经 `run-data-store.js`：`src/main-process/biz-op-check/service.js` 自管 `{userData}/run-data/biz-op-check/{datasets,results,staging}/` 的建、改名、删除与启动孤儿清理；侧库 DDL 的唯一真相是 `src/backend/biz-op-check/files.js`（从未在主库建 bulk 表）；主库只存三张轻量目录表。其余硬约束（§二）照常适用。
+
 ## 四、生命周期键裁定准则（侧库文件键 = 该模块批量数据的生命周期键）
 
 通则：**侧库文件键 = 该模块批量数据被「整批回收」的最小生命周期单元**。
@@ -48,6 +50,7 @@
 | 收单单据币种校验 acquiring | **month**（`month_key`） | imports `UNIQUE(month_key, recon_main_id)` 按月持久化；import/run 独立 handler；一次导入多次 run 复用；`clearRunsByMonth` 按月清旧；对账 JOIN 要求 flow+bill+diff 同库 |
 | 业务OP数据核对 biz-op | **month**（`month(data_date)`） | imports 按 date 分片但数据量小；同月多 date 同库；对账要求 T-1/T-2/flow 同库 → per-month 单库自洽（免 ATTACH）；🔴 月初 T-2 跨月由月末冗余副本画清边界 |
 | 月度银行对账单BU回填校验 bank-bu | **month**（`year_month`） | 三表 `importMonthAtomic` 原子覆盖，与 acquiring 同构 |
+| 业务OP校验 biz-op-check（v3.2.30） | **单份数据 / 单个结果版本**（uuid 文件） | 按（类型，日期，BU）整体替换，替换即换文件；结果是独立快照，可单独删除；区间可跨任意天数，按月分库会出现跨月边界 → 每份数据一个文件，运行时只读打开所需文件逐键归并，不 ATTACH、不复制 |
 | 前置资金对账 pre-fund-reconciliation | **month + 双生命周期模块** | `pre-fund-reconciliation` 按账单月持久保存临时 MPT，手工删完批次即可删月文件；`pre-fund-reconciliation-results` 按运行月保存最后一次候选池/结果，主库镜像保存精确 `side_db_rel_path + side_run_id`，新 run/重启整文件回收旧结果。两者分离，禁止把可丢弃结果写进需跨重启保留的 MPT 月库 |
 
 裁定步骤（新模块）：
