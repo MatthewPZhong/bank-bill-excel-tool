@@ -13312,7 +13312,8 @@ function buildStatementGenerationConfig({
     && Array.isArray(billSplitMergeConfig.rowFilterRules)
     && billSplitMergeConfig.rowFilterRules.length > 0);
 
-  if (usesBillSplitRowFilter || (
+  // 「币种取自账单内容」：拆分行的币种（未开字段值过滤、主映射没有 Currency 时）也要按映射表把 usd 转成 USD，同样加载
+  if (usesBillSplitRowFilter || rowCurrencyFromContent || (
     (Array.isArray(mappingByTargetField.Currency) ? mappingByTargetField.Currency.length > 0 : Boolean(currencyMappingValue)) &&
     !selectedCurrency &&
     !currencyMappingValue.startsWith(FIXED_FIELD_VALUE_PREFIX)
