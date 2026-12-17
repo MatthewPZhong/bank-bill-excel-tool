@@ -6,7 +6,7 @@ v3.2.25 起，本软件可以无人值守地为 Billflow（AI 团队的账单自
 
 ## 开关与配置
 
-- 入口在「设置 → AI设置 → 自动化」：`启用` 勾选框（主库设置 `automation_enabled`，缺省关闭）、`活动日志`【打开日志】、`银行对照`【维护】。未勾选时不扫描交换目录。
+- 入口在「设置 → AI设置 → 自动化」：`启用` 勾选框（主库设置 `automation_enabled`，缺省关闭）、`活动日志`【打开日志】、`银行对照`【维护】、`单批次多渠道分开导出明细/余额账单`（主库设置 `automation_split_channels`，缺省关闭，v3.2.31）。未勾选启用时不扫描交换目录。
 - 交换目录固定为 `C:\BillFlow\exchange`。只有未打包的开发 / 测试运行可用环境变量 `BILLFLOW_EXCHANGE_ROOT` 覆盖；目录不存在时空转，出现后自动开始处理。
 - 银行对照表：主库表 `automation_institution_bindings`（银行代码 → 渠道 / 不属于渠道的普通模板，一个银行代码可对多行）。任务范围＝该银行代码对应的全部渠道；渠道被删除后对应行读取时失效。仓储见 `src/backend/database/automation-binding-repository.js`。
 
@@ -78,9 +78,17 @@ v3.2.25 起，本软件可以无人值守地为 Billflow（AI 团队的账单自
 
 自动化日志、现有活动日志（domain `automation`）、`result.json` 与账本都不写完整账号与余额：账号只留末 4 位，来自生成流程的说明文字里连续 4 位以上的数字只写位数（日期保留）。A 类校验不一致时日志写差额。输入文件缺失或与 request.json 不一致时只写文件在 request.json 里的序号，不写文件名（可能含账号）。完整明细写进 `error-reports/` 的报错文件。A 类任务有行未参与校验时，成功回执的 `message` 写明条数（不含账号与余额）。
 
+## 分渠道交付（v3.2.31）
+
+规则见 [spec §3.4](../../../changes/v3.2.31/feat/statement-account-table/spec.md)，对外字段见 [BILLFLOW_INTEGRATION.md](../../../docs/BILLFLOW_INTEGRATION.md)「分渠道交付」。
+
+- 「渠道」是输出名称（银行-地区），不是银行对照里的归属：勾选「不同地区共用该模板」的渠道按各账户的地区算多个渠道。余额账单每行的银行名称、所在地由 `outputNameOf(record)` 给出；合并交付的余额文件名按实际有余额的输出名称数取名。
+- `job-runner.js` 在任务开始时读一次设置传给管线；账本条目记 `deliveryMode`（`merged` / `by-channel`，缺省 `merged`）。`decideDelivery`：新的投递内容相同但交付方式不同时重新处理，同一次投递补写回执仍按原产物。
+- 管线自检：各份行数之和等于合并口径，每笔明细当天的余额须在同一渠道的余额账单里，否则整个任务失败并还原。
+
 ## IPC
 
-`automation:get-settings`、`automation:list-bindings`（只读查询）、`automation:set-enabled`、`automation:open-log`（界面操作）、`automation:save-bindings`（support action，只写主库）。登记见 `archive-center/task-policy-registry.js` 与 `execution-descriptors/legacy-task-policies.js`；渲染层边界为 `renderer-dialog-ai-settings`（`architecture/boundaries.json`）。自动化任务不进存档中心。
+`automation:get-settings`、`automation:list-bindings`（只读查询）、`automation:set-enabled`、`automation:set-split-by-channel`、`automation:open-log`（界面操作）、`automation:save-bindings`（support action，只写主库）。登记见 `archive-center/task-policy-registry.js` 与 `execution-descriptors/legacy-task-policies.js`；渲染层边界为 `renderer-dialog-ai-settings`（`architecture/boundaries.json`）。自动化任务不进存档中心。
 
 ## 验证入口
 

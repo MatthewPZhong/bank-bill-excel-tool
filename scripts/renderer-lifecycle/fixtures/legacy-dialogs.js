@@ -231,7 +231,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     await setup();
     await js(`legacy.cancellation=legacy.deferred();legacy.openBigAccount();`); await settle();
     await js(`legacy.overlay.querySelector('[data-action="extract-order"]').click();`); await settle();
-    assert.match(await js(`legacy.top().textContent`), /未维护/);
+    assert.match(await js(`legacy.top().textContent`), /账户管理/);
     assert.deepEqual(await js(`({count:legacy.root.children.length,open:legacy.handle.isOpen(),close:legacy.handle.close().status})`), {count:3,open:true,close:'blocked'});
     await js(`legacy.top().querySelector('button').click();`);
     assert.match(await js(`legacy.top().textContent`), /正在取消/);

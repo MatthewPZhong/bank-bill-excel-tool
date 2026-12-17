@@ -42,6 +42,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         other(){return this.bridge.openModal(()=>this.dialogs.createAlertDialog('后来打开的窗口')).handle;},
         mappings(id){return [{bankAccountId:id+'-ACCOUNT',clearingAccountId:id+'-CLEARING',noCurrency:false,currency:id==='A'?'USD':'HKD'}];}
       };
+      cfg.bankOptions=[{bankName:'ABC',locations:['HK','SG']},{bankName:'QWE',locations:['US']}];
       cfg.templates=[{id:1,name:'模板 A',headers:['Currency']},{id:2,name:'模板 B',headers:['Currency']}];
       cfg.host=__rendererModalHost;cfg.bridge=__rendererModalBridge;
       cfg.api={app:{getInfo:()=>cfg.invoke('info',[],{accountMappingCount:1})},
@@ -64,6 +65,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           resolveChannelConflicts:payload=>cfg.invoke('resolveConflicts',[payload],{status:'success',remaining:0}),
           distributeMigration:assignments=>cfg.invoke('migration',[assignments],{status:'success'})},
         statementChannels:{list:()=>cfg.invoke('channels',[],[]),rename:payload=>cfg.invoke('channelRename',[payload],{status:'success',message:'渠道名称修改成功'}),
+          listAccountBanks:()=>cfg.invoke('accountBanks',[],{status:'success',bankOptions:cfg.bankOptions}),
           delete:id=>cfg.invoke('channelDelete',[id],{status:'success',message:'渠道已删除'})}};
       cfg.api.files={saveBalanceSeed:payload=>cfg.invoke('seed',[payload],{status:'success'}),completeBigAccountSelection:payload=>cfg.invoke('simpleSelection',[payload],{status:'success'}),
         importBalanceSeedFile:()=>cfg.invoke('balanceImport',[],{status:'cancelled'})};
@@ -72,7 +74,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.services.acceptBootstrap({currencyOptions:['USD','HKD']});cfg.services.applyPreviewTemplates(cfg.templates);
       cfg.dialogs=__rendererDialogs.createRendererDialogs({modalBridge:cfg.bridge,openBalanceManagement:parent=>{cfg.calls.push({name:'openBalances',args:[parent]});},configurationServices:cfg.services,configurationApi:cfg.api,dialogApis:{},reportLog:()=>{},
         scenarioCommands:ScenarioCommandService.createScenarioCommandService({scenariosApi:{},channelsApi:{}}),scenarioSubscriptions:ScenarioChangeRouter.createScenarioChangeRouter(),
-        appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'自己输入',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
+        appConstants:{},ADVANCED_MAPPING_FIELDS:[],CONCAT_FIELDS_MAPPING_FIELD:'需要拼接字段',FEATURE_FILTER_MAPPING_FIELD:'字段筛选特征值',MERCHANT_ID_SELF_INPUT_OPTION:'取清结算系统银行账户信息表',MERCHANT_ID_CURRENCY_ONLY_OPTION:'原始账单仅有币种无账户号',AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD:'按字段区分发生额',AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION:'是',setStatus:(...args)=>cfg.feedback.push(args),applyStatementResult:()=>cfg.applied++,applyManualBalancePromptStatus:()=>cfg.applied++});
       cfg.openMapping=()=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,mappings:cfg.mappings('A')})).handle;
         cfg.overlay=cfg.top();cfg.select=cfg.overlay.querySelector('[data-role="template-select"]');cfg.save=cfg.overlay.querySelector('[data-action="done"]');};
       cfg.choose=id=>{cfg.select.value='template:'+id;cfg.select.dispatchEvent(new Event('change'));};
@@ -90,7 +92,108 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.match(await js(`cfg.overlay.querySelector('tbody').textContent`), /B-ACCOUNT/);
     assert.doesNotMatch(await js(`cfg.overlay.querySelector('tbody').textContent`), /A-ACCOUNT/);
     await js('cfg.save.click()'); await tick();
-    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='save').map(call=>call.args)`), [[{templateId:2},[{bankAccountId:'B-ACCOUNT',clearingAccountId:'B-CLEARING',noCurrency:true,currency:'HKD'}]]]);
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='save').map(call=>call.args)`), [[{templateId:2},[{bankAccountId:'B-ACCOUNT',billCurrency:'',clearingAccountId:'B-CLEARING',noCurrency:true,currency:'HKD'}]]]);
+  });
+  // v3.2.31（spec：changes/v3.2.31/feat/statement-account-table/spec.md）
+  await test('账户映射：币种列与清结算账号行内补全（→ 采用）、【保存】【返回】；保存带账单币种，返回放弃修改', async () => {
+    await setup();
+    await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createAccountMappingDialog({currentTemplateId:1,templates:cfg.templates,
+        mappings:[{bankAccountId:'9001',billCurrency:'USD',clearingAccountId:'700100001',noCurrency:false,currency:''}],clearingAccounts:['700100001','700200002','800300003']})).handle;
+      cfg.overlay=cfg.top();cfg.rowOf=index=>cfg.overlay.querySelectorAll('tr[data-account-mapping-row]')[index];
+      cfg.type=(row,field,value)=>{const cell=row.querySelector('[data-field="'+field+'"]'),input=cell.querySelector?.('.enum-active-input')||cell;
+        input.value=value;input.dispatchEvent(new Event('input'));return input;};void 0;`);
+    assert.deepEqual(await js(`({heads:[...cfg.overlay.querySelectorAll('thead th')].map(th=>th.firstChild.textContent.trim()),
+      actions:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim()),
+      first:[...cfg.rowOf(0).cells].slice(0,4).map(cell=>cell.querySelector('span').textContent)})`),
+      { heads: ['网银账单账户号', '币种', '清结算系统银行账号', '缺币种时填', '执行操作'], actions: ['保存', '返回'], first: ['9001', 'USD', '700100001', ''] });
+    await js(`cfg.overlay.querySelector('[data-action="add"]').click();cfg.type(cfg.rowOf(1),'bankAccountId','9001');cfg.type(cfg.rowOf(1),'billCurrency','EUR');
+      cfg.clearing=cfg.type(cfg.rowOf(1),'clearingAccountId','7002');cfg.clearing.focus();cfg.ghost=cfg.rowOf(1).querySelector('.enum-ghost-input');void 0;`);
+    const key = (name) => js(`cfg.clearing.dispatchEvent(new KeyboardEvent('keydown',{key:'${name}',bubbles:true,cancelable:true}));({value:cfg.clearing.value,ghost:cfg.ghost.value})`);
+    assert.equal(await js('cfg.ghost.value'), '700200002');
+    await js('cfg.clearing.setSelectionRange(1,1);');
+    assert.deepEqual(await key('ArrowRight'), { value: '7002', ghost: '700200002' }, '光标不在末尾时不采用');
+    await js('cfg.clearing.setSelectionRange(4,4);');
+    assert.deepEqual(await key('ArrowRight'), { value: '700200002', ghost: '' });
+    await js(`cfg.type(cfg.rowOf(1),'clearingAccountId','999');`);
+    assert.equal(await js('cfg.ghost.value'), '', '没有匹配的账号时不提示');
+    await js(`cfg.type(cfg.rowOf(1),'clearingAccountId','700200002');cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='save').map(call=>call.args[1])`), [[
+      { bankAccountId: '9001', billCurrency: 'USD', clearingAccountId: '700100001', noCurrency: false, currency: '' },
+      { bankAccountId: '9001', billCurrency: 'EUR', clearingAccountId: '700200002', noCurrency: false, currency: '' }]]);
+
+    await setup();
+    await js(`cfg.openMapping();cfg.overlay.querySelector('[data-action="add"]').click();cfg.overlay.querySelector('[data-action="back"]').click();void 0;`); await tick();
+    assert.deepEqual(await js(`({open:cfg.handle.isOpen(),saves:cfg.calls.filter(call=>call.name==='save').length})`), { open: false, saves: 0 });
+  });
+  await test('重命名：普通模板按账户表选银行渠道名、地区（联动、预选当前名称），【保存】【取消】；账户表为空时提示且不能保存；子模板仍输入文字', async () => {
+    await setup();
+    await js(`cfg.templates[0].name='ABC-HK';cfg.templates[0].displayName='ABC-HK/SG';cfg.openRename=template=>{cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateRenameDialog(template)).handle;cfg.overlay=cfg.top();};
+      cfg.field=name=>cfg.overlay.querySelector('[data-field="'+name+'"]');cfg.values=name=>[...cfg.field(name).options].map(option=>option.value);cfg.openRename(cfg.templates[0]);void 0;`); await tick();
+    assert.deepEqual(await js(`({labels:[...cfg.overlay.querySelectorAll('.manual-balance-label')].map(label=>label.textContent),current:cfg.overlay.querySelector('input').value,
+      actions:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent),banks:cfg.values('bankName'),regions:cfg.values('region'),picked:[cfg.field('bankName').value,cfg.field('region').value]})`),
+      { labels: ['当前模板名称', '新银行渠道名', '新地区'], current: 'ABC-HK/SG', actions: ['保存', '取消'], banks: ['', 'ABC', 'QWE'], regions: ['', 'HK', 'SG'], picked: ['ABC', 'HK'] });
+    await js(`cfg.field('bankName').value='QWE';cfg.field('bankName').dispatchEvent(new Event('change'));`);
+    assert.deepEqual(await js(`[cfg.values('region'),cfg.field('region').value]`), [['', 'US'], 'US'], '只有一个地区时直接选中');
+    await js(`cfg.field('bankName').value='ABC';cfg.field('bankName').dispatchEvent(new Event('change'));cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请选择地区/);
+    await js(`cfg.host.closeTop();cfg.field('region').value='SG';cfg.overlay.querySelector('[data-action="done"]').click();`); await tick(); await tick();
+    assert.deepEqual(await js(`({args:cfg.calls.filter(call=>call.name==='rename').map(call=>call.args[0]),title:cfg.top().querySelector('.dialog-title').textContent.trim()})`),
+      { args: [{ templateId: 1, bankName: 'ABC', region: 'SG' }], title: '模板管理' });
+
+    await setup();
+    await js(`cfg.next.accountBanks={status:'success',bankOptions:[],message:'请先导入银行账户信息'};cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateRenameDialog(cfg.templates[0])).handle;cfg.overlay=cfg.top();void 0;`); await tick();
+    assert.deepEqual(await js(`({alert:cfg.top().textContent.includes('请先导入银行账户信息'),disabled:cfg.overlay.querySelector('[data-action="done"]').disabled})`), { alert: true, disabled: true });
+
+    await setup();
+    await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateRenameDialog({id:3,name:'渠道 A-子模板-1',channelId:7})).handle;cfg.overlay=cfg.top();
+      cfg.overlay.querySelector('.rename-template-input').value='渠道 A-新版';cfg.overlay.querySelector('[data-action="done"]').click();`); await tick(); await tick();
+    assert.deepEqual(await js(`({args:cfg.calls.filter(call=>call.name==='rename').map(call=>call.args[0]),banks:cfg.calls.filter(call=>call.name==='accountBanks').length})`),
+      { args: [{ templateId: 3, name: '渠道 A-新版' }], banks: 0 });
+  });
+  await test('不同地区共用该模板：选项取自账户表同银行的其他地区，跟随所选渠道；没选地区不能保存，取消勾选按空保存；模板管理显示共用地区并有【返回】', async () => {
+    const open = (extra) => js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:{id:9,name:'ABC-HK',headers:['日期']${extra}},targetFields:['BillDate'],
+        mappings:[{templateField:'BillDate',mappedField:'日期',mappedFields:['日期']}],accountBankOptions:[{bankName:'ABC',locations:['AU','HK','SG']},{bankName:'QWE',locations:['US']}]})).handle;
+      cfg.overlay=cfg.top();cfg.share=cfg.overlay.querySelector('[data-role="share-locations"]');cfg.picker=cfg.overlay.querySelector('.shared-location-picker');cfg.trigger=cfg.picker.querySelector('button');cfg.panel=cfg.picker.querySelector('.shared-location-panel');
+      cfg.options=()=>[...cfg.panel.querySelectorAll('label')].map(label=>[label.textContent,label.querySelector('input').checked]);
+      cfg.tick=(value,checked)=>{const box=cfg.panel.querySelector('input[value="'+value+'"]');box.checked=checked;box.dispatchEvent(new Event('change'));};
+      cfg.saved=()=>cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].sharedLocations);void 0;`);
+    await setup();
+    await open('');
+    assert.deepEqual(await js('[cfg.share.checked,cfg.picker.hidden]'), [false, true]);
+    await js('cfg.share.click();');
+    assert.deepEqual(await js('({picker:cfg.picker.hidden,panel:cfg.panel.hidden,options:cfg.options(),text:cfg.trigger.textContent})'),
+      { picker: false, panel: false, options: [['ABC-AU', false], ['ABC-SG', false]], text: '请选择地区' });
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.match(await js('cfg.top().textContent'), /请选择共用该模板的地区/);
+    assert.equal(await js('cfg.saved().length'), 0);
+    await js(`cfg.host.closeTop();cfg.tick('SG',true);cfg.tick('AU',true);`);
+    assert.equal(await js('cfg.trigger.textContent'), 'ABC-SG/AU');
+    await js(`cfg.overlay.querySelector('.dialog-title').dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));`);
+    assert.equal(await js('cfg.panel.hidden'), true, '点别处收起');
+    await js(`cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.saved()'), [['SG', 'AU']]);
+
+    // 已勾选的模板取消勾选：按空保存；账户表里已没有的地区也列出来
+    await setup();
+    await open(`,sharedLocations:['SG','JP']`);
+    assert.deepEqual(await js('[cfg.share.checked,cfg.options(),cfg.trigger.textContent]'), [true, [['ABC-AU', false], ['ABC-SG', true], ['ABC-JP', true]], 'ABC-SG/JP']);
+    await js(`cfg.share.click();cfg.overlay.querySelector('[data-action="done"]').click();`); await tick();
+    assert.deepEqual(await js('cfg.saved()'), [[]]);
+
+    // 子模板：跟随所属渠道的设置，切换渠道时换成该渠道的；只有一个地区的银行不能勾选
+    await setup();
+    await js(`cfg.channels=[{id:7,name:'ABC-HK',displayName:'ABC-HK/SG',sharedLocations:['SG']},{id:8,name:'QWE-US',displayName:'QWE-US',sharedLocations:[]}];
+      cfg.templates.push({id:9,name:'ABC-HK-子模板-1',channelId:7,channelName:'ABC-HK'});void 0;`);
+    await js('cfg.services.refreshTemplates()');
+    await open(`,channelId:7,channelName:'ABC-HK',sharedLocations:['SG']`);
+    assert.deepEqual(await js('[cfg.share.checked,cfg.options()]'), [true, [['ABC-AU', false], ['ABC-SG', true]]]);
+    await js(`{const select=cfg.overlay.querySelector('[data-role="channel-select"]');select.value='8';select.dispatchEvent(new Event('change'));}void 0;`);
+    assert.deepEqual(await js('[cfg.share.checked,cfg.share.disabled,cfg.picker.hidden]'), [false, true, true]);
+    await js(`cfg.handle.dispose();cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.overlay=cfg.top();void 0;`);
+    assert.deepEqual(await js(`({channels:[...cfg.overlay.querySelectorAll('.template-channel-row')].map(row=>row.cells[0].textContent.trim().replace(/^[▶▼]\\s*/,'')),actions:[...cfg.overlay.querySelectorAll('.dialog-actions button')].map(button=>button.textContent.trim())})`),
+      { channels: ['ABC-HK/SG', 'QWE-US'], actions: ['余额管理', '导入模板文件', '导出模板文件', '返回'] });
+    await js(`cfg.overlay.querySelector('[data-action="back"]').click();`);
+    assert.equal(await js('cfg.handle.isOpen()'), false);
   });
   await test('账户映射加载中及失败不保存旧模板行，重读合法空映射后可保存', async () => {
     await setup();
@@ -188,7 +291,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   for (const operation of ['rename','import','delete','mappingSave']) await test('模板 '+operation+' 写后返回只属于原窗口，busy/重复门控不截断后台刷新', async () => {
     await setup();
     await js(`cfg.write=cfg.defer();cfg.next.${operation}=cfg.write;void 0;`);
-    if (operation==='rename') await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateRenameDialog(cfg.templates[0])).handle;cfg.action=cfg.top().querySelector('[data-action="done"]');void 0;`);
+    if (operation==='rename') await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateRenameDialog(cfg.templates[0])).handle;cfg.action=cfg.top().querySelector('[data-action="done"]');void 0;`).then(tick).then(()=>js(`cfg.pick=(bank,region)=>{const top=cfg.top(),set=(field,value)=>{const select=top.querySelector('[data-field="'+field+'"]');select.value=value;select.dispatchEvent(new Event('change'));};set('bankName',bank);set('region',region);};cfg.pick('ABC','SG');`));
     if (operation==='import') await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.action=cfg.top().querySelector('[data-action="import-bundle"]');void 0;`);
     if (operation==='delete') await js(`cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;cfg.top().querySelector('[data-action="delete"]').click();cfg.handle=cfg.host.getTop();cfg.action=cfg.top().querySelector('[data-action="confirm"]');void 0;`);
     if (operation==='mappingSave') await js(`cfg.handle=cfg.bridge.openModal(()=>cfg.dialogs.createMappingDialog({template:cfg.templates[0],targetFields:[],mappings:[]})).handle;cfg.action=cfg.top().querySelector('[data-action="done"]');void 0;`);
@@ -240,7 +343,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       cfg.services.applyPreviewTemplates(cfg.templates);cfg.manager=cfg.bridge.openModal(()=>cfg.dialogs.createTemplateManagerDialog()).handle;
       cfg.top().querySelector('.template-channel-row [data-action="rename"]').click();void 0;`);
     assert.deepEqual(await titleTips('.channel-rename-hint'), { title: '重命名渠道', hidden: false, mark: 'Tips',
-      bubble: '渠道下子模板的账单按渠道名输出。改名后，Channel 列、余额账单的银行名称与所在地、导出文件名随之改变，余额种子与余额附加值改按新名称的银行段读取。已有子模板不会随之改名。',
+      bubble: '渠道下子模板的账单按渠道名输出，已有子模板不会随之改名。名称取自「设置 → 账户管理」的银行账户信息表（银行/通道简称、开户地）。改名后，Channel 列、余额账单的银行名称与所在地、导出文件名随之改变；换了银行渠道名时，余额种子与余额附加值改按新名称读取，原来的余额不会跟着搬过去。',
       bodyHint: false });
   });
   await test('模板管理渠道行：子模板默认折叠，导入子模板后刷新并展开该渠道；删除渠道先确认', async () => {
@@ -293,8 +396,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[cfg.child.checked,cfg.shown('create-channel'),cfg.shown('template-type'),cfg.visibleRows().length]`), [false, true, false, fields.length]);
     // 头部顺序：子模板、渠道存在多个子模板、渠道、模板类型
     assert.deepEqual(await js(`Array.from(cfg.overlay.querySelector('.dialog-header-checkboxes').children).map(item=>{const copy=item.cloneNode(true);
-        copy.querySelectorAll('select').forEach(select=>select.remove());return copy.textContent.trim();})`),
-      ['子模板', '渠道存在多个子模板', '渠道', '模板类型']);
+        copy.querySelectorAll('select,.shared-location-picker').forEach(control=>control.remove());return copy.textContent.trim();})`),
+      ['子模板', '渠道存在多个子模板', '渠道', '模板类型', '不同地区共用该模板']);
     assert.deepEqual(await js(`Array.from(cfg.type.options).map(option=>[option.value,option.textContent])`),
       [['detail', '明细账单'], ['balance', '余额账单'], ['detail-balance', '明细+余额账单']]);
     await js(`cfg.set(cfg.child,true);cfg.overlay.querySelector('[data-role="channel-select"]').value='7';`);
@@ -2695,13 +2798,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
   }
 
-  await test('MerchantId 新选项：显示【映射管理】且 Currency 行可见；改选「自己输入」隐藏按钮与 Currency 行', async () => {
+  await test('MerchantId 新选项：显示【映射管理】且 Currency 行可见；改选「取清结算系统银行账户信息表」隐藏按钮与 Currency 行，且没有【维护大账号】入口', async () => {
     await openCurrencyOnlyMapping();
     assert.equal(await js('[...cfg.merchantSelect.options].map(option=>option.value).includes("原始账单仅有币种无账户号")'), true);
-    assert.deepEqual(await js('({value:cfg.merchantSelect.value,button:cfg.manageBtn.hidden,text:cfg.manageBtn.textContent.trim(),currencyHidden:cfg.row("Currency").hidden,selfInputHidden:cfg.row("MerchantId").querySelector(".mapping-big-account-manage-btn").hidden})'),
-      { value: CURRENCY_ONLY, button: false, text: '映射管理', currencyHidden: false, selfInputHidden: true });
-    await js('cfg.merchantSelect.value="自己输入";cfg.merchantSelect.dispatchEvent(new Event("change"));');
-    assert.deepEqual(await js('({button:cfg.manageBtn.hidden,currencyHidden:cfg.row("Currency").hidden})'), { button: true, currencyHidden: true });
+    assert.deepEqual(await js('({value:cfg.merchantSelect.value,button:cfg.manageBtn.hidden,text:cfg.manageBtn.textContent.trim(),currencyHidden:cfg.row("Currency").hidden})'),
+      { value: CURRENCY_ONLY, button: false, text: '映射管理', currencyHidden: false });
+    await js('cfg.merchantSelect.value="取清结算系统银行账户信息表";cfg.merchantSelect.dispatchEvent(new Event("change"));');
+    assert.deepEqual(await js('({button:cfg.manageBtn.hidden,currencyHidden:cfg.row("Currency").hidden,buttons:[...cfg.row("MerchantId").querySelectorAll("button")].filter(button=>!button.hidden).map(button=>button.textContent.trim())})'),
+      { button: true, currencyHidden: true, buttons: [] });
   });
 
   await test('【映射管理】打开「币种映射账号管理」：新增在当前行下方插入、删除最后一行改为清空；保存带回草稿，映射关系管理【保存】时提交大写配置', async () => {
@@ -3066,15 +3170,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   for (const theme of ['light', 'dark']) await test(`映射关系管理布局（${theme}）：映射字段下拉框减半、弹窗收窄，勾选框在文字右侧，标题栏与按钮不换行`, async () => {
-    await openToggleMapping([{ templateField: 'MerchantId', mappedField: '自己输入', mappedFields: [] }, { templateField: 'Remark', mappedField: '字段筛选特征值', mappedFields: [] },
+    await openToggleMapping([{ templateField: 'MerchantId', mappedField: '取清结算系统银行账户信息表', mappedFields: [] }, { templateField: 'Remark', mappedField: '字段筛选特征值', mappedFields: [] },
       { templateField: '按字段区分发生额', mappedField: '是', mappedFields: [] }], { width: 1440, height: 900, theme, zoom: 1 }, ",channelId:7,channelName:'渠道 A'");
     await layout.settle();
     const geometry = await js(`(() => {
       const card=cfg.overlay.querySelector('.mapping-card'),rect=element=>element.getBoundingClientRect();
       const header=card.querySelector('.dialog-header'),wrapper=card.querySelector('.mapping-wrapper');
       const mainSelects=[...card.querySelectorAll('.mapping-field-editor > .mapping-select')].filter(element=>rect(element).width>0&&!element.closest('[data-template-field="Remark"]'));
-      const merchant=cfg.row('MerchantId'),merchantSelect=rect(merchant.querySelector('.mapping-select')),merchantButton=rect(merchant.querySelector('.mapping-big-account-manage-btn'));
-      const headerItems=[card.querySelector('.dialog-title'),...card.querySelectorAll('.dialog-checkbox-label'),card.querySelector('[data-role=channel-select]'),card.querySelector('.icon-close')].map(rect).filter(item=>item.width>0);
+      const merchant=cfg.row('MerchantId'),merchantSelect=rect(merchant.querySelector('.mapping-select'));
+      const headerItems=[card.querySelector('.dialog-title'),...card.querySelectorAll('.dialog-header-checkboxes > .dialog-checkbox-label'),card.querySelector('[data-role=channel-select]'),card.querySelector('.icon-close')].map(rect).filter(item=>item.width>0);
       const middle=item=>(item.top+item.bottom)/2;
       const gaps=${JSON.stringify(TOGGLE_FIELDS)}.map(field=>rect(cfg.toggle(field)).left-rect(cfg.row(field).querySelector('.mapping-toggle-text')).right);
       const save=rect(card.querySelector('[data-action=done]')),back=rect(card.querySelector('[data-action=back]'));
@@ -3085,7 +3189,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         channelKept: rect(card.querySelector('[data-role=channel-select]')).width>=160,
         headerOneLine: headerItems.every(item=>Math.abs(middle(item)-middle(headerItems[0]))<=6)&&header.scrollWidth<=header.clientWidth,
         noHorizontalOverflow: wrapper.scrollWidth<=wrapper.clientWidth,
-        merchantButtonSameLine: Math.abs(middle(merchantButton)-middle(merchantSelect))<=2&&merchantButton.left>merchantSelect.right,
         // 特征值一组与主下拉框同行；特征值下拉框右边界对齐上方下拉框右边界
         featureGroupSameLine: Math.abs(middle(group)-middle(remarkSelect))<=2&&group.left>remarkSelect.right&&group.right<=remarkEditor.right+1,
         featureAligned: Math.abs(rect(cfg.row('Remark').querySelector('.mapping-feature-value-select')).right-merchantSelect.right)<=1,
@@ -3096,7 +3199,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         backRightOfSave: back.left>=save.right };
     })()`);
     assert.deepEqual(geometry, { card: 800, mainSelects: [362], featureValue: 90, channelKept: true, headerOneLine: true, noHorizontalOverflow: true,
-      merchantButtonSameLine: true, featureGroupSameLine: true, featureAligned: true, featureManageAligned: true, togglesRightOfText: true, backRightOfSave: true });
+      featureGroupSameLine: true, featureAligned: true, featureManageAligned: true, togglesRightOfText: true, backRightOfSave: true });
     await layout.evidence(`mapping-dialog-compact-${theme}`, { geometry });
     await js(`cfg.overlay.querySelector('.mapping-wrapper').scrollTop=1e6;void 0;`); await layout.settle();
     await layout.evidence(`mapping-dialog-compact-${theme}-toggles`, { geometry });
@@ -4219,7 +4322,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         targetFields:['BillDate','MerchantId','Currency','Credit Amount','Debit Amount','Balance','Remark'],mappings:[]})).handle;
       cfg.overlay=cfg.top();cfg.headerBox=cfg.overlay.querySelector('.dialog-header-checkboxes');
       cfg.headerGeometry=()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
-        const visible=Array.from(cfg.headerBox.children).filter(item=>getComputedStyle(item).display!=='none');
+        const visible=Array.from(cfg.headerBox.children).filter(item=>getComputedStyle(item).display!=='none'&&item.dataset.slot!=='share-locations');
+        // v3.2.31「不同地区共用该模板」：未勾选子模板时与前两项同行；勾选后换到第二行，左沿对齐「映射字段」列
+        const share=rect(cfg.headerBox.querySelector('[data-slot="share-locations"]'));
         const boxes=visible.map(rect),close=rect(cfg.overlay.querySelector('.dialog-header .icon-close')),title=rect(cfg.overlay.querySelector('.dialog-title'));
         const label=rect(cfg.overlay.querySelector('[data-role="is-child"]').closest('label'));
         const column=cfg.overlay.querySelector('.mapping-wrapper thead th:nth-child(2)');
@@ -4227,21 +4332,23 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         return {count:visible.length,labelOneLine:label.height<=24,secondAlignedWithMappingColumn:Math.abs(boxes[1].left-columnTextLeft)<=1,
           oneLine:boxes.every(item=>Math.abs(middle(item)-middle(boxes[0]))<=3),
           ordered:boxes.every((item,index)=>index===0||item.left>=boxes[index-1].right),
-          clearOfTitle:boxes[0].left>=title.right,clearOfClose:boxes[boxes.length-1].right<=close.left};};void 0;`);
+          clearOfTitle:boxes[0].left>=title.right,clearOfClose:Math.max(share.right,boxes[boxes.length-1].right)<=close.left,
+          shareSameLine:Math.abs(middle(share)-middle(boxes[0]))<=3&&share.left>=boxes[boxes.length-1].right,
+          shareSecondLine:share.top>=Math.max(...boxes.map(item=>item.bottom))-2&&Math.abs(share.left-columnTextLeft)<=1};};void 0;`);
     await layout.settle();
     const ok = { labelOneLine: true, secondAlignedWithMappingColumn: true, oneLine: true, ordered: true, clearOfTitle: true, clearOfClose: true };
     const unchecked = await js('cfg.headerGeometry()');
-    assert.deepEqual(unchecked, { count: 2, ...ok });
+    assert.deepEqual(unchecked, { count: 2, ...ok, shareSameLine: true, shareSecondLine: false });
     await js(`(()=>{const box=cfg.overlay.querySelector('[data-role="is-child"]');box.checked=true;box.dispatchEvent(new Event('change'));
       const type=cfg.overlay.querySelector('[data-role="template-type"]');type.value='detail-balance';type.dispatchEvent(new Event('change'));})()`);
     await layout.settle();
     const checked = await js('cfg.headerGeometry()');
-    assert.deepEqual(checked, { count: 3, ...ok });
+    assert.deepEqual(checked, { count: 3, ...ok, shareSameLine: false, shareSecondLine: true });
     await layout.evidence(`mapping-dialog-template-type-${theme}`, { unchecked, checked });
     await js(`(()=>{const select=cfg.overlay.querySelector('[data-role="channel-select"]');select.value='8';select.dispatchEvent(new Event('change'));})()`);
     await layout.settle();
     const longChannel = await js('cfg.headerGeometry()');
-    assert.deepEqual(longChannel, { count: 3, ...ok });
+    assert.deepEqual(longChannel, { count: 3, ...ok, shareSameLine: false, shareSecondLine: true });
     await layout.evidence(`mapping-dialog-template-type-long-channel-${theme}`, { longChannel });
     await js('cfg.host.closeAll?.();');
   });
@@ -4411,8 +4518,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   });
 
   // 「币种取自账单内容」（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
-  await test('币种取自账单内容：勾选行带 Tips、默认不勾选；MerchantId 为「自己输入」时勾选才显示 Currency 行，随映射保存「是」与 Currency', async () => {
-    await openPersonalizedMapping({ mappings: [{ templateField: 'MerchantId', mappedField: '自己输入', mappedFields: [] }] });
+  await test('币种取自账单内容：勾选行带 Tips、默认不勾选；MerchantId 为「取清结算系统银行账户信息表」时勾选才显示 Currency 行，随映射保存「是」与 Currency', async () => {
+    await openPersonalizedMapping({ mappings: [{ templateField: 'MerchantId', mappedField: '取清结算系统银行账户信息表', mappedFields: [] }] });
     await js(`cfg.rcRow=()=>cfg.overlay.querySelector('tr[data-template-field="币种取自账单内容"]');cfg.rcBox=()=>cfg.rcRow().querySelector('.mapping-toggle-checkbox');
       cfg.setRc=checked=>{const box=cfg.rcBox();box.checked=checked;box.dispatchEvent(new Event('change'));};
       cfg.currencyRow=()=>cfg.overlay.querySelector('tr[data-template-field="Currency"]');void 0;`);
@@ -4426,7 +4533,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>call.args[0].mappings
       .filter(m=>['币种取自账单内容','Currency'].includes(m.templateField)).map(m=>[m.templateField,m.mappedField]))`),
     [[['Currency', '币种'], ['币种取自账单内容', '是']]]);
-    // 取消勾选：「自己输入」的 Currency 行重新隐藏（币种由大账号决定）
+    // 取消勾选：「取清结算系统银行账户信息表」的 Currency 行重新隐藏（币种由大账号决定）
     await js('cfg.setRc(false);');
     assert.equal(await js('cfg.currencyRow().hidden'), true);
   });

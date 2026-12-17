@@ -8,6 +8,8 @@ const {
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
   ensureAccountMappingTemplateSupport,
+  ensureAccountMappingBillCurrencySupport,
+  ensureStatementSharedLocationSupport,
   ensureAmountSplitRulesSupport,
   // v2.1.12/E03-B：VCC业务OP计算 run/files + save operation receipt
   ensureVccOpCalcTablesSupport,
@@ -18,6 +20,7 @@ const {
   ensureBillSplitFeeFieldMappingSupport,
   ensureParentTemplateSupport,
   ensureStatementChannelSupport,
+  ensureStatementChannelTables,
   hasPendingStatementChannelMigration,
   ensureScenariosSupport,
   ensureScenariosCategoryReconIdFix,
@@ -109,6 +112,10 @@ const automationBindingRepository = require('./database/automation-binding-repos
 const amazonInboundsRepository = require('./database/amazon-inbounds-repository');
 const { createBizOpCheckRepository } = require('./database/biz-op-check-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
+const statementAccountSource = require('./database/statement-account-source');
+const statementSharedLocationRepository = require('./database/statement-shared-location-repository');
+const { groupBigAccountRows } = require('./database/utils');
+const { BILL_CURRENCY_TABLES, hasBillCurrencyColumn } = require('./database/account-mapping-schema');
 // v2.1.9 SR-log-1 (T32h)：替换 console.error → appendModuleLog 双写
 const { appendModuleLog } = require('./logger');
 const {
@@ -150,6 +157,7 @@ class AppDatabase {
   constructor(dbPath) {
     this.dbPath = dbPath;
     this.db = null;
+    this.statementAccountIndexCache = null;
   }
 
   init(options = {}) {
@@ -261,11 +269,16 @@ class AppDatabase {
     this.ensureTemplateTypeSupport();
     this.ensureTemplateBalanceCheckFieldSupport();
     this.ensureAccountMappingTemplateSupport();
+    // v3.2.31：共用地区列须在渠道迁移之前（渠道迁移与归属变更读写它）
+    this.ensureStatementChannelTablesSupport();
+    this.ensureStatementSharedLocationSupport();
     this.ensureTemplateBigAccountNatureSupport();
     this.ensureTemplateCurrencyBigAccountSupport();
     // v3.2.15：主/子模板一次性转为渠道；必须在 ensureParentTemplateSupport 与
     //   ensureAccountMappingTemplateSupport 之后（依赖旧标记列与模板级账户映射）。
     this.runStatementChannelMigration();
+    // v3.2.31：账户映射按账单币种匹配；在渠道迁移之后（映射已各归其位）
+    this.runAccountMappingBillCurrencyMigration();
     this.ensureScenariosSupport();
     // v2.1.0-beta.1 PR-A：扩 CHECK 约束到 4 值（含 'recon-id-fix'）
     // 必须在 ensureScenariosSupport 之后；幂等检查 sqlite_master.sql 含 'recon-id-fix' → no-op
@@ -667,6 +680,34 @@ class AppDatabase {
     return ensureAccountMappingTemplateSupport(this.db);
   }
 
+  ensureStatementChannelTablesSupport() {
+    return ensureStatementChannelTables(this.db);
+  }
+
+  ensureStatementSharedLocationSupport() {
+    return ensureStatementSharedLocationSupport(this.db);
+  }
+
+  // v3.2.31：失败时回滚并记日志，启动不阻塞，下次启动重试；完成前不能按币种维护账户映射，存量映射照常使用
+  runAccountMappingBillCurrencyMigration() {
+    const result = ensureAccountMappingBillCurrencySupport(this.db, (label) => this.createBackup(label));
+    if (result.status === 'skipped' || (result.status === 'migrated' && !result.rowCount)) return result;
+    const failed = result.status !== 'migrated';
+    appendModuleLog({
+      level: failed ? 'error' : 'info',
+      source: 'main',
+      domain: 'migration',
+      message: failed
+        ? `[migration v3.2.31] 账户映射增加币种${result.status === 'backup-failed' ? '前备份失败' : '失败，已回滚'}，下次启动重试；完成前不能按币种维护账户映射`
+        : '[migration v3.2.31] 账户映射已增加币种',
+      details: failed
+        ? [`备份：${result.backupPath || '(none)'}`, result.error && result.error.message ? result.error.message : String(result.error)]
+        : [`备份：${result.backupPath || '(none)'}`, `映射行数：${result.rowCount}`],
+      stack: failed && result.error && result.error.stack ? result.error.stack : undefined
+    });
+    return result;
+  }
+
   ensureStatementChannelSupport() {
     return ensureStatementChannelSupport(this.db, (label) => this.createBackup(label));
   }
@@ -850,9 +891,10 @@ class AppDatabase {
   // 模板包导入：按包内容恢复渠道、归属与渠道账户映射（§5.3）。
   //   channels：[{ name, accountMappings, accountMappingConflicts }]；legacyChannelSources：[{ name, sources }]（v≤4 主/子转为渠道，合并并登记冲突）。
   //   assignments：[{ templateId, channelName | null }]。单个事务内完成。
+  //   channels[].sharedLocations / templateSharedLocations（v3.2.31，包 v17）：包里带有的共用地区，归属还原后写入；没有带的保留本机。
   //   templateTypes（v3.2.24）：[{ templateId, templateType }]，归属还原后在同一事务内写入（最终不属于渠道的按明细账单），
   //   中途失败时归属与类型一起回滚，不会出现已归入渠道、却仍是明细账单的余额账单模板。
-  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [], templateTypes = [] }) {
+  restoreTemplateBundleStatementChannels({ channels = [], legacyChannelSources = [], assignments = [], templateTypes = [], templateSharedLocations = [] }) {
     const db = this.db;
     const now = new Date().toISOString();
     db.exec('BEGIN');
@@ -884,7 +926,29 @@ class AppDatabase {
       for (const assignment of assignments) {
         const channelId = assignment.channelName ? resolveChannelId(assignment.channelName) : null;
         statementChannelRepository.setTemplateChannel(db, assignment.templateId, channelId);
-        if (channelId) db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
+        if (channelId) {
+          db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(assignment.templateId));
+          // 子模板的共用地区记在渠道上：同名的普通模板归入时移过去，渠道已有的不动（包里带有的随后覆盖）
+          const template = templateRepository.getTemplate(db, assignment.templateId);
+          const moved = statementSharedLocationRepository.readSharedLocations(db, 'template', assignment.templateId);
+          if (moved.length && template && template.name === assignment.channelName
+            && !statementSharedLocationRepository.readSharedLocations(db, 'channel', channelId).length) {
+            statementSharedLocationRepository.writeSharedLocations(db, 'channel', channelId, moved);
+          }
+          statementSharedLocationRepository.writeSharedLocations(db, 'template', assignment.templateId, []);
+        }
+      }
+      // 先清掉包里写明的各归属原来的共用地区，再逐个写入核对：一个归属让出的地区给另一个归属时，不受先后顺序影响
+      channels.filter((item) => Array.isArray(item.sharedLocations))
+        .forEach((item) => statementSharedLocationRepository.writeSharedLocations(db, 'channel', resolveChannelId(item.name), []));
+      templateSharedLocations.forEach(({ templateId }) => statementSharedLocationRepository.saveTemplateSharedLocations(db, templateId, []));
+      for (const channel of channels.filter((item) => Array.isArray(item.sharedLocations))) {
+        const owner = { ownerType: 'channel', id: resolveChannelId(channel.name), name: channel.name, sharedLocations: channel.sharedLocations };
+        statementSharedLocationRepository.assertNoSharedLocationConflict(db, owner);
+        statementSharedLocationRepository.writeSharedLocations(db, 'channel', owner.id, owner.sharedLocations);
+      }
+      for (const { templateId, sharedLocations } of templateSharedLocations) {
+        statementSharedLocationRepository.saveTemplateSharedLocations(db, templateId, sharedLocations);
       }
       // v3.2.27：明细+余额账单模板一并写入「Balance（余额校验）」取的列（balanceCheckField）
       for (const { templateId, templateType, balanceCheckField } of templateTypes) {
@@ -906,8 +970,8 @@ class AppDatabase {
     return templateRepository.getTemplateByName(this.db, name);
   }
 
-  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType }) {
-    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType });
+  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType, sharedLocationsChecked }) {
+    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType, sharedLocationsChecked });
   }
 
   renameTemplate(templateId, nextName) {
@@ -928,8 +992,107 @@ class AppDatabase {
     return templateRepository.saveTemplateFilenameFixedField(this.db, templateId, value);
   }
 
+  // v3.2.31：MerchantId 为「取清结算系统银行账户信息表」的模板，大账号取自账户管理的账户表（只取模板自己与共用地区的、
+  //   正常且参与对账的账户），不读模板里原来维护的列表；各行另带所属地区（location）。其他模板不变。
   getTemplateBigAccounts(templateId, options = {}) {
+    const template = templateRepository.getTemplate(this.db, templateId);
+    if (template && template.bigAccountMode === 'account-table') {
+      return statementAccountSource.listScopeAccountRows(this.getStatementAccountIndex(), this.getStatementAccountScope(template), options);
+    }
     return templateRepository.getTemplateBigAccounts(this.db, templateId, options);
+  }
+
+  // 模板里已存的大账号原值（取账户表的模板升级前维护的列表，不再参与生成）：只供日志脱敏与模板包
+  getStoredTemplateBigAccounts(templateId) {
+    return templateRepository.getTemplateBigAccounts(this.db, templateId, { includeOwn: true });
+  }
+
+  // 余额附加值的账号候选（v3.2.31，含自有账户）：MerchantId 取自账单列的模板没有维护大账号，另从账户表按归属范围（含共用地区）取
+  listTemplateBalanceAccounts(templateId) {
+    const template = this.getTemplate(templateId);
+    const rows = this.getTemplateBigAccounts(templateId, { includeOwn: true });
+    if (!template || template.bigAccountMode !== 'from-source') return rows;
+    return rows.concat(statementAccountSource.listScopeAccountRows(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: true }
+    ));
+  }
+
+  // 账户表索引，按快照编号缓存（账户表整份替换时编号加一）
+  getStatementAccountIndex() {
+    const snapshot = bankAccountRepository.readSnapshot(this.db);
+    const snapshotNo = snapshot ? snapshot.snapshotNo : 0;
+    if (!this.statementAccountIndexCache || this.statementAccountIndexCache.snapshotNo !== snapshotNo) {
+      this.statementAccountIndexCache = {
+        snapshotNo,
+        index: statementAccountSource.buildStatementAccountIndex(snapshot, snapshot ? bankAccountRepository.listRows(this.db) : [])
+      };
+    }
+    return this.statementAccountIndexCache.index;
+  }
+
+  // 模板的账户范围：输出名称（子模板取所属渠道）的银行、地区，以及共用地区
+  getStatementAccountScope(template) {
+    const name = template.channelId ? template.channelName : template.name;
+    return { ...statementSharedLocationRepository.splitName(name), sharedLocations: template.sharedLocations || [] };
+  }
+
+  describeStatementAccountAvailability(template) {
+    // 账号取自账单列的模板客资、自有账户都可以出现在账单里；MerchantId 取账户表的只用客资账户
+    return statementAccountSource.describeScopeAvailability(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: template.bigAccountMode !== 'account-table' }
+    );
+  }
+
+  resolveStatementAccountLocation(template, merchantId, currency, options) {
+    return statementAccountSource.resolveAccountLocation(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), merchantId, currency, options
+    );
+  }
+
+  // 余额导入：账户表里该账号（+ 币种）在同一银行的哪些地区；判断不了时为 null
+  listStatementAccountLocations(outputName, merchantId, currency) {
+    return statementAccountSource.listAccountLocations(
+      this.getStatementAccountIndex(), statementSharedLocationRepository.splitName(outputName), merchantId, currency
+    );
+  }
+
+  // 余额归属核对：账户表里该账号 + 币种在同一银行的各地区（含停用的账户），以及曾经作为共用地区输出过的名称
+  listStatementBankAccountLocations(outputName, merchantId, currency) {
+    return statementAccountSource.listBankAccountLocations(
+      this.getStatementAccountIndex(), statementSharedLocationRepository.splitName(outputName), merchantId, currency
+    );
+  }
+
+  listRememberedSharedOutputNames() {
+    return statementSharedLocationRepository.listRememberedSharedOutputNames(this.db);
+  }
+
+  // 账户映射范围（{ channelId } 或 { templateId }）在账户表里的可用账号（含自有），供清结算系统银行账号输入补全
+  listStatementScopeAccounts(scope) {
+    const owner = scope.channelId ? this.getStatementChannel(scope.channelId) : this.getTemplate(scope.templateId);
+    if (!owner) return [];
+    const rows = statementAccountSource.listScopeAccountRows(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(owner), { includeOwn: true }
+    );
+    return Array.from(new Set(rows.map((row) => row.merchantId)));
+  }
+
+  // 两张账户映射表是否都已有账单币种列（升级推迟时没有）
+  supportsAccountMappingBillCurrency() {
+    return BILL_CURRENCY_TABLES.every((table) => hasBillCurrencyColumn(this.db, table));
+  }
+
+  // 账户表里可作模板名的银行与地区：[{ bankName, locations }]
+  listStatementAccountBankOptions() {
+    return this.getStatementAccountIndex().bankOptions;
+  }
+
+  listStatementOutputOwnersWithSharedLocations() {
+    return statementSharedLocationRepository.listOwners(this.db);
+  }
+
+  findStatementSharedLocationConflicts(options) {
+    return statementSharedLocationRepository.findSharedLocationConflicts(this.db, options);
   }
 
   getTemplateCurrencyBigAccounts(templateId) {
@@ -937,7 +1100,11 @@ class AppDatabase {
   }
 
   getTemplateMappings(templateId) {
-    return templateRepository.getTemplateMappings(this.db, templateId);
+    const payload = templateRepository.getTemplateMappings(this.db, templateId);
+    if (payload && payload.template.bigAccountMode === 'account-table') {
+      payload.bigAccounts = groupBigAccountRows(this.getTemplateBigAccounts(templateId));
+    }
+    return payload;
   }
 
   // v1.5.3 R2 round 3：options.preserveOwn 透传到 repository（默认 true，调用方未显式接管 own 时保留 own）

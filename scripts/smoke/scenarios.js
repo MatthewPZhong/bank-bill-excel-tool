@@ -45,6 +45,7 @@ const {
   pickLatestSeedForAccount,
   toBalanceRows
 } = require('../../src/main-process/monthly-balance');
+const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/statement-bank-accounts');
 
 function runDatabaseScenario(context) {
   const db = new AppDatabase(context.dbPath);
@@ -120,7 +121,9 @@ function runDatabaseScenario(context) {
   ]);
 
   assert.strictEqual(db.listTemplates().find((item) => item.name === 'template').bigAccountSummary, '来自账单');
-  assert.strictEqual(db.listTemplates().find((item) => item.name === 'multi-template').bigAccountSummary, '2个');
+  // v3.2.31：取清结算系统银行账户信息表的模板，大账号来自账户管理，不读模板里存的列表
+  assert.strictEqual(db.listTemplates().find((item) => item.name === 'multi-template').bigAccountSummary, '取银行账户信息表');
+  syncStatementBankAccountsFromTemplates(db);
   assert.strictEqual(db.listTemplates().find((item) => item.name === 'fixed-template').bigAccountSummary, '62220000000000012345');
   assert.strictEqual(db.getTemplateMappings(multiTemplate.id).bigAccounts.length, 2);
   assert.deepStrictEqual(db.getTemplateMappings(multiTemplate.id).bigAccounts[0].currencies, ['USD', 'HKD']);

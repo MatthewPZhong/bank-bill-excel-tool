@@ -21,8 +21,10 @@ function normalizeText(value) {
   return String(value).trim();
 }
 
+// v3.2.31：outputNameOverride 为共用地区输出时的名称（银行段-该地区），由按地区拆分生成组时写在模板配置的副本上，不落库
 function resolveStatementOutputName(template) {
   if (!template) return '';
+  if (normalizeText(template.outputNameOverride)) return normalizeText(template.outputNameOverride);
   const channelId = Number(template.channelId || 0);
   const channelName = normalizeText(template.channelName);
   if (channelId > 0 && channelName) return channelName;

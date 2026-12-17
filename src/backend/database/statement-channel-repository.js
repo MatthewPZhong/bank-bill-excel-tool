@@ -3,7 +3,9 @@
 //   渠道下的子模板共用一份渠道账户映射（statement_channel_account_mappings），
 //   迁移或模板包导入合并时的不一致账户号登记为待处理冲突，由用户选定后写入。
 const { randomUUID } = require('node:crypto');
-const { normalizeText } = require('./utils');
+const { normalizeText, parseJsonArray } = require('./utils');
+const { hasBillCurrencyColumn } = require('./account-mapping-schema');
+const sharedLocations = require('./statement-shared-location-repository');
 
 const CHILD_TEMPLATE_NAME_INFIX = '-子模板-';
 
@@ -30,6 +32,9 @@ function mapChannelRow(row) {
     id: Number(row.id),
     name: normalizeText(row.name),
     nextChildNo: Number(row.nextChildNo || 1),
+    // v3.2.31：「不同地区共用该模板」的地区；displayName 只用于界面显示
+    sharedLocations: sharedLocations.normalizeLocations(parseJsonArray(row.sharedLocationsJson)),
+    displayName: sharedLocations.formatSharedOutputName(row.name, parseJsonArray(row.sharedLocationsJson)),
     templateCount: Number(row.templateCount || 0),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
@@ -41,6 +46,7 @@ const CHANNEL_SELECT = `
     c.id,
     c.name,
     c.next_child_no AS nextChildNo,
+    c.shared_locations_json AS sharedLocationsJson,
     c.created_at AS createdAt,
     c.updated_at AS updatedAt,
     (SELECT COUNT(1) FROM templates t WHERE t.channel_id = c.id) AS templateCount
@@ -149,8 +155,12 @@ function renameChannel(db, channelId, name) {
     const normalized = normalizeChannelNameOrThrow(db, name, { excludeChannelId: channel.id });
     assertNoOrdinaryTemplateNamed(db, normalized,
       `已有同名的普通模板「${normalized}」，渠道与普通模板同名会使两者的输出名称相同、生成的账单与余额混在一起；请换一个渠道名称`);
+    sharedLocations.assertNoSharedLocationConflict(db, {
+      ownerType: 'channel', id: channel.id, name: normalized, sharedLocations: sharedLocations.readSharedLocations(db, 'channel', channel.id)
+    });
     db.prepare('UPDATE statement_channels SET name = ?, updated_at = ? WHERE id = ?')
       .run(normalized, new Date().toISOString(), channel.id);
+    sharedLocations.rememberSharedOutputNames(db);
     return { previous: channel, channel: getChannel(db, channel.id) };
   });
 }
@@ -168,6 +178,8 @@ function normalizeAccountMappingSetting(mapping = {}) {
   const noCurrency = Boolean(mapping.noCurrency);
   return {
     bankAccountId: normalizeText(mapping.bankAccountId),
+    // v3.2.31：账单币种（参与匹配）；空 = 不区分币种
+    billCurrency: normalizeText(mapping.billCurrency).toUpperCase(),
     clearingAccountId: normalizeText(mapping.clearingAccountId),
     noCurrency,
     // 币种只在“无币种”时参与输出（file-service 兜底币种），比较口径与之一致。
@@ -175,22 +187,57 @@ function normalizeAccountMappingSetting(mapping = {}) {
   };
 }
 
-function accountMappingSettingKey(mapping) {
-  const normalized = normalizeAccountMappingSetting(mapping);
-  return JSON.stringify([normalized.clearingAccountId, normalized.noCurrency, normalized.currency]);
+// v3.2.31：一个账户号可以按账单币种维护多行，一个账户号的设置 = 它的全部行。候选只有一行且不分币种时沿用原结构
+//   （clearingAccountId / noCurrency / currency），否则另带 rows。
+function expandAccountMappingCandidate(bankAccountId, candidate = {}) {
+  const rows = Array.isArray(candidate.rows) && candidate.rows.length ? candidate.rows : [candidate];
+  return rows.map((row) => normalizeAccountMappingSetting({ ...row, bankAccountId }));
+}
+
+function toAccountMappingCandidate(rows) {
+  const settings = rows.map(({ billCurrency, clearingAccountId, noCurrency, currency }) => (
+    { billCurrency, clearingAccountId, noCurrency, currency }
+  ));
+  const [first] = settings;
+  return {
+    clearingAccountId: first.clearingAccountId,
+    noCurrency: first.noCurrency,
+    currency: first.currency,
+    ...(settings.length > 1 || first.billCurrency ? { rows: settings } : {})
+  };
+}
+
+function accountMappingRowsKey(rows) {
+  return JSON.stringify(rows
+    .map((row) => [row.billCurrency, row.clearingAccountId, row.noCurrency, row.currency])
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0)));
+}
+
+// 账户号 → 该账户号的全部行（按出现顺序）
+function groupAccountMappingsByBankAccount(mappings) {
+  const groups = new Map();
+  for (const mapping of mappings || []) {
+    const normalized = normalizeAccountMappingSetting(mapping);
+    if (!normalized.bankAccountId) continue;
+    if (!groups.has(normalized.bankAccountId)) groups.set(normalized.bankAccountId, []);
+    groups.get(normalized.bankAccountId).push(normalized);
+  }
+  return groups;
 }
 
 function describeAccountMappingSetting(mapping) {
-  const normalized = normalizeAccountMappingSetting(mapping);
-  const currencyLabel = normalized.noCurrency ? `无币种，兜底币种 ${normalized.currency}` : '取账单币种';
-  return `清结算账号 ${normalized.clearingAccountId}（${currencyLabel}）`;
+  return expandAccountMappingCandidate(mapping && mapping.bankAccountId, mapping).map((row) => {
+    const currencyLabel = row.noCurrency ? `无币种，兜底币种 ${row.currency}` : '取账单币种';
+    return `${row.billCurrency ? `币种 ${row.billCurrency} → ` : ''}清结算账号 ${row.clearingAccountId}（${currencyLabel}）`;
+  }).join('；');
 }
 
 function listTemplateAccountMappings(db, templateId) {
   return db
     .prepare(`
       SELECT id, bank_account_id AS bankAccountId, clearing_account_id AS clearingAccountId,
-        no_currency AS noCurrency, currency, row_index AS rowIndex
+        no_currency AS noCurrency, currency, row_index AS rowIndex,
+        ${hasBillCurrencyColumn(db, 'account_mappings') ? 'bill_currency' : "''"} AS billCurrency
       FROM account_mappings
       WHERE template_id = ?
       ORDER BY row_index ASC, id ASC
@@ -202,7 +249,8 @@ function listChannelAccountMappings(db, channelId) {
   return db
     .prepare(`
       SELECT id, bank_account_id AS bankAccountId, clearing_account_id AS clearingAccountId,
-        no_currency AS noCurrency, currency, row_index AS rowIndex
+        no_currency AS noCurrency, currency, row_index AS rowIndex,
+        ${hasBillCurrencyColumn(db, 'statement_channel_account_mappings') ? 'bill_currency' : "''"} AS billCurrency
       FROM statement_channel_account_mappings
       WHERE channel_id = ?
       ORDER BY row_index ASC, id ASC
@@ -210,46 +258,40 @@ function listChannelAccountMappings(db, channelId) {
     .all(Number(channelId));
 }
 
-function writeChannelAccountMappingRows(db, channelId, mappings, now = new Date().toISOString()) {
-  db.prepare('DELETE FROM statement_channel_account_mappings WHERE channel_id = ?').run(Number(channelId));
+// v3.2.31：按账单币种维护的行需要 bill_currency 列（ensureAccountMappingBillCurrencySupport）；该迁移因备份失败等推迟时，
+//   不分币种的映射照常保存，带币种的拒绝写入，不静默丢掉币种。
+function writeAccountMappingRows(db, { table, ownerColumn, ownerId, mappings, now }) {
+  const supportsBillCurrency = hasBillCurrencyColumn(db, table);
+  const rows = (mappings || []).map((mapping) => ({
+    bankAccountId: normalizeText(mapping.bankAccountId),
+    clearingAccountId: normalizeText(mapping.clearingAccountId),
+    noCurrency: mapping.noCurrency ? 1 : 0,
+    currency: normalizeText(mapping.currency),
+    billCurrency: normalizeText(mapping.billCurrency).toUpperCase()
+  }));
+  if (!supportsBillCurrency && rows.some((row) => row.billCurrency)) {
+    throw createChannelError('ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE', '账户映射表尚未完成升级，暂不能按币种维护，请重启应用后再试');
+  }
+  db.prepare(`DELETE FROM ${table} WHERE ${ownerColumn} = ?`).run(Number(ownerId));
   const insert = db.prepare(`
-    INSERT INTO statement_channel_account_mappings (
-      channel_id, bank_account_id, clearing_account_id, no_currency, currency, row_index, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO ${table} (
+      ${ownerColumn}, bank_account_id, clearing_account_id, no_currency, currency, row_index, created_at, updated_at${supportsBillCurrency ? ', bill_currency' : ''}
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?${supportsBillCurrency ? ', ?' : ''})
   `);
-  mappings.forEach((mapping, index) => {
+  rows.forEach((row, index) => {
     insert.run(
-      Number(channelId),
-      normalizeText(mapping.bankAccountId),
-      normalizeText(mapping.clearingAccountId),
-      mapping.noCurrency ? 1 : 0,
-      normalizeText(mapping.currency),
-      index,
-      now,
-      now
+      Number(ownerId), row.bankAccountId, row.clearingAccountId, row.noCurrency, row.currency, index, now, now,
+      ...(supportsBillCurrency ? [row.billCurrency] : [])
     );
   });
 }
 
+function writeChannelAccountMappingRows(db, channelId, mappings, now = new Date().toISOString()) {
+  writeAccountMappingRows(db, { table: 'statement_channel_account_mappings', ownerColumn: 'channel_id', ownerId: channelId, mappings, now });
+}
+
 function writeTemplateAccountMappingRows(db, templateId, mappings, now = new Date().toISOString()) {
-  db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(Number(templateId));
-  const insert = db.prepare(`
-    INSERT INTO account_mappings (
-      template_id, bank_account_id, clearing_account_id, no_currency, currency, row_index, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  mappings.forEach((mapping, index) => {
-    insert.run(
-      Number(templateId),
-      normalizeText(mapping.bankAccountId),
-      normalizeText(mapping.clearingAccountId),
-      mapping.noCurrency ? 1 : 0,
-      normalizeText(mapping.currency),
-      index,
-      now,
-      now
-    );
-  });
+  writeAccountMappingRows(db, { table: 'account_mappings', ownerColumn: 'template_id', ownerId: templateId, mappings, now });
 }
 
 // 用户在渠道层显式设置了某个冲突账户号的映射，即视为已为该账户号选定设置，删除对应冲突。
@@ -282,27 +324,14 @@ function listEffectiveAccountMappings(db, template) {
 //   完全相同的设置去重；同一账户号设置不同即冲突（不静默取舍，D8 / A9）。
 function mergeAccountMappingSources(sources) {
   const byBankAccount = new Map();
-  const order = [];
   for (const source of sources) {
-    for (const mapping of source.mappings || []) {
-      const normalized = normalizeAccountMappingSetting(mapping);
-      if (!normalized.bankAccountId) continue;
-      if (!byBankAccount.has(normalized.bankAccountId)) {
-        byBankAccount.set(normalized.bankAccountId, new Map());
-        order.push(normalized.bankAccountId);
-      }
-      const settings = byBankAccount.get(normalized.bankAccountId);
-      const key = accountMappingSettingKey(normalized);
-      if (!settings.has(key)) {
-        settings.set(key, {
-          clearingAccountId: normalized.clearingAccountId,
-          noCurrency: normalized.noCurrency,
-          currency: normalized.currency,
-          sourceNames: []
-        });
-      }
-      const sourceNames = settings.get(key).sourceNames;
-      const names = Array.isArray(source.sourceNames) ? source.sourceNames : [source.sourceName];
+    const names = Array.isArray(source.sourceNames) ? source.sourceNames : [source.sourceName];
+    for (const [bankAccountId, rows] of groupAccountMappingsByBankAccount(source.mappings)) {
+      if (!byBankAccount.has(bankAccountId)) byBankAccount.set(bankAccountId, new Map());
+      const settings = byBankAccount.get(bankAccountId);
+      const key = accountMappingRowsKey(rows);
+      if (!settings.has(key)) settings.set(key, { rows, sourceNames: [] });
+      const { sourceNames } = settings.get(key);
       for (const name of names) {
         const normalizedName = normalizeText(name);
         if (normalizedName && !sourceNames.includes(normalizedName)) sourceNames.push(normalizedName);
@@ -311,18 +340,15 @@ function mergeAccountMappingSources(sources) {
   }
   const mappings = [];
   const conflicts = [];
-  for (const bankAccountId of order) {
-    const candidates = Array.from(byBankAccount.get(bankAccountId).values());
+  for (const [bankAccountId, settings] of byBankAccount) {
+    const candidates = Array.from(settings.values());
     if (candidates.length === 1) {
-      const [only] = candidates;
-      mappings.push({
-        bankAccountId,
-        clearingAccountId: only.clearingAccountId,
-        noCurrency: only.noCurrency,
-        currency: only.currency
-      });
+      mappings.push(...candidates[0].rows);
     } else {
-      conflicts.push({ bankAccountId, candidates });
+      conflicts.push({
+        bankAccountId,
+        candidates: candidates.map(({ rows, sourceNames }) => ({ ...toAccountMappingCandidate(rows), sourceNames }))
+      });
     }
   }
   return { mappings, conflicts };
@@ -334,14 +360,12 @@ function replaceChannelAccountMappingConflicts(db, channelId, conflicts, now = n
   insertConflictRows(db, channelId, (Array.isArray(conflicts) ? conflicts : []).map((conflict) => ({
     bankAccountId: normalizeText(conflict && conflict.bankAccountId),
     candidates: (Array.isArray(conflict && conflict.candidates) ? conflict.candidates : []).map((candidate) => {
-      const normalized = normalizeAccountMappingSetting(candidate);
+      const setting = toAccountMappingCandidate(expandAccountMappingCandidate(conflict.bankAccountId, candidate || {}));
       const names = Array.isArray(candidate && candidate.sourceTemplateNames)
         ? candidate.sourceTemplateNames
         : (Array.isArray(candidate && candidate.sourceNames) ? candidate.sourceNames : []);
       return {
-        clearingAccountId: normalized.clearingAccountId,
-        noCurrency: normalized.noCurrency,
-        currency: normalized.currency,
+        ...setting,
         sourceNames: names.map((name) => normalizeText(name)).filter(Boolean)
       };
     })
@@ -359,6 +383,7 @@ function insertConflictRows(db, channelId, conflicts, now = new Date().toISOStri
       clearingAccountId: candidate.clearingAccountId,
       noCurrency: Boolean(candidate.noCurrency),
       currency: candidate.currency || '',
+      ...(Array.isArray(candidate.rows) ? { rows: candidate.rows } : {}),
       sourceTemplateNames: Array.isArray(candidate.sourceNames) ? candidate.sourceNames.slice() : []
     }))), now);
   }
@@ -395,7 +420,7 @@ function listChannelExistingSources(db, channelId, channelName) {
     for (const candidate of conflict.candidates) {
       sources.push({
         sourceNames: candidate.sourceTemplateNames,
-        mappings: [{ bankAccountId: conflict.bankAccountId, ...candidate }]
+        mappings: expandAccountMappingCandidate(conflict.bankAccountId, candidate)
       });
     }
   }
@@ -433,6 +458,9 @@ function listConflictRows(db, channelId) {
           clearingAccountId: normalizeText(candidate && candidate.clearingAccountId),
           noCurrency: Boolean(candidate && candidate.noCurrency),
           currency: normalizeText(candidate && candidate.currency),
+          ...(Array.isArray(candidate && candidate.rows) && candidate.rows.length ? {
+            rows: toAccountMappingCandidate(expandAccountMappingCandidate(row.bankAccountId, candidate)).rows || []
+          } : {}),
           sourceTemplateNames: Array.isArray(candidate && candidate.sourceTemplateNames)
             ? candidate.sourceTemplateNames.map((name) => normalizeText(name)).filter(Boolean)
             : []
@@ -491,12 +519,7 @@ function resolveChannelAccountMappingConflicts(db, channelId, choices = []) {
     const now = new Date().toISOString();
     writeChannelAccountMappingRows(db, channelId, [
       ...existing,
-      ...resolved.map((item) => ({
-        bankAccountId: item.bankAccountId,
-        clearingAccountId: item.clearingAccountId,
-        noCurrency: item.noCurrency,
-        currency: item.currency
-      }))
+      ...resolved.flatMap((item) => expandAccountMappingCandidate(item.bankAccountId, item))
     ], now);
     const remove = db.prepare(
       'DELETE FROM statement_channel_account_mapping_conflicts WHERE channel_id = ? AND bank_account_id = ?'
@@ -550,6 +573,8 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
         { context: { templateId: template.id, channelId: Number(sameNameChannel.id) } }
       );
     }
+    // v3.2.31：渠道仍在，共用地区留在渠道；模板单独输出时名称不能与别处共用的地区重复
+    sharedLocations.assertNoSharedLocationConflict(db, { ownerType: 'template', id: template.id, name: templateName });
     // A10：移出渠道时复制渠道映射，输出保持不变。
     writeTemplateAccountMappingRows(db, template.id, listChannelAccountMappings(db, previousChannelId), now);
     // v3.2.24：余额账单模板只能是渠道子模板，移出渠道即回落为明细账单。
@@ -575,6 +600,12 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
     writeChannelAccountMappingRows(db, channelId, sourceMappings, now);
     db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(template.id);
     db.prepare('UPDATE templates SET channel_id = ?, updated_at = ? WHERE id = ?').run(channelId, now, template.id);
+    // v3.2.31：共用地区跟随输出归属，从模板搬到新渠道（原属其他渠道时模板上没有设置）
+    sharedLocations.writeSharedLocations(db, 'channel', channelId, sharedLocations.readSharedLocations(db, 'template', template.id));
+    sharedLocations.writeSharedLocations(db, 'template', template.id, []);
+    sharedLocations.assertNoSharedLocationConflict(db, {
+      ownerType: 'channel', id: channelId, name: templateName, sharedLocations: sharedLocations.readSharedLocations(db, 'channel', channelId)
+    });
     settleLegacyAccountMappingMigration(db, now);
     return { changed: true, channelId, previousChannelId, createdChannel: { id: channelId, name: templateName } };
   }
@@ -593,13 +624,8 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
     : listTemplateAccountMappings(db, template.id);
   // 目标渠道的待处理冲突账户号没有生效设置，只比较生效映射会漏掉它们：模板设置写入渠道后不在冲突候选里，
   //   之后处理冲突会被所选候选覆盖（v3.2.15 PR #246 审查）。模板也维护这些账户号时阻断，先处理冲突再加入（A9 不自动取舍）。
-  const ownSettingByBankAccount = new Map();
-  for (const mapping of ownMappings) {
-    const normalized = normalizeAccountMappingSetting(mapping);
-    if (normalized.bankAccountId && !ownSettingByBankAccount.has(normalized.bankAccountId)) {
-      ownSettingByBankAccount.set(normalized.bankAccountId, normalized);
-    }
-  }
+  const ownSettingByBankAccount = new Map(Array.from(groupAccountMappingsByBankAccount(ownMappings))
+    .map(([bankAccountId, rows]) => [bankAccountId, toAccountMappingCandidate(rows)]));
   const overlappingConflicts = listConflictRows(db, targetChannelId)
     .filter((conflict) => ownSettingByBankAccount.has(conflict.bankAccountId));
   if (overlappingConflicts.length > 0) {
@@ -645,6 +671,7 @@ function applyTemplateChannelAssignment(db, templateId, assignment, now = new Da
   writeChannelAccountMappingRows(db, targetChannelId, merged.mappings, now);
   db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(template.id);
   db.prepare('UPDATE templates SET channel_id = ?, updated_at = ? WHERE id = ?').run(targetChannelId, now, template.id);
+  sharedLocations.writeSharedLocations(db, 'template', template.id, []);
   settleLegacyAccountMappingMigration(db, now);
   return { changed: true, channelId: targetChannelId, previousChannelId, createdChannel: null };
 }
@@ -657,6 +684,12 @@ function deleteChannel(db, channelId) {
     const channelMappings = listChannelAccountMappings(db, channel.id);
     const conflictCount = countChannelAccountMappingConflicts(db, channel.id);
     const templates = listTemplateIdsByChannel(db, channel.id);
+    // v3.2.31：只有一个子模板、且它的名称是同一银行的「银行渠道名-地区」时共用地区随它保留；多个子模板各自独立输出，同一地区
+    //   不能由多个模板共用，名称不是这种形式的也不能共用，不保留（随结果返回，由界面说明）
+    const channelSharedLocations = sharedLocations.readSharedLocations(db, 'channel', channel.id);
+    const keepsSharedLocations = templates.length === 1
+      && sharedLocations.canInheritSharedLocations(channel.name, templates[0].name, channelSharedLocations);
+    if (keepsSharedLocations) sharedLocations.writeSharedLocations(db, 'template', templates[0].id, channelSharedLocations);
     for (const template of templates) {
       writeTemplateAccountMappingRows(db, template.id, channelMappings, now);
     }
@@ -665,7 +698,21 @@ function deleteChannel(db, channelId) {
     db.prepare('DELETE FROM statement_channel_account_mapping_conflicts WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channel_account_mappings WHERE channel_id = ?').run(channel.id);
     db.prepare('DELETE FROM statement_channels WHERE id = ?').run(channel.id);
-    return { channel, releasedTemplates: templates, conflictCount };
+    for (const template of templates) {
+      sharedLocations.assertNoSharedLocationConflict(db, {
+        ownerType: 'template',
+        id: template.id,
+        name: template.name,
+        sharedLocations: sharedLocations.readSharedLocations(db, 'template', template.id)
+      });
+    }
+    return {
+      channel,
+      releasedTemplates: templates,
+      conflictCount,
+      droppedSharedLocations: keepsSharedLocations ? [] : channelSharedLocations,
+      keptSharedLocations: keepsSharedLocations ? channelSharedLocations : []
+    };
   });
 }
 

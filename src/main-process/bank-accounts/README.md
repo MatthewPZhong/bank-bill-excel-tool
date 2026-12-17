@@ -33,7 +33,9 @@ v3.2.15 起，清结算系统导出的银行账户表统一存放在这里，供
 - `getSnapshotMeta()`：当前账户表元数据，未导入时为 `null`。
 - `listAccounts({ channel })`：`[{ excelRowNumber, channel, record }]`，`record` 以表头为键；`channel` 为空串时返回全部。
 
-接入方自行决定筛选口径（如维护大账号的“正常 + 参与对账”、平盘的“正常”），并在各自 spec 中定义；本期没有调用方。
+接入方自行决定筛选口径，并在各自 spec 中定义。
+
+网银账单（v3.2.31）是第一个调用方，为了与模板、映射在同一处取数，直接在数据层读 `bank_account_snapshot` / `bank_account_rows`，不经本服务：`src/backend/database/statement-account-source.js` 建索引（按快照编号缓存），`AppDatabase` 的 `getTemplateBigAccounts`、`resolveStatementAccountLocation` 等给出可用账户与所属地区。筛选口径见 [spec §3.1](../../../changes/v3.2.31/feat/statement-account-table/spec.md)。改账户表的列或存放方式时须一并核对。
 
 ## Renderer
 

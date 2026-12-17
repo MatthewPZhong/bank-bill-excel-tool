@@ -173,7 +173,9 @@ const UNREADABLE_FIELD_LABELS = Object.freeze({ MerchantId: '账号', Currency: 
 // 缺字段、源单元格无法确认（Excel 错误值、没有结果的公式、编码有损、文本型工作簿里拿不到原文的数值）、日期无效、
 // 余额写法无法确认或位数存不下、币种不是币种映射表里的代码、按币种取大账号时币种没有维护大账号、长数字无法核对原值。
 // currencyCodes：币种映射表的英文代码；传入时币种须是其中之一（不区分大小写），并统一成大写代码。
-function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currencyCodes }) {
+// resolveOwner（可选，v3.2.31）：模板与别的地区共用时按账号 + 币种给出所属的输出名称 { ownerName } 或原因 { reason }；
+//   给出原因的行无法校验（不比对、不补入），不默认归到模板自己的地区。
+function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currencyCodes, resolveOwner = null }) {
   const rows = Array.isArray(mappedRows) ? mappedRows : [];
   const header = (rows[0] || []).map((value) => normalizeCell(value));
   const indexOf = (field) => header.indexOf(field);
@@ -220,6 +222,10 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
         reasons.push(currency
           ? `币种「${quoteOriginal(currency)}」未在模板【映射管理】中维护对应的大账号`
           : '币种为空，无法按币种取大账号');
+      } else if (issueTypes.has('account-mapping-currency-unmapped')) {
+        reasons.push(currency
+          ? `网银账单账户号的币种「${quoteOriginal(currency)}」没有在模板【账户映射】中维护`
+          : '币种为空，无法按账户映射的币种确定清结算账号');
       } else {
         reasons.push('缺账号');
       }
@@ -264,8 +270,11 @@ function extractBalanceStatementRows({ mappedRows, ownerName, fileName, currency
       else reasons.push(`余额写法无法确认（原文「${quoteOriginal(balanceText)}」）`);
     }
 
+    const owner = resolveOwner && merchantId && currency ? resolveOwner(merchantId, currency) : null;
+    if (owner && owner.reason) reasons.push(owner.reason);
+
     result.push({
-      ownerName: normalizeCell(ownerName),
+      ownerName: normalizeCell((owner && owner.ownerName) || ownerName),
       fileName: normalizeCell(fileName),
       rowNumber,
       merchantId,

@@ -1,13 +1,13 @@
 // 网银账单【导入模板】命名（v3.2.18）集成验证
 //   覆盖：真实主库（模板、映射、渠道）+ 真实 xlsx 表头读取 + main.js 中的真实预检、命名核对与导入函数
-//   ① 预检识别新模板 → 命名（小写、多空格）→ 新建「渠道名-地区」大写模板，表头与源文件名取自所选文件
+//   ① 预检识别新模板 → 命名（按银行账户信息表选择）→ 新建「渠道名-地区」模板，表头与源文件名取自所选文件
 //   ② 与已有模板重名（大小写不同）：prepare 阶段拒绝，token 保留可改名重试；原模板的表头与映射不变
-//   ③ 与渠道重名：拒绝；名称不合规（含「-」、中文）：拒绝
+//   ③ 与渠道重名：拒绝；账户表里没有的银行或组合：拒绝
 //   ④ 表头与已有模板完全相同：预检直接报错，不登记待确认文件
 //   ⑤ 预检后文件被改：拒绝导入、不建模板，token 作废
 //   ⑥ token 不存在、已丢弃或属于别的窗口：拒绝
 //   ⑦ prepare 通过后、写入前同名模板出现（并发）：execute 复核拒绝，不覆盖新出现的模板
-//   UI（弹框、输入过滤、按钮）由 renderer lifecycle 覆盖；IPC prepare 的 FilePlan 由归档夹具覆盖。
+//   UI（弹框、下拉联动、按钮）由 renderer lifecycle 覆盖；IPC prepare 的 FilePlan 由归档夹具覆盖。
 //
 // 用法：node scripts/integration/statement-template-import-naming.js
 
@@ -19,7 +19,9 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
+const { replaceStatementBankAccounts } = require('../../tests/helpers/statement-bank-accounts');
 const { AppDatabase } = require('../../src/backend/database');
 const { extractHeaders, FileValidationError } = require('../../src/backend/file-service');
 const {
@@ -38,6 +40,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -56,6 +59,10 @@ async function run() {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'statement-template-import-naming-'));
   const database = new AppDatabase(path.join(temporary, 'tool-data.sqlite'));
   database.init();
+  // 命名的选项取自账户管理的银行账户信息表
+  const bankRows = (pairs) => pairs.map(([bankName, location], index) => ({ bankName, location, merchantId: `70000000${index}`, currency: 'USD' }));
+  const NAMES = [['Meta COMP', 'SG'], ['DBS', 'AU'], ['DBS', 'SG'], ['KBANK', 'VN'], ['KBANK', 'TH'], ['CHANGED', 'SG'], ['G', 'SG'], ['RACE', 'SG']];
+  replaceStatementBankAccounts(database, bankRows(NAMES));
   const activityLog = [];
   let librarySyncCount = 0;
   let tokenCounter = 0;
@@ -109,18 +116,19 @@ async function run() {
 
   const results = [];
   const cases = [
-    ['① 预检识别新模板 → 小写、多空格命名 → 新建大写「渠道名-地区」模板，表头与源文件名取自所选文件', () => {
+    ['① 预检识别新模板 → 命名不分大小写 → 按账户表的写法新建「渠道名-地区」模板，表头与源文件名取自所选文件', () => {
       const filePath = templateFile(['Value Date', 'Amount', 'Account No'], 'metacomp 原始账单.xlsx');
       const prepared = fns.prepareOrdinaryTemplateImport(1, filePath);
-      assert.deepEqual(prepared, { status: 'ready', importToken: prepared.importToken, sourceFileName: 'metacomp 原始账单.xlsx' });
+      assert.deepEqual({ ...prepared, bankOptions: prepared.bankOptions.map((bank) => `${bank.bankName}:${bank.locations.join('/')}`).sort() },
+        { status: 'ready', importToken: prepared.importToken, sourceFileName: 'metacomp 原始账单.xlsx', bankOptions: ['CHANGED:SG', 'DBS:AU/SG', 'G:SG', 'KBANK:TH/VN', 'Meta COMP:SG', 'RACE:SG'] });
       const result = confirm(WINDOW, { importToken: prepared.importToken, bankName: ' meta  comp ', region: 'sg' });
       assert.equal(result.status, 'success', result.message);
-      assert.equal(result.message, '已导入模板「META COMP-SG」，请在模板管理中维护映射关系');
-      const created = database.getTemplateByName('META COMP-SG');
+      assert.equal(result.message, '已导入模板「Meta COMP-SG」，请在模板管理中维护映射关系');
+      const created = database.getTemplateByName('Meta COMP-SG');
       assert.deepEqual([created.headers, created.sourceFileName], [['Value Date', 'Amount', 'Account No'], 'metacomp 原始账单.xlsx']);
       assert.equal(pendingTemplateImports.peek(prepared.importToken, 1), null);
       assert.equal(librarySyncCount, 1);
-      assert.deepEqual(activityLog.at(-1).details.slice(0, 3), ['模板名：META COMP-SG', '银行渠道名：META COMP', '地区：SG']);
+      assert.deepEqual(activityLog.at(-1).details.slice(0, 3), ['模板名：Meta COMP-SG', '银行渠道名：Meta COMP', '地区：SG']);
     }],
     ['② 与已有模板重名（大小写不同）：拒绝且 token 保留，改名后导入成功；原模板表头与映射不变', () => {
       const filePath = templateFile(['Txn Date', 'Credit', 'Debit']);
@@ -136,7 +144,7 @@ async function run() {
       assert.equal(database.getTemplateByName('DBS-SG').sourceFileName, path.basename(filePath));
       assert.equal(JSON.stringify(database.getTemplateMappings(existing.id)), existingSnapshot);
     }],
-    ['③ 与渠道重名拒绝；名称含「-」或中文拒绝，均不建模板', () => {
+    ['③ 与渠道重名拒绝；账户表里没有的银行或组合拒绝，均不建模板', () => {
       const owner = database.upsertTemplate({ name: '泰国银行-曼谷', sourceFileName: 'kbank.xlsx', headers: ['K1', 'K2'] });
       const channelId = database.saveMappings(owner.id, [{ templateField: 'BillDate', mappedField: 'K1' }], [], [], undefined, null,
         { channelAssignment: { mode: 'create' } }).channelAssignment.channelId;
@@ -146,10 +154,10 @@ async function run() {
       const channelConflict = confirm(WINDOW, { importToken: prepared.importToken, bankName: 'kbank', region: 'vn' });
       assert.equal(channelConflict.errorCode, 'TEMPLATE_NAME_CHANNEL_CONFLICT');
       assert.match(channelConflict.message, /已有同名渠道「Kbank-VN」/);
-      const dashed = confirm(WINDOW, { importToken: prepared.importToken, bankName: 'KBANK-TH', region: 'BKK' });
-      assert.deepEqual([dashed.errorCode, dashed.message], ['TEMPLATE_IMPORT_NAME_INVALID', '银行渠道名只能输入英文字母、数字和空格']);
-      const chinese = confirm(WINDOW, { importToken: prepared.importToken, bankName: 'KBANK', region: '曼谷' });
-      assert.equal(chinese.errorCode, 'TEMPLATE_IMPORT_NAME_INVALID');
+      for (const [bankName, region] of [['HSBC', 'HK'], ['KBANK', 'SG']]) {
+        const unknown = confirm(WINDOW, { importToken: prepared.importToken, bankName, region });
+        assert.deepEqual([unknown.errorCode, unknown.message], ['TEMPLATE_IMPORT_NAME_INVALID', `银行账户信息表里没有「${bankName}-${region}」，请重新选择银行渠道名和地区`]);
+      }
       assert.equal(database.listTemplates().length, before);
     }],
     ['④ 表头与已有模板完全相同：预检直接报错，不登记待确认文件', () => {

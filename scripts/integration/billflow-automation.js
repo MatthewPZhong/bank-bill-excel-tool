@@ -341,7 +341,7 @@ function parent() {
     check(true, '真实 Main 启动、Renderer 初始化完成，全部阶段跑完且无未处理异常');
 
     // ===== 启用开关 =====
-    equal(result.settingsAtStart, { status: 'success', enabled: false }, '首次启动「启用」未勾选');
+    equal(result.settingsAtStart, { status: 'success', enabled: false, splitByChannel: false }, '首次启动「启用」未勾选');
     equal(result.processedWhileDisabled, [], '未勾选期间投递的任务不被处理，outbox 不变');
     equal(result.enableResult, { status: 'success', enabled: true }, '勾选后返回已启用');
     equal(result.bindings.bindings.map((row) => [row.institutionCode, row.ownerKind, row.ownerName]), [

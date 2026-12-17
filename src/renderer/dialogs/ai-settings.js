@@ -4,6 +4,7 @@
   // 设置 → AI设置（v3.2.25，spec：changes/v3.2.25/feat/billflow-automation/spec.md §4.1、§4.2）。
   //   页面只有「自动化」一节：启用勾选框；勾选后才显示「活动日志」（打开自动化日志 txt）与「银行对照」
   //   （银行代码 → 渠道 / 普通模板，Billflow 的任务据此确定范围）两行。
+  //   v3.2.31 另有勾选框「单批次多渠道分开导出明细/余额账单」（默认不勾选），决定 Billflow 任务合并交付还是每个渠道各一份。
   //   - 视图由设置弹窗挂载到自己的 pane；启用状态、日志、银行对照都直接向 Main 读写，不依赖网银账单面板的状态。
   //   - 勾选状态以 Main 返回的结果为准：保存未返回前勾选框不可用，保存失败时恢复原状态并在本页提示。
   // v3.2.26 在「自动化」下方增加「AI助手」一节（spec：changes/v3.2.26/feat/ai-assistant-floating-window/spec.md §4.3）：
@@ -40,13 +41,13 @@
     return {
       channels: channelList.map((channel) => ({
         key: `channel:${Number(channel.id)}`,
-        label: channel.name,
+        label: channel.displayName || channel.name,
         ownerKind: 'channel',
         ownerId: Number(channel.id)
       })),
       templates: templateList.filter((template) => !template.channelId).map((template) => ({
         key: `template:${Number(template.id)}`,
-        label: template.name,
+        label: template.displayName || template.name,
         ownerKind: 'template',
         ownerId: Number(template.id)
       }))
@@ -93,8 +94,8 @@
         <div class="dialog-actions split">
           <button class="secondary-btn small" type="button" data-action="add-row">新增一行</button>
           <div class="automation-bindings-actions-end">
-            <button class="secondary-btn small" type="button" data-action="back">返回</button>
             <button class="primary-btn small" type="button" data-action="save">保存</button>
+            <button class="secondary-btn small" type="button" data-action="back">返回</button>
           </div>
         </div>
       `;
@@ -732,7 +733,7 @@
     }
 
     function mountAiSettings(pane, { getParentHandle }) {
-      const state = { enabled: false, loaded: false, loading: null, saving: false, requestId: 0, destroyed: false };
+      const state = { enabled: false, splitByChannel: false, loaded: false, loading: null, saving: false, requestId: 0, destroyed: false };
 
       pane.innerHTML = `
         <div class="app-update-pane-scroll">
@@ -753,11 +754,19 @@
               <span class="app-update-settings-label">银行对照</span>
               <button class="secondary-btn small" type="button" data-action="manage-automation-bindings">维护</button>
             </div>
+            <div class="app-update-settings-row" data-role="automation-split-row" hidden>
+              <span class="app-update-settings-label" id="automationSplitLabel">单批次多渠道分开导出明细/余额账单</span>
+              <label class="app-update-toggle">
+                <input type="checkbox" data-role="automation-split" aria-labelledby="automationSplitLabel" disabled />
+              </label>
+            </div>
           </div>
           <div data-role="ai-assistant-section"></div>
         </div>`;
 
       const toggle = pane.querySelector('[data-role="automation-enabled"]');
+      const splitToggle = pane.querySelector('[data-role="automation-split"]');
+      const splitRow = pane.querySelector('[data-role="automation-split-row"]');
       const feedbackEl = pane.querySelector('[data-role="ai-settings-feedback"]');
       const logRow = pane.querySelector('[data-role="automation-log-row"]');
       const bindingsRow = pane.querySelector('[data-role="automation-bindings-row"]');
@@ -783,6 +792,9 @@
         toggle.disabled = !state.loaded || state.saving;
         logRow.hidden = !state.enabled;
         bindingsRow.hidden = !state.enabled;
+        splitRow.hidden = !state.enabled;
+        splitToggle.checked = state.splitByChannel;
+        splitToggle.disabled = !state.loaded || state.saving;
       }
 
       async function loadSettings() {
@@ -792,6 +804,7 @@
           if (!alive() || requestId !== state.requestId) return;
           if (!result || result.status !== 'success') throw new Error((result && result.message) || '读取自动化设置失败');
           state.enabled = result.enabled === true;
+          state.splitByChannel = result.splitByChannel === true;
           state.loaded = true;
           showFeedback('');
         } catch (error) {
@@ -801,21 +814,22 @@
         render();
       }
 
-      async function saveEnabled() {
+      // 两个勾选框同一写法：保存未返回前不可用，以 Main 返回的结果为准，失败时恢复原状态
+      async function saveToggle(input, method, key) {
         if (!state.loaded || state.saving) {
           render();
           return;
         }
-        const wanted = toggle.checked;
+        const wanted = input.checked;
         state.saving = true;
         state.requestId += 1;
         render();
-        toggle.checked = wanted;
+        input.checked = wanted;
         let failure = '';
         try {
-          const result = await requireApi('setEnabled').setEnabled(wanted);
+          const result = await requireApi(method)[method](wanted);
           if (!result || result.status !== 'success') failure = (result && result.message) || '保存自动化设置失败';
-          else state.enabled = result.enabled === true;
+          else state[key] = result[key] === true;
         } catch (error) {
           failure = errorText(error, '保存自动化设置失败');
         }
@@ -851,7 +865,8 @@
         }).catch(() => {});
       }
 
-      toggle.addEventListener('change', () => { saveEnabled(); });
+      toggle.addEventListener('change', () => { saveToggle(toggle, 'setEnabled', 'enabled'); });
+      splitToggle.addEventListener('change', () => { saveToggle(splitToggle, 'setSplitByChannel', 'splitByChannel'); });
       openLogButton.addEventListener('click', () => { openLog(); });
       bindingsButton.addEventListener('click', openBindings);
       render();

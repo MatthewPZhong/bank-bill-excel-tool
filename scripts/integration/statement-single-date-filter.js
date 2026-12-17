@@ -55,6 +55,7 @@ function listFiles(directory) {
 function parent() {
   const XLSX = require('xlsx');
   const { AppDatabase } = require('../../src/backend/database');
+const { syncStatementBankAccountsFromTemplates } = require('../../tests/helpers/statement-bank-accounts');
   const { appendMissingBalanceSeedRecords, readBalanceSeedRecords, upsertBalanceSeedRecord } = require('../../src/backend/balance-seed-store');
 
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'single-date-filter-'));
@@ -183,6 +184,7 @@ function parent() {
       merchant: '__FIXED__:__MULTI_BIG_ACCOUNT__',
       bigAccounts: [{ merchantId: ACCOUNT, currency: 'USD' }, { merchantId: '6222020000005678', currency: 'USD' }]
     });
+    syncStatementBankAccountsFromTemplates(database);
     seedDone('丑', '通过发生额计算');
     step('bigAccount', '丑', [writeSource('丑', '丑-1202.xlsx', MIXED.map((cells) => cells.map((cell, index) => (index === 1 ? '' : cell))))],
       { pick: { merchantId: ACCOUNT, currency: 'USD' } });

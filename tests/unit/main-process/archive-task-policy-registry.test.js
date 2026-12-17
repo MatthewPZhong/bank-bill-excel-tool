@@ -131,10 +131,10 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   // v3.2.27 存档中心【变更地址】：archive-center:select-storage-location、discard-storage-selection（exclude 138 → 140）
   // v3.2.30 业务OP校验：bizOpCheck:state / data:list / run:preflight / cancel（exclude 140 → 144）、
   //   import / run / data:delete / export（support 27 → 31）
-  assert.equal(actual.length, 258);
+  assert.equal(actual.length, 260);
   assert.equal(registry.channels('reserve').length, 36);
   assert.equal(registry.channels('no-file').length, 47);
-  assert.equal(registry.channels('exclude').length, 144);
+  assert.equal(registry.channels('exclude').length, 146);
   assert.equal(SUPPORT_ACTION_POLICIES.length, 31);
   assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
@@ -270,15 +270,16 @@ test('36 file 与 47 no-file mutation 逐项显式分类且精确闭合', () => 
   assert.equal(noFileChannels.size, 47);
   // v3.2.27 存档中心【变更地址】新增 archive-center:select-storage-location、discard-storage-selection（138 → 140）。
   // v3.2.30 业务OP校验新增 4 个 exclude 通道（140 → 144）。
-  assert.equal(excludeInventory.length, 144);
-  assert.equal(excludeChannels.size, 144);
+  // v3.2.31 AI设置「单批次多渠道分开导出明细/余额账单」新增 automation:set-split-by-channel，银行与地区下拉新增 channel:list-account-banks（144 → 146）。
+  assert.equal(excludeInventory.length, 146);
+  assert.equal(excludeChannels.size, 146);
   assert.deepEqual([...fileChannels].filter((channel) => noFileChannels.has(channel)), []);
   assert.deepEqual([...fileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual([...noFileChannels].filter((channel) => excludeChannels.has(channel)), []);
   assert.deepEqual(new Set(registry.channels('reserve')), fileChannels);
   assert.deepEqual(new Set(registry.channels('no-file')), noFileChannels);
-  assert.equal(registry.channels('exclude').length, 144);
-  assert.equal(registry.list().length, 36 + 47 + 144);
+  assert.equal(registry.channels('exclude').length, 146);
+  assert.equal(registry.list().length, 36 + 47 + 146);
   assert.deepEqual(registry.channels().filter((channel) => channel.startsWith('position-reconciliation:')), []);
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['staging-preflight-only'].includes('template:preview-header-update'));
   assert.ok(EXCLUDED_CHANNELS_BY_REASON['ui-navigation'].includes('settings:set-dark-mode-schedule'));

@@ -488,6 +488,8 @@ contextBridge.exposeInMainWorld('desktopApi', {
   // v3.2.15：网银账单渠道（模板分组，与对账模块的 channels 无关）
   statementChannels: {
     list: () => ipcRenderer.invoke('channel:list'),
+    // v3.2.31：账户管理的账户表里可选的银行渠道名与地区
+    listAccountBanks: () => ipcRenderer.invoke('channel:list-account-banks'),
     rename: (payload) => ipcRenderer.invoke('channel:rename', payload),
     delete: (channelId) => ipcRenderer.invoke('channel:delete', channelId)
   },
@@ -534,6 +536,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
   automation: {
     getSettings: () => ipcRenderer.invoke('automation:get-settings'),
     setEnabled: (enabled) => ipcRenderer.invoke('automation:set-enabled', enabled),
+    setSplitByChannel: (splitByChannel) => ipcRenderer.invoke('automation:set-split-by-channel', splitByChannel),
     openLog: () => ipcRenderer.invoke('automation:open-log'),
     listBindings: () => ipcRenderer.invoke('automation:list-bindings'),
     saveBindings: (payload) => ipcRenderer.invoke('automation:save-bindings', payload)

@@ -1,6 +1,7 @@
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const { RETIRED_MODULE_IDS } = require('./retired-modules');
+const statementChannelRepository = require('./statement-channel-repository');
 const {
   normalizeDarkModeSchedule,
   validateDarkModeSchedule,
@@ -439,48 +440,13 @@ function setLastImportDirectory(db, scope, directory) {
 }
 
 function listAccountMappings(db, templateId) {
-  return db
-    .prepare(`
-      SELECT
-        id,
-        bank_account_id AS bankAccountId,
-        clearing_account_id AS clearingAccountId,
-        no_currency AS noCurrency,
-        currency,
-        row_index AS rowIndex
-      FROM account_mappings
-      WHERE template_id = ?
-      ORDER BY row_index ASC, id ASC
-    `)
-    .all(templateId);
+  return statementChannelRepository.listTemplateAccountMappings(db, templateId);
 }
 
 function saveAccountMappings(db, templateId, mappings) {
-  const now = new Date().toISOString();
   db.exec('BEGIN');
-
   try {
-    db.prepare('DELETE FROM account_mappings WHERE template_id = ?').run(templateId);
-
-    const insertStatement = db.prepare(`
-      INSERT INTO account_mappings (
-        template_id, bank_account_id, clearing_account_id, no_currency, currency, row_index, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    mappings.forEach((mapping, index) => {
-      insertStatement.run(
-        templateId,
-        mapping.bankAccountId,
-        mapping.clearingAccountId,
-        mapping.noCurrency ? 1 : 0,
-        mapping.currency || '',
-        index,
-        now,
-        now
-      );
-    });
-
+    statementChannelRepository.writeTemplateAccountMappingRows(db, templateId, mappings);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

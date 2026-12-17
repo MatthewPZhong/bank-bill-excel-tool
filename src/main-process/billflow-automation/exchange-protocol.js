@@ -16,6 +16,8 @@ const OUTBOX_DIR_NAME = 'outbox';
 const SUPPORTED_REQUEST_VERSION = 1;
 const BILL_TYPES = Object.freeze({ A: 'A', B: 'B', C: 'C', D: 'D' });
 const OUTPUT_BILL_TYPES = Object.freeze({ transaction: 'TRANSACTION', balance: 'BALANCE' });
+// 交付方式（v3.2.31，「单批次多渠道分开导出明细/余额账单」）：merged 明细、余额各合并为一份；by-channel 每个渠道各一份
+const DELIVERY_MODES = Object.freeze({ merged: 'merged', byChannel: 'by-channel' });
 // 一个任务最多覆盖的自然日数：结转按天逐日补记录，过大的区间多半是请求写错了。
 const MAX_DATE_RANGE_DAYS = 366;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -183,14 +185,17 @@ function buildTaskKey(taskId, folderName) {
 //   reissue —— 重新投递、内容相同、上次成功且 outbox 产物仍在：只重写 result.json 与 DONE；
 //   process —— 其余情况：清掉 outbox 旧内容后重新处理。
 // resultPending：上次已提交余额但回执没写成；下一轮产物仍在则按 reissue 补写回执，产物不在了则重新处理。
-function decideDelivery({ entry, readyMtimeMs, fingerprint = '', outputsIntact = false }) {
+// deliveryMode：现在的交付方式。与上次产物的交付方式不同时，重新投递相同内容也重新生成；只是补写同一次投递的回执时仍按原产物。
+function decideDelivery({ entry, readyMtimeMs, fingerprint = '', outputsIntact = false, deliveryMode = DELIVERY_MODES.merged }) {
   if (!entry) return 'process';
   const sameDelivery = Number(entry.readyMtimeMs) === Number(readyMtimeMs);
   if (sameDelivery && !entry.resultPending) return 'skip';
-  if (entry.status === 'ok' && fingerprint && entry.fingerprint === fingerprint && outputsIntact) return 'reissue';
+  const sameMode = (entry.deliveryMode || DELIVERY_MODES.merged) === deliveryMode;
+  if (entry.status === 'ok' && fingerprint && entry.fingerprint === fingerprint && outputsIntact && (sameDelivery || sameMode)) return 'reissue';
   return 'process';
 }
 
+// channel 只在分渠道交付时有（如「ZXC-EU」）；合并交付的字段与之前相同
 function buildOkResult({ ruleVersion, files, message = '' }) {
   return {
     status: 'ok',
@@ -199,7 +204,8 @@ function buildOkResult({ ruleVersion, files, message = '' }) {
     files: (Array.isArray(files) ? files : []).map((file) => ({
       name: file.name,
       billType: file.billType,
-      rows: file.rows
+      rows: file.rows,
+      ...(file.channel ? { channel: file.channel } : {})
     }))
   };
 }
@@ -211,6 +217,7 @@ function buildErrorResult(message) {
 module.exports = {
   AutomationTaskError,
   BILL_TYPES,
+  DELIVERY_MODES,
   DONE_FILE_NAME,
   INBOX_DIR_NAME,
   MAX_DATE_RANGE_DAYS,

@@ -18,6 +18,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { withStatementMainDefaults } = require('../../tests/helpers/statement-main-defaults');
 
 const {
   buildDetailExportRows,
@@ -129,8 +130,12 @@ function loadMainFunction(name, deps = {}) {
   if (!node) throw new Error(`未找到 main.js 函数：${name}`);
   // 替换确认的来源说法（v3.2.24）是 balance-seed-store 的纯函数，默认按真实实现注入
   const allDeps = { describeOriginalValueSeedSource, ...deps };
-  const names = Object.keys(allDeps);
-  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...names.map((key) => allDeps[key]));
+  const functionSource = (key) => {
+    const found = MAIN_AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === key);
+    return found ? MAIN_SOURCE.slice(found.start, found.end) : '';
+  };
+  const [names, values] = withStatementMainDefaults(name, Object.keys(allDeps), Object.values(allDeps), functionSource);
+  return Function(...names, `return (${functionSource(name)});`)(...values);
 }
 
 // 本脚本的模板都不属于渠道，按模板各自成组。
@@ -147,6 +152,7 @@ function loadOutputNameConflictFunctions(templateNames) {
   const owners = { templates: Object.entries(templateNames).map(([id, name]) => ({ id: Number(id), name })), channels: [] };
   const database = {
     listStatementOutputOwners: () => owners,
+    listStatementOutputOwnersWithSharedLocations: () => [],
     getTemplate: (id) => ({ id: Number(id), name: templateNames[id], channelId: null })
   };
   const findGenerationGroupOutputNameConflicts = loadMainFunction('findGenerationGroupOutputNameConflicts', {
