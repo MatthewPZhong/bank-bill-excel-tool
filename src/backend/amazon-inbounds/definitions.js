@@ -39,8 +39,12 @@ const HISTORY_OPERATION = Object.freeze({
   RAW_FILE_DELETE: 'raw-file-delete'
 });
 
-const BATCH_NUMBER_DIGITS = 6;
-const BATCH_NUMBER_MAX = 999999;
+// Batch #：按制单日期每天从 0001 起编（v3.2.32）。v3.2.32 之前制单的行是 6 位全局流水，保留原样（旧写法）。
+const BATCH_NUMBER_DIGITS = 4;
+const BATCH_NUMBER_MAX = 9999;
+const LEGACY_BATCH_NUMBER_DIGITS = 6;
+// Ref = 制单日期 YYYYMMDD + 4 位 Batch # + "-" + 制单文件名（去扩展名）的后 6 位数字。
+const REF_FILE_SUFFIX_DIGITS = 6;
 const FX_RATE_MAX_INTEGER_DIGITS = 9;
 const FX_RATE_MAX_DECIMALS = 8;
 const USD_DECIMALS = 2;
@@ -50,9 +54,10 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_DATA_ROWS = 100000;
 // 原始表【查看】最多取这么多行；完整内容用【另存为】。
 const RAW_PREVIEW_MAX_ROWS = 2000;
-// 回导的关联表是整张台账，不受单个原始表的上限约束：Batch # 全表唯一，行数最多就是 Batch # 的个数。
+// 回导的关联表是整张台账，不受单个原始表的上限约束。v3.2.32 起 Batch # 按天编号，行数上限不再跟 Batch # 的个数挂钩，
+//   沿用之前的 999,999 行。
 const LINK_MAX_FILE_BYTES = 200 * 1024 * 1024;
-const LINK_MAX_DATA_ROWS = BATCH_NUMBER_MAX;
+const LINK_MAX_DATA_ROWS = 999999;
 // 读进来的单元格内容（文本的字符数、数值的原文长度）合计上限。压缩得很小的文件解开后可以很大，文件体积管不到这部分。
 //   导出时按同样的口径累计，超过就不出文件（导出的原始表、关联表要能再导入）。
 const RAW_MAX_CONTENT_UNITS = 64 * 1024 * 1024;
@@ -72,6 +77,7 @@ module.exports = {
   FX_RATE_MAX_DECIMALS,
   FX_RATE_MAX_INTEGER_DIGITS,
   HISTORY_OPERATION,
+  LEGACY_BATCH_NUMBER_DIGITS,
   LINK_HEADERS,
   LINK_MAX_CONTENT_UNITS,
   LINK_MAX_DATA_ROWS,
@@ -87,6 +93,7 @@ module.exports = {
   RAW_HEADERS,
   RAW_INDEX_HEADER,
   RAW_TABLE_NAME,
+  REF_FILE_SUFFIX_DIGITS,
   RESULT_CURRENCY,
   RESULT_HEADERS,
   RESULT_TABLE_NAME,

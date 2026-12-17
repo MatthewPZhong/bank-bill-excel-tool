@@ -185,19 +185,6 @@
 }
 
 /* —— 原始表【导出】的日期区间 —— */
-.amazon-inbounds-range-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.amazon-inbounds-range-fields label {
-  display: grid;
-  gap: 6px;
-  color: var(--muted, #5f6368);
-  font-size: 13px;
-}
-
 /* —— 表格：圆角外框，表头固定，内容在框内上下、左右滚动 —— */
 .amazon-inbounds-table-wrap {
   flex: 0 1 auto;
@@ -456,6 +443,46 @@
 
 .amazon-inbounds-search:disabled {
   opacity: 0.6;
+}
+
+/* 日期框（三栏各自的日期，空值为全部）与【清空】：高度、圆角与查询框一致。 */
+.amazon-inbounds-date-field {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.amazon-inbounds-date {
+  width: 150px;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong, #d9d9d9);
+  border-radius: var(--pill, 999px);
+  background: var(--input, var(--panel, #fff));
+  color: var(--text, #1f1f1f);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+.amazon-inbounds-date:focus {
+  outline: 2px solid var(--primary-soft, #d3e3fd);
+  border-color: var(--primary, #0b57d0);
+}
+
+.amazon-inbounds-date:disabled {
+  opacity: 0.6;
+}
+
+:root[data-theme="dark"] .amazon-inbounds-date {
+  color-scheme: dark;
+}
+
+.amazon-inbounds-date-clear {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .amazon-inbounds-manager-content {

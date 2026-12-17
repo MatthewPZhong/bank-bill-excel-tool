@@ -63,11 +63,14 @@ const rawRow = (overrides = {}) => {
   };
   return [row.seq, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber, row.payableInr, row.approvedBy, row.approvedOn];
 };
+// 关联表一行：默认是 v3.2.32 起的写法，Ref（文本）= 制单日期 LINK_DATE + 4 位 Batch # + "-" + 文件名后 6 位。
+const LINK_DATE = '20261210';
 const linkRow = (overrides = {}) => {
+  const batchNo = overrides.batchNo ?? '0001';
   const row = {
-    fileName: 'a.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001', shipmentNumber: 'SH001',
-    payableInr: 1000, approvedBy: 'Tester', approvedOn: 46270.2305555556, batchNo: '000001', fxRate: 80, usd: 12.5,
-    sellerId: 'SELLER001', ref: 20260910, ...overrides
+    fileName: 'PS-100001.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001', shipmentNumber: 'SH001',
+    payableInr: 1000, approvedBy: 'Tester', approvedOn: 46270.2305555556, batchNo, fxRate: 80, usd: 12.5,
+    sellerId: 'SELLER001', ref: `${LINK_DATE}${String(batchNo).padStart(4, '0')}-100001`, ...overrides
   };
   return [row.fileName, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber, row.payableInr,
     row.approvedBy, row.approvedOn, row.batchNo, row.fxRate, row.usd, row.sellerId, row.ref];
@@ -75,12 +78,12 @@ const linkRow = (overrides = {}) => {
 
 test('csv 与 xlsx 写的同一批数据读出相同的规整值和指纹', async (t) => {
   const dir = tempDir(t);
-  const csv = await parseRawFile(writeCsv(dir, 'a.csv', [
+  const csv = await parseRawFile(writeCsv(dir, 'a-100001.csv', [
     RAW_HEADER_LINE,
     '1,测试店铺,SELLER001,ST001,SH001,17089.10,Tester,Sep  5 2026  5:32AM',
     '2,"Shop, Two",SELLER002,ST002,SH002,668.3,Tester,Sep  3 2026  6:33PM'
   ], { bom: true }));
-  const xlsx = await parseRawFile(writeXlsx(dir, 'b.xlsx', [
+  const xlsx = await parseRawFile(writeXlsx(dir, 'b-100001.xlsx', [
     RAW_HEADER_ROW,
     [1, '测试店铺', 'SELLER001', 'ST001', 'SH001', 17089.1, 'Tester', 'Sep  5 2026  5:32AM'],
     [2, 'Shop, Two', 'SELLER002', 'ST002', 'SH002', 668.3, 'Tester', 'Sep  3 2026  6:33PM']
@@ -100,7 +103,7 @@ test('csv 与 xlsx 写的同一批数据读出相同的规整值和指纹', asyn
 
 test('xlsx 里 Approved_On 是日期序号时按序号解析；带秒的时间存下来的文本能原样读回', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeXlsx(dir, 'a.xlsx', [
+  const result = await parseRawFile(writeXlsx(dir, 'a-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ approvedOn: 46270.2305555556 }),
     rawRow({ seq: 2, statementNumber: 'ST002', approvedOn: 46270 + (9 * 3600 + 13 * 60 + 42) / 86400 })
@@ -116,14 +119,14 @@ test('xlsx 里 Approved_On 是日期序号时按序号解析；带秒的时间�
 test('ISO 日期单元格按文件里写的年月日时分秒读，不随本机时区偏移，与同一时间的 csv 指纹相同', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(
-    writeXlsx(dir, 'iso.xlsx', [RAW_HEADER_ROW, rawRow({ approvedOn: 46270.5 })]),
+    writeXlsx(dir, 'iso-100001.xlsx', [RAW_HEADER_ROW, rawRow({ approvedOn: 46270.5 })]),
     (xml) => xml.replace(/<c r="H2"[^>]*>.*?<\/c>/, '<c r="H2" t="d"><v>2026-12-08T09:13:42</v></c>')
   );
   const xlsx = await parseRawFile(filePath);
   assert.equal(xlsx.ok, true, JSON.stringify(xlsx));
   assert.equal(xlsx.rows[0].approvedOn, '2026-12-08T09:13:42');
 
-  const csv = await parseRawFile(writeCsv(dir, 'iso.csv', [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,2026-12-08 09:13:42']));
+  const csv = await parseRawFile(writeCsv(dir, 'iso-100001.csv', [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,2026-12-08 09:13:42']));
   assert.equal(csv.ok, true, JSON.stringify(csv));
   assert.equal(csv.rows[0].fingerprint, xlsx.rows[0].fingerprint);
 });
@@ -131,7 +134,7 @@ test('ISO 日期单元格按文件里写的年月日时分秒读，不随本机�
 test('文件声明的使用范围比实际数据小时，范围之外的行照样读入', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(
-    writeXlsx(dir, 'dimension.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })]),
+    writeXlsx(dir, 'dimension-100001.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })]),
     (xml) => xml.replace(/<dimension ref="[^"]*"\/>/, '<dimension ref="A1:H2"/>')
   );
   const result = await parseRawFile(filePath);
@@ -139,28 +142,28 @@ test('文件声明的使用范围比实际数据小时，范围之外的行照�
   assert.deepEqual(result.rows.map((row) => row.statementNumber), ['ST001', 'ST002']);
 
   const link = await parseLinkFile(await rewriteSheetXml(
-    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow(), linkRow({ batchNo: '000002' })]),
+    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow(), linkRow({ batchNo: '0002' })]),
     (xml) => xml.replace(/<dimension ref="[^"]*"\/>/, '<dimension ref="A1:M2"/>')
   ));
   assert.equal(link.ok, true, JSON.stringify(link));
-  assert.deepEqual(link.rows.map((row) => row.batchNo), ['000001', '000002']);
+  assert.deepEqual(link.rows.map((row) => row.batchNo), ['0001', '0002']);
 });
 
 test('标识列是数值：常规格式按数值写法读；带数字格式、显示值与数值不同的拒绝，不猜哪个才是标识', async (t) => {
   const dir = tempDir(t);
-  const plain = await parseRawFile(writeXlsx(dir, 'plain.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123456789012, shipmentNumber: 42 })]));
+  const plain = await parseRawFile(writeXlsx(dir, 'plain-100001.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123456789012, shipmentNumber: 42 })]));
   assert.equal(plain.ok, true, JSON.stringify(plain));
   assert.equal(plain.rows[0].amazonSellerId, '123456789012');
   assert.equal(plain.rows[0].shipmentNumber, '42');
 
-  const padded = await parseRawFile(writeXlsx(dir, 'padded.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { C2: { t: 'n', v: 123, z: '000000' } } }));
+  const padded = await parseRawFile(writeXlsx(dir, 'padded-100001.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { C2: { t: 'n', v: 123, z: '000000' } } }));
   assert.equal(padded.ok, false);
   assert.deepEqual(padded.detailLines, [
     '第 2 行：Amazon SellerID 是带数字格式的数值（显示为 000123，实际值是 123），请把该单元格改成文本后再导入'
   ]);
 
   // 格式不改变显示的（0）照常读入。
-  const same = await parseRawFile(writeXlsx(dir, 'same.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { C2: { t: 'n', v: 123, z: '0' } } }));
+  const same = await parseRawFile(writeXlsx(dir, 'same-100001.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { C2: { t: 'n', v: 123, z: '0' } } }));
   assert.equal(same.ok, true, JSON.stringify(same));
   assert.equal(same.rows[0].amazonSellerId, '123');
 
@@ -190,21 +193,21 @@ test('标识列的数值落在会改数字显示的条件格式里：显示的�
   const FILL_ONLY = '<fill><patternFill patternType="solid"><bgColor rgb="FFFFC7CE"/></patternFill></fill>';
   const rawRows = () => [RAW_HEADER_ROW, rawRow({ amazonSellerId: 123 }), rawRow({ seq: 2, statementNumber: 'ST002', amazonSellerId: 'SELLER002' })];
 
-  const padded = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'padded.xlsx', rawRows()), { sqref: 'C2:C3', dxf: PADDED }));
+  const padded = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'padded-100001.xlsx', rawRows()), { sqref: 'C2:C3', dxf: PADDED }));
   assert.equal(padded.ok, false);
   assert.deepEqual(padded.detailLines, [
     '第 2 行：Amazon SellerID 是数值，所在单元格设了会改变数字显示的条件格式，Excel 里看到的可能不是实际值，请把该单元格改成文本后再导入'
   ]);
 
   // 只改底色的条件格式、改数字格式但只覆盖金额列的条件格式：照常读入
-  const fill = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'fill.xlsx', rawRows()), { sqref: 'C2:C3', dxf: FILL_ONLY }));
+  const fill = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'fill-100001.xlsx', rawRows()), { sqref: 'C2:C3', dxf: FILL_ONLY }));
   assert.equal(fill.ok, true, JSON.stringify(fill));
   assert.deepEqual(fill.rows.map((row) => row.amazonSellerId), ['123', 'SELLER002']);
-  const amount = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'amount.xlsx', rawRows()), { sqref: 'F2:F3', dxf: PADDED }));
+  const amount = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'amount-100001.xlsx', rawRows()), { sqref: 'F2:F3', dxf: PADDED }));
   assert.equal(amount.ok, true, JSON.stringify(amount));
 
   // 标识是文本时不受条件格式影响
-  const text = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '123' })]), {
+  const text = await parseRawFile(await addConditionalFormat(writeXlsx(dir, 'text-100001.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '123' })]), {
     sqref: 'C2', dxf: PADDED
   }));
   assert.equal(text.ok, true, JSON.stringify(text));
@@ -242,7 +245,7 @@ test('金额：数值单元格里同一个数的 17 位写法照常读，带计�
   const dir = tempDir(t);
   // Excel 存文件时把 1.1、668.3 写成 17 位的样子，还是同一个数。
   const excelStyle = await parseRawFile(await rewriteSheetXml(
-    writeXlsx(dir, 'excel-style.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 1.1 }), rawRow({ seq: 2, statementNumber: 'ST002', payableInr: 668.3 })]),
+    writeXlsx(dir, 'excel-style-100001.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 1.1 }), rawRow({ seq: 2, statementNumber: 'ST002', payableInr: 668.3 })]),
     (xml) => {
       assert.ok(xml.includes('<v>1.1</v>') && xml.includes('<v>668.3</v>'));
       return xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>').replace('<v>668.3</v>', '<v>668.29999999999995</v>');
@@ -252,11 +255,11 @@ test('金额：数值单元格里同一个数的 17 位写法照常读，带计�
   assert.deepEqual(excelStyle.rows.map((row) => row.payableInr), ['1.1', '668.3']);
 
   // 公式带出来的尾差（0.1+0.2 存的不是 0.3）：分不清是尾差还是真的更长，不收，告诉用户怎么处理。
-  const noisy = await parseRawFile(writeXlsx(dir, 'noisy.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 0.1 + 0.2 })]));
+  const noisy = await parseRawFile(writeXlsx(dir, 'noisy-100001.xlsx', [RAW_HEADER_ROW, rawRow({ payableInr: 0.1 + 0.2 })]));
   assert.equal(noisy.ok, false);
   assert.deepEqual(noisy.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入']);
 
-  const huge = await parseRawFile(writeCsv(dir, 'huge.csv', [
+  const huge = await parseRawFile(writeCsv(dir, 'huge-100001.csv', [
     RAW_HEADER_LINE,
     '1,测试店铺,SELLER001,ST001,SH001,90071992547409.93,Tester,Sep  5 2026  5:32AM',
     '2,测试店铺,SELLER001,ST002,SH001,900719925474099.25,Tester,Sep  5 2026  5:32AM',
@@ -272,7 +275,7 @@ test('金额：数值单元格里同一个数的 17 位写法照常读，带计�
 test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大或小数位过多的在导入时就拒绝', async (t) => {
   const dir = tempDir(t);
   const tail = 'Tester,Sep  5 2026  5:32AM';
-  const wide = await parseRawFile(writeCsv(dir, 'wide.csv', [
+  const wide = await parseRawFile(writeCsv(dir, 'wide-100001.csv', [
     RAW_HEADER_LINE,
     `1,测试店铺,SELLER001,ST001,SH001,1${'0'.repeat(64)},${tail}`,
     `2,测试店铺,SELLER001,ST002,SH001,1${'0'.repeat(309)},${tail}`,
@@ -285,19 +288,19 @@ test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大
   const outOfRange = (row, header) => `第 ${row} 行：${header} 超出可保存的数值范围（整数、小数部分各最多 15 位）`;
   assert.deepEqual(wide.detailLines, [2, 3, 4, 5].map((row) => outOfRange(row, '[PayableToMerchant (INR)]')));
 
-  const numeric = await parseRawFile(writeXlsx(dir, 'numeric.xlsx', [
+  const numeric = await parseRawFile(writeXlsx(dir, 'numeric-100001.xlsx', [
     RAW_HEADER_ROW, rawRow({ payableInr: 1e20 }), rawRow({ statementNumber: 'ST002', payableInr: 1e300 }),
     rawRow({ statementNumber: 'ST003', payableInr: 1e-16 }), rawRow({ statementNumber: 'ST004', payableInr: 999999999999999 })
   ]));
   assert.deepEqual(numeric.detailLines, [2, 3, 4].map((row) => outOfRange(row, '[PayableToMerchant (INR)]')));
 
-  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 1e20 }), linkRow({ batchNo: '000002', payableInr: '1' + '0'.repeat(70) })]));
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 1e20 }), linkRow({ batchNo: '0002', payableInr: '1' + '0'.repeat(70) })]));
   assert.deepEqual(link.detailLines, [outOfRange(2, 'USD'), outOfRange(3, '[PayableToMerchant (INR)]')]);
 });
 
 test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不取整后入账：大金额上只差一个浮点间隔也会改掉整分', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeXlsx(dir, 'precise.xlsx', [
+  const result = await parseRawFile(writeXlsx(dir, 'precise-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ payableInr: 12345678901234.56 }),
     // 这个量级相邻两个浮点数差 0.015625：取 15 位会读成 100000000000000。
@@ -313,8 +316,8 @@ test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不�
   const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow({ usd: 99999999999999.99 }),
-    linkRow({ batchNo: '000002', fxRate: 1.234567890123456 }),
-    linkRow({ batchNo: '000003', payableInr: 99999999999999.99 })
+    linkRow({ batchNo: '0002', fxRate: 1.234567890123456 }),
+    linkRow({ batchNo: '0003', payableInr: 99999999999999.99 })
   ]));
   assert.deepEqual(link.detailLines, [
     '第 2 行：USD 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入',
@@ -330,8 +333,8 @@ test('Approved_On 同一时刻写成日期序号和 ISO 日期单元格读出来
   const rows = [RAW_HEADER_ROW, ...moments.map((_item, index) => rawRow({ seq: index + 1, statementNumber: `ST00${index + 1}`, approvedOn: 1 }))];
   const cell = (index, inner) => (xml) => xml.replace(new RegExp(`<c r="H${index + 2}"[^>]*>.*?</c>`), inner);
   const rewrite = (name, build) => rewriteSheetXml(writeXlsx(dir, name, rows), (xml) => moments.reduce((out, moment, index) => cell(index, build(moment, index))(out), xml));
-  const serial = await parseRawFile(await rewrite('serial.xlsx', ([number], index) => `<c r="H${index + 2}"><v>${number}</v></c>`));
-  const iso = await parseRawFile(await rewrite('iso.xlsx', ([, text], index) => `<c r="H${index + 2}" t="d"><v>${text}</v></c>`));
+  const serial = await parseRawFile(await rewrite('serial-100001.xlsx', ([number], index) => `<c r="H${index + 2}"><v>${number}</v></c>`));
+  const iso = await parseRawFile(await rewrite('iso-100001.xlsx', ([, text], index) => `<c r="H${index + 2}" t="d"><v>${text}</v></c>`));
   assert.equal(serial.ok, true, JSON.stringify(serial));
   assert.equal(iso.ok, true, JSON.stringify(iso));
   assert.deepEqual(serial.rows.map((row) => row.approvedOn), ['2026-09-05T00:00:14', '2026-09-05T00:00:01', '2026-09-06T00:00:00']);
@@ -344,7 +347,7 @@ test('关联表的 File Name 按原样读，不去首尾空格（库里存的是
   const result = await parseLinkFile(writeXlsx(dir, 'spaces.xlsx', [
     LINK_HEADERS,
     linkRow({ fileName: ' PS 01.csv ', storeName: '  测试店铺  ', sellerId: ' SELLER001 ' }),
-    linkRow({ batchNo: '000002', fileName: 'PS.csv' })
+    linkRow({ batchNo: '0002', fileName: 'PS.csv' })
   ]));
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.rows.map((row) => row.fileName), [' PS 01.csv ', 'PS.csv']);
@@ -356,7 +359,7 @@ test('关联表的 File Name 按原样读，不去首尾空格（库里存的是
 
 test('数值写的标识：15 位有效数字以内的按那个数读，Excel 的 17 位写法与 csv 里写的是同一个标识；更长的拒绝并提示改成文本', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeXlsx(dir, 'ids.xlsx', [
+  const result = await parseRawFile(writeXlsx(dir, 'ids-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ amazonSellerId: 123456789012346 }),
     rawRow({ amazonSellerId: 12.5, statementNumber: 'ST003' })
@@ -365,9 +368,9 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
   assert.deepEqual(result.rows.map((row) => row.amazonSellerId), ['123456789012346', '12.5']);
 
   // 店铺名写成 1.1：Excel 存成 1.1000000000000001，csv 里是 1.1。两份文件是同一批数据，指纹要相同，否则会被当成新数据再制一次单。
-  const fromCsv = await parseRawFile(writeCsv(dir, 'decimal.csv', [RAW_HEADER_LINE, '1,1.1,SELLER001,ST001,668.3,100,Tester,Sep  5 2026  5:32AM']));
+  const fromCsv = await parseRawFile(writeCsv(dir, 'decimal-100001.csv', [RAW_HEADER_LINE, '1,1.1,SELLER001,ST001,668.3,100,Tester,Sep  5 2026  5:32AM']));
   const fromXlsx = await parseRawFile(await rewriteSheetXml(
-    writeXlsx(dir, 'decimal.xlsx', [RAW_HEADER_ROW, rawRow({ storeName: 1.1, shipmentNumber: 668.3 })]),
+    writeXlsx(dir, 'decimal-100001.xlsx', [RAW_HEADER_ROW, rawRow({ storeName: 1.1, shipmentNumber: 668.3 })]),
     (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>').replace('<v>668.3</v>', '<v>668.29999999999995</v>')
   ));
   assert.equal(fromXlsx.ok, true, JSON.stringify(fromXlsx));
@@ -376,7 +379,7 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
 
   // 超过 15 位有效数字的数值标识说不清原来写的是什么：不取近似（只在第 16 位以后不同的两个标识不能读成同一个），
   //   也不照抄文件里的长写法（同一个数换个程序保存，写法就变了）。
-  const long = await parseRawFile(writeXlsx(dir, 'long.xlsx', [
+  const long = await parseRawFile(writeXlsx(dir, 'long-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ amazonSellerId: 1234567890123456 }),
     rawRow({ amazonSellerId: 123456789012345.5, statementNumber: 'ST002' }),
@@ -390,7 +393,7 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
   ]);
   // 16 位编号粘进常规格式的单元格：Excel 只留 15 位有效数字，存成 1234567890123450。存下来的数在 15 位有效数字以内，
   //   但整数部分 16 位，同样说不清原来写的是什么（release/v3.2.26 Codex 第 1 轮）。
-  const truncated = await parseRawFile(writeXlsx(dir, 'truncated.xlsx', [
+  const truncated = await parseRawFile(writeXlsx(dir, 'truncated-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ amazonSellerId: 1234567890123450 }),
     rawRow({ statementNumber: 1e15 })
@@ -401,7 +404,7 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
     '第 3 行：StatementNumber 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入'
   ]);
   // 整数部分 15 位的数值标识照常读；只看整数部分，小数位多但有效数字在 15 位以内的（1E-16）同样照常读（集成审查第 2 轮）。
-  const fifteen = await parseRawFile(writeXlsx(dir, 'fifteen.xlsx', [
+  const fifteen = await parseRawFile(writeXlsx(dir, 'fifteen-100001.xlsx', [
     RAW_HEADER_ROW,
     rawRow({ amazonSellerId: 123456789012340 }),
     rawRow({ storeName: 1e-16, statementNumber: 'ST002' })
@@ -412,12 +415,12 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
     ['SELLER001', '0.0000000000000001']
   ]);
   // 写成文本的长标识照常读。
-  const asText = await parseRawFile(writeXlsx(dir, 'text.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '1234567890123456' })]));
+  const asText = await parseRawFile(writeXlsx(dir, 'text-100001.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: '1234567890123456' })]));
   assert.equal(asText.rows[0].amazonSellerId, '1234567890123456');
 
   // 回导的关联表同一个口径。
   const link = await parseLinkFile(await rewriteSheetXml(
-    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 }), linkRow({ batchNo: '000002', sellerId: 1234567890123456 })]),
+    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 }), linkRow({ batchNo: '0002', sellerId: 1234567890123456 })]),
     (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')
   ));
   assert.deepEqual(link.detailLines, ['第 3 行：Seller ID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入']);
@@ -437,13 +440,13 @@ test('数值单元格的原文比浮点数能表示的还长时拒绝：转成�
     (xml) => xml.replace('<v>7</v>', `<v>${lexical}</v>`)
   );
   for (const lexical of ['500000000000000.01', '1.100000000000000044', '100.00000000000000001']) {
-    const result = await parseRawFile(await withLexical('long.xlsx', lexical));
+    const result = await parseRawFile(await withLexical('long-100001.xlsx', lexical));
     assert.equal(result.ok, false, lexical);
     assert.deepEqual(result.detailLines, ['第 2 行：[PayableToMerchant (INR)] 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入'], lexical);
   }
   // 同一个数的 15、16、17 位写法和指数写法照常读。
   for (const [lexical, expected] of [['500000000000000', '500000000000000'], ['5E+14', '500000000000000'], ['1.100000000000000', '1.1'], ['1.1000000000000001', '1.1'], ['1.10000000000000', '1.1']]) {
-    const result = await parseRawFile(await withLexical('fine.xlsx', lexical));
+    const result = await parseRawFile(await withLexical('fine-100001.xlsx', lexical));
     assert.equal(result.ok, true, `${lexical} ${JSON.stringify(result.detailLines)}`);
     assert.equal(result.rows[0].payableInr, expected, lexical);
   }
@@ -451,7 +454,7 @@ test('数值单元格的原文比浮点数能表示的还长时拒绝：转成�
 
 test('写成 Excel 再读回来会变的文本拒绝入库：字面的 _xHHHH 后面紧跟控制字符', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeCsv(dir, 'escape.csv', [
+  const result = await parseRawFile(writeCsv(dir, 'escape-100001.csv', [
     RAW_HEADER_LINE,
     '1,测试店铺,"REF_x0041\rX",ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
     '2,测试店铺,"REF_x0041_\rX",ST002,SH001,100,Tester,Sep  5 2026  5:32AM',
@@ -464,7 +467,7 @@ test('写成 Excel 再读回来会变的文本拒绝入库：字面的 _xHHHH �
 test('文本公式读出来是空的（结果为空或没有计算结果）不当成空白：首列序号、模板之外的列都报出来', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(
-    writeXlsx(dir, 'strformula.xlsx', [RAW_HEADER_ROW, rawRow(), [...rawRow({ seq: 2, statementNumber: 'ST002' }), 'x'], rawRow({ seq: 3, statementNumber: 'ST003' })]),
+    writeXlsx(dir, 'strformula-100001.xlsx', [RAW_HEADER_ROW, rawRow(), [...rawRow({ seq: 2, statementNumber: 'ST002' }), 'x'], rawRow({ seq: 3, statementNumber: 'ST003' })]),
     (xml) => xml.replace(/<c r="A2"[^>]*>.*?<\/c>/, '<c r="A2" t="str"><f>B2&amp;""</f></c>')
       .replace(/<c r="I3"[^>]*>.*?<\/c>/, '<c r="I3" t="str"><f>B3</f><v></v></c>')
   );
@@ -481,25 +484,25 @@ test('表头不符时当场停止，不把后面的行读完；留在内存里�
   // 表头不对、后面又超过行数上限：报的是表头。
   const lines = ['seq,Store,Seller'];
   for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) lines.push(`${index},S,SELLER`);
-  assert.match((await parseRawFile(writeCsv(dir, 'wrong.csv', lines))).message, /^表头与「.+」模板不一致：wrong\.csv$/);
+  assert.match((await parseRawFile(writeCsv(dir, 'wrong-100001.csv', lines))).message, /^表头与「.+」模板不一致：wrong-100001\.csv$/);
 
   // 压缩后很小、解开后很大的工作簿：同一段长文本重复几千次。
   const long = 'a'.repeat(32000);
   const rows = Array.from({ length: 560 }, (_item, index) => [index + 1, long, long, `ST${index}`, long, 1, long, 'Sep  5 2026  5:32AM']);
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([RAW_HEADER_ROW, ...rows]), 'Sheet1');
-  const bulky = path.join(dir, 'bulky.xlsx');
+  const bulky = path.join(dir, 'bulky-100001.xlsx');
   fs.writeFileSync(bulky, XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true, bookSST: true }));
   assert.ok(fs.statSync(bulky).size < 1024 * 1024, '文件本身很小');
   const result = await parseRawFile(bulky);
   assert.equal(result.ok, false);
-  assert.equal(result.message, '文件里的内容过多（单元格内容合计超过 64 MB）：bulky.xlsx');
+  assert.equal(result.message, '文件里的内容过多（单元格内容合计超过 64 MB）：bulky-100001.xlsx');
 });
 
 test('空字符（U+0000）的文本拒绝入库：Excel 存得下，数据库读回来会在这个字符处截断', async (t) => {
   const dir = tempDir(t);
   // xlsx 里写成 _x0000_ 的就是空字符。
-  const raw = await parseRawFile(writeXlsx(dir, 'nul.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 'A_x0000_B' }), rawRow({ seq: 'N_x0000_', statementNumber: 'ST002' })]));
+  const raw = await parseRawFile(writeXlsx(dir, 'nul-100001.xlsx', [RAW_HEADER_ROW, rawRow({ amazonSellerId: 'A_x0000_B' }), rawRow({ seq: 'N_x0000_', statementNumber: 'ST002' })]));
   assert.equal(raw.ok, false, JSON.stringify(raw));
   assert.deepEqual(raw.detailLines, [
     '第 2 行：Amazon SellerID 含空字符（U+0000），数据库无法原样保存，请到来源系统核对原值后再导入',
@@ -513,7 +516,7 @@ test('空字符（U+0000）的文本拒绝入库：Excel 存得下，数据库�
 test('首列序号有内容但读不出来的（错误值、没有结果的公式、日期）不当成空白存下来；表头多出来的错误值列算多列', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(
-    writeXlsx(dir, 'seq.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' }), rawRow({ seq: 3, statementNumber: 'ST003' })],
+    writeXlsx(dir, 'seq-100001.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' }), rawRow({ seq: 3, statementNumber: 'ST003' })],
       { cells: { A2: { t: 'e', v: 0x17 }, A4: { t: 'n', v: 46275, z: 'yyyy-mm-dd' } } }),
     (xml) => xml.replace(/<c r="A3"[^>]*>.*?<\/c>/, '<c r="A3"><f>B3</f></c>')
   );
@@ -525,9 +528,9 @@ test('首列序号有内容但读不出来的（错误值、没有结果的公�
     '第 4 行：第 1 列（序号） 是日期 / 时间格式的单元格，不是数字'
   ]);
 
-  const header = await parseRawFile(writeXlsx(dir, 'header.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { I1: { t: 'e', v: 0x17 }, '!ref': 'A1:I2' } }));
+  const header = await parseRawFile(writeXlsx(dir, 'header-100001.xlsx', [RAW_HEADER_ROW, rawRow()], { cells: { I1: { t: 'e', v: 0x17 }, '!ref': 'A1:I2' } }));
   assert.equal(header.ok, false);
-  assert.match(header.message, /^表头与「.+」模板不一致：header\.xlsx$/);
+  assert.match(header.message, /^表头与「.+」模板不一致：header-100001\.xlsx$/);
   assert.ok(header.detailLines.some((line) => line.includes('#REF!')), JSON.stringify(header.detailLines));
 });
 
@@ -537,9 +540,9 @@ test('csv 逐条记录处理：行数超限时当场停下，不先把整个文�
   for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) lines.push(`${index},S,SELLER,ST${index},SH,1,T,Sep  5 2026  5:32AM`);
   // 超限之后还有一处引号不成对：先解析完整个文件的话报的是引号。
   lines.push('"没有闭合的引号');
-  assert.match((await parseRawFile(writeCsv(dir, 'over.csv', lines))).message, new RegExp(`^数据行超过 ${MAX_DATA_ROWS} 行：over\\.csv$`));
+  assert.match((await parseRawFile(writeCsv(dir, 'over-100001.csv', lines))).message, new RegExp(`^数据行超过 ${MAX_DATA_ROWS} 行：over-100001\\.csv$`));
 
-  const blanks = await parseRawFile(writeCsv(dir, 'blanks.csv', [
+  const blanks = await parseRawFile(writeCsv(dir, 'blanks-100001.csv', [
     RAW_HEADER_LINE, '', '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM', ...new Array(300000).fill('')
   ]));
   assert.equal(blanks.ok, true, JSON.stringify(blanks));
@@ -549,7 +552,7 @@ test('csv 逐条记录处理：行数超限时当场停下，不先把整个文�
 test('错误值和没有计算结果的公式不当成空或文本读入', async (t) => {
   const dir = tempDir(t);
   const filePath = await rewriteSheetXml(
-    writeXlsx(dir, 'error.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })], { cells: { C2: { t: 'e', v: 0x2a } } }),
+    writeXlsx(dir, 'error-100001.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })], { cells: { C2: { t: 'e', v: 0x2a } } }),
     (xml) => xml.replace(/<c r="F3"[^>]*>.*?<\/c>/, '<c r="F3"><f>A3*2</f></c>')
   );
   const result = await parseRawFile(filePath);
@@ -562,7 +565,7 @@ test('错误值和没有计算结果的公式不当成空或文本读入', async
 
 test('整行为空的行跳过，行号仍对应文件里的物理行', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeCsv(dir, 'a.csv', [
+  const result = await parseRawFile(writeCsv(dir, 'a-100001.csv', [
     RAW_HEADER_LINE,
     ',,,,,,,',
     '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
@@ -575,7 +578,7 @@ test('整行为空的行跳过，行号仍对应文件里的物理行', async (t
 
 test('模板列之外有内容的行不当成空行跳过：整行贴偏、或数据旁边多出内容都报出行号', async (t) => {
   const dir = tempDir(t);
-  const csv = await parseRawFile(writeCsv(dir, 'a.csv', [
+  const csv = await parseRawFile(writeCsv(dir, 'a-100001.csv', [
     RAW_HEADER_LINE,
     '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
     ',,,,,,,,2,测试店铺,SELLER001,ST002,SH001,200,Tester,Sep  5 2026  5:32AM',
@@ -589,7 +592,7 @@ test('模板列之外有内容的行不当成空行跳过：整行贴偏、或�
   const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow(),
-    [...new Array(LINK_HEADERS.length).fill(null), ...linkRow({ batchNo: '000002' })]
+    [...new Array(LINK_HEADERS.length).fill(null), ...linkRow({ batchNo: '0002' })]
   ]));
   assert.equal(link.ok, false);
   assert.match(link.detailLines[0], /^第 3 行：模板之外的 N 列有内容；File Name 为空/);
@@ -597,34 +600,34 @@ test('模板列之外有内容的行不当成空行跳过：整行贴偏、或�
 
 test('表头缺列、改名、多列或不在第 1 行时拒绝，并指出差异', async (t) => {
   const dir = tempDir(t);
-  const missingIndex = await parseRawFile(writeCsv(dir, 'a.csv', [RAW_HEADERS.slice(1).join(','), '测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
+  const missingIndex = await parseRawFile(writeCsv(dir, 'a-100001.csv', [RAW_HEADERS.slice(1).join(','), '测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
   assert.equal(missingIndex.ok, false);
-  assert.match(missingIndex.message, /表头与「Amazon Inbounds单原始表」模板不一致：a\.csv/);
+  assert.match(missingIndex.message, /表头与「Amazon Inbounds单原始表」模板不一致：a-100001\.csv/);
   assert.ok(missingIndex.detailLines.some((line) => line.includes('第 1 列（A）：应为「0」，实际为「StoreName」')), missingIndex.detailLines.join('\n'));
   assert.ok(!missingIndex.detailLines.some((line) => line.includes('模板文件')));
 
-  const renamed = await parseRawFile(writeXlsx(dir, 'b.xlsx', [[0, 'Store Name', ...RAW_HEADERS.slice(2)], [1, 'x', 'x', 'x', 'x', 1, 'x', 'Sep  5 2026  5:32AM']]));
+  const renamed = await parseRawFile(writeXlsx(dir, 'b-100001.xlsx', [[0, 'Store Name', ...RAW_HEADERS.slice(2)], [1, 'x', 'x', 'x', 'x', 1, 'x', 'Sep  5 2026  5:32AM']]));
   assert.equal(renamed.ok, false);
   assert.ok(renamed.detailLines.some((line) => line.includes('缺少列：StoreName')));
 
-  const extra = await parseRawFile(writeCsv(dir, 'c.csv', [`${RAW_HEADER_LINE},Remark`, '1,a,b,c,d,1,e,Sep  5 2026  5:32AM,x']));
+  const extra = await parseRawFile(writeCsv(dir, 'c-100001.csv', [`${RAW_HEADER_LINE},Remark`, '1,a,b,c,d,1,e,Sep  5 2026  5:32AM,x']));
   assert.equal(extra.ok, false);
   assert.ok(extra.detailLines.some((line) => line.includes('多出列：Remark')));
 
-  const shifted = await parseRawFile(writeCsv(dir, 'd.csv', ['报表标题', RAW_HEADER_LINE, '1,a,b,c,d,1,e,Sep  5 2026  5:32AM']));
+  const shifted = await parseRawFile(writeCsv(dir, 'd-100001.csv', ['报表标题', RAW_HEADER_LINE, '1,a,b,c,d,1,e,Sep  5 2026  5:32AM']));
   assert.equal(shifted.ok, false);
 });
 
 test('只读第一个工作表，其余工作表不参与', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeXlsx(dir, 'a.xlsx', [RAW_HEADER_ROW, rawRow()], { extraSheets: [['备注', [['随便写点什么']]]] }));
+  const result = await parseRawFile(writeXlsx(dir, 'a-100001.xlsx', [RAW_HEADER_ROW, rawRow()], { extraSheets: [['备注', [['随便写点什么']]]] }));
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.rows.length, 1);
 });
 
 test('数据行有空值、金额不是数字或时间无法识别时整份拒绝，逐行列出原因', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeCsv(dir, 'a.csv', [
+  const result = await parseRawFile(writeCsv(dir, 'a-100001.csv', [
     RAW_HEADER_LINE,
     '1,,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
     '2,测试店铺,SELLER001,ST002,SH001,"1,234.50",Tester,Sep  5 2026  5:32AM',
@@ -632,7 +635,7 @@ test('数据行有空值、金额不是数字或时间无法识别时整份拒�
     ',测试店铺,SELLER001,ST004,SH001,-5,Tester,Sep  5 2026  5:32AM'
   ]));
   assert.equal(result.ok, false);
-  assert.match(result.message, /数据行校验未通过：a\.csv/);
+  assert.match(result.message, /数据行校验未通过：a-100001\.csv/);
   assert.deepEqual(result.detailLines, [
     '第 2 行：StoreName 为空',
     '第 3 行：[PayableToMerchant (INR)] 不是数字',
@@ -642,7 +645,7 @@ test('数据行有空值、金额不是数字或时间无法识别时整份拒�
 
 test('序号列为空、金额为 0 或负数的行照常读入', async (t) => {
   const dir = tempDir(t);
-  const result = await parseRawFile(writeCsv(dir, 'a.csv', [
+  const result = await parseRawFile(writeCsv(dir, 'a-100001.csv', [
     RAW_HEADER_LINE,
     ',测试店铺,SELLER001,ST001,SH001,-5.50,Tester,Sep  5 2026  5:32AM',
     '2,测试店铺,SELLER001,ST002,SH001,0,Tester,Sep  5 2026  5:32AM'
@@ -653,7 +656,7 @@ test('序号列为空、金额为 0 或负数的行照常读入', async (t) => {
 
 test('csv 的引号：成对的按 RFC 4180 解开，字段中间的引号原样保留，不成对的拒绝', async (t) => {
   const dir = tempDir(t);
-  const ok = await parseRawFile(writeCsv(dir, 'ok.csv', [
+  const ok = await parseRawFile(writeCsv(dir, 'ok-100001.csv', [
     RAW_HEADER_LINE,
     '1,"Shop ""A"", Ltd",SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM',
     '2,Shop 2" X,SELLER001,ST002,SH001,100,Tester,Sep  5 2026  5:32AM',
@@ -662,19 +665,19 @@ test('csv 的引号：成对的按 RFC 4180 解开，字段中间的引号原样
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.deepEqual(ok.rows.map((row) => row.storeName), ['Shop "A", Ltd', 'Shop 2" X', '多行\r\n店铺']);
 
-  const open = await parseRawFile(writeCsv(dir, 'open.csv', [RAW_HEADER_LINE, '1,"没有闭合,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
+  const open = await parseRawFile(writeCsv(dir, 'open-100001.csv', [RAW_HEADER_LINE, '1,"没有闭合,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
   assert.equal(open.ok, false);
-  assert.match(open.message, /csv 的引号不成对，无法确定单元格内容：open\.csv/);
+  assert.match(open.message, /csv 的引号不成对，无法确定单元格内容：open-100001\.csv/);
   assert.deepEqual(open.detailLines, ['第 2 行']);
 
-  const trailing = await parseRawFile(writeCsv(dir, 'trailing.csv', [RAW_HEADER_LINE, '1,"店铺"多余,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
+  const trailing = await parseRawFile(writeCsv(dir, 'trailing-100001.csv', [RAW_HEADER_LINE, '1,"店铺"多余,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
   assert.equal(trailing.ok, false);
   assert.match(trailing.message, /csv 的引号不成对/);
 });
 
 test('csv 不是 UTF-8 编码（如 GBK 的中文店铺名）时整份拒绝，不把读不出来的字存进去', async (t) => {
   const dir = tempDir(t);
-  const filePath = path.join(dir, 'gbk.csv');
+  const filePath = path.join(dir, 'gbk-100001.csv');
   fs.writeFileSync(filePath, Buffer.concat([
     Buffer.from(`${RAW_HEADER_LINE}\r\n1,`, 'latin1'),
     Buffer.from([0xb5, 0xea, 0xc6, 0xcc]), // GBK 的「店铺」
@@ -682,17 +685,17 @@ test('csv 不是 UTF-8 编码（如 GBK 的中文店铺名）时整份拒绝，�
   ]));
   const result = await parseRawFile(filePath);
   assert.equal(result.ok, false);
-  assert.match(result.message, /文件不是 UTF-8 编码：gbk\.csv/);
+  assert.match(result.message, /文件不是 UTF-8 编码：gbk-100001\.csv/);
   assert.deepEqual(result.detailLines, ['请把文件另存为 UTF-8 编码的 csv 或 xlsx 后再导入']);
 
   // 文件里本来就写着替换符（上游转码时丢了字）：同样不能入库。
-  const replaced = await parseRawFile(writeCsv(dir, 'replaced.csv', [RAW_HEADER_LINE, '1,��,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
+  const replaced = await parseRawFile(writeCsv(dir, 'replaced-100001.csv', [RAW_HEADER_LINE, '1,��,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']));
   assert.equal(replaced.ok, false);
   assert.deepEqual(replaced.detailLines, ['第 2 行：StoreName 含无法识别的字符，请把文件另存为 UTF-8 编码的 csv 或 xlsx']);
 
   // 带或不带 BOM 的 UTF-8 都照常读入。
   for (const bom of [false, true]) {
-    const ok = await parseRawFile(writeCsv(dir, `utf8-${bom}.csv`, [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM'], { bom }));
+    const ok = await parseRawFile(writeCsv(dir, `utf8-${bom}-100001.csv`, [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM'], { bom }));
     assert.equal(ok.ok, true, JSON.stringify(ok));
     assert.equal(ok.rows[0].storeName, '测试店铺');
   }
@@ -701,76 +704,130 @@ test('csv 不是 UTF-8 编码（如 GBK 的中文店铺名）时整份拒绝，�
 test('扩展名是 csv、内容却是 Excel 工作簿的文件拒绝，不按工作簿去读', async (t) => {
   const dir = tempDir(t);
   const xlsxPath = writeXlsx(dir, 'book.xlsx', [RAW_HEADER_ROW, rawRow()]);
-  const disguised = path.join(dir, 'book.csv');
+  const disguised = path.join(dir, 'book-100001.csv');
   fs.copyFileSync(xlsxPath, disguised);
   const result = await parseRawFile(disguised);
   assert.equal(result.ok, false);
-  assert.match(result.message, /文件内容是 Excel 工作簿，不是 csv 文本：book\.csv/);
+  assert.match(result.message, /文件内容是 Excel 工作簿，不是 csv 文本：book-100001\.csv/);
 
-  const ole = path.join(dir, 'old.csv');
+  const ole = path.join(dir, 'old-100001.csv');
   fs.writeFileSync(ole, Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.alloc(64)]));
-  assert.match((await parseRawFile(ole)).message, /文件内容是 Excel 工作簿，不是 csv 文本：old\.csv/);
+  assert.match((await parseRawFile(ole)).message, /文件内容是 Excel 工作簿，不是 csv 文本：old-100001\.csv/);
 });
 
 test('只有表头、空文件、扩展名不支持、内容不是 xlsx、行数超限时拒绝', async (t) => {
   const dir = tempDir(t);
-  assert.match((await parseRawFile(writeCsv(dir, 'a.csv', [RAW_HEADER_LINE]))).message, /文件没有数据行/);
-  const empty = path.join(dir, 'empty.csv');
+  assert.match((await parseRawFile(writeCsv(dir, 'a-100001.csv', [RAW_HEADER_LINE]))).message, /文件没有数据行/);
+  const empty = path.join(dir, 'empty-100001.csv');
   fs.writeFileSync(empty, '');
   assert.match((await parseRawFile(empty)).message, /文件为空/);
-  const xls = path.join(dir, 'a.xls');
+  const xls = path.join(dir, 'a-100001.xls');
   fs.writeFileSync(xls, 'x');
   assert.match((await parseRawFile(xls)).message, /只支持 csv、xlsx 文件/);
-  const fake = path.join(dir, 'fake.xlsx');
+  const fake = path.join(dir, 'fake-100001.xlsx');
   fs.writeFileSync(fake, 'not-an-xlsx-file');
   assert.match((await parseRawFile(fake)).message, /不是有效的 xlsx 文件/);
 
   const lines = [RAW_HEADER_LINE];
   for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) lines.push(`${index},S,SELLER,ST${index},SH,1,T,Sep  5 2026  5:32AM`);
-  assert.match((await parseRawFile(writeCsv(dir, 'many.csv', lines))).message, new RegExp(`数据行超过 ${MAX_DATA_ROWS} 行：many\\.csv`));
+  assert.match((await parseRawFile(writeCsv(dir, 'many-100001.csv', lines))).message, new RegExp(`数据行超过 ${MAX_DATA_ROWS} 行：many-100001\\.csv`));
 });
 
-test('回导的关联表：数值写的 Batch #、Ref 规整成文本，日期按序号解析', async (t) => {
+const REF_FORMAT_PROBLEM = 'Ref 须为“制单日期 YYYYMMDD + 4 位 Batch # + - + 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+
+test('回导的关联表：新写法的 Ref 读出制单日期，数值写的 Batch # 补足 4 位；v3.2.32 之前的 8 位 Ref 与 6 位 Batch # 照旧读', async (t) => {
   const dir = tempDir(t);
   const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
-    linkRow(),
-    linkRow({ statementNumber: 'ST002', batchNo: 41800, payableInr: '2000.50', approvedOn: '2026/9/3 6:33 PM', usd: 25.01, ref: '02010910' })
+    linkRow({ batchNo: 1 }),
+    linkRow({ statementNumber: 'ST002', batchNo: 2, payableInr: '2000.50', approvedOn: '2026/9/3 6:33 PM', usd: 25.01 }),
+    // 旧数据：Ref 是 8 位日期（数值或文本），Batch # 是 6 位全局流水。只校验 8 位数字，文本的前导零照留。
+    linkRow({ statementNumber: 'ST003', batchNo: 41800, ref: 20261210 }),
+    linkRow({ statementNumber: 'ST004', batchNo: '041801', ref: '02010910' })
   ]));
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.rows[0], {
-    rowNumber: 2, fileName: 'a.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001',
+    rowNumber: 2, fileName: 'PS-100001.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001',
     shipmentNumber: 'SH001', payableInr: '1000', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00',
-    batchNo: '000001', fxRate: '80', usd: '12.5', sellerId: 'SELLER001', ref: '20260910'
+    batchDate: '20261210', batchNo: '0001', fxRate: '80', usd: '12.5', sellerId: 'SELLER001', ref: '202612100001-100001'
   });
-  assert.equal(result.rows[1].batchNo, '041800');
-  assert.equal(result.rows[1].payableInr, '2000.5');
-  assert.equal(result.rows[1].approvedOn, '2026-09-03T18:33:00');
-  assert.equal(result.rows[1].ref, '02010910');
+  assert.deepEqual([result.rows[1].batchNo, result.rows[1].payableInr, result.rows[1].approvedOn], ['0002', '2000.5', '2026-09-03T18:33:00']);
+  assert.deepEqual(result.rows.slice(2).map((row) => [row.batchDate, row.batchNo, row.ref]), [
+    ['20261210', '041800', '20261210'],
+    ['02010910', '041801', '02010910']
+  ]);
 });
 
-test('回导的关联表：任一字段为空、格式不对或 Batch # 重复时整份拒绝', async (t) => {
+test('回导的关联表：任一字段为空、格式不对或 payment_id 重复时整份拒绝', async (t) => {
   const dir = tempDir(t);
   const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow({ sellerId: '' }),
-    linkRow({ batchNo: '000002', fxRate: 0 }),
-    linkRow({ batchNo: 'B00003', ref: '2026-09-10', usd: 'n/a', approvedOn: 'someday' }),
-    linkRow({ batchNo: '000004' }),
+    linkRow({ batchNo: '0002', fxRate: 0 }),
+    linkRow({ batchNo: 'B003', ref: '2026-12-10', usd: 'n/a', approvedOn: 'someday' }),
+    linkRow({ batchNo: '0004' }),
     linkRow({ batchNo: 4 }),
-    linkRow({ batchNo: '000007', usd: 12.5099 }),
-    linkRow({ batchNo: '000008', usd: '12.50' }),
-    linkRow({ batchNo: '000009', fxRate: '94.5983291234567891' })
+    linkRow({ batchNo: '0007', usd: 12.5099 }),
+    linkRow({ batchNo: '0008', usd: '12.50' }),
+    linkRow({ batchNo: '0009', fxRate: '94.5983291234567891' })
   ]));
   assert.equal(result.ok, false);
   assert.match(result.message, /关联表校验未通过：link\.xlsx/);
   assert.deepEqual(result.detailLines, [
     '第 2 行：Seller ID 为空',
     '第 3 行：FX Rate 须为大于 0 的数字',
-    '第 4 行：Approved_On 不是有效的日期时间；Batch # 须为 6 位数字；USD 不是数字；Ref 须为 8 位数字',
-    '第 6 行：Batch # 000004 与第 5 行重复',
+    `第 4 行：Approved_On 不是有效的日期时间；USD 不是数字；${REF_FORMAT_PROBLEM}；Batch # 须为 4 位数字（v3.2.32 之前制单的为 6 位）`,
+    '第 6 行：制单日期与 Batch #（payment_id 20261210-0004）与第 5 行重复',
     '第 7 行：USD 最多 2 位小数',
     '第 9 行：FX Rate 超过 15 位有效数字，Excel 无法精确保存'
+  ]);
+});
+
+test('回导的关联表：Batch # 须与 Ref 里的号相同，位数跟着 Ref 的写法走（新写法 4 位、旧写法 6 位）；Ref 的日期须真实', async (t) => {
+  const dir = tempDir(t);
+  const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
+    LINK_HEADERS,
+    linkRow({ batchNo: '0005', ref: '202612100006-100001' }),
+    linkRow({ batchNo: '000007', ref: '202612100007-100001' }),
+    linkRow({ batchNo: '1234567', ref: 20260910 }),
+    linkRow({ batchNo: '0001', ref: '202602300001-100001' }),
+    linkRow({ batchNo: '0001', ref: '202612100001-12345' })
+  ]));
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.detailLines, [
+    '第 2 行：Batch # 0005 与 Ref 202612100006-100001 里的 0006 不一致',
+    '第 3 行：Batch # 须为 4 位数字',
+    '第 4 行：Batch # 须为 6 位数字（Ref 是 8 位日期的旧数据）',
+    `第 5 行：${REF_FORMAT_PROBLEM}`,
+    `第 6 行：${REF_FORMAT_PROBLEM}`
+  ]);
+});
+
+test('回导的关联表按（制单日期, Batch #）查重：不同日期的同一个 Batch # 照常读入，同一天的同一个号拒绝', async (t) => {
+  const dir = tempDir(t);
+  const days = await parseLinkFile(writeXlsx(dir, 'days.xlsx', [
+    LINK_HEADERS,
+    linkRow(),
+    linkRow({ statementNumber: 'ST002', ref: '202612110001-100002' }),
+    // 同一天的旧号 000001 与新号 0001 是不同的 payment_id。
+    linkRow({ statementNumber: 'ST003', batchNo: '000001', ref: '20261210' })
+  ]));
+  assert.equal(days.ok, true, JSON.stringify(days));
+  assert.deepEqual(days.rows.map((row) => [row.batchDate, row.batchNo]), [['20261210', '0001'], ['20261211', '0001'], ['20261210', '000001']]);
+
+  const dup = await parseLinkFile(writeXlsx(dir, 'dup.xlsx', [
+    LINK_HEADERS,
+    linkRow(),
+    linkRow({ statementNumber: 'ST002', ref: '202612110001-100002' }),
+    // 文件名后 6 位不同，制单日期与 Batch # 相同：仍是同一个 payment_id。
+    linkRow({ statementNumber: 'ST003', ref: '202612100001-100003' }),
+    linkRow({ statementNumber: 'ST004', batchNo: 41800, ref: 20260910 }),
+    linkRow({ statementNumber: 'ST005', batchNo: '041800', ref: '20260910' })
+  ]));
+  assert.equal(dup.ok, false);
+  assert.deepEqual(dup.detailLines, [
+    '第 4 行：制单日期与 Batch #（payment_id 20261210-0001）与第 2 行重复',
+    '第 6 行：制单日期与 Batch #（payment_id 20260910-041800）与第 5 行重复'
   ]);
 });
 
@@ -787,12 +844,18 @@ test('回导的关联表不受单个原始表的行数上限约束：超过原�
   // 直接拼工作表 XML：十万行经表格库的对象模型要占大半个 GB，全量单测并行跑时会挤占别的用例。
   const text = (value) => `<c t="inlineStr"><is><t>${value}</t></is></c>`;
   const number = (value) => `<c><v>${value}</v></c>`;
+  // 台账跨很多天：从 12 月 1 日起，每天编满 9999 个 Batch # 再换下一天，同一个号在不同天反复出现。
+  const ledgerKey = (index) => ({
+    batchDate: `202612${String(1 + Math.floor((index - 1) / 9999)).padStart(2, '0')}`,
+    batchNo: String(((index - 1) % 9999) + 1).padStart(4, '0')
+  });
   function* sheetXml() {
     yield '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
       + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
       + `<row>${LINK_HEADERS.map(text).join('')}</row>`;
     for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) {
-      const row = linkRow({ statementNumber: `ST${index}`, batchNo: String(index).padStart(6, '0') });
+      const { batchDate, batchNo } = ledgerKey(index);
+      const row = linkRow({ statementNumber: `ST${index}`, batchNo, ref: `${batchDate}${batchNo}-100001` });
       yield `<row>${row.map((value) => (typeof value === 'number' ? number(value) : text(value))).join('')}</row>`;
     }
     yield '</sheetData></worksheet>';
@@ -804,12 +867,13 @@ test('回导的关联表不受单个原始表的行数上限约束：超过原�
   const result = await parseLinkFile(filePath);
   assert.equal(result.ok, true, result.ok ? '' : JSON.stringify(result).slice(0, 400));
   assert.equal(result.rows.length, MAX_DATA_ROWS + 1);
-  assert.equal(result.rows[MAX_DATA_ROWS].batchNo, String(MAX_DATA_ROWS + 1).padStart(6, '0'));
+  const last = result.rows[MAX_DATA_ROWS];
+  assert.deepEqual({ batchDate: last.batchDate, batchNo: last.batchNo }, ledgerKey(MAX_DATA_ROWS + 1));
 });
 
 test('数值单元格设成了日期、时间格式时不当成金额、汇率、编号或标识读入', async (t) => {
   const dir = tempDir(t);
-  const raw = await parseRawFile(writeXlsx(dir, 'date-amount.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })], {
+  const raw = await parseRawFile(writeXlsx(dir, 'date-amount-100001.xlsx', [RAW_HEADER_ROW, rawRow(), rawRow({ seq: 2, statementNumber: 'ST002' })], {
     cells: { F2: { t: 'n', v: 46275, z: 'yyyy-mm-dd' }, C3: { t: 'n', v: 0.5, z: 'h:mm' } }
   }));
   assert.equal(raw.ok, false);
@@ -826,12 +890,12 @@ test('数值单元格设成了日期、时间格式时不当成金额、汇率�
   }));
   assert.equal(link.ok, false);
   assert.deepEqual(link.detailLines, [
-    '第 2 行：Batch # 是日期 / 时间格式的单元格，不是数字；FX Rate 是日期 / 时间格式的单元格，不是数字；'
-      + 'USD 是日期 / 时间格式的单元格，不是数字；Ref 是日期 / 时间格式的单元格，不是数字'
+    '第 2 行：FX Rate 是日期 / 时间格式的单元格，不是数字；USD 是日期 / 时间格式的单元格，不是数字；'
+      + 'Batch # 是日期 / 时间格式的单元格，不是数字；Ref 是日期 / 时间格式的单元格，不是数字'
   ]);
 
   // 金额带千分位、两位小数之类的数字格式照常读入；Approved_On 本来就是日期格式的单元格。
-  const ok = await parseRawFile(writeXlsx(dir, 'formatted.xlsx', [RAW_HEADER_ROW, rawRow()], {
+  const ok = await parseRawFile(writeXlsx(dir, 'formatted-100001.xlsx', [RAW_HEADER_ROW, rawRow()], {
     cells: { F2: { t: 'n', v: 1234.5, z: '#,##0.00' }, H2: { t: 'n', v: 46270.2305555556, z: 'yyyy/m/d h:mm AM/PM' } }
   }));
   assert.equal(ok.ok, true, JSON.stringify(ok));
@@ -841,7 +905,7 @@ test('数值单元格设成了日期、时间格式时不当成金额、汇率�
 test('文本要能原样存进 Excel：超过单元格字符上限、含 Excel 存不了的字符的行拒绝', async (t) => {
   const dir = tempDir(t);
   const long = 'S'.repeat(32768);
-  const result = await parseRawFile(writeCsv(dir, 'text.csv', [
+  const result = await parseRawFile(writeCsv(dir, 'text-100001.csv', [
     RAW_HEADER_LINE,
     `1,${long},SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM`,
     '2,测试店铺,SELLER\uFFFE001,ST002,SH001,100,Tester,Sep  5 2026  5:32AM',
@@ -856,9 +920,26 @@ test('文本要能原样存进 Excel：超过单元格字符上限、含 Excel �
   ]);
 
   // 文件名会写进关联表的 File Name 列：存不进 Excel 的文件名在导入时就拒绝。
-  const good = writeCsv(dir, 'good.csv', [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']);
-  const badName = await parseRawFile(good, { fileName: 'PS\uFFFF.csv' });
+  const good = writeCsv(dir, 'good-100001.csv', [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM']);
+  const badName = await parseRawFile(good, { fileName: 'PS\uFFFF-123456.csv' });
   assert.equal(badName.ok, false);
   assert.match(badName.message, /^文件名 含 Excel 无法保存的字符，请改名后再导入$/);
-  assert.equal((await parseRawFile(good, { fileName: 'PS_x0041_.csv' })).ok, true);
+  assert.equal((await parseRawFile(good, { fileName: 'PS_x0041_123456.csv' })).ok, true);
+});
+
+test('原始表的文件名去掉扩展名后须以 6 位数字结尾（Ref 取这 6 位），不合规的在读内容之前就拒绝', async (t) => {
+  const dir = tempDir(t);
+  const lines = [RAW_HEADER_LINE, '1,测试店铺,SELLER001,ST001,SH001,100,Tester,Sep  5 2026  5:32AM'];
+  const hint = ['Ref 取文件名的后 6 位数字，请改名（如 PS-123456.csv）后再导入'];
+  // 改过名的副本（PS-123456 (1).csv）不猜原来的号。
+  for (const name of ['PS.csv', 'PS-12345.csv', 'PS-123456 (1).csv', 'PS-12345a.csv']) {
+    const result = await parseRawFile(writeCsv(dir, name, lines));
+    assert.deepEqual(result, { ok: false, message: `文件名不以 6 位数字结尾（不含扩展名）：${name}`, detailLines: hint }, name);
+  }
+  const xlsx = await parseRawFile(writeXlsx(dir, 'Inbound.xlsx', [RAW_HEADER_ROW, rawRow()]));
+  assert.equal(xlsx.message, '文件名不以 6 位数字结尾（不含扩展名）：Inbound.xlsx');
+  // 名字不合规时不往下读：空文件也报文件名，不报“文件为空”。
+  const empty = path.join(dir, 'empty.csv');
+  fs.writeFileSync(empty, '');
+  assert.equal((await parseRawFile(empty)).message, '文件名不以 6 位数字结尾（不含扩展名）：empty.csv');
 });

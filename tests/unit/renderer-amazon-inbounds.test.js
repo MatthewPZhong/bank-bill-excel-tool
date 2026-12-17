@@ -123,10 +123,24 @@ test('preload 的 17 个方法与主进程 channel 一一对应，渲染层不�
   const registered = [...main.matchAll(/(?:supportIpcHandle|ipcMain\.handle)\('(amazonInbounds:[^']+)'/g)].map((match) => match[1]);
   assert.deepEqual(registered.sort(), [...SUPPORT_CHANNELS, ...PLAIN_CHANNELS].sort());
 
-  // 选文件与另存为都由主进程弹系统对话框，四个入口不接收渲染层参数。
-  for (const method of ['prepareImport', 'exportResult', 'prepareLinkImport', 'getState']) {
+  // 选文件与另存为都由主进程弹系统对话框，三个入口不接收渲染层参数。
+  for (const method of ['prepareImport', 'exportResult', 'getState']) {
     assert.match(preload, new RegExp(`\\n\\s{4}${method}: \\(\\) => ipcRenderer\\.invoke\\(`), `${method} 不应带参数`);
   }
+  // v3.2.32：回导关联表带上数据管理里选的日期（替换范围），主进程只取 date，文件路径仍由系统对话框给出。
+  assert.match(preload, /\n\s{4}prepareLinkImport: \(payload\) => ipcRenderer\.invoke\('amazonInbounds:data:link-import:prepare', payload\)/);
+  const linkPrepare = main.slice(
+    main.indexOf("ipcMain.handle('amazonInbounds:data:link-import:prepare'"),
+    main.indexOf("ipcMain.handle('amazonInbounds:data:link-import:discard'")
+  );
+  // 日期原样交给服务校验：不是字符串的值不能在这里变成空串（那就成了整表替换）。
+  assert.match(linkPrepare, /const date = payload \? payload\.date : undefined;/);
+  assert.match(linkPrepare, /service\.prepareLinkImport\(\{ filePath, date \}\)/);
+  assert.doesNotMatch(linkPrepare, /payload\.filePath|payload && payload\.filePath/);
+  // 数据管理【导出】只传栏目与日期，不再有日期区间。
+  const dataExport = main.slice(main.indexOf("supportIpcHandle('amazonInbounds:data:export'"), main.indexOf("ipcMain.handle('amazonInbounds:data:link-import:prepare'"));
+  assert.match(dataExport, /section: payload && payload\.section,\s*date: payload && payload\.date/);
+  assert.doesNotMatch(dataExport, /startDate|endDate/);
   assert.match(main, /showImportOpenDialog\('amazon-inbounds', \{[\s\S]*?properties: \['openFile', 'multiSelections'\]/);
   assert.match(main, /showImportOpenDialog\('amazon-inbounds', \{[\s\S]*?extensions: \['csv', 'xlsx'\]/);
 });
