@@ -1,5 +1,21 @@
 # 版本功能变更清单
 
+## v3.2.31（2026-12-16）
+
+本轮包含 1 个分支，以 `v3.2.30` 标签（`b201c6ae`）为基线，`--no-ff` 合入：`feat/statement-account-table`（`ddaedc5f` → `81d8f146`）。规则见 [spec](../changes/v3.2.31/feat/statement-account-table/spec.md)，实现见 [techdoc](../changes/v3.2.31/feat/statement-account-table/techdoc.md)。
+
+- **账户来源**（spec §3.1、techdoc T2）：MerchantId 内部标记 `__FIXED__:__MULTI_BIG_ACCOUNT__` 不变，选项文字改为「取清结算系统银行账户信息表」；`AppDatabase.getTemplateBigAccounts` 对这类模板返回 `bank_account_rows` 里该渠道（含共用地区）正常且参与对账的账户；`template_big_accounts` 原数据保留、不参与生成。没有可用账户报 `STATEMENT_ACCOUNT_TABLE_UNAVAILABLE`，Billflow 的 D 类任务同样核对。
+- **按 ID + 币种取账号**（§3.3、T3、T4）：`account_mappings`、`statement_channel_account_mappings` 加列 `bill_currency` 并重建唯一键（幂等，重建前备份主库）；`byCurrency` 换号、拆分与合并按子行币种；识别 / 选择大账号之前 `assertSourceRowAccounts`、生成前 `assertRowAccounts` 两次核对，错误码 `ROW_CURRENCY_NOT_MAINTAINED`、`ROW_ACCOUNT_MERGE_UNRESOLVED`。账号取自账单列的条目带 `accountFromSource`，不进确认页。
+- **不同地区共用该模板**（§3.2、T5、T6）：`templates`、`statement_channels` 加列 `shared_locations_json`；生成分组按账户的开户地拆成各地区的输出身份，余额归属、文件名、所在地、明细+余额账单核对都按地区；`displayName` 只用于显示。
+- **余额导入不限渠道**（§3.5、T6）：按银行名 + 开户地找归属，账户表与已有余额核对归属，多份余额文件用 `createStatementOutputJournal` 整体还原。
+- **Billflow 分渠道交付**（§3.4、T7）：设置键 `automation_split_channels`、账本字段 `deliveryMode`、回执 `files[].channel`；默认不启用。余额属于没有勾选的地区时报 `AUTOMATION_BALANCE_LOCATION_NOT_SHARED`。对接说明见 `docs/BILLFLOW_INTEGRATION.md`。
+- **模板包 v17**（§3.6、T8）：`sharedLocations` 与映射行 `billCurrency`，没有用到时写原来的版本。
+- **测试**：新增真实应用的集成脚本 `statement-account-table` 与账户来源、生成前核对、地区拆分、分渠道交付、模板包共用地区等单测。
+
+审查：功能分支 4 轮 Codex 审查，P1 依次为 6、6、3、3 条，P2 依次为 9、7、6、6 条，P3 共 3 条，除下面三条外全部修复；第 4 轮的修复没有再经 Codex 复审。未修的登记 B315、B316、B317。
+
+已知限制与顺延：见 `changes/v3.2.31/release.md`「遗留项处置」。
+
 ## v3.2.30（2026-12-15）
 
 本轮包含 4 个分支，均以 `v3.2.29` 标签（`a855b3a1`）为基线，依次 `--no-ff` 合入：`feat/biz-op-check`（`88bf4278` → `45fc28fd`）、`fix/big-account-exact-match`（`8085a490` → `97509407`）、`fix/vcc-finop-feedback`（`0a238be9` → `4fc20a10`）、`feat/statement-filename-account-row-currency`（`c704012d` → `22a0d955`；分支随后的 `20a52cc4` → `65c0e642`）。
