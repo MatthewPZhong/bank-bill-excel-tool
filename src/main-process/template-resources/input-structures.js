@@ -58,7 +58,7 @@ const {
 const { REFUND_ORDER_REQUIRED_COLUMNS } = require('../../constants/refund-backfill-fields');
 const { CHANNEL_HEADER: BANK_ACCOUNT_CHANNEL_HEADER } = require('../bank-accounts/constants');
 
-// 平盘链接原始表：流式读取第 1 行表头（openPositionWorkbook + readPhysicalHeader，v3.2.25 及之前平盘导入的读法）。按需加载。
+// 清结算银行账户表：流式读取第 1 行表头（openPositionWorkbook + readPhysicalHeader，v3.2.25 及之前平盘导入的读法，账户管理导入沿用）。按需加载。
 async function positionRuntimeHeaders(filePath) {
   const {
     openPositionWorkbook,
@@ -292,10 +292,6 @@ const INPUT_STRUCTURES = Object.freeze({
   // 退款订单导入按 SheetJS 读取（main.js readLinkedRowsAsObjects），外汇交割表强制走数组路径：都不经流式入库
   'refund-order': linkedTable(ZHONGTAI_REFUND_ORDER_SIGNATURE, REFUND_ORDER_REQUIRED_COLUMNS, { streaming: false }),
   'fx-delivery': linkedTable(FX_DELIVERY_SIGNATURE, FX_DELIVERY_REQUIRED, { headerRow: 2, allowBlank: true, streaming: false }),
-  'position-payment-full': positionSource(SOURCE_TYPES.TEST_PAYMENT),
-  'position-gateway-raw-in': positionSource(SOURCE_TYPES.GATEWAY_INBOUND),
-  'position-gateway-raw-out': positionSource(SOURCE_TYPES.GATEWAY_OUTBOUND),
-  'position-transfer-orders': positionSource(SOURCE_TYPES.FUND_TRANSFER),
   // 设置 → 账户管理按「银行/通道简称」筛选渠道，该列与平盘读取的必用列一起视为必用列（平盘自身的读取口径不变）。
   'position-bank-accounts': positionSource(SOURCE_TYPES.BANK_ACCOUNT, { extraRequired: [BANK_ACCOUNT_CHANNEL_HEADER] }),
   'doc-recon-unbalanced': Object.freeze({

@@ -30,9 +30,9 @@ const panel = extractPanel();
 
 const BUTTONS = [
   ['positionReconciliationRunBtn', '开始运行'],
-  ['positionReconciliationTableManagerBtn', '对账数据管理'],
-  ['positionReconciliationLinkedTableManagerBtn', '链接表管理'],
-  ['positionReconciliationConfigBtn', '对账配置管理'],
+  ['positionReconciliationTableManagerBtn', '导入文件'],
+  ['positionReconciliationLinkedTableManagerBtn', '导出文件'],
+  ['positionReconciliationConfigBtn', '配置/数据管理'],
   ['positionReconciliationExportBtn', '结果确认']
 ];
 
@@ -97,9 +97,9 @@ test.describe('平盘对账数据处理：前端主面板占位（v3.2.26 后端
   test('五个按钮文本和原槽位结构固定，页面不显示场景标签', () => {
     for (const [id, label] of [
       ['positionReconciliationRunBtn', '开始运行'],
-      ['positionReconciliationTableManagerBtn', '对账数据管理'],
-      ['positionReconciliationLinkedTableManagerBtn', '链接表管理'],
-      ['positionReconciliationConfigBtn', '对账配置管理'],
+      ['positionReconciliationTableManagerBtn', '导入文件'],
+      ['positionReconciliationLinkedTableManagerBtn', '导出文件'],
+      ['positionReconciliationConfigBtn', '配置/数据管理'],
       ['positionReconciliationExportBtn', '结果确认']
     ]) {
       assert.match(panel, new RegExp(`id="${id}"[^>]*>${label}<\\/button>`));

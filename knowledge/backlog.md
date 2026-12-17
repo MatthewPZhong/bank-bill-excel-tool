@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B319（P4 · 顺延）旧平盘专用模板的用户版本文件留在数据目录，平盘重做时决定是否清理
+
+- **来源**：v3.2.32 `feat/position-redo-ui-templates`（`changes/v3.2.32/feat/position-redo-ui-templates/spec.md` I1）；编号跳过 B318（同日 `amazon-inbounds-daily-batch` 分支已用）
+- **影响**：v3.2.32 删掉 9 个旧平盘专用模板（`position-bank`、`position-payment-full`、`position-gateway-raw-in/out`、`position-transfer-orders` 与 4 张链接表）。用户以前导入过的版本，库里的版本 / 当前指针 / 变更记录与 `{userData}/template-resources/<旧id>/` 下的文件都保留，不读、不显示，只占少量磁盘；回退 v3.2.31 仍能看到
+- **关闭条件**：平盘重做定下新模板后，决定是否随某次启动清理这些旧 id 的记录和文件（清理须确认不再支持回退到 v3.2.31 及以前）；或确认长期保留并移到「已废弃」
+- **目标版本**：未定（平盘重做时）
+
 ### B317（P2 · 已知问题）模板包：包里两个模板（或渠道）互换共用地区时两个都跳过
 
 - **来源**：v3.2.31 `feat/statement-account-table` Codex 审查第 3 轮 P2
@@ -390,7 +397,8 @@
 ### B267（P3 · 已知问题）8 个集成脚本的资源检查读真实的系统空闲内存，本机内存紧张时会失败
 
 - **来源**：2026-12-13 处理 B246 时（分支 `fix/flaky-release-tests`）：本机模拟空闲内存只剩 16 MiB 逐个运行，`toolbox-csv-admission`、`toolbox-rows-csv-admission`、`toolbox-biff8-admission`、`toolbox-csv-streaming`、`toolbox-split-csv-scope`、`toolbox-split-read-compatibility`、`publication-memory-compatibility`、`production-memory-qualification` 都失败，正常内存下都通过
-- **影响**：与 B246 同因（`os.freemem()` 低于安全余量即按生产的内存保护停止）。集成脚本串行运行，负载低于全量单测，目前没有因此失败的记录；一旦出现，`release-check` 会随之失败、需人工判断后重跑
+- **影响**：与 B246 同因（`os.freemem()` 低于安全余量即按生产的内存保护停止）。集成脚本串行运行，负载低于全量单测；一旦出现，`release-check` 会随之失败、需人工判断后重跑
+- **已出现**：2026-12-17 `feat/position-redo-ui-templates` 第二次 `release-check` 中 `toolbox-csv-admission` 失败一次（「同一 90 万行 CSV 的字段值随元数据预取…」的元数据读取返回 `failed`）；同一份改动第一次 `release-check` 通过，随后单独重跑两次均 18/18 通过
 - **关闭条件**：先逐个确认脚本是否有意验证真实内存，其余改用 `tests/helpers/controlled-free-memory.js`，改后在模拟低内存下通过
 - **目标版本**：未定
 

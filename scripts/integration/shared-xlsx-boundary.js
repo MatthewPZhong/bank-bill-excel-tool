@@ -19,7 +19,8 @@ const {
   openPositionWorkbook, readPhysicalHeader
 } = require('../../src/main-process/template-resources/xlsx-header-reader');
 const { BANK_STATEMENT_FIELDS } = require('../../src/constants/bank-statement-fields');
-const { BANK_SHEET_NAME } = require('../../src/main-process/template-resources/position-structures');
+// 平盘结果模板随 v3.2.32 删除，这里只借用银行对账单的工作表名。
+const BANK_SHEET_NAME = '渠道对账单';
 const { openWorkbookSheets, streamDetailRows } = require('../../src/backend/vcc-financial-op/workbook-reader');
 const { SOURCE_TYPES, PENDING_HEADERS } = require('../../src/backend/vcc-financial-op/definitions');
 const { openRichWorkbook } = require('../../src/backend/xlsx/rich-workbook');
