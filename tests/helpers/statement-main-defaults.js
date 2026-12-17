@@ -16,6 +16,7 @@ function statementMainDefaults(functionSource) {
     },
     entriesShareLocations: () => false,
     assertRowCurrenciesFromContent: () => {},
+    assertSourceRowAccounts: () => {},
     statementAccountCheck: () => ({ describeUnavailableAccounts: () => null }),
     splitGenerationGroupByLocation: (group) => [group],
     withGenerationGroupOutputName: (templateConfig) => templateConfig,
@@ -40,7 +41,7 @@ function withStatementMainDefaults(name, names, values, functionSource) {
 const MAIN_FUNCTIONS = [
   'entriesShareLocations', 'addCurrencyMappedBigAccounts', 'readCurrencyAccountMapping', 'writeAssignedMerchantId', 'withoutOverriddenAccountFlags',
   'withGenerationGroupOutputName', 'splitGenerationGroupByLocation', 'createLocationOutputNameResolver', 'createStatementAccountUnavailableResult',
-  'statementAccountCheck', 'assertRowCurrenciesFromContent', 'createRowCurrencyNotMaintainedError',
+  'statementAccountCheck', 'assertRowCurrenciesFromContent', 'assertSourceRowAccounts', 'createRowCurrencyNotMaintainedError',
   'maskAccountsIgnoringSpacesForLog', 'maskAccountLikeTextForLog', 'readTemplateAccountValuesForLog'
 ];
 

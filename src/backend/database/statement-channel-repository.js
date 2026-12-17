@@ -709,7 +709,8 @@ function deleteChannel(db, channelId) {
       channel,
       releasedTemplates: templates,
       conflictCount,
-      droppedSharedLocations: keepsSharedLocations ? [] : channelSharedLocations
+      droppedSharedLocations: keepsSharedLocations ? [] : channelSharedLocations,
+      keptSharedLocations: keepsSharedLocations ? channelSharedLocations : []
     };
   });
 }

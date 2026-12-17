@@ -16,6 +16,7 @@ const ROW_ACCOUNT_PROBLEM_LABELS = Object.freeze({
     ? `网银账单账户号「${account}」的币种「${currency}」没有在账户映射里维护`
     : `网银账单账户号「${account}」的交易币种为空，账户映射里没有币种留空的行`),
   unassigned: () => '没有分配大账号',
+  'source-account-blank': () => '账单里没有账户号，模板的 MerchantId 取自账单列，无法确定清结算账号',
   'currency-blank': ({ account }) => `账号「${account}」的交易币种为空`,
   'account-not-found': ({ account }) => `账号「${account}」不在清结算系统银行账户信息表里`,
   'currency-not-found': ({ account, currency }) => `账号「${account}」在银行账户信息表里没有币种「${currency}」`,
@@ -129,6 +130,48 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
     ]);
   }
 
+  // 识别 / 选择大账号之前核对账单自带的账号（v3.2.31，Codex 审查第 2 轮）⚠️ 资金口径：
+  //   - 账单里读出的网银账单账户号（含「拆分/合并明细账单」的拆分行）没有维护该行币种：选定的大账号会改写整份文件，这类交易
+  //     随之记到别的账号，所以在识别文件名、自动注入与确认页之前整批拦下；
+  //   - requireSourceAccount（候选大账号多于一个）：账号取自账单列的条目不进确认页，账号为空的交易没有地方再补。
+  //   只看会进入明细的行，口径同 assertRowAccounts
+  function assertSourceRowAccounts(fileEntries = [], { requireSourceAccount = false } = {}) {
+    const groups = new Map();
+    const maskValues = new Set();
+    const isZeroOrBlank = (value) => normalizeCell(value) === '' || parseNumericValue(value) === 0;
+    (Array.isArray(fileEntries) ? fileEntries : []).forEach((entry) => {
+      if (!entry || !Array.isArray(entry.detailRows)) return;
+      const rowMetas = Array.isArray(entry.detailRows.rowMetas) ? entry.detailRows.rowMetas : [];
+      const requiresAccount = requireSourceAccount && entry.accountFromSource === true;
+      if (!requiresAccount && !rowMetas.some((meta) => meta && meta.unmappedAccount)) return;
+      const header = Array.isArray(entry.detailRows[0]) ? entry.detailRows[0] : [];
+      const merchantIdIndex = header.indexOf('MerchantId');
+      const creditIndex = header.indexOf('Credit Amount');
+      const debitIndex = header.indexOf('Debit Amount');
+      if (merchantIdIndex < 0) return;
+      entry.detailRows.slice(1).forEach((row, index) => {
+        if (!Array.isArray(row) || normalizeCell(row[merchantIdIndex])) return;
+        if (creditIndex >= 0 && debitIndex >= 0 && isZeroOrBlank(row[creditIndex]) && isZeroOrBlank(row[debitIndex])) return;
+        const meta = rowMetas[index];
+        const unmapped = meta && meta.unmappedAccount;
+        if (!unmapped && !requiresAccount) return;
+        const finding = unmapped
+          ? { problem: 'unmapped', account: normalizeCell(unmapped.bankId), currency: normalizeCell(unmapped.currency) }
+          : { problem: 'source-account-blank', account: '', currency: '' };
+        if (finding.account) maskValues.add(finding.account);
+        const key = JSON.stringify([entry.filePath || '', finding.problem, finding.account, finding.currency]);
+        if (!groups.has(key)) {
+          // 文件名里常带原始银行账号：落盘的明细按该模板的已知账号脱敏
+          const template = Number(entry.matchedTemplateId || 0) > 0 ? database.getTemplate(Number(entry.matchedTemplateId)) : null;
+          if (template) readTemplateAccountValues(template).forEach((value) => maskValues.add(value));
+          groups.set(key, { fileName: path.basename(entry.filePath || ''), ...finding, rowNumbers: [] });
+        }
+        groups.get(key).rowNumbers.push(Number(meta && meta.sourceRowNumber) || index + 2);
+      });
+    });
+    if (groups.size) throw createRowAccountError(Array.from(groups.values()), Array.from(maskValues));
+  }
+
   // 生成前核对的整批阻断。groups：[{ fileName, problem, account, currency, channels, rowNumbers }]（fileName 为空 = 按记下的明细
   //   重新生成，没有源文件）。多个生成组的分组在 generateMultiTemplateGroupFiles 汇总后再构造一次，错误对象带
   //   rowCurrencyGroups 与 logMaskValues 供汇总
@@ -173,7 +216,7 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
     return lines.length ? Array.from(new Set(lines)) : null;
   }
 
-  return { assertRowAccounts, createRowAccountError, describeUnavailableAccounts };
+  return { assertRowAccounts, assertSourceRowAccounts, createRowAccountError, describeUnavailableAccounts };
 }
 
 // 账号 + 币种定不出地区的原因（resolveStatementAccountLocation 的结果不是 ok 时）

@@ -84,11 +84,12 @@ function parent() {
     database.init();
     const map = (templateField, mappedField) => ({ templateField, mappedField, mappedFields: [mappedField] });
     const templateId = database.upsertTemplate({ name: 'ZXC-US', sourceFileName: 'ZXC.xlsx', headers: HEADERS }).id;
-    database.saveMappings(templateId, [
-      map('BillDate', 'Booking Date'), map('MerchantId', '__FIXED__:__MULTI_BIG_ACCOUNT__'), map('Currency', 'Currency'),
+    // 新模板的映射经界面同一接口保存（见 ops 的 saveMappings）：选「取清结算系统银行账户信息表」时不要求维护过大账号
+    const zxcMappings = [
+      map('BillDate', 'Booking Date'), map('MerchantId', '取清结算系统银行账户信息表'), map('Currency', 'Currency'),
       map('Credit Amount', 'Credit'), map('Debit Amount', 'Debit'), map('Balance', '通过发生额计算'),
       map('优先识读文件名/sheet名', '是'), map('币种取自账单内容', '是')
-    ], [], [], undefined, null, { sharedLocations: ['EU', 'AU'] });
+    ];
     database.saveAccountMappings(templateId, [
       { bankAccountId: BANK_ID, billCurrency: 'USD', clearingAccountId: ACCOUNTS.US },
       { bankAccountId: BANK_ID, billCurrency: 'EUR', clearingAccountId: ACCOUNTS.EU },
@@ -161,6 +162,8 @@ function parent() {
     const rtyPlain = writeXlsx(path.join(sources, 'RTY-plain.xlsx'), [RTY_HEADERS, ['2026-12-02', 'USD', 7, '']]);
     const rtyColumn = writeXlsx(path.join(sources, 'RTY-column.xlsx'), [RTY_COLUMN_HEADERS, ['2026-12-02', 'R-PORTAL', 'USD', 9, '']]);
 
+    const rtyColumnBlank = writeXlsx(path.join(sources, 'RTY-column-blank.xlsx'), [RTY_COLUMN_HEADERS, ['2026-12-03', 'R-PORTAL', 'USD', 9, ''], ['2026-12-03', '', 'USD', 8, '']]);
+
     // ===== Billflow 任务 =====
     const stageTask = (folder, { billType, date, file = null }) => {
       const directory = path.join(exchange, 'inbox', folder);
@@ -192,6 +195,9 @@ function parent() {
     const ready = (folder) => ({ op: 'deliver', folder });
 
     const ops = [
+      { op: 'call', id: 'saveMappings', api: 'templates.saveMappings', args: [{
+        templateId, mappings: zxcMappings, bigAccounts: [], fixedAssignments: [], dateFormat: 'auto', sharedLocations: ['EU', 'AU']
+      }] },
       // 账户表没有导入：拦下
       { op: 'import', id: 'withoutTable', file: mixed, templateId: '__FILENAME_MAPPING__' },
       { op: 'call', id: 'templates', api: 'templates.list', args: [] },
@@ -227,6 +233,9 @@ function parent() {
       }] },
       { op: 'tree', id: 'afterMixedSources' },
       { op: 'import', id: 'columnOnly', file: rtyColumn, templateId: '__FILENAME_MAPPING__' },
+      // 账号取自账单列的文件有交易没有账号：不进确认页，没有地方再补，拦下
+      { op: 'import', id: 'columnBlank', files: [rtyColumnBlank, rtyPlain], templateId: '__FILENAME_MAPPING__' },
+      { op: 'call', id: 'qweMappings', api: 'templates.getMappings', args: [columnTemplateId] },
       { op: 'call', id: 'zxcMappings', api: 'templates.getMappings', args: [templateId] },
       { op: 'call', id: 'rtyMappings', api: 'templates.getMappings', args: [rtyTemplateId] },
       // Billflow：默认合并交付
@@ -259,6 +268,7 @@ function parent() {
     const readResult = (directory) => JSON.parse(fs.readFileSync(path.join(directory, 'result.json'), 'utf8'));
 
     // ===== 拦下的情况 =====
+    equal(state.saveMappings.status, 'success', `新模板选「取清结算系统银行账户信息表」可以保存 ${state.saveMappings.message || ''}`);
     equal([state.withoutTable.status, state.withoutTable.errorCode], ['error', 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE'], '账户表没有导入：拦下');
     check(/账户管理.*【导入银行账户信息】/.test(JSON.stringify(state.withoutTable)), '提示去「设置 → 账户管理」导入', state.withoutTable);
     const noTable = readResult(outbox(tasks.noTable));
@@ -320,7 +330,12 @@ function parent() {
     ], '账号取自账单列的文件保留账单（经账户映射）的账号，不被所选账号覆盖');
     check(state.columnOnly.status !== 'select-big-account', '全部文件的账号都取自账单列：不进确认页', state.columnOnly);
 
+    equal([state.columnBlank.status, state.columnBlank.errorCode], ['error', 'ROW_CURRENCY_NOT_MAINTAINED'], '账号取自账单列的文件有交易没有账号：整批不生成');
+    check(/RTY-column-blank\.xlsx」账单里没有账户号.*第 3 行/.test(JSON.stringify(state.columnBlank.detailLines)), '列出文件与行号', state.columnBlank);
+
     // ===== 余额附加值的账号候选 =====
+    equal(state.qweMappings.balanceAccounts.map((item) => item.merchantId).sort(), [ACCOUNTS.Q_US, ACCOUNTS.Q_HK].sort(),
+      '账号取自账单列的共用模板：余额附加值按账户表列出各地区的账号');
     equal([state.zxcMappings.bigAccounts.some((item) => item.merchantId === BANK_ID), state.zxcMappings.balanceAccounts.map((item) => item.merchantId).sort()],
       [true, [ACCOUNTS.US, ACCOUNTS.US2, ACCOUNTS.EU, ACCOUNTS.AU].sort()], '余额附加值只列清结算账号，不含网银账单账户号');
     check(state.rtyMappings.balanceAccounts.some((item) => item.merchantId === ACCOUNTS.R_OWN)

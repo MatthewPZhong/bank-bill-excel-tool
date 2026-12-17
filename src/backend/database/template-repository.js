@@ -183,7 +183,8 @@ function getTemplatesByBankName(db, bankName) {
 
 // templateType（v3.2.24 模板包导入）：覆盖已有模板时在同一事务内一并写入模板类型（不属于渠道时按明细账单），表头与映射
 //   被替换后不会留着旧类型（如明细模板覆盖余额模板后中途退出，留下新明细映射、旧余额类型）。不传时不改类型。
-function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType }) {
+// sharedLocationsChecked：模板包导入已按包内全部条目的最终归属核对过共用地区（本机的旧归属随后一并改写），不再按当前的库核对
+function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType, sharedLocationsChecked = false }) {
   const normalizedTemplateKey = normalizeText(templateKey) || randomUUID();
   const now = new Date().toISOString();
   const existingByKey = normalizeText(templateKey)
@@ -227,7 +228,7 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
   }
 
   // v3.2.31：名称的「银行-地区」已被别的模板 / 渠道共用时不能新建
-  assertNoSharedLocationConflict(db, { ownerType: 'template', name });
+  if (!sharedLocationsChecked) assertNoSharedLocationConflict(db, { ownerType: 'template', name });
   const result = db
     .prepare(`
       INSERT INTO templates (template_key, name, source_file_name, headers_json, created_at, updated_at)

@@ -32,3 +32,12 @@ test('本机共用了其他地区的普通模板被包归入没有共用地区�
   assert.match(older.check(templates[1]).join(''), /「ZXC-US-2」共用了 EU/);
   assert.deepEqual(plan([{ name: 'ZXC-US', sharedLocations: ['EU'] }]).check(templates[1]), []);
 });
+
+test('本机子模板所属渠道共用了其他地区，旧包把它归入另一个渠道：不导入；新渠道写明共用地区时以包为准', () => {
+  const templates = [{ name: 'child', channelName: 'ZXC-GB' }];
+  const plan = (channels) => createBundleSharedLocationPlan({
+    owners: [owner('channel', 3, 'ZXC-US', ['EU'])], templates, channels, findTemplate: () => ({ id: 9, name: 'child', channelName: 'ZXC-US' })
+  });
+  assert.match(plan([{ name: 'ZXC-GB' }]).check(templates[0]).join(''), /渠道「ZXC-US」共用了 EU/);
+  assert.deepEqual(plan([{ name: 'ZXC-GB', sharedLocations: [] }]).check(templates[0]), []);
+});

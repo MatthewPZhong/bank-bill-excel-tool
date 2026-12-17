@@ -19,7 +19,7 @@ const {
   writeBalanceSeedRecords
 } = require('../../backend/balance-seed-store');
 const { readBalanceAdjustmentsStrict } = require('../../backend/balance-adjustment-store');
-const { readOwnerSeedRecords } = require('../balance-seed-management');
+const { readOwnerSeedRecords, seedFileIdentity } = require('../balance-seed-management');
 const {
   BALANCE_CHECK_STATUS,
   consolidateBalanceStatementRows,
@@ -359,11 +359,15 @@ function readDetailTransactions(filePath) {
   const dateIndex = indexOf('BillDate');
   const merchantIndex = indexOf('MerchantId');
   const currencyIndex = indexOf('Currency');
+  const channelIndex = indexOf('Channel');
   if (dateIndex < 0) throw new AutomationTaskError('AUTOMATION_DETAIL_UNREADABLE', '明细账单里没有 BillDate 列，无法核对交易日期');
   return rows.slice(1).map((row, index) => {
     const cells = Array.isArray(row) ? row : [];
+    const bankName = channelIndex < 0 ? '' : normalizeCell(cells[channelIndex]);
     return {
       rowNumber: index + 2,
+      // 明细的 Channel 列是银行渠道名，同一银行的余额在同一份文件里：不同银行可以有同号同币种的账户，按它分开
+      fileIdentity: bankName ? seedFileIdentity(bankName) : '',
       billDate: normalizeCell(cells[dateIndex]) === '' ? '' : dateLabelOf(cells[dateIndex]),
       merchantId: merchantIndex < 0 ? '' : normalizeCell(cells[merchantIndex]),
       currency: currencyIndex < 0 ? '' : normalizeCell(cells[currencyIndex])
@@ -527,7 +531,7 @@ function createStatementPipeline({
   function removeTaskCarryForwards({ scope, request, marksBefore, journal, transactions = [] }) {
     const firstTransactionDate = new Map();
     transactions.forEach((row) => {
-      const key = JSON.stringify([row.merchantId, row.currency]);
+      const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency]);
       if (!firstTransactionDate.has(key) || row.billDate < firstTransactionDate.get(key)) firstTransactionDate.set(key, row.billDate);
     });
     const visible = new Set();
@@ -538,7 +542,9 @@ function createStatementPipeline({
       });
     }
     const staleAfterTransaction = (file, record) => {
-      const first = firstTransactionDate.get(JSON.stringify([record.merchantId, record.currency]));
+      // 明细没有 Channel 列时不分银行
+      const first = [file.fileIdentity, ''].map((identity) => firstTransactionDate.get(JSON.stringify([identity, record.merchantId, record.currency])))
+        .filter(Boolean).sort()[0];
       return Boolean(first) && record.billDate > first && visible.has(seedKeyOf(file.fileIdentity, record));
     };
     // 删掉的、任务开始前就有的结转记录：重新结转没有把它补回来时要放回去（见 restoreUnreplacedCarryForwards）
@@ -617,12 +623,13 @@ function createStatementPipeline({
     scopeSeedFiles(scope).forEach((file) => {
       readBalanceSeedRecordsStrict(storageRoot(), file.bankName).forEach((record) => {
         if (record.carryForward === true || marksBefore.has(seedMarkOf(file.fileIdentity, record))) return;
-        generated.add(JSON.stringify([record.merchantId, record.currency, record.billDate]));
+        // 不同银行可以有同号同币种的账户：另一家银行新生成的余额不能证明本银行的已生成
+        [file.fileIdentity, ''].forEach((identity) => generated.add(JSON.stringify([identity, record.merchantId, record.currency, record.billDate])));
       });
     });
     const missing = new Map();
     transactions.forEach((row) => {
-      const key = JSON.stringify([row.merchantId, row.currency, row.billDate]);
+      const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency, row.billDate]);
       if (!generated.has(key) && !missing.has(key)) missing.set(key, row);
     });
     if (!missing.size) return;
@@ -1089,9 +1096,10 @@ function createStatementPipeline({
       // 银行余额账单里计为一致或首次补入的余额都要在交付的余额账单里：核对按整份余额文件找记录，交付按渠道归属取记录，
       //   同一份余额文件里属于范围外渠道的记录会被核对到、却不会交付——不能回“已核对”而产物里没有这个账号
       if (acceptedBalances.length) {
-        const delivered = new Set(balance.rows.map((row) => JSON.stringify([row.merchantId, row.currency, row.billDate])));
+        const deliveredKey = (bankName, item) => JSON.stringify([seedFileIdentity(bankName), item.merchantId, item.currency, item.billDate]);
+        const delivered = new Set(balance.rows.map((row) => deliveredKey(row.bankName, row)));
         const undelivered = acceptedBalances.filter((result) => (
-          !delivered.has(JSON.stringify([result.merchantId, result.currency, result.billDate]))
+          !delivered.has(deliveredKey(splitTemplateName(result.ownerName).bankName, result))
         ));
         if (undelivered.length) {
           throw new AutomationTaskError(
@@ -1195,14 +1203,15 @@ function createStatementPipeline({
       if (transactions) {
         const firstTransactionDate = new Map();
         transactions.forEach((row) => {
-          const key = JSON.stringify([row.merchantId, row.currency]);
+          const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency]);
           if (!firstTransactionDate.has(key) || row.billDate < firstTransactionDate.get(key)) firstTransactionDate.set(key, row.billDate);
         });
         const untouched = new Set();
         after.byKey.forEach((records, key) => {
           const fileIdentity = JSON.parse(key)[0];
           records.forEach((record) => {
-            const accountKey = JSON.stringify([record.merchantId, record.currency]);
+            const accountKey = [fileIdentity, ''].map((identity) => JSON.stringify([identity, record.merchantId, record.currency]))
+              .find((item) => firstTransactionDate.has(item));
             const first = firstTransactionDate.get(accountKey);
             if (first && record.billDate > first && record.billDate <= request.endDate
               && before.marks.has(seedMarkOf(fileIdentity, record))) untouched.add(accountKey);

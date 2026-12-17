@@ -672,6 +672,33 @@ async function verifySharedLocations(dir) {
     fs.writeFileSync(target, JSON.stringify(bundle), 'utf8');
     return target;
   };
+  const conflictOnly = rewrite(channel, 'shared-conflict-currency', (bundle) => {
+    bundle.channels[0].accountMappings = [];
+    bundle.channels[0].accountMappingConflicts = [{ bankAccountId: '88001', candidates: [
+      { clearingAccountId: '7001', noCurrency: false, currency: '', sourceTemplateNames: ['甲'] },
+      { clearingAccountId: '', noCurrency: false, currency: '', sourceTemplateNames: ['乙'], rows: byCurrency }
+    ] }];
+  });
+  const channelsBefore = pending.database.listStatementChannels().length;
+  assertEq([(await pending.handlers.importBundle(conflictOnly)).status, pending.handlers.lastErrorCode(), pending.database.listStatementChannels().length],
+    ['error', 'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE', channelsBefore], '⑧ 映射表未升级：按币种的映射只在冲突候选里时同样整包拒绝');
+  // MerchantId 取银行账户信息表的模板可以没有原来维护的大账号
+  const withoutBigAccounts = openTarget('shared-without-big-accounts');
+  assertEq((await withoutBigAccounts.handlers.importBundle(rewrite(ordinary, 'shared-no-big-accounts', (bundle) => { bundle.templates[0].bigAccounts = []; }))).message,
+    '模板文件导入成功：新增1，更新0，跳过0', '⑧ 取银行账户信息表的模板没有维护过大账号：照常导入');
+  // 一个归属让出 EU、同包里另有独立的 ZXC-EU：不论谁在前都导入，不留下一半
+  for (const [order, reversed] of [['让出的在前', false], ['独立的在前', true]]) {
+    const released = openTarget(`shared-released-${reversed}`);
+    await released.handlers.importBundle(ordinary);
+    const result = await released.handlers.importBundle(rewrite(ordinary, `shared-release-${reversed}`, (bundle) => {
+      const [entry] = bundle.templates;
+      entry.sharedLocations = ['AU'];
+      const separate = { ...entry, name: 'ZXC-EU', templateKey: 'independent-eu', headers: [...entry.headers, '附言己'], accountMappings: [] };
+      delete separate.sharedLocations;
+      bundle.templates = reversed ? [separate, entry] : [entry, separate];
+    }));
+    assertEq([result.message, shownNames(released.database)], ['模板文件导入成功：新增1，更新1，跳过0', ['ZXC-EU', 'ZXC-US/AU']], `⑧ 让出的地区由同包的独立模板接手（${order}）`);
+  }
   const legacy = rewrite(whole, 'shared-legacy', (bundle) => {
     bundle.bundleVersion = 15;
     [...bundle.templates, ...bundle.channels].forEach((item) => { delete item.sharedLocations; item.accountMappings = []; });

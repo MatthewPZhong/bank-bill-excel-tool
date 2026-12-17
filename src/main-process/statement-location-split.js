@@ -38,18 +38,26 @@ function resolveRowLocations(detailRows, { homeLocation, locate }) {
   return locations.map((location) => location || first);
 }
 
+// 源行号 → 提示归哪个地区：「拆分/合并明细账单」一行可以拆到几个地区，按行号的提示只留在其中第一个，不重复也不丢
+function resolveIssueLocations(detailRows, rowLocations, present) {
+  const result = new Map();
+  detailRows.slice(1).forEach((_row, index) => {
+    const meta = Array.isArray(detailRows.rowMetas) ? detailRows.rowMetas[index] : null;
+    if (!meta || meta.sourceRowNumber === undefined) return;
+    const known = result.get(meta.sourceRowNumber);
+    if (known === undefined || present.indexOf(rowLocations[index]) < present.indexOf(known)) result.set(meta.sourceRowNumber, rowLocations[index]);
+  });
+  return result;
+}
+
 // 取条目里的部分行。文件级的提示与统计只留在第一份（primary），避免同一提示按地区重复；按行号的提示随行走
-function pickEntryRows(entry, locations, location, { primary, locate, homeLocation }) {
+function pickEntryRows(entry, locations, location, { primary, issueLocations, locate, homeLocation }) {
   const source = entry.detailRows;
   const rows = [source[0]];
   const rowMetas = [];
-  const ownRowNumbers = new Set();
-  const otherRowNumbers = new Set();
   source.slice(1).forEach((row, index) => {
     const meta = Array.isArray(source.rowMetas) ? source.rowMetas[index] : null;
-    const own = locations[index] === location;
-    if (meta && meta.sourceRowNumber !== undefined) (own ? ownRowNumbers : otherRowNumbers).add(meta.sourceRowNumber);
-    if (!own) return;
+    if (locations[index] !== location) return;
     rows.push(row);
     rowMetas.push(meta);
   });
@@ -60,8 +68,9 @@ function pickEntryRows(entry, locations, location, { primary, locate, homeLocati
   });
   if (Array.isArray(source.rowMetas)) rows.rowMetas = rowMetas;
   if (Array.isArray(source.issues)) {
-    rows.issues = source.issues.filter((issue) => (issue && ownRowNumbers.has(issue.rowNumber) && (primary || !otherRowNumbers.has(issue.rowNumber)))
-      || (primary && !(issue && otherRowNumbers.has(issue.rowNumber))));
+    rows.issues = source.issues.filter((issue) => (
+      issue && issueLocations.has(issue.rowNumber) ? issueLocations.get(issue.rowNumber) === location : primary
+    ));
   }
   if (Number.isInteger(source.sourceDataRowCount)) {
     Object.defineProperty(rows, 'sourceDataRowCount', {
@@ -103,8 +112,9 @@ function splitEntriesByLocation({ entries, locations, locate }) {
       byLocation.get(fallback).push({ ...entry, splitSource: entry });
       return;
     }
+    const issueLocations = resolveIssueLocations(entry.detailRows, rowLocations[index], present);
     present.forEach((location, order) => {
-      const piece = pickEntryRows(entry, rowLocations[index], location, { primary: order === 0, locate: cachedLocate, homeLocation });
+      const piece = pickEntryRows(entry, rowLocations[index], location, { primary: order === 0, issueLocations, locate: cachedLocate, homeLocation });
       // 旧日期明细所依据的另一个文件：在拆分前的整组里核对，都在时不再按地区核对（那个文件可能没有本地区的行）
       const info = piece.detailRows.singleDateFilter;
       if (info && Array.isArray(info.keptInFilePaths) && info.keptInFilePaths.every((filePath) => groupFilePaths.has(filePath))) {

@@ -14,25 +14,28 @@ const { getBalanceSeedFilePath, readBalanceSeedRecordsStrict, upsertBalanceSeedR
 const { readRows } = require('../../../../src/backend/file-service');
 
 const ROOT = path.join(__dirname, '../../../..');
-const HEADER = ['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
+const HEADER = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
 const LOCATIONS = { 'U1|USD': 'US', 'E1|EUR': 'EU', 'A1|AUD': 'AU' };
 const DAY = '2026-12-02';
 
-function setup(t) {
+function setup(t, { otherBank = false } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-channels-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const storageRoot = path.join(base, 'storage');
   fs.mkdirSync(storageRoot, { recursive: true });
   const template = { id: 1, name: 'ZXC-US', channelId: null, channelName: null, sharedLocations: ['EU', 'AU'] };
-  const state = { details: [] };
+  const other = { id: 2, name: 'QRS-US', channelId: null, channelName: null, sharedLocations: [] };
+  const templates = otherBank ? [template, other] : [template];
+  const state = { details: [], withoutBalance: [] };
   const seed = (merchantId, currency, templateName, endBalance = 10, billDate = '2026-12-01') => upsertBalanceSeedRecord(storageRoot, {
     templateName, merchantId, currency, billDate, endBalance, generationMethod: '人工录入', overwrite: true
   });
+  // transactions：[账号, 币种, 收入, 银行渠道名]
   const writeDetail = (filePath, transactions) => {
     const book = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
       // 与实际写出一致：收支为 0 的行不写入明细
-      HEADER, ...transactions.filter(([, , credit]) => credit !== 0).map(([merchantId, currency, credit]) => [DAY, merchantId, currency, credit, 0, ''])
+      HEADER, ...transactions.filter(([, , credit]) => credit !== 0).map(([merchantId, currency, credit, bankName]) => [bankName, DAY, merchantId, currency, credit, 0, ''])
     ]), 'Sheet1');
     XLSX.writeFile(book, filePath);
   };
@@ -40,9 +43,11 @@ function setup(t) {
     database: {
       getStatementChannel: () => null,
       listStatementChannels: () => [],
-      listTemplates: () => [{ ...template }],
-      getTemplate: () => ({ ...template }),
-      listAutomationInstitutionBindings: () => [{ institutionCode: 'ZXC', ownerKind: 'template', ownerId: 1, ownerName: 'ZXC-US', valid: true }],
+      listTemplates: () => templates.map((item) => ({ ...item })),
+      getTemplate: (id) => ({ ...templates.find((item) => item.id === Number(id)) }),
+      listAutomationInstitutionBindings: () => templates.map((item) => ({
+        institutionCode: 'ZXC', ownerKind: 'template', ownerId: item.id, ownerName: item.name, valid: true
+      })),
       resolveStatementAccountLocation: (_template, merchantId, currency) => {
         const location = LOCATIONS[`${merchantId}|${currency}`];
         return location ? { status: 'ok', location } : { status: 'account-not-found' };
@@ -57,18 +62,20 @@ function setup(t) {
     previewDetailImport: async () => ({ status: 'ready', prepared: {} }),
     // state.details：[[渠道, [[账号, 币种, 收入]]]]
     generateDetail: ({ outputJournal, outputRoot, splitByChannel }) => {
-      state.details.forEach(([channel, transactions]) => transactions.forEach(([merchantId, currency, credit]) => {
-        outputJournal.write(getBalanceSeedFilePath(storageRoot, 'ZXC'), () => upsertBalanceSeedRecord(storageRoot, {
+      const details = state.details.map(([channel, transactions]) => [channel, transactions.map((row) => [...row, channel.split('-')[0]])]);
+      details.forEach(([channel, transactions]) => transactions.forEach(([merchantId, currency, credit, bankName]) => {
+        if (state.withoutBalance.includes(channel)) return;
+        outputJournal.write(getBalanceSeedFilePath(storageRoot, bankName), () => upsertBalanceSeedRecord(storageRoot, {
           templateName: channel, merchantId, currency, billDate: DAY, endBalance: 10 + credit, generationMethod: '通过发生额计算', overwrite: true
         }));
       }));
       if (!splitByChannel) {
         const filePath = path.join(outputRoot, 'merged.xlsx');
-        writeDetail(filePath, state.details.flatMap(([, transactions]) => transactions));
+        writeDetail(filePath, details.flatMap(([, transactions]) => transactions));
         return { detail: { filePath, fileName: `${state.details.length}-COMMON-${DAY}.xlsx` }, warnings: [] };
       }
       return {
-        details: state.details.map(([channel, transactions]) => {
+        details: details.map(([channel, transactions]) => {
           const filePath = path.join(outputRoot, `${channel}.xlsx`);
           writeDetail(filePath, transactions);
           return { filePath, fileName: `${channel}-COMMON-${DAY}.xlsx`, channel };
@@ -197,4 +204,22 @@ test('重新投递相同内容：交付方式变了要重新生成；只是补�
   assert.equal(decide({ deliveryMode: 'by-channel' }, { deliveryMode: 'by-channel' }), 'reissue');
   assert.equal(decide({}, { deliveryMode: 'by-channel' }), 'process');
   assert.equal(decide({ readyMtimeMs: 1, deliveryMode: 'by-channel' }, { resultPending: true }), 'reissue');
+});
+
+test('两家银行有同号同币种的账户：一家没有生成当天余额时判失败，不能用另一家银行新生成的余额证明', async (t) => {
+  for (const splitByChannel of [false, true]) {
+    const { state, seed, run } = setup(t, { otherBank: true });
+    seed('U1', 'USD', 'ZXC-US');
+    seed('U1', 'USD', 'QRS-US');
+    state.details = [['ZXC-US', [['U1', 'USD', 1]]], ['QRS-US', [['U1', 'USD', 2]]]];
+    assert.equal((await run({ billType: 'B', splitByChannel })).length, splitByChannel ? 4 : 2);
+    // 当天原有的余额不是按这些交易生成的
+    const failing = setup(t, { otherBank: true });
+    failing.seed('U1', 'USD', 'ZXC-US');
+    failing.seed('U1', 'USD', 'QRS-US');
+    failing.seed('U1', 'USD', 'QRS-US', 9, DAY);
+    failing.state.details = state.details;
+    failing.state.withoutBalance = ['QRS-US'];
+    await assert.rejects(failing.run({ billType: 'B', splitByChannel }), (error) => error.code === 'AUTOMATION_BALANCE_NOT_GENERATED');
+  }
 });

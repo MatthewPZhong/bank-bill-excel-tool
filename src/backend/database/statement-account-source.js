@@ -141,6 +141,18 @@ function resolveAccountLocation(index, scope, merchantId, currency = '', { clien
   return { status: 'ok', location: canonicalLocation(scope, inScope[0].location) };
 }
 
+// 账户表里该账号属于同一银行的哪些地区，余额导入核对文件的开户地用。先按账号 + 币种，没有该币种时按账号；停用的账户一样算
+//   （历史余额）。账户表里没有 bankName-location 这个渠道（模板名称与账户表对不上）或没有该账号时返回 null，表示按账户表判断不了
+function listAccountLocations(index, { bankName, location }, merchantId, currency) {
+  const sameBank = (account) => identityPart(account.bankName) === identityPart(bankName) && identityPart(account.location) !== '';
+  if (!index.accounts.some((account) => sameBank(account) && identityPart(account.location) === identityPart(location))) return null;
+  const rows = (index.accountsById.get(normalizeText(merchantId)) || []).filter(sameBank);
+  const currencyCode = normalizeText(currency).toUpperCase();
+  const matched = rows.filter((account) => account.currency === currencyCode);
+  const locations = (matched.length ? matched : rows).map((account) => account.location);
+  return locations.length ? Array.from(new Map(locations.map((item) => [identityPart(item), item])).values()) : null;
+}
+
 // 归属范围没有可用账户的原因：not-imported / missing-headers / invalid-name / channel-not-found / no-usable-account；有时返回 ''
 function describeScopeAvailability(index, scope) {
   if (!index.imported) return 'not-imported';
@@ -157,6 +169,7 @@ module.exports = {
   buildStatementAccountIndex,
   describeScopeAvailability,
   identityKey,
+  listAccountLocations,
   listScopeAccountRows,
   resolveAccountLocation
 };

@@ -4,7 +4,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { buildStatementAccountIndex, describeScopeAvailability, resolveAccountLocation } = require('../../../src/backend/database/statement-account-source');
+const { buildStatementAccountIndex, describeScopeAvailability, listAccountLocations, resolveAccountLocation } = require('../../../src/backend/database/statement-account-source');
 const { createStatementAccountCheck } = require('../../../src/main-process/statement-account-check');
 const { restoreSplitEntries, splitEntriesByLocation } = require('../../../src/main-process/statement-location-split');
 
@@ -178,4 +178,83 @@ test('明细+余额账单模板核对：按地区分组时跳过同批由别的�
     .map((item) => [item.merchantId, item.status]);
   assert.equal(run(null).length, 2);
   assert.deepEqual(run((merchantId) => merchantId === 'A1').map(([merchantId]) => merchantId), ['U1']);
+});
+
+test('选择大账号之前核对：账单自带的账号没有维护该币种时拦下；不进确认页的文件账号为空时只在有多个候选时拦下', () => {
+  const check = load({ templates: [TABLE_TEMPLATE], accounts: ACCOUNTS, values: { 7: ['A123'] } });
+  // 「拆分/合并明细账单」的拆分行：MerchantId 为空、带 unmappedAccount，文件名里还带着能识别的账号
+  const split = entry('/in/A123.xlsx', [['', 'GBP', '1', ''], ['C1', 'USD', '1', ''], ['', 'GBP', '0', '']]);
+  [0, 2].forEach((index) => { split.detailRows.rowMetas[index].unmappedAccount = { bankId: 'A123', currency: 'GBP' }; });
+  const error = linesOf(() => check.assertSourceRowAccounts([split]));
+  assert.deepEqual(error.detailLines, ['文件「A123.xlsx」网银账单账户号「A123」的币种「GBP」没有在账户映射里维护：第 5 行']);
+  assert.equal(error.persistedDetailLines.some((line) => line.includes('A123')), false);
+
+  const blank = entry('/in/b.xlsx', [['C1', 'USD', '1', ''], ['', 'USD', '', '2'], ['', 'USD', '', '']], { accountFromSource: true });
+  assert.doesNotThrow(() => check.assertSourceRowAccounts([blank]));
+  assert.match(linesOf(() => check.assertSourceRowAccounts([blank], { requireSourceAccount: true })).detailLines.join(''), /账单里没有账户号.*：第 6 行$/);
+  // 要进确认页的文件此时还没有账号，不算
+  assert.doesNotThrow(() => check.assertSourceRowAccounts([entry('/in/c.xlsx', [['', 'USD', '1', '']])], { requireSourceAccount: true }));
+});
+
+test('按地区拆分：同一源行拆到几个非首个地区时，该行的提示留一份，不丢也不重复', () => {
+  const source = entry('/in/a.xlsx', [['C1', 'USD', '1', ''], ['C2', 'EUR', '1', ''], ['C3', 'AUD', '1', '']]);
+  source.detailRows.rowMetas = [{ sourceRowNumber: 5 }, { sourceRowNumber: 6 }, { sourceRowNumber: 6 }];
+  source.detailRows.issues = [{ rowNumber: 6, type: 'shared' }, { rowNumber: 5, type: 'own' }];
+  const locate = (merchantId) => ({ C1: 'US', C2: 'EU', C3: 'AU' }[merchantId]);
+  const groups = splitEntriesByLocation({ entries: [source], locations: ['US', 'EU', 'AU'], locate });
+  assert.deepEqual(groups.map((group) => group.entries[0].detailRows.issues.map((issue) => issue.type)), [['own'], ['shared'], []]);
+});
+
+test('账户表里账号属于同一银行的哪些地区：先按币种，没有该币种按账号，停用的账户也算；渠道不在账户表里时判断不了', () => {
+  const index = accountIndex([...ACCOUNTS, ['ZXC', 'EU', 'C1', 'EUR'], ['QWE', 'EU', 'C4', 'HKD']]);
+  const locationsOf = (location, merchantId, currency) => listAccountLocations(index, { bankName: 'zxc', location }, merchantId, currency);
+  assert.deepEqual(locationsOf('US', 'C1', 'EUR'), ['EU']);
+  assert.deepEqual(locationsOf('US', 'C1', 'GBP'), ['US', 'EU']);
+  assert.deepEqual(locationsOf('EU', 'C5', 'USD'), ['US']);
+  assert.equal(locationsOf('US', 'C9', 'USD'), null);
+  assert.equal(locationsOf('GB', 'C1', 'USD'), null);
+});
+
+// main.js 的分组函数按真实源码取出
+function loadMain(names, deps) {
+  const acorn = require('acorn');
+  const source = require('node:fs').readFileSync(require.resolve('../../../src/main.js'), 'utf8');
+  const { body } = acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' });
+  const texts = names.map((name) => {
+    const node = body.find((item) => item.type === 'FunctionDeclaration' && item.id.name === name);
+    return source.slice(node.start, node.end);
+  });
+  return Function(...Object.keys(deps), `${texts.join('\n')}\nreturn { ${names.join(', ')} };`)(...Object.values(deps));
+}
+
+test('按地区分组：各地区取自己文件命中的子模板的配置；明细+余额账单核对读整组的文件，不属于同批任何地区的账户只报告一次', () => {
+  const index = accountIndex(ACCOUNTS);
+  const shared = (id) => ({ id, name: `child-${id}`, channelId: 3, channelName: 'ZXC-US', sharedLocations: ['EU', 'AU'] });
+  const { splitGenerationGroupByLocation, createDualTemplateAccountFilter } = loadMain([
+    'splitGenerationGroupByLocation', 'withGenerationGroupOutputName', 'createLocationOutputNameResolver', 'createSharedLocationOwnerResolver',
+    'createDualTemplateAccountFilter'
+  ], {
+    splitEntriesByLocation,
+    database: { resolveStatementAccountLocation: (template, merchantId, currency) => resolveAccountLocation(index, scopeOf(template), merchantId, currency) },
+    resolveStatementOutputName: (template) => template.outputNameOverride || template.channelName,
+    splitTemplateName: (name) => ({ bankName: name.split('-')[0], location: name.split('-')[1] }),
+    normalizeCell: (value) => String(value ?? '').trim(),
+    describeAccountLocationProblem: () => '定不出地区',
+    getTemplateMappingConfig: (id) => ({ template: shared(id), balance: `方式${id}` })
+  });
+  const usFile = entry('/in/us.xlsx', [['C1', 'USD', '1', '']], { matchedTemplateId: 1 });
+  const euFile = entry('/in/eu.xlsx', [['C2', 'EUR', '1', '']], { matchedTemplateId: 2 });
+  const groups = splitGenerationGroupByLocation({
+    key: 'channel:3', entries: [usFile, euFile], templateIds: [1, 2], templateConfig: { template: shared(1), balance: '方式1' }
+  });
+  assert.deepEqual(groups.map((group) => [group.key, group.templateIds, group.templateConfig.balance, group.templateConfig.template.outputNameOverride]),
+    [['channel:3', [1], '方式1', undefined], ['channel:3@EU', [2], '方式2', 'ZXC-EU']]);
+  groups.forEach((group) => assert.deepEqual(group.templateConfig.template.locationBatch,
+    { outputNames: ['ZXC-US', 'ZXC-EU'], sourceFilePaths: ['/in/us.xlsx', '/in/eu.xlsx'] }));
+  // C3 属于 AU（本批没有 AU 的明细）、C9 不在账户表里：只由第一个地区报告
+  const reported = groups.map((group) => {
+    const excluded = createDualTemplateAccountFilter(group.templateConfig.template);
+    return [['C1', 'USD'], ['C2', 'EUR'], ['C3', 'AUD'], ['C9', 'USD']].filter(([id, currency]) => !excluded(id, currency)).map(([id]) => id);
+  });
+  assert.deepEqual(reported, [['C1', 'C3', 'C9'], ['C2']]);
 });

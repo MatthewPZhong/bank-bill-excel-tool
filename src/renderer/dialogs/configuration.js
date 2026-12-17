@@ -4737,7 +4737,9 @@
             const confirmation = createConfirmDialog({
               message: `确认删除渠道「${channel.name}」？删除后渠道下的 ${children.length} 个子模板恢复为普通模板，子模板及其映射不会删除，渠道的账户映射会复制给每个子模板。`
                 + (channel.sharedLocations?.length
-                  ? `渠道共用的地区（${channel.sharedLocations.join('、')}）只在剩一个子模板、且名称是「银行渠道名-地区」时随它保留，否则须重新勾选。` : ''),
+                  ? (children.length === 1
+                    ? `渠道共用的地区（${channel.sharedLocations.join('、')}）在子模板「${children[0].name}」的名称是「银行渠道名-地区」时随它保留，否则须重新勾选。`
+                    : `渠道共用的地区（${channel.sharedLocations.join('、')}）不会保留，这些地区的账单须重新勾选「不同地区共用该模板」后再制作。`) : ''),
               confirmText: '确认删除', cancelText: '否',
               onConfirm: async () => {
                 const handle = writeScope.begin();

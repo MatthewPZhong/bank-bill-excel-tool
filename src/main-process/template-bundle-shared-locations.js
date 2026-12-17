@@ -59,14 +59,17 @@ function createBundleSharedLocationPlan({ owners = [], templates = [], channels 
         return [`本机的该模板属于共用了其他地区的渠道「${channel.name}」，模板文件里不属于渠道，也没有共用地区`];
       }
       const resolved = resolveOwner(entry.channelName, entry);
-      // 本机是共用了其他地区的普通模板，包里归入某个渠道、又没有写明渠道共用哪些地区：归入后这些地区没有着落，同样不导入。
-      //   按导入前的本机归属看（同一渠道里先导入的条目会把它算作已归入）
+      // 本机是共用了其他地区的普通模板、或属于另一个共用了其他地区的渠道，包里归入某个渠道、又没有写明渠道共用哪些地区：归入后
+      //   这些地区没有着落，同样不导入。按导入前的本机归属看（同一渠道里先导入的条目会把它算作已归入）
       const packed = entry.channelName ? packedChannels.get(entry.channelName) : null;
       if (entry.channelName && !(packed && packed.sharedLocations)) {
-        const local = owners.find((owner) => isTemplate(owner, localIdOf(entry)));
+        const member = findTemplate(entry);
+        const local = member && member.channelName
+          ? owners.find((owner) => owner.ownerType === 'channel' && owner.name === member.channelName && owner.name !== entry.channelName)
+          : owners.find((owner) => isTemplate(owner, localIdOf(entry)));
         const dropped = local ? local.sharedLocations.filter((location) => !resolved.owner.sharedLocations.includes(location)) : [];
         if (dropped.length) {
-          return [`本机的模板「${local.name}」共用了 ${dropped.join('、')}，模板文件把它归入渠道「${entry.channelName}」，渠道没有共用这些地区`];
+          return [`本机的${local.ownerType === 'channel' ? '渠道' : '模板'}「${local.name}」共用了 ${dropped.join('、')}，模板文件把它归入渠道「${entry.channelName}」，渠道没有共用这些地区`];
         }
       }
       return conflictLines(resolved);

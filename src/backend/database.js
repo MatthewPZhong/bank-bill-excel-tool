@@ -938,6 +938,10 @@ class AppDatabase {
           statementSharedLocationRepository.writeSharedLocations(db, 'template', assignment.templateId, []);
         }
       }
+      // 先清掉包里写明的各归属原来的共用地区，再逐个写入核对：一个归属让出的地区给另一个归属时，不受先后顺序影响
+      channels.filter((item) => Array.isArray(item.sharedLocations))
+        .forEach((item) => statementSharedLocationRepository.writeSharedLocations(db, 'channel', resolveChannelId(item.name), []));
+      templateSharedLocations.forEach(({ templateId }) => statementSharedLocationRepository.saveTemplateSharedLocations(db, templateId, []));
       for (const channel of channels.filter((item) => Array.isArray(item.sharedLocations))) {
         const owner = { ownerType: 'channel', id: resolveChannelId(channel.name), name: channel.name, sharedLocations: channel.sharedLocations };
         statementSharedLocationRepository.assertNoSharedLocationConflict(db, owner);
@@ -966,8 +970,8 @@ class AppDatabase {
     return templateRepository.getTemplateByName(this.db, name);
   }
 
-  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType }) {
-    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType });
+  upsertTemplate({ templateKey = '', name, sourceFileName, headers, templateType, sharedLocationsChecked }) {
+    return templateRepository.upsertTemplate(this.db, { templateKey, name, sourceFileName, headers, templateType, sharedLocationsChecked });
   }
 
   renameTemplate(templateId, nextName) {
@@ -1003,6 +1007,16 @@ class AppDatabase {
     return templateRepository.getTemplateBigAccounts(this.db, templateId, { includeOwn: true });
   }
 
+  // 余额附加值的账号候选（v3.2.31，含自有账户）：MerchantId 取自账单列的模板没有维护大账号，另从账户表按归属范围（含共用地区）取
+  listTemplateBalanceAccounts(templateId) {
+    const template = this.getTemplate(templateId);
+    const rows = this.getTemplateBigAccounts(templateId, { includeOwn: true });
+    if (!template || template.bigAccountMode !== 'from-source') return rows;
+    return rows.concat(statementAccountSource.listScopeAccountRows(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: true }
+    ));
+  }
+
   // 账户表索引，按快照编号缓存（账户表整份替换时编号加一）
   getStatementAccountIndex() {
     const snapshot = bankAccountRepository.readSnapshot(this.db);
@@ -1029,6 +1043,13 @@ class AppDatabase {
   resolveStatementAccountLocation(template, merchantId, currency, options) {
     return statementAccountSource.resolveAccountLocation(
       this.getStatementAccountIndex(), this.getStatementAccountScope(template), merchantId, currency, options
+    );
+  }
+
+  // 余额导入：账户表里该账号（+ 币种）在同一银行的哪些地区；判断不了时为 null
+  listStatementAccountLocations(outputName, merchantId, currency) {
+    return statementAccountSource.listAccountLocations(
+      this.getStatementAccountIndex(), statementSharedLocationRepository.splitName(outputName), merchantId, currency
     );
   }
 

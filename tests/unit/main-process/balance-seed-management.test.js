@@ -33,6 +33,7 @@ const DEFAULT_TEMPLATES = [
 // accountLocations：{ 账号: 账户表里的地区 }，没有列出的账号不在账户表里
 function createFakeDatabase({ channels = DEFAULT_CHANNELS, templates = DEFAULT_TEMPLATES, accountLocations = {} } = {}) {
   return {
+    listStatementAccountLocations: (_outputName, merchantId) => (accountLocations[merchantId] ? [accountLocations[merchantId]] : null),
     resolveStatementAccountLocation: (_template, merchantId) => (accountLocations[merchantId]
       ? { status: 'ok', location: accountLocations[merchantId] } : { status: 'account-not-found' }),
     getStatementChannel: (id) => channels.find((channel) => channel.id === Number(id)) || null,
@@ -727,6 +728,24 @@ test.describe('导入余额（v3.2.25）', () => {
     ], currencyCodes: CODES });
     assert.deepEqual(preview.rows.map((row) => [row.merchantId, row.channel, row.status]), [['A2', 'SCB-AU', 'replace'], ['NEW', 'SCB-AU', 'add']]);
     assert.deepEqual(preview.blocked.map((row) => [row.merchantId, /属于「SCB-GB」/.test(row.reason)]), [['G1', true], ['OLD', true]]);
+  });
+
+  test('v3.2.31 各自独立的渠道：账户表里属于别的地区、或其他日期的余额记在别的渠道时不能新增、替换', (t) => {
+    const storageRoot = setupStorage(t, { SCB: [
+      seed('T1', 'CNY', '2026-10-03', 1, 'SCB-GB'), seed('S1', 'CNY', '2026-10-01', 1, 'SCB-LU'), seed('S1', 'USD', '2026-10-01', 1, 'SCB-GB'),
+      seed('S2', 'CNY', '2026-10-01', 1, 'SCB-旧名'), seed('S3', 'CNY', '2026-10-01', 1, 'SCB-GB-子模板-1')
+    ] });
+    const database = createFakeDatabase({ accountLocations: { T1: 'LU', T2: 'LU', T3: 'GB' } });
+    const { preview } = previewSeedImport({ database, storageRoot, records: [
+      fileRow(2, 'T1', 'CNY', '2026-10-03', 2), fileRow(3, 'T2', 'CNY', '2026-10-03', 2), fileRow(4, 'T3', 'CNY', '2026-10-03', 2),
+      // 账户表里没有：看该账号 + 币种其他日期的余额；写入者已改名的不作数
+      fileRow(5, 'S1', 'CNY', '2026-10-03', 2), fileRow(6, 'S1', 'USD', '2026-10-03', 2),
+      fileRow(7, 'S2', 'CNY', '2026-10-03', 2), fileRow(8, 'S3', 'CNY', '2026-10-03', 2), fileRow(9, 'NEW', 'CNY', '2026-10-03', 2)
+    ], currencyCodes: CODES });
+    assert.deepEqual(preview.blocked.map((row) => [row.merchantId, row.currency, /属于「SCB-LU」/.test(row.reason)]),
+      [['T1', 'CNY', true], ['T2', 'CNY', true], ['S1', 'CNY', true]]);
+    assert.deepEqual(preview.rows.map((row) => `${row.merchantId} ${row.currency} ${row.status}`).sort(),
+      ['NEW CNY add', 'S1 USD add', 'S2 CNY add', 'S3 CNY add', 'T3 CNY add']);
   });
 
   test('v3.2.31 同一「银行名-开户地」对应多个模板时按当前选中的归属；没有选中其中之一时拦下', (t) => {

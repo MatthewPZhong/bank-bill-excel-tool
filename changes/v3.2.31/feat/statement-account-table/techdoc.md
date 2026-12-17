@@ -25,6 +25,7 @@
 - 只要映射里有 `byCurrency`，生成配置就加载币种映射表，拆分行的币种名称先认成代码再换账号。行的币种来自账单还是「缺币种时填」记在 `rowsWithFilledCurrency`，后者取留空行的账号。
 - 合并组在求净额之前核对各子行「币种 + 账号」，不同则报 `ROW_ACCOUNT_MERGE_UNRESOLVED`。
 - 账号取自账单列的条目带 `accountFromSource`，确认页跳过、分配时原样保留；只标 MerchantId 映射到账单列的模板，固定值单账号模板行为不变。要选大账号的文件都只有表头时报 `BIG_ACCOUNT_FILES_HEADER_ONLY`。
+- `assertSourceRowAccounts`（`statement-account-check.js`）在识别 / 选择大账号之前拦下账单自带账号的问题：单模板入口在 `buildPendingBigAccountFileEntries` 映射后，按文件名映射在算出候选大账号后（候选多于一个时另核对 `accountFromSource` 条目的空账号）。放在这里是因为选定大账号会整块改写 MerchantId 并清掉 `unmappedAccount`，之后的核对看不到。
 - 名称识别的映射命中带 `byCurrency`，换出的账号与按币种维护的账户号同名时返回 `ambiguous / account-id-collision`。
 
 ## T4 生成前核对
@@ -34,11 +35,12 @@
 ## T5 按地区输出
 
 - `groupStatementEntriesForGeneration` 对勾选共用地区的归属，先把每个条目按行的账号拆成各地区的条目，再以 `channel:<id>@<地区>` / `template:<id>@<地区>` 分组；组配置的模板带 `outputNameOverride`，`resolveStatementOutputName` 优先取它，文件名、余额银行名与所在地、种子、余额调整、补录提示由此都按地区。
-- 模板自己的地区用输出名称原样（可能带第三段），共用地区用「银行段-地区」（`createLocationOutputNameResolver`）；同批拆出的全部名称 `batchOutputNames` 随组配置带到生成，供双模板核对排除别组的账户。
+- 模板自己的地区用输出名称原样（可能带第三段），共用地区用「银行段-地区」（`createLocationOutputNameResolver`）；同批拆出的全部名称与拆分前整组的源文件路径 `locationBatch = { outputNames, sourceFilePaths }` 随组配置带到生成，供双模板核对读整组文件、排除别组的账户；不属于任何一组的账户归第一组报告。
+- 各地区的组配置取该地区条目命中的第一个仍存在的模板，不沿用整组的。
 - 「导出全部」的核对在任何一组写出之前做完。
 - 账号未确定或查不到地区的行留在模板自己的地区，由 T4 拦下。
 - 会话里保存拆分前的条目，重新生成时再拆。
-- 拆分为纯函数 `src/main-process/statement-location-split.js`。收支都为空或 0 的行跟随同一文件里前一笔交易，不单独成组；文件级提示与统计只留在第一份，按行的提示随行。
+- 拆分为纯函数 `src/main-process/statement-location-split.js`。收支都为空或 0 的行跟随同一文件里前一笔交易，不单独成组；文件级提示与统计只留在第一份，按行的提示随行；同一源行拆到几个地区时留在其中第一个（`resolveIssueLocations`）。
 - 指定勾选共用地区的模板导入时走多组生成流程（匹配范围固定为该模板），不新增第二套输出代码；只有一个文件、一个模板时也分组（`entriesShareLocations`）。
 
 ## T6 余额归属
@@ -47,22 +49,22 @@
 
 余额校验与双模板核对：余额账单的行按账号定地区，定不出的按「无法校验」处理，不默认归到模板自己的地区；同一份银行文件含多个地区时，各组只核对本组账户（`excludeBankAccount`）。
 
-【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。账号在账户表或已有记录里属于别的地区时该行阻断。
+【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。账号在账户表或已有记录里属于别的地区时该行阻断：账户表用 `listStatementAccountLocations`（返回 null 表示判断不了），其次看同一账号 + 币种其他日期的写入者（`misplacedOwnerOf`）。
 
 ## T7 Billflow
 
-见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响。
+见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响；「有交易必有余额」按明细 Channel 列对应的余额文件分开判断。
 
 ## T8 模板包 v17
 
 含非空共用地区或带 `billCurrency` 的账户映射时写 17；字段 `sharedLocations`（普通模板条目、渠道条目）与映射行的 `billCurrency`，没有用到时都不写，包内容与旧版一致。
 
-导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
+导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。有冲突的条目先推后、等其他条目导入后重试，一轮没有推进才跳过；`upsertTemplate` 用 `sharedLocationsChecked` 跳过按当前库的核对，还原时先清掉包里写明的各归属的共用地区再逐个写入核对。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
 
 ## T9 界面与接口
 
 - 银行渠道名、地区下拉取自 IPC `channel:list-account-banks`；导入模板与重命名共用 `createBankRegionPicker`。
-- `template:get-mappings` 另返回 `balanceAccounts`（清结算账号，含自有），供余额附加值使用；`bigAccounts` 仍含网银账单账户号，供大账号选择。
+- `template:get-mappings` 另返回 `balanceAccounts`（清结算账号，含自有），供余额附加值使用（`listTemplateBalanceAccounts`）；`bigAccounts` 仍含网银账单账户号，供大账号选择。
 - 显示名 `displayName`（`ZXC-US/EU/AU`）由仓储的 `listTemplates` / `getTemplate` / 渠道列表给出，读写一律用 `name`。
 - 旧「维护大账号」弹窗组件与 `big-account:*` 通道没有入口，暂未删除。
 
