@@ -748,6 +748,18 @@ test.describe('导入余额（v3.2.25）', () => {
       ['NEW CNY add', 'S1 USD add', 'S2 CNY add', 'S3 CNY add', 'T3 CNY add']);
   });
 
+  test('v3.2.31 账户表与已有余额都查不到归属的账号：同一文件里各日期写在不同开户地下时不导入，能查到的按查到的', (t) => {
+    const storageRoot = setupStorage(t, { SCB: [] });
+    const records = (account) => [fileRow(2, account, 'CNY', '2026-10-01', 1), fileRow(3, account, 'CNY', '2026-10-02', 2, { location: 'LU' })];
+    const run = (rows, database = createFakeDatabase({ accountLocations: { T1: 'LU' } })) => previewSeedImport({ database, storageRoot, records: rows, currencyCodes: CODES }).preview;
+    const undecided = run(records('NEW'));
+    assert.deepEqual([undecided.rows.length, undecided.blocked.map((row) => /「SCB-GB」、「SCB-LU」 下/.test(row.reason))], [0, [true, true]]);
+    assert.deepEqual(run(records('T1')).rows.map((row) => [row.channel, row.status]), [['SCB-LU', 'add']]);
+    assert.equal(run([...records('NEW').slice(0, 1), fileRow(3, 'NEW', 'USD', '2026-10-02', 2, { location: 'LU' })]).rows.length, 2);
+    const shared = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-GB', sharedLocations: ['LU'] }], templates: [] });
+    assert.equal(run(records('NEW'), shared).blocked.length, 2);
+  });
+
   test('v3.2.31 同一「银行名-开户地」对应多个模板时按当前选中的归属；没有选中其中之一时拦下', (t) => {
     const storageRoot = setupStorage(t, { SCB: [] });
     const database = createFakeDatabase({ channels: [], templates: [{ id: 3, name: 'SCB-GB-甲', channelId: null }, { id: 4, name: 'SCB-GB-乙', channelId: null }] });

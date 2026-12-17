@@ -33,6 +33,20 @@ test('本机共用了其他地区的普通模板被包归入没有共用地区�
   assert.deepEqual(plan([{ name: 'ZXC-US', sharedLocations: ['EU'] }]).check(templates[1]), []);
 });
 
+test('同一渠道里还没有导入的模板仍占着自己原来的地区，导入后才取代', () => {
+  const ids = { 'ZXC-US': 4, 'ZXC-GB': 5 };
+  const [us, gb, eu] = [{ name: 'ZXC-US', channelName: 'ZXC-US' }, { name: 'ZXC-GB', channelName: 'ZXC-US' }, { name: 'ZXC-EU', channelName: '' }];
+  const plan = createBundleSharedLocationPlan({
+    owners: [owner('template', 4, 'ZXC-US'), owner('template', 5, 'ZXC-GB', ['EU'])], templates: [us, gb, eu],
+    channels: [{ name: 'ZXC-US', sharedLocations: [] }], findTemplate: (entry) => (ids[entry.name] ? { id: ids[entry.name], channelName: '' } : null)
+  });
+  plan.commit(us, 4);
+  assert.match(plan.check(eu).join(''), /已由模板「ZXC-GB」共用/);
+  assert.deepEqual(plan.check(gb), []);
+  plan.commit(gb, 5);
+  assert.deepEqual(plan.check(eu), []);
+});
+
 test('本机子模板所属渠道共用了其他地区，旧包把它归入另一个渠道：不导入；新渠道写明共用地区时以包为准', () => {
   const templates = [{ name: 'child', channelName: 'ZXC-GB' }];
   const plan = (channels) => createBundleSharedLocationPlan({

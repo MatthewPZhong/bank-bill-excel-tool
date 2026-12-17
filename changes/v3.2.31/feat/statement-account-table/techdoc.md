@@ -45,7 +45,7 @@
 
 ## T6 余额归属
 
-一个归属（模板 / 渠道）可对应多个输出名称：`ZXC-US` 加各共用地区。余额管理的可见性、归属判断、导入与导出按名称集合判断；写入时记录的 `templateName` 用该行地区的名称。一条余额属于哪个地区先按账户表，账户已停用或不在表里的按写入时的名称，都定不出时按归属自己的名称（`outputNameOf`）。
+一个归属（模板 / 渠道）可对应多个输出名称：`ZXC-US` 加各共用地区。余额管理的可见性、归属判断、导入与导出按名称集合判断；写入时记录的 `templateName` 用该行地区的名称。一条余额属于哪个地区先按账户表，账户已停用或不在表里的按写入时的名称，都定不出时按归属自己的名称（`outputNameOf`）。账户仍可用却属于没有勾选的地区时不适用这条回退：`misplacedChannelsOf` 给出它所属的渠道，Billflow 在撤回上次投递之后、结转之前拦下（`AUTOMATION_BALANCE_LOCATION_NOT_SHARED`）。
 
 余额校验与双模板核对：余额账单的行按账号定地区，定不出的按「无法校验」处理，不默认归到模板自己的地区；同一份银行文件含多个地区时，各组只核对本组账户（`excludeBankAccount`）。
 
@@ -53,13 +53,13 @@
 
 ## T7 Billflow
 
-见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响；「有交易必有余额」按明细 Channel 列对应的余额文件分开判断。
+见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响；没有一笔交易的组生成余额失败时告警带 `withoutTransactions`，分渠道交付且另有渠道有交易时忽略它；账户表是否可用由 `getAccountTableBlockingMessage` 在任务开始时核对；「有交易必有余额」按明细 Channel 列对应的余额文件分开判断。
 
 ## T8 模板包 v17
 
 含非空共用地区或带 `billCurrency` 的账户映射时写 17；字段 `sharedLocations`（普通模板条目、渠道条目）与映射行的 `billCurrency`，没有用到时都不写，包内容与旧版一致。
 
-导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。有冲突的条目先推后、等其他条目导入后重试，一轮没有推进才跳过；`upsertTemplate` 用 `sharedLocationsChecked` 跳过按当前库的核对，还原时先清掉包里写明的各归属的共用地区再逐个写入核对。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
+导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。有冲突的条目先推后、等其他条目导入后重试，一轮没有推进才跳过；写入某个条目只取代它自己与同名渠道原来的归属，同渠道其他模板等各自导入时再取代；v4 及更早的包由 `createLegacyBundleChannelNameResolver` 推出渠道名；`upsertTemplate` 用 `sharedLocationsChecked` 跳过按当前库的核对，还原时先清掉包里写明的各归属的共用地区再逐个写入核对。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
 
 ## T9 界面与接口
 

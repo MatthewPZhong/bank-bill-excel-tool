@@ -647,6 +647,32 @@ function createStatementPipeline({
     );
   }
 
+  // 结转与交付之前：范围内各渠道看得到的余额里，账户属于没有勾选的地区时不能记到本渠道名下（v3.2.31，spec §3.2）
+  function assertSeedsInScope({ scope, request }) {
+    const misplaced = new Map();
+    scope.owners.forEach((owner) => {
+      const { owner: resolved, records, misplacedChannelsOf } = ownerSeeds(owner);
+      records.filter((record) => record.billDate <= request.endDate).forEach((record) => {
+        const channels = misplacedChannelsOf(record);
+        if (channels.length) {
+          misplaced.set(JSON.stringify([resolved.key, record.merchantId, record.currency]), { ...record, ownerName: resolved.outputName, channels });
+        }
+      });
+    });
+    if (!misplaced.size) return;
+    const items = [...misplaced.values()];
+    const lineOf = (item, account) => `余额管理里「${item.ownerName}」的${account}，银行账户信息表里属于 ${item.channels.join('、')}，没有勾选该地区`;
+    throw new AutomationTaskError(
+      'AUTOMATION_BALANCE_LOCATION_NOT_SHARED',
+      `有 ${items.length} 个账号的余额属于模板没有勾选的地区（${summarizeAccounts(items)}），未结转、未交付；`
+        + '请在「不同地区共用该模板」里勾选该地区，或为它建立单独的模板 / 渠道，或核对银行账户信息表后再投递',
+      {
+        detailLines: items.map((item) => lineOf(item, `账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}`)),
+        logLines: items.map((item) => lineOf(item, describeAccount(item.merchantId, item.currency)))
+      }
+    );
+  }
+
   // 无交易结转（§4.6）：范围内每个渠道 / 模板，余额管理里已有记录的账号在区间内缺的日期逐日补一条。
   //   checkStartDate：只在生成前的那一遍为真（见 planCarryForward）；生成后首日的记录是本次生成的，不再核对。
   function carryForward({ scope, request, journal, checkStartDate = false }) {
@@ -931,6 +957,8 @@ function createStatementPipeline({
     // 与界面导入相同的阻断：范围内的渠道账户映射有待处理的冲突（没有明细的任务不走导入预检，这里统一核对）
     const scopeBlocking = typeof runtime.getScopeBlockingMessage === 'function' ? runtime.getScopeBlockingMessage(scope.owners) : '';
     if (scopeBlocking) throw new AutomationTaskError('CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING', scopeBlocking);
+    const accountTableBlocking = typeof runtime.getAccountTableBlockingMessage === 'function' ? runtime.getAccountTableBlockingMessage(scope.owners) : '';
+    if (accountTableBlocking) throw new AutomationTaskError('STATEMENT_ACCOUNT_TABLE_UNAVAILABLE', accountTableBlocking);
 
     // 脱敏用的已知账号：范围内各渠道余额管理里的账号
     const knownAccounts = new Set();
@@ -998,6 +1026,7 @@ function createStatementPipeline({
         notes.push(`重新投递：已撤回上一次投递写入的 ${revoked} 条余额记录${restored ? `（其中 ${restored} 条恢复为被覆盖前的原记录）` : ''}，按新内容重新生成`);
       }
       const before = snapshotSeeds(scope);
+      assertSeedsInScope({ scope, request });
 
       // 生成前先结转：① 余额管理里各账号到任务日期之间缺日期（漏跑了某天）在这里报出，不靠本次生成的记录
       //   证明余额链连续；② 任务区间内前几天没有交易时先补上，有交易的那天才能按上一日余额接着算。
@@ -1036,6 +1065,8 @@ function createStatementPipeline({
         details = details.map((item) => ({ ...item, transactions: readDetailTransactions(item.filePath) }));
         // 分渠道交付：某个渠道只有收支为 0 的行时没有明细可交付，只出余额；全部渠道都没有交易时按下面的规则失败
         if (splitByChannel && details.some((item) => item.transactions.length)) {
+          const empty = details.filter((item) => !item.transactions.length);
+          if (empty.length) notes.push(`没有交易、只交付余额（有余额记录时）的渠道：${empty.map((item) => mask(item.channel)).join('、')}`);
           details = details.filter((item) => item.transactions.length);
         }
         transactions = details.length === 1 ? details[0].transactions : details.flatMap((item) => item.transactions);

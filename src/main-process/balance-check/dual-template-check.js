@@ -280,7 +280,9 @@ function runDualTemplateCheck({
   bankRows, detailRows, balanceDetailRows = null, balanceSeeds = null, balanceAdjustments = [],
   // 银行文件有内容没有读取时为 true：找不到相等的余额时记未比，不判余额不一致
   bankBalancesIncomplete = false,
-  excludeBankAccount = null
+  excludeBankAccount = null,
+  // 同一批按地区分组核对时，归不到账户、日期的银行行只由其中一组报告，别的组传 false
+  reportsUnattributed = true
 } = {}) {
   const bank = summarizeRows(bankRows, { exportedOnly: false, excludeAccount: excludeBankAccount });
   const detail = summarizeRows(detailRows, { exportedOnly: true });
@@ -374,14 +376,14 @@ function runDualTemplateCheck({
   return {
     items,
     uncheckedDetailAccounts,
-    bankRowsWithoutAccount: countRows(bank.rowsWithoutAccount),
-    bankRowsWithUnmappedCurrency: countRows(bank.rowsWithUnmappedCurrency),
+    bankRowsWithoutAccount: reportsUnattributed ? countRows(bank.rowsWithoutAccount) : [],
+    bankRowsWithUnmappedCurrency: reportsUnattributed ? countRows(bank.rowsWithUnmappedCurrency) : [],
     bankRowsWithoutDate: bank.rowsWithoutDate,
     // 会写进明细、却归不到账户或日期的行：没有参与核对
     detailRowsWithoutAccount: total(detail.rowsWithoutAccount) + total(detail.rowsWithUnmappedCurrency),
     detailRowsWithoutDate: detail.rowsWithoutDate,
-    bankBalanceRowsUnattributed: bank.balanceRowsUnattributed,
-    bankRowsWithoutCurrency: bank.rowsWithoutCurrency,
+    bankBalanceRowsUnattributed: reportsUnattributed ? bank.balanceRowsUnattributed : 0,
+    bankRowsWithoutCurrency: reportsUnattributed ? bank.rowsWithoutCurrency : 0,
     detailRowsWithoutCurrency: detail.rowsWithoutCurrency,
     balanceChecked: checkBalances,
     summary: {

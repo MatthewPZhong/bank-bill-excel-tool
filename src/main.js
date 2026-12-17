@@ -11348,6 +11348,28 @@ function buildLegacyBundleChannelRestore(importedTemplateRecords, importedTempla
   return { channels: [], legacyChannelSources, assignments, orphanedTemplateNames, regroupedTemplateNames };
 }
 
+// v≤4 的包没有渠道名，导入后主 / 子模板才归入渠道（buildLegacyBundleChannelRestore）：先给出条目会归入的渠道名，供共用地区核对。
+//   与上面同一规则（假定包里各条目都会导入；主模板被跳过时子模板按普通模板导入，原有的共用地区不受影响）
+function createLegacyBundleChannelNameResolver(importedTemplates) {
+  const byKey = new Map(importedTemplates.filter((entry) => entry.templateKey).map((entry) => [entry.templateKey, entry]));
+  const referencedKeys = new Set(importedTemplates.map((entry) => entry.parentTemplateKey).filter(Boolean));
+  return (entry) => {
+    let current = entry;
+    const seen = new Set();
+    while (current.parentTemplateKey && !seen.has(current)) {
+      seen.add(current);
+      const parent = byKey.get(current.parentTemplateKey);
+      if (!parent) {
+        const external = database.getTemplateByKey(current.parentTemplateKey);
+        if (external) return external.channelName || external.name;
+        break;
+      }
+      current = parent;
+    }
+    return current !== entry || entry.isParent || (entry.templateKey && referencedKeys.has(entry.templateKey)) ? current.name : null;
+  };
+}
+
 // 模板包导入的第二、三轮，只处理第一轮成功导入的条目（succeededEntries）：
 //   第二轮写入模板级账户映射（v1.5.1，覆盖导入时也清除旧映射）；第三轮还原渠道与归属（v3.2.15，§5.3，v≤4 的主/子关系转为渠道）。
 //   被跳过的模板（表头重复、映射校验失败）保留原有映射与归属（v3.2.15 PR #246 审查）。
@@ -12285,6 +12307,7 @@ function registerTemplateHandlers() {
     const selectedPath = taskContext.fileEvidence.filePlan.inputs[0].filePath;
     try {
       // v3.2.31：账户映射表还没有升级（启动时备份失败等）时写不进按币种维护的映射。先整包拒绝，不能导入了新配置、留着旧映射
+      //   旧版全局映射还没有分配到各模板时同样拒绝：分配会按不分币种的旧格式重写全部模板的映射，币种会丢（Codex 审查第 3 轮）
       const bundleMappings = [...importedTemplates, ...importedChannels]
         .flatMap((item) => [
           ...(Array.isArray(item.accountMappings) ? item.accountMappings : []),
@@ -12293,7 +12316,14 @@ function registerTemplateHandlers() {
             .flatMap((conflict) => (conflict && Array.isArray(conflict.candidates) ? conflict.candidates : []))
             .flatMap((candidate) => (candidate && Array.isArray(candidate.rows) ? candidate.rows : []))
         ]);
-      if (!database.supportsAccountMappingBillCurrency() && bundleMappings.some((mapping) => normalizeCell(mapping && mapping.billCurrency))) {
+      const hasBillCurrencyMapping = bundleMappings.some((mapping) => normalizeCell(mapping && mapping.billCurrency));
+      if (hasBillCurrencyMapping && database.getSetting('account_mapping_migration_pending') === 'true') {
+        throw new FileValidationError(
+          'ACCOUNT_MAPPING_MIGRATION_PENDING',
+          '模板文件里有按币种维护的账户映射，本机的账户映射数据迁移尚未完成，没有导入任何模板。请先打开「账户映射」页面完成数据分配后再导入'
+        );
+      }
+      if (!database.supportsAccountMappingBillCurrency() && hasBillCurrencyMapping) {
         throw new FileValidationError(
           'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE',
           '模板文件里有按币种维护的账户映射，本机的账户映射表尚未完成升级，没有导入任何模板。请重启应用后再导入'
@@ -12313,6 +12343,7 @@ function registerTemplateHandlers() {
         owners: database.listStatementOutputOwnersWithSharedLocations(),
         templates: importedTemplates,
         channels: importedChannels,
+        channelNameOf: importedBundleVersion >= 5 ? undefined : createLegacyBundleChannelNameResolver(importedTemplates),
         findTemplate: (entry) => (entry.templateKey && database.getTemplateByKey(entry.templateKey)) || database.getTemplateByName(entry.name)
       });
       const sharedLocationSkips = new Map();
@@ -14435,6 +14466,8 @@ function readDualTemplateBankRows(templateConfig, inputFilePath) {
       expectedSourceHeaders: template.headers,
       selectedBigAccount: { merchantId: '', currency: '' },
       currencyBigAccountMapping: bankConfig.currencyBigAccountMapping || null,
+      // 币种的认法与制作明细时相同：共用地区的模板只认完全一致的名称（Codex 审查第 3 轮）
+      sharesLocations: Boolean((template.sharedLocations || []).length),
       preprocessRowFilterRules: null,
       crossSheetBackfillRule: bankConfig.crossSheetBackfillRule || null,
       crossSheetBackfillCurrencyCodes: bankConfig.crossSheetBackfillCurrencyCodes || null,
@@ -14662,7 +14695,9 @@ function runStatementDualTemplateCheck({ config, preparedBatch, scope, result, i
       balanceAdjustments,
       // 有银行文件没读完整时，找不到相等的余额记未比（相等的余额可能在没读到的行里）
       bankBalancesIncomplete: fileGapLines.length > 0,
-      excludeBankAccount: createDualTemplateAccountFilter(config.template)
+      excludeBankAccount: createDualTemplateAccountFilter(config.template),
+      // 按地区分组核对时，归不到账户、日期的银行行只由第一个地区报告
+      reportsUnattributed: !locationBatch || locationBatch.outputNames[0] === resolveStatementOutputName(config.template)
     });
     const usedTemplates = Array.from(new Set(bankFiles.map(({ source }) => source.templateId)))
       .map((templateId) => dualTemplateById.get(templateId));
@@ -18863,6 +18898,21 @@ function getAutomationScopeBlockingMessage(owners) {
     : '';
 }
 
+// v3.2.31：范围内明细模板全部取银行账户信息表、或勾选了共用地区的渠道 / 模板，账户表里没有可用账户时拦下（spec D3）。没有明细的
+//   任务不经过导入，在这里核对。同一渠道里还有账号取自账单列的子模板时不在这里拦——它的余额不依赖账户表；取账户表的子模板由
+//   导入时的核对拦下
+function getAutomationAccountTableBlockingMessage(owners) {
+  const problems = new Set();
+  (Array.isArray(owners) ? owners : []).forEach((owner) => {
+    const templates = (owner.kind === 'channel' ? database.listStatementChannelTemplates(Number(owner.id)) : [database.getTemplate(Number(owner.id))])
+      .filter((template) => template && normalizeTemplateType(template.templateType) !== TEMPLATE_TYPES.balance);
+    const needsTable = (template) => template.bigAccountMode === 'account-table' || (template.sharedLocations || []).length > 0;
+    if (!templates.length || !templates.every(needsTable)) return;
+    (statementAccountCheck().describeUnavailableAccounts(templates) || []).forEach((line) => problems.add(line));
+  });
+  return Array.from(problems).join('；');
+}
+
 // 按表头识别输入文件：明细、余额两类模板一起比较，返回最精确的命中及其归属（渠道 / 不属于渠道的普通模板）。
 function identifyAutomationInputFile(filePath) {
   return matchFileToTemplate(filePath, database.listTemplates()).map((template) => ({
@@ -19051,7 +19101,10 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
           details: generated.detailPaths.map((filePath, index) => ({
             filePath, fileName: generated.detailPublicNames[index], channel: generated.detailChannels[index]
           })),
-          warnings: generated.warnings,
+          // 另有渠道有交易时，只有收支为 0 的行的渠道生成不出余额不算失败：它只交付结转的余额（spec §3.4）
+          warnings: generated.detailBillDates.length
+            ? generated.warnings.filter((warning) => !(warning && warning.withoutTransactions))
+            : generated.warnings,
           detailBillDates: generated.detailBillDates,
           duplicate
         };
@@ -19076,6 +19129,7 @@ const automationStatementRuntime = Object.freeze({
   getBalanceTemplatePath: () => getBalanceTemplatePath(),
   getBlockingMessage: () => getAutomationBlockingMessage(),
   getScopeBlockingMessage: (owners) => getAutomationScopeBlockingMessage(owners),
+  getAccountTableBlockingMessage: (owners) => getAutomationAccountTableBlockingMessage(owners),
   identifyInputFile: (filePath) => identifyAutomationInputFile(filePath),
   previewDetailImport: (filePaths) => previewAutomationStatementImport(filePaths),
   generateDetail: (payload) => generateAutomationStatementFiles(payload),

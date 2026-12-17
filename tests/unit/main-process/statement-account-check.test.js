@@ -178,6 +178,28 @@ test('明细+余额账单模板核对：按地区分组时跳过同批由别的�
     .map((item) => [item.merchantId, item.status]);
   assert.equal(run(null).length, 2);
   assert.deepEqual(run((merchantId) => merchantId === 'A1').map(([merchantId]) => merchantId), ['U1']);
+  // 归不到账户的银行行只由一组报告，别的组仍按「余额不完整」处理
+  const unattributed = (reportsUnattributed) => {
+    const result = runDualTemplateCheck({
+      bankRows: [[...header, 'Balance'], [...us, 5], ['U1', '', '2026-12-01', 3, '', ''], ['', 'USD', '2026-12-01', 3, '', ''], ['', 'USD', '2026-12-01', '', '', 9]],
+      detailRows: [header, us], reportsUnattributed
+    });
+    return [result.bankRowsWithoutCurrency, result.bankRowsWithoutAccount.length, result.bankBalanceRowsUnattributed];
+  };
+  assert.deepEqual([unattributed(true), unattributed(false)], [[1, 1, 1], [0, 0, 0]]);
+});
+
+test('明细+余额账单模板核对：重读银行文件时币种的认法与制作明细相同（共用地区的模板只认完全一致的名称）', () => {
+  const calls = [];
+  const { readDualTemplateBankRows } = loadMain(['readDualTemplateBankRows'], {
+    normalizeCell: (value) => String(value ?? '').trim(), DUAL_TEMPLATE_BANK_BALANCE_FIELD: 'BankBalance', FIXED_FIELD_VALUE_PREFIX: '__FIXED__:', path: require('node:path'), fs: { existsSync: () => true },
+    buildStatementGenerationConfig: () => ({ exportTargetFields: [], mappingByTargetField: {} }), normalizeCrossSheetBackfillRule: () => null,
+    createStatementWorkbookReadGuard: () => null, buildMappedRows: (options) => { calls.push(options.sharesLocations); return []; }
+  });
+  [['EU'], undefined].forEach((sharedLocations) => readDualTemplateBankRows({
+    template: { name: 'ZXC-US', headers: ['Closing'], balanceCheckField: 'Closing', sharedLocations }, exportMappings: [], exportTargetFields: []
+  }, '/in/bank.xlsx'));
+  assert.deepEqual(calls, [true, false]);
 });
 
 test('选择大账号之前核对：账单自带的账号没有维护该币种时拦下；不进确认页的文件账号为空时只在有多个候选时拦下', () => {

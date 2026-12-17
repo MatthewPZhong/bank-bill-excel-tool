@@ -199,10 +199,30 @@ function createSeedOutputNameResolver(database, owner) {
   };
 }
 
+// 账户表里仍可用、却属于本归属没有勾选的地区的账户，返回它所属的渠道（没有时为空数组）。取消勾选某个地区后，它的历史余额在
+//   没有别的归属认领时仍看得到，不能就此改记成本归属自己的地区（Codex 审查第 3 轮 P1 ⚠️ 资金口径）。没有共用地区的归属按名称
+//   输出，只认「写入时记在别的地区名下、账户表也说属于那个地区」的记录（取消了全部勾选）
+function createSeedMisplacedChannelsResolver(database, owner) {
+  const { bankName } = splitTemplateName(owner.outputName);
+  const template = { name: owner.outputName, sharedLocations: owner.sharedNames.map((name) => splitTemplateName(name).location) };
+  const cache = new Map();
+  const identity = (name) => normalizeCell(name).normalize('NFC').toLowerCase();
+  return (record) => {
+    const writtenAs = normalizeCell(record.templateName);
+    if (!owner.sharedNames.length
+      && (owner.claims.has(writtenAs) || identity(splitTemplateName(writtenAs).bankName) !== identity(bankName))) return [];
+    const key = seedKeyOf({ ...record, billDate: '' });
+    if (!cache.has(key)) cache.set(key, database.resolveStatementAccountLocation(template, record.merchantId, record.currency));
+    const resolved = cache.get(key);
+    if (resolved.status !== 'out-of-scope') return [];
+    return owner.sharedNames.length || resolved.channels.some((channel) => identity(channel) === identity(writtenAs)) ? resolved.channels : [];
+  };
+}
 
 // v3.2.25 Billflow 自动化（无交易结转、余额账单合成）：按与余额管理页相同的归属口径（isVisibleToOwner）取出该渠道 / 模板
 //   的记录，返回文件里的原始记录（含 carryForward 标记）。无损读取：文件里有读不出来的记录时报错，不据残缺的记录结转。
 //   outputNameOf(record)：该条余额的输出名称（渠道 / 模板与别的地区共用时按账户自己的地区，v3.2.31）。
+//   misplacedChannelsOf(record)：账户属于没有勾选的地区时给出它所属的渠道，这样的余额不能结转、交付。
 function readOwnerSeedRecords({ database, storageRoot, owner }) {
   const resolved = resolveSeedOwner(database, owner);
   const records = readBalanceSeedRecordsStrict(storageRoot, resolved.bankName)
@@ -217,7 +237,8 @@ function readOwnerSeedRecords({ database, storageRoot, owner }) {
       fileIdentity: resolved.fileIdentity
     },
     records,
-    outputNameOf: createSeedOutputNameResolver(database, resolved)
+    outputNameOf: createSeedOutputNameResolver(database, resolved),
+    misplacedChannelsOf: createSeedMisplacedChannelsResolver(database, resolved)
   };
 }
 
@@ -527,7 +548,7 @@ function previewSeedImport({ database, storageRoot, owner = null, records, skipp
   };
 
   // 文件的开户地与账号实际所属的渠道不同时返回实际所属（v3.2.31，Codex 审查第 2 轮 P1 ⚠️ 资金口径）：先看账户表里该账号 +
-  //   币种在同一银行的地区；账户表判断不了时，看余额管理里该账号 + 币种其他日期的余额记在哪个渠道。都判断不了时返回 ''
+  //   币种在同一银行的地区；账户表判断不了时，看余额管理里该账号 + 币种其他日期的余额记在哪个渠道。相同返回 ''，都判断不了返回 null
   const misplacedOwnerOf = (record, target) => {
     const { bankName, location } = splitTemplateName(target.outputName);
     const sameText = (left, right) => normalizeCell(left).normalize('NFC').toLowerCase() === normalizeCell(right).normalize('NFC').toLowerCase();
@@ -542,8 +563,18 @@ function previewSeedImport({ database, storageRoot, owner = null, records, skipp
       // 共用地区的名称各算各的，渠道名与子模板名算渠道自己的
       names.add(claim.sharedName || claim.outputName);
     });
-    return !names.size || names.has(target.outputName) ? '' : [...names].join('、');
+    if (!names.size) return null;
+    return names.has(target.outputName) ? '' : [...names].join('、');
   };
+
+  // 账户表与已有余额都判断不了归属的账号：同一文件里各日期写的开户地须一致，不能一天记在一个渠道（Codex 审查第 3 轮）
+  const channelsByAccount = new Map();
+  const accountKeyOf = (record, target) => JSON.stringify([target.owner.fileIdentity, seedKeyOf({ ...record, billDate: '' })]);
+  candidates.forEach((sameKey) => sameKey.forEach(({ record, target }) => {
+    const key = accountKeyOf(record, target);
+    if (!channelsByAccount.has(key)) channelsByAccount.set(key, new Set());
+    channelsByAccount.get(key).add(target.outputName);
+  }));
 
   const rows = [];
   candidates.forEach((sameKey, key) => {
@@ -602,6 +633,15 @@ function previewSeedImport({ database, storageRoot, owner = null, records, skipp
     const misplaced = misplacedOwnerOf(first, target);
     if (misplaced) {
       blocked.push({ ...base, reason: `这一账号的余额属于「${misplaced}」，与文件的开户地不同，请核对文件、账户管理的银行账户信息表或余额管理里的记录` });
+      return;
+    }
+    const fileChannels = channelsByAccount.get(accountKeyOf(first, target));
+    if (misplaced === null && fileChannels.size > 1) {
+      blocked.push({
+        ...base,
+        reason: `文件里这一账号的余额分别写在 ${[...fileChannels].map((name) => `「${name}」`).join('、')} 下，银行账户信息表与余额管理里都查不到它属于哪个渠道，`
+          + '请修正文件或更新银行账户信息表后重新导入'
+      });
       return;
     }
     if (!record) {

@@ -7,9 +7,12 @@
 const { describeSharedLocationConflicts, splitName } = require('../backend/database/statement-shared-location-repository');
 
 // owners：本机的输出归属 [{ ownerType, id, name, sharedLocations }]；templates / channels：包内容；
-// findTemplate(entry)：该条目会覆盖的本机模板（没有为 null）
-function createBundleSharedLocationPlan({ owners = [], templates = [], channels = [], findTemplate = () => null } = {}) {
+// findTemplate(entry)：该条目会覆盖的本机模板（没有为 null）；channelNameOf(entry)：条目导入后归入的渠道（v≤4 的包按主 / 子模板推出）
+function createBundleSharedLocationPlan({
+  owners = [], templates = [], channels = [], findTemplate = () => null, channelNameOf = (entry) => entry.channelName
+} = {}) {
   let current = owners.slice();
+  const committed = new Set();
   const packedChannels = new Map(channels.map((channel) => [channel.name, channel]));
   const localIdOf = (entry) => {
     const template = findTemplate(entry);
@@ -21,7 +24,7 @@ function createBundleSharedLocationPlan({ owners = [], templates = [], channels 
   function resolveOwner(channelName, entry) {
     if (channelName) {
       const packed = packedChannels.get(channelName);
-      const memberIds = new Set(templates.filter((item) => item.channelName === channelName).map(localIdOf).filter((id) => id !== null));
+      const memberIds = new Set(templates.filter((item) => channelNameOf(item) === channelName).map(localIdOf).filter((id) => id !== null));
       const local = current.find((owner) => owner.ownerType === 'channel' && owner.name === channelName);
       // 本机的同名普通模板归入该渠道时，它勾选的地区随之移到渠道（写入见 restoreTemplateBundleStatementChannels）
       const sameNamed = current.find((owner) => owner.ownerType === 'template' && owner.name === channelName && memberIds.has(owner.id));
@@ -51,25 +54,26 @@ function createBundleSharedLocationPlan({ owners = [], templates = [], channels 
   return {
     // 冲突说明，空数组 = 可以导入
     check(entry) {
-      const template = entry.channelName || entry.sharedLocations ? null : findTemplate(entry);
+      const channelName = channelNameOf(entry);
+      const template = channelName || entry.sharedLocations ? null : findTemplate(entry);
       const channel = template && template.channelName
         && current.find((owner) => owner.ownerType === 'channel' && owner.name === template.channelName);
       // 共用地区记在渠道上，包里却是不属于渠道的模板、又没有共用地区：照单覆盖会丢掉地区、全部按模板名出账
       if (channel && channel.sharedLocations.length) {
         return [`本机的该模板属于共用了其他地区的渠道「${channel.name}」，模板文件里不属于渠道，也没有共用地区`];
       }
-      const resolved = resolveOwner(entry.channelName, entry);
+      const resolved = resolveOwner(channelName, entry);
       // 本机是共用了其他地区的普通模板、或属于另一个共用了其他地区的渠道，包里归入某个渠道、又没有写明渠道共用哪些地区：归入后
       //   这些地区没有着落，同样不导入。按导入前的本机归属看（同一渠道里先导入的条目会把它算作已归入）
-      const packed = entry.channelName ? packedChannels.get(entry.channelName) : null;
-      if (entry.channelName && !(packed && packed.sharedLocations)) {
+      const packed = channelName ? packedChannels.get(channelName) : null;
+      if (channelName && !(packed && packed.sharedLocations)) {
         const member = findTemplate(entry);
         const local = member && member.channelName
-          ? owners.find((owner) => owner.ownerType === 'channel' && owner.name === member.channelName && owner.name !== entry.channelName)
+          ? owners.find((owner) => owner.ownerType === 'channel' && owner.name === member.channelName && owner.name !== channelName)
           : owners.find((owner) => isTemplate(owner, localIdOf(entry)));
         const dropped = local ? local.sharedLocations.filter((location) => !resolved.owner.sharedLocations.includes(location)) : [];
         if (dropped.length) {
-          return [`本机的${local.ownerType === 'channel' ? '渠道' : '模板'}「${local.name}」共用了 ${dropped.join('、')}，模板文件把它归入渠道「${entry.channelName}」，渠道没有共用这些地区`];
+          return [`本机的${local.ownerType === 'channel' ? '渠道' : '模板'}「${local.name}」共用了 ${dropped.join('、')}，模板文件把它归入渠道「${channelName}」，渠道没有共用这些地区`];
         }
       }
       return conflictLines(resolved);
@@ -77,8 +81,11 @@ function createBundleSharedLocationPlan({ owners = [], templates = [], channels 
     checkChannel: (channelName) => conflictLines(resolveOwner(channelName, null)),
     // 条目已写入：后面的条目按它导入后的归属核对
     commit(entry, templateId) {
-      const { owner, replaces } = resolveOwner(entry.channelName, entry);
-      current = current.filter((item) => !replaces(item));
+      const { owner, replaces } = resolveOwner(channelNameOf(entry), entry);
+      // 同一渠道里还没有导入的模板可能会被跳过，仍占着自己原来的地区，等它自己导入时再取代（Codex 审查第 3 轮）
+      const pendingIds = new Set(templates.filter((item) => item !== entry && !committed.has(item)).map(localIdOf).filter((id) => id !== null));
+      committed.add(entry);
+      current = current.filter((item) => !replaces(item) || (item.ownerType === 'template' && pendingIds.has(item.id)));
       // 与本机归属同样带上银行、地区：后面的条目按它们判断冲突
       current.push({ ...owner, ...splitName(owner.name), ...(owner.ownerType === 'template' ? { id: Number(templateId) } : {}) });
     }

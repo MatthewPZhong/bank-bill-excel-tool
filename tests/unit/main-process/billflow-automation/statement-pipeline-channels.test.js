@@ -18,12 +18,12 @@ const HEADER = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount'
 const LOCATIONS = { 'U1|USD': 'US', 'E1|EUR': 'EU', 'A1|AUD': 'AU' };
 const DAY = '2026-12-02';
 
-function setup(t, { otherBank = false } = {}) {
+function setup(t, { otherBank = false, sharedLocations = ['EU', 'AU'] } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-channels-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const storageRoot = path.join(base, 'storage');
   fs.mkdirSync(storageRoot, { recursive: true });
-  const template = { id: 1, name: 'ZXC-US', channelId: null, channelName: null, sharedLocations: ['EU', 'AU'] };
+  const template = { id: 1, name: 'ZXC-US', channelId: null, channelName: null, sharedLocations };
   const other = { id: 2, name: 'QRS-US', channelId: null, channelName: null, sharedLocations: [] };
   const templates = otherBank ? [template, other] : [template];
   const state = { details: [], withoutBalance: [] };
@@ -48,9 +48,10 @@ function setup(t, { otherBank = false } = {}) {
       listAutomationInstitutionBindings: () => templates.map((item) => ({
         institutionCode: 'ZXC', ownerKind: 'template', ownerId: item.id, ownerName: item.name, valid: true
       })),
-      resolveStatementAccountLocation: (_template, merchantId, currency) => {
+      resolveStatementAccountLocation: (scope, merchantId, currency) => {
         const location = LOCATIONS[`${merchantId}|${currency}`];
-        return location ? { status: 'ok', location } : { status: 'account-not-found' };
+        if (!location) return { status: 'account-not-found' };
+        return ['US', ...scope.sharedLocations].includes(location) ? { status: 'ok', location } : { status: 'out-of-scope', channels: [`ZXC-${location}`] };
       }
     },
     getStorageRoot: () => storageRoot,
@@ -122,6 +123,27 @@ test('合并交付：一份余额账单按账户自己的地区写所在地，�
     ['ZXC', 'AU', 'A1'], ['ZXC', 'EU', 'E1'], ['ZXC', 'EU', 'OLD'], ['ZXC', 'US', 'U1']
   ]);
   assert.deepEqual(seedWriters(), { A1: 'ZXC-AU', E1: 'ZXC-EU', OLD: 'ZXC-EU', U1: 'ZXC-US' });
+});
+
+test('账户属于没有勾选的地区：历史余额不改记到模板自己的地区，任务失败、不写余额；账户表里查不到的不拦', async (t) => {
+  for (const [sharedLocations, blocked] of [[['EU'], true], [[], true], [['EU', 'AU'], false]]) {
+    const { seed, run, seedWriters } = setup(t, { sharedLocations });
+    seed('U1', 'USD', 'ZXC-US');
+    seed('A1', 'AUD', 'ZXC-AU');
+    seed('OLD', 'EUR', 'ZXC-CA');
+    if (!blocked) {
+      await run({ billType: 'D' });
+      continue;
+    }
+    await assert.rejects(run({ billType: 'D' }), (error) => error.code === 'AUTOMATION_BALANCE_LOCATION_NOT_SHARED'
+      && /有 1 个账号/.test(error.message) && /A1.*ZXC-AU/.test(error.detailLines[0]) && !/A1/.test(error.logLines[0]));
+    assert.deepEqual(seedWriters(), {});
+  }
+  // 没有共用地区的模板按名称输出：一直记在自己名下的账户，即使账户表写的是别的地区也照旧
+  const { seed, run, seedWriters } = setup(t, { sharedLocations: [] });
+  seed('A1', 'AUD', 'ZXC-US');
+  await run({ billType: 'D' });
+  assert.deepEqual(seedWriters(), { A1: 'ZXC-US' });
 });
 
 test('合并交付：只有一个地区有余额时用该地区的名称', async (t) => {

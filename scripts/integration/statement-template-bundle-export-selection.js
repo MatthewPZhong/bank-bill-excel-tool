@@ -157,7 +157,7 @@ function createMain(database, overrides = {}) {
     'isWholeTemplateLibrarySelection', 'createTemplateLibraryManagedPathError',
     'writeTemplateBundleFile', 'buildTemplateLibraryPayload', 'toBundleAccountMapping', 'normalizeBundleAccountMappings',
     // 导入的第二、三轮：模板级账户映射、渠道与归属还原（真实实现）
-    'restoreBundleFollowUpRounds', 'buildBundleV5ChannelRestore', 'buildLegacyBundleChannelRestore'
+    'restoreBundleFollowUpRounds', 'buildBundleV5ChannelRestore', 'buildLegacyBundleChannelRestore', 'createLegacyBundleChannelNameResolver'
   ], {
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
@@ -682,6 +682,59 @@ async function verifySharedLocations(dir) {
   const channelsBefore = pending.database.listStatementChannels().length;
   assertEq([(await pending.handlers.importBundle(conflictOnly)).status, pending.handlers.lastErrorCode(), pending.database.listStatementChannels().length],
     ['error', 'ACCOUNT_MAPPING_BILL_CURRENCY_UNAVAILABLE', channelsBefore], '⑧ 映射表未升级：按币种的映射只在冲突候选里时同样整包拒绝');
+  // 旧版全局账户映射还没有分配到各模板：分配会按不分币种的旧格式重写，含按币种映射的包先拒绝
+  const distributing = openTarget('shared-migration-pending');
+  distributing.database.setSetting('account_mapping_migration_pending', 'true');
+  assertEq([(await distributing.handlers.importBundle(whole)).status, distributing.handlers.lastErrorCode(), distributing.database.listTemplates().length],
+    ['error', 'ACCOUNT_MAPPING_MIGRATION_PENDING', 0], '⑧ 账户映射数据迁移未完成：含按币种映射的包整包拒绝');
+  assertEq((await distributing.handlers.importBundle(unused)).status, 'success', '⑧ 账户映射数据迁移未完成：不含按币种映射的包照常导入');
+
+  // 本机共用 EU 的 ZXC-GB 会因归入渠道 ZXC-US 而丢掉 EU：它被跳过后仍占着 EU，同包里独立的 ZXC-EU 也不导入
+  const grouped = openDatabase(path.join(dir, 'shared-grouped-source.sqlite'));
+  const groupedMain = createMain(grouped);
+  const groupedIds = [['ZXC-US', '附言庚'], ['ZXC-GB', '附言辛'], ['ZXC-EU', '附言壬']].map(([name, header]) => defineTemplate(grouped, groupedMain, name, header).id);
+  const groupedExporter = loadTemplateHandlers(grouped, groupedMain);
+  const groupedFile = path.join(dir, 'out', 'shared-grouped.json');
+  groupedExporter.setSaveDialogResult({ canceled: false, filePath: groupedFile });
+  await groupedExporter.exportBundle({ templateIds: groupedIds });
+  const sharedOwner = async (name) => {
+    const target = openTarget(name);
+    await target.handlers.importBundle(rewrite(groupedFile, `${name}-base`, (bundle) => {
+      bundle.templates = bundle.templates.filter((item) => item.name !== 'ZXC-EU');
+    }));
+    const { id } = target.database.getTemplateByName('ZXC-GB');
+    target.database.saveMappings(id, target.database.getTemplateMappings(id).mappings, [], [], 'auto', null, { sharedLocations: ['EU'] });
+    return target;
+  };
+  for (const order of [['ZXC-US', 'ZXC-GB', 'ZXC-EU'], ['ZXC-EU', 'ZXC-GB', 'ZXC-US']]) {
+    const target = await sharedOwner(`shared-skipped-${order[0]}`);
+    const result = await target.handlers.importBundle(rewrite(groupedFile, `shared-skipped-${order[0]}`, (bundle) => {
+      bundle.bundleVersion = 16;
+      bundle.channels = [{ name: 'ZXC-US', accountMappings: [], accountMappingConflicts: [] }];
+      bundle.templates = order.map((name) => ({
+        ...bundle.templates.find((item) => item.name === name), ...(name === 'ZXC-EU' ? {} : { channelName: 'ZXC-US' })
+      }));
+    }));
+    assertTrue(result.message.includes('共用了 EU') && result.message.includes('「ZXC-EU」已由模板「ZXC-GB」共用'), `⑧ 被跳过的模板仍占着原来的地区：${result.message}`);
+    assertEq(shownNames(target.database), ['ZXC-GB/EU', 'ZXC-US'], `⑧ 同一地区没有两个归属（${order[0]} 在前）`);
+  }
+  // v4 及更早的包按主 / 子模板归入渠道：同样不丢掉子模板勾选的地区；主模板自己勾选的随同名渠道保留
+  const legacyParent = (parentName, childName) => (bundle) => {
+    const entry = (name) => bundle.templates.find((item) => item.name === name);
+    Object.assign(entry(parentName), { isParent: true });
+    Object.assign(entry(childName), { parentTemplateKey: entry(parentName).templateKey });
+    bundle.templates = [entry(parentName), entry(childName)];
+    bundle.bundleVersion = 4;
+    delete bundle.channels;
+  };
+  const legacyChild = await sharedOwner('shared-legacy-child');
+  const childResult = await legacyChild.handlers.importBundle(rewrite(groupedFile, 'shared-legacy-child', legacyParent('ZXC-US', 'ZXC-GB')));
+  assertTrue(childResult.message.includes('共用了 EU'), `⑧ v4 包会让子模板丢掉共用地区时跳过：${childResult.message}`);
+  assertEq(shownNames(legacyChild.database), ['ZXC-GB/EU', 'ZXC-US'], '⑧ v4 包：子模板保持普通模板与原来的共用地区');
+  const legacyRoot = await sharedOwner('shared-legacy-root');
+  await legacyRoot.handlers.importBundle(rewrite(groupedFile, 'shared-legacy-root', legacyParent('ZXC-GB', 'ZXC-US')));
+  assertEq(shownNames(legacyRoot.database), ['ZXC-GB/EU'], '⑧ v4 包：主模板勾选的地区随同名渠道保留');
+
   // MerchantId 取银行账户信息表的模板可以没有原来维护的大账号
   const withoutBigAccounts = openTarget('shared-without-big-accounts');
   assertEq((await withoutBigAccounts.handlers.importBundle(rewrite(ordinary, 'shared-no-big-accounts', (bundle) => { bundle.templates[0].bigAccounts = []; }))).message,

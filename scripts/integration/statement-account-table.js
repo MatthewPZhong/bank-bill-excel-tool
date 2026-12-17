@@ -22,7 +22,7 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const BANK_ID = '88001234';
 const OTHER_ID = '88005678';
 const ACCOUNTS = { US: '7001000000000001', EU: '7002000000000002', AU: '7003000000000003', CA: '7004000000000004', US2: '7001000000000005', Q_US: '8001000000000001', Q_HK: '8002000000000002',
-  R_A: '9001000000000001', R_B: '9001000000000002', R_C: '9001000000000003', R_OWN: '9001000000000004' };
+  R_A: '9001000000000001', R_B: '9001000000000002', R_C: '9001000000000003', R_OWN: '9001000000000004', P_US: '6001000000000001', P_EU: '6002000000000002' };
 const HEADERS = ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'];
 const RTY_HEADERS = ['Txn Date', 'Txn Ccy', 'Paid In', 'Paid Out'];
 const RTY_COLUMN_HEADERS = ['Txn Date', 'Txn Account', 'Txn Ccy', 'Paid In', 'Paid Out'];
@@ -68,6 +68,7 @@ function parent() {
     return filePath;
   };
   const statement = (name, rows) => writeXlsx(path.join(sources, name), [HEADERS, ...rows]);
+  const poiHeaders = (location) => ['Day', 'Acct', 'Cur', 'Cr', 'Dr', `Memo ${location}`];
   const readSheet = (filePath) => {
     const workbook = XLSX.readFile(filePath, { raw: true });
     const [header, ...rows] = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, raw: true, defval: '' });
@@ -121,7 +122,18 @@ function parent() {
     const rtyColumnTemplateId = database.upsertTemplate({ name: 'RTY-US-column', sourceFileName: 'RTY2.xlsx', headers: RTY_COLUMN_HEADERS }).id;
     database.saveMappings(rtyColumnTemplateId, rtyMappings('Txn Account'), [], [], undefined, null, { channelAssignment: { mode: 'join', channelId: rtyChannelId } });
     database.saveAccountMappings({ channelId: rtyChannelId }, [{ bankAccountId: 'R-PORTAL', clearingAccountId: ACCOUNTS.R_C }]);
-    database.replaceAutomationInstitutionBindings([{ institutionCode: 'ZXC', ownerKind: 'template', ownerId: templateId }]);
+    // 两个各自独立的模板，账号取自账单列（分渠道交付时一个有交易、一个只有收支为 0 的行）
+    const poiTemplateIds = ['US', 'EU'].map((location) => {
+      const id = database.upsertTemplate({ name: `POI-${location}`, sourceFileName: 'POI.xlsx', headers: poiHeaders(location) }).id;
+      database.saveMappings(id, [
+        map('BillDate', 'Day'), map('MerchantId', 'Acct'), map('Currency', 'Cur'), map('Credit Amount', 'Cr'), map('Debit Amount', 'Dr'), map('Balance', '通过发生额计算')
+      ], [], [], undefined, null, {});
+      return id;
+    });
+    database.replaceAutomationInstitutionBindings([
+      { institutionCode: 'ZXC', ownerKind: 'template', ownerId: templateId },
+      ...poiTemplateIds.map((ownerId) => ({ institutionCode: 'POI', ownerKind: 'template', ownerId }))
+    ]);
     database.close();
 
     const accountHeaders = [...SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers];
@@ -143,6 +155,8 @@ function parent() {
     seed('ZXC-US', ACCOUNTS.US2, 'USD', 500, '2026-12-03');
     seed('QWE-US-2', ACCOUNTS.Q_US, 'USD', 10);
     seed('QWE-HK', ACCOUNTS.Q_HK, 'HKD', 20);
+    seed('POI-US', ACCOUNTS.P_US, 'USD', 30, '2026-12-07');
+    seed('POI-EU', ACCOUNTS.P_EU, 'EUR', 40, '2026-12-07');
     seed('RTY-US', ACCOUNTS.R_A, 'USD', 10);
     seed('RTY-US', ACCOUNTS.R_C, 'USD', 10);
 
@@ -165,15 +179,15 @@ function parent() {
     const rtyColumnBlank = writeXlsx(path.join(sources, 'RTY-column-blank.xlsx'), [RTY_COLUMN_HEADERS, ['2026-12-03', 'R-PORTAL', 'USD', 9, ''], ['2026-12-03', '', 'USD', 8, '']]);
 
     // ===== Billflow 任务 =====
-    const stageTask = (folder, { billType, date, file = null }) => {
+    const stageTask = (folder, { billType, date, institutionCode = 'ZXC', file = null, files: inputs = file ? [file] : [] }) => {
       const directory = path.join(exchange, 'inbox', folder);
       fs.mkdirSync(directory, { recursive: true });
-      const files = file ? [file].map(([name, rows]) => {
-        const bytes = fs.readFileSync(writeXlsx(path.join(directory, name), [HEADERS, ...rows]));
+      const files = inputs.map(([name, rows, headers = HEADERS]) => {
+        const bytes = fs.readFileSync(writeXlsx(path.join(directory, name), [headers, ...rows]));
         return { name, billType: 'TRANSACTION', bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), rows: rows.length };
-      }) : [];
+      });
       fs.writeFileSync(path.join(directory, 'request.json'), JSON.stringify({
-        version: 1, taskId: `task-${folder}`, folder, institutionCode: 'ZXC', institutionName: 'ZXC', billType,
+        version: 1, taskId: `task-${folder}`, folder, institutionCode, institutionName: institutionCode, billType,
         startDate: date, endDate: date, createdAt: '2026-12-05T07:15:00.000Z', files
       }));
       return folder;
@@ -188,9 +202,15 @@ function parent() {
         ['2026-12-06', 'USD', 4, '', 'u'], ['2026-12-06', 'AUD', 6, '', 'a'], ['2026-12-06', 'AUD', 7, '', 'a']
       ]] }),
       splitD: stageTask('2026-12-07_ZXC_split-d', { billType: 'D', date: '2026-12-07' }),
+      splitZero: stageTask('2026-12-08_POI_split-zero', { billType: 'B', date: '2026-12-08', institutionCode: 'POI', files: [
+        ['POI-us.xlsx', [['2026-12-08', ACCOUNTS.P_US, 'USD', 4, '', 'u']], poiHeaders('US')],
+        ['POI-eu.xlsx', [['2026-12-08', ACCOUNTS.P_EU, 'EUR', 0, 0, 'e']], poiHeaders('EU')]
+      ] }),
       splitFail: stageTask('2026-12-08_ZXC_split-fail', { billType: 'B', date: '2026-12-08', file: [`C-${BANK_ID}.xlsx`, [
         ['2026-12-08', 'USD', 4, '', 'u'], ['2026-12-08', 'GBP', 6, '', 'g']
-      ]] })
+      ]] }),
+      noTableD: stageTask('2026-12-02_ZXC_no-table-d', { billType: 'D', date: '2026-12-02' }),
+      unshared: stageTask('2026-12-08_ZXC_unshared', { billType: 'D', date: '2026-12-08' })
     };
     const ready = (folder) => ({ op: 'deliver', folder });
 
@@ -202,7 +222,8 @@ function parent() {
       { op: 'import', id: 'withoutTable', file: mixed, templateId: '__FILENAME_MAPPING__' },
       { op: 'call', id: 'templates', api: 'templates.list', args: [] },
       { op: 'call', id: 'enableFirst', api: 'automation.setEnabled', args: [true] },
-      ready(tasks.noTable),
+      ready(tasks.noTable), ready(tasks.noTableD),
+      { op: 'tree', id: 'afterNoTable' },
       { op: 'call', id: 'disableFirst', api: 'automation.setEnabled', args: [false] },
       // 导入账户表
       { op: 'files', files: [accountFile] },
@@ -244,10 +265,15 @@ function parent() {
       // 分渠道交付
       { op: 'call', id: 'split', api: 'automation.setSplitByChannel', args: [true] },
       { op: 'call', id: 'splitSettings', api: 'automation.getSettings', args: [] },
-      ready(tasks.splitB), ready(tasks.splitD), ready(tasks.splitFail),
+      ready(tasks.splitB), ready(tasks.splitD), ready(tasks.splitZero), ready(tasks.splitFail),
       { op: 'copy', from: path.join(exchange, 'outbox', tasks.mergedD), to: path.join(temp, 'merged-d-first') },
       // 改了勾选后重新投递相同内容：重新生成
-      { op: 'redeliver', folder: tasks.mergedD }
+      { op: 'redeliver', folder: tasks.mergedD },
+      // 取消勾选 AU，AU 的账户与历史余额都还在
+      { op: 'call', id: 'unshare', api: 'templates.saveMappings', args: [{
+        templateId, mappings: zxcMappings, bigAccounts: [], fixedAssignments: [], dateFormat: 'auto', sharedLocations: ['EU']
+      }] },
+      ready(tasks.unshared)
     ];
 
     const child = spawnSync(require('electron'), [__filename], {
@@ -372,6 +398,16 @@ function parent() {
     check(!failed.message.includes(BANK_ID), '失败原因不含完整账号', failed.message);
     const seeds = readBalanceSeedRecords(storageRoot, 'ZXC');
     check(!seeds.some((record) => record.billDate === '2026-12-08'), '失败的任务没有留下余额');
+    const splitZero = readResult(outbox(tasks.splitZero));
+    equal([splitZero.status, splitZero.files && splitZero.files.map((file) => [file.billType, file.channel, file.rows])], ['ok', [
+      ['TRANSACTION', 'POI-US', 1], ['BALANCE', 'POI-US', 1], ['BALANCE', 'POI-EU', 1]
+    ]], `某个渠道只有收支为 0 的行：只交付它的余额，其他渠道照常 ${splitZero.message || ''}`);
+    equal(state.unshare.status, 'success', `取消勾选 AU ${state.unshare.message || ''}`);
+    const unshared = readResult(outbox(tasks.unshared));
+    check(unshared.status === 'error' && /没有勾选的地区/.test(unshared.message), '取消勾选后，该地区的历史余额不改记到模板自己的地区：任务失败', unshared);
+    const noTableD = readResult(outbox(tasks.noTableD));
+    check(noTableD.status === 'error' && /账户管理/.test(noTableD.message), '账户表没有导入：没有明细的任务同样失败', noTableD);
+    check(!state.afterNoTable.seeds.some(([, billDate]) => billDate === '2026-12-02'), '账户表没有导入：没有补入结转余额', state.afterNoTable.seeds);
     equal(readResult(outbox(tasks.mergedD)).files.map((file) => file.name),
       ['ZXC-AU-BALANCE-2026-12-05.xlsx', 'ZXC-EU-BALANCE-2026-12-05.xlsx', 'ZXC-US-BALANCE-2026-12-05.xlsx'],
       '改了勾选后重新投递相同内容：按新的交付方式重新生成');
