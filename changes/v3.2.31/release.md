@@ -62,3 +62,7 @@
 | 时间点 | 命令 / 检查 | 结果 |
 | --- | --- | --- |
 | `ddaedc5f`（功能分支） | lint、单测 4 分片、33 个相关集成脚本、smoke、架构检查 | 全部通过 |
+| `088f8b03` | 分步 `release-check` | lint、smoke 通过；架构检查报 ARCH-POLICY-HISTORY（合入的 `origin/main` 仍是两个弹窗边界放宽前的旧值）；单测 5 条与集成 `fund-transfer-recon-account-mapping` 失败，原因是新建的工作树没有 `node_modules` 链接，补上后通过 |
+| `5e18bce7`（策略历史补登 2 条） | 重新完整执行分步 `release-check`：lint → 架构检查 → smoke → 单测 4 分片 → 集成 | 全部通过：架构检查 819 个提交；单测 11130 项（通过 11127、失败 0、跳过 3）；集成 112 个脚本、4939 项。之后的提交只改集成测试清单与本记录 |
+
+Windows 打包由 PR 的 CI 验证，结果见 PR 与发布后的补记。
