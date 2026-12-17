@@ -11349,11 +11349,12 @@ function buildLegacyBundleChannelRestore(importedTemplateRecords, importedTempla
 }
 
 // v≤4 的包没有渠道名，导入后主 / 子模板才归入渠道（buildLegacyBundleChannelRestore）：先给出条目会归入的渠道名，供共用地区核对。
-//   与上面同一规则（假定包里各条目都会导入；主模板被跳过时子模板按普通模板导入，原有的共用地区不受影响）
+//   与上面同一规则。isSkipped(entry)：按哪些条目没有导入来推（主模板被跳过时，子模板按普通模板导入，Codex 审查第 4 轮）
 function createLegacyBundleChannelNameResolver(importedTemplates) {
   const byKey = new Map(importedTemplates.filter((entry) => entry.templateKey).map((entry) => [entry.templateKey, entry]));
-  const referencedKeys = new Set(importedTemplates.map((entry) => entry.parentTemplateKey).filter(Boolean));
-  return (entry) => {
+  return (entry, isSkipped = () => false) => {
+    const referencedKeys = new Set(importedTemplates.filter((item) => item === entry || !isSkipped(item))
+      .map((item) => item.parentTemplateKey).filter(Boolean));
     let current = entry;
     const seen = new Set();
     while (current.parentTemplateKey && !seen.has(current)) {
@@ -11364,6 +11365,7 @@ function createLegacyBundleChannelNameResolver(importedTemplates) {
         if (external) return external.channelName || external.name;
         break;
       }
+      if (isSkipped(parent)) break;
       current = parent;
     }
     return current !== entry || entry.isParent || (entry.templateKey && referencedKeys.has(entry.templateKey)) ? current.name : null;
@@ -12314,7 +12316,8 @@ function registerTemplateHandlers() {
           // 待处理的冲突里各候选的映射同样要按币种写入
           ...(Array.isArray(item.accountMappingConflicts) ? item.accountMappingConflicts : [])
             .flatMap((conflict) => (conflict && Array.isArray(conflict.candidates) ? conflict.candidates : []))
-            .flatMap((candidate) => (candidate && Array.isArray(candidate.rows) ? candidate.rows : []))
+            // 与 expandAccountMappingCandidate 同口径：没有 rows 时候选自己就是一行
+            .flatMap((candidate) => (candidate && Array.isArray(candidate.rows) && candidate.rows.length ? candidate.rows : [candidate]))
         ]);
       const hasBillCurrencyMapping = bundleMappings.some((mapping) => normalizeCell(mapping && mapping.billCurrency));
       if (hasBillCurrencyMapping && database.getSetting('account_mapping_migration_pending') === 'true') {
@@ -12351,6 +12354,7 @@ function registerTemplateHandlers() {
       const importEntry = (entry, { postponesConflict }) => {
         if (!entry.name || !entry.headers.length) {
           skippedCount += 1;
+          sharedLocationPlan.skip(entry);
           return false;
         }
 
@@ -12366,6 +12370,7 @@ function registerTemplateHandlers() {
           );
           if (bundleConflict) {
             skippedCount += 1;
+            sharedLocationPlan.skip(entry);
             appendActivityLogEntry({
               level: 'warning',
               message: `Bundle 导入跳过模板「${entry.name}」：表头与已有模板「${bundleConflict.name}」重复`
@@ -12373,7 +12378,7 @@ function registerTemplateHandlers() {
             return false;
           }
 
-          const sharedLocationConflicts = sharedLocationPlan.check(entry);
+          const sharedLocationConflicts = sharedLocationPlan.check(entry, { assumesPending: !postponesConflict });
           if (sharedLocationConflicts.length && postponesConflict) return true;
           if (sharedLocationConflicts.length) {
             sharedLocationSkips.set(entry.channelName ? `渠道「${entry.channelName}」` : `模板「${entry.name}」`, sharedLocationConflicts);
@@ -12502,6 +12507,7 @@ function registerTemplateHandlers() {
         } catch (error) {
           if (error instanceof FileValidationError) {
             skippedCount += 1;
+            sharedLocationPlan.skip(entry);
             // v3.2.21：记下跳过的模板与原因（如旧版本模板包里失效的逻辑取值候补），导入结果只给出跳过数量。
             //   模板名（用户填写）与原因中的账号等编号不写进日志：条目里的大账号原样出现时整体替换（不论写法），其余长数字只写位数（release 审查）
             const entryAccountValues = collectTemplateAccountValuesForLog(entry);
@@ -16175,7 +16181,9 @@ function generateMultiTemplateGroupFiles({
   inputFilePaths,
   // v3.2.25 Billflow 自动化：写出记录由调用方持有（失败回滚、成功提交都由调用方决定，以便把结转、余额校验的写入
   //   纳入同一批）。传入时本函数不提交、不回滚、不改界面会话，直接返回本次生成的结果。
-  externalOutputJournal = null
+  externalOutputJournal = null,
+  // v3.2.31 分渠道交付：没有一行明细的组（收支全为 0 的拆分 / 合并账单等）在别的组有明细时跳过、只留提示，不让整批失败
+  skipsEmptyGroups = false
 }) {
   // v3.2.31：有模板勾选了「不同地区共用该模板」时，账号确定后才分得出地区：所选大账号先整批注入
   if (selectedBigAccount && !entriesResolved && entriesShareLocations(fileEntries)) {
@@ -16212,6 +16220,7 @@ function generateMultiTemplateGroupFiles({
   const allBalanceDates = [];
   const allWarnings = [];
   const groupPlans = [];
+  const emptyGroupPlans = [];
   const balanceModeConflictGroups = [];
   const balanceRowIssueGroups = [];
   // 「币种取自账单内容」各组的行币种问题：不阻止后续组的规划，汇总后一并报出（Codex 审查第 2 轮 P2）
@@ -16303,6 +16312,11 @@ function generateMultiTemplateGroupFiles({
         fileEntries: effectiveEntries,
         issueLineBudget
       });
+      // 交易全部被跨 Sheet 回填跳过的组不算没有明细：照常进入下面的核对，整批失败
+      if (skipsEmptyGroups && groupPreparedBatch.detailRows.length <= 1 && !isAllTransactionsSkippedByBackfill(effectiveEntries)) {
+        emptyGroupPlans.push({ groupConfig, groupPreparedBatch });
+        continue;
+      }
       // 写出前的检查（收支同时有值、账单日期等）在任何组写出、移除旧会话条目之前做完
       assertStatementBatchWritable({ config: groupConfig, preparedBatch: groupPreparedBatch, unwritableText });
 
@@ -16364,6 +16378,16 @@ function generateMultiTemplateGroupFiles({
       );
   }
   if (otherError) throw otherError;
+  // 没有一组有明细：照常报「未找到有效的 BillDate」
+  if (!groupPlans.length) {
+    emptyGroupPlans.forEach(({ groupConfig, groupPreparedBatch }) => (
+      assertStatementBatchWritable({ config: groupConfig, preparedBatch: groupPreparedBatch, unwritableText })
+    ));
+  }
+  emptyGroupPlans.forEach(({ groupConfig, groupPreparedBatch }) => {
+    (groupPreparedBatch.warnings || []).forEach((warning) => allWarnings.push(warning));
+    allWarnings.push({ type: 'balance-generate-failed', message: `「${groupConfig.outputName}」的文件没有交易明细`, withoutTransactions: true });
+  });
   assertNoCollectedUnwritableText(unwritableText);
 
   // 所有组先完成 source-stable 解析，再进入 session/输出副作用。
@@ -18898,7 +18922,7 @@ function getAutomationScopeBlockingMessage(owners) {
     : '';
 }
 
-// v3.2.31：范围内明细模板全部取银行账户信息表、或勾选了共用地区的渠道 / 模板，账户表里没有可用账户时拦下（spec D3）。没有明细的
+// v3.2.31：范围内明细模板全部取银行账户信息表、或勾选了共用地区的渠道 / 模板，账户表里没有可用账户时拦下（spec D3、§3.4）。没有明细的
 //   任务不经过导入，在这里核对。同一渠道里还有账号取自账单列的子模板时不在这里拦——它的余额不依赖账户表；取账户表的子模板由
 //   导入时的核对拦下
 function getAutomationAccountTableBlockingMessage(owners) {
@@ -19090,7 +19114,8 @@ function generateAutomationStatementFiles({ prepared, outputJournal, outputRoot,
         session: null,
         replacePaths: [],
         inputFilePaths: plan.selectionResult.filePaths,
-        externalOutputJournal: outputJournal
+        externalOutputJournal: outputJournal,
+        skipsEmptyGroups: splitByChannel
       });
       // v3.2.28「发生额存在负数」：任务没有人工确认，生成后按明细文件记下转换的源行数（同界面导入，只写序号、模板编号与行数）
       logAutomationNegativeAmountConversions(entries);

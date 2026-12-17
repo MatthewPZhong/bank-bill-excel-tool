@@ -199,7 +199,7 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
   }
 
   // v3.2.31（D3）：MerchantId 取银行账户信息表的模板在账户表里没有可用账户时拦下，不退回模板里原来维护的大账号；勾选了
-  //   「不同地区共用该模板」的模板要按账户表确定地区，没有账户表同样拦下。返回提示（没有问题时为 null），逐模板说明去哪里处理
+  //   「不同地区共用该模板」的模板要按账户表确定地区，没有可用账户时同样拦下。返回提示（没有问题时为 null），逐模板说明去哪里处理
   function describeUnavailableAccounts(templates = []) {
     const lines = [];
     const seen = new Set();
@@ -209,7 +209,7 @@ function createStatementAccountCheck({ database, maskAccounts, readTemplateAccou
       const sharesLocations = Boolean(template && Array.isArray(template.sharedLocations) && template.sharedLocations.length);
       if ((!usesAccountTable && !sharesLocations) || seen.has(outputName)) continue;
       const reason = database.describeStatementAccountAvailability(template);
-      if (!reason || (!usesAccountTable && !['not-imported', 'missing-headers'].includes(reason))) continue;
+      if (!reason) continue;
       seen.add(outputName);
       lines.push(STATEMENT_ACCOUNT_AVAILABILITY_LABELS[reason](outputName, database.getStatementAccountIndex().missingHeaders));
     }

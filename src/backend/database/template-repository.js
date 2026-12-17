@@ -1,6 +1,8 @@
 const { randomUUID } = require('node:crypto');
 const { applyTemplateChannelAssignment } = require('./statement-channel-repository');
-const { assertNoSharedLocationConflict, formatSharedOutputName, readSharedLocations, saveTemplateSharedLocations } = require('./statement-shared-location-repository');
+const {
+  assertNoSharedLocationConflict, formatSharedOutputName, readSharedLocations, rememberSharedOutputNames, saveTemplateSharedLocations
+} = require('./statement-shared-location-repository');
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const {
@@ -218,6 +220,7 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_currency_big_accounts WHERE template_id = ?').run(existing.id);
       if (templateType !== undefined) writeTemplateType(db, existing.id, templateType, { strict: false });
+      rememberSharedOutputNames(db);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -255,6 +258,7 @@ function renameTemplate(db, templateId, nextName) {
       WHERE id = ?
     `)
     .run(nextName, now, templateId);
+  rememberSharedOutputNames(db);
 
   return getTemplate(db, templateId);
 }

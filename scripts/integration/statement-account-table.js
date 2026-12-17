@@ -22,7 +22,7 @@ const STORAGE_DIR_NAME = '网银账单生成小助手';
 const BANK_ID = '88001234';
 const OTHER_ID = '88005678';
 const ACCOUNTS = { US: '7001000000000001', EU: '7002000000000002', AU: '7003000000000003', CA: '7004000000000004', US2: '7001000000000005', Q_US: '8001000000000001', Q_HK: '8002000000000002',
-  R_A: '9001000000000001', R_B: '9001000000000002', R_C: '9001000000000003', R_OWN: '9001000000000004', P_US: '6001000000000001', P_EU: '6002000000000002' };
+  R_A: '9001000000000001', R_B: '9001000000000002', R_C: '9001000000000003', R_OWN: '9001000000000004', P_US: '6001000000000001', P_EU: '6002000000000002', P_GB: '6003000000000003' };
 const HEADERS = ['Booking Date', 'Currency', 'Credit', 'Debit', 'Reference'];
 const RTY_HEADERS = ['Txn Date', 'Txn Ccy', 'Paid In', 'Paid Out'];
 const RTY_COLUMN_HEADERS = ['Txn Date', 'Txn Account', 'Txn Ccy', 'Paid In', 'Paid Out'];
@@ -123,11 +123,17 @@ function parent() {
     database.saveMappings(rtyColumnTemplateId, rtyMappings('Txn Account'), [], [], undefined, null, { channelAssignment: { mode: 'join', channelId: rtyChannelId } });
     database.saveAccountMappings({ channelId: rtyChannelId }, [{ bankAccountId: 'R-PORTAL', clearingAccountId: ACCOUNTS.R_C }]);
     // 两个各自独立的模板，账号取自账单列（分渠道交付时一个有交易、一个只有收支为 0 的行）
-    const poiTemplateIds = ['US', 'EU'].map((location) => {
+    //   POI-GB 启用拆分账单：收支为 0 的拆分行不产出明细，文件只剩表头
+    const poiTemplateIds = ['US', 'EU', 'GB'].map((location) => {
       const id = database.upsertTemplate({ name: `POI-${location}`, sourceFileName: 'POI.xlsx', headers: poiHeaders(location) }).id;
       database.saveMappings(id, [
-        map('BillDate', 'Day'), map('MerchantId', 'Acct'), map('Currency', 'Cur'), map('Credit Amount', 'Cr'), map('Debit Amount', 'Dr'), map('Balance', '通过发生额计算')
+        map('BillDate', 'Day'), map('MerchantId', 'Acct'), map('Currency', 'Cur'), map('Credit Amount', 'Cr'), map('Debit Amount', 'Dr'), map('Balance', '通过发生额计算'),
+        ...(location === 'GB' ? [map('是否拆分/合并明细账单', '是')] : [])
       ], [], [], undefined, null, {});
+      if (location === 'GB') {
+        database.saveBillSplitRowCount(id, 1);
+        database.saveBillSplitRow(id, { seqNo: 1, currencySourceField: 'Cur', creditSourceField: 'Cr', debitSourceField: 'Dr', amountSourceField: '', rowStatus: 'completed' });
+      }
       return id;
     });
     database.replaceAutomationInstitutionBindings([
@@ -157,6 +163,7 @@ function parent() {
     seed('QWE-HK', ACCOUNTS.Q_HK, 'HKD', 20);
     seed('POI-US', ACCOUNTS.P_US, 'USD', 30, '2026-12-07');
     seed('POI-EU', ACCOUNTS.P_EU, 'EUR', 40, '2026-12-07');
+    seed('POI-GB', ACCOUNTS.P_GB, 'GBP', 50, '2026-12-07');
     seed('RTY-US', ACCOUNTS.R_A, 'USD', 10);
     seed('RTY-US', ACCOUNTS.R_C, 'USD', 10);
 
@@ -204,7 +211,8 @@ function parent() {
       splitD: stageTask('2026-12-07_ZXC_split-d', { billType: 'D', date: '2026-12-07' }),
       splitZero: stageTask('2026-12-08_POI_split-zero', { billType: 'B', date: '2026-12-08', institutionCode: 'POI', files: [
         ['POI-us.xlsx', [['2026-12-08', ACCOUNTS.P_US, 'USD', 4, '', 'u']], poiHeaders('US')],
-        ['POI-eu.xlsx', [['2026-12-08', ACCOUNTS.P_EU, 'EUR', 0, 0, 'e']], poiHeaders('EU')]
+        ['POI-eu.xlsx', [['2026-12-08', ACCOUNTS.P_EU, 'EUR', 0, 0, 'e']], poiHeaders('EU')],
+        ['POI-gb.xlsx', [['2026-12-08', ACCOUNTS.P_GB, 'GBP', 0, 0, 'g']], poiHeaders('GB')]
       ] }),
       splitFail: stageTask('2026-12-08_ZXC_split-fail', { billType: 'B', date: '2026-12-08', file: [`C-${BANK_ID}.xlsx`, [
         ['2026-12-08', 'USD', 4, '', 'u'], ['2026-12-08', 'GBP', 6, '', 'g']
@@ -400,8 +408,8 @@ function parent() {
     check(!seeds.some((record) => record.billDate === '2026-12-08'), '失败的任务没有留下余额');
     const splitZero = readResult(outbox(tasks.splitZero));
     equal([splitZero.status, splitZero.files && splitZero.files.map((file) => [file.billType, file.channel, file.rows])], ['ok', [
-      ['TRANSACTION', 'POI-US', 1], ['BALANCE', 'POI-US', 1], ['BALANCE', 'POI-EU', 1]
-    ]], `某个渠道只有收支为 0 的行：只交付它的余额，其他渠道照常 ${splitZero.message || ''}`);
+      ['TRANSACTION', 'POI-US', 1], ['BALANCE', 'POI-US', 1], ['BALANCE', 'POI-EU', 1], ['BALANCE', 'POI-GB', 1]
+    ]], `某个渠道只有收支为 0 的行（含拆分账单）：只交付它的余额，其他渠道照常 ${splitZero.message || ''}`);
     equal(state.unshare.status, 'success', `取消勾选 AU ${state.unshare.message || ''}`);
     const unshared = readResult(outbox(tasks.unshared));
     check(unshared.status === 'error' && /没有勾选的地区/.test(unshared.message), '取消勾选后，该地区的历史余额不改记到模板自己的地区：任务失败', unshared);

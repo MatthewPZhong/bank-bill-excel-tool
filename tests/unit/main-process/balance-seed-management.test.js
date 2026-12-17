@@ -36,6 +36,8 @@ function createFakeDatabase({ channels = DEFAULT_CHANNELS, templates = DEFAULT_T
     listStatementAccountLocations: (_outputName, merchantId) => (accountLocations[merchantId] ? [accountLocations[merchantId]] : null),
     resolveStatementAccountLocation: (_template, merchantId) => (accountLocations[merchantId]
       ? { status: 'ok', location: accountLocations[merchantId] } : { status: 'account-not-found' }),
+    listStatementBankAccountLocations: () => [],
+    listRememberedSharedOutputNames: () => [],
     getStatementChannel: (id) => channels.find((channel) => channel.id === Number(id)) || null,
     listStatementChannels: () => channels.map((channel) => ({ ...channel })),
     listTemplates: () => templates.map((template) => ({ ...template })),
@@ -758,6 +760,15 @@ test.describe('导入余额（v3.2.25）', () => {
     assert.equal(run([...records('NEW').slice(0, 1), fileRow(3, 'NEW', 'USD', '2026-10-02', 2, { location: 'LU' })]).rows.length, 2);
     const shared = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-GB', sharedLocations: ['LU'] }], templates: [] });
     assert.equal(run(records('NEW'), shared).blocked.length, 2);
+    // 另一天的开户地找不到渠道、对应多个模板、或那一行的余额读不出：同样写明了另一个开户地
+    const onlyGb = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-GB' }], templates: [] });
+    const unmatched = run(records('NEW'), onlyGb);
+    assert.deepEqual([unmatched.rows.length, unmatched.blocked.map((row) => /「SCB-GB」、「SCB-LU」 下/.test(row.reason))], [0, [true]]);
+    const severalLu = createFakeDatabase({ channels: [{ id: 7, name: 'SCB-GB' }], templates: [{ id: 3, name: 'SCB-LU-甲', channelId: null }, { id: 4, name: 'SCB-LU-乙', channelId: null }] });
+    assert.deepEqual([run(records('NEW'), severalLu).rows.length, run(records('NEW'), severalLu).blocked.length], [0, 2]);
+    const unreadable = records('NEW');
+    unreadable[1] = { ...unreadable[1], endBalance: null, unreadableFields: { endBalance: '#N/A' } };
+    assert.equal(run(unreadable).rows.length, 0);
   });
 
   test('v3.2.31 同一「银行名-开户地」对应多个模板时按当前选中的归属；没有选中其中之一时拦下', (t) => {

@@ -59,11 +59,33 @@ function readSharedLocations(db, ownerType, id) {
   return row ? normalizeLocations(parseJsonArray(row.value)) : [];
 }
 
+// 曾经作为共用地区输出过的名称（「银行-地区」），只增不减。取消勾选、删除模板 / 渠道后，余额文件里仍有按这些名称记下的余额；
+//   账户表里的账户停用或删除后，只有靠它才能与「模板改过名」的旧余额区分开（Codex 审查第 4 轮 P1 ⚠️ 资金口径）
+const SHARED_OUTPUT_NAMES_KEY = 'statement_shared_output_names';
+
+function listRememberedSharedOutputNames(db) {
+  const row = db.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get(SHARED_OUTPUT_NAMES_KEY);
+  return row ? normalizeLocations(parseJsonArray(row.value)) : [];
+}
+
+// 共用地区或归属名称写入之后调用，在调用方事务内
+function rememberSharedOutputNames(db) {
+  const remembered = listRememberedSharedOutputNames(db);
+  const names = new Set(remembered);
+  listOwners(db).forEach((owner) => owner.sharedLocations.forEach((location) => names.add(`${owner.bankName}-${location}`)));
+  if (names.size === remembered.length) return;
+  db.prepare(`
+    INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at
+  `).run(SHARED_OUTPUT_NAMES_KEY, JSON.stringify([...names]), new Date().toISOString());
+}
+
 // 不校验冲突：归属变更时在调用方事务内搬移
 function writeSharedLocations(db, ownerType, id, locations) {
   const normalized = normalizeLocations(locations);
   db.prepare(`UPDATE ${ownerTable(ownerType)} SET shared_locations_json = ? WHERE id = ?`)
     .run(normalized.length ? JSON.stringify(normalized) : '', Number(id));
+  if (normalized.length) rememberSharedOutputNames(db);
 }
 
 const ownerLabel = (owner) => (owner.ownerType === 'channel' ? `渠道「${owner.name}」` : `模板「${owner.name}」`);
@@ -150,8 +172,10 @@ module.exports = {
   findSharedLocationConflicts,
   formatSharedOutputName,
   listOwners,
+  listRememberedSharedOutputNames,
   normalizeLocations,
   readSharedLocations,
+  rememberSharedOutputNames,
   saveTemplateSharedLocations,
   splitName,
   writeSharedLocations

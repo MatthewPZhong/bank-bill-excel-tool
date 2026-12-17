@@ -39,6 +39,9 @@ function createDatabase() {
   const templates = [{ id: 1, name: `${CHANNEL}-明细`, channelId: 7, channelName: CHANNEL }];
   return {
     getStatementChannel: (id) => channels.find((channel) => channel.id === Number(id)) || null,
+    listRememberedSharedOutputNames: () => [],
+    resolveStatementAccountLocation: () => ({ status: 'account-not-found' }),
+    listStatementBankAccountLocations: () => [],
     listStatementChannels: () => channels.map((channel) => ({ ...channel })),
     listTemplates: () => templates.map((template) => ({ ...template })),
     getTemplate: (id) => templates.find((template) => template.id === Number(id)) || null,

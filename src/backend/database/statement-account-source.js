@@ -153,15 +153,25 @@ function listAccountLocations(index, { bankName, location }, merchantId, currenc
   return locations.length ? Array.from(new Map(locations.map((item) => [identityPart(item), item])).values()) : null;
 }
 
+// 该账号 + 币种在同一银行的各地区：[{ location, usable }]，停用的账户一样列出。币种为空时按账号；没有时为空数组。
+//   别的银行可以有同号同币种的账户，不算在内
+function listBankAccountLocations(index, { bankName }, merchantId, currency) {
+  const currencyCode = normalizeText(currency).toUpperCase();
+  return (index.accountsById.get(normalizeText(merchantId)) || [])
+    .filter((account) => identityPart(account.bankName) === identityPart(bankName) && identityPart(account.location) !== ''
+      && (!currencyCode || account.currency === currencyCode))
+    .map((account) => ({ location: account.location, usable: Boolean(account.usable) }));
+}
+
 // 归属范围没有可用账户的原因：not-imported / missing-headers / invalid-name / channel-not-found / no-usable-account；有时返回 ''
-function describeScopeAvailability(index, scope) {
+function describeScopeAvailability(index, scope, { includeOwn = false } = {}) {
   if (!index.imported) return 'not-imported';
   if (index.missingHeaders.length) return 'missing-headers';
   if (!scope.bankName || !scope.location) return 'invalid-name';
   const keys = scopeKeys(scope);
   const channelRows = index.accounts.filter((account) => keys.has(identityKey(account.bankName, account.location)));
   if (!channelRows.length) return 'channel-not-found';
-  return listScopeAccountRows(index, scope).length ? '' : 'no-usable-account';
+  return listScopeAccountRows(index, scope, { includeOwn }).length ? '' : 'no-usable-account';
 }
 
 module.exports = {
@@ -170,6 +180,7 @@ module.exports = {
   describeScopeAvailability,
   identityKey,
   listAccountLocations,
+  listBankAccountLocations,
   listScopeAccountRows,
   resolveAccountLocation
 };

@@ -12,13 +12,15 @@ const { createStatementPipeline } = require('../../../../src/main-process/billfl
 const { decideDelivery } = require('../../../../src/main-process/billflow-automation/exchange-protocol');
 const { getBalanceSeedFilePath, readBalanceSeedRecordsStrict, upsertBalanceSeedRecord } = require('../../../../src/backend/balance-seed-store');
 const { readRows } = require('../../../../src/backend/file-service');
+const { AppDatabase } = require('../../../../src/backend/database');
+const { replaceStatementBankAccounts } = require('../../../helpers/statement-bank-accounts');
 
 const ROOT = path.join(__dirname, '../../../..');
 const HEADER = ['Channel', 'BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount', 'Balance'];
 const LOCATIONS = { 'U1|USD': 'US', 'E1|EUR': 'EU', 'A1|AUD': 'AU' };
 const DAY = '2026-12-02';
 
-function setup(t, { otherBank = false, sharedLocations = ['EU', 'AU'] } = {}) {
+function setup(t, { otherBank = false, sharedLocations = ['EU', 'AU'], database = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-channels-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const storageRoot = path.join(base, 'storage');
@@ -40,8 +42,12 @@ function setup(t, { otherBank = false, sharedLocations = ['EU', 'AU'] } = {}) {
     XLSX.writeFile(book, filePath);
   };
   const runtime = {
-    database: {
+    database: database || {
       getStatementChannel: () => null,
+      listRememberedSharedOutputNames: () => [],
+      listStatementBankAccountLocations: (_outputName, merchantId, currency) => (
+        LOCATIONS[`${merchantId}|${currency}`] ? [{ location: LOCATIONS[`${merchantId}|${currency}`], usable: true }] : []
+      ),
       listStatementChannels: () => [],
       listTemplates: () => templates.map((item) => ({ ...item })),
       getTemplate: (id) => ({ ...templates.find((item) => item.id === Number(id)) }),
@@ -144,6 +150,89 @@ test('账户属于没有勾选的地区：历史余额不改记到模板自己�
   seed('A1', 'AUD', 'ZXC-US');
   await run({ billType: 'D' });
   assert.deepEqual(seedWriters(), { A1: 'ZXC-US' });
+});
+
+// 真实的模板、共用地区与账户表（Codex 审查第 4 轮）
+function setupDatabase(t, { asChannel = false, childName = '' } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-shared-'));
+  const database = new AppDatabase(path.join(directory, 'tool-data.sqlite'));
+  database.init();
+  t.after(() => { database.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const create = (name, options) => {
+    const { id } = database.upsertTemplate({ name, sourceFileName: `${name}.xlsx`, headers: [name] });
+    database.saveMappings(id, [], [], [], undefined, null, options || {});
+    return id;
+  };
+  const templateId = create('ZXC-US', asChannel ? { channelAssignment: { mode: 'create' } } : {});
+  const { channelId } = database.getTemplate(templateId);
+  if (childName) create(childName, { channelAssignment: { mode: 'join', channelId } });
+  database.replaceAutomationInstitutionBindings([channelId
+    ? { institutionCode: 'ZXC', ownerKind: 'channel', ownerId: channelId } : { institutionCode: 'ZXC', ownerKind: 'template', ownerId: templateId }]);
+  const share = (sharedLocations) => database.saveMappings(templateId, [], [], [], undefined, null, { sharedLocations });
+  // rows：[银行, 地区, 账号, 币种, 状态]；A1 默认是正常的 AU 账户
+  const accounts = (...rows) => replaceStatementBankAccounts(database, [['ZXC', 'US', 'U1', 'USD'], ['ZXC', 'EU', 'E1', 'EUR'], ...rows]
+    .map(([bankName, location, merchantId, currency, status]) => ({ bankName, location, merchantId, currency, status })));
+  return { database, templateId, share, accounts };
+}
+const notShared = (error) => error.code === 'AUTOMATION_BALANCE_LOCATION_NOT_SHARED';
+
+test('取消勾选地区后账户又停用、移出账户表，或账户表整份没有该银行：写入时的地区曾经共用过，余额不改记到模板自己的地区', async (t) => {
+  for (const remaining of [['EU'], []]) {
+    for (const rows of [[['ZXC', 'AU', 'A1', 'AUD', '冻结']], [], [['QWE', 'AU', 'A1', 'AUD']]]) {
+      const { database, share, accounts } = setupDatabase(t);
+      const { seed, run, seedWriters } = setup(t, { database });
+      accounts(...rows);
+      share(['EU', 'AU']);
+      seed('U1', 'USD', 'ZXC-US');
+      seed('A1', 'AUD', 'ZXC-AU');
+      share(remaining);
+      await assert.rejects(run({ billType: 'D' }), notShared, JSON.stringify([remaining, rows]));
+      assert.deepEqual(seedWriters(), {});
+      // 重新勾选后照常按原来的地区结转
+      share(['EU', 'AU']);
+      await run({ billType: 'D' });
+      assert.deepEqual(seedWriters(), { A1: 'ZXC-AU', U1: 'ZXC-US' });
+    }
+  }
+});
+
+test('渠道里有与共用地区同名的子模板：取消勾选后该地区的余额同样不改记；从未共用过时仍按渠道名称输出', async (t) => {
+  for (const shared of [true, false]) {
+    const { database, share, accounts } = setupDatabase(t, { asChannel: true, childName: 'ZXC-AU' });
+    const { seed, run, seedWriters } = setup(t, { database });
+    accounts(['ZXC', 'AU', 'A1', 'AUD']);
+    if (shared) share(['AU']);
+    seed('A1', 'AUD', 'ZXC-AU');
+    share([]);
+    if (shared) await assert.rejects(run({ billType: 'D' }), notShared);
+    else await run({ billType: 'D' });
+    assert.deepEqual(seedWriters(), shared ? {} : { A1: 'ZXC-US' });
+  }
+});
+
+test('地区仍勾选、账户已停用：按写入时的地区结转，别的银行有同号同币种的账户不影响；模板改过名的旧余额照旧', async (t) => {
+  for (const rows of [[['ZXC', 'AU', 'A1', 'AUD', '冻结'], ['QWE', 'AU', 'A1', 'AUD']], [['QWE', 'AU', 'A1', 'AUD']]]) {
+    const { database, share, accounts } = setupDatabase(t);
+    const { seed, run, seedWriters } = setup(t, { database });
+    accounts(...rows);
+    share(['AU']);
+    seed('A1', 'AUD', 'ZXC-au');
+    seed('OLD', 'USD', 'ZXC-美国');
+    await run({ billType: 'D' });
+    assert.deepEqual(seedWriters(), { A1: 'ZXC-AU', OLD: 'ZXC-US' });
+  }
+});
+
+test('共用过的名称随模板、渠道改名记下，删除模板后仍在', (t) => {
+  const { database, templateId, share } = setupDatabase(t);
+  share(['EU']);
+  database.renameTemplate(templateId, 'QWE-US');
+  database.deleteTemplate(templateId);
+  assert.deepEqual(database.listRememberedSharedOutputNames(), ['ZXC-EU', 'QWE-EU']);
+  const other = setupDatabase(t, { asChannel: true });
+  other.share(['EU']);
+  other.database.renameStatementChannel(other.database.getTemplate(other.templateId).channelId, 'QWE-US');
+  assert.deepEqual(other.database.listRememberedSharedOutputNames(), ['ZXC-EU', 'QWE-EU']);
 });
 
 test('合并交付：只有一个地区有余额时用该地区的名称', async (t) => {

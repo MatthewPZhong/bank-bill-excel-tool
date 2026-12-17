@@ -687,6 +687,11 @@ async function verifySharedLocations(dir) {
   distributing.database.setSetting('account_mapping_migration_pending', 'true');
   assertEq([(await distributing.handlers.importBundle(whole)).status, distributing.handlers.lastErrorCode(), distributing.database.listTemplates().length],
     ['error', 'ACCOUNT_MAPPING_MIGRATION_PENDING', 0], '⑧ 账户映射数据迁移未完成：含按币种映射的包整包拒绝');
+  const flatCandidates = rewrite(conflictOnly, 'shared-conflict-flat', (bundle) => {
+    bundle.channels[0].accountMappingConflicts[0].candidates = byCurrency.map((row, index) => ({ ...row, sourceTemplateNames: [String(index)] }));
+  });
+  assertEq([(await distributing.handlers.importBundle(flatCandidates)).status, distributing.handlers.lastErrorCode(), distributing.database.listStatementChannels().length],
+    ['error', 'ACCOUNT_MAPPING_MIGRATION_PENDING', 0], '⑧ 冲突候选没有 rows、币种直接写在候选上：同样整包拒绝');
   assertEq((await distributing.handlers.importBundle(unused)).status, 'success', '⑧ 账户映射数据迁移未完成：不含按币种映射的包照常导入');
 
   // 本机共用 EU 的 ZXC-GB 会因归入渠道 ZXC-US 而丢掉 EU：它被跳过后仍占着 EU，同包里独立的 ZXC-EU 也不导入
@@ -734,6 +739,28 @@ async function verifySharedLocations(dir) {
   const legacyRoot = await sharedOwner('shared-legacy-root');
   await legacyRoot.handlers.importBundle(rewrite(groupedFile, 'shared-legacy-root', legacyParent('ZXC-GB', 'ZXC-US')));
   assertEq(shownNames(legacyRoot.database), ['ZXC-GB/EU'], '⑧ v4 包：主模板勾选的地区随同名渠道保留');
+
+  // v4 包里主模板因表头重复被跳过：子模板会变成普通模板、离开共用了 EU 的渠道，同样跳过。子模板在前时结论相同（Codex 审查第 4 轮）
+  for (const reversed of [false, true]) {
+    const name = `shared-legacy-parent-skipped-${reversed}`;
+    const target = openTarget(name);
+    const asMembers = (bundle) => {
+      legacyParent('ZXC-US', 'ZXC-GB')(bundle);
+      if (reversed) bundle.templates.reverse();
+    };
+    await target.handlers.importBundle(rewrite(groupedFile, `${name}-base`, asMembers));
+    const channelId = target.database.getStatementChannelByName('ZXC-US').id;
+    const member = target.database.getTemplateByName('ZXC-US');
+    target.database.saveMappings(member.id, target.database.getTemplateMappings(member.id).mappings, [], [], 'auto', null, { sharedLocations: ['EU'] });
+    defineTemplate(target.database, target.main, 'RTY-SG', '附言癸');
+    const result = await target.handlers.importBundle(rewrite(groupedFile, name, (bundle) => {
+      asMembers(bundle);
+      bundle.templates.find((item) => item.name === 'ZXC-US').headers = target.database.getTemplateByName('RTY-SG').headers;
+    }));
+    assertTrue(result.message.includes('跳过2') && result.message.includes('渠道「ZXC-US」'), `⑧ 主模板被跳过时子模板不离开共用渠道：${result.message}`);
+    assertEq([target.database.getTemplateByName('ZXC-GB').channelId, shownNames(target.database)], [channelId, ['RTY-SG', 'ZXC-US/EU']],
+      '⑧ 子模板仍在原渠道，共用地区不变');
+  }
 
   // MerchantId 取银行账户信息表的模板可以没有原来维护的大账号
   const withoutBigAccounts = openTarget('shared-without-big-accounts');

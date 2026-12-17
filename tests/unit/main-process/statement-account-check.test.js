@@ -28,7 +28,7 @@ function load({ templates, accounts, values = {} }) {
     getTemplate: (id) => templates.find((item) => item.id === id) || null,
     getStatementAccountIndex: () => index,
     resolveStatementAccountLocation: (template, merchantId, currency, options) => resolveAccountLocation(index, scopeOf(template), merchantId, currency, options),
-    describeStatementAccountAvailability: (template) => describeScopeAvailability(index, scopeOf(template))
+    describeStatementAccountAvailability: (template) => describeScopeAvailability(index, scopeOf(template), { includeOwn: template.bigAccountMode !== 'account-table' })
   };
   return {
     database,
@@ -114,6 +114,11 @@ test('没有可用账户时按原因提示去哪里处理，同一渠道只提�
   assert.equal(missing.length, 1);
   assert.match(missing[0], /没有「ABC-US」的账户.*【导入银行账户信息】.*【重命名】/);
   assert.match(describe([['ZXC', 'US', 'C5', 'USD', '冻结']], TABLE_TEMPLATE)[0], /没有可用账户，请核对账户状态/);
+  // 账号取自账单列、勾选了共用地区：地区靠账户表确定，范围内没有可用账户时同样拦下；只有自有账户也算可用
+  const shared = { ...TABLE_TEMPLATE, bigAccountMode: 'from-source', sharedLocations: ['AU'] };
+  assert.match(describe([['ZXC', 'AU', 'C5', 'AUD', '冻结']], shared)[0], /没有可用账户，请核对账户状态/);
+  assert.match(describe([['QWE', 'AU', 'C5', 'AUD']], shared)[0], /没有「ZXC-US」的账户/);
+  assert.equal(describe([['ZXC', 'AU', 'C5', 'AUD', '正常', '自有']], shared), null);
 });
 
 test('按地区拆分：一个文件三种币种拆成三组，行号与提示随行走，文件级信息只留一份，可还原', () => {
@@ -187,6 +192,11 @@ test('明细+余额账单模板核对：按地区分组时跳过同批由别的�
     return [result.bankRowsWithoutCurrency, result.bankRowsWithoutAccount.length, result.bankBalanceRowsUnattributed];
   };
   assert.deepEqual([unattributed(true), unattributed(false)], [[1, 1, 1], [0, 0, 0]]);
+  // 账号、币种齐全、只缺日期的余额行已经定位到本地区：不是第一个地区也要报告
+  const undated = (reportsUnattributed) => runDualTemplateCheck({
+    bankRows: [[...header, 'Balance'], [...us, 5], ['U1', 'USD', '', '', '', 25]], detailRows: [header, us], reportsUnattributed
+  }).bankBalanceRowsUnattributed;
+  assert.deepEqual([undated(true), undated(false)], [1, 1]);
 });
 
 test('明细+余额账单模板核对：重读银行文件时币种的认法与制作明细相同（共用地区的模板只认完全一致的名称）', () => {

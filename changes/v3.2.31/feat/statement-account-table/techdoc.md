@@ -7,6 +7,7 @@
 - `account_mappings`、`statement_channel_account_mappings` 加列 `bill_currency TEXT NOT NULL DEFAULT ''`，唯一键改为（归属, `bank_account_id`, `bill_currency`）。SQLite 不能改唯一约束，按“新表 → 复制 → 换名”在一个事务内重建；判断依据是列是否存在，重复启动为空操作。有数据时先备份（`pre-account-mapping-currency`），备份失败则不迁移、下次启动重试。
 - 迁移未完成时读取以空币种代替，写入带币种的映射会报错，存量行为不受影响。
 - 共用地区存 `templates.shared_locations_json`、`statement_channels.shared_locations_json`（方案写的是新表；一个归属只有一份、随归属删除，用列更简单，不需要外键与清理）。值为地区名数组，空为未勾选。
+- 曾经作为共用地区输出过的名称（「银行-地区」）另存 `app_settings` 的 `statement_shared_output_names`，只增不减：写入共用地区、归属改名时由 `rememberSharedOutputNames` 在同一事务里记下，取消勾选、删除模板后仍在。用来区分「取消勾选的地区」与「模板改过名」的旧余额。
 - 冲突处理：`mergeAccountMappingSources` 与冲突表仍按账户号（`bank_account_id`）判断。一个账户号的设置是它的全部行（币种 → 账号、缺币种时填），两个来源的整组设置不同才算冲突，候选为整组行；旧候选（单行）照常读取。
 
 ## T2 账户来源
@@ -45,21 +46,23 @@
 
 ## T6 余额归属
 
-一个归属（模板 / 渠道）可对应多个输出名称：`ZXC-US` 加各共用地区。余额管理的可见性、归属判断、导入与导出按名称集合判断；写入时记录的 `templateName` 用该行地区的名称。一条余额属于哪个地区先按账户表，账户已停用或不在表里的按写入时的名称，都定不出时按归属自己的名称（`outputNameOf`）。账户仍可用却属于没有勾选的地区时不适用这条回退：`misplacedChannelsOf` 给出它所属的渠道，Billflow 在撤回上次投递之后、结转之前拦下（`AUTOMATION_BALANCE_LOCATION_NOT_SHARED`）。
+一个归属（模板 / 渠道）可对应多个输出名称：`ZXC-US` 加各共用地区。余额管理的可见性、归属判断、导入与导出按名称集合判断；写入时记录的 `templateName` 用该行地区的名称。一条余额属于哪个地区先按账户表，账户已停用或不在表里的按写入时的名称，都定不出时按归属自己的名称（`outputNameOf`）。属于没有勾选的地区的余额不适用这条回退：`misplacedChannelsOf` 按 spec §3.2 的三条给出它所属的渠道（账户表取 `listStatementBankAccountLocations`，只看同一银行、含停用；曾经共用过的名称取 `listRememberedSharedOutputNames`），Billflow 在撤回上次投递之后、结转之前拦下（`AUTOMATION_BALANCE_LOCATION_NOT_SHARED`）。
 
 余额校验与双模板核对：余额账单的行按账号定地区，定不出的按「无法校验」处理，不默认归到模板自己的地区；同一份银行文件含多个地区时，各组只核对本组账户（`excludeBankAccount`）。
 
-【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。账号在账户表或已有记录里属于别的地区时该行阻断：账户表用 `listStatementAccountLocations`（返回 null 表示判断不了），其次看同一账号 + 币种其他日期的写入者（`misplacedOwnerOf`）。
+【导入余额】按每行的银行名 + 开户地找归属，涉及多份余额文件时用 `createStatementOutputJournal` 整体还原。账号在账户表或已有记录里属于别的地区时该行阻断：账户表用 `listStatementAccountLocations`（返回 null 表示判断不了），其次看同一账号 + 币种其他日期的写入者（`misplacedOwnerOf`）。都判断不了时核对同一文件里的开户地（`channelsByAccount`），在判断各行能否导入之前登记，找不到渠道的行也算。
+
+双模板核对归不到账户的银行行只由第一个地区报告（`reportsUnattributed`）；账号、币种齐全只缺日期的已定位到地区，由该地区报告。
 
 ## T7 Billflow
 
-见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响；没有一笔交易的组生成余额失败时告警带 `withoutTransactions`，分渠道交付且另有渠道有交易时忽略它；账户表是否可用由 `getAccountTableBlockingMessage` 在任务开始时核对；「有交易必有余额」按明细 Channel 列对应的余额文件分开判断。
+见 spec §3.4。分渠道交付写入账本字段 `deliveryMode`（`merged` / `by-channel`，缺省为 `merged`），`decideDelivery` 在内容指纹相同但交付方式不同时判为重新生成（同一次投递只是补写回执时仍按原产物）。设置键 `automation_split_channels`，IPC `automation:set-split-by-channel`。分渠道以输出名称（银行-地区）为单位，不以银行对照里的归属为单位；自检按「渠道 + 账号 + 币种 + 日期」比较，不同银行的同号账户互不影响；没有一笔交易的组生成余额失败时告警带 `withoutTransactions`，分渠道交付且另有渠道有交易时忽略它；一行明细都没有的组在生成前核对就会报错，由 `skipsEmptyGroups` 跳过并留同样的告警；账户表是否可用由 `getAccountTableBlockingMessage` 在任务开始时核对；「有交易必有余额」按明细 Channel 列对应的余额文件分开判断。
 
 ## T8 模板包 v17
 
 含非空共用地区或带 `billCurrency` 的账户映射时写 17；字段 `sharedLocations`（普通模板条目、渠道条目）与映射行的 `billCurrency`，没有用到时都不写，包内容与旧版一致。
 
-导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。有冲突的条目先推后、等其他条目导入后重试，一轮没有推进才跳过；写入某个条目只取代它自己与同名渠道原来的归属，同渠道其他模板等各自导入时再取代；v4 及更早的包由 `createLegacyBundleChannelNameResolver` 推出渠道名；`upsertTemplate` 用 `sharedLocationsChecked` 跳过按当前库的核对，还原时先清掉包里写明的各归属的共用地区再逐个写入核对。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
+导入时 `src/main-process/template-bundle-shared-locations.js` 按「本机归属 + 本包已导入的归属」逐条核对，冲突的模板、渠道跳过并写进导入结果；写入与渠道归属还原在同一事务。包里没有共用地区时保留本机的：同名普通模板归入渠道时地区移到渠道；本机属于共用渠道、包里却是不属于渠道的模板时跳过，避免丢掉地区后按模板名出账。有冲突的条目先推后、等其他条目导入后重试，一轮没有推进才跳过；写入某个条目只取代它自己与同名渠道原来的归属，同渠道其他模板等各自导入时再取代；没有导入的条目用 `skip` 记下。重试阶段的核对（`assumesPending: false`）要求还没有轮到的条目导入或跳过都没有冲突，最后一轮才按都会导入核对；v4 及更早的包由 `createLegacyBundleChannelNameResolver` 推出渠道名，被跳过的主模板不算；`upsertTemplate` 用 `sharedLocationsChecked` 跳过按当前库的核对，还原时先清掉包里写明的各归属的共用地区再逐个写入核对。`supportsAccountMappingBillCurrency()` 为假且包里有按币种的映射时，写入前整包拒绝。
 
 ## T9 界面与接口
 

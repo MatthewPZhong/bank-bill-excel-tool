@@ -661,11 +661,11 @@ function createStatementPipeline({
     });
     if (!misplaced.size) return;
     const items = [...misplaced.values()];
-    const lineOf = (item, account) => `余额管理里「${item.ownerName}」的${account}，银行账户信息表里属于 ${item.channels.join('、')}，没有勾选该地区`;
+    const lineOf = (item, account) => `余额管理里「${item.ownerName}」的${account}，按银行账户信息表或写入时的归属属于 ${item.channels.join('、')}，没有勾选该地区`;
     throw new AutomationTaskError(
       'AUTOMATION_BALANCE_LOCATION_NOT_SHARED',
       `有 ${items.length} 个账号的余额属于模板没有勾选的地区（${summarizeAccounts(items)}），未结转、未交付；`
-        + '请在「不同地区共用该模板」里勾选该地区，或为它建立单独的模板 / 渠道，或核对银行账户信息表后再投递',
+        + '请在「不同地区共用该模板」里勾选该地区，或为它建立单独的模板 / 渠道，或核对银行账户信息表；不再使用的账号可在「设置 → 余额管理」里删除余额后再投递',
       {
         detailLines: items.map((item) => lineOf(item, `账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}`)),
         logLines: items.map((item) => lineOf(item, describeAccount(item.merchantId, item.currency)))

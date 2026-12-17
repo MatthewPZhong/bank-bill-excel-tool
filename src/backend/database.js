@@ -1037,7 +1037,10 @@ class AppDatabase {
   }
 
   describeStatementAccountAvailability(template) {
-    return statementAccountSource.describeScopeAvailability(this.getStatementAccountIndex(), this.getStatementAccountScope(template));
+    // 账号取自账单列的模板客资、自有账户都可以出现在账单里；MerchantId 取账户表的只用客资账户
+    return statementAccountSource.describeScopeAvailability(
+      this.getStatementAccountIndex(), this.getStatementAccountScope(template), { includeOwn: template.bigAccountMode !== 'account-table' }
+    );
   }
 
   resolveStatementAccountLocation(template, merchantId, currency, options) {
@@ -1051,6 +1054,17 @@ class AppDatabase {
     return statementAccountSource.listAccountLocations(
       this.getStatementAccountIndex(), statementSharedLocationRepository.splitName(outputName), merchantId, currency
     );
+  }
+
+  // 余额归属核对：账户表里该账号 + 币种在同一银行的各地区（含停用的账户），以及曾经作为共用地区输出过的名称
+  listStatementBankAccountLocations(outputName, merchantId, currency) {
+    return statementAccountSource.listBankAccountLocations(
+      this.getStatementAccountIndex(), statementSharedLocationRepository.splitName(outputName), merchantId, currency
+    );
+  }
+
+  listRememberedSharedOutputNames() {
+    return statementSharedLocationRepository.listRememberedSharedOutputNames(this.db);
   }
 
   // 账户映射范围（{ channelId } 或 { templateId }）在账户表里的可用账号（含自有），供清结算系统银行账号输入补全

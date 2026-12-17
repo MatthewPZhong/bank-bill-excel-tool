@@ -160,6 +160,7 @@ function renameChannel(db, channelId, name) {
     });
     db.prepare('UPDATE statement_channels SET name = ?, updated_at = ? WHERE id = ?')
       .run(normalized, new Date().toISOString(), channel.id);
+    sharedLocations.rememberSharedOutputNames(db);
     return { previous: channel, channel: getChannel(db, channel.id) };
   });
 }
