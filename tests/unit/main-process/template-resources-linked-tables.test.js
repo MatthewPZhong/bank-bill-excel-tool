@@ -64,18 +64,17 @@ test('网关对账单：场景引用当前版本本来没有的列时不拦下�
   assert.equal(check(removed, '场景引用').detail, '已被场景使用：Reference', '只拦下当前可用、新版本不可用的被引用列');
 });
 
-test('中台调拨订单与平盘「中台调拨订单表」各自独立版本，详情互相标注同一系统导出', async (t) => {
+// v3.2.32：平盘「中台调拨订单表」随旧平盘专用模板删除，中台调拨订单不再标注同一系统导出。
+test('中台调拨订单导入新结构：多出的列不入库，详情不再标注平盘同一系统导出', async (t) => {
   const env = setup(t);
   const headers = [...builtin('transfer-order'), '新增列'];
   const prepared = await prepare(env.service, 'transfer-order', env.write('调拨-新结构.xlsx', [headers]));
   assert.equal(check(prepared, '列对应').detail, '入库与导出仍按内置列：不导入：新增列');
   assert.equal((await env.service.commitImport({ importToken: prepared.importToken, enable: true })).status, 'success');
   assert.deepEqual((await env.service.currentInputStructure('transfer-order')).headers, headers);
-  assert.equal((await env.service.currentInputStructure('position-transfer-orders')).status, 'builtin');
-  for (const [id, twin] of [['transfer-order', 'position-transfer-orders'], ['position-transfer-orders', 'transfer-order']]) {
-    const { resource } = await env.service.get(id);
-    assert.deepEqual([resource.twin, resource.twinNote], [twin, '版本各自独立，需分别导入']);
-  }
+  assert.equal((await env.service.get('position-transfer-orders')).status, 'failed');
+  const { resource } = await env.service.get('transfer-order');
+  assert.deepEqual([resource.twin, resource.twinNote], [null, null]);
 });
 
 test('外汇交割表：表头在第 2 行，内置结构的中间空列允许保留；其余链接表的空列表头不通过', async (t) => {

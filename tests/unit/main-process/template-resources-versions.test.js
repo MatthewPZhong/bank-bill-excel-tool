@@ -222,10 +222,6 @@ test('输出模板预检直接使用各模块写出校验，并拦截会改变�
       [['文件格式', 'pass'], ['Sheet 结构', 'pass'], ['表头', 'pass'], ['多余表头', 'warn'], ['与当前版本', 'info']], /不会写入导出：附加/],
     ['bank-statement', 'assets/银行对账单.xlsx', (workbook) => { workbook.worksheets[0].name = '对账单'; },
       [['文件格式', 'pass'], ['Sheet 结构', 'fail']], /缺少 sheet「渠道对账单」/],
-    ['position-bank', 'assets/平盘银行对账单.xlsx', (workbook) => { workbook.getWorksheet('渠道对账单').getCell(1, 21).value = '备注'; },
-      [['文件格式', 'pass'], ['Sheet 结构', 'pass'], ['表头', 'fail']], /存在多余表头：备注；要求固定 20 列/],
-    ['position-bank', 'assets/平盘银行对账单.xlsx', (workbook) => { workbook.addWorksheet('说明'); },
-      [['文件格式', 'pass'], ['Sheet 结构', 'fail'], ['表头', 'pass']], /多出 说明，会被一并写入结果/],
     ['vcc-pending-calc', 'assets/VCC财务OP校验/移除归档Pending发生额计算表.xlsx', (workbook) => { workbook.worksheets[0].getRow(1).height = 500; },
       [['文件格式', 'pass'], ['Sheet 结构', 'pass'], ['行高', 'fail']], /第 1 行超过 409.5/]
   ];
@@ -358,14 +354,15 @@ test('范围覆盖整张表的小文件：预检与结构描述只按实际单�
   assert.match(gatewayPrepared.checks.find((check) => check.label === '数据行').detail, /^表头以下有 1 行内容/);
   assert.deepEqual(gatewayPrepared.diff, { added: [], removed: [] });
 
-  const position = await addFarCell(await restyledTemplate('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-far.xlsx')));
-  const positionPrepared = await prepare(env.service, 'position-bank', position);
-  assert.equal(positionPrepared.verdict, 'warn', JSON.stringify(positionPrepared.checks));
-  assert.equal(positionPrepared.checks.find((check) => check.label === '数据区').detail, '第 2 行起有 1 行内容，导出时清空，不会写入结果');
-  await env.service.commitImport({ importToken: positionPrepared.importToken, enable: false });
-  const saved = (await env.service.get('position-bank')).resource.versions.find((version) => version.id === 'v2');
-  assert.equal(saved.sheets[0].headers.length, 20);
-  assert.equal(saved.sheets[0].dataRows, 1);
+  // ExcelJS 口径的输出模板（v3.2.32 平盘结果模板删除后改用邮件模板）：结构描述同样只按实际单元格。
+  const mail = await addFarCell(await restyledTemplate('assets/重复入金召回邮件模板.xlsx', path.join(env.files, 'mail-far.xlsx'), widenMailColumn));
+  const builtinMail = (await env.service.get('dup-recall-mail')).resource.sheets[0];
+  const mailPrepared = await prepare(env.service, 'dup-recall-mail', mail);
+  assert.notEqual(mailPrepared.verdict, 'fail', JSON.stringify(mailPrepared.checks));
+  await env.service.commitImport({ importToken: mailPrepared.importToken, enable: false });
+  const saved = (await env.service.get('dup-recall-mail')).resource.versions.find((version) => version.id === 'v2');
+  assert.deepEqual(saved.sheets[0].headers, builtinMail.headers);
+  assert.equal(saved.sheets[0].dataRows, builtinMail.dataRows + 1);
 });
 
 // 从指定单元格起写入若干行：声明范围（!ref）不从 A1 开始。
@@ -403,35 +400,6 @@ test('比较基准按运行时口径重新解析当前版本文件：声明范�
     await writeOffsetWorkbook(path.join(env.files, 'gateway-v2.xlsx'), 2, 3, [gatewayHeaders]));
   assert.equal(gatewayOffset.verdict, 'fail');
   assert.equal(gatewayOffset.checks.find((check) => check.label === '表头').detail, '第 1 行没有表头');
-});
-
-test('平盘模板含 Excel 表时拒绝导入；数据验证与条件格式提示按模板范围原样带入', async (t) => {
-  const env = setup(t);
-  const { POSITION_BANK_HEADERS } = require('../../../src/main-process/template-resources/position-structures');
-  const withTable = await restyledTemplate('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-table.xlsx'), (workbook) => {
-    workbook.getWorksheet('渠道对账单').addTable({
-      name: 'ResultTable',
-      ref: 'A1',
-      columns: POSITION_BANK_HEADERS.map((name) => ({ name })),
-      rows: [POSITION_BANK_HEADERS.map(() => '')]
-    });
-  });
-  const tablePrepared = await prepare(env.service, 'position-bank', withTable);
-  assert.equal(tablePrepared.verdict, 'fail', JSON.stringify(tablePrepared.checks));
-  assert.match(tablePrepared.checks.find((check) => check.label === 'Excel 表').detail, /^含 1 个 Excel 表（ResultTable），结果行数变化后范围无法调整/);
-
-  const withRules = await restyledTemplate('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-rules.xlsx'), (workbook) => {
-    const sheet = workbook.getWorksheet('渠道对账单');
-    sheet.dataValidations.add('C2:C100', { type: 'list', allowBlank: true, formulae: ['"USD,EUR"'] });
-    sheet.addConditionalFormatting({
-      ref: 'M2:M100',
-      rules: [{ type: 'expression', priority: 1, formulae: ['M2<0'], style: { font: { color: { argb: 'FFFF0000' } } } }]
-    });
-  });
-  const rulesPrepared = await prepare(env.service, 'position-bank', withRules);
-  assert.equal(rulesPrepared.verdict, 'warn', JSON.stringify(rulesPrepared.checks));
-  assert.equal(rulesPrepared.checks.find((check) => check.label === '数据验证与条件格式').detail,
-    '模板中的数据验证与条件格式按原范围带入结果，不随结果行数调整');
 });
 
 test('版本文件因权限、占用等读盘错误打不开：标为暂不可用并提示稍后重试，恢复后重新复核', async (t) => {
@@ -481,14 +449,14 @@ async function patchXlsx(sourceRelativePath, targetPath, patches) {
 
 test('数据验证或合并单元格范围覆盖整张表的小文件：读入前拒绝，不逐格展开', { timeout: 60000 }, async (t) => {
   const env = setup(t);
-  const validation = await patchXlsx('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-dv.xlsx'), {
+  const validation = await patchXlsx('assets/资金对账导出不平.xlsx', path.join(env.files, 'prefund-dv.xlsx'), {
     'xl/worksheets/sheet1.xml': (xml) => xml.replace('<pageMargins',
       '<dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="A2:XFD1048576"><formula1>"USD,EUR"</formula1></dataValidation></dataValidations><pageMargins')
   });
   const merged = await patchXlsx('assets/重复入金召回邮件模板.xlsx', path.join(env.files, 'mail-merge.xlsx'), {
     'xl/worksheets/sheet1.xml': (xml) => xml.replace('</sheetData>', '</sheetData><mergeCells count="1"><mergeCell ref="A2:XFD1048576"/></mergeCells>')
   });
-  for (const [resourceId, file] of [['position-bank', validation], ['dup-recall-mail', merged]]) {
+  for (const [resourceId, file] of [['prefund-unbalanced', validation], ['dup-recall-mail', merged]]) {
     assert.ok(fs.statSync(file).size < 64 * 1024);
     const prepared = await prepare(env.service, resourceId, file);
     assert.equal(prepared.verdict, 'fail', resourceId);
@@ -509,13 +477,13 @@ test('用户文件只在受限 Worker 中解析：任何逐格展开超出内存
     inspectionLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16, timeoutMs: 60000 }
   });
   // 定义名称（ExcelJS 读入时逐格建立）与超链接区域（SheetJS 读入时逐格建立）各一例，均为几 KB 的小文件。
-  const named = await patchXlsx('assets/平盘银行对账单.xlsx', path.join(root, 'position-named.xlsx'), {
-    'xl/workbook.xml': (xml) => xml.replace('</sheets>', '</sheets><definedNames><definedName name="AllCells">\'渠道对账单\'!$A$2:$XFD$1048576</definedName></definedNames>')
+  const named = await patchXlsx('assets/资金对账导出不平.xlsx', path.join(root, 'prefund-named.xlsx'), {
+    'xl/workbook.xml': (xml) => xml.replace('</sheets>', '</sheets><definedNames><definedName name="AllCells">\'不平结果\'!$A$2:$XFD$1048576</definedName></definedNames>')
   });
   const linked = await patchXlsx('assets/重复入金召回邮件模板.xlsx', path.join(root, 'mail-hyperlink.xlsx'), {
     'xl/worksheets/sheet1.xml': (xml) => xml.replace(/<pageMargins|<\/worksheet>/, (tag) => `<hyperlinks><hyperlink ref="A2:XFD1048576" location="A1" display="x"/></hyperlinks>${tag}`)
   });
-  for (const [resourceId, file] of [['position-bank', named], ['dup-recall-mail', linked]]) {
+  for (const [resourceId, file] of [['prefund-unbalanced', named], ['dup-recall-mail', linked]]) {
     assert.ok(fs.statSync(file).size < 64 * 1024);
     const prepared = await prepare(service, resourceId, file);
     assert.equal(prepared.verdict, 'fail', resourceId);
@@ -545,17 +513,17 @@ test('检查 Worker 超时：属于运行环境问题，标为暂不可用、不
 
 test('打印区域须为写明首尾单元格的区域；含图表工作表等非普通工作表的模板不接受', async (t) => {
   const env = setup(t);
-  const printArea = (formula, name) => patchXlsx('assets/平盘银行对账单.xlsx', path.join(env.files, name), {
+  const printArea = (formula, name) => patchXlsx('assets/资金对账导出不平.xlsx', path.join(env.files, name), {
     'xl/workbook.xml': (xml) => xml.replace('</sheets>', `</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">${formula}</definedName></definedNames>`)
   });
-  for (const [formula, name] of [["'渠道对账单'!$A:$AW", 'columns.xlsx'], ["'渠道对账单'!$1:$3", 'rows.xlsx'], ["'渠道对账单'!$A$1", 'cell.xlsx']]) {
-    const prepared = await prepare(env.service, 'position-bank', await printArea(formula, name));
+  for (const [formula, name] of [["'不平结果'!$A:$AW", 'columns.xlsx'], ["'不平结果'!$1:$3", 'rows.xlsx'], ["'不平结果'!$A$1", 'cell.xlsx']]) {
+    const prepared = await prepare(env.service, 'prefund-unbalanced', await printArea(formula, name));
     assert.equal(prepared.verdict, 'fail', formula);
     assert.match(prepared.checks.find((check) => check.label === '打印区域').detail, /不是明确的单元格区域，导出时无法按结果行数调整/, formula);
   }
-  assert.equal((await prepare(env.service, 'position-bank', await printArea("'渠道对账单'!$A$1:$T$3", 'explicit.xlsx'))).verdict, 'pass');
+  assert.equal((await prepare(env.service, 'prefund-unbalanced', await printArea("'不平结果'!$A$1:$U$3", 'explicit.xlsx'))).verdict, 'pass');
 
-  const chartsheet = await patchXlsx('assets/平盘银行对账单.xlsx', path.join(env.files, 'chartsheet.xlsx'), {
+  const chartsheet = await patchXlsx('assets/资金对账导出不平.xlsx', path.join(env.files, 'chartsheet.xlsx'), {
     'xl/workbook.xml': (xml) => xml.replace('<sheets>', '<sheets><sheet name="图表1" sheetId="9" r:id="rId99"/>'),
     'xl/_rels/workbook.xml.rels': (xml) => xml.replace('</Relationships>', '<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet9.xml"/></Relationships>'),
     '[Content_Types].xml': (xml) => xml.replace('</Types>', '<Override PartName="/xl/chartsheets/sheet9.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/></Types>')
@@ -564,7 +532,7 @@ test('打印区域须为写明首尾单元格的区域；含图表工作表等�
   const zip = await JSZip.loadAsync(fs.readFileSync(chartsheet));
   zip.file('xl/chartsheets/sheet9.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews></chartsheet>');
   fs.writeFileSync(chartsheet, await zip.generateAsync({ type: 'nodebuffer' }));
-  const chartPrepared = await prepare(env.service, 'position-bank', chartsheet);
+  const chartPrepared = await prepare(env.service, 'prefund-unbalanced', chartsheet);
   assert.equal(chartPrepared.verdict, 'fail');
   assert.equal(chartPrepared.checks.find((check) => check.label === 'Sheet 结构').detail, '含图表工作表等非普通工作表（图表1），请删除后再导入');
 });
@@ -879,14 +847,14 @@ test('检查 Worker 同一时间只运行一个、退出后才释放名额；同
 test('打印区域只支持一个：Excel 同一定义中的多个区域、ExcelJS 写出的多个定义都在预检拒绝', async (t) => {
   const env = setup(t);
   // Excel 把多个打印区域写在同一个定义里（逗号分隔），ExcelJS 读入后只剩第一个。
-  const excelUnion = await patchXlsx('assets/平盘银行对账单.xlsx', path.join(env.files, 'position-union.xlsx'), {
+  const excelUnion = await patchXlsx('assets/资金对账导出不平.xlsx', path.join(env.files, 'prefund-union.xlsx'), {
     'xl/workbook.xml': (xml) => xml.replace('</sheets>',
-      '</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">\'渠道对账单\'!$A$1:$C$3,\'渠道对账单\'!$E$1:$AW$3</definedName></definedNames>')
+      '</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">\'不平结果\'!$A$1:$C$3,\'不平结果\'!$E$1:$U$3</definedName></definedNames>')
   });
-  const excelPrepared = await prepare(env.service, 'position-bank', excelUnion);
+  const excelPrepared = await prepare(env.service, 'prefund-unbalanced', excelUnion);
   assert.equal(excelPrepared.verdict, 'fail', JSON.stringify(excelPrepared.checks));
   assert.equal(excelPrepared.checks.find((check) => check.label === '打印区域').detail,
-    '「渠道对账单」设置了多个打印区域，导出时无法按结果行数调整，请在 Excel 中只保留一个区域后再导入');
+    '「不平结果」设置了多个打印区域，导出时无法按结果行数调整，请在 Excel 中只保留一个区域后再导入');
 
   const stacked = await restyledTemplate('assets/资金对账导出不平.xlsx', path.join(env.files, 'prefund-stacked.xlsx'), (workbook) => {
     workbook.getWorksheet('平账结果').pageSetup.printArea = 'A1:AE3&&A4:AE6';

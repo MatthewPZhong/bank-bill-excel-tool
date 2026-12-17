@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const ExcelJS = require('exceljs');
+const XLSX = require('xlsx');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 const { EXCLUDED_TEMPLATE_FILES, READ_MODES, SETTINGS_CONSUMER_IDS, TEMPLATE_RESOURCES, TYPE_ORDER } = require('../../../src/main-process/template-resources/catalog');
@@ -14,7 +15,6 @@ const { createTemplateResourceService } = require('../../../src/main-process/tem
 const { TEMPLATE_SHEETS } = require('../../../src/main-process/pre-fund-reconciliation/excel-writer');
 const { MAIL_HEADERS } = require('../../../src/main-process/duplicate-inbound-match/excel-writer');
 const { BANK_STATEMENT_FIELDS } = require('../../../src/constants/bank-statement-fields');
-const { BANK_SHEET_NAME, POSITION_BANK_HEADERS } = require('../../../src/main-process/template-resources/position-structures');
 const { GATEWAY_RECON_SIGNATURE } = require('../../../src/constants/table-signatures');
 const { RESULT_TEMPLATE_FILE_SHA256 } = require('../../../src/backend/vcc-financial-op/result-template-contract');
 const { loadFundTypeEnum } = require('../../../src/constants/fund-type-enum');
@@ -51,7 +51,8 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
   assert.deepEqual(declared, packaged);
   assert.equal(new Set(TEMPLATE_RESOURCES.map((item) => item.id)).size, TEMPLATE_RESOURCES.length);
   // v3.2.30：恢复「业务OP账单」（业务OP校验的导入结构参考），37 → 38。
-  assert.equal(TEMPLATE_RESOURCES.length, 38);
+  // v3.2.32：平盘 9 个旧专用模板换成重做用的 10 个新模板，38 → 39。
+  assert.equal(TEMPLATE_RESOURCES.length, 39);
   // 银行对账单随包文件：重复入账匹配输出样式与导入识别结构（D18），各自独立版本。
   const shared = TEMPLATE_RESOURCES.filter((item) => TEMPLATE_RESOURCES.some((other) => other !== item && other.path === item.path));
   assert.deepEqual(shared.map((item) => item.id).sort(), ['bank-statement', 'bank-statement-input']);
@@ -92,9 +93,6 @@ test('运行时读取的输出模板，Sheet 与表头和各模块代码契约�
   const mail = await resourceById('dup-recall-mail');
   assert.equal(mail.sheets.length, 1);
   assert.deepEqual(mail.sheets[0].headers, [...MAIL_HEADERS]);
-
-  const position = await resourceById('position-bank');
-  assert.deepEqual(sheetNamed(position, BANK_SHEET_NAME).headers, [...POSITION_BANK_HEADERS]);
 
   const bank = await resourceById('bank-statement');
   assert.deepEqual(sheetNamed(bank, '渠道对账单').headers, [...BANK_STATEMENT_FIELDS]);
@@ -138,14 +136,65 @@ test('合并单元格覆盖的行计入内容行数', async () => {
   assert.ok(rowsWithContent > 10);
 });
 
-test('可替换范围固定为 24 个有导入契约的模板（含平盘 5 张链接原始表、银行账单处理 4 张链接表、VCC 财务OP 6 张原表、流水对账单、银行对账单与单据对账的导入识别结构）', () => {
+test('可替换范围固定为 19 个有导入契约的模板（含清结算银行账户表、银行账单处理 4 张链接表、VCC 财务OP 6 张原表、流水对账单、银行对账单与单据对账的导入识别结构）', () => {
   assert.deepEqual(TEMPLATE_RESOURCES.filter((item) => item.replace.allowed).map((item) => item.id).sort(), [
     'bank-statement', 'bank-statement-input', 'doc-recon-unbalanced', 'dup-recall-mail', 'flow-statement', 'fund-type-enum', 'fx-delivery', 'gateway-recon',
-    'position-bank', 'position-bank-accounts', 'position-gateway-raw-in', 'position-gateway-raw-out',
-    'position-payment-full', 'position-transfer-orders', 'prefund-unbalanced', 'refund-order',
+    'position-bank-accounts', 'prefund-unbalanced', 'refund-order',
     'transfer-order', 'vcc-channel', 'vcc-dispute', 'vcc-fee-fx', 'vcc-pending-calc', 'vcc-recharge-refund', 'vcc-removed-pending',
     'vcc-system-op'
   ]);
+});
+
+// v3.2.32：平盘重做用的 10 个模板按主面板三个入口分组，后端重做前「未启用」、不可替换；旧的平盘专用模板删除。
+//   每个文件只有一张工作表，工作表名与文件名相同（用户 2026-12-17 要求，附件原来的名称如「1481185756244019202」「Sheet1」已改掉）。
+const POSITION_REDO_TEMPLATES = Object.freeze([
+  ['position-gateway-inbound', '网关原始入账订单', 'input', '导入文件', 41],
+  ['position-gateway-outbound', '网关原始出账订单', 'input', '导入文件', 37],
+  ['position-gateway-transfer', '网关原始调拨订单', 'input', '导入文件', 21],
+  ['position-payout-full', '中台出金全量信息表', 'input', '导入文件', 29],
+  ['position-fx-trade-statement', '平盘交易对账单', 'input', '导入文件', 31],
+  ['position-bill-repair', '账单修复表', 'input', '导入文件', 27],
+  ['position-order-writeoff', '平盘订单销账表', 'output', '导出文件', 24],
+  ['position-order-repair', '平盘订单修复表', 'output', '导出文件', 15],
+  ['position-fx-channel-config', '换汇渠道配置', 'config', '配置/数据管理', 12],
+  ['position-fx-channel-mapping', '换汇渠道映射配置', 'config', '配置/数据管理', 14]
+]);
+
+test('平盘重做模板：10 个按入口分组、未启用且不可替换，表头取自随包文件；旧平盘专用模板不在清单中', async () => {
+  // 平盘的使用方另有两个共用模板：清结算银行账户表（与账户管理共用）与银行对账单（导入识别结构）。
+  const position = TEMPLATE_RESOURCES.filter((item) => item.bindings.some((binding) => binding.moduleId === 'position-reconciliation-process'));
+  assert.deepEqual(position.map((item) => item.id).sort(),
+    [...POSITION_REDO_TEMPLATES.map(([id]) => id), 'bank-statement-input', 'position-bank-accounts'].sort());
+  for (const [id, name, type, entry, columns] of POSITION_REDO_TEMPLATES) {
+    const definition = TEMPLATE_RESOURCES.find((item) => item.id === id);
+    assert.deepEqual(
+      { path: definition.path, type: definition.type, readMode: definition.readMode, replace: definition.replace, bindings: definition.bindings },
+      {
+        path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode: 'disabled',
+        replace: { allowed: false, reason: '平盘对账数据处理重做中，后续版本启用' },
+        bindings: [{ moduleId: 'position-reconciliation-process', use: `${entry} · 后续版本启用`, read: 'none' }]
+      },
+      id
+    );
+    const resource = await resourceById(id);
+    assert.equal(resource.name, name, id);
+    assert.deepEqual(resource.sheets.map((sheet) => [sheet.name, sheet.headers.length, sheet.dataRows]), [[name, columns, 0]], id);
+    const workbook = XLSX.readFile(path.join(ROOT, definition.path));
+    assert.deepEqual(workbook.SheetNames, [name], id);
+    const [headers] = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: '' });
+    assert.deepEqual(resource.sheets[0].headers, headers.map(String), id);
+  }
+  // 配置表分组只有这两个换汇渠道配置；旧的「链接表」分组随旧平盘派生链接表一并去掉。
+  assert.deepEqual(TEMPLATE_RESOURCES.filter((item) => item.type === 'config').map((item) => item.id),
+    ['position-fx-channel-config', 'position-fx-channel-mapping']);
+  assert.equal(TYPE_ORDER.includes('link'), false);
+  const ids = new Set(TEMPLATE_RESOURCES.map((item) => item.id));
+  for (const removed of [
+    'position-bank', 'position-payment-full', 'position-gateway-raw-in', 'position-gateway-raw-out', 'position-transfer-orders',
+    'position-payment-link', 'position-gateway-in-link', 'position-gateway-out-link', 'position-transfer-link'
+  ]) assert.equal(ids.has(removed), false, removed);
+  const transferOrder = TEMPLATE_RESOURCES.find((item) => item.id === 'transfer-order');
+  assert.deepEqual({ twin: transferOrder.twin, twinNote: transferOrder.twinNote }, { twin: null, twinNote: null });
 });
 
 test('未接入版本存储时只开放另存为：导入与版本操作关闭并给出原因', async () => {

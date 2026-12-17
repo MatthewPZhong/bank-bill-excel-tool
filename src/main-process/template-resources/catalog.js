@@ -5,7 +5,8 @@
 // 读取口径以各模块实现为准：运行时读取的输出模板见对应 excel-writer，枚举与网关表头见 src/constants。
 // 用户版本存 {userData}/template-resources/，各模块经模板服务 acquire 读取当前版本。
 
-const TYPE_ORDER = Object.freeze(['output', 'enum', 'input', 'link', 'reference']);
+// v3.2.32：新增「配置表」（平盘换汇渠道配置）；旧平盘派生链接表删除后「链接表」没有条目，类型去掉。
+const TYPE_ORDER = Object.freeze(['output', 'enum', 'config', 'input', 'reference']);
 const READ_MODES = Object.freeze(['runtime', 'cached', 'locked', 'disabled', 'sample', 'generated', 'reference']);
 
 const NOT_REPLACEABLE_REASONS = Object.freeze({
@@ -44,7 +45,6 @@ function resource(definition) {
 
 const REPLACEABLE = Object.freeze({ allowed: true });
 
-const SAME_EXPORT_NOTE = '版本各自独立，需分别导入';
 const BANK_STATEMENT_ROLE_NOTE = '导出样式与导入识别结构分开管理，版本各自独立';
 
 // 银行账单处理链接表：导入时按当前版本表头识别，入库 / 会话前对应回内置列名（见 linked-structure-signatures）。
@@ -67,7 +67,7 @@ const VCC_INPUT_STRUCTURE = Object.freeze({
   effect: '下次选择文件；已导入的数据按导入时结构重读原件，入库、导出与校验仍按内置列'
 });
 
-// 平盘链接原始表：导入时按当前版本第 1 个工作表的表头识别（契约见 ./contracts.js inputStructureContract）。
+// 清结算银行账户表：导入时按当前版本第 1 个工作表的表头识别（契约见 ./contracts.js inputStructureContract）。
 const POSITION_INPUT_STRUCTURE = Object.freeze({
   readMode: 'runtime',
   bindings: [binding('position-reconciliation-process', '链接表导入 · 识别结构', 'runtime')],
@@ -76,6 +76,18 @@ const POSITION_INPUT_STRUCTURE = Object.freeze({
   failure: '当前版本缺失、被修改或不兼容时导入中止，提示恢复默认或重新导入',
   effect: '下次导入；只认当前版本结构，必用列须保留'
 });
+
+// 平盘重做模板：使用方显示为主面板上对应的入口。
+const POSITION_REDO_ENTRY = Object.freeze({ input: '导入文件', output: '导出文件', config: '配置/数据管理' });
+const POSITION_REDO_REASON = '平盘对账数据处理重做中，后续版本启用';
+
+function positionRedoResource(id, name, type) {
+  return resource({
+    id, path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode: 'disabled',
+    bindings: [binding('position-reconciliation-process', `${POSITION_REDO_ENTRY[type]} · 后续版本启用`)],
+    replace: { allowed: false, reason: POSITION_REDO_REASON }
+  });
+}
 
 const TEMPLATE_RESOURCES = Object.freeze([
   // 输出模板
@@ -88,11 +100,6 @@ const TEMPLATE_RESOURCES = Object.freeze([
     id: 'dup-recall-mail', path: 'assets/重复入金召回邮件模板.xlsx', type: 'output', readMode: 'runtime',
     bindings: [binding('duplicate-inbound-match', '「邮件模板」Sheet · 表头与第 2 行样式', 'runtime')],
     replace: REPLACEABLE, cache: '不缓存，每次导出读取', failure: '导出中止，提示模板不兼容', effect: '下次导出'
-  }),
-  resource({
-    id: 'position-bank', path: 'assets/平盘银行对账单.xlsx', type: 'output', readMode: 'runtime',
-    bindings: [binding('position-reconciliation-process', '结果「渠道对账单」· 20 列', 'runtime')],
-    replace: REPLACEABLE, cache: '不缓存，每次生成读取', failure: '生成中止，提示模板不兼容', effect: '下次生成结果'
   }),
   resource({
     id: 'vcc-result-template', path: 'assets/VCC财务OP校验/VCC财务OP校验结果表_模板.xlsx', type: 'output', readMode: 'locked',
@@ -158,10 +165,8 @@ const TEMPLATE_RESOURCES = Object.freeze([
     effect: '下次导入；同时接受内置 46 列，入库、场景与导出仍按内置 46 列',
     twin: 'bank-statement', twinNote: BANK_STATEMENT_ROLE_NOTE
   }),
-  // 中台调拨订单与平盘「中台调拨订单表」是同一份系统导出，各自独立版本（twin 互相标注）。
   resource({ id: 'transfer-order', path: 'assets/中台调拨订单.xlsx', type: 'input', ...LINKED_INPUT_STRUCTURE,
-    bindings: [binding('bank-statement-process', '链接表导入 · 识别结构', 'runtime')],
-    twin: 'position-transfer-orders', twinNote: SAME_EXPORT_NOTE }),
+    bindings: [binding('bank-statement-process', '链接表导入 · 识别结构', 'runtime')] }),
   // 版本文件须为 .xlsx；导入的中台退款订单仍可为 .xls。
   resource({ id: 'refund-order', path: 'assets/中台退款订单.xls', type: 'input', ...LINKED_INPUT_STRUCTURE,
     bindings: [binding('bank-statement-process', '导入文件 · 识别结构', 'runtime')] }),
@@ -192,12 +197,7 @@ const TEMPLATE_RESOURCES = Object.freeze([
     replace: REPLACEABLE, cache: '不缓存，每次导入与打开场景配置时读取',
     failure: '当前版本缺失、被修改或不兼容时导入中止，提示恢复默认或重新导入',
     effect: '下次导入；只认当前版本结构，必用列与场景引用的列须保留' }),
-  resource({ id: 'position-payment-full', path: 'assets/中台测试付款全量信息表.xlsx', type: 'input', ...POSITION_INPUT_STRUCTURE }),
-  resource({ id: 'position-gateway-raw-in', path: 'assets/中台网关原始入账订单.xlsx', type: 'input', ...POSITION_INPUT_STRUCTURE }),
-  resource({ id: 'position-gateway-raw-out', path: 'assets/中台网关原始出账订单.xlsx', type: 'input', ...POSITION_INPUT_STRUCTURE }),
-  resource({ id: 'position-transfer-orders', path: 'assets/中台调拨订单表.xlsx', type: 'input', ...POSITION_INPUT_STRUCTURE,
-    twin: 'transfer-order', twinNote: SAME_EXPORT_NOTE }),
-  // 清结算银行账户表：平盘链接原始表与「设置 → 账户管理」共用同一份识别结构（账户管理另需「银行/通道简称」作为渠道列）。
+  // 清结算银行账户表：平盘与「设置 → 账户管理」共用同一份识别结构（账户管理另需「银行/通道简称」作为渠道列）。
   resource({ id: 'position-bank-accounts', path: 'assets/清结算银行账户表.xlsx', type: 'input', ...POSITION_INPUT_STRUCTURE,
     bindings: [...POSITION_INPUT_STRUCTURE.bindings, binding('bank-account-management', '账户管理 · 导入识别结构', 'runtime')] }),
   resource({ id: 'vcc-removed-pending', path: 'assets/VCC财务OP校验/VCC_移除归档Pending账单.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
@@ -206,15 +206,19 @@ const TEMPLATE_RESOURCES = Object.freeze([
   resource({ id: 'vcc-channel', path: 'assets/VCC财务OP校验/VCC通道明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   resource({ id: 'vcc-dispute', path: 'assets/VCC财务OP校验/VCC拒付明细.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
   resource({ id: 'vcc-system-op', path: 'assets/VCC财务OP校验/系统财务OP.xlsx', type: 'input', ...VCC_INPUT_STRUCTURE }),
-  // 链接表
-  resource({ id: 'position-payment-link', path: 'assets/中台测试付款对账单.xlsx', type: 'link', readMode: 'generated',
-    bindings: [binding('position-reconciliation-process', '派生链接表')] }),
-  resource({ id: 'position-gateway-in-link', path: 'assets/中台网关入账对账单.xlsx', type: 'link', readMode: 'generated',
-    bindings: [binding('position-reconciliation-process', '派生链接表')] }),
-  resource({ id: 'position-gateway-out-link', path: 'assets/中台网关出账对账单.xlsx', type: 'link', readMode: 'generated',
-    bindings: [binding('position-reconciliation-process', '派生链接表')] }),
-  resource({ id: 'position-transfer-link', path: 'assets/中台调拨平盘对账单.xlsx', type: 'link', readMode: 'generated',
-    bindings: [binding('position-reconciliation-process', '派生链接表')] }),
+  // v3.2.32 平盘重做模板：按主面板三个入口分组（导入文件 → 输入原表，导出文件 → 输出模板，配置/数据管理 → 配置表）。
+  //   后端重做前只供查看与另存为，不可替换；v3.2.31 及之前的平盘专用模板已删除，其用户版本留在库中不再显示
+  //   （changes/v3.2.32/feat/position-redo-ui-templates/spec.md）。新 id 不复用旧 id，避免把旧用户版本带出来。
+  positionRedoResource('position-gateway-inbound', '网关原始入账订单', 'input'),
+  positionRedoResource('position-gateway-outbound', '网关原始出账订单', 'input'),
+  positionRedoResource('position-gateway-transfer', '网关原始调拨订单', 'input'),
+  positionRedoResource('position-payout-full', '中台出金全量信息表', 'input'),
+  positionRedoResource('position-fx-trade-statement', '平盘交易对账单', 'input'),
+  positionRedoResource('position-bill-repair', '账单修复表', 'input'),
+  positionRedoResource('position-order-writeoff', '平盘订单销账表', 'output'),
+  positionRedoResource('position-order-repair', '平盘订单修复表', 'output'),
+  positionRedoResource('position-fx-channel-config', '换汇渠道配置', 'config'),
+  positionRedoResource('position-fx-channel-mapping', '换汇渠道映射配置', 'config'),
   // 示例参考
   resource({ id: 'doc-recon-example', path: 'assets/单据对账导出不平-对平例子.xlsx', type: 'reference', readMode: 'reference',
     bindings: [binding('recon-id-fix', '业务示例')] }),
