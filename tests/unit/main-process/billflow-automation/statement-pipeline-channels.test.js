@@ -283,7 +283,8 @@ test('分渠道交付：个别渠道只有收支为 0 的行时不交付它的�
 });
 
 test('分渠道自检按渠道比较：不同银行同号同币种的账户互不影响', () => {
-  const source = fs.readFileSync(path.join(ROOT, 'src/main-process/billflow-automation/statement-pipeline.js'), 'utf8');
+  // Windows 检出的源码是 CRLF，统一换行后再按行尾截取
+  const source = fs.readFileSync(path.join(ROOT, 'src/main-process/billflow-automation/statement-pipeline.js'), 'utf8').replace(/\r\n/g, '\n');
   const start = source.indexOf('  function assertChannelOutputs(');
   const body = source.slice(start, source.indexOf('\n  }\n', start) + 5);
   const assertChannelOutputs = Function('AutomationTaskError', 'summarizeAccounts', 'formatRowNumbers', `${body}; return assertChannelOutputs;`)(
