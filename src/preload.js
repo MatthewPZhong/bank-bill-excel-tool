@@ -223,7 +223,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     saveRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:save-raw-file', payload),
     deleteRawFile: (payload) => ipcRenderer.invoke('amazonInbounds:data:delete-raw-file', payload),
     exportData: (payload) => ipcRenderer.invoke('amazonInbounds:data:export', payload),
-    prepareLinkImport: () => ipcRenderer.invoke('amazonInbounds:data:link-import:prepare'),
+    prepareLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:prepare', payload),
     discardLinkImport: (token) => ipcRenderer.invoke('amazonInbounds:data:link-import:discard', token),
     commitLinkImport: (payload) => ipcRenderer.invoke('amazonInbounds:data:link-import:commit', payload)
   },

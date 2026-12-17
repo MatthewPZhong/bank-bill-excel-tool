@@ -7035,10 +7035,10 @@ function registerAmazonInboundsHandlers() {
   ));
   supportIpcHandle('amazonInbounds:data:export', '导出 Amazon Inbounds单数据', async (_event, payload) => {
     const service = getAmazonInboundsService();
+    // 导出数据管理当前栏所选日期的数据（YYYY-MM-DD，空串为全部）。
     const request = {
       section: payload && payload.section,
-      startDate: payload && payload.startDate,
-      endDate: payload && payload.endDate
+      date: payload && payload.date
     };
     const target = service.resolveDataExport(request);
     if (target.status !== 'success') return target;
@@ -7046,8 +7046,10 @@ function registerAmazonInboundsHandlers() {
     if (!targetPath) return { status: 'cancelled' };
     return service.exportData({ ...request, targetPath });
   });
-  ipcMain.handle('amazonInbounds:data:link-import:prepare', async (event) => {
+  ipcMain.handle('amazonInbounds:data:link-import:prepare', async (event, payload) => {
     const service = getAmazonInboundsService();
+    // 替换范围跟着数据管理里选的日期（YYYY-MM-DD，空串为整张关联表）；不是字符串的值原样交给服务按无效日期拒绝。
+    const date = payload ? payload.date : undefined;
     const choice = await showImportOpenDialog('amazon-inbounds', {
       title: '选择 Amazon Inbounds单关联表',
       properties: ['openFile'],
@@ -7057,7 +7059,7 @@ function registerAmazonInboundsHandlers() {
     if (!filePath) return { status: 'cancelled' };
     return runRegisteredBusinessOperation(
       { channel: 'amazonInbounds:data:link-import:prepare', moduleKey: 'Amazon Inbounds单管理', functionKey: '读取关联表' },
-      () => service.prepareLinkImport({ filePath })
+      () => service.prepareLinkImport({ filePath, date })
     )(event);
   });
   ipcMain.handle('amazonInbounds:data:link-import:discard', (_event, token) => (

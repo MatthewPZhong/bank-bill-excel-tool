@@ -1,6 +1,6 @@
 'use strict';
 
-// Amazon Inbounds单管理：换算与取值规整。USD 舍入、汇率格式、Approved_On 解析、Batch # 取号、行指纹。
+// Amazon Inbounds单管理：换算与取值规整。USD 舍入、汇率格式、Approved_On 解析、Batch # 取号、Ref 与 payment_id、行指纹。
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
@@ -93,31 +93,94 @@ test('Approved_On 按关联表模板的格式显示', () => {
   assert.equal(values.formatApprovedOnDisplay('bad'), '');
 });
 
-test('Batch # 从现有最大号往后取，空库从 000001 起，超过 999999 不取号', () => {
-  assert.deepEqual(values.allocateBatchNumbers(0, 2), ['000001', '000002']);
-  assert.deepEqual(values.allocateBatchNumbers(41798, 3), ['041799', '041800', '041801']);
-  assert.deepEqual(values.allocateBatchNumbers(999998, 1), ['999999']);
-  assert.equal(values.allocateBatchNumbers(999998, 2), null);
-  assert.deepEqual(values.allocateBatchNumbers(999999, 0), []);
-  assert.equal(values.allocateBatchNumbers(999999, 1), null);
+test('Batch # 从当天现有最大号往后取，当天还没有时从 0001 起，超过 9999 不取号', () => {
+  assert.deepEqual(values.allocateBatchNumbers(0, 2), ['0001', '0002']);
+  assert.deepEqual(values.allocateBatchNumbers(417, 3), ['0418', '0419', '0420']);
+  assert.deepEqual(values.allocateBatchNumbers(9998, 1), ['9999']);
+  assert.equal(values.allocateBatchNumbers(9998, 2), null);
+  assert.deepEqual(values.allocateBatchNumbers(9999, 0), []);
+  assert.equal(values.allocateBatchNumbers(9999, 1), null);
+  // 一天最多 9999 个：从 0 起正好取满可以，多一个就不取（不进位到 5 位，也不从头复用）。
+  const full = values.allocateBatchNumbers(0, 9999);
+  assert.deepEqual([full.length, full[0], full[9998]], [9999, '0001', '9999']);
+  assert.equal(values.allocateBatchNumbers(0, 10000), null);
 });
 
-test('单元格里的 Batch # 不足 6 位时补前导零，非数字、超长、全 0 不认', () => {
-  assert.equal(values.normalizeBatchNumber('041799'), '041799');
-  assert.equal(values.normalizeBatchNumber(41799), '041799');
-  assert.equal(values.normalizeBatchNumber(' 7 '), '000007');
-  for (const bad of ['', '0', '000000', '1234567', 'A00001', '41799.5', -1]) {
+test('单元格里的 Batch # 按位数补前导零：默认 4 位（按天编号），旧数据 6 位；非数字、超长、全 0 不认', () => {
+  assert.equal(values.normalizeBatchNumber('0417'), '0417');
+  assert.equal(values.normalizeBatchNumber(417), '0417');
+  assert.equal(values.normalizeBatchNumber(' 7 '), '0007');
+  assert.equal(values.normalizeBatchNumber(9999), '9999');
+  // 6 位的旧号码不能当成 4 位读（000001 不是 0001）。
+  for (const bad of ['', '0', '0000', '12345', '000001', 'A001', '417.5', -1]) {
     assert.equal(values.normalizeBatchNumber(bad), '', `应拒绝：${bad}`);
+  }
+  assert.equal(values.normalizeBatchNumber('041799', 6), '041799');
+  assert.equal(values.normalizeBatchNumber(41799, 6), '041799');
+  assert.equal(values.normalizeBatchNumber('0001', 6), '000001');
+  for (const bad of ['000000', '1234567', 'A00001']) {
+    assert.equal(values.normalizeBatchNumber(bad, 6), '', `6 位应拒绝：${bad}`);
+  }
+  assert.equal(values.isBatchNumberText('0001'), true);
+  assert.equal(values.isBatchNumberText('000001'), false);
+  assert.equal(values.isBatchNumberText('000001', 6), true);
+  assert.equal(values.formatBatchNumber(10000), '');
+});
+
+test('制单日期取本机日期；日期框的 YYYY-MM-DD 转成 YYYYMMDD，不存在的日期不认', () => {
+  assert.equal(values.batchDateFromDate(new Date(2026, 8, 10, 23, 59)), '20260910');
+  assert.equal(values.batchDateFromDate(new Date(2027, 0, 5, 0, 0)), '20270105');
+  assert.equal(values.compactDateFromIso('2026-12-17'), '20261217');
+  assert.equal(values.compactDateFromIso('2028-02-29'), '20280229');
+  for (const bad of ['2026-02-30', '2027-02-29', '2026-13-01', '2026-12-1', '20261217', '2026/12/17', '', null, undefined]) {
+    assert.equal(values.compactDateFromIso(bad), '', `应拒绝：${bad}`);
   }
 });
 
-test('Ref 取本机日期，单元格里的 Ref 须为 8 位数字', () => {
-  assert.equal(values.refFromDate(new Date(2026, 8, 10, 23, 59)), '20260910');
-  assert.equal(values.refFromDate(new Date(2027, 0, 5)), '20270105');
-  assert.equal(values.normalizeRef(20260910), '20260910');
-  assert.equal(values.normalizeRef(' 20260910 '), '20260910');
-  assert.equal(values.normalizeRef('2026-09-10'), '');
-  assert.equal(values.normalizeRef('2026091'), '');
+test('Ref 的文件名后 6 位：去掉扩展名后取最后 6 个字符，须全是数字；改过名的副本、不足 6 位的不认', () => {
+  assert.equal(values.fileNameRefSuffix('PS-123456.csv'), '123456');
+  assert.equal(values.fileNameRefSuffix('PS-123456.xlsx'), '123456');
+  assert.equal(values.fileNameRefSuffix('20261217123456.csv'), '123456');
+  assert.equal(values.fileNameRefSuffix('123456.csv'), '123456');
+  // 没有扩展名时就看整个文件名；只去掉最后一个扩展名。
+  assert.equal(values.fileNameRefSuffix('PS-123456'), '123456');
+  assert.equal(values.fileNameRefSuffix('PS.654321.csv'), '654321');
+  for (const bad of ['PS-123456 (1).csv', 'PS-123456-副本.csv', 'PS-12345.csv', '12345.csv', 'PS-12345a.xlsx', 'PS-123456.csv.bak',
+    'PS-１２３４５６.csv', 'PS.csv', '', null, undefined]) {
+    assert.equal(values.fileNameRefSuffix(bad), '', `应拒绝：${bad}`);
+  }
+});
+
+test('Ref = 制单日期 + 4 位 Batch # + "-" + 文件名后 6 位；日期、号码、文件名任一不合规时不给出 Ref', () => {
+  assert.equal(values.buildRef('20261217', '0001', 'PS-123456.csv'), '202612170001-123456');
+  assert.equal(values.buildRef('20261217', '9999', 'Inbound 20261217-654321.xlsx'), '202612179999-654321');
+  assert.equal(values.buildRef('20261217', '0001', 'PS-123456 (1).csv'), '');
+  assert.equal(values.buildRef('20260230', '0001', 'PS-123456.csv'), '');
+  // 6 位的旧号码不能拼进新写法的 Ref。
+  assert.equal(values.buildRef('20261217', '000001', 'PS-123456.csv'), '');
+  assert.equal(values.buildRef('20261217', '1', 'PS-123456.csv'), '');
+  // 拼出来的 Ref 能原样解析回制单日期与 Batch #。
+  assert.deepEqual(values.parseLinkRef(values.buildRef('20261217', '0042', 'PS-123456.csv')), {
+    ref: '202612170042-123456', batchDate: '20261217', batchNo: '0042', legacy: false
+  });
+});
+
+test('关联表里的 Ref：新写法取出制单日期与 Batch #，日期须真实；旧写法 8 位数字照旧认，制单日期就是它', () => {
+  assert.deepEqual(values.parseLinkRef(' 202612170001-123456 '), { ref: '202612170001-123456', batchDate: '20261217', batchNo: '0001', legacy: false });
+  assert.deepEqual(values.parseLinkRef(20261210), { ref: '20261210', batchDate: '20261210', batchNo: '', legacy: true });
+  assert.deepEqual(values.parseLinkRef('20261210'), { ref: '20261210', batchDate: '20261210', batchNo: '', legacy: true });
+  // 旧写法当时只校验 8 位数字，导回时不加严。
+  assert.equal(values.parseLinkRef('02010910').legacy, true);
+  for (const bad of ['202602300001-123456', '202613010001-123456', '20261217001-123456', '2026121700001-123456', '202612170001-12345',
+    '202612170001123456', '202612170001-123456.csv', '2026-12-17', '2026121', '', null, 'abc', 20261217.5]) {
+    assert.equal(values.parseLinkRef(bad), null, `应拒绝：${bad}`);
+  }
+  assert.equal(values.batchDigitsFor(values.parseLinkRef('202612170001-123456')), 4);
+  assert.equal(values.batchDigitsFor(values.parseLinkRef('20261210')), 6);
+});
+
+test('payment_id = 制单日期 + "-" + Batch #；旧行的制单日期就是它的 8 位 Ref，payment_id 与之前相同', () => {
+  assert.equal(values.buildPaymentId('20261217', '0001'), '20261217-0001');
   assert.equal(values.buildPaymentId('20260910', '041799'), '20260910-041799');
 });
 

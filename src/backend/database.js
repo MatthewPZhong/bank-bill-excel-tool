@@ -1830,8 +1830,24 @@ class AppDatabase {
     return ensureAutomationInstitutionBindingSupport(this.db);
   }
 
+  // v3.2.32：关联表改为按制单日期编 Batch #，旧库在这里重建一次（有数据时先备份）；失败时旧表不变，下次启动重试。
   ensureAmazonInboundsSupport() {
-    return ensureAmazonInboundsSupport(this.db);
+    const result = ensureAmazonInboundsSupport(this.db, (label) => this.createBackup(label));
+    if (!result || result.status === 'skipped' || (result.status === 'migrated' && !result.rowCount)) return result;
+    const failed = result.status !== 'migrated';
+    appendModuleLog({
+      level: failed ? 'error' : 'info',
+      source: 'main',
+      domain: 'migration',
+      message: failed
+        ? `[migration v3.2.32] Amazon Inbounds单关联表增加制单日期${result.status === 'backup-failed' ? '前备份失败' : '失败，已回滚'}，下次启动重试；完成前该模块无法读写关联表`
+        : '[migration v3.2.32] Amazon Inbounds单关联表已增加制单日期',
+      details: failed
+        ? [`备份：${result.backupPath || '(none)'}`, result.error && result.error.message ? result.error.message : String(result.error)]
+        : [`备份：${result.backupPath || '(none)'}`, `关联表行数：${result.rowCount}`],
+      stack: failed && result.error && result.error.stack ? result.error.stack : undefined
+    });
+    return result;
   }
 
   ensureBizOpCheckSupport() {
@@ -1854,6 +1870,14 @@ class AppDatabase {
 
   amazonInboundsInsertRawFiles(payload) {
     return amazonInboundsRepository.insertRawFiles(this.db, payload);
+  }
+
+  amazonInboundsMaxBatchNumber(batchDate) {
+    return amazonInboundsRepository.getMaxBatchNumber(this.db, batchDate);
+  }
+
+  amazonInboundsListPendingRawFiles() {
+    return amazonInboundsRepository.listPendingRawFiles(this.db);
   }
 
   amazonInboundsListPendingRawRows() {
@@ -1880,6 +1904,10 @@ class AppDatabase {
     return amazonInboundsRepository.listLinkRowsByIds(this.db, payload);
   }
 
+  amazonInboundsCountLinkRows(payload) {
+    return amazonInboundsRepository.countLinkRows(this.db, payload);
+  }
+
   amazonInboundsCountLinkRowsByRun(payload) {
     return amazonInboundsRepository.countLinkRowsByRun(this.db, payload);
   }
@@ -1892,8 +1920,8 @@ class AppDatabase {
     return amazonInboundsRepository.listFormerLinkWritings(this.db);
   }
 
-  amazonInboundsListAllLinkRows() {
-    return amazonInboundsRepository.listAllLinkRows(this.db);
+  amazonInboundsListAllLinkRows(payload) {
+    return amazonInboundsRepository.listAllLinkRows(this.db, payload);
   }
 
   amazonInboundsListLinkRowsByRun(payload) {

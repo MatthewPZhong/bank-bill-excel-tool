@@ -13,7 +13,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       window.ai = { calls: [], hold: {}, results: {},
         defer() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; },
         tick: () => new Promise((resolve) => setTimeout(resolve, 0)),
-        state: { status: 'success', revision: 3, pendingFileCount: 0, pendingRowCount: 0, rawFileCount: 2, linkRowCount: 1200, nextBatchNo: '001201', lastRun: null, canExport: false },
+        state: { status: 'success', revision: 3, pendingFileCount: 0, pendingRowCount: 0, rawFileCount: 2, linkRowCount: 1200, nextBatchNo: '0001', lastRun: null, canExport: false },
         files: [
           { id: 2, fileName: 'PS-000002.xlsx', importedAt: '2026-09-11 08:00:00', rowCount: 3, status: 'pending', statusText: '待制单', linkRowCount: 0 },
           { id: 1, fileName: 'PS-000001.csv', importedAt: '2026-09-10 09:00:00', rowCount: 21, status: 'linked', statusText: '已制单', linkRowCount: 21 }
@@ -43,15 +43,17 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           return { status: 'success', fileCount: 2, rowCount: 24, state: ai.state };
         }),
         preflightRun: (payload) => ai.respond('preflightRun', payload, () => (payload && payload.remakeToken
-          ? { status: 'success', kind: 'remake', rowCount: 21, keptRows: 20, newRows: 1, batchFrom: '001201', batchTo: '001201', revision: ai.state.revision }
-          : { status: 'success', kind: 'run', fileCount: 2, rowCount: 24, keptRows: 0, newRows: 24, batchFrom: '001201', batchTo: '001224', revision: ai.state.revision })),
+          ? { status: 'success', kind: 'remake', rowCount: 21, keptRows: 20, newRows: 1, batchDate: '20260912', batchFrom: '0025', batchTo: '0025', revision: ai.state.revision }
+          : { status: 'success', kind: 'run', fileCount: 2, rowCount: 24, keptRows: 0, newRows: 24, batchDate: '20260912', batchFrom: '0001', batchTo: '0024', revision: ai.state.revision })),
         run: (payload) => ai.respond('run', payload, () => {
           ai.state = { ...ai.state, revision: ai.state.revision + 1, pendingFileCount: 0, pendingRowCount: 0, canExport: true };
-          return { status: 'success', run: { id: 9, kind: payload.remakeToken ? 'remake' : 'run', fxRate: payload.fxRate, ref: '20260912', rowCount: 24, batchFrom: '001201', batchTo: '001224' }, state: ai.state };
+          return { status: 'success', run: payload.remakeToken
+            ? { id: 9, kind: 'remake', fxRate: payload.fxRate, ref: '20260912', batchDate: '20260912', rowCount: 21, batchFrom: '20260910-0001', batchTo: '20260912-0025' }
+            : { id: 9, kind: 'run', fxRate: payload.fxRate, ref: '20260912', batchDate: '20260912', rowCount: 24, batchFrom: '20260912-0001', batchTo: '20260912-0024' }, state: ai.state };
         }),
         exportResult: () => ai.respond('exportResult', undefined, { status: 'success', filePath: '/fixture/result.xlsx', fileName: 'result.xlsx', rowCount: 24 }),
-        listResults: (payload) => ai.respond('listResults', payload, () => ai.page(ai.resultHeaders, (n) => ['20260910-' + String(n).padStart(6, '0'), 'SELLER-' + n, '12.50', 'USD'], payload)),
-        listLinks: (payload) => ai.respond('listLinks', payload, () => ai.page(ai.linkHeaders, (n) => ['a.csv', '店铺', 'SELLER-' + n, 'ST-' + n, 'SH-' + n, '1,000.00', 'Tester', '2026/9/5 5:32 AM', String(n).padStart(6, '0'), '80.00000000', '12.50', 'SELLER-' + n, '20260910'], payload)),
+        listResults: (payload) => ai.respond('listResults', payload, () => ai.page(ai.resultHeaders, (n) => ['20260910-' + String(n).padStart(4, '0'), 'SELLER-' + n, '12.50', 'USD'], payload)),
+        listLinks: (payload) => ai.respond('listLinks', payload, () => ai.page(ai.linkHeaders, (n) => ['PS-000001.csv', '店铺', 'SELLER-' + n, 'ST-' + n, 'SH-' + n, '1,000.00', 'Tester', '2026/9/5 5:32 AM', String(n).padStart(4, '0'), '80.00000000', '12.50', 'SELLER-' + n, '20260910' + String(n).padStart(4, '0') + '-000001'], payload)),
         listRawFiles: (payload) => ai.respond('listRawFiles', payload, () => ({ status: 'success', revision: ai.state.revision,
           rows: ai.files.filter((file) => !payload.query || file.fileName.includes(payload.query)) })),
         getRawFile: (payload) => ai.respond('getRawFile', payload, () => ({ status: 'success', file: ai.files.find((file) => file.id === payload.fileId),
@@ -64,8 +66,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           return { status: 'success', fileName: 'PS-000001.csv', deletedRawRows: 21, deletedLinkRows: 21, state: ai.state };
         }),
         exportData: (payload) => ai.respond('exportData', payload, { status: 'success', fileName: 'export.xlsx', rowCount: 1200 }),
-        prepareLinkImport: () => ai.respond('prepareLinkImport', undefined, { status: 'success', changed: true, importToken: 'link-1', fileName: '关联表.xlsx',
-          summary: { currentRows: 1200, incomingRows: 1199, added: 1, modified: 2, removed: 2, unchanged: 1196, usdMismatch: 3 }, resultRowsBefore: 1200, resultRowsAfter: 1199 }),
+        prepareLinkImport: (payload) => ai.respond('prepareLinkImport', payload, () => ({ status: 'success', changed: true, importToken: 'link-1', fileName: '关联表.xlsx',
+          scopeDate: (payload && payload.date) || '',
+          summary: { currentRows: 1200, incomingRows: 1199, added: 1, modified: 2, removed: 2, unchanged: 1196, usdMismatch: 3 }, resultRowsBefore: 1200, resultRowsAfter: 1199 })),
         discardLinkImport: (token) => ai.respond('discardLinkImport', token, { status: 'success' }),
         commitLinkImport: (payload) => ai.respond('commitLinkImport', payload, () => ({ status: 'success', added: 1, modified: 2, removed: 2, state: ai.state }))
       };
@@ -81,6 +84,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       ai.disabled = () => ['Import', 'Run', 'Export', 'DataManager'].map((name) => document.getElementById('amazonInbounds' + name + 'Btn').disabled);
       ai.type = (value) => { const input = ai.top().querySelector('[data-field="fx-rate"]'); input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); };
       ai.settle = async () => { for (let index = 0; index < 6; index += 1) await ai.tick(); };
+      ai.today = (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
       void 0;`);
     await load('src/renderer-amazon-inbounds.js');
     await js(`ai.controller = window.__amazonInboundsController.createAmazonInboundsController({
@@ -98,6 +102,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await ai.settle();
       out.inputTitle = ai.title();
       out.summary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
+      out.note = ai.top().querySelector('.amazon-inbounds-fx-note').textContent;
       out.label = ai.top().querySelector('.amazon-inbounds-fx-field span').textContent;
       out.inputButtons = [...ai.top().querySelectorAll('[data-role="step-input"] button')].map((button) => button.textContent);
       out.busy = ai.disabled();
@@ -139,7 +144,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       disabled: [false, false, true, false], dialogs: 0
     });
     assert.equal(result.inputTitle, '置入汇率');
-    assert.equal(result.summary, '本次制单 2 个文件，共 24 行，Batch # 001201 - 001224');
+    assert.equal(result.summary, '本次制单 2 个文件，共 24 行，制单日期 20260912，Batch # 0001 - 0024');
+    assert.equal(result.note, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 按今天的日期接着编号，Ref = 日期 + Batch # + “-” + 文件名后 6 位。');
     assert.equal(result.label, 'INR/USD =');
     assert.deepEqual(result.inputButtons, ['完成', '取消']);
     assert.deepEqual(result.busy, [true, true, true, true]);
@@ -155,9 +161,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.backTitle, '置入汇率');
     assert.equal(result.keptInput, ' 94.598329 ');
     assert.equal(result.runBeforeConfirm, 0);
-    assert.deepEqual(result.run, { fxRate: '94.598329', expectedRevision: 4 });
+    assert.deepEqual(result.run, { fxRate: '94.598329', expectedRevision: 4, expectedBatchDate: '20260912' });
     assert.deepEqual(result.done, {
-      status: '制单完成：24 行，Batch # 001201 - 001224，Ref 20260912。可点击【导出文件】', tone: 'success',
+      status: '制单完成：24 行，制单日期 20260912，Batch # 0001 - 0024。可点击【导出文件】', tone: 'success',
       disabled: [false, false, false, false], dialogs: 0
     });
     assert.equal(result.exported, '已导出本批结果表 24 行：result.xlsx');
@@ -184,6 +190,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await ai.settle();
       out.fxTitle = ai.title();
       out.fxSummary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
+      out.fxNote = ai.top().querySelector('.amazon-inbounds-fx-note').textContent;
       out.preflight = ai.last('preflightRun');
       ai.type('100');
       ai.click('done');
@@ -210,12 +217,15 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.askButtons, ['确认', '取消']);
     assert.deepEqual(result.cancelled, { discard: 'remake-1', preflight: 0, status: '已取消重新制单' });
     assert.equal(result.fxTitle, '重新置入汇率');
-    assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原 Batch #，1 行分配新的 Batch # 001201 - 001201');
+    assert.match(result.askText, /重新制单沿用原制单日期与 Batch #，按重新置入的汇率覆盖 FX Rate 和 USD，Ref 与 payment_id 不变/);
+    assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原制单日期与 Batch #，1 行按制单日期 20260912 分配新的 Batch # 0025 - 0025');
+    assert.equal(result.fxNote, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。');
     assert.deepEqual(result.preflight, { remakeToken: 'remake-1' });
     assert.equal(result.confirmTitle, '请确认汇率');
-    assert.deepEqual(result.run, { fxRate: '100', expectedRevision: 3, remakeToken: 'remake-1' });
+    assert.deepEqual(result.run, { fxRate: '100', expectedRevision: 3, expectedBatchDate: '20260912', remakeToken: 'remake-1' });
     assert.equal(result.commit, 0);
-    assert.match(result.status, /^重新制单完成：/);
+    // 沿用原日期的行与今天新编的行跨了日期：起止按 payment_id 写。
+    assert.equal(result.status, '重新制单完成：21 行，payment_id 20260910-0001 - 20260912-0025。可点击【导出文件】');
     assert.deepEqual(result.abandoned, { discards: 2, runs: 1, status: '已取消重新制单', dialogs: 0 });
     assert.deepEqual(result.errors, []);
   });
@@ -327,7 +337,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
-  await test('Amazon Inbounds 数据管理：左栏三项、胶囊查询框、全量表滚动续载；【导入】只在关联表栏可用；没有解归档与删除', async () => {
+  await test('Amazon Inbounds 数据管理：左栏三项、日期框（默认今天、可清空，三栏各记各的）、胶囊查询框、滚动续载；【导入】只在关联表栏可用', async () => {
     await setup();
     const result = await js(`(async () => {
       const out = {};
@@ -341,7 +351,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.nav = [...dialog.querySelectorAll('[data-section]')].map((button) => button.textContent);
       out.footer = [...dialog.querySelectorAll('.amazon-inbounds-manager-footer button')].map((button) => button.textContent);
       out.footerLeft = [...q('.amazon-inbounds-manager-footer').children].findIndex((node) => node.classList.contains('amazon-inbounds-footer-spacer'));
+      out.today = ai.today;
       out.search = { tag: q('[data-field="search"]').tagName, className: q('[data-field="search"]').className, month: !!q('select') };
+      out.date = { type: q('[data-field="date"]').type, value: q('[data-field="date"]').value, clear: q('[data-action="clear-date"]').textContent,
+        clearDisabled: q('[data-action="clear-date"]').disabled, beforeSearch: !!(q('[data-field="date"]').compareDocumentPosition(q('[data-field="search"]')) & Node.DOCUMENT_POSITION_FOLLOWING) };
       out.results = { title: q('[data-role="manager-title"]').textContent, heads: heads(), rows: bodyRows(), count: q('[data-role="count"]').textContent,
         request: ai.last('listResults'), importDisabled: q('[data-action="import-links"]').disabled, exportDisabled: q('[data-action="export"]').disabled };
 
@@ -363,15 +376,87 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await section('links');
       out.links = { title: q('[data-role="manager-title"]').textContent, heads: heads(), rows: bodyRows(), request: ai.last('listLinks'),
         importDisabled: q('[data-action="import-links"]').disabled, searchValue: q('[data-field="search"]').value,
-        numberCells: [...dialog.querySelectorAll('tbody tr:first-child td.number')].map((cell) => cell.textContent) };
+        numberCells: [...dialog.querySelectorAll('tbody tr:first-child td.number')].map((cell) => cell.textContent),
+        firstRow: [...dialog.querySelectorAll('tbody tr:first-child td')].map((cell) => cell.textContent).slice(8) };
+
+      // 换日期：按新日期从第一页重取；【清空】后取全部日期，按钮随之不可用。
+      const dateInput = q('[data-field="date"]');
+      dateInput.value = '2026-09-10';
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await ai.settle();
+      out.linksDated = { request: ai.last('listLinks'), clearDisabled: q('[data-action="clear-date"]').disabled };
+      q('[data-action="clear-date"]').click();
+      await ai.settle();
+      out.linksCleared = { request: ai.last('listLinks'), value: dateInput.value, clearDisabled: q('[data-action="clear-date"]').disabled,
+        exportTitle: q('[data-action="export"]').title };
+      // 输入查询词、防抖还没到就改日期：查询词一起生效，防抖到点后也不再重取。
+      search.value = 'PS-';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      dateInput.value = '2026-09-11';
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await ai.settle();
+      const typedRequests = ai.count('listLinks');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await ai.settle();
+      out.linksTypedThenDated = { request: ai.last('listLinks'), searchValue: search.value, extra: ai.count('listLinks') - typedRequests };
+      // 日期只删掉一段（值为空、badInput）：不当成【清空】，不重取，导出与导入都先拦下。
+      //   模拟原生日期框：填了一半时 badInput 为真，程序给 value 赋值（包括空串）会清掉填了一半的内容。
+      let partial = false;
+      const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      Object.defineProperty(dateInput, 'validity', { get: () => ({ badInput: partial }), configurable: true });
+      Object.defineProperty(dateInput, 'value', {
+        get() { return nativeValue.get.call(this); },
+        set(next) { partial = false; nativeValue.set.call(this, next); },
+        configurable: true
+      });
+      const listsBeforePartial = ai.count('listLinks');
+      nativeValue.set.call(dateInput, '');
+      partial = true;
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await ai.settle();
+      q('[data-action="export"]').click();
+      await ai.settle();
+      const exportMessage = { title: ai.title(), text: ai.text() };
+      ai.click('confirm');
+      await ai.settle();
+      q('[data-action="import-links"]').click();
+      await ai.settle();
+      out.partialDate = { reloads: ai.count('listLinks') - listsBeforePartial, exportMessage, importTitle: ai.title(),
+        exports: ai.count('exportData'), imports: ai.count('prepareLinkImport') };
+      ai.click('confirm');
+      await ai.settle();
+      // 按提示点【清空】：控件里那一半被清掉，按全部日期重取。
+      const clearEnabledWhilePartial = !q('[data-action="clear-date"]').disabled;
+      q('[data-action="clear-date"]').click();
+      await ai.settle();
+      out.partialCleared = { clearEnabledWhilePartial, partial, request: ai.last('listLinks'), clearDisabled: q('[data-action="clear-date"]').disabled };
+      // 从已清空开始填了一半：【清空】可用，点了只清控件、不重取。
+      partial = true;
+      dateInput.dispatchEvent(new KeyboardEvent('keyup', { key: '2', bubbles: true }));
+      const enabledAfterTyping = !q('[data-action="clear-date"]').disabled;
+      const listsBeforeSecondClear = ai.count('listLinks');
+      q('[data-action="clear-date"]').click();
+      await ai.settle();
+      out.partialFromEmpty = { enabledAfterTyping, partial, reloads: ai.count('listLinks') - listsBeforeSecondClear,
+        clearDisabled: q('[data-action="clear-date"]').disabled };
+      delete dateInput.validity;
+      delete dateInput.value;
+      search.value = '';
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await ai.settle();
+      q('[data-action="clear-date"]').click();
+      await ai.settle();
 
       await section('raw');
       out.raw = { title: q('[data-role="manager-title"]').textContent, heads: heads(), count: q('[data-role="count"]').textContent,
+        request: ai.last('listRawFiles'), dateValue: q('[data-field="date"]').value, dateTitle: q('[data-field="date"]').title,
         rows: [...dialog.querySelectorAll('tbody tr')].map((row) => [...row.cells].slice(0, 3).map((cell) => cell.textContent.trim())),
         actions: [...dialog.querySelectorAll('tbody tr:first-child .amazon-inbounds-row-actions button')].map((button) => button.textContent),
         importDisabled: q('[data-action="import-links"]').disabled };
+      await section('links');
+      out.backToLinks = { dateValue: q('[data-field="date"]').value, request: ai.last('listLinks') };
       await section('results');
-      out.backToResults = { searchValue: q('[data-field="search"]').value, request: ai.last('listResults') };
+      out.backToResults = { searchValue: q('[data-field="search"]').value, dateValue: q('[data-field="date"]').value, request: ai.last('listResults') };
       q('[data-action="return"]').click();
       await ai.settle();
       out.closed = { dialogs: ai.root.children.length, stateReads: ai.count('getState') };
@@ -381,31 +466,48 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.nav, ['结果表', '原始表', '关联表']);
     assert.deepEqual(result.footer, ['导入', '导出', '返回']);
     assert.equal(result.footerLeft, 0);
+    const today = result.today;
+    assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
     assert.deepEqual(result.search, { tag: 'INPUT', className: 'amazon-inbounds-search', month: false });
+    assert.deepEqual(result.date, { type: 'date', value: today, clear: '清空', clearDisabled: false, beforeSearch: true });
     assert.deepEqual(result.results, {
       title: '结果表', heads: ['payment_id', 'shop/merchant/seller_id', 'amount', 'currency'], rows: 500, count: '共 1200 行，已显示 500 行',
-      request: { query: '', offset: 0, limit: 500 }, importDisabled: true, exportDisabled: false
+      request: { query: '', date: today, offset: 0, limit: 500 }, importDisabled: true, exportDisabled: false
     });
-    assert.deepEqual(result.more, { rows: 1000, request: { query: '', offset: 500, limit: 500 }, count: '共 1200 行，已显示 1000 行' });
-    assert.deepEqual(result.searched, { request: { query: 'SELLER-1', offset: 0, limit: 500 }, rows: 2, count: '共 2 行' });
+    assert.deepEqual(result.more, { rows: 1000, request: { query: '', date: today, offset: 500, limit: 500 }, count: '共 1200 行，已显示 1000 行' });
+    assert.deepEqual(result.searched, { request: { query: 'SELLER-1', date: today, offset: 0, limit: 500 }, rows: 2, count: '共 2 行' });
     assert.equal(result.links.title, '关联表');
     assert.deepEqual(result.links.heads, ['File Name', 'StoreName', 'Amazon SellerID', 'StatementNumber', 'ShipmentNumber',
       '[PayableToMerchant (INR)]', 'ApprovedBy', 'Approved_On', 'Batch #', 'FX Rate', 'USD', 'Seller ID', 'Ref']);
     assert.deepEqual([result.links.rows, result.links.request, result.links.importDisabled, result.links.searchValue],
-      [500, { query: '', offset: 0, limit: 500 }, false, '']);
+      [500, { query: '', date: today, offset: 0, limit: 500 }, false, '']);
     assert.deepEqual(result.links.numberCells, ['1,000.00', '80.00000000', '12.50']);
+    assert.deepEqual(result.links.firstRow, ['0001', '80.00000000', '12.50', 'SELLER-1', '202609100001-000001']);
+    assert.deepEqual(result.linksDated, { request: { query: '', date: '2026-09-10', offset: 0, limit: 500 }, clearDisabled: false });
+    assert.deepEqual(result.linksCleared, { request: { query: '', date: '', offset: 0, limit: 500 }, value: '', clearDisabled: true, exportTitle: '日期已清空，导出全部数据' });
+    assert.deepEqual(result.linksTypedThenDated, { request: { query: 'PS-', date: '2026-09-11', offset: 0, limit: 500 }, searchValue: 'PS-', extra: 0 });
+    assert.deepEqual(result.partialDate, {
+      reloads: 0, exportMessage: { title: '日期未填完整', text: result.partialDate.exportMessage.text }, importTitle: '日期未填完整', exports: 0, imports: 0
+    });
+    assert.match(result.partialDate.exportMessage.text, /请点【清空】/);
+    assert.deepEqual(result.partialCleared, {
+      clearEnabledWhilePartial: true, partial: false, request: { query: 'PS-', date: '', offset: 0, limit: 500 }, clearDisabled: true
+    });
+    assert.deepEqual(result.partialFromEmpty, { enabledAfterTyping: true, partial: false, reloads: 0, clearDisabled: true });
     assert.deepEqual(result.raw, {
       title: '原始表', heads: ['文件名', '导入时间', '处理状态', '操作'], count: '共 2 个文件',
+      request: { query: '', date: today }, dateValue: today, dateTitle: '按导入日期筛选',
       rows: [['PS-000002.xlsx', '2026-09-11 08:00:00', '待制单'], ['PS-000001.csv', '2026-09-10 09:00:00', '已制单']],
       actions: ['查看', '另存为', '删除'], importDisabled: true
     });
-    assert.deepEqual(result.backToResults, { searchValue: 'SELLER-1', request: { query: 'SELLER-1', offset: 0, limit: 500 } });
+    assert.deepEqual(result.backToLinks, { dateValue: '', request: { query: '', date: '', offset: 0, limit: 500 } });
+    assert.deepEqual(result.backToResults, { searchValue: 'SELLER-1', dateValue: today, request: { query: 'SELLER-1', date: today, offset: 0, limit: 500 } });
     assert.equal(result.closed.dialogs, 0);
     assert.ok(result.closed.stateReads >= 2, '关闭数据管理后重读主面板状态');
     assert.deepEqual(result.errors, []);
   });
 
-  await test('Amazon Inbounds 数据管理：原始表查看 / 另存为 / 删除（确认里写明一并删除的关联表行数）；原始表导出先选日期区间', async () => {
+  await test('Amazon Inbounds 数据管理：原始表查看 / 另存为 / 删除（确认里写明一并删除的关联表行数）；原始表导出所选导入日期的数据，不再弹日期区间', async () => {
     await setup();
     const result = await js(`(async () => {
       const out = {};
@@ -455,22 +557,19 @@ module.exports = async ({ js, load, reset, assert, test }) => {
 
       manager.querySelector('[data-action="export"]').click();
       await ai.settle();
-      out.range = { title: ai.title(), start: ai.top().querySelector('[data-field="start"]').value, end: ai.top().querySelector('[data-field="end"]').value,
-        buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent), exported: ai.count('exportData') };
-      ai.top().querySelector('[data-field="start"]').value = '2026-09-12';
-      ai.click('confirm');
-      out.rangeError = ai.top().querySelector('[data-role="error"]').textContent;
-      ai.top().querySelector('[data-field="start"]').value = '2026-09-01';
+      out.exported = { request: ai.last('exportData'), title: ai.title(), text: ai.text(), dateDialog: !!ai.root.querySelector('[data-field="start"]') };
       ai.click('confirm');
       await ai.settle();
-      out.exported = { request: ai.last('exportData'), title: ai.title() };
-      ai.click('confirm');
+      // 日期清空后导出全部。
+      manager.querySelector('[data-action="clear-date"]').click();
       await ai.settle();
       manager.querySelector('[data-action="export"]').click();
       await ai.settle();
-      ai.click('cancel');
+      out.exportedAll = { request: ai.last('exportData'), text: ai.text(), emptyText: manager.querySelector('.amazon-inbounds-empty')?.textContent || '' };
+      ai.click('confirm');
       await ai.settle();
-      out.rangeCancelled = { exported: ai.count('exportData'), top: ai.title() };
+      out.afterExport = { exported: ai.count('exportData'), top: ai.title() };
+      out.today = ai.today;
       out.errors = window.__testErrors;
       return out;
     })()`);
@@ -499,14 +598,17 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.match(result.deleted.text, /已删除原始表「PS-000001\.csv」21 行，一并删除关联表 21 行/);
     assert.deepEqual(result.afterDelete.files, ['PS-000002.xlsx']);
     assert.ok(result.afterDelete.lists >= 2);
-    assert.deepEqual(result.range, { title: '导出原始表', start: '2026-09-11', end: '2026-09-11', buttons: ['确认', '取消'], exported: 0 });
-    assert.equal(result.rangeError, '开始日期不能晚于结束日期');
-    assert.deepEqual(result.exported, { request: { section: 'raw', startDate: '2026-09-01', endDate: '2026-09-11' }, title: '导出完成' });
-    assert.deepEqual(result.rangeCancelled, { exported: 1, top: '数据管理' });
+    assert.deepEqual(result.exported.request, { section: 'raw', date: result.today });
+    assert.equal(result.exported.title, '导出完成');
+    assert.equal(result.exported.dateDialog, false);
+    assert.match(result.exported.text, new RegExp(`已导出原始表（${result.today}） 1200 行：export\\.xlsx`));
+    assert.deepEqual(result.exportedAll.request, { section: 'raw', date: '' });
+    assert.match(result.exportedAll.text, /已导出原始表全量 1200 行/);
+    assert.deepEqual(result.afterExport, { exported: 2, top: '数据管理' });
     assert.deepEqual(result.errors, []);
   });
 
-  await test('Amazon Inbounds 数据管理：结果表 / 关联表导出全量；关联表【导入】先出确认页，取消放弃预检，确认后刷新并同步结果表', async () => {
+  await test('Amazon Inbounds 数据管理：结果表 / 关联表导出所选日期；关联表【导入】按所选日期限定替换范围，先出确认页，取消放弃预检，确认后刷新并同步结果表', async () => {
     await setup();
     const result = await js(`(async () => {
       const out = {};
@@ -527,7 +629,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
 
       manager.querySelector('[data-action="import-links"]').click();
       await ai.settle();
-      out.confirmPage = { title: ai.title(), text: ai.text(), buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent),
+      out.confirmPage = { title: ai.title(), text: ai.text(), request: ai.last('prepareLinkImport'), buttons: [...ai.top().querySelectorAll('.dialog-actions button')].map((button) => button.textContent),
         committed: ai.count('commitLinkImport'), sectionLocked: manager.querySelector('[data-action="return"]').disabled };
       manager.querySelector('[data-section="results"]').click();
       out.sectionWhileBusy = manager.querySelector('[data-role="manager-title"]').textContent;
@@ -542,6 +644,15 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       await ai.settle();
       out.committed = { request: ai.last('commitLinkImport'), title: ai.title(), text: ai.text(), reloaded: ai.count('listLinks') - listsBefore };
       ai.click('confirm');
+      await ai.settle();
+
+      // 日期清空后导入：整表替换，确认页写明全部日期。
+      manager.querySelector('[data-action="clear-date"]').click();
+      await ai.settle();
+      manager.querySelector('[data-action="import-links"]').click();
+      await ai.settle();
+      out.wholeTable = { request: ai.last('prepareLinkImport'), text: ai.text() };
+      ai.click('cancel');
       await ai.settle();
 
       ai.results.prepareLinkImport = [
@@ -562,17 +673,23 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       manager.querySelector('[data-action="import-links"]').click();
       await ai.settle();
       out.pickCancelled = { top: ai.title(), importDisabled: manager.querySelector('[data-action="import-links"]').disabled };
+      out.today = ai.today;
       out.errors = window.__testErrors;
       return out;
     })()`);
-    assert.deepEqual(result.resultExport.request, { section: 'results' });
-    assert.match(result.resultExport.text, /已导出结果表 1200 行：export\.xlsx/);
-    assert.deepEqual(result.linkExport.request, { section: 'links' });
-    assert.match(result.linkExport.text, /已导出关联表 1200 行/);
+    const today = result.today;
+    assert.deepEqual(result.resultExport.request, { section: 'results', date: today });
+    assert.ok(result.resultExport.text.includes(`已导出结果表（${today}） 1200 行：export.xlsx`));
+    assert.deepEqual(result.linkExport.request, { section: 'links', date: today });
+    assert.ok(result.linkExport.text.includes(`已导出关联表（${today}） 1200 行`));
     assert.equal(result.confirmPage.title, '确认导入关联表');
-    assert.match(result.confirmPage.text, /用「关联表\.xlsx」替换现有关联表/);
+    assert.deepEqual(result.confirmPage.request, { date: today });
+    assert.ok(result.confirmPage.text.includes(`用「关联表.xlsx」替换 ${today} 的关联表（其他日期不变）`));
     assert.match(result.confirmPage.text, /新增 1 行，修改 2 行，删除 2 行，不变 1196 行/);
-    assert.match(result.confirmPage.text, /关联表与结果表：1200 行 → 1199 行/);
+    assert.ok(result.confirmPage.text.includes(`${today} 的关联表与结果表：1200 行 → 1199 行`));
+    assert.deepEqual(result.wholeTable.request, { date: '' });
+    assert.match(result.wholeTable.text, /用「关联表\.xlsx」替换整张关联表（全部日期）/);
+    assert.match(result.wholeTable.text, /新增 1 行，修改 2 行，删除 2 行，不变 1196 行 关联表与结果表：1200 行 → 1199 行/);
     assert.match(result.confirmPage.text, /有 3 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，将按文件里的值保存/);
     assert.deepEqual(result.confirmPage.buttons, ['确认', '取消']);
     assert.deepEqual([result.confirmPage.committed, result.confirmPage.sectionLocked, result.sectionWhileBusy], [0, true, '关联表']);
