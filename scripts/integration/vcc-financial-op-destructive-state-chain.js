@@ -524,6 +524,8 @@ async function run() {
     });
     assertEq(openingPreview.deletable, true, '解归档后 M1 期初允许删除');
     assertEq(openingPreview.calculatedRunCount, 1, 'M1 期初删除预览包含关联结果');
+    // v3.2.32：此时全模块已没有归档、其他月份没有结果，删除首月期初会把首月一并清空。
+    assertEq(openingPreview.resetsFirstMonth, true, 'M1 期初删除预览写明首月将清空');
     const openingDeleted = await service.deleteDataTarget({
       targetMonth: M1,
       targetType: 'opening_initialization',
@@ -533,12 +535,13 @@ async function run() {
     }, undefined, createOperationContext('vccFinancialOp:data-manager:delete'));
     assertEq(openingDeleted.deletedOpeningCount, 1, 'M1 全部主体期初整体删除');
     assertEq(openingDeleted.deletedRunCount, 1, 'M1 未归档结果随期初删除');
+    assertEq(openingDeleted.firstMonthReset, true, 'M1 期初删除结果标明首月已清空');
     assertEq(
       db.prepare(`
         SELECT first_month FROM vcc_fin_op_module_state WHERE singleton_id = 1
       `).get().first_month,
-      M1,
-      '删除期初后 first_month 永久事实保持 M1'
+      null,
+      '全模块无归档时删除首月期初后 first_month 清空（v3.2.32）'
     );
     assertEq(
       count(db, `SELECT COUNT(*) AS row_count FROM vcc_fin_op_opening_balances WHERE target_month = ?`, M1),
@@ -571,7 +574,8 @@ async function run() {
     const openingEvidence = JSON.parse(m1OpeningAudits[0].evidence_json);
     assertEq(openingEvidence.symbols.O, 1, '期初删除审计锁定 O=1');
     assertEq(openingEvidence.symbols.R, 1, '期初删除审计锁定 R=1');
-    assertEq(openingEvidence.expectedTotalChanges, 15, '期初删除审计锁定 1+R+ΣC+O 预算');
+    assertEq(openingEvidence.expectedTotalChanges, 16, '期初删除审计锁定 1+R+ΣC+O+1（清空首月）预算');
+    assertDeepEq(openingEvidence.firstMonthReset, { from: M1 }, '期初删除审计记录原首月');
 
     const staleMonth = '2026-07';
     const staleRunId = seedRun(db, staleMonth, 'calculated');

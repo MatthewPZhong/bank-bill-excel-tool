@@ -243,7 +243,7 @@ test('同类型跨 Sheet 幂等、多 Sheet 通道及混合原件共享；来源
   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM archive_artifact_holds').get().n, 1);
 });
 
-test('RV02：完整甲、八币种乙、充值各 Sheet 独立，系统组精确计数并保留 18 条实际读取行', async (t) => {
+test('RV02：完整甲、八币种乙、充值各 Sheet 独立，乙缺的币种按 0 入库，系统组精确计数并保留 18 条实际读取行', async (t) => {
   const f = fixture(t);
   const file = write(f.dir, [{ name: 'A', type: T.SYSTEM_OP, rows: system('甲') },
     { name: 'B', type: T.SYSTEM_OP, rows: system('乙', SUPPORTED_CURRENCIES.slice(0, 8)) },
@@ -252,7 +252,8 @@ test('RV02：完整甲、八币种乙、充值各 Sheet 独立，系统组精确
   const progress = []; request.onProgress = (p) => progress.push(p);
   const result = await importFiles(request);
   const row = result.records[0];
-  assert.deepEqual([row.rawCount, row.insertedCount, row.formatErrorCount, row.skippedCount, row.rolledBackCount, row.status], [2, 1, 1, 0, 0, 'success_with_skips']);
+  assert.deepEqual([row.rawCount, row.insertedCount, row.formatErrorCount, row.skippedCount, row.rolledBackCount, row.status], [2, 2, 0, 0, 0, 'success']);
+  assert.deepEqual(row.zeroFills, [{ subject: '乙', currencies: [SUPPORTED_CURRENCIES[8]] }]);
   assert.equal(result.records[1].insertedCount, 1); assert.equal(result.status, 'success');
   assert.equal(Math.max(...progress.filter((p) => p.sourceType === T.SYSTEM_OP).map((p) => p.rows)), 17);
   assert.equal(Math.max(...progress.filter((p) => p.sourceType === T.RECHARGE).map((p) => p.rows)), 1);
@@ -306,14 +307,15 @@ test('系统 OP 扫描中断仍上报已完成数据行，不把未读尾部或�
   } finally { await reader.close(); }
 });
 
-test('同主体九币种跨 Sheet 拆分，或八币种与完整候选并存，都不能补救该主体', async (t) => {
+test('同主体九币种跨 Sheet 拆分，或八币种与完整候选并存：各 Sheet 各自补零后内容不同，按冲突拦下，不拼接补救', async (t) => {
   for (const complete of [false, true]) {
     const f = fixture(t);
     const file = write(f.dir, [{ name: '碎片', type: T.SYSTEM_OP, rows: system('甲', SUPPORTED_CURRENCIES.slice(0, 8)) },
       { name: '第二页', type: T.SYSTEM_OP, rows: system('甲', complete ? SUPPORTED_CURRENCIES : ['USD']) },
       { name: '正常', type: T.SYSTEM_OP, rows: system('乙') }]);
     const result = await importFiles(await prepare(f, [file]));
-    assert.equal(result.records[0].formatErrorCount, 1); assert.equal(result.records[0].insertedCount, 1);
+    assert.equal(result.records[0].conflictCount, 2); assert.equal(result.records[0].insertedCount, 1);
+    assert.deepEqual(result.records[0].zeroFills, []);
     assert.deepEqual(f.db.prepare('SELECT subject FROM vcc_fin_op_system_snapshots').all().map((r) => r.subject), ['乙']);
   }
 });

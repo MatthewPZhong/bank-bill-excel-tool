@@ -104,6 +104,12 @@ test('旧审计表可重复迁移出删除快照列与删除记录表', (t) => {
     db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'vcc_fin_op_dataset_deletions'").get().n,
     1
   );
+  // 迁移不补 raw_json 等列，「按 0 补齐」(v3.2.32) 按没有补零记录处理，不影响既有审计读取。
+  assert.equal(systemColumns.has('raw_json'), false);
+  const recordId = createRecord(db, { targetMonth: '2026-06', sourceType: SOURCE_TYPES.SYSTEM_OP, status: 'success' });
+  assert.equal(repository.countSystemZeroFillAuditRows(db, recordId), 0);
+  assert.deepEqual([...repository.iterateSystemZeroFillAuditRows(db, recordId)], []);
+  assert.deepEqual(repository.listSystemZeroFills(db, recordId), []);
 });
 
 function createRecord(db, {

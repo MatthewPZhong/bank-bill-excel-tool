@@ -254,3 +254,34 @@ test('显式重建前 v1 历史异常仍按六列导出且不恢复逐行成功�
   assert.equal(sheet.getCell('E3').value == null, true);
   assert.equal(sheet.getCell('F3').value, '历史导入校验失败');
 });
+
+test('系统财务OP按 0 补齐的币种在导出明细里逐币种列为「按 0 补齐」，没有真正异常的记录也能导出', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('PRAGMA foreign_keys = ON');
+  ensureVccFinancialOpTablesSupport(db);
+  const recordId = createRecord(db, {
+    batchId: 'batch-zero-fill', sourceType: SOURCE_TYPES.SYSTEM_OP, fileName: 'system.xlsx'
+  });
+  const insertAttempt = db.prepare(`
+    INSERT INTO vcc_fin_op_system_snapshot_attempts (
+      import_record_id, target_month, subject, balances_json, content_hash,
+      source_file, sheet_name, source_row, raw_json, disposition
+    ) VALUES (?, '2026-07', ?, '{}', ?, 'system.xlsx', 'System', ?, ?, ?)
+  `);
+  insertAttempt.run(recordId, 'NEWCO', 'h1', 5, JSON.stringify({ rows: [], zeroFilledCurrencies: ['EUR', 'JPY'] }), 'accepted');
+  // 幂等跳过、冲突与损坏的 raw_json 都不算按 0 补齐。
+  insertAttempt.run(recordId, 'SKIPPED', 'h2', 9, JSON.stringify({ rows: [], zeroFilledCurrencies: ['EUR'] }), 'idempotent_skip');
+  insertAttempt.run(recordId, 'BROKEN', 'h3', 12, '{not json', 'accepted');
+  repository.finishImportRecord(db, recordId, { status: 'success', rawCount: 3, insertedCount: 2, skippedCount: 1 });
+
+  assert.equal(repository.countExportableImportAnomalies(db, recordId), 2);
+  const outputPath = tempOutput(t, 'zero-fill.xlsx');
+  const result = await writeImportAuditWorkbook({ db, recordId, outputPath });
+  assert.equal(result.rowCount, 2);
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(outputPath);
+  const sheet = workbook.getWorksheet('异常明细');
+  assert.deepEqual(sheet.getRow(2).values.slice(1), ['NEWCO', 'system.xlsx', 5, '按 0 补齐', 'EUR', '文件中没有 EUR 行，财务余额按 0 计入']);
+  assert.deepEqual(sheet.getRow(3).values.slice(1, 6), ['NEWCO', 'system.xlsx', 5, '按 0 补齐', 'JPY']);
+});

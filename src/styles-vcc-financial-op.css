@@ -543,6 +543,16 @@ select.vcc-fin-op-input:disabled {
   margin-top: 0;
 }
 
+/* 确认弹窗底栏里的「附带差异明细」：与按钮同一行，不加上边距。 */
+.vcc-fin-op-confirm-check.vcc-fin-op-inline-check {
+  margin-top: 0;
+  white-space: nowrap;
+}
+
+.vcc-fin-op-confirm-check.vcc-fin-op-inline-check[hidden] {
+  display: none;
+}
+
 .vcc-fin-op-manager-toolbar {
   display: flex;
   align-items: center;

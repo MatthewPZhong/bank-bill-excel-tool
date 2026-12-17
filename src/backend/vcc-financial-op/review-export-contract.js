@@ -7,7 +7,9 @@ const { assertExcelCellTextLength } = require('../xlsx/excel-text');
 function reviewError(code, message, detailLines = []) { return Object.assign(new Error(message), { code, detailLines }); }
 const inputChanged = () => reviewError('state-changed', '计算输入已变化，请重新计算或核对后导出');
 function validateReviewRequest(request) {
-  if (!request || Object.keys(request).some((key) => !['runId', 'expectedResultRevision', 'expectedInputFingerprint'].includes(key))
+  if (!request || Object.keys(request).some((key) => !['runId', 'expectedResultRevision', 'expectedInputFingerprint', 'includeDifferenceDetails'].includes(key))
+      // 「附带差异明细」可省略，省略即不附（v3.2.32）。
+      || (Object.hasOwn(request, 'includeDifferenceDetails') && typeof request.includeDifferenceDetails !== 'boolean')
       || !Number.isSafeInteger(request.runId) || request.runId < 1
       || !Number.isSafeInteger(request.expectedResultRevision) || request.expectedResultRevision < 0
       || typeof request.expectedInputFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(request.expectedInputFingerprint)) {

@@ -85,7 +85,10 @@ const VCC_TABLE_POLICY_REGISTRY = Object.freeze({
     'transient',
     [VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET]
   ),
-  vcc_fin_op_module_state: tablePolicy('vcc_fin_op_module_state', ['singleton_id'], 'metadata'),
+  // v3.2.32：全模块无归档时删除首月期初，首月随之清空（只登记 delete.reset-first-month 一个步骤）。
+  vcc_fin_op_module_state: tablePolicy('vcc_fin_op_module_state', ['singleton_id'], 'metadata', [
+    VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET
+  ]),
   vcc_fin_op_opening_balances: tablePolicy(
     'vcc_fin_op_opening_balances',
     ['target_month', 'subject'],
@@ -402,6 +405,15 @@ const MUTATION_SQL_STEP_REGISTRY = Object.freeze({
     tableName: 'vcc_fin_op_opening_balances',
     mutation: 'delete',
     sql: `DELETE FROM vcc_fin_op_opening_balances WHERE target_month = ?`
+  }),
+  'delete.reset-first-month': step({
+    tableName: 'vcc_fin_op_module_state',
+    mutation: 'update',
+    sql: `
+      UPDATE vcc_fin_op_module_state
+      SET first_month = NULL, updated_at = ?
+      WHERE singleton_id = 1 AND first_month = ?
+    `
   }),
   'delete.subject-openings': step({
     tableName: 'vcc_fin_op_subject_openings',

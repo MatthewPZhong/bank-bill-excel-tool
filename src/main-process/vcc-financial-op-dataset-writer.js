@@ -296,13 +296,37 @@ function systemCanonicalBalances(snapshot) {
   return canonicalBalances;
 }
 
-function systemSnapshotRows(snapshot) {
+// 文件里缺的币种按 0 入库（v3.2.32），raw_json 里记为 zeroFilledCurrencies：
+// 校验原表只导出文件里真有的行，校验表补齐九行，补零行的财务余额为 0。
+function systemZeroFilledCurrencies(payload) {
+  return payload && Object.hasOwn(payload, 'zeroFilledCurrencies') ? payload.zeroFilledCurrencies : [];
+}
+
+function zeroFilledSystemRow(template, currency) {
+  const values = SYSTEM_OP_HEADERS.map(() => '');
+  for (const header of [
+    SYSTEM_OP_DEFINITION.monthHeader,
+    SYSTEM_OP_DEFINITION.subjectHeader,
+    SYSTEM_OP_DEFINITION.departmentHeader
+  ]) {
+    const index = SYSTEM_OP_DEFINITION.indexes[header];
+    values[index] = template[index];
+  }
+  values[SYSTEM_OP_DEFINITION.indexes[SYSTEM_OP_DEFINITION.currencyHeader]] = currency;
+  values[SYSTEM_OP_DEFINITION.indexes[SYSTEM_OP_DEFINITION.balanceHeader]] = '0';
+  return values;
+}
+
+function systemSnapshotRows(snapshot, scope) {
   const payload = parseJson(snapshot.raw_json, null);
+  const zeroFilledCurrencies = systemZeroFilledCurrencies(payload);
   if (
     !payload
     || !headersEqual(payload.displayHeaders, SYSTEM_OP_HEADERS)
     || !Array.isArray(payload.rows)
-    || payload.rows.length !== SUPPORTED_CURRENCIES.length
+    || !Array.isArray(zeroFilledCurrencies)
+    || payload.rows.length === 0
+    || payload.rows.length + zeroFilledCurrencies.length !== SUPPORTED_CURRENCIES.length
   ) {
     throw exportError(
       'invalid-export-lineage',
@@ -351,13 +375,35 @@ function systemSnapshotRows(snapshot) {
     values[balanceIndex] = canonicalBalance;
     return values;
   });
+  for (const currency of zeroFilledCurrencies) {
+    if (!SUPPORTED_CURRENCIES.includes(currency) || normalizedCurrencies.has(currency)) {
+      throw exportError(
+        'invalid-export-lineage',
+        `系统财务OP主体 ${snapshot.subject || snapshot.id} 的九币种血缘不完整或重复，无法导出`
+      );
+    }
+    if (canonicalBalances[currency] !== '0') {
+      throw invalidSystemLineage(snapshot, `按 0 补齐的 ${currency} 财务余额不是 0`);
+    }
+    normalizedCurrencies.add(currency);
+  }
   if (SUPPORTED_CURRENCIES.some((currency) => !normalizedCurrencies.has(currency))) {
     throw exportError(
       'invalid-export-lineage',
       `系统财务OP主体 ${snapshot.subject || snapshot.id} 的九币种血缘不完整或重复，无法导出`
     );
   }
-  return rows;
+  if (!scope || scope.targetKind !== EXPORT_KINDS.CHECK) return rows;
+  return [...rows, ...zeroFilledCurrencies.map((currency) => zeroFilledSystemRow(rows[0], currency))];
+}
+
+// 每个系统财务OP快照导出几行：校验表固定九行，校验原表不含按 0 补齐的币种。
+function systemRowsPerSnapshotSql(scope, alias) {
+  if (scope.targetKind === EXPORT_KINDS.CHECK) return String(SUPPORTED_CURRENCIES.length);
+  return `(${SUPPORTED_CURRENCIES.length} - COALESCE(json_array_length(
+    CASE WHEN json_valid(${alias}.raw_json) THEN ${alias}.raw_json END,
+    '$.zeroFilledCurrencies'
+  ), 0))`;
 }
 
 function exportHeaders(scope) {
@@ -389,7 +435,7 @@ function *iterateLegacyDatasetRows(db, scope) {
       ORDER BY id
     `).iterate(scope.targetMonth);
     for (const snapshot of snapshots) {
-      for (const values of systemSnapshotRows(snapshot)) yield values;
+      for (const values of systemSnapshotRows(snapshot, scope)) yield values;
     }
     return;
   }
@@ -421,11 +467,11 @@ function countDatasetRows(db, scope) {
       WHERE target_month = ? AND source_type = ?
     `).get(scope.targetMonth, scope.sourceType).row_count) || 0;
   }
-  return (Number(db.prepare(`
-    SELECT COUNT(*) AS row_count
-    FROM vcc_fin_op_system_snapshots
-    WHERE target_month = ?
-  `).get(scope.targetMonth).row_count) || 0) * SUPPORTED_CURRENCIES.length;
+  return Number(db.prepare(`
+    SELECT COALESCE(SUM(${systemRowsPerSnapshotSql(scope, 'snapshot')}), 0) AS row_count
+    FROM vcc_fin_op_system_snapshots AS snapshot
+    WHERE snapshot.target_month = ?
+  `).get(scope.targetMonth).row_count) || 0;
 }
 
 // 拒付明细导入前必须已绑定存档原件，没有临时 fallback：未绑定即缺失。
@@ -581,25 +627,24 @@ function systemLineageInspection(db, scope) {
       AND NOT (${boundReady})
     )
   `;
+  const rowsPerSnapshot = systemRowsPerSnapshotSql(scope, 'snapshot');
   const counts = db.prepare(`
     SELECT
-      COUNT(*) AS snapshot_count,
-      COALESCE(SUM(CASE WHEN (${boundReady}) OR (${retryableFallback}) THEN 1 ELSE 0 END), 0)
-        AS exportable_snapshot_count,
-      COALESCE(SUM(CASE WHEN ${integrityFailure} THEN 1 ELSE 0 END), 0)
-        AS integrity_snapshot_count
+      COALESCE(SUM(${rowsPerSnapshot}), 0) AS snapshot_rows,
+      COALESCE(SUM(CASE WHEN (${boundReady}) OR (${retryableFallback}) THEN ${rowsPerSnapshot} ELSE 0 END), 0)
+        AS exportable_snapshot_rows,
+      COALESCE(SUM(CASE WHEN ${integrityFailure} THEN ${rowsPerSnapshot} ELSE 0 END), 0)
+        AS integrity_snapshot_rows
     FROM vcc_fin_op_system_snapshots AS snapshot
     LEFT JOIN vcc_fin_op_import_sources AS s ON s.id = snapshot.import_source_id
     WHERE snapshot.target_month = ?
   `).get(scope.targetMonth);
-  const totalRows = (Number(counts.snapshot_count) || 0) * SUPPORTED_CURRENCIES.length;
-  const sourceExportableRows = (Number(counts.exportable_snapshot_count) || 0)
-    * SUPPORTED_CURRENCIES.length;
-  const integrityFailureRows = (Number(counts.integrity_snapshot_count) || 0)
-    * SUPPORTED_CURRENCIES.length;
+  const totalRows = Number(counts.snapshot_rows) || 0;
+  const sourceExportableRows = Number(counts.exportable_snapshot_rows) || 0;
+  const integrityFailureRows = Number(counts.integrity_snapshot_rows) || 0;
   const exportableRows = legacyRows + sourceExportableRows;
   const missingByImportRecord = db.prepare(`
-    SELECT snapshot.import_record_id AS import_record_id, COUNT(*) AS missing_snapshots
+    SELECT snapshot.import_record_id AS import_record_id, SUM(${rowsPerSnapshot}) AS missing_rows
     FROM vcc_fin_op_system_snapshots AS snapshot
     LEFT JOIN vcc_fin_op_import_sources AS s ON s.id = snapshot.import_source_id
     WHERE snapshot.target_month = ?
@@ -610,7 +655,7 @@ function systemLineageInspection(db, scope) {
     ORDER BY snapshot.import_record_id
   `).all(scope.targetMonth).map((row) => ({
     importRecordId: Number(row.import_record_id),
-    missingRows: (Number(row.missing_snapshots) || 0) * SUPPORTED_CURRENCIES.length
+    missingRows: Number(row.missing_rows) || 0
   }));
   const integrityFailures = db.prepare(`
     SELECT COALESCE(s.id, snapshot.import_source_id) AS source_id
@@ -995,7 +1040,7 @@ async function emitReconstructedSystemRows(db, scope, archiveSources, emit) {
     ORDER BY snapshot.id
   `).iterate(scope.targetMonth);
   for (const snapshot of fallbackSnapshots) {
-    for (const values of systemSnapshotRows(snapshot)) emit(values);
+    for (const values of systemSnapshotRows(snapshot, scope)) emit(values);
   }
 
   const sourceById = new Map((archiveSources || []).map((source) => [
@@ -1086,7 +1131,7 @@ async function emitReconstructedSystemRows(db, scope, archiveSources, emit) {
         subject: actual.subject,
         balances_json: actual.balancesJson,
         raw_json: actual.rawJson
-      })) emit(values);
+      }, scope)) emit(values);
     }
   }
 }

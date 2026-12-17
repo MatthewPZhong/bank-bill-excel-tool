@@ -19,7 +19,8 @@ const ANOMALY_CATEGORY_TEXT = Object.freeze({
   system_subject_error: '系统主体异常',
   file_failure: '文件级失败',
   channel_backfill: '自动回填',
-  channel_correction: '人工补录'
+  channel_correction: '人工补录',
+  system_zero_fill: '按 0 补齐'
 });
 
 function parseStringArray(value) {

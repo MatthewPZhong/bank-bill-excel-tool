@@ -230,6 +230,20 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
         tone: 'success'
       }
     );
+    const zeroFilled = (subjects) => formatter({
+      status: 'success',
+      targetMonth: '2026-11',
+      records: [{
+        sourceType: 'system_op', status: 'success', insertedCount: subjects.length, skippedCount: 0,
+        zeroFills: subjects.map((subject, index) => ({ subject, currencies: index === 0 ? ['AUD', 'CAD'] : ['EUR'] }))
+      }]
+    });
+    assert.deepEqual(zeroFilled(['NEWA', 'NEWB']), {
+      message: '2026-11 导入完成：系统财务OP新增 18 行币种数据（2 个主体快照），幂等跳过 0 行币种数据（0 个主体快照），'
+        + '系统财务OP有 3 个币种文件中没有，财务余额按 0 计入（NEWA、NEWB），明细见导入记录【导出明细】',
+      tone: 'success'
+    });
+    assert.match(zeroFilled(['A1', 'A2', 'A3', 'A4']).message, /按 0 计入（A1、A2、A3 等 4 个主体）/);
     assert.throws(
       () => formatter({
         status: 'failed',
@@ -241,6 +255,26 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.throws(
       () => formatter({ status: 'busy', message: '已有其他任务正在运行' }, '2026-07'),
       /已有其他任务正在运行/
+    );
+    // 中途取消或失败：错误带上已收口的导入记录，提示里列出已入库的补零（v3.2.32）。
+    const partialRecords = [
+      { sourceType: 'system_op', status: 'success', zeroFills: [{ subject: 'NEWA', currencies: ['AUD', 'CAD'] }] },
+      { sourceType: 'recharge_refund', status: 'failed_validation' }
+    ];
+    assert.throws(
+      () => formatter({ status: 'error', message: '导入已取消', partialCommitted: true, records: partialRecords }, '2026-11'),
+      (error) => error.importRecords === partialRecords
+    );
+    const zeroFillNote = Function(
+      'formatInteger',
+      'CURRENCIES',
+      `'use strict'; ${moduleRenderer.slice(start, end)}; return systemZeroFillNote;`
+    )((value) => String(value), []);
+    assert.equal(zeroFillNote(partialRecords), '系统财务OP有 2 个币种文件中没有，财务余额按 0 计入（NEWA），明细见导入记录【导出明细】');
+    assert.equal(zeroFillNote(undefined), '');
+    assert.match(
+      moduleRenderer,
+      /const zeroFillNote = systemZeroFillNote\(error && error\.importRecords\);[\s\S]*导入已取消，未完成数据未进入有效数据集\$\{zeroFillSuffix\}[\s\S]*导入失败：\$\{error\.message \|\| error\}\$\{zeroFillSuffix\}/
     );
     assert.throws(
       () => formatter({ status: 'success', records: [] }, '2026-07'),
@@ -893,6 +927,18 @@ test.describe('v3.1.6 VCC财务OP校验前端契约', () => {
     assert.match(projectionSource, /zeroAsDash && difference\.isEffectiveDifferenceZero\(value\) \? '-' : formatAmount\(value\)/);
     assert.match(moduleRenderer, /block\.balanced\[index - 3\] \? 'balanced' : 'unbalanced'/);
     assert.match(moduleRenderer, /data-field="archive-confirm"/);
+    // v3.2.32：导出待确认表旁的「附带差异明细」默认勾选，导出期间与按钮一起锁定，值随请求发出。
+    assert.match(moduleRenderer, /data-action="export-review">导出待确认表<\/button><label[^>]*data-role="review-details-row"><input type="checkbox" data-field="review-include-details" checked>附带差异明细<\/label>/);
+    assert.match(moduleRenderer, /reviewDetailsCheckbox\.disabled = exportReviewBtn\.disabled;/);
+    assert.match(moduleRenderer, /reviewDetailsRow\.hidden = !editable;/);
+    assert.match(moduleRenderer, /const includeDifferenceDetails = reviewDetailsCheckbox\.checked === true;/);
+    assert.match(moduleRenderer, /expectedInputFingerprint: currentResult\.inputFingerprint,\s*includeDifferenceDetails \}\)/);
+    assert.match(moduleRenderer, /'writing-details': '写入差异明细'/);
+    assert.match(moduleRenderer, /\$\{reviewDetailsSuffix\(response\)\}/);
+    // v3.2.32：全模块无归档时删除首月期初会清空首月，确认区与成功提示都写明。
+    assert.match(moduleRenderer, /result\.resetsFirstMonth === true\s*\?\s*`删除后首月不再固定为 \$\{result\.firstMonth \|\| result\.targetMonth\}：下次运行哪个月，就在哪个月重新录入首月期初并以该月为首月，该月之前的月份不能再运行。`/);
+    assert.match(moduleRenderer, /result\.firstMonthReset === true \? '首月已清空，下次运行的月份将重新录入首月期初。' : ''/);
+    assert.match(styles, /\.vcc-fin-op-confirm-check\.vcc-fin-op-inline-check\s*\{[^}]*margin-top:\s*0;/);
     assert.match(moduleRenderer, /class="dialog-actions split vcc-fin-op-review-actions"/);
     assert.match(moduleRenderer, /class="vcc-fin-op-review-actions-right"/);
     const reviewStart = moduleRenderer.indexOf('function confirmArchive(');

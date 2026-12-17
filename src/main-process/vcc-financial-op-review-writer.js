@@ -1,12 +1,20 @@
 'use strict';
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const { withBoundedWorkbook } = require('./bounded-xlsx-writer');
 const { encodeExcelStXstring } = require('../backend/xlsx/excel-text');
 const { loadResultTemplateContract, RESULT_TEMPLATE_FILE_NAME } = require('../backend/vcc-financial-op/result-template-contract');
 const { encodeAdjustmentLineageName } = require('../backend/vcc-financial-op/adjustment-lineage');
 const { adjustmentReasonRowHeight } = require('./vcc-financial-op-writer');
 const { readReviewManifest, safePoint } = require('../backend/vcc-financial-op/review-export-plan');
-const { projectionCell } = require('../backend/vcc-financial-op/review-export-contract');
+const { projectionCell, assertReviewCurrent, reviewError } = require('../backend/vcc-financial-op/review-export-contract');
+const {
+  DETAIL_HEADERS, detailSheetNames, detailAutoFilterRef, headerCells, iterateDifferenceDetailCells
+} = require('../backend/vcc-financial-op/review-difference-details');
+
+const DETAIL_COLUMN_WIDTHS = [12, 9, 22, 26, 14, 12, 14, 20, 24, 16, 14, 11, 14, 10, 14, 9, 32, 14, 9, 28];
+const DETAIL_PROGRESS_EVERY_ROWS = 20000;
+if (DETAIL_COLUMN_WIDTHS.length !== DETAIL_HEADERS.length) throw new Error('差异明细列宽与表头列数不一致');
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 function expectedDefinedNames(projection) {
@@ -33,9 +41,63 @@ function fillRow(row, cells) {
   });
 }
 
-async function writeReviewWorkbook({ filePath, manifestPath, assetsDir, signal, onProgress }) {
+// 空单元格不写：上百万行时省下的样式和字节可观，回读时缺省即为空。
+function fillDetailRow(row, cells) {
+  cells.forEach((value, index) => {
+    if (value.t === 'null') return;
+    const cell = row.getCell(index + 1);
+    cell.value = value.t === 'number' ? Number(value.v) : encodeExcelStXstring(value.v);
+    cell.numFmt = value.f;
+  });
+}
+
+// 差异明细接在确认页后面，满 1,048,575 行续下一张。行从业务库只读快照现取，先核对结果和数据集版本没变；
+// 每组行数与准备阶段一致，取完后不能多出行（见 iterateDifferenceDetailCells）。有差异组却没有明细行时
+// 不建页，但照样取一遍，核对各组仍没有行、发生额仍为 0。
+async function writeDifferenceDetails(session, { dbPath, request, detail, signal, onProgress }) {
+  const names = detailSheetNames(detail);
+  if (!detail || detail.groups.length === 0) return { sheetCount: 0, rowCount: 0 };
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; BEGIN');
+    assertReviewCurrent(db, request);
+    const rows = iterateDifferenceDetailCells(db, detail);
+    let written = 0;
+    for (const [pageIndex, name] of names.entries()) {
+      const sheet = session.addWorksheet(name, { views: [{ state: 'frozen', ySplit: 1 }] });
+      sheet.columns = DETAIL_COLUMN_WIDTHS.map((width) => ({ width }));
+      sheet.autoFilter = detailAutoFilterRef(detail, pageIndex);
+      const header = sheet.getRow(1);
+      fillDetailRow(header, headerCells());
+      header.font = { bold: true };
+      await session.commitRow(header);
+      for (let rowNumber = 2; rowNumber <= detail.maxDataRowsPerSheet + 1; rowNumber += 1) {
+        const next = rows.next();
+        if (next.done) break;
+        const row = sheet.getRow(rowNumber);
+        fillDetailRow(row, next.value);
+        await session.commitRow(row);
+        written += 1;
+        if (written % DETAIL_PROGRESS_EVERY_ROWS === 0) {
+          safePoint(signal);
+          onProgress?.({ phase: 'writing-details', rows: written, totalRows: detail.totalRows });
+        }
+      }
+      await session.commitSheet(sheet);
+    }
+    // 再取一次让最后一组完成行数核对；准备阶段之后多出来的行也在这里发现。
+    if (!rows.next().done || written !== detail.totalRows) {
+      throw reviewError('state-changed', '差异明细行数已变化，请重新计算或核对后导出');
+    }
+    db.exec('COMMIT');
+    if (detail.totalRows > 0) onProgress?.({ phase: 'writing-details', rows: written, totalRows: detail.totalRows });
+    return { sheetCount: names.length, rowCount: written };
+  } finally { db.close(); }
+}
+
+async function writeReviewWorkbook({ filePath, manifestPath, assetsDir, dbPath, request, signal, onProgress }) {
   const contract = await loadResultTemplateContract({ templatePath: path.join(assetsDir, 'VCC财务OP校验', RESULT_TEMPLATE_FILE_NAME) });
-  const { projection, provenance } = readReviewManifest(manifestPath);
+  const { projection, provenance, detail = null } = readReviewManifest(manifestPath);
   return withBoundedWorkbook({ filePath, signal, safePoint: () => safePoint(signal) }, async (session) => {
     const sheet = session.addWorksheet('待确认表', { pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true,
       fitToWidth: 1, fitToHeight: 0, printArea: `A1:N${projection.rowCount}` }, views: [{ state: 'frozen', ySplit: 2 }] });
@@ -69,7 +131,9 @@ async function writeReviewWorkbook({ filePath, manifestPath, assetsDir, signal, 
     for (const [name, ranges] of expectedDefinedNames(projection)) for (const range of ranges) session.writer.definedNames.add(range, name);
     await session.commitSheet(sheet);
     onProgress?.({ phase: 'writing', sheets: 1 });
-    return { subjectCount: projection.blocks.length, sheetCount: 1, resultRevision: provenance.resultRevision };
+    const details = await writeDifferenceDetails(session, { dbPath, request, detail, signal, onProgress });
+    return { subjectCount: projection.blocks.length, sheetCount: 1 + details.sheetCount, resultRevision: provenance.resultRevision,
+      differenceDetailsIncluded: Boolean(detail), detailSheetCount: details.sheetCount, detailRowCount: details.rowCount };
   });
 }
 
