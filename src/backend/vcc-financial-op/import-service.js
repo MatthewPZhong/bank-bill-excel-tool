@@ -236,7 +236,11 @@ function storedRecordResult(record, db) {
     archiveState: repository.refreshImportRecordArchiveState(db, Number(record.id)),
     sourceFiles: repository.listImportSources(db, Number(record.id)),
     preprocess: parseImportRecordPreprocess(record),
-    errorMessage: record.error_message || ''
+    errorMessage: record.error_message || '',
+    // 批次中途取消或失败时，已入库的系统财务OP 补零也要能在提示里列出（v3.2.32）。
+    ...(record.source_type === SOURCE_TYPES.SYSTEM_OP
+      ? { zeroFills: repository.listSystemZeroFills(db, Number(record.id)) }
+      : {})
   };
 }
 
@@ -402,7 +406,7 @@ async function importFiles({
         });
         records.push(detailRecordResult(record, db));
       } else if (sourceType === SOURCE_TYPES.SYSTEM_OP) {
-        records.push(detailRecordResult(systemRecordResult(await importSystemOpWorkbookGroup({
+        const systemRecord = detailRecordResult(systemRecordResult(await importSystemOpWorkbookGroup({
           db,
           batchId: normalizedBatchId,
           targetMonth: normalizedMonth,
@@ -413,7 +417,9 @@ async function importFiles({
           readerBudgets,
           checkMemory,
           metrics
-        })), db));
+        })), db);
+        // 文件里没有、按 0 计入的币种，供导入完成提示列出（v3.2.32）。
+        records.push({ ...systemRecord, zeroFills: repository.listSystemZeroFills(db, systemRecord.recordId) });
       } else {
         throw new Error(`不支持的 VCC 财务OP原表类型：${sourceType}`);
       }

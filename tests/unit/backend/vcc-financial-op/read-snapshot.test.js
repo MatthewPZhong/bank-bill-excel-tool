@@ -473,7 +473,8 @@ test('B-06 delete targets 固定查询次数派生完整 preview，单目标刷�
     taskGeneration: 11,
     trace: (entry) => listTrace.push(entry)
   });
-  assert.equal(listTrace.length, 10);
+  // v3.2.32 多一条全模块归档与结果的计数查询（判断删除首月期初时能否清空首月）。
+  assert.equal(listTrace.length, 11);
   assert.equal(listed.targets.length, 6);
   const recharge = listed.targets.find((target) => target.targetType === SOURCE_TYPES.RECHARGE);
   assert.equal(recharge.dataCount, 1);
@@ -487,7 +488,7 @@ test('B-06 delete targets 固定查询次数派生完整 preview，单目标刷�
     taskGeneration: 11,
     trace: (entry) => refreshTrace.push(entry)
   });
-  assert.equal(refreshTrace.length, 10);
+  assert.equal(refreshTrace.length, 11);
   assert.equal(refreshed.previewToken, recharge.previewToken);
   const effectivePlan = db.prepare(`
     EXPLAIN QUERY PLAN

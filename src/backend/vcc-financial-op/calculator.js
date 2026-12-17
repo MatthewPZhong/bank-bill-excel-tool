@@ -155,6 +155,17 @@ function classifyOpeningState({
         archiveSubjects
       };
     }
+    // 首月被清空后（v3.2.32 删除首月期初），本月若留有以前录的新主体期初，录完首月期初也会冲突：先提示删掉。
+    if (openedSubjects.length > 0) {
+      return {
+        status: 'blocked',
+        code: 'subject-opening-conflict',
+        message: `${openedSubjects.join('、')} 在 ${targetMonth} 录过新主体期初，但本月将作为首月录入期初，已阻止运行；请先在【删除】删除本月新主体期初`,
+        firstMonth,
+        previousMonth,
+        conflictingSubjects: openedSubjects
+      };
+    }
     return {
       status: 'first-month-initialization-required',
       code: 'missing-opening-balance',

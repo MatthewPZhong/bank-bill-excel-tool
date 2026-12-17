@@ -607,6 +607,15 @@ function loadDeleteEvidenceV2(db, {
   const moduleState = executeQuery(db, trace, 'delete-module-state', `
     SELECT first_month FROM vcc_fin_op_module_state WHERE singleton_id = 1
   `, [], 'get') || { first_month: null };
+  // 全模块的归档与结果事实：删除首月期初时据此判断能否把首月一并清空（v3.2.32）。
+  const moduleResultRow = executeQuery(db, trace, 'delete-module-results', `
+    SELECT
+      (SELECT COUNT(*) FROM vcc_fin_op_runs WHERE status = 'archived') AS archived_run_count,
+      (SELECT COUNT(*) FROM vcc_fin_op_archives) AS archive_count,
+      (SELECT COUNT(*) FROM vcc_fin_op_datasets
+        WHERE data_status = 'archived' OR archived_run_id IS NOT NULL) AS archived_dataset_count,
+      (SELECT COUNT(*) FROM vcc_fin_op_runs WHERE target_month <> ?) AS other_month_run_count
+  `, [month], 'get');
   const effectiveCounts = Object.fromEntries(SOURCE_TARGET_TYPES.map((type) => [type, 0]));
   for (const row of effectiveRows) effectiveCounts[row.source_type] = Number(row.row_count);
   effectiveCounts[SOURCE_TYPES.SYSTEM_OP] = Number(systemRow.row_count);
@@ -638,8 +647,25 @@ function loadDeleteEvidenceV2(db, {
     systemSnapshotCount: Number(systemRow.row_count),
     activeBatchIds: Object.freeze(activeBatches.map((row) => String(row.id))),
     importingRecordIds: Object.freeze(importRecords.map((row) => Number(row.id))),
+    moduleResults: Object.freeze({
+      archivedRunCount: Number(moduleResultRow.archived_run_count),
+      archiveCount: Number(moduleResultRow.archive_count),
+      archivedDatasetCount: Number(moduleResultRow.archived_dataset_count),
+      otherMonthRunCount: Number(moduleResultRow.other_month_run_count)
+    }),
     firstMonth
   });
+}
+
+// 全模块没有任何归档、其他月份也没有结果时，首月期初删掉后首月一并清空，下次运行的账期重新做首月初始化。
+// 有归档时首月仍固定：归档余额要从首月期初一路结转下来，换首月会让结转链分叉。
+function openingDeleteResetsFirstMonth(evidence) {
+  const facts = evidence.moduleResults;
+  return Boolean(facts)
+    && facts.archivedRunCount === 0
+    && facts.archiveCount === 0
+    && facts.archivedDatasetCount === 0
+    && facts.otherMonthRunCount === 0;
 }
 
 // 通道明细导入时按拒付明细确定主体：仍被依赖时不能先删（spec §3.3）。
@@ -740,6 +766,8 @@ function deletePreviewForTarget(evidence, targetType, { taskActive = false } = {
       targetLabel: DELETE_TARGET_LABELS[targetType],
       count: evidence.openingCount,
       calculatedRunCount: calculatedRuns.length,
+      firstMonth: evidence.firstMonth,
+      resetsFirstMonth: !code && openingDeleteResetsFirstMonth(evidence),
       available: !code,
       deletable: !code,
       code,

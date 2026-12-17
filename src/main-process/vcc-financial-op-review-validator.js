@@ -1,5 +1,6 @@
 'use strict';
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const sax = require('sax');
 const { openRichWorkbook } = require('../backend/xlsx/rich-workbook');
 const { openZipWithEntries } = require('../backend/xlsx/zip-reader');
@@ -10,7 +11,10 @@ const { normalizeStaticStyle, stableSignature, resolveColorSpec } = require('../
 const { loadResultTemplateContract, RESULT_TEMPLATE_FILE_NAME } = require('../backend/vcc-financial-op/result-template-contract');
 const { readReviewManifest, safePoint } = require('../backend/vcc-financial-op/review-export-plan');
 const { outputProjectionCells, expectedDefinedNames } = require('./vcc-financial-op-review-writer');
-const { reviewError } = require('../backend/vcc-financial-op/review-export-contract');
+const { reviewError, assertReviewCurrent } = require('../backend/vcc-financial-op/review-export-contract');
+const {
+  DETAIL_HEADERS, detailSheetNames, detailAutoFilterRef, headerCells, iterateDifferenceDetailCells
+} = require('../backend/vcc-financial-op/review-difference-details');
 
 const failure = (message) => reviewError('vcc-review-validation-failed', message);
 function normalizedTemplateStyle(style) {
@@ -79,7 +83,7 @@ function expandLineage(value) {
     return Array.from({ length: last - first + 1 }, (_, index) => `待确认表!M${first + index}`);
   });
 }
-async function validateMetadata(filePath, sheet, projection, provenance, signal) {
+async function validateMetadata(filePath, sheet, projection, provenance, signal, detailSheets = [], detail = null) {
   const opened = await openZipWithEntries(path.basename(filePath), filePath, { rejectDuplicateEntries: true });
   try {
     const names = []; let currentName = null;
@@ -119,6 +123,23 @@ async function validateMetadata(filePath, sheet, projection, provenance, signal)
       }
     } }, signal, 1024 * 1024);
     if (!commentPath) throw failure('版本批注缺失');
+    // 差异明细页只有值：不能有公式、链接、合并单元格，也不能挂任何关系（批注、超链接、外部链接）；
+    // 筛选范围要覆盖表头和本页全部明细行。
+    for (const [pageIndex, detailSheet] of detailSheets.entries()) {
+      const filters = [];
+      await xml(opened, detailSheet.entryPath, { open(name, attributes) {
+        if (['f', 'hyperlink', 'externalLink', 'mergeCell'].includes(name)) throw failure(`${detailSheet.name} 包含非预期公式、链接或合并单元格`);
+        if (name === 'autoFilter') filters.push(attributes.ref);
+      } }, signal);
+      if (filters.length !== 1 || filters[0] !== detailAutoFilterRef(detail, pageIndex)) throw failure(`${detailSheet.name} 筛选范围不符`);
+      const detailRels = path.posix.join(path.posix.dirname(detailSheet.entryPath), '_rels', `${path.posix.basename(detailSheet.entryPath)}.rels`);
+      if (opened.entries.has(detailRels)) {
+        await xml(opened, detailRels, { open(name) {
+          if (name === 'Relationship') throw failure(`${detailSheet.name} 存在非预期关系`);
+        } }, signal, 1024 * 1024);
+      }
+    }
+    const declaredSheets = new Set([sheet.entryPath, ...detailSheets.map((item) => item.entryPath)]);
     const comments = []; let current = null, collecting = false;
     await xml(opened, commentPath, { open(name, a) {
       if (name === 'comment') current = { ref: a.ref, text: '' };
@@ -130,7 +151,7 @@ async function validateMetadata(filePath, sheet, projection, provenance, signal)
     const wanted = `VCC Review Export\n${JSON.stringify(provenance)}`;
     if (comments.length !== 1 || comments[0].ref !== 'A1' || decodeExcelStXstring(comments[0].text) !== wanted) throw failure(`${sheet.name} 批注与冻结版本不符`);
     for (const name of opened.entries.keys()) {
-      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name) && name !== sheet.entryPath) throw failure('工作簿存在未声明数据 Sheet');
+      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name) && !declaredSheets.has(name)) throw failure('工作簿存在未声明数据 Sheet');
       if (/^xl\/(?:externalLinks|embeddings|vba)/i.test(name)) throw failure('工作簿存在非预期外部内容');
       if (/^xl\/comments[^/]*\.xml$/i.test(name) && name !== commentPath) throw failure('工作簿存在未声明批注');
       if (name.endsWith('.rels') && !/^xl\/worksheets\/_rels\//.test(name)) {
@@ -140,13 +161,52 @@ async function validateMetadata(filePath, sheet, projection, provenance, signal)
   } finally { opened.zip.close(); }
 }
 
-async function validateReviewWorkbook({ filePath, manifestPath, assetsDir = path.resolve(__dirname, '../../assets'), signal, onProgress }) {
+// 差异明细逐行与业务库只读快照现取的明细比对，不依赖写出时的任何中间结果。
+async function validateDifferenceDetails(workbook, { dbPath, request, detail, names, signal, onProgress }) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; BEGIN');
+    assertReviewCurrent(db, request);
+    const rows = iterateDifferenceDetailCells(db, detail);
+    let checked = 0;
+    for (const [pageIndex, name] of names.entries()) {
+      const pageRows = Math.min(detail.maxDataRowsPerSheet, detail.totalRows - pageIndex * detail.maxDataRowsPerSheet);
+      let expectedRow = 1;
+      await workbook.scanSheet(pageIndex + 1, (row) => {
+        safePoint(signal);
+        if (row.rowIndex !== expectedRow || row.hidden || row.cells.some((c) => c.columnIndex >= DETAIL_HEADERS.length)) {
+          throw failure(`${name} 行序或列数不符`);
+        }
+        let expected;
+        if (expectedRow === 1) expected = headerCells();
+        else {
+          const next = rows.next();
+          if (next.done) throw failure(`${name} 多出明细行`);
+          expected = next.value;
+          checked += 1;
+          if (checked % 20000 === 0) onProgress?.({ phase: 'validating-details', rows: checked, totalRows: detail.totalRows });
+        }
+        const cells = new Map(row.cells.map((cell) => [cell.columnIndex, cell]));
+        assertCells(Array.from({ length: DETAIL_HEADERS.length }, (_unused, index) => actualCell(cells.get(index))), expected, `${name} 第 ${row.rowIndex} 行`);
+        expectedRow += 1;
+      }, (meta) => { if (meta.defaultRowHidden || meta.columns.some((c) => c.hidden)) throw failure(`${name} 存在隐藏行列`); });
+      if (expectedRow - 2 !== pageRows) throw failure(`${name} 明细行缺失`);
+    }
+    if (!rows.next().done || checked !== detail.totalRows) throw failure('差异明细行数与数据不符');
+    db.exec('COMMIT');
+    if (detail.totalRows > 0) onProgress?.({ phase: 'validating-details', rows: checked, totalRows: detail.totalRows });
+    return checked;
+  } finally { db.close(); }
+}
+
+async function validateReviewWorkbook({ filePath, manifestPath, assetsDir = path.resolve(__dirname, '../../assets'), dbPath, request, signal, onProgress }) {
   const template = await loadResultTemplateContract({ templatePath: path.join(assetsDir, 'VCC财务OP校验', RESULT_TEMPLATE_FILE_NAME) });
-  const { projection, provenance } = readReviewManifest(manifestPath); let workbook;
+  const { projection, provenance, detail = null } = readReviewManifest(manifestPath); let workbook;
+  const expectedSheetNames = ['待确认表', ...detailSheetNames(detail)];
   try {
     workbook = await openRichWorkbook(filePath, { memoryBudgetBytes: 64 * 1024 * 1024, lruMaxEntries: 8192, cancelToken: { get cancelled() { return !!signal?.aborted; } } });
-    if (workbook.date1904 || workbook.sheets.length !== 1
-        || workbook.sheets[0].name !== '待确认表' || workbook.sheets[0].state !== 'visible') throw failure('工作簿 Sheet 名称、数量、可见性或日期系统不符');
+    if (workbook.date1904 || workbook.sheets.length !== expectedSheetNames.length
+        || workbook.sheets.some((sheet, index) => sheet.name !== expectedSheetNames[index] || sheet.state !== 'visible')) throw failure('工作簿 Sheet 名称、数量、可见性或日期系统不符');
     const expectedRows = projection.rows.filter((row) => row.kind !== 'spacer'); let current = 0;
     await workbook.scanSheet(0, (row) => {
       safePoint(signal); const expected = expectedRows[current++];
@@ -166,12 +226,17 @@ async function validateReviewWorkbook({ filePath, manifestPath, assetsDir = path
       }
     }, (meta) => { if (meta.defaultRowHidden || meta.columns.some((c) => c.hidden)) throw failure('待确认表存在隐藏行列'); });
     if (current !== expectedRows.length) throw failure('待确认表主体或行缺失');
-    const [sheet] = workbook.sheets;
+    // 有差异组就要逐组核对，没有明细页（各组都没有行）时也一样。
+    const detailRowCount = detail && detail.groups.length > 0
+      ? await validateDifferenceDetails(workbook, { dbPath, request, detail, names: expectedSheetNames.slice(1), signal, onProgress })
+      : 0;
+    const [sheet, ...detailSheets] = workbook.sheets;
     await workbook.close(); workbook = null;
-    onProgress?.({ phase: 'validating', sheets: 1 });
-    await validateMetadata(filePath, sheet, projection, provenance, signal);
+    onProgress?.({ phase: 'validating', sheets: expectedSheetNames.length });
+    await validateMetadata(filePath, sheet, projection, provenance, signal, detailSheets, detail);
     const evidence = await hashClosedFile(filePath, () => safePoint(signal));
-    return { ...evidence, sheetCount: 1, subjectCount: projection.blocks.length, resultRevision: provenance.resultRevision };
+    return { ...evidence, sheetCount: expectedSheetNames.length, subjectCount: projection.blocks.length,
+      resultRevision: provenance.resultRevision, detailRowCount };
   } finally { if (workbook) await workbook.close(); }
 }
 module.exports = { validateReviewWorkbook, validateMetadata, actualCell, assertCells };

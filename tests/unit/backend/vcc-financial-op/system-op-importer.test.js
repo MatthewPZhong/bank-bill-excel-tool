@@ -549,7 +549,7 @@ test('系统财务OP拒绝非法日期、非VCC部门、空主体和空财务余
   }
 });
 
-test('系统财务OP缺失规范币种仍拒绝，CNH 作为 CNY 业务行且原始审计保留 CNH', (t) => {
+test('系统财务OP缺少的规范币种按 0 计入并留下补零标记，CNH 作为 CNY 业务行且原始审计保留 CNH', (t) => {
   const missing = writeWorkbook(t, {
     snapshots: [{
       subject: 'PPHK',
@@ -558,10 +558,10 @@ test('系统财务OP缺失规范币种仍拒绝，CNH 作为 CNY 业务行且原
     }],
     fileName: 'missing-currency.xlsx'
   });
-  assert.throws(
-    () => readSystemOpSnapshots(missing.filePath, '2026-05', missing.sheetName),
-    /缺少系统财务OP币种：USD/
-  );
+  const [filled] = readSystemOpSnapshots(missing.filePath, '2026-05', missing.sheetName);
+  assert.equal(filled.balances.USD, '0');
+  assert.deepEqual(JSON.parse(filled.rawJson).zeroFilledCurrencies, ['USD']);
+  assert.equal(JSON.parse(filled.rawJson).rows.length, SUPPORTED_CURRENCIES.length - 1);
 
   const cnhRows = systemDataRows([{ subject: 'PPHK', balances: balances() }]);
   const cnhIndex = cnhRows.findIndex((row) => row.币种 === 'CNY');
@@ -1431,4 +1431,238 @@ test('系统 OP 多文件第二份最终 SHA/size 不一致时 failImportBatch �
   const exported = [...repository.iterateExportableImportAnomalies(db, record.id)];
   assert.equal(exported.length, 1);
   assert.equal(exported[0].source_file_name, 'system-second.xlsx');
+});
+
+function zeroBalances(overrides = {}) {
+  return Object.fromEntries(SUPPORTED_CURRENCIES.map((currency) => [currency, overrides[currency] ?? 0]));
+}
+
+test('系统财务OP只有部分币种的主体：缺的按 0 入库，哈希与明写 0 相同，重导幂等跳过，完整主体入库内容不变', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const usdOnly = writeWorkbook(t, {
+    snapshots: [
+      { subject: 'NEWCO', balances: zeroBalances({ USD: 123.45 }), currencies: ['USD'] },
+      { subject: 'PPHK', balances: balances() }
+    ],
+    fileName: 'usd-only.xlsx'
+  });
+  const explicitZeros = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ USD: 123.45 }) }],
+    fileName: 'explicit-zeros.xlsx'
+  });
+  const complete = writeWorkbook(t, { snapshots: [{ subject: 'PPHK', balances: balances() }], fileName: 'complete.xlsx' });
+  const [completeSnapshot] = readSystemOpSnapshots(complete.filePath, '2026-05', complete.sheetName);
+  assert.equal(Object.hasOwn(JSON.parse(completeSnapshot.rawJson), 'zeroFilledCurrencies'), false);
+
+  repository.createImportBatch(db, { id: 'zero-1', targetMonth: '2026-05', fileCount: 1 });
+  const first = importSystemOpGroup({ db, batchId: 'zero-1', targetMonth: '2026-05', files: [importFile(usdOnly)] });
+  assert.equal(first.status, 'success');
+  assert.equal(first.inserted_count, 2);
+  const stored = db.prepare(`
+    SELECT subject, balances_json, content_hash, raw_json FROM vcc_fin_op_system_snapshots ORDER BY subject
+  `).all();
+  const newco = stored.find((row) => row.subject === 'NEWCO');
+  assert.deepEqual(
+    JSON.parse(newco.balances_json),
+    Object.fromEntries(SUPPORTED_CURRENCIES.map((currency) => [currency, currency === 'USD' ? '123.45' : '0']))
+  );
+  assert.deepEqual(JSON.parse(newco.raw_json).zeroFilledCurrencies, SUPPORTED_CURRENCIES.filter((currency) => currency !== 'USD'));
+  const pphk = stored.find((row) => row.subject === 'PPHK');
+  // 九币种齐全的主体不加补零标记，内容哈希与单独导入时相同。
+  assert.equal(Object.hasOwn(JSON.parse(pphk.raw_json), 'zeroFilledCurrencies'), false);
+  assert.equal(pphk.content_hash, completeSnapshot.contentHash);
+
+  const [explicitSnapshot] = readSystemOpSnapshots(explicitZeros.filePath, '2026-05', explicitZeros.sheetName);
+  assert.equal(explicitSnapshot.contentHash, newco.content_hash);
+  repository.createImportBatch(db, { id: 'zero-2', targetMonth: '2026-05', fileCount: 1 });
+  const replay = importSystemOpGroup({ db, batchId: 'zero-2', targetMonth: '2026-05', files: [importFile(explicitZeros)] });
+  assert.equal(replay.status, 'all_skipped');
+  assert.equal(replay.skipped_count, 1);
+
+  // 补零只在真正入库的那次导入里留痕：幂等跳过的导入没有“按 0 补齐”行。
+  assert.equal(repository.countSystemZeroFillAuditRows(db, first.id), SUPPORTED_CURRENCIES.length - 1);
+  assert.equal(repository.countSystemZeroFillAuditRows(db, replay.id), 0);
+  assert.deepEqual(repository.listSystemZeroFills(db, first.id), [{
+    subject: 'NEWCO', currencies: SUPPORTED_CURRENCIES.filter((currency) => currency !== 'USD')
+  }]);
+  const auditRows = [...repository.iterateExportableImportAnomalies(db, first.id)];
+  assert.equal(auditRows.length, SUPPORTED_CURRENCIES.length - 1);
+  assert.equal(repository.countExportableImportAnomalies(db, first.id), auditRows.length);
+  assert.equal(repository.countExportableImportAnomaliesByMonth(db, '2026-05').get(first.id), auditRows.length);
+  assert.deepEqual({ ...auditRows[0] }, {
+    idempotency_key: 'NEWCO',
+    source_file_name: 'usd-only.xlsx',
+    source_row: 2,
+    category: 'system_zero_fill',
+    abnormal_fields_json: JSON.stringify([SUPPORTED_CURRENCIES.find((currency) => currency !== 'USD')]),
+    diff_fields_json: '[]',
+    description: `文件中没有 ${SUPPORTED_CURRENCIES.find((currency) => currency !== 'USD')} 行，财务余额按 0 计入`
+  });
+});
+
+test('系统财务OP补零后金额不同仍按冲突拦下；同批两个文件对同一主体各给不同币种也按冲突拦下', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const usdOnly = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ USD: 10 }), currencies: ['USD'] }],
+    fileName: 'usd-only.xlsx'
+  });
+  const usdAndEur = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ USD: 10, EUR: 5 }), currencies: ['USD', 'EUR'] }],
+    fileName: 'usd-eur.xlsx'
+  });
+  repository.createImportBatch(db, { id: 'zc-1', targetMonth: '2026-05', fileCount: 1 });
+  assert.equal(importSystemOpGroup({ db, batchId: 'zc-1', targetMonth: '2026-05', files: [importFile(usdOnly)] }).status, 'success');
+  repository.createImportBatch(db, { id: 'zc-2', targetMonth: '2026-05', fileCount: 1 });
+  const changed = importSystemOpGroup({ db, batchId: 'zc-2', targetMonth: '2026-05', files: [importFile(usdAndEur)] });
+  assert.equal(changed.status, 'failed_conflict');
+  assert.equal(JSON.parse(db.prepare('SELECT balances_json FROM vcc_fin_op_system_snapshots').get().balances_json).EUR, '0');
+
+  const fresh = createDb();
+  t.after(() => fresh.close());
+  const eurOnly = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ EUR: 5 }), currencies: ['EUR'] }],
+    fileName: 'eur-only.xlsx'
+  });
+  repository.createImportBatch(fresh, { id: 'zc-3', targetMonth: '2026-05', fileCount: 2 });
+  const split = importSystemOpGroup({
+    db: fresh, batchId: 'zc-3', targetMonth: '2026-05', files: [importFile(usdOnly), importFile(eurOnly)]
+  });
+  assert.equal(split.status, 'failed_conflict');
+  assert.equal(fresh.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 0);
+  assert.equal(repository.countSystemZeroFillAuditRows(fresh, split.id), 0);
+
+  // 两份分别只有 USD=0、EUR=0：补零后余额哈希相同，但给出的币种不同，同批仍按冲突拦下。
+  const zeroSplit = createDb();
+  t.after(() => zeroSplit.close());
+  const usdZero = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({}), currencies: ['USD'] }], fileName: 'usd-zero.xlsx'
+  });
+  const eurZero = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({}), currencies: ['EUR'] }], fileName: 'eur-zero.xlsx'
+  });
+  repository.createImportBatch(zeroSplit, { id: 'zc-4', targetMonth: '2026-05', fileCount: 2 });
+  const zeroSplitResult = importSystemOpGroup({
+    db: zeroSplit, batchId: 'zc-4', targetMonth: '2026-05', files: [importFile(usdZero), importFile(eurZero)]
+  });
+  assert.equal(zeroSplitResult.status, 'failed_conflict');
+  assert.equal(zeroSplit.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 0);
+  assert.equal(repository.countSystemZeroFillAuditRows(zeroSplit, zeroSplitResult.id), 0);
+
+  // 同批两份内容和币种都相同：照旧接受一份、跳过另一份。
+  const sameTwice = createDb();
+  t.after(() => sameTwice.close());
+  const usdZeroCopy = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({}), currencies: ['USD'] }], fileName: 'usd-zero-copy.xlsx'
+  });
+  repository.createImportBatch(sameTwice, { id: 'zc-5', targetMonth: '2026-05', fileCount: 2 });
+  const sameTwiceResult = importSystemOpGroup({
+    db: sameTwice, batchId: 'zc-5', targetMonth: '2026-05', files: [importFile(usdZero), importFile(usdZeroCopy)]
+  });
+  assert.equal(sameTwiceResult.status, 'success_with_skips');
+  assert.equal(sameTwice.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 1);
+
+  // 已有 USD=0 快照后再同批导入 USD=0、EUR=0 两份：两份余额都与已有相同，但给出的币种不同，仍按冲突拦下。
+  repository.createImportBatch(sameTwice, { id: 'zc-6', targetMonth: '2026-05', fileCount: 2 });
+  const afterExisting = importSystemOpGroup({
+    db: sameTwice, batchId: 'zc-6', targetMonth: '2026-05', files: [importFile(usdZero), importFile(eurZero)]
+  });
+  assert.equal(afterExisting.status, 'failed_conflict');
+  assert.equal(sameTwice.prepare('SELECT COUNT(*) AS n FROM vcc_fin_op_system_snapshots').get().n, 1);
+
+  // 两种情况的冲突审计都写明是币种不同，并互相关联到对方那份。
+  for (const [db, recordId] of [[zeroSplit, zeroSplitResult.id], [sameTwice, afterExisting.id]]) {
+    const attempts = db.prepare(`
+      SELECT id, comparison_attempt_id, message FROM vcc_fin_op_system_snapshot_attempts
+      WHERE import_record_id = ? AND disposition = 'idempotent_conflict' ORDER BY id
+    `).all(recordId);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts.map((row) => row.comparison_attempt_id), [attempts[1].id, attempts[0].id]);
+    assert.ok(attempts.every((row) => /币种不同/.test(row.message)));
+    const anomalies = db.prepare(`
+      SELECT abnormal_fields_json, diff_fields_json, description FROM vcc_fin_op_import_anomalies
+      WHERE import_record_id = ? AND category = 'idempotent_conflict' ORDER BY id
+    `).all(recordId);
+    assert.deepEqual(anomalies.map((row) => [JSON.parse(row.abnormal_fields_json), JSON.parse(row.diff_fields_json)]),
+      [[['币种'], ['币种']], [['币种'], ['币种']]]);
+    assert.match(anomalies[0].description, /本文件：USD/);
+    assert.match(anomalies[1].description, /本文件：EUR/);
+  }
+});
+
+test('系统财务OP补零不放宽其他校验：业务部门、金额、重复币种异常仍整主体过滤，本月没有行的主体不生成快照', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const rows = [
+    ...systemDataRows([{ subject: 'BADDEPT', balances: zeroBalances({ USD: 1 }), currencies: ['USD'], department: 'OTHER' }]),
+    ...systemDataRows([{ subject: 'BADAMT', balances: { ...zeroBalances(), USD: 'abc' }, currencies: ['USD'] }]),
+    ...systemDataRows([{ subject: 'DUP', balances: zeroBalances({ USD: 1 }), currencies: ['USD', 'USD'] }]),
+    ...systemDataRows([{ subject: 'LASTMONTH', balances: zeroBalances({ USD: 1 }), currencies: ['USD'], date: '2026-04-30' }]),
+    ...systemDataRows([{ subject: 'GOOD', balances: zeroBalances({ USD: 1 }), currencies: ['USD'] }])
+  ];
+  const entry = writeWorkbook(t, { rows, fileName: 'mixed.xlsx' });
+  repository.createImportBatch(db, { id: 'zv-1', targetMonth: '2026-05', fileCount: 1 });
+  const record = importSystemOpGroup({ db, batchId: 'zv-1', targetMonth: '2026-05', files: [importFile(entry)] });
+  assert.equal(record.status, 'success_with_skips');
+  assert.deepEqual(
+    db.prepare('SELECT subject FROM vcc_fin_op_system_snapshots ORDER BY subject').all().map((row) => row.subject),
+    ['GOOD']
+  );
+  assert.equal(record.format_error_count, 3);
+  assert.deepEqual(repository.listSystemZeroFills(db, record.id).map((item) => item.subject), ['GOOD']);
+});
+
+test('系统财务OP只有确实没有的币种才按 0 补齐：该币种的行日期落在其他账期、或日期非法且带模板外列时整主体拦下', (t) => {
+  const withoutAud = SUPPORTED_CURRENCIES.filter((currency) => currency !== 'AUD');
+  const audRow = (date) => ({
+    ...systemDataRows([{ subject: 'PPHK', balances: zeroBalances({ AUD: 22 }), currencies: ['AUD'] }])[0], 账单日期: date
+  });
+  const mayRows = (currencies) => systemDataRows([{ subject: 'PPHK', balances: zeroBalances({ USD: 7 }), currencies }]);
+  const run = (rows, name, mutateSheet) => {
+    const db = createDb();
+    t.after(() => db.close());
+    const entry = writeWorkbook(t, { rows, fileName: `${name}.xlsx`, mutateSheet });
+    repository.createImportBatch(db, { id: name, targetMonth: '2026-05', fileCount: 1 });
+    const record = importSystemOpGroup({ db, batchId: name, targetMonth: '2026-05', files: [importFile(entry)] });
+    const descriptions = db.prepare('SELECT description FROM vcc_fin_op_import_anomalies WHERE import_record_id = ?')
+      .all(record.id).map((row) => row.description);
+    return { db, record, descriptions, snapshots: db.prepare('SELECT subject, balances_json FROM vcc_fin_op_system_snapshots').all() };
+  };
+
+  // AUD 行的账单日期被认成 1 月（例如 06/01 被读作 1 月 6 日）：不能把真实余额 22 补成 0。
+  const misdated = run([...mayRows(withoutAud), audRow('2026-01-06')], 'aud-other-month');
+  assert.equal(misdated.snapshots.length, 0);
+  assert.ok(misdated.descriptions.some((text) => /本账期没有 AUD 行/.test(text) && /账单日期“2026-01-06”属于 2026-01/.test(text) && /核对账单日期/.test(text)),
+    misdated.descriptions.join('\n'));
+
+  // 日期非法且带模板外列：异常仍按原样记一条，主体也不能补零。
+  const sourceRow = withoutAud.length + 2;
+  const extra = run([...mayRows(withoutAud), audRow('bad-date')], 'aud-bad-date-extra', (sheet) => {
+    sheet[`Q${sourceRow}`] = { t: 's', v: 'extra-value' };
+    sheet['!ref'] = `A1:Q${sourceRow}`;
+  });
+  assert.equal(extra.snapshots.length, 0);
+  assert.ok(extra.descriptions.some((text) => /模板外的第 17 列/.test(text)));
+  assert.ok(extra.descriptions.some((text) => /本账期没有 AUD 行/.test(text) && /账单日期无法解析/.test(text)));
+
+  // 其他账期的行币种本月都有，或本月九币种齐全：不受影响。
+  const priorUsd = run([...mayRows(['USD']), { ...mayRows(['USD'])[0], 账单日期: '2026-04-30' }], 'prior-usd');
+  assert.equal(priorUsd.snapshots.length, 1);
+  assert.equal(JSON.parse(priorUsd.snapshots[0].balances_json).AUD, '0');
+  const complete = run([...mayRows(SUPPORTED_CURRENCIES), audRow('2026-01-06')], 'complete-with-other-month');
+  assert.equal(complete.snapshots.length, 1);
+});
+
+test('系统财务OP导入记录的通用结果带上补零：批次中途取消或失败时提示仍能列出已入库的补零', (t) => {
+  const { storedRecordResult } = require('../../../../src/backend/vcc-financial-op/import-service');
+  const db = createDb();
+  t.after(() => db.close());
+  const entry = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ USD: 10 }), currencies: ['USD'] }], fileName: 'partial-usd.xlsx'
+  });
+  repository.createImportBatch(db, { id: 'partial-1', targetMonth: '2026-05', fileCount: 1 });
+  const record = importSystemOpGroup({ db, batchId: 'partial-1', targetMonth: '2026-05', files: [importFile(entry)] });
+  const stored = storedRecordResult(repository.getImportRecord(db, record.id), db);
+  assert.deepEqual(stored.zeroFills, [{ subject: 'NEWCO', currencies: SUPPORTED_CURRENCIES.filter((currency) => currency !== 'USD') }]);
 });

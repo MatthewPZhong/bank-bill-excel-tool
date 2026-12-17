@@ -1482,7 +1482,9 @@ function createVccFinancialOpService({
       const published = publishReviewFile({ stagedPath, evidence: written.evidence, snapshot,
         assertFresh: () => { check(); assertReviewCurrent(database.db, request); } });
       result = { status: 'success', ...published, resultRevision: written.resultRevision,
-        subjectCount: written.subjectCount, sheetCount: written.sheetCount };
+        subjectCount: written.subjectCount, sheetCount: written.sheetCount,
+        differenceDetailsIncluded: written.differenceDetailsIncluded === true,
+        detailSheetCount: written.detailSheetCount || 0, detailRowCount: written.detailRowCount || 0 };
     } catch (error) {
       failure = error;
       if (error.code === 'vcc-review-cancelled') result = { status: 'cancelled' };

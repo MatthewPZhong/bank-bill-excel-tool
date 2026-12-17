@@ -130,7 +130,10 @@
         const message = result && result.message
           ? result.message
           : `导入未开始或未完成（状态：${status || 'unknown'}）`;
-        throw new Error([message, ...detailLines].join('\n'));
+        // 带上已收口的导入记录：中途取消或失败时，已入库的补零也要告诉用户。
+        throw Object.assign(new Error([message, ...detailLines].join('\n')), {
+          importRecords: result && Array.isArray(result.records) ? result.records : []
+        });
       }
       if (!Array.isArray(result.records)
         || result.records.length === 0
@@ -152,12 +155,33 @@
       return `${match[1]}${match[2].replace(/\B(?=(\d{3})+(?!\d))/g, ',')}${match[3] || ''}`;
     }
 
+    // 待确认表导出结果里差异明细的说明（v3.2.32）。
+    function reviewDetailsSuffix(response) {
+      if (!response || response.differenceDetailsIncluded !== true) return '';
+      const rows = Number(response.detailRowCount) || 0;
+      if (rows === 0) return '（没有差异明细行，未附明细页）';
+      const sheets = Number(response.detailSheetCount) || 1;
+      return `（附差异明细 ${formatInteger(rows)} 行${sheets > 1 ? `，分 ${formatInteger(sheets)} 页` : ''}）`;
+    }
+
     function formatSystemOpSnapshotCount(value, compact = false) {
       const snapshots = Math.max(0, Number(value) || 0);
       const sourceRows = snapshots * CURRENCIES.length;
       return compact
         ? `${formatInteger(sourceRows)} 行 / ${formatInteger(snapshots)} 快照`
         : `${formatInteger(sourceRows)} 行币种数据（${formatInteger(snapshots)} 个主体快照）`;
+    }
+
+    // 系统财务OP 文件里没有、按 0 计入的币种（v3.2.32）；没有时返回空串。
+    function systemZeroFillNote(records) {
+      const zeroFills = (Array.isArray(records) ? records : [])
+        .filter((record) => record && record.sourceType === 'system_op')
+        .flatMap((record) => (Array.isArray(record.zeroFills) ? record.zeroFills : []));
+      const zeroFilledCurrencyCount = zeroFills.reduce((sum, item) => sum + (Array.isArray(item.currencies) ? item.currencies.length : 0), 0);
+      if (zeroFilledCurrencyCount === 0) return '';
+      const subjects = [...new Set(zeroFills.map((item) => item.subject))];
+      const shown = subjects.slice(0, 3).join('、') + (subjects.length > 3 ? ` 等 ${formatInteger(subjects.length)} 个主体` : '');
+      return `系统财务OP有 ${formatInteger(zeroFilledCurrencyCount)} 个币种文件中没有，财务余额按 0 计入（${shown}），明细见导入记录【导出明细】`;
     }
 
     function buildImportCompletionStatus(result, fallbackMonth = '') {
@@ -228,6 +252,8 @@
         if (systemTotals.filtered > 0) {
           details.push(`${prefix}过滤异常 ${formatInteger(systemTotals.filtered)} 个主体快照`);
         }
+        const zeroFillNote = systemZeroFillNote(systemRecords);
+        if (zeroFillNote) details.push(zeroFillNote);
       }
       if (failedRecordCount > 0 || filteredCount > 0) {
         if (failedRecordCount > 0) {
@@ -683,12 +709,14 @@
       } catch (error) {
         if (!live(actionGeneration)) { needsRefresh = true; return null; }
 
+        const zeroFillNote = systemZeroFillNote(error && error.importRecords);
+        const zeroFillSuffix = zeroFillNote ? `；已入库的${zeroFillNote}` : '';
         if (state.cancelRequested) {
-          setStatus('导入已取消，未完成数据未进入有效数据集', 'warning');
+          setStatus(`导入已取消，未完成数据未进入有效数据集${zeroFillSuffix}`, 'warning');
           return;
         }
-        setStatus(`导入失败：${error.message || error}`, 'error');
-        showMessage('导入失败', error.message || String(error), 'error');
+        setStatus(`导入失败：${error.message || error}${zeroFillSuffix}`, 'error');
+        showMessage('导入失败', `${error.message || String(error)}${zeroFillNote ? `\n已入库的${zeroFillNote}` : ''}`, 'error');
       } finally {
         if (typeof unsubscribe === 'function') unsubscribe();
         state.cancelRequested = false;
@@ -1285,7 +1313,7 @@
           <div class="vcc-fin-op-result-scroll" data-role="review-result"></div>
           <label class="vcc-fin-op-confirm-check" data-role="archive-confirm-row"><input type="checkbox" data-field="archive-confirm">已核对当前完整结果，确认归档</label>
           <div class="dialog-actions split vcc-fin-op-review-actions">
-            <div class="vcc-fin-op-review-actions-left"><button class="secondary-btn small" type="button" data-action="export-review">导出待确认表</button><button class="secondary-btn small" type="button" data-action="modify-result">修改结果</button></div>
+            <div class="vcc-fin-op-review-actions-left"><button class="secondary-btn small" type="button" data-action="export-review">导出待确认表</button><label class="vcc-fin-op-confirm-check vcc-fin-op-inline-check" data-role="review-details-row"><input type="checkbox" data-field="review-include-details" checked>附带差异明细</label><button class="secondary-btn small" type="button" data-action="modify-result">修改结果</button></div>
             <div class="vcc-fin-op-review-actions-right">
               <button class="secondary-btn small" type="button" data-action="cancel">关闭</button>
               <button class="primary-btn small" type="button" data-action="archive" disabled>确认归档</button>
@@ -1301,6 +1329,8 @@
         const archiveBtn = modal.dialog.querySelector('[data-action="archive"]');
         const modifyBtn = modal.dialog.querySelector('[data-action="modify-result"]');
         const exportReviewBtn = modal.dialog.querySelector('[data-action="export-review"]');
+        const reviewDetailsRow = modal.dialog.querySelector('[data-role="review-details-row"]');
+        const reviewDetailsCheckbox = modal.dialog.querySelector('[data-field="review-include-details"]');
         const cancelBtn = modal.dialog.querySelector('[data-action="cancel"]');
         const closeBtn = modal.dialog.querySelector('[data-action="close"]');
 
@@ -1323,6 +1353,7 @@
             archiveBtn.hidden = true;
             modifyBtn.hidden = true;
             exportReviewBtn.hidden = true;
+            reviewDetailsRow.hidden = true;
             reviewHealthy = false;
             setReviewState(error.message || String(error), 'error');
             return false;
@@ -1332,6 +1363,7 @@
           archiveBtn.hidden = !editable;
           modifyBtn.hidden = !editable;
           exportReviewBtn.hidden = !editable;
+          reviewDetailsRow.hidden = !editable;
           archiveBtn.disabled = true;
           reviewHealthy = true;
           adjustmentAvailable = editable;
@@ -1354,6 +1386,7 @@
           modifyBtn.disabled = locked || !reviewHealthy || !adjustmentAvailable
           || runStatusOf(currentResult) !== 'calculated';
           exportReviewBtn.disabled = locked || !reviewHealthy || runStatusOf(currentResult) !== 'calculated';
+          reviewDetailsCheckbox.disabled = exportReviewBtn.disabled;
           checkbox.disabled = locked || !reviewHealthy || runStatusOf(currentResult) !== 'calculated';
           archiveBtn.disabled = locked || !reviewHealthy || !checkbox.checked;
         }
@@ -1416,20 +1449,25 @@
           if (exportReviewBtn.disabled || runStatusOf(currentResult) !== 'calculated') return;
           setReviewLocked(true);
           setReviewState('请选择待确认表的保存位置。', 'neutral');
-          const labels = { 'preparing-result': '准备结果', writing: '写入', validating: '校验', publishing: '保存' };
+          const labels = { 'preparing-result': '准备结果', 'preparing-details': '统计差异明细', writing: '写入',
+            'writing-details': '写入差异明细', 'validating-details': '校验差异明细', validating: '校验', publishing: '保存' };
+          const includeDifferenceDetails = reviewDetailsCheckbox.checked === true;
           const stopProgress = modal.onDispose(api.onOperationProgress?.((progress) => {
             if (progress?.action !== 'export-review') return;
             setReviewCancellable(progress.cancellable === true);
-            setReviewState(`正在${labels[progress.phase] || '导出待确认表'}…`);
+            const counted = Number.isSafeInteger(progress.totalRows) && progress.totalRows > 0
+              ? ` ${formatInteger(progress.rows)} / ${formatInteger(progress.totalRows)} 行` : '';
+            setReviewState(`正在${labels[progress.phase] || '导出待确认表'}${counted}…`);
           }));
           try {
             if (typeof api.exportReviewTable !== 'function') throw new Error('当前环境不支持待确认表导出');
             const response = await api.exportReviewTable({ runId: currentResult.runId,
-              expectedResultRevision: currentResult.resultRevision, expectedInputFingerprint: currentResult.inputFingerprint });
+              expectedResultRevision: currentResult.resultRevision, expectedInputFingerprint: currentResult.inputFingerprint,
+              includeDifferenceDetails });
             if (!live(actionGeneration)) { needsRefresh = true; return null; }
             if (!response || response.status === 'error') throw responseFailure(response, '导出待确认表失败');
             await refetchCurrentResult(response.status === 'cancelled' ? '导出已取消。'
-              : `待确认表已保存：${response.filePath}`, response.status === 'success' ? 'success' : 'neutral');
+              : `待确认表已保存：${response.filePath}${reviewDetailsSuffix(response)}`, response.status === 'success' ? 'success' : 'neutral');
             if (!live(actionGeneration)) { needsRefresh = true; return null; }
           } catch (error) {
             if (!live(actionGeneration)) { needsRefresh = true; return null; }
@@ -2537,7 +2575,11 @@
           return `当前有效数据 ${formatInteger(result.dataCount || result.count)} 条${invalidated > 0 ? `，将同步作废 ${formatInteger(invalidated)} 份未归档结果` : ''}${reimport}`;
         }
         if (targetType === 'opening_initialization') {
-          return `将删除 ${formatInteger(result.count)} 条主体期初初始化数据，并删除 ${formatInteger(result.calculatedRunCount)} 份未归档结果；导入事实保留。`;
+          // v3.2.32：全模块没有归档时，首月随期初一起清空。
+          const reset = result.resetsFirstMonth === true
+            ? `删除后首月不再固定为 ${result.firstMonth || result.targetMonth}：下次运行哪个月，就在哪个月重新录入首月期初并以该月为首月，该月之前的月份不能再运行。`
+            : '';
+          return `将删除 ${formatInteger(result.count)} 条主体期初初始化数据，并删除 ${formatInteger(result.calculatedRunCount)} 份未归档结果；导入事实保留。${reset}`;
         }
         if (targetType === 'subject_opening') {
           return `将删除 ${(result.subjects || []).join('、')} 的新主体期初 ${formatInteger(result.count)} 条，并删除 ${formatInteger(result.calculatedRunCount)} 份未归档结果；导入事实保留，再次运行时可重录。`;
@@ -2729,7 +2771,7 @@
         modal.close({ status: 'submitted', value: result });
         let successMessage;
         if (targetType === 'opening_initialization') {
-          successMessage = `已删除 ${result.targetMonth} 首月期初初始化数据 ${formatInteger(result.deletedOpeningCount)} 条，并删除 ${formatInteger(result.deletedRunCount)} 份未归档结果。`;
+          successMessage = `已删除 ${result.targetMonth} 首月期初初始化数据 ${formatInteger(result.deletedOpeningCount)} 条，并删除 ${formatInteger(result.deletedRunCount)} 份未归档结果。${result.firstMonthReset === true ? '首月已清空，下次运行的月份将重新录入首月期初。' : ''}`;
         } else if (targetType === 'subject_opening') {
           successMessage = `已删除 ${result.targetMonth} 新主体期初 ${formatInteger(result.deletedOpeningCount)} 条，并删除 ${formatInteger(result.deletedRunCount)} 份未归档结果。`;
         } else if (targetType === 'result') {
@@ -3742,6 +3784,8 @@
               deletable: true,
               count: 1,
               calculatedRunCount: 1,
+              firstMonth: '2026-06',
+              resetsFirstMonth: true,
               previewToken: 'opening-preview-token',
               taskGeneration: 0
             }
@@ -3750,7 +3794,7 @@
         return selectPreviewControl(modal, '[data-field="delete-target"]', 'opening_initialization', {
           expectedMonth: '2026-06',
           expectedConfirmDisabled: false,
-          stateMessageIncludes: '主体期初初始化数据'
+          stateMessageIncludes: '首月不再固定为 2026-06'
         });
       },
       openDeleteFirstMonthArchived() {

@@ -611,7 +611,9 @@ function compactImportAnomalyCount(db, recordId) {
 }
 
 function countExportableImportAnomalies(db, recordId) {
-  return countImportAnomalyRows(db, recordId) + countChannelCorrectionAuditRows(db, recordId);
+  return countImportAnomalyRows(db, recordId)
+    + countChannelCorrectionAuditRows(db, recordId)
+    + countSystemZeroFillAuditRows(db, recordId);
 }
 
 function countImportAnomalyRows(db, recordId) {
@@ -691,11 +693,22 @@ function countExportableImportAnomaliesByMonth(db, yearMonth) {
       GROUP BY import_record_id
     `).all(yearMonth)) corrections.set(Number(row.record_id), Number(row.count) || 0);
   }
+  for (const row of !supportsSystemZeroFillAudit(db) ? [] : db.prepare(`
+    SELECT attempt.import_record_id AS record_id, COUNT(*) AS count
+    ${SYSTEM_ZERO_FILL_FROM_SQL}
+    JOIN vcc_fin_op_import_records AS record ON record.id = attempt.import_record_id
+    WHERE record.target_month = ? AND ${SYSTEM_ZERO_FILL_WHERE_SQL}
+    GROUP BY attempt.import_record_id
+  `).all(yearMonth)) {
+    const recordId = Number(row.record_id);
+    corrections.set(recordId, (corrections.get(recordId) || 0) + (Number(row.count) || 0));
+  }
   for (const record of db.prepare(`
     SELECT id, status FROM vcc_fin_op_import_records WHERE target_month = ?
   `).all(yearMonth)) {
     const recordId = Number(record.id);
     const compactCount = compact.get(recordId) || 0;
+    // 自动回填、人工补录与按 0 补齐都不是导入异常，在两种异常口径上一样追加。
     const correctionCount = corrections.get(recordId) || 0;
     if (compactCount > 0) {
       counts.set(recordId, compactCount + correctionCount);
@@ -744,10 +757,75 @@ function countChannelCorrectionAuditRows(db, recordId) {
   `).get(Number(recordId)).row_count) || 0;
 }
 
-// 导出明细：真正异常之后追加“自动回填”（v3.2.29）与历史“人工补录”（v3.2.17）记录，每个被修改字段一行。
+// 系统财务OP 缺的币种按 0 计入（v3.2.32）：只看本导入记录真正入库的快照，每个补零币种一行。
+// raw_json 损坏时按没有补零处理，不让导出明细整体失败；补零标记本身由数据管理导出逐行核验。
+const SYSTEM_ZERO_FILL_FROM_SQL = `
+  FROM vcc_fin_op_system_snapshot_attempts AS attempt
+  JOIN json_each(
+    CASE WHEN json_valid(attempt.raw_json) THEN attempt.raw_json ELSE '{}' END,
+    '$.zeroFilledCurrencies'
+  ) AS filled
+`;
+const SYSTEM_ZERO_FILL_WHERE_SQL = `
+  attempt.disposition = 'accepted' AND filled.type = 'text'
+`;
+// 极老的审计表只有关联 ID 和处置列（迁移不补 raw_json 等列），那时也没有补零，按无补零记录处理。
+const SYSTEM_ZERO_FILL_COLUMNS = Object.freeze([
+  'import_record_id', 'disposition', 'subject', 'source_file', 'source_row', 'import_source_id', 'raw_json'
+]);
+function supportsSystemZeroFillAudit(db) {
+  const names = new Set(db.prepare('PRAGMA table_info(vcc_fin_op_system_snapshot_attempts)').all().map((column) => column.name));
+  return SYSTEM_ZERO_FILL_COLUMNS.every((name) => names.has(name));
+}
+
+function* iterateSystemZeroFillAuditRows(db, recordId) {
+  if (!supportsSystemZeroFillAudit(db)) return;
+  yield* db.prepare(`
+    SELECT attempt.subject AS idempotency_key,
+           COALESCE(source.source_file_name, attempt.source_file, '') AS source_file_name,
+           attempt.source_row,
+           'system_zero_fill' AS category,
+           json_array(filled.value) AS abnormal_fields_json,
+           '[]' AS diff_fields_json,
+           '文件中没有 ' || filled.value || ' 行，财务余额按 0 计入' AS description
+    ${SYSTEM_ZERO_FILL_FROM_SQL}
+    LEFT JOIN vcc_fin_op_import_sources AS source ON source.id = attempt.import_source_id
+    WHERE attempt.import_record_id = ? AND ${SYSTEM_ZERO_FILL_WHERE_SQL}
+    ORDER BY attempt.id, filled.key
+  `).iterate(Number(recordId));
+}
+
+function countSystemZeroFillAuditRows(db, recordId) {
+  if (!supportsSystemZeroFillAudit(db)) return 0;
+  return Number(db.prepare(`
+    SELECT COUNT(*) AS row_count
+    ${SYSTEM_ZERO_FILL_FROM_SQL}
+    WHERE attempt.import_record_id = ? AND ${SYSTEM_ZERO_FILL_WHERE_SQL}
+  `).get(Number(recordId)).row_count) || 0;
+}
+
+// 导入完成提示用：按主体列出补了哪些币种，主体顺序与入库顺序一致。
+function listSystemZeroFills(db, recordId) {
+  if (!supportsSystemZeroFillAudit(db)) return [];
+  const bySubject = new Map();
+  for (const row of db.prepare(`
+    SELECT attempt.subject, filled.value AS currency
+    ${SYSTEM_ZERO_FILL_FROM_SQL}
+    WHERE attempt.import_record_id = ? AND ${SYSTEM_ZERO_FILL_WHERE_SQL}
+    ORDER BY attempt.id, filled.key
+  `).iterate(Number(recordId))) {
+    if (!bySubject.has(row.subject)) bySubject.set(row.subject, []);
+    bySubject.get(row.subject).push(String(row.currency));
+  }
+  return [...bySubject].map(([subject, currencies]) => ({ subject, currencies }));
+}
+
+// 导出明细：真正异常之后追加“自动回填”（v3.2.29）与历史“人工补录”（v3.2.17）记录，每个被修改字段一行；
+// 再追加系统财务OP“按 0 补齐”（v3.2.32），每个补零币种一行。
 function* iterateExportableImportAnomalies(db, recordId) {
   yield* iterateImportAnomalyRows(db, recordId);
   yield* iterateChannelCorrectionAuditRows(db, recordId);
+  yield* iterateSystemZeroFillAuditRows(db, recordId);
 }
 
 function* iterateImportAnomalyRows(db, recordId) {
@@ -1166,6 +1244,9 @@ module.exports = {
   countExportableImportAnomalies,
   countExportableImportAnomaliesByMonth,
   iterateExportableImportAnomalies,
+  iterateSystemZeroFillAuditRows,
+  countSystemZeroFillAuditRows,
+  listSystemZeroFills,
   countImportRowsByDisposition,
   failImportBatch,
   recoverInterruptedImports,
