@@ -134,6 +134,8 @@ function assembleMonthlyBalance({ templateScope, year, month, db, storageRoot })
   };
 
   const records = [];
+  // v3.2.31：同一「银行-地区」的多个模板（如 ZXC-US、ZXC-US-2）取到的是同一批账户，一条余额只列一次
+  const seenAccounts = new Set();
 
   for (const template of targetTemplates) {
     const templateName = String(template.name || '');
@@ -145,7 +147,8 @@ function assembleMonthlyBalance({ templateScope, year, month, db, storageRoot })
     }
 
     // 2. 该模板的全部大账号（Q6：R1 唯一放行 includeOwn=true）
-    const bigAccounts = db.getTemplateBigAccounts(template.id, { includeOwn: true }) || [];
+    // v3.2.31：取账户表的模板另含已停用的账户（inactive），有余额记录的照常列出，没有的不算缺失
+    const bigAccounts = db.getTemplateBigAccounts(template.id, { includeOwn: true, includeInactive: true }) || [];
     if (!bigAccounts.length) {
       stats.skippedTemplates.push({ templateName, reason: 'no-big-accounts' });
       continue;
@@ -166,9 +169,16 @@ function assembleMonthlyBalance({ templateScope, year, month, db, storageRoot })
 
     // 4. 逐大账号按规则挑选
     for (const bigAccount of bigAccounts) {
-      stats.accountsScanned += 1;
+      // v3.2.31：模板与别的地区共用时，账户的所在地按账户表里它自己的地区
+      const accountLocation = (template.sharedLocations || []).length && bigAccount.location ? bigAccount.location : location;
       const merchantId = String(bigAccount.merchantId || '').trim();
       const currency = String(bigAccount.currency || '').trim();
+      const accountKey = JSON.stringify([bankName.toLowerCase(), String(accountLocation || '').toLowerCase(), merchantId, currency]);
+      if (merchantId && seenAccounts.has(accountKey)) continue;
+      seenAccounts.add(accountKey);
+      const { chosen, reason } = pickLatestSeedForAccount(seeds, merchantId, currency, targetLastDay);
+      if (bigAccount.inactive && !chosen) continue;
+      stats.accountsScanned += 1;
 
       if (!merchantId) {
         stats.missingAccounts.push({
@@ -180,7 +190,6 @@ function assembleMonthlyBalance({ templateScope, year, month, db, storageRoot })
         continue;
       }
 
-      const { chosen, reason } = pickLatestSeedForAccount(seeds, merchantId, currency, targetLastDay);
       if (!chosen) {
         stats.missingAccounts.push({
           templateName,
@@ -195,7 +204,7 @@ function assembleMonthlyBalance({ templateScope, year, month, db, storageRoot })
       // —— 反转 v1.5.3 R1 Q2 "用 seed 实际记录日" 决策；用户业务要求月度账单日期落在月末
       records.push({
         bankName,
-        location,
+        location: accountLocation,
         merchantId,
         currency,
         billDate: targetLastDay,

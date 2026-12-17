@@ -1,5 +1,8 @@
 const { randomUUID } = require('node:crypto');
 const { applyTemplateChannelAssignment } = require('./statement-channel-repository');
+const {
+  assertNoSharedLocationConflict, formatSharedOutputName, readSharedLocations, rememberSharedOutputNames, saveTemplateSharedLocations
+} = require('./statement-shared-location-repository');
 // v2.1.9 SR-log-1 (T32h)：替换 console.warn → appendModuleLog 双写
 const { appendModuleLog } = require('../logger');
 const {
@@ -20,6 +23,15 @@ const {
   normalizeCrossSheetBackfillRule
 } = require('../file-service/cross-sheet-backfill');
 
+// v3.2.31：显示名带上共用的地区（如 ZXC-US/EU/AU），只用于界面；子模板的地区由所属渠道行显示
+function buildTemplateSummary(row) {
+  const template = buildTemplateSummaryFromRow(row);
+  return {
+    ...template,
+    displayName: template.channelId ? template.name : formatSharedOutputName(template.name, template.sharedLocations)
+  };
+}
+
 function listTemplates(db) {
   // v1.5.3 R2 §3.1：bigAccountCount / singleBigAccountMerchantId 不含自有账号
   // JOIN ON 条件加 ba.account_nature='client'（保留 LEFT JOIN 语义：无 client 的模板仍返回 count=0）
@@ -35,6 +47,7 @@ function listTemplates(db) {
       t.date_format AS dateFormat,
       t.channel_id AS channelId,
       sc.name AS channelName,
+      CASE WHEN t.channel_id IS NULL THEN t.shared_locations_json ELSE sc.shared_locations_json END AS sharedLocationsJson,
       t.template_type AS templateType,
       t.balance_check_field AS balanceCheckField,
       t.filename_fixed_field AS filenameFixedField,
@@ -63,7 +76,7 @@ function listTemplates(db) {
     ORDER BY t.updated_at DESC, t.id DESC
   `);
 
-  return statement.all().map((row) => buildTemplateSummaryFromRow(row));
+  return statement.all().map((row) => buildTemplateSummary(row));
 }
 
 function getTemplate(db, templateId) {
@@ -80,6 +93,9 @@ function getTemplate(db, templateId) {
         t.date_format AS dateFormat,
         t.channel_id AS channelId,
         (SELECT sc.name FROM statement_channels sc WHERE sc.id = t.channel_id) AS channelName,
+        CASE WHEN t.channel_id IS NULL THEN t.shared_locations_json
+          ELSE (SELECT sc.shared_locations_json FROM statement_channels sc WHERE sc.id = t.channel_id)
+        END AS sharedLocationsJson,
         t.template_type AS templateType,
       t.balance_check_field AS balanceCheckField,
         t.filename_fixed_field AS filenameFixedField,
@@ -119,7 +135,7 @@ function getTemplate(db, templateId) {
     `)
     .get(templateId);
 
-  return row ? buildTemplateSummaryFromRow(row) : null;
+  return row ? buildTemplateSummary(row) : null;
 }
 
 function getTemplateByKey(db, templateKey) {
@@ -169,7 +185,8 @@ function getTemplatesByBankName(db, bankName) {
 
 // templateType（v3.2.24 模板包导入）：覆盖已有模板时在同一事务内一并写入模板类型（不属于渠道时按明细账单），表头与映射
 //   被替换后不会留着旧类型（如明细模板覆盖余额模板后中途退出，留下新明细映射、旧余额类型）。不传时不改类型。
-function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType }) {
+// sharedLocationsChecked：模板包导入已按包内全部条目的最终归属核对过共用地区（本机的旧归属随后一并改写），不再按当前的库核对
+function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, templateType, sharedLocationsChecked = false }) {
   const normalizedTemplateKey = normalizeText(templateKey) || randomUUID();
   const now = new Date().toISOString();
   const existingByKey = normalizeText(templateKey)
@@ -203,6 +220,7 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
       db.prepare('DELETE FROM template_fixed_assignments WHERE template_id = ?').run(existing.id);
       db.prepare('DELETE FROM template_currency_big_accounts WHERE template_id = ?').run(existing.id);
       if (templateType !== undefined) writeTemplateType(db, existing.id, templateType, { strict: false });
+      rememberSharedOutputNames(db);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -212,6 +230,8 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
     return getTemplate(db, existing.id);
   }
 
+  // v3.2.31：名称的「银行-地区」已被别的模板 / 渠道共用时不能新建
+  if (!sharedLocationsChecked) assertNoSharedLocationConflict(db, { ownerType: 'template', name });
   const result = db
     .prepare(`
       INSERT INTO templates (template_key, name, source_file_name, headers_json, created_at, updated_at)
@@ -224,6 +244,13 @@ function upsertTemplate(db, { templateKey = '', name, sourceFileName, headers, t
 
 function renameTemplate(db, templateId, nextName) {
   const now = new Date().toISOString();
+  const current = getTemplate(db, templateId);
+  // v3.2.31：子模板按渠道输出，名称不参与；普通模板改名后与别处共用的地区、或自己已共用的地区重复时拒绝
+  if (current && !current.channelId) {
+    assertNoSharedLocationConflict(db, {
+      ownerType: 'template', id: templateId, name: nextName, sharedLocations: readSharedLocations(db, 'template', templateId)
+    });
+  }
   db
     .prepare(`
       UPDATE templates
@@ -231,6 +258,7 @@ function renameTemplate(db, templateId, nextName) {
       WHERE id = ?
     `)
     .run(nextName, now, templateId);
+  rememberSharedOutputNames(db);
 
   return getTemplate(db, templateId);
 }
@@ -550,6 +578,10 @@ function saveMappings(
     crossSheetBackfillRule = null,
     preprocessSingleDateFilter = null,
     templateType = undefined,
+    // v3.2.31：「不同地区共用该模板」的地区（写到归属变更后的输出归属）；未传（undefined）时保持原值
+    sharedLocations = undefined,
+    // v3.2.31：MerchantId 取账户表的模板保存映射时不改动已存的大账号（不再参与生成，留库备查）
+    keepStoredBigAccounts = false,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列；随 templateType 一起写入，其他类型一律清空
     balanceCheckField = undefined
   } = {}
@@ -563,7 +595,9 @@ function saveMappings(
 
   try {
     db.prepare('DELETE FROM template_mappings WHERE template_id = ?').run(templateId);
-    if (preserveOwn) {
+    if (keepStoredBigAccounts) {
+      // 不动 template_big_accounts
+    } else if (preserveOwn) {
       // 仅删 client；own 保留（caller 没接管 own）
       db.prepare("DELETE FROM template_big_accounts WHERE template_id = ? AND account_nature = 'client'").run(templateId);
     } else {
@@ -618,7 +652,7 @@ function saveMappings(
     // v1.5.3 R2 round 6 self-review (I2 + C2)：跟踪 preserveOwn=true 时被防御性跳过的 own 行
     // 用于在 COMMIT 之后打 warn，让 caller / 排障人员感知（不是静默 return）
     // skippedOwnRows 在 try 块外声明 — rollback 时不会误打 warn (C2)
-    bigAccounts.forEach((item, index) => {
+    (keepStoredBigAccounts ? [] : bigAccounts).forEach((item, index) => {
       // v1.5.3 R2：account_nature 仅接受 'client' / 'own'；缺省或非法 → 'client'
       const rawNature = normalizeText(item.accountNature);
       const accountNature = rawNature === 'own' ? 'own' : 'client';
@@ -719,6 +753,8 @@ function saveMappings(
     if (channelAssignment) {
       channelAssignmentResult = applyTemplateChannelAssignment(db, templateId, channelAssignment, now);
     }
+
+    if (Array.isArray(sharedLocations)) saveTemplateSharedLocations(db, templateId, sharedLocations);
 
     // v3.2.24：模板类型与映射、渠道归属同一事务写入；未传（undefined）时保持原值。
     //   余额账单模板只能是渠道子模板：按归属变更后的结果判断，不属于渠道时拒绝（映射一并回滚）。
@@ -1290,6 +1326,8 @@ function listTemplateBundleEntries(db) {
       headers: template.headers,
       // v3.2.15（bundle v5）：所属渠道名，取代 isParent / parentTemplateKey。
       channelName: template.channelName || null,
+      // v3.2.31（bundle v17）：不属于渠道的模板共用的地区；渠道的共用地区在包的渠道条目上
+      ...(!template.channelId && template.sharedLocations.length ? { sharedLocations: template.sharedLocations.slice() } : {}),
       // v3.2.24（bundle v11）：模板类型；明细账单不写，旧包缺省即明细账单
       ...(template.templateType === TEMPLATE_TYPES.balance ? { templateType: TEMPLATE_TYPES.balance } : {}),
       // v3.2.27（bundle v14）：明细+余额账单模板带类型与「Balance（余额校验）」取的列

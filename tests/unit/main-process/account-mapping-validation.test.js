@@ -94,3 +94,24 @@ test('不带空格的账户号与其余校验不变', () => {
   assert.equal(rejected([{ bankAccountId: 'RAW001', clearingAccountId: 'M001', noCurrency: true }]), '请填写币种');
   assert.equal(rejected([{ bankAccountId: 'RAW001', clearingAccountId: 'M001', noCurrency: true, currency: 'US' }]), '币种代码无效');
 });
+
+test('v3.2.31 同一账户号可按币种各维护一条；账户号 + 币种重复、币种代码无效、与「缺币种时填」同填都拒绝', () => {
+  const result = validateAccountMappings([
+    { bankAccountId: 'A123', billCurrency: ' usd ', clearingAccountId: 'M001' },
+    { bankAccountId: 'A123', billCurrency: 'EUR', clearingAccountId: 'M002' },
+    { bankAccountId: 'A123', clearingAccountId: 'M003' }
+  ]);
+  assert.equal(result.status, 'success');
+  assert.deepEqual(result.mappings.map((row) => [row.bankAccountId, row.billCurrency, row.clearingAccountId]),
+    [['A123', 'USD', 'M001'], ['A123', 'EUR', 'M002'], ['A123', undefined, 'M003']]);
+  assert.match(rejected([
+    { bankAccountId: 'A123', billCurrency: 'USD', clearingAccountId: 'M001' },
+    { bankAccountId: 'A123', billCurrency: 'usd', clearingAccountId: 'M002' }
+  ]), /「A123」的币种「USD」不可重复/);
+  assert.match(rejected([
+    { bankAccountId: 'NGN wallet', billCurrency: 'USD', clearingAccountId: 'M001' },
+    { bankAccountId: 'NGNwallet', billCurrency: 'EUR', clearingAccountId: 'M002' }
+  ]), /只差空格/);
+  assert.match(rejected([{ bankAccountId: 'A123', billCurrency: '美元', clearingAccountId: 'M001' }]), /币种代码无效/);
+  assert.match(rejected([{ bankAccountId: 'A123', billCurrency: 'USD', clearingAccountId: 'M001', noCurrency: true, currency: 'USD' }]), /不能在同一行同时填写/);
+});

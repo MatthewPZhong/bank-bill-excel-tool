@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const acorn = require('acorn');
+const { withStatementMainDefaults } = require('../../helpers/statement-main-defaults');
 const XLSX = require('xlsx');
 
 const {
@@ -76,11 +77,15 @@ function loadMainFunction(name, dependencyNames = [], dependencyValues = []) {
   if (!node) throw new Error(`未找到production函数：${name}`);
   // 替换确认的来源说法（v3.2.24）是 balance-seed-store 的纯函数，默认按真实实现注入
   const defaults = dependencyNames.includes('describeOriginalValueSeedSource') ? {} : { describeOriginalValueSeedSource };
-  return Function(
-    ...Object.keys(defaults),
-    ...dependencyNames,
-    `return (${MAIN_SOURCE.slice(node.start, node.end)});`
-  )(...Object.values(defaults), ...dependencyValues);
+  const [names, values] = withStatementMainDefaults(
+    name, [...Object.keys(defaults), ...dependencyNames], [...Object.values(defaults), ...dependencyValues], mainFunctionSource
+  );
+  return Function(...names, `return (${MAIN_SOURCE.slice(node.start, node.end)});`)(...values);
+}
+
+function mainFunctionSource(name) {
+  const node = MAIN_AST.body.find((item) => item.type === 'FunctionDeclaration' && item.id && item.id.name === name);
+  return node ? MAIN_SOURCE.slice(node.start, node.end) : '';
 }
 
 // v3.2.15：生成分组改为按渠道 / 模板；这里的模板都不属于渠道，按模板各自成组。
@@ -128,7 +133,7 @@ function loadOutputNameConflictFunctions(database = { listStatementOutputOwners:
     findGenerationGroupOutputNameConflicts: loadMainFunction(
       'findGenerationGroupOutputNameConflicts',
       ['database', 'resolveStatementOutputName', 'normalizeCell', 'sanitizeFileName'],
-      [database, identity.resolveStatementOutputName, normalizeCell, loadMainFunction('sanitizeFileName')]
+      [{ listStatementOutputOwnersWithSharedLocations: () => [], ...database }, identity.resolveStatementOutputName, normalizeCell, loadMainFunction('sanitizeFileName')]
     ),
     buildStatementOutputNameConflictError: loadMainFunction(
       'buildStatementOutputNameConflictError',
@@ -1381,6 +1386,7 @@ test('主进程：指定模板导入时模板与库里渠道的输出名称相�
       // v3.2.19：执行阶段清除待确认的重复账单；业务入口的配置核对（本用例的 prepared 没有核对函数，放行）
       statementDuplicateReview: { clear: () => {} },
       checkImportConfigGuard: () => null,
+      statementAccountCheck: () => ({ describeUnavailableAccounts: () => null }),
       IMPORT_CONFIG_CHANGED_MESSAGE: '导入期间模板、渠道或账户映射已修改，请重新导入文件',
       DUPLICATE_REVIEW_CONFIG_CHANGED_MESSAGE: '等待确认期间模板、渠道或账户映射已修改，请重新导入文件',
       clearGeneratedExports: () => {},
@@ -2212,6 +2218,21 @@ test('主进程：导出全部时后一组写出前检查失败，任何组都�
     }
   })('balance', 'all'), /未找到有效的 BillDate/);
   assert.deepEqual(configuredTids, [1]);
+  assert.deepEqual([generatedTids, remembered], [[], []]);
+});
+
+// v3.2.31：账号核对与上面的检查同一阶段，后一组的账号不可用时前一组也不写出
+test('主进程：导出全部时后一组账号核对不通过，任何组都不写出', async () => {
+  const session = { key: 'session-1', templateId: FILENAME_MAPPING_TEMPLATE_ID, currentBatchId: 'batch-3', templateName: '按文件名映射模板' };
+  const generatedTids = [];
+  const { deps, remembered } = virtualExportAllDeps({ session, groups: [1, 2], generated: {} });
+  await assert.rejects(loadExportStatementByScope({
+    ...deps,
+    assertRowCurrenciesFromContent: ({ config }) => {
+      if (config.template.id === 2) throw new FileValidationError('ROW_CURRENCY_NOT_MAINTAINED', '账号不可用');
+    },
+    generateStatementFiles: ({ preparedBatch }) => { generatedTids.push(preparedBatch.tid); return {}; }
+  })('detail', 'all'), (error) => error.code === 'ROW_CURRENCY_NOT_MAINTAINED');
   assert.deepEqual([generatedTids, remembered], [[], []]);
 });
 

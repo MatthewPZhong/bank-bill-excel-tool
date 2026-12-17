@@ -714,7 +714,9 @@ function createStatementGenerationHelpers(deps) {
           } else {
             warnings.push({
               type: 'balance-generate-failed',
-              message: error.message
+              message: error.message,
+              // 本组没有一笔交易（收支都为 0 的行不参与余额计算）：分渠道交付的任务据此只交付该渠道已有的余额
+              ...(effectiveDetailRows.length <= 1 ? { withoutTransactions: true } : {})
             });
           }
         } else {

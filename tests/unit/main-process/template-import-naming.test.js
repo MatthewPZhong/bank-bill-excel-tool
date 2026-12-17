@@ -1,6 +1,6 @@
 'use strict';
 
-// v3.2.18【导入模板】命名：名称规范化（D1）、与模板 / 渠道重名判断（D2）、待确认文件登记。
+// v3.2.18【导入模板】命名：名称确定（v3.2.31 起取自银行账户信息表）、与模板 / 渠道重名判断（D2）、待确认文件登记。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -10,29 +10,30 @@ const {
   normalizeTemplateImportName
 } = require('../../../src/main-process/template-import-naming');
 
-test('小写转大写，首尾空格去掉、连续空格合并，模板名为「银行渠道名-地区」', () => {
-  assert.deepEqual(normalizeTemplateImportName({ bankName: ' metacomp ', region: 'sg' }), {
-    ok: true, bankName: 'METACOMP', region: 'SG', templateName: 'METACOMP-SG'
+// v3.2.31：银行渠道名、地区从账户管理的银行账户信息表里选
+const BANK_OPTIONS = [{ bankName: 'MetaComp', locations: ['SG', 'AU'] }, { bankName: '测试银行', locations: ['新加坡'] }];
+
+test('模板名为「银行渠道名-地区」，取银行账户信息表里的写法（不转大小写）', () => {
+  assert.deepEqual(normalizeTemplateImportName({ bankName: ' metacomp ', region: 'sg' }, BANK_OPTIONS), {
+    ok: true, bankName: 'MetaComp', region: 'SG', templateName: 'MetaComp-SG'
   });
-  assert.deepEqual(normalizeTemplateImportName({ bankName: 'za   Bank', region: 'Hong  kong 2' }), {
-    ok: true, bankName: 'ZA BANK', region: 'HONG KONG 2', templateName: 'ZA BANK-HONG KONG 2'
-  });
-  assert.equal(normalizeTemplateImportName({ bankName: '1money', region: 'us' }).templateName, '1MONEY-US');
+  assert.equal(normalizeTemplateImportName({ bankName: '测试银行', region: '新加坡' }, BANK_OPTIONS).templateName, '测试银行-新加坡');
 });
 
-test('为空、含「-」、中文、符号或全角字母时拒绝，并说明是哪一项', () => {
+test('没选、不在账户表里、银行与地区不是同一账户的组合时拒绝；账户表为空时提示先导入', () => {
   const cases = [
-    [{ bankName: '', region: 'SG' }, '请填写银行渠道名'],
-    [{ bankName: '  ', region: '' }, '请填写银行渠道名和地区'],
-    [{ bankName: 'META-COMP', region: 'SG' }, '银行渠道名只能输入英文字母、数字和空格'],
-    [{ bankName: 'METACOMP', region: '新加坡' }, '地区只能输入英文字母、数字和空格'],
-    [{ bankName: 'DBS_', region: 'H.K' }, '银行渠道名、地区只能输入英文字母、数字和空格'],
-    [{ bankName: 'ＤＢＳ', region: 'SG' }, '银行渠道名只能输入英文字母、数字和空格'],
-    [{}, '请填写银行渠道名和地区']
+    [{ bankName: '', region: 'SG' }, '请选择银行渠道名'],
+    [{ bankName: 'MetaComp', region: ' ' }, '请选择地区'],
+    [{}, '请选择银行渠道名和地区'],
+    [{ bankName: 'DBS', region: 'SG' }, '银行账户信息表里没有「DBS-SG」，请重新选择银行渠道名和地区'],
+    [{ bankName: 'MetaComp', region: '新加坡' }, '银行账户信息表里没有「MetaComp-新加坡」，请重新选择银行渠道名和地区']
   ];
   for (const [input, message] of cases) {
-    assert.deepEqual(normalizeTemplateImportName(input), { ok: false, errorCode: 'TEMPLATE_IMPORT_NAME_INVALID', message }, JSON.stringify(input));
+    assert.deepEqual(normalizeTemplateImportName(input, BANK_OPTIONS), { ok: false, errorCode: 'TEMPLATE_IMPORT_NAME_INVALID', message }, JSON.stringify(input));
   }
+  const missing = normalizeTemplateImportName({ bankName: 'MetaComp', region: 'SG' }, []);
+  assert.equal(missing.errorCode, 'TEMPLATE_NAME_ACCOUNT_BANKS_MISSING');
+  assert.match(missing.message, /导入银行账户信息/);
 });
 
 test('与已有模板（含子模板）或渠道重名时拒绝，忽略大小写；模板优先于渠道判断', () => {

@@ -17,6 +17,7 @@ const os = require('node:os');
 const path = require('node:path');
 const XLSX = require('xlsx');
 const acorn = require('acorn');
+const { completeStatementMain } = require('../../tests/helpers/statement-main-defaults');
 
 const { AppDatabase } = require('../../src/backend/database');
 const {
@@ -101,6 +102,7 @@ function loadMainFunctions(names, deps = {}) {
     if (!node) throw new Error(`未找到 main.js 函数：${name}`);
     return MAIN_SOURCE.slice(node.start, node.end);
   });
+  deps = completeStatementMain({ ast: MAIN_AST, source: MAIN_SOURCE, sources, deps });
   const depNames = Object.keys(deps);
   return Function(...depNames, `${sources.join('\n')}\nreturn { ${names.join(', ')} };`)(...depNames.map((key) => deps[key]));
 }
@@ -237,8 +239,10 @@ function loadTemplateHandlers(database, main, { bundlePath = '', syncTemplateLib
     ...CONSTANTS,
     ...TEMPLATE_TYPE_DEPS,
     ...main,
+    createBundleSharedLocationPlan: require('../../src/main-process/template-bundle-shared-locations').createBundleSharedLocationPlan,
     database,
     normalizeCell,
+    FIXED_FIELD_VALUE_PREFIX,
     normalizeFeatureFilterList,
     normalizeBillSplitRowFilterRules,
     normalizeRowFilterRules,
@@ -428,6 +432,10 @@ function verifySaveHandler(database, main) {
   const letteredHandlers = loadTemplateHandlers(database, main);
   const managedMappings = () => draftMappings().map((item) => (item.templateField === 'MerchantId'
     ? { ...item, mappedField: CONSTANTS.MERCHANT_ID_SELF_INPUT_OPTION } : item));
+  // v3.2.31：取银行账户信息表的模板保存映射时不改动库里原来维护的大账号；升级前已存的账号直接写库，仍须用于脱敏
+  ['AC12B34', 'M001'].forEach((merchantId, index) => database.db.prepare(`INSERT INTO template_big_accounts
+    (template_id, merchant_id, currency, row_index, account_nature, created_at, updated_at)
+    VALUES (?, ?, 'USD', ?, ?, '2026-11-23', '2026-11-23')`).run(legacy.id, merchantId, index, index ? 'client' : 'own'));
   const letteredSave = letteredHandlers.saveMappings({
     templateId: legacy.id, mappings: managedMappings(), dateFormat: 'MDY',
     bigAccounts: [{ merchantId: 'AC12B34', currencies: ['USD'], accountNature: 'own' }, { merchantId: 'M001', currencies: ['USD'] }]
@@ -450,17 +458,15 @@ function verifySaveHandler(database, main) {
   });
   assertEq(dateFormatLogLines(oldValueHandlers), ['模板名：（7位账号）｜日期格式：无效值「旧（7位账号）」（按自动解析） → 月在前（mm/dd/yyyy）'],
     '① 旧值含模板维护的账号时整体脱敏');
-  // 同次保存移除该账号（不保留自有账号，只提交 M001）：保存前的账号集合同样用于脱敏
+  // 提交的大账号与库里不同时，库里原来维护的账号不变，并照常用于脱敏
   const removalHandlers = loadTemplateHandlers(database, main);
   const removalSave = removalHandlers.saveMappings({
     templateId: legacy.id, mappings: managedMappings(), dateFormat: 'DMY', bigAccounts: [{ merchantId: 'M001', currencies: ['USD'] }]
   });
-  assertEq([removalSave.status, database.getTemplateBigAccounts(legacy.id, { includeOwn: true }).map((row) => row.merchantId),
+  assertEq([removalSave.status, database.getStoredTemplateBigAccounts(legacy.id).map((row) => row.merchantId),
     dateFormatLogLines(removalHandlers)],
-  ['success', ['M001'], ['模板名：（7位账号）｜日期格式：月在前（mm/dd/yyyy） → 日在前（dd/mm/yyyy）']], '① 同次保存移除的账号仍用于脱敏');
+  ['success', ['AC12B34', 'M001'], ['模板名：（7位账号）｜日期格式：月在前（mm/dd/yyyy） → 日在前（dd/mm/yyyy）']], '① 保存映射不改动库里原来维护的大账号');
   // 日期格式无效被拒：落盘的模板名等按模板维护的账号脱敏（createErrorResult 带落盘明细与已知账号）
-  database.db.prepare(`INSERT INTO template_big_accounts (template_id, merchant_id, currency, row_index, account_nature, created_at, updated_at)
-    VALUES (?, 'AC12B34', 'USD', 99, 'own', '2026-11-23', '2026-11-23')`).run(legacy.id);
   const rejectedHandlers = loadTemplateHandlers(database, main);
   const rejected = rejectedHandlers.saveMappings({ templateId: legacy.id, mappings: managedMappings(), dateFormat: 'XYZ' });
   const rejectedOptions = rejectedHandlers.errorResults[rejectedHandlers.errorResults.length - 1];

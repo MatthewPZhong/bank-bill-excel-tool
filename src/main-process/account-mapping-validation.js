@@ -11,6 +11,8 @@ function validateAccountMappings(mappings) {
   const cleanedMappings = [];
   // 忽略空格的写法 → 已出现的账户号：生成账单时带空格的账户号按忽略空格匹配，只差空格的两条无法区分
   const bankAccountSeen = new Map();
+  // v3.2.31：同一账户号可按币种（账单里的交易币种）各维护一条，账户号 + 币种不可重复
+  const accountCurrencySeen = new Set();
 
   for (const mapping of mappings) {
     const bankAccountId = normalizeBankAccountId(mapping.bankAccountId);
@@ -36,19 +38,30 @@ function validateAccountMappings(mappings) {
     }
 
     const bankAccountKey = bankAccountId.replace(/ /g, '');
-    if (bankAccountSeen.has(bankAccountKey)) {
-      const seenBankAccountId = bankAccountSeen.get(bankAccountKey);
-      if (seenBankAccountId === bankAccountId) {
-        return {
-          status: 'error',
-          message: '网银大账号ID不可重复，请重新确认'
-        };
-      }
+    const billCurrency = String(mapping.billCurrency || '').trim().toUpperCase();
+    if (billCurrency && !/^[A-Z]{3,5}$/.test(billCurrency)) {
+      return {
+        status: 'error',
+        message: `网银账单账户号「${bankAccountId}」的币种代码无效`,
+        logMaskValues: [bankAccountId]
+      };
+    }
+    const seenBankAccountId = bankAccountSeen.get(bankAccountKey);
+    if (seenBankAccountId !== undefined && seenBankAccountId !== bankAccountId) {
       return {
         status: 'error',
         message: `网银大账号ID不可重复：「${seenBankAccountId}」与「${bankAccountId}」只差空格，视为同一个账号，请只保留一条`,
         // 界面照常显示账号，写日志与报错文件的摘要时只写位数
         logMaskValues: [seenBankAccountId, bankAccountId]
+      };
+    }
+    if (accountCurrencySeen.has(`${bankAccountKey}\u0000${billCurrency}`)) {
+      return {
+        status: 'error',
+        message: billCurrency
+          ? `网银账单账户号「${bankAccountId}」的币种「${billCurrency}」不可重复，请重新确认`
+          : '网银大账号ID不可重复，请重新确认',
+        ...(billCurrency ? { logMaskValues: [bankAccountId] } : {})
       };
     }
 
@@ -61,6 +74,14 @@ function validateAccountMappings(mappings) {
 
     const noCurrency = Boolean(mapping.noCurrency);
     const currency = String(mapping.currency || '').trim();
+
+    if (noCurrency && billCurrency) {
+      return {
+        status: 'error',
+        message: `网银账单账户号「${bankAccountId}」的「币种」与「缺币种时填」不能在同一行同时填写`,
+        logMaskValues: [bankAccountId]
+      };
+    }
 
     if (noCurrency && !currency) {
       return {
@@ -77,8 +98,10 @@ function validateAccountMappings(mappings) {
     }
 
     bankAccountSeen.set(bankAccountKey, bankAccountId);
+    accountCurrencySeen.add(`${bankAccountKey}\u0000${billCurrency}`);
     cleanedMappings.push({
       bankAccountId,
+      ...(billCurrency ? { billCurrency } : {}),
       clearingAccountId,
       noCurrency,
       currency: noCurrency ? currency.toUpperCase() : currency

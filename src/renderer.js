@@ -24,7 +24,7 @@ const DEFAULT_SPECTRUM_PICK_COLOR = '#ffffff';
 const BACKGROUND_FILE_HINT = '支持 PNG/JPG/JPEG/WEBP，大小不超过 5MB，建议使用横版高清图片';
 const BALANCE_DISABLED_OPTION = '无';
 const BALANCE_CALCULATED_OPTION = '通过发生额计算';
-const MERCHANT_ID_SELF_INPUT_OPTION = '自己输入';
+const MERCHANT_ID_SELF_INPUT_OPTION = '取清结算系统银行账户信息表';
 // v3.2.16：MerchantId 按每行币种取【映射管理】中维护的大账号
 const MERCHANT_ID_CURRENCY_ONLY_OPTION = '原始账单仅有币种无账户号';
 const SIGNED_AMOUNT_MAPPING_FIELD = '按正负号拆分的发生额';

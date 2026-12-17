@@ -1,7 +1,7 @@
 'use strict';
 
 // 个性化映射设置「币种取自账单内容」在主进程的接线（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md）：
-//   保存校验、条目标记、确认页只选账号、生成前逐行核对币种。名称识别与顺序证据见 big-account-name-recognition.test.js、
+//   保存校验、条目标记、确认页只选账号。生成前逐行核对见 statement-account-check.test.js；名称识别与顺序证据见 big-account-name-recognition.test.js、
 //   statement-big-account-name-evidence.test.js；分配只写 MerchantId 见 statement-big-account-maintenance.test.js。
 
 const assert = require('node:assert/strict');
@@ -10,7 +10,6 @@ const path = require('node:path');
 const test = require('node:test');
 const acorn = require('acorn');
 const { normalizeMaintainedBigAccounts } = require('../../../src/main-process/big-account-recognition');
-const { parseNumericValue } = require('../../../src/backend/file-service/normalizers');
 
 const MAIN_PATH = path.join(__dirname, '..', '..', '..', 'src', 'main.js');
 const mainSource = fs.readFileSync(MAIN_PATH, 'utf8');
@@ -140,236 +139,17 @@ test('币种取自账单内容：确认页结果每个账号一项、币种为�
     [['A456', 'USD'], ['A456', 'EUR'], ['B456', 'USD']]);
 });
 
-// templates：{ [id]: { template: { id, channelId }, mappings, bigAccounts } }，同 channelId 的模板属于同一渠道；
-//   accountValuesByTemplate：readTemplateAccountValuesForLog 的替身（相关模板的已知账号，含账户映射的原账号）
-const maskAccountsIgnoringSpacesForLog = loadFunction('maskAccountsIgnoringSpacesForLog', {
-  maskAccountLikeTextForLog: loadFunction('maskAccountLikeTextForLog')
-});
-const createRowCurrencyNotMaintainedError = loadFunction('createRowCurrencyNotMaintainedError', {
-  FileValidationError, normalizeCell, ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: FIELD, maskAccountsIgnoringSpacesForLog
-});
-
-function loadRowCurrencyCheck({ templates, accountValuesByTemplate = {}, reads = null }) {
-  const database = {
-    getTemplateMappings: (templateId) => {
-      if (reads) reads.push(templateId);
-      return templates[templateId] || null;
-    },
-    listStatementChannelTemplates: (channelId) => Object.values(templates)
-      .filter((item) => Number(item.template.channelId || 0) === Number(channelId))
-      .map((item) => item.template)
-  };
-  return loadFunction('assertRowCurrenciesFromContent', {
-    path,
-    normalizeCell,
-    parseNumericValue,
-    FileValidationError,
-    database,
-    ROW_CURRENCY_FROM_CONTENT_MAPPING_FIELD: FIELD,
-    isFilenameMappingMode: (templateId) => templateId === -1,
-    isRowCurrencyFromContentEnabled: isEnabled,
-    buildCompatibleBigAccounts: ({ bigAccounts }) => bigAccounts || [],
-    mergeBigAccountConfigurationsInto: loadFunction('mergeBigAccountConfigurationsInto', { normalizeCell }),
-    readTemplateAccountValuesForLog: (template) => accountValuesByTemplate[template.id] || [],
-    createRowCurrencyNotMaintainedError
-  });
-}
-
-const enabledMappings = [{ templateField: FIELD, mappedField: '是' }];
-
-function detailEntry(filePath, rows, extra = {}) {
-  const detailRows = [['BillDate', 'MerchantId', 'Currency', 'Credit Amount', 'Debit Amount'], ...rows];
-  detailRows.rowMetas = rows.map((_row, index) => ({ sourceRowNumber: index + 5 }));
-  return { filePath, detailRows, matchedTemplateId: 7, ...extra };
-}
-
-test('币种取自账单内容：生成前逐行核对币种在所分配账号维护的币种里（渠道范围、不分大小写），不进明细的行不核对', () => {
-  const check = loadRowCurrencyCheck({
-    templates: {
-      7: {
-        template: { id: 7, channelId: 3 },
-        mappings: enabledMappings,
-        bigAccounts: [{ merchantId: 'A456', currencies: ['USD', 'EUR'] }, { merchantId: 'B456', currencies: ['USD'] }]
-      },
-      // 同渠道的另一个子模板
-      9: { template: { id: 9, channelId: 3 }, mappings: [], bigAccounts: [{ merchantId: 'A456', currencies: ['JPY'] }] },
-      // 未勾选开关的模板
-      8: { template: { id: 8 }, mappings: [], bigAccounts: [] }
-    }
-  });
-  const config = { template: { id: 99 }, rowCurrencyFromContent: false };
-  assert.doesNotThrow(() => check({ config, fileEntries: [detailEntry('/in/A123.xlsx', [
-    ['2026-12-01', 'A456', 'USD', '1', ''],
-    ['2026-12-01', 'A456', 'eur', '', '2'],
-    // 渠道内其他子模板为该账号维护的币种同样算维护
-    ['2026-12-01', 'A456', 'JPY', '3', ''],
-    // 收入、支出都为空或 0 的行不进明细，不核对
-    ['2026-12-01', 'A456', 'GBP', '0', '']
-  ], { rowCurrencyFromContent: true })] }));
-
-  assert.throws(() => check({ config, fileEntries: [
-    detailEntry('/in/B123.xlsx', [
-      ['2026-12-01', 'B456', 'USD', '1', ''],
-      ['2026-12-01', 'B456', 'EUR', '', '2'],
-      ['2026-12-01', 'B456', '', '', '3']
-    ], { rowCurrencyFromContent: true }),
-    // 没有标记的条目（另一个模板的文件）不核对
-    detailEntry('/in/other.xlsx', [['2026-12-01', 'C456', 'XXX', '1', '']], { matchedTemplateId: 8 })
-  ] }), (error) => {
-    assert.equal(error.code, 'ROW_CURRENCY_NOT_MAINTAINED');
-    assert.match(error.message, /有 2 行没有分配大账号，或币种为空、不在所分配大账号维护的币种里/);
-    assert.deepEqual(error.detailLines, [
-      '文件「B123.xlsx」大账号「B456」币种「EUR」未维护：第 6 行',
-      '文件「B123.xlsx」大账号「B456」币种为空：第 7 行'
-    ]);
-    // 落盘的明细与摘要按已知账号脱敏
-    assert.deepEqual(error.logMaskValues, ['B456']);
-    assert.equal(error.persistedDetailLines.some((line) => line.includes('B456')), false);
-    return true;
-  });
-});
-
-test('币种取自账单内容：指定模板导入、只有一个候选大账号直接生成的条目按组配置核对', () => {
-  const check = loadRowCurrencyCheck({
-    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } }
-  });
-  const entry = detailEntry('/in/A123.xlsx', [['2026-12-01', 'A456', 'EUR', '1', '']], { matchedTemplateId: null });
-  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [entry] }),
-    (error) => error.code === 'ROW_CURRENCY_NOT_MAINTAINED');
-  // 组配置未勾选时不核对
-  assert.doesNotThrow(() => check({ config: { template: { id: 7 } }, fileEntries: [entry] }));
-});
-
-test('币种取自账单内容：未维护的账号（不在渠道范围）同样拦下，超过 10 行时只列前 10 行并写总行数', () => {
-  const check = loadRowCurrencyCheck({
-    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } }
-  });
-  const rows = Array.from({ length: 12 }, () => ['2026-12-01', 'Z999', 'USD', '1', '']);
-  assert.throws(() => check({ config: { template: { id: 1 } }, fileEntries: [detailEntry('/in/A123.xlsx', rows, { rowCurrencyFromContent: true })] }),
-    (error) => {
-      assert.deepEqual(error.detailLines, ['文件「A123.xlsx」大账号「Z999」币种「USD」未维护：第 5、6、7、8、9、10、11、12、13、14 等 12 行']);
-      return true;
-    });
-});
-
-// Codex 审查第 1 轮：没有分配大账号的交易、会话里不带标记的条目、文件名里的原账号、按渠道只读一次
-test('币种取自账单内容：有交易却没有分配大账号的行拦下，列出文件与行号', () => {
-  const check = loadRowCurrencyCheck({
-    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } }
-  });
-  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
-    detailEntry('/in/A123.xlsx', [
-      ['2026-12-01', '', 'EUR', '1', ''],
-      ['2026-12-01', '', 'USD', '', '2'],
-      ['2026-12-01', '', '', '0', '']
-    ], { rowCurrencyFromContent: true })
-  ] }), (error) => {
-    assert.equal(error.code, 'ROW_CURRENCY_NOT_MAINTAINED');
-    assert.deepEqual(error.detailLines, ['文件「A123.xlsx」没有分配大账号：第 5、6 行']);
-    return true;
-  });
-});
-
-test('币种取自账单内容：不带标记的条目按自己的模板判断，与条目顺序无关', () => {
-  const templates = {
-    7: { template: { id: 7, channelId: 3 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] },
-    8: { template: { id: 8, channelId: 3 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'B456', currencies: ['USD'] }] }
-  };
-  const check = loadRowCurrencyCheck({ templates });
-  const entryA = detailEntry('/in/A123.xlsx', [['2026-12-01', 'A456', 'USD', '1', '']], { matchedTemplateId: 7 });
-  const entryB = detailEntry('/in/B123.xlsx', [['2026-12-01', 'B456', 'EUR', '1', '']], { matchedTemplateId: 8 });
-  for (const [config, fileEntries] of [
-    [{ template: { id: 7 }, rowCurrencyFromContent: true }, [entryA, entryB]],
-    [{ template: { id: 8 }, rowCurrencyFromContent: true }, [entryB, entryA]]
-  ]) {
-    assert.throws(() => check({ config, fileEntries }), (error) => {
-      assert.deepEqual(error.detailLines, ['文件「B123.xlsx」大账号「B456」币种「EUR」未维护：第 5 行']);
-      return true;
-    });
-  }
-});
-
-test('币种取自账单内容：落盘明细按相关模板的已知账号脱敏（含文件名里的原账号）；同一渠道的配置只读一次', () => {
-  const reads = [];
-  const templates = { 3: { template: { id: 3, channelId: 5 }, mappings: [], bigAccounts: [] } };
-  for (let id = 10; id < 20; id += 1) {
-    templates[id] = { template: { id, channelId: 5 }, mappings: enabledMappings, bigAccounts: [{ merchantId: `M${id}`, currencies: ['USD'] }] };
-  }
-  const check = loadRowCurrencyCheck({ templates, reads, accountValuesByTemplate: { 10: ['A123', 'M10'] } });
-  const fileEntries = Object.keys(templates).filter((id) => Number(id) >= 10).map((id) => (
-    detailEntry(`/in/A123-${id}.xlsx`, [['2026-12-01', `M${id}`, Number(id) === 10 ? 'EUR' : 'USD', '1', '']], { matchedTemplateId: Number(id) })
-  ));
-  assert.throws(() => check({ config: { template: { id: 3 } }, fileEntries }), (error) => {
-    assert.deepEqual(error.detailLines, ['文件「A123-10.xlsx」大账号「M10」币种「EUR」未维护：第 5 行']);
-    assert.equal(error.persistedDetailLines.some((line) => line.includes('A123') || line.includes('M10')), false);
-    return true;
-  });
-  // 每个模板的配置在本次核对内只读一次（不随子模板数平方增长）
-  assert.equal(reads.length, new Set(reads).size);
-});
-
-// Codex 审查第 2 轮：落盘明细忽略空格遮盖已知账号；按记下的明细重新生成时没有文件名；多组的问题汇总；补录前先核对
-test('币种取自账单内容：落盘明细不论空格写在哪里都遮盖已知账号', () => {
-  const error = createRowCurrencyNotMaintainedError(
-    [{ fileName: 'NGN wallet2.xlsx', merchantId: 'M001', currency: 'EUR', rowNumbers: [3] }],
-    ['NGN wallet 2', 'M001']
-  );
-  assert.deepEqual(error.detailLines, ['文件「NGN wallet2.xlsx」大账号「M001」币种「EUR」未维护：第 3 行']);
-  assert.equal(/wallet|M001/.test(error.persistedDetailLines.join('')), false);
-});
-
-test('币种取自账单内容：明细按账单原文列出币种，只在比较时不分大小写，落盘脱敏认得出写进币种列的已知账号（Codex 审查第 3 轮 P2）', () => {
-  const check = loadRowCurrencyCheck({
-    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } },
-    accountValuesByTemplate: { 7: ['NGN wallet 2'] }
-  });
-  // 小写 usd 与维护的 USD 比较时相同，放行
-  assert.doesNotThrow(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
-    detailEntry('/private/in/A123.xlsx', [['2026-12-01', 'A456', 'usd', '1', '']])
-  ] }));
-  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
-    detailEntry('/private/in/A123.xlsx', [['2026-12-01', 'A456', 'NGN wallet 2', '1', '']])
-  ] }), (error) => {
-    assert.deepEqual(error.detailLines, ['文件「A123.xlsx」大账号「A456」币种「NGN wallet 2」未维护：第 5 行']);
-    assert.equal(/wallet|WALLET/.test(error.persistedDetailLines.join('')), false);
-    return true;
-  });
-});
-
-test('币种取自账单内容：按记下的明细重新生成（没有源文件）时明细不写文件名', () => {
-  const check = loadRowCurrencyCheck({
-    templates: { 7: { template: { id: 7 }, mappings: enabledMappings, bigAccounts: [{ merchantId: 'A456', currencies: ['USD'] }] } }
-  });
-  assert.throws(() => check({ config: { template: { id: 7 }, rowCurrencyFromContent: true }, fileEntries: [
-    { ...detailEntry('__cached__', [['2026-12-01', 'A456', 'EUR', '1', '']]), matchedTemplateId: undefined }
-  ] }), (error) => {
-    assert.deepEqual(error.detailLines, ['大账号「A456」币种「EUR」未维护：第 5 行']);
-    return true;
-  });
-});
-
-test('币种取自账单内容：多个生成组的问题汇总成一个错误，行数与脱敏账号合并', () => {
-  const first = createRowCurrencyNotMaintainedError([{ fileName: 'A123.xlsx', merchantId: 'A456', currency: 'EUR', rowNumbers: [2, 3] }], ['A123', 'A456']);
-  const second = createRowCurrencyNotMaintainedError([{ fileName: 'C123.xlsx', merchantId: '', currency: '', rowNumbers: [4] }], ['C123']);
-  const merged = createRowCurrencyNotMaintainedError([...first.rowCurrencyGroups, ...second.rowCurrencyGroups], [...first.logMaskValues, ...second.logMaskValues]);
-  assert.match(merged.message, /有 3 行没有分配大账号/);
-  assert.deepEqual(merged.detailLines, ['文件「A123.xlsx」大账号「A456」币种「EUR」未维护：第 2、3 行', '文件「C123.xlsx」没有分配大账号：第 4 行']);
-  assert.deepEqual(merged.logMaskValues, ['A123', 'A456', 'C123']);
-});
-
-test('币种取自账单内容：补录写种子前按记下的明细核对，只在勾选的模板上核对', () => {
+test('补录写种子前按记下的明细逐行核对账号，没有记下明细时不核对', () => {
   const calls = [];
   const assertRemembered = loadFunction('assertRememberedContextRowCurrencies', {
-    isRowCurrencyFromContentEnabled: isEnabled,
     assertRowCurrenciesFromContent: (options) => calls.push(options)
   });
   const detailRows = [['MerchantId', 'Currency']];
-  assertRemembered({ template: { id: 7 }, mappings: [], preparedDetailRows: detailRows });
-  assertRemembered({ template: { id: 7 }, mappings: enabledMappings });
+  assertRemembered({ template: { id: 7 }, mappings: [] });
   assert.equal(calls.length, 0);
-  assertRemembered({ template: { id: 7 }, mappings: enabledMappings, preparedDetailRows: detailRows });
-  assert.deepEqual(calls.map((call) => [call.config.template.id, call.config.rowCurrencyFromContent, call.fileEntries[0].filePath, call.fileEntries[0].detailRows]),
-    [[7, true, '__cached__', detailRows]]);
+  assertRemembered({ template: { id: 7 }, mappings: [], preparedDetailRows: detailRows });
+  assert.deepEqual(calls.map((call) => [call.config.template.id, call.fileEntries[0].filePath, call.fileEntries[0].detailRows]),
+    [[7, '__cached__', detailRows]]);
 });
 
 test('币种取自账单内容：批次构建前调用注入的核对，未注入时不核对', () => {
@@ -381,7 +161,7 @@ test('币种取自账单内容：批次构建前调用注入的核对，未注�
     FileValidationError,
     assertEntryRowCurrencies: (options) => { calls.push(options); throw failure; }
   });
-  const fileEntries = [detailEntry('/in/A123.xlsx', [['2026-12-01', 'A456', 'EUR', '1', '']], { rowCurrencyFromContent: true })];
+  const fileEntries = [{ filePath: '/in/A123.xlsx', detailRows: [['BillDate', 'MerchantId', 'Currency'], ['2026-12-01', 'A456', 'EUR']] }];
   const config = { template: { id: 7 } };
   assert.throws(() => helpers.buildPreparedStatementBatchFromEntries({ config, fileEntries }), (error) => error === failure);
   assert.equal(calls.length, 1);

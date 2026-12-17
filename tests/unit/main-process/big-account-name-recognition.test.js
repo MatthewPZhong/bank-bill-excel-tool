@@ -510,3 +510,17 @@ test('币种取自账单内容：账号由后面的名称来源确定时，前�
   // 未勾选：原口径不变（多币种账号名称没有币种 → 识别不出）
   assert.deepEqual(recognize('statement_USD', '7654321', ['USD'], {}), { status: 'ambiguous', reason: 'currency-missing', source: 'sheet-name' });
 });
+
+// v3.2.31 ⚠️ 资金口径：不分币种的映射 OLD9 → B777，另有按币种维护的网银账单账户号也叫 B777：按识别结果分配会再按币种换一次
+test('映射换出的清结算账号与另一个按币种维护的账户号同名：不自动采用，转确认页', () => {
+  const accountMappingByBankId = {
+    OLD9: { clearingAccountId: 'B777' },
+    B777: { clearingAccountId: '', byCurrency: { USD: 'C-USD' } }
+  };
+  const maintainedBigAccounts = [{ merchantId: 'B777', currencies: ['USD'], accountMapping: accountMappingByBankId.B777 }];
+  const recognize = (text) => recognizeBigAccountFromText({
+    text, bridgeHits: buildBigAccountNameSources({ filePath: `${text}.xlsx`, accountMappingByBankId }).sources[0].bridgeHits, maintainedBigAccounts, currencyCodes: ['USD'], accountOnly: true
+  });
+  assert.deepEqual(recognize('Statement-OLD9'), { status: 'ambiguous', reason: 'account-id-collision' });
+  assert.equal(recognize('Statement-B777').status, 'ok');
+});

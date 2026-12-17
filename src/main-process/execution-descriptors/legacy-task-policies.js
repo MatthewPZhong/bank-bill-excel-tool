@@ -84,6 +84,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('app:get-info', 'read-only-query'),
   // v3.2.15：网银账单渠道只读查询
   createExcludePolicy('channel:list', 'read-only-query'),
+  createExcludePolicy('channel:list-account-banks', 'read-only-query'),
   createExcludePolicy('channel-account-mapping:list-conflicts', 'read-only-query'),
   createExcludePolicy('archive-center:get-batch', 'read-only-query'),
   createExcludePolicy('archive-center:get-settings', 'read-only-query'),
@@ -205,6 +206,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('automation:list-bindings', 'read-only-query'),
   createExcludePolicy('automation:open-log', 'ui-navigation'),
   createExcludePolicy('automation:set-enabled', 'ui-navigation'),
+  createExcludePolicy('automation:set-split-by-channel', 'ui-navigation'),
   // v3.2.26「设置 → 通用设置」与「AI设置 → AI助手」：只读写应用设置，不产生业务文件。
   createExcludePolicy('general-settings:get', 'read-only-query'),
   createExcludePolicy('general-settings:set-background-enabled', 'ui-navigation'),

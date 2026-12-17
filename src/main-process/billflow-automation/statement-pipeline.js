@@ -19,7 +19,7 @@ const {
   writeBalanceSeedRecords
 } = require('../../backend/balance-seed-store');
 const { readBalanceAdjustmentsStrict } = require('../../backend/balance-adjustment-store');
-const { readOwnerSeedRecords } = require('../balance-seed-management');
+const { readOwnerSeedRecords, seedFileIdentity } = require('../balance-seed-management');
 const {
   BALANCE_CHECK_STATUS,
   consolidateBalanceStatementRows,
@@ -359,11 +359,15 @@ function readDetailTransactions(filePath) {
   const dateIndex = indexOf('BillDate');
   const merchantIndex = indexOf('MerchantId');
   const currencyIndex = indexOf('Currency');
+  const channelIndex = indexOf('Channel');
   if (dateIndex < 0) throw new AutomationTaskError('AUTOMATION_DETAIL_UNREADABLE', '明细账单里没有 BillDate 列，无法核对交易日期');
   return rows.slice(1).map((row, index) => {
     const cells = Array.isArray(row) ? row : [];
+    const bankName = channelIndex < 0 ? '' : normalizeCell(cells[channelIndex]);
     return {
       rowNumber: index + 2,
+      // 明细的 Channel 列是银行渠道名，同一银行的余额在同一份文件里：不同银行可以有同号同币种的账户，按它分开
+      fileIdentity: bankName ? seedFileIdentity(bankName) : '',
       billDate: normalizeCell(cells[dateIndex]) === '' ? '' : dateLabelOf(cells[dateIndex]),
       merchantId: merchantIndex < 0 ? '' : normalizeCell(cells[merchantIndex]),
       currency: currencyIndex < 0 ? '' : normalizeCell(cells[currencyIndex])
@@ -527,7 +531,7 @@ function createStatementPipeline({
   function removeTaskCarryForwards({ scope, request, marksBefore, journal, transactions = [] }) {
     const firstTransactionDate = new Map();
     transactions.forEach((row) => {
-      const key = JSON.stringify([row.merchantId, row.currency]);
+      const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency]);
       if (!firstTransactionDate.has(key) || row.billDate < firstTransactionDate.get(key)) firstTransactionDate.set(key, row.billDate);
     });
     const visible = new Set();
@@ -538,7 +542,9 @@ function createStatementPipeline({
       });
     }
     const staleAfterTransaction = (file, record) => {
-      const first = firstTransactionDate.get(JSON.stringify([record.merchantId, record.currency]));
+      // 明细没有 Channel 列时不分银行
+      const first = [file.fileIdentity, ''].map((identity) => firstTransactionDate.get(JSON.stringify([identity, record.merchantId, record.currency])))
+        .filter(Boolean).sort()[0];
       return Boolean(first) && record.billDate > first && visible.has(seedKeyOf(file.fileIdentity, record));
     };
     // 删掉的、任务开始前就有的结转记录：重新结转没有把它补回来时要放回去（见 restoreUnreplacedCarryForwards）
@@ -617,12 +623,13 @@ function createStatementPipeline({
     scopeSeedFiles(scope).forEach((file) => {
       readBalanceSeedRecordsStrict(storageRoot(), file.bankName).forEach((record) => {
         if (record.carryForward === true || marksBefore.has(seedMarkOf(file.fileIdentity, record))) return;
-        generated.add(JSON.stringify([record.merchantId, record.currency, record.billDate]));
+        // 不同银行可以有同号同币种的账户：另一家银行新生成的余额不能证明本银行的已生成
+        [file.fileIdentity, ''].forEach((identity) => generated.add(JSON.stringify([identity, record.merchantId, record.currency, record.billDate])));
       });
     });
     const missing = new Map();
     transactions.forEach((row) => {
-      const key = JSON.stringify([row.merchantId, row.currency, row.billDate]);
+      const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency, row.billDate]);
       if (!generated.has(key) && !missing.has(key)) missing.set(key, row);
     });
     if (!missing.size) return;
@@ -640,6 +647,32 @@ function createStatementPipeline({
     );
   }
 
+  // 结转与交付之前：范围内各渠道看得到的余额里，账户属于没有勾选的地区时不能记到本渠道名下（v3.2.31，spec §3.2）
+  function assertSeedsInScope({ scope, request }) {
+    const misplaced = new Map();
+    scope.owners.forEach((owner) => {
+      const { owner: resolved, records, misplacedChannelsOf } = ownerSeeds(owner);
+      records.filter((record) => record.billDate <= request.endDate).forEach((record) => {
+        const channels = misplacedChannelsOf(record);
+        if (channels.length) {
+          misplaced.set(JSON.stringify([resolved.key, record.merchantId, record.currency]), { ...record, ownerName: resolved.outputName, channels });
+        }
+      });
+    });
+    if (!misplaced.size) return;
+    const items = [...misplaced.values()];
+    const lineOf = (item, account) => `余额管理里「${item.ownerName}」的${account}，按银行账户信息表或写入时的归属属于 ${item.channels.join('、')}，没有勾选该地区`;
+    throw new AutomationTaskError(
+      'AUTOMATION_BALANCE_LOCATION_NOT_SHARED',
+      `有 ${items.length} 个账号的余额属于模板没有勾选的地区（${summarizeAccounts(items)}），未结转、未交付；`
+        + '请在「不同地区共用该模板」里勾选该地区，或为它建立单独的模板 / 渠道，或核对银行账户信息表；不再使用的账号可在「设置 → 余额管理」里删除余额后再投递',
+      {
+        detailLines: items.map((item) => lineOf(item, `账号 ${item.merchantId}${item.currency ? `（${item.currency}）` : ''}`)),
+        logLines: items.map((item) => lineOf(item, describeAccount(item.merchantId, item.currency)))
+      }
+    );
+  }
+
   // 无交易结转（§4.6）：范围内每个渠道 / 模板，余额管理里已有记录的账号在区间内缺的日期逐日补一条。
   //   checkStartDate：只在生成前的那一遍为真（见 planCarryForward）；生成后首日的记录是本次生成的，不再核对。
   function carryForward({ scope, request, journal, checkStartDate = false }) {
@@ -649,7 +682,7 @@ function createStatementPipeline({
     let addedCount = 0;
     let hasLaterRecords = false;
     scope.owners.forEach((owner) => {
-      const { owner: resolved, records } = ownerSeeds(owner);
+      const { owner: resolved, records, outputNameOf } = ownerSeeds(owner);
       const adjustments = readBalanceAdjustmentsStrict(storageRoot(), resolved.bankName);
       if (records.some((record) => record.billDate > request.endDate)) hasLaterRecords = true;
       const plan = planCarryForward({
@@ -658,7 +691,7 @@ function createStatementPipeline({
         adjustments,
         startDate: request.startDate,
         endDate: request.endDate,
-        templateName: resolved.outputName,
+        templateName: outputNameOf,
         checkStartDate
       });
       // 逐项追加（账号很多时展开成函数实参会超过引擎的上限）
@@ -811,27 +844,31 @@ function createStatementPipeline({
 
   // 余额账单（§4.4 第 7 步）：范围内各渠道在区间内的全部余额记录（本次生成、结转、补入，以及此前已有的）。
   //   多个渠道共用同一份余额文件、都能看到的记录只写一次。各行都是输出值（银行原值 + 截至当日的余额附加值）。
+  //   v3.2.31：银行名称、所在地按账户自己的地区（渠道 / 模板与别的地区共用时）；channels 为有余额的各渠道，按出现的先后。
   function composeBalanceRows({ scope, request }) {
     const rows = [];
     const seen = new Set();
-    const ownersWithRows = new Set();
+    const channels = new Set();
     scope.owners.forEach((owner) => {
-      const { owner: resolved, records } = ownerSeeds(owner);
-      const bank = splitTemplateName(resolved.outputName);
+      const { owner: resolved, records, outputNameOf } = ownerSeeds(owner);
       const adjustments = readBalanceAdjustmentsStrict(storageRoot(), resolved.bankName);
       records
         .filter((record) => record.billDate >= request.startDate && record.billDate <= request.endDate)
-        .sort((left, right) => (
-          left.merchantId.localeCompare(right.merchantId)
+        .map((record) => ({ record, channel: outputNameOf(record) }))
+        .sort(({ record: left, channel: leftChannel }, { record: right, channel: rightChannel }) => (
+          leftChannel.localeCompare(rightChannel)
+          || left.merchantId.localeCompare(right.merchantId)
           || left.currency.localeCompare(right.currency)
           || left.billDate.localeCompare(right.billDate)
         ))
-        .forEach((record) => {
+        .forEach(({ record, channel }) => {
           const key = JSON.stringify([resolved.fileIdentity, record.merchantId, record.currency, record.billDate]);
           if (seen.has(key)) return;
           seen.add(key);
-          ownersWithRows.add(resolved.key);
+          channels.add(channel);
+          const bank = splitTemplateName(channel);
           rows.push({
+            channel,
             bankName: bank.bankName,
             location: bank.location,
             merchantId: record.merchantId,
@@ -843,7 +880,36 @@ function createStatementPipeline({
           });
         });
     });
-    return { rows, ownerCount: ownersWithRows.size };
+    return { rows, channels: [...channels] };
+  }
+
+  const dateRangeLabelOf = (rows) => formatMissingRange(
+    rows.reduce((min, row) => (row.billDate < min ? row.billDate : min), rows[0].billDate),
+    rows.reduce((max, row) => (row.billDate > max ? row.billDate : max), rows[0].billDate)
+  );
+
+  // 分渠道交付的自检（v3.2.31）：各份行数之和等于合并口径的行数；每份明细只含本渠道的账户——每笔交易当天的余额都在同一渠道
+  //   的余额账单里（有交易的账号当天必有余额，见 assertTransactionsHaveBalance）
+  function assertChannelOutputs({ details, transactions, balance, balanceOutputs }) {
+    const balanceRowCount = balanceOutputs.reduce((total, item) => total + item.rows, 0);
+    if (balanceRowCount !== balance.rows.length || details.reduce((total, item) => total + item.transactions.length, 0) !== transactions.length) {
+      throw new AutomationTaskError('AUTOMATION_CHANNEL_ROW_COUNT', '分渠道导出的各份账单行数之和与总行数不一致，未交付');
+    }
+    // 不同银行可以有同号同币种的账户，按渠道分别比较，不能只按账号建索引（后一家会盖掉前一家）
+    const balanceKeys = new Set(balance.rows.map((row) => JSON.stringify([row.channel, row.merchantId, row.currency, row.billDate])));
+    details.forEach(({ channel, transactions: rows }) => {
+      const misplaced = rows.filter((row) => !balanceKeys.has(JSON.stringify([channel, row.merchantId, row.currency, row.billDate])));
+      if (!misplaced.length) return;
+      throw new AutomationTaskError(
+        'AUTOMATION_CHANNEL_ACCOUNT_MISMATCH',
+        `「${channel}」的明细里有 ${misplaced.length} 行的账号，余额不在同一渠道的余额账单里（${summarizeAccounts(misplaced)}），未交付；`
+          + '请核对银行账户信息表与余额管理里这些账号的归属',
+        {
+          detailLines: misplaced.map((row) => `渠道不一致：「${channel}」明细第 ${row.rowNumber} 行，账号 ${row.merchantId} / ${row.currency} / ${row.billDate}`),
+          logLines: [`渠道不一致：「${channel}」明细第 ${formatRowNumbers(misplaced.map((row) => row.rowNumber))} 行`]
+        }
+      );
+    });
   }
 
   function writeBalanceStatement({ rows, outputFilePath }) {
@@ -874,8 +940,9 @@ function createStatementPipeline({
   //   deliver(outputs, { seedMarks, seedRestores, resultMessage, auditNotes })：把产物写进 outbox 并把可恢复的任务状态记下来
   //   （在提交前调用，失败则整体回滚）。previousSeedMarks / previousSeedRestores：同一任务上一次成功投递留下的标记与
   //   被覆盖的原记录。返回 { outputs, notes, seedMarks, seedRestores, resultMessage }；失败抛 AutomationTaskError。
+  //   splitByChannel（v3.2.31，「单批次多渠道分开导出明细/余额账单」）：每个渠道各交付一份明细（有交易时）与一份余额，产物带 channel。
   async function runTask({
-    request, stagedFiles, stagingDirectory, deliver,
+    request, stagedFiles, stagingDirectory, deliver, splitByChannel = false,
     previousSeedMarks = [], previousSeedRestores = [], previousSeedRestoreMarks = []
   }) {
     const notes = [];
@@ -890,6 +957,8 @@ function createStatementPipeline({
     // 与界面导入相同的阻断：范围内的渠道账户映射有待处理的冲突（没有明细的任务不走导入预检，这里统一核对）
     const scopeBlocking = typeof runtime.getScopeBlockingMessage === 'function' ? runtime.getScopeBlockingMessage(scope.owners) : '';
     if (scopeBlocking) throw new AutomationTaskError('CHANNEL_ACCOUNT_MAPPING_CONFLICT_PENDING', scopeBlocking);
+    const accountTableBlocking = typeof runtime.getAccountTableBlockingMessage === 'function' ? runtime.getAccountTableBlockingMessage(scope.owners) : '';
+    if (accountTableBlocking) throw new AutomationTaskError('STATEMENT_ACCOUNT_TABLE_UNAVAILABLE', accountTableBlocking);
 
     // 脱敏用的已知账号：范围内各渠道余额管理里的账号
     const knownAccounts = new Set();
@@ -957,19 +1026,22 @@ function createStatementPipeline({
         notes.push(`重新投递：已撤回上一次投递写入的 ${revoked} 条余额记录${restored ? `（其中 ${restored} 条恢复为被覆盖前的原记录）` : ''}，按新内容重新生成`);
       }
       const before = snapshotSeeds(scope);
+      assertSeedsInScope({ scope, request });
 
       // 生成前先结转：① 余额管理里各账号到任务日期之间缺日期（漏跑了某天）在这里报出，不靠本次生成的记录
       //   证明余额链连续；② 任务区间内前几天没有交易时先补上，有交易的那天才能按上一日余额接着算。
       //   ③ 任务首日已有生成的记录而前一天缺记录时同样报断档（checkStartDate）。
       let carried = carryForward({ scope, request, journal, checkStartDate: true });
 
-      let detail = null;
+      // 要交付的明细：合并交付时一份；分渠道交付时每个有交易的渠道一份
+      let details = [];
       let transactions = null;
       if (prepared) {
         const generated = runtime.generateDetail({
           prepared,
           outputJournal: journal,
           outputRoot,
+          splitByChannel,
           onSingleDateFiltered: ({ droppedRowCount, templateIds, lines }) => {
             auditNotes.push(`旧日期明细已自动去除：${droppedRowCount} 行，模板编号：${templateIds}`);
             lines.forEach((line) => auditNotes.push(`去除旧日期明细 · ${line}`));
@@ -986,11 +1058,18 @@ function createStatementPipeline({
         }
         const otherWarnings = summarizeNonBlockingWarnings(generated.warnings);
         if (otherWarnings.length) notes.push(`导入提示：${otherWarnings.join('，')}`);
-        if (!generated.detail || !fsImpl.existsSync(generated.detail.filePath)) {
+        details = splitByChannel ? (generated.details || []) : [generated.detail].filter(Boolean);
+        if (!details.length || details.some((item) => !fsImpl.existsSync(item.filePath))) {
           throw new AutomationTaskError('AUTOMATION_DETAIL_MISSING', '明细账单没有生成');
         }
-        detail = generated.detail;
-        transactions = readDetailTransactions(detail.filePath);
+        details = details.map((item) => ({ ...item, transactions: readDetailTransactions(item.filePath) }));
+        // 分渠道交付：某个渠道只有收支为 0 的行时没有明细可交付，只出余额；全部渠道都没有交易时按下面的规则失败
+        if (splitByChannel && details.some((item) => item.transactions.length)) {
+          const empty = details.filter((item) => !item.transactions.length);
+          if (empty.length) notes.push(`没有交易、只交付余额（有余额记录时）的渠道：${empty.map((item) => mask(item.channel)).join('、')}`);
+          details = details.filter((item) => item.transactions.length);
+        }
+        transactions = details.length === 1 ? details[0].transactions : details.flatMap((item) => item.transactions);
         // 输入有文件、明细却没有一行：不当作成功交付
         if (!transactions.length) {
           throw new AutomationTaskError('AUTOMATION_DETAIL_EMPTY', '明细账单里没有可输出的交易行（收支都为空或 0 的行不写入明细）');
@@ -999,7 +1078,7 @@ function createStatementPipeline({
         if (Array.isArray(currencyCodes) && !currencyCodes.length) {
           throw new AutomationTaskError('AUTOMATION_CURRENCY_TABLE_MISSING', '未找到币种映射表，无法核对交易币种');
         }
-        assertDetailTransactions(transactions, { request, currencyCodes });
+        details.forEach((item) => assertDetailTransactions(item.transactions, { request, currencyCodes }));
 
         // 按生成后的余额重新结转（生成覆盖了有交易那几天的记录）
         const removedExisting = removeTaskCarryForwards({ scope, request, marksBefore: before.marks, journal, transactions });
@@ -1048,9 +1127,10 @@ function createStatementPipeline({
       // 银行余额账单里计为一致或首次补入的余额都要在交付的余额账单里：核对按整份余额文件找记录，交付按渠道归属取记录，
       //   同一份余额文件里属于范围外渠道的记录会被核对到、却不会交付——不能回“已核对”而产物里没有这个账号
       if (acceptedBalances.length) {
-        const delivered = new Set(balance.rows.map((row) => JSON.stringify([row.merchantId, row.currency, row.billDate])));
+        const deliveredKey = (bankName, item) => JSON.stringify([seedFileIdentity(bankName), item.merchantId, item.currency, item.billDate]);
+        const delivered = new Set(balance.rows.map((row) => deliveredKey(row.bankName, row)));
         const undelivered = acceptedBalances.filter((result) => (
-          !delivered.has(JSON.stringify([result.merchantId, result.currency, result.billDate]))
+          !delivered.has(deliveredKey(splitTemplateName(result.ownerName).bankName, result))
         ));
         if (undelivered.length) {
           throw new AutomationTaskError(
@@ -1093,44 +1173,46 @@ function createStatementPipeline({
       if (carried.hasLaterRecords) {
         notes.push('余额管理里已有晚于任务日期的余额记录，这些记录不会按本次结果重算，请人工核对');
       }
-      const dateRangeLabel = formatMissingRange(
-        balance.rows.reduce((min, row) => (row.billDate < min ? row.billDate : min), balance.rows[0].billDate),
-        balance.rows.reduce((max, row) => (row.billDate > max ? row.billDate : max), balance.rows[0].billDate)
-      );
-      const balanceBaseName = balance.ownerCount === 1 && scope.owners.length === 1
-        ? scope.owners[0].name
-        : String(balance.ownerCount);
-      const balanceFileName = runtime.sanitizeFileName(`${balanceBaseName}-BALANCE-${dateRangeLabel}.xlsx`);
-      const balanceFilePath = path.join(outputRoot, 'automation-balance', balanceFileName);
-      writeBalanceStatement({ rows: balance.rows, outputFilePath: balanceFilePath });
+      // 合并交付：一份余额账单，只有一个渠道时用渠道名，多个时用实际有余额的渠道数；分渠道交付：每个渠道一份
+      const balanceGroups = splitByChannel
+        ? balance.channels.map((channel) => ({ baseName: channel, channel, rows: balance.rows.filter((row) => row.channel === channel) }))
+        : [{
+          baseName: balance.channels.length === 1 && scope.owners.length === 1 ? balance.channels[0] : String(balance.channels.length),
+          rows: balance.rows
+        }];
+      const balanceOutputs = balanceGroups.map(({ baseName, channel, rows }) => {
+        const name = runtime.sanitizeFileName(`${baseName}-BALANCE-${dateRangeLabelOf(rows)}.xlsx`);
+        const sourcePath = path.join(outputRoot, 'automation-balance', name);
+        writeBalanceStatement({ rows, outputFilePath: sourcePath });
+        return { sourcePath, name, billType: OUTPUT_BILL_TYPES.balance, rows: rows.length, ...(channel ? { channel } : {}) };
+      });
 
       outputs = [];
-      if (detail) {
+      if (details.length) {
         const detailRows = transactions.length;
         const declaredRows = classified.detailFiles.reduce((total, file) => total + (Number.isInteger(file.rows) ? file.rows : 0), 0);
         if (declaredRows && declaredRows !== detailRows) {
           notes.push(`明细账单 ${detailRows} 行，request.json 声明的明细文件共 ${declaredRows} 行（零金额行、重复账单、拆分合并会使行数不同）`);
         }
-        outputs.push({
-          sourcePath: detail.filePath,
-          name: runtime.sanitizeFileName(detail.fileName),
+        details.forEach((item) => outputs.push({
+          sourcePath: item.filePath,
+          name: runtime.sanitizeFileName(item.fileName),
           billType: OUTPUT_BILL_TYPES.transaction,
-          rows: detailRows
-        });
+          rows: item.transactions.length,
+          ...(splitByChannel ? { channel: item.channel } : {})
+        }));
       }
-      outputs.push({
-        sourcePath: balanceFilePath,
-        name: balanceFileName,
-        billType: OUTPUT_BILL_TYPES.balance,
-        rows: balance.rows.length
-      });
+      balanceOutputs.forEach((item) => outputs.push(item));
+      if (splitByChannel) assertChannelOutputs({ details, transactions: transactions || [], balance, balanceOutputs });
       // 自检（A7）：份数
-      const expectedCount = request.billType === BILL_TYPES.D ? 1 : 2;
+      const expectedCount = splitByChannel
+        ? details.length + balance.channels.length
+        : (request.billType === BILL_TYPES.D ? 1 : 2);
       if (outputs.length !== expectedCount) {
         throw new AutomationTaskError('AUTOMATION_OUTPUT_COUNT', `产物份数应为 ${expectedCount}，实际为 ${outputs.length}`);
       }
       const carriedRows = balance.rows.filter((row) => row.carryForward).length;
-      notes.push(`余额账单 ${balance.rows.length} 行（其中自动结转 ${carriedRows} 行）`);
+      notes.push(`余额账单 ${splitByChannel ? `${balanceOutputs.length} 份共 ` : ''}${balance.rows.length} 行（其中自动结转 ${carriedRows} 行）`);
       // 本次任务写入的余额记录（任务结束时仍在、任务开始时没有的）：记下标记，供同一任务重新投递时撤回；
       //   其中覆盖了任务开始时已有记录的，另记下原记录，撤回时放回去
       const after = snapshotSeeds(scope);
@@ -1152,14 +1234,15 @@ function createStatementPipeline({
       if (transactions) {
         const firstTransactionDate = new Map();
         transactions.forEach((row) => {
-          const key = JSON.stringify([row.merchantId, row.currency]);
+          const key = JSON.stringify([row.fileIdentity || '', row.merchantId, row.currency]);
           if (!firstTransactionDate.has(key) || row.billDate < firstTransactionDate.get(key)) firstTransactionDate.set(key, row.billDate);
         });
         const untouched = new Set();
         after.byKey.forEach((records, key) => {
           const fileIdentity = JSON.parse(key)[0];
           records.forEach((record) => {
-            const accountKey = JSON.stringify([record.merchantId, record.currency]);
+            const accountKey = [fileIdentity, ''].map((identity) => JSON.stringify([identity, record.merchantId, record.currency]))
+              .find((item) => firstTransactionDate.has(item));
             const first = firstTransactionDate.get(accountKey);
             if (first && record.billDate > first && record.billDate <= request.endDate
               && before.marks.has(seedMarkOf(fileIdentity, record))) untouched.add(accountKey);

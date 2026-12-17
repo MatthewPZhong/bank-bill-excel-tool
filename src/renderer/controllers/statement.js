@@ -102,7 +102,7 @@ const BALANCE_CHECK_ALERT_LINE_LIMIT = 30;
 function hasAlertableErrorDetails(result) {
   const code = String(result && result.errorCode || '');
   return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-    || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+    || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
     && Array.isArray(result.detailLines)
     && result.detailLines.length > 0;
 }
@@ -266,7 +266,7 @@ function applyStatementModeSideEffects() {
 }
 
 // v3.2.18【导入模板】（spec：changes/v3.2.18/feat/template-import-naming/spec.md）：先选文件识别为新模板，
-// 再弹框输入银行渠道名、地区，模板名 = 银行渠道名-地区。名称类错误保留弹框改名重试；取消或弹框被关闭时丢弃待确认文件。
+// 再弹框选择银行渠道名、地区（v3.2.31 起取自账户管理），模板名 = 银行渠道名-地区。名称类错误保留弹框改名重试；取消或弹框被关闭时丢弃待确认文件。
 const TEMPLATE_IMPORT_NAME_ERROR_CODES = new Set(['TEMPLATE_IMPORT_NAME_INVALID', 'TEMPLATE_NAME_DUPLICATED', 'TEMPLATE_NAME_CHANNEL_CONFLICT']);
 
 async function handleImportTemplate() {
@@ -280,10 +280,12 @@ async function handleImportTemplate() {
 
   if (prepared.status !== 'ready') {
     if (live(version)) setStatus(prepared.message, 'error', { errorReportReady: Boolean(prepared.errorReportReady) });
+    // 账户管理还没有银行账户信息表：弹框提醒去导入
+    if (prepared.errorCode === 'TEMPLATE_NAME_ACCOUNT_BANKS_MISSING') openModal(() => createAlertDialog(prepared.message));
     return;
   }
 
-  const { importToken, sourceFileName } = prepared;
+  const { importToken, sourceFileName, bankOptions } = prepared;
   const discard = () => { Promise.resolve(api.templates.discardImport(importToken)).catch(reportError); };
   if (!live(version)) {
     discard();
@@ -291,6 +293,7 @@ async function handleImportTemplate() {
   }
   const opened = openModal(() => createTemplateImportNameDialog({
     sourceFileName,
+    bankOptions,
     onCancel: discard,
     async onSubmit({ bankName, region }) {
       const result = await api.templates.importTemplate({ importToken, bankName, region });

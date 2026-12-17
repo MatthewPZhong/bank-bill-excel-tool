@@ -1,43 +1,42 @@
 'use strict';
 
-// v3.2.18【导入模板】命名：选中的文件识别为新模板后，由用户输入「银行渠道名」「地区」，模板名 = 渠道名-地区。
-// spec：changes/v3.2.18/feat/template-import-naming/spec.md。本模块不读写数据库与文件，供 main.js 与测试共用。
+// v3.2.18【导入模板】命名：选中的文件识别为新模板后确定「银行渠道名」「地区」，模板名 = 渠道名-地区。
+// spec：changes/v3.2.18/feat/template-import-naming/spec.md。
+// v3.2.31：两项改为从「设置 → 账户管理」的银行账户信息表里选（「银行/通道简称」「开户地」），重命名普通模板、渠道同一口径
+//   （spec：changes/v3.2.31/feat/statement-account-table/spec.md）。本模块不读写数据库与文件，供 main.js 与测试共用。
 const crypto = require('node:crypto');
 
-const NAME_PART_PATTERN = /^[A-Za-z0-9 ]+$/;
 const PENDING_IMPORT_TTL_MS = 30 * 60 * 1000;
 
 function normalizeNamePart(value) {
   return String(value === null || value === undefined ? '' : value).trim().replace(/\s+/g, ' ');
 }
 
-// D1：只允许英文字母、数字和空格（首尾去空、连续空格并为一个），不能为空；保存时转大写。
-// 名称按「-」切出银行段与开户地，因此两段内都不能含「-」（由字符集保证）。
-function normalizeTemplateImportName({ bankName, region } = {}) {
-  const fields = [
-    { key: 'bankName', label: '银行渠道名', value: normalizeNamePart(bankName) },
-    { key: 'region', label: '地区', value: normalizeNamePart(region) }
-  ];
-  const empty = fields.filter((field) => !field.value).map((field) => field.label);
-  if (empty.length) {
-    return { ok: false, errorCode: 'TEMPLATE_IMPORT_NAME_INVALID', message: `请填写${empty.join('和')}` };
+const ACCOUNT_BANKS_MISSING_MESSAGE = '「设置 → 账户管理」里没有可选的银行渠道，请先点击【导入银行账户信息】导入清结算系统银行账户信息表';
+
+// bankOptions：账户表里可作名称的银行与地区 [{ bankName, locations }]。名称取账户表里的写法（不转大小写）；
+//   简称或开户地自身带「-」「/」的不在候选里（拼出的名称切不回两段，见 statement-account-source.js）。
+function normalizeTemplateImportName({ bankName, region } = {}, bankOptions = []) {
+  if (!bankOptions.length) {
+    return { ok: false, errorCode: 'TEMPLATE_NAME_ACCOUNT_BANKS_MISSING', message: ACCOUNT_BANKS_MISSING_MESSAGE };
   }
-  const invalid = fields.filter((field) => !NAME_PART_PATTERN.test(field.value)).map((field) => field.label);
-  if (invalid.length) {
+  const bankText = normalizeNamePart(bankName);
+  const regionText = normalizeNamePart(region);
+  const empty = [[bankText, '银行渠道名'], [regionText, '地区']].filter(([value]) => !value).map(([, label]) => label);
+  if (empty.length) {
+    return { ok: false, errorCode: 'TEMPLATE_IMPORT_NAME_INVALID', message: `请选择${empty.join('和')}` };
+  }
+  const sameText = (left, right) => nameKey(normalizeNamePart(left)) === nameKey(right);
+  const bank = bankOptions.find((option) => sameText(option.bankName, bankText));
+  const location = bank && bank.locations.find((item) => sameText(item, regionText));
+  if (!location) {
     return {
       ok: false,
       errorCode: 'TEMPLATE_IMPORT_NAME_INVALID',
-      message: `${invalid.join('、')}只能输入英文字母、数字和空格`
+      message: `银行账户信息表里没有「${bankText}-${regionText}」，请重新选择银行渠道名和地区`
     };
   }
-  const normalizedBankName = fields[0].value.toUpperCase();
-  const normalizedRegion = fields[1].value.toUpperCase();
-  return {
-    ok: true,
-    bankName: normalizedBankName,
-    region: normalizedRegion,
-    templateName: `${normalizedBankName}-${normalizedRegion}`
-  };
+  return { ok: true, bankName: bank.bankName, region: location, templateName: `${bank.bankName}-${location}` };
 }
 
 function nameKey(value) {
@@ -115,6 +114,7 @@ function createPendingTemplateImportStore({ now = () => Date.now(), createToken 
 }
 
 module.exports = {
+  ACCOUNT_BANKS_MISSING_MESSAGE,
   createPendingTemplateImportStore,
   findTemplateImportNameConflict,
   normalizeTemplateImportName

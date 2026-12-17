@@ -218,6 +218,7 @@ function createExchangeIo({ fsImpl = fs } = {}) {
         name,
         billType: output.billType,
         rows: output.rows,
+        ...(output.channel ? { channel: output.channel } : {}),
         bytes: content.length,
         sha256: createHash('sha256').update(content).digest('hex')
       };

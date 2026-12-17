@@ -12,6 +12,7 @@ const { randomUUID } = require('node:crypto');
 const { LEDGER_UNREADABLE_CODE } = require('./task-ledger');
 const {
   AutomationTaskError,
+  DELIVERY_MODES,
   buildDeliveryFingerprint,
   buildErrorResult,
   buildOkResult,
@@ -31,6 +32,8 @@ function createJobRunner({
   log,
   getStagingRoot,
   getRuleVersion,
+  // 交付方式（「单批次多渠道分开导出明细/余额账单」是否勾选）；每个任务开始时读取一次
+  getDeliveryMode = () => DELIVERY_MODES.merged,
   writeErrorReport = null,
   reportSystemError = null,
   fsImpl = fs
@@ -308,6 +311,8 @@ function createJobRunner({
     }
 
     const context = taskLogContext(folderName, request);
+    const deliveryMode = getDeliveryMode();
+    const splitByChannel = deliveryMode === DELIVERY_MODES.byChannel;
     const stagingDirectory = path.join(getStagingRoot(), `${Date.now()}-${randomUUID()}`);
     let fingerprint = '';
     try {
@@ -333,6 +338,7 @@ function createJobRunner({
         entry,
         readyMtimeMs,
         fingerprint,
+        deliveryMode,
         outputsIntact: Boolean(entry) && exchangeIo.outputsIntact(root, folderName, entry.outputs)
       });
       if (decision === 'reissue') return reissueResult({ root, folderName, key, entry, readyMtimeMs, context });
@@ -356,12 +362,14 @@ function createJobRunner({
         // 覆盖过原记录的那些记录的标记（只有哈希）：撤回时据此确认原记录的备份齐全
         seedRestoreMarks: (Array.isArray(seedRestores) ? seedRestores : []).map((item) => item.afterMark),
         resultMessage: resultMessage || '',
+        ...(splitByChannel ? { deliveryMode } : {}),
         resultPending
       });
       const { notes, seedMarks, seedRestores, resultMessage } = await pipeline.runTask({
         request,
         stagedFiles,
         stagingDirectory,
+        splitByChannel,
         // 同一任务上一次成功投递写入的余额记录的标记与被覆盖的原记录：内容不同的重新投递据此先撤回再重新生成
         previousSeedMarks: entry && Array.isArray(entry.seedMarks) ? entry.seedMarks : [],
         previousSeedRestores,
@@ -416,7 +424,7 @@ function createJobRunner({
         ...context,
         level: resultPending ? 'warning' : 'info',
         event: resultPending ? '已生成，回执待补写' : '交付',
-        details: delivered.map((file) => `${file.billType} ${file.rows} 行`)
+        details: delivered.map((file) => `${file.channel ? `${file.channel} ` : ''}${file.billType} ${file.rows} 行`)
       });
       return { status: 'ok' };
     } catch (error) {

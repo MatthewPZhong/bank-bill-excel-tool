@@ -102,7 +102,11 @@ function buildTemplateSummaryFromRow(row) {
   let bigAccountSummary = '未设置';
   let bigAccountMode = 'unset';
 
-  if (merchantIdMappedField === MERCHANT_ID_CURRENCY_ONLY_MARKER) {
+  if (merchantIdMappedField === `${FIXED_FIELD_VALUE_PREFIX}${MERCHANT_ID_MULTI_ACCOUNT_MARKER}`) {
+    // v3.2.31：大账号取自「设置 → 账户管理」的银行账户信息表，不看模板里原来维护的列表
+    bigAccountSummary = '取银行账户信息表';
+    bigAccountMode = 'account-table';
+  } else if (merchantIdMappedField === MERCHANT_ID_CURRENCY_ONLY_MARKER) {
     // v3.2.16：按币种取大账号；大账号来自 template_currency_big_accounts，不计入 bigAccountCount
     const currencyBigAccountCount = Number(row.currencyBigAccountCount || 0);
     bigAccountSummary = currencyBigAccountCount > 0 ? `按币种（${currencyBigAccountCount}个大账号）` : '未设置';
@@ -144,6 +148,8 @@ function buildTemplateSummaryFromRow(row) {
     // v3.2.15：所属渠道（取代主/子模板标记）；不属于任何渠道时为 null
     channelId: row.channelId ? Number(row.channelId) : null,
     channelName: row.channelId ? normalizeText(row.channelName) : '',
+    // v3.2.31：「不同地区共用该模板」的地区（子模板取所属渠道的）；未勾选为 []
+    sharedLocations: parseJsonArray(row.sharedLocationsJson).map((value) => normalizeText(value)).filter((value) => value !== ''),
     // v3.2.24：模板类型；不属于渠道的模板一律是明细账单
     templateType: row.channelId ? normalizeTemplateType(row.templateType) : TEMPLATE_TYPES.detail,
     // v3.2.27：明细+余额账单模板「Balance（余额校验）」取的列（其他类型为空串）

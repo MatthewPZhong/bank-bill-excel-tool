@@ -110,7 +110,8 @@ function differenceOf(leftValues, rightValues) {
 // 按 账号 + 币种 + 日期 汇总一侧的行。
 //   exportedOnly（明细侧）：只算会导出的行（收入、支出恰有一个不为 0），与写出的明细账单同一口径；
 //   银行侧算全部行，笔数只数收入、支出不都为 0 的行。
-function summarizeRows(rows, { exportedOnly }) {
+//   excludeAccount（可选，v3.2.31）：银行文件含多个地区的账户、本次按地区分组核对时，跳过归别的组核对的账户。
+function summarizeRows(rows, { exportedOnly, excludeAccount = null }) {
   const list = Array.isArray(rows) ? rows : [];
   const indexes = fieldIndexes(list[0]);
   const merchantIndex = indexes.get('MerchantId');
@@ -131,8 +132,11 @@ function summarizeRows(rows, { exportedOnly }) {
   let rowsWithoutDate = 0;
   // 只有余额、没有发生额，又归不到账户或日期的行：其中的余额没有参与比对
   let balanceRowsUnattributed = 0;
+  // 账号、币种齐全，只缺日期：按地区分组核对时已定位到本地区，由本地区报告
+  let balanceRowsWithoutDate = 0;
   // 有发生额、有账号却没有币种的行：核对按 账号 + 币种 + 日期，缺币种时不同币种的金额会混在一起相互抵消
   let rowsWithoutCurrency = 0;
+  const excluded = new Map();
 
   for (let rowIndex = 1; rowIndex < list.length; rowIndex += 1) {
     const row = list[rowIndex];
@@ -169,10 +173,15 @@ function summarizeRows(rows, { exportedOnly }) {
       else if (hasBalance) balanceRowsUnattributed += 1;
       continue;
     }
+    if (excludeAccount) {
+      const accountKey = accountKeyOf(merchantId, currency);
+      if (!excluded.has(accountKey)) excluded.set(accountKey, Boolean(excludeAccount(merchantId, currency)));
+      if (excluded.get(accountKey)) continue;
+    }
     const dateLabel = dateLabelOf(cell(row, dateIndex));
     if (!dateLabel) {
       if (hasAmount) rowsWithoutDate += 1;
-      else if (hasBalance) balanceRowsUnattributed += 1;
+      else if (hasBalance) balanceRowsWithoutDate += 1;
       continue;
     }
 
@@ -210,7 +219,7 @@ function summarizeRows(rows, { exportedOnly }) {
     }
   }
 
-  return { accounts, rowsWithoutAccount, rowsWithUnmappedCurrency, rowsWithoutDate, balanceRowsUnattributed, rowsWithoutCurrency };
+  return { accounts, rowsWithoutAccount, rowsWithUnmappedCurrency, rowsWithoutDate, balanceRowsUnattributed, balanceRowsWithoutDate, rowsWithoutCurrency };
 }
 
 function emptyDay() {
@@ -272,12 +281,15 @@ function countRows(rowsByCurrency) {
 function runDualTemplateCheck({
   bankRows, detailRows, balanceDetailRows = null, balanceSeeds = null, balanceAdjustments = [],
   // 银行文件有内容没有读取时为 true：找不到相等的余额时记未比，不判余额不一致
-  bankBalancesIncomplete = false
+  bankBalancesIncomplete = false,
+  excludeBankAccount = null,
+  // 同一批按地区分组核对时，归不到账户、日期的银行行只由其中一组报告，别的组传 false
+  reportsUnattributed = true
 } = {}) {
-  const bank = summarizeRows(bankRows, { exportedOnly: false });
+  const bank = summarizeRows(bankRows, { exportedOnly: false, excludeAccount: excludeBankAccount });
   const detail = summarizeRows(detailRows, { exportedOnly: true });
   // 有只记余额却归不到账户或日期的行：相等的余额可能就在其中，找不到相等的余额时记未比
-  const balancesIncomplete = Boolean(bankBalancesIncomplete) || bank.balanceRowsUnattributed > 0;
+  const balancesIncomplete = Boolean(bankBalancesIncomplete) || bank.balanceRowsUnattributed + bank.balanceRowsWithoutDate > 0;
   const checkBalances = Array.isArray(balanceSeeds);
   const seedIndex = checkBalances ? indexSeeds(balanceSeeds) : null;
   // 只比本次生成的余额：账户这一天须在本次用来生成余额的明细里（余额管理里别的日子、别的账户的历史记录不拿来比）。
@@ -366,14 +378,14 @@ function runDualTemplateCheck({
   return {
     items,
     uncheckedDetailAccounts,
-    bankRowsWithoutAccount: countRows(bank.rowsWithoutAccount),
-    bankRowsWithUnmappedCurrency: countRows(bank.rowsWithUnmappedCurrency),
+    bankRowsWithoutAccount: reportsUnattributed ? countRows(bank.rowsWithoutAccount) : [],
+    bankRowsWithUnmappedCurrency: reportsUnattributed ? countRows(bank.rowsWithUnmappedCurrency) : [],
     bankRowsWithoutDate: bank.rowsWithoutDate,
     // 会写进明细、却归不到账户或日期的行：没有参与核对
     detailRowsWithoutAccount: total(detail.rowsWithoutAccount) + total(detail.rowsWithUnmappedCurrency),
     detailRowsWithoutDate: detail.rowsWithoutDate,
-    bankBalanceRowsUnattributed: bank.balanceRowsUnattributed,
-    bankRowsWithoutCurrency: bank.rowsWithoutCurrency,
+    bankBalanceRowsUnattributed: (reportsUnattributed ? bank.balanceRowsUnattributed : 0) + bank.balanceRowsWithoutDate,
+    bankRowsWithoutCurrency: reportsUnattributed ? bank.rowsWithoutCurrency : 0,
     detailRowsWithoutCurrency: detail.rowsWithoutCurrency,
     balanceChecked: checkBalances,
     summary: {

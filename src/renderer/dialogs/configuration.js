@@ -25,7 +25,7 @@
     // v3.2.30（spec：changes/v3.2.30/fix/big-account-exact-match/spec.md §4.2）：「个性化映射设置 → 采用双向子串识别账户号」的 Tips
     const BIDIRECTIONAL_ACCOUNT_MATCH_TIPS = '提取大账号时，默认只认与大账号或账户映射里的网银账单账户号完全相同的单元格。账单里账号与其他文字写在同一格、带分隔符或写不全（只显示尾号、存成数字丢了前导 0）时勾选：完全相同的仍优先，找不到时改为单元格与账号互相包含即算识别到，可能把交易笔数等短数字误认成账号，提取后请逐个核对。';
     // 「个性化映射设置 → 币种取自账单内容」的 Tips（spec changes/v3.2.31/feat/statement-filename-account-row-currency/spec.md §3.1）
-    const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「自己输入」、一份原始账单里有多个币种时勾选：大账号（手动选择或按文件名识别）只决定账户号，币种取原始账单每一行的币种。每行币种须在该大账号维护的币种里，否则不生成账单。Currency 须映射到原始账单的币种列。';
+    const ROW_CURRENCY_FROM_CONTENT_TIPS = 'MerchantId 为「取清结算系统银行账户信息表」、一份原始账单里有多个币种时勾选：文件名识别或手动选择只决定账户号，币种取原始账单每一行的币种，再按账户号 + 币种找清结算系统银行账号（账户映射里可以按币种分别维护）。有交易找不到账号时不生成账单。Currency 须映射到原始账单的币种列。';
     const TEMPLATE_DATE_FORMAT_OPTIONS = [
       { value: 'DMY', label: '日在前（dd/mm/yyyy）' },
       { value: 'MDY', label: '月在前（mm/dd/yyyy）' }
@@ -2319,83 +2319,149 @@
       });
     }
 
-    function createTemplateRenameDialog(template) {
-      const { setStatus, applyStatementResult, applyManualBalancePromptStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
+    // v3.2.31：银行渠道名、地区下拉，选项取自「设置 → 账户管理」的银行账户信息表（[{ bankName, locations }]），地区随银行联动
+    function createBankRegionPicker(bankSelect, regionSelect) {
+      const keyOf = (value) => String(value || '').normalize('NFC').trim().toLowerCase();
+      let options = [];
+      const fill = (select, values, selected) => {
+        select.replaceChildren(new Option('', ''), ...values.map((value) => new Option(value, value)));
+        select.value = values.find((value) => keyOf(value) === keyOf(selected)) || '';
+      };
+      const syncRegions = (selected = '') => {
+        const bank = options.find((option) => option.bankName === bankSelect.value);
+        const locations = bank ? bank.locations : [];
+        fill(regionSelect, locations, locations.length === 1 ? locations[0] : selected);
+      };
+      bankSelect.addEventListener('change', () => syncRegions());
+      return {
+        // name：当前名称（银行渠道名-地区），账户表里有时预先选中
+        setOptions(bankOptions, name = '') {
+          options = Array.isArray(bankOptions) ? bankOptions : [];
+          const [bankName = '', region = ''] = String(name).split('-');
+          fill(bankSelect, options.map((option) => option.bankName), bankName);
+          syncRegions(region);
+        },
+        missingLabels: () => [[bankSelect, '银行渠道名'], [regionSelect, '地区']]
+          .filter(([select]) => !select.value).map(([, label]) => label),
+        value: () => ({ bankName: bankSelect.value, region: regionSelect.value })
+      };
+    }
+
+    // 重命名模板 / 渠道。v3.2.31：普通模板与渠道按账户表选银行渠道名、地区；渠道的子模板不决定输出名称，仍输入文字。
+    function createOutputRenameDialog({ title, tips, currentLabel, textLabel = '', currentName, currentDisplayName, managerOptions, rename, failureMessage }) {
+      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
-      dialog.className = 'modal-card manual-balance-card';
+      dialog.className = 'modal-card manual-balance-card output-rename-card';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">重命名模板</div>
+          <div class="dialog-title">${title}${tips ? titleTipsHtml(tips) : ''}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="manual-balance-form">
           <label class="manual-balance-row">
-            <span class="manual-balance-label">当前模板名称</span>
-            <input class="mapping-text-input manual-balance-input" type="text" value="${escapeHtml(template.name)}" disabled />
+            <span class="manual-balance-label">${currentLabel}</span>
+            <input class="mapping-text-input manual-balance-input" type="text" value="${escapeHtml(currentDisplayName)}" disabled />
+          </label>
+          ${textLabel ? `<label class="manual-balance-row">
+            <span class="manual-balance-label">${textLabel}</span>
+            <input class="mapping-text-input manual-balance-input rename-template-input" type="text" spellcheck="false" value="${escapeHtml(currentName)}" />
+          </label>` : `<label class="manual-balance-row">
+            <span class="manual-balance-label">新银行渠道名</span>
+            <select class="mapping-select manual-balance-input" data-field="bankName" disabled></select>
           </label>
           <label class="manual-balance-row">
-            <span class="manual-balance-label">新模板名称</span>
-            <input class="mapping-text-input manual-balance-input rename-template-input" type="text" spellcheck="false" value="${escapeHtml(template.name)}" />
-          </label>
+            <span class="manual-balance-label">新地区</span>
+            <select class="mapping-select manual-balance-input" data-field="region" disabled></select>
+          </label>`}
         </div>
         <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="done">完成</button>
+          <button class="primary-btn small" type="button" data-action="done"${textLabel ? '' : ' disabled'}>保存</button>
+          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
         </div>
       `;
 
-      const input = dialog.querySelector('.rename-template-input');
+      const textInput = dialog.querySelector('.rename-template-input');
+      const selects = Array.from(dialog.querySelectorAll('select'));
+      const saveButton = dialog.querySelector('[data-action="done"]');
+      const picker = textLabel ? null : createBankRegionPicker(...selects);
       const writeScope = createDialogWriteScope(overlay, dialog);
-      const managerOptions = { expandChannelId: template.channelId || null };
-      dialog.querySelector('.icon-close').addEventListener('click', () => {
-        replaceModal(overlay, () => createTemplateManagerDialog(managerOptions));
-      });
-      dialog.querySelector('[data-action="done"]').addEventListener('click', async () => {
+      const back = () => replaceModal(overlay, () => createTemplateManagerDialog(managerOptions));
+      dialog.querySelector('.icon-close').addEventListener('click', back);
+      dialog.querySelector('[data-action="cancel"]').addEventListener('click', back);
+
+      async function loadBankOptions(handle) {
+        let result;
+        try {
+          result = await api.statementChannels.listAccountBanks();
+        } catch (error) {
+          result = { status: 'error', message: error.message || '读取银行账户信息表失败' };
+        }
+        if (!handle.isOpen()) return;
+        if (result.status !== 'success' || !result.bankOptions.length) {
+          pushAlert(overlay, () => createAlertDialog(escapeHtml(result.message), { onConfirm: null }));
+          return;
+        }
+        picker.setOptions(result.bankOptions, currentName);
+        [...selects, saveButton].forEach((element) => { element.disabled = false; });
+      }
+      if (picker) registerModal(overlay, { onMount: (handle) => { loadBankOptions(handle); } });
+
+      saveButton.addEventListener('click', async () => {
+        const missing = picker ? picker.missingLabels() : [];
+        if (missing.length) {
+          pushAlert(overlay, () => createAlertDialog(`请选择${missing.join('和')}`, { onConfirm: null }));
+          return;
+        }
         const handle = writeScope.begin();
         if (!handle) return;
         let result;
         try {
-          result = await api.templates.rename({ templateId: template.id, name: input.value });
+          result = await rename(picker ? picker.value() : { name: textInput.value });
           setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
             errorReportReady: Boolean(result.errorReportReady)
           });
           if (result.status === 'success') await refreshTemplates();
         } catch (error) {
-          result = { status: 'error', message: error.message || '重命名模板失败' };
+          result = { status: 'error', message: error.message || failureMessage };
           setStatus(result.message, 'error');
         } finally { writeScope.finish(handle); }
         if (!writeScope.isCurrent(handle)) return;
         if (result.status === 'success') replaceModal(handle, () => createTemplateManagerDialog(managerOptions));
-        else pushAlert(overlay, () => createAlertDialog(result.message));
+        else pushAlert(overlay, () => createAlertDialog(escapeHtml(result.message)));
       });
 
       overlay.appendChild(dialog);
       return overlay;
     }
 
-    // v3.2.18【导入模板】命名（spec：changes/v3.2.18/feat/template-import-naming/spec.md）：
-    //   选中的文件识别为新模板后输入银行渠道名、地区，模板名 = 银行渠道名-地区。输入时只保留英文字母、数字和空格
-    //   （输入法组合结束后再过滤）；转大写、重名判断以 Main 为准。onSubmit 返回 { close, message }，
-    //   close 为 false 时弹框保留并提示，供改名重试。弹框以任何方式关闭且未成功提交时调用 onCancel。
-    const TEMPLATE_IMPORT_NAME_DISALLOWED = /[^A-Za-z0-9 ]+/g;
+    const RENAME_IDENTITY_TIPS = '名称取自「设置 → 账户管理」的银行账户信息表（银行/通道简称、开户地）。改名后，Channel 列、余额账单的银行名称与所在地、导出文件名随之改变；换了银行渠道名时，余额种子与余额附加值改按新名称读取，原来的余额不会跟着搬过去。';
 
-    function sanitizeTemplateImportNameInput(input) {
-      const value = input.value;
-      const next = value.replace(TEMPLATE_IMPORT_NAME_DISALLOWED, '');
-      if (next === value) return;
-      const caret = typeof input.selectionStart === 'number' ? input.selectionStart : value.length;
-      const keptBeforeCaret = value.slice(0, caret).replace(TEMPLATE_IMPORT_NAME_DISALLOWED, '').length;
-      input.value = next;
-      input.setSelectionRange(keptBeforeCaret, keptBeforeCaret);
+    function createTemplateRenameDialog(template) {
+      return createOutputRenameDialog({
+        title: '重命名模板',
+        tips: template.channelId ? '' : RENAME_IDENTITY_TIPS,
+        currentLabel: '当前模板名称',
+        textLabel: template.channelId ? '新模板名称' : '',
+        currentName: template.name,
+        currentDisplayName: template.displayName || template.name,
+        managerOptions: { expandChannelId: template.channelId || null },
+        rename: (value) => api.templates.rename({ templateId: template.id, ...value }),
+        failureMessage: '重命名模板失败'
+      });
     }
 
-    function createTemplateImportNameDialog({ sourceFileName = '', onSubmit, onCancel } = {}) {
+    // v3.2.18【导入模板】命名（spec：changes/v3.2.18/feat/template-import-naming/spec.md）：
+    //   选中的文件识别为新模板后选择银行渠道名、地区（v3.2.31 起取自账户管理的银行账户信息表），模板名 = 银行渠道名-地区。
+    //   重名判断以 Main 为准。onSubmit 返回 { close, message }，close 为 false 时弹框保留并提示，供改名重试。
+    //   弹框以任何方式关闭且未成功提交时调用 onCancel。
+    function createTemplateImportNameDialog({ sourceFileName = '', bankOptions = [], onSubmit, onCancel } = {}) {
       const overlay = createOverlay();
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manual-balance-card template-import-name-card';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">导入模板${titleTipsHtml('模板名为「银行渠道名-地区」。只能输入英文字母、数字和空格，小写字母保存时自动转为大写。同一渠道的另一种格式，请在模板管理的渠道行点【导入子模板】。')}</div>
+          <div class="dialog-title">导入模板${titleTipsHtml('模板名为「银行渠道名-地区」，选项取自「设置 → 账户管理」的银行账户信息表（银行/通道简称、开户地）。没有要找的银行时，请先在账户管理里【导入银行账户信息】。同一渠道的另一种格式，请在模板管理的渠道行点【导入子模板】。')}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="manual-balance-form">
@@ -2405,11 +2471,11 @@
           </label>
           <label class="manual-balance-row">
             <span class="manual-balance-label">银行渠道名</span>
-            <input class="mapping-text-input manual-balance-input" type="text" data-field="bankName" spellcheck="false" autocomplete="off" maxlength="60" />
+            <select class="mapping-select manual-balance-input" data-field="bankName"></select>
           </label>
           <label class="manual-balance-row">
             <span class="manual-balance-label">地区</span>
-            <input class="mapping-text-input manual-balance-input" type="text" data-field="region" spellcheck="false" autocomplete="off" maxlength="60" />
+            <select class="mapping-select manual-balance-input" data-field="region"></select>
           </label>
         </div>
         <div class="dialog-actions right">
@@ -2418,34 +2484,23 @@
         </div>
       `;
 
-      const bankInput = dialog.querySelector('[data-field="bankName"]');
-      const regionInput = dialog.querySelector('[data-field="region"]');
+      const bankSelect = dialog.querySelector('[data-field="bankName"]');
+      const picker = createBankRegionPicker(bankSelect, dialog.querySelector('[data-field="region"]'));
+      picker.setOptions(bankOptions);
       const writeScope = createDialogWriteScope(overlay, dialog);
       let submitted = false;
 
-      [bankInput, regionInput].forEach((input) => {
-        input.addEventListener('input', (event) => {
-          if (!event.isComposing) sanitizeTemplateImportNameInput(input);
-        });
-        input.addEventListener('compositionend', () => sanitizeTemplateImportNameInput(input));
-        input.addEventListener('keydown', (event) => {
-          if (event.key === 'Enter' && !event.isComposing) submit();
-        });
-      });
-
       async function submit() {
-        const missing = [[bankInput, '银行渠道名'], [regionInput, '地区']]
-          .filter(([input]) => !input.value.trim())
-          .map(([, label]) => label);
+        const missing = picker.missingLabels();
         if (missing.length) {
-          pushAlert(overlay, () => createAlertDialog(escapeHtml(`请填写${missing.join('和')}`), { onConfirm: null }));
+          pushAlert(overlay, () => createAlertDialog(`请选择${missing.join('和')}`, { onConfirm: null }));
           return;
         }
         const handle = writeScope.begin();
         if (!handle) return;
         let outcome;
         try {
-          outcome = await onSubmit({ bankName: bankInput.value, region: regionInput.value });
+          outcome = await onSubmit(picker.value());
         } catch (error) {
           outcome = { close: false, message: (error && error.message) || '导入模板失败' };
         } finally { writeScope.finish(handle); }
@@ -2463,7 +2518,7 @@
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', cancel);
       dialog.querySelector('[data-action="confirm"]').addEventListener('click', submit);
       registerModal(overlay, {
-        onMount: () => { bankInput.focus(); },
+        onMount: () => { bankSelect.focus(); },
         onDispose: () => {
           if (!submitted && typeof onCancel === 'function') onCancel();
         }
@@ -2475,57 +2530,16 @@
 
     // v3.2.15（§4.6、A6）：渠道重命名；渠道名决定输出身份，改名后按新名称的银行段读取种子与余额调整。
     function createChannelRenameDialog(channel) {
-      const { setStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
-      const overlay = createOverlay();
-      const dialog = document.createElement('div');
-      dialog.className = 'modal-card manual-balance-card';
-      dialog.innerHTML = `
-        <div class="dialog-header">
-          <div class="dialog-title">重命名渠道${titleTipsHtml('渠道下子模板的账单按渠道名输出。改名后，Channel 列、余额账单的银行名称与所在地、导出文件名随之改变，余额种子与余额附加值改按新名称的银行段读取。已有子模板不会随之改名。')}</div>
-          <button class="icon-close" type="button">×</button>
-        </div>
-        <div class="manual-balance-form">
-          <label class="manual-balance-row">
-            <span class="manual-balance-label">当前渠道名称</span>
-            <input class="mapping-text-input manual-balance-input" type="text" value="${escapeHtml(channel.name)}" disabled />
-          </label>
-          <label class="manual-balance-row">
-            <span class="manual-balance-label">新渠道名称</span>
-            <input class="mapping-text-input manual-balance-input rename-channel-input" type="text" spellcheck="false" value="${escapeHtml(channel.name)}" />
-          </label>
-        </div>
-        <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="done">完成</button>
-        </div>
-      `;
-
-      const input = dialog.querySelector('.rename-channel-input');
-      const writeScope = createDialogWriteScope(overlay, dialog);
-      const managerOptions = { expandChannelId: channel.id };
-      dialog.querySelector('.icon-close').addEventListener('click', () => {
-        replaceModal(overlay, () => createTemplateManagerDialog(managerOptions));
+      return createOutputRenameDialog({
+        title: '重命名渠道',
+        tips: `渠道下子模板的账单按渠道名输出，已有子模板不会随之改名。${RENAME_IDENTITY_TIPS}`,
+        currentLabel: '当前渠道名称',
+        currentName: channel.name,
+        currentDisplayName: channel.displayName || channel.name,
+        managerOptions: { expandChannelId: channel.id },
+        rename: (value) => api.statementChannels.rename({ channelId: channel.id, ...value }),
+        failureMessage: '重命名渠道失败'
       });
-      dialog.querySelector('[data-action="done"]').addEventListener('click', async () => {
-        const handle = writeScope.begin();
-        if (!handle) return;
-        let result;
-        try {
-          result = await api.statementChannels.rename({ channelId: channel.id, name: input.value });
-          setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
-            errorReportReady: Boolean(result.errorReportReady)
-          });
-          if (result.status === 'success') await refreshTemplates();
-        } catch (error) {
-          result = { status: 'error', message: error.message || '重命名渠道失败' };
-          setStatus(result.message, 'error');
-        } finally { writeScope.finish(handle); }
-        if (!writeScope.isCurrent(handle)) return;
-        if (result.status === 'success') replaceModal(handle, () => createTemplateManagerDialog(managerOptions));
-        else pushAlert(overlay, () => createAlertDialog(result.message));
-      });
-
-      overlay.appendChild(dialog);
-      return overlay;
     }
 
     // ==================== v3.2.19 原始账单预处理「重复账单过滤」：重复账单提醒 ====================
@@ -2542,7 +2556,8 @@
     function statementErrorDetailsAlerted(result) {
       const code = String(result && result.errorCode || '');
       return (code.startsWith('CURRENCY_BIG_ACCOUNT_') || code === 'CHANNEL_BALANCE_MODE_MISMATCH' || code === 'CHANNEL_BALANCE_ROWS_INCOMPLETE'
-        || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
+        || code === 'ROW_CURRENCY_NOT_MAINTAINED' || code === 'STATEMENT_ACCOUNT_TABLE_UNAVAILABLE'
+        || code === 'ROW_CURRENCY_FROM_CONTENT_MIXED_SELECTION')
         && Array.isArray(result.detailLines)
         && result.detailLines.length > 0;
     }
@@ -2875,7 +2890,7 @@
           const locations = accounts.map((account) => (
             `文件 ${Number(account.fileOrdinal) + 1}：${escapeHtml(account.fileName)}，分段 ${Number(account.blockOrdinal) + 1}（定位行 ${Number(account.sourceRowNumber)}）`
           )).join('<br/>');
-          return `大账号「${escapeHtml(merchantId)}」未维护，请先维护后重新导入。<br/>${locations}`;
+          return `大账号「${escapeHtml(merchantId)}」不在账户管理的可用账户里，请在 设置 → 账户管理 更新银行账户信息后重新导入。<br/>${locations}`;
         }).join('<br/><br/>');
         const message = (cancellationError ? `取消失败：${escapeHtml(cancellationError)}。请重试取消。<br/><br/>` : '')
           + `点击【${cancellationError ? '重试取消' : '确认'}】后将结束本次整批导入。<br/><br/>${lines || escapeHtml(result.message)}`;
@@ -2907,7 +2922,7 @@
           selectionClosed = true;
           if (modalBridge.host.getHandle(progressOverlay)?.isOpen()) {
             closeModal(overlay, { status: 'submitted', value: cancelled });
-            setStatus('本次整批导入已终止：存在未维护大账号，请维护后重新导入。', 'error');
+            setStatus('本次整批导入已终止：有大账号不在账户管理的可用账户里，请更新银行账户信息后重新导入。', 'error');
           }
         } catch (error) {
           if (modalBridge.host.getHandle(progressOverlay)?.isOpen()) {
@@ -3083,7 +3098,7 @@
       function renderOrderList() {
         orderListContainer.innerHTML = '';
         if (!expandedOptions.length) {
-          orderListContainer.innerHTML = '<div class="big-account-order-empty">暂无可选大账号，请先在映射管理中维护大账号</div>';
+          orderListContainer.innerHTML = '<div class="big-account-order-empty">暂无可选大账号，请先在 设置 → 账户管理 导入银行账户信息</div>';
           return;
         }
         expandedOptions.forEach((option, index) => {
@@ -4572,7 +4587,7 @@
         }
         const namePrefix = isChild ? '<span class="child-indent">\u00A0\u00A0└ </span>' : '';
         row.innerHTML = `
-          <td>${namePrefix}${escapeHtml(template.name)}</td>
+          <td>${namePrefix}${escapeHtml(template.displayName || template.name)}</td>
           <td class="manager-template-type-cell" data-template-type="${templateTypeValue}">${templateTypeLabel}</td>
           <td class="manager-action-cell">
             <div class="manager-row-actions template-manager-row-actions">
@@ -4685,7 +4700,7 @@
         row.className = 'template-channel-row';
         row.dataset.channelId = String(channel.id);
         row.innerHTML = `
-          <td>${escapeHtml(channel.name)}</td>
+          <td>${escapeHtml(channel.displayName || channel.name)}</td>
           <td class="manager-template-type-cell"></td>
           <td class="manager-action-cell">
             <div class="manager-row-actions template-manager-row-actions">
@@ -4720,7 +4735,11 @@
           pushModal(manager, () => {
             let writeScope;
             const confirmation = createConfirmDialog({
-              message: `确认删除渠道「${channel.name}」？删除后渠道下的 ${children.length} 个子模板恢复为普通模板，子模板及其映射不会删除，渠道的账户映射会复制给每个子模板。`,
+              message: `确认删除渠道「${channel.name}」？删除后渠道下的 ${children.length} 个子模板恢复为普通模板，子模板及其映射不会删除，渠道的账户映射会复制给每个子模板。`
+                + (channel.sharedLocations?.length
+                  ? (children.length === 1
+                    ? `渠道共用的地区（${channel.sharedLocations.join('、')}）在子模板「${children[0].name}」的名称是「银行渠道名-地区」时随它保留，否则须重新勾选。`
+                    : `渠道共用的地区（${channel.sharedLocations.join('、')}）不会保留，这些地区的账单须重新勾选「不同地区共用该模板」后再制作。`) : ''),
               confirmText: '确认删除', cancelText: '否',
               onConfirm: async () => {
                 const handle = writeScope.begin();
@@ -4860,8 +4879,8 @@
           className: 'template-channel-row',
           checkbox,
           nameHtml: children.length
-            ? `<button type="button" class="template-toggle-btn template-bundle-export-toggle" aria-expanded="false"></button>${escapeHtml(channel.name)}`
-            : `<span class="template-toggle-btn"></span>${escapeHtml(channel.name)}`
+            ? `<button type="button" class="template-toggle-btn template-bundle-export-toggle" aria-expanded="false"></button>${escapeHtml(channel.displayName || channel.name)}`
+            : `<span class="template-toggle-btn"></span>${escapeHtml(channel.displayName || channel.name)}`
         });
         const toggleBtn = row.querySelector('.template-toggle-btn');
         const childCheckboxes = children.map((child) => {
@@ -4898,7 +4917,7 @@
         const checkbox = createCheckbox('template', template.id, template.name);
         createRow({
           checkbox,
-          nameHtml: escapeHtml(template.name),
+          nameHtml: escapeHtml(template.displayName || template.name),
           typeLabel: TEMPLATE_TYPE_LABELS[resolveTemplateTypeValue(template)]
         });
         normalCheckboxes.push(checkbox);
@@ -5006,12 +5025,14 @@
           <div class="template-manager-bundle-right">
             <button class="secondary-btn small" type="button" data-action="import-bundle">导入模板文件</button>
             <button class="secondary-btn small" type="button" data-action="export-bundle">导出模板文件</button>
+            <button class="secondary-btn small" type="button" data-action="back">返回</button>
           </div>
         </div>
       `;
 
       const writeScope = createDialogWriteScope(overlay, dialog);
       dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      dialog.querySelector('[data-action="back"]').addEventListener('click', () => closeModal(overlay));
       // v3.2.24：余额管理已移到设置页；这里保留为快捷入口，在模板管理之上打开「设置 → 余额管理」。
       dialog.querySelector('[data-action="balance-seed-management"]').addEventListener('click', () => {
         if (typeof ui.openBalanceManagement === 'function') ui.openBalanceManagement(overlay);
@@ -5246,13 +5267,8 @@
       const BILL_SPLIT_MERGE_FIELD = '是否拆分/合并明细账单';
       const REUSE_MODULE_FIELD = '复用模块字段的映射关系';
       const BILL_SPLIT_ROW_FILTER_FIELD = '根据字段值过滤账单';
-      let currentBigAccounts = cloneBigAccountItems(payload.bigAccounts || []);
-      // v1.5.3 R2 round 2 修复 (Codex Finding 3)：
-      // 标记 currentBigAccounts 是否已含 own。第一次从模板管理 / get-mappings 进入时不含 own（§3.1 过滤），
-      // 维护大账号 click handler 才去 await getWithOwn 拉数据库版；第二次重开 mapping dialog 时
-      // payload.bigAccounts 已是上次维护大账号 onDone 的内存版（含 own + 用户编辑），透传 loadedWithOwn=true 跳过 getWithOwn，
-      // 避免静默覆盖用户的内存编辑（包括主动删除的 own 行）。
-      let bigAccountsLoadedWithOwn = Boolean(payload.bigAccountsLoadedWithOwn);
+      // v3.2.31：MerchantId 取银行账户信息表时大账号不在这里维护；原样带回，主进程不改动库里原来维护的列表
+      const currentBigAccounts = cloneBigAccountItems(payload.bigAccounts || []);
       // v3.2.16：MerchantId「原始账单仅有币种无账户号」的 币种 → 大账号（【映射管理】带回的草稿，点【保存】时保存）
       let currentCurrencyBigAccounts = cloneCurrencyBigAccountPairs(payload.currencyBigAccounts);
       const currentFixedAssignments = Array.isArray(payload.fixedAssignments)
@@ -5333,6 +5349,13 @@
             <span class="dialog-child-parent-select-wrapper" data-slot="template-type" ${templateChannelId ? '' : 'style="display:none"'}>
               模板类型 <select data-role="template-type">${TEMPLATE_TYPE_OPTIONS.map(([value, label]) => `<option value="${value}"${value === initialTemplateType ? ' selected' : ''}>${label}</option>`).join('')}</select>
             </span>
+            <span class="shared-location-group" data-slot="share-locations">
+              <label class="dialog-checkbox-label"><input type="checkbox" data-role="share-locations">不同地区共用该模板</label>
+              <span class="shared-location-picker" data-slot="shared-location-picker" hidden>
+                <button class="shared-location-trigger" type="button" aria-haspopup="true" aria-expanded="false"></button>
+                <span class="shared-location-panel" hidden></span>
+              </span>
+            </span>
           </div>
           <button class="icon-close" type="button">×</button>
         </div>
@@ -5379,7 +5402,7 @@
       channelOptions.forEach((channel) => {
         const opt = document.createElement('option');
         opt.value = String(channel.id);
-        opt.textContent = channel.name;
+        opt.textContent = channel.displayName || channel.name;
         if (templateChannelId && Number(channel.id) === templateChannelId) {
           opt.selected = true;
         }
@@ -5392,7 +5415,86 @@
           isChildCheckbox.checked = false;
           channelSelectWrapper.style.display = 'none';
         }
+        renderSharedLocations();
       });
+
+      // v3.2.31「不同地区共用该模板」：设置跟随输出归属——普通模板（含本次新建的渠道）取模板的，子模板取所选渠道的。选项是
+      //   银行账户信息表里同一银行的其他地区；已勾选而账户表里没有的地区也列出，便于取消。草稿按归属分别保留，随【保存】提交。
+      const shareSlot = dialog.querySelector('[data-slot="share-locations"]');
+      const shareCheckbox = dialog.querySelector('[data-role="share-locations"]');
+      const sharedPicker = dialog.querySelector('[data-slot="shared-location-picker"]');
+      const sharedTrigger = sharedPicker.querySelector('.shared-location-trigger');
+      const sharedPanel = sharedPicker.querySelector('.shared-location-panel');
+      const sharedDrafts = new Map();
+      function currentSharedOwner() {
+        if (!isChildCheckbox.checked) {
+          return { key: 'template', name: payload.template.name, locations: templateChannelId ? [] : payload.template.sharedLocations };
+        }
+        const channel = channelOptions.find((item) => Number(item.id) === Number(channelSelect.value));
+        return channel ? { key: `channel:${channel.id}`, name: channel.name, locations: channel.sharedLocations } : null;
+      }
+      function currentSharedDraft() {
+        const owner = currentSharedOwner();
+        if (!owner) return null;
+        if (!sharedDrafts.has(owner.key)) {
+          const locations = Array.isArray(owner.locations) ? owner.locations.slice() : [];
+          sharedDrafts.set(owner.key, { checked: locations.length > 0, locations });
+        }
+        const draft = sharedDrafts.get(owner.key);
+        const keyOf = (value) => String(value || '').normalize('NFC').trim().toLowerCase();
+        const [bankName = '', location = ''] = owner.name.split('-');
+        const bank = (payload.accountBankOptions || []).find((option) => keyOf(option.bankName) === keyOf(bankName));
+        const options = (bank ? bank.locations : []).filter((item) => keyOf(item) !== keyOf(location));
+        draft.locations.forEach((item) => {
+          if (!options.some((option) => keyOf(option) === keyOf(item))) options.push(item);
+        });
+        return { draft, bankName, options: location ? options : [], isSelected: (item) => draft.locations.some((selected) => keyOf(selected) === keyOf(item)), keyOf };
+      }
+      function setSharedPanelOpen(open) {
+        sharedPanel.hidden = !open;
+        sharedTrigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+      function syncSharedTrigger({ draft, bankName }) {
+        // 按钮上用与显示名一致的简写（ZXC-EU/AU），悬停显示完整的名称
+        sharedTrigger.textContent = draft.locations.length ? `${bankName}-${draft.locations.join('/')}` : '请选择地区';
+        sharedTrigger.title = draft.locations.map((item) => `${bankName}-${item}`).join('、');
+      }
+      function renderSharedLocations() {
+        const current = currentSharedDraft();
+        setSharedPanelOpen(false);
+        dialog.querySelector('.dialog-header').classList.toggle('is-child-template', isChildCheckbox.checked);
+        shareSlot.hidden = !current;
+        shareCheckbox.checked = Boolean(current && current.draft.checked);
+        sharedPicker.hidden = !shareCheckbox.checked;
+        if (!current) return;
+        shareCheckbox.disabled = !current.options.length;
+        shareSlot.title = current.options.length ? '' : '「设置 → 账户管理」的银行账户信息表里，该银行渠道没有其他地区';
+        sharedPanel.replaceChildren(...current.options.map((item) => {
+          const label = document.createElement('label');
+          label.className = 'shared-location-option';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.value = item;
+          checkbox.checked = current.isSelected(item);
+          checkbox.addEventListener('change', () => {
+            const others = current.draft.locations.filter((selected) => current.keyOf(selected) !== current.keyOf(item));
+            current.draft.locations = checkbox.checked ? [...others, item] : others;
+            syncSharedTrigger(current);
+          });
+          label.append(checkbox, `${current.bankName}-${item}`);
+          return label;
+        }));
+        syncSharedTrigger(current);
+      }
+      shareCheckbox.addEventListener('change', () => {
+        const current = currentSharedDraft();
+        if (!current) return;
+        current.draft.checked = shareCheckbox.checked;
+        renderSharedLocations();
+        if (shareCheckbox.checked && !current.draft.locations.length) setSharedPanelOpen(true);
+      });
+      sharedTrigger.addEventListener('click', () => setSharedPanelOpen(sharedPanel.hidden));
+      channelSelect.addEventListener('change', renderSharedLocations);
 
       const selectedTemplateType = () => (isChildCheckbox.checked ? templateTypeSelect.value : 'detail');
       const isBalanceTemplateSelected = () => selectedTemplateType() === 'balance';
@@ -5427,9 +5529,11 @@
         }
         createChannelSlot.style.display = isChildCheckbox.checked ? 'none' : '';
         templateTypeSlot.style.display = isChildCheckbox.checked ? '' : 'none';
+        renderSharedLocations();
         syncBalanceTemplateRows();
       });
       templateTypeSelect.addEventListener('change', syncBalanceTemplateRows);
+      renderSharedLocations();
 
       // 保存时随映射提交的渠道归属；缺省（不改归属）返回 null。
       function buildChannelAssignment() {
@@ -5626,7 +5730,6 @@
                 <span class="mapping-logic-value-preview" hidden></span>
               ` : ''}
               ${isMerchantIdField ? `
-                <button class="secondary-btn small mapping-big-account-manage-btn" type="button" hidden>维护大账号</button>
                 <button class="secondary-btn small mapping-currency-big-account-manage-btn" type="button" hidden>映射管理</button>
               ` : ''}
               ${supportsMultiSelect ? `
@@ -5644,7 +5747,6 @@
         `;
 
         const select = row.querySelector('.mapping-select');
-        const manageBigAccountBtn = row.querySelector('.mapping-big-account-manage-btn');
         const manageCurrencyBigAccountBtn = row.querySelector('.mapping-currency-big-account-manage-btn');
         const featureValueGroup = row.querySelector('.mapping-feature-value-group');
         const featureValueLabel = row.querySelector('.mapping-feature-value-label');
@@ -5782,16 +5884,12 @@
 
         function syncEditorState() {
           const selectedValue = getSelectValues(select)[0];
-          const isCustomInput = selectedValue === MERCHANT_ID_SELF_INPUT_OPTION;
           const isConcatMode = selectedValue === CONCAT_FIELDS_MAPPING_FIELD;
 
           if (logicValueBtn) {
             const isLogicValueMode = selectedValue === LOGIC_VALUE_MAPPING_FIELD;
             logicValueBtn.hidden = !isLogicValueMode;
             logicValuePreview.hidden = !isLogicValueMode;
-          }
-          if (manageBigAccountBtn) {
-            manageBigAccountBtn.hidden = !isCustomInput;
           }
           if (manageCurrencyBigAccountBtn) {
             manageCurrencyBigAccountBtn.hidden = selectedValue !== MERCHANT_ID_CURRENCY_ONLY_OPTION;
@@ -5810,51 +5908,6 @@
               if (concatPickerPanel) concatPickerPanel.hidden = true;
             }
           }
-        }
-
-        if (manageBigAccountBtn) {
-          manageBigAccountBtn.addEventListener('click', async () => {
-            const draftMappings = collectMappingDraftFromTable(tbody);
-            // v1.5.3 R2 fix：拉含自有账号的完整大账号列表作为弹窗初始数据
-            // 直接用 payload.bigAccounts（来自 template:get-mappings，§3.1 过滤自有）会在
-            // saveMappings DELETE+INSERT 写回时静默删除 own 账号；首次进入 dialog 时 loadedWithOwn=false，
-            // 此时去 await getWithOwn；后续重开（透传 loadedWithOwn=true）直接用 currentBigAccounts，
-            // 避免覆盖用户在内存里的编辑（Codex Round 2 Finding 3）
-            let bigAccountsForDialog = currentBigAccounts;
-            if (!bigAccountsLoadedWithOwn) {
-              try {
-                const withOwnResult = await api.bigAccount.getWithOwn(payload.template.id);
-                if (withOwnResult && withOwnResult.status === 'success' && Array.isArray(withOwnResult.bigAccounts)) {
-                  bigAccountsForDialog = withOwnResult.bigAccounts;
-                  currentBigAccounts = bigAccountsForDialog;
-                  bigAccountsLoadedWithOwn = true;
-                } else if (withOwnResult && withOwnResult.status === 'error') {
-                  setStatus(withOwnResult.message || '获取大账号（含自有）失败', 'error');
-                  return;
-                }
-              } catch (error) {
-                setStatus('获取大账号（含自有）失败，请重试', 'error');
-                return;
-              }
-            }
-            pushModal(overlay, () => createBigAccountManagerDialog({
-              bigAccounts: bigAccountsForDialog,
-              templateId: payload.template.id,
-              // v3.2.15（D2）：余额附加值归属渠道，渠道子模板按渠道名读写。
-              templateName: payload.template.channelName || payload.template.name,
-              onDone: (nextBigAccounts) => {
-                currentBigAccounts = cloneBigAccountItems(nextBigAccounts);
-                bigAccountsLoadedWithOwn = true;
-                const merchantRow = rowByField.get('MerchantId');
-                const merchantSelect = merchantRow?.querySelector('.mapping-select');
-                if (merchantSelect) { merchantSelect.value = MERCHANT_ID_SELF_INPUT_OPTION; merchantSelect.dispatchEvent(new Event('change')); }
-                returnToModal(overlay);
-              },
-              onCancel: () => {
-                returnToModal(overlay);
-              }
-            }));
-          });
         }
 
         if (manageCurrencyBigAccountBtn) {
@@ -6230,8 +6283,6 @@
                     currentBillSplitMeta = latest.billSplitMeta || { signedAmountSourceField: '' };
                   }
                 } catch (_error) { /* ignore */ }
-                // v1.5.3 R2 round 4 (Codex defensive)：显式透传 bigAccountsLoadedWithOwn
-                // 虽然 ...payload spread 会自动带过来，显式声明可防未来 spread 漏写 / payload 形状重构
                 if (returnScope && !returnScope.isCurrent()) return;
                 returnToModal(overlay);
               }
@@ -6324,7 +6375,6 @@
       }
 
       function openBillSplitMappingsDialogFromMain() {
-        const draftBigAccounts = cloneBigAccountItems(currentBigAccounts);
         const draftMappings = collectMappingDraftFromTable(tbody);
         pushModal(overlay, () => createBillSplitMappingsDialog({
           template: payload.template,
@@ -6341,11 +6391,9 @@
           featureFilters: currentFeatureFilters,
           onDone: (nextMappings) => {
             currentBillSplitMappings = nextMappings.map((m) => ({ ...m }));
-            // v1.5.3 R2 round 4 (Codex defensive)：显式透传 bigAccountsLoadedWithOwn
             returnToModal(overlay);
           },
           onCancel: () => {
-            // v1.5.3 R2 round 4 (Codex defensive)：显式透传 bigAccountsLoadedWithOwn
             returnToModal(overlay);
           }
         }));
@@ -6550,18 +6598,15 @@
       }
 
       async function openAmountSplitRulesDialog() {
-        const draftBigAccounts = cloneBigAccountItems(currentBigAccounts);
         const draftMappings = collectMappingDraftFromTable(tbody);
         pushModal(overlay, () => createAmountSplitRulesDialog({
           template: payload.template,
           initialRules: currentAmountSplitRules,
           onDone: (nextRules) => {
             currentAmountSplitRules = nextRules.map((rule) => ({ ...rule }));
-            // v1.5.3 R2 round 4 (Codex defensive)：显式透传 bigAccountsLoadedWithOwn
             returnToModal(overlay);
           },
           onCancel: () => {
-            // v1.5.3 R2 round 4 (Codex defensive)：显式透传 bigAccountsLoadedWithOwn
             returnToModal(overlay);
           }
         }));
@@ -6575,7 +6620,7 @@
         applyBillSplitMergeMutualExclusion(true);
       }
 
-      // 「币种取自账单内容」勾选时 Currency 按每行取值，「自己输入」也要映射 Currency（不勾选时由大账号决定，隐藏）
+      // 「币种取自账单内容」勾选时 Currency 按每行取值，「取清结算系统银行账户信息表」也要映射 Currency（不勾选时由大账号决定，隐藏）
       const rowCurrencyToggle = () => rowByField.get(ROW_CURRENCY_FROM_CONTENT_FIELD)?.querySelector('.mapping-toggle-checkbox');
       function syncMerchantIdDependentRows() {
         const merchantRow = rowByField.get('MerchantId');
@@ -6606,6 +6651,12 @@
         const channelAssignment = buildChannelAssignment();
         if (channelAssignment && channelAssignment.error) {
           pushAlert(overlay, () => createAlertDialog(channelAssignment.error, { onConfirm: null }));
+          return;
+        }
+        const sharedCurrent = currentSharedDraft();
+        const sharedLocations = sharedCurrent ? (sharedCurrent.draft.checked ? sharedCurrent.draft.locations.slice() : []) : null;
+        if (sharedCurrent && sharedCurrent.draft.checked && !sharedLocations.length) {
+          pushAlert(overlay, () => createAlertDialog('请选择共用该模板的地区，或取消勾选「不同地区共用该模板」', { onConfirm: null }));
           return;
         }
         // v3.2.16：拆分/合并且不复用模块映射时主映射不生效，主映射里残留的该值不要求选特征值（拆分映射由后端校验）
@@ -6646,17 +6697,13 @@
 
         const handle = writeScope.begin();
         if (!handle) return;
-        const draftBigAccounts = cloneBigAccountItems(currentBigAccounts);
         const draftMappings = collectDraft();
 
         const saveMappings = async (mappings) => {
-          // v1.5.3 R2 round 3 (Codex Finding 5)：透传 preserveOwn
-          // bigAccountsLoadedWithOwn=false（用户没打开维护大账号）→ draftBigAccounts 是 client-only → preserveOwn=true 保留 own
-          // bigAccountsLoadedWithOwn=true（已 await getWithOwn 含 own 全集）→ preserveOwn=false 让 caller 全权（含主动删除 own）
           const result = await api.templates.saveMappings({
             templateId: payload.template.id,
             mappings,
-            bigAccounts: draftBigAccounts,
+            bigAccounts: cloneBigAccountItems(currentBigAccounts),
             fixedAssignments: currentFixedAssignments,
             currencyBigAccounts: cloneCurrencyBigAccountPairs(currentCurrencyBigAccounts),
             billSplitRowFilterRules: cloneRowFilterRules(currentBillSplitRowFilterRules),
@@ -6666,10 +6713,11 @@
             ...(dateFormatRow ? { dateFormat: currentDateFormat } : {}),
             // v3.2.21：未设置时传 {}，勾选了却没有设置由主进程拒绝；未勾选时保留草稿
             crossSheetBackfillRule: cloneCrossSheetBackfillRule(currentCrossSheetBackfillRule) || {},
-            preserveOwn: !bigAccountsLoadedWithOwn,
+            preserveOwn: true,
             templateType: savedTemplateType,
             balanceCheckField,
-            ...(channelAssignment ? { channel: channelAssignment } : {})
+            ...(channelAssignment ? { channel: channelAssignment } : {}),
+            ...(sharedLocations ? { sharedLocations } : {})
           });
 
           setStatus(result.message, result.status === 'success' ? 'success' : 'error', {
@@ -6712,6 +6760,7 @@
             panel.hidden = true;
           });
         }
+        if (!event.target.closest('.shared-location-picker')) setSharedPanelOpen(false);
       });
 
       overlay.appendChild(dialog);
@@ -7135,7 +7184,7 @@
           .map((m) => m.templateField);
         const imported = candidates
           .filter((m) => !isLogicValueMode(m))
-          // v3.2.16：MerchantId 的「自己输入」「原始账单仅有币种无账户号」不是源字段，复制到拆分映射后保存会报“映射字段不存在”
+          // v3.2.16：MerchantId 的「取清结算系统银行账户信息表」「原始账单仅有币种无账户号」不是源字段，复制到拆分映射后保存会报“映射字段不存在”
           .filter((m) => !(m.templateField === 'MerchantId'
             && [MERCHANT_ID_SELF_INPUT_OPTION, MERCHANT_ID_CURRENCY_ONLY_OPTION].includes(String(m.mappedField || ''))))
           .map((m) => ({
@@ -9504,12 +9553,12 @@
       return [
         ...channels.map((channel) => ({
           key: `channel:${channel.id}`,
-          label: `${channel.name}（渠道）`,
+          label: `${channel.displayName || channel.name}（渠道）`,
           scope: { channelId: Number(channel.id) }
         })),
         ...templates.filter((template) => !template.channelId).map((template) => ({
           key: `template:${template.id}`,
-          label: template.name,
+          label: template.displayName || template.name,
           scope: { templateId: Number(template.id) }
         }))
       ];
@@ -9531,9 +9580,13 @@
       const dialog = document.createElement('div');
       dialog.className = 'modal-card manager-card account-card channel-conflict-card';
       const describeCandidate = (candidate) => {
-        const currencyLabel = candidate.noCurrency ? `无币种，兜底币种 ${candidate.currency}` : '取账单币种';
+        const rows = Array.isArray(candidate.rows) && candidate.rows.length ? candidate.rows : [candidate];
+        const settings = rows.map((item) => {
+          const currencyLabel = item.noCurrency ? `缺币种时填 ${item.currency}` : '取账单币种';
+          return `${item.billCurrency ? `币种 ${item.billCurrency} → ` : ''}${item.clearingAccountId}（${currencyLabel}）`;
+        }).join('；');
         const sources = (candidate.sourceTemplateNames || []).join('、') || '（未知来源）';
-        return `${candidate.clearingAccountId}（${currencyLabel}），来自：${sources}`;
+        return `${settings}，来自：${sources}`;
       };
       const sections = channels.map((channel, channelIndex) => `
         <div class="channel-conflict-section" data-channel-id="${escapeHtml(String(channel.channelId))}">
@@ -9617,7 +9670,7 @@
       const { setStatus, applyStatementResult, applyManualBalancePromptStatus } = ui.createFeedbackScope ? ui.createFeedbackScope() : ui;
       const overlay = createOverlay();
       const dialog = document.createElement('div');
-      dialog.className = 'modal-card manager-card account-card';
+      dialog.className = 'modal-card manager-card account-card statement-account-mapping-card';
       // v3.2.15（D7、§4.9）：下拉框为“渠道 / 模板”——全部渠道与普通模板，渠道的子模板不单独列出。
       const scopeOptions = buildAccountMappingScopeOptions(payload);
       const initialScope = payload.currentScope
@@ -9640,8 +9693,9 @@
             <thead>
               <tr>
                 <th>网银账单账户号</th>
+                <th>币种 <span class="currency-tooltip-wrap"><span class="currency-tooltip-icon">&#9432;</span><span class="currency-tooltip-text">同一个网银账单账户号在不同币种下对应不同的清结算系统银行账号时填写，按账户号 + 账单币种匹配；没有匹配到时用币种留空的行。不区分币种时留空。</span></span></th>
                 <th>清结算系统银行账号</th>
-                <th>币种 <span class="currency-tooltip-wrap"><span class="currency-tooltip-icon">&#9432;</span><span class="currency-tooltip-text">当账户映射中填写了币种时，导出账单时会自动使用此币种覆盖文件中缺失的币种信息。适用于网银文件中有账户号但无币种列的场景。</span></span></th>
+                <th>缺币种时填 <span class="currency-tooltip-wrap"><span class="currency-tooltip-icon">&#9432;</span><span class="currency-tooltip-text">账单有账户号但没有币种列时，导出账单使用此币种。不能与左侧的「币种」同时填写。</span></span></th>
                 <th>执行操作</th>
               </tr>
             </thead>
@@ -9649,12 +9703,15 @@
           </table>
         </div>
         <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="done">完成</button>
+          <button class="primary-btn small" type="button" data-action="done">保存</button>
+          <button class="secondary-btn small" type="button" data-action="back">返回</button>
         </div>
       `;
 
       const templateSelect = dialog.querySelector('[data-role="template-select"]');
       const tbody = dialog.querySelector('tbody');
+      // 当前渠道 / 模板在银行账户信息表里的可用账号，供清结算系统银行账号输入补全
+      let clearingAccounts = Array.isArray(payload.clearingAccounts) ? payload.clearingAccounts : [];
       const conflictNotice = dialog.querySelector('[data-role="conflict-notice"]');
       const conflictText = dialog.querySelector('[data-role="conflict-text"]');
 
@@ -9678,146 +9735,100 @@
       }
       renderConflictNotice(payload.conflictCount);
 
-      function createReadOnlyRow(bankAccountId, clearingAccountId, noCurrency, currency) {
+      // 清结算系统银行账号行内补全：灰字提示以已输入内容开头的账号，光标在末尾时按 → 采用（同币种输入框）
+      function createClearingAccountInput(value) {
+        const shell = document.createElement('div');
+        shell.className = 'enum-input-shell account-mapping-clearing-shell';
+        const ghost = document.createElement('input');
+        ghost.className = 'mapping-text-input account-mapping-id-input enum-ghost-input';
+        ghost.type = 'text';
+        ghost.tabIndex = -1;
+        ghost.disabled = true;
+        const input = document.createElement('input');
+        input.className = 'mapping-text-input account-mapping-id-input enum-active-input account-mapping-clearing-input';
+        input.type = 'text';
+        input.spellcheck = false;
+        input.value = value;
+        const suggest = () => {
+          const typed = input.value;
+          ghost.value = typed.trim() && clearingAccounts.find((account) => account !== typed && account.startsWith(typed)) || '';
+          return ghost.value;
+        };
+        input.addEventListener('input', suggest);
+        input.addEventListener('blur', () => { ghost.value = ''; });
+        input.addEventListener('focus', suggest);
+        input.addEventListener('keydown', (event) => {
+          if (event.key !== 'ArrowRight' || input.selectionStart !== input.value.length) return;
+          const suggestion = suggest();
+          if (!suggestion) return;
+          input.value = suggestion;
+          suggest();
+          event.preventDefault();
+        });
+        shell.append(ghost, input);
+        return { element: shell, input };
+      }
+
+      function createMappingRow(mapping = {}, editing = false) {
         const row = document.createElement('tr');
         row.dataset.accountMappingRow = 'true';
-        let isEditing = false;
+        const inputs = {};
+        const views = [];
+        ['bankAccountId', 'billCurrency', 'clearingAccountId', 'currency'].forEach((field) => {
+          const cell = document.createElement('td');
+          const text = document.createElement('span');
+          const value = String(mapping[field] || '');
+          let editor;
+          if (field === 'clearingAccountId') {
+            const clearing = createClearingAccountInput(value);
+            editor = clearing.element;
+            inputs[field] = clearing.input;
+          } else {
+            editor = document.createElement('input');
+            editor.className = field === 'bankAccountId' ? 'mapping-text-input account-mapping-id-input' : 'mapping-text-input';
+            editor.type = 'text';
+            editor.spellcheck = false;
+            editor.value = value;
+            inputs[field] = editor;
+          }
+          editor.dataset.field = field;
+          views.push({ text, editor, input: inputs[field] });
+          cell.append(text, editor);
+          row.append(cell);
+        });
 
-        const bankCell = document.createElement('td');
-        const clearingCell = document.createElement('td');
-        const currencyCell = document.createElement('td');
         const actionCell = document.createElement('td');
         actionCell.className = 'account-mapping-action-cell';
-
-        const bankSpan = document.createElement('span');
-        bankSpan.textContent = bankAccountId;
-        const clearingSpan = document.createElement('span');
-        clearingSpan.textContent = clearingAccountId;
-        const currencySpan = document.createElement('span');
-        currencySpan.textContent = currency;
-
-        const bankInput = document.createElement('input');
-        bankInput.className = 'mapping-text-input account-mapping-id-input';
-        bankInput.type = 'text';
-        bankInput.spellcheck = false;
-        bankInput.value = bankAccountId;
-        bankInput.style.display = 'none';
-
-        const clearingInput = document.createElement('input');
-        clearingInput.className = 'mapping-text-input account-mapping-id-input';
-        clearingInput.type = 'text';
-        clearingInput.spellcheck = false;
-        clearingInput.value = clearingAccountId;
-        clearingInput.style.display = 'none';
-
-        const currencyInput = document.createElement('input');
-        currencyInput.className = 'mapping-text-input';
-        currencyInput.type = 'text';
-        currencyInput.spellcheck = false;
-        currencyInput.value = currency;
-        currencyInput.style.display = 'none';
-
         const editBtn = document.createElement('button');
         editBtn.className = 'text-action';
         editBtn.type = 'button';
-        editBtn.textContent = '编辑';
-
         const deleteBtn = document.createElement('button');
         deleteBtn.className = 'text-action danger';
         deleteBtn.type = 'button';
         deleteBtn.textContent = '删除';
-
-        function toggleEdit() {
-          isEditing = !isEditing;
-          bankSpan.style.display = isEditing ? 'none' : '';
-          clearingSpan.style.display = isEditing ? 'none' : '';
-          currencySpan.style.display = isEditing ? 'none' : '';
-          bankInput.style.display = isEditing ? '' : 'none';
-          clearingInput.style.display = isEditing ? '' : 'none';
-          currencyInput.style.display = isEditing ? '' : 'none';
-          editBtn.textContent = isEditing ? '完成' : '编辑';
-
-          if (!isEditing) {
-            bankSpan.textContent = bankInput.value;
-            clearingSpan.textContent = clearingInput.value;
-            currencySpan.textContent = currencyInput.value;
-          }
-        }
-
-        editBtn.addEventListener('click', toggleEdit);
-        deleteBtn.addEventListener('click', () => { row.remove(); });
-
-        bankCell.append(bankSpan, bankInput);
-        clearingCell.append(clearingSpan, clearingInput);
-        currencyCell.append(currencySpan, currencyInput);
         actionCell.append(editBtn, deleteBtn);
-        row.append(bankCell, clearingCell, currencyCell, actionCell);
+        row.append(actionCell);
 
-        row.__rowApi = {
-          getBankAccountId: () => bankInput.value,
-          getClearingAccountId: () => clearingInput.value,
-          getNoCurrency: () => currencyInput.value.trim() !== '',
-          getCurrency: () => currencyInput.value.trim()
-        };
-        return row;
-      }
-
-      function createEditableRow(bankAccountId = '', clearingAccountId = '', noCurrency = false, currency = '') {
-        const row = document.createElement('tr');
-        row.dataset.accountMappingRow = 'true';
-
-        const bankCell = document.createElement('td');
-        const clearingCell = document.createElement('td');
-        const currencyCell = document.createElement('td');
-        const actionCell = document.createElement('td');
-        actionCell.className = 'account-mapping-action-cell';
-
-        const bankInput = document.createElement('input');
-        bankInput.className = 'mapping-text-input account-mapping-id-input';
-        bankInput.type = 'text';
-        bankInput.spellcheck = false;
-        bankInput.value = bankAccountId;
-
-        const clearingInput = document.createElement('input');
-        clearingInput.className = 'mapping-text-input account-mapping-id-input';
-        clearingInput.type = 'text';
-        clearingInput.spellcheck = false;
-        clearingInput.value = clearingAccountId;
-
-        const currencyInput = document.createElement('input');
-        currencyInput.className = 'mapping-text-input';
-        currencyInput.type = 'text';
-        currencyInput.spellcheck = false;
-        currencyInput.value = currency;
-
-        const doneBtn = document.createElement('button');
-        doneBtn.className = 'text-action';
-        doneBtn.type = 'button';
-        doneBtn.textContent = '完成';
-
-        const deleteBtn = document.createElement('button');
-        deleteBtn.className = 'text-action danger';
-        deleteBtn.type = 'button';
-        deleteBtn.textContent = '删除';
-
-        doneBtn.addEventListener('click', () => {
-          const newRow = createReadOnlyRow(bankInput.value, clearingInput.value, currencyInput.value.trim() !== '', currencyInput.value.trim());
-          row.parentNode.replaceChild(newRow, row);
-        });
+        function setEditing(next) {
+          editing = next;
+          views.forEach(({ text, editor, input }) => {
+            text.textContent = input.value;
+            text.style.display = editing ? 'none' : '';
+            editor.style.display = editing ? '' : 'none';
+          });
+          editBtn.textContent = editing ? '完成' : '编辑';
+        }
+        editBtn.addEventListener('click', () => setEditing(!editing));
         deleteBtn.addEventListener('click', () => { row.remove(); });
+        setEditing(editing);
 
-        bankCell.appendChild(bankInput);
-        clearingCell.appendChild(clearingInput);
-        currencyCell.appendChild(currencyInput);
-        actionCell.append(doneBtn, deleteBtn);
-        row.append(bankCell, clearingCell, currencyCell, actionCell);
-
-        row.__rowApi = {
-          getBankAccountId: () => bankInput.value,
-          getClearingAccountId: () => clearingInput.value,
-          getNoCurrency: () => currencyInput.value.trim() !== '',
-          getCurrency: () => currencyInput.value.trim()
-        };
+        row.__readMapping = () => ({
+          bankAccountId: inputs.bankAccountId.value,
+          billCurrency: inputs.billCurrency.value.trim(),
+          clearingAccountId: inputs.clearingAccountId.value,
+          noCurrency: inputs.currency.value.trim() !== '',
+          currency: inputs.currency.value.trim()
+        });
         return row;
       }
 
@@ -9826,11 +9837,11 @@
         row.className = 'add-row';
         row.innerHTML = `
           <td><button class="text-action" type="button" data-action="add">新增</button></td>
-          <td></td><td></td><td></td>
+          <td></td><td></td><td></td><td></td>
         `;
 
         row.querySelector('[data-action="add"]').addEventListener('click', () => {
-          tbody.insertBefore(createEditableRow('', ''), row);
+          tbody.insertBefore(createMappingRow({}, true), row);
         });
 
         return row;
@@ -9839,12 +9850,7 @@
       function loadMappings(mappings) {
         tbody.innerHTML = '';
         (mappings || []).forEach((mapping) => {
-          tbody.appendChild(createReadOnlyRow(
-            mapping.bankAccountId,
-            mapping.clearingAccountId,
-            Boolean(mapping.noCurrency),
-            mapping.currency || ''
-          ));
+          tbody.appendChild(createMappingRow(mapping));
         });
         tbody.appendChild(createAddRow());
       }
@@ -9880,6 +9886,7 @@
         loading = false;
         // ID 与显示行必须来自同一轮读取；失败时不能把旧模板行保存到新模板。
         if (result?.status === 'success' && Array.isArray(result.mappings)) {
+          clearingAccounts = Array.isArray(result.clearingAccounts) ? result.clearingAccounts : [];
           loadMappings(result.mappings);
           renderConflictNotice(result.conflictCount);
           mappingsReady = true;
@@ -9928,17 +9935,15 @@
         }));
       });
 
-      dialog.querySelector('.icon-close').addEventListener('click', () => closeModal(overlay));
+      // 【返回】与 × 一致：放弃未保存的修改
+      ['.icon-close', '[data-action="back"]'].forEach((selector) => {
+        dialog.querySelector(selector).addEventListener('click', () => closeModal(overlay));
+      });
       doneButton.addEventListener('click', async () => {
         const handle = modalBridge.host.getHandle(overlay);
         if (loading || saving || !mappingsReady || !handle?.isTop()) return;
         const scope = scopeByKey.get(activeScopeKey);
-        const mappings = Array.from(tbody.querySelectorAll('tr[data-account-mapping-row="true"]')).map((row) => ({
-          bankAccountId: row.__rowApi.getBankAccountId(),
-          clearingAccountId: row.__rowApi.getClearingAccountId(),
-          noCurrency: row.__rowApi.getNoCurrency(),
-          currency: row.__rowApi.getCurrency()
-        }));
+        const mappings = Array.from(tbody.querySelectorAll('tr[data-account-mapping-row="true"]')).map((row) => row.__readMapping());
         saving = true;
         updateAvailability();
         try {

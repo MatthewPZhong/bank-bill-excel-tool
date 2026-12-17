@@ -53,7 +53,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ai.api = {
         automation: {
           async getSettings() { ai.calls.push(['getSettings']); if (ai.hold.getSettings) await ai.hold.getSettings.promise;
-            return ai.results.getSettings.shift() || { status: 'success', enabled: ai.enabled }; },
+            return ai.results.getSettings.shift() || { status: 'success', enabled: ai.enabled, splitByChannel: ai.split === true }; },
+          async setSplitByChannel(value) { ai.calls.push(['setSplitByChannel', value]);
+            const forced = (ai.results.setSplitByChannel || []).shift(); if (forced) return forced; ai.split = value; return { status: 'success', splitByChannel: value }; },
           async setEnabled(value) { ai.calls.push(['setEnabled', value]); if (ai.hold.setEnabled) await ai.hold.setEnabled.promise;
             const forced = ai.results.setEnabled.shift();
             if (forced) { if (forced.throws) throw new Error(forced.throws); return forced; }
@@ -178,6 +180,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   }
   const settle = () => js('new Promise((resolve) => setTimeout(resolve, 30))');
 
+  const SPLIT_LABEL = '单批次多渠道分开导出明细/余额账单';
   async function openBindings() {
     await js(`ai.q('[data-action="manage-automation-bindings"]').click(); void 0;`);
     await waitFor('!!ai.dialog() && ai.dialog().querySelector(\'[data-action="save"]\').disabled === false', '银行对照加载');
@@ -202,11 +205,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('勾选「启用」后出现「活动日志」【打开日志】与「银行对照」【维护】两行，取消后隐藏；状态以保存结果为准', async () => {
+  await test('勾选「启用」后出现「活动日志」【打开日志】、「银行对照」【维护】与分渠道导出三行，取消后隐藏；状态以保存结果为准', async () => {
     await setup();
     await js('ai.setToggle(true); void 0;');
-    await waitFor('ai.rows().length === 3');
-    assert.deepEqual(await js('ai.rows()'), ['启用', '活动日志', '银行对照']);
+    await waitFor('ai.rows().length === 4');
+    assert.deepEqual(await js('ai.rows()'), ['启用', '活动日志', '银行对照', SPLIT_LABEL]);
     assert.deepEqual(await js('ai.last("setEnabled")'), true);
     assert.equal(await js(`ai.q('[data-action="open-automation-log"]').textContent`), '打开日志');
     assert.equal(await js(`ai.q('[data-action="manage-automation-bindings"]').textContent`), '维护');
@@ -221,13 +224,26 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js('__testErrors'), []);
   });
 
-  await test('上次已勾选：进入页面即为勾选并显示两行；每次进入页面重新读取（后台自行停用后界面跟上）', async () => {
+  await test('上次已勾选：进入页面即为勾选并显示其余各行；每次进入页面重新读取（后台自行停用后界面跟上）', async () => {
     await setup({ enabled: true });
     assert.equal(await js('ai.toggle().checked'), true);
-    assert.deepEqual(await js('ai.rows()'), ['启用', '活动日志', '银行对照']);
+    assert.deepEqual(await js('ai.rows()'), ['启用', '活动日志', '银行对照', SPLIT_LABEL]);
     await js(`ai.enabled = false; ai.overlay.querySelector('[data-tab="update"]').click(); ai.overlay.querySelector('[data-tab="ai"]').click(); void 0;`);
     await waitFor('ai.toggle().checked === false && ai.rows().length === 1');
     assert.equal(await js('ai.count("getSettings")'), 2);
+    assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  await test('单批次多渠道分开导出明细/余额账单：默认不勾选，启用后才显示；保存结果为准，失败时恢复并提示', async () => {
+    await setup({ enabled: true });
+    const split = `ai.q('[data-role="automation-split"]')`;
+    assert.deepEqual(await js(`[${split}.checked, ${split}.disabled]`), [false, false]);
+    await js(`${split}.click(); void 0;`);
+    await waitFor(`ai.count('setSplitByChannel') === 1 && ${split}.disabled === false`);
+    assert.deepEqual(await js(`[${split}.checked, ai.last('setSplitByChannel'), ai.toggle().checked]`), [true, true, true]);
+    await js(`ai.results.setSplitByChannel = [{ status: 'error', message: '保存自动化设置失败' }]; ${split}.click(); void 0;`);
+    await waitFor(`ai.feedback() === '保存自动化设置失败'`);
+    assert.equal(await js(`${split}.checked`), true, '保存失败恢复为勾选');
     assert.deepEqual(await js('__testErrors'), []);
   });
 
@@ -250,7 +266,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js('ai.toggle().checked'), false);
     // 再次保存成功后提示清除
     await js('ai.setToggle(true); void 0;');
-    await waitFor('ai.rows().length === 3');
+    await waitFor('ai.rows().length === 4');
     assert.equal(await js('ai.feedback()'), '');
     assert.equal(await js('ai.bridge.closeModal(ai.overlay).status'), 'closed');
     assert.deepEqual(await js('__testErrors'), []);
@@ -296,7 +312,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['普通模板', [['template:20', '汇丰-伦敦']]]
     ]);
     assert.deepEqual(await js(`[...ai.dialog().querySelectorAll('.dialog-actions button')].map((button) => button.textContent)`),
-      ['新增一行', '返回', '保存']);
+      ['新增一行', '保存', '返回']);
     // 没有已保存的行时给一行空白
     await js('ai.click("back"); void 0;');
     await waitFor('!ai.dialog()');
@@ -408,7 +424,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       assert.deepEqual(geometry, {
         headingTopLeft: true,
         headingAboveRows: true,
-        rowLabels: enabled ? ['启用', '活动日志', '银行对照'] : ['启用'],
+        rowLabels: enabled ? ['启用', '活动日志', '银行对照', SPLIT_LABEL] : ['启用'],
         controlsInside: true,
         controlsRightOfLabels: true,
         paneOverflow: false,
@@ -833,11 +849,13 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         cardFits: card.left >= 0 && card.top >= 0 && card.right <= innerWidth + 1 && card.bottom <= innerHeight + 1,
         rows: ai.bindingRows().length,
         controlsInside: [...ai.dialog().querySelectorAll('tbody input, tbody select, tbody button, .dialog-actions button')].every(inside),
-        saveRightOfBack: ai.dialog().querySelector('[data-action="back"]').getBoundingClientRect().right
-          <= ai.dialog().querySelector('[data-action="save"]').getBoundingClientRect().left
+        saveLeftOfBack: ai.dialog().querySelector('[data-action="save"]').getBoundingClientRect().right
+          <= ai.dialog().querySelector('[data-action="back"]').getBoundingClientRect().left,
+        // v3.2.31：渠道列最宽，操作列最窄
+        columns: ((widths) => widths[1] > widths[0] && widths[0] > widths[2])([...ai.dialog().querySelectorAll('thead th')].map((cell) => cell.getBoundingClientRect().width))
       };
     })()`);
-    assert.deepEqual(geometry, { cardFits: true, rows: 3, controlsInside: true, saveRightOfBack: true });
+    assert.deepEqual(geometry, { cardFits: true, rows: 3, controlsInside: true, saveLeftOfBack: true, columns: true });
     await layout.settle();
     await js('new Promise((resolve) => setTimeout(resolve, 250))');
     await layout.evidence('ai-settings-bindings-light', { geometry });
