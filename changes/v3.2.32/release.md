@@ -75,5 +75,34 @@ Batch 编号、payment_id 与系统财务OP 余额属于资金口径，自动检
 | `d4f52f64`（三条分支合入后） | `npm run release-check` | lint、架构检查（709 项）、smoke 通过；单测 11175 项（通过 11172、失败 0、跳过 3）；集成 114 个脚本中 113 个通过，`toolbox-rows-csv-admission` 报 `EXECUTION_SYSTEM_MEMORY_PRESSURE`（B267：按真实空闲内存准入），单独重跑 13/13 通过 |
 | 修复后（提交 `99a59c0d` 前） | lint、`check:architecture`（829 个提交）、受影响单测 6 个文件 223 项、`amazon-inbounds-pipeline` 13/13、`vcc-financial-op-v3232-feedback` 27/27、smoke | 全部通过 |
 | `b896e852`（升版与发布文档） | `npm run release-check`（16:29–16:42 PST） | 全部通过：lint；架构检查（709 个文件，历史检查 834 个提交）；smoke；单测 11181 项（通过 11178、失败 0、跳过 3）；集成 114 个脚本、4972 项。集成测试清单回写单独提交，之后的提交只改 backlog 目标版本与本记录 |
+| `3536eaa4`（PR #280 审查修复） | lint、Amazon 相关单测 165 项、`amazon-inbounds-pipeline` 13/13、smoke、`check:architecture`（836 个提交） | 全部通过；完整 `release-check` 没有在本机重跑，由 PR 与发布流程的 Windows CI 覆盖 |
 
-Windows 打包由 PR 的 CI 验证，结果见 PR 与发布后的补记。
+## 合并、标签与发布（清单 E–F）
+
+时间均为 PST。
+
+| 项目 | 结果 |
+| --- | --- |
+| PR CI | PR #280 16:42 创建，共两个 head：`dcf5d869`（run 50194831020，16:42–17:02）、`3536eaa4`（run 50196545904，16:54–17:13），各 11 项（静态、单测 6 片、集成 2 片、`smoke-test`、`build`）全部通过 |
+| 评审 | Codex 自动审查在 `dcf5d869` 上提出 1 条 P1（见「Codex 审查」），`3536eaa4` 修复后回复并解决对话；修复提交没有再触发自动审查。合并前对话全部解决，状态 `CLEAN` |
+| 合并 | 用户 2026-12-17 决定 B318、B322、B323 放到发布之后核对并「继续发版」。合并前核对 main 仍为 `fa4dc611`、PR 头仍为 `3536eaa4`，17:57 以 merge commit 合并：`M` = `336c0e8f8573e3eb4410a059c14ebefd05895dfa`，父提交 `fa4dc611`、`3536eaa4`；`M` 中版本号为 3.2.32，代码树与 `3536eaa4` 相同 |
+| main CI | `M`（main push，run 50205427356，17:57–18:18）11 项全部通过，打标签前确认 |
+| 正式标签 | 附注标签 `v3.2.32`（对象 `09e0641ed9dc42bbfba1b59168ca24e3bd437ae7`）→ `336c0e8f`，18:19 推送；推送前核对远端 main 仍为 `M`、本地与远端都没有该标签，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程第 1 次 | run 50208446005，18:19 触发；`production-release` 审批由用户授权、18:20 经 `gh` 代批。18:20–19:25 失败：Windows `release-check` 的集成 `renderer-lifecycle` 690/691，Amazon 数据管理用例切回关联表后取到的最后一次请求是续载（offset 500）而不是重取（offset 0）；打包与发布步骤均跳过，没有产生 Release。同一用例在 PR 与 main 的三次 Windows CI 中均通过 |
+| 发布流程第 2 次 | 按清单「标签已推送、尚未发布、workflow 失败」处理：不改源码、确认可以安全重试，核对 main 与标签仍为 `M`、Release 不存在后，19:32 只重跑失败的任务，审批经 `gh` 代批。19:32–20:36 全部 21 个步骤成功。Windows 上 `release-check`：架构检查（709/709 个文件、838 个提交，对比 `M`）通过；单测 11182 项，11127 通过、55 跳过、0 失败；集成 114 个脚本、4972 项全部通过（`renderer-lifecycle` 691/691）；之后的启动进程语义（15/15）、打包进程语义（7/7）、主面板对齐（6/6）、打包体积检查、后台执行 canary（安装包与便携版均 PASS）、更新产物核对与发布后核对均通过 |
+| Release | [v3.2.32](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.32)，2026-12-17 20:36 发布，非 draft、非 prerelease，为 Latest；发布日期与 `CHANGELOG.md`、版本功能历史、`release-notes.json` 一致 |
+| 产物 | `bank-bill-excel-tool-setup-3.2.32.exe`（107301565 字节）、`bank-bill-excel-tool-setup-3.2.32.exe.blockmap`（112065）、`bank-bill-excel-tool-portable-3.2.32.exe`（106804692）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.32`，`path` 与 `files[0].url` 均为安装包，`size`（107301565）与安装包附件一致。安装包 SHA512 与 `latest.yml` 一致由发布流程的「Verify update artifacts」在上传前核对通过；本机只读取了 `latest.yml`，SHA256 与 GitHub 附件摘要一致（`cb2424c5…5a8f`）。安装包没有在本机下载重算，与上一版相同 |
+| 未做 | 资金口径与真实数据核对（B318、B322、B323，用户决定放到发布之后）；Windows 实机安装、升级与各模块验收（B208、B215、B218、B224、B240）；之前版本遗留的真实数据核对与 B251 资金口径复核 |
+
+### 发布流程第 1 次失败的原因与后续
+
+数据管理每次渲染都新建滚动区并挂续载监听；设了滚动位置后浏览器下一帧才派发滚动事件，换栏、换日期或重查后这个事件落到已被替换的旧滚动区上，旧监听会拿当前栏的数据续载一页。用例前面「滚到底续载」一步设过滚动位置，测试窗口隐藏、帧来得晚，迟到的事件恰好在切回关联表时触发。用户要求修掉，修复在分支 `fix/amazon-inbounds-stale-scroll-load`（`f8c2bc0e`，从 `v3.2.32` 开出，本地提交、未推送）：续载只认本次渲染且仍在页面上的滚动区，用例的换栏断言看切换后的第一次请求，并补回归（修复前的代码上多取 1 次）。登记 B325，随下一版合入。
+
+## 结论
+
+v3.2.32 已发布并完成自动核验。⚠️ 升级时 Amazon 关联表有数据会先整库备份再重建，升级后不要再用 v3.2.31 及更早版本制单或回导；Amazon 原始表文件名最后 6 位须是数字；升级当天同一制单日期新旧编号并存，是两个不同的 payment_id。
+
+资金口径：B318、B322、B323 经用户同意放到发布之后核对；核对完成前，用按 0 补齐的系统财务OP 运行的结果请先逐主体核对差异行再归档。release 集成审查与 PR 自动审查共 3 条 P1，均已修复并补测试；集成审查的修复没有经 Codex 复审（用户决定停止审查），PR 审查的修复没有再触发自动审查。
+
+本轮从本地门禁到发布：本地 `release-check` 2 次，第 1 次集成 1 个脚本因内存准入偶发失败（B267），第 2 次全部通过；PR #280 两个 head 的 Windows CI 与 main CI 均一次通过；发布流程第 1 次因界面生命周期用例时序不稳失败，原提交重跑后通过。
