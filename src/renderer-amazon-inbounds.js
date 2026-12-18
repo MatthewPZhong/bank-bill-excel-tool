@@ -698,9 +698,12 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
                 : (date ? `${date} 没有${SECTION_TITLES[section]}数据` : `${SECTION_TITLES[section]}还没有数据`),
               extraClass: section === 'links' ? 'amazon-inbounds-link-table' : 'amazon-inbounds-result-table'
             });
+            // 只认这一次渲染的滚动区：换栏、换日期或重查后旧滚动区被替换，浏览器补发到它上面的滚动事件
+            //   （设了滚动位置后下一帧才派发）不能拿当前栏的数据去续载。
             const scroller = content.querySelector('[data-role="scroller"]');
             if (scroller) {
               scroller.addEventListener('scroll', () => {
+                if (!current(generation, version) || !scroller.isConnected) return;
                 if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 240) loadMore();
               });
             }
