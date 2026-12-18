@@ -705,7 +705,16 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
     ? fullRow(db, 'vcc_fin_op_module_state', 'singleton_id = 1', [])
     : null;
   const O = openingRows.length;
-  const expectedTotalChanges = 1 + runScope.R + runScope.childTotal + O;
+  // 预览与执行在同一把锁下由同一份证据得出，token 一致即说明重设首月的条件没变。
+  const resetsFirstMonth = evidence.targetType === DELETE_TARGET_TYPES.OPENING
+    && evidence.preview.resetsFirstMonth === true;
+  if (resetsFirstMonth && (!moduleState || moduleState.first_month !== evidence.targetMonth)) {
+    throw destructiveWriteError(STATE_CHANGED_CODE, STATE_CHANGED_MESSAGE);
+  }
+  const expectedModuleState = resetsFirstMonth
+    ? Object.freeze({ ...moduleState, first_month: null, updated_at: transactionTimestamp })
+    : moduleState;
+  const expectedTotalChanges = 1 + runScope.R + runScope.childTotal + O + (resetsFirstMonth ? 1 : 0);
   const operationType = deleteOperationType(evidence.targetType);
   const symbols = Object.freeze({
     R: runScope.R,
@@ -731,6 +740,7 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
     runIds: runScope.runIds,
     symbols,
     ...(opening ? { deletedOpenings } : {}),
+    ...(resetsFirstMonth ? { firstMonthReset: { from: evidence.targetMonth } } : {}),
     lockedPreviewTokenDigest: sha256(evidence.previewToken),
     expectedTotalChanges
   });
@@ -752,6 +762,13 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
       bindings: [evidence.targetMonth]
     });
   }
+  if (resetsFirstMonth) {
+    steps.push({
+      stepId: 'delete.reset-first-month',
+      expectedChanges: 1,
+      bindings: [transactionTimestamp, evidence.targetMonth]
+    });
+  }
   return freezePlan({
     operation: VCC_MUTATION_OPERATIONS.DELETE_DATA_TARGET,
     targetMonth: evidence.targetMonth,
@@ -763,6 +780,9 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
       ...runDeletionTableBudgets(runScope),
       ...(opening ? {
         [opening.tableName]: { inserts: 0, updates: 0, deletes: O, protection: 'planned-scope' }
+      } : {}),
+      ...(resetsFirstMonth ? {
+        vcc_fin_op_module_state: { inserts: 0, updates: 1, deletes: 0, protection: 'planned-scope' }
       } : {})
     },
     steps,
@@ -771,7 +791,8 @@ function buildResultOrOpeningDeletePlan(db, evidence, transactionTimestamp, prov
       operationType,
       auditEvidence,
       openingRows: Object.freeze(openingRows),
-      moduleState
+      moduleState: expectedModuleState,
+      resetsFirstMonth
     })
   });
 }
@@ -1336,7 +1357,8 @@ function assertResultOrOpeningDeletePostconditions(db, plan, stepResults) {
       remainingOpening !== 0
       || stableStringify(moduleState) !== stableStringify(post.moduleState)
       || !moduleState
-      || (post.targetType === DELETE_TARGET_TYPES.OPENING && moduleState.first_month !== plan.targetMonth)
+      || (post.targetType === DELETE_TARGET_TYPES.OPENING
+        && moduleState.first_month !== (post.resetsFirstMonth ? null : plan.targetMonth))
     ) {
       throw destructiveWriteError(
         'delete-invariant-failed',
@@ -1354,6 +1376,7 @@ function assertResultOrOpeningDeletePostconditions(db, plan, stepResults) {
       deletedOpeningCount: post.openingRows.length,
       deletedRunCount: post.runIds.length,
       firstMonth: post.moduleState.first_month,
+      ...(post.targetType === DELETE_TARGET_TYPES.OPENING ? { firstMonthReset: post.resetsFirstMonth === true } : {}),
       auditId
     });
   }

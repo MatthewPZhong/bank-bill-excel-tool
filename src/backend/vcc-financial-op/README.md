@@ -10,7 +10,8 @@
 | [mapped-lineage-contract.js](mapped-lineage-contract.js) | 导出 `assertMappedLineage(expected, mapped)` 与 `mappedContentHashForStoredVersion(expected, mapped)`；只依赖 content-hash-contract 与 definitions。 | 不写入状态、不重算或更新存储中的 hash；不读取原文件，不打开数据库，不执行导出。 |
 | [row-mapper.js](row-mapper.js) | 保留日期、币种、金额映射及业务行构造，使用并直接重导出 hash 合同函数和常量。 | 此模块仍可能通过日期规范化加载 Excel 库；只需纯 hash 的新调用方应直接引用 content-hash-contract。 |
 | [dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) | 原路径负责读取/重建及导出编排，直接调用 assertMappedLineage。 | IO/DB 权限仍属于原编排模块；纯校验不获得读取、发布、存储或资源关闭权限。 |
-| [review-export-plan.js](review-export-plan.js) / [review-export-contract.js](review-export-contract.js) | 生成待确认表的数据清单与版本信息（v3.2.30 起只有确认页，不附原表明细）。 | 不读取存档原件。主进程只用 `assertReviewCurrent` 比对版本；整月行数统计的 `assertReviewFresh` 只在后台线程执行，避免卡住界面。 |
+| [review-export-plan.js](review-export-plan.js) / [review-export-contract.js](review-export-contract.js) | 生成待确认表的数据清单与版本信息；请求带 `includeDifferenceDetails: true` 时清单另记差异明细每组行数（v3.2.32）。 | 不读取存档原件。主进程只用 `assertReviewCurrent` 比对版本；整月行数统计的 `assertReviewFresh` 只在后台线程执行，避免卡住界面。 |
+| [review-difference-details.js](review-difference-details.js) | 待确认表「差异明细」（v3.2.32）：差异组、每组行数与生效发生额、逐行单元格（含人工调整行）、每页筛选范围；写出与回读校验共用同一取数函数。 | 只读已入库的明细，不读原件。每组行数与清单不符时报 `state-changed`，「计入本币种金额」合计与确认页生效发生额不符时报 `vcc-review-detail-mismatch`；Pending 按流水币种、Pending 币种分别计入，CNY 与旧数据的 CNH 按 id 归并。 |
 
 ## 保持的行为与兼容
 
@@ -34,6 +35,16 @@ row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用
 
 回填记录写入 `vcc_fin_op_channel_corrections`，`origin` 为 `auto`；v3.2.17 至 v3.2.28 的人工补录为 `manual`，入口已移除，数据继续可读可导出。
 
+## v3.2.32：缺币种按 0、差异明细、重设首月
+
+设计与口径见 [spec](../../../changes/v3.2.32/feat/vcc-finop-feedback-v3232/spec.md)。
+
+| 改动 | 入口 | 要点 |
+| --- | --- | --- |
+| 系统财务OP 缺币种按 0 | [system-op-importer.js](system-op-importer.js) `buildSubjectSnapshot` | 补零的主体在 `raw_json` 记 `zeroFilledCurrencies`，完整主体不变；哈希只按余额，补零与明写 0 相同。审计行由 [repository.js](../vcc-financial-op-db/repository.js) `iterateSystemZeroFillAuditRows` 从 accepted 尝试生成，分类 `system_zero_fill`。数据管理导出的校验原表只出真实行、校验表补齐九行（[dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) `systemSnapshotRows`）。账单日期是 Excel 日期时按单元格实际日期定账期（`systemRowMonth`）：显示文字只是格式，`mm/dd/yyyy` 显示的 `06/11/2026` 按默认读法会被读成 11 月；显示文字按「月/日」「日/月」两种读法都对不上实际日期的月份时拒绝该主体（release 审查）。已有快照时同批拆成两份、余额又与已有不同，冲突审计同时记「币种」「财务余额」，两份互相关联。 |
+| 待确认表差异明细 | [review-difference-details.js](review-difference-details.js)、[review writer](../../main-process/vcc-financial-op-review-writer.js)、[review validator](../../main-process/vcc-financial-op-review-validator.js) | 准备阶段只数行；写出、回读各开只读事务现取，并先核对结果与数据集版本。不勾选或没有差异时产出与 v3.2.31 相同。 |
+| 删除首月期初重设首月 | [read-snapshot.js](read-snapshot.js) `openingDeleteResetsFirstMonth`、[destructive-write.js](destructive-write.js)、[mutation-policy.js](mutation-policy.js) `delete.reset-first-month` | 全模块没有归档、其他月份没有结果时，首月随期初清空；条件随删除证据进入预览 token，执行时在锁内重算。 |
+
 ## 验证与后续维护
 
 - [匹配规则](../../../tests/unit/backend/vcc-financial-op/channel-dispute-match.test.js)、[拒付导入](../../../tests/unit/backend/vcc-financial-op/dispute-import.test.js)、[拒付删除](../../../tests/unit/backend/vcc-financial-op/dispute-delete.test.js)、[新主体期初](../../../tests/unit/backend/vcc-financial-op/subject-opening.test.js)、[存储补齐](../../../tests/unit/backend/vcc-financial-op/storage-completion.test.js)单测，以及[端到端集成](../../../scripts/integration/vcc-financial-op-dispute-backfill.js)、[历史人工补录](../../../scripts/integration/vcc-financial-op-channel-correction.js)。
@@ -41,7 +52,8 @@ row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用
 - [固定 hash/lineage 合同测试](../../../tests/unit/backend/vcc-financial-op/mapped-lineage-contract.test.js)：固定基线输出、所有旧新版本、Pending 字段错误、异常优先级、兼容对象 identity、纯依赖冷加载，以及 review plan 不加载 writer。
 - [row mapper 测试](../../../tests/unit/backend/vcc-financial-op/row-mapper.test.js)、[Pending 历史迁移测试](../../../tests/unit/backend/vcc-financial-op/pending-contract-migration.test.js)：验证既有映射及历史兼容路径。
 - [dataset writer 测试](../../../tests/unit/main-process/vcc-financial-op-dataset-writer.test.js)：真实临时 SQLite/XLSX 的导出、原件血缘、旧版本和异常路径。
-- [review export 测试](../../../tests/unit/main-process/vcc-financial-op-review-export.test.js)：待确认表只有确认页、原件缺失不影响导出、结果过期与取消。
+- [review export 测试](../../../tests/unit/main-process/vcc-financial-op-review-export.test.js)：待确认表确认页、差异明细（计入金额合计等于当月发生额、人工调整行、分页与筛选范围、CNH 按入库顺序归并、合计不符与篡改、数据变化失败关闭）、原件缺失不影响导出、结果过期与取消。
+- v3.2.32：[系统财务OP 导入](../../../tests/unit/backend/vcc-financial-op/system-op-importer.test.js)（按 0 补齐）、[删除写入](../../../tests/unit/backend/vcc-financial-op/destructive-write.test.js)与[新主体期初](../../../tests/unit/backend/vcc-financial-op/subject-opening.test.js)（重设首月及用户场景）。
 - [调整及归档链集成测试](../../../scripts/integration/vcc-financial-op-adjustment-archive-chain.js)：保留真实导入、归档和 dataset 导出管线；实际执行结果见实施记录。
 
 本分支尚未集成 G8，`architecture/boundaries.json` 与 `legacy-allowlist.json` 尚不存在；当前冷加载检查已经约束纯模块的实际依赖。G8 集成时由其维护者登记已落地的两纯模块及传递依赖，不将本页作为机器规则已激活的证据。

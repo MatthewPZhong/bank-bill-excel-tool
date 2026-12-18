@@ -1,8 +1,8 @@
 (function initTemplateFilesDialogs(global) {
   'use strict';
 
-  const TYPE_LABELS = Object.freeze({ output: '输出模板', enum: '枚举字典', input: '输入原表', link: '链接表', reference: '示例参考' });
-  const TYPE_ORDER = Object.freeze(['output', 'enum', 'input', 'link', 'reference']);
+  const TYPE_LABELS = Object.freeze({ output: '输出模板', enum: '枚举字典', config: '配置表', input: '输入原表', reference: '示例参考' });
+  const TYPE_ORDER = Object.freeze(['output', 'enum', 'config', 'input', 'reference']);
   const READ_MODES = Object.freeze({
     runtime: { label: '运行时读取', tone: 'active', order: 0 },
     cached: { label: '缓存读取', tone: 'active', order: 1 },

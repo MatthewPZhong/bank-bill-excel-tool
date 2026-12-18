@@ -149,3 +149,21 @@ test('取消后的清理失败必须显示错误与残留路径，不能返回�
   assert.equal(s.service._taskStateForTests().active, false); assert.equal(fs.existsSync(s.output), false);
   mockedRemove.mock.restore(); remove(response.recoveryPaths[0], { recursive: true, force: true });
 });
+
+test('附带差异明细：请求键经真实 Worker 生效，结果带明细行数；键类型不对时拒绝', async (t) => {
+  const f = await createReviewFixture(t); const s = setup(f); forbidDml(f.db);
+  const response = await s.handler({ ...f.request, includeDifferenceDetails: true });
+  assert.equal(response.status, 'success', JSON.stringify(response));
+  assert.deepEqual([response.sheetCount, response.differenceDetailsIncluded, response.detailSheetCount, response.detailRowCount], [2, true, 1, 10]);
+  const phases = [...new Set(s.state.progress.map((p) => p.phase))];
+  for (const phase of ['preparing-details', 'writing-details', 'validating-details']) assert.ok(phases.includes(phase), phase);
+  const finalWrite = s.state.progress.filter((p) => p.phase === 'writing-details').at(-1);
+  assert.deepEqual([finalWrite.rows, finalWrite.totalRows], [10, 10]);
+  fs.unlinkSync(s.output);
+  const plain = await s.handler({ ...f.request, includeDifferenceDetails: false });
+  assert.deepEqual([plain.status, plain.sheetCount, plain.differenceDetailsIncluded, plain.detailRowCount], ['success', 1, false, 0]);
+  for (const includeDifferenceDetails of ['true', 1, null]) {
+    const rejected = await s.handler({ ...f.request, includeDifferenceDetails });
+    assert.equal(rejected.status, 'error', String(includeDifferenceDetails));
+  }
+});

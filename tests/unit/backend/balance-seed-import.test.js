@@ -1826,8 +1826,9 @@ test.describe('readBalanceSeedImportFile 行号、单次读取与工作表核对
   test('结构白名单（W2）不误拒：assets 下由 Excel、WPS、Apache POI 等保存的 xlsx 都能通过核对', () => {
     const { scanXlsxFormulaCache } = require('../../../src/backend/file-service/readers');
     const dir = path.join(__dirname, '../../../assets');
-    const names = fs.readdirSync(dir).filter((name) => name.endsWith('.xlsx'));
-    assert.ok(names.length >= 20, `assets 下的 xlsx：${names.length} 个`);
+    // 含按模块分的子目录（VCC财务OP校验/、平盘对账数据处理/），v3.2.32 平盘模板移入子目录后顶层只剩 19 个
+    const names = fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith('.xlsx'));
+    assert.ok(names.length >= 30, `assets 下的 xlsx：${names.length} 个`);
     names.forEach((name) => {
       const workbook = XLSX.read(fs.readFileSync(path.join(dir, name)), { type: 'buffer', cellDates: false, dense: true, sheetStubs: true, sheets: 0, bookFiles: true });
       assert.ok(scanXlsxFormulaCache(workbook, workbook.SheetNames[0]), name);

@@ -432,11 +432,11 @@ test('result delete 显式删除五张 child 后按 1+R+ΣC 删除 runs', (t) =>
   verify.close();
 });
 
-test('opening delete 复用五 child 显式预算并保持 module first_month 只读', (t) => {
-  const dbPath = createTempDb(t);
+function seedFirstMonthOpening(dbPath, { otherMonthRun = null } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON');
   seedCalculatedRunWithChildren(db, '2026-07');
+  if (otherMonthRun) seedCalculatedRunWithChildren(db, otherMonthRun);
   db.prepare(`
     UPDATE vcc_fin_op_module_state
     SET first_month = '2026-07', updated_at = '2026-08-11 09:00:00'
@@ -451,20 +451,67 @@ test('opening delete 复用五 child 显式预算并保持 module first_month �
   seedLegacyUnresolvedAttempt(db, '2026-07');
   const moduleBefore = db.prepare('SELECT * FROM vcc_fin_op_module_state').get();
   db.close();
-  const snapshot = deletePreview(dbPath, '2026-07', DELETE_TARGET_TYPES.OPENING);
-  assert.equal(snapshot.deletable, true);
-  const result = executeDelete(dbPath, snapshot);
-  assert.equal(result.deletedOpeningCount, 1);
-  assert.equal(result.deletedRunCount, 1);
-  assert.equal(result.firstMonth, '2026-07');
+  return moduleBefore;
+}
+
+function openingDeleteAudit(dbPath) {
   const verify = new DatabaseSync(dbPath, { readOnly: true });
-  assert.equal(verify.prepare('SELECT COUNT(*) AS count FROM vcc_fin_op_opening_balances').get().count, 0);
+  try {
+    return {
+      openingCount: verify.prepare('SELECT COUNT(*) AS count FROM vcc_fin_op_opening_balances').get().count,
+      moduleState: verify.prepare('SELECT * FROM vcc_fin_op_module_state').get(),
+      evidence: JSON.parse(verify.prepare(`
+        SELECT evidence_json FROM vcc_fin_op_operation_audit
+        WHERE operation_type = 'delete_opening_initialization' AND status = 'success'
+      `).get().evidence_json)
+    };
+  } finally { verify.close(); }
+}
+
+test('opening delete：全模块无归档、其他月份无结果时首月一并清空，五 child 显式预算 +1 步', (t) => {
+  const dbPath = createTempDb(t);
+  const moduleBefore = seedFirstMonthOpening(dbPath);
+  const snapshot = deletePreview(dbPath, '2026-07', DELETE_TARGET_TYPES.OPENING);
+  assert.deepEqual([snapshot.deletable, snapshot.resetsFirstMonth, snapshot.firstMonth], [true, true, '2026-07']);
+  const result = executeDelete(dbPath, snapshot);
+  assert.deepEqual([result.deletedOpeningCount, result.deletedRunCount, result.firstMonth, result.firstMonthReset], [1, 1, null, true]);
+  const state = openingDeleteAudit(dbPath);
+  assert.equal(state.openingCount, 0);
+  assert.equal(state.moduleState.first_month, null);
+  assert.notEqual(state.moduleState.updated_at, moduleBefore.updated_at);
+  assert.deepEqual({ ...state.moduleState, first_month: moduleBefore.first_month, updated_at: moduleBefore.updated_at }, { ...moduleBefore },
+    '只改首月与更新时间');
+  assert.equal(state.evidence.expectedTotalChanges, 9);
+  assert.deepEqual(state.evidence.firstMonthReset, { from: '2026-07' });
+});
+
+test('opening delete：其他月份仍有结果时首月保持只读', (t) => {
+  const dbPath = createTempDb(t);
+  const moduleBefore = seedFirstMonthOpening(dbPath, { otherMonthRun: '2026-08' });
+  const snapshot = deletePreview(dbPath, '2026-07', DELETE_TARGET_TYPES.OPENING);
+  assert.deepEqual([snapshot.deletable, snapshot.resetsFirstMonth], [true, false]);
+  const result = executeDelete(dbPath, snapshot);
+  assert.deepEqual([result.deletedOpeningCount, result.deletedRunCount, result.firstMonth, result.firstMonthReset], [1, 1, '2026-07', false]);
+  const state = openingDeleteAudit(dbPath);
+  assert.equal(state.openingCount, 0);
+  assert.deepEqual(state.moduleState, moduleBefore);
+  assert.equal(state.evidence.expectedTotalChanges, 8);
+  assert.equal(Object.hasOwn(state.evidence, 'firstMonthReset'), false);
+});
+
+test('opening delete：预览后别的月份多出结果，执行按状态变化拒绝，首月与期初都不动', (t) => {
+  const dbPath = createTempDb(t);
+  const moduleBefore = seedFirstMonthOpening(dbPath);
+  const snapshot = deletePreview(dbPath, '2026-07', DELETE_TARGET_TYPES.OPENING);
+  assert.equal(snapshot.resetsFirstMonth, true);
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON');
+  seedCalculatedRunWithChildren(db, '2026-08');
+  db.close();
+  assert.throws(() => executeDelete(dbPath, snapshot), { code: 'state-changed' });
+  const verify = new DatabaseSync(dbPath, { readOnly: true });
   assert.deepEqual(verify.prepare('SELECT * FROM vcc_fin_op_module_state').get(), moduleBefore);
-  const audit = verify.prepare(`
-    SELECT evidence_json FROM vcc_fin_op_operation_audit
-    WHERE operation_type = 'delete_opening_initialization' AND status = 'success'
-  `).get();
-  assert.equal(JSON.parse(audit.evidence_json).expectedTotalChanges, 8);
+  assert.equal(verify.prepare('SELECT COUNT(*) AS count FROM vcc_fin_op_opening_balances').get().count, 1);
   verify.close();
 });
 

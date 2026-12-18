@@ -1,6 +1,6 @@
 // 设置 · 模板文件「用户版本」集成验证（真实主库迁移 + 真实各模块写出）
 //   覆盖：导入并启用后，资金对账、重复入金、VCC 结果导出（Worker）按用户版本样式写出，表头与数据不变；
-//         平盘银行对账单模板仍可导入并启用（v3.2.26 平盘后端清空后暂无写出方，模板资源保留）；
+//         （v3.2.32 平盘银行对账单模板随旧平盘专用模板删除，旧用户版本的处理见 position-redo-templates.js）；
 //         恢复默认后回到内置样式；版本文件被改动时导出中止并指向设置；重建服务（模拟重启）后状态保持；
 //         版本文件只落 {userData}/template-resources/。
 //
@@ -23,7 +23,6 @@ const { DuplicateInboundMatchService } = require('../../src/main-process/duplica
 const { createVccFinancialOpService } = require('../../src/main-process/vcc-financial-op-service');
 const { createResultExportFixture } = require('../../tests/helpers/vcc-result-export');
 const { MAIL_HEADERS } = require('../../src/main-process/duplicate-inbound-match/excel-writer');
-const { POSITION_BANK_HEADERS } = require('../../src/main-process/template-resources/position-structures');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const MARK = 'FF00B050';
@@ -147,27 +146,6 @@ async function run() {
       assert.equal(mailSheet.getCell('E2').value, '12.34');
       assert.equal(fillOf(written.worksheets[1].getCell('A1')), MARK);
     }],
-    ['平盘银行对账单模板：后端清空后仍可导入并启用，经来源取得的当前版本即导入的那份且仍为 49 列', async () => {
-      const file = await restyle('assets/平盘银行对账单.xlsx', path.join(files, 'position.xlsx'), (workbook) => {
-        workbook.getWorksheet('渠道对账单').getColumn(4).width = 29;
-      });
-      const version = await importAndEnable(service, 'position-bank', file);
-      assert.equal(version.label, 'V2');
-      const lease = await service.source('position-bank', 'position-reconciliation-process').acquire({ label: '平盘银行数据导出' });
-      try {
-        const workbook = new ExcelJS.Workbook();
-        if (lease.bytes) await workbook.xlsx.load(lease.bytes);
-        else await workbook.xlsx.readFile(lease.filePath);
-        const sheet = workbook.getWorksheet('渠道对账单');
-        assert.equal(sheet.getColumn(4).width, 29);
-        assert.deepEqual(headerRow(sheet, POSITION_BANK_HEADERS.length), [...POSITION_BANK_HEADERS]);
-        assert.equal(String(sheet.getRow(1).getCell(POSITION_BANK_HEADERS.length + 1).value ?? ''), '');
-      } finally {
-        lease.release();
-      }
-      const { resource } = await service.get('position-bank');
-      assert.deepEqual([resource.current.source, resource.current.label], ['user', 'V2']);
-    }],
     ['VCC 结果导出：Pending 计算表版本字节经 Main 交给 Worker，按该样式写出并通过正式校验', async () => {
       const file = await restyle('assets/VCC财务OP校验/移除归档Pending发生额计算表.xlsx', path.join(files, 'pending.xlsx'), (workbook) => {
         workbook.worksheets[0].getCell('A1').fill = markFill;
@@ -205,25 +183,19 @@ async function run() {
       assert.equal(fs.existsSync(outputPath), false);
       const { resource } = await service.get('dup-recall-mail');
       assert.equal(resource.current.validation, 'failed');
-      // 平盘模板同样受版本文件校验保护：改动后取用被拒。
-      fs.appendFileSync(path.join(userData, 'template-resources', 'position-bank', 'v2.xlsx'), Buffer.from('tamper'));
-      await assert.rejects(
-        service.source('position-bank', 'position-reconciliation-process').acquire({ label: '平盘银行数据导出' }),
-        /当前版本 V2 不可用：版本文件已被修改/
-      );
     }],
     ['重建服务后版本、当前指针与变更记录保持；版本文件只在 userData/template-resources', async () => {
       service = createService();
       const listed = await service.list();
       const current = Object.fromEntries(listed.resources.filter((item) => item.current.source === 'user').map((item) => [item.id, item.current.label]));
-      assert.deepEqual(current, { 'bank-statement': 'V2', 'dup-recall-mail': 'V2', 'position-bank': 'V2', 'vcc-pending-calc': 'V2' });
+      assert.deepEqual(current, { 'bank-statement': 'V2', 'dup-recall-mail': 'V2', 'vcc-pending-calc': 'V2' });
       const changes = service.listChanges().changes.map((change) => `${change.resourceId}:${change.action}`);
       assert.deepEqual(changes, [
-        'vcc-pending-calc:导入并启用', 'position-bank:导入并启用', 'bank-statement:导入并启用',
+        'vcc-pending-calc:导入并启用', 'bank-statement:导入并启用',
         'dup-recall-mail:导入并启用', 'prefund-unbalanced:恢复默认', 'prefund-unbalanced:导入并启用'
       ]);
       const stored = fs.readdirSync(path.join(userData, 'template-resources')).sort();
-      assert.deepEqual(stored, ['bank-statement', 'dup-recall-mail', 'position-bank', 'prefund-unbalanced', 'vcc-pending-calc']);
+      assert.deepEqual(stored, ['bank-statement', 'dup-recall-mail', 'prefund-unbalanced', 'vcc-pending-calc']);
     }]
   ];
 

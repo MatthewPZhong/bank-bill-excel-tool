@@ -1,7 +1,8 @@
 'use strict';
 
 // Amazon Inbounds单管理：主面板（导入文件 / 开始运行 / 导出文件 / 数据管理）与各弹窗。
-//   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md；换算、比对与落库都在主进程，这里只做交互。
+//   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md 与 changes/v3.2.32/feat/amazon-inbounds-daily-batch/spec.md；
+//   换算、比对与落库都在主进程，这里只做交互。
 (function installAmazonInboundsController(global) {
   const OWNER = 'amazon-inbounds';
   const PAGE_SIZE = 500;
@@ -10,6 +11,20 @@
   const SECTION_TITLES = Object.freeze({ results: '结果表', raw: '原始表', links: '关联表' });
   // 右对齐的金额列（按表头名）。
   const NUMBER_HEADERS = Object.freeze(['amount', '[PayableToMerchant (INR)]', 'FX Rate', 'USD']);
+  const pad2 = (value) => String(value).padStart(2, '0');
+
+  // 本机当天的日期（YYYY-MM-DD），数据管理三栏日期框的默认值。
+  function localDateText(date = new Date()) {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  }
+
+  // 运行记录的起止是 payment_id 写法（日期-Batch #）：同一天时写成“制单日期 …，Batch # 起 - 止”。
+  function runRangeText(run) {
+    const [fromDate, fromBatch] = String(run.batchFrom || '').split('-');
+    const [toDate, toBatch] = String(run.batchTo || '').split('-');
+    if (fromDate && fromDate === toDate) return `制单日期 ${fromDate}，Batch # ${fromBatch} - ${toBatch}`;
+    return `payment_id ${run.batchFrom} - ${run.batchTo}`;
+  }
 
   function createAmazonInboundsController({ api, panel, modalHost }) {
     if (!api || !panel || !modalHost) throw new TypeError('Amazon Inbounds单管理控制器缺少领域依赖');
@@ -251,12 +266,12 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
 
     function runSummaryText(preflight, remake) {
       if (!remake) {
-        return `本次制单 ${preflight.fileCount} 个文件，共 ${preflight.rowCount} 行，Batch # ${preflight.batchFrom} - ${preflight.batchTo}`;
+        return `本次制单 ${preflight.fileCount} 个文件，共 ${preflight.rowCount} 行，制单日期 ${preflight.batchDate}，Batch # ${preflight.batchFrom} - ${preflight.batchTo}`;
       }
       const fresh = preflight.newRows > 0
-        ? `，${preflight.newRows} 行分配新的 Batch # ${preflight.batchFrom} - ${preflight.batchTo}`
+        ? `，${preflight.newRows} 行按制单日期 ${preflight.batchDate} 分配新的 Batch # ${preflight.batchFrom} - ${preflight.batchTo}`
         : '';
-      return `重新制单 ${preflight.rowCount} 行：${preflight.keptRows} 行沿用原 Batch #${fresh}`;
+      return `重新制单 ${preflight.rowCount} 行：${preflight.keptRows} 行沿用原制单日期与 Batch #${fresh}`;
     }
 
     // 得到确认后的汇率文本；取消时为 null。【返回】回到第一步并保留已输入的值。
@@ -286,7 +301,9 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           <div class="amazon-inbounds-dialog-body">
             <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}</p>
             <p class="amazon-inbounds-fx-confirm">INR/USD = <strong data-role="fx-value"></strong></p>
-            <p class="amazon-inbounds-fx-note notice-box">确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Ref 取今天的日期。</p>
+            <p class="amazon-inbounds-fx-note notice-box">${escapeHtml(remake
+    ? '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。'
+    : '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 按今天的日期接着编号，Ref = 日期 + Batch # + “-” + 文件名后 6 位。')}</p>
           </div>
           <div class="dialog-actions right">
             <button class="primary-btn small" type="button" data-action="confirm">确认</button>
@@ -351,7 +368,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         return null;
       }
       setStatus('正在制单…', 'info');
-      const result = await track(api.run({ fxRate, expectedRevision: preflight.revision, ...(remake ? { remakeToken } : {}) }));
+      const result = await track(api.run({ fxRate, expectedRevision: preflight.revision, expectedBatchDate: preflight.batchDate, ...(remake ? { remakeToken } : {}) }));
       if (!live(generation)) return null;
       if (!succeeded(result)) {
         discardToken(remakeToken);
@@ -361,7 +378,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       applyState(result.state);
       const done = result.run;
       setStatus(
-        `${remake ? '重新制单' : '制单'}完成：${done.rowCount} 行，Batch # ${done.batchFrom} - ${done.batchTo}，Ref ${done.ref}。可点击【导出文件】`,
+        `${remake ? '重新制单' : '制单'}完成：${done.rowCount} 行，${runRangeText(done)}。可点击【导出文件】`,
         'success'
       );
       return result;
@@ -391,7 +408,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           const agreed = await confirmDialog({
             title: '重新制单',
             message: `所选 ${prepared.fileCount} 个文件共 ${prepared.rowCount} 行，与之前导入的原始表完全一致。是否需要重新制单？`,
-            detailLines: ['重新制单沿用原 Batch #，按重新置入的汇率覆盖 FX Rate、USD 和 Ref。']
+            detailLines: ['重新制单沿用原制单日期与 Batch #，按重新置入的汇率覆盖 FX Rate 和 USD，Ref 与 payment_id 不变；已不在关联表里的行按今天的日期分配新的 Batch #。']
           });
           if (!live(generation)) return null;
           if (!agreed) {
@@ -474,43 +491,13 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       if (modal) modal.dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
     }
 
-    // 原始表【导出】：先选导入日期区间。得到 { startDate, endDate }，取消为 null。
-    function chooseDateRange({ startDate = '', endDate = '' }) {
-      return openValueDialog({
-        title: '导出原始表',
-        initialFocusSelector: '[data-field="start"]',
-        contentHtml: `
-        <div class="amazon-inbounds-dialog-body">
-          <div class="amazon-inbounds-range-fields">
-            <label><span>开始日期</span><input class="amazon-inbounds-input" type="date" data-field="start" value="${escapeHtml(startDate)}" /></label>
-            <label><span>结束日期</span><input class="amazon-inbounds-input" type="date" data-field="end" value="${escapeHtml(endDate)}" /></label>
-          </div>
-          <p class="amazon-inbounds-field-error" data-role="error" hidden></p>
-        </div>
-        <div class="dialog-actions right">
-          <button class="primary-btn small" type="button" data-action="confirm">确认</button>
-          <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
-        </div>
-      `
-      }, (modal) => {
-        const start = modal.dialog.querySelector('[data-field="start"]');
-        const end = modal.dialog.querySelector('[data-field="end"]');
-        const error = modal.dialog.querySelector('[data-role="error"]');
-        const fail = (message) => { error.textContent = message; error.hidden = false; };
-        [start, end].forEach((input) => input.addEventListener('input', () => { error.hidden = true; }));
-        modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => modal.close());
-        modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', () => {
-          if (!start.value || !end.value) return fail('请选择开始日期和结束日期');
-          if (start.value > end.value) return fail('开始日期不能晚于结束日期');
-          return modal.submit({ startDate: start.value, endDate: end.value });
-        });
-      });
-    }
-
     function openDataManager({ initialSection = 'results' } = {}) {
+      // 三栏各自的日期（YYYY-MM-DD，空串为全部）：打开时都是本机当天。结果表、关联表按制单日期，原始表按导入日期。
+      const today = localDateText();
       const managerState = {
         section: Object.hasOwn(SECTION_TITLES, initialSection) ? initialSection : 'results',
         queries: { results: '', raw: '', links: '' },
+        dates: { results: today, raw: today, links: today },
         busy: false
       };
       // 当前栏已加载的内容：分页表记 headers / rows / total，原始表记文件列表与读取时的修订号。
@@ -540,6 +527,10 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
               <h3 data-role="manager-title"></h3>
               <div class="amazon-inbounds-manager-tools">
                 <span class="amazon-inbounds-count" data-role="count"></span>
+                <div class="amazon-inbounds-date-field">
+                  <input class="amazon-inbounds-date" type="date" data-field="date" min="1900-01-01" max="9999-12-31" aria-label="日期" />
+                  <button class="secondary-btn small amazon-inbounds-date-clear" type="button" data-action="clear-date">清空</button>
+                </div>
                 <input class="amazon-inbounds-search" type="search" data-field="search" placeholder="查询" aria-label="查询" autocomplete="off" spellcheck="false" />
               </div>
             </div>
@@ -559,6 +550,8 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       const title = modal.dialog.querySelector('[data-role="manager-title"]');
       const count = modal.dialog.querySelector('[data-role="count"]');
       const search = modal.dialog.querySelector('[data-field="search"]');
+      const dateInput = modal.dialog.querySelector('[data-field="date"]');
+      const clearDateButton = modal.dialog.querySelector('[data-action="clear-date"]');
       const importButton = modal.dialog.querySelector('[data-action="import-links"]');
       const exportButton = modal.dialog.querySelector('[data-action="export"]');
       const returnButton = modal.dialog.querySelector('[data-action="return"]');
@@ -567,10 +560,16 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
       function updateButtons() {
         const loaded = view.section === managerState.section;
         importButton.disabled = managerState.busy || managerState.section !== 'links';
-        importButton.title = managerState.section === 'links' ? '导入修改后的关联表，确认后同步修改结果表' : '仅「关联表」栏可导入';
+        importButton.title = managerState.section === 'links'
+          ? '导入修改后的关联表，确认后同步修改结果表；选了日期时只替换这一天的行'
+          : '仅「关联表」栏可导入';
         exportButton.disabled = managerState.busy || !loaded;
+        exportButton.title = managerState.dates[managerState.section] ? '导出所选日期的数据' : '日期已清空，导出全部数据';
         returnButton.disabled = managerState.busy;
         search.disabled = managerState.busy;
+        dateInput.disabled = managerState.busy;
+        clearDateButton.disabled = managerState.busy || (!managerState.dates[managerState.section] && !dateInput.validity?.badInput);
+        dateInput.title = managerState.section === 'raw' ? '按导入日期筛选' : '按制单日期筛选';
       }
 
       function setCount() {
@@ -602,7 +601,9 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const version = renderVersion;
         view.loadingMore = true;
         try {
-          const page = await listPage(section, { query: managerState.queries[section], offset: view.rows.length, limit: PAGE_SIZE });
+          const page = await listPage(section, {
+            query: managerState.queries[section], date: managerState.dates[section], offset: view.rows.length, limit: PAGE_SIZE
+          });
           if (!current(generation, version)) return;
           if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
           const body = content.querySelector('tbody');
@@ -631,7 +632,10 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
 
       function rawFilesHtml(files) {
         if (!files.length) {
-          return `<div class="amazon-inbounds-empty">${managerState.queries.raw ? '没有符合条件的原始表' : '还没有导入过原始表'}</div>`;
+          const empty = managerState.queries.raw
+            ? '没有符合条件的原始表'
+            : (managerState.dates.raw ? `${managerState.dates.raw} 没有导入的原始表` : '还没有导入过原始表');
+          return `<div class="amazon-inbounds-empty">${escapeHtml(empty)}</div>`;
         }
         return `
         <div class="table-wrapper amazon-inbounds-table-wrap">
@@ -660,6 +664,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const version = ++renderVersion;
         const section = managerState.section;
         const query = managerState.queries[section];
+        const date = managerState.dates[section];
         modal.dialog.querySelectorAll('[data-section]').forEach((button) => {
           const selected = button.dataset.section === section;
           button.classList.toggle('active', selected);
@@ -667,6 +672,8 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         });
         title.textContent = SECTION_TITLES[section];
         if (search.value !== query) search.value = query;
+        // 换栏或重取时把日期框对齐当前栏的日期；填了一半的内容（值为空串）也清掉。
+        if (dateInput.value !== date || dateInput.validity?.badInput) dateInput.value = date;
         view = { section: '', headers: [], rows: [], total: 0, files: [], revision: null, loadingMore: false };
         content.setAttribute('aria-busy', 'true');
         content.innerHTML = '<div class="amazon-inbounds-loading">正在读取…</div>';
@@ -674,19 +681,21 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         updateButtons();
         try {
           if (section === 'raw') {
-            const listed = await api.listRawFiles({ query });
+            const listed = await api.listRawFiles({ query, date });
             if (!current(generation, version)) return;
             if (!succeeded(listed)) throw new Error(failureText(listed, '读取失败'));
             view = { ...view, section, files: listed.rows || [], revision: listed.revision };
             content.innerHTML = rawFilesHtml(view.files);
             bindRawActions();
           } else {
-            const page = await listPage(section, { query, offset: 0, limit: PAGE_SIZE });
+            const page = await listPage(section, { query, date, offset: 0, limit: PAGE_SIZE });
             if (!current(generation, version)) return;
             if (!succeeded(page)) throw new Error(failureText(page, '读取失败'));
             view = { ...view, section, headers: page.headers || [], rows: page.rows || [], total: Number(page.total) || 0 };
             content.innerHTML = tableHtml(view.headers, view.rows, {
-              emptyText: query ? '没有符合条件的数据' : `${SECTION_TITLES[section]}还没有数据`,
+              emptyText: query
+                ? '没有符合条件的数据'
+                : (date ? `${date} 没有${SECTION_TITLES[section]}数据` : `${SECTION_TITLES[section]}还没有数据`),
               extraClass: section === 'links' ? 'amazon-inbounds-link-table' : 'amazon-inbounds-result-table'
             });
             const scroller = content.querySelector('[data-role="scroller"]');
@@ -775,47 +784,56 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         });
       }
 
+      // 日期框只删掉年、月、日中的一段时，值也是空串，但这不是【清空】：不能按全部日期去导出、整表替换。
+      function dateIncomplete() {
+        if (!(dateInput.validity && dateInput.validity.badInput)) return false;
+        showMessage('日期未填完整', '请把日期填完整；要查看、导出或导入全部日期的数据，请点【清空】', 'error');
+        return true;
+      }
+
+      // 【导出】：导出当前栏所选日期的数据，日期清空时导出全部。
       function exportSection() {
+        if (dateIncomplete()) return null;
         const section = managerState.section;
+        const date = managerState.dates[section];
         return runManagerAction(async (generation) => {
-          let payload = { section };
-          if (section === 'raw') {
-            const dates = view.files.map((file) => String(file.importedAt || '').slice(0, 10)).filter(Boolean).sort();
-            const range = await chooseDateRange({ startDate: dates[0] || '', endDate: dates[dates.length - 1] || '' });
-            if (!live(generation) || !range) return;
-            payload = { section, ...range };
-          }
-          const result = await track(api.exportData(payload));
+          const result = await track(api.exportData({ section, date }));
           if (!live(generation) || cancelled(result)) return;
           if (!succeeded(result)) showMessage('导出失败', failureText(result, '导出未完成'), 'error');
-          else showMessage('导出完成', `已导出${SECTION_TITLES[section]} ${result.rowCount} 行：${result.fileName}`, 'success');
+          else showMessage('导出完成', `已导出${SECTION_TITLES[section]}${date ? `（${date}）` : '全量'} ${result.rowCount} 行：${result.fileName}`, 'success');
         });
       }
 
-      // 关联表【导入】：选文件 → 与现有关联表比对 → 确认页 → 整表替换，结果表随之变化。
+      // 关联表【导入】：选文件 → 与现有关联表比对 → 确认页 → 替换，结果表随之变化。
+      //   选了日期时只替换这一天的行（文件里只能有这一天的行），日期清空时整表替换。
       function importLinks() {
+        if (dateIncomplete()) return null;
+        const date = managerState.dates.links;
         return runManagerAction(async (generation) => {
-          const prepared = await track(api.prepareLinkImport());
+          const prepared = await track(api.prepareLinkImport({ date }));
           if (!live(generation) || cancelled(prepared)) return;
           if (!succeeded(prepared)) {
             showMessage('导入失败', failureText(prepared, '导入未完成'), 'error');
             return;
           }
           const summary = prepared.summary || {};
+          const scope = prepared.scopeDate ? `${prepared.scopeDate} 的关联表` : '现有关联表';
           if (!prepared.changed) {
             // 与库内一致不等于与换算结果一致：之前保存过手工更正的 USD 时，这里照样提示行数。
             const mismatch = summary.usdMismatch > 0
               ? `其中 ${summary.usdMismatch} 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，现有关联表里也是这些值。`
               : '';
-            showMessage('没有变化', `「${prepared.fileName}」与现有关联表完全一致（${summary.unchanged || 0} 行），无需导入。${mismatch}`, 'info');
+            showMessage('没有变化', `「${prepared.fileName}」与${scope}完全一致（${summary.unchanged || 0} 行），无需导入。${mismatch}`, 'info');
             return;
           }
           const agreed = await confirmDialog({
             title: '确认导入关联表',
-            message: `用「${prepared.fileName}」替换现有关联表：`,
+            message: prepared.scopeDate
+              ? `用「${prepared.fileName}」替换 ${prepared.scopeDate} 的关联表（其他日期不变）：`
+              : `用「${prepared.fileName}」替换整张关联表（全部日期）：`,
             detailLines: [
               `新增 ${summary.added} 行，修改 ${summary.modified} 行，删除 ${summary.removed} 行，不变 ${summary.unchanged} 行`,
-              `关联表与结果表：${prepared.resultRowsBefore} 行 → ${prepared.resultRowsAfter} 行`
+              `${prepared.scopeDate ? `${prepared.scopeDate} 的` : ''}关联表与结果表：${prepared.resultRowsBefore} 行 → ${prepared.resultRowsAfter} 行`
             ],
             warning: summary.usdMismatch > 0
               ? `有 ${summary.usdMismatch} 行的 USD 与 INR ÷ FX Rate 的计算结果不一致，将按文件里的值保存。`
@@ -857,6 +875,31 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         searchTimer = setTimeout(applySearch, SEARCH_DELAY_MS);
       });
       search.addEventListener('keydown', (event) => { if (event.key === 'Enter') applySearch(); });
+      // 改日期时把查询框里还没生效的词一起带上（输入后防抖还没到就改了日期）。
+      const applyDate = (value) => {
+        if (managerState.busy) return;
+        if (searchTimer !== null) clearTimeout(searchTimer);
+        searchTimer = null;
+        const section = managerState.section;
+        const query = search.value.trim();
+        if (managerState.dates[section] === value && managerState.queries[section] === query) return;
+        managerState.dates[section] = value;
+        managerState.queries[section] = query;
+        render();
+      };
+      // 填了一半的日期不生效（列表仍是上一个日期），等填完整或点【清空】。
+      dateInput.addEventListener('change', () => {
+        if (!(dateInput.validity && dateInput.validity.badInput)) applyDate(dateInput.value);
+      });
+      // 日期框填了一半时值也是空串：先把控件本身清掉，再按全部日期重取（日期本来就是空的也要清掉控件里那一半）。
+      clearDateButton.addEventListener('click', () => {
+        if (managerState.busy) return;
+        dateInput.value = '';
+        applyDate('');
+        updateButtons();
+      });
+      // 填了一半时值不变、可能不触发 input：键盘编辑与离开时也刷新【清空】是否可用。
+      ['input', 'keyup', 'blur'].forEach((type) => dateInput.addEventListener(type, updateButtons));
       importButton.addEventListener('click', importLinks);
       exportButton.addEventListener('click', exportSection);
       returnButton.addEventListener('click', () => modal.close());

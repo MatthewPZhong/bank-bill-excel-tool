@@ -3722,8 +3722,97 @@ function ensureBankAccountSnapshotSupport(db) {
 //   渠道 / 模板被删除后该行在读取时判为失效。纯新增表，幂等。
 // v3.2.26：Amazon Inbounds单管理的长期台账（原始表文件与行、制单运行记录、关联表、关联表变更留痕）。
 //   结果表由关联表派生，不单独建表；amazon_inbounds_state 为单行修订号，每次写入加 1，用于界面预检后的过期判定。
-//   金额、汇率、USD 以十进制文本保存；Batch # 为 6 位数字文本，全表唯一。纯新增表，幂等。
-function ensureAmazonInboundsSupport(db) {
+//   金额、汇率、USD 以十进制文本保存。纯新增表，幂等。
+// v3.2.32：关联表加制单日期 batch_date（YYYYMMDD）。Batch # 改为按制单日期每天从 0001 起编的 4 位号，唯一键改为
+//   （batch_date, batch_no）；之前制单的行保留 6 位全局流水与 8 位 Ref，batch_date 取它的 Ref（即当时的制单日期）。
+//   Ref 改为“日期 + Batch # + - + 文件名后 6 位”，不再在表上约束为 8 位数字（由服务层校验）。
+//   SQLite 改不了约束，旧库在一个事务内建新表、复制、换名（rebuildAmazonInboundsLinkRows）；有数据时先备份（事务外）。
+//   返回重建的结论 { status: 'skipped' | 'migrated' | 'backup-failed' | 'migration-failed', ... }；失败时旧表不变，下次启动重试。
+const AMAZON_INBOUNDS_LINK_ROW_COLUMNS = Object.freeze([
+  'id', 'batch_no', 'file_name', 'store_name', 'amazon_seller_id', 'statement_number', 'shipment_number', 'payable_inr',
+  'approved_by', 'approved_on', 'fx_rate', 'usd', 'seller_id', 'ref', 'raw_row_id', 'raw_file_id', 'run_id', 'updated_at'
+]);
+
+function amazonInboundsLinkRowsTableSql(table, { ifNotExists = false } = {}) {
+  return `
+    CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${table} (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_date TEXT NOT NULL CHECK (length(batch_date) = 8 AND batch_date NOT GLOB '*[^0-9]*'),
+      batch_no TEXT NOT NULL CHECK (length(batch_no) IN (4, 6) AND batch_no NOT GLOB '*[^0-9]*'),
+      file_name TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      amazon_seller_id TEXT NOT NULL,
+      statement_number TEXT NOT NULL,
+      shipment_number TEXT NOT NULL,
+      payable_inr TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      approved_on TEXT NOT NULL,
+      fx_rate TEXT NOT NULL,
+      usd TEXT NOT NULL,
+      seller_id TEXT NOT NULL,
+      ref TEXT NOT NULL CHECK (ref <> ''),
+      raw_row_id INTEGER,
+      raw_file_id INTEGER,
+      run_id INTEGER,
+      updated_at TEXT NOT NULL,
+      UNIQUE (batch_date, batch_no)
+    );
+  `;
+}
+
+// 关联表的索引（一条原始行只挂一行关联表行的唯一索引在内）。新库建表后建；旧库重建时在换表的同一个事务里建。
+const AMAZON_INBOUNDS_LINK_ROW_INDEXES_SQL = `
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_row
+    ON amazon_inbounds_link_rows(raw_row_id) WHERE raw_row_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_file
+    ON amazon_inbounds_link_rows(raw_file_id);
+  CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_run
+    ON amazon_inbounds_link_rows(run_id);
+`;
+
+function rebuildAmazonInboundsLinkRows(db, createBackupFn) {
+  if (hasColumn(db, 'amazon_inbounds_link_rows', 'batch_date')) return { status: 'skipped' };
+  const rowCount = Number(db.prepare('SELECT COUNT(1) AS cnt FROM amazon_inbounds_link_rows').get().cnt);
+  let backupPath = null;
+  if (rowCount > 0 && typeof createBackupFn === 'function') {
+    try {
+      backupPath = createBackupFn('pre-amazon-inbounds-daily-batch');
+    } catch (error) {
+      return { status: 'backup-failed', error };
+    }
+  }
+  const columns = AMAZON_INBOUNDS_LINK_ROW_COLUMNS.join(', ');
+  const staging = 'amazon_inbounds_link_rows_daily_batch';
+  try {
+    db.exec('BEGIN');
+    // 自增序号沿用旧表的：删掉的行的 id 不再分给新行（历史表的快照里记着 id）。
+    const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'amazon_inbounds_link_rows'").get();
+    db.exec(`
+      DROP TABLE IF EXISTS ${staging};
+      ${amazonInboundsLinkRowsTableSql(staging)}
+      INSERT INTO ${staging} (batch_date, ${columns})
+      SELECT ref, ${columns} FROM amazon_inbounds_link_rows ORDER BY id ASC;
+    `);
+    const copied = Number(db.prepare(`SELECT COUNT(1) AS cnt FROM ${staging}`).get().cnt);
+    if (copied !== rowCount) throw new Error(`关联表复制行数不一致：原 ${rowCount} 行，复制 ${copied} 行`);
+    // 旧表的索引随旧表删掉；新表的索引在提交前建好，建不成就整体回滚，旧表与旧索引都还在。
+    db.exec(`DROP TABLE amazon_inbounds_link_rows; ALTER TABLE ${staging} RENAME TO amazon_inbounds_link_rows;`);
+    db.exec(AMAZON_INBOUNDS_LINK_ROW_INDEXES_SQL);
+    if (sequence) {
+      const updated = db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'amazon_inbounds_link_rows'").run(sequence.seq);
+      if (!Number(updated.changes)) {
+        db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('amazon_inbounds_link_rows', ?)").run(sequence.seq);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch (_rollbackError) { /* 事务可能未开启 */ }
+    return { status: 'migration-failed', backupPath, error };
+  }
+  return { status: 'migrated', backupPath, rowCount };
+}
+
+function ensureAmazonInboundsSupport(db, createBackupFn) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS amazon_inbounds_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -3763,32 +3852,7 @@ function ensureAmazonInboundsSupport(db) {
       batch_to TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS amazon_inbounds_link_rows (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      batch_no TEXT NOT NULL UNIQUE CHECK (length(batch_no) = 6 AND batch_no NOT GLOB '*[^0-9]*'),
-      file_name TEXT NOT NULL,
-      store_name TEXT NOT NULL,
-      amazon_seller_id TEXT NOT NULL,
-      statement_number TEXT NOT NULL,
-      shipment_number TEXT NOT NULL,
-      payable_inr TEXT NOT NULL,
-      approved_by TEXT NOT NULL,
-      approved_on TEXT NOT NULL,
-      fx_rate TEXT NOT NULL,
-      usd TEXT NOT NULL,
-      seller_id TEXT NOT NULL,
-      ref TEXT NOT NULL CHECK (length(ref) = 8 AND ref NOT GLOB '*[^0-9]*'),
-      raw_row_id INTEGER,
-      raw_file_id INTEGER,
-      run_id INTEGER,
-      updated_at TEXT NOT NULL
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_row
-      ON amazon_inbounds_link_rows(raw_row_id) WHERE raw_row_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_raw_file
-      ON amazon_inbounds_link_rows(raw_file_id);
-    CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_rows_run
-      ON amazon_inbounds_link_rows(run_id);
+    ${amazonInboundsLinkRowsTableSql('amazon_inbounds_link_rows', { ifNotExists: true })}
     CREATE TABLE IF NOT EXISTS amazon_inbounds_link_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       operation TEXT NOT NULL,
@@ -3819,6 +3883,10 @@ function ensureAmazonInboundsSupport(db) {
     CREATE INDEX IF NOT EXISTS idx_amazon_inbounds_link_history_raw_row
       ON amazon_inbounds_link_history(raw_row_id, id);
   `);
+  const rebuilt = rebuildAmazonInboundsLinkRows(db, createBackupFn);
+  // 新库（或之前已重建过）补建索引；这次重建的在换表的事务里已建好；重建失败时旧表与它的索引原样留着，不动。
+  if (rebuilt.status === 'skipped') db.exec(AMAZON_INBOUNDS_LINK_ROW_INDEXES_SQL);
+  return rebuilt;
 }
 
 // v3.2.30：业务OP校验的目录表。主库只存目录，每份数据（类型 + 日期 + BU）与每个结果版本的批量数据

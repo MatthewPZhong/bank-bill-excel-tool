@@ -126,3 +126,183 @@ test('写出后的文件被改动时校验不通过：金额、差异底色、�
     await assert.rejects(validateReviewWorkbook({ ...options, filePath }), { code: 'vcc-review-validation-failed' }, mutation);
   }
 });
+
+const { DETAIL_HEADERS } = require('../../../src/backend/vcc-financial-op/review-difference-details');
+const withDetails = (f, name, overrides = {}) => optionsFor(f, name, { request: { ...f.request, includeDifferenceDetails: true }, ...overrides });
+const detailRows = (sheet) => {
+  const rows = [];
+  sheet.eachRow((row) => rows.push(DETAIL_HEADERS.map((_header, index) => row.getCell(index + 1).value)));
+  return rows;
+};
+const column = (header) => DETAIL_HEADERS.indexOf(header);
+
+test('勾选附带差异明细：确认页后接「差异明细」，列出有差异的主体×币种当月全部计入行，计入金额合计等于当月发生额', async (t) => {
+  const f = await createReviewFixture(t);
+  const options = withDetails(f, 'details');
+  const { prepared, written, checked, book } = await exportReview(options);
+  assert.deepEqual(book.worksheets.map((sheet) => sheet.name), ['待确认表', '差异明细']);
+  assert.deepEqual([written.sheetCount, checked.sheetCount, written.detailRowCount, checked.detailRowCount, prepared.detailRowCount], [2, 2, 10, 10, 10]);
+  const [header, ...rows] = detailRows(book.worksheets[1]);
+  assert.deepEqual(header, [...DETAIL_HEADERS]);
+  // 夹具每个主体：USD 充值 10.25、费用 -2、Pending 金额 -5；EUR 通道 3、Pending 流水 5。系统财务OP全为 0，USD 和 EUR 有差异。
+  // 顺序：确认页主体顺序 → 币种列顺序 → 充值清退、费用及换汇、通道、Pending。
+  assert.deepEqual(rows.map((row) => [row[0], row[1], row[2], row[column('计入本币种金额')]]), ['甲', '乙'].flatMap((subject) => [
+    [subject, 'EUR', 'VCC通道明细', 3], [subject, 'EUR', 'VCC_移除归档Pending账单', 5],
+    [subject, 'USD', 'VCC充值清退明细', 10.25], [subject, 'USD', 'VCC费用及换汇明细', -2], [subject, 'USD', 'VCC_移除归档Pending账单', -5]
+  ]));
+  const review = getEffectiveRunResult(f.db, f.run.id).review;
+  for (const subject of review.subjects) {
+    for (const currency of ['EUR', 'USD']) {
+      const contributed = rows.filter((row) => row[0] === subject.subject && row[1] === currency)
+        .reduce((sum, row) => sum + Number(row[column('计入本币种金额')]), 0);
+      const movement = Number(subject.summaries.effectiveCalculatedBalance[currency]) - Number(subject.summaries.openingBalance[currency]);
+      assert.equal(contributed, movement, `${subject.subject} ${currency} 明细合计等于当月计算减期初`);
+    }
+    assert.equal(rows.some((row) => row[0] === subject.subject && !['EUR', 'USD'].includes(row[1])), false, '无差异币种不列明细');
+  }
+  const recharge = rows.find((row) => row[2] === 'VCC充值清退明细' && row[0] === '甲');
+  assert.deepEqual([recharge[column('业务键')], recharge[column('原表文件名')], recharge[column('Sheet')], typeof recharge[column('行号')]],
+    ['0001-甲', '全部主体.xlsx', '充值', 'number']);
+  const pending = rows.find((row) => row[2] === 'VCC_移除归档Pending账单' && row[0] === '甲' && row[1] === 'USD');
+  assert.deepEqual([pending[column('Pending币种')], pending[column('Pending金额')], pending[column('流水币种')], pending[column('流水金额')], pending[column('是否错币')], pending[column('发生额')]],
+    ['USD', -5, 'EUR', 5, '是', null]);
+});
+
+test('不勾选或没有差异时与 v3.2.31 相同，只有「待确认表」一张 Sheet', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'] });
+  const plain = await exportReview(optionsFor(f, 'plain'));
+  assert.deepEqual(plain.book.worksheets.map((sheet) => sheet.name), ['待确认表']);
+  assert.equal(plain.prepared.detailRowCount, null);
+  assert.equal(readReviewManifest(path.join(f.dir, 'plain.json')).detail, null);
+});
+
+test('差异明细超过单页行数时续「差异明细-2」；明细被篡改或数据变化时失败关闭', async (t) => {
+  const f = await createReviewFixture(t);
+  const options = withDetails(f, 'paged');
+  await prepareReviewManifest(options);
+  const manifest = readReviewManifest(options.manifestPath);
+  manifest.detail.maxDataRowsPerSheet = 5;
+  fs.writeFileSync(options.manifestPath, JSON.stringify(manifest));
+  const written = await writeReviewWorkbook(options);
+  const checked = await validateReviewWorkbook(options);
+  assert.deepEqual([written.detailSheetCount, checked.sheetCount], [2, 3]);
+  const book = new ExcelJS.Workbook(); await book.xlsx.readFile(options.filePath);
+  assert.deepEqual(book.worksheets.map((sheet) => sheet.name), ['待确认表', '差异明细', '差异明细-2']);
+  assert.deepEqual(book.worksheets.slice(1).map((sheet) => sheet.rowCount), [6, 6]);
+  // 筛选覆盖每页表头和全部明细行。
+  const pagedZip = await JSZip.loadAsync(fs.readFileSync(options.filePath));
+  for (const entry of ['xl/worksheets/sheet2.xml', 'xl/worksheets/sheet3.xml']) {
+    assert.match(await pagedZip.file(entry).async('string'), /<autoFilter ref="A1:T6"\/>/, entry);
+  }
+
+  const bytes = fs.readFileSync(options.filePath);
+  for (const mutation of ['amount', 'drop-row', 'header-only-filter']) {
+    const zip = await JSZip.loadAsync(bytes);
+    const entry = 'xl/worksheets/sheet3.xml';
+    const xml = await zip.file(entry).async('string');
+    const altered = mutation === 'amount'
+      ? xml.replace(/(<c r="J2"[^>]*><v>)([^<]+)/, (_m, head, value) => `${head}${Number(value) + 1}`)
+      : mutation === 'header-only-filter' ? xml.replace('<autoFilter ref="A1:T6"/>', '<autoFilter ref="A1:T1"/>')
+        : xml.replace(/<row r="6"[\s\S]*?<\/row>/, '');
+    assert.notEqual(altered, xml, mutation);
+    zip.file(entry, altered);
+    const filePath = path.join(f.dir, `${mutation}.xlsx`);
+    fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+    await assert.rejects(validateReviewWorkbook({ ...options, filePath }), { code: 'vcc-review-validation-failed' }, mutation);
+  }
+
+  // 准备之后明细行变了：写出时按行数核对拦下。
+  f.db.prepare("UPDATE vcc_fin_op_effective_rows SET stat_currency='GBP' WHERE source_type='channel' AND subject='甲'").run();
+  await assert.rejects(writeReviewWorkbook({ ...options, filePath: path.join(f.dir, 'changed.xlsx') }), { code: 'state-changed' });
+});
+
+test('旧数据存为 CNH 的明细计入 CNY 组，与 CNY 行按入库顺序归并；合计与确认页发生额对不上时拒绝', async (t) => {
+  const f = await createReviewFixture(t);
+  const { planDifferenceDetails, iterateDifferenceDetailCells } = require('../../../src/backend/vcc-financial-op/review-difference-details');
+  // 两条通道明细都归到甲：先入库的存为旧 CNH，后入库的是 CNY。按币种分别取会把后入库的 CNY 排在前面。
+  const [low, high] = f.db.prepare("SELECT id, idempotency_key FROM vcc_fin_op_effective_rows WHERE source_type='channel' ORDER BY id").all();
+  f.db.prepare("UPDATE vcc_fin_op_effective_rows SET subject='甲', stat_currency='CNH' WHERE id=?").run(low.id);
+  f.db.prepare("UPDATE vcc_fin_op_effective_rows SET subject='甲', stat_currency='CNY' WHERE id=?").run(high.id);
+  f.db.prepare("UPDATE vcc_fin_op_effective_rows SET flow_currency='CNH' WHERE source_type='pending_archive_removal' AND subject='甲'").run();
+  const projection = { currencies: CURRENCIES, blocks: [{ subject: '甲', balanced: CURRENCIES.map((currency) => currency !== 'CNY') }] };
+  const effective = (amount) => ({ run: { targetMonth: '2026-06', runId: f.run.id },
+    balances: [{ subject: '甲', currency: 'CNY', effectivePeriodAmount: amount }] });
+  const detail = planDifferenceDetails(f.db, effective('11'), projection);
+  assert.deepEqual(detail.groups, [{ subject: '甲', currency: 'CNY', rowCount: 3, expectedAmount: '11' }]);
+  const rows = [...iterateDifferenceDetailCells(f.db, detail)];
+  assert.deepEqual(rows.map((cells) => [cells[1].v, cells[2].v, cells[column('计入本币种金额')].v, cells[column('业务键')].v]), [
+    ['CNY', 'VCC通道明细', '3', low.idempotency_key], ['CNY', 'VCC通道明细', '3', high.idempotency_key],
+    ['CNY', 'VCC_移除归档Pending账单', '5', rows[2][column('业务键')].v]
+  ]);
+  // 明细合计 11 与确认页发生额 12 对不上：说明有计入的金额没列出来，不导出。
+  assert.throws(() => [...iterateDifferenceDetailCells(f.db, planDifferenceDetails(f.db, effective('12'), projection))],
+    { code: 'vcc-review-detail-mismatch' });
+});
+
+test('人工调整计入差异明细：每条调整一行带调整原因，组合计等于确认页生效发生额；只有调整的币种也列出', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'] });
+  const options = listAdjustmentOptions(f.db, f.run.id).options;
+  const recharge = options.find((o) => o.subject === '甲' && o.sourceType === 'recharge_refund');
+  const channel = options.find((o) => o.subject === '甲' && o.sourceType === 'channel');
+  let revision = f.request.expectedResultRevision;
+  addRunAdjustment({ db: f.db, runId: f.run.id, rowKey: recharge.rowKey, currency: 'USD', adjustmentAmount: '1', reason: '复核 USD', expectedResultRevision: revision++ });
+  // GBP 当月没有发生额，系统财务OP 为 0：调整后出现差异，明细里只有这一条调整。
+  addRunAdjustment({ db: f.db, runId: f.run.id, rowKey: channel.rowKey, currency: 'GBP', adjustmentAmount: '1', reason: '复核 GBP', expectedResultRevision: revision++ });
+  const { book } = await exportReview(withDetails(f, 'adjusted-details', { request: { ...f.request, expectedResultRevision: revision, includeDifferenceDetails: true } }));
+  const [, ...rows] = detailRows(book.worksheets[1]);
+  assert.deepEqual(rows.map((row) => [row[1], row[2], row[column('计入本币种金额')], row[column('调整原因')]]), [
+    ['EUR', 'VCC通道明细', 3, null], ['EUR', 'VCC_移除归档Pending账单', 5, null],
+    ['GBP', '人工调整：VCC通道明细', 1, '复核 GBP'],
+    ['USD', 'VCC充值清退明细', 10.25, null], ['USD', 'VCC费用及换汇明细', -2, null], ['USD', 'VCC_移除归档Pending账单', -5, null],
+    ['USD', '人工调整：VCC充值清退明细', 1, '复核 USD']
+  ]);
+  const gbp = rows.find((row) => row[1] === 'GBP');
+  assert.deepEqual([gbp[column('MID')], gbp[column('通道名称')], gbp[column('原表文件名')], gbp[column('行号')]],
+    [channel.categoryMajor || null, channel.categoryMinor || null, null, null]);
+  const usd = rows.find((row) => row[2] === '人工调整：VCC充值清退明细');
+  assert.deepEqual([usd[column('业务子类型')], usd[column('对手部门')]], [recharge.categoryMajor || null, recharge.categoryMinor || null]);
+  const [subject] = getEffectiveRunResult(f.db, f.run.id).review.subjects;
+  for (const currency of ['EUR', 'GBP', 'USD']) {
+    const contributed = rows.filter((row) => row[1] === currency).reduce((sum, row) => sum + Number(row[column('计入本币种金额')]), 0);
+    const movement = Number(subject.summaries.effectiveCalculatedBalance[currency]) - Number(subject.summaries.openingBalance[currency]);
+    assert.equal(contributed, movement, `${currency} 明细合计等于当月计算减期初`);
+  }
+});
+
+test('有差异组却没有明细行：发生额不为 0 时准备阶段拒绝；为 0 时只导出确认页，写出和校验仍逐组核对', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'] });
+  const { planDifferenceDetails } = require('../../../src/backend/vcc-financial-op/review-difference-details');
+  const projection = { currencies: CURRENCIES, blocks: [{ subject: '甲', balanced: CURRENCIES.map((currency) => currency !== 'GBP') }] };
+  const effective = (amount) => ({ run: { targetMonth: '2026-06', runId: f.run.id },
+    balances: [{ subject: '甲', currency: 'GBP', effectivePeriodAmount: amount }] });
+  // GBP 当月没有明细：发生额为 8 说明明细不全。
+  assert.throws(() => planDifferenceDetails(f.db, effective('8'), projection), { code: 'vcc-review-detail-mismatch' });
+  assert.deepEqual(planDifferenceDetails(f.db, effective('0'), projection).groups,
+    [{ subject: '甲', currency: 'GBP', rowCount: 0, expectedAmount: '0' }]);
+
+  // 差异只来自期初或系统余额的组：不建明细页，但写出和校验照样核对该组仍没有行。
+  const options = withDetails(f, 'empty-groups');
+  await prepareReviewManifest(options);
+  const manifest = readReviewManifest(options.manifestPath);
+  manifest.detail = { ...manifest.detail, groups: [{ subject: '甲', currency: 'GBP', rowCount: 0, expectedAmount: '0' }], totalRows: 0 };
+  fs.writeFileSync(options.manifestPath, JSON.stringify(manifest));
+  const written = await writeReviewWorkbook(options);
+  const checked = await validateReviewWorkbook(options);
+  assert.deepEqual([written.sheetCount, written.differenceDetailsIncluded, written.detailRowCount, checked.sheetCount], [1, true, 0, 1]);
+  f.db.prepare("UPDATE vcc_fin_op_effective_rows SET stat_currency='GBP' WHERE source_type='channel' AND subject='甲'").run();
+  await assert.rejects(validateReviewWorkbook(options), { code: 'vcc-review-validation-failed' });
+  await assert.rejects(writeReviewWorkbook({ ...options, filePath: path.join(f.dir, 'empty-groups-changed.xlsx') }), { code: 'state-changed' });
+});
+
+test('同币种 Pending 两侧相加超过 Excel 15 位有效数字时拒绝附带明细，不写成无法求和的文本', async (t) => {
+  const f = await createReviewFixture(t, { subjects: ['甲'] });
+  const { planDifferenceDetails, iterateDifferenceDetailCells } = require('../../../src/backend/vcc-financial-op/review-difference-details');
+  f.db.prepare(`UPDATE vcc_fin_op_effective_rows SET flow_currency='USD', flow_amount='20000000000000', pending_amount='-0.01'
+    WHERE source_type='pending_archive_removal' AND subject='甲'`).run();
+  const projection = { currencies: CURRENCIES, blocks: [{ subject: '甲', balanced: CURRENCIES.map((currency) => currency !== 'USD') }] };
+  const detail = planDifferenceDetails(f.db, { run: { targetMonth: '2026-06', runId: f.run.id },
+    balances: [{ subject: '甲', currency: 'USD', effectivePeriodAmount: '20000000000008.24' }] }, projection);
+  assert.throws(() => [...iterateDifferenceDetailCells(f.db, detail)], (error) => (
+    error.code === 'vcc-review-detail-mismatch' && /19999999999999\.99/.test(error.message) && /15 位有效数字/.test(error.message)
+  ));
+});

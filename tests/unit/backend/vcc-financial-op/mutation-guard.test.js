@@ -226,6 +226,8 @@ test('registry 保持 C1 adjustment 预算为 2 且 C1 operation 零大表 step'
       'vcc_fin_op_import_anomalies',
       'vcc_fin_op_import_records',
       'vcc_fin_op_import_rows',
+      // v3.2.32：删除首月期初时清空首月（delete.reset-first-month）。
+      'vcc_fin_op_module_state',
       'vcc_fin_op_opening_balances',
       'vcc_fin_op_operation_audit',
       'vcc_fin_op_pending_currency_totals',

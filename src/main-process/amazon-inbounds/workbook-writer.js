@@ -114,9 +114,10 @@ function sequenceCell(seqText, label) {
   return /^(0|[1-9]\d{0,14})$/.test(seqText) ? Number(seqText) : textCell(seqText, label);
 }
 
-// Ref 是 8 位数字：写成数值会丢掉前导零的（如 02010910）写成文本，读回来还是原样。
+// Ref：v3.2.32 起是“日期 + Batch # + - + 6 位数字”，写成文本；之前制单的行是 8 位日期，照旧写数值（与当时导出的文件一致），
+//   写成数值会丢掉前导零的（如 02010910）写成文本，读回来还是原样。
 function refCell(ref) {
-  return /^[1-9]\d*$/.test(ref) ? Number(ref) : ref;
+  return /^[1-9]\d{7}$/.test(ref) ? Number(ref) : ref;
 }
 
 function styleRow(row, font, alignment) {
@@ -126,12 +127,12 @@ function styleRow(row, font, alignment) {
   });
 }
 
-// 结果表：payment_id = Ref-Batch #，amount 为数值（模板未设数字格式）。
+// 结果表：payment_id = 制单日期-Batch #，amount 为数值（模板未设数字格式）。
 async function buildResultWorkbook(linkRows) {
   const { workbook, sheet } = createSheet(RESULT_WIDTHS);
   styleRow(sheet.addRow([...RESULT_HEADERS]), RESULT_HEADER_FONT, {});
   for (const row of linkRows) {
-    const paymentId = buildPaymentId(row.ref, row.batchNo);
+    const paymentId = buildPaymentId(row.batchDate, row.batchNo);
     styleRow(
       sheet.addRow([
         paymentId,
@@ -159,7 +160,7 @@ async function buildLinkWorkbook(linkRows, { maxContentUnits } = {}) {
   });
   linkRows.forEach((row, index) => {
     const rowNumber = index + 2;
-    const where = `Batch # ${row.batchNo} 的`;
+    const where = `payment_id ${buildPaymentId(row.batchDate, row.batchNo)} 的`;
     const usdValue = numericCell(row.usd, `${where} USD `);
     const usdMatchesFormula = usdFromInr(row.payableInr, row.fxRate) === row.usd;
     const approvedOnSerial = isoToExcelSerial(row.approvedOn);

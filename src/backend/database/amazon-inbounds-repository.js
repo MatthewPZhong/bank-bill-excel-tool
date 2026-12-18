@@ -1,7 +1,8 @@
 'use strict';
 
 // v3.2.26：Amazon Inbounds单管理仓储。表由 migrations.ensureAmazonInboundsSupport 建立。
-//   只做读写，不做换算：Batch #、USD、Ref 由服务层算好传入。每个写操作一个事务，结束时修订号加 1；
+//   只做读写，不做换算：制单日期、Batch #、USD、Ref 由服务层算好传入。
+//   v3.2.32 起关联表行的键是（制单日期 batch_date, Batch #）：Batch # 按天编号，旧行保留 6 位全局流水。每个写操作一个事务，结束时修订号加 1；
 //   调用方带上预检时读到的修订号（expectedRevision），事务内不一致即整体回滚（AmazonInboundsStateChangedError）。
 //   覆盖或删除关联表行之前，把原行写进 amazon_inbounds_link_history。
 
@@ -20,8 +21,24 @@ class AmazonInboundsStateChangedError extends Error {
   }
 }
 
+// v3.2.32 关联表加制单日期的迁移（migrations.rebuildAmazonInboundsLinkRows）在启动时备份或重建失败，会留着旧表、
+//   下次启动重试。这期间按新口径的读写都做不了：概览、每个写事务和数据管理按日期读关联表的入口先核对，提示重启，
+//   不让原始表之类先写进去、再在之后的读取里报错。
+class AmazonInboundsMigrationPendingError extends Error {
+  constructor() {
+    super('Amazon Inbounds单关联表的升级（v3.2.32 增加制单日期）尚未完成，请重启应用后重试；仍不成功请查看活动日志');
+    this.name = 'AmazonInboundsMigrationPendingError';
+    this.code = 'migration-pending';
+  }
+}
+
+function assertLinkRowsMigrated(db) {
+  const column = db.prepare("SELECT 1 AS found FROM pragma_table_info('amazon_inbounds_link_rows') WHERE name = 'batch_date'").get();
+  if (!column) throw new AmazonInboundsMigrationPendingError();
+}
+
 const LINK_SELECT = `
-  id, batch_no AS batchNo, file_name AS fileName, store_name AS storeName, amazon_seller_id AS amazonSellerId,
+  id, batch_date AS batchDate, batch_no AS batchNo, file_name AS fileName, store_name AS storeName, amazon_seller_id AS amazonSellerId,
   statement_number AS statementNumber, shipment_number AS shipmentNumber, payable_inr AS payableInr,
   approved_by AS approvedBy, approved_on AS approvedOn, fx_rate AS fxRate, usd, seller_id AS sellerId, ref,
   raw_row_id AS rawRowId, raw_file_id AS rawFileId, run_id AS runId, updated_at AS updatedAt
@@ -32,6 +49,20 @@ const RAW_ROW_SELECT = `
   r.payable_inr AS payableInr, r.approved_by AS approvedBy, r.approved_on_text AS approvedOnText,
   r.approved_on AS approvedOn, r.fingerprint
 `;
+
+// 关联表的排序：制单日期、Batch #。
+const LINK_ORDER = 'batch_date, batch_no';
+
+function compareLinkRows(left, right) {
+  if (left.batchDate !== right.batchDate) return left.batchDate < right.batchDate ? -1 : 1;
+  if (left.batchNo !== right.batchNo) return left.batchNo < right.batchNo ? -1 : 1;
+  return 0;
+}
+
+// 按制单日期过滤（YYYYMMDD）；不给日期时不过滤。
+function batchDateClause(batchDate) {
+  return batchDate ? { where: 'WHERE batch_date = ?', params: [batchDate] } : { where: '', params: [] };
+}
 
 function getRevision(db) {
   const row = db.prepare('SELECT revision FROM amazon_inbounds_state WHERE id = ?').get(STATE_ID);
@@ -50,6 +81,7 @@ function bumpRevision(db) {
 function writeTransaction(db, expectedRevision, work) {
   db.exec('BEGIN IMMEDIATE');
   try {
+    assertLinkRowsMigrated(db);
     const actual = getRevision(db);
     if (expectedRevision !== null && expectedRevision !== undefined && expectedRevision !== actual) {
       throw new AmazonInboundsStateChangedError(expectedRevision, actual);
@@ -113,25 +145,29 @@ function linkRowsByIds(db, ids) {
 function insertLinkRows(db, rows, { runId = null, updatedAt }) {
   const insert = db.prepare(`
     INSERT INTO amazon_inbounds_link_rows (
-      batch_no, file_name, store_name, amazon_seller_id, statement_number, shipment_number, payable_inr,
+      batch_date, batch_no, file_name, store_name, amazon_seller_id, statement_number, shipment_number, payable_inr,
       approved_by, approved_on, fx_rate, usd, seller_id, ref, raw_row_id, raw_file_id, run_id, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   for (const row of rows) {
     insert.run(
-      row.batchNo, row.fileName, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber,
+      row.batchDate, row.batchNo, row.fileName, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber,
       row.payableInr, row.approvedBy, row.approvedOn, row.fxRate, row.usd, row.sellerId, row.ref,
       row.rawRowId ?? null, row.rawFileId ?? null, row.runId ?? runId, updatedAt
     );
   }
 }
 
-function getMaxBatchNumber(db) {
-  const row = db.prepare('SELECT MAX(batch_no) AS maxBatch FROM amazon_inbounds_link_rows').get();
+// 某个制单日期现有的最大 Batch #（只看 4 位号；旧行的 6 位全局流水不参与按天编号）。
+function getMaxBatchNumber(db, batchDate) {
+  const row = db.prepare(`
+    SELECT MAX(batch_no) AS maxBatch FROM amazon_inbounds_link_rows WHERE batch_date = ? AND length(batch_no) = 4
+  `).get(String(batchDate || ''));
   return row && row.maxBatch ? Number(row.maxBatch) : 0;
 }
 
 function getOverview(db) {
+  assertLinkRowsMigrated(db);
   const pending = db.prepare(`
     SELECT COUNT(*) AS fileCount, COALESCE(SUM(row_count), 0) AS rowCount
     FROM amazon_inbounds_raw_files WHERE status = 'pending'
@@ -143,8 +179,7 @@ function getOverview(db) {
     pendingFileCount: pending.fileCount,
     pendingRowCount: pending.rowCount,
     rawFileCount: files.total,
-    linkRowCount: links.total,
-    maxBatchNumber: getMaxBatchNumber(db)
+    linkRowCount: links.total
   };
 }
 
@@ -223,13 +258,14 @@ function listRemakeItems(db, rawRowIds) {
 }
 
 // 制单 / 重新制单落库：写运行记录、新增关联表行、覆盖已有行的汇率 / USD / Ref，并把涉及的文件标为已制单。
-//   inserts：新行（含 batchNo、rawRowId、rawFileId）；updates：[{ id, fxRate, usd, ref }]。
+//   inserts：新行（含 batchDate、batchNo、rawRowId、rawFileId）；updates：[{ id, fxRate, usd, ref }]。
+//   运行记录的 ref 存制单日期，batch_from / batch_to 存本次涉及的行里最小、最大的 payment_id（日期-Batch #）。
 function applyRun(db, { expectedRevision, kind, fxRate, ref, createdAt, inserts = [], updates = [], linkedFileIds = [], historyOperation }) {
   if (!inserts.length && !updates.length) throw new TypeError('没有需要制单的行');
   return writeTransaction(db, expectedRevision, () => {
     const before = linkRowsByIds(db, updates.map((item) => item.id));
     if (before.length !== updates.length) throw new AmazonInboundsStateChangedError(expectedRevision, getRevision(db));
-    const batchNumbers = [...inserts.map((row) => row.batchNo), ...before.map((row) => row.batchNo)].sort();
+    const batchNumbers = [...inserts, ...before].map((row) => `${row.batchDate}-${row.batchNo}`).sort();
     const runId = Number(db.prepare(`
       INSERT INTO amazon_inbounds_runs (kind, fx_rate, ref, row_count, batch_from, batch_to, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -262,23 +298,42 @@ function getRun(db, runId) {
   `).get(runId) || null;
 }
 
-// 关联表的一页，按 Batch # 排序。按内容查询由服务层在显示文本上做（金额、时间的显示写法与存储写法不同）。
+// 关联表的一页，按制单日期、Batch # 排序；给了 batchDate（YYYYMMDD）时只取这一天。
+//   按内容查询由服务层在显示文本上做（金额、时间的显示写法与存储写法不同）。
 function listLinkRows(db, options = {}) {
+  assertLinkRowsMigrated(db);
   const { offset, limit } = pageOf(options);
-  const total = db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows').get().total;
+  const { where, params } = batchDateClause(options.batchDate);
+  const total = db.prepare(`SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows ${where}`).get(...params).total;
   const rows = db.prepare(`
-    SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ORDER BY batch_no LIMIT ? OFFSET ?
-  `).all(limit, offset);
+    SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ${where} ORDER BY ${LINK_ORDER} LIMIT ? OFFSET ?
+  `).all(...params, limit, offset);
   return { total, offset, rows };
 }
 
-// 按 id 取关联表行，按 Batch # 排序；已不存在的 id 不返回。
+function countLinkRows(db, { batchDate } = {}) {
+  assertLinkRowsMigrated(db);
+  const { where, params } = batchDateClause(batchDate);
+  return Number(db.prepare(`SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows ${where}`).get(...params).total);
+}
+
+// 按 id 取关联表行，按制单日期、Batch # 排序；已不存在的 id 不返回。
 function listLinkRowsByIds(db, ids) {
-  return linkRowsByIds(db, Array.isArray(ids) ? ids : []).sort((left, right) => (left.batchNo < right.batchNo ? -1 : 1));
+  return linkRowsByIds(db, Array.isArray(ids) ? ids : []).sort(compareLinkRows);
 }
 
 function countLinkRowsByRun(db, runId) {
   return db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows WHERE run_id = ?').get(runId).total;
+}
+
+// 某次运行的行现在的行数与 payment_id（制单日期-Batch #）起止，取法与运行记录相同（字符串最小、最大）。
+//   回导可能改了这些行的日期、号码或删掉边界行，运行记录里存的起止会过时；没有行时 first、last 为 null。
+function linkRowRangeByRun(db, runId) {
+  const row = db.prepare(`
+    SELECT COUNT(*) AS total, MIN(batch_date || '-' || batch_no) AS first, MAX(batch_date || '-' || batch_no) AS last
+    FROM amazon_inbounds_link_rows WHERE run_id = ?
+  `).get(runId);
+  return { total: row.total, first: row.first ?? null, last: row.last ?? null };
 }
 
 // 已制单、但关联表里已经没有对应行的原始行（它的关联表行被回导删掉，或来源被换给了别的行），
@@ -320,21 +375,43 @@ function listFormerLinkWritings(db) {
   `).all();
 }
 
-function listAllLinkRows(db) {
-  return db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ORDER BY batch_no`).all();
+// 全部关联表行；给了 batchDate（YYYYMMDD）时只取这一天。
+function listAllLinkRows(db, { batchDate } = {}) {
+  assertLinkRowsMigrated(db);
+  const { where, params } = batchDateClause(batchDate);
+  return db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows ${where} ORDER BY ${LINK_ORDER}`).all(...params);
 }
 
 function listLinkRowsByRun(db, runId) {
-  return db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE run_id = ? ORDER BY batch_no`).all(runId);
+  return db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE run_id = ? ORDER BY ${LINK_ORDER}`).all(runId);
 }
 
-function listRawFiles(db, { query } = {}) {
-  const { where, params } = searchClause(query, ['f.file_name']);
+// 导入时间的本机日期（YYYY-MM-DD）条件；不给日期时不限。
+function importedDateClause(importedDate, alias = '') {
+  return importedDate
+    ? { condition: `substr(${alias}imported_at, 1, 10) = ?`, params: [importedDate] }
+    : { condition: '', params: [] };
+}
+
+// 原始表文件列表：query 按文件名查，importedDate（YYYY-MM-DD）按导入时间的本机日期过滤，两者同时给时取交集。
+function listRawFiles(db, { query, importedDate } = {}) {
+  const search = searchClause(query, ['f.file_name']);
+  const dated = importedDateClause(importedDate, 'f.');
+  const conditions = [search.where.replace(/^WHERE /, ''), dated.condition].filter(Boolean);
+  const where = conditions.length ? `WHERE ${conditions.map((item) => `(${item})`).join(' AND ')}` : '';
   return db.prepare(`
     SELECT f.id, f.file_name AS fileName, f.imported_at AS importedAt, f.row_count AS rowCount, f.status,
       (SELECT COUNT(*) FROM amazon_inbounds_link_rows l WHERE l.raw_file_id = f.id) AS linkRowCount
     FROM amazon_inbounds_raw_files f ${where} ORDER BY f.id DESC
-  `).all(...params);
+  `).all(...search.params, ...dated.params);
+}
+
+// 待制单的原始表文件（导入顺序）：制单前核对文件名能不能生成 Ref。
+function listPendingRawFiles(db) {
+  return db.prepare(`
+    SELECT id, file_name AS fileName, imported_at AS importedAt, row_count AS rowCount
+    FROM amazon_inbounds_raw_files WHERE status = 'pending' ORDER BY id
+  `).all();
 }
 
 // limit 给了就只取前这么多行（【查看】用）；file.rowCount 始终是整份的行数。
@@ -351,24 +428,24 @@ function getRawFile(db, fileId, { limit = null } = {}) {
   return { file, rows };
 }
 
-// 导入时间在区间内的文件数与合计行数：导出前先看量，不读明细。
-function summarizeRawFilesByImportedDate(db, { startDate, endDate }) {
+// 某个导入日期（YYYY-MM-DD，本机日期）的文件数与合计行数；不给日期时为全部文件。导出前先看量，不读明细。
+function summarizeRawFilesByImportedDate(db, { importedDate } = {}) {
+  const { condition, params } = importedDateClause(importedDate);
   const found = db.prepare(`
     SELECT COUNT(*) AS fileCount, COALESCE(SUM(row_count), 0) AS rowCount
-    FROM amazon_inbounds_raw_files
-    WHERE substr(imported_at, 1, 10) >= ? AND substr(imported_at, 1, 10) <= ?
-  `).get(startDate, endDate);
+    FROM amazon_inbounds_raw_files ${condition ? `WHERE ${condition}` : ''}
+  `).get(...params);
   return { fileCount: Number(found.fileCount), rowCount: Number(found.rowCount) };
 }
 
-// 导入时间（本机日期，含首尾）在区间内的文件及其行，按导入顺序。
-function listRawFilesByImportedDate(db, { startDate, endDate }) {
+// 某个导入日期的文件及其行（不给日期时为全部文件），按导入顺序。
+function listRawFilesByImportedDate(db, { importedDate } = {}) {
+  const { condition, params } = importedDateClause(importedDate);
   const files = db.prepare(`
     SELECT id, file_name AS fileName, imported_at AS importedAt, row_count AS rowCount, status
-    FROM amazon_inbounds_raw_files
-    WHERE substr(imported_at, 1, 10) >= ? AND substr(imported_at, 1, 10) <= ?
+    FROM amazon_inbounds_raw_files ${condition ? `WHERE ${condition}` : ''}
     ORDER BY id
-  `).all(startDate, endDate);
+  `).all(...params);
   const rowsOf = db.prepare(`SELECT ${RAW_ROW_SELECT} FROM amazon_inbounds_raw_rows r WHERE r.file_id = ? ORDER BY r.ordinal`);
   return files.map((file) => ({ file, rows: rowsOf.all(file.id) }));
 }
@@ -378,7 +455,7 @@ function deleteRawFile(db, { fileId, expectedRevision, recordedAt, historyOperat
   return writeTransaction(db, expectedRevision, () => {
     const file = db.prepare('SELECT id, file_name AS fileName FROM amazon_inbounds_raw_files WHERE id = ?').get(fileId);
     if (!file) throw new AmazonInboundsStateChangedError(expectedRevision, getRevision(db));
-    const linkRows = db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE raw_file_id = ? ORDER BY batch_no`).all(fileId);
+    const linkRows = db.prepare(`SELECT ${LINK_SELECT} FROM amazon_inbounds_link_rows WHERE raw_file_id = ? ORDER BY ${LINK_ORDER}`).all(fileId);
     recordHistory(db, historyOperation, recordedAt, linkRows);
     db.prepare('DELETE FROM amazon_inbounds_link_rows WHERE raw_file_id = ?').run(fileId);
     const deletedRawRows = Number(db.prepare('DELETE FROM amazon_inbounds_raw_rows WHERE file_id = ?').run(fileId).changes);
@@ -387,7 +464,8 @@ function deleteRawFile(db, { fileId, expectedRevision, recordedAt, historyOperat
   });
 }
 
-// 回导关联表（整表替换）：删除、修改的行先留痕。来源（原始行、原始文件、运行 id）由调用方按业务列算好带在行上：
+// 回导关联表（整表替换，或只替换某一个制单日期，由调用方给出的 removedIds / modified 决定）：删除、修改的行先留痕。
+//   修改的行与库里那一行的键（制单日期、Batch #）相同，键不改。来源（原始行、原始文件、运行 id）由调用方按业务列算好带在行上：
 //   修改的行没带来源时保留原来的；新增的行没带时没有来源。来源可能在行之间互换，所以先清空再写，避免中途撞上唯一索引。
 function replaceLinkRows(db, { expectedRevision, removedIds = [], modified = [], added = [], recordedAt, updateOperation, deleteOperation }) {
   return writeTransaction(db, expectedRevision, () => {
@@ -437,11 +515,14 @@ function listLinkHistory(db, { batchNo } = {}) {
 }
 
 module.exports = {
+  AmazonInboundsMigrationPendingError,
   AmazonInboundsStateChangedError,
   DEFAULT_PAGE_SIZE,
   applyRun,
   countLinkHistory,
+  countLinkRows,
   countLinkRowsByRun,
+  linkRowRangeByRun,
   deleteRawFile,
   findRawRowsByFingerprints,
   getMaxBatchNumber,
@@ -457,6 +538,7 @@ module.exports = {
   listLinkRows,
   listLinkRowsByIds,
   listLinkRowsByRun,
+  listPendingRawFiles,
   listPendingRawRows,
   listRawFiles,
   listRawFilesByImportedDate,

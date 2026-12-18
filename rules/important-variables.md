@@ -10,6 +10,7 @@
 | 字段 | 值 |
 |---|---|
 | 当前清单版本 | v38（app v3.1.12 — 网银源文件身份、启动 admission/VCC hold、CNY/CNH 新导入与 Archive 指纹/首次进入维护） |
+| v3.2.32 平盘模板换新 | 2026-12-17（分支 `feat/position-redo-ui-templates`，基线标签 `v3.2.31` `907df0e6`）：「设置 → 模板文件」的 9 个旧平盘专用模板换成重做用的 10 个新模板（新 id，`readMode: disabled`、不可替换）；模板类型新增 `config`、去掉 `link`；`position-structures.js` 只留清结算银行账户表的定义，移出 `POSITION_BANK_HEADERS`、`BANK_SHEET_NAME`、49 列结果模板校验与另外 4 个来源定义；旧平盘模板的用户版本不读、不删、不显示。依据 `changes/v3.2.32/feat/position-redo-ui-templates/spec.md`。清单版本号随正式发版评估 |
 | v3.2.29 VCC 拒付预处理 | 2026-12-13（分支 `feat/vcc-dispute-backfill`，基线标签 `v3.2.28` `55aa9b0e`）：新增 `vcc_fin_op_dispute_rows` / `vcc_fin_op_channel_dispute_matches` / `vcc_fin_op_subject_openings` 三张受保护表与 `createChannelPreprocessor`（见第 4 节对应条目）；通道主体与空值由人工填写改为按拒付明细自动回填。依据 `changes/v3.2.29/feat/vcc-dispute-backfill/{spec,techdoc}.md`；资金红线项待人工复核。清单版本号随正式发版评估 |
 | v3.2.26 平盘后端清空 | 2026-12-03（分支 `feat/position-backend-reset`，基线 v3.2.25 合并提交 `35cba8c6`）：清空平盘对账数据处理的后端，模块 id 仍是有效主模块、前端只留主面板占位；移出 `POSITION_RULESET_VERSION`、`POSITION_SIDE_DB_*`、`SOURCE_DISPLAY_ORDER`、`PositionReconciliationStore`、`runPositionSideDbMutation`、`POSITION_SCHEMA_VERSION`、`POSITION_BANK_ROW_FIELDS`、`runPositionFundNatureCheck`；`POSITION_BANK_HEADERS` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS` 改归模板文件；新增 `BACKEND_RESET_MODULE_IDS` / `ARCHIVE_HIDDEN_MODULE_IDS` 与启动清理。依据 `changes/v3.2.26/feat/position-backend-reset/{spec,techdoc}.md`；资金红线项待人工复核。 |
 | v3.2.20 模块下线 | 2026-11-18（分支 `feat/retire-recon-modules`，基线 v3.2.19 合并提交 `466bb6fa`）：下线业务OP数据核对、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验，移出 31 条只属于这些模块的变量；`FLOW_HEADERS` / `VALID_DIRECTION_*` 改归 VCC业务OP计算；`ALL_MODULE_IDS` 补已下线 id 保留规则；空闲定时器、per-月侧库条目按现状更新。已下线模块的主库表、侧库与设置保留不动，见 `changes/v3.2.20/feat/retire-recon-modules/techdoc.md`。清单版本号随正式发版评估 |
@@ -1102,13 +1103,13 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
 
 ---
 
-### `BACKEND_RESET_MODULE_IDS` / `purgePositionLegacySideDatabase` / `purgePositionLegacyImportStaging` / `createLegacyPositionTerminalRouteRegistration` / `POSITION_BANK_HEADERS` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS`（v3.2.26 平盘后端清空；Risk-sensitive ⚠️🔴 资金红线）
+### `BACKEND_RESET_MODULE_IDS` / `purgePositionLegacySideDatabase` / `purgePositionLegacyImportStaging` / `createLegacyPositionTerminalRouteRegistration` / `SOURCE_TYPES` / `SOURCE_REQUIRED_FIELDS`（v3.2.26 平盘后端清空，v3.2.32 模板换新；Risk-sensitive ⚠️🔴 资金红线）
 - 背景：v3.1.0–v3.2.25 的「平盘资金性质校验」后端（侧库、单遍导入、匹配引擎、回导确认）在 v3.2.26 整体删除，准备重做。原条目里的 `POSITION_RULESET_VERSION`、`POSITION_SIDE_DB_CHECKPOINT_SETTING` / `POSITION_SIDE_DB_PENDING_SETTING`、`SOURCE_DISPLAY_ORDER`、`PositionReconciliationStore`、`runPositionSideDbMutation`、`POSITION_SCHEMA_VERSION`、`POSITION_BANK_ROW_FIELDS`、`runPositionFundNatureCheck` 已不存在；旧口径见 git 历史（标签 `v3.2.25`）与 `changes/v3.2.26/feat/position-backend-reset/spec.md`。
 - 定义：
   - `src/backend/database/retired-modules.js`：`BACKEND_RESET_MODULE_IDS`、`ARCHIVE_HIDDEN_MODULE_IDS`、`isBackendResetModuleId`、`archiveHiddenModuleExclusionSql`。
   - `src/main-process/position-legacy/data-purge.js`：启动清理。主库就绪后删三个设置键 `position_reconciliation_side_db_{checkpoint,pending,bootstrap}_v1` 与侧库 `{userData}/run-data/position-reconciliation/position-data.sqlite`（含 `-wal` / `-shm` / `-journal`）；存档中心初始化与应用恢复之后再删 `import-staging` 目录。
   - `src/main-process/archive-center/legacy-position-terminal-route.js`：终态路由 `position-reconciliation` 的遗留登记，规范化结果与旧版逐字节同形，`finalize` 为空操作。
-  - `src/main-process/template-resources/position-structures.js` / `xlsx-header-reader.js`：模板文件仍在用的平盘结构常量（`SOURCE_TYPES`、`SOURCE_DEFINITIONS`、`SOURCE_REQUIRED_FIELDS`、`BANK_SHEET_NAME`、`POSITION_BANK_HEADERS`、49 列结果模板校验）和表头读取，从已删目录逐字迁入。
+  - `src/main-process/template-resources/position-structures.js` / `xlsx-header-reader.js`：模板文件仍在用的平盘结构常量和表头读取，v3.2.26 从已删目录逐字迁入。v3.2.32 起只剩清结算银行账户表（`SOURCE_TYPES.BANK_ACCOUNT` 及其 `SOURCE_DEFINITIONS` / `SOURCE_REQUIRED_FIELDS`，与 v3.2.31 深度一致）和 `PositionReconciliationError`；`BANK_SHEET_NAME`、`POSITION_BANK_HEADERS`、49 列结果模板校验与另外 4 个来源定义随旧平盘模板一起移出。
 - 关联功能：升级后首次启动的旧数据清理；存档中心对平盘历史批次的隐藏与到期清理；「设置 → 模板文件」里平盘模板资源的导入校验；「设置 → 账户管理」。
 - 🔴 变更 review 要点（资金红线，需人工复核）：
   - **启动清理只认固定路径**：只删上面列出的侧库文件、暂存目录和三个设置键；删侧库与删暂存目录前都确认所在目录是数据目录内的真实目录（它或上级是符号链接 / 联接点时不删、记日志）；任何异常只记 `position-legacy-purge` 日志、不抛、不阻断启动，下次启动重试。清理是无条件的，不打开侧库、不判断内容——**重做平盘时若复用同一目录或设置键，必须先替换或移除这段清理**（单测 `position-legacy-data-purge.test.js` 的“绊线”用例在平盘后端目录重新出现、或其他代码用到被清理的文件名与设置键时会失败以作提醒）。
@@ -1116,9 +1117,9 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
   - **存档隐藏不等于下线**：平盘批次按 `ARCHIVE_HIDDEN_MODULE_IDS` 不展示，但进行中批次由通用启动扫尾标为中断、待存档附件照常收口并计入清理闸门；不得把平盘加进 `RETIRED_MODULE_IDS`（已下线模块的现场是原样留给旧版的，语义相反）。
   - **遗留终态通知**：按通用路径重放，业务收尾为空操作。口径是“失败即丢弃”（spec D6，用户 2026-12-07 再次确认）：只要这次重放没有成功就丢弃该条，不区分失败原因（含数据库被锁、存档盘离线这类可能自行恢复的故障），不留盘重试、不阻断启动——包括终态意图无法解析、owner 无法解析但归属可独立确认为平盘、重放抛出或返回失败、附件没有全部归档成功、对应批次已永久删除。**不要再加“暂时性故障保留”的分类**：准确区分需要存档服务的失败结果带错误分类，曾在审查中反复出错（见 `knowledge/backlog.md` B219）。丢弃时**先逐条记日志、确认写入后再移除**（移除后无处补记；日志未确认写入、或日志已写但通知文件移除失败时通知留盘、不向外抛、不阻断启动，下次再处置——`main.js` 传给存档中心的 `logWarning` 须回传写入结果）；只对平盘记录生效，其他模块及归属不明的记录保持原有处理。
   - **到期清理的收口凭证**：平盘批次在 Task Run 已终态时不再要求原 owner 收口凭证（owner 已不存在）；Task Run 仍在进行中的照旧拒绝。遗留删除计划里的受管源（平盘导入暂存）在适配不可用时，只有计划登记的位置确认已不存在才按 `already-missing` 收口（暂存根、其上级或中间目录是链接、非目录，或身份与计划登记的 `managedRootIdentity` / `expectedIdentity.parents` 不符时不算），文件仍在则保持失败，不在没有归属核验的情况下删除文件。存档界面的模块筛选与期限模块清单由 `app-settings.js` 的 `ARCHIVE_HIDDEN_MODULE_IDS` 排除平盘，须与 `BACKEND_RESET_MODULE_IDS` 一致。
-  - **模板结构常量不得改值**：`POSITION_BANK_HEADERS`、`SOURCE_REQUIRED_FIELDS` 等决定用户已导入的平盘模板版本能否继续通过校验，重做时如需调整要同时处理已存版本的兼容。
+  - **模板结构常量不得改值**：账户表的 `SOURCE_DEFINITIONS` / `SOURCE_REQUIRED_FIELDS` 决定用户已导入的账户表版本能否继续通过校验（平盘与「账户管理」共用），调整时要同时处理已存版本的兼容。v3.2.32 删掉的 9 个旧平盘模板的用户版本按 v3.2.20 先例处理：`sweepOrphans` 与 `listChanges` 只看当前清单，旧 id 的库记录和 `{userData}/template-resources/<旧id>/` 文件保留但不读、不显示；新模板用新 id，**重做时不要复用旧 id**，否则旧版本会被重新带出（集成 `position-redo-templates.js` 覆盖）。
   - **不支持回退**：v3.2.26 启动后旧版看不到原有平盘数据；回退旧版安装包不在支持范围内。
-  - 必跑：`tests/unit/main-process/position-legacy-data-purge.test.js`、`position-backend-reset-registrations.test.js`、`template-resources-position-structures.test.js`、`archive-center-controller.test.js`（平盘用例）、`archive-delete-plan-owned-source-missing.test.js`、`tests/unit/backend/database/archive-repository-position-hidden.test.js` + 集成 `position-backend-reset-upgrade-compat.js`。
+  - 必跑：`tests/unit/main-process/position-legacy-data-purge.test.js`、`position-backend-reset-registrations.test.js`、`template-resources-position-structures.test.js`、`template-resources-service.test.js`（平盘重做模板用例）、`archive-center-controller.test.js`（平盘用例）、`archive-delete-plan-owned-source-missing.test.js`、`tests/unit/backend/database/archive-repository-position-hidden.test.js` + 集成 `position-backend-reset-upgrade-compat.js`、`position-redo-templates.js`。
 
 ## 5. Minor — 提示性（次要）
 

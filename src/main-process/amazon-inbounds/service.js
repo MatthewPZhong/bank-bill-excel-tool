@@ -1,8 +1,9 @@
 'use strict';
 
 // Amazon Inbounds单管理：导入原始表、置入汇率制单（生成关联表行）、导出本批结果表，以及数据管理。
-//   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md；数据在主库 amazon_inbounds_* 表，
-//   结果表不单独存，始终由关联表派生（payment_id = Ref-Batch #）。
+//   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md 与 changes/v3.2.32/feat/amazon-inbounds-daily-batch/spec.md；
+//   数据在主库 amazon_inbounds_* 表，结果表不单独存，始终由关联表派生（payment_id = 制单日期-Batch #）。
+//   v3.2.32 起 Batch # 按制单日期每天从 0001 起编，Ref = 制单日期 + Batch # + "-" + 文件名后 6 位；数据管理三栏按日期筛选与导出。
 //   预检结果放在内存令牌里并记下当时的修订号，写入时带回；期间数据变过则整体拒绝，不做部分写入。
 //   活动日志只写文件数、行数与 Batch # 起止，不写店铺、卖家 ID 与金额。
 
@@ -15,6 +16,7 @@ const {
   HISTORY_OPERATION,
   LINK_HEADERS,
   LINK_MAX_CONTENT_UNITS,
+  LINK_MAX_DATA_ROWS,
   LINK_MAX_FILE_BYTES,
   LINK_TABLE_NAME,
   MAX_DATA_ROWS,
@@ -30,16 +32,19 @@ const {
   RUN_KIND
 } = require('../../backend/amazon-inbounds/definitions');
 const { IMPORT_KIND, classifyImport } = require('../../backend/amazon-inbounds/import-plan');
-const { diffLinkRows } = require('../../backend/amazon-inbounds/link-import');
+const { crossDateDuplicates, diffLinkRows } = require('../../backend/amazon-inbounds/link-import');
 const { parseLinkFile, parseRawFile } = require('../../backend/amazon-inbounds/table-reader');
 const {
   allocateBatchNumbers,
+  batchDateFromDate,
   buildPaymentId,
+  buildRef,
+  compactDateFromIso,
+  fileNameRefSuffix,
   formatApprovedOnDisplay,
   formatBatchNumber,
   formatDecimalDisplay,
   isExcelExactDecimal,
-  refFromDate,
   usdFromInr,
   validateFxRate
 } = require('../../backend/amazon-inbounds/values');
@@ -52,7 +57,14 @@ const SECTION = Object.freeze({ RESULTS: 'results', RAW: 'raw', LINKS: 'links' }
 const RAW_STATUS_TEXT = Object.freeze({ [RAW_FILE_STATUS.PENDING]: '待制单', [RAW_FILE_STATUS.LINKED]: '已制单' });
 const STATE_CHANGED_CODE = 'state-changed';
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const BATCH_OVERFLOW_MESSAGE = `Batch # 已超过 ${BATCH_NUMBER_MAX}，无法继续制单`;
+const REF_FILE_NAME_CODE = 'ref-file-name';
+const OUTSIDE_DATE_CODE = 'outside-date';
+const CROSS_DATE_DUPLICATE_CODE = 'cross-date-duplicate';
+const REDATED_CODE = 'lineage-redated';
+const DATE_CHANGED_CODE = 'date-changed';
+const PENDING_OVER_CAPACITY_CODE = 'pending-over-capacity';
+const INVALID_DATE_MESSAGE = '所选日期无效，请重新选择';
+const MAX_LISTED_FILES = 50;
 const DEFAULT_PAGE_SIZE = 500;
 const MAX_PAGE_SIZE = 2000;
 
@@ -72,6 +84,66 @@ function failed(message, detailLines = [], code = '') {
 
 function localDateTime(date) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}
+
+// 汇率弹窗里给用户看的是预检时的制单日期与 Batch # 起止；过了零点再确认，号码会按新的一天重新编，与看到的不同。
+//   重新制单的令牌在这之前已经用掉，要从【导入文件】重新选原始表。
+function dateChangedProblem(expectedBatchDate, batchDate, { remake = false } = {}) {
+  if (!expectedBatchDate || expectedBatchDate === batchDate) return null;
+  return failed(
+    `制单日期已从 ${expectedBatchDate} 变为 ${batchDate}，Batch # 要按新的日期重新编号，未制单`,
+    [remake ? '请重新点击【导入文件】选择这些原始表，再重新制单' : '请重新点击【开始运行】'],
+    DATE_CHANGED_CODE
+  );
+}
+
+// 待制单的行合计超过一天的 Batch # 容量：【开始运行】一次全部制单，哪天都制不了（升级前一次导入了上万行时会这样）。
+//   与“当天剩下的号不够、第二天能制单”分开提示，给出能做下去的办法。
+function pendingOverCapacityProblem(pendingRowCount) {
+  return failed(
+    `待制单的原始表共 ${pendingRowCount} 行，超过一天 ${BATCH_NUMBER_MAX} 个 Batch # 的上限，【开始运行】一次制不完，未制单`,
+    [
+      '请在【数据管理】→「原始表」里对待制单的文件点【另存为】留一份，再删除其中一部分',
+      `把删掉的文件拆成每份不超过 ${BATCH_NUMBER_MAX} 行（文件名仍以 6 位数字结尾），之后分几天导入、制单`
+    ],
+    PENDING_OVER_CAPACITY_CODE
+  );
+}
+
+function batchOverflowMessage(batchDate) {
+  return `制单日期 ${batchDate} 的 Batch # 将超过 ${BATCH_NUMBER_MAX}，无法继续制单`;
+}
+
+// 文件名去掉扩展名后不以 6 位数字结尾的，生成不了 Ref（v3.2.32 起导入时就拒绝，之前导入的文件在这里拦下）。
+//   待制单的文件删了改名重新导入即可；重新制单时这些文件已制单，删除原始表会连同它其余仍在关联表里的行一起删掉
+//   （payment_id、手工更正都没了），所以不提示删除，只提示把缺的行手工补回关联表。
+function refFileNameProblem(fileNames, { remake = false } = {}) {
+  const bad = [...new Set(fileNames)].filter((name) => !fileNameRefSuffix(name));
+  if (!bad.length) return null;
+  const listed = [...bad.slice(0, MAX_LISTED_FILES), ...(bad.length > MAX_LISTED_FILES ? [`等 ${bad.length} 个文件`] : [])];
+  if (remake) {
+    return failed(
+      `${bad.length} 个已制单的原始表文件名不以 6 位数字结尾（不含扩展名），其中已不在关联表里的行无法生成新的 Ref，未重新制单`,
+      [
+        ...listed,
+        '这些文件还有行在关联表里，删除原始表会连同这些行一起删除，请不要删除',
+        '需要补回的行请在【数据管理】→「关联表」导出后手工加回（Ref 写成 日期 + 4 位 Batch # + - + 6 位数字），再导入'
+      ],
+      REF_FILE_NAME_CODE
+    );
+  }
+  return failed(
+    `${bad.length} 个原始表的文件名不以 6 位数字结尾（不含扩展名），无法生成 Ref，未制单`,
+    [...listed, '请在【数据管理】→「原始表」里删除这些文件，改名（如 PS-123456.csv）后重新导入'],
+    REF_FILE_NAME_CODE
+  );
+}
+
+// 本次运行涉及的行的 payment_id 起止（运行记录里存的就是这个写法）。同一天时写成“日期_起-止”，用作默认文件名。
+function runRangeLabel(run) {
+  const [fromDate, fromBatch] = String(run.batchFrom || '').split('-');
+  const [toDate, toBatch] = String(run.batchTo || '').split('-');
+  return fromDate === toDate ? `${fromDate}_${fromBatch}-${toBatch}` : `${run.batchFrom}_${run.batchTo}`;
 }
 
 function isStateChanged(error) {
@@ -104,7 +176,7 @@ function linkDisplayRow(row) {
 }
 
 function resultDisplayRow(row) {
-  return [buildPaymentId(row.ref, row.batchNo), row.sellerId, formatDecimalDisplay(row.usd, 2), RESULT_CURRENCY];
+  return [buildPaymentId(row.batchDate, row.batchNo), row.sellerId, formatDecimalDisplay(row.usd, 2), RESULT_CURRENCY];
 }
 
 // 查询按界面上看得到的文本匹配（不分大小写）；金额另加一份不带千分位的写法，输入 1234 也能找到 1,234.50。
@@ -113,7 +185,7 @@ function linkSearchTexts(row) {
     ...linkDisplayRow(row),
     formatDecimalDisplay(row.payableInr, 2),
     formatDecimalDisplay(row.usd, 2),
-    buildPaymentId(row.ref, row.batchNo)
+    buildPaymentId(row.batchDate, row.batchNo)
   ];
 }
 
@@ -128,6 +200,19 @@ function pageWindow({ offset, limit } = {}) {
     offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
     limit: Number.isInteger(limit) && limit > 0 ? Math.min(limit, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE
   };
+}
+
+// 界面日期框的值（YYYY-MM-DD，空串表示不限日期）。不是有效日期时 ok 为 false。
+//   制单日期只认 1900–9999 年：日期框能填的更早的年份（如 0201-09-10）转不成制单日期，也按无效拒绝，
+//   不能当成“没选日期”去取全量、整表替换。
+//   只有缺省、null 与空串表示全部日期；数值、Date 之类不是约定写法的值同样按无效拒绝，不降级成全量。
+//   只有空白的字符串、前后带空白的日期也不是约定写法，按无效拒绝（v3.2.32 release 审查：以前先去空白，'   ' 会变成全量）。
+function readDateFilter(value) {
+  if (value === undefined || value === null || value === '') return { ok: true, date: '', batchDate: '' };
+  if (typeof value !== 'string') return { ok: false };
+  const batchDate = isCalendarDate(value) ? compactDateFromIso(value) : '';
+  if (!batchDate) return { ok: false };
+  return { ok: true, date: value, batchDate };
 }
 
 function rawDisplayRow(row) {
@@ -216,6 +301,8 @@ function createAmazonInboundsService({
       rowCount: run.rowCount,
       batchFrom: run.batchFrom,
       batchTo: run.batchTo,
+      // 运行记录的 ref 存的是制单日期（v3.2.32 起每行的 Ref 各不相同）。
+      batchDate: run.ref,
       createdAt: run.createdAt
     };
   }
@@ -229,7 +316,8 @@ function createAmazonInboundsService({
       pendingRowCount: overview.pendingRowCount,
       rawFileCount: overview.rawFileCount,
       linkRowCount: overview.linkRowCount,
-      nextBatchNo: formatBatchNumber(overview.maxBatchNumber + 1),
+      // 今天制单时的下一个 Batch #（当天已到 9999 时为空串）。
+      nextBatchNo: formatBatchNumber(store.amazonInboundsMaxBatchNumber(batchDateFromDate(now())) + 1),
       lastRun,
       // 本批的关联表行被全部删掉（删原始表、回导关联表）后没有可导出的内容。
       canExport: Boolean(lastRun) && store.amazonInboundsCountLinkRowsByRun(lastRun.id) > 0
@@ -265,7 +353,8 @@ function createAmazonInboundsService({
     const fingerprints = parsedFiles.flatMap((file) => file.rows.map((row) => row.fingerprint));
     const plan = classifyImport(parsedFiles, store.amazonInboundsFindRawRowsByFingerprints(fingerprints));
     const summary = { fileCount: parsedFiles.length, rowCount: plan.totalRows, files: plan.files };
-    const revision = store.amazonInboundsOverview().revision;
+    const overview = store.amazonInboundsOverview();
+    const { revision } = overview;
     switch (plan.kind) {
       case IMPORT_KIND.BATCH_DUPLICATE:
         return failed('本次导入的文件里有完全相同的数据行，未导入任何文件', plan.detailLines, plan.kind);
@@ -284,7 +373,20 @@ function createAmazonInboundsService({
           ...summary,
           remakeToken: issueToken(TOKEN_TYPE.REMAKE, { revision, rawRowIds: plan.rawRowIds })
         };
-      default:
+      default: {
+        // 【开始运行】一次把待制单的行全部制单，Batch # 一天最多 9999 个（BATCH_NUMBER_MAX）：合计超过的话哪天都制不了单，
+        //   还会挡住之后导入的文件。当天剩下的号不够的情况不在这里拦（第二天能制单）。
+        const pendingAfter = overview.pendingRowCount + plan.totalRows;
+        if (pendingAfter > BATCH_NUMBER_MAX) {
+          return failed(
+            `导入后待制单的原始表共 ${pendingAfter} 行，超过一天 ${BATCH_NUMBER_MAX} 个 Batch # 的上限，未导入`,
+            [
+              ...(overview.pendingRowCount ? [`已导入、尚未制单的有 ${overview.pendingRowCount} 行，本次 ${plan.totalRows} 行`] : []),
+              '【开始运行】会把待制单的行一次全部制单。请先对已导入的原始表制单，或把文件拆成每份不超过上限后分几天导入制单'
+            ],
+            PENDING_OVER_CAPACITY_CODE
+          );
+        }
         return {
           status: 'success',
           kind: IMPORT_KIND.NEW,
@@ -294,6 +396,7 @@ function createAmazonInboundsService({
             files: parsedFiles.map((file) => ({ fileName: file.fileName, rows: file.rows }))
           })
         };
+      }
     }
   }
 
@@ -335,30 +438,38 @@ function createAmazonInboundsService({
     return { kept: items.filter((item) => item.linkRow), fresh: items.filter((item) => !item.linkRow) };
   }
 
-  // 置入汇率之前的概况，只读：本次制单的行数与将分配的 Batch # 起止。
+  // 置入汇率之前的概况，只读：本次制单的行数、制单日期与将分配的 Batch # 起止。文件名生成不了 Ref 的在这一步拦下。
   function preflightRun({ remakeToken } = {}) {
     const overview = store.amazonInboundsOverview();
+    const batchDate = batchDateFromDate(now());
+    const maxBatch = store.amazonInboundsMaxBatchNumber(batchDate);
     if (remakeToken) {
       const pending = peekToken(remakeToken, TOKEN_TYPE.REMAKE);
       if (!pending) return failed('重新制单已失效，请重新导入文件');
       const items = pending.revision === overview.revision ? remakeItems(pending) : null;
       if (!items) return failed('数据在预检之后发生了变化，请重新导入文件', [], STATE_CHANGED_CODE);
-      const numbers = allocateBatchNumbers(overview.maxBatchNumber, items.fresh.length);
-      if (!numbers) return failed(BATCH_OVERFLOW_MESSAGE);
+      const nameProblem = refFileNameProblem(items.fresh.map(({ rawRow }) => rawRow.fileName), { remake: true });
+      if (nameProblem) return nameProblem;
+      const numbers = allocateBatchNumbers(maxBatch, items.fresh.length);
+      if (!numbers) return failed(batchOverflowMessage(batchDate));
       return {
         status: 'success',
         kind: RUN_KIND.REMAKE,
         rowCount: items.kept.length + items.fresh.length,
         keptRows: items.kept.length,
         newRows: items.fresh.length,
+        batchDate,
         batchFrom: numbers[0] || '',
         batchTo: numbers[numbers.length - 1] || '',
         revision: overview.revision
       };
     }
     if (!overview.pendingRowCount) return failed('没有待制单的原始表，请先导入文件', [], 'nothing-pending');
-    const numbers = allocateBatchNumbers(overview.maxBatchNumber, overview.pendingRowCount);
-    if (!numbers) return failed(BATCH_OVERFLOW_MESSAGE);
+    if (overview.pendingRowCount > BATCH_NUMBER_MAX) return pendingOverCapacityProblem(overview.pendingRowCount);
+    const nameProblem = refFileNameProblem(store.amazonInboundsListPendingRawFiles().map((file) => file.fileName));
+    if (nameProblem) return nameProblem;
+    const numbers = allocateBatchNumbers(maxBatch, overview.pendingRowCount);
+    if (!numbers) return failed(batchOverflowMessage(batchDate));
     return {
       status: 'success',
       kind: RUN_KIND.RUN,
@@ -366,14 +477,17 @@ function createAmazonInboundsService({
       rowCount: overview.pendingRowCount,
       keptRows: 0,
       newRows: overview.pendingRowCount,
+      batchDate,
       batchFrom: numbers[0],
       batchTo: numbers[numbers.length - 1],
       revision: overview.revision
     };
   }
 
-  function newLinkRow(rawRow, batchNo, fxRate, ref) {
+  // Ref = 制单日期 + Batch # + "-" + 制单文件名后 6 位。
+  function newLinkRow(rawRow, batchDate, batchNo, fxRate) {
     return {
+      batchDate,
       batchNo,
       fileName: rawRow.fileName,
       storeName: rawRow.storeName,
@@ -386,18 +500,20 @@ function createAmazonInboundsService({
       fxRate,
       usd: usdFromInr(rawRow.payableInr, fxRate),
       sellerId: rawRow.amazonSellerId,
-      ref,
+      ref: buildRef(batchDate, batchNo, rawRow.fileName),
       rawRowId: rawRow.id,
       rawFileId: rawRow.fileId
     };
   }
 
-  // 点【确认】汇率后执行。Ref 取此刻的本机日期，整批相同；USD = ROUND(INR ÷ 汇率, 2)。
-  function run({ fxRate, expectedRevision, remakeToken } = {}) {
+  // 点【确认】汇率后执行。制单日期取此刻的本机日期，新行的 Batch # 接着这一天的最大号编；USD = ROUND(INR ÷ 汇率, 2)。
+  //   重新制单时已在关联表里的行沿用原来的制单日期、Batch # 与 Ref（payment_id 不变），只覆盖汇率与 USD。
+  //   expectedBatchDate 为预检时的制单日期：要编新号、而日期已经变了时拒绝（不带时不核对）。
+  function run({ fxRate, expectedRevision, remakeToken, expectedBatchDate } = {}) {
     const fx = validateFxRate(fxRate);
     if (!fx.ok) return failed(fx.message, [], 'invalid-fx-rate');
     const at = now();
-    const ref = refFromDate(at);
+    const batchDate = batchDateFromDate(at);
     const overview = store.amazonInboundsOverview();
     let payload;
     if (remakeToken) {
@@ -405,8 +521,14 @@ function createAmazonInboundsService({
       if (!pending) return failed('重新制单已失效，请重新导入文件');
       const items = pending.revision === overview.revision ? remakeItems(pending) : null;
       if (!items) return failed('数据在预检之后发生了变化，请重新导入文件', [], STATE_CHANGED_CODE);
-      const numbers = allocateBatchNumbers(overview.maxBatchNumber, items.fresh.length);
-      if (!numbers) return failed(BATCH_OVERFLOW_MESSAGE);
+      const nameProblem = refFileNameProblem(items.fresh.map(({ rawRow }) => rawRow.fileName), { remake: true });
+      if (nameProblem) return nameProblem;
+      if (items.fresh.length) {
+        const dateProblem = dateChangedProblem(expectedBatchDate, batchDate, { remake: true });
+        if (dateProblem) return dateProblem;
+      }
+      const numbers = allocateBatchNumbers(store.amazonInboundsMaxBatchNumber(batchDate), items.fresh.length);
+      if (!numbers) return failed(batchOverflowMessage(batchDate));
       payload = {
         kind: RUN_KIND.REMAKE,
         expectedRevision: pending.revision,
@@ -414,9 +536,9 @@ function createAmazonInboundsService({
           id: linkRow.id,
           fxRate: fx.fxRate,
           usd: usdFromInr(linkRow.payableInr, fx.fxRate),
-          ref
+          ref: linkRow.ref
         })),
-        inserts: items.fresh.map(({ rawRow }, index) => newLinkRow(rawRow, numbers[index], fx.fxRate, ref)),
+        inserts: items.fresh.map(({ rawRow }, index) => newLinkRow(rawRow, batchDate, numbers[index], fx.fxRate)),
         linkedFileIds: items.fresh.map(({ rawRow }) => rawRow.fileId)
       };
     } else {
@@ -425,16 +547,22 @@ function createAmazonInboundsService({
       }
       const rawRows = store.amazonInboundsListPendingRawRows();
       if (!rawRows.length) return failed('没有待制单的原始表，请先导入文件', [], 'nothing-pending');
-      const numbers = allocateBatchNumbers(overview.maxBatchNumber, rawRows.length);
-      if (!numbers) return failed(BATCH_OVERFLOW_MESSAGE);
+      const nameProblem = refFileNameProblem(rawRows.map((rawRow) => rawRow.fileName));
+      if (nameProblem) return nameProblem;
+      const dateProblem = dateChangedProblem(expectedBatchDate, batchDate);
+      if (dateProblem) return dateProblem;
+      const numbers = allocateBatchNumbers(store.amazonInboundsMaxBatchNumber(batchDate), rawRows.length);
+      if (!numbers) return failed(batchOverflowMessage(batchDate));
       payload = {
         kind: RUN_KIND.RUN,
         expectedRevision,
         updates: [],
-        inserts: rawRows.map((rawRow, index) => newLinkRow(rawRow, numbers[index], fx.fxRate, ref)),
+        inserts: rawRows.map((rawRow, index) => newLinkRow(rawRow, batchDate, numbers[index], fx.fxRate)),
         linkedFileIds: rawRows.map((rawRow) => rawRow.fileId)
       };
     }
+    // 文件名已在上面核对过，这里只防 Ref 没生成出来就入库。
+    if (payload.inserts.some((row) => !row.ref)) return failed('有数据行无法生成 Ref，未制单');
     if ([...payload.updates, ...payload.inserts].some((row) => row.usd === '')) {
       return failed('有数据行的金额无法换算，未制单');
     }
@@ -447,7 +575,7 @@ function createAmazonInboundsService({
       applied = store.amazonInboundsApplyRun({
         ...payload,
         fxRate: fx.fxRate,
-        ref,
+        ref: batchDate,
         createdAt: localDateTime(at),
         historyOperation: HISTORY_OPERATION.REMAKE
       });
@@ -462,7 +590,7 @@ function createAmazonInboundsService({
       message: `Amazon Inbounds单管理：${payload.kind === RUN_KIND.REMAKE ? '重新制单' : '制单'}完成`,
       details: [
         `行数：${applied.run.rowCount}（新增 ${applied.run.insertedRows}，覆盖 ${applied.run.updatedRows}）`,
-        `Batch #：${applied.run.batchFrom} - ${applied.run.batchTo}`
+        `payment_id：${applied.run.batchFrom} - ${applied.run.batchTo}`
       ]
     });
     return {
@@ -535,16 +663,17 @@ function createAmazonInboundsService({
   }
 
   // 另存为对话框需要的默认文件名；本次打开软件后还没有成功制单时不可导出。
+  //   只查行数与起止号，明细留到用户选好保存位置之后读一次。起止号按本次运行的行现在的 payment_id 算
+  //   （v3.2.32 release 审查）：回导可能改了日期、号码或删掉边界行，运行记录里存的起止会与写进文件的对不上。
   function resolveResultExport() {
-    // 只读运行记录和行数；明细留到用户选好保存位置之后读一次。
     const lastRun = lastRunId === null ? null : store.amazonInboundsGetRun(lastRunId);
     if (!lastRun) return failed('请先完成【开始运行】，再导出文件');
-    const rowCount = store.amazonInboundsCountLinkRowsByRun(lastRunId);
-    if (!rowCount) return failed('本次运行生成的数据已不在关联表中，无法导出');
+    const range = store.amazonInboundsLinkRowRangeByRun(lastRunId);
+    if (!range.total) return failed('本次运行生成的数据已不在关联表中，无法导出');
     return {
       status: 'success',
-      rowCount,
-      defaultFileName: `${RESULT_TABLE_NAME}_${lastRun.ref}_${lastRun.batchFrom}-${lastRun.batchTo}.xlsx`
+      rowCount: range.total,
+      defaultFileName: `${RESULT_TABLE_NAME}_${runRangeLabel({ batchFrom: range.first, batchTo: range.last })}.xlsx`
     };
   }
 
@@ -557,31 +686,35 @@ function createAmazonInboundsService({
 
   // —— 数据管理 ——
 
-  // 最近一次查询命中的行 id。同一栏、同一个查询词、数据没有变过（修订号相同）时，滚动续页直接取这份结果，
+  // 最近一次查询命中的行 id。同一栏、同一个查询词、同一个日期、数据没有变过（修订号相同）时，滚动续页直接取这份结果，
   //   不必每取一页都把整张关联表读出来再格式化一遍。
   let searchCache = null;
 
-  function matchedLinkRowIds(section, query, searchTexts) {
+  function matchedLinkRowIds(section, query, batchDate, searchTexts) {
     const needle = query.trim().toLowerCase();
     const { revision } = store.amazonInboundsOverview();
-    if (!searchCache || searchCache.section !== section || searchCache.needle !== needle || searchCache.revision !== revision) {
-      const ids = searchRows(store.amazonInboundsListAllLinkRows(), needle, searchTexts).map((row) => row.id);
-      searchCache = { section, needle, revision, ids };
+    if (!searchCache || searchCache.section !== section || searchCache.needle !== needle
+      || searchCache.batchDate !== batchDate || searchCache.revision !== revision) {
+      const ids = searchRows(store.amazonInboundsListAllLinkRows({ batchDate }), needle, searchTexts).map((row) => row.id);
+      searchCache = { section, needle, batchDate, revision, ids };
     }
     return searchCache.ids;
   }
 
-  // 没有查询词时由数据库分页；有查询词时在显示文本上匹配，命中的行再按页取。
+  // 结果表、关联表按制单日期筛选（date 为 YYYY-MM-DD，空串为全部日期），与查询词同时生效。
+  //   没有查询词时由数据库分页；有查询词时在显示文本上匹配，命中的行再按页取。
   function listSection(options, { section, headers, displayRow, searchTexts }) {
+    const filter = readDateFilter(options.date);
+    if (!filter.ok) return failed(INVALID_DATE_MESSAGE, [], 'invalid-date');
     const hasQuery = typeof options.query === 'string' && options.query.trim() !== '';
+    const { offset, limit } = pageWindow(options);
     let page;
     if (hasQuery) {
-      const ids = matchedLinkRowIds(section, options.query, searchTexts);
-      const { offset, limit } = pageWindow(options);
+      const ids = matchedLinkRowIds(section, options.query, filter.batchDate, searchTexts);
       page = { total: ids.length, offset, rows: store.amazonInboundsListLinkRowsByIds(ids.slice(offset, offset + limit)) };
     } else {
       searchCache = null;
-      page = store.amazonInboundsListLinkRows(options);
+      page = store.amazonInboundsListLinkRows({ offset, limit, batchDate: filter.batchDate });
     }
     return { status: 'success', headers: [...headers], total: page.total, offset: page.offset, rows: page.rows.map(displayRow) };
   }
@@ -610,11 +743,14 @@ function createAmazonInboundsService({
     };
   }
 
-  function listRawFiles({ query } = {}) {
+  // 原始表按导入时间的本机日期筛选（date 为 YYYY-MM-DD，空串为全部），与文件名查询同时生效。
+  function listRawFiles({ query, date } = {}) {
+    const filter = readDateFilter(date);
+    if (!filter.ok) return failed(INVALID_DATE_MESSAGE, [], 'invalid-date');
     return {
       status: 'success',
       revision: store.amazonInboundsOverview().revision,
-      rows: store.amazonInboundsListRawFiles({ query }).map(rawFileSummary)
+      rows: store.amazonInboundsListRawFiles({ query, importedDate: filter.date }).map(rawFileSummary)
     };
   }
 
@@ -683,47 +819,65 @@ function createAmazonInboundsService({
     return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
   }
 
-  // 数据管理【导出】的取数：结果表、关联表导出全量；原始表按导入时间的本机日期区间（含首尾）。
+  // 数据管理【导出】的取数：导出页面上所选日期的数据（date 为 YYYY-MM-DD），日期清空时导出全部。
+  //   结果表、关联表按制单日期，原始表按导入时间的本机日期。
   //   这里只看行数（查计数，不读明细）：弹另存为之前、以及超出上限要拒绝时，都不用把数据读进内存。
   //   明细由 loadRows 在真正写文件时读。
-  function dataExportPlan({ section, startDate, endDate } = {}) {
+  function dataExportPlan({ section, date } = {}) {
+    const filter = readDateFilter(date);
+    if (!filter.ok) return failed(INVALID_DATE_MESSAGE, [], 'invalid-date');
+    const stamp = dateStamp(now());
     if (section === SECTION.RESULTS || section === SECTION.LINKS) {
       const isResult = section === SECTION.RESULTS;
-      const rowCount = store.amazonInboundsOverview().linkRowCount;
-      if (!rowCount) return failed(`${isResult ? '结果表' : '关联表'}没有数据`);
-      const stamp = dateStamp(now());
-      return {
-        status: 'success',
-        rowCount,
-        loadRows: () => store.amazonInboundsListAllLinkRows(),
-        build: isResult ? buildResultWorkbook : buildLinkWorkbook,
-        label: isResult ? '结果表全量' : '关联表全量',
-        importLimit: isResult ? null : linkImportLimit,
-        contentLimit: isResult ? null : linkContentLimit,
-        tooLargeLines: [],
-        defaultFileName: isResult ? `${RESULT_TABLE_NAME}_全量_${stamp}.xlsx` : `${LINK_TABLE_NAME}_${stamp}.xlsx`
-      };
-    }
-    if (section === SECTION.RAW) {
-      if (!isCalendarDate(startDate) || !isCalendarDate(endDate)) return failed('请选择开始日期和结束日期');
-      if (startDate > endDate) return failed('开始日期不能晚于结束日期');
-      const { rowCount } = store.amazonInboundsSummarizeRawFilesByImportedDate({ startDate, endDate });
-      if (!rowCount) return failed('所选日期区间内没有导入的原始表');
-      const narrowLines = ['请缩小日期区间，或在列表里对单个文件点【另存为】'];
-      // 导出的原始表要能再导入：合计行数超过单个原始表的上限时不出文件。
-      if (rowCount > MAX_DATA_ROWS) {
-        return failed(`所选日期区间内共 ${rowCount} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`, narrowLines);
+      const name = isResult ? '结果表' : '关联表';
+      const tableName = isResult ? RESULT_TABLE_NAME : LINK_TABLE_NAME;
+      const { batchDate } = filter;
+      const rowCount = store.amazonInboundsCountLinkRows({ batchDate });
+      if (!rowCount) return failed(batchDate ? `${filter.date} 没有${name}数据` : `${name}没有数据`);
+      // 关联表导出的文件要能再导入（最多 999,999 行，LINK_MAX_DATA_ROWS）；结果表与关联表行数相同，也放不进一张工作表时同样拒绝。
+      //   每天最多 9999 行，只有日期清空导全量时才会超过。
+      if (rowCount > LINK_MAX_DATA_ROWS) {
+        return failed(
+          `${name}共 ${rowCount} 行，超过 ${LINK_MAX_DATA_ROWS} 行的上限，${isResult ? '无法导出到一张工作表' : '导出的文件将无法再导入'}`,
+          ['请选择日期后按天导出']
+        );
       }
       return {
         status: 'success',
         rowCount,
-        loadRows: () => store.amazonInboundsListRawFilesByImportedDate({ startDate, endDate }).flatMap((item) => item.rows),
+        loadRows: () => store.amazonInboundsListAllLinkRows({ batchDate }),
+        build: isResult ? buildResultWorkbook : buildLinkWorkbook,
+        label: batchDate ? `${name}（${filter.date}）` : `${name}全量`,
+        importLimit: isResult ? null : linkImportLimit,
+        contentLimit: isResult ? null : linkContentLimit,
+        tooLargeLines: [],
+        defaultFileName: batchDate ? `${tableName}_${batchDate}.xlsx` : `${tableName}_全量_${stamp}.xlsx`
+      };
+    }
+    if (section === SECTION.RAW) {
+      const importedDate = filter.date;
+      const { rowCount } = store.amazonInboundsSummarizeRawFilesByImportedDate({ importedDate });
+      if (!rowCount) return failed(importedDate ? `${importedDate} 没有导入的原始表` : '还没有导入过原始表');
+      const narrowLines = importedDate
+        ? ['请在列表里对单个文件点【另存为】']
+        : ['请选择导入日期后再导出，或在列表里对单个文件点【另存为】'];
+      // 导出的原始表要能再导入：合计行数超过单个原始表的上限时不出文件。
+      if (rowCount > MAX_DATA_ROWS) {
+        return failed(
+          `${importedDate ? `${importedDate} 导入的` : '全部'}原始表共 ${rowCount} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`,
+          narrowLines
+        );
+      }
+      return {
+        status: 'success',
+        rowCount,
+        loadRows: () => store.amazonInboundsListRawFilesByImportedDate({ importedDate }).flatMap((item) => item.rows),
         build: buildRawWorkbook,
-        label: '原始表',
+        label: importedDate ? `原始表（${importedDate}）` : '原始表全量',
         importLimit: rawImportLimit,
         contentLimit: rawContentLimit,
         tooLargeLines: narrowLines,
-        defaultFileName: `${RAW_TABLE_NAME}_${startDate.replace(/-/g, '')}_${endDate.replace(/-/g, '')}.xlsx`
+        defaultFileName: importedDate ? `${RAW_TABLE_NAME}_${filter.batchDate}.xlsx` : `${RAW_TABLE_NAME}_全量_${stamp}.xlsx`
       };
     }
     return failed('请选择要导出的数据');
@@ -749,27 +903,76 @@ function createAmazonInboundsService({
 
   // —— 回导关联表（整表替换） ——
 
-  // 解析并与库内关联表按 Batch # 比对，只读。有变化时返回确认令牌，确认页展示新增 / 修改 / 删除 / 不变的行数。
-  async function prepareLinkImport({ filePath } = {}) {
+  // 解析并与库内关联表按（制单日期, Batch #）比对，只读。有变化时返回确认令牌，确认页展示新增 / 修改 / 删除 / 不变的行数。
+  //   date（YYYY-MM-DD）跟着页面上选的日期：给了日期时只比对、替换这一天的行，文件里每一行的制单日期（Ref 里的日期）
+  //   都必须是这一天，否则整份拒绝——导出某一天的关联表改完导回来，不会删掉其他日期的行。日期为空时整表替换。
+  async function prepareLinkImport({ filePath, date } = {}) {
     if (typeof filePath !== 'string' || !filePath) return failed('请选择要导入的关联表文件');
+    const filter = readDateFilter(date);
+    if (!filter.ok) return failed(INVALID_DATE_MESSAGE, [], 'invalid-date');
     const parsed = await parseLinkFile(filePath, { fileName: path.basename(filePath) });
     if (!parsed.ok) return failed(parsed.message, parsed.detailLines);
+    const scope = filter.batchDate;
+    if (scope) {
+      const outside = parsed.rows.filter((row) => row.batchDate !== scope);
+      if (outside.length) {
+        return failed(
+          `「${parsed.fileName}」里有 ${outside.length} 行的制单日期不是 ${filter.date}（按 Ref 里的日期），未导入`,
+          [
+            ...outside.slice(0, 50).map((row) => `第 ${row.rowNumber} 行：Ref ${row.ref}`),
+            ...(outside.length > 50 ? [`等 ${outside.length} 行`] : []),
+            '只导入这一天的数据时，文件里只保留这一天的行；要导入整张关联表，请先清空日期'
+          ],
+          OUTSIDE_DATE_CODE
+        );
+      }
+    }
     // 读文件是异步的；下面的比对和发令牌之间没有等待，读到的是同一时刻的数据。
     const revision = store.amazonInboundsOverview().revision;
-    const diff = diffLinkRows(
-      store.amazonInboundsListAllLinkRows(), parsed.rows,
-      store.amazonInboundsListDetachedRawRows(), store.amazonInboundsListFormerLinkWritings()
-    );
+    const allRows = store.amazonInboundsListAllLinkRows();
+    const current = scope ? allRows.filter((row) => row.batchDate === scope) : allRows;
+    const formerWritings = store.amazonInboundsListFormerLinkWritings();
+    if (scope) {
+      const copies = crossDateDuplicates(current, parsed.rows, allRows.filter((row) => row.batchDate !== scope), formerWritings);
+      if (copies.length) {
+        return failed(
+          `「${parsed.fileName}」里有 ${copies.length} 行与其他日期现有的行业务内容相同（7 个业务列与它现在或更正前的内容一致），未导入`,
+          [
+            ...copies.slice(0, 50).map(({ row, other, viaFormer }) => (
+              `第 ${row.rowNumber} 行（payment_id ${buildPaymentId(row.batchDate, row.batchNo)}）与 payment_id ${buildPaymentId(other.batchDate, other.batchNo)}${viaFormer ? ' 更正前的内容' : ''} 相同`
+            )),
+            ...(copies.length > 50 ? [`等 ${copies.length} 行`] : []),
+            '只替换这一天时，其他日期的那一行不会被删，同一笔会出现两次。要把行挪到另一天，请清空日期后导入整张关联表，并在同一份文件里删掉原来那一行'
+          ],
+          CROSS_DATE_DUPLICATE_CODE
+        );
+      }
+    }
+    const diff = diffLinkRows(current, parsed.rows, store.amazonInboundsListDetachedRawRows(), formerWritings);
     if (diff.conflicts.length) {
       return failed(
         '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',
-        [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Batch #，或把它们分几次导入（每次只动其中一行）'],
+        [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Batch # 与 Ref，或把它们分几次导入（每次只动其中一行）'],
         'lineage-ambiguous'
+      );
+    }
+    if (diff.redated.length) {
+      return failed(
+        `「${parsed.fileName}」里有 ${diff.redated.length} 行改了制单日期（Ref），业务列也改过，无法确定是不是原来那一笔，未导入`,
+        [
+          ...diff.redatedLines.slice(0, 50),
+          ...(diff.redated.length > 50 ? [`等 ${diff.redated.length} 行`] : []),
+          '请分两次导入：先只改 Ref 里的日期导入一次，再改业务列导入一次。若确实是删掉一笔、另加一笔新的，也请分两次导入（先删、后加），'
+            + '否则删掉那一笔的原始行之后重新制单会再编一个号'
+        ],
+        REDATED_CODE
       );
     }
     const base = {
       status: 'success',
       fileName: parsed.fileName,
+      // 替换范围：空串为整张关联表。
+      scopeDate: filter.date,
       summary: diff.summary,
       resultRowsBefore: diff.summary.currentRows,
       resultRowsAfter: diff.summary.incomingRows
@@ -780,6 +983,7 @@ function createAmazonInboundsService({
       changed: true,
       importToken: issueToken(TOKEN_TYPE.LINK_IMPORT, {
         revision,
+        scopeDate: filter.date,
         added: diff.added,
         modified: diff.modified.map((item) => ({ id: item.id, row: item.after })),
         removedIds: diff.removed.map((row) => row.id)
@@ -809,7 +1013,7 @@ function createAmazonInboundsService({
     log({
       level: 'info',
       message: 'Amazon Inbounds单管理：回导关联表',
-      details: [`新增：${replaced.added}`, `修改：${replaced.modified}`, `删除：${replaced.removed}`]
+      details: [`范围：${pending.scopeDate || '全部日期'}`, `新增：${replaced.added}`, `修改：${replaced.modified}`, `删除：${replaced.removed}`]
     });
     return {
       status: 'success',

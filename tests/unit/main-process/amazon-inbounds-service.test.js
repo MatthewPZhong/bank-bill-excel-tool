@@ -1,7 +1,9 @@
 'use strict';
 
 // Amazon Inbounds单管理服务：导入比对与入库、置入汇率制单、重新制单、导出文件、数据管理、回导关联表、删除原始表。
-//   数据全部合成；库用内存 SQLite，文件写在临时目录。
+//   v3.2.32 起 Batch # 按制单日期每天从 0001 起编，Ref = 制单日期 + Batch # + "-" + 制单文件名后 6 位，
+//   payment_id = 制单日期-Batch #；数据管理三栏按日期筛选与导出。
+//   数据全部合成；库用内存 SQLite，文件写在临时目录。原始表的文件名都以 6 位数字结尾（如 PS-100001.csv）。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,6 +15,7 @@ const XLSX = require('xlsx');
 
 const { LINK_HEADERS, RAW_HEADERS, RESULT_HEADERS } = require('../../../src/backend/amazon-inbounds/definitions');
 const { parseLinkFile, parseRawFile } = require('../../../src/backend/amazon-inbounds/table-reader');
+const { usdFromInr } = require('../../../src/backend/amazon-inbounds/values');
 const { ensureAmazonInboundsSupport } = require('../../../src/backend/database/migrations');
 const repo = require('../../../src/backend/database/amazon-inbounds-repository');
 const { openRichWorkbook } = require('../../../src/backend/xlsx/rich-workbook');
@@ -20,6 +23,7 @@ const { createAmazonInboundsService } = require('../../../src/main-process/amazo
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
+// 与 src/backend/database.js 里 AppDatabase 的 amazonInbounds* 方法一一对应。
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amazon-inbounds-service-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -30,16 +34,20 @@ function setup(t) {
     amazonInboundsOverview: () => repo.getOverview(db),
     amazonInboundsFindRawRowsByFingerprints: (payload) => repo.findRawRowsByFingerprints(db, payload),
     amazonInboundsInsertRawFiles: (payload) => repo.insertRawFiles(db, payload),
+    amazonInboundsMaxBatchNumber: (batchDate) => repo.getMaxBatchNumber(db, batchDate),
+    amazonInboundsListPendingRawFiles: () => repo.listPendingRawFiles(db),
     amazonInboundsListPendingRawRows: () => repo.listPendingRawRows(db),
     amazonInboundsListRemakeItems: (payload) => repo.listRemakeItems(db, payload),
     amazonInboundsApplyRun: (payload) => repo.applyRun(db, payload),
     amazonInboundsGetRun: (payload) => repo.getRun(db, payload),
     amazonInboundsListLinkRows: (payload) => repo.listLinkRows(db, payload),
     amazonInboundsListLinkRowsByIds: (payload) => repo.listLinkRowsByIds(db, payload),
+    amazonInboundsCountLinkRows: (payload) => repo.countLinkRows(db, payload),
     amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
+    amazonInboundsLinkRowRangeByRun: (payload) => repo.linkRowRangeByRun(db, payload),
     amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
     amazonInboundsListFormerLinkWritings: () => repo.listFormerLinkWritings(db),
-    amazonInboundsListAllLinkRows: () => repo.listAllLinkRows(db),
+    amazonInboundsListAllLinkRows: (payload) => repo.listAllLinkRows(db, payload),
     amazonInboundsListLinkRowsByRun: (payload) => repo.listLinkRowsByRun(db, payload),
     amazonInboundsListRawFiles: (payload) => repo.listRawFiles(db, payload),
     amazonInboundsGetRawFile: (payload, options) => repo.getRawFile(db, payload, options),
@@ -73,14 +81,24 @@ function setup(t) {
 const csvLine = (seq, key, inr = '1000.50') => `${seq},测试店铺,SELLER-${key},ST-${key},SH-${key},${inr},Tester,Sep  5 2026  5:32AM`;
 const xlsxRow = (seq, key, inr = 2500) => [seq, '测试店铺', `SELLER-${key}`, `ST-${key}`, `SH-${key}`, inr, 'Tester', 'Sep  6 2026 11:05PM'];
 
-// 导入并入库：a.csv 两行 + b.xlsx 一行。
+// 导入并入库：PS-100001.csv 两行 + PS-100002.xlsx 一行。
 async function importThree(env) {
   const prepared = await env.service.prepareImport({
-    filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')]), env.xlsx('b.xlsx', [xlsxRow(1, 'b1')])]
+    filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')]), env.xlsx('PS-100002.xlsx', [xlsxRow(1, 'b1')])]
   });
   assert.equal(prepared.status, 'success', prepared.message);
   assert.equal(prepared.kind, 'new');
   return env.service.commitImport({ importToken: prepared.importToken });
+}
+
+// 导入一个全新的 csv 并入库。
+async function importFile(env, name, lines) {
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv(name, lines)] });
+  assert.equal(prepared.status, 'success', prepared.message);
+  assert.equal(prepared.kind, 'new');
+  const committed = env.service.commitImport({ importToken: prepared.importToken });
+  assert.equal(committed.status, 'success', committed.message);
+  return committed;
 }
 
 function runPending(env, fxRate = '80') {
@@ -91,15 +109,56 @@ function runPending(env, fxRate = '80') {
   return result;
 }
 
+// 两天的数据：9/10 09:00 导入 PS-100001.csv（a1、a2）与 PS-100002.xlsx（b1）并制单（20260910-0001～0003），
+//   9/10 23:00 再导入 PS-100003.csv（c1）；9/11 08:00 制单 c1（20260911-0001），再导入 PS-100004.csv（d1，待制单）。
+//   c1 是 9/10 导入、9/11 制单的。时钟停在 9/11 08:00。
+async function twoDays(env) {
+  await importThree(env);
+  runPending(env, '80');
+  env.setClock(new Date(2026, 8, 10, 23, 0, 0));
+  await importFile(env, 'PS-100003.csv', [csvLine(1, 'c1', '160')]);
+  env.setClock(new Date(2026, 8, 11, 8, 0, 0));
+  runPending(env, '80');
+  await importFile(env, 'PS-100004.csv', [csvLine(1, 'd1', '240')]);
+}
+
+// 直接写进关联表的行（模拟回导加的行或旧数据）。
+function linkRowFixture({ batchDate, batchNo, ref, key, fileName = 'PS-100009.csv', inr = '1', fxRate = '80', usd = '0.01' }) {
+  return {
+    batchDate, batchNo, fileName, storeName: '测试店铺', amazonSellerId: `SELLER-${key}`, statementNumber: `ST-${key}`,
+    shipmentNumber: `SH-${key}`, payableInr: inr, approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00', fxRate, usd,
+    sellerId: `SELLER-${key}`, ref
+  };
+}
+
+function addLinkRows(env, rows) {
+  return repo.replaceLinkRows(env.db, {
+    added: rows, recordedAt: '2026-09-10 08:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
+  });
+}
+
+function removeLinkRows(env, ids) {
+  return repo.replaceLinkRows(env.db, {
+    removedIds: ids, recordedAt: '2026-09-10 10:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
+  });
+}
+
 async function readSheet(filePath) {
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.readFile(filePath);
   return workbook.worksheets[0];
 }
 
+// 工作表第 2 行起的数据（不含表头）。
+function sheetRows(sheet) {
+  const rows = [];
+  for (let rowNumber = 2; rowNumber <= sheet.rowCount; rowNumber += 1) rows.push(sheet.getRow(rowNumber).values.slice(1));
+  return rows;
+}
+
 test('主流程：导入 csv 与 xlsx → 入库待制单 → 置入汇率制单 → 导出本批结果表', async (t) => {
   const env = setup(t);
-  assert.equal(env.service.getState().nextBatchNo, '000001');
+  assert.equal(env.service.getState().nextBatchNo, '0001');
   assert.equal(env.service.resolveResultExport().status, 'failed');
 
   const committed = await importThree(env);
@@ -111,92 +170,90 @@ test('主流程：导入 csv 与 xlsx → 入库待制单 → 置入汇率制单
 
   const preflight = env.service.preflightRun();
   assert.deepEqual(
-    [preflight.kind, preflight.fileCount, preflight.rowCount, preflight.batchFrom, preflight.batchTo],
-    ['run', 2, 3, '000001', '000003']
+    [preflight.kind, preflight.fileCount, preflight.rowCount, preflight.batchDate, preflight.batchFrom, preflight.batchTo],
+    ['run', 2, 3, '20260910', '0001', '0003']
   );
   const result = env.service.run({ fxRate: ' 80.0 ', expectedRevision: preflight.revision });
   assert.equal(result.status, 'success', result.message);
   assert.deepEqual(
     plain({ ...result.run, id: undefined }),
-    { kind: 'run', fxRate: '80', ref: '20260910', rowCount: 3, batchFrom: '000001', batchTo: '000003',
-      createdAt: '2026-09-10 09:00:00', insertedRows: 3, updatedRows: 0 }
+    { kind: 'run', fxRate: '80', ref: '20260910', rowCount: 3, batchFrom: '20260910-0001', batchTo: '20260910-0003',
+      batchDate: '20260910', createdAt: '2026-09-10 09:00:00', insertedRows: 3, updatedRows: 0 }
   );
-  assert.deepEqual([result.state.pendingRowCount, result.state.linkRowCount, result.state.nextBatchNo, result.state.canExport], [0, 3, '000004', true]);
+  assert.deepEqual([result.state.pendingRowCount, result.state.linkRowCount, result.state.nextBatchNo, result.state.canExport], [0, 3, '0004', true]);
 
-  // 关联表：逐行递增的 Batch #，USD = ROUND(INR ÷ 汇率, 2)，Seller ID 取自 Amazon SellerID。
+  // 关联表：逐行递增的 Batch #，USD = ROUND(INR ÷ 汇率, 2)，Seller ID 取自 Amazon SellerID，
+  //   Ref = 制单日期 + Batch # + "-" + 制单文件名后 6 位。
   assert.deepEqual(
-    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.fileName, row.payableInr, row.usd, row.sellerId, row.ref]),
+    repo.listAllLinkRows(env.db).map((row) => [row.batchDate, row.batchNo, row.fileName, row.payableInr, row.usd, row.sellerId, row.ref]),
     [
-      ['000001', 'a.csv', '1000.5', '12.51', 'SELLER-a1', '20260910'],
-      ['000002', 'a.csv', '80', '1', 'SELLER-a2', '20260910'],
-      ['000003', 'b.xlsx', '2500', '31.25', 'SELLER-b1', '20260910']
+      ['20260910', '0001', 'PS-100001.csv', '1000.5', '12.51', 'SELLER-a1', '202609100001-100001'],
+      ['20260910', '0002', 'PS-100001.csv', '80', '1', 'SELLER-a2', '202609100002-100001'],
+      ['20260910', '0003', 'PS-100002.xlsx', '2500', '31.25', 'SELLER-b1', '202609100003-100002']
     ]
   );
 
   const target = env.service.resolveResultExport();
-  assert.equal(target.defaultFileName, 'Amazon Inbounds单结果表_20260910_000001-000003.xlsx');
+  assert.equal(target.defaultFileName, 'Amazon Inbounds单结果表_20260910_0001-0003.xlsx');
   const exported = await env.service.exportResult({ targetPath: env.target('result.xlsx') });
   assert.deepEqual([exported.status, exported.rowCount], ['success', 3]);
   const sheet = await readSheet(exported.filePath);
   assert.equal(sheet.name, 'Sheet1');
   assert.deepEqual(sheet.views.map((view) => [view.state, view.ySplit]), [['frozen', 1]]);
   assert.deepEqual(sheet.getRow(1).values.slice(1), [...RESULT_HEADERS]);
-  assert.deepEqual(sheet.getRow(2).values.slice(1), ['20260910-000001', 'SELLER-a1', 12.51, 'USD']);
-  assert.deepEqual(sheet.getRow(4).values.slice(1), ['20260910-000003', 'SELLER-b1', 31.25, 'USD']);
+  assert.deepEqual(sheet.getRow(2).values.slice(1), ['20260910-0001', 'SELLER-a1', 12.51, 'USD']);
+  assert.deepEqual(sheet.getRow(4).values.slice(1), ['20260910-0003', 'SELLER-b1', 31.25, 'USD']);
   assert.equal(sheet.rowCount, 4);
   assert.deepEqual(fs.readdirSync(env.dir).filter((name) => name.endsWith('.tmp')), []);
 
-  // 活动日志只有文件数、行数与 Batch # 起止。
+  // 活动日志只有文件数、行数与 payment_id 起止。
   const logText = JSON.stringify(env.logs);
   for (const secret of ['SELLER', '测试店铺', '12.51', '1000.5', 'ST-a1']) assert.equal(logText.includes(secret), false, secret);
-  assert.match(logText, /Batch #：000001 - 000003/);
+  assert.match(logText, /payment_id：20260910-0001 - 20260910-0003/);
 });
 
 test('导入比对：混合与批内重复阻断，已导入未制单只提示，全部已制单进入重新制单', async (t) => {
   const env = setup(t);
   await importThree(env);
 
-  const pendingAgain = await env.service.prepareImport({ filePaths: [env.csv('a-copy.csv', [csvLine(9, 'a1'), csvLine(8, 'a2', '80.00')])] });
+  const pendingAgain = await env.service.prepareImport({ filePaths: [env.csv('PS-200001.csv', [csvLine(9, 'a1'), csvLine(8, 'a2', '80.00')])] });
   assert.deepEqual([pendingAgain.status, pendingAgain.kind, pendingAgain.pendingRows], ['success', 'existing-pending', 2]);
 
   runPending(env);
-  const mixed = await env.service.prepareImport({ filePaths: [env.csv('mixed.csv', [csvLine(1, 'a1'), csvLine(2, 'new')])] });
+  const mixed = await env.service.prepareImport({ filePaths: [env.csv('PS-300001.csv', [csvLine(1, 'a1'), csvLine(2, 'new')])] });
   assert.deepEqual([mixed.status, mixed.code], ['failed', 'mixed']);
-  assert.deepEqual(mixed.detailLines, ['mixed.csv：与之前导入的原始表一致 1 行，不一致 1 行']);
+  assert.deepEqual(mixed.detailLines, ['PS-300001.csv：与之前导入的原始表一致 1 行，不一致 1 行']);
 
-  const duplicated = await env.service.prepareImport({ filePaths: [env.csv('dup.csv', [csvLine(1, 'x1'), csvLine(2, 'x1')])] });
+  const duplicated = await env.service.prepareImport({ filePaths: [env.csv('PS-300002.csv', [csvLine(1, 'x1'), csvLine(2, 'x1')])] });
   assert.deepEqual([duplicated.status, duplicated.code], ['failed', 'batch-duplicate']);
 
-  const badHeader = path.join(env.dir, 'bad.csv');
+  const badHeader = path.join(env.dir, 'PS-300003.csv');
   fs.writeFileSync(badHeader, 'A,B\r\n1,2\r\n');
-  const broken = await env.service.prepareImport({ filePaths: [badHeader, env.csv('ok.csv', [csvLine(1, 'y1')])] });
+  const broken = await env.service.prepareImport({ filePaths: [badHeader, env.csv('PS-300004.csv', [csvLine(1, 'y1')])] });
   assert.equal(broken.status, 'failed');
-  assert.match(broken.message, /表头与「Amazon Inbounds单原始表」模板不一致：bad\.csv/);
+  assert.match(broken.message, /表头与「Amazon Inbounds单原始表」模板不一致：PS-300003\.csv/);
 
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('renamed.csv', [csvLine(5, 'a2', '80'), csvLine(6, 'a1')])] });
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-300005.csv', [csvLine(5, 'a2', '80'), csvLine(6, 'a1')])] });
   assert.deepEqual([remake.status, remake.kind, remake.rowCount, typeof remake.remakeToken], ['success', 'remake', 2, 'string']);
   // 以上比对都是只读的。
   assert.deepEqual(env.service.getState().rawFileCount, 2);
 });
 
-test('重新制单：沿用原 Batch #，只覆盖汇率、USD、Ref；关联表里已不存在的行分配新 Batch #；原值留痕', async (t) => {
+test('重新制单：沿用原制单日期、Batch # 与 Ref，只覆盖汇率与 USD；关联表里已不存在的行取当天的新号；原值留痕', async (t) => {
   const env = setup(t);
   await importThree(env);
   runPending(env);
-  // 关联表里删掉 000002，模拟回导时删除过该行。
-  const second = repo.listAllLinkRows(env.db).find((row) => row.batchNo === '000002');
-  repo.replaceLinkRows(env.db, {
-    removedIds: [second.id], recordedAt: '2026-09-10 10:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
-  });
+  // 关联表里删掉 0002，模拟回导时删除过该行。
+  removeLinkRows(env, [repo.listAllLinkRows(env.db).find((row) => row.batchNo === '0002').id]);
 
-  // 两天后重新导入同一份数据：Ref 取确认汇率当天的日期。
+  // 两天后重新导入同一份数据（文件名不同）：新号取确认汇率当天的日期，Ref 的后 6 位仍取制单时的原始表文件名。
   env.setClock(new Date(2026, 8, 12, 15, 30, 0));
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('again.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-900001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   assert.equal(remake.kind, 'remake');
   const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
   assert.deepEqual(
-    [preflight.kind, preflight.rowCount, preflight.keptRows, preflight.newRows, preflight.batchFrom, preflight.batchTo],
-    ['remake', 2, 1, 1, '000004', '000004']
+    [preflight.kind, preflight.rowCount, preflight.keptRows, preflight.newRows, preflight.batchDate, preflight.batchFrom, preflight.batchTo],
+    ['remake', 2, 1, 1, '20260912', '0001', '0001']
   );
 
   // 汇率不合法时不消耗令牌，可以改了再确认。
@@ -204,30 +261,38 @@ test('重新制单：沿用原 Batch #，只覆盖汇率、USD、Ref；关联表
   const result = env.service.run({ fxRate: '100', remakeToken: remake.remakeToken });
   assert.equal(result.status, 'success', result.message);
   assert.deepEqual(
-    [result.run.kind, result.run.ref, result.run.rowCount, result.run.insertedRows, result.run.updatedRows, result.run.batchFrom, result.run.batchTo],
-    ['remake', '20260912', 2, 1, 1, '000001', '000004']
+    [result.run.kind, result.run.ref, result.run.batchDate, result.run.rowCount, result.run.insertedRows, result.run.updatedRows,
+      result.run.batchFrom, result.run.batchTo],
+    ['remake', '20260912', '20260912', 2, 1, 1, '20260910-0001', '20260912-0001']
   );
   assert.deepEqual(
-    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.fxRate, row.usd, row.ref]),
-    [['000001', '100', '10.01', '20260912'], ['000003', '80', '31.25', '20260910'], ['000004', '100', '0.8', '20260912']]
+    repo.listAllLinkRows(env.db).map((row) => [row.batchDate, row.batchNo, row.fxRate, row.usd, row.ref]),
+    [
+      ['20260910', '0001', '100', '10.01', '202609100001-100001'],
+      ['20260910', '0003', '80', '31.25', '202609100003-100002'],
+      ['20260912', '0001', '100', '0.8', '202609120001-100001']
+    ]
   );
-  const history = repo.listLinkHistory(env.db, { batchNo: '000001' });
-  assert.deepEqual(history.map((item) => [item.operation, item.snapshot.fxRate, item.snapshot.usd, item.snapshot.ref]), [['remake', '80', '12.51', '20260910']]);
-  // 令牌只能用一次；本批导出的是这次重新制单涉及的两行。
+  const history = repo.listLinkHistory(env.db).filter((item) => item.operation === 'remake');
+  assert.deepEqual(
+    history.map((item) => [item.snapshot.batchDate, item.batchNo, item.snapshot.fxRate, item.snapshot.usd, item.snapshot.ref]),
+    [['20260910', '0001', '80', '12.51', '202609100001-100001']]
+  );
+  // 令牌只能用一次；本批导出的是这次重新制单涉及的两行，跨了两天的默认文件名写 payment_id 起止。
   assert.equal(env.service.run({ fxRate: '100', remakeToken: remake.remakeToken }).status, 'failed');
-  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260912_000001-000004.xlsx');
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260910-0001_20260912-0001.xlsx');
   assert.equal(env.service.resolveResultExport().rowCount, 2);
 
   // 预检超过 30 分钟未确认即失效。
-  const expired = await env.service.prepareImport({ filePaths: [env.csv('again.csv', [csvLine(1, 'a1')])] });
+  const expired = await env.service.prepareImport({ filePaths: [env.csv('PS-900001.csv', [csvLine(1, 'a1')])] });
   env.setClock(new Date(2026, 8, 12, 16, 1, 0));
   assert.match(env.service.run({ fxRate: '100', remakeToken: expired.remakeToken }).message, /重新制单已失效/);
 });
 
 test('预检之后数据变了：入库、制单、重新制单都整体拒绝，不做部分写入', async (t) => {
   const env = setup(t);
-  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1')])] });
-  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1')])] });
+  const first = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1')])] });
+  const second = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1')])] });
   assert.equal(env.service.commitImport({ importToken: first.importToken }).status, 'success');
   const stale = env.service.commitImport({ importToken: second.importToken });
   assert.deepEqual([stale.status, stale.code], ['failed', 'state-changed']);
@@ -235,22 +300,22 @@ test('预检之后数据变了：入库、制单、重新制单都整体拒绝�
   assert.equal(env.service.getState().rawFileCount, 1);
 
   const preflight = env.service.preflightRun();
-  const again = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1')])] });
+  const again = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1')])] });
   env.service.commitImport({ importToken: again.importToken });
   const staleRun = env.service.run({ fxRate: '80', expectedRevision: preflight.revision });
   assert.deepEqual([staleRun.status, staleRun.code], ['failed', 'state-changed']);
   assert.equal(env.service.getState().linkRowCount, 0);
 
   runPending(env);
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('a2.csv', [csvLine(1, 'a1')])] });
-  const fileId = env.service.listRawFiles().rows.find((row) => row.fileName === 'b.csv').id;
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100003.csv', [csvLine(1, 'a1')])] });
+  const fileId = env.service.listRawFiles().rows.find((row) => row.fileName === 'PS-100002.csv').id;
   assert.equal(env.service.deleteRawFile({ fileId, expectedRevision: env.service.getState().revision }).status, 'success');
   const staleRemake = env.service.run({ fxRate: '90', remakeToken: remake.remakeToken });
   assert.deepEqual([staleRemake.status, staleRemake.code], ['failed', 'state-changed']);
   assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.fxRate), ['80']);
 });
 
-test('制单的拦截：没有待制单、汇率不合法、Batch # 用尽', async (t) => {
+test('制单的拦截：没有待制单、汇率不合法、当天的 Batch # 用尽（第二天照常从 0001 起编）', async (t) => {
   const env = setup(t);
   assert.deepEqual(plain(env.service.preflightRun()).code, 'nothing-pending');
   await importThree(env);
@@ -261,19 +326,250 @@ test('制单的拦截：没有待制单、汇率不合法、Batch # 用尽', asy
   }
   assert.equal(env.service.run({ fxRate: '80' }).code, 'state-changed');
 
-  // 关联表里已有 999998：三行待制单放不下。
-  repo.replaceLinkRows(env.db, {
-    added: [{
-      batchNo: '999998', fileName: 'old.csv', storeName: '测试店铺', amazonSellerId: 'S', statementNumber: 'ST', shipmentNumber: 'SH',
-      payableInr: '1', approvedBy: 'Tester', approvedOn: '2026-09-05T05:32:00', fxRate: '80', usd: '0.01', sellerId: 'S', ref: '20260901'
-    }],
-    recordedAt: '2026-09-10 08:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
-  });
-  assert.match(env.service.preflightRun().message, /Batch # 已超过 999999/);
+  // 今天已编到 9998：三行待制单放不下。旧数据（6 位全局流水）不占当天的号。
+  addLinkRows(env, [
+    linkRowFixture({ batchDate: '20260910', batchNo: '9998', ref: '202609109998-100009', key: 'x' }),
+    linkRowFixture({ batchDate: '20260910', batchNo: '999999', ref: '20260910', key: 'y' })
+  ]);
+  assert.equal(env.service.getState().nextBatchNo, '9999');
+  assert.equal(env.service.preflightRun().message, '制单日期 20260910 的 Batch # 将超过 9999，无法继续制单');
   const overflow = env.service.run({ fxRate: '80', expectedRevision: env.service.getState().revision });
-  assert.match(overflow.message, /Batch # 已超过 999999/);
+  assert.equal(overflow.message, '制单日期 20260910 的 Batch # 将超过 9999，无法继续制单');
   assert.equal(env.service.getState().pendingRowCount, 3);
-  assert.equal(env.service.getState().nextBatchNo, '999999');
+
+  // 第二天重新从 0001 起编，照常制单。
+  env.setClock(new Date(2026, 8, 11, 9, 0, 0));
+  assert.equal(env.service.getState().nextBatchNo, '0001');
+  const nextDay = runPending(env);
+  assert.deepEqual([nextDay.run.batchFrom, nextDay.run.batchTo], ['20260911-0001', '20260911-0003']);
+});
+
+test('预检之后过了零点再确认汇率：要编新号时拒绝，提示重新开始运行；重新制单只沿用原号时照常', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  env.setClock(new Date(2026, 8, 10, 23, 59, 50));
+  const preflight = env.service.preflightRun();
+  assert.deepEqual([preflight.batchDate, preflight.batchFrom, preflight.batchTo], ['20260910', '0001', '0003']);
+  env.setClock(new Date(2026, 8, 11, 0, 0, 5));
+  const rejected = env.service.run({ fxRate: '80', expectedRevision: preflight.revision, expectedBatchDate: preflight.batchDate });
+  assert.deepEqual(
+    [rejected.status, rejected.code, rejected.message, rejected.detailLines],
+    ['failed', 'date-changed', '制单日期已从 20260910 变为 20260911，Batch # 要按新的日期重新编号，未制单', ['请重新点击【开始运行】']]
+  );
+  assert.equal(env.service.getState().pendingRowCount, 3, '拒绝时不写关联表');
+  const again = env.service.preflightRun();
+  const done = env.service.run({ fxRate: '80', expectedRevision: again.revision, expectedBatchDate: again.batchDate });
+  assert.deepEqual([done.status, done.run.batchFrom, done.run.batchTo], ['success', '20260911-0001', '20260911-0003']);
+
+  // 重新制单时全部沿用原号：日期变了也不影响，照常覆盖汇率与 USD。
+  env.setClock(new Date(2026, 8, 11, 23, 59, 50));
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const remakePreflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([remakePreflight.keptRows, remakePreflight.newRows], [2, 0]);
+  env.setClock(new Date(2026, 8, 12, 0, 0, 5));
+  const remade = env.service.run({ fxRate: '100', remakeToken: remake.remakeToken, expectedBatchDate: remakePreflight.batchDate });
+  assert.deepEqual([remade.status, remade.run.updatedRows], ['success', 2]);
+
+  // 重新制单里有要编新号的行（a2 已从关联表删掉）时同样拒绝；令牌已用掉，提示从【导入文件】重来。
+  const a2 = repo.listAllLinkRows(env.db).find((row) => row.sellerId === 'SELLER-a2');
+  removeLinkRows(env, [a2.id]);
+  env.setClock(new Date(2026, 8, 12, 23, 59, 50));
+  const partial = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const partialPreflight = env.service.preflightRun({ remakeToken: partial.remakeToken });
+  assert.deepEqual([partialPreflight.keptRows, partialPreflight.newRows], [1, 1]);
+  env.setClock(new Date(2026, 8, 13, 0, 0, 5));
+  const refused = env.service.run({
+    fxRate: '100', remakeToken: partial.remakeToken, expectedRevision: partialPreflight.revision, expectedBatchDate: partialPreflight.batchDate
+  });
+  assert.deepEqual([refused.code, refused.detailLines], ['date-changed', ['请重新点击【导入文件】选择这些原始表，再重新制单']]);
+});
+
+test('导入后待制单的行合计超过一天 9999 个 Batch # 时不入库（哪天都制不了单）；正好 9999 行照常导入', async (t) => {
+  const env = setup(t);
+  const overview = env.store.amazonInboundsOverview;
+  const withPending = (pendingRowCount) => {
+    env.store.amazonInboundsOverview = () => ({ ...overview(), pendingRowCount });
+  };
+  withPending(9998);
+  const over = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2')])] });
+  assert.deepEqual(
+    [over.status, over.code, over.message],
+    ['failed', 'pending-over-capacity', '导入后待制单的原始表共 10000 行，超过一天 9999 个 Batch # 的上限，未导入']
+  );
+  assert.equal(over.detailLines[0], '已导入、尚未制单的有 9998 行，本次 2 行');
+  const fits = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1')])] });
+  assert.deepEqual([fits.status, fits.kind], ['success', 'new']);
+
+  // 升级前积压的待制单超过一天的容量：预检单独提示怎么拆，不说成当天的号不够。
+  withPending(10000);
+  const stuck = env.service.preflightRun();
+  assert.deepEqual(
+    [stuck.code, stuck.message],
+    ['pending-over-capacity', '待制单的原始表共 10000 行，超过一天 9999 个 Batch # 的上限，【开始运行】一次制不完，未制单']
+  );
+  assert.match(stuck.detailLines.join('\n'), /另存为[\s\S]*分几天导入、制单/);
+  env.store.amazonInboundsOverview = overview;
+});
+
+test('日期清空导出全量时，关联表、结果表超过 999,999 行不出文件，提示按天导出', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const count = env.store.amazonInboundsCountLinkRows;
+  env.store.amazonInboundsCountLinkRows = (payload) => (payload && payload.batchDate ? count(payload) : 1000000);
+  assert.deepEqual(
+    [env.service.resolveDataExport({ section: 'links', date: '' }).message, env.service.resolveDataExport({ section: 'links', date: '' }).detailLines],
+    ['关联表共 1000000 行，超过 999999 行的上限，导出的文件将无法再导入', ['请选择日期后按天导出']]
+  );
+  assert.equal(env.service.resolveDataExport({ section: 'results', date: '' }).message, '结果表共 1000000 行，超过 999999 行的上限，无法导出到一张工作表');
+  assert.deepEqual(env.service.resolveDataExport({ section: 'links', date: '2026-09-10' }).rowCount, 3);
+  env.store.amazonInboundsCountLinkRows = count;
+});
+
+test('Batch # 按制单日期每天从 0001 起编：同一天再制单接着编，第二天重新从 0001 开始；Ref、payment_id 与导出的文件都带制单日期', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env);
+  await importFile(env, 'PS-100003.csv', [csvLine(1, 'c1', '160')]);
+  const sameDay = runPending(env);
+  assert.deepEqual([sameDay.run.batchDate, sameDay.run.batchFrom, sameDay.run.batchTo], ['20260910', '20260910-0004', '20260910-0004']);
+  assert.equal(sameDay.state.nextBatchNo, '0005');
+
+  // 第二天：不接前一天的号。
+  env.setClock(new Date(2026, 8, 11, 8, 30, 0));
+  assert.equal(env.service.getState().nextBatchNo, '0001');
+  await importFile(env, 'PS-654321.csv', [csvLine(1, 'd1', '80'), csvLine(2, 'd2', '400')]);
+  const preflight = env.service.preflightRun();
+  assert.deepEqual([preflight.batchDate, preflight.batchFrom, preflight.batchTo], ['20260911', '0001', '0002']);
+  const nextDay = env.service.run({ fxRate: '80', expectedRevision: preflight.revision });
+  assert.deepEqual(
+    plain({ ...nextDay.run, id: undefined }),
+    { kind: 'run', fxRate: '80', ref: '20260911', rowCount: 2, batchFrom: '20260911-0001', batchTo: '20260911-0002',
+      batchDate: '20260911', createdAt: '2026-09-11 08:30:00', insertedRows: 2, updatedRows: 0 }
+  );
+  assert.equal(nextDay.state.nextBatchNo, '0003');
+
+  // 同一个 Batch # 在两天各有一行，payment_id 不重复。
+  const linkKeys = repo.listAllLinkRows(env.db).map((row) => [row.batchDate, row.batchNo, row.fileName, row.ref]);
+  assert.deepEqual(linkKeys, [
+    ['20260910', '0001', 'PS-100001.csv', '202609100001-100001'],
+    ['20260910', '0002', 'PS-100001.csv', '202609100002-100001'],
+    ['20260910', '0003', 'PS-100002.xlsx', '202609100003-100002'],
+    ['20260910', '0004', 'PS-100003.csv', '202609100004-100003'],
+    ['20260911', '0001', 'PS-654321.csv', '202609110001-654321'],
+    ['20260911', '0002', 'PS-654321.csv', '202609110002-654321']
+  ]);
+  assert.deepEqual(
+    env.service.listResults({ date: '' }).rows.map((row) => row[0]),
+    ['20260910-0001', '20260910-0002', '20260910-0003', '20260910-0004', '20260911-0001', '20260911-0002']
+  );
+
+  // 本批结果表：只有第二天的两行。
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260911_0001-0002.xlsx');
+  const batch = await env.service.exportResult({ targetPath: env.target('batch.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(batch.filePath)), [['20260911-0001', 'SELLER-d1', 1, 'USD'], ['20260911-0002', 'SELLER-d2', 5, 'USD']]);
+
+  // 导出的关联表：Batch # 为 4 位文本，Ref 为文本（Excel 不会把它当数值改写）；读回来的制单日期、Batch # 与 Ref 与库里一致。
+  const links = await env.service.exportData({ section: 'links', date: '', targetPath: env.target('links.xlsx') });
+  const linkSheet = await readSheet(links.filePath);
+  assert.deepEqual([linkSheet.getRow(6).getCell(9).value, linkSheet.getRow(6).getCell(13).value], ['0001', '202609110001-654321']);
+  const reparsed = await parseLinkFile(links.filePath);
+  assert.equal(reparsed.ok, true, reparsed.message);
+  assert.deepEqual(reparsed.rows.map((row) => [row.batchDate, row.batchNo, row.fileName, row.ref]), linkKeys);
+});
+
+test('隔天重新制单：仍在关联表里的行保留原制单日期、Batch # 与 Ref，只改汇率与 USD；不在的行取当天接下来的号，不与当天已有的号冲突', async (t) => {
+  const env = setup(t);
+  const linesA = [csvLine(1, 'a1', '160'), csvLine(2, 'a2', '240')];
+  await importFile(env, 'PS-100001.csv', linesA);
+  runPending(env, '80');
+  removeLinkRows(env, [repo.listAllLinkRows(env.db).find((row) => row.statementNumber === 'ST-a2').id]);
+
+  // 第二天先制一批 b1，占了当天的 0001。
+  env.setClock(new Date(2026, 8, 11, 9, 0, 0));
+  await importFile(env, 'PS-100002.csv', [csvLine(1, 'b1', '160')]);
+  runPending(env, '80');
+
+  // 再导入 PS-100001.csv 的同一份数据：a1 沿用 20260910-0001，a2 取当天的 0002。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', linesA)] });
+  assert.equal(remake.kind, 'remake');
+  const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual(
+    [preflight.batchDate, preflight.keptRows, preflight.newRows, preflight.batchFrom, preflight.batchTo],
+    ['20260911', 1, 1, '0002', '0002']
+  );
+  const result = env.service.run({ fxRate: '40', remakeToken: remake.remakeToken });
+  assert.equal(result.status, 'success', result.message);
+  assert.deepEqual(
+    [result.run.batchDate, result.run.batchFrom, result.run.batchTo, result.run.insertedRows, result.run.updatedRows],
+    ['20260911', '20260910-0001', '20260911-0002', 1, 1]
+  );
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchDate, row.batchNo, row.statementNumber, row.fxRate, row.usd, row.ref]),
+    [
+      ['20260910', '0001', 'ST-a1', '40', '4', '202609100001-100001'],
+      ['20260911', '0001', 'ST-b1', '80', '2', '202609110001-100002'],
+      ['20260911', '0002', 'ST-a2', '40', '6', '202609110002-100001']
+    ]
+  );
+  assert.equal(result.state.nextBatchNo, '0003');
+  // 留痕记下覆盖前的汇率与 USD；Ref 没变。
+  assert.deepEqual(
+    repo.listLinkHistory(env.db).filter((item) => item.operation === 'remake')
+      .map((item) => [item.snapshot.batchDate, item.batchNo, item.snapshot.fxRate, item.snapshot.usd, item.snapshot.ref]),
+    [['20260910', '0001', '80', '2', '202609100001-100001']]
+  );
+
+  // 本批结果表：保留下来的行 payment_id 不变。
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260910-0001_20260911-0002.xlsx');
+  const exported = await env.service.exportResult({ targetPath: env.target('result.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(exported.filePath)), [['20260910-0001', 'SELLER-a1', 4, 'USD'], ['20260911-0002', 'SELLER-a2', 6, 'USD']]);
+});
+
+test('文件名不以 6 位数字结尾的原始表：导入时拒绝；之前导入的待制单文件在预检和制单时拦下，重新制单要编新号的行同样拦下', async (t) => {
+  const env = setup(t);
+  for (const name of ['PS-12345.csv', 'PS-123456 (1).csv', 'PS-12345A.csv']) {
+    const rejected = await env.service.prepareImport({ filePaths: [env.csv(name, [csvLine(1, 'a1')])] });
+    assert.equal(rejected.status, 'failed', name);
+    assert.equal(rejected.message, `文件名不以 6 位数字结尾（不含扩展名）：${name}`);
+    assert.deepEqual(rejected.detailLines, ['Ref 取文件名的后 6 位数字，请改名（如 PS-123456.csv）后再导入']);
+  }
+  assert.equal(env.service.getState().rawFileCount, 0);
+
+  // v3.2.32 之前导入、还没制单的文件（当时不要求文件名）。
+  await importFile(env, 'PS-100001.csv', [csvLine(1, 'a1')]);
+  const pendingRows = (await parseRawFile(env.csv('PS-900001.csv', [csvLine(1, 'p1')]))).rows;
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'old-pending.csv', rows: pendingRows }], importedAt: '2026-09-01 09:00:00' });
+  const preflight = env.service.preflightRun();
+  assert.deepEqual([preflight.status, preflight.code], ['failed', 'ref-file-name']);
+  assert.equal(preflight.message, '1 个原始表的文件名不以 6 位数字结尾（不含扩展名），无法生成 Ref，未制单');
+  assert.deepEqual(preflight.detailLines, ['old-pending.csv', '请在【数据管理】→「原始表」里删除这些文件，改名（如 PS-123456.csv）后重新导入']);
+  const refused = env.service.run({ fxRate: '80', expectedRevision: env.service.getState().revision });
+  assert.deepEqual([refused.status, refused.code], ['failed', 'ref-file-name']);
+  assert.deepEqual([env.service.getState().linkRowCount, env.service.getState().pendingFileCount], [0, 2]);
+
+  // 删掉这个文件后照常制单。
+  const listed = env.service.listRawFiles();
+  env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'old-pending.csv').id, expectedRevision: listed.revision });
+  assert.deepEqual(runPending(env).run.batchFrom, '20260910-0001');
+
+  // 之前制过单、文件名不合规的原始表：它的行从关联表删掉后再导入同一份数据，要编新号的行生成不了 Ref。
+  env.db.prepare("UPDATE amazon_inbounds_raw_files SET file_name = 'old-made.csv' WHERE file_name = 'PS-100001.csv'").run();
+  removeLinkRows(env, repo.listAllLinkRows(env.db).map((row) => row.id));
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-200001.csv', [csvLine(1, 'a1')])] });
+  assert.equal(remake.kind, 'remake', remake.message);
+  const remakePreflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([remakePreflight.status, remakePreflight.code, remakePreflight.detailLines[0]], ['failed', 'ref-file-name', 'old-made.csv']);
+  // 已制单的文件还有别的行在关联表里，删除原始表会把它们一起删掉：提示里不让删，改为手工补回关联表。
+  assert.equal(
+    remakePreflight.message,
+    '1 个已制单的原始表文件名不以 6 位数字结尾（不含扩展名），其中已不在关联表里的行无法生成新的 Ref，未重新制单'
+  );
+  assert.match(remakePreflight.detailLines.join('\n'), /请不要删除[\s\S]*「关联表」导出后手工加回/);
+  assert.doesNotMatch(remakePreflight.detailLines.join('\n'), /里删除这些文件/);
+  const remakeRun = env.service.run({ fxRate: '80', remakeToken: remake.remakeToken });
+  assert.deepEqual([remakeRun.status, remakeRun.code], ['failed', 'ref-file-name']);
+  assert.equal(env.service.getState().linkRowCount, 0);
 });
 
 test('导入新的原始表后【导出文件】不可用，直到下一次制单', async (t) => {
@@ -281,13 +577,13 @@ test('导入新的原始表后【导出文件】不可用，直到下一次制�
   await importThree(env);
   runPending(env);
   assert.equal(env.service.getState().canExport, true);
-  const next = await env.service.prepareImport({ filePaths: [env.csv('c.csv', [csvLine(1, 'c1')])] });
+  const next = await env.service.prepareImport({ filePaths: [env.csv('PS-100003.csv', [csvLine(1, 'c1')])] });
   assert.equal(env.service.getState().canExport, true);
   env.service.commitImport({ importToken: next.importToken });
   assert.equal(env.service.getState().canExport, false);
   assert.equal((await env.service.exportResult({ targetPath: env.target('x.xlsx') })).status, 'failed');
   const result = runPending(env, '50');
-  assert.deepEqual([result.run.batchFrom, result.run.batchTo, result.run.rowCount], ['000004', '000004', 1]);
+  assert.deepEqual([result.run.batchFrom, result.run.batchTo, result.run.rowCount], ['20260910-0004', '20260910-0004', 1]);
   assert.equal(env.service.resolveResultExport().rowCount, 1);
 });
 
@@ -296,20 +592,20 @@ test('数据管理：三栏查询的列与显示格式、原始表查看与另�
   await importThree(env);
   runPending(env, '94.598329');
   env.setClock(new Date(2026, 8, 11, 8, 0, 0));
-  const later = await env.service.prepareImport({ filePaths: [env.csv('c.csv', [csvLine(1, 'c1', '-250.5')])] });
+  const later = await env.service.prepareImport({ filePaths: [env.csv('PS-100003.csv', [csvLine(1, 'c1', '-250.5')])] });
   env.service.commitImport({ importToken: later.importToken });
 
   const results = env.service.listResults({ query: 'SELLER-a' });
   assert.deepEqual(results.headers, [...RESULT_HEADERS]);
   assert.deepEqual([results.total, results.rows], [2, [
-    ['20260910-000001', 'SELLER-a1', '10.58', 'USD'],
-    ['20260910-000002', 'SELLER-a2', '0.85', 'USD']
+    ['20260910-0001', 'SELLER-a1', '10.58', 'USD'],
+    ['20260910-0002', 'SELLER-a2', '0.85', 'USD']
   ]]);
-  const links = env.service.listLinks({ query: 'b.xlsx' });
+  const links = env.service.listLinks({ query: 'PS-100002.xlsx' });
   assert.deepEqual(links.headers, [...LINK_HEADERS]);
   assert.deepEqual(links.rows, [[
-    'b.xlsx', '测试店铺', 'SELLER-b1', 'ST-b1', 'SH-b1', '2,500.00', 'Tester', '2026/9/6 11:05 PM',
-    '000003', '94.59832900', '26.43', 'SELLER-b1', '20260910'
+    'PS-100002.xlsx', '测试店铺', 'SELLER-b1', 'ST-b1', 'SH-b1', '2,500.00', 'Tester', '2026/9/6 11:05 PM',
+    '0003', '94.59832900', '26.43', 'SELLER-b1', '202609100003-100002'
   ]]);
   assert.equal(env.service.listLinks({ limit: 2 }).rows.length, 2);
   assert.equal(env.service.listLinks({ limit: 2, offset: 2 }).rows.length, 1);
@@ -317,19 +613,23 @@ test('数据管理：三栏查询的列与显示格式、原始表查看与另�
   const files = env.service.listRawFiles();
   assert.deepEqual(
     files.rows.map((row) => [row.fileName, row.importedAt, row.rowCount, row.statusText, row.linkRowCount]),
-    [['c.csv', '2026-09-11 08:00:00', 1, '待制单', 0], ['b.xlsx', '2026-09-10 09:00:00', 1, '已制单', 1], ['a.csv', '2026-09-10 09:00:00', 2, '已制单', 2]]
+    [
+      ['PS-100003.csv', '2026-09-11 08:00:00', 1, '待制单', 0],
+      ['PS-100002.xlsx', '2026-09-10 09:00:00', 1, '已制单', 1],
+      ['PS-100001.csv', '2026-09-10 09:00:00', 2, '已制单', 2]
+    ]
   );
-  assert.deepEqual(env.service.listRawFiles({ query: 'B.XL' }).rows.map((row) => row.fileName), ['b.xlsx']);
+  assert.deepEqual(env.service.listRawFiles({ query: 'ps-100002.XL' }).rows.map((row) => row.fileName), ['PS-100002.xlsx']);
 
-  const csvFile = files.rows.find((row) => row.fileName === 'a.csv');
+  const csvFile = files.rows.find((row) => row.fileName === 'PS-100001.csv');
   const viewed = env.service.getRawFile({ fileId: csvFile.id });
   assert.deepEqual(viewed.headers, [...RAW_HEADERS]);
   assert.deepEqual(viewed.rows[0], ['1', '测试店铺', 'SELLER-a1', 'ST-a1', 'SH-a1', '1000.5', 'Tester', 'Sep  5 2026  5:32AM']);
   assert.equal(env.service.getRawFile({ fileId: 9999 }).status, 'failed');
 
   // 另存为：按原始表模板重新生成 xlsx，再读回来与导入时是同一份数据。
-  assert.equal(env.service.resolveRawFileSave({ fileId: csvFile.id }).defaultFileName, 'a.xlsx');
-  const saved = await env.service.saveRawFile({ fileId: csvFile.id, targetPath: env.target('a-saved.xlsx') });
+  assert.equal(env.service.resolveRawFileSave({ fileId: csvFile.id }).defaultFileName, 'PS-100001.xlsx');
+  const saved = await env.service.saveRawFile({ fileId: csvFile.id, targetPath: env.target('saved-100001.xlsx') });
   assert.deepEqual([saved.status, saved.rowCount], ['success', 2]);
   const reparsed = await parseRawFile(saved.filePath);
   assert.equal(reparsed.ok, true, reparsed.message);
@@ -338,24 +638,133 @@ test('数据管理：三栏查询的列与显示格式、原始表查看与另�
   assert.deepEqual(savedSheet.getRow(1).values.slice(1), [0, ...RAW_HEADERS.slice(1)]);
   assert.deepEqual(savedSheet.getRow(2).values.slice(1), [1, '测试店铺', 'SELLER-a1', 'ST-a1', 'SH-a1', 1000.5, 'Tester', 'Sep  5 2026  5:32AM']);
 
-  // 按导入时间的本机日期导出，含首尾；多个文件顺序拼接。
-  assert.equal(env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-11', endDate: '2026-09-10' }).status, 'failed');
-  assert.equal(env.service.resolveDataExport({ section: 'raw', startDate: '2026-02-30', endDate: '2026-09-10' }).status, 'failed');
-  assert.equal(env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-12', endDate: '2026-09-13' }).status, 'failed');
-  const firstDay = env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' });
-  assert.deepEqual([firstDay.rowCount, firstDay.defaultFileName], [3, 'Amazon Inbounds单原始表_20260910_20260910.xlsx']);
-  const rawExport = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11', targetPath: env.target('raw.xlsx') });
+  // 原始表按导入时间的本机日期导出；日期为空时导出全部，多个文件按导入顺序拼接。
+  assert.equal(env.service.resolveDataExport({ section: 'raw', date: '2026-02-30' }).code, 'invalid-date');
+  assert.equal(env.service.resolveDataExport({ section: 'raw', date: '2026-09-12' }).status, 'failed');
+  const firstDay = env.service.resolveDataExport({ section: 'raw', date: '2026-09-10' });
+  assert.deepEqual([firstDay.rowCount, firstDay.defaultFileName], [3, 'Amazon Inbounds单原始表_20260910.xlsx']);
+  const rawExport = await env.service.exportData({ section: 'raw', date: '', targetPath: env.target('raw-000001.xlsx') });
   assert.equal(rawExport.rowCount, 4);
   assert.deepEqual((await parseRawFile(rawExport.filePath)).rows.map((row) => [row.statementNumber, row.payableInr]), [
     ['ST-a1', '1000.5'], ['ST-a2', '80'], ['ST-b1', '2500'], ['ST-c1', '-250.5']
   ]);
 
   assert.equal(env.service.resolveDataExport({ section: 'results' }).defaultFileName, 'Amazon Inbounds单结果表_全量_20260911.xlsx');
-  assert.equal(env.service.resolveDataExport({ section: 'links' }).defaultFileName, 'Amazon Inbounds单关联表_20260911.xlsx');
+  assert.equal(env.service.resolveDataExport({ section: 'links' }).defaultFileName, 'Amazon Inbounds单关联表_全量_20260911.xlsx');
   assert.equal(env.service.resolveDataExport({ section: 'other' }).status, 'failed');
   const resultExport = await env.service.exportData({ section: 'results', targetPath: env.target('results.xlsx') });
   assert.equal(resultExport.rowCount, 3);
   assert.equal((await env.service.exportData({ section: 'links', targetPath: 'relative.xlsx' })).status, 'failed');
+});
+
+test('数据管理按日期筛选：结果表、关联表按制单日期，原始表按导入日期；日期为空时列出全部，日期无效时拒绝；换日期不沿用上一次的查询结果', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  const pids = (listed) => listed.rows.map((row) => row[0]);
+
+  // 页面默认带当天（9/11）的日期：只有当天制单的 c1。
+  const today = env.service.listResults({ date: '2026-09-11' });
+  assert.deepEqual([today.total, today.rows], [1, [['20260911-0001', 'SELLER-c1', '2.00', 'USD']]]);
+  assert.deepEqual(pids(env.service.listResults({ date: '2026-09-10' })), ['20260910-0001', '20260910-0002', '20260910-0003']);
+  assert.deepEqual(pids(env.service.listResults({ date: '' })), ['20260910-0001', '20260910-0002', '20260910-0003', '20260911-0001']);
+  assert.equal(env.service.listResults({ date: '2026-09-12' }).total, 0);
+
+  // 关联表：分页的总数只算这一天。
+  const page = env.service.listLinks({ date: '2026-09-10', limit: 2, offset: 2 });
+  assert.deepEqual([page.total, page.rows.map((row) => row[12])], [3, ['202609100003-100002']]);
+  assert.deepEqual(
+    env.service.listLinks({ date: '2026-09-11' }).rows.map((row) => [row[0], row[8], row[12]]),
+    [['PS-100003.csv', '0001', '202609110001-100003']]
+  );
+
+  // 原始表按导入日期：c1 是 9/10 导入的，虽然 9/11 才制单。
+  const files = (options) => env.service.listRawFiles(options).rows.map((row) => row.fileName);
+  assert.deepEqual(files({ date: '2026-09-10' }), ['PS-100003.csv', 'PS-100002.xlsx', 'PS-100001.csv']);
+  assert.deepEqual(files({ date: '2026-09-11' }), ['PS-100004.csv']);
+  assert.deepEqual(files({ date: '' }), ['PS-100004.csv', 'PS-100003.csv', 'PS-100002.xlsx', 'PS-100001.csv']);
+  assert.deepEqual(files({ date: '2026-09-10', query: '100002' }), ['PS-100002.xlsx']);
+  assert.deepEqual(files({ date: '2026-09-11', query: '100002' }), []);
+
+  // 查询词与日期同时生效。
+  assert.deepEqual(pids(env.service.listResults({ query: '0001', date: '2026-09-11' })), ['20260911-0001']);
+  assert.deepEqual(pids(env.service.listResults({ query: '0001', date: '' })), ['20260910-0001', '20260911-0001']);
+  assert.equal(env.service.listLinks({ query: '-100003', date: '2026-09-10' }).total, 0);
+  assert.equal(env.service.listLinks({ query: '-100003', date: '2026-09-11' }).total, 1);
+
+  // 不是字符串的值（数值、Date）不是约定写法，同样拒绝，不当成“全部日期”。
+  // 只有空白、前后带空白的日期也拒绝，不当成“全部日期”（release 审查）。
+  for (const date of ['2026-02-30', '2026/09/10', '20260910', '0201-09-10', '1899-12-31', 20260910, new Date(2026, 8, 10), '   ', ' 2026-09-10']) {
+    for (const listed of [env.service.listResults({ date }), env.service.listLinks({ date, query: 'x' }), env.service.listRawFiles({ date })]) {
+      assert.deepEqual([listed.status, listed.code], ['failed', 'invalid-date'], date);
+    }
+  }
+
+  // 同一个查询词：续页复用命中结果，换了日期重新查。
+  const original = repo.listAllLinkRows;
+  let scans = 0;
+  repo.listAllLinkRows = (...args) => { scans += 1; return original(...args); };
+  t.after(() => { repo.listAllLinkRows = original; });
+  assert.equal(env.service.listLinks({ query: 'seller', date: '2026-09-10', limit: 2 }).total, 3);
+  assert.deepEqual(env.service.listLinks({ query: 'seller', date: '2026-09-10', limit: 2, offset: 2 }).rows.map((row) => row[2]), ['SELLER-b1']);
+  assert.equal(scans, 1);
+  assert.deepEqual(env.service.listLinks({ query: 'seller', date: '2026-09-11' }).rows.map((row) => row[2]), ['SELLER-c1']);
+  assert.equal(scans, 2);
+  assert.equal(env.service.listLinks({ query: 'seller', date: '' }).total, 4);
+  assert.equal(scans, 3);
+});
+
+test('数据管理【导出】按页面所选日期：结果表、关联表按制单日期，原始表按导入日期；日期为空时导出全部；默认文件名带日期或“全量”', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  const resolve = (section, date) => {
+    const resolved = env.service.resolveDataExport({ section, date });
+    return [resolved.status, resolved.rowCount, resolved.defaultFileName];
+  };
+  assert.deepEqual(resolve('results', '2026-09-10'), ['success', 3, 'Amazon Inbounds单结果表_20260910.xlsx']);
+  assert.deepEqual(resolve('results', ''), ['success', 4, 'Amazon Inbounds单结果表_全量_20260911.xlsx']);
+  assert.deepEqual(resolve('links', '2026-09-11'), ['success', 1, 'Amazon Inbounds单关联表_20260911.xlsx']);
+  assert.deepEqual(resolve('links', ''), ['success', 4, 'Amazon Inbounds单关联表_全量_20260911.xlsx']);
+  assert.deepEqual(resolve('raw', '2026-09-10'), ['success', 4, 'Amazon Inbounds单原始表_20260910.xlsx']);
+  assert.deepEqual(resolve('raw', '2026-09-11'), ['success', 1, 'Amazon Inbounds单原始表_20260911.xlsx']);
+  assert.deepEqual(resolve('raw', ''), ['success', 5, 'Amazon Inbounds单原始表_全量_20260911.xlsx']);
+
+  // 没有数据的日期、无效日期：不弹另存为。
+  assert.equal(env.service.resolveDataExport({ section: 'results', date: '2026-09-12' }).message, '2026-09-12 没有结果表数据');
+  assert.equal(env.service.resolveDataExport({ section: 'links', date: '2026-09-12' }).message, '2026-09-12 没有关联表数据');
+  assert.equal(env.service.resolveDataExport({ section: 'raw', date: '2026-09-12' }).message, '2026-09-12 没有导入的原始表');
+  for (const section of ['results', 'links', 'raw']) {
+    assert.equal(env.service.resolveDataExport({ section, date: '2026-13-01' }).code, 'invalid-date', section);
+    assert.equal(env.service.resolveDataExport({ section, date: '0201-09-10' }).code, 'invalid-date', section);
+    assert.equal(env.service.resolveDataExport({ section, date: '   ' }).code, 'invalid-date', section);
+    const refused = await env.service.exportData({ section, date: '2026-13-01', targetPath: env.target(`${section}-bad.xlsx`) });
+    assert.equal(refused.code, 'invalid-date', section);
+  }
+
+  // 导出的内容只有所选日期的数据。
+  const exportTo = async (section, date) => {
+    const exported = await env.service.exportData({ section, date, targetPath: env.target(resolve(section, date)[2]) });
+    assert.equal(exported.status, 'success', exported.message);
+    return exported;
+  };
+  const dayResults = await exportTo('results', '2026-09-10');
+  assert.deepEqual(sheetRows(await readSheet(dayResults.filePath)).map((row) => row[0]), ['20260910-0001', '20260910-0002', '20260910-0003']);
+  const allResults = await exportTo('results', '');
+  assert.deepEqual(
+    sheetRows(await readSheet(allResults.filePath)).map((row) => row[0]),
+    ['20260910-0001', '20260910-0002', '20260910-0003', '20260911-0001']
+  );
+  const dayLinks = await exportTo('links', '2026-09-11');
+  assert.deepEqual(
+    (await parseLinkFile(dayLinks.filePath)).rows.map((row) => [row.batchDate, row.batchNo, row.ref, row.statementNumber]),
+    [['20260911', '0001', '202609110001-100003', 'ST-c1']]
+  );
+  const allLinks = await exportTo('links', '');
+  assert.equal((await parseLinkFile(allLinks.filePath)).rows.length, 4);
+  // 原始表按默认文件名保存，仍能再导入。
+  const dayRaw = await exportTo('raw', '2026-09-10');
+  assert.deepEqual((await parseRawFile(dayRaw.filePath)).rows.map((row) => row.statementNumber), ['ST-a1', 'ST-a2', 'ST-b1', 'ST-c1']);
+  const allRaw = await exportTo('raw', '');
+  assert.deepEqual((await parseRawFile(allRaw.filePath)).rows.map((row) => row.statementNumber), ['ST-a1', 'ST-a2', 'ST-b1', 'ST-c1', 'ST-d1']);
 });
 
 test('关联表导出按模板带公式与数字格式，原样回导时没有变化', async (t) => {
@@ -363,8 +772,8 @@ test('关联表导出按模板带公式与数字格式，原样回导时没有�
   assert.equal(env.service.resolveDataExport({ section: 'links' }).status, 'failed');
   await importThree(env);
   runPending(env, '94.598329');
-  // 把 000002 的 USD 与 Seller ID 改成与公式结果不一致的值。
-  const second = repo.listAllLinkRows(env.db).find((row) => row.batchNo === '000002');
+  // 把 0002 的 USD 与 Seller ID 改成与公式结果不一致的值。
+  const second = repo.listAllLinkRows(env.db).find((row) => row.batchNo === '0002');
   repo.replaceLinkRows(env.db, {
     modified: [{ id: second.id, row: { ...second, usd: '0.9', sellerId: 'OTHER-SELLER' } }],
     recordedAt: '2026-09-10 10:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
@@ -380,7 +789,10 @@ test('关联表导出按模板带公式与数字格式，原样回导时没有�
   const row = sheet.getRow(2);
   assert.deepEqual(row.getCell(11).value, { formula: 'ROUND(F2/J2,2)', result: 10.58 });
   assert.deepEqual(row.getCell(12).value, { formula: 'C2', result: 'SELLER-a1' });
-  assert.deepEqual([row.getCell(6).value, row.getCell(9).value, row.getCell(10).value, row.getCell(13).value], [1000.5, '000001', 94.598329, 20260910]);
+  assert.deepEqual(
+    [row.getCell(6).value, row.getCell(9).value, row.getCell(10).value, row.getCell(13).value],
+    [1000.5, '0001', 94.598329, '202609100001-100001']
+  );
   assert.deepEqual(
     [6, 8, 9, 10, 11].map((column) => row.getCell(column).numFmt),
     ['#,##0.00', '[$-409]yyyy/m/d h:mm AM/PM;@', '@', '0.00000000', '#,##0.00']
@@ -408,46 +820,224 @@ async function editLinkWorkbook(sourcePath, targetPath, edit) {
   return targetPath;
 }
 
+// 回导关联表写的活动日志：每次提交一条，details 依次是范围、新增、修改、删除。
+function linkImportLogDetails(env) {
+  return env.logs.filter((entry) => entry.message === 'Amazon Inbounds单管理：回导关联表').map((entry) => entry.details);
+}
+
+// 改一行的号：Batch # 与 Ref 里的号一起改（两者必须一致）。
+function renumber(sheet, rowNumber, batchNo) {
+  const row = sheet.getRow(rowNumber);
+  const ref = String(row.getCell(13).value);
+  row.getCell(9).value = batchNo;
+  row.getCell(13).value = `${ref.slice(0, 8)}${batchNo}${ref.slice(12)}`;
+}
+
 test('回导关联表：整表替换，确认页给出新增 / 修改 / 删除 / 不变，确认后结果表同步变化并留痕', async (t) => {
   const env = setup(t);
   await importThree(env);
   runPending(env, '80');
   const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
   const edited = await editLinkWorkbook(exported.filePath, env.target('links-edited.xlsx'), (sheet) => {
-    // 000001 改汇率与 USD；删除 000002；新增 000010（Batch # 被 Excel 存成了数值）。
+    // 0001 改汇率与 USD；删除 0002；新增 20260911-0010（Batch # 被 Excel 存成了数值）。
     sheet.getRow(2).getCell(10).value = 100;
     sheet.getRow(2).getCell(11).value = 10.01;
     sheet.spliceRows(3, 1);
-    sheet.addRow(['manual.csv', '测试店铺', 'SELLER-m1', 'ST-m1', 'SH-m1', 500, 'Tester', new Date(Date.UTC(2026, 8, 7, 14, 0, 0)), 10, 80, 6.2, 'SELLER-m1', 20260911]);
+    sheet.addRow(['manual.csv', '测试店铺', 'SELLER-m1', 'ST-m1', 'SH-m1', 500, 'Tester', new Date(Date.UTC(2026, 8, 7, 14, 0, 0)), 10, 80, 6.2, 'SELLER-m1', '202609110010-100009']);
   });
 
   env.setClock(new Date(2026, 8, 11, 10, 0, 0));
   const prepared = await env.service.prepareLinkImport({ filePath: edited });
   assert.equal(prepared.status, 'success', prepared.message);
   assert.deepEqual(prepared.summary, { currentRows: 3, incomingRows: 3, added: 1, modified: 1, removed: 1, unchanged: 1, usdMismatch: 1 });
-  assert.deepEqual([prepared.changed, prepared.resultRowsBefore, prepared.resultRowsAfter], [true, 3, 3]);
+  assert.deepEqual([prepared.changed, prepared.scopeDate, prepared.resultRowsBefore, prepared.resultRowsAfter], [true, '', 3, 3]);
   assert.equal(repo.listAllLinkRows(env.db).length, 3, '预检只读');
 
   const committed = env.service.commitLinkImport({ importToken: prepared.importToken });
   assert.deepEqual([committed.status, committed.added, committed.modified, committed.removed], ['success', 1, 1, 1]);
+  // 没选日期：日志写明范围是全部日期。
+  assert.deepEqual(linkImportLogDetails(env), [['范围：全部日期', '新增：1', '修改：1', '删除：1']]);
   assert.deepEqual(
     env.service.listResults().rows,
-    [['20260910-000001', 'SELLER-a1', '10.01', 'USD'], ['20260910-000003', 'SELLER-b1', '31.25', 'USD'], ['20260911-000010', 'SELLER-m1', '6.20', 'USD']]
+    [['20260910-0001', 'SELLER-a1', '10.01', 'USD'], ['20260910-0003', 'SELLER-b1', '31.25', 'USD'], ['20260911-0010', 'SELLER-m1', '6.20', 'USD']]
   );
-  assert.equal(committed.state.nextBatchNo, '000011');
+  // 手工加的行占了今天的 0010，今天再制单从 0011 起。
+  assert.equal(committed.state.nextBatchNo, '0011');
   assert.deepEqual(
     repo.listLinkHistory(env.db).map((item) => [item.operation, item.batchNo, item.snapshot.usd]),
-    [['link-import-delete', '000002', '1'], ['link-import-update', '000001', '12.51']]
+    [['link-import-delete', '0002', '1'], ['link-import-update', '0001', '12.51']]
   );
   assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'failed');
 
   // 预检之后数据变了：整体拒绝。
   const again = await env.service.prepareLinkImport({ filePath: exported.filePath });
-  const fileId = env.service.listRawFiles().rows.find((row) => row.fileName === 'b.xlsx').id;
+  const fileId = env.service.listRawFiles().rows.find((row) => row.fileName === 'PS-100002.xlsx').id;
   env.service.deleteRawFile({ fileId, expectedRevision: env.service.getState().revision });
   const stale = env.service.commitLinkImport({ importToken: again.importToken });
   assert.deepEqual([stale.status, stale.code], ['failed', 'state-changed']);
   assert.equal(env.service.discardLinkImport(again.importToken).status, 'success');
+});
+
+test('回导关联表跟着页面日期：选了日期时只比对、替换这一天的行，其他日期不动；文件里有别的日期的行整份拒绝；日期为空时整表替换', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  const otherDay = plain(repo.listAllLinkRows(env.db, { batchDate: '20260911' }));
+  const pids = () => env.service.listResults({ date: '' }).rows.map((row) => row[0]);
+
+  // 导出 9/10 的关联表：0001 改汇率与 USD，删掉 0002。
+  const day = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target('links-0910.xlsx') });
+  const edited = await editLinkWorkbook(day.filePath, env.target('links-0910-edited.xlsx'), (sheet) => {
+    sheet.getRow(2).getCell(10).value = 100;
+    sheet.getRow(2).getCell(11).value = 10.01;
+    sheet.spliceRows(3, 1);
+  });
+
+  // 日期为空时同一份文件是整张关联表：9/11 的行也会被删掉（只预检，不提交）。
+  const whole = await env.service.prepareLinkImport({ filePath: edited, date: '' });
+  assert.deepEqual([whole.status, whole.scopeDate, whole.summary.currentRows, whole.summary.removed], ['success', '', 4, 2]);
+  env.service.discardLinkImport(whole.importToken);
+
+  const scoped = await env.service.prepareLinkImport({ filePath: edited, date: '2026-09-10' });
+  assert.equal(scoped.status, 'success', scoped.message);
+  assert.deepEqual([scoped.scopeDate, scoped.resultRowsBefore, scoped.resultRowsAfter], ['2026-09-10', 3, 2]);
+  assert.deepEqual(scoped.summary, { currentRows: 3, incomingRows: 2, added: 0, modified: 1, removed: 1, unchanged: 1, usdMismatch: 0 });
+  const committed = env.service.commitLinkImport({ importToken: scoped.importToken });
+  assert.deepEqual([committed.status, committed.added, committed.modified, committed.removed], ['success', 0, 1, 1]);
+  // 日志记下这次只替换了哪一天（范围来自预检时的日期，提交时不再传）；放弃的整表预检不写日志。
+  assert.deepEqual(linkImportLogDetails(env), [['范围：2026-09-10', '新增：0', '修改：1', '删除：1']]);
+  assert.deepEqual(
+    env.service.listResults({ date: '2026-09-10' }).rows,
+    [['20260910-0001', 'SELLER-a1', '10.01', 'USD'], ['20260910-0003', 'SELLER-b1', '31.25', 'USD']]
+  );
+  assert.deepEqual(plain(repo.listAllLinkRows(env.db, { batchDate: '20260911' })), otherDay, '其他日期的行原样不动');
+  assert.deepEqual(
+    repo.listLinkHistory(env.db).map((item) => [item.operation, item.snapshot.batchDate, item.batchNo]),
+    [['link-import-delete', '20260910', '0002'], ['link-import-update', '20260910', '0001']]
+  );
+
+  // 选了 9/10，文件里却有 9/11 的行：整份拒绝，列出行号与 Ref。
+  const all = await env.service.exportData({ section: 'links', date: '', targetPath: env.target('links-all.xlsx') });
+  const outside = await env.service.prepareLinkImport({ filePath: all.filePath, date: '2026-09-10' });
+  assert.deepEqual([outside.status, outside.code], ['failed', 'outside-date']);
+  assert.equal(outside.message, '「links-all.xlsx」里有 1 行的制单日期不是 2026-09-10（按 Ref 里的日期），未导入');
+  assert.deepEqual(outside.detailLines, [
+    '第 4 行：Ref 202609110001-100003',
+    '只导入这一天的数据时，文件里只保留这一天的行；要导入整张关联表，请先清空日期'
+  ]);
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '2026-09-31' })).code, 'invalid-date');
+  // 1900 年之前的日期不能当成“日期已清空”去整表替换（会删掉其他日期的行）。
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '0201-09-10' })).code, 'invalid-date');
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: 20260910 })).code, 'invalid-date');
+  // 只有空白的日期不能当成“日期已清空”去整表替换（release 审查）。
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '   ' })).code, 'invalid-date');
+  // 同一份文件按 9/11 也拒绝（9/10 的行在范围外）；日期为空时原样导回没有变化。
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '2026-09-11' })).code, 'outside-date');
+  assert.deepEqual(
+    [(await env.service.prepareLinkImport({ filePath: all.filePath, date: '' })).changed, pids()],
+    [false, ['20260910-0001', '20260910-0003', '20260911-0001']]
+  );
+
+  // 日期为空：整表替换照旧。把只有 9/10 的文件导回去，9/11 的行被删掉。
+  const dayOnly = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target('links-0910-again.xlsx') });
+  const replaced = await env.service.prepareLinkImport({ filePath: dayOnly.filePath, date: '' });
+  assert.deepEqual([replaced.status, replaced.summary.removed, replaced.summary.unchanged], ['success', 1, 2]);
+  assert.equal(env.service.commitLinkImport({ importToken: replaced.importToken }).removed, 1);
+  assert.deepEqual(pids(), ['20260910-0001', '20260910-0003']);
+  assert.deepEqual(linkImportLogDetails(env).at(-1), ['范围：全部日期', '新增：0', '修改：0', '删除：1']);
+});
+
+test('按日期回导不能把一行挪到另一天：与其他日期现有的行业务内容相同的新行整份拒绝；同样的挪动用整表回导时来源跟着过去，重新制单不多出一笔', async (t) => {
+  const env = setup(t);
+  await twoDays(env);
+  const before = plain(repo.listAllLinkRows(env.db));
+  const cellValue = (value) => (value && typeof value === 'object' && 'result' in value ? value.result : value);
+
+  // 把 9/10 的 a2 抄进 9/11 的关联表，号改成 9/11 的 0002（Ref 一起改），按 9/11 导入。
+  const day10 = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target('links-0910.xlsx') });
+  const day11 = await env.service.exportData({ section: 'links', date: '2026-09-11', targetPath: env.target('links-0911.xlsx') });
+  const source = new ExcelJS.Workbook();
+  await source.xlsx.readFile(day10.filePath);
+  const a2 = source.worksheets[0].getRow(3).values.slice(1).map(cellValue);
+  assert.deepEqual([a2[8], a2[11], a2[12]], ['0002', 'SELLER-a2', '202609100002-100001']);
+  const copied = await editLinkWorkbook(day11.filePath, env.target('links-0911-copied.xlsx'), (sheet) => {
+    sheet.addRow([...a2.slice(0, 8), '0002', ...a2.slice(9, 12), '202609110002-100001']);
+  });
+  const rejected = await env.service.prepareLinkImport({ filePath: copied, date: '2026-09-11' });
+  assert.deepEqual([rejected.status, rejected.code], ['failed', 'cross-date-duplicate']);
+  assert.equal(rejected.message, '「links-0911-copied.xlsx」里有 1 行与其他日期现有的行业务内容相同（7 个业务列与它现在或更正前的内容一致），未导入');
+  assert.equal(rejected.detailLines[0], '第 3 行（payment_id 20260911-0002）与 payment_id 20260910-0002 相同');
+  assert.deepEqual(plain(repo.listAllLinkRows(env.db)), before, '拒绝时关联表不变');
+  // 只改汇率、USD 等非业务列不算新写进的内容：这一天原样或只改汇率导回照常。
+  assert.equal((await env.service.prepareLinkImport({ filePath: day11.filePath, date: '2026-09-11' })).changed, false);
+
+  // 同样的挪动用整表回导一次完成：9/10 的 a2 换成 9/11 的 0002，来源跟着过去。
+  const all = await env.service.exportData({ section: 'links', date: '', targetPath: env.target('links-all.xlsx') });
+  const moved = await editLinkWorkbook(all.filePath, env.target('links-all-moved.xlsx'), (sheet) => {
+    sheet.getRow(3).getCell(9).value = '0002';
+    sheet.getRow(3).getCell(13).value = '202609110002-100001';
+  });
+  const whole = await env.service.prepareLinkImport({ filePath: moved, date: '' });
+  assert.equal(whole.status, 'success', whole.message);
+  assert.deepEqual([whole.summary.added, whole.summary.removed, whole.summary.modified], [1, 1, 0]);
+  assert.equal(env.service.commitLinkImport({ importToken: whole.importToken }).status, 'success');
+  const movedRow = repo.listAllLinkRows(env.db).find((row) => row.sellerId === 'SELLER-a2');
+  const original = before.find((row) => row.sellerId === 'SELLER-a2');
+  assert.deepEqual(
+    [`${movedRow.batchDate}-${movedRow.batchNo}`, movedRow.rawRowId, movedRow.rawFileId],
+    ['20260911-0002', original.rawRowId, original.rawFileId]
+  );
+
+  // 重新制单 PS-100001.csv：两行都沿用现有的号，a2 不会再编一个号。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  assert.equal(remake.kind, 'remake');
+  assert.deepEqual(
+    [env.service.preflightRun({ remakeToken: remake.remakeToken }).keptRows, env.service.preflightRun({ remakeToken: remake.remakeToken }).newRows],
+    [2, 0]
+  );
+});
+
+test('按日期回导较早导出的文件：行与其他日期那一笔更正前的内容相同也整份拒绝，不按号码挂到这一天别的行的来源上', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  const importDay = async (filePath, date) => {
+    const prepared = await env.service.prepareLinkImport({ filePath, date });
+    assert.equal(prepared.status, 'success', prepared.message);
+    assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+  };
+
+  // 9/10：b1（0003）的 INR 2500 更正为 2400，导出一份（stale）；之后把 b1 从关联表删掉。
+  const first = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target('links-0910.xlsx') });
+  await importDay(await editLinkWorkbook(first.filePath, env.target('links-0910-fixed.xlsx'), (sheet) => {
+    sheet.getRow(4).getCell(6).value = 2400;
+  }), '2026-09-10');
+  const stale = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target('links-0910-stale.xlsx') });
+  await importDay(await editLinkWorkbook(stale.filePath, env.target('links-0910-dropped.xlsx'), (sheet) => {
+    sheet.spliceRows(4, 1);
+  }), '2026-09-10');
+  // 同一天再制单 e1，复用了 b1 删掉后空出来的 0003。
+  await importFile(env, 'PS-100005.csv', [csvLine(1, 'e1', '320')]);
+  runPending(env, '80');
+  // 9/11 重新导入 PS-100002.xlsx：b1 已不在关联表里，按 9/11 的号新编（INR 仍是原始表的 2500）。
+  env.setClock(new Date(2026, 8, 11, 8, 0, 0));
+  const remake = await env.service.prepareImport({ filePaths: [env.xlsx('PS-100002.xlsx', [xlsxRow(1, 'b1')])] });
+  assert.equal(remake.kind, 'remake');
+  const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([preflight.newRows, preflight.batchDate], [1, '20260911']);
+  assert.equal(env.service.run({
+    fxRate: '80', remakeToken: remake.remakeToken, expectedRevision: preflight.revision, expectedBatchDate: preflight.batchDate
+  }).status, 'success');
+  const before = plain(repo.listAllLinkRows(env.db));
+  assert.deepEqual(
+    before.map((row) => `${row.batchDate}-${row.batchNo} ${row.sellerId} ${row.payableInr}`),
+    ['20260910-0001 SELLER-a1 1000.5', '20260910-0002 SELLER-a2 80', '20260910-0003 SELLER-e1 320', '20260911-0001 SELLER-b1 2500']
+  );
+
+  // 按 9/10 导回 stale：0003 是 b1（2400），与 9/11 的 b1 更正前的内容相同。
+  const rejected = await env.service.prepareLinkImport({ filePath: stale.filePath, date: '2026-09-10' });
+  assert.deepEqual([rejected.status, rejected.code], ['failed', 'cross-date-duplicate']);
+  assert.equal(rejected.detailLines[0], '第 4 行（payment_id 20260910-0003）与 payment_id 20260911-0001 更正前的内容 相同');
+  assert.deepEqual(plain(repo.listAllLinkRows(env.db)), before, '拒绝时关联表不变');
 });
 
 test('回导时改了 Batch # 的行仍挂在原来的原始行上：重新制单不会多出一行，删除原始表带得走', async (t) => {
@@ -455,54 +1045,64 @@ test('回导时改了 Batch # 的行仍挂在原来的原始行上：重新制�
   await importThree(env);
   runPending(env, '80');
   const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
-  // 000002 改成 000050，其余不动。
-  const edited = await editLinkWorkbook(exported.filePath, env.target('links-renumbered.xlsx'), (sheet) => {
-    sheet.getRow(3).getCell(9).value = '000050';
-  });
+  // 0002 改成 0050（Ref 里的号一起改），其余不动。
+  const edited = await editLinkWorkbook(exported.filePath, env.target('links-renumbered.xlsx'), (sheet) => renumber(sheet, 3, '0050'));
   const prepared = await env.service.prepareLinkImport({ filePath: edited });
   assert.deepEqual(prepared.summary, { currentRows: 3, incomingRows: 3, added: 1, modified: 0, removed: 1, unchanged: 2, usdMismatch: 0 });
   assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.sellerId]), [['000001', 'SELLER-a1'], ['000003', 'SELLER-b1'], ['000050', 'SELLER-a2']]);
-  assert.equal(env.service.listRawFiles().rows.find((row) => row.fileName === 'a.csv').linkRowCount, 2);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.sellerId, row.ref]),
+    [['0001', 'SELLER-a1', '202609100001-100001'], ['0003', 'SELLER-b1', '202609100003-100002'], ['0050', 'SELLER-a2', '202609100050-100001']]
+  );
+  assert.equal(env.service.listRawFiles().rows.find((row) => row.fileName === 'PS-100001.csv').linkRowCount, 2);
   // 【导出文件】仍是本次制单的三行，带上改过的 Batch #。
   const batch = await env.service.exportResult({ targetPath: env.target('batch.xlsx') });
   assert.equal(batch.rowCount, 3);
 
-  // 重新制单：两行都沿用现有的 Batch #，不新增。
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  // 重新制单：两行都沿用现有的 Batch # 与 Ref，不新增。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   assert.equal(remake.kind, 'remake');
   const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
   assert.deepEqual([preflight.keptRows, preflight.newRows], [2, 0]);
   const result = env.service.run({ fxRate: '100', remakeToken: remake.remakeToken });
   assert.deepEqual([result.status, result.run.insertedRows, result.run.updatedRows], ['success', 0, 2]);
   assert.deepEqual(
-    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.fxRate, row.usd]),
-    [['000001', '100', '10.01'], ['000003', '80', '31.25'], ['000050', '100', '0.8']]
+    repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.fxRate, row.usd, row.ref]),
+    [['0001', '100', '10.01', '202609100001-100001'], ['0003', '80', '31.25', '202609100003-100002'], ['0050', '100', '0.8', '202609100050-100001']]
   );
 
   // 删除原始表：改过号的行一起删掉，不留下没有来源的结果行。
   const listed = env.service.listRawFiles();
-  const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'a.csv').id, expectedRevision: listed.revision });
+  const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'PS-100001.csv').id, expectedRevision: listed.revision });
   assert.deepEqual([removed.status, removed.deletedLinkRows], ['success', 2]);
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['000003']);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['0003']);
 });
 
-test('回导关联表的校验：字段为空、类型不对、Batch # 重复都整份拒绝并指出行号', async (t) => {
+test('回导关联表的校验：字段为空、Ref 写法不对、payment_id 重复、Batch # 与 Ref 不一致都整份拒绝并指出行号', async (t) => {
   const env = setup(t);
   await importThree(env);
   runPending(env);
   const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
   const edited = await editLinkWorkbook(exported.filePath, env.target('links-bad.xlsx'), (sheet) => {
     sheet.getRow(2).getCell(2).value = null;
-    sheet.getRow(3).getCell(9).value = '000003';
-    sheet.getRow(4).getCell(13).value = 'tomorrow';
+    sheet.getRow(2).getCell(13).value = 'tomorrow';
+    // 第 3 行改成与第 4 行同一个 payment_id（20260910-0003）。
+    renumber(sheet, 3, '0003');
+    // 第 5 行：Batch # 与 Ref 里的号不一致。
+    const values = sheet.getRow(4).values.slice(1);
+    values[8] = '0009';
+    values[10] = 31.25;
+    values[11] = 'SELLER-b1';
+    values[12] = '202609100008-100002';
+    sheet.addRow(values);
   });
   const rejected = await env.service.prepareLinkImport({ filePath: edited });
   assert.equal(rejected.status, 'failed');
   assert.match(rejected.message, /关联表校验未通过/);
   assert.deepEqual(rejected.detailLines, [
-    '第 2 行：StoreName 为空',
-    '第 4 行：Ref 须为 8 位数字；Batch # 000003 与第 3 行重复'
+    '第 2 行：StoreName 为空；Ref 须为“制单日期 YYYYMMDD + 4 位 Batch # + - + 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期',
+    '第 4 行：制单日期与 Batch #（payment_id 20260910-0003）与第 3 行重复',
+    '第 5 行：Batch # 0009 与 Ref 202609100008-100002 里的 0008 不一致'
   ]);
   assert.equal((await env.service.prepareLinkImport({ filePath: env.csv('links.csv', []) })).status, 'failed');
   assert.equal(repo.listAllLinkRows(env.db).length, 3);
@@ -513,20 +1113,20 @@ test('删除原始表：连同由它制单生成的关联表行一起删除并�
   await importThree(env);
   runPending(env);
   const listed = env.service.listRawFiles();
-  const csvFile = listed.rows.find((row) => row.fileName === 'a.csv');
+  const csvFile = listed.rows.find((row) => row.fileName === 'PS-100001.csv');
   assert.equal(csvFile.linkRowCount, 2);
   assert.equal(env.service.deleteRawFile({ fileId: csvFile.id, expectedRevision: listed.revision - 1 }).code, 'state-changed');
   assert.equal(env.service.deleteRawFile({ fileId: csvFile.id }).status, 'failed');
 
   const removed = env.service.deleteRawFile({ fileId: csvFile.id, expectedRevision: listed.revision });
-  assert.deepEqual([removed.status, removed.fileName, removed.deletedRawRows, removed.deletedLinkRows], ['success', 'a.csv', 2, 2]);
-  assert.deepEqual([removed.state.rawFileCount, removed.state.linkRowCount, removed.state.nextBatchNo], [1, 1, '000004']);
-  assert.deepEqual(repo.listLinkHistory(env.db).map((item) => [item.operation, item.batchNo]), [['raw-file-delete', '000001'], ['raw-file-delete', '000002']]);
+  assert.deepEqual([removed.status, removed.fileName, removed.deletedRawRows, removed.deletedLinkRows], ['success', 'PS-100001.csv', 2, 2]);
+  assert.deepEqual([removed.state.rawFileCount, removed.state.linkRowCount, removed.state.nextBatchNo], [1, 1, '0004']);
+  assert.deepEqual(repo.listLinkHistory(env.db).map((item) => [item.operation, item.batchNo]), [['raw-file-delete', '0001'], ['raw-file-delete', '0002']]);
   // 本批三行只剩一行，导出的是关联表里现有的那一行。
   assert.equal(env.service.resolveResultExport().rowCount, 1);
 
   // 删除之后同一份文件按新数据导入。
-  const again = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const again = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   assert.equal(again.kind, 'new');
 });
 
@@ -535,17 +1135,18 @@ test('查询按界面上显示的文本匹配：补零的金额、币种、带�
   await importThree(env);
   runPending(env, '80');
   // USD：12.51、1（显示 1.00）、31.25。
-  assert.deepEqual(env.service.listResults({ query: '1.00' }).rows, [['20260910-000002', 'SELLER-a2', '1.00', 'USD']]);
+  assert.deepEqual(env.service.listResults({ query: '1.00' }).rows, [['20260910-0002', 'SELLER-a2', '1.00', 'USD']]);
   assert.equal(env.service.listResults({ query: 'usd' }).total, 3);
   assert.equal(env.service.listResults({ query: '测试店铺' }).total, 0, '结果表不显示店铺名');
-  assert.deepEqual(env.service.listResults({ query: 'USD', limit: 2, offset: 2 }).rows.map((row) => row[0]), ['20260910-000003']);
+  assert.deepEqual(env.service.listResults({ query: 'USD', limit: 2, offset: 2 }).rows.map((row) => row[0]), ['20260910-0003']);
 
   const batches = (query) => env.service.listLinks({ query }).rows.map((row) => row[8]);
-  assert.deepEqual(batches('2,500.00'), ['000003']);
-  assert.deepEqual(batches('2500.00'), ['000003']);
-  assert.deepEqual(batches('80.00000000'), ['000001', '000002', '000003']);
-  assert.deepEqual(batches('2026/9/6 11:05 pm'), ['000003']);
-  assert.deepEqual(batches('20260910-000002'), ['000002']);
+  assert.deepEqual(batches('2,500.00'), ['0003']);
+  assert.deepEqual(batches('2500.00'), ['0003']);
+  assert.deepEqual(batches('80.00000000'), ['0001', '0002', '0003']);
+  assert.deepEqual(batches('2026/9/6 11:05 pm'), ['0003']);
+  assert.deepEqual(batches('20260910-0002'), ['0002']);
+  assert.deepEqual(batches('0003-100002'), ['0003']);
   assert.deepEqual(batches('没有这个词'), []);
 });
 
@@ -554,9 +1155,9 @@ test('本批的关联表行全部删掉后【导出文件】不可用；只删�
   await importThree(env);
   runPending(env);
   const fileId = (name) => env.service.listRawFiles().rows.find((row) => row.fileName === name).id;
-  const partial = env.service.deleteRawFile({ fileId: fileId('b.xlsx'), expectedRevision: env.service.getState().revision });
+  const partial = env.service.deleteRawFile({ fileId: fileId('PS-100002.xlsx'), expectedRevision: env.service.getState().revision });
   assert.equal(partial.state.canExport, true);
-  const all = env.service.deleteRawFile({ fileId: fileId('a.csv'), expectedRevision: env.service.getState().revision });
+  const all = env.service.deleteRawFile({ fileId: fileId('PS-100001.csv'), expectedRevision: env.service.getState().revision });
   assert.equal(all.state.canExport, false);
   assert.equal(env.service.getState().canExport, false);
   assert.equal(env.service.resolveResultExport().status, 'failed');
@@ -566,7 +1167,7 @@ test('原始表另存为之后再导入仍是同一批数据：带秒的时间�
   const env = setup(t);
   const withSeconds = 46270 + (9 * 3600 + 13 * 60 + 42) / 86400;
   const prepared = await env.service.prepareImport({
-    filePaths: [env.xlsx('s.xlsx', [[1, '测试店铺', 'SELLER-s1', 'ST-s1', 'SH-s1', 100, 'Tester', withSeconds]])]
+    filePaths: [env.xlsx('PS-100005.xlsx', [[1, '测试店铺', 'SELLER-s1', 'ST-s1', 'SH-s1', 100, 'Tester', withSeconds]])]
   });
   assert.equal(prepared.kind, 'new', prepared.message);
   env.service.commitImport({ importToken: prepared.importToken });
@@ -574,14 +1175,14 @@ test('原始表另存为之后再导入仍是同一批数据：带秒的时间�
   assert.equal(repo.listAllLinkRows(env.db)[0].approvedOn, '2026-09-05T09:13:42');
 
   const fileId = env.service.listRawFiles().rows[0].id;
-  const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('s-saved.xlsx') });
+  const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('saved-100005.xlsx') });
   assert.equal(saved.status, 'success', saved.message);
   const again = await env.service.prepareImport({ filePaths: [saved.filePath] });
   assert.equal(again.kind, 'remake', '另存出来的文件应与库内数据全部一致');
 
   // 库里存的是只到分钟的旧写法时，另存为也要写出读得回来的时间。
   env.db.prepare("UPDATE amazon_inbounds_raw_rows SET approved_on_text = '2026/9/5 9:13 AM'").run();
-  const resaved = await env.service.saveRawFile({ fileId, targetPath: env.target('s-resaved.xlsx') });
+  const resaved = await env.service.saveRawFile({ fileId, targetPath: env.target('resaved-100005.xlsx') });
   assert.equal((await env.service.prepareImport({ filePaths: [resaved.filePath] })).kind, 'remake');
 });
 
@@ -598,11 +1199,11 @@ test('从关联表删掉的行再恢复回来时挂回原来的原始行：重�
     return prepared;
   };
 
-  // 删掉 000001，再把原来的导出文件原样导回去。
+  // 删掉 0001，再把原来的导出文件原样导回去。
   await importLinks(await editLinkWorkbook(original.filePath, env.target('without-1.xlsx'), (sheet) => sheet.spliceRows(2, 1)));
-  assert.deepEqual(lineage(), [['000002', true], ['000003', true]]);
+  assert.deepEqual(lineage(), [['0002', true], ['0003', true]]);
   assert.deepEqual((await importLinks(original.filePath)).summary.added, 1);
-  assert.deepEqual(lineage(), [['000001', true], ['000002', true], ['000003', true]]);
+  assert.deepEqual(lineage(), [['0001', true], ['0002', true], ['0003', true]]);
 
   // 在关联表里更正过金额的行：删掉再恢复，按它离开关联表时的写法认回同一条原始行。
   const corrected = await editLinkWorkbook(original.filePath, env.target('corrected.xlsx'), (sheet) => {
@@ -611,25 +1212,25 @@ test('从关联表删掉的行再恢复回来时挂回原来的原始行：重�
   });
   await importLinks(corrected);
   await importLinks(await editLinkWorkbook(corrected, env.target('corrected-without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
-  assert.deepEqual(lineage(), [['000001', true], ['000003', true]]);
+  assert.deepEqual(lineage(), [['0001', true], ['0003', true]]);
   await importLinks(corrected);
-  assert.deepEqual(lineage(), [['000001', true], ['000002', true], ['000003', true]]);
+  assert.deepEqual(lineage(), [['0001', true], ['0002', true], ['0003', true]]);
   // 恢复回来的行回到原来那次制单里，【导出文件】仍是三行。
   assert.equal(env.service.resolveResultExport().rowCount, 3);
 
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   assert.equal(remake.kind, 'remake');
   const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
   assert.deepEqual([preflight.keptRows, preflight.newRows], [2, 0]);
   assert.equal(env.service.run({ fxRate: '100', remakeToken: remake.remakeToken }).status, 'success');
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['000001', '000002', '000003']);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['0001', '0002', '0003']);
 });
 
 test('回导时业务列相同的行有多个来源候选：不按行序认领，整份拒绝；能唯一确定的改号照常通过', async (t) => {
   const env = setup(t);
   // 两个文件里各一行，只有金额不同。
   const prepared = await env.service.prepareImport({
-    filePaths: [env.csv('a.csv', [csvLine(1, 'same', '100')]), env.csv('b.csv', [csvLine(1, 'same', '200')])]
+    filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'same', '100')]), env.csv('PS-100002.csv', [csvLine(1, 'same', '200')])]
   });
   env.service.commitImport({ importToken: prepared.importToken });
   runPending(env, '80');
@@ -650,33 +1251,32 @@ test('回导时业务列相同的行有多个来源候选：不按行序认领�
   assert.equal((await importLinks(equalized)).status, 'success');
   const sourceFileOf = () => new Map(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.rawFileId]));
   const before = sourceFileOf();
-  assert.notEqual(before.get('000001'), before.get('000002'));
+  assert.notEqual(before.get('0001'), before.get('0002'));
 
   // 两行都改号：分不清哪一行对应哪个文件。
   const renumbered = await editLinkWorkbook(equalized, env.target('renumbered.xlsx'), (sheet) => {
-    sheet.getRow(2).getCell(9).value = '000008';
-    sheet.getRow(3).getCell(9).value = '000007';
+    renumber(sheet, 2, '0008');
+    renumber(sheet, 3, '0007');
   });
   const rejected = await importLinks(renumbered);
   assert.deepEqual([rejected.status, rejected.code], ['failed', 'lineage-ambiguous']);
-  assert.match(rejected.detailLines[0], /Batch # 000008、000007 的 7 个业务列与现有关联表的 Batch # 000001、000002 相同/);
+  assert.match(rejected.detailLines[0], /payment_id 20260910-0008、20260910-0007 的 7 个业务列与现有关联表的 payment_id 20260910-0001、20260910-0002 相同/);
   assert.deepEqual([...sourceFileOf()], [...before], '被拒绝的导入不改动关联表');
 
   // 只改其中一行的号：另一行原地不动，来源唯一。
-  const single = await editLinkWorkbook(equalized, env.target('single.xlsx'), (sheet) => {
-    sheet.getRow(3).getCell(9).value = '000009';
-  });
+  const single = await editLinkWorkbook(equalized, env.target('single.xlsx'), (sheet) => renumber(sheet, 3, '0009'));
   assert.equal((await importLinks(single)).status, 'success');
-  assert.deepEqual([...sourceFileOf()], [['000001', before.get('000001')], ['000009', before.get('000002')]]);
+  assert.deepEqual([...sourceFileOf()], [['0001', before.get('0001')], ['0009', before.get('0002')]]);
 
   // 删掉的行恢复时也一样：两行业务列相同、对着同一条被删掉的原始行，拒绝。
   const withoutNine = await editLinkWorkbook(single, env.target('without-9.xlsx'), (sheet) => sheet.spliceRows(3, 1));
   assert.equal((await importLinks(withoutNine)).status, 'success');
   const doubled = await editLinkWorkbook(single, env.target('doubled.xlsx'), (sheet) => {
     const values = sheet.getRow(3).values.slice(1);
-    values[8] = '000010';
+    values[8] = '0010';
     values[10] = 2;
     values[11] = values[2];
+    values[12] = '202609100010-100002';
     sheet.addRow(values);
   });
   const ambiguous = await importLinks(doubled);
@@ -684,9 +1284,9 @@ test('回导时业务列相同的行有多个来源候选：不按行序认领�
   assert.match(ambiguous.detailLines[0], /与之前从关联表删掉的行相同/);
 });
 
-test('金额写不准时不制单、不导出：换算出的 USD 超过 15 位有效数字拒绝；Ref 的前导零导出后读得回来', async (t) => {
+test('金额写不准时不制单、不导出：换算出的 USD 超过 15 位有效数字拒绝；旧数据 Ref 的前导零导出后读得回来', async (t) => {
   const env = setup(t);
-  const prepared = await env.service.prepareImport({ filePaths: [env.csv('big.csv', [csvLine(1, 'big', '1234567890123.45')])] });
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv('PS-100007.csv', [csvLine(1, 'big', '1234567890123.45')])] });
   env.service.commitImport({ importToken: prepared.importToken });
   const preflight = env.service.preflightRun();
   const refused = env.service.run({ fxRate: '0.07', expectedRevision: preflight.revision });
@@ -697,25 +1297,89 @@ test('金额写不准时不制单、不导出：换算出的 USD 超过 15 位�
   assert.equal(env.service.run({ fxRate: '80', expectedRevision: preflight.revision }).status, 'success');
   const { buildResultWorkbook } = require('../../../src/main-process/amazon-inbounds/workbook-writer');
   await assert.rejects(
-    buildResultWorkbook([{ ref: '20260910', batchNo: '000001', sellerId: 'S', usd: '90071992547409.93' }]),
-    /20260910-000001 的 amount 无法精确写成 Excel 数值/
+    buildResultWorkbook([{ batchDate: '20260910', batchNo: '0001', ref: '202609100001-100007', sellerId: 'S', usd: '90071992547409.93' }]),
+    /20260910-0001 的 amount 无法精确写成 Excel 数值/
   );
 
-  // Ref 以 0 开头：写成文本，原样回导没有变化。
-  const row = repo.listAllLinkRows(env.db)[0];
-  repo.replaceLinkRows(env.db, {
-    modified: [{ id: row.id, row: { ...row, ref: '02010910' } }],
-    recordedAt: '2026-09-10 10:00:00', updateOperation: 'link-import-update', deleteOperation: 'link-import-delete'
-  });
+  // 旧数据（8 位 Ref）以 0 开头：写成文本，原样回导没有变化。新写法的 Ref 本来就是文本。
+  addLinkRows(env, [linkRowFixture({ batchDate: '02010910', batchNo: '000001', ref: '02010910', key: 'old' })]);
   const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
-  assert.equal((await readSheet(exported.filePath)).getRow(2).getCell(13).value, '02010910');
+  const sheet = await readSheet(exported.filePath);
+  assert.deepEqual([sheet.getRow(2).getCell(13).value, sheet.getRow(3).getCell(13).value], ['02010910', '202609100001-100007']);
   const unchanged = await env.service.prepareLinkImport({ filePath: exported.filePath });
   assert.deepEqual([unchanged.status, unchanged.changed], ['success', false]);
 });
 
+test('v3.2.32 之前制单的旧数据保留原样：6 位 Batch #、8 位 Ref 照常列出与导出，原样回导没有变化，重新制单不改号；当天新制单仍从 0001 起编', async (t) => {
+  const env = setup(t);
+  // 旧版导入的原始表（当时不要求文件名带 6 位数字），已制单。
+  const legacyLines = [csvLine(1, 'L1', '160'), csvLine(2, 'L2', '240')];
+  const parsed = await parseRawFile(env.csv('PS-900001.csv', legacyLines));
+  const { fileIds: [legacyFileId] } = repo.insertRawFiles(env.db, {
+    files: [{ fileName: 'legacy.csv', rows: parsed.rows }], importedAt: '2026-09-05 10:00:00'
+  });
+  env.db.prepare("UPDATE amazon_inbounds_raw_files SET status = 'linked' WHERE id = ?").run(legacyFileId);
+  // 旧版制单生成的关联表行：Batch # 是全局 6 位流水，Ref 是 8 位制单日期（升级时制单日期取 Ref）。
+  const legacyRows = repo.getRawFile(env.db, legacyFileId).rows.map((raw, index) => ({
+    batchDate: '20260905', batchNo: `00012${3 + index}`, fileName: 'legacy.csv', storeName: raw.storeName,
+    amazonSellerId: raw.amazonSellerId, statementNumber: raw.statementNumber, shipmentNumber: raw.shipmentNumber,
+    payableInr: raw.payableInr, approvedBy: raw.approvedBy, approvedOn: raw.approvedOn, fxRate: '80',
+    usd: usdFromInr(raw.payableInr, '80'), sellerId: raw.amazonSellerId, ref: '20260905', rawRowId: raw.id, rawFileId: raw.fileId
+  }));
+  // 旧版回导时手工加的一行，没有来源；制单日期正好是今天。
+  addLinkRows(env, [...legacyRows, linkRowFixture({ batchDate: '20260910', batchNo: '000200', ref: '20260910', key: 'M1', fileName: 'manual.csv' })]);
+
+  // 列出：payment_id 仍是 Ref-Batch #；旧数据不占今天的号。
+  assert.equal(env.service.getState().nextBatchNo, '0001');
+  assert.deepEqual(env.service.listResults({ date: '' }).rows, [
+    ['20260905-000123', 'SELLER-L1', '2.00', 'USD'], ['20260905-000124', 'SELLER-L2', '3.00', 'USD'], ['20260910-000200', 'SELLER-M1', '0.01', 'USD']
+  ]);
+  assert.deepEqual(env.service.listLinks({ date: '2026-09-05' }).rows.map((row) => [row[0], row[8], row[12]]), [
+    ['legacy.csv', '000123', '20260905'], ['legacy.csv', '000124', '20260905']
+  ]);
+  assert.deepEqual(env.service.listResults({ query: '20260905-000124' }).rows.map((row) => row[0]), ['20260905-000124']);
+
+  // 导出：结果表的 payment_id 原样；关联表的 Batch # 是 6 位文本，Ref 照旧写成数值。
+  const results = await env.service.exportData({ section: 'results', date: '2026-09-05', targetPath: env.target('results.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(results.filePath)), [['20260905-000123', 'SELLER-L1', 2, 'USD'], ['20260905-000124', 'SELLER-L2', 3, 'USD']]);
+  const links = await env.service.exportData({ section: 'links', date: '', targetPath: env.target('links.xlsx') });
+  const linkSheet = await readSheet(links.filePath);
+  assert.deepEqual([linkSheet.getRow(2).getCell(9).value, linkSheet.getRow(2).getCell(13).value], ['000123', 20260905]);
+
+  // 原样回导没有变化：整表、只回导旧数据那一天、Batch # 被 Excel 存成数值（丢了前导零）都一样。
+  const unchanged = await env.service.prepareLinkImport({ filePath: links.filePath, date: '' });
+  assert.deepEqual([unchanged.status, unchanged.changed, unchanged.summary.unchanged], ['success', false, 3]);
+  const dayLinks = await env.service.exportData({ section: 'links', date: '2026-09-05', targetPath: env.target('links-0905.xlsx') });
+  const dayUnchanged = await env.service.prepareLinkImport({ filePath: dayLinks.filePath, date: '2026-09-05' });
+  assert.deepEqual([dayUnchanged.status, dayUnchanged.changed, dayUnchanged.summary.unchanged], ['success', false, 2]);
+  const numeric = await editLinkWorkbook(links.filePath, env.target('links-numeric.xlsx'), (sheet) => { sheet.getRow(2).getCell(9).value = 123; });
+  const numericUnchanged = await env.service.prepareLinkImport({ filePath: numeric, date: '' });
+  assert.deepEqual([numericUnchanged.status, numericUnchanged.changed], ['success', false]);
+
+  // 今天新制单从 0001 起编，与旧数据今天的 000200 互不影响。
+  await importFile(env, 'PS-100001.csv', [csvLine(1, 'a1', '160')]);
+  const fresh = runPending(env, '80');
+  assert.deepEqual([fresh.run.batchFrom, fresh.run.batchTo], ['20260910-0001', '20260910-0001']);
+  assert.deepEqual(env.service.listResults({ date: '2026-09-10' }).rows.map((row) => row[0]).sort(), ['20260910-0001', '20260910-000200']);
+
+  // 旧数据重新制单：沿用原来的制单日期、Batch # 与 Ref，只改汇率与 USD；原始表文件名不合规也不影响沿用的行。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-900001.csv', legacyLines)] });
+  assert.equal(remake.kind, 'remake', remake.message);
+  const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
+  assert.deepEqual([preflight.status, preflight.keptRows, preflight.newRows], ['success', 2, 0]);
+  const rerun = env.service.run({ fxRate: '40', remakeToken: remake.remakeToken });
+  assert.equal(rerun.status, 'success', rerun.message);
+  assert.deepEqual([rerun.run.batchFrom, rerun.run.batchTo], ['20260905-000123', '20260905-000124']);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db, { batchDate: '20260905' }).map((row) => [row.batchNo, row.fxRate, row.usd, row.ref]),
+    [['000123', '40', '4', '20260905'], ['000124', '40', '6', '20260905']]
+  );
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260905_000123-000124.xlsx');
+});
+
 test('Batch # 被复用之后把旧关联表导回来：恢复的行挂回自己的原始行，不会错挂到复用了它号码的那一笔上', async (t) => {
   const env = setup(t);
-  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  const first = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   env.service.commitImport({ importToken: first.importToken });
   runPending(env, '80');
   const old = await env.service.exportData({ section: 'links', targetPath: env.target('old.xlsx') });
@@ -724,33 +1388,33 @@ test('Batch # 被复用之后把旧关联表导回来：恢复的行挂回自己
     assert.equal(prepared.status, 'success', prepared.message);
     assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
   };
-  // 删掉末尾的 000002（a2），再制一批：b1 复用 000002。
+  // 删掉末尾的 0002（a2），同一天再制一批：b1 复用 0002。
   await importLinks(await editLinkWorkbook(old.filePath, env.target('without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
-  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  const second = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1', '160')])] });
   env.service.commitImport({ importToken: second.importToken });
   runPending(env, '80');
   const rawIdOf = (statementNumber) => env.db.prepare('SELECT id FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get(statementNumber).id;
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['000001', 'ST-a1'], ['000002', 'ST-b1']]);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['0001', 'ST-a1'], ['0002', 'ST-b1']]);
 
-  // 把最早导出的旧表（000001 = a1、000002 = a2，没有 b1）导回来。
+  // 把最早导出的旧表（0001 = a1、0002 = a2，没有 b1）导回来。
   await importLinks(old.filePath);
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.rawRowId]),
-    [['000001', 'ST-a1', rawIdOf('ST-a1')], ['000002', 'ST-a2', rawIdOf('ST-a2')]]
+    [['0001', 'ST-a1', rawIdOf('ST-a1')], ['0002', 'ST-a2', rawIdOf('ST-a2')]]
   );
-  // a.csv 重新制单：两行都沿用，不新增；删除 b.csv 不会带走 a2 的行。
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
+  // PS-100001.csv 重新制单：两行都沿用，不新增；删除 PS-100002.csv 不会带走 a2 的行。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '80')])] });
   const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
   assert.deepEqual([remake.kind, preflight.keptRows, preflight.newRows], ['remake', 2, 0]);
   const listed = env.service.listRawFiles();
-  const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'b.csv').id, expectedRevision: listed.revision });
+  const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'PS-100002.csv').id, expectedRevision: listed.revision });
   assert.deepEqual([removed.status, removed.deletedLinkRows], ['success', 0]);
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['000001', '000002']);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.batchNo), ['0001', '0002']);
 });
 
 test('同一行更正过两次、Batch # 又被复用之后，把中间那一版关联表导回来：恢复的行挂回自己的原始行，重新制单不会多出一笔', async (t) => {
   const env = setup(t);
-  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  const first = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
   env.service.commitImport({ importToken: first.importToken });
   runPending(env, '80');
   const importLinks = async (filePath) => {
@@ -764,19 +1428,19 @@ test('同一行更正过两次、Batch # 又被复用之后，把中间那一版
     sheet.getRow(3).getCell(6).value = inr;
     sheet.getRow(3).getCell(11).value = usd;
   };
-  // 000002（a2）的金额先更正为 90，导出这一版；再更正为 80；最后从关联表删掉这一行。
+  // 0002（a2）的金额先更正为 90，导出这一版；再更正为 80；最后从关联表删掉这一行。
   await importLinks(await editLinkWorkbook(await exportLinks('v100.xlsx'), env.target('to-90.xlsx'), setSecond(90, 1.13)));
   const middle = await exportLinks('middle.xlsx');
   await importLinks(await editLinkWorkbook(middle, env.target('to-80.xlsx'), setSecond(80, 1)));
   await importLinks(await editLinkWorkbook(await exportLinks('v80.xlsx'), env.target('without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
-  // 再制一批：b1 复用 000002。
-  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  // 再制一批：b1 复用 0002。
+  const second = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1', '160')])] });
   env.service.commitImport({ importToken: second.importToken });
   runPending(env, '80');
   const rawOf = (statementNumber) => env.db.prepare('SELECT id, file_id AS fileId FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get(statementNumber);
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.rawRowId]),
-    [['000001', 'ST-a1', rawOf('ST-a1').id], ['000002', 'ST-b1', rawOf('ST-b1').id]]
+    [['0001', 'ST-a1', rawOf('ST-a1').id], ['0002', 'ST-b1', rawOf('ST-b1').id]]
   );
   // a2 已经不在关联表里；它在关联表里留过 100、90、80 三份写法。
   assert.deepEqual(repo.listDetachedRawRows(env.db).map((row) => row.statementNumber), ['ST-a2']);
@@ -785,30 +1449,30 @@ test('同一行更正过两次、Batch # 又被复用之后，把中间那一版
     ['100', '90', '80'].map((payableInr) => [rawOf('ST-a2').id, payableInr])
   );
 
-  // 把金额还是 90 的那一版原样导回来：000002 换回 a2，来源是 a2 自己的原始行，不是现在占着这个号的 b1。
+  // 把金额还是 90 的那一版原样导回来：0002 换回 a2，来源是 a2 自己的原始行，不是现在占着这个号的 b1。
   const summary = await importLinks(middle);
   assert.deepEqual([summary.added, summary.modified, summary.removed, summary.unchanged], [0, 1, 0, 1]);
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId, row.rawFileId]),
-    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1').id, rawOf('ST-a1').fileId], ['000002', 'ST-a2', '90', rawOf('ST-a2').id, rawOf('ST-a2').fileId]]
+    [['0001', 'ST-a1', '1000.5', rawOf('ST-a1').id, rawOf('ST-a1').fileId], ['0002', 'ST-a2', '90', rawOf('ST-a2').id, rawOf('ST-a2').fileId]]
   );
 
-  // a.csv 重新制单：两行都沿用原来的 Batch #，不新增；a2 在关联表里仍然只有一行。
-  const remake = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  // PS-100001.csv 重新制单：两行都沿用原来的 Batch #，不新增；a2 在关联表里仍然只有一行。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
   const preflight = env.service.preflightRun({ remakeToken: remake.remakeToken });
   assert.deepEqual([remake.kind, preflight.keptRows, preflight.newRows], ['remake', 2, 0]);
   const rerun = env.service.run({ fxRate: '80', expectedRevision: preflight.revision, remakeToken: remake.remakeToken });
   assert.equal(rerun.status, 'success', rerun.message);
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['000001', 'ST-a1'], ['000002', 'ST-a2']]);
-  // 被旧文件顶掉的 b1 没有丢：它成了已脱离的原始行，再导入 b.csv 是重新制单，给它补一个新号。
-  const again = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['0001', 'ST-a1'], ['0002', 'ST-a2']]);
+  // 被旧文件顶掉的 b1 没有丢：它成了已脱离的原始行，再导入 PS-100002.csv 是重新制单，给它补一个新号。
+  const again = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1', '160')])] });
   const afterwards = env.service.preflightRun({ remakeToken: again.remakeToken });
   assert.deepEqual([again.kind, afterwards.keptRows, afterwards.newRows], ['remake', 0, 1]);
 });
 
 test('被删的行先重新制单拿到新号、再把它更正前的那一版关联表导回来：来源跟着内容走，同一笔不会既在旧号又在新号上', async (t) => {
   const env = setup(t);
-  const first = await env.service.prepareImport({ filePaths: [env.csv('a.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
+  const first = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2', '100')])] });
   env.service.commitImport({ importToken: first.importToken });
   runPending(env, '80');
   const importLinks = async (filePath) => {
@@ -827,45 +1491,45 @@ test('被删的行先重新制单拿到新号、再把它更正前的那一版�
     return [preflight.keptRows, preflight.newRows];
   };
   const linesA = [csvLine(1, 'a1'), csvLine(2, 'a2', '100')];
-  // 000002（a2）的金额更正为 90，导出这一版，然后从关联表删掉这一行。
+  // 0002（a2）的金额更正为 90，导出这一版，然后从关联表删掉这一行。
   await importLinks(await editLinkWorkbook(await exportLinks('v100.xlsx'), env.target('to-90.xlsx'), (sheet) => {
     sheet.getRow(3).getCell(6).value = 90;
     sheet.getRow(3).getCell(11).value = 1.13;
   }));
   const middle = await exportLinks('middle.xlsx');
   await importLinks(await editLinkWorkbook(middle, env.target('without-2.xlsx'), (sheet) => sheet.spliceRows(3, 1)));
-  // b1 制单复用 000002；随后 a.csv 重新制单，a2 拿到 000003（金额是原始表里的 100）。
-  const second = await env.service.prepareImport({ filePaths: [env.csv('b.csv', [csvLine(1, 'b1', '160')])] });
+  // b1 制单复用 0002；随后 PS-100001.csv 重新制单，a2 拿到 0003（金额是原始表里的 100）。
+  const second = await env.service.prepareImport({ filePaths: [env.csv('PS-100002.csv', [csvLine(1, 'b1', '160')])] });
   env.service.commitImport({ importToken: second.importToken });
   runPending(env, '80');
-  assert.deepEqual(await remake('a.csv', linesA), [1, 1]);
+  assert.deepEqual(await remake('PS-100001.csv', linesA), [1, 1]);
   const rawOf = (statementNumber) => env.db.prepare('SELECT id FROM amazon_inbounds_raw_rows WHERE statement_number = ?').get(statementNumber).id;
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId]),
-    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['000002', 'ST-b1', '160', rawOf('ST-b1')], ['000003', 'ST-a2', '100', rawOf('ST-a2')]]
+    [['0001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['0002', 'ST-b1', '160', rawOf('ST-b1')], ['0003', 'ST-a2', '100', rawOf('ST-a2')]]
   );
 
-  // 导回金额还是 90 的那一版（000001 = a1、000002 = a2，没有 000003）：000002 的来源是 a2，不是现在占着这个号的 b1。
+  // 导回金额还是 90 的那一版（0001 = a1、0002 = a2，没有 0003）：0002 的来源是 a2，不是现在占着这个号的 b1。
   const summary = await importLinks(middle);
   assert.deepEqual([summary.added, summary.modified, summary.removed, summary.unchanged], [0, 1, 1, 1]);
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.payableInr, row.rawRowId]),
-    [['000001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['000002', 'ST-a2', '90', rawOf('ST-a2')]]
+    [['0001', 'ST-a1', '1000.5', rawOf('ST-a1')], ['0002', 'ST-a2', '90', rawOf('ST-a2')]]
   );
-  // a.csv 再重新制单：两行都沿用，a2 仍然只有一行。b1 成了已脱离的原始行，重新制单时补一个新号。
-  assert.deepEqual(await remake('a.csv', linesA), [2, 0]);
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['000001', 'ST-a1'], ['000002', 'ST-a2']]);
-  assert.deepEqual(await remake('b.csv', [csvLine(1, 'b1', '160')]), [0, 1]);
+  // PS-100001.csv 再重新制单：两行都沿用，a2 仍然只有一行。b1 成了已脱离的原始行，重新制单时补一个新号。
+  assert.deepEqual(await remake('PS-100001.csv', linesA), [2, 0]);
+  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber]), [['0001', 'ST-a1'], ['0002', 'ST-a2']]);
+  assert.deepEqual(await remake('PS-100002.csv', [csvLine(1, 'b1', '160')]), [0, 1]);
   assert.deepEqual(
     repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.statementNumber, row.rawRowId]),
-    [['000001', 'ST-a1', rawOf('ST-a1')], ['000002', 'ST-a2', rawOf('ST-a2')], ['000003', 'ST-b1', rawOf('ST-b1')]]
+    [['0001', 'ST-a1', rawOf('ST-a1')], ['0002', 'ST-a2', rawOf('ST-a2')], ['0003', 'ST-b1', rawOf('ST-b1')]]
   );
 });
 
 test('文本里字面的 _xHHHH_、回车和制表符：另存为、导出关联表、导出结果表之后读回来一字不差', async (t) => {
   const env = setup(t);
   const store = '多行\r\n店铺_x000D_\t尾';
-  const filePath = path.join(env.dir, 'PS_x0041_.csv');
+  const filePath = path.join(env.dir, 'PS_x0041_100001.csv');
   fs.writeFileSync(filePath, [
     RAW_HEADERS.join(','),
     `NaN,"${store}",SELL_x0041_ER,ST_x005F_1,SH-1,100,Tester_X0042_,Sep  5 2026  5:32AM`,
@@ -877,12 +1541,12 @@ test('文本里字面的 _xHHHH_、回车和制表符：另存为、导出关联
   env.service.commitImport({ importToken: prepared.importToken });
   runPending(env, '80');
   const stored = repo.listAllLinkRows(env.db)[0];
-  assert.deepEqual([stored.fileName, stored.storeName, stored.amazonSellerId, stored.statementNumber, stored.approvedBy],
-    ['PS_x0041_.csv', store, 'SELL_x0041_ER', 'ST_x005F_1', 'Tester_X0042_']);
+  assert.deepEqual([stored.fileName, stored.storeName, stored.amazonSellerId, stored.statementNumber, stored.approvedBy, stored.ref],
+    ['PS_x0041_100001.csv', store, 'SELL_x0041_ER', 'ST_x005F_1', 'Tester_X0042_', '202609100001-100001']);
 
   // 原始表另存为：再导入还是同一批数据；文字写法的序号原样写回。
   const fileId = env.service.listRawFiles().rows[0].id;
-  const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('saved.xlsx') });
+  const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('saved-100001.xlsx') });
   assert.equal(saved.status, 'success', saved.message);
   const reparsed = await parseRawFile(saved.filePath);
   assert.equal(reparsed.ok, true, JSON.stringify(reparsed).slice(0, 300));
@@ -897,7 +1561,6 @@ test('文本里字面的 _xHHHH_、回车和制表符：另存为、导出关联
 
   // 结果表里的 seller_id 用同一套读取器读回来仍是原值。
   const result = await env.service.exportResult({ targetPath: env.target('result.xlsx') });
-  const { openRichWorkbook } = require('../../../src/backend/xlsx/rich-workbook');
   const workbook = await openRichWorkbook(result.filePath, {});
   const sellers = [];
   try {
@@ -919,19 +1582,19 @@ test('查询续页不重扫全表：同一个查询词在数据没变时复用�
 
   const firstPage = env.service.listLinks({ query: 'seller', limit: 2 });
   const secondPage = env.service.listLinks({ query: ' SELLER ', limit: 2, offset: 2 });
-  assert.deepEqual([firstPage.total, firstPage.rows.map((row) => row[8]), secondPage.rows.map((row) => row[8])], [3, ['000001', '000002'], ['000003']]);
+  assert.deepEqual([firstPage.total, firstPage.rows.map((row) => row[8]), secondPage.rows.map((row) => row[8])], [3, ['0001', '0002'], ['0003']]);
   assert.equal(scans, 1);
   // 同一个词换到结果表：显示的列不同，重新查。
   assert.equal(env.service.listResults({ query: 'seller' }).total, 3);
   assert.equal(scans, 2);
   // 数据变了：命中结果作废。
   const listed = env.service.listRawFiles();
-  env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'b.xlsx').id, expectedRevision: listed.revision });
-  assert.deepEqual(env.service.listResults({ query: 'seller' }).rows.map((row) => row[0]), ['20260910-000001', '20260910-000002']);
+  env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'PS-100002.xlsx').id, expectedRevision: listed.revision });
+  assert.deepEqual(env.service.listResults({ query: 'seller' }).rows.map((row) => row[0]), ['20260910-0001', '20260910-0002']);
   assert.equal(scans, 3);
 });
 
-test('按导入日期导出原始表：合计行数超过单个原始表的上限时不出文件，提示缩小区间', async (t) => {
+test('按导入日期导出原始表：合计行数超过单个原始表的上限时不出文件，提示选日期或单个另存为', async (t) => {
   const env = setup(t);
   const { MAX_DATA_ROWS } = require('../../../src/backend/amazon-inbounds/definitions');
   const half = MAX_DATA_ROWS / 2 + 1;
@@ -945,10 +1608,14 @@ test('按导入日期导出原始表：合计行数超过单个原始表的上�
   let detailReads = 0;
   repo.listRawFilesByImportedDate = (...args) => { detailReads += 1; return original(...args); };
   t.after(() => { repo.listRawFilesByImportedDate = original; });
-  const refused = env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' });
+  const refused = env.service.resolveDataExport({ section: 'raw', date: '2026-09-10' });
   assert.equal(refused.status, 'failed');
-  assert.match(refused.message, new RegExp(`共 ${half * 2} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限`));
-  const exported = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('raw.xlsx') });
+  assert.equal(refused.message, `2026-09-10 导入的原始表共 ${half * 2} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限，导出的文件将无法再导入`);
+  assert.deepEqual(refused.detailLines, ['请在列表里对单个文件点【另存为】']);
+  const all = env.service.resolveDataExport({ section: 'raw', date: '' });
+  assert.match(all.message, new RegExp(`^全部原始表共 ${half * 2} 行，超过单个原始表 ${MAX_DATA_ROWS} 行的上限`));
+  assert.deepEqual(all.detailLines, ['请选择导入日期后再导出，或在列表里对单个文件点【另存为】']);
+  const exported = await env.service.exportData({ section: 'raw', date: '2026-09-10', targetPath: env.target('raw.xlsx') });
   assert.equal(exported.status, 'failed');
   assert.equal(fs.existsSync(env.target('raw.xlsx')), false);
   assert.equal(detailReads, 0);
@@ -959,7 +1626,7 @@ test('弹另存为之前只查行数；原始表【查看】只取前 2000 行�
   const { RAW_PREVIEW_MAX_ROWS } = require('../../../src/backend/amazon-inbounds/definitions');
   const total = RAW_PREVIEW_MAX_ROWS + 5;
   const prepared = await env.service.prepareImport({
-    filePaths: [env.csv('many.csv', Array.from({ length: total }, (_item, index) => csvLine(index + 1, `m${index}`)))]
+    filePaths: [env.csv('PS-100008.csv', Array.from({ length: total }, (_item, index) => csvLine(index + 1, `m${index}`)))]
   });
   env.service.commitImport({ importToken: prepared.importToken });
   runPending(env, '80');
@@ -974,15 +1641,17 @@ test('弹另存为之前只查行数；原始表【查看】只取前 2000 行�
   repo.listRawFilesByImportedDate = (...args) => { reads += 1; return originals.ranged(...args); };
   t.after(() => { repo.listAllLinkRows = originals.all; repo.listRawFilesByImportedDate = originals.ranged; });
   assert.equal(env.service.resolveDataExport({ section: 'links' }).rowCount, total);
+  assert.equal(env.service.resolveDataExport({ section: 'links', date: '2026-09-10' }).rowCount, total);
   assert.equal(env.service.resolveDataExport({ section: 'results' }).rowCount, total);
-  assert.equal(env.service.resolveDataExport({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' }).rowCount, total);
-  assert.equal(env.service.resolveRawFileSave({ fileId }).defaultFileName, 'many.xlsx');
+  assert.equal(env.service.resolveDataExport({ section: 'results', date: '2026-09-10' }).rowCount, total);
+  assert.equal(env.service.resolveDataExport({ section: 'raw', date: '2026-09-10' }).rowCount, total);
+  assert.equal(env.service.resolveRawFileSave({ fileId }).defaultFileName, 'PS-100008.xlsx');
   assert.equal(reads, 0);
 
   const saved = await env.service.saveRawFile({ fileId, targetPath: env.target('many.xlsx') });
   assert.deepEqual([saved.status, saved.rowCount], ['success', total]);
   assert.equal((await readSheet(saved.filePath)).rowCount, total + 1);
-  const ranged = await env.service.exportData({ section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10', targetPath: env.target('range.xlsx') });
+  const ranged = await env.service.exportData({ section: 'raw', date: '2026-09-10', targetPath: env.target('range.xlsx') });
   assert.deepEqual([ranged.status, ranged.rowCount], ['success', total]);
 });
 
@@ -1000,28 +1669,28 @@ test('导出的原始表、关联表要能再导入：生成的文件超过导�
     statementNumber: noise(index * 7 + prefix + 2), shipmentNumber: noise(index * 7 + prefix + 3), payableInr: '1',
     approvedBy: noise(index * 7 + prefix + 4), approvedOnText: 'Sep  5 2026  5:32AM', approvedOn: '2026-09-05T05:32:00', fingerprint: `${prefix}-${index}`
   }));
-  repo.insertRawFiles(env.db, { files: [{ fileName: 'x.csv', rows: rows(1000000, 2) }], importedAt: '2026-09-10 09:00:00' });
-  repo.insertRawFiles(env.db, { files: [{ fileName: 'y.csv', rows: rows(2000000, 2) }], importedAt: '2026-09-11 09:00:00' });
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'PS-100011.csv', rows: rows(1000000, 2) }], importedAt: '2026-09-10 09:00:00' });
+  repo.insertRawFiles(env.db, { files: [{ fileName: 'PS-100012.csv', rows: rows(2000000, 2) }], importedAt: '2026-09-11 09:00:00' });
   runPending(env, '80');
-  const oneDay = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' };
-  const twoDays = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-11' };
+  const oneDay = { section: 'raw', date: '2026-09-10' };
+  const allDays = { section: 'raw', date: '' };
 
   // 默认上限（读取端的 20 MB / 200 MB）下都能导出；量出两种范围的文件大小。
   const one = await env.service.exportData({ ...oneDay, targetPath: env.target('one.xlsx') });
-  const two = await env.service.exportData({ ...twoDays, targetPath: env.target('two.xlsx') });
+  const two = await env.service.exportData({ ...allDays, targetPath: env.target('two.xlsx') });
   assert.deepEqual([one.status, two.status], ['success', 'success']);
   const [oneSize, twoSize] = [fs.statSync(one.filePath).size, fs.statSync(two.filePath).size];
   assert.ok(twoSize > oneSize + 2000, `${oneSize} / ${twoSize}`);
 
-  // 上限换成介于两者之间的值：一天的照常导出，两天合并的不保存。
+  // 上限换成介于两者之间的值：一天的照常导出，全部合并的不保存。
   const limited = createAmazonInboundsService({
     store: env.store, importLimits: { rawFileBytes: Math.floor((oneSize + twoSize) / 2), linkFileBytes: 1000 }
   });
   assert.equal((await limited.exportData({ ...oneDay, targetPath: env.target('one-limited.xlsx') })).status, 'success');
-  const both = await limited.exportData({ ...twoDays, targetPath: env.target('both.xlsx') });
+  const both = await limited.exportData({ ...allDays, targetPath: env.target('both.xlsx') });
   assert.equal(both.status, 'failed');
-  assert.match(both.message, /^生成的原始表有 [\d.]+ MB，超过导入时 [\d.]+ MB 的上限，导出的文件将无法再导入，未保存$/);
-  assert.deepEqual(both.detailLines, ['请缩小日期区间，或在列表里对单个文件点【另存为】']);
+  assert.match(both.message, /^生成的原始表全量有 [\d.]+ MB，超过导入时 [\d.]+ MB 的上限，导出的文件将无法再导入，未保存$/);
+  assert.deepEqual(both.detailLines, ['请选择导入日期后再导出，或在列表里对单个文件点【另存为】']);
   // 关联表全量同样受再导入的上限约束；结果表不用再导入，不受限。
   const links = await limited.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
   assert.equal(links.status, 'failed');
@@ -1055,8 +1724,8 @@ test('导出按读取端的口径累计单元格内容总量：超过再导入�
     }
     return units;
   };
-  const rawRange = { section: 'raw', startDate: '2026-09-10', endDate: '2026-09-10' };
-  const raw = await env.service.exportData({ ...rawRange, targetPath: env.target('raw.xlsx') });
+  const rawDay = { section: 'raw', date: '2026-09-10' };
+  const raw = await env.service.exportData({ ...rawDay, targetPath: env.target('raw.xlsx') });
   const links = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
   assert.deepEqual([raw.status, links.status], ['success', 'success']);
   const [rawUnits, linkUnits] = [await readerUnits(raw.filePath), await readerUnits(links.filePath)];
@@ -1065,13 +1734,13 @@ test('导出按读取端的口径累计单元格内容总量：超过再导入�
 
   // 上限正好等于读取端数出来的总量：能导出；少 1 就不出文件。
   const exact = withLimits({ rawContentUnits: rawUnits, linkContentUnits: linkUnits });
-  assert.equal((await exact.exportData({ ...rawRange, targetPath: env.target('raw-exact.xlsx') })).status, 'success');
+  assert.equal((await exact.exportData({ ...rawDay, targetPath: env.target('raw-exact.xlsx') })).status, 'success');
   assert.equal((await exact.exportData({ section: 'links', targetPath: env.target('links-exact.xlsx') })).status, 'success');
   const tight = withLimits({ rawContentUnits: rawUnits - 1, linkContentUnits: linkUnits - 1 });
-  const rawTooLarge = await tight.exportData({ ...rawRange, targetPath: env.target('raw-tight.xlsx') });
+  const rawTooLarge = await tight.exportData({ ...rawDay, targetPath: env.target('raw-tight.xlsx') });
   assert.equal(rawTooLarge.status, 'failed');
-  assert.match(rawTooLarge.message, /^生成的原始表内容过多（单元格内容合计超过导入时 [\d.]+ MB 的上限），导出的文件将无法再导入，未保存$/);
-  assert.deepEqual(rawTooLarge.detailLines, ['请缩小日期区间，或在列表里对单个文件点【另存为】']);
+  assert.match(rawTooLarge.message, /^生成的原始表（2026-09-10）内容过多（单元格内容合计超过导入时 [\d.]+ MB 的上限），导出的文件将无法再导入，未保存$/);
+  assert.deepEqual(rawTooLarge.detailLines, ['请在列表里对单个文件点【另存为】']);
   const linksTooLarge = await tight.exportData({ section: 'links', targetPath: env.target('links-tight.xlsx') });
   assert.equal(linksTooLarge.status, 'failed');
   assert.match(linksTooLarge.message, /^生成的关联表全量内容过多（单元格内容合计超过导入时 [\d.]+ MB 的上限）/);
@@ -1081,18 +1750,21 @@ test('导出按读取端的口径累计单元格内容总量：超过再导入�
   assert.equal(one.status, 'failed');
   assert.match(one.message, /^生成的原始表内容过多/);
   assert.deepEqual(
-    fs.readdirSync(env.dir).filter((name) => !/^[ab]\./.test(name)).sort(),
+    fs.readdirSync(env.dir).filter((name) => !name.startsWith('PS-')).sort(),
     ['links-exact.xlsx', 'links.xlsx', 'raw-exact.xlsx', 'raw.xlsx', 'results.xlsx']
   );
 });
 
 test('文件名以空格开头的原始表：关联表导出后原样回导没有变化，不会算成改过 File Name', async (t) => {
   const env = setup(t);
-  const prepared = await env.service.prepareImport({ filePaths: [env.csv(' PS 01.csv', [csvLine(1, 'a1'), csvLine(2, 'a2')])] });
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv(' PS 100001.csv', [csvLine(1, 'a1'), csvLine(2, 'a2')])] });
   assert.equal(prepared.status, 'success', prepared.message);
   assert.equal(env.service.commitImport({ importToken: prepared.importToken }).status, 'success');
   runPending(env, '80');
-  assert.deepEqual(repo.listAllLinkRows(env.db).map((row) => row.fileName), [' PS 01.csv', ' PS 01.csv']);
+  assert.deepEqual(
+    repo.listAllLinkRows(env.db).map((row) => [row.fileName, row.ref]),
+    [[' PS 100001.csv', '202609100001-100001'], [' PS 100001.csv', '202609100002-100001']]
+  );
 
   const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
   assert.equal(exported.status, 'success', exported.message);
@@ -1114,7 +1786,7 @@ test('保存到文件名很长的位置：临时文件名不接在目标文件�
 
 test('制单算出的 USD 数值过大时不制单：否则这一批入了库却导不出来', async (t) => {
   const env = setup(t);
-  const prepared = await env.service.prepareImport({ filePaths: [env.csv('big.csv', [csvLine(1, 'big', '900000000000000')])] });
+  const prepared = await env.service.prepareImport({ filePaths: [env.csv('PS-100007.csv', [csvLine(1, 'big', '900000000000000')])] });
   assert.equal(prepared.status, 'success', prepared.message);
   env.service.commitImport({ importToken: prepared.importToken });
   const preflight = env.service.preflightRun();
@@ -1159,7 +1831,7 @@ test('弹本批结果表的另存为之前只查行数，不读明细', async (t
   repo.listLinkRowsByRun = (...args) => { reads += 1; return original(...args); };
   t.after(() => { repo.listLinkRowsByRun = original; });
   const resolved = env.service.resolveResultExport();
-  assert.deepEqual([resolved.status, resolved.rowCount, resolved.defaultFileName], ['success', 3, 'Amazon Inbounds单结果表_20260910_000001-000003.xlsx']);
+  assert.deepEqual([resolved.status, resolved.rowCount, resolved.defaultFileName], ['success', 3, 'Amazon Inbounds单结果表_20260910_0001-0003.xlsx']);
   assert.equal(reads, 0);
   const exported = await env.service.exportResult({ targetPath: env.target('result.xlsx') });
   assert.deepEqual([exported.status, exported.rowCount, reads], ['success', 3, 1]);
@@ -1169,8 +1841,9 @@ test('写出器不写读回来会变的文本：三种工作簿都拒绝，报�
   const { buildLinkWorkbook, buildRawWorkbook, buildResultWorkbook } = require('../../../src/main-process/amazon-inbounds/workbook-writer');
   const tricky = 'REF_x0041\rX';
   const linkRow = {
-    fileName: 'a.csv', storeName: 'S', amazonSellerId: tricky, statementNumber: 'ST', shipmentNumber: 'SH', payableInr: '100',
-    approvedBy: 'T', approvedOn: '2026-09-05T05:32:00', batchNo: '000001', fxRate: '80', usd: '1.25', sellerId: tricky, ref: '20260910'
+    fileName: 'PS-100001.csv', storeName: 'S', amazonSellerId: tricky, statementNumber: 'ST', shipmentNumber: 'SH', payableInr: '100',
+    approvedBy: 'T', approvedOn: '2026-09-05T05:32:00', batchDate: '20260910', batchNo: '0001', fxRate: '80', usd: '1.25',
+    sellerId: tricky, ref: '202609100001-100001'
   };
   await assert.rejects(buildLinkWorkbook([linkRow]), /无法原样写成 Excel 文本/);
   await assert.rejects(buildResultWorkbook([linkRow]), /无法原样写成 Excel 文本/);
@@ -1198,16 +1871,41 @@ test('确认令牌到期即释放（连同待写入的明细）；提交、放�
   const prepare = (name, key) => service.prepareImport({ filePaths: [env.csv(name, [csvLine(1, key)])] });
 
   // 到期：定时器触发即删掉令牌（时钟没走也一样，说明是定时器释放的），之后不能再提交
-  const expired = await prepare('a.csv', 'a1');
+  const expired = await prepare('PS-100001.csv', 'a1');
   assert.ok(expired.importToken);
   assert.deepEqual(timers.map((timer) => [timer.ms, timer.unrefed]), [[30 * 60 * 1000, true]]);
   timers[0].fn();
   assert.equal(service.commitImport({ importToken: expired.importToken }).status, 'failed');
 
   // 提交、放弃：撤掉各自的定时器
-  const committed = await prepare('b.csv', 'b1');
+  const committed = await prepare('PS-100002.csv', 'b1');
   assert.equal(service.commitImport({ importToken: committed.importToken }).status, 'success');
-  const discarded = await prepare('c.csv', 'c1');
+  const discarded = await prepare('PS-100003.csv', 'c1');
   assert.equal(service.discardImport(discarded.importToken).status, 'success');
   assert.deepEqual(cleared, [timers[1], timers[2]]);
+});
+
+// v3.2.32 release 审查：回导把本次运行的行改到另一天、或删掉边界行后，主面板导出的默认文件名按行现在的 payment_id 起止算，
+//   与写进文件的 payment_id 一致，不沿用运行记录里存的旧起止。
+test('回导改了本次运行的行的日期或删掉边界行后，导出默认文件名与文件里的 payment_id 一致', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260910_0001-0003.xlsx');
+
+  // 整表回导：0001 的 Ref 改到 9 月 11 日（业务列不变，来源与运行批次跟着内容走），删掉 0003。
+  const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
+  const edited = await editLinkWorkbook(exported.filePath, env.target('links-redated.xlsx'), (sheet) => {
+    const ref = String(sheet.getRow(2).getCell(13).value);
+    sheet.getRow(2).getCell(13).value = `20260911${ref.slice(8)}`;
+    sheet.spliceRows(4, 1);
+  });
+  const prepared = await env.service.prepareLinkImport({ filePath: edited });
+  assert.equal(prepared.status, 'success', prepared.message);
+  assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+
+  const target = env.service.resolveResultExport();
+  assert.deepEqual([target.rowCount, target.defaultFileName], [2, 'Amazon Inbounds单结果表_20260910-0002_20260911-0001.xlsx']);
+  const result = await env.service.exportResult({ targetPath: env.target('result-after.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(result.filePath)).map((row) => row[0]).sort(), ['20260910-0002', '20260911-0001']);
 });

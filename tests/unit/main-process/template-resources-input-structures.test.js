@@ -1,7 +1,9 @@
 'use strict';
 
-// 设置 → 模板文件：输入原表（平盘链接原始表）的导入识别结构。导入预检、启用、恢复默认与当前结构读取，
+// 设置 → 模板文件：输入原表的导入识别结构。导入预检、启用、恢复默认与当前结构读取，
 // 使用真实随包模板、真实检查 Worker 与仓储；版本文件只写临时 userData。
+// v3.2.32 起单表通用用例以清结算银行账户表为载体（平盘旧来源表随旧模板删除，读法同为流式表头读取），
+//   同组结构冲突用例改用银行账单处理链接表（中台调拨订单 / 中台退款订单）。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -20,8 +22,15 @@ const {
 const { createTemplateResourceStore } = require('../../helpers/template-resource-store');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
-const INBOUND = SOURCE_DEFINITIONS[SOURCE_TYPES.GATEWAY_INBOUND].headers;
-const RENAMED = INBOUND.map((header) => (header === 'fieldId' ? 'fileId' : header));
+const ACCOUNTS = 'position-bank-accounts';
+const BUILTIN = SOURCE_DEFINITIONS[SOURCE_TYPES.BANK_ACCOUNT].headers;
+// 第 20 列（T）是非必用列「IBanCode」。
+const RENAMED = BUILTIN.map((header) => (header === 'IBanCode' ? 'IBANCode' : header));
+// 同组两张链接表各自的必用列合在一起：两张表都能通过预检，但结构相同、导入时无法区分。
+const GROUP_SHARED = [...new Set([
+  ...INPUT_STRUCTURES['transfer-order'].sheets[0].required(),
+  ...INPUT_STRUCTURES['refund-order'].sheets[0].required()
+])];
 const checksOf = (prepared, group = 'file') => prepared.checks.filter((check) => check.group === group)
   .map((check) => [check.label, check.status]);
 
@@ -65,12 +74,11 @@ async function prepare(service, resourceId, filePath) {
   return prepared;
 }
 
-test('输入原表结构规格：已接入的资源可替换；平盘 5 张为单表，规格、必用列与内置表头一致', () => {
+test('输入原表结构规格：已接入的资源可替换；清结算银行账户表为单表，规格、必用列与内置表头一致', () => {
   const ids = Object.keys(INPUT_STRUCTURES).sort();
   assert.deepEqual(ids, [
-    'bank-statement-input', 'doc-recon-unbalanced', 'flow-statement', 'fx-delivery', 'gateway-recon', 'position-bank-accounts', 'position-gateway-raw-in',
-    'position-gateway-raw-out', 'position-payment-full', 'position-transfer-orders', 'refund-order',
-    'transfer-order', 'vcc-channel', 'vcc-dispute', 'vcc-fee-fx', 'vcc-recharge-refund', 'vcc-removed-pending', 'vcc-system-op'
+    'bank-statement-input', 'doc-recon-unbalanced', 'flow-statement', 'fx-delivery', 'gateway-recon', 'position-bank-accounts',
+    'refund-order', 'transfer-order', 'vcc-channel', 'vcc-dispute', 'vcc-fee-fx', 'vcc-recharge-refund', 'vcc-removed-pending', 'vcc-system-op'
   ]);
   for (const id of ids) {
     const resource = TEMPLATE_RESOURCES.find((item) => item.id === id);
@@ -83,48 +91,47 @@ test('输入原表结构规格：已接入的资源可替换；平盘 5 张为�
     assert.equal(spec.sheets[0].name, null, id);
     assert.deepEqual(spec.sheets[0].builtinHeaders(), [...SOURCE_DEFINITIONS[spec.moduleKey].headers], id);
     // 清结算银行账户表另需「银行/通道简称」：设置 → 账户管理按它筛选渠道（平盘自身读取的必用列不变）。
-    const extra = id === 'position-bank-accounts' ? ['银行/通道简称'] : [];
-    assert.deepEqual(spec.sheets[0].required(), [...SOURCE_REQUIRED_FIELDS[spec.moduleKey], ...extra], id);
+    assert.deepEqual(spec.sheets[0].required(), [...SOURCE_REQUIRED_FIELDS[spec.moduleKey], '银行/通道简称'], id);
   }
 });
 
 test('只改非必用列名：预检提示结构变化，启用后当前结构为新表头，恢复默认回到内置', async (t) => {
   const env = setup(t);
-  const builtin = await env.service.currentInputStructure('position-gateway-raw-in');
-  assert.deepEqual(builtin, { status: 'builtin', versionId: 'v1', label: 'V1', headers: [...INBOUND] });
+  const builtin = await env.service.currentInputStructure(ACCOUNTS);
+  assert.deepEqual(builtin, { status: 'builtin', versionId: 'v1', label: 'V1', headers: [...BUILTIN] });
 
-  const file = env.write('网关原始入账订单-新结构.xlsx', [{ name: '账单明细', headers: RENAMED }]);
-  const prepared = await prepare(env.service, 'position-gateway-raw-in', file);
+  const file = env.write('清结算银行账户表-新结构.xlsx', [{ name: '账户', headers: RENAMED }]);
+  const prepared = await prepare(env.service, ACCOUNTS, file);
   assert.equal(prepared.verdict, 'warn');
   assert.deepEqual(checksOf(prepared), [
     ['文件格式', 'pass'], ['Sheet 结构', 'pass'], ['表头', 'pass'], ['必用列', 'pass'],
     ['结构变化', 'warn'], ['与当前版本', 'info']
   ]);
-  assert.match(prepared.checks.find((check) => check.label === '结构变化').detail, /增加 fileId；删除 fieldId/);
+  assert.match(prepared.checks.find((check) => check.label === '结构变化').detail, /增加 IBANCode；删除 IBanCode/);
   assert.equal(prepared.checks.find((check) => check.label === '与当前版本').detail, '增加 1 列 · 删除 1 列');
-  assert.deepEqual(checksOf(prepared, 'usage'), [['平盘对账数据处理', 'pass']]);
-  assert.deepEqual(prepared.diff, { added: ['fileId'], removed: ['fieldId'] });
+  assert.deepEqual(checksOf(prepared, 'usage'), [['平盘对账数据处理', 'pass'], ['账户管理', 'pass']]);
+  assert.deepEqual(prepared.diff, { added: ['IBANCode'], removed: ['IBanCode'] });
 
   const committed = await env.service.commitImport({ importToken: prepared.importToken, enable: true });
   assert.equal(committed.status, 'success', committed.message);
-  const current = await env.service.currentInputStructure('position-gateway-raw-in');
+  const current = await env.service.currentInputStructure(ACCOUNTS);
   assert.deepEqual(current, { status: 'user', versionId: 'v2', label: 'V2', headers: RENAMED });
   assert.ok(env.logs.some((entry) => /使用用户版本 V2（导入识别结构）/.test(entry.message)));
 
-  const restored = await env.service.setCurrentVersion({ resourceId: 'position-gateway-raw-in', versionId: 'v1' });
+  const restored = await env.service.setCurrentVersion({ resourceId: ACCOUNTS, versionId: 'v1' });
   assert.equal(restored.status, 'success');
-  assert.equal((await env.service.currentInputStructure('position-gateway-raw-in')).status, 'builtin');
+  assert.equal((await env.service.currentInputStructure(ACCOUNTS)).status, 'builtin');
 });
 
 test('缺少必用列、空列或重复列名时预检不通过', async (t) => {
   const env = setup(t);
   const cases = [
-    ['缺必用列.xlsx', INBOUND.filter((header) => header !== 'currency'), ['必用列', 'fail'], /缺少 currency/],
-    ['空列.xlsx', [...INBOUND.slice(0, 3), '', ...INBOUND.slice(3)], ['表头', 'fail'], /第 4 列表头为空/],
-    ['重复列.xlsx', [...INBOUND, 'bizId'], ['表头', 'fail'], /列名重复：bizId/]
+    ['缺必用列.xlsx', BUILTIN.filter((header) => header !== '币种'), ['必用列', 'fail'], /缺少 币种/],
+    ['空列.xlsx', [...BUILTIN.slice(0, 3), '', ...BUILTIN.slice(3)], ['表头', 'fail'], /第 4 列表头为空/],
+    ['重复列.xlsx', [...BUILTIN, '主体'], ['表头', 'fail'], /列名重复：主体/]
   ];
   for (const [name, headers, expected, detail] of cases) {
-    const prepared = await prepare(env.service, 'position-gateway-raw-in', env.write(name, [{ name: 'S', headers }]));
+    const prepared = await prepare(env.service, ACCOUNTS, env.write(name, [{ name: 'S', headers }]));
     assert.equal(prepared.verdict, 'fail', name);
     const check = prepared.checks.find((item) => item.label === expected[0] && item.status === expected[1]);
     assert.ok(check, `${name}：${JSON.stringify(prepared.checks)}`);
@@ -135,18 +142,18 @@ test('缺少必用列、空列或重复列名时预检不通过', async (t) => {
 // v3.2.22 B60：表头控制字符只对 VCC 原表拒绝；其他输入原表（网关表头含换行很常见）照常通过表头检查
 test('非 VCC 输入原表的表头含换行时表头检查照常通过', async (t) => {
   const env = setup(t);
-  const headers = [...INBOUND, '备注\n说明'];
-  const prepared = await prepare(env.service, 'position-gateway-raw-in', env.write('换行表头.xlsx', [{ name: 'S', headers }]));
+  const headers = [...BUILTIN, '附注\n说明'];
+  const prepared = await prepare(env.service, ACCOUNTS, env.write('换行表头.xlsx', [{ name: 'S', headers }]));
   assert.deepEqual(prepared.checks.find((item) => item.label === '表头'), { group: 'file', label: '表头', status: 'pass', detail: `${headers.length} 列` });
 });
 
 test('多工作表与表头下的数据行给出提示；只读取第 1 个工作表', async (t) => {
   const env = setup(t);
   const file = env.write('带数据.xlsx', [
-    { name: '账单明细', headers: RENAMED, rows: [RENAMED.map(() => 'x')] },
+    { name: '账户', headers: RENAMED, rows: [RENAMED.map(() => 'x')] },
     { name: '说明', headers: ['备注'] }
   ]);
-  const prepared = await prepare(env.service, 'position-gateway-raw-in', file);
+  const prepared = await prepare(env.service, ACCOUNTS, file);
   assert.equal(prepared.verdict, 'warn');
   assert.equal(prepared.checks.find((check) => check.label === 'Sheet 结构').status, 'warn');
   assert.match(prepared.checks.find((check) => check.label === '数据行').detail, /表头以下有 1 行内容/);
@@ -154,42 +161,38 @@ test('多工作表与表头下的数据行给出提示；只读取第 1 个工�
 
 test('同组来源表结构相同时：导入预检与启用都拒绝，避免导入时无法区分', async (t) => {
   const env = setup(t);
-  const shared = [
-    ...SOURCE_REQUIRED_FIELDS[SOURCE_TYPES.GATEWAY_INBOUND],
-    ...SOURCE_REQUIRED_FIELDS[SOURCE_TYPES.GATEWAY_OUTBOUND]
-  ];
-  const file = env.write('共用结构.xlsx', [{ name: 'S', headers: shared }]);
+  const file = env.write('共用结构.xlsx', [{ name: 'S', headers: GROUP_SHARED }]);
 
-  // 入账先保存（出账仍为内置，不冲突），出账再导入并启用同一结构。
-  const inbound = await prepare(env.service, 'position-gateway-raw-in', file);
-  assert.notEqual(inbound.verdict, 'fail', JSON.stringify(inbound.checks));
-  assert.equal((await env.service.commitImport({ importToken: inbound.importToken, enable: false })).status, 'success');
-  const outbound = await prepare(env.service, 'position-gateway-raw-out', file);
-  assert.notEqual(outbound.verdict, 'fail', JSON.stringify(outbound.checks));
-  assert.equal((await env.service.commitImport({ importToken: outbound.importToken, enable: true })).status, 'success');
+  // 调拨订单先保存（退款订单仍为内置，不冲突），退款订单再导入并启用同一结构。
+  const transfer = await prepare(env.service, 'transfer-order', file);
+  assert.notEqual(transfer.verdict, 'fail', JSON.stringify(transfer.checks));
+  assert.equal((await env.service.commitImport({ importToken: transfer.importToken, enable: false })).status, 'success');
+  const refund = await prepare(env.service, 'refund-order', file);
+  assert.notEqual(refund.verdict, 'fail', JSON.stringify(refund.checks));
+  assert.equal((await env.service.commitImport({ importToken: refund.importToken, enable: true })).status, 'success');
 
-  const again = await prepare(env.service, 'position-gateway-raw-in', env.write('共用结构-2.xlsx', [{ name: 'T', headers: shared }]));
+  const again = await prepare(env.service, 'transfer-order', env.write('共用结构-2.xlsx', [{ name: 'T', headers: GROUP_SHARED }]));
   assert.equal(again.verdict, 'fail');
-  assert.match(again.checks.find((check) => check.label === '识别冲突').detail, /与「中台网关原始出账订单」当前结构相同/);
+  assert.match(again.checks.find((check) => check.label === '识别冲突').detail, /与「中台退款订单」当前结构相同/);
 
-  const enabled = await env.service.setCurrentVersion({ resourceId: 'position-gateway-raw-in', versionId: 'v2' });
+  const enabled = await env.service.setCurrentVersion({ resourceId: 'transfer-order', versionId: 'v2' });
   assert.equal(enabled.status, 'failed');
-  assert.match(enabled.message, /V2 不能启用：与「中台网关原始出账订单」当前结构相同/);
+  assert.match(enabled.message, /V2 不能启用：与「中台退款订单」当前结构相同/);
 });
 
 test('当前用户版本文件被改动时当前结构不可用，并提示到设置处理', async (t) => {
   const env = setup(t);
-  const prepared = await prepare(env.service, 'position-gateway-raw-in', env.write('新结构.xlsx', [{ name: 'S', headers: RENAMED }]));
+  const prepared = await prepare(env.service, ACCOUNTS, env.write('新结构.xlsx', [{ name: 'S', headers: RENAMED }]));
   assert.equal((await env.service.commitImport({ importToken: prepared.importToken, enable: true })).status, 'success');
-  const versionFile = env.versionFile('position-gateway-raw-in', 'v2');
+  const versionFile = env.versionFile(ACCOUNTS, 'v2');
   const bytes = fs.readFileSync(versionFile);
   bytes[bytes.length - 1] ^= 0xff;
   fs.writeFileSync(versionFile, bytes);
 
-  const current = await env.service.currentInputStructure('position-gateway-raw-in');
+  const current = await env.service.currentInputStructure(ACCOUNTS);
   assert.equal(current.status, 'unavailable');
   assert.equal(current.label, 'V2');
-  assert.match(current.message, /模板「中台网关原始入账订单」当前版本 V2 不可用：版本文件已被修改（SHA-256 不一致）。请在 设置 → 模板文件 恢复默认或重新导入/);
+  assert.match(current.message, /模板「清结算银行账户表」当前版本 V2 不可用：版本文件已被修改（SHA-256 不一致）。请在 设置 → 模板文件 恢复默认或重新导入/);
 });
 
 // 把模板文件中某个表头单元格替换为指定 XML（富文本、布尔等 SheetJS 写不出的表示）。
@@ -210,41 +213,37 @@ async function patchHeaderCell(filePath, cellRef, cellXml) {
 test('表头为富文本或布尔时，导入读出的列名与模板不同：预检按导入读取口径拒绝', async (t) => {
   const env = setup(t);
   const richText = await patchHeaderCell(
-    env.write('富文本表头.xlsx', [{ name: '账单明细', headers: RENAMED }]),
+    env.write('富文本表头.xlsx', [{ name: '账户', headers: RENAMED }]),
     'T1',
-    '<c r="T1" t="inlineStr"><is><r><t>file</t></r><r><rPr><b/></rPr><t>Id</t></r></is></c>'
+    '<c r="T1" t="inlineStr"><is><r><t>IBAN</t></r><r><rPr><b/></rPr><t>Code</t></r></is></c>'
   );
-  const rich = await prepare(env.service, 'position-gateway-raw-in', richText);
+  const rich = await prepare(env.service, ACCOUNTS, richText);
   assert.equal(rich.verdict, 'fail');
-  assert.match(rich.checks.find((check) => check.label === '表头读取').detail, /第 20 列「fileId」导入时读作「Id」/);
+  assert.match(rich.checks.find((check) => check.label === '表头读取').detail, /第 20 列「IBANCode」导入时读作「Code」/);
 
   const booleanHeader = await patchHeaderCell(
-    env.write('布尔表头.xlsx', [{ name: '账单明细', headers: RENAMED }]),
-    'AP1',
-    '<c r="AP1" t="b"><v>1</v></c>'
+    env.write('布尔表头.xlsx', [{ name: '账户', headers: RENAMED }]),
+    'AO1',
+    '<c r="AO1" t="b"><v>1</v></c>'
   );
-  const bool = await prepare(env.service, 'position-gateway-raw-in', booleanHeader);
+  const bool = await prepare(env.service, ACCOUNTS, booleanHeader);
   assert.equal(bool.verdict, 'fail');
-  assert.match(bool.checks.find((check) => check.label === '表头读取').detail, /第 42 列「true」导入时读作「1」/i);
+  assert.match(bool.checks.find((check) => check.label === '表头读取').detail, /第 41 列「true」导入时读作「1」/i);
 });
 
 test('两份预检都通过后依次“导入并启用”：提交时复核同组结构，第二份被拒且当前版本不变', async (t) => {
   const env = setup(t);
-  const shared = [
-    ...SOURCE_REQUIRED_FIELDS[SOURCE_TYPES.GATEWAY_INBOUND],
-    ...SOURCE_REQUIRED_FIELDS[SOURCE_TYPES.GATEWAY_OUTBOUND]
-  ];
-  const inbound = await prepare(env.service, 'position-gateway-raw-in', env.write('入账.xlsx', [{ name: 'S', headers: shared }]));
-  const outbound = await prepare(env.service, 'position-gateway-raw-out', env.write('出账.xlsx', [{ name: 'S', headers: shared }]));
-  assert.notEqual(inbound.verdict, 'fail');
-  assert.notEqual(outbound.verdict, 'fail');
+  const transfer = await prepare(env.service, 'transfer-order', env.write('调拨.xlsx', [{ name: 'S', headers: GROUP_SHARED }]));
+  const refund = await prepare(env.service, 'refund-order', env.write('退款.xlsx', [{ name: 'S', headers: GROUP_SHARED }]));
+  assert.notEqual(transfer.verdict, 'fail');
+  assert.notEqual(refund.verdict, 'fail');
 
-  assert.equal((await env.service.commitImport({ importToken: inbound.importToken, enable: true })).status, 'success');
-  const second = await env.service.commitImport({ importToken: outbound.importToken, enable: true });
+  assert.equal((await env.service.commitImport({ importToken: transfer.importToken, enable: true })).status, 'success');
+  const second = await env.service.commitImport({ importToken: refund.importToken, enable: true });
   assert.equal(second.status, 'failed');
-  assert.match(second.message, /与「中台网关原始入账订单」当前结构相同/);
-  assert.equal((await env.service.currentInputStructure('position-gateway-raw-out')).status, 'builtin');
-  const { resource } = await env.service.get('position-gateway-raw-out');
+  assert.match(second.message, /与「中台调拨订单」当前结构相同/);
+  assert.equal((await env.service.currentInputStructure('refund-order')).status, 'builtin');
+  const { resource } = await env.service.get('refund-order');
   assert.deepEqual(resource.versions.map((version) => version.id), ['v1'], '被拒的提交不留下版本文件与记录');
 });
 

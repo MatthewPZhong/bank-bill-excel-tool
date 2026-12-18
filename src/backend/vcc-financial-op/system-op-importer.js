@@ -22,6 +22,7 @@ const { createSourceProjection } = require('./source-structure');
 const {
   normalizeYearMonth,
   monthOfDate,
+  monthReadingsOfDate,
   normalizeIncomingVccCurrency
 } = require('./row-mapper');
 const {
@@ -410,7 +411,8 @@ function buildSubjectSnapshot({
   normalizedMonth,
   sourceFile,
   sheetName,
-  headerRow
+  headerRow,
+  zeroFillBlockers = []
 }) {
   const byCurrency = new Map();
   for (const row of rows) {
@@ -423,21 +425,25 @@ function buildSubjectSnapshot({
     }
     byCurrency.set(row.currency, row);
   }
-  const missingCurrencies = SUPPORTED_CURRENCIES.filter((currency) => !byCurrency.has(currency));
-  if (missingCurrencies.length > 0) {
+  // 主体的币种会随业务逐步增加：文件里没有的币种按 0 计入，并在原表证据里记下补了哪些（v3.2.32）。
+  // 主体一行都没有时不会走到这里，仍按缺少系统财务OP 拦下。
+  const zeroFilledCurrencies = SUPPORTED_CURRENCIES.filter((currency) => !byCurrency.has(currency));
+  // 只有文件里确实没有这个币种的行才补 0：该主体有日期在本月以外、日期认不出的行，且币种正是要补的（或认不出币种），
+  // 可能是本月的行被日期解析挡在外面，补 0 会把真实余额记成 0。这种情况整主体拦下，与补零前一样。
+  const blocker = zeroFilledCurrencies.length === 0 ? null : zeroFillBlockers.find((entry) => (
+    entry.currency === null || zeroFilledCurrencies.includes(entry.currency)
+  ));
+  if (blocker) {
     throw systemRowError(
-      `${sourceFile}：主体 ${subject} 在 ${normalizedMonth} 缺少系统财务OP币种：${missingCurrencies.join('、')}`,
-      {
-        sourceRow: rows.length > 0 ? Math.min(...rows.map((row) => row.sourceRow)) : null,
-        fieldName: SYSTEM_OP_DEFINITION.currencyHeader,
-        sheetName
-      }
+      `${sheetName} 第 ${blocker.sourceRow} 行：主体 ${subject} 本账期没有 ${blocker.currency || zeroFilledCurrencies.join('、')} 行，`
+        + `而这一行${blocker.reason}${blocker.currency ? `、币种为 ${blocker.currency}` : '、币种无法识别'}，无法确认是缺行还是账单日期有误，不能按 0 补齐；请核对账单日期后重新导入`,
+      { sourceRow: blocker.sourceRow, fieldName: SYSTEM_OP_DEFINITION.monthHeader, sheetName }
     );
   }
 
   const balances = Object.fromEntries(SUPPORTED_CURRENCIES.map((currency) => [
     currency,
-    byCurrency.get(currency).balance
+    byCurrency.has(currency) ? byCurrency.get(currency).balance : '0'
   ]));
   const rawPayload = {
     displayHeaders: SYSTEM_OP_HEADERS,
@@ -449,7 +455,9 @@ function buildSubjectSnapshot({
       displayValues: row.displayValues,
       rawValues: row.rawValues,
       balanceEvidence: row.balanceEvidence
-    }))
+    })),
+    // 九币种齐全时不加这个键，入库内容与以前一个字节都不差。
+    ...(zeroFilledCurrencies.length > 0 ? { zeroFilledCurrencies } : {})
   };
   const balancesJson = JSON.stringify(balances);
   const rawJson = JSON.stringify(rawPayload);
@@ -578,6 +586,21 @@ function readSystemOpSnapshotCandidates(filePath, targetMonth, preferredSheetNam
     displayMatrix, rawMatrix, balanceLexicalTokens, header });
 }
 
+// 一行的账单日期属于哪个月（v3.2.32 release 审查）。单元格是数值（Excel 日期序列值；1904 日期系统在读取时已拒绝）时
+//   以实际日期为准：显示文字只是单元格格式，`mm/dd/yyyy` 显示的 `06/11/2026` 按默认读法会读成 11 月 6 日，
+//   以前先按显示文字取月份，同一张 Sheet 里 6 月与 11 月的行会互换账期，补零放宽后错月的余额会直接被采用。
+//   显示文字按“月/日”“日/月”两种读法都对不上实际日期的月份时，格式与值说不清，返回 month: null 与两边的月份，
+//   由调用方按账期无法确定拒绝，不猜。单元格是文本时与以前相同：按显示文字，认不出再按原值。
+function systemRowMonth(displayDate, rawDate) {
+  const displayMonth = monthOfDate(displayDate);
+  const rawMonth = typeof rawDate === 'number' && Number.isFinite(rawDate) ? monthOfDate(rawDate) : null;
+  if (!rawMonth) return { month: displayMonth || monthOfDate(rawDate) };
+  if (!displayMonth || displayMonth === rawMonth || monthReadingsOfDate(displayDate).includes(rawMonth)) {
+    return { month: rawMonth };
+  }
+  return { month: null, displayMonth, rawMonth };
+}
+
 function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetName,
   displayMatrix, rawMatrix, balanceLexicalTokens, header, physicalFileId = sourceFile, sheetIndex = 0 }) {
   const rowsBySubject = new Map();
@@ -627,6 +650,22 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
     auditRowsBySubject.get(subject).push(auditRow);
     return { rawCurrency, currencyNormalization, auditRow };
   };
+  // 日期在本月以外或认不出的行：按主体记下币种，补零时用来确认这个币种是真的缺行（v3.2.32）。
+  const zeroFillBlockers = new Map();
+  const blockZeroFill = (subject, sourceRow, displayValues, reason) => {
+    if (!subject) return;
+    let currency = null;
+    try {
+      currency = normalizeIncomingVccCurrency(
+        rowField(displayValues, SYSTEM_OP_DEFINITION.currencyHeader),
+        SYSTEM_OP_DEFINITION.currencyHeader
+      ).businessCurrency;
+    } catch (_error) {
+      currency = null;
+    }
+    if (!zeroFillBlockers.has(subject)) zeroFillBlockers.set(subject, []);
+    zeroFillBlockers.get(subject).push({ currency, sourceRow, reason });
+  };
   const rememberExtraColumnError = (sourceRow, extraColumn, subject = '') => {
     if (extraColumn < 0) return;
     const columnNumber = SYSTEM_OP_HEADERS.length + extraColumn + 1;
@@ -656,7 +695,7 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
     ));
     const displayDate = rowField(displayValues, SYSTEM_OP_DEFINITION.monthHeader);
     const rawDate = rowField(rawValues, SYSTEM_OP_DEFINITION.monthHeader);
-    const rowMonth = monthOfDate(displayDate) || monthOfDate(rawDate);
+    const { month: rowMonth, displayMonth, rawMonth } = systemRowMonth(displayDate, rawDate);
     if (extraColumn >= 0) {
       const subject = text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader));
       if (rowMonth === normalizedMonth && subject) {
@@ -664,7 +703,10 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
         rememberAuditRow(subject, sourceRow, displayValues, rawValues);
         rememberExtraColumnError(sourceRow, extraColumn, subject);
       } else {
+        // 异常照旧记一条不挂主体；能认出主体时，这一行仍可能是该主体本月的行，不能据此补零。
         rememberExtraColumnError(sourceRow, extraColumn);
+        blockZeroFill(subject, sourceRow, displayValues,
+          rowMonth ? `账单日期属于 ${rowMonth}` : '账单日期无法解析');
       }
       continue;
     }
@@ -672,12 +714,19 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
       const subject = text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader));
       if (subject) rememberAuditRow(subject, sourceRow, displayValues, rawValues);
       rememberError(systemRowError(
-        `${sheetName} 第 ${sourceRow} 行“账单日期”无法解析为有效日期`,
+        rawMonth
+          ? `${sheetName} 第 ${sourceRow} 行“账单日期”显示为“${text(displayDate)}”（${displayMonth}），`
+            + `单元格实际日期属于 ${rawMonth}，无法确定账期；请把该列改为常规的日期格式后重新导入`
+          : `${sheetName} 第 ${sourceRow} 行“账单日期”无法解析为有效日期`,
         { sourceRow, fieldName: SYSTEM_OP_DEFINITION.monthHeader, sheetName }
       ), subject);
       continue;
     }
-    if (rowMonth !== normalizedMonth) continue;
+    if (rowMonth !== normalizedMonth) {
+      blockZeroFill(text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader)), sourceRow, displayValues,
+        `账单日期“${text(displayDate) || text(rawDate)}”属于 ${rowMonth}`);
+      continue;
+    }
     targetMonthRows += 1;
 
     const subject = text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader));
@@ -766,7 +815,9 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
   for (const [subject, rows] of rowsBySubject) {
     if (invalidSubjects.has(subject)) continue;
     try {
-      snapshots.push(buildSubjectSnapshot({ ...snapshotContext, subject, rows }));
+      snapshots.push(buildSubjectSnapshot({
+        ...snapshotContext, subject, rows, zeroFillBlockers: zeroFillBlockers.get(subject) || []
+      }));
     } catch (error) {
       error.subject = subject;
       error.validationUnitKey = `${sourceFile}\u0000${subject}`;
@@ -981,7 +1032,26 @@ function addSystemValidationAnomaly(db, recordId, file, error) {
   });
 }
 
+const CURRENCY_SPLIT_REASON = '同批文件对同一主体给出的币种不同，已过滤该主体快照';
+const CURRENCY_SPLIT_AND_BALANCE_REASON = '同批文件对同一主体给出的币种不同，且与已入库的系统财务OP余额不一致，已过滤该主体快照';
+
+// 冲突的两类证据可以同时成立（v3.2.32 release 审查）：同批拆成两份给出不同币种，同时补零后的余额又与已入库的快照不同。
+//   两类都要留在审计里，不能只记余额不一致而丢了“拆成两份”。
+function conflictFields(item) {
+  const currencySplit = item.currencySplit === true;
+  const balanceMismatch = !currencySplit || item.balanceMismatch === true;
+  return [...(currencySplit ? ['币种'] : []), ...(balanceMismatch ? ['财务余额'] : [])];
+}
+
+function conflictReason(item, fallback) {
+  if (item.currencySplit !== true) return fallback;
+  return item.balanceMismatch === true ? CURRENCY_SPLIT_AND_BALANCE_REASON : CURRENCY_SPLIT_REASON;
+}
+
 function addSystemConflictAnomaly(db, recordId, item) {
+  const currencySplit = item.currencySplit === true;
+  const fields = conflictFields(item);
+  const split = `同批文件对同一主体给出的币种不同（本文件：${providedCurrencies(item.snapshot).join('、')}）`;
   return repository.addImportAnomaly(db, recordId, {
     importSourceId: item.snapshot.importSourceId,
     category: 'idempotent_conflict',
@@ -989,11 +1059,50 @@ function addSystemConflictAnomaly(db, recordId, item) {
     sourceFile: item.snapshot.sourceFile,
     sheetName: item.snapshot.sheetName,
     sourceRow: item.snapshot.sourceRow,
-    abnormalFields: ['财务余额'],
-    description: '同一账期和主体的系统财务OP余额不一致',
+    abnormalFields: fields,
+    description: !currencySplit
+      ? '同一账期和主体的系统财务OP余额不一致'
+      : (item.balanceMismatch === true
+        ? `${split}，缺的币种按 0 计入后与已入库的系统财务OP余额也不一致，无法确定以哪份为准`
+        : `${split}，缺的币种按 0 计入后余额相同，无法确定以哪份为准`),
     incomingContentHash: item.snapshot.contentHash,
     existingContentHash: item.existing ? item.existing.content_hash : null,
-    diffFields: ['财务余额']
+    diffFields: fields
+  });
+}
+
+// 同批比对用：余额哈希相同之外，文件里实际给出的币种也要相同。补零后两份只给 USD=0、EUR=0 的快照哈希一样，
+// 但它们是同一主体被拆在两处，按冲突拦下；跨批重导仍只比哈希，补零与明写 0 等价（v3.2.32）。
+function zeroFilledOf(snapshot) {
+  try { return [].concat(JSON.parse(snapshot.rawJson || '{}').zeroFilledCurrencies || []); } catch (_error) { return []; }
+}
+
+function batchSnapshotIdentity(snapshot) {
+  return `${snapshot.contentHash}\u0000${zeroFilledOf(snapshot).join(',')}`;
+}
+
+function providedCurrencies(snapshot) {
+  const filled = new Set(zeroFilledOf(snapshot));
+  return SUPPORTED_CURRENCIES.filter((currency) => !filled.has(currency));
+}
+
+// 同批另有一份余额哈希相同、给出币种不同的快照：同一主体被拆在两处，不是余额不一致。
+function isCurrencySplit(snapshot, batchSnapshots) {
+  const identity = batchSnapshotIdentity(snapshot);
+  return batchSnapshots.some((other) => (
+    other !== snapshot && other.contentHash === snapshot.contentHash && batchSnapshotIdentity(other) !== identity
+  ));
+}
+
+// 冲突记录的对比对象：币种拆分找同哈希、币种不同的那份；余额不一致找哈希不同的那份。
+function comparisonPeer(attempts, current) {
+  const snapshot = current.item.snapshot;
+  return attempts.find((candidate) => {
+    const other = candidate.item.snapshot;
+    if (candidate.attemptId === current.attemptId || other.subject !== snapshot.subject) return false;
+    return current.item.currencySplit
+      ? other.contentHash === snapshot.contentHash && batchSnapshotIdentity(other) !== batchSnapshotIdentity(snapshot)
+      : other.contentHash !== snapshot.contentHash;
   });
 }
 
@@ -1159,20 +1268,26 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
       const existing = db.prepare(`
         SELECT * FROM vcc_fin_op_system_snapshots WHERE target_month = ? AND subject = ?
       `).get(normalizedMonth, subject);
-      const hashes = new Set(subjectSnapshots.map((snapshot) => snapshot.contentHash));
+      const identities = new Set(subjectSnapshots.map(batchSnapshotIdentity));
       if (existing) {
         for (const snapshot of subjectSnapshots) {
-          if (snapshot.contentHash === existing.content_hash) {
+          // 与已有快照余额相同时，同批若有一份给出的币种不同，照样是拆分，按冲突拦下（v3.2.32）。
+          //   余额与已有快照不同的同时也是拆分时，两类证据都记下，拆开的两份照样互相关联（v3.2.32 release 审查）。
+          const balanceMismatch = snapshot.contentHash !== existing.content_hash;
+          const currencySplit = isCurrencySplit(snapshot, subjectSnapshots);
+          if (!balanceMismatch && !currencySplit) {
             classified.push({ snapshot, disposition: 'idempotent_skip', existing });
           } else {
-            classified.push({ snapshot, disposition: 'idempotent_conflict', existing });
+            classified.push({ snapshot, disposition: 'idempotent_conflict', existing, currencySplit, balanceMismatch });
           }
         }
         continue;
       }
-      if (hashes.size > 1) {
+      if (identities.size > 1) {
         for (const snapshot of subjectSnapshots) {
-          classified.push({ snapshot, disposition: 'idempotent_conflict', existing });
+          classified.push({
+            snapshot, disposition: 'idempotent_conflict', existing, currencySplit: isCurrencySplit(snapshot, subjectSnapshots)
+          });
         }
         continue;
       }
@@ -1217,7 +1332,7 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
           disposition,
           item.existing && item.existing.id,
           disposition === 'idempotent_conflict'
-            ? '同一账期和主体的系统财务OP余额不一致'
+            ? conflictReason(item, '同一账期和主体的系统财务OP余额不一致')
             : (disposition === 'idempotent_skip'
               ? '同账期同主体同内容，幂等跳过'
               : '同批存在冲突或该账期已归档，未写入快照')
@@ -1230,12 +1345,8 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
         WHERE id = ?
       `);
       for (const current of insertedAttempts) {
-        if (current.disposition !== 'idempotent_conflict' || current.item.existing) continue;
-        const peer = insertedAttempts.find((candidate) => (
-          candidate.attemptId !== current.attemptId
-          && candidate.item.snapshot.subject === current.item.snapshot.subject
-          && candidate.item.snapshot.contentHash !== current.item.snapshot.contentHash
-        ));
+        if (current.disposition !== 'idempotent_conflict' || (current.item.existing && !current.item.currencySplit)) continue;
+        const peer = comparisonPeer(insertedAttempts, current);
         if (peer) linkComparison.run(peer.attemptId, current.attemptId);
       }
       const message = `${normalizedMonth} 系统财务OP已归档，禁止新增快照`;
@@ -1310,7 +1421,7 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
           item.snapshot,
           'idempotent_conflict',
           item.existing && item.existing.id,
-          '同一账期和主体的系统财务OP余额不一致，已过滤该主体快照'
+          conflictReason(item, '同一账期和主体的系统财务OP余额不一致，已过滤该主体快照')
         );
         insertedAttempts.push({ attemptId, item });
         addSystemConflictAnomaly(db, recordId, item);
@@ -1335,12 +1446,8 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
       WHERE id = ?
     `);
     for (const current of insertedAttempts) {
-      if (current.item.existing) continue;
-      const peer = insertedAttempts.find((candidate) => (
-        candidate.attemptId !== current.attemptId
-        && candidate.item.snapshot.subject === current.item.snapshot.subject
-        && candidate.item.snapshot.contentHash !== current.item.snapshot.contentHash
-      ));
+      if (current.item.existing && !current.item.currencySplit) continue;
+      const peer = comparisonPeer(insertedAttempts, current);
       if (peer) linkComparison.run(peer.attemptId, current.attemptId);
     }
     for (const { file, error } of validationErrors) {

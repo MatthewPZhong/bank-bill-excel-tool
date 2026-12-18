@@ -191,7 +191,9 @@ async function writeRechargeWorkbook(filePath, rows) {
 }
 
 function writeSystemOpWorkbook(filePath, options = {}) {
-  const rows = SUPPORTED_CURRENCIES.map((currency, index) => {
+  const currencies = options.currencies || SUPPORTED_CURRENCIES;
+  const rows = currencies.map((currency) => {
+    const index = SUPPORTED_CURRENCIES.indexOf(currency);
     const values = {
       账单日期: '2026-06-30',
       主体: 'PPHK',
@@ -1222,4 +1224,99 @@ test('二次确认后的覆盖范围变化必须在写文件前失败', async (t
     (error) => error.code === 'export-preview-state-changed'
   );
   assert.equal(fs.existsSync(outputPath), false);
+});
+
+async function bindSystemSnapshotFromFile(db, dir, sourcePath, batchId) {
+  const [snapshot] = readSystemOpSnapshots(sourcePath, '2026-06');
+  const hashed = await hashSourceFile(sourcePath);
+  const archiveBlobPath = path.join(dir, hashed.sha256);
+  fs.copyFileSync(sourcePath, archiveBlobPath);
+  repository.createImportBatch(db, { id: batchId, targetMonth: '2026-06', fileCount: 1 });
+  const recordId = repository.createImportRecord(db, {
+    batchId, targetMonth: '2026-06', sourceType: SOURCE_TYPES.SYSTEM_OP, sourceFiles: [path.basename(sourcePath)]
+  });
+  const sourceId = repository.createImportSource(db, recordId, {
+    sourceOrdinal: 1, fileName: path.basename(sourcePath), sha256: hashed.sha256, sizeBytes: hashed.sizeBytes
+  });
+  db.prepare(`
+    INSERT INTO vcc_fin_op_system_snapshots (
+      target_month, subject, balances_json, content_hash, import_source_id,
+      source_file, sheet_name, source_row, raw_json, import_record_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(snapshot.targetMonth, snapshot.subject, snapshot.balancesJson, snapshot.contentHash, sourceId,
+    snapshot.sourceFile, snapshot.sheetName, snapshot.sourceRow, snapshot.rawJson, recordId);
+  repository.finishImportRecord(db, recordId, { status: 'success', rawCount: 1, insertedCount: 1 });
+  repository.finishImportBatch(db, batchId, 'success');
+  return {
+    snapshot, sourceId,
+    archiveSources: [{ sourceId, filePath: archiveBlobPath, fileName: path.basename(sourcePath), ...hashed }]
+  };
+}
+
+test('SYSTEM_OP 按 0 补齐的主体：校验原表只导出文件里的行，校验表补齐九行；待存档 fallback 与 ready 存档两条路径一致', async (t) => {
+  const present = ['USD', 'EUR', 'HKD'];
+  const filled = SUPPORTED_CURRENCIES.filter((currency) => !present.includes(currency));
+  const cell = (sheet, row, header) => sheet.getCell(row, SYSTEM_OP_DEFINITION.indexes[header] + 1).value;
+  for (const archiveState of ['pending', 'ready']) {
+    const { db, dir } = openFixture(t);
+    const sourcePath = path.join(dir, `partial-${archiveState}.xlsx`);
+    writeSystemOpWorkbook(sourcePath, { currencies: present });
+    const { snapshot, sourceId, archiveSources } = await bindSystemSnapshotFromFile(db, dir, sourcePath, `zero-${archiveState}`);
+    assert.deepEqual(JSON.parse(snapshot.rawJson).zeroFilledCurrencies, filled);
+    if (archiveState === 'ready') {
+      db.prepare("UPDATE vcc_fin_op_import_sources SET archive_state = 'ready', archive_artifact_id = 802 WHERE id = ?").run(sourceId);
+    }
+    for (const [kind, expectedRows] of [[EXPORT_KINDS.RAW, present.length], [EXPORT_KINDS.CHECK, SUPPORTED_CURRENCIES.length]]) {
+      const preview = inspectDatasetExport(db, '2026-06', SOURCE_TYPES.SYSTEM_OP, kind);
+      assert.deepEqual([preview.totalRows, preview.exportableRows, preview.missingRows], [expectedRows, expectedRows, 0]);
+      const outputPath = path.join(dir, `partial-${archiveState}-${kind}.xlsx`);
+      const result = await writeDatasetWorkbook({
+        db, targetMonth: '2026-06', sourceType: SOURCE_TYPES.SYSTEM_OP, targetKind: kind, outputPath, archiveSources
+      });
+      assert.equal(result.dataCount, expectedRows);
+      const { sheet } = await readSheet(outputPath);
+      assert.equal(sheet.rowCount, expectedRows + 1);
+      const currencies = [];
+      for (let row = 2; row <= sheet.rowCount; row += 1) currencies.push(cell(sheet, row, '币种'));
+      assert.deepEqual(currencies, kind === EXPORT_KINDS.RAW ? present : [...present, ...filled]);
+      if (kind === EXPORT_KINDS.CHECK) {
+        const zeroRow = present.length + 2;
+        assert.deepEqual(
+          [cell(sheet, zeroRow, '账单日期'), cell(sheet, zeroRow, '主体'), cell(sheet, zeroRow, '业务部门'), String(cell(sheet, zeroRow, '财务余额'))],
+          [cell(sheet, 2, '账单日期'), 'PPHK', 'VCC', '0']
+        );
+        assert.ok([cell(sheet, zeroRow, 'OP发生额'), cell(sheet, zeroRow, '创建时间')].every((value) => value === null || value === ''));
+      }
+    }
+  }
+});
+
+test('SYSTEM_OP 补零标记被篡改时数据管理导出失败关闭', (t) => {
+  const tampered = [
+    ['补零币种的余额不是 0', (payload, balances) => { balances[payload.zeroFilledCurrencies[0]] = '5'; }, /按 0 补齐的 .* 财务余额不是 0/],
+    ['补零币种与文件行重复', (payload) => { payload.zeroFilledCurrencies[0] = payload.rows[0].normalizedCurrency; }, /九币种血缘不完整或重复/],
+    ['补零标记不是数组', (payload) => { payload.zeroFilledCurrencies = 'EUR'; }, /16 列原始行血缘不完整/],
+    ['补零加文件行不足九币种', (payload) => { payload.zeroFilledCurrencies.pop(); }, /16 列原始行血缘不完整/]
+  ];
+  for (const [label, mutate, expected] of tampered) {
+    const { db, dir } = openFixture(t);
+    const sourcePath = path.join(dir, 'tampered.xlsx');
+    writeSystemOpWorkbook(sourcePath, { currencies: ['USD'] });
+    const [snapshot] = readSystemOpSnapshots(sourcePath, '2026-06');
+    const payload = JSON.parse(snapshot.rawJson);
+    const balances = JSON.parse(snapshot.balancesJson);
+    mutate(payload, balances);
+    repository.createImportBatch(db, { id: 'tampered', targetMonth: '2026-06', fileCount: 1 });
+    const recordId = repository.createImportRecord(db, {
+      batchId: 'tampered', targetMonth: '2026-06', sourceType: SOURCE_TYPES.SYSTEM_OP, sourceFiles: ['tampered.xlsx']
+    });
+    db.prepare(`
+      INSERT INTO vcc_fin_op_system_snapshots (
+        target_month, subject, balances_json, content_hash, source_file, sheet_name, source_row, raw_json, import_record_id
+      ) VALUES ('2026-06', 'PPHK', ?, 'hash', 'tampered.xlsx', 'System', 2, ?, ?)
+    `).run(JSON.stringify(balances), JSON.stringify(payload), recordId);
+    for (const kind of [EXPORT_KINDS.RAW, EXPORT_KINDS.CHECK]) {
+      assert.throws(() => inspectDatasetExport(db, '2026-06', SOURCE_TYPES.SYSTEM_OP, kind), expected, label);
+    }
+  }
 });

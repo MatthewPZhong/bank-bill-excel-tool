@@ -2,7 +2,7 @@
 
 // 设置 → 模板文件：可替换模板的导入预检与兼容复核。
 // 每个契约直接调用对应模块写出时使用的校验函数，导入时的判定与运行时一致；
-// 另加只在预检时检查、但会影响输出或回读的约束（如平盘结果模板的多余表头）。
+// 另加只在预检时检查、但会影响输出或回读的约束（如打印区域写法）。
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -19,11 +19,6 @@ const {
   validateBankTemplateWorkbook,
   validateMailTemplateWorkbook
 } = require('../duplicate-inbound-match/excel-writer');
-const {
-  BANK_SHEET_NAME,
-  POSITION_BANK_HEADERS,
-  validateResultTemplateWorkbook
-} = require('./position-structures');
 const { BANK_STATEMENT_FIELDS } = require('../../constants/bank-statement-fields');
 const {
   canonicalHeaderMapping,
@@ -46,7 +41,9 @@ const MODULE_NAMES = new Map([
   // v3.2.26：平盘后端清空后移出存档范围，但其模板资源保留，用途说明仍显示模块名。
   ['position-reconciliation-process', '平盘对账数据处理'],
   // v3.2.30：业务OP校验不接存档中心，名称在此补充。
-  ['biz-op-check', '业务OP校验']
+  ['biz-op-check', '业务OP校验'],
+  // 设置里的使用方（与模板文件页 renderer/dialogs/template-files.js 的显示名一致），v3.2.32 前检查项显示为模块 id。
+  ['bank-account-management', '账户管理']
 ]);
 // 与 vcc-financial-op-writer buildPendingSheet 写入的表头一致（H、I 为间隔列）。
 const VCC_PENDING_HEADERS = Object.freeze([
@@ -206,7 +203,7 @@ function printAreaChecks(list, printAreas, sheetNames) {
   }
 }
 
-// 资金对账与平盘按工作表名称与顺序使用模板；图表工作表等非普通工作表不在 ExcelJS 的工作表列表中，
+// 资金对账按工作表名称与顺序使用模板；图表工作表等非普通工作表不在 ExcelJS 的工作表列表中，
 // 会让打印区域等按序号对应的定义落到错误的工作表上，不接受。
 function sheetKindCheck(list, workbook, rawSheetNames) {
   if (!rawSheetNames || rawSheetNames.length === workbook.worksheets.length) return true;
@@ -327,49 +324,6 @@ const bankStatementContract = {
     list.add('表头', 'pass', `前 ${BANK_STATEMENT_FIELDS.length} 列一致`);
     const extras = extraHeaders(sheet, BANK_STATEMENT_FIELDS.length);
     if (extras.length) list.add('多余表头', 'warn', `不会写入导出：${listText(extras)}`);
-  }
-};
-
-const positionContract = {
-  engine: 'exceljs',
-  check(workbook, list, context) {
-    if (!sheetKindCheck(list, workbook, context.rawSheetNames)) return;
-    let sheet;
-    try {
-      sheet = validateResultTemplateWorkbook(workbook);
-    } catch (error) {
-      list.add(error && error.code === 'position-template-sheet-missing' ? 'Sheet 结构' : '表头', 'fail', errorText(error));
-      return;
-    }
-    // 整本模板会随结果写出：只允许内置模板已有的 Sheet。
-    const allowed = new Set(context.builtinSheetNames || [BANK_SHEET_NAME]);
-    const unexpected = workbook.worksheets.map((item) => item.name).filter((name) => !allowed.has(name));
-    if (unexpected.length) list.add('Sheet 结构', 'fail', `多出 ${listText(unexpected)}，会被一并写入结果`);
-    else list.add('Sheet 结构', 'pass', `包含「${BANK_SHEET_NAME}」`);
-    // 结果回读要求列数与契约完全一致，多余表头会让导出的结果无法再导入。
-    const extras = extraHeaders(sheet, POSITION_BANK_HEADERS.length);
-    if (extras.length) list.add('表头', 'fail', `存在多余表头：${listText(extras)}；要求固定 ${POSITION_BANK_HEADERS.length} 列`);
-    else list.add('表头', 'pass', `${POSITION_BANK_HEADERS.length} 列一致`);
-    // 写出时只保留表头，第 2 行起的内容（如把旧结果当模板导入）会被清空，不进入结果。
-    let dataRows = 0;
-    sheet.eachRow((row, rowNumber) => {
-      if (rowNumber > 1 && row.values.some((value) => cellText(value).trim())) dataRows += 1;
-    });
-    if (dataRows) list.add('数据区', 'warn', `第 2 行起有 ${dataRows} 行内容，导出时清空，不会写入结果`);
-    // 筛选与打印区域在写出时随结果行数调整（只支持一个打印区域）；Excel 表（Table）的范围无法安全调整，不接受。
-    printAreaChecks(list, context.printAreas, [BANK_SHEET_NAME]);
-    const tables = typeof sheet.getTables === 'function' ? sheet.getTables() : [];
-    if (tables.length) {
-      const names = tables.map((table) => (table.table && table.table.name) || table.name).filter(Boolean);
-      list.add('Excel 表', 'fail', `含 ${tables.length} 个 Excel 表${names.length ? `（${listText(names)}）` : ''}，结果行数变化后范围无法调整，请在 Excel 中转换为普通区域后再导入`);
-    }
-    // 数据验证与条件格式按模板中的范围原样带入结果，不随结果行数调整（ExcelJS 读入后数据验证按单元格展开，只判断有无）。
-    const parts = [
-      Object.keys((sheet.dataValidations && sheet.dataValidations.model) || {}).length ? '数据验证' : '',
-      (sheet.conditionalFormattings || []).length ? '条件格式' : ''
-    ].filter(Boolean);
-    if (parts.length) list.add('数据验证与条件格式', 'warn', `模板中的${parts.join('与')}按原范围带入结果，不随结果行数调整`);
-    presentationWarnings(list, sheet, POSITION_BANK_HEADERS);
   }
 };
 
@@ -614,7 +568,6 @@ const CONTRACTS = Object.freeze({
   'prefund-unbalanced': prefundContract,
   'dup-recall-mail': mailContract,
   'bank-statement': bankStatementContract,
-  'position-bank': positionContract,
   'fund-type-enum': fundTypeContract,
   'vcc-pending-calc': vccPendingContract,
   ...Object.fromEntries(Object.keys(INPUT_STRUCTURES).map((resourceId) => [resourceId, inputStructureContract(resourceId)]))

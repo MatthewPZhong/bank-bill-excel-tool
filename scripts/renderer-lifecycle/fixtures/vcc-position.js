@@ -146,7 +146,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     })()`);
     assert.equal(result.entered,'ready');
     assert.deepEqual(result.labels.map(item=>item.count),[1,1,1,1,1]);
-    for (const [index,name] of ['开始运行','对账数据管理','链接表管理','对账配置管理','结果确认'].entries()) {
+    for (const [index,name] of ['开始运行','导入文件','导出文件','配置/数据管理','结果确认'].entries()) {
       assert.ok(result.labels[index].text.includes(`「${name}」功能将在后续版本开放，敬请期待。`),result.labels[index].text);
     }
     assert.deepEqual({owner:result.owner,open:result.open,left:result.left,afterLeave:result.afterLeave,inactive:result.inactive,status:result.status,errors:result.errors},

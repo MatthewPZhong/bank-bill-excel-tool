@@ -31,18 +31,20 @@ const {
 } = require('./definitions');
 const {
   DECIMAL_PROBLEM,
+  batchDigitsFor,
   canonicalDecimal,
   decimalLexicalToText,
   excelDecimalProblem,
   excelSerialToIso,
+  fileNameRefSuffix,
   formatApprovedOnText,
   isoLexicalToIso,
   normalizeBatchNumber,
-  normalizeRef,
   numericLexicalLosesPrecision,
   numericLexicalToDecimal,
   parseApprovedOnText,
   parseDecimal,
+  parseLinkRef,
   rawRowFingerprint
 } = require('./values');
 
@@ -581,15 +583,43 @@ function readSequence(cell, header, problems) {
   return storableText(text, header, problems) ? text : '';
 }
 
-function readDigits(cell, header, problems, normalize, invalidText) {
+// Batch #、Ref：文本或数值都按写出来的数字读；空、错误值、没有结果的公式、日期格式的数值记为问题并返回 null。
+function readPlainCell(cell, header, problems) {
   if (!cell) {
     problems.push(`${header} 为空`);
-    return '';
+    return null;
   }
-  if (unusable(cell, header, problems) || dateFormatted(cell, header, problems)) return '';
-  const value = normalize(plainText(cell));
-  if (!value) problems.push(`${header} ${invalidText}`);
-  return value;
+  if (unusable(cell, header, problems) || dateFormatted(cell, header, problems)) return null;
+  return plainText(cell);
+}
+
+const REF_FORMAT_TEXT = '须为“制单日期 YYYYMMDD + 4 位 Batch # + - + 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+
+// Ref 与 Batch #（v3.2.32）：Ref 是新写法时 Batch # 为 4 位、必须与 Ref 里的号相同，制单日期取 Ref 里的日期；
+//   Ref 是旧写法（8 位日期）时 Batch # 为 6 位。Batch # 不足位数的补前导零（Excel 把文本转成数值后会丢前导零）。
+//   返回 { batchDate, batchNo, ref }，有问题时返回 null。
+function readBatchAndRef(batchCell, refCell, problems) {
+  const batchText = readPlainCell(batchCell, LINK_HEADERS[8], problems);
+  const refText = readPlainCell(refCell, LINK_HEADERS[12], problems);
+  const parsedRef = refText === null ? null : parseLinkRef(refText);
+  if (refText !== null && !parsedRef) problems.push(`${LINK_HEADERS[12]} ${REF_FORMAT_TEXT}`);
+  if (batchText === null) return null;
+  if (!parsedRef) {
+    // Ref 认不出时不知道是哪种写法，只按宽的口径（最多 6 位数字）查 Batch #。
+    if (!normalizeBatchNumber(batchText, batchDigitsFor({ legacy: true }))) problems.push(`${LINK_HEADERS[8]} 须为 4 位数字（v3.2.32 之前制单的为 6 位）`);
+    return null;
+  }
+  const digits = batchDigitsFor(parsedRef);
+  const batchNo = normalizeBatchNumber(batchText, digits);
+  if (!batchNo) {
+    problems.push(`${LINK_HEADERS[8]} 须为 ${digits} 位数字${parsedRef.legacy ? '（Ref 是 8 位日期的旧数据）' : ''}`);
+    return null;
+  }
+  if (!parsedRef.legacy && batchNo !== parsedRef.batchNo) {
+    problems.push(`${LINK_HEADERS[8]} ${batchNo} 与 Ref ${parsedRef.ref} 里的 ${parsedRef.batchNo} 不一致`);
+    return null;
+  }
+  return { batchDate: parsedRef.batchDate, batchNo, ref: parsedRef.ref };
 }
 
 function extraColumnProblem(extraColumn) {
@@ -601,6 +631,10 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
   // 文件名会写进关联表的 File Name 列，同样要存得进 Excel。
   const nameProblems = [];
   if (!storableText(fileName, '文件名', nameProblems)) return failure(`${nameProblems[0]}，请改名后再导入`);
+  // v3.2.32：Ref 取文件名（去掉扩展名）的后 6 位数字，取不到的文件不收。
+  if (!fileNameRefSuffix(fileName)) {
+    return failure(`文件名不以 6 位数字结尾（不含扩展名）：${fileName}`, ['Ref 取文件名的后 6 位数字，请改名（如 PS-123456.csv）后再导入']);
+  }
 
   const errors = createRowErrors();
   const rows = [];
@@ -658,7 +692,8 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
 async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = {}) {
   const errors = createRowErrors();
   const rows = [];
-  const batchRows = new Map();
+  // 文件内按（制单日期, Batch #）查重，即同一个 payment_id 不能出现两次。
+  const keyRows = new Map();
   const failed = await readTable(filePath, {
     fileName,
     extensions: LINK_EXTENSIONS,
@@ -681,18 +716,18 @@ async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = 
       const payableInr = readDecimal(cells[5], LINK_HEADERS[5], problems);
       const approvedBy = readIdentifier(cells[6], LINK_HEADERS[6], problems);
       const approved = readApprovedOn(cells[7], LINK_HEADERS[7], problems, '不是有效的日期时间');
-      const batchNo = readDigits(cells[8], LINK_HEADERS[8], problems, normalizeBatchNumber, '须为 6 位数字');
       const fxRate = readDecimal(cells[9], LINK_HEADERS[9], problems, '须为大于 0 的数字');
       if (fxRate && (fxRate.startsWith('-') || parseDecimal(fxRate).digits === 0n)) problems.push(`${LINK_HEADERS[9]} 须为大于 0 的数字`);
       const usd = readDecimal(cells[10], LINK_HEADERS[10], problems);
       // USD 直接作为结果表的 amount：没有 ROUND 的公式会带出一长串小数，不能进结果表。
       if (usd && parseDecimal(usd).scale > USD_DECIMALS) problems.push(`${LINK_HEADERS[10]} 最多 ${USD_DECIMALS} 位小数`);
       const sellerId = readIdentifier(cells[11], LINK_HEADERS[11], problems);
-      const ref = readDigits(cells[12], LINK_HEADERS[12], problems, normalizeRef, '须为 8 位数字');
-      if (batchNo) {
-        const seen = batchRows.get(batchNo);
-        if (seen) problems.push(`${LINK_HEADERS[8]} ${batchNo} 与第 ${seen} 行重复`);
-        else batchRows.set(batchNo, rowNumber);
+      const keyed = readBatchAndRef(cells[8], cells[12], problems);
+      if (keyed) {
+        const paymentId = `${keyed.batchDate}-${keyed.batchNo}`;
+        const seen = keyRows.get(paymentId);
+        if (seen) problems.push(`制单日期与 ${LINK_HEADERS[8]}（payment_id ${paymentId}）与第 ${seen} 行重复`);
+        else keyRows.set(paymentId, rowNumber);
       }
       if (problems.length) {
         errors.add(`第 ${rowNumber} 行：${problems.join('；')}`);
@@ -709,11 +744,12 @@ async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = 
         payableInr,
         approvedBy,
         approvedOn: approved.iso,
-        batchNo,
+        batchDate: keyed.batchDate,
+        batchNo: keyed.batchNo,
         fxRate,
         usd,
         sellerId,
-        ref
+        ref: keyed.ref
       });
     }
   });
