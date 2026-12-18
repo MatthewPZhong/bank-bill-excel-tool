@@ -203,32 +203,44 @@ function conflictLine({ kind, batchNos, sourceBatchNos, withDetached, viaFormer 
 // 改了制单日期、同时也改了业务列的行（v3.2.32 release 审查）。号码是“制单日期-Batch #”，改 Ref 里的日期就换了号码，
 //   业务列也改过时按内容、按号码都认不出原来那一行：照收会把它当成没有来源的手工行，原来那一行的原始行随之脱离关联表，
 //   之后重新制单会给同一笔再编一个号（v3.2.31 的号码只有 Batch #，改日期不换号码，按号码兜底能认回来）。
-//   这里找出这种情形：新增的行没有来源，而删掉的行里有一行 Batch # 与它相同、日期不同、来源没有被别的行接走。
-//   说不清是“同一笔改了日期和业务列”还是“删掉一笔、另加一笔”，整份拒绝，让用户分两次导入，不猜。
-//   added、modified 为 diffLinkRows 里带好来源的新增、修改行；返回 [{ row, removed: [被删的同 Batch # 行] }]。
-function redatedCorrections(added, modified, removed) {
-  const keptRawRows = new Set([...added, ...modified.map((item) => item.after)]
-    .map((row) => row.rawRowId ?? null).filter((id) => id !== null));
-  const droppedByBatchNo = new Map();
-  for (const row of removed) {
-    if ((row.rawRowId ?? null) === null || keptRawRows.has(row.rawRowId)) continue;
-    const list = droppedByBatchNo.get(row.batchNo);
-    if (list) list.push(row);
-    else droppedByBatchNo.set(row.batchNo, [row]);
+//   这里找出这种情形：文件里新增或改过的一行没有来源，而现有关联表里有一行 Batch # 与它相同、日期不同、有来源，
+//   这个来源又没有被文件里任何一行接走。说不清是“同一笔改了日期和业务列”还是“删掉一笔、另加一笔”，
+//   整份拒绝，让用户分两次导入，不猜。原来那一行的号码可能被删掉，也可能还在文件里、换成了别的内容
+//   （两天的同号行互换 Ref 里的日期、同时改其中一行的业务列：两行都算修改，没有新增和删除；PR #280 审查）。
+//   current 为现有关联表行，incoming 为文件行，lineage 为 resolveLineage 的结果，changed 为新增与修改后的行（带来源）。
+//   返回 [{ row, lost: [丢了来源的同 Batch # 现有行], replaced: [其中号码仍在文件里的行] }]。
+function redatedCorrections(current, incoming, lineage, changed) {
+  const keptRawRows = new Set();
+  for (const row of incoming) {
+    const rawRowId = lineage.get(row).rawRowId;
+    if (rawRowId !== null) keptRawRows.add(rawRowId);
   }
-  if (!droppedByBatchNo.size) return [];
+  const lostByBatchNo = new Map();
+  for (const row of current) {
+    if ((row.rawRowId ?? null) === null || keptRawRows.has(row.rawRowId)) continue;
+    const list = lostByBatchNo.get(row.batchNo);
+    if (list) list.push(row);
+    else lostByBatchNo.set(row.batchNo, [row]);
+  }
+  if (!lostByBatchNo.size) return [];
+  const incomingKeys = new Set(incoming.map(rowKey));
   const found = [];
-  for (const row of added) {
+  for (const row of changed) {
     if ((row.rawRowId ?? null) !== null) continue;
-    const dropped = droppedByBatchNo.get(row.batchNo);
-    if (dropped) found.push({ row, removed: dropped });
+    const lost = (lostByBatchNo.get(row.batchNo) || []).filter((item) => item.batchDate !== row.batchDate);
+    if (lost.length) found.push({ row, lost, replaced: lost.filter((item) => incomingKeys.has(rowKey(item))) });
   }
   return found;
 }
 
-function redatedLine({ row, removed }) {
+function redatedLine({ row, lost, replaced }) {
   const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
-  return `${at}payment_id ${rowKey(row)} 与删掉的 payment_id ${removed.map(rowKey).join('、')} Batch # 相同、制单日期不同，7 个业务列也不一样`;
+  const removed = lost.filter((item) => !replaced.includes(item));
+  const sources = [
+    ...(removed.length ? [`删掉的 payment_id ${removed.map(rowKey).join('、')}`] : []),
+    ...(replaced.length ? [`换了内容的 payment_id ${replaced.map(rowKey).join('、')}`] : [])
+  ];
+  return `${at}payment_id ${rowKey(row)} 与${sources.join('、')} Batch # 相同、制单日期不同，7 个业务列也不一样`;
 }
 
 // current：库内关联表行（含 id 与来源）；incoming：parseLinkFile 的行；detachedRawRows：已制单、但关联表里已没有对应行的
@@ -254,7 +266,7 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
   }
   const removed = current.filter((row) => !incomingBatches.has(rowKey(row)));
   // 只在没有来源冲突时再看：有冲突时整份已经拒绝。
-  const redated = conflicts.length ? [] : redatedCorrections(added, modified, removed);
+  const redated = conflicts.length ? [] : redatedCorrections(current, incoming, lineage, [...added, ...modified.map((item) => item.after)]);
 
   return {
     added,

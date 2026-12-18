@@ -491,7 +491,7 @@ test('改了制单日期又改了业务列：认不出原来那一笔时整份�
   const both = diffLinkRows(current, [link('0001', { statementNumber: 'ST-a', batchDate: DAY2, approvedBy: 'Fixer' }), b]);
   assert.deepEqual(both.conflicts, []);
   assert.deepEqual(
-    both.redated.map(({ row, removed }) => [paymentKey(row.batchNo, row.batchDate), removed.map((item) => item.id)]),
+    both.redated.map(({ row, lost }) => [paymentKey(row.batchNo, row.batchDate), lost.map((item) => item.id)]),
     [[paymentKey('0001', DAY2), [1]]]
   );
   assert.match(both.redatedLines[0], /payment_id 20261211-0001 与删掉的 payment_id 20261210-0001 Batch # 相同、制单日期不同/);
@@ -518,10 +518,39 @@ test('改了制单日期又改了业务列：认不出原来那一笔时整份�
   assert.deepEqual([takenOver.redated, takenOver.added.map((row) => [row.batchNo, row.rawRowId])], [[], [['0003', 11], ['0001', null]]]);
 });
 
+// PR #280 审查：两天各有一行 0001，互换 Ref 里的日期、同时改其中一行的业务列。两个号码都还在文件里，两行都算修改、
+//   没有新增和删除；改了业务列的那一行按内容、按号码都认不回来（它占着的号码原来那一行的来源被另一行按内容接走了）。
+test('两天的同号行互换制单日期、又改了其中一行的业务列：同样整份拒绝；只互换日期照常', () => {
+  const DAY2 = '20261211';
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0001', 'c', 13, { batchDate: DAY2 })];
+  const swapped = diffLinkRows(current, [
+    link('0001', { statementNumber: 'ST-c' }),
+    link('0001', { statementNumber: 'ST-a', batchDate: DAY2, payableInr: '2000', usd: '25' })
+  ]);
+  assert.deepEqual([swapped.conflicts, swapped.added, swapped.removed], [[], [], []]);
+  assert.deepEqual(swapped.modified.map((item) => [paymentKey('0001', item.after.batchDate), item.after.rawRowId]),
+    [[paymentKey('0001'), 13], [paymentKey('0001', DAY2), null]]);
+  assert.deepEqual(swapped.redated.map(({ row, lost, replaced }) => [paymentKey(row.batchNo, row.batchDate), lost.map((item) => item.id), replaced.map((item) => item.id)]),
+    [[paymentKey('0001', DAY2), [1], [1]]]);
+  assert.match(swapped.redatedLines[0], /payment_id 20261211-0001 与换了内容的 payment_id 20261210-0001 Batch # 相同、制单日期不同/);
+
+  // 只互换日期：两行都按内容认回各自的原始行。
+  const dateOnly = diffLinkRows(current, [
+    link('0001', { statementNumber: 'ST-c' }),
+    link('0001', { statementNumber: 'ST-a', batchDate: DAY2 })
+  ]);
+  assert.deepEqual([dateOnly.redated, dateOnly.modified.map((item) => item.after.rawRowId)], [[], [13, 11]]);
+  // 没动的手工行不算：删掉一笔有来源的行，同号另一天原样留着的手工行不拦。
+  const manualKept = diffLinkRows([owned(1, '0001', 'a', 11), owned(2, '0001', 'm', null, { batchDate: DAY2 })], [
+    link('0001', { statementNumber: 'ST-m', batchDate: DAY2 })
+  ]);
+  assert.deepEqual([manualKept.redated, manualKept.removed.map((row) => row.id)], [[], [1]]);
+});
+
 test('旧格式（六位 Batch #、八位 Ref）的行改了 Ref 日期又改业务列：同样整份拒绝', () => {
   const current = [owned(1, '000123', 'a', 11, { batchDate: '20261101', ref: '20261101' })];
   const moved = diffLinkRows(current, [link('000123', { statementNumber: 'ST-a', batchDate: '20261102', ref: '20261102', approvedBy: 'Fixer' })]);
-  assert.deepEqual(moved.redated.map(({ removed }) => removed.map((item) => item.id)), [[1]]);
+  assert.deepEqual(moved.redated.map(({ lost }) => lost.map((item) => item.id)), [[1]]);
   const dateOnly = diffLinkRows(current, [link('000123', { statementNumber: 'ST-a', batchDate: '20261102', ref: '20261102' })]);
   assert.deepEqual([dateOnly.redated, dateOnly.added.map((row) => row.rawRowId)], [[], [11]]);
 });
