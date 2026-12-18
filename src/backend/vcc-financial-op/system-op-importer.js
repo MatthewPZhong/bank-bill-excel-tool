@@ -22,6 +22,7 @@ const { createSourceProjection } = require('./source-structure');
 const {
   normalizeYearMonth,
   monthOfDate,
+  monthReadingsOfDate,
   normalizeIncomingVccCurrency
 } = require('./row-mapper');
 const {
@@ -585,6 +586,21 @@ function readSystemOpSnapshotCandidates(filePath, targetMonth, preferredSheetNam
     displayMatrix, rawMatrix, balanceLexicalTokens, header });
 }
 
+// 一行的账单日期属于哪个月（v3.2.32 release 审查）。单元格是数值（Excel 日期序列值；1904 日期系统在读取时已拒绝）时
+//   以实际日期为准：显示文字只是单元格格式，`mm/dd/yyyy` 显示的 `06/11/2026` 按默认读法会读成 11 月 6 日，
+//   以前先按显示文字取月份，同一张 Sheet 里 6 月与 11 月的行会互换账期，补零放宽后错月的余额会直接被采用。
+//   显示文字按“月/日”“日/月”两种读法都对不上实际日期的月份时，格式与值说不清，返回 month: null 与两边的月份，
+//   由调用方按账期无法确定拒绝，不猜。单元格是文本时与以前相同：按显示文字，认不出再按原值。
+function systemRowMonth(displayDate, rawDate) {
+  const displayMonth = monthOfDate(displayDate);
+  const rawMonth = typeof rawDate === 'number' && Number.isFinite(rawDate) ? monthOfDate(rawDate) : null;
+  if (!rawMonth) return { month: displayMonth || monthOfDate(rawDate) };
+  if (!displayMonth || displayMonth === rawMonth || monthReadingsOfDate(displayDate).includes(rawMonth)) {
+    return { month: rawMonth };
+  }
+  return { month: null, displayMonth, rawMonth };
+}
+
 function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetName,
   displayMatrix, rawMatrix, balanceLexicalTokens, header, physicalFileId = sourceFile, sheetIndex = 0 }) {
   const rowsBySubject = new Map();
@@ -679,7 +695,7 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
     ));
     const displayDate = rowField(displayValues, SYSTEM_OP_DEFINITION.monthHeader);
     const rawDate = rowField(rawValues, SYSTEM_OP_DEFINITION.monthHeader);
-    const rowMonth = monthOfDate(displayDate) || monthOfDate(rawDate);
+    const { month: rowMonth, displayMonth, rawMonth } = systemRowMonth(displayDate, rawDate);
     if (extraColumn >= 0) {
       const subject = text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader));
       if (rowMonth === normalizedMonth && subject) {
@@ -698,7 +714,10 @@ function parseSystemOpSnapshotCandidates({ normalizedMonth, sourceFile, sheetNam
       const subject = text(rowField(displayValues, SYSTEM_OP_DEFINITION.subjectHeader));
       if (subject) rememberAuditRow(subject, sourceRow, displayValues, rawValues);
       rememberError(systemRowError(
-        `${sheetName} 第 ${sourceRow} 行“账单日期”无法解析为有效日期`,
+        rawMonth
+          ? `${sheetName} 第 ${sourceRow} 行“账单日期”显示为“${text(displayDate)}”（${displayMonth}），`
+            + `单元格实际日期属于 ${rawMonth}，无法确定账期；请把该列改为常规的日期格式后重新导入`
+          : `${sheetName} 第 ${sourceRow} 行“账单日期”无法解析为有效日期`,
         { sourceRow, fieldName: SYSTEM_OP_DEFINITION.monthHeader, sheetName }
       ), subject);
       continue;
@@ -1014,9 +1033,25 @@ function addSystemValidationAnomaly(db, recordId, file, error) {
 }
 
 const CURRENCY_SPLIT_REASON = '同批文件对同一主体给出的币种不同，已过滤该主体快照';
+const CURRENCY_SPLIT_AND_BALANCE_REASON = '同批文件对同一主体给出的币种不同，且与已入库的系统财务OP余额不一致，已过滤该主体快照';
+
+// 冲突的两类证据可以同时成立（v3.2.32 release 审查）：同批拆成两份给出不同币种，同时补零后的余额又与已入库的快照不同。
+//   两类都要留在审计里，不能只记余额不一致而丢了“拆成两份”。
+function conflictFields(item) {
+  const currencySplit = item.currencySplit === true;
+  const balanceMismatch = !currencySplit || item.balanceMismatch === true;
+  return [...(currencySplit ? ['币种'] : []), ...(balanceMismatch ? ['财务余额'] : [])];
+}
+
+function conflictReason(item, fallback) {
+  if (item.currencySplit !== true) return fallback;
+  return item.balanceMismatch === true ? CURRENCY_SPLIT_AND_BALANCE_REASON : CURRENCY_SPLIT_REASON;
+}
 
 function addSystemConflictAnomaly(db, recordId, item) {
   const currencySplit = item.currencySplit === true;
+  const fields = conflictFields(item);
+  const split = `同批文件对同一主体给出的币种不同（本文件：${providedCurrencies(item.snapshot).join('、')}）`;
   return repository.addImportAnomaly(db, recordId, {
     importSourceId: item.snapshot.importSourceId,
     category: 'idempotent_conflict',
@@ -1024,13 +1059,15 @@ function addSystemConflictAnomaly(db, recordId, item) {
     sourceFile: item.snapshot.sourceFile,
     sheetName: item.snapshot.sheetName,
     sourceRow: item.snapshot.sourceRow,
-    abnormalFields: [currencySplit ? '币种' : '财务余额'],
-    description: currencySplit
-      ? `同批文件对同一主体给出的币种不同（本文件：${providedCurrencies(item.snapshot).join('、')}），缺的币种按 0 计入后余额相同，无法确定以哪份为准`
-      : '同一账期和主体的系统财务OP余额不一致',
+    abnormalFields: fields,
+    description: !currencySplit
+      ? '同一账期和主体的系统财务OP余额不一致'
+      : (item.balanceMismatch === true
+        ? `${split}，缺的币种按 0 计入后与已入库的系统财务OP余额也不一致，无法确定以哪份为准`
+        : `${split}，缺的币种按 0 计入后余额相同，无法确定以哪份为准`),
     incomingContentHash: item.snapshot.contentHash,
     existingContentHash: item.existing ? item.existing.content_hash : null,
-    diffFields: [currencySplit ? '币种' : '财务余额']
+    diffFields: fields
   });
 }
 
@@ -1235,11 +1272,13 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
       if (existing) {
         for (const snapshot of subjectSnapshots) {
           // 与已有快照余额相同时，同批若有一份给出的币种不同，照样是拆分，按冲突拦下（v3.2.32）。
-          const currencySplit = snapshot.contentHash === existing.content_hash && isCurrencySplit(snapshot, subjectSnapshots);
-          if (snapshot.contentHash === existing.content_hash && !currencySplit) {
+          //   余额与已有快照不同的同时也是拆分时，两类证据都记下，拆开的两份照样互相关联（v3.2.32 release 审查）。
+          const balanceMismatch = snapshot.contentHash !== existing.content_hash;
+          const currencySplit = isCurrencySplit(snapshot, subjectSnapshots);
+          if (!balanceMismatch && !currencySplit) {
             classified.push({ snapshot, disposition: 'idempotent_skip', existing });
           } else {
-            classified.push({ snapshot, disposition: 'idempotent_conflict', existing, currencySplit });
+            classified.push({ snapshot, disposition: 'idempotent_conflict', existing, currencySplit, balanceMismatch });
           }
         }
         continue;
@@ -1293,7 +1332,7 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
           disposition,
           item.existing && item.existing.id,
           disposition === 'idempotent_conflict'
-            ? (item.currencySplit ? CURRENCY_SPLIT_REASON : '同一账期和主体的系统财务OP余额不一致')
+            ? conflictReason(item, '同一账期和主体的系统财务OP余额不一致')
             : (disposition === 'idempotent_skip'
               ? '同账期同主体同内容，幂等跳过'
               : '同批存在冲突或该账期已归档，未写入快照')
@@ -1382,7 +1421,7 @@ function importSystemOpGroup({ db, batchId, targetMonth, files, recordId: prepar
           item.snapshot,
           'idempotent_conflict',
           item.existing && item.existing.id,
-          item.currencySplit ? CURRENCY_SPLIT_REASON : '同一账期和主体的系统财务OP余额不一致，已过滤该主体快照'
+          conflictReason(item, '同一账期和主体的系统财务OP余额不一致，已过滤该主体快照')
         );
         insertedAttempts.push({ attemptId, item });
         addSystemConflictAnomaly(db, recordId, item);

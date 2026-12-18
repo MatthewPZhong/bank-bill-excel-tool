@@ -326,6 +326,16 @@ function countLinkRowsByRun(db, runId) {
   return db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows WHERE run_id = ?').get(runId).total;
 }
 
+// 某次运行的行现在的行数与 payment_id（制单日期-Batch #）起止，取法与运行记录相同（字符串最小、最大）。
+//   回导可能改了这些行的日期、号码或删掉边界行，运行记录里存的起止会过时；没有行时 first、last 为 null。
+function linkRowRangeByRun(db, runId) {
+  const row = db.prepare(`
+    SELECT COUNT(*) AS total, MIN(batch_date || '-' || batch_no) AS first, MAX(batch_date || '-' || batch_no) AS last
+    FROM amazon_inbounds_link_rows WHERE run_id = ?
+  `).get(runId);
+  return { total: row.total, first: row.first ?? null, last: row.last ?? null };
+}
+
 // 已制单、但关联表里已经没有对应行的原始行（它的关联表行被回导删掉，或来源被换给了别的行），
 //   连同它离开关联表时那一行的快照（没有留痕时为 null）。回导关联表时用来把恢复回来的行挂回原始行。
 function listDetachedRawRows(db) {
@@ -512,6 +522,7 @@ module.exports = {
   countLinkHistory,
   countLinkRows,
   countLinkRowsByRun,
+  linkRowRangeByRun,
   deleteRawFile,
   findRawRowsByFingerprints,
   getMaxBatchNumber,

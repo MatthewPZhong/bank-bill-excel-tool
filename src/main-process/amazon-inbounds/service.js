@@ -60,6 +60,7 @@ const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const REF_FILE_NAME_CODE = 'ref-file-name';
 const OUTSIDE_DATE_CODE = 'outside-date';
 const CROSS_DATE_DUPLICATE_CODE = 'cross-date-duplicate';
+const REDATED_CODE = 'lineage-redated';
 const DATE_CHANGED_CODE = 'date-changed';
 const PENDING_OVER_CAPACITY_CODE = 'pending-over-capacity';
 const INVALID_DATE_MESSAGE = '所选日期无效，请重新选择';
@@ -205,14 +206,13 @@ function pageWindow({ offset, limit } = {}) {
 //   制单日期只认 1900–9999 年：日期框能填的更早的年份（如 0201-09-10）转不成制单日期，也按无效拒绝，
 //   不能当成“没选日期”去取全量、整表替换。
 //   只有缺省、null 与空串表示全部日期；数值、Date 之类不是约定写法的值同样按无效拒绝，不降级成全量。
+//   只有空白的字符串、前后带空白的日期也不是约定写法，按无效拒绝（v3.2.32 release 审查：以前先去空白，'   ' 会变成全量）。
 function readDateFilter(value) {
-  if (value === undefined || value === null) return { ok: true, date: '', batchDate: '' };
+  if (value === undefined || value === null || value === '') return { ok: true, date: '', batchDate: '' };
   if (typeof value !== 'string') return { ok: false };
-  const date = value.trim();
-  if (!date) return { ok: true, date: '', batchDate: '' };
-  const batchDate = isCalendarDate(date) ? compactDateFromIso(date) : '';
+  const batchDate = isCalendarDate(value) ? compactDateFromIso(value) : '';
   if (!batchDate) return { ok: false };
-  return { ok: true, date, batchDate };
+  return { ok: true, date: value, batchDate };
 }
 
 function rawDisplayRow(row) {
@@ -663,16 +663,17 @@ function createAmazonInboundsService({
   }
 
   // 另存为对话框需要的默认文件名；本次打开软件后还没有成功制单时不可导出。
+  //   只查行数与起止号，明细留到用户选好保存位置之后读一次。起止号按本次运行的行现在的 payment_id 算
+  //   （v3.2.32 release 审查）：回导可能改了日期、号码或删掉边界行，运行记录里存的起止会与写进文件的对不上。
   function resolveResultExport() {
-    // 只读运行记录和行数；明细留到用户选好保存位置之后读一次。
     const lastRun = lastRunId === null ? null : store.amazonInboundsGetRun(lastRunId);
     if (!lastRun) return failed('请先完成【开始运行】，再导出文件');
-    const rowCount = store.amazonInboundsCountLinkRowsByRun(lastRunId);
-    if (!rowCount) return failed('本次运行生成的数据已不在关联表中，无法导出');
+    const range = store.amazonInboundsLinkRowRangeByRun(lastRunId);
+    if (!range.total) return failed('本次运行生成的数据已不在关联表中，无法导出');
     return {
       status: 'success',
-      rowCount,
-      defaultFileName: `${RESULT_TABLE_NAME}_${runRangeLabel(lastRun)}.xlsx`
+      rowCount: range.total,
+      defaultFileName: `${RESULT_TABLE_NAME}_${runRangeLabel({ batchFrom: range.first, batchTo: range.last })}.xlsx`
     };
   }
 
@@ -953,6 +954,18 @@ function createAmazonInboundsService({
         '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',
         [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Batch # 与 Ref，或把它们分几次导入（每次只动其中一行）'],
         'lineage-ambiguous'
+      );
+    }
+    if (diff.redated.length) {
+      return failed(
+        `「${parsed.fileName}」里有 ${diff.redated.length} 行改了制单日期（Ref），业务列也改过，无法确定是不是原来那一笔，未导入`,
+        [
+          ...diff.redatedLines.slice(0, 50),
+          ...(diff.redated.length > 50 ? [`等 ${diff.redated.length} 行`] : []),
+          '请分两次导入：先只改 Ref 里的日期导入一次，再改业务列导入一次。若确实是删掉一笔、另加一笔新的，也请分两次导入（先删、后加），'
+            + '否则删掉那一笔的原始行之后重新制单会再编一个号'
+        ],
+        REDATED_CODE
       );
     }
     const base = {

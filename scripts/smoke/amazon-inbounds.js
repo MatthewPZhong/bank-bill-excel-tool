@@ -38,6 +38,7 @@ function createStore(db) {
     amazonInboundsListLinkRows: (payload) => repo.listLinkRows(db, payload),
     amazonInboundsListLinkRowsByIds: (payload) => repo.listLinkRowsByIds(db, payload),
     amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
+    amazonInboundsLinkRowRangeByRun: (payload) => repo.linkRowRangeByRun(db, payload),
     amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
     amazonInboundsListFormerLinkWritings: () => repo.listFormerLinkWritings(db),
     amazonInboundsCountLinkRows: (payload) => repo.countLinkRows(db, payload),

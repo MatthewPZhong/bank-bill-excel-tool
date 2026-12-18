@@ -1912,6 +1912,10 @@ class AppDatabase {
     return amazonInboundsRepository.countLinkRowsByRun(this.db, payload);
   }
 
+  amazonInboundsLinkRowRangeByRun(payload) {
+    return amazonInboundsRepository.linkRowRangeByRun(this.db, payload);
+  }
+
   amazonInboundsListDetachedRawRows() {
     return amazonInboundsRepository.listDetachedRawRows(this.db);
   }

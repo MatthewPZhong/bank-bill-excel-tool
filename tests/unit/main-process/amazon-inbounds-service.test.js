@@ -44,6 +44,7 @@ function setup(t) {
     amazonInboundsListLinkRowsByIds: (payload) => repo.listLinkRowsByIds(db, payload),
     amazonInboundsCountLinkRows: (payload) => repo.countLinkRows(db, payload),
     amazonInboundsCountLinkRowsByRun: (payload) => repo.countLinkRowsByRun(db, payload),
+    amazonInboundsLinkRowRangeByRun: (payload) => repo.linkRowRangeByRun(db, payload),
     amazonInboundsListDetachedRawRows: () => repo.listDetachedRawRows(db),
     amazonInboundsListFormerLinkWritings: () => repo.listFormerLinkWritings(db),
     amazonInboundsListAllLinkRows: (payload) => repo.listAllLinkRows(db, payload),
@@ -691,7 +692,8 @@ test('数据管理按日期筛选：结果表、关联表按制单日期，原�
   assert.equal(env.service.listLinks({ query: '-100003', date: '2026-09-11' }).total, 1);
 
   // 不是字符串的值（数值、Date）不是约定写法，同样拒绝，不当成“全部日期”。
-  for (const date of ['2026-02-30', '2026/09/10', '20260910', '0201-09-10', '1899-12-31', 20260910, new Date(2026, 8, 10)]) {
+  // 只有空白、前后带空白的日期也拒绝，不当成“全部日期”（release 审查）。
+  for (const date of ['2026-02-30', '2026/09/10', '20260910', '0201-09-10', '1899-12-31', 20260910, new Date(2026, 8, 10), '   ', ' 2026-09-10']) {
     for (const listed of [env.service.listResults({ date }), env.service.listLinks({ date, query: 'x' }), env.service.listRawFiles({ date })]) {
       assert.deepEqual([listed.status, listed.code], ['failed', 'invalid-date'], date);
     }
@@ -733,6 +735,7 @@ test('数据管理【导出】按页面所选日期：结果表、关联表按�
   for (const section of ['results', 'links', 'raw']) {
     assert.equal(env.service.resolveDataExport({ section, date: '2026-13-01' }).code, 'invalid-date', section);
     assert.equal(env.service.resolveDataExport({ section, date: '0201-09-10' }).code, 'invalid-date', section);
+    assert.equal(env.service.resolveDataExport({ section, date: '   ' }).code, 'invalid-date', section);
     const refused = await env.service.exportData({ section, date: '2026-13-01', targetPath: env.target(`${section}-bad.xlsx`) });
     assert.equal(refused.code, 'invalid-date', section);
   }
@@ -925,6 +928,8 @@ test('回导关联表跟着页面日期：选了日期时只比对、替换这�
   // 1900 年之前的日期不能当成“日期已清空”去整表替换（会删掉其他日期的行）。
   assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '0201-09-10' })).code, 'invalid-date');
   assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: 20260910 })).code, 'invalid-date');
+  // 只有空白的日期不能当成“日期已清空”去整表替换（release 审查）。
+  assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '   ' })).code, 'invalid-date');
   // 同一份文件按 9/11 也拒绝（9/10 的行在范围外）；日期为空时原样导回没有变化。
   assert.equal((await env.service.prepareLinkImport({ filePath: all.filePath, date: '2026-09-11' })).code, 'outside-date');
   assert.deepEqual(
@@ -1878,4 +1883,29 @@ test('确认令牌到期即释放（连同待写入的明细）；提交、放�
   const discarded = await prepare('PS-100003.csv', 'c1');
   assert.equal(service.discardImport(discarded.importToken).status, 'success');
   assert.deepEqual(cleared, [timers[1], timers[2]]);
+});
+
+// v3.2.32 release 审查：回导把本次运行的行改到另一天、或删掉边界行后，主面板导出的默认文件名按行现在的 payment_id 起止算，
+//   与写进文件的 payment_id 一致，不沿用运行记录里存的旧起止。
+test('回导改了本次运行的行的日期或删掉边界行后，导出默认文件名与文件里的 payment_id 一致', async (t) => {
+  const env = setup(t);
+  await importThree(env);
+  runPending(env, '80');
+  assert.equal(env.service.resolveResultExport().defaultFileName, 'Amazon Inbounds单结果表_20260910_0001-0003.xlsx');
+
+  // 整表回导：0001 的 Ref 改到 9 月 11 日（业务列不变，来源与运行批次跟着内容走），删掉 0003。
+  const exported = await env.service.exportData({ section: 'links', targetPath: env.target('links.xlsx') });
+  const edited = await editLinkWorkbook(exported.filePath, env.target('links-redated.xlsx'), (sheet) => {
+    const ref = String(sheet.getRow(2).getCell(13).value);
+    sheet.getRow(2).getCell(13).value = `20260911${ref.slice(8)}`;
+    sheet.spliceRows(4, 1);
+  });
+  const prepared = await env.service.prepareLinkImport({ filePath: edited });
+  assert.equal(prepared.status, 'success', prepared.message);
+  assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+
+  const target = env.service.resolveResultExport();
+  assert.deepEqual([target.rowCount, target.defaultFileName], [2, 'Amazon Inbounds单结果表_20260910-0002_20260911-0001.xlsx']);
+  const result = await env.service.exportResult({ targetPath: env.target('result-after.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(result.filePath)).map((row) => row[0]).sort(), ['20260910-0002', '20260911-0001']);
 });

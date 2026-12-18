@@ -41,7 +41,7 @@ row-mapper 的旧导出及 dataset writer 的 `assertMappedLineage` 直接引用
 
 | 改动 | 入口 | 要点 |
 | --- | --- | --- |
-| 系统财务OP 缺币种按 0 | [system-op-importer.js](system-op-importer.js) `buildSubjectSnapshot` | 补零的主体在 `raw_json` 记 `zeroFilledCurrencies`，完整主体不变；哈希只按余额，补零与明写 0 相同。审计行由 [repository.js](../vcc-financial-op-db/repository.js) `iterateSystemZeroFillAuditRows` 从 accepted 尝试生成，分类 `system_zero_fill`。数据管理导出的校验原表只出真实行、校验表补齐九行（[dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) `systemSnapshotRows`）。 |
+| 系统财务OP 缺币种按 0 | [system-op-importer.js](system-op-importer.js) `buildSubjectSnapshot` | 补零的主体在 `raw_json` 记 `zeroFilledCurrencies`，完整主体不变；哈希只按余额，补零与明写 0 相同。审计行由 [repository.js](../vcc-financial-op-db/repository.js) `iterateSystemZeroFillAuditRows` 从 accepted 尝试生成，分类 `system_zero_fill`。数据管理导出的校验原表只出真实行、校验表补齐九行（[dataset writer](../../main-process/vcc-financial-op-dataset-writer.js) `systemSnapshotRows`）。账单日期是 Excel 日期时按单元格实际日期定账期（`systemRowMonth`）：显示文字只是格式，`mm/dd/yyyy` 显示的 `06/11/2026` 按默认读法会被读成 11 月；显示文字按「月/日」「日/月」两种读法都对不上实际日期的月份时拒绝该主体（release 审查）。已有快照时同批拆成两份、余额又与已有不同，冲突审计同时记「币种」「财务余额」，两份互相关联。 |
 | 待确认表差异明细 | [review-difference-details.js](review-difference-details.js)、[review writer](../../main-process/vcc-financial-op-review-writer.js)、[review validator](../../main-process/vcc-financial-op-review-validator.js) | 准备阶段只数行；写出、回读各开只读事务现取，并先核对结果与数据集版本。不勾选或没有差异时产出与 v3.2.31 相同。 |
 | 删除首月期初重设首月 | [read-snapshot.js](read-snapshot.js) `openingDeleteResetsFirstMonth`、[destructive-write.js](destructive-write.js)、[mutation-policy.js](mutation-policy.js) `delete.reset-first-month` | 全模块没有归档、其他月份没有结果时，首月随期初清空；条件随删除证据进入预览 token，执行时在锁内重算。 |
 

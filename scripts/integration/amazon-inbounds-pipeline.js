@@ -560,6 +560,16 @@ async function run() {
       assert.deepEqual([preflight.keptRows, preflight.newRows], [2, 0]);
       assert.equal(links().filter((row) => row.statementNumber === 'ST-d2').length, 1);
       assert.equal(links().length, before);
+
+      // release 审查：整表回导时把 d2 的 Ref 改到 9 月 13 日、同时更正审批人。按内容、按号码都认不回 d2，
+      //   照收会让 d2 的原始行脱离关联表、之后重新制单再编一个号；整份拒绝，关联表不变。
+      const redated = await service.prepareLinkImport({ filePath: await edit(await exportLinks('redate-before.xlsx'), 'redate-and-fix.xlsx', (sheet, target) => {
+        sheet.getRow(target).getCell(13).value = '202609130022-100004';
+        sheet.getRow(target).getCell(7).value = 'Fixer';
+      }) });
+      assert.deepEqual([redated.status, redated.code], ['failed', 'lineage-redated'], redated.message);
+      assert.ok(redated.detailLines[0].includes('payment_id 20260913-0022 与删掉的 payment_id 20260912-0022'), redated.detailLines.join('\n'));
+      assert.deepEqual([links().length, links().filter((row) => row.statementNumber === 'ST-d2').length], [before, 1]);
     }],
     ['活动日志只记文件数、行数、payment_id 起止与回导范围，不出现店铺、卖家 ID 与金额', async () => {
       const text = JSON.stringify(logs);

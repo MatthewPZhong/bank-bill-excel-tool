@@ -100,6 +100,15 @@ function monthOfDate(value) {
   return iso ? iso.slice(0, 7) : null;
 }
 
+// 日期文字按“月/日”“日/月”两种读法各自得到的年月，只用来核对显示文字与单元格实际日期是否对得上，不用来定账期；
+//   认不出的读法为 null。
+function monthReadingsOfDate(value) {
+  return ['MDY', 'DMY'].map((dateParseOrder) => {
+    const date = formatDate(normalizeDateExportValue(text(value), { dateParseOrder, looseFallback: false }).date);
+    return date ? date.slice(0, 7) : null;
+  });
+}
+
 function monthEndIso(yearMonth) {
   const normalized = normalizeYearMonth(yearMonth);
   if (!normalized) return null;
@@ -454,6 +463,7 @@ module.exports = {
   normalizeYearMonth,
   normalizeDate,
   monthOfDate,
+  monthReadingsOfDate,
   monthEndIso,
   contentHash,
   pendingCanonicalValues,

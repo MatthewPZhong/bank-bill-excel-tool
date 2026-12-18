@@ -111,6 +111,10 @@ test('制单落库：写入关联表与运行记录，文件转为已制单', (t
     ]
   );
   assert.deepEqual([repo.countLinkRowsByRun(db, 1), repo.countLinkRowsByRun(db, 99)], [3, 0]);
+  assert.deepEqual(
+    [repo.linkRowRangeByRun(db, 1), repo.linkRowRangeByRun(db, 99)],
+    [{ total: 3, first: `${BATCH_DATE}-0001`, last: `${BATCH_DATE}-0003` }, { total: 0, first: null, last: null }]
+  );
   assert.deepEqual(repo.listLinkRowsByRun(db, 1).map((row) => row.batchNo), ['0001', '0002', '0003']);
   assert.deepEqual([repo.getRun(db, 1).ref, repo.getRun(db, 1).batchFrom, repo.getRun(db, 1).batchTo], [BATCH_DATE, '20260910-0001', '20260910-0003']);
   assert.equal(repo.getRun(db, 99), null);

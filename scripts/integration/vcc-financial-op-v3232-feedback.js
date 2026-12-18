@@ -4,6 +4,8 @@
 //           导出待确认表（勾选与不勾选「附带差异明细」）→ 数据管理导出系统财务OP 的校验原表与校验表
 //   链路二：首月 2026-08 运行并归档 → 2026-11 因上月未归档不能运行 → 解归档 2026-08 → 删除首月期初（首月清空）→
 //           直接运行 2026-11 并录入首月期初 → 归档；2026-08 改为早于首月
+//   链路三（release 审查）：系统财务OP 的账单日期是按 mm/dd/yyyy 显示的 Excel 日期，经真实导入 Worker 按单元格实际日期
+//           定账期，另一个月的余额不会顶替本月
 //
 // 用户可见输出契约与跨模块数据流变化，须端到端核对真实 XLSX 读写。
 //
@@ -13,6 +15,7 @@
 
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const XLSX = require('xlsx');
 
 const ROOT = path.resolve(__dirname, '../..');
 const { createVccFinancialOpService } = require(path.join(ROOT, 'src/main-process/vcc-financial-op-service'));
@@ -232,10 +235,41 @@ async function firstMonthResetChain() {
   }
 }
 
+async function usDateChain() {
+  console.log('---- 链路三：账单日期是 mm/dd/yyyy 显示的 Excel 日期 ----');
+  const month = '2026-06';
+  const env = createEnvironment({ dbPath: 'tool-data.sqlite' });
+  const service = createService(env);
+  try {
+    const systemRows = [
+      { 账单日期: '2026-06-11', 主体: 'PPUK', 币种: 'USD', 财务余额: '100' },
+      { 账单日期: '2026-11-06', 主体: 'PPUK', 币种: 'USD', 财务余额: '700' }
+    ].map((row) => ({ 业务部门: 'VCC', 财务主体余额: row.财务余额, 创建时间: `${month}-30 00:00:00`, ...row }));
+    const file = writeSheets(env, [
+      { name: '充值', type: T.RECHARGE, rows: [detailRow(month, 'PPUK', { 订单号: 'R-UK', 业务子类型: '充值', 我方到账金额: '10' })] },
+      { name: '系统', type: T.SYSTEM_OP, rows: systemRows }
+    ], 'us-dates.xlsx');
+    // 账单日期改成 Excel 日期序列值，按 mm/dd/yyyy 显示：46184 显示 06/11/2026（6 月 11 日），46332 显示 11/06/2026（11 月 6 日）。
+    const book = XLSX.readFile(file);
+    const sheet = book.Sheets['系统'];
+    [['A2', 46184], ['A3', 46332]].forEach(([ref, serial]) => { sheet[ref] = { t: 'n', v: serial, z: 'mm/dd/yyyy' }; });
+    XLSX.writeFile(book, file);
+    const imported = await importPaths(env, [file], { month, noDisputeDeclared: true, service });
+    const system = imported.byType.system_op;
+    const stored = env.db.prepare('SELECT balances_json, raw_json FROM vcc_fin_op_system_snapshots WHERE subject = ?').get('PPUK');
+    assertEq([system.status, system.insertedCount, stored && JSON.parse(stored.balances_json).USD, stored && JSON.parse(stored.raw_json).rows.length],
+      ['success', 1, '100', 1], '6 月按实际日期只取 06/11/2026 那一行（USD 100），11/06/2026 的 700 不顶替本月');
+  } finally {
+    await service.terminate();
+    env.close();
+  }
+}
+
 async function run() {
   console.log('==== VCC 财务OP v3.2.32 反馈集成验证 ====');
   await zeroFillAndDetailsChain();
   await firstMonthResetChain();
+  await usDateChain();
   const total = passed + failed;
   console.log(`\n==== ${passed}/${total} PASS ====`);
   if (failed > 0) {

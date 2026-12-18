@@ -1591,6 +1591,44 @@ test('系统财务OP补零后金额不同仍按冲突拦下；同批两个文件
   }
 });
 
+// release 审查：已有快照（USD=10）后同批导入 USD=0、EUR=0 两份。两份补零后余额相同但给出的币种不同，同时又与已有快照不同：
+//   两类证据都记下（币种、财务余额），两份尝试记录互相关联，有效余额不变。
+test('系统财务OP已有快照时同批拆成两份、余额又与已有不同：审计同时记下币种与财务余额，两份互相关联', (t) => {
+  const db = createDb();
+  t.after(() => db.close());
+  const existing = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({ USD: 10 }), currencies: ['USD'] }], fileName: 'usd-ten.xlsx'
+  });
+  repository.createImportBatch(db, { id: 'zc-both-1', targetMonth: '2026-05', fileCount: 1 });
+  assert.equal(importSystemOpGroup({ db, batchId: 'zc-both-1', targetMonth: '2026-05', files: [importFile(existing)] }).status, 'success');
+  const usdZero = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({}), currencies: ['USD'] }], fileName: 'usd-zero.xlsx'
+  });
+  const eurZero = writeWorkbook(t, {
+    snapshots: [{ subject: 'NEWCO', balances: zeroBalances({}), currencies: ['EUR'] }], fileName: 'eur-zero.xlsx'
+  });
+  repository.createImportBatch(db, { id: 'zc-both-2', targetMonth: '2026-05', fileCount: 2 });
+  const result = importSystemOpGroup({ db, batchId: 'zc-both-2', targetMonth: '2026-05', files: [importFile(usdZero), importFile(eurZero)] });
+  assert.equal(result.status, 'failed_conflict');
+  assert.equal(JSON.parse(db.prepare('SELECT balances_json FROM vcc_fin_op_system_snapshots').get().balances_json).USD, '10');
+
+  const attempts = db.prepare(`
+    SELECT id, comparison_attempt_id, message FROM vcc_fin_op_system_snapshot_attempts
+    WHERE import_record_id = ? AND disposition = 'idempotent_conflict' ORDER BY id
+  `).all(result.id);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts.map((row) => row.comparison_attempt_id), [attempts[1].id, attempts[0].id]);
+  assert.ok(attempts.every((row) => /币种不同，且与已入库的系统财务OP余额不一致/.test(row.message)));
+  const anomalies = db.prepare(`
+    SELECT abnormal_fields_json, diff_fields_json, description FROM vcc_fin_op_import_anomalies
+    WHERE import_record_id = ? AND category = 'idempotent_conflict' ORDER BY id
+  `).all(result.id);
+  assert.deepEqual(anomalies.map((row) => [JSON.parse(row.abnormal_fields_json), JSON.parse(row.diff_fields_json)]),
+    [[['币种', '财务余额'], ['币种', '财务余额']], [['币种', '财务余额'], ['币种', '财务余额']]]);
+  assert.match(anomalies[0].description, /本文件：USD.*与已入库的系统财务OP余额也不一致/);
+  assert.match(anomalies[1].description, /本文件：EUR/);
+});
+
 test('系统财务OP补零不放宽其他校验：业务部门、金额、重复币种异常仍整主体过滤，本月没有行的主体不生成快照', (t) => {
   const db = createDb();
   t.after(() => db.close());
@@ -1665,4 +1703,56 @@ test('系统财务OP导入记录的通用结果带上补零：批次中途取消
   const record = importSystemOpGroup({ db, batchId: 'partial-1', targetMonth: '2026-05', files: [importFile(entry)] });
   const stored = storedRecordResult(repository.getImportRecord(db, record.id), db);
   assert.deepEqual(stored.zeroFills, [{ subject: 'NEWCO', currencies: SUPPORTED_CURRENCIES.filter((currency) => currency !== 'USD') }]);
+});
+
+// v3.2.32 release 审查：账单日期是 Excel 日期、显示为 mm/dd/yyyy 时，按单元格实际日期定账期，
+//   不能把 06/11/2026（6 月 11 日）按“日/月”读成 11 月，让另一个月的余额顶替本月、其余币种再按 0 补齐。
+function usDateWorkbook(t, entries, fileName, dateFormat = 'mm/dd/yyyy') {
+  const rows = entries.map(({ serial, currency = 'USD', balance }) => ({
+    ...systemDataRows([{ subject: 'NEWCO', balances: { [currency]: balance }, currencies: [currency] }])[0],
+    账单日期: serial
+  }));
+  return writeWorkbook(t, {
+    rows,
+    fileName,
+    mutateSheet(sheet, firstDataRow) {
+      entries.forEach((_entry, index) => {
+        const cell = sheet[`A${firstDataRow + index}`];
+        assert.equal(cell.t, 'n');
+        cell.z = dateFormat;
+      });
+    }
+  });
+}
+
+test('系统财务OP账单日期是 mm/dd/yyyy 显示的 Excel 日期时按实际日期定账期，其他月份的余额不顶替本月', (t) => {
+  // 46184 = 2026-06-11（显示 06/11/2026），46332 = 2026-11-06（显示 11/06/2026）。
+  const entry = usDateWorkbook(t, [{ serial: 46184, balance: 100 }, { serial: 46332, balance: 700 }], 'us-dates.xlsx');
+  const [june] = readSystemOpSnapshots(entry.filePath, '2026-06', entry.sheetName);
+  assert.equal(june.balances.USD, '100');
+  assert.deepEqual(JSON.parse(june.rawJson).zeroFilledCurrencies, SUPPORTED_CURRENCIES.filter((currency) => currency !== 'USD'));
+  const [november] = readSystemOpSnapshots(entry.filePath, '2026-11', entry.sheetName);
+  assert.equal(november.balances.USD, '700');
+
+  // 正式导入同样按实际日期：6 月只入 100 那一行。
+  const db = createDb();
+  t.after(() => db.close());
+  repository.createImportBatch(db, { id: 'us-date-1', targetMonth: '2026-06', fileCount: 1 });
+  const record = importSystemOpGroup({ db, batchId: 'us-date-1', targetMonth: '2026-06', files: [importFile(entry)] });
+  assert.equal(record.status, 'success');
+  const stored = db.prepare('SELECT balances_json FROM vcc_fin_op_system_snapshots WHERE subject = ?').get('NEWCO');
+  assert.equal(JSON.parse(stored.balances_json).USD, '100');
+});
+
+test('系统财务OP账单日期显示文字按两种读法都对不上实际日期的月份时拒绝该主体，不猜账期', (t) => {
+  // 显示格式写死成 11/30/2026，单元格实际是 2026-06-11。
+  const entry = usDateWorkbook(t, [{ serial: 46184, balance: 100 }], 'literal-date-format.xlsx', '"11/30/2026"');
+  assert.throws(
+    () => readSystemOpSnapshots(entry.filePath, '2026-06', entry.sheetName),
+    /账单日期.*显示为“11\/30\/2026”（2026-11），单元格实际日期属于 2026-06，无法确定账期/
+  );
+  // 显示为 dd/mm/yyyy 也照常按实际日期。
+  const dmy = usDateWorkbook(t, [{ serial: 46184, balance: 100 }], 'dmy-dates.xlsx', 'dd/mm/yyyy');
+  const [snapshot] = readSystemOpSnapshots(dmy.filePath, '2026-06', dmy.sheetName);
+  assert.equal(snapshot.balances.USD, '100');
 });

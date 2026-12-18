@@ -200,6 +200,37 @@ function conflictLine({ kind, batchNos, sourceBatchNos, withDetached, viaFormer 
   return `${rows} 的 7 个业务列与之前从关联表删掉的行相同，无法确定各自对应哪一行原始数据`;
 }
 
+// 改了制单日期、同时也改了业务列的行（v3.2.32 release 审查）。号码是“制单日期-Batch #”，改 Ref 里的日期就换了号码，
+//   业务列也改过时按内容、按号码都认不出原来那一行：照收会把它当成没有来源的手工行，原来那一行的原始行随之脱离关联表，
+//   之后重新制单会给同一笔再编一个号（v3.2.31 的号码只有 Batch #，改日期不换号码，按号码兜底能认回来）。
+//   这里找出这种情形：新增的行没有来源，而删掉的行里有一行 Batch # 与它相同、日期不同、来源没有被别的行接走。
+//   说不清是“同一笔改了日期和业务列”还是“删掉一笔、另加一笔”，整份拒绝，让用户分两次导入，不猜。
+//   added、modified 为 diffLinkRows 里带好来源的新增、修改行；返回 [{ row, removed: [被删的同 Batch # 行] }]。
+function redatedCorrections(added, modified, removed) {
+  const keptRawRows = new Set([...added, ...modified.map((item) => item.after)]
+    .map((row) => row.rawRowId ?? null).filter((id) => id !== null));
+  const droppedByBatchNo = new Map();
+  for (const row of removed) {
+    if ((row.rawRowId ?? null) === null || keptRawRows.has(row.rawRowId)) continue;
+    const list = droppedByBatchNo.get(row.batchNo);
+    if (list) list.push(row);
+    else droppedByBatchNo.set(row.batchNo, [row]);
+  }
+  if (!droppedByBatchNo.size) return [];
+  const found = [];
+  for (const row of added) {
+    if ((row.rawRowId ?? null) !== null) continue;
+    const dropped = droppedByBatchNo.get(row.batchNo);
+    if (dropped) found.push({ row, removed: dropped });
+  }
+  return found;
+}
+
+function redatedLine({ row, removed }) {
+  const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
+  return `${at}payment_id ${rowKey(row)} 与删掉的 payment_id ${removed.map(rowKey).join('、')} Batch # 相同、制单日期不同，7 个业务列也不一样`;
+}
+
 // current：库内关联表行（含 id 与来源）；incoming：parseLinkFile 的行；detachedRawRows：已制单、但关联表里已没有对应行的
 //   原始行（含 7 个业务列与离开关联表时的快照 lastSnapshot）；formerWritings：原始行在关联表里留过痕的写法
 //   （rawRowId 与 7 个业务列）。各处的取值都已规整。
@@ -222,6 +253,8 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
     else modified.push({ id: existing.id, before: existing, after: { ...row, ...lineage.get(row) } });
   }
   const removed = current.filter((row) => !incomingBatches.has(rowKey(row)));
+  // 只在没有来源冲突时再看：有冲突时整份已经拒绝。
+  const redated = conflicts.length ? [] : redatedCorrections(added, modified, removed);
 
   return {
     added,
@@ -231,6 +264,8 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
     usdMismatch,
     conflicts,
     conflictLines: conflicts.map(conflictLine),
+    redated,
+    redatedLines: redated.map(redatedLine),
     summary: {
       currentRows: current.length,
       incomingRows: incoming.length,
