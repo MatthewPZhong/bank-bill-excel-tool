@@ -1,5 +1,22 @@
 # 版本功能变更清单
 
+## v3.2.32（2026-12-17）
+
+本轮包含 3 个分支，均以 `v3.2.31` 标签（`907df0e6`）为基线，依次 `--no-ff` 合入：`feat/amazon-inbounds-daily-batch`（`0f7e442f` → `77f466f6`）、`feat/position-redo-ui-templates`（`0dcd492d` → `9a9a189e`）、`feat/vcc-finop-feedback-v3232`（`faa11a0c` → `d4f52f64`）。集成审查的修复为 `99a59c0d`。spec 见 `changes/v3.2.32/feat/<分支>/spec.md`。
+
+- **Amazon 每日 Batch**（[spec](../changes/v3.2.32/feat/amazon-inbounds-daily-batch/spec.md) D1–D4、R1–R9）：Batch # 为 4 位、每个制单日期从 `0001` 起，不另存计数器；Ref = 制单日期 + Batch # + `-` + 文件名后 6 位（`values.js` `fileNameRefSuffix`），payment_id = 制单日期-Batch #，均由（`batch_date`, `batch_no`）派生。确认汇率带预检的制单日期（`expectedBatchDate`），过了零点拒绝（`date-changed`）。重新制单沿用原日期、号与 Ref，只覆盖 FX Rate、USD。
+- **关联表迁移**（§6）：`rebuildAmazonInboundsLinkRows` 给 `amazon_inbounds_link_rows` 加 `batch_date`（旧行取 Ref），唯一键改为（`batch_date`, `batch_no`），保留 id 与 `sqlite_sequence`；有数据时先备份 `pre-amazon-inbounds-daily-batch`，失败回滚、下次启动重试，未完成时读写拒绝（`migration-pending`）。
+- **按日期查看、导出与回导**（§4.3）：`data:export` 入参改为 `{ section, date }`，`data:link-import:prepare` 新增 `{ date }`；只有缺省、null 与空串表示全部日期。按日期回导只比对、替换这一天的行（`outside-date`、`cross-date-duplicate`）；来源认定按（制单日期, Batch #）三层认领；同时改日期与业务列且原行有来源时整份拒绝（`lineage-redated`，release 审查 Finding 1）。主面板导出的默认文件名按本次运行的行现在的起止号取（`linkRowRangeByRun`）。
+- **VCC 系统财务OP 缺币种按 0**（[spec](../changes/v3.2.32/feat/vcc-finop-feedback-v3232/spec.md) 第一部分）：`buildSubjectSnapshot` 补零并在 `raw_json` 记 `zeroFilledCurrencies`，哈希只按余额；同 Sheet 有其他账期或日期认不出的同币种行时整主体拦下；审计分类 `system_zero_fill`。同批币种拆分按冲突拦下，已有快照时余额不同与币种拆分两类证据并记（Finding 4）。账单日期是数值单元格时按原值定账期（`systemRowMonth`，Finding 2）。
+- **VCC 待确认表附带差异明细**（第二部分）：勾选框默认勾选；准备阶段在同一只读快照里数每组行数写入清单，写出与回读校验逐组核对「计入本币种金额」合计与确认页生效发生额（`vcc-review-detail-mismatch`）；不建临时库、不读存档原件。
+- **VCC 删除首月期初重设首月**（第三部分）：全模块已归档结果、归档记录、已归档数据集与其他月份结果都为 0 时，删除预览带 `resetsFirstMonth` 并进入预览 token；执行步骤 `delete.reset-first-month`，审计记 `firstMonthReset: { from }`。
+- **平盘模板换新**（[spec](../changes/v3.2.32/feat/position-redo-ui-templates/spec.md) D1–D5、I1–I5）：三个按钮只改名；模板清单删 9 个旧平盘专用模板、加 10 个新 id（`position-gateway-inbound` 等），新增「配置表」分组、去掉「链接表」，模板总数 39；旧用户版本不读不删（B321）。
+- **测试**：新增集成脚本 `vcc-financial-op-v3232-feedback`；Amazon 集成、smoke 与单测覆盖每日编号、迁移、按日期导出与回导、来源认定；VCC 单测覆盖补零、差异明细、重设首月与 release 审查的两项修复。
+
+审查：Amazon、VCC 两条分支各 3 轮 Codex 审查；release 集成后 1 轮（P1 2、P2 4、P3 2），修复 6 条，手册随本版更新 1 条，登记 B324 1 条；集成审查的修复没有再经 Codex 复审。
+
+已知限制与顺延：见 `changes/v3.2.32/release.md`「遗留项处置」。
+
 ## v3.2.31（2026-12-16）
 
 本轮包含 1 个分支，以 `v3.2.30` 标签（`b201c6ae`）为基线，`--no-ff` 合入：`feat/statement-account-table`（`ddaedc5f` → `81d8f146`）。规则见 [spec](../changes/v3.2.31/feat/statement-account-table/spec.md)，实现见 [techdoc](../changes/v3.2.31/feat/statement-account-table/techdoc.md)。
