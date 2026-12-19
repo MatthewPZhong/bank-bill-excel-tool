@@ -63,14 +63,14 @@ const rawRow = (overrides = {}) => {
   };
   return [row.seq, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber, row.payableInr, row.approvedBy, row.approvedOn];
 };
-// 关联表一行：默认是 v3.2.32 起的写法，Ref（文本）= 制单日期 LINK_DATE + 4 位 Batch # + "-" + 文件名后 6 位。
+// 关联表一行：默认是 v3.2.33 起的写法，Ref（文本）= 制单日期 LINK_DATE + 4 位当天序号 seq + "-" + 文件名后 6 位，
+//   Batch # = 文件名后 6 位。给了 batchNo 就是 Batch # 列原样写的内容；给了 ref 就不再按 seq 拼。
 const LINK_DATE = '20261210';
-const linkRow = (overrides = {}) => {
-  const batchNo = overrides.batchNo ?? '0001';
+const linkRow = ({ seq = '0001', ...overrides } = {}) => {
   const row = {
     fileName: 'PS-100001.csv', storeName: '测试店铺', amazonSellerId: 'SELLER001', statementNumber: 'ST001', shipmentNumber: 'SH001',
-    payableInr: 1000, approvedBy: 'Tester', approvedOn: 46270.2305555556, batchNo, fxRate: 80, usd: 12.5,
-    sellerId: 'SELLER001', ref: `${LINK_DATE}${String(batchNo).padStart(4, '0')}-100001`, ...overrides
+    payableInr: 1000, approvedBy: 'Tester', approvedOn: 46270.2305555556, batchNo: '100001', fxRate: 80, usd: 12.5,
+    sellerId: 'SELLER001', ref: `${LINK_DATE}${seq}-100001`, ...overrides
   };
   return [row.fileName, row.storeName, row.amazonSellerId, row.statementNumber, row.shipmentNumber, row.payableInr,
     row.approvedBy, row.approvedOn, row.batchNo, row.fxRate, row.usd, row.sellerId, row.ref];
@@ -142,7 +142,7 @@ test('文件声明的使用范围比实际数据小时，范围之外的行照�
   assert.deepEqual(result.rows.map((row) => row.statementNumber), ['ST001', 'ST002']);
 
   const link = await parseLinkFile(await rewriteSheetXml(
-    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow(), linkRow({ batchNo: '0002' })]),
+    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow(), linkRow({ seq: '0002' })]),
     (xml) => xml.replace(/<dimension ref="[^"]*"\/>/, '<dimension ref="A1:M2"/>')
   ));
   assert.equal(link.ok, true, JSON.stringify(link));
@@ -294,7 +294,7 @@ test('金额、汇率、USD 要能写成 Excel 数值再读回来：数值过大
   ]));
   assert.deepEqual(numeric.detailLines, [2, 3, 4].map((row) => outOfRange(row, '[PayableToMerchant (INR)]')));
 
-  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 1e20 }), linkRow({ batchNo: '0002', payableInr: '1' + '0'.repeat(70) })]));
+  const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ usd: 1e20 }), linkRow({ seq: '0002', payableInr: '1' + '0'.repeat(70) })]));
   assert.deepEqual(link.detailLines, [outOfRange(2, 'USD'), outOfRange(3, '[PayableToMerchant (INR)]')]);
 });
 
@@ -316,8 +316,8 @@ test('xlsx 数值单元格里比 15 位有效数字还长的金额拒绝，不�
   const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow({ usd: 99999999999999.99 }),
-    linkRow({ batchNo: '0002', fxRate: 1.234567890123456 }),
-    linkRow({ batchNo: '0003', payableInr: 99999999999999.99 })
+    linkRow({ seq: '0002', fxRate: 1.234567890123456 }),
+    linkRow({ seq: '0003', payableInr: 99999999999999.99 })
   ]));
   assert.deepEqual(link.detailLines, [
     '第 2 行：USD 超过 15 位有效数字（单元格里的数比显示出来的长，可能带着公式的计算尾差），请用 ROUND 取整或重新输入后再导入',
@@ -347,7 +347,7 @@ test('关联表的 File Name 按原样读，不去首尾空格（库里存的是
   const result = await parseLinkFile(writeXlsx(dir, 'spaces.xlsx', [
     LINK_HEADERS,
     linkRow({ fileName: ' PS 01.csv ', storeName: '  测试店铺  ', sellerId: ' SELLER001 ' }),
-    linkRow({ batchNo: '0002', fileName: 'PS.csv' })
+    linkRow({ seq: '0002', fileName: 'PS.csv' })
   ]));
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.rows.map((row) => row.fileName), [' PS 01.csv ', 'PS.csv']);
@@ -420,7 +420,7 @@ test('数值写的标识：15 位有效数字以内的按那个数读，Excel �
 
   // 回导的关联表同一个口径。
   const link = await parseLinkFile(await rewriteSheetXml(
-    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 }), linkRow({ batchNo: '0002', sellerId: 1234567890123456 })]),
+    writeXlsx(dir, 'link.xlsx', [LINK_HEADERS, linkRow({ sellerId: 1.1 }), linkRow({ seq: '0002', sellerId: 1234567890123456 })]),
     (xml) => xml.replace('<v>1.1</v>', '<v>1.1000000000000001</v>')
   ));
   assert.deepEqual(link.detailLines, ['第 3 行：Seller ID 是超过 15 位有效数字的数值，无法确定原来的写法，请把该单元格改成文本后再导入']);
@@ -592,7 +592,7 @@ test('模板列之外有内容的行不当成空行跳过：整行贴偏、或�
   const link = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow(),
-    [...new Array(LINK_HEADERS.length).fill(null), ...linkRow({ batchNo: '0002' })]
+    [...new Array(LINK_HEADERS.length).fill(null), ...linkRow({ seq: '0002' })]
   ]));
   assert.equal(link.ok, false);
   assert.match(link.detailLines[0], /^第 3 行：模板之外的 N 列有内容；File Name 为空/);
@@ -733,14 +733,20 @@ test('只有表头、空文件、扩展名不支持、内容不是 xlsx、行数
   assert.match((await parseRawFile(writeCsv(dir, 'many-100001.csv', lines))).message, new RegExp(`数据行超过 ${MAX_DATA_ROWS} 行：many-100001\\.csv`));
 });
 
-const REF_FORMAT_PROBLEM = 'Ref 须为“制单日期 YYYYMMDD + 4 位 Batch # + - + 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+const REF_FORMAT_PROBLEM = 'Ref 须为“制单日期 YYYYMMDD + 4 位当天序号 + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
 
-test('回导的关联表：新写法的 Ref 读出制单日期，数值写的 Batch # 补足 4 位；v3.2.32 之前的 8 位 Ref 与 6 位 Batch # 照旧读', async (t) => {
+test('回导的关联表：新写法的制单日期与当天序号都从 Ref 读出，Batch # 写文件后 6 位或 v3.2.32 的 4 位号都认；v3.2.32 之前的 8 位 Ref 与 6 位 Batch # 照旧读', async (t) => {
   const dir = tempDir(t);
   const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
-    linkRow({ batchNo: 1 }),
-    linkRow({ statementNumber: 'ST002', batchNo: 2, payableInr: '2000.50', approvedOn: '2026/9/3 6:33 PM', usd: 25.01 }),
+    linkRow({ batchNo: 100001 }),
+    linkRow({ statementNumber: 'ST002', seq: '0002', payableInr: '2000.50', approvedOn: '2026/9/3 6:33 PM', usd: 25.01 }),
+    // v3.2.32 导出的文件：Batch # 列是 Ref 里的 4 位号（文本，或被 Excel 存成了数值）。
+    linkRow({ statementNumber: 'ST005', seq: '0003', batchNo: '0003' }),
+    linkRow({ statementNumber: 'ST006', seq: '0004', batchNo: 4 }),
+    // 文件后 6 位带前导零、全 0，被 Excel 存成了数值。
+    linkRow({ statementNumber: 'ST007', batchNo: 12, ref: '202612100005-000012' }),
+    linkRow({ statementNumber: 'ST008', batchNo: 0, ref: '202612100006-000000' }),
     // 旧数据：Ref 是 8 位日期（数值或文本），Batch # 是 6 位全局流水。只校验 8 位数字，文本的前导零照留。
     linkRow({ statementNumber: 'ST003', batchNo: 41800, ref: 20261210 }),
     linkRow({ statementNumber: 'ST004', batchNo: '041801', ref: '02010910' })
@@ -753,6 +759,10 @@ test('回导的关联表：新写法的 Ref 读出制单日期，数值写的 Ba
   });
   assert.deepEqual([result.rows[1].batchNo, result.rows[1].payableInr, result.rows[1].approvedOn], ['0002', '2000.5', '2026-09-03T18:33:00']);
   assert.deepEqual(result.rows.slice(2).map((row) => [row.batchDate, row.batchNo, row.ref]), [
+    ['20261210', '0003', '202612100003-100001'],
+    ['20261210', '0004', '202612100004-100001'],
+    ['20261210', '0005', '202612100005-000012'],
+    ['20261210', '0006', '202612100006-000000'],
     ['20261210', '041800', '20261210'],
     ['02010910', '041801', '02010910']
   ]);
@@ -763,71 +773,72 @@ test('回导的关联表：任一字段为空、格式不对或 payment_id 重�
   const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow({ sellerId: '' }),
-    linkRow({ batchNo: '0002', fxRate: 0 }),
+    linkRow({ seq: '0002', fxRate: 0 }),
     linkRow({ batchNo: 'B003', ref: '2026-12-10', usd: 'n/a', approvedOn: 'someday' }),
-    linkRow({ batchNo: '0004' }),
-    linkRow({ batchNo: 4 }),
-    linkRow({ batchNo: '0007', usd: 12.5099 }),
-    linkRow({ batchNo: '0008', usd: '12.50' }),
-    linkRow({ batchNo: '0009', fxRate: '94.5983291234567891' })
+    linkRow({ seq: '0004' }),
+    linkRow({ seq: '0004', batchNo: 4 }),
+    linkRow({ seq: '0007', usd: 12.5099 }),
+    linkRow({ seq: '0008', usd: '12.50' }),
+    linkRow({ seq: '0009', fxRate: '94.5983291234567891' })
   ]));
   assert.equal(result.ok, false);
   assert.match(result.message, /关联表校验未通过：link\.xlsx/);
   assert.deepEqual(result.detailLines, [
     '第 2 行：Seller ID 为空',
     '第 3 行：FX Rate 须为大于 0 的数字',
-    `第 4 行：Approved_On 不是有效的日期时间；USD 不是数字；${REF_FORMAT_PROBLEM}；Batch # 须为 4 位数字（v3.2.32 之前制单的为 6 位）`,
-    '第 6 行：制单日期与 Batch #（payment_id 20261210-0004）与第 5 行重复',
+    `第 4 行：Approved_On 不是有效的日期时间；USD 不是数字；${REF_FORMAT_PROBLEM}；Batch # 须为 6 位数字`,
+    '第 6 行：这一行的 payment_id 20261210-0004 与第 5 行重复',
     '第 7 行：USD 最多 2 位小数',
     '第 9 行：FX Rate 超过 15 位有效数字，Excel 无法精确保存'
   ]);
 });
 
-test('回导的关联表：Batch # 须与 Ref 里的号相同，位数跟着 Ref 的写法走（新写法 4 位、旧写法 6 位）；Ref 的日期须真实', async (t) => {
+test('回导的关联表：Batch # 须与 Ref 的后 6 位（或 v3.2.32 的 4 位号）对得上，旧写法须为 6 位；Ref 的日期须真实', async (t) => {
   const dir = tempDir(t);
   const result = await parseLinkFile(writeXlsx(dir, 'link.xlsx', [
     LINK_HEADERS,
     linkRow({ batchNo: '0005', ref: '202612100006-100001' }),
-    linkRow({ batchNo: '000007', ref: '202612100007-100001' }),
+    linkRow({ batchNo: '100002', ref: '202612100007-100001' }),
     linkRow({ batchNo: '1234567', ref: 20260910 }),
-    linkRow({ batchNo: '0001', ref: '202602300001-100001' }),
-    linkRow({ batchNo: '0001', ref: '202612100001-12345' })
+    linkRow({ ref: '202602300001-100001' }),
+    linkRow({ ref: '202612100001-12345' })
   ]));
   assert.equal(result.ok, false);
   assert.deepEqual(result.detailLines, [
-    '第 2 行：Batch # 0005 与 Ref 202612100006-100001 里的 0006 不一致',
-    '第 3 行：Batch # 须为 4 位数字',
+    '第 2 行：Batch # 0005 与 Ref 202612100006-100001 的后 6 位 100001 不一致',
+    '第 3 行：Batch # 100002 与 Ref 202612100007-100001 的后 6 位 100001 不一致',
     '第 4 行：Batch # 须为 6 位数字（Ref 是 8 位日期的旧数据）',
     `第 5 行：${REF_FORMAT_PROBLEM}`,
     `第 6 行：${REF_FORMAT_PROBLEM}`
   ]);
 });
 
-test('回导的关联表按（制单日期, Batch #）查重：不同日期的同一个 Batch # 照常读入，同一天的同一个号拒绝', async (t) => {
+test('回导的关联表按 payment_id（制单日期 + 当天序号）查重：同一个文件的行 Batch # 相同、不同日期的序号相同都照常读入，同一天的同一个序号拒绝', async (t) => {
   const dir = tempDir(t);
   const days = await parseLinkFile(writeXlsx(dir, 'days.xlsx', [
     LINK_HEADERS,
     linkRow(),
-    linkRow({ statementNumber: 'ST002', ref: '202612110001-100002' }),
+    linkRow({ statementNumber: 'ST004', seq: '0002' }),
+    linkRow({ statementNumber: 'ST002', batchNo: '100002', ref: '202612110001-100002' }),
     // 同一天的旧号 000001 与新号 0001 是不同的 payment_id。
     linkRow({ statementNumber: 'ST003', batchNo: '000001', ref: '20261210' })
   ]));
   assert.equal(days.ok, true, JSON.stringify(days));
-  assert.deepEqual(days.rows.map((row) => [row.batchDate, row.batchNo]), [['20261210', '0001'], ['20261211', '0001'], ['20261210', '000001']]);
+  assert.deepEqual(days.rows.map((row) => [row.batchDate, row.batchNo]), [['20261210', '0001'], ['20261210', '0002'], ['20261211', '0001'], ['20261210', '000001']]);
 
   const dup = await parseLinkFile(writeXlsx(dir, 'dup.xlsx', [
     LINK_HEADERS,
     linkRow(),
-    linkRow({ statementNumber: 'ST002', ref: '202612110001-100002' }),
-    // 文件名后 6 位不同，制单日期与 Batch # 相同：仍是同一个 payment_id。
-    linkRow({ statementNumber: 'ST003', ref: '202612100001-100003' }),
+    linkRow({ statementNumber: 'ST002', batchNo: '100002', ref: '202612110001-100002' }),
+    // 文件后 6 位（Batch #）不同，制单日期与当天序号相同：仍是同一个 payment_id。
+    linkRow({ statementNumber: 'ST003', batchNo: '100003', ref: '202612100001-100003' }),
     linkRow({ statementNumber: 'ST004', batchNo: 41800, ref: 20260910 }),
     linkRow({ statementNumber: 'ST005', batchNo: '041800', ref: '20260910' })
   ]));
   assert.equal(dup.ok, false);
   assert.deepEqual(dup.detailLines, [
-    '第 4 行：制单日期与 Batch #（payment_id 20261210-0001）与第 2 行重复',
-    '第 6 行：制单日期与 Batch #（payment_id 20260910-041800）与第 5 行重复'
+    '第 4 行：这一行的 payment_id 20261210-0001 与第 2 行重复',
+    '第 6 行：这一行的 payment_id 20260910-041800 与第 5 行重复'
   ]);
 });
 
@@ -844,7 +855,7 @@ test('回导的关联表不受单个原始表的行数上限约束：超过原�
   // 直接拼工作表 XML：十万行经表格库的对象模型要占大半个 GB，全量单测并行跑时会挤占别的用例。
   const text = (value) => `<c t="inlineStr"><is><t>${value}</t></is></c>`;
   const number = (value) => `<c><v>${value}</v></c>`;
-  // 台账跨很多天：从 12 月 1 日起，每天编满 9999 个 Batch # 再换下一天，同一个号在不同天反复出现。
+  // 台账跨很多天：从 12 月 1 日起，每天编满 9999 个序号再换下一天，同一个号在不同天反复出现。
   const ledgerKey = (index) => ({
     batchDate: `202612${String(1 + Math.floor((index - 1) / 9999)).padStart(2, '0')}`,
     batchNo: String(((index - 1) % 9999) + 1).padStart(4, '0')
@@ -855,7 +866,7 @@ test('回导的关联表不受单个原始表的行数上限约束：超过原�
       + `<row>${LINK_HEADERS.map(text).join('')}</row>`;
     for (let index = 1; index <= MAX_DATA_ROWS + 1; index += 1) {
       const { batchDate, batchNo } = ledgerKey(index);
-      const row = linkRow({ statementNumber: `ST${index}`, batchNo, ref: `${batchDate}${batchNo}-100001` });
+      const row = linkRow({ statementNumber: `ST${index}`, ref: `${batchDate}${batchNo}-100001` });
       yield `<row>${row.map((value) => (typeof value === 'number' ? number(value) : text(value))).join('')}</row>`;
     }
     yield '</sheetData></worksheet>';

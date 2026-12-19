@@ -18,12 +18,14 @@
     return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
   }
 
-  // 运行记录的起止是 payment_id 写法（日期-Batch #）：同一天时写成“制单日期 …，Batch # 起 - 止”。
+  // 运行记录的起止就是 payment_id。「Batch #」列是文件后 6 位、同一个文件的行都相同，说不清制了哪些行，这里不用它。
   function runRangeText(run) {
-    const [fromDate, fromBatch] = String(run.batchFrom || '').split('-');
-    const [toDate, toBatch] = String(run.batchTo || '').split('-');
-    if (fromDate && fromDate === toDate) return `制单日期 ${fromDate}，Batch # ${fromBatch} - ${toBatch}`;
     return `payment_id ${run.batchFrom} - ${run.batchTo}`;
+  }
+
+  // 预检给的是制单日期与当天序号的起止，拼成 payment_id。
+  function preflightRangeText(preflight) {
+    return `payment_id ${preflight.batchDate}-${preflight.batchFrom} - ${preflight.batchDate}-${preflight.batchTo}`;
   }
 
   function createAmazonInboundsController({ api, panel, modalHost }) {
@@ -266,12 +268,12 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
 
     function runSummaryText(preflight, remake) {
       if (!remake) {
-        return `本次制单 ${preflight.fileCount} 个文件，共 ${preflight.rowCount} 行，制单日期 ${preflight.batchDate}，Batch # ${preflight.batchFrom} - ${preflight.batchTo}`;
+        return `本次制单 ${preflight.fileCount} 个文件，共 ${preflight.rowCount} 行，${preflightRangeText(preflight)}`;
       }
       const fresh = preflight.newRows > 0
-        ? `，${preflight.newRows} 行按制单日期 ${preflight.batchDate} 分配新的 Batch # ${preflight.batchFrom} - ${preflight.batchTo}`
+        ? `，${preflight.newRows} 行按今天的日期新编 ${preflightRangeText(preflight)}`
         : '';
-      return `重新制单 ${preflight.rowCount} 行：${preflight.keptRows} 行沿用原制单日期与 Batch #${fresh}`;
+      return `重新制单 ${preflight.rowCount} 行：${preflight.keptRows} 行沿用原 Ref 与 payment_id${fresh}`;
     }
 
     // 得到确认后的汇率文本；取消时为 null。【返回】回到第一步并保留已输入的值。
@@ -303,7 +305,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
             <p class="amazon-inbounds-fx-confirm">INR/USD = <strong data-role="fx-value"></strong></p>
             <p class="amazon-inbounds-fx-note notice-box">${escapeHtml(remake
     ? '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。'
-    : '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 按今天的日期接着编号，Ref = 日期 + Batch # + “-” + 文件名后 6 位。')}</p>
+    : '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。')}</p>
           </div>
           <div class="dialog-actions right">
             <button class="primary-btn small" type="button" data-action="confirm">确认</button>
@@ -408,7 +410,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           const agreed = await confirmDialog({
             title: '重新制单',
             message: `所选 ${prepared.fileCount} 个文件共 ${prepared.rowCount} 行，与之前导入的原始表完全一致。是否需要重新制单？`,
-            detailLines: ['重新制单沿用原制单日期与 Batch #，按重新置入的汇率覆盖 FX Rate 和 USD，Ref 与 payment_id 不变；已不在关联表里的行按今天的日期分配新的 Batch #。']
+            detailLines: ['重新制单按重新置入的汇率覆盖 FX Rate 和 USD，Batch #、Ref 与 payment_id 不变；已不在关联表里的行按今天的日期编新的 payment_id。']
           });
           if (!live(generation)) return null;
           if (!agreed) {

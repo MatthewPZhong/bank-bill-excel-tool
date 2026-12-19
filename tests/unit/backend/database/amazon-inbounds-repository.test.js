@@ -1,7 +1,7 @@
 'use strict';
 
 // Amazon Inbounds单管理仓储：入库、制单 / 重新制单落库、修订号过期回滚、级联删除、关联表整表替换、留痕、查询，
-//   v3.2.32 起的按制单日期编号（键为制单日期 + Batch #）、按日期取数，以及旧库关联表的重建迁移。
+//   v3.2.32 起的按制单日期编号（键为制单日期 + 当天序号 batch_no）、按日期取数，以及旧库关联表的重建迁移。
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
@@ -26,7 +26,7 @@ const rawRow = (ordinal, key) => ({
   approvedOn: '2026-09-05T05:32:00', fingerprint: `fp-${key}`
 });
 const rawFile = (fileName, keys) => ({ fileName, rows: keys.map((key, index) => rawRow(index + 1, key)) });
-// Ref = 制单日期 + 4 位 Batch # + "-" + 文件名后 6 位（仓储不校验写法，这里固定一个后缀）。
+// Ref = 制单日期 + 4 位当天序号 + "-" + 文件名后 6 位（仓储不校验写法，这里固定一个后缀）。
 const linkRow = (batchNo, overrides = {}) => {
   const batchDate = overrides.batchDate || BATCH_DATE;
   return {
@@ -56,7 +56,7 @@ function applyInserts(db, rows, ref = BATCH_DATE) {
   return repo.applyRun(db, { kind: 'run', fxRate: '80', ref, createdAt: 'x', historyOperation: 'remake', inserts: rows });
 }
 
-test('建表可重复执行，空库修订号为 0、没有 Batch #', (t) => {
+test('建表可重复执行，空库修订号为 0、没有当天序号', (t) => {
   const db = openDb(t);
   // 新库建出来就是新结构，再次执行不需要重建。
   assert.deepEqual(ensureAmazonInboundsSupport(db), { status: 'skipped' });
@@ -134,7 +134,7 @@ test('修订号过期时制单整体回滚，不写关联表、不改文件状�
   assert.equal(repo.getRun(db, 1), null);
 });
 
-test('重新制单落库：已有的行只覆盖汇率、USD，制单日期、Batch #、Ref 与其余列不变，原值留痕；运行记录的起止按 payment_id 跨日期取', (t) => {
+test('重新制单落库：已有的行只覆盖汇率、USD，制单日期、当天序号、Ref 与其余列不变，原值留痕；运行记录的起止按 payment_id 跨日期取', (t) => {
   const db = openDb(t);
   const { applied } = importAndRun(db, [rawFile('a.csv', ['a1', 'a2'])]);
   const [first, second] = repo.listAllLinkRows(db);
@@ -174,11 +174,11 @@ test('重新制单要覆盖的行已不存在时整体回滚', (t) => {
   assert.equal(repo.countLinkHistory(db), 0);
 });
 
-test('同一制单日期 Batch # 重复、Batch # 不是 4 或 6 位数字、制单日期不是 8 位数字、Ref 为空时数据库拒绝；不同日期可用同一个号', (t) => {
+test('同一制单日期序号重复、序号不是 4 或 6 位数字、制单日期不是 8 位数字、Ref 为空时数据库拒绝；不同日期可用同一个号', (t) => {
   const db = openDb(t);
   applyInserts(db, [linkRow('0001')]);
   assert.throws(() => applyInserts(db, [linkRow('0001', { statementNumber: 'other' })]), /UNIQUE/);
-  // Batch # 每天从 0001 起编：另一天的 0001 不冲突。
+  // 序号每天从 0001 起编：另一天的 0001 不冲突。
   applyInserts(db, [linkRow('0001', { batchDate: '20260911' })]);
   // 之前制单的行保留 6 位全局流水。
   applyInserts(db, [linkRow('000001', { ref: BATCH_DATE })]);
@@ -190,7 +190,7 @@ test('同一制单日期 Batch # 重复、Batch # 不是 4 或 6 位数字、制
   assert.deepEqual(repo.listAllLinkRows(db).map(keyOf), [[BATCH_DATE, '000001'], [BATCH_DATE, '0001'], ['20260911', '0001']]);
 });
 
-test('某个制单日期的最大 Batch #：只看这一天的 4 位号，旧行的 6 位全局流水不算', (t) => {
+test('某个制单日期的最大序号：只看这一天的 4 位号，旧行的 6 位全局流水不算', (t) => {
   const db = openDb(t);
   // 升级当天：同一天既有升级前的 6 位号（且字面上比 4 位号大），也有升级后按天编的号。
   applyInserts(db, [linkRow('000999', { ref: BATCH_DATE }), linkRow('0001'), linkRow('0002')]);
@@ -305,14 +305,14 @@ test('关联表分页取数：总数、偏移与每页行数', (t) => {
   const page = repo.listLinkRows(db, { offset: 1, limit: 1 });
   assert.deepEqual([page.total, page.offset, page.rows.map((row) => row.batchNo)], [3, 1, ['0002']]);
   assert.deepEqual(repo.listLinkRows(db, { offset: 5 }).rows, []);
-  // 按 id 取：结果按 Batch # 排，不存在的 id 不返回。
+  // 按 id 取：结果按序号排，不存在的 id 不返回。
   const ids = repo.listAllLinkRows(db).map((row) => row.id);
   assert.deepEqual(repo.listLinkRowsByIds(db, [ids[2], 9999, ids[0]]).map((row) => row.batchNo), ['0001', '0003']);
   assert.deepEqual(repo.listLinkRowsByIds(db, []), []);
   assert.deepEqual(repo.pageOf({ offset: -3, limit: 0 }), repo.pageOf());
 });
 
-test('关联表按制单日期取数：先按日期、再按 Batch # 排；给了日期只取那一天（分页、计数、全量），不给日期为全部', (t) => {
+test('关联表按制单日期取数：先按日期、再按序号排；给了日期只取那一天（分页、计数、全量），不给日期为全部', (t) => {
   const db = openDb(t);
   // 后一天的行先落库（id 更小），排序仍以日期在前。
   applyInserts(db, [linkRow('0001', { batchDate: '20260911' }), linkRow('0002', { batchDate: '20260911' })], '20260911');

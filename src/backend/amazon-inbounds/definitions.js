@@ -39,11 +39,13 @@ const HISTORY_OPERATION = Object.freeze({
   RAW_FILE_DELETE: 'raw-file-delete'
 });
 
-// Batch #：按制单日期每天从 0001 起编（v3.2.32）。v3.2.32 之前制单的行是 6 位全局流水，保留原样（旧写法）。
+// 当天序号（字段 batchNo、列 batch_no）：按制单日期每天从 0001 起编（v3.2.32），是 Ref 与 payment_id 里的 4 位号，也是行的键。
+//   v3.2.32 之前制单的行是 6 位全局流水，保留原样（旧写法）。
+//   v3.2.33 起关联表的「Batch #」列不再显示它，改为文件后 6 位（取自 Ref，见 values.js 的 displayBatchNumber）；旧写法的行仍显示 6 位流水。
 const BATCH_NUMBER_DIGITS = 4;
 const BATCH_NUMBER_MAX = 9999;
 const LEGACY_BATCH_NUMBER_DIGITS = 6;
-// Ref = 制单日期 YYYYMMDD + 4 位 Batch # + "-" + 制单文件名（去扩展名）的后 6 位数字。
+// Ref = 制单日期 YYYYMMDD + 4 位当天序号 + "-" + 制单文件名（去扩展名）的后 6 位数字。
 const REF_FILE_SUFFIX_DIGITS = 6;
 const FX_RATE_MAX_INTEGER_DIGITS = 9;
 const FX_RATE_MAX_DECIMALS = 8;
@@ -54,7 +56,7 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_DATA_ROWS = 100000;
 // 原始表【查看】最多取这么多行；完整内容用【另存为】。
 const RAW_PREVIEW_MAX_ROWS = 2000;
-// 回导的关联表是整张台账，不受单个原始表的上限约束。v3.2.32 起 Batch # 按天编号，行数上限不再跟 Batch # 的个数挂钩，
+// 回导的关联表是整张台账，不受单个原始表的上限约束。v3.2.32 起序号按天编，行数上限不再跟序号的个数挂钩，
 //   沿用之前的 999,999 行。
 const LINK_MAX_FILE_BYTES = 200 * 1024 * 1024;
 const LINK_MAX_DATA_ROWS = 999999;

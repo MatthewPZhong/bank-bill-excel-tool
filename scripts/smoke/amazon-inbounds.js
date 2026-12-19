@@ -1,6 +1,7 @@
 // v3.2.26：Amazon Inbounds单管理 smoke
-//   资金口径（USD 舍入、汇率校验、Batch # 续号、payment_id）与一条最短主链路（导入 → 制单 → 结果表），数据全部合成。
-//   v3.2.32：Batch # 按制单日期每天从 0001 起编，Ref = 日期 + Batch # + "-" + 文件名后 6 位，payment_id = 日期-Batch #。
+//   资金口径（USD 舍入、汇率校验、当天序号续号、Batch # 列、payment_id）与一条最短主链路（导入 → 制单 → 结果表），数据全部合成。
+//   v3.2.32：当天序号按制单日期每天从 0001 起编，Ref = 日期 + 当天序号 + "-" + 文件名后 6 位，payment_id = 日期-当天序号。
+//   v3.2.33：关联表的 Batch # 列改为文件后 6 位，Ref 与 payment_id 不变。
 //   细分用例见 tests/unit/backend/amazon-inbounds/ 与 tests/unit/main-process/amazon-inbounds-service.test.js。
 
 'use strict';
@@ -17,6 +18,7 @@ const {
   batchDateFromDate,
   buildPaymentId,
   buildRef,
+  displayBatchNumber,
   usdFromInr,
   validateFxRate
 } = require('../../src/backend/amazon-inbounds/values');
@@ -75,14 +77,15 @@ async function runAmazonInboundsSmokeTests() {
   check('A3.2 拒绝 0、负数、非数字、9 位小数',
     ['0', '-1', '9o', '1.123456789'].map((value) => validateFxRate(value).ok), [false, false, false, false]);
 
-  // A4：Batch # 按制单日期四位编号，从当天最大值往后续；制单日期取本机日期；payment_id = 日期-Batch #；
-  //   Ref = 日期 + Batch # + "-" + 文件名后 6 位数字。
+  // A4：当天序号按制单日期四位编号，从当天最大值往后续；制单日期取本机日期；payment_id = 日期-当天序号；
+  //   Ref = 日期 + 当天序号 + "-" + 文件名后 6 位数字；Batch # 列取 Ref 的后 6 位，8 位 Ref 的旧行仍是 6 位流水。
   check('A4.1 当天第一笔从 0001 起', allocateBatchNumbers(0, 2), ['0001', '0002']);
   check('A4.2 续号', allocateBatchNumbers(41, 1), ['0042']);
   check('A4.3 超过 9999 时不分配', allocateBatchNumbers(9999, 1), null);
   check('A4.4 payment_id', buildPaymentId(batchDateFromDate(new Date(2026, 8, 10, 23, 59, 59)), '0001'), '20260910-0001');
   check('A4.5 Ref', buildRef('20260910', '0001', 'PS-123456.csv'), '202609100001-123456');
   check('A4.6 文件名不以 6 位数字结尾时不出 Ref', buildRef('20260910', '0001', 'PS-123456 (1).csv'), '');
+  check('A4.7 Batch # 列', [{ batchNo: '0001', ref: '202609100001-123456' }, { batchNo: '041800', ref: '20260910' }].map(displayBatchNumber), ['123456', '041800']);
 
   // A5：最短主链路，迁移可重复执行；第二天制单从 0001 重新编号。
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'amazon-inbounds-smoke-'));
@@ -110,6 +113,7 @@ async function runAmazonInboundsSmokeTests() {
     check('A5.5 结果表由关联表派生', service.listResults({ date: '2026-09-10' }).rows,
       [['20260910-0001', 'SELLER-s1', '100.00', 'USD'], ['20260910-0002', 'SELLER-s2', '0.01', 'USD']]);
     check('A5.6 Ref', repo.listAllLinkRows(db).map((row) => row.ref), ['202609100001-100001', '202609100002-100001']);
+    check('A5.6.1 Batch # 列为文件后 6 位', service.listLinks({ date: '2026-09-10' }).rows.map((row) => row[8]), ['100001', '100001']);
     check('A5.7 没有待制单时不再制单', service.preflightRun().status, 'failed');
 
     clock = new Date(2026, 8, 11, 9, 0, 0);

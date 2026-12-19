@@ -53,7 +53,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         }),
         exportResult: () => ai.respond('exportResult', undefined, { status: 'success', filePath: '/fixture/result.xlsx', fileName: 'result.xlsx', rowCount: 24 }),
         listResults: (payload) => ai.respond('listResults', payload, () => ai.page(ai.resultHeaders, (n) => ['20260910-' + String(n).padStart(4, '0'), 'SELLER-' + n, '12.50', 'USD'], payload)),
-        listLinks: (payload) => ai.respond('listLinks', payload, () => ai.page(ai.linkHeaders, (n) => ['PS-000001.csv', '店铺', 'SELLER-' + n, 'ST-' + n, 'SH-' + n, '1,000.00', 'Tester', '2026/9/5 5:32 AM', String(n).padStart(4, '0'), '80.00000000', '12.50', 'SELLER-' + n, '20260910' + String(n).padStart(4, '0') + '-000001'], payload)),
+        listLinks: (payload) => ai.respond('listLinks', payload, () => ai.page(ai.linkHeaders, (n) => ['PS-000001.csv', '店铺', 'SELLER-' + n, 'ST-' + n, 'SH-' + n, '1,000.00', 'Tester', '2026/9/5 5:32 AM', '000001', '80.00000000', '12.50', 'SELLER-' + n, '20260910' + String(n).padStart(4, '0') + '-000001'], payload)),
         listRawFiles: (payload) => ai.respond('listRawFiles', payload, () => ({ status: 'success', revision: ai.state.revision,
           rows: ai.files.filter((file) => !payload.query || file.fileName.includes(payload.query)) })),
         getRawFile: (payload) => ai.respond('getRawFile', payload, () => ({ status: 'success', file: ai.files.find((file) => file.id === payload.fileId),
@@ -144,8 +144,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       disabled: [false, false, true, false], dialogs: 0
     });
     assert.equal(result.inputTitle, '置入汇率');
-    assert.equal(result.summary, '本次制单 2 个文件，共 24 行，制单日期 20260912，Batch # 0001 - 0024');
-    assert.equal(result.note, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 按今天的日期接着编号，Ref = 日期 + Batch # + “-” + 文件名后 6 位。');
+    assert.equal(result.summary, '本次制单 2 个文件，共 24 行，payment_id 20260912-0001 - 20260912-0024');
+    assert.equal(result.note, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。');
     assert.equal(result.label, 'INR/USD =');
     assert.deepEqual(result.inputButtons, ['完成', '取消']);
     assert.deepEqual(result.busy, [true, true, true, true]);
@@ -163,7 +163,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.runBeforeConfirm, 0);
     assert.deepEqual(result.run, { fxRate: '94.598329', expectedRevision: 4, expectedBatchDate: '20260912' });
     assert.deepEqual(result.done, {
-      status: '制单完成：24 行，制单日期 20260912，Batch # 0001 - 0024。可点击【导出文件】', tone: 'success',
+      status: '制单完成：24 行，payment_id 20260912-0001 - 20260912-0024。可点击【导出文件】', tone: 'success',
       disabled: [false, false, false, false], dialogs: 0
     });
     assert.equal(result.exported, '已导出本批结果表 24 行：result.xlsx');
@@ -217,8 +217,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.askButtons, ['确认', '取消']);
     assert.deepEqual(result.cancelled, { discard: 'remake-1', preflight: 0, status: '已取消重新制单' });
     assert.equal(result.fxTitle, '重新置入汇率');
-    assert.match(result.askText, /重新制单沿用原制单日期与 Batch #，按重新置入的汇率覆盖 FX Rate 和 USD，Ref 与 payment_id 不变/);
-    assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原制单日期与 Batch #，1 行按制单日期 20260912 分配新的 Batch # 0025 - 0025');
+    assert.match(result.askText, /重新制单按重新置入的汇率覆盖 FX Rate 和 USD，Batch #、Ref 与 payment_id 不变；已不在关联表里的行按今天的日期编新的 payment_id/);
+    assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原 Ref 与 payment_id，1 行按今天的日期新编 payment_id 20260912-0025 - 20260912-0025');
     assert.equal(result.fxNote, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。');
     assert.deepEqual(result.preflight, { remakeToken: 'remake-1' });
     assert.equal(result.confirmTitle, '请确认汇率');
@@ -482,7 +482,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual([result.links.rows, result.links.request, result.links.importDisabled, result.links.searchValue],
       [500, { query: '', date: today, offset: 0, limit: 500 }, false, '']);
     assert.deepEqual(result.links.numberCells, ['1,000.00', '80.00000000', '12.50']);
-    assert.deepEqual(result.links.firstRow, ['0001', '80.00000000', '12.50', 'SELLER-1', '202609100001-000001']);
+    assert.deepEqual(result.links.firstRow, ['000001', '80.00000000', '12.50', 'SELLER-1', '202609100001-000001']);
     assert.deepEqual(result.linksDated, { request: { query: '', date: '2026-09-10', offset: 0, limit: 500 }, clearDisabled: false });
     assert.deepEqual(result.linksCleared, { request: { query: '', date: '', offset: 0, limit: 500 }, value: '', clearDisabled: true, exportTitle: '日期已清空，导出全部数据' });
     assert.deepEqual(result.linksTypedThenDated, { request: { query: 'PS-', date: '2026-09-11', offset: 0, limit: 500 }, searchValue: 'PS-', extra: 0 });

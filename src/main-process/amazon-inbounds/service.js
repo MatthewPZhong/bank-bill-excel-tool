@@ -2,10 +2,12 @@
 
 // Amazon Inbounds单管理：导入原始表、置入汇率制单（生成关联表行）、导出本批结果表，以及数据管理。
 //   口径见 changes/v3.2.26/feat/amazon-inbounds-management/spec.md 与 changes/v3.2.32/feat/amazon-inbounds-daily-batch/spec.md；
-//   数据在主库 amazon_inbounds_* 表，结果表不单独存，始终由关联表派生（payment_id = 制单日期-Batch #）。
-//   v3.2.32 起 Batch # 按制单日期每天从 0001 起编，Ref = 制单日期 + Batch # + "-" + 文件名后 6 位；数据管理三栏按日期筛选与导出。
+//   数据在主库 amazon_inbounds_* 表，结果表不单独存，始终由关联表派生（payment_id = 制单日期-当天序号）。
+//   v3.2.32 起当天序号（batchNo）按制单日期每天从 0001 起编，Ref = 制单日期 + 当天序号 + "-" + 文件名后 6 位；数据管理三栏按日期筛选与导出。
+//   v3.2.33 起关联表的「Batch #」列显示文件后 6 位（displayBatchNumber），Ref 与 payment_id 的取值不变；
+//   口径见 changes/v3.2.33/feat/amazon-inbounds-batch-file-suffix/spec.md。给用户看的起止与上限都说 payment_id，不说 Batch #。
 //   预检结果放在内存令牌里并记下当时的修订号，写入时带回；期间数据变过则整体拒绝，不做部分写入。
-//   活动日志只写文件数、行数与 Batch # 起止，不写店铺、卖家 ID 与金额。
+//   活动日志只写文件数、行数与 payment_id 起止，不写店铺、卖家 ID 与金额。
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -40,6 +42,7 @@ const {
   buildPaymentId,
   buildRef,
   compactDateFromIso,
+  displayBatchNumber,
   fileNameRefSuffix,
   formatApprovedOnDisplay,
   formatBatchNumber,
@@ -61,6 +64,7 @@ const REF_FILE_NAME_CODE = 'ref-file-name';
 const OUTSIDE_DATE_CODE = 'outside-date';
 const CROSS_DATE_DUPLICATE_CODE = 'cross-date-duplicate';
 const REDATED_CODE = 'lineage-redated';
+const RENUMBERED_CODE = 'lineage-renumbered';
 const DATE_CHANGED_CODE = 'date-changed';
 const PENDING_OVER_CAPACITY_CODE = 'pending-over-capacity';
 const INVALID_DATE_MESSAGE = '所选日期无效，请重新选择';
@@ -86,22 +90,22 @@ function localDateTime(date) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-// 汇率弹窗里给用户看的是预检时的制单日期与 Batch # 起止；过了零点再确认，号码会按新的一天重新编，与看到的不同。
+// 汇率弹窗里给用户看的是预检时的制单日期与 payment_id 起止；过了零点再确认，号码会按新的一天重新编，与看到的不同。
 //   重新制单的令牌在这之前已经用掉，要从【导入文件】重新选原始表。
 function dateChangedProblem(expectedBatchDate, batchDate, { remake = false } = {}) {
   if (!expectedBatchDate || expectedBatchDate === batchDate) return null;
   return failed(
-    `制单日期已从 ${expectedBatchDate} 变为 ${batchDate}，Batch # 要按新的日期重新编号，未制单`,
+    `制单日期已从 ${expectedBatchDate} 变为 ${batchDate}，payment_id 要按新的日期重新编号，未制单`,
     [remake ? '请重新点击【导入文件】选择这些原始表，再重新制单' : '请重新点击【开始运行】'],
     DATE_CHANGED_CODE
   );
 }
 
-// 待制单的行合计超过一天的 Batch # 容量：【开始运行】一次全部制单，哪天都制不了（升级前一次导入了上万行时会这样）。
+// 待制单的行合计超过一天能编的号：【开始运行】一次全部制单，哪天都制不了（升级前一次导入了上万行时会这样）。
 //   与“当天剩下的号不够、第二天能制单”分开提示，给出能做下去的办法。
 function pendingOverCapacityProblem(pendingRowCount) {
   return failed(
-    `待制单的原始表共 ${pendingRowCount} 行，超过一天 ${BATCH_NUMBER_MAX} 个 Batch # 的上限，【开始运行】一次制不完，未制单`,
+    `待制单的原始表共 ${pendingRowCount} 行，超过一天最多制单 ${BATCH_NUMBER_MAX} 行的上限，【开始运行】一次制不完，未制单`,
     [
       '请在【数据管理】→「原始表」里对待制单的文件点【另存为】留一份，再删除其中一部分',
       `把删掉的文件拆成每份不超过 ${BATCH_NUMBER_MAX} 行（文件名仍以 6 位数字结尾），之后分几天导入、制单`
@@ -111,7 +115,7 @@ function pendingOverCapacityProblem(pendingRowCount) {
 }
 
 function batchOverflowMessage(batchDate) {
-  return `制单日期 ${batchDate} 的 Batch # 将超过 ${BATCH_NUMBER_MAX}，无法继续制单`;
+  return `制单日期 ${batchDate} 的 payment_id 编号将超过 ${BATCH_NUMBER_MAX}，无法继续制单`;
 }
 
 // 文件名去掉扩展名后不以 6 位数字结尾的，生成不了 Ref（v3.2.32 起导入时就拒绝，之前导入的文件在这里拦下）。
@@ -127,7 +131,7 @@ function refFileNameProblem(fileNames, { remake = false } = {}) {
       [
         ...listed,
         '这些文件还有行在关联表里，删除原始表会连同这些行一起删除，请不要删除',
-        '需要补回的行请在【数据管理】→「关联表」导出后手工加回（Ref 写成 日期 + 4 位 Batch # + - + 6 位数字），再导入'
+        '需要补回的行请在【数据管理】→「关联表」导出后手工加回（Ref 写成 日期 + 4 位当天序号 + - + 6 位数字，Batch # 写这 6 位数字；当天序号不能与当天已有的重复），再导入'
       ],
       REF_FILE_NAME_CODE
     );
@@ -167,7 +171,7 @@ function linkDisplayRow(row) {
     formatDecimalDisplay(row.payableInr, 2, { grouping: true }),
     row.approvedBy,
     formatApprovedOnDisplay(row.approvedOn) || row.approvedOn,
-    row.batchNo,
+    displayBatchNumber(row),
     formatDecimalDisplay(row.fxRate, 8),
     formatDecimalDisplay(row.usd, 2, { grouping: true }),
     row.sellerId,
@@ -316,7 +320,7 @@ function createAmazonInboundsService({
       pendingRowCount: overview.pendingRowCount,
       rawFileCount: overview.rawFileCount,
       linkRowCount: overview.linkRowCount,
-      // 今天制单时的下一个 Batch #（当天已到 9999 时为空串）。
+      // 今天制单时的下一个当天序号（当天已到 9999 时为空串）。
       nextBatchNo: formatBatchNumber(store.amazonInboundsMaxBatchNumber(batchDateFromDate(now())) + 1),
       lastRun,
       // 本批的关联表行被全部删掉（删原始表、回导关联表）后没有可导出的内容。
@@ -374,12 +378,12 @@ function createAmazonInboundsService({
           remakeToken: issueToken(TOKEN_TYPE.REMAKE, { revision, rawRowIds: plan.rawRowIds })
         };
       default: {
-        // 【开始运行】一次把待制单的行全部制单，Batch # 一天最多 9999 个（BATCH_NUMBER_MAX）：合计超过的话哪天都制不了单，
+        // 【开始运行】一次把待制单的行全部制单，当天序号一天最多 9999 个（BATCH_NUMBER_MAX）：合计超过的话哪天都制不了单，
         //   还会挡住之后导入的文件。当天剩下的号不够的情况不在这里拦（第二天能制单）。
         const pendingAfter = overview.pendingRowCount + plan.totalRows;
         if (pendingAfter > BATCH_NUMBER_MAX) {
           return failed(
-            `导入后待制单的原始表共 ${pendingAfter} 行，超过一天 ${BATCH_NUMBER_MAX} 个 Batch # 的上限，未导入`,
+            `导入后待制单的原始表共 ${pendingAfter} 行，超过一天最多制单 ${BATCH_NUMBER_MAX} 行的上限，未导入`,
             [
               ...(overview.pendingRowCount ? [`已导入、尚未制单的有 ${overview.pendingRowCount} 行，本次 ${plan.totalRows} 行`] : []),
               '【开始运行】会把待制单的行一次全部制单。请先对已导入的原始表制单，或把文件拆成每份不超过上限后分几天导入制单'
@@ -431,14 +435,14 @@ function createAmazonInboundsService({
 
   // —— 制单 / 重新制单 ——
 
-  // 重新制单的行：已有关联表行的沿用原 Batch #，只覆盖汇率、USD、Ref；关联表里已不存在的按新数据分配 Batch #。
+  // 重新制单的行：已有关联表行的沿用原制单日期、当天序号与 Ref，只覆盖汇率与 USD；关联表里已不存在的按新数据编号。
   function remakeItems(pending) {
     const items = store.amazonInboundsListRemakeItems(pending.rawRowIds);
     if (items.length !== new Set(pending.rawRowIds).size) return null;
     return { kept: items.filter((item) => item.linkRow), fresh: items.filter((item) => !item.linkRow) };
   }
 
-  // 置入汇率之前的概况，只读：本次制单的行数、制单日期与将分配的 Batch # 起止。文件名生成不了 Ref 的在这一步拦下。
+  // 置入汇率之前的概况，只读：本次制单的行数、制单日期与将分配的当天序号起止。文件名生成不了 Ref 的在这一步拦下。
   function preflightRun({ remakeToken } = {}) {
     const overview = store.amazonInboundsOverview();
     const batchDate = batchDateFromDate(now());
@@ -484,7 +488,7 @@ function createAmazonInboundsService({
     };
   }
 
-  // Ref = 制单日期 + Batch # + "-" + 制单文件名后 6 位。
+  // Ref = 制单日期 + 当天序号 + "-" + 制单文件名后 6 位；「Batch #」列取 Ref 的后 6 位，不另存。
   function newLinkRow(rawRow, batchDate, batchNo, fxRate) {
     return {
       batchDate,
@@ -506,8 +510,8 @@ function createAmazonInboundsService({
     };
   }
 
-  // 点【确认】汇率后执行。制单日期取此刻的本机日期，新行的 Batch # 接着这一天的最大号编；USD = ROUND(INR ÷ 汇率, 2)。
-  //   重新制单时已在关联表里的行沿用原来的制单日期、Batch # 与 Ref（payment_id 不变），只覆盖汇率与 USD。
+  // 点【确认】汇率后执行。制单日期取此刻的本机日期，新行的当天序号接着这一天的最大号编；USD = ROUND(INR ÷ 汇率, 2)。
+  //   重新制单时已在关联表里的行沿用原来的制单日期、当天序号与 Ref（payment_id 不变），只覆盖汇率与 USD。
   //   expectedBatchDate 为预检时的制单日期：要编新号、而日期已经变了时拒绝（不带时不核对）。
   function run({ fxRate, expectedRevision, remakeToken, expectedBatchDate } = {}) {
     const fx = validateFxRate(fxRate);
@@ -903,7 +907,7 @@ function createAmazonInboundsService({
 
   // —— 回导关联表（整表替换） ——
 
-  // 解析并与库内关联表按（制单日期, Batch #）比对，只读。有变化时返回确认令牌，确认页展示新增 / 修改 / 删除 / 不变的行数。
+  // 解析并与库内关联表按（制单日期, 当天序号）比对，只读。有变化时返回确认令牌，确认页展示新增 / 修改 / 删除 / 不变的行数。
   //   date（YYYY-MM-DD）跟着页面上选的日期：给了日期时只比对、替换这一天的行，文件里每一行的制单日期（Ref 里的日期）
   //   都必须是这一天，否则整份拒绝——导出某一天的关联表改完导回来，不会删掉其他日期的行。日期为空时整表替换。
   async function prepareLinkImport({ filePath, date } = {}) {
@@ -952,7 +956,7 @@ function createAmazonInboundsService({
     if (diff.conflicts.length) {
       return failed(
         '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',
-        [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Batch # 与 Ref，或把它们分几次导入（每次只动其中一行）'],
+        [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Ref（v3.2.32 之前制单的还有 Batch #），或把它们分几次导入（每次只动其中一行）'],
         'lineage-ambiguous'
       );
     }
@@ -966,6 +970,18 @@ function createAmazonInboundsService({
             + '否则删掉那一笔的原始行之后重新制单会再编一个号'
         ],
         REDATED_CODE
+      );
+    }
+    if (diff.renumbered.length) {
+      return failed(
+        `「${parsed.fileName}」里有 ${diff.renumbered.length} 行的当天序号和业务列都与现有关联表对不上，无法确定是不是原来那一笔，未导入`,
+        [
+          ...diff.renumberedLines.slice(0, 50),
+          ...(diff.renumbered.length > 50 ? [`等 ${diff.renumbered.length} 行`] : []),
+          '如果误改了当天序号（Ref 里日期后面的 4 位；v3.2.32 之前制单的是 Batch #），请改回原来的序号再导入。确实要改序号的，请分两次导入：先只改序号，再改业务列',
+          '如果是删掉一笔、另加一笔新的，也请分两次导入：先删，后加'
+        ],
+        RENUMBERED_CODE
       );
     }
     const base = {
