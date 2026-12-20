@@ -139,7 +139,9 @@ function createToolboxRow(input = {}) {
     effectiveStyleRef: freezeStyleRef(input.effectiveStyleRef),
     customFormat: !!input.customFormat,
     sourceFile: String(input.sourceFile || ''),
-    sourceSheet: String(input.sourceSheet || '')
+    sourceSheet: String(input.sourceSheet || ''),
+    // csv 严格核对引号时（rejectAmbiguousQuotes）才有：写了引号的列下标。
+    ...(input.quotedColumns ? { quotedColumns: input.quotedColumns } : {})
   });
 }
 

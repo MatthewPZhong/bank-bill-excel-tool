@@ -18,7 +18,7 @@ const {
 //   仅用于 readMeaningfulRowsHead 的「只读文件头部前 N 行」场景，规避 SheetJS 全量读大文件 OOM。
 const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
-const { assertCsvQuotes } = require('./csv-row-parser');
+const { inspectCsvQuotes } = require('./csv-row-parser');
 
 function ensureSupportedFile(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -2423,15 +2423,30 @@ function markNumberFormatCells(sheet, specials, { includeGeneral = false } = {})
 // v3.2.24 余额校验：数值单元格按数字格式显示的文本与数值不同时（如 1234 按 000000 显示为 001234）记下显示文本与数值
 //   （{ numberFormatText, numberValueText }），余额账单的账号据此核对。常规格式不记（常规格式下长数字显示成科学计数法，
 //   值本身没有歧义）。追加在已有标记上（公式的缓存结果、按原文还原的长整数同样核对）。
+//   v3.2.33 线下调拨单：数字格式是日期或时间的另记 { dateNumberFormat: true }，这样的数值是日期序号，不是金额；
+//   读取库显示不出来的格式（dd.mm.yyyy、000,000 等，cell.w 为空）没有显示文本，只记 { numberFormatUnrendered: true }。
+//   各语言版本的内置格式文件里只有编号（中文版的「12月1日」是 58 号），读取库给不出格式代码（cell.z 为空，xlsx 只有第一格如此），
+//   显示文本是用近似的写法代替的（12/1/26、0:00:00）：看样子认出是日期、时间，同样不记显示文本。
+//   xls 里 32–36 号（「12时30分」等）读取库当成常规格式，认不出来。
+const BUILTIN_DATE_DISPLAY = /^\d{1,2}\/\d{1,2}\/\d{2}(?!\d)|^\d+:\d{2}/;
+
 function markNumberDisplayTextCells(sheet, specials) {
   const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
   if (!denseRows) return;
   denseRows.forEach((row, r) => {
     if (!Array.isArray(row)) return;
     row.forEach((cell, c) => {
-      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || typeof cell.w !== 'string') return;
-      if (typeof cell.z !== 'string' || cell.z === 'General' || cell.w.trim() === String(cell.v)) return;
-      specials.addCellFacts(r, c, { numberFormatText: cell.w, numberValueText: String(cell.v) });
+      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || cell.z === 'General') return;
+      const rendered = typeof cell.w === 'string';
+      if (rendered && cell.w.trim() === String(cell.v)) return;
+      if (typeof cell.z !== 'string') {
+        if (rendered && BUILTIN_DATE_DISPLAY.test(cell.w)) specials.addCellFacts(r, c, { numberFormatUnrendered: true, dateNumberFormat: true });
+        return;
+      }
+      specials.addCellFacts(r, c, {
+        ...(rendered ? { numberFormatText: cell.w, numberValueText: String(cell.v) } : { numberFormatUnrendered: true }),
+        ...(XLSX.SSF.is_date(cell.z) ? { dateNumberFormat: true } : {})
+      });
     });
   });
 }
@@ -4170,14 +4185,16 @@ function readWorkbookRowsUnchecked(filePath, {
       if (!isOLE2 && !isZIP) {
         const body = raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
         const content = body.toString('utf-8');
-        // v3.2.33 线下调拨单：引号没关闭或写在文字中间、会把后面的列与行并进一格时报错（默认宽松，其他调用方不变）
-        if (rejectAmbiguousCsvQuotes) assertCsvQuotes(content);
+        // v3.2.33 线下调拨单：引号没关闭或写在文字中间、会把后面的列与行并进一格时报错（默认宽松，其他调用方不变）；
+        //   各行写了引号的列另附在不可枚举属性 quotedColumns 上（与返回的行一一对应），判断金额是不是被逗号拆开时用
+        const quotedColumns = rejectAmbiguousCsvQuotes ? inspectCsvQuotes(content, { blankrows }) : null;
         // 每行原文与整行摘要只用于重复账单过滤（markErrorCells）；跨 Sheet 回填只要逐格标记，不为整表逐行计算摘要
         const rows = parseCsvText(content, { blankrows, withSources: markErrorCells, withDisplayText: exactSourceText });
         const result = rowLimit > 0 ? rows.slice(0, rowLimit) : rows;
         if (result !== rows && Array.isArray(rows.displayText)) {
           Object.defineProperty(result, 'displayText', { value: rows.displayText.slice(0, result.length), enumerable: false });
         }
+        if (quotedColumns) Object.defineProperty(result, 'quotedColumns', { value: quotedColumns, enumerable: false });
         // v3.2.19 重复账单过滤：每行附该行原文的摘要（列下标 -2，见 collectSpecialCells），原文完全相同的行才可能判为重复——
         //   解析器会吞掉未加引号字段中间的引号（SALE 2" X" 与 SALE 2 X 读成同一文本）等。
         //   有不能按 UTF-8 解码的字节时，不同的原文可能解出同一替换字符（如 café、cafè 都成 caf�），

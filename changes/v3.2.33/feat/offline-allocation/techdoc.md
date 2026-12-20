@@ -55,11 +55,15 @@
 
 读取器不提供「这一格是不是公式」，所以金额的浮点尾差按固定的小数位数判断（`values.js` `NUMBER_TAILS`），不区分公式与数值。文件原文与读到的数值按 `losesDigits` 逐位比较。
 
-csv 的列数按文件里实际的列数算（`inspectCsvColumns`）。数字被逗号拆开的识别在 `file-service/csv-split-number.js`，与表格文件数据处理共用：千分位逐格往右拼，最多 7 段；小数逗号单看一行分不清（后面可能本来就是一列两位数的代码），由调用方要求每一行都像才算。
+csv 的列数按文件里实际的列数算（`inspectCsvColumns`）。数字被逗号拆开的识别在 `file-service/csv-split-number.js`，与表格文件数据处理共用：千分位逐格往右拼，最多 7 段；小数逗号单看一行分不清（后面可能本来就是一列两位数的代码），要每一行都像才算；是不是全为零按拼回去的写法看（`0 | 56` 是 0.56）。金额、账户列读到前一列后半截的情形只看紧挨着的那一列，金额还要求往后挪的那一格是金额或空白，否则前一列多半是序号。写了引号的列（`quotedColumns`，由引号核对顺带给出）不参与识别。
 
-csv 的引号由 `file-service/csv-row-parser.js` 的 `assertCsvQuotes` 在解析前核对（读取选项 `rejectAmbiguousCsvQuotes`，默认关闭，只有本模块打开；网银账单等其他调用方读法不变）。只拒绝会吞掉逗号或换行的引号，判定写在该文件的 `onQuoteError` 注释里。查不出的一种：没关闭的引号恰好在后面某一格的末尾「关上」，按 csv 语法完全合法，行数会少。
+csv 的引号由 `file-service/csv-row-parser.js` 的 `inspectCsvQuotes` 在解析前核对（读取选项 `rejectAmbiguousCsvQuotes`，默认关闭，只有本模块打开；网银账单等其他调用方读法不变）。只拒绝会吞掉逗号或换行的引号，判定写在该文件的 `onQuoteError` 注释里。查不出的一种：没关闭的引号恰好在后面某一格的末尾「关上」，按 csv 语法完全合法，行数会少。
 
-xlsx 的数值原文核对不了时，读取器给 `numberLiteralUnverified`（工作表的写法异常，逐格对不上坐标或原文不是数字），`source-cell.js` 据此按「读不出原文」处理。实测 SheetJS、ExcelJS 写出的文件（含公式、共享与数组公式、条件格式、批注、合并单元格、带前缀的命名空间、Strict 格式）都没有这个标记。扩展名是 .xls 的逗号分隔文本由 SheetJS 补成一样宽，列数不可用，直接拒绝（`isCommaSeparatedText`，分隔符的判断与 SheetJS 相同）。
+xlsx 的数值原文核对不了时，读取器给 `numberLiteralUnverified`（工作表的写法异常，逐格对不上坐标或原文不是数字），`source-cell.js` 据此按「读不出原文」处理。实测 SheetJS、ExcelJS 写出的文件（含公式、共享与数组公式、条件格式、批注、合并单元格、带前缀的命名空间、Strict 格式）都没有这个标记。扩展名是 .xls 的逗号分隔文本由 SheetJS 补成一样宽，列数不可用，直接拒绝（`isCommaSeparatedText`，分隔符的判断与 SheetJS 相同）。原生日期格（`t="d"`）的原文不是数字，同样会带上这个标记，按读取层换算出的序号（`isoDateCells`）认出来后照常读。
+
+日期格式的数值由 `markNumberDisplayTextCells` 附 `dateNumberFormat`，`source-cell.js` 据此不当成金额。读取库有两处给不出显示文本或格式代码，另附 `numberFormatUnrendered`：年月日用点分隔的格式（`dd.mm.yyyy`）与 `000,000`，它格式化时报错；中文版 Excel 的「12月1日」等内置格式在文件里只有编号（27–36、50–58），它用 `12/1/26` 代替，按这个样子认。xls 里 32–36 号（「12时30分」等）它当成常规格式，认不出来。这些都是附加的标记，余额校验、网银账单不看。
+
+模板文件：导入按 UTF-8 严格解码，坏字节直接报错；`assertIntactText` 要求名称、表头、来源、固定值、账号都是字符串。上限 `MAX_TEMPLATE_FILE_BYTES`（50 MB）导出与导入共用；账户映射的条数没有限制，50 MB 约合 50 万条（20 位账号实测 10 万条 9.8 MB）。
 
 只读第一个工作表；工作簿有多个工作表时再读一次其余各表，有内容的列进提示（`source-preview.js` `listUnreadSheets`）。日期按列记录「只能按相反先后读」与「两种都读得通」的行，两者同时出现才提示（`values.js` `dateOrderOf`）。
 

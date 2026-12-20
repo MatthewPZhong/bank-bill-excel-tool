@@ -7,6 +7,7 @@
 //         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
 //         xlsx 文字里大写的 _XHHHH_ 写法在导入时就指出、不能运行；
 //         csv 的引号没有关闭、金额里的逗号没加引号多拆出一列时整次失败并指出行号，导出执行记录覆盖已有文件；
+//         1904 日期系统的工作簿里，日期、时刻、时长写进明细与数透都不变；数据管理的日期写法不对时报错，不当成全部日期；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
 // 流程与执行记录在主库 table_file_*；明细行不进任何数据库。全部数据为临时合成数据。
@@ -354,6 +355,14 @@ async function run() {
         assert.deepEqual(fs.readdirSync(outputs).sort(), before, '不留输出');
         assert.equal(service.getRun(failed.runId).run.status, 'error');
       }
+      // 每一行都不足 1 的小数逗号、行末又是空列：拆开后金额读成 0，同样失败。
+      ids.decimal = service.saveFlow({ name: '小数逗号', chain: 'merge', config: { expectedHeaders: ['Currency', 'Amount', 'Memo'], output: { format: 'csv', fieldFormats: [] },
+        pivots: [{ sheetName: '合计', rowFields: ['Currency'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } }).id;
+      fs.writeFileSync(source, '\ufeffCurrency,Amount,Memo\r\nEUR,0,56,\r\nEUR,0,10,\r\n');
+      await service.importFiles([source], { flowId: ids.decimal });
+      const decimal = await service.run({ flowId: ids.decimal, outputDir: outputs });
+      assert.equal(decimal.status, 'error');
+      assert.match(decimal.message, /文件「错位\.csv」每一行都比表头多出 1 列，而且都有像是被逗号拆开的数字/);
       // 成对的引号照常：金额带千分位，备注里有逗号与换行。
       fs.writeFileSync(source, `\ufeff${[headers.join(','), '甲,USD,"1,234.56"', '"乙, 第一行\r\n第二行",USD,200'].join('\r\n')}\r\n`);
       await service.importFiles([source], { flowId: ids.misaligned });
@@ -366,6 +375,34 @@ async function run() {
       assert.equal((await service.exportRecords({ section: 'runs', search: '错位合并' }, target)).status, 'success');
       assert.equal(readBack(target)[0].rows.length, 4, '表头与三次运行');
       assert.deepEqual(fs.readdirSync(temporary).filter((name) => name.endsWith('.tmp')), []);
+    }],
+    ['1904 日期系统的工作簿：日期、时刻、累计时长写进明细与数透都不变；数据管理的日期写法不对时报错', async () => {
+      const headers = ['Day', 'Clock', 'Elapsed', 'Amount'];
+      ids.clock = service.saveFlow({ name: '时间合并', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'xlsx', fieldFormats: [] },
+        pivots: [{ sheetName: '合计', rowFields: ['Day', 'Clock', 'Elapsed'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: false }] } }).id;
+      // 2026-12-18 在两种日期系统里的序号是 46374 与 44912；时刻、时长是同一个数。
+      const write = (name, day, date1904) => {
+        const sheet = XLSX.utils.aoa_to_sheet([headers, [day, 0.5, 1.0625, 3]]);
+        for (const [cell, format] of [['A2', 'yyyy-mm-dd'], ['B2', 'h:mm:ss'], ['C2', '[h]:mm:ss']]) sheet[cell].z = format;
+        const book = XLSX.utils.book_new();
+        book.Workbook = { WBProps: { date1904 } };
+        XLSX.utils.book_append_sheet(book, sheet, 'Sheet1');
+        XLSX.writeFile(book, file(name));
+        return file(name);
+      };
+      await service.importFiles([write('时间_1904.xlsx', 44912, true), write('时间_1900.xlsx', 46374, false)], { flowId: ids.clock });
+      const result = await service.run({ flowId: ids.clock, outputDir: outputs });
+      assert.equal(result.status, 'success', result.message);
+      const sheets = readBack(path.join(result.outputDir, '时间合并.xlsx'));
+      const { sheet } = sheets.find((item) => item.name !== '合计');
+      for (const row of [2, 3]) {
+        assert.deepEqual(['A', 'B', 'C'].map((name) => [sheet[`${name}${row}`].v, sheet[`${name}${row}`].w]),
+          [[46374, '2026-12-18'], [0.5, '12:00:00'], [1.0625, '25:30:00']], `第 ${row} 行`);
+      }
+      assert.deepEqual(sheets.find((item) => item.name === '合计').rows.slice(1), [['2026-12-18', '12:00:00', '25:30:00', 6]]);
+
+      const badDate = service.listRecords({ section: 'runs', search: '', date: '2026-02-31' });
+      assert.deepEqual([badDate.status, badDate.message], ['error', '日期无效，请重新选择']);
     }],
     ['删除流程不影响已有执行记录；活动日志只记计数，不含字段值、金额与路径', async () => {
       assert.equal(service.deleteFlow(ids.csv).status, 'success');

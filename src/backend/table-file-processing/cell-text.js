@@ -20,15 +20,19 @@ function pad(value, width = 2) {
   return String(value).padStart(width, '0');
 }
 
+function clockText(seconds) {
+  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}`;
+}
+
 // 1900 日期系统的序列号 → 日期文字。带时间部分时附 hh:mm:ss；纯时间（整数部分为 0）只给时间。超范围返回 null。
 function serialToDateText(serial) {
   const value = Number(serial);
   if (!Number.isFinite(value) || value < 0 || value >= MAX_EXCEL_SERIAL + 1) return null;
   let days = Math.floor(value);
   let seconds = Math.round((value - days) * 86400);
+  // 没有日期的时刻四舍五入到整秒后满一天（23:59:59.9）：回到 00:00:00，不进位成 1900-01-01。
+  if (days === 0) return clockText(seconds % 86400);
   if (seconds >= 86400) { days += 1; seconds = 0; }
-  const time = `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}`;
-  if (days === 0) return time;
   let dateText;
   if (days === 60) {
     dateText = '1900-02-29'; // Excel 沿用的并不存在的一天
@@ -38,31 +42,40 @@ function serialToDateText(serial) {
     const date = new Date(epoch + days * MS_PER_DAY);
     dateText = `${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
   }
-  return seconds === 0 ? dateText : `${dateText} ${time}`;
+  return seconds === 0 ? dateText : `${dateText} ${clockText(seconds)}`;
 }
 
-// 累计时长（[h]:mm 一类格式）→ 总时数的文字，如 1.0625 天给 25:30:00。
-function elapsedText(serial) {
+// 时长 → 总时数的文字，如 1.0625 天给 25:30:00，负的带负号。超范围返回 null。
+function durationText(serial) {
   const value = Number(serial);
-  if (!Number.isFinite(value) || value < 0 || value >= MAX_EXCEL_SERIAL + 1) return null;
-  const seconds = Math.round(value * 86400);
-  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}`;
+  if (!Number.isFinite(value) || Math.abs(value) >= MAX_EXCEL_SERIAL + 1) return null;
+  const seconds = Math.round(Math.abs(value) * 86400);
+  return `${value < 0 && seconds > 0 ? '-' : ''}${clockText(seconds)}`;
 }
 
 function isDateFormattedNumber(cell) {
   return cell.cellType === 'number' && classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike;
 }
 
-function dateCellText(cell) {
-  const raw = String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue);
+// 只显示时间的单元格里是时长还是当天时刻：累计时长格式（[h]:mm）与负数是 'duration'，不足一天的是 'clock'；
+//   值带日期的、显示日期的格式返回 ''。时长与时刻在 1900 与 1904 两种日期系统里数值相同，不换算
+//   （换算会给时长加 1462 天，或多出 1904-01-01 这样的日期，与另一种工作簿里的同一时刻对不上）。
+function timeValueKind(cell) {
   // 公共分类会把 AM/PM 里的 m 当成月份，先去掉（同 biz-op-check/row-rules.js）。
   const format = classifyExcelNumberFormat(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''));
+  const value = Number(cell.rawLexicalValue);
+  if (cell.cellType !== 'number' || format.kind !== 'time' || !Number.isFinite(value)) return '';
+  if (format.isElapsedTime || value < 0) return 'duration';
+  return value < 1 ? 'clock' : '';
+}
+
+function dateCellText(cell) {
+  const raw = String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue);
   let serial = raw;
-  // 只显示时间的格式：累计时长、不足一天的当天时刻，在 1900 与 1904 两种日期系统里数值相同，不换算
-  //   （换算会多出 1904-01-01 这样的日期，与另一种工作簿里的同一时刻对不上）。
-  if (format.kind === 'time') {
-    const text = format.isElapsedTime ? elapsedText(raw) : (Number(raw) < 1 ? serialToDateText(raw) : null);
-    if (text !== null) return text;
+  const timeKind = timeValueKind(cell);
+  if (timeKind) {
+    const text = timeKind === 'duration' ? durationText(raw) : serialToDateText(raw);
+    return text === null ? raw : text;
   }
   if (cell.sourceDateSystem === 1904) {
     try { serial = serial1904To1900(raw); } catch (_error) { return raw; }
@@ -184,5 +197,6 @@ module.exports = {
   isDateFormattedNumber,
   normalizeNumberText,
   serialToDateText,
-  significantDigits
+  significantDigits,
+  timeValueKind
 };

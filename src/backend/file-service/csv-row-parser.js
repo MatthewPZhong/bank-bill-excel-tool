@@ -19,7 +19,8 @@ const CSV_DELIMITER_OR_BREAK = /[,\r\n]/;
 // 引号前允许的内容：空白与一个 =（="00123" 是让 Excel 按文本显示的写法）。
 const CSV_QUOTE_LEAD = /^\s*=?\s*$/;
 
-// onRow(cells)：每行同步回调一次，cells 为字符串数组。blankrows 为 false 时不回调没有有效内容的行（与 parseCsvText 一致）。
+// onRow(cells, quotedColumns)：每行同步回调一次，cells 为字符串数组；quotedColumns 为写了引号的列下标（升序），只在提供 onQuoteError
+//   时才有，这一行一个引号都没有时为 null。blankrows 为 false 时不回调没有有效内容的行（与 parseCsvText 一致）。
 // maxRecordChars / onRecordTooLong：一条记录的原文（不含行尾换行）超过这么多字符时调用 onRecordTooLong(字符数)，
 //   由它抛错中止；不提供时不限制。两处核对：每行交付之前（结果不随分块位置变化——超限的行与它的换行落在
 //   同一块里也会被拒绝），以及每次 push 结束时对尚未结束的记录（未闭合的引号会把其后的全部内容并进一个字段，
@@ -51,10 +52,14 @@ function createCsvRowParser({ onRow, blankrows = false, maxRecordChars = Infinit
   let quoteHasBreak = false;
   let quoteTailFrom = -1;
   let quoteAmbiguous = false;
+  // 当前记录里写了引号的列。
+  let quotedColumns = null;
 
   const emit = (row) => {
     recordCount += 1;
-    if (blankrows || isRowMeaningful(row)) onRow(row);
+    const quoted = quotedColumns;
+    quotedColumns = null;
+    if (blankrows || isRowMeaningful(row)) onRow(row, quoted);
   };
   const noteQuoteOpen = () => {
     if (quoteTailFrom >= 0) quoteAmbiguous = true;
@@ -72,6 +77,8 @@ function createCsvRowParser({ onRow, blankrows = false, maxRecordChars = Infinit
   };
   const checkFieldQuotes = () => {
     if (quoteCount === 0) return;
+    if (!quotedColumns) quotedColumns = [];
+    quotedColumns.push(current.length);
     if (quoteAmbiguous || (quoteTailFrom >= 0 && parts.slice(quoteTailFrom).join('').trim() !== '')) {
       onQuoteError({ recordNumber: recordCount + 1, reason: 'stray' });
     }
@@ -202,16 +209,19 @@ function createCsvQuoteError(fileName, info) {
   });
 }
 
-// 整份文本已在内存里、由 parseCsvText 解析的调用方：先用同一套判断核对一遍引号，有歧义就抛错。
+// 整份文本已在内存里、由 parseCsvText 解析的调用方：先用同一套判断核对一遍引号，有歧义就抛错；返回每一行里写了引号的列下标
+//   （没有引号的行为 null），与 parseCsvText 取同样 blankrows 时返回的行一一对应。
 //   这里拿到的可能是暂存文件，提示里不写文件名，由调用方加上使用者选的那个名字。
-function assertCsvQuotes(content) {
+function inspectCsvQuotes(content, { blankrows = false } = {}) {
   const rejectQuote = (info) => {
     throw new FileValidationError('CSV_QUOTE_AMBIGUOUS',
       `${describeQuoteProblem(info)}；请重新导出这份文件，或用记事本打开，把该行的引号改成成对的后重新导入`);
   };
-  const parser = createCsvRowParser({ onRow() {}, onQuoteError: rejectQuote });
+  const quotedColumns = [];
+  const parser = createCsvRowParser({ blankrows, onRow: (_row, columns) => quotedColumns.push(columns), onQuoteError: rejectQuote });
   parser.push(content);
   parser.end();
+  return quotedColumns;
 }
 
-module.exports = { assertCsvQuotes, createCsvQuoteError, createCsvRowParser };
+module.exports = { createCsvQuoteError, createCsvRowParser, inspectCsvQuotes };

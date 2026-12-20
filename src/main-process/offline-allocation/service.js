@@ -28,7 +28,8 @@ const PENDING_TTL_MS = 30 * 60 * 1000;
 const MAX_FILES = 100;
 const MAX_ROWS = 100000;
 const MAX_DETAIL_LINES = 50;
-const MAX_TEMPLATE_FILE_BYTES = 10 * 1024 * 1024;
+// 模板文件（JSON）的大小上限，导出与导入用同一个：超过的不导出，免得导出来的文件自己导不回去。
+const MAX_TEMPLATE_FILE_BYTES = 50 * 1024 * 1024;
 const OUTPUT_NAME = '线下调拨单';
 const SECTION = Object.freeze({ ROWS: 'rows', FILES: 'files' });
 const EXPIRED_MESSAGE = '已超过 30 分钟或已被新的选择替换，请重新选择文件';
@@ -63,7 +64,7 @@ const NOTICE_TEXT = Object.freeze({
   'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
   'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
   'blank-formula-row': () => '整行只有没有计算结果的公式，没有生成',
-  'amount-split': () => '金额后面紧跟着一列短数字，可能是金额里的逗号（千分位或小数）没有加引号、被拆成了几列，后面的列也会错位（含可能因此被过滤掉的行）',
+  'amount-split': () => '金额或账户紧挨着一列短数字，可能是数字里的逗号（千分位或小数）没有加引号、被拆成了几列，金额、账户会取错列（含可能因此被过滤掉的行）',
   'date-eight-digits': (label) => `${quote(label)}是八位数字日期，按日在前读，不受「存在特殊日期格式」影响，请核对`,
   'date-order': (label) => `${quote(label)}同一列里日、月先后不一致，日期可能读反，请核对模板的「存在特殊日期格式」`
 });
@@ -142,6 +143,7 @@ function createOfflineAllocationService({
   log = () => {},
   now = () => new Date(),
   pendingTtlMs = PENDING_TTL_MS,
+  maxTemplateFileBytes = MAX_TEMPLATE_FILE_BYTES,
   fileStore = createFileStore({ userDataRoot })
 } = {}) {
   let queue = Promise.resolve();
@@ -369,16 +371,27 @@ function createOfflineAllocationService({
     }));
     // 键名不用 templates：网银账单的【导入模板文件】认的是 templates，选错文件时不会被它当成网银模板导进去。
     const content = { type: TEMPLATE_FILE_TYPE, version: TEMPLATE_FILE_VERSION, allocationTemplates };
-    const written = await saveTo(targetPath, Buffer.from(`${JSON.stringify(content, null, 2)}\n`, 'utf8'));
+    const bytes = Buffer.from(`${JSON.stringify(content, null, 2)}\n`, 'utf8');
+    if (bytes.length > maxTemplateFileBytes) {
+      return failed(`模板文件会超过 ${Math.round(maxTemplateFileBytes / 1024 / 1024)} MB，导入时读不进来，没有导出。请先删掉用不到的模板或账户映射`);
+    }
+    const written = await saveTo(targetPath, bytes);
     if (written.status !== 'success') return written;
     log({ level: 'info', message: `${MODULE_NAME}：导出模板文件`, details: [`模板数：${allocationTemplates.length}`] });
     return { ...written, templateCount: allocationTemplates.length };
   }
 
-  function parseTemplateFile(text) {
+  function parseTemplateFile(bytes) {
+    let text;
+    try {
+      // 遇到不是 UTF-8 的字节就报错，不替换成 � 继续读：账号坏掉一位也看不出来。开头的 BOM 会自动去掉。
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (_error) {
+      throw new FileValidationError('FILE_READ', '模板文件的编码不是 UTF-8，或者内容已经损坏，请重新【导出模板文件】');
+    }
     let content;
     try {
-      content = JSON.parse(text.replace(/^\uFEFF/, ''));
+      content = JSON.parse(text);
     } catch (_error) {
       throw new FileValidationError('FILE_READ', '这不是模板文件，请选择本模块【导出模板文件】得到的 .json 文件');
     }
@@ -404,7 +417,7 @@ function createOfflineAllocationService({
 
   async function prepareTemplateFileImport({ filePath } = {}) {
     try {
-      const templates = parseTemplateFile((await readFileWithCap(filePath, MAX_TEMPLATE_FILE_BYTES)).toString('utf8'));
+      const templates = parseTemplateFile(await readFileWithCap(filePath, maxTemplateFileBytes));
       const existing = store.listTemplates();
       const nameOf = (template) => template.name.toLowerCase();
       const replaced = existing.filter((item) => templates.some((template) => nameOf(template) === nameOf(item)));

@@ -116,6 +116,8 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   const mappedColumns = new Set(activeMappings.flatMap(usedColumnsOf));
   // 直接取值的日期列、金额列（行数组里的列下标）；经特征值筛选的列本来就是说明文字，不在内。
   const firstColumn = columnOffset - (Number(sheetRows.firstColumnIndex) > 0 ? Number(sheetRows.firstColumnIndex) : 0);
+  // 原生日期格（t="d"，存的是 2026-12-18 这样的原文）：读取层已按原文换算成日期序号，不是没核对过的数值。
+  const isParsedIsoDate = (rowNumber, column) => Number.isFinite(sheetRows.isoDateCells?.get(rowNumber - firstRowNumber)?.get(firstColumn + column)?.serial);
   const directColumns = (kind) => [...new Set(activeMappings
     .filter(({ field, mode }) => FIELD_BY_KEY.get(field).kind === kind && [MODE.COLUMN, MODE.CONCAT, MODE.LOGIC].includes(mode))
     .flatMap(({ sources }) => sources.filter((item) => parseLogicValueFeatureFilterRef(item) === null)))].map((name) => firstColumn + columnByName.get(name));
@@ -189,7 +191,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     // 同一个读不出的单元格被几列用到时，逐列报出来，用户知道影响了哪几列。
     const takeCell = (name, { kind, label }) => {
       const state = cellStates[columnByName.get(name)] || { value: '' };
-      const problem = state.unreadable || (kind === KIND.ACCOUNT && state.accountProblem);
+      const problem = state.unreadable || (kind === KIND.ACCOUNT && state.accountProblem) || (kind === KIND.AMOUNT && state.amountProblem);
       if (problem) {
         addProblem(rowNumber, label, `账单列「${name}」${problem}`);
         return '';
@@ -306,6 +308,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   const headerRows = new Set(headerRowNumbers);
   const csvColumns = isCsv ? inspectCsvColumns({
     rows: sheetRows,
+    quotedColumns: sheetRows.quotedColumns,
     firstRowNumber,
     headerRowNumbers,
     readRowNumbers: rowNumbers.filter((rowNumber) => !headerRows.has(rowNumber)),
@@ -320,9 +323,11 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     const rowNumber = rowNumbers[index];
     const marks = cellMarks instanceof Map ? cellMarks.get(rowNumber) : null;
     const rowMark = marks ? marks.get(-1) : null;
-    const cellStates = rawRows[index].map((value, column) => (
-      resolveSourceCell(value, marks ? marks.get(columnOffset + column) : null, rowMark, textInferredValues)
-    ));
+    const cellStates = rawRows[index].map((value, column) => {
+      const mark = marks ? marks.get(columnOffset + column) : null;
+      const facts = mark && mark.numberLiteralUnverified && isParsedIsoDate(rowNumber, column) ? { ...mark, numberLiteralUnverified: false } : mark;
+      return resolveSourceCell(value, facts, rowMark, textInferredValues);
+    });
     // 过滤条件与账号一样，按单元格显示的补零写法比较。
     const row = cellStates.map((cell) => cell.text ?? cell.value);
     if (cellStates.every((cell) => !cell.unreadable && normalizeCell(cell.value) === '')) {

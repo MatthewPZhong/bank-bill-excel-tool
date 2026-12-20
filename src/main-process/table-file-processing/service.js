@@ -108,8 +108,8 @@ function summarizeRun(result) {
   if (suspectedRows > 0) {
     notes.push(`csv 里有 ${formatCount(suspectedRows)} 行的金额可能被逗号拆成了几列，请核对`);
     for (const item of detail.suspectedSplits.slice(0, 5)) {
-      lines.push(`「${item.fileName}」有 ${formatCount(item.rowCount)} 行的数字后面紧跟着一列短数字（第一处是第 ${item.rowIndex} 行，不算空行）：`
-        + '可能是金额里的逗号（千分位或小数）没有加引号，后面的列会错位；本来就是两列数字的可以忽略。');
+      lines.push(`「${item.fileName}」有 ${formatCount(item.rowCount)} 行的数字紧挨着一列短数字（第一处是第 ${item.rowIndex} 行，不算空行）：`
+        + '可能是数字里的逗号（千分位或小数）没有加引号，后面的列会错位；本来就是两列数字的可以忽略。');
     }
   }
   const dropped = detail.pivots.filter((pivot) => pivot.status !== 'ok');
@@ -523,9 +523,17 @@ function createTableFileProcessingService({
     };
   }
 
+  // 日期筛选：空串是全部日期，否则须是存在的 YYYY-MM-DD；其他写法拒绝，不当成「没选日期」去列出、导出全部记录。
+  function readDateFilter(value) {
+    if (value === undefined || value === null || value === '') return '';
+    const [year, month, day] = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').map(Number) : [];
+    if (year === undefined || localDate(new Date(year, month - 1, day)) !== value) throw new Error('日期无效，请重新选择');
+    return value;
+  }
+
   function loadRecords({ section = 'runs', date = '', search = '' } = {}) {
     const key = SECTIONS.includes(section) ? section : 'runs';
-    const filterDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : '';
+    const filterDate = readDateFilter(date);
     const rows = key === 'runs'
       ? catalog.listRuns({ date: filterDate }).map(decorateRun)
       : (key === 'inputs' ? catalog.listRunInputs({ date: filterDate }) : catalog.listRunOutputs({ date: filterDate })).map(decorateFile);
@@ -538,7 +546,11 @@ function createTableFileProcessingService({
   }
 
   function listRecords(query) {
-    return { status: 'success', today: localDate(now()), ...loadRecords(query) };
+    try {
+      return { status: 'success', today: localDate(now()), ...loadRecords(query) };
+    } catch (error) {
+      return failure(error);
+    }
   }
 
   function getRun(id) {

@@ -23,6 +23,10 @@ test('日期序列号转日期文字：带时间时附时分秒，沿用 Excel �
   assert.equal(serialToDateText(61), '1900-03-01');
   assert.equal(serialToDateText(2958465), '9999-12-31');
   assert.equal(serialToDateText(46027.999999), '2026-01-06', '时间四舍五入到整秒后进位到下一天');
+  // 没有日期部分的当天时刻：进位后回到 00:00:00，不变成 1900-01-01（release/v3.2.33 审查第 2 轮 P1）。
+  assert.equal(serialToDateText(0.999999), '00:00:00');
+  assert.equal(serialToDateText(0.99999), '23:59:59');
+  assert.equal(serialToDateText(1.999999), '1900-01-02');
   assert.equal(serialToDateText(-1), null);
   assert.equal(serialToDateText(2958466), null);
   assert.equal(serialToDateText('abc'), null);
@@ -51,6 +55,14 @@ test('当天时刻、累计时长与日期系统无关：1900 与 1904 的工作
   assert.deepEqual(both(0.25, '[$-409]h:mm AM/PM;@'), ['06:00:00', '06:00:00']);
   assert.deepEqual(both(1.0625, '[h]:mm:ss'), ['25:30:00', '25:30:00'], '累计时长按总时数，不变成 1900-01-01');
   assert.deepEqual(both(0.25, '[h]:mm'), ['06:00:00', '06:00:00']);
+  // 23:59:59.9 四舍五入到整秒：时刻回到 00:00:00，累计时长是 24 小时。
+  assert.deepEqual(both(0.999999, 'h:mm:ss'), ['00:00:00', '00:00:00']);
+  assert.deepEqual(both(0.9999943, 'h:mm AM/PM'), ['00:00:00', '00:00:00']);
+  assert.deepEqual(both(0.999999, '[h]:mm:ss'), ['24:00:00', '24:00:00']);
+  // 负数只可能是时长（1904 日期系统的工作簿能显示负时长），不变成 1903 年的某一天。
+  assert.deepEqual(both(-0.5, '[h]:mm:ss'), ['-12:00:00', '-12:00:00']);
+  assert.deepEqual(both(-1.25, 'h:mm'), ['-30:00:00', '-30:00:00']);
+  assert.deepEqual(both(-0.000001, '[h]:mm:ss'), ['00:00:00', '00:00:00'], '不足半秒，不写成 -00:00:00');
   // 有日期的：同一时刻在两种系统里差 1462 天，换算后一致；只显示时间、但值带日期的同样换算。
   assert.equal(cellText(numberCell(46027.5, 'yyyy-mm-dd hh:mm', { sourceDateSystem: 1900 })), '2026-01-05 12:00:00');
   assert.equal(cellText(numberCell(44565.5, 'yyyy-mm-dd hh:mm', { sourceDateSystem: 1904 })), '2026-01-05 12:00:00');

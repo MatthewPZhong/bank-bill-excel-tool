@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseCsvText } = require('../../../src/backend/file-service/readers');
-const { assertCsvQuotes, createCsvRowParser } = require('../../../src/backend/file-service/csv-row-parser');
+const { createCsvRowParser, inspectCsvQuotes } = require('../../../src/backend/file-service/csv-row-parser');
 
 function parseInPieces(pieces, options = {}) {
   const rows = [];
@@ -234,9 +234,31 @@ test('严格引号：引号没关闭、或写在文字中间又夹着逗号与�
     assert.deepEqual(strict(Array.from(text)), { rows: expected }, `${JSON.stringify(text)} 逐字符`);
   }
   // 整份文本的核对入口与增量解析同一套判断。
-  assert.doesNotThrow(() => assertCsvQuotes(accepted.join('\n')));
-  assert.throws(() => assertCsvQuotes(rejected[0][0]), (error) => error.code === 'CSV_QUOTE_AMBIGUOUS'
+  assert.doesNotThrow(() => inspectCsvQuotes(accepted.join('\n')));
+  assert.throws(() => inspectCsvQuotes(rejected[0][0]), (error) => error.code === 'CSV_QUOTE_AMBIGUOUS'
     && /^第 2 行有引号没有关闭.*请重新导出/.test(error.message));
+});
+
+test('严格引号：各行写了引号的列随行给出，与分块位置无关；整份核对入口返回的与 parseCsvText 的行一一对应', () => {
+  const text = 'a,b,c\r\n"1",2,"x,y"\n\n ="00123",,"3"\r4,5 "6",7\n8,9,10';
+  const expected = [[['a', 'b', 'c'], null], [['1', '2', 'x,y'], [0, 2]], [[''], null], [[' =00123', '', '3'], [0, 2]], [['4', '5 6', '7'], [1]], [['8', '9', '10'], null]];
+  const read = (pieces, options) => {
+    const rows = [];
+    const parser = createCsvRowParser({ onRow: (...row) => rows.push(row), onQuoteError: assert.fail, ...options });
+    pieces.forEach((piece) => parser.push(piece));
+    parser.end();
+    return rows;
+  };
+  for (let cut = 1; cut < text.length; cut += 1) {
+    assert.deepEqual(read(splitAt(text, [cut]), { blankrows: true }), expected, `@${cut}`);
+    assert.deepEqual(read(splitAt(text, [cut])), expected.filter(([row]) => row.length > 1), `@${cut}，略过空行`);
+  }
+  for (const blankrows of [true, false]) {
+    const rows = Array.from(parseCsvText(text, { blankrows }));
+    assert.deepEqual(rows.map((row, index) => [row, inspectCsvQuotes(text, { blankrows })[index]]), expected.filter(([row]) => blankrows || row.length > 1));
+  }
+  // 不核对引号时（工具箱）不给。
+  assert.deepEqual(read([text], { onQuoteError: undefined })[1], [['1', '2', 'x,y'], null]);
 });
 
 test('严格引号：随机文本任意切分，拒绝与否及位置不变；没被拒绝的与 parseCsvText 相同', () => {
@@ -245,12 +267,14 @@ test('严格引号：随机文本任意切分，拒绝与否及位置不变；�
   const alphabet = ['"', '"', ',', ',', '\r', '\n', '\r\n', 'a', '1', ' ', '=', '中'];
   const run = (pieces) => {
     const rows = [];
-    const parser = createCsvRowParser({ onRow: (row) => rows.push(row), onQuoteError: (info) => { throw Object.assign(new Error('quote'), { info }); } });
+    const quoted = [];
+    const onRow = (row, columns) => { rows.push(row); quoted.push(columns); };
+    const parser = createCsvRowParser({ onRow, onQuoteError: (info) => { throw Object.assign(new Error('quote'), { info }); } });
     try { for (const piece of pieces) parser.push(piece); parser.end(); } catch (error) {
       if (error.message !== 'quote') throw error;
-      return { rows, info: error.info };
+      return { rows, quoted, info: error.info };
     }
-    return { rows, info: null };
+    return { rows, quoted, info: null };
   };
   let rejected = 0;
   for (let round = 0; round < 2000; round += 1) {

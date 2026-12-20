@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 
 const { isStandaloneSummaryLabel, normalizeCell } = require('../file-service/common');
-const { isSplitDecimal, splitAmountParts } = require('../file-service/csv-split-number');
+const { createDecimalSplitCheck, isTailOfSplitAmount, splitAmountParts, unquotedTextAt } = require('../file-service/csv-split-number');
 
 const DECORATION = /^[-–—=_*\s]+$/;
 
@@ -76,13 +76,16 @@ function inspectHeaderLayout({
 //   各行列数不一、多出来的列有内容、金额列被拆开，或者每一行都有被拆开的数字（多出的列就是这么来的），说明有逗号没加引号，
 //   后面的列都错了位。amountColumns、accountColumns：映射到金额、账户的列；金额列先看自己有没有被拆开；
 //   其余的列里，拆出来的几格全是账户列的不算（相邻的两个账号 123、456）。
-//   行末少写了空列时，拆开后列数可能正好对得上，看不出多列：金额列像被拆开的行记在 splitRows 里，只提示。
+//   行末少写了空列时，拆开后列数可能正好对得上，看不出多列：金额列像被拆开、或金额列与账户列读到的像是前一列被拆开的后半截
+//   （余额 1,234.56 → 1 | 234.56），这样的行记在 splitRows 里，只提示。
+//   quotedColumns：各行写了引号的列（与 rows 一一对应），它们不会是被逗号拆出来的。
 // 返回 { brokenRows: Map<行号, 多出的列数>, splitRows: Set<行号>, trailingColumns: 每行末尾多出的空列数 }。
-function inspectCsvColumns({ rows, firstRowNumber, headerRowNumbers, readRowNumbers, amountColumns, accountColumns, isAmountText }) {
+function inspectCsvColumns({ rows, quotedColumns, firstRowNumber, headerRowNumbers, readRowNumbers, amountColumns, accountColumns, isAmountText }) {
   const rowOf = (rowNumber) => rows[rowNumber - firstRowNumber] || [];
   const lines = readRowNumbers.map((rowNumber) => {
     const cells = rowOf(rowNumber);
-    return { rowNumber, cells, textAt: (column) => cells[column], extra: cells.length - rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length };
+    const textAt = unquotedTextAt((column) => cells[column], quotedColumns && quotedColumns[rowNumber - firstRowNumber]);
+    return { rowNumber, cells, textAt, extra: cells.length - rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length };
   });
   const uniform = new Set(lines.map(({ extra }) => extra)).size === 1;
   const accounts = new Set(accountColumns);
@@ -90,15 +93,18 @@ function inspectCsvColumns({ rows, firstRowNumber, headerRowNumbers, readRowNumb
     const parts = splitAmountParts(textAt, column, isAmountText);
     return parts > 0 && !Array.from({ length: parts }, (_part, index) => column + index).every((index) => accounts.has(index));
   }));
-  const allDecimalSplit = lines.length > 0 && lines.every(({ textAt }) => amountColumns.some((column) => isSplitDecimal(textAt, column, isAmountText)))
-    && lines.some(({ cells, textAt }) => amountColumns.some((column) => isSplitDecimal(textAt, column, isAmountText) && /[1-9]/.test(normalizeCell(cells[column]))));
+  const decimalSplit = createDecimalSplitCheck({ amountColumns, isAmountText });
+  lines.forEach(({ textAt }) => decimalSplit.add(textAt));
+  const allDecimalSplit = decimalSplit.isEveryRowSplit();
   const isSplit = ({ textAt }) => allDecimalSplit || amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0);
+  const isShifted = ({ textAt }) => amountColumns.some((column) => isTailOfSplitAmount(textAt, column, isAmountText))
+    || accountColumns.some((column) => column > 0 && !accounts.has(column - 1) && splitAmountParts(textAt, column - 1, isAmountText) > 0);
   const broken = lines.filter((line) => line.extra > 0 && (
     !uniform || allSplit || isSplit(line) || line.cells.slice(-line.extra).some((cell) => normalizeCell(cell) !== '')
   ));
   return {
     brokenRows: new Map(broken.map(({ rowNumber, extra }) => [rowNumber, extra])),
-    splitRows: new Set(lines.filter((line) => line.extra <= 0 && isSplit(line)).map(({ rowNumber }) => rowNumber)),
+    splitRows: new Set(lines.filter((line) => line.extra <= 0 && (isSplit(line) || isShifted(line))).map(({ rowNumber }) => rowNumber)),
     trailingColumns: uniform && !broken.length ? Math.max(0, lines[0].extra) : 0
   };
 }

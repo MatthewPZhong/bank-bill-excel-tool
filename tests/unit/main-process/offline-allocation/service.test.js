@@ -39,7 +39,7 @@ function matchTemplates(filePath, templates) {
   });
 }
 
-function setup(t, { clock = { value: new Date(2026, 11, 18, 9, 30, 0) } } = {}) {
+function setup(t, { clock = { value: new Date(2026, 11, 18, 9, 30, 0) }, ...options } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-allocation-service-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = new DatabaseSync(':memory:');
@@ -56,7 +56,8 @@ function setup(t, { clock = { value: new Date(2026, 11, 18, 9, 30, 0) } } = {}) 
     extractTemplateHeaders: (filePath) => extractHeaders(filePath, { exactIsoDates: true }),
     loadCurrencyMappings: () => loadCurrencyMappings(CURRENCY_TABLE),
     log: (entry) => logs.push(entry),
-    now: () => clock.value
+    now: () => clock.value,
+    ...options
   });
   const file = (name, rows) => {
     const filePath = path.join(directory, name);
@@ -485,6 +486,98 @@ test('模板文件：导出再导入还原全部设置；网银模板文件与�
   const bad = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
   bad.allocationTemplates[0].mappings[0].value = '支票';
   assert.match(await message(JSON.stringify(bad)), /「付款方式」只能选择/);
+});
+
+// release/v3.2.33 审查第 2 轮 P1（资金红线）：账号写成 JSON 数字时 6543210987654324456 读成 …4000，编码损坏的账号变成 �，都能覆盖原来的模板并生成调拨单。
+test('模板文件被改坏（账号等写成数字、编码损坏、内容缺失）：整份不导入，不替换已有模板', async (t) => {
+  const context = setup(t);
+  const templateId = createTemplate(context, '渣打 SG', SCB_ROWS, SCB_MAPPINGS);
+  const { service, store } = context;
+  const ok = (result) => { assert.equal(result.status, 'success', result.message); return result; };
+  const { featureFilters } = ok(service.saveFeatureFilters({ templateId, featureFilters: [
+    { name: '流水', sourceField: 'Reference', separator: 'space', length: 8, letterPrefixCount: 0, digitsOnly: true, sample: '20261218' }
+  ] }));
+  ok(service.saveMappings({ templateId, dateFormat: 'auto',
+    mappings: [...SCB_MAPPINGS.filter(({ field }) => field !== 'payee_account'), { field: 'payee_account', mode: 'fixed', sources: [], value: '6543210987654324456' },
+      { field: 'remark', mode: 'feature', sources: [featureFilters[0].id], value: '' }],
+    rowFilter: { enabled: true, rules: [{ conditions: [{ field: 'Reference', op: '不等于', value: '0010' }] }] } }));
+  ok(service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '0012 345678', officeAccount: '3543210987654324456' }, { billAccount: '新加坡户', officeAccount: 'MO-2' }] }));
+  const filePath = path.join(context.directory, 'template.json');
+  ok(await service.exportTemplateFile({ targetPath: filePath }));
+  const text = fs.readFileSync(filePath, 'utf8');
+  const before = JSON.stringify(store.listTemplates());
+
+  const prepare = async (content) => { fs.writeFileSync(filePath, content); return service.prepareTemplateFileImport({ filePath }); };
+  const refused = async (content, pattern) => {
+    const result = await prepare(content);
+    assert.deepEqual([result.status, result.importToken], ['failed', undefined], `${pattern}`);
+    assert.match(result.message, pattern);
+    assert.match(result.message, /重新【导出模板文件】/);
+  };
+  const replaced = (from, to) => { assert.ok(text.includes(from), from); return text.replace(from, to); };
+  await refused(replaced('"3543210987654324456"', '3543210987654324456'), /「账户映射」里有写成数字的内容/);
+  await refused(replaced('"0012 345678"', '12345678'), /「账户映射」里有写成数字的内容/);
+  await refused(replaced('"6543210987654324456"', '6543210987654324456'), /「映射关系」里有写成数字的内容/);
+  await refused(replaced('"0010"', '10'), /「过滤账单」里有写成数字的内容/);
+  await refused(replaced('"20261218"', '20261218'), /「特征值」里有写成数字的内容/);
+  // 没有写成数字，但结构不对：补成空的、丢掉一条都会改变结果。
+  const changed = (mutate) => { const content = JSON.parse(text); mutate(content.allocationTemplates[0]); return JSON.stringify(content); };
+  await refused(changed((item) => { item.headers[1] = 2026; }), /「表头」里有写成数字的内容/);
+  await refused(changed((item) => { item.name = 20261218; }), /「模板名称」里有写成数字的内容/);
+  await refused(changed((item) => { item.accountMappings[0].officeAccount = { text: 'MO-1' }; }), /「账户映射」的内容不完整/);
+  await refused(changed((item) => { item.accountMappings.push(null); }), /「账户映射」的内容不完整/);
+  await refused(changed((item) => { delete item.rowFilter.rules[0].conditions; }), /「过滤账单」的内容不完整/);
+  await refused(changed((item) => { delete item.mappings[1].sources; }), /「映射关系」的内容不完整/);
+  await refused(changed((item) => { item.featureFilters[0].digitsOnly = 'true'; }), /「特征值」/);
+
+  // 编码：损坏的字节、已经变成 � 的文字、另存成 UTF-16、GBK。
+  const bytes = Buffer.from(text, 'utf8');
+  const broken = Buffer.from(bytes);
+  broken[broken.indexOf(Buffer.from('新加坡户')) + 1] = 0xFF;
+  await refused(broken, /编码/);
+  await refused(Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(text, 'utf16le')]), /编码/);
+  await refused(replaced('新加坡户', '新加\uFFFD户'), /「账户映射」里有无法识别的字符/);
+  await refused(replaced('新加坡户', '新加\\ud83d户'), /「账户映射」里有无法识别的字符/);
+  assert.equal(JSON.stringify(store.listTemplates()), before, '没有动原来的模板');
+
+  // 没改过的、只多了文件头标记的照常。
+  assert.deepEqual((await prepare(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), bytes]))).replacedNames, ['渣打 SG']);
+});
+
+test('模板文件的大小上限：导出和导入用同一个，超过的不导出，导出来的一定能导回', async (t) => {
+  const build = (maxTemplateFileBytes) => {
+    const context = setup(t, { maxTemplateFileBytes });
+    context.templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+    context.filePath = path.join(context.directory, 'template.json');
+    return context;
+  };
+  const measured = build(undefined);
+  await measured.service.exportTemplateFile({ targetPath: measured.filePath });
+  const { size } = fs.statSync(measured.filePath);
+
+  const exact = build(size);
+  assert.equal((await exact.service.exportTemplateFile({ targetPath: exact.filePath })).status, 'success');
+  assert.equal((await exact.service.prepareTemplateFileImport({ filePath: exact.filePath })).status, 'success');
+
+  const over = build(size - 1);
+  fs.writeFileSync(over.filePath, '原来的文件');
+  const result = await over.service.exportTemplateFile({ targetPath: over.filePath });
+  assert.equal(result.status, 'failed');
+  assert.match(result.message, /模板文件会超过 .+，导入时读不进来/);
+  assert.equal(fs.readFileSync(over.filePath, 'utf8'), '原来的文件');
+  assert.match((await over.service.prepareTemplateFileImport({ filePath: measured.filePath })).message, /模板文件过大/);
+});
+
+test('表头、固定值、账户映射里有无法识别的字符（�）：不建模板、不保存', (t) => {
+  const context = setup(t);
+  const garbled = path.join(context.directory, 'gbk.csv');
+  // 「日期,付款账号,收款账号,金额」按 GBK 保存。
+  fs.writeFileSync(garbled, Buffer.from('c8d5c6da2cb8b6bfeed5cbbac52ccad5bfeed5cbbac52cbdf0b6ee0a', 'hex'));
+  assert.match(context.service.prepareTemplateImport({ filePath: garbled }).message, /表头里有无法识别的字符/);
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  assert.match(context.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '001', officeAccount: 'MO\uFFFD1' }] }).message, /第 1 行.*无法识别的字符/);
+  const mappings = [...SCB_MAPPINGS, { field: 'remark', mode: 'fixed', sources: [], value: '货\uFFFD' }];
+  assert.match(context.service.saveMappings({ templateId, mappings, rowFilter: {}, dateFormat: 'auto' }).message, /固定值里有无法识别的字符/);
 });
 
 test('账户映射：两列都必填，账单账户号忽略空格后不能重复', (t) => {

@@ -1,7 +1,8 @@
 // 线下调拨单制作 集成验证（真实 AppDatabase 完整启动迁移 + 真实 xlsx / csv 读写）
 //   覆盖：首次启动建表且迁移可重复执行；从账单建模板、设映射与账户映射；两种表头的账单（xlsx 与 csv）一次导入合成一份；
 //         导出文件与 assets/线下调拨单.xlsx 的表头逐列一致，回读后行数、金额合计、账号前导零与日期文本守恒；
-//         有一份账单不合格时整批不入库，csv 的引号没有关闭、金额里的逗号没加引号时同样拦下；同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用；
+//         有一份账单不合格时整批不入库，csv 的引号没有关闭、金额里的逗号没加引号、金额列里是日期格的同样拦下；日期列存成原生日期的照常读；
+//         同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用，账号被改成数字或编码损坏的不导入；
 //         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
 //         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
 //
@@ -240,6 +241,39 @@ async function run() {
         assert.equal(countRows(main), 5);
       }
     }],
+    ['csv 每一行的金额都被小数逗号拆开、备注又是空的（各行末尾都多一个空列）：整批不入库；加了引号的照常', async () => {
+      const source = path.join(files, 'SCB-SG comma.csv');
+      const write = (amounts) => fs.writeFileSync(source, `\ufeff${[SCB[0].join(','),
+        ...amounts.map((amount, index) => `18/12/2026,${401 + index},0012345678,0098765432,USD,${amount},`)].join('\r\n')}\r\n`);
+      write(['0,56', '0,10']);
+      const rejected = await main.service.prepareImport({ filePaths: [source] });
+      assert.equal(rejected.status, 'failed');
+      const text = rejected.detailLines.join('\n');
+      for (const rowNumber of [2, 3]) assert.ok(text.includes(`SCB-SG comma.csv：第 ${rowNumber} 行`), text);
+      assert.equal(countRows(main), 5);
+      write(['"1,250.56"', '0.10']);
+      const prepared = ok(await main.service.prepareImport({ filePaths: [source] }));
+      assert.equal(prepared.files[0].rowCount, 2);
+      main.service.discardImport(prepared.importToken);
+    }],
+    ['金额列里是日期格：整批不入库，指出单元格存的数；日期列存成原生日期的照常读', async () => {
+      const sheet = XLSX.utils.aoa_to_sheet([SCB[0], ['', '000000000000000301', '0012345678', '0098765432', 'USD', '', '']]);
+      const write = (name, amount) => {
+        sheet.A2 = { t: 'd', v: new Date(Date.UTC(2026, 11, 18)), z: 'dd/mm/yyyy' };
+        sheet.F2 = amount;
+        const workbook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+        XLSX.writeFile(workbook, path.join(files, name), { cellDates: true });
+        return path.join(files, name);
+      };
+      // 1.12 被 Excel 当成日期存成 46357（2026-12-01）。
+      const rejected = await main.service.prepareImport({ filePaths: [write('SCB-SG date.xlsx', { t: 'n', v: 46357, z: 'dd.mm.yyyy' })] });
+      assert.equal(rejected.status, 'failed');
+      assert.match(rejected.detailLines.join('\n'), /SCB-SG date\.xlsx：第 2 行「付款金额」.*46357.*日期或时间/);
+      const prepared = ok(await main.service.prepareImport({ filePaths: [write('SCB-SG native.xlsx', { t: 'n', v: 1.12, z: '0.00' })] }));
+      assert.deepEqual([prepared.files[0].rowCount, countRows(main)], [1, 5]);
+      main.service.discardImport(prepared.importToken);
+    }],
     ['改完映射后再次导入同一个文件：替换它上次生成的行，行数与合计不翻倍', async () => {
       ok(main.service.saveMappings({
         templateId: scbTemplateId,
@@ -264,6 +298,22 @@ async function run() {
       ok(await other.service.exportResult({ targetPath: output('other.xlsx') }));
       const byKey = (rows) => rows.map((row) => JSON.stringify(row)).sort();
       assert.deepEqual(byKey((await readSheet(output('other.xlsx'))).rows), byKey((await readSheet(output('day.xlsx'))).rows));
+    }],
+    ['模板文件里的账号被别的软件改成数字、或编码已经损坏：不导入，现有模板不变', async () => {
+      const bytes = fs.readFileSync(output('templates.json'));
+      const before = JSON.stringify((await other.service.getState()).templates);
+      const broken = output('broken.json');
+      for (const [content, reason] of [
+        [bytes.toString('utf8').replace('"400515999001"', '400515999001'), /写成数字/],
+        [Buffer.from(bytes.toString('latin1').replace('MO-0007', 'MO-\u00ff007'), 'latin1'), /编码不是 UTF-8/]
+      ]) {
+        assert.equal(bytes.equals(Buffer.from(content)), false);
+        fs.writeFileSync(broken, content);
+        const rejected = await other.service.prepareTemplateFileImport({ filePath: broken });
+        assert.equal(rejected.status, 'failed');
+        assert.match([rejected.message, ...(rejected.detailLines || [])].join('\n'), reason);
+      }
+      assert.equal(JSON.stringify((await other.service.getState()).templates), before);
     }],
     ['重启后调拨单与原始账单都在，【导出文件】不可用；按日期查询只取当天；原始账单逐字节另存', async () => {
       main.restart();

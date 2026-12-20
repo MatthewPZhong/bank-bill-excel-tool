@@ -499,6 +499,64 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  await test('表格文件数据处理：数据管理的日期只填了一半时不当成全部日期：列表不变、不导出并提示，【清空】后才列出全部', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      tf.controller.commands.openDataManager();
+      await tf.settle();
+      const card = () => tf.root.querySelector('.table-file-manager-card');
+      const q = (selector) => card().querySelector(selector);
+      const dateInput = q('[data-field="date"]');
+      dateInput.value = '2026-08-11';
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await tf.settle();
+      out.dated = tf.last('listRecords').date;
+      // 模拟原生日期框：填了一半时 value 为空、badInput 为真，程序给 value 赋值（包括空串）会清掉填了一半的内容。
+      let partial = false;
+      const nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      Object.defineProperty(dateInput, 'validity', { get: () => ({ badInput: partial }), configurable: true });
+      Object.defineProperty(dateInput, 'value', {
+        get() { return nativeValue.get.call(this); },
+        set(next) { partial = false; nativeValue.set.call(this, next); },
+        configurable: true
+      });
+      const before = tf.count('listRecords');
+      nativeValue.set.call(dateInput, '');
+      partial = true;
+      dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await tf.settle();
+      q('[data-action="export"]').click();
+      await tf.settle();
+      out.partial = { reloads: tf.count('listRecords') - before, exports: tf.count('exportRecords'), title: tf.title(), text: tf.text() };
+      tf.click('confirm');
+      await tf.settle();
+      out.clearEnabled = !q('[data-action="clear-date"]').disabled;
+      q('[data-action="clear-date"]').click();
+      await tf.settle();
+      out.cleared = { partial, date: tf.last('listRecords').date, clearDisabled: q('[data-action="clear-date"]').disabled };
+      // 已清空后再填一半：【清空】可用。
+      partial = true;
+      dateInput.dispatchEvent(new KeyboardEvent('keyup', { key: '2', bubbles: true }));
+      out.clearEnabledFromEmpty = !q('[data-action="clear-date"]').disabled;
+      q('[data-action="clear-date"]').click();
+      await tf.settle();
+      q('[data-action="export"]').click();
+      await tf.settle();
+      out.exported = tf.last('exportRecords');
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.dated, '2026-08-11');
+    assert.deepEqual({ ...result.partial, text: '' }, { reloads: 0, exports: 0, title: '日期未填完整', text: '' });
+    assert.match(result.partial.text, /请把日期填完整；要查看、导出全部日期的记录，请点【清空】/);
+    assert.equal(result.clearEnabled, true);
+    assert.deepEqual(result.cleared, { partial: false, date: '', clearDisabled: true });
+    assert.equal(result.clearEnabledFromEmpty, true);
+    assert.deepEqual(result.exported, { section: 'runs', date: '', search: '' });
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('表格文件数据处理：离开模块关掉本模块的弹窗并停止轮询；销毁后入口不再响应、迟到的结果不改界面', async () => {
     await setup({ hold: ['getRun'] });
     const result = await js(`(async () => {

@@ -3,7 +3,7 @@
 // 线下调拨单制作：账单单元格的读取值与逐格标记（readers.js）→ 取值用的状态。过滤、映射都用这一份判断。
 //   value：读取值（日期按它算）；amount：金额按它算，没有时同 value；text：账号、流水号等按单元格显示的补零或分段写法，没有时同 value；
 //   unreadable：读不出或无法核对，用到即整批不生成；blankFormula：公式没有计算结果；
-//   accountProblem：当账号用时无法确认；accountUncertain：显示可能与数值不同，当账号用时提示；
+//   amountProblem：当金额用时不是数字；accountProblem：当账号用时无法确认；accountUncertain：显示可能与数值不同，当账号用时提示；
 //   displayProblem：说不准账单里显示的是哪种写法，用来过滤时也无法确认。
 
 const { isUnverifiedLongNumber, normalizeCell } = require('../file-service/common');
@@ -54,6 +54,11 @@ function numberDisplay(value, facts) {
 
 function resolveNumberCell(value, facts) {
   const state = { value };
+  // Excel 会把 1.12 这样的内容自动改成日期，存的是日期序号 46357。
+  if (facts.dateNumberFormat) {
+    const shown = facts.numberFormatUnrendered ? `是数值 ${normalizeCell(value)}` : `显示为「${facts.numberFormatText.trim()}」`;
+    state.amountProblem = `${shown}，格式是日期或时间，不是金额`;
+  }
   const literal = typeof facts.numberLiteral === 'string' ? canonicalDecimal(expandExponent(facts.numberLiteral)) : '';
   // 文件里的原文读成数值时丢了位数：金额按原文核对，由位数检查拦下。
   if (literal && typeof value === 'number' && losesDigits(literal, value)) state.amount = literal;
@@ -62,6 +67,8 @@ function resolveNumberCell(value, facts) {
   const advice = '无法确认账号，请把该列设为文本格式';
   if (mismatch !== undefined) {
     state.accountProblem = `是数值 ${normalizeCell(value)}，按单元格格式显示为「${mismatch}」，${advice}`;
+  } else if (facts.numberFormatUnrendered) {
+    state.accountProblem = `是数值 ${normalizeCell(value)}，读不出它按单元格格式显示的内容，${advice}`;
   } else if (literal.includes('.') || (typeof value === 'number' && !Number.isInteger(value))) {
     state.accountProblem = `是带小数的数值 ${literal || value}，${advice}`;
   } else if (text !== undefined && otherFormat) {

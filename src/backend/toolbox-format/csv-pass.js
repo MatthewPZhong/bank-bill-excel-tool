@@ -254,7 +254,7 @@ class ToolboxCsvPass {
       let explicitCellCount = 0;
       let maxColumnIndex = -1;
       let rowCount = 0;
-      const emitLegacyRow = (sourceRow) => {
+      const emitLegacyRow = (sourceRow, quotedColumns = null) => {
         const rowOffset = rowCount;
         rowCount += 1;
         assertNotCancelled(options.cancelToken);
@@ -296,7 +296,8 @@ class ToolboxCsvPass {
           effectiveStyleRef: defaultStyleRef,
           customFormat: false,
           sourceFile: this.filePath,
-          sourceSheet: sheet.name
+          sourceSheet: sheet.name,
+          quotedColumns
         });
         if (typeof options.onRow === 'function') {
           const result = options.onRow(row, sheetMeta);

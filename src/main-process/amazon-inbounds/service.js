@@ -995,7 +995,7 @@ function createAmazonInboundsService({
           ...diff.renumberedLines.slice(0, 50),
           ...(diff.renumbered.length > 50 ? [`等 ${diff.renumbered.length} 行`] : []),
           '如果误改了当天序号（Ref 里日期后面的 4 位；v3.2.32 之前制单的是 Batch #），请改回原来的序号再导入。确实要改序号的，请分两次导入：先只改序号，再改业务列',
-          ...(diff.renumbered.some(({ origin }) => origin && (!origin.owners.length || origin.former?.detached))
+          ...(diff.renumbered.some(({ origin }) => origin && (!origin.owners.length || origin.claimed?.detached))
             ? ['要把之前从关联表删掉的行加回来又改业务列的，也请分两次导入：先按删掉前的内容加回来，再改业务列'] : []),
           REPLACE_ONE_ROW_HINT
         ],

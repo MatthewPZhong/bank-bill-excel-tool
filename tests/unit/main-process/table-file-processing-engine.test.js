@@ -334,7 +334,9 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
   for (const [rows, where] of [
     [['B,100,USD,x', 'A,1,234.56,USD,y'], /第 3 行比表头多出 1 列/],
     [['B,100,USD,', '', 'A,1,234.56,USD,'], /第 3 行比表头多出 1 列/],
-    [['A,1,234.56,USD,', 'B,22,000,USD,'], /每一行都比表头多出 1 列/]
+    [['A,1,234.56,USD,', 'B,22,000,USD,'], /每一行都比表头多出 1 列/],
+    // 全部不足 1 的小数逗号（审查第 2 轮 P1）。
+    [['A,0,56,USD,', 'B,-0,01,USD,'], /每一行都比表头多出 1 列/]
   ]) {
     write(headers.join(','), rows);
     await assert.rejects(run(flow, [source], output), (error) => {
@@ -353,6 +355,12 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
   assert.deepEqual(await pivotOf(result), [['Currency', '求和：Amount'], ['USD', 1335.56], ['总计', 1335.56]]);
   assert.deepEqual(result.detail.suspectedSplits, []);
 
+  // 金额与后面的两位代码各自加了引号，本来就是两列（审查第 2 轮 P2）。
+  write(headers.join(','), ['"A","100","12","x",', '"B","250","12","y",']);
+  result = await run(flow, [source], output, { runStamp: '20260107_090003' });
+  assert.deepEqual(await pivotOf(result), [['Currency', '求和：Amount'], ['12', 350], ['总计', 350]]);
+  assert.deepEqual(result.detail.suspectedSplits, []);
+
   // 行末的空列省略时列数正好对得上：照常输出，提示核对。
   write(headers.join(','), ['B,100,USD,x', 'A,1,234.56,USD']);
   result = await run(flow, [source], output, { runStamp: '20260107_090001' });
@@ -367,6 +375,53 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
   result = await run(flow, [workbook], output, { runStamp: '20260107_090002' });
   assert.equal(result.inputRowCount, 2);
   assert.deepEqual(result.detail.suspectedSplits, []);
+});
+
+// release/v3.2.33 审查第 2 轮：1904 日期系统的工作簿里，累计时长写进明细 xlsx 时多了 1462 天（25:30 变成 35113:30）；
+//   23:59:59.9 这样的时刻在数透表里变成 1900-01-01。
+test('1904 日期系统的工作簿：明细里的时长、当天时刻保持原值，日期照常换算；分组、数透与 1900 的工作簿一致', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['ID', 'Elapsed', 'Clock', 'Date', 'Amount'];
+  const formats = ['General', '[h]:mm:ss', 'h:mm:ss', 'yyyy-mm-dd', '0.00'];
+  // 同一批内容存成两种日期系统：日期的序列号差 1462，时长与时刻相同。
+  const save = async (name, date1904, rows) => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.properties.date1904 = date1904;
+    const sheet = workbook.addWorksheet('S1');
+    sheet.addRow(headers);
+    rows.forEach((row) => sheet.addRow(row));
+    formats.forEach((numFmt, index) => { sheet.getColumn(index + 1).numFmt = numFmt; });
+    const filePath = path.join(input, name);
+    await workbook.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const rowsOf = (shift, prefix) => [[`${prefix}1`, 1.0625, 0.5, 46027 - shift, 10], [`${prefix}2`, 0.25, 0.999999, 46028 - shift, 20], [`${prefix}3`, -0.5, 0, 46029 - shift, 40]];
+  const sources = [await save('a-1900.xlsx', false, rowsOf(0, 'A')), await save('b-1904.xlsx', true, rowsOf(1462, 'B'))];
+  const flow = (format) => normalizeFlow({ name: '时长', chain: 'merge-split', config: {
+    expectedHeaders: headers, alsoOutputMerged: true,
+    split: { mode: 'field', groups: [{ fileName: '一天多', conditions: [{ field: 'Elapsed', values: '25:30:00' }] }] },
+    output: { format, fieldFormats: [] },
+    pivots: [{ sheetName: '按时刻', rowFields: ['Clock'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: false }]
+  } });
+
+  const result = await run(flow('xlsx'), sources, output);
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(path.join(result.outputDir, '时长.xlsx'));
+  assert.equal(Boolean(workbook.properties.date1904), false);
+  const detail = workbook.getWorksheet('COMMON');
+  // ExcelJS 把日期格式的数字读成 Date，换回序列号再比。
+  const serialOf = (value) => (value instanceof Date ? Math.round((value.getTime() / 86400000 + 25569) * 1e6) / 1e6 : value);
+  const grid = [2, 3, 4, 5, 6, 7].map((row) => [1, 2, 3, 4, 5].map((column) => serialOf(detail.getRow(row).getCell(column).value)));
+  assert.deepEqual(grid, [...rowsOf(0, 'A'), ...rowsOf(0, 'B')]);
+  assert.deepEqual([2, 3, 4].map((column) => detail.getRow(5).getCell(column).numFmt), ['[h]:mm:ss', 'h:mm:ss', 'yyyy-mm-dd'], '格式照旧');
+  const pivot = [['Clock', '求和：Amount'], ['00:00:00', 120], ['12:00:00', 20]];
+  assert.deepEqual((await readWorkbook(path.join(result.outputDir, '时长.xlsx')))[0], { name: '按时刻', rows: pivot });
+  assert.deepEqual(summarize(result.outputs), [['时长.xlsx', 'merged', 6], ['一天多.xlsx', 'group', 2]]);
+
+  const csv = await run(flow('csv'), sources, output, { runStamp: '20260107_090001' });
+  assert.deepEqual(fs.readFileSync(path.join(csv.outputDir, '时长.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1), ['A', 'B'].flatMap((prefix) => [
+    `${prefix}1,25:30:00,12:00:00,2026-01-05,10`, `${prefix}2,06:00:00,00:00:00,2026-01-06,20`, `${prefix}3,-12:00:00,00:00:00,2026-01-07,40`
+  ]));
 });
 
 test('未命中的取值组合：值里含控制字符时不会把两种组合并成一种，也不会拆错格', async (t) => {

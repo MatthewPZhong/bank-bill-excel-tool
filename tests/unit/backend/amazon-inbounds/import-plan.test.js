@@ -452,16 +452,19 @@ test('只对得上旧写法、而现在就是这个内容的另一行没有去�
   // a（原始行 11）曾被误改成 b 的内容。文件里删掉了 b，把 b 的内容放到了 a 的号上或一个新号上。
   const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12)];
   const writings = [misread(11, 'b')];
-  for (const [name, row] of [
+  for (const [name, row, unclearWithB] of [
     ['a 的号上，7 列与误改相同', at('0001', 'b', nine)],
     ['a 的号上，又改了审批人', at('0001', 'b', { ...nine, approvedBy: 'Fixer' })],
-    ['a 的号上，金额与误改不同', at('0001', 'b', { payableInr: '700', usd: '8.75' })],
+    // 这个金额没在 a 上出现过：b 还在时也可能是从 b 拆出来的一行，见「原位的标识列改成了别的付款现在的」。
+    ['a 的号上，金额与误改不同', at('0001', 'b', { payableInr: '700', usd: '8.75' }), true],
     ['新号上，7 列与误改相同', at('0009', 'b', nine)]
   ]) {
+    const refused = [[paymentKey(row.batchNo), [paymentKey('0002')]]];
     const diff = diffLinkRows(current, [row], [], writings);
-    assert.deepEqual([diff.conflicts, diff.renumbered.map((item) => [paymentKey(item.row.batchNo), item.lost])], [[], [[paymentKey(row.batchNo), [paymentKey('0002')]]]], name);
+    assert.deepEqual([diff.conflicts, diff.renumbered.map((item) => [paymentKey(item.row.batchNo), item.lost])], [[], refused], name);
     // b 还在自己的号上时没有歧义。
-    assert.deepEqual(diffLinkRows(current, [...(row.batchNo === '0001' ? [] : [at('0001', 'a')]), row, at('0002', 'b')], [], writings).renumbered, [], name);
+    const withB = diffLinkRows(current, [...(row.batchNo === '0001' ? [] : [at('0001', 'a')]), row, at('0002', 'b')], [], writings);
+    assert.deepEqual(withB.renumbered.map((item) => [paymentKey(item.row.batchNo), item.lost]), unclearWithB ? refused : [], name);
   }
   // 提示说明对上的是更正前的内容，以及现在是这个内容的那一行。
   assert.equal(
@@ -475,7 +478,7 @@ test('只对得上旧写法、而现在就是这个内容的另一行没有去�
     [owned(1, '0001', 's', 11, { payableInr: '500', usd: '6.25' })], [at('0001', 's', nine)],
     [detached(12, 's', { ...at('0004', 's', { payableInr: '800', usd: '10' }), runId: 2 })], [misread(12, 's')]
   );
-  assert.deepEqual(sameStatement.renumbered.map((item) => [item.lost, item.origin.former]), [[[paymentKey('0001')], { paymentId: paymentKey('0004'), detached: true }]]);
+  assert.deepEqual(sameStatement.renumbered.map((item) => [item.lost, item.origin.claimed]), [[[paymentKey('0001')], { paymentId: paymentKey('0004'), detached: true, former: true }]]);
   assert.match(sameStatement.renumberedLines[0], /^payment_id 20261210-0001 的 7 个业务列与之前从关联表删掉的行 payment_id 20261210-0004 更正前的内容相同/);
 });
 
@@ -857,6 +860,131 @@ test('一笔拆成两行：原位的一行改了金额、另加一行标识列�
     ]);
     assert.deepEqual([extra.renumbered, extra.added.map((row) => row.rawRowId)], [[], [null]]);
   }
+});
+
+// release/v3.2.33 审查第 2 轮（资金红线）。下面几项的文件都正序、倒序各跑一遍：结论与来源不随行的先后变。
+//   refused 为 [[文件行的序号, [指着的序号]]]，rawRows 为新增与改过的行 [[序号, 原始行]]。
+const bothOrders = (current, incoming, sources = [], writings = []) => {
+  const [result, reversed] = [incoming, [...incoming].reverse()].map((rows) => {
+    const diff = diffLinkRows(current, rows, sources, writings);
+    assert.deepEqual([diff.conflicts, diff.redated, diff.crossDate], [[], [], []]);
+    return {
+      refused: diff.renumbered.map(({ row, lost }) => [row.batchNo, lost.map((paymentId) => paymentId.slice(-4))]).sort(),
+      rawRows: [...diff.modified.map((item) => item.after), ...diff.added].map((row) => [row.batchNo, row.rawRowId]).sort()
+    };
+  });
+  assert.deepEqual(reversed, result);
+  return result;
+};
+const accepted = (...rawRows) => ({ refused: [], rawRows });
+// 同一张 Statement 的几笔：标识列都相同，只有 INR 与审批人不同。
+const inr = (payableInr, overrides = {}) => ({ payableInr, ...overrides });
+const same = (batchNo, payableInr, overrides = {}) => at(batchNo, 's', inr(payableInr, overrides));
+const ownedSame = (id, batchNo, rawRowId, payableInr, overrides = {}) => owned(id, batchNo, 's', rawRowId, inr(payableInr, overrides));
+const goneSame = (rawRowId, batchNo, payableInr, overrides = {}) => {
+  const row = same(batchNo, payableInr, overrides);
+  return { ...detached(rawRowId, 's', { ...row, runId: 2 }), payableInr, approvedBy: row.approvedBy };
+};
+
+test('同一张 Statement 的两笔互换序号又改审批人：以前用过的金额不能抢先占住来源', () => {
+  const current = [ownedSame(1, '0001', 11, '100'), ownedSame(2, '0002', 12, '200')];
+  const swapped = [same('0001', '200', fixer), same('0002', '100', fixer)];
+  // 11 以前是 200、审批人 Fixer，12 以前是 300：0001 的内容与 11 的旧内容完全相同，有没有这些旧痕结论都一样。
+  const writings = [former(11, 's', inr('200', fixer)), former(12, 's', inr('300'))];
+  assert.deepEqual(bothOrders(current, swapped, [], writings).refused, [['0001', ['0002']], ['0002', ['0001']]]);
+  assert.deepEqual(bothOrders(current, swapped).refused, [['0001', ['0002']], ['0002', ['0001']]]);
+  // 另一笔在自己的号上没变：0001 就是写回自己以前的金额。
+  assert.deepEqual(bothOrders(current, [swapped[0], same('0002', '200')], [], writings), accepted(['0001', 11]));
+});
+
+test('已经删掉的一笔以前误改过：拆分另一笔时，新加的一行不凭误改的旧痕挂到它身上', () => {
+  const current = [owned(1, '0001', 'a', 11, inr('100'))];
+  // 12（ST-b）误改成过 ST-a、30，更正回来之后从关联表删掉了。
+  const gone = [detached(12, 'b', { ...at('0002', 'b'), runId: 2 })];
+  const writings = [former(12, 'a', inr('30'))];
+  const extra = at('0003', 'a', inr('30'));
+  for (const traces of [writings, []]) {
+    assert.deepEqual(bothOrders(current, [at('0001', 'a', inr('70')), extra], gone, traces), accepted(['0001', 11], ['0003', null]));
+    assert.deepEqual(bothOrders(current, [at('0001', 'a', inr('100')), extra], gone, traces), accepted(['0003', null]));
+  }
+  // 0001 不见了时说不清：也可能是 11 换了号又改了金额。
+  assert.deepEqual(bothOrders(current, [extra], gone, writings).refused, [['0003', ['0001']]]);
+  // 现在没有别的付款是这个标识列：照旧按内容认回去（导回误改期间导出的文件）。
+  assert.deepEqual(bothOrders([owned(3, '0005', 'c', 13)], [at('0005', 'c'), extra], gone, writings), accepted(['0003', 12]));
+});
+
+test('原位的标识列改成了别的付款现在的：INR 也改了、或那一笔的 INR 同时也改了，整份拒绝；只改标识列照常', () => {
+  const current = [owned(1, '0001', 'a', 11, inr('100')), owned(2, '0002', 'b', 12, inr('200'))];
+  const b = at('0002', 'b', inr('200'));
+  // 也可能是删掉 a，把 b 拆出来的一行放到了 0001 上。
+  for (const incoming of [
+    [at('0001', 'b', inr('50')), b],
+    [at('0001', 'b', inr('50')), at('0002', 'b', inr('150'))],
+    [at('0001', 'b', inr('100')), at('0002', 'b', inr('100'))]
+  ]) assert.deepEqual(bothOrders(current, incoming).refused, [['0001', ['0002']]]);
+  // 另一笔是之前删掉的也一样。
+  assert.deepEqual(bothOrders([current[0]], [at('0001', 'b', inr('50'))], [detached(12, 'b', { ...b, runId: 2 })]).refused, [['0001', ['0002']]]);
+  assert.deepEqual(bothOrders(current, [at('0001', 'b', inr('100', fixer)), b]), accepted(['0001', 11]));
+  // 这个标识列与 INR 以前就在 0001 上出现过：是写回旧内容。
+  assert.deepEqual(bothOrders(current, [at('0001', 'b', inr('50', fixer)), b], [], [former(11, 'b', inr('50'))]), accepted(['0001', 11]));
+});
+
+test('按内容认出来的行占着别的号，那个号上原来的行不见了：分不清是挪过来的还是原位改的，整份拒绝', () => {
+  // 12 从 0002 删掉了。0001 写成 12 的内容：可能是 11 更正了金额，也可能是删掉 11、把 12 加回来。
+  const one = [ownedSame(1, '0001', 11, '100')];
+  assert.deepEqual(bothOrders(one, [same('0001', '200')], [goneSame(12, '0002', '200')]).refused, [['0001', ['0001']]]);
+  // 12 就是从 0001 删掉的（原样加回来，如导回较早导出的文件），或 0001 上原来的不是同一张 Statement：照旧按内容认。
+  assert.deepEqual(bothOrders(one, [same('0001', '200')], [goneSame(12, '0001', '200')]), accepted(['0001', 12]));
+  assert.deepEqual(bothOrders([owned(1, '0001', 'a', 11)], [same('0001', '200')], [goneSame(12, '0002', '200')]), accepted(['0001', 12]));
+
+  // a 的内容整行出现在 b 的号上，a 自己的号上还留着一行 a 的标识列，b 不见了：可能是 a 挪了号，也可能是 b 误填成 a 的内容。
+  const current = [owned(1, '0001', 'a', 11, inr('100')), owned(2, '0002', 'b', 12, inr('200'))];
+  const copied = [at('0001', 'a', inr('70')), at('0002', 'a', inr('100'))];
+  assert.deepEqual(bothOrders(current, copied).refused, [['0002', ['0002']]]);
+  // b 顺次后移了：是在 0001 插入一行。
+  assert.deepEqual(bothOrders(current, [...copied, at('0003', 'b', inr('200'))]), accepted(['0001', null], ['0002', 11], ['0003', 12]));
+  // 换成 a 以前的金额：占着 b 的号时拒绝（0001 因此也认不出，b 又不见了，一起列出来）；放在新号上是把 a 拆成两行，a 留在原位。
+  const writings = [former(11, 'a', inr('30'))];
+  assert.deepEqual(bothOrders(current, [copied[0], at('0002', 'a', inr('30'))], [], writings).refused, [['0001', ['0002']], ['0002', ['0001']]]);
+  assert.deepEqual(bothOrders([current[0]], [copied[0], at('0009', 'a', inr('30'))], [], writings), accepted(['0001', 11], ['0009', null]));
+});
+
+test('加回之前删掉的一笔，同时同一张 Statement 的另一笔原位改了 INR：可能是拆出来的一行，整份拒绝', () => {
+  const current = [ownedSame(1, '0001', 11, '300')];
+  const gone = [goneSame(12, '0002', '100')];
+  // 300 拆成 200 加 100，拆出来的一行碰巧与删掉的 12 完全相同。
+  assert.deepEqual(bothOrders(current, [same('0001', '200'), same('0003', '100')], gone).refused, [['0003', ['0001']]]);
+  // 按删掉时的号码原样加回来，另一笔的 INR 没变，或另一笔写回的是它以前的内容：照旧。
+  assert.deepEqual(bothOrders(current, [same('0001', '200'), same('0002', '100')], gone), accepted(['0001', 11], ['0002', 12]));
+  assert.deepEqual(bothOrders(current, [same('0001', '300', fixer), same('0003', '100')], gone), accepted(['0001', 11], ['0003', 12]));
+  assert.deepEqual(bothOrders(current, [same('0001', '250'), same('0003', '100')], gone, [former(11, 's', inr('250'))]), accepted(['0001', 11], ['0003', 12]));
+});
+
+test('同一张 Statement 金额也相同的两笔：原位改了审批人、碰巧与另一笔一样时，原位那一行保留自己的来源', () => {
+  // 12 已经删掉。
+  assert.deepEqual(bothOrders([ownedSame(1, '0001', 11, '100')], [same('0001', '100', fixer)], [goneSame(12, '0002', '100', fixer)]), accepted(['0001', 11]));
+  // 两笔都在原位改了审批人，0001 改成了 0002 以前的。
+  const current = [ownedSame(1, '0001', 11, '100'), ownedSame(2, '0002', 12, '100', fixer)];
+  assert.deepEqual(bothOrders(current, [same('0001', '100', fixer), same('0002', '100', { approvedBy: 'Other' })]), accepted(['0001', 11], ['0002', 12]));
+  // 内容整行互换：来源跟着内容走。
+  assert.deepEqual(bothOrders(current, [same('0001', '100', fixer), same('0002', '100')]), accepted(['0001', 12], ['0002', 11]));
+});
+
+test('同一张 Statement 的上万行走到拒绝分支：指着同一批来源的行共用一份清单，不逐行展开', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const count = 4999;
+  const current = Array.from({ length: count }, (_item, index) => ownedSame(index + 1, number(index), index + 100, String(1000 + index)));
+  const recut = current.map((_row, index) => same(number(index), String(500000 + index)));
+  const gone = Array.from({ length: count }, (_item, index) => goneSame(20000 + index, number(index), String(300000 + index), { batchDate: '20261201' }));
+  const back = gone.map((item, index) => same(number(index + count), item.payableInr));
+  const refused = diffLinkRows(current, [...recut, ...back], gone).renumbered;
+  assert.equal(refused.length, count);
+  assert.ok(refused.every((item) => item.lost === refused[0].lost));
+  // 原位全改成另一笔的标识列、INR 也改了。
+  const other = owned(90000, '9999', 'other', 90000);
+  const moved = diffLinkRows([...current, other], [...current.map((_row, index) => at(number(index), 'other', inr(String(500000 + index)))), at('9999', 'other')]).renumbered;
+  assert.equal(moved.length, count);
+  assert.ok(moved.every((item) => item.lost === moved[0].lost));
 });
 
 test('拒绝的明细：一行只报一次，按文件里的先后列出；已经说明被谁指着的行不再算给别的行', () => {

@@ -17,6 +17,9 @@ const ROW_FILTER_MISSING_MESSAGE = '已勾选「过滤账单」，请在【规�
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const fail = (message) => { throw new FileValidationError('FILE_READ', message); };
 const compactAccount = (value) => String(value ?? '').replace(/\s+/g, '');
+// 编码读坏了的文字（替换字符 �、落单的代理项）：原文已经丢了。
+const isBrokenText = (text) => text.includes('\uFFFD') || !text.isWellFormed();
+const assertReadable = (label, text) => { if (isBrokenText(text)) fail(`${label}里有无法识别的字符，请重新填写`); };
 
 function normalizeTemplateName(rawName) {
   const name = normalizeCell(rawName);
@@ -31,6 +34,7 @@ function normalizeHeaders(rawHeaders) {
   const headers = (Array.isArray(rawHeaders) ? rawHeaders : []).map(normalizeCell);
   while (headers.length && headers[headers.length - 1] === '') headers.pop();
   if (!headers.length) fail('模板文件第一行没有表头，请核对后重新选择');
+  if (headers.some(isBrokenText)) fail('表头里有无法识别的字符，文件的编码可能不对，请用 Excel 打开核对后另存为 xlsx 再选择');
   return headers;
 }
 
@@ -87,6 +91,7 @@ function normalizeMappings(rawMappings) {
 function validateFixedValue(field, value, { dateFormat, currencyCodes }) {
   const label = `「${field.label}」的固定值`;
   if (!value) fail(`${label}为空，请输入或改选其他取值方式`);
+  assertReadable(label, value);
   if (value.length > FIXED_VALUE_MAX_LENGTH) fail(`${label}不能超过 ${FIXED_VALUE_MAX_LENGTH} 个字`);
   if (field.kind === KIND.DATE && !parseDateText(value, { dateFormat })) fail(`${label}不是有效日期：${value}`);
   if (field.kind === KIND.AMOUNT && !parseAmount(value, { currencyCodes }).ok) fail(`${label}不是有效金额：${value}`);
@@ -164,6 +169,8 @@ function normalizeAccountMappings(rawList) {
     const position = `第 ${index + 1} 行`;
     if (!billAccount) fail(`${position}：请填写网银账单账户号`);
     if (!officeAccount) fail(`${position}：请填写中台账户号`);
+    assertReadable(`${position}的网银账单账户号`, billAccount);
+    assertReadable(`${position}的中台账户号`, officeAccount);
     const key = compactAccount(billAccount);
     if (seen.has(key)) fail(`${position}与第 ${seen.get(key)} 行的网银账单账户号重复（忽略空格）：${billAccount}`);
     seen.set(key, index + 1);
@@ -206,18 +213,39 @@ function collectStaleReferences(template, headers) {
   return stale;
 }
 
+// 导出的模板文件里，文字都写成字符串。被别的软件改过、把账号写成了数字的，读进来时已经丢了前导零或末几位，也看不出原来是什么；
+//   编码坏过的同样看不出原文；列表里夹着别的内容的，规整时会被丢掉一条。都不能拿来覆盖现有模板。
+function assertIntactText(raw) {
+  const listOf = (value) => (Array.isArray(value) ? value : [undefined]);
+  const sections = [
+    ['模板名称', [raw.name]],
+    ['表头', listOf(raw.headers)],
+    ['映射关系', raw.mappings.flatMap((item) => [item?.field, item?.mode, item?.value, ...listOf(item?.sources)])],
+    ['特征值', raw.featureFilters.flatMap((item) => [item?.id, item?.name, item?.sourceField, item?.separator, item?.sample])],
+    ['过滤账单', raw.rowFilter.rules.flatMap((group) => listOf(group?.conditions).flatMap((item) => [item?.field, item?.op, item?.value]))],
+    ['账户映射', raw.accountMappings.flatMap((item) => [item?.billAccount, item?.officeAccount])]
+  ];
+  const again = '请重新【导出模板文件】';
+  sections.forEach(([label, values]) => {
+    if (values.some((value) => typeof value === 'number')) fail(`「${label}」里有写成数字的内容，可能已经丢了前导零或末几位，${again}`);
+    if (values.some((value) => typeof value !== 'string')) fail(`「${label}」的内容不完整，${again}`);
+    if (values.some(isBrokenText)) fail(`「${label}」里有无法识别的字符，${again}`);
+  });
+}
+
 // 模板文件里的一份模板：只核对结构与取值方式，引用的列是否还在表头里留到保存映射、生成时核对（导出时可能就有待改的引用）。
 //   缺一整项设置时拒绝：补成空的再覆盖，会把现有模板的过滤条件、账户映射清掉。
 function normalizeImportedTemplate(raw) {
   if (!isPlainObject(raw)) fail('模板内容不完整');
   const missing = [
     ['映射关系', Array.isArray(raw.mappings) && FIELDS.every((field) => raw.mappings.some((mapping) => isPlainObject(mapping) && mapping.field === field.key))],
-    ['特征值', Array.isArray(raw.featureFilters)],
+    ['特征值', Array.isArray(raw.featureFilters) && raw.featureFilters.every((item) => isPlainObject(item) && typeof item.digitsOnly === 'boolean')],
     ['账户映射', Array.isArray(raw.accountMappings)],
     ['过滤账单', isPlainObject(raw.rowFilter) && typeof raw.rowFilter.enabled === 'boolean' && Array.isArray(raw.rowFilter.rules)],
     ['日期格式', DATE_FORMATS.includes(raw.dateFormat)]
   ].filter(([, complete]) => !complete).map(([label]) => `「${label}」`);
   if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板文件】`);
+  assertIntactText(raw);
   const headers = normalizeHeaders(raw.headers);
   return {
     name: normalizeTemplateName(raw.name),

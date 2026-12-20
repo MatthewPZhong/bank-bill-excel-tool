@@ -999,11 +999,13 @@
       const exportButton = modal.dialog.querySelector('[data-action="export"]');
       const returnButton = modal.dialog.querySelector('[data-action="return"]');
       const query = () => ({ section: manager.section, date: manager.date, search: manager.search });
+      // 日期框只删掉年、月、日中的一段时，值也是空串，但这不是【清空】：不能当成全部日期去列出、导出。
+      const dateIncomplete = () => Boolean(dateInput.validity && dateInput.validity.badInput);
 
       function updateButtons() {
         exportButton.disabled = manager.busy || !manager.rows.length;
         returnButton.disabled = manager.busy;
-        clearDateButton.disabled = manager.busy || !manager.date;
+        clearDateButton.disabled = manager.busy || (!manager.date && !dateIncomplete());
         dateInput.disabled = manager.busy;
         searchInput.disabled = manager.busy;
         content.querySelectorAll('button').forEach((control) => { control.disabled = manager.busy; });
@@ -1091,6 +1093,7 @@
       }
 
       function exportRows() {
+        if (dateIncomplete()) return showMessage('日期未填完整', '请把日期填完整；要查看、导出全部日期的记录，请点【清空】', { tone: 'error' });
         return runManagerAction(() => runTask('export', async () => {
           const result = await track(api.exportRecords(query()));
           if (!result || result.status === 'dismissed') return;
@@ -1110,7 +1113,14 @@
           load();
         });
       });
-      dateInput.addEventListener('change', () => { manager.date = dateInput.value || ''; load(); });
+      // 填了一半的日期不生效（列表仍是上一个日期），等填完整或点【清空】。
+      dateInput.addEventListener('change', () => {
+        if (dateIncomplete()) return;
+        manager.date = dateInput.value;
+        load();
+      });
+      // 填了一半时值不变、可能不触发 change：键盘编辑与离开时也刷新【清空】是否可用。
+      ['input', 'keyup', 'blur'].forEach((type) => dateInput.addEventListener(type, updateButtons));
       clearDateButton.addEventListener('click', () => { manager.date = ''; dateInput.value = ''; load(); });
       searchInput.addEventListener('input', () => {
         manager.search = searchInput.value;

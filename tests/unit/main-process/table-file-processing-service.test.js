@@ -142,6 +142,14 @@ test('导入文件按文件名自然排序并核对表头；运行写出文件�
   assert.equal(service.listRecords({ section: 'inputs' }).rows.length, 2);
   assert.equal(service.listRecords({ section: 'outputs', search: 'usd' }).rows.length, 1);
   assert.equal(service.listRecords({ section: 'runs', date: '2000-01-01' }).rows.length, 0);
+  // 写法不对的日期不当成「没选日期」去列出、导出全部记录。
+  for (const date of ['2026-08', '2026/08/11', '2026-02-30', 20260811]) {
+    const invalid = service.listRecords({ section: 'runs', date });
+    assert.deepEqual([invalid.status, invalid.rows], ['error', undefined], String(date));
+    const target = path.join(output, 'invalid-date.xlsx');
+    assert.match((await service.exportRecords({ section: 'runs', date }, target)).message, /日期无效/, String(date));
+    assert.equal(fs.existsSync(target), false);
+  }
 
   // 运行成功后清空已选文件；默认输出目录记到流程上；活动日志不含字段值。
   assert.equal(service.state({ flowId }).selection.fileCount, 0);

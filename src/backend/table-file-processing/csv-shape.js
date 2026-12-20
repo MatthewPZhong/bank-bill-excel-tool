@@ -5,10 +5,11 @@
 //   数透把金额加到别的组、分组选错行，行数核对却照样通过。判定与线下调拨单（offline-allocation/header-layout.js）同一思路：
 //   - 多出的列里有内容，或各行多出的列数不一样：错位；
 //   - 每一行都在末尾多出同样几个空列：导出工具多写的分隔符，照常。但每一行都有像被拆开的数字时，多出的列就是这么来的，也算错位；
-//   - 行末省略了空列时，拆开后列数可能正好对得上：金额列像被拆开的行只计数，由调用方提示。
+//   - 行末省略了空列时，拆开后列数可能正好对得上：金额列像被拆开、或读到的像是前一列被拆开的后半截（余额 1,234.56 → 1 | 234.56），
+//     这样的行只计数，由调用方提示。
 //   比表头少列的行不参与列数比较。逐行判断，不留原文（文件可能有上千万行）。
 
-const { isSplitDecimal, splitAmountParts } = require('../file-service/csv-split-number');
+const { createDecimalSplitCheck, isTailOfSplitAmount, splitAmountParts, unquotedTextAt } = require('../file-service/csv-split-number');
 
 // 1,234.56、(1,234.56)、-1,234.56、1,234.56-、1,234.56CR、1,234.56 USD。
 const AMOUNT_TEXT = /^[-+(]?\d[\d,]*(?:\.\d+)?(?:\s*[-)]|\s*[A-Za-z]{1,3})?$/;
@@ -16,31 +17,22 @@ const isAmountText = (text) => AMOUNT_TEXT.test(text);
 
 /**
  * headerWidth：表头行的列数（含没有列名的列）；amountColumns：要当数字用的列（求和字段、格式指定为「数字」的字段）。
- * addRow(cells, rowIndex)：逐行调用，返回 null，或错位的那一行 { rowIndex, extra }。
+ * addRow(cells, rowIndex, quotedColumns)：逐行调用，返回 null，或错位的那一行 { rowIndex, extra }；quotedColumns 为写了引号的列下标（可空）。
  * finish()：全部行看完后调用，返回 { misaligned: null | { extra }, suspected: { rowCount, rowIndex } }；
  *   misaligned 为每一行都错位，suspected 为列数对得上、但金额列像被拆开的行数与其中第一行。
  */
 function createCsvShapeCheck({ headerWidth, amountColumns }) {
-  let cells = [];
-  const textAt = (column) => (cells[column] ? cells[column].rawLexicalValue : '');
   const isFilled = (cell) => String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue).trim() !== '';
   let reference = null; // 第一个不比表头少列的数据行
   let everyRowSplit = true;
   let rowCount = 0;
   let firstRowIndex = 0;
-  let everyRowDecimal = amountColumns.length > 0;
-  let hasNonZeroDecimal = false;
+  const decimalSplit = createDecimalSplitCheck({ amountColumns, isAmountText });
   const suspected = { rowCount: 0, rowIndex: 0 };
 
-  function noteDecimalSplit() {
-    const columns = amountColumns.filter((column) => isSplitDecimal(textAt, column, isAmountText));
-    if (columns.length === 0) everyRowDecimal = false;
-    else if (!hasNonZeroDecimal) hasNonZeroDecimal = columns.some((column) => /[1-9]/.test(textAt(column)));
-  }
-
   return {
-    addRow(rowCells, rowIndex) {
-      cells = rowCells;
+    addRow(cells, rowIndex, quotedColumns = null) {
+      const textAt = unquotedTextAt((column) => (cells[column] ? cells[column].rawLexicalValue : ''), quotedColumns);
       rowCount += 1;
       if (rowCount === 1) firstRowIndex = rowIndex;
       const extra = cells.length - headerWidth;
@@ -51,16 +43,15 @@ function createCsvShapeCheck({ headerWidth, amountColumns }) {
         else if (extra !== reference.extra) return extra > reference.extra ? { rowIndex, extra } : reference;
         if (extra > 0 && everyRowSplit) everyRowSplit = cells.some((_cell, column) => splitAmountParts(textAt, column, isAmountText) > 0);
       }
-      if (everyRowDecimal) noteDecimalSplit();
-      if (amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0)) {
+      decimalSplit.add(textAt);
+      if (amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0 || isTailOfSplitAmount(textAt, column, isAmountText))) {
         if (suspected.rowCount === 0) suspected.rowIndex = rowIndex;
         suspected.rowCount += 1;
       }
       return null;
     },
     finish() {
-      cells = [];
-      const everyDecimal = rowCount > 0 && everyRowDecimal && hasNonZeroDecimal;
+      const everyDecimal = decimalSplit.isEveryRowSplit();
       const extra = reference ? reference.extra : 0;
       return {
         misaligned: extra > 0 && (everyRowSplit || everyDecimal) ? { extra } : null,

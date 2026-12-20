@@ -9,7 +9,7 @@ const path = require('node:path');
 const ExcelJS = require('exceljs');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
 const { detectToolboxInputKind } = require('../toolbox-input-kind');
-const { createOutputBackpressureHook, createToolboxOutputWriter } = require('../toolbox-output-writer');
+const { createOutputBackpressureHook, createToolboxOutputWriter, defaultProjectCell } = require('../toolbox-output-writer');
 const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 const {
   CHAINS,
@@ -20,7 +20,7 @@ const {
   headersMatch
 } = require('../../backend/table-file-processing/flow-config');
 const { detachString } = require('../../backend/file-service/common');
-const { cellText, compositeKey, convertTextToNumber } = require('../../backend/table-file-processing/cell-text');
+const { cellText, compositeKey, convertTextToNumber, timeValueKind } = require('../../backend/table-file-processing/cell-text');
 const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
@@ -202,6 +202,12 @@ async function writeSummaryWorkbook(savePath, sheets) {
   return writeWorkbookFile(workbook, savePath);
 }
 
+// 明细 xlsx 按 1900 日期系统写出，写出器会给 1904 工作簿里日期格式的数字加 1462 天。时长与当天时刻不是日期，保留原来的数值与格式。
+function projectDetailCell(cell, warningCollector) {
+  if (cell && cell.sourceDateSystem === 1904 && cell.outputValue === undefined && timeValueKind(cell)) return { value: Number(cell.rawLexicalValue) };
+  return defaultProjectCell(cell, warningCollector);
+}
+
 /**
  * 一个输出文件：明细写出器 + 该文件自己的数透累加器。
  * emit(row, access)：row 是（可能已按字段格式改写的）来源行。
@@ -231,6 +237,7 @@ function createSink({ kind, baseName, format, directory, headers, headerInfo, re
       sourceRegistryResolver: resolver,
       sheetBaseName: DETAIL_SHEET_BASE_NAME,
       outputBackpressure: true,
+      projectCell: projectDetailCell,
       auxiliarySheets: summarySheets
     });
   const extraFiles = [];
@@ -526,7 +533,7 @@ async function runFlow({
   };
 
   const onDataRow = (sourceRow) => {
-    const misaligned = csvShape && csvShape.addRow(sourceRow.cells, sourceRow.rowIndex);
+    const misaligned = csvShape && csvShape.addRow(sourceRow.cells, sourceRow.rowIndex, sourceRow.quotedColumns);
     if (misaligned) throw csvMisalignedError(activeInput.fileName, misaligned);
     assertFormulasComputed(sourceRow.cells, activeInput ? activeInput.fileName : '', '，本次没有输出任何文件');
     inputRowCount += 1;
