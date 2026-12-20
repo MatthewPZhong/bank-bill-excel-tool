@@ -140,6 +140,18 @@ const newPreparationPolicies = [
   // v3.2.18 设置 → 数据管理：链接表保留期限读取与保存（只写设置，清理由空闲任务执行）
   { batchPolicy: 'exclude', channel: 'linked-table:get-retention-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'linked-table:set-retention-days', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板文件后的预检与放弃预检
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:data:list-files', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:data:list-rows', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:data:preview-file', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:import:discard', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:import:prepare', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:template-file:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:template:discard-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:template:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:template:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'offlineAllocation:template:prepare-update', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'scenarios:recon-id-fix-fields', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'settings:acknowledge-release-notes', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17 外观设置：深色模式深浅度
@@ -195,7 +207,22 @@ const newSupportActions = [
   { channel: 'bizOpCheck:import', kind: 'support-action', reason: 'biz-op-check-data' },
   { channel: 'bizOpCheck:run', kind: 'support-action', reason: 'biz-op-check-data' },
   { channel: 'bizOpCheck:data:delete', kind: 'support-action', reason: 'biz-op-check-data' },
-  { channel: 'bizOpCheck:export', kind: 'support-action', reason: 'user-document-export' }
+  { channel: 'bizOpCheck:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.33 线下调拨单制作：账单入库与删除；模板写入；调拨单、原始账单、模板文件为用户另存
+  { channel: 'offlineAllocation:import:commit', kind: 'support-action', reason: 'offline-allocation-data' },
+  { channel: 'offlineAllocation:data:delete-file', kind: 'support-action', reason: 'offline-allocation-data' },
+  { channel: 'offlineAllocation:template:commit-import', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:commit-update', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:rename', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:delete', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:save-mappings', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:save-feature-filters', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:save-account-mappings', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template-file:commit-import', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:export:result', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'offlineAllocation:data:save-file', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'offlineAllocation:data:export', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'offlineAllocation:template-file:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -312,7 +339,8 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 223 项（167 + 基线后新增 56）。
   // v3.2.30 业务OP校验新增 4 个 exclude 通道（223 → 227）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 229);
+  // v3.2.33 线下调拨单制作新增 11 个 exclude 通道（229 → 240）。
+  assert.equal(policies.length, 240);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

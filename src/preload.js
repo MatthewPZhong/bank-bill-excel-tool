@@ -238,6 +238,34 @@ contextBridge.exposeInMainWorld('desktopApi', {
     deleteData: (payload) => ipcRenderer.invoke('bizOpCheck:data:delete', payload),
     cancel: () => ipcRenderer.invoke('bizOpCheck:cancel')
   },
+  // v3.2.33 线下调拨单制作：模板与映射、导入账单生成调拨单、导出，以及数据管理两栏（调拨单、原始账单）。
+  offlineAllocation: {
+    getState: () => ipcRenderer.invoke('offlineAllocation:state'),
+    listTemplates: () => ipcRenderer.invoke('offlineAllocation:template:list'),
+    prepareTemplateImport: () => ipcRenderer.invoke('offlineAllocation:template:prepare-import'),
+    prepareTemplateUpdate: (payload) => ipcRenderer.invoke('offlineAllocation:template:prepare-update', payload),
+    discardTemplateImport: (token) => ipcRenderer.invoke('offlineAllocation:template:discard-import', token),
+    commitTemplateImport: (payload) => ipcRenderer.invoke('offlineAllocation:template:commit-import', payload),
+    commitTemplateUpdate: (payload) => ipcRenderer.invoke('offlineAllocation:template:commit-update', payload),
+    renameTemplate: (payload) => ipcRenderer.invoke('offlineAllocation:template:rename', payload),
+    deleteTemplate: (payload) => ipcRenderer.invoke('offlineAllocation:template:delete', payload),
+    saveMappings: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-mappings', payload),
+    saveFeatureFilters: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-feature-filters', payload),
+    saveAccountMappings: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-account-mappings', payload),
+    prepareTemplateFileImport: () => ipcRenderer.invoke('offlineAllocation:template-file:prepare-import'),
+    commitTemplateFileImport: (payload) => ipcRenderer.invoke('offlineAllocation:template-file:commit-import', payload),
+    exportTemplateFile: () => ipcRenderer.invoke('offlineAllocation:template-file:export'),
+    prepareImport: () => ipcRenderer.invoke('offlineAllocation:import:prepare'),
+    discardImport: (token) => ipcRenderer.invoke('offlineAllocation:import:discard', token),
+    commitImport: (payload) => ipcRenderer.invoke('offlineAllocation:import:commit', payload),
+    exportResult: () => ipcRenderer.invoke('offlineAllocation:export:result'),
+    listRows: (payload) => ipcRenderer.invoke('offlineAllocation:data:list-rows', payload),
+    listSourceFiles: (payload) => ipcRenderer.invoke('offlineAllocation:data:list-files', payload),
+    previewSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:preview-file', payload),
+    saveSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:save-file', payload),
+    deleteSourceFile: (payload) => ipcRenderer.invoke('offlineAllocation:data:delete-file', payload),
+    exportData: (payload) => ipcRenderer.invoke('offlineAllocation:data:export', payload)
+  },
   errors: {
     exportLast: () => ipcRenderer.invoke('error:export-last')
   },

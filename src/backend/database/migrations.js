@@ -3889,6 +3889,88 @@ function ensureAmazonInboundsSupport(db, createBackupFn) {
   return rebuilt;
 }
 
+// v3.2.33：线下调拨单制作。模板与映射、账户映射、原始账单目录、生成的调拨单行；账单正文在 {userData}/offline-allocation/source-files/。
+//   列名与 offline-allocation/definitions.js 的字段标识一致；headers_key 唯一：表头相同的两个模板在导入时分不开。
+//   sha256 唯一：同一份账单只有一组调拨单行，重新导入是替换。纯新增表，幂等。
+function ensureOfflineAllocationSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS offline_allocation_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      revision INTEGER NOT NULL CHECK (revision >= 0)
+    );
+    CREATE TABLE IF NOT EXISTS offline_allocation_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      headers_json TEXT NOT NULL,
+      headers_key TEXT NOT NULL UNIQUE,
+      feature_filters_json TEXT NOT NULL DEFAULT '[]',
+      row_filter_json TEXT NOT NULL DEFAULT '{}',
+      date_format TEXT NOT NULL DEFAULT 'auto',
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS offline_allocation_mappings (
+      template_id INTEGER NOT NULL REFERENCES offline_allocation_templates(id) ON DELETE CASCADE,
+      field TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT '',
+      sources_json TEXT NOT NULL DEFAULT '[]',
+      value TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (template_id, field)
+    );
+    CREATE TABLE IF NOT EXISTS offline_allocation_account_mappings (
+      template_id INTEGER NOT NULL REFERENCES offline_allocation_templates(id) ON DELETE CASCADE,
+      ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+      bill_account TEXT NOT NULL,
+      office_account TEXT NOT NULL,
+      PRIMARY KEY (template_id, ordinal)
+    );
+    CREATE TABLE IF NOT EXISTS offline_allocation_source_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      file_extension TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL CHECK (size_bytes >= 1),
+      sha256 TEXT NOT NULL UNIQUE,
+      template_name TEXT NOT NULL,
+      row_count INTEGER NOT NULL CHECK (row_count >= 0),
+      imported_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_offline_allocation_source_files_batch
+      ON offline_allocation_source_files(batch_id);
+    CREATE INDEX IF NOT EXISTS idx_offline_allocation_source_files_imported
+      ON offline_allocation_source_files(imported_at);
+    CREATE TABLE IF NOT EXISTS offline_allocation_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id INTEGER NOT NULL REFERENCES offline_allocation_source_files(id) ON DELETE CASCADE,
+      source_row_number INTEGER NOT NULL CHECK (source_row_number >= 1),
+      payment_method TEXT NOT NULL DEFAULT '',
+      channel_serial_no TEXT NOT NULL DEFAULT '',
+      trade_time TEXT NOT NULL DEFAULT '',
+      payer_account TEXT NOT NULL DEFAULT '',
+      payee_account TEXT NOT NULL DEFAULT '',
+      payment_amount TEXT NOT NULL DEFAULT '',
+      payment_currency TEXT NOT NULL DEFAULT '',
+      receipt_amount TEXT NOT NULL DEFAULT '',
+      receipt_currency TEXT NOT NULL DEFAULT '',
+      clearing_mode TEXT NOT NULL DEFAULT '',
+      fee_mode TEXT NOT NULL DEFAULT '',
+      intermediary_bank TEXT NOT NULL DEFAULT '',
+      bank_note TEXT NOT NULL DEFAULT '',
+      remark TEXT NOT NULL DEFAULT '',
+      exchange_channel TEXT NOT NULL DEFAULT '',
+      allocation_business_type TEXT NOT NULL DEFAULT '',
+      business_date TEXT NOT NULL DEFAULT '',
+      allocation_mode TEXT NOT NULL DEFAULT '',
+      is_pobo TEXT NOT NULL DEFAULT '',
+      pobo_name TEXT NOT NULL DEFAULT '',
+      content_key TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_offline_allocation_rows_file
+      ON offline_allocation_rows(file_id, id);
+    CREATE INDEX IF NOT EXISTS idx_offline_allocation_rows_content
+      ON offline_allocation_rows(content_key);
+  `);
+}
+
 // v3.2.30：业务OP校验的目录表。主库只存目录，每份数据（类型 + 日期 + BU）与每个结果版本的批量数据
 //   在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件里（rules/run-scoped-data-policy.md）。
 //   id 不复用；biz_op_check_versions 让同一区间的结果版本号只增不减。纯新增表，幂等。
@@ -3951,6 +4033,7 @@ function ensureAutomationInstitutionBindingSupport(db) {
 module.exports = {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
+  ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,

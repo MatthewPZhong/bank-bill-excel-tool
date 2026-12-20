@@ -39,8 +39,8 @@ test.afterEach(() => {
 
 test.describe('ALL_MODULE_IDS / DEFAULT_ENABLED_MODULES 常量', () => {
   // v3.2.30：新增业务OP校验（10 → 11）。
-  test('ALL_MODULE_IDS 包含 11 个模块', () => {
-    assert.equal(settingsRepo.ALL_MODULE_IDS.length, 11);
+  test('ALL_MODULE_IDS 包含 12 个模块', () => {
+    assert.equal(settingsRepo.ALL_MODULE_IDS.length, 12);
     assert.ok(Object.isFrozen(settingsRepo.ALL_MODULE_IDS));
   });
 
@@ -80,6 +80,11 @@ test.describe('ALL_MODULE_IDS / DEFAULT_ENABLED_MODULES 常量', () => {
   test('Amazon Inbounds单管理已登记且默认不启用，由用户从功能收纳中打开', () => {
     assert.ok(settingsRepo.ALL_MODULE_IDS.includes('amazon-inbounds'));
     assert.equal(settingsRepo.DEFAULT_ENABLED_MODULES.includes('amazon-inbounds'), false);
+  });
+
+  test('线下调拨单制作已登记且默认不启用，由用户从功能收纳中打开', () => {
+    assert.ok(settingsRepo.ALL_MODULE_IDS.includes('offline-allocation'));
+    assert.equal(settingsRepo.DEFAULT_ENABLED_MODULES.includes('offline-allocation'), false);
   });
 
   test('DEFAULT_ENABLED_MODULES 是 ALL_MODULE_IDS 子集', () => {

@@ -1,0 +1,719 @@
+'use strict';
+
+// 线下调拨单制作：模板、导入账单（预检 → 提交）、导出本次调拨单、数据管理。
+//   口径见 changes/v3.2.33/feat/offline-allocation/spec.md。预检结果放在内存里并记下当时的修订号，提交时带回；
+//   期间数据变过就整体拒绝，不做部分写入。活动日志只写文件数与行数，不写账号、金额与单元格内容。
+
+const crypto = require('node:crypto');
+const path = require('node:path');
+
+const { STATE_CHANGED_CODE } = require('../../backend/database/offline-allocation-repository');
+const { FileValidationError } = require('../../backend/file-service/common');
+const {
+  FIELDS, MODE, MODULE_NAME, OUTPUT_HEADERS, TEMPLATE_FILE_TYPE, TEMPLATE_FILE_VERSION, TEMPLATE_NAME_MAX_LENGTH, defaultMappings
+} = require('../../backend/offline-allocation/definitions');
+const {
+  collectStaleReferences, headersIdentity, normalizeAccountMappings, normalizeFeatureFilters, normalizeHeaders,
+  normalizeImportedTemplate, normalizeTemplateName, validateTemplateSettings
+} = require('../../backend/offline-allocation/mappings');
+const { buildAllocationRows } = require('../../backend/offline-allocation/row-builder');
+const { PREVIEW_MAX_ROWS, readSourcePreview } = require('../../backend/offline-allocation/source-preview');
+const {
+  FILE_CHANGED_CODE, FILE_TOO_LARGE_CODE, SUPPORTED_EXTENSIONS, createFileStore, extensionOf, readFileWithCap, writeTarget
+} = require('./file-store');
+const { buildAllocationWorkbook } = require('./workbook-writer');
+
+const PENDING_TTL_MS = 30 * 60 * 1000;
+const MAX_FILES = 100;
+const MAX_ROWS = 100000;
+const MAX_DETAIL_LINES = 50;
+const MAX_TEMPLATE_FILE_BYTES = 10 * 1024 * 1024;
+const OUTPUT_NAME = '线下调拨单';
+const SECTION = Object.freeze({ ROWS: 'rows', FILES: 'files' });
+const EXPIRED_MESSAGE = '已超过 30 分钟或已被新的选择替换，请重新选择文件';
+
+const ROW_FILTER_HINT = '合计、说明这类不需要的行，可以在模板的映射关系管理里勾选「过滤账单」去掉';
+
+const pad2 = (value) => String(value).padStart(2, '0');
+const quote = (text) => `「${text}」`;
+const errorText = (error) => (error && error.message ? String(error.message) : '未知错误');
+const failed = (message, detailLines = [], code = '') => ({ status: 'failed', message, detailLines, ...(code ? { code } : {}) });
+const isStateChanged = (error) => Boolean(error) && error.code === STATE_CHANGED_CODE;
+const dateStamp = (date) => `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
+const localDateTime = (date) => `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+const contentKeyOf = (values) => crypto.createHash('sha256').update(JSON.stringify(values)).digest('hex');
+const pause = () => new Promise((resolve) => { setImmediate(resolve); });
+
+// 界面日期框的值（YYYY-MM-DD，空串为全部日期）；其他写法一律按无效拒绝，不当成“没选日期”去取全量。
+function readDateFilter(value) {
+  if (value === undefined || value === null || value === '') return '';
+  const match = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
+  const date = match ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : null;
+  return date && localDateTime(date).slice(0, 10) === value ? value : null;
+}
+
+const NOTICE_TEXT = Object.freeze({
+  blank: (label) => `${quote(label)}为空`,
+  zero: (label) => `${quote(label)}为 0`,
+  negative: (label) => `${quote(label)}为负数`,
+  'currency-unknown': (label) => `${quote(label)}认不出币种，保留账单原文`,
+  'account-unmapped': (label) => `${quote(label)}不在账户映射里，保留账单原值`,
+  'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
+  'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
+  'date-order': (label) => `${quote(label)}同一列里日、月先后不一致，日期可能读反，请核对模板的「存在特殊日期格式」`
+});
+
+function noticeLine(notice) {
+  const rows = notice.rowNumbers.join('、');
+  const samples = notice.samples.length ? `：${notice.samples.join('、')}` : '';
+  return `${NOTICE_TEXT[notice.kind](notice.label)}，${notice.count} 行（第 ${rows}${notice.count > notice.rowNumbers.length ? ' …' : ''} 行）${samples}`;
+}
+
+function fileNoticeLines(built) {
+  const lines = [];
+  if (built.unmappedRequiredFields.length) lines.push(`没有设置映射：${built.unmappedRequiredFields.map(quote).join('')}`);
+  if (built.unreadSheets) {
+    lines.push(`账单有多个工作表，只读取了第一个${quote(built.unreadSheets.readSheet)}；${built.unreadSheets.names.map(quote).join('')}有内容但没有读取，请核对`);
+  }
+  if (!built.rows.length) lines.push(built.sourceRowCount ? '账单的行全部被过滤掉，没有生成调拨单' : '账单没有数据行，没有生成调拨单');
+  lines.push(...built.notices.map(noticeLine));
+  if (built.repeatedColumns.length) lines.push(`账单里有重名的列，取第一列：${built.repeatedColumns.map(quote).join('')}`);
+  if (built.unreadRowCount) lines.push(`汇总行之后还有 ${built.unreadRowCount} 行没有读取，请核对`);
+  return lines;
+}
+
+// 一次只保留一份待确认的预检：新的预检、提交、取消或到期都会释放旧的那份。
+function createPendingSlot({ ttlMs, onRelease = () => {} }) {
+  let current = null;
+  const release = () => {
+    if (!current) return;
+    clearTimeout(current.timer);
+    const { payload } = current;
+    current = null;
+    onRelease(payload);
+  };
+  return {
+    put(payload) {
+      release();
+      const token = crypto.randomUUID();
+      const timer = setTimeout(release, ttlMs);
+      timer.unref();
+      current = { token, payload, timer };
+      return token;
+    },
+    peek: (token) => (current && current.token === token ? current.payload : null),
+    // 取走后由调用方负责收尾，不再触发 onRelease。
+    take(token) {
+      if (!current || current.token !== token) return null;
+      clearTimeout(current.timer);
+      const { payload } = current;
+      current = null;
+      return payload;
+    },
+    discard(token) {
+      if (current && current.token === token) release();
+    }
+  };
+}
+
+function createOfflineAllocationService({
+  userDataRoot,
+  store,
+  matchTemplates,
+  extractTemplateHeaders,
+  loadCurrencyMappings,
+  createReadGuard = () => undefined,
+  log = () => {},
+  now = () => new Date(),
+  pendingTtlMs = PENDING_TTL_MS,
+  fileStore = createFileStore({ userDataRoot })
+} = {}) {
+  let queue = Promise.resolve();
+  let swept = null;
+  // 本次打开软件后最近一次导入的批次，【导出文件】只导它。
+  let lastBatchId = '';
+
+  function serialize(task) {
+    const run = queue.then(task, task);
+    queue = run.catch(() => {});
+    return run;
+  }
+
+  const warn = (message, error) => log({ level: 'warning', message: `${MODULE_NAME}：${message}`, details: [errorText(error)] });
+  const pendingImport = createPendingSlot({
+    ttlMs: pendingTtlMs,
+    onRelease: (payload) => { void fileStore.discard(payload.files); }
+  });
+  const pendingTemplate = createPendingSlot({ ttlMs: pendingTtlMs });
+
+  const sweepStored = () => fileStore.sweepStored(store.listStoredFileNames()).catch((error) => warn('清理原始账单文件失败', error));
+
+  function sweepOnce() {
+    swept ||= serialize(async () => {
+      await fileStore.sweepStaging().catch((error) => warn('清理暂存文件失败', error));
+      await sweepStored();
+    });
+    return swept;
+  }
+
+  // 校验类错误照原文给用户；其余视为意外，写日志。
+  function toFailure(error, action) {
+    if (isStateChanged(error)) return failed('数据已发生变化，请重新操作', [], STATE_CHANGED_CODE);
+    if (error instanceof FileValidationError) return failed(error.message, Array.isArray(error.detailLines) ? error.detailLines : []);
+    log({ level: 'error', message: `${MODULE_NAME}：${action}失败`, details: [errorText(error)] });
+    return failed(`${action}失败：${errorText(error)}`);
+  }
+
+  function readState() {
+    const overview = store.getOverview();
+    const rowCount = lastBatchId ? store.countBatchRows(lastBatchId) : 0;
+    return { ...overview, lastBatch: rowCount ? { rowCount } : null };
+  }
+
+  async function getState() {
+    await sweepOnce();
+    return { status: 'success', ...readState() };
+  }
+
+  // ---------- 模板 ----------
+
+  function templateView(template) {
+    const { headersKey: _headersKey, ...view } = template;
+    return { ...view, staleReferences: collectStaleReferences(template, template.headers) };
+  }
+
+  const templateList = () => ({ status: 'success', fields: FIELDS, templates: store.listTemplates().map(templateView) });
+
+  const requireTemplate = (templateId) => {
+    const template = store.getTemplate(Number(templateId) || 0);
+    if (!template) throw new FileValidationError('FILE_READ', '模板已不存在，请返回后重新打开');
+    return template;
+  };
+
+  function assertNameFree(name, exceptId = 0) {
+    const owner = store.listTemplates().find((template) => template.id !== exceptId && template.name.toLowerCase() === name.toLowerCase());
+    if (owner) throw new FileValidationError('FILE_READ', `模板名称${quote(name)}已存在，请换一个名称`);
+  }
+
+  function readTemplateHeaders(filePath, exceptId = 0) {
+    const fileName = path.basename(String(filePath || ''));
+    if (!SUPPORTED_EXTENSIONS.includes(extensionOf(fileName))) {
+      throw new FileValidationError('FILE_READ', `仅支持 .xlsx、.xls、.csv 文件：${fileName}`);
+    }
+    const headers = normalizeHeaders(extractTemplateHeaders(filePath));
+    const headersKey = headersIdentity(headers);
+    const owner = store.listTemplates().find((template) => template.id !== exceptId && template.headersKey === headersKey);
+    if (owner) throw new FileValidationError('FILE_READ', `${quote(fileName)}的表头与已有模板${quote(owner.name)}完全相同，不需要再建一个`);
+    return { fileName, headers, headersKey };
+  }
+
+  // 模板的每个写操作：参数校验与落库，统一转成界面用的结果。
+  function templateWrite(action, work) {
+    try {
+      const result = work();
+      log({ level: 'info', message: `${MODULE_NAME}：${action}` });
+      return { ...templateList(), ...result };
+    } catch (error) {
+      return toFailure(error, action);
+    }
+  }
+
+  function prepareTemplateImport({ filePath } = {}) {
+    try {
+      const source = readTemplateHeaders(filePath);
+      const suggestedName = Array.from(source.fileName.replace(/\.[^.]+$/, '').trim()).slice(0, TEMPLATE_NAME_MAX_LENGTH).join('');
+      return {
+        status: 'success',
+        importToken: pendingTemplate.put({ kind: 'create', ...source }),
+        fileName: source.fileName,
+        headers: source.headers,
+        suggestedName
+      };
+    } catch (error) {
+      return toFailure(error, '读取模板');
+    }
+  }
+
+  // 名称有问题时保留待确认的表头，用户改完名称可以直接再提交。
+  function commitTemplateImport({ importToken, name } = {}) {
+    const pending = pendingTemplate.peek(importToken);
+    if (!pending || pending.kind !== 'create') return failed(EXPIRED_MESSAGE, [], 'expired');
+    return templateWrite('导入模板', () => {
+      const templateName = normalizeTemplateName(name);
+      assertNameFree(templateName);
+      const { templateIds } = store.saveTemplates({
+        templates: [{
+          name: templateName, headers: pending.headers, headersKey: pending.headersKey, featureFilters: [],
+          rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto', mappings: defaultMappings(), accountMappings: []
+        }],
+        updatedAt: localDateTime(now())
+      });
+      pendingTemplate.take(importToken);
+      return { templateId: templateIds[0], templateName };
+    });
+  }
+
+  function prepareTemplateUpdate({ templateId, filePath } = {}) {
+    try {
+      const template = requireTemplate(templateId);
+      const source = readTemplateHeaders(filePath, template.id);
+      const before = template.headers.filter(Boolean);
+      const after = source.headers.filter(Boolean);
+      return {
+        status: 'success',
+        importToken: pendingTemplate.put({ kind: 'update', templateId: template.id, ...source }),
+        templateName: template.name,
+        fileName: source.fileName,
+        identical: source.headersKey === template.headersKey,
+        added: after.filter((header) => !before.includes(header)),
+        removed: before.filter((header) => !after.includes(header)),
+        staleReferences: collectStaleReferences(template, source.headers)
+      };
+    } catch (error) {
+      return toFailure(error, '读取模板');
+    }
+  }
+
+  function commitTemplateUpdate({ importToken } = {}) {
+    const pending = pendingTemplate.take(importToken);
+    if (!pending || pending.kind !== 'update') return failed(EXPIRED_MESSAGE, [], 'expired');
+    return templateWrite('更新模板', () => {
+      store.updateTemplate({
+        templateId: pending.templateId,
+        changes: { headers: pending.headers, headersKey: pending.headersKey },
+        updatedAt: localDateTime(now())
+      });
+      return { templateId: pending.templateId };
+    });
+  }
+
+  function updateTemplate(action, templateId, changesOf) {
+    return templateWrite(action, () => {
+      const template = requireTemplate(templateId);
+      store.updateTemplate({ templateId: template.id, changes: changesOf(template), updatedAt: localDateTime(now()) });
+      return { templateId: template.id };
+    });
+  }
+
+  const renameTemplate = ({ templateId, name } = {}) => updateTemplate('重命名模板', templateId, (template) => {
+    const templateName = normalizeTemplateName(name);
+    assertNameFree(templateName, template.id);
+    return { name: templateName };
+  });
+
+  const deleteTemplate = ({ templateId } = {}) => templateWrite('删除模板', () => {
+    store.deleteTemplate({ templateId: requireTemplate(templateId).id });
+    return {};
+  });
+
+  const saveMappings = ({ templateId, mappings, rowFilter, dateFormat } = {}) => updateTemplate('保存映射', templateId, (template) => (
+    validateTemplateSettings({ headers: template.headers, featureFilters: template.featureFilters, mappings, rowFilter, dateFormat }).settings
+  ));
+
+  const saveFeatureFilters = ({ templateId, featureFilters } = {}) => {
+    const result = updateTemplate('保存特征值', templateId, (template) => ({
+      featureFilters: normalizeFeatureFilters(featureFilters, {
+        headers: template.headers, saved: template.featureFilters, mappings: template.mappings
+      })
+    }));
+    return result.status === 'success'
+      ? { ...result, featureFilters: result.templates.find((template) => template.id === result.templateId).featureFilters }
+      : result;
+  };
+
+  const saveAccountMappings = ({ templateId, accountMappings } = {}) => updateTemplate('保存账户映射', templateId, () => (
+    { accountMappings: normalizeAccountMappings(accountMappings) }
+  ));
+
+  // ---------- 模板文件 ----------
+
+  function resolveTemplateFileExport() {
+    const { templateCount } = store.getOverview();
+    return templateCount
+      ? { status: 'success', defaultFileName: `线下调拨单模板_${dateStamp(now())}.json` }
+      : failed('还没有模板，请先【导入模板】');
+  }
+
+  async function exportTemplateFile({ targetPath } = {}) {
+    const allocationTemplates = store.listTemplates().map((template) => ({
+      name: template.name, headers: template.headers, mappings: template.mappings, featureFilters: template.featureFilters,
+      rowFilter: template.rowFilter, dateFormat: template.dateFormat, accountMappings: template.accountMappings
+    }));
+    // 键名不用 templates：网银账单的【导入模板文件】认的是 templates，选错文件时不会被它当成网银模板导进去。
+    const content = { type: TEMPLATE_FILE_TYPE, version: TEMPLATE_FILE_VERSION, allocationTemplates };
+    const written = await saveTo(targetPath, Buffer.from(`${JSON.stringify(content, null, 2)}\n`, 'utf8'));
+    if (written.status !== 'success') return written;
+    log({ level: 'info', message: `${MODULE_NAME}：导出模板文件`, details: [`模板数：${allocationTemplates.length}`] });
+    return { ...written, templateCount: allocationTemplates.length };
+  }
+
+  function parseTemplateFile(text) {
+    let content;
+    try {
+      content = JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch (_error) {
+      throw new FileValidationError('FILE_READ', '这不是模板文件，请选择本模块【导出模板文件】得到的 .json 文件');
+    }
+    if (!content || content.type !== TEMPLATE_FILE_TYPE || !Array.isArray(content.allocationTemplates)) {
+      const isStatementBundle = content && (content.bundleVersion !== undefined || Array.isArray(content.templates));
+      throw new FileValidationError('FILE_READ', isStatementBundle
+        ? '这是「网银账单生成」的模板文件，不能导入到线下调拨单制作'
+        : '这不是线下调拨单制作的模板文件，请选择本模块【导出模板文件】得到的文件');
+    }
+    if (!Number.isInteger(content.version) || content.version > TEMPLATE_FILE_VERSION) {
+      throw new FileValidationError('FILE_READ', '模板文件来自更新版本的软件，请升级后再导入');
+    }
+    if (!content.allocationTemplates.length) throw new FileValidationError('FILE_READ', '模板文件里没有模板');
+    return content.allocationTemplates.map((raw, index) => {
+      try {
+        return normalizeImportedTemplate(raw);
+      } catch (error) {
+        if (!(error instanceof FileValidationError)) throw error;
+        throw new FileValidationError('FILE_READ', `第 ${index + 1} 个模板${raw && raw.name ? quote(raw.name) : ''}：${error.message}`);
+      }
+    });
+  }
+
+  async function prepareTemplateFileImport({ filePath } = {}) {
+    try {
+      const templates = parseTemplateFile((await readFileWithCap(filePath, MAX_TEMPLATE_FILE_BYTES)).toString('utf8'));
+      const existing = store.listTemplates();
+      const nameOf = (template) => template.name.toLowerCase();
+      const replaced = existing.filter((item) => templates.some((template) => nameOf(template) === nameOf(item)));
+      const seen = [...existing.filter((item) => !replaced.includes(item))];
+      templates.forEach((template) => {
+        if (templates.filter((item) => nameOf(item) === nameOf(template)).length > 1) {
+          throw new FileValidationError('FILE_READ', `模板文件里有重名的模板：${template.name}`);
+        }
+        const owner = seen.find((item) => item.headersKey === template.headersKey);
+        if (owner) throw new FileValidationError('FILE_READ', `模板${quote(template.name)}的表头与模板${quote(owner.name)}完全相同，导入账单时分不开`);
+        seen.push(template);
+      });
+      return {
+        status: 'success',
+        importToken: pendingTemplate.put({ kind: 'file', templates, replaceIds: replaced.map((item) => item.id), revision: store.getRevision() }),
+        templateNames: templates.map((template) => template.name),
+        replacedNames: replaced.map((template) => template.name)
+      };
+    } catch (error) {
+      if (error && error.code === FILE_TOO_LARGE_CODE) return failed(`模板文件过大：${errorText(error)}`);
+      return toFailure(error, '读取模板文件');
+    }
+  }
+
+  function commitTemplateFileImport({ importToken } = {}) {
+    const pending = pendingTemplate.take(importToken);
+    if (!pending || pending.kind !== 'file') return failed(EXPIRED_MESSAGE, [], 'expired');
+    return templateWrite('导入模板文件', () => {
+      store.saveTemplates({
+        templates: pending.templates, replaceIds: pending.replaceIds, updatedAt: localDateTime(now()), expectedRevision: pending.revision
+      });
+      return { importedCount: pending.templates.length };
+    });
+  }
+
+  const discardTemplateImport = (importToken) => {
+    pendingTemplate.discard(importToken);
+    return { status: 'success' };
+  };
+
+  // ---------- 导入账单 ----------
+
+  async function stageFiles(filePaths) {
+    const staged = [];
+    const problems = [];
+    for (const filePath of filePaths) {
+      const fileName = path.basename(filePath);
+      if (!SUPPORTED_EXTENSIONS.includes(extensionOf(fileName))) {
+        problems.push(`${fileName}：仅支持 .xlsx、.xls、.csv 文件`);
+        continue;
+      }
+      try {
+        const file = await fileStore.stage(filePath);
+        const twin = staged.find((item) => item.sha256 === file.sha256);
+        staged.push(file);
+        if (!file.sizeBytes) problems.push(`${fileName}：文件是空的`);
+        else if (twin) problems.push(`${fileName}：与${quote(twin.fileName)}内容完全相同，请只选一份`);
+      } catch (error) {
+        problems.push(`${fileName}：${errorText(error)}`);
+      }
+    }
+    return { staged, problems };
+  }
+
+  // 识别模板 → 取值。返回 { template, built } 或 { lines }（该文件的阻断问题）。
+  function buildFile(file, templates, currencyMappings) {
+    const matched = matchTemplates(file.stagedPath, templates);
+    if (!matched.length) return { lines: ['没有匹配的模板，请先用这份账单【导入模板】并设置映射'] };
+    if (matched.length > 1) return { lines: [`同时匹配了多个模板：${matched.map((template) => quote(template.name)).join('')}，请删除或更新多余的模板`] };
+    const [template] = matched;
+    if (!template.mappings.some((mapping) => ![MODE.NONE, MODE.OPTION, MODE.FIXED].includes(mapping.mode))) {
+      return { lines: [`模板${quote(template.name)}还没有设置映射，请先在【模板管理】里点【修改】设置`] };
+    }
+    const built = buildAllocationRows({
+      filePath: file.stagedPath, template, currencyMappings, readGuard: createReadGuard(file.stagedPath)
+    });
+    if (built.problemCount) {
+      const lines = built.problems.map((problem) => `第 ${problem.rowNumber} 行${quote(problem.label)}${problem.reason}`);
+      if (built.problemCount > lines.length) lines.push(`……共 ${built.problemCount} 处`);
+      return { lines, hasRowProblems: true };
+    }
+    return { template, built };
+  }
+
+  // 与库里已有的行、同批其他文件的行 20 列完全相同的，按来源文件汇总。
+  function duplicateLines(files, replaceFileIds) {
+    const owners = store.findContentKeyOwners({
+      contentKeys: files.flatMap((file) => file.rows.map((row) => row.contentKey)), excludeFileIds: replaceFileIds
+    });
+    const seenInBatch = new Map();
+    return files.map((file) => {
+      const counts = new Map();
+      file.rows.forEach((row) => {
+        const owner = owners.get(row.contentKey) || seenInBatch.get(row.contentKey);
+        if (owner) counts.set(owner, (counts.get(owner) || 0) + 1);
+      });
+      file.rows.forEach((row) => { if (!seenInBatch.has(row.contentKey)) seenInBatch.set(row.contentKey, file.fileName); });
+      return [...counts].map(([owner, count]) => `有 ${count} 行与${quote(owner)}生成的调拨单完全相同，请核对是否重复`);
+    });
+  }
+
+  async function prepareImport({ filePaths } = {}) {
+    const paths = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item) : [];
+    if (!paths.length) return failed('请选择账单文件');
+    if (paths.length > MAX_FILES) return failed(`一次最多导入 ${MAX_FILES} 个文件，本次选了 ${paths.length} 个`);
+    await sweepOnce();
+    let staged = [];
+    let kept = false;
+    try {
+      const revision = store.getRevision();
+      const templates = store.listTemplates();
+      if (!templates.length) return failed('还没有模板，请先【导入模板】并设置映射');
+      const currencyMappings = loadCurrencyMappings();
+      const stagedResult = await stageFiles(paths);
+      staged = stagedResult.staged;
+      const problems = stagedResult.problems;
+      const files = [];
+      let rowTotal = 0;
+      let rowProblems = false;
+      for (const file of problems.length ? [] : staged) {
+        await pause();
+        try {
+          const { template, built, lines, hasRowProblems = false } = buildFile(file, templates, currencyMappings);
+          if (lines) {
+            rowProblems ||= hasRowProblems;
+            problems.push(...lines.map((line) => `${file.fileName}：${line}`));
+            continue;
+          }
+          rowTotal += built.rows.length;
+          files.push({
+            ...file,
+            templateName: template.name,
+            sourceRowCount: built.sourceRowCount,
+            rows: built.rows.map((row) => ({ ...row, contentKey: contentKeyOf(row.values) })),
+            notices: fileNoticeLines(built)
+          });
+        } catch (error) {
+          if (!(error instanceof FileValidationError)) warn('读取账单失败', error);
+          problems.push(`${file.fileName}：${errorText(error)}`);
+        }
+      }
+      if (problems.length) {
+        log({ level: 'warning', message: `${MODULE_NAME}：导入账单未通过核对`, details: [`文件数：${paths.length}`, `问题数：${problems.length}`] });
+        const shown = problems.slice(0, MAX_DETAIL_LINES);
+        if (problems.length > shown.length) shown.push(`……还有 ${problems.length - shown.length} 条`);
+        if (rowProblems) shown.push(ROW_FILTER_HINT);
+        return failed('没有生成调拨单，请处理以下问题后重新导入', shown);
+      }
+      if (rowTotal > MAX_ROWS) return failed(`一次最多生成 ${MAX_ROWS} 行调拨单，本次有 ${rowTotal} 行，请分批导入`);
+      if (!rowTotal) return failed('没有生成调拨单', files.flatMap((file) => file.notices.map((line) => `${file.fileName}：${line}`)));
+
+      const existing = store.findSourceFilesBySha256(files.map((file) => file.sha256));
+      const replaceFileIds = existing.map((file) => file.id);
+      duplicateLines(files, replaceFileIds).forEach((lines, index) => files[index].notices.push(...lines));
+      const importToken = pendingImport.put({ files, replaceFileIds, revision });
+      kept = true;
+      return {
+        status: 'success',
+        importToken,
+        rowCount: rowTotal,
+        files: files.map((file) => ({
+          fileName: file.fileName, templateName: file.templateName, sourceRowCount: file.sourceRowCount, rowCount: file.rows.length, notices: file.notices
+        })),
+        replacing: existing.map((file) => ({ fileName: file.fileName, importedAt: file.importedAt, rowCount: file.rowCount }))
+      };
+    } catch (error) {
+      return toFailure(error, '导入账单');
+    } finally {
+      if (!kept) await fileStore.discard(staged);
+    }
+  }
+
+  function discardImport(importToken) {
+    pendingImport.discard(importToken);
+    return { status: 'success' };
+  }
+
+  function commitImport({ importToken } = {}) {
+    return serialize(async () => {
+      const pending = pendingImport.take(importToken);
+      if (!pending) return failed(EXPIRED_MESSAGE, [], 'expired');
+      const { files, replaceFileIds, revision } = pending;
+      try {
+        if (store.getRevision() !== revision) return failed('模板或数据已发生变化，请重新导入', [], STATE_CHANGED_CODE);
+        await fileStore.adopt(files);
+        const batchId = crypto.randomUUID();
+        const committed = store.commitImport({ batchId, files, replaceFileIds, importedAt: localDateTime(now()), expectedRevision: revision });
+        lastBatchId = batchId;
+        log({
+          level: 'info',
+          message: `${MODULE_NAME}：生成调拨单`,
+          details: [`文件数：${committed.fileCount}`, `行数：${committed.rowCount}`, `替换的行数：${committed.replacedRowCount}`]
+        });
+        return { status: 'success', rowCount: committed.rowCount, fileCount: committed.fileCount, replacedRowCount: committed.replacedRowCount, state: readState() };
+      } catch (error) {
+        return toFailure(error, '保存调拨单');
+      } finally {
+        await fileStore.discard(files);
+        await sweepStored();
+      }
+    });
+  }
+
+  // ---------- 导出与数据管理 ----------
+
+  async function saveTo(targetPath, bytes) {
+    if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath)) return failed('保存位置无效');
+    const target = path.resolve(targetPath);
+    if (fileStore.ownsPath(target)) return failed('不能保存到软件存放原始账单的目录，请选择其他位置');
+    try {
+      await writeTarget(target, bytes);
+    } catch (error) {
+      return failed(`保存失败：${errorText(error)}`);
+    }
+    return { status: 'success', filePath: target, fileName: path.basename(target) };
+  }
+
+  async function exportRows(targetPath, rows) {
+    let bytes;
+    try {
+      bytes = await buildAllocationWorkbook(rows);
+    } catch (error) {
+      return toFailure(error, '生成调拨单文件');
+    }
+    const written = await saveTo(targetPath, bytes);
+    if (written.status !== 'success') return written;
+    log({ level: 'info', message: `${MODULE_NAME}：导出调拨单`, details: [`行数：${rows.length}`] });
+    return { ...written, rowCount: rows.length };
+  }
+
+  function resolveResultExport() {
+    if (!readState().lastBatch) return failed('没有可导出的调拨单，请先【导入文件】；以前生成的在【数据管理】里导出');
+    return { status: 'success', defaultFileName: `${OUTPUT_NAME}_${dateStamp(now())}.xlsx` };
+  }
+
+  function exportResult({ targetPath } = {}) {
+    const target = resolveResultExport();
+    return target.status === 'success' ? exportRows(targetPath, store.listRowsForExport({ batchId: lastBatchId })) : target;
+  }
+
+  function list(payload, read) {
+    const date = readDateFilter(payload.date);
+    if (date === null) return failed('所选日期无效，请重新选择', [], 'invalid-date');
+    return { status: 'success', ...read({ ...payload, date }) };
+  }
+
+  const listRows = (payload = {}) => list(payload, (query) => ({ headers: OUTPUT_HEADERS, ...store.listRows(query) }));
+  const listSourceFiles = (payload = {}) => list(payload, (query) => store.listSourceFiles(query));
+
+  function resolveDataExport({ section, date: rawDate } = {}) {
+    if (section !== SECTION.ROWS) return failed('请选择「调拨单」后再导出');
+    const date = readDateFilter(rawDate);
+    if (date === null) return failed('所选日期无效，请重新选择', [], 'invalid-date');
+    const rowCount = store.countRows({ date });
+    if (!rowCount) return failed(date ? `${date} 没有调拨单` : '还没有调拨单');
+    return { status: 'success', rowCount, date, defaultFileName: `${OUTPUT_NAME}_${date ? date.replaceAll('-', '') : `全部_${dateStamp(now())}`}.xlsx` };
+  }
+
+  function exportData(payload = {}) {
+    const target = resolveDataExport(payload);
+    return target.status === 'success' ? exportRows(payload.targetPath, store.listRowsForExport({ date: target.date })) : target;
+  }
+
+  // 读取存下来的原始账单；缺失或被改过时给出明确原因。
+  async function withStoredFile(fileId, work) {
+    const file = store.getSourceFile(Number(fileId) || 0);
+    if (!file) return failed('这份原始账单已被删除，请刷新后重试');
+    try {
+      return await work(file, await fileStore.readStored(file));
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return failed(`软件里存的${quote(file.fileName)}文件已缺失，调拨单不受影响`);
+      if (error && error.code === FILE_CHANGED_CODE) return failed(`软件里存的${quote(file.fileName)}已被改动，与导入时不一致，不能使用`);
+      return toFailure(error, '读取原始账单');
+    }
+  }
+
+  const previewSourceFile = ({ fileId } = {}) => withStoredFile(fileId, (file) => ({
+    status: 'success', fileName: file.fileName, maxRows: PREVIEW_MAX_ROWS, ...readSourcePreview(fileStore.storedPathOf(file))
+  }));
+
+  function resolveSourceFileSave({ fileId } = {}) {
+    const file = store.getSourceFile(Number(fileId) || 0);
+    return file
+      ? { status: 'success', defaultFileName: file.fileName, extension: file.extension }
+      : failed('这份原始账单已被删除，请刷新后重试');
+  }
+
+  const saveSourceFile = ({ fileId, targetPath } = {}) => withStoredFile(fileId, async (_file, bytes) => {
+    const written = await saveTo(targetPath, bytes);
+    if (written.status === 'success') log({ level: 'info', message: `${MODULE_NAME}：另存原始账单` });
+    return written;
+  });
+
+  function deleteSourceFile({ fileId, revision } = {}) {
+    return serialize(async () => {
+      try {
+        const { rowCount } = store.deleteSourceFile({ fileId: Number(fileId) || 0, expectedRevision: revision });
+        await sweepStored();
+        log({ level: 'info', message: `${MODULE_NAME}：删除原始账单`, details: [`一并删除的调拨单行数：${rowCount}`] });
+        return { status: 'success', rowCount, state: readState() };
+      } catch (error) {
+        return toFailure(error, '删除原始账单');
+      }
+    });
+  }
+
+  return Object.freeze({
+    commitImport,
+    commitTemplateFileImport,
+    commitTemplateImport,
+    commitTemplateUpdate,
+    deleteSourceFile,
+    deleteTemplate,
+    discardImport,
+    discardTemplateImport,
+    exportData,
+    exportResult,
+    exportTemplateFile,
+    getState,
+    listRows,
+    listSourceFiles,
+    listTemplates: templateList,
+    prepareImport,
+    prepareTemplateFileImport,
+    prepareTemplateImport,
+    prepareTemplateUpdate,
+    previewSourceFile,
+    renameTemplate,
+    resolveDataExport,
+    resolveResultExport,
+    resolveSourceFileSave,
+    resolveTemplateFileExport,
+    saveAccountMappings,
+    saveFeatureFilters,
+    saveMappings,
+    saveSourceFile
+  });
+}
+
+module.exports = { createOfflineAllocationService };

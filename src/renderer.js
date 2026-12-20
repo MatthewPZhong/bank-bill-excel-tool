@@ -111,6 +111,11 @@ const MODULES = Object.freeze({
   bizOpCheck: {
     id: 'biz-op-check',
     name: '业务OP校验'
+  },
+  // 线下调拨单制作（id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  offlineAllocation: {
+    id: 'offline-allocation',
+    name: '线下调拨单制作'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -370,6 +375,7 @@ const elements = {
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
   amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
   bizOpCheckModulePanel: document.getElementById('bizOpCheckModulePanel'),
+  offlineAllocationModulePanel: document.getElementById('offlineAllocationModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -538,6 +544,15 @@ function initializeDomainControllers(info) {
   domainControllers.bizOpCheck = window.__bizOpCheckController.createBizOpCheckController({
     api: window.desktopApi.bizOpCheck, panel: elements.bizOpCheckModulePanel, modalHost
   });
+  domainControllers.offlineAllocation = window.__offlineAllocationController.createOfflineAllocationController({
+    api: window.desktopApi.offlineAllocation, panel: elements.offlineAllocationModulePanel, modalHost,
+    createDialogs: (kit) => window.__offlineAllocationDialogs.createOfflineAllocationDialogs({
+      api: window.desktopApi.offlineAllocation, modalBridge, kit,
+      ui: { createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog, titleTipsHtml, bindFloatingTips,
+        parseLogicValueFeatureCandidate, describeLogicValueCandidate, renderFeatureFilterOptions, findFeatureFilterById,
+        describeTemplateDateFormat, templateDateFormatRowTips, rowFilterFieldCompareHint }
+    })
+  });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
     scenarioSubscribers: [() => reconIdFixController.reloadScenarios({ updateStatus: false })],
@@ -567,6 +582,11 @@ const {
   createDuplicateRowsReviewDialog,
   createTemplateManagerDialog,
   createMappingDialog,
+  // v3.2.33：线下调拨单制作的映射关系管理复用的子弹窗与小工具
+  createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog,
+  titleTipsHtml, bindFloatingTips, parseLogicValueFeatureCandidate, describeLogicValueCandidate,
+  renderFeatureFilterOptions, findFeatureFilterById, describeTemplateDateFormat,
+  templateDateFormatRowTips, rowFilterFieldCompareHint,
   createAccountMappingDialog,
   createAccountMappingMigrationDialog,
   createChannelAccountMappingConflictDialog,
@@ -955,7 +975,8 @@ function getModuleRouter() {
         domainControllers.vccOpCalc),
       entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
       entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds),
-      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck)
+      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck),
+      entry(MODULES.offlineAllocation, elements.offlineAllocationModulePanel, domainControllers.offlineAllocation)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;

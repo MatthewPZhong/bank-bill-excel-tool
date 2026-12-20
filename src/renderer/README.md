@@ -15,6 +15,7 @@
 | 前置资金 / 重复入金 / VCC 业务计算 | [pre-fund](controllers/pre-fund.js)、[duplicate-inbound](controllers/duplicate-inbound.js)、[vcc-op-calc](controllers/vcc-op-calc.js)：各自会话摘要、月份、busy 与领域命令 |
 | Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；v3.2.26 起 Position 只剩主面板占位（按钮提示后续开放），不调用后端、没有弹窗 |
 | Amazon Inbounds单管理 | [renderer-amazon-inbounds.js](../renderer-amazon-inbounds.js)：主面板四个按钮、两步汇率弹窗与数据管理三栏，接入同一 host 与 enter/leave/dispose |
+| 线下调拨单制作 | [renderer-offline-allocation.js](../renderer-offline-allocation.js)：主面板、导入确认与数据管理两栏；模板管理、映射、账户映射弹窗在 [dialogs/offline-allocation.js](dialogs/offline-allocation.js)，复用网银映射弹窗的四个子弹窗，函数由 `renderer.js` 逐个注入 |
 
 v3.2.20 起业务OP数据核对、月度Pending数据核对、收单单据币种校验、月度银行对账单BU回填校验已下线，对应控制器、面板与 Preload 命名空间均已删除。`.pending-board`、`.acquiring-bill-currency-board`、`pending-import-month-picker` 等类名仍被重复入金匹配、VCC 业务计算与 VCC 财务 OP 共用，保留不改名。
 

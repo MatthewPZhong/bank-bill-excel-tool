@@ -75,7 +75,8 @@ test('实际 G2 装配覆盖全部 83 个 taskKey、三 adapter 和四历史 rou
   //   v3.2.27 存档中心【变更地址】再加 archive-center:select-storage-location 1 项（exclude）；
   //   v3.2.30 业务OP校验再加 4 项 exclude（state、data:list、run:preflight、cancel）；
   //   v3.2.31 再加 automation:set-split-by-channel、channel:list-account-banks 2 项 exclude。
-  assert.equal(compiled.archivePolicies.length, 229);
+  //   v3.2.33 线下调拨单制作再加 11 项 exclude（查询与各类预检）。
+  assert.equal(compiled.archivePolicies.length, 240);
   assert.equal(compiled.archivePolicies.some((policy) => (
     policy.scopeId === 'position-reconciliation-process' || policy.channel.startsWith('position-reconciliation:')
   )), false);

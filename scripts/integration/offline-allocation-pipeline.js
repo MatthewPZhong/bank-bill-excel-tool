@@ -1,0 +1,316 @@
+// 线下调拨单制作 集成验证（真实 AppDatabase 完整启动迁移 + 真实 xlsx / csv 读写）
+//   覆盖：首次启动建表且迁移可重复执行；从账单建模板、设映射与账户映射；两种表头的账单（xlsx 与 csv）一次导入合成一份；
+//         导出文件与 assets/线下调拨单.xlsx 的表头逐列一致，回读后行数、金额合计、账号前导零与日期文本守恒；
+//         有一份账单不合格时整批不入库；同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用；
+//         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
+//         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
+//
+// 调拨单、模板、账户映射存主库 offline_allocation_* 表，原始账单整份存 {userData}/offline-allocation/source-files；数据全部合成。
+// 用法：node scripts/integration/offline-allocation-pipeline.js
+
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ExcelJS = require('exceljs');
+const XLSX = require('xlsx');
+
+const { AppDatabase } = require('../../src/backend/database');
+const { loadCurrencyMappings } = require('../../src/backend/file-service');
+const { FileValidationError } = require('../../src/backend/file-service/common');
+const { extractHeaders, readRowsWithMetadata } = require('../../src/backend/file-service/readers');
+const { OUTPUT_HEADERS } = require('../../src/backend/offline-allocation/definitions');
+const { createOfflineAllocationService } = require('../../src/main-process/offline-allocation/service');
+
+const root = path.join(__dirname, '../..');
+const TABLES = [
+  'offline_allocation_account_mappings',
+  'offline_allocation_mappings',
+  'offline_allocation_rows',
+  'offline_allocation_source_files',
+  'offline_allocation_state',
+  'offline_allocation_templates'
+];
+const SCB = [
+  ['Booking Date', 'Transaction Reference', 'Our Account', 'Counterparty Account', 'Currency', 'Amount', 'Narrative'],
+  ['18/12/2026', '000000000000000101', '0012345678', '0098765432', 'USD', '1,250,000.00', 'FUNDING TRANSFER TT0001'],
+  ['17/12/2026', '000000000000000102', '0012345678', '0011112222', 'USD', '98,000.55', 'FUNDING TRANSFER TT0002'],
+  ['18/12/2026', '000000000000000103', '0012345678', '', 'USD', '35.00', 'CHARGES']
+];
+const BNP_CSV = [
+  'Value date,Bank reference,Account number,Beneficiary,CCY,Debit amount',
+  '2026-12-18,BNP0001,400515999001,0012345678,EUR,500000.10',
+  '2026-12-18,BNP0002,400515999001,700200,EUR,12.5'
+];
+const PAYMENT = (value) => ({ field: 'payment_method', mode: 'option', sources: [], value });
+const column = (field, source) => ({ field, mode: 'column', sources: [source], value: '' });
+const fixed = (field, value) => ({ field, mode: 'fixed', sources: [], value });
+const SCB_MAPPINGS = [
+  PAYMENT('线下'), column('channel_serial_no', 'Transaction Reference'), column('trade_time', 'Booking Date'),
+  column('payer_account', 'Our Account'), column('payee_account', 'Counterparty Account'), column('payment_amount', 'Amount'),
+  column('payment_currency', 'Currency'), column('receipt_amount', 'Amount'), column('receipt_currency', 'Currency'),
+  fixed('clearing_mode', 'RTGS'), column('remark', 'Narrative'), column('business_date', 'Booking Date'), fixed('is_pobo', '否')
+];
+const BNP_MAPPINGS = [
+  PAYMENT('线上'), column('channel_serial_no', 'Bank reference'), column('trade_time', 'Value date'),
+  column('payer_account', 'Account number'), column('payee_account', 'Beneficiary'), column('payment_amount', 'Debit amount'),
+  column('payment_currency', 'CCY'), column('receipt_amount', 'Debit amount'), column('receipt_currency', 'CCY')
+];
+const PAYMENT_AMOUNT = OUTPUT_HEADERS.indexOf('付款金额');
+const RECEIPT_AMOUNT = OUTPUT_HEADERS.indexOf('收款金额');
+const cents = (value) => Math.round(Number(String(value).replaceAll(',', '')) * 100);
+const sumCents = (rows, index) => rows.reduce((total, row) => total + cents(row[index]), 0);
+
+// 与 src/main.js matchFileToTemplate 同一口径：逐个模板试读，多个匹配时取有效表头最多的。
+function matchTemplates(filePath, templates) {
+  const matches = templates.filter((template) => {
+    try {
+      readRowsWithMetadata(filePath, template.headers, { onlyTargetSheet: true, exactIsoDates: true });
+      return true;
+    } catch (error) {
+      if (error instanceof FileValidationError && error.message.includes('表头')) return false;
+      throw error;
+    }
+  });
+  const size = (template) => template.headers.filter(Boolean).length;
+  const largest = Math.max(0, ...matches.map(size));
+  return matches.filter((template) => size(template) === largest);
+}
+
+async function readSheet(filePath) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(filePath);
+  const sheet = workbook.worksheets[0];
+  const rows = [];
+  for (let rowNumber = 1; rowNumber <= sheet.rowCount; rowNumber += 1) {
+    rows.push(OUTPUT_HEADERS.map((_header, index) => sheet.getRow(rowNumber).getCell(index + 1).value ?? ''));
+  }
+  return { name: sheet.name, columnCount: sheet.columnCount, header: rows[0], rows: rows.slice(1) };
+}
+
+async function run() {
+  console.log('==== 线下调拨单制作 模板、导入、导出与数据管理 集成验证 ====');
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-allocation-pipeline-'));
+  const files = path.join(temporary, 'files');
+  const outputs = path.join(temporary, 'outputs');
+  for (const directory of [files, outputs]) fs.mkdirSync(directory, { recursive: true });
+
+  let clock = new Date(2026, 11, 18, 9, 0, 0);
+  const logs = [];
+  // 一台电脑 = 一个 userData 目录；restart 相当于关闭软件再打开。
+  const createMachine = (name) => {
+    const userData = path.join(temporary, name);
+    fs.mkdirSync(userData, { recursive: true });
+    const machine = { userData };
+    machine.restart = () => {
+      if (machine.database) machine.database.close();
+      machine.database = new AppDatabase(path.join(userData, 'tool-data.sqlite'));
+      machine.database.init();
+      machine.service = createOfflineAllocationService({
+        userDataRoot: userData,
+        store: machine.database.getOfflineAllocationStore(),
+        matchTemplates,
+        extractTemplateHeaders: (filePath) => extractHeaders(filePath, { exactIsoDates: true }),
+        loadCurrencyMappings: () => loadCurrencyMappings(path.join(root, 'assets/币种映射表.xlsx')),
+        log: (entry) => logs.push(entry),
+        now: () => clock
+      });
+    };
+    machine.stored = () => fs.readdirSync(path.join(userData, 'offline-allocation', 'source-files'));
+    machine.restart();
+    return machine;
+  };
+  const main = createMachine('userData');
+  const other = createMachine('other-userData');
+
+  const xlsx = (name, rows) => {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), 'Sheet1');
+    const filePath = path.join(files, name);
+    XLSX.writeFile(workbook, filePath);
+    return filePath;
+  };
+  const csv = (name, lines) => {
+    const filePath = path.join(files, name);
+    fs.writeFileSync(filePath, `${lines.join('\r\n')}\r\n`, 'utf8');
+    return filePath;
+  };
+  const output = (name) => path.join(outputs, name);
+  const ok = (result) => {
+    assert.equal(result.status, 'success', [result.message, ...(result.detailLines || [])].join('\n'));
+    return result;
+  };
+  const createTemplate = ({ service }, name, filePath, mappings, dateFormat = 'auto') => {
+    const prepared = ok(service.prepareTemplateImport({ filePath }));
+    const { templateId } = ok(service.commitTemplateImport({ importToken: prepared.importToken, name }));
+    ok(service.saveMappings({ templateId, mappings, rowFilter: { enabled: false, rules: [] }, dateFormat }));
+    return templateId;
+  };
+  const importFiles = async ({ service }, filePaths) => {
+    const prepared = ok(await service.prepareImport({ filePaths }));
+    return { prepared, committed: ok(await service.commitImport({ importToken: prepared.importToken })) };
+  };
+  const countRows = (machine) => machine.service.listRows({ date: '', limit: 1, offset: 0 }).total;
+
+  const scbPath = xlsx('SCB-SG 20261218.xlsx', SCB);
+  const bnpPath = csv('BNP-FR.csv', BNP_CSV);
+  const expectedCents = cents('1250000.00') + cents('98000.55') + cents('35.00') + cents('500000.10') + cents('12.5');
+  let scbTemplateId = 0;
+  const results = [];
+
+  const cases = [
+    ['首次启动六张表建好，重启后迁移重复执行不报错；空库【导出文件】不可用', async () => {
+      const listTables = () => main.database.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'offline_allocation_%' ORDER BY name").all()
+        .map((row) => row.name);
+      assert.deepEqual(listTables(), TABLES);
+      main.restart();
+      assert.deepEqual(listTables(), TABLES);
+      const state = ok(await main.service.getState());
+      assert.equal(Boolean(state.lastBatch), false);
+      assert.equal((await main.service.exportResult({ targetPath: output('none.xlsx') })).status, 'failed');
+      assert.equal(fs.existsSync(output('none.xlsx')), false);
+    }],
+    ['从账单建模板并设映射：新模板的付款方式默认「线下」；没设映射的模板不能生成；不影响网银账单的模板与账户映射', async () => {
+      const prepared = ok(main.service.prepareTemplateImport({ filePath: scbPath }));
+      const created = ok(main.service.commitTemplateImport({ importToken: prepared.importToken, name: 'SCB-SG' }));
+      scbTemplateId = created.templateId;
+      const template = main.service.listTemplates().templates.find((item) => item.id === scbTemplateId);
+      assert.deepEqual(template.headers, SCB[0]);
+      const payment = template.mappings.find((item) => item.field === 'payment_method');
+      assert.deepEqual([payment.mode, payment.value], ['option', '线下']);
+      const unset = await main.service.prepareImport({ filePaths: [scbPath] });
+      assert.equal(unset.status, 'failed');
+      assert.match([unset.message, ...unset.detailLines].join('\n'), /还没有设置映射/);
+
+      ok(main.service.saveMappings({ templateId: scbTemplateId, mappings: SCB_MAPPINGS, rowFilter: { enabled: false, rules: [] }, dateFormat: 'DMY' }));
+      const bnpTemplateId = createTemplate(main, 'BNP-FR', bnpPath, BNP_MAPPINGS);
+      ok(main.service.saveAccountMappings({ templateId: bnpTemplateId, accountMappings: [{ billAccount: '400515999001', officeAccount: 'MO-0007' }] }));
+      assert.deepEqual(main.database.listTemplates(), [], '网银账单的模板列表不受影响');
+      assert.deepEqual(main.database.listAccountMappings(), [], '网银账单的账户映射不受影响');
+    }],
+    ['xlsx 与 csv 两种表头一次导入合成一份；导出表头与调拨单模板逐列一致，行数、付款与收款合计、账号与日期守恒', async () => {
+      const { prepared, committed } = await importFiles(main, [scbPath, bnpPath]);
+      assert.deepEqual(prepared.files.map((file) => [file.fileName, file.templateName, file.rowCount]),
+        [['SCB-SG 20261218.xlsx', 'SCB-SG', 3], ['BNP-FR.csv', 'BNP-FR', 2]]);
+      assert.equal(committed.state.lastBatch.rowCount, 5);
+      ok(await main.service.exportResult({ targetPath: output('batch.xlsx') }));
+      const template = await readSheet(path.join(root, 'assets/线下调拨单.xlsx'));
+      const exported = await readSheet(output('batch.xlsx'));
+      assert.deepEqual([exported.name, exported.columnCount, exported.header], [template.name, 20, template.header]);
+      assert.deepEqual(exported.header, [...OUTPUT_HEADERS]);
+      assert.equal(exported.rows.length, 5);
+      assert.deepEqual([sumCents(exported.rows, PAYMENT_AMOUNT), sumCents(exported.rows, RECEIPT_AMOUNT)], [expectedCents, expectedCents]);
+      assert.ok(exported.rows.every((row) => typeof row[PAYMENT_AMOUNT] === 'number' && typeof row[RECEIPT_AMOUNT] === 'number'));
+      // 选择顺序即行顺序；账号与流水号保留前导零，日期为文本，未命中账户映射的保留原值。
+      assert.deepEqual(exported.rows.map((row) => row.slice(0, 5)), [
+        ['线下', '000000000000000101', '2026-12-18', '0012345678', '0098765432'],
+        ['线下', '000000000000000102', '2026-12-17', '0012345678', '0011112222'],
+        ['线下', '000000000000000103', '2026-12-18', '0012345678', ''],
+        ['线上', 'BNP0001', '2026-12-18', 'MO-0007', '0012345678'],
+        ['线上', 'BNP0002', '2026-12-18', 'MO-0007', '700200']
+      ]);
+      assert.deepEqual(exported.rows[0].slice(5), [1250000, 'USD', 1250000, 'USD', 'RTGS', '', '', '', 'FUNDING TRANSFER TT0001', '', '', '2026-12-18', '', '否', '']);
+    }],
+    ['有一份账单的日期与金额不合格时整批不入库，列出文件与行号；已有数据不变', async () => {
+      const bad = xlsx('SCB-SG bad.xlsx', [SCB[0], ['31/02/2026', '1', '0012345678', '2', 'USD', 'N/A', '']]);
+      const rejected = await main.service.prepareImport({ filePaths: [xlsx('SCB-SG good.xlsx', [SCB[0], SCB[1]]), bad] });
+      assert.equal(rejected.status, 'failed');
+      const text = rejected.detailLines.join('\n');
+      assert.match(text, /SCB-SG bad\.xlsx：第 2 行「交易时间」/);
+      assert.match(text, /SCB-SG bad\.xlsx：第 2 行「付款金额」/);
+      assert.equal(countRows(main), 5);
+      assert.equal(main.stored().length, 2);
+    }],
+    ['改完映射后再次导入同一个文件：替换它上次生成的行，行数与合计不翻倍', async () => {
+      ok(main.service.saveMappings({
+        templateId: scbTemplateId,
+        mappings: SCB_MAPPINGS.map((item) => (item.field === 'clearing_mode' ? fixed('clearing_mode', 'ACH') : item)),
+        rowFilter: { enabled: false, rules: [] },
+        dateFormat: 'DMY'
+      }));
+      const { prepared } = await importFiles(main, [scbPath]);
+      assert.equal(prepared.replacing.length, 1);
+      assert.equal(countRows(main), 5);
+      ok(await main.service.exportData({ section: 'rows', date: '2026-12-18', targetPath: output('day.xlsx') }));
+      const { rows } = await readSheet(output('day.xlsx'));
+      assert.equal(rows.length, 5);
+      assert.equal(sumCents(rows, PAYMENT_AMOUNT), expectedCents);
+      assert.deepEqual(rows.map((row) => row[9]).filter(Boolean), ['ACH', 'ACH', 'ACH']);
+    }],
+    ['模板文件导出后在另一台电脑导入，映射与账户映射一并带过去，导入同一份账单得到相同的结果', async () => {
+      ok(await main.service.exportTemplateFile({ targetPath: output('templates.json') }));
+      const prepared = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates.json') }));
+      ok(other.service.commitTemplateFileImport({ importToken: prepared.importToken }));
+      await importFiles(other, [scbPath, bnpPath]);
+      ok(await other.service.exportResult({ targetPath: output('other.xlsx') }));
+      const byKey = (rows) => rows.map((row) => JSON.stringify(row)).sort();
+      assert.deepEqual(byKey((await readSheet(output('other.xlsx'))).rows), byKey((await readSheet(output('day.xlsx'))).rows));
+    }],
+    ['重启后调拨单与原始账单都在，【导出文件】不可用；按日期查询只取当天；原始账单逐字节另存', async () => {
+      main.restart();
+      assert.equal(countRows(main), 5);
+      assert.equal((await main.service.exportResult({ targetPath: output('after-restart.xlsx') })).status, 'failed');
+      clock = new Date(2026, 11, 22, 9, 0, 0);
+      const nextPath = xlsx('SCB-SG 20261222.xlsx', [SCB[0], ['22/12/2026', '000000000000000201', '0012345678', '0098765432', 'USD', '10.01', '']]);
+      await importFiles(main, [nextPath]);
+      assert.deepEqual([countRows(main), main.service.listRows({ date: '2026-12-22', limit: 10, offset: 0 }).total], [6, 1]);
+      const listed = ok(main.service.listSourceFiles({ date: '', limit: 10, offset: 0 }));
+      const scbFile = listed.files.find((file) => file.fileName === 'SCB-SG 20261218.xlsx');
+      ok(await main.service.saveSourceFile({ fileId: scbFile.id, targetPath: output('copy.xlsx') }));
+      assert.ok(fs.readFileSync(output('copy.xlsx')).equals(fs.readFileSync(scbPath)));
+    }],
+    ['删除原始账单：它生成的行与软件里存的文件一并删除，其余不受影响；全部删除后行数归零', async () => {
+      const remaining = () => ok(main.service.listSourceFiles({ date: '', limit: 10, offset: 0 })).files;
+      const scbFile = remaining().find((file) => file.fileName === 'SCB-SG 20261218.xlsx');
+      const { revision } = await main.service.getState();
+      assert.equal(ok(await main.service.deleteSourceFile({ fileId: scbFile.id, revision })).rowCount, 3);
+      assert.deepEqual([countRows(main), main.stored().length], [3, 2]);
+      for (const file of remaining()) {
+        const state = await main.service.getState();
+        ok(await main.service.deleteSourceFile({ fileId: file.id, revision: state.revision }));
+      }
+      assert.deepEqual([countRows(main), main.stored().length, remaining().length], [0, 0, 0]);
+    }],
+    ['活动日志只记文件数与行数，不出现账号、金额与流水号', async () => {
+      const text = JSON.stringify(logs);
+      assert.ok(logs.length >= 6, `日志条数 ${logs.length}`);
+      for (const secret of ['0012345678', '400515999001', 'MO-0007', '1250000', '98000.55', 'BNP0001', '000000000000000101']) {
+        assert.equal(text.includes(secret), false, `日志不应包含 ${secret}`);
+      }
+    }]
+  ];
+
+  try {
+    for (const [label, body] of cases) {
+      try {
+        await body();
+        results.push({ label, ok: true });
+        console.log(`PASS ${label}`);
+      } catch (error) {
+        results.push({ label, ok: false, error });
+        console.log(`FAIL ${label}\n  ${error && error.stack ? error.stack : error}`);
+      }
+    }
+  } finally {
+    for (const machine of [main, other]) {
+      try { machine.database.close(); } catch (_error) { /* 已关闭 */ }
+    }
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+
+  const passed = results.filter((item) => item.ok).length;
+  console.log(`\n==== ${passed}/${results.length} PASS ====`);
+  if (passed !== results.length) {
+    console.error('FAILURES:');
+    results.filter((item) => !item.ok).forEach((item) => console.error(`  - ${item.label}: ${item.error && item.error.message}`));
+    process.exit(1);
+  }
+}
+
+run().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});

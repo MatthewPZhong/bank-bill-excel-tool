@@ -82,6 +82,7 @@ function measurePage(expectedScaleFactor) {
     ['vccFinancialOpModulePanel', 'vccFinancialOpStatusBox'],
     ['amazonInboundsModulePanel', 'amazonInboundsStatusBox'],
     ['bizOpCheckModulePanel', 'bizOpCheckStatusBox'],
+    ['offlineAllocationModulePanel', 'offlineAllocationStatusBox'],
     ['bankStatementModulePanel', 'bankStatementStatusBox'],
     ['preFundReconciliationModulePanel', 'preFundReconciliationStatusBox'],
     ['reconIdFixModulePanel', 'reconIdFixStatusBox'],
@@ -89,6 +90,7 @@ function measurePage(expectedScaleFactor) {
   ];
   const controlIds = [
     'templateSelect',
+    'offlineAllocationModeSelect',
     'preFundReconciliationScenarioSelect',
     'reconIdFixBillCategorySelect',
     'reconIdFixScenarioSelect',
@@ -100,6 +102,7 @@ function measurePage(expectedScaleFactor) {
     'vccFinancialOpStatusBox',
     'amazonInboundsStatusBox',
     'bizOpCheckStatusBox',
+    'offlineAllocationStatusBox',
     'reconIdFixStatusBox',
     'positionReconciliationStatusBox'
   ]);

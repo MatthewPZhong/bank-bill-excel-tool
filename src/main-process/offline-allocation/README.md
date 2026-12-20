@@ -1,0 +1,48 @@
+# 线下调拨单制作
+
+v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映射生成固定 20 列的线下调拨单，导出后上传中台。需求、决定与口径见 [spec](../../../changes/v3.2.33/feat/offline-allocation/spec.md)，实现细节见 [TechDoc](../../../changes/v3.2.33/feat/offline-allocation/techdoc.md)。
+
+模块 id `offline-allocation`，默认不启用，由用户在功能收纳里打开。模板、账户映射、模板文件与网银账单各存各的。不接存档中心、Task Run 与恢复参与者。
+
+## 职责
+
+| 位置 | 职责 |
+| --- | --- |
+| `src/backend/offline-allocation/definitions.js` | 20 列表头、列分类、固定选项、取值方式的唯一定义。给某列加固定选项只改这里 |
+| `src/backend/offline-allocation/values.js` | 金额（十进制文本）、日期取值，日、月先后的判断 |
+| `src/backend/offline-allocation/mappings.js` | 映射、特征值、过滤规则、账户映射的规整与校验；保存、导入模板文件、生成前共用 |
+| `src/backend/offline-allocation/row-builder.js` | 一份账单 → 调拨单行、整批不生成的问题、提示；不落库不写文件 |
+| `src/backend/offline-allocation/source-preview.js` | 【查看】原始账单；找出没有读取但有内容的工作表 |
+| `src/backend/database/offline-allocation-repository.js` | 主库六张表的读写，一次写入一个事务，带修订号核对 |
+| `file-store.js` | 原始账单的暂存、入库改名、核对 SHA-256 后取回、清理 |
+| `workbook-writer.js` | 按 `assets/线下调拨单.xlsx` 的列宽与样式写出，写后读回逐格核对。模板文件在「设置 → 模板文件」登记为由程序生成，可查看、不可替换 |
+| `service.js` | 编排：模板、导入预检与提交、导出、数据管理 |
+| `src/main.js` `registerOfflineAllocationHandlers` | 25 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/renderer-offline-allocation.js`、`src/renderer/dialogs/offline-allocation.js`、`src/styles-offline-allocation.css` | 主面板与数据管理；模板管理、命名、映射、账户映射弹窗；样式 |
+
+## 存储
+
+- 主 SQLite `offline_allocation_*` 六张表：修订号、模板、映射、账户映射、原始账单元数据、调拨单行。
+- 原始账单整份存 `{userData}/offline-allocation/source-files/<sha256>.<扩展名>`，导入中的文件在同级 `staging/`。没有元数据的文件在每次导入、删除后清理。
+- 全模块共用一个修订号，模板改动也会加 1。预检后有任何写入，提交时整体拒绝并要求重新导入。
+
+## 口径（资金相关）
+
+- 一行账单出一行调拨单，付款、收款两侧都从同一行取值，软件不判断收付方向，也不配对。账单里的转入行、合计行由用户用「过滤账单」去掉。
+- 日期、金额认不出，或单元格读不出原文：整批不生成，提示到文件、行号、列名。其余可疑情况照常生成并提示，完整列表见 spec 第 5 节。
+- 金额全程按十进制文本处理，写出时核对 Excel 能精确保存；账户号、流水号写文本，前导零与长数字不变。
+- 只读第一个工作表。其余工作表有内容时提示，不合并读取。
+- 账户映射「网银账单账户号 → 中台账户号」按去掉空格后的整个账号匹配，查不到保留原值并提示；固定值不查映射。
+- 同内容（SHA-256）的文件再次导入，确认后替换上次的行；不同文件出现 20 列完全相同的行只提示。
+- 活动日志只写文件数与行数，不写账号、金额与单元格内容。
+
+## IPC
+
+channel 前缀 `offlineAllocation:`，preload 命名空间 `window.desktopApi.offlineAllocation`。登记在 `task-policy-registry.js` 与 `legacy-task-policies.js`：查询类（`state`、`template:list`、`data:list-rows`、`data:list-files`、`data:preview-file`）为 read-only-query；预检与放弃类（`*:prepare-*`、`*:discard*`）为 staging-preflight-only；其余 14 个写入与导出为 support-action。
+
+## 验证入口
+
+- 单测：`tests/unit/backend/offline-allocation/`、`tests/unit/main-process/offline-allocation/`、`tests/unit/renderer-offline-allocation.test.js`
+- 集成：`node scripts/integration/offline-allocation-pipeline.js`
+- 界面：`node scripts/test-renderer-lifecycle.js offline-allocation`、`npm run verify:main-panel-alignment`、`scripts/smoke/offline-allocation.js`（随 `npm run smoke`）
+- 人工：用一份真实或脱敏账单生成调拨单，核对两侧账户、金额、币种后试传中台
