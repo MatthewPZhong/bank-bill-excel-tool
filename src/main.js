@@ -105,6 +105,7 @@ const {
 } = require('./main-process/bank-accounts/service');
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
 const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
+const { createTableFileProcessingService } = require('./main-process/table-file-processing/service');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -7133,6 +7134,102 @@ function registerBizOpCheckHandlers() {
   supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
     datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds
   }));
+}
+
+let tableFileProcessingService = null;
+
+// 表格文件数据处理：主库只存流程配置与执行记录；读表头与执行流程都在后台线程里做，同一时间只做一件事。
+function getTableFileProcessingService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!tableFileProcessingService) {
+    tableFileProcessingService = createTableFileProcessingService({
+      catalog: database.tableFileProcessingCatalog(),
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return tableFileProcessingService;
+}
+
+const TABLE_FILE_PROCESSING_INPUT_FILTERS = Object.freeze([{ name: '表格文件', extensions: ['xlsx', 'xls', 'csv'] }]);
+
+// 选文件、选目录与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerTableFileProcessingHandlers() {
+  ipcMain.handle('tableFileProcessing:state', (_event, payload) => (
+    getTableFileProcessingService().state({ flowId: payload && payload.flowId })
+  ));
+  ipcMain.handle('tableFileProcessing:flow:get', (_event, id) => getTableFileProcessingService().getFlow(id));
+  ipcMain.handle('tableFileProcessing:records:list', (_event, payload) => getTableFileProcessingService().listRecords(payload || {}));
+  ipcMain.handle('tableFileProcessing:records:get', (_event, id) => getTableFileProcessingService().getRun(id));
+  ipcMain.handle('tableFileProcessing:cancel', () => getTableFileProcessingService().cancel());
+  // 读表头期间登记为进行中的业务：退出应用时等它读完并关掉读取器。结果只放内存，不写库。
+  ipcMain.handle('tableFileProcessing:flow:read-sample', async (event) => {
+    const service = getTableFileProcessingService();
+    const choice = await showImportOpenDialog('table-file-processing-sample', {
+      title: '选择样例文件',
+      properties: ['openFile'],
+      filters: TABLE_FILE_PROCESSING_INPUT_FILTERS
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'dismissed' };
+    return runRegisteredBusinessOperation(
+      { channel: 'tableFileProcessing:flow:read-sample', moduleKey: '表格文件数据处理', functionKey: '读取样例文件' },
+      () => service.readSampleHeaders(filePath)
+    )(event);
+  });
+  ipcMain.handle('tableFileProcessing:files:import', async (event) => {
+    const service = getTableFileProcessingService();
+    const choice = await showImportOpenDialog('table-file-processing', {
+      title: '选择要处理的表格文件',
+      properties: ['openFile', 'multiSelections'],
+      filters: TABLE_FILE_PROCESSING_INPUT_FILTERS
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'dismissed' };
+    return runRegisteredBusinessOperation(
+      { channel: 'tableFileProcessing:files:import', moduleKey: '表格文件数据处理', functionKey: '读取表头' },
+      () => service.importFiles(filePaths)
+    )(event);
+  });
+  supportIpcHandle('tableFileProcessing:flow:save', '保存表格文件处理流程', (_event, payload) => (
+    getTableFileProcessingService().saveFlow(payload || {})
+  ));
+  supportIpcHandle('tableFileProcessing:flow:delete', '删除表格文件处理流程', (_event, id) => (
+    getTableFileProcessingService().deleteFlow(id)
+  ));
+  // 磁盘空间不足时先返回 confirm，由界面确认后带 confirmLowSpace 再调用，沿用上一次选的目录。
+  supportIpcHandle('tableFileProcessing:run', '运行表格文件处理流程', async (_event, payload) => {
+    const service = getTableFileProcessingService();
+    const flowId = payload && payload.flowId;
+    const confirmLowSpace = !!(payload && payload.confirmLowSpace === true);
+    let outputDir = confirmLowSpace ? service.takePendingRun(flowId) : '';
+    if (!outputDir) {
+      const check = service.checkRunnable({ flowId });
+      if (check.status !== 'ready') return check;
+      // 默认打开这个流程上次的输出位置；没有或已不存在时，用本模块上次选的输出目录。
+      const choice = await showImportOpenDialog('table-file-processing-export-directory', {
+        title: '选择输出目录',
+        ...(check.defaultDir && fs.existsSync(check.defaultDir) ? { defaultPath: check.defaultDir } : {}),
+        properties: ['openDirectory', 'createDirectory']
+      });
+      outputDir = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+      if (!outputDir) return { status: 'dismissed' };
+    }
+    return service.run({ flowId, outputDir, confirmLowSpace });
+  });
+  supportIpcHandle('tableFileProcessing:records:delete', '删除表格文件处理执行记录', (_event, payload) => (
+    getTableFileProcessingService().deleteRuns(payload && payload.ids)
+  ));
+  supportIpcHandle('tableFileProcessing:records:export', '导出表格文件处理记录', async (_event, payload) => {
+    const service = getTableFileProcessingService();
+    const query = { section: payload && payload.section, date: payload && payload.date, search: payload && payload.search };
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出记录',
+      defaultPath: path.join(app.getPath('documents'), service.exportFileName(query)),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'dismissed' };
+    return service.exportRecords(query, choice.filePath);
+  });
 }
 
 function readToolboxRecoveryBatchIds(userDataDir) {
@@ -27580,6 +27677,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerBankAccountHandlers();
   registerAmazonInboundsHandlers();
   registerBizOpCheckHandlers();
+  registerTableFileProcessingHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();

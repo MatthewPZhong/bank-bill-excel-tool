@@ -238,6 +238,21 @@ contextBridge.exposeInMainWorld('desktopApi', {
     deleteData: (payload) => ipcRenderer.invoke('bizOpCheck:data:delete', payload),
     cancel: () => ipcRenderer.invoke('bizOpCheck:cancel')
   },
+  // v3.2.33 表格文件数据处理：流程设置 → 导入文件 → 开始运行；数据管理三栏（执行记录、输入文件、输出文件）。
+  tableFileProcessing: {
+    getState: (payload) => ipcRenderer.invoke('tableFileProcessing:state', payload),
+    getFlow: (id) => ipcRenderer.invoke('tableFileProcessing:flow:get', id),
+    saveFlow: (payload) => ipcRenderer.invoke('tableFileProcessing:flow:save', payload),
+    deleteFlow: (id) => ipcRenderer.invoke('tableFileProcessing:flow:delete', id),
+    readSampleHeaders: () => ipcRenderer.invoke('tableFileProcessing:flow:read-sample'),
+    importFiles: () => ipcRenderer.invoke('tableFileProcessing:files:import'),
+    run: (payload) => ipcRenderer.invoke('tableFileProcessing:run', payload),
+    cancel: () => ipcRenderer.invoke('tableFileProcessing:cancel'),
+    listRecords: (payload) => ipcRenderer.invoke('tableFileProcessing:records:list', payload),
+    getRun: (id) => ipcRenderer.invoke('tableFileProcessing:records:get', id),
+    deleteRuns: (payload) => ipcRenderer.invoke('tableFileProcessing:records:delete', payload),
+    exportRecords: (payload) => ipcRenderer.invoke('tableFileProcessing:records:export', payload)
+  },
   errors: {
     exportLast: () => ipcRenderer.invoke('error:export-last')
   },

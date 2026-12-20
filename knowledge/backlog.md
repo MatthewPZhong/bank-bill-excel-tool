@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B326（P2 · 待核验）表格文件数据处理：千万行级文件在 Windows 上的耗时、内存与文件夹改名未实测
+
+- **来源**：v3.2.33 `feat/table-file-processing`（[spec](../changes/v3.2.33/feat/table-file-processing/spec.md) U1、[TechDoc](../changes/v3.2.33/feat/table-file-processing/techdoc.md) §10、§11）；用户 2026-12-19 决定发版后自己实测。编号跳过 main 上已用的 B325
+- **影响**：只在 Apple 芯片 Mac 上用小的合成文件跑过。2500 万行、5GB 以上的 xlsx 在 Windows 上的耗时、后台线程内存（堆上限 1024 MiB）、同时打开几十个输出文件时的表现未知；数透表上限、进度频率与 `.处理中` 文件夹改名的重试时长（约 20 秒）都是保守估计。改名失败时输出会保留在带「.处理中」的文件夹里并提示手动改名，这条路径在 Windows 上没有实际触发过
+- **关闭条件**：在 Windows 打包版上用一份真实量级的文件各跑一次「合并」和「合并 → 拆分」（含数透表、xlsx 与 csv 各一次），记录耗时与内存峰值，核对结果提示里的行数与源文件一致、抽查几个分组文件；输出目录放在同步盘里再跑一次，确认文件夹能正常改名或按提示处理。据此调整上限或登记后续优化
+- **目标版本**：v3.2.33 发布后
+
 ### B324（P4 · 已知问题）Amazon Inbounds单：同一制单日期的新旧号码合计超过 999,999 行时，结果表、关联表按天也导不出
 
 - **来源**：v3.2.32 `release/v3.2.32` Codex 集成审查第 1 轮 Finding 5（原评 P2）；用户 2026-12-17 决定不修、登记
@@ -451,6 +458,7 @@
 - **来源**：2026-12-13 处理 B246 时（分支 `fix/flaky-release-tests`）：本机模拟空闲内存只剩 16 MiB 逐个运行，`toolbox-csv-admission`、`toolbox-rows-csv-admission`、`toolbox-biff8-admission`、`toolbox-csv-streaming`、`toolbox-split-csv-scope`、`toolbox-split-read-compatibility`、`publication-memory-compatibility`、`production-memory-qualification` 都失败，正常内存下都通过
 - **影响**：与 B246 同因（`os.freemem()` 低于安全余量即按生产的内存保护停止）。集成脚本串行运行，负载低于全量单测；一旦出现，`release-check` 会随之失败、需人工判断后重跑
 - **已出现**：2026-12-17 `feat/position-redo-ui-templates` 第二次 `release-check` 中 `toolbox-csv-admission` 失败一次（「同一 90 万行 CSV 的字段值随元数据预取…」的元数据读取返回 `failed`）；同一份改动第一次 `release-check` 通过，随后单独重跑两次均 18/18 通过
+- **已出现**：2026-12-19 `feat/table-file-processing` 三次 `npm run test:integration`：第一次与其他检查并行，`toolbox-biff8-admission`、`toolbox-csv-admission`、`toolbox-rows-csv-admission` 失败；第二次只剩 `toolbox-biff8-admission`；第三次是 `toolbox-biff8-admission`、`toolbox-csv-admission`（当时本机 `os.freemem()` 约 70–95 MiB，另一个会话在同时跑集成测试）。其余 113 个脚本三次都通过，失败的脚本每次单独重跑均通过（15/15、18/18、13/13）。因没有一次全量通过，`rules/integration-test-policy.md`「七」未回写新脚本 `table-file-processing-flow`
 - **关闭条件**：先逐个确认脚本是否有意验证真实内存，其余改用 `tests/helpers/controlled-free-memory.js`，改后在模拟低内存下通过
 - **目标版本**：未定
 

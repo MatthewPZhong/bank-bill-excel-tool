@@ -180,6 +180,33 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'bizOpCheck:export',
     kind: 'support-action',
     reason: 'user-document-export'
+  }),
+  // v3.2.33 表格文件数据处理：保存 / 删除流程、删除执行记录（主库台账）；运行把结果直接写到用户选的目录，
+  //   导出记录为用户另存的 Excel。
+  Object.freeze({
+    channel: 'tableFileProcessing:flow:save',
+    kind: 'support-action',
+    reason: 'table-file-processing-data'
+  }),
+  Object.freeze({
+    channel: 'tableFileProcessing:flow:delete',
+    kind: 'support-action',
+    reason: 'table-file-processing-data'
+  }),
+  Object.freeze({
+    channel: 'tableFileProcessing:records:delete',
+    kind: 'support-action',
+    reason: 'table-file-processing-data'
+  }),
+  Object.freeze({
+    channel: 'tableFileProcessing:run',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  Object.freeze({
+    channel: 'tableFileProcessing:records:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -415,7 +442,11 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'amazonInbounds:data:list-raw-files',
     'amazonInbounds:data:get-raw-file',
     'bizOpCheck:state',
-    'bizOpCheck:data:list'
+    'bizOpCheck:data:list',
+    'tableFileProcessing:state',
+    'tableFileProcessing:flow:get',
+    'tableFileProcessing:records:list',
+    'tableFileProcessing:records:get'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -439,7 +470,9 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'amazonInbounds:import:prepare',
     'amazonInbounds:import:discard',
     'amazonInbounds:data:link-import:prepare',
-    'amazonInbounds:data:link-import:discard'
+    'amazonInbounds:data:link-import:discard',
+    'tableFileProcessing:flow:read-sample',
+    'tableFileProcessing:files:import'
   ]),
   'preview-only': Object.freeze([
     'file:extract-big-account-order',
@@ -458,7 +491,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'file:cancel-big-account-selection',
     'vccFinancialOp:task:cancel',
     'assistant-window:cancel',
-    'bizOpCheck:cancel'
+    'bizOpCheck:cancel',
+    'tableFileProcessing:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',

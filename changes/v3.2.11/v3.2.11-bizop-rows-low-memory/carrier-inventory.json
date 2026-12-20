@@ -58,6 +58,11 @@
       "carrier": "new WorkerClass(PARSER_ENTRY, { workerData: { input } })"
     },
     {
+      "file": "src/main-process/table-file-processing/service.js",
+      "line": 147,
+      "carrier": "new Worker(WORKER_PATH, options)"
+    },
+    {
       "file": "src/main-process/template-resources/inspection-runner.js",
       "line": 55,
       "carrier": "new Worker(WORKER_PATH, { workerData: payload, resourceLimits })"

@@ -43,6 +43,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         'vccFinancialOp:run:archived-months':[], 'vccFinancialOp:run:latest-archived':null,
         'amazonInbounds:state':{status:'success',revision:0,pendingFileCount:0,pendingRowCount:0,rawFileCount:0,linkRowCount:0,nextBatchNo:'000001',lastRun:null,canExport:false},
         'bizOpCheck:state':{status:'success',busy:null,opDates:[],flowDates:[],results:[]},
+        'tableFileProcessing:state':{status:'success',flows:[],selection:{fileCount:0,totalBytes:0,files:[],ok:false,tone:'info',message:'',detailLines:[]},active:null,lastOutcome:null},
         'linked-table:list':{status:'ok',tables:[]},
         'linked-table:get-retention-settings':{status:'ok',tables:[{tableKey:'gateway-bill',name:'网关对账单表库',defaultRetentionDays:15}],retentionDaysByTable:{'gateway-bill':15}},
         'toolbox:merge':{status:'cancelled'},
@@ -89,10 +90,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(await js(`shellSends.some(call=>call.channel==='app:report-startup-metrics')`), true,
       JSON.stringify(await js(`({calls:shellCalls,warnings:shellWarnings})`)));
     assert.deepEqual((await js(`getModuleRouter().moduleIds`)).slice().sort(), moduleIds.slice().sort());
-    assert.equal(moduleIds.length, 11);
+    assert.equal(moduleIds.length, 12);
     assert.equal(await js(`(()=>{try{desktopApi.notDeclared.anything();return false;}catch(error){return /未知 Preload/.test(error.message);}})()`), true);
   });
-  await test('应用壳 11 域反复导航及同模块导航不重复订阅或静态点击绑定', async () => {
+  await test('应用壳 12 域反复导航及同模块导航不重复订阅或静态点击绑定', async () => {
     const ids = await js(`getModuleRouter().moduleIds`);
     for (const id of ids) {
       const result = await js(`(async()=>{const route=setCurrentModule(${JSON.stringify(id)},{persist:false});await route.ready;return {status:route.status,current:getModuleRouter().getCurrentModuleId()};})()`);

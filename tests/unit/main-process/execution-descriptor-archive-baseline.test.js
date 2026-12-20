@@ -146,6 +146,14 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'settings:set-dark-mode-lightness', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.26 外观设置：动态背景特效开关
   { batchPolicy: 'exclude', channel: 'settings:set-dynamic-background', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.33 表格文件数据处理：状态与流程、执行记录查询；读取样例文件与导入文件只读表头；取消进行中的任务
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:files:import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:flow:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:flow:read-sample', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:records:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:records:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'tableFileProcessing:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:discard-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'template-resources:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -195,7 +203,13 @@ const newSupportActions = [
   { channel: 'bizOpCheck:import', kind: 'support-action', reason: 'biz-op-check-data' },
   { channel: 'bizOpCheck:run', kind: 'support-action', reason: 'biz-op-check-data' },
   { channel: 'bizOpCheck:data:delete', kind: 'support-action', reason: 'biz-op-check-data' },
-  { channel: 'bizOpCheck:export', kind: 'support-action', reason: 'user-document-export' }
+  { channel: 'bizOpCheck:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.33 表格文件数据处理：保存与删除流程、删除执行记录（主库台账）；运行写到用户选的目录、导出记录为用户另存
+  { channel: 'tableFileProcessing:flow:save', kind: 'support-action', reason: 'table-file-processing-data' },
+  { channel: 'tableFileProcessing:flow:delete', kind: 'support-action', reason: 'table-file-processing-data' },
+  { channel: 'tableFileProcessing:records:delete', kind: 'support-action', reason: 'table-file-processing-data' },
+  { channel: 'tableFileProcessing:run', kind: 'support-action', reason: 'user-document-export' },
+  { channel: 'tableFileProcessing:records:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -311,8 +325,9 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   assert.equal(baseline.policies.length, 268);
   // v3.2.26 平盘后端清空：再扣除 23 个平盘 channel，190 → 167；当前 registry 共 223 项（167 + 基线后新增 56）。
   // v3.2.30 业务OP校验新增 4 个 exclude 通道（223 → 227）。
+  // v3.2.33 表格文件数据处理新增 7 个 exclude 通道（229 → 236）。
   assert.equal(activeBaselinePolicies.length, 167);
-  assert.equal(policies.length, 229);
+  assert.equal(policies.length, 236);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

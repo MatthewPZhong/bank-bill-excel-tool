@@ -9,7 +9,7 @@
 //   BACKEND_RESET_MODULE_IDS 一致（tests/unit/archive-center-ui-contract.test.js 核对）。
 const ARCHIVE_HIDDEN_MODULE_IDS = Object.freeze(['position-reconciliation-process']);
 // 不接存档中心的模块（数据由模块自己的数据管理查看与导出）：存档的模块筛选与期限模块清单里都没有它们。
-const ARCHIVE_UNUSED_MODULE_IDS = Object.freeze(['amazon-inbounds', 'biz-op-check']);
+const ARCHIVE_UNUSED_MODULE_IDS = Object.freeze(['amazon-inbounds', 'biz-op-check', 'table-file-processing']);
 
 function listArchiveVisibleModules() {
   return Object.values(MODULES).filter((module) => !ARCHIVE_HIDDEN_MODULE_IDS.includes(module.id));

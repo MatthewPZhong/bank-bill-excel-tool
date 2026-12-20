@@ -1,0 +1,99 @@
+'use strict';
+
+// v3.2.33：csv 流式写出——带 BOM 的 UTF-8、CRLF 换行、单文件不分片。
+//   emitRow 同步，把文本攒成块再交给文件流；pendingOutputBytes / waitOutputBelow 与 xlsx 写出器同名，
+//   调用方用同一个批边界钩子让读取等落盘追上。
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const BOM = '\ufeff';
+const CHUNK_CHARS = 64 * 1024;
+const NEEDS_QUOTE = /[",\r\n]|^\s|\s$/;
+
+function escapeCsvField(value) {
+  const text = value == null ? '' : String(value);
+  return NEEDS_QUOTE.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function createCsvWriter({ savePath, headers }) {
+  if (!savePath) throw new Error('未提供 csv 输出路径');
+  if (!Array.isArray(headers) || headers.length === 0) throw new Error('未提供 csv 表头');
+  fs.mkdirSync(path.dirname(savePath), { recursive: true });
+  const stream = fs.createWriteStream(savePath, { flags: 'wx', highWaterMark: 1024 * 1024 });
+  let failed = null;
+  let state = 'open';
+  let buffered = BOM;
+  let dataRowCount = 0;
+  let byteSize = 0;
+  const waiters = new Set();
+  const settle = () => {
+    for (const waiter of waiters) {
+      if (failed || stream.writableLength <= waiter.limit) { waiters.delete(waiter); waiter.resolve(); }
+    }
+  };
+  stream.on('error', (error) => { failed = failed || error; settle(); });
+  stream.on('drain', settle);
+
+  function flush() {
+    if (!buffered) return;
+    const chunk = Buffer.from(buffered, 'utf8');
+    buffered = '';
+    byteSize += chunk.length;
+    stream.write(chunk, settle);
+  }
+  function writeLine(values) {
+    let line = '';
+    for (let index = 0; index < values.length; index += 1) {
+      if (index > 0) line += ',';
+      line += escapeCsvField(values[index]);
+    }
+    buffered += `${line}\r\n`;
+    if (buffered.length >= CHUNK_CHARS) flush();
+  }
+  writeLine(headers);
+
+  return {
+    // values：与表头等长的文本数组。
+    emitRow(values) {
+      if (failed) throw failed;
+      if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
+      writeLine(values);
+      dataRowCount += 1;
+    },
+    get dataRowCount() { return dataRowCount; },
+    get pendingOutputBytes() { return stream.writableLength; },
+    waitOutputBelow(limit) {
+      flush();
+      if (failed || stream.writableLength <= limit) return Promise.resolve();
+      return new Promise((resolve) => waiters.add({ limit, resolve }));
+    },
+    async commit() {
+      if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
+      state = 'committing';
+      flush();
+      await new Promise((resolve, reject) => {
+        stream.end(() => (failed ? reject(failed) : resolve()));
+        stream.once('error', reject);
+      });
+      if (failed) throw failed;
+      const stat = await fs.promises.stat(savePath);
+      if (stat.size !== byteSize) {
+        throw new Error(`csv 写出后的文件大小与已写内容不一致：${path.basename(savePath)}`);
+      }
+      state = 'committed';
+      return { filePath: savePath, dataRowCount, sheetCount: 1, byteSize };
+    },
+    async abort() {
+      if (state === 'aborted') return;
+      const wasCommitted = state === 'committed';
+      state = 'aborted';
+      if (!wasCommitted && !stream.destroyed) {
+        await new Promise((resolve) => { stream.once('close', resolve); stream.destroy(); });
+      }
+      await fs.promises.rm(savePath, { force: true });
+    }
+  };
+}
+
+module.exports = { createCsvWriter, escapeCsvField };

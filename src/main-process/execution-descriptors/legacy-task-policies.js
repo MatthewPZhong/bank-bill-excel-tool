@@ -176,6 +176,15 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('bizOpCheck:data:list', 'read-only-query'),
   createExcludePolicy('bizOpCheck:run:preflight', 'preview-only'),
   createExcludePolicy('bizOpCheck:cancel', 'cancel-active-task'),
+  // v3.2.33 表格文件数据处理：状态、流程与执行记录查询（只读）；读样例文件与导入文件只读表头、结果放内存；
+  //   取消只设取消标记。保存 / 删除流程、运行、删除与导出记录走 support action
+  createExcludePolicy('tableFileProcessing:state', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:flow:get', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:records:list', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:records:get', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:flow:read-sample', 'staging-preflight-only'),
+  createExcludePolicy('tableFileProcessing:files:import', 'staging-preflight-only'),
+  createExcludePolicy('tableFileProcessing:cancel', 'cancel-active-task'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

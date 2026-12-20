@@ -4647,6 +4647,85 @@
       },
       "deprecatedEntrypoints": [],
       "directory": null
+    },
+    {
+      "id": "renderer-table-file-processing",
+      "governance": "G3",
+      "owner": "feat/table-file-processing",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer-table-file-processing.js"
+      ],
+      "allowedLocal": [
+        "src/renderer-table-file-processing.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer-table-file-processing.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__tableFileProcessingController"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer-table-file-processing.js",
+          "exportsGlobal": [
+            "__tableFileProcessingController"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer-table-file-processing.js",
+        "name": "createTableFileProcessingController",
+        "parameters": [
+          "api",
+          "panel",
+          "modalHost"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "cancel",
+          "deleteFlow",
+          "deleteRuns",
+          "exportRecords",
+          "getFlow",
+          "getRun",
+          "getState",
+          "importFiles",
+          "listRecords",
+          "readSampleHeaders",
+          "run",
+          "saveFlow"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
     }
   ],
   "generatedModules": [

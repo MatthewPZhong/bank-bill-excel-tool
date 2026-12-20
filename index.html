@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="./src/styles-vcc-financial-op.css" />
     <link rel="stylesheet" href="./src/styles-amazon-inbounds.css" />
     <link rel="stylesheet" href="./src/styles-biz-op-check.css" />
+    <link rel="stylesheet" href="./src/styles-table-file-processing.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode-settings.css" />
   </head>
@@ -284,6 +285,42 @@
               </div>
               <div class="cell right">
                 <button id="bizOpCheckDataManagerBtn" class="secondary-btn" type="button">数据管理</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- v3.2.33：表格文件数据处理，沿用对账单修复的两行结构；右侧第一行只有【开始运行】。 -->
+          <section id="tableFileProcessingModulePanel" class="control-board module-panel bank-statement-board recon-id-fix-board table-file-processing-board" hidden>
+            <div class="control-row">
+              <div class="cell left">
+                <div class="recon-id-fix-bill-category-row table-file-processing-flow-row">
+                  <label class="recon-id-fix-bill-category-label main-panel-select-label" for="tableFileProcessingFlowSelect">流程</label>
+                  <select id="tableFileProcessingFlowSelect" class="recon-id-fix-bill-category-select main-panel-select-control" disabled>
+                    <option value=""></option>
+                  </select>
+                  <button id="tableFileProcessingImportBtn" class="secondary-btn" type="button" disabled>导入文件</button>
+                </div>
+              </div>
+              <div class="cell right">
+                <div class="pending-action-pair table-file-processing-run-pair">
+                  <button id="tableFileProcessingRunBtn" class="primary-btn" type="button" disabled>开始运行</button>
+                </div>
+              </div>
+            </div>
+            <div class="control-row">
+              <div class="cell left">
+                <div class="recon-id-fix-scenario-row table-file-processing-manage-row">
+                  <span class="table-file-processing-empty-label" aria-hidden="true"></span>
+                  <button id="tableFileProcessingFlowSettingsBtn" class="secondary-btn" type="button">流程设置</button>
+                  <button id="tableFileProcessingDataManagerBtn" class="secondary-btn" type="button">数据管理</button>
+                </div>
+              </div>
+              <div class="cell right">
+                <div id="tableFileProcessingStatusBox" class="status-box">
+                  <span class="status-box-content">
+                    <span class="status-box-text">欢迎使用小助手</span>
+                  </span>
+                </div>
               </div>
             </div>
           </section>
@@ -581,6 +618,7 @@
     <script src="./src/renderer-vcc-financial-op.js"></script>
     <script src="./src/renderer-amazon-inbounds.js"></script>
     <script src="./src/renderer-biz-op-check.js"></script>
+    <script src="./src/renderer-table-file-processing.js"></script>
     <script src="./src/renderer.js"></script>
   </body>
 </html>
