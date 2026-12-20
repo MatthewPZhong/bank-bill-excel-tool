@@ -1256,3 +1256,90 @@ test('writer 不跨行持有已写出的单元格（宽行之后写窄行，提�
     output.cleanup();
   }
 });
+
+test('附加 Sheet 排在明细分页之前，不计入明细 Sheet 数与数据行数；与明细重名时整批失败并清理', async () => {
+  const output = tempOutput('auxiliary.xlsx');
+  const clash = tempOutput('auxiliary-clash.xlsx');
+  try {
+    const headers = ['OrderId', 'Amount'];
+    const writeRows = async (emit) => {
+      emit({ cells: [plainCell(0, 'O-1'), plainCell(1, 100)] });
+      emit({ cells: [plainCell(0, 'O-2'), plainCell(1, 200)] });
+    };
+    const result = await writeToolboxRows({
+      savePath: output.filePath,
+      normalizedHeaders: headers,
+      maxRowsPerSheet: 1,
+      writeRows,
+      // 收尾时才取：此时明细已全部写完。
+      auxiliarySheets: () => [
+        { name: '汇总', rows: [['币种', '求和：Amount'], ['USD', 300], ['总计', 300]] },
+        { name: '空表', rows: [] }
+      ]
+    });
+    assert.equal(result.dataRowCount, 2);
+    assert.equal(result.sheetCount, 2, '只数明细分页');
+
+    const workbook = XLSX.readFile(output.filePath);
+    assert.deepEqual(workbook.SheetNames, ['汇总', '空表', 'COMMON', 'COMMON(2)']);
+    assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['汇总'], { header: 1, raw: true }), [['币种', '求和：Amount'], ['USD', 300], ['总计', 300]]);
+    assert.equal(workbook.Sheets['汇总'].B2.t, 'n');
+    assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['COMMON(2)'], { header: 1, raw: true }), [headers, ['O-2', 200]]);
+
+    const validation = await validateGeneratedWorkbook(
+      output.filePath,
+      undefined,
+      result.styleStats.projectedFinalCounts,
+      { ...expectedStructure(result, headers), auxiliarySheetNames: ['汇总', '空表'] }
+    );
+    assert.equal(validation.actualSheetCount, 2);
+    assert.equal(validation.actualDataRowCount, 2);
+    // 没有声明附加 Sheet 时，多出来的 Sheet 不能蒙混过关。
+    await assert.rejects(validateGeneratedWorkbook(
+      output.filePath,
+      undefined,
+      result.styleStats.projectedFinalCounts,
+      expectedStructure(result, headers)
+    ));
+
+    await assert.rejects(writeToolboxRows({
+      savePath: clash.filePath,
+      normalizedHeaders: headers,
+      writeRows,
+      auxiliarySheets: () => [{ name: 'common', rows: [['x']] }]
+    }), /附加 Sheet 名称与已有 Sheet 重复/);
+    assert.equal(fs.existsSync(clash.filePath), false);
+  } finally {
+    output.cleanup();
+    clash.cleanup();
+  }
+});
+
+test('来源行第一列没有单元格时不左移：每个值写在自己的列（合并、拆分共用的写出入口）', async () => {
+  const output = tempOutput('leading-gap.xlsx');
+  try {
+    const headers = ['Memo', 'OrderId', 'Amount'];
+    await writeToolboxRows({
+      savePath: output.filePath,
+      normalizedHeaders: headers,
+      writeRows: async (emit) => {
+        emit({ cells: [plainCell(1, 'O-1'), plainCell(2, 100)] }); // 第一列为空
+        emit({ cells: [plainCell(0, 'memo'), plainCell(1, 'O-2'), plainCell(2, 200)] });
+        emit({ cells: [plainCell(2, 300)] }); // 前两列为空
+        emit({ cells: [plainCell(0, 'tail')] });
+      }
+    });
+    const sheet = XLSX.readFile(output.filePath).Sheets.COMMON;
+    assert.deepEqual(XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: true }), [
+      headers,
+      [null, 'O-1', 100],
+      ['memo', 'O-2', 200],
+      [null, null, 300],
+      ['tail', null, null]
+    ]);
+    assert.equal(sheet.A2, undefined, '空着的第一列不生成单元格');
+    assert.equal(sheet.C2.v, 100);
+  } finally {
+    output.cleanup();
+  }
+});

@@ -50,3 +50,17 @@ test('Excel 文本上限按 UTF-16 code unit 保守计数，拒绝未配对代�
   assert.throws(() => encodeExcelStXstring('\uFFFE'), ToolboxExcelTextError);
   assert.throws(() => decodeExcelStXstring('_xFFFF_'), ToolboxExcelTextError);
 });
+
+test('ST_Xstring 解码：rejectUppercaseEscape 默认关闭；打开后大写写法报错并带出那段写法，小写与已保护的字面串照常', () => {
+  const { ambiguousEscapeOf } = require('../../src/backend/xlsx/excel-text');
+  const strict = { rejectUppercaseEscape: true };
+  assert.equal(decodeExcelStXstring('AC_X0041_01'), 'ACA01', '默认行为不变');
+  assert.equal(decodeExcelStXstring('AC_X0041_01', {}), 'ACA01');
+  assert.throws(() => decodeExcelStXstring('AC_X0041_01', strict), (error) => error instanceof ToolboxExcelTextError && ambiguousEscapeOf(error) === '_X0041_');
+  assert.throws(() => decodeExcelStXstring('a_x0041__Xabcd_', strict), (error) => ambiguousEscapeOf(error) === '_Xabcd_');
+  assert.equal(decodeExcelStXstring('AC_x0041_01', strict), 'ACA01');
+  assert.equal(decodeExcelStXstring('AC_x005F_X0041_01', strict), 'AC_X0041_01');
+  assert.equal(decodeExcelStXstring('A_x000D__x000A_B', strict), 'A\r\nB');
+  assert.equal(decodeExcelStXstring('_X004_ _X00411_ X0041_ _X0041', strict), '_X004_ _X00411_ X0041_ _X0041', '不成形的写法本来就不解码');
+  assert.equal(ambiguousEscapeOf(new Error('x')), '');
+});

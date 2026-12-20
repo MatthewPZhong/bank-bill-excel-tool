@@ -3948,9 +3948,70 @@ function ensureAutomationInstitutionBindingSupport(db) {
   `);
 }
 
+// v3.2.33：表格文件数据处理的台账（流程、执行记录及其输入 / 输出文件）。纯新增，幂等，每次启动执行。
+//   只存配置与文件名、大小、行数、计数；明细行不进数据库。执行记录不设到流程表的外键（删除流程不影响记录）。
+function ensureTableFileProcessingSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS table_file_flows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      name_key TEXT NOT NULL UNIQUE,
+      chain TEXT NOT NULL CHECK (chain IN ('merge', 'split', 'merge-split')),
+      config_json TEXT NOT NULL,
+      sort_order INTEGER NOT NULL,
+      last_output_dir TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS table_file_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      flow_id INTEGER,
+      flow_name TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('success', 'error', 'cancelled')),
+      run_date TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      input_file_count INTEGER NOT NULL,
+      input_row_count INTEGER NOT NULL,
+      output_file_count INTEGER NOT NULL,
+      output_row_count INTEGER NOT NULL,
+      unmatched_row_count INTEGER NOT NULL,
+      output_dir TEXT NOT NULL,
+      message TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      detail_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_table_file_runs_date ON table_file_runs (run_date, started_at);
+    CREATE TABLE IF NOT EXISTS table_file_run_inputs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      byte_size INTEGER NOT NULL,
+      sheet_count INTEGER NOT NULL,
+      row_count INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_table_file_run_inputs_run ON table_file_run_inputs (run_id, seq);
+    CREATE TABLE IF NOT EXISTS table_file_run_outputs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      file_name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      byte_size INTEGER NOT NULL,
+      sheet_count INTEGER NOT NULL,
+      row_count INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_table_file_run_outputs_run ON table_file_run_outputs (run_id, seq);
+  `);
+}
+
 module.exports = {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
+  ensureTableFileProcessingSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,

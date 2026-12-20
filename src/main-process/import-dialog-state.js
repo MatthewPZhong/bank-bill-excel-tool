@@ -23,7 +23,9 @@ const EXTRA_IMPORT_DIALOG_SCOPES = Object.freeze([
   'bank-statement-process-bundle', // 场景包 JSON 导入，与银行对账单 xlsx 目录分开记忆
   'template-resources',            // 设置 → 模板文件导入新版本
   'bank-accounts',                 // 设置 → 账户管理导入银行账户信息
-  'balance-seed-file'              // 网银账单补录余额「导入余额文件」，与账单目录分开记忆
+  'balance-seed-file',             // 网银账单补录余额「导入余额文件」，与账单目录分开记忆
+  'table-file-processing-sample',  // 表格文件数据处理「读取样例文件」，与要处理的文件目录分开记忆
+  'table-file-processing-export-directory' // 表格文件数据处理的输出目录
 ]);
 
 const IMPORT_DIALOG_SCOPES = Object.freeze([

@@ -645,3 +645,36 @@ test('afterBatch：每块之后等待调用方的异步钩子再读下一块', a
   assert.ok(events.every((delta) => delta === 0), '钩子等待期间不应有新行回调');
   pass.close();
 });
+
+test('探测文件头时读取出错：默认退回整文件读取（旧行为）；严格 UTF-8 模式直接报读不了，不走宽松解码', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-csv-probe-'));
+  tempDirectories.push(directory);
+  const filePath = path.join(directory, 'gbk.csv');
+  fs.writeFileSync(filePath, Buffer.concat([Buffer.from('ID,Amount\r\n'), Buffer.from([0xd6, 0xd0]), Buffer.from(',10\r\n')]));
+  const failProbeOnce = () => {
+    const original = fs.openSync;
+    let failed = false;
+    t.mock.method(fs, 'openSync', (target, ...rest) => {
+      if (!failed && path.resolve(String(target)) === filePath) { failed = true; throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); }
+      return original.call(fs, target, ...rest);
+    });
+  };
+
+  failProbeOnce();
+  const lenient = await openToolboxCsvPass(filePath);
+  const rows = [];
+  await lenient.scanSheet(lenient.sheets[0], { onRow: (row) => rows.push(row.cells.map((cell) => cell.matchProjectionValue)) });
+  await lenient.close();
+  assert.equal(rows.length, 2);
+  assert.ok(String(rows[1][0]).includes('\ufffd'), '旧行为：整文件读取按 UTF-8 宽松解码');
+  t.mock.restoreAll();
+
+  failProbeOnce();
+  await assert.rejects(openToolboxCsvPass(filePath, { csvRejectInvalidUtf8: true }), (error) => error instanceof FileValidationError && error.code === 'FILE_READ');
+  t.mock.restoreAll();
+
+  // 没有读取故障时，严格模式照常在分块读取里拒绝。
+  const strict = await openToolboxCsvPass(filePath, { csvRejectInvalidUtf8: true });
+  await assert.rejects(strict.scanSheet(strict.sheets[0], { onRow() {} }), (error) => error.code === 'CSV_ENCODING_NOT_UTF8');
+  await strict.close();
+});

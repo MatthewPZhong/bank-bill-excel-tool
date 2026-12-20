@@ -82,6 +82,7 @@ function measurePage(expectedScaleFactor) {
     ['vccFinancialOpModulePanel', 'vccFinancialOpStatusBox'],
     ['amazonInboundsModulePanel', 'amazonInboundsStatusBox'],
     ['bizOpCheckModulePanel', 'bizOpCheckStatusBox'],
+    ['tableFileProcessingModulePanel', 'tableFileProcessingStatusBox'],
     ['bankStatementModulePanel', 'bankStatementStatusBox'],
     ['preFundReconciliationModulePanel', 'preFundReconciliationStatusBox'],
     ['reconIdFixModulePanel', 'reconIdFixStatusBox'],
@@ -92,7 +93,8 @@ function measurePage(expectedScaleFactor) {
     'preFundReconciliationScenarioSelect',
     'reconIdFixBillCategorySelect',
     'reconIdFixScenarioSelect',
-    'positionReconciliationFunctionSelect'
+    'positionReconciliationFunctionSelect',
+    'tableFileProcessingFlowSelect'
   ];
   const failures = [];
   const welcomeStatusIds = new Set([
@@ -100,6 +102,7 @@ function measurePage(expectedScaleFactor) {
     'vccFinancialOpStatusBox',
     'amazonInboundsStatusBox',
     'bizOpCheckStatusBox',
+    'tableFileProcessingStatusBox',
     'reconIdFixStatusBox',
     'positionReconciliationStatusBox'
   ]);

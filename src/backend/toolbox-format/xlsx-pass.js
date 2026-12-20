@@ -42,7 +42,8 @@ class ToolboxXlsxPass {
     sharedStrings,
     sourceRegistry,
     themeColors,
-    maxRowBytes
+    maxRowBytes,
+    rejectUppercaseXstringEscape = false
   }) {
     this.filePath = filePath;
     this.sourceFile = sourceFile;
@@ -61,6 +62,8 @@ class ToolboxXlsxPass {
     this.closed = false;
     this.closePromise = null;
     this.maxRowBytes = maxRowBytes;
+    // 默认关闭；打开后读到大写的 _XHHHH_ 写法即报错（见 excel-text.js），共享字符串在打开文件时就已按同一选项解码。
+    this.rejectUppercaseXstringEscape = rejectUppercaseXstringEscape === true;
     this.scanActive = false;
   }
 
@@ -95,6 +98,7 @@ class ToolboxXlsxPass {
       return await scanXlsxSheet({
         ...options,
         maxRowBytes: this.maxRowBytes,
+        rejectUppercaseXstringEscape: this.rejectUppercaseXstringEscape,
         zip: this.zip,
         sheetEntry: this.entries.get(sheet.entryPath),
         sheet,
@@ -297,10 +301,14 @@ async function openToolboxXlsxPass(filePath, options = {}) {
       sharedStrings = await loadSharedStringsProvider(zip, sharedStringsEntry, {
         sourceFile, tempRoot: options.sstTempRoot,
         memoryBudgetBytes: options.memoryBudgetBytes, cacheMaxBytes: options.cacheMaxBytes,
-        lruMaxEntries: options.lruMaxEntries, strictClose: true, cancelToken: options.cancelToken
+        lruMaxEntries: options.lruMaxEntries, strictClose: true, cancelToken: options.cancelToken,
+        rejectUppercaseXstringEscape: options.xlsxRejectUppercaseEscape === true
       });
     } else {
-      sharedStrings = await loadToolboxSharedStrings(zip, sharedStringsEntry, sourceFile);
+      sharedStrings = await loadToolboxSharedStrings(
+        zip, sharedStringsEntry, sourceFile,
+        options.xlsxRejectUppercaseEscape === true ? { rejectUppercaseXstringEscape: true } : {}
+      );
     }
     const sourceRegistryId = options.sourceRegistryId ||
       `xlsx-${crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex')}`;
@@ -323,7 +331,8 @@ async function openToolboxXlsxPass(filePath, options = {}) {
       sharedStrings,
       sourceRegistry: styleResult.registry,
       themeColors: styleResult.themeColors,
-      maxRowBytes: options.maxRowBytes
+      maxRowBytes: options.maxRowBytes,
+      rejectUppercaseXstringEscape: options.xlsxRejectUppercaseEscape === true
     });
   } catch (error) {
     if (adaptive) {

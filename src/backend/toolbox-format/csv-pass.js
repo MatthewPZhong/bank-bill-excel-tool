@@ -153,7 +153,7 @@ function assertSynchronousCallback(result, callbackName) {
 
 // 打开时判断能否分块读取：返回 { bomBytes }，或 null（交回整文件读取，由它给出与旧版相同的结果或报错）。
 //   null 的情形：打不开、不是普通文件、空文件（旧路径按空表处理）、内容其实是 Excel 容器（旧路径交给读取库）。
-function probeStreamableCsv(filePath) {
+function probeStreamableCsv(filePath, { throwOnReadError = false } = {}) {
   let fd;
   try {
     fd = fs.openSync(filePath, 'r');
@@ -164,7 +164,9 @@ function probeStreamableCsv(filePath) {
     const magic = head.subarray(0, read);
     if (hasExcelContainerMagic(magic)) return null;
     return { bomBytes: read >= 3 && magic[0] === 0xEF && magic[1] === 0xBB && magic[2] === 0xBF ? 3 : 0 };
-  } catch (_error) {
+  } catch (error) {
+    // 严格 UTF-8 模式不能退回整文件读取（那条路径按 UTF-8 宽松解码）：读不了就报读不了。
+    if (throwOnReadError) throw Object.assign(new FileValidationError('FILE_READ', FILE_READ_MESSAGE), { cause: error });
     return null;
   } finally {
     if (fd !== undefined) {
@@ -179,7 +181,7 @@ function yieldToEventLoop() {
 
 class ToolboxCsvPass {
   // rows 为数组：已整文件读入（低内存档、开关关闭或回退）；rows 为 null：扫描时分块读取。
-  constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES }) {
+  constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES, rejectInvalidUtf8 = false }) {
     this.filePath = filePath;
     this.sourceFile = path.basename(filePath);
     this.format = 'csv';
@@ -189,6 +191,8 @@ class ToolboxCsvPass {
     this.maxRowBytes = maxRowBytes;
     // 分块读取时单条记录的读取预算（调用方传了 maxRowBytes 才有，如按行拆分）；undefined 表示不限制。
     this.streamRecordBudgetBytes = streamRecordBudgetBytes;
+    // 调用方要求时，分块读取遇到不是 UTF-8 的字节即报错；默认仍解码成替换字符（工具箱原有行为）。
+    this.rejectInvalidUtf8 = rejectInvalidUtf8 === true;
     this.sourceRegistry = sourceRegistry;
     this.sourceRegistryId = sourceRegistry.sourceRegistryId;
     this.closed = false;
@@ -354,7 +358,18 @@ class ToolboxCsvPass {
       const parser = createCsvRowParser({ onRow: emitRow,
         ...(recordBudget !== undefined ? { maxRecordChars: recordBudget, onRecordTooLong: rejectRecord } : {}) });
       const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
-      const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+      const decoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: this.rejectInvalidUtf8 });
+      const decode = (chunk) => {
+        try {
+          return chunk === undefined ? decoder.decode() : decoder.decode(chunk, { stream: true });
+        } catch (error) {
+          if (!this.rejectInvalidUtf8 || !(error instanceof TypeError)) throw error;
+          throw Object.assign(new FileValidationError('CSV_ENCODING_NOT_UTF8',
+            `文件「${path.basename(this.filePath)}」不是 UTF-8 编码，无法准确读取其中的文字`), {
+            detailLines: ['请在 Excel 里另存为「CSV UTF-8（逗号分隔）」或 xlsx 后重新导入。']
+          });
+        }
+      };
       // 把解码出的文本交给解析器。有批边界钩子时分小段交付，段间调用钩子，返回 Promise 时等它完成。
       const feed = async (text) => {
         if (text.length === 0) return;
@@ -399,7 +414,7 @@ class ToolboxCsvPass {
           atStart = false;
         }
         // eslint-disable-next-line no-await-in-loop
-        await feed(decoder.decode(chunk, { stream: true }));
+        await feed(decode(chunk));
         assertNotCancelled(options.cancelToken);
         // 每块之后让出事件循环：取消消息、内存监控的定时器与写出端的落盘才有机会执行。
         // eslint-disable-next-line no-await-in-loop
@@ -415,8 +430,8 @@ class ToolboxCsvPass {
       if (remaining > 0 || closing.size !== opened.size || closing.mtimeMs !== opened.mtimeMs) {
         throw new FileValidationError('FILE_READ', FILE_CHANGED_MESSAGE);
       }
-      // 文件末尾不完整的字节序列在这里解码成替换字符（与整段解码相同）。
-      await feed(decoder.decode());
+      // 文件末尾不完整的字节序列在这里解码成替换字符（与整段解码相同）；严格模式下报错。
+      await feed(decode());
       parser.end();
     } finally {
       try { fs.closeSync(fd); } catch (_closeError) { /* 只读句柄，关闭失败不覆盖扫描结果或原始错误 */ }
@@ -456,10 +471,10 @@ class ToolboxCsvPass {
 
 // 普通档打开这个文件时是否分块读取（否则整文件读入）。openToolboxCsvPass 与按行拆分的读取预算
 //   （toolbox-row-split/contracts.js 的 assertSourceBudget）共用这一个判定，两边不得各写一套。
-function willStreamToolboxCsv(filePath) {
+function willStreamToolboxCsv(filePath, probeOptions) {
   const absolutePath = path.resolve(filePath);
   return csvStreamingEnabled && path.extname(absolutePath).toLowerCase() === '.csv' &&
-    probeStreamableCsv(absolutePath) !== null;
+    probeStreamableCsv(absolutePath, probeOptions) !== null;
 }
 
 async function openToolboxCsvPass(filePath, options = {}) {
@@ -467,7 +482,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
   assertNotCancelled(options.cancelToken);
   // 普通档且扩展名确为 .csv、内容不是 Excel 容器时分块读取；其余情形（低内存档、开关关闭、空文件、
   //   打不开、伪装成 csv 的 Excel 文件）沿用整文件读取，结果与报错同旧版。
-  const streamable = options.csvMaxSourceBytes === undefined && willStreamToolboxCsv(absolutePath);
+  const streamable = options.csvMaxSourceBytes === undefined &&
+    willStreamToolboxCsv(absolutePath, { throwOnReadError: options.csvRejectInvalidUtf8 === true });
   // 普通档没能分块读取、只能整份读入时的文件大小上限（按行拆分传入）：以这里实际选定的读取方式为准，
   //   不依赖调用方先前的探测结果（两次探测之间文件或读取结果可能不同）。
   //   上限作用于实际读取的字节数（见 readMaterializedCsvRowsWithinBudget）。
@@ -489,7 +505,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
     ...(streamable ? { streamRecordBudgetBytes: Number.isSafeInteger(options.maxRowBytes) && options.maxRowBytes > 0
       ? options.maxRowBytes : CSV_STREAM_DEFAULT_RECORD_CHARS } : {}),
     ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
-      ? { chunkBytes: options.csvStreamChunkBytes } : {})
+      ? { chunkBytes: options.csvStreamChunkBytes } : {}),
+    rejectInvalidUtf8: options.csvRejectInvalidUtf8 === true
   });
 }
 

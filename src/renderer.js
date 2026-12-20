@@ -111,6 +111,11 @@ const MODULES = Object.freeze({
   bizOpCheck: {
     id: 'biz-op-check',
     name: '业务OP校验'
+  },
+  // v3.2.33：表格文件数据处理（id 须与 settings-repository.js ALL_MODULE_IDS 一致）。
+  tableFileProcessing: {
+    id: 'table-file-processing',
+    name: '表格文件数据处理'
   }
 });
 const RENDERER_STARTUP_MARKS = Object.freeze({
@@ -370,6 +375,7 @@ const elements = {
   vccFinancialOpModulePanel: document.getElementById('vccFinancialOpModulePanel'),
   amazonInboundsModulePanel: document.getElementById('amazonInboundsModulePanel'),
   bizOpCheckModulePanel: document.getElementById('bizOpCheckModulePanel'),
+  tableFileProcessingModulePanel: document.getElementById('tableFileProcessingModulePanel'),
   // v2.1.0-beta.1 PR-A：单据对账 ReconID 修复模块（spec §一.1 + §七 — 6 项 DOM 缓存）
   // v2.1.0-beta.3 T4：新增主面板"账单类别"下拉 + 行 2 整行 wrapper（可隐藏）
   reconIdFixModulePanel: document.getElementById('reconIdFixModulePanel'),
@@ -537,6 +543,9 @@ function initializeDomainControllers(info) {
   });
   domainControllers.bizOpCheck = window.__bizOpCheckController.createBizOpCheckController({
     api: window.desktopApi.bizOpCheck, panel: elements.bizOpCheckModulePanel, modalHost
+  });
+  domainControllers.tableFileProcessing = window.__tableFileProcessingController.createTableFileProcessingController({
+    api: window.desktopApi.tableFileProcessing, panel: elements.tableFileProcessingModulePanel, modalHost
   });
   scenarioChangeRouter = window.ScenarioChangeRouter.createScenarioChangeRouter({
     bankStatement: bankStatementController, reconIdFix: reconIdFixController,
@@ -955,7 +964,8 @@ function getModuleRouter() {
         domainControllers.vccOpCalc),
       entry(MODULES.vccFinancialOp, elements.vccFinancialOpModulePanel, domainControllers.vccFinancialOp),
       entry(MODULES.amazonInbounds, elements.amazonInboundsModulePanel, domainControllers.amazonInbounds),
-      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck)
+      entry(MODULES.bizOpCheck, elements.bizOpCheckModulePanel, domainControllers.bizOpCheck),
+      entry(MODULES.tableFileProcessing, elements.tableFileProcessingModulePanel, domainControllers.tableFileProcessing)
     ],
     onNavigate({ moduleId }) {
       state.currentModule = moduleId;

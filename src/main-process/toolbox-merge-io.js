@@ -210,6 +210,8 @@ async function streamMergeInputFile(filePath, options = {}) {
     strategy: TOOLBOX_SHEET_STRATEGIES.MERGE,
     sourceRegistryResolver: options.sourceRegistryResolver,
     cancelToken: options.cancelToken || null,
+    ...(options.readerOptions ? { readerOptions: options.readerOptions } : {}),
+    ...(typeof options.isExtraMeaningfulRow === 'function' ? { isExtraMeaningfulRow: options.isExtraMeaningfulRow } : {}),
     ...(typeof options.afterBatch === 'function' ? { afterBatch: options.afterBatch } : {}),
     onHeader: (headerInfo) => {
       if (!onSheetHeader) return;

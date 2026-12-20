@@ -1168,10 +1168,15 @@ function normalizeExpectedWorkbookStructure(expectedStructure) {
   ) {
     throw new ToolboxOutputValidationError('工具箱输出预计表头无效');
   }
+  const auxiliarySheetNames = expectedStructure.auxiliarySheetNames == null ? [] : expectedStructure.auxiliarySheetNames;
+  if (!Array.isArray(auxiliarySheetNames) || auxiliarySheetNames.some((name) => typeof name !== 'string' || name === '')) {
+    throw new ToolboxOutputValidationError('工具箱输出预计附加 Sheet 名称无效');
+  }
   return Object.freeze({
     sheetCount,
     dataRowCount,
-    normalizedHeaders: Object.freeze(normalizedHeaders.slice())
+    normalizedHeaders: Object.freeze(normalizedHeaders.slice()),
+    auxiliarySheetNames: Object.freeze(auxiliarySheetNames.slice())
   });
 }
 
@@ -1203,7 +1208,16 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
   let pass = null;
   try {
     pass = await openToolboxXlsxPass(filePath, options.readerOptions);
-    const actualSheetCount = pass.sheets.length;
+    // 附加 Sheet（如汇总表）不是明细分页：照常严格解析，不核对表头、不计入明细 Sheet 数与数据行数。
+    const auxiliaryNames = new Set(expected ? expected.auxiliarySheetNames : []);
+    const auxiliarySheets = pass.sheets.filter((sheet) => auxiliaryNames.has(sheet.name));
+    if (auxiliarySheets.length !== auxiliaryNames.size) {
+      throw new ToolboxOutputValidationError(
+        '工具箱临时产物的附加 Sheet 与预计不一致',
+        [`预计数量：${auxiliaryNames.size}`, `实际数量：${auxiliarySheets.length}`, `临时产物：${filePath}`]
+      );
+    }
+    const actualSheetCount = pass.sheets.length - auxiliarySheets.length;
     const declaredWorksheetEntries = new Set(pass.sheets.map((sheet) => sheet.entryPath));
     const packagedWorksheetEntries = [...pass.entries.keys()]
       .filter((entryName) => /^xl\/worksheets\/[^/]+\.xml$/i.test(entryName));
@@ -1273,6 +1287,11 @@ async function validateGeneratedWorkbookStructure(filePath, expectedStructure = 
     let actualDataRowCount = 0;
 
     for (const sheet of pass.sheets) {
+      if (auxiliaryNames.has(sheet.name)) {
+        // eslint-disable-next-line no-await-in-loop
+        await pass.scanSheet(sheet, { rowCallbackLimit: 1, onRow: () => {} });
+        continue;
+      }
       let headerSeen = false;
       let actualHeaders = null;
       // 严格 opener 只解析 workbook/rels 和工作簿级元数据；必须逐个 scan，
@@ -1516,7 +1535,10 @@ function createToolboxOutputWriter({
   // 只计量、不按预算拒绝：emitRow 仍是同步的，调用方在读取的批边界用 waitOutputBelow 等待落盘追上。
   outputBackpressure = false,
   // outputBackpressure 下单行文本的字符数上限（见 OUTPUT_BACKPRESSURE_MAX_ROW_CHARS）。
-  maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS
+  maxRowChars = OUTPUT_BACKPRESSURE_MAX_ROW_CHARS,
+  // 可选：收尾时调用，返回 [{ name, rows }]（rows 是二维数组，单元格为文本、有限数字或 null）。
+  //   这些附加 Sheet 不带样式，排在明细 Sheet 之前；不传时行为与原来完全相同。
+  auxiliarySheets = null
 }) {
   if (!savePath) throw new ToolboxOutputValidationError('未提供工具箱临时产物路径');
   if ((boundedOutput || outputBackpressure) && require('exceljs/package.json').version !== '4.4.0') {
@@ -1707,6 +1729,9 @@ function createToolboxOutputWriter({
     }
     const width = Math.max(normalizedHeaders.length, highestColumnIndex + 1);
     const values = new Array(width);
+    // ExcelJS 的 addRow 以「数组有没有 0 号元素」判断下标从 0 还是从 1 起算：来源行第一列没有单元格时
+    //   values[0] 是空洞，整行会被当成从 1 起算而左移一列。显式占住 0 号位（undefined 不会生成单元格）。
+    if (width > 0) values[0] = undefined;
     // 本行投影结果用三个局部数组记录（不为每个单元格分配记录对象）；随本次调用结束释放，
     // 不跨行持有已写出的单元格。
     const projectedColumns = [];
@@ -1795,6 +1820,7 @@ function createToolboxOutputWriter({
       state = 'committing';
       try {
         worksheet.commit();
+        const auxiliarySheetNames = appendAuxiliarySheets();
         await writer.commit();
         const registryStats = typeof outputRegistry.stats === 'function' ? outputRegistry.stats() : {};
         const projectedStyleCounts = registryStats.projectedFinalCounts || registryStats.counts || {};
@@ -1807,7 +1833,8 @@ function createToolboxOutputWriter({
           {
             sheetCount: sheetIndex,
             dataRowCount,
-            normalizedHeaders
+            normalizedHeaders,
+            auxiliarySheetNames
           },
           { memoryConfig, ...(privateDirectory ? { readerOptions: toolboxReaderOptions(memoryConfig, privateDirectory) } : {}) }
         );
@@ -1850,6 +1877,39 @@ function createToolboxOutputWriter({
       await removeFileWithRetry(savePath);
     }
   };
+
+  // 附加 Sheet 在明细全部写完后才有内容，只能最后追加；ExcelJS 按 _worksheets 的数组顺序生成工作簿清单与关系，
+  //   把它们挪到数组前面即排在明细之前（Sheet 文件名与 id 不变）。依赖的私有字段与本文件其余部分一样以 ExcelJS 4.4.0 为准。
+  function appendAuxiliarySheets() {
+    if (typeof auxiliarySheets !== 'function') return [];
+    const sheets = auxiliarySheets();
+    if (!Array.isArray(sheets) || sheets.length === 0) return [];
+    if (require('exceljs/package.json').version !== '4.4.0' || !Array.isArray(writer._worksheets)) {
+      throw new ToolboxOutputValidationError('ExcelJS 版本变化，需要重新验证附加 Sheet 的写出');
+    }
+    const detailSheets = writer._worksheets.filter(Boolean);
+    const usedNames = new Set(detailSheets.map((sheet) => String(sheet.name).toLowerCase()));
+    const added = [];
+    for (const sheet of sheets) {
+      const name = sanitizeSheetName(sheet && sheet.name);
+      if (usedNames.has(name.toLowerCase())) {
+        throw new ToolboxOutputValidationError('附加 Sheet 名称与已有 Sheet 重复', [`名称：${name}`]);
+      }
+      usedNames.add(name.toLowerCase());
+      const auxiliary = writer.addWorksheet(name);
+      for (const values of (Array.isArray(sheet.rows) ? sheet.rows : [])) {
+        const outputRow = auxiliary.addRow(values.map((value) => (
+          value == null ? null : prepareOutputValue(value, { sourceSheet: name })
+        )));
+        outputRow.style = EMPTY_ROW_STYLE;
+        outputRow.commit();
+      }
+      auxiliary.commit();
+      added.push(auxiliary);
+    }
+    writer._worksheets = [...added, ...detailSheets];
+    return added.map((sheet) => sheet.name);
+  }
 
   async function releaseWriter() {
       if (!writer) return;

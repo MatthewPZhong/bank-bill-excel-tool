@@ -23,6 +23,7 @@ const TARGET_STATUS_IDS = [
   'vccFinancialOpStatusBox',
   'amazonInboundsStatusBox',
   'bizOpCheckStatusBox',
+  'tableFileProcessingStatusBox',
   'bankStatementStatusBox',
   'preFundReconciliationStatusBox',
   'reconIdFixStatusBox',
@@ -34,7 +35,8 @@ const ALIGNED_CONTROL_IDS = [
   'preFundReconciliationScenarioSelect',
   'reconIdFixBillCategorySelect',
   'reconIdFixScenarioSelect',
-  'positionReconciliationFunctionSelect'
+  'positionReconciliationFunctionSelect',
+  'tableFileProcessingFlowSelect'
 ];
 
 function elementSourceById(id) {
@@ -48,7 +50,8 @@ function elementSourceById(id) {
 test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
   // v3.2.20：业务OP / Pending / 收单 / BU 回填四个面板下线，对应状态框与业务OP BU 下拉随之移除。
   // v3.2.26：新增 Amazon Inbounds单管理面板，状态框 9 → 10、目标状态框 8 → 9。
-  test('10 个静态状态框只保留文字，9 个目标状态框共享内容层', () => {
+  // v3.2.30：新增业务OP校验面板；v3.2.33：新增表格文件数据处理面板。个数以 TARGET_STATUS_IDS 为准。
+  test('静态状态框只保留文字，目标状态框共享内容层', () => {
     assert.equal((html.match(/class="status-box-content"/g) || []).length, TARGET_STATUS_IDS.length);
     assert.equal((html.match(/class="[^"]*status-box(?:\s[^"]*)?"/g) || []).length, TARGET_STATUS_IDS.length + 1);
     assert.doesNotMatch(html, /status-spark|gsStatus/);
@@ -88,7 +91,7 @@ test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
     assert.doesNotMatch(renderer, /box\s*>\s*\.status-box-text/);
   });
 
-  test('五组标签和下拉框使用统一 48px 轨道类', () => {
+  test('各组标签和下拉框使用统一 48px 轨道类', () => {
     for (const selectId of ALIGNED_CONTROL_IDS) {
       const selectPattern = new RegExp(`<select[^>]*id="${selectId}"[^>]*class="[^"]*main-panel-select-control[^"]*"`);
       const labelPattern = new RegExp(`<label[^>]*class="[^"]*main-panel-select-label[^"]*"[^>]*for="${selectId}"`);
@@ -167,7 +170,7 @@ test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
     assert.match(geometryVerifier, /const SCALE_FACTORS = \[1, 1\.25, 1\.5\]/);
     assert.match(geometryVerifier, /Emulation\.setDeviceMetricsOverride/);
     assert.match(geometryVerifier, /device scale factor: expected \$\{expectedScaleFactor\}, got \$\{window\.devicePixelRatio\}/);
-    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*bizOpCheckStatusBox[\s\S]*positionReconciliationStatusBox/);
+    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*bizOpCheckStatusBox[\s\S]*tableFileProcessingStatusBox[\s\S]*positionReconciliationStatusBox/);
     assert.doesNotMatch(geometryVerifier, /pendingStatusBox|bizOpReconStatusBox|bankBuReconStatusBox|acquiringBillCurrencyStatusBox|bizOpReconBuSelect/);
     assert.match(geometryVerifier, /box\.querySelector\('svg'\)/);
     assert.match(geometryVerifier, /unexpected status SVG/);
