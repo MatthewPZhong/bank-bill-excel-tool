@@ -29,6 +29,7 @@ const {
   EXCEL_ST_XSTRING_MAX_RAW_UTF16_UNITS,
   assertExcelCellTextLength,
   assertExcelStXstringRawLength,
+  ambiguousEscapeOf,
   decodeExcelStXstring
 } = require('./excel-text');
 
@@ -449,9 +450,10 @@ function decodeCellPayload({
   inlineText,
   sharedStrings,
   valueSeen = false,
-  context = {}
+  context = {},
+  decodeOptions
 }) {
-  return decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSeen, () => context);
+  return decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSeen, () => context, decodeOptions);
 }
 
 // 纯数字共享字符串下标（不超过 9 位、无空白）直接按位累加；其他情况沿用 trim + 正则口径。
@@ -474,7 +476,8 @@ function sharedStringLexicalIndexSlow(rawValue) {
 }
 
 // contextOf() 只在报错时调用，返回本次报错使用的 context 副本来源（键顺序与原实现一致）。
-function decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSeen, contextOf) {
+// decodeOptions 默认 undefined（解码行为不变）；见 excel-text.js 的 rejectUppercaseEscape。
+function decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSeen, contextOf, decodeOptions) {
   const normalizedType = type === undefined || type === null ? '' : String(type);
   if (normalizedType !== '' && !OOXML_CELL_TYPES.has(normalizedType)) {
     throw new ToolboxXlsxFormatError('单元格声明了不支持的 OOXML 数据类型', {
@@ -519,12 +522,13 @@ function decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSee
   if (normalizedType === 'str') {
     let decoded;
     try {
-      decoded = decodeExcelStXstring(rawValue);
+      decoded = decodeExcelStXstring(rawValue, decodeOptions);
       assertExcelCellTextLength(decoded);
     } catch (error) {
       throw new ToolboxXlsxFormatError('字符串缓存值包含无效或超长的 ST_Xstring/UTF-16 文本', {
         ...contextOf(),
-        cause: error.message
+        cause: error.message,
+        ...(ambiguousEscapeOf(error) ? { ambiguousEscape: ambiguousEscapeOf(error) } : {})
       });
     }
     return {
@@ -645,6 +649,8 @@ async function scanXlsxSheet(options = {}) {
   // 批边界钩子：每处理完一个解压块调用一次；返回 Promise 时暂停解压流，等它完成再继续。
   const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
   const maxRowBytes = options.maxRowBytes === undefined ? Infinity : options.maxRowBytes;
+  // 默认 undefined：解码行为不变。只有显式要求时才拒绝大写的 _XHHHH_ 写法（见 excel-text.js）。
+  const decodeOptions = options.rejectUppercaseXstringEscape === true ? { rejectUppercaseEscape: true } : undefined;
   // 只需前若干行模型的调用方（如写后复核只看表头）可限定 onRow 次数；之后的行照常解析、解码、
   // 校验样式与计数，只是在没有逐 cell 审计与行字节预算时不再构造冻结的行 / 单元格对象。
   const rowCallbackLimit = options.rowCallbackLimit === undefined ? Infinity : options.rowCallbackLimit;
@@ -814,7 +820,8 @@ async function scanXlsxSheet(options = {}) {
       inlineText,
       sharedStrings,
       currentCell.valueSeen,
-      cellErrorContext
+      cellErrorContext,
+      decodeOptions
     );
     const styleInfo = cellStyleInfo(
       currentCell.sourceStyleId,
@@ -1128,7 +1135,7 @@ async function scanXlsxSheet(options = {}) {
   // `</t>`：还原 _xHHHH_ 转义并累计到单元格的内联文本（父元素与命名空间已由调用方保证）。
   function appendInlineText(rawText) {
     try {
-      const decodedText = decodeExcelStXstring(rawText);
+      const decodedText = decodeExcelStXstring(rawText, decodeOptions);
       currentCell.inlineSemanticLength += decodedText.length;
       if (currentCell.inlineSemanticLength > EXCEL_CELL_TEXT_MAX_UTF16_UNITS) {
         throw new Error(
@@ -1144,7 +1151,8 @@ async function scanXlsxSheet(options = {}) {
           sheetName,
           rowIndex: currentRow && currentRow.rowIndex,
           columnIndex: currentCell.columnIndex,
-          cause: error.message
+          cause: error.message,
+          ...(ambiguousEscapeOf(error) ? { ambiguousEscape: ambiguousEscapeOf(error) } : {})
         }
       );
     }

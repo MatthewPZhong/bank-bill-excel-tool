@@ -663,6 +663,7 @@ async function loadSharedStringsProvider(zip, entry, options = {}) {
     await loadToolboxSharedStrings(zip, entry, options.sourceFile || '', {
       skipDeclaredSizeLimit: true,
       cancelToken,
+      ...(options.rejectUppercaseXstringEscape === true ? { rejectUppercaseXstringEscape: true } : {}),
       onValue(value) {
         provider.append(value);
       },

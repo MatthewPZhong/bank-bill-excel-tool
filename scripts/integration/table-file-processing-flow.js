@@ -5,6 +5,7 @@
 //         「拆分」流程选多个文件不运行；执行记录三栏的日期与查询、导出、删除（不动输出文件），重启后记录仍在；
 //         首列为空的行不串列（用 SheetJS 逐格回读）；不是 UTF-8 的 csv 在导入时指出、不能运行；
 //         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
+//         xlsx 文字里大写的 _XHHHH_ 写法在导入时就指出、不能运行；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
 // 流程与执行记录在主库 table_file_*；明细行不进任何数据库。全部数据为临时合成数据。
@@ -295,6 +296,21 @@ async function run() {
       assert.ok(failed.detailLines.some((line) => line.includes('单元格 C3')), failed.detailLines.join('|'));
       assert.equal(service.getRun(failed.runId).run.status, 'error');
       assert.equal(fs.readdirSync(outputs).some((name) => name.includes('.处理中')), false, '不留未写完的文件夹');
+
+      // 账号里含大写的 _X0041_：读取库会把它读成另一个字，导入时就指出，不带着读错的值去分组。
+      const escaped = file('大写转义.xlsx');
+      const escapedBook = new ExcelJS.Workbook();
+      const escapedSheet = escapedBook.addWorksheet('Sheet1');
+      escapedSheet.addRow(headers);
+      escapedSheet.addRow(['备注', 'AC_X0041_01', 10]);
+      escapedSheet.addRow(['备注', 'ACA01', 20]);
+      await escapedBook.xlsx.writeFile(escaped);
+      await service.importFiles([escaped], { flowId: ids.memo });
+      const escapedSelection = service.state({ flowId: ids.memo }).selection;
+      assert.equal(escapedSelection.ok, false);
+      assert.match(escapedSelection.message, /里有文字含「_X0041_」这样的写法/);
+      assert.ok(escapedSelection.detailLines.some((line) => line.includes('CSV UTF-8')), escapedSelection.detailLines.join('|'));
+      assert.equal(service.checkRunnable({ flowId: ids.memo }).status, 'error');
 
       // Excel 97–2003 文件里的错误值：一行只有它、与别的字段同在一行，都要留下。
       const book = XLSX.utils.book_new();

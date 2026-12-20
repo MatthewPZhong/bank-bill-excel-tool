@@ -489,3 +489,57 @@ test('表头行里的未计算公式：读表头时就报错，运行时整次�
   assert.deepEqual((await inspectFileHeader(computed)).headers, ['ID']);
   assert.equal((await run(flow, [computed], output)).inputRowCount, 1);
 });
+
+test('xlsx 文字里大写的 _XHHHH_ 写法：读表头、运行时都拒绝并说明，不把两个不同的标识读成同一个', async (t) => {
+  const { input, output } = await setup(t);
+  const build = async (name, rows, { inline = false } = {}) => {
+    const filePath = path.join(input, name);
+    if (inline) {
+      // 内联文字（不走共享文字表）：用流式写出器、关掉共享文字表。
+      const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: filePath, useSharedStrings: false });
+      const sheet = workbook.addWorksheet('S');
+      for (const row of [['ID', 'Amount'], ...rows]) sheet.addRow(row).commit();
+      await workbook.commit();
+      return filePath;
+    }
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('S');
+    sheet.addRow(['ID', 'Amount']);
+    for (const row of rows) sheet.addRow(row);
+    await workbook.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const flow = normalizeFlow({ name: '转义', chain: 'split', config: { expectedHeaders: ['ID', 'Amount'], split: { mode: 'field', groups: [
+    { fileName: 'A', conditions: [{ field: 'ID', values: 'ACA01' }] },
+    { fileName: 'B', conditions: [{ field: 'ID', values: 'AC_X0041_01' }] }
+  ] }, output: { format: 'csv', fieldFormats: [] }, pivots: [] } });
+  const ambiguous = (error) => {
+    assert.equal(error.code, 'TABLE_FILE_TEXT_AMBIGUOUS_ESCAPE');
+    assert.match(error.message, /里有文字含「_X0041_」这样的写法/);
+    assert.ok(error.detailLines.some((line) => line.includes('CSV UTF-8')));
+    return true;
+  };
+
+  // 共享文字表里的：打开文件时就能发现，读表头（导入、读取样例）即拒绝。
+  const shared = await build('shared.xlsx', [['AC_X0041_01', 10], ['ACA01', 20]]);
+  await assert.rejects(inspectFileHeader(shared), (error) => ambiguous(error) && error.message.includes('shared.xlsx') && !error.message.includes('本次没有输出'));
+  await assert.rejects(run(flow, [shared], output), (error) => ambiguous(error) && error.message.includes('本次没有输出任何文件') && error.detailLines[0].includes('查找「_X0041_」'));
+  // 内联文字：运行读到那一行时拒绝，并指出单元格。
+  const inline = await build('inline.xlsx', [['ACA01', 20], ['AC_X0041_01', 10]], { inline: true });
+  await assert.rejects(run(flow, [inline], output), (error) => ambiguous(error) && error.detailLines[0].includes('sheet「S」的单元格 A3'), '内联文字给出位置');
+  assert.deepEqual(fs.readdirSync(output), []);
+
+  // 小写的 _x0041_ 照 Excel 的读法解开；已保护的字面串（_x005F_X0041_ 读出来就是 _X0041_）不受影响。
+  const lower = await build('lower.xlsx', [['AC_x0041_01', 1]]);
+  const lowerRun = await run(flow, [lower], output, { runStamp: '20260107_090001' });
+  assert.equal(fs.readFileSync(path.join(lowerRun.outputDir, 'A.csv'), 'utf8'), '\ufeffID,Amount\r\nACA01,1\r\n');
+  const literal = await build('literal.xlsx', [['AC_x005F_X0041_01', 2]]);
+  const literalRun = await run(flow, [literal], output, { runStamp: '20260107_090002' });
+  assert.equal(fs.readFileSync(path.join(literalRun.outputDir, 'B.csv'), 'utf8'), '\ufeffID,Amount\r\nAC_X0041_01,2\r\n');
+  // csv 没有这种转义：照字面处理。
+  const csv = path.join(input, 'plain.csv');
+  fs.writeFileSync(csv, 'ID,Amount\nAC_X0041_01,3\nACA01,4\n');
+  const csvRun = await run(flow, [csv], output, { runStamp: '20260107_090003' });
+  assert.equal(fs.readFileSync(path.join(csvRun.outputDir, 'A.csv'), 'utf8'), '\ufeffID,Amount\r\nACA01,4\r\n');
+  assert.equal(fs.readFileSync(path.join(csvRun.outputDir, 'B.csv'), 'utf8'), '\ufeffID,Amount\r\nAC_X0041_01,3\r\n');
+});

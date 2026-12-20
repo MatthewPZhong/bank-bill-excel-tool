@@ -7,6 +7,7 @@ const { openZipEntryReadStream } = require('./zip-reader');
 const {
   assertExcelCellTextLength,
   assertExcelStXstringRawLength,
+  ambiguousEscapeOf,
   decodeExcelStXstring
 } = require('./excel-text');
 const {
@@ -676,6 +677,8 @@ function loadToolboxSharedStrings(zip, entry, sourceFile = '', options = {}) {
       const cancelToken = options.cancelToken && typeof options.cancelToken === 'object'
         ? options.cancelToken
         : null;
+      // 默认 undefined：解码行为不变。只有显式要求时才拒绝大写的 _XHHHH_ 写法。
+      const decodeOptions = options.rejectUppercaseXstringEscape === true ? { rejectUppercaseEscape: true } : undefined;
       const elementStack = [];
       let rootSeen = false;
       let rootClosed = false;
@@ -863,11 +866,12 @@ function loadToolboxSharedStrings(zip, entry, sourceFile = '', options = {}) {
         }
         if (name === 't' && depth === textDepth) {
           try {
-            currentValue += decodeExcelStXstring(currentTextValue);
+            currentValue += decodeExcelStXstring(currentTextValue, decodeOptions);
             assertExcelCellTextLength(currentValue);
           } catch (error) {
             finish(invalidSharedStrings('包含无效或超长的 ST_Xstring/UTF-16 文本', {
-              cause: error.message
+              cause: error.message,
+              ...(ambiguousEscapeOf(error) ? { ambiguousEscape: ambiguousEscapeOf(error) } : {})
             }));
             return;
           }
@@ -934,11 +938,12 @@ function loadToolboxSharedStrings(zip, entry, sourceFile = '', options = {}) {
       const applyFastSharedString = () => {
         let value;
         try {
-          value = decodeExcelStXstring(fastText);
+          value = decodeExcelStXstring(fastText, decodeOptions);
           assertExcelCellTextLength(value);
         } catch (error) {
           finish(invalidSharedStrings('包含无效或超长的 ST_Xstring/UTF-16 文本', {
-            cause: error.message
+            cause: error.message,
+            ...(ambiguousEscapeOf(error) ? { ambiguousEscape: ambiguousEscapeOf(error) } : {})
           }));
           return;
         }

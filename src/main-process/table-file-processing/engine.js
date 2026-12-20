@@ -33,7 +33,28 @@ const COMBO_SEPARATOR = '\u0000';
 // csv 必须是 UTF-8：遇到不是 UTF-8 的字节（如 GBK）直接报错，不把读不出的文字替换成乱码后继续处理。
 const { writeWorkbookFile } = require('./workbook-file');
 
-const READER_OPTIONS = Object.freeze({ csvRejectInvalidUtf8: true });
+const READER_OPTIONS = Object.freeze({ csvRejectInvalidUtf8: true, xlsxRejectUppercaseEscape: true });
+
+// xlsx 文字里大写的 _XHHHH_ 写法（如 AC_X0041_01）：读取库会把它解成另一个字（ACA01），Excel 自己只写小写的。
+//   无从判断原文是哪一个，两个不同的标识可能读成同一个值、分到同一组，所以读到就不处理这份文件。
+//   读取层只给出那段写法与（能确定时的）位置，这里换成给使用者看的说明。
+function describeReadError(error, fileName, suffix = '') {
+  const context = error && error.context;
+  const fragment = context && typeof context.ambiguousEscape === 'string' ? context.ambiguousEscape : '';
+  if (!fragment) return error;
+  const where = context.sheetName && Number.isInteger(context.rowIndex) && Number.isInteger(context.columnIndex)
+    ? `位置：sheet「${context.sheetName}」的单元格 ${columnLetters(context.columnIndex)}${context.rowIndex}`
+    : `可在 Excel 里按 Ctrl+F 查找「${fragment}」定位（查找时勾选「区分大小写」）`;
+  return Object.assign(new TableFileRunError(
+    `文件「${fileName}」里有文字含「${fragment}」这样的写法，软件无法确定它的原文，这份文件不处理${suffix}`,
+    [
+      where,
+      `「${fragment}」可能就是这几个字符，也可能代表另一个字；读错会把不同的值当成同一个。`,
+      '如果它就是这几个字符：请用 Excel 打开这份文件，另存为「CSV UTF-8（逗号分隔）」后导入 csv。'
+    ],
+    'TABLE_FILE_TEXT_AMBIGUOUS_ESCAPE'
+  ), { cause: error });
+}
 
 // xlsx 里写了公式却没有保存计算结果的单元格（程序生成、没经 Excel 重算过的文件）：读取层读不到值，当成空白。
 const isUncomputedFormula = (cell) => Boolean(cell) && cell.hasFormula === true && cell.cellType === 'blank';
@@ -536,7 +557,7 @@ async function runFlow({
         afterBatch,
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText
-      });
+      }).catch((readError) => { throw describeReadError(readError, activeInput.fileName, '，本次没有输出任何文件'); });
       activeInput.sheetCount = Number(summary.nonEmptySheetCount) || 0;
       activeInput.rowCount = inputRowCount - activeRowsBefore;
       activeInput = null;
@@ -670,7 +691,7 @@ async function inspectFileHeader(filePath, cancelToken = { cancelled: false }) {
     });
   } catch (error) {
     if (cancelToken.cancelled) throw cancelledError();
-    if (!found) throw error;
+    if (!found) throw describeReadError(error, path.basename(filePath));
   }
   if (!found) throw new TableFileRunError(`文件「${path.basename(filePath)}」没有可读取的可见非空工作表`);
   return { fileName: path.basename(filePath), byteSize: stat.size, headers: found.headers, sheetName: found.sheetName };
