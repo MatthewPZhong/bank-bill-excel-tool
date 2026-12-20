@@ -310,11 +310,10 @@
           return;
         }
         const replaced = prepared.replacedNames || [];
-        const added = prepared.templateNames.filter((name) => !replaced.includes(name));
         const agreed = await confirmDialog({
           title: '导入模板文件',
-          message: `文件里有 ${prepared.templateNames.length} 个模板：`,
-          detailLines: [...added.map((name) => `新增：${name}`), ...replaced.map((name) => `覆盖：${name}`)],
+          message: `文件里有 ${prepared.templateCount} 个模板：`,
+          detailLines: [...prepared.addedNames.map((name) => `新增：${name}`), ...replaced.map((name) => `覆盖：${name}`)],
           warning: replaced.length ? '同名模板的表头、映射关系与账户映射会被文件里的内容覆盖。' : '',
           confirmText: '导入'
         });

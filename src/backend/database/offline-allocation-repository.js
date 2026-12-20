@@ -210,17 +210,17 @@ function findSourceFilesBySha256(db, digests) {
   `).all(...part));
 }
 
-// 行内容键 → 已有该内容的来源文件名（excludeFileIds：本次要替换掉的文件不算）。
+// 行内容键 → 已有该内容的全部来源文件 { fileId, fileName, importedAt }（excludeFileIds：本次要替换掉的文件不算）。
 function findContentKeyOwners(db, { contentKeys, excludeFileIds = [] }) {
   const owners = new Map();
   const excluded = new Set(excludeFileIds);
   chunks([...new Set(contentKeys)]).forEach((part) => {
     db.prepare(`
-      SELECT DISTINCT r.content_key AS contentKey, r.file_id AS fileId, f.file_name AS fileName
+      SELECT DISTINCT r.content_key AS contentKey, r.file_id AS fileId, f.file_name AS fileName, f.imported_at AS importedAt
       FROM offline_allocation_rows r JOIN offline_allocation_source_files f ON f.id = r.file_id
       WHERE r.content_key IN (${placeholders(part.length)}) ORDER BY r.file_id
-    `).all(...part).forEach((row) => {
-      if (!excluded.has(row.fileId) && !owners.has(row.contentKey)) owners.set(row.contentKey, row.fileName);
+    `).all(...part).forEach(({ contentKey, ...file }) => {
+      if (!excluded.has(file.fileId)) owners.set(contentKey, [...(owners.get(contentKey) || []), file]);
     });
   });
   return owners;

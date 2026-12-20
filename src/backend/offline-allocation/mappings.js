@@ -84,16 +84,16 @@ function normalizeMappings(rawMappings) {
   return FIELDS.map((field) => normalizeMapping(byField.get(field.key), field));
 }
 
-function validateFixedValue(field, value, dateFormat) {
+function validateFixedValue(field, value, { dateFormat, currencyCodes }) {
   const label = `「${field.label}」的固定值`;
   if (!value) fail(`${label}为空，请输入或改选其他取值方式`);
   if (value.length > FIXED_VALUE_MAX_LENGTH) fail(`${label}不能超过 ${FIXED_VALUE_MAX_LENGTH} 个字`);
   if (field.kind === KIND.DATE && !parseDateText(value, { dateFormat })) fail(`${label}不是有效日期：${value}`);
-  if (field.kind === KIND.AMOUNT && !parseAmount(value).ok) fail(`${label}不是有效金额：${value}`);
+  if (field.kind === KIND.AMOUNT && !parseAmount(value, { currencyCodes }).ok) fail(`${label}不是有效金额：${value}`);
 }
 
 // 按模板表头核对每一行映射；返回生效的特征值 { id: 规则 }。
-function validateMappings(mappings, { headers, featureFilters, dateFormat }) {
+function validateMappings(mappings, { headers, featureFilters, dateFormat, currencyCodes }) {
   const headerSet = new Set(headers.filter(Boolean));
   const featureRefs = [];
   const assertColumn = (field, source) => {
@@ -118,7 +118,7 @@ function validateMappings(mappings, { headers, featureFilters, dateFormat }) {
       });
     } else if (mapping.mode === MODE.FEATURE) {
       featureRefs.push({ templateField: `「${field.label}」`, ref: mapping.sources[0] });
-    } else if (mapping.mode === MODE.FIXED) validateFixedValue(field, mapping.value, dateFormat);
+    } else if (mapping.mode === MODE.FIXED) validateFixedValue(field, mapping.value, { dateFormat, currencyCodes });
   });
   return resolveUsedFeatureFilters(featureFilters, featureRefs, { headers });
 }
@@ -172,14 +172,14 @@ function normalizeAccountMappings(rawList) {
   return list;
 }
 
-// 整份模板设置的校验：保存映射、导入模板文件、生成前都走这里。返回规整后的设置与生效的特征值。
-function validateTemplateSettings({ headers, mappings, featureFilters, rowFilter, dateFormat }) {
+// 整份模板设置的校验：保存映射、生成前都走这里。返回规整后的设置与生效的特征值。currencyCodes：固定金额里认得的币种代码。
+function validateTemplateSettings({ headers, mappings, featureFilters, rowFilter, dateFormat }, { currencyCodes } = {}) {
   const settings = {
     mappings: normalizeMappings(mappings),
     rowFilter: normalizeRowFilter(rowFilter),
     dateFormat: normalizeDateFormat(dateFormat)
   };
-  const activeFeatureFilters = validateMappings(settings.mappings, { headers, featureFilters, dateFormat: settings.dateFormat });
+  const activeFeatureFilters = validateMappings(settings.mappings, { headers, featureFilters, dateFormat: settings.dateFormat, currencyCodes });
   validateRowFilter(settings.rowFilter, headers);
   return { settings, activeFeatureFilters };
 }
@@ -207,8 +207,17 @@ function collectStaleReferences(template, headers) {
 }
 
 // 模板文件里的一份模板：只核对结构与取值方式，引用的列是否还在表头里留到保存映射、生成时核对（导出时可能就有待改的引用）。
+//   缺一整项设置时拒绝：补成空的再覆盖，会把现有模板的过滤条件、账户映射清掉。
 function normalizeImportedTemplate(raw) {
   if (!isPlainObject(raw)) fail('模板内容不完整');
+  const missing = [
+    ['映射关系', Array.isArray(raw.mappings) && FIELDS.every((field) => raw.mappings.some((mapping) => isPlainObject(mapping) && mapping.field === field.key))],
+    ['特征值', Array.isArray(raw.featureFilters)],
+    ['账户映射', Array.isArray(raw.accountMappings)],
+    ['过滤账单', isPlainObject(raw.rowFilter) && typeof raw.rowFilter.enabled === 'boolean' && Array.isArray(raw.rowFilter.rules)],
+    ['日期格式', DATE_FORMATS.includes(raw.dateFormat)]
+  ].filter(([, complete]) => !complete).map(([label]) => `「${label}」`);
+  if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板文件】`);
   const headers = normalizeHeaders(raw.headers);
   return {
     name: normalizeTemplateName(raw.name),

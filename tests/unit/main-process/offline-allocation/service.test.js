@@ -157,7 +157,7 @@ test('同内容再次导入：先告知要替换哪份，确认后只留最新�
   });
   context.clock.value = new Date(2026, 11, 19, 8, 0, 0);
   const prepared = await context.service.prepareImport({ filePaths: [copy] });
-  assert.deepEqual(prepared.replacing, [{ fileName: 'scb.xlsx', importedAt: '2026-12-18 09:30:00', rowCount: 2 }]);
+  assert.deepEqual(prepared.replacing, [{ fileName: 'scb.xlsx', importedAt: '2026-12-18 09:30:00', rowCount: 2, newRowCount: 2 }]);
   const committed = await context.service.commitImport({ importToken: prepared.importToken });
   assert.equal(committed.replacedRowCount, 2);
   const { total, rows } = context.service.listRows({});
@@ -172,7 +172,7 @@ test('不同文件生成完全相同的行：照常生成并提示行数；同�
   await importFiles(context, [context.file('a.xlsx', SCB_ROWS)]);
   const overlap = context.file('b.xlsx', [SCB_HEADERS, SCB_ROWS[1], ['18/12/2026', '000999', '1', '2', '5', 'USD', '']]);
   const { prepared } = await importFiles(context, [overlap]);
-  assert.deepEqual(prepared.files[0].notices, ['有 1 行与「a.xlsx」生成的调拨单完全相同，请核对是否重复']);
+  assert.deepEqual(prepared.files[0].notices, ['有 1 行与「a.xlsx」（2026-12-18 09:30:00 导入）生成的调拨单完全相同，请核对是否重复']);
   assert.equal(context.service.listRows({}).total, 4);
 
   const twin = path.join(context.directory, 'twin.xlsx');
@@ -221,6 +221,185 @@ test('数据管理：按日期与文字查询；查看、另存为给回原文�
   assert.deepEqual([deleted.rowCount, deleted.state.rowCount, deleted.state.lastBatch], [2, 0, null]);
   assert.deepEqual(context.list('source-files'), []);
   assert.equal(context.service.resolveResultExport().status, 'failed');
+});
+
+test('同一行与多份旧账单重复时列出全部来源；开始读新文件后，上一次没确认的那份不能再提交', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const bill = (name, amount) => context.file(name, [SCB_HEADERS, ['18/12/2026', '1', '1', '2', amount, 'USD', '']]);
+  await importFiles(context, [bill('a.xlsx', 5)]);
+  await importFiles(context, [bill('b.xlsx', '5.00')]);
+  const third = await context.service.prepareImport({ filePaths: [bill('c.xlsx', '5.0')] });
+  assert.deepEqual(third.files[0].notices, ['a.xlsx', 'b.xlsx'].map((name) => `有 1 行与「${name}」（2026-12-18 09:30:00 导入）生成的调拨单完全相同，请核对是否重复`));
+  assert.equal((await context.service.prepareImport({ filePaths: [bill('bad.xlsx', 'x')] })).status, 'failed');
+  assert.equal((await context.service.commitImport({ importToken: third.importToken })).code, 'expired');
+  assert.deepEqual(context.list('staging'), []);
+});
+
+test('同名但内容不同的旧账单各列一条；同批两份互相重复也提示', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const bill = (name, amount) => context.file(name, [SCB_HEADERS, ['18/12/2026', '1', '1', '2', amount, 'USD', '']]);
+  await importFiles(context, [bill('report.xlsx', 5)]);
+  context.clock.value = new Date(2026, 11, 18, 10, 0, 0);
+  await importFiles(context, [bill('report.xlsx', '5.00')]);
+  const { files } = await context.service.prepareImport({ filePaths: [bill('report.xlsx', '5.0'), bill('c.xlsx', '5.000')] });
+  const line = (name) => `有 1 行与「report.xlsx」${name}生成的调拨单完全相同，请核对是否重复`;
+  const saved = [line('（2026-12-18 09:30:00 导入）'), line('（2026-12-18 10:00:00 导入）')];
+  assert.deepEqual(files.map((file) => file.notices), [saved, [...saved, line('')]]);
+});
+
+test('先开始、后读完的预检不能顶替新的选择；选的文件数超限时，上一次没确认的那份也作废', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const good = context.file('good.xlsx', SCB_ROWS);
+  const bad = context.file('bad.xlsx', [SCB_HEADERS, ['18/12/2026', '1', '1', '2', 'x', 'USD', '']]);
+  const [early, late] = await Promise.all([context.service.prepareImport({ filePaths: [good] }), context.service.prepareImport({ filePaths: [bad] })]);
+  assert.deepEqual([early.code, late.status], ['expired', 'failed']);
+  const prepared = await context.service.prepareImport({ filePaths: [good] });
+  assert.match((await context.service.prepareImport({ filePaths: Array(101).fill(good) })).message, /最多导入 100 个文件/);
+  assert.equal((await context.service.commitImport({ importToken: prepared.importToken })).code, 'expired');
+  assert.deepEqual(context.list('source-files'), []);
+});
+
+test('改了过滤条件后重新导入：确认前就告知这次的行数，包括变成 0 行', async (t) => {
+  const context = setup(t);
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const original = context.file('a.xlsx', SCB_ROWS);
+  await importFiles(context, [original]);
+  const rowFilter = { enabled: true, rules: [{ seq: 1, conditions: [{ field: 'Narrative', op: '等于', value: 'IN' }] }] };
+  context.service.saveMappings({ templateId, mappings: SCB_MAPPINGS, rowFilter, dateFormat: 'auto' });
+  const other = context.file('b.xlsx', [SCB_HEADERS, ['18/12/2026', '9', '1', '2', '5', 'USD', 'IN']]);
+  const { replacing } = await context.service.prepareImport({ filePaths: [original, other] });
+  assert.deepEqual(replacing.map(({ fileName, rowCount, newRowCount }) => [fileName, rowCount, newRowCount]), [['a.xlsx', 2, 0]]);
+});
+
+test('固定金额可以带币种代码，写出的是数字；认不出的照旧不能保存', async (t) => {
+  const context = setup(t);
+  const amount = (value) => SCB_MAPPINGS.map((mapping) => (mapping.field === 'payment_amount' ? { ...mapping, mode: 'fixed', sources: [], value } : mapping));
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, amount('USD 100'));
+  await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  const index = OUTPUT_HEADERS.indexOf('付款金额');
+  assert.deepEqual(context.store.listRowsForExport({}).map((row) => (row.values || row)[index]), ['100', '100']);
+  const rejected = context.service.saveMappings({ templateId, mappings: amount('FEE 100'), rowFilter: {}, dateFormat: 'auto' });
+  assert.match(rejected.message, /「付款金额」的固定值不是有效金额：FEE 100/);
+});
+
+test('问题很多时明细有上限，总数照实写', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS.filter((mapping) => mapping.field !== 'receipt_amount'));
+  const rows = Array.from({ length: 120 }, (_unused, index) => ['18/12/2026', String(index), '1', '2', 'invalid', 'USD', '']);
+  const result = await context.service.prepareImport({ filePaths: [context.file('bad.xlsx', [SCB_HEADERS, ...rows])] });
+  assert.equal(result.detailLines.filter((line) => line.includes('不是有效金额')).length, 50);
+  assert.ok(result.detailLines.includes('……共 120 处，这里列出前 50 处'));
+  assert.ok(context.logs.some((entry) => (entry.details || []).includes('问题数：120')));
+});
+
+test('其余字段都用固定值的模板可以生成', async (t) => {
+  const context = setup(t);
+  const fixed = (field, value) => ({ field, mode: 'fixed', sources: [], value });
+  createTemplate(context, 'SCB SG', SCB_ROWS, [
+    PAYMENT, fixed('trade_time', '2026-12-18'), fixed('payer_account', '001'), fixed('payee_account', '002'), fixed('payment_amount', '5'),
+    fixed('payment_currency', 'USD'), fixed('receipt_amount', '5'), fixed('receipt_currency', 'USD')
+  ]);
+  const { committed } = await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  assert.equal(committed.rowCount, 2);
+});
+
+test('预检之后暂存的账单被改过：拒绝保存，之前导入的原件与调拨单不变', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const original = context.file('scb.xlsx', SCB_ROWS);
+  await importFiles(context, [original]);
+  const prepared = await context.service.prepareImport({ filePaths: [original] });
+  const root = path.join(context.directory, 'userData', 'offline-allocation');
+  fs.appendFileSync(path.join(root, 'staging', context.list('staging')[0]), 'x');
+  assert.equal((await context.service.commitImport({ importToken: prepared.importToken })).status, 'failed');
+  assert.deepEqual(fs.readFileSync(path.join(root, 'source-files', context.list('source-files')[0])), fs.readFileSync(original));
+  assert.equal(context.service.listRows({}).total, 2);
+});
+
+test('核对之后暂存的账单才被改：存进去的仍是核对过的内容，之前的原件不被换掉', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const original = context.file('a.xlsx', SCB_ROWS);
+  const other = context.file('b.xlsx', [SCB_HEADERS, ['18/12/2026', '9', '1', '2', '7', 'USD', '']]);
+  await importFiles(context, [original]);
+  const prepared = await context.service.prepareImport({ filePaths: [original, other] });
+  const staging = path.join(context.directory, 'userData', 'offline-allocation', 'staging');
+  const firstStaged = context.list('staging').find((name) => fs.readFileSync(path.join(staging, name)).equals(fs.readFileSync(original)));
+  const { open } = fs.promises;
+  t.mock.method(fs.promises, 'open', (target, ...rest) => {
+    // 开始核对第二份时，第一份的暂存文件被换掉。
+    if (path.dirname(String(target)) === staging && path.basename(String(target)) !== firstStaged) fs.writeFileSync(path.join(staging, firstStaged), 'changed');
+    return open(target, ...rest);
+  });
+  context.db.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON offline_allocation_rows BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  const failedCommit = await context.service.commitImport({ importToken: prepared.importToken });
+  t.mock.restoreAll();
+  assert.equal(failedCommit.status, 'failed');
+  const { files: [file] } = context.service.listSourceFiles({});
+  const target = path.join(context.directory, 'saved.xlsx');
+  assert.equal((await context.service.saveSourceFile({ fileId: file.id, targetPath: target })).status, 'success');
+  assert.deepEqual(fs.readFileSync(target), fs.readFileSync(original));
+  assert.equal(context.list('source-files').length, 1);
+});
+
+test('删除原始账单：别的遗留文件清不掉，不说成这一份还在', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  const leftover = path.join(context.directory, 'userData', 'offline-allocation', 'source-files', `${'0'.repeat(64)}.xlsx`);
+  fs.writeFileSync(leftover, 'x');
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (target, options) => (
+    target === leftover ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : rm(target, options)
+  ));
+  const { files: [file], revision } = context.service.listSourceFiles({});
+  const deleted = await context.service.deleteSourceFile({ fileId: file.id, revision });
+  assert.deepEqual([deleted.status, deleted.fileRemains, context.list('source-files').length], ['success', false, 1]);
+});
+
+test('删除原始账单时文件被占用：记录照删，说明文件还在', async (t) => {
+  const context = setup(t);
+  createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  const { files: [file], revision } = context.service.listSourceFiles({});
+  const { rm } = fs.promises;
+  t.mock.method(fs.promises, 'rm', (target, options) => (
+    String(target).includes('source-files') ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : rm(target, options)
+  ));
+  const deleted = await context.service.deleteSourceFile({ fileId: file.id, revision });
+  assert.deepEqual([deleted.status, deleted.fileRemains, deleted.state.rowCount], ['success', true, 0]);
+  assert.equal(context.list('source-files').length, 1);
+});
+
+test('请求缺少列表、编号或修订号时拒绝，不当成清空或删除', async (t) => {
+  const context = setup(t);
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  context.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '1', officeAccount: 'A' }] });
+  await importFiles(context, [context.file('scb.xlsx', SCB_ROWS)]);
+  const before = context.service.listTemplates().templates[0];
+  assert.equal(context.service.saveAccountMappings({ templateId }).status, 'failed');
+  assert.equal(context.service.saveMappings({ templateId }).status, 'failed');
+  assert.equal(context.service.saveFeatureFilters({ templateId }).status, 'failed');
+  assert.equal(context.service.deleteTemplate({ templateId: true }).status, 'failed');
+  const { revision, files: [file] } = context.service.listSourceFiles({});
+  for (const payload of [{ fileId: true, revision }, { fileId: file.id }]) {
+    assert.equal((await context.service.deleteSourceFile(payload)).status, 'failed');
+  }
+  assert.deepEqual(context.service.listTemplates().templates[0], before);
+  assert.equal(context.service.listRows({}).total, 2);
+});
+
+test('更新表头：预览之后映射变过，提交被拒绝', (t) => {
+  const context = setup(t);
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const changed = [...SCB_HEADERS.slice(0, 4), 'Net Amount', ...SCB_HEADERS.slice(5)];
+  const preview = context.service.prepareTemplateUpdate({ templateId, filePath: context.file('new.xlsx', [changed]) });
+  context.service.saveMappings({ templateId, mappings: SCB_MAPPINGS.slice(0, 6), rowFilter: {}, dateFormat: 'auto' });
+  assert.equal(context.service.commitTemplateUpdate({ importToken: preview.importToken }).code, 'state-changed');
+  assert.deepEqual(context.service.listTemplates().templates[0].headers, SCB_HEADERS);
 });
 
 test('软件里存的账单被改过：不当成原件给出', async (t) => {
@@ -276,11 +455,28 @@ test('模板文件：导出再导入还原全部设置；网银模板文件与�
 
   const target = setup(t);
   const first = await target.service.prepareTemplateFileImport({ filePath: bundlePath });
-  assert.deepEqual([first.templateNames, first.replacedNames], [['SCB SG'], []]);
+  assert.deepEqual([first.templateCount, first.addedNames, first.replacedNames], [1, ['SCB SG'], []]);
   const [imported] = target.service.commitTemplateFileImport({ importToken: first.importToken }).templates;
   const [exported] = source.service.listTemplates().templates;
   assert.deepEqual({ ...imported, id: 0, updatedAt: '' }, { ...exported, id: 0, updatedAt: '' });
   assert.deepEqual((await target.service.prepareTemplateFileImport({ filePath: bundlePath })).replacedNames, ['SCB SG']);
+
+  // 缺了整项设置的文件不能拿来覆盖：补成空的会清掉现有的过滤、账户映射。
+  for (const key of ['mappings', 'featureFilters', 'rowFilter', 'dateFormat', 'accountMappings']) {
+    const partial = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
+    delete partial.allocationTemplates[0][key];
+    const partialPath = path.join(target.directory, 'partial.json');
+    fs.writeFileSync(partialPath, JSON.stringify(partial));
+    assert.match((await target.service.prepareTemplateFileImport({ filePath: partialPath })).message, /缺少「.+」设置或内容不完整/, key);
+  }
+
+  // 名称不分大小写：只算一次覆盖，不同时列成新增。
+  const renamed = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
+  renamed.allocationTemplates[0].name = 'scb sg';
+  const renamedPath = path.join(target.directory, 'renamed.json');
+  fs.writeFileSync(renamedPath, JSON.stringify(renamed));
+  const overwrite = await target.service.prepareTemplateFileImport({ filePath: renamedPath });
+  assert.deepEqual([overwrite.addedNames, overwrite.replacedNames], [[], ['SCB SG']]);
 
   const write = (content) => { const filePath = path.join(target.directory, 'x.json'); fs.writeFileSync(filePath, content); return filePath; };
   const message = async (content) => (await target.service.prepareTemplateFileImport({ filePath: write(content) })).message;

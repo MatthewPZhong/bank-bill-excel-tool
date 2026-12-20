@@ -48,13 +48,13 @@ function readSourcePreview(filePath, { maxRows = PREVIEW_MAX_ROWS, maxColumns = 
 }
 
 // 生成调拨单只读第一个工作表（同网银账单）。其余工作表有内容时返回 { readSheet, names }，没有则返回 null。
-//   整表读取、不限行数：限了行数时，内容从更靠后的行才开始的工作表会读成空的。
+//   整表读取、不限行数：限了行数时，内容从更靠后的行才开始的工作表会读成空的。sheetStubs：没有计算结果的公式也算内容。
 function listUnreadSheets(filePath, sheetNames) {
   if (!Array.isArray(sheetNames) || sheetNames.length < 2) return null;
   const [readSheet, ...others] = sheetNames;
-  const workbook = XLSX.readFile(filePath, { sheets: others, cellDates: false });
+  const workbook = XLSX.readFile(filePath, { sheets: others, cellDates: false, sheetStubs: true });
   const names = others.filter((name) => Object.entries(workbook.Sheets[name] || {})
-    .some(([address, cell]) => !address.startsWith('!') && normalizeCell(cell.v) !== ''));
+    .some(([address, cell]) => !address.startsWith('!') && (cell.f !== undefined || normalizeCell(cell.v) !== '')));
   return names.length ? { readSheet, names } : null;
 }
 

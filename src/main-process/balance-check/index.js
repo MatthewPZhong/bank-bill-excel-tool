@@ -25,6 +25,7 @@ const {
 const {
   FileValidationError, isWorksheetWritableText, normalizeCell, parseDateValue, worksheetCellTextLength
 } = require('../../backend/file-service');
+const { isStandaloneSummaryLabel } = require('../../backend/file-service/common');
 
 const BALANCE_CHECK_STATUS = Object.freeze({
   matched: '一致',
@@ -910,14 +911,6 @@ function buildBalanceCheckSheetRows(results) {
     ].map(capCellText));
   });
   return rows;
-}
-
-// 读取在第一列含汇总标签（总收入笔数等，按包含判断）的行处停止。余额校验只认单独的汇总标签：标签后最多跟冒号与一个数字
-//   （「总收入笔数：3」「总支出金额 1,200.50」）；「本月总收入金额调整」这类备注里带标签的行可能是一条完整的余额，
-//   不按汇总行略过（release/v3.2.24 Codex 审查第 1 轮 P1：表尾的这类行被静默跳过、漏校验漏补）
-const STANDALONE_SUMMARY_LABEL_PATTERN = /^(?:总收入笔数|总收入金额|总支出笔数|总支出金额)\s*[:：]?\s*(?:[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)?$/;
-function isStandaloneSummaryLabel(text) {
-  return STANDALONE_SUMMARY_LABEL_PATTERN.test(normalizeCell(text));
 }
 
 // 导入内容的指纹：【开始运行】前按当前的模板、账户映射和文件重新读取一遍，与导入时不同即要求重新导入。

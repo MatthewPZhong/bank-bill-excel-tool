@@ -10,6 +10,8 @@
 |---|---|---|
 | 定义 | `src/backend/offline-allocation/definitions.js` | 20 列、列分类、固定选项、取值方式、模板文件标识 |
 | 取值 | `src/backend/offline-allocation/values.js` | 日期、金额规整（十进制文本，不经浮点运算） |
+| 单元格 | `src/backend/offline-allocation/source-cell.js` | 读取值与读取器的逐格标记 → 取值状态（数值、显示文本、读不出、账号无法确认），过滤与映射共用 |
+| 版面 | `src/backend/offline-allocation/header-layout.js` | 账单里有没有另一段与模板不同的表头、有没有没读取的内容、csv 有没有多出来的列 |
 | 设置校验 | `src/backend/offline-allocation/mappings.js` | 映射、特征值、过滤规则、账户映射的规整与校验；保存、导入模板文件、生成前共用 |
 | 生成 | `src/backend/offline-allocation/row-builder.js` | 一份账单 → 调拨单行、阻断问题、提示；不落库不写文件 |
 | 仓储 | `src/backend/database/offline-allocation-repository.js` | 六张表与修订号 |
@@ -23,7 +25,7 @@
 
 | 表 | 内容 |
 |---|---|
-| `offline_allocation_state` | 单行，`revision`。模板、映射、数据的每次写入都加 1；写入方带着读取时的修订号，不一致报 `state-changed` |
+| `offline_allocation_state` | 单行，`revision`。模板、映射、数据的每次写入都加 1；账单提交、模板文件导入、模板【更新】、删除原始账单带着预检（读取）时的修订号，不一致报 `state-changed`；改名、保存映射等直接写入，只有一个窗口，靠弹窗互斥 |
 | `offline_allocation_templates` | 名称（不分大小写唯一）、表头、表头标识（唯一）、特征值、过滤规则、日期格式 |
 | `offline_allocation_mappings` | 每个模板每个字段一行：取值方式、来源（JSON）、固定值 |
 | `offline_allocation_account_mappings` | 每个模板的「网银账单账户号 → 中台账户号」 |
@@ -41,7 +43,19 @@
 3. 逐行取值；有阻断问题整批失败，列出文件、行号、列名、原因（明细有上限，总数照实写）。
 4. 与库里比对：相同 SHA-256 → 需要确认替换；相同行内容键（20 列完全一致，含同批文件之间）→ 只提示。
 5. 返回 `importToken`。没有要替换的由界面直接提交，有则先弹确认。
-6. 提交：核对修订号 → 暂存文件改名入 `source-files/` → 一个事务写库（先删被替换文件的行）→ 清理无引用文件。取消、过期（30 分钟）、首次使用时清理暂存。
+6. 提交：核对修订号 → 逐个核对暂存文件并把核对过的内容存入 `source-files/` → 一个事务写库（先删被替换文件的行）→ 清理无引用文件。取消、过期（30 分钟）、首次使用时清理暂存。
+
+读取用余额校验同一套核对信息（`readers.js`）：`keepCellMarkedRows` 保留只有错误值的行，并给出有单元格读不出的表头（`suspectHeaderRowNumbers`）；`includeHeaderRows` 给出整行表头查重名；`onWorkbookRows` 给出整张表的行，用来找另一段表头、核对 csv 列数。
+
+找另一段表头不用读取器的 `headerLayoutRowNumbers`：它按「出现两个以上模板列名」判断，是给余额校验定的，用在这里既漏（列名全换）又误拦（类型 Debit、说明 Fee 的交易行）。改看映射到日期、金额的列里写的是不是认不出的文字；行数组从工作表有内容的第一列起算，列下标按它折算，不是从 A 列起算。`isStandaloneSummaryLabel` 从余额校验移到 `file-service/common.js` 共用，判断不变。
+
+入库前再核对一次 SHA-256，存进去的就是核对过的那份内容，暂存文件之后再被改也不影响已有原件。重新选文件时，上一次没确认的预检随即作废；更早开始、更晚读完的预检按已过期返回。
+
+读取器把有公式的格统一标成 `unknownFormula`，计算结果是错误值的与没有计算结果的分不开。`readers.js` `markFormulaErrorCells` 给前者另附 `formulaError`（只在 `includeTextSourceMarks` 时），原有标记不变，余额校验、网银账单不看这一项。
+
+读取器不提供「这一格是不是公式」，所以金额的浮点尾差按固定的小数位数判断（`values.js` `NUMBER_TAILS`），不区分公式与数值。文件原文与读到的数值按 `losesDigits` 逐位比较。
+
+csv 的列数按文件里实际的列数算（`inspectCsvColumns`）。扩展名是 .xls 的逗号分隔文本由 SheetJS 补成一样宽，列数不可用，直接拒绝（`isCommaSeparatedText`，分隔符的判断与 SheetJS 相同）。
 
 只读第一个工作表；工作簿有多个工作表时再读一次其余各表，有内容的列进提示（`source-preview.js` `listUnreadSheets`）。日期按列记录「只能按相反先后读」与「两种都读得通」的行，两者同时出现才提示（`values.js` `dateOrderOf`）。
 

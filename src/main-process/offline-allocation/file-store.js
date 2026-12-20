@@ -1,7 +1,7 @@
 'use strict';
 
 // 线下调拨单制作：原始账单文件的存放与写出。
-//   正文在 {userData}/offline-allocation/source-files/<sha256>.<扩展名>；导入中的文件先放同级 staging/，确认后改名进来。
+//   正文在 {userData}/offline-allocation/source-files/<sha256>.<扩展名>；导入中的文件先放同级 staging/，确认后核对摘要再存进来。
 //   只删本目录内本模块命名的文件；调用方负责把写、删排成队（见 service 的 serialize）。
 
 const crypto = require('node:crypto');
@@ -85,9 +85,9 @@ function createFileStore({ userDataRoot, maxFileBytes = MAX_FILE_BYTES, writeSto
     await Promise.all(stagedFiles.map((file) => fs.promises.rm(file.stagedPath, { force: true }).catch(() => {})));
   }
 
+  // 存进去的是刚核对过摘要的那份内容，不是再去改名暂存文件：核对之后暂存文件被改，也不会顶着原来的摘要覆盖之前导入的原件。
   async function adopt(stagedFiles) {
-    await fs.promises.mkdir(sourceRoot, { recursive: true });
-    for (const file of stagedFiles) await fs.promises.rename(file.stagedPath, storedPathOf(file));
+    for (const file of stagedFiles) writeStoredFile(storedPathOf(file), await readExactly(file.stagedPath, file));
   }
 
   async function removeUnlisted(directory, pattern, keep) {
@@ -98,9 +98,13 @@ function createFileStore({ userDataRoot, maxFileBytes = MAX_FILE_BYTES, writeSto
       if (error && error.code === 'ENOENT') return;
       throw error;
     }
+    // 一个文件删不掉（被占用等）不影响清理其余的，最后一并报出。
+    let failure = null;
     for (const name of names) {
-      if (pattern.test(name) && !keep.has(name)) await fs.promises.rm(path.join(directory, name), { force: true });
+      if (!pattern.test(name) || keep.has(name)) continue;
+      await fs.promises.rm(path.join(directory, name), { force: true }).catch((error) => { failure ||= error; });
     }
+    if (failure) throw failure;
   }
 
   // 删掉主库里已经没有记录的账单文件。
@@ -108,19 +112,23 @@ function createFileStore({ userDataRoot, maxFileBytes = MAX_FILE_BYTES, writeSto
   // 上次退出时没有走完的导入留下的暂存文件。
   const sweepStaging = () => removeUnlisted(stagingRoot, STAGED_FILE_PATTERN, new Set());
 
-  // 取回原文件；与导入时不一致（被改过或缺失）时报错，不把改过的文件当原件给出。
-  async function readStored(file) {
-    const bytes = await readFileWithCap(storedPathOf(file), maxFileBytes);
+  async function readExactly(filePath, file) {
+    const bytes = await readFileWithCap(filePath, maxFileBytes);
     if (bytes.length !== file.sizeBytes || sha256Of(bytes) !== file.sha256) {
       throw Object.assign(new Error('文件与导入时不一致'), { code: FILE_CHANGED_CODE });
     }
     return bytes;
   }
 
+  // 取回原文件；与导入时不一致（被改过或缺失）时报错，不把改过的文件当原件给出。
+  const readStored = (file) => readExactly(storedPathOf(file), file);
+
+  const hasStored = (file) => fs.existsSync(storedPathOf(file));
+
   const ownsPath = (targetPath) => !path.relative(root, path.resolve(targetPath)).startsWith('..')
     && !path.isAbsolute(path.relative(root, path.resolve(targetPath)));
 
-  return Object.freeze({ adopt, discard, ownsPath, readStored, stage, storedPathOf, sweepStaging, sweepStored });
+  return Object.freeze({ adopt, discard, hasStored, ownsPath, readStored, stage, storedPathOf, sweepStaging, sweepStored });
 }
 
 module.exports = {

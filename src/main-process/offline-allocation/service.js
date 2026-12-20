@@ -18,6 +18,7 @@ const {
 } = require('../../backend/offline-allocation/mappings');
 const { buildAllocationRows } = require('../../backend/offline-allocation/row-builder');
 const { PREVIEW_MAX_ROWS, readSourcePreview } = require('../../backend/offline-allocation/source-preview');
+const { currencyCodesOf } = require('../../backend/offline-allocation/values');
 const {
   FILE_CHANGED_CODE, FILE_TOO_LARGE_CODE, SUPPORTED_EXTENSIONS, createFileStore, extensionOf, readFileWithCap, writeTarget
 } = require('./file-store');
@@ -57,16 +58,21 @@ const NOTICE_TEXT = Object.freeze({
   zero: (label) => `${quote(label)}为 0`,
   negative: (label) => `${quote(label)}为负数`,
   'currency-unknown': (label) => `${quote(label)}认不出币种，保留账单原文`,
+  'account-format': (label) => `${quote(label)}是数值，账单里显示的账号可能带前导零或分段，请核对`,
   'account-unmapped': (label) => `${quote(label)}不在账户映射里，保留账单原值`,
   'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
   'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
+  'blank-formula-row': () => '整行只有没有计算结果的公式，没有生成',
+  'amount-split': () => '金额后面紧跟着三位数字的一列，可能是千分位逗号没有加引号、金额被拆成两列，后面的列也会错位（含可能因此被过滤掉的行）',
+  'date-eight-digits': (label) => `${quote(label)}是八位数字日期，按日在前读，不受「存在特殊日期格式」影响，请核对`,
   'date-order': (label) => `${quote(label)}同一列里日、月先后不一致，日期可能读反，请核对模板的「存在特殊日期格式」`
 });
 
+const rowsText = (rowNumbers, count) => `${count} 行（第 ${rowNumbers.join('、')}${count > rowNumbers.length ? ' …' : ''} 行）`;
+
 function noticeLine(notice) {
-  const rows = notice.rowNumbers.join('、');
   const samples = notice.samples.length ? `：${notice.samples.join('、')}` : '';
-  return `${NOTICE_TEXT[notice.kind](notice.label)}，${notice.count} 行（第 ${rows}${notice.count > notice.rowNumbers.length ? ' …' : ''} 行）${samples}`;
+  return `${NOTICE_TEXT[notice.kind](notice.label)}，${rowsText(notice.rowNumbers, notice.count)}${samples}`;
 }
 
 function fileNoticeLines(built) {
@@ -77,10 +83,19 @@ function fileNoticeLines(built) {
   }
   if (!built.rows.length) lines.push(built.sourceRowCount ? '账单的行全部被过滤掉，没有生成调拨单' : '账单没有数据行，没有生成调拨单');
   lines.push(...built.notices.map(noticeLine));
-  if (built.repeatedColumns.length) lines.push(`账单里有重名的列，取第一列：${built.repeatedColumns.map(quote).join('')}`);
-  if (built.unreadRowCount) lines.push(`汇总行之后还有 ${built.unreadRowCount} 行没有读取，请核对`);
+  if (built.repeatedColumns.length) {
+    lines.push(`账单里有重名的列，请核对取的是不是要用的那一列：${built.repeatedColumns.map(({ name, column }) => `${quote(name)}取第 ${column} 列`).join('、')}`);
+  }
+  if (built.unreadRowNumbers.length) {
+    const count = built.unreadRowNumbers.length;
+    lines.push(`有内容但没有读取的有 ${rowsText(built.unreadRowNumbers.slice(0, 5), count)}：在表头之前、汇总行（总收入笔数等）之后，或模板的列、工作表声明的范围之外，请核对`);
+  }
+  if (built.trailingColumns) lines.push(`csv 每行末尾都比表头多 ${built.trailingColumns} 个空列，按多余的逗号处理，请核对各列有没有错位`);
   return lines;
 }
+
+const isPositiveInteger = (value) => Number.isInteger(value) && value > 0;
+const invalidRequest = () => new FileValidationError('FILE_READ', '请求内容不完整，请返回后重新打开');
 
 // 一次只保留一份待确认的预检：新的预检、提交、取消或到期都会释放旧的那份。
 function createPendingSlot({ ttlMs, onRelease = () => {} }) {
@@ -93,6 +108,7 @@ function createPendingSlot({ ttlMs, onRelease = () => {} }) {
     onRelease(payload);
   };
   return {
+    release,
     put(payload) {
       release();
       const token = crypto.randomUUID();
@@ -132,6 +148,8 @@ function createOfflineAllocationService({
   let swept = null;
   // 本次打开软件后最近一次导入的批次，【导出文件】只导它。
   let lastBatchId = '';
+  // 最近一次开始的账单预检；更早开始、更晚读完的结果不再作数。
+  let importSequence = 0;
 
   function serialize(task) {
     const run = queue.then(task, task);
@@ -146,6 +164,7 @@ function createOfflineAllocationService({
   });
   const pendingTemplate = createPendingSlot({ ttlMs: pendingTtlMs });
 
+  // 没清掉的（被占用等）下次打开软件首次使用时再清。
   const sweepStored = () => fileStore.sweepStored(store.listStoredFileNames()).catch((error) => warn('清理原始账单文件失败', error));
 
   function sweepOnce() {
@@ -185,7 +204,7 @@ function createOfflineAllocationService({
   const templateList = () => ({ status: 'success', fields: FIELDS, templates: store.listTemplates().map(templateView) });
 
   const requireTemplate = (templateId) => {
-    const template = store.getTemplate(Number(templateId) || 0);
+    const template = isPositiveInteger(templateId) ? store.getTemplate(templateId) : null;
     if (!template) throw new FileValidationError('FILE_READ', '模板已不存在，请返回后重新打开');
     return template;
   };
@@ -261,7 +280,7 @@ function createOfflineAllocationService({
       const after = source.headers.filter(Boolean);
       return {
         status: 'success',
-        importToken: pendingTemplate.put({ kind: 'update', templateId: template.id, ...source }),
+        importToken: pendingTemplate.put({ kind: 'update', templateId: template.id, revision: store.getRevision(), ...source }),
         templateName: template.name,
         fileName: source.fileName,
         identical: source.headersKey === template.headersKey,
@@ -281,7 +300,8 @@ function createOfflineAllocationService({
       store.updateTemplate({
         templateId: pending.templateId,
         changes: { headers: pending.headers, headersKey: pending.headersKey },
-        updatedAt: localDateTime(now())
+        updatedAt: localDateTime(now()),
+        expectedRevision: pending.revision
       });
       return { templateId: pending.templateId };
     });
@@ -306,13 +326,21 @@ function createOfflineAllocationService({
     return {};
   });
 
+  // 整表保存的列表缺失时拒绝：不当成「全部清空」。
+  const requireList = (value) => {
+    if (!Array.isArray(value)) throw invalidRequest();
+    return value;
+  };
+
   const saveMappings = ({ templateId, mappings, rowFilter, dateFormat } = {}) => updateTemplate('保存映射', templateId, (template) => (
-    validateTemplateSettings({ headers: template.headers, featureFilters: template.featureFilters, mappings, rowFilter, dateFormat }).settings
+    validateTemplateSettings({
+      headers: template.headers, featureFilters: template.featureFilters, mappings: requireList(mappings), rowFilter, dateFormat
+    }, { currencyCodes: currencyCodesOf(loadCurrencyMappings()) }).settings
   ));
 
   const saveFeatureFilters = ({ templateId, featureFilters } = {}) => {
     const result = updateTemplate('保存特征值', templateId, (template) => ({
-      featureFilters: normalizeFeatureFilters(featureFilters, {
+      featureFilters: normalizeFeatureFilters(requireList(featureFilters), {
         headers: template.headers, saved: template.featureFilters, mappings: template.mappings
       })
     }));
@@ -322,7 +350,7 @@ function createOfflineAllocationService({
   };
 
   const saveAccountMappings = ({ templateId, accountMappings } = {}) => updateTemplate('保存账户映射', templateId, () => (
-    { accountMappings: normalizeAccountMappings(accountMappings) }
+    { accountMappings: normalizeAccountMappings(requireList(accountMappings)) }
   ));
 
   // ---------- 模板文件 ----------
@@ -392,7 +420,8 @@ function createOfflineAllocationService({
       return {
         status: 'success',
         importToken: pendingTemplate.put({ kind: 'file', templates, replaceIds: replaced.map((item) => item.id), revision: store.getRevision() }),
-        templateNames: templates.map((template) => template.name),
+        templateCount: templates.length,
+        addedNames: templates.filter((template) => !replaced.some((item) => nameOf(item) === nameOf(template))).map((template) => template.name),
         replacedNames: replaced.map((template) => template.name)
       };
     } catch (error) {
@@ -441,13 +470,13 @@ function createOfflineAllocationService({
     return { staged, problems };
   }
 
-  // 识别模板 → 取值。返回 { template, built } 或 { lines }（该文件的阻断问题）。
+  // 识别模板 → 取值。返回 { template, built } 或 { lines, problemCount }（该文件的阻断问题；明细有上限，数量照实给）。
   function buildFile(file, templates, currencyMappings) {
     const matched = matchTemplates(file.stagedPath, templates);
     if (!matched.length) return { lines: ['没有匹配的模板，请先用这份账单【导入模板】并设置映射'] };
     if (matched.length > 1) return { lines: [`同时匹配了多个模板：${matched.map((template) => quote(template.name)).join('')}，请删除或更新多余的模板`] };
     const [template] = matched;
-    if (!template.mappings.some((mapping) => ![MODE.NONE, MODE.OPTION, MODE.FIXED].includes(mapping.mode))) {
+    if (!template.mappings.some((mapping) => ![MODE.NONE, MODE.OPTION].includes(mapping.mode))) {
       return { lines: [`模板${quote(template.name)}还没有设置映射，请先在【模板管理】里点【修改】设置`] };
     }
     const built = buildAllocationRows({
@@ -455,8 +484,7 @@ function createOfflineAllocationService({
     });
     if (built.problemCount) {
       const lines = built.problems.map((problem) => `第 ${problem.rowNumber} 行${quote(problem.label)}${problem.reason}`);
-      if (built.problemCount > lines.length) lines.push(`……共 ${built.problemCount} 处`);
-      return { lines, hasRowProblems: true };
+      return { lines, problemCount: built.problemCount, hasRowProblems: true };
     }
     return { template, built };
   }
@@ -466,19 +494,23 @@ function createOfflineAllocationService({
     const owners = store.findContentKeyOwners({
       contentKeys: files.flatMap((file) => file.rows.map((row) => row.contentKey)), excludeFileIds: replaceFileIds
     });
-    const seenInBatch = new Map();
+    const describe = ({ fileName, importedAt }) => `${quote(fileName)}${importedAt ? `（${importedAt} 导入）` : ''}`;
     return files.map((file) => {
+      // 按来源文件计数，不按文件名：两份同名的账单各列一条。
       const counts = new Map();
-      file.rows.forEach((row) => {
-        const owner = owners.get(row.contentKey) || seenInBatch.get(row.contentKey);
-        if (owner) counts.set(owner, (counts.get(owner) || 0) + 1);
-      });
-      file.rows.forEach((row) => { if (!seenInBatch.has(row.contentKey)) seenInBatch.set(row.contentKey, file.fileName); });
-      return [...counts].map(([owner, count]) => `有 ${count} 行与${quote(owner)}生成的调拨单完全相同，请核对是否重复`);
+      file.rows.forEach((row) => (owners.get(row.contentKey) || []).forEach((owner) => {
+        const key = owner.fileId ?? owner;
+        counts.set(key, { owner, count: (counts.get(key)?.count || 0) + 1 });
+      }));
+      new Set(file.rows.map((row) => row.contentKey)).forEach((key) => owners.set(key, [...(owners.get(key) || []), file]));
+      return [...counts.values()].map(({ owner, count }) => `有 ${count} 行与${describe(owner)}生成的调拨单完全相同，请核对是否重复`);
     });
   }
 
   async function prepareImport({ filePaths } = {}) {
+    // 重新选了文件，上一次还没确认的那份随即作废。
+    const sequence = importSequence += 1;
+    pendingImport.release();
     const paths = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item) : [];
     if (!paths.length) return failed('请选择账单文件');
     if (paths.length > MAX_FILES) return failed(`一次最多导入 ${MAX_FILES} 个文件，本次选了 ${paths.length} 个`);
@@ -496,12 +528,14 @@ function createOfflineAllocationService({
       const files = [];
       let rowTotal = 0;
       let rowProblems = false;
+      let problemTotal = problems.length;
       for (const file of problems.length ? [] : staged) {
         await pause();
         try {
-          const { template, built, lines, hasRowProblems = false } = buildFile(file, templates, currencyMappings);
+          const { template, built, lines, problemCount = 1, hasRowProblems = false } = buildFile(file, templates, currencyMappings);
           if (lines) {
             rowProblems ||= hasRowProblems;
+            problemTotal += problemCount;
             problems.push(...lines.map((line) => `${file.fileName}：${line}`));
             continue;
           }
@@ -515,19 +549,21 @@ function createOfflineAllocationService({
           });
         } catch (error) {
           if (!(error instanceof FileValidationError)) warn('读取账单失败', error);
+          problemTotal += 1;
           problems.push(`${file.fileName}：${errorText(error)}`);
         }
       }
       if (problems.length) {
-        log({ level: 'warning', message: `${MODULE_NAME}：导入账单未通过核对`, details: [`文件数：${paths.length}`, `问题数：${problems.length}`] });
+        log({ level: 'warning', message: `${MODULE_NAME}：导入账单未通过核对`, details: [`文件数：${paths.length}`, `问题数：${problemTotal}`] });
         const shown = problems.slice(0, MAX_DETAIL_LINES);
-        if (problems.length > shown.length) shown.push(`……还有 ${problems.length - shown.length} 条`);
+        if (problemTotal > shown.length) shown.push(`……共 ${problemTotal} 处，这里列出前 ${shown.length} 处`);
         if (rowProblems) shown.push(ROW_FILTER_HINT);
         return failed('没有生成调拨单，请处理以下问题后重新导入', shown);
       }
       if (rowTotal > MAX_ROWS) return failed(`一次最多生成 ${MAX_ROWS} 行调拨单，本次有 ${rowTotal} 行，请分批导入`);
       if (!rowTotal) return failed('没有生成调拨单', files.flatMap((file) => file.notices.map((line) => `${file.fileName}：${line}`)));
 
+      if (sequence !== importSequence) return failed(EXPIRED_MESSAGE, [], 'expired');
       const existing = store.findSourceFilesBySha256(files.map((file) => file.sha256));
       const replaceFileIds = existing.map((file) => file.id);
       duplicateLines(files, replaceFileIds).forEach((lines, index) => files[index].notices.push(...lines));
@@ -540,7 +576,12 @@ function createOfflineAllocationService({
         files: files.map((file) => ({
           fileName: file.fileName, templateName: file.templateName, sourceRowCount: file.sourceRowCount, rowCount: file.rows.length, notices: file.notices
         })),
-        replacing: existing.map((file) => ({ fileName: file.fileName, importedAt: file.importedAt, rowCount: file.rowCount }))
+        replacing: existing.map((file) => ({
+          fileName: file.fileName,
+          importedAt: file.importedAt,
+          rowCount: file.rowCount,
+          newRowCount: files.find((item) => item.sha256 === file.sha256).rows.length
+        }))
       };
     } catch (error) {
       return toFailure(error, '导入账单');
@@ -640,9 +681,11 @@ function createOfflineAllocationService({
     return target.status === 'success' ? exportRows(payload.targetPath, store.listRowsForExport({ date: target.date })) : target;
   }
 
+  const findSourceFile = (fileId) => (isPositiveInteger(fileId) ? store.getSourceFile(fileId) : null);
+
   // 读取存下来的原始账单；缺失或被改过时给出明确原因。
   async function withStoredFile(fileId, work) {
-    const file = store.getSourceFile(Number(fileId) || 0);
+    const file = findSourceFile(fileId);
     if (!file) return failed('这份原始账单已被删除，请刷新后重试');
     try {
       return await work(file, await fileStore.readStored(file));
@@ -658,7 +701,7 @@ function createOfflineAllocationService({
   }));
 
   function resolveSourceFileSave({ fileId } = {}) {
-    const file = store.getSourceFile(Number(fileId) || 0);
+    const file = findSourceFile(fileId);
     return file
       ? { status: 'success', defaultFileName: file.fileName, extension: file.extension }
       : failed('这份原始账单已被删除，请刷新后重试');
@@ -673,10 +716,14 @@ function createOfflineAllocationService({
   function deleteSourceFile({ fileId, revision } = {}) {
     return serialize(async () => {
       try {
-        const { rowCount } = store.deleteSourceFile({ fileId: Number(fileId) || 0, expectedRevision: revision });
+        if (!isPositiveInteger(fileId) || !Number.isInteger(revision)) throw invalidRequest();
+        const file = store.getSourceFile(fileId);
+        const { rowCount } = store.deleteSourceFile({ fileId, expectedRevision: revision });
         await sweepStored();
+        // 只看这一份还在不在：清理时删不掉的可能是别的遗留文件。
+        const fileRemains = Boolean(file) && fileStore.hasStored(file);
         log({ level: 'info', message: `${MODULE_NAME}：删除原始账单`, details: [`一并删除的调拨单行数：${rowCount}`] });
-        return { status: 'success', rowCount, state: readState() };
+        return { status: 'success', rowCount, fileRemains, state: readState() };
       } catch (error) {
         return toFailure(error, '删除原始账单');
       }

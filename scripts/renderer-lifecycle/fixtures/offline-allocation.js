@@ -57,7 +57,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           oa.templates = oa.templates.map((item) => (item.id === payload.templateId ? { ...item, accountMappings: payload.accountMappings } : item));
           return oa.list();
         }),
-        prepareTemplateFileImport: reply({ status: 'success', importToken: 'file-1', templateNames: ['SCB-SG', 'DB-DE'], replacedNames: ['SCB-SG'] }),
+        prepareTemplateFileImport: reply({ status: 'success', importToken: 'file-1', templateCount: 2, addedNames: ['DB-DE'], replacedNames: ['SCB-SG'] }),
         commitTemplateFileImport: reply(() => ({ ...oa.list(), importedCount: 2 })),
         exportTemplateFile: reply({ status: 'success', templateCount: 2, fileName: 't.json' }),
         prepareImport: reply({ status: 'success', importToken: 'import-1', rowCount: 5, replacing: [], files: [{ fileName: 'a.xlsx', notices: [] }, { fileName: 'b.csv', notices: [] }] }),
@@ -119,8 +119,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       const out = { welcome: oa.status(), initial: oa.disabled() };
       oa.results.prepareImport = [
         { status: 'success', importToken: 'i1', rowCount: 5, replacing: [], files: [{ fileName: 'a.xlsx', notices: ['「付款金额」为负数，1 行（第 4 行）'] }, { fileName: 'b.csv', notices: [] }] },
-        { status: 'success', importToken: 'i2', rowCount: 5, replacing: [{ fileName: 'a.xlsx', importedAt: '2026-12-18 09:00:00', rowCount: 3 }], files: [{ fileName: 'a.xlsx', notices: [] }] },
-        { status: 'success', importToken: 'i3', rowCount: 5, replacing: [{ fileName: 'a.xlsx', importedAt: '2026-12-18 09:00:00', rowCount: 3 }], files: [{ fileName: 'a.xlsx', notices: [] }] },
+        { status: 'success', importToken: 'i2', rowCount: 5, replacing: [{ fileName: 'a.xlsx', importedAt: '2026-12-18 09:00:00', rowCount: 3, newRowCount: 5 }], files: [{ fileName: 'a.xlsx', notices: [] }] },
+        { status: 'success', importToken: 'i3', rowCount: 5, replacing: [{ fileName: 'a.xlsx', importedAt: '2026-12-18 09:00:00', rowCount: 3, newRowCount: 5 }], files: [{ fileName: 'a.xlsx', notices: [] }] },
         { status: 'failed', message: '没有生成调拨单，请处理以下问题后重新导入', detailLines: ['a.xlsx：第 2 行「交易时间」认不出日期'] }
       ];
       await oa.controller.commands.import(); await oa.settle();
@@ -146,7 +146,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.match(result.first.text, /a\.xlsx：「付款金额」为负数，1 行（第 4 行）/);
     assert.deepEqual(result.first.disabled, [false, false, false, false, false, false]);
     assert.equal(result.replace.title, '重新生成');
-    assert.match(result.replace.text, /a\.xlsx（2026-12-18 09:00:00 导入，3 行）/);
+    assert.match(result.replace.text, /a\.xlsx（2026-12-18 09:00:00 导入，上次 3 行，这次 5 行）/);
     assert.equal(result.replace.commits, 1);
     assert.ok(result.replace.busy.every(Boolean));
     assert.deepEqual([result.cancelled.discard, result.cancelled.commits, result.cancelled.status], ['i2', 1, '已取消导入']);

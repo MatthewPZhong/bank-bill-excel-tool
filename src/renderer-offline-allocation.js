@@ -256,7 +256,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
           const agreed = await confirmDialog({
             title: '重新生成',
             message: `有 ${replacing.length} 份账单之前导入过，重新生成会替换上次生成的调拨单：`,
-            detailLines: replacing.map((file) => `${file.fileName}（${file.importedAt} 导入，${file.rowCount} 行）`),
+            detailLines: replacing.map((file) => `${file.fileName}（${file.importedAt} 导入，上次 ${file.rowCount} 行，这次 ${file.newRowCount} 行）`),
             confirmText: '重新生成'
           });
           if (!live(generation)) return;
@@ -602,7 +602,9 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         if (!succeeded(result)) showMessage('删除失败', failureText(result, '删除未完成'), 'error');
         else {
           applyState(result.state);
-          showMessage('删除完成', `已删除原始账单「${file.fileName}」，一并删除调拨单 ${result.rowCount} 行。`, 'success');
+          const summary = `已删除原始账单「${file.fileName}」，一并删除调拨单 ${result.rowCount} 行。`;
+          if (result.fileRemains) showMessage('删除完成', `${summary}\n软件里存的账单文件暂时删不掉（可能正被其他程序打开），下次打开软件进入本模块时会再清理。`, 'warning');
+          else showMessage('删除完成', summary, 'success');
         }
         await render();
       });
