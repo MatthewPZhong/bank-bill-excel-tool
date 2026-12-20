@@ -53,18 +53,24 @@ function numberDisplay(value, facts) {
 }
 
 function resolveNumberCell(value, facts) {
+  const advice = '无法确认账号，请把该列设为文本格式';
+  // 原生日期格（t="d"）：不论数字格式是什么，值都是由日期换算来的序号，按日期取值以外都不能用。
+  if (facts.nativeDate) {
+    return { value, amountProblem: '是日期，不是金额', accountProblem: `是日期，${advice}` };
+  }
   const state = { value };
   // Excel 会把 1.12 这样的内容自动改成日期，存的是日期序号 46357。
   if (facts.dateNumberFormat) {
-    const shown = facts.numberFormatUnrendered ? `是数值 ${normalizeCell(value)}` : `显示为「${facts.numberFormatText.trim()}」`;
+    const shown = facts.numberFormatUnrendered ? `是数值 ${normalizeCell(value)}` : `显示为「${normalizeCell(facts.numberFormatText ?? value)}」`;
     state.amountProblem = `${shown}，格式是日期或时间，不是金额`;
+    state.accountProblem = `${shown}，格式是日期或时间，${advice}`;
   }
   const literal = typeof facts.numberLiteral === 'string' ? canonicalDecimal(expandExponent(facts.numberLiteral)) : '';
   // 文件里的原文读成数值时丢了位数：金额按原文核对，由位数检查拦下。
   if (literal && typeof value === 'number' && losesDigits(literal, value)) state.amount = literal;
+  if (state.accountProblem) return state;
   const { text, mismatch } = numberDisplay(value, facts);
   const otherFormat = facts.inheritedNumberFormat || facts.conditionalNumberFormat;
-  const advice = '无法确认账号，请把该列设为文本格式';
   if (mismatch !== undefined) {
     state.accountProblem = `是数值 ${normalizeCell(value)}，按单元格格式显示为「${mismatch}」，${advice}`;
   } else if (facts.numberFormatUnrendered) {

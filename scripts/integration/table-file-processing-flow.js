@@ -6,7 +6,8 @@
 //         首列为空的行不串列（用 SheetJS 逐格回读）；不是 UTF-8 的 csv 在导入时指出、不能运行；
 //         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
 //         xlsx 文字里大写的 _XHHHH_ 写法在导入时就指出、不能运行；
-//         csv 的引号没有关闭、金额里的逗号没加引号多拆出一列时整次失败并指出行号，导出执行记录覆盖已有文件；
+//         csv 的引号没有关闭、金额里的逗号没加引号多拆出一列时整次失败并指出行号（混入省略了空列的正常短行也一样），
+//         各行末尾统一多写逗号的照常输出并提醒核对，导出执行记录覆盖已有文件；
 //         1904 日期系统的工作簿里，日期、时刻、时长写进明细与数透都不变；数据管理的日期写法不对时报错，不当成全部日期；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
@@ -363,6 +364,19 @@ async function run() {
       const decimal = await service.run({ flowId: ids.decimal, outputDir: outputs });
       assert.equal(decimal.status, 'error');
       assert.match(decimal.message, /文件「错位\.csv」每一行都比表头多出 1 列，而且都有像是被逗号拆开的数字/);
+      // 混入一条省略了空备注的正常短行：被拆开的那一行照样整次失败（release/v3.2.33 审查第 3 轮）。
+      fs.writeFileSync(source, '\ufeffCurrency,Amount,Memo\r\nEUR,1234,56,\r\nEUR,100\r\n');
+      await service.importFiles([source], { flowId: ids.decimal });
+      const withShortRow = await service.run({ flowId: ids.decimal, outputDir: outputs });
+      assert.equal(withShortRow.status, 'error');
+      assert.match(withShortRow.message, /文件「错位\.csv」有 1 行比表头多出 1 列（第一处是第 2 行，不算空行），而且都有像是被逗号拆开的数字/);
+      // 各行末尾统一多写一个逗号、没有像被拆开的数字：照常输出，运行完成后提醒核对。
+      fs.writeFileSync(source, '\ufeffCurrency,Amount,Memo\r\nEUR,100,x,\r\nEUR,200,y,\r\n');
+      await service.importFiles([source], { flowId: ids.decimal });
+      const trailing = await service.run({ flowId: ids.decimal, outputDir: outputs });
+      assert.equal(trailing.status, 'success', trailing.message);
+      assert.match(trailing.message, /1 个 csv 文件每行末尾都比表头多出空列，请核对各列有没有错位/);
+      assert.ok(trailing.detailLines.some((line) => line.includes('「错位.csv」每行末尾都比表头多 1 个空列')), trailing.detailLines.join('|'));
       // 成对的引号照常：金额带千分位，备注里有逗号与换行。
       fs.writeFileSync(source, `\ufeff${[headers.join(','), '甲,USD,"1,234.56"', '"乙, 第一行\r\n第二行",USD,200'].join('\r\n')}\r\n`);
       await service.importFiles([source], { flowId: ids.misaligned });

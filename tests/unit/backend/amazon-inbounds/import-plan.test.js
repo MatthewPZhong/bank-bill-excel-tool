@@ -929,6 +929,28 @@ test('原位的标识列改成了别的付款现在的：INR 也改了、或那�
   assert.deepEqual(bothOrders(current, [at('0001', 'b', inr('50', fixer)), b], [], [former(11, 'b', inr('50'))]), accepted(['0001', 11]));
 });
 
+// release/v3.2.33 审查第 3 轮（资金红线）：b 以前由 70 更正为 100。删掉 a，把 b 拆成 30 与 70——30 放到 0001 上、金额恰好与 a 相同，
+//   70 留在原位、恰好是 b 以前的金额。
+test('原位的标识列改成了别的付款现在的，那一笔的 INR 写回以前用过的金额：也算同时改了，整份拒绝', () => {
+  const a = owned(1, '0001', 'a', 11, inr('30'));
+  const b = owned(2, '0002', 'b', 12, inr('100'));
+  const writings = [former(12, 'b', inr('70'))];
+  const part = at('0001', 'b', inr('30'));
+  // 留在原位的一行与以前的内容完全相同，或另外改过审批人；留在新号上也一样。
+  for (const rest of [at('0002', 'b', inr('70')), at('0002', 'b', inr('70', fixer)), at('0003', 'b', inr('70'))]) {
+    assert.deepEqual(bothOrders([a, b], [part, rest], [], writings).refused, [['0001', ['0002']]], `${rest.batchNo} ${rest.approvedBy}`);
+  }
+  // b 是之前删掉的，拆成两行加回来：70 是它更正前的金额，或原始表里的金额（离开关联表时是 100）。
+  const gone = (raw) => [{ ...detached(12, 'b', { ...at('0002', 'b', inr('100')), runId: 2 }), payableInr: raw }];
+  assert.deepEqual(bothOrders([a], [part, at('0003', 'b', inr('70'))], gone('100'), writings).refused, [['0001', ['0002']]]);
+  assert.deepEqual(bothOrders([a], [part, at('0003', 'b', inr('70'))], gone('70')).refused, [['0001', ['0002']]]);
+  // b 的金额没变（只改了审批人，或按删掉时的内容加回来）：0001 只改了标识列，照常按更正算。
+  assert.deepEqual(bothOrders([a, b], [part, at('0002', 'b', inr('100', fixer))], [], writings), accepted(['0001', 11], ['0002', 12]));
+  assert.deepEqual(bothOrders([a], [part, at('0003', 'b', inr('100'))], gone('70'), writings), accepted(['0001', 11], ['0003', 12]));
+  // a 没动，b 写回以前的金额、另加一行：拆成两行，照常。
+  assert.deepEqual(bothOrders([a, b], [at('0001', 'a', inr('30')), at('0002', 'b', inr('70')), at('0003', 'b', inr('30'))], [], writings), accepted(['0002', 12], ['0003', null]));
+});
+
 test('按内容认出来的行占着别的号，那个号上原来的行不见了：分不清是挪过来的还是原位改的，整份拒绝', () => {
   // 12 从 0002 删掉了。0001 写成 12 的内容：可能是 11 更正了金额，也可能是删掉 11、把 12 加回来。
   const one = [ownedSame(1, '0001', 11, '100')];

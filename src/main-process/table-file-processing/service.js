@@ -83,7 +83,7 @@ async function defaultFreeBytes(directory) {
   return Number(stat.bavail) * Number(stat.bsize);
 }
 
-// 运行结果的摘要与提醒：行数核对、未命中、未转成数字、数透表、没有数据的分组。
+// 运行结果的摘要与提醒：行数核对、未命中、未转成数字、csv 可能错位、数透表、没有数据的分组。
 function summarizeRun(result) {
   const detail = result.detail;
   const notes = [];
@@ -110,6 +110,14 @@ function summarizeRun(result) {
     for (const item of detail.suspectedSplits.slice(0, 5)) {
       lines.push(`「${item.fileName}」有 ${formatCount(item.rowCount)} 行的数字紧挨着一列短数字（第一处是第 ${item.rowIndex} 行，不算空行）：`
         + '可能是数字里的逗号（千分位或小数）没有加引号，后面的列会错位；本来就是两列数字的可以忽略。');
+    }
+  }
+  const trailing = detail.csvTrailingColumns || [];
+  if (trailing.length > 0) {
+    notes.push(`${trailing.length} 个 csv 文件每行末尾都比表头多出空列，请核对各列有没有错位`);
+    for (const item of trailing.slice(0, 5)) {
+      lines.push(`「${item.fileName}」每行末尾都比表头多 ${formatCount(item.extra)} 个空列，已按多余的逗号处理；`
+        + '如果是数字里的逗号没有加引号、每一行都被拆开了，各列会错位。');
     }
   }
   const dropped = detail.pivots.filter((pivot) => pivot.status !== 'ok');

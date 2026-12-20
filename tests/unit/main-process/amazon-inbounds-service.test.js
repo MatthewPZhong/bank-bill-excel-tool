@@ -1289,12 +1289,12 @@ test('历史上误改成另一笔的写法不能证明就是原来那一行：�
 });
 
 // release/v3.2.33 审查第 2 轮 P1（资金红线，v3.2.32 就有）：下面两项都真的制单、导出、删除原始表。
-const linkEditor = (env, prefix) => {
+const linkEditor = (env, prefix, date = '2026-09-10') => {
   let round = 0;
   return async (change) => {
     round += 1;
-    const exported = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target(`${prefix}-${round}.xlsx`) });
-    const prepared = await env.service.prepareLinkImport({ filePath: await editLinkWorkbook(exported.filePath, env.target(`${prefix}-${round}-edited.xlsx`), change), date: '2026-09-10' });
+    const exported = await env.service.exportData({ section: 'links', date, targetPath: env.target(`${prefix}-${round}.xlsx`) });
+    const prepared = await env.service.prepareLinkImport({ filePath: await editLinkWorkbook(exported.filePath, env.target(`${prefix}-${round}-edited.xlsx`), change), date });
     if (prepared.status === 'success') assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
     return prepared;
   };
@@ -1329,6 +1329,52 @@ test('同一张 Statement 的两笔更正过金额，之后互换序号又改审
   assert.equal(env.service.run({ fxRate: '40', remakeToken: remake.remakeToken }).status, 'success');
   const exported = await env.service.exportResult({ targetPath: env.target('remake-same.xlsx') });
   assert.deepEqual(sheetRows(await readSheet(exported.filePath)), [['20260910-0002', 'SELLER-s', 200, 'USD']]);
+});
+
+// 第 3 轮 P1（资金红线，v3.2.32 就有）：整表与按日期、行正序与倒序都试。
+test('删掉一笔、把另一笔拆到它的号上，留在原位的金额恰好是以前的：整份拒绝；分两次导入后单独重新制单导出的是自己的金额', async (t) => {
+  for (const date of ['', '2026-09-10']) {
+    const env = setup(t);
+    await importFile(env, 'PS-100001.csv', [csvLine(1, 'a', '2400')]);
+    await importFile(env, 'PS-100002.csv', [csvLine(1, 'b', '5600')]);
+    runPending(env, '80');
+    const importEdited = linkEditor(env, `reverted${date}`, date);
+    const rows = () => repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.sellerId, row.payableInr, row.rawRowId]);
+    const [rawA, rawB] = rows().map((row) => row[3]);
+    assert.equal((await importEdited((sheet) => setInr(sheet, 3, 8000))).status, 'success');
+    const before = rows();
+    assert.deepEqual(before, [['0001', 'SELLER-a', '2400', rawA], ['0002', 'SELLER-b', '8000', rawB]]);
+
+    const identityOfB = { 3: 'SELLER-b', 4: 'ST-b', 5: 'SH-b', 12: 'SELLER-b' };
+    const split = (sheet) => { setCells(sheet, 2, identityOfB); setInr(sheet, 3, 5600); };
+    const reversed = (sheet) => {
+      split(sheet);
+      const [first, second] = [2, 3].map((rowNumber) => sheet.getRow(rowNumber).values.slice(1));
+      [[2, second], [3, first]].forEach(([rowNumber, values]) => setCells(sheet, rowNumber, Object.fromEntries(values.map((value, index) => [index + 1, value]))));
+    };
+    for (const change of [split, reversed]) {
+      const refused = await importEdited(change);
+      assert.deepEqual([refused.status, refused.code], ['failed', 'lineage-renumbered']);
+      assert.match(refused.detailLines[0], /payment_id 20260910-0001 .*与现有关联表的 payment_id 20260910-0002 相同/);
+      assert.deepEqual(rows(), before);
+    }
+
+    // 先删掉 a，再拆 b：新加的一行没有来源。
+    assert.equal((await importEdited((sheet) => sheet.spliceRows(2, 1))).status, 'success');
+    assert.equal((await importEdited((sheet) => {
+      const values = sheet.getRow(2).values.slice(1);
+      setInr(sheet, 2, 5600);
+      setCells(sheet, 3, Object.fromEntries(values.map((value, index) => [index + 1, value])));
+      setInr(sheet, 3, 2400);
+      renumber(sheet, 3, '0001');
+    })).status, 'success');
+    assert.deepEqual(rows(), [['0001', 'SELLER-b', '2400', null], ['0002', 'SELLER-b', '5600', rawB]]);
+    const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-100001.csv', [csvLine(1, 'a', '2400')])] });
+    assert.equal(remake.kind, 'remake');
+    assert.equal(env.service.run({ fxRate: '40', remakeToken: remake.remakeToken }).status, 'success');
+    const exported = await env.service.exportResult({ targetPath: env.target(`remake-reverted${date}.xlsx`) });
+    assert.deepEqual(sheetRows(await readSheet(exported.filePath)), [['20260910-0003', 'SELLER-a', 60, 'USD']]);
+  }
 });
 
 test('删掉的一笔以前误改成过另一笔的内容：之后拆分另一笔时，新加的一行没有来源，删除那一笔的原始表不带走它', async (t) => {

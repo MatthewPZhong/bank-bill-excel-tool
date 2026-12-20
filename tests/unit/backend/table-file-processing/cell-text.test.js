@@ -5,6 +5,7 @@ const {
   cellText,
   convertTextToNumber,
   decimalForSum,
+  isCalendarDateNumber,
   normalizeNumberText,
   serialToDateText,
   significantDigits
@@ -69,6 +70,27 @@ test('当天时刻、累计时长与日期系统无关：1900 与 1904 的工作
   assert.equal(cellText(numberCell(44565.5, 'h:mm', { sourceDateSystem: 1904 })), '2026-01-05 12:00:00');
   // 1904 系统的 0 是 1904-01-01：列格式显示日期时照常给日期。
   assert.equal(cellText(numberCell(0, 'yyyy-mm-dd', { sourceDateSystem: 1904 })), '1904-01-01');
+});
+
+// release/v3.2.33 审查第 3 轮（资金红线）：只有零值一段是时间的金额格式，正数被写成 2026-12-01，也不计入求和。
+test('分段格式只看这个数用到的那一段：按金额显示的给原来的数并计入求和，按日期、时间显示的照旧；看不出用哪一段的不计入', () => {
+  const both = (raw, format) => [1900, 1904].map((sourceDateSystem) => {
+    const cell = numberCell(raw, format, { sourceDateSystem });
+    return [cellText(cell), decimalForSum(cell, cellText(cell)), isCalendarDateNumber(cell)];
+  });
+  const alike = (...expected) => [expected, expected];
+  const zeroAsTime = '#,##0.00;[Red](#,##0.00);hh:mm';
+  assert.deepEqual(both(46357, zeroAsTime), alike('46357', '46357', false));
+  assert.deepEqual(both(-46357.5, zeroAsTime), alike('-46357.5', '-46357.5', false));
+  assert.deepEqual(both(0, zeroAsTime), alike('00:00:00', null, false));
+  assert.deepEqual(both(46357, '[>=1000]0.00;h:mm'), alike('46357', '46357', false));
+  assert.deepEqual(both(0.5, '[>=1000]0.00;h:mm'), alike('12:00:00', null, false));
+  assert.deepEqual(both(0.5, '[<1]h:mm;yyyy-mm-dd'), alike('12:00:00', null, false));
+  assert.deepEqual(both(46357, '[<1]h:mm;yyyy-mm-dd'), [['2026-12-01', null, true], ['2030-12-02', null, true]]);
+  // 最常见的日期格式带一段文字（;@），照旧是日期；引号里的分号不分段。
+  assert.deepEqual(both(46357, 'yyyy/m/d;@')[0], ['2026-12-01', null, true]);
+  assert.deepEqual(both(46357, '"a;h"0.00')[0], ['46357', '46357', false]);
+  assert.deepEqual(both(5, '[>100]0.00;h:mm;0'), alike('5', null, false));
 });
 
 test('转数字只规整英式千分位与括号负数；其余写法、超过 15 位的值保留文本；空白不算', () => {

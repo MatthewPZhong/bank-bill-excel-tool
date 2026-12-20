@@ -431,13 +431,20 @@ function misplacedRows(context) {
       row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, extra: claimedText(claim)
     });
   }
-  // 标识列 → 原位改了 INR、内容没见过的来源（第 3、5 条）。
+  // recut：标识列 → 原位改了 INR、内容没见过的来源（第 5 条）。amountChanged：文件里 INR 已不是现在的那些付款的标识列，
+  //   写回以前用过的金额也算（第 3 条，release/v3.2.33 审查第 3 轮）：拆分之后恰好回到以前的金额，同样是拆分。
   const recut = new Map();
+  const amountChanged = new Set();
   for (const step of [restored, corrected]) {
     for (const { row, source, extra } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
       settle(source, PLACE.LIKELY);
+      amountChanged.add(keysOf.get(row)[0]);
       if (!extra) appendTo(recut, keysOf.get(row)[0], source);
     }
+  }
+  // 加回之前删掉的一笔时，INR 写的是原始表里的、不是删掉时的，也算改了。
+  for (const [row, { owner, evidence, writings }] of claims) {
+    if (!owner && evidence === EVIDENCE.NOW && writings.at(-1).payableInr !== row.payableInr) amountChanged.add(identityKeys(row)[0]);
   }
 
   const refuseSplit = (row, claim) => {
@@ -478,7 +485,7 @@ function misplacedRows(context) {
     const holders = holdersOf(row);
     // 这个标识列与 INR 以前就在这一行上出现过的，也算 INR 没改。
     const sameAmount = source.owner.payableInr === row.payableInr || home[1] !== EVIDENCE.NONE;
-    if (holders.length && (!sameAmount || recut.has(keysOf.get(row)[0]))) misplaced.set(row, placedView(holders));
+    if (holders.length && (!sameAmount || amountChanged.has(keysOf.get(row)[0]))) misplaced.set(row, placedView(holders));
   }
   return misplaced;
 }

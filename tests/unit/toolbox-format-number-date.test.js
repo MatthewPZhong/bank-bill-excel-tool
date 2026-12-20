@@ -11,8 +11,10 @@ const {
   classifyExcelNumberFormat,
   classifyNumericOutput,
   decimalComparable,
+  classifyNumberFormatFor,
   getBuiltinNumberFormat,
   gregorianTupleToExcelSerial,
+  numberFormatSectionsFor,
   parseDecimalLexical,
   parseOoxmlWallClock,
   serial1904To1900
@@ -168,5 +170,27 @@ test.describe('toolbox-format number-date', () => {
     assert.equal(parseOoxmlWallClock('1900-02-29T00:00:00'), null);
     assert.equal(parseOoxmlWallClock('1899-12-31'), null);
     assert.equal(parseOoxmlWallClock('10000-01-01'), null);
+  });
+
+  // release/v3.2.33 审查第 3 轮（资金红线）：分段格式里只有零值一段写成时间，整条格式算成「含日期」，金额被当成时间。
+  test('分段格式按数值实际用到的那一段归类：正数、负数、零各自一段，条件与没写条件的段两种取法不一致时拿不准', () => {
+    const accounting = '#,##0.00;[Red](#,##0.00);hh:mm';
+    assert.deepEqual([46357, -46357.5, 0].map((value) => numberFormatSectionsFor(accounting, value)), [['#,##0.00'], ['[Red](#,##0.00)'], ['hh:mm']]);
+    assert.deepEqual([46357, 0].map((value) => classifyNumberFormatFor(accounting, value).kind), ['number', 'time']);
+    // 只有两段时零值用第一段；文字段（@ 或第四段）不算。
+    assert.deepEqual([0, -5].map((value) => numberFormatSectionsFor('0.00;h:mm', value)), [['0.00'], ['h:mm']]);
+    assert.deepEqual(numberFormatSectionsFor('yyyy/m/d;@', 46357), ['yyyy/m/d']);
+    assert.deepEqual(numberFormatSectionsFor('0.00;-0.00;h:mm;@', 0), ['h:mm']);
+    // 引号里的分号不分段；条件段与没写条件的段。
+    assert.deepEqual(numberFormatSectionsFor('"a;h"0.00', 5), ['"a;h"0.00']);
+    assert.deepEqual(numberFormatSectionsFor('[>=1000]0.00;h:mm', 100), ['h:mm']);
+    assert.deepEqual(numberFormatSectionsFor('[>1000]0.00', 5), ['[>1000]0.00', 'General']);
+    assert.deepEqual(numberFormatSectionsFor('[>100]0.00;h:mm;0', 5), ['0', 'h:mm']);
+    assert.equal(classifyNumberFormatFor('[>100]0.00;h:mm;0', 5), null);
+    // 读不出数值时各段都可能用到。
+    assert.deepEqual(numberFormatSectionsFor('0.00;h:mm', 'abc'), ['0.00', 'h:mm']);
+    assert.equal(classifyNumberFormatFor('0.00;h:mm', 'abc'), null);
+    // 整条里没有日期、时间写法的，与按整条归类相同。
+    assert.deepEqual(classifyNumberFormatFor('[Red][>=100]0.00', 5), classifyExcelNumberFormat('[Red][>=100]0.00'));
   });
 });

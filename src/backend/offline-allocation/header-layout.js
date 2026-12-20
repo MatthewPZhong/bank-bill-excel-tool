@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 
 const { isStandaloneSummaryLabel, normalizeCell } = require('../file-service/common');
-const { createDecimalSplitCheck, isTailOfSplitAmount, splitAmountParts, unquotedTextAt } = require('../file-service/csv-split-number');
+const { createSplitNumberCheck } = require('../file-service/csv-split-number');
 
 const DECORATION = /^[-–—=_*\s]+$/;
 
@@ -73,38 +73,35 @@ function inspectHeaderLayout({
 }
 
 // csv 各数据行比表头多出来的列。每行都在末尾多出同样几个空列的，是导出工具习惯性多写的分隔符，不影响取值；
-//   各行列数不一、多出来的列有内容、金额列被拆开，或者每一行都有被拆开的数字（多出的列就是这么来的），说明有逗号没加引号，
-//   后面的列都错了位。amountColumns、accountColumns：映射到金额、账户的列；金额列先看自己有没有被拆开；
-//   其余的列里，拆出来的几格全是账户列的不算（相邻的两个账号 123、456）。
-//   行末少写了空列时，拆开后列数可能正好对得上，看不出多列：金额列像被拆开、或金额列与账户列读到的像是前一列被拆开的后半截
-//   （余额 1,234.56 → 1 | 234.56），这样的行记在 splitRows 里，只提示。
+//   各行列数不一、多出来的列有内容，或者多出列的行全都像有数字被拆开（多出的列就是这么来的），说明有逗号没加引号，
+//   后面的列都错了位。其余的行像被拆开、拼回去又更说得通的：多出列、又有把握的不生成，别的（列数对得上的多是行末少写了空列）
+//   记在 splitRows 里，只提示。
+//   拆开的判断见 file-service/csv-split-number.js。amountColumns、accountColumns、currencyColumns：映射到金额、账户、币种的列；
 //   quotedColumns：各行写了引号的列（与 rows 一一对应），它们不会是被逗号拆出来的。
 // 返回 { brokenRows: Map<行号, 多出的列数>, splitRows: Set<行号>, trailingColumns: 每行末尾多出的空列数 }。
-function inspectCsvColumns({ rows, quotedColumns, firstRowNumber, headerRowNumbers, readRowNumbers, amountColumns, accountColumns, isAmountText }) {
+function inspectCsvColumns({
+  rows, quotedColumns, firstRowNumber, headerRowNumbers, readRowNumbers, amountColumns, accountColumns, currencyColumns = [], isAmountText, isCurrency
+}) {
   const rowOf = (rowNumber) => rows[rowNumber - firstRowNumber] || [];
+  const splits = createSplitNumberCheck({
+    amountColumns, relevantColumns: [...new Set([...amountColumns, ...accountColumns, ...currencyColumns])], accountColumns, currencyColumns,
+    isAmountText, isCurrency, keepRows: true
+  });
   const lines = readRowNumbers.map((rowNumber) => {
     const cells = rowOf(rowNumber);
-    const textAt = unquotedTextAt((column) => cells[column], quotedColumns && quotedColumns[rowNumber - firstRowNumber]);
-    return { rowNumber, cells, textAt, extra: cells.length - rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length };
+    const width = rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length;
+    splits.add(cells, quotedColumns && quotedColumns[rowNumber - firstRowNumber], rowNumber, width);
+    return { rowNumber, cells, extra: cells.length - width };
   });
   const uniform = new Set(lines.map(({ extra }) => extra)).size === 1;
-  const accounts = new Set(accountColumns);
-  const allSplit = uniform && lines.every(({ cells, textAt }) => cells.some((_cell, column) => {
-    const parts = splitAmountParts(textAt, column, isAmountText);
-    return parts > 0 && !Array.from({ length: parts }, (_part, index) => column + index).every((index) => accounts.has(index));
-  }));
-  const decimalSplit = createDecimalSplitCheck({ amountColumns, isAmountText });
-  lines.forEach(({ textAt }) => decimalSplit.add(textAt));
-  const allDecimalSplit = decimalSplit.isEveryRowSplit();
-  const isSplit = ({ textAt }) => allDecimalSplit || amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0);
-  const isShifted = ({ textAt }) => amountColumns.some((column) => isTailOfSplitAmount(textAt, column, isAmountText))
-    || accountColumns.some((column) => column > 0 && !accounts.has(column - 1) && splitAmountParts(textAt, column - 1, isAmountText) > 0);
+  const { everyExtraRowSplit, suspected } = splits.finish();
   const broken = lines.filter((line) => line.extra > 0 && (
-    !uniform || allSplit || isSplit(line) || line.cells.slice(-line.extra).some((cell) => normalizeCell(cell) !== '')
+    !uniform || everyExtraRowSplit || suspected.firmRows.has(line.rowNumber) || line.cells.slice(-line.extra).some((cell) => normalizeCell(cell) !== '')
   ));
+  const brokenRows = new Map(broken.map(({ rowNumber, extra }) => [rowNumber, extra]));
   return {
-    brokenRows: new Map(broken.map(({ rowNumber, extra }) => [rowNumber, extra])),
-    splitRows: new Set(lines.filter((line) => line.extra <= 0 && (isSplit(line) || isShifted(line))).map(({ rowNumber }) => rowNumber)),
+    brokenRows,
+    splitRows: new Set([...suspected.rows].filter((rowNumber) => !brokenRows.has(rowNumber))),
     trailingColumns: uniform && !broken.length ? Math.max(0, lines[0].extra) : 0
   };
 }

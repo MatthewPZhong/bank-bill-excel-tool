@@ -4,7 +4,7 @@
 //   文本值用于分组匹配、数透表的行 / 列标签与 csv 输出；日期格式的数字转成日期文字（读取器给的是 Excel 序列号）。
 
 const {
-  classifyExcelNumberFormat,
+  classifyNumberFormatFor,
   classifyNumericLexical,
   serial1904To1900
 } = require('../xlsx/number-date');
@@ -53,8 +53,18 @@ function durationText(serial) {
   return `${value < 0 && seconds > 0 ? '-' : ''}${clockText(seconds)}`;
 }
 
+// 数值按格式显示成什么：'date'（日期、时间）、'number'，或 'unclear'。分段格式（正数；负数；零，或带条件）只看这个数用到的
+//   那一段：零值一段写成时间的金额格式，正数仍是金额（release/v3.2.33 审查第 3 轮）。条件写得看不出用哪一段的是 'unclear'：
+//   文字按原来的数值给，求和时按转不成数字计，1904 工作簿里不换算。
+function numberKind(cell) {
+  if (cell.cellType !== 'number') return '';
+  const format = classifyNumberFormatFor(cell.sourceFormat || 'General', cell.rawLexicalValue);
+  if (!format) return 'unclear';
+  return format.isDateLike ? 'date' : 'number';
+}
+
 function isDateFormattedNumber(cell) {
-  return cell.cellType === 'number' && classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike;
+  return numberKind(cell) === 'date';
 }
 
 // 只显示时间的单元格里是时长还是当天时刻：累计时长格式（[h]:mm）与负数是 'duration'，不足一天的是 'clock'；
@@ -62,11 +72,16 @@ function isDateFormattedNumber(cell) {
 //   （换算会给时长加 1462 天，或多出 1904-01-01 这样的日期，与另一种工作簿里的同一时刻对不上）。
 function timeValueKind(cell) {
   // 公共分类会把 AM/PM 里的 m 当成月份，先去掉（同 biz-op-check/row-rules.js）。
-  const format = classifyExcelNumberFormat(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''));
+  const format = classifyNumberFormatFor(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''), cell.rawLexicalValue);
   const value = Number(cell.rawLexicalValue);
-  if (cell.cellType !== 'number' || format.kind !== 'time' || !Number.isFinite(value)) return '';
+  if (cell.cellType !== 'number' || !format || format.kind !== 'time' || !Number.isFinite(value)) return '';
   if (format.isElapsedTime || value < 0) return 'duration';
   return value < 1 ? 'clock' : '';
+}
+
+// 写进 1900 日期系统的工作簿时要不要按日期换算：只有日历日期要；时长、当天时刻，以及按金额那一段显示的数，两种日期系统里数值相同。
+function isCalendarDateNumber(cell) {
+  return isDateFormattedNumber(cell) && !timeValueKind(cell);
 }
 
 function dateCellText(cell) {
@@ -152,8 +167,8 @@ function convertTextToNumber(text) {
  */
 function decimalForSum(cell, text) {
   if (cell && cell.cellType === 'number') {
-    // 日期格式的单元格不是金额：不论能不能转成日期文字（越界的序列号转不成），都按「转不成数字」计。
-    if (isDateFormattedNumber(cell)) return null;
+    // 日期格式的单元格不是金额：不论能不能转成日期文字（越界的序列号转不成），都按「转不成数字」计；看不出是不是日期的也一样。
+    if (numberKind(cell) !== 'number') return null;
     const numeric = Number(cell.rawLexicalValue);
     if (!Number.isFinite(numeric)) return null;
     // 比最小正规数还小的非零值，转成浮点会丢位甚至变成 0（1e-400）：按文件里的原文算。0 本身走哪条都一样。
@@ -194,9 +209,8 @@ module.exports = {
   compositeKey,
   convertTextToNumber,
   decimalForSum,
-  isDateFormattedNumber,
+  isCalendarDateNumber,
   normalizeNumberText,
   serialToDateText,
-  significantDigits,
-  timeValueKind
+  significantDigits
 };

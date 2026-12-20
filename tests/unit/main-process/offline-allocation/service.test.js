@@ -529,6 +529,16 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
   await refused(changed((item) => { delete item.rowFilter.rules[0].conditions; }), /「过滤账单」的内容不完整/);
   await refused(changed((item) => { delete item.mappings[1].sources; }), /「映射关系」的内容不完整/);
   await refused(changed((item) => { item.featureFilters[0].digitsOnly = 'true'; }), /「特征值」/);
+  // 规整时会悄悄补空、丢掉一条的（审查第 3 轮 P1，资金红线）：少了特征长度，「12 001234」里要取的账号 001234 变成 12。
+  for (const key of ['length', 'letterPrefixCount', 'digitsOnly', 'separator', 'sample', 'id']) {
+    await refused(changed((item) => { delete item.featureFilters[0][key]; }), /「特征值」/);
+  }
+  for (const length of ['', '8', '  ']) await refused(changed((item) => { item.featureFilters[0].length = length; }), /「特征值」/);
+  for (const length of [0, 2.5, true]) assert.match((await prepare(changed((item) => { item.featureFilters[0].length = length; }))).message, /特征长度须/);
+  await refused(changed((item) => { item.rowFilter.rules[0].conditions.push({ field: '', op: '空值', value: '' }); }), /「过滤账单」/);
+  await refused(changed((item) => { item.rowFilter.rules.push({ seq: 2, conditions: [] }); }), /「过滤账单」/);
+  await refused(changed((item) => { item.accountMappings.push({ billAccount: '', officeAccount: '' }); }), /「账户映射」/);
+  await refused(changed((item) => { item.mappings.find(({ field }) => field === 'payee_account').sources = ['Reference']; }), /「映射关系」/);
 
   // 编码：损坏的字节、已经变成 � 的文字、另存成 UTF-16、GBK。
   const bytes = Buffer.from(text, 'utf8');
@@ -540,7 +550,20 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
   await refused(replaced('新加坡户', '新加\\ud83d户'), /「账户映射」里有无法识别的字符/);
   assert.equal(JSON.stringify(store.listTemplates()), before, '没有动原来的模板');
 
-  // 没改过的、只多了文件头标记的照常。
+  // 没改过的、只多了文件头标记的照常。固定写一份文件的内容：规整规则以后改了，已经导出的文件也要能导入。
+  ok(await prepare(JSON.stringify({ type: JSON.parse(text).type, version: 1, allocationTemplates: [{
+    name: '星展 HK', headers: ['Date', '', 'Account', 'Amount', 'Memo'], dateFormat: 'DMY',
+    mappings: JSON.parse(text).allocationTemplates[0].mappings.map((item) => ({
+      payment_method: { field: 'payment_method', mode: 'option', sources: [], value: '线上' },
+      trade_time: { field: 'trade_time', mode: 'column', sources: ['Date'], value: '' },
+      payer_account: { field: 'payer_account', mode: 'feature', sources: ['2'], value: '' },
+      payee_account: { field: 'payee_account', mode: 'logic', sources: ['Account', '\u0000__FEATURE_FILTER__:2'], value: '' },
+      payment_amount: { field: 'payment_amount', mode: 'concat', sources: ['Amount'], value: '' }
+    }[item.field] || { field: item.field, mode: '', sources: [], value: '' })),
+    featureFilters: [{ id: '2', name: '账号', sourceField: 'Memo', separator: 'hyphen', length: 6, letterPrefixCount: null, digitsOnly: true, sample: '' }],
+    rowFilter: { enabled: false, rules: [{ seq: 1, conditions: [{ field: 'Memo', op: '非空值', value: '' }, { field: 'Amount', op: '不等于（字段）', value: 'Account' }] }] },
+    accountMappings: [{ billAccount: '001234', officeAccount: 'MO-1' }]
+  }] })));
   assert.deepEqual((await prepare(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), bytes]))).replacedNames, ['渣打 SG']);
 });
 

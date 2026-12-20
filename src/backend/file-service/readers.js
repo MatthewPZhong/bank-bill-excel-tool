@@ -18,6 +18,7 @@ const {
 //   仅用于 readMeaningfulRowsHead 的「只读文件头部前 N 行」场景，规避 SheetJS 全量读大文件 OOM。
 const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
+const { numberFormatSectionsFor } = require('../xlsx/number-date');
 const { inspectCsvQuotes } = require('./csv-row-parser');
 
 function ensureSupportedFile(filePath) {
@@ -2423,7 +2424,8 @@ function markNumberFormatCells(sheet, specials, { includeGeneral = false } = {})
 // v3.2.24 余额校验：数值单元格按数字格式显示的文本与数值不同时（如 1234 按 000000 显示为 001234）记下显示文本与数值
 //   （{ numberFormatText, numberValueText }），余额账单的账号据此核对。常规格式不记（常规格式下长数字显示成科学计数法，
 //   值本身没有歧义）。追加在已有标记上（公式的缓存结果、按原文还原的长整数同样核对）。
-//   v3.2.33 线下调拨单：数字格式是日期或时间的另记 { dateNumberFormat: true }，这样的数值是日期序号，不是金额；
+//   v3.2.33 线下调拨单：按日期或时间显示的另记 { dateNumberFormat: true }，这样的数值是日期序号，不是金额；显示的文字恰好就是
+//   数值的（d 格式下的 18）也记。分段格式（正数；负数；零，或带条件）只看这个数用到的那一段，看不出用哪一段的从严算日期；
 //   读取库显示不出来的格式（dd.mm.yyyy、000,000 等，cell.w 为空）没有显示文本，只记 { numberFormatUnrendered: true }。
 //   各语言版本的内置格式文件里只有编号（中文版的「12月1日」是 58 号），读取库给不出格式代码（cell.z 为空，xlsx 只有第一格如此），
 //   显示文本是用近似的写法代替的（12/1/26、0:00:00）：看样子认出是日期、时间，同样不记显示文本。
@@ -2438,14 +2440,16 @@ function markNumberDisplayTextCells(sheet, specials) {
     row.forEach((cell, c) => {
       if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || cell.z === 'General') return;
       const rendered = typeof cell.w === 'string';
-      if (rendered && cell.w.trim() === String(cell.v)) return;
+      const sameText = rendered && cell.w.trim() === String(cell.v);
       if (typeof cell.z !== 'string') {
-        if (rendered && BUILTIN_DATE_DISPLAY.test(cell.w)) specials.addCellFacts(r, c, { numberFormatUnrendered: true, dateNumberFormat: true });
+        if (!sameText && rendered && BUILTIN_DATE_DISPLAY.test(cell.w)) specials.addCellFacts(r, c, { numberFormatUnrendered: true, dateNumberFormat: true });
         return;
       }
+      const dateNumberFormat = XLSX.SSF.is_date(cell.z) && numberFormatSectionsFor(cell.z, cell.v).some((section) => XLSX.SSF.is_date(section));
+      if (sameText && !dateNumberFormat) return;
       specials.addCellFacts(r, c, {
-        ...(rendered ? { numberFormatText: cell.w, numberValueText: String(cell.v) } : { numberFormatUnrendered: true }),
-        ...(XLSX.SSF.is_date(cell.z) ? { dateNumberFormat: true } : {})
+        ...(sameText ? {} : rendered ? { numberFormatText: cell.w, numberValueText: String(cell.v) } : { numberFormatUnrendered: true }),
+        ...(dateNumberFormat ? { dateNumberFormat: true } : {})
       });
     });
   });

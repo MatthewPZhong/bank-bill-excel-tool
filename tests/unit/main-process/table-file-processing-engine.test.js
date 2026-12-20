@@ -336,7 +336,9 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
     [['B,100,USD,', '', 'A,1,234.56,USD,'], /第 3 行比表头多出 1 列/],
     [['A,1,234.56,USD,', 'B,22,000,USD,'], /每一行都比表头多出 1 列/],
     // 全部不足 1 的小数逗号（审查第 2 轮 P1）。
-    [['A,0,56,USD,', 'B,-0,01,USD,'], /每一行都比表头多出 1 列/]
+    [['A,0,56,USD,', 'B,-0,01,USD,'], /每一行都比表头多出 1 列/],
+    // 混入一条省略了空备注的正常短行（审查第 3 轮 P1）。
+    [['A,1234,56,USD,', 'B,100,USD'], /有 1 行比表头多出 1 列（第一处是第 2 行，不算空行），而且都有像是被逗号拆开的数字/]
   ]) {
     write(headers.join(','), rows);
     await assert.rejects(run(flow, [source], output), (error) => {
@@ -349,11 +351,15 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
     assert.deepEqual(fs.readdirSync(output), []);
   }
 
-  // 数据行末尾都多写一个逗号、表头没有：各列没有错位。
+  // 数据行末尾都多写一个逗号、表头没有：各列没有错位，运行完成后提醒核对。
   write(headers.join(','), ['A,"1,234.56",USD,x,', 'B,100,USD,,', 'C,1,USD']);
   let result = await run(flow, [source], output);
   assert.deepEqual(await pivotOf(result), [['Currency', '求和：Amount'], ['USD', 1335.56], ['总计', 1335.56]]);
-  assert.deepEqual(result.detail.suspectedSplits, []);
+  assert.deepEqual([result.detail.suspectedSplits, result.detail.csvTrailingColumns], [[], [{ fileName: 'bill.csv', extra: 1 }]]);
+  const trailingSummary = summarizeRun(result);
+  assert.equal(trailingSummary.tone, 'warning');
+  assert.match(trailingSummary.message, /1 个 csv 文件每行末尾都比表头多出空列，请核对各列有没有错位/);
+  assert.ok(trailingSummary.detailLines.some((line) => line.includes('「bill.csv」每行末尾都比表头多 1 个空列')));
 
   // 金额与后面的两位代码各自加了引号，本来就是两列（审查第 2 轮 P2）。
   write(headers.join(','), ['"A","100","12","x",', '"B","250","12","y",']);
@@ -364,7 +370,7 @@ test('csv 的行比表头多出列：整次失败并指出行号；行末统一�
   // 行末的空列省略时列数正好对得上：照常输出，提示核对。
   write(headers.join(','), ['B,100,USD,x', 'A,1,234.56,USD']);
   result = await run(flow, [source], output, { runStamp: '20260107_090001' });
-  assert.deepEqual(result.detail.suspectedSplits, [{ fileName: 'bill.csv', rowCount: 1, rowIndex: 3 }]);
+  assert.deepEqual([result.detail.suspectedSplits, result.detail.csvTrailingColumns], [[{ fileName: 'bill.csv', rowCount: 1, rowIndex: 3 }], []]);
   const summary = summarizeRun(result);
   assert.equal(summary.tone, 'warning');
   assert.match(summary.message, /csv 里有 1 行的金额可能被逗号拆成了几列，请核对/);
@@ -422,6 +428,44 @@ test('1904 日期系统的工作簿：明细里的时长、当天时刻保持原
   assert.deepEqual(fs.readFileSync(path.join(csv.outputDir, '时长.csv'), 'utf8').replace(/^\uFEFF/, '').trim().split(/\r?\n/).slice(1), ['A', 'B'].flatMap((prefix) => [
     `${prefix}1,25:30:00,12:00:00,2026-01-05,10`, `${prefix}2,06:00:00,00:00:00,2026-01-06,20`, `${prefix}3,-12:00:00,00:00:00,2026-01-07,40`
   ]));
+});
+
+// release/v3.2.33 审查第 3 轮（资金红线）：只有零值一段写成时间的金额格式，正数在 csv 里变成 2026-12-01、数透不计入；1904 的还会多 1462。
+test('金额格式只有零值一段写成时间：两种日期系统的工作簿，明细、分组与数透都按原来的金额', async (t) => {
+  const { input, output } = await setup(t);
+  const numFmt = '#,##0.00;[Red](#,##0.00);hh:mm';
+  const sources = [];
+  for (const date1904 of [false, true]) {
+    const workbook = new ExcelJS.Workbook();
+    workbook.properties.date1904 = date1904;
+    const sheet = workbook.addWorksheet('S1');
+    sheet.addRow(['ID', 'Amount']);
+    sheet.addRow([date1904 ? 'B' : 'A', 46357]).getCell(2).numFmt = numFmt;
+    sources.push(path.join(input, date1904 ? 'b-1904.xlsx' : 'a-1900.xlsx'));
+    await workbook.xlsx.writeFile(sources.at(-1));
+  }
+  const flow = (format) => normalizeFlow({ name: '分段格式', chain: 'merge-split', config: {
+    expectedHeaders: ['ID', 'Amount'], alsoOutputMerged: true,
+    split: { mode: 'field', groups: [{ fileName: '这一笔', conditions: [{ field: 'Amount', values: '46357' }] }] },
+    output: { format, fieldFormats: [] },
+    pivots: [{ sheetName: '合计', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }]
+  } });
+  const pivot = [['ID', '求和：Amount'], ['A', 46357], ['B', 46357], ['总计', 92714]];
+
+  const csv = await run(flow('csv'), sources, output);
+  assert.equal(fs.readFileSync(path.join(csv.outputDir, '分段格式.csv'), 'utf8').replace(/^\uFEFF/, '').trim().replace(/\r/g, ''), 'ID,Amount\nA,46357\nB,46357');
+  assert.deepEqual((await readWorkbook(path.join(csv.outputDir, '分段格式_汇总.xlsx')))[0].rows, pivot);
+
+  const xlsx = await run(flow('xlsx'), sources, output, { runStamp: '20260107_090001' });
+  assert.deepEqual(summarize(xlsx.outputs), [['分段格式.xlsx', 'merged', 2], ['这一笔.xlsx', 'group', 2]]);
+  assert.deepEqual(xlsx.detail.nonNumeric, []);
+  const { rows } = (await readWorkbook(path.join(xlsx.outputDir, '分段格式.xlsx')))[0];
+  assert.deepEqual(rows, pivot);
+  const detail = new ExcelJS.Workbook();
+  await detail.xlsx.readFile(path.join(xlsx.outputDir, '分段格式.xlsx'));
+  // ExcelJS 按整条格式把它读成 Date，换回文件里的数值再比。
+  const amounts = [2, 3].map((row) => detail.getWorksheet('COMMON').getRow(row).getCell(2));
+  assert.deepEqual(amounts.map(({ value, numFmt: shown }) => [value instanceof Date ? value.getTime() / 86400000 + 25569 : value, shown]), [[46357, numFmt], [46357, numFmt]]);
 });
 
 test('未命中的取值组合：值里含控制字符时不会把两种组合并成一种，也不会拆错格', async (t) => {

@@ -4,59 +4,57 @@
 //   csv 没有单元格坐标，各列全靠逗号数出来：金额 1,234.56 没加引号时多拆出一列，从那里起后面的列都错了位，
 //   数透把金额加到别的组、分组选错行，行数核对却照样通过。判定与线下调拨单（offline-allocation/header-layout.js）同一思路：
 //   - 多出的列里有内容，或各行多出的列数不一样：错位；
-//   - 每一行都在末尾多出同样几个空列：导出工具多写的分隔符，照常。但每一行都有像被拆开的数字时，多出的列就是这么来的，也算错位；
-//   - 行末省略了空列时，拆开后列数可能正好对得上：金额列像被拆开、或读到的像是前一列被拆开的后半截（余额 1,234.56 → 1 | 234.56），
-//     这样的行只计数，由调用方提示。
+//   - 每一行都在末尾多出同样几个空列：导出工具多写的分隔符，照常，运行完成后提醒核对。但这样的行全都像有数字被拆开时，
+//     多出的列就是这么来的，也算错位；
+//   - 其余的行：像被拆开、拼回去又更说得通的，只计数，由调用方提示。拆开的判断见 file-service/csv-split-number.js。
 //   比表头少列的行不参与列数比较。逐行判断，不留原文（文件可能有上千万行）。
 
-const { createDecimalSplitCheck, isTailOfSplitAmount, splitAmountParts, unquotedTextAt } = require('../file-service/csv-split-number');
+const { createSplitNumberCheck } = require('../file-service/csv-split-number');
 
 // 1,234.56、(1,234.56)、-1,234.56、1,234.56-、1,234.56CR、1,234.56 USD。
 const AMOUNT_TEXT = /^[-+(]?\d[\d,]*(?:\.\d+)?(?:\s*[-)]|\s*[A-Za-z]{1,3})?$/;
 const isAmountText = (text) => AMOUNT_TEXT.test(text);
 
 /**
- * headerWidth：表头行的列数（含没有列名的列）；amountColumns：要当数字用的列（求和字段、格式指定为「数字」的字段）。
+ * headerWidth：表头行的列数（含没有列名的列）；amountColumns：要当数字用的列（求和字段、格式指定为「数字」的字段）；
+ * keyColumns：分组、数透用到的其余列。
  * addRow(cells, rowIndex, quotedColumns)：逐行调用，返回 null，或错位的那一行 { rowIndex, extra }；quotedColumns 为写了引号的列下标（可空）。
- * finish()：全部行看完后调用，返回 { misaligned: null | { extra }, suspected: { rowCount, rowIndex } }；
- *   misaligned 为每一行都错位，suspected 为列数对得上、但金额列像被拆开的行数与其中第一行。
+ * finish()：全部行看完后调用，返回 { misaligned: null | { extra, rowCount, firstRowIndex, everyRow }, suspected: { rowCount, rowIndex }, trailing }；
+ *   misaligned 为多出列的行全都错位（everyRow：没有比表头少列的行，每一行都是），suspected 为像被拆开的行数与其中第一行，
+ *   trailing 为每行末尾统一多出、按多余分隔符处理的空列数。
  */
-function createCsvShapeCheck({ headerWidth, amountColumns }) {
+function createCsvShapeCheck({ headerWidth, amountColumns, keyColumns = [] }) {
   const isFilled = (cell) => String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue).trim() !== '';
   let reference = null; // 第一个不比表头少列的数据行
-  let everyRowSplit = true;
   let rowCount = 0;
-  let firstRowIndex = 0;
-  const decimalSplit = createDecimalSplitCheck({ amountColumns, isAmountText });
-  const suspected = { rowCount: 0, rowIndex: 0 };
+  let extraRowCount = 0;
+  const splits = createSplitNumberCheck({ amountColumns, relevantColumns: [...new Set([...amountColumns, ...keyColumns])], isAmountText });
 
   return {
     addRow(cells, rowIndex, quotedColumns = null) {
-      const textAt = unquotedTextAt((column) => (cells[column] ? cells[column].rawLexicalValue : ''), quotedColumns);
-      rowCount += 1;
-      if (rowCount === 1) firstRowIndex = rowIndex;
       const extra = cells.length - headerWidth;
+      rowCount += 1;
+      if (extra > 0) extraRowCount += 1;
       if (extra > 0 && cells.slice(headerWidth).some(isFilled)) return { rowIndex, extra };
       if (extra >= 0) {
         if (!reference) reference = { rowIndex, extra };
         // 两行多出的列数不同：多得更多的那一行是错位的。
         else if (extra !== reference.extra) return extra > reference.extra ? { rowIndex, extra } : reference;
-        if (extra > 0 && everyRowSplit) everyRowSplit = cells.some((_cell, column) => splitAmountParts(textAt, column, isAmountText) > 0);
       }
-      decimalSplit.add(textAt);
-      if (amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0 || isTailOfSplitAmount(textAt, column, isAmountText))) {
-        if (suspected.rowCount === 0) suspected.rowIndex = rowIndex;
-        suspected.rowCount += 1;
-      }
+      splits.add(cells.map((cell) => (cell ? cell.rawLexicalValue : '')), quotedColumns, rowIndex, headerWidth);
       return null;
     },
     finish() {
-      const everyDecimal = decimalSplit.isEveryRowSplit();
-      const extra = reference ? reference.extra : 0;
-      return {
-        misaligned: extra > 0 && (everyRowSplit || everyDecimal) ? { extra } : null,
-        suspected: everyDecimal ? { rowCount, rowIndex: firstRowIndex } : { ...suspected }
-      };
+      const extra = reference ? Math.max(0, reference.extra) : 0;
+      const { everyExtraRowSplit, suspected } = splits.finish();
+      if (extra > 0 && everyExtraRowSplit) {
+        return {
+          misaligned: { extra, rowCount: extraRowCount, firstRowIndex: reference.rowIndex, everyRow: extraRowCount === rowCount },
+          suspected: { rowCount: 0, rowIndex: 0 },
+          trailing: 0
+        };
+      }
+      return { misaligned: null, suspected: { rowCount: suspected.rowCount, rowIndex: suspected.rowIndex }, trailing: extra };
     }
   };
 }

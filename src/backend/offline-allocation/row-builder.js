@@ -116,8 +116,8 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   const mappedColumns = new Set(activeMappings.flatMap(usedColumnsOf));
   // 直接取值的日期列、金额列（行数组里的列下标）；经特征值筛选的列本来就是说明文字，不在内。
   const firstColumn = columnOffset - (Number(sheetRows.firstColumnIndex) > 0 ? Number(sheetRows.firstColumnIndex) : 0);
-  // 原生日期格（t="d"，存的是 2026-12-18 这样的原文）：读取层已按原文换算成日期序号，不是没核对过的数值。
-  const isParsedIsoDate = (rowNumber, column) => Number.isFinite(sheetRows.isoDateCells?.get(rowNumber - firstRowNumber)?.get(firstColumn + column)?.serial);
+  // 原生日期格（t="d"，存的是 2026-12-18 这样的原文）：读取层已按原文换算成日期序号，不是没核对过的数值，但也只能当日期用。
+  const isNativeDate = (rowNumber, column) => Number.isFinite(sheetRows.isoDateCells?.get(rowNumber - firstRowNumber)?.get(firstColumn + column)?.serial);
   const directColumns = (kind) => [...new Set(activeMappings
     .filter(({ field, mode }) => FIELD_BY_KEY.get(field).kind === kind && [MODE.COLUMN, MODE.CONCAT, MODE.LOGIC].includes(mode))
     .flatMap(({ sources }) => sources.filter((item) => parseLogicValueFeatureFilterRef(item) === null)))].map((name) => firstColumn + columnByName.get(name));
@@ -306,6 +306,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
   }
 
   const headerRows = new Set(headerRowNumbers);
+  const isCurrency = (text) => {
+    const resolved = resolveCurrencyValue(normalizeCell(text), currencyMappings, { allowFuzzy: false, knownCodeCase: true });
+    return !resolved.issue && knownCurrencies.has(normalizeCell(resolved.value));
+  };
   const csvColumns = isCsv ? inspectCsvColumns({
     rows: sheetRows,
     quotedColumns: sheetRows.quotedColumns,
@@ -314,7 +318,9 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     readRowNumbers: rowNumbers.filter((rowNumber) => !headerRows.has(rowNumber)),
     amountColumns: amountColumnIndexes,
     accountColumns: [...accountColumns].map((name) => firstColumn + columnByName.get(name)),
-    isAmountText
+    currencyColumns: directColumns(KIND.CURRENCY),
+    isAmountText,
+    isCurrency
   }) : { brokenRows: new Map(), splitRows: new Set(), trailingColumns: 0 };
 
   const rows = [];
@@ -325,7 +331,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     const rowMark = marks ? marks.get(-1) : null;
     const cellStates = rawRows[index].map((value, column) => {
       const mark = marks ? marks.get(columnOffset + column) : null;
-      const facts = mark && mark.numberLiteralUnverified && isParsedIsoDate(rowNumber, column) ? { ...mark, numberLiteralUnverified: false } : mark;
+      const facts = isNativeDate(rowNumber, column) ? { ...mark, numberLiteralUnverified: false, nativeDate: true } : mark;
       return resolveSourceCell(value, facts, rowMark, textInferredValues);
     });
     // 过滤条件与账号一样，按单元格显示的补零写法比较。

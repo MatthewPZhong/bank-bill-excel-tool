@@ -3,6 +3,7 @@
 // 线下调拨单制作：模板设置（映射、特征值、过滤规则、日期格式、账户映射）的规整与校验。
 //   保存、导入模板文件、生成前共用同一套；模板【更新】后留下的失效引用也由这里拦下。
 
+const { isDeepStrictEqual } = require('node:util');
 const { FileValidationError, normalizeCell } = require('../file-service/common');
 const { normalizeFeatureFilterList, resolveUsedFeatureFilters } = require('../file-service/feature-filter');
 const { LOGIC_VALUE_MIN_FIELDS, normalizeLogicValueFields, parseLogicValueFeatureFilterRef } = require('../file-service/logic-value');
@@ -239,24 +240,30 @@ function normalizeImportedTemplate(raw) {
   if (!isPlainObject(raw)) fail('模板内容不完整');
   const missing = [
     ['映射关系', Array.isArray(raw.mappings) && FIELDS.every((field) => raw.mappings.some((mapping) => isPlainObject(mapping) && mapping.field === field.key))],
-    ['特征值', Array.isArray(raw.featureFilters) && raw.featureFilters.every((item) => isPlainObject(item) && typeof item.digitsOnly === 'boolean')],
+    ['特征值', Array.isArray(raw.featureFilters)],
     ['账户映射', Array.isArray(raw.accountMappings)],
-    ['过滤账单', isPlainObject(raw.rowFilter) && typeof raw.rowFilter.enabled === 'boolean' && Array.isArray(raw.rowFilter.rules)],
+    ['过滤账单', isPlainObject(raw.rowFilter) && Array.isArray(raw.rowFilter.rules)],
     ['日期格式', DATE_FORMATS.includes(raw.dateFormat)]
   ].filter(([, complete]) => !complete).map(([label]) => `「${label}」`);
   if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板文件】`);
   assertIntactText(raw);
   const headers = normalizeHeaders(raw.headers);
-  return {
+  const template = {
     name: normalizeTemplateName(raw.name),
     headers,
     headersKey: headersIdentity(headers),
-    featureFilters: normalizeFeatureFilterList(Array.isArray(raw.featureFilters) ? raw.featureFilters : []),
+    featureFilters: normalizeFeatureFilterList(raw.featureFilters),
     rowFilter: normalizeRowFilter(raw.rowFilter),
     dateFormat: normalizeDateFormat(raw.dateFormat),
     mappings: normalizeMappings(raw.mappings),
     accountMappings: normalizeAccountMappings(raw.accountMappings)
   };
+  // 导出的都是规整过的设置，再规整一遍应当原样不变。有变化说明文件被改过，规整时悄悄补空或丢掉了一条：比如少了特征长度，
+  //   「12 001234」里要取的账号 001234 会变成 12（release/v3.2.33 审查第 3 轮）。
+  const altered = [['模板名称', 'name'], ['表头', 'headers'], ['映射关系', 'mappings'], ['特征值', 'featureFilters'], ['过滤账单', 'rowFilter'], ['账户映射', 'accountMappings']]
+    .filter(([, key]) => !isDeepStrictEqual(raw[key], template[key])).map(([label]) => `「${label}」`);
+  if (altered.length) fail(`${altered.join('')}的内容不完整或被改过，请重新【导出模板文件】`);
+  return template;
 }
 
 // 特征值整表保存：仍被已保存映射选用的不能删。

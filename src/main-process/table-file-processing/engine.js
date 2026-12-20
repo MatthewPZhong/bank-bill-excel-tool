@@ -20,7 +20,8 @@ const {
   headersMatch
 } = require('../../backend/table-file-processing/flow-config');
 const { detachString } = require('../../backend/file-service/common');
-const { cellText, compositeKey, convertTextToNumber, timeValueKind } = require('../../backend/table-file-processing/cell-text');
+const { cellText, compositeKey, convertTextToNumber, isCalendarDateNumber } = require('../../backend/table-file-processing/cell-text');
+const { classifyExcelNumberFormat } = require('../../backend/xlsx/number-date');
 const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
@@ -90,7 +91,7 @@ function assertFormulasComputed(cells, fallbackFileName, suffix = '') {
 }
 
 // csv 的列错了位（判定见 csv-shape.js）：整次失败，指出是哪一行。
-function csvMisalignedError(fileName, { rowIndex, extra }) {
+function csvMisalignedError(fileName, { rowIndex, extra, rowCount, firstRowIndex, everyRow = true }) {
   return rowIndex ? new TableFileRunError(
     `文件「${fileName}」第 ${rowIndex} 行比表头多出 ${extra} 列，这一行的值可能都错了位，本次没有输出任何文件`,
     [
@@ -100,7 +101,9 @@ function csvMisalignedError(fileName, { rowIndex, extra }) {
     ],
     'TABLE_FILE_CSV_MISALIGNED'
   ) : new TableFileRunError(
-    `文件「${fileName}」每一行都比表头多出 ${extra} 列，而且都有像是被逗号拆开的数字，本次没有输出任何文件`,
+    everyRow
+      ? `文件「${fileName}」每一行都比表头多出 ${extra} 列，而且都有像是被逗号拆开的数字，本次没有输出任何文件`
+      : `文件「${fileName}」有 ${rowCount} 行比表头多出 ${extra} 列（第一处是第 ${firstRowIndex} 行，不算空行），而且都有像是被逗号拆开的数字，本次没有输出任何文件`,
     [
       '通常是金额（如 1,234.56）里的逗号没有加引号，读出来多拆成了一列。请重新导出这份文件，让含逗号的内容带上引号。',
       '如果只是行末多写了逗号、各列并没有错位：请用记事本打开，在表头行的末尾补上同样个数的逗号后重新导入。'
@@ -202,9 +205,13 @@ async function writeSummaryWorkbook(savePath, sheets) {
   return writeWorkbookFile(workbook, savePath);
 }
 
-// 明细 xlsx 按 1900 日期系统写出，写出器会给 1904 工作簿里日期格式的数字加 1462 天。时长与当天时刻不是日期，保留原来的数值与格式。
+// 明细 xlsx 按 1900 日期系统写出，写出器会给 1904 工作簿里格式带日期、时间写法的数字加 1462 天。时长、当天时刻与分段格式里
+//   按金额那一段显示的数不是日期，保留原来的数值与格式。
 function projectDetailCell(cell, warningCollector) {
-  if (cell && cell.sourceDateSystem === 1904 && cell.outputValue === undefined && timeValueKind(cell)) return { value: Number(cell.rawLexicalValue) };
+  if (cell && cell.cellType === 'number' && cell.sourceDateSystem === 1904 && cell.outputValue === undefined
+    && classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike && !isCalendarDateNumber(cell)) {
+    return { value: Number(cell.rawLexicalValue) };
+  }
   return defaultProjectCell(cell, warningCollector);
 }
 
@@ -444,6 +451,14 @@ async function runFlow({
     ...formats.filter((item) => item.type === 'number').map((item) => item.column),
     ...config.pivots.flatMap((pivot) => pivot.valueFields).filter((value) => value.agg === 'sum').map((value) => columnOf(value.field))
   ])];
+  // 分组、数透用到的其余列：读错了列，分组会选错行、数透会归错组。
+  const keyColumns = [...new Set([
+    ...unmatchedColumns,
+    ...config.pivots.flatMap((pivot) => [
+      ...pivot.rowFields, ...(pivot.columnField ? [pivot.columnField] : []),
+      ...pivot.filters.map((filter) => filter.field), ...pivot.valueFields.map((value) => value.field)
+    ]).map(columnOf)
+  ])].filter((column) => !amountColumns.includes(column));
 
   const { finalDir, pendingDir } = await createRunDirectory(outputDir, flowName, runStamp);
 
@@ -458,6 +473,7 @@ async function runFlow({
   let activeRowsBefore = 0;
   let csvShape = null; // 正在读的是 csv 时，逐行核对列数
   const suspectedSplits = [];
+  const csvTrailingColumns = []; // 每行末尾都多出空列、按多余分隔符处理的 csv
   const outputs = [];
   const pivotReports = [];
   const openSinks = new Set();
@@ -524,7 +540,7 @@ async function runFlow({
     if (activeInput) activeInput.sheetCount += 1;
     // xlsx、xls 的单元格自带坐标，不会因为逗号错位，只核对 csv。
     csvShape = detectToolboxInputKind(info.sourceFilePath) === 'csv'
-      ? createCsvShapeCheck({ headerWidth: info.rawHeaderCells.length, amountColumns })
+      ? createCsvShapeCheck({ headerWidth: info.rawHeaderCells.length, amountColumns, keyColumns })
       : null;
     if (headerInfo) return;
     headerInfo = info;
@@ -605,10 +621,11 @@ async function runFlow({
         isExtraMeaningfulRow: hasContentBeyondMatchText
       }).catch((readError) => { throw describeReadError(readError, activeInput.fileName, '，本次没有输出任何文件'); });
       if (csvShape) {
-        const { misaligned, suspected } = csvShape.finish();
+        const { misaligned, suspected, trailing } = csvShape.finish();
         csvShape = null;
         if (misaligned) throw csvMisalignedError(activeInput.fileName, misaligned);
         if (suspected.rowCount > 0) suspectedSplits.push({ fileName: activeInput.fileName, ...suspected });
+        if (trailing > 0) csvTrailingColumns.push({ fileName: activeInput.fileName, extra: trailing });
       }
       activeInput.sheetCount = Number(summary.nonEmptySheetCount) || 0;
       activeInput.rowCount = inputRowCount - activeRowsBefore;
@@ -690,6 +707,7 @@ async function runFlow({
         },
         nonNumeric: [...nonNumeric].map(([field, count]) => ({ field, count })),
         suspectedSplits,
+        csvTrailingColumns,
         pivots: pivotReports,
         emptyOutputs: detailOutputs.filter((output) => output.kind === OUTPUT_KINDS.GROUP && output.rowCount === 0)
           .map((output) => output.fileName)
