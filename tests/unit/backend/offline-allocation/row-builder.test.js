@@ -679,12 +679,18 @@ test('CSV 列数：千分位被拆开、只有部分行多列时不生成；每�
   const csv = (...rows) => build(workFile(t, [headers, ...rows], 'bill.csv'), tpl);
   const row = (amount, ...rest) => ['2026-12-18', '001', '002', amount, ...rest];
   [[row('5')], [row('5'), row('6', 'B')]].forEach((rows) => assert.equal(csv(...rows).problemCount, 0));
-  [[row('5'), row('6', 'B', '')], [row('1,234.56', '')], [row('1,234.56', ''), row('2,500.00', '')], [row('5', 'A'), row('1,234.56', '')], [row('5', 'A'), row('6', 'B', '')]].forEach((rows) => {
+  [[row('1,234.56', '')], [row('1,234.56', ''), row('2,500.00', '')], [row('5', 'A'), row('1,234.56', '')], [row('5', 'A'), row('6', 'B', '')]].forEach((rows) => {
     const built = csv(...rows);
     assert.deepEqual([built.rows.length, built.problems[0]?.label], [0, '列数'], rows.join('|'));
   });
   const trailing = csv(row('5', 'A', ''), row('"1,234.56"', 'B', ''));
   assert.deepEqual([trailing.rows.map(({ values }) => pick(values, 'payment_amount')[0]), trailing.trailingColumns], [['5', '1234.56'], 1]);
+  // 比表头少列的行（行末省略了空的 Ref）不参与列数是否一致的判断（release/v3.2.33 审查第 4 轮）。
+  for (const rows of [[row('5'), row('6', 'B', '')], [row('6', 'B', ''), row('5')]]) {
+    const mixed = csv(...rows);
+    assert.deepEqual([mixed.rows.map(({ values }) => pick(values, 'payment_amount')[0]), mixed.problemCount, mixed.trailingColumns],
+      [rows.map((cells) => cells[3]), 0, 1], rows.join('|'));
+  }
   const unnamed = build(workFile(t, [[...headers, ''], row('5', 'A', 'extra')], 'bill.csv'), tpl);
   assert.deepEqual([unnamed.rows.length, unnamed.problemCount, unnamed.trailingColumns], [1, 0, 0]);
   const hidden = build(workFile(t, [[...headers, ''], row('1,234.56', 'A')], 'bill.csv'), tpl);
@@ -813,6 +819,33 @@ test('CSV 前一列被千分位拆开、后移的金额自己加了引号：提�
   assert.deepEqual(splitRowsOf(['2026-12-18', '001', '002', '1', '234.56', '"1,000.00"'], other), [2]);
   assert.deepEqual(splitRowsOf(['2026-12-18', '001', '002', '1', '234.56', '"1,000.00"'], ['2026-12-19', '003', '004', '500.00', '"2,000.00"']), [2]);
   assert.deepEqual(splitRowsOf(['2026-12-18', '001', '002', '7', '"234.56"', 'x'], other), [], '余额本来就是单独的短数字');
+});
+
+// release/v3.2.33 审查第 4 轮（资金红线）：后面能拼的列多到占满读法上限、金额补了零、小数逗号拆的是前一列而后移的金额是整数，
+//   原先都静默生成错位的金额与账户；一行末尾上万个空列时栈溢出。
+test('CSV 前面的数字被拆开：后面能拼的列再多、金额补了零、后移的金额是整数，都逐行提示；上万个尾部空列照常读', (t) => {
+  const splitRowsOf = (headers, mapped, ...rows) => {
+    const built = build(workFile(t, [headers, ...rows], 'bill.csv'), template(mapped, { headers }));
+    return [built.problemCount, built.notices.filter(({ kind }) => kind === 'amount-split').flatMap(({ rowNumbers }) => rowNumbers)];
+  };
+  const accounts = { trade_time: 'Date', payment_amount: 'Amount', payer_account: 'From', payee_account: 'To' };
+  // Note 省略，后面八列三位数两两都能拼。
+  assert.deepEqual(splitRowsOf(['Date', 'Amount', 'From', 'To', 'C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'Note'], accounts,
+    ['2026-12-18', '1', '234.56', '123456', '654321', '101', '102', '103', '104', '105', '106', '107', '108']), [0, [2]]);
+  // 金额 100 补零写成 0000100，加没加引号都一样。
+  for (const amount of ['"0000100"', '0000100']) {
+    assert.deepEqual(splitRowsOf(['Date', 'Balance', 'Amount', 'To', 'Note'], { trade_time: 'Date', payment_amount: 'Amount', payee_account: 'To' },
+      ['2026-12-18', '1', '234.56', amount, '123456']), [0, [2]], amount);
+  }
+  // 小数逗号拆开的是余额，后移的金额是整数，每一行都像（没有参照）。
+  assert.deepEqual(splitRowsOf(['Date', 'Balance', 'Amount', 'From', 'To', 'Note'], accounts,
+    ['2026-12-18', '5000', '25', '1000', '123456', '654321'], ['2026-12-19', '4000', '75', '2000', '777777', '888888']), [0, [2, 3]]);
+  // 一行末尾一万两千个空列：按统一多出的空列处理，序号 1 与金额 234.56 不当成被拆开的数。
+  const headers = ['Date', 'Seq', 'Amount', 'Group'];
+  const wide = build(workFile(t, [headers, ['2026-12-18', '1', '234.56', 'A', ...new Array(12000).fill('')]], 'bill.csv'),
+    template({ trade_time: 'Date', payment_amount: 'Amount' }, { headers }));
+  assert.deepEqual([wide.rows.map(({ values }) => pick(values, 'payment_amount')[0]), wide.problemCount, wide.trailingColumns,
+    wide.notices.filter(({ kind }) => kind === 'amount-split')], [['234.56'], 0, 12000, []]);
 });
 
 test('CSV 纯数字的付款账户后面是一两位的整数金额：照常生成，不拒绝也不提示', (t) => {

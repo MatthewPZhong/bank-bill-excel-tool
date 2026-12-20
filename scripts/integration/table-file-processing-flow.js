@@ -7,7 +7,7 @@
 //         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
 //         xlsx 文字里大写的 _XHHHH_ 写法在导入时就指出、不能运行；
 //         csv 的引号没有关闭、金额里的逗号没加引号多拆出一列时整次失败并指出行号（混入省略了空列的正常短行也一样），
-//         各行末尾统一多写逗号的照常输出并提醒核对，导出执行记录覆盖已有文件；
+//         各行末尾统一多写逗号的照常输出并提醒核对，前一列带货币符号的余额被拆开时照常输出并提示核对，导出执行记录覆盖已有文件；
 //         1904 日期系统的工作簿里，日期、时刻、时长写进明细与数透都不变；数据管理的日期写法不对时报错，不当成全部日期；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
@@ -377,6 +377,15 @@ async function run() {
       assert.equal(trailing.status, 'success', trailing.message);
       assert.match(trailing.message, /1 个 csv 文件每行末尾都比表头多出空列，请核对各列有没有错位/);
       assert.ok(trailing.detailLines.some((line) => line.includes('「错位.csv」每行末尾都比表头多 1 个空列')), trailing.detailLines.join('|'));
+      // 前一列的余额带货币符号或币种代码、千分位没加引号（Note 省略）：照常输出并提示核对（release/v3.2.33 审查第 4 轮）。
+      ids.prefixed = service.saveFlow({ name: '余额带币种', chain: 'merge', config: { expectedHeaders: ['Acct', 'Balance', 'Amount', 'Note'],
+        output: { format: 'csv', fieldFormats: [] },
+        pivots: [{ sheetName: '合计', rowFields: ['Acct'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } }).id;
+      fs.writeFileSync(source, '\ufeffAcct,Balance,Amount,Note\r\nA,$1,234.56,120.75\r\nB,USD 2,345.67,500.42\r\n');
+      await service.importFiles([source], { flowId: ids.prefixed });
+      const prefixed = await service.run({ flowId: ids.prefixed, outputDir: outputs });
+      assert.equal(prefixed.status, 'success', prefixed.message);
+      assert.match(prefixed.message, /csv 里有 2 行的金额可能被逗号拆成了几列，请核对/);
       // 成对的引号照常：金额带千分位，备注里有逗号与换行。
       fs.writeFileSync(source, `\ufeff${[headers.join(','), '甲,USD,"1,234.56"', '"乙, 第一行\r\n第二行",USD,200'].join('\r\n')}\r\n`);
       await service.importFiles([source], { flowId: ids.misaligned });

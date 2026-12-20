@@ -11,8 +11,12 @@
 
 const { createSplitNumberCheck } = require('../file-service/csv-split-number');
 
-// 1,234.56、(1,234.56)、-1,234.56、1,234.56-、1,234.56CR、1,234.56 USD。
-const AMOUNT_TEXT = /^[-+(]?\d[\d,]*(?:\.\d+)?(?:\s*[-)]|\s*[A-Za-z]{1,3})?$/;
+// 找被拆开的数字时认的金额写法：1,234.56、(1,234.56)、-1,234.56、1,234.56-、1,234.56CR、1,234.56 USD，以及前面带货币符号或币种代码的
+//   $1,234.56、US$1,234.56、HK$ 1,234、€1,234.56、USD 2,345.67（余额常这样写，release/v3.2.33 审查第 4 轮）。前缀只认常见的币种代码，
+//   INV 7 这样的编号不当成金额。只用于找拆开的数字，求和认的写法见 cell-text.js。
+const CURRENCY_PREFIX = 'USD|EUR|GBP|JPY|CNY|CNH|RMB|HKD|MOP|TWD|SGD|MYR|THB|IDR|PHP|VND|KRW|INR|PKR|BDT|LKR|AUD|NZD|CAD|MXN|BRL|ARS|CLP|COP|PEN'
+  + '|CHF|SEK|NOK|DKK|PLN|CZK|HUF|RON|TRY|RUB|UAH|ZAR|NGN|KES|EGP|MAD|AED|SAR|QAR|KWD|BHD|OMR|ILS';
+const AMOUNT_TEXT = new RegExp(`^[-+(]?(?:(?:${CURRENCY_PREFIX})\\s?|[A-Z]{0,2}[$€£¥₹]\\s?)?[-+(]?\\d[\\d,]*(?:\\.\\d+)?(?:\\s*[-)]|\\s*[A-Za-z]{1,3})?\\)?$`);
 const isAmountText = (text) => AMOUNT_TEXT.test(text);
 
 /**

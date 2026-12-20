@@ -20,8 +20,8 @@ const {
   headersMatch
 } = require('../../backend/table-file-processing/flow-config');
 const { detachString } = require('../../backend/file-service/common');
-const { cellText, compositeKey, convertTextToNumber, isCalendarDateNumber } = require('../../backend/table-file-processing/cell-text');
-const { classifyExcelNumberFormat } = require('../../backend/xlsx/number-date');
+const { cellText, compositeKey, convertTextToNumber, isCalendarDateNumber, isTimeNumber } = require('../../backend/table-file-processing/cell-text');
+const { classifyExcelNumberFormat, classifyNumericLexical } = require('../../backend/xlsx/number-date');
 const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
@@ -205,12 +205,16 @@ async function writeSummaryWorkbook(savePath, sheets) {
   return writeWorkbookFile(workbook, savePath);
 }
 
-// 明细 xlsx 按 1900 日期系统写出，写出器会给 1904 工作簿里格式带日期、时间写法的数字加 1462 天。时长、当天时刻与分段格式里
-//   按金额那一段显示的数不是日期，保留原来的数值与格式。
+// 明细 xlsx 按 1900 日期系统写出。写出器按整条格式判断：带日期、时间写法的数字当成日期（1904 工作簿的加 1462 天），
+//   不做长数字保护。只有日历日期这样处理；时长、当天时刻保留原来的数值与格式；分段格式里按数字那一段显示（或看不出用哪一段）的数，
+//   与普通数字一样做精度分类，超过 15 位有效数字的按文本保留原文（release/v3.2.33 审查第 4 轮：两个 18 位账号原来写成同一个数）。
 function projectDetailCell(cell, warningCollector) {
-  if (cell && cell.cellType === 'number' && cell.sourceDateSystem === 1904 && cell.outputValue === undefined
+  if (cell && cell.cellType === 'number' && cell.outputValue === undefined
     && classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike && !isCalendarDateNumber(cell)) {
-    return { value: Number(cell.rawLexicalValue) };
+    if (isTimeNumber(cell)) return { value: Number(cell.rawLexicalValue) };
+    const numeric = classifyNumericLexical(cell.rawLexicalValue, cell.sourceFormat);
+    if (!numeric) return { value: String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue), numFmtOverride: '@' };
+    return { value: numeric.outputValue, numFmtOverride: numeric.numFmt };
   }
   return defaultProjectCell(cell, warningCollector);
 }

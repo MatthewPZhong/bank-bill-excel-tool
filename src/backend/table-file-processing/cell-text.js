@@ -84,6 +84,11 @@ function isCalendarDateNumber(cell) {
   return isDateFormattedNumber(cell) && !timeValueKind(cell);
 }
 
+// 只显示时间的数（时长、当天时刻）。
+function isTimeNumber(cell) {
+  return Boolean(timeValueKind(cell));
+}
+
 function dateCellText(cell) {
   const raw = String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue);
   let serial = raw;
@@ -210,6 +215,7 @@ module.exports = {
   convertTextToNumber,
   decimalForSum,
   isCalendarDateNumber,
+  isTimeNumber,
   normalizeNumberText,
   serialToDateText,
   significantDigits

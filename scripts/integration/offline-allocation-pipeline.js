@@ -2,7 +2,7 @@
 //   覆盖：首次启动建表且迁移可重复执行；从账单建模板、设映射与账户映射；两种表头的账单（xlsx 与 csv）一次导入合成一份；
 //         导出文件与 assets/线下调拨单.xlsx 的表头逐列一致，回读后行数、金额合计、账号前导零与日期文本守恒；
 //         有一份账单不合格时整批不入库，csv 的引号没有关闭、金额里的逗号没加引号（混入省略了空列的正常短行也一样）、金额列里是日期格的
-//         同样拦下；日期列存成原生日期的照常读；
+//         同样拦下，行末多写逗号与省略空列的行混在一起、没有被拆开的数字照常读；日期列存成原生日期的照常读；
 //         同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用，账号被改成数字或编码损坏的不导入；
 //         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
 //         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
@@ -264,6 +264,13 @@ async function run() {
       const prepared = ok(await main.service.prepareImport({ filePaths: [source] }));
       assert.equal(prepared.files[0].rowCount, 2);
       main.service.discardImport(prepared.importToken);
+      // 一行末尾多写了逗号、另一行省略了空备注，没有被拆开的数字：照常读（release/v3.2.33 审查第 4 轮）。
+      fs.writeFileSync(source, `\ufeff${[SCB[0].join(','), '18/12/2026,401,0012345678,0098765432,USD,100.00,x,',
+        '18/12/2026,402,0012345678,0098765432,USD,200.00'].join('\r\n')}\r\n`);
+      const mixed = ok(await main.service.prepareImport({ filePaths: [source] }));
+      assert.equal(mixed.files[0].rowCount, 2);
+      main.service.discardImport(mixed.importToken);
+      assert.equal(countRows(main), 5);
     }],
     ['金额列里是日期格：整批不入库，指出单元格存的数；日期列存成原生日期的照常读', async () => {
       const sheet = XLSX.utils.aoa_to_sheet([SCB[0], ['', '000000000000000301', '0012345678', '0098765432', 'USD', '', '']]);

@@ -85,11 +85,11 @@ test('列数对得上、但金额后面紧跟着像被拆开的数字：只计�
   // 不当数字用的列不提示；没有数字列时不提示。
   assert.deepEqual(inspect(4, ['A|1|234.56|USD'], [3]), clean);
   assert.deepEqual(inspect(4, ['A|1|234.56|USD'], []), clean);
-  // 负数、括号、末尾的负号与借贷标记都认得出来；0 与编号不算。
-  for (const line of ['A|-1|234.56|USD', 'A|(1|234.56)|USD', 'A|1|234.56-|USD', 'A|1|234.56CR|USD', 'A|USD 1|234.56|x']) {
-    assert.equal(inspect(4, [line]).suspected.rowCount, line.includes('USD 1') ? 0 : 1, line);
+  // 负数、括号、末尾的负号与借贷标记都认得出来，前面带货币符号、币种代码的也认得出来（审查第 4 轮）；0 与编号不算。
+  for (const line of ['A|-1|234.56|USD', 'A|(1|234.56)|USD', 'A|1|234.56-|USD', 'A|1|234.56CR|USD', 'A|USD 1|234.56|x', 'A|$1|234.56|x', 'A|HK$1|234.56|x']) {
+    assert.equal(inspect(4, [line]).suspected.rowCount, 1, line);
   }
-  for (const line of ['A|0|234|USD', 'A|1|2345|USD', 'A|1.5|234|USD', 'A|1|USD|x', 'A|1||234']) {
+  for (const line of ['A|0|234|USD', 'A|1|2345|USD', 'A|1.5|234|USD', 'A|1|USD|x', 'A|1||234', 'A|INV1|234.56|x', 'A|INV 1|234.56|x']) {
     assert.equal(inspect(4, [line]).suspected.rowCount, 0, line);
   }
 });
@@ -150,6 +150,23 @@ test('纯数字的账号后面是一两位的整数金额：不当成被拆开�
   assert.deepEqual(inspect(3, ['12345678|25|', '22345679|35|x']), clean);
   // 账号列用来分组时一样。
   assert.deepEqual(inspect(3, ['12345678|25|', '22345679|35|'], [1], [0]), clean);
+});
+
+// release/v3.2.33 审查第 4 轮（资金红线）：后面能拼的列多到占满读法上限、金额补了零、小数逗号拆的是前一列而后移的是整数、
+//   余额带货币符号或币种代码，原先都按正常行静默汇总；一行末尾上万个空列时栈溢出。
+test('前面的数字被拆开：后面能拼的列再多、金额补了零、后移的是整数、余额带货币符号，都提示；上万个尾部空列照常', () => {
+  // 表头 Acct, Amount, From, To, C1–C8, Note；Note 省略，后面八列三位数两两都能拼。
+  assert.deepEqual(inspect(13, ['A|1|234.56|123456|654321|101|102|103|104|105|106|107|108'], [1], [0]), hinted(1, 2));
+  // 表头 Acct, Balance, Amount, To, Note：金额 100 补零写成 0000100，加没加引号都一样。
+  for (const line of ['A|1|234.56|"0000100"|123456', 'A|1|234.56|0000100|123456']) assert.deepEqual(inspect(5, [line], [2], [0]), hinted(1, 2), line);
+  // 小数逗号拆开的是余额，后移的金额是整数，每一行都像（没有参照）。表头 Acct, Balance, Amount, From, To, Note。
+  assert.deepEqual(inspect(6, ['A|5000|25|1000|123456|654321', 'B|4000|75|2000|777777|888888'], [2], [0]), hinted(2, 2));
+  // 只按 Group 拆分，没有求和字段。表头 Amount, Group, Note。
+  assert.deepEqual(inspect(3, ['1234|56|12', '2345|12|56'], [], [1]), hinted(2, 2));
+  // 余额带货币符号、币种代码。表头 Acct, Balance, Amount, Note。
+  assert.deepEqual(inspect(4, ['A|$1|234.56|120.75', 'B|USD 2|345.67|500.42'], [2], [0]), hinted(2, 2));
+  // 表头 Seq, Amount, Group，一行末尾一万两千个空列：按统一多出的空列处理。
+  assert.deepEqual(inspect(3, [`1|234.56|A${'|'.repeat(12000)}`], [1], [2]), withTrailing(12000));
 });
 
 test('分组、数透用到的列被前一列挤错了位：同样提示；没有用到的列不算', () => {

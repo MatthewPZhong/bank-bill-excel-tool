@@ -468,6 +468,40 @@ test('金额格式只有零值一段写成时间：两种日期系统的工作�
   assert.deepEqual(amounts.map(({ value, numFmt: shown }) => [value instanceof Date ? value.getTime() / 86400000 + 25569 : value, shown]), [[46357, numFmt], [46357, numFmt]]);
 });
 
+// release/v3.2.33 审查第 4 轮：分段格式里按数字那一段显示的超长数字写进明细 xlsx 时转成了浮点，两个 18 位账号成了同一个数；
+//   未指定字段格式的应与常规格式一样按文本保留原文。
+test('分段格式里按数字那一段显示的超长数字：明细 xlsx 按文本保留原文，两种日期系统一样；短的照常是数字', async (t) => {
+  const JSZip = require('jszip');
+  const { input, output } = await setup(t);
+  const numFmt = '0;[Red](0);hh:mm';
+  const written = ['123456789012345678', '123456789012345679', '42'];
+  const sources = [];
+  for (const date1904 of [false, true]) {
+    const workbook = new ExcelJS.Workbook();
+    workbook.properties.date1904 = date1904;
+    const sheet = workbook.addWorksheet('S1');
+    sheet.addRow(['ID', 'Account']);
+    written.forEach((_, index) => { sheet.addRow([`${date1904 ? 'B' : 'A'}${index}`, 11 + index]).getCell(2).numFmt = numFmt; });
+    const file = path.join(input, date1904 ? 'b-1904.xlsx' : 'a-1900.xlsx');
+    await workbook.xlsx.writeFile(file);
+    // ExcelJS 写数值会先转成浮点，把占位的 11、12、13 换成文件里写全的数。
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const sheetPath = 'xl/worksheets/sheet1.xml';
+    let xml = await zip.file(sheetPath).async('string');
+    written.forEach((value, index) => { xml = xml.replace(`<v>${11 + index}</v>`, `<v>${value}</v>`); });
+    zip.file(sheetPath, xml);
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    sources.push(file);
+  }
+  const result = await run(flowOf({ chain: 'merge', name: '长账号' }, { expectedHeaders: ['ID', 'Account'] }), sources, output);
+  const detail = new ExcelJS.Workbook();
+  await detail.xlsx.readFile(path.join(result.outputDir, '长账号.xlsx'));
+  const cells = [2, 3, 4, 5, 6, 7].map((row) => detail.getWorksheet('COMMON').getRow(row).getCell(2));
+  // ExcelJS 按整条格式把短的读成 Date，换回文件里的数值再比。
+  assert.deepEqual(cells.map(({ value }) => (value instanceof Date ? value.getTime() / 86400000 + 25569 : value)),
+    [...written.slice(0, 2), 42, ...written.slice(0, 2), 42]);
+});
+
 test('未命中的取值组合：值里含控制字符时不会把两种组合并成一种，也不会拆错格', async (t) => {
   const { input, output } = await setup(t);
   const source = path.join(input, 'combo.csv');

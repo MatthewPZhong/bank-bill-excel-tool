@@ -262,8 +262,10 @@ function claimOn({ owner, writings, paymentId }, row, key) {
 }
 
 // 删掉的行按删掉时的号码和内容原样加回来：当作恢复（导回较早导出的文件），即使这个号后来给了同一张 Statement 的另一笔。
-function isPutBack(row, { owner, asNow, paymentId }) {
-  return !owner && asNow && paymentId === rowKey(row);
+//   7 个业务列要与删掉时的相同；只与原始表里的写法相同的不算（删掉前更正过金额时，拆出来的一行可能碰巧是原始表里的金额，
+//   release/v3.2.33 审查第 4 轮），仍可按内容认回，只是不免下面的拒绝。writings 的最后一份是删掉时的写法（没有时只有原始表里的）。
+function isPutBack(row, { owner, writings, paymentId }) {
+  return !owner && writings.length > 1 && paymentId === rowKey(row) && businessKey(writings.at(-1)) === businessKey(row);
 }
 
 // 按内容认出来、但更该留给原位的行退回去，之后按号码认（release/v3.2.33 审查第 1、2 轮）。号码没变的、原样加回来的不用看；其余的：
@@ -349,8 +351,9 @@ function isOpenIn(source, origin) {
 //      更正了 INR）。内容是更正前的、来源自己的号码上又还留着一行的，不论那个号上原来的行有没有去处都算。
 //      只是删掉一笔、其余重新排号的不算。
 //   5. 加回已脱离的原始行，或写回标识列、INR 已不是现在的旧内容（INR 的旧值在原位写回除外），同时同一张 Statement 的另一笔
-//      原位改了 INR：可能是把那一笔拆成两行，拆出来的一行碰巧与旧内容相同。
-//   4、5 都不管删掉的行按删掉时的号码和内容原样加回来（导回较早导出的文件）。
+//      原位改了 INR：可能是把那一笔拆成两行，拆出来的一行碰巧与旧内容相同。写回的是误改过的旧痕（标识列已不是来源现在的）时，
+//      另一笔原位写回以前用过的金额也算改了（release/v3.2.33 审查第 4 轮）。
+//   4、5 都不管删掉的行按删掉时的号码和内容原样加回来（导回较早导出的文件）；只与原始表里的写法相同的不算原样。
 // 已脱离的原始行只是误改过成这样（TRACE：原始表里、离开关联表时都不是），而别的付款现在就是这个标识列时，不凭旧痕认：
 //   别的付款有没有去处的按第 1 条拒绝，都有去处的退回去按号码认（通常是新加的一行，没有来源）。
 // 返回 Map(行 → 它指着的来源，见 viewOf)；凭旧痕认错的从 claims、resolved、taken 里去掉。
@@ -472,6 +475,12 @@ function misplacedRows(context) {
     if (claim.evidence !== EVIDENCE.TRACE || pointsElsewhere(row, [EVIDENCE.TRACE, EVIDENCE.TRACE], true, claimedText(claim))) continue;
     if (claim.owner) {
       refuseSplit(row, claim);
+      // 别的付款现在就是这个标识列，INR 又在这次改了（含写回以前用过的金额，recut 里没有）：也可能是删掉这一笔、把那一笔
+      //   拆出来的一行放到了它的号上（release/v3.2.33 审查第 4 轮）。来源现在的标识列已不同，不在这些付款里。
+      if (!misplaced.has(row) && amountChanged.has(identityKeys(row)[0])) {
+        const holders = holdersOf(row);
+        if (holders.length) misplaced.set(row, { ...placedView(holders), ...claimedText(claim) });
+      }
       continue;
     }
     if (!holdersOf(row).length) continue;

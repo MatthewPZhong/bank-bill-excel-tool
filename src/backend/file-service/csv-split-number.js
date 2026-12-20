@@ -4,18 +4,22 @@
 //   csv 没有单元格坐标，各列全靠逗号数出来：1,234.56 没加引号就成了 1 | 234.56 两格，小数逗号的 1234,56 也一样，后面的列全都错位。
 //   千分位逗号、小数逗号一个文件只会用其中一种，两种写法分开看。每一行先找出能拼回去的相邻几格，拼回去得到另一种读法：
 //   - 拼回去以后，金额列要是金额、空白或占位的「-」，账户列不能是拼出来的数字，币种列不能丢掉原来认得出的币种；
-//     小数逗号的读法里，没拼的金额不能带小数点（同一份文件不会两种小数写法都用）；
+//     小数逗号的读法里，没拼的金额不能带小数点（同一份文件不会两种小数写法都用）。金额列读到没拼过、带前导零的整数（0000100）
+//     多半是账号或代码，但也可能是补零写的金额：这样的读法只算没把握，不据此整份拒绝；
 //   - 比表头多出空列的行：拼回去以后不比表头多，才算像被拆开。这样的行全都像（小数逗号的还要金额列自己是拼出来的、不全是 0），
 //     就是多出的列的来历，由调用方整份拒绝；
 //   - 其余的行拿不像被拆开的行做参照，比较各列的内容种类（空白、数字、日期、文字），看两种读法哪种与参照更一致。
 //     千分位的拼法（1 | 234.56）很少是巧合，拿不准就提示；参照行有 20 行以上、照原样读明显更一致的，或者看得出导出程序会给带逗号的
 //     数字加引号的（有加了引号、带逗号的数字，又没有不需要引号却加了的格），不提示。照原样读更一致、只是参照行不够多的，算没把握
 //     （序号 2 后面跟着金额 170.87 也会拼成 2,170.87）。
-//     小数逗号的拼法（1234 | 56）常常是巧合（金额后面跟着两位数的代码），拼回去明显更一致，或者没有参照行（每一行都像）才提示。
+//     小数逗号的拼法（1234 | 56）常常是巧合（金额后面跟着两位数的代码），拼回去明显更一致，或者没有参照行（每一行都像）才提示；
+//     没有参照行、拼的又不是金额列自己（是余额、分组前面那一列被拆开），算没把握。
 //   更有把握的情形：金额列读到的是带前导零的尾巴（00、05、000，金额不会这样写）、拼回去后成了前一格的小数或千分位，或者币种列
 //     原来读到的不是币种、拼回去后是认得的币种，一律算像，小数逗号的读法也不再要求没拼的金额不带小数点；
 //     文件里有加了引号的小数逗号数字（"1365,36"），说明用的是小数逗号，小数逗号的拼法就不必非得拼在金额列自己身上。
-//   拼回去以后用到的列（relevantColumns：金额、账户、分组、币种）的值没有变的，不算。逐行判断，不留原文（文件可能有上千万行）。
+//   拼回去以后用到的列（relevantColumns：金额、账户、分组、币种）的值没有变的，不算。只有落在用到的列及以前的拼法会改变取值，
+//   逐种列出；之后的格只算最多还能拼掉几格（看多出的列是不是这么来的）。拼法多到列不完的行只提示，不当成多出列的来历。
+//   逐行判断，不留原文（文件可能有上千万行）。
 
 const { normalizeCell } = require('./common');
 
@@ -24,12 +28,13 @@ const DECIMAL = 1;
 const STYLES = [THOUSANDS, DECIMAL];
 // 15 位有效数字按印度式（12,34,567.89）最多写成 7 段。
 const MAX_PARTS = 7;
-// 一行最多看多少种拼法；能拼的地方多到这个程度的行本来就少见。
-const MAX_READINGS = 32;
+// 一行最多列出多少种拼法（只数用到的列及以前的）；列不完的行按拿不准处理。
+const MAX_READINGS = 128;
 const SUPPRESS_REFERENCE_ROWS = 20;
 // 参照行与读法分组的上限：超出的行一律按拿不准处理（千分位提示，小数逗号按没有参照）。
 const MAX_GROUPS = 10000;
 const PLACEHOLDER = /^(?:[^\p{L}\p{N}]*|n\/?a|nil|null|none)$/iu;
+const NON_ZERO = /[1-9]/;
 // 加了引号的小数逗号数字（1365,36、1.234,56、-4,5 EUR）。
 const DECIMAL_COMMA_NUMBER = /^[-+(]?(?:\d{1,3}(?:\.\d{3})+|\d+),\d{1,2}(?:\s*[-)]|\s*[A-Za-z]{1,3})?$/;
 const DATE_LIKE = /^\d{1,4}([-/.])\d{1,2}\1\d{1,4}(?:\D|$)|^\d{1,2}:\d{2}(?:\D|$)/;
@@ -128,7 +133,7 @@ function createSplitNumberCheck({
       if (!cell || cell.text === '' || PLACEHOLDER.test(cell.text)) continue;
       // 小数逗号的读法里，加了引号的小数逗号数字（"4,43"）与这种写法一致，就算本模块认不出也照样算金额。
       if (!isAmountText(cell.text) && !(style === DECIMAL && !cell.joined && DECIMAL_COMMA_NUMBER.test(cell.text))) return false;
-      if (!cell.joined && (/^0\d{3,}$/.test(cell.text) || (style === DECIMAL && !reading.evidence && /\.\d{1,2}(?!\d)/.test(cell.text)))) return false;
+      if (!cell.joined && style === DECIMAL && !reading.evidence && /\.\d{1,2}(?!\d)/.test(cell.text)) return false;
     }
     if (accountColumns.some((column) => reading.cells[column] && reading.cells[column].joined)) return false;
     return !currencyColumns.some((column) => isCurrency(textOf(plain, column)) && !isCurrency(textOf(reading.cells, column)));
@@ -156,31 +161,85 @@ function createSplitNumberCheck({
     }
   };
 
-  // 一行在某种写法下所有拼法：[{ cells, reduction, tails }]，cells 为拼回去以后的各格（拼出来的格带 joined），tails 为并进前一格的原列。
-  //   joins：各列起能拼成的数（joinsAt 的结果，没有的为空）。
-  function readingsOf(cells, joins) {
+  // 用到的列里最靠后的一列：拼法落在它之后，用到的列的值都不变。
+  const lastColumn = Math.max(-1, ...relevantColumns, ...amountColumns, ...accountColumns, ...currencyColumns);
+
+  // 从各列起往后互不重叠地拼，最多能少掉几格：best[下标]；其中拼出不全是 0 的数时最多能少掉几格：nonZero[下标]（拼不出为 -1）。
+  //   看多出的列是不是这么来的。
+  function tailOf(joins, length) {
+    const best = new Array(length + 1).fill(0);
+    const nonZero = new Array(length + 1).fill(-1);
+    for (let index = length - 1; index >= 0; index -= 1) {
+      let value = best[index + 1];
+      let withNonZero = nonZero[index + 1];
+      for (const { parts, text } of joins[index] || []) {
+        value = Math.max(value, parts - 1 + best[index + parts]);
+        const rest = NON_ZERO.test(text) ? best[index + parts] : nonZero[index + parts];
+        if (rest >= 0) withNonZero = Math.max(withNonZero, parts - 1 + rest);
+      }
+      best[index] = value;
+      nonZero[index] = withNonZero;
+    }
+    return { best, nonZero };
+  }
+
+  // 一行在某种写法下的各种拼法：{ readings, truncated }。只逐种列出落在用到的列及以前的拼法，之后的格照原样接上（只到表头宽度）。
+  //   每种拼法：cells 为拼回去以后的各格（拼出来的格带 joined），tails 为并进前一格的原列；reduction 为最多能少掉几格（含之后的格
+  //   还能拼掉的），nonZeroReduction 为其中拼出不全是 0 的数时最多能少掉几格（没有为 -1），nonZero 为这种拼法或之后的格拼得出不全是 0 的数。
+  //   withPlain：前面一处没拼、只有之后的格能拼的也列出（比表头多出列的行看多出的列时用）。超过 MAX_READINGS 种的为 truncated。
+  //   joins：各列起能拼成的数；tail：tailOf 的结果。用显式栈逐格往下走，不递归（一行可能有上万列）。
+  function readingsOf(cells, joins, width, tail, withPlain) {
     const readings = [];
     const out = [];
     const tails = [];
-    const walk = (index) => {
-      if (readings.length >= MAX_READINGS) return;
-      if (index >= cells.length) {
-        if (tails.length) readings.push({ cells: [...out], reduction: cells.length - out.length, tails: [...tails] });
-        return;
-      }
-      out.push(cells[index]);
-      walk(index + 1);
-      out.pop();
-      for (const { parts, text } of joins[index] || []) {
-        out.push({ text, joined: true });
-        for (let part = 1; part < parts; part += 1) tails.push(index + part);
-        walk(index + parts);
-        tails.length -= parts - 1;
-        out.pop();
-      }
+    const frames = []; // { index, option }：option 为 0 时这一格照原样，k 时用 joins[index][k - 1]
+    let joinedNonZero = 0;
+    let index = 0;
+    const take = (frame) => {
+      const { parts, text } = joins[frame.index][frame.option - 1];
+      out.push({ text, joined: true });
+      for (let part = 1; part < parts; part += 1) tails.push(frame.index + part);
+      if (NON_ZERO.test(text)) joinedNonZero += 1;
+      index = frame.index + parts;
     };
-    walk(0);
-    return readings;
+    const undo = (frame) => {
+      out.pop();
+      if (!frame.option) return;
+      const { parts, text } = joins[frame.index][frame.option - 1];
+      tails.length -= parts - 1;
+      if (NON_ZERO.test(text)) joinedNonZero -= 1;
+    };
+    for (;;) {
+      if (index < cells.length && out.length <= lastColumn) {
+        frames.push({ index, option: 0 });
+        out.push(cells[index]);
+        index += 1;
+        continue;
+      }
+      if (tails.length || (withPlain && tail.best[index] > 0)) {
+        if (readings.length >= MAX_READINGS) return { readings, truncated: true };
+        const front = index - out.length;
+        const nonZeroTail = tail.nonZero[index];
+        readings.push({
+          cells: out.concat(cells.slice(index, index + Math.max(0, width - out.length))),
+          tails: [...tails],
+          reduction: front + tail.best[index],
+          nonZeroReduction: joinedNonZero ? front + tail.best[index] : (nonZeroTail >= 0 ? front + nonZeroTail : -1),
+          nonZero: joinedNonZero > 0 || nonZeroTail >= 0
+        });
+      }
+      // 退回到还有别的拼法可试的那一格。
+      let frame = frames.at(-1);
+      while (frame) {
+        undo(frame);
+        frame.option += 1;
+        if (frame.option <= (joins[frame.index] || []).length) break;
+        frames.pop();
+        frame = frames.at(-1);
+      }
+      if (!frame) return { readings, truncated: false };
+      take(frame);
+    }
   }
 
   function add(rawTexts, quotedColumns, rowIndex, width) {
@@ -223,28 +282,47 @@ function createSplitNumberCheck({
     const references = [];
     STYLES.forEach((style) => {
       const state = states[style];
-      const readings = (joinsByStyle[style] ? readingsOf(cells, joinsByStyle[style]) : []).filter((reading) => {
+      const joins = joinsByStyle[style];
+      if (!joins) {
+        references.push(style);
+        return;
+      }
+      const { readings: all, truncated } = readingsOf(cells, joins, width, tailOf(joins, cells.length), extra > 0);
+      const readings = all.filter((reading) => {
         reading.evidence = reading.tails.some((column) => amounts.has(column) && /^0\d/.test(texts[column]))
           || currencyColumns.some((column) => !isCurrency(textOf(cells, column)) && isCurrency(textOf(reading.cells, column)));
+        // 金额列读到没拼过、带前导零的整数：可能是补零的金额，也可能是挪过来的账号，没把握。
+        reading.weak = !reading.evidence && amountColumns.some((column) => {
+          const cell = reading.cells[column];
+          return cell && !cell.joined && /^0\d{3,}$/.test(cell.text);
+        });
+        // 金额列拼回去以后都有数（没有金额列时也算）：纯数字的账号后面接着一两位的整数金额，拼回去金额列就空了，不是这一种。
+        reading.filled = amountColumns.every((column) => {
+          const cell = reading.cells[column];
+          return cell && cell.text !== '' && !PLACEHOLDER.test(cell.text);
+        });
         return fits(reading, cells, style);
       });
       const joinedAmount = (reading) => amountColumns.some((column) => reading.cells[column] && reading.cells[column].joined);
-      const nonZero = (reading) => reading.cells.some((cell) => cell.joined && /[1-9]/.test(cell.text));
       if (extra > 0) {
-        const covering = readings.filter((reading) => reading.reduction >= extra
+        // 金额列是带前导零的整数的读法不算多出列的来历（序号 1 | 234.56 后面跟着 0012345 这样的账号也会这样拼）。
+        const covering = readings.filter((reading) => !reading.weak && reading.reduction >= extra
           && (style === THOUSANDS || decimalCommaQuoted || joinedAmount(reading) || reading.evidence));
         if (covering.length) state.extraSplit += 1;
-        if (covering.some(nonZero)) state.extraNonZero = true;
+        if (covering.some((reading) => reading.nonZeroReduction >= extra)) state.extraNonZero = true;
       }
       const relevant = readings.filter((reading) => changes(reading.cells, cells));
-      if (!relevant.length) {
+      if (!relevant.length && !truncated) {
         references.push(style);
         return;
       }
       plainKinds = plainKinds || kindsOf(cells, width);
-      if (style === DECIMAL && relevant.some(nonZero)) state.nonZero = true;
-      // 读法的标记：+ 拼在金额列自己身上，! 更有把握的情形。
-      parts.push(`${style}:${relevant.map((reading) => `${kindsOf(reading.cells, width)}${joinedAmount(reading) ? '+' : ''}${reading.evidence ? '!' : ''}`).join('/')}`);
+      if (style === DECIMAL && relevant.some((reading) => reading.nonZero)) state.nonZero = true;
+      // 读法的标记：+ 拼在金额列自己身上，! 更有把握的情形，~ 没把握（金额列是带前导零的整数），* 金额列拼回去以后都有数；? 拼法列不完。
+      //   种类与标记一样的读法只留一个。
+      const tokens = new Set(relevant.map((reading) => `${kindsOf(reading.cells, width)}${joinedAmount(reading) ? '+' : ''}${reading.evidence ? '!' : ''}${reading.weak ? '~' : ''}${reading.filled ? '*' : ''}`));
+      if (truncated) tokens.add('?');
+      parts.push(`${style}:${[...tokens].join('/')}`);
     });
     if (references.length) noteReference(texts, width, references);
     if (!parts.length) return;
@@ -279,21 +357,33 @@ function createSplitNumberCheck({
   };
   const fewer = (left, right) => left[0] < right[0] || (left[0] === right[0] && left[1] < right[1]);
 
-  // 一组行像不像被拆开：0 不像，1 像但没把握，2 有把握。
+  // 某种写法下的几种读法像不像被拆开：0 不像，1 像但没把握，2 有把握。
+  function levelOf(style, plainKinds, readings) {
+    const state = states[style];
+    if (readings.some((reading) => reading.includes('!'))) return 2;
+    const plain = conflicts(plainKinds, state.seen);
+    const best = readings.map((reading) => conflicts(reading.replace(/[+!~*]+$/, ''), state.seen)).reduce((left, right) => (fewer(right, left) ? right : left));
+    if (style === THOUSANDS) {
+      if ((state.refs >= SUPPRESS_REFERENCE_ROWS && fewer(plain, best)) || (quotedCommaNumber && !quotedUnneeded && !fewer(best, plain))) return 0;
+      return fewer(plain, best) ? 1 : 2;
+    }
+    if (fewer(best, plain) || (state.amountRefs === 0 && state.nonZero && (decimalCommaQuoted || readings.some((reading) => reading.includes('+'))))) return 2;
+    // 没有参照行（每一行都像），拼的却不是金额列自己：可能是余额或分组前面那一列被拆开，金额、分组跟着挪了位，也可能是巧合。
+    //   拼回去以后金额列还都有数的才算。
+    const noReference = amountColumns.length ? state.amountRefs === 0 : state.refs === 0;
+    return noReference && state.nonZero && readings.some((reading) => reading.includes('*')) ? 1 : 0;
+  }
+
+  // 一组行像不像被拆开：两种写法里取高的。读法全都没把握（~）的最多算 1；拼法列不完（?）的至少算 1。
   function suspicionOf(group) {
     const [plainKinds, ...parts] = group.key.split('|');
     return Math.max(...parts.map((part) => {
       const style = Number(part[0]);
-      const state = states[style];
-      const readings = part.slice(2).split('/');
-      if (readings.some((reading) => reading.endsWith('!'))) return 2;
-      const plain = conflicts(plainKinds, state.seen);
-      const best = readings.map((reading) => conflicts(reading.replace(/[+!]+$/, ''), state.seen)).reduce((left, right) => (fewer(right, left) ? right : left));
-      if (style === THOUSANDS) {
-        if ((state.refs >= SUPPRESS_REFERENCE_ROWS && fewer(plain, best)) || (quotedCommaNumber && !quotedUnneeded && !fewer(best, plain))) return 0;
-        return fewer(plain, best) ? 1 : 2;
-      }
-      return fewer(best, plain) || (state.amountRefs === 0 && state.nonZero && (decimalCommaQuoted || readings.some((reading) => reading.endsWith('+')))) ? 2 : 0;
+      const tokens = part.slice(2).split('/');
+      const readings = tokens.filter((token) => token !== '?');
+      let level = readings.length ? levelOf(style, plainKinds, readings) : 0;
+      if (readings.length && readings.every((reading) => reading.includes('~'))) level = Math.min(level, 1);
+      return tokens.includes('?') ? Math.max(level, 1) : level;
     }));
   }
 

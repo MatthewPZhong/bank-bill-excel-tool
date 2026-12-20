@@ -357,6 +357,58 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  // release/v3.2.33 审查第 4 轮：读取流程返回前连点【修改】开出两个编辑窗，后保存的旧草稿覆盖先保存的设置；
+  //   读取期间离开再进入本模块，旧请求返回时自行弹出编辑窗。
+  await test('表格文件数据处理：读取流程时连点【修改】只开一个编辑窗；读取期间关掉流程设置、或离开再进入本模块，读到的结果不再弹出编辑窗', async () => {
+    await setup({ hold: ['getFlow'] });
+    const result = await js(`(async () => {
+      const out = {};
+      const card = () => tf.root.querySelector('.table-file-flows-card');
+      const titles = () => [...tf.root.children].map((child) => child.querySelector('.dialog-title')?.textContent || '');
+      const edit = () => card().querySelector('[data-flow-action="edit"][data-id="1"]').click();
+      tf.controller.commands.openFlowSettings();
+      await tf.settle();
+      edit();
+      edit();
+      card().querySelector('[data-action="add-flow"]').click();
+      await tf.settle();
+      out.waiting = { titles: titles(), reads: tf.count('getFlow') };
+      tf.hold.getFlow.resolve();
+      await tf.settle();
+      out.opened = { titles: titles(), reads: tf.count('getFlow') };
+      tf.click('cancel');
+      await tf.settle();
+
+      tf.hold.getFlow = tf.defer();
+      edit();
+      await tf.settle();
+      tf.click('return');
+      await tf.settle();
+      tf.hold.getFlow.resolve();
+      await tf.settle();
+      out.closedFirst = { titles: titles(), reads: tf.count('getFlow') };
+
+      tf.controller.commands.openFlowSettings();
+      await tf.settle();
+      tf.hold.getFlow = tf.defer();
+      edit();
+      await tf.settle();
+      out.leave = tf.controller.leave().status;
+      await tf.controller.enter();
+      tf.hold.getFlow.resolve();
+      await tf.settle();
+      out.reentered = { titles: titles(), reads: tf.count('getFlow') };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.waiting, { titles: ['流程设置'], reads: 1 });
+    assert.deepEqual(result.opened, { titles: ['流程设置', '修改流程'], reads: 1 });
+    assert.deepEqual(result.closedFirst, { titles: [], reads: 2 });
+    assert.equal(result.leave, 'left');
+    assert.deepEqual(result.reentered, { titles: [], reads: 3 });
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('表格文件数据处理：换样例文件后，用到的字段不在新表头里时照样显示原字段并注明（含数透表的列字段），保存时交给后端指出', async () => {
     await setup();
     const result = await js(`(async () => {

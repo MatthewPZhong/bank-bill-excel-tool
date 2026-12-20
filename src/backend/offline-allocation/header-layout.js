@@ -76,6 +76,7 @@ function inspectHeaderLayout({
 //   各行列数不一、多出来的列有内容，或者多出列的行全都像有数字被拆开（多出的列就是这么来的），说明有逗号没加引号，
 //   后面的列都错了位。其余的行像被拆开、拼回去又更说得通的：多出列、又有把握的不生成，别的（列数对得上的多是行末少写了空列）
 //   记在 splitRows 里，只提示。
+//   比表头少列的行（行末省略了空列）不参与列数是否一致的判断（release/v3.2.33 审查第 4 轮，与表格文件数据处理一致）。
 //   拆开的判断见 file-service/csv-split-number.js。amountColumns、accountColumns、currencyColumns：映射到金额、账户、币种的列；
 //   quotedColumns：各行写了引号的列（与 rows 一一对应），它们不会是被逗号拆出来的。
 // 返回 { brokenRows: Map<行号, 多出的列数>, splitRows: Set<行号>, trailingColumns: 每行末尾多出的空列数 }。
@@ -93,7 +94,8 @@ function inspectCsvColumns({
     splits.add(cells, quotedColumns && quotedColumns[rowNumber - firstRowNumber], rowNumber, width);
     return { rowNumber, cells, extra: cells.length - width };
   });
-  const uniform = new Set(lines.map(({ extra }) => extra)).size === 1;
+  const full = lines.filter(({ extra }) => extra >= 0);
+  const uniform = new Set(full.map(({ extra }) => extra)).size <= 1;
   const { everyExtraRowSplit, suspected } = splits.finish();
   const broken = lines.filter((line) => line.extra > 0 && (
     !uniform || everyExtraRowSplit || suspected.firmRows.has(line.rowNumber) || line.cells.slice(-line.extra).some((cell) => normalizeCell(cell) !== '')
@@ -102,7 +104,7 @@ function inspectCsvColumns({
   return {
     brokenRows,
     splitRows: new Set([...suspected.rows].filter((rowNumber) => !brokenRows.has(rowNumber))),
-    trailingColumns: uniform && !broken.length ? Math.max(0, lines[0].extra) : 0
+    trailingColumns: uniform && !broken.length && full.length ? full[0].extra : 0
   };
 }
 

@@ -484,7 +484,9 @@
     // —— 流程设置 ——
 
     function openFlowSettings() {
-      const settings = { flows: [], busy: false };
+      // busy：删除进行中，不能关闭；editing：正在读取或编辑一个流程，【修改】【新增流程】不再响应（连点只开一个编辑窗），
+      //   但不挡关闭与离开本模块。
+      const settings = { flows: [], busy: false, editing: false };
       const modal = mountDialog({
         title: '流程设置',
         parent: null,
@@ -526,7 +528,7 @@
         body.querySelectorAll('[data-flow-action]').forEach((button) => {
           button.addEventListener('click', () => {
             const flow = settings.flows.find((item) => String(item.id) === button.dataset.id);
-            if (!flow || settings.busy) return;
+            if (!flow || settings.busy || settings.editing) return;
             if (button.dataset.flowAction === 'edit') editFlow(flow.id);
             else removeFlow(flow);
           });
@@ -541,7 +543,13 @@
       }
 
       async function editFlow(id) {
-        const saved = await openFlowEditor(id);
+        settings.editing = true;
+        let saved = false;
+        try {
+          saved = await openFlowEditor(id, modal);
+        } finally {
+          settings.editing = false;
+        }
         if (saved && modal.isCurrent()) await load();
       }
 
@@ -566,7 +574,7 @@
         if (modal.isCurrent()) await load();
       }
 
-      modal.dialog.querySelector('[data-action="add-flow"]').addEventListener('click', () => { if (!settings.busy) editFlow(null); });
+      modal.dialog.querySelector('[data-action="add-flow"]').addEventListener('click', () => { if (!settings.busy && !settings.editing) editFlow(null); });
       modal.dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
       settings.flows = state.flows;
       draw();
@@ -706,13 +714,15 @@
         </section>`;
     }
 
-    // 打开新增 / 修改流程；保存成功得到 true。
-    async function openFlowEditor(id) {
+    // 打开新增 / 修改流程；保存成功得到 true。owner：发起的「流程设置」弹窗。读取期间离开了本模块（再进入也算）、
+    //   或者关掉了流程设置，读到的结果作废，不再弹出编辑窗。
+    async function openFlowEditor(id, owner = null) {
       let draft = emptyDraft();
       if (id != null) {
+        const generation = renderGeneration;
         let loaded;
         try { loaded = await api.getFlow(id); } catch (error) { loaded = { status: 'error', message: error && error.message ? error.message : String(error) }; }
-        if (!live()) return false;
+        if (!live(generation) || (owner && !owner.isCurrent())) return false;
         if (!succeeded(loaded)) { await reportOutcome('读取流程失败', loaded, '读取未完成'); return false; }
         draft = draftFromFlow(loaded.flow);
       }

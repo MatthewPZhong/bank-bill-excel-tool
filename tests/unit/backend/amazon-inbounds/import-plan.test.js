@@ -982,6 +982,30 @@ test('加回之前删掉的一笔，同时同一张 Statement 的另一笔原位
   assert.deepEqual(bothOrders(current, [same('0001', '250'), same('0003', '100')], gone, [former(11, 's', inr('250'))]), accepted(['0001', 11], ['0003', 12]));
 });
 
+// release/v3.2.33 审查第 4 轮（资金红线）：a 曾误改成 b 的内容（30），改回来时 b 由 70 更正为 100。之后删掉 a、把 b 拆成 30 与 70：
+//   0001 的内容只是 a 误改过的旧痕，b 留在原位的 70 又是它以前的金额，两行都能对上旧痕，原先照收，0001 仍挂在 a 的来源上。
+test('一笔写回误改过的旧内容，别的付款现在就是这个标识列、INR 又在这次改了（含写回以前的金额）：整份拒绝', () => {
+  const current = [owned(1, '0001', 'a', 11, inr('30')), owned(2, '0002', 'b', 12, inr('100'))];
+  const writings = [former(11, 'a', inr('30')), former(11, 'b', inr('30')), former(12, 'b', inr('70')), former(12, 'b', inr('100'))];
+  for (const rest of [at('0002', 'b', inr('70')), at('0002', 'b', inr('70', fixer)), at('0002', 'b', inr('60'))]) {
+    assert.deepEqual(bothOrders(current, [at('0001', 'b', inr('30')), rest], [], writings).refused, [['0001', ['0002']]], `${rest.payableInr} ${rest.approvedBy}`);
+  }
+  // b 的金额没变：照旧按 a 以前的内容认（导回误改期间导出的文件）。
+  assert.deepEqual(bothOrders(current, [at('0001', 'b', inr('30')), at('0002', 'b', inr('100'))], [], writings), accepted(['0001', 11]));
+});
+
+// release/v3.2.33 审查第 4 轮（资金红线）：12 原始表里是 30，更正成 50 之后从 0002 删掉。把 0001 的 100 拆成 70 与 30、30 放在 0002 上：
+//   与原始表里的写法相同，却不是删掉时的内容，原先按原样加回照收，之后删除 12 的原始表会带走这 30。
+test('加回删掉的一笔只有号码与删掉时的内容都相同才算原样加回；只与原始表里的写法相同、另一笔又改了 INR 时整份拒绝', () => {
+  const current = [ownedSame(1, '0001', 11, '100')];
+  const snapshot = same('0002', '50');
+  const gone = [{ ...detached(12, 's', { ...snapshot, runId: 2 }), payableInr: '30', approvedBy: snapshot.approvedBy }];
+  for (const writings of [[former(12, 's', inr('30')), former(12, 's', inr('50'))], []]) {
+    assert.deepEqual(bothOrders(current, [same('0001', '70'), same('0002', '30')], gone, writings).refused, [['0002', ['0001']]]);
+    assert.deepEqual(bothOrders(current, [same('0001', '70'), same('0002', '50')], gone, writings), accepted(['0001', 11], ['0002', 12]));
+  }
+});
+
 test('同一张 Statement 金额也相同的两笔：原位改了审批人、碰巧与另一笔一样时，原位那一行保留自己的来源', () => {
   // 12 已经删掉。
   assert.deepEqual(bothOrders([ownedSame(1, '0001', 11, '100')], [same('0001', '100', fixer)], [goneSame(12, '0002', '100', fixer)]), accepted(['0001', 11]));
