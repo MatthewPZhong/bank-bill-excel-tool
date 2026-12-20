@@ -60,7 +60,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         saveFlow: (payload) => tf.respond('saveFlow', payload, { status: 'success', id: 3, message: '已保存流程「新流程」' }),
         deleteFlow: (id) => tf.respond('deleteFlow', id, { status: 'success', message: '已删除流程「单文件按行拆」' }),
         readSampleHeaders: () => tf.respond('readSampleHeaders', undefined, { status: 'success', fileName: '样例.xlsx', headers: ['Currency', 'Region', 'Amount'] }),
-        importFiles: () => tf.respond('importFiles', undefined, { status: 'success' }),
+        importFiles: (payload) => tf.respond('importFiles', payload, { status: 'success' }),
         run: (payload) => tf.respond('run', payload, { status: 'success', tone: 'success', runId: 12, outputDir: '/fixture/out/月度流水拆分_20260811_093000',
           message: '运行完成：输入 3 个文件 9 行，输出 3 个文件 9 行，行数核对一致。输出文件夹：月度流水拆分_20260811_093000',
           detailLines: ['输出位置：/fixture/out/月度流水拆分_20260811_093000'] }),
@@ -146,6 +146,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       tf.state.selection = { fileCount: 3, ok: true, tone: 'info', message: '已选 3 个文件（共 13.1 KB），表头与流程一致' };
       await tf.controller.commands.import();
       out.ok = { status: tf.status(), dialogs: tf.root.children.length };
+      out.importPayload = tf.last('importFiles');
       tf.results.importFiles = [{ status: 'busy', message: '正在运行流程，请等它结束' }];
       await tf.controller.commands.import();
       out.busy = { title: tf.title(), tone: tf.top().querySelector('.table-file-message').dataset.tone };
@@ -167,6 +168,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.mismatch, { title: '导入的文件有问题', items: ['流水_3.csv', '第 3 列：流程要求「Amount」，文件是「Amt」'],
       status: '已选 3 个文件，其中 1 个表头与流程不一致', tone: 'error' });
     assert.deepEqual(result.ok, { status: '已选 3 个文件（共 13.1 KB），表头与流程一致', dialogs: 0 });
+    assert.deepEqual(result.importPayload, { flowId: 1 }, '导入时带上所选流程，文件记在它名下');
     assert.deepEqual(result.busy, { title: '导入失败', tone: 'warning' });
     assert.equal(result.leave, 'left');
     assert.deepEqual(result.errors, []);
@@ -450,7 +452,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.exported.title, '已导出');
     assert.match(result.exported.text, /已导出 2 条执行记录：\/fixture\/执行记录\.xlsx/);
     assert.deepEqual(result.inputs, { heading: '输入文件', headers: ['运行时间', '流程名称', '顺序', '文件名', '大小', 'sheet 数', '行数'], section: 'inputs', longNameWraps: true });
-    assert.deepEqual(result.outputs, { heading: '输出文件', headers: ['运行时间', '流程名称', '文件名', '类型', '大小', 'sheet 数', '行数'] });
+    assert.deepEqual(result.outputs, { heading: '输出文件', headers: ['运行时间', '流程名称', '文件名', '类型', '大小', 'sheet 数', '行数', '输出文件夹'] });
     assert.deepEqual(result.loadError, { text: '读取失败：数据库正忙 重试', exportDisabled: true });
     assert.equal(result.retried, '共 1 条');
     assert.equal(result.closed, 0);

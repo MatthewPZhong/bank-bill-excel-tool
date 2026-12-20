@@ -64,6 +64,10 @@ test('转数字只规整英式千分位与括号负数；其余写法、超过 1
 test('求和取值：xlsx 数字按 15 位有效数字，文本按原文精确解析，转不成返回 null', () => {
   assert.equal(decimalForSum(numberCell('0.30000000000000004'), '0.30000000000000004'), '0.3');
   assert.equal(decimalForSum(numberCell('100.5'), '100.5'), '100.5');
+  // 日期格式的单元格不是金额：正常日期与转不成日期文字的越界序列号都按「转不成数字」计，不参与求和。
+  assert.equal(decimalForSum(numberCell('46027', 'yyyy-mm-dd'), '2026-01-05'), null);
+  assert.equal(decimalForSum(numberCell('2958466', 'yyyy-mm-dd'), '2958466'), null);
+  assert.equal(decimalForSum(numberCell('-5', 'yyyy-mm-dd'), '-5'), null);
   assert.equal(decimalForSum({ cellType: 'text' }, '1,234.50'), '1234.5');
   assert.equal(decimalForSum({ cellType: 'text' }, '(5)'), '-5');
   assert.equal(decimalForSum({ cellType: 'text' }, '0.1234567890123456789'), '0.1234567890123456789', '文本不丢精度');

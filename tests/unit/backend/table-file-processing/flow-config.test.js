@@ -108,6 +108,20 @@ test('输出设置与数透表的校验', () => {
   rejects(flow({}, { output: { format: 'xlsx', fieldFormats: [{ field: 'Amount', type: 'date' }] } }), /没有选数据格式/);
   rejects(flow({}, { pivots: [pivot({ sheetName: 'common(2)' })] }), /与明细 sheet 重名/);
   rejects(flow({}, { pivots: [pivot({ sheetName: 'a/b' })] }), /不能包含/);
+  rejects(flow({}, { pivots: [pivot({ sheetName: 'History' })] }), /Excel 的保留名称/);
+  // 输出 csv 时字段格式不生效、界面上也改不了：没填完或对不上表头的行直接丢掉，不拦着保存；填好的保留。
+  const csvOutput = normalizeFlow(flow({}, { output: { format: 'csv', fieldFormats: [
+    { field: '', type: 'number' }, { field: 'Amount', type: 'number' }, { field: 'Gone', type: 'text' }, { field: 'Amount', type: 'text' }, { field: 'Date', type: '' }
+  ] } }));
+  assert.deepEqual(csvOutput.config.output, { format: 'csv', fieldFormats: [{ field: 'Amount', type: 'number' }] });
+  rejects(flow({}, { output: { format: 'xlsx', fieldFormats: [{ field: '', type: 'number' }] } }), /字段格式第 1 行/);
+  // 数量上限按丢掉无效行之后算：200 个填好的加 1 个空行可以保存，201 个填好的不行。
+  const wide = Array.from({ length: 201 }, (_item, index) => `F${index + 1}`);
+  const wideFormats = wide.map((field) => ({ field, type: 'text' }));
+  const wideFlow = (fieldFormats, format = 'csv') => ({ name: '宽表', chain: 'merge', config: { expectedHeaders: wide, output: { format, fieldFormats }, pivots: [] } });
+  assert.equal(normalizeFlow(wideFlow([...wideFormats.slice(0, 200), { field: '', type: 'number' }])).config.output.fieldFormats.length, 200);
+  rejects(wideFlow(wideFormats), /字段格式最多配置 200 个/);
+  rejects(wideFlow(wideFormats, 'xlsx'), /字段格式最多配置 200 个/);
   rejects(flow({}, { pivots: [pivot(), pivot({ sheetName: ' 汇总 ' })] }), /与前面的数透表重复/);
   rejects(flow({}, { pivots: [pivot({ rowFields: [] })] }), /至少要选一个行字段/);
   rejects(flow({}, { pivots: [pivot({ columnField: 'Currency' })] }), /列字段「Currency」已经是行字段/);

@@ -180,9 +180,18 @@ function normalizeSplit(input, resolveField) {
 function normalizeOutput(input, resolveField) {
   const format = OUTPUT_FORMATS.includes(input && input.format) ? input.format : 'xlsx';
   const list = Array.isArray(input && input.fieldFormats) ? input.fieldFormats : [];
-  if (list.length > LIMITS.fieldFormats) fail(`字段格式最多配置 ${LIMITS.fieldFormats} 个`);
   const seen = new Set();
-  const fieldFormats = list.map((item, index) => {
+  // csv 没有数据格式，界面上这一块是置灰的、改不了：没填完或已对不上表头的行直接丢掉，不拦着保存；填好的照常保留。
+  const usable = format !== 'csv' ? list : list.filter((item) => {
+    const field = matchKey(item && item.field);
+    if (field === '' || !FIELD_TYPES.includes(item && item.type) || seen.has(field)) return false;
+    try { resolveField(item.field, ''); } catch (_error) { return false; }
+    seen.add(field);
+    return true;
+  });
+  seen.clear();
+  if (usable.length > LIMITS.fieldFormats) fail(`字段格式最多配置 ${LIMITS.fieldFormats} 个`);
+  const fieldFormats = usable.map((item, index) => {
     const label = `字段格式第 ${index + 1} 行`;
     const field = resolveField(item && item.field, label);
     if (seen.has(field)) fail(`字段格式里「${field}」配置了两次`);
@@ -199,6 +208,7 @@ function normalizeSheetName(input, label) {
   if (name.length > 31) fail(`${label}的 sheet 名称「${name}」超过 31 个字`);
   if (INVALID_SHEET_NAME_CHAR.test(name)) fail(`${label}的 sheet 名称「${name}」不能包含 / \\ * ? [ ] :`);
   if (/^'|'$/.test(name)) fail(`${label}的 sheet 名称「${name}」不能以单引号开头或结尾`);
+  if (/^history$/i.test(name)) fail(`${label}的 sheet 名称不能叫「${name}」（Excel 的保留名称），请换一个`);
   if (new RegExp(`^${DETAIL_SHEET_BASE_NAME}(\\(\\d+\\))?$`, 'i').test(name)) {
     fail(`${label}的 sheet 名称「${name}」与明细 sheet 重名，请换一个`);
   }

@@ -1314,3 +1314,32 @@ test('附加 Sheet 排在明细分页之前，不计入明细 Sheet 数与数据
     clash.cleanup();
   }
 });
+
+test('来源行第一列没有单元格时不左移：每个值写在自己的列（合并、拆分共用的写出入口）', async () => {
+  const output = tempOutput('leading-gap.xlsx');
+  try {
+    const headers = ['Memo', 'OrderId', 'Amount'];
+    await writeToolboxRows({
+      savePath: output.filePath,
+      normalizedHeaders: headers,
+      writeRows: async (emit) => {
+        emit({ cells: [plainCell(1, 'O-1'), plainCell(2, 100)] }); // 第一列为空
+        emit({ cells: [plainCell(0, 'memo'), plainCell(1, 'O-2'), plainCell(2, 200)] });
+        emit({ cells: [plainCell(2, 300)] }); // 前两列为空
+        emit({ cells: [plainCell(0, 'tail')] });
+      }
+    });
+    const sheet = XLSX.readFile(output.filePath).Sheets.COMMON;
+    assert.deepEqual(XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: true }), [
+      headers,
+      [null, 'O-1', 100],
+      ['memo', 'O-2', 200],
+      [null, null, 300],
+      ['tail', null, null]
+    ]);
+    assert.equal(sheet.A2, undefined, '空着的第一列不生成单元格');
+    assert.equal(sheet.C2.v, 100);
+  } finally {
+    output.cleanup();
+  }
+});

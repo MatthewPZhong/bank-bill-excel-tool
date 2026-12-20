@@ -9,6 +9,7 @@ const path = require('node:path');
 const ExcelJS = require('exceljs');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
 const { createOutputBackpressureHook, createToolboxOutputWriter } = require('../toolbox-output-writer');
+const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 const {
   CHAINS,
   DETAIL_SHEET_BASE_NAME,
@@ -29,6 +30,46 @@ const MAX_UNMATCHED_COMBOS_TRACKED = 10000;
 const UNMATCHED_COMBOS_REPORTED = 20;
 const PROGRESS_INTERVAL_MS = 500;
 const COMBO_SEPARATOR = '\u0000';
+// csv 必须是 UTF-8：遇到不是 UTF-8 的字节（如 GBK）直接报错，不把读不出的文字替换成乱码后继续处理。
+const { writeWorkbookFile } = require('./workbook-file');
+
+const READER_OPTIONS = Object.freeze({ csvRejectInvalidUtf8: true });
+
+// xlsx 里写了公式却没有保存计算结果的单元格（程序生成、没经 Excel 重算过的文件）：读取层读不到值，当成空白。
+const isUncomputedFormula = (cell) => Boolean(cell) && cell.hasFormula === true && cell.cellType === 'blank';
+// 共享读取层按「匹配用的文本」判断空行；xls 的错误值、未计算的公式在那里是空文本，只含这类单元格的行会被当成空行丢掉。
+//   本模块把这样的行也算作有内容：错误值照原文输出并在求和时计数，未计算的公式在 onDataRow 里报错。
+const hasContentBeyondMatchText = (row) => Array.isArray(row && row.cells)
+  && row.cells.some((cell) => Boolean(cell) && (cell.cellType === 'error' || isUncomputedFormula(cell)));
+
+// 一行里只要有未计算的公式就报错并指出单元格（表头行、数据行都查）。
+function assertFormulasComputed(cells, fallbackFileName, suffix = '') {
+  if (!Array.isArray(cells)) return;
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    if (!isUncomputedFormula(cell)) continue;
+    const where = Number.isInteger(cell.rowIndex) ? `${columnLetters(cell.columnIndex)}${cell.rowIndex}` : `第 ${cell.columnIndex + 1} 列`;
+    throw new TableFileRunError(
+      `文件「${cell.sourceFile ? path.basename(cell.sourceFile) : (fallbackFileName || '')}」里有公式没有保存计算结果，读不到它的值${suffix}`,
+      [
+        `位置：sheet「${cell.sourceSheet || ''}」的单元格 ${where}`,
+        '这类文件通常由程序直接生成、没有经过 Excel 计算。请用 Excel 打开并保存一次（Excel 会把公式的结果一并存进去），再重新导入。'
+      ],
+      'TABLE_FILE_FORMULA_UNCOMPUTED'
+    );
+  }
+}
+
+function columnLetters(columnIndex) {
+  let value = Number(columnIndex) + 1;
+  let letters = '';
+  while (value > 0) {
+    const remainder = (value - 1) % 26;
+    letters = String.fromCharCode(65 + remainder) + letters;
+    value = Math.floor((value - 1) / 26);
+  }
+  return letters;
+}
 const OUTPUT_KINDS = Object.freeze({ MERGED: 'merged', GROUP: 'group', CHUNK: 'chunk', SUMMARY: 'summary' });
 
 class TableFileRunError extends Error {
@@ -94,8 +135,12 @@ function createRowAccess() {
   };
 }
 
+// 与明细文件里内嵌的数透 sheet 一致：文本按 Excel 的写法编码（如「_x0042_」这样的字面量要转义，否则会被 Excel 读成另一个字）。
 function summaryWorkbookRows(rows) {
-  return rows.map((line) => line.map((value) => (value == null ? null : value)));
+  return rows.map((line) => line.map((value) => {
+    if (value == null) return null;
+    return typeof value === 'string' ? encodeExcelStXstring(assertExcelCellTextLength(value)) : value;
+  }));
 }
 
 async function writeSummaryWorkbook(savePath, sheets) {
@@ -104,9 +149,8 @@ async function writeSummaryWorkbook(savePath, sheets) {
     const worksheet = workbook.addWorksheet(sheet.name);
     for (const line of summaryWorkbookRows(sheet.rows)) worksheet.addRow(line);
   }
-  await workbook.xlsx.writeFile(savePath);
-  const stat = await fs.promises.stat(savePath);
-  return stat.size;
+  // 等到文件句柄关闭再算写完（见 workbook-file.js）。
+  return writeWorkbookFile(workbook, savePath);
 }
 
 /**
@@ -176,7 +220,8 @@ function createSink({ kind, baseName, format, directory, headers, headerInfo, re
         }
       } else {
         const result = await writer.commitAndValidate();
-        outputs.push({ fileName, kind, byteSize: result.byteSize, sheetCount: result.sheetCount, rowCount: result.dataRowCount });
+        // 写出器报的是明细 sheet 数；台账记整个文件的 sheet 数，加上实际写出的数透 sheet。
+        outputs.push({ fileName, kind, byteSize: result.byteSize, sheetCount: result.sheetCount + summarySheets().length, rowCount: result.dataRowCount });
       }
       if (outputs[0].rowCount !== rowCount) {
         throw new TableFileRunError(
@@ -281,16 +326,23 @@ async function renameWithRetry(from, to) {
   throw lastError;
 }
 
-function chooseRunDirectory(outputDir, flowName, runStamp) {
-  let suffix = 1;
-  for (;;) {
+// 取得本次运行自己的临时文件夹：非递归创建，已存在（别的任务刚建的也算）就换下一个名字。
+//   这样失败清理时整个删除的一定是本次运行自己建的文件夹。
+async function createRunDirectory(outputDir, flowName, runStamp) {
+  for (let suffix = 1; suffix <= 1000; suffix += 1) {
     const name = suffix === 1 ? `${flowName}_${runStamp}` : `${flowName}_${runStamp}_${suffix}`;
     const finalDir = path.join(outputDir, name);
     const pendingDir = `${finalDir}${PENDING_SUFFIX}`;
-    if (!fs.existsSync(finalDir) && !fs.existsSync(pendingDir)) return { finalDir, pendingDir };
-    suffix += 1;
-    if (suffix > 1000) throw new TableFileRunError('输出目录下同名的子文件夹太多，请换一个目录');
+    if (fs.existsSync(finalDir)) continue;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await fs.promises.mkdir(pendingDir);
+      return { finalDir, pendingDir };
+    } catch (error) {
+      if (!error || error.code !== 'EEXIST') throw error;
+    }
   }
+  throw new TableFileRunError('输出目录下同名的子文件夹太多，请换一个目录');
 }
 
 /**
@@ -332,15 +384,17 @@ async function runFlow({
   // 需要逐行取值的场合；纯合并成 xlsx 且没有字段格式与数透表时整行直通。
   const needsAccess = format === 'csv' || formats.length > 0 || config.pivots.length > 0 || fieldMode;
 
-  const { finalDir, pendingDir } = chooseRunDirectory(outputDir, flowName, runStamp);
-  await fs.promises.mkdir(pendingDir, { recursive: true });
+  const { finalDir, pendingDir } = await createRunDirectory(outputDir, flowName, runStamp);
 
   const resolver = new Map();
   const budget = createPivotBudget();
   const access = createRowAccess();
   const nonNumeric = new Map();
   const unmatchedCombos = new Map();
-  const inputs = [];
+  // 输入清单一开始就按处理顺序列全：中途失败或取消时，执行记录里也能看到哪些文件没读到、当前文件读了多少行。
+  const inputs = sources.map((filePath) => ({ fileName: path.basename(filePath), byteSize: 0, sheetCount: 0, rowCount: 0 }));
+  let activeInput = null;
+  let activeRowsBefore = 0;
   const outputs = [];
   const pivotReports = [];
   const openSinks = new Set();
@@ -395,6 +449,8 @@ async function runFlow({
   };
 
   const onSheetHeader = (info) => {
+    // 表头行里的未计算公式同样读不到（那一列的列名会变成空的），先于表头核对拦住。
+    assertFormulasComputed(info.rawHeaderCells, info.sourceFile, '，本次没有输出任何文件');
     if (!headersMatch(headers, info.headers)) {
       throw new TableFileRunError(
         `文件「${info.sourceFile}」的 sheet「${info.sheetName}」表头与流程要求的不一致，本次没有输出任何文件`,
@@ -402,6 +458,7 @@ async function runFlow({
         'TABLE_FILE_HEADER_MISMATCH'
       );
     }
+    if (activeInput) activeInput.sheetCount += 1;
     if (headerInfo) return;
     headerInfo = info;
     if (wantsMerged) mergedSink = newSink(OUTPUT_KINDS.MERGED, flowName);
@@ -409,6 +466,7 @@ async function runFlow({
   };
 
   const onDataRow = (sourceRow) => {
+    assertFormulasComputed(sourceRow.cells, activeInput ? activeInput.fileName : '', '，本次没有输出任何文件');
     inputRowCount += 1;
     if (needsAccess) access.reset(sourceRow);
     const index = fieldMode ? matchGroup(access) : -1;
@@ -458,23 +516,30 @@ async function runFlow({
   };
 
   try {
+    for (let index = 0; index < sources.length; index += 1) {
+      // 读不到大小的文件留 0，真正读取时会报出具体原因。
+      // eslint-disable-next-line no-await-in-loop
+      try { inputs[index].byteSize = (await fs.promises.stat(sources[index])).size; } catch (_statError) { /* 见上 */ }
+      if (cancelToken.cancelled) throw cancelledError();
+    }
     for (const filePath of sources) {
       currentFileIndex += 1;
       reportProgress('reading', true);
-      const rowsBefore = inputRowCount;
-      const stat = await fs.promises.stat(filePath);
-      const input = { fileName: path.basename(filePath), byteSize: stat.size, sheetCount: 0, rowCount: 0 };
-      inputs.push(input);
+      activeInput = inputs[currentFileIndex - 1];
+      activeRowsBefore = inputRowCount;
       // eslint-disable-next-line no-await-in-loop
       const summary = await streamMergeInputFile(filePath, {
         onSheetHeader,
         onDataRow,
         sourceRegistryResolver: resolver,
         cancelToken,
-        afterBatch
+        afterBatch,
+        readerOptions: READER_OPTIONS,
+        isExtraMeaningfulRow: hasContentBeyondMatchText
       });
-      input.sheetCount = Number(summary.nonEmptySheetCount) || 0;
-      input.rowCount = inputRowCount - rowsBefore;
+      activeInput.sheetCount = Number(summary.nonEmptySheetCount) || 0;
+      activeInput.rowCount = inputRowCount - activeRowsBefore;
+      activeInput = null;
     }
     if (cancelToken.cancelled) throw cancelledError();
     if (!headerInfo) throw new TableFileRunError('没有找到可处理的数据，请重新选择文件');
@@ -553,6 +618,8 @@ async function runFlow({
       }
     };
   } catch (error) {
+    // 读到一半的文件记下已读的行数（不完整）。
+    if (activeInput) activeInput.rowCount = inputRowCount - activeRowsBefore;
     const cleanupErrors = [];
     for (const sink of new Set([...openSinks, ...closing])) {
       try {
@@ -566,6 +633,12 @@ async function runFlow({
       await fs.promises.rm(pendingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
     } catch (cleanupError) {
       cleanupErrors.push(`未能删除「${path.basename(pendingDir)}」：${cleanupError.message || cleanupError}`);
+    }
+    // 以文件夹最终是否还在为准：中途某个文件一时删不掉、随后整个文件夹删掉了，不算没清理干净。
+    //   只有明确查到文件夹已不存在（ENOENT）才算删掉了；查不了（没权限、网络盘断开）时保留提示。
+    if (cleanupErrors.length > 0) {
+      const gone = await fs.promises.stat(pendingDir).then(() => false, (statError) => Boolean(statError) && statError.code === 'ENOENT');
+      if (gone) cleanupErrors.length = 0;
     }
     const finalError = cancelToken.cancelled && !(error instanceof TableFileRunError && error.code === 'TABLE_FILE_CANCELLED')
       ? cancelledError()
@@ -586,8 +659,13 @@ async function inspectFileHeader(filePath, cancelToken = { cancelled: false }) {
   try {
     await streamMergeInputFile(filePath, {
       cancelToken: token,
+      readerOptions: READER_OPTIONS,
+      // 与运行时同一套空行判定：否则整行只有未计算公式的表头行，这里和运行时会选出不同的行当表头。
+      isExtraMeaningfulRow: hasContentBeyondMatchText,
       onSheetHeader: (info) => {
-        if (!found) found = { headers: info.headers.slice(), sheetName: info.sheetName };
+        if (found) return;
+        assertFormulasComputed(info.rawHeaderCells, info.sourceFile);
+        found = { headers: info.headers.slice(), sheetName: info.sheetName };
       }
     });
   } catch (error) {

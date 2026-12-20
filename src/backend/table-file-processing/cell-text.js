@@ -121,7 +121,9 @@ function convertTextToNumber(text) {
  * xlsx 里的数字单元格按 15 位有效数字取值（与 Excel 显示一致）；文本按原文精确解析。
  */
 function decimalForSum(cell, text) {
-  if (cell && cell.cellType === 'number' && !isDateFormattedNumber(cell)) {
+  if (cell && cell.cellType === 'number') {
+    // 日期格式的单元格不是金额：不论能不能转成日期文字（越界的序列号转不成），都按「转不成数字」计。
+    if (isDateFormattedNumber(cell)) return null;
     const numeric = Number(cell.rawLexicalValue);
     if (!Number.isFinite(numeric)) return null;
     return canonicalizeDecimal(numeric.toPrecision(15));

@@ -426,7 +426,7 @@
       if (!state.flowId) return null;
       return runTask('import', async (generation) => {
         startPolling();
-        const result = await track(api.importFiles());
+        const result = await track(api.importFiles({ flowId: state.flowId }));
         if (!live(generation) || !result || result.status === 'dismissed') return;
         if (result.status === 'cancelled') {
           state.notice = { message: '已取消导入', tone: 'warning' };
@@ -471,6 +471,10 @@
         }
         if (result.status === 'cancelled') {
           state.notice = { message: result.message || '已取消运行', tone: 'warning' };
+          // 一般只在状态框里提示；有没清理掉的文件时要弹出来说明在哪里。
+          if (Array.isArray(result.detailLines) && result.detailLines.length > 0) {
+            showMessage('已取消运行', state.notice.message, { tone: 'warning', detailLines: result.detailLines });
+          }
           return;
         }
         reportOutcome(result.status === 'busy' ? '暂时不能运行' : '运行未完成', result, '运行未完成');
@@ -670,7 +674,7 @@
           </label>` : `
           ${groupsHtml}
           <button class="secondary-btn small" type="button" data-action="add-group">添加分组</button>
-          <p class="table-file-hint">每个分组输出一个文件。一个分组里的条件要全部满足才算命中；两个分组不能同时命中同一行。没有命中任何分组的行不输出，行数与取值会记在执行记录里。</p>`}
+          <p class="table-file-hint">每个分组输出一个文件。一个分组里的条件要全部满足才算命中；两个分组不能同时命中同一行。没有命中任何分组的行不写进分组文件（勾了「同时输出合并文件」时仍在合并文件里），行数与取值会记在执行记录里。</p>`}
         </section>` : ''}
         <section class="table-file-section">
           <h4>输出设置</h4>
@@ -779,7 +783,7 @@
           if (!modal.isCurrent()) return;
           setBusy(false);
           if (!result || result.status === 'dismissed') return;
-          if (!succeeded(result)) { showMessage('读取样例文件失败', failureText(result, '读取未完成'), { tone: result.status === 'busy' ? 'warning' : 'error' }); return; }
+          if (!succeeded(result)) { showMessage('读取样例文件失败', failureText(result, '读取未完成'), { tone: result.status === 'busy' ? 'warning' : 'error', detailLines: (result && result.detailLines) || [] }); return; }
           draft.headers = result.headers;
           draft.sampleFileName = result.fileName;
           render();
@@ -855,7 +859,7 @@
       outputs: {
         className: 'table-file-files-table',
         empty: '没有输出文件记录',
-        head: ['运行时间', '流程名称', '文件名', '类型', ['大小', 'number'], ['sheet 数', 'number'], ['行数', 'number']],
+        head: ['运行时间', '流程名称', '文件名', '类型', ['大小', 'number'], ['sheet 数', 'number'], ['行数', 'number'], '输出文件夹'],
         row: (row) => `
           <td>${escapeHtml(row.startedAtText)}</td>
           <td class="table-file-wrap">${escapeHtml(row.flowName)}</td>
@@ -863,7 +867,8 @@
           <td>${escapeHtml(row.kindLabel)}</td>
           <td class="number">${escapeHtml(row.byteSizeText)}</td>
           <td class="number">${formatCount(row.sheetCount)}</td>
-          <td class="number">${formatCount(row.rowCount)}</td>`
+          <td class="number">${formatCount(row.rowCount)}</td>
+          <td class="table-file-wrap" title="${escapeHtml(row.outputDir || '')}">${escapeHtml(String(row.outputDir || '').split(/[\\/]/).pop())}</td>`
       }
     });
 
@@ -917,7 +922,7 @@
           conservation.balanced ? '核对结果：一致' : '核对结果：不一致'
         ] : [];
         const unmatchedHtml = unmatched && unmatched.rowCount > 0 ? `
-          <h4>未命中的行（${formatCount(unmatched.rowCount)} 行，共 ${formatCount(unmatched.comboCount)} 种取值${unmatched.comboCount > unmatched.combos.length ? `，列出行数最多的 ${unmatched.combos.length} 种` : ''}）</h4>
+          <h4>未命中的行（${formatCount(unmatched.rowCount)} 行，${unmatched.untrackedRowCount > 0 ? `取值超过 ${formatCount(unmatched.comboCount)} 种，只统计了先出现的 ${formatCount(unmatched.comboCount)} 种，下表列出其中行数最多的 ${unmatched.combos.length} 种；另有 ${formatCount(unmatched.untrackedRowCount)} 行的取值没有纳入统计` : `共 ${formatCount(unmatched.comboCount)} 种取值${unmatched.comboCount > unmatched.combos.length ? `，列出行数最多的 ${unmatched.combos.length} 种` : ''}`}）</h4>
           <div class="table-wrapper table-file-table-wrap">
             <table class="data-table">
               <thead><tr>${unmatched.fields.map((field) => `<th>${escapeHtml(field)}</th>`).join('')}<th class="number">行数</th></tr></thead>

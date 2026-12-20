@@ -22,6 +22,9 @@ function createCsvWriter({ savePath, headers }) {
   fs.mkdirSync(path.dirname(savePath), { recursive: true });
   const stream = fs.createWriteStream(savePath, { flags: 'wx', highWaterMark: 1024 * 1024 });
   let failed = null;
+  // 文件确实由本写出器建出来之后才算「自己的」：打开失败（如同名文件已存在）时，中止不删别人的文件。
+  let created = false;
+  stream.once('open', () => { created = true; });
   let state = 'open';
   let buffered = BOM;
   let dataRowCount = 0;
@@ -72,9 +75,10 @@ function createCsvWriter({ savePath, headers }) {
       if (state !== 'open') throw new Error(`csv 输出已结束：${savePath}`);
       state = 'committing';
       flush();
-      await new Promise((resolve, reject) => {
-        stream.end(() => (failed ? reject(failed) : resolve()));
-        stream.once('error', reject);
+      // 等到文件句柄关闭：关闭阶段才报出的错误（磁盘、网络盘）也算写出失败。
+      await new Promise((resolve) => {
+        if (stream.closed) resolve();
+        else { stream.once('close', resolve); stream.end(); }
       });
       if (failed) throw failed;
       const stat = await fs.promises.stat(savePath);
@@ -91,7 +95,7 @@ function createCsvWriter({ savePath, headers }) {
       if (!wasCommitted && !stream.destroyed) {
         await new Promise((resolve) => { stream.once('close', resolve); stream.destroy(); });
       }
-      await fs.promises.rm(savePath, { force: true });
+      if (created) await fs.promises.rm(savePath, { force: true });
     }
   };
 }

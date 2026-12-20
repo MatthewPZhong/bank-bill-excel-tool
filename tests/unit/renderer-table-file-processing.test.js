@@ -82,7 +82,7 @@ test('preload 的 12 个方法与主进程 channel、存档登记、架构边界
   assert.deepEqual(registered.sort(), [...SUPPORT_CHANNELS, ...PLAIN_CHANNELS].sort());
 
   const byMethod = Object.fromEntries(namespace.map((item) => [item.method, item.parameters]));
-  assert.equal(byMethod.importFiles, '');
+  assert.equal(byMethod.importFiles, 'payload', '导入只带所选流程的 id，文件仍由主进程弹框选');
   assert.equal(byMethod.readSampleHeaders, '');
   const section = main.slice(main.indexOf('function registerTableFileProcessingHandlers()'));
   const runHandler = section.slice(section.indexOf("supportIpcHandle('tableFileProcessing:run',"), section.indexOf("supportIpcHandle('tableFileProcessing:records:delete',"));

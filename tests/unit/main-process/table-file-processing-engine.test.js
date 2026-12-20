@@ -238,3 +238,254 @@ test('读取表头：只读第一个有内容的 sheet 的表头，不读数据�
   assert.deepEqual(xlsx.headers, HEADERS);
   assert.deepEqual((await inspectFileHeader(files[1])).headers, HEADERS);
 });
+
+// —— 以下为审查后补的回归用例 ——
+
+const cellGrid = async (filePath, sheetName, columns) => {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(filePath);
+  const sheet = workbook.getWorksheet(sheetName);
+  const rows = [];
+  sheet.eachRow({ includeEmpty: true }, (row) => {
+    const line = [];
+    for (let column = 1; column <= columns; column += 1) line.push(row.getCell(column).value);
+    rows.push(line);
+  });
+  return rows;
+};
+
+test('第一列为空的行不串列：合并文件与分组文件里每个值都留在原来的列', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['Memo', 'ID', 'Amount'];
+  // 第一列（以及前两列）没有内容的行：xlsx 里这些格子根本不存在。
+  const source = await writeWorkbook(path.join(input, 'sparse.xlsx'), [['S1', [[undefined, 'B', 12.5], ['memo', 'B', 10], [undefined, undefined, 3], [undefined, 'C', 7]], headers]]);
+  const flow = normalizeFlow({ name: '首列留空', chain: 'merge-split', config: {
+    expectedHeaders: headers, alsoOutputMerged: true,
+    split: { mode: 'field', groups: [{ fileName: 'B', conditions: [{ field: 'ID', values: 'B' }] }] },
+    output: { format: 'xlsx', fieldFormats: [{ field: 'Amount', type: 'number' }] },
+    pivots: [{ sheetName: '按 ID', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }]
+  } });
+  const result = await run(flow, [source], output);
+  assert.deepEqual(await cellGrid(path.join(result.outputDir, '首列留空.xlsx'), 'COMMON', 3),
+    [headers, [null, 'B', 12.5], ['memo', 'B', 10], [null, null, 3], [null, 'C', 7]]);
+  assert.deepEqual(await cellGrid(path.join(result.outputDir, 'B.xlsx'), 'COMMON', 3), [headers, [null, 'B', 12.5], ['memo', 'B', 10]]);
+  // 明细与数透表一致；带数透表的文件 sheet 数含数透 sheet。
+  assert.deepEqual(await cellGrid(path.join(result.outputDir, 'B.xlsx'), '按 ID', 2), [['ID', '求和：Amount'], ['B', 22.5], ['总计', 22.5]]);
+  assert.deepEqual(result.outputs.map((item) => [item.fileName, item.sheetCount]), [['首列留空.xlsx', 2], ['B.xlsx', 2]]);
+});
+
+test('不是 UTF-8 的 csv（如 GBK）：读表头时就报错；运行时整次失败、不留输出，不把乱码当数据处理', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['ID', 'Amount'];
+  const gbk = path.join(input, 'gbk.csv');
+  fs.writeFileSync(gbk, Buffer.concat([Buffer.from('ID,Amount\r\n'), Buffer.from([0xd6, 0xd0]), Buffer.from(',10\r\n'), Buffer.from([0xce, 0xc4]), Buffer.from(',20\r\n')]));
+  await assert.rejects(inspectFileHeader(gbk), /文件「gbk\.csv」不是 UTF-8 编码/);
+  const flow = normalizeFlow({ name: '编码', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'csv', fieldFormats: [] }, pivots: [] } });
+  await assert.rejects(run(flow, [gbk], output), (error) => {
+    assert.match(error.message, /不是 UTF-8 编码/);
+    assert.ok(error.detailLines.some((line) => line.includes('另存为「CSV UTF-8')));
+    return true;
+  });
+  assert.deepEqual(fs.readdirSync(output), []);
+
+  // UTF-8 的中文（带不带 BOM）照常处理。
+  const utf8 = path.join(input, 'utf8.csv');
+  fs.writeFileSync(utf8, '\ufeffID,Amount\r\n中,10\r\n文,20\r\n');
+  const result = await run(flow, [utf8], output);
+  assert.equal(fs.readFileSync(path.join(result.outputDir, '编码.csv'), 'utf8'), '\ufeffID,Amount\r\n中,10\r\n文,20\r\n');
+});
+
+test('中途失败：输入清单仍按顺序列全，读完的文件有行数，没读到的记 0', async (t) => {
+  const { input, output, files } = await setup(t);
+  const bad = await writeWorkbook(path.join(input, 'day-3.xlsx'), [['S1', [['USD', 1]], ['Currency', 'amount']]]);
+  await assert.rejects(run(flowOf(), [...files, bad], output), (error) => {
+    assert.equal(error.code, 'TABLE_FILE_HEADER_MISMATCH');
+    assert.deepEqual(error.runContext.inputs.map((item) => [item.fileName, item.rowCount, item.byteSize > 0]),
+      [['day-2.xlsx', 3, true], ['day-3.xlsx', 0, true], ['day-10.csv', 0, true]]);
+    return true;
+  });
+  assert.deepEqual(fs.readdirSync(output), []);
+});
+
+test('csv 旁边的汇总 xlsx：形如「_x0042_」的文本按 Excel 的写法转义，不会被读成另一个值', async (t) => {
+  const { input, output } = await setup(t);
+  const source = path.join(input, 'ids.csv');
+  fs.writeFileSync(source, 'ID,Amount\r\nA_x0042_,10\r\nAB,20\r\n');
+  const flow = normalizeFlow({ name: '转义', chain: 'merge', config: { expectedHeaders: ['ID', 'Amount'], output: { format: 'csv', fieldFormats: [] },
+    pivots: [{ sheetName: '按 ID', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: false }] } });
+  const result = await run(flow, [source], output);
+  assert.deepEqual(await cellGrid(path.join(result.outputDir, '转义_汇总.xlsx'), '按 ID', 2), [['ID', '求和：Amount'], ['A_x0042_', 10], ['AB', 20]]);
+});
+
+test('输出目录里已有同名的「处理中」文件夹（别的任务的）：换一个名字，不动它', async (t) => {
+  const { output, files } = await setup(t);
+  const other = path.join(output, '流水处理_20260107_090000.处理中');
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'theirs.txt'), 'keep');
+  const result = await run(flowOf(), files, output);
+  assert.equal(path.basename(result.outputDir), '流水处理_20260107_090000_2');
+  assert.equal(fs.readFileSync(path.join(other, 'theirs.txt'), 'utf8'), 'keep');
+});
+
+test('公式没有保存计算结果（程序生成、没经 Excel 重算的 xlsx）：整次失败并指出单元格，不把它当空白继续算', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['Memo', 'ID', 'Amount'];
+  const build = async (name, rows) => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('S1');
+    sheet.addRow(headers);
+    for (const row of rows) sheet.addRow(row);
+    const filePath = path.join(input, name);
+    await workbook.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const flow = normalizeFlow({ name: '公式', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'xlsx', fieldFormats: [] },
+    pivots: [{ sheetName: '按 ID', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } });
+
+  // 与其他字段同在一行的未计算公式。
+  const beside = await build('beside.xlsx', [['x', 'C', { formula: '10+15' }]]);
+  await assert.rejects(run(flow, [beside], output), (error) => {
+    assert.equal(error.code, 'TABLE_FILE_FORMULA_UNCOMPUTED');
+    assert.match(error.message, /文件「beside\.xlsx」里有公式没有保存计算结果/);
+    assert.ok(error.detailLines[0].includes('sheet「S1」的单元格 C2'));
+    return true;
+  });
+  // 整行只有一个未计算的公式：读取层会把它当空行，这里同样要拦住。
+  const alone = await build('alone.xlsx', [['y', 'D', 1], [undefined, undefined, { formula: '20+3' }]]);
+  await assert.rejects(run(flow, [alone], output), (error) => error.code === 'TABLE_FILE_FORMULA_UNCOMPUTED' && error.detailLines[0].includes('C3'));
+  assert.deepEqual(fs.readdirSync(output), []);
+
+  // 有计算结果的公式（含结果为空文本的）照常处理，按结果取值。
+  const computed = await build('computed.xlsx', [['y', 'D', { formula: '1+1', result: 2 }], ['z', 'D', { formula: 'IF(1=1,"","")', result: '' }], ['w', 'D', { formula: '2*4', result: 8 }]]);
+  const result = await run(flow, [computed], output);
+  assert.equal(result.inputRowCount, 3);
+  assert.deepEqual(await cellGrid(path.join(result.outputDir, '公式.xlsx'), '按 ID', 2), [['ID', '求和：Amount'], ['D', 10], ['总计', 10]]);
+});
+
+test('xls 里的错误值：只有错误值的行不被当成空行丢掉，照原文输出，求和时计入「未计入」', async (t) => {
+  const { input, output } = await setup(t);
+  const XLSX = require('xlsx');
+  const book = XLSX.utils.book_new();
+  const sheet = XLSX.utils.aoa_to_sheet([['Amount', 'Memo'], [3, 'a'], [null, null], [7, 'b'], [null, 'c']]);
+  sheet.A3 = { t: 'e', v: 7, w: '#DIV/0!' }; // 整行只有这个错误值
+  sheet.A5 = { t: 'e', v: 7, w: '#DIV/0!' }; // 与其他字段同在一行
+  XLSX.utils.book_append_sheet(book, sheet, 'S');
+  const source = path.join(input, 'errors.xls');
+  XLSX.writeFile(book, source, { bookType: 'biff8' });
+  const flowFor = (format) => normalizeFlow({ name: `错误值-${format}`, chain: 'merge', config: { expectedHeaders: ['Amount', 'Memo'], output: { format, fieldFormats: [] },
+    pivots: [{ sheetName: '合计', rowFields: ['Memo'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } });
+
+  const csv = await run(flowFor('csv'), [source], output);
+  assert.equal(csv.inputRowCount, 4);
+  assert.equal(fs.readFileSync(path.join(csv.outputDir, '错误值-csv.csv'), 'utf8'), '\ufeffAmount,Memo\r\n3,a\r\n#DIV/0!,\r\n7,b\r\n#DIV/0!,c\r\n');
+  assert.deepEqual(csv.detail.pivots[0].nonNumeric, [{ field: 'Amount', count: 2 }]);
+
+  const xlsx = await run(flowFor('xlsx'), [source], output, { runStamp: '20260107_090001' });
+  assert.equal(xlsx.inputRowCount, 4);
+  assert.equal(xlsx.outputs[0].rowCount, 4);
+  const back = XLSX.readFile(path.join(xlsx.outputDir, '错误值-xlsx.xlsx')).Sheets.COMMON;
+  assert.deepEqual([back.A2.v, back.A3.w, back.A4.v, back.A5.w, back.B5.v], [3, '#DIV/0!', 7, '#DIV/0!', 'c']);
+});
+
+test('中途失败：当前文件已经读过的 sheet 数照记', async (t) => {
+  const { input, output } = await setup(t);
+  const source = await writeWorkbook(path.join(input, 'two-sheets.xlsx'), [
+    ['S1', [['USD', 'HK', 1, day(5)], ['USD', 'HK', 2, day(5)]]],
+    ['S2', [['USD', 1]], ['Currency', 'amount']]
+  ]);
+  await assert.rejects(run(flowOf(), [source], output), (error) => {
+    assert.deepEqual(error.runContext.inputs.map((item) => [item.fileName, item.sheetCount, item.rowCount]), [['two-sheets.xlsx', 1, 2]]);
+    assert.deepEqual(error.runContext.cleanupErrors, []);
+    return true;
+  });
+});
+
+test('运行时探测 csv 文件头出错：整次失败，不退回按乱码处理的整文件读取', async (t) => {
+  const { input, output } = await setup(t);
+  const gbk = path.join(input, 'gbk.csv');
+  fs.writeFileSync(gbk, Buffer.concat([Buffer.from('ID,Amount\r\n'), Buffer.from([0xd6, 0xd0]), Buffer.from(',10\r\n'), Buffer.from([0xce, 0xc4]), Buffer.from(',20\r\n')]));
+  const flow = normalizeFlow({ name: '探测', chain: 'merge', config: { expectedHeaders: ['ID', 'Amount'], output: { format: 'csv', fieldFormats: [] },
+    pivots: [{ sheetName: '按 ID', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: false }] } });
+  const original = fs.openSync;
+  let failed = false;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (!failed && path.resolve(String(target)) === gbk) { failed = true; throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); }
+    return original.call(fs, target, ...rest);
+  });
+  await assert.rejects(run(flow, [gbk], output));
+  assert.equal(failed, true, '故障确实注入到了探测上');
+  t.mock.restoreAll();
+  assert.deepEqual(fs.readdirSync(output), []);
+});
+
+test('清理未写完的文件：某个文件一时删不掉、随后整个文件夹删掉了，不算没清理干净', async (t) => {
+  const { input, output } = await setup(t);
+  const good = path.join(input, 'a.csv');
+  const bad = path.join(input, 'b.csv');
+  fs.writeFileSync(good, 'Currency,Region,Amount,Date\nUSD,HK,1,2026-01-05\n');
+  fs.writeFileSync(bad, 'Currency,amount\nUSD,1\n');
+  const flow = flowOf({}, { output: { format: 'csv', fieldFormats: [] } });
+  const original = fs.promises.rm;
+  let blocked = 0;
+  t.mock.method(fs.promises, 'rm', async (target, options) => {
+    // 单个 csv 删不掉（文件一时被占用）；删整个文件夹照常成功。
+    if (String(target).endsWith('.csv') && !(options && options.recursive)) { blocked += 1; throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' }); }
+    return original.call(fs.promises, target, options);
+  });
+  await assert.rejects(run(flow, [good, bad], output), (error) => {
+    assert.equal(error.code, 'TABLE_FILE_HEADER_MISMATCH');
+    assert.deepEqual(error.runContext.cleanupErrors, []);
+    return true;
+  });
+  t.mock.restoreAll();
+  assert.ok(blocked > 0, '故障确实注入到了单文件删除上');
+  assert.deepEqual(fs.readdirSync(output), []);
+});
+
+test('汇总工作簿等文件关闭后才算写完：写不进去时报错，不覆盖已有文件', async (t) => {
+  const { output } = await setup(t);
+  const { writeWorkbookFile } = require('../../../src/main-process/table-file-processing/workbook-file');
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('S').addRow(['a', 1]);
+  const target = path.join(output, 'book.xlsx');
+  const size = await writeWorkbookFile(workbook, target);
+  assert.equal(size, fs.statSync(target).size);
+  assert.ok(size > 0);
+  await assert.rejects(writeWorkbookFile(workbook, target), (error) => error.code === 'EEXIST');
+  assert.equal(fs.statSync(target).size, size, '已有文件不动');
+  await assert.rejects(writeWorkbookFile(workbook, path.join(output, 'missing', 'book.xlsx')), (error) => error.code === 'ENOENT');
+  assert.ok((await writeWorkbookFile(workbook, target, { overwrite: true })) > 0);
+});
+
+test('表头行里的未计算公式：读表头时就报错，运行时整次失败（首列、末列、整行、第二个 sheet）', async (t) => {
+  const { input, output } = await setup(t);
+  const build = async (name, sheets) => {
+    const workbook = new ExcelJS.Workbook();
+    for (const [sheetName, rows] of sheets) {
+      const sheet = workbook.addWorksheet(sheetName);
+      for (const row of rows) sheet.addRow(row);
+    }
+    const filePath = path.join(input, name);
+    await workbook.xlsx.writeFile(filePath);
+    return filePath;
+  };
+  const uncomputed = (error, cell) => error.code === 'TABLE_FILE_FORMULA_UNCOMPUTED' && error.detailLines[0].includes(cell);
+  const last = await build('last.xlsx', [['S', [['ID', { formula: '"Amount"' }], ['x', 23]]]]);
+  const first = await build('first.xlsx', [['S', [[{ formula: '"ID"' }, 'Amount'], ['x', 23]]]]);
+  const whole = await build('whole.xlsx', [['S', [[{ formula: '"ID"' }, { formula: '"Amount"' }], ['ID', 'Amount'], ['x', 23]]]]);
+  await assert.rejects(inspectFileHeader(last), (error) => uncomputed(error, 'sheet「S」的单元格 B1') && !error.message.includes('本次没有输出'));
+  await assert.rejects(inspectFileHeader(first), (error) => uncomputed(error, 'A1'));
+  await assert.rejects(inspectFileHeader(whole), (error) => uncomputed(error, 'A1'), '整行只有未计算公式的表头行不被跳过去');
+
+  const flow = normalizeFlow({ name: '表头公式', chain: 'merge', config: { expectedHeaders: ['ID'], output: { format: 'csv', fieldFormats: [] }, pivots: [] } });
+  // 流程的预期表头恰好只有「ID」：不能因为读不到第二列的列名就当成表头一致、照常输出。
+  await assert.rejects(run(flow, [last], output), (error) => uncomputed(error, 'B1') && error.message.includes('本次没有输出任何文件'));
+  const second = await build('second.xlsx', [['S1', [['ID'], ['x']]], ['S2', [[{ formula: '"ID"' }], ['y']]]]);
+  await assert.rejects(run(flow, [second], output), (error) => uncomputed(error, 'sheet「S2」的单元格 A1'));
+  assert.deepEqual(fs.readdirSync(output), []);
+
+  // 表头是有计算结果的公式：照常按结果当列名。
+  const computed = await build('computed.xlsx', [['S', [[{ formula: '"ID"', result: 'ID' }], ['x']]]]);
+  assert.deepEqual((await inspectFileHeader(computed)).headers, ['ID']);
+  assert.equal((await run(flow, [computed], output)).inputRowCount, 1);
+});

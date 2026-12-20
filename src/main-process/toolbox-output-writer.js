@@ -1729,6 +1729,9 @@ function createToolboxOutputWriter({
     }
     const width = Math.max(normalizedHeaders.length, highestColumnIndex + 1);
     const values = new Array(width);
+    // ExcelJS 的 addRow 以「数组有没有 0 号元素」判断下标从 0 还是从 1 起算：来源行第一列没有单元格时
+    //   values[0] 是空洞，整行会被当成从 1 起算而左移一列。显式占住 0 号位（undefined 不会生成单元格）。
+    if (width > 0) values[0] = undefined;
     // 本行投影结果用三个局部数组记录（不为每个单元格分配记录对象）；随本次调用结束释放，
     // 不跨行持有已写出的单元格。
     const projectedColumns = [];

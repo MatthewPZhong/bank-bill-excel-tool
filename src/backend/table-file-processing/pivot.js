@@ -2,6 +2,8 @@
 
 // v3.2.33：表格文件数据处理的数透表——静态汇总：边读边累加，读完生成普通表格（不是 Excel 原生数透表）。
 //   求和用精确十进制；空的行 / 列字段归「（空白）」；超出上限的数透表停止累加、不输出。
+//   单元格额度按输出时展开的矩阵计（行键数 × 列值数 × 值字段数），不是按实际出现过的组合计：
+//   输出要给每个行键补齐所有列值的格子，稀疏的数据展开后可能远大于出现过的组合数。
 
 const { DecimalSum } = require('../biz-op-check/decimal');
 const { decimalForSum, significantDigits } = require('./cell-text');
@@ -43,6 +45,8 @@ function compileFilter(filter, columnOf) {
  * pivot：flow-config 规整后的一个数透表；columnOf(field) 返回字段所在列；budget：一次运行内全部累加器共用。
  * accumulate(row)：row.text(column) 给去首尾空格的文本值，row.cell(column) 给单元格。
  */
+const MIN_EXCEL_NUMBER = 2 ** -1022;
+
 function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), limits = PIVOT_LIMITS) {
   const rowColumns = pivot.rowFields.map(columnOf);
   const columnColumn = pivot.columnField ? columnOf(pivot.columnField) : -1;
@@ -74,22 +78,26 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       rowKey += row.text(rowColumns[index]);
     }
     let entry = rows.get(rowKey);
-    if (!entry) {
-      if (rows.size >= limits.rowKeys) return drop(`行字段的不同取值超过 ${limits.rowKeys} 个`);
-      entry = { labels: rowColumns.map((column) => row.text(column)), cells: new Map() };
-      rows.set(rowKey, entry);
-    }
     const columnKey = columnColumn < 0 ? '' : row.text(columnColumn);
+    const newRow = !entry;
+    const newColumn = !columnKeys.has(columnKey);
+    if (newRow || newColumn) {
+      if (newRow && rows.size >= limits.rowKeys) return drop(`行字段的不同取值超过 ${limits.rowKeys} 个`);
+      if (newColumn && columnKeys.size >= limits.columnKeys) return drop(`列字段的不同取值超过 ${limits.columnKeys} 个`);
+      const expanded = (rows.size + (newRow ? 1 : 0)) * (columnKeys.size + (newColumn ? 1 : 0)) * valueSpecs.length;
+      if (expanded > limits.cellsPerPivot) return drop(`汇总结果超过 ${limits.cellsPerPivot} 个单元格`);
+      const growth = expanded - cellCount;
+      if (budget.remaining < growth) return drop('本次运行的数透表合计占用超过上限');
+      budget.remaining -= growth;
+      cellCount = expanded;
+      if (newColumn) columnKeys.add(columnKey);
+      if (newRow) {
+        entry = { labels: rowColumns.map((column) => row.text(column)), cells: new Map() };
+        rows.set(rowKey, entry);
+      }
+    }
     let cells = entry.cells.get(columnKey);
     if (!cells) {
-      if (!columnKeys.has(columnKey)) {
-        if (columnKeys.size >= limits.columnKeys) return drop(`列字段的不同取值超过 ${limits.columnKeys} 个`);
-        columnKeys.add(columnKey);
-      }
-      if (cellCount + valueSpecs.length > limits.cellsPerPivot) return drop(`汇总结果超过 ${limits.cellsPerPivot} 个单元格`);
-      if (budget.remaining < valueSpecs.length) return drop('本次运行的数透表合计占用超过上限');
-      budget.remaining -= valueSpecs.length;
-      cellCount += valueSpecs.length;
       cells = valueSpecs.map((spec) => (spec.agg === 'sum' ? new DecimalSum() : 0));
       entry.cells.set(columnKey, cells);
     }
@@ -124,7 +132,11 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       if (spec.agg === 'count') return cell;
       const canonical = cell.toString();
       if (significantDigits(canonical) > 15) { longSums += 1; return canonical; }
-      return Number(canonical);
+      const numeric = Number(canonical);
+      // 写成数字后读回来不是原值的极端值（如 1e-400 变成 0、3e-324 变成 5e-324）保留十进制文本；
+      //   小于 Excel 能表示的最小正数（2^-1022）的非零值同样保留文本。
+      if (!Number.isFinite(numeric) || (numeric !== 0 && Math.abs(numeric) < MIN_EXCEL_NUMBER) || decimalForSum(null, String(numeric)) !== canonical) { longSums += 1; return canonical; }
+      return numeric;
     };
     const label = (text) => (text === '' ? BLANK_LABEL : text);
     const valueLabel = (spec) => `${AGG_LABELS[spec.agg]}：${spec.field}`;

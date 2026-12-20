@@ -20,6 +20,8 @@ const {
   normalizeFlow
 } = require('../../backend/table-file-processing/flow-config');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
+const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
+const { writeWorkbookFile } = require('./workbook-file');
 
 const WORKER_PATH = path.join(__dirname, 'worker.js');
 const WORKER_HEAP_MB = 1024;
@@ -28,6 +30,10 @@ const TASK_LABELS = Object.freeze({ inspect: '读取表头', run: '运行流程'
 const STATUS_LABELS = Object.freeze({ success: '成功', error: '失败', cancelled: '已取消' });
 const KIND_LABELS = Object.freeze({ merged: '合并文件', group: '分组文件', chunk: '按行数拆分', summary: '汇总文件' });
 const SECTIONS = Object.freeze(['runs', 'inputs', 'outputs']);
+const LOG_LABELS = Object.freeze({
+  flowName: '流程', chain: '处理链路', inputFileCount: '输入文件数', inputRowCount: '输入行数', outputFileCount: '输出文件数',
+  outputRowCount: '输出行数', unmatchedRowCount: '未命中行数', durationMs: '耗时（毫秒）', code: '错误代码', count: '条数', section: '栏目'
+});
 
 function pad(value) {
   return String(value).padStart(2, '0');
@@ -88,10 +94,10 @@ function summarizeRun(result) {
     lines.push(`文件夹仍叫「${path.basename(result.outputDir)}」，可能被其他程序占用；关闭占用它的程序后，可手动去掉名称末尾的「${PENDING_DIR_SUFFIX}」`);
   }
   if (result.unmatchedRowCount > 0) {
-    notes.push(`未命中任何分组 ${formatCount(result.unmatchedRowCount)} 行（未输出）`);
-    for (const combo of detail.unmatched.combos.slice(0, 5)) {
-      lines.push(`未命中：${detail.unmatched.fields.map((field, index) => `${field}=${combo.values[index] === '' ? '（空白）' : combo.values[index]}`).join('，')} — ${formatCount(combo.rowCount)} 行`);
-    }
+    // 只写行数与去向；未命中的取值是字段值，只在数据管理【查看】里显示（spec R6、§6）。
+    const inMerged = detail.conservation && detail.conservation.mergedRowCount != null;
+    notes.push(`未命中任何分组 ${formatCount(result.unmatchedRowCount)} 行（${inMerged ? '没有写进分组文件，仍在合并文件里' : '未输出'}）`);
+    lines.push('未命中的取值可在「数据管理」的执行记录里点【查看】。');
   }
   const nonNumericTotal = detail.nonNumeric.reduce((sum, item) => sum + item.count, 0);
   if (nonNumericTotal > 0) {
@@ -147,12 +153,22 @@ function createTableFileProcessingService({
   workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options))
 }) {
   let active = null;
-  let selection = { files: [] };
+  // 已导入的文件属于导入时所选的流程：换流程或删掉该流程即清空（spec §4.1）。
+  let selection = { flowId: null, files: [] };
   let pendingRun = null;
   let lastOutcome = null;
 
-  const safeLog = (level, message, details) => {
-    try { log({ level, message, details }); } catch (_error) { /* 日志失败不影响业务结果 */ }
+  const clearSelection = () => {
+    selection = { flowId: null, files: [] };
+    pendingRun = null;
+  };
+
+  // 活动日志的 details 是字符串数组：只写流程名称与各类计数，不写字段值与路径。
+  const safeLog = (level, message, details = {}) => {
+    const lines = Object.entries(details)
+      .filter(([, value]) => value !== '' && value != null)
+      .map(([key, value]) => `${LOG_LABELS[key] || key}：${value}`);
+    try { log({ level, message, details: lines }); } catch (_error) { /* 日志失败不影响业务结果 */ }
   };
 
   async function exclusive(kind, work) {
@@ -210,13 +226,19 @@ function createTableFileProcessingService({
 
   // 已选文件对照某个流程：逐个核对表头，并检查「拆分」只接受 1 个文件。
   function evaluateSelection(flow) {
-    const files = selection.files.map((file) => {
+    const selected = !flow || selection.flowId === flow.id ? selection.files : [];
+    const files = selected.map((file) => {
       let problem = '';
       let detailLines = [];
-      if (file.error) problem = `读不了：${file.error}`;
-      else if (flow && !headersMatch(flow.config.expectedHeaders, file.headers)) {
+      if (file.error) {
+        problem = `读不了：${file.error}`;
+        detailLines = Array.isArray(file.errorDetailLines) ? file.errorDetailLines : [];
+      } else if (flow && !headersMatch(flow.config.expectedHeaders, file.headers)) {
         problem = '表头与流程不一致';
-        detailLines = describeHeaderDifference(flow.config.expectedHeaders, file.headers);
+        detailLines = [
+          ...(file.sheetName ? [`核对的是 sheet「${file.sheetName}」（第一个可见的非空 sheet）`] : []),
+          ...describeHeaderDifference(flow.config.expectedHeaders, file.headers)
+        ];
       }
       return { fileName: file.fileName, byteSize: file.byteSize, problem, detailLines };
     });
@@ -250,12 +272,15 @@ function createTableFileProcessingService({
   function state({ flowId = null } = {}) {
     const flows = catalog.listFlows();
     const flow = flows.find((item) => item.id === Number(flowId)) || null;
+    // 界面换到了另一个流程：清掉为原流程导入的文件。任务进行中不动（界面此时也换不了流程）。
+    if (flow && !active && selection.files.length > 0 && selection.flowId !== flow.id) clearSelection();
     return {
       status: 'success',
       flows: flows.map(flowSummary),
       selection: evaluateSelection(flow),
       active: active ? { kind: active.kind, label: TASK_LABELS[active.kind], progress: active.progress, cancelRequested: active.cancelRequested } : null,
-      lastOutcome
+      // 上一次的运行结果只在它所属的流程下显示，换到别的流程不拿来当这个流程的结果。
+      lastOutcome: lastOutcome && flow && lastOutcome.flowId != null && lastOutcome.flowId !== flow.id ? null : lastOutcome
     };
   }
 
@@ -286,7 +311,7 @@ function createTableFileProcessingService({
     const flow = catalog.getFlow(Number(id));
     if (!flow) return { status: 'error', message: '流程不存在，可能已被删除' };
     catalog.deleteFlow(flow.id);
-    if (pendingRun && pendingRun.flowId === flow.id) pendingRun = null;
+    if (selection.flowId === flow.id || (pendingRun && pendingRun.flowId === flow.id)) clearSelection();
     safeLog('info', '表格文件数据处理：删除流程', { flowName: flow.name });
     return { status: 'success', message: `已删除流程「${flow.name}」，已有的执行记录不受影响` };
   }
@@ -295,20 +320,26 @@ function createTableFileProcessingService({
     return exclusive('inspect', async () => {
       const { files } = await runWorker('inspect', { filePaths: [filePath] });
       const file = files[0];
-      if (file.error) return { status: 'error', message: `样例文件读不了：${file.error}` };
+      if (file.error) return { status: 'error', message: `样例文件读不了：${file.error}`, detailLines: Array.isArray(file.errorDetailLines) ? file.errorDetailLines : [] };
       return { status: 'success', fileName: file.fileName, sheetName: file.sheetName, headers: file.headers };
     });
   }
 
-  function importFiles(filePaths) {
+  function importFiles(filePaths, { flowId } = {}) {
     const list = [...new Set((Array.isArray(filePaths) ? filePaths : []).filter(Boolean))];
+    const flow = catalog.getFlow(Number(flowId));
+    if (!flow) return Promise.resolve({ status: 'error', message: '请先选择流程' });
     if (list.length === 0) return Promise.resolve({ status: 'error', message: '没有选择文件' });
+    if (active) return Promise.resolve({ status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` });
+    // 用户已经选出新一批文件：上一批就此作废。这一批读表头失败、被取消或数量超限时，不留着上一批让人误当成刚导入的去运行。
+    clearSelection();
+    lastOutcome = null;
     if (list.length > MAX_INPUT_FILES) {
       return Promise.resolve({ status: 'error', message: `一次最多选 ${MAX_INPUT_FILES} 个文件，现在选了 ${list.length} 个` });
     }
     return exclusive('inspect', async () => {
       const { files } = await runWorker('inspect', { filePaths: sortFilePathsNaturally(list) });
-      selection = { files };
+      selection = { flowId: flow.id, files };
       pendingRun = null;
       lastOutcome = null;
       return { status: 'success', fileCount: files.length };
@@ -320,7 +351,7 @@ function createTableFileProcessingService({
     if (active) return { status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` };
     const flow = catalog.getFlow(Number(flowId));
     if (!flow) return { status: 'error', message: '请先选择流程' };
-    if (selection.files.length === 0) return { status: 'error', message: '请先导入文件' };
+    if (selection.files.length === 0 || selection.flowId !== flow.id) return { status: 'error', message: '请先导入文件' };
     const evaluation = evaluateSelection(flow);
     if (!evaluation.ok) return { status: 'error', message: evaluation.message, detailLines: evaluation.detailLines };
     return { status: 'ready', flowName: flow.name, defaultDir: flow.lastOutputDir || '' };
@@ -350,6 +381,15 @@ function createTableFileProcessingService({
       config: flow.config,
       detail
     }, inputs, result ? result.outputs : []);
+  }
+
+  // 执行记录写不进主库（主库所在磁盘满、只读等）时不抛：文件处理的结果照常返回，另行提示。
+  function tryRecordRun(entry) {
+    try {
+      return { runId: recordRun(entry), error: '' };
+    } catch (error) {
+      return { runId: null, error: error && error.message ? error.message : String(error) };
+    }
   }
 
   function run({ flowId, outputDir, confirmLowSpace = false } = {}) {
@@ -399,18 +439,24 @@ function createTableFileProcessingService({
       if (result) {
         const summary = summarizeRun(result);
         const message = `${summary.message}耗时 ${formatDuration(durationMs)}。`;
-        const runId = recordRun({ flow, status: 'success', startedAt, finishedAt, result, message, outputDir: result.outputDir, inputs: result.inputs, detail: { ...result.detail, notes: summary.detailLines } });
+        const recorded = tryRecordRun({ flow, status: 'success', startedAt, finishedAt, result, message, outputDir: result.outputDir, inputs: result.inputs, detail: { ...result.detail, notes: summary.detailLines } });
+        const runId = recorded.runId;
         try { catalog.setFlowLastOutputDir(flow.id, outputDir); } catch (_error) { /* 只影响下次的默认目录 */ }
         safeLog('info', '表格文件数据处理：运行完成', {
           flowName: flow.name, chain: flow.chain, inputFileCount: result.inputs.length, inputRowCount: result.inputRowCount,
           outputFileCount: result.outputs.length, outputRowCount: result.outputRowCount, unmatchedRowCount: result.unmatchedRowCount, durationMs
         });
-        selection = { files: [] };
+        clearSelection();
         // 状态框里只写输出文件夹的名字（完整路径太长会把面板撑高），完整位置放在详情第一行。
+        //   文件已经写好而执行记录没存上时：照常报完成并清空已选文件（不要因此重跑一遍），另行提醒。
         lastOutcome = {
-          status: 'success', tone: summary.tone, runId,
-          message: `${message}输出文件夹：${path.basename(result.outputDir)}`,
-          detailLines: [`输出位置：${result.outputDir}`, ...summary.detailLines]
+          status: 'success', tone: recorded.error ? 'warning' : summary.tone, runId, flowId: flow.id,
+          message: `${message}输出文件夹：${path.basename(result.outputDir)}${recorded.error ? '。这次的执行记录没有保存成功，输出文件不受影响' : ''}`,
+          detailLines: [
+            `输出位置：${result.outputDir}`,
+            ...(recorded.error ? [`执行记录未保存：${recorded.error}`] : []),
+            ...summary.detailLines
+          ]
         };
         return { ...lastOutcome, outputDir: result.outputDir };
       }
@@ -421,18 +467,24 @@ function createTableFileProcessingService({
         ? context.inputs
         : selection.files.map((file) => ({ fileName: file.fileName, byteSize: file.byteSize, sheetCount: 0, rowCount: 0 }));
       const cleanupLines = (context.cleanupErrors || []).map((line) => `清理未完成：${line}`);
+      // 没清干净时不能说「没有输出任何文件」：留下的是不完整的文件，要让用户知道去哪里删。
+      if (cleanupLines.length > 0 && context.pendingDir) {
+        cleanupLines.push(`留下的文件不完整，请手动删除这个文件夹：${context.pendingDir}`);
+      }
       const message = failed.status === 'cancelled'
-        ? '已取消运行，没有输出任何文件'
-        : `运行失败：${failed.message}`;
+        ? (cleanupLines.length > 0 ? '已取消运行，但有未写完的文件没能删除，请手动清理' : '已取消运行，没有输出任何文件')
+        : `运行失败：${failed.message}${cleanupLines.length > 0 ? '；有未写完的文件没能删除，请手动清理' : ''}`;
       const detailLines = [...(failed.detailLines || []), ...cleanupLines];
-      const runId = recordRun({
+      const recorded = tryRecordRun({
         flow, status: failed.status === 'cancelled' ? 'cancelled' : 'error', startedAt, finishedAt, result: null,
         message, outputDir: context.pendingDir || '', inputs, detail: { notes: detailLines }
       });
+      const runId = recorded.runId;
+      if (recorded.error) detailLines.push(`执行记录未保存：${recorded.error}`);
       safeLog(failed.status === 'cancelled' ? 'info' : 'error', failed.status === 'cancelled' ? '表格文件数据处理：已取消运行' : '表格文件数据处理：运行失败', {
         flowName: flow.name, chain: flow.chain, inputFileCount: inputs.length, durationMs, code: error && error.code ? String(error.code) : ''
       });
-      lastOutcome = { status: failed.status, tone: failed.status === 'cancelled' ? 'warning' : 'error', message, detailLines, runId };
+      lastOutcome = { status: failed.status, tone: failed.status === 'cancelled' ? 'warning' : 'error', message, detailLines, runId, flowId: flow.id };
       return lastOutcome;
     });
   }
@@ -527,8 +579,14 @@ function createTableFileProcessingService({
       const workbook = new ExcelJS.Workbook();
       const worksheet = workbook.addWorksheet(SECTION_LABELS[section]);
       worksheet.addRow(columns.map(([title]) => title));
-      for (const row of rows) worksheet.addRow(columns.map(([, field]) => (row[field] == null ? '' : row[field])));
-      await workbook.xlsx.writeFile(savePath);
+      // 文本按 Excel 的写法编码：文件名、流程名里形如「_x0041_」的字面量否则会被读成另一个字。
+      const exportValue = (value) => {
+        if (value == null) return '';
+        return typeof value === 'string' ? encodeExcelStXstring(assertExcelCellTextLength(value)) : value;
+      };
+      for (const row of rows) worksheet.addRow(columns.map(([, field]) => exportValue(row[field])));
+      // 用户在保存框里已确认过覆盖；等到文件句柄关闭再报成功。
+      await writeWorkbookFile(workbook, savePath, { overwrite: true });
       safeLog('info', '表格文件数据处理：导出记录', { section, count: rows.length });
       return { status: 'success', message: `已导出 ${rows.length} 条${SECTION_LABELS[section]}：${savePath}`, filePath: savePath };
     } catch (error) {

@@ -34,7 +34,8 @@ async function inspect({ filePaths }) {
       if (cancelToken.cancelled) throw error;
       let byteSize = 0;
       try { byteSize = fs.statSync(filePath).size; } catch (_statError) { /* 文件已不可读，大小记 0 */ }
-      files.push({ filePath, fileName: path.basename(filePath), byteSize, headers: [], sheetName: '', error: describe(error).message });
+      const described = describe(error);
+      files.push({ filePath, fileName: path.basename(filePath), byteSize, headers: [], sheetName: '', error: described.message, errorDetailLines: described.detailLines });
     }
   }
   return { files };

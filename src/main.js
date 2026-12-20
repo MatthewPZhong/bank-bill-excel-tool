@@ -764,7 +764,8 @@ const {
 } = require('./main-process/monthly-balance');
 const {
   showImportOpenDialog: showRememberedImportOpenDialog,
-  rememberImportDialogSelectedDirectory
+  rememberImportDialogSelectedDirectory,
+  resolveExistingDirectory: resolveExistingDialogDirectory
 } = require('./main-process/import-dialog-state');
 const {
   matchMerchantIds,
@@ -7176,8 +7177,10 @@ function registerTableFileProcessingHandlers() {
       () => service.readSampleHeaders(filePath)
     )(event);
   });
-  ipcMain.handle('tableFileProcessing:files:import', async (event) => {
+  ipcMain.handle('tableFileProcessing:files:import', async (event, payload) => {
     const service = getTableFileProcessingService();
+    // 导入的文件记在所选流程名下：换流程后不能拿去运行。
+    const flowId = payload && payload.flowId;
     const choice = await showImportOpenDialog('table-file-processing', {
       title: '选择要处理的表格文件',
       properties: ['openFile', 'multiSelections'],
@@ -7187,7 +7190,7 @@ function registerTableFileProcessingHandlers() {
     if (!filePaths.length) return { status: 'dismissed' };
     return runRegisteredBusinessOperation(
       { channel: 'tableFileProcessing:files:import', moduleKey: '表格文件数据处理', functionKey: '读取表头' },
-      () => service.importFiles(filePaths)
+      () => service.importFiles(filePaths, { flowId })
     )(event);
   });
   supportIpcHandle('tableFileProcessing:flow:save', '保存表格文件处理流程', (_event, payload) => (
@@ -7200,15 +7203,18 @@ function registerTableFileProcessingHandlers() {
   supportIpcHandle('tableFileProcessing:run', '运行表格文件处理流程', async (_event, payload) => {
     const service = getTableFileProcessingService();
     const flowId = payload && payload.flowId;
-    const confirmLowSpace = !!(payload && payload.confirmLowSpace === true);
-    let outputDir = confirmLowSpace ? service.takePendingRun(flowId) : '';
+    // 只有确实存在待确认的那次运行（同一流程、同一批文件、同一目录）时才跳过磁盘空间检查。
+    let outputDir = payload && payload.confirmLowSpace === true ? service.takePendingRun(flowId) : '';
+    const confirmLowSpace = Boolean(outputDir);
     if (!outputDir) {
       const check = service.checkRunnable({ flowId });
       if (check.status !== 'ready') return check;
       // 默认打开这个流程上次的输出位置；没有或已不存在时，用本模块上次选的输出目录。
+      //   存在性检查带超时、不阻塞主进程：上次的位置可能是已断开的网络盘。
+      const defaultDir = await resolveExistingDialogDirectory(check.defaultDir);
       const choice = await showImportOpenDialog('table-file-processing-export-directory', {
         title: '选择输出目录',
-        ...(check.defaultDir && fs.existsSync(check.defaultDir) ? { defaultPath: check.defaultDir } : {}),
+        ...(defaultDir ? { defaultPath: defaultDir } : {}),
         properties: ['openDirectory', 'createDirectory']
       });
       outputDir = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';

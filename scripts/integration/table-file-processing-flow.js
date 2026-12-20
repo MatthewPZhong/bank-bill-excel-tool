@@ -3,6 +3,8 @@
 //         数透 sheet 排在明细前、指定为数字的字段是数值、账号的前导零保留、各输出文件行数与金额合计同独立写定的期望一致、行数守恒；
 //         csv 输出带 BOM 且旁边有同名加「_汇总」的 xlsx；运行时文件表头已变则整次失败、不留输出文件夹、执行记录照写；
 //         「拆分」流程选多个文件不运行；执行记录三栏的日期与查询、导出、删除（不动输出文件），重启后记录仍在；
+//         首列为空的行不串列（用 SheetJS 逐格回读）；不是 UTF-8 的 csv 在导入时指出、不能运行；
+//         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
 // 流程与执行记录在主库 table_file_*；明细行不进任何数据库。全部数据为临时合成数据。
@@ -126,7 +128,7 @@ async function run() {
       inputs.b = await writeSheet(file('流水_2.xlsx'), [['USD', 'US', '00123', 0.1, day(5)], ['USD', 'HK', '00123', 0.2, day(7)], ['USD', 'SG', '00999', 3, day(7)]]);
       inputs.c = file('流水_3.csv');
       fs.writeFileSync(inputs.c, 'Currency,Region,Account,Amount,Date\r\nUSD,HK,00123,"1,234.50",2026-08-05\r\nHKD,HK,00456,(5),2026-08-08\r\nUSD,JP,00321,9,2026-08-08\r\n');
-      const imported = await service.importFiles([inputs.a, inputs.b, inputs.c]);
+      const imported = await service.importFiles([inputs.a, inputs.b, inputs.c], { flowId: ids.split });
       assert.equal(imported.status, 'success', imported.message);
       const selection = service.state({ flowId: ids.split }).selection;
       assert.deepEqual(selection.files.map((item) => item.fileName), ['流水_2.xlsx', '流水_3.csv', '流水_10.xlsx']);
@@ -168,7 +170,7 @@ async function run() {
       assert.equal(service.state({ flowId: ids.split }).selection.fileCount, 0, '运行成功后清空已选文件');
     }],
     ['csv 输出带 BOM，数透表另存为同名加「_汇总」的 xlsx', async () => {
-      await service.importFiles([inputs.a, inputs.b, inputs.c]);
+      await service.importFiles([inputs.a, inputs.b, inputs.c], { flowId: ids.csv });
       const result = await service.run({ flowId: ids.csv, outputDir: outputs });
       assert.equal(result.status, 'success', result.message);
       assert.deepEqual(fs.readdirSync(result.outputDir).sort(), ['USD.csv', 'USD_汇总.xlsx'].sort());
@@ -190,7 +192,7 @@ async function run() {
     }],
     ['运行时文件表头已变：整次失败，不留输出文件夹，执行记录照写', async () => {
       const changing = await writeSheet(file('流水_20.xlsx'), [['USD', 'HK', '00123', 1, day(9)]]);
-      await service.importFiles([inputs.b, changing]);
+      await service.importFiles([inputs.b, changing], { flowId: ids.split });
       await writeSheet(changing, [['USD', 'HK', '00123', 1, day(9)]], ['Currency', 'Region', 'Account', 'Amt', 'Date']);
       const before = fs.readdirSync(outputs).length;
       const failed = await service.run({ flowId: ids.split, outputDir: outputs });
@@ -203,7 +205,7 @@ async function run() {
       assert.equal(service.state({ flowId: ids.split }).selection.fileCount, 2, '失败后保留已选文件以便重试');
     }],
     ['「拆分」流程只接受 1 个文件：选了多个时不运行', async () => {
-      await service.importFiles([inputs.a, inputs.b]);
+      await service.importFiles([inputs.a, inputs.b], { flowId: ids.single });
       const selection = service.state({ flowId: ids.single }).selection;
       assert.equal(selection.ok, false);
       assert.match(selection.message, /一次只处理 1 个文件.*改用「合并 → 拆分」/);
@@ -249,10 +251,81 @@ async function run() {
       assert.equal(service.listRecords({ section: 'inputs' }).rows.length, 6);
       assert.equal(service.getRun(failedId).status, 'error');
     }],
+    ['首列为空的行不串列；不是 UTF-8 的 csv 在导入时就指出，不能运行', async () => {
+      const headers = ['Memo', 'Account', 'Amount'];
+      ids.memo = service.saveFlow({ name: '首列留空合并', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'xlsx', fieldFormats: [] }, pivots: [] } }).id;
+      // 第一列没有内容的行：xlsx 里这一格根本不存在。
+      const sparse = file('首列留空.xlsx');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Sheet1');
+      sheet.addRow(headers);
+      sheet.addRow([undefined, '00123', 12.5]);
+      sheet.addRow(['备注', '00456', 10]);
+      sheet.addRow([undefined, undefined, 3]);
+      await workbook.xlsx.writeFile(sparse);
+      await service.importFiles([sparse], { flowId: ids.memo });
+      const result = await service.run({ flowId: ids.memo, outputDir: outputs });
+      assert.equal(result.status, 'success', result.message);
+      const merged = readBack(path.join(result.outputDir, '首列留空合并.xlsx'))[0];
+      assert.deepEqual(merged.rows, [headers, [null, '00123', 12.5], ['备注', '00456', 10], [null, null, 3]], '每个值都留在原来的列');
+
+      // GBK 编码的中文：按 UTF-8 读不出来，导入时就指出，不带着乱码继续处理。
+      const gbk = file('地区-gbk.csv');
+      fs.writeFileSync(gbk, Buffer.concat([Buffer.from('Memo,Account,Amount\r\n'), Buffer.from([0xd6, 0xd0]), Buffer.from(',00123,10\r\n')]));
+      await service.importFiles([gbk], { flowId: ids.memo });
+      const selection = service.state({ flowId: ids.memo }).selection;
+      assert.equal(selection.ok, false);
+      assert.match(selection.message, /不是 UTF-8 编码/);
+      assert.equal(service.checkRunnable({ flowId: ids.memo }).status, 'error');
+    }],
+    ['公式没有保存计算结果的 xlsx 整次失败并指出单元格；xls 里只有错误值的行不丢、照原文输出并计数', async () => {
+      const headers = ['Memo', 'Account', 'Amount'];
+      // 程序直接生成、没经 Excel 计算的文件：公式单元格里没有结果。
+      const formula = file('公式未计算.xlsx');
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Sheet1');
+      sheet.addRow(headers);
+      sheet.addRow(['备注', '00123', { formula: '1+1', result: 2 }]);
+      sheet.addRow([undefined, undefined, { formula: '20+3' }]);
+      await workbook.xlsx.writeFile(formula);
+      await service.importFiles([formula], { flowId: ids.memo });
+      const failed = await service.run({ flowId: ids.memo, outputDir: outputs });
+      assert.equal(failed.status, 'error');
+      assert.match(failed.message, /文件「公式未计算\.xlsx」里有公式没有保存计算结果/);
+      assert.ok(failed.detailLines.some((line) => line.includes('单元格 C3')), failed.detailLines.join('|'));
+      assert.equal(service.getRun(failed.runId).run.status, 'error');
+      assert.equal(fs.readdirSync(outputs).some((name) => name.includes('.处理中')), false, '不留未写完的文件夹');
+
+      // Excel 97–2003 文件里的错误值：一行只有它、与别的字段同在一行，都要留下。
+      const book = XLSX.utils.book_new();
+      const errors = XLSX.utils.aoa_to_sheet([headers, ['甲', '00123', 3], [null, null, null], ['乙', '00456', 7], ['丙', '00789', null]]);
+      errors.C3 = { t: 'e', v: 7, w: '#DIV/0!' };
+      errors.C5 = { t: 'e', v: 7, w: '#DIV/0!' };
+      XLSX.utils.book_append_sheet(book, errors, 'Sheet1');
+      const xls = file('含错误值.xls');
+      XLSX.writeFile(book, xls, { bookType: 'biff8' });
+      ids.errors = service.saveFlow({ name: '错误值合并', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'xlsx', fieldFormats: [] },
+        pivots: [{ sheetName: '合计', rowFields: ['Memo'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }, { field: 'Amount', agg: 'count' }], filters: [], totalRow: true }] } }).id;
+      await service.importFiles([xls], { flowId: ids.errors });
+      const result = await service.run({ flowId: ids.errors, outputDir: outputs });
+      assert.equal(result.status, 'success', result.message);
+      assert.equal(service.getRun(result.runId).run.inputRowCount, 4, '只有错误值的那一行也算一行');
+      const sheets = readBack(path.join(result.outputDir, '错误值合并.xlsx'));
+      const detail = sheets.find((item) => item.name !== '合计');
+      assert.equal(detail.rows.length, 5);
+      assert.deepEqual([detail.sheet.C2.v, detail.sheet.C3.w, detail.sheet.C4.v, detail.sheet.C5.w], [3, '#DIV/0!', 7, '#DIV/0!']);
+      assert.deepEqual([detail.sheet.A3, detail.sheet.A5.v], [undefined, '丙']);
+      assert.deepEqual(service.getRun(result.runId).run.detail.pivots[0].nonNumeric, [{ field: 'Amount', count: 2 }]);
+      assert.ok(result.detailLines.some((line) => /求和字段 Amount/.test(line) && /2 个值未计入/.test(line)), result.detailLines.join('|'));
+    }],
     ['删除流程不影响已有执行记录；活动日志只记计数，不含字段值、金额与路径', async () => {
       assert.equal(service.deleteFlow(ids.csv).status, 'success');
       assert.equal(service.listRecords({ section: 'runs', search: 'csv' }).rows.length, 1);
-      assert.ok(logs.some((entry) => /运行完成/.test(entry.message)));
+      const finished = logs.filter((entry) => /运行完成/.test(entry.message));
+      assert.ok(finished.length > 0);
+      // details 是字符串数组（活动日志只收这种形式），计数确实写进去了。
+      for (const entry of logs) assert.ok(Array.isArray(entry.details) && entry.details.every((line) => typeof line === 'string'));
+      assert.ok(finished[0].details.includes('输入行数：9') && finished[0].details.includes('未命中行数：2'), finished[0].details.join('|'));
       const text = JSON.stringify(logs);
       for (const secret of ['00123', '00456', '1234.5', '1,234.50', temporary, 'USD-HK']) {
         assert.equal(text.includes(secret), false, `活动日志里不应出现「${secret}」`);

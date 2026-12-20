@@ -245,7 +245,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     saveFlow: (payload) => ipcRenderer.invoke('tableFileProcessing:flow:save', payload),
     deleteFlow: (id) => ipcRenderer.invoke('tableFileProcessing:flow:delete', id),
     readSampleHeaders: () => ipcRenderer.invoke('tableFileProcessing:flow:read-sample'),
-    importFiles: () => ipcRenderer.invoke('tableFileProcessing:files:import'),
+    importFiles: (payload) => ipcRenderer.invoke('tableFileProcessing:files:import', payload),
     run: (payload) => ipcRenderer.invoke('tableFileProcessing:run', payload),
     cancel: () => ipcRenderer.invoke('tableFileProcessing:cancel'),
     listRecords: (payload) => ipcRenderer.invoke('tableFileProcessing:records:list', payload),

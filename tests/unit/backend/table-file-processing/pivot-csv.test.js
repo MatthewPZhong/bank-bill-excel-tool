@@ -81,6 +81,44 @@ test('数透表超出上限：该表不输出并说明原因，占用的额度�
   assert.match(shared.reason, /本次运行的数透表合计占用超过上限/);
 });
 
+test('数透表的额度按展开后的矩阵计：每个行键只出现一个列值时，输出仍要给所有列值补格子', () => {
+  // 3 个行键 × 3 个列值 × 1 个值字段 = 9 格，实际只出现过 3 个组合。
+  const sparse = [['USD', 'HK', '1'], ['HKD', 'US', '2'], ['EUR', 'DE', '3']];
+  const pivot = pivotOf({ columnField: 'Region', totalRow: false });
+  const budget = createPivotBudget(100);
+  const ok = accumulate(pivot, sparse, budget, { rowKeys: 10, columnKeys: 10, cellsPerPivot: 9, cellsPerRun: 100 });
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.rows.length, 4);
+  assert.equal(ok.rows[1].length, 5, '行标签 + 3 个列值 + 合计');
+  assert.equal(budget.remaining, 91, '占用按 9 格计，不是按出现过的 3 个组合计');
+
+  const refunded = createPivotBudget(100);
+  const overflowed = accumulate(pivot, sparse, refunded, { rowKeys: 10, columnKeys: 10, cellsPerPivot: 8, cellsPerRun: 100 });
+  assert.equal(overflowed.status, 'overflow');
+  assert.match(overflowed.reason, /汇总结果超过 8 个单元格/);
+  assert.equal(refunded.remaining, 100);
+
+  const shared = accumulate(pivot, sparse, createPivotBudget(8), { rowKeys: 10, columnKeys: 10, cellsPerPivot: 100, cellsPerRun: 8 });
+  assert.match(shared.reason, /本次运行的数透表合计占用超过上限/);
+});
+
+test('数透表：写成数字会变成 0 的极小合计保留十进制文本', () => {
+  const result = accumulate(pivotOf({ totalRow: false }), [['USD', 'HK', '1e-400']]);
+  assert.equal(typeof result.rows[1][1], 'string');
+  assert.notEqual(Number(result.rows[1][1].replace(/0|\./g, '')), 0);
+  assert.equal(result.longSums, 1);
+  // 变成另一个非零值的同样保留文本。
+  const drifted = accumulate(pivotOf({ totalRow: false }), [['USD', 'HK', '3e-324']]);
+  assert.equal(typeof drifted.rows[1][1], 'string');
+  assert.equal(Number(drifted.rows[1][1]), 5e-324, '文本里是原值；交给浮点数才会变');
+  assert.ok(drifted.rows[1][1].endsWith('3'));
+  assert.equal(typeof accumulate(pivotOf({ totalRow: false }), [['USD', 'HK', '1e-310']]).rows[1][1], 'string', '小于 Excel 最小正数的保留文本');
+  // 普通金额、小数与负数照常写成数字。
+  const normal = accumulate(pivotOf({ totalRow: false }), [['USD', 'HK', '0.1'], ['USD', 'HK', '0.2'], ['HKD', 'HK', '-1234567890.12'], ['EUR', 'DE', '1.5e-7']]);
+  assert.deepEqual(normal.rows.slice(1), [['EUR', 1.5e-7], ['HKD', -1234567890.12], ['USD', 0.3]]);
+  assert.equal(normal.longSums, 0);
+});
+
 test('csv 写出：带 BOM 的 UTF-8、CRLF 换行；含逗号、引号、换行或首尾空格的值加引号；不覆盖已有文件', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'table-file-csv-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
