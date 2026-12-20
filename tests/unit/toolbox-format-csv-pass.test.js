@@ -678,3 +678,18 @@ test('探测文件头时读取出错：默认退回整文件读取（旧行为�
   await assert.rejects(strict.scanSheet(strict.sheets[0], { onRow() {} }), (error) => error.code === 'CSV_ENCODING_NOT_UTF8');
   await strict.close();
 });
+
+// v3.2.33 共享读取层新增的严格引号选项只给新模块用：工具箱没有打开，读法必须与以前一样。
+test('csvRejectAmbiguousQuotes 默认关闭：引号没关闭、写在文字中间时照旧宽松解析；打开后报错并指出行号', async () => {
+  for (const [content, line] of [['a,b,c\r\n1,"x,10\r\n2,y,20\r\n', 2], ['a,b,c\r\n0,z,5\r\n1,5" pipe,10\r\n2,6" pipe,20\r\n', 3]]) {
+    const filePath = createCsv('quotes.csv', content);
+    const expected = (await scanValues(await openMaterialized(filePath))).rows;
+    const lenient = await openToolboxCsvPass(filePath);
+    assert.deepEqual((await scanValues(lenient)).rows, expected);
+    lenient.close();
+    const strict = await openToolboxCsvPass(filePath, { csvRejectAmbiguousQuotes: true, csvStreamChunkBytes: 7 });
+    await assert.rejects(scanValues(strict), (error) => error instanceof FileValidationError && error.code === 'CSV_QUOTE_AMBIGUOUS'
+      && error.message.includes(`「quotes.csv」第 ${line} 行`));
+    strict.close();
+  }
+});

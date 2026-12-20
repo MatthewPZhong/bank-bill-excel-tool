@@ -421,6 +421,147 @@ test('随机场景：业务列各不相同时，来源由内容决定（现在�
   assert.ok(viaFormer > 200, `靠留痕认回来源的行太少，场景没覆盖到：${viaFormer}`);
 });
 
+// release/v3.2.33 审查第 1 轮（资金红线）：留过痕的写法可能是一次误改（把别的付款的内容贴到了这一行，后来又改回来），
+//   证据比“号码没变、标识列也是现在的”弱，也比现在就是这个内容的另一行弱。
+const misread = (rawRowId, key, overrides = {}) => former(rawRowId, key, { payableInr: '900', ...overrides });
+const at = (batchNo, key, overrides = {}) => link(batchNo, { statementNumber: `ST-${key}`, ...overrides });
+const nine = { payableInr: '900', usd: '11.25' };
+
+test('误改过的旧写法让给原位：原位更正金额的行、原位改了审批人的行都保留自己的来源', () => {
+  // z（原始行 13，已删掉）曾被误改成 a 的内容、金额 900。现在 a 原位把金额更正成 900，7 个业务列正好与那份误改相同。
+  const inPlace = diffLinkRows([owned(1, '0001', 'a', 11)], [at('0001', 'a', nine)], [detached(13, 'z')], [misread(13, 'a')]);
+  assert.deepEqual([inPlace.conflicts, inPlace.renumbered], [[], []]);
+  assert.deepEqual(inPlace.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '0001', 11, 5, 2]]);
+
+  // b 曾被误改成 q 的内容：文件里 b 在原位只改了审批人，另有一行新号正好是那份误改的内容。b 还是 b，新号没有来源。
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12)];
+  const kept = diffLinkRows(current, [at('0001', 'a'), at('0002', 'b', { approvedBy: 'Fixer' }), at('0009', 'q', nine)], [], [misread(12, 'q')]);
+  assert.deepEqual([kept.conflicts, kept.renumbered], [[], []]);
+  assert.deepEqual([kept.modified.map((item) => lineage(item.after)), kept.added.map(lineage)], [[['0002', 12, 5, 2]], [['0009', null, null, null]]]);
+
+  // a、b 互相误改过，两行都在原位把金额更正成 900：各自还是自己，与行的先后无关。
+  const rows = [at('0001', 'a', nine), at('0002', 'b', nine)];
+  for (const incoming of [rows, [...rows].reverse()]) {
+    const crossed = diffLinkRows(current, incoming, [], [misread(11, 'b'), misread(12, 'a')]);
+    assert.deepEqual([crossed.conflicts, crossed.renumbered], [[], []]);
+    assert.deepEqual(crossed.modified.map((item) => lineage(item.after)).sort(), [['0001', 11, 5, 2], ['0002', 12, 5, 2]]);
+  }
+});
+
+test('只对得上旧写法、而现在就是这个内容的另一行没有去处时整份拒绝：按内容认的、按号码认的都一样', () => {
+  // a（原始行 11）曾被误改成 b 的内容。文件里删掉了 b，把 b 的内容放到了 a 的号上或一个新号上。
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12)];
+  const writings = [misread(11, 'b')];
+  for (const [name, row] of [
+    ['a 的号上，7 列与误改相同', at('0001', 'b', nine)],
+    ['a 的号上，又改了审批人', at('0001', 'b', { ...nine, approvedBy: 'Fixer' })],
+    ['a 的号上，金额与误改不同', at('0001', 'b', { payableInr: '700', usd: '8.75' })],
+    ['新号上，7 列与误改相同', at('0009', 'b', nine)]
+  ]) {
+    const diff = diffLinkRows(current, [row], [], writings);
+    assert.deepEqual([diff.conflicts, diff.renumbered.map((item) => [paymentKey(item.row.batchNo), item.lost])], [[], [[paymentKey(row.batchNo), [paymentKey('0002')]]]], name);
+    // b 还在自己的号上时没有歧义。
+    assert.deepEqual(diffLinkRows(current, [...(row.batchNo === '0001' ? [] : [at('0001', 'a')]), row, at('0002', 'b')], [], writings).renumbered, [], name);
+  }
+  // 提示说明对上的是更正前的内容，以及现在是这个内容的那一行。
+  assert.equal(
+    diffLinkRows(current, [at('0009', 'b', nine)], [], writings).renumberedLines[0],
+    'payment_id 20261210-0009 的 7 个业务列与现有关联表的 payment_id 20261210-0001 更正前的内容相同，Amazon SellerID、StatementNumber、ShipmentNumber 又与 payment_id 20261210-0002 现在的相同，无法确定是哪一笔'
+  );
+
+  // 同一张 Statement 的两笔：s1（0001）的金额是 500，s2（已删掉）曾是 900、离开时 800。0001 写成 900 时说不清是 s1 更正金额，
+  //   还是 s2 按旧内容加了回来。
+  const sameStatement = diffLinkRows(
+    [owned(1, '0001', 's', 11, { payableInr: '500', usd: '6.25' })], [at('0001', 's', nine)],
+    [detached(12, 's', { ...at('0004', 's', { payableInr: '800', usd: '10' }), runId: 2 })], [misread(12, 's')]
+  );
+  assert.deepEqual(sameStatement.renumbered.map((item) => [item.lost, item.origin.former]), [[[paymentKey('0001')], { paymentId: paymentKey('0004'), detached: true }]]);
+  assert.match(sameStatement.renumberedLines[0], /^payment_id 20261210-0001 的 7 个业务列与之前从关联表删掉的行 payment_id 20261210-0004 更正前的内容相同/);
+});
+
+test('只替换某一天：标识列指着其他日期的行时拒绝；原位的行、同一张 Statement 另一天补付的照收', () => {
+  const DAY2 = '20261211';
+  const current = [owned(1, '0001', 'a', 11), manual(2, '0002', 'm')];
+  const outside = [owned(3, '0001', 'z', 13, { batchDate: DAY2 })];
+  const crossOf = (incoming, others = outside, writings = []) => {
+    const diff = diffLinkRows(current, incoming, [], writings, others);
+    assert.deepEqual([diff.conflicts, diff.redated, diff.renumbered], [[], [], []]);
+    return diff.crossDate.map(({ row, origin }) => [paymentKey(row.batchNo), origin.outsideIds]);
+  };
+  const [a, m, changed] = [at('0001', 'a'), at('0002', 'm'), { approvedBy: 'Fixer' }];
+  const z = paymentKey('0001', DAY2);
+  // 占着 a 的号：照收会把 a 的来源给 z 的内容，金额相同不相同都一样。
+  assert.deepEqual(crossOf([at('0001', 'z', changed), m]), [[paymentKey('0001'), [z]]]);
+  assert.deepEqual(crossOf([at('0001', 'z', nine), m]), [[paymentKey('0001'), [z]]]);
+  // 另一天那一行更正前的写法也算。
+  assert.deepEqual(crossOf([at('0001', 'old', changed), m], outside, [former(13, 'old')]), [[paymentKey('0001'), [z]]]);
+  // 新号或手工行的号上没有来源可错挂：标识列与金额都相同才是同一笔，金额不同是补付。
+  assert.deepEqual(crossOf([a, m, at('0009', 'z', changed)]), [[paymentKey('0009'), [z]]]);
+  assert.deepEqual(crossOf([a, at('0002', 'z', changed)]), [[paymentKey('0002'), [z]]]);
+  assert.deepEqual(crossOf([a, m, at('0009', 'z', nine)]), []);
+  // 两天本来就各有一笔标识列相同的：在原位改别的列不受影响。
+  const twin = [owned(3, '0001', 'a', 13, { batchDate: DAY2 })];
+  assert.deepEqual(crossOf([at('0001', 'a', changed), m], twin), []);
+  assert.deepEqual(crossOf([at('0001', 'a', nine), m], twin), []);
+  // 原位改回以前的审批人（按旧写法认出来的）也一样。
+  const reverted = diffLinkRows([owned(1, '0001', 'a', 11, changed)], [at('0001', 'a')], [], [former(11, 'a')], [owned(3, '0001', 'a', 13, { batchDate: DAY2, approvedBy: 'Other' })]);
+  assert.deepEqual([reverted.crossDate, reverted.modified.map((item) => lineage(item.after))], [[], [['0001', 11, 5, 2]]]);
+});
+
+// 随机场景：每一笔的标识列各不相同，留过的痕里既有它自己更正前的写法，也有误改成别的付款的写法。
+//   文件里的行随意改号、删行、改审批人或金额、写回旧内容。只要照收，来源就只能是标识列相同的那一笔；结论与行序无关。
+test('随机场景：留痕里混有误改的写法时，照收的行不会拿到别的付款的来源，结论与行的先后无关', () => {
+  let accepted = 0;
+  for (let seed = 1; seed <= 1500; seed += 1) {
+    let state = seed >>> 0;
+    const rand = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 2 ** 32; };
+    const one = (list) => list[Math.floor(rand() * list.length)];
+    const variant = () => ({ payableInr: one(['800', '900', '1000']), approvedBy: one(['Tester', 'Fixer']) });
+    const keys = Array.from({ length: 2 + Math.floor(rand() * 5) }, (_item, index) => `k${index}`);
+    const [current, outside, sources, writings] = [[], [], [], []];
+    keys.forEach((key, index) => {
+      const rawRowId = 11 + index;
+      const batchNo = String(index + 1).padStart(4, '0');
+      const place = rand();
+      if (place < 0.65) current.push(rand() < 0.85 ? owned(index + 1, batchNo, key, rawRowId, variant()) : manual(index + 1, batchNo, key, variant()));
+      else if (place < 0.8) outside.push(owned(index + 1, batchNo, key, rawRowId, { batchDate: '20261211', ...variant() }));
+      else sources.push({ ...detached(rawRowId, key), ...variant() });
+      if (rand() < 0.5) writings.push(former(rawRowId, key, variant()));
+      if (rand() < 0.4) writings.push(former(rawRowId, one(keys), variant()));
+    });
+    const known = new Set([...current, ...outside].filter((row) => row.rawRowId !== null).map((row) => row.rawRowId).concat(sources.map((item) => item.rawRowId)));
+    const formers = writings.filter((item) => known.has(item.rawRowId));
+    const numbers = new Set();
+    const incoming = [];
+    for (const row of [...current, ...outside, ...sources]) {
+      if (rand() < (current.includes(row) ? 0.2 : 0.6)) continue;
+      const key = row.statementNumber.slice(3);
+      const old = formers.filter((item) => item.rawRowId === row.rawRowId && item.statementNumber === row.statementNumber);
+      const { payableInr, approvedBy } = rand() < 0.3 && old.length ? one(old) : row;
+      const edited = { payableInr, approvedBy, ...(rand() < 0.35 ? variant() : {}) };
+      const free = [...current.map((item) => item.batchNo), '0051', '0052'].filter((batchNo) => !numbers.has(batchNo));
+      const batchNo = current.includes(row) && rand() < 0.55 && !numbers.has(row.batchNo) ? row.batchNo : one(free);
+      if (!batchNo) continue;
+      numbers.add(batchNo);
+      incoming.push(at(batchNo, key, edited));
+    }
+    const outcome = (rows, existing) => {
+      const diff = diffLinkRows(existing, rows, sources, formers, outside);
+      const flagged = [...diff.crossDate, ...diff.redated, ...diff.renumbered].map(({ row }) => row.batchNo).sort();
+      const given = [...diff.added, ...diff.modified.map((item) => item.after)].map((row) => [row.batchNo, row.statementNumber, row.rawRowId]).sort();
+      return { refused: diff.conflicts.length > 0 || flagged.length > 0, flagged, given };
+    };
+    const result = outcome(incoming, current);
+    assert.deepEqual(outcome([...incoming].reverse(), [...current].reverse()), result, `seed ${seed}`);
+    if (result.refused) continue;
+    accepted += 1;
+    for (const [batchNo, statementNumber, rawRowId] of result.given) {
+      if (rawRowId !== null) assert.equal(statementNumber, `ST-${keys[rawRowId - 11]}`, `seed ${seed}，当天序号 ${batchNo}`);
+    }
+  }
+  assert.ok(accepted > 500, `照收的轮次太少，场景没覆盖到：${accepted}`);
+});
+
 // 第 index 行（从 0 起）：从 12 月 firstDay 日起，每天编满 9999 个 当天序号 再换下一天。
 const dailyLink = (index, firstDay, overrides = {}) => link(String((index % 9999) + 1).padStart(4, '0'), {
   batchDate: `202612${String(firstDay + Math.floor(index / 9999)).padStart(2, '0')}`, ...overrides

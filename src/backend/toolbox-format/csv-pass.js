@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FileValidationError } = require('../file-service/common');
 const { parseCsvText, readRows, readCsvRowsWithinBudget } = require('../file-service/readers');
-const { createCsvRowParser } = require('../file-service/csv-row-parser');
+const { createCsvQuoteError, createCsvRowParser } = require('../file-service/csv-row-parser');
 const {
   createToolboxCell,
   createToolboxRow,
@@ -181,7 +181,8 @@ function yieldToEventLoop() {
 
 class ToolboxCsvPass {
   // rows 为数组：已整文件读入（低内存档、开关关闭或回退）；rows 为 null：扫描时分块读取。
-  constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES, rejectInvalidUtf8 = false }) {
+  constructor({ filePath, rows, sourceRegistry, maxRowBytes, streamRecordBudgetBytes, chunkBytes = CSV_STREAM_CHUNK_BYTES, rejectInvalidUtf8 = false,
+    rejectAmbiguousQuotes = false }) {
     this.filePath = filePath;
     this.sourceFile = path.basename(filePath);
     this.format = 'csv';
@@ -193,6 +194,8 @@ class ToolboxCsvPass {
     this.streamRecordBudgetBytes = streamRecordBudgetBytes;
     // 调用方要求时，分块读取遇到不是 UTF-8 的字节即报错；默认仍解码成替换字符（工具箱原有行为）。
     this.rejectInvalidUtf8 = rejectInvalidUtf8 === true;
+    // 调用方要求时，会把后面的列或行并进一格的引号（没关闭、写在文字中间）即报错；默认仍宽松处理（工具箱原有行为）。
+    this.rejectAmbiguousQuotes = rejectAmbiguousQuotes === true;
     this.sourceRegistry = sourceRegistry;
     this.sourceRegistryId = sourceRegistry.sourceRegistryId;
     this.closed = false;
@@ -356,6 +359,7 @@ class ToolboxCsvPass {
         });
       };
       const parser = createCsvRowParser({ onRow: emitRow,
+        ...(this.rejectAmbiguousQuotes ? { onQuoteError: (info) => { throw createCsvQuoteError(path.basename(this.filePath), info); } } : {}),
         ...(recordBudget !== undefined ? { maxRecordChars: recordBudget, onRecordTooLong: rejectRecord } : {}) });
       const afterBatch = typeof options.afterBatch === 'function' ? options.afterBatch : null;
       const decoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: this.rejectInvalidUtf8 });
@@ -506,7 +510,8 @@ async function openToolboxCsvPass(filePath, options = {}) {
       ? options.maxRowBytes : CSV_STREAM_DEFAULT_RECORD_CHARS } : {}),
     ...(Number.isSafeInteger(options.csvStreamChunkBytes) && options.csvStreamChunkBytes > 0
       ? { chunkBytes: options.csvStreamChunkBytes } : {}),
-    rejectInvalidUtf8: options.csvRejectInvalidUtf8 === true
+    rejectInvalidUtf8: options.csvRejectInvalidUtf8 === true,
+    rejectAmbiguousQuotes: options.csvRejectAmbiguousQuotes === true
   });
 }
 

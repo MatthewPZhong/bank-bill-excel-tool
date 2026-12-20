@@ -43,7 +43,8 @@ class ToolboxXlsxPass {
     sourceRegistry,
     themeColors,
     maxRowBytes,
-    rejectUppercaseXstringEscape = false
+    rejectUppercaseXstringEscape = false,
+    blankUncachedFormulas = false
   }) {
     this.filePath = filePath;
     this.sourceFile = sourceFile;
@@ -64,6 +65,8 @@ class ToolboxXlsxPass {
     this.maxRowBytes = maxRowBytes;
     // 默认关闭；打开后读到大写的 _XHHHH_ 写法即报错（见 excel-text.js），共享字符串在打开文件时就已按同一选项解码。
     this.rejectUppercaseXstringEscape = rejectUppercaseXstringEscape === true;
+    // 默认关闭；打开后没有保存计算结果的公式一律给成空白单元格（见 xlsx-sheet-scanner.js）。
+    this.blankUncachedFormulas = blankUncachedFormulas === true;
     this.scanActive = false;
   }
 
@@ -99,6 +102,7 @@ class ToolboxXlsxPass {
         ...options,
         maxRowBytes: this.maxRowBytes,
         rejectUppercaseXstringEscape: this.rejectUppercaseXstringEscape,
+        blankUncachedFormulas: this.blankUncachedFormulas,
         zip: this.zip,
         sheetEntry: this.entries.get(sheet.entryPath),
         sheet,
@@ -332,7 +336,8 @@ async function openToolboxXlsxPass(filePath, options = {}) {
       sourceRegistry: styleResult.registry,
       themeColors: styleResult.themeColors,
       maxRowBytes: options.maxRowBytes,
-      rejectUppercaseXstringEscape: options.xlsxRejectUppercaseEscape === true
+      rejectUppercaseXstringEscape: options.xlsxRejectUppercaseEscape === true,
+      blankUncachedFormulas: options.xlsxBlankUncachedFormulas === true
     });
   } catch (error) {
     if (adaptive) {

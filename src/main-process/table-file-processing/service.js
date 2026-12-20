@@ -104,6 +104,14 @@ function summarizeRun(result) {
     notes.push(`未转成数字 ${formatCount(nonNumericTotal)} 个（保留原文本）`);
     for (const item of detail.nonNumeric) lines.push(`未转成数字：${item.field} — ${formatCount(item.count)} 个`);
   }
+  const suspectedRows = detail.suspectedSplits.reduce((sum, item) => sum + item.rowCount, 0);
+  if (suspectedRows > 0) {
+    notes.push(`csv 里有 ${formatCount(suspectedRows)} 行的金额可能被逗号拆成了几列，请核对`);
+    for (const item of detail.suspectedSplits.slice(0, 5)) {
+      lines.push(`「${item.fileName}」有 ${formatCount(item.rowCount)} 行的数字后面紧跟着一列短数字（第一处是第 ${item.rowIndex} 行，不算空行）：`
+        + '可能是金额里的逗号（千分位或小数）没有加引号，后面的列会错位；本来就是两列数字的可以忽略。');
+    }
+  }
   const dropped = detail.pivots.filter((pivot) => pivot.status !== 'ok');
   if (dropped.length > 0) {
     notes.push(`${dropped.length} 个数透表未输出`);
@@ -114,14 +122,14 @@ function summarizeRun(result) {
   for (const pivot of detail.pivots) {
     longSums += pivot.longSums || 0;
     for (const item of pivot.nonNumeric) {
-      const key = `${pivot.sheetName}\u0000${item.field}`;
+      const key = JSON.stringify([pivot.sheetName, item.field]);
       pivotNonNumeric.set(key, Math.max(pivotNonNumeric.get(key) || 0, item.count));
     }
   }
   if (pivotNonNumeric.size > 0) {
     notes.push('数透表求和时有转不成数字的值（未计入）');
     for (const [key, count] of [...pivotNonNumeric].slice(0, 5)) {
-      const [sheetName, field] = key.split('\u0000');
+      const [sheetName, field] = JSON.parse(key);
       lines.push(`数透表「${sheetName}」求和字段 ${field}：单个文件里最多 ${formatCount(count)} 个值未计入`);
     }
   }

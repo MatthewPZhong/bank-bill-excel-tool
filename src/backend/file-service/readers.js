@@ -18,6 +18,7 @@ const {
 //   仅用于 readMeaningfulRowsHead 的「只读文件头部前 N 行」场景，规避 SheetJS 全量读大文件 OOM。
 const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
+const { assertCsvQuotes } = require('./csv-row-parser');
 
 function ensureSupportedFile(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -4146,7 +4147,7 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false, markTextSource = false
+  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -4169,6 +4170,8 @@ function readWorkbookRowsUnchecked(filePath, {
       if (!isOLE2 && !isZIP) {
         const body = raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
         const content = body.toString('utf-8');
+        // v3.2.33 线下调拨单：引号没关闭或写在文字中间、会把后面的列与行并进一格时报错（默认宽松，其他调用方不变）
+        if (rejectAmbiguousCsvQuotes) assertCsvQuotes(content);
         // 每行原文与整行摘要只用于重复账单过滤（markErrorCells）；跨 Sheet 回填只要逐格标记，不为整表逐行计算摘要
         const rows = parseCsvText(content, { blankrows, withSources: markErrorCells, withDisplayText: exactSourceText });
         const result = rowLimit > 0 ? rows.slice(0, rowLimit) : rows;
@@ -4798,12 +4801,14 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     //   单元格的行不按空行略过，由调用方逐行记为无法校验；汇总行之后出现时同样算「还有内容」
     keepCellMarkedRows = false,
     // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
-    maxRows = 0
+    maxRows = 0,
+    // rejectAmbiguousCsvQuotes（v3.2.33 线下调拨单）：csv 里引号的写法会把后面的列、行并进一格时报错，见 csv-row-parser.js
+    rejectAmbiguousCsvQuotes = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
     blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true, maxRows,
-    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks)
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;

@@ -15,7 +15,7 @@ const { readRowsWithMetadata } = require('../file-service/readers');
 const { collectRowFilterRuleFields, compileRowFilterRules, matchesRowFilterRules } = require('../file-service/row-filter-rules');
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS } = require('../xlsx/excel-text');
 const { FIELDS, FIELD_BY_KEY, KIND, MODE } = require('./definitions');
-const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, isSplitAmount } = require('./header-layout');
+const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText } = require('./header-layout');
 const { compactAccount, validateTemplateSettings } = require('./mappings');
 const { resolveSourceCell } = require('./source-cell');
 const { listUnreadSheets } = require('./source-preview');
@@ -74,6 +74,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     exactSourceText: true,
     includeCellMarks: true,
     includeTextSourceMarks: true,
+    rejectAmbiguousCsvQuotes: true,
     // 只有错误值的行不当成空行；同时让读取器找出有单元格读不出的表头。
     keepCellMarkedRows: true,
     includeHeaderRows: true,
@@ -246,7 +247,8 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       const dateParts = parts.filter((part) => !isTimeOfDay(part, { textInferredValues }));
       const text = (dateParts.length ? dateParts : parts).map((part) => dateCellText(part, { textInferredValues })).join(' ');
       if (!text) return '';
-      const date = parseDateText(text, { dateFormat: settings.dateFormat, excelDateSystem });
+      // 固定值不是从账单里读的：填的是日期序号时，始终按保存模板时核对用的 1900 日期系统，不随账单变。
+      const date = parseDateText(text, { dateFormat: settings.dateFormat, excelDateSystem: mapping.mode === MODE.FIXED ? '1900' : excelDateSystem });
       if (!date) addProblem(rowNumber, field.label, `认不出日期：${text === 'NaN' ? '单元格里的日期无效' : text}`);
       else trackDateOrder(field, text, rowNumber);
       return date;
@@ -310,7 +312,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     amountColumns: amountColumnIndexes,
     accountColumns: [...accountColumns].map((name) => firstColumn + columnByName.get(name)),
     isAmountText
-  }) : { brokenRows: new Map(), trailingColumns: 0 };
+  }) : { brokenRows: new Map(), splitRows: new Set(), trailingColumns: 0 };
 
   const rows = [];
   let sourceRowCount = 0;
@@ -333,8 +335,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       continue;
     }
     // 在过滤之前提示：金额被拆开后，后面的列错了位，这一行可能正因此被过滤掉。
-    const sheetRow = isCsv ? sheetRows[rowNumber - firstRowNumber] : null;
-    if (sheetRow && amountColumnIndexes.some((column) => isSplitAmount(sheetRow, column, isAmountText))) notices.add('amount-split', '', rowNumber);
+    if (csvColumns.splitRows.has(rowNumber)) notices.add('amount-split', '', rowNumber);
     if (compiledFilter) {
       // 过滤条件用到的单元格读不出时，不能判断这一行该留还是该去掉。
       const used = filterColumns.map((name) => ({ name, cell: cellStates[columnByName.get(name)] || {} }));

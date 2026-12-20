@@ -1179,6 +1179,115 @@ test('回导时几行互换序号、业务列又都改过：整份拒绝；分�
   assert.deepEqual(rows().map((row) => row[1]), ['SELLER-b', 'SELLER-a', 'SELLER-c']);
 });
 
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：按日期回导只拿当天的行核对来源，看不到另一天那一笔。
+//   把 9/10 的 a 改成 9/11、又改了审批人，正好占着 9/11 那一笔 b 的号：照收会把 b 的来源给它，只重新制单 b 却导出 a。
+test('按日期回导：标识列指着另一天的付款时不占用这一天别的行的来源，整份拒绝；先整表改日期、再改业务列时来源各归各', async (t) => {
+  const env = setup(t);
+  await importFile(env, 'PS-100001.csv', [csvLine(1, 'a', '800')]);
+  runPending(env, '80');
+  env.setClock(new Date(2026, 8, 11, 9, 0, 0));
+  await importFile(env, 'PS-100002.csv', [csvLine(1, 'b', '1600')]);
+  runPending(env, '80');
+  const rows = () => repo.listAllLinkRows(env.db).map((row) => [`${row.batchDate}-${row.batchNo}`, row.sellerId, row.rawRowId, row.approvedBy]);
+  const before = rows();
+  assert.deepEqual(before.map((row) => row.slice(0, 2)), [['20260910-0001', 'SELLER-a'], ['20260911-0001', 'SELLER-b']]);
+  const exportDay = async (date, name) => (await env.service.exportData({ section: 'links', date, targetPath: env.target(name) })).filePath;
+  const approve = (sheet, rowNumber) => { sheet.getRow(rowNumber).getCell(7).value = 'Fixer'; };
+  const move = (sheet, rowNumber, ref) => { sheet.getRow(rowNumber).getCell(13).value = ref; };
+
+  const day10 = await exportDay('2026-09-10', 'links-0910.xlsx');
+  const day11 = await exportDay('2026-09-11', 'links-0911.xlsx');
+  const rowOfDay10 = async () => {
+    const source = new ExcelJS.Workbook();
+    await source.xlsx.readFile(day10);
+    return source.worksheets[0].getRow(2).values.slice(1).map((value) => (value && typeof value === 'object' && 'result' in value ? value.result : value));
+  };
+  const a = await rowOfDay10();
+  const cases = [
+    ['占着 b 的号', await editLinkWorkbook(day10, env.target('onto-b.xlsx'), (sheet) => { move(sheet, 2, '202609110001-100001'); approve(sheet, 2); })],
+    // 号是空着的：没有占用别人的来源，但同一笔（标识列与 INR 都相同）会在两天各有一行。
+    ['用一个空号', await editLinkWorkbook(day11, env.target('new-number.xlsx'), (sheet) => {
+      sheet.addRow([...a.slice(0, 6), 'Fixer', ...a.slice(7, 12), '202609110002-100001']);
+    })]
+  ];
+  for (const [name, filePath] of cases) {
+    const refused = await env.service.prepareLinkImport({ filePath, date: '2026-09-11' });
+    assert.deepEqual([refused.status, refused.code, refused.importToken], ['failed', 'cross-date-duplicate', undefined], name);
+    assert.match(refused.detailLines[0], /payment_id 2026091[01]-000[12] 的 Amazon SellerID、StatementNumber、ShipmentNumber 与其他日期的 payment_id 20260910-0001 相同，其他业务列却不同/, name);
+    assert.ok(refused.detailLines.some((line) => line.includes('请清空日期')), name);
+  }
+  assert.deepEqual(rows(), before);
+
+  // 同一张 Statement 在另一天补付一笔（金额不同）、号是空着的：不是同一笔，照收为手工行。
+  const extra = await editLinkWorkbook(day11, env.target('extra.xlsx'), (sheet) => {
+    sheet.addRow([...a.slice(0, 5), 160, 'Fixer', a[7], a[8], a[9], 2, a[11], '202609110002-100001']);
+  });
+  const accepted = await env.service.prepareLinkImport({ filePath: extra, date: '2026-09-11' });
+  assert.deepEqual([accepted.status, accepted.summary.added], ['success', 1], accepted.message);
+  env.service.discardLinkImport(accepted.importToken);
+
+  // 按提示做：清空日期，先只改日期（9/11 换一个空号），再改审批人。
+  const step = async (name, change) => {
+    const all = (await env.service.exportData({ section: 'links', date: '', targetPath: env.target(`${name}.xlsx`) })).filePath;
+    const prepared = await env.service.prepareLinkImport({ filePath: await editLinkWorkbook(all, env.target(`${name}-edited.xlsx`), change), date: '' });
+    assert.equal(prepared.status, 'success', [prepared.message, ...(prepared.detailLines || [])].join('\n'));
+    assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+  };
+  await step('step1', (sheet) => move(sheet, 2, '202609110002-100001'));
+  await step('step2', (sheet) => approve(sheet, 3));
+  const rawOf = (key) => before.find((row) => row[1] === `SELLER-${key}`)[2];
+  assert.deepEqual(rows(), [['20260911-0001', 'SELLER-b', rawOf('b'), 'Tester'], ['20260911-0002', 'SELLER-a', rawOf('a'), 'Fixer']]);
+
+  // 只对 b 重新制单：导出的是 b 的卖家与金额。
+  const remake = await env.service.prepareImport({ filePaths: [env.csv('PS-900001.csv', [csvLine(1, 'b', '1600')])] });
+  assert.equal(remake.kind, 'remake');
+  assert.equal(env.service.run({ fxRate: '40', remakeToken: remake.remakeToken }).status, 'success');
+  const exported = await env.service.exportResult({ targetPath: env.target('remake-b.xlsx') });
+  assert.deepEqual(sheetRows(await readSheet(exported.filePath)), [['20260911-0001', 'SELLER-b', 40, 'USD']]);
+});
+
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：a 曾被误改成 b 的内容、又改回来，历史里留着那一份写法。
+test('历史上误改成另一笔的写法不能证明就是原来那一行：之后改号又改审批人时照样整份拒绝', async (t) => {
+  const env = setup(t);
+  await importFile(env, 'PS-100001.csv', [csvLine(1, 'a', '800')]);
+  runPending(env, '80');
+  let round = 0;
+  const importEdited = async (change) => {
+    round += 1;
+    const exported = await env.service.exportData({ section: 'links', date: '2026-09-10', targetPath: env.target(`former-${round}.xlsx`) });
+    const prepared = await env.service.prepareLinkImport({ filePath: await editLinkWorkbook(exported.filePath, env.target(`former-${round}-edited.xlsx`), change), date: '2026-09-10' });
+    if (prepared.status === 'success') assert.equal(env.service.commitLinkImport({ importToken: prepared.importToken }).status, 'success');
+    return prepared;
+  };
+  const fill = (sheet, rowNumber, key, inr) => [[3, `SELLER-${key}`], [4, `ST-${key}`], [5, `SH-${key}`], [6, inr], [11, inr / 80], [12, `SELLER-${key}`]]
+    .forEach(([column, value]) => { sheet.getRow(rowNumber).getCell(column).value = value; });
+  assert.equal((await importEdited((sheet) => fill(sheet, 2, 'b', 1600))).status, 'success');
+  assert.equal((await importEdited((sheet) => fill(sheet, 2, 'a', 800))).status, 'success');
+  await importFile(env, 'PS-100002.csv', [csvLine(1, 'b', '1600')]);
+  runPending(env, '80');
+  const rows = () => repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.sellerId, row.rawRowId, row.payableInr]);
+  const before = rows();
+  assert.deepEqual(before.map((row) => row.slice(0, 2)), [['0001', 'SELLER-a'], ['0002', 'SELLER-b']]);
+
+  // 删掉 a，把 b 的序号改成 0001，同时改审批人（金额改不改都一样）。
+  for (const inr of [1600, 2400]) {
+    const refused = await importEdited((sheet) => {
+      sheet.spliceRows(2, 1);
+      renumber(sheet, 2, '0001');
+      sheet.getRow(2).getCell(7).value = 'Fixer';
+      sheet.getRow(2).getCell(6).value = inr;
+      sheet.getRow(2).getCell(11).value = inr / 80;
+    });
+    assert.deepEqual([refused.status, refused.code], ['failed', 'lineage-renumbered'], `INR ${inr}`);
+    assert.match(refused.detailLines[0], /payment_id 20260910-0001 .*与现有关联表的 payment_id 20260910-0002 相同/, `INR ${inr}`);
+    assert.deepEqual(rows(), before, `INR ${inr}`);
+  }
+  // 原位改回那一份旧写法、b 还在自己的号上：没有歧义，照常。
+  const reverted = await importEdited((sheet) => { fill(sheet, 2, 'b', 1600); sheet.getRow(2).getCell(7).value = 'Fixer'; });
+  assert.equal(reverted.status, 'success', reverted.message);
+  assert.deepEqual(rows().map((row) => row.slice(0, 3)), [['0001', 'SELLER-b', before[0][2]], ['0002', 'SELLER-b', before[1][2]]]);
+});
+
 test('导回较早导出的文件、又改了审批人：序号已经给了后来制单的另一笔时整份拒绝，提示先按原内容加回来', async (t) => {
   const env = setup(t);
   await importFile(env, 'PS-100001.csv', [csvLine(1, 'a', '160'), csvLine(2, 'b', '320')]);

@@ -12,6 +12,7 @@ const { canonicalizeDecimal } = require('../biz-op-check/decimal');
 
 const MS_PER_DAY = 86400000;
 const MAX_EXCEL_SERIAL = 2958465; // 9999-12-31
+const MIN_NORMAL_NUMBER = 2 ** -1022;
 const PLAIN_DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const THOUSANDS_DECIMAL = /^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d*)?$/;
 
@@ -40,13 +41,29 @@ function serialToDateText(serial) {
   return seconds === 0 ? dateText : `${dateText} ${time}`;
 }
 
+// 累计时长（[h]:mm 一类格式）→ 总时数的文字，如 1.0625 天给 25:30:00。
+function elapsedText(serial) {
+  const value = Number(serial);
+  if (!Number.isFinite(value) || value < 0 || value >= MAX_EXCEL_SERIAL + 1) return null;
+  const seconds = Math.round(value * 86400);
+  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor((seconds % 3600) / 60))}:${pad(seconds % 60)}`;
+}
+
 function isDateFormattedNumber(cell) {
   return cell.cellType === 'number' && classifyExcelNumberFormat(cell.sourceFormat || 'General').isDateLike;
 }
 
 function dateCellText(cell) {
   const raw = String(cell.rawLexicalValue == null ? '' : cell.rawLexicalValue);
+  // 公共分类会把 AM/PM 里的 m 当成月份，先去掉（同 biz-op-check/row-rules.js）。
+  const format = classifyExcelNumberFormat(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''));
   let serial = raw;
+  // 只显示时间的格式：累计时长、不足一天的当天时刻，在 1900 与 1904 两种日期系统里数值相同，不换算
+  //   （换算会多出 1904-01-01 这样的日期，与另一种工作簿里的同一时刻对不上）。
+  if (format.kind === 'time') {
+    const text = format.isElapsedTime ? elapsedText(raw) : (Number(raw) < 1 ? serialToDateText(raw) : null);
+    if (text !== null) return text;
+  }
   if (cell.sourceDateSystem === 1904) {
     try { serial = serial1904To1900(raw); } catch (_error) { return raw; }
   }
@@ -126,10 +143,16 @@ function decimalForSum(cell, text) {
     if (isDateFormattedNumber(cell)) return null;
     const numeric = Number(cell.rawLexicalValue);
     if (!Number.isFinite(numeric)) return null;
+    // 比最小正规数还小的非零值，转成浮点会丢位甚至变成 0（1e-400）：按文件里的原文算。0 本身走哪条都一样。
+    if (Math.abs(numeric) < MIN_NORMAL_NUMBER) return exactDecimal(String(cell.rawLexicalValue).trim());
     return canonicalizeDecimal(numeric.toPrecision(15));
   }
   const candidate = normalizeNumberText(text);
   if (candidate === '') return '';
+  return exactDecimal(candidate);
+}
+
+function exactDecimal(candidate) {
   if (!PLAIN_DECIMAL.test(candidate)) return null;
   try {
     return canonicalizeDecimal(candidate);
@@ -142,8 +165,20 @@ function significantDigits(canonical) {
   return String(canonical).replace(/^-/, '').replace('.', '').replace(/^0+/, '').length;
 }
 
+// 一行里几个字段的值拼成分组用的键。除最后一段外都带上长度：值里有什么字符都不会让两组不同的值得到同一个键。
+function compositeKey(row, columns) {
+  const last = columns.length - 1;
+  let key = '';
+  for (let index = 0; index <= last; index += 1) {
+    const text = row.text(columns[index]);
+    key += index < last ? `${text.length}:${text}` : text;
+  }
+  return key;
+}
+
 module.exports = {
   cellText,
+  compositeKey,
   convertTextToNumber,
   decimalForSum,
   isDateFormattedNumber,

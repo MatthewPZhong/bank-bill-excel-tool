@@ -6,6 +6,7 @@
 //         首列为空的行不串列（用 SheetJS 逐格回读）；不是 UTF-8 的 csv 在导入时指出、不能运行；
 //         公式没有保存计算结果的 xlsx 整次失败并指出单元格、执行记录照写；xls 里只有错误值的行照原文输出并计入「未计入求和」；
 //         xlsx 文字里大写的 _XHHHH_ 写法在导入时就指出、不能运行；
+//         csv 的引号没有关闭、金额里的逗号没加引号多拆出一列时整次失败并指出行号，导出执行记录覆盖已有文件；
 //         活动日志只记计数，不含字段值、金额与文件路径。
 //
 // 流程与执行记录在主库 table_file_*；明细行不进任何数据库。全部数据为临时合成数据。
@@ -334,9 +335,41 @@ async function run() {
       assert.deepEqual(service.getRun(result.runId).run.detail.pivots[0].nonNumeric, [{ field: 'Amount', count: 2 }]);
       assert.ok(result.detailLines.some((line) => /求和字段 Amount/.test(line) && /2 个值未计入/.test(line)), result.detailLines.join('|'));
     }],
+    ['csv 的引号没有关闭、或金额里的逗号没加引号多拆出一列：整次失败并指出行号，不留文件夹，执行记录照写；导出记录可覆盖已有文件', async () => {
+      const headers = ['Memo', 'Currency', 'Amount'];
+      ids.misaligned = service.saveFlow({ name: '错位合并', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'xlsx', fieldFormats: [] },
+        pivots: [{ sheetName: '合计', rowFields: ['Currency'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } }).id;
+      const source = file('错位.csv');
+      for (const [lines, reason] of [
+        [['甲,USD,100', '"乙,USD,200', '丙,USD,300'], /文件「错位\.csv」第 3 行有引号没有关闭/],
+        [['甲,USD,100', '乙,USD,1,234.56', '丙,USD,300'], /文件「错位\.csv」第 3 行比表头多出 1 列/]
+      ]) {
+        fs.writeFileSync(source, `\ufeff${[headers.join(','), ...lines].join('\r\n')}\r\n`);
+        await service.importFiles([source], { flowId: ids.misaligned });
+        const before = fs.readdirSync(outputs).sort();
+        const failed = await service.run({ flowId: ids.misaligned, outputDir: outputs });
+        assert.equal(failed.status, 'error');
+        assert.match(failed.message, reason);
+        assert.ok(failed.detailLines.some((line) => line.includes('重新导出')), failed.detailLines.join('|'));
+        assert.deepEqual(fs.readdirSync(outputs).sort(), before, '不留输出');
+        assert.equal(service.getRun(failed.runId).run.status, 'error');
+      }
+      // 成对的引号照常：金额带千分位，备注里有逗号与换行。
+      fs.writeFileSync(source, `\ufeff${[headers.join(','), '甲,USD,"1,234.56"', '"乙, 第一行\r\n第二行",USD,200'].join('\r\n')}\r\n`);
+      await service.importFiles([source], { flowId: ids.misaligned });
+      const result = await service.run({ flowId: ids.misaligned, outputDir: outputs });
+      assert.equal(result.status, 'success', result.message);
+      assert.deepEqual(readBack(path.join(result.outputDir, '错位合并.xlsx'))[0].rows, [['Currency', '求和：Amount'], ['USD', 1434.56], ['总计', 1434.56]]);
+
+      const target = path.join(temporary, '执行记录.xlsx');
+      fs.writeFileSync(target, '原来的内容');
+      assert.equal((await service.exportRecords({ section: 'runs', search: '错位合并' }, target)).status, 'success');
+      assert.equal(readBack(target)[0].rows.length, 4, '表头与三次运行');
+      assert.deepEqual(fs.readdirSync(temporary).filter((name) => name.endsWith('.tmp')), []);
+    }],
     ['删除流程不影响已有执行记录；活动日志只记计数，不含字段值、金额与路径', async () => {
       assert.equal(service.deleteFlow(ids.csv).status, 'success');
-      assert.equal(service.listRecords({ section: 'runs', search: 'csv' }).rows.length, 1);
+      assert.equal(service.listRecords({ section: 'runs', search: '按币种出 csv' }).rows.length, 1);
       const finished = logs.filter((entry) => /运行完成/.test(entry.message));
       assert.ok(finished.length > 0);
       // details 是字符串数组（活动日志只收这种形式），计数确实写进去了。

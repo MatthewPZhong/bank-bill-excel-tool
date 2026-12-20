@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
 const { streamMergeInputFile } = require('../toolbox-merge-io');
+const { detectToolboxInputKind } = require('../toolbox-input-kind');
 const { createOutputBackpressureHook, createToolboxOutputWriter } = require('../toolbox-output-writer');
 const { assertExcelCellTextLength, encodeExcelStXstring } = require('../../backend/xlsx/excel-text');
 const {
@@ -18,10 +19,13 @@ const {
   describeHeaderDifference,
   headersMatch
 } = require('../../backend/table-file-processing/flow-config');
-const { cellText, convertTextToNumber } = require('../../backend/table-file-processing/cell-text');
+const { detachString } = require('../../backend/file-service/common');
+const { cellText, compositeKey, convertTextToNumber } = require('../../backend/table-file-processing/cell-text');
+const { createCsvShapeCheck } = require('../../backend/table-file-processing/csv-shape');
 const { createCsvWriter } = require('../../backend/table-file-processing/csv-writer');
 const { createPivotAccumulator, createPivotBudget } = require('../../backend/table-file-processing/pivot');
 const { sortFilePathsNaturally } = require('../../backend/table-file-processing/natural-sort');
+const { writeWorkbookFile } = require('./workbook-file');
 
 const PENDING_SUFFIX = PENDING_DIR_SUFFIX;
 const SUMMARY_SUFFIX = '_汇总';
@@ -29,11 +33,14 @@ const MAX_ROW_SPLIT_FILES = 1000;
 const MAX_UNMATCHED_COMBOS_TRACKED = 10000;
 const UNMATCHED_COMBOS_REPORTED = 20;
 const PROGRESS_INTERVAL_MS = 500;
-const COMBO_SEPARATOR = '\u0000';
-// csv 必须是 UTF-8：遇到不是 UTF-8 的字节（如 GBK）直接报错，不把读不出的文字替换成乱码后继续处理。
-const { writeWorkbookFile } = require('./workbook-file');
-
-const READER_OPTIONS = Object.freeze({ csvRejectInvalidUtf8: true, xlsxRejectUppercaseEscape: true });
+// 读取时的严格选项，共享读取层默认都关闭（工具箱行为不变），只有本模块打开：
+//   csvRejectInvalidUtf8：csv 必须是 UTF-8，遇到不是 UTF-8 的字节（如 GBK）直接报错，不把读不出的文字替换成乱码后继续处理。
+//   csvRejectAmbiguousQuotes：引号没关闭、或写在文字中间又夹着逗号与换行时报错；宽松读法会把后面的列、整行并进一格，行数核对查不出来。
+//   xlsxRejectUppercaseEscape：文字里大写的 _XHHHH_ 写法报错，见 describeReadError。
+//   xlsxBlankUncachedFormulas：没有保存计算结果的公式一律读成空白，由 assertFormulasComputed 报错。
+const READER_OPTIONS = Object.freeze({
+  csvRejectInvalidUtf8: true, csvRejectAmbiguousQuotes: true, xlsxRejectUppercaseEscape: true, xlsxBlankUncachedFormulas: true
+});
 
 // xlsx 文字里大写的 _XHHHH_ 写法（如 AC_X0041_01）：读取库会把它解成另一个字（ACA01），Excel 自己只写小写的。
 //   无从判断原文是哪一个，两个不同的标识可能读成同一个值、分到同一组，所以读到就不处理这份文件。
@@ -56,7 +63,8 @@ function describeReadError(error, fileName, suffix = '') {
   ), { cause: error });
 }
 
-// xlsx 里写了公式却没有保存计算结果的单元格（程序生成、没经 Excel 重算过的文件）：读取层读不到值，当成空白。
+// xlsx 里写了公式却没有保存计算结果的单元格（程序生成、没经 Excel 重算过的文件）：读取层读不到值，当成空白
+//   （xlsxBlankUncachedFormulas：声明为文本类型的也一样，否则会读成空文本，与「结果就是空文本」分不开）。
 const isUncomputedFormula = (cell) => Boolean(cell) && cell.hasFormula === true && cell.cellType === 'blank';
 // 共享读取层按「匹配用的文本」判断空行；xls 的错误值、未计算的公式在那里是空文本，只含这类单元格的行会被当成空行丢掉。
 //   本模块把这样的行也算作有内容：错误值照原文输出并在求和时计数，未计算的公式在 onDataRow 里报错。
@@ -79,6 +87,26 @@ function assertFormulasComputed(cells, fallbackFileName, suffix = '') {
       'TABLE_FILE_FORMULA_UNCOMPUTED'
     );
   }
+}
+
+// csv 的列错了位（判定见 csv-shape.js）：整次失败，指出是哪一行。
+function csvMisalignedError(fileName, { rowIndex, extra }) {
+  return rowIndex ? new TableFileRunError(
+    `文件「${fileName}」第 ${rowIndex} 行比表头多出 ${extra} 列，这一行的值可能都错了位，本次没有输出任何文件`,
+    [
+      '行号不算空行。通常是金额（如 1,234.56）或说明文字里的逗号没有加引号，读出来多拆成了一列；照这样处理，金额会算到别的列上。',
+      '请重新导出这份文件；只有个别行这样时，也可以用记事本打开，给该行含逗号的内容加上一对引号后重新导入。',
+      '多出来的如果是有用的列，请在表头行补上列名，再到「流程设置」里重新读取样例文件。'
+    ],
+    'TABLE_FILE_CSV_MISALIGNED'
+  ) : new TableFileRunError(
+    `文件「${fileName}」每一行都比表头多出 ${extra} 列，而且都有像是被逗号拆开的数字，本次没有输出任何文件`,
+    [
+      '通常是金额（如 1,234.56）里的逗号没有加引号，读出来多拆成了一列。请重新导出这份文件，让含逗号的内容带上引号。',
+      '如果只是行末多写了逗号、各列并没有错位：请用记事本打开，在表头行的末尾补上同样个数的逗号后重新导入。'
+    ],
+    'TABLE_FILE_CSV_MISALIGNED'
+  );
 }
 
 function columnLetters(columnIndex) {
@@ -404,6 +432,11 @@ async function runFlow({
   const unmatchedColumns = unmatchedFields.map(columnOf);
   // 需要逐行取值的场合；纯合并成 xlsx 且没有字段格式与数透表时整行直通。
   const needsAccess = format === 'csv' || formats.length > 0 || config.pivots.length > 0 || fieldMode;
+  // 要当数字用的列：求和字段与格式指定为「数字」的字段。核对 csv 的金额有没有被逗号拆开时用（见 csv-shape.js）。
+  const amountColumns = [...new Set([
+    ...formats.filter((item) => item.type === 'number').map((item) => item.column),
+    ...config.pivots.flatMap((pivot) => pivot.valueFields).filter((value) => value.agg === 'sum').map((value) => columnOf(value.field))
+  ])];
 
   const { finalDir, pendingDir } = await createRunDirectory(outputDir, flowName, runStamp);
 
@@ -416,6 +449,8 @@ async function runFlow({
   const inputs = sources.map((filePath) => ({ fileName: path.basename(filePath), byteSize: 0, sheetCount: 0, rowCount: 0 }));
   let activeInput = null;
   let activeRowsBefore = 0;
+  let csvShape = null; // 正在读的是 csv 时，逐行核对列数
+  const suspectedSplits = [];
   const outputs = [];
   const pivotReports = [];
   const openSinks = new Set();
@@ -480,6 +515,10 @@ async function runFlow({
       );
     }
     if (activeInput) activeInput.sheetCount += 1;
+    // xlsx、xls 的单元格自带坐标，不会因为逗号错位，只核对 csv。
+    csvShape = detectToolboxInputKind(info.sourceFilePath) === 'csv'
+      ? createCsvShapeCheck({ headerWidth: info.rawHeaderCells.length, amountColumns })
+      : null;
     if (headerInfo) return;
     headerInfo = info;
     if (wantsMerged) mergedSink = newSink(OUTPUT_KINDS.MERGED, flowName);
@@ -487,6 +526,8 @@ async function runFlow({
   };
 
   const onDataRow = (sourceRow) => {
+    const misaligned = csvShape && csvShape.addRow(sourceRow.cells, sourceRow.rowIndex);
+    if (misaligned) throw csvMisalignedError(activeInput.fileName, misaligned);
     assertFormulasComputed(sourceRow.cells, activeInput ? activeInput.fileName : '', '，本次没有输出任何文件');
     inputRowCount += 1;
     if (needsAccess) access.reset(sourceRow);
@@ -502,15 +543,13 @@ async function runFlow({
         return;
       }
       unmatchedRowCount += 1;
-      let key = '';
-      for (let i = 0; i < unmatchedColumns.length; i += 1) {
-        if (i > 0) key += COMBO_SEPARATOR;
-        key += access.text(unmatchedColumns[i]);
-      }
+      const key = compositeKey(access, unmatchedColumns);
       const seen = unmatchedCombos.get(key);
-      if (seen !== undefined) unmatchedCombos.set(key, seen + 1);
-      else if (unmatchedCombos.size < MAX_UNMATCHED_COMBOS_TRACKED) unmatchedCombos.set(key, 1);
-      else unmatchedOverflowRows += 1;
+      if (seen !== undefined) seen.rowCount += 1;
+      else if (unmatchedCombos.size < MAX_UNMATCHED_COMBOS_TRACKED) {
+        // 留到最后的取值另存一份，不让整块读取内容跟着留在内存里（同 pivot.js）。
+        unmatchedCombos.set(detachString(key), { values: unmatchedColumns.map((column) => detachString(access.text(column))), rowCount: 1 });
+      } else unmatchedOverflowRows += 1;
       return;
     }
     if (rowsMode) {
@@ -558,6 +597,12 @@ async function runFlow({
         readerOptions: READER_OPTIONS,
         isExtraMeaningfulRow: hasContentBeyondMatchText
       }).catch((readError) => { throw describeReadError(readError, activeInput.fileName, '，本次没有输出任何文件'); });
+      if (csvShape) {
+        const { misaligned, suspected } = csvShape.finish();
+        csvShape = null;
+        if (misaligned) throw csvMisalignedError(activeInput.fileName, misaligned);
+        if (suspected.rowCount > 0) suspectedSplits.push({ fileName: activeInput.fileName, ...suspected });
+      }
       activeInput.sheetCount = Number(summary.nonEmptySheetCount) || 0;
       activeInput.rowCount = inputRowCount - activeRowsBefore;
       activeInput = null;
@@ -611,10 +656,14 @@ async function runFlow({
       resultDir = pendingDir;
     }
 
-    const combos = [...unmatchedCombos]
-      .sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1))
-      .slice(0, UNMATCHED_COMBOS_REPORTED)
-      .map(([key, rowCount]) => ({ values: key.split(COMBO_SEPARATOR), rowCount }));
+    // 行数多的在前；行数相同的按各字段的值排，结果固定。
+    const compareValues = (left, right) => {
+      const index = left.findIndex((value, position) => value !== right[position]);
+      return index < 0 ? 0 : (left[index] < right[index] ? -1 : 1);
+    };
+    const combos = [...unmatchedCombos.values()]
+      .sort((left, right) => right.rowCount - left.rowCount || compareValues(left.values, right.values))
+      .slice(0, UNMATCHED_COMBOS_REPORTED);
     return {
       outputDir: resultDir,
       inputs,
@@ -633,6 +682,7 @@ async function runFlow({
           untrackedRowCount: unmatchedOverflowRows
         },
         nonNumeric: [...nonNumeric].map(([field, count]) => ({ field, count })),
+        suspectedSplits,
         pivots: pivotReports,
         emptyOutputs: detailOutputs.filter((output) => output.kind === OUTPUT_KINDS.GROUP && output.rowCount === 0)
           .map((output) => output.fileName)

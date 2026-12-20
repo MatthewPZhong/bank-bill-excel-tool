@@ -1,7 +1,7 @@
 // 线下调拨单制作 集成验证（真实 AppDatabase 完整启动迁移 + 真实 xlsx / csv 读写）
 //   覆盖：首次启动建表且迁移可重复执行；从账单建模板、设映射与账户映射；两种表头的账单（xlsx 与 csv）一次导入合成一份；
 //         导出文件与 assets/线下调拨单.xlsx 的表头逐列一致，回读后行数、金额合计、账号前导零与日期文本守恒；
-//         有一份账单不合格时整批不入库；同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用；
+//         有一份账单不合格时整批不入库，csv 的引号没有关闭、金额里的逗号没加引号时同样拦下；同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用；
 //         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
 //         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
 //
@@ -223,6 +223,22 @@ async function run() {
       assert.match(text, /SCB-SG bad\.xlsx：第 2 行「付款金额」/);
       assert.equal(countRows(main), 5);
       assert.equal(main.stored().length, 2);
+    }],
+    ['csv 的引号没有关闭、或金额里的逗号没加引号多拆出一列：整批不入库，指出是哪份文件的第几行', async () => {
+      for (const [line, reason] of [
+        ['2026-12-18,"BNP0003,400515999001,700200,EUR,12.5', /第 3 行有引号没有关闭/],
+        ['2026-12-18,BNP0003,400515999001,700200,EUR,1,250.00', /第 3 行「列数」比表头多 1 列/]
+      ]) {
+        const broken = path.join(files, 'BNP-HK broken.csv');
+        fs.writeFileSync(broken, `\ufeff${[BNP_CSV[0], BNP_CSV[1], line, BNP_CSV[2]].join('\r\n')}\r\n`);
+        const rejected = await main.service.prepareImport({ filePaths: [broken] });
+        assert.equal(rejected.status, 'failed');
+        const text = rejected.detailLines.join('\n');
+        assert.match(text, reason);
+        assert.ok(rejected.detailLines.some((item) => item.startsWith('BNP-HK broken.csv：')), text);
+        assert.doesNotMatch(text, /[0-9a-f]{8}-[0-9a-f]{4}/, '不出现暂存文件的名字');
+        assert.equal(countRows(main), 5);
+      }
     }],
     ['改完映射后再次导入同一个文件：替换它上次生成的行，行数与合计不翻倍', async () => {
       ok(main.service.saveMappings({

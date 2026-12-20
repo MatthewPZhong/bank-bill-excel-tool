@@ -35,6 +35,11 @@ function rowKey(row) {
   return `${row.batchDate}-${row.batchNo}`;
 }
 
+// 已脱离的原始行离开关联表时的号码；没有快照（或快照里没有号码）时为空串。
+function lastPaymentId(snapshot) {
+  return snapshot && snapshot.batchDate && snapshot.batchNo ? rowKey(snapshot) : '';
+}
+
 function businessKey(row) {
   return JSON.stringify(BUSINESS_FIELDS.map((field) => row[field]));
 }
@@ -58,7 +63,10 @@ function lineageOf(row) {
 //   第 2 层必须整层做完再做第 3 层：号码会被复用（删掉末尾的行之后再制单），恢复回来的旧行、挪过来的手工行
 //   都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它。第 2 层认不出来的旧写法同样会落到这里，
 //   所以留过痕的写法要认全。
-function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
+//   留过痕的写法可能是一次误改（把别的付款的内容贴到了这一行，后来又改回来），证据比现在的写法弱：
+//     让给原位的——号码没变、标识列也是那一行现在的，就是那一行更正了别的列，不归旧写法相同的另一笔（yieldToHome）；
+//     现在就是这个内容的另一条来源也没有去处时，说不清是哪一笔，整份拒绝（misplacedRows）。
+function resolveLineage(current, incoming, detachedRawRows, formerWritings, outsideRows) {
   const currentByBatch = new Map(current.map((row) => [rowKey(row), row]));
   const resolved = new Map();
   const taken = new Set();
@@ -91,7 +99,8 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
     if (keys) keys.push(key);
     else formerKeys.set(writing.rawRowId, [key]);
   }
-  // key：候选现在的写法；它因为别的写法进了某个组，就是靠留痕认出来的。
+  // key：候选现在的写法；它因为别的写法进了某个组，就是靠留痕认出来的。writings：不靠留痕就有的写法（现在的；已脱离的为
+  //   原始表里的与离开关联表时的）。
   const offer = (candidate, keys) => {
     for (const key of keys) {
       const group = groups.get(key);
@@ -106,23 +115,28 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
     const key = businessKey(owner);
     const former = hasSource ? formerKeys.get(owner.rawRowId) : undefined;
     if (!former && !groups.has(key)) continue;
-    offer({ owner, key, lineage: lineageOf(owner), hasSource, groups: [] }, new Set([key, ...(former || [])]));
+    offer({ owner, key, writings: [owner], paymentId: rowKey(owner), lineage: lineageOf(owner), hasSource, groups: [] }, new Set([key, ...(former || [])]));
   }
   for (const item of detachedRawRows) {
     // 原始表里的写法、它离开关联表时的写法，以及留过痕的其余写法。
     const key = businessKey(item);
-    const keys = new Set([key, ...(formerKeys.get(item.rawRowId) || [])]);
-    if (item.lastSnapshot) keys.add(businessKey(item.lastSnapshot));
+    const { lastSnapshot } = item;
+    const writings = lastSnapshot ? [item, lastSnapshot] : [item];
+    const keys = new Set([...writings.map(businessKey), ...(formerKeys.get(item.rawRowId) || [])]);
     offer({
       owner: null,
       key,
-      lineage: { rawRowId: item.rawRowId, rawFileId: item.rawFileId, runId: item.lastSnapshot ? item.lastSnapshot.runId ?? null : null },
+      writings,
+      paymentId: lastPaymentId(lastSnapshot),
+      lineage: { rawRowId: item.rawRowId, rawFileId: item.rawFileId, runId: lastSnapshot ? lastSnapshot.runId ?? null : null },
       hasSource: true,
       groups: []
     }, keys);
   }
 
   const conflicted = new Set();
+  // 只靠留过痕的旧写法认出来的行 → 它的候选：候选的 writings 里，标识列与 INR 没有一份与它相同。
+  const viaFormer = new Map();
   let order = null;
   // 按各组第一行在文件里的先后处理，冲突也按这个顺序报出来。
   for (const group of groups.values()) {
@@ -137,6 +151,7 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
     if (group.rows.length === 1 && group.candidates.length === 1 && only.groups.length === 1) {
       resolved.set(group.rows[0], { ...only.lineage });
       if (only.owner) taken.add(only.owner.id);
+      if (!hasIdentity(only.writings, group.rows[0], 1)) viaFormer.set(group.rows[0], only);
       continue;
     }
     // 把牵连到的组和候选一起找出来（一组对着多个候选、一组里有多行，或一个候选对着另一组），整个报出来。
@@ -165,19 +180,22 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
     }
     const owners = [...involved].filter((candidate) => candidate.owner);
     // 现存行是靠更正前的写法对上的：提示里说明白，否则用户在现有关联表里找不到“相同”的那一行。
-    const viaFormer = owners.some((candidate) => candidate.groups.some((item) => item.key !== candidate.key));
+    const byFormer = owners.some((candidate) => candidate.groups.some((item) => item.key !== candidate.key));
     conflicts.push({
       kind: owners.length ? CONFLICT_KIND.RENUMBERED : CONFLICT_KIND.DETACHED,
       batchNos: rows.sort((left, right) => order.get(left) - order.get(right)).map(rowKey),
       sourceBatchNos: owners.map((candidate) => rowKey(candidate.owner)).sort(),
       withDetached: [...involved].some((candidate) => !candidate.owner),
-      ...(viaFormer ? { viaFormer: true } : {})
+      ...(byFormer ? { viaFormer: true } : {})
     });
   }
+  if (!conflicts.length) yieldToHome({ incoming, currentByBatch, resolved, taken, viaFormer });
 
   // 有冲突时整份已经拒绝，不用再看。
   const misplaced = conflicts.length ? new Map()
-    : misplacedRows({ rows: incoming.filter((row) => !resolved.has(row)), current, currentByBatch, taken, resolved, detachedRawRows, formerWritings });
+    : misplacedRows({
+      rows: incoming.filter((row) => !resolved.has(row)), viaFormer, current, currentByBatch, taken, resolved, detachedRawRows, formerWritings, outsideRows
+    });
   for (const row of incoming) {
     if (resolved.has(row) || conflicted.has(row) || misplaced.has(row)) continue;
     const existing = currentByBatch.get(rowKey(row));
@@ -210,106 +228,206 @@ function groupByBatchNo(rows) {
   return groups;
 }
 
+// [标识列, 标识列加 INR]；下文的 level 就是这里的下标。
 function identityKeys(row) {
   return [IDENTITY_FIELDS, IDENTITY_AND_AMOUNT_FIELDS].map((fields) => JSON.stringify(fields.map((field) => row[field])));
+}
+
+function hasIdentity(writings, row, level) {
+  const key = identityKeys(row)[level];
+  return writings.some((writing) => identityKeys(writing)[level] === key);
+}
+
+// 只靠旧写法认出来的行里，把更该留给原位的退回去（release/v3.2.33 审查第 1 轮），两种情形：
+//   候选自己的号码上有一行，标识列是候选现在的——那一行才是它，这一行是另外多出来的；
+//   这一行的号码上原来那一行，标识列现在就与它相同，而候选现在已不是这个标识列——是原来那一行更正了别的列。
+//   只有旧写法也指着原位的两种说法分不出强弱（候选现在的标识列也与它相同），留给 misplacedRows 拒绝。
+//   先全部看完再退，结果与行的先后无关。
+function yieldToHome({ incoming, currentByBatch, resolved, taken, viaFormer }) {
+  if (!viaFormer.size) return;
+  const incomingByKey = new Map(incoming.map((row) => [rowKey(row), row]));
+  const weakOwnerIds = new Set([...viaFormer.values()].filter((candidate) => candidate.owner).map((candidate) => candidate.owner.id));
+  const settledRow = (row) => resolved.has(row) && !viaFormer.has(row);
+  const settledOwner = (owner) => taken.has(owner.id) && !weakOwnerIds.has(owner.id);
+  const yielded = [...viaFormer].filter(([row, { owner, writings }]) => {
+    const ownRow = owner && incomingByKey.get(rowKey(owner));
+    if (ownRow && ownRow !== row && !settledRow(ownRow) && hasIdentity([owner], ownRow, 0)) return true;
+    const existing = currentByBatch.get(rowKey(row));
+    return Boolean(existing) && existing !== owner && !settledOwner(existing) && hasIdentity([existing], row, 0) && !hasIdentity(writings, row, 0);
+  });
+  for (const [row, { owner }] of yielded) {
+    resolved.delete(row);
+    viaFormer.delete(row);
+    if (owner) taken.delete(owner.id);
+  }
 }
 
 // 按内容认不出、标识列却指着别的行的行（提交后 Codex 审查 P1，资金红线）。几行的号码互相换过或顺次挪动、业务列又都改过时，
 //   每一行的号码上都还有原来的行，按号码兜底会把来源错挂给别的付款：只重新制单 a，导出的却是 b 的卖家与金额；
 //   删除 a 的原始表，删掉的是 b。标识列只用来发现这种情形、整份拒绝，不用来替用户改挂来源。
-//   rows 为按内容没认出来的行。能对照的原来的行：还没被按内容认走的现存行（含手工行），以及已脱离的原始行；
-//   有来源的按留过痕的每一份写法对照。
-//   先认留在原位的：号码上原来那一行的标识列与它相同，就是那一行更正了别的列，占住那一行（把一笔拆成两行时，
-//   新加的那一行因此不算指着它）。标识列相同、INR 却与另一行相同的，按挪动算。
-//   再看其余的行：标识列指着还没被占住的行，就是挪动。没有来源会错挂或丢失时不算：指着的是手工行、已脱离的原始行，
-//   而自己的号码上也没有可沿用的来源（手工行改号；之前删掉的一笔改过内容再加回来，口径见 backlog B223）。
-//   返回 Map(行 → origin)，origin 为它指着的行；指着同一批行的共用一份。
-function misplacedRows({ rows, current, currentByBatch, taken, resolved, detachedRawRows, formerWritings }) {
+//   rows 为按内容没认出来的行，viaFormer 为只靠留过痕的旧写法认出来的行（行 → 候选）。能对照的来源：还没被按内容认走的
+//   现存行（含手工行）、已脱离的原始行，以及 outsideRows（只替换某一天时，其他日期的行）。
+//   一条来源凭什么算“就是这一行”分三级（EVIDENCE），先比标识列，再比标识列加 INR。号码上原来那一行的标识列对得上，
+//   就是那一行更正了别的列，占住它（把一笔拆成两行时，新加的那一行因此不算指着它）；另有还没去处的来源证据更强时按挪动算：
+//     标识列都是现在的，INR 却与另一行相同（同一张 Statement 的几笔）；
+//     这一行只是误改过成这样、现在已不是，而现在就是这个内容的另有其行（a 曾被误改成 b 的内容又改回来，之后删掉 a、
+//     把 b 挪到 a 的号上；release/v3.2.33 审查第 1 轮 P1）。按旧写法认出来的（viaFormer）同样这么比。
+//     只靠误改过的痕认的不占住那一行：别的行的标识列是它现在的，仍算指着它。
+//   号码上原来那一行对不上的，标识列指着任何一条还没被占住的来源就是挪动。没有来源会错挂或丢失时不算：指着的是手工行、
+//   已脱离的原始行，而自己的号码上也没有可沿用的来源（手工行改号；之前删掉的一笔改过内容再加回来，口径见 backlog B223）。
+//   其他日期的行不在文件里，看不出它有没有去处，一律当作没有（同上 P1：把另一天的 a 改到这一天、占着 b 的号，
+//   照收会把 b 的来源给它）。自己的号码上没有来源可错挂时，标识列与 INR 都相同才算——那是同一笔在两天各有一行；
+//   只是标识列相同的不算（同一张 Statement 另一天补付）。确实是两笔的，用整张关联表回导。
+//   返回 Map(行 → 它指着的来源，见 originView)。
+const EVIDENCE = Object.freeze({
+  NONE: 0,
+  // 只是留过这样的痕，现在的标识列已经不同：多半是一次误改。
+  TRACE: 1,
+  // 标识列现在就相同，这个 INR 是它更正前的（只在比 INR 时出现）。
+  FORMER_AMOUNT: 2,
+  // 现在的写法就相同（已脱离的原始行：原始表里的写法，或离开关联表时的写法）。
+  NOW: 3
+});
+
+function misplacedRows({ rows, viaFormer, current, currentByBatch, taken, resolved, detachedRawRows, formerWritings, outsideRows }) {
   const misplaced = new Map();
-  if (!rows.length) return misplaced;
+  if (!rows.length && !viaFormer.size) return misplaced;
+  // 已经按内容有了去处的来源不用再看；只靠误改过的痕认的除外。
+  const placed = [...resolved].filter(([row]) => !viaFormer.has(row) || hasIdentity(viaFormer.get(row).writings, row, 0));
+  const placedRawRows = new Set(placed.map(([, item]) => item.rawRowId));
+  const isPlaced = (owner) => taken.has(owner.id) && ((owner.rawRowId ?? null) === null || placedRawRows.has(owner.rawRowId));
+  const { keysOf, originOf, sourceOfOwner } = openSources([...rows, ...viaFormer.keys()], {
+    current: current.filter((owner) => !isPlaced(owner)),
+    outsideRows,
+    detachedRawRows: detachedRawRows.filter((item) => !placedRawRows.has(item.rawRowId)),
+    formerWritings
+  });
+  const settle = (existing) => {
+    const source = sourceOfOwner.get(existing.id);
+    if (!source || source.settled) return;
+    source.settled = true;
+    for (const origin of source.origins) {
+      for (let evidence = origin.sources.get(source); evidence > 0; evidence -= 1) origin.open[evidence][source.kind] -= 1;
+    }
+  };
+  // 号码上原来那一行凭什么算就是这一行：[标识列, 标识列加 INR] 各一级。
+  const evidenceAtHome = (row, existing) => [0, 1].map((level) => {
+    if (!existing) return EVIDENCE.NONE;
+    if (identityKeys(existing)[level] === keysOf.get(row)[level]) return EVIDENCE.NOW;
+    return originOf(row, level).sources.get(sourceOfOwner.get(existing.id)) || EVIDENCE.NONE;
+  });
+  // 有没有证据比 [same, exact] 更强、还没有去处的来源；atStake：照收时这一行会沿用某条来源（会错挂）。
+  const pointsElsewhere = (row, [same, exact], atStake, extra = null) => {
+    const stronger = [
+      [0, same + 1],
+      // 标识列现在就相同时，只是误改过成这样的不算更强。
+      [1, same === EVIDENCE.NOW ? Math.max(exact + 1, EVIDENCE.FORMER_AMOUNT) : exact + 1]
+    ].find(([level, evidence]) => {
+      if (evidence > EVIDENCE.NOW) return false;
+      const { owned, other, outside } = originOf(row, level).open[evidence];
+      return owned > 0 || (atStake && other + outside > 0) || (level === 1 && outside > 0);
+    });
+    if (stronger) misplaced.set(row, { ...originView(originOf(row, stronger[0]), stronger[1]), ...extra });
+    return Boolean(stronger);
+  };
+  const hasSource = (existing) => Boolean(existing) && sourceOfOwner.has(existing.id) && (existing.rawRowId ?? null) !== null;
+
+  // 标识列还是原来那一行现在的，先占住：INR 也没变的最先，其次是写回旧 INR 的、INR 是新的。每一步都先全部看完再占住，
+  //   结果与行的先后无关。
+  const restored = [];
+  const corrected = [];
+  const others = [];
+  for (const row of rows) {
+    const existing = currentByBatch.get(rowKey(row));
+    const home = evidenceAtHome(row, existing);
+    if (home[1] === EVIDENCE.NOW) settle(existing);
+    else if (home[0] !== EVIDENCE.NOW) others.push([row, existing, home]);
+    else (home[1] ? restored : corrected).push([row, existing, home]);
+  }
+  for (const step of [restored, corrected]) {
+    step.filter(([row, existing, home]) => !pointsElsewhere(row, home, hasSource(existing))).forEach(([, existing]) => settle(existing));
+  }
+  for (const [row, { owner, writings, paymentId }] of viaFormer) {
+    const existing = currentByBatch.get(rowKey(row));
+    // 候选现在的标识列也与它相同时证据更强；但号码上另有一行也是这样的，说不清是那一行改了金额，还是候选写回了旧内容。
+    const samePayment = hasIdentity(writings, row, 0) && (existing === owner || !existing || !hasIdentity([existing], row, 0));
+    const evidence = samePayment ? [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT] : [EVIDENCE.TRACE, EVIDENCE.TRACE];
+    pointsElsewhere(row, evidence, true, { former: { paymentId, detached: !owner } });
+  }
+  for (const [row, existing, home] of others) pointsElsewhere(row, home, hasSource(existing));
+  return misplaced;
+}
+
+// 把还没有去处的来源按标识列（[标识列, 标识列加 INR] 两层键）归在一起，只收 rows 里出现过的键。
+//   origin.sources：来源 → 证据等级；origin.open[等级]：还没被占住、至少有这一级证据的来源数，分三类——
+//   owned 有来源的现存行，other 手工行与已脱离的原始行，outside 其他日期的行。
+function openSources(rows, { current, outsideRows, detachedRawRows, formerWritings }) {
   const origins = new Map();
   const keysOf = new Map();
   for (const row of rows) {
     const keys = identityKeys(row);
     keysOf.set(row, keys);
-    // openOwned：还没被占住的、有来源的现存行；openOther：还没被占住的手工行与已脱离的原始行。
-    for (const key of keys) if (!origins.has(key)) origins.set(key, { sources: new Set(), openOwned: 0, openOther: 0 });
+    for (const key of keys) {
+      if (!origins.has(key)) origins.set(key, { sources: new Map(), open: Array.from({ length: EVIDENCE.NOW + 1 }, () => ({ owned: 0, other: 0, outside: 0 })), views: [] });
+    }
   }
-  const register = (source, writing) => {
-    for (const key of identityKeys(writing)) {
-      const origin = origins.get(key);
-      if (!origin || origin.sources.has(source)) continue;
-      origin.sources.add(source);
-      source.origins.push(origin);
-      origin[source.counter] += 1;
+  const sourceOfOwner = new Map();
+  const sourceOfRawRow = new Map();
+  // writings 为现在的写法；留过的痕在后面补，同一条来源对同一个键只记证据最强的一次。
+  const add = (source, rawRowId, writings) => {
+    if ((rawRowId ?? null) !== null) sourceOfRawRow.set(rawRowId, source);
+    for (const writing of writings) {
+      const keys = identityKeys(writing);
+      source.identities.add(keys[0]);
+      record(source, keys, EVIDENCE.NOW);
     }
   };
-  const byOwner = new Map();
-  const byRawRow = new Map();
+  const record = (source, keys, evidence) => {
+    for (const key of keys) {
+      const origin = origins.get(key);
+      if (!origin || origin.sources.has(source)) continue;
+      origin.sources.set(source, evidence);
+      source.origins.push(origin);
+      for (let level = evidence; level > 0; level -= 1) origin.open[level][source.kind] += 1;
+    }
+  };
+  const create = (kind, owner, paymentId) => ({ kind, owner, paymentId, identities: new Set(), origins: [], settled: false });
   for (const owner of current) {
-    if (taken.has(owner.id)) continue;
-    const owned = (owner.rawRowId ?? null) !== null;
-    const source = { owner, counter: owned ? 'openOwned' : 'openOther', origins: [], settled: false };
-    byOwner.set(owner.id, source);
-    if (owned) byRawRow.set(owner.rawRowId, source);
-    register(source, owner);
+    const source = create((owner.rawRowId ?? null) === null ? 'other' : 'owned', owner, rowKey(owner));
+    sourceOfOwner.set(owner.id, source);
+    add(source, owner.rawRowId, [owner]);
   }
-  const claimedRawRows = new Set([...resolved.values()].map((item) => item.rawRowId));
+  for (const owner of outsideRows) add(create('outside', owner, rowKey(owner)), owner.rawRowId, [owner]);
   for (const item of detachedRawRows) {
-    if (claimedRawRows.has(item.rawRowId)) continue;
     const { lastSnapshot } = item;
-    const paymentId = lastSnapshot && lastSnapshot.batchDate && lastSnapshot.batchNo ? rowKey(lastSnapshot) : '';
-    const source = { owner: null, paymentId, counter: 'openOther', origins: [], settled: false };
-    byRawRow.set(item.rawRowId, source);
-    register(source, item);
-    if (lastSnapshot) register(source, lastSnapshot);
+    add(create('other', null, lastPaymentId(lastSnapshot)), item.rawRowId, lastSnapshot ? [item, lastSnapshot] : [item]);
   }
   for (const writing of formerWritings) {
-    const source = byRawRow.get(writing.rawRowId);
-    if (source) register(source, writing);
+    const source = sourceOfRawRow.get(writing.rawRowId);
+    if (!source) continue;
+    const keys = identityKeys(writing);
+    record(source, keys, source.identities.has(keys[0]) ? EVIDENCE.FORMER_AMOUNT : EVIDENCE.TRACE);
   }
+  return { keysOf, sourceOfOwner, originOf: (row, level) => origins.get(keysOf.get(row)[level]) };
+}
 
-  const settle = (source) => {
-    if (!source || source.settled) return;
-    source.settled = true;
-    for (const origin of source.origins) origin[source.counter] -= 1;
-  };
-  // 自己号码上原来那一行的标识列（level 1 时加上 INR）与它是否相同。
-  const atHome = (row, existing, level) => {
-    if (!existing) return false;
-    const key = keysOf.get(row)[level];
-    const source = byOwner.get(existing.id);
-    return identityKeys(existing)[level] === key || Boolean(source && origins.get(key).sources.has(source));
-  };
-  const pointsElsewhere = (row, existing, level) => {
-    const origin = origins.get(keysOf.get(row)[level]);
-    const source = existing && byOwner.get(existing.id);
-    const atStake = Boolean(source) && source.counter === 'openOwned';
-    if (origin.openOwned > 0 || (atStake && origin.openOther > 0)) misplaced.set(row, origin);
-    return misplaced.has(row);
-  };
-  const amountChanged = [];
-  const others = [];
-  for (const row of rows) {
-    const existing = currentByBatch.get(rowKey(row));
-    if (atHome(row, existing, 1)) settle(byOwner.get(existing.id));
-    else if (atHome(row, existing, 0)) amountChanged.push([row, existing]);
-    else others.push([row, existing]);
+// 至少有 evidence 级证据、还没被占住的那批来源；指着同一批来源的行共用一份清单，不逐行展开。
+function originView(origin, evidence) {
+  if (!origin.views[evidence]) {
+    const open = [...origin.sources].filter(([source, level]) => !source.settled && level >= evidence).map(([source]) => source);
+    const owners = open.filter((source) => source.owner && source.kind !== 'outside').map((source) => source.owner);
+    const ownerIds = owners.map(rowKey);
+    const detachedIds = open.filter((source) => !source.owner).map((source) => source.paymentId).filter(Boolean);
+    origin.views[evidence] = {
+      owners,
+      ownersByBatchNo: groupByBatchNo(owners),
+      ownerIds,
+      detachedIds,
+      outsideIds: open.filter((source) => source.kind === 'outside').map((source) => source.paymentId),
+      lost: [...ownerIds, ...detachedIds]
+    };
   }
-  // 先全部看完再占住，结果与行的先后无关。
-  const corrected = amountChanged.filter(([row, existing]) => !pointsElsewhere(row, existing, 1));
-  for (const [, existing] of corrected) settle(byOwner.get(existing.id));
-  for (const [row, existing] of others) pointsElsewhere(row, existing, 0);
-
-  for (const origin of new Set(misplaced.values())) {
-    const open = [...origin.sources].filter((source) => !source.settled);
-    origin.owners = open.filter((source) => source.owner).map((source) => source.owner);
-    origin.ownersByBatchNo = groupByBatchNo(origin.owners);
-    origin.ownerIds = origin.owners.map(rowKey);
-    origin.detachedIds = open.filter((source) => !source.owner).map((source) => source.paymentId).filter(Boolean);
-    origin.lost = [...origin.ownerIds, ...origin.detachedIds];
-  }
-  return misplaced;
+  return origin.views[evidence];
 }
 
 // 现有关联表里有来源、但来源没有被文件里任何一行接走的行（删掉了，或号码上换成了别的内容）。
@@ -422,8 +540,23 @@ function sourceFileKeys(row) {
   ];
 }
 
+// 只替换某一天时，标识列指着其他日期现有行的行。返回 [{ row, origin }]。
+function crossDateCorrections(misplaced) {
+  return [...misplaced].filter(([, origin]) => origin.outsideIds.length && !origin.ownerIds.length).map(([row, origin]) => ({ row, origin }));
+}
+
+function crossDateLine({ row, origin }) {
+  const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
+  return `${at}payment_id ${rowKey(row)} 的 Amazon SellerID、StatementNumber、ShipmentNumber 与其他日期的 payment_id ${batchList(origin.outsideIds)} 相同，其他业务列却不同，无法确定是不是那一笔`;
+}
+
 function renumberedLine({ row, lost, origin }) {
   const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
+  if (origin && origin.former) {
+    const { paymentId, detached } = origin.former;
+    const former = `${detached ? '之前从关联表删掉的行' : '现有关联表的'}${paymentId ? ` payment_id ${paymentId}` : ''}`;
+    return `${at}payment_id ${rowKey(row)} 的 7 个业务列与${former} 更正前的内容相同，Amazon SellerID、StatementNumber、ShipmentNumber 又与 payment_id ${batchList(lost)} 现在的相同，无法确定是哪一笔`;
+  }
   if (origin) {
     const targets = [
       ...(origin.ownerIds.length ? [`现有关联表的 payment_id ${batchList(origin.ownerIds)}`] : []),
@@ -437,10 +570,12 @@ function renumberedLine({ row, lost, origin }) {
 // current：库内关联表行（含 id 与来源）；incoming：parseLinkFile 的行；detachedRawRows：已制单、但关联表里已没有对应行的
 //   原始行（含 7 个业务列与离开关联表时的快照 lastSnapshot）；formerWritings：原始行在关联表里留过痕的写法
 //   （rawRowId 与 7 个业务列）。各处的取值都已规整。
-//   added 与 modified[].after 带上解析出的来源（rawRowId、rawFileId、runId）。conflicts 不为空时不能导入。
-function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = []) {
+//   outsideRows：只替换某一天时其他日期的现有行（不参与新增、修改、删除，只用来核对有没有指着它们的行）。
+//   added 与 modified[].after 带上解析出的来源（rawRowId、rawFileId、runId）。conflicts、crossDate、redated、renumbered
+//   任何一个不为空时不能导入。
+function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = [], outsideRows = []) {
   const currentByBatch = new Map(current.map((row) => [rowKey(row), row]));
-  const { lineage, conflicts, misplaced, unidentified } = resolveLineage(current, incoming, detachedRawRows, formerWritings);
+  const { lineage, conflicts, misplaced, unidentified } = resolveLineage(current, incoming, detachedRawRows, formerWritings, outsideRows);
   const incomingBatches = new Set();
   const added = [];
   const modified = [];
@@ -464,11 +599,12 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
   }
   const removed = current.filter((row) => !incomingBatches.has(rowKey(row)));
   // 只在没有来源冲突时再看：有冲突时整份已经拒绝。标识列已经说明被哪一行指着的来源，不再算给别的行。
-  const pointed = new Set([...new Set(misplaced.values())].flatMap((origin) => origin.owners.map((owner) => owner.id)));
+  const pointed = new Set([...new Set([...misplaced.values()].map((origin) => origin.owners))].flatMap((owners) => owners.map((owner) => owner.id)));
   const lostRows = conflicts.length ? [] : lostSourceRows(current, incoming, lineage).filter((row) => !pointed.has(row.id));
   const redated = inFileOrder(redatedCorrections(lostRows, incoming, sourceless, misplaced), incoming);
-  const redatedRows = new Set(redated.map((item) => item.row));
-  const renumbered = inFileOrder(renumberedCorrections(lostRows, unidentified, new Map([...misplaced].filter(([row]) => !redatedRows.has(row)))), incoming);
+  const crossDate = inFileOrder(crossDateCorrections(misplaced), incoming);
+  const reported = new Set([...redated, ...crossDate].map((item) => item.row));
+  const renumbered = inFileOrder(renumberedCorrections(lostRows, unidentified, new Map([...misplaced].filter(([row]) => !reported.has(row)))), incoming);
 
   return {
     added,
@@ -478,6 +614,8 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
     usdMismatch,
     conflicts,
     conflictLines: conflicts.map(conflictLine),
+    crossDate,
+    crossDateLines: crossDate.map(crossDateLine),
     redated,
     redatedLines: redated.map(redatedLine),
     renumbered,

@@ -11,6 +11,7 @@ const { canonicalDecimal, expandExponent, losesDigits } = require('./values');
 
 const NO_SOURCE_TEXT = '读不出单元格原文';
 const LONG_NUMBER = '是超长数字，文件里没有可核对的原值，请让该列以文本格式导出';
+const UNVERIFIED_NUMBER = '是数值，但工作表的写法无法核对它的原文，可能已被舍入或读错；请用 Excel 打开核对后另存为 xlsx 再导入';
 const BROKEN_TEXT = '里有无法识别的字符，文件的编码可能不对';
 const REPLACEMENT_CHARACTER = '\uFFFD';
 
@@ -83,6 +84,8 @@ function resolveSourceCell(value, mark, rowMark, textInferredValues) {
   if (facts.unknownFormula !== undefined && normalizeCell(value) === '') return { value: '', blankFormula: true };
   if (facts.unknownValue !== undefined) return { value, unreadable: `的${facts.unknownValue}` };
   if (isUnverifiedLongNumber(value)) return { value, unreadable: LONG_NUMBER };
+  // 读取库按 parseFloat 取值（<v>1,234.56</v> 读成 1，999999999999999.99 读成 1000000000000000），原文核对不了就不当成原值。
+  if (facts.numberLiteralUnverified === true) return { value, unreadable: UNVERIFIED_NUMBER };
   return resolveNumberCell(value, facts);
 }
 

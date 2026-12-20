@@ -357,6 +357,46 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  await test('表格文件数据处理：换样例文件后，用到的字段不在新表头里时照样显示原字段并注明（含数透表的列字段），保存时交给后端指出', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      tf.controller.commands.openFlowSettings();
+      await tf.settle();
+      tf.flow.config.pivots[0].rowFields = ['Currency'];
+      tf.flow.config.pivots[0].columnField = 'Region';
+      tf.root.querySelector('[data-flow-action="edit"][data-id="1"]').click();
+      await tf.settle();
+      const shown = (path) => { const select = tf.top().querySelector('[data-path="' + path + '"]'); return [select.value, select.selectedOptions[0].textContent, select.options[0].textContent]; };
+      out.before = shown('pivots.0.columnField');
+      tf.results.readSampleHeaders = [{ status: 'success', fileName: '新样例.xlsx', headers: ['Currency', 'Amount'] }];
+      tf.click('read-sample');
+      await tf.settle();
+      out.column = shown('pivots.0.columnField');
+      out.condition = shown('groups.0.conditions.1.field');
+      out.row = shown('pivots.0.rowFields.0');
+      tf.results.saveFlow = [{ status: 'error', message: '数透表 1 的列字段「Region」不在表头里', detailLines: [] }];
+      tf.click('save');
+      await tf.settle();
+      out.sent = tf.last('saveFlow').config.pivots[0].columnField;
+      tf.click('confirm');
+      await tf.settle();
+      tf.set('pivots.0.columnField', '');
+      tf.click('save');
+      await tf.settle();
+      out.cleared = tf.last('saveFlow').config.pivots[0].columnField;
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.before, ['Region', 'Region', '不设列字段']);
+    assert.deepEqual(result.column, ['Region', 'Region（不在表头里）', '不设列字段']);
+    assert.deepEqual(result.condition, ['Region', 'Region（不在表头里）', '请选择字段']);
+    assert.deepEqual(result.row, ['Currency', 'Currency', '请选择字段']);
+    assert.equal(result.sent, 'Region');
+    assert.equal(result.cleared, '');
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('表格文件数据处理：数据管理三栏默认看当天；栏目名与首列对齐、状态胶囊与表头居中、长文件名换行；查看、删除、导出', async () => {
     await setup({ layout: { width: 1240, height: 860 } });
     const result = await js(`(async () => {

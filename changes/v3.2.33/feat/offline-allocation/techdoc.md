@@ -55,7 +55,11 @@
 
 读取器不提供「这一格是不是公式」，所以金额的浮点尾差按固定的小数位数判断（`values.js` `NUMBER_TAILS`），不区分公式与数值。文件原文与读到的数值按 `losesDigits` 逐位比较。
 
-csv 的列数按文件里实际的列数算（`inspectCsvColumns`）。扩展名是 .xls 的逗号分隔文本由 SheetJS 补成一样宽，列数不可用，直接拒绝（`isCommaSeparatedText`，分隔符的判断与 SheetJS 相同）。
+csv 的列数按文件里实际的列数算（`inspectCsvColumns`）。数字被逗号拆开的识别在 `file-service/csv-split-number.js`，与表格文件数据处理共用：千分位逐格往右拼，最多 7 段；小数逗号单看一行分不清（后面可能本来就是一列两位数的代码），由调用方要求每一行都像才算。
+
+csv 的引号由 `file-service/csv-row-parser.js` 的 `assertCsvQuotes` 在解析前核对（读取选项 `rejectAmbiguousCsvQuotes`，默认关闭，只有本模块打开；网银账单等其他调用方读法不变）。只拒绝会吞掉逗号或换行的引号，判定写在该文件的 `onQuoteError` 注释里。查不出的一种：没关闭的引号恰好在后面某一格的末尾「关上」，按 csv 语法完全合法，行数会少。
+
+xlsx 的数值原文核对不了时，读取器给 `numberLiteralUnverified`（工作表的写法异常，逐格对不上坐标或原文不是数字），`source-cell.js` 据此按「读不出原文」处理。实测 SheetJS、ExcelJS 写出的文件（含公式、共享与数组公式、条件格式、批注、合并单元格、带前缀的命名空间、Strict 格式）都没有这个标记。扩展名是 .xls 的逗号分隔文本由 SheetJS 补成一样宽，列数不可用，直接拒绝（`isCommaSeparatedText`，分隔符的判断与 SheetJS 相同）。
 
 只读第一个工作表；工作簿有多个工作表时再读一次其余各表，有内容的列进提示（`source-preview.js` `listUnreadSheets`）。日期按列记录「只能按相反先后读」与「两种都读得通」的行，两者同时出现才提示（`values.js` `dateOrderOf`）。
 

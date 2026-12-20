@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const JSZip = require('jszip');
 const XLSX = require('xlsx');
 
 const { loadCurrencyMappings } = require('../../../../src/backend/file-service');
@@ -451,6 +452,62 @@ test('数值的原文比读到的值多几位：金额、账号都不生成', (t
   });
 });
 
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：读取库按 parseFloat 取数值，工作表写法让原文核对失效时，舍入或截断后的数照样通过写出复核。
+test('数值的原文无法核对（工作表写法异常）：用到它的金额、账户、日期、过滤都不生成；没用到的不影响', async (t) => {
+  const bill = async (change) => {
+    const filePath = workFile(t, [HEADERS, [46374, 1, 1, 2, 12.5, '', 'USD', 7]]);
+    const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+    const name = 'xl/worksheets/sheet1.xml';
+    const xml = await zip.file(name).async('string');
+    const changed = change(xml);
+    assert.notEqual(changed, xml);
+    zip.file(name, changed);
+    fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+    return filePath;
+  };
+  const only = (field, column, extra = {}) => template({ [field]: column }, extra);
+  const problemsOf = (filePath, tpl) => build(filePath, tpl).problems.map(({ label, reason }) => [label, /无法核对它的原文/.test(reason)]);
+
+  // 注释里带标签：读取库可能取到注释里的单元格，整张表的数值都核对不了。
+  const commented = await bill((xml) => xml.replace('<v>12.5</v>', '<v>999999999999999.99</v>').replace('</worksheet>', '<!-- <row/> --></worksheet>'));
+  assert.deepEqual(problemsOf(commented, only('payment_amount', 'Debit')), [['付款金额', true]]);
+  assert.deepEqual(problemsOf(commented, only('payer_account', 'Debit Account')), [['付款账户（卡号）', true]]);
+  assert.deepEqual(problemsOf(commented, only('trade_time', 'Date')), [['交易时间', true]]);
+  assert.deepEqual(problemsOf(commented, only('payment_currency', 'Currency', {
+    rowFilter: { enabled: true, rules: [{ seq: 1, conditions: [{ field: 'Details', op: '等于', value: '7' }] }] }
+  })), [['过滤账单', true]]);
+
+  // 只有一格的写法异常（带千分位的数值，读取库读成 1）：用到它才拦。
+  const grouped = await bill((xml) => xml.replace('<v>12.5</v>', '<v>1,234.56</v>'));
+  assert.deepEqual(problemsOf(grouped, only('payment_amount', 'Debit')), [['付款金额', true]]);
+  const unused = build(grouped, only('payment_currency', 'Currency'));
+  assert.deepEqual([unused.rows.length, unused.problemCount], [1, 0]);
+  // 普通注释、前导零、科学计数法核对得了，照常。
+  const normal = await bill((xml) => xml.replace('<v>12.5</v>', '<v>1.25E+1</v>').replace('</worksheet>', '<!-- 导出说明 --></worksheet>'));
+  const built = build(normal, only('payment_amount', 'Debit'));
+  assert.deepEqual([built.problemCount, pick(built.rows[0].values, 'payment_amount')], [0, ['12.5']]);
+});
+
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：引号没关闭时后面的付款被并进前一格，列数对得上、行数无从核对。
+test('CSV 引号：没有关闭、或写在文字中间又夹着逗号与换行时整份拒绝，不吞掉后面的付款', (t) => {
+  const tpl = template({ payment_amount: 'Amount' }, { headers: ['Date', 'Details', 'Amount'] });
+  const csv = (body) => {
+    const filePath = workFile(t, [], 'bill.csv');
+    fs.writeFileSync(filePath, `Date,Details,Amount\n${body}`);
+    return filePath;
+  };
+  for (const body of [
+    '2026-12-18,"付货款,100\n2026-12-19,付运费,200\n2026-12-20,付仓租,300\n',
+    '2026-12-18,"付货款",100\n2026-12-19,"付运费,200\n',
+    '2026-12-18,5" pipe,100\n2026-12-19,6" pipe,200\n',
+    '2026-12-18,"付货款,100\n2026-12-19,"付运费,200\n2026-12-20,付仓租,300\n'
+  ]) {
+    assert.throws(() => build(csv(body), tpl), (error) => error.code === 'CSV_QUOTE_AMBIGUOUS' && /第 [23] 行/.test(error.message), body);
+  }
+  const fine = build(csv('2026-12-18,"付货款，含""运费"", 12 月",100\n2026-12-19,="00123",200\n2026-12-20,SALE 2" X",300\n'), tpl);
+  assert.deepEqual(fine.rows.map(({ values }) => pick(values, 'payment_amount')[0]), ['100', '200', '300']);
+});
+
 test('CSV 列数：千分位被拆开、只有部分行多列时不生成；每行末尾统一多出空列照常读并给出列数', (t) => {
   const headers = ['Date', 'From', 'To', 'Amt', 'Ref'];
   const tpl = template({ trade_time: 'Date', payer_account: 'From', payee_account: 'To', payment_amount: 'Amt' }, { headers });
@@ -470,6 +527,45 @@ test('CSV 列数：千分位被拆开、只有部分行多列时不生成；每�
   // 相邻的两个账号不是被拆开的金额。
   const accounts = csv(['2026-12-18', '123', '456', '"1,234.56"', 'A', ''], ['2026-12-18', '789', '012', '101', 'B', '']);
   assert.deepEqual([accounts.rows.length, accounts.trailingColumns], [2, 1]);
+});
+
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：只看相邻两格认不出印度式的三段（12 | 34 | 567.89），后两段又正好落在账户列上，
+//   金额写成 12、付款账户写成 34，整批照样生成。
+test('CSV 列数：印度式千分位拆成三段以上、小数逗号没加引号、没映射的余额列被拆开时都不生成；末尾另有空列、行末少写空列也一样', (t) => {
+  const headers = ['Date', 'CCY', 'Amount', 'Out', 'In', 'Ref', 'Note'];
+  const tpl = template({ trade_time: 'Date', payment_currency: 'CCY', payment_amount: 'Amount', receipt_amount: 'Amount', payer_account: 'Out', payee_account: 'In' }, { headers });
+  const csv = (...rows) => build(workFile(t, [headers, ...rows], 'bill.csv'), tpl);
+  const row = (amount, ...rest) => ['2026-12-17', 'INR', amount, '00111', '00222', ...rest];
+  const refused = (built, name) => assert.deepEqual([built.rows.length, built.problems[0]?.label], [0, '列数'], name);
+  for (const amount of ['12,34,567.89', '1,23,45,678.90', '-12,34,567.89', '(12,34,567.89)', 'INR 12,34,567.89', '12,34,567.89 INR', '1,234,567.89', '12,34,567']) {
+    refused(csv(row(amount, '', '')), amount);
+    refused(csv(row(amount, '', '', '')), `${amount}，末尾另有一个空列`);
+    refused(csv(row(amount, '')), `${amount}，行末少写一个空列`);
+  }
+  for (const amounts of [['1234,56', '99,10'], ['1.234,56', '0,50'], ['-1234,5', '1234,56 INR'], ['(1234,56)', '(7,00)']]) refused(csv(...amounts.map((amount) => row(amount, '', ''))), amounts.join(' / '));
+
+  // 没有映射的余额列在前面，被拆开后每一列都错位。
+  const withBalance = ['Date', 'Balance', 'CCY', 'Amount', 'Out', 'In', 'Ref', 'Note'];
+  const balanceTemplate = template({ trade_time: 'Date', payment_currency: 'CCY', payment_amount: 'Amount', payer_account: 'Out', payee_account: 'In' }, { headers: withBalance });
+  refused(build(workFile(t, [withBalance, ['2026-12-17', '1,23,456.78', 'INR', '100', '00111', '00222', '', '']], 'bill.csv'), balanceTemplate), '余额列');
+
+  // 加了引号的照常，列数统一多出的空列只提示；整数金额后面是别的内容、或只有个别行像小数的不算。
+  const quoted = csv(row('"12,34,567.89"', 'R1', '', ''), row('"1234.56"', 'R2', '', ''));
+  assert.deepEqual([quoted.rows.map(({ values }) => pick(values, 'payment_amount', 'payer_account')), quoted.trailingColumns], [[['1234567.89', '00111'], ['1234.56', '00111']], 1]);
+  const codes = ['Date', 'CCY', 'Amount', 'Code', 'Out', 'In'];
+  const codeTemplate = template({ trade_time: 'Date', payment_currency: 'CCY', payment_amount: 'Amount', payer_account: 'Out', payee_account: 'In' }, { headers: codes });
+  const plain = build(workFile(t, [codes, ['2026-12-17', 'JPY', '100', '12', 'A1', 'A2', ''], ['2026-12-17', 'JPY', '250.5', '13', 'A1', 'A2', '']], 'bill.csv'), codeTemplate);
+  assert.deepEqual([plain.rows.length, plain.problemCount, plain.trailingColumns, plain.notices], [2, 0, 1, []]);
+});
+
+test('CSV 金额被拆开、列数又对得上：印度式三段、每一行都像小数逗号的只提示，不影响生成', (t) => {
+  const headers = ['Date', 'CCY', 'Amount', 'Out', 'In', 'Ref', 'Note'];
+  const tpl = template({ trade_time: 'Date', payment_amount: 'Amount', payer_account: 'Out', payee_account: 'In' }, { headers });
+  const noticesOf = (...rows) => build(workFile(t, [headers, ...rows], 'bill.csv'), tpl).notices.map(({ kind, rowNumbers }) => [kind, rowNumbers]);
+  const normal = ['2026-12-17', 'INR', '100.5', '00111', '00222', 'R1', ''];
+  assert.deepEqual(noticesOf(normal, ['2026-12-17', 'INR', '12,34,567.89', '00111', '00222']), [['amount-split', [3]]]);
+  assert.deepEqual(noticesOf(['2026-12-17', 'EUR', '1234,56', '00111', '00222', 'R1'], ['2026-12-17', 'EUR', '99,10', '00111', '00222', 'R2']), [['amount-split', [2, 3]]]);
+  assert.deepEqual(noticesOf(normal, ['2026-12-17', 'EUR', '1234,56', '00111', '00222', 'R1']), []);
 });
 
 test('CSV 金额被拆开、列数又对得上：后面的过滤列错了位，去掉这一行之前先提示', (t) => {
@@ -531,6 +627,23 @@ test('其他工作表里只有还没算出结果的公式时也提示没读取',
   workbook.Sheets.Other = { '!ref': 'A1', A1: { t: 'n', f: '5+10' } };
   XLSX.writeFile(workbook, filePath);
   assert.deepEqual(build(filePath, template(BASE)).unreadSheets, { readSheet: 'Sheet1', names: ['Other'] });
+});
+
+test('固定日期填的是日期序号时，不随账单的日期系统变化：1904 日期系统的账单里也是保存时核对过的那一天', (t) => {
+  const build1904 = (date1904) => {
+    const filePath = workFile(t, [], 'bill.xlsx');
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet([HEADERS, [date1904 ? 44912 : 46374, 'R', '1', '2', 5, '', 'USD', '']]);
+    sheet.A2.z = 'yyyy-mm-dd';
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Sheet1');
+    workbook.Workbook = { WBProps: { date1904 } };
+    XLSX.writeFile(workbook, filePath);
+    const built = build(filePath, template({ ...BASE, trade_time: { mode: 'fixed', value: '46374' } }));
+    assert.equal(built.problemCount, 0);
+    return pick(built.rows[0].values, 'trade_time', 'business_date');
+  };
+  assert.deepEqual(build1904(false), ['2026-12-18', '2026-12-18']);
+  assert.deepEqual(build1904(true), ['2026-12-18', '2026-12-18'], '账单里的日期列照常按账单的日期系统换算');
 });
 
 test('设置校验：付款方式只收线下、线上；缺列、空固定值、拼接空选都拒绝', () => {

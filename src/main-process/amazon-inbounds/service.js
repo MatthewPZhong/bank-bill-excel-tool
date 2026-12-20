@@ -937,9 +937,11 @@ function createAmazonInboundsService({
     const revision = store.amazonInboundsOverview().revision;
     const allRows = store.amazonInboundsListAllLinkRows();
     const current = scope ? allRows.filter((row) => row.batchDate === scope) : allRows;
+    // 只替换这一天时，其他日期的行不动，但要拿来核对：文件里的行可能就是那一天的某一笔。
+    const outside = scope ? allRows.filter((row) => row.batchDate !== scope) : [];
     const formerWritings = store.amazonInboundsListFormerLinkWritings();
     if (scope) {
-      const copies = crossDateDuplicates(current, parsed.rows, allRows.filter((row) => row.batchDate !== scope), formerWritings);
+      const copies = crossDateDuplicates(current, parsed.rows, outside, formerWritings);
       if (copies.length) {
         return failed(
           `「${parsed.fileName}」里有 ${copies.length} 行与其他日期现有的行业务内容相同（7 个业务列与它现在或更正前的内容一致），未导入`,
@@ -954,12 +956,24 @@ function createAmazonInboundsService({
         );
       }
     }
-    const diff = diffLinkRows(current, parsed.rows, store.amazonInboundsListDetachedRawRows(), formerWritings);
+    const diff = diffLinkRows(current, parsed.rows, store.amazonInboundsListDetachedRawRows(), formerWritings, outside);
     if (diff.conflicts.length) {
       return failed(
         '关联表里有 7 个业务列完全相同的行，无法确定它们各自的来源，未导入',
         [...diff.conflictLines.slice(0, 50), '请保留这些行原来的 Ref（v3.2.32 之前制单的还有 Batch #），或把它们分几次导入（每次只动其中一行）'],
         'lineage-ambiguous'
+      );
+    }
+    if (diff.crossDate.length) {
+      return failed(
+        `「${parsed.fileName}」里有 ${diff.crossDate.length} 行的 Amazon SellerID、StatementNumber、ShipmentNumber 与其他日期现有的行相同，其他业务列却改过，无法确定是不是那一笔，未导入`,
+        [
+          ...diff.crossDateLines.slice(0, 50),
+          ...(diff.crossDate.length > 50 ? [`等 ${diff.crossDate.length} 行`] : []),
+          '只替换这一天时，其他日期的那一行不会被删：照收会让同一笔出现两次，或占用这一天另一笔的来源。要把行挪到另一天，请清空日期后导入整张关联表，分两次：先只改 Ref 里的日期，再改业务列',
+          '不是同一笔的，也请清空日期后导入整张关联表'
+        ],
+        CROSS_DATE_DUPLICATE_CODE
       );
     }
     if (diff.redated.length) {
@@ -981,7 +995,7 @@ function createAmazonInboundsService({
           ...diff.renumberedLines.slice(0, 50),
           ...(diff.renumbered.length > 50 ? [`等 ${diff.renumbered.length} 行`] : []),
           '如果误改了当天序号（Ref 里日期后面的 4 位；v3.2.32 之前制单的是 Batch #），请改回原来的序号再导入。确实要改序号的，请分两次导入：先只改序号，再改业务列',
-          ...(diff.renumbered.some(({ origin }) => origin && !origin.owners.length)
+          ...(diff.renumbered.some(({ origin }) => origin && (!origin.owners.length || origin.former?.detached))
             ? ['要把之前从关联表删掉的行加回来又改业务列的，也请分两次导入：先按删掉前的内容加回来，再改业务列'] : []),
           REPLACE_ONE_ROW_HINT
         ],

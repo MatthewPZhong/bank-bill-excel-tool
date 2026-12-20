@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 
 const { isStandaloneSummaryLabel, normalizeCell } = require('../file-service/common');
+const { isSplitDecimal, splitAmountParts } = require('../file-service/csv-split-number');
 
 const DECORATION = /^[-–—=_*\s]+$/;
 
@@ -71,34 +72,33 @@ function inspectHeaderLayout({
   return { foreignHeaderRows: [...foreignHeaderRows], unreadRows };
 }
 
-// 相邻两格是不是一个千分位金额被逗号拆开（1 | 234.56、001 | 234.56）。
-function isSplitAmount(cells, column, isAmountText) {
-  const [head, tail] = [normalizeCell(cells[column]), normalizeCell(cells[column + 1])];
-  const integer = /(?:^|\D)(\d{1,3})$/.exec(head);
-  return Boolean(integer) && Number(integer[1]) > 0 && /^\d{3}(?:\D|$)/.test(tail) && isAmountText(`${head},${tail}`);
-}
-
 // csv 各数据行比表头多出来的列。每行都在末尾多出同样几个空列的，是导出工具习惯性多写的分隔符，不影响取值；
 //   各行列数不一、多出来的列有内容、金额列被拆开，或者每一行都有被拆开的数字（多出的列就是这么来的），说明有逗号没加引号，
-//   后面的列都错了位。amountColumns、accountColumns：映射到金额、账户的列；相邻的两个账号（123、456）不是被拆开的数字。
-// 返回 { brokenRows: Map<行号, 多出的列数>, trailingColumns: 每行末尾多出的空列数 }。
+//   后面的列都错了位。amountColumns、accountColumns：映射到金额、账户的列；金额列先看自己有没有被拆开；
+//   其余的列里，拆出来的几格全是账户列的不算（相邻的两个账号 123、456）。
+//   行末少写了空列时，拆开后列数可能正好对得上，看不出多列：金额列像被拆开的行记在 splitRows 里，只提示。
+// 返回 { brokenRows: Map<行号, 多出的列数>, splitRows: Set<行号>, trailingColumns: 每行末尾多出的空列数 }。
 function inspectCsvColumns({ rows, firstRowNumber, headerRowNumbers, readRowNumbers, amountColumns, accountColumns, isAmountText }) {
   const rowOf = (rowNumber) => rows[rowNumber - firstRowNumber] || [];
   const lines = readRowNumbers.map((rowNumber) => {
     const cells = rowOf(rowNumber);
-    return { rowNumber, cells, extra: cells.length - rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length };
+    return { rowNumber, cells, textAt: (column) => cells[column], extra: cells.length - rowOf(headerRowNumbers.filter((number) => number < rowNumber).at(-1)).length };
   });
   const uniform = new Set(lines.map(({ extra }) => extra)).size === 1;
   const accounts = new Set(accountColumns);
-  const allSplit = uniform && lines.every(({ cells }) => cells.some((_cell, column) => (
-    !(accounts.has(column) && accounts.has(column + 1)) && isSplitAmount(cells, column, isAmountText)
-  )));
-  const broken = lines.filter(({ cells, extra }) => extra > 0 && (
-    !uniform || allSplit || cells.slice(-extra).some((cell) => normalizeCell(cell) !== '')
-    || amountColumns.some((column) => isSplitAmount(cells, column, isAmountText))
+  const allSplit = uniform && lines.every(({ cells, textAt }) => cells.some((_cell, column) => {
+    const parts = splitAmountParts(textAt, column, isAmountText);
+    return parts > 0 && !Array.from({ length: parts }, (_part, index) => column + index).every((index) => accounts.has(index));
+  }));
+  const allDecimalSplit = lines.length > 0 && lines.every(({ textAt }) => amountColumns.some((column) => isSplitDecimal(textAt, column, isAmountText)))
+    && lines.some(({ cells, textAt }) => amountColumns.some((column) => isSplitDecimal(textAt, column, isAmountText) && /[1-9]/.test(normalizeCell(cells[column]))));
+  const isSplit = ({ textAt }) => allDecimalSplit || amountColumns.some((column) => splitAmountParts(textAt, column, isAmountText) > 0);
+  const broken = lines.filter((line) => line.extra > 0 && (
+    !uniform || allSplit || isSplit(line) || line.cells.slice(-line.extra).some((cell) => normalizeCell(cell) !== '')
   ));
   return {
     brokenRows: new Map(broken.map(({ rowNumber, extra }) => [rowNumber, extra])),
+    splitRows: new Set(lines.filter((line) => line.extra <= 0 && isSplit(line)).map(({ rowNumber }) => rowNumber)),
     trailingColumns: uniform && !broken.length ? Math.max(0, lines[0].extra) : 0
   };
 }
@@ -117,4 +117,4 @@ function isCommaSeparatedText(filePath) {
   return text.includes(',') && ['\t', ';', '|'].every((separator) => count(',') >= count(separator));
 }
 
-module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText, isSplitAmount };
+module.exports = { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText };

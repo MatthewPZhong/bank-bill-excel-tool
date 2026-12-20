@@ -6,11 +6,11 @@
 //   输出要给每个行键补齐所有列值的格子，稀疏的数据展开后可能远大于出现过的组合数。
 
 const { DecimalSum } = require('../biz-op-check/decimal');
-const { decimalForSum, significantDigits } = require('./cell-text');
+const { detachString } = require('../file-service/common');
+const { compositeKey, decimalForSum, significantDigits } = require('./cell-text');
 const { compareNatural } = require('./natural-sort');
 
 const BLANK_LABEL = '（空白）';
-const KEY_SEPARATOR = '\u0000';
 const PIVOT_LIMITS = Object.freeze({
   rowKeys: 50000,
   columnKeys: 100,
@@ -54,7 +54,8 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
   const filters = pivot.filters.map((filter) => compileFilter(filter, columnOf));
   const nonNumeric = new Map();
   let rows = new Map();
-  let columnKeys = new Set();
+  // 出现过的列值 → 留存用的那一份（见 newRow 处）。
+  let columnKeys = new Map();
   let cellCount = 0;
   let matchedRowCount = 0;
   let overflow = null;
@@ -64,7 +65,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     budget.remaining += cellCount;
     cellCount = 0;
     rows = new Map();
-    columnKeys = new Set();
+    columnKeys = new Map();
   }
 
   function accumulate(row) {
@@ -72,11 +73,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     for (const filter of filters) if (!filter(row)) return;
     matchedRowCount += 1;
 
-    let rowKey = '';
-    for (let index = 0; index < rowColumns.length; index += 1) {
-      if (index > 0) rowKey += KEY_SEPARATOR;
-      rowKey += row.text(rowColumns[index]);
-    }
+    const rowKey = compositeKey(row, rowColumns);
     let entry = rows.get(rowKey);
     const columnKey = columnColumn < 0 ? '' : row.text(columnColumn);
     const newRow = !entry;
@@ -90,16 +87,18 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
       if (budget.remaining < growth) return drop('本次运行的数透表合计占用超过上限');
       budget.remaining -= growth;
       cellCount = expanded;
-      if (newColumn) columnKeys.add(columnKey);
+      // 要留到最后的键与标签另存一份：读到的值可能只是整块文件内容（csv 每块 1 MiB）里的一段，直接留着，
+      //   那一整块也会一起留在内存里，大文件会因此占满内存。
+      if (newColumn) columnKeys.set(detachString(columnKey), detachString(columnKey));
       if (newRow) {
-        entry = { labels: rowColumns.map((column) => row.text(column)), cells: new Map() };
-        rows.set(rowKey, entry);
+        entry = { labels: rowColumns.map((column) => detachString(row.text(column))), cells: new Map() };
+        rows.set(detachString(rowKey), entry);
       }
     }
     let cells = entry.cells.get(columnKey);
     if (!cells) {
       cells = valueSpecs.map((spec) => (spec.agg === 'sum' ? new DecimalSum() : 0));
-      entry.cells.set(columnKey, cells);
+      entry.cells.set(columnKeys.get(columnKey), cells);
     }
     for (let index = 0; index < valueSpecs.length; index += 1) {
       const spec = valueSpecs[index];
@@ -140,7 +139,7 @@ function createPivotAccumulator(pivot, columnOf, budget = createPivotBudget(), l
     };
     const label = (text) => (text === '' ? BLANK_LABEL : text);
     const valueLabel = (spec) => `${AGG_LABELS[spec.agg]}：${spec.field}`;
-    const sortedColumns = [...columnKeys].sort(compareNatural);
+    const sortedColumns = [...columnKeys.keys()].sort(compareNatural);
     const hasColumns = columnColumn >= 0;
     const single = valueSpecs.length === 1;
 

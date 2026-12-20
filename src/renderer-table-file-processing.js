@@ -577,11 +577,12 @@
     // —— 新增 / 修改流程 ——
 
     function editorHtml(draft) {
-      const fieldPairs = [['', '请选择字段'], ...[...new Set(draft.headers.filter((header) => header !== ''))].map((header) => [header, header])];
-      const fieldSelect = (path, value, extraClass = '') => (
-        `<select class="table-file-input table-file-select ${extraClass}" data-path="${path}">${optionsHtml(
-          fieldPairs.some(([id]) => id === value) ? fieldPairs : [...fieldPairs, [value, `${value}（不在表头里）`]], value)}</select>`
-      );
+      const headerPairs = [...new Set(draft.headers.filter((header) => header !== ''))].map((header) => [header, header]);
+      const fieldSelect = (path, value, extraClass = '', blankLabel = '请选择字段') => {
+        const fieldPairs = [['', blankLabel], ...headerPairs];
+        return `<select class="table-file-input table-file-select ${extraClass}" data-path="${path}">${optionsHtml(
+          fieldPairs.some(([id]) => id === value) ? fieldPairs : [...fieldPairs, [value, `${value}（不在表头里）`]], value)}</select>`;
+      };
       const removeBtn = (action, attrs, label = '删除') => `<button class="text-action danger" type="button" data-action="${action}" ${attrs}>${label}</button>`;
       const hasHeaders = draft.headers.length > 0;
       const splitting = draft.chain !== 'merge';
@@ -619,7 +620,7 @@
             </div>
             <span class="table-file-pivot-label">列字段</span>
             <div class="table-file-pivot-items">
-              <select class="table-file-input table-file-select compact" data-path="pivots.${p}.columnField">${optionsHtml([['', '不设列字段'], ...fieldPairs.slice(1)], pivot.columnField)}</select>
+              ${fieldSelect(`pivots.${p}.columnField`, pivot.columnField, 'compact', '不设列字段')}
             </div>
             <span class="table-file-pivot-label">值字段</span>
             <div class="table-file-pivot-items">

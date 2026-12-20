@@ -475,6 +475,8 @@ function sharedStringLexicalIndexSlow(rawValue) {
   return /^\d+$/.test(lexicalIndex) ? Number.parseInt(lexicalIndex, 10) : -1;
 }
 
+const BLANK_PAYLOAD = Object.freeze({ cellType: 'blank', decodedSemanticValue: null, matchProjectionValue: '' });
+
 // contextOf() 只在报错时调用，返回本次报错使用的 context 副本来源（键顺序与原实现一致）。
 // decodeOptions 默认 undefined（解码行为不变）；见 excel-text.js 的 rejectUppercaseEscape。
 function decodeCellPayloadAt(type, rawValue, inlineText, sharedStrings, valueSeen, contextOf, decodeOptions) {
@@ -651,6 +653,9 @@ async function scanXlsxSheet(options = {}) {
   const maxRowBytes = options.maxRowBytes === undefined ? Infinity : options.maxRowBytes;
   // 默认 undefined：解码行为不变。只有显式要求时才拒绝大写的 _XHHHH_ 写法（见 excel-text.js）。
   const decodeOptions = options.rejectUppercaseXstringEscape === true ? { rejectUppercaseEscape: true } : undefined;
+  // 默认关闭。开启后，写了公式却没有保存计算结果的单元格（没有 <v>，或数值型的 <v> 是空的）一律给成空白单元格；
+  //   关闭时按声明的类型解读：文本型读成空文本，与「结果就是空文本」（<v></v>）分不开。
+  const blankUncachedFormulas = options.blankUncachedFormulas === true;
   // 只需前若干行模型的调用方（如写后复核只看表头）可限定 onRow 次数；之后的行照常解析、解码、
   // 校验样式与计数，只是在没有逐 cell 审计与行字节预算时不再构造冻结的行 / 单元格对象。
   const rowCallbackLimit = options.rowCallbackLimit === undefined ? Infinity : options.rowCallbackLimit;
@@ -814,7 +819,9 @@ async function scanXlsxSheet(options = {}) {
     const rawValue = currentCell.valueText;
     const inlineText = currentCell.inlineText;
     const columnIndex = currentCell.columnIndex;
-    const decoded = decodeCellPayloadAt(
+    const uncachedFormula = blankUncachedFormulas && currentCell.formulaSeen && !currentCell.inlineStringSeen
+      && (!currentCell.valueSeen || (rawValue === '' && (!currentCell.type || currentCell.type === 'n')));
+    const decoded = uncachedFormula ? BLANK_PAYLOAD : decodeCellPayloadAt(
       currentCell.type,
       rawValue,
       inlineText,

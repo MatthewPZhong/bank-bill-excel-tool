@@ -63,7 +63,7 @@ const NOTICE_TEXT = Object.freeze({
   'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
   'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
   'blank-formula-row': () => '整行只有没有计算结果的公式，没有生成',
-  'amount-split': () => '金额后面紧跟着三位数字的一列，可能是千分位逗号没有加引号、金额被拆成两列，后面的列也会错位（含可能因此被过滤掉的行）',
+  'amount-split': () => '金额后面紧跟着一列短数字，可能是金额里的逗号（千分位或小数）没有加引号、被拆成了几列，后面的列也会错位（含可能因此被过滤掉的行）',
   'date-eight-digits': (label) => `${quote(label)}是八位数字日期，按日在前读，不受「存在特殊日期格式」影响，请核对`,
   'date-order': (label) => `${quote(label)}同一列里日、月先后不一致，日期可能读反，请核对模板的「存在特殊日期格式」`
 });

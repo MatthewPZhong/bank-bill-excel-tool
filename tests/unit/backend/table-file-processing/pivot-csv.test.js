@@ -51,6 +51,24 @@ test('数透表：行 + 列 + 多个值字段，列值按自然顺序排，缺�
   ]);
 });
 
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：行键用控制字符拼接时，值里含同一个字符的两组会合成一组，合计仍对得上。
+test('数透表：几个行字段的值拼在一起相同、逐个比并不相同时仍是两行', () => {
+  const pivot = pivotOf({ rowFields: ['Currency', 'Region'], totalRow: false });
+  for (const [left, right] of [
+    [['A\u0000B', 'C'], ['A', 'B\u0000C']],
+    [['1:A', 'B'], ['1', 'A:B']],
+    [['1:A2', 'B'], ['1', ':A2B']],
+    [['', '0:'], ['0:', '']],
+    [['3:A|B', 'C'], ['3', 'A|B:C']]
+  ]) {
+    const result = accumulate(pivot, [[...left, '10'], [...right, '20'], [...left, '1']]);
+    assert.equal(result.rows.length, 3, JSON.stringify([left, right]));
+    const label = (value) => (value === '' ? '（空白）' : value);
+    assert.deepEqual(result.rows.slice(1).map((line) => [line[0], line[1], line[2]]).sort((a, b) => a[2] - b[2]),
+      [[...left.map(label), 11], [...right.map(label), 20]]);
+  }
+});
+
 test('数透表筛选：多个条件同时满足；等于 / 不等于 / 属于清单 / 为空 / 非空；可不带总计行', () => {
   const rows = [['USD', 'HK', '1'], ['USD', '', '2'], ['HKD', 'HK', '4'], ['EUR', 'DE', '8'], ['JPY', 'JP', '16']];
   const sum = (filters) => accumulate(pivotOf({ rowFields: ['Region'], filters, totalRow: false }), rows).rows.slice(1);

@@ -295,6 +295,92 @@ test('不是 UTF-8 的 csv（如 GBK）：读表头时就报错；运行时整�
   assert.equal(fs.readFileSync(path.join(result.outputDir, '编码.csv'), 'utf8'), '\ufeffID,Amount\r\n中,10\r\n文,20\r\n');
 });
 
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：吞进一格的行既不在输出里，也不计入输入行数，行数核对照样通过。
+test('csv 的引号没有关闭、或写在文字中间又夹着逗号与换行：整次失败并指出行号，不把后面的行并进一格', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['ID', 'Memo', 'Amount'];
+  const flow = normalizeFlow({ name: '引号', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'csv', fieldFormats: [] },
+    pivots: [{ sheetName: '按 ID', rowFields: ['ID'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: false }] } });
+  const source = path.join(input, 'memo.csv');
+  for (const [body, line] of [
+    ['A,"付货款,100\r\nB,付运费,200\r\nC,付仓租,300\r\n', 2],
+    ['A,x,1\r\n\r\nA,5" pipe,100\r\nB,6" pipe,200\r\n', 4],
+    ['A,"付货款,100\r\nB,"付运费,200\r\nC,付仓租,300\r\n', 2]
+  ]) {
+    fs.writeFileSync(source, `ID,Memo,Amount\r\n${body}`);
+    await assert.rejects(run(flow, [source], output), (error) => {
+      assert.match(error.message, new RegExp(`文件「memo\\.csv」第 ${line} 行有引号`));
+      assert.ok(error.detailLines.some((item) => item.includes('重新导出')));
+      return true;
+    }, body);
+    assert.deepEqual(fs.readdirSync(output), []);
+  }
+  // 成对的引号（含逗号、换行、转义）与只是文字里的英寸号照常处理。
+  fs.writeFileSync(source, 'ID,Memo,Amount\r\nA,"付货款, ""12"" 月\r\n第二行",100\r\nB,SALE 2" X",200\r\n');
+  const result = await run(flow, [source], output);
+  assert.equal(result.inputRowCount, 2);
+});
+
+// release/v3.2.33 审查第 1 轮自查：没加引号的 1,234.56 多拆出一列，数透把 1 加到「234.56」这个币种上，行数核对照样通过。
+test('csv 的行比表头多出列：整次失败并指出行号；行末统一多写的逗号照常；列数对得上但像被拆开的，运行完成后提示', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['ID', 'Amount', 'Currency', 'Memo'];
+  const flow = normalizeFlow({ name: '列数', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'csv', fieldFormats: [] },
+    pivots: [{ sheetName: '按币种', rowFields: ['Currency'], columnField: '', valueFields: [{ field: 'Amount', agg: 'sum' }], filters: [], totalRow: true }] } });
+  const source = path.join(input, 'bill.csv');
+  const write = (header, rows) => fs.writeFileSync(source, [header, ...rows, ''].join('\r\n'));
+  const pivotOf = async (result) => (await readWorkbook(path.join(result.outputDir, '列数_汇总.xlsx')))[0].rows;
+
+  for (const [rows, where] of [
+    [['B,100,USD,x', 'A,1,234.56,USD,y'], /第 3 行比表头多出 1 列/],
+    [['B,100,USD,', '', 'A,1,234.56,USD,'], /第 3 行比表头多出 1 列/],
+    [['A,1,234.56,USD,', 'B,22,000,USD,'], /每一行都比表头多出 1 列/]
+  ]) {
+    write(headers.join(','), rows);
+    await assert.rejects(run(flow, [source], output), (error) => {
+      assert.equal(error.code, 'TABLE_FILE_CSV_MISALIGNED');
+      assert.match(error.message, where);
+      assert.ok(error.message.startsWith('文件「bill.csv」'));
+      assert.ok(error.detailLines.some((line) => line.includes('引号')));
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(output), []);
+  }
+
+  // 数据行末尾都多写一个逗号、表头没有：各列没有错位。
+  write(headers.join(','), ['A,"1,234.56",USD,x,', 'B,100,USD,,', 'C,1,USD']);
+  let result = await run(flow, [source], output);
+  assert.deepEqual(await pivotOf(result), [['Currency', '求和：Amount'], ['USD', 1335.56], ['总计', 1335.56]]);
+  assert.deepEqual(result.detail.suspectedSplits, []);
+
+  // 行末的空列省略时列数正好对得上：照常输出，提示核对。
+  write(headers.join(','), ['B,100,USD,x', 'A,1,234.56,USD']);
+  result = await run(flow, [source], output, { runStamp: '20260107_090001' });
+  assert.deepEqual(result.detail.suspectedSplits, [{ fileName: 'bill.csv', rowCount: 1, rowIndex: 3 }]);
+  const summary = summarizeRun(result);
+  assert.equal(summary.tone, 'warning');
+  assert.match(summary.message, /csv 里有 1 行的金额可能被逗号拆成了几列，请核对/);
+  assert.ok(summary.detailLines.some((line) => line.includes('「bill.csv」有 1 行') && line.includes('第 3 行')));
+
+  // xlsx 的单元格自带坐标：表头右边的备注、相邻的短数字都不影响取值。
+  const workbook = await writeWorkbook(path.join(input, 'bill.xlsx'), [['S1', [['A', 1, 'USD', 'x', 'note'], ['B', 1, '234', 'y']], headers]]);
+  result = await run(flow, [workbook], output, { runStamp: '20260107_090002' });
+  assert.equal(result.inputRowCount, 2);
+  assert.deepEqual(result.detail.suspectedSplits, []);
+});
+
+test('未命中的取值组合：值里含控制字符时不会把两种组合并成一种，也不会拆错格', async (t) => {
+  const { input, output } = await setup(t);
+  const source = path.join(input, 'combo.csv');
+  fs.writeFileSync(source, 'ID,Region,Amount\r\nA\u0000B,C,1\r\nA,B\u0000C,2\r\nA,B\u0000C,3\r\nUSD,HK,4\r\n');
+  const flow = normalizeFlow({ name: '组合', chain: 'split', config: { expectedHeaders: ['ID', 'Region', 'Amount'], split: { mode: 'field', groups: [
+    { fileName: 'A', conditions: [{ field: 'ID', values: 'USD' }, { field: 'Region', values: 'HK' }] }
+  ] }, output: { format: 'csv', fieldFormats: [] }, pivots: [] } });
+  const result = await run(flow, [source], output);
+  assert.deepEqual(result.detail.unmatched.combos, [{ values: ['A', 'B\u0000C'], rowCount: 2 }, { values: ['A\u0000B', 'C'], rowCount: 1 }]);
+  assert.equal(result.detail.unmatched.comboCount, 2);
+});
+
 test('中途失败：输入清单仍按顺序列全，读完的文件有行数，没读到的记 0', async (t) => {
   const { input, output, files } = await setup(t);
   const bad = await writeWorkbook(path.join(input, 'day-3.xlsx'), [['S1', [['USD', 1]], ['Currency', 'amount']]]);
@@ -360,6 +446,49 @@ test('公式没有保存计算结果（程序生成、没经 Excel 重算的 xls
   const result = await run(flow, [computed], output);
   assert.equal(result.inputRowCount, 3);
   assert.deepEqual(await cellGrid(path.join(result.outputDir, '公式.xlsx'), '按 ID', 2), [['ID', '求和：Amount'], ['D', 10], ['总计', 10]]);
+});
+
+// release/v3.2.33 审查第 1 轮 P1（资金红线）：标着文本类型、没有保存结果的公式读成空文本，整行只有它时被当成空行丢掉。
+test('公式没有保存计算结果的其他写法（标着文本类型没有 <v>、<v/> 是空的）：同样整次失败并指出单元格', async (t) => {
+  const { input, output } = await setup(t);
+  const JSZip = require('jszip');
+  const headers = ['ID', 'Amount'];
+  const build = async (name, change) => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('S1');
+    sheet.addRow(headers);
+    sheet.addRow(['A', 1]);
+    sheet.getCell('A3').value = { formula: 'CONCATENATE("B","")', result: 'B' };
+    sheet.getCell('B4').value = { formula: '70+7', result: 77 };
+    const filePath = path.join(input, name);
+    await workbook.xlsx.writeFile(filePath);
+    const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+    const part = 'xl/worksheets/sheet1.xml';
+    const xml = await zip.file(part).async('string');
+    const changed = change(xml);
+    assert.notEqual(changed, xml);
+    zip.file(part, changed);
+    fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer' }));
+    return filePath;
+  };
+  const flow = normalizeFlow({ name: '公式写法', chain: 'merge', config: { expectedHeaders: headers, output: { format: 'csv', fieldFormats: [] }, pivots: [] } });
+  for (const [name, change, cell] of [
+    ['str-no-value.xlsx', (xml) => xml.replace('<v>B</v>', ''), 'A3'],
+    ['number-no-value.xlsx', (xml) => xml.replace('<v>77</v>', ''), 'B4'],
+    ['number-empty-value.xlsx', (xml) => xml.replace('<v>77</v>', '<v></v>'), 'B4'],
+    ['number-self-closed.xlsx', (xml) => xml.replace('<v>77</v>', '<v/>'), 'B4']
+  ]) {
+    const source = await build(name, change);
+    await assert.rejects(run(flow, [source], output), (error) => {
+      assert.equal(error.code, 'TABLE_FILE_FORMULA_UNCOMPUTED', `${name}：${error.message}`);
+      assert.ok(error.detailLines[0].includes(`单元格 ${cell}`), error.detailLines[0]);
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(output), []);
+  }
+  // 结果就是空文本（Excel 写作 <v></v>）：读得到，照常；整行只有它时看上去就是空行。
+  const empty = await build('empty-text.xlsx', (xml) => xml.replace('<v>B</v>', '<v></v>'));
+  assert.equal((await run(flow, [empty], output)).inputRowCount, 2);
 });
 
 test('xls 里的错误值：只有错误值的行不被当成空行丢掉，照原文输出，求和时计入「未计入」', async (t) => {
@@ -455,6 +584,34 @@ test('汇总工作簿等文件关闭后才算写完：写不进去时报错，�
   assert.equal(fs.statSync(target).size, size, '已有文件不动');
   await assert.rejects(writeWorkbookFile(workbook, path.join(output, 'missing', 'book.xlsx')), (error) => error.code === 'ENOENT');
   assert.ok((await writeWorkbookFile(workbook, target, { overwrite: true })) > 0);
+});
+
+// release/v3.2.33 审查第 1 轮 P1：导出执行记录覆盖已有文件时直接清空原文件再写，中途失败原来的文件就没了。
+test('覆盖已有文件：写到一半失败、或最后替换不了时，原来的文件原样保留，不留临时文件；成功时沿用原文件的权限', async (t) => {
+  const { output } = await setup(t);
+  const { writeWorkbookFile } = require('../../../src/main-process/table-file-processing/workbook-file');
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('S').addRow(['新', 1]);
+  const target = path.join(output, '执行记录.xlsx');
+  fs.writeFileSync(target, '原来的内容');
+  const untouched = () => {
+    assert.equal(fs.readFileSync(target, 'utf8'), '原来的内容');
+    assert.deepEqual(fs.readdirSync(output), ['执行记录.xlsx']);
+  };
+  const broken = { xlsx: { async write(stream) { stream.write('半截'); throw new Error('磁盘已满'); } } };
+  await assert.rejects(writeWorkbookFile(broken, target, { overwrite: true }), /磁盘已满/);
+  untouched();
+  t.mock.method(fs.promises, 'rename', async () => { throw Object.assign(new Error('EPERM: 文件正被其他程序占用'), { code: 'EPERM' }); });
+  await assert.rejects(writeWorkbookFile(workbook, target, { overwrite: true }), (error) => error.code === 'EPERM');
+  t.mock.restoreAll();
+  untouched();
+
+  if (process.platform !== 'win32') fs.chmodSync(target, 0o600);
+  const size = await writeWorkbookFile(workbook, target, { overwrite: true });
+  assert.equal(size, fs.statSync(target).size);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+  assert.deepEqual((await readWorkbook(target))[0].rows, [['新', 1]]);
+  assert.deepEqual(fs.readdirSync(output), ['执行记录.xlsx']);
 });
 
 test('表头行里的未计算公式：读表头时就报错，运行时整次失败（首列、末列、整行、第二个 sheet）', async (t) => {

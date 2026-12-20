@@ -337,6 +337,33 @@ test.describe('toolbox-format xlsx pass/scanner', () => {
     }
   });
 
+  // v3.2.33 共享读取层新增的选项只给新模块用：工具箱没有打开，读法必须与以前一样。
+  test('xlsxBlankUncachedFormulas 默认关闭：没有保存结果的公式按声明的类型读，数值型的空结果报错；打开后一律是空白单元格，有结果的不变', async () => {
+    const read = async (cellsXml, options) => {
+      const fixture = await writeFixture({ visibleSheet: '<?xml version="1.0"?>'
+        + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + `<row r="1">${cellsXml}</row></sheetData></worksheet>` });
+      const pass = await openToolboxXlsxPass(fixture, options);
+      try {
+        const rows = [];
+        await pass.scanSheet(0, { onRow: (row) => rows.push(row) });
+        return rows[0].cells.map((cell) => [cell.cellType, cell.decodedSemanticValue, cell.hasFormula]);
+      } finally {
+        pass.close();
+      }
+    };
+    const blank = ['blank', null, true];
+    const cells = '<c r="A1" t="str"><f>A()</f></c><c r="B1" t="str"><f>B()</f><v></v></c><c r="C1"><f>C()</f></c>'
+      + '<c r="D1" t="str"><f>D()</f><v>x</v></c><c r="E1"><f>E()</f><v>0</v></c><c r="F1" t="str"/>';
+    const computed = [['text', 'x', true], ['number', 0, true], ['text', '', false]];
+    assert.deepEqual(await read(cells), [['text', '', true], ['text', '', true], blank, ...computed]);
+    assert.deepEqual(await read(cells, { xlsxBlankUncachedFormulas: true }), [blank, ['text', '', true], blank, ...computed]);
+    for (const emptyNumber of ['<c r="A1"><f>A()</f><v></v></c>', '<c r="A1" t="n"><f>A()</f><v/></c>']) {
+      await assert.rejects(read(emptyNumber), /数值单元格缓存值与声明类型不一致/);
+      assert.deepEqual(await read(emptyNumber, { xlsxBlankUncachedFormulas: true }), [blank]);
+    }
+  });
+
   test('重叠 col 范围保留 XML 声明顺序，后声明范围继续覆盖前声明范围', async () => {
     const visibleSheet = '<?xml version="1.0"?>'
       + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
