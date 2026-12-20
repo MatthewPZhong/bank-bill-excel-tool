@@ -17,6 +17,7 @@ const { classifyExcelNumberFormat } = require('../xlsx/number-date');
 const { openRichWorkbook } = require('../xlsx/rich-workbook');
 const { findConditionalNumberFormatCells } = require('./conditional-number-format');
 const {
+  LEGACY_BATCH_NUMBER_DIGITS,
   LINK_HEADERS,
   LINK_MAX_CONTENT_UNITS,
   LINK_MAX_DATA_ROWS,
@@ -31,7 +32,7 @@ const {
 } = require('./definitions');
 const {
   DECIMAL_PROBLEM,
-  batchDigitsFor,
+  batchCellMatchesRef,
   canonicalDecimal,
   decimalLexicalToText,
   excelDecimalProblem,
@@ -593,11 +594,12 @@ function readPlainCell(cell, header, problems) {
   return plainText(cell);
 }
 
-const REF_FORMAT_TEXT = '须为“制单日期 YYYYMMDD + 4 位 Batch # + - + 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+const REF_FORMAT_TEXT = '须为“制单日期 YYYYMMDD + 4 位当天序号（从 0001 起） + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
 
-// Ref 与 Batch #（v3.2.32）：Ref 是新写法时 Batch # 为 4 位、必须与 Ref 里的号相同，制单日期取 Ref 里的日期；
-//   Ref 是旧写法（8 位日期）时 Batch # 为 6 位。Batch # 不足位数的补前导零（Excel 把文本转成数值后会丢前导零）。
-//   返回 { batchDate, batchNo, ref }，有问题时返回 null。
+// Ref 与 Batch #（v3.2.33）：Ref 是新写法时，制单日期与当天序号都取自 Ref，Batch # 列只做核对——须等于 Ref 的后 6 位，
+//   v3.2.32 导出的文件里是 Ref 里的 4 位序号，也认；Ref 是旧写法（8 位日期）时序号只在 Batch # 列，为 6 位流水。
+//   Batch # 不足位数的补前导零（Excel 把文本转成数值后会丢前导零）。
+//   返回 { batchDate, batchNo, ref }（batchNo 为序号），有问题时返回 null。
 function readBatchAndRef(batchCell, refCell, problems) {
   const batchText = readPlainCell(batchCell, LINK_HEADERS[8], problems);
   const refText = readPlainCell(refCell, LINK_HEADERS[12], problems);
@@ -605,21 +607,25 @@ function readBatchAndRef(batchCell, refCell, problems) {
   if (refText !== null && !parsedRef) problems.push(`${LINK_HEADERS[12]} ${REF_FORMAT_TEXT}`);
   if (batchText === null) return null;
   if (!parsedRef) {
-    // Ref 认不出时不知道是哪种写法，只按宽的口径（最多 6 位数字）查 Batch #。
-    if (!normalizeBatchNumber(batchText, batchDigitsFor({ legacy: true }))) problems.push(`${LINK_HEADERS[8]} 须为 4 位数字（v3.2.32 之前制单的为 6 位）`);
+    // Ref 认不出时没有可核对的，只查 Batch # 是不是最多 6 位的数字。
+    if (!/^\d{1,6}$/.test(batchText.trim())) problems.push(`${LINK_HEADERS[8]} 须为 6 位数字`);
     return null;
   }
-  const digits = batchDigitsFor(parsedRef);
-  const batchNo = normalizeBatchNumber(batchText, digits);
-  if (!batchNo) {
-    problems.push(`${LINK_HEADERS[8]} 须为 ${digits} 位数字${parsedRef.legacy ? '（Ref 是 8 位日期的旧数据）' : ''}`);
+  if (parsedRef.legacy) {
+    const legacyBatchNo = normalizeBatchNumber(batchText, LEGACY_BATCH_NUMBER_DIGITS);
+    if (!legacyBatchNo) {
+      problems.push(`${LINK_HEADERS[8]} 须为 ${LEGACY_BATCH_NUMBER_DIGITS} 位数字（Ref 是 8 位日期的旧数据）`);
+      return null;
+    }
+    return { batchDate: parsedRef.batchDate, batchNo: legacyBatchNo, ref: parsedRef.ref };
+  }
+  if (!batchCellMatchesRef(batchText, parsedRef)) {
+    // 不超过 4 位的多半是 v3.2.32 导出的文件，只改了 Ref 或只改了 Batch #。
+    const hint = /^\d{1,4}$/.test(batchText.trim()) ? '（v3.2.32 导出的文件里 Batch # 是当天序号，改序号时 Batch # 与 Ref 要一起改）' : '';
+    problems.push(`${LINK_HEADERS[8]} ${batchText || '（空）'} 与 Ref ${parsedRef.ref} 的后 6 位 ${parsedRef.fileSuffix} 不一致${hint}`);
     return null;
   }
-  if (!parsedRef.legacy && batchNo !== parsedRef.batchNo) {
-    problems.push(`${LINK_HEADERS[8]} ${batchNo} 与 Ref ${parsedRef.ref} 里的 ${parsedRef.batchNo} 不一致`);
-    return null;
-  }
-  return { batchDate: parsedRef.batchDate, batchNo, ref: parsedRef.ref };
+  return { batchDate: parsedRef.batchDate, batchNo: parsedRef.batchNo, ref: parsedRef.ref };
 }
 
 function extraColumnProblem(extraColumn) {
@@ -692,7 +698,7 @@ async function parseRawFile(filePath, { fileName = path.basename(filePath) } = {
 async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = {}) {
   const errors = createRowErrors();
   const rows = [];
-  // 文件内按（制单日期, Batch #）查重，即同一个 payment_id 不能出现两次。
+  // 文件内按（制单日期, 当天序号）查重，即同一个 payment_id 不能出现两次。Batch # 同一个文件的行都相同，不查。
   const keyRows = new Map();
   const failed = await readTable(filePath, {
     fileName,
@@ -726,7 +732,7 @@ async function parseLinkFile(filePath, { fileName = path.basename(filePath) } = 
       if (keyed) {
         const paymentId = `${keyed.batchDate}-${keyed.batchNo}`;
         const seen = keyRows.get(paymentId);
-        if (seen) problems.push(`制单日期与 ${LINK_HEADERS[8]}（payment_id ${paymentId}）与第 ${seen} 行重复`);
+        if (seen) problems.push(`这一行的 payment_id ${paymentId} 与第 ${seen} 行重复`);
         else keyRows.set(paymentId, rowNumber);
       }
       if (problems.length) {

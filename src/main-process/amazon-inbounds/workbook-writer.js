@@ -15,6 +15,7 @@ const {
 const {
   buildPaymentId,
   canonicalDecimal,
+  displayBatchNumber,
   formatApprovedOnText,
   isoToExcelSerial,
   numberToDecimalText,
@@ -114,7 +115,7 @@ function sequenceCell(seqText, label) {
   return /^(0|[1-9]\d{0,14})$/.test(seqText) ? Number(seqText) : textCell(seqText, label);
 }
 
-// Ref：v3.2.32 起是“日期 + Batch # + - + 6 位数字”，写成文本；之前制单的行是 8 位日期，照旧写数值（与当时导出的文件一致），
+// Ref：v3.2.32 起是“日期 + 当天序号 + - + 6 位数字”，写成文本；之前制单的行是 8 位日期，照旧写数值（与当时导出的文件一致），
 //   写成数值会丢掉前导零的（如 02010910）写成文本，读回来还是原样。
 function refCell(ref) {
   return /^[1-9]\d{7}$/.test(ref) ? Number(ref) : ref;
@@ -127,7 +128,7 @@ function styleRow(row, font, alignment) {
   });
 }
 
-// 结果表：payment_id = 制单日期-Batch #，amount 为数值（模板未设数字格式）。
+// 结果表：payment_id = 制单日期-当天序号，amount 为数值（模板未设数字格式）。
 async function buildResultWorkbook(linkRows) {
   const { workbook, sheet } = createSheet(RESULT_WIDTHS);
   styleRow(sheet.addRow([...RESULT_HEADERS]), RESULT_HEADER_FONT, {});
@@ -175,7 +176,7 @@ async function buildLinkWorkbook(linkRows, { maxContentUnits } = {}) {
       numericCell(row.payableInr, `${where} ${LINK_HEADERS[5]} `),
       textAt(6, row.approvedBy),
       approvedOnSerial === null ? row.approvedOn : approvedOnSerial,
-      row.batchNo,
+      displayBatchNumber(row),
       numericCell(row.fxRate, `${where} FX Rate `),
       usdMatchesFormula ? { formula: `ROUND(F${rowNumber}/J${rowNumber},2)`, result: usdValue } : usdValue,
       row.sellerId === row.amazonSellerId ? { formula: `C${rowNumber}`, result: sellerId } : sellerId,
