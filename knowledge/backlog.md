@@ -20,6 +20,13 @@
 
 ## 未实施
 
+### B332（P1 · 未做）线下调拨单制作未用真实账单试传中台，也未在 Windows 上实测（资金红线 · 须人工复核）
+
+- **来源**：`feat/offline-allocation`（spec `changes/v3.2.33/feat/offline-allocation/spec.md` 第 8、9 节）：自动测试与界面实测均用虚构账单，在 Mac 上跑。原登记为 B327，合入 release/v3.2.33 时与 `feat/table-file-processing` 撞号改为 B332
+- **影响**：中台的必填列、枚举值与日期写法没有依据可查，导出的文件可能被拒收；收付方向、同一笔划转出现在两份账单里、跨币种两侧金额这三处由用户的映射与过滤决定，软件不判断
+- **关闭条件**：用一份真实或脱敏账单建模板并生成调拨单，逐行核对付款、收款两侧的账户、金额、币种后试传中台成功；Windows 打包版走一遍导入、导出与数据管理
+- **目标版本**：v3.2.33 发布前（原定合入 release 之前；用户 2026-12-20 要求先合入本地 `release/v3.2.33`，核对仍未做）
+
 ### B331（P2 · 待核验）Amazon Inbounds单 Batch # 改为文件后六位后的资金口径待人工复核
 
 - **来源**：v3.2.33 `feat/amazon-inbounds-batch-file-suffix`，[spec](../changes/v3.2.33/feat/amazon-inbounds-batch-file-suffix/spec.md) §7。原登记为 B326，合入 release/v3.2.33 时与 `feat/table-file-processing` 撞号改为 B331

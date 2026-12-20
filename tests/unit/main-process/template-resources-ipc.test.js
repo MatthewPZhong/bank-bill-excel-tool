@@ -157,7 +157,8 @@ test('列表与详情由同一个应用目录服务返回', async (t) => {
   assert.equal(listed.status, 'success');
   // v3.2.30：恢复「业务OP账单」（业务OP校验的导入结构参考），37 → 38。
   // v3.2.32：平盘 9 个旧专用模板换成重做用的 10 个新模板，38 → 39。
-  assert.equal(listed.resources.length, 39);
+  // v3.2.33：新增线下调拨单，39 → 40。
+  assert.equal(listed.resources.length, 40);
   assert.equal(listed.resources[0].current.appVersion, '9.9.9');
   const detail = await handlers.get('template-resources:get')({}, 'gateway-recon');
   assert.equal(detail.resource.id, 'gateway-recon');

@@ -38,7 +38,7 @@
       ui: { createOverlay, createAlertDialog, createConfirmDialog, escapeHtml, pushAlert }
     });
 
-    const { looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog } = global.ConfigurationDialogs.createConfigurationDialogs({
+    const { createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog, titleTipsHtml, bindFloatingTips, parseLogicValueFeatureCandidate, describeLogicValueCandidate, renderFeatureFilterOptions, findFeatureFilterById, describeTemplateDateFormat, templateDateFormatRowTips, rowFilterFieldCompareHint, looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog } = global.ConfigurationDialogs.createConfigurationDialogs({
       services: configurationServices, api: configurationApi, modalBridge,
       ui: { createOverlay, escapeHtml, createAlertDialog, createConfirmDialog, pushAlert, setStatus, applyStatementResult, applyManualBalancePromptStatus, createFeedbackScope, openBalanceManagement },
       constants: { BALANCE_DISABLED_OPTION, BALANCE_CALCULATED_OPTION, MERCHANT_ID_SELF_INPUT_OPTION, MERCHANT_ID_CURRENCY_ONLY_OPTION, ADVANCED_MAPPING_FIELDS, CONCAT_FIELDS_MAPPING_FIELD, FEATURE_FILTER_MAPPING_FIELD, LOGIC_VALUE_MAPPING_FIELD, AMOUNT_SPLIT_BY_FIELD_MAPPING_FIELD, AMOUNT_SPLIT_BY_FIELD_ENABLED_OPTION }
@@ -1756,6 +1756,11 @@
       renderTemplateTableRows,
       createTemplateManagerDialog,
       createMappingDialog,
+      // 线下调拨单制作的映射关系管理复用的子弹窗与小工具
+      createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog,
+      titleTipsHtml, bindFloatingTips, parseLogicValueFeatureCandidate, describeLogicValueCandidate,
+      renderFeatureFilterOptions, findFeatureFilterById, describeTemplateDateFormat,
+      templateDateFormatRowTips, rowFilterFieldCompareHint,
       createAccountMappingDialog,
       createAccountMappingMigrationDialog,
       // v3.2.15：渠道账户映射冲突弹窗（网银账单模块激活与账户映射内打开）

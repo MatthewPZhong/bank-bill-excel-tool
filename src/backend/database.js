@@ -5,6 +5,7 @@ const {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
   ensureTableFileProcessingSupport,
+  ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,
   ensureBankAccountSnapshotSupport,
   ensureAccountMappingCurrencySupport,
@@ -111,6 +112,7 @@ const templateResourceRepository = require('./database/template-resource-reposit
 const bankAccountRepository = require('./database/bank-account-repository');
 const automationBindingRepository = require('./database/automation-binding-repository');
 const amazonInboundsRepository = require('./database/amazon-inbounds-repository');
+const { createOfflineAllocationStore } = require('./database/offline-allocation-repository');
 const { createBizOpCheckRepository } = require('./database/biz-op-check-repository');
 const { createTableFileProcessingRepository } = require('./database/table-file-processing-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
@@ -511,6 +513,8 @@ class AppDatabase {
       this.ensureBizOpCheckSupport();
       // v3.2.33：表格文件数据处理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureTableFileProcessingSupport();
+      // v3.2.33：线下调拨单制作的模板、原始账单目录与调拨单行（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensureOfflineAllocationSupport();
     }, { onRecord: onStartupPhase });
 
     const finishVacuumPhase = startStartupPhase('database-vacuum', onStartupPhase);
@@ -1856,6 +1860,14 @@ class AppDatabase {
 
   ensureBizOpCheckSupport() {
     return ensureBizOpCheckSupport(this.db);
+  }
+
+  ensureOfflineAllocationSupport() {
+    return ensureOfflineAllocationSupport(this.db);
+  }
+
+  getOfflineAllocationStore() {
+    return createOfflineAllocationStore(() => this.db);
   }
 
   // v3.2.30：业务OP校验目录表仓储（数据与结果文件在 run-data/biz-op-check/，见 biz-op-check-repository.js）

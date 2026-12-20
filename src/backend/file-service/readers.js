@@ -2957,6 +2957,24 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates, { de
   return (r, c) => literals.get(`${r}:${c}`);
 }
 
+// v3.2.33 线下调拨单：计算结果是错误值的公式单元格（=1/0 → #DIV/0!）。这类格统一记为 { unknownFormula }、读成空值，与「公式没有
+//   计算结果」分不开；另附 { formulaError: 错误文本 }，原有标记不变，其他调用方不看这一项。
+function markFormulaErrorCells(sheet, specials) {
+  const visit = (r, c, cell) => {
+    if (cell && cell.t === 'e' && (cell.f || cell.F)) specials.addCellFacts(r, c, { formulaError: String(cell.w || `#ERROR(${cell.v})`) });
+  };
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet['!data']) ? sheet['!data'] : null);
+  if (denseRows) {
+    denseRows.forEach((row, r) => { if (Array.isArray(row)) row.forEach((cell, c) => visit(r, c, cell)); });
+    return;
+  }
+  Object.keys(sheet).forEach((address) => {
+    if (address[0] === '!') return;
+    const { r, c } = XLSX.utils.decode_cell(address);
+    visit(r, c, sheet[address]);
+  });
+}
+
 // v3.2.24 余额校验：与有效范围相交的合并区域（物理坐标）。只保留区域，不为区域内每一格建标记（未映射的大片合并区域
 //   不占内存）；被覆盖、不是首格的单元格在读取库里读成空白，Excel 显示的却是首格的值，余额账单只对实际取值的源单元格
 //   按区域判断（file-service.js 的 collectBalanceStatementUnreadableFields）。
@@ -4337,6 +4355,7 @@ function readWorkbookRowsUnchecked(filePath, {
       //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
       markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells, { strictEncoding: true });
     }
+    if (specialCells && markTextSource) markFormulaErrorCells(sheet, specialCells);
     // 文本容器里只有 SpreadsheetML 2003 等数值为原生值的格式核对数字格式（网页表格、分隔符文本的数值由读取库从文本推断，按原文核对）
     if (specialCells && markTextSource && (container !== 'text' || !textContainerValuesInferred(filePath, odsContent))) {
       markNumberDisplayTextCells(sheet, specialCells);

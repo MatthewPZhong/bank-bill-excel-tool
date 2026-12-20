@@ -24,6 +24,7 @@ const TARGET_STATUS_IDS = [
   'amazonInboundsStatusBox',
   'bizOpCheckStatusBox',
   'tableFileProcessingStatusBox',
+  'offlineAllocationStatusBox',
   'bankStatementStatusBox',
   'preFundReconciliationStatusBox',
   'reconIdFixStatusBox',
@@ -32,6 +33,7 @@ const TARGET_STATUS_IDS = [
 
 const ALIGNED_CONTROL_IDS = [
   'templateSelect',
+  'offlineAllocationModeSelect',
   'preFundReconciliationScenarioSelect',
   'reconIdFixBillCategorySelect',
   'reconIdFixScenarioSelect',
@@ -50,7 +52,7 @@ function elementSourceById(id) {
 test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
   // v3.2.20：业务OP / Pending / 收单 / BU 回填四个面板下线，对应状态框与业务OP BU 下拉随之移除。
   // v3.2.26：新增 Amazon Inbounds单管理面板，状态框 9 → 10、目标状态框 8 → 9。
-  // v3.2.30：新增业务OP校验面板；v3.2.33：新增表格文件数据处理面板。个数以 TARGET_STATUS_IDS 为准。
+  // v3.2.30：新增业务OP校验面板；v3.2.33：新增表格文件数据处理、线下调拨单制作两个面板。个数以 TARGET_STATUS_IDS 为准。
   test('静态状态框只保留文字，目标状态框共享内容层', () => {
     assert.equal((html.match(/class="status-box-content"/g) || []).length, TARGET_STATUS_IDS.length);
     assert.equal((html.match(/class="[^"]*status-box(?:\s[^"]*)?"/g) || []).length, TARGET_STATUS_IDS.length + 1);
@@ -170,7 +172,7 @@ test.describe('v3.1.13 主页面状态框与垂直对齐契约', () => {
     assert.match(geometryVerifier, /const SCALE_FACTORS = \[1, 1\.25, 1\.5\]/);
     assert.match(geometryVerifier, /Emulation\.setDeviceMetricsOverride/);
     assert.match(geometryVerifier, /device scale factor: expected \$\{expectedScaleFactor\}, got \$\{window\.devicePixelRatio\}/);
-    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*bizOpCheckStatusBox[\s\S]*tableFileProcessingStatusBox[\s\S]*positionReconciliationStatusBox/);
+    assert.match(geometryVerifier, /statusTargets = \[[\s\S]*duplicateInboundMatchStatusBox[\s\S]*vccFinancialOpStatusBox[\s\S]*amazonInboundsStatusBox[\s\S]*bizOpCheckStatusBox[\s\S]*tableFileProcessingStatusBox[\s\S]*offlineAllocationStatusBox[\s\S]*positionReconciliationStatusBox/);
     assert.doesNotMatch(geometryVerifier, /pendingStatusBox|bizOpReconStatusBox|bankBuReconStatusBox|acquiringBillCurrencyStatusBox|bizOpReconBuSelect/);
     assert.match(geometryVerifier, /box\.querySelector\('svg'\)/);
     assert.match(geometryVerifier, /unexpected status SVG/);

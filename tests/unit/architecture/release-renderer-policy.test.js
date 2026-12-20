@@ -37,7 +37,8 @@ test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和�
   // v3.2.26：新增「设置 → 通用设置」的 renderer-dialog-general-settings（27 → 28）。
   // v3.2.30：新增「业务OP校验」的 renderer-biz-op-check（28 → 29）。
   // v3.2.33：新增「表格文件数据处理」的 renderer-table-file-processing（29 → 30）。
-  assert.equal(all.length, 30);
+  // v3.2.33：新增「线下调拨单制作」的控制器 renderer-offline-allocation 与弹窗 renderer-dialog-offline-allocation（30 → 32）。
+  assert.equal(all.length, 32);
   // v3.2.20：四个对账模块下线，其 5 个 Renderer 子边界退役（保留登记，不再参与常规规则）。
   assert.deepEqual(all.filter(b => b.state === 'retired').map(b => b.id).sort(), ['renderer-acquiring', 'renderer-bank-bu',
     'renderer-biz-op-legacy', 'renderer-biz-op-v327', 'renderer-pending']);
@@ -47,8 +48,8 @@ test('已集成 Renderer 登记由真实 factory、消费者、生产脚本和�
   const result = evaluateRules(scan(root, config), config, JSON.parse(fs.readFileSync(path.join(root, 'architecture/legacy-allowlist.json'))), { root });
   clean(result);
   // v3.2.30：renderer-biz-op-check 激活（23 → 24）。
-  // v3.2.33：renderer-table-file-processing 激活（24 → 25）。
-  assert.equal(result.activeBoundaries.length, 25);
+  // v3.2.33：renderer-table-file-processing 激活（24 → 25）；线下调拨单制作的两个边界激活（25 → 27）。
+  assert.equal(result.activeBoundaries.length, 27);
   assert.deepEqual(result.partialBoundaries, []);
 });
 

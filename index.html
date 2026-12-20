@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="./src/styles-amazon-inbounds.css" />
     <link rel="stylesheet" href="./src/styles-biz-op-check.css" />
     <link rel="stylesheet" href="./src/styles-table-file-processing.css" />
+    <link rel="stylesheet" href="./src/styles-offline-allocation.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode-settings.css" />
   </head>
@@ -258,6 +259,48 @@
               </div>
               <div class="cell right">
                 <button id="amazonInboundsDataManagerBtn" class="secondary-btn" type="button">数据管理</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 线下调拨单制作（布局同网银账单生成：导入文件 / 模式 / 导出文件、数据管理；导入模板 / 模板管理、账户映射 / 状态）。 -->
+          <section id="offlineAllocationModulePanel" class="control-board module-panel offline-allocation-board" hidden>
+            <div class="control-row">
+              <div class="cell left">
+                <button id="offlineAllocationImportBtn" class="primary-btn" type="button">导入文件</button>
+              </div>
+              <div class="cell center">
+                <label class="select-label main-panel-select-label" for="offlineAllocationModeSelect">模式</label>
+                <div class="select-shell">
+                  <select id="offlineAllocationModeSelect" class="template-select main-panel-select-control">
+                    <option value="create-allocation">制作线下调拨单</option>
+                  </select>
+                </div>
+              </div>
+              <div class="cell right">
+                <div class="export-actions">
+                  <button id="offlineAllocationExportBtn" class="primary-btn" type="button" disabled>导出文件</button>
+                  <button id="offlineAllocationDataManagerBtn" class="secondary-btn export-balance-btn" type="button">数据管理</button>
+                </div>
+              </div>
+            </div>
+            <div class="control-row">
+              <div class="cell left">
+                <button id="offlineAllocationImportTemplateBtn" class="secondary-btn" type="button">导入模板</button>
+              </div>
+              <div class="cell center">
+                <label class="select-label" aria-hidden="true" style="visibility:hidden;">模式</label>
+                <div class="button-stack" style="flex:1; max-width:260px; gap:12px; flex-wrap:nowrap;">
+                  <button id="offlineAllocationManageTemplateBtn" class="secondary-btn" type="button" style="flex:1; min-width:0;">模板管理</button>
+                  <button id="offlineAllocationAccountMappingBtn" class="secondary-btn" type="button" style="flex:1; min-width:0;">账户映射</button>
+                </div>
+              </div>
+              <div class="cell right">
+                <div id="offlineAllocationStatusBox" class="status-box">
+                  <span class="status-box-content">
+                    <span class="status-box-text">欢迎使用小助手</span>
+                  </span>
+                </div>
               </div>
             </div>
           </section>
@@ -619,6 +662,8 @@
     <script src="./src/renderer-amazon-inbounds.js"></script>
     <script src="./src/renderer-biz-op-check.js"></script>
     <script src="./src/renderer-table-file-processing.js"></script>
+    <script src="./src/renderer/dialogs/offline-allocation.js"></script>
+    <script src="./src/renderer-offline-allocation.js"></script>
     <script src="./src/renderer.js"></script>
   </body>
 </html>

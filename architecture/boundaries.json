@@ -4726,6 +4726,213 @@
       },
       "deprecatedEntrypoints": [],
       "directory": null
+    },
+    {
+      "id": "renderer-dialog-offline-allocation",
+      "governance": "G3",
+      "owner": "feat/offline-allocation",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer/dialogs/offline-allocation.js"
+      ],
+      "allowedLocal": [
+        "src/renderer/dialogs/offline-allocation.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer/dialogs/offline-allocation.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__offlineAllocationDialogs"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer/dialogs/offline-allocation.js",
+          "exportsGlobal": [
+            "__offlineAllocationDialogs"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer/dialogs/offline-allocation.js",
+        "name": "createOfflineAllocationDialogs",
+        "parameters": [
+          "api",
+          "modalBridge",
+          "ui",
+          "kit"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "commitImport",
+          "commitTemplateFileImport",
+          "commitTemplateImport",
+          "commitTemplateUpdate",
+          "deleteSourceFile",
+          "deleteTemplate",
+          "discardImport",
+          "discardTemplateImport",
+          "exportData",
+          "exportResult",
+          "exportTemplateFile",
+          "getState",
+          "listRows",
+          "listSourceFiles",
+          "listTemplates",
+          "prepareImport",
+          "prepareTemplateFileImport",
+          "prepareTemplateImport",
+          "prepareTemplateUpdate",
+          "previewSourceFile",
+          "renameTemplate",
+          "saveAccountMappings",
+          "saveFeatureFilters",
+          "saveMappings",
+          "saveSourceFile"
+        ],
+        "modalBridge": [
+          "closeModal",
+          "host.closeOwner",
+          "host.closeTop",
+          "host.dispose",
+          "host.getHandle",
+          "host.getTop",
+          "host.openRoot",
+          "host.push",
+          "host.replace",
+          "openModal",
+          "pushModal",
+          "registerModal",
+          "replaceModal",
+          "returnToModal"
+        ],
+        "ui": [
+          "bindFloatingTips",
+          "createDateFormatDialog",
+          "createFeatureFilterManagerDialog",
+          "createLogicValueDialog",
+          "createRowFilterRulesDialog",
+          "describeLogicValueCandidate",
+          "describeTemplateDateFormat",
+          "findFeatureFilterById",
+          "parseLogicValueFeatureCandidate",
+          "renderFeatureFilterOptions",
+          "rowFilterFieldCompareHint",
+          "templateDateFormatRowTips",
+          "titleTipsHtml"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
+    },
+    {
+      "id": "renderer-offline-allocation",
+      "governance": "G3",
+      "owner": "feat/offline-allocation",
+      "state": "active",
+      "rules": [
+        "ARCH-RENDERER-SCOPE"
+      ],
+      "entrypoints": [
+        "src/renderer-offline-allocation.js"
+      ],
+      "allowedLocal": [
+        "src/renderer-offline-allocation.js"
+      ],
+      "allowedExternal": [],
+      "requiredConsumers": [
+        {
+          "from": "src/renderer.js",
+          "to": "src/renderer-offline-allocation.js",
+          "kind": "classic-global",
+          "importedNames": [
+            "__offlineAllocationController"
+          ]
+        }
+      ],
+      "activationEvidence": [
+        "scripts/test-renderer-lifecycle.js"
+      ],
+      "protectedScopes": [],
+      "restrictedApis": [],
+      "allowedSites": [],
+      "compositionEntrypoints": [],
+      "globals": [
+        {
+          "path": "src/renderer-offline-allocation.js",
+          "exportsGlobal": [
+            "__offlineAllocationController"
+          ],
+          "consumesGlobals": []
+        }
+      ],
+      "factory": {
+        "path": "src/renderer-offline-allocation.js",
+        "name": "createOfflineAllocationController",
+        "parameters": [
+          "api",
+          "panel",
+          "modalHost",
+          "createDialogs"
+        ]
+      },
+      "allowedApiFields": {
+        "api": [
+          "commitImport",
+          "commitTemplateFileImport",
+          "commitTemplateImport",
+          "commitTemplateUpdate",
+          "deleteSourceFile",
+          "deleteTemplate",
+          "discardImport",
+          "discardTemplateImport",
+          "exportData",
+          "exportResult",
+          "exportTemplateFile",
+          "getState",
+          "listRows",
+          "listSourceFiles",
+          "listTemplates",
+          "prepareImport",
+          "prepareTemplateFileImport",
+          "prepareTemplateImport",
+          "prepareTemplateUpdate",
+          "previewSourceFile",
+          "renameTemplate",
+          "saveAccountMappings",
+          "saveFeatureFilters",
+          "saveMappings",
+          "saveSourceFile"
+        ],
+        "modalHost": [
+          "closeOwner",
+          "closeTop",
+          "dispose",
+          "getHandle",
+          "getTop",
+          "openRoot",
+          "push",
+          "replace"
+        ]
+      },
+      "deprecatedEntrypoints": [],
+      "directory": null
     }
   ],
   "generatedModules": [
