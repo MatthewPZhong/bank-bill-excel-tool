@@ -65,6 +65,8 @@ const OUTSIDE_DATE_CODE = 'outside-date';
 const CROSS_DATE_DUPLICATE_CODE = 'cross-date-duplicate';
 const REDATED_CODE = 'lineage-redated';
 const RENUMBERED_CODE = 'lineage-renumbered';
+// 先加、后删：先删的话，替换范围里只有一行时文件会变成空表，导入不了。
+const REPLACE_ONE_ROW_HINT = '如果是删掉一笔、另加一笔新的，也请分两次导入：先保留原来的行、加上新的一行（用没用过的序号）导入一次，再删掉原来那一行导入一次';
 const DATE_CHANGED_CODE = 'date-changed';
 const PENDING_OVER_CAPACITY_CODE = 'pending-over-capacity';
 const INVALID_DATE_MESSAGE = '所选日期无效，请重新选择';
@@ -966,8 +968,8 @@ function createAmazonInboundsService({
         [
           ...diff.redatedLines.slice(0, 50),
           ...(diff.redated.length > 50 ? [`等 ${diff.redated.length} 行`] : []),
-          '请分两次导入：先只改 Ref 里的日期导入一次，再改业务列导入一次。若确实是删掉一笔、另加一笔新的，也请分两次导入（先删、后加），'
-            + '否则删掉那一笔的原始行之后重新制单会再编一个号'
+          '请分两次导入：先只改 Ref 里的日期导入一次，再改业务列导入一次',
+          REPLACE_ONE_ROW_HINT
         ],
         REDATED_CODE
       );
@@ -979,7 +981,9 @@ function createAmazonInboundsService({
           ...diff.renumberedLines.slice(0, 50),
           ...(diff.renumbered.length > 50 ? [`等 ${diff.renumbered.length} 行`] : []),
           '如果误改了当天序号（Ref 里日期后面的 4 位；v3.2.32 之前制单的是 Batch #），请改回原来的序号再导入。确实要改序号的，请分两次导入：先只改序号，再改业务列',
-          '如果是删掉一笔、另加一笔新的，也请分两次导入：先删，后加'
+          ...(diff.renumbered.some(({ origin }) => origin && !origin.owners.length)
+            ? ['要把之前从关联表删掉的行加回来又改业务列的，也请分两次导入：先按删掉前的内容加回来，再改业务列'] : []),
+          REPLACE_ONE_ROW_HINT
         ],
         RENUMBERED_CODE
       );

@@ -230,12 +230,17 @@ test('已脱离的原始行按它留过痕的每一份写法认回，不只最�
     link('0003', { statementNumber: 'ST-a', payableInr: '800', usd: '10' })
   ], sources, writings);
   assert.deepEqual(both.conflicts, [{ kind: 'detached', batchNos: [paymentKey('0002'), paymentKey('0003')], sourceBatchNos: [], withDetached: true }]);
-  // 哪一份写法都对不上时，同一个 当天序号 下改了业务列仍按更正处理，保留现在那一笔的来源。
-  const corrected = diffLinkRows(current, [link('0001', { statementNumber: 'ST-x' }), link('0002', { statementNumber: 'ST-a', payableInr: '700', usd: '8.75' })], sources, writings);
-  assert.deepEqual(corrected.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '0002', 12, 5, 3]]);
-  // 别的原始行的留痕不算在它头上。
+  // 哪一份写法都对不上时，同一个当天序号下改了业务列按更正处理，保留现在那一笔的来源……
+  const at0002 = (key) => diffLinkRows(current, [link('0001', { statementNumber: 'ST-x' }), link('0002', { statementNumber: `ST-${key}`, payableInr: '700', usd: '8.75' })], sources, writings);
+  for (const key of ['b', 'fixed']) {
+    const corrected = at0002(key);
+    assert.deepEqual([corrected.renumbered, corrected.modified.map((item) => [item.id, ...lineage(item.after)])], [[], [[2, '0002', 12, 5, 3]]], key);
+  }
+  // ……但标识列指着 A 的不算更正：把 B 的来源给它，之后重新制单 B 导出的就是 A 的内容（v3.2.33 起拒绝）。
+  assert.deepEqual(at0002('a').renumbered.map((item) => item.lost), [[paymentKey('0002')]]);
+  // 别的原始行的留痕不算在它头上：900 这一版对不上 A 的写法，不挂到 A 上。
   const others = diffLinkRows(current, incoming, sources, writings.map((writing) => ({ ...writing, rawRowId: 99 })));
-  assert.deepEqual(others.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '0002', 12, 5, 3]]);
+  assert.deepEqual([others.modified.map((item) => item.after.rawRowId), others.renumbered.length], [[null], 1]);
 });
 
 test('还挂在关联表上的原始行也按留过痕的写法认：它换了号之后，旧号上导回它更正前的写法，来源跟着内容走', () => {
@@ -266,7 +271,7 @@ test('还挂在关联表上的原始行也按留过痕的写法认：它换了�
 
   // 没有来源的手工行不带留痕；留痕也只算在自己的原始行头上。
   const unrelated = diffLinkRows(current, [kept, old('0002')], [], writings.map((writing) => ({ ...writing, rawRowId: 99 })));
-  assert.deepEqual(unrelated.modified.map((item) => [item.id, ...lineage(item.after)]), [[2, '0002', 12, 5, 3]]);
+  assert.deepEqual([unrelated.modified.map((item) => item.after.rawRowId), unrelated.renumbered.map((item) => item.lost)], [[null], [[paymentKey('0003')]]]);
 });
 
 test('把另一笔的内容挪到这一行、这一行更正前的内容放到另一行：两行的来源都跟着内容走，没有哪一笔丢了来源', () => {
@@ -278,7 +283,7 @@ test('把另一笔的内容挪到这一行、这一行更正前的内容放到�
   assert.deepEqual(diff.modified.map((item) => [item.id, ...lineage(item.after)]), [[1, '0001', 12, 5, 2], [2, '0002', 11, 5, 2]]);
 });
 
-const manual = (id, batchNo, key) => ({ id, rawRowId: null, rawFileId: null, runId: null, ...link(batchNo, { statementNumber: `ST-${key}` }) });
+const manual = (id, batchNo, key, overrides = {}) => ({ id, rawRowId: null, rawFileId: null, runId: null, ...link(batchNo, { statementNumber: `ST-${key}`, ...overrides }) });
 
 test('手工行挪到另一笔的 当天序号 上：它仍然没有来源，不接手原来占着这个号的那一笔的来源', () => {
   // 0001 由原始行 11 生成，0002 是手工行。删掉前者，把手工行改成 0001。
@@ -567,7 +572,11 @@ test('改了当天序号又改了业务列：认不出原来那一笔时整份�
   const both = diffLinkRows(current, [a, { rowNumber: 3, ...link('0020', { statementNumber: 'ST-b', ...amended }) }, c]);
   assert.deepEqual([both.conflicts, both.redated], [[], []]);
   assert.deepEqual(renumberedOf(both), [[paymentKey('0020'), [paymentKey('0002')]]]);
-  assert.match(both.renumberedLines[0], /^第 3 行 payment_id 20261210-0020 认不出是现有关联表里的哪一行，.*原来的 payment_id 20261210-0002 在文件里找不到对应的行$/);
+  assert.equal(both.renumberedLines[0], '第 3 行 payment_id 20261210-0020 的 Amazon SellerID、StatementNumber、ShipmentNumber 与现有关联表的 payment_id 20261210-0002 相同，其他业务列却不同，无法确定是不是那一笔');
+  // 标识列也改过：看不出是哪一笔，仍按同一天同一文件有来源丢了拒绝。
+  const unknown = diffLinkRows(current, [a, { rowNumber: 3, ...link('0020', { statementNumber: 'ST-x', ...amended }) }, c]);
+  assert.deepEqual(renumberedOf(unknown), [[paymentKey('0020'), [paymentKey('0002')]]]);
+  assert.match(unknown.renumberedLines[0], /^第 3 行 payment_id 20261210-0020 认不出是现有关联表里的哪一行，.*原来的 payment_id 20261210-0002 在文件里找不到对应的行$/);
 
   const numberOnly = diffLinkRows(current, [a, link('0020', { statementNumber: 'ST-b' }), c]);
   assert.deepEqual([numberOnly.renumbered, numberOnly.added.map((row) => row.rawRowId)], [[], [12]]);
@@ -610,6 +619,180 @@ test('删掉一笔、另加一笔：同一天同一文件的拒绝，另一个�
   assert.deepEqual(diffLinkRows(current, [a, b, added()]).renumbered, []);
 });
 
+// 几行的号码互相换过、业务列又都改过：每一行的号码上都还有原来的行，按号码兜底会把来源错挂给别的付款（提交后 Codex 审查 P1）。
+//   卖家 ID、StatementNumber、ShipmentNumber 指着另一条没被认走的来源时整份拒绝，提示里说明它对应哪一个 payment_id。
+const fixer = { approvedBy: 'Fixer' };
+
+test('号码互换或顺次挪动、业务列又都改过：标识列指着另一行，整份拒绝，不按号码沿用别的行的来源', () => {
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12), owned(3, '0003', 'c', 13)];
+  const key = (batchNo, name, overrides = fixer) => link(batchNo, { statementNumber: `ST-${name}`, ...overrides });
+
+  const swapped = diffLinkRows(current, [{ rowNumber: 2, ...key('0001', 'b') }, { rowNumber: 3, ...key('0002', 'a') }, key('0003', 'c', {})]);
+  assert.deepEqual([swapped.added, swapped.removed, swapped.conflicts, swapped.redated], [[], [], [], []]);
+  assert.deepEqual(renumberedOf(swapped), [[paymentKey('0001'), [paymentKey('0002')]], [paymentKey('0002'), [paymentKey('0001')]]]);
+  assert.equal(swapped.renumberedLines[0], '第 2 行 payment_id 20261210-0001 的 Amazon SellerID、StatementNumber、ShipmentNumber 与现有关联表的 payment_id 20261210-0002 相同，其他业务列却不同，无法确定是不是那一笔');
+
+  // 删掉首行，其余顺次重新排号，再批量改审批人。
+  const shifted = diffLinkRows(current, [key('0001', 'b'), key('0002', 'c')]);
+  assert.deepEqual(renumberedOf(shifted), [[paymentKey('0001'), [paymentKey('0002')]], [paymentKey('0002'), [paymentKey('0003')]]]);
+  // 占了被删那一行的号。
+  const occupied = diffLinkRows(current, [key('0001', 'a', {}), key('0003', 'b', amended)]);
+  assert.deepEqual(renumberedOf(occupied), [[paymentKey('0003'), [paymentKey('0002')]]]);
+  // 占了手工行的号。
+  const overManual = diffLinkRows([owned(1, '0001', 'a', 11), manual(2, '0002', 'm')], [key('0002', 'a')]);
+  assert.deepEqual(renumberedOf(overManual), [[paymentKey('0002'), [paymentKey('0001')]]]);
+});
+
+test('日期与序号一起改、业务列也改过：不限同一天、同一文件，同样整份拒绝', () => {
+  const DAY2 = '20261211';
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12), owned(3, '0001', 'c', 13, { batchDate: DAY2, fileName: 'PS-200002.csv', ref: `${DAY2}0001-200002` })];
+  const keep = [link('0001', { statementNumber: 'ST-a' }), link('0001', { statementNumber: 'ST-c', batchDate: DAY2, fileName: 'PS-200002.csv', ref: `${DAY2}0001-200002` })];
+  const moved = diffLinkRows(current, [...keep, link('0020', { statementNumber: 'ST-b', batchDate: DAY2, ...amended })]);
+  assert.deepEqual([moved.redated, renumberedOf(moved)], [[], [[paymentKey('0020', DAY2), [paymentKey('0002')]]]]);
+
+  // 两天的同号行互换日期、两行的业务列都改过：原来的判断只看得到其中一行没来源的情形。
+  const crossed = diffLinkRows([owned(1, '0001', 'a', 11), owned(3, '0001', 'c', 13, { batchDate: DAY2 })], [
+    link('0001', { statementNumber: 'ST-c', ...fixer }), link('0001', { statementNumber: 'ST-a', batchDate: DAY2, ...fixer })
+  ]);
+  assert.deepEqual(
+    [crossed.redated.map(({ row, lost, replaced }) => [paymentKey(row.batchNo, row.batchDate), lost.map((item) => item.id), replaced.length]), crossed.renumbered],
+    [[[paymentKey('0001'), [3], 1], [paymentKey('0001', DAY2), [1], 1]], []]
+  );
+});
+
+test('标识列都相同的几行（同一张 Statement 的几笔）再看 INR；原位更正照常', () => {
+  const same = { statementNumber: 'ST-same' };
+  const current = [owned(1, '0001', 'same', 11, { payableInr: '100' }), owned(2, '0002', 'same', 12, { payableInr: '200' })];
+  const swapped = diffLinkRows(current, [link('0001', { ...same, payableInr: '200', ...fixer }), link('0002', { ...same, payableInr: '100', ...fixer })]);
+  assert.deepEqual(renumberedOf(swapped), [[paymentKey('0001'), [paymentKey('0002')]], [paymentKey('0002'), [paymentKey('0001')]]]);
+  for (const changes of [[{ payableInr: '100', ...fixer }, { payableInr: '200', ...fixer }], [{ payableInr: '150' }, { payableInr: '250' }]]) {
+    const inPlace = diffLinkRows(current, [link('0001', { ...same, ...changes[0] }), link('0002', { ...same, ...changes[1] })]);
+    assert.deepEqual([inPlace.renumbered, inPlace.modified.map((item) => item.after.rawRowId)], [[], [11, 12]]);
+  }
+});
+
+test('导回较早导出的文件又改过业务列：标识列指着之前删掉的那一笔，不把现在占着这个号的行的来源给它', () => {
+  // b 从关联表删掉后，0002 给了 c；导回的旧文件里 0002 还是 b，审批人改过。
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'c', 13)];
+  const sources = [detached(12, 'b', { ...link('0002', { statementNumber: 'ST-b' }), runId: 2 })];
+  const restored = diffLinkRows(current, [link('0001', { statementNumber: 'ST-a' }), link('0002', { statementNumber: 'ST-b', ...fixer })], sources);
+  assert.deepEqual(renumberedOf(restored), [[paymentKey('0002'), [paymentKey('0002')]]]);
+  assert.match(restored.renumberedLines[0], /与之前从关联表删掉的 payment_id 20261210-0002 相同，其他业务列却不同/);
+  // 只恢复、不改业务列：照旧按内容认回去。
+  const plainRestore = diffLinkRows(current, [link('0001', { statementNumber: 'ST-a' }), link('0002', { statementNumber: 'ST-b' })], sources);
+  assert.deepEqual([plainRestore.renumbered, plainRestore.modified.map((item) => item.after.rawRowId)], [[], [12]]);
+
+  // 离开关联表时的标识列与原始表里不同（更正过）：按离开时的写法也对得上。
+  const correctedSource = [detached(12, 'b', { ...link('0002', { statementNumber: 'ST-b2' }), runId: 2 })];
+  assert.deepEqual(renumberedOf(diffLinkRows(current, [link('0001', { statementNumber: 'ST-a' }), link('0002', { statementNumber: 'ST-b2', ...fixer })], correctedSource)), [[paymentKey('0002'), [paymentKey('0002')]]]);
+  // b 已经按内容另外认回来了：0002 改成与它相同的标识列，是 c 自己的更正。
+  const alreadyBack = diffLinkRows(current, [link('0001', { statementNumber: 'ST-a' }), link('0002', { statementNumber: 'ST-b', ...fixer }), link('0009', { statementNumber: 'ST-b' })], sources);
+  assert.deepEqual([alreadyBack.renumbered, alreadyBack.modified.map((item) => item.after.rawRowId), alreadyBack.added.map((row) => row.rawRowId)], [[], [13], [12]]);
+
+  // 现在的标识列更正过：按更正前的写法也认得出它指着谁；在自己原来的号码上不算。
+  const corrected = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b-fixed', 12)];
+  const writings = [{ rawRowId: 12, ...link('0002', { statementNumber: 'ST-b' }) }];
+  const viaFormer = diffLinkRows(corrected, [link('0001', { statementNumber: 'ST-b', ...fixer }), link('0002', { statementNumber: 'ST-a', ...fixer })], [], writings);
+  assert.deepEqual(renumberedOf(viaFormer), [[paymentKey('0001'), [paymentKey('0002')]], [paymentKey('0002'), [paymentKey('0001')]]]);
+  const atHome = diffLinkRows(corrected, [link('0001', { statementNumber: 'ST-a' }), link('0002', { statementNumber: 'ST-b', ...fixer })], [], writings);
+  assert.deepEqual([atHome.renumbered, atHome.modified.map((item) => item.after.rawRowId)], [[], [12]]);
+});
+
+test('一笔拆成两行：原位的一行改了金额、另加一行标识列相同的，照常放行；新加的一行没有来源', () => {
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12, { payableInr: '200' })];
+  const split = diffLinkRows(current, [
+    link('0001', { statementNumber: 'ST-a' }),
+    link('0002', { statementNumber: 'ST-b', payableInr: '120' }),
+    link('0009', { statementNumber: 'ST-b', payableInr: '80' })
+  ]);
+  assert.deepEqual(split.renumbered, []);
+  assert.deepEqual([split.modified.map((item) => item.after.rawRowId), split.added.map((row) => row.rawRowId)], [[12], [null]]);
+  // 原位的一行没动、或只改了审批人：同一张 Statement 另加一笔同样照常。
+  for (const overrides of [{}, fixer]) {
+    const extra = diffLinkRows(current, [
+      link('0001', { statementNumber: 'ST-a' }),
+      link('0002', { statementNumber: 'ST-b', payableInr: '200', ...overrides }),
+      link('0009', { statementNumber: 'ST-b', payableInr: '80' })
+    ]);
+    assert.deepEqual([extra.renumbered, extra.added.map((row) => row.rawRowId)], [[], [null]]);
+  }
+});
+
+test('拒绝的明细：一行只报一次，按文件里的先后列出；已经说明被谁指着的行不再算给别的行', () => {
+  const DAY2 = '20261211';
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12), owned(3, '0003', 'c', 13), owned(4, '0002', 'd', 14, { batchDate: DAY2, fileName: 'PS-200002.csv', ref: `${DAY2}0002-200002` })];
+  const swap = [link('0001', { statementNumber: 'ST-b', ...fixer }), link('0002', { statementNumber: 'ST-a', ...fixer })];
+  const c = link('0003', { statementNumber: 'ST-c' });
+  const d = link('0002', { statementNumber: 'ST-d', batchDate: DAY2, fileName: 'PS-200002.csv', ref: `${DAY2}0002-200002` });
+  const swapped = [[paymentKey('0001'), [paymentKey('0002')]], [paymentKey('0002'), [paymentKey('0001')]]];
+  // 另加的一行与互换的两行同一天同一文件：两行的来源已经有去处，它不算认不出。
+  assert.deepEqual(renumberedOf(diffLinkRows(current, [...swap, c, d, link('0009', { statementNumber: 'ST-new' })])), swapped);
+  // 另一天的同序号行被删掉：与互换的两行无关，不报成改了日期。
+  const droppedD = diffLinkRows(current, [...swap, c]);
+  assert.deepEqual([droppedD.redated, renumberedOf(droppedD)], [[], swapped]);
+  // c 被删掉、另加了一行认不出的：三行都报，认不出的那一行在文件最前面就排在最前面。
+  assert.deepEqual(renumberedOf(diffLinkRows(current, [link('0009', { statementNumber: 'ST-new' }), ...swap, d])), [[paymentKey('0009'), [paymentKey('0003')]], ...swapped]);
+  // 改号又改业务列的一行，同时另有一行被删掉：只按它指着的那一行报一次。
+  assert.deepEqual(renumberedOf(diffLinkRows(current, [link('0001', { statementNumber: 'ST-a' }), link('0009', { statementNumber: 'ST-b', ...fixer }), d])), [[paymentKey('0009'), [paymentKey('0002')]]]);
+});
+
+test('没有来源会错挂或丢失时不拦：手工行改号又改业务列；之前删掉的一笔改过内容、另用新号加回来', () => {
+  const current = [owned(1, '0001', 'a', 11), manual(2, '0002', 'm')];
+  const a = link('0001', { statementNumber: 'ST-a' });
+  const movedManual = diffLinkRows(current, [a, link('0009', { statementNumber: 'ST-m', ...fixer })]);
+  assert.deepEqual([movedManual.renumbered, movedManual.added.map((row) => row.rawRowId)], [[], [null]]);
+  const restored = diffLinkRows([current[0]], [a, link('0009', { statementNumber: 'ST-b', ...fixer })], [detached(12, 'b')]);
+  assert.deepEqual([restored.renumbered, restored.added.map((row) => row.rawRowId)], [[], [null]]);
+  // 手工行挪到一笔有来源的号码上、又改了业务列：会接手那一笔的来源，拒绝。
+  const overOwned = diffLinkRows(current, [link('0001', { statementNumber: 'ST-m', ...fixer })]);
+  assert.deepEqual(renumberedOf(overOwned), [[paymentKey('0001'), [paymentKey('0002')]]]);
+});
+
+test('常见的正常操作照常放行，来源不变：原位批量改、删一行加更正另一行、删首行重排号、更正标识列', () => {
+  const current = [owned(1, '0001', 'a', 11), owned(2, '0002', 'b', 12), owned(3, '0003', 'c', 13)];
+  const key = (batchNo, name, overrides = {}) => link(batchNo, { statementNumber: `ST-${name}`, ...overrides });
+  const rawRows = (diff) => [...diff.modified.map((item) => item.after), ...diff.added].map((row) => [row.batchNo, row.rawRowId]);
+  for (const [name, incoming, expected] of [
+    ['原位批量改审批人', [key('0001', 'a', fixer), key('0002', 'b', fixer), key('0003', 'c', fixer)], [['0001', 11], ['0002', 12], ['0003', 13]]],
+    ['删一行、更正另一行', [key('0002', 'b', amended), key('0003', 'c')], [['0002', 12]]],
+    ['删首行、其余重新排号', [key('0001', 'b'), key('0002', 'c')], [['0001', 12], ['0002', 13]]],
+    ['原位更正 StatementNumber', [key('0001', 'a'), key('0002', 'fixed'), key('0003', 'c')], [['0002', 12]]],
+    ['原位更正 StatementNumber 与金额', [key('0001', 'a'), key('0002', 'fixed', amended), key('0003', 'c')], [['0002', 12]]]
+  ]) {
+    const diff = diffLinkRows(current, incoming);
+    assert.deepEqual([diff.conflicts, diff.redated, diff.renumbered, rawRows(diff)], [[], [], [], expected], name);
+  }
+});
+
+test('标识列相同的上万行整体挪号又改业务列：不逐行配对', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const same = { statementNumber: 'ST-same' };
+  const current = Array.from({ length: 4999 }, (_item, index) => owned(index + 1, number(index), 'same', index + 100));
+  const incoming = current.map((_row, index) => link(number(index + 4999), { ...same, ...amended }));
+  const diff = diffLinkRows(current, incoming);
+  assert.equal(diff.renumbered.length, 4999);
+  assert.ok(diff.renumbered.every((item) => item.lost === diff.renumbered[0].lost));
+  assert.ok(diff.renumberedLines[0].length < 800);
+});
+
+test('业务列相同的几个手工行只挪走一个、留在原位的又改了业务列：说不清挪走的是哪一个，有来源的行同时丢了时从严拒绝', () => {
+  const current = [owned(1, '0001', 'a', 11), manual(2, '0002', 'm', { sellerId: 'M2' }), manual(3, '0003', 'm', { sellerId: 'M3' })];
+  const moved = link('0001', { statementNumber: 'ST-m', sellerId: 'M3' });
+  const stay = (overrides) => link('0002', { statementNumber: 'ST-m', sellerId: 'M2', ...overrides });
+  assert.deepEqual(renumberedOf(diffLinkRows(current, [moved, stay(fixer)])), [[paymentKey('0002'), [paymentKey('0001')]]]);
+  // 分两次做就没有歧义。
+  const step1 = diffLinkRows(current, [moved, stay()]);
+  assert.deepEqual([step1.renumbered, step1.modified.map((item) => item.after.rawRowId)], [[], [null]]);
+});
+
+test('Ref 后 6 位与 File Name 分别对上不同的行时，提示里两边的 payment_id 都列出来，不漏不重', () => {
+  const current = [owned(1, '0001', 'a', 11, { ref: `${LINK_DATE}0001-654321` }), owned(2, '0002', 'b', 12)];
+  const diff = diffLinkRows(current, [link('0003', { statementNumber: 'ST-x' }), link('0004', { statementNumber: 'ST-y' })]);
+  const lost = [paymentKey('0001'), paymentKey('0002')];
+  assert.deepEqual(renumberedOf(diff), [[paymentKey('0003'), lost], [paymentKey('0004'), lost]]);
+  assert.match(diff.renumberedLines[0], /原来的 payment_id 20261210-0001、20261210-0002 在文件里找不到对应的行$/);
+});
+
 test('旧格式的行（Ref 只有日期）改了 6 位流水又改业务列：按 File Name 认出同一文件，同样拒绝；别的文件照常', () => {
   const old = { batchDate: '20261101', ref: '20261101' };
   const current = [owned(1, '000123', 'a', 11, old)];
@@ -618,10 +801,10 @@ test('旧格式的行（Ref 只有日期）改了 6 位流水又改业务列：�
   assert.deepEqual(diffLinkRows(current, [link('000132', { statementNumber: 'ST-x', ...old, fileName: 'other.csv' })]).renumbered, []);
 });
 
-test('一个文件的上万行整体换号又改业务列：不逐行复制丢失的清单，提示里只列前 20 个', () => {
+test('一个文件的上万行整体换号、业务列连标识列都改过：不逐行复制丢失的清单，提示里只列前 20 个', () => {
   const number = (index) => String(index + 1).padStart(4, '0');
   const current = Array.from({ length: 4999 }, (_item, index) => owned(index + 1, number(index), `k${index}`, index + 100));
-  const incoming = current.map((_row, index) => link(number(index + 4999), { statementNumber: `ST-k${index}`, ...amended }));
+  const incoming = current.map((_row, index) => link(number(index + 4999), { statementNumber: `ST-n${index}`, ...amended }));
   const diff = diffLinkRows(current, incoming);
   assert.equal(diff.renumbered.length, 4999);
   assert.ok(diff.renumbered.every((item) => item.lost === diff.renumbered[0].lost));

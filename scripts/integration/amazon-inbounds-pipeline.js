@@ -584,6 +584,29 @@ async function run() {
       }) });
       assert.deepEqual([renumbered.status, renumbered.code], ['failed', 'lineage-renumbered'], renumbered.message);
       assert.ok(renumbered.detailLines[0].includes('payment_id 20260912-0220') && renumbered.detailLines[0].includes('payment_id 20260912-0022'), renumbered.detailLines.join('\n'));
+
+      // 提交后 Codex 审查 P1：d2 与前一行互换序号、两行都改审批人。每行的号码上都还有原来的行，按号码兜底会把来源错挂给对方；
+      //   日期与序号一起改、又改审批人的同样认得出是 d2。都整份拒绝，关联表不变。
+      const snapshot = JSON.stringify(links());
+      for (const [name, change] of [
+        ['swap-and-fix.xlsx', (sheet, target) => {
+          const refs = [target - 1, target].map((rowNumber) => sheet.getRow(rowNumber).getCell(13).value);
+          [target - 1, target].forEach((rowNumber, index) => {
+            const own = String(refs[index]);
+            sheet.getRow(rowNumber).getCell(13).value = `${String(refs[1 - index]).slice(0, 12)}${own.slice(12)}`;
+            sheet.getRow(rowNumber).getCell(7).value = 'Fixer';
+          });
+        }],
+        ['move-day-and-fix.xlsx', (sheet, target) => {
+          sheet.getRow(target).getCell(13).value = '202609130220-100004';
+          sheet.getRow(target).getCell(7).value = 'Fixer';
+        }]
+      ]) {
+        const refused = await service.prepareLinkImport({ filePath: await edit(await exportLinks(`before-${name}`), name, change) });
+        assert.deepEqual([refused.status, refused.code], ['failed', 'lineage-renumbered'], `${name} ${refused.message}`);
+        assert.ok(refused.detailLines.some((line) => line.includes('现有关联表的 payment_id 20260912-0022 相同')), refused.detailLines.join('\n'));
+        assert.equal(JSON.stringify(links()), snapshot);
+      }
       assert.deepEqual([links().length, links().filter((row) => row.statementNumber === 'ST-d2').length], [before, 1]);
     }],
     ['活动日志只记文件数、行数、payment_id 起止与回导范围，不出现店铺、卖家 ID 与金额', async () => {

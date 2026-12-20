@@ -19,6 +19,9 @@ const LINK_FIELDS = Object.freeze([
 const BUSINESS_FIELDS = Object.freeze([
   'storeName', 'amazonSellerId', 'statementNumber', 'shipmentNumber', 'payableInr', 'approvedBy', 'approvedOn'
 ]);
+// 能看出是哪一笔的标识列；几行的标识列都相同时（同一张 Statement 的几笔）再加上 INR。
+const IDENTITY_FIELDS = Object.freeze(['amazonSellerId', 'statementNumber', 'shipmentNumber']);
+const IDENTITY_AND_AMOUNT_FIELDS = Object.freeze([...IDENTITY_FIELDS, 'payableInr']);
 const NO_LINEAGE = Object.freeze({ rawRowId: null, rawFileId: null, runId: null });
 const CONFLICT_LINE_MAX_BATCHES = 20;
 const CONFLICT_KIND = Object.freeze({ RENUMBERED: 'renumbered', DETACHED: 'detached' });
@@ -50,7 +53,7 @@ function lineageOf(row) {
 //      一行只有一个候选、这个候选也只对着这一行时，沿用它的来源（改号、删行后重新排号、把删掉的行恢复回来）；
 //      候选全是没有来源的手工行时，这一行也没有来源（怎么配结果都一样）；其余情况说不清谁是谁，记为冲突。
 //   3. 按号码：前两层都没有候选的行，如果它的号码上原来那一行有来源且没被别的行沿用，
-//      按“同一行更正了业务列”处理，保留来源。
+//      按“同一行更正了业务列”处理，保留来源。标识列指着别的行的除外（misplacedRows）：那是号码换过，不是更正。
 //   其余的行没有来源（手工新增）。
 //   第 2 层必须整层做完再做第 3 层：号码会被复用（删掉末尾的行之后再制单），恢复回来的旧行、挪过来的手工行
 //   都可能正好占着另一笔现在用的号，按号码兜底会把那一笔的来源错给它。第 2 层认不出来的旧写法同样会落到这里，
@@ -172,8 +175,11 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
     });
   }
 
+  // 有冲突时整份已经拒绝，不用再看。
+  const misplaced = conflicts.length ? new Map()
+    : misplacedRows({ rows: incoming.filter((row) => !resolved.has(row)), current, currentByBatch, taken, resolved, detachedRawRows, formerWritings });
   for (const row of incoming) {
-    if (resolved.has(row) || conflicted.has(row)) continue;
+    if (resolved.has(row) || conflicted.has(row) || misplaced.has(row)) continue;
     const existing = currentByBatch.get(rowKey(row));
     if (existing && !taken.has(existing.id) && (existing.rawRowId ?? null) !== null) {
       resolved.set(row, lineageOf(existing));
@@ -182,14 +188,128 @@ function resolveLineage(current, incoming, detachedRawRows, formerWritings) {
   }
 
   // 按内容、按号码都认不出是原来哪一行的行。原位置上的手工行只改了业务列的不算：号码没变，还是那一行。
+  //   业务列相同的几个手工行只有一部分挪走时，说不清挪走的是哪几个，第 2 层把它们都算作已有去处；留在原位又改了业务列的
+  //   那一行因此也算认不出，同一天同一文件里正好有来源丢了时从严拒绝（分两次导入即可）。
   const unidentified = [];
   for (const row of incoming) {
     if (resolved.has(row)) continue;
     resolved.set(row, NO_LINEAGE);
     const existing = currentByBatch.get(rowKey(row));
-    if (!conflicted.has(row) && (!existing || taken.has(existing.id))) unidentified.push(row);
+    if (!conflicted.has(row) && !misplaced.has(row) && (!existing || taken.has(existing.id))) unidentified.push(row);
   }
-  return { lineage: resolved, conflicts, unidentified };
+  return { lineage: resolved, conflicts, misplaced, unidentified };
+}
+
+function groupByBatchNo(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const list = groups.get(row.batchNo);
+    if (list) list.push(row);
+    else groups.set(row.batchNo, [row]);
+  }
+  return groups;
+}
+
+function identityKeys(row) {
+  return [IDENTITY_FIELDS, IDENTITY_AND_AMOUNT_FIELDS].map((fields) => JSON.stringify(fields.map((field) => row[field])));
+}
+
+// 按内容认不出、标识列却指着别的行的行（提交后 Codex 审查 P1，资金红线）。几行的号码互相换过或顺次挪动、业务列又都改过时，
+//   每一行的号码上都还有原来的行，按号码兜底会把来源错挂给别的付款：只重新制单 a，导出的却是 b 的卖家与金额；
+//   删除 a 的原始表，删掉的是 b。标识列只用来发现这种情形、整份拒绝，不用来替用户改挂来源。
+//   rows 为按内容没认出来的行。能对照的原来的行：还没被按内容认走的现存行（含手工行），以及已脱离的原始行；
+//   有来源的按留过痕的每一份写法对照。
+//   先认留在原位的：号码上原来那一行的标识列与它相同，就是那一行更正了别的列，占住那一行（把一笔拆成两行时，
+//   新加的那一行因此不算指着它）。标识列相同、INR 却与另一行相同的，按挪动算。
+//   再看其余的行：标识列指着还没被占住的行，就是挪动。没有来源会错挂或丢失时不算：指着的是手工行、已脱离的原始行，
+//   而自己的号码上也没有可沿用的来源（手工行改号；之前删掉的一笔改过内容再加回来，口径见 backlog B223）。
+//   返回 Map(行 → origin)，origin 为它指着的行；指着同一批行的共用一份。
+function misplacedRows({ rows, current, currentByBatch, taken, resolved, detachedRawRows, formerWritings }) {
+  const misplaced = new Map();
+  if (!rows.length) return misplaced;
+  const origins = new Map();
+  const keysOf = new Map();
+  for (const row of rows) {
+    const keys = identityKeys(row);
+    keysOf.set(row, keys);
+    // openOwned：还没被占住的、有来源的现存行；openOther：还没被占住的手工行与已脱离的原始行。
+    for (const key of keys) if (!origins.has(key)) origins.set(key, { sources: new Set(), openOwned: 0, openOther: 0 });
+  }
+  const register = (source, writing) => {
+    for (const key of identityKeys(writing)) {
+      const origin = origins.get(key);
+      if (!origin || origin.sources.has(source)) continue;
+      origin.sources.add(source);
+      source.origins.push(origin);
+      origin[source.counter] += 1;
+    }
+  };
+  const byOwner = new Map();
+  const byRawRow = new Map();
+  for (const owner of current) {
+    if (taken.has(owner.id)) continue;
+    const owned = (owner.rawRowId ?? null) !== null;
+    const source = { owner, counter: owned ? 'openOwned' : 'openOther', origins: [], settled: false };
+    byOwner.set(owner.id, source);
+    if (owned) byRawRow.set(owner.rawRowId, source);
+    register(source, owner);
+  }
+  const claimedRawRows = new Set([...resolved.values()].map((item) => item.rawRowId));
+  for (const item of detachedRawRows) {
+    if (claimedRawRows.has(item.rawRowId)) continue;
+    const { lastSnapshot } = item;
+    const paymentId = lastSnapshot && lastSnapshot.batchDate && lastSnapshot.batchNo ? rowKey(lastSnapshot) : '';
+    const source = { owner: null, paymentId, counter: 'openOther', origins: [], settled: false };
+    byRawRow.set(item.rawRowId, source);
+    register(source, item);
+    if (lastSnapshot) register(source, lastSnapshot);
+  }
+  for (const writing of formerWritings) {
+    const source = byRawRow.get(writing.rawRowId);
+    if (source) register(source, writing);
+  }
+
+  const settle = (source) => {
+    if (!source || source.settled) return;
+    source.settled = true;
+    for (const origin of source.origins) origin[source.counter] -= 1;
+  };
+  // 自己号码上原来那一行的标识列（level 1 时加上 INR）与它是否相同。
+  const atHome = (row, existing, level) => {
+    if (!existing) return false;
+    const key = keysOf.get(row)[level];
+    const source = byOwner.get(existing.id);
+    return identityKeys(existing)[level] === key || Boolean(source && origins.get(key).sources.has(source));
+  };
+  const pointsElsewhere = (row, existing, level) => {
+    const origin = origins.get(keysOf.get(row)[level]);
+    const source = existing && byOwner.get(existing.id);
+    const atStake = Boolean(source) && source.counter === 'openOwned';
+    if (origin.openOwned > 0 || (atStake && origin.openOther > 0)) misplaced.set(row, origin);
+    return misplaced.has(row);
+  };
+  const amountChanged = [];
+  const others = [];
+  for (const row of rows) {
+    const existing = currentByBatch.get(rowKey(row));
+    if (atHome(row, existing, 1)) settle(byOwner.get(existing.id));
+    else if (atHome(row, existing, 0)) amountChanged.push([row, existing]);
+    else others.push([row, existing]);
+  }
+  // 先全部看完再占住，结果与行的先后无关。
+  const corrected = amountChanged.filter(([row, existing]) => !pointsElsewhere(row, existing, 1));
+  for (const [, existing] of corrected) settle(byOwner.get(existing.id));
+  for (const [row, existing] of others) pointsElsewhere(row, existing, 0);
+
+  for (const origin of new Set(misplaced.values())) {
+    const open = [...origin.sources].filter((source) => !source.settled);
+    origin.owners = open.filter((source) => source.owner).map((source) => source.owner);
+    origin.ownersByBatchNo = groupByBatchNo(origin.owners);
+    origin.ownerIds = origin.owners.map(rowKey);
+    origin.detachedIds = open.filter((source) => !source.owner).map((source) => source.paymentId).filter(Boolean);
+    origin.lost = [...origin.ownerIds, ...origin.detachedIds];
+  }
+  return misplaced;
 }
 
 // 现有关联表里有来源、但来源没有被文件里任何一行接走的行（删掉了，或号码上换成了别的内容）。
@@ -200,6 +320,13 @@ function lostSourceRows(current, incoming, lineage) {
     if (rawRowId !== null) keptRawRows.add(rawRowId);
   }
   return current.filter((row) => (row.rawRowId ?? null) !== null && !keptRawRows.has(row.rawRowId));
+}
+
+// 拒绝的明细按行在文件里的先后列出。
+function inFileOrder(found, incoming) {
+  if (found.length < 2) return found;
+  const order = new Map(incoming.map((row, index) => [row, index]));
+  return found.sort((left, right) => order.get(left.row) - order.get(right.row));
 }
 
 // 一组里的 payment_id 很多时只列前几个，说明总数。
@@ -225,22 +352,22 @@ function conflictLine({ kind, batchNos, sourceBatchNos, withDetached, viaFormer 
 //   这个来源又没有被文件里任何一行接走。说不清是“同一笔改了日期和业务列”还是“删掉一笔、另加一笔”，
 //   整份拒绝，让用户分两次导入，不猜。原来那一行的号码可能被删掉，也可能还在文件里、换成了别的内容
 //   （两天的同号行互换 Ref 里的日期、同时改其中一行的业务列：两行都算修改，没有新增和删除；PR #280 审查）。
-//   lostRows 为 lostSourceRows 的结果，incoming 为文件行，changed 为新增与修改后的行（带来源）。
+//   lostRows 为 lostSourceRows 的结果，incoming 为文件行，sourceless 为其中新增或改过、没有来源的行（不含标识列指着别的行的）。
+//   misplaced 为标识列指着别的行的行（misplacedRows）：指着的就是另一天的同序号行时也归在这里，提示先改日期。
 //   返回 [{ row, lost: [丢了来源的同序号现有行], replaced: [其中号码仍在文件里的行] }]。
-function redatedCorrections(lostRows, incoming, changed) {
-  const lostByBatchNo = new Map();
-  for (const row of lostRows) {
-    const list = lostByBatchNo.get(row.batchNo);
-    if (list) list.push(row);
-    else lostByBatchNo.set(row.batchNo, [row]);
-  }
-  if (!lostByBatchNo.size) return [];
+function redatedCorrections(lostRows, incoming, sourceless, misplaced) {
   const incomingKeys = new Set(incoming.map(rowKey));
+  const entry = (row, lost) => ({ row, lost, replaced: lost.filter((item) => incomingKeys.has(rowKey(item))) });
+  const sameNumberOtherDay = (row, byBatchNo) => (byBatchNo.get(row.batchNo) || []).filter((item) => item.batchDate !== row.batchDate);
   const found = [];
-  for (const row of changed) {
-    if ((row.rawRowId ?? null) !== null) continue;
-    const lost = (lostByBatchNo.get(row.batchNo) || []).filter((item) => item.batchDate !== row.batchDate);
-    if (lost.length) found.push({ row, lost, replaced: lost.filter((item) => incomingKeys.has(rowKey(item))) });
+  for (const [row, origin] of misplaced) {
+    const lost = sameNumberOtherDay(row, origin.ownersByBatchNo);
+    if (lost.length) found.push(entry(row, lost));
+  }
+  const lostByBatchNo = groupByBatchNo(lostRows);
+  for (const row of sourceless) {
+    const lost = sameNumberOtherDay(row, lostByBatchNo);
+    if (lost.length) found.push(entry(row, lost));
   }
   return found;
 }
@@ -261,9 +388,11 @@ function redatedLine({ row, lost, replaced }) {
 //   这里找出这种情形：文件里有一行认不出是原来哪一行，而同一天、同一个文件原来有一行的来源没有被任何一行接走。
 //   与上面一样说不清是“改了号”还是“删掉一笔、另加一笔”，整份拒绝，让用户分两次导入。
 //   两行互换序号、又改了其中一行业务列的也算（两行都是修改，没有新增和删除）。
-//   返回 [{ row, lost }]，lost 为同一天同一文件里丢了来源的 payment_id；同一文件的各行共用一份，不逐行复制。
-function renumberedCorrections(lostRows, unidentified) {
-  if (!lostRows.length || !unidentified.length) return [];
+//   标识列指着别的行的（misplaced，不限同一天、同一文件）更确定，一并归在这里。
+//   返回 [{ row, lost, origin }]，lost 为丢了来源的 payment_id；同一文件（或指着同一批行）的各行共用一份，不逐行复制。
+function renumberedCorrections(lostRows, unidentified, misplaced) {
+  const found = [...misplaced].map(([row, origin]) => ({ row, lost: origin.lost, origin }));
+  if (!lostRows.length || !unidentified.length) return found;
   const lostByFile = new Map();
   for (const row of lostRows) {
     for (const key of sourceFileKeys(row)) {
@@ -272,10 +401,14 @@ function renumberedCorrections(lostRows, unidentified) {
       else lostByFile.set(key, [rowKey(row)]);
     }
   }
-  const found = [];
+  // Ref 后 6 位与 File Name 可能各对上一批行：两批都列出来，相同的组合只合并一次。
+  const merged = new Map();
   for (const row of unidentified) {
-    const key = sourceFileKeys(row).find((item) => lostByFile.has(item));
-    if (key) found.push({ row, lost: lostByFile.get(key) });
+    const keys = sourceFileKeys(row).filter((item) => lostByFile.has(item));
+    if (!keys.length) continue;
+    const combined = keys.join('\n');
+    if (!merged.has(combined)) merged.set(combined, [...new Set(keys.flatMap((key) => lostByFile.get(key)))].sort());
+    found.push({ row, lost: merged.get(combined) });
   }
   return found;
 }
@@ -289,8 +422,15 @@ function sourceFileKeys(row) {
   ];
 }
 
-function renumberedLine({ row, lost }) {
+function renumberedLine({ row, lost, origin }) {
   const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
+  if (origin) {
+    const targets = [
+      ...(origin.ownerIds.length ? [`现有关联表的 payment_id ${batchList(origin.ownerIds)}`] : []),
+      ...(origin.detachedIds.length ? [`之前从关联表删掉的 payment_id ${batchList(origin.detachedIds)}`] : [])
+    ];
+    return `${at}payment_id ${rowKey(row)} 的 Amazon SellerID、StatementNumber、ShipmentNumber 与${targets.join('、') || '之前从关联表删掉的行'} 相同，其他业务列却不同，无法确定是不是那一笔`;
+  }
   return `${at}payment_id ${rowKey(row)} 认不出是现有关联表里的哪一行，而同一天、同一文件原来的 payment_id ${batchList(lost)} 在文件里找不到对应的行`;
 }
 
@@ -300,10 +440,12 @@ function renumberedLine({ row, lost }) {
 //   added 与 modified[].after 带上解析出的来源（rawRowId、rawFileId、runId）。conflicts 不为空时不能导入。
 function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = []) {
   const currentByBatch = new Map(current.map((row) => [rowKey(row), row]));
-  const { lineage, conflicts, unidentified } = resolveLineage(current, incoming, detachedRawRows, formerWritings);
+  const { lineage, conflicts, misplaced, unidentified } = resolveLineage(current, incoming, detachedRawRows, formerWritings);
   const incomingBatches = new Set();
   const added = [];
   const modified = [];
+  // 新增或改过、没有来源的行（标识列指着别的行的另外报）。
+  const sourceless = [];
   let unchanged = 0;
   let usdMismatch = 0;
 
@@ -311,15 +453,22 @@ function diffLinkRows(current, incoming, detachedRawRows = [], formerWritings = 
     incomingBatches.add(rowKey(row));
     if (usdFromInr(row.payableInr, row.fxRate) !== row.usd) usdMismatch += 1;
     const existing = currentByBatch.get(rowKey(row));
-    if (!existing) added.push({ ...row, ...lineage.get(row) });
-    else if (sameLinkRow(existing, row)) unchanged += 1;
-    else modified.push({ id: existing.id, before: existing, after: { ...row, ...lineage.get(row) } });
+    if (existing && sameLinkRow(existing, row)) {
+      unchanged += 1;
+      continue;
+    }
+    const after = { ...row, ...lineage.get(row) };
+    if ((after.rawRowId ?? null) === null && !misplaced.has(row)) sourceless.push(row);
+    if (existing) modified.push({ id: existing.id, before: existing, after });
+    else added.push(after);
   }
   const removed = current.filter((row) => !incomingBatches.has(rowKey(row)));
-  // 只在没有来源冲突时再看：有冲突时整份已经拒绝。
-  const lostRows = conflicts.length ? [] : lostSourceRows(current, incoming, lineage);
-  const redated = redatedCorrections(lostRows, incoming, [...added, ...modified.map((item) => item.after)]);
-  const renumbered = renumberedCorrections(lostRows, unidentified);
+  // 只在没有来源冲突时再看：有冲突时整份已经拒绝。标识列已经说明被哪一行指着的来源，不再算给别的行。
+  const pointed = new Set([...new Set(misplaced.values())].flatMap((origin) => origin.owners.map((owner) => owner.id)));
+  const lostRows = conflicts.length ? [] : lostSourceRows(current, incoming, lineage).filter((row) => !pointed.has(row.id));
+  const redated = inFileOrder(redatedCorrections(lostRows, incoming, sourceless, misplaced), incoming);
+  const redatedRows = new Set(redated.map((item) => item.row));
+  const renumbered = inFileOrder(renumberedCorrections(lostRows, unidentified, new Map([...misplaced].filter(([row]) => !redatedRows.has(row)))), incoming);
 
   return {
     added,

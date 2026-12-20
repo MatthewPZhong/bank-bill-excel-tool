@@ -594,7 +594,7 @@ function readPlainCell(cell, header, problems) {
   return plainText(cell);
 }
 
-const REF_FORMAT_TEXT = '须为“制单日期 YYYYMMDD + 4 位当天序号 + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+const REF_FORMAT_TEXT = '须为“制单日期 YYYYMMDD + 4 位当天序号（从 0001 起） + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
 
 // Ref 与 Batch #（v3.2.33）：Ref 是新写法时，制单日期与当天序号都取自 Ref，Batch # 列只做核对——须等于 Ref 的后 6 位，
 //   v3.2.32 导出的文件里是 Ref 里的 4 位序号，也认；Ref 是旧写法（8 位日期）时序号只在 Batch # 列，为 6 位流水。
@@ -620,7 +620,9 @@ function readBatchAndRef(batchCell, refCell, problems) {
     return { batchDate: parsedRef.batchDate, batchNo: legacyBatchNo, ref: parsedRef.ref };
   }
   if (!batchCellMatchesRef(batchText, parsedRef)) {
-    problems.push(`${LINK_HEADERS[8]} ${batchText || '（空）'} 与 Ref ${parsedRef.ref} 的后 6 位 ${parsedRef.fileSuffix} 不一致`);
+    // 不超过 4 位的多半是 v3.2.32 导出的文件，只改了 Ref 或只改了 Batch #。
+    const hint = /^\d{1,4}$/.test(batchText.trim()) ? '（v3.2.32 导出的文件里 Batch # 是当天序号，改序号时 Batch # 与 Ref 要一起改）' : '';
+    problems.push(`${LINK_HEADERS[8]} ${batchText || '（空）'} 与 Ref ${parsedRef.ref} 的后 6 位 ${parsedRef.fileSuffix} 不一致${hint}`);
     return null;
   }
   return { batchDate: parsedRef.batchDate, batchNo: parsedRef.batchNo, ref: parsedRef.ref };

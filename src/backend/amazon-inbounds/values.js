@@ -390,13 +390,13 @@ const REF_PATTERN = new RegExp(`^(\\d{8})(\\d{${BATCH_NUMBER_DIGITS}})-(\\d{${RE
 const LEGACY_REF_PATTERN = /^\d{8}$/;
 
 // 关联表里的 Ref → { ref, batchDate, batchNo, fileSuffix, legacy }；认不出来时返回 null。
-//   新写法：日期须是真实日期，batchNo 取 Ref 里的 4 位当天序号，fileSuffix 为文件后 6 位。
+//   新写法：日期须是真实日期，batchNo 取 Ref 里的 4 位当天序号（从 0001 起，0000 不认），fileSuffix 为文件后 6 位（可以全是 0）。
 //   旧写法（v3.2.32 之前制单）：8 位数字，就是制单日期；当时只校验 8 位数字，这里照旧，batchNo、fileSuffix 为空（序号在 Batch # 列，6 位）。
 function parseLinkRef(value) {
   const text = cellText(value);
   const match = text.match(REF_PATTERN);
   if (match) {
-    if (!isCompactCalendarDate(match[1])) return null;
+    if (!isCompactCalendarDate(match[1]) || !normalizeBatchNumber(match[2])) return null;
     return { ref: text, batchDate: match[1], batchNo: match[2], fileSuffix: match[3], legacy: false };
   }
   return LEGACY_REF_PATTERN.test(text) ? { ref: text, batchDate: text, batchNo: '', fileSuffix: '', legacy: true } : null;

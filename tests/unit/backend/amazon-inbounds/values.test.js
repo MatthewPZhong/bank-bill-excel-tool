@@ -177,6 +177,13 @@ test('关联表里的 Ref：新写法取出制单日期、当天序号与文件�
   }
 });
 
+test('Ref 里的当天序号从 0001 起：0000 不认；文件后 6 位可以全是 0', () => {
+  assert.equal(values.parseLinkRef('202612180000-123456'), null);
+  assert.deepEqual(values.parseLinkRef('202612180001-000000'), {
+    ref: '202612180001-000000', batchDate: '20261218', batchNo: '0001', fileSuffix: '000000', legacy: false
+  });
+});
+
 test('Batch # 列显示文件后 6 位（取自 Ref，同一个文件的行都相同）；v3.2.32 之前制单的行仍显示 6 位流水', () => {
   const rows = ['0001', '0002'].map((batchNo) => ({ batchNo, ref: values.buildRef('20261218', batchNo, 'PS-123456.csv') }));
   assert.deepEqual(rows.map(values.displayBatchNumber), ['123456', '123456']);

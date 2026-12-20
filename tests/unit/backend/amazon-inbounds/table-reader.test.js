@@ -733,7 +733,7 @@ test('只有表头、空文件、扩展名不支持、内容不是 xlsx、行数
   assert.match((await parseRawFile(writeCsv(dir, 'many-100001.csv', lines))).message, new RegExp(`数据行超过 ${MAX_DATA_ROWS} 行：many-100001\\.csv`));
 });
 
-const REF_FORMAT_PROBLEM = 'Ref 须为“制单日期 YYYYMMDD + 4 位当天序号 + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
+const REF_FORMAT_PROBLEM = 'Ref 须为“制单日期 YYYYMMDD + 4 位当天序号（从 0001 起） + - + 文件后 6 位数字”（如 202612170001-123456），v3.2.32 之前制单的为 8 位日期';
 
 test('回导的关联表：新写法的制单日期与当天序号都从 Ref 读出，Batch # 写文件后 6 位或 v3.2.32 的 4 位号都认；v3.2.32 之前的 8 位 Ref 与 6 位 Batch # 照旧读', async (t) => {
   const dir = tempDir(t);
@@ -801,15 +801,20 @@ test('回导的关联表：Batch # 须与 Ref 的后 6 位（或 v3.2.32 的 4 �
     linkRow({ batchNo: '100002', ref: '202612100007-100001' }),
     linkRow({ batchNo: '1234567', ref: 20260910 }),
     linkRow({ ref: '202602300001-100001' }),
-    linkRow({ ref: '202612100001-12345' })
+    linkRow({ ref: '202612100001-12345' }),
+    // 当天序号从 0001 起：0000 不管 Batch # 怎么写都不认。
+    linkRow({ ref: '202612100000-100001' }),
+    linkRow({ batchNo: '0000', ref: '202612100000-100001' })
   ]));
   assert.equal(result.ok, false);
   assert.deepEqual(result.detailLines, [
-    '第 2 行：Batch # 0005 与 Ref 202612100006-100001 的后 6 位 100001 不一致',
+    '第 2 行：Batch # 0005 与 Ref 202612100006-100001 的后 6 位 100001 不一致（v3.2.32 导出的文件里 Batch # 是当天序号，改序号时 Batch # 与 Ref 要一起改）',
     '第 3 行：Batch # 100002 与 Ref 202612100007-100001 的后 6 位 100001 不一致',
     '第 4 行：Batch # 须为 6 位数字（Ref 是 8 位日期的旧数据）',
     `第 5 行：${REF_FORMAT_PROBLEM}`,
-    `第 6 行：${REF_FORMAT_PROBLEM}`
+    `第 6 行：${REF_FORMAT_PROBLEM}`,
+    `第 7 行：${REF_FORMAT_PROBLEM}`,
+    `第 8 行：${REF_FORMAT_PROBLEM}`
   ]);
 });
 
