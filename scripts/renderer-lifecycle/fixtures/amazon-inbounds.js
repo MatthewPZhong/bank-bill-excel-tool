@@ -74,6 +74,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       };
       ai.count = (name) => ai.calls.filter((call) => call[0] === name).length;
       ai.last = (name) => ai.calls.filter((call) => call[0] === name).at(-1)?.[1];
+      // 某次操作之后发出的第一个同名请求（index 取操作前的 ai.count）：换栏、重查的断言看它，不受之后的滚动续载影响。
+      ai.nth = (name, index) => ai.calls.filter((call) => call[0] === name)[index]?.[1];
       ai.root = document.getElementById('modalRoot');
       ai.top = () => ai.root.lastElementChild;
       ai.title = () => ai.top()?.querySelector('.dialog-title')?.textContent || '';
@@ -447,16 +449,25 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       q('[data-action="clear-date"]').click();
       await ai.settle();
 
+      const staleScroller = q('[data-role="scroller"]');
       await section('raw');
       out.raw = { title: q('[data-role="manager-title"]').textContent, heads: heads(), count: q('[data-role="count"]').textContent,
         request: ai.last('listRawFiles'), dateValue: q('[data-field="date"]').value, dateTitle: q('[data-field="date"]').title,
         rows: [...dialog.querySelectorAll('tbody tr')].map((row) => [...row.cells].slice(0, 3).map((cell) => cell.textContent.trim())),
         actions: [...dialog.querySelectorAll('tbody tr:first-child .amazon-inbounds-row-actions button')].map((button) => button.textContent),
         importDisabled: q('[data-action="import-links"]').disabled };
+      const linksBefore = ai.count('listLinks');
       await section('links');
-      out.backToLinks = { dateValue: q('[data-field="date"]').value, request: ai.last('listLinks') };
+      // 换栏前那个滚动区已被替换：补发到它上面的滚动事件不按当前栏续载。
+      const linksAfterSwitch = ai.count('listLinks');
+      staleScroller.dispatchEvent(new Event('scroll'));
+      await ai.settle();
+      out.backToLinks = { dateValue: q('[data-field="date"]').value, request: ai.nth('listLinks', linksBefore),
+        staleLoads: ai.count('listLinks') - linksAfterSwitch };
+      const resultsBefore = ai.count('listResults');
       await section('results');
-      out.backToResults = { searchValue: q('[data-field="search"]').value, dateValue: q('[data-field="date"]').value, request: ai.last('listResults') };
+      out.backToResults = { searchValue: q('[data-field="search"]').value, dateValue: q('[data-field="date"]').value,
+        request: ai.nth('listResults', resultsBefore) };
       q('[data-action="return"]').click();
       await ai.settle();
       out.closed = { dialogs: ai.root.children.length, stateReads: ai.count('getState') };
@@ -500,7 +511,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       rows: [['PS-000002.xlsx', '2026-09-11 08:00:00', '待制单'], ['PS-000001.csv', '2026-09-10 09:00:00', '已制单']],
       actions: ['查看', '另存为', '删除'], importDisabled: true
     });
-    assert.deepEqual(result.backToLinks, { dateValue: '', request: { query: '', date: '', offset: 0, limit: 500 } });
+    assert.deepEqual(result.backToLinks, { dateValue: '', request: { query: '', date: '', offset: 0, limit: 500 }, staleLoads: 0 });
     assert.deepEqual(result.backToResults, { searchValue: 'SELLER-1', dateValue: today, request: { query: 'SELLER-1', date: today, offset: 0, limit: 500 } });
     assert.equal(result.closed.dialogs, 0);
     assert.ok(result.closed.stateReads >= 2, '关闭数据管理后重读主面板状态');
