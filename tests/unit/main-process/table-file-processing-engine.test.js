@@ -274,6 +274,24 @@ test('第一列为空的行不串列：合并文件与分组文件里每个值�
   assert.deepEqual(result.outputs.map((item) => [item.fileName, item.sheetCount]), [['首列留空.xlsx', 2], ['B.xlsx', 2]]);
 });
 
+// release/v3.2.33 PR #282 审查：csv 输出逐列取值，首列不存在的行曾每取一列都从头找一遍；改为按列号建索引后，值仍留在原来的列。
+test('csv 输出：首列为空的行逐列取值不串列', async (t) => {
+  const { input, output } = await setup(t);
+  const headers = ['Memo', 'ID', 'Amount', 'Date'];
+  const source = await writeWorkbook(path.join(input, 'sparse.xlsx'), [['S1', [[undefined, 'B', 12.5, day(5)], ['memo', 'B', 10, day(6)],
+    [undefined, undefined, 3, day(7)], [undefined, 'C', 7, day(8)]], headers]]);
+  const flow = normalizeFlow({ name: '首列留空', chain: 'merge-split', config: {
+    expectedHeaders: headers, alsoOutputMerged: true,
+    split: { mode: 'field', groups: [{ fileName: 'B', conditions: [{ field: 'ID', values: 'B' }] }] },
+    output: { format: 'csv', fieldFormats: [] },
+    pivots: []
+  } });
+  const result = await run(flow, [source], output);
+  assert.equal(fs.readFileSync(path.join(result.outputDir, '首列留空.csv'), 'utf8'),
+    '\ufeffMemo,ID,Amount,Date\r\n,B,12.5,2026-01-05\r\nmemo,B,10,2026-01-06\r\n,,3,2026-01-07\r\n,C,7,2026-01-08\r\n');
+  assert.equal(fs.readFileSync(path.join(result.outputDir, 'B.csv'), 'utf8'), '\ufeffMemo,ID,Amount,Date\r\n,B,12.5,2026-01-05\r\nmemo,B,10,2026-01-06\r\n');
+});
+
 test('不是 UTF-8 的 csv（如 GBK）：读表头时就报错；运行时整次失败、不留输出，不把乱码当数据处理', async (t) => {
   const { input, output } = await setup(t);
   const headers = ['ID', 'Amount'];

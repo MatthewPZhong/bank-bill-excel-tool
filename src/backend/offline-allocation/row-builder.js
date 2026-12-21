@@ -198,6 +198,8 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       }
       if (state.blankFormula) notices.add('blank-formula', name, rowNumber);
       if (kind === KIND.ACCOUNT && state.accountUncertain) notices.add('account-format', label, rowNumber, cellText(state.text ?? state.value));
+      // 日期按存的值（日期序号）认，与显示格式无关：补零显示的 040312 不能当成六位数字日期（spec §5）。
+      if (kind === KIND.DATE) return state.value ?? '';
       return (kind === KIND.AMOUNT ? state.amount ?? state.value : state.text ?? state.value) ?? '';
     };
     const takeFeature = (id, field) => {

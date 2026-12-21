@@ -140,20 +140,26 @@ function cancelledError() {
 // 一行的取值访问器：按列取单元格与文本值，同一行内重复取用不重复计算。整个运行期间只有一个实例，逐行重置。
 function createRowAccess() {
   let cells = [];
+  let byColumn = null; // 省略了空单元格、位置对不上列号的行：按列号建的索引，整行取值共用，不逐列从头找
   let trimmed = [];
   let raw = [];
   function indexOf(column) {
     const direct = cells[column];
     if (direct && direct.columnIndex === column) return column;
-    for (let index = 0; index < cells.length; index += 1) {
-      const cell = cells[index];
-      if (cell && cell.columnIndex === column) return index;
+    if (byColumn === null) {
+      byColumn = new Map();
+      for (let index = 0; index < cells.length; index += 1) {
+        const cell = cells[index];
+        if (cell && !byColumn.has(cell.columnIndex)) byColumn.set(cell.columnIndex, index);
+      }
     }
-    return -1;
+    const index = byColumn.get(column);
+    return index === undefined ? -1 : index;
   }
   return {
     reset(row) {
       cells = row && Array.isArray(row.cells) ? row.cells : [];
+      byColumn = null;
       trimmed = [];
       raw = [];
     },

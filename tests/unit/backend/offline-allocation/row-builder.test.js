@@ -165,6 +165,15 @@ test('CSV 账单的长账号与前导零按原文', (t) => {
   assert.deepEqual(pick(built.rows[0].values, 'channel_serial_no', 'payer_account', 'payment_amount'), ['00045', '00123456789012345678', '5.1']);
 });
 
+// release/v3.2.33 PR #282 审查：日期列存的是日期序号、显示格式补零（000000）时，曾按显示的 040312 认成 2004-03-12；46374 显示成 046374 被当成认不出。
+test('日期列是日期序号时按存的那一天认，与补零的显示格式无关', (t) => {
+  const bill = (serial) => workFile(t, [HEADERS, [serial, 'R1', '1', '2', 5, '', 'USD', '']], 'bill.xlsx', (sheet) => { sheet.A2.z = '000000'; });
+  for (const [serial, date] of [[40312, '2010-05-14'], [46374, '2026-12-18']]) {
+    const built = build(bill(serial), template(BASE));
+    assert.deepEqual([built.problems, built.rows.map(({ values }) => pick(values, 'trade_time', 'business_date'))], [[], [[date, date]]], String(serial));
+  }
+});
+
 test('数值账号按单元格显示取值：补零、分段显示的账号查到自己的映射，不落到去零后的另一条；加了前缀等说不准的不生成', (t) => {
   const accountMappings = [{ billAccount: '00001234', officeAccount: 'MO-PADDED' }, { billAccount: '1234', officeAccount: 'MO-SHORT' }];
   const bill = (format, account = 1234) => workFile(t, [HEADERS, ['2026-12-18', '1', account, '2', 5, '', 'USD', '']], 'bill.xlsx', (sheet) => {
