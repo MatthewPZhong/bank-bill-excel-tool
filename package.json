@@ -167,6 +167,7 @@
       "!assets/app-icon-source.png",
       "!assets/.~*.xlsx",
       "!**/.DS_Store",
+      "!**/node_modules/**/*.map",
       "docs/USER_GUIDE.md"
     ],
     "win": {

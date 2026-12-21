@@ -2104,6 +2104,7 @@
   4. （独立后续 PR）xlsx 统一到 xlsx-js-style，再 −13MB 原始体积；涉及 8 个 src 文件需回归
 - **预期收益**：安装包 135MB → ~85-90MB
 - **风险/回归点**：帮助页（USER_GUIDE.md 运行时读取）、win 打包冒烟、preview 脚本仍可用（devDeps 在开发机不受影响）
+- **进展**：第 1–3 条 v3.0.5 已做（`386492dc`），上限 v3.0.7 起为 70 MB。v3.2.33 正常增长到 70.32 MB、PR #282 的 `build` 失败，改为依赖的 `.map` 不进包，`app.asar` 降到约 52 MB，上限下调到 60 MB。第 4 条（xlsx 统一到 xlsx-js-style）未做
 - **触发实施**：下个发版窗口单独 PR（纯配置改动，低风险）
 
 ### B4（P3）`recon-id-fix-scenario-ipc` smoke simulator 与真实 main.js 漂移
