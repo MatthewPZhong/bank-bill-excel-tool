@@ -645,3 +645,51 @@ test('afterBatch：每块之后等待调用方的异步钩子再读下一块', a
   assert.ok(events.every((delta) => delta === 0), '钩子等待期间不应有新行回调');
   pass.close();
 });
+
+test('探测文件头时读取出错：默认退回整文件读取（旧行为）；严格 UTF-8 模式直接报读不了，不走宽松解码', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'toolbox-csv-probe-'));
+  tempDirectories.push(directory);
+  const filePath = path.join(directory, 'gbk.csv');
+  fs.writeFileSync(filePath, Buffer.concat([Buffer.from('ID,Amount\r\n'), Buffer.from([0xd6, 0xd0]), Buffer.from(',10\r\n')]));
+  const failProbeOnce = () => {
+    const original = fs.openSync;
+    let failed = false;
+    t.mock.method(fs, 'openSync', (target, ...rest) => {
+      if (!failed && path.resolve(String(target)) === filePath) { failed = true; throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); }
+      return original.call(fs, target, ...rest);
+    });
+  };
+
+  failProbeOnce();
+  const lenient = await openToolboxCsvPass(filePath);
+  const rows = [];
+  await lenient.scanSheet(lenient.sheets[0], { onRow: (row) => rows.push(row.cells.map((cell) => cell.matchProjectionValue)) });
+  await lenient.close();
+  assert.equal(rows.length, 2);
+  assert.ok(String(rows[1][0]).includes('\ufffd'), '旧行为：整文件读取按 UTF-8 宽松解码');
+  t.mock.restoreAll();
+
+  failProbeOnce();
+  await assert.rejects(openToolboxCsvPass(filePath, { csvRejectInvalidUtf8: true }), (error) => error instanceof FileValidationError && error.code === 'FILE_READ');
+  t.mock.restoreAll();
+
+  // 没有读取故障时，严格模式照常在分块读取里拒绝。
+  const strict = await openToolboxCsvPass(filePath, { csvRejectInvalidUtf8: true });
+  await assert.rejects(strict.scanSheet(strict.sheets[0], { onRow() {} }), (error) => error.code === 'CSV_ENCODING_NOT_UTF8');
+  await strict.close();
+});
+
+// v3.2.33 共享读取层新增的严格引号选项只给新模块用：工具箱没有打开，读法必须与以前一样。
+test('csvRejectAmbiguousQuotes 默认关闭：引号没关闭、写在文字中间时照旧宽松解析；打开后报错并指出行号', async () => {
+  for (const [content, line] of [['a,b,c\r\n1,"x,10\r\n2,y,20\r\n', 2], ['a,b,c\r\n0,z,5\r\n1,5" pipe,10\r\n2,6" pipe,20\r\n', 3]]) {
+    const filePath = createCsv('quotes.csv', content);
+    const expected = (await scanValues(await openMaterialized(filePath))).rows;
+    const lenient = await openToolboxCsvPass(filePath);
+    assert.deepEqual((await scanValues(lenient)).rows, expected);
+    lenient.close();
+    const strict = await openToolboxCsvPass(filePath, { csvRejectAmbiguousQuotes: true, csvStreamChunkBytes: 7 });
+    await assert.rejects(scanValues(strict), (error) => error instanceof FileValidationError && error.code === 'CSV_QUOTE_AMBIGUOUS'
+      && error.message.includes(`「quotes.csv」第 ${line} 行`));
+    strict.close();
+  }
+});

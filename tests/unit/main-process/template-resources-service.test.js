@@ -52,7 +52,8 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
   assert.equal(new Set(TEMPLATE_RESOURCES.map((item) => item.id)).size, TEMPLATE_RESOURCES.length);
   // v3.2.30：恢复「业务OP账单」（业务OP校验的导入结构参考），37 → 38。
   // v3.2.32：平盘 9 个旧专用模板换成重做用的 10 个新模板，38 → 39。
-  assert.equal(TEMPLATE_RESOURCES.length, 39);
+  // v3.2.33：新增线下调拨单（由程序生成，仅供查看），39 → 40。
+  assert.equal(TEMPLATE_RESOURCES.length, 40);
   // 银行对账单随包文件：重复入账匹配输出样式与导入识别结构（D18），各自独立版本。
   const shared = TEMPLATE_RESOURCES.filter((item) => TEMPLATE_RESOURCES.some((other) => other !== item && other.path === item.path));
   assert.deepEqual(shared.map((item) => item.id).sort(), ['bank-statement', 'bank-statement-input']);

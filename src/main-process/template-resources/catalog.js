@@ -121,6 +121,10 @@ const TEMPLATE_RESOURCES = Object.freeze([
     id: 'refund-backfill', path: 'assets/中台退款订单回填模板.xlsx', type: 'output', readMode: 'generated',
     bindings: [binding('bank-statement-process', '中台退款订单回填输出')]
   }),
+  resource({
+    id: 'offline-allocation', path: 'assets/线下调拨单.xlsx', type: 'output', readMode: 'generated',
+    bindings: [binding('offline-allocation', '线下调拨单输出')]
+  }),
   // 枚举
   resource({
     id: 'fund-type-enum', path: 'assets/FundType枚举值.xlsx', type: 'enum', readMode: 'cached',
@@ -230,7 +234,7 @@ const TEMPLATE_RESOURCES = Object.freeze([
 const EXCLUDED_TEMPLATE_FILES = Object.freeze([
   Object.freeze({ path: 'COMMON枚举.xlsx', modules: Object.freeze(['statement-generator']) }),
   Object.freeze({ path: 'assets/余额账单模版.xlsx', modules: Object.freeze(['statement-generator', 'new-account-generator']) }),
-  Object.freeze({ path: 'assets/币种映射表.xlsx', modules: Object.freeze(['statement-generator']) })
+  Object.freeze({ path: 'assets/币种映射表.xlsx', modules: Object.freeze(['statement-generator', 'offline-allocation']) })
 ]);
 
 module.exports = {

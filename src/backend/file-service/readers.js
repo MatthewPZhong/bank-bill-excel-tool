@@ -18,6 +18,8 @@ const {
 //   仅用于 readMeaningfulRowsHead 的「只读文件头部前 N 行」场景，规避 SheetJS 全量读大文件 OOM。
 const { readXlsxStreamed } = require('../xlsx/legacy/streaming-xlsx-reader');
 const { decodeExcelStXstring } = require('../xlsx/excel-text');
+const { numberFormatSectionsFor } = require('../xlsx/number-date');
+const { inspectCsvQuotes } = require('./csv-row-parser');
 
 function ensureSupportedFile(filePath) {
   const extension = path.extname(filePath).toLowerCase();
@@ -2422,15 +2424,33 @@ function markNumberFormatCells(sheet, specials, { includeGeneral = false } = {})
 // v3.2.24 余额校验：数值单元格按数字格式显示的文本与数值不同时（如 1234 按 000000 显示为 001234）记下显示文本与数值
 //   （{ numberFormatText, numberValueText }），余额账单的账号据此核对。常规格式不记（常规格式下长数字显示成科学计数法，
 //   值本身没有歧义）。追加在已有标记上（公式的缓存结果、按原文还原的长整数同样核对）。
+//   v3.2.33 线下调拨单：按日期或时间显示的另记 { dateNumberFormat: true }，这样的数值是日期序号，不是金额；显示的文字恰好就是
+//   数值的（d 格式下的 18）也记。分段格式（正数；负数；零，或带条件）只看这个数用到的那一段，看不出用哪一段的从严算日期；
+//   读取库显示不出来的格式（dd.mm.yyyy、000,000 等，cell.w 为空）没有显示文本，只记 { numberFormatUnrendered: true }。
+//   各语言版本的内置格式文件里只有编号（中文版的「12月1日」是 58 号），读取库给不出格式代码（cell.z 为空，xlsx 只有第一格如此），
+//   显示文本是用近似的写法代替的（12/1/26、0:00:00）：看样子认出是日期、时间，同样不记显示文本。
+//   xls 里 32–36 号（「12时30分」等）读取库当成常规格式，认不出来。
+const BUILTIN_DATE_DISPLAY = /^\d{1,2}\/\d{1,2}\/\d{2}(?!\d)|^\d+:\d{2}/;
+
 function markNumberDisplayTextCells(sheet, specials) {
   const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet && sheet['!data']) ? sheet['!data'] : null);
   if (!denseRows) return;
   denseRows.forEach((row, r) => {
     if (!Array.isArray(row)) return;
     row.forEach((cell, c) => {
-      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || typeof cell.w !== 'string') return;
-      if (typeof cell.z !== 'string' || cell.z === 'General' || cell.w.trim() === String(cell.v)) return;
-      specials.addCellFacts(r, c, { numberFormatText: cell.w, numberValueText: String(cell.v) });
+      if (!cell || cell.t !== 'n' || typeof cell.v !== 'number' || cell.z === 'General') return;
+      const rendered = typeof cell.w === 'string';
+      const sameText = rendered && cell.w.trim() === String(cell.v);
+      if (typeof cell.z !== 'string') {
+        if (!sameText && rendered && BUILTIN_DATE_DISPLAY.test(cell.w)) specials.addCellFacts(r, c, { numberFormatUnrendered: true, dateNumberFormat: true });
+        return;
+      }
+      const dateNumberFormat = XLSX.SSF.is_date(cell.z) && numberFormatSectionsFor(cell.z, cell.v).some((section) => XLSX.SSF.is_date(section));
+      if (sameText && !dateNumberFormat) return;
+      specials.addCellFacts(r, c, {
+        ...(sameText ? {} : rendered ? { numberFormatText: cell.w, numberValueText: String(cell.v) } : { numberFormatUnrendered: true }),
+        ...(dateNumberFormat ? { dateNumberFormat: true } : {})
+      });
     });
   });
 }
@@ -2955,6 +2975,24 @@ function readXlsxIntegerLiterals(filePath, workbook, sheetName, candidates, { de
     else literals.set(key, /^\d+$/.test(literal) ? literal.replace(/^0+(?=\d)/, '') : null);
   }
   return (r, c) => literals.get(`${r}:${c}`);
+}
+
+// v3.2.33 线下调拨单：计算结果是错误值的公式单元格（=1/0 → #DIV/0!）。这类格统一记为 { unknownFormula }、读成空值，与「公式没有
+//   计算结果」分不开；另附 { formulaError: 错误文本 }，原有标记不变，其他调用方不看这一项。
+function markFormulaErrorCells(sheet, specials) {
+  const visit = (r, c, cell) => {
+    if (cell && cell.t === 'e' && (cell.f || cell.F)) specials.addCellFacts(r, c, { formulaError: String(cell.w || `#ERROR(${cell.v})`) });
+  };
+  const denseRows = Array.isArray(sheet) ? sheet : (Array.isArray(sheet['!data']) ? sheet['!data'] : null);
+  if (denseRows) {
+    denseRows.forEach((row, r) => { if (Array.isArray(row)) row.forEach((cell, c) => visit(r, c, cell)); });
+    return;
+  }
+  Object.keys(sheet).forEach((address) => {
+    if (address[0] === '!') return;
+    const { r, c } = XLSX.utils.decode_cell(address);
+    visit(r, c, sheet[address]);
+  });
 }
 
 // v3.2.24 余额校验：与有效范围相交的合并区域（物理坐标）。只保留区域，不为区域内每一格建标记（未映射的大片合并区域
@@ -4128,7 +4166,7 @@ function readTextIntegerLiterals(filePath, sheet, sheetName, rowLimit) {
 function readWorkbookRowsUnchecked(filePath, {
   blankrows = false, sheetName, maxRows = 0, csvMaxSourceBytes, markErrorCells = false, markCells = false, exactIsoDates = false,
   onlyTargetSheet = false, blankUncachedFormulas = false, headerOnly = false, exactSourceText = false,
-  markErrorValueRows = false, markTextSource = false
+  markErrorValueRows = false, markTextSource = false, rejectAmbiguousCsvQuotes = false
 } = {}) {
   // markErrorCells：重复账单过滤的整行证据（逐格标记 + 按原文核对格式、行摘要等）；markCells（v3.2.21 跨 Sheet 回填）：
   //   只要逐格标记（错误值、公式）与不能单独填写的区域，不做查重证据（按原文核对整张表的格式与行摘要开销大）
@@ -4151,12 +4189,16 @@ function readWorkbookRowsUnchecked(filePath, {
       if (!isOLE2 && !isZIP) {
         const body = raw[0] === 0xEF && raw[1] === 0xBB && raw[2] === 0xBF ? raw.subarray(3) : raw;
         const content = body.toString('utf-8');
+        // v3.2.33 线下调拨单：引号没关闭或写在文字中间、会把后面的列与行并进一格时报错（默认宽松，其他调用方不变）；
+        //   各行写了引号的列另附在不可枚举属性 quotedColumns 上（与返回的行一一对应），判断金额是不是被逗号拆开时用
+        const quotedColumns = rejectAmbiguousCsvQuotes ? inspectCsvQuotes(content, { blankrows }) : null;
         // 每行原文与整行摘要只用于重复账单过滤（markErrorCells）；跨 Sheet 回填只要逐格标记，不为整表逐行计算摘要
         const rows = parseCsvText(content, { blankrows, withSources: markErrorCells, withDisplayText: exactSourceText });
         const result = rowLimit > 0 ? rows.slice(0, rowLimit) : rows;
         if (result !== rows && Array.isArray(rows.displayText)) {
           Object.defineProperty(result, 'displayText', { value: rows.displayText.slice(0, result.length), enumerable: false });
         }
+        if (quotedColumns) Object.defineProperty(result, 'quotedColumns', { value: quotedColumns, enumerable: false });
         // v3.2.19 重复账单过滤：每行附该行原文的摘要（列下标 -2，见 collectSpecialCells），原文完全相同的行才可能判为重复——
         //   解析器会吞掉未加引号字段中间的引号（SALE 2" X" 与 SALE 2 X 读成同一文本）等。
         //   有不能按 UTF-8 解码的字节时，不同的原文可能解出同一替换字符（如 café、cafè 都成 caf�），
@@ -4337,6 +4379,7 @@ function readWorkbookRowsUnchecked(filePath, {
       //   把 001234 推断成 1234、把 1e3 推断成 1000。只取逐格的原文标记（sourceText）与值未知标记，不做查重的其他证据
       markTextSourceCells(filePath, targetSheetName, sheet, sheetRange, specialCells, { strictEncoding: true });
     }
+    if (specialCells && markTextSource) markFormulaErrorCells(sheet, specialCells);
     // 文本容器里只有 SpreadsheetML 2003 等数值为原生值的格式核对数字格式（网页表格、分隔符文本的数值由读取库从文本推断，按原文核对）
     if (specialCells && markTextSource && (container !== 'text' || !textContainerValuesInferred(filePath, odsContent))) {
       markNumberDisplayTextCells(sheet, specialCells);
@@ -4779,12 +4822,14 @@ function readRowsWithMetadata(filePath, expectedHeaders = [], options = {}) {
     //   单元格的行不按空行略过，由调用方逐行记为无法校验；汇总行之后出现时同样算「还有内容」
     keepCellMarkedRows = false,
     // maxRows：只读前若干物理行（SheetJS sheetRows；表类型识别复核表头用，缺省读全表）
-    maxRows = 0
+    maxRows = 0,
+    // rejectAmbiguousCsvQuotes（v3.2.33 线下调拨单）：csv 里引号的写法会把后面的列、行并进一格时报错，见 csv-row-parser.js
+    rejectAmbiguousCsvQuotes = false
   } = options;
   const rawRows = readWorkbookRows(filePath, {
     blankrows: true, sheetName, readGuard, markErrorCells: includeFullRows, markCells: includeCellMarks, exactIsoDates, onlyTargetSheet,
     blankUncachedFormulas, headerOnly, exactSourceText, markErrorValueRows: true, maxRows,
-    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks)
+    markTextSource: Boolean(includeCellMarks && includeTextSourceMarks), rejectAmbiguousCsvQuotes
   });
   // v3.2.21 B112：大账号识别拿到的行与 readRows 的 exactSourceText 一致：读取值另附长整数原文（sourceText），CSV 显示值不用
   const sourceTextByRow = rawRows.sourceText instanceof Map ? rawRows.sourceText : null;

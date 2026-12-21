@@ -233,7 +233,9 @@ const ALL_MODULE_IDS = Object.freeze([
   'duplicate-inbound-match', // v3.0.15 重复入金匹配
   'position-reconciliation-process', // v3.0.24 平盘对账数据处理（前端占位）
   'amazon-inbounds',         // v3.2.26 Amazon Inbounds单管理
-  'biz-op-check'             // v3.2.30 业务OP校验（由下线的 biz-op-recon 重做，id 不同，旧数据不读）
+  'biz-op-check',            // v3.2.30 业务OP校验（由下线的 biz-op-recon 重做，id 不同，旧数据不读）
+  'table-file-processing',   // v3.2.33 表格文件数据处理（默认不启用）
+  'offline-allocation'       // v3.2.33 线下调拨单制作
 ]);
 
 const CURRENT_MODULE_KEY = 'current_module';

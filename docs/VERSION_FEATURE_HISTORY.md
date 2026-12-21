@@ -1,5 +1,22 @@
 # 版本功能变更清单
 
+## v3.2.33（2026-12-21）
+
+本轮包含 4 个分支，均以 `v3.2.32` 标签（`336c0e8f`）为基线。release 先合入 `origin/main` 的 `cd1e9675`（v3.2.32 发布记录，`bf4dbbf7`），再依次 `--no-ff` 合入：`fix/amazon-inbounds-stale-scroll-load`（`f8c2bc0e` → `a31715d3`）、`feat/table-file-processing`（`e2d6503b` → `843bd7c0`）、`feat/amazon-inbounds-batch-file-suffix`（`1c581ed6` → `cde6fb89`）、`feat/offline-allocation`（`29d6b8f8` → `70d79951`）。集成审查前 4 轮的修复为 `b8dcc40d`、`e14a4adc`、`f2ec58a6`、`2271a1e3`。spec 见 `changes/v3.2.33/feat/<分支>/spec.md`。
+
+- **表格文件数据处理**（[spec](../changes/v3.2.33/feat/table-file-processing/spec.md) D1–D19、R1–R20，[TechDoc](../changes/v3.2.33/feat/table-file-processing/techdoc.md)）：新模块 `table-file-processing`，主库四张表（`table_file_flows`、`table_file_runs`、`table_file_run_inputs`、`table_file_run_outputs`）只存流程与执行记录。后台线程单遍分流（`engine.js`）：读取复用工具箱的 `streamMergeInputFile`，打开本模块专用的读取选项（csv 严格 UTF-8、拒绝会并格的引号，xlsx 遇到大写 `_XHHHH_` 拒绝、没有保存计算结果的公式报错）；xlsx 写出复用 `createToolboxOutputWriter`，csv 为新写的带 BOM 流式写出；输出先写在「.处理中」文件夹，行数核对一致后改名，失败或取消时删除。
+- **线下调拨单制作**（[spec](../changes/v3.2.33/feat/offline-allocation/spec.md) D1–D10，[TechDoc](../changes/v3.2.33/feat/offline-allocation/techdoc.md)，[README](../src/main-process/offline-allocation/README.md)）：新模块 `offline-allocation`，主库 `offline_allocation_*` 六张表，原始账单存 `{userData}/offline-allocation/source-files/<sha256>`。20 列定义在 `definitions.js`，取值与核对在 `row-builder.js`：金额全程按十进制文本处理，日期序号与原生日期按存的那一天，数值账号按单元格显示取值。读取层的共享改动都是可选参数（`readers.js` 的 `rejectAmbiguousCsvQuotes`、公式错误值标记），网银账单等原有调用方行为不变。模板文件 `assets/线下调拨单.xlsx` 在「设置 → 模板文件」登记为由程序生成。
+- **csv 数字被逗号拆开的识别**（调拨单 spec 第 5 节，表格处理 TechDoc §17、§18）：新增 `file-service/csv-split-number.js`，两个新模块共用。做法是把可能被没加引号的逗号拆开的几格拼回去，比较哪种读法与表头、与别的行更一致：有把握时拒绝，没把握时提示。已知限制见 B333、B334。
+- **Amazon Batch # 改为文件后六位**（[spec](../changes/v3.2.33/feat/amazon-inbounds-batch-file-suffix/spec.md) D1–D4、R1–R10）：不存新列、没有迁移，Batch # 由 Ref 派生（`values.js` `displayBatchNumber`），`batch_no` 仍是当天序号，Ref 与 payment_id 的取值不变。回导时 Batch # 用 `batchCellMatchesRef` 核对；来源认定新增 `renumberedCorrections`（R6）、`misplacedRows`（R7），以及 R9、R10 的从严拒绝（`lineage-renumbered`、`lineage-redated`、`cross-date-duplicate`）。
+- **Amazon 数据管理续载**（B325）：续载只认本次渲染、且仍在页面上的滚动区；界面生命周期用例的换栏断言改看切换后的第一次请求。
+- **工具箱写出器**（B330，表格处理 TechDoc §12 #1）：`toolbox-output-writer.js` 按来源单元格的列号写出，第一列单元格不存在的行不再左移；回归用例在 `tests/unit/main-process/toolbox-output-writer.test.js`。
+- **共享 xlsx 读取**：`xlsx/number-date.js` 新增 `numberFormatSectionsFor` / `classifyNumberFormatFor`，按数值实际用到的那一段归类格式；`excel-text.js` 的 `decodeExcelStXstring` 新增 `rejectUppercaseEscape` 选项。都只在两个新模块里打开，工具箱与资金对账不变（B52、B329）。
+- **测试**：新增集成脚本 `table-file-processing-flow`、`offline-allocation-pipeline` 与 smoke `offline-allocation`；`amazon-inbounds-pipeline`、Amazon smoke 与界面生命周期用例补充 Batch # 与来源认定；界面生命周期用例共 705 项。
+
+审查：表格处理、调拨单、Amazon 三条分支各做了 3、4、1 轮 Codex 审查；release 集成后 5 轮，P1 依次为 10、5、7、7、6 条，没有收敛。前 4 轮修复或登记，第 5 轮的意见未修，登记 B334。
+
+已知限制与顺延：见 `changes/v3.2.33/release.md`「遗留项处置」。
+
 ## v3.2.32（2026-12-17）
 
 本轮包含 3 个分支，均以 `v3.2.31` 标签（`907df0e6`）为基线，依次 `--no-ff` 合入：`feat/amazon-inbounds-daily-batch`（`0f7e442f` → `77f466f6`）、`feat/position-redo-ui-templates`（`0dcd492d` → `9a9a189e`）、`feat/vcc-finop-feedback-v3232`（`faa11a0c` → `d4f52f64`）。集成审查的修复为 `99a59c0d`。spec 见 `changes/v3.2.32/feat/<分支>/spec.md`。

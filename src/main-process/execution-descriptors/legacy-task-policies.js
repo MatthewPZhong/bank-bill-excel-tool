@@ -176,6 +176,28 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('bizOpCheck:data:list', 'read-only-query'),
   createExcludePolicy('bizOpCheck:run:preflight', 'preview-only'),
   createExcludePolicy('bizOpCheck:cancel', 'cancel-active-task'),
+  // v3.2.33 表格文件数据处理：状态、流程与执行记录查询（只读）；读样例文件与导入文件只读表头、结果放内存；
+  //   取消只设取消标记。保存 / 删除流程、运行、删除与导出记录走 support action
+  createExcludePolicy('tableFileProcessing:state', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:flow:get', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:records:list', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:records:get', 'read-only-query'),
+  createExcludePolicy('tableFileProcessing:flow:read-sample', 'staging-preflight-only'),
+  createExcludePolicy('tableFileProcessing:files:import', 'staging-preflight-only'),
+  createExcludePolicy('tableFileProcessing:cancel', 'cancel-active-task'),
+  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板文件后的预检与放弃预检（账单只写暂存目录）。
+  //   入库、模板写入与各类导出走 support action
+  createExcludePolicy('offlineAllocation:state', 'read-only-query'),
+  createExcludePolicy('offlineAllocation:template:list', 'read-only-query'),
+  createExcludePolicy('offlineAllocation:data:list-rows', 'read-only-query'),
+  createExcludePolicy('offlineAllocation:data:list-files', 'read-only-query'),
+  createExcludePolicy('offlineAllocation:data:preview-file', 'read-only-query'),
+  createExcludePolicy('offlineAllocation:import:prepare', 'staging-preflight-only'),
+  createExcludePolicy('offlineAllocation:import:discard', 'staging-preflight-only'),
+  createExcludePolicy('offlineAllocation:template:prepare-import', 'staging-preflight-only'),
+  createExcludePolicy('offlineAllocation:template:prepare-update', 'staging-preflight-only'),
+  createExcludePolicy('offlineAllocation:template:discard-import', 'staging-preflight-only'),
+  createExcludePolicy('offlineAllocation:template-file:prepare-import', 'staging-preflight-only'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

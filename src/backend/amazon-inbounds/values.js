@@ -322,6 +322,7 @@ function formatApprovedOnText(iso) {
   return approvedOnText(iso, true);
 }
 
+// 以下 BatchNumber / batchNo 指当天序号（库里的 batch_no），不是关联表「Batch #」列显示的值（见 displayBatchNumber）。
 // digits：4 位（v3.2.32 起按天编号）或 6 位（之前的全局流水，旧写法）。
 function isBatchNumberText(value, digits = BATCH_NUMBER_DIGITS) {
   return typeof value === 'string' && new RegExp(`^\\d{${digits}}$`).test(value);
@@ -332,7 +333,7 @@ function formatBatchNumber(number, digits = BATCH_NUMBER_DIGITS) {
   return String(number).padStart(digits, '0');
 }
 
-// 单元格里的 Batch #：文本或数值都接受，不足 digits 位的补前导零（Excel 把文本转成数值后会丢前导零）；全 0 不是有效号码。
+// 单元格里的序号：文本或数值都接受，不足 digits 位的补前导零（Excel 把文本转成数值后会丢前导零）；全 0 不是有效号码。
 function normalizeBatchNumber(value, digits = BATCH_NUMBER_DIGITS) {
   const text = cellText(value);
   if (!new RegExp(`^\\d{1,${digits}}$`).test(text)) return '';
@@ -347,7 +348,7 @@ function allocateBatchNumbers(maxExisting, count) {
   return Array.from({ length: count }, (_item, index) => formatBatchNumber(start + index));
 }
 
-// 制单日期：本机日期 YYYYMMDD。Batch # 按它每天从 0001 起编，payment_id 与 Ref 都以它开头。
+// 制单日期：本机日期 YYYYMMDD。当天序号按它每天从 0001 起编，payment_id 与 Ref 都以它开头。
 function batchDateFromDate(date) {
   return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
 }
@@ -378,7 +379,7 @@ function fileNameRefSuffix(fileName) {
   return new RegExp(`^\\d{${REF_FILE_SUFFIX_DIGITS}}$`).test(suffix) ? suffix : '';
 }
 
-// Ref = 制单日期 YYYYMMDD + 4 位 Batch # + "-" + 文件名后 6 位，如 202612170001-123456。文件名不合规时返回空串。
+// Ref = 制单日期 YYYYMMDD + 4 位当天序号 + "-" + 文件名后 6 位，如 202612170001-123456。文件名不合规时返回空串。
 function buildRef(batchDate, batchNo, fileName) {
   const suffix = fileNameRefSuffix(fileName);
   if (!suffix || !isCompactCalendarDate(batchDate) || !isBatchNumberText(batchNo)) return '';
@@ -388,24 +389,36 @@ function buildRef(batchDate, batchNo, fileName) {
 const REF_PATTERN = new RegExp(`^(\\d{8})(\\d{${BATCH_NUMBER_DIGITS}})-(\\d{${REF_FILE_SUFFIX_DIGITS}})$`);
 const LEGACY_REF_PATTERN = /^\d{8}$/;
 
-// 关联表里的 Ref → { ref, batchDate, batchNo, legacy }；认不出来时返回 null。
-//   新写法：日期须是真实日期，batchNo 取 Ref 里的 4 位号（调用方核对它与 Batch # 列一致）。
-//   旧写法（v3.2.32 之前制单）：8 位数字，就是制单日期；当时只校验 8 位数字，这里照旧，batchNo 为空（Batch # 列是 6 位）。
+// 关联表里的 Ref → { ref, batchDate, batchNo, fileSuffix, legacy }；认不出来时返回 null。
+//   新写法：日期须是真实日期，batchNo 取 Ref 里的 4 位当天序号（从 0001 起，0000 不认），fileSuffix 为文件后 6 位（可以全是 0）。
+//   旧写法（v3.2.32 之前制单）：8 位数字，就是制单日期；当时只校验 8 位数字，这里照旧，batchNo、fileSuffix 为空（序号在 Batch # 列，6 位）。
 function parseLinkRef(value) {
   const text = cellText(value);
   const match = text.match(REF_PATTERN);
   if (match) {
-    return isCompactCalendarDate(match[1]) ? { ref: text, batchDate: match[1], batchNo: match[2], legacy: false } : null;
+    if (!isCompactCalendarDate(match[1]) || !normalizeBatchNumber(match[2])) return null;
+    return { ref: text, batchDate: match[1], batchNo: match[2], fileSuffix: match[3], legacy: false };
   }
-  return LEGACY_REF_PATTERN.test(text) ? { ref: text, batchDate: text, batchNo: '', legacy: true } : null;
+  return LEGACY_REF_PATTERN.test(text) ? { ref: text, batchDate: text, batchNo: '', fileSuffix: '', legacy: true } : null;
 }
 
-// Batch # 的位数跟着 Ref 的写法走：新写法 4 位，旧写法 6 位。
-function batchDigitsFor(parsedRef) {
-  return parsedRef && parsedRef.legacy ? LEGACY_BATCH_NUMBER_DIGITS : BATCH_NUMBER_DIGITS;
+// 关联表「Batch #」列的值（v3.2.33）：文件后 6 位，取自这一行的 Ref；同一个文件的行都相同，不能当行的键。
+//   旧写法（Ref 只有 8 位日期）的行仍是原来的 6 位流水：payment_id 里的号只存在这一列，换掉后导出再导回就认不出是哪一行。
+function displayBatchNumber(row) {
+  const parsedRef = parseLinkRef(row.ref);
+  return parsedRef && !parsedRef.legacy ? parsedRef.fileSuffix : row.batchNo;
 }
 
-// payment_id = 制单日期 YYYYMMDD + "-" + Batch #。旧行的制单日期就是它的 8 位 Ref，所以旧行的 payment_id 不变。
+// 回导时「Batch #」列与新写法 Ref 的核对：等于 Ref 的后 6 位；或等于 Ref 里的 4 位当天序号（v3.2.32 导出的文件是这样写的）。
+//   Excel 转成数值丢掉的前导零先补上。文件后 6 位可以是 000000，所以不用 normalizeBatchNumber（它不认全 0）。
+function batchCellMatchesRef(value, parsedRef) {
+  const text = cellText(value);
+  if (!/^\d+$/.test(text)) return false;
+  return text.padStart(REF_FILE_SUFFIX_DIGITS, '0') === parsedRef.fileSuffix
+    || text.padStart(BATCH_NUMBER_DIGITS, '0') === parsedRef.batchNo;
+}
+
+// payment_id = 制单日期 YYYYMMDD + "-" + 当天序号。旧行的制单日期就是它的 8 位 Ref，所以旧行的 payment_id 不变。
 function buildPaymentId(batchDate, batchNo) {
   return `${batchDate}-${batchNo}`;
 }
@@ -421,8 +434,8 @@ function rawRowFingerprint(row) {
 
 module.exports = {
   allocateBatchNumbers,
+  batchCellMatchesRef,
   batchDateFromDate,
-  batchDigitsFor,
   buildPaymentId,
   buildRef,
   canonicalDecimal,
@@ -431,6 +444,7 @@ module.exports = {
   DECIMAL_PROBLEM,
   decimalLexicalToText,
   decimalsEqual,
+  displayBatchNumber,
   excelDecimalProblem,
   excelSerialToIso,
   fileNameRefSuffix,

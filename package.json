@@ -1,6 +1,6 @@
 {
   "name": "bank-bill-excel-tool",
-  "version": "3.2.32",
+  "version": "3.2.33",
   "description": "清结算小助手",
   "main": "src/main.js",
   "author": {
@@ -167,6 +167,7 @@
       "!assets/app-icon-source.png",
       "!assets/.~*.xlsx",
       "!**/.DS_Store",
+      "!**/node_modules/**/*.map",
       "docs/USER_GUIDE.md"
     ],
     "win": {

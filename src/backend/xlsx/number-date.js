@@ -434,6 +434,86 @@ function classifyExcelNumberFormatUncached(formatCode) {
   });
 }
 
+// 格式代码按分号拆段；引号、转义与方括号里的分号不算。
+function splitNumberFormatSections(formatCode) {
+  const source = String(formatCode == null ? '' : formatCode);
+  const sections = [];
+  let start = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\\' || ch === '_' || ch === '*') i += 1;
+    else if (ch === '"' || ch === '[') {
+      const end = source.indexOf(ch === '"' ? '"' : ']', i + 1);
+      if (end < 0) break;
+      i = end;
+    } else if (ch === ';') {
+      sections.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  sections.push(source.slice(start));
+  return sections;
+}
+
+// 段里的条件（[>=1000]）→ 数值是否满足；没有条件返回 null。
+function numberFormatCondition(section) {
+  const match = /\[(<=|<>|>=|[=<>])\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\]/i.exec(section.replace(/"[^"]*"|\\./g, ''));
+  if (!match) return null;
+  const limit = Number(match[2]);
+  switch (match[1]) {
+    case '=': return (value) => value === limit;
+    case '<>': return (value) => value !== limit;
+    case '>': return (value) => value > limit;
+    case '>=': return (value) => value >= limit;
+    case '<': return (value) => value < limit;
+    default: return (value) => value <= limit;
+  }
+}
+
+const NUMBER_FORMAT_SECTIONS_CACHE = new Map();
+
+function parsedNumberFormatSections(formatCode) {
+  const cached = NUMBER_FORMAT_SECTIONS_CACHE.get(formatCode);
+  if (cached !== undefined) return cached;
+  let sections = splitNumberFormatSections(formatCode);
+  // 文字段（含 @，或第四段）总是最后一段，数值不用它。
+  if (sections.length === 4 || (sections.length > 1 && stripFormatLiterals(sections.at(-1)).visible.includes('@'))) sections = sections.slice(0, -1);
+  const parsed = { sections, conditions: sections.slice(0, 2).map(numberFormatCondition) };
+  if (NUMBER_FORMAT_SECTIONS_CACHE.size >= NUMBER_FORMAT_CLASS_CACHE_LIMIT) NUMBER_FORMAT_SECTIONS_CACHE.clear();
+  NUMBER_FORMAT_SECTIONS_CACHE.set(formatCode, parsed);
+  return parsed;
+}
+
+// 这个数值按格式代码的哪一段显示（v3.2.33，线下调拨单与表格文件数据处理用）：正数；负数；零，前两段可以各带一个条件。
+//   返回可能的几段，通常只有一段。带条件而又有段没写条件时（[>100]0.00;h:mm;0），各程序选的不一样，两种取法不同就都列出来，
+//   由调用方按拿不准处理；哪一段都轮不到时算常规格式。
+function numberFormatSectionsFor(formatCode, rawValue) {
+  const { sections, conditions: [firstMeets, secondMeets] } = parsedNumberFormatSections(String(formatCode == null ? '' : formatCode));
+  const value = Number(rawValue);
+  if (sections.length > 3 || !Number.isFinite(value)) return sections;
+  const [first, second, third] = sections;
+  if (sections.length === 1) return !firstMeets || firstMeets(value) ? [first] : [first, 'General'];
+  // 没写条件的段按位置算：第一段是正数（只有两段时含零），第二段是负数（只有两段时是其余的）。
+  const inFirst = firstMeets ? firstMeets(value) : value > 0 || (value === 0 && third === undefined);
+  const inSecond = secondMeets ? secondMeets(value) : value < 0 || third === undefined;
+  const byPosition = inFirst ? first : (inSecond ? second : third ?? 'General');
+  if (!firstMeets && !secondMeets) return [byPosition];
+  // 另一种取法：先看写了的条件，都不满足时用没写条件的那一段。
+  let byCondition = firstMeets && secondMeets ? third ?? first : second;
+  if (firstMeets && firstMeets(value)) byCondition = first;
+  else if (secondMeets && secondMeets(value)) byCondition = second;
+  return byCondition === byPosition ? [byPosition] : [byPosition, byCondition];
+}
+
+// 按这个数值实际用到的那一段归类；几种可能的归类不一致时返回 null（拿不准是金额还是日期）。
+function classifyNumberFormatFor(formatCode, rawValue) {
+  const whole = classifyExcelNumberFormat(formatCode);
+  // 整条里都没有日期、时间的写法，哪一段都不是日期。
+  if (!whole.isDateLike) return whole;
+  const classes = numberFormatSectionsFor(formatCode, rawValue).map(classifyExcelNumberFormat);
+  return classes.every(({ kind, isElapsedTime }) => kind === classes[0].kind && isElapsedTime === classes[0].isElapsedTime) ? classes[0] : null;
+}
+
 function isScientificNumberFormat(formatCode) {
   return classifyExcelNumberFormat(formatCode).isScientific;
 }
@@ -624,6 +704,7 @@ module.exports = {
   addIntegerToDecimal,
   classifyExcelNumberFormat,
   classifyMinuteMonthTokens,
+  classifyNumberFormatFor,
   classifyNumericLexical,
   classifyNumericOutput,
   decimalComparable,
@@ -633,6 +714,7 @@ module.exports = {
   isBuiltinNumberFormat,
   isLeapYear,
   isScientificNumberFormat,
+  numberFormatSectionsFor,
   parseDecimalLexical,
   parseOoxmlWallClock,
   serial1904To1900,

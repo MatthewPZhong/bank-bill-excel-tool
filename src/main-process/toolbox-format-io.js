@@ -119,6 +119,8 @@ async function streamToolboxPassTables(pass, options = {}) {
   );
   const onHeader = typeof options.onHeader === 'function' ? options.onHeader : null;
   const onDataRow = typeof options.onDataRow === 'function' ? options.onDataRow : null;
+  // 可选：按匹配文本看是空行、但调用方仍要当作有内容的行（如只含错误值或未计算公式的行）。不传时行为不变。
+  const isExtraMeaningfulRow = typeof options.isExtraMeaningfulRow === 'function' ? options.isExtraMeaningfulRow : null;
   const sourceRegistryResolver = options.sourceRegistryResolver || new Map();
   sourceRegistryResolver.set(pass.sourceRegistryId, pass.sourceRegistry);
 
@@ -169,7 +171,7 @@ async function streamToolboxPassTables(pass, options = {}) {
         },
         onRow: (row, sheetMeta) => {
           currentSheetMeta = sheetMeta;
-          if (!isToolboxRowMeaningful(row, projectionProfile)) return;
+          if (!isToolboxRowMeaningful(row, projectionProfile) && !(isExtraMeaningfulRow && isExtraMeaningfulRow(row))) return;
           meaningfulRowCount += 1;
 
           if (!firstMeaningfulSeen) {

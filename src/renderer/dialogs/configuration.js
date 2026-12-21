@@ -1891,8 +1891,10 @@
 
     // v3.2.18「特征值管理」（原「筛选特征值」）：新增、选中修改、删除特征值；【保存】与确认删除立即写入模板（spec D7）。
     //   getUsage()：各弹窗草稿中选用各特征值的字段；onChange(list)：保存或删除成功后回传最新列表；onClose()：弹窗关闭。
+    //   saveFeatureFilters：写入接口，默认写网银账单模板；线下调拨单制作传入自己的接口。
     function createFeatureFilterManagerDialog({
       templateId, headers = [], featureFilters = [], getUsage, onChange, onClose,
+      saveFeatureFilters = (payload) => api.templates.saveFeatureFilters(payload),
       resultUncertain: initialResultUncertain = false, onResultUncertain
     }) {
       const overlay = createOverlay();
@@ -2096,7 +2098,7 @@
               const nextList = currentList.filter((item) => String(item.id) !== String(target.id));
               let result;
               try {
-                result = await api.templates.saveFeatureFilters({ templateId, featureFilters: nextList });
+                result = await saveFeatureFilters({ templateId, featureFilters: nextList });
               } catch (error) {
                 result = { status: 'error', message: error.message || '删除特征值失败' };
               } finally { confirmScope.finish(handle); }
@@ -2157,7 +2159,7 @@
         if (!handle) return;
         let result;
         try {
-          result = await api.templates.saveFeatureFilters({ templateId, featureFilters: nextList });
+          result = await saveFeatureFilters({ templateId, featureFilters: nextList });
         } catch (error) {
           result = { status: 'error', message: error.message || '保存特征值失败' };
         } finally { writeScope.finish(handle); }
@@ -10098,7 +10100,12 @@
     //   带「库」读着别扭，且 gateway 既有文案为「网关对账单数据」（硬约束行为不变）→ 此处用不带「库」的表名。
     //   仅含三张可删表（与后端 LINKED_DELETE_ALLOWED_TABLES 同口径）；默认 gateway-bill。
 
-    return Object.freeze({ looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog });
+    // 线下调拨单制作的映射关系管理（src/renderer/dialogs/offline-allocation.js）复用的日期格式说明与过滤提示。
+    const describeTemplateDateFormat = (value) => (TEMPLATE_DATE_FORMAT_OPTIONS.find((option) => option.value === value) || { label: '' }).label;
+    const templateDateFormatRowTips = TEMPLATE_DATE_FORMAT_ROW_TIPS;
+    const rowFilterFieldCompareHint = ROW_FILTER_FIELD_COMPARE_HINT;
+
+    return Object.freeze({ createRowFilterRulesDialog, createDateFormatDialog, createFeatureFilterManagerDialog, createLogicValueDialog, titleTipsHtml, bindFloatingTips, parseLogicValueFeatureCandidate, describeLogicValueCandidate, renderFeatureFilterOptions, findFeatureFilterById, describeTemplateDateFormat, templateDateFormatRowTips, rowFilterFieldCompareHint, looksLikeRegexLiteral, parseRegexLiteral, createExportScopeDialog, createMonthlyBalanceExportDialog, createManualBalanceSeedDialog, cloneBigAccountItems, formatBigAccountCurrencySummary, getBigAccountCurrencyTitle, normalizeCurrencyOptionEntry, getCurrencyOptionEntries, getCurrencyOptionLabel, getCurrencySuggestion, getSelectValues, collectMappingDraftFromTable, createTemplateRenameDialog, createTemplateImportNameDialog, createBigAccountSelectionDialog, createBigAccountManagerDialog, createCurrencyBigAccountMappingDialog, renderTemplateTableRows, createTemplateManagerDialog, createMappingDialog, createAmountSplitRulesDialog, createBillSplitMappingsDialog, createBillSplitRowsDialog, createAccountMappingDialog, createDuplicateRowsReviewDialog, createAccountMappingMigrationDialog, createChannelAccountMappingConflictDialog });
   }
   global.ConfigurationDialogs = Object.freeze({ createConfigurationDialogs, buildBalanceSeedConfirmationRequest });
 })(window);

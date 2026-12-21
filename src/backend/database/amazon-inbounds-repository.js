@@ -1,8 +1,8 @@
 'use strict';
 
 // v3.2.26：Amazon Inbounds单管理仓储。表由 migrations.ensureAmazonInboundsSupport 建立。
-//   只做读写，不做换算：制单日期、Batch #、USD、Ref 由服务层算好传入。
-//   v3.2.32 起关联表行的键是（制单日期 batch_date, Batch #）：Batch # 按天编号，旧行保留 6 位全局流水。每个写操作一个事务，结束时修订号加 1；
+//   只做读写，不做换算：制单日期、当天序号（batch_no）、USD、Ref 由服务层算好传入。
+//   v3.2.32 起关联表行的键是（制单日期 batch_date, 当天序号 batch_no）：序号按天编，旧行保留 6 位全局流水。每个写操作一个事务，结束时修订号加 1；
 //   调用方带上预检时读到的修订号（expectedRevision），事务内不一致即整体回滚（AmazonInboundsStateChangedError）。
 //   覆盖或删除关联表行之前，把原行写进 amazon_inbounds_link_history。
 
@@ -50,7 +50,7 @@ const RAW_ROW_SELECT = `
   r.approved_on AS approvedOn, r.fingerprint
 `;
 
-// 关联表的排序：制单日期、Batch #。
+// 关联表的排序：制单日期、当天序号。
 const LINK_ORDER = 'batch_date, batch_no';
 
 function compareLinkRows(left, right) {
@@ -158,7 +158,7 @@ function insertLinkRows(db, rows, { runId = null, updatedAt }) {
   }
 }
 
-// 某个制单日期现有的最大 Batch #（只看 4 位号；旧行的 6 位全局流水不参与按天编号）。
+// 某个制单日期现有的最大当天序号（只看 4 位号；旧行的 6 位全局流水不参与按天编号）。
 function getMaxBatchNumber(db, batchDate) {
   const row = db.prepare(`
     SELECT MAX(batch_no) AS maxBatch FROM amazon_inbounds_link_rows WHERE batch_date = ? AND length(batch_no) = 4
@@ -259,7 +259,7 @@ function listRemakeItems(db, rawRowIds) {
 
 // 制单 / 重新制单落库：写运行记录、新增关联表行、覆盖已有行的汇率 / USD / Ref，并把涉及的文件标为已制单。
 //   inserts：新行（含 batchDate、batchNo、rawRowId、rawFileId）；updates：[{ id, fxRate, usd, ref }]。
-//   运行记录的 ref 存制单日期，batch_from / batch_to 存本次涉及的行里最小、最大的 payment_id（日期-Batch #）。
+//   运行记录的 ref 存制单日期，batch_from / batch_to 存本次涉及的行里最小、最大的 payment_id（日期-当天序号）。
 function applyRun(db, { expectedRevision, kind, fxRate, ref, createdAt, inserts = [], updates = [], linkedFileIds = [], historyOperation }) {
   if (!inserts.length && !updates.length) throw new TypeError('没有需要制单的行');
   return writeTransaction(db, expectedRevision, () => {
@@ -298,7 +298,7 @@ function getRun(db, runId) {
   `).get(runId) || null;
 }
 
-// 关联表的一页，按制单日期、Batch # 排序；给了 batchDate（YYYYMMDD）时只取这一天。
+// 关联表的一页，按制单日期、当天序号排序；给了 batchDate（YYYYMMDD）时只取这一天。
 //   按内容查询由服务层在显示文本上做（金额、时间的显示写法与存储写法不同）。
 function listLinkRows(db, options = {}) {
   assertLinkRowsMigrated(db);
@@ -317,7 +317,7 @@ function countLinkRows(db, { batchDate } = {}) {
   return Number(db.prepare(`SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows ${where}`).get(...params).total);
 }
 
-// 按 id 取关联表行，按制单日期、Batch # 排序；已不存在的 id 不返回。
+// 按 id 取关联表行，按制单日期、当天序号排序；已不存在的 id 不返回。
 function listLinkRowsByIds(db, ids) {
   return linkRowsByIds(db, Array.isArray(ids) ? ids : []).sort(compareLinkRows);
 }
@@ -326,7 +326,7 @@ function countLinkRowsByRun(db, runId) {
   return db.prepare('SELECT COUNT(*) AS total FROM amazon_inbounds_link_rows WHERE run_id = ?').get(runId).total;
 }
 
-// 某次运行的行现在的行数与 payment_id（制单日期-Batch #）起止，取法与运行记录相同（字符串最小、最大）。
+// 某次运行的行现在的行数与 payment_id（制单日期-当天序号）起止，取法与运行记录相同（字符串最小、最大）。
 //   回导可能改了这些行的日期、号码或删掉边界行，运行记录里存的起止会过时；没有行时 first、last 为 null。
 function linkRowRangeByRun(db, runId) {
   const row = db.prepare(`
@@ -355,7 +355,7 @@ function listDetachedRawRows(db) {
 
 // 原始行在关联表里留过痕的写法（7 个业务列，不重复）：回导、重新制单、删除之前留下的每一份快照都算。
 //   回导关联表时按这些写法把行认回原始行——导回的可能是较早导出的文件，行里是某一次更正之前的写法；
-//   只按现在的写法认的话，认不出来的行会按 Batch # 沿用来源，而那个号可能已经是另一笔的了。
+//   只按现在的写法认的话，认不出来的行会按号码沿用来源，而那个号可能已经是另一笔的了。
 //   只列仍在库里的原始行；与它现在挂着的那一行写法相同的不列（调用方手里已经有了）。
 const WRITING_COLUMNS = Object.freeze([
   ['storeName', 'store_name'], ['amazonSellerId', 'amazon_seller_id'], ['statementNumber', 'statement_number'],
@@ -465,7 +465,7 @@ function deleteRawFile(db, { fileId, expectedRevision, recordedAt, historyOperat
 }
 
 // 回导关联表（整表替换，或只替换某一个制单日期，由调用方给出的 removedIds / modified 决定）：删除、修改的行先留痕。
-//   修改的行与库里那一行的键（制单日期、Batch #）相同，键不改。来源（原始行、原始文件、运行 id）由调用方按业务列算好带在行上：
+//   修改的行与库里那一行的键（制单日期、当天序号）相同，键不改。来源（原始行、原始文件、运行 id）由调用方按业务列算好带在行上：
 //   修改的行没带来源时保留原来的；新增的行没带时没有来源。来源可能在行之间互换，所以先清空再写，避免中途撞上唯一索引。
 function replaceLinkRows(db, { expectedRevision, removedIds = [], modified = [], added = [], recordedAt, updateOperation, deleteOperation }) {
   return writeTransaction(db, expectedRevision, () => {

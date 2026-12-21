@@ -80,7 +80,7 @@ async function run() {
       const service = createService();
       const listed = await service.list();
       assert.equal(listed.status, 'success');
-      assert.equal(listed.resources.length, 39);
+      assert.equal(listed.resources.length, 40);
       const ids = new Set(listed.resources.map((item) => item.id));
       for (const { resourceId } of LEGACY_VERSIONS) {
         assert.equal(ids.has(resourceId), false, resourceId);

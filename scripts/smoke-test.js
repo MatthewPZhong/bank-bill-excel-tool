@@ -29,6 +29,8 @@ const { runScenarioC1DefaultsSmokeTests } = require('./smoke/scenario-c1-default
 const { runAmazonInboundsSmokeTests } = require('./smoke/amazon-inbounds');
 // v3.2.30：业务OP校验 — 容差边界、区间端点、精确金额与替换粒度
 const { runBizOpCheckSmokeTests } = require('./smoke/biz-op-check');
+// v3.2.33：线下调拨单制作 — 表头合同、取值口径与最短主链路
+const { runOfflineAllocationSmokeTests } = require('./smoke/offline-allocation');
 
 async function run() {
   const context = createSmokeContext();
@@ -54,10 +56,12 @@ async function run() {
   runRenderStatusBoxSmokeTests();
   // v2.1.7 round 2 R5：F1 默认 AND（仅新建）+ pickConditionsLogicChecked + 资金红线三层护栏 + 引擎 fallback OR 回归
   runScenarioC1DefaultsSmokeTests();
-  // v3.2.26：Amazon Inbounds单管理 USD 舍入、汇率校验、Batch # 续号与导入 → 制单 → 结果表
+  // v3.2.26：Amazon Inbounds单管理 USD 舍入、汇率校验、当天序号续号与导入 → 制单 → 结果表
   await runAmazonInboundsSmokeTests();
   // v3.2.30：业务OP校验容差边界、区间 (S,E]、精确金额与按（类型，日期，BU）替换
   runBizOpCheckSmokeTests();
+  // v3.2.33：线下调拨单制作表头合同、取值口径与建模板 → 导入 → 导出
+  await runOfflineAllocationSmokeTests();
   console.log('smoke test passed');
 }
 

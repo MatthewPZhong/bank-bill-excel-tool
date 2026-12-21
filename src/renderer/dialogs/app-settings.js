@@ -9,7 +9,7 @@
 //   BACKEND_RESET_MODULE_IDS 一致（tests/unit/archive-center-ui-contract.test.js 核对）。
 const ARCHIVE_HIDDEN_MODULE_IDS = Object.freeze(['position-reconciliation-process']);
 // 不接存档中心的模块（数据由模块自己的数据管理查看与导出）：存档的模块筛选与期限模块清单里都没有它们。
-const ARCHIVE_UNUSED_MODULE_IDS = Object.freeze(['amazon-inbounds', 'biz-op-check']);
+const ARCHIVE_UNUSED_MODULE_IDS = Object.freeze(['amazon-inbounds', 'biz-op-check', 'table-file-processing', 'offline-allocation']);
 
 function listArchiveVisibleModules() {
   return Object.values(MODULES).filter((module) => !ARCHIVE_HIDDEN_MODULE_IDS.includes(module.id));
@@ -281,7 +281,7 @@ function createArchiveCenterPreviewApi() {
           retentionDays,
           retentionDaysByModule: { ...retentionDaysByModule },
           retentionModules: [
-            // 与正式后端一致：Amazon Inbounds单管理、业务OP校验不接存档中心，期限清单里没有它们
+            // 与正式后端一致：Amazon Inbounds单管理、业务OP校验、表格文件数据处理、线下调拨单制作不接存档中心，期限清单里没有它们
             ...listArchiveVisibleModules()
               .filter((module) => !ARCHIVE_UNUSED_MODULE_IDS.includes(module.id))
               .map(({ id, name }) => ({ id, name })),
@@ -356,7 +356,7 @@ function createAppUpdateSettingsDialog(options = {}) {
   dialog.setAttribute('aria-modal', 'true');
   dialog.setAttribute('aria-labelledby', 'appUpdateSettingsTitle');
 
-  // Amazon Inbounds单管理、业务OP校验不接存档中心（由模块自己的数据管理查看与导出），不出现在模块筛选里。
+  // Amazon Inbounds单管理、业务OP校验、表格文件数据处理、线下调拨单制作不接存档中心（由模块自己的数据管理查看与导出），不出现在模块筛选里。
   const archiveModules = new Map(
     [
       ...listArchiveVisibleModules()

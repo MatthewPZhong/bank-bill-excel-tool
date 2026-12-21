@@ -62,6 +62,7 @@
 | 主 SQLite | `{userData}/tool-data.sqlite` |
 | 模板文件用户版本 | `{userData}/template-resources/<模板>/<版本>.xlsx`；元数据与变更记录在主 SQLite |
 | 账户管理原表 | `{userData}/bank-accounts/<sha256>.<扩展名>`；元数据与账户行在主 SQLite |
+| 线下调拨单的原始账单 | `{userData}/offline-allocation/source-files/<sha256>.<扩展名>`；模板、映射与调拨单行在主 SQLite |
 | 导出 / 错误报告 | `exports/{date}/` / `error-reports/{date}/` |
 | 活动日志 | `logs/{YYYY-MM}/{MM-DD}/{error,warning,info}.log`（JSON Lines；`app_activity_log.txt` 自 v2.1.12 起不再写入） |
 | 余额种子 / 模板库 | `balance-seeds/` / `templates/template-library.json` |
@@ -88,6 +89,8 @@
 - [Billflow 自动化对接](src/main-process/billflow-automation/README.md)：设置 → AI设置的启用开关与银行对照、交换目录的任务处理、无交易结转与回滚口径、验证入口。
 - [Amazon Inbounds单管理](src/main-process/amazon-inbounds/README.md)：原始表导入比对、置入汇率制单与重新制单、Batch # 与 USD 口径、数据管理三栏与回导关联表、IPC 登记与验证入口。
 - [业务OP校验](src/main-process/biz-op-check/README.md)：由下线的业务OP数据核对重做；区间核对口径、按（类型，日期，BU）替换、结果版本与「输入已变更」、自管的 run-data 目录、IPC 登记与验证入口。
+- [表格文件数据处理](src/main-process/table-file-processing/README.md)：流程（合并 / 拆分 / 合并 → 拆分）、单遍分流与行数守恒、字段格式与数透表口径、输出文件夹与执行记录、IPC 登记与验证入口。
+- [线下调拨单制作](src/main-process/offline-allocation/README.md)：模板与 20 列映射、整批不生成与仅提示的口径、原始账单存放、数据管理两栏、IPC 登记与验证入口。
 - [应用后台、托盘与开机自启动](src/main-process/app-background/README.md)：设置 → 通用设置的两个勾选框、点 × 隐藏到托盘的判定、不启用的运行方式、与 main.js 的接缝。
 - [AI助手浮窗](src/main-process/ai-assistant/README.md)：仅聊天的边界与固定命令行参数、设置键、浮窗与对话的结构、两种接入、内存准入与验证入口。
 

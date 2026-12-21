@@ -104,7 +104,9 @@ const {
   createBankAccountService
 } = require('./main-process/bank-accounts/service');
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
+const { createOfflineAllocationService } = require('./main-process/offline-allocation/service');
 const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
+const { createTableFileProcessingService } = require('./main-process/table-file-processing/service');
 const {
   createTaskLifecycle
 } = require('./main-process/archive-center/task-lifecycle');
@@ -763,7 +765,8 @@ const {
 } = require('./main-process/monthly-balance');
 const {
   showImportOpenDialog: showRememberedImportOpenDialog,
-  rememberImportDialogSelectedDirectory
+  rememberImportDialogSelectedDirectory,
+  resolveExistingDirectory: resolveExistingDialogDirectory
 } = require('./main-process/import-dialog-state');
 const {
   matchMerchantIds,
@@ -7070,6 +7073,131 @@ function registerAmazonInboundsHandlers() {
   ));
 }
 
+let offlineAllocationService = null;
+
+// 线下调拨单制作：模板、调拨单行在主库 offline_allocation_* 表，账单文件在 {userData}/offline-allocation/；
+//   表头识别与网银账单同一函数，模板各存各的。
+function getOfflineAllocationService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!offlineAllocationService) {
+    let currencyMappings = null;
+    offlineAllocationService = createOfflineAllocationService({
+      userDataRoot: path.dirname(database.dbPath),
+      store: database.getOfflineAllocationStore(),
+      matchTemplates: matchFileToTemplate,
+      extractTemplateHeaders: extractStatementTemplateHeaders,
+      loadCurrencyMappings: () => {
+        if (!currencyMappings) {
+          if (!fs.existsSync(getCurrencyMappingTablePath())) {
+            throw new FileValidationError('FILE_READ', '未找到币种映射表，请确认文件已放入 assets 目录');
+          }
+          currencyMappings = loadCurrencyMappings(getCurrencyMappingTablePath());
+        }
+        return currencyMappings;
+      },
+      createReadGuard: createStatementWorkbookReadGuard,
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return offlineAllocationService;
+}
+
+async function pickOfflineAllocationFiles({ title, multiple = false }) {
+  const choice = await showImportOpenDialog('offline-allocation', {
+    title,
+    properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
+    filters: [{ name: 'Excel / CSV', extensions: ['xlsx', 'xls', 'csv'] }]
+  });
+  return !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+}
+
+// 【导出】【另存为】的共同步骤：先让服务给默认文件名（没有可导出的直接返回原因），再选位置、写文件。
+async function saveOfflineAllocationFile({ title, target, extension, save }) {
+  if (target.status !== 'success') return target;
+  const choice = await dialog.showSaveDialog(mainWindow, {
+    title,
+    defaultPath: path.join(app.getPath('documents'), target.defaultFileName),
+    filters: [{ name: extension.toUpperCase(), extensions: [extension] }]
+  });
+  if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
+  return save(choice.filePath);
+}
+
+// 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerOfflineAllocationHandlers() {
+  const service = getOfflineAllocationService;
+  ipcMain.handle('offlineAllocation:state', () => service().getState());
+  ipcMain.handle('offlineAllocation:template:list', () => service().listTemplates());
+  ipcMain.handle('offlineAllocation:template:prepare-import', async () => {
+    const [filePath] = await pickOfflineAllocationFiles({ title: '导入模板：选择一份银行账单' });
+    return filePath ? service().prepareTemplateImport({ filePath }) : { status: 'cancelled' };
+  });
+  ipcMain.handle('offlineAllocation:template:prepare-update', async (_event, payload) => {
+    const [filePath] = await pickOfflineAllocationFiles({ title: '更新模板：选择新格式的银行账单' });
+    return filePath ? service().prepareTemplateUpdate({ templateId: payload && payload.templateId, filePath }) : { status: 'cancelled' };
+  });
+  ipcMain.handle('offlineAllocation:template:discard-import', (_event, token) => service().discardTemplateImport(token));
+  supportIpcHandle('offlineAllocation:template:commit-import', '新建线下调拨单模板', (_event, payload) => service().commitTemplateImport(payload || {}));
+  supportIpcHandle('offlineAllocation:template:commit-update', '更新线下调拨单模板', (_event, payload) => service().commitTemplateUpdate(payload || {}));
+  supportIpcHandle('offlineAllocation:template:rename', '重命名线下调拨单模板', (_event, payload) => service().renameTemplate(payload || {}));
+  supportIpcHandle('offlineAllocation:template:delete', '删除线下调拨单模板', (_event, payload) => service().deleteTemplate(payload || {}));
+  supportIpcHandle('offlineAllocation:template:save-mappings', '保存线下调拨单映射', (_event, payload) => service().saveMappings(payload || {}));
+  supportIpcHandle('offlineAllocation:template:save-feature-filters', '保存线下调拨单特征值', (_event, payload) => service().saveFeatureFilters(payload || {}));
+  supportIpcHandle('offlineAllocation:template:save-account-mappings', '保存线下调拨单账户映射', (_event, payload) => (
+    service().saveAccountMappings(payload || {})
+  ));
+  ipcMain.handle('offlineAllocation:template-file:prepare-import', async () => {
+    const choice = await showImportOpenDialog('offline-allocation-template-file', {
+      title: '导入模板文件', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }]
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    return filePath ? service().prepareTemplateFileImport({ filePath }) : { status: 'cancelled' };
+  });
+  supportIpcHandle('offlineAllocation:template-file:commit-import', '导入线下调拨单模板文件', (_event, payload) => (
+    service().commitTemplateFileImport(payload || {})
+  ));
+  supportIpcHandle('offlineAllocation:template-file:export', '导出线下调拨单模板文件', () => saveOfflineAllocationFile({
+    title: '导出模板文件', target: service().resolveTemplateFileExport(), extension: 'json',
+    save: (targetPath) => service().exportTemplateFile({ targetPath })
+  }));
+
+  ipcMain.handle('offlineAllocation:import:prepare', async (event) => {
+    const filePaths = await pickOfflineAllocationFiles({ title: '选择银行账单', multiple: true });
+    if (!filePaths.length) return { status: 'cancelled' };
+    // 读账单期间登记为进行中的业务：退出应用时等它读完。
+    return runRegisteredBusinessOperation(
+      { channel: 'offlineAllocation:import:prepare', moduleKey: '线下调拨单制作', functionKey: '读取银行账单' },
+      () => service().prepareImport({ filePaths })
+    )(event);
+  });
+  ipcMain.handle('offlineAllocation:import:discard', (_event, token) => service().discardImport(token));
+  supportIpcHandle('offlineAllocation:import:commit', '生成线下调拨单', (_event, payload) => service().commitImport(payload || {}));
+  supportIpcHandle('offlineAllocation:export:result', '导出线下调拨单', () => saveOfflineAllocationFile({
+    title: '导出文件', target: service().resolveResultExport(), extension: 'xlsx',
+    save: (targetPath) => service().exportResult({ targetPath })
+  }));
+
+  ipcMain.handle('offlineAllocation:data:list-rows', (_event, payload) => service().listRows(payload || {}));
+  ipcMain.handle('offlineAllocation:data:list-files', (_event, payload) => service().listSourceFiles(payload || {}));
+  ipcMain.handle('offlineAllocation:data:preview-file', (_event, payload) => service().previewSourceFile(payload || {}));
+  supportIpcHandle('offlineAllocation:data:save-file', '另存线下调拨单原始账单', (_event, payload) => {
+    const fileId = payload && payload.fileId;
+    const target = service().resolveSourceFileSave({ fileId });
+    return saveOfflineAllocationFile({
+      title: '另存为', target, extension: target.extension, save: (targetPath) => service().saveSourceFile({ fileId, targetPath })
+    });
+  });
+  supportIpcHandle('offlineAllocation:data:delete-file', '删除线下调拨单原始账单', (_event, payload) => service().deleteSourceFile(payload || {}));
+  supportIpcHandle('offlineAllocation:data:export', '导出线下调拨单数据', (_event, payload) => {
+    // 导出数据管理「调拨单」所选日期的数据（YYYY-MM-DD，空串为全部）。
+    const request = { section: payload && payload.section, date: payload && payload.date };
+    return saveOfflineAllocationFile({
+      title: '导出', target: service().resolveDataExport(request), extension: 'xlsx',
+      save: (targetPath) => service().exportData({ ...request, targetPath })
+    });
+  });
+}
+
 let bizOpCheckService = null;
 
 // 业务OP校验：主库只存目录表，数据与结果在 {userData}/run-data/biz-op-check/ 下各自的 SQLite 文件；
@@ -7133,6 +7261,107 @@ function registerBizOpCheckHandlers() {
   supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
     datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds
   }));
+}
+
+let tableFileProcessingService = null;
+
+// 表格文件数据处理：主库只存流程配置与执行记录；读表头与执行流程都在后台线程里做，同一时间只做一件事。
+function getTableFileProcessingService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!tableFileProcessingService) {
+    tableFileProcessingService = createTableFileProcessingService({
+      catalog: database.tableFileProcessingCatalog(),
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return tableFileProcessingService;
+}
+
+const TABLE_FILE_PROCESSING_INPUT_FILTERS = Object.freeze([{ name: '表格文件', extensions: ['xlsx', 'xls', 'csv'] }]);
+
+// 选文件、选目录与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerTableFileProcessingHandlers() {
+  ipcMain.handle('tableFileProcessing:state', (_event, payload) => (
+    getTableFileProcessingService().state({ flowId: payload && payload.flowId })
+  ));
+  ipcMain.handle('tableFileProcessing:flow:get', (_event, id) => getTableFileProcessingService().getFlow(id));
+  ipcMain.handle('tableFileProcessing:records:list', (_event, payload) => getTableFileProcessingService().listRecords(payload || {}));
+  ipcMain.handle('tableFileProcessing:records:get', (_event, id) => getTableFileProcessingService().getRun(id));
+  ipcMain.handle('tableFileProcessing:cancel', () => getTableFileProcessingService().cancel());
+  // 读表头期间登记为进行中的业务：退出应用时等它读完并关掉读取器。结果只放内存，不写库。
+  ipcMain.handle('tableFileProcessing:flow:read-sample', async (event) => {
+    const service = getTableFileProcessingService();
+    const choice = await showImportOpenDialog('table-file-processing-sample', {
+      title: '选择样例文件',
+      properties: ['openFile'],
+      filters: TABLE_FILE_PROCESSING_INPUT_FILTERS
+    });
+    const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+    if (!filePath) return { status: 'dismissed' };
+    return runRegisteredBusinessOperation(
+      { channel: 'tableFileProcessing:flow:read-sample', moduleKey: '表格文件数据处理', functionKey: '读取样例文件' },
+      () => service.readSampleHeaders(filePath)
+    )(event);
+  });
+  ipcMain.handle('tableFileProcessing:files:import', async (event, payload) => {
+    const service = getTableFileProcessingService();
+    // 导入的文件记在所选流程名下：换流程后不能拿去运行。
+    const flowId = payload && payload.flowId;
+    const choice = await showImportOpenDialog('table-file-processing', {
+      title: '选择要处理的表格文件',
+      properties: ['openFile', 'multiSelections'],
+      filters: TABLE_FILE_PROCESSING_INPUT_FILTERS
+    });
+    const filePaths = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths : [];
+    if (!filePaths.length) return { status: 'dismissed' };
+    return runRegisteredBusinessOperation(
+      { channel: 'tableFileProcessing:files:import', moduleKey: '表格文件数据处理', functionKey: '读取表头' },
+      () => service.importFiles(filePaths, { flowId })
+    )(event);
+  });
+  supportIpcHandle('tableFileProcessing:flow:save', '保存表格文件处理流程', (_event, payload) => (
+    getTableFileProcessingService().saveFlow(payload || {})
+  ));
+  supportIpcHandle('tableFileProcessing:flow:delete', '删除表格文件处理流程', (_event, id) => (
+    getTableFileProcessingService().deleteFlow(id)
+  ));
+  // 磁盘空间不足时先返回 confirm，由界面确认后带 confirmLowSpace 再调用，沿用上一次选的目录。
+  supportIpcHandle('tableFileProcessing:run', '运行表格文件处理流程', async (_event, payload) => {
+    const service = getTableFileProcessingService();
+    const flowId = payload && payload.flowId;
+    // 只有确实存在待确认的那次运行（同一流程、同一批文件、同一目录）时才跳过磁盘空间检查。
+    let outputDir = payload && payload.confirmLowSpace === true ? service.takePendingRun(flowId) : '';
+    const confirmLowSpace = Boolean(outputDir);
+    if (!outputDir) {
+      const check = service.checkRunnable({ flowId });
+      if (check.status !== 'ready') return check;
+      // 默认打开这个流程上次的输出位置；没有或已不存在时，用本模块上次选的输出目录。
+      //   存在性检查带超时、不阻塞主进程：上次的位置可能是已断开的网络盘。
+      const defaultDir = await resolveExistingDialogDirectory(check.defaultDir);
+      const choice = await showImportOpenDialog('table-file-processing-export-directory', {
+        title: '选择输出目录',
+        ...(defaultDir ? { defaultPath: defaultDir } : {}),
+        properties: ['openDirectory', 'createDirectory']
+      });
+      outputDir = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
+      if (!outputDir) return { status: 'dismissed' };
+    }
+    return service.run({ flowId, outputDir, confirmLowSpace });
+  });
+  supportIpcHandle('tableFileProcessing:records:delete', '删除表格文件处理执行记录', (_event, payload) => (
+    getTableFileProcessingService().deleteRuns(payload && payload.ids)
+  ));
+  supportIpcHandle('tableFileProcessing:records:export', '导出表格文件处理记录', async (_event, payload) => {
+    const service = getTableFileProcessingService();
+    const query = { section: payload && payload.section, date: payload && payload.date, search: payload && payload.search };
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出记录',
+      defaultPath: path.join(app.getPath('documents'), service.exportFileName(query)),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'dismissed' };
+    return service.exportRecords(query, choice.filePath);
+  });
 }
 
 function readToolboxRecoveryBatchIds(userDataDir) {
@@ -27579,7 +27808,9 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerTemplateResourceHandlers();
   registerBankAccountHandlers();
   registerAmazonInboundsHandlers();
+  registerOfflineAllocationHandlers();
   registerBizOpCheckHandlers();
+  registerTableFileProcessingHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();
   registerAccountMappingHandlers();

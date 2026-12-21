@@ -42,15 +42,30 @@ function assertWellFormedUtf16(text) {
   }
 }
 
-function decodeExcelStXstring(value) {
+// options.rejectUppercaseEscape（默认关闭）：遇到大写的 _XHHHH_ 不解开而是报错。Excel 自己只写小写的 _xHHHH_；
+//   大写写法是写表程序把字面文本原样写入，还是另一个字，读取时无从判断（AC_X0041_01 与 ACA01 会读成同一个值）。
+//   已按 _x005F_ 保护过的字面串（_x005F_X0041_）不受影响：前面的下划线已被保护串用掉，不会再命中。
+function decodeExcelStXstring(value, options) {
   const source = String(value == null ? '' : value);
+  const rejectUppercase = Boolean(options) && options.rejectUppercaseEscape === true;
   // 没有下划线就不可能命中 _xHHHH_ 转义，replace 结果与原串相同。
   const decoded = source.indexOf('_') < 0 ? source : source.replace(
     ST_XSTRING_ESCAPE_PATTERN,
-    (_match, hex) => String.fromCharCode(Number.parseInt(hex, 16))
+    (match, hex) => {
+      if (rejectUppercase && match.charCodeAt(1) === 0x58) {
+        throw new ToolboxExcelTextError('文本含大写的 _XHHHH_ 转义写法，无法确定原文', { ambiguousEscape: match });
+      }
+      return String.fromCharCode(Number.parseInt(hex, 16));
+    }
   );
   assertWellFormedUtf16(decoded);
   return decoded;
+}
+
+// 解码失败的错误如果是「大写转义无法确定原文」，取出那段写法（如 _X0041_）；不是则返回 ''。
+function ambiguousEscapeOf(error) {
+  const fragment = error && error.details && error.details.ambiguousEscape;
+  return typeof fragment === 'string' ? fragment : '';
 }
 
 function shouldEncodeCodeUnit(code) {
@@ -130,6 +145,7 @@ module.exports = {
   assertExcelCellTextLength,
   assertExcelStXstringRawLength,
   assertWellFormedUtf16,
+  ambiguousEscapeOf,
   decodeExcelStXstring,
   encodeExcelStXstring
 };
