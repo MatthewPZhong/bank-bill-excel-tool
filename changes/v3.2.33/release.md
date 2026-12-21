@@ -79,3 +79,9 @@ release 集成审查：`codex exec -s read-only`，对照 `v3.2.32`，每轮审�
 ## 合并、标签与发布（清单 E–F）
 
 时间均为 PST。用户 2026-12-20 授权由我用 `gh` 代批本次 `production-release` 审批（「你代批」）。
+
+### PR #282 首轮 Windows CI
+
+run 50747847845（head `ffa243b4`）：`release-check-integration (1/2)` 的 `renderer-lifecycle` 704/705，表格文件数据处理「新增流程」打开后焦点不在「流程名称」（`focus: undefined`）；`smoke-test` 汇总这一项一并失败，`build` 跳过，其余 9 项通过。
+
+原因：编辑弹窗挂载时已按草稿画好、同步聚焦「流程名称」，随后又同步重画一次，换掉了获得焦点的输入框，焦点要等下一帧由弹窗宿主补回；Windows 上隐藏的测试窗口迟迟不出下一帧，macOS 上帧来得快，所以本机没发现。修复：去掉多余的重画；用例加一条打开后立即检查焦点的断言（去掉修复时本机失败、7/8，修复后 8/8）。本机 lint、renderer 单测 4 项、`check:architecture`（865 个提交）、`renderer-lifecycle` 集成 705/705 通过。

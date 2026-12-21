@@ -254,6 +254,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         footer: [...card().querySelectorAll('.dialog-actions button')].map((button) => button.textContent) };
 
       tf.click('add-flow');
+      // 打开即聚焦「流程名称」，不靠下一帧补回（Windows 上隐藏窗口的帧可能来得晚）。
+      out.blankFocusNow = document.activeElement?.dataset.path;
       await tf.settle();
       const body = () => tf.top().querySelector('[data-role="editor"]');
       const sections = () => [...body().querySelectorAll('.table-file-section h4')].map((heading) => heading.textContent);
@@ -326,6 +328,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     })()`);
     assert.deepEqual(result.list, { title: '流程设置', headers: ['序号', '流程名称', '处理链路', '执行操作'],
       rows: [['1', '月度流水拆分', '合并 → 拆分'], ['2', '单文件按行拆', '拆分']], footer: ['新增流程', '返回'] });
+    assert.equal(result.blankFocusNow, 'name', '新增流程打开时同步聚焦「流程名称」');
     assert.deepEqual(result.blank, { title: '新增流程', sections: ['基本信息', '输出设置', '数透表'], focus: 'name' });
     assert.deepEqual(result.splitSections, ['基本信息', '拆分设置', '输出设置', '数透表']);
     assert.deepEqual(result.sample, { chips: ['Currency', 'Region', 'Amount'], name: '新流程' });

@@ -828,7 +828,8 @@
         });
         saveButton.addEventListener('click', () => { if (!editor.busy) save(); });
         cancelButton.addEventListener('click', () => modal.close());
-        render();
+        // contentHtml 已按 draft 画好，这里不再重画：重画会换掉刚获得焦点的「流程名称」，焦点要等下一帧才回来，
+        //   而隐藏窗口里下一帧可能迟迟不来（release/v3.2.33 PR #282 的 Windows CI 因此失败）。
       }).then((value) => value === true);
     }
 
