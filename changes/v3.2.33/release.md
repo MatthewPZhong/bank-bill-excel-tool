@@ -74,3 +74,8 @@ release 集成审查：`codex exec -s read-only`，对照 `v3.2.32`，每轮审�
 | 时间点 | 命令 / 检查 | 结果 |
 | --- | --- | --- |
 | `2271a1e3`（第 4 轮修复） | lint；单测 4 片；`check:architecture`；`test-renderer-lifecycle table-file-processing`；smoke；`npm run test:integration` | 全部通过：单测 11421 项（通过 11418、失败 0、跳过 3），集成 116 个脚本、5011 项；清单回写为 `47d58ad1` |
+| `58481001`（升版与发布文档） | `npm run release-check`（22:49–23:01 PST） | 全部通过：lint；架构检查（735/735 个文件，历史检查 864 个提交）；smoke；单测 11421 项（通过 11418、失败 0、跳过 3）；集成 116 个脚本、5011 项（用例数不变，清单未回写）。之后的提交只改用户手册 §1.18.4 一处措辞与本记录 |
+
+## 合并、标签与发布（清单 E–F）
+
+时间均为 PST。用户 2026-12-20 授权由我用 `gh` 代批本次 `production-release` 审批（「你代批」）。
