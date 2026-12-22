@@ -1060,6 +1060,42 @@ test('同一张 Statement 有很多笔改了 INR：提示里列出别的付款�
   assert.ok(!others.includes('20261210-0001'), others);
 });
 
+test('没有删掉过付款、另一行与原位那一笔更正前的内容相同：提示写的是现有的那一笔，不说成之前删掉的', () => {
+  // 0001 由 A、30 更正成 A、100；文件里 0001 又改成 70，0002（原来是 B、200）写成了 A、30。
+  const current = [owned(1, '0001', 'a', 11, inr('100')), owned(2, '0002', 'b', 12, inr('200'))];
+  const writings = [former(11, 'a', inr('30')), former(11, 'a', inr('100')), former(12, 'b', inr('200'))];
+  const diff = diffLinkRows(current, [at('0001', 'a', inr('70')), at('0002', 'a', inr('30'))], [], writings);
+  const line = diff.renumberedLines.find((text) => text.startsWith('payment_id 20261210-0002 '));
+  assert.match(line, /又与 payment_id 20261210-0001 现在的相同，无法确定是哪一笔$/);
+  assert.doesNotMatch(diff.renumberedLines.join('\n'), /之前从关联表删掉/);
+});
+
+test('同一张 Statement 的上万笔都删掉后按更正前的金额整批加回：提示不随笔数成平方变慢', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const build = (count) => {
+    const dateOf = (index) => (index < 8000 ? LINK_DATE : '20261211');
+    const indexes = Array.from({ length: count }, (_item, index) => index);
+    const row = (index, amount) => link(number(index % 8000), { statementNumber: 'ST-s', batchDate: dateOf(index), ...inr(String(amount)) });
+    const gone = indexes.map((index) => ({ ...detached(index + 1, 's', { ...row(index, 100000 + index), runId: 2 }), payableInr: String(1000 + index) }));
+    const writings = indexes.flatMap((index) => [former(index + 1, 's', inr(String(1000 + index))), former(index + 1, 's', inr(String(100000 + index)))]);
+    return [indexes.map((index) => row(index, 1000 + index)), gone, writings];
+  };
+  const elapsed = (count) => {
+    const [incoming, gone, writings] = build(count);
+    const started = process.hrtime.bigint();
+    const diff = diffLinkRows([], incoming, gone, writings);
+    const milliseconds = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.equal(diff.renumbered.length, count);
+    assert.ok(diff.renumbered.every((item) => item.lost === diff.renumbered[0].lost));
+    assert.match(diff.renumberedLines[0], new RegExp(`等 ${count - 1} 个 相同，无法确定是哪一笔$`));
+    assert.ok(!diff.renumberedLines[0].slice(diff.renumberedLines[0].indexOf('又与')).includes(`${LINK_DATE}-0001`));
+    return milliseconds;
+  };
+  elapsed(2000);
+  const [small, large] = [elapsed(4000), elapsed(16000)];
+  assert.ok(large < Math.max(small, 20) * 12, `4000 笔 ${small.toFixed(0)} ms，16000 笔 ${large.toFixed(0)} ms`);
+});
+
 test('同一张 Statement 的正常操作照收：只写回以前的金额、原样加回删掉的一笔、只更正金额、只改序号', () => {
   const [first, second] = [splitFirst(), ownedSame(2, '0002', 12, '4000')];
   const gone = splitSecondGone();

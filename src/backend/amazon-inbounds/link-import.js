@@ -441,9 +441,10 @@ function misplacedRows(context) {
   //   （release/v3.2.33 审查第 3、5 轮）。只记这一份，两条共用：各记一份时，拆分的判断漏掉了写回旧金额的。
   const amountChanged = new Map();
   const markChanged = (key, row, source) => {
-    if (!amountChanged.has(key)) amountChanged.set(key, { rows: [], sources: [] });
+    if (!amountChanged.has(key)) amountChanged.set(key, { rows: [], rowSet: new Set(), sources: [] });
     const changed = amountChanged.get(key);
     changed.rows.push(row);
+    changed.rowSet.add(row);
     changed.sources.push(source);
   };
   for (const step of [restored, corrected]) {
@@ -459,14 +460,15 @@ function misplacedRows(context) {
   }
 
   // 同一张 Statement 有别的付款改了 INR：这一行可能是那一笔拆出来的。这一行自己认的那一笔不算、也不列出来；
-  //   付款很多时提示里只列前几个，不逐行去掉自己，仍共用一份清单。
+  //   付款很多时提示里只列前几个，仍共用一份清单，里面有这一行自己时记 includesOwn，写提示时略过。
   const refuseSplit = (row, claim) => {
     const changed = amountChanged.get(identityKeys(row)[0]);
     if (!changed) return;
-    const { rows: changedRows, sources } = changed;
-    const shared = sources.length > CONFLICT_LINE_MAX_BATCHES || !changedRows.includes(row);
+    const { rows: changedRows, rowSet, sources } = changed;
+    const includesOwn = rowSet.has(row);
+    const shared = sources.length > CONFLICT_LINE_MAX_BATCHES || !includesOwn;
     const split = shared ? sources : sources.filter((_source, index) => changedRows[index] !== row);
-    if (split.length) misplaced.set(row, { ...placedView(split), ...claimedText(claim) });
+    if (split.length) misplaced.set(row, { ...placedView(split), ...claimedText(claim), includesOwn: shared && includesOwn });
   };
 
   // 按内容认出来、号码却不是来源自己的（第 4、5 条）。
@@ -632,6 +634,16 @@ function batchList(batchNos) {
   return `${batchNos.slice(0, CONFLICT_LINE_MAX_BATCHES).join('、')} 等 ${batchNos.length} 个`;
 }
 
+// 清单里要略过本行自己认的那一笔（own，没有时为空）时的写法。清单由很多行共用：只看列得出来的前几个，不逐行扫整份、也不复制。
+function batchListExcept(batchNos, own) {
+  if (!own) return batchList(batchNos);
+  const shown = batchNos.slice(0, CONFLICT_LINE_MAX_BATCHES + 1);
+  const at = shown.indexOf(own);
+  if (at >= 0) shown.splice(at, 1);
+  const total = batchNos.length - 1;
+  return total <= CONFLICT_LINE_MAX_BATCHES ? shown.join('、') : `${shown.slice(0, CONFLICT_LINE_MAX_BATCHES).join('、')} 等 ${total} 个`;
+}
+
 function conflictLine({ kind, batchNos, sourceBatchNos, withDetached, viaFormer }) {
   const rows = `payment_id ${batchList(batchNos)}`;
   if (kind === CONFLICT_KIND.RENUMBERED) {
@@ -733,15 +745,16 @@ function renumberedLine({ row, lost, origin }) {
   const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
   if (origin && origin.claimed) {
     const { paymentId, detached, former } = origin.claimed;
-    // 付款很多时几行共用一份清单（refuseSplit），里面可能有这一行自己认的那一笔，这里去掉一次。
-    const withoutOwn = (ids, isOwn) => { const at = isOwn ? ids.indexOf(paymentId) : -1; return at < 0 ? ids : ids.filter((_id, index) => index !== at); };
-    const ownerIds = withoutOwn(origin.ownerIds, !detached);
-    const detachedIds = withoutOwn(origin.detachedIds, detached);
+    const { ownerIds, detachedIds } = origin;
+    // 几行共用的清单（refuseSplit）里有这一行自己认的那一笔时略过它。
+    const own = origin.includesOwn ? paymentId : '';
+    const ownOwner = detached ? '' : own;
+    const ownDetached = detached ? own : '';
     const claimed = `${detached ? '之前从关联表删掉的行' : '现有关联表的'}${paymentId ? ` payment_id ${paymentId}` : ''}`;
     // 另一笔也可能已经从关联表删掉（两笔都是加回来的），不能说成“现在的”。
     const others = [
-      ...(ownerIds.length ? [` payment_id ${batchList(ownerIds)} 现在的`] : []),
-      ...(detachedIds.length ? [`之前从关联表删掉的 payment_id ${batchList(detachedIds)} `] : [])
+      ...(ownerIds.length > (ownOwner ? 1 : 0) ? [` payment_id ${batchListExcept(ownerIds, ownOwner)} 现在的`] : []),
+      ...(detachedIds.length > (ownDetached ? 1 : 0) ? [`之前从关联表删掉的 payment_id ${batchListExcept(detachedIds, ownDetached)} `] : [])
     ];
     return `${at}payment_id ${rowKey(row)} 的 7 个业务列与${claimed}${former ? ' 更正前的内容相同' : ' 相同'}，Amazon SellerID、StatementNumber、ShipmentNumber 又与${others.join('、') || '之前从关联表删掉的行'}相同，无法确定是哪一笔`;
   }
