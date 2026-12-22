@@ -68,3 +68,4 @@ release 集成审查：`codex exec -s read-only`，分平盘后端、线下调�
 | --- | --- | --- |
 | 第 3 轮修复（`95e5bb5b`、`b6180fe1`） | 平盘单测（Node 24 与 Electron 自带的 Node 22）、Amazon 与渲染层单测、集成 `position-recon-pipeline` 12/12、`amazon-inbounds-pipeline` 13/13、界面夹具 `position-recon` 27/27、`check:architecture`、eslint | 全部通过；新用例放到修复前的代码上，单测 6 条、界面 1 条失败 |
 | `8ea832f2`（升版与发布文档） | `release-check` 的全部检查，分段并行跑（12-21 23:40–23:52 PST） | 全部通过：lint；架构检查（历史检查 905 个提交）；smoke；单测 4 片共 11529 项（通过 11526、失败 0、跳过 3）；集成 116 个脚本、5104 项。用例数有增加，清单随本记录一起回写 |
+| PR 首轮 Windows CI（`44184ec9`，run 51004573914） | 单测 3/6 失败 1 条 | `toolbox-output-publication-dispatch`「done/terminate Promise 先结算但真实 exit 延迟时…」固定等 75 毫秒就断言线程已报完成，那次线程启动更慢。用例与被测代码本版都没有改动。改为等线程报完成、由测试放行后才退出；把线程启动拖慢 400 毫秒时旧写法报同样的错、新写法通过，派发器改成不等线程退出时新用例失败 |
