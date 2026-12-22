@@ -132,7 +132,7 @@
   padding: 0 18px;
   border: 1px solid var(--line-strong, #d9d9d9);
   border-radius: var(--pill, 999px);
-  background: var(--input, var(--panel, #fff));
+  background-color: var(--input, var(--panel, #fff));
   color: var(--text, #1f1f1f);
   font: inherit;
   font-size: 15px;
@@ -145,6 +145,11 @@
   font-size: 13px;
 }
 
+/* 箭头由 styles-gemini.css「公用表单控件」画在右侧 12–24px 处，选项文字不能压到它。 */
+select.position-recon-input.compact {
+  padding-right: 28px;
+}
+
 .position-recon-input.narrow {
   width: 96px;
 }
@@ -155,7 +160,7 @@
 }
 
 .position-recon-input:disabled {
-  background: var(--bg-soft, #f8fafd);
+  background-color: var(--bg-soft, #f8fafd);
   color: var(--muted, #5f6368);
   cursor: not-allowed;
 }
@@ -600,6 +605,11 @@
 
 .position-recon-feature-table tbody td {
   padding: 8px 10px !important;
+}
+
+/* 最长的字段名「最新操作时间」加箭头放得下 */
+.position-recon-feature-table select[data-fv="sourceField"] {
+  min-width: 124px;
 }
 
 .position-recon-feature-table .position-recon-input.narrow {

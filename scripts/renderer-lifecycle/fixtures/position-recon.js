@@ -67,7 +67,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         savePeriod: (payload) => pr.respond('savePeriod', payload, () => { pr.period = payload.period; pr.discard(); return { status: 'success', period: payload.period, message: '对账账期已设为 ' + payload.period }; }),
         getConfig: () => pr.respond('getConfig', undefined, () => ({ status: 'success', config: pr.config, configError: null, channels: pr.channels(),
           options: { orderTypes: ['平盘交易单', '渠道账单'], writeoffTypes: { 平盘交易单: ['交易对冲', '其他'], 渠道账单: ['资金关联销账', '其他'] }, linkIdFields: ['业务主键', '订单号'],
-            operators: ['等于', '包含'], fields: ['业务主键', '订单号', '关联原单号', '备注', '扩展信息'], separators: { '': '不拆分', space: '空格', slash: '/' },
+            operators: ['等于', '包含'], fields: ['业务主键', '订单号', '关联原单号', '最新操作时间', '备注', '扩展信息'], separators: { '': '不拆分', space: '空格', slash: '/' },
             partialSeparator: 'partial', partialStartMax: 200, maxToleranceDays: 3660 } })),
         saveConfig: (payload) => pr.respond('saveConfig', payload, () => { pr.config = payload.config; pr.discard(); return { status: 'success', config: payload.config, message: '配置已保存' }; }),
         run: () => pr.respond('run', undefined, () => { pr.discard(); pr.run = { period: pr.period, channels: pr.channels(), stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-' + pr.count('run') };
@@ -412,6 +412,36 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['日期差额边界', '两行「账单日期」相差的天数不超过该值才模糊命中；留空表示不限制。']
     ], { evidence: `position-config-tips-${theme}-${width}` });
     assert.deepEqual(await js(scrollBox), before, '显示说明不撑大配置区');
+  });
+
+  // v3.2.34 与公用下拉框样式合并：箭头是背景图，本模块自写的底色不能把它清掉，紧凑型的文字也不能压到箭头。
+  for (const theme of ['light', 'dark']) await test(`平盘订单销账处理 配置：下拉框可用与禁用时都有箭头，最长选项不压到箭头（${theme}）`, async () => {
+    await setup({ layout: { width: 1320, height: 900, theme } });
+    await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
+    await js(`(async () => {
+      const card = () => pr.top();
+      card().querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      card().querySelector('[data-action="add-feature"]').click(); await pr.settle();
+      card().querySelector('[data-action="add-group"]').click(); await pr.settle();
+    })()`);
+    const selects = () => js(`[...pr.top().querySelectorAll('.position-recon-manager-content select')].map((select) => {
+      const style = getComputedStyle(select);
+      return { disabled: select.disabled, arrow: style.backgroundImage.startsWith('url('), size: style.backgroundSize, room: parseFloat(style.paddingRight) >= 24 };
+    })`);
+    const enabled = await selects();
+    assert.ok(enabled.length >= 11, `应有 11 个以上下拉框，实际 ${enabled.length}`);
+    assert.deepEqual(enabled.filter((item) => item.disabled || !item.arrow || item.size !== '12px' || !item.room), []);
+    assert.deepEqual(await layout.unfitOptions('.position-recon-manager-content select'), []);
+    await layout.useWindowsFont();
+    assert.deepEqual(await layout.unfitOptions('.position-recon-manager-content select'), []);
+    // 渠道沿用通用配置时整页禁用
+    await js(`(async () => {
+      const channel = pr.top().querySelector('[data-field="config-channel"]');
+      channel.selectedIndex = 1; channel.dispatchEvent(new Event('change', { bubbles: true })); await pr.settle();
+    })()`);
+    const inherited = await selects();
+    assert.equal(inherited.filter((item) => item.disabled).length, enabled.length);
+    assert.deepEqual(inherited.filter((item) => !item.arrow || item.size !== '12px' || !item.room), []);
   });
 
   for (const theme of ['light', 'dark']) await test(`平盘订单销账处理：导入文件、首次选择分工与设置账期的说明在标题 Tips 里（${theme}）`, async () => {
