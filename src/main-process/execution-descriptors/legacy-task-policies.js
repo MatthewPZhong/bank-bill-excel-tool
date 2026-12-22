@@ -185,7 +185,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('tableFileProcessing:flow:read-sample', 'staging-preflight-only'),
   createExcludePolicy('tableFileProcessing:files:import', 'staging-preflight-only'),
   createExcludePolicy('tableFileProcessing:cancel', 'cancel-active-task'),
-  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板文件后的预检与放弃预检（账单只写暂存目录）。
+  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板配置后的预检与放弃预检（账单只写暂存目录）。
   //   入库、模板写入与各类导出走 support action
   createExcludePolicy('offlineAllocation:state', 'read-only-query'),
   createExcludePolicy('offlineAllocation:template:list', 'read-only-query'),

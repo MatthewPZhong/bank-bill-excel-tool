@@ -209,7 +209,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     reason: 'user-document-export'
   }),
   // v3.2.33 线下调拨单制作：账单入库并生成调拨单、删除原始账单（主库与 offline-allocation/source-files/ 下的账单文件）；
-  //   模板的新建、更新、改名、删除、映射与账户映射（仅主库写入）；调拨单、原始账单、模板文件为用户另存。
+  //   模板的新建、更新、改名、删除、映射、账户映射与调拨策略表（仅主库写入）；调拨单、原始账单、模板配置为用户另存。
   Object.freeze({
     channel: 'offlineAllocation:import:commit',
     kind: 'support-action',
@@ -252,6 +252,11 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   Object.freeze({
     channel: 'offlineAllocation:template:save-account-mappings',
+    kind: 'support-action',
+    reason: 'offline-allocation-template'
+  }),
+  Object.freeze({
+    channel: 'offlineAllocation:template:save-strategies',
     kind: 'support-action',
     reason: 'offline-allocation-template'
   }),

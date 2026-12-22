@@ -140,7 +140,7 @@ const newPreparationPolicies = [
   // v3.2.18 设置 → 数据管理：链接表保留期限读取与保存（只写设置，清理由空闲任务执行）
   { batchPolicy: 'exclude', channel: 'linked-table:get-retention-settings', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'linked-table:set-retention-days', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
-  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板文件后的预检与放弃预检
+  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板配置后的预检与放弃预检
   { batchPolicy: 'exclude', channel: 'offlineAllocation:data:list-files', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'offlineAllocation:data:list-rows', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'offlineAllocation:data:preview-file', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
@@ -229,7 +229,7 @@ const newSupportActions = [
   { channel: 'tableFileProcessing:records:delete', kind: 'support-action', reason: 'table-file-processing-data' },
   { channel: 'tableFileProcessing:run', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'tableFileProcessing:records:export', kind: 'support-action', reason: 'user-document-export' },
-  // v3.2.33 线下调拨单制作：账单入库与删除；模板写入；调拨单、原始账单、模板文件为用户另存
+  // v3.2.33 线下调拨单制作：账单入库与删除；模板写入；调拨单、原始账单、模板配置为用户另存
   { channel: 'offlineAllocation:import:commit', kind: 'support-action', reason: 'offline-allocation-data' },
   { channel: 'offlineAllocation:data:delete-file', kind: 'support-action', reason: 'offline-allocation-data' },
   { channel: 'offlineAllocation:template:commit-import', kind: 'support-action', reason: 'offline-allocation-template' },
@@ -239,6 +239,7 @@ const newSupportActions = [
   { channel: 'offlineAllocation:template:save-mappings', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:template:save-feature-filters', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:template:save-account-mappings', kind: 'support-action', reason: 'offline-allocation-template' },
+  { channel: 'offlineAllocation:template:save-strategies', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:template-file:commit-import', kind: 'support-action', reason: 'offline-allocation-template' },
   { channel: 'offlineAllocation:export:result', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'offlineAllocation:data:save-file', kind: 'support-action', reason: 'user-document-export' },

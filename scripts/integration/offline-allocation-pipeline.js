@@ -3,7 +3,9 @@
 //         导出文件与 assets/线下调拨单.xlsx 的表头逐列一致，回读后行数、金额合计、账号前导零与日期文本守恒；
 //         有一份账单不合格时整批不入库，csv 的引号没有关闭、金额里的逗号没加引号（混入省略了空列的正常短行也一样）、金额列里是日期格的
 //         同样拦下，行末多写逗号与省略空列的行混在一起、没有被拆开的数字照常读；日期列存成原生日期的照常读；
-//         同一文件再次导入替换上次的行；模板文件导出后导入另一台电脑可直接使用，账号被改成数字或编码损坏的不导入；
+//         同一文件再次导入替换上次的行；模板配置导出后导入另一台电脑可直接使用，账号被改成数字或编码损坏的不导入；
+//         从 v3.2.33 的库升级：补建调拨策略表，原有模板、映射与调拨单不变；一侧账户取调拨策略表时，导出文件的两侧账户与策略表逐行一致，
+//         查不到的留空并提示，行数与金额不变；策略表随模板配置带到另一台电脑；
 //         数据管理按日期查询与导出、原始账单逐字节另存、删除原始账单后对应的行归零；重启后数据保留、【导出文件】不可用；
 //         与网银账单的模板、账户映射互不影响；活动日志不出现账号与金额。
 //
@@ -33,6 +35,7 @@ const TABLES = [
   'offline_allocation_rows',
   'offline_allocation_source_files',
   'offline_allocation_state',
+  'offline_allocation_strategies',
   'offline_allocation_templates'
 ];
 const SCB = [
@@ -163,7 +166,7 @@ async function run() {
   const results = [];
 
   const cases = [
-    ['首次启动六张表建好，重启后迁移重复执行不报错；空库【导出文件】不可用', async () => {
+    ['首次启动七张表建好，重启后迁移重复执行不报错；空库【导出文件】不可用', async () => {
       const listTables = () => main.database.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'offline_allocation_%' ORDER BY name").all()
         .map((row) => row.name);
@@ -306,7 +309,7 @@ async function run() {
       assert.equal(sumCents(rows, PAYMENT_AMOUNT), expectedCents);
       assert.deepEqual(rows.map((row) => row[9]).filter(Boolean), ['ACH', 'ACH', 'ACH']);
     }],
-    ['模板文件导出后在另一台电脑导入，映射与账户映射一并带过去，导入同一份账单得到相同的结果', async () => {
+    ['模板配置导出后在另一台电脑导入，映射与账户映射一并带过去，导入同一份账单得到相同的结果', async () => {
       ok(await main.service.exportTemplateFile({ targetPath: output('templates.json') }));
       const prepared = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates.json') }));
       ok(other.service.commitTemplateFileImport({ importToken: prepared.importToken }));
@@ -315,9 +318,9 @@ async function run() {
       const byKey = (rows) => rows.map((row) => JSON.stringify(row)).sort();
       assert.deepEqual(byKey((await readSheet(output('other.xlsx'))).rows), byKey((await readSheet(output('day.xlsx'))).rows));
     }],
-    ['模板文件里的账号被别的软件改成数字、或编码已经损坏：不导入，现有模板不变', async () => {
+    ['模板配置里的账号被别的软件改成数字、或编码已经损坏：不导入，现有模板不变', async () => {
       const bytes = fs.readFileSync(output('templates.json'));
-      const before = JSON.stringify((await other.service.getState()).templates);
+      const before = JSON.stringify(other.service.listTemplates().templates);
       const broken = output('broken.json');
       for (const [content, reason] of [
         [bytes.toString('utf8').replace('"400515999001"', '400515999001'), /写成数字/],
@@ -329,7 +332,71 @@ async function run() {
         assert.equal(rejected.status, 'failed');
         assert.match([rejected.message, ...(rejected.detailLines || [])].join('\n'), reason);
       }
-      assert.equal(JSON.stringify((await other.service.getState()).templates), before);
+      assert.equal(JSON.stringify(other.service.listTemplates().templates), before);
+    }],
+    ['从 v3.2.33 的库升级：重启后补建调拨策略表，原有模板、映射、账户映射与调拨单不变', async () => {
+      const snapshot = () => JSON.stringify([main.service.listTemplates().templates, main.service.listRows({ date: '', limit: 100, offset: 0 }),
+        main.service.listSourceFiles({ date: '', limit: 100, offset: 0 })]);
+      const before = snapshot();
+      // v3.2.33 的库与现在只差这一张表。
+      main.database.db.exec('DROP TABLE offline_allocation_strategies');
+      main.restart();
+      assert.equal(snapshot(), before);
+      assert.ok(main.service.listTemplates().templates.every((template) => template.allocationStrategies.length === 0));
+    }],
+    ['收款账户取调拨策略表：导出文件逐行等于策略表里（经账户映射换算后的）付款账户对应的账户；查不到的留空并提示，行数与金额不变', async () => {
+      // 账单里没有对方账户，本方三个账户各对应一个。
+      const headers = ['Booking Date', 'Transaction Reference', 'Our Account', 'Currency', 'Amount'];
+      const bill = [headers, ['18/12/2026', 'T1', '0055 000001', 'USD', '1,000.10'], ['18/12/2026', 'T2', '0055000002', 'USD', '2,000.20'],
+        ['18/12/2026', 'T3', '0055000003', 'USD', '3,000.30'], ['18/12/2026', 'T4', '0055000001', 'USD', '4,000.40']];
+      const billPath = xlsx('CITI-HK.xlsx', bill);
+      const mappings = [
+        SCB_MAPPINGS.find((item) => item.field === 'payment_method'), column('channel_serial_no', 'Transaction Reference'), column('trade_time', 'Booking Date'),
+        column('payer_account', 'Our Account'), { field: 'payee_account', mode: 'strategy', sources: [], value: '' }, column('payment_amount', 'Amount'),
+        column('payment_currency', 'Currency'), column('receipt_amount', 'Amount'), column('receipt_currency', 'Currency')
+      ];
+      const templateId = createTemplate(main, 'CITI-HK', billPath, mappings, 'DMY');
+      ok(main.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '0055000001', officeAccount: 'MO-0001' }, { billAccount: '0055000002', officeAccount: '0066000002' }] }));
+      const empty = await main.service.prepareImport({ filePaths: [billPath] });
+      assert.equal(empty.status, 'failed');
+      assert.match(empty.detailLines.join('\n'), /CITI-HK\.xlsx：.*调拨策略表还没有内容/);
+      const strategies = [{ payerAccount: 'MO-0001', payeeAccount: '0077000000000000001' }, { payerAccount: '0066 000002', payeeAccount: '0077000000000000001' }];
+      ok(main.service.saveAllocationStrategies({ templateId, allocationStrategies: strategies }));
+
+      const expected = [['MO-0001', '0077000000000000001'], ['0066000002', '0077000000000000001'], ['0055000003', ''], ['MO-0001', '0077000000000000001']];
+      const importAndExport = async (machine, name) => {
+        const { prepared, committed } = await importFiles(machine, [billPath]);
+        ok(await machine.service.exportResult({ targetPath: output(name) }));
+        const { rows } = await readSheet(output(name));
+        assert.deepEqual(rows.map((row) => row.slice(3, 5)), expected);
+        assert.deepEqual([rows.length, sumCents(rows, PAYMENT_AMOUNT), sumCents(rows, RECEIPT_AMOUNT)], [4, 1000100, 1000100]);
+        assert.ok(prepared.files[0].notices.some((line) => /「收款账户（卡号）」在调拨策略表里查不到对应的账户，留空（.*重新导入账单），1 行，涉及 1 个账户：0055000003（第 4 行）/.test(line)), prepared.files[0].notices.join('\n'));
+        return committed;
+      };
+      await importAndExport(main, 'strategy.xlsx');
+
+      ok(await main.service.exportTemplateFile({ targetPath: output('templates-v2.json') }));
+      const prepared = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates-v2.json') }));
+      ok(other.service.commitTemplateFileImport({ importToken: prepared.importToken }));
+      await importAndExport(other, 'strategy-other.xlsx');
+
+      // 另一台已有同名模板、策略表也不是空的：再导一次整份换成文件里的，重新导入账单后写出新账户。
+      const next = JSON.parse(fs.readFileSync(output('templates-v2.json'), 'utf8'));
+      next.allocationTemplates.find((template) => template.name === 'CITI-HK').allocationStrategies = [{ payerAccount: 'MO-0001', payeeAccount: '0077000000000000009' }];
+      fs.writeFileSync(output('templates-v2-next.json'), JSON.stringify(next));
+      const replacing = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates-v2-next.json') }));
+      assert.deepEqual([replacing.replacedNames.includes('CITI-HK'), replacing.hasStrategies], [true, true]);
+      ok(other.service.commitTemplateFileImport({ importToken: replacing.importToken }));
+      await importFiles(other, [billPath]);
+      ok(await other.service.exportResult({ targetPath: output('strategy-replaced.xlsx') }));
+      assert.deepEqual((await readSheet(output('strategy-replaced.xlsx'))).rows.map((row) => row.slice(3, 5)),
+        [['MO-0001', '0077000000000000009'], ['0066000002', ''], ['0055000003', ''], ['MO-0001', '0077000000000000009']]);
+
+      // 清掉这份账单，后面的用例仍按原来的 5 行核对。
+      const file = main.service.listSourceFiles({ date: '', limit: 10, offset: 0 }).files.find((item) => item.fileName === 'CITI-HK.xlsx');
+      const { revision } = await main.service.getState();
+      assert.equal(ok(await main.service.deleteSourceFile({ fileId: file.id, revision })).rowCount, 4);
+      assert.equal(countRows(main), 5);
     }],
     ['重启后调拨单与原始账单都在，【导出文件】不可用；按日期查询只取当天；原始账单逐字节另存', async () => {
       main.restart();
@@ -359,7 +426,7 @@ async function run() {
     ['活动日志只记文件数与行数，不出现账号、金额与流水号', async () => {
       const text = JSON.stringify(logs);
       assert.ok(logs.length >= 6, `日志条数 ${logs.length}`);
-      for (const secret of ['0012345678', '400515999001', 'MO-0007', '1250000', '98000.55', 'BNP0001', '000000000000000101']) {
+      for (const secret of ['0012345678', '400515999001', 'MO-0007', 'MO-0001', '0055000003', '0077000000000000001', '1250000', '98000.55', 'BNP0001', '000000000000000101']) {
         assert.equal(text.includes(secret), false, `日志不应包含 ${secret}`);
       }
     }]

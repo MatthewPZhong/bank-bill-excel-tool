@@ -83,6 +83,18 @@ async function runOfflineAllocationSmokeTests() {
       ['线下', '000102', '2026-12-18', 'MO-0001', '0011112222', -35, 'USD', -35, 'USD']
     ]);
     check('O2.7 同一文件再次导入是替换', (await service.prepareImport({ filePaths: [filePath] })).replacing.length, 1);
+
+    // O3：收款账户取调拨策略表，用账户映射换算后的付款账户查。
+    const [{ mappings }] = service.listTemplates().templates;
+    service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: 'MO-0001', payeeAccount: '0088' }] });
+    check('O3.1 保存映射', service.saveMappings({
+      templateId, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto',
+      mappings: mappings.map((item) => (item.field === 'payee_account' ? { ...item, mode: 'strategy', sources: [] } : item))
+    }).status, 'success');
+    const strategyPending = await service.prepareImport({ filePaths: [filePath] });
+    await service.commitImport({ importToken: strategyPending.importToken });
+    check('O3.2 两侧账户与策略表一致', service.listRows({ date: '', limit: 10, offset: 0 }).rows.map((row) => row.values.slice(3, 5)),
+      [['MO-0001', '0088'], ['MO-0001', '0088']]);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -3892,6 +3892,7 @@ function ensureAmazonInboundsSupport(db, createBackupFn) {
 // v3.2.33：线下调拨单制作。模板与映射、账户映射、原始账单目录、生成的调拨单行；账单正文在 {userData}/offline-allocation/source-files/。
 //   列名与 offline-allocation/definitions.js 的字段标识一致；headers_key 唯一：表头相同的两个模板在导入时分不开。
 //   sha256 唯一：同一份账单只有一组调拨单行，重新导入是替换。纯新增表，幂等。
+//   v3.2.34 新增 offline_allocation_strategies（每个模板的调拨策略表），已有的表不变。
 function ensureOfflineAllocationSupport(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS offline_allocation_state (
@@ -3921,6 +3922,13 @@ function ensureOfflineAllocationSupport(db) {
       ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
       bill_account TEXT NOT NULL,
       office_account TEXT NOT NULL,
+      PRIMARY KEY (template_id, ordinal)
+    );
+    CREATE TABLE IF NOT EXISTS offline_allocation_strategies (
+      template_id INTEGER NOT NULL REFERENCES offline_allocation_templates(id) ON DELETE CASCADE,
+      ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+      payer_account TEXT NOT NULL,
+      payee_account TEXT NOT NULL,
       PRIMARY KEY (template_id, ordinal)
     );
     CREATE TABLE IF NOT EXISTS offline_allocation_source_files (

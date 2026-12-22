@@ -41,7 +41,7 @@ function template(mapped = {}, extra = {}) {
     return typeof value === 'string' ? { ...mapping, mode: 'column', sources: [value] } : { ...mapping, ...value };
   });
   return {
-    headers: HEADERS, featureFilters: [], rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto', accountMappings: [], ...extra, mappings
+    headers: HEADERS, featureFilters: [], rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto', accountMappings: [], allocationStrategies: [], ...extra, mappings
   };
 }
 
@@ -92,6 +92,85 @@ test('账户映射只作用于两个账户列，忽略账号里的空格；查�
   const built = build(filePath, template(BASE, { accountMappings: [{ billAccount: '001234', officeAccount: 'MO-01' }] }));
   assert.deepEqual(pick(built.rows[0].values, 'channel_serial_no', 'payer_account', 'payee_account'), ['0012 34', 'MO-01', '77']);
   assert.deepEqual(built.notices.map(({ kind, label, samples }) => [kind, label, samples]), [['account-unmapped', '收款账户（卡号）', ['77']]]);
+});
+
+// v3.2.34 调拨策略表（资金红线：直接决定付款、收款账户）。
+const STRATEGY = { mode: 'strategy' };
+const pairs = (...rows) => rows.map(([payerAccount, payeeAccount]) => ({ payerAccount, payeeAccount }));
+
+test('取调拨策略表：用付款账户查收款账户、用收款账户反查付款账户；忽略空格，写出的是表里填的号', (t) => {
+  const filePath = workFile(t, [HEADERS,
+    ['2026-12-18', 'A', '0012 34', '77', '5', '', 'USD', ''], ['2026-12-18', 'B', '9900', '88', '6', '', 'USD', '']]);
+  const allocationStrategies = pairs(['001234', 'MO 01'], ['99 00', '0088']);
+  const byPayer = build(filePath, template({ ...BASE, payee_account: STRATEGY }, { allocationStrategies }));
+  assert.deepEqual(byPayer.rows.map((row) => pick(row.values, 'payer_account', 'payee_account')), [['0012 34', 'MO 01'], ['9900', '0088']]);
+  assert.deepEqual(byPayer.notices, []);
+  assert.deepEqual(byPayer.unmappedRequiredFields, []);
+  const byPayee = build(filePath, template({ ...BASE, payer_account: STRATEGY }, { allocationStrategies: pairs(['P-1', '77'], ['P-2', '8 8']) }));
+  assert.deepEqual(byPayee.rows.map((row) => pick(row.values, 'payer_account', 'payee_account')), [['P-1', '77'], ['P-2', '88']]);
+  // 其余列与不用策略表时完全一样。
+  const plain = build(filePath, template(BASE));
+  const others = (built) => built.rows.map((row) => row.values.filter((_value, index) => !['payer_account', 'payee_account'].includes(FIELDS[index].key)));
+  assert.deepEqual(others(byPayer), others(plain));
+});
+
+test('取调拨策略表：先经账户映射换算再查，查到的不再换算；对方账户填固定值、逻辑取值时同样用取出来的值查', (t) => {
+  const filePath = workFile(t, [HEADERS, ['2026-12-18', '', '001234', '77', '5', '', 'USD', 'x']]);
+  const accountMappings = [{ billAccount: '001234', officeAccount: 'MO-1' }, { billAccount: 'MO-9', officeAccount: 'WRONG' }];
+  // 按账单原号 001234 填的行查不到；MO-9 恰好也在账户映射里，不能再换一次。
+  const allocationStrategies = pairs(['001234', 'BY-BILL'], ['MO-1', 'MO-9'], ['FIX', 'MO-3']);
+  const payees = (payer) => build(filePath, template({ ...BASE, payer_account: payer, payee_account: STRATEGY }, { accountMappings, allocationStrategies }))
+    .rows.map((row) => pick(row.values, 'payer_account', 'payee_account'))[0];
+  assert.deepEqual(payees('Debit Account'), ['MO-1', 'MO-9']);
+  assert.deepEqual(payees({ mode: 'fixed', value: 'FIX' }), ['FIX', 'MO-3']);
+  assert.deepEqual(payees({ mode: 'logic', sources: ['Ref', 'Debit Account'] }), ['MO-1', 'MO-9']);
+});
+
+test('取调拨策略表：查不到的留空并列出账户号；对方账户为空的只提示为空；按整个账号匹配，不去前导零', (t) => {
+  const filePath = workFile(t, [HEADERS,
+    ['2026-12-18', 'A', '001234', '', '5', '', 'USD', ''], ['2026-12-18', 'B', '1234', '', '6', '', 'USD', ''],
+    ['2026-12-18', 'C', '', '', '7', '', 'USD', ''], ['2026-12-18', 'D', '12345', '', '8', '', 'USD', '']]);
+  const built = build(filePath, template({ ...BASE, payee_account: STRATEGY }, { allocationStrategies: pairs(['001234', 'X']) }));
+  assert.equal(built.problemCount, 0);
+  assert.deepEqual(built.rows.map((row) => pick(row.values, 'payer_account', 'payee_account')), [['001234', 'X'], ['1234', ''], ['', ''], ['12345', '']]);
+  assert.deepEqual(built.notices.map(({ kind, label, rowNumbers, samples }) => [kind, label, rowNumbers, samples]), [
+    ['strategy-missing', '收款账户（卡号）', [3, 5], []],
+    ['blank', '付款账户（卡号）', [4], []],
+    ['blank', '收款账户（卡号）', [4], []]
+  ]);
+  assert.deepEqual(built.missingAccounts, [{ account: '1234', count: 1, rowNumbers: [3] }, { account: '12345', count: 1, rowNumbers: [5] }]);
+});
+
+test('取调拨策略表：查不到的账户逐个列出并各带自己的行号，忽略空格后相同的算一个；账户再多也不丢，行号有上限、行数照实', (t) => {
+  const bill = (accounts) => workFile(t, [HEADERS, ...accounts.map((account, index) => ['2026-12-18', `R${index}`, account, '', '5', '', 'USD', ''])]);
+  const missing = (accounts) => build(bill(accounts), template({ ...BASE, payee_account: STRATEGY }, { allocationStrategies: pairs(['0000', '9000']) })).missingAccounts;
+  assert.deepEqual(missing(['1001', '10 01', '1002', '0000', '1003', '1004', '1005', '1006', '1001']).map(({ account, rowNumbers }) => [account, rowNumbers]), [
+    ['1001', [2, 3, 10]], ['1002', [4]], ['1003', [6]], ['1004', [7]], ['1005', [8]], ['1006', [9]]
+  ]);
+  const [only] = missing(Array.from({ length: 30 }, () => '7777'));
+  assert.deepEqual([only.count, only.rowNumbers.length, only.rowNumbers.at(-1)], [30, 20, 21]);
+  assert.deepEqual(missing(['0000']), []);
+});
+
+test('取调拨策略表：数值账号按显示的补零写法查；账户读不出时整批不生成，只报账单列的问题', (t) => {
+  const rows = [HEADERS, ['2026-12-18', 'A', 1234, '', '5', '', 'USD', '']];
+  const mapped = { ...BASE, payee_account: STRATEGY };
+  const padded = workFile(t, rows, 'bill.xlsx', (sheet) => { sheet.C2.z = '00000000'; });
+  assert.deepEqual(pick(build(padded, template(mapped, { allocationStrategies: pairs(['1234', 'WRONG'], ['00001234', 'X']) })).rows[0].values, 'payee_account'), ['X']);
+  const unreadable = workFile(t, rows, 'bill.xlsx', (sheet) => { sheet.C2.v = 1234.5; });
+  const blocked = build(unreadable, template(mapped, { allocationStrategies: pairs(['1234', 'X']) }));
+  assert.deepEqual([blocked.rows, blocked.problems.map((problem) => problem.label)], [[], ['付款账户（卡号）']]);
+});
+
+test('取调拨策略表：表是空的、用来查的一列有重复时整份不读；没用来查的一列可以重复', (t) => {
+  const filePath = workFile(t, [HEADERS, ['2026-12-18', 'A', '1001', '9001', '5', '', 'USD', '']]);
+  const mapped = { ...BASE, payee_account: STRATEGY };
+  assert.throws(() => build(filePath, template(mapped)), /「收款账户（卡号）」选择了「取调拨策略表」，但调拨策略表还没有内容/);
+  const shared = pairs(['1001', '9001'], ['1002', '9001']);
+  assert.deepEqual(pick(build(filePath, template(mapped, { allocationStrategies: shared })).rows[0].values, 'payee_account'), ['9001']);
+  assert.throws(() => build(filePath, template({ ...BASE, payer_account: STRATEGY }, { allocationStrategies: shared })),
+    /第 2 行与第 1 行的收款账户相同（忽略空格）：9001。这个模板按收款账户查付款账户/);
+  assert.throws(() => build(filePath, template(mapped, { allocationStrategies: pairs(['1001', '9001'], ['10 01', '9002']) })), /第 2 行与第 1 行的付款账户相同/);
 });
 
 test('过滤账单只留命中的行', (t) => {
@@ -961,4 +1040,15 @@ test('设置校验：付款方式只收线下、线上；缺列、空固定值�
   assert.throws(check({ payment_amount: { mode: 'fixed', value: 'x' } }), /不是有效金额/);
   assert.throws(check({}, { rowFilter: { enabled: true, rules: [] } }), /至少设置一条过滤规则/);
   assert.doesNotThrow(check({ trade_time: { mode: 'fixed', value: '12/18/2026' } }, { dateFormat: 'MDY' }));
+});
+
+test('设置校验：只有两个账户列能取调拨策略表；两侧都选、或另一侧没有映射时拒绝', () => {
+  const check = (mapped) => () => validateTemplateSettings(template(mapped));
+  assert.throws(check({ remark: STRATEGY }), /「附言」不能选择「取调拨策略表」/);
+  assert.throws(check({ payment_method: STRATEGY }), /「付款方式」只能选择/);
+  assert.throws(check({ payer_account: STRATEGY, payee_account: STRATEGY }), /不能都选择「取调拨策略表」/);
+  assert.throws(check({ payer_account: STRATEGY }), /请先给「收款账户（卡号）」设置映射/);
+  assert.throws(check({ payee_account: STRATEGY }), /请先给「付款账户（卡号）」设置映射/);
+  // 策略表还没填时映射可以先保存，导入账单时再拦。
+  assert.doesNotThrow(check({ payer_account: 'Debit Account', payee_account: STRATEGY }));
 });

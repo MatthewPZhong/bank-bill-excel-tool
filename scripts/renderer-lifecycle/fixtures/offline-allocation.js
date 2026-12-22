@@ -24,6 +24,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         templates: [1, 2].map((id) => ({ id, name: id === 1 ? 'SCB-SG' : 'BNP-FR', headers: ['Date', 'Amount', 'Narrative', '固定值'], updatedAt: '2026-12-18 09:00:00',
           mappings: [{ field: 'payment_method', mode: 'option', sources: [], value: '线下' }, { field: 'remark', mode: 'column', sources: ['Old Column'], value: '' }],
           rowFilter: { enabled: false, rules: [] }, featureFilters: [], dateFormat: 'auto', accountMappings: id === 1 ? [{ billAccount: '0012345678', officeAccount: 'MO-1' }] : [],
+          allocationStrategies: id === 1 ? [{ payerAccount: 'MO-1', payeeAccount: '0099' }] : [],
           staleReferences: id === 1 ? [{ label: '附言', missing: ['Old Column'] }] : [] })),
         files: [
           { id: 2, fileName: 'SCB-SG.xlsx', templateName: 'SCB-SG', importedAt: '2026-12-18 09:00:00', rowCount: 949 },
@@ -57,7 +58,11 @@ module.exports = async ({ js, load, reset, assert, test }) => {
           oa.templates = oa.templates.map((item) => (item.id === payload.templateId ? { ...item, accountMappings: payload.accountMappings } : item));
           return oa.list();
         }),
-        prepareTemplateFileImport: reply({ status: 'success', importToken: 'file-1', templateCount: 2, addedNames: ['DB-DE'], replacedNames: ['SCB-SG'] }),
+        saveAllocationStrategies: reply((payload) => {
+          oa.templates = oa.templates.map((item) => (item.id === payload.templateId ? { ...item, allocationStrategies: payload.allocationStrategies } : item));
+          return oa.list();
+        }),
+        prepareTemplateFileImport: reply({ status: 'success', importToken: 'file-1', templateCount: 2, addedNames: ['DB-DE'], replacedNames: ['SCB-SG'], hasStrategies: true, strategyKeptNames: [] }),
         commitTemplateFileImport: reply(() => ({ ...oa.list(), importedCount: 2 })),
         exportTemplateFile: reply({ status: 'success', templateCount: 2, fileName: 't.json' }),
         prepareImport: reply({ status: 'success', importToken: 'import-1', rowCount: 5, replacing: [], files: [{ fileName: 'a.xlsx', notices: [] }, { fileName: 'b.csv', notices: [] }] }),
@@ -282,6 +287,181 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.saved.payload, { templateId: 1, accountMappings: [{ billAccount: '0012345678', officeAccount: 'MO-2' }] });
     assert.match(result.saved.text, /已保存 1 条账户映射/);
     assert.deepEqual(result.switched, { title: '账户映射', rows: 0 });
+  });
+
+  await test('线下调拨单：模板管理没有更新时间，左下角【调拨策略表】按模板维护；只有付款、收款账户能取调拨策略表', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      oa.fields = [{ key: 'payer_account', label: '付款账户（卡号）', kind: 'account' }, { key: 'payee_account', label: '收款账户（卡号）', kind: 'account' }, { key: 'remark', label: '附言', kind: 'text' }];
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      const texts = (selector) => [...oa.top().querySelectorAll(selector)].map((item) => item.textContent.trim());
+      const out = { headers: texts('th'), text: oa.text(), buttons: texts('.dialog-actions button'),
+        // 底栏两端对齐：第一项【调拨策略表】在左，其余三个在右侧一组。
+        footer: [...oa.$('.dialog-actions.split').children].map((item) => item.textContent.replace(/\\s+/g, ' ').trim()) };
+      oa.click('strategies'); await oa.settle();
+      out.strategy = { title: oa.title(), headers: texts('th'), saved: texts('.offline-allocation-account-text'), dialogs: oa.root.children.length };
+      // 「模板」下拉紧跟在标题右侧，用余额管理「渠道」的下拉框；正文上方不再单独占一行。
+      out.header = { next: oa.$('.dialog-header .dialog-title').nextElementSibling === oa.$('label.account-mapping-template-select-wrapper'),
+        inside: Boolean(oa.$('.dialog-header label.account-mapping-template-select-wrapper [data-role="template-select"]')), toolbar: Boolean(oa.top().querySelector('.offline-allocation-account-toolbar')) };
+      oa.$('[data-account-action="add"]').click();
+      const added = [...oa.top().querySelectorAll('[data-role="account-row"]')].at(-1);
+      added.querySelector('[data-field="payerAccount"]').value = ' MO-2 ';
+      added.querySelector('[data-field="payeeAccount"]').value = '<b>0088</b>';
+      oa.set('[data-role="template-select"]', '2'); await oa.settle();
+      out.confirm = { title: oa.title(), text: oa.text() };
+      oa.click('cancel'); await oa.settle();
+      // 悬停提示是当前模板的完整名称：取消切换时不变，切换后跟着变。
+      const hover = () => { const select = oa.$('[data-role="template-select"]'); return [select.value, select.title === select.selectedOptions[0].textContent && select.title !== '']; };
+      out.hover = [hover()];
+      oa.results.saveAllocationStrategies = [{ status: 'failed', message: '【调拨策略表】第 2 行与第 1 行的付款账户相同（忽略空格）：MO-2' }];
+      oa.click('save'); await oa.settle();
+      out.failure = oa.text();
+      oa.click('confirm'); await oa.settle();
+      out.kept = oa.top().querySelectorAll('[data-role="account-row"]').length;
+      oa.click('save'); await oa.settle();
+      out.saved = { payload: oa.last('saveAllocationStrategies'), text: oa.text() };
+      oa.click('confirm'); await oa.settle();
+      out.rendered = { texts: texts('.offline-allocation-account-text'), injected: oa.top().querySelectorAll('td b').length };
+      oa.set('[data-role="template-select"]', '2'); await oa.settle();
+      out.hover.push(hover());
+      oa.click('return'); await oa.settle();
+      out.back = oa.title();
+      oa.$('[data-template-action="edit"]').click(); await oa.settle();
+      const labels = (field) => [...oa.$('tr[data-field="' + field + '"] .mapping-select').options].map((item) => item.textContent);
+      out.options = { payer: labels('payer_account'), payee: labels('payee_account'), remark: labels('remark') };
+      oa.set('tr[data-field="payer_account"] .mapping-select', 'column:Narrative');
+      oa.set('tr[data-field="payee_account"] .mapping-select', 'mode:strategy');
+      out.editors = [...oa.$('tr[data-field="payee_account"]').querySelectorAll('[data-mode-editor]')].every((item) => item.hidden);
+      oa.click('save'); await oa.settle();
+      out.payload = oa.last('saveMappings').mappings.slice(0, 2);
+      out.calls = [oa.count('saveAccountMappings'), oa.count('saveAllocationStrategies')];
+      // 没有模板时没有可维护的策略表。
+      oa.click('return'); await oa.settle();
+      oa.templates = [];
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      out.empty = [oa.$('[data-action="strategies"]').disabled, oa.$('[data-action="export-file"]').disabled, oa.$('[data-action="import-file"]').disabled];
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.headers, ['模板名称', '执行操作']);
+    assert.doesNotMatch(result.text, /更新时间|2026-12-18/);
+    assert.deepEqual(result.buttons, ['调拨策略表', '导入模板配置', '导出模板配置', '返回']);
+    assert.deepEqual(result.footer, ['调拨策略表', '导入模板配置 导出模板配置 返回']);
+    assert.deepEqual(result.strategy, { title: '调拨策略表', headers: ['付款账户（卡号）', '收款账户（卡号）', '执行操作'], saved: ['MO-1', '0099'], dialogs: 2 });
+    assert.deepEqual(result.header, { next: true, inside: true, toolbar: false });
+    assert.deepEqual(result.hover, [['1', true], ['2', true]]);
+    assert.equal(result.confirm.title, '切换模板');
+    assert.match(result.confirm.text, /当前模板的调拨策略表有修改还没保存/);
+    assert.match(result.failure, /第 2 行与第 1 行的付款账户相同/);
+    assert.equal(result.kept, 2);
+    assert.deepEqual(result.saved.payload, { templateId: 1, allocationStrategies: [{ payerAccount: 'MO-1', payeeAccount: '0099' }, { payerAccount: 'MO-2', payeeAccount: '<b>0088</b>' }] });
+    assert.match(result.saved.text, /已保存 2 条调拨策略(?!表)[\s\S]*已生成的调拨单不会跟着改.*请重新导入账单/);
+    assert.deepEqual(result.rendered, { texts: ['MO-1', '0099', 'MO-2', '<b>0088</b>'], injected: 0 });
+    assert.equal(result.back, '模板管理');
+    assert.deepEqual(result.options.payer.slice(1, 6), ['逻辑取值', '需要拼接字段', '字段筛选特征值', '固定值', '取调拨策略表']);
+    assert.deepEqual(result.options.payee, result.options.payer);
+    assert.equal(result.options.remark.includes('取调拨策略表'), false);
+    assert.equal(result.editors, true);
+    assert.deepEqual(result.payload, [
+      { field: 'payer_account', mode: 'column', sources: ['Narrative'], value: '' },
+      { field: 'payee_account', mode: 'strategy', sources: [], value: '' }
+    ]);
+    assert.deepEqual(result.calls, [0, 2]);
+    assert.deepEqual(result.empty, [true, true, false]);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('线下调拨单：调拨策略表有未保存的修改时，关闭前先确认；保存没完成时不能关闭、切换或再次保存；账户映射照旧直接关闭', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = { ways: {} };
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      const open = async () => { oa.click('strategies'); await oa.settle(); };
+      const edit = () => { oa.$('[data-account-action="add"]').click(); [...oa.top().querySelectorAll('[data-field="payerAccount"]')].at(-1).value = 'MO-9'; };
+      const ways = {
+        return: () => oa.click('return'),
+        close: () => oa.click('close'),
+        escape: () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })),
+        backdrop: () => oa.top().click()
+      };
+      await open();
+      for (const [name, close] of Object.entries(ways)) {
+        // 没有改动直接关；有改动先问，取消后改动还在，确认才关。
+        const seen = [];
+        close(); await oa.settle(); seen.push(oa.title());
+        await open(); edit();
+        close(); await oa.settle(); seen.push(oa.title(), oa.text().includes('当前模板的调拨策略表有修改还没保存，关闭后会丢失'));
+        oa.click('cancel'); await oa.settle(); seen.push(oa.title(), oa.top().querySelectorAll('[data-role="account-row"]').length);
+        close(); await oa.settle(); oa.click('confirm'); await oa.settle(); seen.push(oa.title());
+        await open(); seen.push(oa.top().querySelectorAll('[data-role="account-row"]').length);
+        out.ways[name] = seen;
+      }
+      // 保存还没返回：各种关闭、切换、重复保存都不起作用，也不弹确认。
+      edit(); oa.top().querySelectorAll('[data-role="account-row"]')[1].querySelector('[data-field="payeeAccount"]').value = '0999';
+      oa.hold.saveAllocationStrategies = oa.defer();
+      oa.click('save'); await oa.settle();
+      out.locked = [...oa.top().querySelectorAll('button, input, select')].every((item) => item.disabled);
+      for (const close of Object.values(ways)) close();
+      oa.click('save'); await oa.settle();
+      out.saving = { title: oa.title(), dialogs: oa.root.children.length, saves: oa.count('saveAllocationStrategies') };
+      oa.hold.saveAllocationStrategies.resolve(); await oa.settle();
+      out.saved = oa.text();
+      oa.click('confirm'); await oa.settle();
+      out.unlocked = [...oa.top().querySelectorAll('button, input, select')].some((item) => item.disabled);
+      oa.click('return'); await oa.settle();
+      out.afterSave = oa.title();
+      oa.click('return'); await oa.settle();
+      await oa.controller.commands.accountMappings(); await oa.settle();
+      oa.$('[data-account-action="edit"]').click(); oa.$('[data-field="officeAccount"]').value = 'MO-2';
+      oa.click('return'); await oa.settle();
+      out.accountMapping = oa.root.children.length;
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    for (const way of ['return', 'close', 'escape', 'backdrop']) {
+      assert.deepEqual(result.ways[way], ['模板管理', '关闭调拨策略表', true, '调拨策略表', 2, '模板管理', 1], way);
+    }
+    assert.equal(result.locked, true);
+    assert.deepEqual(result.saving, { title: '调拨策略表', dialogs: 2, saves: 1 });
+    assert.match(result.saved, /已保存 2 条调拨策略/);
+    assert.deepEqual([result.unlocked, result.afterSave, result.accountMapping, result.errors], [false, '模板管理', 0, []]);
+  });
+
+  await test('线下调拨单：导入模板配置前列出新增与覆盖，按文件版本说明调拨策略表会不会变；覆盖过模板的提醒重新导入账单', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      oa.click('import-file'); await oa.settle();
+      out.current = { title: oa.title(), text: oa.text() };
+      oa.click('cancel'); await oa.settle();
+      oa.results.prepareTemplateFileImport = [{ status: 'success', importToken: 'file-2', templateCount: 1, addedNames: [], replacedNames: ['SCB-SG'], hasStrategies: false, strategyKeptNames: ['SCB-SG'] },
+        { status: 'success', importToken: 'file-3', templateCount: 1, addedNames: [], replacedNames: ['BNP-FR'], hasStrategies: false, strategyKeptNames: [] },
+        { status: 'success', importToken: 'file-4', templateCount: 1, addedNames: ['DB-DE'], replacedNames: [], hasStrategies: true, strategyKeptNames: [] }];
+      const accept = async () => { oa.click('confirm'); await oa.settle(); const text = oa.text(); oa.click('confirm'); await oa.settle(); return text; };
+      oa.click('import-file'); await oa.settle();
+      out.old = oa.text();
+      out.oldDone = await accept();
+      out.token = oa.last('commitTemplateFileImport');
+      // 旧版文件覆盖的模板，策略表本来就是空的：同样不会被覆盖。
+      oa.click('import-file'); await oa.settle();
+      out.oldEmpty = oa.text();
+      await accept();
+      oa.click('import-file'); await oa.settle();
+      out.added = oa.text();
+      out.addedDone = await accept();
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.equal(result.current.title, '导入模板配置');
+    assert.match(result.current.text, /新增：DB-DE 覆盖：SCB-SG 同名模板的表头、映射关系、账户映射与调拨策略表会被文件里的内容覆盖/);
+    assert.match(result.old, /覆盖：SCB-SG（文件由旧版本导出，没有调拨策略表，保留现有的）/);
+    assert.match(result.old, /同名模板的表头、映射关系与账户映射会被文件里的内容覆盖，调拨策略表不变/);
+    assert.match(result.oldDone, /已导入 2 个模板[\s\S]*已生成的调拨单不会跟着改，要按新的设置生成，请重新导入账单/);
+    assert.match(result.oldEmpty, /覆盖：BNP-FR 同名模板的表头、映射关系与账户映射会被文件里的内容覆盖，调拨策略表不变/);
+    assert.doesNotMatch(result.added, /覆盖/);
+    assert.doesNotMatch(result.addedDone, /重新导入账单/);
+    assert.deepEqual([result.token, result.errors], [{ importToken: 'file-2' }, []]);
   });
 
   await test('线下调拨单：数据管理两栏默认当天、滚动续载、查询与清空日期，【导出】只用于调拨单且没有【导入】', async () => {

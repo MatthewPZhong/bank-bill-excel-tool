@@ -445,8 +445,7 @@
   table-layout: fixed;
 }
 
-.offline-allocation-template-table th:nth-child(2) { width: 176px; }
-.offline-allocation-template-table th:nth-child(3) { width: 260px; }
+.offline-allocation-template-table th:nth-child(2) { width: 260px; }
 
 .offline-allocation-stale {
   margin-top: 4px;
@@ -532,7 +531,7 @@
   width: var(--fixed-mode-select-width);
 }
 
-/* —— 账户映射 —— */
+/* —— 账户映射、调拨策略表 —— */
 .offline-allocation-account-card {
   width: min(100%, 820px);
   min-height: 420px;
@@ -557,6 +556,23 @@
   flex: 0 1 320px;
   min-width: 0;
   height: 40px;
+}
+
+/* 调拨策略表：「模板」紧跟在标题右侧，下拉框用余额管理「渠道」的样式；模板名太长时省略，不挤掉标题与关闭按钮。 */
+.offline-allocation-account-card.has-header-template .dialog-title {
+  flex: 0 0 auto;
+}
+
+.offline-allocation-account-card.has-header-template .account-mapping-template-select-wrapper {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.offline-allocation-account-card.has-header-template .account-mapping-template-select-wrapper select {
+  flex: 0 0 auto;
+  width: 120px;
+  text-overflow: ellipsis;
 }
 
 .offline-allocation-account-table {
