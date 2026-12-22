@@ -865,12 +865,22 @@ test('回导的待确认表要说清是不是当前这次运行导出的：换�
   await service.run();
   const other = await service.importAdjustments({ filePath: first });
   assert.equal(other.status, 'success', other.message);
-  assert.equal(service.getState().run.adjustments.source, 'other');
+  assert.deepEqual(service.getState().run.adjustFile, { fileName: 'first-filled.xlsx', source: 'other', rows: 1, replacedRows: 0 });
   assert.match(other.message, /这份文件是另一次运行导出的，不是当前这份结果的，请核对是否选错了文件/);
   const handmade = await service.importAdjustments({ filePath: await writeBook(file('handmade.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS,
     [writeoffRow({ 业务主键: 'KM', 销账类型: '其他', 关联ID: 'M' })]]]) });
   assert.equal(handmade.run.adjustments.source, 'unknown');
   assert.match(handmade.message, /文件里没有运行标识/);
+
+  // 另一次运行导出的、里面没有调整的待确认表：同样清空此前的调整，来源也要说明并留下记录。
+  const empty = await service.importAdjustments({ filePath: file('first.xlsx') });
+  assert.equal(empty.status, 'success', empty.message);
+  assert.match(empty.message, /已清空此前读入的 1 行调整，恢复为自动配对的结果.*这份文件是另一次运行导出的/);
+  assert.equal(empty.run.adjustments, null);
+  assert.deepEqual(service.getState().run.adjustFile, { fileName: 'first.xlsx', source: 'other', rows: 0, replacedRows: 1 });
+  // 重新运行后不再带着上一份结果的回导记录。
+  await service.run();
+  assert.equal(service.getState().run.adjustFile, null);
 });
 
 test('先后确认两套分工的批次，再切回第一套：主面板找回与当前输入、设置相同的那一批', async (t) => {

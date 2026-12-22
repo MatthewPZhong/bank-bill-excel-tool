@@ -63,6 +63,10 @@ async function publish(targetPath, write, expectedTarget) {
   }
 }
 
+// 目标位置上的是不是这次写出的那个文件：按改名前记下的设备、文件标识、大小与修改时间认（改名会更新变更时间，不看它）。
+// 有的网络盘不给文件标识：认不出，当成不是。
+const isOwnFile = (own, now) => own.ino !== '0' && ['dev', 'ino', 'size', 'mtimeNs'].every((field) => own[field] === now[field]);
+
 // 多个文件一起发布：都先写成目标目录下的临时文件，全部写完后逐个改名；目标位置已有文件时不覆盖。
 async function publishParts(partPaths, writePart) {
   const occupied = partPaths.filter((item) => targetIdentity(item));
@@ -79,11 +83,13 @@ async function publishParts(partPaths, writePart) {
     for (let index = 0; index < partPaths.length; index += 1) {
       assertTargetUnchanged(null, targetIdentity(partPaths[index]));
       fs.chmodSync(temps[index], 0o666 & ~process.umask());
+      // 身份在改名前取：改名之后再取，取到的可能已经是别的程序换上来的文件。
+      const identity = targetIdentity(temps[index]);
       try { fs.renameSync(temps[index], partPaths[index]); } catch (error) {
         if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw exportError('POSITION_RECON_TARGET_BUSY', '目标位置没有写入权限或被其他程序占用，请另选保存位置');
         throw error;
       }
-      published.push({ path: partPaths[index], identity: targetIdentity(partPaths[index]) });
+      published.push({ path: partPaths[index], identity });
     }
   } catch (error) {
     // 已经改名到位的是这一次新建的文件，撤掉，不留半套；其间被别的程序换掉的不删。撤不掉的要说出来，免得把半套当成全部。
@@ -92,7 +98,7 @@ async function publishParts(partPaths, writePart) {
       try {
         const now = targetIdentity(item.path);
         if (!now) continue;
-        if (!sameTarget(item.identity, now)) { left.push(`「${path.basename(item.path)}」（写出后被其他程序改动，未删除）`); continue; }
+        if (!isOwnFile(item.identity, now)) { left.push(`「${path.basename(item.path)}」（写出后被其他程序改动，或认不出是不是这次写出的，未删除）`); continue; }
         fs.rmSync(item.path);
       } catch (_cleanupError) { left.push(`「${path.basename(item.path)}」（没能删除）`); }
     }

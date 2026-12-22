@@ -233,7 +233,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
   }
   // revision：这份运行结果的标识（每次运行、每次回导调整都会换一份结果文件）。确认时带回来，核对确认的就是界面上显示的那一份。
   const revisionOf = (run) => path.basename(run.fileRelPath, '.sqlite');
-  const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: run.stats, adjustments: run.adjustments, createdAt: run.createdAt,
+  const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: run.stats, adjustments: run.adjustments, adjustFile: run.stats.adjustFile || null, createdAt: run.createdAt,
     revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version,
     channels: batch.channels, stats: batch.stats, confirmedAt: batch.confirmedAt } : null);
@@ -298,6 +298,8 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       }
       log({ level: 'info', message: `${FEATURE_NAME}：已导入${INPUT_LABELS[kind]}`, details: { rows: outcome.rowCount, files: paths.length, runDiscarded: hadRun } });
       return { status: 'success', kind, rowCount: outcome.rowCount, fileCount: paths.length, runDiscarded: hadRun,
+        // 对账单没有可查重的键，只能说明、不能断定是重复（spec I24）。
+        warning: outcome.repeatedRows ? `有 ${outcome.repeatedRows} 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次。请核对是否选了时间范围重叠的两份导出，是的话请去掉重复的部分重新导入` : '',
         message: `已导入「${INPUT_LABELS[kind]}」，${paths.length > 1 ? `${paths.length} 个文件` : ''}共 ${outcome.rowCount} 行${hadRun ? '；原运行结果已作废，请重新运行' : ''}` };
     }));
   }
@@ -412,11 +414,14 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       }
       // 新结果文件到位后在一个主库事务里切换；失败时删掉新文件，原结果与原调整不变。
       const fileRelPath = `runs/${fileName}`;
+      // 最近一次回导的文件：里面没有调整的也记下来——它同样会清空此前的调整，来源不对时一样要说明（spec I29）。
+      const adjustFile = { fileName: path.basename(filePath), source: outcome.summary.source, rows: outcome.summary.rows,
+        replacedRows: run.adjustments ? run.adjustments.rows : 0 };
       fs.renameSync(path.join(stagingDir, fileName), resolveRel(fileRelPath));
       try {
         const { staleFile } = catalog.replaceRunFile({ expectedFile: run.fileRelPath, fileRelPath,
           adjustments: outcome.summary.rows ? { ...outcome.summary, fileName: path.basename(filePath) } : null,
-          stats: { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [], undated: run.stats.undated || 0 } });
+          stats: { ...outcome.stats, emptyChannels: run.stats.emptyChannels || [], undated: run.stats.undated || 0, adjustFile } });
         removeRels([staleFile]);
       } catch (error) {
         removeQuietly(resolveRel(fileRelPath));
@@ -425,9 +430,9 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       log({ level: 'info', message: `${FEATURE_NAME}：已读取调整`, details: outcome.summary });
       const { rows, added, changed, cancelled, halfPairs } = outcome.summary;
       const replaced = run.adjustments ? `（替换了此前读入的 ${run.adjustments.rows} 行调整）` : '';
-      return { status: 'success', summary: outcome.summary, run: runView(catalog.getRun()), replacedRows: run.adjustments ? run.adjustments.rows : 0, message: rows
+      return { status: 'success', summary: outcome.summary, run: runView(catalog.getRun()), message: rows
         ? `已读取 ${rows} 行调整${replaced}：新增销账 ${added} 行，改值 ${changed} 行，取消销账 ${cancelled} 行${halfPairs ? `；其中 ${halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}${sharedLinkNote(outcome.stats)}${unbalancedNote(outcome.stats)}${sourceNote(outcome.summary.source)}`
-        : `「调整销账订单」里没有数据${run.adjustments ? `，已清空此前读入的 ${run.adjustments.rows} 行调整，恢复为自动配对的结果（将销账 ${outcome.stats.writtenOff} 行）` : '，没有调整'}` };
+        : `「调整销账订单」里没有数据${run.adjustments ? `，已清空此前读入的 ${run.adjustments.rows} 行调整，恢复为自动配对的结果（将销账 ${outcome.stats.writtenOff} 行）` : '，没有调整'}${sourceNote(outcome.summary.source)}` };
     }));
   }
 

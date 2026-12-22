@@ -375,12 +375,66 @@ test('同一份表重复导出的两个文件（创建时间不同、数据相�
   assert.equal(rejected.status, 'rejected');
   assert.equal(rejected.errorCount, 1);
   assert.equal(rejected.errors[0].message, '「对账单_2.xlsx」：与「对账单_1.xlsx」的数据完全相同（2 行逐行一致），应是同一份表重复导出，请只保留一个');
-  // 只差一行、只是行序不同的不是同一份。
+  // 只差一行、只是行序不同的不是同一份：照常导入，说明有几行在两个文件里都有。
   const other = await write('对账单_3.xlsx', STATEMENT_HEADERS, [rows[1], rows[0]], '2026-12-02T00:00:00Z');
-  assert.equal((await context.service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [first, other] })).status, 'success');
+  const reordered = await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [first, other] }));
+  assert.match(reordered.warning, /^有 2 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次/);
   // 账单修复表可以只有表头：几个只有表头的文件不算重复。
   const empty = [await write('修复_1.xlsx', REPAIR_HEADERS, [], '2026-12-01T00:00:00Z'), await write('修复_2.xlsx', REPAIR_HEADERS, [], '2026-12-02T00:00:00Z')];
   assert.equal((await context.service.importFile({ kind: INPUT_KINDS.REPAIR, filePaths: empty })).status, 'success');
+  // 整个文件都一样的也不算。
+  fs.copyFileSync(empty[0], context.file('修复_3.xlsx'));
+  assert.equal((await context.service.importFile({ kind: INPUT_KINDS.REPAIR, filePaths: [empty[0], context.file('修复_3.xlsx')] })).status, 'success');
+});
+
+test('重复导出的对账单换了单元格写法（金额、日期的格式，数字存成文本，空白存成空字符串）仍认得出是同一份；真的不同的照常导入', async (t) => {
+  const context = await setup(t);
+  const at = (header) => STATEMENT_HEADERS.indexOf(header) + 1;
+  const base = { 业务订单号: 'A1', 卖出金额: 123.45, 账单日期: new Date(Date.UTC(2026, 11, 1)), 创建时间: '2026-12-01 09:30:00', 备注: null, 关联原始单号: '00123' };
+  const write = async (name, values, styles = {}) => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Sheet1');
+    sheet.addRow(STATEMENT_HEADERS);
+    const row = sheet.addRow(statementRow({ ...base, ...values }));
+    for (const [header, format] of Object.entries(styles)) row.getCell(at(header)).numFmt = format;
+    await workbook.xlsx.writeFile(context.file(name));
+    return context.file(name);
+  };
+  const first = await write('对账单_1.xlsx', {}, { 账单日期: 'yyyy-mm-dd' });
+  const attempt = async (values, styles = { 账单日期: 'yyyy-mm-dd' }) => context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
+    filePaths: [first, await write('对账单_2.xlsx', values, styles)] });
+  for (const [label, values, styles] of [
+    ['金额格式', {}, { 账单日期: 'yyyy-mm-dd', 卖出金额: '0.00' }],
+    ['日期格式', {}, { 账单日期: 'yyyy/m/d' }],
+    ['日期写成文本', { 账单日期: '2026/12/1' }, {}],
+    ['金额存成文本', { 卖出金额: '123.450' }],
+    ['空白存成空字符串', { 备注: '' }],
+    ['时间写法', { 创建时间: '2026/12/01 9:30' }]
+  ]) {
+    const result = await attempt(values, styles);
+    assert.equal(result.status, 'rejected', label);
+    assert.match(result.errors[0].message, /数据完全相同（1 行逐行一致）/, label);
+  }
+  for (const [label, values] of [
+    ['金额不同', { 卖出金额: 123.46 }], ['单号的前导零', { 关联原始单号: '123' }], ['时间不同', { 创建时间: '2026-12-01 09:30:01' }],
+    ['日期不同', { 账单日期: new Date(Date.UTC(2026, 11, 2)) }], ['负号', { 卖出金额: -123.45 }]
+  ]) {
+    const result = await attempt(values);
+    assert.equal(result.status, 'success', `${label} ${JSON.stringify(result.errors)}`);
+    assert.equal(result.warning, '', label);
+  }
+});
+
+test('两份导出的时间范围重叠：照常导入，说明有几行在不止一个文件里出现；同一个文件里本来就有两行一样的不算', async (t) => {
+  const context = await setup(t);
+  const book = async (name, orders) => writeBook(context.file(name), [['Sheet1', STATEMENT_HEADERS, orders.map((orderNo) => statementRow({ 业务订单号: orderNo }))]]);
+  const overlap = await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
+    filePaths: [await book('st_1.xlsx', ['A', 'B', 'C', 'C']), await book('st_2.xlsx', ['B', 'C', 'D'])] }));
+  assert.equal(overlap.rowCount, 7);
+  assert.match(overlap.warning, /^有 2 行数据在不止一个文件里出现/);
+  const apart = await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
+    filePaths: [await book('st_3.xlsx', ['A', 'A']), await book('st_4.xlsx', ['B'])] }));
+  assert.equal(apart.warning, '');
 });
 
 test('确认成批次后仍查得到输入由哪些文件合成：换了输入也能由行号找到原文件', async (t) => {
@@ -414,7 +468,7 @@ test('拆分导出中途失败：已写出的撤回；其间被别的程序换�
   runPairing({ sourcePath, statementPath, channels: ['JPM-US', 'CITI-SG'], config: normalizeConfig(null), resultPath: dbPath }, noCancel);
   const out = path.join(dir, 'out');
   const part = (index) => path.join(out, `结果_0${index}.xlsx`);
-  const original = { renameSync: fs.renameSync, rmSync: fs.rmSync };
+  const original = { renameSync: fs.renameSync, rmSync: fs.rmSync, lstatSync: fs.lstatSync };
   t.after(() => Object.assign(fs, original));
   const attempt = async (onSecond, extra = {}) => {
     Object.assign(fs, original);
@@ -437,7 +491,28 @@ test('拆分导出中途失败：已写出的撤回；其间被别的程序换�
   const replaced = await attempt(() => { original.rmSync(part(1)); fs.writeFileSync(part(1), 'other program'); });
   assert.deepEqual([replaced.code, replaced.left], ['POSITION_RECON_TARGET_BUSY', ['结果_01.xlsx']]);
   assert.equal(fs.readFileSync(part(1), 'utf8'), 'other program');
-  assert.match(replaced.message, /还留着「结果_01\.xlsx」（写出后被其他程序改动，未删除）/);
+  assert.match(replaced.message, /还留着「结果_01\.xlsx」（写出后被其他程序改动，或认不出是不是这次写出的，未删除）/);
+  // 刚改名到位、还没来得及再看一眼就被换掉：身份是改名前记的，同样认得出不是自己的。
+  const raced = await attempt(() => {}, { renameSync: (() => {
+    let renames = 0;
+    return (from, to) => {
+      if (++renames === 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      original.renameSync(from, to);
+      original.rmSync(to);
+      fs.writeFileSync(to, 'other program');
+    };
+  })() });
+  assert.deepEqual([raced.left, fs.readFileSync(part(1), 'utf8')], [['结果_01.xlsx'], 'other program']);
+  // 改名到位后读不到它的状态：仍记得是自己写出的，说明还留着。
+  const unreadable = await attempt(() => {}, (() => {
+    let renamed = false; let renames = 0;
+    return {
+      renameSync(from, to) { if (++renames === 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); original.renameSync(from, to); renamed = true; },
+      lstatSync(target, options) { if (renamed && target === part(1)) throw Object.assign(new Error('denied'), { code: 'EACCES' }); return original.lstatSync(target, options); }
+    };
+  })());
+  assert.deepEqual([unreadable.code, unreadable.left], ['POSITION_RECON_TARGET_BUSY', ['结果_01.xlsx']]);
+  assert.match(unreadable.message, /还留着「结果_01\.xlsx」（没能删除）/);
   // 第一个文件正被占用、删不掉。
   const locked = await attempt(() => {}, { rmSync(target, options) {
     if (target === part(1)) throw Object.assign(new Error('busy'), { code: 'EBUSY' });

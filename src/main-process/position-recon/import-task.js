@@ -16,7 +16,7 @@ const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
 const {
   INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, W, S, RESULT_UNPROCESSED
 } = require('../../backend/position-recon/definitions');
-const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
+const { rawText, encodeCell, textOf, sameDataText } = require('../../backend/position-recon/cells');
 const { DDL, SEQ_FILE_STRIDE, seqOf, locateSeq, attachScratch, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
 
 const MIB = 1024 * 1024;
@@ -197,12 +197,14 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
   const channels = new Set();
   const contents = new Map();
   if (isStatement) attachScratch(db, 'scratch', scratchPath);
-  db.exec(`${DDL.meta}; ${DDL.inputRows}; ${isStatement ? `${DDL.inputOrders}; CREATE TABLE scratch.refs (order_no TEXT, seq INTEGER, remark TEXT, extension TEXT);` : ''} BEGIN`);
+  db.exec(`${DDL.meta}; ${DDL.inputRows}; ${isStatement ? `${DDL.inputOrders}; CREATE TABLE scratch.refs (order_no TEXT, seq INTEGER, remark TEXT, extension TEXT); CREATE TABLE scratch.row_hashes (hash BLOB, file INTEGER);` : ''} BEGIN`);
   const insert = db.prepare('INSERT INTO rows (seq, k1, k2, k3, flag, cells) VALUES (?, ?, ?, ?, ?, ?)');
   const insertRef = isStatement ? db.prepare('INSERT INTO scratch.refs (order_no, seq, remark, extension) VALUES (?, ?, ?, ?)') : null;
+  // 对账单没有可查重的键：不止一个文件时记下每行的摘要，好说明有多少行在不止一个文件里出现（两份导出的时间范围重叠）。
+  const insertHash = isStatement && fileNames.length > 1 ? db.prepare('INSERT INTO scratch.row_hashes (hash, file) VALUES (?, ?)') : null;
 
   // 读一个文件的第 1 个工作表。返回这个文件的数据行数。
-  // 不止一个文件时另算这个文件的内容摘要（各行存放的值，按行的先后）：同一份表重复导出的两个文件，创建时间不同、内容相同。
+  // 不止一个文件时另算这个文件的内容摘要（各行的查重用文本，按行的先后）：同一份表重复导出的两个文件，创建时间、单元格格式可以不同，数据相同。
   async function scanFile(scan, fileIndex) {
     const content = fileNames.length > 1 ? createHash('sha256') : null;
     let headerSeen = false;
@@ -255,13 +257,15 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
       }
       if (problems.length) errors.add(row.rowIndex, problems.join('；'));
       const text = JSON.stringify(stored);
-      if (content) content.update(text).update('\n');
+      const sameData = content ? JSON.stringify(stored.map(sameDataText)) : '';
+      if (content) content.update(sameData).update('\n');
       // 已经有不合格的行：这份文件不会被采用，后面的行不必存内容；全量表仍记下业务主键，好把重复的一并查出来。
       if (errors.count) {
         if (k3) insert.run(seq, null, null, k3, null, '');
       } else {
         if (k1) channels.add(k1);
         insert.run(seq, k1, k2, k3, flag, text);
+        if (insertHash) insertHash.run(createHash('sha256').update(sameData).digest().subarray(0, 12), fileIndex);
         if (isStatement && k2) insertRef.run(k2, seq, textOf(stored[S.remark]), textOf(stored[S.extension]));
       }
       if (++pending >= COMMIT_EVERY) { db.exec('COMMIT; BEGIN'); pending = 0; }
@@ -299,12 +303,18 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
     }));
   }
 
-  // files：[{ name, sha256, rows }]。返回 { fileName, rowCount, channelCount }；不合格返回 null。
+  // files：[{ name, sha256, rows }]。返回 { fileName, rowCount, channelCount, repeatedRows }；不合格返回 null。
+  // repeatedRows：对账单里在不止一个文件中出现的数据行有几种（只说明、不拦截：无法断定是重复导出还是本来就有两行一样的）。
   function finish(files) {
     if (isSource) checkDuplicateKeys();
     // 账单修复表可以只有表头：当期没有要修复的账单是正常情况，本阶段也只校验与保存（spec I7）。
     if (!errors.count && !rowCount && kind !== INPUT_KINDS.REPAIR) errors.add(null, fileNames.length > 1 ? '这些文件都没有数据行' : '文件没有数据行', null);
     if (errors.count) return null;
+    let repeatedRows = 0;
+    if (insertHash) {
+      checkCancel();
+      repeatedRows = db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM scratch.row_hashes GROUP BY hash HAVING MIN(file) <> MAX(file))`).get().n;
+    }
     if (isStatement) {
       checkCancel();
       // 同一业务订单号取表内最前一行（MIN(seq) 所在行）的备注、扩展信息，并记行数。
@@ -314,7 +324,7 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
     }
     writeMeta(db, { kind, files: JSON.stringify(files) });
     db.exec('COMMIT');
-    return { fileName, rowCount, channelCount: channels.size };
+    return { fileName, rowCount, channelCount: channels.size, repeatedRows };
   }
   function close() {
     try { if (isStatement) { try { db.exec('DETACH DATABASE scratch'); } catch (_error) { /* 事务未结束时关库即可 */ } } } finally { db.close(); }
@@ -366,11 +376,6 @@ async function runImport({ kind, filePath, filePaths = [filePath], stagingDir },
   // 文件不同、里面的数据完全相同的（重复导出），读表时按内容摘要查（scanFile）。
   const digests = [];
   for (const item of filePaths) digests.push(await sha256File(item, checkCancel));
-  digests.forEach((digest, index) => {
-    const same = digests.indexOf(digest);
-    if (same !== index) errors.add(null, `与「${names[same]}」的内容完全相同，请确认是不是选重了`, index);
-  });
-  if (errors.count) return reject();
   const sha256 = digests.length === 1 ? digests[0] : createHash('sha256').update(JSON.stringify(digests)).digest('hex');
   const context = { stagingDir, checkCancel, cancelToken };
 
@@ -388,6 +393,13 @@ async function runImport({ kind, filePath, filePaths = [filePath], stagingDir },
     const files = [];
     for (let index = 0; index < filePaths.length; index += 1) {
       errors.useFile(index);
+      // 与前面某个文件完全相同：不用再读一遍。只有表头、没有数据行的不算选重（spec I24）。
+      const same = digests.indexOf(digests[index]);
+      if (same !== index) {
+        if (files[same].rows) errors.add(null, `与「${names[same]}」的内容完全相同，请确认是不是选重了`);
+        files.push({ name: names[index], sha256: digests[index], rows: 0 });
+        continue;
+      }
       const rows = await readWorkbook(filePaths[index], context, errors, (scan) => writer.scanFile(scan, index));
       if (!errors.count && await sha256File(filePaths[index], checkCancel) !== digests[index]) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
       files.push({ name: names[index], sha256: digests[index], rows: rows || 0 });

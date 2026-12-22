@@ -139,6 +139,24 @@ function dayOf(stored) {
   return Math.round(value.getTime() / DAY_MS);
 }
 
+// 查重用文本：同一份数据换了单元格格式、数字存成文本、空白换成空字符串，得到的都相同；真的不同的（前导零、金额、日期）仍不同。
+// 只用来判断两行数据是不是一样，不参与配对，也不写出。
+const PLAIN_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const TIME_PART = /[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/i;
+function sameDataText(stored) {
+  const text = textOf(stored);
+  const first = text.charCodeAt(0);
+  // 数字、日期都以数字或负号开头，其余不用再看。
+  if (!((first >= 48 && first <= 57) || first === 45)) return text;
+  const day = dayOf(text);
+  if (day !== null) {
+    const time = TIME_PART.exec(text);
+    const seconds = time ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3] || 0) : 0;
+    return `D${day}${seconds ? `T${seconds}` : ''}`;
+  }
+  return PLAIN_DECIMAL.test(text) ? canonicalNumberText(text) : text;
+}
+
 // 写出：{ value, numFmt }。文本一律按文本写出（numFmt '@'），避免长数字、前导零被 Excel 改写。
 function outputOf(stored) {
   if (stored === null || stored === undefined) return { value: null, numFmt: null };
@@ -146,4 +164,4 @@ function outputOf(stored) {
   return { value: stored.v, numFmt: stored.f || (typeof stored.v === 'string' ? '@' : null) };
 }
 
-module.exports = { rawText, encodeCell, textOf, amountOf, dayOf, outputOf, serialToDateText };
+module.exports = { rawText, encodeCell, textOf, sameDataText, amountOf, dayOf, outputOf, serialToDateText };

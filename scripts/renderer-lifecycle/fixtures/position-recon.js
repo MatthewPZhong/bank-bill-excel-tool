@@ -534,6 +534,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       out.switched = { runs: pr.count('run'), status: pr.status() };
       change('position-order-writeoff');
       gate = pr.hold.getState = pr.defer();
+      pr.press('RunBtn'); change('position-fund-nature-check'); change('position-order-writeoff');
+      delete pr.hold.getState; gate.resolve(); await pr.settle();
+      out.back = pr.count('run');
+      // 状态还没返回时又点了【配置/数据管理】：以后点的为准，不会一边开着配置一边开始运行。
+      gate = pr.hold.getState = pr.defer();
+      pr.press('RunBtn'); pr.press('ConfigBtn'); delete pr.hold.getState; gate.resolve(); await pr.settle();
+      out.config = { title: pr.title(), runs: pr.count('run') };
+      pr.click('return'); await pr.settle();
+      gate = pr.hold.getState = pr.defer();
       pr.press('RunBtn'); delete pr.hold.getState;
       out.left = pr.ui.leave().status; await pr.ui.enter();
       gate.resolve(); await pr.settle();
@@ -543,9 +552,142 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       out.errors = window.__testErrors;
       return out;
     })()`);
+    assert.equal(result.back, 0);
+    assert.deepEqual(result.config, { title: '配置/数据管理', runs: 0 });
     assert.equal(result.switched.runs, 0);
     assert.match(result.switched.status, /将在后续版本开放/);
     assert.deepEqual([result.left, result.reentered, result.normal], ['left', 0, 1]);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 首次选择分工：分工还没读到就换了功能，不再弹出；点【确认】后关掉弹窗，晚到的查询不再弹确认框', async () => {
+    await setup({ stage: 'need-assignment' });
+    const result = await js(`(async () => {
+      const select = document.getElementById('positionReconciliationFunctionSelect');
+      const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
+      const out = {};
+      let gate = pr.hold.getAssignment = pr.defer();
+      pr.press('RunBtn'); await pr.settle(); change('position-fund-nature-check');
+      delete pr.hold.getAssignment; gate.resolve(); await pr.settle();
+      out.switched = { modals: pr.root.children.length, status: pr.status() };
+      change('position-order-writeoff');
+      pr.press('RunBtn'); await pr.settle(); out.opened = pr.title();
+      pr.choose('value', 'Alex');
+      gate = pr.hold.getState = pr.defer();
+      pr.click('confirm'); pr.click('confirm'); pr.click('cancel');
+      delete pr.hold.getState; gate.resolve(); await pr.settle();
+      out.closed = { modals: pr.root.children.length, saves: pr.count('saveAssignment') };
+      // 连点两次【确认】只弹一个确认框。
+      pr.press('RunBtn'); await pr.settle(); pr.choose('value', 'Alex');
+      pr.click('confirm'); pr.click('confirm'); await pr.settle();
+      out.twice = { modals: pr.root.children.length, title: pr.title() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.switched.modals, 0);
+    assert.match(result.switched.status, /将在后续版本开放/);
+    assert.equal(result.opened, '选择渠道分工');
+    assert.deepEqual(result.closed, { modals: 0, saves: 0 });
+    assert.deepEqual(result.twice, { modals: 2, title: '确认渠道分工' });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 后台还在运行：补读到状态也不打开配置；配置页保存前发现后台在做别的事，不保存', async () => {
+    await setup({ stage: 'ready', before: `pr.current = pr.view; pr.view = () => ({ ...pr.current(), busy: 'run' }); pr.results.getState = [{ status: 'error', message: 'locked' }]` });
+    const result = await js(`(async () => {
+      const out = {};
+      pr.press('ConfigBtn'); await pr.settle();
+      out.refused = { modals: pr.root.children.length, status: pr.status(), disabled: pr.disabled() };
+      pr.view = pr.current; await pr.ui.invalidate(); await pr.settle();
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      card.querySelector('[data-section="period"]').click(); await pr.settle();
+      pr.choose('period-month', '11');
+      pr.view = () => ({ ...pr.current(), busy: 'run' });
+      card.querySelector('[data-action="save"]').click(); await pr.settle();
+      out.save = { title: pr.title(), text: pr.text(), saves: pr.count('savePeriod') };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.refused, { modals: 0, status: '正在运行，完成后会更新这里的提示。', disabled: [true, true, true, true, true] });
+    assert.equal(result.save.title, '请稍候');
+    assert.match(result.save.text, /正在运行，完成后再操作。本次没有保存。/);
+    assert.equal(result.save.saves, 0);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 账期已保存、随后读不到最新状态：表单显示新账期，不再显示已作废的结果，也不能导出、确认', async () => {
+    await setup({ stage: 'pending-confirm' });
+    const result = await js(`(async () => {
+      const failed = { status: 'error', message: 'database is locked' };
+      const out = {};
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      card.querySelector('[data-section="period"]').click(); await pr.settle();
+      pr.choose('period-month', '11');
+      card.querySelector('[data-action="save"]').click(); await pr.settle();
+      pr.results.getState = [failed];
+      pr.click('confirm'); await pr.settle();
+      out.saved = { month: card.querySelector('[data-field="period-month"]').value, status: pr.status(), tone: pr.tone(), disabled: pr.disabled(), period: pr.period };
+      card.querySelector('[data-action="return"]').click(); await pr.settle();
+      // 再点【配置/数据管理】会补读一次状态，读到后恢复正常。
+      pr.press('ConfigBtn'); await pr.settle();
+      out.after = { title: pr.title(), status: pr.status() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.saved.period, '2026-11');
+    assert.equal(result.saved.month, '11');
+    assert.match(result.saved.status, /没有读到最新状态，请稍后再操作。$/);
+    assert.doesNotMatch(result.saved.status, /待销账/);
+    assert.equal(result.saved.tone, 'warning');
+    assert.deepEqual(result.saved.disabled, [false, false, true, false, true]);
+    assert.equal(result.after.title, '配置/数据管理');
+    assert.match(result.after.status, /对账账期 2026-11，可点击【开始运行】/);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 配置：保存、导入进行中键盘也不能改表单，底栏的取消仍可用；结束后恢复，未保存的选择仍可保存', async () => {
+    await setup({ stage: 'ready' });
+    const result = await js(`(async () => {
+      const out = {};
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      const value = () => card.querySelector('[data-field="value"]');
+      const focusable = () => { value().focus(); return document.activeElement === value(); };
+      out.before = focusable();
+      const gate = pr.hold.importFile = pr.defer();
+      const button = card.querySelector('[data-action="import-assignment"]');
+      button.click(); await pr.settle();
+      button.focus();
+      out.busy = { field: focusable(), tab: card.querySelector('[data-tab="data"]').matches('[inert] *'), cancel: document.activeElement === button };
+      pr.results.importFile = [{ status: 'cancelled', message: '已取消' }];
+      gate.resolve(); await pr.settle();
+      out.after = focusable();
+      pr.choose('value', 'Blake');
+      out.save = card.querySelector('[data-action="save"]').disabled;
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.before, true);
+    assert.deepEqual(result.busy, { field: false, tab: true, cancel: true });
+    assert.equal(result.after, true);
+    assert.equal(result.save, false);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 导入：对账单里有行在不止一个文件中出现时弹窗说明，状态框一并提示', async () => {
+    await setup({ stage: 'missing-inputs' });
+    const result = await js(`(async () => {
+      pr.results.importFile = [{ status: 'success', kind: 'statement', message: '已导入「平盘交易对账单」，2 个文件共 9 行', warning: '有 3 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次' }];
+      pr.press('TableManagerBtn'); await pr.settle();
+      pr.top().querySelector('[data-kind="statement"]').click(); await pr.settle();
+      return { title: pr.title(), text: pr.text(), status: pr.status(), tone: pr.tone(), errors: window.__testErrors };
+    })()`);
+    assert.equal(result.title, '请核对导入的文件');
+    assert.match(result.text, /有 3 行数据在不止一个文件里出现/);
+    assert.match(result.status, /有 3 行数据在不止一个文件里出现/);
+    assert.equal(result.tone, 'warning');
     assert.deepEqual(result.errors, []);
   });
 
@@ -557,7 +699,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pr.run.revision = 'rev-1';
       pr.press('ExportBtn'); await pr.settle();
       pr.click('import-adjustments'); await pr.settle(); out.first = replaced();
-      const next = (revision, adjustments, replacedRows) => { pr.run = { ...pr.run, revision, adjustments }; return { status: 'success', run: pr.run, replacedRows, message: '' }; };
+      const next = (revision, adjustments, replacedRows) => { pr.run = { ...pr.run, revision, adjustments, adjustFile: { fileName: '调整.xlsx', source: 'same', rows: adjustments ? adjustments.rows : 0, replacedRows } };
+        return { status: 'success', run: pr.run, message: '' }; };
       pr.results.importAdjustments = [next('rev-2', { ...pr.run.adjustments, rows: 5 }, 3)];
       pr.click('import-adjustments'); await pr.settle(); out.second = replaced();
       pr.results.importAdjustments = [next('rev-3', null, 5)];
@@ -569,8 +712,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(result.first, '');
     assert.equal(result.second, '这次回导替换了此前读入的 3 行调整，以下按新的调整计算。');
     assert.equal(result.cleared.note, '这次回导的「调整销账订单」里没有数据，已清空此前读入的 5 行调整，恢复为自动配对的结果。');
-    assert.match(result.cleared.text, /尚未导入调整。/);
-    assert.equal(result.reopened, '');
+    assert.match(result.cleared.text, /已读入「调整\.xlsx」，里面没有调整。/);
+    assert.equal(result.reopened, result.cleared.note, '关掉再打开仍说明');
     assert.deepEqual(result.errors, []);
   });
 
@@ -579,8 +722,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const result = await js(`(async () => {
       const out = {};
       const note = () => pr.top().querySelector('[data-role="adjust-source"]')?.textContent || '';
-      const next = (revision, source) => { pr.run = { ...pr.run, revision, adjustments: { rows: 4, added: 0, changed: 4, cancelled: 0, unchanged: 0, halfPairs: 0, fileName: '上一次.xlsx', source } };
-        return { status: 'success', run: pr.run, replacedRows: 0, message: '' }; };
+      const next = (revision, source, rows = 4, replacedRows = 0) => {
+        pr.run = { ...pr.run, revision, adjustments: rows ? { rows, added: 0, changed: rows, cancelled: 0, unchanged: 0, halfPairs: 0, fileName: '上一次.xlsx', source } : null,
+          adjustFile: { fileName: '上一次.xlsx', source, rows, replacedRows } };
+        return { status: 'success', run: pr.run, message: '' }; };
       pr.press('ExportBtn'); await pr.settle();
       pr.results.importAdjustments = [next('rev-2', 'same')]; pr.click('import-adjustments'); await pr.settle(); out.same = note();
       pr.results.importAdjustments = [next('rev-3', 'unknown')]; pr.click('import-adjustments'); await pr.settle(); out.unknown = note();
@@ -588,14 +733,22 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       pr.click('confirm'); await pr.settle();
       out.asked = { title: pr.title(), text: pr.text(), confirms: pr.count('confirm') };
       pr.click('cancel'); await pr.settle(); out.kept = { title: pr.title(), confirms: pr.count('confirm') };
-      pr.click('confirm'); await pr.settle(); pr.click('confirm'); await pr.settle();
+      // 里面没有调整的同样要说明来源、同样再问一次；关掉确认框再打开也一样。
+      pr.results.importAdjustments = [next('rev-4', 'other', 0, 4)]; pr.click('import-adjustments'); await pr.settle();
+      pr.click('cancel'); await pr.settle(); pr.press('ExportBtn'); await pr.settle(); out.empty = { note: note() };
+      pr.click('confirm'); await pr.settle(); Object.assign(out.empty, { title: pr.title(), text: pr.text(), confirms: pr.count('confirm') });
+      pr.click('confirm'); await pr.settle();
       out.confirmed = { modals: pr.root.children.length, payload: pr.last('confirm') };
       out.errors = window.__testErrors;
       return out;
     })()`);
     assert.equal(result.same, '');
     assert.match(result.unknown, /没有运行标识/);
-    assert.match(result.other, /来自另一次运行导出的待确认表/);
+    assert.match(result.other, /是另一次运行导出的，不是当前这份结果的/);
+    assert.equal(result.empty.note, result.other);
+    assert.equal(result.empty.title, '调整来自另一次运行');
+    assert.match(result.empty.text, /不是当前这份结果导出的待确认表，里面没有调整，此前读入的 4 行调整已清空。仍按自动配对的结果确认？/);
+    assert.equal(result.empty.confirms, 0);
     assert.equal(result.asked.title, '调整来自另一次运行');
     assert.match(result.asked.text, /「上一次\.xlsx」不是当前这份结果导出的待确认表，仍按其中的 4 行调整确认？/);
     assert.equal(result.asked.confirms, 0);

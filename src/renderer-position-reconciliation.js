@@ -15,8 +15,8 @@
   const PERIOD_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
   // 回导的待确认表不是（或看不出是）当前这次运行导出的：照填的内容采用，但要在确认框里说出来；确定是另一次运行的，点【确认】时再问一次。
   const ADJUST_SOURCE_NOTES = {
-    other: '读入的调整来自另一次运行导出的待确认表，不是当前这份结果的。请核对是否选错了文件；选错时请重新导入正确的那份。',
-    unknown: '读入的文件里没有运行标识，看不出是不是当前这份结果导出的待确认表，请核对文件是否选对。'
+    other: '最近读入的待确认表是另一次运行导出的，不是当前这份结果的。请核对是否选错了文件；选错时请重新导入正确的那份。',
+    unknown: '最近读入的待确认表里没有运行标识，看不出是不是当前这份结果导出的待确认表，请核对文件是否选对。'
   };
   const FOREIGN_TASK_POLL_MS = 2000;
   const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
@@ -59,6 +59,13 @@
     let pendingCalls = 0;
     let featureSeq = 0;
     const live = (generation = renderGeneration) => active && !disposed && generation === renderGeneration;
+    // 主面板上的一次点击，到真正动手之前要先查一两次状态。期间又点了别的、换了功能、离开过本模块，或有任务开始了，之前那次点击作废。
+    let intentSeq = 0;
+    const startIntent = () => {
+      const intent = ++intentSeq;
+      const generation = renderGeneration;
+      return () => live(generation) && intent === intentSeq && writeoffSelected() && !state.busy;
+    };
     const handles = new Set();
     const listeners = [];
 
@@ -320,7 +327,14 @@
         // 任务期间读到的状态里 busy 就是它自己，做完了去掉。
         if (state.view && state.view.busy) state.view = { ...state.view, busy: null };
         if (live()) applyButtons();
-        await refreshView();
+        const fresh = await refreshView();
+        if (live(generation) && !succeeded(fresh) && state.view && ['import', 'settings'].includes(kind) && outcome && succeeded(outcome.result)) {
+          // 已经写进去了，只是没读到最新状态：换成已知的新设置，阶段算不出来就空着——不能留着已作废的结果和它的提示、入口。
+          const { selection = state.view.selection, channels = state.view.channels, period = state.view.period } = outcome.result;
+          state.view = { ...state.view, stage: null, run: null, ...(kind === 'settings' ? { selection, channels, period } : {}) };
+          applyButtons();
+          note = { text: `${note ? note.text : ''}没有读到最新状态，请稍后再操作。`, tone: 'warning' };
+        }
         if (live(generation) && !(outcome && outcome.silent)) showStage(note);
       }
       return outcome;
@@ -342,17 +356,22 @@
         showMessage('读取状态失败', '读取当前状态失败，无法判断是否有尚未确认的运行结果，本次没有保存。请稍后再试。', { tone: 'error' });
         return null;
       }
+      // 后台还在做别的事（例如上一个窗口发起的运行）：做完后结果会变，现在问的不算数。
+      if (foreignTask()) {
+        showMessage('请稍候', `正在${BUSY_LABELS[foreignTask()] || '处理'}，完成后再操作。本次没有保存。`, { tone: 'warning' });
+        return null;
+      }
       return stage() === 'pending-confirm' ? '当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。' : '';
     }
-    // 进入模块时没读到状态：打开弹窗前补读一次，仍读不到就不打开。
+    // 没读到状态（进入模块时、或上一次写入之后）：打开弹窗前补读一次，仍读不到、或后台还在做别的事就不打开。
     function withView(open) {
-      if (state.view) return open();
-      const generation = renderGeneration;
+      const still = startIntent();
+      if (state.view && stage()) return open();
       return refreshView().then((fresh) => {
-        if (!live(generation)) return null;
+        if (!still()) return null;
         if (!succeeded(fresh)) return showMessage('读取状态失败', '读取当前状态失败，请稍后再试。', { tone: 'error' });
         showStage();
-        return open();
+        return foreignTask() ? null : open();
       });
     }
 
@@ -368,6 +387,10 @@
         if (result && result.status === 'rejected') {
           showRejected('导入未通过校验', result);
           return { result, note: { text: failureText(result, '导入未通过校验'), tone: 'error' } };
+        }
+        if (succeeded(result) && result.warning) {
+          showMessage('请核对导入的文件', `${result.message}。`, { tone: 'warning', detailLines: [`${result.warning}。`] });
+          return { result, note: { text: `${result.message}。${result.warning}。`, tone: 'warning' } };
         }
         if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
         return { result, note: failureNote('导入失败', result, '导入未完成') };
@@ -500,18 +523,18 @@
       return current;
     }
 
-    // 保存渠道分工：先弹确认框列出对应的换汇渠道。成功返回 true。
-    async function saveAssignment(choice) {
+    // 保存渠道分工：先弹确认框列出对应的换汇渠道。成功返回 true。isCurrent：发起保存的弹窗还开着；中途关掉了就不再往下做。
+    async function saveAssignment(choice, isCurrent) {
       if (!choice.value || !choice.channels.length) { showMessage('渠道分工', '请先选择分工字段与分工。', { tone: 'warning' }); return false; }
       const warning = await freshDiscardWarning();
-      if (warning === null) return false;
+      if (warning === null || !isCurrent()) return false;
       const agreed = await confirmDialog({
         title: '确认渠道分工',
         message: `「${choice.column}：${choice.value}」对应以下 ${choice.channels.length} 个换汇渠道，运行时只处理这些渠道的数据：`,
         detailLines: choice.channels,
         warning
       });
-      if (!agreed || !live()) return false;
+      if (!agreed || !isCurrent()) return false;
       const outcome = await runTask('settings', async () => {
         const result = await track(api.saveAssignment({ column: choice.column, value: choice.value }));
         if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
@@ -520,10 +543,10 @@
       return Boolean(outcome && succeeded(outcome.result));
     }
 
-    async function chooseAssignment() {
+    async function chooseAssignment(still) {
       let data;
       try { data = await api.getAssignment(); } catch (error) { data = { status: 'error', message: error && error.message ? error.message : String(error) }; }
-      if (!live()) return false;
+      if (!still()) return false;
       if (!succeeded(data) || !data.options.length) {
         showMessage('选择渠道分工', failureText(data, '平盘渠道分工表里没有可用的分工，请重新导入。'), { tone: 'error' });
         return false;
@@ -543,9 +566,14 @@
       `
       }, (modal) => {
         const current = mountAssignmentFields(modal.dialog.querySelector('[data-role="fields"]'), data);
+        let saving = false;
         modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', async () => {
-          const picked = current();
-          if (await saveAssignment(picked) && modal.isCurrent()) modal.submit(picked);
+          if (saving) return;
+          saving = true;
+          try {
+            const picked = current();
+            if (await saveAssignment(picked, modal.isCurrent) && modal.isCurrent()) modal.submit(picked);
+          } finally { saving = false; }
         });
         modal.dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => modal.close());
       });
@@ -613,10 +641,11 @@
 
     async function handleRun() {
       if (state.busy) return null;
-      const generation = renderGeneration;
-      await refreshView();
-      // 查询返回前换了功能、离开过本模块，或已经有任务在做：这次点击作废。
-      if (!live(generation) || !writeoffSelected() || state.busy || !state.view) return null;
+      const still = startIntent();
+      const fresh = await refreshView();
+      if (!still()) return null;
+      if (!succeeded(fresh)) { showMessage('读取状态失败', '读取当前状态失败，本次没有运行。请稍后再试。', { tone: 'error' }); return null; }
+      if (foreignTask()) { showStage(); return null; }
       const view = state.view;
       if (view.stage === 'missing-inputs') {
         showMessage('无法运行', '请先点击【导入文件】导入以下文件：', { tone: 'warning', detailLines: view.inputs.filter((item) => !item.imported).map((item) => item.label) });
@@ -624,8 +653,8 @@
       }
       // 首次使用：依次选择渠道分工、设置对账账期，然后回到主面板，由用户再点【开始运行】。
       if (view.stage === 'need-assignment' || view.stage === 'need-period') {
-        if (view.stage === 'need-assignment' && !(await chooseAssignment())) return null;
-        if (live() && stage() === 'need-period') await choosePeriod();
+        if (view.stage === 'need-assignment' && !(await chooseAssignment(still))) return null;
+        if (still() && stage() === 'need-period') await choosePeriod();
         return null;
       }
       if (view.configError) {
@@ -635,10 +664,10 @@
       if (view.stage === 'pending-confirm') {
         const agreed = await confirmDialog({ title: '重新运行', message: '当前有尚未确认的运行结果，重新运行会覆盖它。',
           warning: view.run && view.run.adjustments ? '已读入的调整会一并清空，需要重新导入。' : '', confirmText: '重新运行', focusCancel: true });
-        if (!agreed || !live()) return null;
+        if (!agreed || !still()) return null;
       } else if (view.stage === 'confirmed') {
         const agreed = await confirmDialog({ title: '再次运行', message: `批次 ${view.latestBatch.batchNo} 已确认。再次运行并确认会生成新的批次，原批次保留。`, confirmText: '运行' });
-        if (!agreed || !live()) return null;
+        if (!agreed || !still()) return null;
       }
       return runTask('run', async (generation) => {
         setStatus(`正在运行（账期 ${view.period}，${view.channels.length} 个换汇渠道），请稍候…`, 'info');
@@ -682,9 +711,11 @@
     }
 
     // replacedRows：刚完成的这次回导替换掉的调整行数（0 为没有替换）。
-    function confirmSummaryHtml(run, replacedRows = 0) {
+    function confirmSummaryHtml(run) {
       const stats = run.stats;
       const adjustments = run.adjustments;
+      // 最近一次回导的文件：里面没有调整时 adjustments 为空，来源与清空了多少行仍要说明。
+      const { source = '', replacedRows = 0, fileName = '' } = run.adjustFile || {};
       return `
         <p class="position-recon-message">账期 ${escapeHtml(run.period)}，${run.channels.length} 个换汇渠道：${coverageText(stats)}待销账 ${stats.participated} 行，将销账 ${stats.writtenOff} 行，未命中 ${stats.missed} 行。</p>${sharedLinkText(stats) ? `
         <p class="position-recon-warning">${sharedLinkText(stats)}</p>` : ''}
@@ -696,13 +727,13 @@
                 <td class="number">${item.fuzzy}</td><td class="number">${item.manual}</td><td class="number">${item.missed}</td></tr>`).join('')}</tbody>
           </table>
         </div>
-        ${adjustments && ADJUST_SOURCE_NOTES[adjustments.source] ? `<p class="position-recon-warning" data-role="adjust-source">${ADJUST_SOURCE_NOTES[adjustments.source]}</p>` : ''}
+        ${ADJUST_SOURCE_NOTES[source] ? `<p class="position-recon-warning" data-role="adjust-source">${ADJUST_SOURCE_NOTES[source]}</p>` : ''}
         ${replacedRows ? `<p class="position-recon-warning" data-role="replaced-adjustments">${adjustments
           ? `这次回导替换了此前读入的 ${replacedRows} 行调整，以下按新的调整计算。`
           : `这次回导的「调整销账订单」里没有数据，已清空此前读入的 ${replacedRows} 行调整，恢复为自动配对的结果。`}</p>` : ''}
         <p class="position-recon-note">${adjustments
           ? `已读入调整「${escapeHtml(adjustments.fileName)}」共 ${adjustments.rows} 行：新增销账 ${adjustments.added} 行，改值 ${adjustments.changed} 行，取消销账 ${adjustments.cancelled} 行${adjustments.unchanged ? `，与自动结果相同 ${adjustments.unchanged} 行` : ''}${adjustments.halfPairs ? `；其中 ${adjustments.halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}。`
-          : '尚未导入调整。'}</p>
+          : fileName ? `已读入「${escapeHtml(fileName)}」，里面没有调整。` : '尚未导入调整。'}</p>
         <p class="position-recon-warning">如有调整，请把调整后的行粘贴到待确认表的「调整销账订单」sheet，再点左下角【导入文件】。销账类型与关联ID 都填表示按所填值销账，都留空表示取消该行销账。</p>`;
     }
 
@@ -727,11 +758,10 @@
       const buttons = [...modal.dialog.querySelectorAll('.dialog-actions button')];
       // 确认时带上确认框里显示的那份结果的标识，由主进程核对是不是当前这一份。
       let shownRevision = '';
-      let replaced = { revision: null, rows: 0 };
       const draw = () => {
         if (!modal.handle.isOpen()) return;
         const run = state.view && state.view.run;
-        if (run) { summary.innerHTML = confirmSummaryHtml(run, run.revision === replaced.revision ? replaced.rows : 0); shownRevision = run.revision; }
+        if (run) { summary.innerHTML = confirmSummaryHtml(run); shownRevision = run.revision; }
         buttons.forEach((button) => { button.disabled = Boolean(state.busy) || !run; });
       };
       state.busyListeners.add(draw);
@@ -747,15 +777,16 @@
         if (succeeded(result)) {
           // 确认框立即按返回的结果重画，不等随后的状态刷新（刷新失败时也不能让人照着调整前的数字确认）。
           if (state.view && result.run) state.view = { ...state.view, run: result.run };
-          if (result.run) replaced = { revision: result.run.revision, rows: result.replacedRows || 0 };
           return { result, note: { text: `${result.message}。`, tone: 'success' } };
         }
         return { result, note: failureNote('读取调整失败', result, '调整未读入') };
       }));
       modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', async () => {
-        const shown = state.view && state.view.run;
-        if (shown && shown.adjustments && shown.adjustments.source === 'other') {
-          const agreed = await confirmDialog({ title: '调整来自另一次运行', message: `读入的「${shown.adjustments.fileName}」不是当前这份结果导出的待确认表，仍按其中的 ${shown.adjustments.rows} 行调整确认？`,
+        const file = state.view && state.view.run && state.view.run.adjustFile;
+        if (file && file.source === 'other') {
+          const agreed = await confirmDialog({ title: '调整来自另一次运行', message: `读入的「${file.fileName}」不是当前这份结果导出的待确认表${file.rows
+            ? `，仍按其中的 ${file.rows} 行调整确认？`
+            : `，里面没有调整${file.replacedRows ? `，此前读入的 ${file.replacedRows} 行调整已清空` : ''}。仍按自动配对的结果确认？`}`,
             confirmText: '仍然确认', focusCancel: true });
           if (!agreed || !modal.isCurrent()) return;
         }
@@ -778,9 +809,10 @@
 
     async function handleConfirm() {
       if (state.busy) return null;
-      const generation = renderGeneration;
+      const still = startIntent();
       const fresh = await refreshView();
-      if (!live(generation) || !writeoffSelected() || state.busy) return null;
+      if (!still()) return null;
+      if (succeeded(fresh) && foreignTask()) { showStage(); return null; }
       // 读不到当前状态就不打开确认框：手里的可能是上一份结果。
       if (!succeeded(fresh)) {
         showMessage('结果确认', '读取当前的运行结果失败，请稍后再点【结果确认】。', { tone: 'error' });
@@ -985,11 +1017,22 @@
         if (manager.busy || !modal.isCurrent()) return null;
         manager.busy = true;
         dialog.classList.add('is-busy');
+        // 鼠标、键盘都不能再改：结束后整页会重画，期间填的会丢。底栏不锁，【取消导入】要能点。
+        const locked = [...dialog.querySelectorAll('.position-recon-manager-layout, .position-recon-tabs')];
+        const focused = document.activeElement;
+        locked.forEach((element) => { element.inert = true; });
         try {
           return await task();
         } finally {
           manager.busy = false;
-          if (modal.handle.isOpen()) dialog.classList.remove('is-busy');
+          locked.forEach((element) => { element.inert = false; });
+          if (modal.handle.isOpen()) {
+            dialog.classList.remove('is-busy');
+            const save = footer.querySelector('[data-action="save"]');
+            if (save) save.disabled = !manager.dirty;
+            // 锁住时焦点会从里面掉出来，放回原处。
+            if (focused && focused.isConnected && document.activeElement === document.body && locked.some((element) => element.contains(focused))) focused.focus();
+          }
         }
       }
       async function fetchOrError(call) {
@@ -1029,7 +1072,7 @@
           </div>`;
         const read = mountAssignmentFields(content.querySelector('[data-role="fields"]'), data, () => setDirty(true));
         footer.querySelector('[data-action="save"]').addEventListener('click', () => runManagerAction(async () => {
-          if (await saveAssignment(read()) && modal.isCurrent()) { setDirty(false); draw(); }
+          if (await saveAssignment(read(), modal.isCurrent) && modal.isCurrent()) { setDirty(false); draw(); }
         }));
       }
 
@@ -1371,7 +1414,7 @@
     bind(elements.exportBtn, 'click', guarded(handleExport));
     bind(elements.configBtn, 'click', guarded(() => withView(() => openManager())));
     bind(elements.confirmBtn, 'click', guarded(handleConfirm));
-    bind(elements.functionSelect, 'change', () => { applyButtons(); showStage(); });
+    bind(elements.functionSelect, 'change', () => { ++intentSeq; applyButtons(); showStage(); });
 
     return Object.freeze({
       enter,
