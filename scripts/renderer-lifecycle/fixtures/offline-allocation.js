@@ -427,6 +427,55 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual([result.unlocked, result.afterSave, result.accountMapping, result.errors], [false, '模板管理', 0, []]);
   });
 
+  await test('线下调拨单：调拨策略表已保存、只是没能重新读出来：说明已保存并关闭弹窗，模板管理重新读取，不再问放弃修改', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const out = {};
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      oa.click('strategies'); await oa.settle();
+      oa.$('[data-account-action="edit"]').click(); oa.$('[data-field="payeeAccount"]').value = 'AFTER';
+      oa.results.saveAllocationStrategies = [{ status: 'success', templateId: 1 }];
+      const reads = oa.count('listTemplates');
+      oa.templates[0].allocationStrategies = [{ payerAccount: 'MO-1', payeeAccount: 'AFTER' }];
+      oa.click('save'); await oa.settle();
+      out.saved = { title: oa.title(), text: oa.text(), reads: oa.count('listTemplates') - reads };
+      oa.click('confirm'); await oa.settle();
+      out.back = [oa.title(), oa.root.children.length];
+      oa.click('strategies'); await oa.settle();
+      out.reopened = [...oa.top().querySelectorAll('.offline-allocation-account-text')].map((item) => item.textContent);
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.equal(result.saved.title, '保存完成');
+    assert.match(result.saved.text, /调拨策略表已保存，但重新读取失败，请重新打开核对/);
+    assert.equal(result.saved.reads, 1);
+    assert.deepEqual(result.back, ['模板管理', 1]);
+    assert.deepEqual(result.reopened, ['MO-1', 'AFTER']);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('线下调拨单：模板列表还在读取时点了导入模板配置又取消：列表读完后调拨策略表、导出模板配置照常可用', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const disabled = () => ['strategies', 'export-file'].map((action) => oa.$('[data-action="' + action + '"]').disabled);
+      const out = {};
+      const listing = oa.hold.listTemplates = oa.defer();
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      out.loading = disabled();
+      const picking = oa.hold.prepareTemplateFileImport = oa.defer();
+      oa.results.prepareTemplateFileImport = [{ status: 'cancelled' }];
+      oa.click('import-file'); await oa.settle();
+      listing.resolve(); await oa.settle();
+      picking.resolve(); await oa.settle();
+      out.after = disabled();
+      oa.click('strategies'); await oa.settle();
+      out.title = oa.title();
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual([result.loading, result.after, result.title, result.errors], [[true, true], [false, false], '调拨策略表', []]);
+  });
+
   await test('线下调拨单：导入模板配置前列出新增与覆盖，按文件版本说明调拨策略表会不会变；覆盖过模板的提醒重新导入账单', async () => {
     await setup();
     const result = await js(`(async () => {

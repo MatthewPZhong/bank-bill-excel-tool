@@ -125,6 +125,23 @@ function getTemplate(db, templateId) {
   return row ? templateFromRow(db, row) : null;
 }
 
+// 旧版本允许存下夹着空字符（NUL）的账号。读进来时在空字符处截断、也不报错，会变成另一个账号（资金红线），所以要在 SQL 里按字节查。
+//   返回有问题的账户映射行（从 1 起，与界面上的先后一致）和用固定值的字段。
+function findNulSettings(db, templateId) {
+  const hasNul = (column) => `instr(CAST(${column} AS BLOB), X'00') > 0`;
+  return {
+    accountRows: db.prepare(`
+      SELECT row FROM (
+        SELECT ROW_NUMBER() OVER (ORDER BY ordinal) AS row, bill_account, office_account
+        FROM offline_allocation_account_mappings WHERE template_id = ?
+      ) WHERE ${hasNul('bill_account')} OR ${hasNul('office_account')} ORDER BY row
+    `).all(templateId).map(({ row }) => row),
+    fixedFields: db.prepare(`
+      SELECT field FROM offline_allocation_mappings WHERE template_id = ? AND ${hasNul('value')} ORDER BY rowid
+    `).all(templateId).map(({ field }) => field)
+  };
+}
+
 function writeMappings(db, templateId, mappings) {
   db.prepare('DELETE FROM offline_allocation_mappings WHERE template_id = ?').run(templateId);
   const insert = db.prepare('INSERT INTO offline_allocation_mappings (template_id, field, mode, sources_json, value) VALUES (?, ?, ?, ?, ?)');
@@ -348,6 +365,7 @@ const OPERATIONS = Object.freeze({
   deleteSourceFile,
   deleteTemplate,
   findContentKeyOwners,
+  findNulSettings,
   findSourceFilesBySha256,
   getOverview,
   getRevision,

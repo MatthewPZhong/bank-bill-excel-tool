@@ -781,6 +781,52 @@ test('策略表写到一半失败：单独保存、用模板配置覆盖都整�
   assert.equal(service.saveAllocationStrategies({ templateId, allocationStrategies: rows('X', 'Y') }).status, 'success');
 });
 
+// 旧版本允许存下夹着空字符的账号；Electron 自带的 SQLite 读出来在空字符处截断，00A<NUL>B 会变成另一个账户 00A（资金红线）。
+test('旧版本存下的账户映射、固定值里有空字符：用到该模板的账单不生成、不能导出模板配置，写明是哪一行；重新保存后恢复', async (t) => {
+  const context = setup(t);
+  const { service, db } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const accountMappings = [{ billAccount: '0012345678', officeAccount: '00A' }, { billAccount: '0098765432', officeAccount: '00B' }];
+  assert.equal(service.saveAccountMappings({ templateId, accountMappings }).status, 'success');
+  db.exec("UPDATE offline_allocation_account_mappings SET office_account = CAST(X'3030410042' AS TEXT) WHERE ordinal = 2");
+  const bill = context.file('bill.xlsx', SCB_ROWS);
+  const target = path.join(context.directory, 'config.json');
+  const blocked = await service.prepareImport({ filePaths: [bill] });
+  assert.equal(blocked.status, 'failed');
+  assert.ok(blocked.detailLines.some((line) => line.includes('模板「SCB SG」的账户映射第 2 行里有空字符，读出来的账号可能少了一段')), blocked.detailLines.join('\n'));
+  const exported = await service.exportTemplateFile({ targetPath: target });
+  assert.deepEqual([exported.status, exported.detailLines.length, fs.existsSync(target)], ['failed', 1, false]);
+
+  assert.equal(service.saveAccountMappings({ templateId, accountMappings }).status, 'success');
+  db.exec("UPDATE offline_allocation_mappings SET mode = 'fixed', sources_json = '[]', value = CAST(X'3939003838' AS TEXT) WHERE field = 'payer_account'");
+  const fixed = await service.prepareImport({ filePaths: [bill] });
+  assert.ok(fixed.detailLines.some((line) => line.includes('「付款账户（卡号）」固定值里有空字符')), fixed.detailLines.join('\n'));
+
+  assert.equal(service.saveMappings({ templateId, mappings: SCB_MAPPINGS, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto' }).status, 'success');
+  await importFiles(context, [bill]);
+  assert.equal((await service.exportTemplateFile({ targetPath: target })).status, 'success');
+});
+
+test('策略表已经写进去、重新读取模板列表时出错：仍是保存成功（不带列表），不说成保存失败', (t) => {
+  const base = setup(t);
+  let broken = false;
+  const store = { ...base.store, listTemplates: () => { if (broken) throw new Error('disk I/O error'); return base.store.listTemplates(); } };
+  const context = { ...base, service: createOfflineAllocationService({
+    userDataRoot: path.join(base.directory, 'userData'), store, matchTemplates, log: (entry) => base.logs.push(entry),
+    extractTemplateHeaders: (filePath) => extractHeaders(filePath, { exactIsoDates: true }), loadCurrencyMappings: () => loadCurrencyMappings(CURRENCY_TABLE)
+  }) };
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const strategies = [{ payerAccount: '00A', payeeAccount: 'AFTER' }];
+  broken = true;
+  const saved = context.service.saveAllocationStrategies({ templateId, allocationStrategies: strategies });
+  assert.deepEqual(saved, { status: 'success', templateId });
+  assert.deepEqual(base.store.getTemplate(templateId).allocationStrategies, strategies);
+  assert.ok(base.logs.some((entry) => entry.level === 'warning' && entry.message.includes('重新读取模板失败')));
+  assert.equal(context.service.saveFeatureFilters({ templateId, featureFilters: [] }).status, 'success');
+  // 没写进去的照旧是失败。
+  assert.equal(context.service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: '00A', payeeAccount: '' }] }).status, 'failed');
+});
+
 test('策略表里查不到的账户：提示逐个写明行号；行数、账户太多时写明总数与没列出的个数', async (t) => {
   const context = setup(t);
   const { service } = context;

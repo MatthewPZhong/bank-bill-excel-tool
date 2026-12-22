@@ -33,7 +33,8 @@
     const ellipsis = (text) => (text.length > PREVIEW_MAX_LENGTH ? `${text.slice(0, PREVIEW_MAX_LENGTH)}……` : text);
 
     // 写入期间弹窗内的控件全部不可用、弹窗不能关闭；结束后恢复原样。
-    function createWriteLock(dialog) {
+    //   onRelease：恢复之后调用。写入期间内容可能变过（如列表这时才读完），由调用方按当前状态重设自己的按钮。
+    function createWriteLock(dialog, { onRelease = () => {} } = {}) {
       let busy = false;
       return {
         isBusy: () => busy,
@@ -47,6 +48,7 @@
           } finally {
             busy = false;
             before.forEach(([element, disabled]) => { element.disabled = disabled; });
+            onRelease();
           }
         }
       };
@@ -185,18 +187,22 @@
       const content = dialog.querySelector('[data-role="template-list"]');
       const exportButton = dialog.querySelector('[data-action="export-file"]');
       const strategyButton = dialog.querySelector('[data-action="strategies"]');
-      const setTemplateActionsDisabled = (disabled) => { [exportButton, strategyButton].forEach((button) => { button.disabled = disabled; }); };
-      lock = createWriteLock(dialog);
+      // 列表读完且有模板时，【导出模板配置】【调拨策略表】才可用。
+      let loaded = false;
+      const syncTemplateActions = () => { [exportButton, strategyButton].forEach((button) => { button.disabled = !loaded || !listed.templates.length; }); };
+      lock = createWriteLock(dialog, { onRelease: syncTemplateActions });
 
       function accept(result) {
-        if (!Array.isArray(result.templates)) return;
+        // 已保存、但主进程没能重新读出模板列表：在这里重新读。
+        if (!Array.isArray(result.templates)) { reload(); return; }
         listed = { fields: result.fields, templates: result.templates };
         renderList();
       }
 
       function renderList() {
         content.setAttribute('aria-busy', 'false');
-        setTemplateActionsDisabled(!listed.templates.length);
+        loaded = true;
+        syncTemplateActions();
         if (!listed.templates.length) {
           content.innerHTML = '<div class="offline-allocation-empty">还没有模板</div>';
           return;
@@ -225,7 +231,8 @@
       async function reload() {
         content.setAttribute('aria-busy', 'true');
         content.innerHTML = '<div class="offline-allocation-loading">正在读取…</div>';
-        setTemplateActionsDisabled(true);
+        loaded = false;
+        syncTemplateActions();
         const result = await invoke(() => api.listTemplates());
         if (!modal.isCurrent()) return;
         if (succeeded(result)) {
@@ -861,6 +868,14 @@
         if (!result || !modal.isCurrent()) return;
         if (!succeeded(result)) {
           showMessage('保存失败', failureText(result, '保存未完成'), 'error');
+          return;
+        }
+        if (!Array.isArray(result.templates)) {
+          // 已经写进去了，只是没能重新读出来：不能留着弹窗说“还没保存”。
+          discarding = true;
+          modal.close();
+          onSaved(result);
+          showMessage('保存完成', [`${title}已保存，但重新读取失败，请重新打开核对`, savedNote].filter(Boolean).join('\n'), 'warning');
           return;
         }
         templates = result.templates;

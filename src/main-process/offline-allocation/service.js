@@ -10,7 +10,7 @@ const path = require('node:path');
 const { STATE_CHANGED_CODE } = require('../../backend/database/offline-allocation-repository');
 const { FileValidationError } = require('../../backend/file-service/common');
 const {
-  FIELDS, MODE, MODULE_NAME, OUTPUT_HEADERS, TEMPLATE_FILE_TYPE, TEMPLATE_FILE_VERSION, TEMPLATE_NAME_MAX_LENGTH, defaultMappings
+  FIELDS, FIELD_BY_KEY, MODE, MODULE_NAME, OUTPUT_HEADERS, TEMPLATE_FILE_TYPE, TEMPLATE_FILE_VERSION, TEMPLATE_NAME_MAX_LENGTH, defaultMappings
 } = require('../../backend/offline-allocation/definitions');
 const {
   collectStaleReferences, headersIdentity, normalizeAccountMappings, normalizeAllocationStrategies, normalizeFeatureFilters, normalizeHeaders,
@@ -241,14 +241,32 @@ function createOfflineAllocationService({
   }
 
   // 模板的每个写操作：参数校验与落库，统一转成界面用的结果。
+  //   已经写进去、只是重新读取模板列表失败的，仍是保存成功：结果里没有 templates，由界面重新读取；
+  //   说成保存失败的话，用户会以为「放弃修改」就回到了原来的内容，下次制单却按新的。
   function templateWrite(action, work) {
+    let result;
     try {
-      const result = work();
-      log({ level: 'info', message: `${MODULE_NAME}：${action}` });
-      return { ...templateList(), ...result };
+      result = work();
     } catch (error) {
       return toFailure(error, action);
     }
+    log({ level: 'info', message: `${MODULE_NAME}：${action}` });
+    try {
+      return { ...templateList(), ...result };
+    } catch (error) {
+      warn(`${action}已完成，重新读取模板失败`, error);
+      return { status: 'success', ...result };
+    }
+  }
+
+  // 旧版本存下的设置里有夹着空字符的账号：读出来已经少了一段，不能拿去制单或导出。
+  function nulSettingLines(template) {
+    const { accountRows, fixedFields } = store.findNulSettings(template.id);
+    const rows = `${accountRows.slice(0, 20).join('、')}${accountRows.length > 20 ? ` 等 ${accountRows.length} ` : ' '}`;
+    return [
+      ...(accountRows.length ? [`模板${quote(template.name)}的账户映射第 ${rows}行里有空字符，读出来的账号可能少了一段。请在【账户映射】里核对这些行、填写完整的账号后保存`] : []),
+      ...fixedFields.map((field) => `模板${quote(template.name)}的${quote(FIELD_BY_KEY.get(field)?.label || field)}固定值里有空字符，读出来的内容可能少了一段。请在【模板管理】里点【修改】重新填写后保存`)
+    ];
   }
 
   function prepareTemplateImport({ filePath } = {}) {
@@ -354,14 +372,14 @@ function createOfflineAllocationService({
   ));
 
   const saveFeatureFilters = ({ templateId, featureFilters } = {}) => {
-    const result = updateTemplate('保存特征值', templateId, (template) => ({
-      featureFilters: normalizeFeatureFilters(requireList(featureFilters), {
+    let saved = [];
+    const result = updateTemplate('保存特征值', templateId, (template) => {
+      saved = normalizeFeatureFilters(requireList(featureFilters), {
         headers: template.headers, saved: template.featureFilters, mappings: template.mappings
-      })
-    }));
-    return result.status === 'success'
-      ? { ...result, featureFilters: result.templates.find((template) => template.id === result.templateId).featureFilters }
-      : result;
+      });
+      return { featureFilters: saved };
+    });
+    return result.status === 'success' ? { ...result, featureFilters: saved } : result;
   };
 
   const saveAccountMappings = ({ templateId, accountMappings } = {}) => updateTemplate('保存账户映射', templateId, () => (
@@ -383,7 +401,10 @@ function createOfflineAllocationService({
   }
 
   async function exportTemplateFile({ targetPath } = {}) {
-    const allocationTemplates = store.listTemplates().map((template) => ({
+    const templates = store.listTemplates();
+    const nulLines = templates.flatMap(nulSettingLines);
+    if (nulLines.length) return failed('有模板的设置读不完整，没有导出', nulLines);
+    const allocationTemplates = templates.map((template) => ({
       name: template.name, headers: template.headers, mappings: template.mappings, featureFilters: template.featureFilters,
       rowFilter: template.rowFilter, dateFormat: template.dateFormat, accountMappings: template.accountMappings,
       allocationStrategies: template.allocationStrategies
@@ -523,6 +544,8 @@ function createOfflineAllocationService({
     if (!template.mappings.some((mapping) => ![MODE.NONE, MODE.OPTION].includes(mapping.mode))) {
       return { lines: [`模板${quote(template.name)}还没有设置映射，请先在【模板管理】里点【修改】设置`] };
     }
+    const nulLines = nulSettingLines(template);
+    if (nulLines.length) return { lines: nulLines };
     const built = buildAllocationRows({
       filePath: file.stagedPath, template, currencyMappings, readGuard: createReadGuard(file.stagedPath)
     });
