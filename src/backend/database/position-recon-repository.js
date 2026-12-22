@@ -116,6 +116,11 @@ function createPositionReconRepository(db) {
     latestBatch() {
       return batch(db.prepare(`SELECT ${BATCH_SELECT} FROM position_recon_batches ORDER BY id DESC LIMIT 1`).get());
     },
+    // 确认时的输入与设置（指纹）和给定值相同的最近一个批次；没有则为 null。
+    latestBatchFor(inputFingerprint) {
+      return batch(db.prepare(`SELECT ${BATCH_SELECT} FROM position_recon_batches WHERE input_fingerprint = ? ORDER BY id DESC LIMIT 1`)
+        .get(String(inputFingerprint)));
+    },
 
     // 启动清理用：目录里登记的全部数据文件。
     listFiles() {

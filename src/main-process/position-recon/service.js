@@ -226,7 +226,8 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     initialize();
     const snap = snapshot();
     const run = active && ['run', 'confirm', 'adjust'].includes(active.kind) ? catalog.getRun() : currentRun(snap);
-    const latest = catalog.latestBatch();
+    // 主面板指向的批次：确认时的输入与设置和现在完全相同的最近一个（中间确认过别的分工、账期也找得回来，spec I18）；没有则给最近一个。
+    const latest = catalog.latestBatchFor(snap.fingerprint) || catalog.latestBatch();
     return { status: 'success', busy: active ? active.kind : null, stage: stageOf(snap, run, latest),
       inputs: INPUT_ORDER.map((kind) => {
         const item = snap.inputs.get(kind);
@@ -459,7 +460,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     }
     const run = currentRun(snap);
     if (run) return { status: 'success', mode: 'pending', defaultFileName: `平盘订单销账待确认表_${run.period}_${stampText(now())}.xlsx` };
-    const latest = catalog.latestBatch();
+    const latest = catalog.latestBatchFor(snap.fingerprint);
     if (latest && stageOf(snap, null, latest) === STAGES.CONFIRMED) {
       return { status: 'success', mode: 'writeoff', batchId: latest.id, defaultFileName: `平盘订单销账表_${latest.batchNo}.xlsx` };
     }

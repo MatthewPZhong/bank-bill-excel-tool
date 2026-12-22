@@ -79,7 +79,8 @@ function rebuildResultTables(db, { confirmed }) {
       if (seqs.length === 2 && seqs.every((seq) => !final.get(seq).adjusted) && first && second && first.partnerSeq === seqs[1]) continue;
       if (seqs.length === 1) { unbalancedLinkIds += 1; continue; }
       const [a, b] = seqs.map(view);
-      if (a.balanceKey === null || a.balanceKey !== b.counterKey || a.channel !== b.channel || a.orderType !== b.orderType) unbalancedLinkIds += 1;
+      // 订单类型都是空的不算“同一订单类型”。
+      if (a.balanceKey === null || a.balanceKey !== b.counterKey || a.channel !== b.channel || !a.orderType || a.orderType !== b.orderType) unbalancedLinkIds += 1;
     }
   }
   const perChannel = [...channels.values()].map((stats) => ({ ...stats, missed: stats.participated - stats.writtenOff }));

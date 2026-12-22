@@ -173,6 +173,9 @@ test('金额与日期取值：无法确认的值返回 null', () => {
     assert.equal(dayOf(value), dayOf('2026-12-01'), value);
   }
   for (const value of ['2026-12-01 29:72:88', '2026-12-01T24:00:00', '2026-12-01Z', '2026-12-01T09:30:00+8']) assert.equal(dayOf(value), null, value);
+  // 八位年月日后面接着时间的写法同样认；八位后面不是空格或 T 的不认。
+  for (const value of ['20261201 09:30:00', '20261201T09:30:00Z', '20261201 09:30']) assert.equal(dayOf(value), dayOf('2026-12-01'), value);
+  for (const value of ['20261301 09:30:00', '20261201T25:00:00', '202612011', '20261201x', '20261201T09:30:00+15:00']) assert.equal(dayOf(value), null, value);
   // 时区偏移须成立（至多 ±14:00、分钟不过 59）；成立的照取所写的年月日，不换算。
   for (const value of ['2026-12-01T08:00:00+99:90', '2026-12-01T08:00:00+0861', '2026-12-01T08:00:00+2400', '2026-12-01T08:00:00+14:01',
     '2026-12-01T08:00:00-08:60']) assert.equal(dayOf(value), null, value);
@@ -279,6 +282,11 @@ test('调整的销账类型须是这一行订单类型可用的：错字、别�
   assert.deepEqual(errors.map((error) => error.row), [2, 3, 4, 5]);
   assert.equal(errors[0].message, '业务主键「K1」：销账类型「资金关联销账」不是「平盘交易单」可用的销账类型（可用：交易对冲、其他）');
   assert.equal(errors[3].message, '业务主键「K3」：销账类型「交易冲对」不是可用的销账类型（可用：交易对冲、其他、资金关联销账）');
+  // 订单类型正好是对象的继承属性名：照样按“其他订单类型”处理，不报程序错误。
+  for (const orderType of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.deepEqual(checkWriteoffTypes([item(1, '其他', 2)], () => orderType), [], orderType);
+    assert.equal(checkWriteoffTypes([item(1, '交易冲对', 2)], () => orderType).length, 1, orderType);
+  }
 });
 
 test('调整：任一行不合格整份不接受', () => {

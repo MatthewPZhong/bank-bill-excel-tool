@@ -126,7 +126,8 @@ function amountOf(stored) {
 const DAY_PATTERN = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?: ?(?:Z|[+-](\d{2}):?(\d{2})))?)?$/i;
 function dayOf(stored) {
   const text = textOf(stored);
-  const token = /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}` : text;
+  // 八位年月日（后面可以接着时间：20261201 09:30:00、20261201T09:30:00Z）先补上分隔符。
+  const token = text.replace(/^(\d{4})(\d{2})(\d{2})(?=$|[ T])/, '$1-$2-$3');
   const match = DAY_PATTERN.exec(token);
   if (!match) return null;
   if (match[5] !== undefined && (Number(match[5]) > 23 || Number(match[6]) > 59 || Number(match[7] ?? 0) > 59)) return null;

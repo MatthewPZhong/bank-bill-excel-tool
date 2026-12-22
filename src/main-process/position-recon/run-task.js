@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
-const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
+const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
 const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig } = require('../../backend/position-recon/match-rules');
 const { buildRowView, pairRows } = require('../../backend/position-recon/pairing');
@@ -135,7 +135,13 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
         if (row.rowIndex !== 1 || bad >= 0 || formula >= 0) {
           structural.push({ row: row.rowIndex, message: formula >= 0 ? `表头第 ${formula + 1} 列${cellProblem(cells[formula])}`
             : `「${PENDING_SHEETS.ADJUST}」的表头须与平盘订单销账表 24 列一致${bad >= 0 ? `（第 ${bad + 1} 列应为「${WRITEOFF_HEADERS[bad]}」）` : ''}` });
+          return;
         }
+        // 表头行 24 列之后只能是从精准 / 模糊页一起复制过来的那 6 个辅助表头；别的内容多半是把数据行错贴到了第一行的右边，
+        // 当成没看见的话整页会被读成“没有调整”。
+        const stray = row.cells.find((cell) => cell.columnIndex >= width && hasContent(cell)
+          && (cell.hasFormula || rawText(cell) !== PENDING_AUX_HEADERS[cell.columnIndex - width]));
+        if (stray) structural.push({ row: 1, message: `表头行第 ${stray.columnIndex + 1} 列有内容，请确认数据是从 A 列、第 2 行起粘贴的` });
         return;
       }
       // 先查公式与错误值，再判断是否空行：没有保存计算结果的公式读出来是空的，不能当成空行略过。

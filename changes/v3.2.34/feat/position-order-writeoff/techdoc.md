@@ -116,15 +116,15 @@
 
 | 范围 | 入口 |
 | --- | --- |
-| 配对、配置、单元格、调整、目录仓储 | `tests/unit/backend/position-recon/*.test.js`（41 例） |
-| 服务：阶段、运行、调整、确认、作废、导入校验、启动清理、导出 | `tests/unit/main-process/position-recon-service.test.js`（22 例） |
+| 配对、配置、单元格、调整、目录仓储 | `tests/unit/backend/position-recon/*.test.js`（42 例） |
+| 服务：阶段、运行、调整、确认、作废、导入校验、启动清理、导出 | `tests/unit/main-process/position-recon-service.test.js`（24 例） |
 | 主面板静态接线与生命周期 | `tests/unit/renderer-position-reconciliation.test.js`（10 例） |
 | 真实 DOM 中的弹窗与流程 | `scripts/renderer-lifecycle/fixtures/position-recon.js`（5 例） |
 | 真实主库 + 真实 xlsx + 真实后台线程，另一套读取器回读 | `scripts/integration/position-recon-pipeline.js`（11 例） |
 | 资金口径冒烟 | `scripts/smoke/position-recon.js`（20 项） |
 | 真实 Main + Preload + Renderer | 2026-12-21 macOS arm64：临时数据目录启动开发版，走通导入 → 选分工 → 设账期 → 运行 → 导出待确认表 → 回导调整 → 确认 → 导出销账表与匹配表，逐张核对各弹窗截图（浅色与深色），截图在 [evidence/](evidence/) |
 
-完整门禁：2026-12-21 首次提交（`dc1f3359`）前 `npm run release-check` 通过（单测 11460 通过、3 跳过；117 个集成脚本 5026 例，含界面生命周期 709 例）。 上表的用例数是 Codex 审查第 4 轮修复后的数字，各轮修复后的验证见 §12。
+完整门禁：2026-12-21 首次提交（`dc1f3359`）前 `npm run release-check` 通过（单测 11460 通过、3 跳过；117 个集成脚本 5026 例，含界面生命周期 709 例）。 上表的用例数是 Codex 审查第 5 轮修复后的数字，各轮修复后的验证见 §12。
 
 未验证：Windows 实机、真实业务数据（backlog B337）。
 
@@ -233,3 +233,19 @@
 | P3 | 原样粘回的命中行也标“已调整”，确认框不显示未变化的行数 | 已修 |
 
 修复后：`npm run lint` 通过；平盘相关单测与 xlsx、架构单测通过（后端 41、服务 22）；lifecycle 5/5；集成 `position-recon-pipeline` 11/11；smoke 20/20；`npm run check:architecture` 通过。
+
+### 12.5 第 5 轮（2026-12-21，审 `f231bb38`）：P0=0 P1=1 P2=6 P3=0
+
+约定的最后一轮。第 4 轮的修复复核通过（审查方另对 `roundTripSafe` 做了约 2.8 万组金额、日期样本的修复前后对照，没有把正常数值改成文本的情况；`unbalancedLinkIds` 做了 4,400 组组合校验）。本轮仍有 1 个 P1，已修；未再安排复审。
+
+| 级别 | 意见 | 处理 |
+| --- | --- | --- |
+| P1 | 自定义精准规则里币种与币种、金额与金额的「等于」按原样文本比（`eur` ≠ `EUR`、`98` ≠ `98.00`），与轧平的口径不一致：本该精准命中的一对被跳过，模糊层配给了另一笔 | 已修：这两类条件与轧平同一口径（I13），其余字段与「包含」仍按文本比 |
+| P2 | 两行订单类型都是空的，人工填成一组时不提醒 | 已修：订单类型为空不算同一订单类型（I23） |
+| P2 | 八位年月日后面带时间（`20261201 09:30:00`）认不出日期 | 已修 |
+| P2 | 唯一一条调整错贴到表头行右边（Y1 起）时被读成“没有调整”，清空上一次的调整 | 已修：表头行 24 列之后只接受那 6 个辅助表头 |
+| P2 | 先后确认两套分工的批次后切回第一套，主面板找不到第一套的批次 | 已修：主面板取确认时输入与设置和现在相同的最近一个批次（I18） |
+| P2 | 兼容标记夹在 `mergeCells` 与 `mergeCell` 之间时合并区域仍数不到（仅手工改 XML 可触发） | 已修：不再看父元素 |
+| P2 | 原表订单类型正好是 `constructor` 这类对象继承属性名时，合法的调整回导报程序错误 | 已修：按自有属性判断 |
+
+修复后：`npm run lint` 通过；平盘相关单测与 xlsx、架构单测通过（后端 42、服务 24）；lifecycle 5/5；集成 `position-recon-pipeline` 11/11；smoke 20/20；`npm run check:architecture` 通过。

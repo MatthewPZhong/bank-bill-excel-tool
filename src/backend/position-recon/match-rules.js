@@ -205,6 +205,17 @@ function compareText(left, operator, right) {
 }
 
 // 把一个渠道的配置编译成配对时直接使用的形式（字段名换成下标）。config 须是 normalizeConfig 的输出。
+// 自定义规则的条件按字段定比较口径：两边都是币种字段、或两边都是金额字段的「等于」，与轧平同一口径（币种不分大小写，
+// 金额按规范十进制，98 与 98.00 相等，spec I13）；其余字段、「包含」按文本比。
+const CURRENCY_FIELDS = Object.freeze(['卖出币种', '买入币种', '核对币种']);
+const AMOUNT_FIELDS = Object.freeze(['卖出金额', '买入金额']);
+function conditionMode(condition) {
+  if (condition.operator !== '等于') return 'text';
+  if (CURRENCY_FIELDS.includes(condition.field) && CURRENCY_FIELDS.includes(condition.otherField)) return 'currency';
+  if (AMOUNT_FIELDS.includes(condition.field) && AMOUNT_FIELDS.includes(condition.otherField)) return 'amount';
+  return 'text';
+}
+
 function compileProfile(config, channel) {
   const profile = Object.hasOwn(config.channels, channel) ? config.channels[channel] : config.general;
   const indexOf = (field) => MATCH_FIELDS.indexOf(field);
@@ -219,7 +230,8 @@ function compileProfile(config, channel) {
     backfill: profile.backfill,
     feature,
     customGroups: profile.precise.customRules.map((group) => group.conditions
-      .map((condition) => ({ fieldIndex: indexOf(condition.field), operator: condition.operator, otherIndex: indexOf(condition.otherField) }))),
+      .map((condition) => ({ fieldIndex: indexOf(condition.field), operator: condition.operator, otherIndex: indexOf(condition.otherField),
+        mode: conditionMode(condition) }))),
     dateTolerance: profile.fuzzy.dateTolerance
   };
 }

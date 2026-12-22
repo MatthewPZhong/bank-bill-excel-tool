@@ -32,6 +32,8 @@ function buildRowView({ seq, cells, remark = '', extension = '' }) {
   const balanced = Boolean(sellCurrency && buyCurrency && sellAmount !== null && buyAmount !== null);
   return {
     seq, fields,
+    // 金额字段的规范十进制写法（无法解析为 null）：自定义规则里金额与金额的「等于」用它比。
+    amounts: { [W.sellAmount]: sellAmount, [W.buyAmount]: buyAmount },
     channel: fields[W.channel],
     orderType: fields[W.orderType],
     participated: fields[W.result] === RESULT_UNPROCESSED,
@@ -39,6 +41,16 @@ function buildRowView({ seq, cells, remark = '', extension = '' }) {
     balanceKey: balanced ? keyOf(sellCurrency, sellAmount, buyCurrency, buyAmount) : null,
     counterKey: balanced ? keyOf(buyCurrency, buyAmount, sellCurrency, sellAmount) : null
   };
+}
+
+// 自定义规则的一个条件在 a（本行）、b（对方行）之间是否成立。
+function conditionHolds(a, b, condition) {
+  if (condition.mode === 'currency') return compareText(a.fields[condition.fieldIndex].toUpperCase(), '等于', b.fields[condition.otherIndex].toUpperCase());
+  if (condition.mode === 'amount') {
+    const left = a.amounts[condition.fieldIndex];
+    return left !== null && left === b.amounts[condition.otherIndex];
+  }
+  return compareText(a.fields[condition.fieldIndex], condition.operator, b.fields[condition.otherIndex]);
 }
 
 function pushTo(map, key, value) {
@@ -98,7 +110,7 @@ function pairRows(rows, { config }) {
     if (profile.customGroups.length) {
       eachUnhit((a) => {
         const partner = balancedWith(a).find((b) => profile.customGroups.some((conditions) => conditions
-          .every((condition) => compareText(a.fields[condition.fieldIndex], condition.operator, b.fields[condition.otherIndex]))));
+          .every((condition) => conditionHolds(a, b, condition))));
         if (partner) commit(a, partner, HIT.PRECISE, 'custom');
       });
     }

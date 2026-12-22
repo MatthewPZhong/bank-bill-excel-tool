@@ -801,3 +801,53 @@ test('调整内容粘贴到 24 列之外时不当成空调整（否则会清空�
   assert.equal(sheet.getCell('A2').numFmt, '@', '还没填的格子也带着文本格式');
   assert.equal(sheet.getRow(1).getCell(1).value, '业务主键');
 });
+
+test('订单类型都是空的两行填成一组要提醒；数据行错贴到表头行右边不当成空调整，一起复制过来的辅助表头照常接受', async (t) => {
+  const { make, file } = await setup(t);
+  const service = make();
+  const inputs = await writeInputs(file);
+  inputs[INPUT_KINDS.SOURCE] = await writeBook(file('untyped.xlsx'), [['Sheet1', WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'K1', 订单类型: null }), reverseRow({ 业务主键: 'K2', 订单类型: ' ' }),
+    writeoffRow({ 业务主键: 'K3', 订单类型: '手工单' }), reverseRow({ 业务主键: 'K4', 订单类型: '手工单' })]]]);
+  for (const [kind, filePath] of Object.entries(inputs)) assert.equal((await service.importFile({ kind, filePath })).status, 'success');
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  assert.equal((await service.run()).run.stats.writtenOff, 0);
+  const adjust = async (name, rows, headers = WRITEOFF_HEADERS) => service.importAdjustments({ filePath: await writeBook(file(name), [[PENDING_SHEETS.ADJUST, headers, rows]]) });
+  const set = (key, linkId) => writeoffRow({ 业务主键: key, 销账类型: '其他', 关联ID: linkId });
+  // 两行金额互抵，但订单类型是空的：不能证明是同一订单类型。相同且非空的其他订单类型不提醒。
+  const untyped = await adjust('untyped-adjust.xlsx', [set('K1', 'FIX'), set('K2', 'FIX'), set('K3', 'OTHER'), set('K4', 'OTHER')]);
+  assert.deepEqual([untyped.status, untyped.summary.added, untyped.run.stats.unbalancedLinkIds], ['success', 4, 1]);
+
+  // 唯一一条调整从 Y1 起粘贴（落在表头行右边）：不能读成“没有调整”把上面的四行清掉。
+  const strayHeader = [...WRITEOFF_HEADERS, ...set('K1', 'NEW')];
+  const stray = await adjust('stray-header.xlsx', [], strayHeader);
+  assert.equal(stray.status, 'rejected');
+  assert.deepEqual([stray.errors[0].row, stray.errors[0].message], [1, '表头行第 25 列有内容，请确认数据是从 A 列、第 2 行起粘贴的']);
+  assert.equal(service.getState().run.adjustments.rows, 4);
+  // 连同 6 个辅助表头一起复制过来的表头行照常接受；辅助表头换了位置的不接受。
+  const withAux = await adjust('aux-header.xlsx', [set('K1', 'FIX'), set('K2', 'FIX')], [...WRITEOFF_HEADERS, ...PENDING_AUX_HEADERS]);
+  assert.deepEqual([withAux.status, withAux.summary.rows], ['success', 2]);
+  assert.equal((await adjust('aux-shifted.xlsx', [], [...WRITEOFF_HEADERS, null, ...PENDING_AUX_HEADERS])).status, 'rejected');
+});
+
+test('先后确认两套分工的批次，再切回第一套：主面板找回与当前输入、设置相同的那一批', async (t) => {
+  const { service } = await prepared(t);
+  await service.savePeriod({ period: '2026-12' });
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.run();
+  assert.equal((await service.confirm()).batch.batchNo, '2026-12v1');
+  await service.saveAssignment({ column: '现有分工', value: 'Blake' });
+  assert.equal(service.getState().stage, STAGES.READY);
+  await service.run();
+  assert.equal((await service.confirm()).batch.batchNo, '2026-12v2');
+  assert.deepEqual([service.getState().stage, service.getState().latestBatch.batchNo], [STAGES.CONFIRMED, '2026-12v2']);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  const state = service.getState();
+  assert.deepEqual([state.stage, state.latestBatch.batchNo, state.latestBatch.channels], [STAGES.CONFIRMED, '2026-12v1', ['JPM-US']]);
+  assert.equal(service.resolveExport().defaultFileName, '平盘订单销账表_2026-12v1.xlsx');
+  // 没有相同的批次时回到可运行，不指向任何批次导出。
+  await service.savePeriod({ period: '2027-01' });
+  assert.equal(service.getState().stage, STAGES.READY);
+  assert.equal(service.resolveExport().status, 'error');
+});

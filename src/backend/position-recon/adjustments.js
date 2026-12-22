@@ -48,9 +48,10 @@ function checkWriteoffTypes(adjustments, orderTypeOf) {
   for (const item of adjustments) {
     if (item.action !== 'set') continue;
     const orderType = orderTypeOf(item.seq);
-    const allowed = WRITEOFF_TYPE_OPTIONS[orderType] || known;
+    const own = Object.hasOwn(WRITEOFF_TYPE_OPTIONS, orderType);
+    const allowed = own ? WRITEOFF_TYPE_OPTIONS[orderType] : known;
     if (!allowed.includes(item.writeoffType)) {
-      errors.push({ row: item.rowNumber ?? null, message: `业务主键「${item.bizKey}」：销账类型「${item.writeoffType}」不是${WRITEOFF_TYPE_OPTIONS[orderType]
+      errors.push({ row: item.rowNumber ?? null, message: `业务主键「${item.bizKey}」：销账类型「${item.writeoffType}」不是${own
         ? `「${orderType}」` : ''}可用的销账类型（可用：${allowed.join('、')}）` });
     }
   }

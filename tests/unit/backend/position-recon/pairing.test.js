@@ -160,6 +160,34 @@ test('自定义规则：同组条件全部满足才精准命中，多组任一�
   assert.equal(outcomes.get(c.seq).rule, 'custom');
 });
 
+test('自定义规则里币种与币种、金额与金额的「等于」与轧平同一口径：大小写、98 与 98.00 不影响，选中的是规则指向的那一行', () => {
+  // K1 与 K2、K3 都能轧平；规则指向 K3（主对账单号相同）。K3 的币种写成小写、金额写成文本 98.00 / 100.00。
+  const build = (third) => [row({ 主对账单号: 'M1', 买入金额: '98' }), reverse({ 主对账单号: 'M2', 卖出金额: '98' }),
+    reverse({ 主对账单号: 'M1', 账单日期: '2026-12-03', 卖出金额: '98', ...third })];
+  const same = { field: '主对账单号', operator: '等于', otherField: '主对账单号' };
+  const cases = [
+    [{ field: '卖出币种', operator: '等于', otherField: '买入币种' }, { 卖出币种: 'eur', 买入币种: 'usd' }],
+    [{ field: '卖出金额', operator: '等于', otherField: '买入金额' }, { 卖出金额: '98.00', 买入金额: '100.00' }],
+    [{ field: '核对币种', operator: '等于', otherField: '核对币种' }, { 核对币种: ' usd ' }]];
+  for (const [condition, third] of cases) {
+    nextSeq = 0;
+    const rows = build(third);
+    if (condition.field === '核对币种') rows[0].fields[WRITEOFF_HEADERS.indexOf('核对币种')] = 'USD';
+    const { outcomes } = run(rows, { general: { precise: { customRules: [{ conditions: [same, condition] }] } } });
+    assert.deepEqual([outcomes.get(1).rule, outcomes.get(1).partnerSeq, outcomes.has(2)], ['custom', 3, false], JSON.stringify(condition));
+  }
+  // 其余字段、「包含」仍按文本比：订单号大小写不同不算相等。
+  nextSeq = 0;
+  const textRows = [row({ 订单号: 'ab1' }), reverse({ 订单号: 'AB1' })];
+  assert.equal(run(textRows, { general: { precise: { customRules: [{ conditions: [{ field: '订单号', operator: '等于', otherField: '订单号' }] }] } } })
+    .outcomes.get(1).rule, 'fuzzy');
+  // 金额字段与别的字段比、金额的「包含」也按文本比。
+  nextSeq = 0;
+  const mixed = [row({ 买入金额: '98', 销账说明: '98.00' }), reverse({ 卖出金额: '98', 销账说明: '100.00' })];
+  assert.equal(run(mixed, { general: { precise: { customRules: [{ conditions: [{ field: '卖出金额', operator: '等于', otherField: '销账说明' }] }] } } })
+    .outcomes.get(1).rule, 'fuzzy');
+});
+
 test('自定义规则的比较值为空时不成立', () => {
   const config = { general: { precise: { customRules: [{ conditions: [{ field: '主对账单号', operator: '等于', otherField: '主对账单号' }] }] } } };
   const a = row();
