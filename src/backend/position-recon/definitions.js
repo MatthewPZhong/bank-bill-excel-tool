@@ -43,6 +43,11 @@ const INPUT_HEADERS = Object.freeze({
   [INPUT_KINDS.SOURCE]: WRITEOFF_HEADERS
 });
 
+// 导入查重时按值比较的列：金额列比数值，日期列比时刻；其余各列（单号、业务主键、渠道、文字）按原文字比。
+const AMOUNT_HEADERS = Object.freeze(['卖出金额', '买入金额', '汇率', '原始账单金额', 'Amount']);
+const DATE_HEADERS = Object.freeze(['账单日期', '交割日期', '订单时间', '交易时间', '创建时间', '最新操作时间', '最近更行时间', 'ValueDate',
+  'Valuedate(SELL)', 'Valuedate(BUY)']);
+
 function indexOfHeader(headers, name) {
   const index = headers.indexOf(name);
   if (index < 0) throw new Error(`表头缺少「${name}」`);
@@ -111,7 +116,7 @@ module.exports = {
   MODULE_ID, MODULE_NAME, FEATURE_NAME,
   WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS,
   ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, ASSIGNMENT_TEMPLATE_HEADERS,
-  INPUT_KINDS, INPUT_ORDER, INPUT_LABELS, INPUT_HEADERS, W, S,
+  INPUT_KINDS, INPUT_ORDER, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, W, S,
   RESULT_UNPROCESSED, ORDER_TYPES, PAIRABLE_ORDER_TYPES, WRITEOFF_TYPE_OPTIONS, LINK_ID_FIELDS, RULE_OPERATORS,
   EXTRA_FIELDS, MATCH_FIELDS, HIT, HIT_LABELS, HIT_RULE_LABELS,
   PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, WRITEOFF_SHEET_NAME,

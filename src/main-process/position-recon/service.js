@@ -159,8 +159,12 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     initialized = true;
   }
 
+  // 导入做完时发起它的窗口已经关掉（macOS 上可以关掉窗口再打开）：结果留在这里，由下一个窗口显示。开始做别的事时清掉。
+  let missedImport = null;
+
   async function exclusive(kind, work) {
     if (active) return { status: 'busy', message: `正在${TASK_LABELS[active.kind]}，请稍候` };
+    missedImport = null;
     active = { kind, cancel: null, cancelRequested: false };
     try {
       initialize();
@@ -244,6 +248,10 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     return run && run.inputFingerprint === snap.fingerprint ? run : null;
   }
 
+  // 对账单没有可查重的键，只能说明、不能断定是重复（spec I24）。行数随这份对账单存着，换掉它之前一直提示。
+  const repeatedWarning = (item) => (item && item.kind === INPUT_KINDS.STATEMENT && item.data && item.data.repeatedRows
+    ? `有 ${item.data.repeatedRows} 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次。请核对是否选了时间范围重叠的两份导出，是的话请去掉重复的部分重新导入` : '');
+
   function getState() {
     initialize();
     const snap = snapshot();
@@ -254,15 +262,21 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       inputs: INPUT_ORDER.map((kind) => {
         const item = snap.inputs.get(kind);
         return { kind, label: INPUT_LABELS[kind], imported: Boolean(item), fileName: item ? item.fileName : null,
-          rowCount: item ? item.rowCount : null, importedAt: item ? item.importedAt : null };
+          rowCount: item ? item.rowCount : null, importedAt: item ? item.importedAt : null, warning: repeatedWarning(item) };
       }),
       selection: snap.selection, channels: snap.channels, period: snap.period, configError: snap.configError,
-      run: runView(run), latestBatch: batchView(latest) };
+      run: runView(run), latestBatch: batchView(latest), missedImport };
   }
 
   // filePaths：一张表可以由多个 xlsx 文件合成（分工表只能一个）。各文件按文件名排好再接续，与选择时的先后无关。
-  function importFile({ kind, filePath, filePaths }) {
-    return exclusive('import', () => withStaging(async (stagingDir) => {
+  // isDelivered：做完时发起它的窗口还在不在。
+  async function importFile({ isDelivered = () => true, ...request }) {
+    const result = await exclusive('import', () => importInto(request));
+    if (!['busy', 'cancelled'].includes(result.status) && !isDelivered()) missedImport = { id: randomUUID(), ...result };
+    return result;
+  }
+  function importInto({ kind, filePath, filePaths }) {
+    return withStaging(async (stagingDir) => {
       if (!INPUT_ORDER.includes(kind)) return { status: 'error', message: '导入类型无效' };
       const paths = [...new Set(Array.isArray(filePaths) && filePaths.length ? filePaths : [filePath])]
         .sort((left, right) => naturalCompare(path.basename(left), path.basename(right)) || naturalCompare(left, right));
@@ -286,6 +300,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
         const entry = { kind, fileName, sha256: outcome.sha256, rowCount: outcome.rowCount };
         if (kind === INPUT_KINDS.ASSIGNMENT) entry.data = outcome.assignment;
         else {
+          if (outcome.repeatedRows) entry.data = { repeatedRows: outcome.repeatedRows };
           entry.fileRelPath = `inputs/${outcome.fileName}`;
           fs.renameSync(path.join(stagingDir, outcome.fileName), resolveRel(entry.fileRelPath));
           moved = resolveRel(entry.fileRelPath);
@@ -298,10 +313,9 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       }
       log({ level: 'info', message: `${FEATURE_NAME}：已导入${INPUT_LABELS[kind]}`, details: { rows: outcome.rowCount, files: paths.length, runDiscarded: hadRun } });
       return { status: 'success', kind, rowCount: outcome.rowCount, fileCount: paths.length, runDiscarded: hadRun,
-        // 对账单没有可查重的键，只能说明、不能断定是重复（spec I24）。
-        warning: outcome.repeatedRows ? `有 ${outcome.repeatedRows} 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次。请核对是否选了时间范围重叠的两份导出，是的话请去掉重复的部分重新导入` : '',
+        warning: repeatedWarning({ kind, data: { repeatedRows: outcome.repeatedRows } }),
         message: `已导入「${INPUT_LABELS[kind]}」，${paths.length > 1 ? `${paths.length} 个文件` : ''}共 ${outcome.rowCount} 行${hadRun ? '；原运行结果已作废，请重新运行' : ''}` };
-    }));
+    });
   }
 
   function getAssignment() {

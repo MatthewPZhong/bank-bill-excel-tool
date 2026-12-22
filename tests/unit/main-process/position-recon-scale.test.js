@@ -16,7 +16,7 @@ const { createPositionReconService, naturalCompare } = require('../../../src/mai
 const { runPairing } = require('../../../src/main-process/position-recon/run-task');
 const { resumable, runExport } = require('../../../src/main-process/position-recon/export-task');
 const {
-  WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS, PENDING_SHEETS, INPUT_KINDS, W, RESULT_UNPROCESSED
+  WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS, PENDING_SHEETS, INPUT_KINDS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, W, RESULT_UNPROCESSED
 } = require('../../../src/backend/position-recon/definitions');
 const { textOf } = require('../../../src/backend/position-recon/cells');
 const { DDL, seqOf, locateSeq, createFile, copyForRewrite, openReadonly, writeMeta, readMeta } = require('../../../src/backend/position-recon/files');
@@ -263,16 +263,17 @@ async function setup(t, overrides = {}) {
   ensurePositionReconSupport(db);
   const store = new Map();
   let tick = 0;
-  const service = createPositionReconService({ catalog: createPositionReconRepository(db),
+  const make = () => createPositionReconService({ catalog: createPositionReconRepository(db),
     settings: { get: (key) => store.get(key) ?? null, set: (key, value) => { store.set(key, value); } },
     userDataDir: path.join(dir, 'user'), now: () => new Date(Date.UTC(2026, 11, 21, 18, 0, tick++)), ...overrides });
+  const service = make();
   const file = (name) => path.join(dir, name);
   const ok = async (promise) => { const result = await promise; assert.equal(result.status, 'success', result.message); return result; };
   await ok(service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePath: await writeBook(file('assignment.xlsx'),
     [['Sheet1', ['换汇渠道', '现有分工'], [['JPM-US', 'Alex'], ['CITI-SG', 'Blake']]]]) }));
   await ok(service.importFile({ kind: INPUT_KINDS.REPAIR, filePath: await writeBook(file('repair.xlsx'), [['Sheet1', REPAIR_HEADERS, []]]) }));
   const ready = async () => { await ok(service.saveAssignment({ column: '现有分工', value: 'Alex' })); await ok(service.savePeriod({ period: '2026-12' })); };
-  return { dir, root: path.join(dir, 'user', 'run-data', 'position-recon'), service, file, ok, ready };
+  return { dir, root: path.join(dir, 'user', 'run-data', 'position-recon'), service, make, file, ok, ready };
 }
 
 test('一张表分成多个 xlsx 一起导入：按文件名接续、跨文件配对与查重，结果与合在一个文件里导入相同', async (t) => {
@@ -390,7 +391,7 @@ test('同一份表重复导出的两个文件（创建时间不同、数据相�
 test('重复导出的对账单换了单元格写法（金额、日期的格式，数字存成文本，空白存成空字符串）仍认得出是同一份；真的不同的照常导入', async (t) => {
   const context = await setup(t);
   const at = (header) => STATEMENT_HEADERS.indexOf(header) + 1;
-  const base = { 业务订单号: 'A1', 卖出金额: 123.45, 账单日期: new Date(Date.UTC(2026, 11, 1)), 创建时间: '2026-12-01 09:30:00', 备注: null, 关联原始单号: '00123' };
+  const base = { 业务订单号: 'A1', 卖出金额: 123.45, 买入金额: 1234, 汇率: 20261201, 交易时间: 46377.33369097223, BizId: '123', '扩展信息': '20261201', 账单日期: new Date(Date.UTC(2026, 11, 1)), 创建时间: '2026-12-01 09:30:00', 备注: null, 关联原始单号: '00123' };
   const write = async (name, values, styles = {}) => {
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet('Sheet1');
@@ -400,7 +401,7 @@ test('重复导出的对账单换了单元格写法（金额、日期的格式�
     await workbook.xlsx.writeFile(context.file(name));
     return context.file(name);
   };
-  const first = await write('对账单_1.xlsx', {}, { 账单日期: 'yyyy-mm-dd' });
+  const first = await write('对账单_1.xlsx', {}, { 账单日期: 'yyyy-mm-dd', 交易时间: 'yyyy-mm-dd hh:mm:ss.000' });
   const attempt = async (values, styles = { 账单日期: 'yyyy-mm-dd' }) => context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
     filePaths: [first, await write('对账单_2.xlsx', values, styles)] });
   for (const [label, values, styles] of [
@@ -408,6 +409,11 @@ test('重复导出的对账单换了单元格写法（金额、日期的格式�
     ['日期格式', {}, { 账单日期: 'yyyy/m/d' }],
     ['日期写成文本', { 账单日期: '2026/12/1' }, {}],
     ['金额存成文本', { 卖出金额: '123.450' }],
+    ['金额写成千分位', { 买入金额: '1,234.00' }],
+    ['金额写成科学计数', { 买入金额: '1.234E3' }],
+    ['像年月日的金额', { 汇率: '20261201.00' }],
+    ['带毫秒的时间存成文本', { 交易时间: '2026-12-21 08:00:30.900' }, { 账单日期: 'yyyy-mm-dd' }],
+    ['日期没有套日期格式', { 账单日期: 46357 }, {}],
     ['空白存成空字符串', { 备注: '' }],
     ['时间写法', { 创建时间: '2026/12/01 9:30' }]
   ]) {
@@ -417,7 +423,8 @@ test('重复导出的对账单换了单元格写法（金额、日期的格式�
   }
   for (const [label, values] of [
     ['金额不同', { 卖出金额: 123.46 }], ['单号的前导零', { 关联原始单号: '123' }], ['时间不同', { 创建时间: '2026-12-01 09:30:01' }],
-    ['日期不同', { 账单日期: new Date(Date.UTC(2026, 11, 2)) }], ['负号', { 卖出金额: -123.45 }]
+    ['日期不同', { 账单日期: new Date(Date.UTC(2026, 11, 2)) }], ['负号', { 卖出金额: -123.45 }],
+    ['只差毫秒', { 交易时间: '2026-12-21 08:00:30.123' }], ['单号写成 123.0', { BizId: '123.0' }], ['文字列里像日期的内容', { 扩展信息: '2026-12-01' }]
   ]) {
     const result = await attempt(values);
     assert.equal(result.status, 'success', `${label} ${JSON.stringify(result.errors)}`);
@@ -432,9 +439,48 @@ test('两份导出的时间范围重叠：照常导入，说明有几行在不�
     filePaths: [await book('st_1.xlsx', ['A', 'B', 'C', 'C']), await book('st_2.xlsx', ['B', 'C', 'D'])] }));
   assert.equal(overlap.rowCount, 7);
   assert.match(overlap.warning, /^有 2 行数据在不止一个文件里出现/);
+  // 提示跟着这份对账单存着：重开窗口、重启程序后读到的状态里都有，换掉它才去掉。
+  const warningOf = (service) => service.getState().inputs.find((item) => item.kind === INPUT_KINDS.STATEMENT).warning;
+  assert.equal(warningOf(context.service), overlap.warning);
+  assert.equal(warningOf(context.make()), overlap.warning);
   const apart = await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
     filePaths: [await book('st_3.xlsx', ['A', 'A']), await book('st_4.xlsx', ['B'])] }));
   assert.equal(apart.warning, '');
+  assert.equal(warningOf(context.service), '');
+  // 部分重叠的行换了写法也认得出。
+  const amounts = async (name, rows) => writeBook(context.file(name), [['Sheet1', STATEMENT_HEADERS, rows.map(([orderNo, amount]) => statementRow({ 业务订单号: orderNo, 卖出金额: amount }))]]);
+  const restyled = await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT,
+    filePaths: [await amounts('st_5.xlsx', [['A', 1], ['B', 1234]]), await amounts('st_6.xlsx', [['B', '1,234.00'], ['C', 2]])] }));
+  assert.match(restyled.warning, /^有 1 行数据在不止一个文件里出现/);
+});
+
+test('查重按列比较：各表的金额列、日期列都在按值比较之列', () => {
+  for (const [kind, headers] of Object.entries(INPUT_HEADERS)) {
+    for (const header of headers) {
+      assert.equal(AMOUNT_HEADERS.includes(header), /金额$|^Amount$|汇率/.test(header), `${kind} ${header}`);
+      assert.equal(DATE_HEADERS.includes(header), /日期|时间|date/i.test(header), `${kind} ${header}`);
+    }
+  }
+});
+
+test('导入做完时发起它的窗口已经关掉：结果留到下一个窗口来读，开始做别的事后清掉；窗口还在、取消的不留', async (t) => {
+  const context = await setup(t);
+  const { service } = context;
+  const missed = () => service.getState().missedImport;
+  const good = await writeBook(context.file('st.xlsx'), [['Sheet1', STATEMENT_HEADERS, [statementRow({ 业务订单号: 'A' })]]]);
+  const bad = await writeBook(context.file('bad.xlsx'), [['Sheet1', ['不对'], [['x']]]]);
+  const closed = () => false;
+  assert.equal((await service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [bad] })).status, 'rejected');
+  assert.equal(missed(), null);
+  const rejected = await service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [bad], isDelivered: closed });
+  const { id, ...kept } = missed();
+  assert.deepEqual([typeof id, kept], ['string', rejected]);
+  assert.equal(missed().id, id, '只读状态不清掉');
+  // 正忙时被拒的导入不影响留着的结果；下一次导入做完、窗口还在就没有了。
+  const running = service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [good] });
+  assert.equal((await service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [bad], isDelivered: closed })).status, 'busy');
+  assert.equal((await running).status, 'success');
+  assert.equal(missed(), null);
 });
 
 test('确认成批次后仍查得到输入由哪些文件合成：换了输入也能由行号找到原文件', async (t) => {

@@ -7304,14 +7304,14 @@ function registerPositionReconHandlers() {
     channel: payload && payload.channel, offset: payload && payload.offset, limit: payload && payload.limit
   }));
   ipcMain.handle('positionRecon:cancel', () => getPositionReconService().cancel());
-  supportIpcHandle('positionRecon:import', '导入平盘对账数据', async (_event, payload) => {
+  supportIpcHandle('positionRecon:import', '导入平盘对账数据', async (event, payload) => {
     const service = getPositionReconService();
     const kind = payload && payload.kind;
     if (!Object.hasOwn(POSITION_RECON_INPUT_LABELS, kind)) return { status: 'error', message: '导入类型无效' };
     const multiple = kind !== 'assignment';
     const filePaths = await pickXlsx(`选择${POSITION_RECON_INPUT_LABELS[kind]}${multiple ? '（分成多个文件的可一起选）' : ''}`, multiple);
     if (!filePaths) return { status: 'cancelled' };
-    return service.importFile({ kind, filePaths });
+    return service.importFile({ kind, filePaths, isDelivered: () => !event.sender.isDestroyed() });
   });
   supportIpcHandle('positionRecon:assignment:save', '保存平盘渠道分工', (_event, payload) => getPositionReconService().saveAssignment({
     column: payload && payload.column, value: payload && payload.value

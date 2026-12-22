@@ -114,7 +114,7 @@
         if (!live() || !foreignTask()) return;
         await refreshView();
         if (!live() || state.busy) return;
-        if (foreignTask()) watchForeignTask(); else showStage();
+        if (foreignTask()) watchForeignTask(); else showLatest();
       }, FOREIGN_TASK_POLL_MS);
     }
 
@@ -153,9 +153,21 @@
       if (!writeoffSelected()) { setStatus(`「${functionLabel()}」将在后续版本开放，敬请期待。`, 'info'); return; }
       if (note && (note.tone === 'error' || note.tone === 'warning')) { setStatus(note.text, note.tone); return; }
       if (foreignTask()) { setStatus(`正在${BUSY_LABELS[foreignTask()] || '处理'}，完成后会更新这里的提示。`, 'info'); return; }
-      const hint = stageHint();
-      const text = [note && note.text, hint].filter(Boolean).join(' ');
-      setStatus(text || '欢迎使用小助手', note ? note.tone || 'success' : 'info');
+      // 对账单里有行在不止一个文件中出现：换掉这份对账单之前一直提示；结果已确认、只剩导出时不再提示。
+      const warnings = state.view && stage() !== 'confirmed'
+        ? state.view.inputs.filter((item) => item.warning).map((item) => `注意：「${item.label}」${item.warning}。`) : [];
+      const text = [note && note.text, stageHint(), ...warnings].filter(Boolean).join(' ');
+      setStatus(text || '欢迎使用小助手', warnings.length ? 'warning' : note ? note.tone || 'success' : 'info');
+    }
+    // 上一个窗口发起的导入，做完时那个窗口已经关掉：在这里补上它的结果（没通过校验、有重复行等），每个窗口显示一次。显示了返回 true。
+    let reportedImport = null;
+    function showLatest() {
+      const missed = state.view && state.view.missedImport;
+      if (!missed || missed.id === reportedImport || foreignTask() || !writeoffSelected()) { showStage(); return false; }
+      reportedImport = missed.id;
+      // 正开着别的弹窗时不去顶掉它，只写进状态框。
+      showStage(importNote(missed, !modalHost.getTop()));
+      return true;
     }
 
     // 导入进行中时【导入文件】变为【取消导入】，其余入口不可用。
@@ -370,12 +382,26 @@
       return refreshView().then((fresh) => {
         if (!still()) return null;
         if (!succeeded(fresh)) return showMessage('读取状态失败', '读取当前状态失败，请稍后再试。', { tone: 'error' });
-        showStage();
-        return foreignTask() ? null : open();
+        return showLatest() || foreignTask() ? null : open();
       });
     }
 
     // —— 导入文件 ——
+
+    // 一次导入的结果：返回状态框里的话，withDialog 时另弹窗说明不合格的行、需要核对的地方。
+    function importNote(result, withDialog = true) {
+      if (result && result.status === 'rejected') {
+        if (withDialog) showRejected('导入未通过校验', result);
+        return { text: failureText(result, '导入未通过校验'), tone: 'error' };
+      }
+      if (!succeeded(result)) {
+        if (withDialog) return failureNote('导入失败', result, '导入未完成');
+        return { text: `导入失败：${failureText(result, '导入未完成')}`, tone: 'error' };
+      }
+      if (!result.warning) return { text: `${result.message}。`, tone: 'success' };
+      if (withDialog) showMessage('请核对导入的文件', `${result.message}。`, { tone: 'warning', detailLines: [`${result.warning}。`] });
+      return { text: `${result.message}。${result.warning}。`, tone: 'warning' };
+    }
 
     function importInput(kind) {
       return runTask('import', async (generation) => {
@@ -384,16 +410,7 @@
         if (!live(generation)) return { result };
         // 在系统选文件框里点了取消（没有 message）：不另加说明，但要把“正在导入”换回当前阶段的提示。
         if (result && result.status === 'cancelled') return { result, note: result.message ? { text: '已取消导入，原有数据不变。', tone: 'info' } : null };
-        if (result && result.status === 'rejected') {
-          showRejected('导入未通过校验', result);
-          return { result, note: { text: failureText(result, '导入未通过校验'), tone: 'error' } };
-        }
-        if (succeeded(result) && result.warning) {
-          showMessage('请核对导入的文件', `${result.message}。`, { tone: 'warning', detailLines: [`${result.warning}。`] });
-          return { result, note: { text: `${result.message}。${result.warning}。`, tone: 'warning' } };
-        }
-        if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
-        return { result, note: failureNote('导入失败', result, '导入未完成') };
+        return { result, note: importNote(result) };
       });
     }
 
@@ -1374,7 +1391,7 @@
         if (!succeeded(result)) throw new Error(failureText(result, '状态读取失败'));
         state.view = result;
         applyButtons();
-        showStage();
+        showLatest();
         entered = true;
         return { status: 'ready' };
       } catch (error) {
@@ -1394,7 +1411,7 @@
     }
 
     function invalidate() {
-      return live() ? refreshView().then((result) => { if (live() && !state.busy && entered) showStage(); return result; }) : Promise.resolve(null);
+      return live() ? refreshView().then((result) => { if (live() && !state.busy && entered) showLatest(); return result; }) : Promise.resolve(null);
     }
 
     function dispose() {

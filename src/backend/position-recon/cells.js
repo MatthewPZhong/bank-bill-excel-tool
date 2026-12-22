@@ -139,22 +139,34 @@ function dayOf(stored) {
   return Math.round(value.getTime() / DAY_MS);
 }
 
-// 查重用文本：同一份数据换了单元格格式、数字存成文本、空白换成空字符串，得到的都相同；真的不同的（前导零、金额、日期）仍不同。
-// 只用来判断两行数据是不是一样，不参与配对，也不写出。
-const PLAIN_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
-const TIME_PART = /[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/i;
-function sameDataText(stored) {
+// 单元格所写的时刻：自 1970-01-01 起的毫秒数，不做时区换算；认不出返回 null。只用来查重：比较用文本只到秒，
+// 同一个时间存成日期数值与写成文本，带毫秒时会差一秒，这里两种写法都取到毫秒。
+const TIME_PART = /[ T](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?/i;
+function momentOfSerial(serial) {
+  if (!(serial >= 1 && serial < 2958466)) return null;
+  const total = Math.round(serial * DAY_MS);
+  const day = Math.floor(total / DAY_MS);
+  // Excel 把 1900 年算成闰年：第 60 天不存在，之前的日子少减一天。
+  return total - (day < 60 ? 25568 : 25569) * DAY_MS;
+}
+function momentOf(stored) {
   const text = textOf(stored);
-  const first = text.charCodeAt(0);
-  // 数字、日期都以数字或负号开头，其余不用再看。
-  if (!((first >= 48 && first <= 57) || first === 45)) return text;
+  if (text === '') return null;
+  const fromSerial = typeof stored === 'object' && typeof stored.v === 'number' ? momentOfSerial(stored.v) : null;
+  if (fromSerial !== null) return fromSerial;
   const day = dayOf(text);
-  if (day !== null) {
-    const time = TIME_PART.exec(text);
-    const seconds = time ? Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3] || 0) : 0;
-    return `D${day}${seconds ? `T${seconds}` : ''}`;
-  }
-  return PLAIN_DECIMAL.test(text) ? canonicalNumberText(text) : text;
+  // 日期列里没有套日期格式的序号、存成文本的序号。
+  if (day === null) return momentOfSerial(Number(amountOf(text) ?? NaN));
+  const [, hour = 0, minute = 0, second = 0, fraction = 0] = TIME_PART.exec(text) || [];
+  return day * DAY_MS + (Number(hour) * 3600 + Number(minute) * 60 + Number(second)) * 1000 + Math.round(Number(fraction) * 1000);
+}
+
+// 查重用的值：同一份数据换了单元格格式、数字存成文本、空白换成空字符串，得到的都相同；真的不同的仍不同。
+// type：'amount' 按精确数值比（1234 与 1,234.00、1.234E3 相同），'date' 按时刻比；认不出的、其余各列（单号 123 与 123.0 是两个）按比较用文本比。
+// 只用来判断两行数据是不是一样，不参与配对，也不写出。日期返回数字、其余返回文本，两者不会相撞。
+function sameDataValue(stored, type) {
+  const value = type === 'amount' ? amountOf(stored) : type === 'date' ? momentOf(stored) : null;
+  return value === null ? textOf(stored) : value;
 }
 
 // 写出：{ value, numFmt }。文本一律按文本写出（numFmt '@'），避免长数字、前导零被 Excel 改写。
@@ -164,4 +176,4 @@ function outputOf(stored) {
   return { value: stored.v, numFmt: stored.f || (typeof stored.v === 'string' ? '@' : null) };
 }
 
-module.exports = { rawText, encodeCell, textOf, sameDataText, amountOf, dayOf, outputOf, serialToDateText };
+module.exports = { rawText, encodeCell, textOf, sameDataValue, amountOf, dayOf, outputOf, serialToDateText };

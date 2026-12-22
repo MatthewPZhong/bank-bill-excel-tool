@@ -14,9 +14,9 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
 const {
-  INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, W, S, RESULT_UNPROCESSED
+  INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, AMOUNT_HEADERS, DATE_HEADERS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, W, S, RESULT_UNPROCESSED
 } = require('../../backend/position-recon/definitions');
-const { rawText, encodeCell, textOf, sameDataText } = require('../../backend/position-recon/cells');
+const { rawText, encodeCell, textOf, sameDataValue } = require('../../backend/position-recon/cells');
 const { DDL, SEQ_FILE_STRIDE, seqOf, locateSeq, attachScratch, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
 
 const MIB = 1024 * 1024;
@@ -198,13 +198,14 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
   const contents = new Map();
   if (isStatement) attachScratch(db, 'scratch', scratchPath);
   db.exec(`${DDL.meta}; ${DDL.inputRows}; ${isStatement ? `${DDL.inputOrders}; CREATE TABLE scratch.refs (order_no TEXT, seq INTEGER, remark TEXT, extension TEXT); CREATE TABLE scratch.row_hashes (hash BLOB, file INTEGER);` : ''} BEGIN`);
+  const columnTypes = headers.map((header) => (AMOUNT_HEADERS.includes(header) ? 'amount' : DATE_HEADERS.includes(header) ? 'date' : ''));
   const insert = db.prepare('INSERT INTO rows (seq, k1, k2, k3, flag, cells) VALUES (?, ?, ?, ?, ?, ?)');
   const insertRef = isStatement ? db.prepare('INSERT INTO scratch.refs (order_no, seq, remark, extension) VALUES (?, ?, ?, ?)') : null;
   // 对账单没有可查重的键：不止一个文件时记下每行的摘要，好说明有多少行在不止一个文件里出现（两份导出的时间范围重叠）。
   const insertHash = isStatement && fileNames.length > 1 ? db.prepare('INSERT INTO scratch.row_hashes (hash, file) VALUES (?, ?)') : null;
 
   // 读一个文件的第 1 个工作表。返回这个文件的数据行数。
-  // 不止一个文件时另算这个文件的内容摘要（各行的查重用文本，按行的先后）：同一份表重复导出的两个文件，创建时间、单元格格式可以不同，数据相同。
+  // 不止一个文件时另算这个文件的内容摘要（各行的查重用的值，按行的先后）：同一份表重复导出的两个文件，创建时间、单元格格式可以不同，数据相同。
   async function scanFile(scan, fileIndex) {
     const content = fileNames.length > 1 ? createHash('sha256') : null;
     let headerSeen = false;
@@ -257,7 +258,7 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
       }
       if (problems.length) errors.add(row.rowIndex, problems.join('；'));
       const text = JSON.stringify(stored);
-      const sameData = content ? JSON.stringify(stored.map(sameDataText)) : '';
+      const sameData = content ? JSON.stringify(stored.map((cell, index) => sameDataValue(cell, columnTypes[index]))) : '';
       if (content) content.update(sameData).update('\n');
       // 已经有不合格的行：这份文件不会被采用，后面的行不必存内容；全量表仍记下业务主键，好把重复的一并查出来。
       if (errors.count) {

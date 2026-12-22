@@ -832,6 +832,46 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  await test('平盘订单销账处理 导入期间关掉窗口再打开：没通过校验、有重复行的结果在新窗口补上，只显示一次；重复行的提示换掉对账单之前一直在', async () => {
+    const warning = '有 1 行数据在不止一个文件里出现（每一列都相同），匹配表会各算一次';
+    await setup({ stage: 'ready', before: `pr.current = pr.view; pr.view = () => ({ ...pr.current(), busy: 'import' })` });
+    const result = await js(`(async () => {
+      const out = {};
+      const warning = ${JSON.stringify(warning)};
+      const finish = async (view) => { pr.view = view; for (let index = 0; index < 60 && pr.disabled()[0]; index += 1) await new Promise((resolve) => setTimeout(resolve, 100)); await pr.settle(); };
+      const read = () => ({ title: pr.title(), text: pr.text(), status: pr.status(), tone: pr.tone(), modals: pr.root.children.length });
+      const imported = { id: 'm-1', status: 'success', kind: 'statement', message: '已导入「平盘交易对账单」，2 个文件共 4 行', warning };
+      const view = () => { const base = pr.current(); return { ...base, inputs: base.inputs.map((item) => (item.kind === 'statement' ? { ...item, warning } : item)) }; };
+      await finish(() => ({ ...view(), missedImport: imported }));
+      out.done = read();
+      pr.click('close'); await pr.settle();
+      await pr.ui.invalidate(); await pr.settle();
+      out.again = read();
+      // 另一次：上一个窗口的导入没通过校验。
+      pr.view = () => ({ ...pr.current(), missedImport: { id: 'm-2', status: 'rejected', errorCount: 1, errors: [{ row: 3, message: '卖出金额含公式，请提供原始值' }], message: '「平盘交易对账单」有 1 处不合格，未导入' } });
+      await pr.ui.invalidate(); await pr.settle();
+      out.rejected = read();
+      pr.click('close'); await pr.settle();
+      // 正开着别的弹窗：不顶掉，只写进状态框。
+      pr.press('ConfigBtn'); await pr.settle();
+      pr.view = () => ({ ...pr.current(), missedImport: { id: 'm-3', status: 'error', message: '磁盘空间不足' } });
+      await pr.ui.invalidate(); await pr.settle();
+      out.kept = read();
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.done.title, '请核对导入的文件');
+    assert.ok(result.done.text.includes(warning) && result.done.status.includes(warning));
+    assert.equal(result.done.tone, 'warning');
+    assert.deepEqual([result.again.modals, result.again.tone], [0, 'warning']);
+    assert.match(result.again.status, /可点击【开始运行】。 注意：「平盘交易对账单」有 1 行数据在不止一个文件里出现/);
+    assert.equal(result.rejected.title, '导入未通过校验');
+    assert.match(result.rejected.text, /第 3 行：卖出金额含公式/);
+    assert.deepEqual([result.rejected.status, result.rejected.tone], ['「平盘交易对账单」有 1 处不合格，未导入', 'error']);
+    assert.deepEqual([result.kept.title, result.kept.modals, result.kept.status], ['配置/数据管理', 1, '导入失败：磁盘空间不足']);
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('平盘订单销账处理 数据管理：换筛选条件后读取失败，不留着上一次的行数与页码', async () => {
     await setup({ stage: 'confirmed' });
     const result = await js(`(async () => {
