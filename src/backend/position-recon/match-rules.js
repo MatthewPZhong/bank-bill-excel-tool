@@ -184,7 +184,8 @@ function parseStoredConfig(rawText) {
   try { raw = JSON.parse(rawText); } catch (_error) { return fail('已保存的配置内容无法读取，请重新保存一次配置'); }
   let normalized = null;
   try { normalized = normalizeConfig(isPlainObject(raw) ? raw : undefined); } catch (_error) { /* 下面统一报不完整 */ }
-  if (!isPlainObject(raw) || !normalized || JSON.stringify(normalized) !== JSON.stringify(raw)) fail('已保存的配置内容不完整，请重新保存一次配置');
+  // 与存下来的文本逐字比较（不是与解析结果比）：重复的键、0.0 这样的写法解析时就被吃掉了。
+  if (!isPlainObject(raw) || !normalized || JSON.stringify(normalized) !== rawText) fail('已保存的配置内容不完整，请重新保存一次配置');
   return normalized;
 }
 

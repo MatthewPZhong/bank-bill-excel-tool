@@ -60,9 +60,10 @@ async function publish(targetPath, write, expectedTarget) {
   }
 }
 
-async function writeSheet(session, name, headers, records, fillRow) {
+// textColumns：整列预设为文本格式的列下标（空白格里手工填的单号不会被 Excel 当成数字、丢掉前导零）。
+async function writeSheet(session, name, headers, records, fillRow, textColumns = []) {
   const sheet = session.addWorksheet(name, { views: [{ state: 'frozen', ySplit: 1 }] });
-  sheet.columns = headers.map(() => ({ width: DEFAULT_WIDTH }));
+  sheet.columns = headers.map((_header, index) => ({ width: DEFAULT_WIDTH, ...(textColumns.includes(index) ? { style: { numFmt: '@' } } : {}) }));
   const header = sheet.addRow([...headers]);
   header.font = HEADER_FONT;
   await session.commitRow(header);
@@ -109,7 +110,7 @@ function writePending(session, db) {
     const precise = await writeSheet(session, PENDING_SHEETS.PRECISE, headers, hitRows(HIT.PRECISE), fill);
     const fuzzy = await writeSheet(session, PENDING_SHEETS.FUZZY, headers, hitRows(HIT.FUZZY), fill);
     const missedCount = await writeSheet(session, PENDING_SHEETS.MISSED, headers, missed.iterate(), fill);
-    await writeSheet(session, PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [], () => {});
+    await writeSheet(session, PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [], () => {}, [W.bizKey, W.writeoffType, W.linkId]);
     return { rows: precise + fuzzy + missedCount, precise, fuzzy, missed: missedCount };
   })();
 }

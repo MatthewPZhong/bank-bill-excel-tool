@@ -9,7 +9,7 @@ const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, INPUT_KINDS } = require('../../b
 const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig } = require('../../backend/position-recon/match-rules');
 const { buildRowView, pairRows } = require('../../backend/position-recon/pairing');
-const { parseAdjustments, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
+const { parseAdjustments, checkWriteoffTypes, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
 const { rebuildResultTables } = require('../../backend/position-recon/result-tables');
 const { describeReadFailure, cellProblem, hasContent, mergedCellsProblem } = require('./import-task');
 const {
@@ -139,7 +139,14 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
         return;
       }
       // 先查公式与错误值，再判断是否空行：没有保存计算结果的公式读出来是空的，不能当成空行略过。
-      if (structural.length || !cells.some(hasContent)) return;
+      if (structural.length) return;
+      if (!cells.some(hasContent)) {
+        // 前 24 列是空的、后面却有内容：多半是粘贴时起始列选错了。当成空行的话，整页会被读成“没有调整”而清空此前读入的调整。
+        if (row.cells.some((cell) => cell.columnIndex >= width && hasContent(cell))) {
+          structural.push({ row: row.rowIndex, message: `这一行的内容都在第 ${width} 列之后、前 ${width} 列是空的，请从 A 列开始粘贴整行` });
+        }
+        return;
+      }
       const formula = cells.findIndex((cell) => cellProblem(cell));
       if (formula >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[formula]}${cellProblem(cells[formula])}` }); return; }
       // 空字符：SQLite 文本在它那里被截断，两个不同的关联ID 会存成同一个（导入三张表时同样不接受）。
@@ -168,6 +175,9 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
       .map((row) => [row.bizKey, row.seq]));
     parsed = parseAdjustments(rows, participants);
     if (!parsed.ok) return { status: 'rejected', errorCount: parsed.errorCount, errors: parsed.errors };
+    const cellsOf = source.prepare('SELECT cells FROM writeoff_rows WHERE seq = ?');
+    const typeErrors = checkWriteoffTypes(parsed.adjustments, (seq) => textOf(JSON.parse(cellsOf.get(seq).cells)[W.orderType]));
+    if (typeErrors.length) return { status: 'rejected', errorCount: typeErrors.length, errors: typeErrors.slice(0, 200) };
     outcomes = new Map(source.prepare(`SELECT seq, hit, pair_no AS pairNo, partner_seq AS partnerSeq, writeoff_type AS writeoffType,
       link_id AS linkId FROM writeoff_rows WHERE hit <> ''`).all().map((row) => [row.seq, row]));
   } finally {

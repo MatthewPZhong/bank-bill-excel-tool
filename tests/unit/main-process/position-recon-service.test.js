@@ -704,3 +704,100 @@ test('账单日期认不出来的待销账行要说出来；文本时间戳（�
   // K2 配的是同一天的 K4，不是行序靠前、相差 20 天的 K3。
   assert.deepEqual(service.listRows({ source: 'run', section: 'writeoff' }).rows.map((row) => row[0]), ['K2', 'K4']);
 });
+
+test('账单修复表可以只有表头（当期没有要修复的账单）；对账单、全量表没有数据行仍不导入', async (t) => {
+  const { make, file } = await setup(t);
+  const service = make();
+  const inputs = await writeInputs(file);
+  // 随包模板本身就是只有 27 列表头的修复表。
+  inputs[INPUT_KINDS.REPAIR] = path.join(__dirname, '../../../assets/平盘对账数据处理/账单修复表.xlsx');
+  for (const [kind, filePath] of Object.entries(inputs)) {
+    const result = await service.importFile({ kind, filePath });
+    assert.equal(result.status, 'success', `${kind}: ${result.message}`);
+    if (kind === INPUT_KINDS.REPAIR) assert.equal(result.rowCount, 0);
+  }
+  for (const [kind, headers] of [[INPUT_KINDS.STATEMENT, STATEMENT_HEADERS], [INPUT_KINDS.SOURCE, WRITEOFF_HEADERS]]) {
+    const empty = await service.importFile({ kind, filePath: await writeBook(file(`empty-${kind}.xlsx`), [['Sheet1', headers, []]]) });
+    assert.deepEqual([empty.status, empty.errors[0].message], ['rejected', '文件没有数据行'], kind);
+  }
+  // 表头不对的修复表照旧不导入。
+  assert.equal((await service.importFile({ kind: INPUT_KINDS.REPAIR,
+    filePath: await writeBook(file('bad-repair.xlsx'), [['Sheet1', REPAIR_HEADERS.slice(1), []]]) })).status, 'rejected');
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const ran = await service.run();
+  assert.deepEqual([ran.status, ran.run.stats.participated], ['success', 6], ran.message);
+});
+
+test('调整的销账类型按原表的订单类型核对；调整后同一个关联ID 下不互抵的要提醒，原样粘回的不标已调整', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.run();
+  const adjust = async (name, rows) => service.importAdjustments({ filePath: await writeBook(file(name), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, rows]]) });
+
+  // 错字、平盘交易单填了渠道账单才有的类型：整份不接受。调整页里把订单类型改成渠道账单也没用，按原表的算。
+  const wrongType = await adjust('wrong-type.xlsx', [writeoffRow({ 业务主键: 'KA', 销账类型: '交易冲对', 关联ID: 'REF' }),
+    writeoffRow({ 业务主键: 'KB', 订单类型: '渠道账单', 销账类型: '资金关联销账', 关联ID: 'REF' })]);
+  assert.deepEqual([wrongType.status, wrongType.errorCount, wrongType.errors.map((error) => error.row)], ['rejected', 2, [2, 3]]);
+  assert.match(wrongType.errors[1].message, /业务主键「KB」：销账类型「资金关联销账」不是「平盘交易单」可用的销账类型（可用：交易对冲、其他）/);
+  assert.equal(service.getState().run.adjustments, null);
+
+  // KA、KF1 都是卖 USD 买 EUR（同方向、金额也不等），填成同一组，同时取消各自原来的另一半：
+  // 两对各有两行变了（不触发“只动了一对中的一行”），关联ID 也只有两行共用——须另有提醒。
+  const sameSide = await adjust('same-side.xlsx', [writeoffRow({ 业务主键: 'KA', 销账类型: '交易对冲', 关联ID: 'REF' }), reverseRow({ 业务主键: 'KB' }),
+    writeoffRow({ 业务主键: 'KF1', 销账类型: '交易对冲', 关联ID: 'REF' }), reverseRow({ 业务主键: 'KF2' })]);
+  assert.equal(sameSide.status, 'success', sameSide.message);
+  assert.deepEqual([sameSide.summary.changed, sameSide.summary.cancelled, sameSide.summary.halfPairs], [2, 2, 0]);
+  assert.deepEqual([sameSide.run.stats.sharedLinkIds, sameSide.run.stats.unbalancedLinkIds], [0, 1]);
+  assert.match(sameSide.message, /调整后有 1 个关联ID 下只有一行，或两行不是同一渠道、同一订单类型里买卖相反互抵的一对，请核对/);
+
+  // 只留一行的（取消了一对里的一行）同样算；整对原样粘回、另一对没动的都不算，也不标“已调整”。
+  const half = await adjust('half.xlsx', [writeoffRow({ 业务主键: 'KA', 销账类型: '交易对冲', 关联ID: 'KA' }),
+    reverseRow({ 业务主键: 'KB', 销账类型: '交易对冲', 关联ID: 'KA' }), reverseRow({ 业务主键: 'KF2' })]);
+  assert.deepEqual([half.summary.unchanged, half.summary.cancelled, half.summary.halfPairs, half.run.stats.unbalancedLinkIds], [2, 1, 1, 1]);
+  const hitColumn = (rows) => rows.map((row) => [row[0], row.at(-1)]);
+  assert.deepEqual(hitColumn(service.listRows({ source: 'run', section: 'writeoff' }).rows), [['KA', '精准命中'], ['KB', '精准命中'], ['KF1', '模糊命中']]);
+
+  // 人工把两行真正互抵的（KM 卖 USD 7 买 EUR 92 不与任何行互抵；KA ↔ KB 互抵）重新编组：互抵的不提醒，不互抵的提醒。
+  const regroup = await adjust('regroup.xlsx', [writeoffRow({ 业务主键: 'KA', 销账类型: '其他', 关联ID: 'NEW' }),
+    reverseRow({ 业务主键: 'KB', 销账类型: '其他', 关联ID: 'NEW' })]);
+  assert.deepEqual([regroup.summary.changed, regroup.run.stats.unbalancedLinkIds], [2, 0]);
+  assert.deepEqual(hitColumn(service.listRows({ source: 'run', section: 'writeoff' }).rows).slice(0, 2), [['KA', '精准命中（已调整）'], ['KB', '精准命中（已调整）']]);
+  const confirmed = await service.confirm({ revision: service.getState().run.revision });
+  assert.equal(confirmed.status, 'success', confirmed.message);
+  assert.equal(confirmed.batch.stats.unbalancedLinkIds, 0);
+});
+
+test('调整内容粘贴到 24 列之外时不当成空调整（否则会清空此前读入的调整）；调整页的业务主键、销账类型、关联ID 列预设为文本', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.run();
+  const first = await service.importAdjustments({ filePath: await writeBook(file('first.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [
+    writeoffRow({ 业务主键: 'KM', 销账类型: '其他', 关联ID: 'M-1' }), reverseRow({ 业务主键: 'KM2', 销账类型: '其他', 关联ID: 'M-1' })]]]) });
+  assert.deepEqual([first.status, first.run.stats.writtenOff], ['success', 6]);
+
+  // 起始列选错：整行内容落在第 25 列起。
+  const shifted = [...new Array(WRITEOFF_HEADERS.length).fill(null), ...writeoffRow({ 业务主键: 'KM' })];
+  const offset = await service.importAdjustments({ filePath: await writeBook(file('offset.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [shifted]]]) });
+  assert.equal(offset.status, 'rejected');
+  assert.deepEqual([offset.errors[0].row, offset.errors[0].message], [2, '这一行的内容都在第 24 列之后、前 24 列是空的，请从 A 列开始粘贴整行']);
+  const state = service.getState();
+  assert.deepEqual([state.run.adjustments.rows, state.run.stats.writtenOff], [2, 6], '此前读入的调整还在');
+  // 从精准 / 模糊页整行复制会带上后面 6 列辅助信息：照常接受。
+  const withAux = await service.importAdjustments({ filePath: await writeBook(file('aux.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [
+    [...writeoffRow({ 业务主键: 'KM', 销账类型: '其他', 关联ID: 'M-2' }), '模糊命中', '', 1, '', '', 0]]]]) });
+  assert.equal(withAux.status, 'success', withAux.message);
+
+  // 空白格手工填单号时不让 Excel 当成数字（00123 → 123 会认到另一行）：这三列整列是文本格式，其余列不动。
+  const pendingPath = file('pending.xlsx');
+  assert.equal((await service.exportFile({ targetPath: pendingPath, mode: 'pending' })).status, 'success');
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(pendingPath);
+  const sheet = workbook.getWorksheet(PENDING_SHEETS.ADJUST);
+  const textColumns = WRITEOFF_HEADERS.map((header, index) => (sheet.getColumn(index + 1).numFmt === '@' ? header : null)).filter(Boolean);
+  assert.deepEqual(textColumns, ['业务主键', '销账类型', '关联ID']);
+  assert.equal(sheet.getCell('A2').numFmt, '@', '还没填的格子也带着文本格式');
+  assert.equal(sheet.getRow(1).getCell(1).value, '业务主键');
+});

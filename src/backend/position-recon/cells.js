@@ -46,19 +46,29 @@ function hasCalendarFormat(lexical, sourceFormat) {
   return Boolean(format) && (format.kind === 'date' || format.kind === 'datetime');
 }
 
+// 把写出的数值（1900 日期系统、格式 format）再读进来会得到的比较用文本。
+function rereadNumberText(value, format) {
+  const lexical = String(value);
+  return (hasCalendarFormat(lexical, format || 'General') && serialToDateText(lexical, false)) || canonicalNumberText(lexical);
+}
+// 最后一道核对：写出的数值再读进来须是同一个文本，否则按文本写出这段比较用文本（标识不能在一来一回之间变成另一个）。
+const roundTripSafe = (stored) => (typeof stored.v !== 'number' || rereadNumberText(stored.v, stored.f) === stored.t
+  ? stored : { v: stored.t, f: '@', t: stored.t });
+
 // 数值单元格。只有日历日期（格式是日期、数值也确实落在日期范围内）才按日期存取并做 1904 → 1900 的换算；
 // 其余一律是普通数值：原数值不动（套了日期格式的金额、时刻、时长在 1904 工作簿里也不加 1462），位数超出浮点精度的按文本写出。
 function encodeNumber(cell) {
   const sourceFormat = cell.sourceFormat || 'General';
   const lexical = cell.rawLexicalValue;
-  if (hasCalendarFormat(lexical, sourceFormat) && serialToDateText(lexical, cell.sourceDateSystem === 1904) !== null) {
+  const written = hasCalendarFormat(lexical, sourceFormat) ? serialToDateText(lexical, cell.sourceDateSystem === 1904) : null;
+  if (written !== null) {
     const serial = projectOutputCell(cell).value;
     const text = typeof serial === 'number' ? serialToDateText(String(serial), false) : null;
-    if (text !== null) {
-      // 换算后的序号可能落到格式的另一段（带条件的格式）：那样再读回来就不是日期了，改用等价的日期格式。
-      const format = hasCalendarFormat(String(serial), sourceFormat) ? sourceFormat : (text.length > 10 ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd');
-      return { v: serial, f: format, t: text };
-    }
+    // 序号转成浮点时进到了第二天（46357.999999999998 这样离午夜不到一个浮点刻度的时间）：按文本写出所写的年月日时分秒，日期不能变。
+    if (text === null || text.slice(0, 10) !== written.slice(0, 10)) return { v: written, f: '@', t: written };
+    // 换算后的序号可能落到格式的另一段（带条件的格式）：那样再读回来就不是日期了，改用等价的日期格式。
+    const format = hasCalendarFormat(String(serial), sourceFormat) ? sourceFormat : (text.length > 10 ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd');
+    return roundTripSafe({ v: serial, f: format, t: text });
   }
   // 共享的写出口径见到带日期、时间写法的格式就按日期处理（换算、且不查精度）；这里已确定不是日期，按常规格式取写出值。
   const dateLike = classifyExcelNumberFormat(sourceFormat).isDateLike;
@@ -68,7 +78,7 @@ function encodeNumber(cell) {
   // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
   if (typeof projected.value !== 'number') return { v: text, f: '@', t: text };
   const format = dateLike ? sourceFormat : (projected.numFmtOverride ?? (sourceFormat === 'General' ? null : sourceFormat));
-  return { v: projected.value, f: format || null, t: text };
+  return roundTripSafe({ v: projected.value, f: format || null, t: text });
 }
 
 // 🔴 比较用文本 t 一律由实际写出的值推出：把导出的文件再读进来，得到的 t 与导入时相同（回导调整靠它按业务主键认行）。
@@ -84,10 +94,14 @@ function encodeCell(cell) {
     // 日期类型：写出的是 1900 日期系统的序号，文本取它对应的年月日（带时间时到秒），不做时区换算；没有另给格式时沿用原格式。
     const sourceFormat = cell.sourceFormat || 'General';
     if (format === null) format = sourceFormat === 'General' ? null : sourceFormat;
+    const written = text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
     const fromSerial = typeof value === 'number' ? serialToDateText(String(value), false) : null;
-    text = fromSerial || text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
-    // 换不成序号、只能按文本写出的，写出的就是比较用的这段文本。
-    if (typeof value === 'string') { value = text; format = '@'; }
+    // 换不成序号的、序号转成浮点时进到了第二天的：按文本写出所写的年月日时分秒。
+    if (fromSerial === null || fromSerial.slice(0, 10) !== written.slice(0, 10)) return { v: written, f: '@', t: written };
+    text = fromSerial;
+    // 原格式只显示时间（或不是日期格式）时，读回来认不出这是日期：改用带年月日的格式。
+    if (!hasCalendarFormat(String(value), format || 'General')) format = fromSerial.length > 10 ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd';
+    return roundTripSafe({ v: value, f: format, t: text });
   } else if (cell.cellType === 'boolean') {
     text = cell.decodedSemanticValue ? 'TRUE' : 'FALSE';
   }
@@ -109,13 +123,15 @@ function amountOf(stored) {
 
 // 日期所在的天序号（自 1970-01-01 起的天数）；只认年在前的明确写法，含 8 位 YYYYMMDD。无效返回 null。
 // 后面可以带时间（到分、到秒或带小数秒）与时区后缀（Z、+08:00、+0800）：取所写的年月日，不做时区换算；时间须是有效的时分秒。
-const DAY_PATTERN = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?)?$/i;
+const DAY_PATTERN = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?: ?(?:Z|[+-](\d{2}):?(\d{2})))?)?$/i;
 function dayOf(stored) {
   const text = textOf(stored);
   const token = /^\d{8}$/.test(text) ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}` : text;
   const match = DAY_PATTERN.exec(token);
   if (!match) return null;
   if (match[5] !== undefined && (Number(match[5]) > 23 || Number(match[6]) > 59 || Number(match[7] ?? 0) > 59)) return null;
+  // 时区偏移须成立（至多 ±14:00）；偏移只用来判断这个时间戳写得对不对，不参与换算。
+  if (match[8] !== undefined && (Number(match[9]) > 59 || Number(match[8]) * 60 + Number(match[9]) > 14 * 60)) return null;
   const year = Number(match[1]); const month = Number(match[3]); const day = Number(match[4]);
   const value = new Date(Date.UTC(year, month - 1, day));
   if (year < 1900 || value.getUTCFullYear() !== year || value.getUTCMonth() !== month - 1 || value.getUTCDate() !== day) return null;

@@ -223,7 +223,8 @@ async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
       if (++pending >= COMMIT_EVERY) { db.exec('COMMIT; BEGIN'); pending = 0; }
     });
     if (!headerSeen) errors.add(null, '文件是空的，没有表头');
-    else if (!errors.count && !rowCount) errors.add(null, '文件没有数据行');
+    // 账单修复表可以只有表头：当期没有要修复的账单是正常情况，本阶段也只校验与保存（spec I7）。
+    else if (!errors.count && !rowCount && kind !== INPUT_KINDS.REPAIR) errors.add(null, '文件没有数据行');
     // 不合格：文件留在 staging，随 staging 目录一起删除（新建文件不写回滚日志，不做 ROLLBACK）。
     if (errors.count) return null;
     writeMeta(db, { kind });

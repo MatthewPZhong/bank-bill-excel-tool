@@ -7,7 +7,7 @@ const XLSX = require('xlsx');
 const definitions = require('../../../../src/backend/position-recon/definitions');
 const { encodeCell, textOf, amountOf, dayOf, outputOf } = require('../../../../src/backend/position-recon/cells');
 const { normalizeConfig, defaultConfig, compileProfile, extractFeature, ConfigError, parseStoredConfig } = require('../../../../src/backend/position-recon/match-rules');
-const { parseAdjustments, applyAdjustments, summarizeAdjustments } = require('../../../../src/backend/position-recon/adjustments');
+const { parseAdjustments, checkWriteoffTypes, applyAdjustments, summarizeAdjustments } = require('../../../../src/backend/position-recon/adjustments');
 
 const { WRITEOFF_HEADERS, HIT } = definitions;
 const ASSET_DIR = path.join(__dirname, '../../../../assets/平盘对账数据处理');
@@ -113,6 +113,24 @@ test('导出后再读回，比较用的文本不变（回导调整按业务主�
     const stored = encodeCell(sample);
     assert.equal(textOf(reread(stored)), textOf(stored), JSON.stringify([sample.cellType, sample.rawLexicalValue ?? sample.decodedSemanticValue]));
   }
+  // 日期类型套了只显示时间的格式：照原格式写出的话读回来是 46357.5，与另一个文本业务主键「46357.5」认成同一行。
+  const timeOnly = encodeCell(cell('date', { rawLexicalValue: '2026-12-01T12:00:00', decodedSemanticValue: '2026-12-01T12:00:00', sourceFormat: 'hh:mm:ss' }));
+  assert.deepEqual(timeOnly, { v: 46357.5, f: 'yyyy-mm-dd hh:mm:ss', t: '2026-12-01 12:00:00' });
+  assert.equal(textOf(reread(timeOnly)), '2026-12-01 12:00:00');
+  // 1904 工作簿里超出日期范围的数（不换算）：写到 1900 的文件里却落在日期范围内，照原格式写出读回来是 9995-12-31。
+  for (const lexical of ['2957004', '2958000', '2958465']) {
+    const stored = encodeCell(cell('number', { rawLexicalValue: lexical, sourceFormat: 'yyyy-mm-dd', sourceDateSystem: 1904 }));
+    assert.deepEqual([stored, textOf(reread(stored))], [{ v: lexical, f: '@', t: lexical }, lexical]);
+  }
+  assert.equal(encodeCell(cell('number', { rawLexicalValue: '2958466', sourceFormat: 'yyyy-mm-dd', sourceDateSystem: 1904 })).v, 2958466);
+  // 离午夜不到一个浮点刻度的时间：转成序号会进到第二天，按文本写出所写的那一天。
+  const lateNumber = encodeCell(cell('number', { rawLexicalValue: '46357.999999999998', sourceFormat: 'yyyy-mm-dd hh:mm:ss' }));
+  assert.deepEqual([lateNumber, dayOf(lateNumber) === dayOf('2026-12-01')], [{ v: '2026-12-01 23:59:59', f: '@', t: '2026-12-01 23:59:59' }, true]);
+  const lateDate = encodeCell(cell('date', { rawLexicalValue: '2026-12-01T23:59:59.9999999Z', decodedSemanticValue: '2026-12-01T23:59:59.9999999Z',
+    sourceFormat: 'yyyy-mm-dd hh:mm:ss' }));
+  assert.deepEqual([lateDate, textOf(reread(lateDate))], [{ v: '2026-12-01 23:59:59', f: '@', t: '2026-12-01 23:59:59' }, '2026-12-01 23:59:59']);
+  assert.equal(encodeCell(cell('date', { rawLexicalValue: '2026-12-01T23:59:59.999Z', decodedSemanticValue: '2026-12-01T23:59:59.999Z',
+    sourceFormat: 'yyyy-mm-dd hh:mm:ss' })).t.slice(0, 10), '2026-12-01');
   const long = encodeCell(samples[2]);
   assert.deepEqual([long.v, long.t, outputOf(long).numFmt], ['123456789012345', '123456789012345', '@']);
   // 数值 123456789012345.0 与文本 "123456789012345.0" 是两个不同的标识，导出再读回后仍然不同。
@@ -155,6 +173,10 @@ test('金额与日期取值：无法确认的值返回 null', () => {
     assert.equal(dayOf(value), dayOf('2026-12-01'), value);
   }
   for (const value of ['2026-12-01 29:72:88', '2026-12-01T24:00:00', '2026-12-01Z', '2026-12-01T09:30:00+8']) assert.equal(dayOf(value), null, value);
+  // 时区偏移须成立（至多 ±14:00、分钟不过 59）；成立的照取所写的年月日，不换算。
+  for (const value of ['2026-12-01T08:00:00+99:90', '2026-12-01T08:00:00+0861', '2026-12-01T08:00:00+2400', '2026-12-01T08:00:00+14:01',
+    '2026-12-01T08:00:00-08:60']) assert.equal(dayOf(value), null, value);
+  for (const value of ['2026-12-01T08:00:00+14:00', '2026-12-01T08:00:00-1200', '2026-12-01T08:00:00+05:45']) assert.equal(dayOf(value), dayOf('2026-12-01'), value);
 });
 
 test('调整摘要：一对里只有一行实际变了就提醒，整对粘回只改一行也算', () => {
@@ -180,6 +202,13 @@ test('读回已保存的配置：从未保存用默认值；读不出来、缺�
     JSON.stringify({ ...saved, channels: { 'JPM-US': null } }), JSON.stringify({ general: saved.general }),
     JSON.stringify({ ...saved, general: { ...saved.general, fuzzy: {} } })]) {
     assert.throws(() => parseStoredConfig(broken), ConfigError, broken);
+  }
+  // 与存下的文本逐字比较：重复的键（后一个把日期边界从 0 天改成不限）、0.0 这样的写法解析后看不出来，同样不接受。
+  const text = JSON.stringify(saved);
+  assert.equal(text.split('"dateTolerance":0').length, 2);
+  for (const replaced of ['"dateTolerance":0,"dateTolerance":null', '"dateTolerance":null,"dateTolerance":0', '"dateTolerance":0.0', '"dateTolerance":1e-999',
+    ' "dateTolerance":0']) {
+    assert.throws(() => parseStoredConfig(text.replace('"dateTolerance":0', replaced)), /不完整/, replaced);
   }
   // 普通对象上给 __proto__ 赋值留不下这一项：这个渠道名不接受。
   assert.throws(() => normalizeConfig(JSON.parse('{"channels":{"__proto__":{}}}')), /__proto__/);
@@ -237,8 +266,19 @@ const participants = new Map([['K1', 1], ['K2', 2], ['K3', 3], ['K4', 4]]);
 test('调整：按业务主键认行，都填为销账、都空为取消', () => {
   const parsed = parseAdjustments([adjustRow(2, { 业务主键: 'K3', 销账类型: '其他', 关联ID: 'X-1' }), adjustRow(3, { 业务主键: ' K1 ' })], participants);
   assert.deepEqual(parsed, { ok: true, adjustments: [
-    { seq: 3, bizKey: 'K3', action: 'set', writeoffType: '其他', linkId: 'X-1' },
-    { seq: 1, bizKey: 'K1', action: 'cancel', writeoffType: '', linkId: '' }] });
+    { seq: 3, bizKey: 'K3', action: 'set', writeoffType: '其他', linkId: 'X-1', rowNumber: 2 },
+    { seq: 1, bizKey: 'K1', action: 'cancel', writeoffType: '', linkId: '' , rowNumber: 3 }] });
+});
+
+test('调整的销账类型须是这一行订单类型可用的：错字、别的订单类型的类型都不接受，订单类型取原表的', () => {
+  const orderTypes = new Map([[1, '平盘交易单'], [2, '渠道账单'], [3, '手工单'], [4, '平盘交易单']]);
+  const item = (seq, writeoffType, rowNumber) => ({ seq, bizKey: `K${seq}`, action: writeoffType ? 'set' : 'cancel', writeoffType, linkId: writeoffType ? 'REF' : '', rowNumber });
+  const check = (items) => checkWriteoffTypes(items, (seq) => orderTypes.get(seq));
+  assert.deepEqual(check([item(1, '交易对冲', 2), item(1, '其他', 3), item(2, '资金关联销账', 4), item(3, '资金关联销账', 5), item(4, '', 6)]), []);
+  const errors = check([item(1, '资金关联销账', 2), item(2, '交易对冲', 3), item(4, '交易冲对', 4), item(3, '交易冲对', 5)]);
+  assert.deepEqual(errors.map((error) => error.row), [2, 3, 4, 5]);
+  assert.equal(errors[0].message, '业务主键「K1」：销账类型「资金关联销账」不是「平盘交易单」可用的销账类型（可用：交易对冲、其他）');
+  assert.equal(errors[3].message, '业务主键「K3」：销账类型「交易冲对」不是可用的销账类型（可用：交易对冲、其他、资金关联销账）');
 });
 
 test('调整：任一行不合格整份不接受', () => {
@@ -249,6 +289,14 @@ test('调整：任一行不合格整份不接受', () => {
   assert.equal(parsed.errorCount, 4);
   assert.deepEqual(parsed.errors.map((item) => item.row), [2, 3, 4, 6]);
   assert.match(parsed.errors[3].message, /与第 5 行重复/);
+});
+
+test('调整合并：原样粘回的行不算已调整，改了销账类型或关联ID、新增的才算', () => {
+  const outcomes = new Map([[1, { hit: HIT.FUZZY, pairNo: 1, partnerSeq: 2, writeoffType: '交易对冲', linkId: 'K1' }],
+    [2, { hit: HIT.FUZZY, pairNo: 1, partnerSeq: 1, writeoffType: '交易对冲', linkId: 'K1' }]]);
+  const final = applyAdjustments(outcomes, [{ seq: 1, action: 'set', writeoffType: '交易对冲', linkId: 'K1' },
+    { seq: 2, action: 'set', writeoffType: '交易对冲', linkId: 'K9' }, { seq: 3, action: 'set', writeoffType: '其他', linkId: 'K9' }]);
+  assert.deepEqual([1, 2, 3].map((seq) => [final.get(seq).hit, final.get(seq).adjusted]), [[HIT.FUZZY, false], [HIT.FUZZY, true], [HIT.MANUAL, true]]);
 });
 
 test('调整合并：覆盖保留原命中类型，新增为人工调整，取消后不再销账', () => {

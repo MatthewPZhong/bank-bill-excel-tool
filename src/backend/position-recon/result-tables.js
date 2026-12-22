@@ -7,8 +7,11 @@
 //                  只有人工调整新增的行时命中类型留空。命中：已处理（确认后为已销账）；确认后命中行为已确认，其余未确认。
 // 统计里的 sharedLinkIds：被两行以上（即不止一对）共用的关联ID 个数。关联ID 取订单号而订单号有重复、或人工调整填了已用过的值时会出现，
 //   差错中心会把这些行当成同一组销账，只提示、不拦截。
+// 统计里的 unbalancedLinkIds：人工调整之后，一个关联ID 下只剩一行、或两行不是同一渠道同一订单类型里买卖相反互抵（D7、D8）的个数（调整可以把任意两行填成一组，
+//   也可以只取消一对里的一行）。自动配对原封不动的一对不用再算；三行以上的归 sharedLinkIds。同样只提示、不拦截。
 const { HIT, HIT_LABELS, PROCESS_STATUS, CONFIRM_STATUS } = require('./definitions');
 const { applyAdjustments } = require('./adjustments');
+const { buildRowView } = require('./pairing');
 
 function rebuildResultTables(db, { confirmed }) {
   const rows = db.prepare('SELECT seq, channel, order_no AS orderNo, participated, hit, pair_no AS pairNo, partner_seq AS partnerSeq, '
@@ -63,11 +66,27 @@ function rebuildResultTables(db, { confirmed }) {
       hits.precise ? HIT_LABELS[HIT.PRECISE] : hits.fuzzy ? HIT_LABELS[HIT.FUZZY] : '',
       confirmed ? CONFIRM_STATUS.CONFIRMED : CONFIRM_STATUS.UNCONFIRMED);
   }
+  let unbalancedLinkIds = 0;
+  if (adjustments.length) {
+    const groups = new Map();
+    for (const [seq, item] of final) { const list = groups.get(item.linkId); if (list) list.push(seq); else groups.set(item.linkId, [seq]); }
+    const cellsOf = db.prepare('SELECT cells FROM writeoff_rows WHERE seq = ?');
+    const view = (seq) => buildRowView({ seq, cells: JSON.parse(cellsOf.get(seq).cells) });
+    for (const seqs of groups.values()) {
+      if (seqs.length > 2) continue;
+      const [first, second] = seqs.map((seq) => outcomes.get(seq));
+      // 自动配出来、两行都没动过的一对：本来就是互抵的。
+      if (seqs.length === 2 && seqs.every((seq) => !final.get(seq).adjusted) && first && second && first.partnerSeq === seqs[1]) continue;
+      if (seqs.length === 1) { unbalancedLinkIds += 1; continue; }
+      const [a, b] = seqs.map(view);
+      if (a.balanceKey === null || a.balanceKey !== b.counterKey || a.channel !== b.channel || a.orderType !== b.orderType) unbalancedLinkIds += 1;
+    }
+  }
   const perChannel = [...channels.values()].map((stats) => ({ ...stats, missed: stats.participated - stats.writtenOff }));
   const sum = (key) => perChannel.reduce((total, stats) => total + stats[key], 0);
   return { rows: rows.length, participated: sum('participated'), writtenOff: final.size, precise: sum('precise'), fuzzy: sum('fuzzy'),
     manual: sum('manual'), missed: sum('participated') - final.size, adjustments: adjustments.length, matchingRows, matchingHit,
-    sharedLinkIds: [...linkCounts.values()].filter((count) => count > 2).length, perChannel };
+    sharedLinkIds: [...linkCounts.values()].filter((count) => count > 2).length, unbalancedLinkIds, perChannel };
 }
 
 module.exports = { rebuildResultTables };

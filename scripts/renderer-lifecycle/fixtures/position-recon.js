@@ -72,8 +72,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
         run: () => pr.respond('run', undefined, () => { pr.discard(); pr.run = { period: pr.period, channels: pr.channels(), stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-' + pr.count('run') };
           return { status: 'success', run: pr.run, message: '运行完成：待销账 6 行，精准命中 2 行，模糊命中 2 行，未命中 2 行' }; }),
         importAdjustments: () => pr.respond('importAdjustments', undefined, () => {
-          pr.run.adjustments = { rows: 2, added: 1, changed: 0, cancelled: 1, unchanged: 0, halfPairs: 1, fileName: '待确认表.xlsx' };
-          pr.run.stats = stats({ writtenOff: 4, fuzzy: 1, manual: 1, missed: 2, adjustments: 2,
+          pr.run.adjustments = { rows: 3, added: 1, changed: 0, cancelled: 1, unchanged: 1, halfPairs: 1, fileName: '待确认表.xlsx' };
+          pr.run.stats = stats({ writtenOff: 4, fuzzy: 1, manual: 1, missed: 2, adjustments: 3, unbalancedLinkIds: 2,
             perChannel: [{ channel: 'JPM-US', rows: 7, participated: 6, precise: 2, fuzzy: 1, manual: 1, writtenOff: 4, missed: 2 }] });
           return { status: 'success', summary: pr.run.adjustments, run: pr.run, message: '已读取 2 行调整：新增销账 1 行，改值 0 行，取消销账 1 行；其中 1 行只调整了一对中的一行，请核对另一行' }; }),
         confirm: (payload) => pr.respond('confirm', payload, () => { const version = pr.batches.filter((batch) => batch.period === pr.run.period).length + 1;
@@ -239,7 +239,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.match(result.rejected.text, /第 3 行：业务主键「K9」不在本次运行的待销账数据中/);
     assert.equal(result.adjusted.title, '结果确认');
     assert.match(result.adjusted.text, /将销账 4 行/);
-    assert.match(result.adjusted.text, /已读入调整「待确认表\.xlsx」共 2 行：新增销账 1 行，改值 0 行，取消销账 1 行；其中 1 行只调整了一对中的一行，请核对另一行。/);
+    assert.match(result.adjusted.text, /已读入调整「待确认表\.xlsx」共 3 行：新增销账 1 行，改值 0 行，取消销账 1 行，与自动结果相同 1 行；其中 1 行只调整了一对中的一行，请核对另一行。/);
+    assert.match(result.adjusted.text, /调整后有 2 个关联ID 下只有一行，或两行不是同一渠道、同一订单类型里买卖相反互抵的一对，请核对后再确认。/);
     assert.deepEqual([result.confirmed.modals, result.confirmed.confirms], [0, 1]);
     assert.deepEqual(result.confirmed.payload, { revision: 'rev-1' }, '确认带上确认框里显示的那份结果的标识');
     assert.equal(result.staleRefused.title, '结果确认');

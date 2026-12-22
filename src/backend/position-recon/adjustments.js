@@ -4,9 +4,9 @@
 // 待确认表「调整销账订单」sheet 的每一行按「业务主键」认行：
 //   销账类型、关联ID 都填  → 该行按所填值销账（原本命中的覆盖，原本未命中的新增）
 //   两项都空              → 取消该行销账
-//   只填一项、业务主键为空 / 重复 / 不是本次运行的参与行 → 整份调整不接受，列出原因
+//   只填一项、业务主键为空 / 重复 / 不是本次运行的参与行、销账类型不是该订单类型可用的 → 整份调整不接受，列出原因
 // 其余列不读取：销账表除这两列外始终取原表的值。
-const { W, HIT } = require('./definitions');
+const { W, HIT, WRITEOFF_TYPE_OPTIONS } = require('./definitions');
 const { textOf } = require('./cells');
 
 const ERROR_LIMIT = 200;
@@ -34,10 +34,27 @@ function parseAdjustments(rows, participants) {
       addError(rowNumber, `业务主键「${bizKey}」：销账类型与关联ID 须同时填写，或同时留空表示取消销账`);
       continue;
     }
-    adjustments.push({ seq: participants.get(bizKey), bizKey, action: writeoffType ? 'set' : 'cancel', writeoffType, linkId });
+    adjustments.push({ seq: participants.get(bizKey), bizKey, action: writeoffType ? 'set' : 'cancel', writeoffType, linkId, rowNumber });
   }
   if (errorCount) return { ok: false, errorCount, errors };
   return { ok: true, adjustments };
+}
+
+// 调整填的销账类型须是这一行的订单类型可用的（与配置页同一份清单，spec D12）；其他订单类型的行可用任一已知类型。
+// 订单类型取原表里的（orderTypeOf(seq)），不看调整页里可改的那一列。返回 [{ row, message }]。
+function checkWriteoffTypes(adjustments, orderTypeOf) {
+  const known = [...new Set(Object.values(WRITEOFF_TYPE_OPTIONS).flat())];
+  const errors = [];
+  for (const item of adjustments) {
+    if (item.action !== 'set') continue;
+    const orderType = orderTypeOf(item.seq);
+    const allowed = WRITEOFF_TYPE_OPTIONS[orderType] || known;
+    if (!allowed.includes(item.writeoffType)) {
+      errors.push({ row: item.rowNumber ?? null, message: `业务主键「${item.bizKey}」：销账类型「${item.writeoffType}」不是${WRITEOFF_TYPE_OPTIONS[orderType]
+        ? `「${orderType}」` : ''}可用的销账类型（可用：${allowed.join('、')}）` });
+    }
+  }
+  return errors;
 }
 
 // outcomes：Map(seq → { hit, pairNo, partnerSeq, writeoffType, linkId })（pairRows 的结果）。
@@ -51,8 +68,9 @@ function applyAdjustments(outcomes, adjustments) {
   for (const item of adjustments) {
     if (item.action === 'cancel') { final.delete(item.seq); continue; }
     const auto = outcomes.get(item.seq);
-    final.set(item.seq, { hit: auto ? auto.hit : HIT.MANUAL, pairNo: auto ? auto.pairNo : null,
-      writeoffType: item.writeoffType, linkId: item.linkId, adjusted: true });
+    // adjusted：结果确实被调整改了（新增、改了销账类型或关联ID）；原样粘回的不算。
+    final.set(item.seq, { hit: auto ? auto.hit : HIT.MANUAL, pairNo: auto ? auto.pairNo : null, writeoffType: item.writeoffType, linkId: item.linkId,
+      adjusted: !auto || auto.writeoffType !== item.writeoffType || auto.linkId !== item.linkId });
   }
   return final;
 }
@@ -78,4 +96,4 @@ function summarizeAdjustments(outcomes, adjustments) {
   return { rows: adjustments.length, added, changed, cancelled, unchanged, halfPairs };
 }
 
-module.exports = { parseAdjustments, applyAdjustments, summarizeAdjustments };
+module.exports = { parseAdjustments, checkWriteoffTypes, applyAdjustments, summarizeAdjustments };

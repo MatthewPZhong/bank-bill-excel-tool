@@ -619,14 +619,15 @@
       return skipped > 0 ? `所选渠道共 ${stats.rows} 行，其中 ${skipped} 行处理结果不是「未处理」、不参与；` : '';
     }
     function sharedLinkText(stats) {
-      return stats.sharedLinkIds ? `有 ${stats.sharedLinkIds} 个关联ID 被两行以上共用，差错中心会把它们当成同一组销账，请核对。` : '';
+      return [stats.sharedLinkIds ? `有 ${stats.sharedLinkIds} 个关联ID 被两行以上共用，差错中心会把它们当成同一组销账，请核对。` : '',
+        stats.unbalancedLinkIds ? `调整后有 ${stats.unbalancedLinkIds} 个关联ID 下只有一行，或两行不是同一渠道、同一订单类型里买卖相反互抵的一对，请核对后再确认。` : ''].join('');
     }
 
     function confirmSummaryHtml(run) {
       const stats = run.stats;
       const adjustments = run.adjustments;
       return `
-        <p class="position-recon-message">账期 ${escapeHtml(run.period)}，${run.channels.length} 个换汇渠道：${coverageText(stats)}待销账 ${stats.participated} 行，将销账 ${stats.writtenOff} 行，未命中 ${stats.missed} 行。</p>${stats.sharedLinkIds ? `
+        <p class="position-recon-message">账期 ${escapeHtml(run.period)}，${run.channels.length} 个换汇渠道：${coverageText(stats)}待销账 ${stats.participated} 行，将销账 ${stats.writtenOff} 行，未命中 ${stats.missed} 行。</p>${sharedLinkText(stats) ? `
         <p class="position-recon-warning">${sharedLinkText(stats)}</p>` : ''}
         <div class="table-wrapper position-recon-table-wrap">
           <table class="data-table position-recon-summary-table">
@@ -637,7 +638,7 @@
           </table>
         </div>
         <p class="position-recon-note">${adjustments
-          ? `已读入调整「${escapeHtml(adjustments.fileName)}」共 ${adjustments.rows} 行：新增销账 ${adjustments.added} 行，改值 ${adjustments.changed} 行，取消销账 ${adjustments.cancelled} 行${adjustments.halfPairs ? `；其中 ${adjustments.halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}。`
+          ? `已读入调整「${escapeHtml(adjustments.fileName)}」共 ${adjustments.rows} 行：新增销账 ${adjustments.added} 行，改值 ${adjustments.changed} 行，取消销账 ${adjustments.cancelled} 行${adjustments.unchanged ? `，与自动结果相同 ${adjustments.unchanged} 行` : ''}${adjustments.halfPairs ? `；其中 ${adjustments.halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}。`
           : '尚未导入调整。'}</p>
         <p class="position-recon-warning">如有调整，请把调整后的行粘贴到待确认表的「调整销账订单」sheet，再点左下角【导入文件】。销账类型与关联ID 都填表示按所填值销账，都留空表示取消该行销账。</p>`;
     }

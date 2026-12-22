@@ -1420,7 +1420,8 @@ async function scanXlsxSheet(options = {}) {
     const depth = elementStack.length;
 
     // 合并区域（worksheet > mergeCells > mergeCell）：只记数与前几个区域，供调用方判断被合并盖住的空格能不能当成空值。
-    if (name === 'mergecell' && parentName === 'mergecells' && depth === 2 && namespaceAllowed(node.uri, SPREADSHEETML_NAMESPACES)) {
+    //   不限层级：包在兼容标记（mc:AlternateContent）里的同样算，两个分支各计一次也无妨，调用方只看有没有。
+    if (name === 'mergecell' && parentName === 'mergecells' && namespaceAllowed(node.uri, SPREADSHEETML_NAMESPACES)) {
       mergedRangeCount += 1;
       if (mergedRanges.length < MERGED_RANGE_SAMPLE_LIMIT && typeof attrs.ref === 'string') mergedRanges.push(attrs.ref);
     }
