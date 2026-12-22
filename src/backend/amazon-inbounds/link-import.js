@@ -430,10 +430,10 @@ function misplacedRows(context) {
   }
   for (const [row, claim] of guesses) {
     if (claim.evidence !== EVIDENCE.FORMER_AMOUNT) continue;
-    // 加回之前删掉的一笔时，INR 与删掉时的相同就不是这次改的：标识列写回了更早的，金额没动过。
-    const amountKept = !claim.owner && claim.writings.at(-1).payableInr === row.payableInr;
+    // 加回之前删掉的一笔、标识列写回更早的，INR 与删掉时相同也算改过：放过它，把它拆开、拆出来的一行放到别的付款号上时
+    //   会照收并沿用那一笔的来源（release/v3.2.34 集成审查第 3 轮）。
     restored.push({
-      row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, amountKept, extra: claimedText(claim)
+      row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, extra: claimedText(claim)
     });
   }
   // 文件里 INR 已不是现在的那些付款（第 3、5 条）：标识列 → 这些付款，以及各由哪一行得出（一行最多记一次）。
@@ -448,9 +448,9 @@ function misplacedRows(context) {
     changed.sources.push(source);
   };
   for (const step of [restored, corrected]) {
-    for (const { row, source, amountKept } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
+    for (const { row, source } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
       settle(source, PLACE.LIKELY);
-      if (!amountKept) markChanged(keysOf.get(row)[0], row, source);
+      markChanged(keysOf.get(row)[0], row, source);
     }
   }
   // 加回之前删掉的一笔时，INR 写的是原始表里的、不是删掉时的，也算改了。

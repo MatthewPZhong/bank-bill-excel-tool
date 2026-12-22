@@ -1032,16 +1032,23 @@ test('把一笔拆到删掉的另一笔上、另一行写回以前的金额：�
   assert.match(diffLinkRows([], rows, gone, writings).renumberedLines[0], /又与之前从关联表删掉的 payment_id 20261210-0002 相同，无法确定是哪一笔$/);
 });
 
-test('加回之前删掉的一笔：标识列写回更早的、INR 与删掉时的相同，不算改了金额，同一张 Statement 的另一笔照常加回', () => {
+test('加回之前删掉的一笔：标识列写回更早的，INR 与删掉时的相同也算改过，同一张 Statement 的另一笔原样加回从严拒绝（分两次导入可以加回）', () => {
   // 11 原始表里是 s、100，更正成 s、200，再改成 t、200 之后从 0001 删掉；12 一直是 s、300，改过审批人之后从 0002 删掉。
   const gone = [
     { ...detached(11, 's', { ...at('0001', 't', inr('200')), runId: 2 }), payableInr: '100' },
     { ...goneSame(12, '0002', '300', fixer), approvedBy: 'Tester' }
   ];
   const writings = [former(11, 's', inr('100')), former(11, 's', inr('200')), former(11, 't', inr('200')), former(12, 's', inr('300')), former(12, 's', inr('300', fixer))];
-  assert.deepEqual(bothOrders([], [same('0001', '200'), same('0002', '300')], gone, writings), accepted(['0001', 11], ['0002', 12]));
-  // INR 与删掉时的不同就是改了：仍拒绝。
-  assert.deepEqual(bothOrders([], [same('0001', '250'), same('0002', '300')], gone, [...writings, former(11, 's', inr('250'))]).refused, [['0002', ['0001']]]);
+  assert.deepEqual(bothOrders([], [same('0001', '200'), same('0002', '300')], gone, writings).refused, [['0002', ['0001']]]);
+  assert.deepEqual(bothOrders([], [same('0001', '200')], gone, writings), accepted(['0001', 11]));
+});
+
+test('删掉的一笔拆成两行、标识列写回更早的，拆出来的一行放到另一笔的号上：金额与删掉时相同也拒绝，不沿用另一笔的来源', () => {
+  // 0001 原来是 s、8000，更正成 s、5600，再改成 t、5600 之后删掉；0002 一直是 y、2400，文件里改成了 s、2400。
+  const gone = [{ ...detached(11, 's', { ...at('0001', 't', inr('5600')), runId: 2 }), payableInr: '8000' }];
+  const current = [owned(2, '0002', 'y', 12, inr('2400'))];
+  const writings = [former(11, 's', inr('8000')), former(11, 's', inr('5600')), former(11, 't', inr('5600')), former(12, 'y', inr('2400'))];
+  assert.deepEqual(bothOrders(current, [at('0001', 's', inr('5600')), at('0002', 's', inr('2400'))], gone, writings).refused, [['0002', ['0001']]]);
 });
 
 test('同一张 Statement 有很多笔改了 INR：提示里列出别的付款，不把这一行自己认的那一笔也列进去', () => {
