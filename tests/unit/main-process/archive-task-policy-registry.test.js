@@ -135,11 +135,12 @@ test('main 的 IPC 与 policy/support 精确相等', () => {
   //   flow:save / flow:delete / records:delete / run / records:export（support 31 → 36）；IPC 总数 260 → 272
   // v3.2.33 线下调拨单制作：状态、模板与数据查询、各类预检（exclude 153 → 164）；入库、模板写入、删除与导出（support 36 → 50）；
   //   IPC 总数 272 → 297
-  assert.equal(actual.length, 297);
+  // v3.2.34 线下调拨单制作【调拨策略表】：offlineAllocation:template:save-strategies（support 50 → 51）；IPC 总数 297 → 298
+  assert.equal(actual.length, 298);
   assert.equal(registry.channels('reserve').length, 36);
   assert.equal(registry.channels('no-file').length, 47);
   assert.equal(registry.channels('exclude').length, 164);
-  assert.equal(SUPPORT_ACTION_POLICIES.length, 50);
+  assert.equal(SUPPORT_ACTION_POLICIES.length, 51);
   assert.deepEqual(actual.filter((channel) => channel.startsWith('position-reconciliation:')), []);
   // v3.2.18 模板管理【更新】：预览为只读预检（exclude），确认写入为 support action
   assert.ok(registry.channels('exclude').includes('template:preview-header-update'));

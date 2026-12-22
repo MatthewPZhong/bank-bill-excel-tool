@@ -1,8 +1,8 @@
 # 线下调拨单制作
 
-v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映射生成固定 20 列的线下调拨单，导出后上传中台。需求、决定与口径见 [spec](../../../changes/v3.2.33/feat/offline-allocation/spec.md)，实现细节见 [TechDoc](../../../changes/v3.2.33/feat/offline-allocation/techdoc.md)。
+v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映射生成固定 20 列的线下调拨单，导出后上传中台。需求、决定与口径见 [spec](../../../changes/v3.2.33/feat/offline-allocation/spec.md)，实现细节见 [TechDoc](../../../changes/v3.2.33/feat/offline-allocation/techdoc.md)。v3.2.34 加了调拨策略表，见 [spec](../../../changes/v3.2.34/feat/offline-allocation-strategy/spec.md) 与 [TechDoc](../../../changes/v3.2.34/feat/offline-allocation-strategy/techdoc.md)。
 
-模块 id `offline-allocation`，默认不启用，由用户在功能收纳里打开。模板、账户映射、模板文件与网银账单各存各的。不接存档中心、Task Run 与恢复参与者。
+模块 id `offline-allocation`，默认不启用，由用户在功能收纳里打开。模板、账户映射、调拨策略表、模板配置与网银账单各存各的。不接存档中心、Task Run 与恢复参与者。
 
 ## 职责
 
@@ -12,19 +12,19 @@ v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映
 | `src/backend/offline-allocation/values.js` | 金额（十进制文本）、日期取值，日、月先后的判断 |
 | `src/backend/offline-allocation/source-cell.js` | 单元格的取值状态：数值、按格式显示的账号、读不出、账号无法确认；过滤与映射共用 |
 | `src/backend/offline-allocation/header-layout.js` | 找出与模板不同的另一段表头、没有读取的内容、csv 多出来的列 |
-| `src/backend/offline-allocation/mappings.js` | 映射、特征值、过滤规则、账户映射的规整与校验；保存、导入模板文件、生成前共用 |
+| `src/backend/offline-allocation/mappings.js` | 映射、特征值、过滤规则、账户映射、调拨策略表的规整与校验；保存、导入模板配置、生成前共用 |
 | `src/backend/offline-allocation/row-builder.js` | 一份账单 → 调拨单行、整批不生成的问题、提示；不落库不写文件 |
 | `src/backend/offline-allocation/source-preview.js` | 【查看】原始账单；找出没有读取但有内容的工作表 |
-| `src/backend/database/offline-allocation-repository.js` | 主库六张表的读写，一次写入一个事务，带修订号核对 |
+| `src/backend/database/offline-allocation-repository.js` | 主库七张表的读写，一次写入一个事务，带修订号核对 |
 | `file-store.js` | 原始账单的暂存、核对 SHA-256 后入库与取回、清理 |
 | `workbook-writer.js` | 按 `assets/线下调拨单.xlsx` 的列宽与样式写出，写后读回逐格核对。模板文件在「设置 → 模板文件」登记为由程序生成，可查看、不可替换 |
 | `service.js` | 编排：模板、导入预检与提交、导出、数据管理 |
-| `src/main.js` `registerOfflineAllocationHandlers` | 25 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
-| `src/renderer-offline-allocation.js`、`src/renderer/dialogs/offline-allocation.js`、`src/styles-offline-allocation.css` | 主面板与数据管理；模板管理、命名、映射、账户映射弹窗；样式 |
+| `src/main.js` `registerOfflineAllocationHandlers` | 26 个 IPC；选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径 |
+| `src/renderer-offline-allocation.js`、`src/renderer/dialogs/offline-allocation.js`、`src/styles-offline-allocation.css` | 主面板与数据管理；模板管理、命名、映射、账户映射、调拨策略表弹窗；样式 |
 
 ## 存储
 
-- 主 SQLite `offline_allocation_*` 六张表：修订号、模板、映射、账户映射、原始账单元数据、调拨单行。
+- 主 SQLite `offline_allocation_*` 七张表：修订号、模板、映射、账户映射、调拨策略表、原始账单元数据、调拨单行。
 - 原始账单整份存 `{userData}/offline-allocation/source-files/<sha256>.<扩展名>`，导入中的文件在同级 `staging/`。没有元数据的文件在每次导入、删除后清理；删不掉（被占用）的留到下次打开软件首次使用时再清，删除时会告知。
 - 全模块共用一个修订号，模板改动也会加 1。预检后有任何写入，提交时整体拒绝并要求重新导入。
 
@@ -37,15 +37,17 @@ v3.2.33 新增，给 Payment 同事用：导入银行渠道账单，按模板映
 - xlsx 里数值的原文核对不了（工作表写法异常）时按读不出处理，不用读取库猜出来的数。固定值里的日期序号一律按 1900 日期系统读，不随账单变。
 - 数值账号按单元格显示取值（补零、分段），显示与数值对不上、或读不出显示成什么样的不生成。
 - csv 列数对得上、但有数字像被逗号拆开、拼回去以后金额、账户或币种列会变时，照常生成并提示核对；判断是把可能拆开的几格拼回去，看哪种读法与表头、与别的行更对得上（`file-service/csv-split-number.js`，与表格文件数据处理共用，已知限制见 backlog B333）。
-- 导入的模板文件里账号写成数字、编码损坏或缺内容的，整份不导入；文件里的设置规整一遍后与原样不完全相同的（缺字段、多了空格等）同样不导入，要求重新导出。
+- 导入的模板配置里账号写成数字、编码损坏或缺内容的，整份不导入；文件里的设置规整一遍后与原样不完全相同的（缺字段、多了空格等）同样不导入，要求重新导出。
 - 只读第一个工作表。其余工作表有内容时提示，不合并读取。
 - 账户映射「网银账单账户号 → 中台账户号」按去掉空格后的整个账号匹配，查不到保留原值并提示；固定值不查映射。
+- 调拨策略表「付款账户 ↔ 收款账户」每个模板一份，只有两个账户列能选「取调拨策略表」：用另一侧最终写出的账户（账户映射换算之后）去掉空格后查，查到的原样写出，查不到留空并提示。用来查的一列有重复、两侧都选、另一侧没设映射的拒绝保存；策略表为空时整份账单不生成。
+- 调拨单的账户在导入时定下来，之后改账户映射或策略表不影响已生成的行，要重新导入账单。
 - 同内容（SHA-256）的文件再次导入，确认后替换上次的行；不同文件出现 20 列完全相同的行只提示。
 - 活动日志只写文件数与行数，不写账号、金额与单元格内容。
 
 ## IPC
 
-channel 前缀 `offlineAllocation:`，preload 命名空间 `window.desktopApi.offlineAllocation`。登记在 `task-policy-registry.js` 与 `legacy-task-policies.js`：查询类（`state`、`template:list`、`data:list-rows`、`data:list-files`、`data:preview-file`）为 read-only-query；预检与放弃类（`*:prepare-*`、`*:discard*`）为 staging-preflight-only；其余 14 个写入与导出为 support-action。
+channel 前缀 `offlineAllocation:`，preload 命名空间 `window.desktopApi.offlineAllocation`。登记在 `task-policy-registry.js` 与 `legacy-task-policies.js`：查询类（`state`、`template:list`、`data:list-rows`、`data:list-files`、`data:preview-file`）为 read-only-query；预检与放弃类（`*:prepare-*`、`*:discard*`）为 staging-preflight-only；其余 15 个写入与导出为 support-action。
 
 ## 验证入口
 

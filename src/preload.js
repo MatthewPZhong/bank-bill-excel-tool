@@ -267,6 +267,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     saveMappings: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-mappings', payload),
     saveFeatureFilters: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-feature-filters', payload),
     saveAccountMappings: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-account-mappings', payload),
+    saveAllocationStrategies: (payload) => ipcRenderer.invoke('offlineAllocation:template:save-strategies', payload),
     prepareTemplateFileImport: () => ipcRenderer.invoke('offlineAllocation:template-file:prepare-import'),
     commitTemplateFileImport: (payload) => ipcRenderer.invoke('offlineAllocation:template-file:commit-import', payload),
     exportTemplateFile: () => ipcRenderer.invoke('offlineAllocation:template-file:export'),

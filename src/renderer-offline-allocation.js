@@ -92,7 +92,8 @@
     }
 
     // 弹窗骨架：通用弹窗卡片，标题栏之后依次是正文（.offline-allocation-dialog-body）与通栏底栏。
-    function mountDialog({ title, className = '', contentHtml = '', initialFocusSelector = '', onClose, canClose, parent = undefined }) {
+    //   headerHtml：标题右侧的控件。
+    function mountDialog({ title, className = '', headerHtml = '', contentHtml = '', initialFocusSelector = '', onClose, canClose, parent = undefined }) {
       if (!live()) {
         if (typeof onClose === 'function') Promise.resolve().then(() => onClose({ status: 'cancelled', reason: 'disposed' }));
         return null;
@@ -110,7 +111,7 @@
         dialog.setAttribute('aria-label', title);
         dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">${escapeHtml(title)}</div>
+          <div class="dialog-title">${escapeHtml(title)}</div>${headerHtml}
           <button class="icon-close" type="button" data-action="close" aria-label="关闭">×</button>
         </div>
         ${contentHtml}

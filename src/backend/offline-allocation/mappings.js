@@ -1,7 +1,7 @@
 'use strict';
 
-// 线下调拨单制作：模板设置（映射、特征值、过滤规则、日期格式、账户映射）的规整与校验。
-//   保存、导入模板文件、生成前共用同一套；模板【更新】后留下的失效引用也由这里拦下。
+// 线下调拨单制作：模板设置（映射、特征值、过滤规则、日期格式、账户映射、调拨策略表）的规整与校验。
+//   保存、导入模板配置、生成前共用同一套；模板【更新】后留下的失效引用也由这里拦下。
 
 const { isDeepStrictEqual } = require('node:util');
 const { FileValidationError, normalizeCell } = require('../file-service/common');
@@ -9,7 +9,7 @@ const { normalizeFeatureFilterList, resolveUsedFeatureFilters } = require('../fi
 const { LOGIC_VALUE_MIN_FIELDS, normalizeLogicValueFields, parseLogicValueFeatureFilterRef } = require('../file-service/logic-value');
 const { collectRowFilterRuleFields, normalizeRowFilterRules, validateRowFilterRules } = require('../file-service/row-filter-rules');
 const {
-  DATE_FORMATS, FIELDS, FIELD_BY_KEY, FIXED_VALUE_MAX_LENGTH, KIND, MODE, MODE_LABELS, TEMPLATE_NAME_MAX_LENGTH, defaultMappingOf
+  DATE_FORMATS, FIELDS, FIELD_BY_KEY, FIXED_VALUE_MAX_LENGTH, KIND, MODE, MODE_LABELS, STRATEGY_SIDES, TEMPLATE_NAME_MAX_LENGTH, defaultMappingOf
 } = require('./definitions');
 const { parseAmount, parseDateText } = require('./values');
 
@@ -72,12 +72,14 @@ function normalizeMapping(raw, field) {
     }
     case MODE.FIXED:
       return { ...base, value: normalizeCell(raw.value) };
+    case MODE.STRATEGY:
+      return field.kind === KIND.ACCOUNT ? base : fail(`「${field.label}」不能选择「${MODE_LABELS.strategy}」`);
     default:
       return fail(`「${field.label}」的取值方式无效`);
   }
 }
 
-// 补齐为 20 行并按列序排列；不认识的字段、重复的字段直接拒绝（模板文件来自更新的版本等）。
+// 补齐为 20 行并按列序排列；不认识的字段、重复的字段直接拒绝（模板配置来自更新的版本等）。
 function normalizeMappings(rawMappings) {
   const byField = new Map();
   (Array.isArray(rawMappings) ? rawMappings : []).forEach((raw) => {
@@ -180,8 +182,52 @@ function normalizeAccountMappings(rawList) {
   return list;
 }
 
-// 整份模板设置的校验：保存映射、生成前都走这里。返回规整后的设置与生效的特征值。currencyCodes：固定金额里认得的币种代码。
-function validateTemplateSettings({ headers, mappings, featureFilters, rowFilter, dateFormat }, { currencyCodes } = {}) {
+// 映射里选了「取调拨策略表」的一侧（target）与用来查的另一侧（source）；两侧都没选时为 null。
+//   两侧都选、另一侧没有映射时没有已知的账户可查，拒绝。
+function strategyLookupOf(mappings) {
+  const modeOf = ({ field }) => mappings.find((mapping) => mapping.field === field).mode;
+  const targets = STRATEGY_SIDES.filter((side) => modeOf(side) === MODE.STRATEGY);
+  if (!targets.length) return null;
+  const [target] = targets;
+  const source = STRATEGY_SIDES.find((side) => side !== target);
+  const label = (side) => `「${FIELD_BY_KEY.get(side.field).label}」`;
+  if (targets.length > 1) fail(`${label(target)}和${label(source)}不能都选择「${MODE_LABELS.strategy}」：至少一侧要从账单取值或填固定值，才能查出另一侧`);
+  if (modeOf(source) === MODE.NONE) fail(`${label(target)}选择了「${MODE_LABELS.strategy}」，请先给${label(source)}设置映射，要用它去查`);
+  return { target, source };
+}
+
+// 调拨策略表：付款账户、收款账户两列都必填，两列都相同的行（忽略空格）拒绝。lookup 为模板当前的查法（strategyLookupOf）：
+//   给出时，用来查的一列也不能重复——同一个账户对应两个对方账户，分不清该写哪一个。
+function normalizeAllocationStrategies(rawList, { lookup = null } = {}) {
+  const seenRows = new Map();
+  const seenSources = new Map();
+  const list = [];
+  (Array.isArray(rawList) ? rawList : []).forEach((raw, index) => {
+    const row = Object.fromEntries(STRATEGY_SIDES.map(({ accountKey }) => [accountKey, normalizeCell(raw && raw[accountKey])]));
+    if (STRATEGY_SIDES.every(({ accountKey }) => !row[accountKey])) return;
+    const position = `【调拨策略表】第 ${index + 1} 行`;
+    STRATEGY_SIDES.forEach(({ accountKey, name }) => { if (!row[accountKey]) fail(`${position}：请填写${name}`); });
+    STRATEGY_SIDES.forEach(({ accountKey, name }) => assertReadable(`${position}的${name}`, row[accountKey]));
+    const rowKey = JSON.stringify(STRATEGY_SIDES.map(({ accountKey }) => compactAccount(row[accountKey])));
+    if (seenRows.has(rowKey)) fail(`${position}与第 ${seenRows.get(rowKey)} 行完全相同（忽略空格）`);
+    seenRows.set(rowKey, index + 1);
+    if (lookup) {
+      const { source, target } = lookup;
+      const sourceKey = compactAccount(row[source.accountKey]);
+      if (seenSources.has(sourceKey)) {
+        fail(`${position}与第 ${seenSources.get(sourceKey)} 行的${source.name}相同（忽略空格）：${row[source.accountKey]}。`
+          + `这个模板按${source.name}查${target.name}，同一个${source.name}只能对应一个${target.name}`);
+      }
+      seenSources.set(sourceKey, index + 1);
+    }
+    list.push(row);
+  });
+  return list;
+}
+
+// 整份模板设置的校验：保存映射、生成前都走这里。返回规整后的设置、生效的特征值，以及用到调拨策略表时的查法
+//   { target, source, accounts：去掉空格的已知账户 → 对应账户 }。currencyCodes：固定金额里认得的币种代码。
+function validateTemplateSettings({ headers, mappings, featureFilters, rowFilter, dateFormat, allocationStrategies }, { currencyCodes } = {}) {
   const settings = {
     mappings: normalizeMappings(mappings),
     rowFilter: normalizeRowFilter(rowFilter),
@@ -189,7 +235,13 @@ function validateTemplateSettings({ headers, mappings, featureFilters, rowFilter
   };
   const activeFeatureFilters = validateMappings(settings.mappings, { headers, featureFilters, dateFormat: settings.dateFormat, currencyCodes });
   validateRowFilter(settings.rowFilter, headers);
-  return { settings, activeFeatureFilters };
+  const lookup = strategyLookupOf(settings.mappings);
+  const strategyLookup = lookup && {
+    ...lookup,
+    accounts: new Map(normalizeAllocationStrategies(allocationStrategies, { lookup })
+      .map((row) => [compactAccount(row[lookup.source.accountKey]), row[lookup.target.accountKey]]))
+  };
+  return { settings, activeFeatureFilters, strategyLookup };
 }
 
 // 设置里用到、但不在给定表头里的列：[{ label, missing }]。模板【更新】后用来列出要重新设置的地方。
@@ -214,7 +266,7 @@ function collectStaleReferences(template, headers) {
   return stale;
 }
 
-// 导出的模板文件里，文字都写成字符串。被别的软件改过、把账号写成了数字的，读进来时已经丢了前导零或末几位，也看不出原来是什么；
+// 导出的模板配置里，文字都写成字符串。被别的软件改过、把账号写成了数字的，读进来时已经丢了前导零或末几位，也看不出原来是什么；
 //   编码坏过的同样看不出原文；列表里夹着别的内容的，规整时会被丢掉一条。都不能拿来覆盖现有模板。
 function assertIntactText(raw) {
   const listOf = (value) => (Array.isArray(value) ? value : [undefined]);
@@ -224,9 +276,10 @@ function assertIntactText(raw) {
     ['映射关系', raw.mappings.flatMap((item) => [item?.field, item?.mode, item?.value, ...listOf(item?.sources)])],
     ['特征值', raw.featureFilters.flatMap((item) => [item?.id, item?.name, item?.sourceField, item?.separator, item?.sample])],
     ['过滤账单', raw.rowFilter.rules.flatMap((group) => listOf(group?.conditions).flatMap((item) => [item?.field, item?.op, item?.value]))],
-    ['账户映射', raw.accountMappings.flatMap((item) => [item?.billAccount, item?.officeAccount])]
+    ['账户映射', raw.accountMappings.flatMap((item) => [item?.billAccount, item?.officeAccount])],
+    ['调拨策略表', (raw.allocationStrategies || []).flatMap((item) => [item?.payerAccount, item?.payeeAccount])]
   ];
-  const again = '请重新【导出模板文件】';
+  const again = '请重新【导出模板配置】';
   sections.forEach(([label, values]) => {
     if (values.some((value) => typeof value === 'number')) fail(`「${label}」里有写成数字的内容，可能已经丢了前导零或末几位，${again}`);
     if (values.some((value) => typeof value !== 'string')) fail(`「${label}」的内容不完整，${again}`);
@@ -234,18 +287,21 @@ function assertIntactText(raw) {
   });
 }
 
-// 模板文件里的一份模板：只核对结构与取值方式，引用的列是否还在表头里留到保存映射、生成时核对（导出时可能就有待改的引用）。
+// 模板配置里的一份模板：只核对结构与取值方式，引用的列是否还在表头里、策略表能不能查留到保存映射、生成时核对（导出时可能就有待改的引用）。
 //   缺一整项设置时拒绝：补成空的再覆盖，会把现有模板的过滤条件、账户映射清掉。
-function normalizeImportedTemplate(raw) {
+//   版本 1（v3.2.33）还没有调拨策略表：allocationStrategies 为 null，由调用方决定沿用现有的还是留空。
+function normalizeImportedTemplate(raw, { version }) {
   if (!isPlainObject(raw)) fail('模板内容不完整');
   const missing = [
     ['映射关系', Array.isArray(raw.mappings) && FIELDS.every((field) => raw.mappings.some((mapping) => isPlainObject(mapping) && mapping.field === field.key))],
     ['特征值', Array.isArray(raw.featureFilters)],
     ['账户映射', Array.isArray(raw.accountMappings)],
+    ['调拨策略表', version < 2 || Array.isArray(raw.allocationStrategies)],
     ['过滤账单', isPlainObject(raw.rowFilter) && Array.isArray(raw.rowFilter.rules)],
     ['日期格式', DATE_FORMATS.includes(raw.dateFormat)]
   ].filter(([, complete]) => !complete).map(([label]) => `「${label}」`);
-  if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板文件】`);
+  if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板配置】`);
+  if (version < 2 && raw.allocationStrategies !== undefined) fail('「调拨策略表」与文件的版本对不上，请重新【导出模板配置】');
   assertIntactText(raw);
   const headers = normalizeHeaders(raw.headers);
   const template = {
@@ -256,13 +312,16 @@ function normalizeImportedTemplate(raw) {
     rowFilter: normalizeRowFilter(raw.rowFilter),
     dateFormat: normalizeDateFormat(raw.dateFormat),
     mappings: normalizeMappings(raw.mappings),
-    accountMappings: normalizeAccountMappings(raw.accountMappings)
+    accountMappings: normalizeAccountMappings(raw.accountMappings),
+    allocationStrategies: version < 2 ? null : normalizeAllocationStrategies(raw.allocationStrategies)
   };
   // 导出的都是规整过的设置，再规整一遍应当原样不变。有变化说明文件被改过，规整时悄悄补空或丢掉了一条：比如少了特征长度，
   //   「12 001234」里要取的账号 001234 会变成 12（release/v3.2.33 审查第 3 轮）。
-  const altered = [['模板名称', 'name'], ['表头', 'headers'], ['映射关系', 'mappings'], ['特征值', 'featureFilters'], ['过滤账单', 'rowFilter'], ['账户映射', 'accountMappings']]
-    .filter(([, key]) => !isDeepStrictEqual(raw[key], template[key])).map(([label]) => `「${label}」`);
-  if (altered.length) fail(`${altered.join('')}的内容不完整或被改过，请重新【导出模板文件】`);
+  const altered = [
+    ['模板名称', 'name'], ['表头', 'headers'], ['映射关系', 'mappings'], ['特征值', 'featureFilters'], ['过滤账单', 'rowFilter'], ['账户映射', 'accountMappings'],
+    ...(version < 2 ? [] : [['调拨策略表', 'allocationStrategies']])
+  ].filter(([, key]) => !isDeepStrictEqual(raw[key], template[key])).map(([label]) => `「${label}」`);
+  if (altered.length) fail(`${altered.join('')}的内容不完整或被改过，请重新【导出模板配置】`);
   return template;
 }
 
@@ -283,9 +342,11 @@ module.exports = {
   compactAccount,
   headersIdentity,
   normalizeAccountMappings,
+  normalizeAllocationStrategies,
   normalizeFeatureFilters,
   normalizeHeaders,
   normalizeImportedTemplate,
   normalizeTemplateName,
+  strategyLookupOf,
   validateTemplateSettings
 };

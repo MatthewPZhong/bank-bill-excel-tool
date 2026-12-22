@@ -14,7 +14,7 @@ const { resolveCurrencyValue } = require('../file-service/normalizers');
 const { readRowsWithMetadata } = require('../file-service/readers');
 const { collectRowFilterRuleFields, compileRowFilterRules, matchesRowFilterRules } = require('../file-service/row-filter-rules');
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS } = require('../xlsx/excel-text');
-const { FIELDS, FIELD_BY_KEY, KIND, MODE } = require('./definitions');
+const { FIELDS, FIELD_BY_KEY, FIELD_INDEX, KIND, MODE, MODE_LABELS } = require('./definitions');
 const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText } = require('./header-layout');
 const { compactAccount, validateTemplateSettings } = require('./mappings');
 const { resolveSourceCell } = require('./source-cell');
@@ -62,7 +62,11 @@ const AMOUNT_PROBLEM_TEXT = Object.freeze({
 
 function buildAllocationRows({ filePath, template, currencyMappings = [], readGuard }) {
   const knownCurrencies = currencyCodesOf(currencyMappings);
-  const { settings, activeFeatureFilters } = validateTemplateSettings(template, { currencyCodes: knownCurrencies });
+  const { settings, activeFeatureFilters, strategyLookup } = validateTemplateSettings(template, { currencyCodes: knownCurrencies });
+  if (strategyLookup && !strategyLookup.accounts.size) {
+    throw new FileValidationError('FILE_READ', `模板的「${FIELD_BY_KEY.get(strategyLookup.target.field).label}」选择了「${MODE_LABELS.strategy}」，`
+      + '但调拨策略表还没有内容，请先在【模板管理】→【调拨策略表】里填写');
+  }
   const isCsv = path.extname(filePath).toLowerCase() === '.csv';
   // 工作表的全部行（含表头之前的）与表头行号：核对有没有另一段表头、csv 有没有多出来的列。
   let sheetRows = [];
@@ -228,19 +232,34 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
           return [mapping.value];
       }
     };
-    return FIELDS.map((field, index) => {
+    const assertWritable = (field, value) => {
+      if (value.length > EXCEL_CELL_TEXT_MAX_UTF16_UNITS || !isWorksheetWritableText(value)) {
+        addProblem(rowNumber, field.label, '文字过长或含有 Excel 存不了的字符');
+      }
+    };
+    const values = FIELDS.map((field, index) => {
       const mapping = settings.mappings[index];
-      if (mapping.mode === MODE.NONE) return '';
+      if (mapping.mode === MODE.NONE || mapping.mode === MODE.STRATEGY) return '';
       const problemsBefore = problemCount;
       const parts = partsOf(mapping, field);
       if (problemCount > problemsBefore) return '';
       const value = resolveFieldValue(field, mapping, parts, rowNumber);
       if (value === '' && field.required && problemCount === problemsBefore) notices.add('blank', field.label, rowNumber);
-      if (value.length > EXCEL_CELL_TEXT_MAX_UTF16_UNITS || !isWorksheetWritableText(value)) {
-        addProblem(rowNumber, field.label, '文字过长或含有 Excel 存不了的字符');
-      }
+      assertWritable(field, value);
       return value;
     });
+    // 用对方账户最终写出的号（账户映射换算之后）查，查到的原样写出，不再换算。
+    if (strategyLookup) {
+      const { source, target, accounts } = strategyLookup;
+      const field = FIELD_BY_KEY.get(target.field);
+      const known = values[FIELD_INDEX.get(source.field)];
+      const account = accounts.get(compactAccount(known)) || '';
+      if (!known) notices.add('blank', field.label, rowNumber);
+      else if (!account) notices.add('strategy-missing', field.label, rowNumber, known);
+      assertWritable(field, account);
+      values[FIELD_INDEX.get(target.field)] = account;
+    }
+    return values;
   };
 
   function resolveFieldValue(field, mapping, allParts, rowNumber) {

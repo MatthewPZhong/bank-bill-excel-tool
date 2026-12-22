@@ -1,7 +1,7 @@
 'use strict';
 
 // 线下调拨单制作：模板、导入账单（预检 → 提交）、导出本次调拨单、数据管理。
-//   口径见 changes/v3.2.33/feat/offline-allocation/spec.md。预检结果放在内存里并记下当时的修订号，提交时带回；
+//   口径见 changes/v3.2.33/feat/offline-allocation/spec.md 与 changes/v3.2.34/feat/offline-allocation-strategy/spec.md（调拨策略表）。预检结果放在内存里并记下当时的修订号，提交时带回；
 //   期间数据变过就整体拒绝，不做部分写入。活动日志只写文件数与行数，不写账号、金额与单元格内容。
 
 const crypto = require('node:crypto');
@@ -13,8 +13,8 @@ const {
   FIELDS, MODE, MODULE_NAME, OUTPUT_HEADERS, TEMPLATE_FILE_TYPE, TEMPLATE_FILE_VERSION, TEMPLATE_NAME_MAX_LENGTH, defaultMappings
 } = require('../../backend/offline-allocation/definitions');
 const {
-  collectStaleReferences, headersIdentity, normalizeAccountMappings, normalizeFeatureFilters, normalizeHeaders,
-  normalizeImportedTemplate, normalizeTemplateName, validateTemplateSettings
+  collectStaleReferences, headersIdentity, normalizeAccountMappings, normalizeAllocationStrategies, normalizeFeatureFilters, normalizeHeaders,
+  normalizeImportedTemplate, normalizeTemplateName, strategyLookupOf, validateTemplateSettings
 } = require('../../backend/offline-allocation/mappings');
 const { buildAllocationRows } = require('../../backend/offline-allocation/row-builder');
 const { PREVIEW_MAX_ROWS, readSourcePreview } = require('../../backend/offline-allocation/source-preview');
@@ -28,7 +28,7 @@ const PENDING_TTL_MS = 30 * 60 * 1000;
 const MAX_FILES = 100;
 const MAX_ROWS = 100000;
 const MAX_DETAIL_LINES = 50;
-// 模板文件（JSON）的大小上限，导出与导入用同一个：超过的不导出，免得导出来的文件自己导不回去。
+// 模板配置（JSON 文件）的大小上限，导出与导入用同一个：超过的不导出，免得导出来的文件自己导不回去。
 const MAX_TEMPLATE_FILE_BYTES = 50 * 1024 * 1024;
 const OUTPUT_NAME = '线下调拨单';
 const SECTION = Object.freeze({ ROWS: 'rows', FILES: 'files' });
@@ -61,6 +61,7 @@ const NOTICE_TEXT = Object.freeze({
   'currency-unknown': (label) => `${quote(label)}认不出币种，保留账单原文`,
   'account-format': (label) => `${quote(label)}是数值，账单里显示的账号可能带前导零或分段，请核对`,
   'account-unmapped': (label) => `${quote(label)}不在账户映射里，保留账单原值`,
+  'strategy-missing': (label) => `${quote(label)}在调拨策略表里查不到对应的账户，留空（补齐策略表后请重新导入账单）`,
   'feature-missing': (label) => `${quote(label)}按特征值没有筛出内容，留空`,
   'blank-formula': (label) => `账单列${quote(label)}的公式没有计算结果，按空白处理`,
   'blank-formula-row': () => '整行只有没有计算结果的公式，没有生成',
@@ -265,7 +266,7 @@ function createOfflineAllocationService({
       const { templateIds } = store.saveTemplates({
         templates: [{
           name: templateName, headers: pending.headers, headersKey: pending.headersKey, featureFilters: [],
-          rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto', mappings: defaultMappings(), accountMappings: []
+          rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto', mappings: defaultMappings(), accountMappings: [], allocationStrategies: []
         }],
         updatedAt: localDateTime(now())
       });
@@ -336,7 +337,8 @@ function createOfflineAllocationService({
 
   const saveMappings = ({ templateId, mappings, rowFilter, dateFormat } = {}) => updateTemplate('保存映射', templateId, (template) => (
     validateTemplateSettings({
-      headers: template.headers, featureFilters: template.featureFilters, mappings: requireList(mappings), rowFilter, dateFormat
+      headers: template.headers, featureFilters: template.featureFilters, allocationStrategies: template.allocationStrategies,
+      mappings: requireList(mappings), rowFilter, dateFormat
     }, { currencyCodes: currencyCodesOf(loadCurrencyMappings()) }).settings
   ));
 
@@ -355,29 +357,35 @@ function createOfflineAllocationService({
     { accountMappings: normalizeAccountMappings(requireList(accountMappings)) }
   ));
 
-  // ---------- 模板文件 ----------
+  // 已保存的映射正在用策略表时，按它的查法核对；还没用到时留到保存映射、导入账单时核对。
+  const saveAllocationStrategies = ({ templateId, allocationStrategies } = {}) => updateTemplate('保存调拨策略表', templateId, (template) => (
+    { allocationStrategies: normalizeAllocationStrategies(requireList(allocationStrategies), { lookup: strategyLookupOf(template.mappings) }) }
+  ));
+
+  // ---------- 模板配置（在电脑之间搬模板的 JSON 文件） ----------
 
   function resolveTemplateFileExport() {
     const { templateCount } = store.getOverview();
     return templateCount
-      ? { status: 'success', defaultFileName: `线下调拨单模板_${dateStamp(now())}.json` }
+      ? { status: 'success', defaultFileName: `线下调拨单模板配置_${dateStamp(now())}.json` }
       : failed('还没有模板，请先【导入模板】');
   }
 
   async function exportTemplateFile({ targetPath } = {}) {
     const allocationTemplates = store.listTemplates().map((template) => ({
       name: template.name, headers: template.headers, mappings: template.mappings, featureFilters: template.featureFilters,
-      rowFilter: template.rowFilter, dateFormat: template.dateFormat, accountMappings: template.accountMappings
+      rowFilter: template.rowFilter, dateFormat: template.dateFormat, accountMappings: template.accountMappings,
+      allocationStrategies: template.allocationStrategies
     }));
     // 键名不用 templates：网银账单的【导入模板文件】认的是 templates，选错文件时不会被它当成网银模板导进去。
     const content = { type: TEMPLATE_FILE_TYPE, version: TEMPLATE_FILE_VERSION, allocationTemplates };
     const bytes = Buffer.from(`${JSON.stringify(content, null, 2)}\n`, 'utf8');
     if (bytes.length > maxTemplateFileBytes) {
-      return failed(`模板文件会超过 ${Math.round(maxTemplateFileBytes / 1024 / 1024)} MB，导入时读不进来，没有导出。请先删掉用不到的模板或账户映射`);
+      return failed(`模板配置会超过 ${Math.round(maxTemplateFileBytes / 1024 / 1024)} MB，导入时读不进来，没有导出。请先删掉用不到的模板、账户映射或调拨策略表`);
     }
     const written = await saveTo(targetPath, bytes);
     if (written.status !== 'success') return written;
-    log({ level: 'info', message: `${MODULE_NAME}：导出模板文件`, details: [`模板数：${allocationTemplates.length}`] });
+    log({ level: 'info', message: `${MODULE_NAME}：导出模板配置`, details: [`模板数：${allocationTemplates.length}`] });
     return { ...written, templateCount: allocationTemplates.length };
   }
 
@@ -387,27 +395,27 @@ function createOfflineAllocationService({
       // 遇到不是 UTF-8 的字节就报错，不替换成 � 继续读：账号坏掉一位也看不出来。开头的 BOM 会自动去掉。
       text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (_error) {
-      throw new FileValidationError('FILE_READ', '模板文件的编码不是 UTF-8，或者内容已经损坏，请重新【导出模板文件】');
+      throw new FileValidationError('FILE_READ', '模板配置的编码不是 UTF-8，或者内容已经损坏，请重新【导出模板配置】');
     }
     let content;
     try {
       content = JSON.parse(text);
     } catch (_error) {
-      throw new FileValidationError('FILE_READ', '这不是模板文件，请选择本模块【导出模板文件】得到的 .json 文件');
+      throw new FileValidationError('FILE_READ', '这不是模板配置，请选择本模块【导出模板配置】得到的 .json 文件');
     }
     if (!content || content.type !== TEMPLATE_FILE_TYPE || !Array.isArray(content.allocationTemplates)) {
       const isStatementBundle = content && (content.bundleVersion !== undefined || Array.isArray(content.templates));
       throw new FileValidationError('FILE_READ', isStatementBundle
         ? '这是「网银账单生成」的模板文件，不能导入到线下调拨单制作'
-        : '这不是线下调拨单制作的模板文件，请选择本模块【导出模板文件】得到的文件');
+        : '这不是线下调拨单制作的模板配置，请选择本模块【导出模板配置】得到的文件');
     }
     if (!Number.isInteger(content.version) || content.version > TEMPLATE_FILE_VERSION) {
-      throw new FileValidationError('FILE_READ', '模板文件来自更新版本的软件，请升级后再导入');
+      throw new FileValidationError('FILE_READ', '模板配置来自更新版本的软件，请升级后再导入');
     }
-    if (!content.allocationTemplates.length) throw new FileValidationError('FILE_READ', '模板文件里没有模板');
+    if (!content.allocationTemplates.length) throw new FileValidationError('FILE_READ', '模板配置里没有模板');
     return content.allocationTemplates.map((raw, index) => {
       try {
-        return normalizeImportedTemplate(raw);
+        return normalizeImportedTemplate(raw, { version: content.version });
       } catch (error) {
         if (!(error instanceof FileValidationError)) throw error;
         throw new FileValidationError('FILE_READ', `第 ${index + 1} 个模板${raw && raw.name ? quote(raw.name) : ''}：${error.message}`);
@@ -424,29 +432,38 @@ function createOfflineAllocationService({
       const seen = [...existing.filter((item) => !replaced.includes(item))];
       templates.forEach((template) => {
         if (templates.filter((item) => nameOf(item) === nameOf(template)).length > 1) {
-          throw new FileValidationError('FILE_READ', `模板文件里有重名的模板：${template.name}`);
+          throw new FileValidationError('FILE_READ', `模板配置里有重名的模板：${template.name}`);
         }
         const owner = seen.find((item) => item.headersKey === template.headersKey);
         if (owner) throw new FileValidationError('FILE_READ', `模板${quote(template.name)}的表头与模板${quote(owner.name)}完全相同，导入账单时分不开`);
         seen.push(template);
       });
+      // 版本 1 的文件没有调拨策略表：覆盖同名模板时沿用现有的，不清空。
+      const strategyKeptNames = [];
+      const completed = templates.map((template) => {
+        if (template.allocationStrategies) return template;
+        const current = replaced.find((item) => nameOf(item) === nameOf(template));
+        if (current && current.allocationStrategies.length) strategyKeptNames.push(current.name);
+        return { ...template, allocationStrategies: current ? current.allocationStrategies : [] };
+      });
       return {
         status: 'success',
-        importToken: pendingTemplate.put({ kind: 'file', templates, replaceIds: replaced.map((item) => item.id), revision: store.getRevision() }),
+        importToken: pendingTemplate.put({ kind: 'file', templates: completed, replaceIds: replaced.map((item) => item.id), revision: store.getRevision() }),
         templateCount: templates.length,
         addedNames: templates.filter((template) => !replaced.some((item) => nameOf(item) === nameOf(template))).map((template) => template.name),
-        replacedNames: replaced.map((template) => template.name)
+        replacedNames: replaced.map((template) => template.name),
+        strategyKeptNames
       };
     } catch (error) {
-      if (error && error.code === FILE_TOO_LARGE_CODE) return failed(`模板文件过大：${errorText(error)}`);
-      return toFailure(error, '读取模板文件');
+      if (error && error.code === FILE_TOO_LARGE_CODE) return failed(`模板配置过大：${errorText(error)}`);
+      return toFailure(error, '读取模板配置');
     }
   }
 
   function commitTemplateFileImport({ importToken } = {}) {
     const pending = pendingTemplate.take(importToken);
     if (!pending || pending.kind !== 'file') return failed(EXPIRED_MESSAGE, [], 'expired');
-    return templateWrite('导入模板文件', () => {
+    return templateWrite('导入模板配置', () => {
       store.saveTemplates({
         templates: pending.templates, replaceIds: pending.replaceIds, updatedAt: localDateTime(now()), expectedRevision: pending.revision
       });
@@ -770,6 +787,7 @@ function createOfflineAllocationService({
     resolveSourceFileSave,
     resolveTemplateFileExport,
     saveAccountMappings,
+    saveAllocationStrategies,
     saveFeatureFilters,
     saveMappings,
     saveSourceFile

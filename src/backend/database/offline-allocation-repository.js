@@ -108,7 +108,11 @@ function templateFromRow(db, row) {
     accountMappings: db.prepare(`
       SELECT bill_account AS billAccount, office_account AS officeAccount
       FROM offline_allocation_account_mappings WHERE template_id = ? ORDER BY ordinal
-    `).all(row.id).map((mapping) => ({ ...mapping }))
+    `).all(row.id).map((mapping) => ({ ...mapping })),
+    allocationStrategies: db.prepare(`
+      SELECT payer_account AS payerAccount, payee_account AS payeeAccount
+      FROM offline_allocation_strategies WHERE template_id = ? ORDER BY ordinal
+    `).all(row.id).map((strategy) => ({ ...strategy }))
   };
 }
 
@@ -135,6 +139,12 @@ function writeAccountMappings(db, templateId, accountMappings) {
   accountMappings.forEach((mapping, index) => insert.run(templateId, index + 1, mapping.billAccount, mapping.officeAccount));
 }
 
+function writeAllocationStrategies(db, templateId, allocationStrategies) {
+  db.prepare('DELETE FROM offline_allocation_strategies WHERE template_id = ?').run(templateId);
+  const insert = db.prepare('INSERT INTO offline_allocation_strategies (template_id, ordinal, payer_account, payee_account) VALUES (?, ?, ?, ?)');
+  allocationStrategies.forEach((strategy, index) => insert.run(templateId, index + 1, strategy.payerAccount, strategy.payeeAccount));
+}
+
 function insertTemplate(db, template, updatedAt) {
   const templateId = Number(db.prepare(`
     INSERT INTO offline_allocation_templates (name, headers_json, headers_key, feature_filters_json, row_filter_json, date_format, updated_at)
@@ -145,16 +155,18 @@ function insertTemplate(db, template, updatedAt) {
   ).lastInsertRowid);
   writeMappings(db, templateId, template.mappings);
   writeAccountMappings(db, templateId, template.accountMappings);
+  writeAllocationStrategies(db, templateId, template.allocationStrategies);
   return templateId;
 }
 
 function removeTemplate(db, templateId) {
   db.prepare('DELETE FROM offline_allocation_mappings WHERE template_id = ?').run(templateId);
   db.prepare('DELETE FROM offline_allocation_account_mappings WHERE template_id = ?').run(templateId);
+  db.prepare('DELETE FROM offline_allocation_strategies WHERE template_id = ?').run(templateId);
   return Number(db.prepare('DELETE FROM offline_allocation_templates WHERE id = ?').run(templateId).changes);
 }
 
-// 新增模板；replaceIds 里的旧模板（模板文件里的同名模板）在同一事务内先删掉。
+// 新增模板；replaceIds 里的旧模板（模板配置里的同名模板）在同一事务内先删掉。
 function saveTemplates(db, { templates, replaceIds = [], updatedAt, expectedRevision }) {
   return writeTransaction(db, expectedRevision, () => {
     replaceIds.forEach((templateId) => removeTemplate(db, templateId));
@@ -184,6 +196,7 @@ function updateTemplate(db, { templateId, changes, updatedAt, expectedRevision }
     if (!Number(updated.changes)) throw new OfflineAllocationStateChangedError(expectedRevision, getRevision(db));
     if (changes.mappings !== undefined) writeMappings(db, templateId, changes.mappings);
     if (changes.accountMappings !== undefined) writeAccountMappings(db, templateId, changes.accountMappings);
+    if (changes.allocationStrategies !== undefined) writeAllocationStrategies(db, templateId, changes.allocationStrategies);
     return {};
   });
 }

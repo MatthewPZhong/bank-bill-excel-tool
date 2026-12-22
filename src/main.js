@@ -7146,18 +7146,21 @@ function registerOfflineAllocationHandlers() {
   supportIpcHandle('offlineAllocation:template:save-account-mappings', '保存线下调拨单账户映射', (_event, payload) => (
     service().saveAccountMappings(payload || {})
   ));
+  supportIpcHandle('offlineAllocation:template:save-strategies', '保存线下调拨单调拨策略表', (_event, payload) => (
+    service().saveAllocationStrategies(payload || {})
+  ));
   ipcMain.handle('offlineAllocation:template-file:prepare-import', async () => {
     const choice = await showImportOpenDialog('offline-allocation-template-file', {
-      title: '导入模板文件', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }]
+      title: '导入模板配置', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }]
     });
     const filePath = !choice.canceled && Array.isArray(choice.filePaths) ? choice.filePaths[0] : '';
     return filePath ? service().prepareTemplateFileImport({ filePath }) : { status: 'cancelled' };
   });
-  supportIpcHandle('offlineAllocation:template-file:commit-import', '导入线下调拨单模板文件', (_event, payload) => (
+  supportIpcHandle('offlineAllocation:template-file:commit-import', '导入线下调拨单模板配置', (_event, payload) => (
     service().commitTemplateFileImport(payload || {})
   ));
-  supportIpcHandle('offlineAllocation:template-file:export', '导出线下调拨单模板文件', () => saveOfflineAllocationFile({
-    title: '导出模板文件', target: service().resolveTemplateFileExport(), extension: 'json',
+  supportIpcHandle('offlineAllocation:template-file:export', '导出线下调拨单模板配置', () => saveOfflineAllocationFile({
+    title: '导出模板配置', target: service().resolveTemplateFileExport(), extension: 'json',
     save: (targetPath) => service().exportTemplateFile({ targetPath })
   }));
 
