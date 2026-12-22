@@ -93,79 +93,19 @@
       return current.map((field) => ({ field, stale: false })).concat(stale.map((field) => ({ field, stale: true })));
     }
 
-    // 标题右侧「Tips」悬停说明：放在 .dialog-title 内，图案按标题字号取 1em 宽、0.5em 高。
-    // v3.2.19：inline 用于正文标签（如「候补字段取值」）右侧，图案按正文字号放大，气泡同样式。
-    // v3.2.28：floating 用于可滚动表格里的标签（映射关系管理的勾选行）：只输出图案，说明放在 data-floating-tips，
-    //   悬停时由 bindFloatingTips 挂到弹窗遮罩层上显示（原位气泡会被滚动容器裁掉，并撑大滚动区域）。
-    function titleTipsHtml(text, { hidden = false, inline = false, floating = false } = {}) {
-      return `<span class="title-tips${inline ? ' title-tips-inline' : ''}"${hidden ? ' hidden' : ''}`
-        + `${floating ? ` data-floating-tips="${escapeHtml(text)}"` : ''}>`
-        + '<svg class="title-tips-mark" viewBox="0 0 40 20" aria-hidden="true" focusable="false">'
-        + '<text x="20" y="15.5" text-anchor="middle" textLength="36" lengthAdjust="spacingAndGlyphs">Tips</text></svg>'
-        + `${floating ? '' : `<span class="title-tips-bubble" role="tooltip">${escapeHtml(text)}</span>`}</span>`;
+    // 「Tips」悬停说明的图案与浮动气泡见 src/renderer/tips.js；这里只补上弹窗关闭时收起。
+    function titleTipsHtml(text, options) {
+      return window.__rendererTips.titleTipsHtml(text, options);
     }
 
-    // v3.2.28（spec §4.1）：浮动 Tips。悬停 root 内带 data-floating-tips 的图案时，把说明挂到 overlay 上（position: fixed），
-    //   放在图案下方，下方放不下就放到上方，左右不出视口。离开图案、按下鼠标、滚轮、滚动、按键、窗口变化或弹窗关闭时收起
-    //   （子窗口打开后父层不再收到 mouseleave，靠按下鼠标 / 按键收起）。点标签里的图案不勾选，也就不会打开子窗口。
-    function bindFloatingTips({ overlay, root, scroller = null }) {
-      const MARGIN = 12;
-      const GAP = 8;
-      let active = null;
-      let bubble = null;
-      function hide() {
-        active = null;
-        bubble?.remove();
-        bubble = null;
-      }
-      function show(tips) {
-        hide();
-        active = tips;
-        bubble = document.createElement('div');
-        bubble.className = 'title-tips-bubble title-tips-floating';
-        bubble.setAttribute('role', 'tooltip');
-        bubble.textContent = tips.dataset.floatingTips || '';
-        bubble.style.visibility = 'hidden';
-        overlay.appendChild(bubble);
-        const markRect = (tips.querySelector('.title-tips-mark') || tips).getBoundingClientRect();
-        const width = bubble.offsetWidth;
-        const height = bubble.offsetHeight;
-        const left = Math.min(Math.max(MARGIN, markRect.left), Math.max(MARGIN, window.innerWidth - width - MARGIN));
-        const below = markRect.bottom + GAP;
-        const top = below + height > window.innerHeight - MARGIN
-          ? Math.max(MARGIN, markRect.top - GAP - height)
-          : below;
-        bubble.style.left = `${left}px`;
-        bubble.style.top = `${top}px`;
-        bubble.style.visibility = '';
-      }
-      root.addEventListener('mouseover', (event) => {
-        const tips = event.target.closest?.('.title-tips[data-floating-tips]');
-        if (tips && tips !== active && root.contains(tips)) show(tips);
-      });
-      root.addEventListener('mouseout', (event) => {
-        if (!active || !active.contains(event.target)) return;
-        if (event.relatedTarget && active.contains(event.relatedTarget)) return;
-        hide();
-      });
-      root.addEventListener('click', (event) => {
-        if (event.target.closest?.('label .title-tips')) event.preventDefault();
-      });
-      overlay.addEventListener('pointerdown', hide, true);
-      overlay.addEventListener('wheel', hide, { capture: true, passive: true });
-      if (scroller) scroller.addEventListener('scroll', hide, { passive: true });
-      registerModal(overlay, {
-        onMount: () => {
-          document.addEventListener('keydown', hide, true);
-          window.addEventListener('resize', hide);
-        },
-        onDispose: () => {
-          document.removeEventListener('keydown', hide, true);
-          window.removeEventListener('resize', hide);
-          hide();
-        }
-      });
-      return { hide };
+    function labelTipsHtml(text) {
+      return window.__rendererTips.labelTipsHtml(text);
+    }
+
+    function bindFloatingTips(options) {
+      const tips = window.__rendererTips.bindFloatingTips(options);
+      registerModal(options.overlay, { onDispose: tips.hide });
+      return tips;
     }
 
 
@@ -1136,7 +1076,7 @@
         <div class="manual-balance-view manual-balance-confirm-view" data-view="confirm" hidden>
           <div class="balance-gap-body manual-balance-confirm-body">
             <p class="manual-balance-confirm-summary" data-role="confirm-summary"></p>
-            <p class="notice-box">余额按人工补录的原值保存（不含余额附加值）。标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
+            <p class="notice-box">标为「需手工录入」的账号请补全上一账单日日期与余额；从文件提取的余额也可修改。</p>
             <div class="table-wrapper manual-balance-confirm-table-wrap">
               <table class="data-table manual-balance-confirm-table">
                 <thead>
@@ -1145,7 +1085,7 @@
                     <th>币种</th>
                     <th>当前账单日期</th>
                     <th>上一账单日日期</th>
-                    <th>上一账单日余额</th>
+                    <th>上一账单日余额${labelTipsHtml('余额按人工补录的原值保存（不含余额附加值）。')}</th>
                     <th>来源</th>
                   </tr>
                 </thead>
@@ -1164,6 +1104,7 @@
       const titleEl = dialog.querySelector('.dialog-title');
       const manualView = dialog.querySelector('[data-view="manual"]');
       const confirmView = dialog.querySelector('[data-view="confirm"]');
+      if (confirmView) bindFloatingTips({ overlay, root: confirmView, scroller: confirmView.querySelector('.table-wrapper') });
       const dateInput = dialog.querySelector('.manual-balance-date-input');
       const amountInput = dialog.querySelector('.manual-balance-amount-input');
       // 核对弹窗：不缺日期时预填已有种子的日期与金额；种子日期与首日之间缺日期时预填首日前一天、金额留空（v3.2.17 D3）。
@@ -4391,7 +4332,7 @@
         : '<span class="template-header-update-none">无</span>';
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">字段变更</div>
+          <div class="dialog-title">字段变更${titleTipsHtml('更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。')}</div>
           <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
         </div>
         <div class="template-header-update-body">
@@ -4413,7 +4354,6 @@
             <span class="template-header-update-label">受影响的映射（${affected.length}）</span>
             <div class="template-header-update-affected">${affectedHtml}</div>
           </div>
-          <div class="template-header-update-note notice-box">更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。</div>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="submit"${identical ? ' disabled' : ''}>更新模板</button>
@@ -7727,7 +7667,7 @@
         </div>
         <div class="dialog-body scenario-config-body">
           <div class="scenario-config-row scenario-config-row-multi">
-            <span class="scenario-config-label">${escapeHtml(label)} <span class="scenario-config-tooltip" title="${escapeHtml(tooltip)}">ⓘ</span></span>
+            <span class="scenario-config-label">${escapeHtml(label)}${tooltip ? labelTipsHtml(tooltip) : ''}</span>
             <div class="scenario-config-multi-wrap">
               <div class="scenario-config-multi-rows" data-multi="rowFilterRules"></div>
               <button class="text-action small" type="button" data-action="add-rule">${escapeHtml(addLabel)}</button>
@@ -7737,9 +7677,8 @@
           <div class="single-date-filter-row">
             <label class="single-date-filter-label">
               <input type="checkbox" data-role="single-date-filter"${singleDateFilter.checked ? ' checked' : ''}>
-              <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}</span>
+              <span>${escapeHtml(SINGLE_DATE_FILTER_LABEL)}${labelTipsHtml(SINGLE_DATE_FILTER_HINT)}</span>
             </label>
-            <div class="single-date-filter-hint notice-box">${escapeHtml(SINGLE_DATE_FILTER_HINT)}</div>
           </div>` : ''}
         </div>
         <div class="dialog-actions right">
@@ -7747,6 +7686,8 @@
           <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       const container = dialog.querySelector('[data-multi="rowFilterRules"]');
 
@@ -7890,22 +7831,20 @@
         </div>
         <div class="dialog-body scenario-config-body">
           <div class="scenario-config-row date-format-config-row">
-            <label class="scenario-config-label date-format-label" for="date-format-select">日期顺序</label>
+            <label class="scenario-config-label date-format-label" for="date-format-select">日期顺序${labelTipsHtml(TEMPLATE_DATE_FORMAT_HINTS.join('\n'))}</label>
             <select class="mapping-select date-format-select" id="date-format-select" data-role="date-format-select">
               ${TEMPLATE_DATE_FORMAT_OPTIONS.map((option) => (
                 `<option value="${escapeHtml(option.value)}"${option.value === selected ? ' selected' : ''}>${escapeHtml(option.label)}</option>`
               )).join('')}
             </select>
           </div>
-          <ul class="date-format-hint notice-box" data-role="date-format-hint">
-            ${TEMPLATE_DATE_FORMAT_HINTS.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
-          </ul>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="save">保存</button>
           <button class="secondary-btn small" type="button" data-action="cancel">取消</button>
         </div>
       `;
+      bindFloatingTips({ overlay, root: dialog });
       const select = dialog.querySelector('[data-role="date-format-select"]');
       dialog.querySelector('[data-action="save"]').addEventListener('click', () => onDone(select.value));
       dialog.querySelector('[data-action="cancel"]').addEventListener('click', () => onCancel());
@@ -7935,10 +7874,8 @@
       + '配不上的账单不参与生成，并在错误报告中列出。本表币种列为空时自动取本 Sheet 其他账单的币种。'
       + '【导出明细】时，回填后的原始账单另存为「原文件名_回填.xlsx」。';
     const CROSS_SHEET_BACKFILL_CONDITION_TOOLTIP = `同一规则内的条件需全部满足；满足任一规则的账单需要从来源 Sheet 回填。${ROW_FILTER_FIELD_COMPARE_HINT}`;
-    const CROSS_SHEET_BACKFILL_MATCH_HINTS = {
-      amount: '两边识别出金额后比较，如「Trade - $65.45」与 65.45',
-      exact: '两边单元格去掉首尾空格后完全相同'
-    };
+    const CROSS_SHEET_BACKFILL_MATCH_TIPS = '按金额：两边识别出金额后比较，如「Trade - $65.45」与 65.45\n按原值：两边单元格去掉首尾空格后完全相同';
+    const CROSS_SHEET_BACKFILL_DATE_ORDER_TIPS = '只影响来源 Sheet 中文本形式的日期；Excel 日期单元格不受影响';
 
     function createBlankCrossSheetBackfillField() {
       return { targetField: '', sourceField: '' };
@@ -8034,11 +7971,10 @@
             <button class="secondary-btn small" type="button" data-action="edit-conditions">条件设置</button>
           </div>
           <div class="scenario-config-row">
-            <span class="scenario-config-label">配对方式</span>
+            <span class="scenario-config-label">配对方式${labelTipsHtml(CROSS_SHEET_BACKFILL_MATCH_TIPS)}</span>
             <select class="scenario-config-input scenario-config-input-narrow" data-field="matchMode">
               ${CROSS_SHEET_BACKFILL_MATCH_MODES.map((item) => `<option value="${item.value}">${escapeHtml(item.label)}</option>`).join('')}
             </select>
-            <span class="cross-sheet-backfill-hint" data-role="match-hint"></span>
           </div>
           <div class="scenario-config-row">
             <span class="scenario-config-label">本表配对字段</span>
@@ -8049,11 +7985,10 @@
             <input class="scenario-config-input" type="text" data-field="sourceMatchField" placeholder="来源 Sheet 的表头名，如 Credit Amount">
           </div>
           <div class="scenario-config-row">
-            <span class="scenario-config-label">来源日期格式</span>
+            <span class="scenario-config-label">来源日期格式${labelTipsHtml(CROSS_SHEET_BACKFILL_DATE_ORDER_TIPS)}</span>
             <select class="scenario-config-input scenario-config-input-narrow cross-sheet-backfill-date-order" data-field="sourceDateOrder">
               ${CROSS_SHEET_BACKFILL_DATE_ORDERS.map((item) => `<option value="${item.value}">${escapeHtml(item.label)}</option>`).join('')}
             </select>
-            <span class="cross-sheet-backfill-hint">只影响来源 Sheet 中文本形式的日期；Excel 日期单元格不受影响</span>
           </div>
           <div class="scenario-config-row scenario-config-row-multi">
             <span class="scenario-config-label">回填字段</span>
@@ -8075,8 +8010,8 @@
       const sourceMatchInput = dialog.querySelector('[data-field="sourceMatchField"]');
       const dateOrderSelect = dialog.querySelector('[data-field="sourceDateOrder"]');
       const summary = dialog.querySelector('[data-role="condition-summary"]');
-      const matchHint = dialog.querySelector('[data-role="match-hint"]');
       const fieldsContainer = dialog.querySelector('[data-role="backfill-fields"]');
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       function renderFieldOptions(selected) {
         const options = ['<option value="">（请选择）</option>']
@@ -8101,10 +8036,6 @@
         summary.classList.toggle('is-empty', !text);
       }
 
-      function renderMatchHint() {
-        matchHint.textContent = CROSS_SHEET_BACKFILL_MATCH_HINTS[draft.matchMode] || '';
-      }
-
       function renderFields() {
         fieldsContainer.innerHTML = draft.backfillFields.map((item, index) => `
           <div class="scenario-config-multi-row" data-index="${index}">
@@ -8127,7 +8058,6 @@
       sourceMatchInput.addEventListener('input', () => { draft.sourceMatchField = sourceMatchInput.value; });
       matchModeSelect.addEventListener('change', () => {
         draft.matchMode = matchModeSelect.value;
-        renderMatchHint();
       });
       matchFieldSelect.addEventListener('change', () => {
         draft.matchField = matchFieldSelect.value;
@@ -8196,7 +8126,6 @@
       dialog.querySelector('.icon-close').addEventListener('click', () => onCancel());
 
       renderSummary();
-      renderMatchHint();
       renderFields();
       overlay.appendChild(dialog);
       return overlay;
@@ -9695,9 +9624,9 @@
             <thead>
               <tr>
                 <th>网银账单账户号</th>
-                <th>币种 <span class="currency-tooltip-wrap"><span class="currency-tooltip-icon">&#9432;</span><span class="currency-tooltip-text">同一个网银账单账户号在不同币种下对应不同的清结算系统银行账号时填写，按账户号 + 账单币种匹配；没有匹配到时用币种留空的行。不区分币种时留空。</span></span></th>
+                <th>币种${titleTipsHtml('同一个网银账单账户号在不同币种下对应不同的清结算系统银行账号时填写，按账户号 + 账单币种匹配；没有匹配到时用币种留空的行。不区分币种时留空。', { inline: true, floating: true })}</th>
                 <th>清结算系统银行账号</th>
-                <th>缺币种时填 <span class="currency-tooltip-wrap"><span class="currency-tooltip-icon">&#9432;</span><span class="currency-tooltip-text">账单有账户号但没有币种列时，导出账单使用此币种。不能与左侧的「币种」同时填写。</span></span></th>
+                <th>缺币种时填${titleTipsHtml('账单有账户号但没有币种列时，导出账单使用此币种。不能与左侧的「币种」同时填写。', { inline: true, floating: true })}</th>
                 <th>执行操作</th>
               </tr>
             </thead>
@@ -9712,6 +9641,7 @@
 
       const templateSelect = dialog.querySelector('[data-role="template-select"]');
       const tbody = dialog.querySelector('tbody');
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.table-wrapper') });
       // 当前渠道 / 模板在银行账户信息表里的可用账号，供清结算系统银行账号输入补全
       let clearingAccounts = Array.isArray(payload.clearingAccounts) ? payload.clearingAccounts : [];
       const conflictNotice = dialog.querySelector('[data-role="conflict-notice"]');

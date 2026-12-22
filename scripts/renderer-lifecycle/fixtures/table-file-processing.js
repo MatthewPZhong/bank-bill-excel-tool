@@ -1,7 +1,10 @@
 'use strict';
 
 // 表格文件数据处理：真实控制器与弹窗宿主；API 为受控替身（数据在内存中），不读写用户文件。
-module.exports = async ({ js, load, reset, assert, test }) => {
+const createTipsCheck = require('../tips-check');
+
+module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
+  const tipsCheck = createTipsCheck({ js, assert, layout: page });
   // layout：用生产样式排版（数据管理的对齐要量几何尺寸）。
   async function setup({ hold = [], flows = true, layout = null } = {}) {
     await reset(`<div id="modalRoot"></div>
@@ -258,7 +261,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.blankFocusNow = document.activeElement?.dataset.path;
       await tf.settle();
       const body = () => tf.top().querySelector('[data-role="editor"]');
-      const sections = () => [...body().querySelectorAll('.table-file-section h4')].map((heading) => heading.textContent);
+      const sections = () => [...body().querySelectorAll('.table-file-section h4')].map((heading) => heading.firstChild.textContent);
       out.blank = { title: tf.title(), sections: sections(), focus: document.activeElement?.dataset.path };
       tf.set('name', '新流程');
       tf.set('chain', 'merge-split');
@@ -653,5 +656,27 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.reentered, '流程设置');
     assert.deepEqual(result.disposed, { dialogs: 0, newCalls: 0, enter: 'stale' });
     assert.deepEqual(result.errors, []);
+  });
+
+  const EDITOR_TIPS = [
+    ['处理链路', '合并：多个文件合成一个文件。\n拆分：把 1 个文件按规则拆成多个文件。\n合并 → 拆分：多个文件按文件名排序后当成一个整体，再按规则拆成多个文件。'],
+    ['样例文件', '选一个表头有代表性的文件，读出表头作为这个流程的预期表头。以后导入的文件表头必须与它完全一致。'],
+    ['拆分方式', '按字段值：每个分组输出一个文件。一个分组里的条件要全部满足才算命中；两个分组不能同时命中同一行。没有命中任何分组的行不写进分组文件（勾了「同时输出合并文件」时仍在合并文件里），行数与取值会记在执行记录里。'],
+    ['字段格式', '没有指定的字段跟随源文件（csv 来源全部是文本）。指定为「数字」后，转不成数字或超过 15 位的值保留原文本，并在状态框与执行记录里提示。'],
+    ['数透表', '工具把汇总结果算好写成普通 sheet（不是 Excel 原生数透表）。每个输出文件各带各的，只汇总该文件的数据。']
+  ];
+  for (const theme of ['light', 'dark']) await test(`表格文件数据处理：流程编辑的说明在标签旁的 Tips 里，重绘后仍可悬停，气泡不撑大滚动区（${theme}）`, async () => {
+    await setup({ layout: { width: 1240, height: 860, theme } });
+    await js(`(async () => { tf.controller.commands.openFlowSettings(); await tf.settle(); tf.top().querySelector('[data-flow-action="edit"]').click(); await tf.settle(); })().then(() => void 0)`);
+    const editor = `tf.top().querySelector('[data-role="editor"]')`;
+    const height = await js(`${editor}.scrollHeight`);
+    assert.deepEqual(await js(`[...${editor}.querySelectorAll('.table-file-hint')].map((hint) => hint.textContent)`), ['已读取 3 个字段（样例：样例.xlsx）']);
+    await tipsCheck.checkLabelTips(editor, EDITOR_TIPS, { evidence: `table-file-editor-${theme}` });
+    assert.equal(await js(`${editor}.scrollHeight`), height);
+    // 输出 csv：字段格式换成「不生效」的提示并留在页面上，数透表的说明多一句
+    await js(`tf.set('format', 'csv'); void 0;`);
+    assert.deepEqual(await js(`[...${editor}.querySelectorAll('.table-file-hint')].map((hint) => hint.textContent)`),
+      ['已读取 3 个字段（样例：样例.xlsx）', 'csv 里没有数据格式，这里的设置在输出 csv 时不生效。']);
+    await tipsCheck.checkLabelTips(editor, [...EDITOR_TIPS.slice(0, 3), ['数透表', EDITOR_TIPS[4][1].replace(/。$/, '；输出 csv 时汇总另存为同名加「_汇总」的 xlsx。')]]);
   });
 };
