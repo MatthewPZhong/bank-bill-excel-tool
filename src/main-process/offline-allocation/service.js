@@ -28,6 +28,7 @@ const PENDING_TTL_MS = 30 * 60 * 1000;
 const MAX_FILES = 100;
 const MAX_ROWS = 100000;
 const MAX_DETAIL_LINES = 50;
+const MAX_MISSING_ACCOUNTS = 200;
 // 模板配置（JSON 文件）的大小上限，导出与导入用同一个：超过的不导出，免得导出来的文件自己导不回去。
 const MAX_TEMPLATE_FILE_BYTES = 50 * 1024 * 1024;
 const OUTPUT_NAME = '线下调拨单';
@@ -72,7 +73,17 @@ const NOTICE_TEXT = Object.freeze({
 
 const rowsText = (rowNumbers, count) => `${count} 行（第 ${rowNumbers.join('、')}${count > rowNumbers.length ? ' …' : ''} 行）`;
 
-function noticeLine(notice) {
+// 查不到的账户逐个列出、各带行号；账户太多时照实写还有几个没列。
+function missingAccountsText(accounts) {
+  const shown = accounts.slice(0, MAX_MISSING_ACCOUNTS).map(({ account, count, rowNumbers }) => (
+    `${account}（第 ${rowNumbers.join('、')}${count > rowNumbers.length ? ` … 行，共 ${count} 行` : ' 行'}）`
+  ));
+  if (accounts.length > shown.length) shown.push(`……另有 ${accounts.length - shown.length} 个没有列出`);
+  return `涉及 ${accounts.length} 个账户：${shown.join('；')}`;
+}
+
+function noticeLine(notice, { missingAccounts }) {
+  if (notice.kind === 'strategy-missing') return `${NOTICE_TEXT[notice.kind](notice.label)}，${notice.count} 行，${missingAccountsText(missingAccounts)}`;
   const samples = notice.samples.length ? `：${notice.samples.join('、')}` : '';
   return `${NOTICE_TEXT[notice.kind](notice.label)}，${rowsText(notice.rowNumbers, notice.count)}${samples}`;
 }
@@ -84,7 +95,7 @@ function fileNoticeLines(built) {
     lines.push(`账单有多个工作表，只读取了第一个${quote(built.unreadSheets.readSheet)}；${built.unreadSheets.names.map(quote).join('')}有内容但没有读取，请核对`);
   }
   if (!built.rows.length) lines.push(built.sourceRowCount ? '账单的行全部被过滤掉，没有生成调拨单' : '账单没有数据行，没有生成调拨单');
-  lines.push(...built.notices.map(noticeLine));
+  lines.push(...built.notices.map((notice) => noticeLine(notice, built)));
   if (built.repeatedColumns.length) {
     lines.push(`账单里有重名的列，请核对取的是不是要用的那一列：${built.repeatedColumns.map(({ name, column }) => `${quote(name)}取第 ${column} 列`).join('、')}`);
   }
@@ -413,7 +424,7 @@ function createOfflineAllocationService({
       throw new FileValidationError('FILE_READ', '模板配置来自更新版本的软件，请升级后再导入');
     }
     if (!content.allocationTemplates.length) throw new FileValidationError('FILE_READ', '模板配置里没有模板');
-    return content.allocationTemplates.map((raw, index) => {
+    const templates = content.allocationTemplates.map((raw, index) => {
       try {
         return normalizeImportedTemplate(raw, { version: content.version });
       } catch (error) {
@@ -421,11 +432,12 @@ function createOfflineAllocationService({
         throw new FileValidationError('FILE_READ', `第 ${index + 1} 个模板${raw && raw.name ? quote(raw.name) : ''}：${error.message}`);
       }
     });
+    return { version: content.version, templates };
   }
 
   async function prepareTemplateFileImport({ filePath } = {}) {
     try {
-      const templates = parseTemplateFile(await readFileWithCap(filePath, maxTemplateFileBytes));
+      const { version, templates } = parseTemplateFile(await readFileWithCap(filePath, maxTemplateFileBytes));
       const existing = store.listTemplates();
       const nameOf = (template) => template.name.toLowerCase();
       const replaced = existing.filter((item) => templates.some((template) => nameOf(template) === nameOf(item)));
@@ -452,6 +464,8 @@ function createOfflineAllocationService({
         templateCount: templates.length,
         addedNames: templates.filter((template) => !replaced.some((item) => nameOf(item) === nameOf(template))).map((template) => template.name),
         replacedNames: replaced.map((template) => template.name),
+        // 文件里有没有调拨策略表看版本；现有策略表是空的也一样保留，只是没什么可写明的。
+        hasStrategies: version >= 2,
         strategyKeptNames
       };
     } catch (error) {

@@ -26,6 +26,7 @@ const {
 const MAX_PROBLEM_DETAILS = 50;
 const NOTICE_SAMPLE_LIMIT = 5;
 const HEADER_ROW_SAMPLE_LIMIT = 10;
+const MISSING_ACCOUNT_ROW_LIMIT = 20;
 const DASHES = /^[-–—]+$/;
 
 // 按「种类 + 列」汇总提示；同一行的同一件事（同一个单元格被几列用到）只算一行。逐行从上到下调用。
@@ -176,6 +177,16 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     else if (order && order !== (settings.dateFormat === 'MDY' ? 'MDY' : 'DMY')) reversedDateLabels.add(field.label);
   };
 
+  // 策略表里查不到的账户，各带自己的行号，补表时照着填。忽略空格后相同的算同一个，与查表一致。
+  const missingAccounts = new Map();
+  const noteMissingAccount = (account, rowNumber) => {
+    const key = compactAccount(account);
+    if (!missingAccounts.has(key)) missingAccounts.set(key, { account, count: 0, rowNumbers: [] });
+    const missing = missingAccounts.get(key);
+    missing.count += 1;
+    if (missing.rowNumbers.length < MISSING_ACCOUNT_ROW_LIMIT) missing.rowNumbers.push(rowNumber);
+  };
+
   const officeAccountByBill = new Map(template.accountMappings.map((item) => [compactAccount(item.billAccount), item.officeAccount]));
 
   // 这一列里有没有金额：有，单独的「-」就是没有金额的占位；一个都没有，它可能是专门放正负号的列。
@@ -255,7 +266,10 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
       const known = values[FIELD_INDEX.get(source.field)];
       const account = accounts.get(compactAccount(known)) || '';
       if (!known) notices.add('blank', field.label, rowNumber);
-      else if (!account) notices.add('strategy-missing', field.label, rowNumber, known);
+      else if (!account) {
+        notices.add('strategy-missing', field.label, rowNumber);
+        noteMissingAccount(known, rowNumber);
+      }
       assertWritable(field, account);
       values[FIELD_INDEX.get(target.field)] = account;
     }
@@ -393,6 +407,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     keptRowCount: rows.length,
     problems,
     problemCount,
+    missingAccounts: [...missingAccounts.values()],
     notices: [...notices.list(), ...assumedDates.list().filter((notice) => reversedDateLabels.has(notice.label))],
     unmappedRequiredFields: settings.mappings.filter((mapping) => mapping.mode === MODE.NONE)
       .map((mapping) => FIELD_BY_KEY.get(mapping.field)).filter((field) => field.required).map((field) => field.label),

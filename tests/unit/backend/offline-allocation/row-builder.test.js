@@ -134,10 +134,22 @@ test('取调拨策略表：查不到的留空并列出账户号；对方账户�
   assert.equal(built.problemCount, 0);
   assert.deepEqual(built.rows.map((row) => pick(row.values, 'payer_account', 'payee_account')), [['001234', 'X'], ['1234', ''], ['', ''], ['12345', '']]);
   assert.deepEqual(built.notices.map(({ kind, label, rowNumbers, samples }) => [kind, label, rowNumbers, samples]), [
-    ['strategy-missing', '收款账户（卡号）', [3, 5], ['1234', '12345']],
+    ['strategy-missing', '收款账户（卡号）', [3, 5], []],
     ['blank', '付款账户（卡号）', [4], []],
     ['blank', '收款账户（卡号）', [4], []]
   ]);
+  assert.deepEqual(built.missingAccounts, [{ account: '1234', count: 1, rowNumbers: [3] }, { account: '12345', count: 1, rowNumbers: [5] }]);
+});
+
+test('取调拨策略表：查不到的账户逐个列出并各带自己的行号，忽略空格后相同的算一个；账户再多也不丢，行号有上限、行数照实', (t) => {
+  const bill = (accounts) => workFile(t, [HEADERS, ...accounts.map((account, index) => ['2026-12-18', `R${index}`, account, '', '5', '', 'USD', ''])]);
+  const missing = (accounts) => build(bill(accounts), template({ ...BASE, payee_account: STRATEGY }, { allocationStrategies: pairs(['0000', '9000']) })).missingAccounts;
+  assert.deepEqual(missing(['1001', '10 01', '1002', '0000', '1003', '1004', '1005', '1006', '1001']).map(({ account, rowNumbers }) => [account, rowNumbers]), [
+    ['1001', [2, 3, 10]], ['1002', [4]], ['1003', [6]], ['1004', [7]], ['1005', [8]], ['1006', [9]]
+  ]);
+  const [only] = missing(Array.from({ length: 30 }, () => '7777'));
+  assert.deepEqual([only.count, only.rowNumbers.length, only.rowNumbers.at(-1)], [30, 20, 21]);
+  assert.deepEqual(missing(['0000']), []);
 });
 
 test('取调拨策略表：数值账号按显示的补零写法查；账户读不出时整批不生成，只报账单列的问题', (t) => {

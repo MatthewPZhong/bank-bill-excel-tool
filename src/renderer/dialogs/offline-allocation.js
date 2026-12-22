@@ -20,6 +20,8 @@
   const columnValue = (header) => `column:${header}`;
   const FIXED_VALUE_PLACEHOLDERS = Object.freeze({ date: '如 2026-12-18', amount: '如 1000.50', currency: '如 USD' });
   const PREVIEW_MAX_LENGTH = 80;
+  // 调拨单的账户在导入账单时就定下来，之后改设置不影响已生成的行。
+  const reimportNote = (changed) => `已生成的调拨单不会跟着改，要按新的${changed}生成，请重新导入账单。`;
 
   function createOfflineAllocationDialogs({ api, modalBridge, ui, kit }) {
     if (!api || !modalBridge || !ui || !kit) throw new TypeError('线下调拨单制作弹窗缺少依赖');
@@ -317,7 +319,7 @@
           return;
         }
         const replaced = prepared.replacedNames || [];
-        // 旧版本导出的文件没有调拨策略表：现有的不受影响，逐个写明。
+        // 旧版本导出的文件（hasStrategies 为 false）没有调拨策略表：现有的不受影响，有内容的逐个写明。
         const kept = prepared.strategyKeptNames || [];
         const agreed = await confirmDialog({
           title: '导入模板配置',
@@ -326,7 +328,8 @@
             ...prepared.addedNames.map((name) => `新增：${name}`),
             ...replaced.map((name) => `覆盖：${name}${kept.includes(name) ? '（文件由旧版本导出，没有调拨策略表，保留现有的）' : ''}`)
           ],
-          warning: replaced.length ? `同名模板的表头、映射关系${kept.length ? '与账户映射' : '、账户映射与调拨策略表'}会被文件里的内容覆盖。` : '',
+          warning: replaced.length ? `同名模板的表头、映射关系${prepared.hasStrategies
+            ? '、账户映射与调拨策略表会被文件里的内容覆盖。' : '与账户映射会被文件里的内容覆盖，调拨策略表不变。'}` : '',
           confirmText: '导入'
         });
         if (!agreed) {
@@ -341,7 +344,7 @@
           return;
         }
         acceptChange(result);
-        showMessage('导入完成', `已导入 ${result.importedCount} 个模板`, 'success');
+        showMessage('导入完成', [`已导入 ${result.importedCount} 个模板`, replaced.length ? reimportNote('设置') : ''].join('\n'), 'success');
       });
       exportButton.addEventListener('click', async () => {
         const result = await lock.run(() => invoke(() => api.exportTemplateFile()));
@@ -733,20 +736,29 @@
 
     // —— 按模板维护的两列对照表：账户映射、调拨策略表共用 ——
     //   columns：两列的 { key, label }；itemName：一行叫什么，savedNote：另起一行的说明，都用在保存结果里；listKey：模板里存放这份列表的字段；save：保存当前模板的整份列表；
+    //   confirmDiscard：有没保存的修改时，关闭前先确认；
     //   templateInHeader：「模板」下拉放在标题右侧，用「设置 → 余额管理」里「渠道」那种下拉框；否则在正文上方单独一行。
     function openTemplatePairDialog({
-      title, itemName = title, savedNote = '', columns, listKey, templates: initialTemplates, save, onSaved = () => {}, parent, templateInHeader = false
+      title, itemName = title, savedNote = '', columns, listKey, templates: initialTemplates, save, onSaved = () => {}, parent, templateInHeader = false,
+      confirmDiscard = false
     }) {
       let templates = initialTemplates;
       let activeId = String(templates[0].id);
       let lock = null;
+      let discarding = false;
       const templateOptionsHtml = templates.map((template) => `<option value="${escapeHtml(template.id)}">${escapeHtml(template.name)}</option>`).join('');
       const modal = mountDialog({
         title,
         parent,
         className: `offline-allocation-account-card${templateInHeader ? ' has-header-template' : ''}`,
         initialFocusSelector: '[data-role="template-select"]',
-        canClose: () => !(lock && lock.isBusy()),
+        canClose: (reason) => {
+          if (lock && lock.isBusy()) return false;
+          // 只拦用户自己点的关闭。宿主在检查期间不能再开弹窗，检查完再问。
+          if (!confirmDiscard || discarding || !['cancel', 'escape', 'backdrop'].includes(reason) || !isDirty()) return true;
+          Promise.resolve().then(askDiscard);
+          return false;
+        },
         headerHtml: templateInHeader ? `
           <label class="account-mapping-template-select-wrapper">
             模板 <select data-role="template-select" aria-label="模板">${templateOptionsHtml}</select>
@@ -814,6 +826,15 @@
       const isDirty = () => JSON.stringify(draft().filter((item) => columns.some(({ key }) => item[key])))
         !== JSON.stringify(savedList().map((item) => Object.fromEntries(columns.map(({ key }) => [key, item[key]]))));
 
+      async function askDiscard() {
+        const agreed = await confirmDialog({
+          title: `关闭${title}`, message: `当前模板的${title}有修改还没保存，关闭后会丢失。`, confirmText: '放弃修改并关闭'
+        });
+        if (!agreed || !modal.isCurrent()) return;
+        discarding = true;
+        modal.close();
+      }
+
       function renderRows() {
         // 标题右侧的下拉框窄，长模板名会省略：悬停显示当前模板的完整名称。
         if (templateInHeader) select.title = select.selectedOptions[0].textContent;
@@ -879,13 +900,14 @@
       return openTemplatePairDialog({
         title: '调拨策略表',
         itemName: '调拨策略',
-        savedNote: '已生成的调拨单不会跟着改，要按新的策略表生成，请重新导入账单。',
+        savedNote: reimportNote('策略表'),
         columns: [{ key: 'payerAccount', label: '付款账户（卡号）' }, { key: 'payeeAccount', label: '收款账户（卡号）' }],
         listKey: 'allocationStrategies',
         templates,
         save: (payload) => api.saveAllocationStrategies(payload),
         onSaved,
-        templateInHeader: true
+        templateInHeader: true,
+        confirmDiscard: true
       });
     }
 

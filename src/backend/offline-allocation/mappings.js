@@ -20,7 +20,9 @@ const fail = (message) => { throw new FileValidationError('FILE_READ', message);
 const compactAccount = (value) => String(value ?? '').replace(/\s+/g, '');
 // 编码读坏了的文字（替换字符 �、落单的代理项）：原文已经丢了。
 const isBrokenText = (text) => text.includes('\uFFFD') || !text.isWellFormed();
-const assertReadable = (label, text) => { if (isBrokenText(text)) fail(`${label}里有无法识别的字符，请重新填写`); };
+// 空字符（NUL）：Electron 自带的 SQLite 读文字列时遇到它就截断，也不报错，账号读回来会变成另一个（资金红线）。
+const hasNul = (text) => text.includes('\u0000');
+const assertReadable = (label, text) => { if (isBrokenText(text) || hasNul(text)) fail(`${label}里有无法识别的字符，请重新填写`); };
 
 function normalizeTemplateName(rawName) {
   const name = normalizeCell(rawName);
@@ -270,14 +272,16 @@ function collectStaleReferences(template, headers) {
 //   编码坏过的同样看不出原文；列表里夹着别的内容的，规整时会被丢掉一条。都不能拿来覆盖现有模板。
 function assertIntactText(raw) {
   const listOf = (value) => (Array.isArray(value) ? value : [undefined]);
+  const accounts = raw.accountMappings.flatMap((item) => [item?.billAccount, item?.officeAccount]);
+  const strategies = (raw.allocationStrategies || []).flatMap((item) => [item?.payerAccount, item?.payeeAccount]);
   const sections = [
     ['模板名称', [raw.name]],
     ['表头', listOf(raw.headers)],
     ['映射关系', raw.mappings.flatMap((item) => [item?.field, item?.mode, item?.value, ...listOf(item?.sources)])],
     ['特征值', raw.featureFilters.flatMap((item) => [item?.id, item?.name, item?.sourceField, item?.separator, item?.sample])],
     ['过滤账单', raw.rowFilter.rules.flatMap((group) => listOf(group?.conditions).flatMap((item) => [item?.field, item?.op, item?.value]))],
-    ['账户映射', raw.accountMappings.flatMap((item) => [item?.billAccount, item?.officeAccount])],
-    ['调拨策略表', (raw.allocationStrategies || []).flatMap((item) => [item?.payerAccount, item?.payeeAccount])]
+    ['账户映射', accounts],
+    ['调拨策略表', strategies]
   ];
   const again = '请重新【导出模板配置】';
   sections.forEach(([label, values]) => {
@@ -285,14 +289,20 @@ function assertIntactText(raw) {
     if (values.some((value) => typeof value !== 'string')) fail(`「${label}」的内容不完整，${again}`);
     if (values.some(isBrokenText)) fail(`「${label}」里有无法识别的字符，${again}`);
   });
+  // 只核对按文字存库的：表头、特征值与引用存成 JSON，不会被截断，引用特征值的写法本身就带空字符。
+  [['映射关系', raw.mappings.map((item) => item.value)], ['账户映射', accounts], ['调拨策略表', strategies]].forEach(([label, values]) => {
+    if (values.some(hasNul)) fail(`「${label}」里有无法识别的字符，${again}`);
+  });
 }
 
 // 模板配置里的一份模板：只核对结构与取值方式，引用的列是否还在表头里、策略表能不能查留到保存映射、生成时核对（导出时可能就有待改的引用）。
 //   缺一整项设置时拒绝：补成空的再覆盖，会把现有模板的过滤条件、账户映射清掉。
 //   版本 1（v3.2.33）还没有调拨策略表：allocationStrategies 为 null，由调用方决定沿用现有的还是留空。
+//   版本 1 却选了「取调拨策略表」的（新版设好后退回旧版导出）拒绝：导进来会按这台电脑上的另一份策略表取账户。
 function normalizeImportedTemplate(raw, { version }) {
   if (!isPlainObject(raw)) fail('模板内容不完整');
   const missing = [
+    ['表头', Array.isArray(raw.headers) && raw.headers.some((header) => normalizeCell(header) !== '')],
     ['映射关系', Array.isArray(raw.mappings) && FIELDS.every((field) => raw.mappings.some((mapping) => isPlainObject(mapping) && mapping.field === field.key))],
     ['特征值', Array.isArray(raw.featureFilters)],
     ['账户映射', Array.isArray(raw.accountMappings)],
@@ -303,6 +313,11 @@ function normalizeImportedTemplate(raw, { version }) {
   if (missing.length) fail(`缺少${missing.join('')}设置或内容不完整，请重新【导出模板配置】`);
   if (version < 2 && raw.allocationStrategies !== undefined) fail('「调拨策略表」与文件的版本对不上，请重新【导出模板配置】');
   assertIntactText(raw);
+  const orphan = version < 2 && raw.mappings.find((mapping) => normalizeCell(mapping.mode) === MODE.STRATEGY);
+  if (orphan) {
+    fail(`「${FIELD_BY_KEY.get(orphan.field)?.label || orphan.field}」选了「${MODE_LABELS.strategy}」，但文件由旧版本导出、没有带上调拨策略表，`
+      + '请升级到新版本后重新【导出模板配置】');
+  }
   const headers = normalizeHeaders(raw.headers);
   const template = {
     name: normalizeTemplateName(raw.name),

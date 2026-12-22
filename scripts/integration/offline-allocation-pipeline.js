@@ -370,7 +370,7 @@ async function run() {
         const { rows } = await readSheet(output(name));
         assert.deepEqual(rows.map((row) => row.slice(3, 5)), expected);
         assert.deepEqual([rows.length, sumCents(rows, PAYMENT_AMOUNT), sumCents(rows, RECEIPT_AMOUNT)], [4, 1000100, 1000100]);
-        assert.ok(prepared.files[0].notices.some((line) => /「收款账户（卡号）」在调拨策略表里查不到对应的账户，留空（.*重新导入账单），1 行（第 4 行）：0055000003/.test(line)), prepared.files[0].notices.join('\n'));
+        assert.ok(prepared.files[0].notices.some((line) => /「收款账户（卡号）」在调拨策略表里查不到对应的账户，留空（.*重新导入账单），1 行，涉及 1 个账户：0055000003（第 4 行）/.test(line)), prepared.files[0].notices.join('\n'));
         return committed;
       };
       await importAndExport(main, 'strategy.xlsx');
@@ -379,6 +379,18 @@ async function run() {
       const prepared = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates-v2.json') }));
       ok(other.service.commitTemplateFileImport({ importToken: prepared.importToken }));
       await importAndExport(other, 'strategy-other.xlsx');
+
+      // 另一台已有同名模板、策略表也不是空的：再导一次整份换成文件里的，重新导入账单后写出新账户。
+      const next = JSON.parse(fs.readFileSync(output('templates-v2.json'), 'utf8'));
+      next.allocationTemplates.find((template) => template.name === 'CITI-HK').allocationStrategies = [{ payerAccount: 'MO-0001', payeeAccount: '0077000000000000009' }];
+      fs.writeFileSync(output('templates-v2-next.json'), JSON.stringify(next));
+      const replacing = ok(await other.service.prepareTemplateFileImport({ filePath: output('templates-v2-next.json') }));
+      assert.deepEqual([replacing.replacedNames.includes('CITI-HK'), replacing.hasStrategies], [true, true]);
+      ok(other.service.commitTemplateFileImport({ importToken: replacing.importToken }));
+      await importFiles(other, [billPath]);
+      ok(await other.service.exportResult({ targetPath: output('strategy-replaced.xlsx') }));
+      assert.deepEqual((await readSheet(output('strategy-replaced.xlsx'))).rows.map((row) => row.slice(3, 5)),
+        [['MO-0001', '0077000000000000009'], ['0066000002', ''], ['0055000003', ''], ['MO-0001', '0077000000000000009']]);
 
       // 清掉这份账单，后面的用例仍按原来的 5 行核对。
       const file = main.service.listSourceFiles({ date: '', limit: 10, offset: 0 }).files.find((item) => item.fileName === 'CITI-HK.xlsx');
