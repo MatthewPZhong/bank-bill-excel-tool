@@ -67,3 +67,4 @@ release 集成审查：`codex exec -s read-only`，分平盘后端、线下调�
 | 时间点 | 命令 / 检查 | 结果 |
 | --- | --- | --- |
 | 第 3 轮修复（`95e5bb5b`、`b6180fe1`） | 平盘单测（Node 24 与 Electron 自带的 Node 22）、Amazon 与渲染层单测、集成 `position-recon-pipeline` 12/12、`amazon-inbounds-pipeline` 13/13、界面夹具 `position-recon` 27/27、`check:architecture`、eslint | 全部通过；新用例放到修复前的代码上，单测 6 条、界面 1 条失败 |
+| `8ea832f2`（升版与发布文档） | `release-check` 的全部检查，分段并行跑（12-21 23:40–23:52 PST） | 全部通过：lint；架构检查（历史检查 905 个提交）；smoke；单测 4 片共 11529 项（通过 11526、失败 0、跳过 3）；集成 116 个脚本、5104 项。用例数有增加，清单随本记录一起回写 |
