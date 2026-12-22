@@ -28,10 +28,10 @@ v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理
 
 | 位置 | 内容 |
 | --- | --- |
-| `inputs/<uuid>.sqlite` | 账单修复表、平盘交易对账单、全量表当前各一份（重新导入即替换）；整行按存放格式保存，不丢列 |
+| `inputs/<uuid>.sqlite` | 账单修复表、平盘交易对账单、全量表当前各一份（重新导入即替换；一份可由多个 xlsx 文件合成，行号 = 文件序号 × 2097152 + 文件内行号）；整行按存放格式保存，不丢列。对账单另有 `orders`：每个业务订单号最前一行的备注、扩展信息与行数 |
 | `runs/<uuid>.sqlite` | 当前待确认的运行结果，最多一份：所选渠道的全量表行与配对结果、对账单行、最近一次调整、最终销账行、匹配表行 |
 | `batches/<uuid>.sqlite` | 一个已确认批次一个文件，确认时定稿，之后不改 |
-| `staging/` | 临时目录；每次启动清空 |
+| `staging/` | 临时目录（含配对用的中间库 `*.scratch`，用完即删）；每次启动清空 |
 
 主库（`ensurePositionReconSupport`，每次启动幂等执行）只存目录：`position_recon_inputs`（每类一行；分工表很小，解析出的列与取值直接存在 `data_json`）、`position_recon_runs`（固定一行）、`position_recon_batches`、`position_recon_versions`（每个账期的批次序号只增不减）。设置键：`position_recon_assignment_selection_v1`、`position_recon_period_v1`、`position_recon_writeoff_config_v1`。
 
@@ -46,6 +46,8 @@ v3.2.34 新增，是平盘对账重做的第一阶段（总流程：销账处理
 - **回填**：只改「销账类型」「关联ID」。销账类型按订单类型取配置值；一对两行填同一个关联ID，取这一对里原表行序靠前那行的业务主键或订单号。
 - **关联ID 共用**：关联ID 取订单号而订单号重复、或人工调整填了已用过的值时，同一个关联ID 会落在两行以上；统计里记 `sharedLinkIds`，界面提示核对，不拦截。
 - **调整后的复核**：有调整时按最终的关联ID 看每一组，只剩一行的、或两行不是同一渠道同一订单类型里买卖相反互抵的，记 `unbalancedLinkIds` 并在调整结果、确认框、确认提示里说明，不拦截（`result-tables.js`）。自动配出来、两行都没动过的一对不重算。
+- **数据量**：一张表按上千万行设计，整表不进内存——导入逐行写盘、业务主键查重靠排序后比相邻行；运行把待销账行按“分区”（同渠道、同订单类型、买卖两腿相同或正好相反）排序落盘后逐个分区配对（`pairing.js` `pairBucket`），结果表用整表 SQL 生成（`result-tables.js`）。分区只是实现方式，结果须与整组配对逐行相同（对照实现在 `tests/helpers/position-recon-reference-pairing.js`）。一个分区一边超过 20 万行且对方有行时不出结果并说明。
+- **多个文件**：全量表、对账单、修复表可一次选多个 xlsx 合成一份，按文件名（数字按大小）接续；内容完全相同的两个文件不导入；业务主键跨文件查重。导出超过 100 万行时拆成 `_01`、`_02`… 多个文件，文件名被占用时整次不导出；待确认表每个文件带齐四个工作表。
 - **按渠道配置**：每个渠道用自己的专属配置，没有时用“通用”。
 - **自定义规则的比较**：两边都是币种字段、或两边都是金额字段的「等于」与轧平同一口径（不分大小写、按规范十进制）；其余字段与「包含」按文本比（`match-rules.js` `conditionMode`）。
 - **调整**：只读待确认表的「调整销账订单」sheet，按业务主键认行；两项都填 = 新增或改值，两项都空 = 取消销账。业务主键不在本次参与行内、sheet 内重复、只填一项、销账类型不是该行订单类型可用的（订单类型取原表的；清单同配置页）、整行内容落在第 24 列之后的，整份不采用。原样粘回的行不标“已调整”。「调整销账订单」的业务主键、销账类型、关联ID 三列预设为文本格式。读入即重算，再次回导整份替换。只调整一对中的一行时给出提示，不拦截。 调整另起一份结果文件、在主库事务里切换，失败时原结果与原调整不变；名为「调整销账订单」的工作表不止一个（前后空格不算）时不采用。
@@ -75,10 +77,13 @@ channel 前缀 `positionRecon:`，preload 命名空间 `window.desktopApi.positi
 | --- | --- |
 | 配对、配置、单元格、调整、目录仓储 | `node --test tests/unit/backend/position-recon/*.test.js` |
 | 服务编排 | `node --test tests/unit/main-process/position-recon-service.test.js` |
+| 大数据量的做法：落盘配对与整表生成对照原做法、多文件导入、导出拆分 | `node --test tests/unit/main-process/position-recon-scale.test.js tests/unit/backend/position-recon/pairing-equivalence.test.js` |
 | 主面板接线 | `node --test tests/unit/renderer-position-reconciliation.test.js` |
 | 弹窗与流程（真实 DOM） | `node scripts/test-renderer-lifecycle.js position-recon.js` |
 | 真实主库、xlsx 与后台线程 | `node scripts/integration/position-recon-pipeline.js` |
 | 资金口径冒烟 | `npm run smoke`（`scripts/smoke/position-recon.js`） |
 | 旧数据清理绊线 | `node --test tests/unit/main-process/position-legacy-data-purge.test.js` |
 
-改 `pairing.js`、`match-rules.js`、`result-tables.js`、`files.js` 的 DDL 或四张目录表后，至少跑前两行与集成脚本。
+改 `pairing.js`、`match-rules.js`、`result-tables.js`、`run-task.js` 的配对流程、`files.js` 的 DDL 或四张目录表后，至少跑前三行与集成脚本。配对口径变了，对照实现要一起改。
+
+本机 `node` 与应用自带的 Node 版本不同（Electron 36 是 Node 22），`node:sqlite` 的行为有差别（如行迭代器取完后再取，Node 22 会从头重新执行查询）。改了读写数据文件的代码后再用应用的运行时跑一遍：`ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron --test tests/unit/backend/position-recon/*.test.js tests/unit/main-process/position-recon-*.test.js`。

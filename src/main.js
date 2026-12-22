@@ -7285,11 +7285,12 @@ function getPositionReconService() {
 // 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
 function registerPositionReconHandlers() {
   const POSITION_RECON_DIALOG_SCOPE = 'position-reconciliation-process';
-  const pickXlsx = async (title) => {
+  // multiple：可以一次选多个文件（系统把一张表拆成多个 xlsx 导出时一起选）。返回选中的路径数组，取消返回 null。
+  const pickXlsx = async (title, multiple = false) => {
     const choice = await showImportOpenDialog(POSITION_RECON_DIALOG_SCOPE, {
-      title, properties: ['openFile'], filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+      title, properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'], filters: [{ name: 'Excel', extensions: ['xlsx'] }]
     });
-    return !choice.canceled && Array.isArray(choice.filePaths) && choice.filePaths.length ? choice.filePaths[0] : null;
+    return !choice.canceled && Array.isArray(choice.filePaths) && choice.filePaths.length ? choice.filePaths : null;
   };
   ipcMain.handle('positionRecon:state', () => getPositionReconService().getState());
   ipcMain.handle('positionRecon:assignment:get', () => getPositionReconService().getAssignment());
@@ -7304,9 +7305,10 @@ function registerPositionReconHandlers() {
     const service = getPositionReconService();
     const kind = payload && payload.kind;
     if (!Object.hasOwn(POSITION_RECON_INPUT_LABELS, kind)) return { status: 'error', message: '导入类型无效' };
-    const filePath = await pickXlsx(`选择${POSITION_RECON_INPUT_LABELS[kind]}`);
-    if (!filePath) return { status: 'cancelled' };
-    return service.importFile({ kind, filePath });
+    const multiple = kind !== 'assignment';
+    const filePaths = await pickXlsx(`选择${POSITION_RECON_INPUT_LABELS[kind]}${multiple ? '（分成多个文件的可一起选）' : ''}`, multiple);
+    if (!filePaths) return { status: 'cancelled' };
+    return service.importFile({ kind, filePaths });
   });
   supportIpcHandle('positionRecon:assignment:save', '保存平盘渠道分工', (_event, payload) => getPositionReconService().saveAssignment({
     column: payload && payload.column, value: payload && payload.value
@@ -7320,9 +7322,9 @@ function registerPositionReconHandlers() {
   supportIpcHandle('positionRecon:run', '运行平盘订单销账处理', () => getPositionReconService().run());
   supportIpcHandle('positionRecon:adjustments:import', '导入平盘销账调整', async () => {
     const service = getPositionReconService();
-    const filePath = await pickXlsx('选择填好「调整销账订单」的待确认表');
-    if (!filePath) return { status: 'cancelled' };
-    return service.importAdjustments({ filePath });
+    const filePaths = await pickXlsx('选择填好「调整销账订单」的待确认表');
+    if (!filePaths) return { status: 'cancelled' };
+    return service.importAdjustments({ filePath: filePaths[0] });
   });
   // revision 必带：确认的须是确认框里显示的那份运行结果。
   supportIpcHandle('positionRecon:confirm', '确认平盘订单销账结果', (_event, payload) => getPositionReconService().confirm({

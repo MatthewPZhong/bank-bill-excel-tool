@@ -291,6 +291,44 @@ async function run() {
       const logged = JSON.stringify(logs);
       for (const text of ['OJ1', 'OC1', 'M-1', '920.05', '1000.1']) assert.equal(logged.includes(text), false, `日志不应含 ${text}`);
       assert.ok(logs.some((entry) => /结果已确认/.test(entry.message)));
+    }],
+    ['全量表、对账单分成多个 xlsx 一起导入，结果与单个文件相同；导出超过单个文件的行数上限时拆成多个文件', async () => {
+      // 单个文件每个工作表至多 3 行（正式为 100 万行）。
+      const small = createPositionReconService({ catalog: database.positionReconCatalog(),
+        settings: { get: (key) => database.getSetting(key), set: (key, value) => database.setSetting(key, value) },
+        userDataDir: userData, log: (entry) => logs.push(entry), now: () => new Date(2026, 11, 21, 9, 30, tick++), exportPartRows: 3 });
+      const split = async (name, headers, rows) => {
+        const half = Math.ceil(rows.length / 2);
+        // 选文件的先后与文件名的先后相反：按文件名（_2 在 _10 前）接续。
+        return [await writeSheet(file(`${name}_10.xlsx`), 'Sheet1', headers, rows.slice(half)), await writeSheet(file(`${name}_2.xlsx`), 'Sheet1', headers, rows.slice(0, half))];
+      };
+      for (const [kind, name, headers, rows] of [[INPUT_KINDS.STATEMENT, '对账单', STATEMENT_HEADERS, STATEMENT_ROWS], [INPUT_KINDS.SOURCE, '全量表', WRITEOFF_HEADERS, SOURCE_ROWS]]) {
+        const imported = await small.importFile({ kind, filePaths: await split(name, headers, rows) });
+        assert.deepEqual([imported.status, imported.rowCount, imported.fileCount], ['success', rows.length, 2], imported.message);
+      }
+      assert.equal(small.getState().inputs.find((item) => item.kind === INPUT_KINDS.SOURCE).fileName, '全量表_2.xlsx 等 2 个文件');
+      const ran = await small.run();
+      assert.equal(ran.status, 'success', ran.message);
+      const third = await small.confirm();
+      assert.deepEqual([third.status, third.batch.batchNo, third.batch.stats.writtenOff], ['success', '2026-12v3', 8]);
+      // 与单个文件导入时确认的 v2 逐行相同。
+      const rowsOf = (batchId, section) => small.listRows({ source: 'batch', batchId, section }).rows;
+      const second = small.listData().batches.find((batch) => batch.batchNo === '2026-12v2');
+      assert.deepEqual(rowsOf(third.batch.id, 'writeoff'), rowsOf(second.id, 'writeoff'));
+      assert.deepEqual(rowsOf(third.batch.id, 'matching').map((row) => row.slice(0, STATEMENT_HEADERS.length + 1).fill('', STATEMENT_HEADERS.length)),
+        rowsOf(second.id, 'matching').map((row) => row.slice(0, STATEMENT_HEADERS.length + 1).fill('', STATEMENT_HEADERS.length)));
+      // 销账表 8 行 → 3 个文件，行按原顺序接续，每个文件都有表头。
+      fs.mkdirSync(file('拆分'));
+      const exported = await small.exportFile({ targetPath: file('拆分/销账表.xlsx'), mode: 'writeoff', source: 'batch', batchId: third.batch.id });
+      assert.deepEqual([exported.status, exported.rows, fs.readdirSync(file('拆分')).sort()], ['success', 8, ['销账表_01.xlsx', '销账表_02.xlsx', '销账表_03.xlsx']]);
+      const sheets = exported.files.map((item) => Object.values(readBack(item))[0]);
+      for (const sheet of sheets) assert.deepEqual(sheet[0], [...WRITEOFF_HEADERS]);
+      assert.deepEqual(sheets.flatMap((sheet) => pick(sheet, '业务主键').map(([key]) => key)), ['J1', 'J2', 'J3', 'J4', 'C1', 'C2', 'C4', 'C5']);
+      assert.deepEqual(sheets.map((sheet) => sheet.length - 1), [3, 3, 2]);
+      // 拆出的文件名已被占用：不覆盖。
+      const again = await small.exportFile({ targetPath: file('拆分/销账表.xlsx'), mode: 'writeoff', source: 'batch', batchId: third.batch.id });
+      assert.equal(again.status, 'error');
+      assert.match(again.message, /已经存在；为免覆盖未写入/);
     }]
   ];
 

@@ -2,8 +2,11 @@
 
 // 平盘对账·导入（在后台线程运行）。一次导入一张表：
 //   平盘渠道分工表      读第 1 个工作表：须有「换汇渠道」列与至少一个名称带“分工”的列；结果直接返回（数据很小，存主库）
-//   其余三张（系统导出） 第 1 个工作表的表头须与内置表头逐列一致；逐行校验后写成一个数据文件（staging 内），由服务改名到位
-// 任一行不合格整表不导入。差错中心全量表的「业务主键」不得为空或重复（调整时按它认行，spec I9）。
+//   其余三张（系统导出） 可以一次给多个 xlsx 文件（系统按行数上限拆开导出的同一张表）：每个文件第 1 个工作表的表头须与内置表头逐列一致；
+//                       逐行校验后合写成一个数据文件（staging 内），由服务改名到位。文件按调用方给的顺序接续，行号见 files.js seqOf。
+// 任一行不合格整表不导入。差错中心全量表的「业务主键」不得为空或重复（调整时按它认行，spec I9）；跨文件同样查，
+//   查重靠排序后比相邻两行，不把全部业务主键放进内存（一张表可以有上千万行）。
+// 平盘交易对账单另生成 orders：每个业务订单号最前一行的备注、扩展信息与行数（运行时按订单号带出）。
 // 只读第 1 个工作表：其余工作表里还有内容时整份不导入（避免漏读而不自知）。
 // 文字里大写的 _XHHHH_ 写法（如 AC_X0041_01）读取库会解成另一个字，两个不同的单号会读成同一个，读到即不导入。
 const fs = require('node:fs');
@@ -11,10 +14,10 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
 const {
-  INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, W, S
+  INPUT_KINDS, INPUT_LABELS, INPUT_HEADERS, ASSIGNMENT_CHANNEL_HEADER, ASSIGNMENT_COLUMN_MARK, W, S, RESULT_UNPROCESSED
 } = require('../../backend/position-recon/definitions');
 const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
-const { DDL, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
+const { DDL, SEQ_FILE_STRIDE, seqOf, locateSeq, attachScratch, createFile, writeMeta, fsyncFile } = require('../../backend/position-recon/files');
 
 const MIB = 1024 * 1024;
 const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192,
@@ -24,6 +27,7 @@ const ERROR_LIMIT = 200;
 const ASSIGNMENT_MAX_ROWS = 20000;
 const ASSIGNMENT_MAX_COLUMNS = 200;
 const MESSAGE_LIMIT = 500;
+const MAX_FILES = 200;
 
 function clip(message) {
   const text = String(message);
@@ -34,11 +38,29 @@ async function sha256File(filePath, checkCancel) {
   for await (const chunk of fs.createReadStream(filePath, { highWaterMark: MIB })) { checkCancel(); hash.update(chunk); }
   return hash.digest('hex');
 }
-function createErrors() {
+// names：各文件的名称；不止一个文件时每条说明带上是哪个文件。fileIndex 为 null 表示不针对某个文件。
+// 说明按（文件，行）排列：读表时本来就是这个顺序；查重在全部读完之后才做，补进来的说明按行号归位。
+function createErrors(names = []) {
   const errors = [];
   let count = 0;
-  return { add(row, message) { count += 1; if (errors.length < ERROR_LIMIT) errors.push({ row, message: clip(message) }); },
-    get count() { return count; }, list: errors };
+  const orderOf = (fileIndex, row) => (fileIndex === null ? Infinity : seqOf(fileIndex, row === null ? SEQ_FILE_STRIDE - 1 : row));
+  const entry = (row, message, fileIndex) => ({ row, message: clip(message),
+    ...(names.length > 1 && fileIndex !== null ? { file: names[fileIndex] } : {}), order: orderOf(fileIndex, row) });
+  let current = 0;
+  return {
+    // 之后 add 的说明默认属于这个文件。
+    useFile(fileIndex) { current = fileIndex; },
+    add(row, message, fileIndex = current) { count += 1; if (errors.length < ERROR_LIMIT) errors.push(entry(row, message, fileIndex)); },
+    // 一批事后才知道的说明（已按行号取了最靠前的若干条）：total 是这类问题的总数。
+    merge(total, items) {
+      count += total;
+      errors.push(...items.map((item) => entry(item.row, item.message, item.fileIndex)));
+      errors.sort((left, right) => left.order - right.order);
+      errors.length = Math.min(errors.length, ERROR_LIMIT);
+    },
+    get count() { return count; },
+    get list() { return errors.map(({ order: _order, ...rest }) => rest); }
+  };
 }
 // 读取失败的说明：{ row, message }。
 function describeReadFailure(error) {
@@ -160,21 +182,29 @@ function readAssignment(scan, errors) {
   });
 }
 
-async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
+// 一份输入表的写入器：各文件依次 scanFile，最后 finish。任一步有不合格，文件留在 staging 随目录删除（新建文件不写回滚日志）。
+function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors) {
   const headers = INPUT_HEADERS[kind];
   const width = headers.length;
   const fileName = `${randomUUID()}.sqlite`;
   const filePath = path.join(stagingDir, fileName);
+  const scratchPath = path.join(stagingDir, `${randomUUID()}.scratch`);
   const db = createFile(filePath);
+  const isSource = kind === INPUT_KINDS.SOURCE;
+  const isStatement = kind === INPUT_KINDS.STATEMENT;
   let rowCount = 0;
+  let pending = 0;
   const channels = new Set();
-  try {
-    db.exec(`${DDL.meta}; ${DDL.inputRows}; BEGIN`);
-    const insert = db.prepare('INSERT INTO rows (seq, k1, k2, cells) VALUES (?, ?, ?, ?)');
-    const bizKeys = kind === INPUT_KINDS.SOURCE ? new Map() : null;
+  if (isStatement) attachScratch(db, 'scratch', scratchPath);
+  db.exec(`${DDL.meta}; ${DDL.inputRows}; ${isStatement ? `${DDL.inputOrders}; CREATE TABLE scratch.refs (order_no TEXT, seq INTEGER, remark TEXT, extension TEXT);` : ''} BEGIN`);
+  const insert = db.prepare('INSERT INTO rows (seq, k1, k2, k3, flag, cells) VALUES (?, ?, ?, ?, ?, ?)');
+  const insertRef = isStatement ? db.prepare('INSERT INTO scratch.refs (order_no, seq, remark, extension) VALUES (?, ?, ?, ?)') : null;
+
+  // 读一个文件的第 1 个工作表。返回这个文件的数据行数。
+  async function scanFile(scan, fileIndex) {
     let headerSeen = false;
     let headerBad = false;
-    let pending = 0;
+    let fileRows = 0;
     await scan((row) => {
       const { cells, overflow } = rowCells(row, width);
       if (!headerSeen) {
@@ -192,7 +222,9 @@ async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
       }
       if (headerBad) return;
       if (!overflow.length && !cells.some(hasContent)) return;
+      if (row.rowIndex >= SEQ_FILE_STRIDE) throw new Error('工作表的行号超出 Excel 的行数上限');
       rowCount += 1;
+      fileRows += 1;
       if (rowCount % 1024 === 0) checkCancel();
       const problems = [];
       if (overflow.length) problems.push(`第 ${overflow.join('、')} 列超出模板列数`);
@@ -203,74 +235,159 @@ async function readTable(scan, { kind, stagingDir, checkCancel }, errors) {
         else if (rawText(cell).includes('\u0000')) problems.push(`${headers[index]}含空字符（U+0000）`);
       });
       const stored = cells.map((cell) => encodeCell(cell));
+      const seq = seqOf(fileIndex, row.rowIndex);
       let k1 = null;
       let k2 = null;
-      if (kind === INPUT_KINDS.SOURCE) {
+      let k3 = null;
+      let flag = null;
+      if (isSource) {
         k1 = textOf(stored[W.channel]);
         k2 = textOf(stored[W.orderNo]);
-        const bizKey = textOf(stored[W.bizKey]);
-        if (!bizKey) problems.push('业务主键不能为空');
-        else if (bizKeys.has(bizKey)) problems.push(`业务主键「${bizKey}」与第 ${bizKeys.get(bizKey)} 行重复`);
-        else bizKeys.set(bizKey, row.rowIndex);
-      } else if (kind === INPUT_KINDS.STATEMENT) {
+        k3 = textOf(stored[W.bizKey]) || null;
+        flag = textOf(stored[W.result]) === RESULT_UNPROCESSED ? 1 : 0;
+        if (!k3) problems.push('业务主键不能为空');
+      } else if (isStatement) {
         k1 = textOf(stored[S.channel]);
         k2 = textOf(stored[S.orderNo]);
       }
-      if (problems.length) { errors.add(row.rowIndex, problems.join('；')); return; }
-      if (errors.count) return;
-      if (k1) channels.add(k1);
-      insert.run(row.rowIndex, k1, k2, JSON.stringify(stored));
+      if (problems.length) errors.add(row.rowIndex, problems.join('；'));
+      // 已经有不合格的行：这份文件不会被采用，后面的行不必存内容；全量表仍记下业务主键，好把重复的一并查出来。
+      if (errors.count) {
+        if (k3) insert.run(seq, null, null, k3, null, '');
+      } else {
+        if (k1) channels.add(k1);
+        insert.run(seq, k1, k2, k3, flag, JSON.stringify(stored));
+        if (isStatement && k2) insertRef.run(k2, seq, textOf(stored[S.remark]), textOf(stored[S.extension]));
+      }
       if (++pending >= COMMIT_EVERY) { db.exec('COMMIT; BEGIN'); pending = 0; }
     });
     if (!headerSeen) errors.add(null, '文件是空的，没有表头');
-    // 账单修复表可以只有表头：当期没有要修复的账单是正常情况，本阶段也只校验与保存（spec I7）。
-    else if (!errors.count && !rowCount && kind !== INPUT_KINDS.REPAIR) errors.add(null, '文件没有数据行');
-    // 不合格：文件留在 staging，随 staging 目录一起删除（新建文件不写回滚日志，不做 ROLLBACK）。
-    if (errors.count) return null;
-    writeMeta(db, { kind });
-    db.exec('COMMIT');
-    if (kind !== INPUT_KINDS.REPAIR) db.exec('CREATE INDEX rows_k2 ON rows (k2)');
-  } finally {
-    db.close();
+    return fileRows;
   }
-  fsyncFile(filePath);
-  return { fileName, rowCount, channelCount: channels.size };
+
+  // 全量表：业务主键不得重复。按业务主键排序后比相邻两行；说明里指向同一业务主键最靠前的那一行。
+  function checkDuplicateKeys() {
+    const found = [];
+    let total = 0;
+    let previous = null;
+    let first = 0;
+    let scanned = 0;
+    for (const row of db.prepare('SELECT k3, seq FROM rows WHERE k3 IS NOT NULL ORDER BY k3, seq').iterate()) {
+      if (++scanned % 8192 === 0) checkCancel();
+      if (row.k3 !== previous) { previous = row.k3; first = row.seq; continue; }
+      total += 1;
+      found.push({ seq: row.seq, first, key: row.k3 });
+      if (found.length >= ERROR_LIMIT * 2) { found.sort((left, right) => left.seq - right.seq); found.length = ERROR_LIMIT; }
+    }
+    if (!total) return;
+    found.sort((left, right) => left.seq - right.seq);
+    errors.merge(total, found.slice(0, ERROR_LIMIT).map((item) => {
+      const at = locateSeq(item.seq);
+      const origin = locateSeq(item.first);
+      return { fileIndex: at.fileIndex, row: at.row,
+        message: `业务主键「${item.key}」与${fileNames.length > 1 ? `「${fileNames[origin.fileIndex]}」` : ''}第 ${origin.row} 行重复` };
+    }));
+  }
+
+  // files：[{ name, sha256, rows }]。返回 { fileName, rowCount, channelCount }；不合格返回 null。
+  function finish(files) {
+    if (isSource) checkDuplicateKeys();
+    // 账单修复表可以只有表头：当期没有要修复的账单是正常情况，本阶段也只校验与保存（spec I7）。
+    if (!errors.count && !rowCount && kind !== INPUT_KINDS.REPAIR) errors.add(null, fileNames.length > 1 ? '这些文件都没有数据行' : '文件没有数据行', null);
+    if (errors.count) return null;
+    if (isStatement) {
+      checkCancel();
+      // 同一业务订单号取表内最前一行（MIN(seq) 所在行）的备注、扩展信息，并记行数。
+      db.exec(`INSERT INTO orders (order_no, remark, extension, n)
+        SELECT order_no, remark, extension, n FROM (SELECT order_no, MIN(seq) AS first, remark, extension, COUNT(*) AS n FROM scratch.refs GROUP BY order_no)
+        ORDER BY order_no`);
+    }
+    writeMeta(db, { kind, files: JSON.stringify(files) });
+    db.exec('COMMIT');
+    return { fileName, rowCount, channelCount: channels.size };
+  }
+  function close() {
+    try { if (isStatement) { try { db.exec('DETACH DATABASE scratch'); } catch (_error) { /* 事务未结束时关库即可 */ } } } finally { db.close(); }
+    fs.rmSync(scratchPath, { force: true });
+  }
+  return { scanFile, finish, close, filePath };
 }
 
-// payload：{ kind, filePath, stagingDir }。返回 { status: 'success', ... } 或 { status: 'rejected', errorCount, errors }。
-async function runImport({ kind, filePath, stagingDir }, { checkCancel }) {
-  if (!Object.values(INPUT_KINDS).includes(kind)) throw new TypeError('未知的导入类型');
-  const errors = createErrors();
-  const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
-  const sha256 = await sha256File(filePath, checkCancel);
+// 读一个 xlsx 的第 1 个工作表；read(scan) 做具体的读取。合并单元格、其余工作表有内容、读取失败都记进 errors。
+async function readWorkbook(filePath, { stagingDir, checkCancel, cancelToken }, errors, read) {
   let workbook = null;
-  let result = null;
   try {
     workbook = await openRichWorkbook(filePath, { ...READER_BUDGETS, cancelToken, sstTempRoot: path.join(stagingDir, `sst-${randomUUID()}`) });
     let scanned = null;
-    const scan = async (onRow) => { scanned = await workbook.scanSheet(0, onRow); return scanned; };
-    result = kind === INPUT_KINDS.ASSIGNMENT
-      ? await readAssignment(scan, errors)
-      : await readTable(scan, { kind, stagingDir, checkCancel }, errors);
+    const before = errors.count;
+    const result = await read(async (onRow) => { scanned = await workbook.scanSheet(0, onRow); return scanned; });
     if (mergedCellsProblem(scanned)) errors.add(null, mergedCellsProblem(scanned));
-    if (!errors.count && workbook.sheets.length > 1) {
+    if (errors.count === before && workbook.sheets.length > 1) {
       const others = await otherSheetsWithContent(workbook, 0);
       if (others.length) {
         errors.add(null, `只读取第一个工作表「${workbook.sheets[0].name}」，但工作表${others.slice(0, 5).map((name) => `「${name}」`).join('、')}${others.length > 5 ? ' 等' : ''}里也有内容（含隐藏的工作表）。为避免漏读，请把要导入的数据放在同一个工作表、删掉其余工作表后重新导入`);
       }
     }
+    return result;
   } catch (error) {
     if (error && error.code === 'POSITION_RECON_CANCELLED') throw error;
     checkCancel();
     const failure = describeReadFailure(error);
     errors.add(failure.row, failure.message);
+    return null;
   } finally {
     if (workbook) await workbook.close();
   }
-  // 摘要与读到的内容须是同一份文件：读取期间文件被替换时不导入。
-  if (!errors.count && await sha256File(filePath, checkCancel) !== sha256) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
-  if (errors.count) return { status: 'rejected', kind, errorCount: errors.count, errors: errors.list };
-  if (kind === INPUT_KINDS.ASSIGNMENT) return { status: 'success', kind, sha256, rowCount: result.rows.length, assignment: result };
+}
+
+// payload：{ kind, filePaths, stagingDir }（filePaths 的顺序即行的先后；也接受单个 filePath）。
+// 返回 { status: 'success', sha256, files, ... } 或 { status: 'rejected', errorCount, errors: [{ row, message, file? }] }。
+// sha256：一个文件时是它的摘要；多个文件时是各文件摘要按顺序再取的摘要（换了文件、换了顺序都会变）。
+async function runImport({ kind, filePath, filePaths = [filePath], stagingDir }, { checkCancel }) {
+  if (!Object.values(INPUT_KINDS).includes(kind)) throw new TypeError('未知的导入类型');
+  if (!Array.isArray(filePaths) || !filePaths.length || filePaths.some((item) => typeof item !== 'string' || !item)) throw new TypeError('没有要导入的文件');
+  const names = filePaths.map((item) => path.basename(item));
+  const errors = createErrors(names);
+  const reject = () => ({ status: 'rejected', kind, errorCount: errors.count, errors: errors.list });
+  if (kind === INPUT_KINDS.ASSIGNMENT && filePaths.length > 1) { errors.add(null, '平盘渠道分工表一次只能导入一个文件', null); return reject(); }
+  if (filePaths.length > MAX_FILES) { errors.add(null, `一次最多导入 ${MAX_FILES} 个文件，这次选了 ${filePaths.length} 个`, null); return reject(); }
+  const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
+  // 先取各文件的摘要：选重了同一份文件（内容完全相同）时不导入——对账单没有可查重的键，会把每一行都算两遍。
+  const digests = [];
+  for (const item of filePaths) digests.push(await sha256File(item, checkCancel));
+  digests.forEach((digest, index) => {
+    const same = digests.indexOf(digest);
+    if (same !== index) errors.add(null, `与「${names[same]}」的内容完全相同，请确认是不是选重了`, index);
+  });
+  if (errors.count) return reject();
+  const sha256 = digests.length === 1 ? digests[0] : createHash('sha256').update(JSON.stringify(digests)).digest('hex');
+  const context = { stagingDir, checkCancel, cancelToken };
+
+  if (kind === INPUT_KINDS.ASSIGNMENT) {
+    const assignment = await readWorkbook(filePaths[0], context, errors, (scan) => readAssignment(scan, errors));
+    // 摘要与读到的内容须是同一份文件：读取期间文件被替换时不导入。
+    if (!errors.count && await sha256File(filePaths[0], checkCancel) !== sha256) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
+    if (errors.count) return reject();
+    return { status: 'success', kind, sha256, rowCount: assignment.rows.length, assignment, files: [{ name: names[0], sha256, rows: assignment.rows.length }] };
+  }
+
+  const writer = createTableWriter({ kind, stagingDir, checkCancel, fileNames: names }, errors);
+  let result = null;
+  try {
+    const files = [];
+    for (let index = 0; index < filePaths.length; index += 1) {
+      errors.useFile(index);
+      const rows = await readWorkbook(filePaths[index], context, errors, (scan) => writer.scanFile(scan, index));
+      if (!errors.count && await sha256File(filePaths[index], checkCancel) !== digests[index]) errors.add(null, '文件在导入过程中被修改，请确认后重新导入');
+      files.push({ name: names[index], sha256: digests[index], rows: rows || 0 });
+    }
+    result = writer.finish(files);
+    if (!result) return reject();
+    result.files = files;
+  } finally {
+    writer.close();
+  }
+  fsyncFile(writer.filePath);
   return { status: 'success', kind, sha256, ...result };
 }
 

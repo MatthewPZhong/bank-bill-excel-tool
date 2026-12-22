@@ -55,6 +55,25 @@ function failure(error) {
 function detailLines(details) {
   return Array.isArray(details) ? details : Object.entries(details || {}).map(([key, value]) => `${key}=${value}`);
 }
+// 文件名按“数字当数字比”的顺序排（a_2 在 a_10 前面）：系统把一张表拆成多个文件导出时，各文件的先后就是行的先后。
+function naturalCompare(left, right) {
+  const chunks = (value) => value.match(/\d+|\D+/g) || [];
+  const a = chunks(left);
+  const b = chunks(right);
+  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+    if (a[index] === b[index]) continue;
+    if (/^\d/.test(a[index]) && /^\d/.test(b[index])) {
+      const x = a[index].replace(/^0+(?=\d)/, '');
+      const y = b[index].replace(/^0+(?=\d)/, '');
+      if (x.length !== y.length) return x.length - y.length;
+      if (x !== y) return x < y ? -1 : 1;
+      continue;
+    }
+    return a[index] < b[index] ? -1 : 1;
+  }
+  if (a.length !== b.length) return a.length - b.length;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 // 文件名里不能出现的字符换成下划线（渠道名可能带 / 等）。
 function fileSafe(value) { return String(value).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim(); }
 
@@ -76,7 +95,8 @@ function assignmentOptions(assignment) {
   });
 }
 
-function createPositionReconService({ catalog, settings, userDataDir, log: writeLog = () => {}, now = () => new Date(),
+// exportPartRows：导出时单个文件的行数上限，只给测试用（不给则用 export-task.js 的 PART_ROWS）。
+function createPositionReconService({ catalog, settings, userDataDir, log: writeLog = () => {}, now = () => new Date(), exportPartRows,
   workerFactory = (_filename, options) => memoryCarrierAdmission(null).observe(new Worker(WORKER_PATH, options)) }) {
   const root = path.join(userDataDir, 'run-data', 'position-recon');
   const dirs = Object.fromEntries([...SUBDIRS, 'staging'].map((name) => [name, path.join(root, name)]));
@@ -238,15 +258,23 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       run: runView(run), latestBatch: batchView(latest) };
   }
 
-  function importFile({ kind, filePath }) {
+  // filePaths：一张表可以由多个 xlsx 文件合成（分工表只能一个）。各文件按文件名排好再接续，与选择时的先后无关。
+  function importFile({ kind, filePath, filePaths }) {
     return exclusive('import', () => withStaging(async (stagingDir) => {
       if (!INPUT_ORDER.includes(kind)) return { status: 'error', message: '导入类型无效' };
-      const fileName = path.basename(filePath);
-      const outcome = await runWorker('import', { kind, filePath, stagingDir });
+      const paths = [...new Set(Array.isArray(filePaths) && filePaths.length ? filePaths : [filePath])]
+        .sort((left, right) => naturalCompare(path.basename(left), path.basename(right)) || naturalCompare(left, right));
+      if (!paths.length || paths.some((item) => typeof item !== 'string' || !item)) return { status: 'error', message: '没有要导入的文件' };
+      if (kind === INPUT_KINDS.ASSIGNMENT && paths.length > 1) return { status: 'error', message: '平盘渠道分工表一次只能导入一个文件' };
+      const fileName = paths.length === 1 ? path.basename(paths[0]) : `${path.basename(paths[0])} 等 ${paths.length} 个文件`;
+      const outcome = await runWorker('import', { kind, filePaths: paths, stagingDir });
       if (active.cancelRequested) return { status: 'cancelled', message: '已取消导入' };
       if (outcome.status === 'rejected') {
-        log({ level: 'warning', message: `${FEATURE_NAME}：${INPUT_LABELS[kind]}未通过校验，未导入`, details: { errors: outcome.errorCount } });
-        return { status: 'rejected', errorCount: outcome.errorCount, errors: outcome.errors,
+        log({ level: 'warning', message: `${FEATURE_NAME}：${INPUT_LABELS[kind]}未通过校验，未导入`, details: { errors: outcome.errorCount, files: paths.length } });
+        // 不止一个文件时，每条说明前面写明是哪个文件的哪一行（界面按“第 N 行：说明”显示，这里把行号并进说明里）。
+        const errors = outcome.errors.map((item) => (item.file
+          ? { row: null, file: item.file, fileRow: item.row, message: `「${item.file}」${item.row ? `第 ${item.row} 行` : ''}：${item.message}` } : item));
+        return { status: 'rejected', errorCount: outcome.errorCount, errors,
           message: `「${INPUT_LABELS[kind]}」有 ${outcome.errorCount} 处不合格，未导入` };
       }
       const stamp = now().toISOString();
@@ -266,9 +294,9 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       } finally {
         if (moved) removeQuietly(moved);
       }
-      log({ level: 'info', message: `${FEATURE_NAME}：已导入${INPUT_LABELS[kind]}`, details: { rows: outcome.rowCount, runDiscarded: hadRun } });
-      return { status: 'success', kind, rowCount: outcome.rowCount, runDiscarded: hadRun,
-        message: `已导入「${INPUT_LABELS[kind]}」，共 ${outcome.rowCount} 行${hadRun ? '；原运行结果已作废，请重新运行' : ''}` };
+      log({ level: 'info', message: `${FEATURE_NAME}：已导入${INPUT_LABELS[kind]}`, details: { rows: outcome.rowCount, files: paths.length, runDiscarded: hadRun } });
+      return { status: 'success', kind, rowCount: outcome.rowCount, fileCount: paths.length, runDiscarded: hadRun,
+        message: `已导入「${INPUT_LABELS[kind]}」，${paths.length > 1 ? `${paths.length} 个文件` : ''}共 ${outcome.rowCount} 行${hadRun ? '；原运行结果已作废，请重新运行' : ''}` };
     }));
   }
 
@@ -483,9 +511,13 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       const target = resolveSource({ source: mode === 'pending' ? 'run' : source, batchId }, snapshot());
       if (!target) return { status: 'error', message: '数据不存在或已变更，请刷新后重试' };
       const started = Date.now();
-      const outcome = await runWorker('export', { dbPath: resolveRel(target.fileRelPath), targetPath, expectedTarget, mode, channel: String(channel || '') });
-      log({ level: 'info', message: `${FEATURE_NAME}：导出文件`, details: { mode, source: target.kind, rows: outcome.rows, elapsedMs: Date.now() - started } });
-      return { status: 'success', filePath: targetPath, rows: outcome.rows, message: `已导出 ${outcome.rows} 行：${targetPath}` };
+      const outcome = await runWorker('export', { dbPath: resolveRel(target.fileRelPath), targetPath, expectedTarget, mode, channel: String(channel || ''),
+        ...(exportPartRows ? { partRows: exportPartRows } : {}) });
+      log({ level: 'info', message: `${FEATURE_NAME}：导出文件`, details: { mode, source: target.kind, rows: outcome.rows, files: outcome.files.length, elapsedMs: Date.now() - started } });
+      const names = outcome.files.map((item) => path.basename(item));
+      return { status: 'success', filePath: outcome.files[0], files: outcome.files, rows: outcome.rows, message: outcome.files.length === 1
+        ? `已导出 ${outcome.rows} 行：${targetPath}`
+        : `已导出 ${outcome.rows} 行。行数超过单个文件的上限，拆成了 ${names.length} 个文件：${names[0]} … ${names[names.length - 1]}（在 ${path.dirname(targetPath)}）${mode === 'pending' ? '；调整填在其中任意一个文件的「调整销账订单」里，回导填了的那一个' : ''}` };
     });
   }
 
@@ -549,4 +581,4 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     confirm, resolveExport, exportFile, listData, listRows, cancel });
 }
 
-module.exports = { createPositionReconService, channelsOf, assignmentOptions, STAGES, SETTING_KEYS };
+module.exports = { createPositionReconService, channelsOf, assignmentOptions, naturalCompare, STAGES, SETTING_KEYS };
