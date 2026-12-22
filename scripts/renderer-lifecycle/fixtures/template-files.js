@@ -8,6 +8,7 @@ const { createTemplateResourceService } = require('../../../src/main-process/tem
 
 // 真实设置弹窗、模板文件工厂与宿主；列表数据由 Main 服务读取随包模板生成，写接口为受控替身，不读写用户文件。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   const root = path.resolve(__dirname, '../../..');
   const renderer = fs.readFileSync(path.join(root, 'src/renderer.js'), 'utf8');
   const program = acorn.parse(renderer, { ecmaVersion: 'latest' }).body;
@@ -219,8 +220,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`tf.q('[data-role="template-feedback"]').dataset.tone`), 'error');
   });
 
-  await test('未纳入文件以子弹窗压在设置之上，Esc 只关闭子弹窗', async () => {
-    await setup();
+  await test('未纳入文件以子弹窗压在设置之上，说明在标题 Tips 里，Esc 只关闭子弹窗', async () => {
+    await setup({ layoutOptions: { width: 1080, height: 760, theme: 'light' } });
     await js(`tf.q('[data-action="show-excluded"]').click(); void 0;`);
     assert.equal(await js('tf.host.getTop() !== tf.handle && tf.handle.isOpen()'), true);
     assert.deepEqual(await js(`[...tf.top().querySelectorAll('.template-excluded-list li')].map((item) => [item.querySelector('strong').textContent, item.querySelector('span').textContent])`), [
@@ -228,6 +229,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['余额账单模版.xlsx', '网银账单生成、新开账户余额账单生成'],
       ['币种映射表.xlsx', '网银账单生成、线下调拨单制作']
     ]);
+    await tipsCheck.checkTitleTips('tf.top()', '未纳入的文件', '由原模块维护，不在此替换。', { evidence: 'template-excluded' });
     await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); void 0;`);
     assert.equal(await js('tf.host.getTop() === tf.handle'), true);
   });

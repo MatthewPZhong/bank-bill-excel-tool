@@ -139,6 +139,8 @@
   }
 
   function mountSettings(host, controller, { openLayer } = {}) {
+    // 说明用公共 Tips（src/renderer/tips.js）；没有装配该脚本的宿主（纯逻辑单测）不显示。
+    const tips = host.ownerDocument.defaultView?.__rendererTips;
     host.innerHTML = `
       <div class="appearance-pane-scroll">
         <h3 class="app-settings-pane-heading">外观设置</h3>
@@ -157,10 +159,9 @@
             <button class="secondary-btn small" data-role="dark-mode-lightness-adjust" type="button">调节</button>
           </div>
           <div class="appearance-enable-row">
-            <label for="dynamicBackgroundEnabled"><strong>动态背景特效</strong></label>
+            <label for="dynamicBackgroundEnabled"><strong>动态背景特效${tips ? tips.labelTipsHtml('仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。') : ''}</strong></label>
             <input id="dynamicBackgroundEnabled" data-role="dark-mode-dynamic-background" type="checkbox" role="switch" aria-label="动态背景特效" />
           </div>
-          <p class="appearance-hint notice-box">仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。</p>
         </fieldset>
         <p class="appearance-feedback notice-box" data-tone="error" data-role="dark-mode-feedback" role="alert" hidden></p>
       </div>`;
@@ -318,12 +319,15 @@
       }
       return dynamicLoop;
     });
+    const floatingTips = tips?.bindFloatingTips({
+      overlay: host.closest('.modal-overlay') || host, root: host, scroller: host.querySelector('.appearance-pane-scroll')
+    });
     adjust.addEventListener('click', () => {
       const snapshot = controller.getSnapshot();
       if (destroyed || adjust.disabled || !snapshot.ready || snapshot.saving) return;
       openLayer(createLightnessAdjuster({ document: host.ownerDocument, controller }));
     });
-    return { destroy() { destroyed = true; unsubscribe(); } };
+    return { destroy() { destroyed = true; floatingTips?.hide(); unsubscribe(); } };
   }
 
   // 深浅度调节页：透明全屏层露出真实主界面并以深色预览，底部居中调节条。

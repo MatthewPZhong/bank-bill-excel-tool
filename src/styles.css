@@ -2345,47 +2345,6 @@ select {
   padding: 2px 4px;
 }
 
-/* v1.5.1: 账户映射 — 币种 tooltip */
-.account-card .data-table th:nth-child(3) {
-  position: relative;
-  z-index: 2;
-}
-.currency-tooltip-wrap {
-  position: relative;
-  display: inline-block;
-  vertical-align: middle;
-  margin-left: 2px;
-}
-.currency-tooltip-icon {
-  display: inline-block;
-  cursor: help;
-  font-size: 14px;
-  color: #888;
-  line-height: 1;
-}
-.currency-tooltip-text {
-  display: none;
-  position: absolute;
-  left: 50%;
-  bottom: 100%;
-  transform: translateX(-50%);
-  margin-bottom: 6px;
-  background: #333;
-  color: #fff;
-  font-size: 12px;
-  font-weight: normal;
-  padding: 8px 10px;
-  border-radius: 4px;
-  white-space: normal;
-  width: 260px;
-  line-height: 1.5;
-  z-index: 9999;
-  pointer-events: none;
-}
-.currency-tooltip-wrap:hover .currency-tooltip-text {
-  display: block;
-}
-
 /* v1.5.1: 账户映射迁移分配 */
 .migration-template-select {
   font-size: 13px;
@@ -2876,15 +2835,6 @@ select {
   font-weight: 500;
   color: #4a3a1a;
   padding-top: 6px;
-}
-
-.scenario-config-tooltip {
-  display: inline-block;
-  margin-left: 4px;
-  color: #8b7355;
-  cursor: help;
-  font-style: normal;
-  font-size: 0.9em;
 }
 
 .scenario-config-input {

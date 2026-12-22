@@ -18,6 +18,11 @@
   const SEARCH_DELAY_MS = 250;
   const HEADER_CHIP_LIMIT = 40;
 
+  // 正文标签旁的 Tips（src/renderer/tips.js）；所在弹窗须调用一次 bindFloatingTips。
+  function labelTipsHtml(text) {
+    return global.__rendererTips.labelTipsHtml(text);
+  }
+
   function escapeHtml(value) {
     return String(value == null ? '' : value)
       .replace(/&/g, '&amp;')
@@ -653,16 +658,13 @@
           <label class="table-file-field"><span>流程名称</span>
             <input class="table-file-input" type="text" data-path="name" value="${escapeHtml(draft.name)}" maxlength="60" placeholder="会用作输出文件夹与合并文件的名称" />
           </label>
-          <div class="table-file-field"><span>处理链路</span>
+          <div class="table-file-field"><span>处理链路${labelTipsHtml(CHAINS.map(([, label, text]) => `${label}：${text}`).join('\n'))}</span>
             <div class="table-file-choice">${CHAINS.map(([id, label]) => `<label><input type="radio" name="tableFileChain" value="${id}" data-path="chain" data-rerender="1"${draft.chain === id ? ' checked' : ''} />${label}</label>`).join('')}</div>
-            <p class="table-file-hint">${escapeHtml(CHAINS.find(([id]) => id === draft.chain)[2])}</p>
           </div>
-          <div class="table-file-field"><span>样例文件</span>
+          <div class="table-file-field"><span>样例文件${labelTipsHtml('选一个表头有代表性的文件，读出表头作为这个流程的预期表头。以后导入的文件表头必须与它完全一致。')}</span>
             <div class="table-file-sample">
               <button class="secondary-btn small" type="button" data-action="read-sample">读取样例文件</button>
-              <span class="table-file-hint">${hasHeaders
-    ? `已读取 ${draft.headers.length} 个字段${draft.sampleFileName ? `（样例：${escapeHtml(draft.sampleFileName)}）` : ''}。以后导入的文件表头必须与它完全一致。`
-    : '选一个表头有代表性的文件，读出表头作为这个流程的预期表头。'}</span>
+              ${hasHeaders ? `<span class="table-file-hint">已读取 ${draft.headers.length} 个字段${draft.sampleFileName ? `（样例：${escapeHtml(draft.sampleFileName)}）` : ''}</span>` : ''}
             </div>
             ${hasHeaders ? `<div class="table-file-chips">${chips}${draft.headers.length > HEADER_CHIP_LIMIT ? `<span class="table-file-chip more">等 ${draft.headers.length} 个</span>` : ''}</div>` : ''}
           </div>
@@ -670,7 +672,7 @@
         ${splitting ? `
         <section class="table-file-section">
           <h4>拆分设置</h4>
-          <div class="table-file-field"><span>拆分方式</span>
+          <div class="table-file-field"><span>拆分方式${labelTipsHtml('按字段值：每个分组输出一个文件。一个分组里的条件要全部满足才算命中；两个分组不能同时命中同一行。没有命中任何分组的行不写进分组文件（勾了「同时输出合并文件」时仍在合并文件里），行数与取值会记在执行记录里。')}</span>
             <div class="table-file-choice">
               <label><input type="radio" name="tableFileSplitMode" value="field" data-path="splitMode" data-rerender="1"${draft.splitMode === 'field' ? ' checked' : ''} />按字段值</label>
               <label><input type="radio" name="tableFileSplitMode" value="rows" data-path="splitMode" data-rerender="1"${draft.splitMode === 'rows' ? ' checked' : ''} />按行数</label>
@@ -682,8 +684,7 @@
             <input class="table-file-input table-file-number" type="number" data-path="rowsPerFile" value="${escapeHtml(draft.rowsPerFile)}" min="100" step="1" />
           </label>` : `
           ${groupsHtml}
-          <button class="secondary-btn small" type="button" data-action="add-group">添加分组</button>
-          <p class="table-file-hint">每个分组输出一个文件。一个分组里的条件要全部满足才算命中；两个分组不能同时命中同一行。没有命中任何分组的行不写进分组文件（勾了「同时输出合并文件」时仍在合并文件里），行数与取值会记在执行记录里。</p>`}
+          <button class="secondary-btn small" type="button" data-action="add-group">添加分组</button>`}
         </section>` : ''}
         <section class="table-file-section">
           <h4>输出设置</h4>
@@ -693,7 +694,7 @@
               <label><input type="radio" name="tableFileFormat" value="csv" data-path="format" data-rerender="1"${csv ? ' checked' : ''} />csv</label>
             </div>
           </div>
-          <div class="table-file-field${csv ? ' is-disabled' : ''}"><span>字段格式</span>
+          <div class="table-file-field${csv ? ' is-disabled' : ''}"><span>字段格式${csv ? '' : labelTipsHtml('没有指定的字段跟随源文件（csv 来源全部是文本）。指定为「数字」后，转不成数字或超过 15 位的值保留原文本，并在状态框与执行记录里提示。')}</span>
             ${draft.fieldFormats.map((item, i) => `
             <div class="table-file-line">
               ${fieldSelect(`fieldFormats.${i}.field`, item.field, 'compact')}
@@ -701,14 +702,11 @@
               ${removeBtn('remove-field-format', `data-i="${i}"`)}
             </div>`).join('')}
             <button class="text-action" type="button" data-action="add-field-format">添加字段格式</button>
-            <p class="table-file-hint">${csv
-    ? 'csv 里没有数据格式，这里的设置在输出 csv 时不生效。'
-    : '没有指定的字段跟随源文件（csv 来源全部是文本）。指定为「数字」后，转不成数字或超过 15 位的值保留原文本，并在状态框与执行记录里提示。'}</p>
+            ${csv ? '<p class="table-file-hint">csv 里没有数据格式，这里的设置在输出 csv 时不生效。</p>' : ''}
           </div>
         </section>
         <section class="table-file-section">
-          <h4>数透表</h4>
-          <p class="table-file-hint">工具把汇总结果算好写成普通 sheet（不是 Excel 原生数透表）。每个输出文件各带各的，只汇总该文件的数据${csv ? '；输出 csv 时汇总另存为同名加「_汇总」的 xlsx' : ''}。</p>
+          <h4>数透表${labelTipsHtml(`工具把汇总结果算好写成普通 sheet（不是 Excel 原生数透表）。每个输出文件各带各的，只汇总该文件的数据${csv ? '；输出 csv 时汇总另存为同名加「_汇总」的 xlsx' : ''}。`)}</h4>
           ${pivotsHtml}
           <button class="secondary-btn small" type="button" data-action="add-pivot">添加数透表</button>
         </section>`;
@@ -743,6 +741,7 @@
         const body = modal.dialog.querySelector('[data-role="editor"]');
         const saveButton = modal.dialog.querySelector('[data-action="save"]');
         const cancelButton = modal.dialog.querySelector('[data-action="cancel"]');
+        modal.handle.closed.then(global.__rendererTips.bindFloatingTips({ overlay: modal.overlay, root: body, scroller: body }).hide);
 
         function render() {
           const top = body.scrollTop;

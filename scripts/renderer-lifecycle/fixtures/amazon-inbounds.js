@@ -1,14 +1,21 @@
 'use strict';
 
 // Amazon Inbounds单管理：真实控制器与弹窗宿主；API 为受控替身（数据在内存中），不读写用户文件。
-module.exports = async ({ js, load, reset, assert, test }) => {
-  async function setup({ hold = [], enter = true } = {}) {
+const createTipsCheck = require('../tips-check');
+
+module.exports = async ({ js, load, reset, assert, test, layout: page }) => {
+  const tipsCheck = createTipsCheck({ js, assert, layout: page });
+  const RUN_TIPS = 'Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。';
+  const REMAKE_TIPS = '已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。';
+
+  // layout：用生产样式排版（悬停 Tips 要用真实鼠标）。
+  async function setup({ hold = [], enter = true, layout = null } = {}) {
     await reset(`<div id="modalRoot"></div>
       <section id="fixtureAmazonPanel">
         <button id="amazonInboundsImportBtn">导入文件</button><button id="amazonInboundsRunBtn">开始运行</button>
         <button id="amazonInboundsExportBtn" disabled>导出文件</button><button id="amazonInboundsDataManagerBtn">数据管理</button>
         <div id="amazonInboundsStatusBox"><span class="status-box-text"></span></div>
-      </section>`);
+      </section>`, layout ? { layout } : {});
     await js(`
       window.ai = { calls: [], hold: {}, results: {},
         defer() { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; },
@@ -105,6 +112,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.inputTitle = ai.title();
       out.summary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
       out.note = ai.top().querySelector('.amazon-inbounds-fx-note').textContent;
+      out.tips = ai.top().querySelector('[data-role="step-confirm"] .title-tips').dataset.floatingTips;
       out.label = ai.top().querySelector('.amazon-inbounds-fx-field span').textContent;
       out.inputButtons = [...ai.top().querySelectorAll('[data-role="step-input"] button')].map((button) => button.textContent);
       out.busy = ai.disabled();
@@ -147,7 +155,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     });
     assert.equal(result.inputTitle, '置入汇率');
     assert.equal(result.summary, '本次制单 2 个文件，共 24 行，payment_id 20260912-0001 - 20260912-0024');
-    assert.equal(result.note, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。');
+    assert.equal(result.note, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分。');
+    assert.equal(result.tips, RUN_TIPS);
     assert.equal(result.label, 'INR/USD =');
     assert.deepEqual(result.inputButtons, ['完成', '取消']);
     assert.deepEqual(result.busy, [true, true, true, true]);
@@ -193,6 +202,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.fxTitle = ai.title();
       out.fxSummary = ai.top().querySelector('.amazon-inbounds-fx-summary').textContent;
       out.fxNote = ai.top().querySelector('.amazon-inbounds-fx-note').textContent;
+      out.fxTips = ai.top().querySelector('[data-role="step-confirm"] .title-tips').dataset.floatingTips;
       out.preflight = ai.last('preflightRun');
       ai.type('100');
       ai.click('done');
@@ -221,7 +231,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.fxTitle, '重新置入汇率');
     assert.match(result.askText, /重新制单按重新置入的汇率覆盖 FX Rate 和 USD，Batch #、Ref 与 payment_id 不变；已不在关联表里的行按今天的日期编新的 payment_id/);
     assert.equal(result.fxSummary, '重新制单 21 行：20 行沿用原 Ref 与 payment_id，1 行按今天的日期新编 payment_id 20260912-0025 - 20260912-0025');
-    assert.equal(result.fxNote, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。');
+    assert.equal(result.fxNote, '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分。');
+    assert.equal(result.fxTips, REMAKE_TIPS);
     assert.deepEqual(result.preflight, { remakeToken: 'remake-1' });
     assert.equal(result.confirmTitle, '请确认汇率');
     assert.deepEqual(result.run, { fxRate: '100', expectedRevision: 3, expectedBatchDate: '20260912', remakeToken: 'remake-1' });
@@ -716,5 +727,12 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.invalid.committed, 1);
     assert.deepEqual(result.pickCancelled, { top: '数据管理', importDisabled: false });
     assert.deepEqual(result.errors, []);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`Amazon Inbounds：请确认汇率的编号规则在 Tips 里悬停显示（${theme}）`, async () => {
+    await setup({ layout: { width: 1240, height: 860, theme } });
+    await js(`(async () => { await ai.controller.commands.import(); ai.controller.commands.run(); await ai.settle(); ai.type('94.598329'); ai.click('done'); })().then(() => void 0)`);
+    await tipsCheck.checkLabelTips(`ai.top().querySelector('[data-role="step-confirm"]')`,
+      [['本次制单 2 个文件，共 24 行，payment_id 20260912-0001 - 20260912-0024', RUN_TIPS]], { evidence: `amazon-fx-confirm-${theme}` });
   });
 };

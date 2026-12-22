@@ -64,6 +64,11 @@
       return Promise.resolve(promise).finally(() => { pendingCalls -= 1; });
     }
 
+    // 正文标签旁的 Tips（src/renderer/tips.js）；所在弹窗须调用一次 bindFloatingTips。
+    function labelTipsHtml(text) {
+      return global.__rendererTips.labelTipsHtml(text);
+    }
+
     function escapeHtml(value) {
       return String(value == null ? '' : value)
         .replace(/&/g, '&amp;')
@@ -301,11 +306,11 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         </div>
         <div class="amazon-inbounds-step" data-role="step-confirm" hidden>
           <div class="amazon-inbounds-dialog-body">
-            <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}</p>
+            <p class="amazon-inbounds-fx-summary">${escapeHtml(runSummaryText(preflight, remake))}${labelTipsHtml(remake
+    ? '已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。'
+    : 'Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。')}</p>
             <p class="amazon-inbounds-fx-confirm">INR/USD = <strong data-role="fx-value"></strong></p>
-            <p class="amazon-inbounds-fx-note notice-box">${escapeHtml(remake
-    ? '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；已有的行 Ref 与 payment_id 不变，新编的行按今天的日期编号。'
-    : '确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分；Batch # 取文件名后 6 位，payment_id 按今天的日期接着编号，Ref = 日期 + 当天序号 + “-” + 文件名后 6 位。')}</p>
+            <p class="amazon-inbounds-fx-note notice-box">确认后按此汇率换算：USD = INR ÷ 汇率，四舍五入到分。</p>
           </div>
           <div class="dialog-actions right">
             <button class="primary-btn small" type="button" data-action="confirm">确认</button>
@@ -319,6 +324,7 @@ ${lines.map((line) => `          <li>${escapeHtml(line)}</li>`).join('\n')}
         const input = modal.dialog.querySelector('[data-field="fx-rate"]');
         const error = modal.dialog.querySelector('[data-role="error"]');
         const shown = modal.dialog.querySelector('[data-role="fx-value"]');
+        modal.handle.closed.then(global.__rendererTips.bindFloatingTips({ overlay: modal.overlay, root: confirmStep }).hide);
         let confirmed = '';
         const showStep = (step) => {
           inputStep.hidden = step !== 'input';
