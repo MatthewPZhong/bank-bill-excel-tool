@@ -430,8 +430,10 @@ function misplacedRows(context) {
   }
   for (const [row, claim] of guesses) {
     if (claim.evidence !== EVIDENCE.FORMER_AMOUNT) continue;
+    // 加回之前删掉的一笔时，INR 与删掉时的相同就不是这次改的：标识列写回了更早的，金额没动过。
+    const amountKept = !claim.owner && claim.writings.at(-1).payableInr === row.payableInr;
     restored.push({
-      row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, extra: claimedText(claim)
+      row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, amountKept, extra: claimedText(claim)
     });
   }
   // 文件里 INR 已不是现在的那些付款（第 3、5 条）：标识列 → 这些付款，以及各由哪一行得出（一行最多记一次）。
@@ -445,9 +447,9 @@ function misplacedRows(context) {
     changed.sources.push(source);
   };
   for (const step of [restored, corrected]) {
-    for (const { row, source } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
+    for (const { row, source, amountKept } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
       settle(source, PLACE.LIKELY);
-      markChanged(keysOf.get(row)[0], row, source);
+      if (!amountKept) markChanged(keysOf.get(row)[0], row, source);
     }
   }
   // 加回之前删掉的一笔时，INR 写的是原始表里的、不是删掉时的，也算改了。
@@ -731,11 +733,15 @@ function renumberedLine({ row, lost, origin }) {
   const at = Number.isInteger(row.rowNumber) ? `第 ${row.rowNumber} 行 ` : '';
   if (origin && origin.claimed) {
     const { paymentId, detached, former } = origin.claimed;
+    // 付款很多时几行共用一份清单（refuseSplit），里面可能有这一行自己认的那一笔，这里去掉一次。
+    const withoutOwn = (ids, isOwn) => { const at = isOwn ? ids.indexOf(paymentId) : -1; return at < 0 ? ids : ids.filter((_id, index) => index !== at); };
+    const ownerIds = withoutOwn(origin.ownerIds, !detached);
+    const detachedIds = withoutOwn(origin.detachedIds, detached);
     const claimed = `${detached ? '之前从关联表删掉的行' : '现有关联表的'}${paymentId ? ` payment_id ${paymentId}` : ''}`;
     // 另一笔也可能已经从关联表删掉（两笔都是加回来的），不能说成“现在的”。
     const others = [
-      ...(origin.ownerIds.length ? [` payment_id ${batchList(origin.ownerIds)} 现在的`] : []),
-      ...(origin.detachedIds.length ? [`之前从关联表删掉的 payment_id ${batchList(origin.detachedIds)} `] : [])
+      ...(ownerIds.length ? [` payment_id ${batchList(ownerIds)} 现在的`] : []),
+      ...(detachedIds.length ? [`之前从关联表删掉的 payment_id ${batchList(detachedIds)} `] : [])
     ];
     return `${at}payment_id ${rowKey(row)} 的 7 个业务列与${claimed}${former ? ' 更正前的内容相同' : ' 相同'}，Amazon SellerID、StatementNumber、ShipmentNumber 又与${others.join('、') || '之前从关联表删掉的行'}相同，无法确定是哪一笔`;
   }

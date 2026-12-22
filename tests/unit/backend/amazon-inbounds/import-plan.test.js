@@ -1032,6 +1032,34 @@ test('把一笔拆到删掉的另一笔上、另一行写回以前的金额：�
   assert.match(diffLinkRows([], rows, gone, writings).renumberedLines[0], /又与之前从关联表删掉的 payment_id 20261210-0002 相同，无法确定是哪一笔$/);
 });
 
+test('加回之前删掉的一笔：标识列写回更早的、INR 与删掉时的相同，不算改了金额，同一张 Statement 的另一笔照常加回', () => {
+  // 11 原始表里是 s、100，更正成 s、200，再改成 t、200 之后从 0001 删掉；12 一直是 s、300，改过审批人之后从 0002 删掉。
+  const gone = [
+    { ...detached(11, 's', { ...at('0001', 't', inr('200')), runId: 2 }), payableInr: '100' },
+    { ...goneSame(12, '0002', '300', fixer), approvedBy: 'Tester' }
+  ];
+  const writings = [former(11, 's', inr('100')), former(11, 's', inr('200')), former(11, 't', inr('200')), former(12, 's', inr('300')), former(12, 's', inr('300', fixer))];
+  assert.deepEqual(bothOrders([], [same('0001', '200'), same('0002', '300')], gone, writings), accepted(['0001', 11], ['0002', 12]));
+  // INR 与删掉时的不同就是改了：仍拒绝。
+  assert.deepEqual(bothOrders([], [same('0001', '250'), same('0002', '300')], gone, [...writings, former(11, 's', inr('250'))]).refused, [['0002', ['0001']]]);
+});
+
+test('同一张 Statement 有很多笔改了 INR：提示里列出别的付款，不把这一行自己认的那一笔也列进去', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const indexes = Array.from({ length: 21 }, (_item, index) => index);
+  const before = (index) => String(2000 + index * 100);
+  const after = (index) => String(5000 + index * 100);
+  const current = indexes.slice(1).map((index) => ownedSame(index, number(index), 11 + index, after(index)));
+  const gone = [{ ...goneSame(11, '0001', after(0)), payableInr: before(0) }];
+  const writings = indexes.map((index) => former(11 + index, 's', inr(before(index))));
+  const diff = diffLinkRows(current, indexes.map((index) => same(number(index), before(index))), gone, writings);
+  const line = diff.renumberedLines.find((text) => text.startsWith('payment_id 20261210-0001 '));
+  assert.match(line, /^payment_id 20261210-0001 的 7 个业务列与之前从关联表删掉的行 payment_id 20261210-0001 相同/);
+  const others = line.slice(line.indexOf('又与'));
+  assert.ok(others.includes('20261210-0002') && others.includes('20261210-0021'), others);
+  assert.ok(!others.includes('20261210-0001'), others);
+});
+
 test('同一张 Statement 的正常操作照收：只写回以前的金额、原样加回删掉的一笔、只更正金额、只改序号', () => {
   const [first, second] = [splitFirst(), ownedSame(2, '0002', 12, '4000')];
   const gone = splitSecondGone();
