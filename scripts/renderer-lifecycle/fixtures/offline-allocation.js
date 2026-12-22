@@ -454,6 +454,66 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.errors, []);
   });
 
+  await test('线下调拨单：特征值已保存、关闭映射关系管理后读不到最新列表：模板管理停在重试，不留着旧的特征值再改再存', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const failed = { status: 'failed', message: 'disk I/O error' };
+      const rule = (length) => ({ id: '1', name: '账号', sourceField: 'Narrative', separator: '', partialStart: null, length, letterPrefixCount: null, digitsOnly: true, sample: '' });
+      oa.templates[0].featureFilters = [rule(2)];
+      const out = {};
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      oa.$('[data-template-action="edit"]').click(); await oa.settle();
+      oa.$('[data-role="feature-filter-setting"] button').click(); await oa.settle();
+      const card = oa.top().querySelector('.feature-filter-card');
+      const length = card.querySelector('.feature-filter-length');
+      length.value = '6'; length.dispatchEvent(new Event('input', { bubbles: true }));
+      card.querySelector('[data-action="save"]').click(); await oa.settle();
+      out.saved = oa.last('saveFeatureFilters').featureFilters.map((item) => Number(item.length));
+      oa.templates = oa.templates.map((item) => (item.id === 1 ? { ...item, featureFilters: [rule(6)] } : item));
+      // 关闭时读一次、模板管理再读一次，两次都失败。
+      oa.results.listTemplates = [failed, failed];
+      oa.click('return'); await oa.settle();
+      out.failed = { title: oa.title(), text: oa.text(), edits: oa.top().querySelectorAll('[data-template-action="edit"]').length };
+      oa.click('retry'); await oa.settle();
+      oa.$('[data-template-action="edit"]').click(); await oa.settle();
+      oa.$('[data-role="feature-filter-setting"] button').click(); await oa.settle();
+      out.reopened = oa.top().querySelector('.feature-filter-length').value;
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.saved, [6]);
+    assert.equal(result.failed.title, '模板管理');
+    assert.match(result.failed.text, /disk I.O error/);
+    assert.equal(result.failed.edits, 0);
+    assert.equal(result.reopened, '6');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('线下调拨单：旧设置里带空字符的账号在界面上原样带回，不改它就保存时交给主进程拦下，不会变成截断后的账号', async () => {
+    await setup();
+    const result = await js(`(async () => {
+      const nul = String.fromCharCode(0);
+      oa.templates[0].accountMappings = [{ billAccount: '0012345678', officeAccount: 'MO-1' }, { billAccount: '0098765432', officeAccount: '00A' + nul + 'B' }];
+      oa.fields = [...oa.fields, { key: 'payer_account', label: '付款账户（卡号）', kind: 'account' }];
+      oa.templates[0].mappings = [...oa.templates[0].mappings, { field: 'payer_account', mode: 'fixed', sources: [], value: '99' + nul + '88' }];
+      const out = {};
+      await oa.controller.commands.accountMappings(); await oa.settle();
+      oa.$('[data-account-action="edit"]').click(); oa.$('[data-field="officeAccount"]').value = 'MO-2';
+      oa.click('save'); await oa.settle();
+      out.accounts = oa.last('saveAccountMappings').accountMappings.map((item) => item.officeAccount.split(nul));
+      oa.click('confirm'); await oa.settle(); oa.click('return'); await oa.settle();
+      oa.controller.commands.manageTemplates(); await oa.settle();
+      oa.$('[data-template-action="edit"]').click(); await oa.settle();
+      oa.click('save'); await oa.settle();
+      out.fixed = oa.last('saveMappings').mappings.find((item) => item.field === 'payer_account').value.split(nul);
+      out.errors = __testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.accounts, [['MO-2'], ['00A', 'B']]);
+    assert.deepEqual(result.fixed, ['99', '88']);
+    assert.deepEqual(result.errors, []);
+  });
+
   await test('线下调拨单：模板列表还在读取时点了导入模板配置又取消：列表读完后调拨策略表、导出模板配置照常可用', async () => {
     await setup();
     const result = await js(`(async () => {

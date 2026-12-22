@@ -92,6 +92,11 @@ function filterClause({ date = '', query = '' } = {}, dateColumn, searchColumns)
 
 // ---------- 模板 ----------
 
+// 账号按字节读：Electron 自带的 SQLite 读文字列时遇到空字符（NUL）就截断、也不报错，旧版本存下的 00A<NUL>B 会变成另一个账号 00A（资金红线）。
+//   整段读出来，保存、制单、导出时才拦得住；已截断的话，改别的内容再保存就会把错的写回去。
+const TEXT_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
+const fullText = (bytes) => (bytes && bytes.length ? TEXT_DECODER.decode(bytes) : '');
+
 function templateFromRow(db, row) {
   return {
     id: row.id,
@@ -103,12 +108,12 @@ function templateFromRow(db, row) {
     dateFormat: row.date_format,
     updatedAt: row.updated_at,
     mappings: db.prepare(`
-      SELECT field, mode, sources_json AS sourcesJson, value FROM offline_allocation_mappings WHERE template_id = ? ORDER BY rowid
-    `).all(row.id).map(({ sourcesJson, ...mapping }) => ({ ...mapping, sources: JSON.parse(sourcesJson) })),
+      SELECT field, mode, sources_json AS sourcesJson, CAST(value AS BLOB) AS value FROM offline_allocation_mappings WHERE template_id = ? ORDER BY rowid
+    `).all(row.id).map(({ sourcesJson, value, ...mapping }) => ({ ...mapping, value: fullText(value), sources: JSON.parse(sourcesJson) })),
     accountMappings: db.prepare(`
-      SELECT bill_account AS billAccount, office_account AS officeAccount
+      SELECT CAST(bill_account AS BLOB) AS billAccount, CAST(office_account AS BLOB) AS officeAccount
       FROM offline_allocation_account_mappings WHERE template_id = ? ORDER BY ordinal
-    `).all(row.id).map((mapping) => ({ ...mapping })),
+    `).all(row.id).map((mapping) => ({ billAccount: fullText(mapping.billAccount), officeAccount: fullText(mapping.officeAccount) })),
     allocationStrategies: db.prepare(`
       SELECT payer_account AS payerAccount, payee_account AS payeeAccount
       FROM offline_allocation_strategies WHERE template_id = ? ORDER BY ordinal
@@ -123,23 +128,6 @@ function listTemplates(db) {
 function getTemplate(db, templateId) {
   const row = db.prepare('SELECT * FROM offline_allocation_templates WHERE id = ?').get(templateId);
   return row ? templateFromRow(db, row) : null;
-}
-
-// 旧版本允许存下夹着空字符（NUL）的账号。读进来时在空字符处截断、也不报错，会变成另一个账号（资金红线），所以要在 SQL 里按字节查。
-//   返回有问题的账户映射行（从 1 起，与界面上的先后一致）和用固定值的字段。
-function findNulSettings(db, templateId) {
-  const hasNul = (column) => `instr(CAST(${column} AS BLOB), X'00') > 0`;
-  return {
-    accountRows: db.prepare(`
-      SELECT row FROM (
-        SELECT ROW_NUMBER() OVER (ORDER BY ordinal) AS row, bill_account, office_account
-        FROM offline_allocation_account_mappings WHERE template_id = ?
-      ) WHERE ${hasNul('bill_account')} OR ${hasNul('office_account')} ORDER BY row
-    `).all(templateId).map(({ row }) => row),
-    fixedFields: db.prepare(`
-      SELECT field FROM offline_allocation_mappings WHERE template_id = ? AND ${hasNul('value')} ORDER BY rowid
-    `).all(templateId).map(({ field }) => field)
-  };
 }
 
 function writeMappings(db, templateId, mappings) {
@@ -365,7 +353,6 @@ const OPERATIONS = Object.freeze({
   deleteSourceFile,
   deleteTemplate,
   findContentKeyOwners,
-  findNulSettings,
   findSourceFilesBySha256,
   getOverview,
   getRevision,

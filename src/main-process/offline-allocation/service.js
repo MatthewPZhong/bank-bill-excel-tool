@@ -259,13 +259,15 @@ function createOfflineAllocationService({
     }
   }
 
-  // 旧版本存下的设置里有夹着空字符的账号：读出来已经少了一段，不能拿去制单或导出。
+  // 旧版本存下的设置里有夹着空字符的账号：不能拿去制单或导出，要用户重新填过（保存时的校验同样不收空字符）。
   function nulSettingLines(template) {
-    const { accountRows, fixedFields } = store.findNulSettings(template.id);
+    const hasNul = (value) => value.includes('\u0000');
+    const accountRows = template.accountMappings.flatMap((item, index) => (hasNul(item.billAccount) || hasNul(item.officeAccount) ? [index + 1] : []));
+    const fixedFields = template.mappings.filter((mapping) => hasNul(mapping.value)).map((mapping) => mapping.field);
     const rows = `${accountRows.slice(0, 20).join('、')}${accountRows.length > 20 ? ` 等 ${accountRows.length} ` : ' '}`;
     return [
-      ...(accountRows.length ? [`模板${quote(template.name)}的账户映射第 ${rows}行里有空字符，读出来的账号可能少了一段。请在【账户映射】里核对这些行、填写完整的账号后保存`] : []),
-      ...fixedFields.map((field) => `模板${quote(template.name)}的${quote(FIELD_BY_KEY.get(field)?.label || field)}固定值里有空字符，读出来的内容可能少了一段。请在【模板管理】里点【修改】重新填写后保存`)
+      ...(accountRows.length ? [`模板${quote(template.name)}的账户映射第 ${rows}行里有空字符，账号可能不对。请在【账户映射】里把这些行重新填写后保存`] : []),
+      ...fixedFields.map((field) => `模板${quote(template.name)}的${quote(FIELD_BY_KEY.get(field)?.label || field)}固定值里有空字符，内容可能不对。请在【模板管理】里点【修改】重新填写后保存`)
     ];
   }
 

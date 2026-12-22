@@ -736,7 +736,8 @@
         ownerDocument.removeEventListener('keydown', floatingTips.hide, true);
         if (!featureFiltersWritten) return;
         const result = await invoke(() => api.listTemplates());
-        if (succeeded(result)) onSaved(result);
+        // 特征值已经写进去了：读不到最新列表时也交给模板管理重新读（读不到就停在重试），不能留着旧的特征值再改、再存回去。
+        onSaved(succeeded(result) ? result : { status: 'success' });
       });
       return modal;
     }

@@ -793,14 +793,28 @@ test('旧版本存下的账户映射、固定值里有空字符：用到该模�
   const target = path.join(context.directory, 'config.json');
   const blocked = await service.prepareImport({ filePaths: [bill] });
   assert.equal(blocked.status, 'failed');
-  assert.ok(blocked.detailLines.some((line) => line.includes('模板「SCB SG」的账户映射第 2 行里有空字符，读出来的账号可能少了一段')), blocked.detailLines.join('\n'));
+  assert.ok(blocked.detailLines.some((line) => line.includes('模板「SCB SG」的账户映射第 2 行里有空字符，账号可能不对')), blocked.detailLines.join('\n'));
   const exported = await service.exportTemplateFile({ targetPath: target });
   assert.deepEqual([exported.status, exported.detailLines.length, fs.existsSync(target)], ['failed', 1, false]);
+  // 只改别的行就保存：有空字符的那一行原样带回来，同样拦下，不能把截断的账号写回去。
+  const [template] = service.listTemplates().templates;
+  assert.equal(template.accountMappings[1].officeAccount, '00A\u0000B');
+  const partly = service.saveAccountMappings({ templateId, accountMappings: [{ ...template.accountMappings[0], officeAccount: '00C' }, template.accountMappings[1]] });
+  assert.equal(partly.status, 'failed');
+  assert.match(partly.message, /第 2 行.*无法识别的字符/);
+  assert.equal(service.listTemplates().templates[0].accountMappings[1].officeAccount, '00A\u0000B');
 
   assert.equal(service.saveAccountMappings({ templateId, accountMappings }).status, 'success');
   db.exec("UPDATE offline_allocation_mappings SET mode = 'fixed', sources_json = '[]', value = CAST(X'3939003838' AS TEXT) WHERE field = 'payer_account'");
   const fixed = await service.prepareImport({ filePaths: [bill] });
   assert.ok(fixed.detailLines.some((line) => line.includes('「付款账户（卡号）」固定值里有空字符')), fixed.detailLines.join('\n'));
+  // 只改收款账户的取值方式：付款账户的固定值原样带回来，不保存。
+  const { mappings, rowFilter, dateFormat } = service.listTemplates().templates[0];
+  assert.equal(mappings.find((mapping) => mapping.field === 'payer_account').value, '99\u000088');
+  const other = service.saveMappings({ templateId, rowFilter, dateFormat,
+    mappings: mappings.map((mapping) => (mapping.field === 'payee_account' ? { field: 'payee_account', mode: 'strategy', sources: [], value: '' } : mapping)) });
+  assert.equal(other.status, 'failed');
+  assert.match(other.message, /付款账户（卡号）.*无法识别的字符/);
 
   assert.equal(service.saveMappings({ templateId, mappings: SCB_MAPPINGS, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto' }).status, 'success');
   await importFiles(context, [bill]);
