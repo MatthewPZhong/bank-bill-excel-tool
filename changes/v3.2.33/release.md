@@ -75,14 +75,30 @@ release 集成审查：`codex exec -s read-only`，对照 `v3.2.32`，每轮审�
 | --- | --- | --- |
 | `2271a1e3`（第 4 轮修复） | lint；单测 4 片；`check:architecture`；`test-renderer-lifecycle table-file-processing`；smoke；`npm run test:integration` | 全部通过：单测 11421 项（通过 11418、失败 0、跳过 3），集成 116 个脚本、5011 项；清单回写为 `47d58ad1` |
 | `58481001`（升版与发布文档） | `npm run release-check`（22:49–23:01 PST） | 全部通过：lint；架构检查（735/735 个文件，历史检查 864 个提交）；smoke；单测 11421 项（通过 11418、失败 0、跳过 3）；集成 116 个脚本、5011 项（用例数不变，清单未回写）。之后的提交只改用户手册 §1.18.4 一处措辞与本记录 |
+| `6f3d52e0`（PR #282 审查修复） | `npm run release-check`（23:43–23:56 PST） | 全部通过：lint；架构检查（735/735 个文件，历史检查 867 个提交）；smoke；单测 11423 项（通过 11420、失败 0、跳过 3）；集成 116 个脚本，清单未回写 |
+| `01b1544d`（更新说明去掉工具箱一条） | `npm run release-check`（23:56–00:09 PST） | 全部通过，单测与集成数字同上，架构历史检查 868 个提交 |
+| `1718c8fd`（PR 最终提交） | `release-check` 的全部检查，分段跑（00:27–00:37 PST） | lint、架构检查（735/735 个文件，869 个提交）、smoke、单测 4 片共 11423 项（通过 11420、失败 0、跳过 3）通过；集成 116 个脚本中，`toolbox-biff8-admission`、`toolbox-csv-admission` 与架构检查并行时失败（B267：按真实空闲内存准入，本机当时内存不足），机器空闲后单独重跑 15/15、18/18 通过 |
 
 ## 合并、标签与发布（清单 E–F）
 
 时间均为 PST。用户 2026-12-20 授权由我用 `gh` 代批本次 `production-release` 审批（「你代批」）。
 
+| 项目 | 结果 |
+| --- | --- |
+| PR CI | PR #282 2026-12-20 23:02 创建，共五个 head。`ffa243b4`（run 50747847845，23:02–23:16）界面用例失败 1 项；`07d3926f`（run 50751203373，23:26–23:48）、`6f3d52e0`（run 50753503109，23:42–00:06）、`01b1544d`（run 50755417972，23:55–00:16）测试类 10 项全部通过，`build` 都因 `app.asar` 70.32 MB 超过上限失败；`1718c8fd`（run 50760186198，00:27–00:48）11 项全部通过。原因与处理见下面三节 |
+| 评审 | Codex 自动审查 `ffa243b4`，提出 2 条 P2，`6f3d52e0` 修复后回复并解决对话；之后的推送没有再触发自动审查。合并前对话全部解决，状态 `CLEAN` |
+| 合并 | 用户 2026-12-21 要求「麻烦继续发版流程」。合并前核对 main 仍为 `cd1e9675`、PR 头仍为 `1718c8fd`，07:05 以 merge commit 合并：`M` = `367b66e8add590d5e4db6bcd5f99e90184ddbb04`，父提交 `cd1e9675`、`1718c8fd`；`M` 中版本号为 3.2.33，代码树与 `1718c8fd` 相同 |
+| main CI | `M`（main push，run 50829648750，07:05–07:30）11 项全部通过，打标签前确认 |
+| 正式标签 | 附注标签 `v3.2.33`（对象 `888ffc57b4d9e12d558112df0d293fc93121cdb6`）→ `367b66e8`，07:31 推送；推送前核对远端 main 仍为 `M`、本地与远端都没有该标签，只推该标签；推送后远端标签解引用为 `M` |
+| 发布流程 | run 50834807001，07:31 触发，`production-release` 审批经 `gh` 代批。07:31–08:48 全部 21 个步骤成功，一次通过。Windows 上 `release-check`（73 分钟）：架构检查（735/735 个文件、870 个提交，对比 `M`）通过；单测 11423 项，11368 通过、55 跳过、0 失败；集成 116 个脚本全部通过（`renderer-lifecycle` 705/705 用 195 秒，时限 300 秒）。`app.asar` 52.41 MB，安装版、便携版启动检查通过 |
+| Release | [v3.2.33](https://github.com/MatthewPZhong/bank-bill-excel-tool/releases/tag/v3.2.33)，2026-12-21 08:48 发布，非 draft、非 prerelease，为 Latest；发布日期与 `CHANGELOG.md`、版本功能历史、`release-notes.json` 一致 |
+| 产物 | `bank-bill-excel-tool-setup-3.2.33.exe`（104538361 字节）、`bank-bill-excel-tool-setup-3.2.33.exe.blockmap`（108804）、`bank-bill-excel-tool-portable-3.2.33.exe`（104041449）、`latest.yml`（372） |
+| `latest.yml` | `version: 3.2.33`，`path` 与 `files[0].url` 均为安装包，`size`（104538361）与安装包附件一致。安装包 SHA512 与 `latest.yml` 一致由发布流程的「Verify update artifacts」在上传前核对通过；本机只读取了 `latest.yml`，SHA256 与 GitHub 附件摘要一致（`39742d47…20ce`）。安装包没有在本机下载重算，与上一版相同 |
+| 未做 | 资金口径与真实数据核对（B331、B332，用户决定放到发布之后）；审查第 5 轮未修的意见（B334）；千万行级文件在 Windows 上的实测（B326）；Windows 实机安装、升级与各模块验收（B208、B215、B218、B224、B240）；之前版本遗留的 B318、B322、B323 与 B251 |
+
 ### PR #282 首轮 Windows CI
 
-run 50747847845（head `ffa243b4`）：`release-check-integration (1/2)` 的 `renderer-lifecycle` 704/705，表格文件数据处理「新增流程」打开后焦点不在「流程名称」（`focus: undefined`）；`smoke-test` 汇总这一项一并失败，`build` 跳过，其余 9 项通过。
+run 50747847845（head `ffa243b4`）：`release-check-integration (1/2)` 的 `renderer-lifecycle` 704/705，表格文件数据处理「新增流程」打开后焦点不在「流程名称」（`focus: undefined`）；`smoke-test` 汇总这一项一并失败，`build` 跳过，其余 8 项通过。
 
 原因：编辑弹窗挂载时已按草稿画好、同步聚焦「流程名称」，随后又同步重画一次，换掉了获得焦点的输入框，焦点要等下一帧由弹窗宿主补回；Windows 上隐藏的测试窗口迟迟不出下一帧，macOS 上帧来得快，所以本机没发现。修复：去掉多余的重画；用例加一条打开后立即检查焦点的断言（去掉修复时本机失败、7/8，修复后 8/8）。本机 lint、renderer 单测 4 项、`check:architecture`（865 个提交）、`renderer-lifecycle` 集成 705/705 通过。
 
@@ -99,8 +115,16 @@ run 50747847845（head `ffa243b4`）：`release-check-integration (1/2)` 的 `re
 
 ### PR #282 打包体积（`01b1544d` 的 CI）
 
-run 50755417972：测试类检查 10 项全部通过，`build` 的「Check dist size」失败：`app.asar` 70.32 MB，上限 70.00 MB。v3.2.29–v3.2.32 依次为 69.24、69.42、69.58、69.70 MB；本版依赖没有变化，增加的约 0.6 MB 是两个新模块等正常代码，没有混进无关文件。
+run 50755417972：测试类检查 10 项全部通过，`build` 的「Check dist size」失败：`app.asar` 70.32 MB，上限 70.00 MB（`07d3926f`、`6f3d52e0` 的 `build` 也失败在这里）。v3.2.29–v3.2.32 依次为 69.24、69.42、69.58、69.70 MB；本版依赖没有变化，增加的约 0.6 MB 是两个新模块等正常代码，没有混进无关文件。
 
 处理：依赖自带的 `.map`（源码映射，258 个、17.84 MB，程序与依赖运行时都不读）不再进包（`package.json` 的 `build.files` 加 `!**/node_modules/**/*.map`）；按 `scripts/check-dist-size.js` 注释的要求，上限由 70 MB 下调到 60 MB，没有放宽。
 
-本机用同一提交在改动前后各打一次 win-unpacked：70.03 MB → 52.12 MB，少的正好是这 258 个文件，其余 2956 个文件不多不少、内容相同；用 Electron 自带的 Node 从新的 `app.asar` 加载全部直接依赖（`electron-updater` 只核对能找到），并用 exceljs、xlsx、xlsx-js-style 读写 xlsx，正常；新上限对改动前的包判失败、对改动后的包判通过。
+本机用同一提交在改动前后各打一次 win-unpacked：70.03 MB → 52.12 MB，少的正好是这 258 个文件，其余 2956 个文件不多不少、内容相同；用 Electron 自带的 Node 从新的 `app.asar` 加载全部直接依赖（`electron-updater` 只核对能找到），并用 exceljs、xlsx、xlsx-js-style 读写 xlsx，正常；新上限对改动前的包判失败、对改动后的包判通过。`1718c8fd` 的 Windows CI 上 `app.asar` 为 52.41 MB，体积检查与安装版、便携版的启动检查通过。
+
+## 结论
+
+v3.2.33 已发布并完成自动核验。新模块「表格文件数据处理」「线下调拨单制作」默认不启用。⚠️ Amazon 关联表的 Batch # 改为原始表文件名后 6 位，不再逐行唯一，区分单行用 payment_id。⚠️ 工具箱合并、拆分不再把首列为空的行整行左移；以前的输出是否另行通知使用者复核，待用户决定（B330）。
+
+资金口径：B331（Amazon）、B332（线下调拨单）经用户同意放到发布之后核对；核对完成前，线下调拨单须逐行核对付款、收款两侧的账户、金额与币种后再试传中台。release 集成审查做满 5 轮，P1 依次为 10、5、7、7、6 条，没有收敛，第 5 轮的意见本版没有修（B334）；PR 自动审查的 2 条 P2 均已修复，修复没有再触发自动审查。
+
+本轮从推送到发布：PR #282 共五个 head，第一个因界面用例的焦点时序失败，第二到第四个因安装包体积超过上限失败，第五个 11 项全部通过；main CI 与发布流程均一次通过。
