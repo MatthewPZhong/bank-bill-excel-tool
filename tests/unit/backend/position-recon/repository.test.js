@@ -32,7 +32,7 @@ test('迁移可重复执行；每类输入表只留当前一份，替换时交�
 });
 
 test('运行结果只有一份：再次保存交出被覆盖的文件；回导调整在一个事务里换文件、摘要与统计', (t) => {
-  const { catalog } = setup(t);
+  const { catalog, db } = setup(t);
   assert.deepEqual(catalog.saveRun(runEntry('r1'), 't1'), { staleFile: null });
   assert.deepEqual(catalog.saveRun(runEntry('r2'), 't2'), { staleFile: 'runs/r1.sqlite' });
   // 手里的结果已不是当前这份（期间被重跑过）时不切换。
@@ -43,6 +43,17 @@ test('运行结果只有一份：再次保存交出被覆盖的文件；回导�
   const run = catalog.getRun();
   assert.deepEqual([run.fileRelPath, run.adjustments, run.stats, run.createdAt], ['runs/r2b.sqlite', { rows: 1, added: 1 }, { writtenOff: 3 }, 't2']);
   // 新的运行不沿用上一次的调整。
+  catalog.saveRun(runEntry('r3'), 't3');
+  // 设置类写入与作废结果同一个事务：作废失败时，前面写的设置也不留下。
+  db.exec("CREATE TRIGGER block_run_delete BEFORE DELETE ON position_recon_runs BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END");
+  const writeSetting = () => db.exec("INSERT INTO position_recon_versions (period, last_version) VALUES ('setting-probe', 1)");
+  const probe = () => db.prepare("SELECT COUNT(*) AS total FROM position_recon_versions WHERE period = 'setting-probe'").get().total;
+  assert.throws(() => catalog.discardRunWith(writeSetting), /模拟写入失败/);
+  assert.deepEqual([probe(), catalog.getRun().fileRelPath], [0, 'runs/r3.sqlite']);
+  db.exec('DROP TRIGGER block_run_delete');
+  assert.equal(catalog.discardRunWith(writeSetting), 'runs/r3.sqlite');
+  assert.deepEqual([probe(), catalog.getRun()], [1, null]);
+  db.exec("DELETE FROM position_recon_versions WHERE period = 'setting-probe'");
   catalog.saveRun(runEntry('r3'), 't3');
   assert.equal(catalog.getRun().adjustments, null);
   assert.equal(catalog.discardRun(), 'runs/r3.sqlite');

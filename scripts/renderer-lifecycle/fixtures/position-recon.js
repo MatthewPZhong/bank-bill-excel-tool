@@ -69,14 +69,14 @@ module.exports = async ({ js, load, reset, assert, test }) => {
             operators: ['等于', '包含'], fields: ['业务主键', '订单号', '关联原单号', '备注', '扩展信息'], separators: { '': '不拆分', space: '空格', slash: '/' },
             partialSeparator: 'partial', partialStartMax: 200, maxToleranceDays: 3660 } })),
         saveConfig: (payload) => pr.respond('saveConfig', payload, () => { pr.config = payload.config; pr.discard(); return { status: 'success', config: payload.config, message: '配置已保存' }; }),
-        run: () => pr.respond('run', undefined, () => { pr.discard(); pr.run = { period: pr.period, channels: pr.channels(), stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z' };
+        run: () => pr.respond('run', undefined, () => { pr.discard(); pr.run = { period: pr.period, channels: pr.channels(), stats: stats(), adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-' + pr.count('run') };
           return { status: 'success', run: pr.run, message: '运行完成：待销账 6 行，精准命中 2 行，模糊命中 2 行，未命中 2 行' }; }),
         importAdjustments: () => pr.respond('importAdjustments', undefined, () => {
           pr.run.adjustments = { rows: 2, added: 1, changed: 0, cancelled: 1, unchanged: 0, halfPairs: 1, fileName: '待确认表.xlsx' };
           pr.run.stats = stats({ writtenOff: 4, fuzzy: 1, manual: 1, missed: 2, adjustments: 2,
             perChannel: [{ channel: 'JPM-US', rows: 7, participated: 6, precise: 2, fuzzy: 1, manual: 1, writtenOff: 4, missed: 2 }] });
           return { status: 'success', summary: pr.run.adjustments, run: pr.run, message: '已读取 2 行调整：新增销账 1 行，改值 0 行，取消销账 1 行；其中 1 行只调整了一对中的一行，请核对另一行' }; }),
-        confirm: () => pr.respond('confirm', undefined, () => { const version = pr.batches.filter((batch) => batch.period === pr.run.period).length + 1;
+        confirm: (payload) => pr.respond('confirm', payload, () => { const version = pr.batches.filter((batch) => batch.period === pr.run.period).length + 1;
           const batch = { id: pr.batches.length + 1, batchNo: pr.run.period + 'v' + version, period: pr.run.period, version, channels: pr.run.channels, stats: pr.run.stats,
             confirmedAt: '2026-12-21T18:10:00.000Z', current: true };
           pr.batches.unshift(batch); pr.run = null;
@@ -181,6 +181,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       const out = {};
       pr.press('RunBtn'); await pr.settle();
       out.running = { status: pr.status(), disabled: pr.disabled(), leave: pr.ui.leave().status, select: document.getElementById('positionReconciliationFunctionSelect').disabled };
+      // 运行完成后的状态刷新失败：主面板仍须换成这次的结果。
+      pr.results.getState = [{ status: 'error', message: '读取失败' }];
       pr.hold.run.resolve(); await pr.settle();
       out.ran = { status: pr.status(), tone: pr.tone(), disabled: pr.disabled() };
       pr.press('LinkedTableManagerBtn'); await pr.settle();
@@ -189,6 +191,11 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.press('LinkedTableManagerBtn'); await pr.settle();
       out.cancelledExport = pr.status() === out.pendingExport.status;
 
+      // 读不到当前状态时不打开确认框（手里的可能是上一份结果）。
+      pr.results.getState = [{ status: 'error', message: '读取失败' }];
+      pr.press('ExportBtn'); await pr.settle();
+      out.staleRefused = { title: pr.title(), text: pr.text() };
+      pr.click('confirm'); await pr.settle();
       pr.press('ExportBtn'); await pr.settle();
       const footer = () => [...pr.top().querySelectorAll('.dialog-actions button')].map((button) => [button.textContent, button.className.split(' ')[0]]);
       out.confirmDialog = { title: pr.title(), footer: footer(), text: pr.text() };
@@ -201,7 +208,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.click('import-adjustments'); await pr.settle();
       out.adjusted = { title: pr.title(), text: pr.text() };
       pr.click('confirm'); await pr.settle();
-      out.confirmed = { modals: pr.root.children.length, status: pr.status(), disabled: pr.disabled(), confirms: pr.count('confirm') };
+      out.confirmed = { modals: pr.root.children.length, status: pr.status(), disabled: pr.disabled(), confirms: pr.count('confirm'), payload: pr.last('confirm') };
       pr.press('LinkedTableManagerBtn'); await pr.settle();
       out.finalExport = pr.status();
       pr.ui.commands.confirm(); await pr.settle();
@@ -232,6 +239,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.match(result.adjusted.text, /将销账 4 行/);
     assert.match(result.adjusted.text, /已读入调整「待确认表\.xlsx」共 2 行：新增销账 1 行，改值 0 行，取消销账 1 行；其中 1 行只调整了一对中的一行，请核对另一行。/);
     assert.deepEqual([result.confirmed.modals, result.confirmed.confirms], [0, 1]);
+    assert.deepEqual(result.confirmed.payload, { revision: 'rev-1' }, '确认带上确认框里显示的那份结果的标识');
+    assert.equal(result.staleRefused.title, '结果确认');
+    assert.match(result.staleRefused.text, /读取当前的运行结果失败/);
     assert.match(result.confirmed.status, /已确认，批次 2026-12v1.*可点击【导出文件】导出平盘订单销账表，到差错中心导入销账。/);
     assert.deepEqual(result.confirmed.disabled, [false, false, false, false, true]);
     assert.match(result.finalExport, /^已导出 4 行/);
@@ -305,6 +315,18 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       out.closeGuard = pr.title();
       pr.click('cancel'); await pr.settle();
 
+      // 数字框填了一半（浏览器给出的值是空的）：不能当成留空，保存与切换渠道都拦下。
+      const tolerance = form().querySelector('[data-field="tolerance"]');
+      Object.defineProperty(tolerance, 'validity', { configurable: true, get: () => ({ badInput: true }) });
+      card().querySelector('[data-action="save"]').click(); await pr.settle();
+      out.unfinished = { title: pr.title(), saves: pr.count('saveConfig') };
+      pr.click('confirm'); await pr.settle();
+      const channelSelect = card().querySelector('[data-field="config-channel"]');
+      channelSelect.value = ''; channelSelect.dispatchEvent(new Event('change', { bubbles: true })); await pr.settle();
+      out.unfinishedSwitch = { title: pr.title(), channel: channelSelect.value };
+      pr.click('confirm'); await pr.settle();
+      delete tolerance.validity;
+
       card().querySelector('[data-action="save"]').click(); await pr.settle();
       out.saveConfirm = { title: pr.title(), text: pr.text(), saves: pr.count('saveConfig') };
       pr.click('confirm'); await pr.settle();
@@ -336,6 +358,8 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.equal(result.guard.title, '放弃改动');
     assert.deepEqual(result.stayed, { heading: '平盘订单销账处理', top: '配置/数据管理' });
     assert.equal(result.closeGuard, '放弃改动');
+    assert.deepEqual(result.unfinished, { title: '配置未填完', saves: 0 });
+    assert.deepEqual(result.unfinishedSwitch, { title: '配置未填完', channel: 'JPM-US' });
     assert.equal(result.saveConfirm.title, '保存配置');
     assert.match(result.saveConfirm.text, /当前尚未确认的运行结果（含已读入的调整）会作废，需要重新运行。/);
     assert.equal(result.saveConfirm.saves, 0);

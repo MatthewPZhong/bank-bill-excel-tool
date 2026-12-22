@@ -5,9 +5,9 @@
 //   null                    空单元格
 //   '文本'                  文本单元格
 //   { v, f, t }             其他单元格：v 写出值（数值 / 布尔 / 文本），f 写出时的数字格式（无则 null），t 比较用文本
-// 比较用文本：数值取原表的十进制写法（不经浮点）；带日期格式的数值与日期单元格取 YYYY-MM-DD（带时间时保留到秒）。
+// 比较用文本：数值取规范十进制写法（不经浮点）；日历日期（带日期格式的数值、日期类型单元格）取 YYYY-MM-DD（带时间时保留到秒）。
 const { projectOutputCell } = require('../xlsx/model');
-const { classifyExcelNumberFormat } = require('../xlsx/number-date');
+const { classifyNumberFormatFor } = require('../xlsx/number-date');
 const { canonicalizeDecimal } = require('../../main-process/financial-decimal');
 
 const DAY_MS = 86400000;
@@ -38,31 +38,46 @@ function canonicalNumberText(lexical) {
   try { return canonicalizeDecimal(lexical); } catch (_error) { return lexical; }
 }
 
+// 这个数值是不是日历日期（按它实际用到的那一段格式看）。只显示时间的（时刻、时长）、按金额那一段显示的、
+// 条件写得看不出用哪一段的都不是：按原数值存取，1904 工作簿里也不做日期换算（换算会给金额、时长加 1462）。
+function isCalendarDate(cell) {
+  // 公共分类会把 AM/PM 里的 m 当成月份，先去掉。
+  const format = classifyNumberFormatFor(String(cell.sourceFormat || 'General').replace(/am\/pm|a\/p/gi, ''), cell.rawLexicalValue);
+  return Boolean(format) && (format.kind === 'date' || format.kind === 'datetime');
+}
+
+// 🔴 比较用文本 t 一律由实际写出的值推出：把导出的文件再读进来，得到的 t 与导入时相同（回导调整靠它按业务主键认行）。
 function encodeCell(cell) {
   if (!cell || cell.cellType === 'blank') return null;
   if (cell.cellType === 'text') return String(cell.decodedSemanticValue ?? '');
-  const projected = projectOutputCell(cell);
-  const value = projected.value && typeof projected.value === 'object' ? String(projected.value.error) : projected.value;
+  const calendar = cell.cellType === 'number' && isCalendarDate(cell);
+  // 共享的写出口径按整条格式判断日期并做 1904 换算；不是日历日期的数值按 1900 处理，即不换算。
+  const projected = projectOutputCell(cell.cellType === 'number' && !calendar ? { ...cell, sourceDateSystem: 1900 } : cell);
+  let value = projected.value && typeof projected.value === 'object' ? String(projected.value.error) : projected.value;
   let format = projected.numFmtOverride;
   let text = rawText(cell);
   const sourceFormat = cell.sourceFormat || 'General';
   // 写出时没有另给格式的数值、日期单元格沿用原格式（日期类型的单元格写出的是序号，没有格式会显示成裸数字）。
   if (format === null && (cell.cellType === 'number' || cell.cellType === 'date')) format = sourceFormat === 'General' ? null : sourceFormat;
-  if (cell.cellType === 'number') {
-    const { kind } = classifyExcelNumberFormat(String(sourceFormat).replace(/am\/pm|a\/p/gi, ''));
-    if (kind === 'date' || kind === 'datetime') text = serialToDateText(cell.rawLexicalValue, cell.sourceDateSystem === 1904) || text;
-    // 其余数值取规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2，单号、业务主键、日期按这个文本比较，
-    //   与写出的值（数值 123）再读回来得到的文本一致。
-    else text = canonicalNumberText(text);
-  } else if (cell.cellType === 'date') {
-    // 日期类型取所写的年月日时分秒，不做时区换算：去掉小数秒与时区后缀（Z、+08:00）。
-    text = text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
+  if (calendar || cell.cellType === 'date') {
+    // 日期：写出的是 1900 日期系统的序号，文本取它对应的年月日（带时间时到秒）。日期类型不做时区换算。
+    const fromSerial = typeof value === 'number' ? serialToDateText(String(value), false) : null;
+    if (fromSerial) text = fromSerial;
+    else if (cell.cellType === 'date') text = text.replace('T', ' ').replace(/(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i, '');
+    // 换不成序号、只能按文本写出的，写出的就是比较用的这段文本。
+    if (typeof value === 'string') { value = text; format = '@'; }
+  } else if (cell.cellType === 'number') {
+    // 其余数值取规范十进制写法：同一个数在文件里可以写成 123、123.0 或 1.23E2。
+    text = canonicalNumberText(text);
+    // 位数太多只能按文本写出时，写出的就是这个规范写法（否则写出 "123.0"、读回来就不再是 "123"）。
+    if (typeof value === 'string') value = text;
   } else if (cell.cellType === 'boolean') {
     text = cell.decodedSemanticValue ? 'TRUE' : 'FALSE';
   }
   return { v: value === undefined ? null : value, f: format || null, t: text };
 }
 
+// 比较用文本：首尾空白不计（含不换行空格等；单号、业务主键、渠道、币种都按这个比，见 spec I21）。
 function textOf(stored) {
   if (stored === null || stored === undefined) return '';
   return (typeof stored === 'string' ? stored : String(stored.t ?? '')).trim();

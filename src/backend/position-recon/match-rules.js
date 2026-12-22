@@ -167,10 +167,26 @@ function normalizeConfig(raw) {
   for (const [name, profile] of Object.entries(channelsRaw)) {
     const channel = String(name).trim();
     if (!channel) fail('按渠道配置缺少换汇渠道名');
+    // 普通对象上给 __proto__ 赋值不会留下这一项，这个渠道的配置会悄悄丢掉。
+    if (channel === '__proto__') fail('换汇渠道名称不能是「__proto__」');
     if (Object.hasOwn(channels, channel)) fail(`换汇渠道「${channel}」的配置重复`);
     channels[channel] = normalizeProfile(profile, `换汇渠道「${channel}」：`);
   }
   return { general: normalizeProfile(raw.general, '通用配置：'), channels };
+}
+
+// 读回已保存的配置：保存时写下的总是规范化后的完整结构，读回来缺了哪一层（内容损坏、被改写）都不能当成“没设置过”而补默认值——
+// 日期边界、按渠道的规则会悄悄失效。rawText 为 null / undefined 表示从未保存。
+function parseStoredConfig(rawText) {
+  if (rawText === null || rawText === undefined) return defaultConfig();
+  let raw;
+  try { raw = JSON.parse(rawText); } catch (_error) { return fail('已保存的配置内容无法读取，请重新保存一次配置'); }
+  const complete = (profile) => isPlainObject(profile) && isPlainObject(profile.backfill) && isPlainObject(profile.precise)
+    && isPlainObject(profile.fuzzy) && Object.hasOwn(profile.fuzzy, 'dateTolerance');
+  if (!isPlainObject(raw) || !complete(raw.general) || !isPlainObject(raw.channels) || !Object.values(raw.channels).every(complete)) {
+    fail('已保存的配置内容不完整，请重新保存一次配置');
+  }
+  return normalizeConfig(raw);
 }
 
 function extractFeature(value, featureValue) {
@@ -210,5 +226,4 @@ function compileProfile(config, channel) {
 
 module.exports = {
   ConfigError, PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS,
-  defaultProfile, defaultConfig, normalizeProfile, normalizeConfig, compileProfile, extractFeature, compareText
-};
+  defaultProfile, defaultConfig, normalizeProfile, normalizeConfig, compileProfile, extractFeature, compareText, parseStoredConfig };

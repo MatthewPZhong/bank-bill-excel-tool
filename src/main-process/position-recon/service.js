@@ -14,7 +14,7 @@ const {
   W, PERIOD_RE, batchNo: formatBatchNo
 } = require('../../backend/position-recon/definitions');
 const { textOf } = require('../../backend/position-recon/cells');
-const { normalizeConfig, defaultConfig, PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS } = require('../../backend/position-recon/match-rules');
+const { normalizeConfig, defaultConfig, PARTIAL_SEPARATOR, PARTIAL_START_MAX, MAX_TOLERANCE_DAYS, parseStoredConfig } = require('../../backend/position-recon/match-rules');
 const { openReadonly, readMeta } = require('../../backend/position-recon/files');
 const { FEATURE_FILTER_SEPARATOR_LABELS } = require('../../backend/file-service/feature-filter');
 const { targetIdentity, isInsideDirectory } = require('../biz-op-check/target-identity');
@@ -92,12 +92,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     if (!raw) return null;
     try { return JSON.parse(raw); } catch (_error) { return null; }
   }
-  // 已保存的销账配置。存过但读不出来（内容损坏）时不能当成“没设置过”而改用默认值：日期边界、按渠道的规则会悄悄失效。
-  function readConfigSetting() {
-    const raw = settings.get(SETTING_KEYS.config);
-    if (!raw) return null;
-    try { return JSON.parse(raw); } catch (_error) { throw new Error('已保存的配置内容无法读取，请重新保存一次配置'); }
-  }
+
 
   // 启动清理：清空 staging；删除目录表没有登记的本模块文件；目录表登记了但文件确实已丢失的行删除并记日志。
   function initialize() {
@@ -189,13 +184,15 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     const period = typeof storedPeriod === 'string' && PERIOD_RE.test(storedPeriod) ? storedPeriod : null;
     let config;
     let configError = null;
-    try { config = normalizeConfig(readConfigSetting()); } catch (error) {
+    // 存过但读不出来、结构不完整时不改用默认值运行（见 parseStoredConfig）。
+    try { config = parseStoredConfig(settings.get(SETTING_KEYS.config)); } catch (error) {
       config = defaultConfig();
       configError = error && error.message ? error.message : String(error);
     }
     const channels = channelsOf(assignment, selection);
     const fingerprint = digest({ inputs: INPUT_ORDER.map((kind) => (inputs.get(kind) ? [kind, inputs.get(kind).sha256, inputs.get(kind).importedAt] : [kind])),
-      selection, channels, period, config });
+      // 配置无效时指纹里记的是“无效”：此前的运行结果、批次都不算当前的，不能照着默认配置去调整或确认。
+      selection, channels, period, config: configError ? { invalid: configError } : config });
     return { inputs, assignment, selection, channels, period, config, configError, fingerprint };
   }
   function stageOf(snap, run, latest) {
@@ -206,7 +203,10 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     if (latest && latest.inputFingerprint === snap.fingerprint) return STAGES.CONFIRMED;
     return STAGES.READY;
   }
-  const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: run.stats, adjustments: run.adjustments, createdAt: run.createdAt } : null);
+  // revision：这份运行结果的标识（每次运行、每次回导调整都会换一份结果文件）。确认时带回来，核对确认的就是界面上显示的那一份。
+  const revisionOf = (run) => path.basename(run.fileRelPath, '.sqlite');
+  const runView = (run) => (run ? { period: run.period, channels: run.channels, stats: run.stats, adjustments: run.adjustments, createdAt: run.createdAt,
+    revision: revisionOf(run) } : null);
   const batchView = (batch) => (batch ? { id: batch.id, batchNo: batch.batchNo, period: batch.period, version: batch.version,
     channels: batch.channels, stats: batch.stats, confirmedAt: batch.confirmedAt } : null);
   // 运行结果与当前输入不符（正常不会出现：换输入、改设置时已作废）时不再使用。这里只判断、不删除：
@@ -272,13 +272,15 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     return { status: 'success', imported: Boolean(item), fileName: item ? item.fileName : null, importedAt: item ? item.importedAt : null,
       rowCount: item ? item.rowCount : 0, options: assignmentOptions(snap.assignment), selection: snap.selection, channels: snap.channels };
   }
-  // 设置类写入：与后台任务互斥；成功后作废未确认的运行结果（spec I12）。
+  // 设置类写入：与后台任务互斥；写设置与作废未确认的运行结果（spec I12）在同一个主库事务里，
+  // 失败时两者都不生效（不会出现“提示保存失败、新设置却已生效”）。work 只做校验，返回 { key, value, entry, ...结果 }。
   function saveSetting(work) {
     return exclusive('settings', async () => {
-      const result = work(snapshot());
+      const { key, value, entry, ...result } = work(snapshot());
       if (result.status !== 'success') return result;
-      const runFile = catalog.discardRun();
+      const runFile = catalog.discardRunWith(() => settings.set(key, value));
       removeRels([runFile]);
+      log(entry);
       return { ...result, runDiscarded: Boolean(runFile) };
     });
   }
@@ -288,17 +290,16 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       const channels = channelsOf(snap.assignment, selection);
       if (!snap.assignment) return { status: 'error', message: '请先导入平盘渠道分工表' };
       if (!channels.length) return { status: 'error', message: '所选分工在分工表里没有对应的换汇渠道' };
-      settings.set(SETTING_KEYS.selection, JSON.stringify(selection));
-      log({ level: 'info', message: `${FEATURE_NAME}：已设置渠道分工`, details: { channels: channels.length } });
-      return { status: 'success', selection, channels, message: `渠道分工已保存，共 ${channels.length} 个换汇渠道` };
+      return { status: 'success', selection, channels, message: `渠道分工已保存，共 ${channels.length} 个换汇渠道`,
+        key: SETTING_KEYS.selection, value: JSON.stringify(selection),
+        entry: { level: 'info', message: `${FEATURE_NAME}：已设置渠道分工`, details: { channels: channels.length } } };
     });
   }
   function savePeriod({ period }) {
     return saveSetting(() => {
       if (typeof period !== 'string' || !PERIOD_RE.test(period)) return { status: 'error', message: '请选择有效的对账账期' };
-      settings.set(SETTING_KEYS.period, period);
-      log({ level: 'info', message: `${FEATURE_NAME}：已设置对账账期`, details: { period } });
-      return { status: 'success', period, message: `对账账期已设为 ${period}` };
+      return { status: 'success', period, message: `对账账期已设为 ${period}`, key: SETTING_KEYS.period, value: period,
+        entry: { level: 'info', message: `${FEATURE_NAME}：已设置对账账期`, details: { period } } };
     });
   }
   function getConfig() {
@@ -316,9 +317,8 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
         if (error && error.code === 'POSITION_RECON_CONFIG_INVALID') return { status: 'error', message: error.message };
         throw error;
       }
-      settings.set(SETTING_KEYS.config, JSON.stringify(normalized));
-      log({ level: 'info', message: `${FEATURE_NAME}：已保存销账处理配置`, details: { channelProfiles: Object.keys(normalized.channels).length } });
-      return { status: 'success', config: normalized, message: '配置已保存' };
+      return { status: 'success', config: normalized, message: '配置已保存', key: SETTING_KEYS.config, value: JSON.stringify(normalized),
+        entry: { level: 'info', message: `${FEATURE_NAME}：已保存销账处理配置`, details: { channelProfiles: Object.keys(normalized.channels).length } } };
     });
   }
 
@@ -394,11 +394,15 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
     }));
   }
 
-  function confirm() {
+  // revision：界面上显示的那份运行结果的标识；给了就须与当前这份一致（期间重跑过、调整过则不确认）。
+  function confirm({ revision } = {}) {
     return exclusive('confirm', async () => {
       const snap = snapshot();
       const run = currentRun(snap);
       if (!run) return { status: 'error', message: '没有待确认的运行结果，请先运行' };
+      if (revision !== undefined && revision !== revisionOf(run)) {
+        return { status: 'error', message: '运行结果在打开确认框之后已变化（重新运行或调整过），请关闭后重新点击【结果确认】核对' };
+      }
       const version = catalog.nextVersion(run.period);
       const batchNo = formatBatchNo(run.period, version);
       return withStaging(async (stagingDir) => {
@@ -411,7 +415,7 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
         try {
           saved = catalog.confirmBatch({ period: run.period, version, batchNo, channels: run.channels, stats, inputFingerprint: run.inputFingerprint,
             inputs: INPUT_ORDER.map((kind) => { const item = snap.inputs.get(kind); return { kind, fileName: item.fileName, sha256: item.sha256, rowCount: item.rowCount }; }),
-            fileRelPath }, now().toISOString());
+            fileRelPath, runFile: run.fileRelPath }, now().toISOString());
         } catch (error) {
           removeQuietly(resolveRel(fileRelPath));
           throw error;

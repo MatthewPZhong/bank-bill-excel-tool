@@ -184,3 +184,14 @@ test('配对序号按每对靠前那行的行序编号', () => {
   const { outcomes } = run(rows);
   assert.deepEqual(rows.map((item) => outcomes.get(item.seq).pairNo), [1, 2, 2, 1]);
 });
+
+test('轧平键不会被字段内容冒充：币种里夹着控制字符拼出相同的串也不算轧平', () => {
+  // 两行的币种、金额实际并不互抵；旧的键用 U+0001 把四个字段连起来，这两行会连出同一个串。
+  const a = row({ 卖出币种: 'USD\u000110\u0001GBP', 卖出金额: '100', 买入币种: 'EUR', 买入金额: '92' });
+  const b = row({ 卖出币种: 'GBP\u0001100\u0001EUR', 卖出金额: '92', 买入币种: 'USD', 买入金额: '10' });
+  assert.equal(run([a, b]).outcomes.size, 0);
+  // 渠道与订单类型的分组同理。
+  const c = row({ 换汇渠道: 'JPM\u0001平盘交易单', 订单类型: 'X' });
+  const d = reverse({ 换汇渠道: 'JPM', 订单类型: '平盘交易单\u0001X' });
+  assert.equal(run([c, d]).outcomes.size, 0);
+});

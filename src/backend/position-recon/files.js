@@ -4,7 +4,7 @@
 //   inputs/<uuid>.sqlite   一份输入表（差错中心全量表 / 平盘交易对账单 / 账单修复表）：rows
 //   runs/<uuid>.sqlite     当前待确认的运行结果：writeoff_rows、statement_rows、adjustments、final_rows、matching_rows
 //   batches/<uuid>.sqlite  一个已确认批次：结构同运行结果，final_rows / matching_rows 已按调整与确认状态重算
-// 输入与批次文件在 staging 里写好、fsync 后由服务改名到位，之后只读；运行结果文件在回导调整时由后台线程改写 adjustments。
+// 三类文件都在 staging 里写好、fsync 后由服务改名到位，之后只读；回导调整是复制当前结果另起一份、重算后由主库事务切换过去。
 const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 

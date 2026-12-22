@@ -534,3 +534,96 @@ test('单号、业务主键存成数值时：与文本写法的同一个号相�
   assert.deepEqual([adjusted.summary.cancelled, adjusted.summary.halfPairs], [1, 1]);
   assert.deepEqual(service.listRows({ source: 'run', section: 'writeoff' }).rows.map((row) => String(row[0])), ['1003']);
 });
+
+test('分工表的换汇渠道与全量表同一口径：数值渠道认得上，写法不同的同一个数算重复；数组公式、超出列数上限的内容不导入', async (t) => {
+  const { make, file } = await setup(t);
+  const service = make();
+  const inputs = await writeInputs(file);
+  const headers = ['序号', '换汇渠道', '现有分工'];
+  const assignment = (name, rows, head = headers) => writeBook(file(name), [['Sheet1', head, rows]]);
+  // 全量表里的渠道是文本 "123"，分工表里是数值 123：同一个渠道。
+  inputs[INPUT_KINDS.SOURCE] = await writeBook(file('numeric-channel.xlsx'), [['Sheet1', WRITEOFF_HEADERS, [
+    writeoffRow({ 换汇渠道: '123' }), reverseRow({ 换汇渠道: 123 })]]]);
+  inputs[INPUT_KINDS.ASSIGNMENT] = await assignment('numeric.xlsx', [[1, 123, 'Alex'], [2, 'CITI-SG', 'Blake']]);
+  for (const [kind, filePath] of Object.entries(inputs)) assert.equal((await service.importFile({ kind, filePath })).status, 'success');
+  assert.deepEqual((await service.saveAssignment({ column: '现有分工', value: 'Alex' })).channels, ['123']);
+  await service.savePeriod({ period: '2026-12' });
+  assert.equal((await service.run()).run.stats.participated, 2);
+
+  const importAssignment = async (...args) => service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePath: await assignment(...args) });
+  // 数值 123 与文本 "123" 分给两个人：归属有歧义，不导入。
+  const duplicated = await importAssignment('dup-numeric.xlsx', [[1, 123, 'Alex'], [2, '123', 'Blake']]);
+  assert.equal(duplicated.status, 'rejected');
+  assert.match(duplicated.errors[0].message, /换汇渠道「123」与第 2 行重复/);
+
+  // 数组公式起始格在「序号」列，结果铺到换汇渠道、分工列：那两格没有公式标记，只能靠起始格发现。
+  const arrayFormula = await importAssignment('array.xlsx', [[{ formula: 'E2:G2', result: 1, shareType: 'array', ref: 'A2:C2' }, 'JPM-US', 'Alex']]);
+  assert.equal(arrayFormula.status, 'rejected');
+  assert.match(arrayFormula.errors[0].message, /第 1 列含公式，请把整张分工表粘贴为数值后再导入/);
+
+  // 第 201 列还有一个「换汇渠道」：不能略过不看。
+  const wideHeader = [...headers];
+  wideHeader[200] = '换汇渠道';
+  const wideRow = [1, 'JPM-US', 'Alex'];
+  wideRow[200] = 'CITI-SG';
+  const wide = await importAssignment('wide.xlsx', [wideRow], wideHeader);
+  assert.equal(wide.status, 'rejected');
+  assert.match(wide.errors[0].message, /分工表最多 200 列，第 201 列还有内容/);
+
+  const reserved = await importAssignment('reserved.xlsx', [[1, '__proto__', 'Alex']]);
+  assert.match(reserved.errors[0].message, /换汇渠道名称不能是「__proto__」/);
+  // 原分工表与运行结果都还在。
+  assert.equal(service.getState().stage, STAGES.PENDING);
+});
+
+test('保存设置与作废运行结果一起生效或一起不生效；配置结构不完整时原结果不能调整或确认', async (t) => {
+  const { service, make, db, store, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  await service.saveConfig({ config: { general: { fuzzy: { dateTolerance: 0 } } } });
+  assert.equal((await service.run()).status, 'success');
+  const savedConfig = store.get('position_recon_writeoff_config_v1');
+
+  // 作废运行结果失败：设置不写入，返回失败，原结果照旧可用。
+  const real = createPositionReconRepository(db);
+  const failing = make({ catalog: { ...real, discardRunWith() { throw new Error('模拟主库写入失败'); } } });
+  const failed = await failing.saveConfig({ config: { general: { fuzzy: { dateTolerance: null } } } });
+  assert.equal(failed.status, 'error');
+  assert.equal((await failing.savePeriod({ period: '2027-01' })).status, 'error');
+  assert.deepEqual([store.get('position_recon_writeoff_config_v1'), store.get('position_recon_period_v1')], [savedConfig, '2026-12']);
+  assert.equal(service.getState().stage, STAGES.PENDING);
+
+  // 存下来的配置缺了一层（不是语法错误）：同样算无效，不补默认值；原结果不再算当前的。
+  for (const broken of ['null', '', '{"general":{"fuzzy":0},"channels":{}}']) {
+    store.set('position_recon_writeoff_config_v1', broken);
+    const state = service.getState();
+    assert.match(state.configError, /无法读取|不完整/, broken);
+    assert.deepEqual([state.stage, state.run], [STAGES.READY, null], broken);
+    assert.equal((await service.run()).status, 'error');
+    assert.equal((await service.confirm()).status, 'error');
+    assert.equal((await service.importAdjustments({ filePath: file('none.xlsx') })).status, 'error');
+  }
+  store.set('position_recon_writeoff_config_v1', savedConfig);
+  assert.equal(service.getState().stage, STAGES.PENDING);
+});
+
+test('确认须是界面上显示的那一份结果：重跑或调整后，拿旧标识确认不通过', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const first = (await service.run()).run.revision;
+  assert.match(first, /^[0-9a-f-]{36}$/);
+  const adjusted = await service.importAdjustments({ filePath: await writeBook(file('adjust.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [writeoffRow({ 业务主键: 'KA' })]]]) });
+  assert.notEqual(adjusted.run.revision, first, '调整换了一份结果文件，标识随之变化');
+  const second = (await service.run()).run.revision;
+  assert.notEqual(second, adjusted.run.revision);
+  for (const stale of [first, adjusted.run.revision, '']) {
+    const refused = await service.confirm({ revision: stale });
+    assert.equal(refused.status, 'error');
+    assert.match(refused.message, /运行结果在打开确认框之后已变化/);
+  }
+  assert.equal(service.getState().stage, STAGES.PENDING);
+  const confirmed = await service.confirm({ revision: second });
+  assert.equal(confirmed.status, 'success', confirmed.message);
+  assert.equal(confirmed.batch.stats.writtenOff, 4, '确认的是重跑后的结果（调整已随重跑作废）');
+});

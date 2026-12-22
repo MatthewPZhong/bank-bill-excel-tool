@@ -249,7 +249,7 @@ contextBridge.exposeInMainWorld('desktopApi', {
     saveConfig: (payload) => ipcRenderer.invoke('positionRecon:config:save', payload),
     run: () => ipcRenderer.invoke('positionRecon:run'),
     importAdjustments: () => ipcRenderer.invoke('positionRecon:adjustments:import'),
-    confirm: () => ipcRenderer.invoke('positionRecon:confirm'),
+    confirm: (payload) => ipcRenderer.invoke('positionRecon:confirm', payload),
     exportFile: (payload) => ipcRenderer.invoke('positionRecon:export', payload),
     listData: () => ipcRenderer.invoke('positionRecon:data:list'),
     listRows: (payload) => ipcRenderer.invoke('positionRecon:data:rows', payload),

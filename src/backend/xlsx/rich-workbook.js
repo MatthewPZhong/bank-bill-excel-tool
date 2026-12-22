@@ -66,6 +66,8 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
     // options.spilledSharedStrings：同一文件已由另一个线程载入并写到临时文件的共享字符串（见 describeSharedStringsSpill）。
     const spilled = options.spilledSharedStrings;
     if (spilled && spilled.entryPath !== sharedStringsEntry?.fileName) throw invalid('共享字符串与工作簿不对应');
+    // 别处载入的共享字符串已经按那一次的口径解过码，这里再要求严格解码也查不出来：两个选项不能同时用。
+    if (spilled && options.rejectUppercaseXstringEscape === true) throw invalid('严格解码不能复用已载入的共享字符串');
     const readBudgets = { lruMaxEntries: options.lruMaxEntries, cacheMaxBytes: options.cacheMaxBytes,
       directReadCacheBytes: options.directReadCacheBytes, strictClose: true };
     sharedStrings = spilled ? openSpilledSharedStrings(spilled, readBudgets)

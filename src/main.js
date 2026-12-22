@@ -7324,7 +7324,9 @@ function registerPositionReconHandlers() {
     if (!filePath) return { status: 'cancelled' };
     return service.importAdjustments({ filePath });
   });
-  supportIpcHandle('positionRecon:confirm', '确认平盘订单销账结果', () => getPositionReconService().confirm());
+  // revision 必带：确认的须是确认框里显示的那份运行结果。
+  supportIpcHandle('positionRecon:confirm', '确认平盘订单销账结果', (_event, payload) => getPositionReconService().confirm({
+    revision: String(payload && payload.revision !== undefined && payload.revision !== null ? payload.revision : '') }));
   // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的销账表）；带 section：数据管理的一键导出。
   supportIpcHandle('positionRecon:export', '导出平盘对账文件', async (_event, payload) => {
     const service = getPositionReconService();

@@ -85,6 +85,8 @@ function createPositionReconRepository(db) {
       });
     },
     discardRun() { return transaction(db, () => takeRun()); },
+    // 设置类写入：write（写设置）与作废运行结果在同一个事务里，要么都生效要么都不生效。返回被作废的结果文件。
+    discardRunWith(write) { return transaction(db, () => { write(); return takeRun(); }); },
 
     nextVersion(period) {
       const row = db.prepare('SELECT last_version AS lastVersion FROM position_recon_versions WHERE period = ?').get(period);
@@ -95,6 +97,9 @@ function createPositionReconRepository(db) {
       return transaction(db, () => {
         const row = db.prepare('SELECT last_version AS lastVersion FROM position_recon_versions WHERE period = ?').get(entry.period);
         if (entry.version !== (row ? row.lastVersion : 0) + 1) throw new Error('批次序号已变化，请重新确认');
+        // 确认的须是生成这份批次文件时读的那份运行结果。
+        const current = db.prepare('SELECT file_rel_path AS fileRelPath FROM position_recon_runs WHERE id = 1').get();
+        if (entry.runFile !== undefined && (!current || current.fileRelPath !== entry.runFile)) throw new Error('运行结果已变化，请重新确认');
         db.prepare(`INSERT INTO position_recon_versions (period, last_version) VALUES (?, ?)
           ON CONFLICT(period) DO UPDATE SET last_version = excluded.last_version`).run(entry.period, entry.version);
         const id = Number(db.prepare(`INSERT INTO position_recon_batches (period, version, batch_no, channels_json, stats_json,

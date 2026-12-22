@@ -16,7 +16,8 @@ const { W, RESULT_UNPROCESSED, PAIRABLE_ORDER_TYPES, MATCH_FIELDS, WRITEOFF_HEAD
 const { textOf, amountOf, dayOf } = require('./cells');
 const { compileProfile, extractFeature, compareText } = require('./match-rules');
 
-const SEP = '\u0001';
+// 轧平键：四个字段各自成一项，字段内容里有什么字符都不会与别的组合撞在一起。
+const keyOf = (...parts) => JSON.stringify(parts);
 
 // cells：存放格式的 24 个单元格；remark / extension：从平盘交易对账单带出的文本。
 function buildRowView({ seq, cells, remark = '', extension = '' }) {
@@ -35,8 +36,8 @@ function buildRowView({ seq, cells, remark = '', extension = '' }) {
     orderType: fields[W.orderType],
     participated: fields[W.result] === RESULT_UNPROCESSED,
     day: dayOf(cells[W.billDate]),
-    balanceKey: balanced ? [sellCurrency, sellAmount, buyCurrency, buyAmount].join(SEP) : null,
-    counterKey: balanced ? [buyCurrency, buyAmount, sellCurrency, sellAmount].join(SEP) : null
+    balanceKey: balanced ? keyOf(sellCurrency, sellAmount, buyCurrency, buyAmount) : null,
+    counterKey: balanced ? keyOf(buyCurrency, buyAmount, sellCurrency, sellAmount) : null
   };
 }
 
@@ -54,7 +55,7 @@ function pairRows(rows, { config }) {
     if (!row.participated) continue;
     participated += 1;
     if (!PAIRABLE_ORDER_TYPES.includes(row.orderType) || !row.channel || row.balanceKey === null) continue;
-    pushTo(groups, `${row.channel}${SEP}${row.orderType}`, row);
+    pushTo(groups, keyOf(row.channel, row.orderType), row);
   }
   const pairs = [];
   for (const members of groups.values()) {

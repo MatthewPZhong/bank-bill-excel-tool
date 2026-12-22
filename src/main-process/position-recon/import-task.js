@@ -105,7 +105,11 @@ function readAssignment(scan, errors) {
       if (row.rowIndex !== 1) { errors.add(row.rowIndex, '表头必须位于第一行'); header = []; headerBad = true; return; }
       header = [];
       for (const cell of row.cells) {
-        if (cell.columnIndex >= ASSIGNMENT_MAX_COLUMNS) continue;
+        // 超出列数上限的表头不能悄悄略过：那里可能还有一个「换汇渠道」列或新的分工列。
+        if (cell.columnIndex >= ASSIGNMENT_MAX_COLUMNS) {
+          if (hasContent(cell)) errors.add(1, `分工表最多 ${ASSIGNMENT_MAX_COLUMNS} 列，第 ${cell.columnIndex + 1} 列还有内容`);
+          continue;
+        }
         if (cellProblem(cell)) errors.add(1, `表头第 ${cell.columnIndex + 1} 列${cellProblem(cell)}`);
         header[cell.columnIndex] = rawText(cell);
       }
@@ -126,11 +130,15 @@ function readAssignment(scan, errors) {
     let bad = false;
     for (const cell of row.cells) {
       // 换汇渠道与各分工列决定哪些渠道归谁处理：公式的缓存值可能是旧的，错误值会变成一个可选的“分工”，都不采用。
-      if (used.has(cell.columnIndex) && cellProblem(cell)) { bad = true; errors.add(row.rowIndex, `「${used.get(cell.columnIndex)}」${cellProblem(cell)}`); }
-      values[cell.columnIndex] = rawText(cell);
+      // 公式在哪一列都不行：数组公式只在起始格留有公式，算出的结果可以铺到右边的换汇渠道、分工列，那些格子看起来只是普通的值。
+      if (cell.hasFormula) { bad = true; errors.add(row.rowIndex, `${used.has(cell.columnIndex) ? `「${used.get(cell.columnIndex)}」` : `第 ${cell.columnIndex + 1} 列`}含公式，请把整张分工表粘贴为数值后再导入`); }
+      else if (used.has(cell.columnIndex) && cellProblem(cell)) { bad = true; errors.add(row.rowIndex, `「${used.get(cell.columnIndex)}」${cellProblem(cell)}`); }
+      // 取值与全量表、对账单的换汇渠道同一口径（数值取规范十进制写法、首尾空白不计），两边才对得上。
+      if (cell.columnIndex < ASSIGNMENT_MAX_COLUMNS) values[cell.columnIndex] = textOf(encodeCell(cell));
     }
     const channel = values[channelIndex] || '';
     if (bad || !channel) return;
+    if (channel === '__proto__') { errors.add(row.rowIndex, '换汇渠道名称不能是「__proto__」'); return; }
     if (seenChannels.has(channel)) { errors.add(row.rowIndex, `换汇渠道「${channel}」与第 ${seenChannels.get(channel)} 行重复，一个渠道只能有一行`); return; }
     seenChannels.set(channel, row.rowIndex);
     if (rows.length >= ASSIGNMENT_MAX_ROWS) { errors.add(row.rowIndex, `分工表行数超过 ${ASSIGNMENT_MAX_ROWS} 行`); return; }

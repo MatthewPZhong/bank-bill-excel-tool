@@ -587,6 +587,8 @@
         const result = await track(api.run());
         if (!live(generation)) return { result };
         if (succeeded(result)) {
+          // 界面立即换成这次的结果，不等随后的状态刷新（刷新失败时确认框不能还显示上一份结果的行数与调整）。
+          if (state.view) state.view = { ...state.view, run: result.run, stage: 'pending-confirm' };
           const empty = result.run.stats.emptyChannels || [];
           return { result, note: { text: `运行完成。${empty.length ? `全量表里没有这些渠道的数据：${empty.join('、')}。` : ''}`, tone: 'success' } };
         }
@@ -657,10 +659,12 @@
       if (!modal) return null;
       const summary = modal.dialog.querySelector('[data-role="summary"]');
       const buttons = [...modal.dialog.querySelectorAll('.dialog-actions button')];
+      // 确认时带上确认框里显示的那份结果的标识，由主进程核对是不是当前这一份。
+      let shownRevision = '';
       const draw = () => {
         if (!modal.handle.isOpen()) return;
         const run = state.view && state.view.run;
-        if (run) summary.innerHTML = confirmSummaryHtml(run);
+        if (run) { summary.innerHTML = confirmSummaryHtml(run); shownRevision = run.revision; }
         buttons.forEach((button) => { button.disabled = Boolean(state.busy) || !run; });
       };
       state.busyListeners.add(draw);
@@ -682,7 +686,7 @@
       }));
       modal.dialog.querySelector('[data-action="confirm"]').addEventListener('click', async () => {
         const outcome = await runTask('confirm', async (generation) => {
-          const result = await track(api.confirm());
+          const result = await track(api.confirm({ revision: shownRevision }));
           if (!live(generation)) return { result };
           if (succeeded(result)) return { result, note: { text: `${result.message}。`, tone: 'success' } };
           return { result, note: failureNote('确认失败', result, '结果未确认') };
@@ -696,8 +700,13 @@
 
     async function handleConfirm() {
       if (state.busy) return null;
-      await refreshView();
+      const fresh = await refreshView();
       if (!live()) return null;
+      // 读不到当前状态就不打开确认框：手里的可能是上一份结果。
+      if (!succeeded(fresh)) {
+        showMessage('结果确认', '读取当前的运行结果失败，请稍后再点【结果确认】。', { tone: 'error' });
+        return null;
+      }
       if (stage() !== 'pending-confirm') {
         showMessage('结果确认', '没有待确认的运行结果，请先点击【开始运行】。', { tone: 'warning' });
         return null;
@@ -788,6 +797,11 @@
             <span>天</span></label>
           <p class="position-recon-note">两行「账单日期」相差的天数不超过该值才模糊命中；留空表示不限制。</p>
         </section>`;
+    }
+
+    // 数字框里填了一半的数字（如只有“-”“1e”）：浏览器给出的值是空的，不能当成“留空”——日期差额边界留空是不限制。
+    function unfinishedNumberInput(container) {
+      return [...container.querySelectorAll('input[type="number"]')].find((input) => !input.disabled && input.validity && input.validity.badInput) || null;
     }
 
     // 把表单读回配置对象（数值留空为 null；是否合格由主进程保存时统一校验）。
@@ -972,11 +986,17 @@
         const form = content.querySelector('[data-role="profile"]');
         const inherited = () => channel !== GENERAL && !Object.hasOwn(draft.channels, channel);
         const profile = () => (channel === GENERAL || inherited() ? draft.general : draft.channels[channel]);
-        // 把表单当前内容收进草稿（渠道沿用通用配置时表单只读，不收）。
+        // 把表单当前内容收进草稿（渠道沿用通用配置时表单只读，不收）。数字框没填完时不收，返回 false，调用方停下。
         const commit = () => {
-          if (inherited() || !form.querySelector('[data-field="tolerance"]')) return;
+          if (inherited() || !form.querySelector('[data-field="tolerance"]')) return true;
+          const unfinished = unfinishedNumberInput(form);
+          if (unfinished) {
+            showMessage('配置未填完', '有数字框里填的不是完整的数字（比如只填了“-”或“1e”），请改正或清空后再继续。', { tone: 'warning' });
+            return false;
+          }
           const next = readProfile(form, options);
           if (channel === GENERAL) draft.general = next; else draft.channels[channel] = next;
+          return true;
         };
         const drawProfile = () => {
           inheritRow.hidden = channel === GENERAL;
@@ -985,7 +1005,10 @@
           form.classList.toggle('is-readonly', inherited());
           form.querySelectorAll('input, select, button').forEach((control) => { if (inherited()) control.disabled = true; });
         };
-        channelSelect.addEventListener('change', () => { commit(); channel = channelSelect.value; drawProfile(); });
+        channelSelect.addEventListener('change', () => {
+          if (!commit()) { channelSelect.value = channel; return; }
+          channel = channelSelect.value; drawProfile();
+        });
         inherit.addEventListener('change', () => {
           if (inherit.checked) delete draft.channels[channel]; else draft.channels[channel] = clone(draft.general);
           setDirty(true);
@@ -1008,8 +1031,7 @@
         });
         form.addEventListener('click', (event) => {
           const button = event.target.closest('[data-action]');
-          if (!button || inherited()) return;
-          commit();
+          if (!button || inherited() || !commit()) return;
           const precise = profile().precise;
           const groupIndex = button.closest('[data-group]') ? Number(button.closest('[data-group]').dataset.group) : -1;
           const action = button.dataset.action;
@@ -1030,7 +1052,7 @@
           drawProfile();
         });
         footer.querySelector('[data-action="save"]').addEventListener('click', () => runManagerAction(async () => {
-          commit();
+          if (!commit()) return;
           const warning = discardWarning();
           if (warning && !(await confirmDialog({ title: '保存配置', message: '确认保存销账处理配置？', warning, focusCancel: true }))) return;
           const outcome = await runTask('settings', async () => {

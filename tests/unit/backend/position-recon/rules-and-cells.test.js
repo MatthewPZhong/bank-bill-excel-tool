@@ -6,7 +6,7 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 const definitions = require('../../../../src/backend/position-recon/definitions');
 const { encodeCell, textOf, amountOf, dayOf, outputOf } = require('../../../../src/backend/position-recon/cells');
-const { normalizeConfig, defaultConfig, compileProfile, extractFeature, ConfigError } = require('../../../../src/backend/position-recon/match-rules');
+const { normalizeConfig, defaultConfig, compileProfile, extractFeature, ConfigError, parseStoredConfig } = require('../../../../src/backend/position-recon/match-rules');
 const { parseAdjustments, applyAdjustments, summarizeAdjustments } = require('../../../../src/backend/position-recon/adjustments');
 
 const { WRITEOFF_HEADERS, HIT } = definitions;
@@ -73,6 +73,58 @@ test('日期类型单元格：取所写的年月日（去掉时区后缀、不�
   assert.deepEqual([dayOf(general) === dayOf('2026-12-01'), outputOf(general).numFmt], [true, 'yyyy-mm-dd']);
 });
 
+// 把写出的值当成导出文件里的单元格再读一遍（导出写 1900 日期系统；数值写成 JS 数字的十进制写法）。
+function reread(stored) {
+  const out = outputOf(stored);
+  if (out.value === null) return null;
+  if (typeof out.value === 'string') return encodeCell(cell('text', { decodedSemanticValue: out.value }));
+  if (typeof out.value === 'boolean') return encodeCell(cell('boolean', { decodedSemanticValue: out.value }));
+  return encodeCell(cell('number', { rawLexicalValue: String(out.value), sourceFormat: out.numFmt || 'General' }));
+}
+
+test('导出后再读回，比较用的文本不变（回导调整按业务主键认行靠它）', () => {
+  const samples = [
+    cell('number', { rawLexicalValue: '123.0' }),
+    cell('number', { rawLexicalValue: '1.5E3', sourceFormat: '#,##0.00' }),
+    // 位数太多只能按文本写出：写出的须是规范写法，不能是带着尾零的原写法。
+    cell('number', { rawLexicalValue: '123456789012345.0' }),
+    cell('number', { rawLexicalValue: '12345678901234567890' }),
+    cell('number', { rawLexicalValue: '46357', sourceFormat: 'yyyy-mm-dd' }),
+    cell('number', { rawLexicalValue: '46357.395833333336', sourceFormat: 'yyyy-mm-dd hh:mm:ss' }),
+    cell('number', { rawLexicalValue: '44895', sourceFormat: 'yyyy-mm-dd', sourceDateSystem: 1904 }),
+    // 日期类型：午夜写出的是整数序号，读回来没有时间部分。
+    cell('date', { rawLexicalValue: '2026-12-01T00:00:00', decodedSemanticValue: '2026-12-01T00:00:00' }),
+    cell('date', { rawLexicalValue: '2026-12-01T09:30:00.750+08:00', decodedSemanticValue: '2026-12-01T09:30:00.750+08:00', sourceFormat: 'yyyy-mm-dd hh:mm:ss' }),
+    cell('date', { rawLexicalValue: '2026-12-01T23:30:00-0800', decodedSemanticValue: '2026-12-01T23:30:00-0800' }),
+    cell('boolean', { decodedSemanticValue: true }),
+    cell('text', { decodedSemanticValue: '123456789012345.0' })
+  ];
+  for (const sample of samples) {
+    const stored = encodeCell(sample);
+    assert.equal(textOf(reread(stored)), textOf(stored), JSON.stringify([sample.cellType, sample.rawLexicalValue ?? sample.decodedSemanticValue]));
+  }
+  const long = encodeCell(samples[2]);
+  assert.deepEqual([long.v, long.t, outputOf(long).numFmt], ['123456789012345', '123456789012345', '@']);
+  // 数值 123456789012345.0 与文本 "123456789012345.0" 是两个不同的标识，导出再读回后仍然不同。
+  assert.notEqual(textOf(reread(long)), textOf(reread(encodeCell(samples.at(-1)))));
+  assert.equal(textOf(encodeCell(samples[7])), '2026-12-01');
+  assert.equal(textOf(encodeCell(samples[6])), '2026-12-01');
+  assert.equal(outputOf(encodeCell(samples[6])).value, 46357, '1904 工作簿的日历日期换成 1900 的序号');
+});
+
+test('1904 工作簿：只有日历日期才换算，金额、时刻与时长保持原数值', () => {
+  const in1904 = (values) => encodeCell(cell('number', { sourceDateSystem: 1904, ...values }));
+  // 零值一段写成时间的金额格式：100 仍是 100（换算会写成 1562，与对方行不再轧平）。
+  const amount = in1904({ rawLexicalValue: '100', sourceFormat: '0.00;[Red]0.00;h:mm' });
+  assert.deepEqual([amount.v, amount.t, amountOf(amount)], [100, '100', '100']);
+  assert.equal(in1904({ rawLexicalValue: '0.5', sourceFormat: 'h:mm' }).v, 0.5);
+  assert.equal(in1904({ rawLexicalValue: '0.5', sourceFormat: 'h:mm AM/PM' }).v, 0.5);
+  assert.equal(in1904({ rawLexicalValue: '30.25', sourceFormat: '[h]:mm:ss' }).v, 30.25);
+  assert.equal(in1904({ rawLexicalValue: '100', sourceFormat: '#,##0.00' }).v, 100);
+  const date = in1904({ rawLexicalValue: '44895.5', sourceFormat: 'yyyy/m/d h:mm' });
+  assert.deepEqual([date.v, date.t], [46357.5, '2026-12-01 12:00:00']);
+});
+
 test('金额与日期取值：无法确认的值返回 null', () => {
   assert.equal(amountOf('1,000.50'), '1000.5');
   assert.equal(amountOf('-0.00'), '0');
@@ -95,6 +147,19 @@ test('调整摘要：一对里只有一行实际变了就提醒，整对粘回�
   // 两行都动了、或都原样粘回：不提醒。
   assert.equal(summarizeAdjustments(outcomes, [cancel(1), cancel(2)]).halfPairs, 0);
   assert.equal(summarizeAdjustments(outcomes, [keep(1), keep(2)]).halfPairs, 0);
+});
+
+test('读回已保存的配置：从未保存用默认值；读不出来、缺了哪一层都报错，不补默认值', () => {
+  assert.deepEqual(parseStoredConfig(null), defaultConfig());
+  const saved = normalizeConfig({ general: { fuzzy: { dateTolerance: 0 } }, channels: { 'JPM-US': { fuzzy: { dateTolerance: 3 } } } });
+  assert.deepEqual(parseStoredConfig(JSON.stringify(saved)), saved);
+  for (const broken of ['', '{"general":', 'null', '[]', '{}', '{"general":{"fuzzy":0},"channels":{}}',
+    JSON.stringify({ ...saved, channels: { 'JPM-US': null } }), JSON.stringify({ general: saved.general }),
+    JSON.stringify({ ...saved, general: { ...saved.general, fuzzy: {} } })]) {
+    assert.throws(() => parseStoredConfig(broken), ConfigError, broken);
+  }
+  // 普通对象上给 __proto__ 赋值留不下这一项：这个渠道名不接受。
+  assert.throws(() => normalizeConfig(JSON.parse('{"channels":{"__proto__":{}}}')), /__proto__/);
 });
 
 test('配置：缺省值与规范化', () => {
