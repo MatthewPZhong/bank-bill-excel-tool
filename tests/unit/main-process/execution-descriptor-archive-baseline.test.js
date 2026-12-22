@@ -152,6 +152,13 @@ const newPreparationPolicies = [
   { batchPolicy: 'exclude', channel: 'offlineAllocation:template:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'offlineAllocation:template:prepare-import', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'offlineAllocation:template:prepare-update', excludeReason: 'staging-preflight-only', taskKind: 'exclude', workerContext: 'none' },
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：状态、渠道分工、配置与数据管理查询；取消进行中的导入
+  { batchPolicy: 'exclude', channel: 'positionRecon:assignment:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:cancel', excludeReason: 'cancel-active-task', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:config:get', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:data:list', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:data:rows', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
+  { batchPolicy: 'exclude', channel: 'positionRecon:state', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'scenarios:recon-id-fix-fields', excludeReason: 'read-only-query', taskKind: 'exclude', workerContext: 'none' },
   { batchPolicy: 'exclude', channel: 'settings:acknowledge-release-notes', excludeReason: 'ui-navigation', taskKind: 'exclude', workerContext: 'none' },
   // v3.2.17 外观设置：深色模式深浅度
@@ -236,7 +243,16 @@ const newSupportActions = [
   { channel: 'offlineAllocation:export:result', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'offlineAllocation:data:save-file', kind: 'support-action', reason: 'user-document-export' },
   { channel: 'offlineAllocation:data:export', kind: 'support-action', reason: 'user-document-export' },
-  { channel: 'offlineAllocation:template-file:export', kind: 'support-action', reason: 'user-document-export' }
+  { channel: 'offlineAllocation:template-file:export', kind: 'support-action', reason: 'user-document-export' },
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入、保存设置、运行、回导调整、确认（主库目录表与 run-data/position-recon/）；导出为用户另存
+  { channel: 'positionRecon:import', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:assignment:save', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:period:save', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:config:save', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:run', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:adjustments:import', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:confirm', kind: 'support-action', reason: 'position-recon-data' },
+  { channel: 'positionRecon:export', kind: 'support-action', reason: 'user-document-export' }
 ];
 
 // 基线之后的行为修正，固定基线本身不改：基线把两个 deferred 动作与 acquiringBillCurrency:run 同列
@@ -355,7 +371,8 @@ test('Archive 固定基线逐 channel 保留其余 167 项、模块身份、file
   // v3.2.33 表格文件数据处理新增 7 个 exclude 通道（229 → 236）。
   assert.equal(activeBaselinePolicies.length, 167);
   // v3.2.33 线下调拨单制作新增 11 个 exclude 通道（236 → 247）。
-  assert.equal(policies.length, 247);
+  // v3.2.34 平盘订单销账处理新增 6 个 exclude 通道（247 → 253）。
+  assert.equal(policies.length, 253);
   const baselineChannels = new Set(activeBaselinePolicies.map((policy) => policy.channel));
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => baselineChannels.has(policy.channel))), activeBaselinePolicies);
   assert.deepEqual(snapshotArchivePolicies(policies.filter((policy) => !baselineChannels.has(policy.channel))), newPreparationPolicies);

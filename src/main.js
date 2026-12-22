@@ -106,6 +106,8 @@ const {
 const { createAmazonInboundsService } = require('./main-process/amazon-inbounds/service');
 const { createOfflineAllocationService } = require('./main-process/offline-allocation/service');
 const { createBizOpCheckService } = require('./main-process/biz-op-check/service');
+const { createPositionReconService } = require('./main-process/position-recon/service');
+const { INPUT_LABELS: POSITION_RECON_INPUT_LABELS } = require('./backend/position-recon/definitions');
 const { createTableFileProcessingService } = require('./main-process/table-file-processing/service');
 const {
   createTaskLifecycle
@@ -7261,6 +7263,86 @@ function registerBizOpCheckHandlers() {
   supportIpcHandle('bizOpCheck:data:delete', '删除业务OP校验数据', (_event, payload) => getBizOpCheckService().deleteData({
     datasetIds: payload && payload.datasetIds, resultIds: payload && payload.resultIds
   }));
+}
+
+let positionReconService = null;
+
+// 平盘对账（重做）· 平盘订单销账处理：主库只存目录表与设置，输入表、运行结果与已确认批次在
+//   {userData}/run-data/position-recon/ 下各自的 SQLite 文件；导入、运行、回导调整、确认、导出都在后台线程里做，同一时间只做一件事。
+function getPositionReconService() {
+  if (!database || !database.db) throw new Error('数据库尚未初始化，请稍后重试');
+  if (!positionReconService) {
+    positionReconService = createPositionReconService({
+      catalog: database.positionReconCatalog(),
+      settings: { get: (key) => database.getSetting(key), set: (key, value) => database.setSetting(key, value) },
+      userDataDir: path.dirname(database.dbPath),
+      log: ({ level, message, details }) => appendActivityLogEntry({ level, message, details })
+    });
+  }
+  return positionReconService;
+}
+
+// 选文件与另存为的系统对话框都在主进程弹，渲染层不传文件路径。
+function registerPositionReconHandlers() {
+  const POSITION_RECON_DIALOG_SCOPE = 'position-reconciliation-process';
+  const pickXlsx = async (title) => {
+    const choice = await showImportOpenDialog(POSITION_RECON_DIALOG_SCOPE, {
+      title, properties: ['openFile'], filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    return !choice.canceled && Array.isArray(choice.filePaths) && choice.filePaths.length ? choice.filePaths[0] : null;
+  };
+  ipcMain.handle('positionRecon:state', () => getPositionReconService().getState());
+  ipcMain.handle('positionRecon:assignment:get', () => getPositionReconService().getAssignment());
+  ipcMain.handle('positionRecon:config:get', () => getPositionReconService().getConfig());
+  ipcMain.handle('positionRecon:data:list', () => getPositionReconService().listData());
+  ipcMain.handle('positionRecon:data:rows', (_event, payload) => getPositionReconService().listRows({
+    source: payload && payload.source, batchId: payload && payload.batchId, section: payload && payload.section,
+    channel: payload && payload.channel, offset: payload && payload.offset, limit: payload && payload.limit
+  }));
+  ipcMain.handle('positionRecon:cancel', () => getPositionReconService().cancel());
+  supportIpcHandle('positionRecon:import', '导入平盘对账数据', async (_event, payload) => {
+    const service = getPositionReconService();
+    const kind = payload && payload.kind;
+    if (!Object.hasOwn(POSITION_RECON_INPUT_LABELS, kind)) return { status: 'error', message: '导入类型无效' };
+    const filePath = await pickXlsx(`选择${POSITION_RECON_INPUT_LABELS[kind]}`);
+    if (!filePath) return { status: 'cancelled' };
+    return service.importFile({ kind, filePath });
+  });
+  supportIpcHandle('positionRecon:assignment:save', '保存平盘渠道分工', (_event, payload) => getPositionReconService().saveAssignment({
+    column: payload && payload.column, value: payload && payload.value
+  }));
+  supportIpcHandle('positionRecon:period:save', '保存平盘对账账期', (_event, payload) => getPositionReconService().savePeriod({
+    period: payload && payload.period
+  }));
+  supportIpcHandle('positionRecon:config:save', '保存平盘订单销账处理配置', (_event, payload) => getPositionReconService().saveConfig({
+    config: payload && payload.config
+  }));
+  supportIpcHandle('positionRecon:run', '运行平盘订单销账处理', () => getPositionReconService().run());
+  supportIpcHandle('positionRecon:adjustments:import', '导入平盘销账调整', async () => {
+    const service = getPositionReconService();
+    const filePath = await pickXlsx('选择填好「调整销账订单」的待确认表');
+    if (!filePath) return { status: 'cancelled' };
+    return service.importAdjustments({ filePath });
+  });
+  supportIpcHandle('positionRecon:confirm', '确认平盘订单销账结果', () => getPositionReconService().confirm());
+  // 不带 section：主面板【导出文件】（待确认表，或最近确认批次的销账表）；带 section：数据管理的一键导出。
+  supportIpcHandle('positionRecon:export', '导出平盘对账文件', async (_event, payload) => {
+    const service = getPositionReconService();
+    const request = payload && payload.section
+      ? { section: payload.section, source: payload.source, batchId: payload.batchId, channel: payload.channel }
+      : {};
+    const target = service.resolveExport(request);
+    if (target.status !== 'success') return target;
+    const choice = await dialog.showSaveDialog(mainWindow, {
+      title: '导出文件',
+      defaultPath: path.join(app.getPath('documents'), target.defaultFileName),
+      filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+    });
+    if (choice.canceled || !choice.filePath) return { status: 'cancelled' };
+    return service.exportFile({ targetPath: choice.filePath, mode: target.mode,
+      source: request.section ? request.source : 'batch', batchId: request.section ? request.batchId : target.batchId,
+      channel: request.channel });
+  });
 }
 
 let tableFileProcessingService = null;
@@ -27810,6 +27892,7 @@ function registerAllIpcHandlersWithMemoryActivity() {
   registerAmazonInboundsHandlers();
   registerOfflineAllocationHandlers();
   registerBizOpCheckHandlers();
+  registerPositionReconHandlers();
   registerTableFileProcessingHandlers();
   registerErrorHandlers();
   registerBackgroundHandlers();

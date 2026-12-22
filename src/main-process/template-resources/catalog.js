@@ -89,6 +89,15 @@ function positionRedoResource(id, name, type) {
   });
 }
 
+// v3.2.34 平盘订单销账处理已启用的模板：导入按程序内置表头校验（backend/position-recon/definitions.js，
+//   单测保证与随包文件逐列一致），销账表由程序生成；因此只供查看与另存为，不可替换。
+function positionReconResource(id, name, type, readMode, use) {
+  return resource({
+    id, path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode,
+    bindings: [binding('position-reconciliation-process', `${POSITION_REDO_ENTRY[type]} · ${use}`)]
+  });
+}
+
 const TEMPLATE_RESOURCES = Object.freeze([
   // 输出模板
   resource({
@@ -217,12 +226,15 @@ const TEMPLATE_RESOURCES = Object.freeze([
   positionRedoResource('position-gateway-outbound', '网关原始出账订单', 'input'),
   positionRedoResource('position-gateway-transfer', '网关原始调拨订单', 'input'),
   positionRedoResource('position-payout-full', '中台出金全量信息表', 'input'),
-  positionRedoResource('position-fx-trade-statement', '平盘交易对账单', 'input'),
-  positionRedoResource('position-bill-repair', '账单修复表', 'input'),
-  positionRedoResource('position-order-writeoff', '平盘订单销账表', 'output'),
+  // v3.2.34：平盘订单销账处理用到的 5 个模板（其中 2 个新增）改为已启用，见 positionReconResource。
+  positionReconResource('position-fx-trade-statement', '平盘交易对账单', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
+  positionReconResource('position-bill-repair', '账单修复表', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
+  positionReconResource('position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', '平盘订单销账处理 · 导入结构参考'),
+  positionReconResource('position-order-writeoff', '平盘订单销账表', 'output', 'generated', '平盘订单销账处理 · 销账表列结构'),
   positionRedoResource('position-order-repair', '平盘订单修复表', 'output'),
   positionRedoResource('position-fx-channel-config', '换汇渠道配置', 'config'),
   positionRedoResource('position-fx-channel-mapping', '换汇渠道映射配置', 'config'),
+  positionReconResource('position-channel-assignment', '平盘渠道分工表', 'config', 'sample', '渠道分工 · 导入结构参考'),
   // 示例参考
   resource({ id: 'doc-recon-example', path: 'assets/单据对账导出不平-对平例子.xlsx', type: 'reference', readMode: 'reference',
     bindings: [binding('recon-id-fix', '业务示例')] }),

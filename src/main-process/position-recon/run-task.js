@@ -1,0 +1,200 @@
+'use strict';
+
+// 平盘对账·运行、回导调整与结果确认（在后台线程运行；口径见 backend/position-recon/{pairing,adjustments,result-tables}.js）。
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
+const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
+const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
+const { normalizeConfig } = require('../../backend/position-recon/match-rules');
+const { buildRowView, pairRows } = require('../../backend/position-recon/pairing');
+const { parseAdjustments, summarizeAdjustments } = require('../../backend/position-recon/adjustments');
+const { rebuildResultTables } = require('../../backend/position-recon/result-tables');
+const {
+  DDL, createFile, openReadonly, openWritable, writeMeta, assertMeta, createResultTables, fsyncFile
+} = require('../../backend/position-recon/files');
+
+const MIB = 1024 * 1024;
+const READER_BUDGETS = Object.freeze({ memoryBudgetBytes: 32 * MIB, directReadCacheBytes: 16 * MIB, lruMaxEntries: 8192 });
+
+// 运行：筛出所选渠道的全量表行 → 按订单号从对账单带出备注、扩展信息 → 配对 → 写结果文件（staging 内）。
+// 内存只放所选渠道的全量表行；对账单逐行流过，只为这些行用到的订单号留下备注、扩展信息与匹配行数。
+function runPairing({ sourcePath, statementPath, channels, config: rawConfig, resultPath }, { checkCancel }) {
+  const config = normalizeConfig(rawConfig);
+  const selected = new Set(channels);
+  const db = createFile(resultPath);
+  let stats;
+  const found = new Set();
+  try {
+    createResultTables(db);
+    db.exec('BEGIN');
+    const source = openReadonly(sourcePath);
+    try {
+      assertMeta(source, { kind: INPUT_KINDS.SOURCE });
+      // 第一遍：所选渠道用到的订单号。
+      const lookup = new Map();
+      let scanned = 0;
+      for (const row of source.prepare('SELECT k1, k2 FROM rows').iterate()) {
+        if (++scanned % 8192 === 0) checkCancel();
+        if (row.k2 && selected.has(row.k1 || '') && !lookup.has(row.k2)) lookup.set(row.k2, null);
+      }
+      // 对账单：所选渠道的行进匹配表；同一业务订单号多行时取表内最前一行的备注、扩展信息，并记行数（spec I6）。
+      const statement = openReadonly(statementPath);
+      try {
+        assertMeta(statement, { kind: INPUT_KINDS.STATEMENT });
+        const insertStatement = db.prepare('INSERT INTO statement_rows (seq, channel, order_no, cells) VALUES (?, ?, ?, ?)');
+        scanned = 0;
+        for (const row of statement.prepare('SELECT seq, k1, k2, cells FROM rows ORDER BY seq').iterate()) {
+          if (++scanned % 4096 === 0) checkCancel();
+          const orderNo = row.k2 || '';
+          if (orderNo && lookup.has(orderNo)) {
+            const known = lookup.get(orderNo);
+            if (known) known.count += 1;
+            else {
+              const cells = JSON.parse(row.cells);
+              lookup.set(orderNo, { remark: textOf(cells[S.remark]), extension: textOf(cells[S.extension]), count: 1 });
+            }
+          }
+          if (selected.has(row.k1 || '')) insertStatement.run(row.seq, row.k1, orderNo, row.cells);
+        }
+      } finally {
+        statement.close();
+      }
+      // 第二遍：所选渠道的行 → 配对。
+      const views = [];
+      const extras = new Map();
+      scanned = 0;
+      for (const row of source.prepare('SELECT seq, k1, k2, cells FROM rows ORDER BY seq').iterate()) {
+        if (++scanned % 4096 === 0) checkCancel();
+        if (!selected.has(row.k1 || '')) continue;
+        const matched = (row.k2 && lookup.get(row.k2)) || null;
+        const remark = matched ? matched.remark : '';
+        const extension = matched ? matched.extension : '';
+        views.push(buildRowView({ seq: row.seq, cells: JSON.parse(row.cells), remark, extension }));
+        extras.set(row.seq, { cells: row.cells, remark, extension, statementMatches: matched ? matched.count : 0 });
+      }
+      checkCancel();
+      const { outcomes } = pairRows(views, { config });
+      checkCancel();
+      const insertRow = db.prepare(`INSERT INTO writeoff_rows (seq, channel, biz_key, order_no, participated, hit, rule, pair_no, partner_seq,
+        writeoff_type, link_id, remark, extension, statement_matches, cells) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const view of views) {
+        const outcome = outcomes.get(view.seq);
+        const extra = extras.get(view.seq);
+        found.add(view.channel);
+        insertRow.run(view.seq, view.channel, view.fields[W.bizKey], view.fields[W.orderNo], view.participated ? 1 : 0,
+          outcome ? outcome.hit : '', outcome ? outcome.rule : '', outcome ? outcome.pairNo : null, outcome ? outcome.partnerSeq : null,
+          outcome ? outcome.writeoffType : '', outcome ? outcome.linkId : '', extra.remark, extra.extension, extra.statementMatches, extra.cells);
+      }
+    } finally {
+      source.close();
+    }
+    stats = rebuildResultTables(db, { confirmed: false });
+    writeMeta(db, { kind: 'run' });
+    db.exec('COMMIT');
+    db.exec(DDL.indexes);
+  } finally {
+    db.close();
+  }
+  fsyncFile(resultPath);
+  return { ...stats, emptyChannels: channels.filter((channel) => !found.has(channel)) };
+}
+
+function findSheetIndex(workbook, name) {
+  return workbook.sheets.findIndex((sheet) => String(sheet.name || '').trim() === name);
+}
+
+// 回导调整：读待确认表的「调整销账订单」sheet，全部合格才写进运行结果文件（整体替换上一次回导的调整），
+// 并在同一事务里按调整重算最终销账行与匹配表状态（仍为未确认）。writeoff_rows 的自动结果不动，待确认表照旧导出。
+async function runAdjust({ runPath, filePath, stagingDir }, { checkCancel }) {
+  const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
+  const rows = [];
+  const structural = [];
+  let workbook = null;
+  try {
+    workbook = await openRichWorkbook(filePath, { ...READER_BUDGETS, cancelToken, sstTempRoot: path.join(stagingDir, `sst-${randomUUID()}`) });
+    const sheetIndex = findSheetIndex(workbook, PENDING_SHEETS.ADJUST);
+    if (sheetIndex < 0) return { status: 'rejected', errorCount: 1, errors: [{ row: null, message: `文件里没有「${PENDING_SHEETS.ADJUST}」工作表，请导入本工具导出的待确认表` }] };
+    const width = WRITEOFF_HEADERS.length;
+    let headerSeen = false;
+    await workbook.scanSheet(sheetIndex, (row) => {
+      const cells = new Array(width).fill(undefined);
+      for (const cell of row.cells) if (cell.columnIndex < width) cells[cell.columnIndex] = cell;
+      if (!headerSeen) {
+        headerSeen = true;
+        const bad = WRITEOFF_HEADERS.findIndex((header, index) => rawText(cells[index]) !== header);
+        if (row.rowIndex !== 1 || bad >= 0) {
+          structural.push({ row: row.rowIndex, message: `「${PENDING_SHEETS.ADJUST}」的表头须与平盘订单销账表 24 列一致${bad >= 0 ? `（第 ${bad + 1} 列应为「${WRITEOFF_HEADERS[bad]}」）` : ''}` });
+        }
+        return;
+      }
+      if (structural.length || cells.every((cell) => rawText(cell) === '')) return;
+      const formula = cells.findIndex((cell) => cell && (cell.hasFormula || cell.cellType === 'error'));
+      if (formula >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[formula]}含公式或错误值，请粘贴为数值` }); return; }
+      rows.push({ rowNumber: row.rowIndex, cells: cells.map((cell) => encodeCell(cell)) });
+    });
+    if (!headerSeen) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」是空的，缺少表头` });
+  } catch (error) {
+    if (error && error.code === 'POSITION_RECON_CANCELLED') throw error;
+    checkCancel();
+    return { status: 'rejected', errorCount: 1, errors: [{ row: null, message: `无法读取 Excel 文件（仅支持 .xlsx）：${error && error.message ? error.message : String(error)}` }] };
+  } finally {
+    if (workbook) await workbook.close();
+  }
+  if (structural.length) return { status: 'rejected', errorCount: structural.length, errors: structural.slice(0, 200) };
+
+  const db = openWritable(runPath);
+  try {
+    assertMeta(db, { kind: 'run' });
+    const participants = new Map(db.prepare('SELECT biz_key AS bizKey, seq FROM writeoff_rows WHERE participated = 1').all()
+      .map((row) => [row.bizKey, row.seq]));
+    const parsed = parseAdjustments(rows, participants);
+    if (!parsed.ok) return { status: 'rejected', errorCount: parsed.errorCount, errors: parsed.errors };
+    const outcomes = new Map(db.prepare(`SELECT seq, hit, pair_no AS pairNo, partner_seq AS partnerSeq, writeoff_type AS writeoffType,
+      link_id AS linkId FROM writeoff_rows WHERE hit <> ''`).all().map((row) => [row.seq, row]));
+    checkCancel();
+    let stats;
+    db.exec('BEGIN');
+    try {
+      db.exec('DELETE FROM adjustments');
+      const insert = db.prepare('INSERT INTO adjustments (seq, biz_key, action, writeoff_type, link_id) VALUES (?, ?, ?, ?, ?)');
+      for (const item of parsed.adjustments) insert.run(item.seq, item.bizKey, item.action, item.writeoffType, item.linkId);
+      stats = rebuildResultTables(db, { confirmed: false });
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return { status: 'success', summary: summarizeAdjustments(outcomes, parsed.adjustments), stats };
+  } finally {
+    db.close();
+  }
+}
+
+// 结果确认：复制运行结果为批次文件（staging 内），按调整重算最终销账行与匹配表状态，写入批次号。
+function runConfirm({ runPath, batchPath, batchNo, period, version }, { checkCancel }) {
+  fs.copyFileSync(runPath, batchPath, fs.constants.COPYFILE_EXCL);
+  checkCancel();
+  const db = openWritable(batchPath);
+  let stats;
+  try {
+    assertMeta(db, { kind: 'run' });
+    db.exec('BEGIN');
+    try {
+      stats = rebuildResultTables(db, { confirmed: true });
+      writeMeta(db, { kind: 'batch', batchNo, period, version });
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+  fsyncFile(batchPath);
+  checkCancel();
+  return stats;
+}
+
+module.exports = { runPairing, runAdjust, runConfirm };

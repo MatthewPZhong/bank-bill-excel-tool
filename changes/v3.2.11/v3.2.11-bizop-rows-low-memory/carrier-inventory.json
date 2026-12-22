@@ -53,6 +53,11 @@
       "carrier": "forkChild(WORKER_ENTRY, [], {"
     },
     {
+      "file": "src/main-process/position-recon/service.js",
+      "line": 74,
+      "carrier": "new Worker(WORKER_PATH, options)"
+    },
+    {
       "file": "src/main-process/pre-fund-reconciliation/mpt-import/managed-import.js",
       "line": 56,
       "carrier": "new WorkerClass(PARSER_ENTRY, { workerData: { input } })"

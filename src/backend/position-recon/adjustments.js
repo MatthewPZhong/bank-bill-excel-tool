@@ -1,0 +1,77 @@
+'use strict';
+
+// 平盘订单销账处理·人工调整（纯函数，🔴 资金口径；spec D15、I10、I11）。
+// 待确认表「调整销账订单」sheet 的每一行按「业务主键」认行：
+//   销账类型、关联ID 都填  → 该行按所填值销账（原本命中的覆盖，原本未命中的新增）
+//   两项都空              → 取消该行销账
+//   只填一项、业务主键为空 / 重复 / 不是本次运行的参与行 → 整份调整不接受，列出原因
+// 其余列不读取：销账表除这两列外始终取原表的值。
+const { W, HIT } = require('./definitions');
+const { textOf } = require('./cells');
+
+const ERROR_LIMIT = 200;
+
+// rows：[{ rowNumber, cells }]（cells 为存放格式的 24 列，空行已剔除）；participants：Map(业务主键 → seq)。
+// 返回 { ok: true, adjustments: [{ seq, bizKey, action: 'set' | 'cancel', writeoffType, linkId }] } 或 { ok: false, errorCount, errors }。
+function parseAdjustments(rows, participants) {
+  const errors = [];
+  let errorCount = 0;
+  const addError = (rowNumber, message) => { errorCount += 1; if (errors.length < ERROR_LIMIT) errors.push({ row: rowNumber, message }); };
+  const seen = new Map();
+  const adjustments = [];
+  for (const { rowNumber, cells } of rows) {
+    const bizKey = textOf(cells[W.bizKey]);
+    const writeoffType = textOf(cells[W.writeoffType]);
+    const linkId = textOf(cells[W.linkId]);
+    if (!bizKey) { addError(rowNumber, '业务主键不能为空'); continue; }
+    if (seen.has(bizKey)) { addError(rowNumber, `业务主键「${bizKey}」与第 ${seen.get(bizKey)} 行重复`); continue; }
+    seen.set(bizKey, rowNumber);
+    if (!participants.has(bizKey)) {
+      addError(rowNumber, `业务主键「${bizKey}」不在本次运行的待销账数据中（须属于所选渠道且处理结果为未处理）`);
+      continue;
+    }
+    if (Boolean(writeoffType) !== Boolean(linkId)) {
+      addError(rowNumber, `业务主键「${bizKey}」：销账类型与关联ID 须同时填写，或同时留空表示取消销账`);
+      continue;
+    }
+    adjustments.push({ seq: participants.get(bizKey), bizKey, action: writeoffType ? 'set' : 'cancel', writeoffType, linkId });
+  }
+  if (errorCount) return { ok: false, errorCount, errors };
+  return { ok: true, adjustments };
+}
+
+// outcomes：Map(seq → { hit, pairNo, partnerSeq, writeoffType, linkId })（pairRows 的结果）。
+// 返回 Map(seq → { hit, pairNo, writeoffType, linkId, adjusted })，只含最终销账的行。
+// 命中类型：原本命中的行即使被改了销账类型或关联ID 也保留原命中类型；原本未命中、由调整新增的为 manual。
+function applyAdjustments(outcomes, adjustments) {
+  const final = new Map();
+  for (const [seq, outcome] of outcomes) {
+    final.set(seq, { hit: outcome.hit, pairNo: outcome.pairNo, writeoffType: outcome.writeoffType, linkId: outcome.linkId, adjusted: false });
+  }
+  for (const item of adjustments) {
+    if (item.action === 'cancel') { final.delete(item.seq); continue; }
+    const auto = outcomes.get(item.seq);
+    final.set(item.seq, { hit: auto ? auto.hit : HIT.MANUAL, pairNo: auto ? auto.pairNo : null,
+      writeoffType: item.writeoffType, linkId: item.linkId, adjusted: true });
+  }
+  return final;
+}
+
+// 调整摘要（给确认框显示）：新增、改值、取消各多少行；有多少对只动了其中一行（另一行仍按原结果销账，提醒核对）。
+function summarizeAdjustments(outcomes, adjustments) {
+  const touched = new Map(adjustments.map((item) => [item.seq, item]));
+  let added = 0; let changed = 0; let cancelled = 0; let unchanged = 0; let halfPairs = 0;
+  for (const item of adjustments) {
+    const auto = outcomes.get(item.seq);
+    if (item.action === 'cancel') { if (auto) cancelled += 1; else unchanged += 1; }
+    else if (!auto) added += 1;
+    else if (auto.writeoffType === item.writeoffType && auto.linkId === item.linkId) unchanged += 1;
+    else changed += 1;
+    if (auto && !touched.has(auto.partnerSeq) && !(item.action === 'set' && auto.writeoffType === item.writeoffType && auto.linkId === item.linkId)) {
+      halfPairs += 1;
+    }
+  }
+  return { rows: adjustments.length, added, changed, cancelled, unchanged, halfPairs };
+}
+
+module.exports = { parseAdjustments, applyAdjustments, summarizeAdjustments };

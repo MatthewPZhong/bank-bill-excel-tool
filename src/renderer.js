@@ -751,10 +751,9 @@ const { createAppUpdateSettingsDialog, createArchiveCenterPreviewApi } = window.
 
 const positionReconciliationUI = window.__positionReconciliation
   ? window.__positionReconciliation.createPositionReconciliationUI({
+      api: window.desktopApi.positionRecon,
       panel: elements.positionReconciliationModulePanel,
-      createAlertDialog,
-      modalHost,
-      modalBridge
+      modalHost
     })
   : null;
 

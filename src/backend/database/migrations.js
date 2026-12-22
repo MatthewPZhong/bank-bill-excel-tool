@@ -4014,6 +4014,50 @@ function ensureBizOpCheckSupport(db) {
   `);
 }
 
+// v3.2.34：平盘对账（重做）的目录表。批量数据在 {userData}/run-data/position-recon/ 下各自的 SQLite 文件里
+//   （DDL 见 backend/position-recon/files.js），主库只存：每类输入表当前一份、当前待确认的运行结果、已确认批次与批次序号。
+//   表名、目录名都不与 v3.2.25 及更早的旧平盘重名（旧数据仍由 position-legacy/data-purge.js 在启动时清理）。
+function ensurePositionReconSupport(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS position_recon_inputs (
+      kind TEXT PRIMARY KEY CHECK (kind IN ('assignment', 'repair', 'statement', 'source')),
+      file_name TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      row_count INTEGER NOT NULL,
+      file_rel_path TEXT UNIQUE,
+      data_json TEXT,
+      imported_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS position_recon_runs (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      period TEXT NOT NULL,
+      channels_json TEXT NOT NULL,
+      stats_json TEXT NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      adjustments_json TEXT,
+      file_rel_path TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS position_recon_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      period TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      batch_no TEXT NOT NULL UNIQUE,
+      channels_json TEXT NOT NULL,
+      stats_json TEXT NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      inputs_json TEXT NOT NULL,
+      file_rel_path TEXT NOT NULL UNIQUE,
+      confirmed_at TEXT NOT NULL,
+      UNIQUE (period, version)
+    );
+    CREATE TABLE IF NOT EXISTS position_recon_versions (
+      period TEXT PRIMARY KEY,
+      last_version INTEGER NOT NULL
+    );
+  `);
+}
+
 function ensureAutomationInstitutionBindingSupport(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS automation_institution_bindings (
@@ -4093,6 +4137,7 @@ function ensureTableFileProcessingSupport(db) {
 module.exports = {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
+  ensurePositionReconSupport,
   ensureTableFileProcessingSupport,
   ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,
