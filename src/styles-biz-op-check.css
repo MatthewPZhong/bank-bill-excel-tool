@@ -112,23 +112,10 @@
   line-height: 1.6;
 }
 
+/* 外观见 styles-gemini.css「公用表单控件」 */
 .biz-op-check-input {
   width: 100%;
   min-width: 0;
-  height: 44px;
-  padding: 0 18px;
-  border: 1px solid var(--line-strong, #d9d9d9);
-  border-radius: var(--pill, 999px);
-  background: var(--input, var(--panel, #fff));
-  color: var(--text, #1f1f1f);
-  font: inherit;
-  font-size: 15px;
-  letter-spacing: 0;
-}
-
-.biz-op-check-input:focus {
-  outline: 2px solid var(--primary-soft, #d3e3fd);
-  border-color: var(--primary, #0b57d0);
 }
 
 :root[data-theme="dark"] .biz-op-check-input,

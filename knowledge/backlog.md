@@ -27,6 +27,22 @@
 - **关闭条件**：定下怎么处理（账户列中间夹着空字符的整批不生成、末尾补齐的去掉，或一律拦下）后在 `row-builder.js` 修改并补单测，在 Electron 里再跑一遍
 - **目标版本**：未定
 
+### B346（P3 · 已知问题）`npm run verify:app-settings-layout` 无法运行：`createAppUpdateSettingsDialog is not defined`
+
+- **来源**：`feat/unified-select` 验证时发现；在 v3.2.33 原样代码上同样报错，与该分支改动无关。
+- **影响**：设置页版式的这份独立检查一直没有结果；同类版式另有界面夹具 `app-settings` 覆盖。
+- **关闭条件**：脚本补上缺少的依赖并跑通，或确认已被夹具完全取代后删除脚本与 npm 命令。
+- **目标版本**：未定
+
+### B345（P3 · 待核验）单选下拉框与文本框统一外观：未在 Windows 上看过；平盘分支另有的下拉框待统一
+
+- **来源**：v3.2.34 `feat/unified-select`，[spec](../changes/v3.2.34/feat/unified-select/spec.md)。编号跳过 B336–B344，已被 `feat/position-order-writeoff` 占用。
+- **影响**：Windows 字体的宽度只在 Mac 上模拟核对过，实际渲染可能略有出入，多选下拉「▾」的垂直位置可能有偏差；平盘订单销账处理的下拉框仍是自写外观。只影响观感，不影响数据。
+- **关闭条件**：
+  1. 在 Windows 上看过 spec「宽度调整」列出的位置和多选下拉的图标，文字不截断、图标居中。
+  2. `feat/position-order-writeoff` 合入后，删掉平盘样式里自写的下拉框外观并跑通界面夹具。
+- **目标版本**：v3.2.34
+
 ### B344（P3 · 改进）平盘订单销账处理：升级 Electron（Node 24 及以上）后，临时文件不再能关闭回滚日志
 
 - **来源**：2026-12-21 `feat/position-order-writeoff`（v3.2.34 暂定）1000 万行实测，[TechDoc](../changes/v3.2.34/feat/position-order-writeoff/techdoc.md) §13.5

@@ -729,8 +729,8 @@ module.exports = async ({ js, load, reset, assert, test, layout: layoutDriver })
       }
       assert.equal(layout.archiveModule.width, 224);
       assert.equal(layout.linkedTable.width, 224);
-      assert.equal(layout.archiveDays.width, 132);
-      assert.equal(layout.linkedDays.width, 132);
+      assert.equal(layout.archiveDays.width, 184);
+      assert.equal(layout.linkedDays.width, 184);
       assert.equal(layout.linkedTable.left, layout.archiveModule.left);
       assert.equal(layout.linkedDays.left, layout.archiveDays.left);
       assert.equal(layout.linkedTable.height, layout.archiveModule.height);

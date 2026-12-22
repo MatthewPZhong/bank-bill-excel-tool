@@ -502,7 +502,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   for (const [name, options] of [
     ['template-files-light', { width: 1080, height: 760, theme: 'light' }],
     ['template-files-dark', { width: 1080, height: 760, theme: 'dark' }],
-    ['template-files-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }]
+    ['template-files-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }],
+    // 两个响应式断点之间的宽度（约 816px）：四个筛选框须都在面板内
+    ['template-files-1224-zoom-150', { width: 1224, height: 860, theme: 'light', zoom: 1.5 }]
   ]) {
     await test(`生产样式 ${options.width}×${options.height}${options.zoom ? ` @${options.zoom * 100}%` : ''} ${options.theme}：无横向溢出，操作可见`, async () => {
       // 先切回普通模式，使布局用例各自新建并显示窗口；复用被遮挡的窗口时截图可能停在旧帧。
@@ -520,6 +522,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         return { overflow, actions, cardFits: card.right <= innerWidth + 1 && card.bottom <= innerHeight + 1 };
       })()`);
       assert.deepEqual(geometry, { overflow: [], actions: [true, true], cardFits: true });
+      if (!options.zoom) assert.deepEqual(await layout.unfitOptions('.template-center-filters select'), []);
       // 截图取最近一次合成帧；等待几帧，避免停在选中前的画面。
       await layout.settle();
       await js('new Promise((resolve) => setTimeout(resolve, 250))');
