@@ -13,6 +13,7 @@
   const GENERAL = '';
   const PAGE_SIZE = 200;
   const PERIOD_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+  const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
   const LINK_ID_TIP = '两行配成一对后，两行的关联ID 填同一个值：取这一对里先匹配到的那一笔（原表中靠前的一行）的业务主键或订单号。';
 
   function escapeHtml(value) {
@@ -23,6 +24,8 @@
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#039;');
   }
+  // 标签旁的 Tips（src/renderer/tips.js）；所在弹窗须调用一次 bindFloatingTips。
+  const labelTipsHtml = (text) => global.__rendererTips.labelTipsHtml(text);
   const pad = (value) => String(value).padStart(2, '0');
   // 导入、运行、确认时间存的是 ISO 时刻，显示为本机时间。
   function localTime(iso) {
@@ -151,8 +154,8 @@
       }
     }
 
-    // 弹窗骨架：通用弹窗卡片，标题栏之后依次是正文与通栏底栏。headerExtraHtml 放在标题与关闭按钮之间（页签）。
-    function mountDialog({ title, className = '', contentHtml = '', headerExtraHtml = '', initialFocusSelector = '', onClose, canClose, parent = undefined }) {
+    // 弹窗骨架：通用弹窗卡片，标题栏之后依次是正文与通栏底栏。titleTips 是标题旁的悬停说明，headerExtraHtml 放在标题与关闭按钮之间（页签）。
+    function mountDialog({ title, titleTips = '', className = '', contentHtml = '', headerExtraHtml = '', initialFocusSelector = '', onClose, canClose, parent = undefined }) {
       if (!live()) {
         if (typeof onClose === 'function') Promise.resolve().then(() => onClose({ status: 'cancelled', reason: 'disposed' }));
         return null;
@@ -170,7 +173,7 @@
         dialog.setAttribute('aria-label', title);
         dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">${escapeHtml(title)}</div>
+          <div class="dialog-title">${escapeHtml(title)}${titleTips ? global.__rendererTips.titleTipsHtml(titleTips) : ''}</div>
           ${headerExtraHtml}
           <button class="icon-close" type="button" data-action="close" aria-label="关闭">×</button>
         </div>
@@ -352,12 +355,13 @@
     function openImportDialog() {
       const modal = mountDialog({
         title: '导入文件',
+        titleTips: '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。',
         parent: null,
         className: 'position-recon-import-card',
         canClose: () => !state.busy,
         contentHtml: `
         <div class="position-recon-dialog-body">
-          <p class="position-recon-note">运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。重新导入会整表替换原有数据。</p>
+          <p class="position-recon-note">重新导入会整表替换原有数据。</p>
           <div class="table-wrapper position-recon-table-wrap">
             <table class="data-table position-recon-input-table">
               <thead><tr><th>文件</th><th class="position-recon-center">状态</th><th class="number">行数</th><th>导入时间</th><th>操作</th></tr></thead>
@@ -474,10 +478,10 @@
       }
       const choice = await openValueDialog({
         title: '选择渠道分工',
+        titleTips: '选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。',
         className: 'position-recon-assignment-card',
         contentHtml: `
         <div class="position-recon-dialog-body">
-          <p class="position-recon-note">选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。</p>
           <div data-role="fields"></div>
         </div>
         <div class="dialog-actions right">
@@ -529,12 +533,12 @@
     async function choosePeriod() {
       const period = await openValueDialog({
         title: '对账账期设置',
+        titleTips: PERIOD_TIPS,
         className: 'position-recon-compact-card',
         initialFocusSelector: '[data-field="period-year"]',
         contentHtml: `
         <div class="position-recon-dialog-body">
           ${periodFieldsHtml(state.view && state.view.period)}
-          <p class="position-recon-note">账期用于批次编号与归档（如 2026-12v1），不筛选数据。</p>
         </div>
         <div class="dialog-actions right">
           <button class="primary-btn small" type="button" data-action="confirm">确定</button>
@@ -749,7 +753,7 @@
           <h4>销账字段回填</h4>
           <div class="position-recon-backfill">
             <span class="position-recon-sub">订单类型</span><span class="position-recon-sub">销账类型</span>
-            <span class="position-recon-sub">关联ID<button class="position-recon-tip" type="button" aria-label="${escapeHtml(LINK_ID_TIP)}" data-tip="${escapeHtml(LINK_ID_TIP)}">?</button></span>
+            <span class="position-recon-sub">关联ID${labelTipsHtml(LINK_ID_TIP)}</span>
             ${options.orderTypes.map((orderType) => `
               <span>${escapeHtml(orderType)}</span>
               <select class="position-recon-input compact" data-backfill="writeoffType" data-order-type="${escapeHtml(orderType)}" aria-label="${escapeHtml(orderType)}销账类型">${optionsHtml(options.writeoffTypes[orderType], profile.backfill[orderType].writeoffType)}</select>
@@ -757,8 +761,7 @@
           </div>
         </section>
         <section class="position-recon-group">
-          <h4>精准匹配设置</h4>
-          <p class="position-recon-note">通用精准命中始终生效：一行的「关联原单号」等于另一行的「订单号」，且两行币种金额可轧平。以下规则在它之后依次尝试。</p>
+          <h4>精准匹配设置${labelTipsHtml('通用精准命中始终生效：一行的「关联原单号」等于另一行的「订单号」，且两行币种金额可轧平。以下规则在它之后依次尝试。')}</h4>
           <label class="position-recon-check"><input type="checkbox" data-field="feature-enabled"${precise.featureValueMatchEnabled ? ' checked' : ''} /><span>根据特征值匹配</span></label>
           <div class="position-recon-subgroup">
             <div class="position-recon-subhead"><span>特征值</span><button class="secondary-btn small" type="button" data-action="add-feature">新增特征值</button></div>
@@ -778,8 +781,7 @@
             </div>
           </div>
           <div class="position-recon-subgroup">
-            <div class="position-recon-subhead"><span>自定义匹配</span><button class="secondary-btn small" type="button" data-action="add-group">新增规则组</button></div>
-            <p class="position-recon-note">同一组内的条件全部满足、且两行币种金额可轧平即精准命中；多组之间满足任意一组即可。</p>
+            <div class="position-recon-subhead"><span>自定义匹配${labelTipsHtml('同一组内的条件全部满足、且两行币种金额可轧平即精准命中；多组之间满足任意一组即可。')}</span><button class="secondary-btn small" type="button" data-action="add-group">新增规则组</button></div>
             ${precise.customRules.map((group, groupIndex) => `
             <div class="position-recon-rule-group" data-group="${groupIndex}">
               <div class="position-recon-subhead"><span>规则组 ${groupIndex + 1}</span><button class="text-action danger" type="button" data-action="remove-group">删除本组</button></div>
@@ -797,12 +799,10 @@
           </div>
         </section>
         <section class="position-recon-group">
-          <h4>模糊命中设置</h4>
-          <p class="position-recon-note">通用模糊命中：两行币种金额可轧平。精准规则都没有命中的行才进入模糊命中。</p>
-          <label class="position-recon-inline-field"><span>日期差额边界</span>
+          <h4>模糊命中设置${labelTipsHtml('通用模糊命中：两行币种金额可轧平。精准规则都没有命中的行才进入模糊命中。')}</h4>
+          <label class="position-recon-inline-field"><span>日期差额边界${labelTipsHtml('两行「账单日期」相差的天数不超过该值才模糊命中；留空表示不限制。')}</span>
             <input class="position-recon-input compact narrow" type="number" min="0" max="${options.maxToleranceDays}" step="1" data-field="tolerance" placeholder="不限制" value="${profile.fuzzy.dateTolerance === null ? '' : escapeHtml(profile.fuzzy.dateTolerance)}" />
             <span>天</span></label>
-          <p class="position-recon-note">两行「账单日期」相差的天数不超过该值才模糊命中；留空表示不限制。</p>
         </section>`;
     }
 
@@ -893,6 +893,8 @@
       const toolbar = dialog.querySelector('[data-role="toolbar"]');
       const content = dialog.querySelector('[data-role="manager-content"]');
       const footer = dialog.querySelector('[data-role="footer"]');
+      const floatingTips = global.__rendererTips.bindFloatingTips({ overlay: modal.overlay, root: content, scroller: content });
+      modal.handle.closed.then(floatingTips.hide);
       const current = (version) => modal.isCurrent() && version === renderVersion;
       const setDirty = (dirty) => { manager.dirty = dirty; manager.discard = false; const save = footer.querySelector('[data-action="save"]'); if (save) save.disabled = !dirty || manager.busy; };
       const footerHtml = (leftHtml, rightHtml) => `${leftHtml}<div class="position-recon-footer-spacer"></div>${rightHtml}<button class="secondary-btn small" type="button" data-action="return">返回</button>`;
@@ -942,9 +944,8 @@
         }
         content.innerHTML = `
           <div class="position-recon-form">
-            <p class="position-recon-note">当前分工表：${escapeHtml(data.fileName)}（${escapeHtml(localTime(data.importedAt))} 导入，${data.rowCount} 个换汇渠道）。</p>
+            <p class="position-recon-note">当前分工表：${escapeHtml(data.fileName)}（${escapeHtml(localTime(data.importedAt))} 导入，${data.rowCount} 个换汇渠道）。${labelTipsHtml('左侧为分工表里名称带“分工”的列，右侧为该列的取值；运行时只处理所选分工对应换汇渠道的数据。')}</p>
             <div data-role="fields"></div>
-            <p class="position-recon-note">左侧为分工表里名称带“分工”的列，右侧为该列的取值；运行时只处理所选分工对应换汇渠道的数据。</p>
           </div>`;
         const read = mountAssignmentFields(content.querySelector('[data-role="fields"]'), data, () => setDirty(true));
         footer.querySelector('[data-action="save"]').addEventListener('click', () => runManagerAction(async () => {
@@ -957,7 +958,7 @@
         content.innerHTML = `
           <div class="position-recon-form narrow">
             ${periodFieldsHtml(state.view && state.view.period)}
-            <p class="position-recon-note">账期用于批次编号与归档（如 2026-12v1），不筛选数据。${state.view && state.view.period ? `当前账期：${escapeHtml(state.view.period)}。` : '尚未设置。'}</p>
+            <p class="position-recon-note">${state.view && state.view.period ? `当前账期：${escapeHtml(state.view.period)}。` : '尚未设置。'}${labelTipsHtml(PERIOD_TIPS)}</p>
           </div>`;
         content.querySelectorAll('select').forEach((select) => select.addEventListener('change', () => setDirty(true)));
         footer.querySelector('[data-action="save"]').addEventListener('click', () => runManagerAction(async () => {

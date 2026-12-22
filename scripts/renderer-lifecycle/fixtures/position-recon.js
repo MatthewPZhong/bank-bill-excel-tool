@@ -1,7 +1,8 @@
 'use strict';
 
 // 平盘订单销账处理：真实控制器与弹窗宿主；API 为受控替身（状态在内存中按主进程的阶段推进），不读写用户文件。
-module.exports = async ({ js, load, reset, assert, test }) => {
+module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   // stage：起始阶段。layout：用生产样式排版（配置 / 数据管理要量几何尺寸）。
   async function setup({ stage = 'ready', hold = [], layout = null } = {}) {
     await reset(`<div id="modalRoot"></div>
@@ -92,7 +93,7 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       pr.last = (name) => pr.calls.filter((call) => call[0] === name).at(-1)?.[1];
       pr.root = document.getElementById('modalRoot');
       pr.top = () => pr.root.lastElementChild;
-      pr.title = () => pr.top()?.querySelector('.dialog-title')?.textContent || '';
+      pr.title = () => pr.top()?.querySelector('.dialog-title')?.firstChild.textContent || '';
       pr.text = () => (pr.top()?.textContent || '').replace(/\\s+/g, ' ').trim();
       pr.button = (action) => pr.top().querySelector('[data-action="' + action + '"]');
       pr.click = (action) => { const button = pr.button(action); if (!button) throw new Error('缺少按钮 ' + action); button.click(); };
@@ -275,9 +276,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
 
       card().querySelector('[data-section="writeoff"]').click(); await pr.settle();
       const form = () => card().querySelector('[data-role="profile"]');
-      out.writeoff = { heading: heading(), groups: [...form().querySelectorAll('h4')].map((item) => item.textContent),
+      out.writeoff = { heading: heading(), groups: [...form().querySelectorAll('h4')].map((item) => item.firstChild.textContent),
         channels: [...card().querySelector('[data-field="config-channel"]').options].map((option) => option.textContent),
-        backfill: [...form().querySelectorAll('[data-backfill]')].map((select) => select.value), tip: form().querySelector('.position-recon-tip').dataset.tip,
+        backfill: [...form().querySelectorAll('[data-backfill]')].map((select) => select.value), tip: form().querySelector('.position-recon-sub .title-tips.title-tips-inline').dataset.floatingTips,
         tolerance: form().querySelector('[data-field="tolerance"]').value, inheritHidden: card().querySelector('[data-role="inherit-row"]').hidden };
       form().querySelector('[data-action="add-feature"]').click();
       const row = () => form().querySelector('[data-feature-row]');
@@ -383,6 +384,48 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result.period, { heading: '对账账期', year: '2026', month: '12', footer: ['保存', '返回'] });
     assert.equal(result.closed, 0);
     assert.deepEqual(result.errors, []);
+  });
+
+  const PERIOD_TIPS = '账期用于批次编号与归档（如 2026-12v1），不筛选数据。';
+  for (const [theme, width] of [['light', 1320], ['dark', 1320], ['light', 900]]) await test(`平盘订单销账处理 配置：说明在标签旁的 Tips 里悬停显示，不被配置区裁掉也不撑大它，页面只留当前状态（${theme}，宽 ${width}）`, async () => {
+    await setup({ layout: { width, height: 900, theme } });
+    await js("pr.press('ConfigBtn'); pr.settle().then(() => void 0)");
+    const content = "pr.top().querySelector('.position-recon-manager-content')";
+    const open = (section) => js(`pr.top().querySelector('[data-section="${section}"]').click(); pr.settle().then(() => void 0)`);
+    const notes = () => js(`[...${content}.querySelectorAll('.position-recon-note')].map((note) => note.firstChild.textContent)`);
+    const scrollBox = `[${content}.scrollWidth, ${content}.scrollHeight]`;
+    const assignmentNote = await js(`${content}.querySelector('.position-recon-note').firstChild.textContent`);
+    assert.match(assignmentNote, /^当前分工表：.+个换汇渠道）。$/);
+    assert.equal((await notes()).length, 1);
+    await tipsCheck.checkLabelTips(content, [[assignmentNote, '左侧为分工表里名称带“分工”的列，右侧为该列的取值；运行时只处理所选分工对应换汇渠道的数据。']]);
+    await open('period');
+    assert.deepEqual(await notes(), ['当前账期：2026-12。']);
+    await tipsCheck.checkLabelTips(content, [['当前账期：2026-12。', PERIOD_TIPS]]);
+    await open('writeoff');
+    assert.deepEqual(await notes(), []);
+    const before = await js(scrollBox);
+    await tipsCheck.checkLabelTips(content, [
+      ['关联ID', '两行配成一对后，两行的关联ID 填同一个值：取这一对里先匹配到的那一笔（原表中靠前的一行）的业务主键或订单号。'],
+      ['精准匹配设置', '通用精准命中始终生效：一行的「关联原单号」等于另一行的「订单号」，且两行币种金额可轧平。以下规则在它之后依次尝试。'],
+      ['自定义匹配', '同一组内的条件全部满足、且两行币种金额可轧平即精准命中；多组之间满足任意一组即可。'],
+      ['模糊命中设置', '通用模糊命中：两行币种金额可轧平。精准规则都没有命中的行才进入模糊命中。'],
+      ['日期差额边界', '两行「账单日期」相差的天数不超过该值才模糊命中；留空表示不限制。']
+    ], { evidence: `position-config-tips-${theme}-${width}` });
+    assert.deepEqual(await js(scrollBox), before, '显示说明不撑大配置区');
+  });
+
+  for (const theme of ['light', 'dark']) await test(`平盘订单销账处理：导入文件、首次选择分工与设置账期的说明在标题 Tips 里（${theme}）`, async () => {
+    await setup({ stage: 'need-assignment', layout: { width: 1320, height: 900, theme } });
+    await js("pr.press('TableManagerBtn'); pr.settle().then(() => void 0)");
+    assert.deepEqual(await js("[...pr.top().querySelectorAll('.position-recon-note')].map((note) => note.textContent)"), ['重新导入会整表替换原有数据。']);
+    await tipsCheck.checkTitleTips('pr.top()', '导入文件', '运行前须导入以下四张表（仅支持 .xlsx，表头须与模板一致）。', { evidence: `position-import-tips-${theme}` });
+    await js("pr.click('return'); pr.settle().then(() => { pr.press('RunBtn'); return pr.settle(); }).then(() => void 0)");
+    assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
+    await tipsCheck.checkTitleTips('pr.top()', '选择渠道分工', '选择你负责的分工，运行时只处理对应换汇渠道的数据。之后可在【配置/数据管理】的「渠道分工」里调整。', { evidence: `position-assignment-tips-${theme}` });
+    await setup({ stage: 'need-period', layout: { width: 1320, height: 900, theme } });
+    await js("pr.press('RunBtn'); pr.settle().then(() => void 0)");
+    assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
+    await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', PERIOD_TIPS, { evidence: `position-period-tips-${theme}` });
   });
 
   await test('平盘订单销账处理 数据管理：销账数据与对账单匹配表按账期、批次、换汇渠道筛选，翻页读取，【一键导出】导出当前筛选', async () => {
