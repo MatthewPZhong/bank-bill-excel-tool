@@ -14,12 +14,12 @@ const { ensurePositionReconSupport } = require('../../../src/backend/database/mi
 const { createPositionReconRepository } = require('../../../src/backend/database/position-recon-repository');
 const { createPositionReconService, naturalCompare } = require('../../../src/main-process/position-recon/service');
 const { runPairing } = require('../../../src/main-process/position-recon/run-task');
-const { resumable } = require('../../../src/main-process/position-recon/export-task');
+const { resumable, runExport } = require('../../../src/main-process/position-recon/export-task');
 const {
   WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS, PENDING_SHEETS, INPUT_KINDS, W, RESULT_UNPROCESSED
 } = require('../../../src/backend/position-recon/definitions');
 const { textOf } = require('../../../src/backend/position-recon/cells');
-const { DDL, seqOf, createFile, copyForRewrite, openReadonly, writeMeta } = require('../../../src/backend/position-recon/files');
+const { DDL, seqOf, locateSeq, createFile, copyForRewrite, openReadonly, writeMeta, readMeta } = require('../../../src/backend/position-recon/files');
 const { normalizeConfig } = require('../../../src/backend/position-recon/match-rules');
 const { buildRowView } = require('../../../src/backend/position-recon/pairing');
 const { rebuildResultTables } = require('../../../src/backend/position-recon/result-tables');
@@ -272,7 +272,7 @@ async function setup(t, overrides = {}) {
     [['Sheet1', ['换汇渠道', '现有分工'], [['JPM-US', 'Alex'], ['CITI-SG', 'Blake']]]]) }));
   await ok(service.importFile({ kind: INPUT_KINDS.REPAIR, filePath: await writeBook(file('repair.xlsx'), [['Sheet1', REPAIR_HEADERS, []]]) }));
   const ready = async () => { await ok(service.saveAssignment({ column: '现有分工', value: 'Alex' })); await ok(service.savePeriod({ period: '2026-12' })); };
-  return { dir, service, file, ok, ready };
+  return { dir, root: path.join(dir, 'user', 'run-data', 'position-recon'), service, file, ok, ready };
 }
 
 test('一张表分成多个 xlsx 一起导入：按文件名接续、跨文件配对与查重，结果与合在一个文件里导入相同', async (t) => {
@@ -315,6 +315,9 @@ test('一张表分成多个 xlsx 一起导入：按文件名接续、跨文件�
     await context.ok(context.service.exportFile({ targetPath: context.file('matching.xlsx'), mode: 'matching', source: 'batch', batchId }));
     books.push({ pending, matching: await readBook(context.file('matching.xlsx')) });
   }
+  // 两次运行各有各的标识，其余逐格相同。
+  const marks = books.map(({ pending }) => pending[PENDING_SHEETS.ADJUST][0].splice(30, 1)[0]);
+  assert.notEqual(marks[0], marks[1]);
   assert.deepEqual(books[0], books[1]);
   const precise = books[0].pending[PENDING_SHEETS.PRECISE];
   assert.deepEqual(column(precise, '业务主键'), ['KA', 'KB']);
@@ -352,6 +355,96 @@ test('一张表分成多个 xlsx 一起导入：按文件名接续、跨文件�
   // 分工表只能一个文件。
   assert.equal((await split.service.importFile({ kind: INPUT_KINDS.ASSIGNMENT, filePaths: [split.file('assignment.xlsx'), split.file('repair.xlsx')] })).status, 'error');
   assert.equal(split.service.getState().inputs.find((item) => item.kind === INPUT_KINDS.SOURCE).fileName, '全量表_2.xlsx 等 2 个文件');
+});
+
+test('同一份表重复导出的两个文件（创建时间不同、数据相同）不能一起导入：对账单没有可查重的键，每一行都会算两遍', async (t) => {
+  const context = await setup(t);
+  const write = async (name, headers, rows, created) => {
+    const workbook = new ExcelJS.Workbook();
+    workbook.created = new Date(created);
+    const sheet = workbook.addWorksheet('Sheet1');
+    for (const row of [headers, ...rows]) sheet.addRow(row);
+    await workbook.xlsx.writeFile(context.file(name));
+    return context.file(name);
+  };
+  const rows = ['K1', 'K2'].map((orderNo) => statementRow({ 业务订单号: orderNo }));
+  const first = await write('对账单_1.xlsx', STATEMENT_HEADERS, rows, '2026-12-01T00:00:00Z');
+  const second = await write('对账单_2.xlsx', STATEMENT_HEADERS, rows, '2026-12-02T00:00:00Z');
+  assert.notDeepEqual(fs.readFileSync(first), fs.readFileSync(second));
+  const rejected = await context.service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [first, second] });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.errorCount, 1);
+  assert.equal(rejected.errors[0].message, '「对账单_2.xlsx」：与「对账单_1.xlsx」的数据完全相同（2 行逐行一致），应是同一份表重复导出，请只保留一个');
+  // 只差一行、只是行序不同的不是同一份。
+  const other = await write('对账单_3.xlsx', STATEMENT_HEADERS, [rows[1], rows[0]], '2026-12-02T00:00:00Z');
+  assert.equal((await context.service.importFile({ kind: INPUT_KINDS.STATEMENT, filePaths: [first, other] })).status, 'success');
+  // 账单修复表可以只有表头：几个只有表头的文件不算重复。
+  const empty = [await write('修复_1.xlsx', REPAIR_HEADERS, [], '2026-12-01T00:00:00Z'), await write('修复_2.xlsx', REPAIR_HEADERS, [], '2026-12-02T00:00:00Z')];
+  assert.equal((await context.service.importFile({ kind: INPUT_KINDS.REPAIR, filePaths: empty })).status, 'success');
+});
+
+test('确认成批次后仍查得到输入由哪些文件合成：换了输入也能由行号找到原文件', async (t) => {
+  const context = await setup(t);
+  const book = async (name, headers, rows) => writeBook(context.file(name), [['Sheet1', headers, rows]]);
+  await context.ok(context.service.importFile({ kind: INPUT_KINDS.SOURCE, filePaths: [await book('src_2.xlsx', WRITEOFF_HEADERS, [sourceRow('KA')]),
+    await book('src_10.xlsx', WRITEOFF_HEADERS, [reverse('KB')])] }));
+  await context.ok(context.service.importFile({ kind: INPUT_KINDS.STATEMENT, filePath: await book('st.xlsx', STATEMENT_HEADERS, [statementRow({ 业务订单号: 'O-KA' })]) }));
+  await context.ready();
+  await context.ok(context.service.run());
+  const { batch } = await context.ok(context.service.confirm());
+  await context.ok(context.service.importFile({ kind: INPUT_KINDS.SOURCE, filePath: await book('next.xlsx', WRITEOFF_HEADERS, [sourceRow('KC')]) }));
+  const folder = path.join(context.root, 'batches');
+  const db = openReadonly(path.join(folder, fs.readdirSync(folder)[0]));
+  try {
+    const meta = readMeta(db);
+    assert.equal(meta.batchNo, batch.batchNo);
+    assert.deepEqual(JSON.parse(meta.sourceFiles).map((item) => [item.name, item.rows, item.sha256.length]), [['src_2.xlsx', 1, 64], ['src_10.xlsx', 1, 64]]);
+    assert.deepEqual(JSON.parse(meta.statementFiles).map((item) => item.name), ['st.xlsx']);
+    const { seq } = db.prepare("SELECT seq FROM writeoff_rows WHERE biz_key = 'KB'").get();
+    assert.equal(JSON.parse(meta.sourceFiles)[locateSeq(seq).fileIndex].name, 'src_10.xlsx');
+  } finally {
+    db.close();
+  }
+});
+
+test('拆分导出中途失败：已写出的撤回；其间被别的程序换掉的不删，撤不掉的说明是哪几个', async (t) => {
+  const dir = tempDir(t, 'position-recon-rollback-');
+  const { sourcePath, statementPath } = buildInputFiles(dir, randomOf(7), 60);
+  const dbPath = path.join(dir, 'run.sqlite');
+  runPairing({ sourcePath, statementPath, channels: ['JPM-US', 'CITI-SG'], config: normalizeConfig(null), resultPath: dbPath }, noCancel);
+  const out = path.join(dir, 'out');
+  const part = (index) => path.join(out, `结果_0${index}.xlsx`);
+  const original = { renameSync: fs.renameSync, rmSync: fs.rmSync };
+  t.after(() => Object.assign(fs, original));
+  const attempt = async (onSecond, extra = {}) => {
+    Object.assign(fs, original);
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.mkdirSync(out);
+    let renames = 0;
+    Object.assign(fs, { renameSync(from, to) {
+      if (++renames === 2) { onSecond(); throw Object.assign(new Error('busy'), { code: 'EBUSY' }); }
+      return original.renameSync(from, to);
+    } }, extra);
+    let failure = null;
+    try { await runExport({ dbPath, targetPath: path.join(out, '结果.xlsx'), mode: 'pending', partRows: 5 }, noCancel); } catch (error) { failure = error; }
+    Object.assign(fs, original);
+    return { code: failure && failure.code, message: failure && failure.message, left: fs.readdirSync(out) };
+  };
+  const plain = await attempt(() => {});
+  assert.deepEqual([plain.code, plain.left], ['POSITION_RECON_TARGET_BUSY', []]);
+  assert.doesNotMatch(plain.message, /还留着/);
+  // 第一个文件写出后被别的程序换成了自己的：不能删。
+  const replaced = await attempt(() => { original.rmSync(part(1)); fs.writeFileSync(part(1), 'other program'); });
+  assert.deepEqual([replaced.code, replaced.left], ['POSITION_RECON_TARGET_BUSY', ['结果_01.xlsx']]);
+  assert.equal(fs.readFileSync(part(1), 'utf8'), 'other program');
+  assert.match(replaced.message, /还留着「结果_01\.xlsx」（写出后被其他程序改动，未删除）/);
+  // 第一个文件正被占用、删不掉。
+  const locked = await attempt(() => {}, { rmSync(target, options) {
+    if (target === part(1)) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return original.rmSync(target, options);
+  } });
+  assert.deepEqual(locked.left, ['结果_01.xlsx']);
+  assert.match(locked.message, /这次导出没有完成，目标位置还留着「结果_01\.xlsx」（没能删除），内容不完整，请勿使用并手动处理/);
 });
 
 test('导出超过单个文件的行数上限时拆成多个文件：行按原顺序接续、各文件工作表齐全，调整可以填在任意一个里；文件名被占用时不覆盖', async (t) => {
@@ -401,7 +494,10 @@ test('导出超过单个文件的行数上限时拆成多个文件：行按原�
 
   // 调整填在第三个文件里回导：取消 KC2、把 KM1 与 KM2 填成一组。
   const adjustHeaders = parts[2][PENDING_SHEETS.ADJUST][0];
-  assert.deepEqual(adjustHeaders, WRITEOFF_HEADERS);
+  assert.deepEqual(adjustHeaders.slice(0, 24), WRITEOFF_HEADERS);
+  // 每个文件的调整页都带同一个运行标识。
+  assert.equal(new Set(parts.map((part) => part[PENDING_SHEETS.ADJUST][0][30])).size, 1);
+  assert.match(adjustHeaders[30], /^运行标识：/);
   const adjusted = await context.ok(context.service.importAdjustments({ filePath: await writeBook(context.file('adjust.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [
     sourceRow('KC2'), sourceRow('KM1', { 销账类型: '其他', 关联ID: 'FIX' }), sourceRow('KM2', { 销账类型: '其他', 关联ID: 'FIX' })]]]) }));
   assert.deepEqual([adjusted.summary.cancelled, adjusted.summary.added], [1, 2]);

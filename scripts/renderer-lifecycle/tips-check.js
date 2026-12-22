@@ -55,6 +55,12 @@ module.exports = function createTipsCheck({ js, assert, layout }) {
     await waitFor(shown, `${title}：说明没有出现`);
     assert.equal(await js(`(() => { const rect = (${root}).querySelector('.dialog-title .title-tips-bubble').getBoundingClientRect();
       return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight; })()`), true, `${title}：说明超出窗口`);
+    // 原位气泡会被 overflow 不可见的弹窗卡片裁掉，须整个落在卡片里。
+    assert.deepEqual(await js(`(() => { const rect = (${root}).querySelector('.dialog-title .title-tips-bubble').getBoundingClientRect();
+      const card = (${root}).querySelector('.dialog-title').closest('.modal-card');
+      if (!card || getComputedStyle(card).overflow === 'visible') return [];
+      const box = card.getBoundingClientRect();
+      return [['左', box.left - rect.left], ['右', rect.right - box.right], ['下', rect.bottom - box.bottom]].filter(([, over]) => over > 0.5).map(([side, over]) => side + '侧被裁 ' + Math.round(over) + 'px'); })()`), [], `${title}：说明被卡片裁切`);
     if (evidence) await layout.evidence(evidence, { title, text });
     await layout.hover('.modal-overlay:last-child .dialog-actions');
     await waitFor(`!${shown}`, '移开后说明没有收起');

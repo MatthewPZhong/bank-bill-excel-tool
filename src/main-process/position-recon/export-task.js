@@ -12,7 +12,7 @@ const { randomUUID } = require('node:crypto');
 const { withBoundedWorkbook } = require('../bounded-xlsx-writer');
 const { encodeExcelStXstring, assertExcelCellTextLength } = require('../../backend/xlsx/excel-text');
 const {
-  W, WRITEOFF_HEADERS, STATEMENT_HEADERS, HIT, HIT_LABELS, HIT_RULE_LABELS, PENDING_SHEETS, PENDING_AUX_HEADERS,
+  W, WRITEOFF_HEADERS, STATEMENT_HEADERS, HIT, HIT_LABELS, HIT_RULE_LABELS, PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX,
   WRITEOFF_SHEET_NAME, MATCHING_SHEET_NAME, MATCHING_EXTRA_HEADERS, MATCHING_DEFAULTS
 } = require('../../backend/position-recon/definitions');
 const { outputOf } = require('../../backend/position-recon/cells');
@@ -83,11 +83,22 @@ async function publishParts(partPaths, writePart) {
         if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw exportError('POSITION_RECON_TARGET_BUSY', '目标位置没有写入权限或被其他程序占用，请另选保存位置');
         throw error;
       }
-      published.push(partPaths[index]);
+      published.push({ path: partPaths[index], identity: targetIdentity(partPaths[index]) });
     }
   } catch (error) {
-    // 已经改名到位的是这一次新建的文件（改名前核对过那里没有文件），撤掉，不留半套。
-    for (const item of published) { try { fs.rmSync(item, { force: true }); } catch (_cleanupError) { /* 留给用户处理 */ } }
+    // 已经改名到位的是这一次新建的文件，撤掉，不留半套；其间被别的程序换掉的不删。撤不掉的要说出来，免得把半套当成全部。
+    const left = [];
+    for (const item of published) {
+      try {
+        const now = targetIdentity(item.path);
+        if (!now) continue;
+        if (!sameTarget(item.identity, now)) { left.push(`「${path.basename(item.path)}」（写出后被其他程序改动，未删除）`); continue; }
+        fs.rmSync(item.path);
+      } catch (_cleanupError) { left.push(`「${path.basename(item.path)}」（没能删除）`); }
+    }
+    if (left.length) {
+      throw exportError(error.code || 'POSITION_RECON_EXPORT_INCOMPLETE', `${error.message}。这次导出没有完成，目标位置还留着${left.join('、')}，内容不完整，请勿使用并手动处理`);
+    }
     throw error;
   } finally {
     for (const item of temps) { try { fs.rmSync(item, { force: true }); } catch (_cleanupError) { /* 留给系统清理 */ } }
@@ -110,11 +121,13 @@ function resumable(iterator) {
 }
 // textColumns：整列预设为文本格式的列下标（空白格里手工填的单号不会被 Excel 当成数字、丢掉前导零）。
 // records：resumable 游标，至多取 limit 行（没取完的留给下一个文件接着取）。
-async function writeSheet(session, name, headers, records, fillRow, textColumns = [], limit = MAX_SHEET_ROWS) {
+// headerMark：写在表头行、辅助列之后那一格的文字（只有「调整销账订单」有）。
+async function writeSheet(session, name, headers, records, fillRow, textColumns = [], limit = MAX_SHEET_ROWS, headerMark = '') {
   const sheet = session.addWorksheet(name, { views: [{ state: 'frozen', ySplit: 1 }] });
   sheet.columns = headers.map((_header, index) => ({ width: DEFAULT_WIDTH, ...(textColumns.includes(index) ? { style: { numFmt: '@' } } : {}) }));
   const header = sheet.addRow([...headers]);
   header.font = HEADER_FONT;
+  if (headerMark) setText(header.getCell(WRITEOFF_HEADERS.length + PENDING_AUX_HEADERS.length + 1), headerMark);
   await session.commitRow(header);
   let count = 0;
   while (count < limit) {
@@ -159,6 +172,7 @@ function pendingPlan(db) {
   const rowsOf = (hit) => resumable(db.prepare(`SELECT ${PENDING_COLUMNS} FROM writeoff_rows WHERE participated = 1 AND hit = ? ORDER BY pair_no, seq`).iterate(hit));
   const counts = Object.fromEntries(db.prepare('SELECT hit, COUNT(*) AS total FROM writeoff_rows WHERE participated = 1 GROUP BY hit').all()
     .map((row) => [row.hit, row.total]));
+  const { runId } = readMeta(db);
   const [precise, fuzzy, missed] = [rowsOf(HIT.PRECISE), rowsOf(HIT.FUZZY), rowsOf(HIT.NONE)];
   return {
     total: Math.max(counts[HIT.PRECISE] || 0, counts[HIT.FUZZY] || 0, counts[HIT.NONE] || 0),
@@ -166,7 +180,8 @@ function pendingPlan(db) {
       const preciseRows = await writeSheet(session, PENDING_SHEETS.PRECISE, headers, precise, fill, [], limit);
       const fuzzyRows = await writeSheet(session, PENDING_SHEETS.FUZZY, headers, fuzzy, fill, [], limit);
       const missedRows = await writeSheet(session, PENDING_SHEETS.MISSED, headers, missed, fill, [], limit);
-      await writeSheet(session, PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [][Symbol.iterator](), () => {}, [W.bizKey, W.writeoffType, W.linkId]);
+      await writeSheet(session, PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS, [][Symbol.iterator](), () => {}, [W.bizKey, W.writeoffType, W.linkId],
+        MAX_SHEET_ROWS, runId ? `${RUN_MARK_PREFIX}${runId}` : '');
       return { rows: preciseRows + fuzzyRows + missedRows, precise: preciseRows, fuzzy: fuzzyRows, missed: missedRows };
     }
   };

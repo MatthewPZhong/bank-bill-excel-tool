@@ -4,7 +4,8 @@
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
   const tipsCheck = require('../tips-check')({ js, assert, layout });
   // stage：起始阶段。layout：用生产样式排版（配置 / 数据管理要量几何尺寸）。
-  async function setup({ stage = 'ready', hold = [], layout = null } = {}) {
+  // before：进入模块之前执行的页面内代码。
+  async function setup({ stage = 'ready', hold = [], layout = null, before = '' } = {}) {
     await reset(`<div id="modalRoot"></div>
       <section id="fixturePositionPanel">
         <select id="positionReconciliationFunctionSelect">
@@ -108,7 +109,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await load('src/renderer-position-reconciliation.js');
     await js(`pr.ui = window.__positionReconciliation.createPositionReconciliationUI({
       api: pr.api, panel: document.getElementById('fixturePositionPanel'), modalHost: window.__rendererModalHost }); void 0;`);
-    await js('pr.ui.enter().then(() => void 0)');
+    await js(`${before}; pr.ui.enter().then(() => void 0)`);
   }
 
   await test('平盘订单销账处理 首次使用：缺表时不能运行；选分工先确认换汇渠道，再设账期，回主面板提示可运行，不自动运行', async () => {
@@ -456,6 +457,242 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     await js("pr.press('RunBtn'); pr.settle().then(() => void 0)");
     assert.equal(await js("pr.top().querySelectorAll('.position-recon-note').length"), 0);
     await tipsCheck.checkTitleTips('pr.top()', '对账账期设置', PERIOD_TIPS, { evidence: `position-period-tips-${theme}` });
+  });
+
+  await test('平盘订单销账处理 配置：渠道已有专属配置时，勾选「使用通用配置」再取消，恢复原来的专属配置（含未保存的修改），不换成通用配置', async () => {
+    await setup({ before: `pr.config.channels['JPM-US'] = JSON.parse(JSON.stringify(pr.config.general)); pr.config.channels['JPM-US'].fuzzy.dateTolerance = 0;
+      pr.config.channels['JPM-US'].backfill['平盘交易单'].linkIdField = '订单号'` });
+    const result = await js(`(async () => {
+      const out = {};
+      const card = () => pr.root.querySelector('.position-recon-manager-card');
+      const field = (name) => card().querySelector('[data-field="' + name + '"]');
+      const linkId = () => card().querySelector('[data-backfill="linkIdField"]').value;
+      const labels = () => [...field('config-channel').options].map((option) => option.textContent);
+      const read = () => ({ inherit: field('inherit').checked, tolerance: field('tolerance').value, linkId: linkId(), readonly: field('tolerance').disabled, labels: labels() });
+      pr.press('ConfigBtn'); await pr.settle();
+      card().querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      pr.choose('config-channel', 'JPM-US');
+      out.own = read();
+      field('tolerance').value = '5'; field('tolerance').dispatchEvent(new Event('input', { bubbles: true }));
+      field('inherit').click(); out.inherited = read();
+      // 沿用期间切走再切回来，仍能恢复。
+      pr.choose('config-channel', ''); pr.choose('config-channel', 'JPM-US');
+      field('inherit').click(); out.restored = read();
+      card().querySelector('[data-action="save"]').click(); await pr.settle();
+      out.saved = pr.last('saveConfig').config.channels['JPM-US'];
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.own, { inherit: false, tolerance: '0', linkId: '订单号', readonly: false, labels: ['通用', 'JPM-US（专属）'] });
+    assert.deepEqual(result.inherited, { inherit: true, tolerance: '', linkId: '业务主键', readonly: true, labels: ['通用', 'JPM-US'] });
+    assert.deepEqual(result.restored, { inherit: false, tolerance: '5', linkId: '订单号', readonly: false, labels: ['通用', 'JPM-US（专属）'] });
+    assert.deepEqual([result.saved.fuzzy.dateTolerance, result.saved.backfill['平盘交易单'].linkIdField], [5, '订单号']);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 状态没读到：不打开导入 / 配置；保存前读不到最新状态不保存；读到后照常提示会作废未确认的结果', async () => {
+    const failed = "{ status: 'error', message: 'database is locked' }";
+    await setup({ stage: 'pending-confirm', before: `pr.results.getState = [${failed}, ${failed}, ${failed}]` });
+    const result = await js(`(async () => {
+      const out = { entered: pr.status() };
+      const titles = [];
+      for (const name of ['ConfigBtn', 'TableManagerBtn']) { pr.press(name); await pr.settle(); titles.push([pr.title(), pr.text()]); pr.click('confirm'); await pr.settle(); }
+      out.refused = { titles, modals: pr.root.children.length };
+      pr.press('ConfigBtn'); await pr.settle(); out.opened = pr.title();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      card.querySelector('[data-section="period"]').click(); await pr.settle();
+      pr.choose('period-month', '11');
+      pr.results.getState = [${failed}];
+      card.querySelector('[data-action="save"]').click(); await pr.settle();
+      out.unknown = { title: pr.title(), saves: pr.count('savePeriod'), run: Boolean(pr.run) };
+      pr.click('confirm'); await pr.settle();
+      card.querySelector('[data-action="save"]').click(); await pr.settle();
+      out.known = { title: pr.title(), text: pr.text(), saves: pr.count('savePeriod') };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.match(result.entered, /^状态读取失败/);
+    assert.deepEqual(result.refused.titles.map(([title]) => title), ['读取状态失败', '读取状态失败']);
+    assert.equal(result.refused.modals, 0);
+    assert.equal(result.opened, '配置/数据管理');
+    assert.deepEqual(result.unknown, { title: '读取状态失败', saves: 0, run: true });
+    assert.equal(result.known.title, '保存对账账期');
+    assert.match(result.known.text, /当前尚未确认的运行结果（含已读入的调整）会作废/);
+    assert.equal(result.known.saves, 0);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 点【开始运行】后状态还没返回：换到别的功能、或离开再进入，这次点击作废', async () => {
+    await setup({ stage: 'ready' });
+    const result = await js(`(async () => {
+      const select = document.getElementById('positionReconciliationFunctionSelect');
+      const change = (value) => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); };
+      const out = {};
+      let gate = pr.hold.getState = pr.defer();
+      pr.press('RunBtn'); change('position-fund-nature-check');
+      delete pr.hold.getState; gate.resolve(); await pr.settle();
+      out.switched = { runs: pr.count('run'), status: pr.status() };
+      change('position-order-writeoff');
+      gate = pr.hold.getState = pr.defer();
+      pr.press('RunBtn'); delete pr.hold.getState;
+      out.left = pr.ui.leave().status; await pr.ui.enter();
+      gate.resolve(); await pr.settle();
+      out.reentered = pr.count('run');
+      pr.press('RunBtn'); await pr.settle();
+      out.normal = pr.count('run');
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.switched.runs, 0);
+    assert.match(result.switched.status, /将在后续版本开放/);
+    assert.deepEqual([result.left, result.reentered, result.normal], ['left', 0, 1]);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 结果确认：再次回导时，替换或清空了多少行此前的调整显示在确认框里', async () => {
+    await setup({ stage: 'pending-confirm' });
+    const result = await js(`(async () => {
+      const out = {};
+      const replaced = () => pr.top().querySelector('[data-role="replaced-adjustments"]')?.textContent || '';
+      pr.run.revision = 'rev-1';
+      pr.press('ExportBtn'); await pr.settle();
+      pr.click('import-adjustments'); await pr.settle(); out.first = replaced();
+      const next = (revision, adjustments, replacedRows) => { pr.run = { ...pr.run, revision, adjustments }; return { status: 'success', run: pr.run, replacedRows, message: '' }; };
+      pr.results.importAdjustments = [next('rev-2', { ...pr.run.adjustments, rows: 5 }, 3)];
+      pr.click('import-adjustments'); await pr.settle(); out.second = replaced();
+      pr.results.importAdjustments = [next('rev-3', null, 5)];
+      pr.click('import-adjustments'); await pr.settle(); out.cleared = { note: replaced(), text: pr.text() };
+      pr.click('cancel'); await pr.settle(); pr.press('ExportBtn'); await pr.settle(); out.reopened = replaced();
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.first, '');
+    assert.equal(result.second, '这次回导替换了此前读入的 3 行调整，以下按新的调整计算。');
+    assert.equal(result.cleared.note, '这次回导的「调整销账订单」里没有数据，已清空此前读入的 5 行调整，恢复为自动配对的结果。');
+    assert.match(result.cleared.text, /尚未导入调整。/);
+    assert.equal(result.reopened, '');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 结果确认：读入的是另一次运行导出的待确认表时说明出来，点【确认】再问一次；看不出来源的只说明', async () => {
+    await setup({ stage: 'pending-confirm' });
+    const result = await js(`(async () => {
+      const out = {};
+      const note = () => pr.top().querySelector('[data-role="adjust-source"]')?.textContent || '';
+      const next = (revision, source) => { pr.run = { ...pr.run, revision, adjustments: { rows: 4, added: 0, changed: 4, cancelled: 0, unchanged: 0, halfPairs: 0, fileName: '上一次.xlsx', source } };
+        return { status: 'success', run: pr.run, replacedRows: 0, message: '' }; };
+      pr.press('ExportBtn'); await pr.settle();
+      pr.results.importAdjustments = [next('rev-2', 'same')]; pr.click('import-adjustments'); await pr.settle(); out.same = note();
+      pr.results.importAdjustments = [next('rev-3', 'unknown')]; pr.click('import-adjustments'); await pr.settle(); out.unknown = note();
+      pr.results.importAdjustments = [next('rev-4', 'other')]; pr.click('import-adjustments'); await pr.settle(); out.other = note();
+      pr.click('confirm'); await pr.settle();
+      out.asked = { title: pr.title(), text: pr.text(), confirms: pr.count('confirm') };
+      pr.click('cancel'); await pr.settle(); out.kept = { title: pr.title(), confirms: pr.count('confirm') };
+      pr.click('confirm'); await pr.settle(); pr.click('confirm'); await pr.settle();
+      out.confirmed = { modals: pr.root.children.length, payload: pr.last('confirm') };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.equal(result.same, '');
+    assert.match(result.unknown, /没有运行标识/);
+    assert.match(result.other, /来自另一次运行导出的待确认表/);
+    assert.equal(result.asked.title, '调整来自另一次运行');
+    assert.match(result.asked.text, /「上一次\.xlsx」不是当前这份结果导出的待确认表，仍按其中的 4 行调整确认？/);
+    assert.equal(result.asked.confirms, 0);
+    assert.deepEqual(result.kept, { title: '结果确认', confirms: 0 });
+    assert.deepEqual(result.confirmed, { modals: 0, payload: { revision: 'rev-4' } });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 配置：渠道名只差换行写法时，专属配置存到所选的那个渠道', async () => {
+    await setup({ before: "pr.options[0].values[0].channels = ['A\\r\\nB', 'A\\nB']" });
+    const result = await js(`(async () => {
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      card.querySelector('[data-section="writeoff"]').click(); await pr.settle();
+      const select = card.querySelector('[data-field="config-channel"]');
+      const values = [...select.options].map((option) => option.value);
+      select.selectedIndex = 1; select.dispatchEvent(new Event('change', { bubbles: true }));
+      card.querySelector('[data-field="inherit"]').click();
+      const tolerance = card.querySelector('[data-field="tolerance"]');
+      tolerance.value = '0'; tolerance.dispatchEvent(new Event('input', { bubbles: true }));
+      card.querySelector('[data-action="save"]').click(); await pr.settle();
+      return { values, channels: Object.keys(pr.last('saveConfig').config.channels), errors: window.__testErrors };
+    })()`);
+    assert.deepEqual(result.values, ['', 'A\r\nB', 'A\nB']);
+    assert.deepEqual(result.channels, ['A\r\nB']);
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 配置：重新导入分工表前先问未保存的选择；导入中左下角可以取消', async () => {
+    await setup({ stage: 'ready' });
+    const result = await js(`(async () => {
+      const out = {};
+      pr.press('ConfigBtn'); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      const button = () => card.querySelector('[data-action="import-assignment"]');
+      const value = () => card.querySelector('[data-field="value"]').value;
+      pr.choose('value', 'Blake');
+      button().click(); await pr.settle();
+      out.asked = { title: pr.title(), imports: pr.count('importFile') };
+      pr.click('cancel'); await pr.settle();
+      out.kept = { value: value(), imports: pr.count('importFile'), dirty: !card.querySelector('[data-action="save"]').disabled };
+      button().click(); await pr.settle(); pr.click('confirm');
+      const gate = pr.hold.importFile = pr.defer(); await pr.settle();
+      out.importing = { text: button().textContent, disabled: button().disabled, main: document.getElementById('positionReconciliationTableManagerBtn').textContent };
+      button().click(); await pr.settle();
+      out.cancelling = { cancels: pr.count('cancel'), disabled: button().disabled };
+      pr.results.importFile = [{ status: 'cancelled', message: '已取消' }];
+      gate.resolve(); await pr.settle();
+      out.after = { text: button().textContent, disabled: button().disabled, value: value() };
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.asked, { title: '放弃改动', imports: 0 });
+    assert.deepEqual(result.kept, { value: 'Blake', imports: 0, dirty: true });
+    assert.deepEqual(result.importing, { text: '取消导入', disabled: false, main: '取消导入' });
+    assert.deepEqual(result.cancelling, { cancels: 1, disabled: true });
+    assert.deepEqual(result.after, { text: '导入平盘渠道分工表', disabled: false, value: 'Blake' });
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 重新打开窗口时上一个窗口发起的运行还没做完：入口不可用并说明正在运行，做完后自动换成最新结果', async () => {
+    await setup({ stage: 'ready', before: `pr.current = pr.view; pr.view = () => ({ ...pr.current(), busy: 'run' })` });
+    const result = await js(`(async () => {
+      const out = { running: { status: pr.status(), disabled: pr.disabled() } };
+      pr.press('RunBtn'); await pr.settle(); out.running.runs = pr.count('run');
+      pr.view = pr.current;
+      pr.run = { period: '2026-12', channels: ['JPM-US'], adjustments: null, createdAt: '2026-12-21T18:05:00.000Z', revision: 'rev-1',
+        stats: { rows: 7, participated: 6, writtenOff: 4, precise: 2, fuzzy: 2, manual: 0, missed: 2, adjustments: 0, emptyChannels: [], perChannel: [] } };
+      for (let index = 0; index < 60 && pr.disabled()[0]; index += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+      out.done = { status: pr.status(), disabled: pr.disabled() };
+      const reads = pr.count('getState');
+      await new Promise((resolve) => setTimeout(resolve, 2300));
+      out.quiet = pr.count('getState') - reads;
+      out.errors = window.__testErrors;
+      return out;
+    })()`);
+    assert.deepEqual(result.running, { status: '正在运行，完成后会更新这里的提示。', disabled: [true, true, true, true, true], runs: 0 });
+    assert.match(result.done.status, /待销账 6 行：精准命中 2 行/);
+    assert.deepEqual(result.done.disabled, [false, false, false, false, false]);
+    assert.equal(result.quiet, 0, '做完后不再反复读取');
+    assert.deepEqual(result.errors, []);
+  });
+
+  await test('平盘订单销账处理 数据管理：换筛选条件后读取失败，不留着上一次的行数与页码', async () => {
+    await setup({ stage: 'confirmed' });
+    const result = await js(`(async () => {
+      pr.ui.commands.openManager({ initialTab: 'data' }); await pr.settle();
+      const card = pr.root.querySelector('.position-recon-manager-card');
+      const read = () => [card.querySelector('[data-role="count"]').textContent, card.querySelector('[data-role="page"]').textContent];
+      const before = read();
+      pr.results.listRows = [{ status: 'error', message: '读取失败' }];
+      pr.choose('data-channel', 'JPM-US'); await pr.settle();
+      return { before, after: read(), retry: Boolean(card.querySelector('[data-action="retry"]')), errors: window.__testErrors };
+    })()`);
+    assert.match(result.before[0], /共 450 行/);
+    assert.deepEqual([result.after, result.retry], [['', ''], true]);
+    assert.deepEqual(result.errors, []);
   });
 
   await test('平盘订单销账处理 数据管理：销账数据与对账单匹配表按账期、批次、换汇渠道筛选，翻页读取，【一键导出】导出当前筛选', async () => {

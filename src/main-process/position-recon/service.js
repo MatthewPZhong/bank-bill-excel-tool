@@ -29,6 +29,8 @@ const TASK_LABELS = Object.freeze({ import: '导入文件', run: '运行', adjus
 const sharedLinkNote = (stats) => (stats && stats.sharedLinkIds ? `；有 ${stats.sharedLinkIds} 个关联ID 被两行以上共用，请核对` : '');
 const unbalancedNote = (stats) => (stats && stats.unbalancedLinkIds
   ? `；调整后有 ${stats.unbalancedLinkIds} 个关联ID 下只有一行，或两行不是同一渠道、同一订单类型里买卖相反互抵的一对，请核对` : '');
+const sourceNote = (source) => ({ other: '；这份文件是另一次运行导出的，不是当前这份结果的，请核对是否选错了文件',
+  unknown: '；文件里没有运行标识，看不出是不是当前这份结果导出的，请核对文件是否选对' }[source] || '');
 const undatedNote = (stats) => (stats && stats.undated ? `；有 ${stats.undated} 行的账单日期无法识别，模糊命中时不能按日期就近取对方行（设了日期差额边界时这些行不会模糊命中）` : '');
 const SETTING_KEYS = Object.freeze({
   selection: 'position_recon_assignment_selection_v1',
@@ -423,8 +425,8 @@ function createPositionReconService({ catalog, settings, userDataDir, log: write
       log({ level: 'info', message: `${FEATURE_NAME}：已读取调整`, details: outcome.summary });
       const { rows, added, changed, cancelled, halfPairs } = outcome.summary;
       const replaced = run.adjustments ? `（替换了此前读入的 ${run.adjustments.rows} 行调整）` : '';
-      return { status: 'success', summary: outcome.summary, run: runView(catalog.getRun()), message: rows
-        ? `已读取 ${rows} 行调整${replaced}：新增销账 ${added} 行，改值 ${changed} 行，取消销账 ${cancelled} 行${halfPairs ? `；其中 ${halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}${sharedLinkNote(outcome.stats)}${unbalancedNote(outcome.stats)}`
+      return { status: 'success', summary: outcome.summary, run: runView(catalog.getRun()), replacedRows: run.adjustments ? run.adjustments.rows : 0, message: rows
+        ? `已读取 ${rows} 行调整${replaced}：新增销账 ${added} 行，改值 ${changed} 行，取消销账 ${cancelled} 行${halfPairs ? `；其中 ${halfPairs} 行只调整了一对中的一行，请核对另一行` : ''}${sharedLinkNote(outcome.stats)}${unbalancedNote(outcome.stats)}${sourceNote(outcome.summary.source)}`
         : `「调整销账订单」里没有数据${run.adjustments ? `，已清空此前读入的 ${run.adjustments.rows} 行调整，恢复为自动配对的结果（将销账 ${outcome.stats.writtenOff} 行）` : '，没有调整'}` };
     }));
   }

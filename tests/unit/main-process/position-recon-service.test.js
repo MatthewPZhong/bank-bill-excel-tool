@@ -11,7 +11,7 @@ const { ensurePositionReconSupport } = require('../../../src/backend/database/mi
 const { createPositionReconRepository } = require('../../../src/backend/database/position-recon-repository');
 const { createPositionReconService, STAGES } = require('../../../src/main-process/position-recon/service');
 const {
-  WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS, MATCHING_EXTRA_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS
+  WRITEOFF_HEADERS, STATEMENT_HEADERS, REPAIR_HEADERS, MATCHING_EXTRA_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, INPUT_KINDS
 } = require('../../../src/backend/position-recon/definitions');
 
 // 合成数据：渠道、单号、金额均为虚构。JPM-US 归 Alex，CITI-SG 归 Blake。
@@ -162,7 +162,11 @@ test('运行 → 待确认表四个 sheet → 回导调整 → 确认 → 销账
   assert.deepEqual(column(pending[PENDING_SHEETS.FUZZY], '卖出金额'), [250.5, 230]);
   assert.deepEqual(column(pending[PENDING_SHEETS.MISSED], '业务主键'), ['KM', 'KM2']);
   assert.deepEqual(column(pending[PENDING_SHEETS.MISSED], '销账类型'), [null, null]);
-  assert.deepEqual(pending[PENDING_SHEETS.ADJUST], [[...WRITEOFF_HEADERS]]);
+  // 调整页只有表头；辅助列之后的那一格是运行标识。
+  assert.equal(pending[PENDING_SHEETS.ADJUST].length, 1);
+  assert.deepEqual(pending[PENDING_SHEETS.ADJUST][0].slice(0, 30), [...WRITEOFF_HEADERS, ...Array(6).fill(null)]);
+  assert.ok(pending[PENDING_SHEETS.ADJUST][0][30].startsWith(RUN_MARK_PREFIX));
+  assert.equal(pending[PENDING_SHEETS.ADJUST][0].length, 31);
 
   // 调整不合格（不在参与行、只填一项）：整份不接受。
   const adjustHeader = [PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS];
@@ -829,6 +833,44 @@ test('订单类型都是空的两行填成一组要提醒；数据行错贴到�
   const withAux = await adjust('aux-header.xlsx', [set('K1', 'FIX'), set('K2', 'FIX')], [...WRITEOFF_HEADERS, ...PENDING_AUX_HEADERS]);
   assert.deepEqual([withAux.status, withAux.summary.rows], ['success', 2]);
   assert.equal((await adjust('aux-shifted.xlsx', [], [...WRITEOFF_HEADERS, null, ...PENDING_AUX_HEADERS])).status, 'rejected');
+});
+
+test('回导的待确认表要说清是不是当前这次运行导出的：换配置重跑后误选上一次的文件、文件里没有标识都提示；同一次运行里多次回导不受影响', async (t) => {
+  const { service, file } = await prepared(t);
+  await service.saveAssignment({ column: '现有分工', value: 'Alex' });
+  await service.savePeriod({ period: '2026-12' });
+  const exportPending = async (name) => {
+    assert.equal((await service.exportFile({ targetPath: file(name), mode: 'pending' })).status, 'success');
+    return file(name);
+  };
+  // 在导出的待确认表里填一行调整（整行从精准页复制，含辅助列），其余工作表不动。
+  const fill = async (source, name) => {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(source);
+    const adjust = workbook.getWorksheet(PENDING_SHEETS.ADJUST);
+    workbook.getWorksheet(PENDING_SHEETS.PRECISE).getRow(2).eachCell((cell, index) => { adjust.getRow(2).getCell(index).value = cell.value; });
+    await workbook.xlsx.writeFile(file(name));
+    return file(name);
+  };
+  await service.run();
+  const first = await fill(await exportPending('first.xlsx'), 'first-filled.xlsx');
+  for (let turn = 0; turn < 2; turn += 1) {
+    const same = await service.importAdjustments({ filePath: first });
+    assert.equal(same.status, 'success', same.message);
+    assert.deepEqual([same.run.adjustments.source, /另一次运行|没有运行标识/.test(same.message)], ['same', false]);
+  }
+  // 回导之后再导出的待确认表仍是同一次运行的。
+  assert.equal((await service.importAdjustments({ filePath: await fill(await exportPending('again.xlsx'), 'again-filled.xlsx') })).summary.source, 'same');
+
+  await service.run();
+  const other = await service.importAdjustments({ filePath: first });
+  assert.equal(other.status, 'success', other.message);
+  assert.equal(service.getState().run.adjustments.source, 'other');
+  assert.match(other.message, /这份文件是另一次运行导出的，不是当前这份结果的，请核对是否选错了文件/);
+  const handmade = await service.importAdjustments({ filePath: await writeBook(file('handmade.xlsx'), [[PENDING_SHEETS.ADJUST, WRITEOFF_HEADERS,
+    [writeoffRow({ 业务主键: 'KM', 销账类型: '其他', 关联ID: 'M' })]]]) });
+  assert.equal(handmade.run.adjustments.source, 'unknown');
+  assert.match(handmade.message, /文件里没有运行标识/);
 });
 
 test('先后确认两套分工的批次，再切回第一套：主面板找回与当前输入、设置相同的那一批', async (t) => {

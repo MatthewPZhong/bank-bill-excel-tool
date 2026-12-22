@@ -37,6 +37,11 @@
   width: min(100%, 440px);
 }
 
+/* 标题 Tips 的说明在原位展开，卡片窄，按卡片收窄，否则右侧被卡片裁掉 */
+.position-recon-compact-card .title-tips-bubble {
+  max-width: 240px;
+}
+
 .position-recon-assignment-card {
   width: min(94vw, 600px);
 }

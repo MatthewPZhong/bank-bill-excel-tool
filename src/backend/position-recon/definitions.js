@@ -90,6 +90,8 @@ const HIT_RULE_LABELS = Object.freeze({ origin: '关联原单号', feature: '特
 
 // 待确认表
 const PENDING_SHEETS = Object.freeze({ PRECISE: '精准命中', FUZZY: '模糊命中', MISSED: '未命中', ADJUST: '调整销账订单' });
+// 待确认表「调整销账订单」表头行里、辅助列之后的那一格：这份文件出自哪一次运行。回导时与当前结果核对（spec I29）。
+const RUN_MARK_PREFIX = '运行标识：';
 const PENDING_AUX_HEADERS = Object.freeze(['命中类型', '命中规则', '配对序号', '备注', '扩展信息', '对账单匹配行数']);
 const WRITEOFF_SHEET_NAME = '平盘订单销账表';
 
@@ -112,7 +114,7 @@ module.exports = {
   INPUT_KINDS, INPUT_ORDER, INPUT_LABELS, INPUT_HEADERS, W, S,
   RESULT_UNPROCESSED, ORDER_TYPES, PAIRABLE_ORDER_TYPES, WRITEOFF_TYPE_OPTIONS, LINK_ID_FIELDS, RULE_OPERATORS,
   EXTRA_FIELDS, MATCH_FIELDS, HIT, HIT_LABELS, HIT_RULE_LABELS,
-  PENDING_SHEETS, PENDING_AUX_HEADERS, WRITEOFF_SHEET_NAME,
+  PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, WRITEOFF_SHEET_NAME,
   MATCHING_SHEET_NAME, MATCHING_EXTRA_HEADERS, MATCHING_DEFAULTS, PROCESS_STATUS, CONFIRM_STATUS,
   PERIOD_RE, batchNo
 };

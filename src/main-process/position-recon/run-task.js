@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { openRichWorkbook } = require('../../backend/xlsx/rich-workbook');
-const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, INPUT_KINDS } = require('../../backend/position-recon/definitions');
+const { W, S, WRITEOFF_HEADERS, PENDING_SHEETS, PENDING_AUX_HEADERS, RUN_MARK_PREFIX, INPUT_KINDS } = require('../../backend/position-recon/definitions');
 const { rawText, encodeCell, textOf } = require('../../backend/position-recon/cells');
 const { normalizeConfig, compileProfile } = require('../../backend/position-recon/match-rules');
 const {
@@ -54,8 +54,8 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
     attach(db, 'src', sourcePath);
     attach(db, 'st', statementPath);
     attachScratch(db, 'scratch', scratchPath);
-    assertMeta(db, { kind: INPUT_KINDS.SOURCE }, 'src');
-    assertMeta(db, { kind: INPUT_KINDS.STATEMENT }, 'st');
+    const sourceMeta = assertMeta(db, { kind: INPUT_KINDS.SOURCE }, 'src');
+    const statementMeta = assertMeta(db, { kind: INPUT_KINDS.STATEMENT }, 'st');
     createResultTables(db);
     db.exec(`CREATE TEMP TABLE selected (channel TEXT PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE scratch.cand (part TEXT NOT NULL, side INTEGER NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL);
@@ -112,7 +112,10 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
       // 只有一边的行（或总共一行）配不成对，不用展开。
       if (info.symmetric ? bucket.counts[0] < 2 : !bucket.counts[0] || !bucket.counts[1]) return;
       if (bucket.counts[0] > maxSideRows || bucket.counts[1] > maxSideRows) throw tooLargeError(bucket.part, maxSideRows);
-      const members = info.symmetric ? left.map(toRow(info)) : mergeBySeq(left.map(toRow(info)), right.map(toRow(info)));
+      // 就地展开，不同时留着 JSON 文本与展开后的行（一边可以有二十万行）。
+      const expand = toRow(info);
+      for (const side of [left, right]) for (let index = 0; index < side.length; index += 1) side[index] = expand(side[index]);
+      const members = info.symmetric ? left : mergeBySeq(left, right);
       pairBucket(members, { profile: profiles.get(info.channel), orderType: info.orderType, symmetric: info.symmetric },
         (pair) => insertPair.run(pair.first.seq, pair.second.seq, pair.hit, pair.rule, pair.writeoffType, pair.linkId));
     };
@@ -148,7 +151,9 @@ function runPairing({ sourcePath, statementPath, channels, config: rawConfig, re
       WHERE s.k1 IN (SELECT channel FROM temp.selected) ORDER BY s.seq`);
     checkCancel();
 
-    writeMeta(db, { kind: 'run', channelCounts: JSON.stringify([...counts].map(([channel, count]) => [channel, count.rows, count.participated])) });
+    // runId：这一次运行的标识，回导调整、结果确认复制文件时原样带着（同一次运行里多次回导不变，重新运行才变）。
+    // sourceFiles / statementFiles：各输入文件的名称、摘要与行数，换了输入以后仍能由行号查到出自哪个文件。
+    writeMeta(db, { kind: 'run', runId: randomUUID(), sourceFiles: sourceMeta.files || '[]', statementFiles: statementMeta.files || '[]', channelCounts: JSON.stringify([...counts].map(([channel, count]) => [channel, count.rows, count.participated])) });
     stats = rebuildResultTables(db, { confirmed: false });
     db.exec('COMMIT');
     db.exec(DDL.indexes);
@@ -169,6 +174,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
   const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
   const rows = [];
   const structural = [];
+  let runMark = '';
   let workbook = null;
   try {
     workbook = await openRichWorkbook(filePath, { ...READER_BUDGETS, cancelToken, sstTempRoot: path.join(stagingDir, `sst-${randomUUID()}`) });
@@ -180,6 +186,8 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
     const sheetIndex = candidates[0].index;
     const width = WRITEOFF_HEADERS.length;
     let headerSeen = false;
+    // 只留认行与销账用得到的三列（回导的调整可以有几十万行）。
+    const kept = [W.bizKey, W.writeoffType, W.linkId];
     const scanned = await workbook.scanSheet(sheetIndex, (row) => {
       const cells = new Array(width).fill(undefined);
       for (const cell of row.cells) if (cell.columnIndex < width) cells[cell.columnIndex] = cell;
@@ -192,9 +200,11 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
             : `「${PENDING_SHEETS.ADJUST}」的表头须与平盘订单销账表 24 列一致${bad >= 0 ? `（第 ${bad + 1} 列应为「${WRITEOFF_HEADERS[bad]}」）` : ''}` });
           return;
         }
-        // 表头行 24 列之后只能是从精准 / 模糊页一起复制过来的那 6 个辅助表头；别的内容多半是把数据行错贴到了第一行的右边，
+        const markCell = row.cells.find((cell) => cell.columnIndex === width + PENDING_AUX_HEADERS.length && !cell.hasFormula);
+        if (markCell && rawText(markCell).startsWith(RUN_MARK_PREFIX)) runMark = rawText(markCell).slice(RUN_MARK_PREFIX.length).trim();
+        // 表头行 24 列之后只能是从精准 / 模糊页一起复制过来的那 6 个辅助表头，和导出时写的运行标识；别的内容多半是把数据行错贴到了第一行的右边，
         // 当成没看见的话整页会被读成“没有调整”。
-        const stray = row.cells.find((cell) => cell.columnIndex >= width && hasContent(cell)
+        const stray = row.cells.find((cell) => cell.columnIndex >= width && hasContent(cell) && !(runMark && cell === markCell)
           && (cell.hasFormula || rawText(cell) !== PENDING_AUX_HEADERS[cell.columnIndex - width]));
         if (stray) structural.push({ row: 1, message: `表头行第 ${stray.columnIndex + 1} 列有内容，请确认数据是从 A 列、第 2 行起粘贴的` });
         return;
@@ -213,7 +223,9 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
       // 空字符：SQLite 文本在它那里被截断，两个不同的关联ID 会存成同一个（导入三张表时同样不接受）。
       const nul = cells.findIndex((cell) => cell && rawText(cell).includes('\u0000'));
       if (nul >= 0) { structural.push({ row: row.rowIndex, message: `${WRITEOFF_HEADERS[nul]}含空字符（U+0000）` }); return; }
-      rows.push({ rowNumber: row.rowIndex, cells: cells.map((cell) => encodeCell(cell)) });
+      const values = [];
+      for (const index of kept) values[index] = encodeCell(cells[index]);
+      rows.push({ rowNumber: row.rowIndex, cells: values });
     });
     if (!headerSeen) structural.push({ row: null, message: `「${PENDING_SHEETS.ADJUST}」是空的，缺少表头` });
     // 合并单元格：被盖住的销账类型、关联ID 读出来是空的，会被当成取消销账。
@@ -228,27 +240,30 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
   if (structural.length) return { status: 'rejected', errorCount: structural.length, errors: structural.slice(0, 200) };
 
   let parsed;
+  let source = 'unknown';
   const outcomes = new Map();
-  const source = openReadonly(runPath);
+  const current = openReadonly(runPath);
   try {
-    assertMeta(source, { kind: 'run' });
+    const { runId } = assertMeta(current, { kind: 'run' });
+    // 这份文件是不是当前这次运行导出的：same 是｜other 是另一次运行的｜unknown 文件里没有标识，看不出来。只说明、不拦截（spec I29）。
+    if (runMark && runId) source = runMark === runId ? 'same' : 'other';
     // 调整里出现的业务主键各是哪一行：只找这些键（待销账的行可以有上千万，不整表放进内存）。
-    source.exec('CREATE TEMP TABLE adjust_keys (biz_key TEXT PRIMARY KEY) WITHOUT ROWID');
-    const addKey = source.prepare('INSERT OR IGNORE INTO temp.adjust_keys (biz_key) VALUES (?)');
+    current.exec('CREATE TEMP TABLE adjust_keys (biz_key TEXT PRIMARY KEY) WITHOUT ROWID');
+    const addKey = current.prepare('INSERT OR IGNORE INTO temp.adjust_keys (biz_key) VALUES (?)');
     for (const row of rows) { const bizKey = textOf(row.cells[W.bizKey]); if (bizKey) addKey.run(bizKey); }
-    const participants = new Map(source.prepare(`SELECT biz_key AS bizKey, seq FROM writeoff_rows
+    const participants = new Map(current.prepare(`SELECT biz_key AS bizKey, seq FROM writeoff_rows
       WHERE participated = 1 AND biz_key IN (SELECT biz_key FROM temp.adjust_keys)`).all().map((row) => [row.bizKey, row.seq]));
     parsed = parseAdjustments(rows, participants);
     if (!parsed.ok) return { status: 'rejected', errorCount: parsed.errorCount, errors: parsed.errors };
-    const cellsOf = source.prepare('SELECT cells FROM writeoff_rows WHERE seq = ?');
+    const cellsOf = current.prepare('SELECT cells FROM writeoff_rows WHERE seq = ?');
     const typeErrors = checkWriteoffTypes(parsed.adjustments, (seq) => textOf(JSON.parse(cellsOf.get(seq).cells)[W.orderType]));
     if (typeErrors.length) return { status: 'rejected', errorCount: typeErrors.length, errors: typeErrors.slice(0, 200) };
     // 调整摘要只用得到被调整的这些行原来的自动结果。
-    const autoOf = source.prepare(`SELECT seq, hit, pair_no AS pairNo, partner_seq AS partnerSeq, writeoff_type AS writeoffType,
+    const autoOf = current.prepare(`SELECT seq, hit, pair_no AS pairNo, partner_seq AS partnerSeq, writeoff_type AS writeoffType,
       link_id AS linkId FROM writeoff_rows WHERE seq = ? AND hit <> ''`);
     for (const item of parsed.adjustments) { const auto = autoOf.get(item.seq); if (auto) outcomes.set(item.seq, auto); }
   } finally {
-    source.close();
+    current.close();
   }
   checkCancel();
   // 在副本上改（staging 内）：中途失败整个副本丢弃，原结果不受影响。
@@ -265,7 +280,7 @@ async function runAdjust({ runPath, filePath, stagingDir, resultPath }, { checkC
   }
   fsyncFile(resultPath);
   checkCancel();
-  return { status: 'success', summary: summarizeAdjustments(outcomes, parsed.adjustments), stats };
+  return { status: 'success', summary: { ...summarizeAdjustments(outcomes, parsed.adjustments), source }, stats };
 }
 
 // 结果确认：复制运行结果为批次文件（staging 内），按调整重算最终销账行与匹配表状态，写入批次号。

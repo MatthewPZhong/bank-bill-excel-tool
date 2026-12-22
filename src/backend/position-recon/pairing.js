@@ -129,7 +129,9 @@ function pairBucket(members, { profile, orderType, symmetric }, commitPair) {
   const eachUnhit = (work) => { for (const row of members) if (!hit.has(row.seq)) work(row); };
 
   const byOrderNo = new Map();
-  for (const row of members) if (row.fields[W.orderNo]) pushTo(byOrderNo, row.fields[W.orderNo], row);
+  // 只收有人用「关联原单号」指着的订单号：大分区里逐行都建一项放不下，多数行也没有关联原单号。
+  const origins = new Set(members.map((row) => row.fields[W.originNo]).filter(Boolean));
+  if (origins.size) for (const row of members) if (origins.has(row.fields[W.orderNo])) pushTo(byOrderNo, row.fields[W.orderNo], row);
   eachUnhit((a) => {
     const origin = a.fields[W.originNo];
     if (!origin) return;

@@ -195,13 +195,16 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
   let rowCount = 0;
   let pending = 0;
   const channels = new Set();
+  const contents = new Map();
   if (isStatement) attachScratch(db, 'scratch', scratchPath);
   db.exec(`${DDL.meta}; ${DDL.inputRows}; ${isStatement ? `${DDL.inputOrders}; CREATE TABLE scratch.refs (order_no TEXT, seq INTEGER, remark TEXT, extension TEXT);` : ''} BEGIN`);
   const insert = db.prepare('INSERT INTO rows (seq, k1, k2, k3, flag, cells) VALUES (?, ?, ?, ?, ?, ?)');
   const insertRef = isStatement ? db.prepare('INSERT INTO scratch.refs (order_no, seq, remark, extension) VALUES (?, ?, ?, ?)') : null;
 
   // 读一个文件的第 1 个工作表。返回这个文件的数据行数。
+  // 不止一个文件时另算这个文件的内容摘要（各行存放的值，按行的先后）：同一份表重复导出的两个文件，创建时间不同、内容相同。
   async function scanFile(scan, fileIndex) {
+    const content = fileNames.length > 1 ? createHash('sha256') : null;
     let headerSeen = false;
     let headerBad = false;
     let fileRows = 0;
@@ -251,17 +254,24 @@ function createTableWriter({ kind, stagingDir, checkCancel, fileNames }, errors)
         k2 = textOf(stored[S.orderNo]);
       }
       if (problems.length) errors.add(row.rowIndex, problems.join('；'));
+      const text = JSON.stringify(stored);
+      if (content) content.update(text).update('\n');
       // 已经有不合格的行：这份文件不会被采用，后面的行不必存内容；全量表仍记下业务主键，好把重复的一并查出来。
       if (errors.count) {
         if (k3) insert.run(seq, null, null, k3, null, '');
       } else {
         if (k1) channels.add(k1);
-        insert.run(seq, k1, k2, k3, flag, JSON.stringify(stored));
+        insert.run(seq, k1, k2, k3, flag, text);
         if (isStatement && k2) insertRef.run(k2, seq, textOf(stored[S.remark]), textOf(stored[S.extension]));
       }
       if (++pending >= COMMIT_EVERY) { db.exec('COMMIT; BEGIN'); pending = 0; }
     });
     if (!headerSeen) errors.add(null, '文件是空的，没有表头');
+    if (content && fileRows) {
+      const digest = content.digest('hex');
+      if (contents.has(digest)) errors.add(null, `与「${fileNames[contents.get(digest)]}」的数据完全相同（${fileRows} 行逐行一致），应是同一份表重复导出，请只保留一个`);
+      else contents.set(digest, fileIndex);
+    }
     return fileRows;
   }
 
@@ -352,7 +362,8 @@ async function runImport({ kind, filePath, filePaths = [filePath], stagingDir },
   if (kind === INPUT_KINDS.ASSIGNMENT && filePaths.length > 1) { errors.add(null, '平盘渠道分工表一次只能导入一个文件', null); return reject(); }
   if (filePaths.length > MAX_FILES) { errors.add(null, `一次最多导入 ${MAX_FILES} 个文件，这次选了 ${filePaths.length} 个`, null); return reject(); }
   const cancelToken = { get cancelled() { try { checkCancel(); return false; } catch (_error) { return true; } } };
-  // 先取各文件的摘要：选重了同一份文件（内容完全相同）时不导入——对账单没有可查重的键，会把每一行都算两遍。
+  // 先取各文件的摘要：选重了同一份文件（整个文件完全相同）时不导入——对账单没有可查重的键，会把每一行都算两遍。
+  // 文件不同、里面的数据完全相同的（重复导出），读表时按内容摘要查（scanFile）。
   const digests = [];
   for (const item of filePaths) digests.push(await sha256File(item, checkCancel));
   digests.forEach((digest, index) => {

@@ -184,7 +184,9 @@ async function run() {
       const book = readBack(file('待确认表.xlsx'));
       assert.deepEqual(Object.keys(book), ['精准命中', '模糊命中', '未命中', '调整销账订单']);
       for (const name of ['精准命中', '模糊命中', '未命中']) assert.deepEqual(book[name][0], [...WRITEOFF_HEADERS, ...PENDING_AUX_HEADERS], name);
-      assert.deepEqual(book['调整销账订单'], [[...WRITEOFF_HEADERS]]);
+      assert.equal(book['调整销账订单'].length, 1);
+      assert.deepEqual(book['调整销账订单'][0].slice(0, 30), [...WRITEOFF_HEADERS, ...Array(6).fill(null)]);
+      assert.match(book['调整销账订单'][0][30], /^运行标识：[0-9a-f-]{36}$/);
       const columns = ['业务主键', '销账类型', '关联ID', '命中规则', '配对序号'];
       assert.deepEqual(pick(book['精准命中'], ...columns), [
         ['J1', '交易对冲', 'J1', '关联原单号', 1], ['J2', '交易对冲', 'J1', '关联原单号', 1],
