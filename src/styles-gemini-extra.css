@@ -119,19 +119,6 @@
   display: inline-flex; align-items: center; gap: 10px;
   font-size: 14px; color: var(--muted);
 }
-.account-mapping-template-select-wrapper select {
-  height: 36px; padding: 0 14px;
-  border-radius: var(--pill);
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  font-size: 14px; color: var(--text);
-  appearance: none;
-  padding-right: 36px;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-}
 .icon-close {
   margin-left: auto;
   width: 36px; height: 36px;
@@ -236,10 +223,6 @@ td .muted { color: var(--muted); }
 .mapping-wrapper .data-table tbody tr.mapping-row-balance-hidden { display: none; }
 .mapping-wrapper .data-table tbody td {
   padding: 10px 16px;
-}
-.mapping-wrapper .mapping-select {
-  height: 40px;
-  background-color: var(--panel, #fff);
 }
 
 /* Dialog actions footer */
@@ -369,8 +352,7 @@ td .muted { color: var(--muted); }
 }
 .balance-management-pane .balance-seed-account-btn::after,
 .balance-management-pane .balance-seed-account-btn.is-open::after { content: none; }
-.balance-management-pane .balance-seed-account-btn:disabled,
-.balance-seed-currency-wrapper select:disabled { opacity: 0.55; cursor: not-allowed; }
+.balance-management-pane .balance-seed-account-btn:disabled { background-color: var(--bg-soft); color: var(--muted); opacity: 1; cursor: not-allowed; }
 .balance-seed-currency-wrapper select { width: 96px; }
 .balance-seed-account-panel {
   z-index: 32;
@@ -414,7 +396,7 @@ td .muted { color: var(--muted); }
 
 /* =================== Card size presets for new dialogs =================== */
 .export-scope-card { width: min(100%, 480px); position: relative; }
-.monthly-balance-export-card { width: min(100%, 520px); }
+.monthly-balance-export-card { width: min(100%, 532px); }
 .manual-balance-card { width: min(100%, 560px); }
 .template-rename-card { width: min(100%, 520px); }
 .app-update-settings-card {
@@ -683,6 +665,7 @@ td .muted { color: var(--muted); }
   height: auto;
   min-height: 38px;
   padding: 9px 14px;
+  border-radius: var(--radius-sm);
   font-size: 13px;
   line-height: 18px;
   white-space: pre-wrap;
@@ -742,22 +725,7 @@ td .muted { color: var(--muted); }
   font-size: 12px;
 }
 .archive-center-field input,
-.archive-center-field select {
-  width: 100%;
-  height: 36px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel, #fff);
-  color: var(--text);
-  padding: 0 10px;
-  font: inherit;
-  font-size: 13px;
-}
-.archive-center-field input:focus,
-.archive-center-field select:focus {
-  outline: 2px solid rgba(11, 87, 208, .18);
-  border-color: var(--primary);
-}
+.archive-center-field select { width: 100%; }
 .archive-center-workspace {
   min-width: 0;
   min-height: 0;
@@ -1100,7 +1068,7 @@ td .muted { color: var(--muted); }
   gap: 12px;
   margin-bottom: 12px;
 }
-.archive-center-retention-field { width: 132px; max-width: 100%; }
+.archive-center-retention-field { width: 184px; max-width: 100%; }
 .archive-center-retention-module-field { width: 224px; max-width: 100%; }
 
 /* =================== 设置 · 数据管理（v3.2.18） =================== */
@@ -1250,19 +1218,7 @@ td .muted { color: var(--muted); }
   font-size: 12px;
 }
 .template-center-field input,
-.template-center-field select {
-  width: 100%;
-  height: 36px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel, #fff);
-  color: var(--text);
-  padding: 0 10px;
-  font: inherit;
-  font-size: 13px;
-}
-.template-center-field input:focus,
-.template-center-field select:focus { outline: 2px solid rgba(11, 87, 208, .18); border-color: var(--primary); }
+.template-center-field select { width: 100%; }
 .template-center-workspace {
   min-width: 0;
   min-height: 0;
@@ -1893,16 +1849,19 @@ td .muted { color: var(--muted); }
 
 @media (max-width: 1120px) {
   .template-center-workspace { grid-template-columns: 254px minmax(0, 1fr); }
-  .template-center-filters { grid-template-columns: minmax(150px, 1fr) 156px 112px 112px; }
+  .template-center-filters { grid-template-columns: minmax(120px, 1fr) 168px 126px 126px; }
   .template-center-metadata { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-@media (max-width: 800px) {
+@media (max-width: 860px) {
   .template-center-filters {
-    grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(100px, 1fr) minmax(0, 168px) 108px 126px;
     gap: 8px;
     padding-inline: 16px;
   }
+}
+
+@media (max-width: 800px) {
   .template-center-workspace { grid-template-columns: 210px minmax(0, 1fr); }
   .template-center-detail { padding-inline: 14px; }
   .template-center-detail-heading { flex-wrap: wrap; }
@@ -1946,7 +1905,6 @@ td .muted { color: var(--muted); }
 .bank-accounts-channel select {
   min-width: 200px;
   max-width: 320px;
-  height: 34px;
 }
 .bank-accounts-feedback { margin: 0 24px 10px; }
 .bank-accounts-feedback-lines {
@@ -2105,7 +2063,6 @@ td .muted { color: var(--muted); }
   font-size: 13px;
 }
 .template-header-update-result-card .template-header-update-mappings { margin-top: 4px; }
-.mapping-select.is-stale { border-color: var(--danger); color: var(--danger); }
 .concat-picker-option.is-stale { color: var(--danger); }
 
 /* =================== Export-scope dialog (v3.2.18) =================== */
@@ -2138,21 +2095,6 @@ td .muted { color: var(--muted); }
 }
 .monthly-balance-time-picker {
   display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
-}
-.monthly-balance-time-picker select,
-.monthly-balance-template-select {
-  height: 44px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 14px;
-  font-size: 14px; color: var(--text);
-  appearance: none;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  padding-right: 36px;
 }
 
 /* =================== Manual-balance-seed dialog =================== */
@@ -2245,11 +2187,6 @@ td .muted { color: var(--muted); }
 .manual-balance-label {
   font-size: 13px; color: var(--muted); font-weight: 500;
 }
-.manual-balance-input { height: 44px; }
-.manual-balance-input:disabled {
-  background: var(--bg-soft);
-  color: var(--dim);
-}
 
 /* 账单日期断档确认（发生额计算余额）；余额校验不一致确认（账单里的余额）共用同一套样式 */
 /* 窗口较矮或放大时正文整体滚动，操作按钮始终可见 */
@@ -2294,7 +2231,6 @@ td .muted { color: var(--muted); }
   color: var(--warning-border, #f6b93b);
   font-size: 16px;
 }
-.migration-template-select { height: 40px; }
 tr.migration-empty-row td { background: var(--danger-soft, #fff5f5); }
 tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #fbc9c9); }
 
@@ -2455,9 +2391,6 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
   font-size: 12px; color: var(--muted);
   margin-left: auto;
 }
-.big-account-search-input {
-  width: 200px; height: 36px;
-}
 .ba-multi-mode-label {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 12px; color: var(--muted);
@@ -2475,10 +2408,6 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 }
 .amount-split-rules-table thead th {
   white-space: nowrap;
-}
-.amount-split-rules-table .mapping-select,
-.amount-split-rules-table .mapping-text-input {
-  height: 40px;
 }
 
 /* =================== v3.2.16 字段筛选特征值 / v3.2.18 特征值管理 =================== */
@@ -2512,11 +2441,6 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .feature-filter-label {
   font-size: 13px; color: var(--text);
   white-space: nowrap;
-}
-.feature-filter-grid .mapping-select,
-.feature-filter-grid .mapping-text-input {
-  width: 100%;
-  height: 40px;
 }
 .feature-filter-check {
   display: inline-flex; align-items: center; gap: 8px;
@@ -2605,11 +2529,7 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 }
 .bill-split-row-count-line label { color: var(--muted); }
 .bill-split-row-count-input {
-  width: 80px; height: 36px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  padding: 0 12px;
-  font-size: 14px;
+  width: 80px;
   text-align: center;
 }
 .bill-split-row-count-note {
@@ -2622,10 +2542,12 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
   overflow: hidden;
 }
 .bill-split-rows-table thead th { padding: 10px 14px; }
+@media (max-width: 1000px) {
+  .bill-split-rows-table.bill-split-rows-table :is(th, td) { padding-inline: 7px; }
+}
 .bill-split-rows-table tbody td {
   padding: 10px 14px;
 }
-.bill-split-rows-table .mapping-select { height: 38px; }
 .bill-split-seq-badge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 28px; height: 28px;
@@ -2670,7 +2592,7 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
   min-width: 180px;
 }
 .bill-split-sub-row .mapping-select {
-  width: 220px; height: 40px;
+  width: 220px;
 }
 .bill-split-target-seq-label {
   display: inline-flex; align-items: center; gap: 6px;
@@ -2703,13 +2625,13 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 }
 .bill-split-fee-formula-add-btn {
   flex: 0 0 auto;
-  height: 40px;
+  height: 36px;
   color: var(--primary);
   white-space: nowrap;
 }
 .bill-split-fee-formula-label {
   flex: 0 0 auto;
-  line-height: 40px;
+  line-height: 36px;
   font-size: 14px; font-weight: 500;
   color: var(--text);
   white-space: nowrap;
@@ -2718,14 +2640,14 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .bill-split-fee-formula-grid {
   flex: 0 1 744px; min-width: 0;
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr) 108px);
   gap: 6px;
 }
+@media (max-width: 1000px) {
+  .bill-split-fee-formula-grid { grid-template-columns: repeat(2, minmax(0, 1fr) 108px); }
+}
 .bill-split-fee-formula-grid .mapping-select {
-  width: 100%; min-width: 0; height: 40px;
-  padding: 0 26px 0 12px;
-  background-position: right 10px center;
-  text-overflow: ellipsis;
+  width: 100%; min-width: 0;
 }
 
 .bill-split-rows-footer { padding: 14px 28px 18px; }
@@ -2759,7 +2681,7 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 }
 .bill-split-fee-field-mapping-add-btn {
   flex: 0 0 auto;
-  height: 40px;
+  height: 36px;
   color: var(--primary);
   white-space: nowrap;
 }
@@ -2772,27 +2694,24 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 }
 .bill-split-fee-field-mapping-label {
   flex: 0 0 auto;
-  line-height: 40px;
+  line-height: 36px;
   font-size: 14px; font-weight: 500;
   color: var(--text);
   white-space: nowrap;
 }
 .bill-split-fee-field-mapping-item .mapping-select {
-  width: 200px; min-width: 0; height: 40px;
-  padding: 0 26px 0 12px;
-  background-position: right 10px center;
-  text-overflow: ellipsis;
+  width: 200px; min-width: 0;
 }
-.bill-split-fee-field-mapping-item .bill-split-fee-field-mapping-input { width: 180px; }
+.bill-split-fee-field-mapping-item .bill-split-fee-field-mapping-value-select { width: 220px; }
+.bill-split-fee-field-mapping-item .bill-split-fee-field-mapping-input { width: 180px; min-width: 0; }
 
 /* v3.2.19 过滤规则设置（根据字段值过滤账单 / 原始账单预处理共用；沿用场景管理「账单类型」的 scenario-config-* 样式） */
 .row-filter-rules-card .scenario-config-multi-wrap { min-width: 0; }
 /* 场景弹窗靠「复制场景」把×推到右侧并取消了×的 auto；本弹窗没有该组，×恢复靠右 */
 .scenario-config-card.row-filter-rules-card .dialog-header .icon-close { margin-left: auto; }
-.row-filter-rules-card .scenario-config-input.is-stale { border-color: var(--danger); color: var(--danger); }
 .row-filter-rules-card .scenario-config-multi-row > .text-action { flex: 0 0 auto; white-space: nowrap; }
 /* 运算符含「不包含（字段）」等较长选项，比场景弹窗的 100px 窄下拉框放宽，避免截断 */
-.row-filter-rules-card .scenario-config-input-narrow { flex: 0 0 136px; width: 136px; }
+.row-filter-rules-card .scenario-config-input-narrow { flex: 0 0 156px; width: 156px; }
 
 /* v3.2.26 单一日期文件过滤原始账单（只在原始账单预处理的规则设置里显示） */
 .row-filter-rules-card .single-date-filter-row { margin-top: 14px; padding-bottom: 14px; }
@@ -2803,9 +2722,8 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 /* v3.2.21 原始账单预处理「跨 Sheet 回填」规则设置（沿用 scenario-config-* 样式；待回填行条件复用上方过滤规则设置弹窗） */
 .scenario-config-card.cross-sheet-backfill-card .dialog-header .icon-close { margin-left: auto; }
 .cross-sheet-backfill-card .scenario-config-multi-wrap { min-width: 0; }
-.cross-sheet-backfill-card .scenario-config-input.is-stale { border-color: var(--danger); color: var(--danger); }
 .cross-sheet-backfill-card .scenario-config-input-narrow { flex: 0 0 136px; width: 136px; }
-.cross-sheet-backfill-card .scenario-config-input-narrow.cross-sheet-backfill-date-order { flex-basis: 200px; width: 200px; }
+.cross-sheet-backfill-card .scenario-config-input-narrow.cross-sheet-backfill-date-order { flex-basis: 212px; width: 212px; }
 .cross-sheet-backfill-condition-summary {
   flex: 1; min-width: 0;
   font-size: 13px; color: var(--text);
@@ -2835,10 +2753,8 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
   user-select: none;
 }
 .logic-value-row .logic-value-select {
-  flex: 0 0 240px; width: 240px; min-width: 0; height: 40px;
-  text-overflow: ellipsis;
+  flex: 0 0 240px; width: 240px; min-width: 0;
 }
-.logic-value-row .logic-value-select.is-stale { border-color: var(--danger); color: var(--danger); }
 .logic-value-row-btn {
   flex: 0 0 auto;
   background: none; border: none; cursor: pointer;
@@ -2858,7 +2774,7 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .modal-card.scenario-config-card.date-format-card { width: min(96vw, 560px); }
 .scenario-config-card.date-format-card .dialog-header .icon-close { margin-left: auto; }
 .date-format-card .scenario-config-label.date-format-label { width: auto; min-width: 120px; white-space: nowrap; }
-.date-format-card .date-format-select { flex: 0 0 240px; width: 240px; min-width: 0; height: 40px; }
+.date-format-card .date-format-select { flex: 0 0 240px; width: 240px; min-width: 0; }
 .date-format-card .date-format-hint { margin: 12px 0 8px; padding-left: 54px; }
 .date-format-card .date-format-hint li + li { margin-top: 4px; }
 
@@ -2910,7 +2826,6 @@ tr.migration-empty-row td .mapping-select { border-color: var(--danger-border, #
 .currency-dropdown-row.is-checked { color: var(--primary); font-weight: 600; }
 .currency-dropdown-check { accent-color: var(--primary); width: 14px; height: 14px; }
 tr.is-editing td { background: linear-gradient(0deg, rgba(11,87,208,.02), rgba(11,87,208,.02)); }
-tr.is-editing .mapping-text-input { height: 40px; }
 
 /* =================== Palette float =================== */
 .muted-preview {
@@ -3202,10 +3117,6 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .new-account-currency-dropdown-btn {
   text-align: left; cursor: pointer; position: relative;
 }
-.new-account-currency-dropdown-btn::after {
-  content: "▾"; position: absolute; right: 14px; top: 50%;
-  transform: translateY(-50%); color: var(--muted); font-size: 11px;
-}
 .new-account-checkbox-label {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: 12px; color: var(--muted); white-space: nowrap;
@@ -3288,7 +3199,6 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 #preFundReconciliationModulePanel .pre-fund-scenario-slot .template-select {
   padding-right: 30px;
   padding-left: 14px;
-  background-position: right 10px center;
 }
 #preFundReconciliationModulePanel .pre-fund-action-pair > :first-child { transform: translateX(-14px); }
 #preFundReconciliationModulePanel .pre-fund-action-pair > :last-child { transform: translateX(14px); }
@@ -3375,7 +3285,7 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
   background-image: var(--select-arrow);
   background-size: 14px;
   background-repeat: no-repeat;
-  background-position: right 16px center;
+  background-position: right 12px center;
   cursor: pointer;
 }
 .recon-id-fix-board .recon-id-fix-scenario-select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(11,87,208,.15); }
@@ -3417,7 +3327,7 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
   background-image: var(--select-arrow);
   background-size: 14px;
   background-repeat: no-repeat;
-  background-position: right 16px center;
+  background-position: right 12px center;
   cursor: pointer;
 }
 .recon-id-fix-board .recon-id-fix-bill-category-select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(11,87,208,.15); }
@@ -3568,8 +3478,6 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 }
 
 /* =================== Account-mapping · editing row =================== */
-.account-mapping-editing-row .mapping-text-input,
-.account-mapping-editing-row .mapping-select { height: 36px; }
 .account-mapping-editing-row .text-action.is-active { color: var(--primary); font-weight: 600; }
 
 /* =================== v2.0.0-beta.2 阶段 4 临时 fallback：调色板（D11） ===================
@@ -3705,13 +3613,18 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 箭头位置与单选下拉框相同：占位 12px 宽、距右边 12px、垂直居中（v3.2.34）。「▾」的笔画在字框里偏低，上移 1px */
 .new-account-currency-dropdown-btn::after {
   content: '▾';
   position: absolute;
-  right: 10px;
+  right: 12px;
   top: 50%;
-  transform: translateY(-50%);
+  width: 12px;
+  transform: translateY(calc(-50% - 1px));
+  text-align: center;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 12px;
   pointer-events: none;
 }
 .new-account-currency-dropdown-btn.is-open::after { content: '▴'; }
@@ -3783,6 +3696,10 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .manager-card .data-table td:nth-child(1) { width: 40%; }
 .manager-card .data-table th:nth-child(2),
 .manager-card .data-table td:nth-child(2) { width: 30%; overflow: hidden; text-overflow: ellipsis; }
+/* 账户映射分配：给「分配到模板」下拉框留足宽度；长账号在格内换行，不压到相邻列 */
+.manager-card .data-table:has(.migration-template-select) :is(th, td):is(:nth-child(1), :nth-child(2)) { width: 28%; }
+.manager-card .data-table:has(.migration-template-select) :is(th, td):nth-child(4) { width: 30%; }
+.manager-card .data-table:has(.migration-template-select) .account-mapping-text-cell { overflow-wrap: anywhere; }
 
 .account-card .data-table { table-layout: fixed; }
 .account-card .data-table th:nth-child(1),
@@ -3811,14 +3728,15 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .account-mapping-clearing-shell {
   position: relative;
   width: 100%;
-  border-radius: 8px;
+  border-radius: var(--pill);
   background: var(--panel, #fff);
 }
 .account-mapping-clearing-shell > .mapping-text-input { display: block; margin: 0; background: transparent; }
-.account-mapping-clearing-shell > .enum-ghost-input {
+.account-mapping-clearing-shell > .enum-ghost-input:disabled {
   position: absolute;
   inset: 0;
   border-color: transparent;
+  background: transparent;
   color: var(--dim);
   opacity: 1;
   pointer-events: none;
@@ -3836,8 +3754,8 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .mapping-card {
   --mapping-select-width: 362px;
   --mapping-editor-gap: 12px;
-  --mapping-feature-label-width: 5em; /* 「选择特征值」5 个汉字 */
-  --mapping-feature-value-width: 90px;
+  --mapping-feature-label-width: 65px; /* 「选择特征值」5 个 13px 汉字 */
+  --mapping-feature-value-width: 100px;
   /* v3.2.21：模板字段列宽（Win 端 Courier New 14px 下「Transaction Description」「By Order Of/Beneficiary」约 193px + 两侧 16px 内边距） */
   --mapping-field-col-width: 240px;
   --mapping-cell-pad-x: 16px;
@@ -3916,14 +3834,14 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
    夜间模式被全局输入/禁用色补上底色和边框后露在输入框下方，形成重叠。夜间配色见 styles-dark-mode.css。 */
 .big-account-currency-input-shell {
   position: relative; width: 70px; flex: 0 0 70px; min-width: 0;
-  border-radius: 8px;
+  border-radius: var(--pill);
   background: var(--panel, #fff);
 }
 .big-account-currency-input-shell > .big-account-currency-ghost,
 .big-account-currency-input-shell > .big-account-currency-input {
   display: block; box-sizing: border-box;
   width: 100%; height: 36px; margin: 0;
-  border: 1px solid var(--line); border-radius: 8px;
+  border: 1px solid var(--line); border-radius: var(--pill);
   padding: 0 10px;
   font-size: 13px; font-family: "Roboto Mono", ui-monospace, monospace; letter-spacing: normal;
 }
@@ -3981,13 +3899,6 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 .pending-reconcile-month-select {
   width: 100%;
   min-width: 200px;
-  height: 40px;
-  border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 14px;
-  font-size: 14px;
-  color: var(--text);
 }
 
 /* Pending 模块主面板 status-box（D6.1：HTML 用 status-box class 沿用阶段 2，
@@ -4046,40 +3957,9 @@ tr.add-row .text-action:hover { background: var(--primary-soft, #c2d7fa); }
 
 /* =================== v2.0.0-beta.2 阶段 5 增量：reconcile + export 对话框 Clear 适配 ===================
  * src renderer 用 .pending-reconcile-dialog / .pending-export-dialog（设计师 .pending-reconcile-card /
- * .pending-export-runs-card 是另一套），且 select 用 .mapping-text-input 基础 class（Clear 没有此 class
- * 全局样式）。补全两套 alias + .mapping-text-input 基础 select 样式。
+ * .pending-export-runs-card 是另一套）。补全两套 alias；控件外观见 styles-gemini.css「公用表单控件」。
  */
-.mapping-text-input {
-  width: 100%;
-  height: 40px;
-  border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 14px;
-  color: var(--text);
-  font-size: 14px;
-  box-sizing: border-box;
-}
-.mapping-text-input:focus {
-  outline: 2px solid var(--g-blue);
-  outline-offset: 1px;
-}
-select.mapping-text-input {
-  padding-right: 34px;
-  appearance: none;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  cursor: pointer;
-}
-
-/* re-assert：line 445 的 .big-account-search-input 宽度被上面 .mapping-text-input 兜底覆盖，
-   这里再声明一次让 200px 生效（input 同时挂两个 class，后定义胜） */
-.big-account-search-input {
-  width: 200px;
-  height: 36px;
-}
+.big-account-search-input { width: 200px; }
 
 .modal-card.pending-reconcile-dialog {
   width: min(100%, 680px);
@@ -4133,13 +4013,7 @@ select.mapping-text-input {
 
 .big-account-merchant-input,
 .big-account-currency-input {
-  height: 36px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 10px;
   font-size: 13px;
-  color: var(--text);
   font-family: "Roboto Mono", ui-monospace, monospace;
 }
 .big-account-merchant-view,
@@ -4255,25 +4129,6 @@ select.mapping-text-input {
  * 靠 .dialog-child-parent-select-wrapper select 选中（General styles.css:2321-2329 简单
  * font-size/padding，无边框）。Clear 都没适配 → 这些 select 裸露。
  */
-.mapping-select {
-  height: 36px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 30px 0 12px;
-  font-size: 13px;
-  color: var(--text);
-  appearance: none;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  cursor: pointer;
-}
-.mapping-select:focus {
-  outline: 2px solid var(--g-blue);
-  outline-offset: 1px;
-}
 
 .dialog-child-parent-select-wrapper {
   display: flex;
@@ -4283,26 +4138,7 @@ select.mapping-text-input {
   font-size: 13px;
   color: var(--text);
 }
-.dialog-child-parent-select-wrapper select {
-  height: 32px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 28px 0 10px;
-  font-size: 13px;
-  color: var(--text);
-  appearance: none;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 8px center;
-  cursor: pointer;
-  min-width: 160px;
-}
-.dialog-child-parent-select-wrapper select:focus {
-  outline: 2px solid var(--g-blue);
-  outline-offset: 1px;
-}
+.dialog-child-parent-select-wrapper select { min-width: 160px; }
 /* v3.2.27：映射关系管理头部在「渠道」右侧多了「模板类型」下拉框。勾选框文字不换行、不被挤窄；
  * 模板类型的选项最长 7 个字，不需要 160px；渠道名很长时下拉框限宽，免得把关闭按钮挤出去。 */
 .dialog-header-checkboxes .dialog-checkbox-label {
@@ -4311,10 +4147,9 @@ select.mapping-text-input {
 }
 .dialog-header-checkboxes .dialog-child-parent-select-wrapper select {
   max-width: 170px;
-  text-overflow: ellipsis;
 }
 .dialog-header-checkboxes [data-slot="template-type"] select {
-  min-width: 132px;
+  min-width: 152px;
 }
 /* v3.2.27：头部第二项（「渠道」，未勾选时是「渠道存在多个子模板」）的左沿对齐下方「映射字段」列的文字左沿。
  * 标题左沿本来就对齐「模板字段」列的文字（头部左内边距 28px = 表格外框 12px + 单元格 16px），
@@ -4336,40 +4171,34 @@ select.mapping-text-input {
 /* 窗口很窄（最小窗口 + 150% 缩放）时第三列放不下：模板类型这一项收窄到列宽以内，下拉框跟着收窄，不压住关闭按钮 */
 .mapping-card .dialog-header-checkboxes > [data-slot="template-type"] { min-width: 0; max-width: calc(100% - 16px); }
 .mapping-card .dialog-header-checkboxes > [data-slot="template-type"] > * { flex-shrink: 0; }
-.mapping-card .dialog-header-checkboxes > [data-slot="template-type"] select { min-width: 0; width: 132px; flex: 0 1 132px; }
+.mapping-card .dialog-header-checkboxes > [data-slot="template-type"] select { min-width: 0; width: 152px; flex: 0 1 152px; }
 .mapping-card .dialog-header > .icon-close { grid-column: 4; grid-row: 1; margin-left: 16px; }
+@media (max-width: 800px) {
+  /* 让出两处间距，「明细账单」「余额账单」四个字能完整显示 */
+  .mapping-card .dialog-header-checkboxes > [data-slot="template-type"] { margin-left: 8px; max-width: calc(100% - 8px); }
+  .mapping-card .dialog-header > .icon-close { margin-left: 8px; }
+}
 /* v3.2.31「不同地区共用该模板」：未勾选【子模板】时在「渠道存在多个子模板」右侧；勾选后右侧是模板类型，换到下一行 */
 .mapping-card .dialog-header-checkboxes > .shared-location-group { grid-column: 3; justify-self: start; margin-left: 16px; min-width: 0; max-width: calc(100% - 16px); }
 .mapping-card .dialog-header.is-child-template .dialog-header-checkboxes > .shared-location-group { grid-row: 2; grid-column: 2 / 5; margin-left: 0; max-width: 100%; }
 .shared-location-group { display: flex; align-items: center; gap: 10px; }
 .shared-location-picker { position: relative; display: inline-flex; min-width: 0; }
+/* 与同排的「渠道」「模板类型」下拉框同一外形 */
 .shared-location-trigger {
-  height: 32px;
+  height: 36px;
   min-width: 0;
   max-width: 100%;
-  padding: 0 26px 0 10px;
+  padding: 0 36px 0 14px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel, #fff);
+  border-radius: var(--pill);
+  background: var(--panel, #fff) var(--select-arrow) no-repeat right 12px center / 12px;
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
-}
-.shared-location-picker::after {
-  content: '';
-  position: absolute;
-  right: 11px;
-  top: 12px;
-  width: 6px;
-  height: 6px;
-  border-right: 1.5px solid var(--muted);
-  border-bottom: 1.5px solid var(--muted);
-  transform: rotate(45deg);
-  pointer-events: none;
 }
 .shared-location-panel {
   position: absolute;
@@ -4510,14 +4339,6 @@ select.mapping-text-input {
   padding-left: 0;
 }
 
-.scenarios-manager-card .channel-filter-shell .template-select.small,
-.transfer-scenarios-card .template-select {
-  height: 36px;
-  padding: 0 32px 0 14px;
-  font-size: 13px;
-  background-position: right 12px center;
-  background-size: 12px 12px;
-}
 .scenarios-manager-card .channel-filter-label {
   font-size: 13px;
   color: var(--muted, var(--muted, #5f6368));
@@ -4703,12 +4524,6 @@ select.mapping-text-input {
 .scenario-category-select {
   /* v2.1.13 UI 微调：「请选择功能类别」下拉缩至约当前占满宽度的 75%（row 约 55% ≈ 占满宽度×0.75）*/
   flex: 0 0 55%;
-  padding: 8px 12px;
-  border: 1px solid rgba(104, 79, 39, 0.24);
-  border-radius: 6px;
-  background: var(--panel, #fff);
-  font-family: inherit;
-  font-size: 14px;
 }
 
 /* === v2.0.0-beta.3 PR #32b：4 类配置弹窗 + 确认详情（Clear 风格副本）=== */
@@ -4758,6 +4573,11 @@ select.mapping-text-input {
 }
 
 /* v2.1.0-beta.2 PR-A Round 2（task R2-3）：多行 row（账单类型 / 对账字段）的 label 重新加 padding-top 以顶端对齐内容 */
+/* 窄窗口：标签放到控件上方，一行三到五个下拉框才放得下 */
+@media (max-width: 880px) {
+  .scenario-config-row.scenario-config-row-multi { flex-direction: column; align-items: stretch; gap: 6px; }
+  .scenario-config-row-multi > .scenario-config-label-stack { flex-direction: row; align-items: center; align-self: auto; width: auto; }
+}
 .scenario-config-row-multi .scenario-config-label {
   padding-top: 6px;
 }
@@ -4772,21 +4592,14 @@ select.mapping-text-input {
 }
 
 .scenario-config-input {
-  padding: 6px 10px;
-  border: 1px solid rgba(60, 64, 67, 0.24);
-  border-radius: 5px;
-  background: var(--panel, #fff);
-  font-family: inherit;
-  font-size: 13px;
   flex: 1;
   min-width: 0;
 }
-
-.scenario-config-input:disabled {
-  background: rgba(0, 0, 0, 0.04);
-  color: var(--muted, #888);
-  cursor: not-allowed;
-}
+/* 下拉框比文本框多留箭头位：基准取 0 时，同一列有的行是下拉框、有的行是文本框就会差出这一截，上下行对不齐。
+   给一个大于两侧内边距的相同基准，两者便等宽。 */
+:where(.scenario-config-multi-row) > .scenario-config-input { flex-basis: 60px; }
+/* 字段名比值长，多分一些宽度 */
+.scenario-config-multi-row > [data-multi-field="field"] { flex-basis: 96px; }
 
 .scenario-config-input-narrow {
   flex: 0 0 100px;
@@ -4798,14 +4611,16 @@ select.mapping-text-input {
   min-width: 0;
 }
 
+/* 对账字段一行有五个下拉框，弹窗略宽一些，两侧字段名才放得下 */
+.scenario-config-card.scenario-config-c2 { width: min(96vw, 920px); }
 .scenario-config-c2 [data-multi="reconFields"] .scenario-config-input-narrow {
-  flex-basis: 68px;
-  width: 68px;
+  flex-basis: 74px;
+  width: 74px;
 }
 
 .scenario-config-c2 [data-multi="reconFields"] [data-multi-field="op"] {
-  flex-basis: 76px;
-  width: 76px;
+  flex-basis: 86px;
+  width: 86px;
 }
 
 /* v2.1.14 第4条：场景配置标题「— 类别名」后缀不加粗（modeLabel 保持） */
@@ -4818,6 +4633,7 @@ select.mapping-text-input {
   flex: 0 1 auto;
   width: 160px;
 }
+.scenario-config-assign-select[data-mark-field="field"] { width: 248px; }
 
 /* v2.1.14 七-2：每组 [导入][导出] 往两侧张开——导入(first)往左 14px、导出(last)往右 14px */
 #bankStatementModulePanel .pending-action-pair > button:first-child { transform: translateX(-14px); }
@@ -4838,8 +4654,8 @@ select.mapping-text-input {
   font-size: 13px;
 }
 .scenario-config-input-fee {
-  flex: 0 0 56px;
-  width: 56px;
+  flex: 0 0 72px;
+  width: 72px;
   text-align: right;
 }
 /* v2.1.13 UI 微调：金额不一致 checkbox 文本加粗 */
@@ -4874,15 +4690,14 @@ select.mapping-text-input {
      保留 `width: 240px` 作为 future flex 父布局兜底 */
   width: 240px;
   min-width: 0;
-  text-overflow: ellipsis;
-  overflow: hidden;
 }
 
-/* v2.1.0-beta.2 PR-A Round 3 v2（task R3-2）：场景名称 input 宽度收窄至 ~1/4 dialog body 宽（180px）；4 个 dialog 共用 */
+/* v2.1.0-beta.2 PR-A Round 3 v2（task R3-2）：场景名称 input 宽度收窄至 ~1/4 dialog body 宽；4 个 dialog 共用。
+   v3.2.34：字号与内边距随公用外观变大，180 → 200px，能显示的字数不变 */
 .scenario-config-row > input[data-field="name"] {
-  flex: 0 0 180px;
-  width: 180px;
-  max-width: 180px;
+  flex: 0 0 200px;
+  width: 200px;
+  max-width: 200px;
 }
 
 .scenario-config-multi-select {
@@ -4891,6 +4706,7 @@ select.mapping-text-input {
 
 .scenario-config-multi-wrap {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -5072,15 +4888,15 @@ select.mapping-text-input {
   min-width: 0;
 }
 
-/* 筛选字段下拉 button 视觉对齐第一列下方的 input（高度 / padding / border / 字号 一致）*/
+/* 筛选字段（多选）按钮与同一网格里的下拉框、文本框同一外形 */
 .scenario-config-feature-grid label > button.scenario-config-feature-search-btn {
-  height: 32px;
-  padding: 6px 24px 6px 10px;
-  border-radius: 5px;
-  border: 1px solid rgba(60, 64, 67, 0.24);
-  background: var(--panel, #fff);
+  height: 36px;
+  padding: 0 36px 0 14px;
+  border-radius: var(--pill);
+  border: 1px solid var(--line);
+  background: var(--panel, #fff) var(--select-arrow) no-repeat right 12px center / 12px;
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
@@ -5089,19 +4905,12 @@ select.mapping-text-input {
   cursor: pointer;
 }
 
-.scenario-config-feature-grid label > button.scenario-config-feature-search-btn::after {
-  content: '▾';
-  position: absolute;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: rgba(60, 64, 67, 0.6);
-  pointer-events: none;
-}
+.scenario-config-feature-grid label > button.scenario-config-feature-search-btn::after { content: none; }
 
 .scenario-config-feature-grid label > button.scenario-config-feature-search-btn:disabled {
-  background: rgba(0, 0, 0, 0.04);
-  color: var(--muted, #888);
+  background-color: var(--bg-soft);
+  color: var(--muted);
+  opacity: 1;
   cursor: not-allowed;
 }
 
@@ -5309,11 +5118,6 @@ select.mapping-text-input {
   box-shadow: inset 3px 0 0 rgba(60, 64, 67, 0.25);
 }
 
-.scenario-config-c4-recon-fieldpair-locked select {
-  background: rgba(60, 64, 67, 0.06);
-  cursor: not-allowed;
-}
-
 /* v2.1.0-beta.2 PR-B（task B4）：分组之间的 "OR" 文字去除，仅保留 8px 视觉间距（与 .scenario-config-row 的 padding-top 一致） */
 .scenario-config-c4-recon-or-sep {
   height: 8px;
@@ -5328,8 +5132,8 @@ select.mapping-text-input {
    .scenario-config-input 默认 `flex: 1` 会让 select 填满父容器剩余空间，覆盖单纯的 width 设置；
    必须用 `flex: 0 0 130px` 覆盖 flex-grow/shrink/basis 三者，让 select 固定 130px。 */
 .scenario-config-c4-output select[data-c4-common-id="source"] {
-  flex: 0 0 155px;
-  width: 155px;
+  flex: 0 0 176px;
+  width: 176px;
 }
 
 /* v2.1.0-beta.2 PR-A Round 2（task R2-6）：场景管理 dialog footer = 左 [新增场景] / 右 [完成]
@@ -5632,15 +5436,7 @@ select.mapping-text-input {
   font-weight: 500;
   color: var(--text, var(--text, #1c1f29));
 }
-.toolbox-split-picker-field {
-  flex: 1 1 auto;
-  padding: 8px 12px;
-  border: 1px solid rgba(104, 79, 39, 0.24);
-  border-radius: 6px;
-  background: var(--panel, #fff);
-  font-family: inherit;
-  font-size: 14px;
-}
+.toolbox-split-picker-field { flex: 1 1 auto; }
 /* v3.2.9 按行拆分：hidden 的输入不占布局空间。 */
 .toolbox-split-by-rows-row,
 .toolbox-split-by-rows-toggle,
@@ -5654,17 +5450,9 @@ select.mapping-text-input {
 .toolbox-split-row-count-wrap input {
   width: 128px;
   min-width: 0;
-  box-sizing: border-box;
-  height: 36px;
-  padding: 8px 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  font: inherit;
-  color: var(--text);
-  background: var(--surface, #fffdf8);
 }
 .toolbox-split-row-count-wrap input[aria-invalid="true"] { border-color: #d32f2f; }
-.toolbox-split-picker-card :disabled { opacity: 0.55; cursor: not-allowed; }
+.toolbox-split-picker-card :disabled:not(select, .scenario-config-input, .toolbox-split-row-count-wrap input) { opacity: 0.55; cursor: not-allowed; }
 /* v3.0.8（用户要求）：值多选框改用「按钮 + 浮动勾选面板」控件，外观对齐场景管理「适用银行渠道」下拉
    （new-account-currency-dropdown-btn 同款 36px 圆角按钮 + new-account-currency-dropdown-panel 浮动面板）。 */
 .toolbox-split-values-dropdown-wrap {
@@ -5764,11 +5552,6 @@ select.mapping-text-input {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-}
-.toolbox-split-file-name-input {
-  height: 36px;
-  padding: 8px 12px;
-  border-radius: 6px;
 }
 .toolbox-split-delete-group {
   grid-column: 4;
@@ -6040,8 +5823,8 @@ select.mapping-text-input {
   white-space: nowrap;
 }
 .refund-fv-rule-select {
-  flex: 0 0 170px;
-  width: 170px;
+  flex: 0 0 188px;
+  width: 188px;
   min-width: 0;
 }
 .refund-fv-rule-select.refund-fv-rule-operator {
@@ -6136,17 +5919,17 @@ select.mapping-text-input {
   white-space: nowrap;
 }
 .copy-scenario-channel-shell {
-  flex: 0 0 120px;
+  flex: 0 0 132px;
 }
 .copy-scenario-scenario-shell {
   /* v2.1.13 UI 微调：ReconID 修复模式场景下拉加宽一倍（20%→40%）*/
   flex: 0 0 40%;
   min-width: 0;
 }
-/* v2.1.13 UI 微调：银行对账单处理复制场景弹窗——场景下拉(左数第2个)宽度=渠道下拉(左数第1个,120px)；
+/* v2.1.13 UI 微调：银行对账单处理复制场景弹窗——场景下拉(左数第2个)宽度=渠道下拉(左数第1个,132px)；
    相邻兄弟特异性高于通用规则，且仅银行模式(有渠道下拉)命中，ReconID 模式(无渠道下拉)仍用上面的 40% */
 .copy-scenario-channel-shell + .copy-scenario-scenario-shell {
-  flex: 0 0 120px;
+  flex: 0 0 132px;
 }
 
 /* ============================================================
@@ -6252,8 +6035,6 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
 .currency-big-account-delete-cell { white-space: nowrap; }
 .currency-big-account-insert-cell .text-action { padding-left: 0; }
 .currency-big-account-card .big-account-currency-input-shell { width: 100%; flex: 1 1 auto; }
-/* v3.2.19：币种框与同行大账号框（.mapping-text-input，40px）等高；补全层随外壳撑满 */
-.currency-big-account-card .big-account-currency-input-shell > .big-account-currency-input { height: 40px; }
 .currency-big-account-merchant-input { width: 100%; }
 
 /* =================== 设置 · AI设置（v3.2.25） =================== */
@@ -6303,14 +6084,13 @@ body[data-platform="win32"] .dialog-title .title-tips-bubble {
 }
 .ai-assistant-field .ai-assistant-input {
   width: 96px;
-  height: 36px;
   text-align: right;
 }
 .ai-assistant-field.is-wide .ai-assistant-input {
   width: 300px;
   text-align: left;
 }
-.ai-assistant-select { width: 300px; height: 36px; }
+.ai-assistant-select { width: 300px; }
 /* 浮窗颜色（v3.2.27）：调色盘色块与数字框同宽、右缘对齐 */
 .ai-assistant-color {
   width: 96px;

@@ -31,6 +31,12 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 
 弹窗与设置页里成段的提示统一用 [styles-gemini-extra.css](../styles-gemini-extra.css) 末尾的「公用提示框」：`.notice-box` 默认浅蓝（说明），`data-tone="warning"` 浅黄（需留意），`error` / `success` 同形状换色，`is-inline` 为与开关同一行的紧凑版。间距由使用处自己写，不再单独写边框、底色或文字颜色；深色模式随语义变量切换。
 
+## 公用表单控件
+
+单选下拉框与单行文本框的外观只写在 [styles-gemini.css](../styles-gemini.css) 的「公用表单控件」：36px 高、全圆角、14px 字，聚焦、禁用、失效（`is-stale`）各一套，以设置 → 余额管理「渠道」为准。弹窗里的下拉框直接用 `<select>`；文本框用 `.mapping-text-input`、`.scenario-config-input` 等已有类，没有合适的用 `.form-text-input`。各弹窗与模块只写宽度和排版，不再写高度、圆角、边线、底色或箭头。固定宽度要放得下最长的选项：下拉框左右内边距与边线共占 52px。例外：主面板下拉框（`.main-panel-select-control`，48px 高）、多行文本框、下拉面板里的搜索框。例外的下拉框与多选下拉按钮（`.new-account-currency-dropdown-btn`），箭头位置仍与公用外观一致：12px 占位、距右边 12px、垂直居中。
+
+给下拉框定宽度时，要放得下最长的固定选项：左右共占 52px，另按 Windows 字体（Courier New，14px 字每个英文字符约 8.4px、汉字 14px）留文字宽度，只在 Mac 上看会偏窄。界面夹具里用 `layout.useWindowsFont()` 切换字体、`layout.unfitOptions(选择器)` 列出放不下的选项。
+
 ## 弹窗入口与权限
 
 - 根创建窗口内唯一 [modal-host.js](modal-host.js) 与 [modal-bridge.js](modal-bridge.js)。host 独占 `#modalRoot` 栈、挂载/移除、owner、关闭资格、焦点与释放；业务不得清空 modalRoot 或直接移除 overlay。

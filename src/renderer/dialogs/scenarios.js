@@ -979,7 +979,7 @@
             <label class="select-label channel-filter-label" style="white-space: nowrap;">银行渠道</label>
             <!-- 2026-05-27 fix1-N5-UI-3：单选下拉视觉同主面板"模式"下拉（.select-shell + .template-select.small） -->
             <div class="select-shell channel-filter-shell" style="flex: 0 0 auto;">
-              <select id="scenario-channel-filter" class="template-select small" data-role="channel-filter" data-channel-id="1" style="min-width: 160px;"></select>
+              <select id="scenario-channel-filter" class="template-select" data-role="channel-filter" data-channel-id="1" style="min-width: 160px;"></select>
             </div>
             <button class="secondary-btn small" type="button" data-action="manage-channels">管理</button>
             <!-- v3.2.22：移除 v2.1.15 W3 的「网关对账单修复 [管理]」入口；网关修复场景改在对账单修复模块的【场景管理】维护。 -->
@@ -3265,7 +3265,7 @@
           <div class="copy-scenario-row">
             ${isReconIdFix
               ? '<span class="copy-scenario-field-label">场景</span>'
-              : '<span class="copy-scenario-field-label-sm">银行渠道</span><div class="select-shell copy-scenario-channel-shell"><select class="template-select small" data-role="channel-select"></select></div>'}
+              : '<span class="copy-scenario-field-label-sm">银行渠道</span><div class="select-shell copy-scenario-channel-shell"><select class="template-select" data-role="channel-select"></select></div>'}
             <div class="select-shell copy-scenario-scenario-shell"><select class="template-select" data-role="scenario-select"><option value=""></option></select></div>
           </div>
         </div>
@@ -5164,7 +5164,7 @@
               <label class="scenario-config-c4-checkbox-item" style="white-space:nowrap;">
                 <input type="checkbox" data-c4-bill-date-range-enabled ${config.billDateRange.enabled ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}>
                 <span>BillDate ±</span>
-                <input type="number" data-c4-bill-date-range-days min="1" max="999" value="${Number(config.billDateRange.days) > 0 ? Number(config.billDateRange.days) : 3}" ${(!config.billDateRange.enabled || isReadonly) ? 'disabled' : ''} style="width: 3em; margin: 0 4px;">
+                <input class="form-text-input" type="number" data-c4-bill-date-range-days min="1" max="999" value="${Number(config.billDateRange.days) > 0 ? Number(config.billDateRange.days) : 3}" ${(!config.billDateRange.enabled || isReadonly) ? 'disabled' : ''} style="width: 72px; margin: 0 4px;">
                 <span>Days</span>
               </label>
             </div>

@@ -209,38 +209,10 @@
   margin-left: -8px;
 }
 
+/* 外观见 styles-gemini.css「公用表单控件」 */
 .table-file-input {
   width: 100%;
   min-width: 0;
-  height: 40px;
-  padding: 0 16px;
-  border: 1px solid var(--line-strong, #d9d9d9);
-  border-radius: var(--pill, 999px);
-  background: var(--input, var(--panel, #fff));
-  color: var(--text, #1f1f1f);
-  font: inherit;
-  font-size: 14px;
-  letter-spacing: 0;
-}
-
-.table-file-input:focus {
-  outline: 2px solid var(--primary-soft, #d3e3fd);
-  border-color: var(--primary, #0b57d0);
-}
-
-.table-file-input:disabled {
-  opacity: 0.6;
-}
-
-.table-file-select {
-  padding-right: 36px;
-  appearance: none;
-  background-image: var(--select-arrow);
-  background-size: 12px;
-  background-repeat: no-repeat;
-  background-position: right 14px center;
-  cursor: pointer;
-  text-overflow: ellipsis;
 }
 
 .table-file-select.compact { width: 220px; flex: 0 1 220px; }

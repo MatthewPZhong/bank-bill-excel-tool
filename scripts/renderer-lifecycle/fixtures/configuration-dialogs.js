@@ -1703,6 +1703,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual({ ...geometry, minWidth: geometry.minWidth >= 90 }, {count:8,firstRowTops:1,wrapped:true,alignedLeft:true,gap:6,labelBeforeGrid:true,insideCard:true,minWidth:true});
     await js('new Promise(resolve=>setTimeout(resolve,400))');await layout.settle();
     await layout.evidence('bill-split-fee-formula-100', { geometry });
+    // Windows 字体下运算符选项（最长「运算结束」）始终完整显示；放大后改为一行两组，字段与运算符不拆开
+    await layout.useWindowsFont();
+    for (const [zoom, columns] of [[1, 6], [1.25, 4], [1.5, 4]]) {
+      await layout.resize(1080, 760, zoom);
+      const rows = await js(`(()=>{const rects=[...cfg.formula.querySelectorAll('.bill-split-fee-formula-grid select')].map(node=>node.getBoundingClientRect());
+        const card=cfg.formula.querySelector('.modal-card').getBoundingClientRect();
+        return {columns:rects.filter(r=>Math.round(r.top)===Math.round(rects[0].top)).length,insideCard:rects.every(r=>r.right<=card.right&&r.left>=card.left)};})()`);
+      assert.deepEqual({ ...rows, unfit: await layout.unfitOptions('.bill-split-fee-formula-operator') }, { columns, insideCard: true, unfit: [] }, `缩放 ${zoom}`);
+      if (zoom > 1) await layout.evidence(`bill-split-fee-formula-windows-font-${zoom * 100}`, rows);
+    }
+    await layout.resize(1080, 760, 1); await js('delete document.body.dataset.platform; void 0;');
     await js(`cfg.host.closeTop();void 0;`);await layout.settle();
     await layout.evidence('bill-split-rows-fee-bill-100', {});
   });
@@ -3198,7 +3209,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         togglesRightOfText: gaps.every(gap=>gap>0&&gap<=12),
         backRightOfSave: back.left>=save.right };
     })()`);
-    assert.deepEqual(geometry, { card: 800, mainSelects: [362], featureValue: 90, channelKept: true, headerOneLine: true, noHorizontalOverflow: true,
+    assert.deepEqual(geometry, { card: 800, mainSelects: [362], featureValue: 100, channelKept: true, headerOneLine: true, noHorizontalOverflow: true,
       featureGroupSameLine: true, featureAligned: true, featureManageAligned: true, togglesRightOfText: true, backRightOfSave: true });
     await layout.evidence(`mapping-dialog-compact-${theme}`, { geometry });
     await js(`cfg.overlay.querySelector('.mapping-wrapper').scrollTop=1e6;void 0;`); await layout.settle();
@@ -4392,7 +4403,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         channel=cfg.overlay.querySelector('[data-role="channel-select"]'),header=cfg.overlay.querySelector('.dialog-header');
       const hit=element=>{const box=rect(element);const top=document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2);return top===element||element.contains(top);};
       return {typeClearOfClose:rect(type).right<=rect(close).left,channelBeforeType:rect(channel).right<=rect(type).left,
-        typeWideEnough:rect(type).width>=80,closeInside:rect(close).right<=rect(header).right+1,
+        typeWideEnough:rect(type).width>=108,closeInside:rect(close).right<=rect(header).right+1,
         hitClose:hit(close),hitType:hit(type),hitChannel:hit(channel)};})()`);
     assert.deepEqual(narrow, { typeClearOfClose: true, channelBeforeType: true, typeWideEnough: true, closeInside: true,
       hitClose: true, hitType: true, hitChannel: true });

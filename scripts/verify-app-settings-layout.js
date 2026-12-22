@@ -1166,7 +1166,7 @@ async function verifyArchiveBrowserLayout(failures) {
   for (const control of retentionControls) {
     const rect = control.getBoundingClientRect();
     const style = getComputedStyle(control);
-    const expectedWidth = control.dataset.role === 'archive-retention-module' ? 224 : 132;
+    const expectedWidth = control.dataset.role === 'archive-retention-module' ? 224 : 184;
     if (Math.abs(rect.width - expectedWidth) > 1) {
       failures.push(`retention control width drifted: ${control.dataset.role} ${rect.width}px`);
     }

@@ -197,41 +197,15 @@
   font-size: 13px;
 }
 
+/* 外观见 styles-gemini.css「公用表单控件」 */
 .vcc-fin-op-input {
   width: 100%;
   min-width: 0;
-  height: 40px;
-  padding: 0 14px;
-  border: 1px solid var(--line-strong, #c9cfd7);
-  border-radius: var(--radius-md, 16px);
-  background: var(--panel, #fff);
-  color: var(--text, #20242b);
-  font: inherit;
-  font-size: 14px;
-  letter-spacing: 0;
-}
-
-select.vcc-fin-op-input {
-  padding-right: 34px;
-  background-image: var(--select-arrow);
-  background-position: right 12px center;
-  background-repeat: no-repeat;
-  background-size: 12px;
-  appearance: none;
-  cursor: pointer;
-}
-
-select.vcc-fin-op-input:disabled {
-  cursor: not-allowed;
-}
-
-.vcc-fin-op-input:focus {
-  outline: 2px solid rgba(34, 105, 197, 0.2);
-  border-color: var(--primary, #2269c5);
 }
 
 .vcc-fin-op-textarea {
   height: auto;
+  border-radius: var(--radius-md, 16px);
   min-height: 92px;
   padding: 10px 14px;
   line-height: 1.6;
