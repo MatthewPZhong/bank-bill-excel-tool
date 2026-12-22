@@ -351,8 +351,8 @@ function isOpenIn(source, origin) {
 //      更正了 INR）。内容是更正前的、来源自己的号码上又还留着一行的，不论那个号上原来的行有没有去处都算。
 //      只是删掉一笔、其余重新排号的不算。
 //   5. 加回已脱离的原始行，或写回标识列、INR 已不是现在的旧内容（INR 的旧值在原位写回除外），同时同一张 Statement 的另一笔
-//      原位改了 INR：可能是把那一笔拆成两行，拆出来的一行碰巧与旧内容相同。写回的是误改过的旧痕（标识列已不是来源现在的）时，
-//      另一笔原位写回以前用过的金额也算改了（release/v3.2.33 审查第 4 轮）。
+//      改了 INR：可能是把那一笔拆成两行，拆出来的一行碰巧与旧内容相同。
+//   3、5 说的另一笔改了 INR，写回它以前用过的金额也算，不论在不在原位（amountChanged）。
 //   4、5 都不管删掉的行按删掉时的号码和内容原样加回来（导回较早导出的文件）；只与原始表里的写法相同的不算原样。
 // 已脱离的原始行只是误改过成这样（TRACE：原始表里、离开关联表时都不是），而别的付款现在就是这个标识列时，不凭旧痕认：
 //   别的付款有没有去处的按第 1 条拒绝，都有去处的退回去按号码认（通常是新加的一行，没有来源）。
@@ -434,25 +434,37 @@ function misplacedRows(context) {
       row, source: sourceOfRawRow.get(resolved.get(row).rawRowId), evidence: [EVIDENCE.NOW, EVIDENCE.FORMER_AMOUNT], atStake: true, extra: claimedText(claim)
     });
   }
-  // recut：标识列 → 原位改了 INR、内容没见过的来源（第 5 条）。amountChanged：文件里 INR 已不是现在的那些付款的标识列，
-  //   写回以前用过的金额也算（第 3 条，release/v3.2.33 审查第 3 轮）：拆分之后恰好回到以前的金额，同样是拆分。
-  const recut = new Map();
-  const amountChanged = new Set();
+  // 文件里 INR 已不是现在的那些付款（第 3、5 条）：标识列 → 这些付款，以及各由哪一行得出（一行最多记一次）。
+  //   写回以前用过的金额也算，7 个业务列与以前完全相同、换了号的都一样：拆分之后恰好回到以前的金额，同样是拆分
+  //   （release/v3.2.33 审查第 3、5 轮）。只记这一份，两条共用：各记一份时，拆分的判断漏掉了写回旧金额的。
+  const amountChanged = new Map();
+  const markChanged = (key, row, source) => {
+    if (!amountChanged.has(key)) amountChanged.set(key, { rows: [], sources: [] });
+    const changed = amountChanged.get(key);
+    changed.rows.push(row);
+    changed.sources.push(source);
+  };
   for (const step of [restored, corrected]) {
-    for (const { row, source, extra } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
+    for (const { row, source } of step.filter((item) => !pointsElsewhere(item.row, item.evidence, item.atStake, item.extra))) {
       settle(source, PLACE.LIKELY);
-      amountChanged.add(keysOf.get(row)[0]);
-      if (!extra) appendTo(recut, keysOf.get(row)[0], source);
+      markChanged(keysOf.get(row)[0], row, source);
     }
   }
   // 加回之前删掉的一笔时，INR 写的是原始表里的、不是删掉时的，也算改了。
-  for (const [row, { owner, evidence, writings }] of claims) {
-    if (!owner && evidence === EVIDENCE.NOW && writings.at(-1).payableInr !== row.payableInr) amountChanged.add(identityKeys(row)[0]);
+  for (const [row, { owner, evidence, writings, paymentId }] of claims) {
+    if (owner || evidence !== EVIDENCE.NOW || writings.at(-1).payableInr === row.payableInr) continue;
+    markChanged(identityKeys(row)[0], row, { kind: 'other', owner: null, paymentId });
   }
 
+  // 同一张 Statement 有别的付款改了 INR：这一行可能是那一笔拆出来的。这一行自己认的那一笔不算、也不列出来；
+  //   付款很多时提示里只列前几个，不逐行去掉自己，仍共用一份清单。
   const refuseSplit = (row, claim) => {
-    const split = recut.size ? recut.get(identityKeys(row)[0]) : null;
-    if (split) misplaced.set(row, { ...placedView(split), ...claimedText(claim) });
+    const changed = amountChanged.get(identityKeys(row)[0]);
+    if (!changed) return;
+    const { rows: changedRows, sources } = changed;
+    const shared = sources.length > CONFLICT_LINE_MAX_BATCHES || !changedRows.includes(row);
+    const split = shared ? sources : sources.filter((_source, index) => changedRows[index] !== row);
+    if (split.length) misplaced.set(row, { ...placedView(split), ...claimedText(claim) });
   };
 
   // 按内容认出来、号码却不是来源自己的（第 4、5 条）。
@@ -474,13 +486,9 @@ function misplacedRows(context) {
   for (const [row, claim] of guesses) {
     if (claim.evidence !== EVIDENCE.TRACE || pointsElsewhere(row, [EVIDENCE.TRACE, EVIDENCE.TRACE], true, claimedText(claim))) continue;
     if (claim.owner) {
+      // 别的付款现在就是这个标识列、INR 又在这次改了：也可能是删掉这一笔、把那一笔拆出来的一行放到了它的号上
+      //   （release/v3.2.33 审查第 4 轮）。来源现在的标识列已不同，不在这些付款里。
       refuseSplit(row, claim);
-      // 别的付款现在就是这个标识列，INR 又在这次改了（含写回以前用过的金额，recut 里没有）：也可能是删掉这一笔、把那一笔
-      //   拆出来的一行放到了它的号上（release/v3.2.33 审查第 4 轮）。来源现在的标识列已不同，不在这些付款里。
-      if (!misplaced.has(row) && amountChanged.has(identityKeys(row)[0])) {
-        const holders = holdersOf(row);
-        if (holders.length) misplaced.set(row, { ...placedView(holders), ...claimedText(claim) });
-      }
       continue;
     }
     if (!holdersOf(row).length) continue;
@@ -497,12 +505,6 @@ function misplacedRows(context) {
     if (holders.length && (!sameAmount || amountChanged.has(keysOf.get(row)[0]))) misplaced.set(row, placedView(holders));
   }
   return misplaced;
-}
-
-function appendTo(map, key, value) {
-  const list = map.get(key);
-  if (list) list.push(value);
-  else map.set(key, [value]);
 }
 
 // 现在就是 rows 里某一行的标识列的付款（不论有没有去处）：行 → 来源列表，同一个标识列共用一份。用到时才整表找一遍。
@@ -730,7 +732,12 @@ function renumberedLine({ row, lost, origin }) {
   if (origin && origin.claimed) {
     const { paymentId, detached, former } = origin.claimed;
     const claimed = `${detached ? '之前从关联表删掉的行' : '现有关联表的'}${paymentId ? ` payment_id ${paymentId}` : ''}`;
-    return `${at}payment_id ${rowKey(row)} 的 7 个业务列与${claimed}${former ? ' 更正前的内容相同' : ' 相同'}，Amazon SellerID、StatementNumber、ShipmentNumber 又与 payment_id ${batchList(lost)} 现在的相同，无法确定是哪一笔`;
+    // 另一笔也可能已经从关联表删掉（两笔都是加回来的），不能说成“现在的”。
+    const others = [
+      ...(origin.ownerIds.length ? [` payment_id ${batchList(origin.ownerIds)} 现在的`] : []),
+      ...(origin.detachedIds.length ? [`之前从关联表删掉的 payment_id ${batchList(origin.detachedIds)} `] : [])
+    ];
+    return `${at}payment_id ${rowKey(row)} 的 7 个业务列与${claimed}${former ? ' 更正前的内容相同' : ' 相同'}，Amazon SellerID、StatementNumber、ShipmentNumber 又与${others.join('、') || '之前从关联表删掉的行'}相同，无法确定是哪一笔`;
   }
   if (origin) {
     const targets = [

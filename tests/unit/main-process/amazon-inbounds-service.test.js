@@ -1483,6 +1483,55 @@ test('删掉的一笔删之前更正过金额：把另一笔拆到它的号上�
   }
 });
 
+// backlog B334 第 1 条（release/v3.2.33 审查第 5 轮 P1，资金红线，v3.2.26 就有）：整表与按日期各一条，行正序与倒序都试。
+for (const [scope, date] of [['整表回导', ''], ['按日期回导', '2026-09-10']]) {
+  test(`${scope}：两笔都更正过金额，删掉第二笔后把第一笔拆到它的号上、原位写回以前的金额，整份拒绝；删除第二份原始表不带走第一笔的金额`, async (t) => {
+    const env = setup(t);
+    await importFile(env, 'PS-100001.csv', [csvLine(1, 's', '5600')]);
+    await importFile(env, 'PS-100002.csv', [csvLine(1, 's', '2400')]);
+    runPending(env, '80');
+    const importEdited = linkEditor(env, `former-split${date}`, date);
+    const rows = () => repo.listAllLinkRows(env.db).map((row) => [row.batchNo, row.payableInr, row.rawRowId]);
+    const [rawFirst, rawSecond] = rows().map((row) => row[2]);
+    // 5600 → 8000、2400 → 4000，再从关联表删掉第二笔。
+    assert.equal((await importEdited((sheet) => { setInr(sheet, 2, 8000); setInr(sheet, 3, 4000); })).status, 'success');
+    assert.equal((await importEdited((sheet) => sheet.spliceRows(3, 1))).status, 'success');
+    const before = rows();
+    assert.deepEqual(before, [['0001', '8000', rawFirst]]);
+
+    // 第一笔 8000 拆成 5600 与 2400：5600 留在原位，是它以前的金额；2400 放在 0002 上，与第二笔原始表里的内容相同。
+    const addSecond = (sheet, inr) => {
+      const values = sheet.getRow(2).values.slice(1);
+      setCells(sheet, 3, Object.fromEntries(values.map((value, index) => [index + 1, value])));
+      setInr(sheet, 3, inr);
+      renumber(sheet, 3, '0002');
+    };
+    const split = (sheet) => { addSecond(sheet, 2400); setInr(sheet, 2, 5600); };
+    const reversed = (sheet) => {
+      split(sheet);
+      const [first, second] = [2, 3].map((rowNumber) => sheet.getRow(rowNumber).values.slice(1));
+      [[2, second], [3, first]].forEach(([rowNumber, values]) => setCells(sheet, rowNumber, Object.fromEntries(values.map((value, index) => [index + 1, value]))));
+    };
+    for (const change of [split, reversed]) {
+      const refused = await importEdited(change);
+      assert.deepEqual([refused.status, refused.code], ['failed', 'lineage-renumbered'], refused.message);
+      assert.match(refused.detailLines[0], /payment_id 20260910-0002 的 7 个业务列与之前从关联表删掉的行 payment_id 20260910-0002 相同，.*又与 payment_id 20260910-0001 现在的相同，无法确定是哪一笔$/);
+      assert.ok(refused.detailLines.some((line) => line.includes('也请分两次导入：先按删掉前的内容加回来，再改业务列')));
+      assert.deepEqual(rows(), before);
+    }
+
+    // 其实是要把两笔都恢复成原来的金额：按提示先按删掉前的 4000 加回来，再在原位改金额，来源各归各。
+    assert.equal((await importEdited((sheet) => addSecond(sheet, 4000))).status, 'success');
+    assert.equal((await importEdited((sheet) => { setInr(sheet, 2, 5600); setInr(sheet, 3, 2400); })).status, 'success');
+    assert.deepEqual(rows(), [['0001', '5600', rawFirst], ['0002', '2400', rawSecond]]);
+
+    const listed = env.service.listRawFiles();
+    const removed = env.service.deleteRawFile({ fileId: listed.rows.find((row) => row.fileName === 'PS-100002.csv').id, expectedRevision: listed.revision });
+    assert.equal(removed.status, 'success');
+    assert.deepEqual(rows(), [['0001', '5600', rawFirst]]);
+  });
+}
+
 test('导回较早导出的文件、又改了审批人：序号已经给了后来制单的另一笔时整份拒绝，提示先按原内容加回来', async (t) => {
   const env = setup(t);
   await importFile(env, 'PS-100001.csv', [csvLine(1, 'a', '160'), csvLine(2, 'b', '320')]);
