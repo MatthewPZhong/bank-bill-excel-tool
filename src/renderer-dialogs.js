@@ -812,11 +812,11 @@
           <div style="display: flex; gap: 16px; margin-bottom: 14px;">
             <label style="display: flex; flex-direction: column; gap: 4px; font-size: 13px;">
               起始日期
-              <input type="date" data-role="start" />
+              <input class="form-text-input" type="date" data-role="start" />
             </label>
             <label style="display: flex; flex-direction: column; gap: 4px; font-size: 13px;">
               结束日期
-              <input type="date" data-role="end" />
+              <input class="form-text-input" type="date" data-role="end" />
             </label>
           </div>
         </div>
@@ -1222,11 +1222,11 @@
           <div style="display: flex; gap: 16px; margin-bottom: 14px;">
             <label style="display: flex; flex-direction: column; gap: 4px; font-size: 13px;">
               起始日期
-              <input type="date" data-role="start" />
+              <input class="form-text-input" type="date" data-role="start" />
             </label>
             <label style="display: flex; flex-direction: column; gap: 4px; font-size: 13px;">
               结束日期
-              <input type="date" data-role="end" />
+              <input class="form-text-input" type="date" data-role="end" />
             </label>
           </div>
         </div>

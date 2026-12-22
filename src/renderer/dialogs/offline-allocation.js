@@ -1,7 +1,8 @@
 'use strict';
 
-// 线下调拨单制作：模板命名、模板管理、字段变更、映射关系管理、账户映射五个弹窗。
-//   口径见 changes/v3.2.33/feat/offline-allocation/spec.md；校验与落库都在主进程，这里只做交互。
+// 线下调拨单制作：模板命名、模板管理、字段变更、映射关系管理、账户映射、调拨策略表六个弹窗。
+//   口径见 changes/v3.2.33/feat/offline-allocation/spec.md 与 changes/v3.2.34/feat/offline-allocation-strategy/spec.md；
+//   校验与落库都在主进程，这里只做交互。
 //   kit：控制器提供的弹窗骨架与提示（src/renderer-offline-allocation.js）；
 //   ui：网银账单映射弹窗里可复用的子弹窗与小工具（configuration.js 导出，renderer.js 逐个注入）。
 (function installOfflineAllocationDialogs(global) {
@@ -9,7 +10,9 @@
     { mode: 'logic', label: '逻辑取值' },
     { mode: 'concat', label: '需要拼接字段' },
     { mode: 'feature', label: '字段筛选特征值' },
-    { mode: 'fixed', label: '固定值' }
+    { mode: 'fixed', label: '固定值' },
+    // 只有付款账户、收款账户两列能选：用对方账户到模板的【调拨策略表】里查。
+    { mode: 'strategy', label: '取调拨策略表', kind: 'account' }
   ]);
   const MODE_LABELS = new Map(MODE_OPTIONS.map((item) => [item.mode, item.label]));
   // 下拉框的取值带前缀，账单里恰好有一列叫「固定值」时也分得开。
@@ -17,6 +20,8 @@
   const columnValue = (header) => `column:${header}`;
   const FIXED_VALUE_PLACEHOLDERS = Object.freeze({ date: '如 2026-12-18', amount: '如 1000.50', currency: '如 USD' });
   const PREVIEW_MAX_LENGTH = 80;
+  // 调拨单的账户在导入账单时就定下来，之后改设置不影响已生成的行。
+  const reimportNote = (changed) => `已生成的调拨单不会跟着改，要按新的${changed}生成，请重新导入账单。`;
 
   function createOfflineAllocationDialogs({ api, modalBridge, ui, kit }) {
     if (!api || !modalBridge || !ui || !kit) throw new TypeError('线下调拨单制作弹窗缺少依赖');
@@ -28,7 +33,8 @@
     const ellipsis = (text) => (text.length > PREVIEW_MAX_LENGTH ? `${text.slice(0, PREVIEW_MAX_LENGTH)}……` : text);
 
     // 写入期间弹窗内的控件全部不可用、弹窗不能关闭；结束后恢复原样。
-    function createWriteLock(dialog) {
+    //   onRelease：恢复之后调用。写入期间内容可能变过（如列表这时才读完），由调用方按当前状态重设自己的按钮。
+    function createWriteLock(dialog, { onRelease = () => {} } = {}) {
       let busy = false;
       return {
         isBusy: () => busy,
@@ -42,6 +48,7 @@
           } finally {
             busy = false;
             before.forEach(([element, disabled]) => { element.disabled = disabled; });
+            onRelease();
           }
         }
       };
@@ -165,10 +172,13 @@
         onClose: () => { if (changed) onChange(); },
         contentHtml: `
         <div class="offline-allocation-dialog-body offline-allocation-view-body" data-role="template-list" aria-busy="true"></div>
-        <div class="dialog-actions right">
-          <button class="secondary-btn small" type="button" data-action="import-file">导入模板文件</button>
-          <button class="secondary-btn small" type="button" data-action="export-file">导出模板文件</button>
-          <button class="secondary-btn small" type="button" data-action="return">返回</button>
+        <div class="dialog-actions split">
+          <button class="secondary-btn small" type="button" data-action="strategies">调拨策略表</button>
+          <div class="template-manager-bundle-right">
+            <button class="secondary-btn small" type="button" data-action="import-file">导入模板配置</button>
+            <button class="secondary-btn small" type="button" data-action="export-file">导出模板配置</button>
+            <button class="secondary-btn small" type="button" data-action="return">返回</button>
+          </div>
         </div>
       `
       });
@@ -176,17 +186,23 @@
       const { dialog } = modal;
       const content = dialog.querySelector('[data-role="template-list"]');
       const exportButton = dialog.querySelector('[data-action="export-file"]');
-      lock = createWriteLock(dialog);
+      const strategyButton = dialog.querySelector('[data-action="strategies"]');
+      // 列表读完且有模板时，【导出模板配置】【调拨策略表】才可用。
+      let loaded = false;
+      const syncTemplateActions = () => { [exportButton, strategyButton].forEach((button) => { button.disabled = !loaded || !listed.templates.length; }); };
+      lock = createWriteLock(dialog, { onRelease: syncTemplateActions });
 
       function accept(result) {
-        if (!Array.isArray(result.templates)) return;
+        // 已保存、但主进程没能重新读出模板列表：在这里重新读。
+        if (!Array.isArray(result.templates)) { reload(); return; }
         listed = { fields: result.fields, templates: result.templates };
         renderList();
       }
 
       function renderList() {
         content.setAttribute('aria-busy', 'false');
-        exportButton.disabled = !listed.templates.length;
+        loaded = true;
+        syncTemplateActions();
         if (!listed.templates.length) {
           content.innerHTML = '<div class="offline-allocation-empty">还没有模板</div>';
           return;
@@ -194,12 +210,11 @@
         content.innerHTML = `
           <div class="table-wrapper offline-allocation-table-wrap">
             <table class="data-table offline-allocation-template-table">
-              <thead><tr><th>模板名称</th><th>更新时间</th><th>执行操作</th></tr></thead>
+              <thead><tr><th>模板名称</th><th>执行操作</th></tr></thead>
               <tbody>${listed.templates.map((template) => `
                 <tr data-template-id="${escapeHtml(template.id)}">
                   <td class="offline-allocation-file-name">${escapeHtml(template.name)}${template.staleReferences.length
     ? `<div class="offline-allocation-stale" title="${escapeHtml(template.staleReferences.map(staleLine).join('\n'))}">${template.staleReferences.length} 处映射的列已不在表头里，请点【修改】重新选择</div>` : ''}</td>
-                  <td>${escapeHtml(template.updatedAt)}</td>
                   <td class="offline-allocation-row-actions">
                     <button class="text-action" type="button" data-template-action="edit">修改</button>
                     <button class="text-action" type="button" data-template-action="update">更新</button>
@@ -216,7 +231,8 @@
       async function reload() {
         content.setAttribute('aria-busy', 'true');
         content.innerHTML = '<div class="offline-allocation-loading">正在读取…</div>';
-        exportButton.disabled = true;
+        loaded = false;
+        syncTemplateActions();
         const result = await invoke(() => api.listTemplates());
         if (!modal.isCurrent()) return;
         if (succeeded(result)) {
@@ -274,7 +290,7 @@
         const agreed = await confirmDialog({
           title: '删除模板',
           message: `确认删除模板「${template.name}」？`,
-          detailLines: ['映射关系、特征值与账户映射一并删除；已生成的调拨单和原始账单保留。'],
+          detailLines: ['映射关系、特征值、账户映射与调拨策略表一并删除；已生成的调拨单和原始账单保留。'],
           warning: '删除后不可恢复。',
           confirmText: '删除',
           danger: true
@@ -306,15 +322,21 @@
         const prepared = await lock.run(() => invoke(() => api.prepareTemplateFileImport()));
         if (!prepared || cancelled(prepared) || !modal.isCurrent()) return;
         if (!succeeded(prepared)) {
-          showMessage('导入模板文件失败', failureText(prepared, '导入未完成'), 'error');
+          showMessage('导入模板配置失败', failureText(prepared, '导入未完成'), 'error');
           return;
         }
         const replaced = prepared.replacedNames || [];
+        // 旧版本导出的文件（hasStrategies 为 false）没有调拨策略表：现有的不受影响，有内容的逐个写明。
+        const kept = prepared.strategyKeptNames || [];
         const agreed = await confirmDialog({
-          title: '导入模板文件',
+          title: '导入模板配置',
           message: `文件里有 ${prepared.templateCount} 个模板：`,
-          detailLines: [...prepared.addedNames.map((name) => `新增：${name}`), ...replaced.map((name) => `覆盖：${name}`)],
-          warning: replaced.length ? '同名模板的表头、映射关系与账户映射会被文件里的内容覆盖。' : '',
+          detailLines: [
+            ...prepared.addedNames.map((name) => `新增：${name}`),
+            ...replaced.map((name) => `覆盖：${name}${kept.includes(name) ? '（文件由旧版本导出，没有调拨策略表，保留现有的）' : ''}`)
+          ],
+          warning: replaced.length ? `同名模板的表头、映射关系${prepared.hasStrategies
+            ? '、账户映射与调拨策略表会被文件里的内容覆盖。' : '与账户映射会被文件里的内容覆盖，调拨策略表不变。'}` : '',
           confirmText: '导入'
         });
         if (!agreed) {
@@ -325,17 +347,20 @@
         const result = await lock.run(() => invoke(() => api.commitTemplateFileImport({ importToken: prepared.importToken })));
         if (!modal.isCurrent()) return;
         if (!succeeded(result)) {
-          showMessage('导入模板文件失败', failureText(result, '导入未完成'), 'error');
+          showMessage('导入模板配置失败', failureText(result, '导入未完成'), 'error');
           return;
         }
         acceptChange(result);
-        showMessage('导入完成', `已导入 ${result.importedCount} 个模板`, 'success');
+        showMessage('导入完成', [`已导入 ${result.importedCount} 个模板`, replaced.length ? reimportNote('设置') : ''].join('\n'), 'success');
       });
       exportButton.addEventListener('click', async () => {
         const result = await lock.run(() => invoke(() => api.exportTemplateFile()));
         if (!result || cancelled(result) || !modal.isCurrent()) return;
         if (!succeeded(result)) showMessage('导出失败', failureText(result, '导出未完成'), 'error');
         else showMessage('导出完成', `已导出 ${result.templateCount} 个模板：${result.fileName}`, 'success');
+      });
+      strategyButton.addEventListener('click', () => {
+        if (!lock.isBusy() && listed.templates.length) openAllocationStrategies({ templates: listed.templates, onSaved: acceptChange });
       });
       dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
       reload();
@@ -401,7 +426,7 @@
 
       function fieldOptionsHtml(row) {
         if (row.field.options) return row.field.options.map((value) => option(value, value, value === row.option)).join('');
-        const modes = MODE_OPTIONS.map((item) => option(modeValue(item.mode), item.label, item.mode === row.mode));
+        const modes = MODE_OPTIONS.filter((item) => !item.kind || item.kind === row.field.kind).map((item) => option(modeValue(item.mode), item.label, item.mode === row.mode));
         const columns = headers.map((header) => option(
           columnValue(header),
           [...MODE_LABELS.values()].includes(header) ? `${header}（账单的列）` : header,
@@ -711,40 +736,49 @@
         ownerDocument.removeEventListener('keydown', floatingTips.hide, true);
         if (!featureFiltersWritten) return;
         const result = await invoke(() => api.listTemplates());
-        if (succeeded(result)) onSaved(result);
+        // 特征值已经写进去了：读不到最新列表时也交给模板管理重新读（读不到就停在重试），不能留着旧的特征值再改、再存回去。
+        onSaved(succeeded(result) ? result : { status: 'success' });
       });
       return modal;
     }
 
-    // —— 账户映射：每个模板一份「网银账单账户号 → 中台账户号」 ——
-    async function openAccountMappings({ isLive, onFailure }) {
-      const listed = await invoke(() => api.listTemplates());
-      if (!isLive()) return null;
-      if (!succeeded(listed)) {
-        onFailure('读取失败', listed, '读取账户映射失败');
-        return null;
-      }
-      let { templates } = listed;
-      if (!templates.length) {
-        showMessage('账户映射', '还没有模板，请先点【导入模板】', 'info');
-        return null;
-      }
+    // —— 按模板维护的两列对照表：账户映射、调拨策略表共用 ——
+    //   columns：两列的 { key, label }；itemName：一行叫什么，savedNote：另起一行的说明，都用在保存结果里；listKey：模板里存放这份列表的字段；save：保存当前模板的整份列表；
+    //   confirmDiscard：有没保存的修改时，关闭前先确认；
+    //   templateInHeader：「模板」下拉放在标题右侧，用「设置 → 余额管理」里「渠道」那种下拉框；否则在正文上方单独一行。
+    function openTemplatePairDialog({
+      title, itemName = title, savedNote = '', columns, listKey, templates: initialTemplates, save, onSaved = () => {}, parent, templateInHeader = false,
+      confirmDiscard = false
+    }) {
+      let templates = initialTemplates;
       let activeId = String(templates[0].id);
       let lock = null;
+      let discarding = false;
+      const templateOptionsHtml = templates.map((template) => `<option value="${escapeHtml(template.id)}">${escapeHtml(template.name)}</option>`).join('');
       const modal = mountDialog({
-        title: '账户映射',
-        parent: null,
-        className: 'offline-allocation-account-card',
+        title,
+        parent,
+        className: `offline-allocation-account-card${templateInHeader ? ' has-header-template' : ''}`,
         initialFocusSelector: '[data-role="template-select"]',
-        canClose: () => !(lock && lock.isBusy()),
-        contentHtml: `
+        canClose: (reason) => {
+          if (lock && lock.isBusy()) return false;
+          // 只拦用户自己点的关闭。宿主在检查期间不能再开弹窗，检查完再问。
+          if (!confirmDiscard || discarding || !['cancel', 'escape', 'backdrop'].includes(reason) || !isDirty()) return true;
+          Promise.resolve().then(askDiscard);
+          return false;
+        },
+        headerHtml: templateInHeader ? `
+          <label class="account-mapping-template-select-wrapper">
+            模板 <select data-role="template-select" aria-label="模板">${templateOptionsHtml}</select>
+          </label>` : '',
+        contentHtml: `${templateInHeader ? '' : `
         <div class="offline-allocation-account-toolbar">
-          <label>模板<select class="mapping-select" data-role="template-select">${templates.map((template) => `<option value="${escapeHtml(template.id)}">${escapeHtml(template.name)}</option>`).join('')}</select></label>
-        </div>
+          <label>模板<select class="mapping-select" data-role="template-select">${templateOptionsHtml}</select></label>
+        </div>`}
         <div class="offline-allocation-dialog-body offline-allocation-view-body">
           <div class="table-wrapper offline-allocation-table-wrap">
             <table class="data-table offline-allocation-account-table">
-              <thead><tr><th>网银账单账户号</th><th>中台账户号</th><th>执行操作</th></tr></thead>
+              <thead><tr>${columns.map(({ label }) => `<th>${escapeHtml(label)}</th>`).join('')}<th>执行操作</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -761,20 +795,18 @@
       const select = dialog.querySelector('[data-role="template-select"]');
       lock = createWriteLock(dialog);
 
-      function mountAccountRow({ billAccount = '', officeAccount = '' } = {}, { editing = false } = {}) {
+      function mountAccountRow(item = {}, { editing = false } = {}) {
         const element = document.createElement('tr');
         element.dataset.role = 'account-row';
         element.innerHTML = `
-          <td><span class="offline-allocation-account-text"></span><input class="mapping-text-input" type="text" data-field="billAccount" spellcheck="false" aria-label="网银账单账户号" /></td>
-          <td><span class="offline-allocation-account-text"></span><input class="mapping-text-input" type="text" data-field="officeAccount" spellcheck="false" aria-label="中台账户号" /></td>
+          ${columns.map(({ key, label }) => `<td><span class="offline-allocation-account-text"></span><input class="mapping-text-input" type="text" data-field="${escapeHtml(key)}" spellcheck="false" aria-label="${escapeHtml(label)}" /></td>`).join('')}
           <td class="offline-allocation-row-actions">
             <button class="text-action" type="button" data-account-action="edit"></button>
             <button class="text-action danger" type="button" data-account-action="delete">删除</button>
           </td>
         `;
         const inputs = Array.from(element.querySelectorAll('input'));
-        inputs[0].value = billAccount;
-        inputs[1].value = officeAccount;
+        inputs.forEach((input) => { input.value = item[input.dataset.field] || ''; });
         const setEditing = (next) => {
           element.dataset.editing = String(next);
           inputs.forEach((input) => {
@@ -795,15 +827,25 @@
         return inputs[0];
       }
 
-      const draft = () => Array.from(tbody.querySelectorAll('[data-role="account-row"]')).map((element) => ({
-        billAccount: element.querySelector('[data-field="billAccount"]').value.trim(),
-        officeAccount: element.querySelector('[data-field="officeAccount"]').value.trim()
-      }));
-      const savedList = () => (templates.find((template) => String(template.id) === activeId) || { accountMappings: [] }).accountMappings;
-      const isDirty = () => JSON.stringify(draft().filter((item) => item.billAccount || item.officeAccount))
-        !== JSON.stringify(savedList().map(({ billAccount, officeAccount }) => ({ billAccount, officeAccount })));
+      const draft = () => Array.from(tbody.querySelectorAll('[data-role="account-row"]')).map((element) => (
+        Object.fromEntries(columns.map(({ key }) => [key, element.querySelector(`[data-field="${key}"]`).value.trim()]))
+      ));
+      const savedList = () => (templates.find((template) => String(template.id) === activeId) || { [listKey]: [] })[listKey];
+      const isDirty = () => JSON.stringify(draft().filter((item) => columns.some(({ key }) => item[key])))
+        !== JSON.stringify(savedList().map((item) => Object.fromEntries(columns.map(({ key }) => [key, item[key]]))));
+
+      async function askDiscard() {
+        const agreed = await confirmDialog({
+          title: `关闭${title}`, message: `当前模板的${title}有修改还没保存，关闭后会丢失。`, confirmText: '放弃修改并关闭'
+        });
+        if (!agreed || !modal.isCurrent()) return;
+        discarding = true;
+        modal.close();
+      }
 
       function renderRows() {
+        // 标题右侧的下拉框窄，长模板名会省略：悬停显示当前模板的完整名称。
+        if (templateInHeader) select.title = select.selectedOptions[0].textContent;
         tbody.innerHTML = '<tr class="add-row"><td><button class="text-action" type="button" data-account-action="add">新增</button></td><td></td><td></td></tr>';
         tbody.querySelector('[data-account-action="add"]').addEventListener('click', () => mountAccountRow({}, { editing: true }).focus());
         savedList().forEach((item) => mountAccountRow(item));
@@ -814,7 +856,7 @@
         if (isDirty()) {
           select.value = activeId;
           const agreed = await confirmDialog({
-            title: '切换模板', message: '当前模板的账户映射有修改还没保存，切换后会丢失。', confirmText: '放弃修改并切换'
+            title: '切换模板', message: `当前模板的${title}有修改还没保存，切换后会丢失。`, confirmText: '放弃修改并切换'
           });
           if (!agreed || !modal.isCurrent()) return;
           select.value = nextId;
@@ -823,19 +865,66 @@
         renderRows();
       });
       dialog.querySelector('[data-action="save"]').addEventListener('click', async () => {
-        const result = await lock.run(() => invoke(() => api.saveAccountMappings({ templateId: Number(activeId), accountMappings: draft() })));
+        const result = await lock.run(() => invoke(() => save({ templateId: Number(activeId), [listKey]: draft() })));
         if (!result || !modal.isCurrent()) return;
         if (!succeeded(result)) {
           showMessage('保存失败', failureText(result, '保存未完成'), 'error');
           return;
         }
+        if (!Array.isArray(result.templates)) {
+          // 已经写进去了，只是没能重新读出来：不能留着弹窗说“还没保存”。
+          discarding = true;
+          modal.close();
+          onSaved(result);
+          showMessage('保存完成', [`${title}已保存，但重新读取失败，请重新打开核对`, savedNote].filter(Boolean).join('\n'), 'warning');
+          return;
+        }
         templates = result.templates;
         renderRows();
-        showMessage('保存完成', `已保存 ${savedList().length} 条账户映射`, 'success');
+        onSaved(result);
+        showMessage('保存完成', [`已保存 ${savedList().length} 条${itemName}`, savedNote].join('\n'), 'success');
       });
       dialog.querySelector('[data-action="return"]').addEventListener('click', () => modal.close());
       renderRows();
       return modal;
+    }
+
+    // —— 账户映射：每个模板一份「网银账单账户号 → 中台账户号」 ——
+    async function openAccountMappings({ isLive, onFailure }) {
+      const listed = await invoke(() => api.listTemplates());
+      if (!isLive()) return null;
+      if (!succeeded(listed)) {
+        onFailure('读取失败', listed, '读取账户映射失败');
+        return null;
+      }
+      if (!listed.templates.length) {
+        showMessage('账户映射', '还没有模板，请先点【导入模板】', 'info');
+        return null;
+      }
+      return openTemplatePairDialog({
+        title: '账户映射',
+        columns: [{ key: 'billAccount', label: '网银账单账户号' }, { key: 'officeAccount', label: '中台账户号' }],
+        listKey: 'accountMappings',
+        templates: listed.templates,
+        save: (payload) => api.saveAccountMappings(payload),
+        parent: null
+      });
+    }
+
+    // —— 调拨策略表：每个模板一份「付款账户 ↔ 收款账户」，填调拨单里最终写出的账户号 ——
+    function openAllocationStrategies({ templates, onSaved }) {
+      return openTemplatePairDialog({
+        title: '调拨策略表',
+        itemName: '调拨策略',
+        savedNote: reimportNote('策略表'),
+        columns: [{ key: 'payerAccount', label: '付款账户（卡号）' }, { key: 'payeeAccount', label: '收款账户（卡号）' }],
+        listKey: 'allocationStrategies',
+        templates,
+        save: (payload) => api.saveAllocationStrategies(payload),
+        onSaved,
+        templateInHeader: true,
+        confirmDiscard: true
+      });
     }
 
     return Object.freeze({ importTemplate, openTemplateManager, openAccountMappings });

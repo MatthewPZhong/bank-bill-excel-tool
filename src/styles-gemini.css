@@ -262,33 +262,85 @@ button, select { font: inherit; }
   line-height: 20px;
 }
 .select-shell { flex: 1; }
-.template-select,
-.mapping-select {
-  width: 100%;
-  height: 48px;
-  border-radius: var(--pill);
+
+/* 公用表单控件（v3.2.34）：单选下拉框与单行文本框的外观，以设置 → 余额管理「渠道」为准。
+   高度、圆角、边线、底色、字号、内边距、箭头与聚焦 / 禁用 / 失效状态只在这里写，各弹窗与模块只写宽度和排版。
+   新弹窗：下拉框直接用 <select>；文本框用下面任一类，没有合适的就用 .form-text-input。
+   例外各自另写：主面板 48px 下拉框（.main-panel-select-control）、多行文本框、下拉面板里的搜索框。 */
+select,
+.form-text-input,
+.mapping-text-input,
+.scenario-config-input,
+.vcc-fin-op-input,
+.table-file-input,
+.big-account-currency-input,
+.bill-split-row-count-input,
+.archive-center-field input,
+.template-center-field input,
+.toolbox-split-row-count-wrap input {
+  height: 36px;
+  padding: 0 14px;
   border: 1px solid var(--line);
-  background: var(--panel, #fff);
-  padding: 0 20px;
+  border-radius: var(--pill);
+  background-color: var(--panel, #fff);
   color: var(--text);
+  font-family: inherit;
   font-size: 14px;
+  letter-spacing: 0;
+}
+select:not(.main-panel-select-control) {
+  padding-right: 36px;
+  appearance: none;
+  background-image: var(--select-arrow);
+  background-size: 12px;
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+:is(
+  select,
+  .form-text-input,
+  .mapping-text-input,
+  .scenario-config-input,
+  .vcc-fin-op-input,
+  .table-file-input,
+  .big-account-currency-input,
+  .bill-split-row-count-input,
+  .archive-center-field input,
+  .template-center-field input,
+  .toolbox-split-row-count-wrap input
+):focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(11,87,208,.15); }
+:is(
+  select:not(.main-panel-select-control),
+  .form-text-input,
+  .mapping-text-input,
+  .scenario-config-input,
+  .vcc-fin-op-input,
+  .table-file-input,
+  .bill-split-row-count-input,
+  .archive-center-field input,
+  .template-center-field input,
+  .toolbox-split-row-count-wrap input
+):disabled { background-color: var(--bg-soft); color: var(--muted); opacity: 1; cursor: not-allowed; }
+/* 所选列已不在表头里。:root 用来压过深色模式给输入控件统一设的边线色和文字色。 */
+:root :is(select, .mapping-text-input, .scenario-config-input).is-stale { border-color: var(--danger); color: var(--danger); }
+
+.template-select,
+.mapping-select,
+.mapping-text-input { width: 100%; }
+
+/* 主面板下拉框：高度与同一行的按钮一致 */
+.template-select.main-panel-select-control {
+  height: 48px;
+  padding: 0 20px;
   appearance: none;
   background-image: var(--select-arrow);
   background-size: 14px;
   background-repeat: no-repeat;
-  background-position: right 16px center;
+  background-position: right 12px center;
 }
 .main-panel-select-control { line-height: 20px; }
-.template-select:focus,
-.mapping-select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(11,87,208,.15); }
-
-.mapping-text-input {
-  width: 100%; height: 44px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: var(--panel, #fff); padding: 0 14px;
-  color: var(--text); font-size: 14px;
-}
 
 /* Status box — chat-bubble feel */
 .status-box {

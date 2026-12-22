@@ -445,8 +445,7 @@
   table-layout: fixed;
 }
 
-.offline-allocation-template-table th:nth-child(2) { width: 176px; }
-.offline-allocation-template-table th:nth-child(3) { width: 260px; }
+.offline-allocation-template-table th:nth-child(2) { width: 260px; }
 
 .offline-allocation-stale {
   margin-top: 4px;
@@ -519,7 +518,6 @@
 .offline-allocation-mapping-card .mapping-field-editor > .offline-allocation-fixed-value {
   flex: 0 0 auto;
   width: calc(var(--mapping-select-width) - var(--mapping-editor-gap) - var(--fixed-mode-select-width));
-  height: 40px;
 }
 
 /* 选了「固定值」：下拉框收窄，输入框的右边缘与其他行的下拉框对齐。 */
@@ -532,7 +530,7 @@
   width: var(--fixed-mode-select-width);
 }
 
-/* —— 账户映射 —— */
+/* —— 账户映射、调拨策略表 —— */
 .offline-allocation-account-card {
   width: min(100%, 820px);
   min-height: 420px;
@@ -556,7 +554,23 @@
 .offline-allocation-account-toolbar select {
   flex: 0 1 320px;
   min-width: 0;
-  height: 40px;
+}
+
+/* 调拨策略表：「模板」紧跟在标题右侧，下拉框用余额管理「渠道」的样式；模板名太长时省略，不挤掉标题与关闭按钮。 */
+.offline-allocation-account-card.has-header-template .dialog-title {
+  flex: 0 0 auto;
+}
+
+.offline-allocation-account-card.has-header-template .account-mapping-template-select-wrapper {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.offline-allocation-account-card.has-header-template .account-mapping-template-select-wrapper select {
+  flex: 0 0 auto;
+  width: 120px;
+  text-overflow: ellipsis;
 }
 
 .offline-allocation-account-table {
@@ -567,18 +581,9 @@
 
 .offline-allocation-account-table .mapping-text-input {
   width: 100%;
-  height: 38px;
-  box-sizing: border-box;
 }
 
 .offline-allocation-account-text {
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
-}
-
-/* 已不在表头里的列：深色主题的通用下拉框样式优先级更高，这里单独标红。 */
-.offline-allocation-mapping-card .mapping-field-editor > .mapping-select.is-stale,
-:root[data-theme="dark"] .offline-allocation-mapping-card .mapping-field-editor > .mapping-select.is-stale {
-  border-color: var(--danger, #b82d3a);
-  color: var(--danger, #b82d3a);
 }

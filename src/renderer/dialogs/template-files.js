@@ -828,7 +828,7 @@
         });
       }
 
-      function createDialogShell({ className, titleId, title, bodyHtml, footerHtml }) {
+      function createDialogShell({ className, titleId, title, titleTips = '', bodyHtml, footerHtml }) {
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay';
         const card = document.createElement('section');
@@ -838,7 +838,7 @@
         card.setAttribute('aria-labelledby', titleId);
         card.innerHTML = `
           <div class="dialog-header">
-            <div id="${titleId}" class="dialog-title">${escapeHtml(title)}</div>
+            <div id="${titleId}" class="dialog-title">${escapeHtml(title)}${titleTips ? global.__rendererTips.titleTipsHtml(titleTips) : ''}</div>
             <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
           </div>
           ${bodyHtml}
@@ -852,12 +852,12 @@
           className: 'template-excluded-card',
           titleId: 'templateExcludedTitle',
           title: '未纳入的文件',
+          titleTips: '由原模块维护，不在此替换。',
           bodyHtml: `
             <div class="template-excluded-body">
               <ul class="template-excluded-list">${state.excluded.map((item) => (
                 `<li><strong>${escapeHtml(item.fileName)}</strong><span>${escapeHtml((item.modules || []).map(moduleName).join('、'))}</span></li>`
               )).join('')}</ul>
-              <p class="template-center-note notice-box">由原模块维护，不在此替换。</p>
             </div>`,
           footerHtml: '<button class="secondary-btn small" type="button" data-action="close">知道了</button>'
         });

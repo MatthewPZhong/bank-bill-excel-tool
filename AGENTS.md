@@ -92,6 +92,7 @@
 - [表格文件数据处理](src/main-process/table-file-processing/README.md)：流程（合并 / 拆分 / 合并 → 拆分）、单遍分流与行数守恒、字段格式与数透表口径、输出文件夹与执行记录、IPC 登记与验证入口。
 - [线下调拨单制作](src/main-process/offline-allocation/README.md)：模板与 20 列映射、整批不生成与仅提示的口径、原始账单存放、数据管理两栏、IPC 登记与验证入口。
 - [应用后台、托盘与开机自启动](src/main-process/app-background/README.md)：设置 → 通用设置的两个勾选框、点 × 隐藏到托盘的判定、不启用的运行方式、与 main.js 的接缝。
+- [平盘对账数据处理 · 平盘订单销账处理](src/main-process/position-recon/README.md)：重做的第一阶段；四张输入表、渠道分工与账期、配对与回填口径、待确认表与调整、批次与自管的 run-data 目录、IPC 登记与验证入口。
 - [AI助手浮窗](src/main-process/ai-assistant/README.md)：仅聊天的边界与固定命令行参数、设置键、浮窗与对话的结构、两种接入、内存准入与验证入口。
 
 - G7 执行与归档静态装配：[execution-descriptors/README.md](src/main-process/execution-descriptors/README.md)。

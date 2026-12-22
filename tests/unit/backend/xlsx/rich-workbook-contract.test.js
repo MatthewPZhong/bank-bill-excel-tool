@@ -236,3 +236,49 @@ test('rich 构建失败仍关闭 ZIP，关闭再次失败保留原 cause 和 Agg
   });
   assert.deepEqual(events, ['zip']);
 });
+
+test('rich 扫描结果报告合并区域：直接挂在 worksheet 下的、包在 mc:AlternateContent 里的都算', async (t) => {
+  const JSZip = require('jszip');
+  const os = require('node:os');
+  const { workbookXml, relationshipsXml } = require('../../../helpers/shared-xlsx-fixture');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rich-merged-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rows = '<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData>';
+  const merge = '<mergeCells count="1"><mergeCell ref="A1:A2"/></mergeCells>';
+  const scan = async (name, body, rootAttributes = '') => {
+    const zip = new JSZip();
+    zip.file('xl/workbook.xml', workbookXml([{ name: '数据' }]));
+    zip.file('xl/_rels/workbook.xml.rels', relationshipsXml([{ id: 'rId1', target: 'worksheets/sheet1.xml' }]));
+    zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="${NS}"${rootAttributes}>${body}</worksheet>`);
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const workbook = await openRichWorkbook(file);
+    try { return await workbook.scanSheet(0, () => {}); } finally { await workbook.close(); }
+  };
+  assert.equal((await scan('none.xlsx', rows)).mergedRangeCount, 0);
+  const direct = await scan('direct.xlsx', rows + merge);
+  assert.deepEqual([direct.mergedRangeCount, direct.mergedRanges], [1, ['A1:A2']]);
+  const wrapped = await scan('wrapped.xlsx', `${rows}<mc:AlternateContent><mc:Choice Requires="x14">${merge}</mc:Choice><mc:Fallback>${merge}</mc:Fallback></mc:AlternateContent>`,
+    ' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"');
+  assert.equal(wrapped.mergedRangeCount > 0, true, '多了一层包装同样要报出来，否则被合并盖住的格子会被当成空值读走');
+});
+
+test('rich 扫描结果报告合并区域：兼容标记夹在 mergeCells 与 mergeCell 之间的同样算', async (t) => {
+  const JSZip = require('jszip');
+  const os = require('node:os');
+  const { workbookXml, relationshipsXml } = require('../../../helpers/shared-xlsx-fixture');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rich-merged-inner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const zip = new JSZip();
+  zip.file('xl/workbook.xml', workbookXml([{ name: '数据' }]));
+  zip.file('xl/_rels/workbook.xml.rels', relationshipsXml([{ id: 'rId1', target: 'worksheets/sheet1.xml' }]));
+  zip.file('xl/worksheets/sheet1.xml', `<worksheet xmlns="${NS}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">`
+    + '<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData>'
+    + '<mergeCells><mc:AlternateContent><mc:Choice Requires="x14"><mergeCell ref="A1:A2"/></mc:Choice><mc:Fallback><mergeCell ref="A1:A2"/></mc:Fallback></mc:AlternateContent></mergeCells></worksheet>');
+  const file = path.join(dir, 'inner.xlsx');
+  fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+  const workbook = await openRichWorkbook(file);
+  try {
+    assert.equal((await workbook.scanSheet(0, () => {})).mergedRangeCount > 0, true);
+  } finally { await workbook.close(); }
+});

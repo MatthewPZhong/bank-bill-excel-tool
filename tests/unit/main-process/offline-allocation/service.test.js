@@ -445,10 +445,12 @@ test('特征值：正被已保存映射使用的不能删', (t) => {
   assert.match(context.service.saveFeatureFilters({ templateId, featureFilters: [] }).message, /正被已保存的映射使用/);
 });
 
-test('模板文件：导出再导入还原全部设置；网银模板文件与其他文件明确拒绝；同名先确认再覆盖', async (t) => {
+test('模板配置：导出再导入还原全部设置；网银模板文件与其他文件明确拒绝；同名先确认再覆盖', async (t) => {
   const source = setup(t);
   const templateId = createTemplate(source, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
   source.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '0012 345678', officeAccount: 'MO-1' }, { billAccount: '', officeAccount: '' }] });
+  source.service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: '0012 3', payeeAccount: '0099' }, { payerAccount: '', payeeAccount: '' }] });
+  assert.equal(source.service.resolveTemplateFileExport().defaultFileName, '线下调拨单模板配置_20261218.json');
   const bundlePath = path.join(source.directory, 'templates.json');
   assert.equal((await source.service.exportTemplateFile({ targetPath: bundlePath })).templateCount, 1);
   // 网银账单的【导入模板文件】认 templates 键：这里不能有，免得选错文件被它导进去。
@@ -460,10 +462,11 @@ test('模板文件：导出再导入还原全部设置；网银模板文件与�
   const [imported] = target.service.commitTemplateFileImport({ importToken: first.importToken }).templates;
   const [exported] = source.service.listTemplates().templates;
   assert.deepEqual({ ...imported, id: 0, updatedAt: '' }, { ...exported, id: 0, updatedAt: '' });
+  assert.deepEqual(imported.allocationStrategies, [{ payerAccount: '0012 3', payeeAccount: '0099' }]);
   assert.deepEqual((await target.service.prepareTemplateFileImport({ filePath: bundlePath })).replacedNames, ['SCB SG']);
 
   // 缺了整项设置的文件不能拿来覆盖：补成空的会清掉现有的过滤、账户映射。
-  for (const key of ['mappings', 'featureFilters', 'rowFilter', 'dateFormat', 'accountMappings']) {
+  for (const key of ['mappings', 'featureFilters', 'rowFilter', 'dateFormat', 'accountMappings', 'allocationStrategies']) {
     const partial = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
     delete partial.allocationTemplates[0][key];
     const partialPath = path.join(target.directory, 'partial.json');
@@ -482,14 +485,15 @@ test('模板文件：导出再导入还原全部设置；网银模板文件与�
   const write = (content) => { const filePath = path.join(target.directory, 'x.json'); fs.writeFileSync(filePath, content); return filePath; };
   const message = async (content) => (await target.service.prepareTemplateFileImport({ filePath: write(content) })).message;
   assert.match(await message(JSON.stringify({ bundleVersion: 9, templates: [] })), /「网银账单生成」的模板文件/);
-  assert.match(await message('not json'), /这不是模板文件/);
+  assert.match(await message('not json'), /这不是模板配置/);
+  assert.match(await message(JSON.stringify({ ...JSON.parse(fs.readFileSync(bundlePath, 'utf8')), version: 3 })), /来自更新版本的软件/);
   const bad = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
   bad.allocationTemplates[0].mappings[0].value = '支票';
   assert.match(await message(JSON.stringify(bad)), /「付款方式」只能选择/);
 });
 
 // release/v3.2.33 审查第 2 轮 P1（资金红线）：账号写成 JSON 数字时 6543210987654324456 读成 …4000，编码损坏的账号变成 �，都能覆盖原来的模板并生成调拨单。
-test('模板文件被改坏（账号等写成数字、编码损坏、内容缺失）：整份不导入，不替换已有模板', async (t) => {
+test('模板配置被改坏（账号等写成数字、编码损坏、内容缺失）：整份不导入，不替换已有模板', async (t) => {
   const context = setup(t);
   const templateId = createTemplate(context, '渣打 SG', SCB_ROWS, SCB_MAPPINGS);
   const { service, store } = context;
@@ -502,6 +506,7 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
       { field: 'remark', mode: 'feature', sources: [featureFilters[0].id], value: '' }],
     rowFilter: { enabled: true, rules: [{ conditions: [{ field: 'Reference', op: '不等于', value: '0010' }] }] } }));
   ok(service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '0012 345678', officeAccount: '3543210987654324456' }, { billAccount: '新加坡户', officeAccount: 'MO-2' }] }));
+  ok(service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: '7543210987654324456', payeeAccount: '0099887766' }] }));
   const filePath = path.join(context.directory, 'template.json');
   ok(await service.exportTemplateFile({ targetPath: filePath }));
   const text = fs.readFileSync(filePath, 'utf8');
@@ -512,11 +517,18 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
     const result = await prepare(content);
     assert.deepEqual([result.status, result.importToken], ['failed', undefined], `${pattern}`);
     assert.match(result.message, pattern);
-    assert.match(result.message, /重新【导出模板文件】/);
+    assert.match(result.message, /重新【导出模板配置】/);
   };
   const replaced = (from, to) => { assert.ok(text.includes(from), from); return text.replace(from, to); };
   await refused(replaced('"3543210987654324456"', '3543210987654324456'), /「账户映射」里有写成数字的内容/);
   await refused(replaced('"0012 345678"', '12345678'), /「账户映射」里有写成数字的内容/);
+  await refused(replaced('"7543210987654324456"', '7543210987654324456'), /「调拨策略表」里有写成数字的内容/);
+  await refused(replaced('"0099887766"', '99887766'), /「调拨策略表」里有写成数字的内容/);
+  await refused(replaced('0099887766', '00998877\uFFFD6'), /「调拨策略表」里有无法识别的字符/);
+  // 空字符（NUL）：存库后 Electron 自带的 SQLite 读回来会截断，0099887766 会变成 00998877。
+  await refused(replaced('0099887766', '00998877\\u000066'), /「调拨策略表」里有无法识别的字符/);
+  await refused(replaced('3543210987654324456', '35432109876\\u000054324456'), /「账户映射」里有无法识别的字符/);
+  await refused(replaced('6543210987654324456"', '6543210987654324456\\u00001"'), /「映射关系」里有无法识别的字符/);
   await refused(replaced('"6543210987654324456"', '6543210987654324456'), /「映射关系」里有写成数字的内容/);
   await refused(replaced('"0010"', '10'), /「过滤账单」里有写成数字的内容/);
   await refused(replaced('"20261218"', '20261218'), /「特征值」里有写成数字的内容/);
@@ -538,6 +550,10 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
   await refused(changed((item) => { item.rowFilter.rules[0].conditions.push({ field: '', op: '空值', value: '' }); }), /「过滤账单」/);
   await refused(changed((item) => { item.rowFilter.rules.push({ seq: 2, conditions: [] }); }), /「过滤账单」/);
   await refused(changed((item) => { item.accountMappings.push({ billAccount: '', officeAccount: '' }); }), /「账户映射」/);
+  await refused(changed((item) => { item.allocationStrategies.push({ payerAccount: '', payeeAccount: '' }); }), /「调拨策略表」/);
+  await refused(changed((item) => { delete item.allocationStrategies[0].payeeAccount; }), /「调拨策略表」的内容不完整/);
+  await refused(JSON.stringify({ ...JSON.parse(text), version: 1 }), /「调拨策略表」与文件的版本对不上/);
+  for (const headers of [[], ['', ' '], null]) await refused(changed((item) => { item.headers = headers; }), /第 1 个模板「渣打 SG」：缺少「表头」设置或内容不完整/);
   await refused(changed((item) => { item.mappings.find(({ field }) => field === 'payee_account').sources = ['Reference']; }), /「映射关系」/);
 
   // 编码：损坏的字节、已经变成 � 的文字、另存成 UTF-16、GBK。
@@ -567,7 +583,7 @@ test('模板文件被改坏（账号等写成数字、编码损坏、内容缺�
   assert.deepEqual((await prepare(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), bytes]))).replacedNames, ['渣打 SG']);
 });
 
-test('模板文件的大小上限：导出和导入用同一个，超过的不导出，导出来的一定能导回', async (t) => {
+test('模板配置的大小上限：导出和导入用同一个，超过的不导出，导出来的一定能导回', async (t) => {
   const build = (maxTemplateFileBytes) => {
     const context = setup(t, { maxTemplateFileBytes });
     context.templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
@@ -586,9 +602,9 @@ test('模板文件的大小上限：导出和导入用同一个，超过的不�
   fs.writeFileSync(over.filePath, '原来的文件');
   const result = await over.service.exportTemplateFile({ targetPath: over.filePath });
   assert.equal(result.status, 'failed');
-  assert.match(result.message, /模板文件会超过 .+，导入时读不进来/);
+  assert.match(result.message, /模板配置会超过 .+，导入时读不进来/);
   assert.equal(fs.readFileSync(over.filePath, 'utf8'), '原来的文件');
-  assert.match((await over.service.prepareTemplateFileImport({ filePath: measured.filePath })).message, /模板文件过大/);
+  assert.match((await over.service.prepareTemplateFileImport({ filePath: measured.filePath })).message, /模板配置过大/);
 });
 
 test('表头、固定值、账户映射里有无法识别的字符（�）：不建模板、不保存', (t) => {
@@ -599,8 +615,20 @@ test('表头、固定值、账户映射里有无法识别的字符（�）：�
   assert.match(context.service.prepareTemplateImport({ filePath: garbled }).message, /表头里有无法识别的字符/);
   const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
   assert.match(context.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount: '001', officeAccount: 'MO\uFFFD1' }] }).message, /第 1 行.*无法识别的字符/);
-  const mappings = [...SCB_MAPPINGS, { field: 'remark', mode: 'fixed', sources: [], value: '货\uFFFD' }];
-  assert.match(context.service.saveMappings({ templateId, mappings, rowFilter: {}, dateFormat: 'auto' }).message, /固定值里有无法识别的字符/);
+  const saveFixed = (value) => context.service.saveMappings({
+    templateId, mappings: [...SCB_MAPPINGS, { field: 'remark', mode: 'fixed', sources: [], value }], rowFilter: {}, dateFormat: 'auto'
+  });
+  assert.match(saveFixed('货\uFFFD').message, /固定值里有无法识别的字符/);
+  // 空字符（NUL）：Electron 自带的 SQLite 读回来会截断，存进去的账号会变成另一个（资金红线）。
+  const before = JSON.stringify(context.store.listTemplates());
+  assert.match(saveFixed('9002\u00009').message, /固定值里有无法识别的字符/);
+  for (const [billAccount, officeAccount] of [['1001\u00002', 'MO-1'], ['1001', 'MO-1\u00002']]) {
+    assert.match(context.service.saveAccountMappings({ templateId, accountMappings: [{ billAccount, officeAccount }] }).message, /第 1 行.*无法识别的字符/);
+  }
+  for (const [payerAccount, payeeAccount] of [['1001\u00002', '9001'], ['1001', '9001\u00002']]) {
+    assert.match(context.service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount, payeeAccount }] }).message, /第 1 行.*无法识别的字符/);
+  }
+  assert.equal(JSON.stringify(context.store.listTemplates()), before);
 });
 
 test('账户映射：两列都必填，账单账户号忽略空格后不能重复', (t) => {
@@ -609,6 +637,227 @@ test('账户映射：两列都必填，账单账户号忽略空格后不能重�
   const save = (accountMappings) => context.service.saveAccountMappings({ templateId, accountMappings });
   assert.match(save([{ billAccount: '1', officeAccount: '' }]).message, /第 1 行：请填写中台账户号/);
   assert.match(save([{ billAccount: '12 34', officeAccount: 'A' }, { billAccount: '1234', officeAccount: 'B' }]).message, /重复/);
+});
+
+test('调拨策略表：保存时按映射当前的查法核对，不合格的不写入；删除模板一并删除；预检后改过策略表不能提交，生成后改的要重新导入才生效', async (t) => {
+  const context = setup(t);
+  const { service, store } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const save = (...rows) => service.saveAllocationStrategies({
+    templateId, allocationStrategies: rows.map(([payerAccount, payeeAccount]) => ({ payerAccount, payeeAccount }))
+  });
+  const mappingsWith = (field) => SCB_MAPPINGS.map((item) => (item.field === field ? { field, mode: 'strategy', sources: [], value: '' } : item));
+  const saveMappings = (mappings) => service.saveMappings({ templateId, mappings, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto' });
+  assert.match(service.saveAllocationStrategies({ templateId }).message, /请求内容不完整/);
+  assert.match(save(['1', '']).message, /第 1 行：请填写收款账户/);
+  assert.match(save(['', ''], ['1', '2'], ['1 ', ' 2']).message, /第 3 行与第 2 行完全相同/);
+  assert.match(save(['1', '9\uFFFD']).message, /第 1 行的收款账户里有无法识别的字符/);
+  // 映射还没用到策略表：两个方向的重复都先放行，等保存映射时再按方向核对。
+  assert.equal(save(['0012345678', 'MO-A'], ['0012 345678', 'MO-B']).status, 'success');
+  assert.match(saveMappings(mappingsWith('payee_account')).message, /【调拨策略表】第 2 行与第 1 行的付款账户相同/);
+  assert.equal(saveMappings(mappingsWith('payer_account')).status, 'success');
+  // 映射已在用：保存策略表时就按它的方向核对，行号按界面上的行算（含空行）。
+  assert.match(save(['', ''], ['P1', '0098765432'], ['P2', '0098765432']).message, /第 3 行与第 2 行的收款账户相同/);
+  assert.deepEqual(store.getTemplate(templateId).allocationStrategies.map((row) => row.payeeAccount), ['MO-A', 'MO-B'], '没有写入一半');
+  assert.equal(save(['P1', '0098765432']).status, 'success');
+  assert.deepEqual(service.listTemplates().templates[0].allocationStrategies, [{ payerAccount: 'P1', payeeAccount: '0098765432' }]);
+
+  const filePath = context.file('bill.xlsx', SCB_ROWS);
+  const prepared = await service.prepareImport({ filePaths: [filePath] });
+  assert.deepEqual(prepared.files[0].notices, ['「付款账户（卡号）」在调拨策略表里查不到对应的账户，留空（补齐策略表后请重新导入账单），1 行，涉及 1 个账户：0011112222（第 3 行）']);
+  save(['P9', '0098765432']);
+  assert.equal((await service.commitImport({ importToken: prepared.importToken })).code, 'state-changed');
+  await importFiles(context, [filePath]);
+  const accounts = () => store.listRowsForExport({}).map((row) => row.values.slice(3, 5));
+  assert.deepEqual(accounts(), [['P9', '0098765432'], ['', '0011112222']]);
+  // 已生成的调拨单不跟着策略表变；重新导入同一份账单后整份换成新的账户。
+  save(['P8', '0098765432'], ['P7', '0011112222']);
+  assert.deepEqual(accounts(), [['P9', '0098765432'], ['', '0011112222']]);
+  await importFiles(context, [filePath]);
+  assert.deepEqual(accounts(), [['P8', '0098765432'], ['P7', '0011112222']]);
+  assert.equal(JSON.stringify(context.logs).includes('0011112222'), false, '日志不写账号');
+
+  save();
+  const rejected = await service.prepareImport({ filePaths: [filePath] });
+  assert.match(rejected.detailLines.join('\n'), /bill\.xlsx：模板的「付款账户（卡号）」选择了「取调拨策略表」，但调拨策略表还没有内容/);
+  save(['P1', '1']);
+  service.deleteTemplate({ templateId });
+  assert.equal(context.db.prepare('SELECT COUNT(*) AS total FROM offline_allocation_strategies').get().total, 0);
+});
+
+test('v3.2.33 导出的模板配置（没有调拨策略表）：照常导入；覆盖同名模板时保留现有的策略表并告知', async (t) => {
+  const context = setup(t);
+  const { service } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  createTemplate(context, 'DB HK', DB_ROWS, DB_MAPPINGS);
+  const strategies = [{ payerAccount: 'P1', payeeAccount: 'P2' }];
+  service.saveAllocationStrategies({ templateId, allocationStrategies: strategies });
+  const filePath = path.join(context.directory, 'v1.json');
+  await service.exportTemplateFile({ targetPath: filePath });
+  const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  content.version = 1;
+  content.allocationTemplates.forEach((template) => { delete template.allocationStrategies; });
+  fs.writeFileSync(filePath, JSON.stringify(content));
+
+  const prepared = await service.prepareTemplateFileImport({ filePath });
+  assert.deepEqual([prepared.status, prepared.replacedNames, prepared.hasStrategies, prepared.strategyKeptNames], ['success', ['DB HK', 'SCB SG'], false, ['SCB SG']]);
+  const { templates } = service.commitTemplateFileImport({ importToken: prepared.importToken });
+  assert.deepEqual(templates.map((template) => [template.name, template.allocationStrategies]), [['DB HK', []], ['SCB SG', strategies]]);
+
+  const fresh = setup(t);
+  const added = await fresh.service.prepareTemplateFileImport({ filePath });
+  assert.deepEqual([added.addedNames, added.strategyKeptNames], [['DB HK', 'SCB SG'], []]);
+  assert.deepEqual(fresh.service.commitTemplateFileImport({ importToken: added.importToken }).templates.map((template) => template.allocationStrategies), [[], []]);
+
+  // 新版设好「取调拨策略表」后退回 v3.2.33 导出：文件里没有那份策略表，导进来会按这台电脑的策略表取账户，拒绝。
+  content.allocationTemplates.find((template) => template.name === 'SCB SG').mappings.find((mapping) => mapping.field === 'payee_account').mode = 'strategy';
+  content.allocationTemplates.find((template) => template.name === 'SCB SG').mappings.find((mapping) => mapping.field === 'payee_account').sources = [];
+  fs.writeFileSync(filePath, JSON.stringify(content));
+  const before = JSON.stringify(context.store.listTemplates());
+  const refused = await service.prepareTemplateFileImport({ filePath });
+  assert.deepEqual([refused.status, refused.importToken], ['failed', undefined]);
+  assert.match(refused.message, /模板「SCB SG」：「收款账户（卡号）」选了「取调拨策略表」，但文件由旧版本导出.*重新【导出模板配置】/);
+  assert.equal(JSON.stringify(context.store.listTemplates()), before);
+});
+
+test('版本 2 的模板配置覆盖同名模板：策略表整份换成文件里的，文件里是空的就清空；已生成的行不变，重新导入账单后才换成新账户', async (t) => {
+  const context = setup(t);
+  const { service } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const save = (rows) => service.saveAllocationStrategies({ templateId, allocationStrategies: rows.map(([payerAccount, payeeAccount]) => ({ payerAccount, payeeAccount })) });
+  save([['OLD-1', '0098765432'], ['OLD-2', '0011112222'], ['OLD-3', '3']]);
+  const saved = service.saveMappings({ templateId, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto',
+    mappings: SCB_MAPPINGS.map((item) => (item.field === 'payer_account' ? { field: 'payer_account', mode: 'strategy', sources: [], value: '' } : item)) });
+  assert.equal(saved.status, 'success', saved.message);
+  const billPath = context.file('bill.xlsx', SCB_ROWS);
+  await importFiles(context, [billPath]);
+  const payers = () => context.store.listRowsForExport({}).map((row) => row.values[3]);
+  assert.deepEqual(payers(), ['OLD-1', 'OLD-2']);
+
+  const filePath = path.join(context.directory, 'v2.json');
+  await service.exportTemplateFile({ targetPath: filePath });
+  const overwrite = async (allocationStrategies) => {
+    const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    content.allocationTemplates[0].allocationStrategies = allocationStrategies;
+    fs.writeFileSync(filePath, JSON.stringify(content));
+    const prepared = await service.prepareTemplateFileImport({ filePath });
+    assert.deepEqual([prepared.status, prepared.replacedNames, prepared.hasStrategies, prepared.strategyKeptNames], ['success', ['SCB SG'], true, []]);
+    const committed = service.commitTemplateFileImport({ importToken: prepared.importToken });
+    assert.equal(committed.status, 'success', committed.message);
+    assert.deepEqual(committed.templates.map((template) => template.allocationStrategies), [allocationStrategies]);
+    assert.equal(context.db.prepare('SELECT COUNT(*) AS total FROM offline_allocation_strategies').get().total, allocationStrategies.length, '旧的一行不留');
+  };
+  await overwrite([{ payerAccount: 'NEW-1', payeeAccount: '0098765432' }, { payerAccount: 'NEW-2', payeeAccount: '0011112222' }]);
+  assert.deepEqual(payers(), ['OLD-1', 'OLD-2']);
+  await importFiles(context, [billPath]);
+  assert.deepEqual(payers(), ['NEW-1', 'NEW-2']);
+
+  await overwrite([]);
+  assert.match((await service.prepareImport({ filePaths: [billPath] })).detailLines.join('\n'), /调拨策略表还没有内容/);
+});
+
+test('策略表写到一半失败：单独保存、用模板配置覆盖都整体回滚，原来的模板、策略表与修订号不变', async (t) => {
+  const context = setup(t);
+  const { service, store } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const rows = (...names) => names.map((name) => ({ payerAccount: name, payeeAccount: `${name}-TO` }));
+  service.saveAllocationStrategies({ templateId, allocationStrategies: rows('A', 'B') });
+  const filePath = path.join(context.directory, 'v2.json');
+  await service.exportTemplateFile({ targetPath: filePath });
+  service.saveAllocationStrategies({ templateId, allocationStrategies: rows('C', 'D', 'E') });
+  const snapshot = () => JSON.stringify([store.getRevision(), store.listTemplates()]);
+  const before = snapshot();
+
+  context.db.exec(`CREATE TEMP TRIGGER fail_second_row BEFORE INSERT ON offline_allocation_strategies WHEN NEW.ordinal = 2
+    BEGIN SELECT RAISE(ABORT, '磁盘已满'); END`);
+  const prepared = await service.prepareTemplateFileImport({ filePath });
+  assert.equal(prepared.status, 'success', prepared.message);
+  assert.equal(service.saveAllocationStrategies({ templateId, allocationStrategies: rows('X', 'Y') }).status, 'failed');
+  assert.equal(snapshot(), before);
+  assert.equal(service.commitTemplateFileImport({ importToken: prepared.importToken }).status, 'failed');
+  assert.equal(snapshot(), before);
+  assert.equal(context.db.isTransaction, false);
+  context.db.exec('DROP TRIGGER fail_second_row');
+  assert.equal(service.saveAllocationStrategies({ templateId, allocationStrategies: rows('X', 'Y') }).status, 'success');
+});
+
+// 旧版本允许存下夹着空字符的账号；Electron 自带的 SQLite 读出来在空字符处截断，00A<NUL>B 会变成另一个账户 00A（资金红线）。
+test('旧版本存下的账户映射、固定值里有空字符：用到该模板的账单不生成、不能导出模板配置，写明是哪一行；重新保存后恢复', async (t) => {
+  const context = setup(t);
+  const { service, db } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const accountMappings = [{ billAccount: '0012345678', officeAccount: '00A' }, { billAccount: '0098765432', officeAccount: '00B' }];
+  assert.equal(service.saveAccountMappings({ templateId, accountMappings }).status, 'success');
+  db.exec("UPDATE offline_allocation_account_mappings SET office_account = CAST(X'3030410042' AS TEXT) WHERE ordinal = 2");
+  const bill = context.file('bill.xlsx', SCB_ROWS);
+  const target = path.join(context.directory, 'config.json');
+  const blocked = await service.prepareImport({ filePaths: [bill] });
+  assert.equal(blocked.status, 'failed');
+  assert.ok(blocked.detailLines.some((line) => line.includes('模板「SCB SG」的账户映射第 2 行里有空字符，账号可能不对')), blocked.detailLines.join('\n'));
+  const exported = await service.exportTemplateFile({ targetPath: target });
+  assert.deepEqual([exported.status, exported.detailLines.length, fs.existsSync(target)], ['failed', 1, false]);
+  // 只改别的行就保存：有空字符的那一行原样带回来，同样拦下，不能把截断的账号写回去。
+  const [template] = service.listTemplates().templates;
+  assert.equal(template.accountMappings[1].officeAccount, '00A\u0000B');
+  const partly = service.saveAccountMappings({ templateId, accountMappings: [{ ...template.accountMappings[0], officeAccount: '00C' }, template.accountMappings[1]] });
+  assert.equal(partly.status, 'failed');
+  assert.match(partly.message, /第 2 行.*无法识别的字符/);
+  assert.equal(service.listTemplates().templates[0].accountMappings[1].officeAccount, '00A\u0000B');
+
+  assert.equal(service.saveAccountMappings({ templateId, accountMappings }).status, 'success');
+  db.exec("UPDATE offline_allocation_mappings SET mode = 'fixed', sources_json = '[]', value = CAST(X'3939003838' AS TEXT) WHERE field = 'payer_account'");
+  const fixed = await service.prepareImport({ filePaths: [bill] });
+  assert.ok(fixed.detailLines.some((line) => line.includes('「付款账户（卡号）」固定值里有空字符')), fixed.detailLines.join('\n'));
+  // 只改收款账户的取值方式：付款账户的固定值原样带回来，不保存。
+  const { mappings, rowFilter, dateFormat } = service.listTemplates().templates[0];
+  assert.equal(mappings.find((mapping) => mapping.field === 'payer_account').value, '99\u000088');
+  const other = service.saveMappings({ templateId, rowFilter, dateFormat,
+    mappings: mappings.map((mapping) => (mapping.field === 'payee_account' ? { field: 'payee_account', mode: 'strategy', sources: [], value: '' } : mapping)) });
+  assert.equal(other.status, 'failed');
+  assert.match(other.message, /付款账户（卡号）.*无法识别的字符/);
+
+  assert.equal(service.saveMappings({ templateId, mappings: SCB_MAPPINGS, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto' }).status, 'success');
+  await importFiles(context, [bill]);
+  assert.equal((await service.exportTemplateFile({ targetPath: target })).status, 'success');
+});
+
+test('策略表已经写进去、重新读取模板列表时出错：仍是保存成功（不带列表），不说成保存失败', (t) => {
+  const base = setup(t);
+  let broken = false;
+  const store = { ...base.store, listTemplates: () => { if (broken) throw new Error('disk I/O error'); return base.store.listTemplates(); } };
+  const context = { ...base, service: createOfflineAllocationService({
+    userDataRoot: path.join(base.directory, 'userData'), store, matchTemplates, log: (entry) => base.logs.push(entry),
+    extractTemplateHeaders: (filePath) => extractHeaders(filePath, { exactIsoDates: true }), loadCurrencyMappings: () => loadCurrencyMappings(CURRENCY_TABLE)
+  }) };
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  const strategies = [{ payerAccount: '00A', payeeAccount: 'AFTER' }];
+  broken = true;
+  const saved = context.service.saveAllocationStrategies({ templateId, allocationStrategies: strategies });
+  assert.deepEqual(saved, { status: 'success', templateId });
+  assert.deepEqual(base.store.getTemplate(templateId).allocationStrategies, strategies);
+  assert.ok(base.logs.some((entry) => entry.level === 'warning' && entry.message.includes('重新读取模板失败')));
+  assert.equal(context.service.saveFeatureFilters({ templateId, featureFilters: [] }).status, 'success');
+  // 没写进去的照旧是失败。
+  assert.equal(context.service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: '00A', payeeAccount: '' }] }).status, 'failed');
+});
+
+test('策略表里查不到的账户：提示逐个写明行号；行数、账户太多时写明总数与没列出的个数', async (t) => {
+  const context = setup(t);
+  const { service } = context;
+  const templateId = createTemplate(context, 'SCB SG', SCB_ROWS, SCB_MAPPINGS);
+  service.saveAllocationStrategies({ templateId, allocationStrategies: [{ payerAccount: 'P', payeeAccount: '0000' }] });
+  service.saveMappings({ templateId, rowFilter: { enabled: false, rules: [] }, dateFormat: 'auto',
+    mappings: SCB_MAPPINGS.map((item) => (item.field === 'payer_account' ? { field: 'payer_account', mode: 'strategy', sources: [], value: '' } : item)) });
+  const payeeIndex = SCB_ROWS[0].indexOf('To Account');
+  const noticeOf = async (name, accounts) => {
+    const bill = accounts.map((account, index) => SCB_ROWS[1].map((cell, column) => (column === payeeIndex ? account : column === SCB_ROWS[0].indexOf('Reference') ? `R${index}` : cell)));
+    const prepared = await service.prepareImport({ filePaths: [context.file(name, [SCB_ROWS[0], ...bill])] });
+    return prepared.files[0].notices.find((line) => line.includes('查不到'));
+  };
+  assert.match(await noticeOf('few.xlsx', ['1001', '1001', '1002', '1003', '1004', '1005', '1006']),
+    /，7 行，涉及 6 个账户：1001（第 2、3 行）；1002（第 4 行）；1003（第 5 行）；1004（第 6 行）；1005（第 7 行）；1006（第 8 行）$/);
+  assert.match(await noticeOf('rows.xlsx', Array.from({ length: 25 }, () => '1001')), /，25 行，涉及 1 个账户：1001（第 2、.+、21 … 行，共 25 行）$/);
+  assert.match(await noticeOf('many.xlsx', Array.from({ length: 203 }, (_item, index) => `A${index}`)), /，203 行，涉及 203 个账户：A0（第 2 行）；.+；A199（第 201 行）；……另有 3 个没有列出$/);
 });
 
 test('上次退出时没走完的导入：首次使用时清掉暂存与无主文件，不动有记录的', async (t) => {

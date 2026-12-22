@@ -22,6 +22,7 @@ const ASSISTANT_LIMITS = Object.freeze({
   replyHeight: { min: 160, max: 960, defaultValue: 320 }
 });
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   const root = path.resolve(__dirname, '../../..');
   const renderer = fs.readFileSync(path.join(root, 'src/renderer.js'), 'utf8');
   const program = acorn.parse(renderer, { ecmaVersion: 'latest' }).body;
@@ -303,7 +304,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       { institutionCode: 'HSBC', ownerKind: 'template', ownerId: 20, ownerName: '汇丰-伦敦' }
     ] });
     await openBindings();
-    assert.equal(await js(`ai.dialog().querySelector('.dialog-title').textContent`), '银行对照');
+    assert.equal(await js(`ai.dialog().querySelector('.dialog-title').firstChild.textContent`), '银行对照');
     assert.deepEqual(await js('ai.bindingRows()'), [['CITI', 'channel:1'], ['HSBC', 'template:20']]);
     assert.deepEqual(await js(`[...ai.dialog().querySelector('.automation-binding-owner-select').children].map((node) => (
       node.tagName === 'OPTGROUP' ? [node.label, [...node.children].map((option) => [option.value, option.textContent])] : [node.value]))`), [
@@ -858,6 +859,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(geometry, { cardFits: true, rows: 3, controlsInside: true, saveLeftOfBack: true, columns: true });
     await layout.settle();
     await js('new Promise((resolve) => setTimeout(resolve, 250))');
-    await layout.evidence('ai-settings-bindings-light', { geometry });
+    await tipsCheck.checkTitleTips('ai.dialog()', '银行对照', 'Billflow 任务里的银行代码对应哪些渠道。一个银行代码可以对应多行；任务会处理该银行代码下的全部渠道。', { evidence: 'ai-settings-bindings-light' });
   });
 };

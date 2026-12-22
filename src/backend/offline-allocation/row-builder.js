@@ -14,7 +14,7 @@ const { resolveCurrencyValue } = require('../file-service/normalizers');
 const { readRowsWithMetadata } = require('../file-service/readers');
 const { collectRowFilterRuleFields, compileRowFilterRules, matchesRowFilterRules } = require('../file-service/row-filter-rules');
 const { EXCEL_CELL_TEXT_MAX_UTF16_UNITS } = require('../xlsx/excel-text');
-const { FIELDS, FIELD_BY_KEY, KIND, MODE } = require('./definitions');
+const { FIELDS, FIELD_BY_KEY, FIELD_INDEX, KIND, MODE, MODE_LABELS } = require('./definitions');
 const { inspectCsvColumns, inspectHeaderLayout, isCommaSeparatedText } = require('./header-layout');
 const { compactAccount, validateTemplateSettings } = require('./mappings');
 const { resolveSourceCell } = require('./source-cell');
@@ -26,6 +26,7 @@ const {
 const MAX_PROBLEM_DETAILS = 50;
 const NOTICE_SAMPLE_LIMIT = 5;
 const HEADER_ROW_SAMPLE_LIMIT = 10;
+const MISSING_ACCOUNT_ROW_LIMIT = 20;
 const DASHES = /^[-–—]+$/;
 
 // 按「种类 + 列」汇总提示；同一行的同一件事（同一个单元格被几列用到）只算一行。逐行从上到下调用。
@@ -62,7 +63,11 @@ const AMOUNT_PROBLEM_TEXT = Object.freeze({
 
 function buildAllocationRows({ filePath, template, currencyMappings = [], readGuard }) {
   const knownCurrencies = currencyCodesOf(currencyMappings);
-  const { settings, activeFeatureFilters } = validateTemplateSettings(template, { currencyCodes: knownCurrencies });
+  const { settings, activeFeatureFilters, strategyLookup } = validateTemplateSettings(template, { currencyCodes: knownCurrencies });
+  if (strategyLookup && !strategyLookup.accounts.size) {
+    throw new FileValidationError('FILE_READ', `模板的「${FIELD_BY_KEY.get(strategyLookup.target.field).label}」选择了「${MODE_LABELS.strategy}」，`
+      + '但调拨策略表还没有内容，请先在【模板管理】→【调拨策略表】里填写');
+  }
   const isCsv = path.extname(filePath).toLowerCase() === '.csv';
   // 工作表的全部行（含表头之前的）与表头行号：核对有没有另一段表头、csv 有没有多出来的列。
   let sheetRows = [];
@@ -172,6 +177,16 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     else if (order && order !== (settings.dateFormat === 'MDY' ? 'MDY' : 'DMY')) reversedDateLabels.add(field.label);
   };
 
+  // 策略表里查不到的账户，各带自己的行号，补表时照着填。忽略空格后相同的算同一个，与查表一致。
+  const missingAccounts = new Map();
+  const noteMissingAccount = (account, rowNumber) => {
+    const key = compactAccount(account);
+    if (!missingAccounts.has(key)) missingAccounts.set(key, { account, count: 0, rowNumbers: [] });
+    const missing = missingAccounts.get(key);
+    missing.count += 1;
+    if (missing.rowNumbers.length < MISSING_ACCOUNT_ROW_LIMIT) missing.rowNumbers.push(rowNumber);
+  };
+
   const officeAccountByBill = new Map(template.accountMappings.map((item) => [compactAccount(item.billAccount), item.officeAccount]));
 
   // 这一列里有没有金额：有，单独的「-」就是没有金额的占位；一个都没有，它可能是专门放正负号的列。
@@ -228,19 +243,37 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
           return [mapping.value];
       }
     };
-    return FIELDS.map((field, index) => {
+    const assertWritable = (field, value) => {
+      if (value.length > EXCEL_CELL_TEXT_MAX_UTF16_UNITS || !isWorksheetWritableText(value)) {
+        addProblem(rowNumber, field.label, '文字过长或含有 Excel 存不了的字符');
+      }
+    };
+    const values = FIELDS.map((field, index) => {
       const mapping = settings.mappings[index];
-      if (mapping.mode === MODE.NONE) return '';
+      if (mapping.mode === MODE.NONE || mapping.mode === MODE.STRATEGY) return '';
       const problemsBefore = problemCount;
       const parts = partsOf(mapping, field);
       if (problemCount > problemsBefore) return '';
       const value = resolveFieldValue(field, mapping, parts, rowNumber);
       if (value === '' && field.required && problemCount === problemsBefore) notices.add('blank', field.label, rowNumber);
-      if (value.length > EXCEL_CELL_TEXT_MAX_UTF16_UNITS || !isWorksheetWritableText(value)) {
-        addProblem(rowNumber, field.label, '文字过长或含有 Excel 存不了的字符');
-      }
+      assertWritable(field, value);
       return value;
     });
+    // 用对方账户最终写出的号（账户映射换算之后）查，查到的原样写出，不再换算。
+    if (strategyLookup) {
+      const { source, target, accounts } = strategyLookup;
+      const field = FIELD_BY_KEY.get(target.field);
+      const known = values[FIELD_INDEX.get(source.field)];
+      const account = accounts.get(compactAccount(known)) || '';
+      if (!known) notices.add('blank', field.label, rowNumber);
+      else if (!account) {
+        notices.add('strategy-missing', field.label, rowNumber);
+        noteMissingAccount(known, rowNumber);
+      }
+      assertWritable(field, account);
+      values[FIELD_INDEX.get(target.field)] = account;
+    }
+    return values;
   };
 
   function resolveFieldValue(field, mapping, allParts, rowNumber) {
@@ -374,6 +407,7 @@ function buildAllocationRows({ filePath, template, currencyMappings = [], readGu
     keptRowCount: rows.length,
     problems,
     problemCount,
+    missingAccounts: [...missingAccounts.values()],
     notices: [...notices.list(), ...assumedDates.list().filter((notice) => reversedDateLabels.has(notice.label))],
     unmappedRequiredFields: settings.mappings.filter((mapping) => mapping.mode === MODE.NONE)
       .map((mapping) => FIELD_BY_KEY.get(mapping.field)).filter((field) => field.required).map((field) => field.label),

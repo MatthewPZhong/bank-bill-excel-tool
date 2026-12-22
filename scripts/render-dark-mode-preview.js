@@ -16,6 +16,7 @@ html = html.replace(/<img class="corner-gif"[^>]*>/, '<div class="corner-gif-slo
 const cssFiles = ['styles-gemini.css', 'styles-gemini-extra.css', 'styles-vcc-financial-op.css', 'styles-dark-mode.css', 'styles-dark-mode-settings.css'];
 const css = cssFiles.map((file) => read(`src/${file}`)).join('\n');
 const shared = read('src/shared/dark-mode-schedule.js');
+const tips = read('src/renderer/tips.js');
 const ui = read('src/renderer-dark-mode.js');
 const previewFirstPaint = `(function () {
   let config;
@@ -23,7 +24,7 @@ const previewFirstPaint = `(function () {
   catch (_) { config = DarkModeSchedule.DEFAULT_DARK_MODE_SCHEDULE; }
   DarkModeUI.paint(document, DarkModeSchedule.resolveEffectiveTheme(config, new Date()));
 })();`;
-html = html.replace('</head>', `<script>${shared}</script><script>${ui}</script><script>${previewFirstPaint}</script><style>${css}</style><style>
+html = html.replace('</head>', `<script>${shared}</script><script>${tips}</script><script>${ui}</script><script>${previewFirstPaint}</script><style>${css}</style><style>
   [hidden] { display:none!important; }
   .preview-toast { position:fixed; bottom:70px; left:50%; transform:translateX(-50%); background:var(--panel-strong); border:1px solid var(--line); padding:12px 20px; border-radius:12px; color:var(--text); box-shadow:var(--shadow-md); z-index:2000; font-size:13px; }
   .preview-table-scroll { overflow:auto; max-height:60vh; }

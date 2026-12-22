@@ -89,6 +89,22 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     getWindow().webContents.setZoomFactor(zoom);
     await settle();
   };
+  // 换成 Windows 生产字体（Courier New + 打包的思源黑体，见 src/styles-gemini-extra.css 末尾）：比 macOS 默认字体宽，固定宽度的控件要按它留位置
+  const useWindowsFont = async () => { await js(`document.body.dataset.platform = 'win32'; void 0;`); await settle(); };
+  // 下拉框里放不下的选项；ignore 为允许以省略号截断的选项（由数据决定的长名称）
+  const unfitOptions = async (selector, ignore = []) => js(`(() => {
+    const pen = document.createElement('canvas').getContext('2d'), ignore = ${JSON.stringify(ignore)}, unfit = [];
+    for (const select of document.querySelectorAll(${JSON.stringify(selector)})) {
+      if (!select.getClientRects().length) continue;
+      const style = getComputedStyle(select), room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      pen.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+      for (const option of select.options) {
+        const need = pen.measureText(option.text.trim()).width;
+        if (need > room + 1 && !ignore.includes(option.text.trim())) unfit.push(\`\${select.dataset.role || select.dataset.field || select.dataset.multiField || select.className}：「\${option.text.trim()}」需要 \${Math.ceil(need)}，可用 \${Math.floor(room)}\`);
+      }
+    }
+    return unfit;
+  })()`);
   const inspect = async () => {
     const win = getWindow();
     return { platform: process.platform, versions: { electron: process.versions.electron, chrome: process.versions.chrome },
@@ -106,5 +122,5 @@ module.exports = function createLayoutDriver({ root, temporary, getWindow }) {
     fs.writeFileSync(path.join(directory, `${name}.png`), screenshot.toPNG());
     fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ environment: await inspect(), screenshotPixels: screenshot.getSize(), ...details }, null, 2) + '\n');
   };
-  return { prepare, isolateMouse, click, key, wheel, hover, resize, inspect, evidence, settle };
+  return { prepare, isolateMouse, click, key, wheel, hover, resize, useWindowsFont, unfitOptions, inspect, evidence, settle };
 };

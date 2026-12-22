@@ -22,7 +22,7 @@ const { SUPPORT_ACTION_POLICIES, EXCLUDED_CHANNELS_BY_REASON } = require('../../
 // 会写数据或写文件的动作，与其他任务互斥。
 const SUPPORT_CHANNELS = [
   'template:commit-import', 'template:commit-update', 'template:rename', 'template:delete', 'template:save-mappings',
-  'template:save-feature-filters', 'template:save-account-mappings', 'template-file:commit-import', 'template-file:export',
+  'template:save-feature-filters', 'template:save-account-mappings', 'template:save-strategies', 'template-file:commit-import', 'template-file:export',
   'import:commit', 'export:result', 'data:save-file', 'data:delete-file', 'data:export'
 ].map((name) => `offlineAllocation:${name}`);
 const PLAIN_CHANNELS = [
@@ -118,5 +118,11 @@ test('界面文案用「中台账户号」，不出现网银账单模块的「�
   const sources = ['src/renderer-offline-allocation.js', 'src/renderer/dialogs/offline-allocation.js', 'src/main-process/offline-allocation/service.js',
     'src/backend/offline-allocation/definitions.js', 'src/backend/offline-allocation/mappings.js', 'src/backend/offline-allocation/row-builder.js'];
   for (const source of sources) assert.doesNotMatch(read(source), /清结算/, source);
-  assert.match(read('src/renderer/dialogs/offline-allocation.js'), /<th>网银账单账户号<\/th><th>中台账户号<\/th>/);
+  const dialogs = read('src/renderer/dialogs/offline-allocation.js');
+  assert.match(dialogs, /label: '网银账单账户号' \}, \{ key: 'officeAccount', label: '中台账户号' \}/);
+  // v3.2.34：按钮改名为【导入模板配置】【导出模板配置】，提示里不能还写着旧名字；提到网银账单模块自己的模板文件的除外。
+  assert.doesNotMatch(dialogs, /导[入出]模板文件/);
+  for (const source of sources.filter((item) => item.startsWith('src/main-process') || item.startsWith('src/backend'))) {
+    assert.doesNotMatch(read(source).split('\n').filter((line) => !line.trim().startsWith('//')).join('\n'), /【导[入出]模板文件】/, source);
+  }
 });

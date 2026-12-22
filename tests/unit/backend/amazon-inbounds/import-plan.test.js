@@ -976,10 +976,11 @@ test('加回之前删掉的一笔，同时同一张 Statement 的另一笔原位
   const gone = [goneSame(12, '0002', '100')];
   // 300 拆成 200 加 100，拆出来的一行碰巧与删掉的 12 完全相同。
   assert.deepEqual(bothOrders(current, [same('0001', '200'), same('0003', '100')], gone).refused, [['0003', ['0001']]]);
-  // 按删掉时的号码原样加回来，另一笔的 INR 没变，或另一笔写回的是它以前的内容：照旧。
+  // 另一笔写回的是它以前的金额，同样可能是拆分（backlog B334 第 1 条）。
+  assert.deepEqual(bothOrders(current, [same('0001', '250'), same('0003', '100')], gone, [former(11, 's', inr('250'))]).refused, [['0003', ['0001']]]);
+  // 按删掉时的号码原样加回来，或另一笔的 INR 没变：照旧。
   assert.deepEqual(bothOrders(current, [same('0001', '200'), same('0002', '100')], gone), accepted(['0001', 11], ['0002', 12]));
   assert.deepEqual(bothOrders(current, [same('0001', '300', fixer), same('0003', '100')], gone), accepted(['0001', 11], ['0003', 12]));
-  assert.deepEqual(bothOrders(current, [same('0001', '250'), same('0003', '100')], gone, [former(11, 's', inr('250'))]), accepted(['0001', 11], ['0003', 12]));
 });
 
 // release/v3.2.33 审查第 4 轮（资金红线）：a 曾误改成 b 的内容（30），改回来时 b 由 70 更正为 100。之后删掉 a、把 b 拆成 30 与 70：
@@ -1004,6 +1005,126 @@ test('加回删掉的一笔只有号码与删掉时的内容都相同才算原�
     assert.deepEqual(bothOrders(current, [same('0001', '70'), same('0002', '30')], gone, writings).refused, [['0002', ['0001']]]);
     assert.deepEqual(bothOrders(current, [same('0001', '70'), same('0002', '50')], gone, writings), accepted(['0001', 11], ['0002', 12]));
   }
+});
+
+// backlog B334 第 1 条（release/v3.2.33 审查第 5 轮，资金红线）：同一张 Statement 的两笔，11 由 5600 更正为 8000；12 由 2400 更正为 4000 后
+//   从 0002 删掉。再把 11 拆成 5600 与 2400：一行写回 11 以前的金额，一行与 12 的内容相同，原先照收，2400 挂到 12 的来源上。
+const splitFirst = () => ownedSame(1, '0001', 11, '8000');
+const splitSecondGone = () => [{ ...goneSame(12, '0002', '4000'), payableInr: '2400' }];
+const splitWritings = [former(11, 's', inr('5600')), former(12, 's', inr('2400')), former(12, 's', inr('4000'))];
+
+test('把一笔拆到删掉的另一笔上、另一行写回以前的金额：也算改了 INR，整份拒绝，拆出来的行放在哪个号上都一样', () => {
+  for (const [name, rows, refused] of [
+    ['拆出来的一行在 12 的号上', [same('0001', '5600'), same('0002', '2400')], [['0002', ['0001']]]],
+    ['拆出来的一行在新号上', [same('0001', '5600'), same('0003', '2400')], [['0003', ['0001']]]],
+    ['金额与 12 删掉时的相同、号码不同', [same('0001', '5600'), same('0003', '4000')], [['0003', ['0001']]]],
+    ['两行的号码反过来', [same('0001', '2400'), same('0002', '5600')], [['0001', ['0001']], ['0002', ['0002']]]]
+  ]) assert.deepEqual(bothOrders([splitFirst()], rows, splitSecondGone(), splitWritings).refused, refused, name);
+
+  // 12 是在同一份文件里删掉的，拆出来的一行在新号上。
+  const both = [splitFirst(), ownedSame(2, '0002', 12, '4000')];
+  assert.deepEqual(bothOrders(both, [same('0001', '5600'), same('0003', '2400')], [], splitWritings.slice(0, 2)).refused, [['0003', ['0001']]]);
+  // 两笔都已经删掉，把 11 拆开加回来；两笔都不在关联表里，提示里不说成“现在的”。
+  const gone = [{ ...goneSame(11, '0001', '8000'), payableInr: '5600' }, ...splitSecondGone()];
+  const rows = [same('0001', '5600'), same('0002', '2400')];
+  const writings = [...splitWritings, former(11, 's', inr('8000'))];
+  assert.deepEqual(bothOrders([], rows, gone, writings).refused, [['0001', ['0002']], ['0002', ['0001']]]);
+  assert.match(diffLinkRows([], rows, gone, writings).renumberedLines[0], /又与之前从关联表删掉的 payment_id 20261210-0002 相同，无法确定是哪一笔$/);
+});
+
+test('加回之前删掉的一笔：标识列写回更早的，INR 与删掉时的相同也算改过，同一张 Statement 的另一笔原样加回从严拒绝（分两次导入可以加回）', () => {
+  // 11 原始表里是 s、100，更正成 s、200，再改成 t、200 之后从 0001 删掉；12 一直是 s、300，改过审批人之后从 0002 删掉。
+  const gone = [
+    { ...detached(11, 's', { ...at('0001', 't', inr('200')), runId: 2 }), payableInr: '100' },
+    { ...goneSame(12, '0002', '300', fixer), approvedBy: 'Tester' }
+  ];
+  const writings = [former(11, 's', inr('100')), former(11, 's', inr('200')), former(11, 't', inr('200')), former(12, 's', inr('300')), former(12, 's', inr('300', fixer))];
+  assert.deepEqual(bothOrders([], [same('0001', '200'), same('0002', '300')], gone, writings).refused, [['0002', ['0001']]]);
+  assert.deepEqual(bothOrders([], [same('0001', '200')], gone, writings), accepted(['0001', 11]));
+});
+
+test('删掉的一笔拆成两行、标识列写回更早的，拆出来的一行放到另一笔的号上：金额与删掉时相同也拒绝，不沿用另一笔的来源', () => {
+  // 0001 原来是 s、8000，更正成 s、5600，再改成 t、5600 之后删掉；0002 一直是 y、2400，文件里改成了 s、2400。
+  const gone = [{ ...detached(11, 's', { ...at('0001', 't', inr('5600')), runId: 2 }), payableInr: '8000' }];
+  const current = [owned(2, '0002', 'y', 12, inr('2400'))];
+  const writings = [former(11, 's', inr('8000')), former(11, 's', inr('5600')), former(11, 't', inr('5600')), former(12, 'y', inr('2400'))];
+  assert.deepEqual(bothOrders(current, [at('0001', 's', inr('5600')), at('0002', 's', inr('2400'))], gone, writings).refused, [['0002', ['0001']]]);
+});
+
+test('同一张 Statement 有很多笔改了 INR：提示里列出别的付款，不把这一行自己认的那一笔也列进去', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const indexes = Array.from({ length: 21 }, (_item, index) => index);
+  const before = (index) => String(2000 + index * 100);
+  const after = (index) => String(5000 + index * 100);
+  const current = indexes.slice(1).map((index) => ownedSame(index, number(index), 11 + index, after(index)));
+  const gone = [{ ...goneSame(11, '0001', after(0)), payableInr: before(0) }];
+  const writings = indexes.map((index) => former(11 + index, 's', inr(before(index))));
+  const diff = diffLinkRows(current, indexes.map((index) => same(number(index), before(index))), gone, writings);
+  const line = diff.renumberedLines.find((text) => text.startsWith('payment_id 20261210-0001 '));
+  assert.match(line, /^payment_id 20261210-0001 的 7 个业务列与之前从关联表删掉的行 payment_id 20261210-0001 相同/);
+  const others = line.slice(line.indexOf('又与'));
+  assert.ok(others.includes('20261210-0002') && others.includes('20261210-0021'), others);
+  assert.ok(!others.includes('20261210-0001'), others);
+});
+
+test('没有删掉过付款、另一行与原位那一笔更正前的内容相同：提示写的是现有的那一笔，不说成之前删掉的', () => {
+  // 0001 由 A、30 更正成 A、100；文件里 0001 又改成 70，0002（原来是 B、200）写成了 A、30。
+  const current = [owned(1, '0001', 'a', 11, inr('100')), owned(2, '0002', 'b', 12, inr('200'))];
+  const writings = [former(11, 'a', inr('30')), former(11, 'a', inr('100')), former(12, 'b', inr('200'))];
+  const diff = diffLinkRows(current, [at('0001', 'a', inr('70')), at('0002', 'a', inr('30'))], [], writings);
+  const line = diff.renumberedLines.find((text) => text.startsWith('payment_id 20261210-0002 '));
+  assert.match(line, /又与 payment_id 20261210-0001 现在的相同，无法确定是哪一笔$/);
+  assert.doesNotMatch(diff.renumberedLines.join('\n'), /之前从关联表删掉/);
+});
+
+test('同一张 Statement 的上万笔都删掉后按更正前的金额整批加回：提示不随笔数成平方变慢', () => {
+  const number = (index) => String(index + 1).padStart(4, '0');
+  const build = (count) => {
+    const dateOf = (index) => (index < 8000 ? LINK_DATE : '20261211');
+    const indexes = Array.from({ length: count }, (_item, index) => index);
+    const row = (index, amount) => link(number(index % 8000), { statementNumber: 'ST-s', batchDate: dateOf(index), ...inr(String(amount)) });
+    const gone = indexes.map((index) => ({ ...detached(index + 1, 's', { ...row(index, 100000 + index), runId: 2 }), payableInr: String(1000 + index) }));
+    const writings = indexes.flatMap((index) => [former(index + 1, 's', inr(String(1000 + index))), former(index + 1, 's', inr(String(100000 + index)))]);
+    return [indexes.map((index) => row(index, 1000 + index)), gone, writings];
+  };
+  const elapsed = (count) => {
+    const [incoming, gone, writings] = build(count);
+    const started = process.hrtime.bigint();
+    const diff = diffLinkRows([], incoming, gone, writings);
+    const milliseconds = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.equal(diff.renumbered.length, count);
+    assert.ok(diff.renumbered.every((item) => item.lost === diff.renumbered[0].lost));
+    assert.match(diff.renumberedLines[0], new RegExp(`等 ${count - 1} 个 相同，无法确定是哪一笔$`));
+    assert.ok(!diff.renumberedLines[0].slice(diff.renumberedLines[0].indexOf('又与')).includes(`${LINK_DATE}-0001`));
+    return milliseconds;
+  };
+  elapsed(2000);
+  const [small, large] = [elapsed(4000), elapsed(16000)];
+  assert.ok(large < Math.max(small, 20) * 12, `4000 笔 ${small.toFixed(0)} ms，16000 笔 ${large.toFixed(0)} ms`);
+});
+
+test('同一张 Statement 的正常操作照收：只写回以前的金额、原样加回删掉的一笔、只更正金额、只改序号', () => {
+  const [first, second] = [splitFirst(), ownedSame(2, '0002', 12, '4000')];
+  const gone = splitSecondGone();
+  const now = splitWritings.slice(0, 2);
+  // 12 已经删掉。
+  assert.deepEqual(bothOrders([first], [same('0001', '5600')], gone, splitWritings), accepted(['0001', 11]));
+  assert.deepEqual(bothOrders([first], [same('0005', '5600')], gone, splitWritings), accepted(['0005', 11]));
+  assert.deepEqual(bothOrders([first], [same('0001', '8000'), same('0002', '4000')], gone, splitWritings), accepted(['0002', 12]));
+  assert.deepEqual(bothOrders([first], [same('0001', '5600'), same('0002', '4000')], gone, splitWritings), accepted(['0001', 11], ['0002', 12]));
+  // 11 的金额没变（没改，或只改了审批人）：按 12 原始表里的内容加回来，还是 12。
+  for (const overrides of [{}, fixer]) {
+    const restored = bothOrders([first], [same('0001', '8000', overrides), same('0002', '2400')], gone, splitWritings);
+    assert.deepEqual([restored.refused, restored.rawRows.filter(([batchNo]) => batchNo === '0002')], [[], [['0002', 12]]]);
+  }
+  // 两笔都在：都在原位写回以前的金额，都在原位更正成没见过的金额，一笔写回、另一笔只改序号，两笔都只改序号。
+  assert.deepEqual(bothOrders([first, second], [same('0001', '5600'), same('0002', '2400')], [], now), accepted(['0001', 11], ['0002', 12]));
+  assert.deepEqual(bothOrders([first, second], [same('0001', '5700'), same('0002', '2300')], [], now), accepted(['0001', 11], ['0002', 12]));
+  assert.deepEqual(bothOrders([first, second], [same('0001', '5600'), same('0003', '4000')], [], now), accepted(['0001', 11], ['0003', 12]));
+  assert.deepEqual(bothOrders([first, second], [same('0002', '8000'), same('0001', '4000')], [], now), accepted(['0001', 12], ['0002', 11]));
+  // 不是同一张 Statement 的不受影响。
+  const other = [detached(13, 'b', { ...at('0002', 'b', inr('4000')), runId: 2 })];
+  assert.deepEqual(bothOrders([first], [same('0001', '5600'), at('0002', 'b')], other, splitWritings), accepted(['0001', 11], ['0002', 13]));
 });
 
 test('同一张 Statement 金额也相同的两笔：原位改了审批人、碰巧与另一笔一样时，原位那一行保留自己的来源', () => {

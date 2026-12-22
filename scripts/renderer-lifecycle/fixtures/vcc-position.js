@@ -6,12 +6,12 @@ module.exports = async ({ js, load, reset, assert, test }) => {
       <section id="fixtureVccPanel"><button id="vccFinancialOpImportBtn"></button><button id="vccFinancialOpRunBtn"></button>
       <button id="vccFinancialOpExportBtn"></button><button id="vccFinancialOpDataManagerBtn"></button>
       <div id="vccFinancialOpStatusBox"><span class="status-box-text"></span></div>
-      </section><section id="fixturePositionPanel"><select id="positionReconciliationFunctionSelect"><option value="position-fund-nature-check">性质</option></select>
+      </section><section id="fixturePositionPanel"><select id="positionReconciliationFunctionSelect"><option value="position-order-writeoff">销账</option></select>
       <button id="positionReconciliationRunBtn"></button><button id="positionReconciliationTableManagerBtn"></button>
       <button id="positionReconciliationLinkedTableManagerBtn"></button><button id="positionReconciliationConfigBtn"></button>
       <button id="positionReconciliationExportBtn"></button><div id="positionReconciliationStatusBox"><span class="status-box-text"></span></div></section>`);
     await js(`window.fixture = {
-      counts: { months: 0, imports: 0, archived: 0 },
+      counts: { months: 0, imports: 0, archived: 0, position: 0 },
       deferred() { let resolve, reject; const promise = new Promise((yes, no) => {resolve=yes; reject=no;}); return {promise, resolve, reject}; },
       node() { const overlay=document.createElement('div'); overlay.className='modal-overlay'; overlay.innerHTML='<section class="modal-card"><button>替代页</button></section>'; return overlay; },
       tick: () => new Promise(resolve => setTimeout(resolve, 0)),
@@ -31,8 +31,9 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     await js(`fixture.dialogs = window.__createTestRendererDialogs({ state:{}, elements:{ modalRoot:document.getElementById('modalRoot') },
       desktopApi:window.desktopApi, modalBridge:window.__rendererModalBridge });
       fixture.ui=window.__positionReconciliation.createPositionReconciliationUI({panel:document.getElementById("fixturePositionPanel"),
-        modalHost:window.__rendererModalHost,modalBridge:window.__rendererModalBridge,
-        createAlertDialog:fixture.dialogs.createAlertDialog}); void 0;`);
+        api:{getState:async()=>{fixture.counts.position++;return {status:'success',busy:null,stage:'missing-inputs',selection:null,channels:[],period:null,run:null,latestBatch:null,
+          inputs:[{kind:'statement',label:'平盘交易对账单',imported:false}]};}},
+        modalHost:window.__rendererModalHost}); void 0;`);
     await load('src/shared/vcc-review-projection.js');
     await load('src/shared/vcc-financial-op-difference.js');
     await load('src/renderer-vcc-financial-op.js');
@@ -127,36 +128,10 @@ module.exports = async ({ js, load, reset, assert, test }) => {
     assert.deepEqual(result, { owner: 'another-domain', count: 1, errors: [] });
   });
 
-  await test('Position 占位按钮只弹后续开放提示，重复 enter 不累积监听，离开时关闭提示', async () => {
+  await test('Position 与 VCC 工厂构造不读 Main，dispose 后按钮无效', async () => {
     await setup();
     const result = await js(`(async()=>{
-      const root=document.getElementById('modalRoot');
-      const entered=fixture.ui.enter().status;fixture.ui.enter();
-      const labels=[];
-      for (const id of ['positionReconciliationRunBtn','positionReconciliationTableManagerBtn','positionReconciliationLinkedTableManagerBtn','positionReconciliationConfigBtn','positionReconciliationExportBtn']) {
-        document.getElementById(id).click();await fixture.tick();
-        labels.push({count:root.children.length,text:root.textContent.replace(/\\s+/g,'')});
-        window.__rendererModalHost.getTop().close();await fixture.tick();
-      }
-      document.getElementById('positionReconciliationRunBtn').click();await fixture.tick();
-      const owner=window.__rendererModalHost.getTop().owner;const open=root.children.length;
-      const left=fixture.ui.leave().status;await fixture.tick();const afterLeave=root.children.length;
-      document.getElementById('positionReconciliationRunBtn').click();await fixture.tick();
-      return {entered,labels,owner,open,left,afterLeave,inactive:root.children.length,status:document.getElementById('positionReconciliationStatusBox').textContent,errors:window.__testErrors};
-    })()`);
-    assert.equal(result.entered,'ready');
-    assert.deepEqual(result.labels.map(item=>item.count),[1,1,1,1,1]);
-    for (const [index,name] of ['开始运行','导入文件','导出文件','配置/数据管理','结果确认'].entries()) {
-      assert.ok(result.labels[index].text.includes(`「${name}」功能将在后续版本开放，敬请期待。`),result.labels[index].text);
-    }
-    assert.deepEqual({owner:result.owner,open:result.open,left:result.left,afterLeave:result.afterLeave,inactive:result.inactive,status:result.status,errors:result.errors},
-      {owner:'position-reconciliation-process',open:1,left:'left',afterLeave:0,inactive:0,status:'',errors:[]});
-  });
-
-  await test('Position 占位与 VCC 工厂构造不读 Main，重复 enter 不累积按钮监听，dispose 后按钮无效', async () => {
-    await setup();
-    const result = await js(`(async()=>{
-      const initial=fixture.beforeEnter.archived;
+      const initial=fixture.beforeEnter.archived+fixture.beforeEnter.position;
       await fixture.ui.enter();await fixture.vcc.enter();
       fixture.ui.dispose();fixture.vcc.dispose();
       const before=JSON.stringify(fixture.counts);

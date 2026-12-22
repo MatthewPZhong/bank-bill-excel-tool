@@ -13,7 +13,7 @@
 | 资金对账 | [controllers/bank-statement.js](controllers/bank-statement.js)：银行/网关模式、进度、批量导入摘要及结果展示 |
 | 对账单修复 | [controllers/recon-id-fix.js](controllers/recon-id-fix.js)：场景选择、类别、结果与导出反馈 |
 | 前置资金 / 重复入金 / VCC 业务计算 | [pre-fund](controllers/pre-fund.js)、[duplicate-inbound](controllers/duplicate-inbound.js)、[vcc-op-calc](controllers/vcc-op-calc.js)：各自会话摘要、月份、busy 与领域命令 |
-| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；v3.2.26 起 Position 只剩主面板占位（按钮提示后续开放），不调用后端、没有弹窗 |
+| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；Position 自 v3.2.34 起承载「平盘订单销账处理」：工厂只用传入的 `positionRecon` api，主面板五个入口，弹窗有导入文件、选择渠道分工、对账账期设置、结果确认、配置/数据管理（标题旁两个页签），特征值与自定义规则在弹窗内就地编辑；功能下拉其余三项只提示后续开放 |
 | Amazon Inbounds单管理 | [renderer-amazon-inbounds.js](../renderer-amazon-inbounds.js)：主面板四个按钮、两步汇率弹窗与数据管理三栏，接入同一 host 与 enter/leave/dispose |
 | 线下调拨单制作 | [renderer-offline-allocation.js](../renderer-offline-allocation.js)：主面板、导入确认与数据管理两栏；模板管理、映射、账户映射弹窗在 [dialogs/offline-allocation.js](dialogs/offline-allocation.js)，复用网银映射弹窗的四个子弹窗，函数由 `renderer.js` 逐个注入 |
 
@@ -29,7 +29,15 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 
 ## 提示框
 
-弹窗与设置页里成段的提示统一用 [styles-gemini-extra.css](../styles-gemini-extra.css) 末尾的「公用提示框」：`.notice-box` 默认浅蓝（说明），`data-tone="warning"` 浅黄（需留意），`error` / `success` 同形状换色，`is-inline` 为与开关同一行的紧凑版。间距由使用处自己写，不再单独写边框、底色或文字颜色；深色模式随语义变量切换。
+只解释「这一项是什么、怎么用」的说明收进标签或标题旁的 Tips（见「弹窗入口与权限」），不占页面；确认前必须看到的后果、资金与余额核对、随状态变化的内容、错误与空列表仍直接显示。
+
+弹窗与设置页里直接显示的成段提示统一用 [styles-gemini-extra.css](../styles-gemini-extra.css) 末尾的「公用提示框」：`.notice-box` 默认浅蓝（说明），`data-tone="warning"` 浅黄（需留意），`error` / `success` 同形状换色，`is-inline` 为与开关同一行的紧凑版。间距由使用处自己写，不再单独写边框、底色或文字颜色；深色模式随语义变量切换。
+
+## 公用表单控件
+
+单选下拉框与单行文本框的外观只写在 [styles-gemini.css](../styles-gemini.css) 的「公用表单控件」：36px 高、全圆角、14px 字，聚焦、禁用、失效（`is-stale`）各一套，以设置 → 余额管理「渠道」为准。弹窗里的下拉框直接用 `<select>`；文本框用 `.mapping-text-input`、`.scenario-config-input` 等已有类，没有合适的用 `.form-text-input`。各弹窗与模块只写宽度和排版，不再写高度、圆角、边线、底色或箭头。固定宽度要放得下最长的选项：下拉框左右内边距与边线共占 52px。例外：主面板下拉框（`.main-panel-select-control`，48px 高）、多行文本框、下拉面板里的搜索框。例外的下拉框与多选下拉按钮（`.new-account-currency-dropdown-btn`），箭头位置仍与公用外观一致：12px 占位、距右边 12px、垂直居中。
+
+给下拉框定宽度时，要放得下最长的固定选项：左右共占 52px，另按 Windows 字体（Courier New，14px 字每个英文字符约 8.4px、汉字 14px）留文字宽度，只在 Mac 上看会偏窄。界面夹具里用 `layout.useWindowsFont()` 切换字体、`layout.unfitOptions(选择器)` 列出放不下的选项。
 
 ## 弹窗入口与权限
 
@@ -47,6 +55,7 @@ Statement 没有既有的公开 `sessionStatus` IPC。本次保留本窗口已�
 - [dialogs/template-files.js](dialogs/template-files.js) 是设置「模板文件」页，由 `renderer.js` 以窄 API `templateResources` 装配，经 `ui.mountTemplateFiles` 挂入设置弹窗；自持列表/详情/变更记录读取代次，按 Main 返回的 capabilities 启用操作。导入与确认子层压在设置句柄上，提交中拒绝关闭，关闭时放弃未提交的暂存。
 - [dialogs/toolbox.js](dialogs/toolbox.js) 持有本次 splitReadToken/来源/草稿，选择层只拥有控件。单项/行数/多文件转换保留父会话；同步冻结 payload 并锁定提交后只发送一次原 splitExport。取消不导出、不添加 Main 清理 IPC。v3.2.29 起字段页关闭、保存取消或导出失败后，工厂保留来源、token 与已填选择（独立副本，关闭工具箱后仍在）：再次点【导入文件】先询问【继续拆分】/【重新选择文件】/【取消】，继续时经 splitRead 的 `scanKind:'resume'` 由 Main 核对 token 与源文件后恢复选择；导出成功、选定新文件或源文件已变化时清除。
 - [dialogs/configuration.js](dialogs/configuration.js) 拥有模板、映射、大账号、余额及迁移草稿。数据读取校验视图及请求代次；写入期间沿用对应 busy/确认语义；旧窗口不能接管新窗口。
+- 标签、表头、标题旁的悬停说明统一用 Tips 图案，不用 ⓘ、?、! 等符号，公共实现是 [tips.js](tips.js)（`window.__rendererTips`，不读业务状态，各弹窗直接取用）：标题旁用 `titleTipsHtml(text)`（原位气泡）；标签、表头旁用 `labelTipsHtml(text)`，并在该弹窗调用一次 `bindFloatingTips({ overlay, root, scroller })`，弹窗关闭时执行返回的 `hide`。标签本身是 flex 容器时，把文字与图案包在同一个 `span` 里。版式与说明用 `scripts/renderer-lifecycle/tips-check.js` 在各模块夹具里核对。
 - 功能收纳的 `onCommit` 保存并接纳 Main 返回的启用列表；同步 busy 阻止导航，原 handle 正常提交关闭后才执行 `onCommitted` 导航。强制销毁不取消已提交写，也不授予旧窗新的导航权限。账单拆分配置的行编辑、单行删除、份数、合并组、金额元数据及规则子层共享父会话提交锁与关闭资格；写入开始使旧删除预检失效。预检失败不删除，原窗口关闭或行重绘后的迟到预检不能续发删除；已提交的配套写继续结算，旧视图不能接管新窗口。父映射窗口每次打开拆分子层前重读配置，父会话、请求和父写代次均有效才挂载，失败不使用旧缓存。按钮返回在异步onClose期间保持原拆分子层并锁定关闭；onClose可选资格上下文只允许原层仍有效的回调更新父缓存，随后精确结束原拆分子层。
 - 拆分金额规则与元数据各自提交；`saveAmountConfiguration`在同一父会话提交锁内处理signed／byField清规则链。失败时重读已保存的金额配置，保留原失败提示及未提交的行草稿；不把failed／reject当回滚，不自动重试业务写。重读失败仅接纳已明确成功阶段，暂停本窗口配置写入并提示关闭重开；关闭仍可用。恢复读取和结算均受原handle资格约束。v3.2.19 费用账单配置（费用行标记、特殊取值、公式子层）经`saveFeeConfiguration`走同一父会话提交锁与同样的失败重读／暂停规则，只接纳费用标记与特殊取值／公式。「根据字段值过滤账单」的【过滤规则设置】与「原始账单预处理 → 过滤账单」的【规则设置】共用规则子层（`createRowFilterRulesDialog`），均不写库，【保存】校验后把规则暂存在父映射窗口，随父窗口【保存】提交；父窗口【返回】放弃暂存。映射字段「逻辑取值」的【设置】子层（`createLogicValueDialog`）同样只把有序候补字段暂存在映射行上，随父窗口【保存】提交。「重复账单过滤」发现重复时的提醒（`createDuplicateRowsReviewDialog`）由主面板控制器或大账号选择窗口打开：【确认】用原导入通道（`files.importFile` / `files.completeBigAccountSelection` 带 `duplicateReviewContextId`）续跑，【确认】提交中经 `createDialogWriteScope` 锁定关闭、导航与替换，结果只由仍在顶层的原窗口续接；【取消】/ × 经 `files.cancelBigAccountSelection` 清除待确认状态，不改状态框、不调用 `applyStatementResult`（上一批的导出与补录入口保持可用）；被导航或根弹窗替换关闭时经 `onDispose` 同样清除，【确认】已提交后不清除。控制器在离页期间收到等待确认时另存此前反馈并保留补录入口，继续时恢复。
 - [dialogs/scenarios.js](dialogs/scenarios.js) 拥有场景草稿、筛选与渠道选项。临时确认用子层，返回保持父草稿；视图订阅在自己的 scope 中释放。

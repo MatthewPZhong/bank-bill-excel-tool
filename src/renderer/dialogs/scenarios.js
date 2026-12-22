@@ -54,6 +54,13 @@
     const parsePaymentBigAccounts = window.__paymentBigAccounts
       && window.__paymentBigAccounts.parsePaymentBigAccounts;
 
+    // 场景配置各行标签右侧的 Tips：正文可滚动，说明一律用浮动气泡（各弹窗自行 bindFloatingTips）
+    const { titleTipsHtml, labelTipsHtml } = window.__rendererTips;
+    function bindFloatingTips(options) {
+      registerModal(options.overlay, { onDispose: window.__rendererTips.bindFloatingTips(options).hide });
+    }
+    const PRIORITY_TIPS = '3 = 最高，0 = 最低';
+
     // 条件操作枚举（C1 行 3 + C2 行 3 共用）
     const SCENARIO_CONDITION_OPS = ['等于', '不等于', '包含', '不包含', '空值', '非空值', '开头为'];
     const C2_RECON_OPS = ['等于', '包含'];
@@ -979,7 +986,7 @@
             <label class="select-label channel-filter-label" style="white-space: nowrap;">银行渠道</label>
             <!-- 2026-05-27 fix1-N5-UI-3：单选下拉视觉同主面板"模式"下拉（.select-shell + .template-select.small） -->
             <div class="select-shell channel-filter-shell" style="flex: 0 0 auto;">
-              <select id="scenario-channel-filter" class="template-select small" data-role="channel-filter" data-channel-id="1" style="min-width: 160px;"></select>
+              <select id="scenario-channel-filter" class="template-select" data-role="channel-filter" data-channel-id="1" style="min-width: 160px;"></select>
             </div>
             <button class="secondary-btn small" type="button" data-action="manage-channels">管理</button>
             <!-- v3.2.22：移除 v2.1.15 W3 的「网关对账单修复 [管理]」入口；网关修复场景改在对账单修复模块的【场景管理】维护。 -->
@@ -2050,14 +2057,6 @@
       return String(max + BigInt(1));
     }
 
-    // 标题右侧「Tips」悬停说明（同 configuration.js titleTipsHtml）。
-    function refundFeatureTitleTipsHtml(text) {
-      return '<span class="title-tips">'
-        + '<svg class="title-tips-mark" viewBox="0 0 40 20" aria-hidden="true" focusable="false">'
-        + '<text x="20" y="15.5" text-anchor="middle" textLength="36" lengthAdjust="spacingAndGlyphs">Tips</text></svg>'
-        + `<span class="title-tips-bubble" role="tooltip">${escapeHtml(text)}</span></span>`;
-    }
-
     // 子弹窗写库的生命周期（同 configuration.js createDialogWriteScope）：一次只提交一次，写入期间锁定控件、不能关闭。
     function createRefundFeatureWriteScope(overlay, dialog) {
       let busy = false;
@@ -2136,7 +2135,7 @@
         .join('');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">匹配特征值管理${refundFeatureTitleTipsHtml('每个特征值是一套取值规则：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时该银行行不参与特征值匹配。特征值在【匹配规则】中选用；保存与删除立即生效。')}</div>
+          <div class="dialog-title">匹配特征值管理${titleTipsHtml('每个特征值是一套取值规则：按分隔符把筛选字段拆成多段，取第一个满足条件的片段；或选「取筛选字段的部分值作为特征值」，从左往右数第 N 位开始取到末尾。取不到时该银行行不参与特征值匹配。特征值在【匹配规则】中选用；保存与删除立即生效。')}</div>
           <div class="feature-filter-toolbar">
             <button class="secondary-btn small" type="button" data-action="add">新增</button>
             <label class="feature-filter-toolbar-label" for="refund-fv-pick">特征值</label>
@@ -2525,7 +2524,7 @@
       const featureOptions = option('', '') + featureValues.map((item) => option(refundFeatureText(item.id), refundFeatureText(item.name))).join('');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div class="dialog-title">特征值匹配规则${refundFeatureTitleTipsHtml('Ach Return 银行行按所选特征值取值；退款单「银行打款流水号」与入金银行对账单的 ReconciliationId 或 ChannelOrderNo 相同时，取该入金行的所选字段与特征值比较，满足即按「精准命中」回填（只在大账号、币种、金额相同的分组内）。保存立即生效。')}</div>
+          <div class="dialog-title">特征值匹配规则${titleTipsHtml('Ach Return 银行行按所选特征值取值；退款单「银行打款流水号」与入金银行对账单的 ReconciliationId 或 ChannelOrderNo 相同时，取该入金行的所选字段与特征值比较，满足即按「精准命中」回填（只在大账号、币种、金额相同的分组内）。保存立即生效。')}</div>
           <button class="icon-close" type="button">×</button>
         </div>
         <div class="dialog-body refund-fv-rule-body">
@@ -2667,7 +2666,7 @@
               </div>
             </div>
             <div class="builtin-fixed-priority-group">
-              <span class="builtin-fixed-channel-label">优先级 <span class="scenario-config-tooltip" title="3 = 最高，0 = 最低">ⓘ</span></span>
+              <span class="builtin-fixed-channel-label">优先级${labelTipsHtml(PRIORITY_TIPS)}</span>
               <input class="scenario-config-input scenario-config-input-narrow builtin-fixed-priority-input" type="number" min="0" max="3" data-field="priority" value="0">
             </div>
           </div><!-- /builtin-fixed-date-priority-row -->
@@ -2749,6 +2748,8 @@
           <button class="secondary-btn small" type="button" data-action="back">返回</button>
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.builtin-fixed-channel-body') });
 
       const dropdownButton = dialog.querySelector('.builtin-fixed-channel-dropdown-btn');
       const managerTitle = dialog.querySelector('[data-role="manager-title"]');
@@ -3265,7 +3266,7 @@
           <div class="copy-scenario-row">
             ${isReconIdFix
               ? '<span class="copy-scenario-field-label">场景</span>'
-              : '<span class="copy-scenario-field-label-sm">银行渠道</span><div class="select-shell copy-scenario-channel-shell"><select class="template-select small" data-role="channel-select"></select></div>'}
+              : '<span class="copy-scenario-field-label-sm">银行渠道</span><div class="select-shell copy-scenario-channel-shell"><select class="template-select" data-role="channel-select"></select></div>'}
             <div class="select-shell copy-scenario-scenario-shell"><select class="template-select" data-role="scenario-select"><option value=""></option></select></div>
           </div>
         </div>
@@ -3903,11 +3904,11 @@
             <input class="scenario-config-input" type="text" data-field="name" ${isReadonly ? 'disabled' : ''} value="${escapeHtml(draft.name || '')}" placeholder="非空 + 全局唯一">
           </div>
           <div class="scenario-config-row">
-            <span class="scenario-config-label">优先级 <span class="scenario-config-tooltip" title="3 = 最高，0 = 最低">ⓘ</span></span>
+            <span class="scenario-config-label">优先级${labelTipsHtml(PRIORITY_TIPS)}</span>
             <input class="scenario-config-input scenario-config-input-narrow" type="number" min="0" max="3" data-field="priority" ${isReadonly ? 'disabled' : ''} value="${draft.priority ?? 0}">
           </div>
           <div class="scenario-config-row scenario-config-row-multi">
-            <span class="scenario-config-label">条件 <span class="scenario-config-tooltip" title="同时满足全部条件才进入提取（AND）">ⓘ</span></span>
+            <span class="scenario-config-label">条件${labelTipsHtml('同时满足全部条件才进入提取（AND）')}</span>
             <div class="scenario-config-multi-wrap">
               <div class="scenario-config-multi-rows" data-multi="c3-conditions"></div>
               ${isReadonly ? '' : '<button class="text-action small" type="button" data-action="add-c3-condition">+ 新增条件</button>'}
@@ -3943,11 +3944,8 @@
           <div class="scenario-config-row scenario-config-row-extrafee">
             <label class="scenario-config-extrafee-check">
               <input type="checkbox" data-field="extrafee-enabled" ${config.extraFee.enabled ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}>
-              网关对账单金额与银行对账单不一致
+              <span>网关对账单金额与银行对账单不一致${labelTipsHtml('输入框的差额用于网关账单与银行对账单的金额比对')}</span>
             </label>
-            <span class="scenario-config-extrafee-hint" style="${config.extraFee.enabled ? '' : 'display:none;'}">
-              输入框的差额用于网关账单与银行对账单的金额比对
-            </span>
           </div>
           <div class="scenario-config-row scenario-config-row-extrafee-formula-row" style="${config.extraFee.enabled ? '' : 'display:none;'}">
             <span class="scenario-config-extrafee-formula">
@@ -3962,6 +3960,8 @@
           ${buildScenarioActionsHtml(mode)}
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       const reconRowsContainer = dialog.querySelector('[data-multi="reconFields"]');
       const c3CondContainer = dialog.querySelector('[data-multi="c3-conditions"]');
@@ -4126,10 +4126,8 @@
       // v2.1.12 需求5：extra fee 勾选框 + 金额输入（参照 assign-custom-value 显隐套路）
       dialog.querySelector('input[data-field="extrafee-enabled"]')?.addEventListener('change', (e) => {
         config.extraFee.enabled = e.target.checked;
-        // v2.1.13 UI 微调：勾选联动右侧说明文本 + 下移的公式行（含输入框）
-        const hint = dialog.querySelector('.scenario-config-extrafee-hint');
+        // v2.1.13 UI 微调：勾选联动下移的公式行（含输入框）
         const formulaRow = dialog.querySelector('.scenario-config-row-extrafee-formula-row');
-        if (hint) hint.style.display = e.target.checked ? '' : 'none';
         if (formulaRow) formulaRow.style.display = e.target.checked ? '' : 'none';
         // 取消勾选不清空 amount（保留用户输入，下次勾选还在）；校验时 enabled=false 不校验 amount
       });
@@ -4262,7 +4260,7 @@
             <input class="scenario-config-input" type="text" data-field="name" ${isReadonly ? 'disabled' : ''} value="${escapeHtml(draft.name || '')}" placeholder="非空 + 全局唯一">
           </div>
           <div class="scenario-config-row">
-            <span class="scenario-config-label">优先级 <span class="scenario-config-tooltip" title="3 = 最高，0 = 最低">ⓘ</span></span>
+            <span class="scenario-config-label">优先级${labelTipsHtml(PRIORITY_TIPS)}</span>
             <input class="scenario-config-input scenario-config-input-narrow" type="number" min="0" max="3" data-field="priority" ${isReadonly ? 'disabled' : ''} value="${draft.priority ?? 0}">
           </div>
           <!-- v2.1.7 round 4 B1（spec §10.2.2 Layout-1 用户拍板）：
@@ -4271,10 +4269,9 @@
           <div class="scenario-config-row scenario-config-row-multi">
             <div class="scenario-config-label-stack">
               <!-- v2.1.7 round 5 B1（spec §11.2.3 方案 B 单 tooltip 整合）：
-                   去掉 radio 括号文本 '（同时满足）/（满足任一）'；提示合到 '条件' label tooltip 多行
-                   &#10; 是 HTML 实体换行（macOS / Windows / Linux native tooltip 都兼容）
+                   去掉 radio 括号文本 '（同时满足）/（满足任一）'；提示合到 '条件' label 的 Tips，分三行显示
                    资金红线护栏 R5 三层不动；B1 round 4 Layout-1 字体/布局不动 -->
-              <span class="scenario-config-label">条件 <span class="scenario-config-tooltip" title="按下方选择的聚合逻辑：&#10;AND — 同时满足所有条件才命中&#10;OR — 满足任一条件即命中">ⓘ</span></span>
+              <span class="scenario-config-label">条件${labelTipsHtml('按下方选择的聚合逻辑：\nAND — 同时满足所有条件才命中\nOR — 满足任一条件即命中')}</span>
               <div class="scenario-config-logic-inline">
                 <label class="scenario-config-logic-option">
                   <input type="radio" name="conditionsLogic" value="AND" ${checkedLogic === 'AND' ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}>
@@ -4328,6 +4325,8 @@
           ${buildScenarioActionsHtml(mode)}
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       const condContainer = dialog.querySelector('[data-multi="conditions"]');
 
@@ -4653,11 +4652,11 @@
             <input class="scenario-config-input" type="text" data-field="name" ${isReadonly ? 'disabled' : ''} value="${escapeHtml(draft.name || '')}" placeholder="非空 + 全局唯一">
           </div>
           <div class="scenario-config-row">
-            <span class="scenario-config-label">优先级 <span class="scenario-config-tooltip" title="3 = 最高，0 = 最低">ⓘ</span></span>
+            <span class="scenario-config-label">优先级${labelTipsHtml(PRIORITY_TIPS)}</span>
             <input class="scenario-config-input scenario-config-input-narrow" type="number" min="0" max="3" data-field="priority" ${isReadonly ? 'disabled' : ''} value="${draft.priority ?? 0}">
           </div>
           <div class="scenario-config-row scenario-config-row-multi">
-            <span class="scenario-config-label">账单类型 <span class="scenario-config-tooltip" title="每行 = 一种独立账单类型">ⓘ</span></span>
+            <span class="scenario-config-label">账单类型${labelTipsHtml('每行 = 一种独立账单类型')}</span>
             <div class="scenario-config-multi-wrap">
               <div class="scenario-config-multi-rows" data-multi="billTypes"></div>
               ${isReadonly ? '' : '<button class="text-action small" type="button" data-action="add-bill-type">+ 新增账单类型</button>'}
@@ -4679,6 +4678,8 @@
           ${buildScenarioActionsHtml(mode)}
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       const billTypeContainer = dialog.querySelector('[data-multi="billTypes"]');
       const reconContainer = dialog.querySelector('[data-multi="reconFields"]');
@@ -5157,14 +5158,13 @@
           </div>
           <div class="scenario-config-row scenario-config-row-mutex">
             <span class="scenario-config-label" style="white-space:nowrap;">
-              BillDate 日期范围
-              <span class="scenario-config-tooltip" title="默认 BillDate 容错范围 ±1 天（先严格匹配，再 ±1 天容错）。勾选后可调整容错窗口为 ±N 天（N=1-999），用于跨日扎单场景。严格匹配阶段不受影响。">ⓘ</span>
+              BillDate 日期范围${labelTipsHtml('默认 BillDate 容错范围 ±1 天（先严格匹配，再 ±1 天容错）。勾选后可调整容错窗口为 ±N 天（N=1-999），用于跨日扎单场景。严格匹配阶段不受影响。')}
             </span>
             <div class="scenario-config-c4-checkboxes">
               <label class="scenario-config-c4-checkbox-item" style="white-space:nowrap;">
                 <input type="checkbox" data-c4-bill-date-range-enabled ${config.billDateRange.enabled ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}>
                 <span>BillDate ±</span>
-                <input type="number" data-c4-bill-date-range-days min="1" max="999" value="${Number(config.billDateRange.days) > 0 ? Number(config.billDateRange.days) : 3}" ${(!config.billDateRange.enabled || isReadonly) ? 'disabled' : ''} style="width: 3em; margin: 0 4px;">
+                <input class="form-text-input" type="number" data-c4-bill-date-range-days min="1" max="999" value="${Number(config.billDateRange.days) > 0 ? Number(config.billDateRange.days) : 3}" ${(!config.billDateRange.enabled || isReadonly) ? 'disabled' : ''} style="width: 72px; margin: 0 4px;">
                 <span>Days</span>
               </label>
             </div>
@@ -5186,18 +5186,18 @@
           <div class="scenario-config-row scenario-config-row-mutex"${isGatewayMode ? ' style="display:block;"' : ''}>
             ${isGatewayMode ? `
             <div style="display:flex; align-items:center; gap:12px; margin-bottom:8px;">
-              <span class="scenario-config-label" style="width:auto; white-space:nowrap; margin:0;">修复订单ID取值 <span class="scenario-config-tooltip" title="指定修复订单 ID 取值：取自网关 ReconID / 取自渠道 ReconID / 自取值（自定义来源 + 拼接&quot;加上&quot;输入框文本）。">ⓘ</span></span>
+              <span class="scenario-config-label" style="width:auto; white-space:nowrap; margin:0;">修复订单ID取值${labelTipsHtml('指定修复订单 ID 取值：取自网关 ReconID / 取自渠道 ReconID / 自取值（自定义来源 + 拼接"加上"输入框文本）。')}</span>
               <label class="scenario-config-c4-checkbox-item" style="white-space:nowrap;"><input type="checkbox" data-c4-id-enabled ${config.output.idEnabled ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}><span>启用该功能</span></label>
             </div>
             ` : `
-            <span class="scenario-config-label">修复结果输出 <span class="scenario-config-tooltip" title="指定修复结果写到哪一侧：主边修复 / 从边修复 / 主从都修复。选&quot;主从都修复&quot;会展开取值来源选项，决定共同 ReconID 从哪一侧取。">ⓘ</span></span>
+            <span class="scenario-config-label">修复结果输出${labelTipsHtml('指定修复结果写到哪一侧：主边修复 / 从边修复 / 主从都修复。选"主从都修复"会展开取值来源选项，决定共同 ReconID 从哪一侧取。')}</span>
             `}
             <div class="scenario-config-c4-output" data-c4-output></div>
           </div>
           ${isGatewayMode ? `
           <div class="scenario-config-row" style="display:block;">
             <div style="display:flex; align-items:center; gap:12px; margin-bottom:8px;">
-              <span class="scenario-config-label" style="width:auto; white-space:nowrap; margin:0;">修复订单字段取值 <span class="scenario-config-tooltip" title="对账匹配成功后，按规则把'匹配成功的从边[渠道分组].[渠道字段]'值赋给'匹配成功的主边[网关分组].[网关字段]'，叠加进订单修复导出行（仅落在14列订单修复模板内的目标字段体现于导出；目标列为Amount/Reference时会覆盖默认拆账/对账号取值）。仅&quot;网关1v1渠道&quot;模式可用。">ⓘ</span></span>
+              <span class="scenario-config-label" style="width:auto; white-space:nowrap; margin:0;">修复订单字段取值${labelTipsHtml(`对账匹配成功后，按规则把'匹配成功的从边[渠道分组].[渠道字段]'值赋给'匹配成功的主边[网关分组].[网关字段]'，叠加进订单修复导出行（仅落在14列订单修复模板内的目标字段体现于导出；目标列为Amount/Reference时会覆盖默认拆账/对账号取值）。仅"网关1v1渠道"模式可用。`)}</span>
               <label class="scenario-config-c4-checkbox-item" style="white-space:nowrap;"><input type="checkbox" data-c4-fv-enabled ${config.fieldValue.enabled ? 'checked' : ''} ${isReadonly ? 'disabled' : ''}><span>启用该功能</span></label>
               <span data-c4-fv-hint style="display:none; font-size:13px; color:var(--muted); white-space:nowrap;">仅"网关1v1渠道"模式可用</span>
             </div>
@@ -5208,6 +5208,8 @@
           ${buildScenarioActionsHtml(mode)}
         </div>
       `;
+
+      bindFloatingTips({ overlay, root: dialog, scroller: dialog.querySelector('.scenario-config-body') });
 
       const billTypesEl = dialog.querySelector('[data-c4-bill-types]');
       const reconGroupsEl = dialog.querySelector('[data-c4-recon-groups]');

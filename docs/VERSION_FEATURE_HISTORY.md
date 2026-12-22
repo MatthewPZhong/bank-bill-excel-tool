@@ -1,5 +1,21 @@
 # 版本功能变更清单
 
+## v3.2.34（2026-12-22）
+
+本轮包含 5 个分支，均以 `v3.2.33` 标签（`367b66e8`）为基线。release 先合入 `origin/main` 的 `c2f37d7b`（v3.2.33 发布记录，`d4ecef8d`），再依次 `--no-ff` 合入：`feat/position-order-writeoff`（`92732904` → `a254ca94`）、`feat/offline-allocation-strategy`（`2d2e4a29` → `506a801c`）、`claude/nostalgic-khorana-1a5e7e`（`4d707314` → `201ca746`）、`feat/unified-tips`（`ac49932c` → `96597eb6`）、`feat/unified-select`（`c4099bba` → `d7489b1d`）。集成审查的修复为 `e95e5bc0`、`4dccda17`、`a3dc6238`（第 1 轮），`faf30b3d`、`da9e392c`、`271f1a0b`（第 2 轮），`95e5bb5b`、`b6180fe1`（第 3 轮）。spec 见 `changes/v3.2.34/`。
+
+- **平盘订单销账处理**（[spec](../changes/v3.2.34/feat/position-order-writeoff/spec.md) D1–D20、I1–I29，[TechDoc](../changes/v3.2.34/feat/position-order-writeoff/techdoc.md)，[README](../src/main-process/position-recon/README.md)）：新后端 `src/main-process/position-recon/`、`src/backend/position-recon/`，不沿用 v3.2.26 清空的旧实现。主库 `position_recon_*` 只存目录、批次与设置，输入表、运行结果与已确认批次各是 `run-data/position-recon/` 下的一个 SQLite 文件；导入、运行、回导、确认、导出都在后台线程（堆上限 384 MiB）。配对按（渠道、订单类型、不分先后的两腿）分区落盘，逐个分区进行，与整组配对逐行一致；同一分区一边超过 20 万行时不出结果。不接存档中心与任务恢复。
+- **平盘导入查重**（I24，TechDoc §14）：对账单没有可查重的键，多个文件时按列的类型比较整份内容（金额按精确十进制、日期按毫秒、其余按原文字），整份相同的拒绝；部分行重叠的只记行数并提示。待确认表带运行标识（I29）。
+- **线下调拨单 · 调拨策略表**（[spec](../changes/v3.2.34/feat/offline-allocation-strategy/spec.md) S1–S4，[TechDoc](../changes/v3.2.34/feat/offline-allocation-strategy/techdoc.md)）：每个模板一份，两个方向通用，查表用对方账户经账户映射换算后的结果。模板配置文件版本升为 2，仍接受版本 1（其中有模板用到「取调拨策略表」的除外）。账户映射与固定值按字节整段读出，带空字符的旧设置在保存、制单、导出前拦下。
+- **Amazon 拆分的来源认定**（[spec](../changes/v3.2.34/fix/amazon-inbounds-split-former-amount/spec.md) F1–F5）：`link-import.js` 的 `misplacedRows` 把「改了 INR」统一成一个口径，写回以前用过的金额也算；取代 v3.2.33 spec R10 ④。库结构、IPC、界面与导出格式不变。
+- **悬停说明统一为 Tips**（[spec](../changes/v3.2.34/feat/unified-tips/spec.md)）：`src/renderer/tips.js` 统一生成标签、表头与标题旁的 Tips；14 处 ⓘ 与平盘的 ? 全部替换，25 条说明收进 Tips。
+- **下拉框与文本框外观**（[spec](../changes/v3.2.34/feat/unified-select/spec.md)）：主面板以外的单选下拉框与同类文本框统一为 36px 全圆角。平盘页面自写的下拉框只修了合入后的箭头问题，高度与字号未统一（B345）。
+- **测试**：新增集成脚本 `position-recon-pipeline`、smoke 与界面夹具 `position-recon`；单测新增与整组配对的参照实现对照、随机数据对照。
+
+审查：五条分支合入前各自做过 Codex 审查（平盘 5 轮；1000 万行改造没有单独审，由集成审查覆盖）；release 集成后 3 轮，P1 依次为 2、1、4 条，都已修复，第 3 轮的 P2、P3 除一条外未修，登记 B352。
+
+已知限制与顺延：见 `changes/v3.2.34/release.md`「遗留项处置」。
+
 ## v3.2.33（2026-12-21）
 
 本轮包含 4 个分支，均以 `v3.2.32` 标签（`336c0e8f`）为基线。release 先合入 `origin/main` 的 `cd1e9675`（v3.2.32 发布记录，`bf4dbbf7`），再依次 `--no-ff` 合入：`fix/amazon-inbounds-stale-scroll-load`（`f8c2bc0e` → `a31715d3`）、`feat/table-file-processing`（`e2d6503b` → `843bd7c0`）、`feat/amazon-inbounds-batch-file-suffix`（`1c581ed6` → `cde6fb89`）、`feat/offline-allocation`（`29d6b8f8` → `70d79951`）。集成审查前 4 轮的修复为 `b8dcc40d`、`e14a4adc`、`f2ec58a6`、`2271a1e3`。spec 见 `changes/v3.2.33/feat/<分支>/spec.md`。

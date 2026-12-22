@@ -92,6 +92,11 @@ function filterClause({ date = '', query = '' } = {}, dateColumn, searchColumns)
 
 // ---------- 模板 ----------
 
+// 账号按字节读：Electron 自带的 SQLite 读文字列时遇到空字符（NUL）就截断、也不报错，旧版本存下的 00A<NUL>B 会变成另一个账号 00A（资金红线）。
+//   整段读出来，保存、制单、导出时才拦得住；已截断的话，改别的内容再保存就会把错的写回去。
+const TEXT_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
+const fullText = (bytes) => (bytes && bytes.length ? TEXT_DECODER.decode(bytes) : '');
+
 function templateFromRow(db, row) {
   return {
     id: row.id,
@@ -103,12 +108,16 @@ function templateFromRow(db, row) {
     dateFormat: row.date_format,
     updatedAt: row.updated_at,
     mappings: db.prepare(`
-      SELECT field, mode, sources_json AS sourcesJson, value FROM offline_allocation_mappings WHERE template_id = ? ORDER BY rowid
-    `).all(row.id).map(({ sourcesJson, ...mapping }) => ({ ...mapping, sources: JSON.parse(sourcesJson) })),
+      SELECT field, mode, sources_json AS sourcesJson, CAST(value AS BLOB) AS value FROM offline_allocation_mappings WHERE template_id = ? ORDER BY rowid
+    `).all(row.id).map(({ sourcesJson, value, ...mapping }) => ({ ...mapping, value: fullText(value), sources: JSON.parse(sourcesJson) })),
     accountMappings: db.prepare(`
-      SELECT bill_account AS billAccount, office_account AS officeAccount
+      SELECT CAST(bill_account AS BLOB) AS billAccount, CAST(office_account AS BLOB) AS officeAccount
       FROM offline_allocation_account_mappings WHERE template_id = ? ORDER BY ordinal
-    `).all(row.id).map((mapping) => ({ ...mapping }))
+    `).all(row.id).map((mapping) => ({ billAccount: fullText(mapping.billAccount), officeAccount: fullText(mapping.officeAccount) })),
+    allocationStrategies: db.prepare(`
+      SELECT payer_account AS payerAccount, payee_account AS payeeAccount
+      FROM offline_allocation_strategies WHERE template_id = ? ORDER BY ordinal
+    `).all(row.id).map((strategy) => ({ ...strategy }))
   };
 }
 
@@ -135,6 +144,12 @@ function writeAccountMappings(db, templateId, accountMappings) {
   accountMappings.forEach((mapping, index) => insert.run(templateId, index + 1, mapping.billAccount, mapping.officeAccount));
 }
 
+function writeAllocationStrategies(db, templateId, allocationStrategies) {
+  db.prepare('DELETE FROM offline_allocation_strategies WHERE template_id = ?').run(templateId);
+  const insert = db.prepare('INSERT INTO offline_allocation_strategies (template_id, ordinal, payer_account, payee_account) VALUES (?, ?, ?, ?)');
+  allocationStrategies.forEach((strategy, index) => insert.run(templateId, index + 1, strategy.payerAccount, strategy.payeeAccount));
+}
+
 function insertTemplate(db, template, updatedAt) {
   const templateId = Number(db.prepare(`
     INSERT INTO offline_allocation_templates (name, headers_json, headers_key, feature_filters_json, row_filter_json, date_format, updated_at)
@@ -145,16 +160,18 @@ function insertTemplate(db, template, updatedAt) {
   ).lastInsertRowid);
   writeMappings(db, templateId, template.mappings);
   writeAccountMappings(db, templateId, template.accountMappings);
+  writeAllocationStrategies(db, templateId, template.allocationStrategies);
   return templateId;
 }
 
 function removeTemplate(db, templateId) {
   db.prepare('DELETE FROM offline_allocation_mappings WHERE template_id = ?').run(templateId);
   db.prepare('DELETE FROM offline_allocation_account_mappings WHERE template_id = ?').run(templateId);
+  db.prepare('DELETE FROM offline_allocation_strategies WHERE template_id = ?').run(templateId);
   return Number(db.prepare('DELETE FROM offline_allocation_templates WHERE id = ?').run(templateId).changes);
 }
 
-// 新增模板；replaceIds 里的旧模板（模板文件里的同名模板）在同一事务内先删掉。
+// 新增模板；replaceIds 里的旧模板（模板配置里的同名模板）在同一事务内先删掉。
 function saveTemplates(db, { templates, replaceIds = [], updatedAt, expectedRevision }) {
   return writeTransaction(db, expectedRevision, () => {
     replaceIds.forEach((templateId) => removeTemplate(db, templateId));
@@ -184,6 +201,7 @@ function updateTemplate(db, { templateId, changes, updatedAt, expectedRevision }
     if (!Number(updated.changes)) throw new OfflineAllocationStateChangedError(expectedRevision, getRevision(db));
     if (changes.mappings !== undefined) writeMappings(db, templateId, changes.mappings);
     if (changes.accountMappings !== undefined) writeAccountMappings(db, templateId, changes.accountMappings);
+    if (changes.allocationStrategies !== undefined) writeAllocationStrategies(db, templateId, changes.allocationStrategies);
     return {};
   });
 }

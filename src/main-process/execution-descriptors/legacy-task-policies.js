@@ -185,7 +185,7 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('tableFileProcessing:flow:read-sample', 'staging-preflight-only'),
   createExcludePolicy('tableFileProcessing:files:import', 'staging-preflight-only'),
   createExcludePolicy('tableFileProcessing:cancel', 'cancel-active-task'),
-  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板文件后的预检与放弃预检（账单只写暂存目录）。
+  // v3.2.33 线下调拨单制作：状态、模板、数据管理查询（只读）；选账单 / 模板 / 模板配置后的预检与放弃预检（账单只写暂存目录）。
   //   入库、模板写入与各类导出走 support action
   createExcludePolicy('offlineAllocation:state', 'read-only-query'),
   createExcludePolicy('offlineAllocation:template:list', 'read-only-query'),
@@ -198,6 +198,14 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('offlineAllocation:template:prepare-update', 'staging-preflight-only'),
   createExcludePolicy('offlineAllocation:template:discard-import', 'staging-preflight-only'),
   createExcludePolicy('offlineAllocation:template-file:prepare-import', 'staging-preflight-only'),
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：状态、渠道分工、配置与数据管理查询（只读）；取消进行中的导入（只设取消标记）。
+  //   导入、保存设置、运行、回导调整、确认与导出走 support action
+  createExcludePolicy('positionRecon:state', 'read-only-query'),
+  createExcludePolicy('positionRecon:assignment:get', 'read-only-query'),
+  createExcludePolicy('positionRecon:config:get', 'read-only-query'),
+  createExcludePolicy('positionRecon:data:list', 'read-only-query'),
+  createExcludePolicy('positionRecon:data:rows', 'read-only-query'),
+  createExcludePolicy('positionRecon:cancel', 'cancel-active-task'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

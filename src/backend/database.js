@@ -4,6 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const {
   ensureAmazonInboundsSupport,
   ensureBizOpCheckSupport,
+  ensurePositionReconSupport,
   ensureTableFileProcessingSupport,
   ensureOfflineAllocationSupport,
   ensureAutomationInstitutionBindingSupport,
@@ -114,6 +115,7 @@ const automationBindingRepository = require('./database/automation-binding-repos
 const amazonInboundsRepository = require('./database/amazon-inbounds-repository');
 const { createOfflineAllocationStore } = require('./database/offline-allocation-repository');
 const { createBizOpCheckRepository } = require('./database/biz-op-check-repository');
+const { createPositionReconRepository } = require('./database/position-recon-repository');
 const { createTableFileProcessingRepository } = require('./database/table-file-processing-repository');
 const { createBackup: createBackupImpl } = require('./database/backup');
 const statementAccountSource = require('./database/statement-account-source');
@@ -511,6 +513,8 @@ class AppDatabase {
       this.ensureAmazonInboundsSupport();
       // v3.2.30：业务OP校验的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureBizOpCheckSupport();
+      // v3.2.34：平盘对账（重做）的目录表（幂等 CREATE IF NOT EXISTS，纯新增）
+      this.ensurePositionReconSupport();
       // v3.2.33：表格文件数据处理的台账表（幂等 CREATE IF NOT EXISTS，纯新增）
       this.ensureTableFileProcessingSupport();
       // v3.2.33：线下调拨单制作的模板、原始账单目录与调拨单行（幂等 CREATE IF NOT EXISTS，纯新增）
@@ -1860,6 +1864,15 @@ class AppDatabase {
 
   ensureBizOpCheckSupport() {
     return ensureBizOpCheckSupport(this.db);
+  }
+
+  ensurePositionReconSupport() {
+    return ensurePositionReconSupport(this.db);
+  }
+
+  // v3.2.34：平盘对账（重做）目录表仓储（数据文件在 run-data/position-recon/，见 position-recon-repository.js）
+  positionReconCatalog() {
+    return createPositionReconRepository(this.db);
   }
 
   ensureOfflineAllocationSupport() {

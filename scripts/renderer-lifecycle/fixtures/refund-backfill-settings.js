@@ -545,6 +545,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     })()`);
     await paint();
     await layout.evidence('refund-feature-match-rule-light', { state });
+    await layout.useWindowsFont();
+    assert.deepEqual(await layout.unfitOptions('[data-field="deposit-field"], [data-field="operator"]'), [], 'Windows 字体下固定选项完整显示');
+    await js('delete document.body.dataset.platform; void 0;');
     assert.deepEqual(state, {
       title: '特征值匹配规则',
       sequence: ['入金银行对账单', 'deposit-field', 'operator', '特征值', 'feature-value'],

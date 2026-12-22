@@ -164,7 +164,10 @@ test.describe('toolbox output publication worker dispatch', () => {
     const originalTerminate = Worker.prototype.terminate;
     const root = makeRoot('publication-delayed-exit-');
     let doneCount = 0; let exitCount = 0; let released = false; let settled = false;
-    // 模拟 terminate 请求已接受但尚未 exit；真实线程由 close 后延时自行退出。
+    let reportDone; const firstDone = new Promise((resolve) => { reportDone = resolve; });
+    let pending = null;
+    const allowExit = () => fs.writeFileSync(path.join(root, 'allow-exit'), '');
+    // 模拟 terminate 请求已接受但尚未 exit；真实线程等 allow-exit 出现才自行退出。
     Worker.prototype.terminate = function terminateAccepted() { return Promise.resolve(0); };
     const owner = createTestPublicationOwner({ async acquireObservation() {
       return { verifyScope: () => true, release() { released = true; assert.equal(exitCount, 2); } };
@@ -174,16 +177,24 @@ test.describe('toolbox output publication worker dispatch', () => {
       onWorkerExit() { exitCount += 1; }
     } });
     try {
-      const pending = recovery.recover({ reason: 'startup', onProgress() { doneCount += 1; } })
+      pending = recovery.recover({ reason: 'startup', onProgress() { doneCount += 1; reportDone(); } })
         .then(() => { settled = true; });
+      // 等线程真的报完成（启动快慢因机器而异），再留一段时间，确认没退出时什么都不放。
+      await Promise.race([firstDone, pending]);
       await new Promise((resolve) => setTimeout(resolve, 75));
       assert.equal(doneCount, 1);
       assert.equal(exitCount, 0);
       assert.equal(released, false);
       assert.equal(settled, false);
+      allowExit();
       await pending;
       assert.equal(doneCount, 2); assert.equal(exitCount, 2); assert.equal(released, true);
-    } finally { Worker.prototype.terminate = originalTerminate; fs.rmSync(root, { recursive: true, force: true }); }
+    } finally {
+      // 断言失败时也放行线程，否则测试进程不会结束。
+      allowExit();
+      if (pending) await pending.catch(() => {});
+      Worker.prototype.terminate = originalTerminate; fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('真实 worker 的人工恢复错误跨线程保留临时目录保护与恢复路径', async () => {

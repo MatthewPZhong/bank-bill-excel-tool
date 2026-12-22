@@ -8,6 +8,7 @@ const acorn = require('acorn');
 // v3.2.17 深浅度调节：真实主界面静态结构、生产样式、设置弹窗、DarkModeUI 与模态宿主；
 // 外观 API 为受控替身（内存），不加载 Main、不读写用户数据。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   const root = path.resolve(__dirname, '../../..');
   const renderer = fs.readFileSync(path.join(root, 'src/renderer.js'), 'utf8');
   const program = acorn.parse(renderer, { ecmaVersion: 'latest' }).body;
@@ -104,6 +105,14 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       belowStart: true, alignedWithStart: true, buttonRightOfLabel: true, visible: true });
     await layout.evidence('dark-lightness-settings-light', { geometry });
     assert.deepEqual(await js('__testErrors'), []);
+  });
+
+  for (const theme of ['light', 'dark']) await test(`「动态背景特效」的说明在 Tips 里悬停显示，点图案不改勾选（${theme}）`, async () => {
+    await setup({ theme });
+    await tipsCheck.checkLabelTips(`dm.overlay.querySelector('.appearance-pane-scroll')`, [['动态背景特效', '仅深色模式下生效：鼠标移到主页面功能框外时，背景字符泛起涟漪。']], { evidence: `appearance-dynamic-background-${theme}` });
+    const before = await js(`dm.overlay.querySelector('#dynamicBackgroundEnabled').checked`);
+    await layout.click('label[for="dynamicBackgroundEnabled"] .title-tips-mark');
+    assert.equal(await js(`dm.overlay.querySelector('#dynamicBackgroundEnabled').checked`), before);
   });
 
   await test('浅色时点【调节】隐藏设置弹窗，以已保存深浅度深色预览真实主界面，底部居中调节条', async () => {

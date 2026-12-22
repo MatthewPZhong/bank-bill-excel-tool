@@ -27,6 +27,7 @@ function readMainAdvancedMappingFields() {
 
 // 真实配置工厂/宿主/桥接，API 仅用可控 Promise，不读写真实账户或配置。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   const tick = () => js('new Promise(resolve=>setTimeout(resolve,5))');
   // layoutOptions：加载生产样式的真实窗口，用于检查布局。
   async function setup(layoutOptions = null) {
@@ -882,6 +883,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
           const r=button.getBoundingClientRect(); return r.top>=rect.top && r.bottom<=rect.bottom && r.right<=rect.right; }) };
     })()`);
     assert.deepEqual(geometry, { fits: true, scrolls: true, buttons: [true, true] });
+    await tipsCheck.checkLabelTips(`cfg.top().querySelector('[data-view="confirm"]')`, [['上一账单日余额', '余额按人工补录的原值保存（不含余额附加值）。']], { evidence: 'manual-balance-confirm-tips' });
     await layout.click('.manual-balance-card [data-action="confirm-back"]');
     assert.equal(await js(`cfg.top().querySelector('.dialog-title').textContent`), '补录上一账单日余额');
   });
@@ -1703,6 +1705,17 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual({ ...geometry, minWidth: geometry.minWidth >= 90 }, {count:8,firstRowTops:1,wrapped:true,alignedLeft:true,gap:6,labelBeforeGrid:true,insideCard:true,minWidth:true});
     await js('new Promise(resolve=>setTimeout(resolve,400))');await layout.settle();
     await layout.evidence('bill-split-fee-formula-100', { geometry });
+    // Windows 字体下运算符选项（最长「运算结束」）始终完整显示；放大后改为一行两组，字段与运算符不拆开
+    await layout.useWindowsFont();
+    for (const [zoom, columns] of [[1, 6], [1.25, 4], [1.5, 4]]) {
+      await layout.resize(1080, 760, zoom);
+      const rows = await js(`(()=>{const rects=[...cfg.formula.querySelectorAll('.bill-split-fee-formula-grid select')].map(node=>node.getBoundingClientRect());
+        const card=cfg.formula.querySelector('.modal-card').getBoundingClientRect();
+        return {columns:rects.filter(r=>Math.round(r.top)===Math.round(rects[0].top)).length,insideCard:rects.every(r=>r.right<=card.right&&r.left>=card.left)};})()`);
+      assert.deepEqual({ ...rows, unfit: await layout.unfitOptions('.bill-split-fee-formula-operator') }, { columns, insideCard: true, unfit: [] }, `缩放 ${zoom}`);
+      if (zoom > 1) await layout.evidence(`bill-split-fee-formula-windows-font-${zoom * 100}`, rows);
+    }
+    await layout.resize(1080, 760, 1); await js('delete document.body.dataset.platform; void 0;');
     await js(`cfg.host.closeTop();void 0;`);await layout.settle();
     await layout.evidence('bill-split-rows-fee-bill-100', {});
   });
@@ -2907,7 +2920,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       affectedMappings:['Credit Amount ← 金额'],activeStaleCount:1};
       cfg.managerOverlay.querySelector('[data-action="update-headers"]').click();void 0;`); await tick();
     const view = await js(`(() => {const card=cfg.top().querySelector('.template-header-update-card');return {
-      title: card.querySelector('.dialog-title').textContent,
+      title: card.querySelector('.dialog-title').firstChild.textContent, tips: card.querySelector('.dialog-title .title-tips-bubble').textContent,
       source: card.querySelector('.template-header-update-source').textContent,
       added: [...card.querySelectorAll('[data-role="added"] .is-added')].map(item=>item.textContent),
       removed: [...card.querySelectorAll('[data-role="removed"] .is-removed')].map(item=>item.textContent),
@@ -2915,7 +2928,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       affected: [...card.querySelectorAll('[data-role="affected"] li')].map(item=>item.textContent),
       buttons: [...card.querySelectorAll('.dialog-actions button')].map(button=>[button.textContent,button.disabled])};})()`);
     assert.deepEqual(view, {
-      title: '字段变更', source: '模板「模板 A」← 文件「模板 A-新版.xlsx」',
+      title: '字段变更', tips: '更新只替换模板字段，映射关系、大账号、字段筛选与拆分规则均保留。', source: '模板「模板 A」← 文件「模板 A-新版.xlsx」',
       added: ['+ 金额(元)', '+ 附言'], removed: ['− 金额'], order: '无变化', affected: ['Credit Amount ← 金额'],
       buttons: [['更新模板', false], ['返回', false]]
     });
@@ -3088,6 +3101,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   // 币种补全输入（维护大账号、币种映射账号管理）夜间重叠修复。
   const ADVANCED_FIELDS = ['按正负号拆分的发生额', '根据发生额做映射的户名', '根据发生额做映射的账户号', '按字段区分发生额'];
   // v3.2.28（spec changes/v3.2.28/feat/statement-negative-amount-template-export/spec.md §4.1、§4.2）：两处 Tips 的文案
+  const DATE_ORDER_TIPS = ['只影响带分隔符（/ - .）的文本日期中日、月的先后，如 09/10/2026、09-10-26；不带分隔符的 8 位数字（20260910 按年/月/日、09102026 按日/月/年读取）、四位年份在前的日期（如 2026-09-10）、英文月份和 Excel 日期单元格不受影响。',
+    '日在前（不勾选时相同）：按日/月/年读取，这样读不是有效日期时（如 09/13/2026）按月/日/年读取；月在前则相反。',
+    '原始账单为 mm/dd/yyyy 时请选月在前，否则日不大于 12 的日期（如 09/10/2026）会读成 10 月 9 日。'].join('\n');
+  const CROSS_SHEET_TIPS = [['配对方式', '按金额：两边识别出金额后比较，如「Trade - $65.45」与 65.45\n按原值：两边单元格去掉首尾空格后完全相同'],
+    ['来源日期格式', '只影响来源 Sheet 中文本形式的日期；Excel 日期单元格不受影响']];
   const DATE_FORMAT_TIPS = '原始账单里带分隔符的文本日期是月在前（mm/dd/yyyy，如 09/10/2026 表示 9 月 10 日）时勾选，并在弹出的窗口里选择日期顺序。不勾选时按日在前读取，读不出有效日期时再按月在前。Excel 日期单元格、8 位数字日期（如 20260910）、年份在前的日期和英文月份不受影响。';
   const NEGATIVE_AMOUNT_TIPS = '网银原始账单里作为Credit Amount和Debit Amount的映射字段的值存在负数，且可支持发生额转换。如：一笔退票，对应网银原始账单的Debit Amount=-100，实际应为Credit Amount=100，存在类似情况即可启用该功能，不然网银账单制作可能会报错。';
   const SPLIT_FIELDS = ['是否拆分/合并明细账单', '复用模块字段的映射关系'];
@@ -3198,7 +3216,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         togglesRightOfText: gaps.every(gap=>gap>0&&gap<=12),
         backRightOfSave: back.left>=save.right };
     })()`);
-    assert.deepEqual(geometry, { card: 800, mainSelects: [362], featureValue: 90, channelKept: true, headerOneLine: true, noHorizontalOverflow: true,
+    assert.deepEqual(geometry, { card: 800, mainSelects: [362], featureValue: 100, channelKept: true, headerOneLine: true, noHorizontalOverflow: true,
       featureGroupSameLine: true, featureAligned: true, featureManageAligned: true, togglesRightOfText: true, backRightOfSave: true });
     await layout.evidence(`mapping-dialog-compact-${theme}`, { geometry });
     await js(`cfg.overlay.querySelector('.mapping-wrapper').scrollTop=1e6;void 0;`); await layout.settle();
@@ -3403,7 +3421,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   await test('规则设置：字段运算的值换成模板字段下拉框，校验比较字段；规则随映射【保存】提交，【返回】放弃', async () => {
     await openPreprocessMapping([{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }]);
     await js('cfg.openFilter();');
-    assert.deepEqual(await js(`({title:cfg.filter.querySelector('.dialog-title').textContent,tip:cfg.filter.querySelector('.scenario-config-tooltip').title})`), {
+    assert.deepEqual(await js(`({title:cfg.filter.querySelector('.dialog-title').textContent,tip:cfg.filter.querySelector('.scenario-config-label .title-tips').dataset.floatingTips})`), {
       title: '过滤规则设置',
       tip: '同一规则内的条件需全部满足；满足任一规则的账单保留为原始账单加工表，用于生成明细/余额账单，其余账单不参与生成。运算带「（字段）」时与同一账单行另一字段的值比较（被比较字段为空时不算包含）'
     });
@@ -3447,14 +3465,15 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
 
   // v3.2.26「单一日期文件过滤原始账单」：只在「过滤账单」的规则设置里显示；勾了可以没有规则；随映射【保存】提交。
   const SINGLE_DATE_SELECTOR = '[data-role=single-date-filter]';
+  const SINGLE_DATE_FILTER_TIPS = '每个文件、每个账户最晚一天的明细一定保留。更早的明细，如果那天的账单已经做过（余额管理里已有当天余额，或同批另一个文件就是那天的账单）就去掉，没做过就保留。去掉的明细会在导入后列出，请核对。';
   const savedSingleDate = () => js(`cfg.calls.filter(call=>call.name==='mappingSave').map(call=>[call.args[0].preprocessSingleDateFilter,call.args[0].preprocessRowFilterRules])`);
   await test('单一日期文件过滤原始账单：默认不勾选，没勾时仍至少一条规则；勾选后可以没有规则，随【保存】提交', async () => {
     const enabled = [{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }];
     await openPreprocessMapping(enabled);
     await js('cfg.openFilter();');
-    assert.deepEqual(await js(`(()=>{const box=cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}');return [box.checked,box.closest('label').textContent.trim()];})()`),
+    assert.deepEqual(await js(`(()=>{const box=cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}');return [box.checked,box.nextElementSibling.firstChild.textContent.trim()];})()`),
       [false, '单一日期文件过滤原始账单']);
-    assert.match(await js(`cfg.filter.querySelector('.single-date-filter-hint').textContent`), /最晚一天的明细一定保留.*已经做过.*就去掉，没做过就保留.*请核对/);
+    assert.match(await js(`cfg.filter.querySelector('.single-date-filter-row .title-tips').dataset.floatingTips`), /最晚一天的明细一定保留.*已经做过.*就去掉，没做过就保留.*请核对/);
     await js(`cfg.filter.querySelector('[data-action=save]').click();`); await tick();
     assert.match(await js('cfg.top().textContent'), /请至少设置一条过滤规则/);
     await js(`cfg.top().querySelector('button').click();`); await tick();
@@ -3494,21 +3513,24 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`[cfg.filter.querySelector('.dialog-title').textContent,cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}')]`), ['过滤规则设置', null]);
   });
 
-  for (const theme of ['light', 'dark']) await test(`单一日期文件过滤原始账单布局（${theme}）：勾选框与文字同一行，说明不超出弹窗，按钮可见`, async () => {
+  for (const theme of ['light', 'dark']) await test(`单一日期文件过滤原始账单布局（${theme}）：勾选框、文字与 Tips 同一行，悬停显示说明，按钮可见`, async () => {
     await openPreprocessMapping([{ templateField: PREPROCESS_FIELD, mappedField: '是', mappedFields: [] }],
       [{ seq: 1, conditions: [{ field: '附言', op: '等于', value: '货款' }] }], { width: 1080, height: 760, theme, zoom: 1 });
     await js('cfg.openFilter();'); await js('new Promise(resolve=>setTimeout(resolve,400))'); await layout.settle();
     await js(`cfg.filter.querySelector('.single-date-filter-row').scrollIntoView({block:'nearest'});`); await layout.settle();
     const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
       const card=cfg.filter.querySelector('.modal-card'),box=cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}');
-      const text=box.closest('label').querySelector('span'),hint=cfg.filter.querySelector('.single-date-filter-hint'),save=cfg.filter.querySelector('[data-action=save]');
+      const range=document.createRange();range.selectNodeContents(box.nextElementSibling.firstChild);const text=range,save=cfg.filter.querySelector('[data-action=save]');
       const body=card.querySelector('.scenario-config-body');
       return {oneLine:Math.abs(middle(rect(box))-middle(rect(text)))<=2,boxVisible:rect(box).width>=12&&rect(box).height>=12,
-        hintInside:rect(hint).left>=rect(card).left&&rect(hint).right<=rect(card).right,
-        hintColored:getComputedStyle(hint).color!==getComputedStyle(card).backgroundColor,
+        noHintBlock:!cfg.filter.querySelector('.single-date-filter-row .notice-box'),
         saveVisible:rect(save).bottom<=innerHeight&&rect(save).top>=0,noHorizontalOverflow:body.scrollWidth<=body.clientWidth};})()`);
-    assert.deepEqual(geometry, { oneLine: true, boxVisible: true, hintInside: true, hintColored: true, saveVisible: true, noHorizontalOverflow: true });
-    await layout.evidence(`single-date-filter-${theme}`, { geometry });
+    assert.deepEqual(geometry, { oneLine: true, boxVisible: true, noHintBlock: true, saveVisible: true, noHorizontalOverflow: true });
+    await tipsCheck.checkLabelTips(`cfg.filter.querySelector('.single-date-filter-row')`, [['单一日期文件过滤原始账单', SINGLE_DATE_FILTER_TIPS]], { evidence: `single-date-filter-${theme}` });
+    // 点图案不改勾选
+    const before = await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').checked`);
+    await layout.click('.single-date-filter-row .title-tips-mark');
+    assert.equal(await js(`cfg.filter.querySelector('${SINGLE_DATE_SELECTOR}').checked`), before);
   });
 
   for (const theme of ['light', 'dark']) await test(`规则设置布局（${theme}）：字段运算行控件同一行、运算符不截断，映射弹窗显示「原始账单预处理」分组`, async () => {
@@ -3700,7 +3722,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         .map(row=>[row.querySelector('select').value,row.querySelector('input').value]);
       cfg.setBfRow=(index,key,value)=>{const control=cfg.bfRow(index).querySelector('[data-backfill-field='+key+']');control.value=value;cfg.fire(control);};
       cfg.bfState=()=>({sheet:cfg.bf('[data-field=sourceSheetName]').value,summary:cfg.bf('[data-role=condition-summary]').textContent,
-        matchMode:cfg.bf('[data-field=matchMode]').value,hint:cfg.bf('[data-role=match-hint]').textContent,matchField:cfg.bf('[data-field=matchField]').value,
+        matchMode:cfg.bf('[data-field=matchMode]').value,matchField:cfg.bf('[data-field=matchField]').value,
         sourceMatchField:cfg.bf('[data-field=sourceMatchField]').value,dateOrder:cfg.bf('[data-field=sourceDateOrder]').value,rows:cfg.bfRows()});
       cfg.openConditions=()=>{cfg.bf('[data-action=edit-conditions]').click();cfg.filter=cfg.top();};
       cfg.cond=(g,c)=>cfg.filter.querySelectorAll('.scenario-config-billtype-group')[g].querySelectorAll('.scenario-config-multi-row')[c];
@@ -3734,7 +3756,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`cfg.toggleBtn('${BACKFILL_FIELD}').hidden`), false);
     await js('cfg.openBackfill();');
     assert.deepEqual(await js(`({title:cfg.bf('.dialog-title').childNodes[0].textContent,tips:cfg.bf('.dialog-title .title-tips .title-tips-mark')!==null,
-      labels:[...cfg.backfill.querySelectorAll('.scenario-config-label')].map(item=>item.textContent.trim()),
+      labels:[...cfg.backfill.querySelectorAll('.scenario-config-label')].map(item=>item.firstChild.textContent.trim()),
       matchModes:[...cfg.bf('[data-field=matchMode]').options].map(option=>option.textContent),
       dateOrders:[...cfg.bf('[data-field=sourceDateOrder]').options].map(option=>option.textContent),
       matchFields:[...cfg.bf('[data-field=matchField]').options].map(option=>option.textContent),
@@ -3748,10 +3770,10 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       actions: ['保存', '取消']
     });
     assert.deepEqual(await js('cfg.bfState()'), { sheet: '', summary: '未设置', matchMode: 'amount',
-      hint: '两边识别出金额后比较，如「Trade - $65.45」与 65.45',
       matchField: '', sourceMatchField: '', dateOrder: 'auto', rows: [['', '']] });
     await js(`cfg.setBf('matchMode','exact');`);
-    assert.equal(await js(`cfg.bf('[data-role=match-hint]').textContent`), '两边单元格去掉首尾空格后完全相同');
+    // 说明收进标签旁的 Tips，两种配对方式一次写全，不随选择变化
+    assert.deepEqual(await js(`[...cfg.backfill.querySelectorAll('.title-tips[data-floating-tips]')].map(tips=>[tips.previousSibling.textContent.trim(),tips.dataset.floatingTips])`), CROSS_SHEET_TIPS);
     await js(`cfg.setBf('matchMode','amount');cfg.bf('[data-action=save]').click();`); await tick();
     assert.deepEqual(await js(`cfg.top().querySelector('.alert-message').innerHTML.split('<br>').map(line=>line.trim())`), [
       '跨 Sheet 回填：请填写来源 Sheet 名',
@@ -3828,7 +3850,6 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       matchLabel:cfg.bf('[data-field=matchField] option:checked').textContent,rowStale:cfg.bfRow(0).querySelector('select').classList.contains('is-stale'),
       rowLabel:cfg.bfRow(0).querySelector('select option:checked').textContent})`), {
       state: { sheet: 'USD', summary: '交易日期 空值', matchMode: 'amount',
-        hint: '两边识别出金额后比较，如「Trade - $65.45」与 65.45',
         matchField: '旧描述', sourceMatchField: 'Credit Amount', dateOrder: 'MDY', rows: [['旧日期', 'ValueDate']] },
       matchStale: true, matchLabel: '旧描述（已删除）', rowStale: true, rowLabel: '旧日期（已删除）'
     });
@@ -3867,10 +3888,11 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         rowsOneLine:lines.every(items=>items.every(item=>Math.abs(middle(item)-middle(items[0]))<=2)),
         summaryVisible:rect(summary).width>=80&&summary.textContent==='交易日期 空值',
         dateOrderTextFits:textWidth<=contentWidth,
+        controlsAligned:(lefts=>Math.max(...lefts)-Math.min(...lefts)<=1)([...card.querySelectorAll('.scenario-config-row:not(.scenario-config-row-multi)')].map(row=>rect(row.children[1]).left)),
         insideCard:lines.flat().every(item=>item.left>=rect(card).left&&item.right<=rect(card).right),
         noHorizontalOverflow:body.scrollWidth<=body.clientWidth};})()`);
-    assert.deepEqual(geometry, { visible: true, rowsOneLine: true, summaryVisible: true, dateOrderTextFits: true, insideCard: true, noHorizontalOverflow: true });
-    await layout.evidence(`cross-sheet-backfill-${theme}`, { geometry });
+    assert.deepEqual(geometry, { visible: true, rowsOneLine: true, summaryVisible: true, dateOrderTextFits: true, controlsAligned: true, insideCard: true, noHorizontalOverflow: true });
+    await tipsCheck.checkLabelTips('cfg.backfill', CROSS_SHEET_TIPS, { evidence: `cross-sheet-backfill-${theme}` });
   });
 
   // v3.2.19 映射字段「逻辑取值」：位于「需要拼接字段」上方，选中后显示【设置】；候补字段弹窗参考月度 pending「对账字段」。
@@ -4265,8 +4287,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.deepEqual(await js(`({title:cfg.dateDialog.querySelector('.dialog-title').textContent.trim(),
       options:[...cfg.dateDialog.querySelectorAll('[data-role=date-format-select] option')].map(option=>[option.value,option.textContent]),
       value:cfg.dateDialog.querySelector('[data-role=date-format-select]').value,
-      hints:cfg.dateDialog.querySelectorAll('[data-role=date-format-hint] li').length,
-      advice:cfg.dateDialog.querySelector('[data-role=date-format-hint]').textContent.includes('原始账单为 mm/dd/yyyy 时请选月在前')})`),
+      hints:cfg.dateDialog.querySelector('.date-format-label .title-tips').dataset.floatingTips.split('\\n').length,
+      advice:cfg.dateDialog.querySelector('.date-format-label .title-tips').dataset.floatingTips.includes('原始账单为 mm/dd/yyyy 时请选月在前')})`),
       { title: '日期格式', options: [['DMY', '日在前（dd/mm/yyyy）'], ['MDY', '月在前（mm/dd/yyyy）']], value: 'MDY', hints: 3, advice: true });
     await js(`cfg.dateDialog.querySelector('[data-action=cancel]').click();`); await tick();
     assert.equal(await js('cfg.top()===cfg.overlay'), true);
@@ -4392,7 +4414,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         channel=cfg.overlay.querySelector('[data-role="channel-select"]'),header=cfg.overlay.querySelector('.dialog-header');
       const hit=element=>{const box=rect(element);const top=document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2);return top===element||element.contains(top);};
       return {typeClearOfClose:rect(type).right<=rect(close).left,channelBeforeType:rect(channel).right<=rect(type).left,
-        typeWideEnough:rect(type).width>=80,closeInside:rect(close).right<=rect(header).right+1,
+        typeWideEnough:rect(type).width>=108,closeInside:rect(close).right<=rect(header).right+1,
         hitClose:hit(close),hitType:hit(type),hitChannel:hit(channel)};})()`);
     assert.deepEqual(narrow, { typeClearOfClose: true, channelBeforeType: true, typeWideEnough: true, closeInside: true,
       hitClose: true, hitType: true, hitChannel: true });
@@ -4424,18 +4446,18 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     const geometry = await js(`(()=>{const rect=element=>element.getBoundingClientRect(),middle=item=>(item.top+item.bottom)/2;
       const card=cfg.dateDialog.querySelector('.modal-card');const body=card.querySelector('.scenario-config-body');
       const items=[card.querySelector('.date-format-label'),card.querySelector('[data-role=date-format-select]')].map(rect);
-      const hint=rect(card.querySelector('[data-role=date-format-hint]'));const actions=[...card.querySelectorAll('.dialog-actions button')].map(rect);
+      const actions=[...card.querySelectorAll('.dialog-actions button')].map(rect);
       const select=card.querySelector('[data-role=date-format-select]');
-      return {visible:items.every(item=>item.width>0&&item.height>0)&&hint.height>0&&getComputedStyle(cfg.dateDialog).opacity==='1',
+      return {visible:items.every(item=>item.width>0&&item.height>0)&&getComputedStyle(cfg.dateDialog).opacity==='1',
         rowOneLine:Math.abs(middle(items[0])-middle(items[1]))<=2,
-        hintBelowRow:hint.top>=Math.max(items[0].bottom,items[1].bottom),
+        compact:rect(card).height<300,
         saveLeftOfCancel:actions[0].right<=actions[1].left,
-        insideCard:[...items,hint].every(item=>item.left>=rect(card).left&&item.right<=rect(card).right),
+        insideCard:items.every(item=>item.left>=rect(card).left&&item.right<=rect(card).right),
         selectTextFits:select.scrollWidth<=select.clientWidth,
         noHorizontalOverflow:body.scrollWidth<=body.clientWidth,
         noVerticalScroll:body.scrollHeight<=body.clientHeight+1};})()`);
-    assert.deepEqual(geometry, { visible: true, rowOneLine: true, hintBelowRow: true, saveLeftOfCancel: true, insideCard: true, selectTextFits: true, noHorizontalOverflow: true, noVerticalScroll: true });
-    await layout.evidence(`date-format-dialog-${theme}`, { geometry });
+    assert.deepEqual(geometry, { visible: true, rowOneLine: true, compact: true, saveLeftOfCancel: true, insideCard: true, selectTextFits: true, noHorizontalOverflow: true, noVerticalScroll: true });
+    await tipsCheck.checkLabelTips('cfg.dateDialog', [['日期顺序', DATE_ORDER_TIPS]], { evidence: `date-format-dialog-${theme}` });
   });
 
   // ---------------------------------------------------------------------------

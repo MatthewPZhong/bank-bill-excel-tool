@@ -8,6 +8,7 @@ const { createTemplateResourceService } = require('../../../src/main-process/tem
 
 // 真实设置弹窗、模板文件工厂与宿主；列表数据由 Main 服务读取随包模板生成，写接口为受控替身，不读写用户文件。
 module.exports = async ({ js, load, reset, assert, test, layout }) => {
+  const tipsCheck = require('../tips-check')({ js, assert, layout });
   const root = path.resolve(__dirname, '../../..');
   const renderer = fs.readFileSync(path.join(root, 'src/renderer.js'), 'utf8');
   const program = acorn.parse(renderer, { ecmaVersion: 'latest' }).body;
@@ -109,7 +110,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       void 0;`);
     if (open) {
       await js('tf.open(); tf.q(\'[data-tab="templates"]\').click(); void 0;');
-      if (!hold.includes('list')) await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "40 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
+      if (!hold.includes('list')) await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "42 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
     }
   }
 
@@ -142,7 +143,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['update', 'archive', 'data', 'templates', 'appearance']);
     assert.equal(await js('tf.count("list")'), 0);
     await js(`tf.q('[data-tab="templates"]').click(); void 0;`);
-    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "40 个" && !!tf.q(".template-center-detail-heading")');
+    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "42 个" && !!tf.q(".template-center-detail-heading")');
     assert.equal(await js(`tf.q('[data-pane="templates"]').hidden`), false);
     assert.equal(await js(`tf.q('[data-footer="update"]').hidden`), true);
     assert.equal(await js(`tf.q('.template-center-item.is-active')?.dataset.resourceId === tf.last('get')`), true);
@@ -167,7 +168,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`tf.q('.template-center-tab-panel mark').textContent.toLowerCase()`), 'merchant_status');
     assert.equal(await js(`[...tf.overlay.querySelectorAll('.template-center-item')].some((item) => item.dataset.resourceId === 'gateway-recon')`), true);
     await js(`tf.search(''); void 0;`);
-    await waitFor(`tf.text('[data-role="template-count"]') === '40 个'`);
+    await waitFor(`tf.text('[data-role="template-count"]') === '42 个'`);
   });
 
   await test('详情四个标签展示后端结构；未开放的导入按能力置灰并说明原因', async () => {
@@ -219,8 +220,8 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
     assert.equal(await js(`tf.q('[data-role="template-feedback"]').dataset.tone`), 'error');
   });
 
-  await test('未纳入文件以子弹窗压在设置之上，Esc 只关闭子弹窗', async () => {
-    await setup();
+  await test('未纳入文件以子弹窗压在设置之上，说明在标题 Tips 里，Esc 只关闭子弹窗', async () => {
+    await setup({ layoutOptions: { width: 1080, height: 760, theme: 'light' } });
     await js(`tf.q('[data-action="show-excluded"]').click(); void 0;`);
     assert.equal(await js('tf.host.getTop() !== tf.handle && tf.handle.isOpen()'), true);
     assert.deepEqual(await js(`[...tf.top().querySelectorAll('.template-excluded-list li')].map((item) => [item.querySelector('strong').textContent, item.querySelector('span').textContent])`), [
@@ -228,6 +229,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       ['余额账单模版.xlsx', '网银账单生成、新开账户余额账单生成'],
       ['币种映射表.xlsx', '网银账单生成、线下调拨单制作']
     ]);
+    await tipsCheck.checkTitleTips('tf.top()', '未纳入的文件', '由原模块维护，不在此替换。', { evidence: 'template-excluded' });
     await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); void 0;`);
     assert.equal(await js('tf.host.getTop() === tf.handle'), true);
   });
@@ -360,7 +362,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const item = tf.data.resources.find((resource) => resource.id === 'dup-recall-mail');
       Object.assign(item.current, { validation: 'failed', validationMessage: '版本文件已被修改（SHA-256 不一致）' });
     })(); tf.open(); tf.q('[data-tab="templates"]').click(); void 0;`);
-    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "40 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
+    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "42 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
     const tag = (id) => js(`(() => { const element = tf.q('[data-resource-id="${id}"] .template-center-version-tag');
       return { text: element.textContent, state: element.dataset.state || '', title: element.title, color: getComputedStyle(element).color }; })()`);
     const dangerColor = await js(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--danger)';
@@ -401,7 +403,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       const item = tf.data.resources.find((resource) => resource.id === 'dup-recall-mail');
       Object.assign(item.current, { validation: 'unverified', validationMessage: message });
     })(); tf.open(); tf.q('[data-tab="templates"]').click(); void 0;`);
-    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "40 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
+    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "42 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
     const message = '兼容复核未完成：样式：运行环境异常（ENOSPC: no space left on device），未能完成检查，请稍后重试';
     const tag = await js(`(() => { const element = tf.q('[data-resource-id="dup-recall-mail"] .template-center-version-tag');
       return { text: element.textContent, state: element.dataset.state || '', title: element.title, color: getComputedStyle(element).color }; })()`);
@@ -431,7 +433,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
       Object.assign(detail.current, { validation: 'failed', validationMessage: '版本文件缺失', saveAs: false });
       for (const version of detail.versions) version.saveAs = version.id !== detail.current.id;
     })(); tf.open(); tf.q('[data-tab="templates"]').click(); void 0;`);
-    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "40 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
+    await waitFor('tf.q(\'[data-role="template-count"]\').textContent === "42 个" && !!tf.q(".template-center-detail-heading")', '模板列表与详情加载');
     await selectResource('dup-recall-mail');
     assert.equal(await js(`tf.q('.template-center-action[data-action="save-as"]').disabled`), true, '当前版本的另存为不可用');
     await openTab('versions');
@@ -500,7 +502,9 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
   for (const [name, options] of [
     ['template-files-light', { width: 1080, height: 760, theme: 'light' }],
     ['template-files-dark', { width: 1080, height: 760, theme: 'dark' }],
-    ['template-files-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }]
+    ['template-files-zoom-150', { width: 1080, height: 760, theme: 'light', zoom: 1.5 }],
+    // 两个响应式断点之间的宽度（约 816px）：四个筛选框须都在面板内
+    ['template-files-1224-zoom-150', { width: 1224, height: 860, theme: 'light', zoom: 1.5 }]
   ]) {
     await test(`生产样式 ${options.width}×${options.height}${options.zoom ? ` @${options.zoom * 100}%` : ''} ${options.theme}：无横向溢出，操作可见`, async () => {
       // 先切回普通模式，使布局用例各自新建并显示窗口；复用被遮挡的窗口时截图可能停在旧帧。
@@ -518,6 +522,7 @@ module.exports = async ({ js, load, reset, assert, test, layout }) => {
         return { overflow, actions, cardFits: card.right <= innerWidth + 1 && card.bottom <= innerHeight + 1 };
       })()`);
       assert.deepEqual(geometry, { overflow: [], actions: [true, true], cardFits: true });
+      if (!options.zoom) assert.deepEqual(await layout.unfitOptions('.template-center-filters select'), []);
       // 截图取最近一次合成帧；等待几帧，避免停在选中前的画面。
       await layout.settle();
       await js('new Promise((resolve) => setTimeout(resolve, 250))');

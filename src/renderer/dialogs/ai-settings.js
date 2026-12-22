@@ -74,10 +74,9 @@
       dialog.setAttribute('aria-labelledby', 'automationBindingsTitle');
       dialog.innerHTML = `
         <div class="dialog-header">
-          <div id="automationBindingsTitle" class="dialog-title">银行对照</div>
+          <div id="automationBindingsTitle" class="dialog-title">银行对照${global.__rendererTips.titleTipsHtml('Billflow 任务里的银行代码对应哪些渠道。一个银行代码可以对应多行；任务会处理该银行代码下的全部渠道。')}</div>
           <button class="icon-close" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
         </div>
-        <p class="automation-bindings-note notice-box">Billflow 任务里的银行代码对应哪些渠道。一个银行代码可以对应多行；任务会处理该银行代码下的全部渠道。</p>
         <div class="template-center-feedback automation-bindings-feedback" data-role="automation-bindings-feedback" role="alert" hidden></div>
         <div class="table-wrapper">
           <table class="data-table automation-bindings-table">

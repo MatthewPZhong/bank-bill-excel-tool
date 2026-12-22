@@ -209,7 +209,7 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     reason: 'user-document-export'
   }),
   // v3.2.33 线下调拨单制作：账单入库并生成调拨单、删除原始账单（主库与 offline-allocation/source-files/ 下的账单文件）；
-  //   模板的新建、更新、改名、删除、映射与账户映射（仅主库写入）；调拨单、原始账单、模板文件为用户另存。
+  //   模板的新建、更新、改名、删除、映射、账户映射与调拨策略表（仅主库写入）；调拨单、原始账单、模板配置为用户另存。
   Object.freeze({
     channel: 'offlineAllocation:import:commit',
     kind: 'support-action',
@@ -256,6 +256,11 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     reason: 'offline-allocation-template'
   }),
   Object.freeze({
+    channel: 'offlineAllocation:template:save-strategies',
+    kind: 'support-action',
+    reason: 'offline-allocation-template'
+  }),
+  Object.freeze({
     channel: 'offlineAllocation:template-file:commit-import',
     kind: 'support-action',
     reason: 'offline-allocation-template'
@@ -277,6 +282,48 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
   }),
   Object.freeze({
     channel: 'offlineAllocation:template-file:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
+  }),
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张输入表、保存渠道分工 / 账期 / 配置、运行、回导调整、结果确认
+  //   （主库目录表与设置、run-data/position-recon/ 下的数据文件）；导出待确认表、销账表、匹配表为用户另存的 Excel。
+  Object.freeze({
+    channel: 'positionRecon:import',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:assignment:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:period:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:config:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:run',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:adjustments:import',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:confirm',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:export',
     kind: 'support-action',
     reason: 'user-document-export'
   })
@@ -523,7 +570,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'offlineAllocation:template:list',
     'offlineAllocation:data:list-rows',
     'offlineAllocation:data:list-files',
-    'offlineAllocation:data:preview-file'
+    'offlineAllocation:data:preview-file',
+    'positionRecon:state',
+    'positionRecon:assignment:get',
+    'positionRecon:config:get',
+    'positionRecon:data:list',
+    'positionRecon:data:rows'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -575,7 +627,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:task:cancel',
     'assistant-window:cancel',
     'bizOpCheck:cancel',
-    'tableFileProcessing:cancel'
+    'tableFileProcessing:cancel',
+    'positionRecon:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',
