@@ -2,7 +2,8 @@
 //   覆盖（changes/v3.2.32/feat/position-redo-ui-templates/spec.md）：
 //     - 升级兼容：数据目录里已有旧平盘专用模板（平盘银行对账单、中台网关原始入账订单）的用户版本与变更记录时，
 //       重建服务（模拟升级后启动）不报错；列表、变更记录都不再显示它们；库记录与版本文件原样保留（孤儿清扫不碰）。
-//     - 新模板：10 个平盘重做模板全部列出、显示「未启用」与不可替换原因；另存为与随包文件逐字节一致；导入新版本被拒。
+//     - 新模板：平盘重做模板全部列出、显示「未启用」与不可替换原因；另存为与随包文件逐字节一致；导入新版本被拒。
+//       v3.2.34 起其中 5 个随平盘订单销账处理启用（3 个原有 + 2 个新增）：导入结构参考 / 程序生成，同样不可替换。
 // 用法：node scripts/integration/position-redo-templates.js
 
 'use strict';
@@ -18,17 +19,22 @@ const { createTemplateResourceService } = require('../../src/main-process/templa
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const REASON = '平盘对账数据处理重做中，后续版本启用';
+const SAMPLE_REASON = '仅作导入结构参考，替换不会生效';
+const GENERATED_REASON = '输出由程序生成，替换不会生效';
+// [id, 文件名, 类型, 读取方式, 不可替换原因]
 const REDO_TEMPLATES = Object.freeze([
   ['position-gateway-inbound', '网关原始入账订单', 'input'],
   ['position-gateway-outbound', '网关原始出账订单', 'input'],
   ['position-gateway-transfer', '网关原始调拨订单', 'input'],
   ['position-payout-full', '中台出金全量信息表', 'input'],
-  ['position-fx-trade-statement', '平盘交易对账单', 'input'],
-  ['position-bill-repair', '账单修复表', 'input'],
-  ['position-order-writeoff', '平盘订单销账表', 'output'],
+  ['position-fx-trade-statement', '平盘交易对账单', 'input', 'sample', SAMPLE_REASON],
+  ['position-bill-repair', '账单修复表', 'input', 'sample', SAMPLE_REASON],
+  ['position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', SAMPLE_REASON],
+  ['position-order-writeoff', '平盘订单销账表', 'output', 'generated', GENERATED_REASON],
   ['position-order-repair', '平盘订单修复表', 'output'],
   ['position-fx-channel-config', '换汇渠道配置', 'config'],
-  ['position-fx-channel-mapping', '换汇渠道映射配置', 'config']
+  ['position-fx-channel-mapping', '换汇渠道映射配置', 'config'],
+  ['position-channel-assignment', '平盘渠道分工表', 'config', 'sample', SAMPLE_REASON]
 ]);
 // 升级前（v3.2.31）用户导入并启用过的旧平盘专用模板版本。
 const LEGACY_VERSIONS = Object.freeze([
@@ -80,7 +86,7 @@ async function run() {
       const service = createService();
       const listed = await service.list();
       assert.equal(listed.status, 'success');
-      assert.equal(listed.resources.length, 40);
+      assert.equal(listed.resources.length, 42);
       const ids = new Set(listed.resources.map((item) => item.id));
       for (const { resourceId } of LEGACY_VERSIONS) {
         assert.equal(ids.has(resourceId), false, resourceId);
@@ -100,20 +106,20 @@ async function run() {
       assert.deepEqual(states, ['position-bank:v2', 'position-gateway-raw-in:v2']);
       assert.equal(database.listTemplateResourceChanges(50, LEGACY_VERSIONS.map((item) => item.resourceId)).length, 2);
     }],
-    ['新模板：10 个平盘重做模板全部列出、未启用且不可替换，另存为与随包文件一致，导入新版本被拒', async () => {
+    ['新模板：12 个平盘模板全部列出且不可替换（7 个未启用、5 个已随平盘订单销账处理启用），另存为与随包文件一致，导入新版本被拒', async () => {
       const service = createService();
       const { resources } = await service.list();
-      for (const [resourceId, name, type] of REDO_TEMPLATES) {
+      for (const [resourceId, name, type, readMode = 'disabled', reason = REASON] of REDO_TEMPLATES) {
         const listed = resources.find((item) => item.id === resourceId);
         assert.ok(listed, resourceId);
         assert.deepEqual(
           { name: listed.name, type: listed.type, readMode: listed.readMode, readError: listed.readError },
-          { name, type, readMode: 'disabled', readError: '' },
+          { name, type, readMode, readError: '' },
           resourceId
         );
         assert.deepEqual(
           { importVersion: listed.capabilities.importVersion, importReason: listed.capabilities.importReason, saveAs: listed.capabilities.saveAs },
-          { importVersion: false, importReason: REASON, saveAs: true },
+          { importVersion: false, importReason: reason, saveAs: true },
           resourceId
         );
         const target = path.join(files, `${resourceId}.xlsx`);
@@ -124,14 +130,14 @@ async function run() {
         service.rememberPickedFile(target);
         const prepared = await service.prepareImport({ resourceId, filePath: target });
         assert.notEqual(prepared.status, 'success', `${resourceId} 不可导入新版本`);
-        assert.match(String(prepared.message || ''), new RegExp(REASON), resourceId);
+        assert.match(String(prepared.message || ''), new RegExp(reason), resourceId);
       }
       const types = resources.filter((item) => item.id.startsWith('position-') && item.id !== 'position-bank-accounts')
         .map((item) => item.type);
       assert.deepEqual(
         { input: types.filter((type) => type === 'input').length, output: types.filter((type) => type === 'output').length,
           config: types.filter((type) => type === 'config').length },
-        { input: 6, output: 2, config: 2 }
+        { input: 7, output: 2, config: 3 }
       );
       assert.equal(fs.existsSync(path.join(userData, 'template-resources', 'position-gateway-inbound')), false, '被拒的导入不留下版本目录');
     }]

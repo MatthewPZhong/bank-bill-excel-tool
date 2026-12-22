@@ -38,6 +38,7 @@ const failures = [];
     else await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent('<!doctype html><html><head><meta charset="utf-8"></head><body>' + html + '</body></html>')}`);
     await load('src/renderer/modal-host.js');
     await load('src/renderer/modal-bridge.js');
+    await load('src/renderer/tips.js');
     await load('src/renderer/scenario-command-service.js');
     await load('src/renderer/scenario-change-router.js');
     await load('src/renderer/dialogs/scenarios.js');

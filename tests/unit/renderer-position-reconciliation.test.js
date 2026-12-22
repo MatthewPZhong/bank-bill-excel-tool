@@ -36,39 +36,33 @@ const BUTTONS = [
   ['positionReconciliationExportBtn', '结果确认']
 ];
 
-// 以假按钮与假弹窗宿主驱动生产工厂：记录按钮监听的增删、打开的提示及其归属。
-function createPlaceholderHarness({ closeOwnerStatus = 'closed' } = {}) {
-  const buttons = new Map(BUTTONS.map(([id]) => {
+// 以假按钮与假弹窗宿主驱动生产工厂：只核对监听的增删、离开与销毁；弹窗与流程在真实 DOM 里验证
+// （scripts/renderer-lifecycle/fixtures/position-recon.js）。
+function createHarness({ closeOwnerStatus = 'closed', state = { status: 'success', stage: 'missing-inputs', inputs: [{ label: '平盘交易对账单', imported: false }] } } = {}) {
+  const control = () => {
     const listeners = new Set();
-    return [id, {
-      listeners,
-      addEventListener(type, listener) { if (type === 'click') listeners.add(listener); },
-      removeEventListener(type, listener) { if (type === 'click') listeners.delete(listener); },
-      click() { for (const listener of [...listeners]) listener({ type: 'click' }); }
-    }];
-  }));
-  const opened = [];
+    return {
+      listeners, disabled: false, textContent: '', value: 'position-order-writeoff',
+      addEventListener(_type, listener) { listeners.add(listener); },
+      removeEventListener(_type, listener) { listeners.delete(listener); }
+    };
+  };
+  const controls = new Map([...BUTTONS.map(([id]) => id), 'positionReconciliationFunctionSelect'].map((id) => [id, control()]));
+  const statusText = { textContent: '' };
+  controls.set('positionReconciliationStatusBox', { dataset: {}, querySelector: () => statusText });
+  const calls = [];
   const closedOwners = [];
   const window = {};
   vm.runInNewContext(positionRenderer, { window });
   const ui = window.__positionReconciliation.createPositionReconciliationUI({
-    panel: { querySelector: (selector) => buttons.get(selector.slice(1)) || null },
-    modalHost: {
-      closeOwner(owner, reason) { closedOwners.push([owner, reason]); return { status: closeOwnerStatus }; }
-    },
-    modalBridge: {
-      openModal(source, options) {
-        const handle = { open: true, disposed: 0, isOpen() { return this.open; }, dispose() { this.open = false; this.disposed += 1; } };
-        opened.push({ dialog: source(), owner: options && options.owner, handle });
-        return { status: 'opened', handle };
-      }
-    },
-    createAlertDialog: (message, options) => ({ message, options })
+    api: { getState: async () => { calls.push('getState'); return state; } },
+    panel: { ownerDocument: {}, querySelector: (selector) => controls.get(selector.slice(1)) || null },
+    modalHost: { closeOwner(owner, reason) { closedOwners.push([owner, reason]); return { status: closeOwnerStatus }; } }
   });
-  return { buttons, opened, closedOwners, ui, exported: window.__positionReconciliation };
+  return { controls, calls, closedOwners, statusText, ui, exported: window.__positionReconciliation };
 }
 
-test.describe('平盘对账数据处理：前端主面板占位（v3.2.26 后端清空）', () => {
+test.describe('平盘对账数据处理：前端主面板（v3.2.34 第一阶段：平盘订单销账处理）', () => {
   test('模块 ID、显示名和面板显隐接线完整，只保留主面板预览', () => {
     assert.match(renderer, /positionReconciliation:\s*\{\s*id:\s*'position-reconciliation-process',\s*name:\s*'平盘对账数据处理'/);
     assert.match(renderer, /entry\(MODULES\.positionReconciliation,\s*elements\.positionReconciliationModulePanel,/);
@@ -83,15 +77,18 @@ test.describe('平盘对账数据处理：前端主面板占位（v3.2.26 后端
     );
   });
 
-  test('功能下拉固定三项并默认选中第一项', () => {
+  test('功能下拉与总流程一致的四项，默认选中「平盘订单销账处理」', () => {
     assert.match(panel, /<label[^>]*>功能<\/label>/);
     const options = Array.from(panel.matchAll(/<option value="([^"]+)"([^>]*)>([^<]+)<\/option>/g))
       .map((match) => ({ value: match[1], attrs: match[2], label: match[3] }));
     assert.deepEqual(options, [
-      { value: 'position-fund-nature-check', attrs: ' selected', label: '平盘资金性质校验' },
-      { value: 'position-data-info-backfill', attrs: '', label: '平盘对账数据处理' },
-      { value: 'position-order-writeoff', attrs: '', label: '平盘订单销账处理' }
+      { value: 'position-order-writeoff', attrs: ' selected', label: '平盘订单销账处理' },
+      { value: 'position-fund-nature-check', attrs: '', label: '平盘资金性质校验' },
+      { value: 'position-data-matching', attrs: '', label: '平盘对账数据匹配' },
+      { value: 'position-diff-confirm', attrs: '', label: '平盘对账差异确认' }
     ]);
+    // 只有第一项接了流程，其余三项由控制器提示后续开放。
+    assert.match(positionRenderer, /const WRITEOFF_FUNCTION = 'position-order-writeoff';/);
   });
 
   test('五个按钮文本和原槽位结构固定，页面不显示场景标签', () => {
@@ -140,59 +137,59 @@ test.describe('平盘对账数据处理：前端主面板占位（v3.2.26 后端
     assert.match(panel, /class="status-box-text">欢迎使用小助手<\/span>/);
   });
 
-  test('前端不再访问平盘后端：preload 无平盘命名空间与 channel，工厂不接收 api', () => {
+  test('前端只经 preload 的 positionRecon 命名空间访问主进程；旧平盘命名空间与 channel 不复活', () => {
     assert.doesNotMatch(preload, /positionReconciliation/);
     assert.doesNotMatch(preload, /position-reconciliation:/);
     assert.doesNotMatch(renderer, /desktopApi\.positionReconciliation/);
-    assert.doesNotMatch(positionRenderer, /desktopApi|\bapi\b/);
-    const harness = createPlaceholderHarness();
+    assert.match(renderer, /createPositionReconciliationUI\(\{\s*api: window\.desktopApi\.positionRecon,\s*panel: elements\.positionReconciliationModulePanel,\s*modalHost\s*\}\)/);
+    const namespace = preload.slice(preload.indexOf('positionRecon: {'));
+    const methods = [...namespace.slice(0, namespace.indexOf('\n  }')).matchAll(/^\s{4}(\w+):/gm)].map((match) => match[1]);
+    assert.deepEqual(methods.sort(), ['cancel', 'confirm', 'exportFile', 'getAssignment', 'getConfig', 'getState', 'importAdjustments', 'importFile',
+      'listData', 'listRows', 'run', 'saveAssignment', 'saveConfig', 'savePeriod']);
+    // 渲染文件只用传入的 api，不直接碰 desktopApi；用到的方法都在上面的清单里。
+    assert.doesNotMatch(positionRenderer, /desktopApi/);
+    const used = new Set([...positionRenderer.matchAll(/\bapi\.(\w+)\(/g)].map((match) => match[1]));
+    assert.deepEqual([...used].filter((name) => !methods.includes(name)), []);
+    const harness = createHarness();
     assert.deepEqual(Object.keys(harness.exported), ['createPositionReconciliationUI']);
-    assert.deepEqual(Object.keys(harness.ui).sort(), ['dispose', 'enter', 'invalidate', 'leave']);
+    assert.deepEqual(Object.keys(harness.ui).sort(), ['commands', 'dispose', 'enter', 'invalidate', 'leave']);
+    assert.deepEqual(Object.keys(harness.ui.commands).sort(), ['confirm', 'export', 'import', 'openManager', 'run']);
   });
 
-  test('五个按钮只弹出后续开放提示，提示归属平盘模块且不上报错误日志', () => {
-    const { buttons, opened, ui } = createPlaceholderHarness();
-    // 进入页面前点击无效；进入后每个按钮各弹一次。
-    buttons.get('positionReconciliationRunBtn').click();
-    assert.equal(opened.length, 0);
-    assert.deepEqual({ ...ui.enter() }, { status: 'ready' });
-    for (const [id] of BUTTONS) buttons.get(id).click();
-    assert.deepEqual(
-      opened.map((item) => [item.dialog.message, item.owner, { ...item.dialog.options }]),
-      BUTTONS.map(([, label]) => [
-        `「${label}」功能将在后续版本开放，敬请期待。`,
-        'position-reconciliation-process',
-        { skipLogReport: true }
-      ])
-    );
+  test('构造不读主进程；进入时读一次状态并按阶段提示；缺少依赖直接报错', async () => {
+    const harness = createHarness();
+    assert.deepEqual(harness.calls, []);
+    assert.deepEqual({ ...(await harness.ui.enter()) }, { status: 'ready' });
+    assert.deepEqual(harness.calls, ['getState']);
+    assert.equal(harness.statusText.textContent, '请点击【导入文件】导入：平盘交易对账单。');
+    // 缺表时只有【导出文件】【结果确认】不可用。
+    assert.deepEqual(BUTTONS.map(([id]) => harness.controls.get(id).disabled), [false, false, true, false, true]);
+    assert.throws(() => harness.exported.createPositionReconciliationUI({ panel: {}, modalHost: {} }), /平盘控制器缺少领域依赖/);
+
+    const failing = createHarness({ state: { status: 'error', message: '数据库不可用' } });
+    assert.deepEqual({ ...(await failing.ui.enter()) }, { status: 'error' });
+    assert.equal(failing.statusText.textContent, '状态读取失败：数据库不可用');
   });
 
-  test('重复进入不累积监听；离开时关闭本模块弹窗，被拒绝则留在当前页；销毁后按钮失效', () => {
-    const { buttons, opened, closedOwners, ui } = createPlaceholderHarness();
-    ui.enter();
-    ui.enter();
-    for (const [id] of BUTTONS) assert.equal(buttons.get(id).listeners.size, 1, id);
-    buttons.get('positionReconciliationConfigBtn').click();
-    assert.equal(opened.length, 1);
+  test('重复进入不累积监听；离开时关闭本模块弹窗，被拒绝则留在当前页；销毁后解除监听', async () => {
+    const { controls, closedOwners, ui } = createHarness();
+    await ui.enter();
+    await ui.enter();
+    for (const [id] of BUTTONS) assert.equal(controls.get(id).listeners.size, 1, id);
+    assert.equal(controls.get('positionReconciliationFunctionSelect').listeners.size, 1);
 
     assert.deepEqual({ ...ui.leave() }, { status: 'left' });
     assert.deepEqual(closedOwners, [['position-reconciliation-process', 'navigation']]);
-    buttons.get('positionReconciliationConfigBtn').click();
-    assert.equal(opened.length, 1, '离开后点击不再弹窗');
 
-    ui.enter();
-    buttons.get('positionReconciliationExportBtn').click();
-    assert.equal(opened.length, 2);
+    await ui.enter();
     ui.dispose();
-    assert.equal(opened[1].handle.disposed, 1, '销毁时关闭仍打开的提示');
-    for (const [id] of BUTTONS) assert.equal(buttons.get(id).listeners.size, 0, id);
-    assert.deepEqual({ ...ui.enter() }, { status: 'stale' });
+    for (const [id] of BUTTONS) assert.equal(controls.get(id).listeners.size, 0, id);
+    assert.equal(controls.get('positionReconciliationFunctionSelect').listeners.size, 0);
+    assert.deepEqual({ ...(await ui.enter()) }, { status: 'stale' });
 
-    const blocked = createPlaceholderHarness({ closeOwnerStatus: 'blocked' });
-    blocked.ui.enter();
+    const blocked = createHarness({ closeOwnerStatus: 'blocked' });
+    await blocked.ui.enter();
     assert.deepEqual({ ...blocked.ui.leave() }, { status: 'blocked' });
-    blocked.buttons.get('positionReconciliationRunBtn').click();
-    assert.equal(blocked.opened.length, 1, '离开被拒绝时仍在当前页，按钮照常响应');
   });
 
   test('共享 Payment 解析脚本先于 renderer-dialogs 加载', () => {

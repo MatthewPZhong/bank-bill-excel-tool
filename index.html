@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="./src/styles-vcc-financial-op.css" />
     <link rel="stylesheet" href="./src/styles-amazon-inbounds.css" />
     <link rel="stylesheet" href="./src/styles-biz-op-check.css" />
+    <link rel="stylesheet" href="./src/styles-position-recon.css" />
     <link rel="stylesheet" href="./src/styles-table-file-processing.css" />
     <link rel="stylesheet" href="./src/styles-offline-allocation.css" />
     <link rel="stylesheet" href="./src/styles-dark-mode.css" />
@@ -502,16 +503,17 @@
             </div>
           </section>
 
-          <!-- v3.1.0：平盘对账数据处理第一期交付资金性质校验，继续复用对账单修复两行结构。 -->
+          <!-- v3.2.34：平盘对账重做第一阶段开放「平盘订单销账处理」，功能下拉其余三项提示后续开放；继续复用对账单修复两行结构。 -->
           <section id="positionReconciliationModulePanel" class="control-board module-panel bank-statement-board recon-id-fix-board position-reconciliation-board" hidden>
             <div class="control-row">
               <div class="cell left">
                 <div class="recon-id-fix-bill-category-row position-reconciliation-function-row">
                   <label class="recon-id-fix-bill-category-label main-panel-select-label" for="positionReconciliationFunctionSelect">功能</label>
                   <select id="positionReconciliationFunctionSelect" class="recon-id-fix-bill-category-select main-panel-select-control">
-                    <option value="position-fund-nature-check" selected>平盘资金性质校验</option>
-                    <option value="position-data-info-backfill">平盘对账数据处理</option>
-                    <option value="position-order-writeoff">平盘订单销账处理</option>
+                    <option value="position-order-writeoff" selected>平盘订单销账处理</option>
+                    <option value="position-fund-nature-check">平盘资金性质校验</option>
+                    <option value="position-data-matching">平盘对账数据匹配</option>
+                    <option value="position-diff-confirm">平盘对账差异确认</option>
                   </select>
                   <button id="positionReconciliationRunBtn" class="primary-btn" type="button">开始运行</button>
                 </div>
@@ -631,6 +633,7 @@
     <script src="./src/shared/vcc-review-projection.js"></script>
     <script src="./src/renderer/modal-host.js"></script>
     <script src="./src/renderer/modal-bridge.js"></script>
+    <script src="./src/renderer/tips.js"></script>
     <script src="./src/renderer/module-router.js"></script>
     <script src="./src/renderer/scenario-command-service.js"></script>
     <script src="./src/renderer/scenario-change-router.js"></script>

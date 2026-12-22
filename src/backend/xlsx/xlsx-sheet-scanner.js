@@ -36,6 +36,8 @@ const {
 // 有批边界钩子（afterBatch）时每次喂给解析器的长度：钩子在这么长的工作表 XML 之后调用一次。
 //   一个共享字符串引用约 25 字节，这个长度内的引用展开后的写出量有界（与解压块大小无关）。
 const AFTER_BATCH_SLICE_LENGTH = 1024;
+// 扫描结果里带回的合并区域引用最多这么多个（个数另计，不受此限）。
+const MERGED_RANGE_SAMPLE_LIMIT = 8;
 
 const SPREADSHEETML_CANONICAL_ELEMENTS = Object.freeze([
   'worksheet',
@@ -696,6 +698,8 @@ async function scanXlsxSheet(options = {}) {
   let rowCount = 0;
   let explicitCellCount = 0;
   let maxColumnIndex = -1;
+  let mergedRangeCount = 0;
+  const mergedRanges = [];
   let sheetDataSeen = false;
   let sheetDataClosed = false;
   let sheetDataOpen = false;
@@ -1415,6 +1419,13 @@ async function scanXlsxSheet(options = {}) {
       : null;
     const depth = elementStack.length;
 
+    // 合并区域（worksheet > mergeCells > mergeCell）：只记数与前几个区域，供调用方判断被合并盖住的空格能不能当成空值。
+    //   不限层级、不看父元素：兼容标记（mc:AlternateContent）包在 mergeCells 外面或里面的同样算，两个分支各计一次也无妨，调用方只看有没有。
+    if (name === 'mergecell' && namespaceAllowed(node.uri, SPREADSHEETML_NAMESPACES)) {
+      mergedRangeCount += 1;
+      if (mergedRanges.length < MERGED_RANGE_SAMPLE_LIMIT && typeof attrs.ref === 'string') mergedRanges.push(attrs.ref);
+    }
+
     if (SPREADSHEETML_RECOGNIZED_ELEMENTS.has(name) &&
         !namespaceAllowed(node.uri, SPREADSHEETML_NAMESPACES)) {
       throw new ToolboxXlsxFormatError(
@@ -1852,6 +1863,9 @@ async function scanXlsxSheet(options = {}) {
           rowCount,
           explicitCellCount,
           maxColumnIndex,
+          // 合并区域的个数与前几个区域的引用（如 "B2:B3"）。
+          mergedRangeCount,
+          mergedRanges: Object.freeze([...mergedRanges]),
           cancelled: false
         });
       } catch (error) {

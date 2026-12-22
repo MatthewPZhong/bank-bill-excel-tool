@@ -446,7 +446,7 @@
 ### `MODULES` / `setCurrentModule`
 - 定义：`src/renderer.js`
 - 关联功能：模块切换状态机
-- 变更 review 要点：增加模块枚举要同步 UI tab + 路由分发；`position-reconciliation-process` 自 v3.2.26 起后端已清空：模块 id 仍有效、可启用和切换，主面板为占位（按钮提示“将在后续版本开放”），没有业务 IPC、preload 命名空间和新存档批次；重做前不要按有后端的模块处理
+- 变更 review 要点：增加模块枚举要同步 UI tab + 路由分发；`position-reconciliation-process` 的旧后端在 v3.2.26 清空；v3.2.34 起重做的第一阶段「平盘订单销账处理」接入（`src/main-process/position-recon/`，preload 命名空间 `positionRecon`），功能下拉其余三项仍只提示后续开放。模块不建存档批次，仍在 `BACKEND_RESET_MODULE_IDS`
 
 ### `refreshTemplates`
 - 定义：`src/renderer.js`
@@ -873,6 +873,7 @@ GATEWAY_RECON_FIELDS 维持原有非升格状态（已经在 scan-vars 中是 A-
   - **DDL 单一真相**：前置资金对账从未在主库建 bulk 表，side DDL 只在 `run-data-store.js` 定义，主库镜像 schema 有意不同。改 side DDL 后必须跑 store/run-store 两层测试和 parity。
   - **已下线模块侧库（v3.2.20）**：收单单据币种校验、业务OP数据核对、月度银行对账单BU回填校验的 `run-data/{acquiring-bill-currency,biz-op-recon,bank-bu-recon}/` 侧库及主库中这些模块的表保留不动；新版不读写、不清理、不迁移，`KNOWN_MODULES` 不再登记这三个 module，回退旧版安装包后仍可使用。
   - **业务OP校验（v3.2.30）不在本体系内**：数据集与结果按 uuid 单文件存放在 `{userData}/run-data/biz-op-check/`，由 `src/main-process/biz-op-check/service.js` 自管，`KNOWN_MODULES` 不登记；主库 `biz_op_check_*` 只存目录（数据集 id AUTOINCREMENT 不复用，结果按所用数据集 id 的指纹判断「输入已变更」）。改这三张表或 `src/backend/biz-op-check/files.js` 的 DDL 后必跑 `biz-op-check-service.test.js` 与 `scripts/integration/biz-op-check-pipeline.js`。
+  - **平盘订单销账处理（v3.2.34）不在本体系内**：输入表、运行结果与批次按 uuid 单文件存放在 `{userData}/run-data/position-recon/`，由 `src/main-process/position-recon/service.js` 自管，`KNOWN_MODULES` 不登记；主库 `position_recon_*` 四张表只存目录（运行结果固定一行；批次序号按账期只增不减，`confirmBatch` 在一个事务内登记批次、推进序号并移除运行结果行）。未确认结果是否有效按输入指纹判断（四张表的 SHA-256 与导入时间、分工、渠道、账期、配置）。🔴 `src/backend/position-recon/pairing.js` 的轧平、层序、关联ID 取值与 `result-tables.js` 的调整合并是资金口径，改动须人工复核。一张表按上千万行设计：运行按分区落盘配对（`run-task.js` `runPairing` + `pairing.js` `pairBucket`）、结果表用整表 SQL 生成，分区键（`buildRowView` 的 `part`）必须保证“能配对的两行一定同分区”，否则会静默漏配；原先整组逐行的做法留在 `tests/helpers/position-recon-reference-pairing.js` 作对照，口径变了两边一起改。行号 `seq` = 文件序号 × `SEQ_FILE_STRIDE` + 文件内行号，行序即多候选的取法，多个文件按文件名接续。改这些文件、`files.js` 的 DDL 或四张目录表后必跑 `tests/unit/backend/position-recon/`、`position-recon-service.test.js`、`position-recon-scale.test.js` 与 `scripts/integration/position-recon-pipeline.js`。不要复用旧平盘的目录 `run-data/position-reconciliation/` 与 `position_reconciliation_side_db_*_v1` 设置键：`position-legacy/data-purge.js` 每次启动都会清掉它们。
   - **表格文件数据处理（v3.2.33）不在本体系内**：不建侧库，明细行不进任何数据库；主库 `table_file_*` 四张表只存流程与执行记录台账（文件名、大小、行数、计数、当时的流程配置与未命中取值的 JSON）。输出直接写到用户选的目录，由 `src/main-process/table-file-processing/engine.js` 在 `.处理中` 文件夹里写完、行数核对一致后改名。改 `flow-config.js` 的规整口径、引擎的分流或守恒校验后必跑 `tests/unit/main-process/table-file-processing-engine.test.js` 与 `scripts/integration/table-file-processing-flow.js`。
   - **runId 命名空间**：侧库自增 run id ≠ 主库镜像 id。对外 UI/IPC 一律返回主库镜像 id；前置资金对账导出必须使用内存绑定的 `sideRunId` 读 side DB。混用会跨月读错结果。
   - **前置资金对账生命周期**：临时批次按账单月保存在 MPT 模块，run 结果按运行月保存在 results 模块。新 run 删除旧 results 文件并标镜像 superseded；重启标 expired 并回收 results；清临时批次只删 MPT 模块，绝不能碰独立 results。启动时 running 镜像标 interrupted，镜像有而侧库无则标 missing-side-db。

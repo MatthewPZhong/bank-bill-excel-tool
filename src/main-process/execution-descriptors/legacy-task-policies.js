@@ -198,6 +198,14 @@ const archivePolicies = Object.freeze([
   createExcludePolicy('offlineAllocation:template:prepare-update', 'staging-preflight-only'),
   createExcludePolicy('offlineAllocation:template:discard-import', 'staging-preflight-only'),
   createExcludePolicy('offlineAllocation:template-file:prepare-import', 'staging-preflight-only'),
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：状态、渠道分工、配置与数据管理查询（只读）；取消进行中的导入（只设取消标记）。
+  //   导入、保存设置、运行、回导调整、确认与导出走 support action
+  createExcludePolicy('positionRecon:state', 'read-only-query'),
+  createExcludePolicy('positionRecon:assignment:get', 'read-only-query'),
+  createExcludePolicy('positionRecon:config:get', 'read-only-query'),
+  createExcludePolicy('positionRecon:data:list', 'read-only-query'),
+  createExcludePolicy('positionRecon:data:rows', 'read-only-query'),
+  createExcludePolicy('positionRecon:cancel', 'cancel-active-task'),
   createExcludePolicy('file:extract-big-account-order', 'preview-only'),
   createExcludePolicy('template:preview-delete-bill-split-row', 'preview-only'),
   createExcludePolicy('toolbox:split:read', 'preview-only'),

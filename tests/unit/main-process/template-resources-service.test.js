@@ -53,7 +53,8 @@ test('清单覆盖全部随包 Excel，且只纳管或明确未纳入一次；�
   // v3.2.30：恢复「业务OP账单」（业务OP校验的导入结构参考），37 → 38。
   // v3.2.32：平盘 9 个旧专用模板换成重做用的 10 个新模板，38 → 39。
   // v3.2.33：新增线下调拨单（由程序生成，仅供查看），39 → 40。
-  assert.equal(TEMPLATE_RESOURCES.length, 40);
+  // v3.2.34：平盘订单销账处理新增差错中心导出全量表、平盘渠道分工表，40 → 42。
+  assert.equal(TEMPLATE_RESOURCES.length, 42);
   // 银行对账单随包文件：重复入账匹配输出样式与导入识别结构（D18），各自独立版本。
   const shared = TEMPLATE_RESOURCES.filter((item) => TEMPLATE_RESOURCES.some((other) => other !== item && other.path === item.path));
   assert.deepEqual(shared.map((item) => item.id).sort(), ['bank-statement', 'bank-statement-input']);
@@ -147,25 +148,43 @@ test('可替换范围固定为 19 个有导入契约的模板（含清结算银�
 });
 
 // v3.2.32：平盘重做用的 10 个模板按主面板三个入口分组，后端重做前「未启用」、不可替换；旧的平盘专用模板删除。
+// v3.2.34：平盘订单销账处理启用其中 3 个并新增 2 个（见下方 POSITION_RECON_TEMPLATES），其余 7 个仍未启用。
 //   每个文件只有一张工作表，工作表名与文件名相同（用户 2026-12-17 要求，附件原来的名称如「1481185756244019202」「Sheet1」已改掉）。
 const POSITION_REDO_TEMPLATES = Object.freeze([
   ['position-gateway-inbound', '网关原始入账订单', 'input', '导入文件', 41],
   ['position-gateway-outbound', '网关原始出账订单', 'input', '导入文件', 37],
   ['position-gateway-transfer', '网关原始调拨订单', 'input', '导入文件', 21],
   ['position-payout-full', '中台出金全量信息表', 'input', '导入文件', 29],
-  ['position-fx-trade-statement', '平盘交易对账单', 'input', '导入文件', 31],
-  ['position-bill-repair', '账单修复表', 'input', '导入文件', 27],
-  ['position-order-writeoff', '平盘订单销账表', 'output', '导出文件', 24],
   ['position-order-repair', '平盘订单修复表', 'output', '导出文件', 15],
   ['position-fx-channel-config', '换汇渠道配置', 'config', '配置/数据管理', 12],
   ['position-fx-channel-mapping', '换汇渠道映射配置', 'config', '配置/数据管理', 14]
 ]);
 
-test('平盘重做模板：10 个按入口分组、未启用且不可替换，表头取自随包文件；旧平盘专用模板不在清单中', async () => {
+// 已启用的 5 个：导入按程序内置表头校验（结构参考）、销账表由程序生成，都不可替换。
+const POSITION_RECON_TEMPLATES = Object.freeze([
+  ['position-fx-trade-statement', '平盘交易对账单', 'input', 'sample', '导入文件 · 平盘订单销账处理 · 导入结构参考', '仅作导入结构参考，替换不会生效', 31],
+  ['position-bill-repair', '账单修复表', 'input', 'sample', '导入文件 · 平盘订单销账处理 · 导入结构参考', '仅作导入结构参考，替换不会生效', 27],
+  ['position-error-center-full', '差错中心(平盘交易资金流)导出全量表', 'input', 'sample', '导入文件 · 平盘订单销账处理 · 导入结构参考', '仅作导入结构参考，替换不会生效', 24],
+  ['position-order-writeoff', '平盘订单销账表', 'output', 'generated', '导出文件 · 平盘订单销账处理 · 销账表列结构', '输出由程序生成，替换不会生效', 24],
+  ['position-channel-assignment', '平盘渠道分工表', 'config', 'sample', '配置/数据管理 · 渠道分工 · 导入结构参考', '仅作导入结构参考，替换不会生效', 7]
+]);
+
+test('平盘模板：7 个未启用、5 个随平盘订单销账处理启用，都不可替换，表头取自随包文件；旧平盘专用模板不在清单中', async () => {
   // 平盘的使用方另有两个共用模板：清结算银行账户表（与账户管理共用）与银行对账单（导入识别结构）。
   const position = TEMPLATE_RESOURCES.filter((item) => item.bindings.some((binding) => binding.moduleId === 'position-reconciliation-process'));
   assert.deepEqual(position.map((item) => item.id).sort(),
-    [...POSITION_REDO_TEMPLATES.map(([id]) => id), 'bank-statement-input', 'position-bank-accounts'].sort());
+    [...POSITION_REDO_TEMPLATES.map(([id]) => id), ...POSITION_RECON_TEMPLATES.map(([id]) => id), 'bank-statement-input', 'position-bank-accounts'].sort());
+  for (const [id, name, type, readMode, use, reason, columns] of POSITION_RECON_TEMPLATES) {
+    const definition = TEMPLATE_RESOURCES.find((item) => item.id === id);
+    assert.deepEqual(
+      { path: definition.path, type: definition.type, readMode: definition.readMode, replace: definition.replace, bindings: definition.bindings },
+      { path: `assets/平盘对账数据处理/${name}.xlsx`, type, readMode, replace: { allowed: false, reason },
+        bindings: [{ moduleId: 'position-reconciliation-process', use, read: 'none' }] },
+      id
+    );
+    const resource = await resourceById(id);
+    assert.deepEqual(resource.sheets.map((sheet) => [sheet.name, sheet.headers.length, sheet.dataRows]), [[name, columns, 0]], id);
+  }
   for (const [id, name, type, entry, columns] of POSITION_REDO_TEMPLATES) {
     const definition = TEMPLATE_RESOURCES.find((item) => item.id === id);
     assert.deepEqual(
@@ -185,9 +204,9 @@ test('平盘重做模板：10 个按入口分组、未启用且不可替换，�
     const [headers] = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: '' });
     assert.deepEqual(resource.sheets[0].headers, headers.map(String), id);
   }
-  // 配置表分组只有这两个换汇渠道配置；旧的「链接表」分组随旧平盘派生链接表一并去掉。
+  // 配置表分组：两个换汇渠道配置与平盘渠道分工表；旧的「链接表」分组随旧平盘派生链接表一并去掉。
   assert.deepEqual(TEMPLATE_RESOURCES.filter((item) => item.type === 'config').map((item) => item.id),
-    ['position-fx-channel-config', 'position-fx-channel-mapping']);
+    ['position-fx-channel-config', 'position-fx-channel-mapping', 'position-channel-assignment']);
   assert.equal(TYPE_ORDER.includes('link'), false);
   const ids = new Set(TEMPLATE_RESOURCES.map((item) => item.id));
   for (const removed of [

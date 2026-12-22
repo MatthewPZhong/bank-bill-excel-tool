@@ -13,7 +13,7 @@
 | 资金对账 | [controllers/bank-statement.js](controllers/bank-statement.js)：银行/网关模式、进度、批量导入摘要及结果展示 |
 | 对账单修复 | [controllers/recon-id-fix.js](controllers/recon-id-fix.js)：场景选择、类别、结果与导出反馈 |
 | 前置资金 / 重复入金 / VCC 业务计算 | [pre-fund](controllers/pre-fund.js)、[duplicate-inbound](controllers/duplicate-inbound.js)、[vcc-op-calc](controllers/vcc-op-calc.js)：各自会话摘要、月份、busy 与领域命令 |
-| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；v3.2.26 起 Position 只剩主面板占位（按钮提示后续开放），不调用后端、没有弹窗 |
+| Position / VCC 财务 OP | [renderer-position-reconciliation.js](../renderer-position-reconciliation.js)、[renderer-vcc-financial-op.js](../renderer-vcc-financial-op.js) 接入同一 host 与 enter/leave/dispose；Position 自 v3.2.34 起承载「平盘订单销账处理」：工厂只用传入的 `positionRecon` api，主面板五个入口，弹窗有导入文件、选择渠道分工、对账账期设置、结果确认、配置/数据管理（标题旁两个页签），特征值与自定义规则在弹窗内就地编辑；功能下拉其余三项只提示后续开放 |
 | Amazon Inbounds单管理 | [renderer-amazon-inbounds.js](../renderer-amazon-inbounds.js)：主面板四个按钮、两步汇率弹窗与数据管理三栏，接入同一 host 与 enter/leave/dispose |
 | 线下调拨单制作 | [renderer-offline-allocation.js](../renderer-offline-allocation.js)：主面板、导入确认与数据管理两栏；模板管理、映射、账户映射弹窗在 [dialogs/offline-allocation.js](dialogs/offline-allocation.js)，复用网银映射弹窗的四个子弹窗，函数由 `renderer.js` 逐个注入 |
 

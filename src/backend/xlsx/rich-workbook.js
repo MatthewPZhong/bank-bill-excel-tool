@@ -66,12 +66,16 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
     // options.spilledSharedStrings：同一文件已由另一个线程载入并写到临时文件的共享字符串（见 describeSharedStringsSpill）。
     const spilled = options.spilledSharedStrings;
     if (spilled && spilled.entryPath !== sharedStringsEntry?.fileName) throw invalid('共享字符串与工作簿不对应');
+    // 别处载入的共享字符串已经按那一次的口径解过码，这里再要求严格解码也查不出来：两个选项不能同时用。
+    if (spilled && options.rejectUppercaseXstringEscape === true) throw invalid('严格解码不能复用已载入的共享字符串');
     const readBudgets = { lruMaxEntries: options.lruMaxEntries, cacheMaxBytes: options.cacheMaxBytes,
       directReadCacheBytes: options.directReadCacheBytes, strictClose: true };
     sharedStrings = spilled ? openSpilledSharedStrings(spilled, readBudgets)
       : await loadSharedStringsProvider(zip, sharedStringsEntry, {
         sourceFile, tempRoot: options.sstTempRoot ?? path.join(os.tmpdir(), `rich-xlsx-sst-${randomUUID()}`),
-        memoryBudgetBytes: options.memoryBudgetBytes, cancelToken: options.cancelToken, ...readBudgets
+        memoryBudgetBytes: options.memoryBudgetBytes, cancelToken: options.cancelToken, ...readBudgets,
+        // 默认不传：解码行为不变。见 excel-text.js 的 rejectUppercaseEscape。
+        ...(options.rejectUppercaseXstringEscape === true ? { rejectUppercaseXstringEscape: true } : {})
       });
     let scanning = false;
     async function scanSheet(index, onRow, onSheetMeta, onCellLexical) {
@@ -80,7 +84,8 @@ async function openRichWorkbook(filePath, options = {}, singleSheet = false) {
       const selected = sheets[index];
       try { return await scanXlsxSheet({ zip, sheetEntry: entries.get(selected.entryPath), sheet: selected, sourceFile,
         sourceRegistry: registry.registry, date1904: workbook.date1904, sharedStrings,
-        themeColors: registry.themeColors, cancelToken: options.cancelToken, maxRowBytes: options.maxRowBytes, onRow, onSheetMeta, onCellLexical }); }
+        themeColors: registry.themeColors, cancelToken: options.cancelToken, maxRowBytes: options.maxRowBytes, onRow, onSheetMeta, onCellLexical,
+        ...(options.rejectUppercaseXstringEscape === true ? { rejectUppercaseXstringEscape: true } : {}) }); }
       finally { scanning = false; }
     }
     return Object.freeze({ sheet, sheets: Object.freeze(sheets), date1904: workbook.date1904, sharedStrings, close,

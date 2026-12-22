@@ -279,6 +279,48 @@ const SUPPORT_ACTION_POLICIES = Object.freeze([
     channel: 'offlineAllocation:template-file:export',
     kind: 'support-action',
     reason: 'user-document-export'
+  }),
+  // v3.2.34 平盘对账（重做）· 平盘订单销账处理：导入四张输入表、保存渠道分工 / 账期 / 配置、运行、回导调整、结果确认
+  //   （主库目录表与设置、run-data/position-recon/ 下的数据文件）；导出待确认表、销账表、匹配表为用户另存的 Excel。
+  Object.freeze({
+    channel: 'positionRecon:import',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:assignment:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:period:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:config:save',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:run',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:adjustments:import',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:confirm',
+    kind: 'support-action',
+    reason: 'position-recon-data'
+  }),
+  Object.freeze({
+    channel: 'positionRecon:export',
+    kind: 'support-action',
+    reason: 'user-document-export'
   })
 ]);
 
@@ -523,7 +565,12 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'offlineAllocation:template:list',
     'offlineAllocation:data:list-rows',
     'offlineAllocation:data:list-files',
-    'offlineAllocation:data:preview-file'
+    'offlineAllocation:data:preview-file',
+    'positionRecon:state',
+    'positionRecon:assignment:get',
+    'positionRecon:config:get',
+    'positionRecon:data:list',
+    'positionRecon:data:rows'
   ]),
   'file-picker-only': Object.freeze([
     'background:select-file',
@@ -575,7 +622,8 @@ const EXCLUDED_CHANNELS_BY_REASON = Object.freeze({
     'vccFinancialOp:task:cancel',
     'assistant-window:cancel',
     'bizOpCheck:cancel',
-    'tableFileProcessing:cancel'
+    'tableFileProcessing:cancel',
+    'positionRecon:cancel'
   ]),
   'archive-center-maintenance': Object.freeze([
     'archive-center:change-storage-location',
